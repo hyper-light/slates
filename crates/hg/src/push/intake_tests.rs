@@ -4325,3 +4325,105 @@ fn w7_deterministic_pipelined_cursor_matches_serial_with_zero_discards() {
   serial_fork.release(&mut serial_st).unwrap();
   pipe_fork.release(&mut pipe_st).unwrap();
 }
+
+/// W9-HG-STEAL: Do: run batched verification over multi-revision files covering BOTH single-window
+/// `FileGroup` (metadata-free zero-clone `GroupBase::Rev` AND metadata-bearing `copy:` header
+/// `GroupBase::Owned`) and multi-window `FileRev` (zero-clone `done.hashed_bytes.into_bytes()`
+/// recovery in `apply_file_rev_done`), and compare every stored revision text and `Intaken` record
+/// against serial `Intake::step`.
+/// Expect: bit-exact parity across all revisions, non-vacuous `FileGroup` and `FileRev` batches,
+/// and `matches_cursor_stage` aligning with `matches_cursor`.
+#[test]
+fn w9_zero_clone_file_revs_and_groups_match_serial_with_metadata_and_multi_window() {
+  let meta_a: Vec<u8> = [
+    &b"\x01\ncopy: orig\ncopyrev: "[..],
+    &[b'a'; 40],
+    b"\n\x01\nline 0\n",
+  ]
+  .concat();
+  let meta_b: Vec<u8> = [&meta_a[..], b"line 1\n"].concat();
+  let meta_c: Vec<u8> = [&meta_b[..], b"line 2\n"].concat();
+  let big_len = WINDOW * 2 + 173;
+  let mut big0 = vec![b'm'; big_len];
+  big0[0..8].copy_from_slice(b"bigrev0\n");
+  let mut big1 = big0.clone();
+  big1[big_len - 8..].copy_from_slice(b"bigrev1\n");
+  let mut big2 = big1.clone();
+  big2[WINDOW..WINDOW + 8].copy_from_slice(b"bigrev2\n");
+
+  type RevSpec<'a> = (&'a [u8], Option<usize>);
+  let cases: &[(&str, Vec<RevSpec<'_>>)] = &[
+    (
+      "metadata-single-window",
+      vec![
+        (meta_a.as_slice(), None),
+        (meta_b.as_slice(), Some(0)),
+        (meta_c.as_slice(), Some(1)),
+      ],
+    ),
+    (
+      "plain-single-window",
+      vec![
+        (b"alpha\n".as_slice(), None),
+        (b"alpha\nbeta\n".as_slice(), Some(0)),
+        (b"alpha\nbeta\ngamma\n".as_slice(), Some(1)),
+        (b"alpha\ndelta\n".as_slice(), Some(0)),
+      ],
+    ),
+    (
+      "multi-window-revs",
+      vec![
+        (big0.as_slice(), None),
+        (big1.as_slice(), Some(0)),
+        (big2.as_slice(), Some(1)),
+        (big0.as_slice(), Some(0)),
+      ],
+    ),
+  ];
+
+  for (label, specs) in cases {
+    let (payload, _) = file_push(specs, ([0; 20], [0; 20], &[]));
+    let part = ChangegroupPart {
+      version: crate::changegroup::Version::V03,
+      payload: payload.clone(),
+      ..stock()
+    };
+    let mut serial_idx = HgIndex::new();
+    let mut serial_st = store();
+    let (serial_fork, serial_intaken, _) =
+      intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+    // Small `max_bytes` forces multi-window `FileRev` batches and small-budget `FileGroup` paths.
+    let mut batch_idx = HgIndex::new();
+    let mut batch_st = store();
+    let (batch_fork, batch_intaken, batches, items) = run_batched(
+      crate::changegroup::Version::V03,
+      &payload,
+      &mut batch_idx,
+      &mut batch_st,
+      (64 * 1024, 64, 4),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+      batches > 0 && items > 0,
+      "{label}: expected non-vacuous batches"
+    );
+    assert_eq!(
+      batch_intaken.changesets, serial_intaken.changesets,
+      "{label}"
+    );
+    assert_eq!(batch_intaken.kept, serial_intaken.kept, "{label}");
+    assert_eq!(batch_intaken.bytes, serial_intaken.bytes, "{label}");
+    assert_eq!(batch_intaken.texts, serial_intaken.texts, "{label}");
+    for rev in 0..serial_fork.len(&serial_st, Log::File(b"f")) {
+      assert_eq!(
+        batch_fork.revision_text(&batch_st, Log::File(b"f"), rev),
+        serial_fork.revision_text(&serial_st, Log::File(b"f"), rev),
+        "{label}: file rev {rev} text mismatch"
+      );
+    }
+    serial_fork.release(&mut serial_st).unwrap();
+    batch_fork.release(&mut batch_st).unwrap();
+  }
+}

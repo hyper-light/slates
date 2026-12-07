@@ -61,11 +61,23 @@ pub enum BatchWork {
 }
 
 impl BatchWork {
-  /// Estimated byte cost used by `xshard::scatter_compute` for LPT load balancing across shards.
+  /// Estimated byte cost used for LPT load balancing across shards: counts every byte pass
+  /// scanned on the worker (including both inputs of `delta::encode_lines` on non-predecessor
+  /// manifests so heavy branch-switch manifests dispatch first).
   pub fn weight(&self) -> u64 {
     match self {
       BatchWork::Changelog(work) => to_u64(work.text.len()).max(1),
-      BatchWork::Manifest(work) => to_u64(work.text.len()).max(1),
+      BatchWork::Manifest(work) => {
+        let text_len = to_u64(work.text.len());
+        let encode_len = work
+          .prev_for_delta
+          .as_ref()
+          .map_or(0, |(_, prev)| to_u64(prev.len()).saturating_add(text_len));
+        text_len
+          .saturating_add(to_u64(work.delta.len()))
+          .saturating_add(encode_len)
+          .max(1)
+      }
       BatchWork::FileGroup(work) => work.max_group_bytes.max(1),
       BatchWork::FileRev(work) => to_u64(work.text.len()).max(1),
     }
@@ -234,6 +246,7 @@ pub struct FileRevDone {
   place: Range<u64>,
   text_len: usize,
   text_identity: [u8; 32],
+  keep_text: bool,
   kept_text: Option<Vec<u8>>,
   base_identity: Option<[u8; 32]>,
   stored_p1: Node,
@@ -402,11 +415,13 @@ fn verify_file_rev(work: FileRevWork) -> Result<FileRevDone, Refused> {
     }
   })?;
   let text_len = work.text.len();
+  // `apply_file_rev_done` recovers `done.hashed_bytes.into_bytes()` after `keep_one_prepared` for
+  // metadata-free revisions, so `split_and_hash_file` never clones `work.text`.
   let split = split_and_hash_file(
     &work.path,
     work.meta,
     work.text,
-    (work.keep_text, work.window),
+    (work.keep_text, false, work.window),
   )?;
   Ok(FileRevDone {
     file_idx: work.file_idx,
@@ -417,6 +432,7 @@ fn verify_file_rev(work: FileRevWork) -> Result<FileRevDone, Refused> {
     place: work.place,
     text_len,
     text_identity: split.text_identity,
+    keep_text: work.keep_text,
     kept_text: split.kept_text,
     base_identity: work.base_identity,
     stored_p1: split.stored_p1,
@@ -430,12 +446,13 @@ fn verify_file_rev(work: FileRevWork) -> Result<FileRevDone, Refused> {
 }
 
 /// Splits a file revision's text into stored parents, optional metadata block, and body, computing
-/// single- or multi-window BLAKE3 identities once without double-hashing metadata-free revisions.
+/// single- or multi-window BLAKE3 identities once without double-hashing metadata-free revisions
+/// or cloning `text` unless `keep_text && need_owned_kept` requires a separate owned copy.
 fn split_and_hash_file(
   path: &[u8],
   meta: RevMeta,
   text: Vec<u8>,
-  (keep_text, window): (bool, usize),
+  (keep_text, need_owned_kept, window): (bool, bool, usize),
 ) -> Result<SplitHashedFile, Refused> {
   let split = filerev::split(&text).map_err(|fault| Unverified::FileRevision {
     path: path.to_vec(),
@@ -457,18 +474,7 @@ fn split_and_hash_file(
       kept_text,
     });
   }
-  if keep_text {
-    let hashed_bytes = PrehashedBytes::hash_for_store(text.clone(), window);
-    let text_identity = hashed_bytes.identity().0;
-    return Ok(SplitHashedFile {
-      stored_p1,
-      stored_p2,
-      hashed_bytes,
-      hashed_block: None,
-      text_identity,
-      kept_text: Some(text),
-    });
-  }
+  let kept_text = (keep_text && need_owned_kept).then(|| text.clone());
   let hashed_bytes = PrehashedBytes::hash_for_store(text, window);
   let text_identity = hashed_bytes.identity().0;
   Ok(SplitHashedFile {
@@ -477,36 +483,106 @@ fn split_and_hash_file(
     hashed_bytes,
     hashed_block: None,
     text_identity,
-    kept_text: None,
+    kept_text,
   })
+}
+
+/// Locally retained delta-base text inside [`verify_file_group`]: references `revs[idx]`'s
+/// single-window [`PrehashedBytes::Single`] buffer with zero cloning when metadata-free, or owns a
+/// dedicated buffer for `seed_base`, metadata-bearing, or multi-window bases.
+enum GroupBase {
+  Rev(usize),
+  Owned(Vec<u8>),
+}
+
+/// Resolves `base` to its immutable byte slice inside `revs`.
+fn group_base_bytes<'a>(base: &'a GroupBase, revs: &'a [FileGroupRevDone]) -> Option<&'a [u8]> {
+  match base {
+    GroupBase::Owned(bytes) => Some(bytes.as_slice()),
+    GroupBase::Rev(idx) => match &revs.get(*idx)?.hashed_bytes {
+      PrehashedBytes::Single(hashed) => Some(hashed.bytes()),
+      PrehashedBytes::Windows(_) => None,
+    },
+  }
+}
+
+/// Materializes `base` into an owned `Vec<u8>` when a file group stops early into [`FileGroupResume`].
+fn materialize_group_base(base: GroupBase, revs: &[FileGroupRevDone]) -> Vec<u8> {
+  match base {
+    GroupBase::Owned(bytes) => bytes,
+    GroupBase::Rev(idx) => group_base_bytes(&GroupBase::Rev(idx), revs)
+      .map(ToOwned::to_owned)
+      .unwrap_or_default(),
+  }
+}
+
+/// Whether `text_len` hashes into multi-window `PrehashedBytes::Windows` (which does not expose a
+/// borrowed slice for intra-group delta chaining).
+fn needs_owned_group_base(text_len: usize, window: usize) -> bool {
+  text_len > window && slates_vcs::content::is_blake3_subtree_window(window)
+}
+
+/// Computes the payload range of one file-group revision when its base is null (full text) or
+/// non-null (delta).
+fn group_rev_place(
+  path: &[u8],
+  spec: &FileDeltaSpec,
+  base_identity: Option<[u8; 32]>,
+) -> Result<Range<u64>, Refused> {
+  if base_identity.is_some() {
+    return Ok(spec.place.clone());
+  }
+  match delta::whole_text_start(&spec.delta) {
+    Some(start) => Ok(spec.place.start.saturating_add(to_u64(start))..spec.place.end),
+    None => Err(
+      Unverified::NotWhole {
+        log: LogOf::File(path.to_vec()),
+        node: spec.meta.node,
+      }
+      .into(),
+    ),
+  }
+}
+
+/// Chooses the `GroupBase` reference retained for subsequent revisions in the same file group.
+fn next_group_base(
+  kept_text: Option<Vec<u8>>,
+  keep_for_later: bool,
+  rev_idx: usize,
+) -> Option<GroupBase> {
+  if let Some(kept) = kept_text {
+    Some(GroupBase::Owned(kept))
+  } else if keep_for_later {
+    Some(GroupBase::Rev(rev_idx))
+  } else {
+    None
+  }
 }
 
 /// Reconstructs, verifies, splits, and hashes every revision of a self-contained file group on a
 /// worker shard, stopping cleanly if a revision exceeds `window` or the group hits `max_group_bytes`.
 fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
   let mut revs = Vec::with_capacity(work.revisions.len());
-  let mut last: Option<(Node, Vec<u8>, [u8; 32])> = None;
+  let mut last: Option<(Node, GroupBase, [u8; 32])> = None;
   let mut last_later = false;
-  let mut cache: BTreeMap<Node, (Vec<u8>, [u8; 32])> = BTreeMap::new();
+  let mut cache: BTreeMap<Node, (GroupBase, [u8; 32])> = BTreeMap::new();
   if let Some((seed_node, seed_text, seed_id)) = work.seed_base {
-    cache.insert(seed_node, (seed_text, seed_id));
+    cache.insert(seed_node, (GroupBase::Owned(seed_text), seed_id));
   }
   let mut accumulated: u64 = 0;
   let mut iter = work.revisions.into_iter().peekable();
   while let Some(spec) = iter.next() {
     let next_base = iter.peek().map(|next| next.meta.base);
     let keep_for_later = spec.based_later || next_base == Some(spec.meta.node);
-    let (base_slice, base_identity) = match find_local_base(spec.meta.base, &last, &cache) {
-      Some(found) => found,
-      None => {
-        return FileGroupDone {
-          file_idx: work.file_idx,
-          path: work.path,
-          revs,
-          resume: Some(make_resume(spec.at, last, last_later, cache)),
-          fault: None,
-        };
-      }
+    let Some((base_slice, base_identity)) = find_local_base(spec.meta.base, &revs, &last, &cache)
+    else {
+      return FileGroupDone {
+        file_idx: work.file_idx,
+        path: work.path,
+        resume: Some(make_resume(spec.at, &revs, last, last_later, cache)),
+        revs,
+        fault: None,
+      };
     };
     let mut room = Admission::new(work.room_left);
     let text = match delta::apply(base_slice, &spec.delta, &mut room) {
@@ -536,33 +612,22 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
       return FileGroupDone {
         file_idx: work.file_idx,
         path: work.path,
+        resume: Some(make_resume(spec.at, &revs, last, last_later, cache)),
         revs,
-        resume: Some(make_resume(spec.at, last, last_later, cache)),
         fault: None,
       };
     }
-    let place = if base_identity.is_none() {
-      match delta::whole_text_start(&spec.delta) {
-        Some(start) => spec.place.start.saturating_add(to_u64(start))..spec.place.end,
-        None => {
-          let log = LogOf::File(work.path.clone());
-          return FileGroupDone {
-            file_idx: work.file_idx,
-            path: work.path,
-            revs,
-            resume: None,
-            fault: Some(
-              Unverified::NotWhole {
-                log,
-                node: spec.meta.node,
-              }
-              .into(),
-            ),
-          };
-        }
+    let place = match group_rev_place(&work.path, &spec, base_identity) {
+      Ok(place) => place,
+      Err(fault) => {
+        return FileGroupDone {
+          file_idx: work.file_idx,
+          path: work.path,
+          revs,
+          resume: None,
+          fault: Some(fault),
+        };
       }
-    } else {
-      spec.place
     };
     if let Err(fault) = node::check(&spec.meta.node, &spec.meta.p1, &spec.meta.p2, &text) {
       let log = LogOf::File(work.path.clone());
@@ -582,19 +647,24 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
       };
     }
     let text_len = text.len();
-    let split =
-      match split_and_hash_file(&work.path, spec.meta, text, (keep_for_later, work.window)) {
-        Ok(split) => split,
-        Err(fault) => {
-          return FileGroupDone {
-            file_idx: work.file_idx,
-            path: work.path,
-            revs,
-            resume: None,
-            fault: Some(fault),
-          };
-        }
-      };
+    let need_owned = needs_owned_group_base(text_len, work.window);
+    let split = match split_and_hash_file(
+      &work.path,
+      spec.meta,
+      text,
+      (keep_for_later, need_owned, work.window),
+    ) {
+      Ok(split) => split,
+      Err(fault) => {
+        return FileGroupDone {
+          file_idx: work.file_idx,
+          path: work.path,
+          revs,
+          resume: None,
+          fault: Some(fault),
+        };
+      }
+    };
     if spec.last_on_base {
       cache.remove(&spec.meta.base);
     }
@@ -603,8 +673,8 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
     {
       cache.insert(prev_node, (prev_text, prev_id));
     }
-    last = split
-      .kept_text
+    let rev_idx = revs.len();
+    last = next_group_base(split.kept_text, keep_for_later, rev_idx)
       .map(|kept| (spec.meta.node, kept, split.text_identity));
     last_later = spec.based_later;
     accumulated = accumulated
@@ -635,13 +705,15 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
 /// Builds a [`FileGroupResume`] snapshot when a file group stops early on a worker shard.
 fn make_resume(
   stopped_at: usize,
-  last: Option<(Node, Vec<u8>, [u8; 32])>,
+  revs: &[FileGroupRevDone],
+  last: Option<(Node, GroupBase, [u8; 32])>,
   last_later: bool,
-  cache: BTreeMap<Node, (Vec<u8>, [u8; 32])>,
+  cache: BTreeMap<Node, (GroupBase, [u8; 32])>,
 ) -> FileGroupResume {
+  let last = last.map(|(node, base, id)| (node, materialize_group_base(base, revs), id));
   let cached = cache
     .into_iter()
-    .map(|(node, (text, id))| (node, text, id))
+    .map(|(node, (base, id))| (node, materialize_group_base(base, revs), id))
     .collect();
   FileGroupResume {
     stopped_at,
@@ -654,20 +726,21 @@ fn make_resume(
 /// Looks up `base` inside a worker's local file group state.
 fn find_local_base<'a>(
   base: Node,
-  last: &'a Option<(Node, Vec<u8>, [u8; 32])>,
-  cache: &'a BTreeMap<Node, (Vec<u8>, [u8; 32])>,
+  revs: &'a [FileGroupRevDone],
+  last: &'a Option<(Node, GroupBase, [u8; 32])>,
+  cache: &'a BTreeMap<Node, (GroupBase, [u8; 32])>,
 ) -> Option<(&'a [u8], Option<[u8; 32]>)> {
   if base == NULL_NODE {
     return Some((&[], None));
   }
-  if let Some((node, text, id)) = last
+  if let Some((node, held, id)) = last
     && *node == base
   {
-    return Some((text.as_slice(), Some(*id)));
+    return group_base_bytes(held, revs).map(|bytes| (bytes, Some(*id)));
   }
   cache
     .get(&base)
-    .map(|(text, id)| (text.as_slice(), Some(*id)))
+    .and_then(|(held, id)| group_base_bytes(held, revs).map(|bytes| (bytes, Some(*id))))
 }
 
 /// Resolved delta base text and metadata returned by [`Intake::lookup_linear_base`].
@@ -996,7 +1069,17 @@ impl Intake {
 
   /// Whether `self` reached the exact clean state expected by a deterministically pipelined batch.
   pub fn matches_cursor(&self, cursor: &NextBatchCursor) -> bool {
-    if !self.batch_ready(1, 1) {
+    self.batch_ready(1, 1) && self.matches_cursor_stage(cursor)
+  }
+
+  /// Whether `self`'s stage and open-file state match `cursor` (with no pending streaming work),
+  /// independent of cut segments or active LSM compaction so callers can pre-launch batch `k + 2`
+  /// immediately after `apply_batch(k)` before `segments_pipelined` runs.
+  pub fn matches_cursor_stage(&self, cursor: &NextBatchCursor) -> bool {
+    if self.taker.pending.is_some()
+      || self.taker.patched.is_some()
+      || self.taker.manifesting.is_some()
+    {
       return false;
     }
     match cursor {
@@ -2241,7 +2324,14 @@ impl Taker {
     }
     self.last_identity = Some((done.meta.node, done.text_identity));
     self.last_later = done.based_later;
-    self.last = done.kept_text.map(|text| (done.meta.node, text));
+    let kept = if done.keep_text {
+      done
+        .kept_text
+        .or_else(|| Some(done.hashed_bytes.into_bytes()))
+    } else {
+      None
+    };
+    self.last = kept.map(|text| (done.meta.node, text));
     self.stage = Stage::Files {
       file: done.file_idx,
       at: done.at.saturating_add(1),

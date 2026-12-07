@@ -3742,6 +3742,12 @@ fn tip_retain_bytes(state: &ShardState) -> u64 {
 /// Format: a counter name in the status report.
 pub(crate) const HG_PUSH_ORIGIN_VERIFY_ITEMS: &str = "vcs.hg.push_origin_verify_items";
 
+/// Counter: Mercurial push verification items cooperatively stolen and executed on the origin
+/// shard while blocked awaiting remote workers (bounded by `step_ceiling_ns` and
+/// `!others_waiting()`; non-vacuity counter proving shard-0 cooperative work-stealing ran).
+/// Format: a counter name in the status report.
+pub(crate) const HG_PUSH_ORIGIN_STOLEN_ITEMS: &str = "vcs.hg.push_origin_stolen_items";
+
 /// Counter: double-buffered remote Mercurial verification batches discarded without applying (`0`
 /// on healthy deterministic multi-shard pushes; non-vacuity counter). Format: a counter name in
 /// the status report.
@@ -3930,6 +3936,15 @@ impl Taking {
       .intake
       .as_ref()
       .is_some_and(|intake| intake.matches_cursor(cursor))
+  }
+
+  /// Whether the intake's stage and open-file state match `cursor` (ignoring cut segments or
+  /// active LSM compaction) so batch `k + 2` can pre-launch before `segments_pipelined`.
+  fn matches_cursor_stage(&self, cursor: &slates_hg::push::intake::NextBatchCursor) -> bool {
+    self
+      .intake
+      .as_ref()
+      .is_some_and(|intake| intake.matches_cursor_stage(cursor))
   }
 
   /// Whether the intake's fork has an active size-tiered LSM compaction in progress.
@@ -4693,9 +4708,10 @@ async fn settle_flight_result(
   }
 }
 
-/// Awaits and settles the oldest in-flight segment in `pipeline`.
+/// Awaits and settles the oldest in-flight segment in `pipeline`, keeping remote verify workers
+/// fed and cooperatively stealing verify tail items while `slates-store` writes to disk.
 async fn flush_oldest_segment(
-  pipeline: &mut SegmentPipeline,
+  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
@@ -4707,7 +4723,11 @@ async fn flush_oldest_segment(
     room.give_back(pending.section_charged);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
-  let Ok(result) = out_rx.recv().await else {
+  let recv_fut = core::pin::pin!(out_rx.recv());
+  let Ok(result) = verify_pool
+    .await_while_pumping_and_stealing(recv_fut, true)
+    .await
+  else {
     room.give_back(pending.section_charged);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
@@ -4716,13 +4736,13 @@ async fn flush_oldest_segment(
 
 /// Awaits and settles every in-flight segment in `pipeline` in strict FIFO order.
 async fn flush_all_segments(
-  pipeline: &mut SegmentPipeline,
+  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
   while !pipeline.is_empty() {
-    if let Err(outcome) = flush_oldest_segment(pipeline, taking, room, run).await? {
+    if let Err(outcome) = flush_oldest_segment((pipeline, verify_pool), taking, room, run).await? {
       return Some(Err(outcome));
     }
   }
@@ -4769,102 +4789,931 @@ async fn handle_step_refusal(
   repository: RepositoryId,
   (taking, refused): (&mut Taking, IntakeRefused),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline): (&mut super::hg_run::Run, &mut SegmentPipeline),
+  (run, pipeline, verify_pool): (
+    &mut super::hg_run::Run,
+    &mut SegmentPipeline,
+    &mut VerifyPool,
+  ),
 ) -> Option<Result<(), PushOutcome>> {
   if !pipeline.is_empty() && refused.past_admission().is_some() {
-    return flush_all_segments(pipeline, taking, room, run).await;
+    return flush_all_segments((pipeline, verify_pool), taking, room, run).await;
   }
   retaken(repository, (taking, refused), (room, admitted)).await
 }
 
-/// One deterministically pipelined remote-shard verification batch overlapping with owner-shard
-/// `apply_batch`, LSM merges, and `segments_pipelined` (§4.17.3, R2, R8). Dropping cancels
-/// cleanly.
-struct PipelinedBatch {
-  expected: slates_hg::push::intake::NextBatchCursor,
-  scatter: crate::xshard::ComputeScatter<
-    slates_hg::push::intake::BatchWork,
-    slates_hg::push::intake::BatchDone,
-    fn(slates_hg::push::intake::BatchWork) -> slates_hg::push::intake::BatchDone,
-  >,
+/// Derived: interactive in-flight verification slice credits per remote worker shard while shard 0
+/// is actively pumping and stealing (`2`: one executing plus one prefetched so workers never park
+/// between slices while keeping dynamic rebalancing and shard-0 stealing responsive; R3).
+const VERIFY_WORKER_CREDITS: usize = 2;
+
+/// Derived: burst in-flight slice credits per remote worker shard (`8`, SplinterDB's target fanout
+/// `engine-structure.md §4`), pre-loaded into each worker's bounded channel immediately before
+/// synchronous owner-shard `apply_batch` and `segments_pipelined` phases so workers never drain
+/// dry while shard 0 is applying rows or landing segments (R3).
+const VERIFY_WORKER_BURST_CREDITS: usize = 8;
+
+/// Derived: maximum batches queued concurrently inside [`VerifyPool`] (`2`: the active front batch
+/// plus one deterministic speculative successor, matching `batch_limits`' `divisor = 2` so total
+/// queued batch bytes fit strictly within one resident segment; R3).
+const VERIFY_MAX_QUEUED_BATCHES: usize = 2;
+
+/// Pure derivation of the target byte weight for one dynamically-dispatched verification slice:
+/// bounded by the machine's measured BLAKE3 throughput over `STEP_QUANTUM_CEILING_NS` so every
+/// slice finishes inside one cooperative turn, and further capped to
+/// `total_weight / (workers * VERIFY_WORKER_CREDITS)` so even smaller batches split into at least
+/// `VERIFY_WORKER_CREDITS` balanced slices per remote worker without tail stragglers (R3).
+fn compute_verify_slice_weight(quantum_slice: u64, total_weight: u64, workers: usize) -> u64 {
+  let slots = u64::try_from(workers.max(1).saturating_mul(VERIFY_WORKER_CREDITS)).unwrap_or(1);
+  let balanced = total_weight.checked_div(slots).unwrap_or(0).max(1);
+  quantum_slice.max(1).min(balanced).max(1)
+}
+
+/// One byte-weighted verification slice dispatched to a persistent remote worker shard.
+struct VerifySlice {
+  /// Monotonic batch identifier matching [`QueuedBatch::seq`]; slices from discarded speculative
+  /// batches drain and drop cleanly without contaminating later batches.
+  batch_seq: u64,
+  /// Sum of [`BatchWork::weight`] across `items`, used for byte-weighted credit scheduling.
+  weight: u64,
+  /// Original changegroup-order item indices paired with their verification work units.
+  items: Vec<(usize, slates_hg::push::intake::BatchWork)>,
+}
+
+/// Completed [`VerifySlice`] returned from a remote worker shard over the shared completion ring.
+struct VerifySliceDone {
+  /// Index of the completing worker inside [`VerifyPool::workers`].
+  worker_idx: usize,
+  /// Monotonic batch identifier matching [`QueuedBatch::seq`].
+  batch_seq: u64,
+  /// Weight of the completed slice (subtracted from `worker.in_flight_weight`).
+  weight: u64,
+  /// Verified outputs paired with their original changegroup-order item indices.
+  results: Vec<(usize, slates_hg::push::intake::BatchDone)>,
+}
+
+/// Bounded channel handle and live credit accounting for one persistent remote worker shard.
+struct VerifyWorkerSlot {
+  /// Bounded FIFO work channel (`capacity = VERIFY_WORKER_CREDITS`).
+  in_tx: slates_rt::sync::Sender<VerifySlice>,
+  /// Number of slices currently sent to this worker whose completion has not yet been received
+  /// (includes slices from discarded speculative batches so channel bounds never overflow).
+  in_flight: usize,
+  /// Sum of `weight` across currently in-flight slices on this worker.
+  in_flight_weight: u64,
+}
+
+/// Reassembly buffer for one queued verification batch in exact changegroup item order.
+struct QueuedBatch {
+  /// Monotonic batch sequence id.
+  seq: u64,
+  /// Expected intake cursor for speculative batches (`None` for the opening batch).
+  expected: Option<slates_hg::push::intake::NextBatchCursor>,
+  /// Deterministic cursor for launching batch `k + 1` once `self` is queued or applied.
   next_cursor: Option<slates_hg::push::intake::NextBatchCursor>,
+  /// Verified item slots in exact original item order `0..slots.len()`.
+  slots: Vec<Option<slates_hg::push::intake::BatchDone>>,
+  /// Remaining unverified item count (`0` when ready to pop and pass to `apply_batch`).
+  remaining: usize,
 }
 
-/// Launches `batch` onto remote shards (`ComputeScatter::launch_remote`, zero planned origin
-/// bucket on multi-shard daemons, degenerating locally at 1 shard per R8) and records any items
-/// retained on the origin shard in [`HG_PUSH_ORIGIN_VERIFY_ITEMS`].
-fn launch_verify_remote(
-  origin: u16,
-  shards: &[u16],
+impl QueuedBatch {
+  /// Allocates an empty reassembly buffer for `len` items.
+  fn new(
+    seq: u64,
+    len: usize,
+    expected: Option<slates_hg::push::intake::NextBatchCursor>,
+    next_cursor: Option<slates_hg::push::intake::NextBatchCursor>,
+  ) -> Self {
+    let mut slots = Vec::with_capacity(len);
+    slots.resize_with(len, || None);
+    Self {
+      seq,
+      expected,
+      next_cursor,
+      slots,
+      remaining: len,
+    }
+  }
+
+  /// Stores one verified output at its original changegroup index.
+  fn place(&mut self, index: usize, done: slates_hg::push::intake::BatchDone) {
+    if let Some(slot) = self.slots.get_mut(index)
+      && slot.is_none()
+    {
+      *slot = Some(done);
+      self.remaining = self.remaining.saturating_sub(1);
+    }
+  }
+
+  /// Extracts all outputs in exact original changegroup order once `remaining == 0`.
+  fn into_done(self) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
+    self.slots.into_iter().collect()
+  }
+}
+
+/// Partitions `items` into byte-weighted LPT-ordered [`VerifySlice`]s: heaviest items are packed
+/// at the front so remote workers launch expensive revisions first (eliminating tail stragglers),
+/// while lighter items land at the back for fine-grained dynamic tail completion and cooperative
+/// origin-shard work-stealing (R3).
+fn slice_batch_lpt(
+  batch_seq: u64,
+  items: Vec<slates_hg::push::intake::BatchWork>,
+  quantum_slice_bytes: u64,
+  workers: usize,
+) -> Vec<VerifySlice> {
+  let mut weighted: Vec<(u64, usize, slates_hg::push::intake::BatchWork)> = items
+    .into_iter()
+    .enumerate()
+    .map(|(index, item)| (item.weight(), index, item))
+    .collect();
+  let total_weight = weighted
+    .iter()
+    .fold(0u64, |acc, (weight, _, _)| acc.saturating_add(*weight));
+  let target = compute_verify_slice_weight(quantum_slice_bytes, total_weight, workers);
+  weighted.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+  pack_weighted_slices(batch_seq, weighted, target)
+}
+
+/// Packs LPT-sorted `(weight, index, item)` entries into contiguous slices capped by `target`
+/// (with at least one item per slice).
+fn pack_weighted_slices(
+  batch_seq: u64,
+  weighted: Vec<(u64, usize, slates_hg::push::intake::BatchWork)>,
+  target: u64,
+) -> Vec<VerifySlice> {
+  let mut slices = Vec::new();
+  let mut current = Vec::new();
+  let mut current_weight = 0u64;
+  for (weight, index, item) in weighted {
+    if !current.is_empty() && current_weight.saturating_add(weight) > target {
+      slices.push(VerifySlice {
+        batch_seq,
+        weight: current_weight,
+        items: core::mem::take(&mut current),
+      });
+      current_weight = 0;
+    }
+    current_weight = current_weight.saturating_add(weight);
+    current.push((index, item));
+  }
+  if !current.is_empty() {
+    slices.push(VerifySlice {
+      batch_seq,
+      weight: current_weight,
+      items: current,
+    });
+  }
+  slices
+}
+
+/// Persistent cooperative pacing clock carried across consecutive ready slices in
+/// [`run_verify_worker`] so back-to-back slices never bypass `step_ceiling_ns()` inside one poll.
+struct VerifyWorkerPace {
+  ceiling_ns: u64,
+  ask_ns: u64,
+  turn_began: u64,
+  next_ask: u64,
+}
+
+impl VerifyWorkerPace {
+  /// Initializes pacing state for the current shard thread.
+  fn new(quantum_ns: u64) -> Self {
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
+    let ask_ns = slates_rt::futures::wake_cost_ns()
+      .unwrap_or(quantum_ns)
+      .max(quantum_ns);
+    let now = slates_rt::futures::now_ns();
+    Self {
+      ceiling_ns,
+      ask_ns,
+      turn_began: now,
+      next_ask: now.saturating_add(ask_ns),
+    }
+  }
+
+  /// Resets the turn clock after yielding or waking from a parked `recv`.
+  fn reset(&mut self) {
+    let now = slates_rt::futures::now_ns();
+    self.turn_began = now;
+    self.next_ask = now.saturating_add(self.ask_ns);
+  }
+
+  /// Yields cooperatively if `step_ceiling_ns` elapsed or another task/client waits past `ask_ns`.
+  async fn maybe_yield(&mut self) {
+    if self.ceiling_ns == 0 {
+      return;
+    }
+    let now = slates_rt::futures::now_ns();
+    if should_yield_verify_worker(
+      now,
+      self.turn_began,
+      self.ceiling_ns,
+      &mut self.next_ask,
+      self.ask_ns,
+    ) {
+      slates_rt::futures::yield_now().await;
+      self.reset();
+    }
+  }
+}
+
+/// Executes one slice's items cooperatively under `pace`, yielding at `step_ceiling_ns()` or
+/// whenever another task/client waits past the derived pacing quantum (R9).
+async fn run_verify_items_with_pace(
+  items: Vec<(usize, slates_hg::push::intake::BatchWork)>,
+  pace: &mut VerifyWorkerPace,
+) -> Vec<(usize, slates_hg::push::intake::BatchDone)> {
+  let mut out = Vec::with_capacity(items.len());
+  for (index, item) in items {
+    out.push((index, slates_hg::push::intake::verify_batch_item(item)));
+    pace.maybe_yield().await;
+  }
+  out
+}
+
+/// Executes one slice's items cooperatively on the origin shard (1-shard R8 fallback).
+async fn run_verify_items_paced(
+  items: Vec<(usize, slates_hg::push::intake::BatchWork)>,
   quantum_ns: u64,
-  batch: Vec<slates_hg::push::intake::BatchWork>,
-) -> crate::xshard::ComputeScatter<
-  slates_hg::push::intake::BatchWork,
-  slates_hg::push::intake::BatchDone,
-  fn(slates_hg::push::intake::BatchWork) -> slates_hg::push::intake::BatchDone,
-> {
-  let verify: fn(slates_hg::push::intake::BatchWork) -> slates_hg::push::intake::BatchDone =
-    slates_hg::push::intake::verify_batch_item;
-  let scatter = crate::xshard::ComputeScatter::launch_remote(
-    origin,
-    shards,
-    batch,
-    slates_hg::push::intake::BatchWork::weight,
-    verify,
-    quantum_ns,
+) -> Vec<(usize, slates_hg::push::intake::BatchDone)> {
+  let mut pace = VerifyWorkerPace::new(quantum_ns);
+  run_verify_items_with_pace(items, &mut pace).await
+}
+
+/// Evaluates cooperative yield condition for [`VerifyWorkerPace::maybe_yield`].
+fn should_yield_verify_worker(
+  now: u64,
+  turn_began: u64,
+  ceiling_ns: u64,
+  next_ask: &mut u64,
+  ask_ns: u64,
+) -> bool {
+  if now.saturating_sub(turn_began) >= ceiling_ns {
+    return true;
+  }
+  if now < *next_ask {
+    return false;
+  }
+  let waiting = slates_rt::futures::others_waiting();
+  let after_ask = slates_rt::futures::now_ns();
+  let ask_cost = after_ask.saturating_sub(now);
+  *next_ask = after_ask.saturating_add(ask_ns.max(ask_cost));
+  waiting
+}
+
+/// Persistent cooperative worker task running on one remote shard for the lifetime of a
+/// [`VerifyPool`], draining slices strictly in FIFO order (eliminating inter-batch round-robin
+/// yields and per-batch task spawns) while preserving `step_ceiling_ns()` across consecutive
+/// ready slices and exiting cleanly the instant either channel drops.
+async fn run_verify_worker(
+  worker_idx: usize,
+  mut in_rx: slates_rt::sync::ChannelReceiver<VerifySlice>,
+  out_tx: slates_rt::sync::Sender<VerifySliceDone>,
+  quantum_ns: u64,
+) {
+  let mut pace = VerifyWorkerPace::new(quantum_ns);
+  loop {
+    let slice = match in_rx.try_recv() {
+      Ok(Some(slice)) => slice,
+      Ok(None) => {
+        let Ok(slice) = in_rx.recv().await else {
+          return;
+        };
+        pace.reset();
+        slice
+      }
+      Err(_) => return,
+    };
+    let results = run_verify_items_with_pace(slice.items, &mut pace).await;
+    let done = VerifySliceDone {
+      worker_idx,
+      batch_seq: slice.batch_seq,
+      weight: slice.weight,
+      results,
+    };
+    if out_tx.try_send(done).is_err() {
+      return;
+    }
+  }
+}
+
+/// Polls `fut` once without parking; returns `Some(output)` if already ready or `None` if pending.
+async fn poll_once<F: core::future::Future + ?Sized>(
+  mut fut: core::pin::Pin<&mut F>,
+) -> Option<F::Output> {
+  core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+    core::task::Poll::Ready(out) => core::task::Poll::Ready(Some(out)),
+    core::task::Poll::Pending => core::task::Poll::Ready(None),
+  })
+  .await
+}
+
+/// Outcome of polling both an awaited target future (segment landing or zstd wave) and the
+/// shared remote-verify completion channel in one event-driven wait.
+enum TargetOrWorker<T> {
+  Target(T),
+  Worker(Result<VerifySliceDone, slates_rt::sync::SyncError<()>>),
+}
+
+/// Polls `target` and `worker_rx.recv()` together in one task registration so shard 0 wakes
+/// immediately on whichever finishes first with zero busy-spinning and zero lost wakeups.
+async fn poll_target_or_worker<F: core::future::Future>(
+  mut target: core::pin::Pin<&mut F>,
+  worker_rx: &mut slates_rt::sync::ChannelReceiver<VerifySliceDone>,
+) -> TargetOrWorker<F::Output> {
+  core::future::poll_fn(|cx| {
+    if let core::task::Poll::Ready(out) = target.as_mut().poll(cx) {
+      return core::task::Poll::Ready(TargetOrWorker::Target(out));
+    }
+    let mut recv = worker_rx.recv();
+    match core::pin::Pin::new(&mut recv).poll(cx) {
+      core::task::Poll::Ready(msg) => core::task::Poll::Ready(TargetOrWorker::Worker(msg)),
+      core::task::Poll::Pending => core::task::Poll::Pending,
+    }
+  })
+  .await
+}
+
+/// Deduplicated remote worker shards (`!= origin`) in deterministic order.
+fn remote_verify_shards(origin: u16, shards: &[u16]) -> Vec<u16> {
+  let mut remote = Vec::with_capacity(shards.len());
+  for &shard in shards {
+    if shard != origin && !remote.contains(&shard) {
+      remote.push(shard);
+    }
+  }
+  remote
+}
+
+/// Spawns one persistent [`run_verify_worker`] task on remote `shard`, returning its bounded
+/// credit slot on success or `None` on backpressure/channel capacity refusal.
+fn spawn_verify_worker_slot(
+  shard: u16,
+  worker_idx: usize,
+  out_tx: slates_rt::sync::Sender<VerifySliceDone>,
+  quantum_ns: u64,
+) -> Option<VerifyWorkerSlot> {
+  let (in_tx, in_rx) = slates_rt::sync::channel::<VerifySlice>(VERIFY_WORKER_BURST_CREDITS).ok()?;
+  let task = slates_rt::task::SpawnRequest::new(
+    Box::pin(async move {
+      run_verify_worker(worker_idx, in_rx, out_tx, quantum_ns).await;
+    }),
+    None,
   );
-  let local_items = u64::try_from(scatter.local_items()).unwrap_or(u64::MAX);
-  if local_items > 0 {
-    let _ = crate::state::with_state(|state| state.count(HG_PUSH_ORIGIN_VERIFY_ITEMS, local_items));
+  if slates_rt::registry::send_control(shard, slates_rt::control::Control::Spawn(Box::new(task)))
+    .is_err()
+  {
+    return None;
   }
-  scatter
+  Some(VerifyWorkerSlot {
+    in_tx,
+    in_flight: 0,
+    in_flight_weight: 0,
+  })
 }
 
-/// Drops any unconsumed [`PipelinedBatch`] and counts [`HG_PUSH_DISCARDED_BATCHES`].
-fn discard_pipelined(pipelined: &mut Option<PipelinedBatch>) {
-  if pipelined.take().is_some() {
-    let _ = crate::state::with_state(|state| state.count(HG_PUSH_DISCARDED_BATCHES, 1));
+/// Persistent per-push multi-shard verification pool with byte-weighted multi-credit dispatch and
+/// cooperative origin-shard work-stealing (§4.17.3, R2, R3, R8, R9).
+///
+/// On multi-shard daemons, spawns one persistent cooperative worker task per remote shard fed via
+/// bounded capacity-[`VERIFY_WORKER_CREDITS`] channels so every worker executes slices strictly in
+/// FIFO order with zero inter-batch round-robin yields and zero per-batch task spawns. While shard
+/// 0 waits for remote slices (or an in-flight `SegmentPipeline` / zstd chunk wave), it pumps ready
+/// completions, refills idle workers, and cooperatively steals tail items strictly within
+/// `step_ceiling_ns()` while `!others_waiting()`. Dropping `VerifyPool` drops all channels so
+/// every remote worker exits cleanly with zero leaks or orphaned tasks.
+#[derive(Default)]
+struct VerifyPool {
+  /// Persistent remote worker slots (empty on 1-shard daemons, R8).
+  workers: Vec<VerifyWorkerSlot>,
+  /// Shared bounded completion channel (`capacity = workers.len() * VERIFY_WORKER_CREDITS`).
+  out_rx: Option<slates_rt::sync::ChannelReceiver<VerifySliceDone>>,
+  /// Whether `workers` has already been initialized for this push.
+  initialized: bool,
+  /// Active batches in exact changegroup order (front = next batch to apply; at most 2 queued).
+  batches: VecDeque<QueuedBatch>,
+  /// Pending un-dispatched slices ordered front-to-back: older batch before newer batch, and
+  /// within each batch LPT-heaviest slices at the front with lightest items at the back.
+  pending_slices: VecDeque<VerifySlice>,
+  /// Next monotonic batch sequence number.
+  next_seq: u64,
+  /// Derived cooperative pacing quantum snapshot for workers and local fallback.
+  quantum_ns: u64,
+  /// Derived target slice weight from `archive_slice_bytes_within(STEP_QUANTUM_CEILING_NS)`.
+  quantum_slice_bytes: u64,
+}
+
+impl VerifyPool {
+  /// Lazily spawns one persistent worker per remote shard using the current shard's topology.
+  fn ensure_workers(&mut self) {
+    if self.initialized {
+      return;
+    }
+    self.initialized = true;
+    let Some((origin, shards, quantum_ns, quantum_slice_bytes)) =
+      crate::state::with_state(|state| {
+        (
+          state.shard,
+          state.shards.clone(),
+          hg_remote_quantum(state),
+          state
+            .config
+            .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
+            .max(1),
+        )
+      })
+    else {
+      return;
+    };
+    self.quantum_ns = quantum_ns;
+    self.quantum_slice_bytes = quantum_slice_bytes;
+    let remote = remote_verify_shards(origin, &shards);
+    if remote.is_empty() {
+      return;
+    }
+    let out_cap = remote
+      .len()
+      .saturating_mul(VERIFY_WORKER_BURST_CREDITS)
+      .max(1);
+    let Ok((out_tx, out_rx)) = slates_rt::sync::channel::<VerifySliceDone>(out_cap) else {
+      return;
+    };
+    for shard in remote {
+      let worker_idx = self.workers.len();
+      if let Some(slot) = spawn_verify_worker_slot(shard, worker_idx, out_tx.clone(), quantum_ns) {
+        self.workers.push(slot);
+      }
+    }
+    if !self.workers.is_empty() {
+      self.out_rx = Some(out_rx);
+    }
+  }
+
+  /// Whether this pool has active remote worker shards (false on 1-shard R8 daemons).
+  fn has_remote_workers(&self) -> bool {
+    !self.workers.is_empty()
+  }
+
+  /// Total slices currently in flight across all remote workers.
+  fn total_in_flight(&self) -> usize {
+    self
+      .workers
+      .iter()
+      .fold(0usize, |acc, worker| acc.saturating_add(worker.in_flight))
+  }
+
+  /// Whether the front queued batch has received every item's verified output.
+  fn front_is_ready(&self) -> bool {
+    self
+      .batches
+      .front()
+      .is_some_and(|batch| batch.remaining == 0)
+  }
+
+  /// Expected cursor of the front queued batch (if speculative).
+  fn front_expected(&self) -> Option<&slates_hg::push::intake::NextBatchCursor> {
+    self
+      .batches
+      .front()
+      .and_then(|batch| batch.expected.as_ref())
+  }
+
+  /// Takes the continuation cursor of the front queued batch so batch `k + 1` launches once.
+  fn take_front_next_cursor(&mut self) -> Option<slates_hg::push::intake::NextBatchCursor> {
+    self
+      .batches
+      .front_mut()
+      .and_then(|batch| batch.next_cursor.take())
+  }
+
+  /// Enqueues `batch` in exact changegroup order, slicing it LPT-first and pumping workers.
+  fn enqueue_batch(
+    &mut self,
+    items: Vec<slates_hg::push::intake::BatchWork>,
+    expected: Option<slates_hg::push::intake::NextBatchCursor>,
+    next_cursor: Option<slates_hg::push::intake::NextBatchCursor>,
+  ) {
+    self.ensure_workers();
+    let seq = self.next_seq;
+    self.next_seq = self.next_seq.saturating_add(1);
+    let batch = QueuedBatch::new(seq, items.len(), expected, next_cursor);
+    self.batches.push_back(batch);
+    if self.workers.is_empty() {
+      let indexed = items.into_iter().enumerate().collect();
+      self.pending_slices.push_back(VerifySlice {
+        batch_seq: seq,
+        weight: 0,
+        items: indexed,
+      });
+      return;
+    }
+    let slices = slice_batch_lpt(seq, items, self.quantum_slice_bytes, self.workers.len());
+    self.pending_slices.extend(slices);
+    let _ = self.pump();
+  }
+
+  /// Records one completed remote slice, decrementing worker credits even if the batch was
+  /// discarded so bounded channel invariants stay exact across speculative discards.
+  fn apply_worker_done(&mut self, done: VerifySliceDone) {
+    if let Some(worker) = self.workers.get_mut(done.worker_idx) {
+      worker.in_flight = worker.in_flight.saturating_sub(1);
+      worker.in_flight_weight = worker.in_flight_weight.saturating_sub(done.weight);
+    }
+    if let Some(batch) = self
+      .batches
+      .iter_mut()
+      .find(|batch| batch.seq == done.batch_seq)
+    {
+      for (index, item) in done.results {
+        batch.place(index, item);
+      }
+    }
+  }
+
+  /// Returns the index of the byte-lightest remote worker with free credit below `credit_cap`.
+  fn lightest_free_worker(&self, credit_cap: usize) -> Option<usize> {
+    self
+      .workers
+      .iter()
+      .enumerate()
+      .filter(|(_, worker)| worker.in_flight < credit_cap)
+      .min_by_key(|(idx, worker)| (worker.in_flight_weight, worker.in_flight, *idx))
+      .map(|(idx, _)| idx)
+  }
+
+  /// Non-blockingly drains all completed remote slices and refills every idle worker up to
+  /// [`VERIFY_WORKER_CREDITS`]. Returns `false` only if the completion channel closed.
+  fn pump(&mut self) -> bool {
+    self.pump_with_cap(VERIFY_WORKER_CREDITS)
+  }
+
+  /// Non-blockingly drains completions and burst-feeds remote workers up to
+  /// [`VERIFY_WORKER_BURST_CREDITS`] right before synchronous owner-shard `apply_batch` /
+  /// `segments_pipelined` phases so workers never run dry while shard 0 is busy applying rows.
+  fn pump_burst(&mut self) -> bool {
+    self.pump_with_cap(VERIFY_WORKER_BURST_CREDITS)
+  }
+
+  /// Drains completed remote slices and dispatches pending slices up to `credit_cap` per worker.
+  fn pump_with_cap(&mut self, credit_cap: usize) -> bool {
+    if !self.drain_ready_completions() {
+      return false;
+    }
+    self.dispatch_ready_slices(credit_cap)
+  }
+
+  /// Drains all currently queued completions from `self.out_rx` without parking.
+  fn drain_ready_completions(&mut self) -> bool {
+    loop {
+      let Some(out_rx) = self.out_rx.as_mut() else {
+        return true;
+      };
+      match out_rx.try_recv() {
+        Ok(Some(done)) => self.apply_worker_done(done),
+        Ok(None) => return true,
+        Err(_) => {
+          self.out_rx = None;
+          return false;
+        }
+      }
+    }
+  }
+
+  /// Sends pending slices to remote workers with available credit below `credit_cap`, picking the
+  /// byte-lightest worker first so heavy slices balance evenly across all remote shards.
+  fn dispatch_ready_slices(&mut self, credit_cap: usize) -> bool {
+    let mut dispatched: u64 = 0;
+    while let Some(worker_idx) = self.lightest_free_worker(credit_cap) {
+      let Some(slice) = self.pending_slices.pop_front() else {
+        break;
+      };
+      let weight = slice.weight;
+      let Some(worker) = self.workers.get_mut(worker_idx) else {
+        self.pending_slices.push_front(slice);
+        break;
+      };
+      match worker.in_tx.try_send(slice) {
+        Ok(()) => {
+          worker.in_flight = worker.in_flight.saturating_add(1);
+          worker.in_flight_weight = worker.in_flight_weight.saturating_add(weight);
+          dispatched = dispatched.saturating_add(1);
+        }
+        Err(err) => {
+          let closed = matches!(err, slates_rt::sync::SyncError::Closed(_));
+          self.pending_slices.push_front(unpack_send_error(err));
+          if closed {
+            return false;
+          }
+          break;
+        }
+      }
+    }
+    if dispatched > 0 {
+      let _ = crate::state::with_state(|state| {
+        state.count(crate::xshard::COMPUTE_SCATTER_REMOTE_CHUNKS, dispatched);
+      });
+    }
+    true
+  }
+
+  /// Drops all queued batches and un-dispatched slices (counting speculative discards in
+  /// [`HG_PUSH_DISCARDED_BATCHES`]), keeping remote worker credit tracking intact for any
+  /// already-in-flight slices that will still arrive on `out_rx`.
+  fn discard_all_and_count(&mut self) {
+    let discarded = self
+      .batches
+      .drain(..)
+      .filter(|batch| batch.expected.is_some())
+      .count();
+    self.pending_slices.clear();
+    if discarded > 0 {
+      let count = u64::try_from(discarded).unwrap_or(u64::MAX);
+      let _ = crate::state::with_state(|state| state.count(HG_PUSH_DISCARDED_BATCHES, count));
+    }
+  }
+
+  /// Index of the stealable slice inside `self.pending_slices`, preferring the tail of the front
+  /// batch first and otherwise stealing from the back of the next batch only while strictly more
+  /// than `workers.len() * VERIFY_WORKER_CREDITS` slices remain pending so remote workers stay
+  /// fully fed across the upcoming `apply_batch` / `segments_pipelined` phase.
+  fn stealable_slice_pos(&self) -> Option<usize> {
+    let front_seq = self.batches.front()?.seq;
+    if let Some(front_pos) = self
+      .pending_slices
+      .iter()
+      .rposition(|slice| slice.batch_seq == front_seq)
+    {
+      return Some(front_pos);
+    }
+    let reserve = self.workers.len().saturating_mul(VERIFY_WORKER_CREDITS);
+    if self.pending_slices.len() > reserve {
+      return self.pending_slices.len().checked_sub(1);
+    }
+    None
+  }
+
+  /// Pops one single item from the back of the chosen stealable slice.
+  fn pop_stealable_item(&mut self) -> Option<(u64, usize, slates_hg::push::intake::BatchWork)> {
+    let pos = self.stealable_slice_pos()?;
+    let slice = self.pending_slices.get_mut(pos)?;
+    let (index, work) = slice.items.pop()?;
+    let batch_seq = slice.batch_seq;
+    slice.weight = slice.weight.saturating_sub(work.weight());
+    if slice.items.is_empty() {
+      self.pending_slices.remove(pos);
+    }
+    Some((batch_seq, index, work))
+  }
+
+  /// Cooperatively steals and verifies one single item on shard 0, placing its result directly
+  /// into its owning [`QueuedBatch`].
+  fn steal_one_item(&mut self) -> bool {
+    let Some((batch_seq, index, work)) = self.pop_stealable_item() else {
+      return false;
+    };
+    let done = slates_hg::push::intake::verify_batch_item(work);
+    if let Some(batch) = self.batches.iter_mut().find(|batch| batch.seq == batch_seq) {
+      batch.place(index, done);
+    }
+    true
+  }
+
+  /// Runs one cooperative shard-0 stealing turn bounded by `ceiling_ns` and `!waiting()`, pumping
+  /// remote workers after every single stolen item and stopping immediately once `front_is_ready`.
+  /// Returns `Some((stolen_items, should_yield))`, or `None` if remote workers closed.
+  fn steal_front_turn(
+    &mut self,
+    ceiling_ns: u64,
+    now: impl Fn() -> u64,
+    waiting: impl Fn() -> bool,
+  ) -> Option<(u64, bool)> {
+    let began = now();
+    let mut stolen = 0u64;
+    while self.stealable_slice_pos().is_some() {
+      if waiting() {
+        return Some((stolen, true));
+      }
+      if !self.steal_one_item() {
+        break;
+      }
+      stolen = stolen.saturating_add(1);
+      if !self.pump() {
+        return None;
+      }
+      if self.front_is_ready() {
+        return Some((stolen, false));
+      }
+      if now().saturating_sub(began) >= ceiling_ns {
+        return Some((stolen, true));
+      }
+    }
+    Some((stolen, false))
+  }
+
+  /// Records non-vacuity [`HG_PUSH_ORIGIN_STOLEN_ITEMS`] when `stolen > 0`.
+  fn record_stolen(stolen: u64) {
+    if stolen > 0 {
+      let _ = crate::state::with_state(|state| state.count(HG_PUSH_ORIGIN_STOLEN_ITEMS, stolen));
+    }
+  }
+
+  /// Pops the completed front batch and returns its verified items in exact original order.
+  fn pop_front_done(&mut self) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
+    self.batches.pop_front()?.into_done()
+  }
+
+  /// Awaits one remote worker completion event on `self.out_rx` (guarded against deadlocks when
+  /// zero slices are in flight).
+  async fn await_one_completion(&mut self) -> bool {
+    if self.total_in_flight() == 0 {
+      return false;
+    }
+    let Some(out_rx) = self.out_rx.as_mut() else {
+      return false;
+    };
+    let Ok(done) = out_rx.recv().await else {
+      self.out_rx = None;
+      return false;
+    };
+    self.apply_worker_done(done);
+    true
+  }
+
+  /// Executes the front batch cooperatively on shard 0 (1-shard R8 mode or backpressure fallback)
+  /// and records [`HG_PUSH_ORIGIN_VERIFY_ITEMS`].
+  async fn finish_front_local(&mut self) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
+    let front_seq = self.batches.front()?.seq;
+    let mut local_items = Vec::new();
+    while self
+      .pending_slices
+      .front()
+      .is_some_and(|slice| slice.batch_seq == front_seq)
+    {
+      if let Some(slice) = self.pending_slices.pop_front() {
+        local_items.extend(slice.items);
+      }
+    }
+    let count = u64::try_from(local_items.len()).unwrap_or(u64::MAX);
+    if count > 0 {
+      let _ = crate::state::with_state(|state| state.count(HG_PUSH_ORIGIN_VERIFY_ITEMS, count));
+    }
+    let results = run_verify_items_paced(local_items, self.quantum_ns).await;
+    if let Some(batch) = self.batches.front_mut() {
+      for (index, done) in results {
+        batch.place(index, done);
+      }
+    }
+    self.pop_front_done()
+  }
+
+  /// Awaits the front batch in exact changegroup order while keeping remote workers continuously
+  /// fed and cooperatively stealing tail items on shard 0 strictly within `step_ceiling_ns()`
+  /// whenever `!others_waiting()`.
+  async fn await_front_batch(
+    &mut self,
+    allow_steal: bool,
+  ) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
+    if self.workers.is_empty() {
+      return self.finish_front_local().await;
+    }
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(self.quantum_ns);
+    loop {
+      if !self.pump() {
+        return None;
+      }
+      if self.front_is_ready() {
+        return self.pop_front_done();
+      }
+      if allow_steal && self.stealable_slice_pos().is_some() {
+        let (stolen, yielded) = self.steal_front_turn(
+          ceiling_ns,
+          slates_rt::futures::now_ns,
+          slates_rt::futures::others_waiting,
+        )?;
+        Self::record_stolen(stolen);
+        if self.front_is_ready() {
+          return self.pop_front_done();
+        }
+        if yielded {
+          slates_rt::futures::yield_now().await;
+          continue;
+        }
+      }
+      if !self.await_one_completion().await {
+        return None;
+      }
+    }
+  }
+
+  /// Runs one cooperative stealing pass while `target` remains pending, returning `Some(output)`
+  /// the instant `target` resolves, or `None` once no stealable work remains or `ceiling_ns` /
+  /// `others_waiting()` requests a yield.
+  async fn steal_while_target_pending<F: core::future::Future>(
+    &mut self,
+    mut target: core::pin::Pin<&mut F>,
+    ceiling_ns: u64,
+  ) -> Option<F::Output> {
+    let began = slates_rt::futures::now_ns();
+    let mut stolen = 0u64;
+    while self.stealable_slice_pos().is_some() {
+      if slates_rt::futures::others_waiting() {
+        Self::record_stolen(stolen);
+        slates_rt::futures::yield_now().await;
+        return poll_once(target.as_mut()).await;
+      }
+      if !self.steal_one_item() {
+        break;
+      }
+      stolen = stolen.saturating_add(1);
+      let _ = self.pump();
+      if let Some(out) = poll_once(target.as_mut()).await {
+        Self::record_stolen(stolen);
+        return Some(out);
+      }
+      if slates_rt::futures::now_ns().saturating_sub(began) >= ceiling_ns {
+        Self::record_stolen(stolen);
+        slates_rt::futures::yield_now().await;
+        return poll_once(target.as_mut()).await;
+      }
+    }
+    Self::record_stolen(stolen);
+    None
+  }
+
+  /// Awaits `target` (e.g. `SegmentPipeline` store landing or remote zstd chunk wave) while
+  /// keeping remote verify workers fed via dual event-driven polling and cooperatively stealing
+  /// tail verify items on shard 0 strictly within `step_ceiling_ns()`.
+  async fn await_while_pumping_and_stealing<F: core::future::Future>(
+    &mut self,
+    mut target: core::pin::Pin<&mut F>,
+    allow_steal: bool,
+  ) -> F::Output {
+    if self.workers.is_empty() {
+      return target.await;
+    }
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(self.quantum_ns);
+    loop {
+      let _ = self.pump();
+      if let Some(out) = poll_once(target.as_mut()).await {
+        return out;
+      }
+      if allow_steal
+        && self.stealable_slice_pos().is_some()
+        && let Some(out) = self
+          .steal_while_target_pending(target.as_mut(), ceiling_ns)
+          .await
+      {
+        return out;
+      }
+      if self.total_in_flight() == 0 {
+        return target.await;
+      }
+      let Some(out_rx) = self.out_rx.as_mut() else {
+        return target.await;
+      };
+      match poll_target_or_worker(target.as_mut(), out_rx).await {
+        TargetOrWorker::Target(out) => return out,
+        TargetOrWorker::Worker(Ok(done)) => self.apply_worker_done(done),
+        TargetOrWorker::Worker(Err(_)) => {
+          self.out_rx = None;
+          return target.await;
+        }
+      }
+    }
   }
 }
 
-/// Deterministically prepares and launches batch `k + 1` onto remote shards (`launch_remote`) so
-/// worker shards stay continuously saturated while shard 0 applies batch `k`, finishes LSM
-/// merges, and lands segments (R8: skipped on single-shard daemons).
-fn launch_pipelined_next(
+/// Deterministically prepares and enqueues batch `k + 1` onto `verify_pool` so remote worker
+/// shards stay continuously saturated across owner-shard `apply_batch`, LSM merges, and
+/// `segments_pipelined` (R8: skipped on single-shard daemons).
+fn enqueue_pipelined_next(
+  verify_pool: &mut VerifyPool,
   taking: &Taking,
   room: &Admission,
   in_flight_bytes: u64,
   cursor: slates_hg::push::intake::NextBatchCursor,
-) -> Option<PipelinedBatch> {
-  let prepared = crate::state::with_state(|state| {
-    if state.shards.len() < 2 {
-      return None;
-    }
-    let (batch, next_cursor) =
-      taking.prepare_batch_from_cursor(state, room, in_flight_bytes, &cursor)?;
-    Some((
-      state.shard,
-      state.shards.clone(),
-      hg_remote_quantum(state),
-      batch,
-      next_cursor,
-    ))
+) {
+  if !verify_pool.has_remote_workers() || verify_pool.batches.len() >= VERIFY_MAX_QUEUED_BATCHES {
+    return;
+  }
+  let Some((batch, next_cursor)) = crate::state::with_state(|state| {
+    taking.prepare_batch_from_cursor(state, room, in_flight_bytes, &cursor)
   })
-  .flatten()?;
-  let (origin, shards, quantum_ns, batch, next_cursor) = prepared;
-  let scatter = launch_verify_remote(origin, &shards, quantum_ns, batch);
-  Some(PipelinedBatch {
-    expected: cursor,
-    scatter,
-    next_cursor,
-  })
+  .flatten() else {
+    return;
+  };
+  verify_pool.enqueue_batch(batch, Some(cursor), next_cursor);
 }
 
 /// Cooperatively drains any active size-tiered LSM compaction steps on `taking`'s fork without
-/// touching `stage` or discarding an in-flight [`PipelinedBatch`], overlapping LSM compaction on
-/// shard 0 with remote verification on shards 1..N.
-async fn drain_pending_merges(taking: &mut Taking, lend: u64) -> Option<Result<(), IntakeRefused>> {
+/// touching `stage` or discarding queued [`VerifyPool`] batches, pumping workers between yields.
+async fn drain_pending_merges(
+  taking: &mut Taking,
+  lend: u64,
+  verify_pool: &mut VerifyPool,
+) -> Option<Result<(), IntakeRefused>> {
   while taking.is_merging() {
+    let _ = verify_pool.pump();
     let more = crate::state::with_state(|state| taking.drain_merge_slice(state, lend)).flatten()?;
     match more {
       Ok(true) => slates_rt::futures::yield_now().await,
@@ -4875,129 +5724,153 @@ async fn drain_pending_merges(taking: &mut Taking, lend: u64) -> Option<Result<(
   Some(Ok(()))
 }
 
-/// Acquires verified results for the next batch via remote-only scatter, launching batch `k + 1`
-/// onto remote shards BEFORE awaiting batch `k` so worker shards see zero inter-batch bubbles
-/// while keeping at most two batches in flight.
+/// Acquires verified results for the next batch via [`VerifyPool`], launching batch `k + 1`
+/// BEFORE awaiting batch `k` so worker shards stay continuously fed while shard 0 steals tail
+/// items cooperatively when blocked.
 async fn next_verified_batch(
   taking: &Taking,
   room: &Admission,
   in_flight_bytes: u64,
-  pipelined: &mut Option<PipelinedBatch>,
+  verify_pool: &mut VerifyPool,
 ) -> Option<Option<Vec<slates_hg::push::intake::BatchDone>>> {
-  if let Some(pending) = pipelined.take() {
-    if taking.matches_cursor(&pending.expected) {
+  if let Some(expected) = verify_pool.front_expected() {
+    if taking.matches_cursor(expected) {
       crate::state::with_state(|state| state.count(HG_PUSH_PIPELINED_BATCHES, 1))?;
-      if let Some(cursor) = pending.next_cursor {
-        *pipelined = launch_pipelined_next(taking, room, in_flight_bytes, cursor);
+      if let Some(cursor) = verify_pool.take_front_next_cursor() {
+        enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
       }
-      let done = pending.scatter.finish().await?;
+      let done = verify_pool.await_front_batch(true).await?;
       return Some(Some(done));
     }
-    crate::state::with_state(|state| state.count(HG_PUSH_DISCARDED_BATCHES, 1))?;
+    verify_pool.discard_all_and_count();
   }
-  let (origin, shards, quantum_ns, prepared) = crate::state::with_state(|state| {
-    (
-      state.shard,
-      state.shards.clone(),
-      hg_remote_quantum(state),
-      taking.prepare_batch_pipelined(state, room, in_flight_bytes),
-    )
-  })?;
+  let prepared =
+    crate::state::with_state(|state| taking.prepare_batch_pipelined(state, room, in_flight_bytes))?;
   let Some((batch, next_cursor)) = prepared else {
     return Some(None);
   };
-  let scatter = launch_verify_remote(origin, &shards, quantum_ns, batch);
-  if let Some(cursor) = next_cursor {
-    *pipelined = launch_pipelined_next(taking, room, in_flight_bytes, cursor);
+  verify_pool.enqueue_batch(batch, None, next_cursor);
+  if let Some(cursor) = verify_pool.take_front_next_cursor() {
+    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
   }
-  let done = scatter.finish().await?;
+  let done = verify_pool.await_front_batch(true).await?;
   Some(Some(done))
 }
 
-/// Commits `done` on the owner shard, pipelines any cut segments, and handles any intake refusal
-/// (discarding an in-flight `pipelined` batch only on refusal or segment failure).
+/// Pre-launches batch `k + 2` onto `verify_pool` right after `apply_batch(k)` succeeds (before
+/// `segments_pipelined` runs) so remote worker shards stay continuously saturated across segment
+/// chunking, homing, and buffered store landing; discards stale speculative work if batch `k`
+/// stopped early mid-group.
+fn prelaunch_after_apply(
+  taking: &Taking,
+  room: &Admission,
+  in_flight_bytes: u64,
+  verify_pool: &mut VerifyPool,
+) {
+  let Some(expected) = verify_pool.front_expected() else {
+    return;
+  };
+  if !taking.matches_cursor_stage(expected) {
+    verify_pool.discard_all_and_count();
+    return;
+  }
+  if let Some(cursor) = verify_pool.take_front_next_cursor() {
+    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
+  }
+}
+
+/// Commits `done` on the owner shard, pre-launches the next speculative batch before segment
+/// landing, pipelines any cut segments, and handles any intake refusal.
 async fn apply_and_pipeline_batch(
   repository: RepositoryId,
   taking: &mut Taking,
   (lend, done): (u64, Vec<slates_hg::push::intake::BatchDone>),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline, pipelined, unsynced): (
+  (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
     &mut SegmentPipeline,
-    &mut Option<PipelinedBatch>,
+    &mut VerifyPool,
     &mut bool,
   ),
 ) -> Option<Result<(), PushOutcome>> {
   if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
-    discard_pipelined(pipelined);
+    verify_pool.discard_all_and_count();
     return Some(Err(outcome));
   }
+  // Burst-feed queued batch `k + 1` into remote workers before synchronous `apply_batch(k)` so
+  // remote shards stay 100% saturated while shard 0 inserts rows and runs LSM merges.
+  let _ = verify_pool.pump_burst();
   let (applied, entered_files) = crate::state::with_state(|state| {
     let res = taking.apply_batch(state, lend, room, done);
     let entered = taking.maybe_init_tip_retain(state, room);
     res.map(|res| (res, entered))
   })
   .flatten()?;
+  if applied.is_ok() && !entered_files {
+    prelaunch_after_apply(taking, room, pipeline.in_flight_bytes(), verify_pool);
+    let _ = verify_pool.pump_burst();
+  }
   if let Err(outcome) = segments_pipelined(
     repository,
     taking,
     (room, *admitted),
-    (run, pipeline, unsynced),
+    (run, pipeline, verify_pool, unsynced),
   )
   .await?
   {
-    discard_pipelined(pipelined);
+    verify_pool.discard_all_and_count();
     return Some(Err(outcome));
   }
   if entered_files
     && let Err(outcome) = release_older_manifests(pipeline, taking, room, run).await?
   {
-    discard_pipelined(pipelined);
+    verify_pool.discard_all_and_count();
     return Some(Err(outcome));
   }
   if let Err(refused) = applied {
-    discard_pipelined(pipelined);
+    verify_pool.discard_all_and_count();
     return handle_step_refusal(
       repository,
       (taking, refused),
       (room, admitted),
-      (run, pipeline),
+      (run, pipeline, verify_pool),
     )
     .await;
   }
+  let _ = verify_pool.pump();
   Some(Ok(()))
 }
 
 /// Runs one multi-shard parallel verification batch if `taking` is at a batchable stage,
-/// draining any pending LSM merge first without discarding `pipelined`, overlapping remote batch
-/// `k + 1` verification with owner-shard `apply_batch` and `segments_pipelined`.
+/// draining any pending LSM merge first without discarding `verify_pool`, overlapping remote batch
+/// verification with owner-shard `apply_batch` and `segments_pipelined`.
 async fn try_batch_step(
   repository: RepositoryId,
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline, pipelined, unsynced): (
+  (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
     &mut SegmentPipeline,
-    &mut Option<PipelinedBatch>,
+    &mut VerifyPool,
     &mut bool,
   ),
 ) -> Option<Result<bool, PushOutcome>> {
-  if let Err(refused) = drain_pending_merges(taking, lend).await? {
-    discard_pipelined(pipelined);
+  if let Err(refused) = drain_pending_merges(taking, lend, verify_pool).await? {
+    verify_pool.discard_all_and_count();
     return Some(
       handle_step_refusal(
         repository,
         (taking, refused),
         (room, admitted),
-        (run, pipeline),
+        (run, pipeline, verify_pool),
       )
       .await?
       .map(|()| true),
     );
   }
   let in_flight_bytes = pipeline.in_flight_bytes();
-  let Some(done) = next_verified_batch(taking, room, in_flight_bytes, pipelined).await? else {
+  let Some(done) = next_verified_batch(taking, room, in_flight_bytes, verify_pool).await? else {
     return Some(Ok(false));
   };
   if let Err(outcome) = apply_and_pipeline_batch(
@@ -5005,7 +5878,7 @@ async fn try_batch_step(
     taking,
     (lend, done),
     (room, admitted),
-    (run, pipeline, pipelined, unsynced),
+    (run, pipeline, verify_pool, unsynced),
   )
   .await?
   {
@@ -5022,7 +5895,12 @@ async fn step_serial_slice(
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
+  (run, pipeline, verify_pool, unsynced): (
+    &mut super::hg_run::Run,
+    &mut SegmentPipeline,
+    &mut VerifyPool,
+    &mut bool,
+  ),
 ) -> Option<Result<bool, PushOutcome>> {
   let (stepped, entered_files) = crate::state::with_state(|state| {
     let res = taking.slice(state, lend, room);
@@ -5037,7 +5915,7 @@ async fn step_serial_slice(
     repository,
     taking,
     (room, *admitted),
-    (run, pipeline, unsynced),
+    (run, pipeline, verify_pool, unsynced),
   )
   .await?
   {
@@ -5052,7 +5930,7 @@ async fn step_serial_slice(
     repository,
     (taking, stepped),
     (room, admitted),
-    (run, pipeline, unsynced),
+    (run, pipeline, verify_pool, unsynced),
   )
   .await
 }
@@ -5062,7 +5940,12 @@ async fn settle_serial_outcome(
   repository: RepositoryId,
   (taking, stepped): (&mut Taking, Result<Stepped, IntakeRefused>),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
+  (run, pipeline, verify_pool, unsynced): (
+    &mut super::hg_run::Run,
+    &mut SegmentPipeline,
+    &mut VerifyPool,
+    &mut bool,
+  ),
 ) -> Option<Result<bool, PushOutcome>> {
   match stepped {
     Ok(Stepped::More) => {
@@ -5070,12 +5953,12 @@ async fn settle_serial_outcome(
       Some(Ok(false))
     }
     Ok(Stepped::Done) => Some(
-      flush_all_segments(pipeline, taking, room, run)
+      flush_all_segments((pipeline, verify_pool), taking, room, run)
         .await?
         .map(|()| true),
     ),
     Ok(Stepped::Store) => {
-      if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
+      if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
         return Some(Err(outcome));
       }
       store_wants_answered(taking, repository, unsynced).await?;
@@ -5087,7 +5970,7 @@ async fn settle_serial_outcome(
         repository,
         (taking, refused),
         (room, admitted),
-        (run, pipeline),
+        (run, pipeline, verify_pool),
       )
       .await?
       .map(|()| false),
@@ -5095,9 +5978,9 @@ async fn settle_serial_outcome(
   }
 }
 
-/// `take_sliced`'s steps: deterministic remote-only verification batches where eligible, falling
-/// back to a serial slice for single-unit/pending/store-wait steps, homing and pipelining each cut
-/// segment buffered until the intake is done.
+/// `take_sliced`'s steps: deterministic multi-credit remote verification with cooperative shard-0
+/// work-stealing where eligible, falling back to a serial slice for single-unit/pending/store-wait
+/// steps, homing and pipelining each cut segment buffered until the intake is done.
 async fn stepped_to_end(
   repository: RepositoryId,
   taking: &mut Taking,
@@ -5106,36 +5989,37 @@ async fn stepped_to_end(
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
   let mut pipeline = SegmentPipeline::default();
-  let mut pipelined: Option<PipelinedBatch> = None;
+  let mut verify_pool = VerifyPool::default();
   let mut unsynced_buffered = false;
   loop {
     if let Err(outcome) = flush_ready_segments(&mut pipeline, taking, room, run).await? {
-      discard_pipelined(&mut pipelined);
+      verify_pool.discard_all_and_count();
       return Some(Err(outcome));
     }
+    let _ = verify_pool.pump();
     match try_batch_step(
       repository,
       taking,
       lend,
       (room, admitted),
-      (run, &mut pipeline, &mut pipelined, &mut unsynced_buffered),
+      (run, &mut pipeline, &mut verify_pool, &mut unsynced_buffered),
     )
     .await?
     {
       Ok(true) => continue,
       Ok(false) => {}
       Err(outcome) => {
-        discard_pipelined(&mut pipelined);
+        verify_pool.discard_all_and_count();
         return Some(Err(outcome));
       }
     }
-    discard_pipelined(&mut pipelined);
+    verify_pool.discard_all_and_count();
     match step_serial_slice(
       repository,
       taking,
       lend,
       (room, admitted),
-      (run, &mut pipeline, &mut unsynced_buffered),
+      (run, &mut pipeline, &mut verify_pool, &mut unsynced_buffered),
     )
     .await?
     {
@@ -5153,19 +6037,25 @@ async fn segments_pipelined(
   repository: RepositoryId,
   taking: &mut Taking,
   (room, admitted): (&mut Admission, u64),
-  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
+  (run, pipeline, verify_pool, unsynced): (
+    &mut super::hg_run::Run,
+    &mut SegmentPipeline,
+    &mut VerifyPool,
+    &mut bool,
+  ),
 ) -> Option<Result<(), PushOutcome>> {
   while let Some(segment) = taking.take_segment() {
     if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
       return Some(Err(outcome));
     }
+    let _ = verify_pool.pump();
     run.admission_held(admitted.saturating_sub(room.left()));
     if let Err(outcome) = start_segment_land(
       repository,
       taking,
       segment,
       (room, run),
-      (pipeline, unsynced),
+      (pipeline, verify_pool, unsynced),
     )
     .await?
     {
@@ -5223,7 +6113,7 @@ async fn settle_segment_sync(
 /// Ensures `pipeline` has a free FIFO slot and `room` can absorb `section_bytes` by draining
 /// completed segments non-blockingly and awaiting oldest in-flight segments only when needed.
 async fn make_pipeline_room(
-  pipeline: &mut SegmentPipeline,
+  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
@@ -5233,7 +6123,7 @@ async fn make_pipeline_room(
     return Some(Err(outcome));
   }
   while pipeline.is_full() || (room.left() < section_bytes && !pipeline.is_empty()) {
-    if let Err(outcome) = flush_oldest_segment(pipeline, taking, room, run).await? {
+    if let Err(outcome) = flush_oldest_segment((pipeline, verify_pool), taking, room, run).await? {
       return Some(Err(outcome));
     }
   }
@@ -5260,10 +6150,10 @@ async fn dispatch_segment_land(
   mut held: super::hg_run::HeldSegment,
   (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
-  pipeline: &mut SegmentPipeline,
+  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
 ) -> Option<SegmentDispatch> {
   if must_sync {
-    if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
+    if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
       release_orphan_held(&mut held, false);
       return Some(SegmentDispatch::Refused(outcome));
     }
@@ -5273,7 +6163,9 @@ async fn dispatch_segment_land(
     .section_bytes()
     .into_iter()
     .fold(0u64, u64::saturating_add);
-  if let Err(outcome) = make_pipeline_room(pipeline, taking, room, run, section_bytes).await? {
+  if let Err(outcome) =
+    make_pipeline_room((pipeline, verify_pool), taking, room, run, section_bytes).await?
+  {
     release_orphan_held(&mut held, false);
     return Some(SegmentDispatch::Refused(outcome));
   }
@@ -5302,19 +6194,21 @@ async fn start_segment_land(
   taking: &mut Taking,
   segment: PushSegment,
   (room, run): (&mut Admission, &mut super::hg_run::Run),
-  (pipeline, unsynced): (&mut SegmentPipeline, &mut bool),
+  (pipeline, verify_pool, unsynced): (&mut SegmentPipeline, &mut VerifyPool, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
-  let mut held = match prepare_held_segment(repository, taking, &segment).await? {
+  let mut held = match prepare_held_segment(repository, taking, &segment, verify_pool).await? {
     Ok(held) => held,
     Err(outcome) => return Some(Err(outcome)),
   };
   let PushSegment {
     contents, charged, ..
   } = segment;
+  let _ = verify_pool.pump();
   if let Err(refused) = sections_homed(run, &mut held).await? {
     return Some(Err(refused));
   }
+  let _ = verify_pool.pump();
   let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
     release_orphan_held(&mut held, true);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
@@ -5328,7 +6222,7 @@ async fn start_segment_land(
     held,
     (contents, charged),
     (taking, room, run),
-    pipeline,
+    (pipeline, verify_pool),
   )
   .await?
   {
@@ -5379,9 +6273,12 @@ async fn finish_segment_chunks(
   prelaunched: Option<PrelaunchedChunkWave>,
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   costs: &mut vcs_store::TurnCosts,
+  verify_pool: &mut VerifyPool,
 ) -> Option<Option<super::hg_run::Chunks>> {
   match prelaunched {
-    Some(first_wave) => finish_chunked_scattered(first_wave, (texts, slice), costs).await,
+    Some(first_wave) => {
+      finish_chunked_scattered(first_wave, (texts, slice), costs, verify_pool).await
+    }
     None => chunked_paced((texts, slice), costs).await,
   }
 }
@@ -5393,6 +6290,7 @@ async fn prepare_held_segment(
   repository: RepositoryId,
   taking: &mut Taking,
   segment: &PushSegment,
+  verify_pool: &mut VerifyPool,
 ) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
   let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   let Taking {
@@ -5409,12 +6307,19 @@ async fn prepare_held_segment(
     return unlanded();
   };
   let prelaunched = launch_chunk_first_wave(&segment.texts, slice).await?;
+  let _ = verify_pool.pump();
   let written = match record_segment_bytes(intake, segment, *room, record_costs).await? {
     Ok(written) => written,
     Err(outcome) => return Some(Err(outcome)),
   };
-  let Some(chunks) =
-    finish_segment_chunks(prelaunched, (&segment.texts, slice), chunk_costs).await?
+  let _ = verify_pool.pump();
+  let Some(chunks) = finish_segment_chunks(
+    prelaunched,
+    (&segment.texts, slice),
+    chunk_costs,
+    verify_pool,
+  )
+  .await?
   else {
     return unlanded();
   };
@@ -5642,7 +6547,8 @@ async fn release_older_manifests(
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
+  let mut empty_pool = VerifyPool::default();
+  if let Err(outcome) = flush_all_segments((pipeline, &mut empty_pool), taking, room, run).await? {
     return Some(Err(outcome));
   }
   let older = crate::state::with_state(|state| select_older_manifests(state, run.contents()))?;
@@ -6091,15 +6997,21 @@ async fn launch_chunk_first_wave(
 }
 
 /// Completes a pre-launched wave 0 and any remaining chunk waves for a segment, counting exact
-/// compression telemetry identical to [`chunked_scattered`].
+/// compression telemetry identical to [`chunked_scattered`] while keeping `verify_pool` workers
+/// fed and cooperatively stealing tail verify items on shard 0 while remote shards compress.
 async fn finish_chunked_scattered(
   first: PrelaunchedChunkWave,
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   costs: &mut vcs_store::TurnCosts,
+  verify_pool: &mut VerifyPool,
 ) -> Option<Option<super::hg_run::Chunks>> {
   let mut out: super::hg_run::Chunks = (Vec::new(), Vec::with_capacity(texts.len()));
   let mut stats = ChunkStats::default();
-  let done0 = first.scatter.finish().await?;
+  let allow_steal = first.scatter.local_items() == 0;
+  let scatter_fut = core::pin::pin!(first.scatter.finish());
+  let done0 = verify_pool
+    .await_while_pumping_and_stealing(scatter_fut, allow_steal)
+    .await?;
   if merge_chunk_wave(done0, &mut out, &mut stats, first.budget)
     .await
     .is_none()
@@ -7494,5 +8406,404 @@ mod parallel_chunk_tests {
     assert_eq!((out.0, out.1), (serial_payload, serial_places));
     assert_eq!((stats.plain, stats.stored), (serial_plain, serial_stored));
     assert!(stats.most_step > 0 && stats.most_step <= budget && stats.most_past == 0);
+  }
+}
+
+#[cfg(test)]
+mod verify_pool_tests {
+  use super::tests::{Commit, changegroup, history_of};
+  use super::{
+    HG_PUSH_ORIGIN_STOLEN_ITEMS, HG_PUSH_ORIGIN_VERIFY_ITEMS, QueuedBatch,
+    VERIFY_WORKER_BURST_CREDITS, VerifyPool, VerifySliceDone, VerifyWorkerSlot, slice_batch_lpt,
+  };
+  use slates_hg::Admission;
+  use slates_hg::index::HgIndex;
+  use slates_hg::push::ChangegroupPart;
+  use slates_hg::push::intake::{BatchWork, Intake, Intaken, Stepped, verify_batch_item};
+  use slates_vcs::ContentStore;
+
+  /// Content-store window for deterministic `verify_pool_tests`.
+  const TEST_WINDOW: usize = 1 << 12;
+
+  /// 16-commit linear history where each commit adds a distinct 8 KiB file so every changegroup
+  /// stage carries 16 independent work items (exceeding `3 * 2 = 6` interactive credits on a
+  /// 4-shard daemon).
+  const SIXTEEN_COMMITS: [Commit; 16] = [
+    ("c00", "f00.txt", &[b'a'; 8192], None, "default"),
+    ("c01", "f01.txt", &[b'b'; 8192], Some(0), "default"),
+    ("c02", "f02.txt", &[b'c'; 8192], Some(1), "default"),
+    ("c03", "f03.txt", &[b'd'; 8192], Some(2), "default"),
+    ("c04", "f04.txt", &[b'e'; 8192], Some(3), "default"),
+    ("c05", "f05.txt", &[b'f'; 8192], Some(4), "default"),
+    ("c06", "f06.txt", &[b'g'; 8192], Some(5), "default"),
+    ("c07", "f07.txt", &[b'h'; 8192], Some(6), "default"),
+    ("c08", "f08.txt", &[b'i'; 8192], Some(7), "default"),
+    ("c09", "f09.txt", &[b'j'; 8192], Some(8), "default"),
+    ("c10", "f10.txt", &[b'k'; 8192], Some(9), "default"),
+    ("c11", "f11.txt", &[b'l'; 8192], Some(10), "default"),
+    ("c12", "f12.txt", &[b'm'; 8192], Some(11), "default"),
+    ("c13", "f13.txt", &[b'n'; 8192], Some(12), "default"),
+    ("c14", "f14.txt", &[b'o'; 8192], Some(13), "default"),
+    ("c15", "f15.txt", &[b'p'; 8192], Some(14), "default"),
+  ];
+
+  /// Builds a valid changegroup 03 with `count` commits (`1..=16`).
+  fn linear_part(count: usize) -> ChangegroupPart {
+    let made = history_of(&SIXTEEN_COMMITS[..count]);
+    let indices: Vec<usize> = (0..count).collect();
+    changegroup(&made, &indices)
+  }
+
+  /// Finishes an active `Intake` serially until `Stepped::Done`.
+  fn finish_serial(
+    mut intake: Intake,
+    payload: &[u8],
+    store: &mut ContentStore,
+    room: &mut Admission,
+  ) -> Intaken {
+    loop {
+      match intake.step(payload, store, room).expect("serial step") {
+        Stepped::More => {}
+        Stepped::Done => break,
+        other => panic!("unexpected serial step: {other:?}"),
+      }
+    }
+    let (fork, intaken) = intake.finish().ok().expect("serial finish");
+    fork.release(store).expect("serial release");
+    intaken
+  }
+
+  /// Runs serial `Intake::step` on `part` as the independent correctness oracle.
+  fn serial_oracle(part: &ChangegroupPart) -> Intaken {
+    let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("oracle store");
+    let mut index = HgIndex::new();
+    let mut room = Admission::new(u64::MAX);
+    let intake = Intake::begin(
+      (part.version, part.payload.as_slice()),
+      &mut index,
+      &mut store,
+      &mut room,
+    )
+    .expect("oracle begin");
+    finish_serial(intake, &part.payload, &mut store, &mut room)
+  }
+
+  /// Extracts a real multi-item changelog batch from `part`.
+  fn sample_changelog_batch(part: &ChangegroupPart) -> Vec<BatchWork> {
+    let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("batch store");
+    let mut index = HgIndex::new();
+    let mut room = Admission::new(u64::MAX);
+    let intake = Intake::begin(
+      (part.version, part.payload.as_slice()),
+      &mut index,
+      &mut store,
+      &mut room,
+    )
+    .expect("batch begin");
+    let (batch, _) = intake
+      .prepare_batch_pipelined(&part.payload, &store, &room, (1 << 20, 64, 4))
+      .expect("changelog batch prepared");
+    intake.abandon(&mut store).expect("batch abandon");
+    batch
+  }
+
+  /// Reads one named refusal/metric counter from shard-local state.
+  fn read_counter(name: &str) -> u64 {
+    crate::state::with_state(|state| state.refusals.get(name).copied().unwrap_or(0)).unwrap_or(0)
+  }
+
+  /// Constructs an in-memory [`VerifyPool`] wired to two mock worker channels (no spawned tasks)
+  /// so unit tests control slice delivery order, timing, and `others_waiting` deterministically.
+  fn manual_pool_with_two_workers() -> (
+    VerifyPool,
+    Vec<slates_rt::sync::ChannelReceiver<super::VerifySlice>>,
+    slates_rt::sync::Sender<VerifySliceDone>,
+  ) {
+    let (out_tx, out_rx) =
+      slates_rt::sync::channel::<VerifySliceDone>(2 * VERIFY_WORKER_BURST_CREDITS)
+        .expect("out channel");
+    let mut workers = Vec::new();
+    let mut worker_rxs = Vec::new();
+    for _ in 0..2 {
+      let (in_tx, in_rx) =
+        slates_rt::sync::channel::<super::VerifySlice>(VERIFY_WORKER_BURST_CREDITS)
+          .expect("in channel");
+      workers.push(VerifyWorkerSlot {
+        in_tx,
+        in_flight: 0,
+        in_flight_weight: 0,
+      });
+      worker_rxs.push(in_rx);
+    }
+    let pool = VerifyPool {
+      workers,
+      out_rx: Some(out_rx),
+      initialized: true,
+      batches: std::collections::VecDeque::new(),
+      pending_slices: std::collections::VecDeque::new(),
+      next_seq: 0,
+      quantum_ns: 1_000,
+      quantum_slice_bytes: 1,
+    };
+    (pool, worker_rxs, out_tx)
+  }
+
+  /// Starts a multi-shard `StoredDaemon` for live `VerifyPool` stealing and cancel-safety gates.
+  fn verify_test_daemon(name: &str, shards: u16) -> crate::test_store::StoredDaemon {
+    let profile = crate::daemon::test_profile();
+    let instance = format!("{name}-{}-{shards}", std::process::id());
+    let config = crate::DaemonConfig::derive(&profile, &instance, Some(shards));
+    let daemon = crate::test_store::StoredDaemon::start(
+      name,
+      &profile,
+      config,
+      crate::SegmentSource::Create { name: instance },
+    )
+    .expect("verify test daemon starts");
+    daemon
+      .bootstrap(true)
+      .expect("verify test daemon bootstraps");
+    daemon
+  }
+
+  /// W9-HG-STEAL (`step_ceiling_ns` & `others_waiting` gate):
+  /// Do: queue a real multi-item batch into `VerifyPool` whose pending slices remain un-dispatched
+  /// (simulating busy remote workers at full credit) and drive `steal_front_turn` under three
+  /// deterministic regimes:
+  ///   (a) `others_waiting() == true` -> steals strictly `0` items and requests yield;
+  ///   (b) exhausted `ceiling_ns == 0` -> steals strictly `1` item and requests yield;
+  ///   (c) generous `ceiling_ns` with `!others_waiting()` -> steals remaining items and stops at
+  ///       `front_is_ready()`.
+  /// Expect: exact item counts in every regime and complete exact-order reassembly.
+  #[test]
+  fn w9_hg_verify_pool_steal_turn_enforces_step_ceiling_and_others_waiting() {
+    let part = linear_part(8);
+    let batch = sample_changelog_batch(&part);
+    let total = batch.len();
+    assert_eq!(total, 8, "expected 8 changelog items");
+    let (mut pool, _worker_rxs, _out_tx) = manual_pool_with_two_workers();
+    // Hold both mock workers at full interactive credit so slices stay queued for stealing.
+    for worker in &mut pool.workers {
+      worker.in_flight = super::VERIFY_WORKER_CREDITS;
+    }
+    pool
+      .batches
+      .push_back(QueuedBatch::new(0, total, None, None));
+    pool.pending_slices.extend(slice_batch_lpt(0, batch, 1, 2));
+
+    let (stolen_waiting, yielded_waiting) = pool
+      .steal_front_turn(u64::MAX, || 100, || true)
+      .expect("waiting turn ok");
+    assert_eq!((stolen_waiting, yielded_waiting), (0, true));
+
+    let (stolen_ceiling, yielded_ceiling) = pool
+      .steal_front_turn(0, || 100, || false)
+      .expect("ceiling turn ok");
+    assert_eq!((stolen_ceiling, yielded_ceiling), (1, true));
+    assert!(!pool.front_is_ready());
+
+    let (stolen_rest, yielded_rest) = pool
+      .steal_front_turn(u64::MAX, || 100, || false)
+      .expect("full turn ok");
+    assert_eq!(usize::try_from(stolen_rest).expect("fits usize"), total - 1);
+    assert!(!yielded_rest);
+    assert!(pool.front_is_ready());
+    let done = pool.pop_front_done().expect("front reassembles whole");
+    assert_eq!(done.len(), total);
+  }
+
+  /// Drains all slices currently queued in `worker_rxs`, executes them in reversed order, and
+  /// pushes every completion into `out_tx`.
+  fn execute_dispatched_reversed(
+    worker_rxs: &mut [slates_rt::sync::ChannelReceiver<super::VerifySlice>],
+    out_tx: &slates_rt::sync::Sender<VerifySliceDone>,
+  ) {
+    let mut dispatched = Vec::new();
+    for (worker_idx, rx) in worker_rxs.iter_mut().enumerate() {
+      while let Ok(Some(slice)) = rx.try_recv() {
+        dispatched.push((worker_idx, slice));
+      }
+    }
+    dispatched.reverse();
+    for (worker_idx, slice) in dispatched {
+      let results = slice
+        .items
+        .into_iter()
+        .map(|(index, work)| (index, verify_batch_item(work)))
+        .collect();
+      let sent = out_tx.try_send(VerifySliceDone {
+        worker_idx,
+        batch_seq: slice.batch_seq,
+        weight: slice.weight,
+        results,
+      });
+      assert!(sent.is_ok(), "completion fits bounded out channel");
+    }
+  }
+
+  /// W9-HG-STEAL (out-of-order multi-credit completion ordering & speculative discard safety):
+  /// Do: enqueue two real batches (`Batch 0` and speculative `Batch 1`) onto a 2-worker
+  /// `VerifyPool`, dispatch slices in burst mode, discard speculative `Batch 1` while its slices
+  /// are in flight, deliver all completions in reversed order across workers (including stale
+  /// `Batch 1` completions), then apply `Batch 0` and complete the rest of the changegroup.
+  /// Expect: exact changegroup item ordering (`apply_batch` matches serial oracle bit-exact),
+  /// stale discarded completions never contaminate `Batch 0`, and every worker's `in_flight` and
+  /// `in_flight_weight` return to exact `0`.
+  #[test]
+  fn w9_hg_verify_pool_out_of_order_multi_credit_and_discarded_completions() {
+    let part = linear_part(8);
+    let expected = serial_oracle(&part);
+    let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("ooo store");
+    let mut index = HgIndex::new();
+    let mut room = Admission::new(u64::MAX);
+    let mut intake = Intake::begin(
+      (part.version, part.payload.as_slice()),
+      &mut index,
+      &mut store,
+      &mut room,
+    )
+    .expect("ooo begin");
+
+    let (batch0, cursor1) = intake
+      .prepare_batch_pipelined(&part.payload, &store, &room, (1 << 20, 4, 2))
+      .expect("batch0 prepared");
+    let cursor1 = cursor1.expect("batch0 produces cursor1");
+    let (batch1, _) = intake
+      .prepare_batch_from_cursor(&part.payload, &store, &room, &cursor1, (1 << 20, 4, 2))
+      .expect("batch1 prepared");
+
+    let (mut pool, mut worker_rxs, out_tx) = manual_pool_with_two_workers();
+    pool.enqueue_batch(batch0, None, None);
+    pool.enqueue_batch(batch1, Some(cursor1), None);
+    assert!(pool.pump_burst(), "burst pump dispatches slices");
+    assert!(pool.total_in_flight() >= 2, "multi-credit slices in flight");
+
+    // Discard speculative Batch 1 while its slices are already queued in worker channels.
+    pool.batches.pop_back();
+    execute_dispatched_reversed(&mut worker_rxs, &out_tx);
+
+    assert!(pool.pump(), "pump drains out-of-order and stale slices");
+    assert_eq!(pool.total_in_flight(), 0);
+    assert!(pool.workers.iter().all(|w| w.in_flight_weight == 0));
+    assert!(pool.front_is_ready());
+    let done0 = pool.pop_front_done().expect("batch0 reassembled in order");
+    intake
+      .apply_batch(&mut store, &mut room, done0)
+      .expect("batch0 applies cleanly in exact stream order");
+
+    let actual = finish_serial(intake, &part.payload, &mut store, &mut room);
+    assert_eq!(actual.changesets, expected.changesets);
+    assert_eq!(actual.kept, expected.kept);
+    assert_eq!(actual.texts, expected.texts);
+  }
+
+  /// W9-HG-STEAL (live multi-shard cancel-safety on `VerifyPool::drop`):
+  /// Do: on a live 4-shard daemon, enqueue an 8-item batch into `VerifyPool`, dispatch slices onto
+  /// remote workers `1..3`, drop `VerifyPool` mid-flight without awaiting completions, and shut
+  /// down the daemon.
+  /// Expect: dropping `VerifyPool` mid-flight tears down all remote worker tasks cleanly so
+  /// `daemon.stop()` returns promptly without hanging or leaking worker tasks.
+  #[test]
+  fn w9_hg_verify_pool_cancel_safety_on_multi_shard_daemon() {
+    let daemon = verify_test_daemon("w9-steal-cancel", 4);
+    let part = linear_part(8);
+    let had_remote = crate::test_store::run_on_first(
+      &daemon,
+      move || {
+        let part = part.clone();
+        async move {
+          let batch = sample_changelog_batch(&part);
+          let mut cancelled = VerifyPool::default();
+          cancelled.ensure_workers();
+          cancelled.quantum_slice_bytes = 1;
+          cancelled.enqueue_batch(batch, None, None);
+          let remote = cancelled.has_remote_workers();
+          drop(cancelled);
+          slates_rt::futures::yield_now().await;
+          remote
+        }
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(
+      had_remote,
+      "4-shard daemon must launch remote verify workers"
+    );
+  }
+
+  /// Runs a 16-file live `VerifyPool::await_front_batch(true)` pass on shard 0 of a 4-shard daemon.
+  async fn run_live_steal_files_batch(part: ChangegroupPart) -> (Intaken, u64, u64) {
+    let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("nv store");
+    let mut index = HgIndex::new();
+    let mut room = Admission::new(u64::MAX);
+    let mut intake = Intake::begin(
+      (part.version, part.payload.as_slice()),
+      &mut index,
+      &mut store,
+      &mut room,
+    )
+    .expect("nv begin");
+    while !intake.in_files_stage() {
+      let _ = intake
+        .step(&part.payload, &mut store, &mut room)
+        .expect("advance to files");
+    }
+    let (batch, _) = intake
+      .prepare_batch_pipelined(&part.payload, &store, &room, (1 << 22, 64, 3))
+      .expect("16-file batch prepared");
+    assert_eq!(batch.len(), 16, "expected all 16 files in batch");
+
+    let before_stolen = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS);
+    let before_origin = read_counter(HG_PUSH_ORIGIN_VERIFY_ITEMS);
+
+    let mut pool = VerifyPool::default();
+    pool.ensure_workers();
+    pool.quantum_slice_bytes = 1;
+    pool.enqueue_batch(batch, None, None);
+    let done = pool
+      .await_front_batch(true)
+      .await
+      .expect("16-file live steal completes");
+    drop(pool);
+
+    intake
+      .apply_batch(&mut store, &mut room, done)
+      .expect("16-file batch applies");
+    let actual = finish_serial(intake, &part.payload, &mut store, &mut room);
+    let stolen_delta = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS).saturating_sub(before_stolen);
+    let origin_delta = read_counter(HG_PUSH_ORIGIN_VERIFY_ITEMS).saturating_sub(before_origin);
+    (actual, stolen_delta, origin_delta)
+  }
+
+  /// W9-HG-STEAL (non-vacuous live stealing counter on a 16-file batch):
+  /// Do: build a 16-commit / 16-file changegroup and drive `VerifyPool::await_front_batch(true)`
+  /// on a live 4-shard daemon (`3` remote workers × `2` interactive credits = `6` slices in flight,
+  /// leaving `10` slices pending so shard 0 MUST cooperatively steal at least one item while
+  /// remote workers verify).
+  /// Expect: `HG_PUSH_ORIGIN_STOLEN_ITEMS > 0` (non-vacuity), `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`,
+  /// and exact bit-for-bit parity with serial `Intake::step`.
+  #[test]
+  fn w9_hg_verify_pool_live_stealing_non_vacuity_on_multi_shard_daemon() {
+    let part = linear_part(16);
+    let expected = serial_oracle(&part);
+    let daemon = verify_test_daemon("w9-steal-nv", 4);
+    let (actual, stolen_delta, origin_delta) = crate::test_store::run_on_first(
+      &daemon,
+      move || run_live_steal_files_batch(part.clone()),
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(
+      stolen_delta > 0,
+      "non-vacuity: shard 0 must cooperatively steal >= 1 item when 16 slices exceed 6 credits"
+    );
+    assert_eq!(
+      origin_delta, 0,
+      "multi-shard push must record 0 planned/fallback origin verify items"
+    );
+    assert_eq!(actual.changesets, expected.changesets);
+    assert_eq!(actual.kept, expected.kept);
+    assert_eq!(actual.texts, expected.texts);
   }
 }
