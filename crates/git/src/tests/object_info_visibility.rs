@@ -404,11 +404,11 @@ fn drain(
 /// fetch warms derived reach sets, including after landed pack windows are let go from RAM):
 /// do issue `object-info` for a visible 29-byte blob and a hidden-only 31-byte blob right after
 /// push, once with pack windows resident and once after letting every pack window go (driving the
-/// exact `made.refusal().and(served.repository.waiting())` bring-back retry loop that HTTP and SSH
-/// edges run). Expect: when pack windows are let go, the first call refuses `Refusal::Store(_)`
-/// with `repository.waiting().is_some()` (never silently reporting the visible blob unknown!), and
-/// after bringing back the waited window the retry reports `<visible> 29` while keeping `<hidden> `
-/// unknown.
+/// exact `serve_in_turns(...).holding()` + `answer.held_away()` / `answer.resume_away()` in-place
+/// bring-back loop that HTTP and SSH edges run). Expect: when pack windows are let go, stepping
+/// pauses in place with `answer.held_away().is_some()` (never silently reporting the visible blob
+/// unknown!), and after bringing back the waited window and calling `answer.resume_away()`, the
+/// completed reply reports `<visible> 29` while keeping `<hidden> ` unknown.
 #[test]
 fn object_info_reports_freshly_pushed_visible_blob_even_when_reach_sets_deferred_and_pack_let_go() {
   let (mut pushed, vis_blob_id, hid_blob_id) = fresh_pushed_repo();
@@ -427,7 +427,7 @@ fn object_info_reports_freshly_pushed_visible_blob_even_when_reach_sets_deferred
   let (bytes, brought) = pushed.serve_with_bring_back(&visible_refs, b"refs/heads/main", &request);
   assert!(
     brought > 0,
-    "non-vacuity: let-go pack window must trigger Refusal::Store + waiting() bring-back"
+    "non-vacuity: let-go pack window must trigger held_away() + resume_away() bring-back"
   );
   assert_visible_and_hidden_sizes(&bytes, &[(vis_blob_id, 29)], hid_blob_id);
 }

@@ -997,17 +997,94 @@ fn deferred_line_repo(
   (repo, store, visible_blobs)
 }
 
-/// Runs `serve_in_turns` + `write_within` with a spent-at-once quantum, returning
-/// `(longest_call_ns, calls, answered_ok, output_bytes)`.
-fn longest_turn_call(served: &Served<'_>, request: &[u8]) -> (u128, usize, bool, usize) {
+/// `PackSource` wrapper that records deterministic [`crate::store::PositionCounts`] across every
+/// cooperative step.
+struct CountingPacks<P> {
+  inner: P,
+  total_lookups: u64,
+  total_hits: u64,
+  max_step_resolutions: u64,
+  read_cache_budget_most: u64,
+  read_cache_widened: u64,
+  read_cache_refused: u64,
+}
+
+impl<P> CountingPacks<P> {
+  /// Wraps `inner` with zeroed position and read-cache counters.
+  fn new(inner: P) -> Self {
+    Self {
+      inner,
+      total_lookups: 0,
+      total_hits: 0,
+      max_step_resolutions: 0,
+      read_cache_budget_most: 0,
+      read_cache_widened: 0,
+      read_cache_refused: 0,
+    }
+  }
+}
+
+impl<P: PackSource> PackSource for CountingPacks<P> {
+  type Pack = P::Pack;
+
+  fn begin(
+    &mut self,
+    served: &Served<'_>,
+    plan: &PackPlan<'_>,
+    admission: &mut Admission,
+  ) -> Result<Self::Pack, PackRefused> {
+    self.inner.begin(served, plan, admission)
+  }
+
+  fn write(
+    &mut self,
+    served: &Served<'_>,
+    pack: &mut Self::Pack,
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+    room: usize,
+  ) -> Result<bool, PackRefused> {
+    self.inner.write(served, pack, admission, out, room)
+  }
+
+  fn chose(&mut self, counts: crate::store::PositionCounts) {
+    let step_resolutions = counts.lookups.saturating_add(counts.hits);
+    self.total_lookups = self.total_lookups.saturating_add(counts.lookups);
+    self.total_hits = self.total_hits.saturating_add(counts.hits);
+    self.max_step_resolutions = self.max_step_resolutions.max(step_resolutions);
+    self.read_cache_budget_most = self
+      .read_cache_budget_most
+      .max(counts.read_cache_budget_most);
+    self.read_cache_widened = self
+      .read_cache_widened
+      .saturating_add(counts.read_cache_widened);
+    self.read_cache_refused = self
+      .read_cache_refused
+      .saturating_add(counts.read_cache_refused);
+    self.inner.chose(counts);
+  }
+}
+
+/// Deterministic work counters captured while stepping `serve_in_turns` + `write_within`.
+struct TurnWork {
+  calls: usize,
+  total_resolutions: u64,
+  max_step_resolutions: u64,
+  read_cache_widened: u64,
+  answered_ok: bool,
+  output_bytes: usize,
+}
+
+/// Runs `serve_in_turns` + `write_within` with a spent-at-once quantum, returning deterministic
+/// work and lookup counts without depending on wall-clock scheduling.
+fn count_turn_work(served: &Served<'_>, request: &[u8]) -> TurnWork {
   let mut clock = TestTicks(0);
-  let mut packs = crate::upload::Fragments {
+  let mut packs = CountingPacks::new(crate::upload::Fragments {
     clock: &mut clock,
     exchange: TEST_EXCHANGE,
     quantum_ns: u64::MAX,
-  };
+  });
   let mut admission = Admission::new(u64::MAX);
-  let began = std::time::Instant::now();
   let mut answer = crate::upload::serve_in_turns(
     served,
     Version::V2,
@@ -1015,11 +1092,9 @@ fn longest_turn_call(served: &Served<'_>, request: &[u8]) -> (u128, usize, bool,
     &mut packs,
     &mut admission,
   );
-  let mut longest = began.elapsed().as_nanos();
   let mut calls = 1usize;
   let mut out = Vec::new();
   loop {
-    let call = std::time::Instant::now();
     let written = answer.write_within(
       served,
       &mut packs,
@@ -1028,79 +1103,395 @@ fn longest_turn_call(served: &Served<'_>, request: &[u8]) -> (u128, usize, bool,
       65_536,
       &mut || true,
     );
-    longest = longest.max(call.elapsed().as_nanos());
     calls += 1;
     if written == Written::End {
       break;
     }
   }
-  (longest, calls, answer.refusal().is_none(), out.len())
+  TurnWork {
+    calls,
+    total_resolutions: packs.total_lookups.saturating_add(packs.total_hits),
+    max_step_resolutions: packs.max_step_resolutions,
+    read_cache_widened: packs.read_cache_widened,
+    answered_ok: answer.refusal().is_none(),
+    output_bytes: out.len(),
+  }
 }
 
-/// §4.17.2 "Access" & A-958 (protocol v2 `object-info` cooperative slicing repro): do ask
-/// `object-info` for every visible blob across deferred histories of 150, 300, and 600 commits with
-/// a hidden branch present, stepping `serve_in_turns`/`write_within` one unit per call. Expect:
-/// `object-info` steps cooperatively (`calls > commits`) and its longest single call stays linear
-/// (growth `< 8x` for 4x history), never executing an O(W × N) unsliced per-oid walk.
+/// Measures `object-info` and `fetch` cooperative work on a `commits`-long deferred line
+/// repository and asserts per-size slicing, O(1) per-step resolution, and zero read-cache widening.
+fn measure_deferred_line_work(commits: usize) -> (TurnWork, TurnWork) {
+  let (repo, store, blobs) = deferred_line_repo(commits);
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let info_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
+    .chain(blobs.iter().map(|oid| format!("oid {oid}").into_bytes()))
+    .collect();
+  let info_refs: Vec<&[u8]> = info_args.iter().map(Vec::as_slice).collect();
+  let info = command("object-info", &info_refs);
+  let fetch_args: Vec<Vec<u8>> = blobs
+    .iter()
+    .map(|oid| format!("want {oid}").into_bytes())
+    .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+    .collect();
+  let fetch_refs: Vec<&[u8]> = fetch_args.iter().map(Vec::as_slice).collect();
+  let fetch = command("fetch", &fetch_refs);
+  let oi = count_turn_work(&served, &info);
+  let fe = count_turn_work(&served, &fetch);
+  assert!(oi.answered_ok && fe.answered_ok && oi.output_bytes > 0 && fe.output_bytes > 0);
+  assert!(oi.calls > commits && fe.calls > commits);
+  assert!(oi.max_step_resolutions <= 1);
+  assert!(oi.total_resolutions >= commits as u64);
+  assert_eq!((oi.read_cache_widened, fe.read_cache_widened), (0, 0));
+  (oi, fe)
+}
+
+/// §4.17.2 "Access" & A-958 (protocol v2 `object-info` cooperative slicing complexity gate): do
+/// ask `object-info` and `fetch` for every visible blob across deferred histories of 150, 300, and
+/// 600 commits with a hidden branch present, stepping `serve_in_turns`/`write_within` one unit per
+/// call. Expect: `object-info` slices cooperatively (`calls > commits`), resolves at most one tree
+/// entry per verification step (`max_step_resolutions <= 1`), does zero read-cache widenings, and
+/// total index/cache resolutions scale linearly (`<= 5x` for 4x history, never quadratic ~16x).
 #[test]
 fn deferred_object_info_visibility_slices_cooperatively_without_quadratic_blowup() {
-  let mut object_info_longest = Vec::new();
-  let mut fetch_longest = Vec::new();
-  for commits in [150usize, 300, 600] {
-    let (repo, store, blobs) = deferred_line_repo(commits);
-    let visible_refs = [NamedRef {
-      name: b"refs/heads/main",
-      green: 1,
-    }];
-    let served = Served {
-      repository: &repo,
-      store: &store,
-      refs: &visible_refs,
-      head: b"refs/heads/main",
-    };
-    let info_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
-      .chain(blobs.iter().map(|oid| format!("oid {oid}").into_bytes()))
-      .collect();
-    let info_refs: Vec<&[u8]> = info_args.iter().map(Vec::as_slice).collect();
-    let info = command("object-info", &info_refs);
-    let fetch_args: Vec<Vec<u8>> = blobs
-      .iter()
-      .map(|oid| format!("want {oid}").into_bytes())
-      .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
-      .collect();
-    let fetch_refs: Vec<&[u8]> = fetch_args.iter().map(Vec::as_slice).collect();
-    let fetch = command("fetch", &fetch_refs);
-    let oi = longest_turn_call(&served, &info);
-    let fe = longest_turn_call(&served, &fetch);
-    eprintln!(
-      "commits={commits} object-info: longest {} us over {} calls (ok={}, {} bytes); fetch: longest {} us over {} calls (ok={}, {} bytes)",
-      oi.0 / 1000,
-      oi.1,
-      oi.2,
-      oi.3,
-      fe.0 / 1000,
-      fe.1,
-      fe.2,
-      fe.3
-    );
-    assert!(oi.2, "object-info must succeed for visible blobs");
-    assert!(
-      oi.1 > commits,
-      "object-info must slice deferred visibility across turns (got {} calls for {commits} commits)",
-      oi.1
-    );
-    object_info_longest.push(oi.0);
-    fetch_longest.push(fe.0);
-  }
-  let oi_growth = object_info_longest[2] as f64 / object_info_longest[0].max(1) as f64;
-  let fe_growth = fetch_longest[2] as f64 / fetch_longest[0].max(1) as f64;
-  eprintln!(
-    "growth x4 history: object-info longest x{oi_growth:.1}, fetch longest x{fe_growth:.1}"
+  let runs: Vec<(TurnWork, TurnWork)> = [150usize, 300, 600]
+    .into_iter()
+    .map(measure_deferred_line_work)
+    .collect();
+  assert!(
+    runs[2].0.total_resolutions <= runs[0].0.total_resolutions.saturating_mul(5),
+    "object-info tree-entry resolutions must scale linearly (150->{}, 600->{})",
+    runs[0].0.total_resolutions,
+    runs[2].0.total_resolutions,
   );
   assert!(
-    oi_growth < 8.0,
-    "object-info longest single call grew x{oi_growth:.1} for x4 history (quadratic)"
+    runs[2].1.total_resolutions <= runs[0].1.total_resolutions.saturating_mul(5),
+    "fetch tree-entry resolutions must scale linearly (150->{}, 600->{})",
+    runs[0].1.total_resolutions,
+    runs[2].1.total_resolutions,
   );
+  assert!(
+    runs[2].0.calls <= runs[0].0.calls.saturating_mul(5),
+    "object-info turn count must scale linearly (150->{}, 600->{})",
+    runs[0].0.calls,
+    runs[2].0.calls,
+  );
+}
+
+/// Builds a multi-commit deferred repository with `files_per_tree` entries per tree and learned
+/// delta depth `depth`, returning `(repo, store, step_blobs)`.
+fn deferred_multi_entry_repo(
+  commits: usize,
+  files_per_tree: usize,
+  depth: u64,
+) -> (
+  crate::store::Repository,
+  slates_vcs::ContentStore,
+  Vec<crate::object_name::ObjectId>,
+) {
+  use core::convert::Infallible;
+  let mut objects = Vec::new();
+  let mut filler = Vec::with_capacity(files_per_tree.saturating_sub(1));
+  for idx in 0..files_per_tree.saturating_sub(1) {
+    let content = format!("filler-blob-{idx:04}\n").into_bytes();
+    let blob_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &content)
+        .unwrap();
+    objects.push((crate::object_name::Kind::Blob, content));
+    filler.push((format!("f{idx:04}.txt"), blob_id));
+  }
+  let mut parent = None;
+  let mut step_blobs = Vec::with_capacity(commits);
+  for step in 0..commits {
+    let blob = format!("step-blob-{step:04}\n").into_bytes();
+    let blob_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &blob)
+        .unwrap();
+    step_blobs.push(blob_id);
+    objects.push((crate::object_name::Kind::Blob, blob));
+    let mut tree = Vec::new();
+    for (name, id) in &filler {
+      tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+      tree.extend_from_slice(id.as_bytes());
+    }
+    tree.extend_from_slice(b"100644 z_step.txt\0");
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Tree, &tree)
+        .unwrap();
+    objects.push((crate::object_name::Kind::Tree, tree));
+    let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+    let stamp = 1_700_000_000 + step;
+    let commit = format!(
+      "tree {tree_id}\n{parent_line}author A <a@example.com> {stamp} +0000\n\
+       committer A <a@example.com> {stamp} +0000\n\nc{step}\n"
+    )
+    .into_bytes();
+    let commit_id = crate::object_name::name_of(
+      ObjectFormat::Sha1,
+      crate::object_name::Kind::Commit,
+      &commit,
+    )
+    .unwrap();
+    objects.push((crate::object_name::Kind::Commit, commit));
+    parent = Some(commit_id);
+  }
+  let (_, hidden_commit_id) = push_commit_objects(
+    &mut objects,
+    b"secret-multi-entry-blob\n".to_vec(),
+    b"secret",
+    None,
+    1_600_000_000,
+    "hidden",
+  );
+  let (pack, offsets) = encode_whole_pack(&objects);
+  let mut store = slates_vcs::ContentStore::new(1 << 26, 1 << 12).unwrap();
+  let mut repo = crate::store::Repository::new(ObjectFormat::Sha1);
+  let naming = crate::store::GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for ((kind, content), offset) in objects.iter().zip(offsets) {
+    let incoming = crate::store::Incoming {
+      kind: *kind,
+      content,
+      claimed: None,
+      depth,
+    };
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming, offset))
+      .unwrap();
+  }
+  repo.seal(&store, &mut push).unwrap();
+  repo.stage(&mut store, &mut push).unwrap();
+  let vis_mv = repo.admit(&store, &push, 1, parent).unwrap();
+  let hid_mv = repo
+    .admit(&store, &push, 2, Some(hidden_commit_id))
+    .unwrap();
+  repo
+    .commit(&mut store, &mut push, &[vis_mv, hid_mv])
+    .unwrap();
+  push.abandon(&mut store).unwrap();
+  (repo, store, step_blobs)
+}
+
+/// Drives `serve_in_turns` under `budget` with [`CountingPacks`], returning `(refusal, out_len,
+/// admission_left, packs)`.
+fn run_budgeted_turns<'a>(
+  served: &Served<'_>,
+  request: &[u8],
+  budget: u64,
+  clock: &'a mut TestTicks,
+) -> (
+  Option<Refusal>,
+  usize,
+  u64,
+  CountingPacks<crate::upload::Fragments<'a>>,
+) {
+  let mut packs = CountingPacks::new(crate::upload::Fragments {
+    clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  });
+  let mut admission = Admission::new(budget);
+  let mut answer = crate::upload::serve_in_turns(
+    served,
+    Version::V2,
+    Asked::Request(request),
+    &mut packs,
+    &mut admission,
+  );
+  let mut out = Vec::new();
+  while answer.write_within(
+    served,
+    &mut packs,
+    &mut admission,
+    &mut out,
+    65_536,
+    &mut || true,
+  ) == Written::More
+  {}
+  (
+    answer.refusal().cloned(),
+    out.len(),
+    admission.left(),
+    packs,
+  )
+}
+
+/// Asserts that stepping `request` on a 300-commit deferred multi-entry repo under `budget`
+/// succeeds without widening the read cache, leaving `(admission_left, position_cache_hits)`.
+fn assert_bounded_deferred_budget(
+  served: &Served<'_>,
+  request: &[u8],
+  budget: u64,
+  min_bytes: usize,
+) -> (u64, u64) {
+  let mut clock = TestTicks(0);
+  let (refusal, bytes, left, packs) = run_budgeted_turns(served, request, budget, &mut clock);
+  assert_eq!(refusal, None, "4 MiB Admission must not refuse request");
+  assert!(bytes >= min_bytes, "short reply ({bytes} < {min_bytes} B)");
+  assert_eq!((packs.read_cache_widened, packs.read_cache_refused), (0, 0));
+  assert!(packs.read_cache_budget_most <= (1 << 20));
+  (left, packs.total_hits)
+}
+
+/// §4.17.2 "Access" & A-958 (bounded `Admission` and `read_cache_budget_most` across multi-hundred
+/// commit deferred walks): do serve a 4,500-oid v2 `object-info` (~211.5 KiB reply) and a 300-blob
+/// v2 `fetch` over a 300-commit deferred repository with 100-entry trees (~3.7 KiB each) and delta
+/// depth 10 under a 4 MiB `Admission`. Expect: both succeed with `refusal == None`, zero
+/// read-cache widenings (`read_cache_widened == 0`), `read_cache_budget_most <= 1 MiB`, over
+/// 3 MiB of `Admission` remaining, and `PositionCache` hits > 0 (confirming `commit_begun` resets
+/// per-commit breadth and grows the position cache once).
+#[test]
+fn deferred_visibility_bounds_admission_and_read_cache_across_many_commits() {
+  let commits = 300usize;
+  let budget = 4u64 * (1 << 20);
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+
+  let (repo_oi, store_oi, blobs_oi) = deferred_multi_entry_repo(commits, 100, 10);
+  let served_oi = Served {
+    repository: &repo_oi,
+    store: &store_oi,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let oi_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
+    .chain(
+      (0..15)
+        .flat_map(|_| blobs_oi.iter())
+        .map(|oid| format!("oid {oid}").into_bytes()),
+    )
+    .collect();
+  let oi_refs: Vec<&[u8]> = oi_args.iter().map(Vec::as_slice).collect();
+  let oi_req = command("object-info", &oi_refs);
+  let (oi_left, oi_hits) = assert_bounded_deferred_budget(&served_oi, &oi_req, budget, 200_000);
+  assert!(
+    oi_left > 3 * (1 << 20) && oi_hits > 0,
+    "object-info Admission left={oi_left} B, PositionCache hits={oi_hits}"
+  );
+
+  let (repo_fe, store_fe, blobs_fe) = deferred_multi_entry_repo(commits, 100, 10);
+  let served_fe = Served {
+    repository: &repo_fe,
+    store: &store_fe,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let fe_args: Vec<Vec<u8>> = blobs_fe
+    .iter()
+    .map(|oid| format!("want {oid}").into_bytes())
+    .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+    .collect();
+  let fe_refs: Vec<&[u8]> = fe_args.iter().map(Vec::as_slice).collect();
+  let fe_req = command("fetch", &fe_refs);
+  let (fe_left, fe_hits) = assert_bounded_deferred_budget(&served_fe, &fe_req, budget, 1);
+  assert!(
+    fe_left > 3 * (1 << 20) && fe_hits > 0,
+    "fetch Admission left={fe_left} B, PositionCache hits={fe_hits}"
+  );
+}
+
+/// Drives `serve_in_turns` WITHOUT `.holding()` on `request` over evicted pack windows and asserts
+/// immediate termination (`Written::End`) with a typed refusal and zero stale wait state.
+fn assert_non_holding_evicted_refuses_cleanly(served: &Served<'_>, request: &[u8], label: &str) {
+  let mut clock = TestTicks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let mut answer = crate::upload::serve_in_turns(
+    served,
+    Version::V2,
+    Asked::Request(request),
+    &mut packs,
+    &mut admission,
+  );
+  let mut out = Vec::new();
+  let mut ended = false;
+  for _ in 0..64 {
+    if answer.write(served, &mut packs, &mut admission, &mut out, 65_536) == Written::End {
+      ended = true;
+      break;
+    }
+  }
+  assert!(ended, "{label}: non-holding serve_in_turns must terminate");
+  assert!(
+    matches!(
+      answer.refusal(),
+      Some(Refusal::Store(_) | Refusal::WindowAway(_))
+    ),
+    "{label}: expected Refusal::Store/WindowAway, got {:?}",
+    answer.refusal(),
+  );
+  assert_eq!(
+    answer.held_away(),
+    None,
+    "{label}: non-holding answer must never set held_away"
+  );
+  assert!(
+    !out.is_empty(),
+    "{label}: non-holding refusal must write wire error bytes"
+  );
+  assert_eq!(
+    served.repository.peek_waiting(),
+    None,
+    "{label}: repository waiting cell must be drained"
+  );
+}
+
+/// §4.17.2 "Access" & A-958 (non-`.holding()` `serve_in_turns` termination on let-go pack windows):
+/// do evict all pack windows from a deferred repository and drive `serve_in_turns` WITHOUT
+/// `.holding()` for `object-info`, non-tip `fetch` (`verifying`), and tip `fetch` (`choosing`).
+/// Expect: every call terminates at `Written::End` with `Refusal::Store` / `Refusal::WindowAway`,
+/// `held_away() == None`, non-empty error bytes, and `repository.peek_waiting() == None`.
+#[test]
+fn serve_in_turns_without_holding_refuses_evicted_windows_without_looping() {
+  let (repo, mut store, pack, visible_blobs, _) = deferred_hidden_pack_repo();
+  for window in pack.chunks(1 << 12).map(slates_vcs::ContentId::of) {
+    assert!(store.mark_landed(&window));
+    store.let_go_landed(&window, None).unwrap();
+  }
+  repo.let_go_recent(&mut store);
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let oi_req = command(
+    "object-info",
+    &[b"size", format!("oid {}", visible_blobs[0]).as_bytes()],
+  );
+  assert_non_holding_evicted_refuses_cleanly(&served, &oi_req, "object-info");
+
+  let fetch_blob_req = command(
+    "fetch",
+    &[format!("want {}", visible_blobs[0]).as_bytes(), b"done"],
+  );
+  assert_non_holding_evicted_refuses_cleanly(&served, &fetch_blob_req, "fetch non-tip verifying");
+
+  let tip_id = repo.head(&store, 1, 0).expect("visible tip");
+  let fetch_tip_req = command("fetch", &[format!("want {tip_id}").as_bytes(), b"done"]);
+  assert_non_holding_evicted_refuses_cleanly(&served, &fetch_tip_req, "fetch tip choosing");
 }
 
 /// Builds a protocol v2 `object-info` request asking for `size` and `type` of `oids`.

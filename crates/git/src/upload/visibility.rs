@@ -20,9 +20,10 @@
 //!    deferred refs in O(1)), and only if any remain against refs whose reach sets are still
 //!    deferred, by one shared cooperatively sliced traversal (commits-only with generation pruning
 //!    when every unresolved object is a commit; commits, tags, and single-entry-per-unit tree reads
-//!    otherwise). Every allocation is charged to the request's [`Admission`] before allocating and
-//!    released once verification finishes, and any let-go pack window pauses the traversal in place
-//!    without restarting.
+//!    otherwise). Every verifier allocation is charged to the request's [`Admission`] before
+//!    allocating and released once verification finishes, per-commit position/read-cache breadth
+//!    resets via `commit_begun` before each commit's trees, and any let-go pack window pauses the
+//!    traversal in place without restarting.
 
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -65,11 +66,16 @@ fn btree_entry_bytes<K, V>() -> u64 {
     .div_ceil(to_u64(BTREE_B.saturating_sub(1)).max(1))
 }
 
-/// Derived: heap bytes reserved by a `VecDeque<u64>` holding `word_count` bitmap words, rounding
-/// up to a power-of-two ring capacity so geometric growth slack is charged before allocation.
+/// Derived: ring capacity allocated by a `VecDeque<u64>` holding `word_count` bitmap words,
+/// rounding up to a power of two so geometric growth never outpaces [`bits_bytes`].
+fn bits_capacity(word_count: usize) -> usize {
+  word_count.checked_next_power_of_two().unwrap_or(word_count)
+}
+
+/// Derived: heap bytes reserved by a `VecDeque<u64>` holding `word_count` bitmap words, matching
+/// [`bits_capacity`] so every byte allocated is charged before allocation.
 fn bits_bytes(word_count: usize) -> u64 {
-  let cap = word_count.checked_next_power_of_two().unwrap_or(word_count);
-  WORD_BYTES.saturating_mul(to_u64(cap))
+  WORD_BYTES.saturating_mul(to_u64(bits_capacity(word_count)))
 }
 
 /// Aligns `position` down to the start of its [`WORD_BITS`]-wide bitmap word.
@@ -215,7 +221,7 @@ impl Visited {
     if bits_bytes(word_count) >= sparse_bytes {
       return;
     }
-    let mut words = VecDeque::with_capacity(word_count);
+    let mut words = VecDeque::with_capacity(bits_capacity(word_count));
     words.resize(word_count, 0);
     for &pos in set {
       set_bit_in_bounds(aligned, &mut words, pos);
@@ -294,8 +300,11 @@ fn plan_bit_growth(
 
 /// Applies a pre-charged [`BitPlan`] to `(start, words)` and sets `position`'s bit.
 fn apply_bit_plan(start: &mut u64, words: &mut VecDeque<u64>, plan: BitPlan, position: u64) {
+  if plan.new_len > words.capacity() {
+    let target = bits_capacity(plan.new_len);
+    words.reserve_exact(target.saturating_sub(words.len()));
+  }
   if plan.prepend > 0 {
-    words.reserve(plan.prepend);
     for _ in 0..plan.prepend {
       words.push_front(0);
     }
@@ -463,8 +472,17 @@ impl WantVisibility {
   ) -> Result<(), Refusal> {
     loop {
       match self.step(graph, served, admission, &mut || false) {
-        Ok(VisibilityStep::Done) => return Ok(()),
-        Ok(VisibilityStep::More) => {}
+        Ok(VisibilityStep::Done) => {
+          return match graph.fault() {
+            Some(fault) => Err(Refusal::Store(fault)),
+            None => Ok(()),
+          };
+        }
+        Ok(VisibilityStep::More) => {
+          if let Some(fault) = graph.fault() {
+            return Err(Refusal::Store(fault));
+          }
+        }
         Ok(VisibilityStep::Paused) => {
           let refusal = graph.fault().map_or_else(
             || Refusal::WindowAway(served.repository.peek_waiting()),
@@ -683,7 +701,7 @@ impl WantVisibility {
     if self.seen.contains(node) {
       return Ok(VisibilityStep::More);
     }
-    match graph.kind(node) {
+    match node_kind(graph, node)? {
       Kind::Tag => self.visit_tag_for_commits(graph, node, admission),
       Kind::Commit => self.visit_commit_for_commits(graph, node, floor, admission),
       Kind::Tree | Kind::Blob => {
@@ -763,7 +781,7 @@ impl WantVisibility {
     if self.seen.contains(node) {
       return Ok(VisibilityStep::More);
     }
-    match graph.kind(node) {
+    match node_kind(graph, node)? {
       Kind::Commit => self.visit_commit_for_objects(graph, node, admission),
       Kind::Tree => self.open_tree_for_objects(graph, node, admission),
       Kind::Tag => self.visit_tag_for_objects(graph, node, admission),
@@ -802,8 +820,7 @@ impl WantVisibility {
         return self.finish_when_unresolved_empty();
       }
       if !self.seen.contains(child)
-        && graph.kind(child) != Kind::Blob
-        && let Err(err) = self.push_stack(child, admission)
+        && let Err(err) = self.queue_tree_child(graph, child, admission)
       {
         admission.release(taking.hold);
         return Err(err);
@@ -817,7 +834,23 @@ impl WantVisibility {
     Ok(VisibilityStep::More)
   }
 
-  /// Visits one commit during [`Phase::WalkObjects`], queuing its root tree and parents.
+  /// Pushes a non-blob tree child onto `self.stack`, turning any `NoRow` fault from `graph.kind`
+  /// into `Refusal::Store`.
+  fn queue_tree_child(
+    &mut self,
+    graph: &StoreGraph<'_>,
+    child: u64,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    if node_kind(graph, child)? != Kind::Blob {
+      self.push_stack(child, admission)?;
+    }
+    Ok(())
+  }
+
+  /// Visits one commit during [`Phase::WalkObjects`], queuing its parents before its root tree so
+  /// each commit's trees finish before descending to its parents and `commit_begun` resets
+  /// per-commit position/read-cache breadth.
   fn visit_commit_for_objects(
     &mut self,
     graph: &StoreGraph<'_>,
@@ -830,16 +863,20 @@ impl WantVisibility {
       return Ok(status);
     }
     self.seen.insert(node, admission, &mut self.holds)?;
-    if let Some(commit) = row {
+    let tree = if let Some(commit) = row {
       self.unresolved.remove(&commit.tree);
       if self.unresolved.is_empty() {
         return self.finish_when_unresolved_empty();
       }
-      if !self.seen.contains(commit.tree) {
-        self.push_stack(commit.tree, admission)?;
-      }
-    }
+      (!self.seen.contains(commit.tree)).then_some(commit.tree)
+    } else {
+      None
+    };
     self.push_unseen(&parents, admission)?;
+    if let Some(tree) = tree {
+      self.push_stack(tree, admission)?;
+      graph.commit_begun(admission);
+    }
     Ok(VisibilityStep::More)
   }
 
@@ -882,8 +919,14 @@ impl WantVisibility {
       if self.unresolved.is_empty() {
         return self.finish_when_unresolved_empty();
       }
-      if !self.seen.contains(next) && graph.kind(next) != Kind::Blob {
-        self.push_stack(next, admission)?;
+      if !self.seen.contains(next) {
+        let kind = node_kind(graph, next)?;
+        if kind != Kind::Blob {
+          self.push_stack(next, admission)?;
+          if kind == Kind::Tree {
+            graph.commit_begun(admission);
+          }
+        }
       }
     }
     Ok(VisibilityStep::More)
@@ -1075,6 +1118,15 @@ fn sorted_visible_tips(graph: &StoreGraph<'_>, served: &Served<'_>) -> Vec<u64> 
   tips
 }
 
+/// Returns `node`'s kind, turning any recorded graph fault (`NoRow`) into `Refusal::Store`.
+fn node_kind(graph: &StoreGraph<'_>, node: u64) -> Result<Kind, Refusal> {
+  let kind = graph.kind(node);
+  match graph.fault() {
+    Some(fault) => Err(Refusal::Store(fault)),
+    None => Ok(kind),
+  }
+}
+
 /// Constructs a `Refusal::Negotiation(NotOurs { id })`.
 fn not_ours(id: ObjectId) -> Refusal {
   Refusal::Negotiation(negotiation::Refusal::NotOurs { id })
@@ -1084,35 +1136,84 @@ fn not_ours(id: ObjectId) -> Refusal {
 mod tests {
   use super::*;
 
-  /// Inserts every position yielded by `positions` into a fresh [`Visited`], verifying membership
-  /// at `probes`, dense-bitset promotion, full hold release, and returning `(elapsed_ns, charged)`.
+  /// Observed structural invariants from inserting a sequence of positions into [`Visited`].
+  struct VisitedRun {
+    charged: u64,
+    words_len: usize,
+    words_cap: usize,
+    reallocs: usize,
+    holds_count: usize,
+    wrapped_ring: bool,
+  }
+
+  /// Asserts that when `visited` is backed by a dense bitset, its `VecDeque` capacity never
+  /// exceeds `visited.charged` bytes and `admission` reflects the exact charge.
+  fn assert_bits_capacity_within_charge(visited: &Visited, admission: &Admission) {
+    assert_eq!(admission.left(), u64::MAX.saturating_sub(visited.charged));
+    if let VisitedForm::Bits { words, .. } = &visited.form {
+      let actual_bytes = to_u64(words.capacity()).saturating_mul(WORD_BYTES);
+      assert!(
+        actual_bytes <= visited.charged,
+        "VecDeque capacity {} words ({actual_bytes} B) exceeded charged {} B (len={})",
+        words.capacity(),
+        visited.charged,
+        words.len(),
+      );
+    }
+  }
+
+  /// Inserts every position yielded by `positions` into a fresh [`Visited`], checking
+  /// capacity-within-charge on every step, dense-bitset promotion, membership at `probes`, full
+  /// hold release, and returning deterministic work/capacity statistics.
   fn run_visited_order(
     positions: impl Iterator<Item = u64>,
     probes: &[u64],
     absent: u64,
-  ) -> (u128, u64) {
+  ) -> VisitedRun {
     let mut admission = Admission::new(u64::MAX);
     let mut holds = Vec::new();
     let mut visited = Visited::default();
-    let began = std::time::Instant::now();
+    let mut last_cap = 0usize;
+    let mut reallocs = 0usize;
     for pos in positions {
       visited.insert(pos, &mut admission, &mut holds).unwrap();
+      assert_bits_capacity_within_charge(&visited, &admission);
+      if let VisitedForm::Bits { words, .. } = &visited.form
+        && words.capacity() != last_cap
+      {
+        last_cap = words.capacity();
+        reallocs += 1;
+      }
     }
-    let elapsed = began.elapsed().as_nanos().max(1);
-    assert!(
-      matches!(visited.form, VisitedForm::Bits { .. }),
-      "non-vacuity: dense span switched to Bits"
-    );
+    let (words_len, words_cap, wrapped_ring) = match &visited.form {
+      VisitedForm::Bits { words, .. } => {
+        let (front, back) = words.as_slices();
+        (
+          words.len(),
+          words.capacity(),
+          !front.is_empty() && !back.is_empty(),
+        )
+      }
+      VisitedForm::Sparse(_) => panic!("non-vacuity: dense span must switch to Bits"),
+    };
     for &probe in probes {
       assert!(visited.contains(probe));
     }
     assert!(!visited.contains(absent));
     let charged = visited.charged;
+    let holds_count = holds.len();
     for hold in holds {
       admission.release(hold);
     }
     assert_eq!(admission.left(), u64::MAX);
-    (elapsed, charged)
+    VisitedRun {
+      charged,
+      words_len,
+      words_cap,
+      reallocs,
+      holds_count,
+      wrapped_ring,
+    }
   }
 
   /// Verifies sparse B-tree entry accounting and charge-before-allocate refusal under tight
@@ -1154,33 +1255,91 @@ mod tests {
     assert_eq!(sparse_adm.left(), u64::MAX);
   }
 
-  /// A-958 (`Visited` dense bitset ascending/descending parity, B-tree charge, and charge-before-
-  /// allocate): do insert descending and ascending position ranges into [`Visited`], and also test
-  /// a tight [`Admission`]. Expect: identical membership to `BTreeSet`, dense-bitset switch fires
-  /// (non-vacuity), descending inserts complete in linear time comparable to ascending (no
-  /// quadratic prepend), sparse entries charge realistic B-tree overhead, and tight admission
-  /// refuses before allocating.
+  /// Triggers a sparse-to-dense promotion at exact non-power-of-two `word_count`, then exercises
+  /// single-word prepends/appends and multi-word jumps while asserting `capacity * WORD_BYTES <=
+  /// charged` on every step.
+  fn assert_non_power_of_two_switch_never_undercharges(word_count: usize, seed_count: usize) {
+    let base_word = 2_000u64;
+    let first = base_word * WORD_BITS;
+    let last = (base_word + to_u64(word_count) - 1) * WORD_BITS;
+    let mut admission = Admission::new(u64::MAX);
+    let mut holds = Vec::new();
+    let mut visited = Visited::default();
+    visited.insert(first, &mut admission, &mut holds).unwrap();
+    visited.insert(last, &mut admission, &mut holds).unwrap();
+    for offset in 1..to_u64(seed_count).saturating_sub(1) {
+      visited
+        .insert(first + offset, &mut admission, &mut holds)
+        .unwrap();
+      assert_bits_capacity_within_charge(&visited, &admission);
+    }
+    assert!(
+      matches!(visited.form, VisitedForm::Bits { .. }),
+      "non-vacuity: word_count={word_count} must switch to Bits"
+    );
+    let growth_probes = [
+      first - WORD_BITS,
+      last + WORD_BITS,
+      first - 300 * WORD_BITS,
+      first - 301 * WORD_BITS,
+      last + 300 * WORD_BITS,
+      last + 301 * WORD_BITS,
+    ];
+    for pos in growth_probes {
+      visited.insert(pos, &mut admission, &mut holds).unwrap();
+      assert_bits_capacity_within_charge(&visited, &admission);
+      assert!(visited.contains(pos));
+    }
+    assert!(visited.contains(first));
+    assert!(visited.contains(last));
+    for hold in holds {
+      admission.release(hold);
+    }
+    assert_eq!(admission.left(), u64::MAX);
+  }
+
+  /// A-958 (`Visited` dense bitset ascending/descending parity, geometric O(log N) reallocation,
+  /// ring-buffer prepend non-vacuity, B-tree charge, and charge-before-allocate): do insert
+  /// descending and ascending position ranges into [`Visited`] and test a tight [`Admission`].
+  /// Expect: identical membership, identical charged bytes/len/cap, O(log N) geometric
+  /// reallocations (`<= 16`), wrapped `VecDeque` ring buffer on descending prepends, capacity
+  /// always within charged bytes, sparse B-tree overhead charged, and tight admission refusing
+  /// before allocating.
   #[test]
   fn visited_handles_descending_positions_linearly_and_charges_before_allocating() {
     assert_tight_admission_refuses_before_allocating();
     assert_widely_separated_positions_stay_sparse();
     let count = 200_000u64;
     let probes = [0, 1, 63, 64, count / 2, count - 1];
-    let (asc_ns, asc_charged) = run_visited_order(0..count, &probes, count);
-    let (desc_ns, desc_charged) = run_visited_order((0..count).rev(), &probes, count);
+    let asc = run_visited_order(0..count, &probes, count);
+    let desc = run_visited_order((0..count).rev(), &probes, count);
     assert_eq!(
-      asc_charged, desc_charged,
+      asc.charged, desc.charged,
       "ascending and descending identical spans must charge identical bytes"
     );
-    let ratio = desc_ns as f64 / asc_ns as f64;
-    eprintln!(
-      "Visited n={count}: asc={} us, desc={} us, ratio={ratio:.2}x, charged={desc_charged} B",
-      asc_ns / 1000,
-      desc_ns / 1000,
+    assert_eq!(asc.words_len, desc.words_len);
+    assert_eq!(asc.words_cap, desc.words_cap);
+    assert_eq!(asc.holds_count, desc.holds_count);
+    assert!(
+      asc.reallocs <= 16 && desc.reallocs <= 16,
+      "geometric bitset growth must reallocate O(log N) times (asc={}, desc={})",
+      asc.reallocs,
+      desc.reallocs,
     );
     assert!(
-      ratio < 10.0,
-      "descending inserts must be linear O(N), not quadratic (ratio={ratio:.2}x)"
+      desc.wrapped_ring,
+      "non-vacuity: descending inserts must wrap VecDeque ring head in O(1) without shifting"
     );
+  }
+
+  /// A-958 (`Visited` non-power-of-two promotion and multi-word jump capacity accounting): do
+  /// promote `Visited` from sparse to dense at non-power-of-two word counts (`65`, `127`, `255`,
+  /// `1025`) and grow both ends by single words and multi-word jumps. Expect: actual
+  /// `VecDeque::capacity() * WORD_BYTES` never exceeds `visited.charged` at any step.
+  #[test]
+  fn visited_dense_bitset_never_undercharges_admission_on_non_power_of_two_and_jumps() {
+    for (word_count, seed_count) in [(65usize, 64usize), (127, 64), (255, 64), (1025, 300)] {
+      assert_non_power_of_two_switch_never_undercharges(word_count, seed_count);
+    }
   }
 }

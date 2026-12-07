@@ -536,6 +536,11 @@ impl<K> Answer<K> {
     let fault = graph.fault();
     let mut positions = graph.into_positions();
     packs.chose(positions.take_counts());
+    let stepped = match (stepped, fault) {
+      (Ok(VisibilityStep::Paused), _) => Ok(VisibilityStep::Paused),
+      (Ok(_), Some(fault)) => Err(Refusal::Store(fault)),
+      (other, _) => other,
+    };
     match stepped {
       Ok(VisibilityStep::More) => {
         verifying.positions = positions;
@@ -559,16 +564,29 @@ impl<K> Answer<K> {
     }
     self.holds = holds;
     self.already = already;
+    if self.maybe_hold_away(served, (0, 0)) {
+      return;
+    }
+    self.hold_refused();
+  }
+
+  /// Holds a pre-pack refusal on a let-go pack window when `self.holds` is enabled, or drains
+  /// stale waiting state when holding is off. Returns `true` if the refusal was held.
+  fn maybe_hold_away(&mut self, served: &Served<'_>, before: (usize, usize)) -> bool {
+    if !self.holds {
+      let _ = served.repository.waiting();
+      return false;
+    }
     if self.held.is_none()
       && self.paused_away.is_none()
       && self.pack.is_none()
       && self.refusal.is_some()
       && let Some(waited) = served.repository.waiting()
     {
-      self.hold_away(waited, (0, 0));
-      return;
+      self.hold_away(waited, before);
+      return true;
     }
-    self.hold_refused();
+    false
   }
 
   /// Pauses [`Self::verifying`] in place on a let-go pack window when `self.holds` is enabled, or
@@ -589,10 +607,8 @@ impl<K> Answer<K> {
       self.paused_away = Some((waited, refusal));
       return;
     }
-    let refusal = fault.map_or_else(
-      || Refusal::WindowAway(served.repository.peek_waiting()),
-      Refusal::Store,
-    );
+    let waited = served.repository.waiting();
+    let refusal = fault.map_or(Refusal::WindowAway(waited), Refusal::Store);
     let multiplexed = verifying.pending.multiplexed();
     verifying.visibility.release(admission);
     verifying.pending.release(admission);
@@ -646,13 +662,9 @@ impl<K> Answer<K> {
     self.choose_unit(served, packs, admission, spent);
     self.holds = holds;
     self.already = already;
-    // A-864's readers: a refusal whose read met a let-go window is held for it, whatever it is, before the pack begins.
-    if self.held.is_none()
-      && self.pack.is_none()
-      && self.refusal.is_some()
-      && let Some(waited) = served.repository.waiting()
-    {
-      self.hold_away(waited, (head_before, written_before));
+    // A-864's readers: a refusal whose read met a let-go window is held for it when holding is
+    // enabled, before the pack begins.
+    if self.maybe_hold_away(served, (head_before, written_before)) {
       return;
     }
     self.hold_refused();
