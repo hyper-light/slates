@@ -3418,10 +3418,6 @@ fn append_resident_commit(
   (cs_n, mf_n)
 }
 
-/// W6-HG-CG R3 P4: do emit a resident manifest whose stored delta spans multiple 4 KiB windows and
-/// rests on a non-consecutive base (`base = 0 != sent_position = 1`), giving the manifest step the
-/// exact fulltext rebuild + emit budget (`mf2.len() * 2 + HUNK_HEADER_LEN`) with zero headroom for
-/// the discarded delta copy. Expect: the discarded temporary delta copy charge is refunded before
 /// Builds the 3-commit 4 KiB-window store whose manifest 2 rests on non-consecutive base 0 with a
 /// multi-window stored delta (`> 4096 B`).
 fn non_consecutive_delta_fixture() -> (

@@ -20969,7 +20969,7 @@ preserved on record):
 
 ---
 
-## Festival #3: Zero-Overload `A-957` Store Certification, `A-960` (`W6-IMAGE-DRAIN`) Peak RSS Reduction, and Measured-and-Rejected Wave-6/7 Candidates (2026-12-07)
+## Festival #3: Zero-Overload `A-957` Store Certification, `A-960` (`W6-IMAGE-DRAIN`) Peak RSS Reduction, `A-961` (`W6-HG-CG`) Unified Stored-Delta Changegroup, and Measured-and-Rejected Wave-6/7 Candidates (2026-12-07)
 
 **Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
 `1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
@@ -21011,7 +21011,28 @@ PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
 | Stage 1 `hg-ops` peak RSS (`n = 4`, MiB) | `1,131.80, 1,117.06, 1,138.58, 1,113.88` (`1,124.43`) | — | `1,116.72, 1,102.00, 1,107.14, 1,108.72` (**`1,107.93`**) | **`-16.5 MiB`** med (lower on `4/4` rounds) |
 | Live 57k `hg push` + 3 s `N = 64` `?cmd=heads` | `cut_paid_slices = 405,434` (`+26,152` during reads); `encode_turns = 406,820`; shard-0 `content_ranges.arena.allocated = 185.5 MiB`; `image_drain` CPU `30.5–39.4%` | — | `cut_paid_slices = 277` (**`+0`** during reads); `encode_turns = 1,327` (**`+0`**); shard-0 arena **`516.0 KiB`**; `image_drain` CPU **`0` samples** (`124,323 req/s`, `p50 = 465 µs`, `0` err) | **`1,464×`** fewer paid slices, **`368×`** less held shard-0 arena |
 
-### 3. Measured-and-Rejected Wave-6 / Wave-7 Candidates (`AGENTS.md §5`, 2026-12-07)
+### 3. `A-961` (`W6-HG-CG` Unified Stored-Delta Changegroup, Contiguous Index Scans, & Inline Stream Coalescing) — Festival #3 Stage 1 `hg-ops` (`festival3_stage1_hg_ops_2026_12_07_07_13_47.json`, `n = 4`, 2026-12-07)
+
+> **Load disclosure (`AGENTS.md §5`):** Stage 1 ran counterbalanced `hg-ops` (`rounds = 4`, `2` base-first / `2`
+> candidate-first, HTTP transport, `hg_compression = none`, `57,036`-changeset `hg-src`) on Apple M5 Max (`Mac17,6`,
+> 18 cores, 128 GiB RAM, macOS arm64) at `load_start = { 8.55 12.16 18.13 }`, `load_end = { 14.06 15.93 19.70 }` with
+> **`overloaded_rounds = 13`** caused by concurrent laptop activity. Because host load exceeded the quiesced threshold
+> and `rounds = 4 < 20`, a quiesced (`overloaded_rounds = 0`) follow-up remains open for final program certification;
+> all `4` round values per arm are reported below.
+
+| Operation (`n = 4`, `hg-src` 57,036 changesets) | `stock_hg` (all 4; med ± σ) | `slates_main` (`main@978eabbc`; all 4; med ± σ) | `w6_hg_cg` (`A-961`; all 4; med ± σ) | Speedup vs `main` (`MWU p`) | Speedup vs `stock_hg` (`MWU p`) |
+|---|---|---|---|---|---|
+| `hg_clone_u_server_s` (s) | `3.0109, 5.6644, 3.5871, 2.7500` (`3.2990 ± 1.3213`) | `6.7139, 7.1026, 6.3882, 6.2004` (`6.5510 ± 0.3959`) | `1.1971, 1.4244, 1.2740, 1.1309` (**`1.2356 ± 0.1262`**) | **`5.30×`** (`CI95 [4.60, 5.93]`, **`p = 0.0286`**) | **`2.67×`** (`CI95 [2.13, 4.58]`, **`p = 0.0286`**) |
+| `hg_clone_u` E2E (s) | `7.6743, 14.4894, 9.3228, 7.2668` (`8.4985 ± 3.3218`) | `9.1571, 12.6872, 11.8479, 7.6057` (`10.5025 ± 2.3564`) | `7.5230, 8.3922, 6.9028, 6.4233` (**`7.2129 ± 0.8502`**) | **`1.46×`** (`p = 0.0571`) | **`1.18×`** (`p = 0.2000`) |
+| `hg_clone_stream_server_s` (s) | `0.2359, 1.2714, 0.2463, 0.5293` (`0.3878 ± 0.4865`) | `0.3799, 0.5342, 0.3773, 0.3272` (`0.3786 ± 0.0897`) | `0.3463, 0.3573, 0.3316, 0.3021` (**`0.3390 ± 0.0239`**) | `1.12×` (**`3.75×` lower σ**, `p = 0.2000`) | `1.14×` (`p = 1.0000`) |
+| `hg_identify_server_s` (s) | `0.0043, 0.0055, 0.0066, 0.0036` (`0.004923 ± 0.001304`) | `0.0009, 0.0003, 0.0005, 0.0004` (`0.000453 ± 0.000263`) | `0.0004, 0.0004, 0.0004, 0.0004` (**`0.000418 ± 0.000017`**) | `1.08×` (`p = 0.8857`) | **`11.78×`** (`CI95 [8.72, 15.76]`, **`p = 0.0286`**) |
+| `hg_pull_inc_server_s` (s) | `0.0101, 0.0194, 0.0177, 0.0123` (`0.014981 ± 0.004389`) | `0.0038, 0.0042, 0.0037, 0.0032` (`0.003778 ± 0.000415`) | `0.0035, 0.0099, 0.0032, 0.0031` (**`0.003349 ± 0.003331`**) | `1.13×` (`p = 0.4857`) | **`4.47×`** (`CI95 [1.51, 5.88]`, **`p = 0.0286`**) |
+| `hg_push_full_server_s` (s) | `7.6808, 11.9474, 16.6760, 7.2703` (`9.8141 ± 4.3968`) | `12.6488, 13.6406, 13.0862, 12.0251` (`12.8675 ± 0.6836`) | `12.2412, 12.9558, 12.6023, 11.9579` (`12.4217 ± 0.4337`) | `1.04×` (`p = 0.3429`) | `0.79×` (`p = 0.3429`) |
+| `hg_push_inc_server_s` (s) | `0.0538, 0.0723, 0.0676, 0.0449` (`0.0607 ± 0.0126`) | `0.0915, 0.0933, 0.1122, 0.1040` (`0.0987 ± 0.0097`) | `0.1029, 0.1074, 0.1069, 0.0979` (`0.1049 ± 0.0044`) | `0.94×` (`p = 0.6857`) | `0.58×` (`p = 0.0286`) |
+
+- **Wire payload & resource parity:** `hg_clone_u` response bytes dropped from `165,433,463–165,442,911 B` (`slates_main`) to **`161,358,337–161,363,576 B`** (`-4.07 MB`, smaller than `stock_hg` `161,433,322 B`); `hg_pull_inc` response bytes dropped `56.7×` from `81,218–81,300 B` to **`1,433–1,434 B`** (smaller than `stock_hg` `1,932 B`). Peak daemon RSS stayed flat at **`1,124.31 MiB`** median (`1,124.83, 1,114.48, 1,127.25, 1,123.80 MiB`) vs `slates_main` `1,124.43 MiB` (`1,131.80, 1,117.06, 1,138.58, 1,113.88 MiB`; `-0.12 MiB`, `p = 0.8857`), with identical daemon FD delta **`5`** (`4/4` rounds).
+
+### 4. Measured-and-Rejected Wave-6 / Wave-7 Candidates (`AGENTS.md §5`, 2026-12-07)
 
 Both candidates below were measured on Apple M5 Max (`Mac17,6`) and **dropped** (never merged to `main`):
 

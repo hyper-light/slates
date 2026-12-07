@@ -6627,14 +6627,14 @@ fn clone_reads(daemon: &crate::daemon::Daemon) -> (u64, u64, u64, u64) {
   )
 }
 
-/// Goal 93 (main's interop bench at ed71ac0be: `hg clone` of the 57k history after P5 ran 13.5 minutes, stock's 42.4 s;
-/// the daemon's sample a store scan a text). A clone of the whole line, its changelog's and manifests' texts let go,
-/// reads each of the line's changesets once, and sends each manifest as the changeset store keeps it, no text made
-/// (main's ruling of 2026-11-25: a let-go manifest sent as its stored delta on the one before, or its stored whole),
-/// asking the store in batches: a want of rows and one of texts or chunks for each of the changelog, the manifests and
-/// the files, within the fetch's room, each want's texts made by one request of the store's owner
-/// (`vcs_store.hg_text_requests`). Red before: 30 asks, a want of a row and one of its text for every changeset and
-/// manifest; then a request of the owner a text.
+/// Goal 93, A-961 (main's interop bench at ed71ac0be: `hg clone` of the 57k history after P5 ran 13.5 minutes, stock's
+/// 42.4 s; A-961 extends stored-delta emission uniformly to changesets, manifests, and files). A clone of the whole
+/// line, its changelog's and manifests' texts let go, sends every changeset and every manifest directly from the
+/// changeset store's stored revlog chunks (stored whole or stored delta on an earlier sent base), rebuilding zero full
+/// log texts (`vcs_store.hg_pull_log_texts == 0`, `vcs_store.hg_text_requests == 0`) while asking the store in batches:
+/// at most one want of rows and one of chunks for each of the changelog, the manifests, and the files (at most 6 asks,
+/// non-zero to prove non-vacuity alongside `stored == LET_GO_LINE`). The incremental pull above in the same test still
+/// exercises `vcs_store.hg_pull_log_texts > 0`.
 fn assert_clone_reads_its_texts_in_batches(
   before: (u64, u64, u64, u64),
   after: (u64, u64, u64, u64),
@@ -6651,18 +6651,21 @@ fn assert_clone_reads_its_texts_in_batches(
   println!(
     "a clone of {LET_GO_LINE} changesets read {texts} log texts in {asks} store asks, {requests} owner requests"
   );
-  assert!(
-    requests <= asks,
-    "the clone's texts made by {requests} requests of the store's owner: one a want, never one a text"
+  assert_eq!(
+    requests, 0,
+    "the whole clone rebuilt no full text on the store's owner ({requests} owner requests across {asks} store asks)"
   );
   assert_eq!(
-    texts,
-    u64::try_from(LET_GO_LINE).unwrap(),
-    "each changeset's text read once, no manifest's"
+    texts, 0,
+    "neither changesets nor manifests rebuilt whole when stored chunks qualify (A-961)"
+  );
+  assert!(
+    asks > 0,
+    "the whole clone asked the store for let-go rows and chunks"
   );
   assert!(
     asks <= 6,
-    "a clone asked the store {asks} times for {texts} texts: a batch of rows and of texts a log"
+    "a clone asked the store {asks} times for stored rows and chunks: at most a batch of rows and of chunks a log"
   );
 }
 
