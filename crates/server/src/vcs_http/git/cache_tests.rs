@@ -2936,3 +2936,217 @@ fn stale_pack_slot_is_reclaimed_before_virgin_empty_slot() {
   );
   assert_eq!(out, b"fresh-pack-v2");
 }
+
+fn push_many_refs_for_large_ls_refs(port: u16, repo: &str) {
+  let (blob_id, blob) = git_object(Kind::Blob, b"wave8\n");
+  let (tree_id, tree) = git_object(Kind::Tree, &tree_body(&[("a.txt", blob_id)]));
+  let (commit_id, commit) = git_object(
+    Kind::Commit,
+    &commit_body(tree_id, None, 1_700_000_000, "init"),
+  );
+  let commit_hex = commit_id.to_string();
+  let ref_names: Vec<String> = (0..1_100)
+    .map(|idx| format!("refs/heads/branch-name-padding-for-large-ls-refs-{idx:04}"))
+    .collect();
+  let updates: Vec<(&str, &str, &str)> = ref_names
+    .iter()
+    .map(|r| (ZERO_SHA1, commit_hex.as_str(), r.as_str()))
+    .collect();
+  let push_req = build_push_request(
+    &updates,
+    &[
+      (Kind::Blob, &blob),
+      (Kind::Tree, &tree),
+      (Kind::Commit, &commit),
+    ],
+  );
+  let (push_status, _) = receive_pack(port, repo, OWNER_TOKEN, &push_req);
+  assert_eq!(push_status, 200);
+}
+
+fn keepalive_exchange(
+  stream: &mut std::net::TcpStream,
+  reader: &mut std::io::BufReader<std::net::TcpStream>,
+  req: &[u8],
+) -> Vec<u8> {
+  use std::io::{BufRead, Read, Write};
+
+  stream.write_all(req).expect("write");
+  let mut status = String::new();
+  reader.read_line(&mut status).expect("status");
+  assert!(status.starts_with("HTTP/1.1 200 OK"), "status={status}");
+  let mut content_len = None;
+  let mut chunked = false;
+  loop {
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("hdr");
+    if line == "\r\n" {
+      break;
+    }
+    let lower = line.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("content-length:") {
+      content_len = Some(rest.trim().parse::<usize>().expect("cl"));
+    } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+      chunked = true;
+    }
+  }
+  if let Some(len) = content_len {
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).expect("body");
+    return body;
+  }
+  assert!(chunked, "expected content-length or chunked");
+  let mut body = Vec::new();
+  loop {
+    let mut size_line = String::new();
+    reader.read_line(&mut size_line).expect("chunk size");
+    let size = usize::from_str_radix(size_line.trim(), 16).expect("hex");
+    if size == 0 {
+      let mut crlf = [0u8; 2];
+      reader.read_exact(&mut crlf).expect("end crlf");
+      return body;
+    }
+    let start = body.len();
+    body.resize(start + size, 0);
+    reader.read_exact(&mut body[start..]).expect("chunk");
+    let mut crlf = [0u8; 2];
+    reader.read_exact(&mut crlf).expect("chunk crlf");
+  }
+}
+
+fn sum_large_frees_all_shards(daemon: &crate::daemon::Daemon) -> u64 {
+  (0..usize::from(SHARDS))
+    .map(|p| crate::daemon::observe_at(daemon, p, |_| crate::counting::large_frees()))
+    .sum()
+}
+
+fn assert_wave8_static_headers_and_borrowed_ls_refs() {
+  assert_eq!(
+    super::super::UPLOAD_ADV_FIELDS,
+    &slates_git::http::reply_fields(slates_git::http::Reply::Advertisement(
+      slates_git::http::Service::UploadPack
+    ))
+  );
+  assert_eq!(
+    super::super::UPLOAD_RES_FIELDS,
+    &slates_git::http::reply_fields(slates_git::http::Reply::Result(
+      slates_git::http::Service::UploadPack
+    ))
+  );
+  let ls_req = ls_refs_body(&[
+    b"peel\n",
+    b"symrefs\n",
+    b"unborn\n",
+    b"ref-prefix refs/heads/\n",
+    b"ref-prefix refs/tags/\n",
+  ]);
+  let owned_q =
+    super::super::cache_wire::parse_v2_ls_refs(&ls_req, GitFormat::Sha1, 1 << 20).expect("q");
+  let borrowed_q =
+    super::super::cache_wire::parse_v2_ls_refs_borrowed(&ls_req, GitFormat::Sha1, 1 << 20)
+      .expect("borrowed q");
+  assert!(borrowed_q.matches(&owned_q));
+}
+
+fn build_wave8_keepalive_requests(repo: &str) -> (Vec<u8>, Vec<u8>) {
+  let full_ls_req = ls_refs_body(&[b"peel\n", b"symrefs\n", b"unborn\n"]);
+  let get_bytes = format!(
+    "GET /{repo}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {OWNER_TOKEN}\r\nGit-Protocol: version=2\r\n\r\n"
+  )
+  .into_bytes();
+  let mut post_bytes = format!(
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {OWNER_TOKEN}\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n",
+    full_ls_req.len()
+  )
+  .into_bytes();
+  post_bytes.extend_from_slice(&full_ls_req);
+  (get_bytes, post_bytes)
+}
+
+fn run_warm_keepalive_turns(
+  stream: &mut std::net::TcpStream,
+  reader: &mut std::io::BufReader<std::net::TcpStream>,
+  get_bytes: &[u8],
+  post_bytes: &[u8],
+  adv_warm: &[u8],
+  ls_warm: &[u8],
+  turns: usize,
+) {
+  for _ in 0..turns {
+    assert_eq!(keepalive_exchange(stream, reader, get_bytes), adv_warm);
+    assert_eq!(keepalive_exchange(stream, reader, post_bytes), ls_warm);
+  }
+}
+
+/// Wave-8 Zero-Alloc Edge Diet (static header parity + borrowed `ls-refs` parser + zero large
+/// allocations on warm keep-alive `ls-refs` > 64 KiB):
+/// Do: verify `UPLOAD_ADV_FIELDS` / `UPLOAD_RES_FIELDS` match `slates_git::http::reply_fields`,
+/// verify `parse_v2_ls_refs_borrowed` matches `parse_v2_ls_refs`, then push 1,100 refs (> 64 KiB
+/// `ls-refs` reply) and run 16 warm keep-alive `GET info/refs` + `POST ls-refs` turns on one
+/// persistent TCP connection.
+/// Expect: exact byte parity, 0 `crate::counting::large_frees()` across all shards during the warm
+/// turns (proving the 114 KiB clone is eliminated), and non-vacuity counters advance cleanly.
+#[test]
+fn wave8_fast_keepalive_info_refs_and_large_ls_refs_make_zero_large_frees() {
+  use std::io::BufReader;
+  use std::net::TcpStream;
+
+  assert_wave8_static_headers_and_borrowed_ls_refs();
+
+  let daemon = start_daemon();
+  let port = daemon.vcs_http_port().expect("port");
+  let repo = repo_name_on(REPO_PARTITION);
+  create_repo(&daemon, REPO_PARTITION, &repo);
+  enroll_token(&daemon, OWNER_TOKEN, OWNER_UID, None);
+  push_many_refs_for_large_ls_refs(port, &repo);
+
+  let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+  stream.set_nodelay(true).expect("nodelay");
+  stream
+    .set_read_timeout(Some(SOCKET_TIMEOUT))
+    .expect("timeout");
+  let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+
+  let (get_bytes, post_bytes) = build_wave8_keepalive_requests(&repo);
+  let adv_warm = keepalive_exchange(&mut stream, &mut reader, &get_bytes);
+  let ls_warm = keepalive_exchange(&mut stream, &mut reader, &post_bytes);
+  assert!(ls_warm.len() > crate::counting::LARGE_BYTES);
+  run_warm_keepalive_turns(
+    &mut stream,
+    &mut reader,
+    &get_bytes,
+    &post_bytes,
+    &adv_warm,
+    &ls_warm,
+    1,
+  );
+
+  let large_before = sum_large_frees_all_shards(&daemon);
+  let (ls_before, info_before, _, _) = edge_counters(&daemon);
+  let ka_before = crate::vcs_http::keepalive_auth_hits();
+  let wv_before = crate::vcs_http::fixed_writev_replies();
+
+  run_warm_keepalive_turns(
+    &mut stream,
+    &mut reader,
+    &get_bytes,
+    &post_bytes,
+    &adv_warm,
+    &ls_warm,
+    16,
+  );
+
+  let large_after = sum_large_frees_all_shards(&daemon);
+  let (ls_after, info_after, _, _) = edge_counters(&daemon);
+  let ka_after = crate::vcs_http::keepalive_auth_hits();
+  let wv_after = crate::vcs_http::fixed_writev_replies();
+  daemon.stop();
+
+  assert_eq!(large_after - large_before, 0);
+  assert!(
+    info_after >= info_before + 16
+      && ls_after >= ls_before + 16
+      && ka_after >= ka_before + 32
+      && wv_after >= wv_before + 32
+  );
+}

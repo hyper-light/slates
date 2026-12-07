@@ -75,6 +75,47 @@ pub enum Coding {
   Gzip,
 }
 
+/// A request head's parsed metadata without an owned field vector ([`HeadReader::read_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadMeta<'a> {
+  /// The method, a token, compared as sent: methods are case-sensitive (RFC 9110 §9.1).
+  pub method: &'a [u8],
+  /// The target.
+  pub target: Target<'a>,
+  /// The version.
+  pub version: Version,
+  /// The authority the request names: an absolute-form target's, else `Host`'s (absent from an HTTP/1.0 request that
+  /// sent none).
+  pub authority: Option<&'a [u8]>,
+  /// How the body is framed.
+  pub framing: Framing,
+  /// The body's content coding.
+  pub coding: Coding,
+  /// Whether the connection is kept after this request.
+  pub keep_alive: bool,
+  /// Whether the client waits for `100 Continue` before it sends the body (an HTTP/1.1 request's
+  /// `Expect: 100-continue`; RFC 9110 §10.1.1: "A server that receives a 100-continue expectation in an HTTP/1.0
+  /// request MUST ignore that expectation").
+  pub expect_continue: bool,
+}
+
+impl<'a> HeadMeta<'a> {
+  /// Combines this metadata with `fields` into a full [`Head`].
+  pub fn into_head(self, fields: Vec<Field<'a>>) -> Head<'a> {
+    Head {
+      method: self.method,
+      target: self.target,
+      version: self.version,
+      authority: self.authority,
+      fields,
+      framing: self.framing,
+      coding: self.coding,
+      keep_alive: self.keep_alive,
+      expect_continue: self.expect_continue,
+    }
+  }
+}
+
 /// A request head, borrowing the bytes it was read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head<'a> {
@@ -276,6 +317,26 @@ impl HeadReader {
     input: &'a [u8],
     admission: &mut Admission,
   ) -> Result<Progress<Head<'a>>, HeadRefused> {
+    let mut fields = Vec::new();
+    match self.read_with(input, admission, |field| fields.push(field))? {
+      Progress::Partial => Ok(Progress::Partial),
+      Progress::Complete { value, consumed } => Ok(Progress::Complete {
+        value: value.into_head(fields),
+        consumed,
+      }),
+    }
+  }
+
+  /// Single-pass variant of [`HeadReader::read`] that invokes `on_field` for each validated header
+  /// line (while cumulative bytes + field index fit within `admission.left()`) and returns
+  /// [`HeadMeta`] without allocating a field `Vec`, so connection state machines holding a reusable
+  /// span table parse keep-alive heads with zero heap allocations.
+  pub fn read_with<'a>(
+    &mut self,
+    input: &'a [u8],
+    admission: &mut Admission,
+    on_field: impl FnMut(Field<'a>),
+  ) -> Result<Progress<HeadMeta<'a>>, HeadRefused> {
     let room = usize::try_from(admission.left()).unwrap_or(usize::MAX);
     let window = input.get(..room).unwrap_or(input);
     let Some((start, empty_line)) = self.scan(window)? else {
@@ -286,9 +347,9 @@ impl HeadReader {
     let text = window
       .get(start..empty_line.saturating_sub(CRLF.len()))
       .unwrap_or_default();
-    let head = parse(text, consumed, admission)?;
+    let meta = parse_single_pass(text, consumed, admission, on_field)?;
     Ok(Progress::Complete {
-      value: head,
+      value: meta,
       consumed,
     })
   }
@@ -424,27 +485,33 @@ fn unended<T>(
   }
 }
 
-/// Builds the head from its text, the request line and the field lines without the empty line, after checking every
-/// line and charging `consumed` (the input bytes the head took) and the field index to `admission`.
-fn parse<'a>(
+/// Single-pass parse of a head's text: validates every line once, feeds `Decisions` inline,
+/// forwards fields to `on_field` only while cumulative bytes + field index remain within
+/// `admission.left()`, and charges `consumed` plus the field index to `admission` before judging.
+fn parse_single_pass<'a>(
   text: &'a [u8],
   consumed: usize,
   admission: &mut Admission,
-) -> Result<Head<'a>, HeadRefused> {
+  mut on_field: impl FnMut(Field<'a>),
+) -> Result<HeadMeta<'a>, HeadRefused> {
   let mut all = lines(text);
   let first = all
     .next()
     .unwrap_or(Err(HeadRefused::BadRequest(Malformed::RequestLine)))?;
   let line = request_line(first)?;
-  let count = lines(text).skip(1).try_fold(0usize, |count, line| {
-    field_line(line?).map(|_| count.saturating_add(1))
-  })?;
-  charge(admission, consumed, count)?;
-  let mut fields = Vec::with_capacity(count);
-  for line in all {
-    fields.push(field_line(line?)?);
+  let left = admission.left();
+  let mut count = 0usize;
+  let mut decisions = Decisions::default();
+  for raw in all {
+    let field = field_line(raw?)?;
+    count = count.saturating_add(1);
+    if projected_charge(consumed, count) <= left {
+      on_field(field);
+    }
+    decisions.field(field.0, field.1);
   }
-  Decisions::read(&fields).head(line, fields)
+  charge(admission, consumed, count)?;
+  decisions.meta(line)
 }
 
 /// The lines of a head's text, each without its CRLF; a CR or an LF that ends no line is refused.
@@ -465,11 +532,16 @@ fn lines(text: &[u8]) -> impl Iterator<Item = Result<&[u8], HeadRefused>> {
   })
 }
 
+/// Total bytes charged for `consumed` input bytes plus `fields` field-index entries.
+fn projected_charge(consumed: usize, fields: usize) -> u64 {
+  let index = to_u64(core::mem::size_of::<Field<'_>>()).saturating_mul(to_u64(fields));
+  to_u64(consumed).saturating_add(index)
+}
+
 /// Charges a head's bytes and its field index.
 fn charge(admission: &mut Admission, consumed: usize, fields: usize) -> Result<(), HeadRefused> {
-  let index = to_u64(core::mem::size_of::<Field<'_>>()).saturating_mul(to_u64(fields));
   admission
-    .charge(to_u64(consumed).saturating_add(index))
+    .charge(projected_charge(consumed, fields))
     .map_err(|_| HeadRefused::FieldsTooLarge)
 }
 
@@ -657,15 +729,6 @@ struct Transfer {
 }
 
 impl<'a> Decisions<'a> {
-  /// Gathers what `fields` decide.
-  fn read(fields: &[Field<'a>]) -> Self {
-    let mut decisions = Self::default();
-    for &(name, value) in fields {
-      decisions.field(name, value);
-    }
-    decisions
-  }
-
   /// Gathers what one field decides; fields that decide nothing here are left to the router.
   fn field(&mut self, name: &[u8], value: &'a [u8]) {
     if name.eq_ignore_ascii_case(CONTENT_LENGTH) {
@@ -741,7 +804,7 @@ impl<'a> Decisions<'a> {
   }
 
   /// Judges what was gathered, in one order: `Host`, the length, the framing, the content coding, the expectation.
-  fn head(self, line: RequestLine<'a>, fields: Vec<Field<'a>>) -> Result<Head<'a>, HeadRefused> {
+  fn meta(self, line: RequestLine<'a>) -> Result<HeadMeta<'a>, HeadRefused> {
     self.check_host(line.version)?;
     if let Some(refusal) = self.length_fault {
       return Err(refusal);
@@ -755,12 +818,11 @@ impl<'a> Decisions<'a> {
     if self.unmet_expectation {
       return Err(HeadRefused::ExpectationFailed);
     }
-    Ok(Head {
+    Ok(HeadMeta {
       method: line.method,
       target: line.target,
       version: line.version,
       authority: line.authority.or(self.host),
-      fields,
       framing,
       coding,
       keep_alive: !self.close && (line.version == Version::Http11 || self.keep),

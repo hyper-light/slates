@@ -1582,6 +1582,9 @@ pub(crate) fn note_borrow_held(
   site: &'static std::panic::Location<'static>,
 ) {
   let after = held_now(state);
+  if after == 0 {
+    return;
+  }
   note_held_at_borrow(state, after);
   let freed = after.saturating_sub(before.deferred);
   if freed == 0 {

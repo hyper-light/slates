@@ -2836,3 +2836,116 @@ fn admit_fixed_chunk_overrun_before_head_answers_500_cleanly() {
     Some(Ended::Refused(Status::INTERNAL_SERVER_ERROR))
   );
 }
+
+struct TestCountingAlloc;
+
+std::thread_local! {
+  static TEST_ALLOC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// SAFETY: forwards every allocator contract call unchanged to `System`; tracks per-thread calls only.
+unsafe impl std::alloc::GlobalAlloc for TestCountingAlloc {
+  unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+    let _ = TEST_ALLOC_CALLS.try_with(|c| c.set(c.get().saturating_add(1)));
+    // SAFETY: forwarded unchanged.
+    unsafe { std::alloc::System.alloc(layout) }
+  }
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+    // SAFETY: forwarded unchanged.
+    unsafe { std::alloc::System.dealloc(ptr, layout) }
+  }
+  unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+    let _ = TEST_ALLOC_CALLS.try_with(|c| c.set(c.get().saturating_add(1)));
+    // SAFETY: forwarded unchanged.
+    unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+  }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: TestCountingAlloc = TestCountingAlloc;
+
+fn test_alloc_calls() -> usize {
+  TEST_ALLOC_CALLS.with(std::cell::Cell::get)
+}
+
+/// Wave-8 Zero-Alloc Edge Diet (non-vacuity): Do: warm a cleartext `Connection` on turn 0, then
+/// run 64 consecutive HTTP/1.1 keep-alive `GET` (Hg heads / Git `info/refs` shape) AND 64
+/// consecutive buffered `POST` (`ls-refs` shape) turns using `head_with`, `buffered_body`,
+/// `decide_fixed_static`, `begin_fixed_head`, `admit_fixed_chunk`, and `finish_fixed_write`,
+/// recycling the caller's `Vec<Field>` buffer in-place.
+/// Expect: **0 heap allocations** across all 128 warm keep-alive turns (both GET and buffered POST),
+/// exact `Content-Length` headers, and intact pipelined/buffered framing.
+#[test]
+fn warm_keepalive_get_and_buffered_post_make_zero_heap_allocations() {
+  use super::StaticFields;
+  const GET_REQ: &[u8] = b"GET /repo/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic dG9rZW4=\r\nGit-Protocol: version=2\r\n\r\n";
+  const POST_REQ: &[u8] = b"POST /repo/git-upload-pack HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic dG9rZW4=\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: 16\r\n\r\n000els-refs\n0000";
+  const GIT_FIELDS: StaticFields = &[
+    (b"Expires", b"Fri, 01 Jan 1980 00:00:00 GMT"),
+    (b"Pragma", b"no-cache"),
+    (b"Cache-Control", b"no-cache, max-age=0, must-revalidate"),
+    (b"Content-Type", b"application/x-git-upload-pack-result"),
+  ];
+
+  let mut conn = Connection::clear(ROOM);
+  let mut field_buf: Vec<slates_http::head::Field<'static>> = Vec::new();
+
+  let run_turn = |conn: &mut Connection,
+                  field_buf: &mut Vec<slates_http::head::Field<'static>>,
+                  req: &[u8],
+                  expect_body: Option<&[u8]>,
+                  reply_len: usize| {
+    conn.receive(req);
+    assert_eq!(conn.next_step(), Next::Decide);
+    let reused: Vec<slates_http::head::Field<'_>> = std::mem::take(field_buf)
+      .into_iter()
+      .map(|_| (&[][..], &[][..]))
+      .collect();
+    let head = conn.head_with(reused).expect("parsed head");
+    assert!(!head.fields.is_empty());
+    let body_match = conn.buffered_body() == expect_body;
+    let mut fields = head.fields;
+    fields.clear();
+    *field_buf = fields.into_iter().map(|_| (&[][..], &[][..])).collect();
+    assert!(body_match, "buffered_body mismatch");
+    conn.decide_fixed_static(
+      Status::OK,
+      GIT_FIELDS,
+      false,
+      u64::try_from(reply_len).unwrap(),
+      expect_body.is_some(),
+    );
+    assert_eq!(conn.next_step(), Next::Reply);
+    assert!(conn.admit_fixed_chunk(reply_len));
+    let fixed = conn.begin_fixed_head().expect("fixed head");
+    assert!(fixed.send_body && fixed.head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(conn.finish_fixed_write());
+  };
+
+  // Warmup turn 0 for both shapes (sizes `input`, `output`, `parsed.fields`, and `field_buf`).
+  run_turn(
+    &mut conn,
+    &mut field_buf,
+    POST_REQ,
+    Some(b"000els-refs\n0000"),
+    220,
+  );
+  run_turn(&mut conn, &mut field_buf, GET_REQ, None, 220);
+
+  let before = test_alloc_calls();
+  for _ in 0..64 {
+    run_turn(&mut conn, &mut field_buf, GET_REQ, None, 220);
+    run_turn(
+      &mut conn,
+      &mut field_buf,
+      POST_REQ,
+      Some(b"000els-refs\n0000"),
+      114_861,
+    );
+  }
+  let made = test_alloc_calls() - before;
+  assert_eq!(
+    made, 0,
+    "128 warm keep-alive GET + buffered POST turns must make 0 heap allocations, made {made}"
+  );
+}

@@ -211,6 +211,21 @@ impl Repositories for ShardRepositories {
     cache::has_fresh_ref_snapshot(name)
   }
 
+  fn supports_fast_git_cache(&self) -> bool {
+    true
+  }
+
+  fn try_hg_fast_lookup(
+    &self,
+    repo_name: &str,
+    cmd: super::hg_cache::WireCmd,
+    args: &[u8],
+    principal: &Principal,
+  ) -> Option<super::git::HgFastReady> {
+    crate::state::with_state(|state| try_hg_fast_lookup_in(state, repo_name, cmd, args, principal))
+      .flatten()
+  }
+
   fn cached_git_read_record(&self, name: &str) -> Option<RepositoryRecord> {
     cache::cached_record(name)
   }
@@ -226,6 +241,65 @@ impl Repositories for ShardRepositories {
   ) -> impl std::future::Future<Output = Option<super::git::Elsewhere>> {
     let id = repository.id;
     async move { moved_elsewhere(id).await }
+  }
+}
+
+/// Validates and counts one warm Mercurial small-cache hit inside a single `ShardState` borrow
+/// without cloning `RepositoryRecord` or allocating: checks owner liveness, store availability,
+/// policy verdict, and increments `HG_WIRE_CACHE_HITS` in place on hit.
+fn try_hg_fast_lookup_in(
+  state: &mut crate::state::ShardState,
+  repo_name: &str,
+  cmd: super::hg_cache::WireCmd,
+  args: &[u8],
+  principal: &Principal,
+) -> Option<super::git::HgFastReady> {
+  use super::hg_cache::{self, SmallFastCheck, WireKeyRef};
+  let namespace = hg_cache::daemon_namespace(state);
+  let small_cap = hg_cache::small_cache_cap_bytes(state);
+  let partition = crate::verbs::owner_of_name(repo_name, state.shards.len());
+  let is_owner = !matches!(
+    crate::verbs::shard_of_partition(state, partition),
+    Some(shard) if shard != state.shard
+  );
+  let owner_live = if is_owner {
+    let repo = state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(repo_name)
+      .filter(|r| r.tool == slates_db::catalog::VcsTool::Mercurial)?;
+    let store_held = state.vcs_stores.mercurial_ref(repo.id).is_some()
+      && !state.vcs_stores.importing(repo.id)
+      && !state.vcs_stores.rebuilding(repo.id);
+    if state.yielded_repositories.contains(&repo.id) || !store_held {
+      hg_cache::invalidate_repo_in(state, repo.id);
+      return None;
+    }
+    Some((repo.id, repo.policy.version))
+  } else {
+    None
+  };
+  let key = WireKeyRef {
+    namespace,
+    repo_name,
+    cmd,
+    args,
+  };
+  match hg_cache::check_small_fast(key, small_cap, owner_live, principal) {
+    SmallFastCheck::Ready(handle) => {
+      hg_cache::record_wire_hit_in(state);
+      Some(super::git::HgFastReady {
+        namespace,
+        is_owner,
+        handle,
+      })
+    }
+    SmallFastCheck::Invalidate(id) => {
+      hg_cache::invalidate_repo_in(state, id);
+      None
+    }
+    SmallFastCheck::Miss => None,
   }
 }
 

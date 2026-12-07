@@ -94,10 +94,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 use slates_db::catalog::{RepositoryRecord, VcsTool};
-use slates_http::head::Head;
+use slates_http::head::{Field, Head};
 use slates_http::reply::Status;
 use slates_http_edge::connection::{
-  Connection, Decision, Ended, Fields, KEEP_ALIVE_BUF_CAP, Next, Phase, StatusMode,
+  Connection, Decision, Ended, Fields, KEEP_ALIVE_BUF_CAP, Next, Phase, StaticFields, StatusMode,
 };
 use slates_http_edge::credential::{Credential, CredentialRefused};
 use slates_http_edge::tls::{HttpsSession, ServingIdentity};
@@ -571,6 +571,52 @@ pub(crate) enum RouteStage {
   LfsBareFallback,
 }
 
+/// Pre-validated cached reply handle prepared synchronously during [`Next::Decide`] without
+/// allocating or cloning payloads; executed immediately after dropping the `Head` borrow.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FastPrepared {
+  /// Static pre-rendered body slice (e.g. Git protocol v2 `info/refs` advertisement).
+  Static {
+    fields: StaticFields,
+    head_only: bool,
+    body: &'static [u8],
+  },
+  /// O(1) handle into `HG_SMALL_CACHE` for a warm Mercurial `GET` wire response.
+  HgSmall {
+    fields: StaticFields,
+    handle: hg_cache::SmallFastHandle,
+  },
+  /// O(1) handle into `L1_REFS` for a warm buffered `POST /git-upload-pack` (`ls-refs`) response.
+  GitLsRefs {
+    fields: StaticFields,
+    handle: git::cache::PreparedLsRefs,
+  },
+}
+
+impl FastPrepared {
+  /// Returns `(fields, head_only, consume_body, body_len)` for `Connection::decide_fixed_static`.
+  fn meta(self) -> (StaticFields, bool, bool, usize) {
+    match self {
+      Self::Static {
+        fields,
+        head_only,
+        body,
+      } => (fields, head_only, false, body.len()),
+      Self::HgSmall { fields, handle } => (fields, false, false, handle.body_len),
+      Self::GitLsRefs { fields, handle } => (fields, false, true, handle.body_len),
+    }
+  }
+
+  /// Borrows the prepared wire body bytes in O(1) without allocating or cloning.
+  fn with_body<R>(self, emit: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    match self {
+      Self::Static { body, .. } => Some(emit(body)),
+      Self::HgSmall { handle, .. } => hg_cache::with_small_slot_body(handle, emit),
+      Self::GitLsRefs { handle, .. } => git::cache::with_prepared_ls_refs_body(handle, emit),
+    }
+  }
+}
+
 /// A tool's site: what decides each request's head (git's, [`git::GitSite`]).
 pub(crate) trait Site {
   /// The exchange a served request runs.
@@ -626,6 +672,27 @@ pub(crate) trait Site {
   /// eligible Git smart HTTP `upload-pack` reads directly on a non-owner shard without moving.
   fn can_serve_cached_read(&self, _name: &str) -> bool {
     false
+  }
+
+  /// Prepares an O(1) zero-allocation cached response handle for an already-authenticated request
+  /// (`Hg` small wire reads, `Git` protocol v2 `info/refs`, or buffered `Git` `ls-refs`).
+  fn try_prepare_fast_proven(
+    &self,
+    _head: &Head<'_>,
+    _buffered_body: Option<&[u8]>,
+    _proven: &git::Proven,
+  ) -> Option<FastPrepared> {
+    None
+  }
+
+  /// Prepares an O(1) zero-allocation cached response handle for a keep-alive request (verifying
+  /// connection-local `LastProven` synchronously against live partition generations before routing).
+  fn try_prepare_fast(
+    &mut self,
+    _head: &Head<'_>,
+    _buffered_body: Option<&[u8]>,
+  ) -> Option<FastPrepared> {
+    None
   }
 }
 
@@ -807,14 +874,27 @@ impl<G, H, S> ToolSites<G, H, S> {
   }
 }
 
-/// The exchange of a request one of [`ToolSites`]' sites serves.
+/// The exchange of a request one of [`ToolSites`]' sites serves. Boxed per tool so `Decided` and
+/// connection tasks stay compact on the stack without multi-kilobyte enum moves (Wall 3).
 pub(crate) enum ToolExchange<G, H, S> {
   /// git's.
-  Git(G),
+  Git(Box<G>),
   /// Mercurial's.
-  Hg(H),
+  Hg(Box<H>),
   /// Subversion's.
-  Svn(S),
+  Svn(Box<S>),
+}
+
+impl<G, H, S> ToolExchange<G, H, S> {
+  fn git(exchange: G) -> Self {
+    Self::Git(Box::new(exchange))
+  }
+  fn hg(exchange: H) -> Self {
+    Self::Hg(Box::new(exchange))
+  }
+  fn svn(exchange: S) -> Self {
+    Self::Svn(Box::new(exchange))
+  }
 }
 
 impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
@@ -1062,10 +1142,10 @@ fn exact_lfs_bare_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate
 }
 
 impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
-  /// Checks connection-local keep-alive `LastProven` against `raw_auth` (via constant-time
-  /// 32-byte keyed BLAKE3 digest equality) and live `EdgeCache` partition generations /
-  /// wall-clock expiry before parsing or performing a shard-L1/DB lookup.
-  fn try_keepalive_auth(&self, raw_auth: &[u8]) -> Option<git::Proven> {
+  /// Validates `raw_auth` against connection-local keep-alive `LastProven` (constant-time keyed
+  /// 32-byte BLAKE3 digest equality + live `EdgeCache` partition generations + expiry) and borrows
+  /// `&git::Proven` with zero heap allocations and zero `Principal` clones.
+  fn check_keepalive_auth_ref(&self, raw_auth: &[u8]) -> Option<&git::Proven> {
     let last = self.last_proven.as_ref()?;
     let presented = blake3::Hash::from(keepalive_auth_digest(raw_auth)?);
     if presented != blake3::Hash::from(last.auth_digest)
@@ -1073,8 +1153,15 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     {
       return None;
     }
+    Some(&last.proven)
+  }
+
+  /// Checks connection-local keep-alive `LastProven` against `raw_auth`, recording one keep-alive
+  /// auth hit on success.
+  fn try_keepalive_auth(&self, raw_auth: &[u8]) -> Option<git::Proven> {
+    let proven = self.check_keepalive_auth_ref(raw_auth)?;
     record_keepalive_auth_hit();
-    Some(last.proven.clone())
+    Some(proven.clone())
   }
 
   /// Proves `head`'s credentials once before any repository lookup so malformed or invalid
@@ -1136,13 +1223,13 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
         .git
         .decide_unauthenticated(head, secure, refused)
         .await
-        .map(ToolExchange::Git)
+        .map(ToolExchange::git)
     } else {
       self
         .svn
         .decide_unauthenticated(head, secure, refused)
         .await
-        .map(ToolExchange::Svn)
+        .map(ToolExchange::svn)
     }
   }
 
@@ -1158,17 +1245,17 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
         .hg
         .decide_proven(head, secure, proven)
         .await
-        .map(ToolExchange::Hg),
+        .map(ToolExchange::hg),
       SiteRoute::Svn => self
         .svn
         .decide_proven(head, secure, proven)
         .await
-        .map(ToolExchange::Svn),
+        .map(ToolExchange::svn),
       SiteRoute::Git => self
         .git
         .decide_proven(head, secure, proven)
         .await
-        .map(ToolExchange::Git),
+        .map(ToolExchange::git),
     }
   }
 
@@ -1187,7 +1274,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
             .svn
             .decide_proven(head, secure, proven)
             .await
-            .map(ToolExchange::Svn)
+            .map(ToolExchange::svn)
         } else {
           // Non-`!svn` POST (e.g. Git LFS batch or git-upload-pack) against a Subversion
           // repository: GitSite refuses it 404 because the repository is not a Git repository.
@@ -1195,19 +1282,19 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
             .git
             .decide_proven(head, secure, proven)
             .await
-            .map(ToolExchange::Git)
+            .map(ToolExchange::git)
         }
       }
       VcsTool::Git => self
         .git
         .decide_proven(head, secure, proven)
         .await
-        .map(ToolExchange::Git),
+        .map(ToolExchange::git),
       VcsTool::Mercurial => self
         .hg
         .decide_proven(head, secure, proven)
         .await
-        .map(ToolExchange::Hg),
+        .map(ToolExchange::hg),
     }
   }
 
@@ -1226,7 +1313,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       .git
       .decide_proven(head, secure, proven)
       .await
-      .map(ToolExchange::Git)
+      .map(ToolExchange::git)
   }
 
   /// Propagates `LfsBareFallback` or `FirstAbsent` when a delegated site returns `Answer::Move`.
@@ -1255,7 +1342,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       .git
       .decide_proven(head, secure, proven)
       .await
-      .map(ToolExchange::Git)
+      .map(ToolExchange::git)
   }
 
   /// Stage `FirstAbsent`: dispatches by protocol syntax and preserves `LfsBareFallback` on move.
@@ -1394,7 +1481,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     proven: &git::Proven,
   ) -> Decided<ToolExchange<G::Exchange, H::Exchange, S::Exchange>> {
     if let Some(decided) = self.hg.decide_cached_proven(head, proven) {
-      return decided.map(ToolExchange::Hg);
+      return decided.map(ToolExchange::hg);
     }
     if let Some(name) = exact_hg_multi_segment_candidate(head, self.room) {
       if let git::Located::Elsewhere(shard) = self.svn.locate_repository(&name) {
@@ -1412,7 +1499,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
           .hg
           .decide_proven(head, secure, proven)
           .await
-          .map(ToolExchange::Hg);
+          .map(ToolExchange::hg);
       }
     }
     self.stage = RouteStage::ExactGit;
@@ -1447,6 +1534,35 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
   fn set_route_stage(&mut self, stage: RouteStage) {
     self.stage = stage;
     self.git.set_route_stage(stage);
+  }
+
+  fn try_prepare_fast(
+    &mut self,
+    head: &Head<'_>,
+    buffered_body: Option<&[u8]>,
+  ) -> Option<FastPrepared> {
+    if self.stage != RouteStage::Initial {
+      return None;
+    }
+    let raw_auth = head.field(b"authorization").ok()??;
+    let proven = self.check_keepalive_auth_ref(raw_auth)?;
+    let might_be_hg = matches!(
+      head.target,
+      slates_http::head::Target::Path { query: Some(q), .. } if hg::query_might_have_cmd(q)
+    );
+    if might_be_hg {
+      let prepared = self
+        .hg
+        .try_prepare_fast_proven(head, buffered_body, proven)?;
+      record_keepalive_auth_hit();
+      record_hg_l1_auth_hit();
+      return Some(prepared);
+    }
+    let prepared = self
+      .git
+      .try_prepare_fast_proven(head, buffered_body, proven)?;
+    record_keepalive_auth_hit();
+    Some(prepared)
   }
 
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange> {
@@ -2217,6 +2333,12 @@ struct Parts<S: Site> {
   service: Option<Started<S::Exchange>>,
   /// The reply's run being handed on.
   reply: Vec<u8>,
+  /// Reusable header-slice backing storage recycled across keep-alive `Connection::head_with` calls
+  /// (zero per-request allocations, capped at `KEEP_ALIVE_BUF_CAP`).
+  head_fields: Vec<Field<'static>>,
+  /// Most recent timestamp sampled at the end of `Parts::read` and reused by `Parts::decide` in the
+  /// same turn so warm keep-alive requests skip redundant `mach_absolute_time` calls.
+  turn_ns: u64,
   /// The bytes the connection has written on this shard: what an abnormal end logs beside its reason ([`count_end`]).
   written: u64,
 }
@@ -2371,6 +2493,7 @@ impl<S: Site> Parts<S> {
     // The bytes may have ended a whole phase: the first byte of a request ends its idleness and begins its head.
     let after = connection.phase();
     self.observe_phase(after, done_ns);
+    self.turn_ns = done_ns;
     Flow::Go
   }
 
@@ -2447,15 +2570,53 @@ impl<S: Site> Parts<S> {
     Ok(pair)
   }
 
-  /// Asks the site to decide the whole head, and gives the engine its decision.
+  /// Recycles `self.head_fields` into a fresh lifetime-scoped `Vec<Field<'a>>` in-place via
+  /// std's `Vec::into_iter().map(...).collect()` specialization (zero heap allocations, zero
+  /// `unsafe`).
+  fn take_head_fields<'a>(&mut self) -> Vec<Field<'a>> {
+    std::mem::take(&mut self.head_fields)
+      .into_iter()
+      .map(|_| (&[][..], &[][..]))
+      .collect()
+  }
+
+  /// Returns a drained `Vec<Field<'_>>` back to `self.head_fields` for keep-alive reuse, dropping
+  /// oversized allocations past `KEEP_ALIVE_BUF_CAP`.
+  fn return_head_fields(&mut self, mut fields: Vec<Field<'_>>) {
+    let cap_bytes = fields
+      .capacity()
+      .saturating_mul(core::mem::size_of::<Field<'static>>());
+    if cap_bytes > KEEP_ALIVE_BUF_CAP {
+      self.head_fields = Vec::new();
+    } else {
+      fields.clear();
+      self.head_fields = fields.into_iter().map(|_| (&[][..], &[][..])).collect();
+    }
+  }
+
+  /// Asks the site to decide the whole head, taking the zero-allocation cached fast path when
+  /// available and falling through to the full async site decision otherwise.
   async fn decide(&mut self, connection: &mut Connection) -> Flow {
-    let now = now_ns();
+    let now = if self.turn_ns != 0 {
+      std::mem::take(&mut self.turn_ns)
+    } else {
+      now_ns()
+    };
     // The head is whole: its wait completed.
     let _ = self.learning(|tracker, waits| tracker.end(now, waits));
-    let (decided, is_head) = match connection.head() {
+    let buffered_body = connection.buffered_body();
+    let reused = self.take_head_fields();
+    let (decided, is_head) = match connection.head_with(reused) {
       Some(head) => {
+        if let Some(prepared) = self.site.try_prepare_fast(&head, buffered_body) {
+          self.return_head_fields(head.fields);
+          let _ = self.learning(|tracker, waits| tracker.prove(waits));
+          return self.execute_fast_prepared(connection, prepared, now).await;
+        }
         let is_head = head.method == HEAD;
-        (self.site.decide(&head, self.secure).await, is_head)
+        let decided = self.site.decide(&head, self.secure).await;
+        self.return_head_fields(head.fields);
+        (decided, is_head)
       }
       None => (
         Decided {
@@ -2497,6 +2658,139 @@ impl<S: Site> Parts<S> {
           body,
         });
       }
+    }
+    Flow::Go
+  }
+
+  /// Executes a pre-validated [`FastPrepared`] cached reply directly against `connection` and
+  /// `self.socket`: uses single-syscall non-blocking `write_vectored_now` directly from the
+  /// borrowed cache slice on cleartext (copying only an unwritten remainder on partial write or
+  /// `WouldBlock`), and streams directly into rustls without intermediate body clones on TLS.
+  async fn execute_fast_prepared(
+    &mut self,
+    connection: &mut Connection,
+    prepared: FastPrepared,
+    started_ns: u64,
+  ) -> Flow {
+    self.site.set_route_stage(RouteStage::Initial);
+    self.service = None;
+    let (fields, head_only, consume_body, body_len) = prepared.meta();
+    let len_u64 = u64::try_from(body_len).unwrap_or(u64::MAX);
+    connection.decide_fixed_static(Status::OK, fields, head_only, len_u64, consume_body);
+    if connection.phase() != Phase::Reply {
+      return Flow::Go;
+    }
+    if connection.secure() {
+      let sealed = prepared.with_body(|body| {
+        if !head_only && !body.is_empty() {
+          connection.reply(body);
+        }
+        connection.reply_end();
+      });
+      if sealed.is_none() {
+        connection.abort_fixed_write();
+        return Flow::End(Why::Failed);
+      }
+      return Flow::Go;
+    }
+    self
+      .execute_fast_cleartext(connection, prepared, head_only, body_len, started_ns)
+      .await
+  }
+
+  /// Cleartext non-blocking `writev` path for [`Self::execute_fast_prepared`], falling back to
+  /// async `Socket::write_future` only for unwritten remainder bytes on `WouldBlock`/short writes.
+  async fn execute_fast_cleartext(
+    &mut self,
+    connection: &mut Connection,
+    prepared: FastPrepared,
+    head_only: bool,
+    body_len: usize,
+    started_ns: u64,
+  ) -> Flow {
+    let wire_body_len = if head_only { 0 } else { body_len };
+    if !connection.admit_fixed_chunk(wire_body_len) {
+      return Flow::Go;
+    }
+    let Some(fixed) = connection.begin_fixed_head() else {
+      return Flow::Go;
+    };
+    let head = fixed.head;
+    let send_body = fixed.send_body;
+    let outcome = try_write_fast_prepared(
+      &self.socket.stream,
+      head,
+      send_body,
+      prepared,
+      &mut self.reply,
+    );
+    match outcome {
+      FastWrite::Whole { total, vectored } => {
+        let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+        self.written = self.written.saturating_add(total_u64);
+        let waited_ns = now_ns().saturating_sub(started_ns);
+        let _ = self.learning(|tracker, waits| tracker.heard(Phase::Reply, waited_ns, waits));
+        if connection.finish_fixed_write() && vectored {
+          self.count_fixed_writev_reply();
+        }
+        Flow::Go
+      }
+      FastWrite::Partial { total, vectored } => {
+        self
+          .finish_fast_partial_write(connection, total, vectored)
+          .await
+      }
+      FastWrite::Error => {
+        self.tracker.abandon();
+        connection.abort_fixed_write();
+        Flow::End(Why::Failed)
+      }
+    }
+  }
+
+  /// Completes any unwritten remainder copied into `self.reply` after a partial or `WouldBlock`
+  /// non-blocking `writev` in [`Self::execute_fast_cleartext`].
+  async fn finish_fast_partial_write(
+    &mut self,
+    connection: &mut Connection,
+    total: usize,
+    vectored: bool,
+  ) -> Flow {
+    let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+    self.written = self.written.saturating_add(total_u64);
+    let waited = {
+      let Self {
+        socket,
+        state,
+        slot,
+        tracker,
+        reply,
+        ..
+      } = self;
+      let state = *state;
+      let slot = *slot;
+      let stream = &socket.stream;
+      let notify = move |notice: WriteNotice| {
+        if let WriteNotice::Overdue(overdue) = notice {
+          let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+        }
+      };
+      Socket::write_future(
+        state,
+        stream.write_all(reply.as_slice()),
+        || arm_phase(stream, state, tracker, Phase::Reply),
+        notify,
+      )
+      .await
+    };
+    clear_bounded_reply(&mut self.reply);
+    let flow = self.finish_write_pacing(Phase::Reply, total_u64, waited);
+    if matches!(flow, Flow::End(_)) {
+      connection.abort_fixed_write();
+      return flow;
+    }
+    if connection.finish_fixed_write() && vectored {
+      self.count_fixed_writev_reply();
     }
     Flow::Go
   }
@@ -3244,6 +3538,67 @@ enum Exit {
   Moved(u16),
 }
 
+/// Outcome of one synchronous non-blocking `writev` directly from a borrowed [`FastPrepared`]
+/// cache slice.
+enum FastWrite {
+  /// Every byte of `[head, body]` was accepted by the kernel in one syscall (zero copies).
+  Whole { total: usize, vectored: bool },
+  /// Kernel accepted `0..n < total` bytes; the unwritten tail has been staged in `remainder`.
+  Partial { total: usize, vectored: bool },
+  /// Socket error or cache entry disappeared before write.
+  Error,
+}
+
+/// Copies the unwritten byte range `[sent..]` of `head` followed by `body` into `remainder`.
+fn stage_unwritten_tail(head: &[u8], body: &[u8], sent: usize, remainder: &mut Vec<u8>) {
+  remainder.clear();
+  if sent < head.len() {
+    let head_tail = head.get(sent..).unwrap_or_default();
+    remainder.reserve(head_tail.len().saturating_add(body.len()));
+    remainder.extend_from_slice(head_tail);
+    remainder.extend_from_slice(body);
+  } else {
+    let body_skip = sent.saturating_sub(head.len());
+    let body_tail = body.get(body_skip..).unwrap_or_default();
+    remainder.extend_from_slice(body_tail);
+  }
+}
+
+/// Attempts one zero-copy non-blocking `writev` of `[head, body]` directly from `prepared`,
+/// staging ONLY unwritten bytes into `remainder` when the socket send buffer is full or short.
+fn try_write_fast_prepared(
+  stream: &TcpStream,
+  head: &[u8],
+  send_body: bool,
+  prepared: FastPrepared,
+  remainder: &mut Vec<u8>,
+) -> FastWrite {
+  prepared
+    .with_body(|body| {
+      let wire_body = if send_body { body } else { &[] };
+      let vectored = !wire_body.is_empty();
+      let total = head.len().saturating_add(wire_body.len());
+      let result = if vectored {
+        stream.write_vectored_now(&[head, wire_body])
+      } else {
+        stream.write_vectored_now(&[head])
+      };
+      match result {
+        Ok(Some(n)) if n >= total => FastWrite::Whole { total, vectored },
+        Ok(Some(n)) => {
+          stage_unwritten_tail(head, wire_body, n, remainder);
+          FastWrite::Partial { total, vectored }
+        }
+        Ok(None) => {
+          stage_unwritten_tail(head, wire_body, 0, remainder);
+          FastWrite::Partial { total, vectored }
+        }
+        Err(_) => FastWrite::Error,
+      }
+    })
+    .unwrap_or(FastWrite::Error)
+}
+
 /// Serves one connection until it ends or moves to its repository's shard (the module doc's loop), its seat here given
 /// back however it leaves; `make` makes its site here, and there.
 async fn drive<S, M>(
@@ -3268,6 +3623,8 @@ async fn drive<S, M>(
     secure: connection.secure(),
     service: None,
     reply: Vec::new(),
+    head_fields: Vec::new(),
+    turn_ns: 0,
     written: 0,
   };
   match parts.serve(&mut connection).await {

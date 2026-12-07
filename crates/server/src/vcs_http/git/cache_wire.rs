@@ -200,6 +200,214 @@ fn charge_items<T>(admission: &mut Admission, count: usize) -> Option<()> {
   admission.charge(bytes).ok()
 }
 
+/// Shape: inline stack prefix slots covering standard Git protocol v2 `ls-refs` queries
+/// (`refs/heads/`, `refs/tags/`, `HEAD`, etc.) with zero heap allocations.
+const INLINE_LS_REFS_PREFIXES: usize = 8;
+
+/// Zero-allocation stack-resident counterpart of [`LsRefsQuery`] parsed directly from a buffered
+/// protocol v2 `POST /git-upload-pack` request body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LsRefsQueryRef<'a> {
+  pub(crate) peel: bool,
+  pub(crate) symrefs: bool,
+  pub(crate) unborn: bool,
+  prefixes: [&'a [u8]; INLINE_LS_REFS_PREFIXES],
+  prefix_len: usize,
+}
+
+impl<'a> LsRefsQueryRef<'a> {
+  /// Normalized covering prefix slice in ascending byte order.
+  pub(crate) fn prefixes(&self) -> &[&'a [u8]] {
+    self.prefixes.get(..self.prefix_len).unwrap_or_default()
+  }
+
+  /// Whether this borrowed query equals an owned cached [`LsRefsQuery`] key.
+  pub(crate) fn matches(&self, owned: &LsRefsQuery) -> bool {
+    let prefixes = self.prefixes();
+    self.peel == owned.peel
+      && self.symrefs == owned.symrefs
+      && self.unborn == owned.unborn
+      && prefixes.len() == owned.prefixes.len()
+      && prefixes
+        .iter()
+        .zip(owned.prefixes.iter())
+        .all(|(lhs, rhs)| *lhs == rhs.as_slice())
+  }
+
+  /// Promotes this borrowed query into an owned [`LsRefsQuery`] on first-miss cache insertion.
+  pub(crate) fn to_owned_query(self) -> LsRefsQuery {
+    LsRefsQuery {
+      peel: self.peel,
+      symrefs: self.symrefs,
+      unborn: self.unborn,
+      prefixes: self
+        .prefixes()
+        .iter()
+        .map(|prefix| (*prefix).to_vec())
+        .collect(),
+    }
+  }
+}
+
+/// Returns the pre-rendered Git protocol v2 capability advertisement bytes for `format` when it
+/// fits within `room` (`OnceLock`-cached per object format; zero heap allocations on warm hits).
+pub(crate) fn v2_advertisement_bytes(format: ObjectFormat, room: u64) -> Option<&'static [u8]> {
+  static SHA1: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+  static SHA256: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+  let cell = match format {
+    ObjectFormat::Sha1 => &SHA1,
+    ObjectFormat::Sha256 => &SHA256,
+  };
+  let bytes = cell
+    .get_or_init(|| render_v2_advertisement(format, u64::MAX).unwrap_or_default())
+    .as_slice();
+  if bytes.is_empty() {
+    return None;
+  }
+  let mut admission = Admission::new(room);
+  charge_items::<Line<V2Capability<'static>>>(&mut admission, V2_CAPABILITIES.len())?;
+  admission.charge(u64::try_from(bytes.len()).ok()?).ok()?;
+  Some(bytes)
+}
+
+/// Strips at most one trailing LF and rejects internal NUL or LF bytes (`slates_git::v2::line`).
+fn strip_v2_line(raw: &[u8]) -> Option<&[u8]> {
+  let body = raw.strip_suffix(b"\n").unwrap_or(raw);
+  (!body.contains(&b'\n') && !body.contains(&0)).then_some(body)
+}
+
+/// Parses one protocol v2 head line (before `0001` delim or `0000` flush) into `saw_cmd` and
+/// `seen_format`; returns `false` on any non-`ls-refs` command, duplicate command, or unadvertised
+/// capability.
+fn parse_v2_ls_refs_head_line(
+  line: &[u8],
+  saw_cmd: &mut bool,
+  seen_format: &mut Option<ObjectFormat>,
+) -> bool {
+  if let Some(cmd) = line.strip_prefix(b"command=") {
+    if *saw_cmd || cmd != b"ls-refs" {
+      return false;
+    }
+    *saw_cmd = true;
+    return true;
+  }
+  let (key, value) = match line.iter().position(|&b| b == b'=') {
+    Some(eq) => (
+      line.get(..eq).unwrap_or_default(),
+      Some(line.get(eq.saturating_add(1)..).unwrap_or_default()),
+    ),
+    None => (line, None),
+  };
+  if !V2_CLIENT_CAPABILITIES.contains(&key) {
+    return false;
+  }
+  if key == OBJECT_FORMAT {
+    let parsed = match value {
+      Some(b"sha1") => ObjectFormat::Sha1,
+      Some(b"sha256") => ObjectFormat::Sha256,
+      _ => return false,
+    };
+    *seen_format = Some(parsed);
+  }
+  true
+}
+
+/// Parses one protocol v2 `ls-refs` argument line into `(peel, symrefs, unborn, prefixes)`.
+fn parse_v2_ls_refs_arg_line<'a>(line: &'a [u8], query: &mut LsRefsQueryRef<'a>) -> bool {
+  if let Some(prefix) = line.strip_prefix(b"ref-prefix ") {
+    if let Some(slot) = query.prefixes.get_mut(query.prefix_len) {
+      *slot = prefix;
+      query.prefix_len = query.prefix_len.saturating_add(1);
+      return true;
+    }
+    return false;
+  }
+  match line {
+    b"peel" => query.peel = true,
+    b"symrefs" => query.symrefs = true,
+    b"unborn" => query.unborn = true,
+    _ => return false,
+  }
+  true
+}
+
+/// Sorts and prefix-deduplicates `query.prefixes[..query.prefix_len]` in place on the stack.
+fn normalize_borrowed_prefixes(query: &mut LsRefsQueryRef<'_>) {
+  if query.prefix_len == 0 {
+    query.prefixes[0] = b"";
+    query.prefix_len = 1;
+    return;
+  }
+  if let Some(used) = query.prefixes.get_mut(..query.prefix_len) {
+    used.sort_unstable();
+  }
+  let mut kept = 1usize;
+  for idx in 1..query.prefix_len {
+    let prev = query
+      .prefixes
+      .get(kept.saturating_sub(1))
+      .copied()
+      .unwrap_or_default();
+    let cur = query.prefixes.get(idx).copied().unwrap_or_default();
+    if !cur.starts_with(prev) {
+      if let Some(slot) = query.prefixes.get_mut(kept) {
+        *slot = cur;
+      }
+      kept = kept.saturating_add(1);
+    }
+  }
+  query.prefix_len = kept;
+}
+
+/// Zero-allocation strict parser for a protocol v2 `ls-refs` command request carrying at most
+/// [`INLINE_LS_REFS_PREFIXES`] prefixes; returns `None` for any other command, excess prefixes,
+/// trailing bytes, or syntax/format mismatch so callers fall back to the full `Upload` path.
+pub(crate) fn parse_v2_ls_refs_borrowed<'a>(
+  request_bytes: &'a [u8],
+  format: ObjectFormat,
+  room: u64,
+) -> Option<LsRefsQueryRef<'a>> {
+  if u64::try_from(request_bytes.len()).ok()? > room {
+    return None;
+  }
+  let mut at = 0usize;
+  let mut saw_cmd = false;
+  let mut in_args = false;
+  let mut seen_format = None;
+  let mut query = LsRefsQueryRef {
+    peel: false,
+    symrefs: false,
+    unborn: false,
+    prefixes: [b""; INLINE_LS_REFS_PREFIXES],
+    prefix_len: 0,
+  };
+  loop {
+    let rest = request_bytes.get(at..)?;
+    let (packet, took) = pktline::read(rest, 0).ok()??;
+    at = at.checked_add(took)?;
+    match (in_args, packet) {
+      (false, Packet::Data(raw)) => {
+        if !parse_v2_ls_refs_head_line(strip_v2_line(raw)?, &mut saw_cmd, &mut seen_format) {
+          return None;
+        }
+      }
+      (false, Packet::Delim) => in_args = true,
+      (true, Packet::Data(raw)) => {
+        if !parse_v2_ls_refs_arg_line(strip_v2_line(raw)?, &mut query) {
+          return None;
+        }
+      }
+      (_, Packet::Flush) => break,
+      _ => return None,
+    }
+  }
+  if at != request_bytes.len() || !saw_cmd || seen_format.unwrap_or(ObjectFormat::Sha1) != format {
+    return None;
+  }
+  normalize_borrowed_prefixes(&mut query);
+  Some(query)
+}
+
 /// Renders the Git protocol v2 capability advertisement for `format` within `room`, matching
 /// `slates_git::upload::advertise::answer` byte-for-byte.
 pub(crate) fn render_v2_advertisement(format: ObjectFormat, room: u64) -> Option<Vec<u8>> {

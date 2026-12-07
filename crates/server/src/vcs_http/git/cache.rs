@@ -1235,24 +1235,97 @@ impl Drop for PackWriteGuard {
   }
 }
 
-/// One shard-local L1 cached [`RefSnapshot`] with pre-rendered unrestricted `ls-refs` wire answers.
-/// The rendered query map is bounded in total bytes by the edge's derived `ref_slot_bytes`, clearing
-/// the whole map when adding a new rendered query would exceed that byte ceiling.
+/// Cached per-principal read and visibility verdicts for one generation-validated [`L1RefEntry`];
+/// cleared automatically whenever `owner_part_gen` bumps on push, policy edit, destroy, or yield.
+#[derive(Clone, Copy, Debug, Default)]
+struct PrincipalPolicy {
+  reaches_read: Option<bool>,
+  all_refs_visible: Option<bool>,
+}
+
+/// One shard-local L1 cached [`RefSnapshot`] with pre-rendered unrestricted `ls-refs` wire answers
+/// and bounded per-principal policy verdicts.
+/// The rendered query list is bounded in total bytes by the edge's derived `ref_slot_bytes`,
+/// clearing the whole list when adding a new rendered query would exceed that byte ceiling.
 struct L1RefEntry {
   edge_id: u64,
   owner_partition: usize,
   owner_part_gen: u64,
   snapshot: RefSnapshot,
-  rendered_ls_refs: BTreeMap<LsRefsQuery, Vec<u8>>,
+  rendered_ls_refs: Vec<(LsRefsQuery, Vec<u8>)>,
   rendered_ls_refs_bytes: usize,
+  policy_cache: Vec<(Principal, PrincipalPolicy)>,
   last_use: u64,
+}
+
+impl L1RefEntry {
+  /// Returns cached or freshly evaluated `vcs_policy::reaches(..., &[Right::Read])` for
+  /// `principal` on this generation-validated snapshot, bounded by `policy_cap`.
+  fn reaches_read(&mut self, principal: &Principal, policy_cap: usize) -> Option<bool> {
+    if let Some(cached) = self
+      .policy_cache
+      .iter()
+      .find(|(p, _)| p == principal)
+      .and_then(|(_, policy)| policy.reaches_read)
+    {
+      return Some(cached);
+    }
+    let allowed = crate::vcs_policy::reaches(
+      &self.snapshot.record,
+      principal,
+      &[crate::vcs_policy::Right::Read],
+    )
+    .ok()?;
+    self.store_policy(principal, policy_cap, |slot| {
+      slot.reaches_read = Some(allowed)
+    });
+    Some(allowed)
+  }
+
+  /// Returns cached or freshly evaluated [`all_refs_visible`] for `principal` on this
+  /// generation-validated snapshot, bounded by `policy_cap` (eliminates O(refs) policy scans on
+  /// warm keep-alive `ls-refs` hits).
+  fn all_refs_visible(&mut self, principal: &Principal, policy_cap: usize) -> Option<bool> {
+    if let Some(cached) = self
+      .policy_cache
+      .iter()
+      .find(|(p, _)| p == principal)
+      .and_then(|(_, policy)| policy.all_refs_visible)
+    {
+      return Some(cached);
+    }
+    let unrestricted = all_refs_visible(&self.snapshot, principal)?;
+    self.store_policy(principal, policy_cap, |slot| {
+      slot.all_refs_visible = Some(unrestricted);
+    });
+    Some(unrestricted)
+  }
+
+  /// Inserts or updates `principal`'s cached policy entry, clearing the list at `policy_cap`.
+  fn store_policy(
+    &mut self,
+    principal: &Principal,
+    policy_cap: usize,
+    update: impl FnOnce(&mut PrincipalPolicy),
+  ) {
+    if let Some((_, existing)) = self.policy_cache.iter_mut().find(|(p, _)| p == principal) {
+      update(existing);
+      return;
+    }
+    if self.policy_cache.len() >= policy_cap.max(1) {
+      self.policy_cache.clear();
+    }
+    let mut entry = PrincipalPolicy::default();
+    update(&mut entry);
+    self.policy_cache.push((principal.clone(), entry));
+  }
 }
 
 /// Bounded shard-local L1 cache of deserialized [`RefSnapshot`]s (zero atomic writes on hits).
 #[derive(Default)]
 struct L1RefTable {
   clock: u64,
-  entries: BTreeMap<String, L1RefEntry>,
+  entries: Vec<L1RefEntry>,
 }
 
 /// Synchronous invalidation handle for a cached HTTP credential proof: validates in O(1) via
@@ -1307,6 +1380,7 @@ struct KeptEdge {
   partition_index: usize,
   ref_slots: usize,
   ref_slot_bytes: usize,
+  cred_cap: usize,
 }
 
 thread_local! {
@@ -1342,6 +1416,7 @@ pub(crate) fn keep_cache_here(cache: EdgeCache) -> Result<Kept<EdgeCache>, RtErr
   let partition_index = cache.shard_index;
   let ref_slots = cache.layout.ref_slots.max(1);
   let ref_slot_bytes = cache.layout.ref_slot_bytes;
+  let cred_cap = cache.cred_cap.max(1);
   let kept = slates_rt::registry::with_current(|context| context.keep(cache))
     .ok_or(RtError::NotOnShardThread)??;
   CACHE_HERE.with(|cell| {
@@ -1351,6 +1426,7 @@ pub(crate) fn keep_cache_here(cache: EdgeCache) -> Result<Kept<EdgeCache>, RtErr
       partition_index,
       ref_slots,
       ref_slot_bytes,
+      cred_cap,
     }))
   });
   L1_REFS.with(|table| {
@@ -1567,36 +1643,60 @@ pub(crate) fn has_fresh_ref_snapshot(repo_name: &str) -> bool {
 
 /// Returns the cached [`RepositoryRecord`] for `repo_name` if a fresh snapshot exists.
 pub(crate) fn cached_record(repo_name: &str) -> Option<RepositoryRecord> {
-  with_fresh_ref_snapshot(repo_name, |_, _, _, entry| entry.snapshot.record.clone())
+  with_fresh_ref_snapshot(repo_name, |_, _, entry| entry.snapshot.record.clone())
 }
 
-/// Runs `f` with a fresh L1 [`RefSnapshot`] entry for `repo_name`, loading it from the shared
-/// [`EdgeCache`] into L1 on an L1 miss.
+/// Runs `f` with a fresh L1 [`RefSnapshot`] entry and its index for `repo_name`, performing a
+/// single L1 lookup on warm hits and loading from the shared [`EdgeCache`] only on L1 misses.
 fn with_fresh_ref_snapshot<R>(
   repo_name: &str,
-  f: impl FnOnce(usize, u64, usize, &mut L1RefEntry) -> R,
+  f: impl FnOnce(KeptEdge, usize, &mut L1RefEntry) -> R,
 ) -> Option<R> {
   let edge = CACHE_HERE.with(Cell::get)?;
-  if !l1_ref_is_fresh(edge.kept, edge.edge_id, repo_name) {
-    let (owner_p, owner_gen, snapshot) = edge
-      .kept
-      .with(|cache| cache.load_ref_snapshot(repo_name))
-      .flatten()?;
-    insert_l1_ref(edge.edge_id, edge.ref_slots, owner_p, owner_gen, snapshot);
-  }
-  L1_REFS.with(|table| {
+  let mut cb = Some(f);
+  let fast = L1_REFS.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
+    let idx = guard
+      .entries
+      .iter()
+      .position(|entry| entry.snapshot.record.name == repo_name)?;
+    let entry = guard.entries.get(idx)?;
+    let fresh = entry.edge_id == edge.edge_id
+      && entry.owner_part_gen > 0
+      && edge.kept.with(|c| c.partition_gen(entry.owner_partition)) == Some(entry.owner_part_gen);
+    if !fresh {
+      return None;
+    }
     guard.clock = guard.clock.saturating_add(1);
     let now = guard.clock;
-    let entry = guard.entries.get_mut(repo_name)?;
+    let entry = guard.entries.get_mut(idx)?;
+    entry.last_use = now;
+    cb.take().map(|run| run(edge, idx, entry))
+  });
+  if fast.is_some() {
+    return fast;
+  }
+  let (owner_p, owner_gen, snapshot) = edge
+    .kept
+    .with(|cache| cache.load_ref_snapshot(repo_name))
+    .flatten()?;
+  insert_l1_ref(edge.edge_id, edge.ref_slots, owner_p, owner_gen, snapshot);
+  L1_REFS.with(|table| {
+    let mut guard = table.try_borrow_mut().ok()?;
+    let idx = guard
+      .entries
+      .iter()
+      .position(|entry| entry.snapshot.record.name == repo_name)?;
+    guard.clock = guard.clock.saturating_add(1);
+    let now = guard.clock;
+    let entry = guard.entries.get_mut(idx)?;
     if entry.edge_id != edge.edge_id
       || edge.kept.with(|c| c.partition_gen(entry.owner_partition)) != Some(entry.owner_part_gen)
     {
       return None;
     }
     entry.last_use = now;
-    let (owner_p, owner_gen) = (entry.owner_partition, entry.owner_part_gen);
-    Some(f(owner_p, owner_gen, edge.ref_slot_bytes, entry))
+    cb.take().map(|run| run(edge, idx, entry))
   })
 }
 
@@ -1606,8 +1706,162 @@ pub(crate) fn with_ref_snapshot<R>(
   repo_name: &str,
   f: impl FnOnce(usize, u64, &RefSnapshot) -> R,
 ) -> Option<R> {
-  with_fresh_ref_snapshot(repo_name, |owner_p, owner_gen, _, entry| {
-    f(owner_p, owner_gen, &entry.snapshot)
+  with_fresh_ref_snapshot(repo_name, |_, _, entry| {
+    f(entry.owner_partition, entry.owner_part_gen, &entry.snapshot)
+  })
+}
+
+/// Zero-allocation fast path for warm protocol v2 `GET`/`HEAD <repo>/info/refs?service=git-upload-pack`:
+/// validates `owner_part_gen`, `tool == VcsTool::Git`, and cached `Right::Read` policy verdict,
+/// counts one `git_info_refs_cache_hits` after releasing the L1 borrow, and returns the static
+/// pre-rendered v2 advertisement slice.
+pub(crate) fn fast_info_refs_bytes(
+  repo_name: &str,
+  principal: &Principal,
+  version: Version,
+  room: u64,
+) -> Option<&'static [u8]> {
+  if version != Version::V2 {
+    return None;
+  }
+  let bytes = with_fresh_ref_snapshot(repo_name, |edge, _, entry| {
+    if entry.snapshot.record.tool != slates_db::catalog::VcsTool::Git {
+      return None;
+    }
+    if entry.reaches_read(principal, edge.cred_cap) != Some(true) {
+      return None;
+    }
+    super::cache_wire::v2_advertisement_bytes(entry.snapshot.format, room)
+  })
+  .flatten()?;
+  record_info_refs_hit();
+  Some(bytes)
+}
+
+/// O(1) pre-validated handle into `L1_REFS` for a cached unrestricted protocol v2 `ls-refs` wire
+/// response, allowing `Parts` to drop the request head borrow before `writev`-ing the cached body
+/// directly with zero clones and zero heap allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedLsRefs {
+  pub(crate) entry_idx: usize,
+  pub(crate) edge_id: u64,
+  pub(crate) owner_part_gen: u64,
+  pub(crate) query_idx: usize,
+  pub(crate) body_len: usize,
+}
+
+/// Inserts a rendered unrestricted `ls-refs` wire response into `entry.rendered_ls_refs`, clearing
+/// the list whole whenever adding `rendered` would exceed `rendered_budget_bytes`. Returns its
+/// index inside `entry.rendered_ls_refs` when cached.
+fn cache_rendered_ls_refs(
+  entry: &mut L1RefEntry,
+  query: LsRefsQuery,
+  rendered: Vec<u8>,
+  rendered_budget_bytes: usize,
+) -> Option<usize> {
+  if rendered.len() > rendered_budget_bytes {
+    return None;
+  }
+  let existing_pos = entry
+    .rendered_ls_refs
+    .iter()
+    .position(|(known, _)| known == &query);
+  let existing_len = existing_pos
+    .and_then(|pos| entry.rendered_ls_refs.get(pos))
+    .map_or(0, |(_, bytes)| bytes.len());
+  let projected = entry
+    .rendered_ls_refs_bytes
+    .saturating_sub(existing_len)
+    .saturating_add(rendered.len());
+  if projected > rendered_budget_bytes {
+    entry.rendered_ls_refs.clear();
+    entry.rendered_ls_refs_bytes = 0;
+  } else if let Some(pos) = existing_pos {
+    entry.rendered_ls_refs_bytes = entry
+      .rendered_ls_refs_bytes
+      .saturating_sub(existing_len)
+      .saturating_add(rendered.len());
+    if let Some((_, slot)) = entry.rendered_ls_refs.get_mut(pos) {
+      *slot = rendered;
+    }
+    return Some(pos);
+  }
+  entry.rendered_ls_refs_bytes = entry.rendered_ls_refs_bytes.saturating_add(rendered.len());
+  let idx = entry.rendered_ls_refs.len();
+  entry.rendered_ls_refs.push((query, rendered));
+  Some(idx)
+}
+
+/// Zero-allocation fast path preparing an O(1) [`PreparedLsRefs`] handle for warm protocol v2
+/// `POST <repo>/git-upload-pack` (`ls-refs`): validates `owner_part_gen`, `tool == VcsTool::Git`,
+/// cached `reaches_read` + `all_refs_visible` verdicts, parses the buffered pkt-line body without
+/// heap allocation, locates (or renders + caches once) the pre-rendered wire bytes in `L1_REFS`,
+/// and counts `git_ls_refs_cache_hits` after releasing the L1 borrow.
+pub(crate) fn prepare_fast_ls_refs(
+  repo_name: &str,
+  principal: &Principal,
+  request_bytes: &[u8],
+  room: u64,
+) -> Option<PreparedLsRefs> {
+  let prepared = with_fresh_ref_snapshot(repo_name, |edge, entry_idx, entry| {
+    if entry.snapshot.record.tool != slates_db::catalog::VcsTool::Git {
+      return None;
+    }
+    let query_ref =
+      super::cache_wire::parse_v2_ls_refs_borrowed(request_bytes, entry.snapshot.format, room)?;
+    if entry.reaches_read(principal, edge.cred_cap) != Some(true)
+      || entry.all_refs_visible(principal, edge.cred_cap) != Some(true)
+    {
+      return None;
+    }
+    if let Some((query_idx, (_, cached))) = entry
+      .rendered_ls_refs
+      .iter()
+      .enumerate()
+      .find(|(_, (owned, _))| query_ref.matches(owned))
+    {
+      return Some(PreparedLsRefs {
+        entry_idx,
+        edge_id: entry.edge_id,
+        owner_part_gen: entry.owner_part_gen,
+        query_idx,
+        body_len: cached.len(),
+      });
+    }
+    let owned_query = query_ref.to_owned_query();
+    let rendered = render_v2_ls_refs(&entry.snapshot, principal, &owned_query, room)?;
+    let body_len = rendered.len();
+    let query_idx = cache_rendered_ls_refs(entry, owned_query, rendered, edge.ref_slot_bytes)?;
+    Some(PreparedLsRefs {
+      entry_idx,
+      edge_id: entry.edge_id,
+      owner_part_gen: entry.owner_part_gen,
+      query_idx,
+      body_len,
+    })
+  })
+  .flatten()?;
+  record_ls_refs_hit();
+  Some(prepared)
+}
+
+/// Borrows the pre-rendered `ls-refs` wire body slice of `handle` directly from `L1_REFS` in O(1)
+/// (zero clones, zero `LargeMapped` allocations, zero map lookups).
+pub(crate) fn with_prepared_ls_refs_body<R>(
+  handle: PreparedLsRefs,
+  emit: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+  L1_REFS.with(|table| {
+    let guard = table.try_borrow().ok()?;
+    let entry = guard.entries.get(handle.entry_idx)?;
+    if entry.edge_id != handle.edge_id || entry.owner_part_gen != handle.owner_part_gen {
+      return None;
+    }
+    let (_, bytes) = entry.rendered_ls_refs.get(handle.query_idx)?;
+    if bytes.len() != handle.body_len {
+      return None;
+    }
+    Some(emit(bytes.as_slice()))
   })
 }
 
@@ -1633,7 +1887,7 @@ fn evaluate_l1_post(
   entry: &mut L1RefEntry,
   principal: &Principal,
   (repository, version, request, room): (RepositoryId, Version, &[u8], u64),
-  rendered_budget_bytes: usize,
+  (rendered_budget_bytes, policy_cap): (usize, usize),
 ) -> PostLookup {
   match parse_cacheable_post(
     repository,
@@ -1643,10 +1897,14 @@ fn evaluate_l1_post(
     room,
     || visible_refs_digest(&entry.snapshot, principal),
   ) {
-    ParsedPost::LsRefs(query) => {
-      render_or_reuse_ls_refs(entry, principal, &query, room, rendered_budget_bytes)
-        .map_or(PostLookup::Plain, PostLookup::LsRefs)
-    }
+    ParsedPost::LsRefs(query) => render_or_reuse_ls_refs(
+      entry,
+      principal,
+      &query,
+      room,
+      (rendered_budget_bytes, policy_cap),
+    )
+    .map_or(PostLookup::Plain, PostLookup::LsRefs),
     ParsedPost::PackKey(key) => PostLookup::PackKey {
       owner_p: entry.owner_partition,
       owner_gen: entry.owner_part_gen,
@@ -1657,36 +1915,32 @@ fn evaluate_l1_post(
 }
 
 /// Renders or reuses a shard-local pre-rendered `ls-refs` wire response directly from `entry`,
-/// clearing `entry.rendered_ls_refs` whole whenever caching a new unrestricted answer would exceed
-/// `rendered_budget_bytes` (derived from `CacheLayout::ref_slot_bytes`).
+/// caching per-principal `all_refs_visible` verdicts and clearing `entry.rendered_ls_refs` whole
+/// whenever caching a new unrestricted answer would exceed `rendered_budget_bytes`.
 fn render_or_reuse_ls_refs(
   entry: &mut L1RefEntry,
   principal: &Principal,
   query: &LsRefsQuery,
   room: u64,
-  rendered_budget_bytes: usize,
+  (rendered_budget_bytes, policy_cap): (usize, usize),
 ) -> Option<Vec<u8>> {
-  let unrestricted = all_refs_visible(&entry.snapshot, principal) == Some(true);
-  if unrestricted && let Some(cached) = entry.rendered_ls_refs.get(query) {
+  let unrestricted = entry.all_refs_visible(principal, policy_cap) == Some(true);
+  if unrestricted
+    && let Some((_, cached)) = entry
+      .rendered_ls_refs
+      .iter()
+      .find(|(known, _)| known == query)
+  {
     return Some(cached.clone());
   }
   let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
   if unrestricted && rendered.len() <= rendered_budget_bytes {
-    let existing = entry.rendered_ls_refs.get(query).map_or(0, Vec::len);
-    let projected = entry
-      .rendered_ls_refs_bytes
-      .saturating_sub(existing)
-      .saturating_add(rendered.len());
-    if projected > rendered_budget_bytes {
-      entry.rendered_ls_refs.clear();
-      entry.rendered_ls_refs_bytes = 0;
-    } else {
-      entry.rendered_ls_refs_bytes = entry.rendered_ls_refs_bytes.saturating_sub(existing);
-    }
-    entry.rendered_ls_refs_bytes = entry.rendered_ls_refs_bytes.saturating_add(rendered.len());
-    entry
-      .rendered_ls_refs
-      .insert(query.clone(), rendered.clone());
+    let _ = cache_rendered_ls_refs(
+      entry,
+      query.clone(),
+      rendered.clone(),
+      rendered_budget_bytes,
+    );
   }
   Some(rendered)
 }
@@ -1698,8 +1952,8 @@ pub(crate) fn lookup_cached_post(
   principal: &Principal,
   req: (RepositoryId, Version, &[u8], u64),
 ) -> Option<PostLookup> {
-  with_fresh_ref_snapshot(repo_name, |_, _, rendered_budget_bytes, entry| {
-    evaluate_l1_post(entry, principal, req, rendered_budget_bytes)
+  with_fresh_ref_snapshot(repo_name, |edge, _, entry| {
+    evaluate_l1_post(entry, principal, req, (edge.ref_slot_bytes, edge.cred_cap))
   })
 }
 
@@ -1857,7 +2111,11 @@ fn l1_ref_is_fresh(kept: Kept<EdgeCache>, edge_id: u64, repo_name: &str) -> bool
     let Ok(guard) = table.try_borrow() else {
       return false;
     };
-    let Some(entry) = guard.entries.get(repo_name) else {
+    let Some(entry) = guard
+      .entries
+      .iter()
+      .find(|entry| entry.snapshot.record.name == repo_name)
+    else {
       return false;
     };
     entry.edge_id == edge_id
@@ -1879,31 +2137,38 @@ fn insert_l1_ref(
     let Ok(mut guard) = table.try_borrow_mut() else {
       return;
     };
-    if guard.entries.len() >= ref_slots.max(1)
-      && !guard.entries.contains_key(&snapshot.record.name)
-      && let Some(oldest) = guard
-        .entries
-        .iter()
-        .min_by_key(|(_, entry)| entry.last_use)
-        .map(|(name, _)| name.clone())
-    {
-      guard.entries.remove(&oldest);
-    }
     guard.clock = guard.clock.saturating_add(1);
     let tick = guard.clock;
-    let name = snapshot.record.name.clone();
-    guard.entries.insert(
-      name,
-      L1RefEntry {
-        edge_id,
-        owner_partition,
-        owner_part_gen,
-        snapshot,
-        rendered_ls_refs: BTreeMap::new(),
-        rendered_ls_refs_bytes: 0,
-        last_use: tick,
-      },
-    );
+    let entry = L1RefEntry {
+      edge_id,
+      owner_partition,
+      owner_part_gen,
+      snapshot,
+      rendered_ls_refs: Vec::new(),
+      rendered_ls_refs_bytes: 0,
+      policy_cache: Vec::new(),
+      last_use: tick,
+    };
+    if let Some(existing) = guard
+      .entries
+      .iter_mut()
+      .find(|known| known.snapshot.record.name == entry.snapshot.record.name)
+    {
+      *existing = entry;
+      return;
+    }
+    if guard.entries.len() >= ref_slots.max(1)
+      && let Some((oldest_idx, _)) = guard
+        .entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, known)| known.last_use)
+      && let Some(slot) = guard.entries.get_mut(oldest_idx)
+    {
+      *slot = entry;
+      return;
+    }
+    guard.entries.push(entry);
   });
 }
 

@@ -104,6 +104,10 @@ const SHARED_SLOT_BYTES: usize = SHARED_SLOT_WORDS * WORD_BYTES;
 /// Shape: 4-way set associativity matching CPU L1/L2 cache associativity to avoid conflict misses
 /// across repositories hashing to the same bucket while bounding lookup probes to 4 cache lines.
 const SHARED_WAYS: usize = 4;
+/// Derived: per-entry cached principal read-verdict slots matching one core's `SHARED_WAYS²`
+/// shared-set fan-out (`16` distinct principals per cached entry), bounding memory while avoiding
+/// repeated `vcs_policy::reaches` compilation on warm keep-alive hits.
+const SMALL_POLICY_VERDICT_CAP: usize = SHARED_WAYS * SHARED_WAYS;
 /// Format: even seqlock increment between successive published snapshots (`0` = empty, odd = write
 /// in progress, even `>= 2` = readable).
 const SEQLOCK_STEP: u64 = 2;
@@ -265,6 +269,15 @@ fn counter_slot() -> usize {
     .unwrap_or(0)
 }
 
+/// Records one small wire-cache hit on this shard's padded atomic counter and `ShardState` when
+/// the caller already holds `&mut ShardState`, avoiding a redundant shard-state borrow.
+pub(crate) fn record_wire_hit_in(state: &mut ShardState) {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot.wire_hits.fetch_add(1, Ordering::Relaxed);
+  }
+  state.count(HG_WIRE_CACHE_HITS, 1);
+}
+
 /// Records one small wire-cache hit on this shard.
 pub(crate) fn record_wire_hit() {
   if let Some(slot) = COUNTERS.get(counter_slot()) {
@@ -376,14 +389,51 @@ pub(crate) fn hg_bulk_cache_dedup_skipped() -> u64 {
     .fold(0, u64::saturating_add)
 }
 
+/// Cached per-shard `(instance, host_epoch) -> namespace` digest so hot Hg cache lookups avoid
+/// running BLAKE3 on every request while rotating immediately when `host_epoch` or `instance`
+/// changes.
+#[derive(Default)]
+struct CachedNamespace {
+  instance: String,
+  host_epoch: u64,
+  namespace: u64,
+}
+
+thread_local! {
+  static HG_NAMESPACE_CACHE: RefCell<CachedNamespace> = RefCell::new(CachedNamespace::default());
+}
+
 /// Stable namespace hash identifying the active daemon instance and host epoch so sequential or
 /// concurrent in-process test daemons sharing repository names never cross-contaminate caches,
 /// and a host re-admission (`readmission::install_placement`, advancing `host_epoch`) immediately
 /// rotates each shard's lookup namespace.
 pub(crate) fn daemon_namespace(state: &ShardState) -> u64 {
+  let host_epoch = state.fleet.configuration().host_epoch.0;
+  let instance = state.config.instance.as_str();
+  HG_NAMESPACE_CACHE.with(|cell| {
+    if let Ok(mut cached) = cell.try_borrow_mut() {
+      if cached.host_epoch == host_epoch
+        && !cached.instance.is_empty()
+        && cached.instance == instance
+      {
+        return cached.namespace;
+      }
+      let namespace = compute_daemon_namespace(instance, host_epoch);
+      cached.instance.clear();
+      cached.instance.push_str(instance);
+      cached.host_epoch = host_epoch;
+      cached.namespace = namespace;
+      return namespace;
+    }
+    compute_daemon_namespace(instance, host_epoch)
+  })
+}
+
+/// Computes the 64-bit BLAKE3 namespace digest for `(instance, host_epoch)`.
+fn compute_daemon_namespace(instance: &str, host_epoch: u64) -> u64 {
   let mut hasher = blake3::Hasher::new();
-  hasher.update(state.config.instance.as_bytes());
-  hasher.update(&state.fleet.configuration().host_epoch.0.to_le_bytes());
+  hasher.update(instance.as_bytes());
+  hasher.update(&host_epoch.to_le_bytes());
   let digest = hasher.finalize();
   u64::from_le_bytes(
     digest
@@ -430,7 +480,7 @@ pub(crate) enum WireCmd {
 }
 
 /// Key for one cached small read-only Mercurial HTTP wire reply.
-#[derive(Wire, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Wire, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct WireKey {
   /// Daemon or test namespace preventing cross-instance collisions.
   pub(crate) namespace: u64,
@@ -440,6 +490,89 @@ pub(crate) struct WireKey {
   pub(crate) cmd: WireCmd,
   /// Canonical command arguments (empty for argument-free commands).
   pub(crate) args: Vec<u8>,
+}
+
+/// Borrowed counterpart of [`WireKey`] enabling zero-allocation lookups into `ShardSmallCache`
+/// and `SHARED_SMALL` directly from HTTP request head slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WireKeyRef<'a> {
+  pub(crate) namespace: u64,
+  pub(crate) repo_name: &'a str,
+  pub(crate) cmd: WireCmd,
+  pub(crate) args: &'a [u8],
+}
+
+impl WireKeyRef<'_> {
+  /// Promotes this borrowed key to an owned [`WireKey`] (cold cache-miss / shared-fill path only).
+  fn to_owned_key(self) -> WireKey {
+    WireKey {
+      namespace: self.namespace,
+      repo_name: self.repo_name.to_owned(),
+      cmd: self.cmd,
+      args: self.args.to_vec(),
+    }
+  }
+}
+
+/// Common key view implemented by both [`WireKey`] and [`WireKeyRef`] so `HashMap<WireKey, usize>`
+/// probes by borrowed slices with zero heap allocations and guaranteed identical hashes.
+trait WireKeyLike {
+  fn parts(&self) -> (u64, &str, WireCmd, &[u8]);
+}
+
+impl WireKeyLike for WireKey {
+  fn parts(&self) -> (u64, &str, WireCmd, &[u8]) {
+    (
+      self.namespace,
+      self.repo_name.as_str(),
+      self.cmd,
+      self.args.as_slice(),
+    )
+  }
+}
+
+impl WireKeyLike for WireKeyRef<'_> {
+  fn parts(&self) -> (u64, &str, WireCmd, &[u8]) {
+    (self.namespace, self.repo_name, self.cmd, self.args)
+  }
+}
+
+impl core::hash::Hash for WireKey {
+  fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+    hash_wire_key_parts(self.parts(), state);
+  }
+}
+
+impl core::hash::Hash for dyn WireKeyLike + '_ {
+  fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+    hash_wire_key_parts(self.parts(), state);
+  }
+}
+
+impl PartialEq for dyn WireKeyLike + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    self.parts() == other.parts()
+  }
+}
+
+impl Eq for dyn WireKeyLike + '_ {}
+
+impl<'a> core::borrow::Borrow<dyn WireKeyLike + 'a> for WireKey {
+  fn borrow(&self) -> &(dyn WireKeyLike + 'a) {
+    self
+  }
+}
+
+/// Single shared hash routine used by both [`WireKey`] and `dyn WireKeyLike`.
+fn hash_wire_key_parts<H: core::hash::Hasher>(
+  (namespace, repo_name, cmd, args): (u64, &str, WireCmd, &[u8]),
+  state: &mut H,
+) {
+  use core::hash::Hash;
+  namespace.hash(state);
+  repo_name.hash(state);
+  cmd.hash(state);
+  args.hash(state);
 }
 
 /// Heap bytes owned by `principal` beyond `size_of::<Principal>()`.
@@ -550,6 +683,9 @@ pub(crate) struct SmallEntry {
   pub(crate) body: Vec<u8>,
   /// Accounted memory size in bytes (struct overhead + exact heap capacities).
   bytes: usize,
+  /// Bounded per-entry cache of `vcs_policy::reaches(&repository, principal, &[Right::Read])`
+  /// verdicts for this exact `(repo_id, epoch, policy_version)` snapshot.
+  read_verdicts: Vec<(Principal, bool)>,
 }
 
 impl SmallEntry {
@@ -585,7 +721,28 @@ impl SmallEntry {
       media_type,
       body,
       bytes,
+      read_verdicts: Vec::new(),
     }
+  }
+
+  /// Evaluates or reuses the cached `Right::Read` policy verdict for `principal` on this
+  /// epoch-validated snapshot (zero heap allocations on warm hits). Returns `None` if the policy
+  /// cannot be compiled.
+  pub(crate) fn reaches_read(&mut self, principal: &Principal) -> Option<bool> {
+    if let Some(&(_, allowed)) = self.read_verdicts.iter().find(|(p, _)| p == principal) {
+      return Some(allowed);
+    }
+    let allowed = crate::vcs_policy::reaches(
+      &self.repository,
+      principal,
+      &[crate::vcs_policy::Right::Read],
+    )
+    .ok()?;
+    if self.read_verdicts.len() >= SMALL_POLICY_VERDICT_CAP {
+      self.read_verdicts.clear();
+    }
+    self.read_verdicts.push((principal.clone(), allowed));
+    Some(allowed)
   }
 }
 
@@ -594,8 +751,12 @@ struct SmallNode {
   key: WireKey,
   entry: SmallEntry,
   /// Whether this entry is eligible for Read-Anywhere sharing in [`SHARED_SMALL`] (`false` when
-  /// opted out via `max_shared_bytes` or permanently exceeding `SHARED_SLOT_BYTES`).
+  /// opted out via `max_shared_bytes`, permanently exceeding `SHARED_SLOT_BYTES`, or cached on a
+  /// non-owner shard from [`SHARED_SMALL`]).
   share_eligible: bool,
+  /// When decoded on an off-owner shard from [`SHARED_SMALL`], the `(slot_index, seqlock_seq)`
+  /// verified in ~2 ns on every hit so shared-set eviction invalidates the local copy immediately.
+  shared_origin: Option<(usize, u64)>,
   prev: Option<usize>,
   next: Option<usize>,
 }
@@ -722,6 +883,7 @@ impl ShardSmallCache {
     entry: SmallEntry,
     cap: usize,
     share_eligible: bool,
+    shared_origin: Option<(usize, u64)>,
   ) -> (bool, bool) {
     #[cfg(test)]
     let cap = self.cap_override.unwrap_or(cap);
@@ -750,6 +912,7 @@ impl ShardSmallCache {
       key: key.clone(),
       entry,
       share_eligible,
+      shared_origin,
       prev: None,
       next: None,
     };
@@ -763,7 +926,7 @@ impl ShardSmallCache {
 
   /// Marks `key` ineligible for [`SHARED_SMALL`] republishing after proving its encoded record
   /// exceeds [`SHARED_SLOT_BYTES`], preventing repeated encode attempts on subsequent local hits.
-  fn mark_unshareable(&mut self, key: &WireKey) {
+  fn mark_unshareable(&mut self, key: &dyn WireKeyLike) {
     if let Some(&slot) = self.index.get(key)
       && let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut)
     {
@@ -771,9 +934,9 @@ impl ShardSmallCache {
     }
   }
 
-  /// Clones the live local [`SmallEntry`] for `key` ONLY when it is `share_eligible`, still at its
-  /// current epoch, and absent from [`SHARED_SMALL`] (avoiding any clone on steady-state hits).
-  fn missing_shared_entry(&self, key: &WireKey) -> Option<SmallEntry> {
+  /// Clones `(WireKey, SmallEntry)` for `key` ONLY when it is `share_eligible`, still at its
+  /// current epoch, and absent from [`SHARED_SMALL`] (zero allocations on steady-state hits).
+  fn missing_shared_entry(&self, key: &dyn WireKeyLike) -> Option<(WireKey, SmallEntry)> {
     let slot = *self.index.get(key)?;
     let node = self.nodes.get(slot).and_then(Option::as_ref)?;
     if !node.share_eligible || current_epoch(node.entry.repo_id) != node.entry.epoch {
@@ -787,17 +950,23 @@ impl ShardSmallCache {
     ) {
       return None;
     }
-    Some(node.entry.clone())
+    Some((node.key.clone(), node.entry.clone()))
   }
 
-  /// Looks up `key` in O(1), lazily dropping generation-stale entries on access.
-  fn get(&mut self, key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+  /// Resolves `key` in O(1) without allocating, lazily dropping epoch-stale or shared-evicted
+  /// entries and promoting fresh hits to MRU head.
+  fn get_slot_mut(&mut self, key: &dyn WireKeyLike) -> Option<usize> {
     let slot = *self.index.get(key)?;
     let stale = self
       .nodes
       .get(slot)
       .and_then(Option::as_ref)
-      .is_some_and(|node| current_epoch(node.entry.repo_id) != node.entry.epoch);
+      .is_some_and(|node| {
+        current_epoch(node.entry.repo_id) != node.entry.epoch
+          || node
+            .shared_origin
+            .is_some_and(|(shared_idx, seq)| !shared_slot_seq_matches(shared_idx, seq))
+      });
     if stale {
       self.remove_slot(slot);
       return None;
@@ -806,6 +975,12 @@ impl ShardSmallCache {
       self.unlink(slot);
       self.push_front(slot);
     }
+    Some(slot)
+  }
+
+  /// Looks up `key` in O(1), lazily dropping generation-stale entries on access.
+  fn get(&mut self, key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+    let slot = self.get_slot_mut(key)?;
     let node = self.nodes.get(slot).and_then(Option::as_ref)?;
     Some((
       node.entry.repository.clone(),
@@ -926,10 +1101,19 @@ static SHARED_SMALL_HASHER: OnceLock<RandomState> = OnceLock::new();
 static SHARED_SMALL: OnceLock<SharedSmallTable> = OnceLock::new();
 
 /// Computes a keyed 64-bit hash of `key` for [`SHARED_SMALL`] set selection and fast rejection.
-fn shared_key_hash(key: &WireKey) -> u64 {
+fn shared_key_hash(key: &dyn WireKeyLike) -> u64 {
   SHARED_SMALL_HASHER
     .get_or_init(RandomState::new)
     .hash_one(key)
+}
+
+/// Wait-free 2 ns check verifying that `SHARED_SMALL.slots[slot_idx]` still holds the exact
+/// seqlock sequence `expected_seq` observed when an off-owner shard cached its decoded snapshot.
+fn shared_slot_seq_matches(slot_idx: usize, expected_seq: u64) -> bool {
+  SHARED_SMALL
+    .get()
+    .and_then(|table| table.slots.get(slot_idx))
+    .is_some_and(|slot| slot.seq.load(Ordering::Acquire) == expected_seq)
 }
 
 /// Returns the first slot index of the 4-way set for `key_hash` within `sets` sets.
@@ -976,14 +1160,14 @@ fn write_slot_bytes(slot: &SharedSmallSlot, bytes: &[u8]) {
 /// Decodes and validates one [`SharedWireRecord`] copied from a consistent seqlock snapshot.
 fn decode_shared_record(
   bytes: &[u8],
-  key: &WireKey,
+  key: &dyn WireKeyLike,
   repo_id: RepositoryId,
   policy_version: u64,
 ) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
   let mut cursor = bytes;
   let record = SharedWireRecord::decode(&mut cursor).ok()?;
   if !cursor.is_empty()
-    || record.key != *key
+    || record.key.parts() != key.parts()
     || record.repository.id != repo_id
     || record.repository.policy.version != policy_version
   {
@@ -997,12 +1181,26 @@ fn decode_shared_record(
   ))
 }
 
-/// Attempts one wait-free Boehm-2012 fence-to-fence seqlock read from `slot`.
+/// Decoded hit read from one [`SharedSmallSlot`] alongside its epoch and seqlock metadata so
+/// off-owner shards can cache it locally with zero-allocation eviction tracking.
+struct SharedSlotHit {
+  repository: RepositoryRecord,
+  media_type: &'static [u8],
+  body: Vec<u8>,
+  policy_version: u64,
+  epoch: u64,
+  slot_idx: usize,
+  seq: u64,
+}
+
+/// Attempts one wait-free Boehm-2012 fence-to-fence seqlock read from `slot`, returning a
+/// [`SharedSlotHit`] so off-owner shards can cache it locally without repeating Wire decodes.
 fn read_shared_slot(
   slot: &SharedSmallSlot,
-  key: &WireKey,
+  slot_idx: usize,
+  key: &dyn WireKeyLike,
   key_hash: u64,
-) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+) -> Option<SharedSlotHit> {
   let s1 = slot.seq.load(Ordering::Acquire);
   if s1 == 0 || (s1 & 1) != 0 || slot.key_hash.load(Ordering::Relaxed) != key_hash {
     return None;
@@ -1023,7 +1221,17 @@ fn read_shared_slot(
   if s1 != s2 || current_epoch(repo_id) != epoch {
     return None;
   }
-  decode_shared_record(&bytes, key, repo_id, policy_version)
+  let (repository, media_type, body, pv) =
+    decode_shared_record(&bytes, key, repo_id, policy_version)?;
+  Some(SharedSlotHit {
+    repository,
+    media_type,
+    body,
+    policy_version: pv,
+    epoch,
+    slot_idx,
+    seq: s1,
+  })
 }
 
 /// Wait-free header-only check verifying `slot` holds a consistent snapshot matching
@@ -1053,7 +1261,12 @@ fn slot_matches_header(
 }
 
 /// Wait-free, zero-allocation presence probe in [`SHARED_SMALL`] (header words only, zero writes).
-fn has_shared_small(key: &WireKey, repo_id: RepositoryId, epoch: u64, policy_version: u64) -> bool {
+fn has_shared_small(
+  key: &dyn WireKeyLike,
+  repo_id: RepositoryId,
+  epoch: u64,
+  policy_version: u64,
+) -> bool {
   let Some(table) = SHARED_SMALL.get() else {
     return false;
   };
@@ -1067,18 +1280,25 @@ fn has_shared_small(key: &WireKey, repo_id: RepositoryId, epoch: u64, policy_ver
     .any(|slot| slot_matches_header(slot, key_hash, repo_id, epoch, policy_version))
 }
 
-/// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`] (zero shared writes).
-fn lookup_shared_small(key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+/// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`], returning a
+/// [`SharedSlotHit`] for bounded local shard caching.
+fn lookup_shared_small_with_origin(key: &dyn WireKeyLike) -> Option<SharedSlotHit> {
   let table = SHARED_SMALL.get()?;
   let key_hash = shared_key_hash(key);
   let start = shared_set_start(key_hash, table.sets);
   let ways = table.slots.get(start..start.saturating_add(SHARED_WAYS))?;
-  for slot in ways {
-    if let Some(hit) = read_shared_slot(slot, key, key_hash) {
+  for (offset, slot) in ways.iter().enumerate() {
+    if let Some(hit) = read_shared_slot(slot, start.saturating_add(offset), key, key_hash) {
       return Some(hit);
     }
   }
   None
+}
+
+/// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`] (zero shared writes).
+fn lookup_shared_small(key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
+  let hit = lookup_shared_small_with_origin(key)?;
+  Some((hit.repository, hit.media_type, hit.body, hit.policy_version))
 }
 
 /// Ranks a candidate way in a 4-way set for replacement: lower tuple wins
@@ -1851,10 +2071,146 @@ pub(crate) fn lookup_small(
   local.or_else(|| lookup_shared_small(key))
 }
 
+/// Pre-validated handle into `HG_SMALL_CACHE` returned by [`check_small_fast`] for O(1) zero-copy
+/// `writev` emission after dropping the request head borrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SmallFastHandle {
+  pub(crate) slot: usize,
+  pub(crate) repo_id: RepositoryId,
+  pub(crate) epoch: u64,
+  pub(crate) body_len: usize,
+}
+
+/// Outcome of checking a small wire-cache entry inside a single owner/off-owner `ShardState`
+/// borrow before emitting the response outside the borrow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmallFastCheck {
+  /// Entry is fresh, policy-approved, and ready in `HG_SMALL_CACHE` for zero-copy emission.
+  Ready(SmallFastHandle),
+  /// Entry was stale against live owner state and its repository must be invalidated.
+  Invalidate(RepositoryId),
+  /// Cache miss, policy refusal, or non-v1 media type (fall back to full `HgSite` path).
+  Miss,
+}
+
+/// Validates `key` in `HG_SMALL_CACHE` (populating from `SHARED_SMALL` on first off-owner hit)
+/// against optional live owner `(repo_id, policy_version)` and cached `Right::Read` policy for
+/// `principal`, returning an O(1) [`SmallFastHandle`] with zero heap allocations on steady hits.
+pub(crate) fn check_small_fast(
+  key: WireKeyRef<'_>,
+  cap_bytes: usize,
+  owner_live: Option<(RepositoryId, u64)>,
+  principal: &Principal,
+) -> SmallFastCheck {
+  with_small_fast_slot(key, cap_bytes, |slot, entry| {
+    if let Some((live_id, live_policy_ver)) = owner_live
+      && (entry.repo_id != live_id || entry.policy_version != live_policy_ver)
+    {
+      return SmallFastCheck::Invalidate(entry.repo_id);
+    }
+    if entry.media_type != slates_hg::http::MEDIA_TYPE_V1 {
+      return SmallFastCheck::Miss;
+    }
+    match entry.reaches_read(principal) {
+      Some(true) => SmallFastCheck::Ready(SmallFastHandle {
+        slot,
+        repo_id: entry.repo_id,
+        epoch: entry.epoch,
+        body_len: entry.body.len(),
+      }),
+      _ => SmallFastCheck::Miss,
+    }
+  })
+  .unwrap_or(SmallFastCheck::Miss)
+}
+
+/// Borrows the pre-rendered wire body slice of `handle` directly from `HG_SMALL_CACHE` in O(1)
+/// (zero hash lookup, zero heap allocations, zero copies).
+pub(crate) fn with_small_slot_body<R>(
+  handle: SmallFastHandle,
+  emit: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+  HG_SMALL_CACHE.with(|cell| {
+    let cache = cell.try_borrow().ok()?;
+    let node = cache.nodes.get(handle.slot).and_then(Option::as_ref)?;
+    if node.entry.repo_id != handle.repo_id
+      || node.entry.epoch != handle.epoch
+      || node.entry.body.len() != handle.body_len
+      || current_epoch(node.entry.repo_id) != node.entry.epoch
+    {
+      return None;
+    }
+    Some(emit(node.entry.body.as_slice()))
+  })
+}
+
+/// Zero-allocation borrowed lookup into `HG_SMALL_CACHE` (and `SHARED_SMALL` with bounded local
+/// caching on off-owner shards): invokes `f(slot, &mut SmallEntry)` directly while borrowing the
+/// entry in-place, eliminating `WireKey`, `RepositoryRecord`, and payload `Vec<u8>` allocations on
+/// warm keep-alive hits. Off-owner cached copies track their `(slot_idx, seqlock_seq)` in
+/// `SHARED_SMALL` so shared-set evictions invalidate them immediately.
+fn with_small_fast_slot<R>(
+  key: WireKeyRef<'_>,
+  cap_bytes: usize,
+  f: impl FnOnce(usize, &mut SmallEntry) -> R,
+) -> Option<R> {
+  let key_like: &dyn WireKeyLike = &key;
+  let mut f = Some(f);
+  let local = HG_SMALL_CACHE.with(|cell| {
+    let mut cache = cell.try_borrow_mut().ok()?;
+    if cache.index.is_empty() {
+      return None;
+    }
+    let slot = cache.get_slot_mut(key_like)?;
+    let node = cache.nodes.get_mut(slot).and_then(Option::as_mut)?;
+    f.take().map(|cb| cb(slot, &mut node.entry))
+  });
+  if local.is_some() {
+    return local;
+  }
+  let hit = lookup_shared_small_with_origin(key_like)?;
+  let owned_key = key.to_owned_key();
+  let repo_id = hit.repository.id;
+  let entry = SmallEntry::new(
+    &owned_key,
+    repo_id,
+    hit.epoch,
+    hit.repository,
+    hit.media_type,
+    hit.body,
+  );
+  HG_SMALL_CACHE.with(|cell| {
+    let mut cache = cell.try_borrow_mut().ok()?;
+    let (stored, _) = cache.insert(
+      owned_key,
+      entry,
+      cap_bytes,
+      false,
+      Some((hit.slot_idx, hit.seq)),
+    );
+    if !stored {
+      return None;
+    }
+    let slot = cache.get_slot_mut(key_like)?;
+    let node = cache.nodes.get_mut(slot).and_then(Option::as_mut)?;
+    f.take().map(|cb| cb(slot, &mut node.entry))
+  })
+}
+
 /// Restores `key` into [`SHARED_SMALL`] from this owner shard's local [`HG_SMALL_CACHE`] when a
 /// share-eligible entry was evicted by set-associative pressure. Zero heap allocations and zero
 /// shared writes when the entry is already present in [`SHARED_SMALL`].
 pub(crate) fn ensure_shared_small(key: &WireKey) {
+  ensure_shared_small_like(key);
+}
+
+/// Zero-allocation borrowed-key counterpart to [`ensure_shared_small`].
+pub(crate) fn ensure_shared_small_ref(key: WireKeyRef<'_>) {
+  ensure_shared_small_like(&key);
+}
+
+/// Shared implementation of [`ensure_shared_small`] and [`ensure_shared_small_ref`].
+fn ensure_shared_small_like(key: &dyn WireKeyLike) {
   let missing = HG_SMALL_CACHE.with(|cell| {
     let cache = cell.try_borrow().ok()?;
     if cache.index.is_empty() {
@@ -1862,13 +2218,13 @@ pub(crate) fn ensure_shared_small(key: &WireKey) {
     }
     cache.missing_shared_entry(key)
   });
-  let Some(entry) = missing else {
+  let Some((owned_key, entry)) = missing else {
     return;
   };
-  if publish_shared_small(key, &entry) == SharedPublish::Oversized {
+  if publish_shared_small(&owned_key, &entry) == SharedPublish::Oversized {
     HG_SMALL_CACHE.with(|cell| {
       if let Ok(mut cache) = cell.try_borrow_mut() {
-        cache.mark_unshareable(key);
+        cache.mark_unshareable(&owned_key);
       }
     });
   }
@@ -1888,7 +2244,7 @@ pub(crate) fn publish_small(
   let shared_payload = share_eligible.then(|| (key.clone(), entry.clone()));
   let (stored, newly_stored) = HG_SMALL_CACHE.with(|cell| {
     cell.try_borrow_mut().ok().map_or((false, false), |mut c| {
-      c.insert(key, entry, cap_bytes, share_eligible)
+      c.insert(key, entry, cap_bytes, share_eligible, None)
     })
   });
   if !stored {
@@ -3365,7 +3721,7 @@ mod tests {
       slates_hg::http::MEDIA_TYPE_V1,
       b"1\n".to_vec(),
     );
-    let _ = cache.insert(key, entry, usize::MAX, true);
+    let _ = cache.insert(key, entry, usize::MAX, true, None);
   }
 
   fn build_heavy_policy_record(repo: RepositoryId) -> RepositoryRecord {
@@ -3426,7 +3782,7 @@ mod tests {
       b"head\n".to_vec(),
     );
     let expected_b_bytes = entry_b.bytes;
-    let (inserted_b, _) = cache.insert(key_b.clone(), entry_b, usize::MAX, true);
+    let (inserted_b, _) = cache.insert(key_b.clone(), entry_b, usize::MAX, true, None);
     cache.evict_repo(repo_a);
 
     let heavy_key = WireKey {
@@ -3445,7 +3801,7 @@ mod tests {
     );
     let heavy_bytes = heavy_entry.bytes;
     let tight_cap = heavy_bytes.saturating_sub(1);
-    let (heavy_accepted, _) = cache.insert(heavy_key, heavy_entry, tight_cap, true);
+    let (heavy_accepted, _) = cache.insert(heavy_key, heavy_entry, tight_cap, true, None);
 
     assert_eq!(
       (

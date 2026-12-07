@@ -70,17 +70,17 @@ use slates_hg::serve::http::{
 };
 use slates_hg::serve::session::{BatchStep, Transport};
 use slates_hg::{Admission, http as hg_wire};
-use slates_http::head::{Head, Target};
+use slates_http::head::{Framing, Head, Target};
 use slates_http::percent::{self, Plus};
 use slates_http::reply::Status;
-use slates_http_edge::connection::{Fields, StatusMode};
+use slates_http_edge::connection::{Fields, StaticFields, StatusMode};
 use slates_http_edge::credential;
 
 use super::git::{Authenticator, Located, Repositories, Unproven};
 use super::hg_cache::{
-  self, BulkKey, BulkKind, BulkLease, BulkRecorder, SmallEntry, WireCmd, WireKey,
+  self, BulkKey, BulkKind, BulkLease, BulkRecorder, SmallEntry, WireCmd, WireKey, WireKeyRef,
 };
-use super::{Answer, ClientGone, Decided, Exchange, Failed, Site};
+use super::{Answer, ClientGone, Decided, Exchange, Failed, FastPrepared, Site};
 use crate::repository::hg_push::Pushing;
 use crate::vcs_policy::{self, Right};
 
@@ -98,6 +98,9 @@ const ALLOW: &[u8] = b"Allow";
 
 /// Format: `Content-Type`'s name (RFC 9110 §8.3).
 const CONTENT_TYPE: &[u8] = b"Content-Type";
+
+/// Format: static reply header slice for v1 Mercurial small wire responses (zero allocation).
+const HG_V1_FIELDS: StaticFields = &[(CONTENT_TYPE, slates_hg::http::MEDIA_TYPE_V1)];
 
 /// Format: the bytes an escape may not name in a repository's path: a slash, which would move a segment's boundary,
 /// and NUL.
@@ -710,6 +713,30 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> Site for HgSite<A, 
   ) -> Option<Decided<Self::Exchange>> {
     self.try_serve_cached(head, &proven.principal)
   }
+
+  fn try_prepare_fast_proven(
+    &self,
+    head: &Head<'_>,
+    _buffered_body: Option<&[u8]>,
+    proven: &super::git::Proven,
+  ) -> Option<FastPrepared> {
+    let (repo_name, cmd, args) = parse_fast_hg_small_request(head, self.room)?;
+    let ready = self
+      .repositories
+      .try_hg_fast_lookup(repo_name, cmd, args, &proven.principal)?;
+    if ready.is_owner {
+      hg_cache::ensure_shared_small_ref(WireKeyRef {
+        namespace: ready.namespace,
+        repo_name,
+        cmd,
+        args,
+      });
+    }
+    Some(FastPrepared::HgSmall {
+      fields: HG_V1_FIELDS,
+      handle: ready.handle,
+    })
+  }
 }
 
 impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
@@ -841,6 +868,90 @@ fn judged<E>(
   }
 }
 
+/// Zero-allocation pre-check whether `query` could possibly carry a `cmd` parameter (returns
+/// `true` conservatively if percent escapes are present; `false` immediately for Git queries such
+/// as `service=git-upload-pack`, avoiding `slates_hg::http::command` allocations).
+pub(crate) fn query_might_have_cmd(query: &[u8]) -> bool {
+  if query.contains(&b'%') {
+    return true;
+  }
+  query
+    .split(|&b| b == b'&')
+    .any(|field| field == b"cmd" || field.starts_with(b"cmd="))
+}
+
+/// Zero-allocation parser for plain unescaped `GET /<repo>?cmd=...` requests targeting cacheable
+/// low-cardinality read-only Mercurial wire commands (`heads`, `capabilities`, `branchmap`,
+/// `listkeys`), returning `None` on any escape, `X-Hg*` header, or non-fast command so full
+/// `HgSite` routing runs unchanged.
+fn parse_fast_hg_small_request<'a>(
+  head: &Head<'a>,
+  room: u64,
+) -> Option<(&'a str, WireCmd, &'a [u8])> {
+  if head.method != GET || head.framing != Framing::None {
+    return None;
+  }
+  let Target::Path {
+    path,
+    query: Some(query),
+  } = head.target
+  else {
+    return None;
+  };
+  let path_u64 = u64::try_from(path.len()).ok()?;
+  let query_u64 = u64::try_from(query.len()).ok()?;
+  if path_u64.saturating_add(query_u64) > room
+    || path.contains(&b'%')
+    || path.contains(&b'+')
+    || query.contains(&b'%')
+    || query.contains(&b'+')
+  {
+    return None;
+  }
+  if head.fields.iter().any(|(name, _)| {
+    name
+      .get(..HG_FIELDS.len())
+      .is_some_and(|prefix| prefix.eq_ignore_ascii_case(HG_FIELDS))
+  }) {
+    return None;
+  }
+  let name_bytes = trimmed(path);
+  if name_bytes.is_empty() {
+    return None;
+  }
+  let repo_name = std::str::from_utf8(name_bytes).ok()?;
+  let (cmd, args) = parse_fast_hg_query(query)?;
+  Some((repo_name, cmd, args))
+}
+
+/// Extracts `(WireCmd, args)` from an unescaped Mercurial query string, matching `hg_wire::Fields`
+/// semantics (last `cmd`, first `namespace`).
+fn parse_fast_hg_query(query: &[u8]) -> Option<(WireCmd, &[u8])> {
+  let mut last_cmd: Option<&[u8]> = None;
+  let mut first_namespace: Option<&[u8]> = None;
+  for field in query.split(|&b| b == b'&').filter(|f| !f.is_empty()) {
+    let (name, value) = match field.iter().position(|&b| b == b'=') {
+      Some(eq) => (
+        field.get(..eq).unwrap_or_default(),
+        field.get(eq.saturating_add(1)..).unwrap_or_default(),
+      ),
+      None => (field, &[][..]),
+    };
+    if name == b"cmd" {
+      last_cmd = Some(value);
+    } else if name == b"namespace" && first_namespace.is_none() {
+      first_namespace = Some(value);
+    }
+  }
+  match last_cmd? {
+    b"heads" => Some((WireCmd::Heads, &[])),
+    b"capabilities" => Some((WireCmd::Capabilities, &[])),
+    b"branchmap" => Some((WireCmd::Branchmap, &[])),
+    b"listkeys" => first_namespace.map(|ns| (WireCmd::Listkeys, ns)),
+    _ => None,
+  }
+}
+
 /// Whether `head` is a Mercurial wire request, read within `room`: its query names a command (`cmd`), as hgweb tells a
 /// wire request from its pages (`wireprotoserver.handlewsgirequest` \[C\]: "if b'cmd' not in req.qsparams: return
 /// False"). git's requests name none, so the daemon's edge hands Mercurial's site these alone ([`super::ToolSites`]); a
@@ -852,6 +963,9 @@ pub(crate) fn wire_request(head: &Head<'_>, room: u64) -> bool {
   else {
     return false;
   };
+  if !query_might_have_cmd(query) {
+    return false;
+  }
   hg_http::command(query, &mut Admission::new(room)).is_ok_and(|command| command.is_some())
 }
 

@@ -65,15 +65,42 @@ use slates_git::http::{self, Field, Reply, Route, Service, Version};
 use slates_git::lfs::Timestamp;
 use slates_git::lfs::serve::{self as lfs_serve, Endpoint, RouteRefused, Routed};
 use slates_http::Admission;
-use slates_http::head::{Head, Target, Version as HttpVersion};
+use slates_http::head::{Framing, Head, Target, Version as HttpVersion, media_type};
 use slates_http::percent::{self, Plus};
 use slates_http::reply::Status;
-use slates_http_edge::connection::{Fields, StatusMode};
+use slates_http_edge::connection::{Fields, StaticFields, StatusMode};
 use slates_http_edge::credential::{self, Credential, CredentialRefused};
 
-use super::{Answer, ClientGone, Decided, Exchange, Failed, RouteStage, Site};
+use super::{Answer, ClientGone, Decided, Exchange, Failed, FastPrepared, RouteStage, Site};
 use crate::lfs::LfsCall;
 use crate::vcs_policy::{self, Right};
+
+/// Format: `http-backend`'s static reply fields for `git-upload-pack` advertisements (matches
+/// `slates_git::http::reply_fields(Reply::Advertisement(Service::UploadPack))` byte-for-byte).
+pub(crate) const UPLOAD_ADV_FIELDS: StaticFields = &[
+  (b"Expires", b"Fri, 01 Jan 1980 00:00:00 GMT"),
+  (b"Pragma", b"no-cache"),
+  (b"Cache-Control", b"no-cache, max-age=0, must-revalidate"),
+  (
+    b"Content-Type",
+    b"application/x-git-upload-pack-advertisement",
+  ),
+];
+
+/// Format: `http-backend`'s static reply fields for `git-upload-pack` results (matches
+/// `slates_git::http::reply_fields(Reply::Result(Service::UploadPack))` byte-for-byte).
+pub(crate) const UPLOAD_RES_FIELDS: StaticFields = &[
+  (b"Expires", b"Fri, 01 Jan 1980 00:00:00 GMT"),
+  (b"Pragma", b"no-cache"),
+  (b"Cache-Control", b"no-cache, max-age=0, must-revalidate"),
+  (b"Content-Type", b"application/x-git-upload-pack-result"),
+];
+
+/// Format: expected request `Content-Type` essence for `POST /git-upload-pack`.
+const UPLOAD_PACK_REQUEST_TYPE: &[u8] = b"application/x-git-upload-pack-request";
+
+/// Format: exact `info/refs` query selecting `git-upload-pack` advertisements.
+const UPLOAD_PACK_SERVICE_QUERY: &[u8] = b"service=git-upload-pack";
 
 /// Format: bytes a percent-escape in a Git HTTP/LFS path may not decode to (slash or NUL).
 const PATH_REFUSED: &[u8] = b"/\0";
@@ -184,12 +211,42 @@ pub(crate) enum Elsewhere {
   Unknown,
 }
 
+/// Pre-validated Mercurial small-cache lookup result returned by [`Repositories::try_hg_fast_lookup`]
+/// inside a single `ShardState` borrow so warm keep-alive `GET` replies make zero allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HgFastReady {
+  /// Daemon cache namespace (`daemon_namespace`).
+  pub(crate) namespace: u64,
+  /// Whether this shard authoritatively owns the repository (for `ensure_shared_small_ref`).
+  pub(crate) is_owner: bool,
+  /// Pre-validated O(1) slot handle into `HG_SMALL_CACHE`.
+  pub(crate) handle: super::hg_cache::SmallFastHandle,
+}
+
 /// Where a repository is found by its name.
 pub(crate) trait Repositories {
   /// Where the repository named `name` authoritatively lives.
   fn locate(&self, name: &str) -> Located;
   /// The repository named `name` on this shard, if one is.
   fn find(&self, name: &str) -> Option<RepositoryRecord>;
+  /// Whether this repository view is backed by the daemon's live shard `EdgeCache` and may serve
+  /// zero-allocation cached Git reads directly via [`cache::fast_info_refs_bytes`] and
+  /// [`cache::prepare_fast_ls_refs`].
+  fn supports_fast_git_cache(&self) -> bool {
+    false
+  }
+  /// Validates and counts one warm Mercurial small-cache hit in a single `ShardState` borrow
+  /// (owner existence, tool, yield state, store hold, policy, and `HG_WIRE_CACHE_HITS`), returning
+  /// an O(1) [`HgFastReady`] handle without cloning `RepositoryRecord` or allocating.
+  fn try_hg_fast_lookup(
+    &self,
+    _repo_name: &str,
+    _cmd: super::hg_cache::WireCmd,
+    _args: &[u8],
+    _principal: &Principal,
+  ) -> Option<HgFastReady> {
+    None
+  }
   /// Whether a fresh read-anywhere Git smart HTTP cache snapshot is available for `name` on this
   /// shard. Strictly for Git smart HTTP `upload-pack` reads; never consulted by SSH, Mercurial,
   /// Subversion, Git `receive-pack`, or Git LFS.
@@ -1327,6 +1384,103 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> S
   fn can_serve_cached_read(&self, name: &str) -> bool {
     self.repositories.has_fresh_git_read_cache(name)
   }
+
+  fn try_prepare_fast_proven(
+    &self,
+    head: &Head<'_>,
+    buffered_body: Option<&[u8]>,
+    proven: &Proven,
+  ) -> Option<FastPrepared> {
+    if !self.repositories.supports_fast_git_cache() {
+      return None;
+    }
+    if let Some((repo, version, head_only)) = parse_fast_git_info_refs(head, self.room) {
+      if head.framing != Framing::None {
+        return None;
+      }
+      let body = cache::fast_info_refs_bytes(repo, &proven.principal, version, self.room)?;
+      return Some(FastPrepared::Static {
+        fields: UPLOAD_ADV_FIELDS,
+        head_only,
+        body,
+      });
+    }
+    if let Some(body) = buffered_body
+      && let Some(repo) = parse_fast_git_ls_refs(head, self.room)
+    {
+      let handle = cache::prepare_fast_ls_refs(repo, &proven.principal, body, self.room)?;
+      return Some(FastPrepared::GitLsRefs {
+        fields: UPLOAD_RES_FIELDS,
+        handle,
+      });
+    }
+    None
+  }
+}
+
+/// Validates a borrowed unescaped repository path slice (non-empty UTF-8 with no empty, `.`, or
+/// `..` segments), mirroring `slates_git::http::route` without allocating a `String`.
+fn valid_repo_name_borrowed(bytes: &[u8]) -> Option<&str> {
+  if bytes.is_empty()
+    || bytes
+      .split(|byte| *byte == b'/')
+      .any(|segment| matches!(segment, b"" | b"." | b".."))
+  {
+    return None;
+  }
+  std::str::from_utf8(bytes).ok()
+}
+
+/// Zero-allocation fast parser for `GET`/`HEAD /<repo>/info/refs?service=git-upload-pack` without
+/// percent/plus escapes in the path; returns `None` on any edge case so full `http::route` runs.
+fn parse_fast_git_info_refs<'a>(head: &Head<'a>, room: u64) -> Option<(&'a str, Version, bool)> {
+  let head_only = match head.method {
+    b"GET" => false,
+    b"HEAD" => true,
+    _ => return None,
+  };
+  let Target::Path {
+    path,
+    query: Some(UPLOAD_PACK_SERVICE_QUERY),
+  } = head.target
+  else {
+    return None;
+  };
+  let relative = path.strip_prefix(b"/")?;
+  if u64::try_from(relative.len()).ok()? > room
+    || relative.contains(&b'%')
+    || relative.contains(&b'+')
+  {
+    return None;
+  }
+  let repo = valid_repo_name_borrowed(relative.strip_suffix(b"/info/refs")?)?;
+  let version = http::version(head.field(b"git-protocol").ok()?);
+  Some((repo, version, head_only))
+}
+
+/// Zero-allocation fast parser for protocol v2 `POST /<repo>/git-upload-pack` (no query, no
+/// percent/plus escapes, matching `Content-Type` essence, `Git-Protocol` = v2).
+fn parse_fast_git_ls_refs<'a>(head: &Head<'a>, room: u64) -> Option<&'a str> {
+  if head.method != b"POST" {
+    return None;
+  }
+  let Target::Path { path, query: None } = head.target else {
+    return None;
+  };
+  let relative = path.strip_prefix(b"/")?;
+  if u64::try_from(relative.len()).ok()? > room
+    || relative.contains(&b'%')
+    || relative.contains(&b'+')
+  {
+    return None;
+  }
+  let repo = valid_repo_name_borrowed(relative.strip_suffix(b"/git-upload-pack")?)?;
+  let ct = head.field(b"content-type").ok()??;
+  if !media_type(ct).eq_ignore_ascii_case(UPLOAD_PACK_REQUEST_TYPE) {
+    return None;
+  }
+  let version = http::version(head.field(b"git-protocol").ok()?);
+  (version == Version::V2).then_some(repo)
 }
 
 /// Whether `head` parses as a valid Git smart HTTP `upload-pack` request (advertisement or

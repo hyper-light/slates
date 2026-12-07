@@ -225,6 +225,28 @@ async fn wait_for_buffers(stalls: &mut u32) -> Result<(), RtError> {
   Ok(())
 }
 
+/// Shape: stack `IoSlice` slots covering HTTP fixed-head + two body slices and RPC header +
+/// payload without heap allocation.
+const STACK_IOVECS: usize = 4;
+
+/// Total byte length across `records`, saturating on overflow.
+fn total_record_bytes(records: &[&[u8]]) -> usize {
+  records
+    .iter()
+    .map(|record| record.len())
+    .fold(0usize, usize::saturating_add)
+}
+
+/// Populates a stack array of up to [`STACK_IOVECS`] `IoSlice` descriptors for zero-allocation
+/// vectored socket writes.
+fn stack_iovecs<'a>(records: &[&'a [u8]]) -> [std::io::IoSlice<'a>; STACK_IOVECS] {
+  let mut slices = [std::io::IoSlice::new(&[]); STACK_IOVECS];
+  for (slot, record) in slices.iter_mut().zip(records.iter()) {
+    *slot = std::io::IoSlice::new(record);
+  }
+  slices
+}
+
 impl TcpStream {
   /// Connects to `addr`, awaiting the driver until the handshake completes. A non-blocking connect
   /// returns at once while the handshake runs; the socket becomes writable when it finishes, and a
@@ -370,19 +392,72 @@ impl TcpStream {
   /// 3.4% of the daemon's samples on a Linux NFSv4.2 read, 2026-10-09). The kernel takes a vectored send by its total
   /// length (XNU `sosend` judges `uio_resid` against the send low-water mark), so a run no longer than the record bound
   /// on a whole-send stream is still taken all or nothing (A-113). A short send is completed here and answered
-  /// [`Sent::Completed`].
+  /// [`Sent::Completed`]. Uses a stack `[IoSlice; STACK_IOVECS]` array when `records.len() <= STACK_IOVECS`
+  /// so common HTTP/RPC vectored writes make zero heap allocations.
   pub async fn send_records_vectored(&self, records: &[&[u8]]) -> Result<Sent, RtError> {
-    let total = records
-      .iter()
-      .map(|record| record.len())
-      .fold(0usize, usize::saturating_add);
-    let slices: Vec<std::io::IoSlice<'_>> = records
-      .iter()
-      .map(|record| std::io::IoSlice::new(record))
-      .collect();
+    let total = total_record_bytes(records);
+    if records.len() <= STACK_IOVECS {
+      let stack = stack_iovecs(records);
+      let slices = stack.get(..records.len()).unwrap_or_default();
+      self.send_vectored_slices(slices, records, total).await
+    } else {
+      let slices: Vec<std::io::IoSlice<'_>> = records
+        .iter()
+        .map(|record| std::io::IoSlice::new(record))
+        .collect();
+      self.send_vectored_slices(&slices, records, total).await
+    }
+  }
+
+  /// Tries one non-blocking gathering write of `records` without waiting or allocating (for up to
+  /// [`STACK_IOVECS`] slices): `Ok(Some(n))` with the bytes accepted by the kernel (`0` only when
+  /// `records` is empty), or `Ok(None)` when the socket send buffer is full (`WouldBlock` /
+  /// `NoBufs`). Pairs with [`TcpStream::write_all`] to flush borrowed cache slices in one syscall
+  /// while copying only any unwritten remainder on backpressure.
+  pub fn write_vectored_now(&self, records: &[&[u8]]) -> Result<Option<usize>, RtError> {
+    let total = total_record_bytes(records);
+    if total == 0 {
+      return Ok(Some(0));
+    }
+    if records.len() <= STACK_IOVECS {
+      let stack = stack_iovecs(records);
+      let slices = stack.get(..records.len()).unwrap_or_default();
+      self.write_vectored_slices_now(slices)
+    } else {
+      let slices: Vec<std::io::IoSlice<'_>> = records
+        .iter()
+        .map(|record| std::io::IoSlice::new(record))
+        .collect();
+      self.write_vectored_slices_now(&slices)
+    }
+  }
+
+  /// Executes one non-blocking `writev` over pre-built `slices`, retrying only on `EINTR`.
+  fn write_vectored_slices_now(
+    &self,
+    slices: &[std::io::IoSlice<'_>],
+  ) -> Result<Option<usize>, RtError> {
+    loop {
+      match netsys::write_vectored(&self.socket, slices)? {
+        Io::Ready(0) => return Err(netsys::broken_pipe("writev")),
+        Io::Ready(n) => return Ok(Some(n)),
+        Io::WouldBlock | Io::NoBufs => return Ok(None),
+        Io::Interrupted => continue,
+      }
+    }
+  }
+
+  /// Drives an async gathering write over pre-built `slices`, completing any short write via
+  /// [`TcpStream::write_all_from`].
+  async fn send_vectored_slices(
+    &self,
+    slices: &[std::io::IoSlice<'_>],
+    records: &[&[u8]],
+    total: usize,
+  ) -> Result<Sent, RtError> {
     let mut nobufs = 0_u32;
     loop {
-      match netsys::write_vectored(&self.socket, &slices)? {
+      match netsys::write_vectored(&self.socket, slices)? {
         Io::Ready(0) if total > 0 => return Err(netsys::broken_pipe("writev")),
         Io::Ready(n) if n >= total => return Ok(Sent::Whole),
         Io::Ready(n) => {
