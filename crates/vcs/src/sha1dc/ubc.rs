@@ -1,17 +1,17 @@
 //! Marc Stevens unavoidable bit-condition (UBC) filter for SHA-1 collision detection (§4.17.2, §4.17.3; A-949).
 //!
 //! Translates the 156 bit-relation equations from `cr-marcstevens/sha1collisiondetection` (`lib/ubc_check.c`,
-//! generated from `tools/data/3565`) into a zero-`unsafe`, zero-bounds-check, zero-spill two-stage SIMD filter:
+//! generated from `tools/data/3565`) into a zero-`unsafe`, zero-bounds-check, low-spill two-stage SIMD filter:
 //! 1. **Four-lane 128-bit NEON/SSE schedule expansion to `W[56]` (`expand_57_x4`)**: processes four 64-byte blocks
-//!    per 128-bit vector register (`Quad([u32; 4])`, aligned 16 bytes) so the entire 16-word SHA-1 sliding window
-//!    fits in 16 vector registers (zero spill/reload of `W[0..35]`) and only the 22 tail words `W[35..57]` (352 B)
-//!    are written to a reusable caller-owned [`OctetScratch`]. Expanding to `W[56]` (41 steps instead of 49) defers
-//!    `W[57..65]` to the rare Stage 2 path.
-//! 2. **Sliding-window zero-spill 4-lane SIMD Stage 1 (`stage1_b0_x4`, `stage1_b2_x4`)**: evaluates the 43
-//!    high-leverage `b = 0` equations (shifts 29 & 4) and all 44 `b = 2` equations over `W[35..57]` (shifts 6 & 1,
-//!    collapsed to 29 mask updates) in strict sliding-window index order (`W[35..=56]`) so peak live register
-//!    pressure stays well under 16 NEON registers — eliminating the 77 + 65 vector stack spills measured on 8-lane
-//!    256-bit `OctetVec` on AArch64 (`16` regs vs `32` regs). Prunes ~87.8% of uniform random blocks to zero mask.
+//!    per 128-bit vector register (`Quad([u32; 4])`, aligned 16 bytes) into a reusable caller-owned 912-byte
+//!    [`OctetScratch`] holding `W[0..57]` (`[Quad; 57]`), with zero stack spills in `expand_57_x4`. Expanding to
+//!    `W[56]` (41 steps instead of 49) defers `W[57..65]` to the rare Stage 2 path.
+//! 2. **Sliding-window 4-lane SIMD Stage 1 (`stage1_b0_x4`, `stage1_b2_x4`)**: evaluates the 43 high-leverage
+//!    `b = 0` equations (shifts 29 & 4) and all 44 `b = 2` equations over `W[35..57]` (shifts 6 & 1, collapsed to
+//!    29 mask updates) in strict sliding-window index order (`W[35..=56]`). On arm64 release codegen (`otool -tV`),
+//!    `stage1_b0_x4` has 0 NEON stack spills while `stage1_b2_x4` has 3 NEON stack spills (down from the 77 + 65
+//!    vector stack spills measured on 8-lane 256-bit `OctetVec`). Prunes ~87.8% of uniform random blocks to zero
+//!    mask.
 //! 3. **Deferred scalar Stage 2 (`refine_lane_x4`, `refine_tail57`)**: runs only on individual surviving lanes
 //!    (~12.2% of blocks), checking the 40 residual `W[35..57]` equations first and expanding `W[57..65]` purely from
 //!    `W[41..57]` only when a surviving DV bit depends on `W[57..65]`.
@@ -56,8 +56,8 @@
 
 use super::{BLOCK_LEN, OCTET_BLOCKS};
 
-/// Shape: four-block native 128-bit NEON/SSE SIMD width (`u32x4`), sized so the 16-word SHA-1 sliding window and
-/// sliding-window Stage 1 filters stay 100% in vector registers with zero stack spills.
+/// Shape: four-block native 128-bit NEON/SSE SIMD width (`u32x4`), sized so `expand_57_x4` and `stage1_b0_x4` stay
+/// in vector registers with zero stack spills and `stage1_b2_x4` needs only 3 NEON stack spills on arm64.
 const QUAD_BLOCKS: usize = 4;
 
 /// Four-lane SOA word vector (one 128-bit NEON/SSE register per schedule word).
@@ -441,62 +441,6 @@ fn load_transpose_4x4(
   ]
 }
 
-/// Rejects `$bits` in every lane whose sign bit of `$diff` is 1.
-macro_rules! rej_sign_x4 {
-  ($rej:expr, $diff:expr, $bits:expr) => {
-    $rej.rej_sign($diff, $bits)
-  };
-}
-
-/// Rejects `$bits` in every lane where sign bit of `$left ^ $right` is 1 (`eq` failure).
-macro_rules! rej_eq_x4 {
-  ($rej:expr, $left:expr, $right:expr, $bits:expr) => {
-    $rej.rej_eq($left, $right, $bits)
-  };
-}
-
-/// Rejects `$bits` in every lane where sign bit of `$left ^ $right` is 0 (`ne` failure -> `cmge.4s #0`).
-macro_rules! rej_ne_x4 {
-  ($rej:expr, $left:expr, $right:expr, $bits:expr) => {
-    $rej.rej_ne($left, $right, $bits)
-  };
-}
-
-/// Left-shifts every lane of a 4-lane word by compile-time `$sh`.
-macro_rules! shl_x4 {
-  ($v:expr, $sh:expr) => {
-    ($v).shl::<$sh>()
-  };
-}
-
-/// Bitwise XOR of two 4-lane words.
-macro_rules! xor_x4 {
-  ($a:expr, $b:expr) => {
-    ($a).xor($b)
-  };
-}
-
-/// Bitwise OR of two 4-lane words.
-macro_rules! or_x4 {
-  ($a:expr, $b:expr) => {
-    ($a).or($b)
-  };
-}
-
-/// Bitwise AND of two 4-lane words.
-macro_rules! and_x4 {
-  ($a:expr, $b:expr) => {
-    ($a).and($b)
-  };
-}
-
-/// Bitwise NOT of a 4-lane word.
-macro_rules! not_x4 {
-  ($a:expr) => {
-    ($a).not()
-  };
-}
-
 /// Scalar sign-bit rejection helper for `check_one`.
 macro_rules! rej_sign_1 {
   ($rej:expr, $diff:expr, $bits:expr) => {{
@@ -504,8 +448,8 @@ macro_rules! rej_sign_1 {
   }};
 }
 
-/// Computes the exact 32-bit Stevens UBC mask for eight 64-byte blocks as two zero-spill 4-lane 128-bit NEON/SSE
-/// quads reusing a single 912-byte [`OctetScratch`].
+/// Computes the exact 32-bit Stevens UBC mask for eight 64-byte blocks as two 4-lane 128-bit NEON/SSE quads reusing
+/// a single 912-byte [`OctetScratch`] holding `W[0..57]` (`[Quad; 57]`).
 #[inline]
 pub(super) fn check_octet(
   blocks: &[[u8; BLOCK_LEN]; OCTET_BLOCKS],
@@ -609,412 +553,338 @@ fn stage1_b0_x4(t: &[Quad; TAIL57_WORDS], out: &mut Quad) {
   let mut rej = Quad::ZERO;
 
   // Format: window `W[39..=41]`.
-  let s39 = shl_x4!(t[W39], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W35], SHL_TO_SIGN_4),
+  let s39 = t[W39].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
+    t[W35].shl::<SHL_TO_SIGN_4>(),
     s39,
-    DV_I_45_0 | DV_I_48_0 | DV_II_47_0
+    DV_I_45_0 | DV_I_48_0 | DV_II_47_0,
   );
 
-  let s40 = shl_x4!(t[W40], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W36], SHL_TO_SIGN_4),
+  let s40 = t[W40].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
+    t[W36].shl::<SHL_TO_SIGN_4>(),
     s40,
-    DV_I_46_0 | DV_I_49_0 | DV_II_45_0 | DV_II_48_0
+    DV_I_46_0 | DV_I_49_0 | DV_II_45_0 | DV_II_48_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W37], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W37].shl::<SHL_TO_SIGN_4>(),
     s40,
-    DV_I_43_0 | DV_I_47_0 | DV_II_46_0 | DV_II_53_0 | DV_II_55_0
+    DV_I_43_0 | DV_I_47_0 | DV_II_46_0 | DV_II_53_0 | DV_II_55_0,
   );
 
-  let s41 = shl_x4!(t[W41], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s41 = t[W41].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s40,
     s41,
-    DV_I_44_0 | DV_I_47_0 | DV_I_48_0 | DV_II_46_0 | DV_II_47_0 | DV_II_56_0
+    DV_I_44_0 | DV_I_47_0 | DV_I_48_0 | DV_II_46_0 | DV_II_47_0 | DV_II_56_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W38], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W38].shl::<SHL_TO_SIGN_4>(),
     s41,
-    DV_I_44_0 | DV_I_48_0 | DV_II_47_0 | DV_II_54_0 | DV_II_56_0
+    DV_I_44_0 | DV_I_48_0 | DV_II_47_0 | DV_II_54_0 | DV_II_56_0,
   );
 
   // Format: window `W[42..=45]`.
-  let s42 = shl_x4!(t[W42], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s42 = t[W42].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s41,
     s42,
-    DV_I_45_0 | DV_I_48_0 | DV_I_49_0 | DV_II_47_0 | DV_II_48_0
+    DV_I_45_0 | DV_I_48_0 | DV_I_49_0 | DV_II_47_0 | DV_II_48_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W39], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W39].shl::<SHL_TO_SIGN_4>(),
     s42,
-    DV_I_43_0 | DV_I_45_0 | DV_I_49_0 | DV_II_48_0 | DV_II_55_0
+    DV_I_43_0 | DV_I_45_0 | DV_I_49_0 | DV_II_48_0 | DV_II_55_0,
   );
 
-  let s43 = shl_x4!(t[W43], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s43 = t[W43].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s42,
     s43,
-    DV_I_46_0 | DV_I_49_0 | DV_I_50_0 | DV_II_48_0 | DV_II_49_0
+    DV_I_46_0 | DV_I_49_0 | DV_I_50_0 | DV_II_48_0 | DV_II_49_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W40], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W40].shl::<SHL_TO_SIGN_4>(),
     s43,
-    DV_I_44_0 | DV_I_46_0 | DV_I_50_0 | DV_II_49_0 | DV_II_56_0
+    DV_I_44_0 | DV_I_46_0 | DV_I_50_0 | DV_II_49_0 | DV_II_56_0,
   );
 
-  let s44 = shl_x4!(t[W44], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s44 = t[W44].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s43,
     s44,
-    DV_I_47_0 | DV_I_50_0 | DV_I_51_0 | DV_II_45_0 | DV_II_49_0 | DV_II_50_0
+    DV_I_47_0 | DV_I_50_0 | DV_I_51_0 | DV_II_45_0 | DV_II_49_0 | DV_II_50_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W41], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W41].shl::<SHL_TO_SIGN_4>(),
     s44,
-    DV_I_43_0 | DV_I_45_0 | DV_I_47_0 | DV_I_51_0 | DV_II_45_0 | DV_II_50_0
+    DV_I_43_0 | DV_I_45_0 | DV_I_47_0 | DV_I_51_0 | DV_II_45_0 | DV_II_50_0,
   );
 
-  let s45 = shl_x4!(t[W45], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s45 = t[W45].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s44,
     s45,
-    DV_I_48_0 | DV_I_51_0 | DV_I_52_0 | DV_II_45_0 | DV_II_46_0 | DV_II_50_0 | DV_II_51_0
+    DV_I_48_0 | DV_I_51_0 | DV_I_52_0 | DV_II_45_0 | DV_II_46_0 | DV_II_50_0 | DV_II_51_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W42], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W42].shl::<SHL_TO_SIGN_4>(),
     s45,
-    DV_I_44_0 | DV_I_46_0 | DV_I_48_0 | DV_I_52_0 | DV_II_46_0 | DV_II_51_0
+    DV_I_44_0 | DV_I_46_0 | DV_I_48_0 | DV_I_52_0 | DV_II_46_0 | DV_II_51_0,
   );
 
   // Format: window `W[46..=49]`.
-  let s46 = shl_x4!(t[W46], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s46 = t[W46].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s45,
     s46,
-    DV_I_49_0 | DV_I_52_0 | DV_II_46_0 | DV_II_47_0 | DV_II_51_0 | DV_II_52_0
+    DV_I_49_0 | DV_I_52_0 | DV_II_46_0 | DV_II_47_0 | DV_II_51_0 | DV_II_52_0,
   );
-  rej_ne_x4!(rej, s44, s46, DV_I_43_0 | DV_I_45_0 | DV_I_47_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W43], SHL_TO_SIGN_4),
+  rej.rej_ne(s44, s46, DV_I_43_0 | DV_I_45_0 | DV_I_47_0);
+  rej.rej_eq(
+    t[W43].shl::<SHL_TO_SIGN_4>(),
     s46,
-    DV_I_43_0 | DV_I_45_0 | DV_I_47_0 | DV_I_49_0 | DV_II_47_0 | DV_II_52_0
+    DV_I_43_0 | DV_I_45_0 | DV_I_47_0 | DV_I_49_0 | DV_II_47_0 | DV_II_52_0,
   );
 
-  let s47 = shl_x4!(t[W47], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s47 = t[W47].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s46,
     s47,
-    DV_I_43_0 | DV_I_50_0 | DV_II_47_0 | DV_II_48_0 | DV_II_52_0 | DV_II_53_0
+    DV_I_43_0 | DV_I_50_0 | DV_II_47_0 | DV_II_48_0 | DV_II_52_0 | DV_II_53_0,
   );
-  rej_ne_x4!(rej, s45, s47, DV_I_44_0 | DV_I_46_0 | DV_I_48_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W44], SHL_TO_SIGN_4),
+  rej.rej_ne(s45, s47, DV_I_44_0 | DV_I_46_0 | DV_I_48_0);
+  rej.rej_eq(
+    t[W44].shl::<SHL_TO_SIGN_4>(),
     s47,
-    DV_I_44_0 | DV_I_46_0 | DV_I_48_0 | DV_I_50_0 | DV_II_48_0 | DV_II_53_0
+    DV_I_44_0 | DV_I_46_0 | DV_I_48_0 | DV_I_50_0 | DV_II_48_0 | DV_II_53_0,
   );
 
-  let s48 = shl_x4!(t[W48], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s48 = t[W48].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s47,
     s48,
-    DV_I_44_0 | DV_I_51_0 | DV_II_48_0 | DV_II_49_0 | DV_II_53_0 | DV_II_54_0
+    DV_I_44_0 | DV_I_51_0 | DV_II_48_0 | DV_II_49_0 | DV_II_53_0 | DV_II_54_0,
   );
-  rej_ne_x4!(rej, s46, s48, DV_I_45_0 | DV_I_47_0 | DV_I_49_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W45], SHL_TO_SIGN_4),
+  rej.rej_ne(s46, s48, DV_I_45_0 | DV_I_47_0 | DV_I_49_0);
+  rej.rej_eq(
+    t[W45].shl::<SHL_TO_SIGN_4>(),
     s48,
-    DV_I_45_0 | DV_I_47_0 | DV_I_49_0 | DV_I_51_0 | DV_II_49_0 | DV_II_54_0
+    DV_I_45_0 | DV_I_47_0 | DV_I_49_0 | DV_I_51_0 | DV_II_49_0 | DV_II_54_0,
   );
 
-  let s49 = shl_x4!(t[W49], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s49 = t[W49].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s48,
     s49,
-    DV_I_45_0 | DV_I_52_0 | DV_II_49_0 | DV_II_50_0 | DV_II_54_0 | DV_II_55_0
+    DV_I_45_0 | DV_I_52_0 | DV_II_49_0 | DV_II_50_0 | DV_II_54_0 | DV_II_55_0,
   );
-  rej_ne_x4!(rej, s47, s49, DV_I_46_0 | DV_I_48_0 | DV_I_50_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W46], SHL_TO_SIGN_4),
+  rej.rej_ne(s47, s49, DV_I_46_0 | DV_I_48_0 | DV_I_50_0);
+  rej.rej_eq(
+    t[W46].shl::<SHL_TO_SIGN_4>(),
     s49,
-    DV_I_46_0 | DV_I_48_0 | DV_I_50_0 | DV_I_52_0 | DV_II_50_0 | DV_II_55_0
+    DV_I_46_0 | DV_I_48_0 | DV_I_50_0 | DV_I_52_0 | DV_II_50_0 | DV_II_55_0,
   );
 
   // Format: window `W[50..=53]`.
-  let s50 = shl_x4!(t[W50], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s50 = t[W50].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s49,
     s50,
-    DV_I_46_0 | DV_II_45_0 | DV_II_50_0 | DV_II_51_0 | DV_II_55_0 | DV_II_56_0
+    DV_I_46_0 | DV_II_45_0 | DV_II_50_0 | DV_II_51_0 | DV_II_55_0 | DV_II_56_0,
   );
-  rej_ne_x4!(rej, s48, s50, DV_I_47_0 | DV_I_49_0 | DV_I_51_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W47], SHL_TO_SIGN_4),
+  rej.rej_ne(s48, s50, DV_I_47_0 | DV_I_49_0 | DV_I_51_0);
+  rej.rej_eq(
+    t[W47].shl::<SHL_TO_SIGN_4>(),
     s50,
-    DV_I_47_0 | DV_I_49_0 | DV_I_51_0 | DV_II_45_0 | DV_II_51_0 | DV_II_56_0
+    DV_I_47_0 | DV_I_49_0 | DV_I_51_0 | DV_II_45_0 | DV_II_51_0 | DV_II_56_0,
   );
 
-  let s51 = shl_x4!(t[W51], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s51 = t[W51].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s50,
     s51,
-    DV_I_47_0 | DV_II_46_0 | DV_II_51_0 | DV_II_52_0 | DV_II_56_0
+    DV_I_47_0 | DV_II_46_0 | DV_II_51_0 | DV_II_52_0 | DV_II_56_0,
   );
-  rej_ne_x4!(rej, s49, s51, DV_I_48_0 | DV_I_50_0 | DV_I_52_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W48], SHL_TO_SIGN_4),
+  rej.rej_ne(s49, s51, DV_I_48_0 | DV_I_50_0 | DV_I_52_0);
+  rej.rej_eq(
+    t[W48].shl::<SHL_TO_SIGN_4>(),
     s51,
-    DV_I_48_0 | DV_I_50_0 | DV_I_52_0 | DV_II_46_0 | DV_II_52_0
+    DV_I_48_0 | DV_I_50_0 | DV_I_52_0 | DV_II_46_0 | DV_II_52_0,
   );
 
-  let s52 = shl_x4!(t[W52], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
-    s51,
+  let s52 = t[W52].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(s51, s52, DV_I_48_0 | DV_II_47_0 | DV_II_52_0 | DV_II_53_0);
+  rej.rej_ne(s50, s52, DV_I_49_0 | DV_I_51_0 | DV_II_45_0);
+  rej.rej_eq(
+    t[W49].shl::<SHL_TO_SIGN_4>(),
     s52,
-    DV_I_48_0 | DV_II_47_0 | DV_II_52_0 | DV_II_53_0
-  );
-  rej_ne_x4!(rej, s50, s52, DV_I_49_0 | DV_I_51_0 | DV_II_45_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W49], SHL_TO_SIGN_4),
-    s52,
-    DV_I_49_0 | DV_I_51_0 | DV_II_45_0 | DV_II_47_0 | DV_II_53_0
+    DV_I_49_0 | DV_I_51_0 | DV_II_45_0 | DV_II_47_0 | DV_II_53_0,
   );
 
-  let s53 = shl_x4!(t[W53], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s53 = t[W53].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s52,
     s53,
-    DV_I_49_0 | DV_II_45_0 | DV_II_48_0 | DV_II_53_0 | DV_II_54_0
+    DV_I_49_0 | DV_II_45_0 | DV_II_48_0 | DV_II_53_0 | DV_II_54_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W50], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W50].shl::<SHL_TO_SIGN_4>(),
     s53,
-    DV_I_50_0 | DV_I_52_0 | DV_II_46_0 | DV_II_48_0 | DV_II_54_0
+    DV_I_50_0 | DV_I_52_0 | DV_II_46_0 | DV_II_48_0 | DV_II_54_0,
   );
 
   // Format: window `W[54..=56]`.
-  let s54 = shl_x4!(t[W54], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s54 = t[W54].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s53,
     s54,
-    DV_I_50_0 | DV_II_46_0 | DV_II_49_0 | DV_II_54_0 | DV_II_55_0
+    DV_I_50_0 | DV_II_46_0 | DV_II_49_0 | DV_II_54_0 | DV_II_55_0,
   );
-  rej_ne_x4!(rej, s51, s54, DV_I_50_0 | DV_II_46_0 | DV_II_47_0);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W51], SHL_TO_SIGN_4),
+  rej.rej_ne(s51, s54, DV_I_50_0 | DV_II_46_0 | DV_II_47_0);
+  rej.rej_eq(
+    t[W51].shl::<SHL_TO_SIGN_4>(),
     s54,
-    DV_I_51_0 | DV_II_47_0 | DV_II_49_0 | DV_II_55_0
+    DV_I_51_0 | DV_II_47_0 | DV_II_49_0 | DV_II_55_0,
   );
 
-  let s55 = shl_x4!(t[W55], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
+  let s55 = t[W55].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(
     s54,
     s55,
-    DV_I_51_0 | DV_II_47_0 | DV_II_50_0 | DV_II_55_0 | DV_II_56_0
+    DV_I_51_0 | DV_II_47_0 | DV_II_50_0 | DV_II_55_0 | DV_II_56_0,
   );
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W52], SHL_TO_SIGN_4),
+  rej.rej_eq(
+    t[W52].shl::<SHL_TO_SIGN_4>(),
     s55,
-    DV_I_52_0 | DV_II_48_0 | DV_II_50_0 | DV_II_56_0
+    DV_I_52_0 | DV_II_48_0 | DV_II_50_0 | DV_II_56_0,
   );
 
-  let s56 = shl_x4!(t[W56], SHL_TO_SIGN_29);
-  rej_eq_x4!(
-    rej,
-    s55,
-    s56,
-    DV_I_52_0 | DV_II_48_0 | DV_II_51_0 | DV_II_56_0
-  );
-  rej_ne_x4!(rej, s53, s56, DV_I_52_0 | DV_II_48_0 | DV_II_49_0);
+  let s56 = t[W56].shl::<SHL_TO_SIGN_29>();
+  rej.rej_eq(s55, s56, DV_I_52_0 | DV_II_48_0 | DV_II_51_0 | DV_II_56_0);
+  rej.rej_ne(s53, s56, DV_I_52_0 | DV_II_48_0 | DV_II_49_0);
 
   *out = rej;
 }
 
 /// Evaluates all 44 Stage 1 `b = 2` equations (shifts 6 and 1 over `W[35..=56]`, collapsed into 29 mask updates)
-/// across four lanes in sliding-window order (`W[35..=56]`, peak <= 12 NEON registers, zero stack spills).
+/// across four lanes in sliding-window order (`W[35..=56]`, 3 NEON stack spills on arm64).
 #[inline(never)]
 fn stage1_b2_x4(t: &[Quad; TAIL57_WORDS], out: &mut Quad) {
   let mut rej = Quad::ZERO;
 
   // Format: early window `W[35..=40]`.
-  let g36 = shl_x4!(t[W36], SHL_TO_SIGN_6);
-  rej_ne_x4!(
-    rej,
-    shl_x4!(t[W35], SHL_TO_SIGN_1),
-    g36,
-    DV_I_46_2 | DV_I_49_2
-  );
+  let g36 = t[W36].shl::<SHL_TO_SIGN_6>();
+  rej.rej_ne(t[W35].shl::<SHL_TO_SIGN_1>(), g36, DV_I_46_2 | DV_I_49_2);
 
-  let g37 = shl_x4!(t[W37], SHL_TO_SIGN_6);
-  rej_ne_x4!(
-    rej,
-    shl_x4!(t[W36], SHL_TO_SIGN_1),
+  let g37 = t[W37].shl::<SHL_TO_SIGN_6>();
+  rej.rej_ne(
+    t[W36].shl::<SHL_TO_SIGN_1>(),
     g37,
-    DV_I_47_2 | DV_I_50_2 | DV_II_46_2
+    DV_I_47_2 | DV_I_50_2 | DV_II_46_2,
   );
 
-  let o37 = shl_x4!(t[W37], SHL_TO_SIGN_1);
-  let g38 = shl_x4!(t[W38], SHL_TO_SIGN_6);
-  rej_ne_x4!(rej, o37, g38, DV_I_48_2 | DV_I_51_2);
-  let o37_g37 = xor_x4!(o37, g37);
+  let o37 = t[W37].shl::<SHL_TO_SIGN_1>();
+  let g38 = t[W38].shl::<SHL_TO_SIGN_6>();
+  rej.rej_ne(o37, g38, DV_I_48_2 | DV_I_51_2);
+  let o37_g37 = o37.xor(g37);
 
-  let g40 = shl_x4!(t[W40], SHL_TO_SIGN_6);
-  rej_ne_x4!(
-    rej,
-    shl_x4!(t[W39], SHL_TO_SIGN_1),
+  let g40 = t[W40].shl::<SHL_TO_SIGN_6>();
+  rej.rej_ne(
+    t[W39].shl::<SHL_TO_SIGN_1>(),
     g40,
-    DV_I_46_2 | DV_I_50_2 | DV_II_49_2
+    DV_I_46_2 | DV_I_50_2 | DV_II_49_2,
   );
 
   // Format: middle window `W[40..=45]`.
-  let g41 = shl_x4!(t[W41], SHL_TO_SIGN_6);
-  let o40 = shl_x4!(t[W40], SHL_TO_SIGN_1);
-  rej_ne_x4!(rej, o40, g41, DV_I_47_2 | DV_I_51_2 | DV_II_50_2);
-  let f_i49_lo = or_x4!(
-    xor_x4!(o40, shl_x4!(t[W39], SHL_TO_SIGN_6)),
-    not_x4!(and_x4!(
-      xor_x4!(
-        shl_x4!(t[W42], SHL_TO_SIGN_1),
-        shl_x4!(t[W50], SHL_TO_SIGN_1)
-      ),
-      xor_x4!(shl_x4!(t[W38], SHL_TO_SIGN_1), o40)
-    ))
+  let g41 = t[W41].shl::<SHL_TO_SIGN_6>();
+  let o40 = t[W40].shl::<SHL_TO_SIGN_1>();
+  rej.rej_ne(o40, g41, DV_I_47_2 | DV_I_51_2 | DV_II_50_2);
+  let f_i49_lo = o40.xor(t[W39].shl::<SHL_TO_SIGN_6>()).or(
+    t[W42]
+      .shl::<SHL_TO_SIGN_1>()
+      .xor(t[W50].shl::<SHL_TO_SIGN_1>())
+      .and(t[W38].shl::<SHL_TO_SIGN_1>().xor(o40))
+      .not(),
   );
 
-  let o41 = shl_x4!(t[W41], SHL_TO_SIGN_1);
-  let g42 = shl_x4!(t[W42], SHL_TO_SIGN_6);
-  rej_eq_x4!(rej, o41, g40, DV_I_50_2 | DV_II_49_2);
-  rej_ne_x4!(rej, o41, g42, DV_I_48_2 | DV_II_46_2 | DV_II_51_2);
-  rej_eq_x4!(rej, g40, g42, DV_I_46_2);
+  let o41 = t[W41].shl::<SHL_TO_SIGN_1>();
+  let g42 = t[W42].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(o41, g40, DV_I_50_2 | DV_II_49_2);
+  rej.rej_ne(o41, g42, DV_I_48_2 | DV_II_46_2 | DV_II_51_2);
+  rej.rej_eq(g40, g42, DV_I_46_2);
 
-  let g43 = shl_x4!(t[W43], SHL_TO_SIGN_6);
-  rej_eq_x4!(
-    rej,
-    shl_x4!(t[W42], SHL_TO_SIGN_1),
-    g41,
-    DV_I_51_2 | DV_II_50_2
-  );
-  rej_eq_x4!(rej, g41, g43, DV_I_47_2);
+  let g43 = t[W43].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(t[W42].shl::<SHL_TO_SIGN_1>(), g41, DV_I_51_2 | DV_II_50_2);
+  rej.rej_eq(g41, g43, DV_I_47_2);
 
-  let o43 = shl_x4!(t[W43], SHL_TO_SIGN_1);
-  let g44 = shl_x4!(t[W44], SHL_TO_SIGN_6);
-  rej_eq_x4!(rej, o43, g42, DV_II_46_2 | DV_II_51_2);
-  rej_eq_x4!(rej, g42, g44, DV_I_46_2 | DV_I_48_2);
+  let o43 = t[W43].shl::<SHL_TO_SIGN_1>();
+  let g44 = t[W44].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(o43, g42, DV_II_46_2 | DV_II_51_2);
+  rej.rej_eq(g42, g44, DV_I_46_2 | DV_I_48_2);
 
-  let g45 = shl_x4!(t[W45], SHL_TO_SIGN_6);
-  rej_eq_x4!(rej, g43, g45, DV_I_47_2 | DV_I_49_2);
-  rej_ne_x4!(
-    rej,
-    shl_x4!(t[W44], SHL_TO_SIGN_1),
-    g45,
-    DV_I_51_2 | DV_II_49_2
-  );
+  let g45 = t[W45].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(g43, g45, DV_I_47_2 | DV_I_49_2);
+  rej.rej_ne(t[W44].shl::<SHL_TO_SIGN_1>(), g45, DV_I_51_2 | DV_II_49_2);
 
   // Format: upper window `W[46..=51]`.
-  let g46 = shl_x4!(t[W46], SHL_TO_SIGN_6);
-  rej_eq_x4!(rej, g44, g46, DV_I_46_2 | DV_I_48_2 | DV_I_50_2);
+  let g46 = t[W46].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(g44, g46, DV_I_46_2 | DV_I_48_2 | DV_I_50_2);
 
-  let g47 = shl_x4!(t[W47], SHL_TO_SIGN_6);
-  let o47 = shl_x4!(t[W47], SHL_TO_SIGN_1);
-  rej_eq_x4!(rej, g45, g47, DV_I_47_2 | DV_I_49_2 | DV_I_51_2);
-  rej_eq_x4!(rej, o47, g46, DV_I_46_2 | DV_II_50_2);
+  let g47 = t[W47].shl::<SHL_TO_SIGN_6>();
+  let o47 = t[W47].shl::<SHL_TO_SIGN_1>();
+  rej.rej_eq(g45, g47, DV_I_47_2 | DV_I_49_2 | DV_I_51_2);
+  rej.rej_eq(o47, g46, DV_I_46_2 | DV_II_50_2);
 
-  let g48 = shl_x4!(t[W48], SHL_TO_SIGN_6);
-  let o48 = shl_x4!(t[W48], SHL_TO_SIGN_1);
-  rej_eq_x4!(rej, g46, g48, DV_I_48_2 | DV_I_50_2);
-  rej_eq_x4!(rej, o48, g47, DV_I_47_2 | DV_II_51_2);
+  let g48 = t[W48].shl::<SHL_TO_SIGN_6>();
+  let o48 = t[W48].shl::<SHL_TO_SIGN_1>();
+  rej.rej_eq(g46, g48, DV_I_48_2 | DV_I_50_2);
+  rej.rej_eq(o48, g47, DV_I_47_2 | DV_II_51_2);
 
-  let g49 = shl_x4!(t[W49], SHL_TO_SIGN_6);
-  rej_eq_x4!(rej, g47, g49, DV_I_49_2 | DV_I_51_2);
-  rej_eq_x4!(rej, shl_x4!(t[W49], SHL_TO_SIGN_1), g48, DV_I_48_2);
+  let g49 = t[W49].shl::<SHL_TO_SIGN_6>();
+  rej.rej_eq(g47, g49, DV_I_49_2 | DV_I_51_2);
+  rej.rej_eq(t[W49].shl::<SHL_TO_SIGN_1>(), g48, DV_I_48_2);
 
-  let g50 = shl_x4!(t[W50], SHL_TO_SIGN_6);
-  let o50 = shl_x4!(t[W50], SHL_TO_SIGN_1);
-  rej_sign_x4!(rej, or_x4!(f_i49_lo, xor_x4!(o50, g49)), DV_I_49_2);
+  let g50 = t[W50].shl::<SHL_TO_SIGN_6>();
+  let o50 = t[W50].shl::<SHL_TO_SIGN_1>();
+  rej.rej_sign(f_i49_lo.or(o50.xor(g49)), DV_I_49_2);
 
-  let o51 = shl_x4!(t[W51], SHL_TO_SIGN_1);
-  rej_sign_x4!(
-    rej,
-    or_x4!(xor_x4!(g48, g50), xor_x4!(o51, g50)),
-    DV_I_50_2 | DV_II_46_2
-  );
-  rej_ne_x4!(rej, o43, o51, DV_I_50_2);
-  rej_ne_x4!(rej, o47, o51, DV_II_46_2);
+  let o51 = t[W51].shl::<SHL_TO_SIGN_1>();
+  rej.rej_sign(g48.xor(g50).or(o51.xor(g50)), DV_I_50_2 | DV_II_46_2);
+  rej.rej_ne(o43, o51, DV_I_50_2);
+  rej.rej_ne(o47, o51, DV_II_46_2);
 
   // Format: final window `W[51..=56]`.
-  let g51 = shl_x4!(t[W51], SHL_TO_SIGN_6);
-  let o52 = shl_x4!(t[W52], SHL_TO_SIGN_1);
-  rej_sign_x4!(
-    rej,
-    or_x4!(or_x4!(xor_x4!(g49, g51), xor_x4!(o52, g51)), o37_g37),
-    DV_I_51_2
-  );
+  let g51 = t[W51].shl::<SHL_TO_SIGN_6>();
+  let o52 = t[W52].shl::<SHL_TO_SIGN_1>();
+  rej.rej_sign(g49.xor(g51).or(o52.xor(g51)).or(o37_g37), DV_I_51_2);
 
-  let g53 = shl_x4!(t[W53], SHL_TO_SIGN_6);
-  let o54 = shl_x4!(t[W54], SHL_TO_SIGN_1);
-  let o46 = shl_x4!(t[W46], SHL_TO_SIGN_1);
-  let f_ii49 = or_x4!(
-    or_x4!(xor_x4!(g51, g53), xor_x4!(o54, g53)),
-    or_x4!(xor_x4!(o46, g45), not_x4!(xor_x4!(o50, o54)))
-  );
-  rej_sign_x4!(rej, f_ii49, DV_II_49_2);
+  let g53 = t[W53].shl::<SHL_TO_SIGN_6>();
+  let o54 = t[W54].shl::<SHL_TO_SIGN_1>();
+  let o46 = t[W46].shl::<SHL_TO_SIGN_1>();
+  let f_ii49 = g51
+    .xor(g53)
+    .or(o54.xor(g53))
+    .or(o46.xor(g45).or(o50.xor(o54).not()));
+  rej.rej_sign(f_ii49, DV_II_49_2);
 
-  let g54 = shl_x4!(t[W54], SHL_TO_SIGN_6);
-  let o55 = shl_x4!(t[W55], SHL_TO_SIGN_1);
-  let f_ii50 = or_x4!(
-    or_x4!(
-      xor_x4!(shl_x4!(t[W52], SHL_TO_SIGN_6), g54),
-      xor_x4!(o55, g54)
-    ),
-    not_x4!(and_x4!(
-      xor_x4!(o51, o55),
-      xor_x4!(shl_x4!(t[W45], SHL_TO_SIGN_1), o47)
-    ))
+  let g54 = t[W54].shl::<SHL_TO_SIGN_6>();
+  let o55 = t[W55].shl::<SHL_TO_SIGN_1>();
+  let f_ii50 = t[W52].shl::<SHL_TO_SIGN_6>().xor(g54).or(o55.xor(g54)).or(
+    o51
+      .xor(o55)
+      .and(t[W45].shl::<SHL_TO_SIGN_1>().xor(o47))
+      .not(),
   );
-  rej_sign_x4!(rej, f_ii50, DV_II_50_2);
+  rej.rej_sign(f_ii50, DV_II_50_2);
 
-  let g55 = shl_x4!(t[W55], SHL_TO_SIGN_6);
-  let o56 = shl_x4!(t[W56], SHL_TO_SIGN_1);
-  let f_ii51 = or_x4!(
-    or_x4!(xor_x4!(g53, g55), xor_x4!(o56, g55)),
-    not_x4!(and_x4!(xor_x4!(o52, o56), xor_x4!(o46, o48)))
-  );
-  rej_sign_x4!(rej, f_ii51, DV_II_51_2);
+  let g55 = t[W55].shl::<SHL_TO_SIGN_6>();
+  let o56 = t[W56].shl::<SHL_TO_SIGN_1>();
+  let f_ii51 = g53
+    .xor(g55)
+    .or(o56.xor(g55))
+    .or(o52.xor(o56).and(o46.xor(o48)).not());
+  rej.rej_sign(f_ii51, DV_II_51_2);
 
   *out = out.or(rej);
 }

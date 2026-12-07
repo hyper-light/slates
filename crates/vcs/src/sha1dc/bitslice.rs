@@ -18,6 +18,42 @@
 //!    `eval_b2_dvs` for the 10 `b = 2` DVs — zero shared equations, zero Stage 2 scalar refinement), returning the
 //!    32 exact 64-bit survival masks and their union `any_triggered` so the caller extracts 32-bit masks only for
 //!    the ~4.74% triggered lanes.
+//!
+//! Translates the 156 bit-relation equations from `cr-marcstevens/sha1collisiondetection` (`lib/ubc_check.c`,
+//! generated from `tools/data/3565`):
+//!
+//! ```text
+//! MIT License
+//!
+//! Copyright (c) 2017:
+//!     Marc Stevens
+//!     Cryptology Group
+//!     Centrum Wiskunde & Informatica
+//!     P.O. Box 94079, 1090 GB Amsterdam, Netherlands
+//!     marc@marc-stevens.nl
+//!
+//!     Dan Shumow
+//!     Microsoft Research
+//!     danshu@microsoft.com
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining a copy
+//! of this software and associated documentation files (the "Software"), to deal
+//! in the Software without restriction, including without limitation the rights
+//! to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//! copies of the Software, and to permit persons to whom the Software is
+//! furnished to do so, subject to the following conditions:
+//!
+//! The above copyright notice and this permission notice shall be included in all
+//! copies or substantial portions of the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//! FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//! OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//! SOFTWARE.
+//! ```
 
 use super::BLOCK_LEN;
 
@@ -146,49 +182,49 @@ const R14: usize = 14;
 const R15: usize = 15;
 /// Format: 17-word rolling ring slot `16` (`t % 17`).
 const R16: usize = 16;
-/// Format: linearized bit-plane index `1` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `1` (`p = (bit + 20) & 31`, `0..28`).
 const P1: usize = 1;
-/// Format: linearized bit-plane index `2` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `2` (`p = (bit + 20) & 31`, `0..28`).
 const P2: usize = 2;
-/// Format: linearized bit-plane index `3` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `3` (`p = (bit + 20) & 31`, `0..28`).
 const P3: usize = 3;
-/// Format: linearized bit-plane index `4` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `4` (`p = (bit + 20) & 31`, `0..28`).
 const P4: usize = 4;
-/// Format: linearized bit-plane index `5` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `5` (`p = (bit + 20) & 31`, `0..28`).
 const P5: usize = 5;
-/// Format: linearized bit-plane index `6` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `6` (`p = (bit + 20) & 31`, `0..28`).
 const P6: usize = 6;
-/// Format: linearized bit-plane index `7` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `7` (`p = (bit + 20) & 31`, `0..28`).
 const P7: usize = 7;
-/// Format: linearized bit-plane index `8` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `8` (`p = (bit + 20) & 31`, `0..28`).
 const P8: usize = 8;
-/// Format: linearized bit-plane index `9` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `9` (`p = (bit + 20) & 31`, `0..28`).
 const P9: usize = 9;
-/// Format: linearized bit-plane index `10` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `10` (`p = (bit + 20) & 31`, `0..28`).
 const P10: usize = 10;
-/// Format: linearized bit-plane index `11` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `11` (`p = (bit + 20) & 31`, `0..28`).
 const P11: usize = 11;
-/// Format: linearized bit-plane index `12` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `12` (`p = (bit + 20) & 31`, `0..28`).
 const P12: usize = 12;
-/// Format: linearized bit-plane index `13` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `13` (`p = (bit + 20) & 31`, `0..28`).
 const P13: usize = 13;
-/// Format: linearized bit-plane index `14` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `14` (`p = (bit + 20) & 31`, `0..28`).
 const P14: usize = 14;
-/// Format: linearized bit-plane index `15` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `15` (`p = (bit + 20) & 31`, `0..28`).
 const P15: usize = 15;
-/// Format: linearized bit-plane index `16` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `16` (`p = (bit + 20) & 31`, `0..28`).
 const P16: usize = 16;
-/// Format: linearized bit-plane index `17` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `17` (`p = (bit + 20) & 31`, `0..28`).
 const P17: usize = 17;
-/// Format: linearized bit-plane index `20` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `20` (`p = (bit + 20) & 31`, `0..28`).
 const P20: usize = 20;
-/// Format: linearized bit-plane index `25` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `25` (`p = (bit + 20) & 31`, `0..28`).
 const P25: usize = 25;
-/// Format: linearized bit-plane index `26` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `26` (`p = (bit + 20) & 31`, `0..28`).
 const P26: usize = 26;
-/// Format: linearized bit-plane index `27` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: linearized bit-plane index `27` (`p = (bit + 20) & 31`, `0..28`).
 const P27: usize = 27;
-/// Format: linearized bit-plane index `28` (`p = (bit + 20) & 31`, `0..=28`).
+/// Format: exclusive upper bound (`PLANES = 28`) of the linearized bit-plane range `0..28` (`p = (bit + 20) & 31`).
 const P28: usize = 28;
 /// Format: UBC tail slot for `W[35]` (`35 - 35 = 0`).
 const TW35: usize = 0;
@@ -388,7 +424,8 @@ pub(super) fn lane_mask(dv: &[u64; DV_COUNT], lane: u32) -> u32 {
 }
 
 /// Swaps `SHIFT`-bit stripes inside every byte of two 16-byte NEON vectors (`shl.16b`/`ushr.16b` + `bif.16b`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn swap_u8x16<const SHIFT: u32, const MASK: u8>(a: Bytes16, b: Bytes16) -> (Bytes16, Bytes16) {
   let inv = !MASK;
   let mut lo = [0u8; TILE_BYTES];
@@ -401,7 +438,8 @@ fn swap_u8x16<const SHIFT: u32, const MASK: u8>(a: Bytes16, b: Bytes16) -> (Byte
 }
 
 /// 4-instruction AArch64 XOR-swap (`eor+lsr`, `and #imm`, `eor+lsl`, `eor`) for Stages 4–6 of the 8×8 byte matrix.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn xor_swap_u64<const SHIFT: u32, const MASK: u64>(mut a: u64, mut b: u64) -> (u64, u64) {
   let t = ((a >> SHIFT) ^ b) & MASK;
   a ^= t << SHIFT;
@@ -432,7 +470,8 @@ fn store_plane_pair(even: &mut PlaneWord, odd: &mut PlaneWord, plane: usize, lo:
 
 /// Transposes an 8×8 byte matrix packed in 8 `u64` words (Stages 4–6 via 4-instruction XOR-swap, zero stack spills,
 /// zero `ldrb`), storing the live planes of SHA-1 words `W_EVEN` and `W_ODD` into `ring`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn transpose_8x8_bytes_store<const W_EVEN: usize, const W_ODD: usize, const HALF: usize>(
   rows: &[Bytes16; GROUP_SIZE],
   bit_j: usize,
@@ -491,7 +530,8 @@ fn load_tile16<const OFF: usize>(block: &[u8; BLOCK_LEN]) -> Bytes16 {
 
 /// Runs Stages 1–3 of the 64×64 NEON bit butterfly on 8 blocks' 16-byte tiles, returning 8 `Bytes16` vectors where
 /// vector `j` holds bit `j` of every byte across those 8 blocks in ascending lane order `0..8`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn bit_transpose_8x16<const OFF: usize>(
   group: &[[u8; BLOCK_LEN]; GROUP_SIZE],
 ) -> [Bytes16; GROUP_SIZE] {
@@ -527,7 +567,8 @@ fn bit_transpose_8x16<const OFF: usize>(
 /// Transposes one 16-byte stripe (`W[W0..W0+4]` at byte offset `OFF`) across all 64 blocks into `ring[W0..W0+4]`
 /// using pure 128-bit NEON Stages 1–3 (`add.16b`/`ushr.16b` + `bif.16b`) followed by compact zero-spill 4-instruction
 /// `u64` XOR-swap Stages 4–6.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn transpose_tile_16b<
   const W0: usize,
   const W1: usize,
@@ -572,8 +613,27 @@ fn transpose_64(
   transpose_tile_16b::<R12, R13, R14, R15, 48>(groups, ring, tile);
 }
 
+/// Returns `true` iff every rolling-ring slot in `remaining` is `< RING_LEN` and pairwise distinct.
+const fn ring_indices_valid(mut remaining: &[usize]) -> bool {
+  while let Some((&slot, rest)) = remaining.split_first() {
+    if slot >= RING_LEN {
+      return false;
+    }
+    let mut scan = rest;
+    while let Some((&other, next)) = scan.split_first() {
+      if slot == other {
+        return false;
+      }
+      scan = next;
+    }
+    remaining = rest;
+  }
+  true
+}
+
 /// Computes `dst[i] = a[i] ^ b[i] ^ c[i] ^ d[i]` over equal-length compile-time-known slices (`eor3.16b` + `eor.16b`).
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn xor4_planes(dst: &mut [u64], a: &[u64], b: &[u64], c: &[u64], d: &[u64]) {
   for ((((o, &va), &vb), &vc), &vd) in dst.iter_mut().zip(a).zip(b).zip(c).zip(d) {
     *o = va ^ vb ^ vc ^ vd;
@@ -582,7 +642,8 @@ fn xor4_planes(dst: &mut [u64], a: &[u64], b: &[u64], c: &[u64], d: &[u64]) {
 
 /// Expands one SHA-1 schedule word `W[t]` (`16 <= t <= 34`) across 64 blocks over its exact live bit-plane window
 /// `LO..HI`, storing into `ring[DST]`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn expand_ring_only<
   const DST: usize,
   const A: usize,
@@ -594,6 +655,10 @@ fn expand_ring_only<
 >(
   ring: &mut [PlaneWord; RING_LEN],
 ) {
+  const {
+    assert!(LO >= 1 && LO <= HI && HI <= PLANES);
+    assert!(ring_indices_valid(&[DST, A, B, C, D]));
+  }
   let Ok([dst, a, b, c, d]) = ring.get_disjoint_mut([DST, A, B, C, D]) else {
     return;
   };
@@ -613,7 +678,8 @@ fn expand_ring_only<
 
 /// Expands one SHA-1 schedule word `W[t]` (`35 <= t <= 61`) across 64 blocks over its live bit-plane window
 /// `LO..HI` into `ring[DST]` and copies its UBC-relevant sub-window (`p = max(LO, 16)..HI`) directly into `tail_row`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn expand_ring_and_tail<
   const DST: usize,
   const A: usize,
@@ -626,6 +692,11 @@ fn expand_ring_and_tail<
   ring: &mut [PlaneWord; RING_LEN],
   tail_row: &mut TailPlanes,
 ) {
+  const {
+    assert!(LO >= 1 && LO <= HI && HI <= PLANES);
+    assert!(HI >= TAIL_PLANE_BASE && HI - TAIL_PLANE_BASE <= TAIL_PLANES);
+    assert!(ring_indices_valid(&[DST, A, B, C, D]));
+  }
   let Ok([dst, a, b, c, d]) = ring.get_disjoint_mut([DST, A, B, C, D]) else {
     return;
   };
@@ -677,7 +748,8 @@ fn expand_ring_and_tail<
 
 /// Expands one terminal SHA-1 schedule word `W[t]` (`62 <= t <= 64`, never read by later expansion steps) directly
 /// into `tail_row` without writing back to `ring`.
-#[inline(always)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline)]
 fn expand_tail_only<
   const A: usize,
   const B: usize,
@@ -689,6 +761,11 @@ fn expand_tail_only<
   ring: &[PlaneWord; RING_LEN],
   tail_row: &mut TailPlanes,
 ) {
+  const {
+    assert!(LO >= 1 && LO <= HI && HI <= PLANES);
+    assert!(LO >= TAIL_PLANE_BASE && HI - TAIL_PLANE_BASE <= TAIL_PLANES);
+    assert!(ring_indices_valid(&[A, B, C, D]));
+  }
   let t_lo = LO.saturating_sub(TAIL_PLANE_BASE);
   let t_hi = HI.saturating_sub(TAIL_PLANE_BASE);
   let src_lo = LO.saturating_sub(1);

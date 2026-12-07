@@ -19,9 +19,10 @@
 //!    evaluating only the `843` live planes instead of `1,568`, `2.96 ns/blk`), and exact branchless 32-DV
 //!    bit-sliced evaluation (`0.42 ns/blk`, zero Stage 2 refinement) — cutting UBC from `21.85 ns/blk` to
 //!    `7.37 ns/blk` and pushing `200 KiB` throughput from `1,390 MB/s` to `2,027 MB/s` (`+45.9%`).
-//! 2. [`ubc`] handles `< 4 KiB` remainders via zero-spill 4-lane 128-bit NEON (`Quad([u32; 4])`, `OCTET_BLOCKS = 8`)
-//!    and 4-wide `rotl2` single-block expansion (`check_one`), keeping `64 B` (`~941 MB/s`) and `512 B`
-//!    (`~1,400–1,478 MB/s`) scratch-free and unregressed.
+//! 2. [`ubc`] handles `< 4 KiB` remainders via 4-lane 128-bit NEON (`Quad([u32; 4])`, `OCTET_BLOCKS = 8`, 0 stack
+//!    spills in `expand_57_x4`/`stage1_b0_x4`, 3 NEON stack spills in `stage1_b2_x4` on arm64) and 4-wide `rotl2`
+//!    single-block expansion (`check_one`), keeping `64 B` (`~941 MB/s`) and `512 B` (`~1,400–1,478 MB/s`)
+//!    scratch-free and unregressed.
 //! 3. Contiguous zero-mask runs (95.26% of blocks, coalesced across 64-block chunk boundaries) feed directly into
 //!    `sha1::block_api::compress` (RustCrypto `sha1 0.11.0`), dispatching at run time to ARMv8 `vsha1c/p/m/su0/su1`,
 //!    x86 SHA-NI, or scalar fallback (paired under `#[cfg(miri)]` via [`compress_clean_blocks`] with canonical scalar
@@ -263,8 +264,8 @@ impl Hasher {
   }
 
   /// Processes one or more full 64-block (`4 KiB`) chunks via 64-lane `u64` bit-sliced UBC filtering, reusing one
-  /// 6.5 KiB L1D-resident [`bitslice::BitSliceScratch`] across every chunk and coalescing contiguous zero-mask runs
-  /// directly across chunk boundaries into hardware SHA-1 compression.
+  /// 7.5 KiB (7,712 B) L1D-resident [`bitslice::BitSliceScratch`] across every chunk and coalescing contiguous
+  /// zero-mask runs directly across chunk boundaries into hardware SHA-1 compression.
   #[inline(never)]
   fn process_bitsliced(
     &mut self,
@@ -305,8 +306,9 @@ impl Hasher {
     self.flush_clean_run(blocks, clean_start, covered);
   }
 
-  /// Processes one or more full eight-block octets via zero-spill 4-lane SIMD UBC, reusing one 352-byte
-  /// `OctetScratch` across every octet in the call and flushing contiguous zero-mask runs straight to hardware SHA-1.
+  /// Processes one or more full eight-block octets via 4-lane SIMD UBC, reusing one 912-byte [`ubc::OctetScratch`]
+  /// holding `W[0..57]` (`[Quad; 57]`) across every octet in the call and flushing contiguous zero-mask runs straight
+  /// to hardware SHA-1.
   #[inline(never)]
   fn process_octets(
     &mut self,

@@ -712,6 +712,42 @@ proptest! {
   }
 }
 
+proptest! {
+  // Derived: 32 cases keep `cargo test` sub-second while exercising single-chunk (4 KiB), double-chunk (8 KiB),
+  // triple-chunk (12 KiB), unaligned, and tail splits across `process_bitsliced`, `process_octets`, and `check_one`,
+  // while still honoring `PROPTEST_CASES` overrides through `slates_test_seeds::cases`.
+  #![proptest_config(slates_test_seeds::unseeded(
+    proptest::test_runner::Config::with_cases(slates_test_seeds::cases(32))
+  ))]
+
+  /// A-949 (differential oracle over `>= 4 KiB` bit-sliced inputs): do hash arbitrary `4,096..=12,288` byte inputs
+  /// one-shot and across arbitrary split sizes `1..=5,000` through `Hasher` and `sha1-checked`. Expect identical
+  /// digest and collision verdict every time and non-vacuous execution of `process_bitsliced`.
+  #[test]
+  fn arbitrary_bitslice_inputs_and_splits_match_sha1_checked(
+    data in proptest::collection::vec(any::<u8>(), 4_096..=12_288),
+    splits in proptest::collection::vec(1usize..=5_000, 1..16),
+  ) {
+    let expected = sha1_checked_oracle(&data);
+    let mut oneshot = Hasher::new();
+    oneshot.update(&data);
+    prop_assert!(oneshot.bitslice_batches() >= 1);
+    prop_assert_eq!(oneshot.finish(), expected);
+
+    let mut streamed = Hasher::new();
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while pos < data.len() {
+      let step = splits[idx % splits.len()];
+      let end = pos.saturating_add(step).min(data.len());
+      streamed.update(&data[pos..end]);
+      pos = end;
+      idx += 1;
+    }
+    prop_assert_eq!(streamed.finish(), expected);
+  }
+}
+
 /// A-949 (64-block bit-sliced UBC oracle across all 64 lanes & all 32 DV bits): do compare `bitslice::check_64`
 /// bit-for-bit against `oracle::ubc_check` across structured edge blocks and seeded random batches until every DV
 /// bit `0..32` has fired at least once and every lane `0..64` has fired at least once.
