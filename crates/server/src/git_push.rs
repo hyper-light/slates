@@ -258,14 +258,6 @@ const PIPELINE_IN_FLIGHT_CREDITS: usize = 2;
 /// staging headroom.
 const PIPELINE_ROOM_DIVISOR: u64 = 2;
 
-/// Format: fixed-point parts-per-million scale for the owner shard's adaptive verification share
-/// (`0..=SHARE_PPM_SCALE / shards`), avoiding floating-point nondeterminism (R3).
-const SHARE_PPM_SCALE: u64 = 1_000_000;
-
-/// Derived: binary EWMA smoothing divisor `(prev + sample) / 2` damping single-batch scheduling
-/// jitter when updating the owner shard's adaptive verification share.
-const PACE_SMOOTH_DIVISOR: u64 = 2;
-
 /// Pure derivation of the concurrent in-flight credit limit from shard count: `1` on a single
 /// shard (R8 degeneration) and [`PIPELINE_IN_FLIGHT_CREDITS`] when remote shards exist so remote
 /// workers stay continuously fed across owner-shard settlement.
@@ -330,9 +322,10 @@ fn pipeline_half_target(single_window: u64, in_flight_bytes: u64, window_bytes: 
 }
 
 /// Pure derivation of the per-batch target bytes for the multi-credit streaming pipeline: sizes
-/// each batch to [`PIPELINE_BUFFERS`] quantum-ceiling [`VerifyGroup`]s per shard for low startup
-/// ramp and balanced LPT tail, capped to `single_window / (credits + 1)` and remaining window
-/// headroom so `in_flight_bytes + pending_batch` stays within `single_window` (R3, zero extra RSS).
+/// each batch to `group_bytes * shards * (credits + 1)` so every worker receives a full pipeline
+/// depth of quantum-ceiling [`VerifyGroup`]s per dispatch while keeping total pipeline buffers
+/// across all `credits + 1` concurrent slots well below `single_window` for bounded RSS, capped
+/// at `single_window / (credits + 1)` and remaining window headroom (R3, zero magic numbers).
 fn compute_credit_batch_target(
   single_window: u64,
   group_bytes: u64,
@@ -346,105 +339,21 @@ fn compute_credit_batch_target(
     usize::try_from(shards).unwrap_or(usize::MAX),
   ))
   .unwrap_or(1);
+  let slots = credits.saturating_add(1);
   let slot_cap = single_window
-    .checked_div(credits.saturating_add(1))
+    .checked_div(slots)
     .unwrap_or(0)
     .max(window_bytes);
   let balanced = group_bytes
     .max(1)
     .saturating_mul(shards)
-    .saturating_mul(PIPELINE_BUFFERS);
+    .saturating_mul(slots);
   let base = balanced.min(slot_cap).max(window_bytes);
   if in_flight_bytes == 0 {
     return base.min(single_window.max(window_bytes));
   }
   let remaining = single_window.saturating_sub(in_flight_bytes);
   base.min(remaining).max(window_bytes)
-}
-
-/// Closed-form equilibrium share (parts per [`SHARE_PPM_SCALE`]) of verification work for the
-/// owner shard from measured per-shard verify CPU (`origin_verify_ns`, `remote_verify_core_ns`)
-/// and owner non-verify overhead (`origin_overhead_ns`) so `I + alpha * V == (1 - alpha) * V / (N - 1)`,
-/// saturating all `N` shards simultaneously without wall-clock credit aliasing and degenerating to
-/// `SHARE_PPM_SCALE` at `N == 1` (R3, R8).
-fn derive_origin_share_ppm(
-  origin_overhead_ns: u64,
-  origin_verify_ns: u64,
-  remote_verify_core_ns: u64,
-  shards: u64,
-) -> u64 {
-  if shards <= 1 {
-    return SHARE_PPM_SCALE;
-  }
-  let remote_shards = shards.saturating_sub(1);
-  let verify_core_ns =
-    u128::from(remote_verify_core_ns).saturating_add(u128::from(origin_verify_ns));
-  if verify_core_ns == 0 {
-    return 0;
-  }
-  let overhead_term = u128::from(origin_overhead_ns).saturating_mul(u128::from(remote_shards));
-  let numerator = verify_core_ns.saturating_sub(overhead_term);
-  let denominator = verify_core_ns.saturating_mul(u128::from(shards));
-  let raw = numerator
-    .saturating_mul(u128::from(SHARE_PPM_SCALE))
-    .checked_div(denominator)
-    .unwrap_or(0);
-  let max_share = SHARE_PPM_SCALE.checked_div(shards).unwrap_or(0);
-  u64::try_from(raw).unwrap_or(max_share).min(max_share)
-}
-
-/// Live telemetry-driven pacer balancing verification work between the owner shard and remote
-/// shards across multi-credit batches using direct worker CPU measurements (R3).
-#[derive(Clone, Copy, Debug, Default)]
-struct PipelinePacer {
-  /// Smoothed owner-shard verification share in parts per [`SHARE_PPM_SCALE`].
-  origin_share_ppm: u64,
-  /// Whether at least one multi-shard batch has updated [`Self::origin_share_ppm`].
-  initialized: bool,
-  /// Accumulated owner-shard non-verify CPU (inflate, delta apply, pack keep, settle) since the
-  /// previous settled batch.
-  overhead_ns: u64,
-}
-
-impl PipelinePacer {
-  /// Accumulates owner-shard non-verify work duration for the next equilibrium update.
-  fn note_overhead(&mut self, elapsed_ns: u64) {
-    self.overhead_ns = self.overhead_ns.saturating_add(elapsed_ns);
-  }
-
-  /// Current verification share for the owner shard (`SHARE_PPM_SCALE` on 1 shard, initial
-  /// conservative `1 / (2 * shards)` before the first sample, live equilibrium thereafter).
-  fn share_for(&self, shards: u64) -> u64 {
-    if shards <= 1 {
-      return SHARE_PPM_SCALE;
-    }
-    if !self.initialized {
-      return SHARE_PPM_SCALE
-        .checked_div(shards.saturating_mul(PIPELINE_BUFFERS))
-        .unwrap_or(0);
-    }
-    self.origin_share_ppm
-  }
-
-  /// Updates [`Self::origin_share_ppm`] from one completed batch's direct worker and owner CPU
-  /// measurements (`origin_verify_ns`, `remote_verify_core_ns`).
-  fn record_batch(&mut self, origin_verify_ns: u64, remote_verify_core_ns: u64, shards: u64) {
-    let overhead = core::mem::take(&mut self.overhead_ns);
-    if shards <= 1 || remote_verify_core_ns == 0 {
-      return;
-    }
-    let target = derive_origin_share_ppm(overhead, origin_verify_ns, remote_verify_core_ns, shards);
-    if !self.initialized {
-      self.origin_share_ppm = target;
-      self.initialized = true;
-    } else {
-      self.origin_share_ppm = self
-        .origin_share_ppm
-        .saturating_add(target)
-        .checked_div(PACE_SMOOTH_DIVISOR)
-        .unwrap_or(target);
-    }
-  }
 }
 
 /// Releases every admission hold carried by `group` without admitting its objects.
@@ -463,6 +372,16 @@ fn release_unverified_groups(groups: Vec<(usize, VerifyGroup)>, admission: &mut 
   }
 }
 
+/// Releases every admission hold carried by pre-verified groups on pipeline teardown.
+fn release_pre_verified_groups(
+  groups: Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  admission: &mut Admission,
+) {
+  for (_, group) in groups {
+    release_verified_group(group, admission);
+  }
+}
+
 /// Counter: pushed commits and tags judged in `Checking::turn` from pre-parsed `PushedMeta`
 /// without re-inflating pack bytes. Format: a counter name.
 pub(crate) const PUSH_CONNECT_META_JUDGED: &str = "git_push.connect_meta_judged";
@@ -476,13 +395,64 @@ pub(crate) const PUSH_CONNECT_TREE_TARGETS_VERIFIED: &str =
 /// targets valid without re-inflating evicted trees. Format: a counter name.
 pub(crate) const PUSH_CONNECT_TREES_SKIPPED: &str = "git_push.connect_trees_skipped";
 
-/// Counter: [`VerifyGroup`]s verified locally on the owner shard during multi-shard pipelined
-/// pushes so all `N` shards stay saturated instead of parking the owner shard. Format: a counter name.
+/// Counter: [`VerifyGroup`]s verified on the owner shard — strictly zero while remote credits are
+/// available or remote workers keep up, non-zero only on credit starvation (tail work-stealing
+/// while blocked) or on a 1-shard daemon (R8 degenerate). Format: a counter name.
 pub(crate) const PUSH_PIPELINE_ORIGIN_GROUPS: &str = "git_push.pipeline_origin_groups";
 
 /// Counter: pipelined verification batches launched while at least one prior batch was still in
 /// flight on remote shards (multi-credit overlap non-vacuity). Format: a counter name.
 pub(crate) const PUSH_PIPELINE_CONCURRENT_BATCHES: &str = "git_push.pipeline_concurrent_batches";
+
+/// Counter: owner-shard nanoseconds spent unpacking incoming body chunks. Format: a counter name.
+pub(crate) const PUSH_PHASE_INPUT_NS: &str = "git_push.phase.input_ns";
+
+/// Counter: wall nanoseconds spent draining/launching batches during body intake. Format: a counter name.
+pub(crate) const PUSH_PHASE_INPUT_FLUSH_NS: &str = "git_push.phase.input_flush_ns";
+
+/// Counter: wall nanoseconds spent draining final batches at pack end. Format: a counter name.
+pub(crate) const PUSH_PHASE_END_FLUSH_NS: &str = "git_push.phase.end_flush_ns";
+
+/// Counter: wall nanoseconds spent resolving waiting deltas after pack end. Format: a counter name.
+pub(crate) const PUSH_PHASE_RESOLVE_NS: &str = "git_push.phase.resolve_ns";
+
+/// Counter: owner-shard nanoseconds inside `resolve_deferred_on_shard`. Format: a counter name.
+pub(crate) const PUSH_PHASE_RESOLVE_SHARD_NS: &str = "git_push.phase.resolve_shard_ns";
+
+/// Counter: owner-shard nanoseconds spent in `check_turn` (connectivity walk). Format: a counter name.
+pub(crate) const PUSH_PHASE_CHECK_NS: &str = "git_push.phase.check_ns";
+
+/// Counter: owner-shard nanoseconds spent in `seal_turn` (`Repository::stage_turn`). Format: a counter name.
+pub(crate) const PUSH_PHASE_SEAL_NS: &str = "git_push.phase.seal_ns";
+
+/// Counter: owner-shard nanoseconds spent in `decision_turn` (verdicts, admits, appends). Format: a counter name.
+pub(crate) const PUSH_PHASE_DECIDE_NS: &str = "git_push.phase.decide_ns";
+
+/// Counter: wall nanoseconds spent in `Carry::HomePair`. Format: a counter name.
+pub(crate) const PUSH_PHASE_HOMING_NS: &str = "git_push.phase.homing_ns";
+
+/// Counter: wall nanoseconds spent in `Carry::Land`. Format: a counter name.
+pub(crate) const PUSH_PHASE_LAND_NS: &str = "git_push.phase.land_ns";
+
+/// Counter: owner-shard nanoseconds spent in `settle_on_shard`. Format: a counter name.
+pub(crate) const PUSH_PHASE_SETTLE_NS: &str = "git_push.phase.settle_ns";
+
+/// Counter: verification batches launched during `input_pipelined`. Format: a counter name.
+pub(crate) const PUSH_PHASE_INPUT_BATCHES: &str = "git_push.phase.input_batches";
+
+/// Counter: verification batches launched during `resolve_step_pipelined`. Format: a counter name.
+pub(crate) const PUSH_PHASE_RESOLVE_BATCHES: &str = "git_push.phase.resolve_batches";
+
+/// Counter: objects settled during deferred waiting-delta resolution. Format: a counter name.
+pub(crate) const PUSH_PHASE_RESOLVE_OBJECTS: &str = "git_push.phase.resolve_objects";
+
+/// Counter: total owner-shard nanoseconds spent inside `answer_step_paced` (including pacing
+/// checks). Format: a counter name.
+pub(crate) const PUSH_PHASE_ANSWER_PACED_NS: &str = "git_push.phase.answer_paced_ns";
+
+/// Counter: batches eagerly settled non-blockingly before `input_deferred_on_shard`.
+/// Format: a counter name.
+pub(crate) const PUSH_PHASE_EAGER_SETTLES: &str = "git_push.phase.eager_settles";
 
 /// One quantum-sized group of unpacked Git pack objects moved to a worker shard for parallel
 /// SHA-1DC/SHA-256 naming, BLAKE3 content hashing, strict `fsck`, commit/tag parsing, and
@@ -494,72 +464,43 @@ struct VerifyGroup {
   objects: Vec<slates_git::unpack::Unverified>,
 }
 
-/// Stateless worker entry point passed to [`crate::xshard::ComputeScatter`], returning both the
-/// verified group and the exact measured worker compute duration in nanoseconds for [`PipelinePacer`].
-fn run_verify_group(group: VerifyGroup) -> (slates_git::receive::VerifiedGroup, u64) {
-  let began = slates_rt::futures::now_ns();
-  let verified =
-    slates_git::receive::verify_unpacked_group(group.format, group.room, group.objects);
-  (verified, slates_rt::futures::now_ns().saturating_sub(began))
+/// Stateless worker entry point passed to [`crate::xshard::ComputeScatter`].
+fn run_verify_group(group: VerifyGroup) -> slates_git::receive::VerifiedGroup {
+  slates_git::receive::verify_unpacked_group(group.format, group.room, group.objects)
 }
 
-/// Pack-order indexed [`VerifyGroup`] slice used to partition a batch across owner and remote
-/// shards while preserving exact pack order on reassembly.
+/// Pack-order indexed [`VerifyGroup`] slice used to reassemble batches in exact pack order.
 type IndexedVerifyGroups = Vec<(usize, VerifyGroup)>;
 
-/// Partitions indexed `groups` into `(origin_groups, remote_groups)` according to
-/// `origin_share_ppm`, keeping at least one group per remote shard so remote workers never starve
-/// while saturating the owner shard with its equilibrium share (R3, R8).
-fn split_verify_groups(
-  groups: Vec<VerifyGroup>,
-  origin_share_ppm: u64,
-  scatter_remote: bool,
-  remote_shards: usize,
-) -> (IndexedVerifyGroups, IndexedVerifyGroups) {
-  if !scatter_remote || remote_shards == 0 {
-    return (groups.into_iter().enumerate().collect(), Vec::new());
-  }
-  if origin_share_ppm == 0 || groups.len() <= remote_shards {
-    return (Vec::new(), groups.into_iter().enumerate().collect());
-  }
-  let total_bytes = groups
+/// Counts remote worker shards (`!= origin`) in `meta`.
+fn remote_shard_count(meta: &DispatchMeta) -> usize {
+  meta
+    .shards
     .iter()
-    .fold(0u64, |acc, group| acc.saturating_add(group.bytes));
-  let origin_target = u64::try_from(
-    u128::from(total_bytes)
-      .saturating_mul(u128::from(origin_share_ppm))
-      .checked_div(u128::from(SHARE_PPM_SCALE))
-      .unwrap_or(0),
-  )
-  .unwrap_or(u64::MAX);
-  let mut origin = Vec::new();
-  let mut remote = Vec::with_capacity(groups.len());
-  let mut origin_bytes = 0u64;
-  let mut remaining_after = groups.len();
-  for (index, group) in groups.into_iter().enumerate() {
-    remaining_after = remaining_after.saturating_sub(1);
-    let can_take_origin = remote.len().saturating_add(remaining_after) >= remote_shards;
-    let midpoint = group.bytes.checked_div(PACE_SMOOTH_DIVISOR).unwrap_or(0);
-    let wants_origin = origin_bytes.saturating_add(midpoint) <= origin_target;
-    if can_take_origin && wants_origin {
-      origin_bytes = origin_bytes.saturating_add(group.bytes);
-      origin.push((index, group));
-    } else {
-      remote.push((index, group));
-    }
-  }
-  (origin, remote)
+    .filter(|&&shard| shard != meta.origin)
+    .count()
 }
 
-/// Runs `origin` verification groups cooperatively on the owner shard, yielding at the shard's
-/// step ceiling or whenever another task waits past the derived pacing quantum.
-async fn run_origin_groups_paced(
-  origin: Vec<(usize, VerifyGroup)>,
+/// Polls `fut` once without parking; returns `Some(output)` if already ready or `None` if pending.
+async fn poll_once<F: core::future::Future + ?Sized>(
+  mut fut: core::pin::Pin<&mut F>,
+) -> Option<F::Output> {
+  core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+    core::task::Poll::Ready(out) => core::task::Poll::Ready(Some(out)),
+    core::task::Poll::Pending => core::task::Poll::Ready(None),
+  })
+  .await
+}
+
+/// Runs `local` verification groups cooperatively on the owner shard (1-shard R8 degeneration or
+/// sub-window final batch), yielding at the shard's step ceiling or whenever another task waits.
+async fn run_local_groups_paced(
+  local: IndexedVerifyGroups,
   quantum_ns: u64,
-) -> (Vec<(usize, slates_git::receive::VerifiedGroup)>, u64) {
-  let mut out = Vec::with_capacity(origin.len());
-  if origin.is_empty() {
-    return (out, 0);
+) -> Vec<(usize, slates_git::receive::VerifiedGroup)> {
+  let mut out = Vec::with_capacity(local.len());
+  if local.is_empty() {
+    return out;
   }
   let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
   let ask_ns = slates_rt::futures::wake_cost_ns()
@@ -567,26 +508,22 @@ async fn run_origin_groups_paced(
     .max(quantum_ns);
   let mut turn_began = slates_rt::futures::now_ns();
   let mut next_ask = turn_began.saturating_add(ask_ns);
-  let mut active_ns = 0u64;
-  for (index, group) in origin {
-    let (verified, group_ns) = run_verify_group(group);
-    let now = slates_rt::futures::now_ns();
-    active_ns = active_ns.saturating_add(group_ns);
-    out.push((index, verified));
+  for (index, group) in local {
+    out.push((index, run_verify_group(group)));
     if ceiling_ns == 0 {
       continue;
     }
-    let must_yield = should_yield_origin(now, turn_began, ceiling_ns, &mut next_ask, ask_ns);
-    if must_yield {
+    let now = slates_rt::futures::now_ns();
+    if should_yield_origin(now, turn_began, ceiling_ns, &mut next_ask, ask_ns) {
       slates_rt::futures::yield_now().await;
       turn_began = slates_rt::futures::now_ns();
       next_ask = turn_began.saturating_add(ask_ns);
     }
   }
-  (out, active_ns)
+  out
 }
 
-/// Evaluates cooperative yield condition for [`run_origin_groups_paced`].
+/// Evaluates cooperative yield condition for [`run_local_groups_paced`].
 fn should_yield_origin(
   now: u64,
   turn_began: u64,
@@ -644,63 +581,68 @@ fn group_unverified(
   groups
 }
 
-/// In-flight multi-shard verification scatter for a pipelined Git push.
-type GitVerifyScatter = crate::xshard::ComputeScatter<
-  VerifyGroup,
-  (slates_git::receive::VerifiedGroup, u64),
-  fn(VerifyGroup) -> (slates_git::receive::VerifiedGroup, u64),
+/// Pinned completion future for an in-flight remote verification scatter, allowing non-blocking
+/// readiness polling (`try_poll_remote`) without consuming the owning [`InFlight`] slot.
+type RemoteScatterFuture = core::pin::Pin<
+  Box<dyn core::future::Future<Output = Option<Vec<slates_git::receive::VerifiedGroup>>> + Send>,
 >;
 
-/// Active verification batch split across remote shards (`remote`) and the owner shard's adaptive
-/// share (`origin`), reassembled in exact pack order on completion.
+/// Active verification batch across remote worker shards (or locally on 1 shard, R8), reassembled
+/// in exact pack order on completion.
 struct InFlight {
-  /// Total [`VerifyGroup`] count across `origin` and `remote`.
+  /// Total [`VerifyGroup`] count across `pre_verified`, `local`, and `remote`.
   total_groups: usize,
-  /// Remote scatter handle and each remote group's original pack-order index.
-  remote: Option<(Vec<usize>, GitVerifyScatter)>,
-  /// Owner-shard verification groups executed cooperatively when this batch drains.
-  origin: Vec<(usize, VerifyGroup)>,
-  /// Uncompressed bytes held by this batch across `origin` and `remote`.
+  /// Remote scatter completion future and each remote group's original pack-order index.
+  remote: Option<(Vec<usize>, RemoteScatterFuture)>,
+  /// Tail groups already verified on the owner shard while blocked waiting on an earlier batch.
+  pre_verified: Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  /// Groups kept locally when no remote shards are used (1-shard R8 or sub-window tail).
+  local: IndexedVerifyGroups,
+  /// Whether this batch ran on a single-shard daemon (no remote shards available, R8).
+  single_shard: bool,
+  /// Uncompressed bytes held by this batch across all groups.
   bytes: u64,
   /// Single-window byte budget snapshotted when this batch launched.
   window: u64,
-  /// Shard count active when this batch launched.
-  shards: u64,
   /// Step quantum active when this batch launched.
   quantum_ns: u64,
 }
 
-/// Completed [`InFlight`] batch together with direct worker CPU telemetry for [`PipelinePacer`].
+/// Completed [`InFlight`] batch together with non-vacuity count of owner-verified groups.
 struct FinishedBatch {
   verified: Vec<slates_git::receive::VerifiedGroup>,
-  origin_verify_ns: u64,
-  remote_verify_core_ns: u64,
   origin_groups: u64,
-  had_remote: bool,
-  shards: u64,
 }
 
 impl InFlight {
-  /// Executes `self.origin` cooperatively on the owner shard, awaits `self.remote`, and
-  /// reassembles every [`VerifiedGroup`] in exact original pack order.
-  async fn finish(self) -> Option<FinishedBatch> {
+  /// Polls `self.remote` once without parking when `self.local` is empty; returns
+  /// `Some(remote_done)` if already finished on remote shards, or `None` if still running or
+  /// carrying local work.
+  async fn try_poll_remote(&mut self) -> Option<Option<Vec<slates_git::receive::VerifiedGroup>>> {
+    if !self.local.is_empty() {
+      return None;
+    }
+    let (_, fut) = self.remote.as_mut()?;
+    poll_once(fut.as_mut()).await
+  }
+
+  /// Reassembles `self` once `remote_done` has already been polled to completion.
+  fn reassemble_remote(
+    self,
+    remote_done: Option<Vec<slates_git::receive::VerifiedGroup>>,
+  ) -> Option<FinishedBatch> {
+    let remote_done = remote_done?;
     let total = self.total_groups;
-    let origin_groups = u64::try_from(self.origin.len()).unwrap_or(u64::MAX);
-    let had_remote = self.remote.is_some();
+    let origin_groups = u64::try_from(self.pre_verified.len()).unwrap_or(u64::MAX);
     let mut slots: Vec<Option<slates_git::receive::VerifiedGroup>> = Vec::with_capacity(total);
     slots.resize_with(total, || None);
-    let (origin_done, origin_verify_ns) =
-      run_origin_groups_paced(self.origin, self.quantum_ns).await;
-    for (index, group) in origin_done {
+    for (index, group) in self.pre_verified {
       if let Some(slot) = slots.get_mut(index) {
         *slot = Some(group);
       }
     }
-    let mut remote_verify_core_ns = 0u64;
-    if let Some((indices, scatter)) = self.remote {
-      let remote_done = scatter.finish().await?;
-      for (index, (group, group_ns)) in indices.into_iter().zip(remote_done) {
-        remote_verify_core_ns = remote_verify_core_ns.saturating_add(group_ns);
+    if let Some((indices, _)) = self.remote {
+      for (index, group) in indices.into_iter().zip(remote_done) {
         if let Some(slot) = slots.get_mut(index) {
           *slot = Some(group);
         }
@@ -710,13 +652,108 @@ impl InFlight {
       slots.into_iter().collect::<Option<_>>()?;
     Some(FinishedBatch {
       verified,
-      origin_verify_ns,
-      remote_verify_core_ns,
       origin_groups,
-      had_remote,
-      shards: self.shards,
     })
   }
+}
+
+/// Places indexed verified groups into their pack-order `slots`.
+fn place_verified_groups(
+  slots: &mut [Option<slates_git::receive::VerifiedGroup>],
+  groups: impl IntoIterator<Item = (usize, slates_git::receive::VerifiedGroup)>,
+) {
+  for (index, group) in groups {
+    if let Some(slot) = slots.get_mut(index) {
+      *slot = Some(group);
+    }
+  }
+}
+
+impl InFlight {
+  /// Runs any local groups (1-shard R8 or sub-window tail), awaits `self.remote`, and reassembles
+  /// every [`VerifiedGroup`] in exact original pack order.
+  async fn finish(self) -> Option<FinishedBatch> {
+    let total = self.total_groups;
+    let counted_local = usize::from(self.single_shard).saturating_mul(self.local.len());
+    let origin_groups =
+      u64::try_from(self.pre_verified.len().saturating_add(counted_local)).unwrap_or(u64::MAX);
+    let mut slots: Vec<Option<slates_git::receive::VerifiedGroup>> = Vec::with_capacity(total);
+    slots.resize_with(total, || None);
+    place_verified_groups(&mut slots, self.pre_verified);
+    place_verified_groups(
+      &mut slots,
+      run_local_groups_paced(self.local, self.quantum_ns).await,
+    );
+    if let Some((indices, fut)) = self.remote {
+      let remote_done = fut.await?;
+      place_verified_groups(&mut slots, indices.into_iter().zip(remote_done));
+    }
+    let verified: Vec<slates_git::receive::VerifiedGroup> =
+      slots.into_iter().collect::<Option<_>>()?;
+    Some(FinishedBatch {
+      verified,
+      origin_groups,
+    })
+  }
+}
+
+/// Runs one work-stealing loop over `pending_groups` while `finish_fut` remains pending on remote
+/// shards, returning `Some(done)` immediately if `finish_fut` completes mid-steal.
+async fn steal_tail_while_pending<F>(
+  mut finish_fut: core::pin::Pin<&mut F>,
+  pending_groups: &mut IndexedVerifyGroups,
+  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  remote_shards: usize,
+) -> Option<Option<FinishedBatch>>
+where
+  F: core::future::Future<Output = Option<FinishedBatch>>,
+{
+  while pending_groups.len() > remote_shards {
+    if slates_rt::futures::others_waiting() {
+      break;
+    }
+    let Some((index, group)) = pending_groups.pop() else {
+      break;
+    };
+    pre_verified.push((index, run_verify_group(group)));
+    if let Some(done) = poll_once(finish_fut.as_mut()).await {
+      return Some(done);
+    }
+  }
+  None
+}
+
+/// Awaits `active` to completion while work-stealing tail [`VerifyGroup`]s from `pending_groups`
+/// ONLY when BOTH hold:
+/// (a) no readable body bytes or sibling shard work are waiting (`allow_steal && !others_waiting`),
+/// and
+/// (b) `active` is still pending on remote shards so the owner shard would otherwise park waiting
+/// for a credit to free up.
+/// Leaves at least `remote_shards` groups in `pending_groups` so remote workers never starve.
+async fn await_batch_stealing_tail(
+  active: InFlight,
+  pending_groups: &mut IndexedVerifyGroups,
+  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  remote_shards: usize,
+  allow_steal: bool,
+) -> Option<FinishedBatch> {
+  let mut finish_fut = core::pin::pin!(active.finish());
+  if let Some(done) = poll_once(finish_fut.as_mut()).await {
+    return done;
+  }
+  if allow_steal
+    && remote_shards > 0
+    && let Some(done) = steal_tail_while_pending(
+      finish_fut.as_mut(),
+      pending_groups,
+      pre_verified,
+      remote_shards,
+    )
+    .await
+  {
+    return done;
+  }
+  finish_fut.await
 }
 
 /// Routing and pacing context snapshot read on the owner shard before launching a scatter batch.
@@ -792,11 +829,9 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// Unpacked-but-unnamed objects buffered on the owner shard until the batch reaches the derived
   /// scatter target or the pack ends.
   pending_batch: slates_git::unpack::DeferredBatch,
-  /// Active verification batches in flight across remote shards and the owner shard's adaptive
-  /// share (FIFO pack order, bounded by derived credit limit and single-window budget).
+  /// Active verification batches in flight across remote shards (FIFO pack order, bounded by
+  /// derived credit limit and single-window budget).
   in_flight: VecDeque<InFlight>,
-  /// Live telemetry pacer balancing verification work between the owner shard and remote shards.
-  pacer: PipelinePacer,
   /// Maximum simultaneous `in_flight.bytes + pending_batch.bytes()` observed across pipelined
   /// intake and delta resolution (test non-vacuity and memory-bound assertion).
   #[cfg(test)]
@@ -1081,6 +1116,7 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
       .await,
     ),
     Carry::HomePair { names, pack, owner } => {
+      let began = slates_rt::futures::now_ns();
       let _ = crate::state::with_state(|state| state.count(OVERLAPPED_HOME_PAIRS, 1));
       let budget = crate::fleet::homing_budget();
       let (names, pack) = join_two(
@@ -1088,9 +1124,17 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
         crate::vcs_store::homes::home_in_region(origin, shards, (pack, owner), budget),
       )
       .await;
+      let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+      let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_HOMING_NS, elapsed));
       Carried::HomedPair { names, pack }
     }
-    Carry::Land(landing) => Carried::Landed(landed_in_pieces(*landing).await),
+    Carry::Land(landing) => {
+      let began = slates_rt::futures::now_ns();
+      let outcome = landed_in_pieces(*landing).await;
+      let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+      let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_LAND_NS, elapsed));
+      Carried::Landed(outcome)
+    }
   }
 }
 
@@ -1265,7 +1309,6 @@ impl<P> ReceivePack<P> {
       refusal_names: None,
       pending_batch: slates_git::unpack::DeferredBatch::default(),
       in_flight: VecDeque::new(),
-      pacer: PipelinePacer::default(),
       #[cfg(test)]
       peak_pipeline_bytes: 0,
       deferred_error: None,
@@ -1304,7 +1347,8 @@ impl<P> ReceivePack<P> {
   /// Drops every in-flight batch and releases all buffered admission holds on fatal error.
   fn clear_pipeline(&mut self) {
     while let Some(active) = self.in_flight.pop_front() {
-      release_unverified_groups(active.origin, &mut self.admission);
+      release_pre_verified_groups(active.pre_verified, &mut self.admission);
+      release_unverified_groups(active.local, &mut self.admission);
     }
     self.pending_batch.release_all(&mut self.admission);
   }
@@ -1355,7 +1399,22 @@ impl<P> ReceivePack<P> {
     self.queue_bytes.capacity()
   }
 
-  /// Launches `self.pending_batch` (if non-empty) across all shards evenly and drains the queue.
+  /// Takes `self.pending_batch` grouped into pack-order indexed [`VerifyGroup`]s alongside its
+  /// uncompressed byte total.
+  fn take_pending_groups(&mut self, meta: &DispatchMeta) -> (IndexedVerifyGroups, u64) {
+    #[cfg(test)]
+    self.record_pipeline_peak();
+    let batch_bytes = self.pending_batch.bytes();
+    let raw = self.pending_batch.take();
+    let indexed = group_unverified(raw, meta)
+      .into_iter()
+      .enumerate()
+      .collect();
+    (indexed, batch_bytes)
+  }
+
+  /// Launches `self.pending_batch` (if non-empty) onto remote shards (or locally on 1 shard, R8)
+  /// and drains the queue.
   async fn flush_pending_blocking<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1363,54 +1422,108 @@ impl<P> ReceivePack<P> {
   ) -> Option<()> {
     if !self.pending_batch.is_empty() {
       let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      let shards = u64::try_from(meta.shards.len().max(1)).unwrap_or(1);
-      let even_share = SHARE_PPM_SCALE
-        .checked_div(shards)
-        .unwrap_or(SHARE_PPM_SCALE);
-      self.launch_pending(meta, scatter_remote, even_share);
+      let (groups, batch_bytes) = self.take_pending_groups(meta);
+      self.launch_groups(meta, scatter_remote, (groups, Vec::new(), batch_bytes));
       self.flush_all_in_flight(lender).await?;
     }
     Some(())
   }
 
-  /// Dispatches a full `pending_batch` using multi-credit pipelining: when budget permits, launches
-  /// `pending_batch` BEFORE draining the oldest in-flight batch so remote workers stay continuously
-  /// fed while the owner shard executes its adaptive local share and settles the oldest batch.
+  /// Drains the oldest in-flight batch while work-stealing tail groups from `pending_groups` ONLY
+  /// when `front` is still pending on remote shards and `allow_steal` holds; releases held groups
+  /// cleanly on remote shard shutdown.
+  async fn flush_front_stealing<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    pending_groups: &mut IndexedVerifyGroups,
+    pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
+    remote_shards: usize,
+    allow_steal: bool,
+  ) -> Option<()> {
+    #[cfg(test)]
+    if !self.in_flight.is_empty() {
+      self.record_pipeline_peak();
+    }
+    let Some(active) = self.in_flight.pop_front() else {
+      return Some(());
+    };
+    let finished = await_batch_stealing_tail(
+      active,
+      pending_groups,
+      pre_verified,
+      remote_shards,
+      allow_steal,
+    )
+    .await;
+    let Some(finished) = finished else {
+      release_unverified_groups(core::mem::take(pending_groups), &mut self.admission);
+      release_pre_verified_groups(core::mem::take(pre_verified), &mut self.admission);
+      return None;
+    };
+    lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
+    Some(())
+  }
+
+  /// Eagerly settles every already-completed front batch from `self.in_flight` without blocking so
+  /// resolved objects become immediately visible in `Session`/`Quarantine` to subsequent
+  /// `OFS_DELTA` entries (minimizing deferred waiting deltas) while freeing pipeline memory early.
+  async fn drain_ready_in_flight<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<()> {
+    while let Some(front) = self.in_flight.front_mut() {
+      let Some(remote_done) = front.try_poll_remote().await else {
+        break;
+      };
+      let Some(active) = self.in_flight.pop_front() else {
+        break;
+      };
+      let finished = active.reassemble_remote(remote_done)?;
+      lender.lend(|state| {
+        state.count(PUSH_PHASE_EAGER_SETTLES, 1);
+        self.settle_finished_on_shard(state, finished);
+      })?;
+    }
+    Some(())
+  }
+
+  /// Dispatches a full `pending_batch` using multi-credit remote pipelining with pure
+  /// work-stealing "help only when blocked" (R3, R8): launches 100% of groups to remote shards
+  /// whenever credits and window budget allow, and steals tail groups on the owner shard ONLY
+  /// when BOTH hold: `allow_steal` (no body bytes readable) AND all credits are taken while the
+  /// oldest in-flight batch is still pending on remote shards.
   async fn dispatch_more_batch<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     meta: &DispatchMeta,
+    batch_counter: &'static str,
+    allow_steal: bool,
   ) -> Option<()> {
-    let shard_count = meta.shards.len();
-    if shard_count <= 1 {
+    let remote_shards = remote_shard_count(meta);
+    if remote_shards == 0 {
       self.flush_all_in_flight(lender).await?;
       self.flush_pending_blocking(lender, meta).await?;
       return Some(());
     }
-    let credits = pipeline_in_flight_credits(shard_count);
-    let shards = u64::try_from(shard_count).unwrap_or(1);
-    let origin_share = self.pacer.share_for(shards);
-    let fits_budget = self
-      .in_flight_bytes()
-      .saturating_add(self.pending_batch.bytes())
-      <= meta.window_budget;
-    if fits_budget {
-      self.launch_pending(meta, true, origin_share);
-      while self.in_flight.len() > credits {
-        self.flush_front_in_flight(lender).await?;
-      }
-      return Some(());
-    }
+    let credits = pipeline_in_flight_credits(meta.shards.len());
+    let (mut groups, batch_bytes) = self.take_pending_groups(meta);
+    let mut pre_verified = Vec::new();
     while !self.in_flight.is_empty()
       && (self.in_flight.len() >= credits
-        || self
-          .in_flight_bytes()
-          .saturating_add(self.pending_batch.bytes())
-          > meta.window_budget)
+        || self.in_flight_bytes().saturating_add(batch_bytes) > meta.window_budget)
     {
-      self.flush_front_in_flight(lender).await?;
+      self
+        .flush_front_stealing(
+          lender,
+          &mut groups,
+          &mut pre_verified,
+          remote_shards,
+          allow_steal,
+        )
+        .await?;
     }
-    self.launch_pending(meta, true, origin_share);
+    self.launch_groups(meta, true, (groups, pre_verified, batch_bytes));
+    let _ = crate::state::with_state(|state| state.count(batch_counter, 1));
     Some(())
   }
 
@@ -1421,28 +1534,28 @@ impl<P> ReceivePack<P> {
     read: Result<(), slates_git::unpack::Refusal>,
     meta: &DispatchMeta,
   ) -> Option<Result<bool, PushFailed>> {
-    if !self.pending_batch.is_empty() && meta.shards.len() > 1 {
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      let fits = self
-        .in_flight_bytes()
-        .saturating_add(self.pending_batch.bytes())
-        <= meta.window_budget;
-      if scatter_remote && fits {
-        let shards = u64::try_from(meta.shards.len()).unwrap_or(1);
-        let even_share = SHARE_PPM_SCALE
-          .checked_div(shards)
-          .unwrap_or(SHARE_PPM_SCALE);
-        self.launch_pending(meta, true, even_share);
-      }
+    let began = slates_rt::futures::now_ns();
+    let remote_shards = remote_shard_count(meta);
+    let (mut groups, batch_bytes) = self.take_pending_groups(meta);
+    let mut pre_verified = Vec::new();
+    while !self.in_flight.is_empty() {
+      self
+        .flush_front_stealing(lender, &mut groups, &mut pre_verified, remote_shards, true)
+        .await?;
     }
-    self.flush_all_in_flight(lender).await?;
-    self.flush_pending_blocking(lender, meta).await?;
+    if !groups.is_empty() || !pre_verified.is_empty() {
+      let scatter_remote = batch_bytes >= meta.window_bytes && remote_shards > 0;
+      self.launch_groups(meta, scatter_remote, (groups, pre_verified, batch_bytes));
+      self.flush_all_in_flight(lender).await?;
+    }
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+    let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_END_FLUSH_NS, elapsed));
     let read = self.deferred_error.take().map_or(read, Err);
     lender.lend(|state| self.finish_deferred_on_shard(state, read))
   }
 
   /// Hands the push the client's next `bytes`, pipelining multi-shard SHA-1DC + BLAKE3 + fsck +
-  /// commit/tag verification across all daemon shards while the owner shard inflates incoming pack
+  /// commit/tag verification across all remote shards while the owner shard inflates incoming pack
   /// bytes (R2, R3, R8). Returns `None` if `lender` could not lend the shard or a remote shard
   /// shut down mid-batch.
   pub(crate) async fn input_pipelined<L: crate::vcs_http::git::ShardLender>(
@@ -1450,6 +1563,7 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
     bytes: &[u8],
   ) -> Option<Result<bool, PushFailed>> {
+    self.drain_ready_in_flight(lender).await?;
     self.flush_oversized_in_flight(lender).await?;
     let step = match lender.lend(|state| self.input_deferred_on_shard(state, bytes))? {
       Ok(step) => step,
@@ -1462,7 +1576,12 @@ impl<P> ReceivePack<P> {
       DeferredStep::Ready => Some(Ok(true)),
       DeferredStep::More(None) => Some(Ok(false)),
       DeferredStep::More(Some(meta)) => {
-        self.dispatch_more_batch(lender, &meta).await?;
+        let began = slates_rt::futures::now_ns();
+        self
+          .dispatch_more_batch(lender, &meta, PUSH_PHASE_INPUT_BATCHES, false)
+          .await?;
+        let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+        let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_INPUT_FLUSH_NS, elapsed));
         Some(Ok(false))
       }
       DeferredStep::PackEnded { read, meta } => {
@@ -1476,19 +1595,21 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
+    let began = slates_rt::futures::now_ns();
     self.flush_all_in_flight(lender).await?;
     if !self.pending_batch.is_empty() {
       let meta = lender.lend(|state| self.dispatch_meta(state))?;
       self.flush_pending_blocking(lender, &meta).await?;
     }
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+    let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_END_FLUSH_NS, elapsed));
     if let Some(err) = self.deferred_error.take() {
       return lender.lend(|state| self.finish_deferred_on_shard(state, Err(err)));
     }
     lender.lend(|state| self.end(state))
   }
 
-  /// Awaits and settles the oldest in-flight verification batch in exact pack order, running the
-  /// owner shard's adaptive share cooperatively before awaiting remote shards.
+  /// Awaits and settles the oldest in-flight verification batch in exact pack order.
   async fn flush_front_in_flight<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1516,31 +1637,30 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
-  /// Launches `self.pending_batch` partitioned across remote shards and the owner shard's adaptive
-  /// share (`origin_share_ppm`), pushing the handle onto the FIFO `self.in_flight` queue.
-  fn launch_pending(&mut self, meta: &DispatchMeta, scatter_remote: bool, origin_share_ppm: u64) {
-    #[cfg(test)]
-    self.record_pipeline_peak();
-    let batch_bytes = self.pending_batch.bytes();
-    let raw = self.pending_batch.take();
-    if raw.is_empty() {
+  /// Launches `groups` onto remote shards (when `scatter_remote && remote_shards > 0`) or locally
+  /// (1-shard R8 / sub-window tail), attaching any `pre_verified` groups already completed while
+  /// blocked and pushing the handle onto the FIFO `self.in_flight` queue.
+  fn launch_groups(
+    &mut self,
+    meta: &DispatchMeta,
+    scatter_remote: bool,
+    (groups, pre_verified, batch_bytes): (
+      IndexedVerifyGroups,
+      Vec<(usize, slates_git::receive::VerifiedGroup)>,
+      u64,
+    ),
+  ) {
+    let total_groups = groups.len().saturating_add(pre_verified.len());
+    if total_groups == 0 {
       return;
     }
-    let groups = group_unverified(raw, meta);
-    let total_groups = groups.len();
-    let remote_shards = meta
-      .shards
-      .iter()
-      .filter(|&&shard| shard != meta.origin)
-      .count();
-    let (origin, remote_indexed) =
-      split_verify_groups(groups, origin_share_ppm, scatter_remote, remote_shards);
-    let remote = if remote_indexed.is_empty() {
-      None
+    let remote_shards = remote_shard_count(meta);
+    let (local, remote) = if !scatter_remote || remote_shards == 0 || groups.is_empty() {
+      (groups, None)
     } else {
-      let (indices, payloads): (Vec<usize>, Vec<VerifyGroup>) = remote_indexed.into_iter().unzip();
+      let (indices, payloads): (Vec<usize>, Vec<VerifyGroup>) = groups.into_iter().unzip();
       let weight = |group: &VerifyGroup| group.bytes.max(1);
-      let work: fn(VerifyGroup) -> (slates_git::receive::VerifiedGroup, u64) = run_verify_group;
+      let work: fn(VerifyGroup) -> slates_git::receive::VerifiedGroup = run_verify_group;
       let scatter = crate::xshard::ComputeScatter::launch_remote(
         meta.origin,
         &meta.shards,
@@ -1554,15 +1674,17 @@ impl<P> ReceivePack<P> {
           state.count(PUSH_PIPELINE_CONCURRENT_BATCHES, 1);
         });
       }
-      Some((indices, scatter))
+      let fut: RemoteScatterFuture = Box::pin(scatter.finish());
+      (Vec::new(), Some((indices, fut)))
     };
     self.in_flight.push_back(InFlight {
       total_groups,
       remote,
-      origin,
+      pre_verified,
+      local,
+      single_shard: remote_shards == 0,
       bytes: batch_bytes,
       window: meta.window_budget,
-      shards: u64::try_from(meta.shards.len().max(1)).unwrap_or(1),
       quantum_ns: meta.quantum_ns,
     });
   }
@@ -1659,6 +1781,19 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
+    let step_began = slates_rt::futures::now_ns();
+    let result = self.resolve_step_pipelined_inner(lender).await;
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(step_began);
+    let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_RESOLVE_NS, elapsed));
+    result
+  }
+
+  /// Inner body of [`Self::resolve_step_pipelined`].
+  async fn resolve_step_pipelined_inner<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<Result<bool, PushFailed>> {
+    self.drain_ready_in_flight(lender).await?;
     self.flush_oversized_in_flight(lender).await?;
     if let Some(err) = self.deferred_error.take() {
       self.clear_pipeline();
@@ -1695,11 +1830,17 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
     had_in_flight: bool,
   ) -> Option<bool> {
-    if outcome == slates_git::unpack::DeferredResolve::Batch && meta.shards.len() > 1 {
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      if !self.pending_batch.is_empty() && scatter_remote {
+    if outcome == slates_git::unpack::DeferredResolve::Batch {
+      let target = self.deferred_batch_target(meta);
+      if self.pending_batch.bytes() < target {
+        self.drain_ready_in_flight(lender).await?;
+        return Some(false);
+      }
+      if meta.shards.len() > 1 && self.pending_batch.bytes() >= meta.window_bytes {
         let before = self.in_flight.len();
-        self.dispatch_more_batch(lender, meta).await?;
+        self
+          .dispatch_more_batch(lender, meta, PUSH_PHASE_RESOLVE_BATCHES, true)
+          .await?;
         return Some(self.in_flight.len() <= before);
       }
     }
@@ -1734,9 +1875,8 @@ impl<P> ReceivePack<P> {
       }
       DeferredResolve::Away => self.finish_resolve_away(lender, meta).await,
       DeferredResolve::NeedSettle | DeferredResolve::Batch => {
-        let allow_async = outcome == DeferredResolve::Batch || !self.in_flight.is_empty();
         self
-          .finish_resolve_continue(lender, meta, allow_async, waited)
+          .finish_resolve_continue(lender, outcome, meta, waited)
           .await
       }
     }
@@ -1756,15 +1896,27 @@ impl<P> ReceivePack<P> {
     Some(Ok(false))
   }
 
-  /// Advances a continuing resolution step (`Batch` or `NeedSettle`), yielding cooperatively only
+  /// Advances a continuing resolution step (`Batch` or `NeedSettle`), avoiding premature scatter
+  /// waves on sub-target batches or after a fresh in-flight settle, and yielding cooperatively only
   /// when this step did not already await a remote batch.
   async fn finish_resolve_continue<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
+    outcome: slates_git::unpack::DeferredResolve,
     meta: &DispatchMeta,
-    allow_async: bool,
     waited: bool,
   ) -> Option<Result<bool, PushFailed>> {
+    use slates_git::unpack::DeferredResolve;
+    let sub_target_batch = outcome == DeferredResolve::Batch
+      && self.pending_batch.bytes() < self.deferred_batch_target(meta);
+    let settled_for_retry = outcome == DeferredResolve::NeedSettle && waited;
+    if sub_target_batch || settled_for_retry {
+      if !waited {
+        slates_rt::futures::yield_now().await;
+      }
+      return Some(Ok(false));
+    }
+    let allow_async = outcome == DeferredResolve::Batch || !self.in_flight.is_empty();
     if self
       .launch_or_flush_pending(lender, meta, allow_async)
       .await?
@@ -1777,7 +1929,7 @@ impl<P> ReceivePack<P> {
     Some(Ok(false))
   }
 
-  /// Launches `pending_batch` asynchronously onto all shards when `allow_async` and multi-shard
+  /// Launches `pending_batch` asynchronously onto remote shards when `allow_async` and multi-shard
   /// remote scattering apply, otherwise flushes synchronously.
   async fn launch_or_flush_pending<L: crate::vcs_http::git::ShardLender>(
     &mut self,
@@ -1789,10 +1941,10 @@ impl<P> ReceivePack<P> {
       return Some(false);
     }
     let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-    if allow_async && scatter_remote && meta.shards.len() > 1 {
-      let shards = u64::try_from(meta.shards.len()).unwrap_or(1);
-      let share = self.pacer.share_for(shards);
-      self.launch_pending(meta, true, share);
+    if allow_async && scatter_remote && remote_shard_count(meta) > 0 {
+      let (groups, batch_bytes) = self.take_pending_groups(meta);
+      self.launch_groups(meta, true, (groups, Vec::new(), batch_bytes));
+      let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_RESOLVE_BATCHES, 1));
       return Some(false);
     }
     self.flush_pending_sync(lender, meta).await
@@ -1806,13 +1958,8 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
   ) -> Option<bool> {
     if !self.pending_batch.is_empty() {
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-      let shards = u64::try_from(meta.shards.len().max(1)).unwrap_or(1);
-      let even_share = SHARE_PPM_SCALE
-        .checked_div(shards)
-        .unwrap_or(SHARE_PPM_SCALE);
-      self.launch_pending(meta, scatter_remote, even_share);
-      self.flush_all_in_flight(lender).await?;
+      self.flush_pending_blocking(lender, meta).await?;
+      let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_RESOLVE_BATCHES, 1));
     }
     if let Some(err) = self.deferred_error.take() {
       lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
@@ -1833,11 +1980,15 @@ impl<P> ReceivePack<P> {
     let batch_target = self.deferred_batch_target(&meta);
     let quantum_ns = meta.quantum_ns;
     let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
+    let before_objects = self.pending_batch.len();
     let outcome = self.resolve_deferred_loop(state, batch_target, (began, quantum_ns, ceiling_ns));
+    let resolved_objects =
+      u64::try_from(self.pending_batch.len().saturating_sub(before_objects)).unwrap_or(u64::MAX);
+    state.count(PUSH_PHASE_RESOLVE_OBJECTS, resolved_objects);
     #[cfg(test)]
     self.record_pipeline_peak();
     let ended = slates_rt::futures::now_ns();
-    self.pacer.note_overhead(ended.saturating_sub(began));
+    state.count(PUSH_PHASE_RESOLVE_SHARD_NS, ended.saturating_sub(began));
     charge_step(state, self.repository, began, 0);
     let outcome = outcome.map_err(|failed| self.bounded(failed))?;
     Ok((outcome, meta))
@@ -1850,7 +2001,10 @@ impl<P> ReceivePack<P> {
     batch_target: u64,
     (began, quantum_ns, ceiling_ns): (u64, u64, u64),
   ) -> Result<slates_git::unpack::DeferredResolve, PushFailed> {
-    let mut next_ask = began.saturating_add(quantum_ns);
+    let ask_ns = crate::config::STEP_QUANTUM_CEILING_NS
+      .min(ceiling_ns)
+      .max(quantum_ns);
+    let mut next_ask = began.saturating_add(ask_ns);
     loop {
       let step = {
         let Self {
@@ -1879,7 +2033,7 @@ impl<P> ReceivePack<P> {
           let mut clock = ShardClock;
           let quantum = Quantum {
             clock: &mut clock,
-            ns: quantum_ns,
+            ns: ask_ns,
           };
           session
             .resolve_turn_deferred(&mut site, admission, pending_batch, (batch_target, quantum))
@@ -1900,7 +2054,7 @@ impl<P> ReceivePack<P> {
           return Ok(step);
         }
         let after = slates_rt::futures::now_ns();
-        next_ask = after.saturating_add(quantum_ns.max(after.saturating_sub(now)));
+        next_ask = after.saturating_add(ask_ns.max(after.saturating_sub(now)));
       }
     }
   }
@@ -1981,7 +2135,7 @@ impl<P> ReceivePack<P> {
     let bytes_in = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     self.read_bytes = self.read_bytes.saturating_add(bytes_in);
     let ended = slates_rt::futures::now_ns();
-    self.pacer.note_overhead(ended.saturating_sub(began));
+    state.count(PUSH_PHASE_INPUT_NS, ended.saturating_sub(began));
     charge_step(state, self.repository, began, bytes_in);
     let outcome = deferred
       .map_err(PushFailed::Exchange)
@@ -2034,19 +2188,14 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// Settles one finished multi-shard verification batch on the owner shard, updates non-vacuity
-  /// counters, and feeds settlement plus direct worker CPU telemetry back to [`PipelinePacer`].
+  /// Settles one finished multi-shard verification batch on the owner shard and updates
+  /// non-vacuity and phase timing counters.
   fn settle_finished_on_shard(&mut self, state: &mut ShardState, finished: FinishedBatch) {
-    if finished.had_remote && finished.origin_groups > 0 {
+    if finished.origin_groups > 0 {
       state.count(PUSH_PIPELINE_ORIGIN_GROUPS, finished.origin_groups);
     }
     let settle_ns = self.settle_on_shard(state, finished.verified);
-    self.pacer.note_overhead(settle_ns);
-    self.pacer.record_batch(
-      finished.origin_verify_ns,
-      finished.remote_verify_core_ns,
-      finished.shards,
-    );
+    state.count(PUSH_PHASE_SETTLE_NS, settle_ns);
   }
 
   /// Settles one worker-verified batch into `Session`, `Reader`, and `Quarantine` in exact pack
@@ -2309,16 +2458,15 @@ impl<P> ReceivePack<P> {
     called.map_err(PushFailed::Exchange)
   }
 
-  /// One turn of the pack's checks (A-719), for the shard's step quantum and at least one object,
+  /// One turn of the pack's checks (A-719), for `ns` nanoseconds and at least one object,
   /// its reads lent the room the shard can admit now: whether the push is checked. A push of
   /// deletes, checked as its request ended, answers so at once. A refusal of the exchange ends the
   /// push.
-  fn check_turn(&mut self, state: &mut ShardState) -> Result<bool, PushFailed> {
+  fn check_turn(&mut self, state: &mut ShardState, ns: u64) -> Result<bool, PushFailed> {
     // The pack's waiting deltas resolve a turn at a time first (A-724's starvation fix: resolved whole in the last input
     // step, git/git v1.5.0's held its shard 1.4 s, starving the small repositories there), what each turn resolves
     // admitted to the quarantine as an input's is.
     if self.session.is_resolving() {
-      let ns = state.config.step_quantum_ns();
       self.intake(state, &[], |session, site, admission| {
         let mut clock = ShardClock;
         let quantum = Quantum {
@@ -2332,7 +2480,7 @@ impl<P> ReceivePack<P> {
     if !self.session.is_checking() {
       return Ok(self.session.checked().is_some());
     }
-    let ns = state.config.step_quantum_ns();
+    let check_began = slates_rt::futures::now_ns();
     let Self {
       repository,
       session,
@@ -2361,6 +2509,10 @@ impl<P> ReceivePack<P> {
         .check_turn_with((&indexed, &quarantined), admission, quantum)
         .map_err(PushFailed::Exchange)
     })?;
+    state.count(
+      PUSH_PHASE_CHECK_NS,
+      slates_rt::futures::now_ns().saturating_sub(check_began),
+    );
     if done {
       let counters = self.session.walk_counters();
       state.count(PUSH_CONNECT_META_JUDGED, counters.meta_judged);
@@ -2411,21 +2563,27 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// One turn of the push's seal (A-722 part 4), for the shard's step quantum and a unit at least: another turn due, or,
+  /// One turn of the push's seal (A-722 part 4), for `ns` nanoseconds and a unit at least: another turn due, or,
   /// sealed, its hooks before the verdicts due where a git hook is configured and its verdicts otherwise; every
   /// command refused when the store refused the seal.
   fn seal_turn(
     &mut self,
     state: &mut ShardState,
     answer: SealingAnswer,
+    ns: u64,
   ) -> Result<Sealed, PushFailed> {
+    let seal_began = slates_rt::futures::now_ns();
     let SealingAnswer {
       record,
       sealing,
       name,
     } = answer;
-    let ns = state.config.step_quantum_ns();
-    let sealed = match sealing.turn(state, ns) {
+    let turn = sealing.turn(state, ns);
+    state.count(
+      PUSH_PHASE_SEAL_NS,
+      slates_rt::futures::now_ns().saturating_sub(seal_began),
+    );
+    let sealed = match turn {
       Ok(SealTurn::More(sealing)) => {
         self.answer = AnswerState::Sealing(Box::new(SealingAnswer {
           record,
@@ -2502,6 +2660,21 @@ impl<P> ReceivePack<P> {
   /// the sealed push is given back, holding only what no append committed: what was received, and
   /// the hooks `post-receive` is due from.
   fn decision_turn(
+    &mut self,
+    state: &mut ShardState,
+    decision: DecidingPush,
+  ) -> Result<Option<(Received, Then)>, PushFailed> {
+    let decide_began = slates_rt::futures::now_ns();
+    let result = self.decision_turn_inner(state, decision);
+    state.count(
+      PUSH_PHASE_DECIDE_NS,
+      slates_rt::futures::now_ns().saturating_sub(decide_began),
+    );
+    result
+  }
+
+  /// Inner body of [`Self::decision_turn`].
+  fn decision_turn_inner(
     &mut self,
     state: &mut ShardState,
     mut decision: DecidingPush,
@@ -2722,18 +2895,20 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// Whether the edge must step out after `answer_step` to bring back a let-go window or run a
-  /// homing/landing carry task off the shard.
+  /// Whether the edge must step out after `answer_step` to bring back a let-go window, run a
+  /// homing/landing carry task off the shard, or yield immediately to a sibling shard task
+  /// (`green_ready` materialization behind P2's door).
   fn needs_edge_io(&self) -> bool {
-    let homing_asked = matches!(
+    let deciding_wait = matches!(
       &self.answer,
       AnswerState::Deciding(decision)
-        if matches!(
-          decision.homing,
-          Homing::PairAsked { .. } | Homing::LandAsked(..)
-        )
+        if decision.door.is_some()
+          || matches!(
+            decision.homing,
+            Homing::PairAsked { .. } | Homing::LandAsked(..)
+          )
     );
-    homing_asked || self.waits.peek().is_some()
+    deciding_wait || self.waits.peek().is_some()
   }
 
   /// What a decision asks the edge to carry off the shard's step ([`Homing`], [`Carry`]), once: the edge awaits
@@ -2894,17 +3069,29 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
     state: &mut ShardState,
     out: &mut impl Out,
   ) -> Result<Answering, PushFailed> {
+    let slice_ns = state.config.step_quantum_ns();
+    self.answer_step_for(state, out, slice_ns)
+  }
+
+  /// One step of the checked push's answer using cooperative slice budget `slice_ns`.
+  fn answer_step_for(
+    &mut self,
+    state: &mut ShardState,
+    out: &mut impl Out,
+    slice_ns: u64,
+  ) -> Result<Answering, PushFailed> {
     let began = slates_rt::futures::now_ns();
     let stepped = self
-      .answer_turn(state, out)
+      .answer_turn(state, out, slice_ns)
       .map_err(|failed| self.bounded(failed));
     charge_answer(state, (self.repository, self.read_bytes), began, &stepped);
     stepped
   }
 
-  /// Runs [`Self::answer_step`] cooperatively up to the shard's derived step ceiling while no
-  /// other task waits (`others_waiting`), stopping immediately whenever the edge must write output,
-  /// bring back a let-go window, run a homing/landing carry, send a keepalive, or run a hook.
+  /// Runs [`Self::answer_step_for`] cooperatively up to the shard's derived step ceiling while no
+  /// other task waits (`others_waiting`), slicing turns at `STEP_QUANTUM_CEILING_NS` (A-928: half
+  /// the 1 ms loaded latency bar) so `kevent` readiness polls never dominate sealing or decision
+  /// throughput, and stopping immediately whenever output, edge I/O, keepalive, or a hook is due.
   pub(crate) fn answer_step_paced(
     &mut self,
     state: &mut ShardState,
@@ -2915,11 +3102,14 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
     let before_out = out.len();
     let quantum = state.config.step_quantum_ns();
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
-    let mut next_ask = began.saturating_add(quantum);
-    loop {
-      let step = self.answer_step(state, out)?;
+    let ask_ns = crate::config::STEP_QUANTUM_CEILING_NS
+      .min(ceiling)
+      .max(quantum);
+    let mut next_ask = began.saturating_add(ask_ns);
+    let out_step = loop {
+      let step = self.answer_step_for(state, out, ask_ns)?;
       if !matches!(step, Answering::Turned) {
-        return Ok(step);
+        break step;
       }
       let now = slates_rt::futures::now_ns();
       if out.len() > before_out
@@ -2927,16 +3117,21 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
         || silent_until.is_some_and(|until| now >= until)
         || now.saturating_sub(began) >= ceiling
       {
-        return Ok(Answering::Turned);
+        break Answering::Turned;
       }
       if now >= next_ask {
         if slates_rt::futures::others_waiting() {
-          return Ok(Answering::Turned);
+          break Answering::Turned;
         }
         let after = slates_rt::futures::now_ns();
-        next_ask = after.saturating_add(quantum.max(after.saturating_sub(now)));
+        next_ask = after.saturating_add(ask_ns.max(after.saturating_sub(now)));
       }
-    }
+    };
+    state.count(
+      PUSH_PHASE_ANSWER_PACED_NS,
+      slates_rt::futures::now_ns().saturating_sub(began),
+    );
+    Ok(out_step)
   }
 
   /// One step of the answer, uncounted ([`Self::answer_step`] counts it).
@@ -2944,9 +3139,10 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
     &mut self,
     state: &mut ShardState,
     out: &mut impl Out,
+    slice_ns: u64,
   ) -> Result<Answering, PushFailed> {
     match core::mem::replace(&mut self.answer, AnswerState::Done) {
-      AnswerState::Unbegun if !self.check_turn(state)? => {
+      AnswerState::Unbegun if !self.check_turn(state, slice_ns)? => {
         self.answer = AnswerState::Unbegun;
         Ok(Answering::Turned)
       }
@@ -2954,10 +3150,10 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
         let can_present = self.presenter.can_present();
         match self.begin(state, can_present, out)? {
           Begun::Answering(answering) => Ok(*answering),
-          Begun::Sealing(sealing) => self.sealing_step(state, *sealing, out),
+          Begun::Sealing(sealing) => self.sealing_step(state, *sealing, out, slice_ns),
         }
       }
-      AnswerState::Sealing(sealing) => self.sealing_step(state, *sealing, out),
+      AnswerState::Sealing(sealing) => self.sealing_step(state, *sealing, out, slice_ns),
       AnswerState::Hooking(hooking) => self.hooking(state, *hooking, out),
       AnswerState::Deciding(decision) => self.decide_step(state, *decision, out),
       AnswerState::Observing(observing) => hooks::observe(self, state, *observing, out),
@@ -2973,8 +3169,9 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
     state: &mut ShardState,
     sealing: SealingAnswer,
     out: &mut impl Out,
+    slice_ns: u64,
   ) -> Result<Answering, PushFailed> {
-    match self.seal_turn(state, sealing)? {
+    match self.seal_turn(state, sealing, slice_ns)? {
       Sealed::Turned => Ok(Answering::Turned),
       Sealed::Declined(mut declining) => self.declined(&mut declining, out),
       Sealed::Hooking(hooking) => self.hooking(state, *hooking, out),
@@ -3033,17 +3230,29 @@ impl<P> ReceivePack<P> {
     state: &mut ShardState,
     out: &mut impl Out,
   ) -> Result<Answering, PushFailed> {
+    let slice_ns = state.config.step_quantum_ns();
+    self.answer_step_for(state, out, slice_ns)
+  }
+
+  /// One step of the checked push's answer using cooperative slice budget `slice_ns`.
+  fn answer_step_for(
+    &mut self,
+    state: &mut ShardState,
+    out: &mut impl Out,
+    slice_ns: u64,
+  ) -> Result<Answering, PushFailed> {
     let began = slates_rt::futures::now_ns();
     let stepped = self
-      .answer_turn(state, out)
+      .answer_turn(state, out, slice_ns)
       .map_err(|failed| self.bounded(failed));
     charge_answer(state, (self.repository, self.read_bytes), began, &stepped);
     stepped
   }
 
-  /// Runs [`Self::answer_step`] cooperatively up to the shard's derived step ceiling while no
-  /// other task waits (`others_waiting`), stopping immediately whenever the edge must write output,
-  /// bring back a let-go window, run a homing/landing carry, send a keepalive, or run a hook.
+  /// Runs [`Self::answer_step_for`] cooperatively up to the shard's derived step ceiling while no
+  /// other task waits (`others_waiting`), slicing turns at `STEP_QUANTUM_CEILING_NS` (A-928: half
+  /// the 1 ms loaded latency bar) so `kevent` readiness polls never dominate sealing or decision
+  /// throughput, and stopping immediately whenever output, edge I/O, keepalive, or a hook is due.
   pub(crate) fn answer_step_paced(
     &mut self,
     state: &mut ShardState,
@@ -3054,11 +3263,14 @@ impl<P> ReceivePack<P> {
     let before_out = out.len();
     let quantum = state.config.step_quantum_ns();
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
-    let mut next_ask = began.saturating_add(quantum);
-    loop {
-      let step = self.answer_step(state, out)?;
+    let ask_ns = crate::config::STEP_QUANTUM_CEILING_NS
+      .min(ceiling)
+      .max(quantum);
+    let mut next_ask = began.saturating_add(ask_ns);
+    let out_step = loop {
+      let step = self.answer_step_for(state, out, ask_ns)?;
       if !matches!(step, Answering::Turned) {
-        return Ok(step);
+        break step;
       }
       let now = slates_rt::futures::now_ns();
       if out.len() > before_out
@@ -3066,16 +3278,21 @@ impl<P> ReceivePack<P> {
         || silent_until.is_some_and(|until| now >= until)
         || now.saturating_sub(began) >= ceiling
       {
-        return Ok(Answering::Turned);
+        break Answering::Turned;
       }
       if now >= next_ask {
         if slates_rt::futures::others_waiting() {
-          return Ok(Answering::Turned);
+          break Answering::Turned;
         }
         let after = slates_rt::futures::now_ns();
-        next_ask = after.saturating_add(quantum.max(after.saturating_sub(now)));
+        next_ask = after.saturating_add(ask_ns.max(after.saturating_sub(now)));
       }
-    }
+    };
+    state.count(
+      PUSH_PHASE_ANSWER_PACED_NS,
+      slates_rt::futures::now_ns().saturating_sub(began),
+    );
+    Ok(out_step)
   }
 
   /// One step of the answer, uncounted ([`Self::answer_step`] counts it).
@@ -3083,17 +3300,18 @@ impl<P> ReceivePack<P> {
     &mut self,
     state: &mut ShardState,
     out: &mut impl Out,
+    slice_ns: u64,
   ) -> Result<Answering, PushFailed> {
     match core::mem::replace(&mut self.answer, AnswerState::Done) {
-      AnswerState::Unbegun if !self.check_turn(state)? => {
+      AnswerState::Unbegun if !self.check_turn(state, slice_ns)? => {
         self.answer = AnswerState::Unbegun;
         Ok(Answering::Turned)
       }
       AnswerState::Unbegun => match self.begin(state, false, out)? {
         Begun::Answering(answering) => Ok(*answering),
-        Begun::Sealing(sealing) => self.sealing_step(state, *sealing, out),
+        Begun::Sealing(sealing) => self.sealing_step(state, *sealing, out, slice_ns),
       },
-      AnswerState::Sealing(sealing) => self.sealing_step(state, *sealing, out),
+      AnswerState::Sealing(sealing) => self.sealing_step(state, *sealing, out, slice_ns),
       AnswerState::Deciding(decision) => self.decide_step(state, *decision, out),
       AnswerState::Done => Err(PushFailed::Unchecked),
     }
@@ -3106,8 +3324,9 @@ impl<P> ReceivePack<P> {
     state: &mut ShardState,
     sealing: SealingAnswer,
     out: &mut impl Out,
+    slice_ns: u64,
   ) -> Result<Answering, PushFailed> {
-    match self.seal_turn(state, sealing)? {
+    match self.seal_turn(state, sealing, slice_ns)? {
       Sealed::Turned => Ok(Answering::Turned),
       Sealed::Declined(mut declining) => self.declined(&mut declining, out),
       Sealed::Deciding(decision) => self.decide_step(state, *decision, out),

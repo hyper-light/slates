@@ -99,12 +99,17 @@ struct TurnPace {
 }
 
 impl TurnPace {
-  /// Starts pacing a turn from `start` until `deadline`.
-  fn new(start: u64, deadline: u64) -> TurnPace {
+  /// Starts pacing a turn from `start` until `deadline`, seeded with `initial_stride` (`1` when
+  /// `deadline == start` so zero-quantum turns execute strictly one unit).
+  fn new(start: u64, deadline: u64, initial_stride: usize) -> TurnPace {
     TurnPace {
       deadline,
       last_sample: start,
-      stride: 1,
+      stride: if deadline <= start {
+        1
+      } else {
+        initial_stride.max(1)
+      },
     }
   }
 
@@ -158,6 +163,9 @@ enum BatchOutcome {
 pub struct Staging {
   /// What comes next.
   step: Step,
+  /// Learned adaptive batch stride persisted across consecutive turns in the same phase (reset to
+  /// `1` on every phase transition so `quantum.ns == 0` still runs strictly one unit).
+  stride: usize,
 }
 
 /// A staging's step.
@@ -333,6 +341,7 @@ impl Repository {
         done,
         stack: Vec::new(),
       },
+      stride: 1,
     })
   }
 
@@ -352,6 +361,7 @@ impl Repository {
     }
     Ok(Staging {
       step: Step::Packing,
+      stride: 1,
     })
   }
 
@@ -365,7 +375,7 @@ impl Repository {
     quantum: Quantum<'_>,
   ) -> Result<bool, StoreRefused> {
     let start = quantum.clock.now_ns();
-    let mut pace = TurnPace::new(start, start.saturating_add(quantum.ns));
+    let mut pace = TurnPace::new(start, start.saturating_add(quantum.ns), staging.stride);
     loop {
       let outcome = match self.step_batch(store, push, &mut staging.step, pace.stride) {
         Ok(outcome) => outcome,
@@ -375,9 +385,14 @@ impl Repository {
         }
       };
       if matches!(outcome, BatchOutcome::Ended) {
+        staging.stride = 1;
         return Ok(true);
       }
+      if matches!(outcome, BatchOutcome::Transitioned) {
+        staging.stride = 1;
+      }
       if pace.check(quantum.clock, outcome) {
+        staging.stride = pace.stride;
         return Ok(false);
       }
     }

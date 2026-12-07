@@ -8731,13 +8731,14 @@ async fn step_until_df_checked(push: &mut ReceivePack, target_df_calls: usize) {
 /// the extracted `DecidingPush` poised before step 0 so tests can drive [`super::ServerJudge`]
 /// directly on `state`.
 fn take_ready_deciding(state: &mut ShardState, push: &mut ReceivePack) -> Box<super::DecidingPush> {
-  while !push.check_turn(state).unwrap() {}
+  let quantum = state.config.step_quantum_ns();
+  while !push.check_turn(state, quantum).unwrap() {}
   let mut sink = Vec::new();
   let super::Begun::Sealing(mut sealing) = push.begin(state, false, &mut sink).unwrap() else {
     panic!("expected Sealing from begin");
   };
   loop {
-    match push.seal_turn(state, *sealing).unwrap() {
+    match push.seal_turn(state, *sealing, quantum).unwrap() {
       super::Sealed::Turned => {
         let super::AnswerState::Sealing(next) =
           core::mem::replace(&mut push.answer, super::AnswerState::Done)
@@ -9722,13 +9723,14 @@ fn seal_push_for_restage(
   let (_, mut push) = started(state, repository);
   push.input(state, req).unwrap();
   push.end(state).unwrap();
-  while !push.check_turn(state).unwrap() {}
+  let quantum = state.config.step_quantum_ns();
+  while !push.check_turn(state, quantum).unwrap() {}
   let mut sink = Vec::new();
   let super::Begun::Sealing(mut sealing) = push.begin(state, false, &mut sink).unwrap() else {
     panic!("expected Sealing from begin");
   };
   let mut decision = loop {
-    match push.seal_turn(state, *sealing).unwrap() {
+    match push.seal_turn(state, *sealing, quantum).unwrap() {
       super::Sealed::Turned => {
         let super::AnswerState::Sealing(next) =
           core::mem::replace(&mut push.answer, super::AnswerState::Done)
@@ -10555,102 +10557,377 @@ fn wave3_rss_pipelined_push_bounds_in_flight_bytes_and_drops_queue_into_sealing(
   );
 }
 
-/// Wave-6 multi-credit pipeline & adaptive equilibrium share math gate (R3, R8):
-/// Do: evaluate `derive_origin_share_ppm`, `PipelinePacer`, `compute_credit_batch_target`, and
-/// `split_verify_groups` across 5-shard M5 Max equilibrium, ingest-bound, zero-overhead, tight
-/// admission, and 1-shard degenerate inputs.
-/// Expect: closed-form equilibrium matches `I + alpha*V == (1 - alpha)*V / (N - 1)`, 1-shard
-/// degenerates to 100% local (`SHARE_PPM_SCALE`), `credits * batch_target + pending <= single_window`,
-/// and `split_verify_groups` preserves every pack index without starving any remote shard.
+/// Wave-7 multi-credit pipeline & credit-bound derivation gate (R3, R8):
+/// Do: evaluate `pipeline_in_flight_credits`, `compute_credit_batch_target`, and
+/// `compute_group_bytes` across 5-shard M5 Max, tight admission, and 1-shard degenerate inputs.
+/// Expect: 1-shard degenerates to 1 credit (R8), multi-shard uses `PIPELINE_IN_FLIGHT_CREDITS`,
+/// and `credits * batch_target + pending <= single_window` everywhere.
 #[test]
-fn w6_pipelined_credit_saturation_and_adaptive_origin_share_formulas() {
-  // 5-shard equilibrium: I = 1.1 s, remote core total = 10.16 s (2.54 s * 4), origin_verify = 1.44 s -> V = 11.6 s.
+fn w7_pipelined_credit_and_batch_target_formulas() {
+  assert_eq!(super::pipeline_in_flight_credits(1), 1);
   assert_eq!(
-    super::derive_origin_share_ppm(1_100_000_000, 1_440_000_000, 10_160_000_000, 5),
-    124_137
+    super::pipeline_in_flight_credits(5),
+    super::PIPELINE_IN_FLIGHT_CREDITS
   );
-  // Zero ingest overhead -> exact uniform 1/N split (200_000 ppm on 5 shards).
-  assert_eq!(
-    super::derive_origin_share_ppm(0, 1_000_000, 4_000_000, 5),
-    200_000
-  );
-  // Ingest-bound (I >= V / (N - 1)) -> 0 ppm so owner focuses 100% on ingest.
-  assert_eq!(
-    super::derive_origin_share_ppm(5_000_000, 0, 16_000_000, 5),
-    0
-  );
-  // R8 single-shard degeneration -> 100% local.
-  assert_eq!(
-    super::derive_origin_share_ppm(1_000_000, 1_000_000, 0, 1),
-    super::SHARE_PPM_SCALE
-  );
-  assert_w6_pacer_and_batch_targets();
-}
-
-/// Helper verifying [`super::PipelinePacer`] convergence and [`super::compute_credit_batch_target`]
-/// window bounds.
-fn assert_w6_pacer_and_batch_targets() {
-  let mut pacer = super::PipelinePacer::default();
-  assert_eq!(pacer.share_for(5), 100_000);
-  pacer.note_overhead(1_100_000_000);
-  pacer.record_batch(1_440_000_000, 10_160_000_000, 5);
-  assert_eq!(pacer.share_for(5), 124_137);
-  pacer.note_overhead(5_000_000);
-  pacer.record_batch(0, 16_000_000, 5);
-  assert!(pacer.share_for(5) < 124_137);
-
   let m5_target = super::compute_credit_batch_target(250_000_000, 1_250_000, 5, 0, 256 * 1024);
-  assert_eq!(m5_target, 12_500_000);
+  assert_eq!(m5_target, 1_250_000 * 5 * 3);
   assert!(m5_target * 3 <= 250_000_000);
   let tight_target = super::compute_credit_batch_target(32 * 1024, 4096, 4, 0, 4096);
   assert!(tight_target * 3 <= 32 * 1024);
 }
 
-/// Verifies single-shard (R8) pipelined parity against `expected_files` for `req`.
+/// Verifies single-shard (R8) pipelined parity and non-vacuity (`PUSH_PIPELINE_ORIGIN_GROUPS > 0`)
+/// against `expected_files` for `req`.
 fn assert_single_shard_pipelined_parity(req: Vec<u8>, expected_files: &[(String, Vec<u8>)]) {
   let (_store_1, daemon_1) = crate::test_store::audit_daemon_of_stored(1);
   crate::test_store::keep_landed(&daemon_1);
-  let repo_one = git_repository_on(&daemon_1, "w6-one");
+  let repo_one = git_repository_on(&daemon_1, "w7-one");
   let (rec_one, ..) = run_pipelined_measured(&daemon_1, repo_one, req);
   assert_eq!(reasons(&rec_one), [b"ok"]);
   let one_files =
     crate::daemon::observe_first(&daemon_1, move |state| files(state, repo_one, "main"));
+  let one_origin_groups = sum_daemon_counter(&daemon_1, 1, super::PUSH_PIPELINE_ORIGIN_GROUPS);
   daemon_1.stop();
   assert_eq!(one_files.as_slice(), expected_files);
+  assert!(
+    one_origin_groups > 0,
+    "1-shard degenerate must verify groups locally (origin_groups={one_origin_groups})"
+  );
 }
 
-/// Wave-6 live multi-credit saturation, owner-shard participation, and R8 parity gate:
-/// Do: on a 4-shard daemon and a 1-shard daemon, push a 32-blob multi-batch pack through
-/// `input_pipelined` + `end_pipelined` + `resolve_step_pipelined` and compare against the serial
-/// oracle `pushed_sync_path_in_steps`.
-/// Expect:
-/// - Both multi-shard and 1-shard pushes accept every ref with byte-identical landed files vs the
-///   serial oracle;
-/// - `peak_pipeline_bytes` stays strictly bounded to `<= 1x single_window` (+ 2-blob margin);
-/// - Non-vacuity counters `PUSH_PIPELINE_CONCURRENT_BATCHES > 0` and
-///   `PUSH_PIPELINE_ORIGIN_GROUPS > 0` both move on the 4-shard daemon.
+/// Drives a pipelined push on shard 0 of `daemon` with an optional async pause between batches
+/// (`pace_before_next_batch`) so tests can deterministically exercise both non-starved streaming
+/// (credits available / remotes caught up -> `PUSH_PIPELINE_ORIGIN_GROUPS == 0`) and credit
+/// starvation (all credits full while remotes busy -> `PUSH_PIPELINE_ORIGIN_GROUPS > 0`).
+async fn drive_pipelined_paced(
+  repository: RepositoryId,
+  request: &[u8],
+  chunk_len: usize,
+  yields_per_chunk: usize,
+) -> Result<(Received, u64, u64, usize), String> {
+  use crate::state::with_state;
+  let mut lender = crate::vcs_http::git::ThisShard;
+  let (mut push, window_budget) = with_state(|state| {
+    let push = ReceivePack::start(
+      state,
+      (&owner(), repository),
+      false,
+      &mut Vec::new(),
+      Unpresented,
+    )?;
+    let budget = push.dispatch_meta(state).window_budget;
+    Ok::<_, super::PushFailed>((push, budget))
+  })
+  .ok_or("no state to start")?
+  .map_err(|failed| format!("not started: {failed:?}"))?;
+
+  for piece in request.chunks(chunk_len) {
+    push
+      .input_pipelined(&mut lender, piece)
+      .await
+      .ok_or("no state for input_pipelined")?
+      .map_err(|failed| format!("input_pipelined failed: {failed:?}"))?;
+    for _ in 0..yields_per_chunk {
+      slates_rt::futures::yield_now().await;
+    }
+  }
+  push
+    .end_pipelined(&mut lender)
+    .await
+    .ok_or("no state for end_pipelined")?
+    .map_err(|failed| format!("end_pipelined failed: {failed:?}"))?;
+  while push.is_resolving() {
+    push
+      .resolve_step_pipelined(&mut lender)
+      .await
+      .ok_or("no state for resolve_step_pipelined")?
+      .map_err(|failed| format!("resolve_step_pipelined failed: {failed:?}"))?;
+  }
+  let peak_pipeline = push.peak_pipeline_bytes();
+  let mut answer = Vec::new();
+  loop {
+    let step = with_state(|state| push.answer_step(state, &mut answer))
+      .ok_or("no state for answer_step")?
+      .map_err(|failed| format!("answer_step failed: {failed:?}"))?;
+    match step {
+      Answering::Answered(received) => {
+        return Ok((
+          *received,
+          window_budget,
+          peak_pipeline,
+          push.queue_bytes_capacity(),
+        ));
+      }
+      Answering::Turned => {
+        push.bring_back_waited().await;
+        carry_awaited(&mut push).await?;
+        slates_rt::futures::yield_now().await;
+      }
+      #[cfg(unix)]
+      Answering::Hook(_) => return Err("no hook configured".to_owned()),
+    }
+  }
+}
+
+/// Runs [`drive_pipelined_paced`] on shard 0 of `daemon`.
+fn run_pipelined_paced(
+  daemon: &crate::Daemon,
+  repository: RepositoryId,
+  req: Vec<u8>,
+  chunk_len: usize,
+  yields_per_chunk: usize,
+) -> (Received, u64, u64, usize) {
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent.send(drive_pipelined_paced(repository, &req, chunk_len, yields_per_chunk).await);
+    })
+    .expect("spawn pipelined paced");
+    slates_rt::futures::detach(task).expect("detached");
+  });
+  got
+    .recv_timeout(std::time::Duration::from_secs(60))
+    .expect("pipelined paced recv")
+    .expect("pipelined paced push succeeded")
+}
+
+/// Wave-7 work-stealing `await_batch_stealing_tail` deterministic unit gate (R3, R8):
+/// Do: drive `await_batch_stealing_tail` with 6 pending groups and `remote_shards = 3` in two
+/// deterministic schedules:
+///   (a) front batch already ready on first poll,
+///   (b) front batch pending on first poll (credit starvation) until woken after tail steals.
+/// Expect: (a) steals 0 groups (`pre_verified.is_empty()`), and (b) steals `6 - 3 = 3` tail groups
+/// (leaving `remote_shards = 3` groups for remote workers) with exact pack-order indices.
 #[test]
-fn w6_multi_credit_pipelined_push_saturates_origin_and_overlaps_batches_with_serial_parity() {
-  let store = crate::test_store::TestStore::start("w6-multi-credit");
-  let handle = store.handle();
-  let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
-    config.vcs_disk = Some(handle);
-    // Size quantum groups small enough that each multi-blob batch produces >= 8 VerifyGroups
-    // across 4 shards, exercising both multi-credit overlap and adaptive owner-shard verification.
+fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending() {
+  use slates_git::Admission;
+  use slates_git::object_name::{Kind, ObjectFormat};
+  use slates_git::unpack::Unverified;
+
+  let make_groups = |count: usize, admission: &mut Admission| -> super::IndexedVerifyGroups {
+    (0..count)
+      .map(|idx| {
+        let content = vec![u8::try_from(idx).unwrap_or(0); 64];
+        let hold = admission.hold(64).expect("hold");
+        (
+          idx,
+          super::VerifyGroup {
+            format: ObjectFormat::Sha1,
+            room: 1 << 20,
+            bytes: 64,
+            objects: vec![Unverified {
+              at: idx,
+              offset: u64::try_from(idx * 64).unwrap_or(0),
+              stored: 64,
+              crc: 0,
+              kind: Kind::Blob,
+              depth: 0,
+              content,
+              hold,
+            }],
+          },
+        )
+      })
+      .collect()
+  };
+
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let mut admission = Admission::new(1 << 20);
+      // (a) Already-ready front -> 0 steals.
+      let mut pending_ready = make_groups(6, &mut admission);
+      let mut pre_ready = Vec::new();
+      let ready_front = super::InFlight {
+        total_groups: 0,
+        remote: None,
+        pre_verified: Vec::new(),
+        local: Vec::new(),
+        single_shard: false,
+        bytes: 0,
+        window: 1 << 20,
+        quantum_ns: 1_000_000,
+      };
+      let res_a =
+        super::await_batch_stealing_tail(ready_front, &mut pending_ready, &mut pre_ready, 3, true)
+          .await;
+      assert!(res_a.is_some());
+      let stolen_when_ready = pre_ready.len();
+      let left_when_ready = pending_ready.len();
+      super::release_unverified_groups(pending_ready, &mut admission);
+
+      // (b) Pending front (credit starvation) -> steals tail down to `remote_shards = 3`.
+      let (tx, mut rx) = slates_rt::sync::channel::<()>(1).expect("channel");
+      let mut pending_starved = make_groups(6, &mut admission);
+      let mut pre_starved = Vec::new();
+      let mut front_fut = core::pin::pin!(async move {
+        let _ = rx.recv().await;
+        Some(super::FinishedBatch {
+          verified: Vec::new(),
+          origin_groups: 0,
+        })
+      });
+      assert!(super::poll_once(front_fut.as_mut()).await.is_none());
+      let mid = super::steal_tail_while_pending(
+        front_fut.as_mut(),
+        &mut pending_starved,
+        &mut pre_starved,
+        3,
+      )
+      .await;
+      assert!(mid.is_none(), "front stayed pending throughout steals");
+      let _ = tx.try_send(());
+      assert!(front_fut.await.is_some());
+      let stolen_indices: Vec<usize> = pre_starved.iter().map(|(idx, _)| *idx).collect();
+      let left_indices: Vec<usize> = pending_starved.iter().map(|(idx, _)| *idx).collect();
+      let (rem_indices, rem_payloads): (Vec<usize>, Vec<super::VerifyGroup>) =
+        pending_starved.into_iter().unzip();
+      let scatter = crate::xshard::ComputeScatter::launch_remote(
+        0,
+        &[0, 1],
+        rem_payloads,
+        |group| group.bytes.max(1),
+        super::run_verify_group,
+        1_000_000,
+      );
+      let reassembled = super::InFlight {
+        total_groups: 6,
+        remote: Some((rem_indices, Box::pin(scatter.finish()))),
+        pre_verified: pre_starved,
+        local: Vec::new(),
+        single_shard: false,
+        bytes: 6 * 64,
+        window: 1 << 20,
+        quantum_ns: 1_000_000,
+      }
+      .finish()
+      .await
+      .expect("reassembled");
+      let origin_groups_reported = reassembled.origin_groups;
+      let reassembled_ats: Vec<usize> = reassembled
+        .verified
+        .iter()
+        .flat_map(|group| group.items.iter().map(|item| item.at))
+        .collect();
+      for group in reassembled.verified {
+        super::release_verified_group(group, &mut admission);
+      }
+
+      let _ = done_tx.send((
+        stolen_when_ready,
+        left_when_ready,
+        stolen_indices,
+        left_indices,
+        origin_groups_reported,
+        reassembled_ats,
+      ));
+    })
+    .expect("spawn work steal test");
+    slates_rt::futures::detach(task).expect("detach");
+  });
+  let (
+    stolen_ready,
+    left_ready,
+    stolen_indices,
+    left_indices,
+    origin_groups_reported,
+    reassembled_ats,
+  ) = done_rx
+    .recv_timeout(std::time::Duration::from_secs(30))
+    .expect("work steal test recv");
+  daemon.stop();
+  assert_eq!(stolen_ready, 0, "ready front must steal 0 groups");
+  assert_eq!(left_ready, 6);
+  assert_eq!(
+    stolen_indices,
+    vec![5, 4, 3],
+    "pending front must steal tail groups down to remote_shards"
+  );
+  assert_eq!(left_indices, vec![0, 1, 2]);
+  assert_eq!(origin_groups_reported, 3);
+  assert_eq!(
+    reassembled_ats,
+    vec![0, 1, 2, 3, 4, 5],
+    "stolen tail + remote groups must reassemble in exact pack order"
+  );
+}
+
+/// Asserts that shard-0 verifies 0 groups locally while remote credits remain available during
+/// streaming body arrival.
+fn assert_origin_free_when_credits_available() -> usize {
+  let store_free = crate::test_store::TestStore::start("w7-origin-free");
+  let handle_free = store_free.handle();
+  let daemon_free = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
+    config.vcs_disk = Some(handle_free);
     config.blake3_bytes_per_second = 16 * 1024 * 1024;
   });
-  crate::test_store::keep_landed(&daemon);
-  let repo_piped = git_repository_on(&daemon, "w6-piped");
-  let repo_serial = git_repository_on(&daemon, "w6-serial");
-
-  let window_bytes = crate::daemon::observe_first(&daemon, |state| {
+  crate::test_store::keep_landed(&daemon_free);
+  let repo_free = git_repository_on(&daemon_free, "w7-free");
+  let window_bytes = crate::daemon::observe_first(&daemon_free, |state| {
     state
       .vcs_stores
       .content()
       .map_or(65_536, slates_vcs::ContentStore::window)
   });
   let blob_len = window_bytes / 4;
-  let specs: Vec<(u32, usize)> = (0..32).map(|idx| (idx, blob_len)).collect();
+  let free_specs: Vec<(u32, usize)> = (0..8).map(|idx| (idx, blob_len)).collect();
+  let free_built = multi_blob_pack(&free_specs);
+  let free_req = request(
+    &[("", &free_built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &free_built.pack,
+  );
+  let (rec_free, ..) = run_pipelined_paced(&daemon_free, repo_free, free_req, 128, 1);
+  assert_eq!(reasons(&rec_free), [b"ok"]);
+  let free_origin_groups = sum_daemon_counter(
+    &daemon_free,
+    S5_TEST_SHARDS,
+    super::PUSH_PIPELINE_ORIGIN_GROUPS,
+  );
+  let free_files =
+    crate::daemon::observe_first(&daemon_free, move |state| files(state, repo_free, "main"));
+  daemon_free.stop();
+  assert_eq!(free_files, free_built.files);
+  assert_eq!(
+    free_origin_groups, 0,
+    "shard-0 must take 0 verify groups while credits are available (got {free_origin_groups})"
+  );
+  window_bytes
+}
+
+/// Wave-7 work-stealing "help only when blocked" non-vacuity and R8 parity gate:
+/// Do:
+///   (a) on a 4-shard daemon, push a pack where credits remain available while body bytes arrive;
+///   (b) on a 4-shard daemon under credit starvation (rapid burst with >= 8 quantum groups per
+///       batch so `groups.len() > remote_shards` while `front` is still pending), push through
+///       `input_pipelined` + `end_pipelined` + `resolve_step_pipelined`;
+///   (c) compare 4-shard, 1-shard (R8 degenerate), and serial oracle `pushed_sync_path_in_steps`.
+/// Expect:
+/// - `PUSH_PIPELINE_ORIGIN_GROUPS == 0` in (a) when credits are available / body bytes arriving;
+/// - `PUSH_PIPELINE_CONCURRENT_BATCHES >= 1` in (b) and `PUSH_PIPELINE_ORIGIN_GROUPS > 0` on
+///   1-shard degenerate in (c);
+/// - `peak_pipeline_bytes <= budget + 2*blob` and byte-identical landed files across 4-shard,
+///   1-shard, and serial oracle.
+#[test]
+fn w7_help_only_when_blocked_keeps_origin_free_and_steals_only_on_starvation_with_r8_parity() {
+  let window_bytes = assert_origin_free_when_credits_available();
+
+  // Case (b) & (c): credit starvation + R8 1-shard vs 4-shard vs serial oracle parity.
+  let store = crate::test_store::TestStore::start("w7-starvation");
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
+    config.vcs_disk = Some(handle);
+    // Size quantum groups to <= 4 KiB so each 85 KiB batch yields >= 12 VerifyGroups (> 3 remotes),
+    // exercising both multi-credit overlap and tail work-stealing under credit starvation.
+    config.blake3_bytes_per_second = 256 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo_piped = git_repository_on(&daemon, "w7-piped");
+  let repo_serial = git_repository_on(&daemon, "w7-serial");
+
+  let small_blob = window_bytes / 8;
+  let specs: Vec<(u32, usize)> = (0..96).map(|idx| (idx, small_blob)).collect();
   let built = multi_blob_pack(&specs);
   let req = request(
     &[("", &built.tip.to_string(), b"refs/heads/main")],
@@ -10659,10 +10936,10 @@ fn w6_multi_credit_pipelined_push_saturates_origin_and_overlaps_batches_with_ser
   );
 
   let (rec_piped, budget, peak, queue_cap) =
-    run_pipelined_measured(&daemon, repo_piped, req.clone());
+    run_pipelined_paced(&daemon, repo_piped, req.clone(), 8192, 0);
   assert_eq!(reasons(&rec_piped), [b"ok"]);
   assert_eq!(queue_cap, 0);
-  let blob_u64 = u64::try_from(blob_len).unwrap();
+  let blob_u64 = u64::try_from(small_blob).unwrap();
   assert!(
     peak <= budget + blob_u64 * 2,
     "multi-credit peak must stay bounded to <= single_window ({peak} > {budget} + 2*blob)"
@@ -10682,12 +10959,10 @@ fn w6_multi_credit_pipelined_push_saturates_origin_and_overlaps_batches_with_ser
     S5_TEST_SHARDS,
     super::PUSH_PIPELINE_CONCURRENT_BATCHES,
   );
-  let origin_groups =
-    sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_PIPELINE_ORIGIN_GROUPS);
   daemon.stop();
   assert!(
-    concurrent >= 1 && origin_groups >= 1,
-    "non-vacuity counters must move (concurrent={concurrent}, origin_groups={origin_groups})"
+    concurrent >= 1,
+    "multi-credit pipeline must overlap batches on remote shards (concurrent={concurrent})"
   );
   assert_single_shard_pipelined_parity(req, &built.files);
 }
