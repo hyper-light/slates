@@ -5,6 +5,7 @@
 
 mod append;
 mod checks;
+mod fused_tree_oracle;
 mod session;
 mod works;
 

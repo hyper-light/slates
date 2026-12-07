@@ -62,19 +62,38 @@ const LOW: u8 = 0x7f;
 /// Format: the bits one size byte carries.
 const GROUP_BITS: u32 = 7;
 
+/// Format: copy instruction bit saying offset byte 0 (bits 0..8) follows (`gitformat-pack.adoc`).
+const COPY_OFF_0: u8 = 0x01;
+/// Format: copy instruction bit saying offset byte 1 (bits 8..16) follows.
+const COPY_OFF_1: u8 = 0x02;
+/// Format: copy instruction bit saying offset byte 2 (bits 16..24) follows.
+const COPY_OFF_2: u8 = 0x04;
+/// Format: copy instruction bit saying offset byte 3 (bits 24..32) follows.
+const COPY_OFF_3: u8 = 0x08;
+/// Format: copy instruction bit saying length byte 0 (bits 0..8) follows.
+const COPY_LEN_0: u8 = 0x10;
+/// Format: copy instruction bit saying length byte 1 (bits 8..16) follows.
+const COPY_LEN_1: u8 = 0x20;
+/// Format: copy instruction bit saying length byte 2 (bits 16..24) follows.
+const COPY_LEN_2: u8 = 0x40;
+/// Format: bit shift for little-endian operand byte 1.
+const SHIFT_BYTE_1: u32 = 8;
+/// Format: bit shift for little-endian operand byte 2.
+const SHIFT_BYTE_2: u32 = 16;
+/// Format: bit shift for little-endian operand byte 3.
+const SHIFT_BYTE_3: u32 = 24;
+
 /// Format: a copy's operands, in the order they follow its first byte: the bit that says each is there, which number it
 /// is part of, and the bits of that number it carries, little-endian (`gitformat-pack.adoc` 128-156; `patch-delta.c`
 /// 49-55).
 const COPY_OPERANDS: [(u8, Operand, u32); 7] = [
-  (0x01, Operand::Offset, 0),
-  // Format: the copy operands continue (the doc above).
-  (0x02, Operand::Offset, 8),
-  (0x04, Operand::Offset, 16),
-  (0x08, Operand::Offset, 24),
-  (0x10, Operand::Len, 0),
-  // Format: the copy operands continue (the doc above).
-  (0x20, Operand::Len, 8),
-  (0x40, Operand::Len, 16),
+  (COPY_OFF_0, Operand::Offset, 0),
+  (COPY_OFF_1, Operand::Offset, SHIFT_BYTE_1),
+  (COPY_OFF_2, Operand::Offset, SHIFT_BYTE_2),
+  (COPY_OFF_3, Operand::Offset, SHIFT_BYTE_3),
+  (COPY_LEN_0, Operand::Len, 0),
+  (COPY_LEN_1, Operand::Len, SHIFT_BYTE_1),
+  (COPY_LEN_2, Operand::Len, SHIFT_BYTE_2),
 ];
 
 /// Format: what a copy whose size bytes are all absent copies: "size zero is automatically converted to 0x10000"
@@ -255,28 +274,24 @@ impl<'a> Instructions<'a> {
     Self { delta, at }
   }
 
-  /// A copy whose first byte is `first`, at `at`; its operands follow.
+  /// A copy whose first byte is `first`, at `at`; its operands follow, bounds-checked in one shot.
+  #[inline]
   fn copy(&mut self, first: u8, at: u64) -> Result<Instruction<'a>, Refusal> {
-    let (mut offset, mut len) = (0u64, 0u64);
-    for (bit, operand, shift) in COPY_OPERANDS {
-      if first & bit == 0 {
-        continue;
-      }
-      let byte = *self.delta.get(self.at).ok_or(Refusal::Truncated { at })?;
-      self.at = self.at.saturating_add(1);
-      let value = u64::from(byte).checked_shl(shift).unwrap_or(0);
-      match operand {
-        Operand::Offset => offset |= value,
-        Operand::Len => len |= value,
-      }
-    }
-    if len == 0 {
-      len = ZERO_LEN_COPY;
-    }
+    let need = usize::try_from((first & LOW).count_ones()).unwrap_or(0);
+    let end = self.at.checked_add(need).ok_or(Refusal::Truncated { at })?;
+    let ops = self
+      .delta
+      .get(self.at..end)
+      .ok_or(Refusal::Truncated { at })?;
+    self.at = end;
+    let mut iter = ops.iter().copied();
+    let offset = decode_copy_offset(first, &mut iter);
+    let len = decode_copy_len(first, &mut iter);
     Ok(Instruction::Copy { offset, len })
   }
 
   /// An insert of `count` bytes, at `at`; they follow.
+  #[inline]
   fn insert(&mut self, count: u8, at: u64) -> Result<Instruction<'a>, Refusal> {
     let end = self
       .at
@@ -289,6 +304,42 @@ impl<'a> Instructions<'a> {
     self.at = end;
     Ok(Instruction::Insert(bytes))
   }
+}
+
+/// Decodes a copy instruction's up-to-4 little-endian offset bytes from pre-checked `iter`.
+#[inline(always)]
+fn decode_copy_offset(first: u8, iter: &mut core::iter::Copied<core::slice::Iter<'_, u8>>) -> u64 {
+  let mut offset = 0_u64;
+  if first & COPY_OFF_0 != 0 {
+    offset |= u64::from(iter.next().unwrap_or(0));
+  }
+  if first & COPY_OFF_1 != 0 {
+    offset |= u64::from(iter.next().unwrap_or(0)) << SHIFT_BYTE_1;
+  }
+  if first & COPY_OFF_2 != 0 {
+    offset |= u64::from(iter.next().unwrap_or(0)) << SHIFT_BYTE_2;
+  }
+  if first & COPY_OFF_3 != 0 {
+    offset |= u64::from(iter.next().unwrap_or(0)) << SHIFT_BYTE_3;
+  }
+  offset
+}
+
+/// Decodes a copy instruction's up-to-3 little-endian length bytes from pre-checked `iter`,
+/// applying git's `0 -> 0x10000` rule.
+#[inline(always)]
+fn decode_copy_len(first: u8, iter: &mut core::iter::Copied<core::slice::Iter<'_, u8>>) -> u64 {
+  let mut len = 0_u64;
+  if first & COPY_LEN_0 != 0 {
+    len |= u64::from(iter.next().unwrap_or(0));
+  }
+  if first & COPY_LEN_1 != 0 {
+    len |= u64::from(iter.next().unwrap_or(0)) << SHIFT_BYTE_1;
+  }
+  if first & COPY_LEN_2 != 0 {
+    len |= u64::from(iter.next().unwrap_or(0)) << SHIFT_BYTE_2;
+  }
+  if len == 0 { ZERO_LEN_COPY } else { len }
 }
 
 impl<'a> Iterator for Instructions<'a> {
@@ -386,17 +437,8 @@ pub fn apply_to(source: &[u8], delta: &[u8], out: &mut impl Out) -> Result<Sizes
 /// then made in memory reserved once. Refused, nothing charged or allocated, for a delta that is not one for this
 /// source or a target past the admission; refused by kind, the charge kept, if the system will not give the memory.
 pub fn apply(source: &[u8], delta: &[u8], admission: &mut Admission) -> Result<Vec<u8>, Refusal> {
-  let (sizes, start) = check(source, delta)?;
-  let refused = Refusal::AllocationRefused {
-    target: sizes.target,
-  };
-  let len = usize::try_from(sizes.target).map_err(|_| refused)?;
-  admission
-    .charge(sizes.target)
-    .map_err(Refusal::PastAdmission)?;
   let mut target = Vec::new();
-  target.try_reserve_exact(len).map_err(|_| refused)?;
-  make(source, delta, start, &mut target)?;
+  apply_into(source, delta, admission, &mut target)?;
   Ok(target)
 }
 
@@ -409,6 +451,54 @@ pub fn apply_into(
   admission: &mut Admission,
   target: &mut Vec<u8>,
 ) -> Result<(), Refusal> {
+  target.clear();
+  let (sizes, start) = sizes(delta)?;
+  let source_len = to_u64(source.len());
+  if sizes.source != source_len {
+    return Err(Refusal::SourceSize {
+      declared: sizes.source,
+      source: source_len,
+    });
+  }
+  let input_bound = source_len.saturating_add(to_u64(delta.len()));
+  if sizes.target <= admission.left()
+    && let Ok(len) = usize::try_from(sizes.target)
+    && (target.capacity() >= len || sizes.target <= input_bound)
+    && target.try_reserve_exact(len).is_ok()
+  {
+    return apply_single_pass(source, delta, start, sizes.target, admission, target);
+  }
+  apply_into_two_pass(source, delta, admission, target)
+}
+
+/// Single-pass checked delta replay into pre-reserved `target`, charging `admission` only after
+/// every instruction validates and reaches `target_len` exactly.
+fn apply_single_pass(
+  source: &[u8],
+  delta: &[u8],
+  start: usize,
+  target_len: u64,
+  admission: &mut Admission,
+  target: &mut Vec<u8>,
+) -> Result<(), Refusal> {
+  if let Err(refusal) = apply_instructions_into(source, delta, start, target_len, target) {
+    target.clear();
+    return Err(refusal);
+  }
+  admission.charge(target_len).map_err(Refusal::PastAdmission)
+}
+
+/// Two-pass checked replay used when `sizes.target` exceeds `admission`, exceeds `source + delta`
+/// without existing capacity, or fails pre-reservation, preserving exact refusal precedence and
+/// avoiding unverified amplification allocations.
+#[cold]
+fn apply_into_two_pass(
+  source: &[u8],
+  delta: &[u8],
+  admission: &mut Admission,
+  target: &mut Vec<u8>,
+) -> Result<(), Refusal> {
+  target.clear();
   let (sizes, start) = check(source, delta)?;
   let refused = Refusal::AllocationRefused {
     target: sizes.target,
@@ -417,9 +507,50 @@ pub fn apply_into(
   admission
     .charge(sizes.target)
     .map_err(Refusal::PastAdmission)?;
-  target.clear();
   target.try_reserve_exact(len).map_err(|_| refused)?;
   make(source, delta, start, target)
+}
+
+/// Checks and replays every instruction from `start` into `target` in one pass with identical
+/// refusal precedence (`CopyOutsideSource` before `PastTarget`, then `ShortOfTarget`).
+fn apply_instructions_into(
+  source: &[u8],
+  delta: &[u8],
+  start: usize,
+  target_len: u64,
+  target: &mut Vec<u8>,
+) -> Result<(), Refusal> {
+  let mut made = 0_u64;
+  for item in Instructions::new(delta, start) {
+    let (at, instruction) = item?;
+    match instruction {
+      Instruction::Copy { offset, len } => {
+        let slice = copied(source, offset, len, at)?;
+        made = checked_advance(made, len, target_len, at)?;
+        target.extend_from_slice(slice);
+      }
+      Instruction::Insert(bytes) => {
+        made = checked_advance(made, to_u64(bytes.len()), target_len, at)?;
+        target.extend_from_slice(bytes);
+      }
+    }
+  }
+  if made != target_len {
+    return Err(Refusal::ShortOfTarget {
+      made,
+      target: target_len,
+    });
+  }
+  Ok(())
+}
+
+/// Advances `made` by `step` while enforcing `made + step <= target_len`.
+#[inline(always)]
+fn checked_advance(made: u64, step: u64, target: u64, at: u64) -> Result<u64, Refusal> {
+  made
+    .checked_add(step)
+    .filter(|next| *next <= target)
+    .ok_or(Refusal::PastTarget { at, target })
 }
 
 /// Makes the target into `out` by the instructions from `start`, which [`check`] has passed whole.
@@ -505,3 +636,163 @@ pub fn write_insert(bytes: &[u8], out: &mut impl Out) {
 #[cfg(test)]
 #[path = "tests/delta.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w9_oracle_tests {
+  use proptest::prelude::*;
+
+  use super::{Refusal, Sizes, apply, apply_into, apply_to, write_copy, write_insert, write_sizes};
+  use crate::Admission;
+
+  /// Independent two-pass reference oracle for `apply`/`apply_into` built strictly on `apply_to`.
+  fn ref_apply(source: &[u8], delta: &[u8], admission: &mut Admission) -> Result<Vec<u8>, Refusal> {
+    let mut out = Vec::new();
+    let sizes = apply_to(source, delta, &mut out)?;
+    admission
+      .charge(sizes.target)
+      .map_err(Refusal::PastAdmission)?;
+    Ok(out)
+  }
+
+  /// Verifies an amplifying delta (`target > source + delta`) through both `apply` (two-pass) and
+  /// pre-sized `apply_into` (single-pass).
+  fn assert_amplifying_and_reuse_parity(source: &[u8]) {
+    let mut amp_delta = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 16,
+        target: 64,
+      },
+      &mut amp_delta,
+    );
+    for _ in 0..4 {
+      write_copy(0, 16, &mut amp_delta).unwrap();
+    }
+    let mut adm_ref = Admission::new(1024);
+    let mut adm_got = Admission::new(1024);
+    let expected = ref_apply(source, &amp_delta, &mut adm_ref);
+    assert_eq!(apply(source, &amp_delta, &mut adm_got), expected);
+    assert_eq!(adm_got.left(), adm_ref.left());
+
+    let mut reuse = Vec::with_capacity(128);
+    reuse.extend_from_slice(b"stale bytes");
+    let mut adm_into = Admission::new(1024);
+    apply_into(source, &amp_delta, &mut adm_into, &mut reuse).unwrap();
+    assert_eq!(Ok(reuse), expected);
+    assert_eq!(adm_into.left(), adm_ref.left());
+  }
+
+  /// Verifies malformed deltas under both two-pass (`target > admission`) and single-pass bounds
+  /// return exact refusals, leave admission untouched, and clear `reuse`.
+  fn assert_malformed_precedence_and_clear(source: &[u8]) {
+    let mut reuse = Vec::with_capacity(128);
+    reuse.extend_from_slice(b"stale");
+    let mut bad_big = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 16,
+        target: 1_000_000,
+      },
+      &mut bad_big,
+    );
+    bad_big.push(0x00);
+    let mut tight = Admission::new(10);
+    let err = apply_into(source, &bad_big, &mut tight, &mut reuse).unwrap_err();
+    assert!(matches!(err, Refusal::Reserved { .. }));
+    assert!(reuse.is_empty());
+    assert_eq!(tight.left(), 10);
+
+    let mut bad_small = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 16,
+        target: 10,
+      },
+      &mut bad_small,
+    );
+    write_copy(0, 5, &mut bad_small).unwrap();
+    write_insert(b"xy", &mut bad_small);
+    reuse.extend_from_slice(b"dirty");
+    let mut roomy = Admission::new(100);
+    let err = apply_into(source, &bad_small, &mut roomy, &mut reuse).unwrap_err();
+    assert_eq!(
+      err,
+      Refusal::ShortOfTarget {
+        made: 7,
+        target: 10
+      }
+    );
+    assert!(reuse.is_empty());
+    assert_eq!(roomy.left(), 100);
+
+    let mut both = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 16,
+        target: 4,
+      },
+      &mut both,
+    );
+    write_copy(12, 8, &mut both).unwrap();
+    let mut roomy2 = Admission::new(100);
+    let mut roomy2_ref = Admission::new(100);
+    assert_eq!(
+      apply(source, &both, &mut roomy2),
+      ref_apply(source, &both, &mut roomy2_ref)
+    );
+    assert_eq!(roomy2.left(), 100);
+  }
+
+  /// W9 delta oracle: verifies single-pass and two-pass (`target > source + delta`, tight
+  /// admission, pre-sized reuse buffer, and hostile error clearing) match `apply_to` bit for bit.
+  #[test]
+  fn apply_and_apply_into_match_reference_on_amplifying_tight_and_malformed_deltas() {
+    let source = b"abcdef0123456789";
+    assert_amplifying_and_reuse_parity(source);
+    assert_malformed_precedence_and_clear(source);
+  }
+
+  proptest! {
+    #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config {
+      cases: 1024,
+      ..proptest::test_runner::Config::default()
+    }))]
+
+    /// W9 differential delta oracle: compares `apply` and `apply_into` (fresh + pre-sized reuse)
+    /// against `apply_to` reference across arbitrary bytes and varied admission budgets.
+    #[test]
+    fn apply_and_apply_into_equal_apply_to_on_arbitrary_deltas(
+      source in proptest::collection::vec(any::<u8>(), 0..64),
+      raw_tail in proptest::collection::vec(any::<u8>(), 0..64),
+      declared_target in 0_u64..160,
+      budget in 0_u64..200,
+    ) {
+      let mut d = Vec::new();
+      write_sizes(
+        Sizes {
+          source: u64::try_from(source.len()).unwrap(),
+          target: declared_target,
+        },
+        &mut d,
+      );
+      d.extend_from_slice(&raw_tail);
+
+      let mut adm_ref = Admission::new(budget);
+      let mut adm_apply = Admission::new(budget);
+      let mut adm_into = Admission::new(budget);
+      let expected = ref_apply(&source, &d, &mut adm_ref);
+      let got_apply = apply(&source, &d, &mut adm_apply);
+      prop_assert_eq!(&got_apply, &expected);
+      prop_assert_eq!(adm_apply.left(), adm_ref.left());
+
+      let mut reuse = Vec::with_capacity(64);
+      reuse.extend_from_slice(b"junk");
+      let got_into = apply_into(&source, &d, &mut adm_into, &mut reuse).map(|()| reuse.clone());
+      prop_assert_eq!(&got_into, &expected);
+      prop_assert_eq!(adm_into.left(), adm_ref.left());
+      if got_into.is_err() {
+        prop_assert!(reuse.is_empty());
+      }
+    }
+  }
+}

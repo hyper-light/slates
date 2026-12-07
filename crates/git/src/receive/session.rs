@@ -107,15 +107,29 @@ pub fn verify_unpacked(
   room: u64,
   object: unpack::Unverified,
 ) -> VerifiedObject {
+  verify_unpacked_inner(format, room, object, None)
+}
+
+/// Shared verification core for [`verify_unpacked`] and [`verify_unpacked_group`], fusing strict
+/// tree `fsck` with [`LocalTargetDedup`] entry recording into a single pass over each tree when
+/// `dedup` is present.
+fn verify_unpacked_inner(
+  format: crate::object_name::ObjectFormat,
+  room: u64,
+  object: unpack::Unverified,
+  mut dedup: Option<&mut LocalTargetDedup>,
+) -> VerifiedObject {
   let outcome = match crate::object_name::name_of(format, object.kind, &object.content) {
     Ok(id) => {
       let content_id = slates_vcs::ContentId::of(&object.content);
       let mut special = Vec::new();
-      let fsck_refusal = if object.kind != crate::object_name::Kind::Blob {
-        super::fsck::check_object(object.kind, &object.content, format, &mut special)
-      } else {
-        None
-      };
+      let fsck_refusal = check_verified_object(
+        object.kind,
+        &object.content,
+        format,
+        &mut special,
+        dedup.as_deref_mut(),
+      );
       let meta = crate::store::parse_meta(format, object.kind, &object.content, room);
       Ok(VerifiedBody {
         id,
@@ -126,10 +140,17 @@ pub fn verify_unpacked(
         meta,
       })
     }
-    Err(attack) => Err(unpack::Refusal::Collision {
-      at: object.offset,
-      attack,
-    }),
+    Err(attack) => {
+      if object.kind == crate::object_name::Kind::Tree
+        && let Some(dedup) = dedup
+      {
+        dedup.mark_malformed();
+      }
+      Err(unpack::Refusal::Collision {
+        at: object.offset,
+        attack,
+      })
+    }
   };
   VerifiedObject {
     at: object.at,
@@ -143,6 +164,36 @@ pub fn verify_unpacked(
   }
 }
 
+/// Runs strict `fsck` on `content`, fusing tree-entry target recording into `dedup` in one pass
+/// when `kind == Kind::Tree` and `dedup` is active.
+fn check_verified_object(
+  kind: crate::object_name::Kind,
+  content: &[u8],
+  format: crate::object_name::ObjectFormat,
+  special: &mut Vec<super::fsck::SpecialBlob>,
+  dedup: Option<&mut LocalTargetDedup>,
+) -> Option<crate::objects::FsckId> {
+  if kind == crate::object_name::Kind::Blob {
+    return None;
+  }
+  if kind == crate::object_name::Kind::Tree
+    && let Some(dedup) = dedup
+  {
+    dedup.begin_tree(format);
+    let refusal =
+      super::fsck::check_object_with_tree_entries(kind, content, format, special, |entry| {
+        dedup.record_entry(entry);
+      });
+    if refusal.is_none() {
+      dedup.finish_tree();
+    } else {
+      dedup.mark_malformed();
+    }
+    return refusal;
+  }
+  super::fsck::check_object(kind, content, format, special)
+}
+
 /// Result of verifying a group of [`unpack::Unverified`] entries on a worker shard
 /// ([`verify_unpacked_group`]): the verified objects plus worker-deduplicated tree targets.
 #[derive(Debug)]
@@ -154,8 +205,8 @@ pub struct VerifiedGroup {
 }
 
 /// Pure stateless worker function executed across shards via `xshard::ComputeScatter`: verifies a
-/// group of unpacked objects via [`verify_unpacked`] and deduplicates valid non-gitlink tree
-/// targets locally on the worker shard before shipping the compact result back to the owner shard.
+/// group of unpacked objects and deduplicates valid non-gitlink tree targets in a single fused
+/// pass on the worker shard before shipping the compact result back to the owner shard.
 pub fn verify_unpacked_group(
   format: crate::object_name::ObjectFormat,
   room: u64,
@@ -164,14 +215,12 @@ pub fn verify_unpacked_group(
   let mut items = Vec::with_capacity(objects.len());
   let mut dedup = LocalTargetDedup::new(format, room);
   for object in objects {
-    let verified = verify_unpacked(format, room, object);
-    if verified.kind == crate::object_name::Kind::Tree {
-      match &verified.outcome {
-        Ok(body) if body.fsck_refusal.is_none() => dedup.record_tree(format, &body.content),
-        _ => dedup.mark_malformed(),
-      }
-    }
-    items.push(verified);
+    items.push(verify_unpacked_inner(
+      format,
+      room,
+      object,
+      Some(&mut dedup),
+    ));
   }
   VerifiedGroup {
     items,

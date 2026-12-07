@@ -122,25 +122,41 @@ const DOTGIT_ENDS: &[u8] = b"/\\:";
 /// Format: what may end a special dotfile's name in `is_ntfs_dot_generic`: a stream's `:`.
 const STREAM: &[u8] = b":";
 
+/// Format: length of `.git`, the shortest dot-prefixed name matched by `is_ntfs_dotgit` (`path.c`).
+const NTFS_DOTGIT_MIN_LEN: usize = b".git".len();
+
+/// Format: length of `git~1`, the shortest non-dot NTFS short name for `.git` (`path.c`).
+const NTFS_GIT_SHORT_LEN: usize = b"git~1".len();
+
+/// Format: byte index of `~` in `git~1` (`path.c`).
+const NTFS_GIT_TILDE_AT: usize = 3;
+
 /// `is_ntfs_dotgit`: `.git` or `git~1`, either case, then only spaces and dots up to the end, a separator of either
 /// platform or a `:`.
 fn is_ntfs_git(name: &[u8]) -> bool {
-  if !matches!(name.first(), Some(b'.' | b'g' | b'G')) {
-    return false;
+  match name.first() {
+    Some(b'.') if name.len() >= NTFS_DOTGIT_MIN_LEN => {
+      strip_prefix_folded(name, b".git").is_some_and(|rest| only_spaces_and_dots(rest, DOTGIT_ENDS))
+    }
+    Some(b'g' | b'G')
+      if name.len() >= NTFS_GIT_SHORT_LEN && name.get(NTFS_GIT_TILDE_AT) == Some(&b'~') =>
+    {
+      strip_prefix_folded(name, b"git~1")
+        .is_some_and(|rest| only_spaces_and_dots(rest, DOTGIT_ENDS))
+    }
+    _ => false,
   }
-  if matches!(name.first(), Some(b'g' | b'G')) && !matches!(name.get(1), Some(b'i' | b'I')) {
-    return false;
-  }
-  strip_prefix_folded(name, b".git")
-    .or_else(|| strip_prefix_folded(name, b"git~1"))
-    .is_some_and(|rest| only_spaces_and_dots(rest, DOTGIT_ENDS))
 }
 
 /// Format: the characters of an NTFS short name before its `~` ("shortened to 6 characters", path.c).
 const SHORT_NAME_PREFIX: usize = 6;
 
 /// Format: the characters of an 8.3 short name's base (path.c's fall-back loop, `i < 8`).
-const SHORT_NAME_BASE: usize = 8;
+pub(crate) const SHORT_NAME_BASE: usize = 8;
+
+/// Format: exclusive upper bound of indices (`1..=SHORT_NAME_PREFIX`) where any `g`/`G`-prefixed
+/// NTFS short name (`git~1`, `gitmod~1`, `gi7eba~1`, `g~123456`) must carry its `~` (`path.c`).
+const NTFS_TILDE_SCAN_END: usize = SHORT_NAME_PREFIX + 1;
 
 /// Format: the last number of a regular short name, `~1` to `~4` (path.c).
 const REGULAR_SHORT_NAME_LAST: u8 = b'4';
@@ -152,35 +168,17 @@ fn is_ntfs_dot(name: &[u8], dotgit_name: &[u8], prefix: &[u8; SHORT_NAME_PREFIX]
   let Some(&first) = name.first() else {
     return false;
   };
-  if first != b'.'
-    && first != b'~'
-    && dotgit_name
-      .first()
-      .is_none_or(|byte| !first.eq_ignore_ascii_case(byte))
-    && prefix
-      .first()
-      .is_none_or(|byte| !first.eq_ignore_ascii_case(byte))
-  {
+  if first == b'.' {
+    return name
+      .get(1..)
+      .and_then(|rest| strip_prefix_folded(rest, dotgit_name))
+      .is_some_and(|rest| only_spaces_and_dots(rest, STREAM));
+  }
+  if name.len() < SHORT_NAME_BASE {
     return false;
   }
-  if first != b'.' && first != b'~' {
-    let second = name.get(1).copied().unwrap_or(0);
-    if second != b'~'
-      && dotgit_name
-        .get(1)
-        .is_none_or(|byte| !second.eq_ignore_ascii_case(byte))
-      && prefix
-        .get(1)
-        .is_none_or(|byte| !second.eq_ignore_ascii_case(byte))
-    {
-      return false;
-    }
-  }
-  if let Some(rest) = name
-    .strip_prefix(b".")
-    .and_then(|rest| strip_prefix_folded(rest, dotgit_name))
-  {
-    return only_spaces_and_dots(rest, STREAM);
+  if first != b'~' && !starts_with_ntfs_short_head(name, first, dotgit_name, prefix) {
+    return false;
   }
   let short = dotgit_name.get(..SHORT_NAME_PREFIX).unwrap_or(dotgit_name);
   if strip_prefix_folded(name, short).is_some()
@@ -194,6 +192,33 @@ fn is_ntfs_dot(name: &[u8], dotgit_name: &[u8], prefix: &[u8; SHORT_NAME_PREFIX]
   }
   fall_back_short_name(name, prefix)
     .is_some_and(|end| only_spaces_and_dots(name.get(end..).unwrap_or_default(), STREAM))
+}
+
+/// Checks whether a non-dot, non-leading-`~` name's first two bytes can match either the regular or
+/// fallback NTFS 8.3 short name of `dotgit_name`/`prefix`.
+fn starts_with_ntfs_short_head(
+  name: &[u8],
+  first: u8,
+  dotgit_name: &[u8],
+  prefix: &[u8; SHORT_NAME_PREFIX],
+) -> bool {
+  let matches_first = dotgit_name
+    .first()
+    .is_some_and(|byte| first.eq_ignore_ascii_case(byte))
+    || prefix
+      .first()
+      .is_some_and(|byte| first.eq_ignore_ascii_case(byte));
+  if !matches_first {
+    return false;
+  }
+  let second = name.get(1).copied().unwrap_or(0);
+  second == b'~'
+    || dotgit_name
+      .get(1)
+      .is_some_and(|byte| second.eq_ignore_ascii_case(byte))
+    || prefix
+      .get(1)
+      .is_some_and(|byte| second.eq_ignore_ascii_case(byte))
 }
 
 /// path.c's fall-back short-name loop over the first eight characters: up to six of `prefix` (either case, never a
@@ -223,6 +248,50 @@ fn fall_back_short_name(name: &[u8], prefix: &[u8; SHORT_NAME_PREFIX]) -> Option
     index = index.saturating_add(1);
   }
   Some(index)
+}
+
+/// Prefilter for a name whose first byte is `.`: returns `true` whenever it can match any
+/// `.git*` special name (`dotgit`, `dotgitmodules`, `dotgitattributes`, `dotgitignore`).
+#[inline]
+pub(crate) fn maybe_dotgit_after_dot(name: &[u8]) -> bool {
+  name
+    .get(1)
+    .is_some_and(|&second| matches!(second, b'g' | b'G') || !second.is_ascii())
+}
+
+/// Prefilter for a name whose first byte is `g` or `G`: returns `true` whenever it can match an
+/// NTFS short name for `.git`, `.gitmodules`, `.gitattributes`, or `.gitignore`.
+#[inline]
+pub(crate) fn maybe_dotgit_after_g(name: &[u8]) -> bool {
+  name.len() >= NTFS_GIT_SHORT_LEN
+    && name
+      .get(1)
+      .is_some_and(|&second| matches!(second, b'i' | b'I' | b'~'))
+    && name
+      .get(1..name.len().min(NTFS_TILDE_SCAN_END))
+      .is_some_and(|window| window.contains(&b'~'))
+}
+
+/// Fast-path prefilter guaranteed to return `true` for every name matched by [`dotgit`],
+/// [`dotgitmodules`], [`dotgitattributes`], or [`dotgitignore`].
+///
+/// Every HFS+ ignorable code point starts with a non-ASCII UTF-8 byte (`>= 0x80`); dot-prefixed
+/// `.git*` requires byte 1 in `{g, G}` or non-ASCII; `g`/`G`-prefixed NTFS short names (`git~1`,
+/// `gitmod~1..4`, `gitatt~1..4`, `gitign~1..4`, and fallback prefixes `gi7eba`/`gi7d29`/`gi250a`)
+/// all have length `>= 5`, byte 1 in `{i, I, ~}`, and a `~` within bytes `1..7`; and `~`-prefixed
+/// fallback short names require length `>= 8`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn maybe_dotgit_family(name: &[u8]) -> bool {
+  let Some(&first) = name.first() else {
+    return false;
+  };
+  match first {
+    b'.' => maybe_dotgit_after_dot(name),
+    b'g' | b'G' => maybe_dotgit_after_g(name),
+    b'~' => name.len() >= SHORT_NAME_BASE,
+    byte => !byte.is_ascii(),
+  }
 }
 
 /// `.git` as HFS+ or NTFS reads it (`is_hfs_dotgit || is_ntfs_dotgit`).
@@ -259,3 +328,7 @@ pub(crate) fn dotgitignore(name: &[u8]) -> bool {
 pub(crate) fn dotmailmap(name: &[u8]) -> bool {
   is_hfs_dot(name, b"mailmap") || is_ntfs_dot(name, b"mailmap", b"maba30")
 }
+
+#[cfg(test)]
+#[path = "tests/dotgit_oracle.rs"]
+mod oracle_tests;

@@ -64,38 +64,74 @@ pub(crate) fn check_object(
   format: ObjectFormat,
   special_blobs: &mut Vec<SpecialBlob>,
 ) -> Option<FsckId> {
+  check_object_with_tree_entries(kind, content, format, special_blobs, |_| {})
+}
+
+/// Like [`check_object`], invoking `on_tree_entry` once for each decoded entry during the single
+/// `tree::fsck_each` pass when `kind == Kind::Tree`.
+pub(crate) fn check_object_with_tree_entries(
+  kind: Kind,
+  content: &[u8],
+  format: ObjectFormat,
+  special_blobs: &mut Vec<SpecialBlob>,
+  on_tree_entry: impl FnMut(&tree::Entry<'_>),
+) -> Option<FsckId> {
   match kind {
     Kind::Commit => commit::fsck(content, format, Strictness::Strict).refusal(),
     Kind::Tag => tag::fsck(content, format, Strictness::Strict).refusal(),
-    Kind::Tree => {
-      let mut scratch = Admission::new(u64::MAX);
-      match tree::fsck(content, format, Strictness::Strict, &mut scratch) {
-        Ok(checked) => {
-          if let Some(finding) = checked.report.refusal() {
-            return Some(finding);
-          }
-          for raw in checked.gitmodules {
-            if let Some(id) = ObjectId::from_bytes(format, raw) {
-              special_blobs.push(SpecialBlob {
-                id,
-                kind: SpecialKind::Gitmodules,
-              });
-            }
-          }
-          for raw in checked.gitattributes {
-            if let Some(id) = ObjectId::from_bytes(format, raw) {
-              special_blobs.push(SpecialBlob {
-                id,
-                kind: SpecialKind::Gitattributes,
-              });
-            }
-          }
-          None
-        }
-        Err(_) => Some(FsckId::BadTree),
-      }
-    }
+    Kind::Tree => check_tree(content, format, special_blobs, on_tree_entry),
     Kind::Blob => None,
+  }
+}
+
+/// Checks one tree object under strict push rules, forwarding each decoded entry to
+/// `on_tree_entry` and appending referenced `.gitmodules`/`.gitattributes` blobs to
+/// `special_blobs` when the tree passes.
+fn check_tree(
+  content: &[u8],
+  format: ObjectFormat,
+  special_blobs: &mut Vec<SpecialBlob>,
+  on_tree_entry: impl FnMut(&tree::Entry<'_>),
+) -> Option<FsckId> {
+  let mut scratch = Admission::new(u64::MAX);
+  let Ok(checked) = tree::fsck_each(
+    content,
+    format,
+    Strictness::Strict,
+    &mut scratch,
+    on_tree_entry,
+  ) else {
+    return Some(FsckId::BadTree);
+  };
+  if let Some(finding) = checked.report.refusal() {
+    return Some(finding);
+  }
+  record_special_ids(
+    checked.gitmodules,
+    SpecialKind::Gitmodules,
+    format,
+    special_blobs,
+  );
+  record_special_ids(
+    checked.gitattributes,
+    SpecialKind::Gitattributes,
+    format,
+    special_blobs,
+  );
+  None
+}
+
+/// Appends raw special-dotfile object ids from a checked tree to `special_blobs`.
+fn record_special_ids(
+  raws: Vec<&[u8]>,
+  kind: SpecialKind,
+  format: ObjectFormat,
+  special_blobs: &mut Vec<SpecialBlob>,
+) {
+  for raw in raws {
+    if let Some(id) = ObjectId::from_bytes(format, raw) {
+      special_blobs.push(SpecialBlob { id, kind });
+    }
   }
 }
 

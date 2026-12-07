@@ -211,12 +211,20 @@ impl TargetStore {
   /// Returns whether slot `idx` equals `target` without reconstructing an `ObjectId`.
   fn equals_at(&self, idx: usize, target: TreeTarget) -> bool {
     match (self, target.id.format()) {
-      (Self::Sha1(items), ObjectFormat::Sha1) => items.get(idx).is_some_and(|item| {
-        item.kind == target.kind && item.bytes.as_slice() == target.id.as_bytes()
-      }),
-      (Self::Sha256(items), ObjectFormat::Sha256) => items.get(idx).is_some_and(|item| {
-        item.kind == target.kind && item.bytes.as_slice() == target.id.as_bytes()
-      }),
+      (Self::Sha1(items), ObjectFormat::Sha1) => {
+        <&[u8; SHA1_RAW_LEN]>::try_from(target.id.as_bytes()).is_ok_and(|raw| {
+          items
+            .get(idx)
+            .is_some_and(|item| item.kind == target.kind && item.bytes == *raw)
+        })
+      }
+      (Self::Sha256(items), ObjectFormat::Sha256) => {
+        <&[u8; MAX_RAW_LEN]>::try_from(target.id.as_bytes()).is_ok_and(|raw| {
+          items
+            .get(idx)
+            .is_some_and(|item| item.kind == target.kind && item.bytes == *raw)
+        })
+      }
       _ => false,
     }
   }
@@ -275,6 +283,16 @@ pub struct ChunkTreeTargets {
   pub(crate) malformed: bool,
 }
 
+#[cfg(test)]
+impl ChunkTreeTargets {
+  /// Materializes all stored unique `(Kind, ObjectId)` targets for differential oracle tests.
+  pub(crate) fn targets_vec(&self) -> Vec<(Kind, ObjectId)> {
+    (0..self.targets.len())
+      .filter_map(|idx| self.targets.get(idx).map(|t| (t.kind, t.id)))
+      .collect()
+  }
+}
+
 /// Hashes `(kind, raw_bytes)` using the cryptographic digest prefix without SipHash overhead.
 #[inline]
 fn hash_target_bytes(kind: Kind, raw: &[u8]) -> u64 {
@@ -283,6 +301,84 @@ fn hash_target_bytes(kind: Kind, raw: &[u8]) -> u64 {
     .map_or(0_u64, |chunk| u64::from_le_bytes(*chunk));
   let mixed = (head ^ u64::from(kind.pack_number())).wrapping_mul(TARGET_HASH_MIX);
   mixed ^ (mixed >> u32::BITS)
+}
+
+/// Probes `table` for a SHA-1 `(kind, raw)` target without constructing an [`ObjectId`].
+#[inline]
+fn probe_raw_sha1(
+  table: &[u32],
+  items: &[Sha1Target],
+  kind: Kind,
+  raw: &[u8; SHA1_RAW_LEN],
+  hash: u64,
+) -> Option<(usize, bool)> {
+  let mask = table.len().checked_sub(1)?;
+  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+  for _ in 0..table.len() {
+    let entry = *table.get(slot)?;
+    if entry == 0 {
+      return Some((slot, false));
+    }
+    let idx = usize::try_from(entry.saturating_sub(1)).ok()?;
+    if items
+      .get(idx)
+      .is_some_and(|item| item.kind == kind && item.bytes == *raw)
+    {
+      return Some((slot, true));
+    }
+    slot = slot.wrapping_add(1) & mask;
+  }
+  None
+}
+
+/// Probes `table` for a SHA-256 `(kind, raw)` target without constructing an [`ObjectId`].
+#[inline]
+fn probe_raw_sha256(
+  table: &[u32],
+  items: &[Sha256Target],
+  kind: Kind,
+  raw: &[u8; MAX_RAW_LEN],
+  hash: u64,
+) -> Option<(usize, bool)> {
+  let mask = table.len().checked_sub(1)?;
+  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+  for _ in 0..table.len() {
+    let entry = *table.get(slot)?;
+    if entry == 0 {
+      return Some((slot, false));
+    }
+    let idx = usize::try_from(entry.saturating_sub(1)).ok()?;
+    if items
+      .get(idx)
+      .is_some_and(|item| item.kind == kind && item.bytes == *raw)
+    {
+      return Some((slot, true));
+    }
+    slot = slot.wrapping_add(1) & mask;
+  }
+  None
+}
+
+/// Probes `table` for raw `(kind, raw)` against `targets`, returning `(slot, present)`.
+#[inline]
+fn probe_raw_slot(
+  table: &[u32],
+  targets: &TargetStore,
+  kind: Kind,
+  raw: &[u8],
+  hash: u64,
+) -> Option<(usize, bool)> {
+  match targets {
+    TargetStore::Sha1(items) => {
+      let arr = <&[u8; SHA1_RAW_LEN]>::try_from(raw).ok()?;
+      probe_raw_sha1(table, items, kind, arr, hash)
+    }
+    TargetStore::Sha256(items) => {
+      let arr = <&[u8; MAX_RAW_LEN]>::try_from(raw).ok()?;
+      probe_raw_sha256(table, items, kind, arr, hash)
+    }
+    TargetStore::Empty => None,
+  }
 }
 
 /// Returns the slot index in `table` holding `target` (or the first empty slot where it belongs).
@@ -392,49 +488,88 @@ impl LocalTargetDedup {
     self.table = Vec::new();
   }
 
-  /// Extracts and deduplicates all non-gitlink `(Kind, ObjectId)` targets of one raw tree object.
-  pub(crate) fn record_tree(&mut self, format: ObjectFormat, content: &[u8]) {
+  /// Prepares to record entries of one tree during a fused single-pass `tree::fsck_each` walk.
+  #[inline]
+  pub(crate) fn begin_tree(&mut self, format: ObjectFormat) {
     if self.malformed || format != self.format {
       self.mark_malformed();
-      return;
     }
-    for entry in crate::objects::tree::entries(content, format) {
-      let Ok(entry) = entry else {
-        self.mark_malformed();
-        return;
-      };
-      let kind = entry.kind();
-      if kind == Kind::Commit {
-        continue;
-      }
-      let Some(id) = entry.object_id(format) else {
-        self.mark_malformed();
-        return;
-      };
-      if !self.insert(TreeTarget { kind, id }) {
-        self.mark_malformed();
-        return;
-      }
-    }
-    self.trees_covered = self.trees_covered.saturating_add(1);
   }
 
-  /// Inserts `target` into the worker-local table, returning `false` if the byte cap is exceeded.
-  fn insert(&mut self, target: TreeTarget) -> bool {
+  /// Records one decoded tree entry directly during a fused `tree::fsck_each` walk, skipping
+  /// gitlinks (`Kind::Commit`) and avoiding per-entry `ObjectId` copies on duplicate hits.
+  #[inline]
+  pub(crate) fn record_entry(&mut self, entry: &crate::objects::tree::Entry<'_>) {
+    if self.malformed {
+      return;
+    }
+    let kind = entry.kind();
+    if kind == Kind::Commit {
+      return;
+    }
+    if !self.insert_raw(kind, entry.id) {
+      self.mark_malformed();
+    }
+  }
+
+  /// Completes a valid tree recorded through [`Self::begin_tree`] and [`Self::record_entry`].
+  #[inline]
+  pub(crate) fn finish_tree(&mut self) {
+    if !self.malformed {
+      self.trees_covered = self.trees_covered.saturating_add(1);
+    }
+  }
+
+  /// Inserts raw `(kind, raw)` into the worker-local table, probing existing slots before growing
+  /// so repeated targets across consecutive tree revisions pay zero capacity checks or copies.
+  #[inline]
+  fn insert_raw(&mut self, kind: Kind, raw: &[u8]) -> bool {
+    let hash = hash_target_bytes(kind, raw);
+    let mut cached_slot = None;
+    if !self.table.is_empty() {
+      let Some((slot, present)) = probe_raw_slot(&self.table, &self.targets, kind, raw, hash)
+      else {
+        return false;
+      };
+      if present {
+        return true;
+      }
+      cached_slot = Some(slot);
+    }
+    self.insert_raw_miss(kind, raw, hash, cached_slot)
+  }
+
+  /// Cold path of [`Self::insert_raw`] for a genuinely new target not yet in `self.table`.
+  #[cold]
+  fn insert_raw_miss(
+    &mut self,
+    kind: Kind,
+    raw: &[u8],
+    hash: u64,
+    cached_slot: Option<usize>,
+  ) -> bool {
+    let prev_table_len = self.table.len();
     let next_len = self.targets.len().saturating_add(1);
     if !self.ensure_capacity(next_len) {
       return false;
     }
-    let Some((slot, present)) = probe_slot(&self.table, &self.targets, target) else {
-      return false;
+    let slot = match cached_slot {
+      Some(slot) if self.table.len() == prev_table_len => slot,
+      _ => {
+        let Some((slot, present)) = probe_raw_slot(&self.table, &self.targets, kind, raw, hash)
+        else {
+          return false;
+        };
+        if present {
+          return true;
+        }
+        slot
+      }
     };
-    if present {
-      return true;
-    }
     let Ok(code) = u32::try_from(next_len) else {
       return false;
     };
-    if !self.targets.push(target) {
+    if !self.push_raw(kind, raw) {
       return false;
     }
     if let Some(cell) = self.table.get_mut(slot) {
@@ -442,6 +577,27 @@ impl LocalTargetDedup {
       true
     } else {
       false
+    }
+  }
+
+  /// Appends a raw `(kind, raw)` target into `self.targets` without constructing an `ObjectId`.
+  fn push_raw(&mut self, kind: Kind, raw: &[u8]) -> bool {
+    match &mut self.targets {
+      TargetStore::Sha1(items) => {
+        let Ok(bytes) = <[u8; SHA1_RAW_LEN]>::try_from(raw) else {
+          return false;
+        };
+        items.push(Sha1Target { kind, bytes });
+        true
+      }
+      TargetStore::Sha256(items) => {
+        let Ok(bytes) = <[u8; MAX_RAW_LEN]>::try_from(raw) else {
+          return false;
+        };
+        items.push(Sha256Target { kind, bytes });
+        true
+      }
+      TargetStore::Empty => false,
     }
   }
 
