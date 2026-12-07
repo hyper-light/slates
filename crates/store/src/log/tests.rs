@@ -5621,3 +5621,356 @@ fn s4_r4_sync_commit_closing_buffered_batch_survives_media_fault() {
   let r6 = append(&mut reopened, 6, &payload(6, 1_024), 512);
   assert_eq!(r6.offset, r5.end());
 }
+
+/// Builds the Session-1 image for `stale_record_hole` (`r1` sync, `r2..r4` buffered, `r5` 80 KiB
+/// buffered > `VERIFY_PIECE` to exercise multi-chunk zeroing, `sync()` -> `F1`, optional `r6`/`r7`
+/// buffered with `durable_end_at_write == F1`).
+fn s4_r5_build_stale_record_session(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  with_post_sync: bool,
+) -> (Vec<u8>, Vec<Located>, u64) {
+  let (mut log, _) = s4_sealed_sim(seed, seal);
+  let mut locs = vec![append(&mut log, 1, &payload(1, 3_000), 1_024)];
+  for seq in 2u8..=4 {
+    locs.push(append_buffered(
+      &mut log,
+      u64::from(seq),
+      &payload(seq, 3_000),
+      1_024,
+    ));
+  }
+  locs.push(append_buffered(&mut log, 5, &payload(5, 80_000), 4_096));
+  let f1 = log.sync().unwrap();
+  if with_post_sync {
+    locs.push(append_buffered(&mut log, 6, &payload(6, 3_000), 1_024));
+    locs.push(append_buffered(&mut log, 7, &payload(7, 3_000), 1_024));
+  }
+  (s4_r4_image_of(log), locs, f1)
+}
+
+/// Runs Session 2 + power-loss reorder + Session 3 (full and anchor-seeded) over `faulted` for one
+/// `stale_record_hole` variant, asserting durable stale-tail clearing (`sync_barriers == 1`),
+/// exact `skipped == 1` durable-loss accounting, and zero hole (`[1, 2, 3, 4]`, anchor `[]`).
+fn s4_r5_assert_stale_record_variant(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  faulted: &[u8],
+  locs: &[Located],
+  f1: u64,
+) {
+  let (r4, r5) = (locs[3], locs[4]);
+  let sim2 = file(seed);
+  sim2.write_all_at(faulted, 0).unwrap();
+  sim2.sync_data().unwrap();
+  let mut seqs2 = Vec::new();
+  let mut log2 = ChangesetLog::recover_sealed(sim2, 0, seal, |_, loc| {
+    seqs2.push(loc.header.sequence);
+  })
+  .unwrap();
+  assert_eq!(
+    (seqs2, log2.end(), log2.skipped(), log2.sync_barriers()),
+    (vec![1, 2, 3, 4], r5.offset, 1, 0)
+  );
+
+  let ra = append_buffered(&mut log2, 10, &payload(10, 5_000), 1_024);
+  assert_eq!(log2.sync_barriers(), 1);
+  let rb = append_buffered(&mut log2, 11, &payload(11, 1_000), 1_024);
+  assert_eq!(log2.sync_barriers(), 1);
+  assert!(rb.end() < f1);
+  let image2 = s4_r4_image_of(log2);
+
+  let mut lost = image2.clone();
+  let (from, to) = (
+    usize::try_from(ra.offset).unwrap(),
+    usize::try_from(ra.end()).unwrap(),
+  );
+  lost[from..to].copy_from_slice(&faulted[from..to]);
+  assert_eq!(
+    s4_r3_recover_with_flips(&lost, seal, &[], Err(0)),
+    (vec![1, 2, 3, 4], r5.offset, 0)
+  );
+
+  let anchor = AnchorFacts {
+    offset: r4.end(),
+    durable_end: r4.durable_end_at_write,
+    identity_prefix: Some(id_prefix(&r4.identity)),
+  };
+  assert_eq!(
+    s4_r3_recover_with_flips(&lost, seal, &[], Ok(anchor)),
+    (Vec::new(), r5.offset, 0)
+  );
+}
+
+/// S4 R5 regression (P2 / P4 — `stale_record_hole` + proven-durable loss accounting): Do: run
+/// Variant A (header flips in `r5` and `r6`, leaving stale `r7` with `durable_end_at_write == F1`),
+/// Variant B (header flip in `r5` + `r6` lost leaving `SLSF(F1)` and `r7`), and a direct `sync()`
+/// call before `begin()` on a stale-tail log.
+/// Expect: Variant A Session 2 counts `skipped == 1` (`proven_durable_end > gap_at`, P4); first
+/// append or `sync()` durably clears the multi-chunk stale tail once (`sync_barriers == 1`),
+/// leaving subsequent appends and retries at zero extra barriers; and Session 3 (both full and
+/// `recover_sealed_from_anchor`) recovers `[1, 2, 3, 4]` / `[]` with zero hole.
+#[test]
+fn s4_r5_stale_record_past_cut_is_cleared_and_counts_proven_loss() {
+  let seal = [0x5Du8; SEAL_BYTES];
+  let (image1, locs, f1) = s4_r5_build_stale_record_session(550, seal, true);
+  let (image_sync, _, f1_sync) = s4_r5_build_stale_record_session(550, seal, false);
+  assert_eq!(f1, f1_sync);
+  let (r5, r6) = (locs[4], locs[5]);
+
+  let mut faulted_a = image1.clone();
+  for rec in [r5, r6] {
+    let bit = usize::try_from(rec.offset).unwrap() + HEADER_BYTES / 2;
+    faulted_a[bit] ^= 0x01;
+  }
+  s4_r5_assert_stale_record_variant(551, seal, &faulted_a, &locs, f1);
+
+  let mut faulted_b = image1;
+  let r5_bit = usize::try_from(r5.offset).unwrap() + HEADER_BYTES / 2;
+  faulted_b[r5_bit] ^= 0x01;
+  let (r6_from, r6_to) = (
+    usize::try_from(r6.offset).unwrap(),
+    usize::try_from(r6.end()).unwrap(),
+  );
+  for (at, slot) in faulted_b.iter_mut().enumerate().take(r6_to).skip(r6_from) {
+    *slot = image_sync.get(at).copied().unwrap_or(0);
+  }
+  s4_r5_assert_stale_record_variant(552, seal, &faulted_b, &locs, f1);
+
+  // Calling `sync()` before `begin()` clears the stale tail once and is idempotent thereafter.
+  let sim_sync = file(553);
+  sim_sync.write_all_at(&faulted_a, 0).unwrap();
+  sim_sync.sync_data().unwrap();
+  let (mut log_sync, _) = s4_recover_sealed(sim_sync, seal);
+  assert_eq!((log_sync.end(), log_sync.sync_barriers()), (r5.offset, 0));
+  assert_eq!(log_sync.sync().unwrap(), r5.offset);
+  assert_eq!(log_sync.sync_barriers(), 1);
+  assert_eq!(log_sync.sync().unwrap(), r5.offset);
+  assert_eq!(log_sync.sync_barriers(), 1);
+  let _r10 = append_buffered(&mut log_sync, 10, &payload(10, 1_024), 512);
+  assert_eq!(log_sync.sync_barriers(), 1);
+}
+
+/// Asserts that a cleanly reopened `ChangesetLog` ending at a bound `SLSF` fence executes zero
+/// extra `sync_data` barriers on `sync()` and `begin()`, and exactly one barrier on batch `sync()`.
+fn s4_r5_assert_clean_reopen_zero_extra_sync(mut log: ChangesetLog<SimFile>, expected_end: u64) {
+  assert_eq!((log.end(), log.sync_barriers()), (expected_end, 0));
+  assert_eq!(log.sync().unwrap(), expected_end);
+  assert_eq!(log.sync_barriers(), 0);
+  let r6 = append_buffered(&mut log, 6, &payload(6, 1_024), 512);
+  assert_eq!(r6.offset, expected_end);
+  assert_eq!(log.sync_barriers(), 0);
+  assert_eq!(log.sync().unwrap(), r6.end());
+  assert_eq!(log.sync_barriers(), 1);
+}
+
+/// S4 R5 regression (P2 performance invariant): Do: sync `r1` + buffer `r2..=r5` + `sync()`
+/// (leaving the 48-byte bound `SLSF` fence at EOF), then reopen via `recover_sealed(0)`,
+/// `recover_sealed(F)`, and `recover_sealed_from_anchor(r5)`, plus a control whose 48-byte tail
+/// has a corrupted fence byte.
+/// Expect: every clean reopen executes 0 `sync_data` barriers on open, `sync()`, and `begin()`,
+/// whereas a corrupted 48-byte tail triggers durable clearing (`sync_barriers == 1`).
+#[test]
+fn s4_r5_clean_reopen_after_sync_fence_uses_zero_extra_sync_barriers() {
+  let seal = [0x5Eu8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(554, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 2_000), 1_024);
+  for seq in 2u8..=4 {
+    let _ = append_buffered(&mut log, u64::from(seq), &payload(seq, 2_000), 1_024);
+  }
+  let r5 = append_buffered(&mut log, 5, &payload(5, 2_000), 1_024);
+  let f = log.sync().unwrap();
+  assert_eq!(f, r5.end());
+  let image = s4_r4_image_of(log);
+  assert_eq!(
+    u64::try_from(image.len()).unwrap(),
+    f + u64::try_from(SYNC_FENCE_BYTES).unwrap()
+  );
+
+  let load = |seed: u64, bytes: &[u8]| {
+    let sim = file(seed);
+    sim.write_all_at(bytes, 0).unwrap();
+    sim.sync_data().unwrap();
+    sim
+  };
+
+  let (from_zero, _) = s4_recover_sealed(load(555, &image), seal);
+  s4_r5_assert_clean_reopen_zero_extra_sync(from_zero, f);
+
+  let from_end = ChangesetLog::recover_sealed(load(556, &image), f, seal, |_, _| {}).unwrap();
+  s4_r5_assert_clean_reopen_zero_extra_sync(from_end, f);
+
+  let anchor = AnchorFacts {
+    offset: r5.end(),
+    durable_end: r5.durable_end_at_write,
+    identity_prefix: Some(id_prefix(&r5.identity)),
+  };
+  let from_anchor =
+    ChangesetLog::recover_sealed_from_anchor(load(557, &image), anchor, seal, |_, _| {}).unwrap();
+  s4_r5_assert_clean_reopen_zero_extra_sync(from_anchor, f);
+
+  // Control: corrupting 1 byte in the trailing 48 bytes turns it into a stale tail cleared on begin.
+  let mut corrupt_fence = image;
+  let last = corrupt_fence.len() - 1;
+  corrupt_fence[last] ^= 0x01;
+  let (mut dirty, _) = s4_recover_sealed(load(558, &corrupt_fence), seal);
+  assert_eq!(dirty.sync_barriers(), 0);
+  let _r6 = append_buffered(&mut dirty, 6, &payload(6, 1_024), 512);
+  assert_eq!(dirty.sync_barriers(), 1);
+}
+
+/// Verifies transient `ToggleSyncFailFile` errors during `clear_stale_tail()` refuse `sync()` and
+/// `begin()` without mutating state or counting barriers, then retry cleanly once the error clears.
+fn s4_r5_assert_toggle_clear_retry(seal: [u8; SEAL_BYTES], image: &[u8], r5_offset: u64) {
+  let sim_a = file(560);
+  sim_a.write_all_at(image, 0).unwrap();
+  sim_a.sync_data().unwrap();
+  let toggle = ToggleSyncFailFile {
+    inner: sim_a,
+    fail_next_sync: core::cell::Cell::new(true),
+  };
+  let mut log_a = ChangesetLog::recover_sealed(toggle, 0, seal, |_, _| {}).unwrap();
+  assert!(matches!(log_a.sync(), Err(LogError::Disk(_))));
+  assert_eq!(log_a.sync_barriers(), 0);
+  log_a.file().fail_next_sync.set(true);
+  assert!(matches!(log_a.begin(header(10, 1)), Err(LogError::Disk(_))));
+  assert!(!log_a.is_open());
+  assert_eq!(log_a.sync_barriers(), 0);
+  let ra = {
+    let mut rec = log_a.begin(header(10, 1)).unwrap();
+    rec.section(SectionKind::Payload, 1_024).unwrap();
+    rec.piece(&payload(10, 1_024)).unwrap();
+    rec.commit_buffered().unwrap()
+  };
+  assert_eq!((ra.offset, log_a.sync_barriers()), (r5_offset, 1));
+}
+
+/// Verifies native `SimFile` `Fault::SyncError` during `clear_stale_tail()` refuses `begin()`
+/// cleanly, re-zeroes and persists on retry, and leaves stale records erased across `Crash::LoseAll`.
+fn s4_r5_assert_simfile_clear_retry(seal: [u8; SEAL_BYTES], image: &[u8], r5_offset: u64) {
+  let sim_b = file(561);
+  sim_b.write_all_at(image, 0).unwrap();
+  sim_b.sync_data().unwrap();
+  let (mut log_b, _) = s4_recover_sealed(sim_b, seal);
+  log_b.file().inject(Fault::SyncError).unwrap();
+  assert!(matches!(log_b.begin(header(10, 1)), Err(LogError::Disk(_))));
+  assert!(!log_b.is_open());
+  assert_eq!(log_b.sync_barriers(), 0);
+  let _ra = append_buffered(&mut log_b, 10, &payload(10, 5_000), 1_024);
+  let _rb = append_buffered(&mut log_b, 11, &payload(11, 1_000), 1_024);
+  assert_eq!(log_b.sync_barriers(), 1);
+  let crashed = log_b.into_file();
+  crashed.crash(Crash::LoseAll).unwrap();
+  let (rec, found) = s4_recover_sealed(crashed, seal);
+  let seqs: Vec<u64> = found.iter().map(|loc| loc.header.sequence).collect();
+  assert_eq!(
+    (seqs, rec.end(), rec.skipped()),
+    (vec![1, 2, 3, 4], r5_offset, 0)
+  );
+}
+
+/// S4 R5 regression (P2 `safe-to-rerun` on `SyncError` during stale-tail clearing): Do: reopen a
+/// log with a stale post-cut record (`r7`), inject `SyncError` (both via `ToggleSyncFailFile` and
+/// native `SimFile` `Fault::SyncError`) before the first `begin()` and `sync()`, then retry after
+/// the error clears and crash with `Crash::LoseAll`.
+/// Expect: every failed clear refuses cleanly (`Err(LogError::Disk(_))`, `!is_open()`,
+/// `sync_barriers == 0`) without writing a record header; the retry re-zeroes and syncs
+/// (`sync_barriers == 1`), admits the new records, and leaves `[end, old_len)` durably cleared
+/// across `Crash::LoseAll` so stale `r7` cannot resurrect or prove a hole.
+#[test]
+fn s4_r5_stale_tail_clear_refuses_and_retries_cleanly_on_sync_error() {
+  let seal = [0x5Fu8; SEAL_BYTES];
+  let (mut image, locs, _) = s4_r5_build_stale_record_session(559, seal, true);
+  let (r5, r6) = (locs[4], locs[5]);
+  for rec in [r5, r6] {
+    let bit = usize::try_from(rec.offset).unwrap() + HEADER_BYTES / 2;
+    image[bit] ^= 0x01;
+  }
+  s4_r5_assert_toggle_clear_retry(seal, &image, r5.offset);
+  s4_r5_assert_simfile_clear_retry(seal, &image, r5.offset);
+}
+
+/// S4 R5 regression (P3 — `tail_double_fault_drop`): Do: build a tail synced buffered batch
+/// `r2..=r5` closed by `sync()`, a synchronous-close batch (`r2..=r4` buffered + `r5` `commit()`),
+/// and a 5-record batch `r2..=r6` closed by `sync()`; inject double media faults hitting both an
+/// interior record (`r3`) and the final record (`r5`/`r6`).
+/// Expect: every double fault preserves all intact synced siblings (`[1, 2, 4]` or `[1, 2, 4, 5]`)
+/// and reports `skipped == 2`.
+#[test]
+fn s4_r5_tail_batch_double_fault_recovers_intact_synced_records() {
+  let seal = [0x60u8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(562, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 3_000), 1_024);
+  let _r2 = append_buffered(&mut log, 2, &payload(2, 3_000), 1_024);
+  let r3 = append_buffered(&mut log, 3, &payload(3, 3_000), 1_024);
+  let r4 = append_buffered(&mut log, 4, &payload(4, 3_000), 1_024);
+  let r5 = append_buffered(&mut log, 5, &payload(5, 3_000), 1_024);
+  assert_eq!(log.sync().unwrap(), r5.end());
+  let image = s4_r4_image_of(log);
+
+  let r3_hdr = r3.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let r3_pay = r3.offset + r3.len / 2;
+  let r5_hdr = r5.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let r5_pay = r5.offset + r5.len / 2;
+
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_hdr, r5_hdr], Err(0)),
+    (vec![1, 2, 4], r4.end(), 2)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_pay, r5_hdr], Err(0)),
+    (vec![1, 2, 4], r4.end(), 2)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_hdr, r5_pay], Err(0)),
+    (vec![1, 2, 4], r5.end(), 2)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_hdr], Err(0)),
+    (vec![1, 2, 4, 5], r5.end(), 1)
+  );
+
+  // Synchronous-close tail batch (`r5` via `commit()`).
+  let (mut log_sc, _) = s4_sealed_sim(563, seal);
+  let _ = append(&mut log_sc, 1, &payload(1, 3_000), 1_024);
+  let _ = append_buffered(&mut log_sc, 2, &payload(2, 3_000), 1_024);
+  let r3_sc = append_buffered(&mut log_sc, 3, &payload(3, 3_000), 1_024);
+  let r4_sc = append_buffered(&mut log_sc, 4, &payload(4, 3_000), 1_024);
+  let r5_sc = append(&mut log_sc, 5, &payload(5, 3_000), 1_024);
+  let img_sc = s4_r4_image_of(log_sc);
+  assert_eq!(
+    s4_r3_recover_with_flips(
+      &img_sc,
+      seal,
+      &[
+        r3_sc.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+        r5_sc.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+      ],
+      Err(0),
+    ),
+    (vec![1, 2, 4], r4_sc.end(), 2)
+  );
+
+  // Multiple intact records (`r4`, `r5`) between damaged `r3` and damaged final `r6`.
+  let (mut log_m, _) = s4_sealed_sim(564, seal);
+  let _ = append(&mut log_m, 1, &payload(1, 2_000), 1_024);
+  let _ = append_buffered(&mut log_m, 2, &payload(2, 2_000), 1_024);
+  let r3_m = append_buffered(&mut log_m, 3, &payload(3, 2_000), 1_024);
+  let _ = append_buffered(&mut log_m, 4, &payload(4, 2_000), 1_024);
+  let r5_m = append_buffered(&mut log_m, 5, &payload(5, 2_000), 1_024);
+  let r6_m = append_buffered(&mut log_m, 6, &payload(6, 2_000), 1_024);
+  assert_eq!(log_m.sync().unwrap(), r6_m.end());
+  let img_m = s4_r4_image_of(log_m);
+  assert_eq!(
+    s4_r3_recover_with_flips(
+      &img_m,
+      seal,
+      &[
+        r3_m.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+        r6_m.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+      ],
+      Err(0),
+    ),
+    (vec![1, 2, 4, 5], r5_m.end(), 2)
+  );
+}

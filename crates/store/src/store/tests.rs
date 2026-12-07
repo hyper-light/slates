@@ -16487,3 +16487,242 @@ fn s4_r4_store_sync_land_closing_buffered_batch_survives_media_fault() {
     s4_r3_assert_store_recovery(label, &log_bytes, rows, &[flip], &[1, 2, 4, 5], &payloads);
   }
 }
+
+/// Seeds a real store with `1` sync, `2..=5` buffered (`5` is 40 KiB), `Store::sync()` -> `F1`,
+/// and unsynced buffered `6` and `7`, returning `(r5.offset, r6.offset, F1)`.
+fn s4_r5_seed_stale_record_store(dir: &Path, staging: &Staging) -> (u64, u64, u64) {
+  let mut store = open_store(dir);
+  let gid = store.grant().id;
+  let p1 = pattern_bytes(2_000, 11, 3);
+  store
+    .land(
+      s4_header(gid, 1, 1, 1),
+      &[(SectionKind::Payload, Contents::Bytes(&p1))],
+      staging,
+    )
+    .unwrap();
+  for seq in 2u64..=4 {
+    let body = pattern_bytes(2_000, u8::try_from(seq * 11).unwrap(), 3);
+    store
+      .land_buffered(
+        s4_header(gid, 1, seq, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&body))],
+        staging,
+      )
+      .unwrap();
+  }
+  let p5 = pattern_bytes(40_000, 55, 5);
+  let r5 = store
+    .land_buffered(
+      s4_header(gid, 1, 5, 1),
+      &[(SectionKind::Payload, Contents::Bytes(&p5))],
+      staging,
+    )
+    .unwrap();
+  let f1 = store.sync().unwrap();
+  let p6 = pattern_bytes(2_000, 66, 3);
+  let r6 = store
+    .land_buffered(
+      s4_header(gid, 1, 6, 1),
+      &[(SectionKind::Payload, Contents::Bytes(&p6))],
+      staging,
+    )
+    .unwrap();
+  let p7 = pattern_bytes(2_000, 77, 3);
+  store
+    .land_buffered(
+      s4_header(gid, 1, 7, 1),
+      &[(SectionKind::Payload, Contents::Bytes(&p7))],
+      staging,
+    )
+    .unwrap();
+  (r5.offset, r6.offset, f1)
+}
+
+/// S4 R5 Store-level regression (P2 / P4 — `stale_record_hole_store` + read-only `scrub()`): Do:
+/// land `1` sync, `2..=5` buffered (`5` is 40 KiB), `Store::sync()` -> `F1`, and unsynced buffered
+/// `6` and `7`; flip 1 bit in `5`'s and `6`'s headers; verify read-only `Store::open` + `scrub()`
+/// never mutates `LOG_FILE`; then open Session 2, land unsynced `5'` and `6'` ending before `F1`,
+/// simulate power loss restoring `5'` only, and reopen Session 3.
+/// Expect: read-only open + `scrub()` leaves `LOG_FILE` byte-identical with 0 log sync barriers;
+/// first Session-2 append clears the stale tail once (`log_sync_barriers == 1`, unchanged on `6'`);
+/// Session 3 recovers strictly `[1, 2, 3, 4]` at `r5.offset` with `scrub() == Ok(())`.
+#[test]
+fn s4_r5_store_stale_record_cleared_before_append_and_scrub_is_readonly() {
+  let dir = ScratchDir::new("s4-r5-stale-record");
+  let staging = Staging::new(1 << 20);
+  let (r5_offset, r6_offset, f1) = s4_r5_seed_stale_record_store(dir.path(), &staging);
+
+  let log_path = dir.path().join(LOG_FILE);
+  let mut before_s2 = s4_read_file_bytes(&log_path);
+  for offset in [r5_offset, r6_offset] {
+    let flip = usize::try_from(offset).unwrap() + HEADER_BYTES / 2;
+    before_s2[flip] ^= 0x01;
+  }
+  s4_write_file_bytes(&log_path, &before_s2);
+
+  // Read-only open + scrub must never mutate LOG_FILE or invoke sync_data on LOG_FILE.
+  {
+    let mut ro = open_store(dir.path());
+    let seqs: Vec<u64> = ro
+      .changesets(1, 0, 16)
+      .unwrap()
+      .iter()
+      .map(|row| row.sequence)
+      .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!((ro.durable_end(), ro.log_sync_barriers()), (r5_offset, 0));
+    ro.scrub().unwrap();
+  }
+  assert_eq!(s4_read_file_bytes(&log_path), before_s2);
+
+  // Session 2: first append durably zeroes the stale tail once; second buffered append does 0 syncs.
+  let (a_offset, a_len) = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    let a = store
+      .land_buffered(
+        s4_header(gid, 1, 5, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x5Au8; 5_000]))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!(store.log_sync_barriers(), 1);
+    let b = store
+      .land_buffered(
+        s4_header(gid, 1, 6, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x66u8; 1_000]))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!(store.log_sync_barriers(), 1);
+    assert!(b.end() < f1);
+    (a.offset, a.len)
+  };
+
+  let mut after_loss = s4_read_file_bytes(&log_path);
+  let from = usize::try_from(a_offset).unwrap();
+  let to = from + usize::try_from(a_len).unwrap();
+  after_loss[from..to].copy_from_slice(&before_s2[from..to]);
+  s4_write_file_bytes(&log_path, &after_loss);
+
+  let mut store3 = open_store(dir.path());
+  let seqs3: Vec<u64> = store3
+    .changesets(1, 0, 16)
+    .unwrap()
+    .iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(seqs3, vec![1, 2, 3, 4]);
+  assert_eq!(store3.durable_end(), r5_offset);
+  store3.scrub().unwrap();
+}
+
+/// Verifies clean `Store::open` after `Store::sync()` (with or without `checkpoint()`) performs 0
+/// extra `sync_data` barriers on open, `sync()`, and `land_buffered()`, and 1 on final `sync()`.
+fn s4_r5_assert_clean_store_reopen(label: &str, checkpoint_before_reopen: bool) {
+  let dir = ScratchDir::new(label);
+  let staging = Staging::new(1 << 20);
+  let synced_end = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    store
+      .land(
+        s4_header(gid, 1, 1, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x11u8; 2_000]))],
+        &staging,
+      )
+      .unwrap();
+    for seq in 2u64..=4 {
+      store
+        .land_buffered(
+          s4_header(gid, 1, seq, 1),
+          &[(SectionKind::Payload, Contents::Bytes(&[0x22u8; 2_000]))],
+          &staging,
+        )
+        .unwrap();
+    }
+    let end = store.sync().unwrap();
+    if checkpoint_before_reopen {
+      store.checkpoint().unwrap();
+    }
+    end
+  };
+
+  let next_end = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    assert_eq!(
+      (store.durable_end(), store.log_sync_barriers()),
+      (synced_end, 0)
+    );
+    assert_eq!(store.sync().unwrap(), synced_end);
+    assert_eq!(store.log_sync_barriers(), 0);
+    let r5 = store
+      .land_buffered(
+        s4_header(gid, 1, 5, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x55u8; 2_000]))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!((r5.offset, store.log_sync_barriers()), (synced_end, 0));
+    let end = store.sync().unwrap();
+    assert_eq!((end, store.log_sync_barriers()), (r5.end(), 1));
+    end
+  };
+
+  let mut verify = open_store(dir.path());
+  let seqs: Vec<u64> = verify
+    .changesets(1, 0, 16)
+    .unwrap()
+    .iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(
+    (seqs, verify.durable_end()),
+    (vec![1, 2, 3, 4, 5], next_end)
+  );
+  verify.scrub().unwrap();
+}
+
+/// S4 R5 Store-level performance invariant: Do: reopen a cleanly synced buffered store both with
+/// and without a preceding `Store::checkpoint()`, call `sync()`, append `land_buffered(5)`, and
+/// call `sync()`.
+/// Expect: 0 log `sync_data` barriers on open, idle `sync()`, and `land_buffered(5)`, and exactly
+/// 1 barrier on batch `sync()`, reopening cleanly to `[1, 2, 3, 4, 5]` with `scrub() == Ok(())`.
+#[test]
+fn s4_r5_store_clean_reopen_after_sync_has_zero_extra_sync_barriers() {
+  s4_r5_assert_clean_store_reopen("s4-r5-clean-unckpt", false);
+  s4_r5_assert_clean_store_reopen("s4-r5-clean-ckpt", true);
+}
+
+/// S4 R5 Store-level regression (P3 — `tail_double_fault_drop`): Do: `land(1)`,
+/// `land_buffered(2..=5)`, `Store::sync()`, then flip 1 bit in both `3`'s header and `5`'s header
+/// and reopen both with `rows` kept and with `rows` removed.
+/// Expect: both reopens recover `[1, 2, 4]` with exact payload readback and clean `Store::scrub()`.
+#[test]
+fn s4_r5_store_tail_batch_double_fault_recovers_intact_records() {
+  let (log_bytes, rows_bytes, locs, payloads) =
+    s4_r3_seed_store_midbatch("s4-r5-tail-dbl-seed", false);
+  let (r3, r5) = (locs[2], locs[4]);
+  let flips = [
+    r3.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+    r5.offset + u64::try_from(HEADER_BYTES / 2).unwrap(),
+  ];
+  s4_r3_assert_store_recovery(
+    "s4-r5-tail-dbl-rows",
+    &log_bytes,
+    Some(&rows_bytes),
+    &flips,
+    &[1, 2, 4],
+    &payloads,
+  );
+  s4_r3_assert_store_recovery(
+    "s4-r5-tail-dbl-rebuild",
+    &log_bytes,
+    None,
+    &flips,
+    &[1, 2, 4],
+    &payloads,
+  );
+}

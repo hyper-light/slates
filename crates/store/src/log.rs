@@ -669,6 +669,20 @@ enum SyncState {
   },
 }
 
+/// Explicit state of bytes past [`ChangesetLog::end`] observed when recovery finishes: any
+/// unrecovered trailing bytes other than an intact bound `SLSF` sync-proof fence at EOF must be
+/// durably zeroed before the first append or sync so stale records or fences from earlier sessions
+/// can never prove unsynced writes in a later session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailState {
+  /// EOF sits at `end`, or at `end + SYNC_FENCE_BYTES` holding only the intact bound `SLSF`
+  /// sync-proof fence for `end`.
+  Clean,
+  /// Recovery stopped at `end < tail_end` with stale bytes in `[end, tail_end)` that must be
+  /// durably zeroed before writing any new record past `end`.
+  Stale { tail_end: u64 },
+}
+
 /// The changeset log over the block file `F`.
 #[derive(Debug)]
 pub struct ChangesetLog<F: BlockFile> {
@@ -686,6 +700,9 @@ pub struct ChangesetLog<F: BlockFile> {
   /// Durability state past `end`: synced, buffered awaiting [`ChangesetLog::sync`], or failed
   /// flush awaiting retry/reopen.
   sync_state: SyncState,
+  /// Whether unrecovered stale bytes past `end` must be durably zeroed before the first append or
+  /// sync of this session.
+  tail_state: TailState,
   /// Count of completed `sync_data` barriers executed on this log since open.
   sync_barriers: u64,
   /// Damaged committed records or broken mid-file spans skipped during recovery (non-vacuity counter).
@@ -827,6 +844,7 @@ impl<F: BlockFile> ChangesetLog<F> {
         break;
       }
     }
+    let tail_state = classify_tail_state(&file, len, &progress)?;
     Ok(Self {
       file,
       seal: Seal(seal),
@@ -834,6 +852,7 @@ impl<F: BlockFile> ChangesetLog<F> {
       last_anchor: progress.last_anchor,
       last_identity_prefix: progress.last_identity_prefix,
       sync_state: SyncState::Synced,
+      tail_state,
       sync_barriers: 0,
       skipped: progress.skipped,
       budget_exhausted: progress.budget_exhausted,
@@ -926,8 +945,9 @@ impl<F: BlockFile> ChangesetLog<F> {
   }
 
   /// Opens a record with `header` where the log's buffered cursor ends, its header written.
-  /// Refused while another record is open or while a prior [`ChangesetLog::sync`] failure awaits
-  /// retry or reopen.
+  /// Durably clears any stale bytes past `end` left by a prior recovery cut before writing the
+  /// first record header. Refused while another record is open or while a prior
+  /// [`ChangesetLog::sync`] failure awaits retry or reopen.
   pub fn open_record(&mut self, header: Header) -> Result<(), LogError> {
     if self.open.is_some() {
       return Err(LogError::OutOfOrder("a record is already open"));
@@ -945,6 +965,7 @@ impl<F: BlockFile> ChangesetLog<F> {
     closed_sections
       .try_reserve_exact(usize::from(header.sections))
       .map_err(|_| LogError::TooLarge)?;
+    self.clear_stale_tail()?;
     let mut bytes = [0u8; HEADER_BYTES];
     encode_header(&header, chain, start, &self.seal.0, &mut bytes);
     self.file.write_all_at(&bytes, start)?;
@@ -1198,16 +1219,20 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// verifies the `SLSF` marker and preserves healthy trailing records; the next record cleanly
   /// overwrites `SLSF` at `target_end`.
   ///
-  /// Idempotent when already synced (zero flush syscalls). Refused while a record is open. After a
-  /// failed flush (Rebello et al., ATC 2020), a retry re-verifies every buffered record in
-  /// `[durable_end, buffered_end)` against `(offset, seal)` and re-writes those pages dirty in
-  /// bounded chunks before calling `sync_data`, failing closed if any page was lost.
+  /// Idempotent when already synced with a clean tail (zero flush syscalls); if recovery stopped
+  /// below EOF leaving stale trailing bytes, clears `[end, tail_end)` durably once. Refused while
+  /// a record is open. After a failed flush (Rebello et al., ATC 2020), a retry re-verifies every
+  /// buffered record in `[durable_end, buffered_end)` against `(offset, seal)` and re-writes those
+  /// pages dirty in bounded chunks before calling `sync_data`, failing closed if any page was lost.
   pub fn sync(&mut self) -> Result<u64, LogError> {
     if self.open.is_some() {
       return Err(LogError::OutOfOrder("a sync with a record open"));
     }
     let (target_end, target_anchor, abandoned_tail) = match self.sync_state {
-      SyncState::Synced => return Ok(self.end),
+      SyncState::Synced => {
+        self.clear_stale_tail()?;
+        return Ok(self.end);
+      }
       SyncState::Buffered { end, last_anchor } => (end, last_anchor, None),
       SyncState::SyncFailed {
         end,
@@ -1250,6 +1275,22 @@ impl<F: BlockFile> ChangesetLog<F> {
         "slates-store: failed to write sync-proof fence at offset {offset} ({error})"
       );
     }
+  }
+
+  /// Durably zeroes any stale bytes in `[self.end, tail_end)` left past a recovery cut before the
+  /// first append or sync of this session, preserving [`TailState::Stale`] on any write or flush
+  /// error so retries re-zero and re-sync before any new record can land over stale bytes.
+  fn clear_stale_tail(&mut self) -> Result<(), LogError> {
+    let TailState::Stale { tail_end } = self.tail_state else {
+      return Ok(());
+    };
+    if tail_end > self.end {
+      zero_span(&self.file, (self.end, tail_end))?;
+      self.file.sync_data()?;
+      self.sync_barriers = self.sync_barriers.saturating_add(1);
+    }
+    self.tail_state = TailState::Clean;
+    Ok(())
   }
 
   /// The open record checked whole, its `Texts` sections decoded and its last section closed ([`Self::preview_open`]):
@@ -1660,6 +1701,22 @@ fn verify_buffered_span<F: BlockFile>(
     "a failed sync lost buffered pages",
     |_| {},
   )
+}
+
+/// Zeroes `[from, end)` in `file` in bounded [`VERIFY_PIECE`] chunks without heap allocation.
+fn zero_span<F: BlockFile>(file: &F, (from, end): (u64, u64)) -> Result<(), LogError> {
+  static ZEROS: [u8; VERIFY_PIECE] = [0u8; VERIFY_PIECE];
+  let piece_cap = u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?;
+  let mut at = from;
+  while at < end {
+    let take =
+      usize::try_from(end.saturating_sub(at).min(piece_cap)).map_err(|_| LogError::TooLarge)?;
+    let slice = ZEROS.get(..take).ok_or(LogError::TooLarge)?;
+    file.write_all_at(slice, at)?;
+    let step = u64::try_from(take).map_err(|_| LogError::TooLarge)?;
+    at = at.checked_add(step).ok_or(LogError::TooLarge)?;
+  }
+  Ok(())
 }
 
 /// Re-writes `[from, end)` back to `file` in bounded [`VERIFY_PIECE`] chunks so every page in a
@@ -4251,27 +4308,39 @@ struct DamagedFrame {
   recorded_prefix: [u8; PREV_ID_BYTES],
 }
 
+/// Start offset and trailing record endpoint of a non-empty [`TentativeSpan`].
+#[derive(Clone, Copy)]
+struct TentativeBounds {
+  first_offset: u64,
+  last_end: u64,
+  last_prefix: [u8; PREV_ID_BYTES],
+}
+
 /// O(1) tentative range tracked across a post-gap Rule C proof scan: the earliest tentative record
-/// offset to rewind to once proven, the highest `durable_end_at_write` seen across tentative
-/// candidates (preserving Rule A monotonicity against older stale frames), and the
-/// `(end, identity_prefix)` of the latest tentative record so a trailing `SLSF` fence binds
-/// cryptographically to the batch's last record.
+/// offset to rewind to once proven, the latest tentative record's `(last_end, last_prefix)` so a
+/// trailing `SLSF` fence binds cryptographically to the batch's end, and the highest
+/// `durable_end_at_write` seen across tentative candidates (preserving Rule A monotonicity).
 #[derive(Clone, Copy, Default)]
 struct TentativeSpan {
-  first_offset: Option<u64>,
-  last_end: Option<(u64, [u8; PREV_ID_BYTES])>,
+  bounds: Option<TentativeBounds>,
   max_durable_end: u64,
 }
 
 impl TentativeSpan {
   fn record(&mut self, located: &Located) {
-    self.first_offset.get_or_insert(located.offset);
-    self.last_end = Some((located.end(), id_prefix(&located.identity)));
+    let first_offset = self
+      .bounds
+      .map_or(located.offset, |bounds| bounds.first_offset);
+    self.bounds = Some(TentativeBounds {
+      first_offset,
+      last_end: located.end(),
+      last_prefix: id_prefix(&located.identity),
+    });
     self.max_durable_end = self.max_durable_end.max(located.durable_end_at_write);
   }
 
   fn is_empty(self) -> bool {
-    self.first_offset.is_none()
+    self.bounds.is_none()
   }
 }
 
@@ -4482,12 +4551,12 @@ fn try_accept_scan_candidate<F: BlockFile>(
   progress.proven_durable_end = progress
     .proven_durable_end
     .max(candidate.durable_end_at_write);
-  if let Some(tent_off) = tentative.first_offset
-    && tent_off < progress.proven_durable_end
+  if let Some(bounds) = tentative.bounds
+    && bounds.first_offset < progress.proven_durable_end
     && progress.proven_durable_end > gap_at
   {
-    record_skipped_gap(progress, gap_at, damaged_next, tent_off);
-    progress.cursor = tent_off;
+    record_skipped_gap(progress, gap_at, damaged_next, bounds.first_offset);
+    progress.cursor = bounds.first_offset;
     progress.expected_prev_id = None;
     return Some(true);
   }
@@ -4582,10 +4651,29 @@ fn try_accept_tail_fence<F: BlockFile>(
   }
 }
 
+/// Checks whether `fence` cryptographically closes `bounds`: directly matching the last tentative
+/// record `(last_end, last_prefix)` or bridging a single final header/payload-broken committed
+/// record spanning `[bounds.last_end, fence.durable_end)` via its intact `SLCC` trailer.
+fn tentative_fence_bound<F: BlockFile>(
+  file: &F,
+  bounds: TentativeBounds,
+  fence: SyncFence,
+  budget: &mut ResyncBudget,
+) -> Result<FenceTrailerBind, LogError> {
+  if bounds.last_end == fence.durable_end && bounds.last_prefix == fence.prev_identity_prefix {
+    return Ok(FenceTrailerBind::Bound);
+  }
+  if bounds.last_end < fence.durable_end {
+    return probe_fence_trailer_bind(file, bounds.last_end, fence, budget);
+  }
+  Ok(FenceTrailerBind::Unbound)
+}
+
 /// Evaluates an authenticated `SLSF` sync-proof fence found during [`scan_post_gap_proof`],
 /// accepting it only when cryptographically bound to the frame ending at `fence.durable_end`:
-/// `tentative.last_end == Some((fence.durable_end, fence.prev_identity_prefix))` when tentative
-/// records precede it, or [`try_accept_tail_fence`] when no tentative records precede it.
+/// matching `tentative`'s last record (or bridging a single final damaged/header-broken record
+/// between `tentative.last_end` and `fence.durable_end` via its intact `SLCC` trailer), or
+/// [`try_accept_tail_fence`] when no tentative records precede it.
 ///
 /// Returns `Ok(Some(true))` to rewind once to `tentative.first_offset`, `Ok(Some(false))` to stop
 /// cleanly on a bound damaged tail or exhausted budget, or `Ok(None)` when the fence is unbound so
@@ -4598,25 +4686,60 @@ fn try_accept_scan_fence<F: BlockFile>(
   tentative: TentativeSpan,
   progress: &mut RecoverState,
 ) -> Result<Option<bool>, LogError> {
-  if fence.durable_end <= gap_at || fence.durable_end < progress.min_durable_end {
+  let min_durable = progress.min_durable_end.max(tentative.max_durable_end);
+  if fence.durable_end <= gap_at || fence.durable_end < min_durable {
     return Ok(None);
   }
-  let Some(tent_off) = tentative.first_offset else {
+  let Some(bounds) = tentative.bounds else {
     return try_accept_tail_fence(file, gap_at, damaged_frame, fence, progress);
   };
-  if tentative.last_end != Some((fence.durable_end, fence.prev_identity_prefix)) {
-    return Ok(None);
+  match tentative_fence_bound(file, bounds, fence, &mut progress.budget)? {
+    FenceTrailerBind::Bound => {}
+    FenceTrailerBind::Unbound => return Ok(None),
+    FenceTrailerBind::BudgetExhausted => {
+      progress.budget_exhausted = true;
+      return Ok(Some(false));
+    }
   }
   progress.proven_durable_end = progress.proven_durable_end.max(fence.durable_end);
   record_skipped_gap(
     progress,
     gap_at,
     damaged_frame.map(|frame| frame.next),
-    tent_off,
+    bounds.first_offset,
   );
-  progress.cursor = tent_off;
+  progress.cursor = bounds.first_offset;
   progress.expected_prev_id = None;
   Ok(Some(true))
+}
+
+/// Finalizes [`scan_post_gap_proof`] when EOF is reached without accepting a post-gap continuation:
+/// preserves a damaged committed tail frame at EOF or within `proven_durable_end`, counts and logs
+/// any proven-durable loss `[gap_at, progress.proven_durable_end)`, or logs an unpersisted
+/// power-loss gap when unverified tentative records trailed `gap_at`.
+fn finish_post_gap_scan(
+  gap_at: u64,
+  damaged_frame: Option<DamagedFrame>,
+  tentative: TentativeSpan,
+  progress: &mut RecoverState,
+) {
+  if let Some(damaged) = damaged_frame
+    && (tentative.is_empty() || damaged.next <= progress.proven_durable_end)
+  {
+    accept_damaged_tail_frame(progress, gap_at, damaged);
+    return;
+  }
+  if progress.proven_durable_end > gap_at {
+    progress.skipped = progress.skipped.saturating_add(1);
+    slates_machine::log_line!(
+      "slates-store: changeset log lost proven-durable span {gap_at}..{}",
+      progress.proven_durable_end
+    );
+  } else if !tentative.is_empty() {
+    slates_machine::log_line!(
+      "slates-store: changeset log stopped at unpersisted power-loss gap offset {gap_at}"
+    );
+  }
 }
 
 /// Scans forward linearly from `scan_start` under `progress.budget` with O(1) extra memory
@@ -4668,17 +4791,7 @@ fn scan_post_gap_proof<F: BlockFile>(
       }
     }
   }
-  if let Some(damaged) = damaged_frame
-    && tentative.is_empty()
-  {
-    accept_damaged_tail_frame(progress, gap_at, damaged);
-    return Ok(false);
-  }
-  if !tentative.is_empty() {
-    slates_machine::log_line!(
-      "slates-store: changeset log stopped at unpersisted power-loss gap offset {gap_at}"
-    );
-  }
+  finish_post_gap_scan(gap_at, damaged_frame, *tentative, progress);
   Ok(false)
 }
 
@@ -4946,6 +5059,39 @@ pub(crate) fn verify_seal_matches_log<F: BlockFile>(
     )?,
     ResyncOutcome::Found(_)
   ))
+}
+
+/// Classifies any bytes remaining in `[progress.end, len)` after recovery finishes: returns
+/// [`TailState::Clean`] at EOF (`len == progress.end`) or when `[progress.end, len)` holds solely
+/// the intact [`SYNC_FENCE_BYTES`]-byte `SLSF` sync-proof fence bound to `progress.end` and its
+/// authenticated chain tip, and [`TailState::Stale`] otherwise.
+fn classify_tail_state<F: BlockFile>(
+  file: &F,
+  len: u64,
+  progress: &RecoverState,
+) -> Result<TailState, LogError> {
+  if len <= progress.end {
+    return Ok(TailState::Clean);
+  }
+  let fence_end = offset_after(progress.end, SYNC_FENCE_BYTES)?;
+  if len != fence_end {
+    return Ok(TailState::Stale { tail_end: len });
+  }
+  let Some(expected_prefix) = progress
+    .expected_prev_id
+    .or_else(|| progress.last_anchor.map(|anchor| anchor.identity_prefix))
+  else {
+    return Ok(TailState::Stale { tail_end: len });
+  };
+  let mut bytes = [0u8; SYNC_FENCE_BYTES];
+  file.read_exact_at(&mut bytes, progress.end)?;
+  let bound = decode_sync_fence(&bytes, progress.end, &progress.seal)
+    .is_some_and(|fence| fence.prev_identity_prefix == expected_prefix);
+  Ok(if bound {
+    TailState::Clean
+  } else {
+    TailState::Stale { tail_end: len }
+  })
 }
 
 /// Runs one step of [`ChangesetLog::recover_sealed`] / [`ChangesetLog::recover_sealed_from_anchor`];
