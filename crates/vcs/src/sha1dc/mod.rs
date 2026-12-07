@@ -232,9 +232,9 @@ impl Hasher {
     }
   }
 
-  /// Processes a slice of complete 64-byte blocks: eight-lane NEON/SSE UBC filtering over contiguous zero-mask runs
-  /// routed to hardware SHA-1 compression, with exact single-block recompression whenever a block's UBC mask is
-  /// non-zero.
+  /// Processes a slice of complete 64-byte blocks: eight-block NEON/SSE SIMD UBC filtering when at least
+  /// [`OCTET_BLOCKS`] blocks are present, routing contiguous zero-mask runs directly to hardware SHA-1 compression
+  /// and passing already-expanded `W[0..57]` schedules straight to exact single-block recompression for triggered lanes.
   fn process_blocks(&mut self, blocks: &[[u8; BLOCK_LEN]]) {
     let (octets, trailing) = blocks.as_chunks::<OCTET_BLOCKS>();
     if !octets.is_empty() {
@@ -245,8 +245,8 @@ impl Hasher {
     }
   }
 
-  /// Processes one or more full eight-block octets, lazily allocating [`ubc::OctetScratch`] on the stack only when
-  /// `blocks.len() >= OCTET_BLOCKS` so small inputs avoid zero-filling 2,080 bytes.
+  /// Processes one or more full eight-block octets via zero-spill 4-lane SIMD UBC, reusing one 352-byte
+  /// `OctetScratch` across every octet in the call and flushing contiguous zero-mask runs straight to hardware SHA-1.
   #[inline(never)]
   fn process_octets(
     &mut self,
@@ -262,12 +262,14 @@ impl Hasher {
         self.octet_batches = self.octet_batches.saturating_add(1);
       }
       let masks = ubc::check_octet(octet, &mut scratch);
-      if masks == [0; OCTET_BLOCKS] {
+      let any =
+        masks[0] | masks[1] | masks[2] | masks[3] | masks[4] | masks[5] | masks[6] | masks[7];
+      if any == 0 {
         continue;
       }
       let octet_block_start = octet_index.saturating_mul(OCTET_BLOCKS);
       self.flush_clean_run(blocks, clean_start, octet_block_start);
-      self.process_octet_mixed(octet, masks);
+      self.process_octet_mixed(octet, &masks);
       clean_start = octet_block_start.saturating_add(OCTET_BLOCKS);
     }
 
@@ -275,7 +277,26 @@ impl Hasher {
     self.flush_clean_run(blocks, clean_start, octets_end);
   }
 
-  /// Processes `1..OCTET_BLOCKS` trailing blocks with single-block UBC filtering without allocating an octet scratch.
+  /// Processes a single octet where at least one lane triggered a DV bit, batching adjacent clean lanes into hardware
+  /// SHA-1 and running exact single-block recompression for triggered lanes.
+  fn process_octet_mixed(
+    &mut self,
+    octet: &[[u8; BLOCK_LEN]; OCTET_BLOCKS],
+    masks: &[u32; OCTET_BLOCKS],
+  ) {
+    let mut clean_start: usize = 0;
+    for (lane, (&block, &mask)) in octet.iter().zip(masks).enumerate() {
+      if mask == 0 {
+        continue;
+      }
+      self.flush_clean_run(octet, clean_start, lane);
+      self.process_triggered(&block, mask);
+      clean_start = lane.saturating_add(1);
+    }
+    self.flush_clean_run(octet, clean_start, octet.len());
+  }
+
+  /// Processes `1..OCTET_BLOCKS` trailing blocks with single-block UBC filtering without allocating batch scratch.
   fn process_trailing(&mut self, trailing: &[[u8; BLOCK_LEN]]) {
     let mut tail_clean_start: usize = 0;
     for (index, block) in trailing.iter().enumerate() {
@@ -288,25 +309,6 @@ impl Hasher {
       tail_clean_start = index.saturating_add(1);
     }
     self.flush_clean_run(trailing, tail_clean_start, trailing.len());
-  }
-
-  /// Processes a single octet where at least one lane produced a non-zero UBC mask, still batching adjacent clean
-  /// lanes inside the octet into hardware SHA-1.
-  fn process_octet_mixed(
-    &mut self,
-    octet: &[[u8; BLOCK_LEN]; OCTET_BLOCKS],
-    masks: [u32; OCTET_BLOCKS],
-  ) {
-    let mut clean_start: usize = 0;
-    for (index, (block, mask)) in octet.iter().zip(masks).enumerate() {
-      if mask == 0 {
-        continue;
-      }
-      self.flush_clean_run(octet, clean_start, index);
-      self.process_triggered(block, mask);
-      clean_start = index.saturating_add(1);
-    }
-    self.flush_clean_run(octet, clean_start, octet.len());
   }
 
   /// Processes one standalone 64-byte block (the boundary stitch block or a padding block).

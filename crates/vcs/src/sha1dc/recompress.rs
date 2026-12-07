@@ -42,31 +42,10 @@
 //! SOFTWARE.
 //! ```
 
-use super::{BLOCK_LEN, State, WORD_BYTES};
+use super::{BLOCK_LEN, State};
 
 /// Format: SHA-1 round count and expanded message-schedule length (FIPS 180-4 §6.1.2).
 const SCHEDULE_LEN: usize = 80;
-
-/// Format: input 32-bit big-endian words in one 64-byte SHA-1 block (FIPS 180-4 §5.2.1).
-const INPUT_WORDS: usize = 16;
-
-/// Format: message-schedule expansion steps (`80 - 16 = 64`, FIPS 180-4 §6.1.2).
-const EXPAND_STEPS: usize = SCHEDULE_LEN - INPUT_WORDS;
-
-/// Format: SHA-1 round boundary between rounds 1 and 2 (FIPS 180-4 §4.1.1).
-const ROUND_2: usize = 20;
-
-/// Format: SHA-1 round boundary between rounds 2 and 3 (FIPS 180-4 §4.1.1).
-const ROUND_3: usize = 40;
-
-/// Format: SHA-1 round boundary between rounds 3 and 4 (FIPS 180-4 §4.1.1).
-const ROUND_4: usize = 60;
-
-/// Format: Stevens intermediate capture step 58 (`Testt::T58` in `sha1collisiondetection`).
-const STEP_58: usize = 58;
-
-/// Format: Stevens intermediate capture step 65 (`Testt::T65` in `sha1collisiondetection`).
-const STEP_65: usize = 65;
 
 /// Format: left rotation of `a` in each SHA-1 round step (FIPS 180-4 §6.1.2).
 const ROT_A: u32 = 5;
@@ -140,8 +119,13 @@ pub(super) fn compress_block(ihv: &mut State, block: &[u8; BLOCK_LEN]) {
 /// matches `ihv`.
 pub(super) fn compress_and_check(ihv: &mut State, block: &[u8; BLOCK_LEN], ubc_mask: u32) -> bool {
   let w = expand_80(block);
-  let (state_58, state_65) = compress_with_states(ihv, &w);
-  let mut perturbed = [0u32; SCHEDULE_LEN];
+  compress_and_check_schedule(ihv, &w, ubc_mask)
+}
+
+/// Compresses an already-expanded 80-word schedule `w` into `ihv` and runs Stevens recompression for every set DV bit.
+#[inline(always)]
+fn compress_and_check_schedule(ihv: &mut State, w: &[u32; SCHEDULE_LEN], ubc_mask: u32) -> bool {
+  let (state_58, state_65) = compress_with_states(ihv, w);
   let mut remaining = ubc_mask;
   while remaining != 0 {
     let bit = remaining.trailing_zeros();
@@ -152,12 +136,9 @@ pub(super) fn compress_and_check(ihv: &mut State, block: &[u8; BLOCK_LEN], ubc_m
     let Some(dm) = dv.dm_words() else {
       continue;
     };
-    for ((dst, &orig), &diff) in perturbed.iter_mut().zip(&w).zip(dm) {
-      *dst = orig ^ diff;
-    }
     let candidate = match dv.test_step {
-      TestStep::T58 => recompress_58(&state_58, &perturbed),
-      TestStep::T65 => recompress_65(&state_65, &perturbed),
+      TestStep::T58 => recompress_58(&state_58, w, dm),
+      TestStep::T65 => recompress_65(&state_65, w, dm),
     };
     #[cfg(test)]
     record_dv_candidate(bit, candidate);
@@ -188,11 +169,12 @@ pub(super) fn probe_unperturbed_recompress(
   block: &[u8; BLOCK_LEN],
 ) -> (State, State, State) {
   let w = expand_80(block);
+  let zero_dm = [0u32; SCHEDULE_LEN];
   let (state_58, state_65) = compress_with_states(&mut ihv, &w);
   (
     ihv,
-    recompress_58(&state_58, &w),
-    recompress_65(&state_65, &w),
+    recompress_58(&state_58, &w, &zero_dm),
+    recompress_65(&state_65, &w, &zero_dm),
   )
 }
 
@@ -234,73 +216,181 @@ pub(super) fn observe_dv_checks<R>(f: impl FnOnce() -> R) -> (R, Vec<(u32, State
   (result, observed)
 }
 
-/// Expands one 64-byte big-endian block into the full 80-word SHA-1 message schedule (FIPS 180-4 §6.1.2).
+/// Reads a big-endian `u32` at compile-time byte offset `$off` from a 64-byte block with zero bounds checks.
+macro_rules! load_be {
+  ($block:expr, $off:expr) => {
+    u32::from_be_bytes([
+      $block[$off],
+      $block[$off + 1],
+      $block[$off + 2],
+      $block[$off + 3],
+    ])
+  };
+}
+
+/// Scalar `W[t]` expansion step for `16 <= t < 32` (FIPS 180-4 §6.1.2).
+macro_rules! step_rotl1 {
+  ($w:expr, $t:expr) => {
+    ($w[$t - 3] ^ $w[$t - 8] ^ $w[$t - 14] ^ $w[$t - 16]).rotate_left(1)
+  };
+}
+
+/// Macro computing four consecutive schedule words `W[$t..$t+4]` (`$t >= 32`) via the 4-wide SHA-1 linear identity
+/// `W[i] = (W[i-6] ^ W[i-16] ^ W[i-28] ^ W[i-32]).rotate_left(2)` with compile-time indices so LLVM eliminates every
+/// bounds check and auto-vectorizes each quad into NEON `eor3` + `shl`/`usra`.
+macro_rules! fill_quad_rotl2 {
+  ($w:expr, $t:expr) => {{
+    let a = [$w[$t - 6], $w[$t - 5], $w[$t - 4], $w[$t - 3]];
+    let b = [$w[$t - 16], $w[$t - 15], $w[$t - 14], $w[$t - 13]];
+    let c = [$w[$t - 28], $w[$t - 27], $w[$t - 26], $w[$t - 25]];
+    let d = [$w[$t - 32], $w[$t - 31], $w[$t - 30], $w[$t - 29]];
+    $w[$t] = (a[0] ^ b[0] ^ c[0] ^ d[0]).rotate_left(2);
+    $w[$t + 1] = (a[1] ^ b[1] ^ c[1] ^ d[1]).rotate_left(2);
+    $w[$t + 2] = (a[2] ^ b[2] ^ c[2] ^ d[2]).rotate_left(2);
+    $w[$t + 3] = (a[3] ^ b[3] ^ c[3] ^ d[3]).rotate_left(2);
+  }};
+}
+
+/// Expands one 64-byte big-endian block into the full 80-word SHA-1 schedule using 4-wide `rotl2` for `W[32..80]`.
 fn expand_80(block: &[u8; BLOCK_LEN]) -> [u32; SCHEDULE_LEN] {
   let mut w = [0u32; SCHEDULE_LEN];
-  if let Some(head) = w.get_mut(..INPUT_WORDS) {
-    for (slot, chunk) in head.iter_mut().zip(block.as_chunks::<WORD_BYTES>().0) {
-      *slot = u32::from_be_bytes(*chunk);
-    }
-  }
-  for step in 0..EXPAND_STEPS {
-    if let Some([w0, _, w2, _, _, _, _, _, w8, _, _, _, _, w13, _, _, dst, ..]) = w.get_mut(step..)
-    {
-      *dst = (*w13 ^ *w8 ^ *w2 ^ *w0).rotate_left(1);
-    }
-  }
+  // Format: 16 big-endian input words at 4-byte offsets (`0..=60`).
+  w[0] = load_be!(block, 0);
+  w[1] = load_be!(block, 4);
+  w[2] = load_be!(block, 8);
+  w[3] = load_be!(block, 12);
+  // Format: input words `W[4..8]` (offsets `16..=28`).
+  w[4] = load_be!(block, 16);
+  w[5] = load_be!(block, 20);
+  w[6] = load_be!(block, 24);
+  w[7] = load_be!(block, 28);
+  // Format: input words `W[8..12]` (offsets `32..=44`).
+  w[8] = load_be!(block, 32);
+  w[9] = load_be!(block, 36);
+  w[10] = load_be!(block, 40);
+  w[11] = load_be!(block, 44);
+  // Format: input words `W[12..16]` (offsets `48..=60`).
+  w[12] = load_be!(block, 48);
+  w[13] = load_be!(block, 52);
+  w[14] = load_be!(block, 56);
+  w[15] = load_be!(block, 60);
+
+  // Format: scalar schedule steps `W[16..32]` (FIPS 180-4 §6.1.2).
+  w[16] = step_rotl1!(w, 16);
+  w[17] = step_rotl1!(w, 17);
+  w[18] = step_rotl1!(w, 18);
+  w[19] = step_rotl1!(w, 19);
+  // Format: `W[20..24]`.
+  w[20] = step_rotl1!(w, 20);
+  w[21] = step_rotl1!(w, 21);
+  w[22] = step_rotl1!(w, 22);
+  w[23] = step_rotl1!(w, 23);
+  // Format: `W[24..28]`.
+  w[24] = step_rotl1!(w, 24);
+  w[25] = step_rotl1!(w, 25);
+  w[26] = step_rotl1!(w, 26);
+  w[27] = step_rotl1!(w, 27);
+  // Format: `W[28..32]`.
+  w[28] = step_rotl1!(w, 28);
+  w[29] = step_rotl1!(w, 29);
+  w[30] = step_rotl1!(w, 30);
+  w[31] = step_rotl1!(w, 31);
+
+  // Format: 4-wide `rotl2` schedule expansion `W[32..80]` (12 quads).
+  fill_quad_rotl2!(w, 32);
+  fill_quad_rotl2!(w, 36);
+  fill_quad_rotl2!(w, 40);
+  fill_quad_rotl2!(w, 44);
+  // Format: `W[48..64]`.
+  fill_quad_rotl2!(w, 48);
+  fill_quad_rotl2!(w, 52);
+  fill_quad_rotl2!(w, 56);
+  fill_quad_rotl2!(w, 60);
+  // Format: `W[64..80]`.
+  fill_quad_rotl2!(w, 64);
+  fill_quad_rotl2!(w, 68);
+  fill_quad_rotl2!(w, 72);
+  fill_quad_rotl2!(w, 76);
   w
 }
 
-/// SHA-1 round 1 boolean function `Ch(b, c, d)` (FIPS 180-4 §4.1.1).
+/// SHA-1 round 1 boolean function `Ch(b, c, d)` (FIPS 180-4 §4.1.1); depth 2 after `b` arrives.
 #[inline(always)]
 fn f1(b: u32, c: u32, d: u32) -> u32 {
-  d ^ (b & (c ^ d))
+  (b & c) | (!b & d)
 }
 
-/// SHA-1 rounds 2 and 4 boolean function `Parity(b, c, d)` (FIPS 180-4 §4.1.1).
+/// SHA-1 rounds 2 and 4 boolean function `Parity(b, c, d)` (FIPS 180-4 §4.1.1); depth 1 after `b` arrives.
 #[inline(always)]
 fn f2(b: u32, c: u32, d: u32) -> u32 {
-  b ^ c ^ d
+  b ^ (c ^ d)
 }
 
-/// SHA-1 round 3 boolean function `Maj(b, c, d)` (FIPS 180-4 §4.1.1).
+/// SHA-1 round 3 boolean function `Maj(b, c, d)` (FIPS 180-4 §4.1.1); depth 2 after `b` arrives.
 #[inline(always)]
 fn f3(b: u32, c: u32, d: u32) -> u32 {
-  (b & c).wrapping_add(d & (b ^ c))
+  (b & (c | d)) | (c & d)
 }
 
-/// Advances canonical SHA-1 state `s` forward over `words` using boolean function `f` and constant `k`.
-#[inline(always)]
-fn forward<F: Fn(u32, u32, u32) -> u32>(mut s: State, words: &[u32], f: F, k: u32) -> State {
-  for &word in words {
-    let [a, b, c, d, e] = s;
-    let next_a = a
-      .rotate_left(ROT_A)
-      .wrapping_add(f(b, c, d))
-      .wrapping_add(e)
-      .wrapping_add(k)
-      .wrapping_add(word);
-    s = [next_a, a, b.rotate_left(ROT_B), c, d];
-  }
-  s
+/// Single forward SHA-1 round updating `$e` in place with minimum 2-cycle critical path on `$a`.
+macro_rules! fwd_step {
+  ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $k:expr, $word:expr) => {
+    $e = $e
+      .wrapping_add($word)
+      .wrapping_add($k)
+      .wrapping_add($f($b, $c, $d))
+      .wrapping_add($a.rotate_left(ROT_A));
+    $b = $b.rotate_left(ROT_B);
+  };
 }
 
-/// Steps canonical SHA-1 state `s` backward over `words` (in reverse order) using `f` and `k`.
-#[inline(always)]
-fn backward<F: Fn(u32, u32, u32) -> u32>(mut s: State, words: &[u32], f: F, k: u32) -> State {
-  for &word in words.iter().rev() {
-    let [a_next, prev_a, b_rot, prev_c, prev_d] = s;
-    let prev_b = b_rot.rotate_right(ROT_B);
-    let prev_e = a_next.wrapping_sub(
-      prev_a
-        .rotate_left(ROT_A)
-        .wrapping_add(f(prev_b, prev_c, prev_d))
-        .wrapping_add(k)
-        .wrapping_add(word),
+/// Five consecutive forward SHA-1 rounds (`w[$base..$base+5]`) with zero state-register copies.
+macro_rules! fwd_5_at {
+  ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $k:expr, $w:expr, $base:expr) => {
+    fwd_step!($a, $b, $c, $d, $e, $f, $k, $w[$base]);
+    fwd_step!($e, $a, $b, $c, $d, $f, $k, $w[$base + 1]);
+    fwd_step!($d, $e, $a, $b, $c, $f, $k, $w[$base + 2]);
+    // Format: FIPS 180-4 5-round group offsets `+ 3` and `+ 4`.
+    fwd_step!($c, $d, $e, $a, $b, $f, $k, $w[$base + 3]);
+    fwd_step!($b, $c, $d, $e, $a, $f, $k, $w[$base + 4]);
+  };
+}
+
+/// Five consecutive forward SHA-1 rounds under perturbed words `w[i] ^ dm[i]` (`i = $base..$base+5`).
+macro_rules! fwd_5_xor {
+  ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $k:expr, $w:expr, $dm:expr, $base:expr) => {
+    fwd_step!($a, $b, $c, $d, $e, $f, $k, $w[$base] ^ $dm[$base]);
+    fwd_step!($e, $a, $b, $c, $d, $f, $k, $w[$base + 1] ^ $dm[$base + 1]);
+    fwd_step!($d, $e, $a, $b, $c, $f, $k, $w[$base + 2] ^ $dm[$base + 2]);
+    // Format: FIPS 180-4 5-round group offsets `+ 3` and `+ 4`.
+    fwd_step!($c, $d, $e, $a, $b, $f, $k, $w[$base + 3] ^ $dm[$base + 3]);
+    fwd_step!($b, $c, $d, $e, $a, $f, $k, $w[$base + 4] ^ $dm[$base + 4]);
+  };
+}
+
+/// Single backward SHA-1 round reversing `[a_next, prev_a, b_rot, prev_c, prev_d]` into `[prev_a, prev_b, prev_c, prev_d, prev_e]`.
+macro_rules! back_step {
+  ($an:ident, $pa:ident, $br:ident, $pc:ident, $pd:ident, $f:ident, $k:expr, $word:expr) => {
+    $br = $br.rotate_right(ROT_B);
+    $an = $an.wrapping_sub(
+      $word
+        .wrapping_add($k)
+        .wrapping_add($f($br, $pc, $pd))
+        .wrapping_add($pa.rotate_left(ROT_A)),
     );
-    s = [prev_a, prev_b, prev_c, prev_d, prev_e];
-  }
-  s
+  };
+}
+
+/// Five consecutive backward SHA-1 rounds under perturbed words `w[i] ^ dm[i]` (`i = $base+4` down to `$base`).
+macro_rules! back_5_xor {
+  ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $k:expr, $w:expr, $dm:expr, $base:expr) => {
+    // Format: FIPS 180-4 5-round backward group offsets `+ 4` down to `+ 0`.
+    back_step!($a, $b, $c, $d, $e, $f, $k, $w[$base + 4] ^ $dm[$base + 4]);
+    back_step!($b, $c, $d, $e, $a, $f, $k, $w[$base + 3] ^ $dm[$base + 3]);
+    back_step!($c, $d, $e, $a, $b, $f, $k, $w[$base + 2] ^ $dm[$base + 2]);
+    back_step!($d, $e, $a, $b, $c, $f, $k, $w[$base + 1] ^ $dm[$base + 1]);
+    back_step!($e, $a, $b, $c, $d, $f, $k, $w[$base] ^ $dm[$base]);
+  };
 }
 
 /// Adds two 5-word SHA-1 chaining states modulo `2^32`.
@@ -317,70 +407,120 @@ fn add_state(left: State, right: State) -> State {
   ]
 }
 
-/// Runs forward SHA-1 compression on `w`, updating `ihv` and returning canonical states at steps 58 and 65.
+/// Runs forward SHA-1 compression on `w` (unrolled in 5-round register-rotation groups with zero bounds checks),
+/// updating `ihv` and returning canonical states at steps 58 and 65.
 fn compress_with_states(ihv: &mut State, w: &[u32; SCHEDULE_LEN]) -> (State, State) {
-  let mut s = *ihv;
-  s = forward(s, w.get(0..ROUND_2).unwrap_or_default(), f1, K0);
-  s = forward(s, w.get(ROUND_2..ROUND_3).unwrap_or_default(), f2, K1);
-  s = forward(s, w.get(ROUND_3..STEP_58).unwrap_or_default(), f3, K2);
-  let state_58 = s;
-  s = forward(s, w.get(STEP_58..ROUND_4).unwrap_or_default(), f3, K2);
-  s = forward(s, w.get(ROUND_4..STEP_65).unwrap_or_default(), f4_alias, K3);
-  let state_65 = s;
-  s = forward(
-    s,
-    w.get(STEP_65..SCHEDULE_LEN).unwrap_or_default(),
-    f4_alias,
-    K3,
-  );
-  *ihv = add_state(*ihv, s);
+  let [mut a, mut b, mut c, mut d, mut e] = *ihv;
+
+  // Format: FIPS 180-4 round 1 (`0..20`).
+  fwd_5_at!(a, b, c, d, e, f1, K0, w, 0);
+  fwd_5_at!(a, b, c, d, e, f1, K0, w, 5);
+  fwd_5_at!(a, b, c, d, e, f1, K0, w, 10);
+  fwd_5_at!(a, b, c, d, e, f1, K0, w, 15);
+
+  // Format: FIPS 180-4 round 2 (`20..40`).
+  fwd_5_at!(a, b, c, d, e, f2, K1, w, 20);
+  fwd_5_at!(a, b, c, d, e, f2, K1, w, 25);
+  fwd_5_at!(a, b, c, d, e, f2, K1, w, 30);
+  fwd_5_at!(a, b, c, d, e, f2, K1, w, 35);
+
+  // Format: FIPS 180-4 round 3 (`40..55`).
+  fwd_5_at!(a, b, c, d, e, f3, K2, w, 40);
+  fwd_5_at!(a, b, c, d, e, f3, K2, w, 45);
+  fwd_5_at!(a, b, c, d, e, f3, K2, w, 50);
+
+  // Format: FIPS 180-4 round 3 (`55..60`), capturing Stevens `state_58` after round 57.
+  fwd_step!(a, b, c, d, e, f3, K2, w[55]);
+  fwd_step!(e, a, b, c, d, f3, K2, w[56]);
+  fwd_step!(d, e, a, b, c, f3, K2, w[57]);
+  let state_58 = [c, d, e, a, b];
+  // Format: rounds `58..60`.
+  fwd_step!(c, d, e, a, b, f3, K2, w[58]);
+  fwd_step!(b, c, d, e, a, f3, K2, w[59]);
+
+  // Format: FIPS 180-4 round 4 (`60..80`), capturing Stevens `state_65` after round 64.
+  fwd_5_at!(a, b, c, d, e, f2, K3, w, 60);
+  let state_65 = [a, b, c, d, e];
+  fwd_5_at!(a, b, c, d, e, f2, K3, w, 65);
+  fwd_5_at!(a, b, c, d, e, f2, K3, w, 70);
+  // Format: final 5 rounds (`75..80`).
+  fwd_5_at!(a, b, c, d, e, f2, K3, w, 75);
+
+  *ihv = add_state(*ihv, [a, b, c, d, e]);
   (state_58, state_65)
 }
 
-/// Recompresses backward from step 58 to 0 and forward from step 58 to 80 under perturbed schedule `m2`.
-fn recompress_58(state_58: &State, m2: &[u32; SCHEDULE_LEN]) -> State {
-  let mut back = *state_58;
-  back = backward(back, m2.get(ROUND_3..STEP_58).unwrap_or_default(), f3, K2);
-  back = backward(back, m2.get(ROUND_2..ROUND_3).unwrap_or_default(), f2, K1);
-  back = backward(back, m2.get(0..ROUND_2).unwrap_or_default(), f1, K0);
+/// Recompresses backward from step 58 to 0 and forward from step 58 to 80 under `w ^ dm`, interleaving the 22
+/// independent forward rounds with the first 23 backward rounds so superscalar cores execute both chains in parallel.
+fn recompress_58(state_58: &State, w: &[u32; SCHEDULE_LEN], dm: &[u32; SCHEDULE_LEN]) -> State {
+  let [mut ba, mut bb, mut bc, mut bd, mut be] = *state_58;
+  let [mut fa, mut fb, fc, mut fd, mut fe] = *state_58;
 
-  let mut fwd = *state_58;
-  fwd = forward(fwd, m2.get(STEP_58..ROUND_4).unwrap_or_default(), f3, K2);
-  fwd = forward(
-    fwd,
-    m2.get(ROUND_4..SCHEDULE_LEN).unwrap_or_default(),
-    f4_alias,
-    K3,
-  );
-  add_state(back, fwd)
+  // Format: align `fwd` (`58..60`) and `back` (`57..=55`) onto 5-round boundaries in parallel.
+  fwd_step!(fa, fb, fc, fd, fe, f3, K2, w[58] ^ dm[58]);
+  back_step!(ba, bb, bc, bd, be, f3, K2, w[57] ^ dm[57]);
+  fwd_step!(fe, fa, fb, fc, fd, f3, K2, w[59] ^ dm[59]);
+  back_step!(bb, bc, bd, be, ba, f3, K2, w[56] ^ dm[56]);
+  // Format: backward round `55`.
+  back_step!(bc, bd, be, ba, bb, f3, K2, w[55] ^ dm[55]);
+
+  let (mut fa, mut fb, mut fc, mut fd, mut fe) = (fd, fe, fa, fb, fc);
+  let (mut ba, mut bb, mut bc, mut bd, mut be) = (bd, be, ba, bb, bc);
+
+  // Format: interleave `fwd` (`60..70`) with `back` (`54..=45`).
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 60);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 50);
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 65);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 45);
+  // Format: interleave `fwd` (`70..80`) with `back` (`44..=35`).
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 70);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 40);
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 75);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 35);
+
+  // Format: remaining backward round 2 (`34..=20`) and round 1 (`19..=0`).
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 30);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 25);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 20);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 15);
+  // Format: backward round 1 (`14..=0`).
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 10);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 5);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 0);
+
+  add_state([ba, bb, bc, bd, be], [fa, fb, fc, fd, fe])
 }
 
-/// Recompresses backward from step 65 to 0 and forward from step 65 to 80 under perturbed schedule `m2`.
-fn recompress_65(state_65: &State, m2: &[u32; SCHEDULE_LEN]) -> State {
-  let mut back = *state_65;
-  back = backward(
-    back,
-    m2.get(ROUND_4..STEP_65).unwrap_or_default(),
-    f4_alias,
-    K3,
-  );
-  back = backward(back, m2.get(ROUND_3..ROUND_4).unwrap_or_default(), f3, K2);
-  back = backward(back, m2.get(ROUND_2..ROUND_3).unwrap_or_default(), f2, K1);
-  back = backward(back, m2.get(0..ROUND_2).unwrap_or_default(), f1, K0);
+/// Recompresses backward from step 65 to 0 and forward from step 65 to 80 under `w ^ dm`, interleaving the 15
+/// independent forward rounds with the first 15 backward rounds in 5-round register-rotation blocks.
+fn recompress_65(state_65: &State, w: &[u32; SCHEDULE_LEN], dm: &[u32; SCHEDULE_LEN]) -> State {
+  let [mut ba, mut bb, mut bc, mut bd, mut be] = *state_65;
+  let [mut fa, mut fb, mut fc, mut fd, mut fe] = *state_65;
 
-  let fwd = forward(
-    *state_65,
-    m2.get(STEP_65..SCHEDULE_LEN).unwrap_or_default(),
-    f4_alias,
-    K3,
-  );
-  add_state(back, fwd)
-}
+  // Format: interleave `fwd` (`65..75`) with `back` (`64..=55`).
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 65);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K3, w, dm, 60);
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 70);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 55);
+  // Format: interleave `fwd` (`75..80`) with `back` (`54..=45`).
+  fwd_5_xor!(fa, fb, fc, fd, fe, f2, K3, w, dm, 75);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 50);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 45);
+  back_5_xor!(ba, bb, bc, bd, be, f3, K2, w, dm, 40);
 
-/// Alias of [`f2`] for round 4 (`Parity`, FIPS 180-4 §4.1.1).
-#[inline(always)]
-fn f4_alias(b: u32, c: u32, d: u32) -> u32 {
-  f2(b, c, d)
+  // Format: remaining backward round 2 (`39..=20`).
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 35);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 30);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 25);
+  back_5_xor!(ba, bb, bc, bd, be, f2, K1, w, dm, 20);
+
+  // Format: remaining backward round 1 (`19..=0`).
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 15);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 10);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 5);
+  back_5_xor!(ba, bb, bc, bd, be, f1, K0, w, dm, 0);
+
+  add_state([ba, bb, bc, bd, be], [fa, fb, fc, fd, fe])
 }
 
 /// Format: Stevens sha1collisiondetection disturbance-vector XOR words for type I, `b = 0` (`k = 43..=52`).
