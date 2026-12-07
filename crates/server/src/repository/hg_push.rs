@@ -3971,16 +3971,17 @@ impl Taking {
 
   /// Populates `self.tip_retain` once when intake enters `Stage::Files`, decoding pushed head
   /// manifests inside `vcs_store::lent_state` so all tip file nodes (single- and multi-revision)
-  /// stay resident under the derived byte budget through post-intake `WorkBuild`.
-  fn maybe_init_tip_retain(&mut self, state: &mut ShardState, room: &Admission) {
+  /// stay resident under the derived byte budget through post-intake `WorkBuild`. Returns `true`
+  /// on the single transition that initializes `self.tip_retain`.
+  fn maybe_init_tip_retain(&mut self, state: &mut ShardState, room: &Admission) -> bool {
     if self.tip_retain.is_some() {
-      return;
+      return false;
     }
     let Some(intake) = self.intake.as_ref() else {
-      return;
+      return false;
     };
     if !intake.in_files_stage() {
-      return;
+      return false;
     }
     let max_heads: slates_machine::Derived<usize> = slates_machine::derived!(
       64,
@@ -4000,6 +4001,7 @@ impl Taking {
       windows: HashSet::new(),
       budget,
     });
+    true
   }
 
   /// Mutable views of `self.tip_retain` and `self.let_go_costs` for [`segment_let_go`].
@@ -4904,10 +4906,10 @@ async fn apply_and_pipeline_batch(
     discard_pipelined(pipelined);
     return Some(Err(outcome));
   }
-  let applied = crate::state::with_state(|state| {
+  let (applied, entered_files) = crate::state::with_state(|state| {
     let res = taking.apply_batch(state, lend, room, done);
-    taking.maybe_init_tip_retain(state, room);
-    res
+    let entered = taking.maybe_init_tip_retain(state, room);
+    res.map(|res| (res, entered))
   })
   .flatten()?;
   if let Err(outcome) = segments_pipelined(
@@ -4917,6 +4919,12 @@ async fn apply_and_pipeline_batch(
     (run, pipeline, unsynced),
   )
   .await?
+  {
+    discard_pipelined(pipelined);
+    return Some(Err(outcome));
+  }
+  if entered_files
+    && let Err(outcome) = release_older_manifests(pipeline, taking, room, run).await?
   {
     discard_pipelined(pipelined);
     return Some(Err(outcome));
@@ -4990,10 +4998,10 @@ async fn step_serial_slice(
   (room, admitted): (&mut Admission, &mut u64),
   (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
 ) -> Option<Result<bool, PushOutcome>> {
-  let stepped = crate::state::with_state(|state| {
+  let (stepped, entered_files) = crate::state::with_state(|state| {
     let res = taking.slice(state, lend, room);
-    taking.maybe_init_tip_retain(state, room);
-    res
+    let entered = taking.maybe_init_tip_retain(state, room);
+    res.map(|res| (res, entered))
   })
   .flatten()?;
   if matches!(stepped, Ok(Stepped::Done)) {
@@ -5006,6 +5014,11 @@ async fn step_serial_slice(
     (run, pipeline, unsynced),
   )
   .await?
+  {
+    return Some(Err(outcome));
+  }
+  if entered_files
+    && let Err(outcome) = release_older_manifests(pipeline, taking, room, run).await?
   {
     return Some(Err(outcome));
   }
@@ -5556,6 +5569,77 @@ fn filter_tip_retained(
     state.count(HG_PUSH_TIP_FILES_RETAINED, retained);
   }
   release
+}
+
+/// Selects landed older manifest entries from `contents` to let go once `Stage::Manifests` ends,
+/// keeping the trailing `segment_resident_bytes` of manifests (at least the newest manifest) and
+/// every window they share resident in RAM so post-intake `WorkBuild` reads tip manifests with
+/// zero store readbacks while freeing older manifest texts before `Stage::Files` allocates (R3).
+fn select_older_manifests(
+  state: &mut ShardState,
+  contents: &[slates_hg::filerev::FileContents],
+) -> Vec<slates_hg::filerev::FileContents> {
+  let keep_budget = super::hg_run::segment_resident_bytes(state);
+  vcs_store::lent_state(state, |state| {
+    let Some(content) = state.vcs_stores.content() else {
+      return Vec::new();
+    };
+    let mut retained_windows = HashSet::new();
+    let mut retained_bytes = 0u64;
+    let mut older = Vec::new();
+    for entry in contents
+      .iter()
+      .rev()
+      .filter(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
+    {
+      let bytes = entry_content_bytes(content, entry);
+      if retained_bytes == 0 || retained_bytes.saturating_add(bytes) <= keep_budget {
+        retained_bytes = retained_bytes.saturating_add(bytes);
+        record_entry_windows(content, entry, &mut retained_windows);
+      } else if !entry_shares_retained_window(content, entry, &retained_windows) {
+        older.push(entry.clone());
+      }
+    }
+    older.reverse();
+    older
+  })
+}
+
+/// Flushes any in-flight manifest segments and lets go of older non-tail manifest texts in paced
+/// slices once `Stage::Manifests` completes and head manifests have been decoded for `TipRetain`,
+/// freeing historical manifest RAM before `Stage::Files` runs so shard 0 stays within 4 extents.
+async fn release_older_manifests(
+  pipeline: &mut SegmentPipeline,
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
+    return Some(Err(outcome));
+  }
+  let older = crate::state::with_state(|state| select_older_manifests(state, run.contents()))?;
+  if older.is_empty() {
+    return Some(Ok(()));
+  }
+  let mut freed = 0u64;
+  let mut at = 0usize;
+  while let Some(rest) = older.get(at..).filter(|rest| !rest.is_empty()) {
+    crate::content_holder::image_resumed().await;
+    let (more, taken) = crate::state::with_state(|state| {
+      let step = super::hg_run::let_go_manifest_slice_paced(state, rest, &mut taking.let_go_costs);
+      super::hg_run::settle_deferred_if_due(state);
+      step
+    })?;
+    freed = freed.saturating_add(more);
+    at = at.saturating_add(taken.max(1));
+    slates_rt::futures::yield_now().await;
+  }
+  crate::state::with_state(|state| {
+    let _ = run.texts_landed((0, freed));
+    super::hg_run::settle_deferred_if_due(state);
+    crate::vcs_store::release_excess_extents(state);
+  })?;
+  Some(Ok(()))
 }
 
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy

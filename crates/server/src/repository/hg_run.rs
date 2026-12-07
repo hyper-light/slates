@@ -367,6 +367,11 @@ impl Run {
     self.admission_held = held;
   }
 
+  /// File and log revisions landed in this run so far, in segment order.
+  pub(crate) fn contents(&self) -> &[FileContents] {
+    &self.contents
+  }
+
   /// A segment's file texts landed, `kept` bytes of them in the content store before their let-go and `freed` bytes let
   /// go: what the push held then (its admission and its texts resident, these with them), and the texts resident after.
   /// The two figures: all it held, and its texts resident alone.
@@ -492,13 +497,28 @@ pub(crate) fn let_go_windows(
   noting: Option<RepositoryId>,
   contents: &[FileContents],
 ) -> (u64, u64) {
+  let logs = if noting.is_some() {
+    LetGoLogs::Include
+  } else {
+    LetGoLogs::Skip
+  };
   let (freed, pinned, _) = let_go_windows_until(
     state,
     noting,
     contents,
-    (LetGoPace::Deadline(u64::MAX), u64::MAX),
+    (LetGoPace::Deadline(u64::MAX), u64::MAX, logs),
   );
   (freed, pinned)
+}
+
+/// Whether [`let_go_windows_until`] skips changelog and manifest log texts (retained during their
+/// intake stage) or lets them go too (once `Stage::Manifests` finishes or at push commit).
+#[derive(Clone, Copy)]
+enum LetGoLogs {
+  /// Skip `CHANGELOG_PATH` and `MANIFEST_PATH` entries.
+  Skip,
+  /// Let go of `CHANGELOG_PATH` and `MANIFEST_PATH` entries as well as files.
+  Include,
 }
 
 /// How [`let_go_windows_until`] paces one turn: either a caller-supplied hard deadline (used when
@@ -517,14 +537,12 @@ enum LetGoPace<'a> {
   },
 }
 
-/// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
-/// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes_within`) or the shard's A-783 adaptive paced
-/// turn is spent, a revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the
-/// revisions taken.
-pub(crate) fn let_go_landed_slice_paced(
+/// Shared adaptive paced let-go turn over `contents`, skipping or including log texts per `logs`.
+fn let_go_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
   costs: &mut crate::vcs_store::TurnCosts,
+  logs: LetGoLogs,
 ) -> (u64, usize) {
   let quantum = super::hg_push::hg_paced_quantum(state, costs);
   let paced = crate::vcs_store::paced_turn(quantum, slates_rt::futures::now_ns());
@@ -536,7 +554,7 @@ pub(crate) fn let_go_landed_slice_paced(
     state,
     None,
     contents,
-    (LetGoPace::Adaptive { paced, costs }, budget),
+    (LetGoPace::Adaptive { paced, costs }, budget, logs),
   );
   if freed > 0 {
     state.count(TEXT_BYTES_LET_GO, freed);
@@ -545,6 +563,29 @@ pub(crate) fn let_go_landed_slice_paced(
     state.count(TEXTS_PINNED, pinned);
   }
   (freed, taken)
+}
+
+/// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
+/// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes_within`) or the shard's A-783 adaptive paced
+/// turn is spent, a revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the
+/// revisions taken.
+pub(crate) fn let_go_landed_slice_paced(
+  state: &mut ShardState,
+  contents: &[FileContents],
+  costs: &mut crate::vcs_store::TurnCosts,
+) -> (u64, usize) {
+  let_go_slice_paced(state, contents, costs, LetGoLogs::Skip)
+}
+
+/// One slice of already-landed older manifest texts let go once `Stage::Manifests` completes and
+/// head manifests have been decoded (`hg_push::release_older_manifests`), paced identically to
+/// [`let_go_landed_slice_paced`].
+pub(crate) fn let_go_manifest_slice_paced(
+  state: &mut ShardState,
+  contents: &[FileContents],
+  costs: &mut crate::vcs_store::TurnCosts,
+) -> (u64, usize) {
+  let_go_slice_paced(state, contents, costs, LetGoLogs::Include)
 }
 
 /// [`let_go_landed_slice_paced`] using a fresh per-call [`crate::vcs_store::TurnCosts`].
@@ -565,7 +606,7 @@ fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
-  (mut pace, budget): (LetGoPace<'_>, u64),
+  (mut pace, budget, logs): (LetGoPace<'_>, u64, LetGoLogs),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
   if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
@@ -580,9 +621,9 @@ fn let_go_windows_until(
       let (mut freed, mut pinned, mut taken) = (0_u64, 0_u64, 0_usize);
       for revision in contents {
         // The changelog's and the manifests' texts go only once their changeset is named (a push's entry committed, an
-        // import landed): until then the push's work and intake read them (goal 93, C1 (1) P5, main's ruling of
-        // 2026-11-23 20:53).
-        if noting.is_none() && is_log_path(&revision.path) {
+        // import landed), or for older non-tail manifests once `Stage::Manifests` finishes: until then intake reads
+        // them (goal 93, C1 (1) P5, main's ruling of 2026-11-23 20:53).
+        if matches!(logs, LetGoLogs::Skip) && is_log_path(&revision.path) {
           taken = taken.saturating_add(1);
           continue;
         }
@@ -685,8 +726,12 @@ pub(crate) async fn let_go_committed(
           )
         }
       };
-      let (freed, pinned, taken) =
-        let_go_windows_until(state, Some(repository), rest, (pace, budget));
+      let (freed, pinned, taken) = let_go_windows_until(
+        state,
+        Some(repository),
+        rest,
+        (pace, budget, LetGoLogs::Include),
+      );
       state.count(freed_pinned.0, freed);
       state.count(freed_pinned.1, pinned);
       state.count(LET_GO_TURNS, 1);
