@@ -20969,12 +20969,14 @@ preserved on record):
 
 ---
 
-## Festival #3: Zero-Overload `A-957` Store Certification, `A-960` (`W6-IMAGE-DRAIN`) Peak RSS Reduction, `A-961` (`W6-HG-CG`) Unified Stored-Delta Changegroup, and Measured-and-Rejected Wave-6/7 Candidates (2026-12-07)
+## Festival #3: Zero-Overload `A-957` Store Certification, `A-960` (`W6-IMAGE-DRAIN`) Peak RSS Reduction, `A-961` (`W6-HG-CG`) Unified Stored-Delta Changegroup, `A-962` (`W6-SVN`) Subversion Direct Updates & Bounded Prefetch, and Measured-and-Rejected Wave-6/7 Candidates (2026-12-07)
 
 **Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
 `1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
-`hg 7.2.4` (`hg serve`), and macOS `libbarrier_trace.dylib` `F_FULLFSYNC` interposer. Datasets: `git/git` (`86,282`
-commits, `424,984` objects, `2,041` refs), `hg-src` (`57,036` changesets), and `store_batch` (`293 × 64 KiB` segments).
+`hg 7.2.4` (`hg serve`), `svn` / `svnserve 1.15.0` (`-c 0`), and macOS `libbarrier_trace.dylib` `F_FULLFSYNC`
+interposer. Datasets: `git/git` (`86,282` commits, `424,984` objects, `2,041` refs), `hg-src` (`57,036` changesets),
+`git-2000.dump` (`2,000` Subversion revisions, `4,872` regular files, `5,099` tree entries), and `store_batch`
+(`293 × 64 KiB` segments).
 
 ### 1. `A-957` (`S4 FORMAT = 4` Store Batch Sync) — Festival #3 Stage 5 Zero-Overload Re-Certification (`festival3_stage5_store_a957_2026_12_07_08_08_49.json`, `n = 8`, `overloaded_rounds = 0`, 2026-12-07)
 
@@ -21032,7 +21034,46 @@ PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
 
 - **Wire payload & resource parity:** `hg_clone_u` response bytes dropped from `165,433,463–165,442,911 B` (`slates_main`) to **`161,358,337–161,363,576 B`** (`-4.07 MB`, smaller than `stock_hg` `161,433,322 B`); `hg_pull_inc` response bytes dropped `56.7×` from `81,218–81,300 B` to **`1,433–1,434 B`** (smaller than `stock_hg` `1,932 B`). Peak daemon RSS stayed flat at **`1,124.31 MiB`** median (`1,124.83, 1,114.48, 1,127.25, 1,123.80 MiB`) vs `slates_main` `1,124.43 MiB` (`1,131.80, 1,117.06, 1,138.58, 1,113.88 MiB`; `-0.12 MiB`, `p = 0.8857`), with identical daemon FD delta **`5`** (`4/4` rounds).
 
-### 4. Measured-and-Rejected Wave-6 / Wave-7 Candidates (`AGENTS.md §5`, 2026-12-07)
+### 4. `A-962` (`W6-SVN` Single-Read `svn_export`, Cross-Transport `reclaim_if_idle`, Bounded DFS `UpcomingCollector` & Loopback Direct Updates, & Fast-Path `Pieces` Eviction) — Festival #3 Stage 3 `svn-ops` (`festival3_stage3_svn_2026_12_07_07_42_10.json`, `n = 4`, 2026-12-07)
+
+> **Load & binary disclosure (`AGENTS.md §5`):** Stage 3 ran counterbalanced `svn-ops` (`rounds = 4`, `2` base-first /
+> `2` candidate-first, matched `svn://` transport, `compression = 0`, `git-2000.dump`: `2,000` revisions, `4,872`
+> regular files, `5,099` tree entries, `utc_start = 2026-12-07T07:42:10Z`, `utc_end = 2026-12-07T07:57:02Z`) on Apple
+> M5 Max (`Mac17,6`, 18 cores, 128 GiB RAM, macOS arm64) at `load_start = { 23.53 18.64 19.99 }`, `load_end = { 9.08
+> 11.35 15.24 }`, `files_start = 258505`, `files_end = 258556` with **`overloaded_rounds = 1`** (`round 1 stock_svn`:
+> `load_pre = { 30.05 23.05 21.57 }`, `load_post = { 14.13 19.31 20.31 }`). The `w6_svn` arm ran the pre-hardening
+> release binary from `648c567783` against `slates_main` (`main@978eabbc`) and `stock_svn` (`svnserve 1.15.0 -c 0`);
+> subsequent R1–R3 hardening commits kept the same serving hot path while tightening Format 3 chunk-rounded admission,
+> O(UPCOMING_SCAN_CEILING) `UpcomingCollector` sibling buffering & depth parity, `SvnCommand::drop`, and fast-path
+> `verbs::reserve_bytes_reclaiming`. Because `overloaded_rounds = 1` and `rounds = 4 < 20`, a quiesced
+> (`overloaded_rounds = 0`, higher `n`) post-merge certification run remains open. All `4` round values per arm are
+> reported below.
+
+| Operation (`n = 4`, `git-2000.dump` 2,000 revs / 5,099 entries) | `stock_svn` (`svnserve -c 0`; all 4; med ± σ) | `slates_main` (`main@978eabbc`; all 4; med ± σ) | `w6_svn` (`A-962`; all 4; med ± σ) | Speedup vs `main` (`CI95`, `MWU p`) | Speedup vs `stock_svn` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `svn_update_1000_server_s` (s) | `0.4236, 0.5307, 0.5618, 0.4220` (`0.4772 ± 0.0724`) | `0.3323, 0.2604, 0.2809, 0.2725` (`0.2767 ± 0.0317`) | `0.0562, 0.0595, 0.0572, 0.0470` (**`0.0567 ± 0.0055`**) | **`4.88×`** (`[4.56, 5.98]`, **`p = 0.0286`**) | **`8.42×`** (`[7.25, 10.59]`, **`p = 0.0286`**) |
+| `svn_update_1000` E2E (s) | `1.9763, 1.9837, 1.9860, 1.9836` (`1.9836 ± 0.0042`) | `2.9845, 1.9820, 1.9909, 1.9762` (`1.9865 ± 0.5008`) | `1.9820, 1.9790, 1.9774, 1.9859` (`1.9805 ± 0.0038`) | `1.00×` (`[1.00, 1.51]`, `p = 0.4857`) | `1.00×` (`[1.00, 1.00]`, `p = 0.6857`) |
+| `svn_checkout_server_s` (s) | `0.5754, 0.5290, 0.8676, 0.9543` (`0.7215 ± 0.2110`) | `0.1711, 0.1291, 0.1293, 0.1244` (`0.1292 ± 0.0218`) | `0.1309, 0.0953, 0.1043, 0.1153` (**`0.1098 ± 0.0153`**) | `1.18×` (`[0.99, 1.58]`, `p = 0.2000`) | **`6.57×`** (`[4.49, 9.13]`, **`p = 0.0286`**) |
+| `svn_checkout` E2E (s) | `2.8148, 3.3419, 4.5908, 3.9437` (`3.6428 ± 0.7663`) | `4.4052, 2.5186, 3.4775, 3.5812` (`3.5293 ± 0.7724`) | `2.6596, 2.3994, 2.7601, 3.4228` (**`2.7098 ± 0.4356`**) | `1.30×` (`[0.91, 1.66]`, `p = 0.2000`) | `1.34×` (`[0.98, 1.73]`, `p = 0.1143`) |
+| `svn_log_q_server_s` (s) | `0.108733, 0.033143, 0.382822, 0.203838` (`0.156285 ± 0.150923`) | `0.001084, 0.000876, 0.003473, 0.001058` (`0.001071 ± 0.001237`) | `0.001679, 0.000936, 0.001219, 0.000870` (**`0.001077 ± 0.000368`**) | `0.99×` (`[0.64, 3.22]`, `p = 0.8857`, `3.36×` lower σ) | **`145.06×`** (`[30.76, 355.32]`, **`p = 0.0286`**) |
+| `svn_log_q` E2E (s) | `0.1606, 0.0646, 0.4208, 0.2387` (`0.1997 ± 0.1509`) | `0.0427, 0.0371, 0.0419, 0.0387` (`0.0403 ± 0.0026`) | `0.0396, 0.0379, 0.0402, 0.0426` (**`0.0399 ± 0.0019`**) | `1.01×` (`[0.91, 1.09]`, `p = 1.0000`) | **`5.00×`** (`[1.62, 10.54]`, **`p = 0.0286`**) |
+| `svn_load` (s) | `153.6034, 95.6322, 121.9318, 139.8483` (`130.8900 ± 25.0345`) | `4.7432, 4.7089, 5.1289, 4.5141` (`4.7261 ± 0.2574`) | `13.5745, 4.1821, 4.5900, 4.7184` (**`4.6542 ± 4.5446`**) | `1.02×` (`[0.35, 1.13]`, `p = 0.8857`) | **`28.12×`** (`[9.64, 33.46]`, **`p = 0.0286`**) |
+| `svn_commit_server_s` (s) | `0.0459, 0.0374, 0.0691, 0.0477` (`0.0468 ± 0.0135`) | `0.0182, 0.0047, 0.0075, 0.0056` (`0.0065 ± 0.0062`) | `0.0108, 0.0067, 0.0113, 0.0074` (`0.0091 ± 0.0023`) | `0.72×` (`[0.47, 2.00]`, `p = 0.6857`) | **`5.16×`** (`[3.76, 8.28]`, **`p = 0.0286`**) |
+| `svn_commit` E2E (s) | `0.4376, 0.6130, 0.5065, 0.2582` (`0.4721 ± 0.1490`) | `1.0216, 0.9089, 0.6229, 0.6940` (`0.8015 ± 0.1853`) | `0.8607, 0.9850, 0.7580, 0.5688` (`0.8094 ± 0.1760`) | `0.99×` (`[0.71, 1.51]`, `p = 0.8857`) | `0.58×` (`[0.32, 0.86]`, `p = 0.0571`) |
+| `svn_update_1_server_s` (s) | `0.000981, 0.001096, 0.001190, 0.000948` (`0.001039 ± 0.000111`) | `0.001058, 0.001146, 0.001150, 0.001136` (`0.001141 ± 0.000044`) | `0.001177, 0.001265, 0.001385, 0.001226` (`0.001245 ± 0.000089`) | `0.92×` (`[0.81, 0.97]`, `p = 0.0286`; `+0.104 ms`) | `0.83×` (`[0.73, 0.96]`, `p = 0.0571`) |
+| `svn_update_1` E2E (s) | `0.9664, 0.9627, 0.9587, 0.9731` (`0.9645 ± 0.0061`) | `1.9292, 0.9664, 0.9766, 0.9731` (`0.9748 ± 0.4786`) | `0.9682, 0.9643, 0.9043, 0.9700` (`0.9662 ± 0.0317`) | `1.01×` (`[1.00, 2.00]`, `p = 0.1143`) | `1.00×` (`[0.99, 1.07]`, `p = 1.0000`) |
+
+- **Wire bytes, peak RSS, and daemon FD deltas:**
+  - Response wire bytes across `4/4` rounds (`req_bytes` / `turns` identical between `slates_main` and `w6_svn` on every op): `svn_checkout` **`53,830,298–53,830,299 B`** vs `slates_main` `53,830,296–53,830,299 B` (`stock_svn` `53,830,220 B`); `svn_log_q` **`195,460–195,461 B`** vs `195,459–195,461 B` (`stock_svn` `195,382 B`); `svn_commit` **`608 B`** vs `608–609 B` (`stock_svn` `500 B`); `svn_update_1` **`1,644–1,645 B`** vs `1,644–1,645 B` (`stock_svn` `1,448 B`); `svn_update_1000` **`36,816,505–36,816,506 B`** vs `slates_main` `9,531,053–9,531,054 B` (`stock_svn` `9,531,329 B`) — expected loopback trade-off under `Drive::with_direct_updates` (`svndiff0` `SimpleInsertion` fulltexts on loopback skipping historical base reads & `xdelta`, while preserving `ApplyTextDelta base_md5` and `CloseFile target_md5` verification and retaining compressed `svndiff2` deltas on remote links).
+  - Peak daemon RSS: **`575.22 MiB`** median (`561.03, 575.44, 586.64, 575.00 MiB`; mean `574.53 ± 10.49 MiB`) vs `slates_main` `572.69 MiB` (`588.58, 557.52, 567.17, 578.20 MiB`; mean `572.87 ± 13.46 MiB`; delta `+2.53 MiB`, `CI95 [-17.17, +18.78] MiB`, **`MWU p = 1.0000`** — flat within noise).
+  - Daemon FD deltas: `w6_svn` `[26, 24, 23, 32]` (median `25.0`, max `32`) vs `slates_main` `[23, 21, 32, 24]` (median `23.5`, max `32`; max per-round excess `8` in round 4).
+- **Recorded Stage 3 `gate_failures` (verbatim from `festival3_stage3_svn_2026_12_07_07_42_10.json`):**
+  - `OVERLOADED HOST: 1 arm-runs exceeded host core load threshold (keep decisions require quiesced host)`
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  - `REGRESSION svn_update_1_server_s: w6_svn vs slates_main delta=+0.000104s p=0.0286 diff_ci95=[+0.000036, +0.000248]s`
+  - `FD LEAK: w6_svn excess daemon FD delta max=8 > 0 (cand=[26, 24, 23, 32], base=[23, 21, 32, 24])`
+
+### 5. Measured-and-Rejected Wave-6 / Wave-7 Candidates (`AGENTS.md §5`, 2026-12-07)
 
 Both candidates below were measured on Apple M5 Max (`Mac17,6`) and **dropped** (never merged to `main`):
 

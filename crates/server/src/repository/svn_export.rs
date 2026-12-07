@@ -1535,8 +1535,9 @@ mod single_read_tests {
   /// Retries a bounded admission of `ask_bytes` on partition 0 across sibling want notifications
   /// via the shard's timing wheel, returning `true` once reclaimed or `false` if permanently starved.
   fn retry_cross_shard_admit(daemon: &crate::Daemon, ask_bytes: u64) -> bool {
-    /// Shape: bounded retry poll count for asynchronous cross-shard want delivery.
-    const MAX_RETRIES: usize = 100;
+    /// Derived: 1,000 × 10 ms = 10 s cross-shard want retry ceiling matching `content_pool.rs`'s
+    /// 10 s `WANT_ANSWERED_WITHIN` hang guard so loaded debug CI never flakes.
+    const MAX_RETRIES: usize = 1_000;
     /// Shape: 10 ms timing-wheel pause between cross-shard want retries (D-9 non-blocking).
     const RETRY_WAIT_NS: u64 = 10_000_000;
 

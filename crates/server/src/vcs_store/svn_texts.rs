@@ -55,9 +55,10 @@ struct CachedPiece {
 /// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte is charged to
 /// `state.store.budget` via `charge_retention` / `credit_retention`, trimmed against live `budget.admittable()` (after
 /// `content_holder::charge_held`) capped by [`piece_cache_ceiling`] on insert/demote, evicted on
-/// demand by [`evict_cached_for`] before any volume admission or resize refuses `BudgetExceeded`,
-/// and reclaimed back to 0 by [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or
-/// `svn_export` read finishes or drops with no active pinned reader on the shard.
+/// mapped-budget misses by [`evict_cached_for`] before growing from the shared pool for bounded
+/// volume admission, clone, restore, or resize reservations, and reclaimed back to 0 by
+/// [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or `svn_export` read finishes or drops
+/// with no active pinned reader on the shard.
 #[derive(Debug, Default)]
 pub(crate) struct Pieces {
   /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
