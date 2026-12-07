@@ -506,20 +506,17 @@ fn group_base_bytes<'a>(base: &'a GroupBase, revs: &'a [FileGroupRevDone]) -> Op
   }
 }
 
-/// Materializes `base` into an owned `Vec<u8>` when a file group stops early into [`FileGroupResume`].
-fn materialize_group_base(base: GroupBase, revs: &[FileGroupRevDone]) -> Vec<u8> {
+/// Materializes `base` into an owned `Vec<u8>` when a file group stops early into
+/// [`FileGroupResume`], recovering bytes safely from both single-window and multi-window
+/// [`PrehashedBytes`] entries (`None` if out of range, never silent empty bytes).
+fn materialize_group_base(base: GroupBase, revs: &[FileGroupRevDone]) -> Option<Vec<u8>> {
   match base {
-    GroupBase::Owned(bytes) => bytes,
-    GroupBase::Rev(idx) => group_base_bytes(&GroupBase::Rev(idx), revs)
-      .map(ToOwned::to_owned)
-      .unwrap_or_default(),
+    GroupBase::Owned(bytes) => Some(bytes),
+    GroupBase::Rev(idx) => match &revs.get(idx)?.hashed_bytes {
+      PrehashedBytes::Single(hashed) => Some(hashed.bytes().to_vec()),
+      PrehashedBytes::Windows(windows) => Some(windows.clone().into_bytes()),
+    },
   }
-}
-
-/// Whether `text_len` hashes into multi-window `PrehashedBytes::Windows` (which does not expose a
-/// borrowed slice for intra-group delta chaining).
-fn needs_owned_group_base(text_len: usize, window: usize) -> bool {
-  text_len > window && slates_vcs::content::is_blake3_subtree_window(window)
 }
 
 /// Computes the payload range of one file-group revision when its base is null (full text) or
@@ -647,7 +644,7 @@ fn verify_file_group(work: FileGroupWork) -> FileGroupDone {
       };
     }
     let text_len = text.len();
-    let need_owned = needs_owned_group_base(text_len, work.window);
+    let need_owned = PrehashedBytes::uses_windows(text_len, work.window);
     let split = match split_and_hash_file(
       &work.path,
       spec.meta,
@@ -710,10 +707,13 @@ fn make_resume(
   last_later: bool,
   cache: BTreeMap<Node, (GroupBase, [u8; 32])>,
 ) -> FileGroupResume {
-  let last = last.map(|(node, base, id)| (node, materialize_group_base(base, revs), id));
+  let last = last
+    .and_then(|(node, base, id)| materialize_group_base(base, revs).map(|bytes| (node, bytes, id)));
   let cached = cache
     .into_iter()
-    .map(|(node, (base, id))| (node, materialize_group_base(base, revs), id))
+    .filter_map(|(node, (base, id))| {
+      materialize_group_base(base, revs).map(|bytes| (node, bytes, id))
+    })
     .collect();
   FileGroupResume {
     stopped_at,
@@ -2437,4 +2437,54 @@ fn resolve_base_identity(
     return None;
   }
   known.or_else(|| batch_identities.get(&base).copied())
+}
+
+#[cfg(test)]
+impl FileGroupWork {
+  /// Caps `max_group_bytes` so unit tests deterministically exercise early [`FileGroupResume`]
+  /// (`GroupBase::Rev` materialization) through [`verify_batch_item`].
+  pub(super) fn cap_group_bytes(&mut self, cap: u64) {
+    self.max_group_bytes = cap;
+  }
+}
+
+#[cfg(test)]
+impl BatchDone {
+  /// Whether a `FileGroup` result stopped early with a [`FileGroupResume`] snapshot.
+  pub(super) fn has_file_group_resume(&self) -> bool {
+    matches!(self, Self::FileGroup(group) if group.resume.is_some())
+  }
+}
+
+/// Test-only probe exercising [`materialize_group_base`] on a multi-window
+/// [`PrehashedBytes::Windows`] entry and an out-of-range index.
+#[cfg(test)]
+pub(super) fn test_materialize_windows_base(
+  bytes: Vec<u8>,
+  window: usize,
+) -> (bool, Option<Vec<u8>>, Option<Vec<u8>>) {
+  let len = bytes.len();
+  let hashed_bytes = PrehashedBytes::hash_for_store(bytes, window);
+  let is_windows = matches!(hashed_bytes, PrehashedBytes::Windows(_));
+  let revs = vec![FileGroupRevDone {
+    at: 0,
+    meta: RevMeta {
+      node: NULL_NODE,
+      p1: NULL_NODE,
+      p2: NULL_NODE,
+      base: NULL_NODE,
+      link: NULL_NODE,
+    },
+    place: 0..0,
+    text_len: len,
+    text_identity: hashed_bytes.identity().0,
+    base_identity: None,
+    stored_p1: NULL_NODE,
+    stored_p2: NULL_NODE,
+    hashed_bytes,
+    hashed_block: None,
+  }];
+  let recovered = materialize_group_base(GroupBase::Rev(0), &revs);
+  let out_of_range = materialize_group_base(GroupBase::Rev(1), &revs);
+  (is_windows, recovered, out_of_range)
 }

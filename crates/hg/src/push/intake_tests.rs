@@ -4326,13 +4326,287 @@ fn w7_deterministic_pipelined_cursor_matches_serial_with_zero_discards() {
   pipe_fork.release(&mut pipe_st).unwrap();
 }
 
-/// W9-HG-STEAL: Do: run batched verification over multi-revision files covering BOTH single-window
+/// Asserts bit-exact parity of `batch` intake metadata and every file revision text vs `serial`.
+fn assert_file_intake_parity(
+  label: &str,
+  (batch_fork, batch_st, batch_intaken): (&HgIndex, &ContentStore, &Intaken),
+  (serial_fork, serial_st, serial_intaken): (&HgIndex, &ContentStore, &Intaken),
+) {
+  assert_eq!(
+    batch_intaken.changesets, serial_intaken.changesets,
+    "{label}"
+  );
+  assert_eq!(batch_intaken.kept, serial_intaken.kept, "{label}");
+  assert_eq!(batch_intaken.bytes, serial_intaken.bytes, "{label}");
+  assert_eq!(batch_intaken.texts, serial_intaken.texts, "{label}");
+  for rev in 0..serial_fork.len(serial_st, Log::File(b"f")) {
+    assert_eq!(
+      batch_fork.revision_text(batch_st, Log::File(b"f"), rev),
+      serial_fork.revision_text(serial_st, Log::File(b"f"), rev),
+      "{label}: file rev {rev} text mismatch"
+    );
+  }
+}
+
+/// Drives batched intake over `payload` and returns `(fork, intaken, file_groups, file_revs)`.
+fn run_batched_counting_file_work(
+  label: &str,
+  payload: &[u8],
+  index: &mut HgIndex,
+  st: &mut ContentStore,
+  caps: (u64, usize, usize),
+) -> (HgIndex, Intaken, usize, usize) {
+  let mut batch_room = room();
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload),
+    index,
+    st,
+    &mut batch_room,
+  )
+  .unwrap();
+  let (mut file_groups, mut file_revs) = (0usize, 0usize);
+  loop {
+    while taking.step_merge(st).unwrap() {}
+    if let Some(work) = taking.prepare_batch(payload, st, &batch_room, caps) {
+      file_groups += work
+        .iter()
+        .filter(|item| matches!(item, super::BatchWork::FileGroup(_)))
+        .count();
+      file_revs += work
+        .iter()
+        .filter(|item| matches!(item, super::BatchWork::FileRev(_)))
+        .count();
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      taking.apply_batch(st, &mut batch_room, done).unwrap();
+      continue;
+    }
+    match taking.step(payload, st, &mut batch_room).unwrap() {
+      Stepped::More => {}
+      Stepped::Done => break,
+      other => panic!("{label}: unexpected serial step: {other:?}"),
+    }
+  }
+  let (fork, intaken) = finished(taking);
+  (fork, intaken, file_groups, file_revs)
+}
+
+/// Counts `BatchWork::FileGroup` and `BatchWork::FileRev` items across a batched intake run,
+/// asserting bit-exact parity against serial `Intake::step`.
+fn assert_file_batch_case_matches_serial(
+  label: &str,
+  specs: &[(&[u8], Option<usize>)],
+  caps: (u64, usize, usize),
+  (want_groups, want_revs): (bool, bool),
+) {
+  let (payload, _) = file_push(specs, ([0; 20], [0; 20], &[]));
+  let part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: payload.clone(),
+    ..stock()
+  };
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+  let mut batch_idx = HgIndex::new();
+  let mut batch_st = store();
+  let (batch_fork, batch_intaken, file_groups, file_revs) =
+    run_batched_counting_file_work(label, &payload, &mut batch_idx, &mut batch_st, caps);
+  assert_eq!(
+    file_groups > 0,
+    want_groups,
+    "{label}: expected file_groups={want_groups}, got {file_groups}"
+  );
+  assert_eq!(
+    file_revs > 0,
+    want_revs,
+    "{label}: expected file_revs={want_revs}, got {file_revs}"
+  );
+  assert_file_intake_parity(
+    label,
+    (&batch_fork, &batch_st, &batch_intaken),
+    (&serial_fork, &serial_st, &serial_intaken),
+  );
+  serial_fork.release(&mut serial_st).unwrap();
+  batch_fork.release(&mut batch_st).unwrap();
+}
+
+/// Checks `matches_cursor_stage` vs `matches_cursor` after one applied batch, draining segments
+/// and merges and incrementing `(segment_gates, merge_gates, aligned)`.
+fn check_cursor_stage_gates(
+  taking: &mut Intake,
+  st: &mut ContentStore,
+  cursor: &super::NextBatchCursor,
+  stale: Option<&super::NextBatchCursor>,
+  counts: &mut (usize, usize, usize),
+) {
+  if let Some(prev) = stale {
+    assert!(!taking.matches_cursor_stage(prev));
+  }
+  if taking.has_segment() {
+    assert!(taking.matches_cursor_stage(cursor) && !taking.matches_cursor(cursor));
+    counts.0 += 1;
+  }
+  if taking.merging() {
+    assert!(taking.matches_cursor_stage(cursor) && !taking.matches_cursor(cursor));
+    counts.1 += 1;
+  }
+  while taking.take_segment().is_some() {}
+  while taking.step_merge(st).unwrap() {}
+  assert!(taking.matches_cursor_stage(cursor) && taking.matches_cursor(cursor));
+  counts.2 += 1;
+}
+
+/// Exercises `matches_cursor_stage` vs `matches_cursor` when `has_segment()` and `merging()` are
+/// true (plus a mismatched cursor), verifying non-vacuously that both gates fired.
+fn assert_cursor_stage_vs_ready_on_segments_and_merges() {
+  // 96 revisions seal >= 2 own index runs (~4 KiB window) so size-tiered `merging()` fires.
+  let texts: Vec<Vec<u8>> = (0..96_usize)
+    .map(|rev| format!("rev-{rev:03}-payload\n").into_bytes())
+    .collect();
+  let specs: Vec<(&[u8], Option<usize>)> = texts
+    .iter()
+    .enumerate()
+    .map(|(idx, bytes)| (bytes.as_slice(), idx.checked_sub(1)))
+    .collect();
+  let (payload, _) = file_push(&specs, ([0; 20], [0; 20], &[]));
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut r = room();
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut r,
+  )
+  .unwrap()
+  .cutting(1);
+  let mut counts = (0usize, 0usize, 0usize);
+  let mut first_cursor = None;
+  loop {
+    while taking.take_segment().is_some() {}
+    while taking.step_merge(&mut st).unwrap() {}
+    if let Some((work, next_cursor)) =
+      taking.prepare_batch_pipelined(&payload, &st, &r, (64 * 1024, 2, 4))
+    {
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      taking.apply_batch(&mut st, &mut r, done).unwrap();
+      if let Some(cursor) = next_cursor {
+        check_cursor_stage_gates(
+          &mut taking,
+          &mut st,
+          &cursor,
+          first_cursor.as_ref(),
+          &mut counts,
+        );
+        first_cursor.get_or_insert(cursor);
+      }
+      continue;
+    }
+    if !more(&taking.step(&payload, &mut st, &mut r).unwrap()) {
+      break;
+    }
+  }
+  assert!(
+    counts.0 > 0 && counts.1 > 0 && counts.2 > 0,
+    "expected segment, merge, and aligned cursor gates to fire: {counts:?}"
+  );
+  let (fork, _) = finished(taking);
+  fork.release(&mut st).unwrap();
+}
+
+/// Checks `PrehashedBytes::uses_windows` boundaries and `PrehashedBytes::Windows` base recovery in
+/// `materialize_group_base`.
+fn assert_uses_windows_and_materialize_windows_base(big_sample: &[u8]) {
+  use super::super::commit::PrehashedBytes;
+
+  assert!(
+    !PrehashedBytes::uses_windows(0, WINDOW)
+      && !PrehashedBytes::uses_windows(WINDOW, WINDOW)
+      && PrehashedBytes::uses_windows(WINDOW + 1, WINDOW)
+      && !PrehashedBytes::uses_windows(WINDOW + 1, WINDOW + 1)
+  );
+  let (is_windows, recovered, out_of_range) =
+    super::batch::test_materialize_windows_base(big_sample.to_vec(), WINDOW);
+  assert!(
+    is_windows,
+    "multi-window sample must hash as PrehashedBytes::Windows"
+  );
+  assert_eq!(recovered.as_deref(), Some(big_sample));
+  assert_eq!(out_of_range, None);
+}
+
+/// Exercises early `FileGroupResume` (`GroupBase::Rev` materialization for both `last` and
+/// `cache`), comparing against serial `Intake::step`.
+fn assert_early_file_group_resume(big_sample: &[u8]) {
+  assert_uses_windows_and_materialize_windows_base(big_sample);
+  let specs: &[(&[u8], Option<usize>)] = &[
+    (b"alpha\n", None),
+    (b"alpha\nbeta\n", Some(0)),
+    (b"alpha\nbeta\ngamma\n", Some(1)),
+    (b"alpha\ndelta\n", Some(0)),
+  ];
+  let (payload, _) = file_push(specs, ([0; 20], [0; 20], &[]));
+  let part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: payload.clone(),
+    ..stock()
+  };
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut r = room();
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut r,
+  )
+  .unwrap();
+  while !taking.in_files_stage() {
+    assert!(more(&taking.step(&payload, &mut st, &mut r).unwrap()));
+  }
+  let mut work = taking
+    .prepare_batch(&payload, &st, &r, (64 * 1024, 64, 4))
+    .expect("plain file prepares as FileGroup");
+  // Rev 0 (6 B) + rev 1 (11 B) = 17 B fits; rev 2 (17 B) exceeds 17 B and forces early resume
+  // with `last = GroupBase::Rev(1)` and `cache = { rev0: GroupBase::Rev(0) }`.
+  let super::BatchWork::FileGroup(group) = &mut work[0] else {
+    panic!("expected BatchWork::FileGroup for early resume test");
+  };
+  group.cap_group_bytes(17);
+  let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+  assert!(
+    done[0].has_file_group_resume(),
+    "capped FileGroupWork must stop early with FileGroupResume"
+  );
+  taking.apply_batch(&mut st, &mut r, done).unwrap();
+  while more(&taking.step(&payload, &mut st, &mut r).unwrap()) {}
+  let (resumed_fork, resumed_intaken) = finished(taking);
+  assert_file_intake_parity(
+    "early-file-group-resume",
+    (&resumed_fork, &st, &resumed_intaken),
+    (&serial_fork, &serial_st, &serial_intaken),
+  );
+  serial_fork.release(&mut serial_st).unwrap();
+  resumed_fork.release(&mut st).unwrap();
+}
+
+/// W9-HG-STEAL: Do: run batched verification over multi-revision files covering single-window
 /// `FileGroup` (metadata-free zero-clone `GroupBase::Rev` AND metadata-bearing `copy:` header
-/// `GroupBase::Owned`) and multi-window `FileRev` (zero-clone `done.hashed_bytes.into_bytes()`
-/// recovery in `apply_file_rev_done`), and compare every stored revision text and `Intaken` record
-/// against serial `Intake::step`.
-/// Expect: bit-exact parity across all revisions, non-vacuous `FileGroup` and `FileRev` batches,
-/// and `matches_cursor_stage` aligning with `matches_cursor`.
+/// `GroupBase::Owned`), multi-window `FileGroup` (`text_len > WINDOW` with
+/// `unpacked_cap <= shard_share`), multi-window `FileRev` (`done.hashed_bytes.into_bytes()`
+/// recovery), early `FileGroupResume` (`GroupBase::Rev` and `PrehashedBytes::Windows`
+/// materialization), and `matches_cursor_stage` vs `matches_cursor` across `has_segment()` and
+/// `merging()` states, comparing every stored revision text and `Intaken` record against serial
+/// `Intake::step`.
+/// Expect: bit-exact parity across all cases, non-vacuous `FileGroup` and `FileRev` batches,
+/// early `FileGroupResume` round-trip parity, and exact `matches_cursor_stage` vs `matches_cursor`
+/// divergence while segments or merges are pending.
 #[test]
 fn w9_zero_clone_file_revs_and_groups_match_serial_with_metadata_and_multi_window() {
   let meta_a: Vec<u8> = [
@@ -4351,79 +4625,51 @@ fn w9_zero_clone_file_revs_and_groups_match_serial_with_metadata_and_multi_windo
   let mut big2 = big1.clone();
   big2[WINDOW..WINDOW + 8].copy_from_slice(b"bigrev2\n");
 
-  type RevSpec<'a> = (&'a [u8], Option<usize>);
-  let cases: &[(&str, Vec<RevSpec<'_>>)] = &[
-    (
-      "metadata-single-window",
-      vec![
-        (meta_a.as_slice(), None),
-        (meta_b.as_slice(), Some(0)),
-        (meta_c.as_slice(), Some(1)),
-      ],
-    ),
-    (
-      "plain-single-window",
-      vec![
-        (b"alpha\n".as_slice(), None),
-        (b"alpha\nbeta\n".as_slice(), Some(0)),
-        (b"alpha\nbeta\ngamma\n".as_slice(), Some(1)),
-        (b"alpha\ndelta\n".as_slice(), Some(0)),
-      ],
-    ),
-    (
-      "multi-window-revs",
-      vec![
-        (big0.as_slice(), None),
-        (big1.as_slice(), Some(0)),
-        (big2.as_slice(), Some(1)),
-        (big0.as_slice(), Some(0)),
-      ],
-    ),
-  ];
-
-  for (label, specs) in cases {
-    let (payload, _) = file_push(specs, ([0; 20], [0; 20], &[]));
-    let part = ChangegroupPart {
-      version: crate::changegroup::Version::V03,
-      payload: payload.clone(),
-      ..stock()
-    };
-    let mut serial_idx = HgIndex::new();
-    let mut serial_st = store();
-    let (serial_fork, serial_intaken, _) =
-      intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
-
-    // Small `max_bytes` forces multi-window `FileRev` batches and small-budget `FileGroup` paths.
-    let mut batch_idx = HgIndex::new();
-    let mut batch_st = store();
-    let (batch_fork, batch_intaken, batches, items) = run_batched(
-      crate::changegroup::Version::V03,
-      &payload,
-      &mut batch_idx,
-      &mut batch_st,
-      (64 * 1024, 64, 4),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(
-      batches > 0 && items > 0,
-      "{label}: expected non-vacuous batches"
-    );
-    assert_eq!(
-      batch_intaken.changesets, serial_intaken.changesets,
-      "{label}"
-    );
-    assert_eq!(batch_intaken.kept, serial_intaken.kept, "{label}");
-    assert_eq!(batch_intaken.bytes, serial_intaken.bytes, "{label}");
-    assert_eq!(batch_intaken.texts, serial_intaken.texts, "{label}");
-    for rev in 0..serial_fork.len(&serial_st, Log::File(b"f")) {
-      assert_eq!(
-        batch_fork.revision_text(&batch_st, Log::File(b"f"), rev),
-        serial_fork.revision_text(&serial_st, Log::File(b"f"), rev),
-        "{label}: file rev {rev} text mismatch"
-      );
-    }
-    serial_fork.release(&mut serial_st).unwrap();
-    batch_fork.release(&mut batch_st).unwrap();
-  }
+  assert_file_batch_case_matches_serial(
+    "metadata-single-window",
+    &[
+      (meta_a.as_slice(), None),
+      (meta_b.as_slice(), Some(0)),
+      (meta_c.as_slice(), Some(1)),
+    ],
+    (64 * 1024, 64, 4),
+    (true, false),
+  );
+  assert_file_batch_case_matches_serial(
+    "plain-single-window",
+    &[
+      (b"alpha\n".as_slice(), None),
+      (b"alpha\nbeta\n".as_slice(), Some(0)),
+      (b"alpha\nbeta\ngamma\n".as_slice(), Some(1)),
+      (b"alpha\ndelta\n".as_slice(), Some(0)),
+    ],
+    (64 * 1024, 64, 4),
+    (true, false),
+  );
+  // Multi-window `FileGroup`: `big_len > WINDOW`, while `unpacked_cap (~34 KiB) <= shard_share (64 KiB)`.
+  assert_file_batch_case_matches_serial(
+    "multi-window-file-group",
+    &[
+      (big0.as_slice(), None),
+      (big1.as_slice(), Some(0)),
+      (big2.as_slice(), Some(1)),
+      (big0.as_slice(), Some(0)),
+    ],
+    (256 * 1024, 64, 4),
+    (true, false),
+  );
+  // Multi-window `FileRev`: `unpacked_cap (~34 KiB) > shard_share (16 KiB)` forces `FileRev` split.
+  assert_file_batch_case_matches_serial(
+    "multi-window-file-rev",
+    &[
+      (big0.as_slice(), None),
+      (big1.as_slice(), Some(0)),
+      (big2.as_slice(), Some(1)),
+      (big0.as_slice(), Some(0)),
+    ],
+    (64 * 1024, 64, 4),
+    (false, true),
+  );
+  assert_cursor_stage_vs_ready_on_segments_and_merges();
+  assert_early_file_group_resume(&big0);
 }

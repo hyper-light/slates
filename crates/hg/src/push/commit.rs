@@ -89,14 +89,17 @@ pub(crate) enum PrehashedBytesRef<'a> {
 }
 
 impl PrehashedBytes {
+  /// Whether `len` bytes hash into multi-window [`Self::Windows`] at `window` (strictly longer
+  /// than one BLAKE3 subtree window).
+  pub(crate) fn uses_windows(len: usize, window: usize) -> bool {
+    len > window && slates_vcs::content::is_blake3_subtree_window(window)
+  }
+
   /// Hashes `bytes` once on a worker shard: computes per-window + whole-object identities in one
-  /// BLAKE3 pass via [`slates_vcs::content::ParallelWindowHasher`] when `bytes.len() > window`
-  /// and `window` is a BLAKE3 subtree multiple, or [`Hashed::of`] otherwise.
+  /// BLAKE3 pass via [`slates_vcs::content::ParallelWindowHasher`] when [`Self::uses_windows`]
+  /// holds, or [`Hashed::of`] otherwise.
   pub(crate) fn hash_for_store(bytes: Vec<u8>, window: usize) -> Self {
-    if bytes.is_empty()
-      || bytes.len() <= window
-      || !slates_vcs::content::is_blake3_subtree_window(window)
-    {
+    if !Self::uses_windows(bytes.len(), window) {
       return Self::Single(Hashed::of(bytes));
     }
     let mut hasher = match slates_vcs::content::ParallelWindowHasher::new(bytes, window) {
