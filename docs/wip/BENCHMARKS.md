@@ -21111,7 +21111,7 @@ Both candidates below were measured on Apple M5 Max (`Mac17,6`) and **dropped** 
 
 **Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
 `1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
-`hg 7.2.4` (`hg serve`, `hg_compression = none`), and `svn` / `svnserve 1.15.0` (`-c 0`). Stages 2, 3B, and 4 ran
+`hg 7.2.4` (`hg serve`, `hg_compression = none`), and `svn` / `svnserve 1.15.0` (`-c 0`). Stages 2, 3A, 3B, and 4 ran
 counterbalanced (`2` base-first / `2` candidate-first, `rounds = 4`) with **`overloaded_rounds = 0`** and
 `invalid_load_probes = 0`; Stage 1A ran `3` consecutive `provision_bench` runs (`3` sub-runs each) and Stage 1B ran
 `3` alternating rounds across all `9` HTTP/1.1 keep-alive workload×concurrency cells with companion post-Wave-8
@@ -21327,3 +21327,43 @@ Comparing pre-`A-960`/`A-964` `A-959` profiles (`<research>/wave6-rooflines-2026
   (`read`, `writev`, `kevent64`, clocks), leaving only **`2.8–3.6%`** of total shard wall time in Slates userspace. Further
   non-pipelined HTTP/1.1 throughput gains are bounded by macOS loopback syscall cost and client concurrency rather than
   Slates edge overhead.
+
+### Stage 3A: `A-965` (Wave-7 Mercurial Push Pipeline) — `hg-push` (`festival4_stage3a_hg_push_2026_12_07_13_10_41.json`, `n = 4`, `overloaded_rounds = 0`, 2026-12-07)
+
+> **Load & binary provenance disclosure (`AGENTS.md §5`):** Stage 3A ran counterbalanced `hg-push` (`rounds = 4`, `2`
+> base-first / `2` candidate-first, matched HTTP transport, `hg_compression = none`, `hg-src` dataset: `57,036`
+> changesets, `~161.4 MB` wire bundle, `utc_start = 2026-12-07T13:10:41Z`, `utc_end = 2026-12-07T13:13:16Z`) at
+> `load_start = { 6.36 9.64 10.61 }`, `load_end = { 6.87 8.48 9.96 }`, `files_start = 264153`, `files_end = 264194`,
+> with **`overloaded_rounds = 0`** and `invalid_load_probes = 0`. The `w7_hg_push` arm measured the pre-R1 release
+> binary built from `f35983d9253d` (prior to the Merge #15 `A-960` `image_drain` rebase onto `main`, the
+> `ContentStore::tree_bytes` multi-window weighing fix, and hoisted `settle_deferred_if_due` in
+> `release_older_manifests`) against `main` (`main@a8af56598eab`) and `stock_hg` (`hg serve 7.2.4`). Post-merge
+> quiesced verification on the combined all-20-merges release binary (`sha256: 3f5cbcb0…`, verified live `30/30` on
+> `ci/interop/hg-matrix.sh` at `987 MiB` daemon peak RSS) remains queued.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite hg-push --rounds 4 \
+  --arm stock_hg=stock-hg \
+  --arm main=slates:<bench>/bin/slates-main \
+  --arm w7_hg_push=slates:<bench>/bin/slates-w7-hg-push \
+  --base-arm main --candidate-arm w7_hg_push \
+  --out <metrics>/festival4_stage3a_hg_push_2026_12_07_13_10_41.json
+```
+
+| Operation (`n = 4`, `overloaded_rounds = 0`, `hg-src` 57,036 changesets) | `stock_hg` (all 4; med ± σ; CI95) | `main` (`a8af56598eab`; all 4; med ± σ; CI95) | `w7_hg_push` (`A-965` pre-R1 `f35983d9253d`; all 4; med ± σ; CI95) | `w7_hg_push` vs `main` (`CI95`, `MWU p`) | `w7_hg_push` vs `stock_hg` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `6.3765, 6.4278, 6.2073, 6.1356` (`6.2919 ± 0.1380`; `[6.1356, 6.4278]`) | `11.1976, 11.1547, 11.0738, 10.9008` (`11.1143 ± 0.1311`; `[10.9008, 11.1976]`) | `6.9325, 6.9357, 7.1379, 7.0463` (**`6.9910 ± 0.0986`**; `[6.9325, 7.1379]`) | **`1.590×`** (`-4.1233 s`, `[1.55, 1.61]`, **`p = 0.0286`**) | `0.900×` (`+0.6991 s`, `[0.87, 0.92]`, `p = 0.0286`) |
+| `hg_push_full` E2E (s) | `9.6932, 9.4198, 8.9901, 8.9382` (`9.2050 ± 0.3604`; `[8.9382, 9.6932]`) | `14.1731, 14.0475, 13.9396, 13.8019` (`13.9936 ± 0.1578`; `[13.8019, 14.1731]`) | `9.6578, 9.9295, 10.5081, 10.0868` (**`10.0082 ± 0.3557`**; `[9.6578, 10.5081]`) | **`1.398×`** (`-3.9854 s`, `[1.34, 1.45]`, **`p = 0.0286`**) | `0.920×` (`+0.8032 s`, `[0.87, 0.98]`, `p = 0.0571`) |
+| `hg_identify_server_s` (s) | `0.003464, 0.003648, 0.003062, 0.003462` (`0.003463 ± 0.000247`; `[0.003062, 0.003648]`) | `0.000311, 0.000312, 0.000352, 0.000300` (`0.000311 ± 0.000023`; `[0.000300, 0.000352]`) | `0.000306, 0.000321, 0.000292, 0.000338` (**`0.000313 ± 0.000020`**; `[0.000292, 0.000338]`) | `0.993×` (`+0.000002 s`, `[0.92, 1.14]`, `p = 0.8857`) | **`11.05×`** (`11.046×`, `[9.77, 11.92]`, **`p = 0.0286`**) |
+| `hg_identify` E2E (s) | `0.1049, 0.1114, 0.1055, 0.1065` (`0.1060 ± 0.0029`; `[0.1049, 0.1114]`) | `0.1037, 0.1063, 0.1238, 0.1038` (`0.1050 ± 0.0097`; `[0.1037, 0.1238]`) | `0.1027, 0.1102, 0.1092, 0.1092` (`0.1092 ± 0.0035`; `[0.1027, 0.1102]`) | `0.962×` (`+0.0041 s`, `[0.95, 1.13]`, `p = 0.8857`) | `0.971×` (`+0.0031 s`, `[0.96, 1.04]`, `p = 0.8857`) |
+
+- **Peak daemon RSS, wire bytes, FD deltas, and live interop compliance:**
+  - Peak daemon RSS: `w7_hg_push` **`1,069.07 MiB`** median (`1,066.73, 1,035.23, 1,071.83, 1,071.41 MiB`; mean `1,061.30 ± 17.53 MiB`) vs `main` **`1,107.96 MiB`** (`1,094.12, 1,105.83, 1,116.38, 1,110.09 MiB`; mean `1,106.61 ± 9.38 MiB`) — **`-38.89 MiB`** (**`1.036×`** lower RSS, `diff_ci95 [-72.73, -25.05] MiB`, **`MWU p = 0.0286`**).
+  - Daemon FD deltas: `w7_hg_push` `[5, 5, 5, 5]` (`58 -> 63` on `4/4` rounds, **`0` excess** vs `main` `[5, 5, 5, 5]`).
+  - Wire bytes: `hg_push_full` request `161,381,903 B` / response `1,804 B` (`main`: `161,381,903 B` / `1,648 B`; `stock_hg`: `161,380,893 B` / `2,557 B`); `hg_identify` request `892 B` / response `876 B` (`main`: `892 B` / `826 B`; `stock_hg`: `460 B` / `934 B`).
+  - Live interop compliance on the final unified all-20-merges release binary (`sha256: 3f5cbcb0…`, `ci/interop/hg-matrix.sh` on 57,036-changeset `hg-src`): **`30/30` PASS** at **`987 MiB`** daemon peak RSS (`push-all 19 s`, `clone 6 s`, `stream-clone 3 s`, `ssh-clone 8 s`).
+- **Recorded Stage 3A `gate_failures` (verbatim from `festival4_stage3a_hg_push_2026_12_07_13_10_41.json`):**
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
