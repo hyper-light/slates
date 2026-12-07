@@ -5890,7 +5890,7 @@ mod stream2_r1_regression {
     }
   }
 
-  fn verify_stream2_wire(wire: &[u8]) -> Result<Vec<(u8, String, usize)>, String> {
+  fn verify_stream2_wire_bytes(wire: &[u8]) -> Result<Vec<(u8, String, Vec<u8>)>, String> {
     let mut adm = Admission::new(64 * 1024 * 1024);
     let decoded = Bundle2::decode(wire, &mut adm).map_err(|e| format!("decode failed: {e:?}"))?;
     let (part_idx, part) = decoded
@@ -5910,7 +5910,16 @@ mod stream2_r1_regression {
       .and_then(|s| s.parse().ok())
       .ok_or("missing bytecount")?;
     let payload = collect_part_payload(&decoded, part_idx);
-    parse_stream2_entries(&payload, filecount, bytecount)
+    parse_stream2_entries_bytes(&payload, filecount, bytecount)
+  }
+
+  fn verify_stream2_wire(wire: &[u8]) -> Result<Vec<(u8, String, usize)>, String> {
+    verify_stream2_wire_bytes(wire).map(|files| {
+      files
+        .into_iter()
+        .map(|(src, name, data)| (src, name, data.len()))
+        .collect()
+    })
   }
 
   fn collect_part_payload(decoded: &Bundle2<'_>, part_idx: usize) -> Vec<u8> {
@@ -5927,11 +5936,11 @@ mod stream2_r1_regression {
     payload
   }
 
-  fn parse_stream2_entries(
+  fn parse_stream2_entries_bytes(
     payload: &[u8],
     filecount: usize,
     bytecount: usize,
-  ) -> Result<Vec<(u8, String, usize)>, String> {
+  ) -> Result<Vec<(u8, String, Vec<u8>)>, String> {
     let mut at = 0usize;
     let mut files = Vec::new();
     let mut sum_bytes = 0usize;
@@ -5949,9 +5958,10 @@ mod stream2_r1_regression {
         return Err(format!("truncated entry #{idx}"));
       }
       let name = String::from_utf8_lossy(&payload[at..at + namelen]).into_owned();
+      let data = payload[at + namelen..at + namelen + datalen].to_vec();
       at += namelen + datalen;
       sum_bytes += datalen;
-      files.push((src, name, datalen));
+      files.push((src, name, data));
     }
     if at != payload.len() {
       return Err(format!("trailing bytes: {at} != {}", payload.len()));
@@ -6446,12 +6456,12 @@ mod stream2_r1_regression {
     plain
   }
 
-  fn drive_http_engine(
+  fn drive_http_engine_plain(
     view: &Indexed<'_>,
     f: &Stream2Fixture,
     (proto_header, engine): (Option<&[u8]>, Engine),
     (turn_room, one_step_per_turn): (u64, bool),
-  ) -> Vec<(u8, String, usize)> {
+  ) -> Vec<u8> {
     let mut headers: Vec<(&[u8], &[u8])> = Vec::new();
     if let Some(proto) = proto_header {
       headers.push((b"X-HgProto-1", proto));
@@ -6490,8 +6500,7 @@ mod stream2_r1_regression {
             }
           }
           Ok(false) => {
-            let plain = inflate_http_stream2(&streamed, proto_header, &out);
-            return verify_stream2_wire(&plain).expect("valid stream2 wire");
+            return inflate_http_stream2(&streamed, proto_header, &out);
           }
           Err(session::Refused::Serve(Refusal::PastAdmission(_))) if taken => break,
           Err(refused) => {
@@ -6503,6 +6512,21 @@ mod stream2_r1_regression {
       }
     }
     panic!("HTTP stream2 did not finish in 20000 turns");
+  }
+
+  fn drive_http_engine(
+    view: &Indexed<'_>,
+    f: &Stream2Fixture,
+    (proto_header, engine): (Option<&[u8]>, Engine),
+    (turn_room, one_step_per_turn): (u64, bool),
+  ) -> Vec<(u8, String, usize)> {
+    let plain = drive_http_engine_plain(
+      view,
+      f,
+      (proto_header, engine),
+      (turn_room, one_step_per_turn),
+    );
+    verify_stream2_wire(&plain).expect("valid stream2 wire")
   }
 
   /// W9 R2 P1 (`compressed_coalescing`): engine-aware coalescing must succeed across all 4
@@ -6750,5 +6774,163 @@ mod stream2_r1_regression {
       chunk_wants, 1,
       "all chunks fit in the single initial Want::Chunks prefetch; expected 0 redundant round-trips"
     );
+  }
+
+  fn append_draft_changeset(f: &mut Stream2Fixture, p1: Node, rev: u32) -> Node {
+    let text = format!("{}\nreviewer\n{rev} 0\n\ncommit {rev}\n", "0".repeat(40)).into_bytes();
+    let id = f.store.put_object(&text).unwrap();
+    let hash = node::compute(&p1, &NULL_NODE, &text).unwrap();
+    f.index
+      .append_changesets(
+        &mut f.store,
+        &[NewChangeset {
+          node: hash,
+          p1,
+          p2: NULL_NODE,
+          flags: 0,
+          len: u64::try_from(text.len()).unwrap(),
+          text: id,
+          manifest: NULL_NODE,
+          closed: false,
+          branch: b"default",
+        }],
+      )
+      .unwrap();
+    let mut chunk = Vec::new();
+    revlog_chunk::chunk(&text, Pass::Send, &mut chunk).unwrap();
+    let len = u64::try_from(chunk.len()).unwrap();
+    let payload = ContentId::of(&chunk).0;
+    f.rows.insert(
+      hash,
+      StoredRevision {
+        text: id.0,
+        base: None,
+        place: StoredPlace {
+          payload,
+          offset: 0,
+          len,
+          chunk: true,
+        },
+      },
+    );
+    f.chunks.insert(payload, chunk);
+    f.lengths.push(u32::try_from(len).unwrap());
+    f.tip = hash;
+    hash
+  }
+
+  fn make_draft_roots_fixture(n_roots: u32) -> (Stream2Fixture, Vec<PhaseHead>) {
+    let mut f = Stream2Fixture {
+      store: ContentStore::new(128 * 1024 * 1024, 16 * 1024).unwrap(),
+      index: HgIndex::new(),
+      rows: BTreeMap::new(),
+      chunks: BTreeMap::new(),
+      lengths: Vec::new(),
+      tip: NULL_NODE,
+    };
+    let root = append_draft_changeset(&mut f, NULL_NODE, 0);
+    let mut draft_roots = Vec::with_capacity(usize::try_from(n_roots).unwrap());
+    for i in 0..n_roots {
+      let node = append_draft_changeset(&mut f, root, i + 1);
+      draft_roots.push(PhaseHead {
+        phase: Phase::Draft,
+        node,
+      });
+    }
+    f.index
+      .keep_sized(
+        &mut f.store,
+        Log::Changelog,
+        ToSize {
+          from: 0,
+          lengths: &f.lengths,
+          streamable: true,
+        },
+      )
+      .unwrap();
+    (f, draft_roots)
+  }
+
+  fn expected_phaseroots_oracle(draft_roots: &[PhaseHead]) -> Vec<u8> {
+    use std::io::Write;
+    let mut nodes: Vec<Node> = draft_roots.iter().map(|h| h.node).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let mut out = Vec::with_capacity(nodes.len() * 43);
+    for node in nodes {
+      out.extend_from_slice(b"1 ");
+      for byte in node {
+        write!(&mut out, "{byte:02x}").unwrap();
+      }
+      out.push(b'\n');
+    }
+    out
+  }
+
+  /// W9 R3 P2 (`unsliced_phaseroots`): a non-publishing repo with 3,100 draft roots (`phaseroots`
+  /// = 133,300 B > half of 256 KiB turn room) under `step_copy = 64 KiB`, `turn_room = 256 KiB`
+  /// must slice `phaseroots` cleanly through the shared `SlicedFile` cursor across all 4 engines
+  /// (`Uncompressed`, `Zstd`, `Zlib`, `Bzip2`) with both `one_step = false` and `one_step = true`,
+  /// delivering exact `[s] phaseroots` bytes and trailing `[c]` caches without HTTP 500 aborts.
+  #[test]
+  fn stream2_r3_sliced_phaseroots_large_draft_roots_all_engines() {
+    let (f, draft_roots) = make_draft_roots_fixture(3100);
+    let expected_roots = expected_phaseroots_oracle(&draft_roots);
+    assert_eq!(expected_roots.len(), 3100 * 43);
+    assert!(
+      expected_roots.len() > 128 * 1024,
+      "non-vacuity: phaseroots ({}) must exceed half of 256 KiB turn room",
+      expected_roots.len()
+    );
+    let state = State {
+      roots: &draft_roots,
+      bookmarks: &[],
+      publishing: false,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(64 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(65_536, 64), &mut init_room),
+    )
+    .unwrap();
+    let engines: &[(Option<&[u8]>, Engine)] = &[
+      (Some(b"0.1 0.2 comp=none,zstd,zlib"), Engine::Uncompressed),
+      (Some(b"0.1 0.2 comp=zstd,zlib"), Engine::Zstd),
+      (Some(b"0.1 0.2 comp=zlib"), Engine::Zlib),
+      (Some(b"0.1 0.2 comp=bzip2"), Engine::Bzip2),
+    ];
+    for &(proto, engine) in engines {
+      for one_step in [false, true] {
+        let plain = drive_http_engine_plain(&view, &f, (proto, engine), (256 * 1024, one_step));
+        let files = verify_stream2_wire_bytes(&plain).unwrap_or_else(|e| {
+          panic!("corrupt stream2 (engine={engine:?} one_step={one_step}): {e}")
+        });
+        let phaseroots = files
+          .iter()
+          .find(|(src, name, _)| *src == b's' && name == "phaseroots")
+          .map(|(_, _, data)| data.as_slice())
+          .expect("phaseroots entry present");
+        assert_eq!(
+          phaseroots,
+          expected_roots.as_slice(),
+          "sliced phaseroots byte mismatch (engine={engine:?} one_step={one_step})"
+        );
+        assert!(
+          files
+            .iter()
+            .any(|(src, name, _)| *src == b'c' && name == "branch2-base"),
+          "branch2-base present after sliced phaseroots"
+        );
+        assert!(
+          files
+            .iter()
+            .any(|(src, name, _)| *src == b'c' && name == "branch2-served"),
+          "branch2-served present after sliced phaseroots"
+        );
+      }
+    }
   }
 }

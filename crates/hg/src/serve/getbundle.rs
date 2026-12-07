@@ -739,8 +739,9 @@ pub fn getbundle(
 struct Streamed {
   /// A stream clone's files ([`crate::render::Streaming`] framed as a `stream2` part's payload), while they are sent.
   streaming: crate::render::Streaming,
-  /// A stream clone's `phaseroots`, sent after its revlogs where the repository is not publishing.
-  phaseroots: Option<Vec<u8>>,
+  /// A stream clone's `phaseroots`, sent after its revlogs where the repository is not publishing,
+  /// streamed in bounded slices through the shared [`crate::stream_cache::SlicedFile`] cursor.
+  phaseroots: Option<crate::stream_cache::SlicedFile>,
   /// Synthesized Mercurial 7.2 `.hg/cache/` (`[c]`) entries emitted after store files.
   caches: crate::stream_cache::StreamCaches,
   /// Whether `streaming` has emitted its final revlog byte.
@@ -1093,7 +1094,7 @@ fn streamed_head(
       let (files, bytes) = match stream.phaseroots.as_ref() {
         Some(roots) => (
           files.saturating_add(1),
-          bytes.saturating_add(to_u64(roots.len())),
+          bytes.saturating_add(roots.byte_len()),
         ),
         None => (files, bytes),
       };
@@ -1284,10 +1285,7 @@ fn advance_streamed_once(
     return Ok((has_tail, false));
   }
   if stream.phaseroots.is_some() {
-    if finish_streamed_phaseroots(stream, room)? {
-      return Ok((true, true));
-    }
-    return Ok((!stream.caches.is_done(), false));
+    return step_streamed_phaseroots(stream, (step_copy, byte_cap), room);
   }
   let before = stream.scratch.len();
   match stream
@@ -1311,32 +1309,38 @@ fn advance_streamed_once(
   }
 }
 
-/// Appends `phaseroots` to `stream.scratch` after the revlogs finish, charging header and body
-/// bytes atomically. Defers cleanly when `before > 0` and `room` is too tight; on any `Err`
-/// (including `before == 0`), restores `stream.phaseroots` and truncates `stream.scratch` so a
-/// multi-step turn retry never drops `phaseroots`.
-fn finish_streamed_phaseroots(
+/// Emits one bounded slice of `phaseroots` through the shared [`crate::stream_cache::SlicedFile`]
+/// cursor, clearing `stream.phaseroots` only when its final byte has been written so any
+/// `Deferred` or `PastAdmission` retry preserves its cursor without duplicating headers or
+/// dropping bytes.
+fn step_streamed_phaseroots(
   stream: &mut Streamed,
+  (step_copy, byte_cap): (crate::render::StepCopy, u64),
   room: &mut Admission,
-) -> Result<bool, Refusal> {
-  let Some(roots) = stream.phaseroots.take() else {
-    return Ok(false);
+) -> Result<(bool, bool), Refusal> {
+  let Some(roots) = stream.phaseroots.as_mut() else {
+    return Ok((!stream.caches.is_done(), false));
   };
   let before = stream.scratch.len();
-  let size = to_u64(roots.len());
-  let total_charge = crate::render::entry_head_bound(PHASEROOTS).saturating_add(size);
-  if before > 0 && room.left() < total_charge {
-    stream.phaseroots = Some(roots);
-    return Ok(true);
+  match roots
+    .step(
+      (step_copy, byte_cap),
+      (room, before > 0),
+      &mut stream.scratch,
+    )
+    .map_err(cache_refused)
+  {
+    Ok(crate::stream_cache::StepOutcome::More) => Ok((true, false)),
+    Ok(crate::stream_cache::StepOutcome::Deferred) => Ok((true, true)),
+    Ok(crate::stream_cache::StepOutcome::Done) => {
+      stream.phaseroots = None;
+      Ok((!stream.caches.is_done(), false))
+    }
+    Err(refused) => {
+      stream.scratch.truncate(before);
+      Err(refused)
+    }
   }
-  if let Err(past) = room.charge(total_charge) {
-    stream.scratch.truncate(before);
-    stream.phaseroots = Some(roots);
-    return Err(Refusal::PastAdmission(past));
-  }
-  crate::render::write_file_entry(PHASEROOTS, size, &mut stream.scratch);
-  stream.scratch.extend_from_slice(&roots);
-  Ok(false)
 }
 
 /// A stream clone's `phaseroots` where the repository is not publishing (7.2's `_walkstreamfullstorefiles`, after the
@@ -1347,7 +1351,7 @@ fn finish_streamed_phaseroots(
 fn stream_phaseroots(
   store: &impl Store,
   admission: &mut Admission,
-) -> Result<(Option<Vec<u8>>, Vec<Node>), Refusal> {
+) -> Result<(Option<crate::stream_cache::SlicedFile>, Vec<Node>), Refusal> {
   if store.publishing() {
     return Ok((None, Vec::new()));
   }
@@ -1366,7 +1370,14 @@ fn stream_phaseroots(
     crate::pushkey::encode_hex(root, &mut bytes);
     bytes.push(NEWLINE);
   }
-  Ok((Some(bytes), roots))
+  Ok((
+    Some(crate::stream_cache::SlicedFile::new(
+      crate::stream_cache::EntrySource::Store,
+      PHASEROOTS,
+      bytes,
+    )),
+    roots,
+  ))
 }
 
 /// The `stream2` part of a stream sending `files` files of `bytes` bytes, its payload sent apart: its counts and the
