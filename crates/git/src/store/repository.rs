@@ -63,17 +63,19 @@ const RUN_BYTES: usize = size_of::<(u64, u64)>();
 /// Shape: what one entry of the head map costs the budget, a position and a green. Derived from the type.
 const HEAD_BYTES: usize = size_of::<(u64, u64)>();
 
-/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing cryptographic `ObjectId` prefixes
-/// without SipHash overhead.
+/// Derived: Knuth's 64-bit golden-ratio multiplier (odd, invertible mod 2^64) for fast keyed
+/// hashing of cryptographic [`ObjectId`] prefixes without SipHash overhead.
 const OID_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Format: bytes of a SHA-1/SHA-256 object id prefix folded into one 64-bit hash word.
 const OID_HASH_WORD_BYTES: usize = size_of::<u64>();
 
-/// Deterministic zero-SipHash hasher for [`ObjectId`] keys (already cryptographic SHA-1/SHA-256
-/// digests) used inside commit generation numbering.
-#[derive(Default)]
-pub(crate) struct ObjectIdHasher(u64);
+/// Per-map seeded zero-SipHash hasher for [`ObjectId`] keys (already cryptographic SHA-1/SHA-256
+/// digests), resisting HashDoS collision attacks while avoiding full SipHash overhead.
+pub(crate) struct ObjectIdHasher {
+  state: u64,
+  seed: u64,
+}
 
 impl std::hash::Hasher for ObjectIdHasher {
   #[inline]
@@ -81,30 +83,54 @@ impl std::hash::Hasher for ObjectIdHasher {
     let word = bytes
       .first_chunk::<OID_HASH_WORD_BYTES>()
       .map_or(0_u64, |head| u64::from_le_bytes(*head));
-    self.0 = self.0.wrapping_mul(OID_HASH_MIX) ^ word;
+    self.state = (self.state ^ word).wrapping_mul(OID_HASH_MIX);
   }
 
   #[inline]
   fn write_u8(&mut self, value: u8) {
-    self.0 = self.0.wrapping_mul(OID_HASH_MIX) ^ u64::from(value);
+    self.state = (self.state ^ u64::from(value)).wrapping_mul(OID_HASH_MIX);
   }
 
   #[inline]
   fn finish(&self) -> u64 {
-    self.0 ^ (self.0 >> u32::BITS)
+    let wide = u128::from(self.state ^ self.seed).wrapping_mul(u128::from(OID_HASH_MIX));
+    let lo = u64::try_from(wide & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = u64::try_from(wide >> u64::BITS).unwrap_or(0);
+    lo ^ hi
   }
 }
 
-/// Deterministic [`std::hash::BuildHasher`] for [`ObjectIdHasher`].
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ObjectIdBuildHasher;
+/// Per-map randomly seeded [`std::hash::BuildHasher`] for [`ObjectIdHasher`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObjectIdBuildHasher {
+  seed: u64,
+}
+
+impl ObjectIdBuildHasher {
+  /// Creates a build hasher with a fresh per-map random seed derived from
+  /// [`std::collections::hash_map::RandomState`].
+  pub(crate) fn new() -> Self {
+    let seed =
+      std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0_u64);
+    Self { seed }
+  }
+}
+
+impl Default for ObjectIdBuildHasher {
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 impl std::hash::BuildHasher for ObjectIdBuildHasher {
   type Hasher = ObjectIdHasher;
 
   #[inline]
   fn build_hasher(&self) -> ObjectIdHasher {
-    ObjectIdHasher::default()
+    ObjectIdHasher {
+      state: self.seed,
+      seed: self.seed,
+    }
   }
 }
 
@@ -116,8 +142,9 @@ pub(super) type GenerationMap = std::collections::HashMap<ObjectId, u64, ObjectI
 /// (`Step::Positions`, `Step::Rows`) and commit planning.
 pub(crate) type PositionMap = std::collections::HashMap<ObjectId, u64, ObjectIdBuildHasher>;
 
-/// Commit-id mirror of `Repository::peeled`, enabling O(1) peeled-base checks during create/rewrite
-/// admission without per-commit `Index::get` lookups.
+/// For each commit a committed version's head peels to, by its [`ObjectId`], the first such
+/// version (A-850): what a create's or rewrite's search back at its admission meets as its base in
+/// O(1) without per-commit `Index::get` lookups.
 pub(super) type PeeledIdMap =
   std::collections::HashMap<ObjectId, (u64, usize), ObjectIdBuildHasher>;
 
@@ -726,7 +753,6 @@ pub(crate) struct CommitState {
   chains: BTreeMap<u64, Chain>,
   unvalued: u64,
   heads: HeadMap,
-  peeled: BTreeMap<u64, (u64, usize)>,
   peeled_ids: PeeledIdMap,
   holders: BTreeMap<u64, BTreeMap<u64, usize>>,
   holder_entries: usize,
@@ -756,12 +782,10 @@ pub struct Repository {
   unvalued: u64,
   /// For each commit some green's current head names, by its position, those greens.
   heads: BTreeMap<u64, BTreeSet<u64>>,
-  /// For each commit a committed version's head peels to, by its position, the first such version (A-850): what a
-  /// create's or a rewrite's search back at its admission meets as its base. Made by the commits alone, in the log's
+  /// For each commit a committed version's head peels to, by its [`ObjectId`], the first such
+  /// version (A-850): what a create's or a rewrite's search back at its admission meets as its base
+  /// in O(1) without per-commit `Index::get` lookups. Made by the commits alone, in the log's
   /// order, so a store made again from the log holds the same.
-  peeled: BTreeMap<u64, (u64, usize)>,
-  /// Lockstep `ObjectId`-keyed mirror of [`Self::peeled`] so [`admitting`] checks peeled bases in
-  /// O(1) without per-commit `Index::get` lookups.
   peeled_ids: PeeledIdMap,
   /// For each commit some version's head names, by its position, each green with such a version and its newest one
   /// (goal 93): what a push's search for the green holding a commit reads ([`Repository::holders`]), so what it costs
@@ -860,8 +884,7 @@ impl Repository {
       chains: BTreeMap::new(),
       unvalued: 0,
       heads: BTreeMap::new(),
-      peeled: BTreeMap::new(),
-      peeled_ids: PeeledIdMap::with_hasher(ObjectIdBuildHasher),
+      peeled_ids: PeeledIdMap::with_hasher(ObjectIdBuildHasher::new()),
       holders: BTreeMap::new(),
       holder_entries: 0,
       charged: 0,
@@ -1217,7 +1240,10 @@ impl Repository {
       (chains, entries),
       "the chains' charge and the head map's entries kept against the whole recomputation"
     );
-    let whole = charge_of(chains, (entries, self.peeled.len(), self.holder_entries));
+    let whole = charge_of(
+      chains,
+      (entries, self.peeled_ids.len(), self.holder_entries),
+    );
     assert_eq!(
       self.charged, whole,
       "the charge kept against the whole recomputation"
@@ -1232,7 +1258,6 @@ impl Repository {
       chains: self.chains.clone(),
       unvalued: self.unvalued,
       heads: self.heads.clone(),
-      peeled: self.peeled.clone(),
       peeled_ids: self.peeled_ids.clone(),
       holders: self.holders.clone(),
       holder_entries: self.holder_entries,
@@ -1258,7 +1283,7 @@ impl Repository {
     let entries = [
       self.chains.len(),
       self.heads.len(),
-      self.peeled.len(),
+      self.peeled_ids.len(),
       self.holder_entries,
       self.kinds.len(),
       self.landings.len(),
@@ -1899,7 +1924,7 @@ impl Repository {
   /// the push or the repository's commit rows. Refused at a parent neither holds, or one that is no commit.
   pub fn seal(&self, store: &ContentStore, push: &mut Push) -> Result<(), StoreRefused> {
     self.same_format(push)?;
-    let mut generations = GenerationMap::with_hasher(ObjectIdBuildHasher);
+    let mut generations = GenerationMap::with_hasher(ObjectIdBuildHasher::new());
     let _ = generations.try_reserve(push.commits().len());
     let mut stack = Vec::new();
     let ids: Vec<ObjectId> = push.commits().keys().copied().collect();
@@ -2357,7 +2382,7 @@ impl Repository {
     let chains = self
       .chains_charged
       .saturating_add(bytes(moves.len(), VERSION_BYTES));
-    let peeled = self.peeled.len().saturating_add(moves.len());
+    let peeled = self.peeled_ids.len().saturating_add(moves.len());
     let holders = self.holder_entries.saturating_add(moves.len());
     let total = charge_of(chains, (entries, peeled, holders));
     let records = total.saturating_sub(self.charged);
@@ -2392,7 +2417,11 @@ impl Repository {
   fn charge_now(&self) -> u64 {
     charge_of(
       self.chains_charged,
-      (self.head_entries, self.peeled.len(), self.holder_entries),
+      (
+        self.head_entries,
+        self.peeled_ids.len(),
+        self.holder_entries,
+      ),
     )
   }
 
@@ -2433,13 +2462,13 @@ impl Repository {
     // A-850: each version's commit, the first version noted under it, for a later create's search back.
     for (movement, version) in moves.iter().zip(&versions) {
       if let Some(commit) = movement.peeled
-        && let Some(position) = self.indexed_position(store, &commit)
+        && self.has_indexed(store, &commit)
       {
         let version = usize::try_from(*version).unwrap_or(usize::MAX);
-        if let std::collections::btree_map::Entry::Vacant(slot) = self.peeled.entry(position) {
-          slot.insert((movement.green, version));
-          self.peeled_ids.insert(commit, (movement.green, version));
-        }
+        self
+          .peeled_ids
+          .entry(commit)
+          .or_insert((movement.green, version));
       }
     }
     self.note_holders(moves, &versions);
@@ -3149,7 +3178,6 @@ impl Repository {
       chains: self.chains.clone(),
       unvalued: self.unvalued,
       heads: self.heads.clone(),
-      peeled: self.peeled.clone(),
       peeled_ids: self.peeled_ids.clone(),
       holders: self.holders.clone(),
       holder_entries: self.holder_entries,
@@ -3463,9 +3491,9 @@ fn charged_whole(chains: &BTreeMap<u64, Chain>, heads: &HeadMap) -> (u64, usize)
 /// position each map is under counted with them as the peeled map counts it.
 const HOLDER_BYTES: usize = size_of::<(u64, (u64, usize))>();
 
-/// Derived: what one entry of the peeled map charges the store: a commit's position, a green and a version, three
-/// words.
-const PEELED_BYTES: usize = size_of::<(u64, (u64, usize))>();
+/// Derived: what one entry of the peeled map (`PeeledIdMap`) charges the store: a commit id, a
+/// green and a version.
+const PEELED_BYTES: usize = size_of::<(ObjectId, (u64, usize))>();
 
 /// Derived: what one run of the landing map charges the store: its key and its value, four words.
 const LANDING_BYTES: usize = size_of::<(u64, (u64, u64, u64))>();
@@ -3739,7 +3767,11 @@ impl Repository {
       .saturating_add(self.chain_footprint(green));
     let total = charge_of(
       chains,
-      (self.head_entries, self.peeled.len(), self.holder_entries),
+      (
+        self.head_entries,
+        self.peeled_ids.len(),
+        self.holder_entries,
+      ),
     );
     if total > self.charged {
       store.charge(total.saturating_sub(self.charged))?;

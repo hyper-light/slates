@@ -115,6 +115,9 @@ impl TurnPace {
 
   /// Samples `clock`, updates `stride`, and returns `true` once the turn's deadline has been met.
   fn check(&mut self, clock: &mut dyn Clock, outcome: BatchOutcome) -> bool {
+    if matches!(outcome, BatchOutcome::Transitioned | BatchOutcome::Ended) {
+      self.stride = 1;
+    }
     let now = clock.now_ns();
     if now >= self.deadline {
       return true;
@@ -123,7 +126,7 @@ impl TurnPace {
     self.last_sample = now;
     match outcome {
       BatchOutcome::Worked(ran) => self.adapt(ran, elapsed, self.deadline.saturating_sub(now)),
-      BatchOutcome::Transitioned => self.stride = 1,
+      BatchOutcome::Transitioned => {}
       BatchOutcome::Ended => return true,
     }
     false
@@ -332,7 +335,7 @@ impl Repository {
     if let Some(old) = push.take_staged() {
       old.fork.release(store)?;
     }
-    let mut done = GenerationMap::with_hasher(ObjectIdBuildHasher);
+    let mut done = GenerationMap::with_hasher(ObjectIdBuildHasher::new());
     let _ = done.try_reserve(push.commits().len());
     Ok(Staging {
       step: Step::Generations {
@@ -387,9 +390,6 @@ impl Repository {
       if matches!(outcome, BatchOutcome::Ended) {
         staging.stride = 1;
         return Ok(true);
-      }
-      if matches!(outcome, BatchOutcome::Transitioned) {
-        staging.stride = 1;
       }
       if pace.check(quantum.clock, outcome) {
         staging.stride = pace.stride;
@@ -654,7 +654,7 @@ impl Repository {
         return Err(refused);
       }
     };
-    let mut positions = PositionMap::with_hasher(ObjectIdBuildHasher);
+    let mut positions = PositionMap::with_hasher(ObjectIdBuildHasher::new());
     let _ = positions.try_reserve(fresh.len());
     *step = Step::Positions {
       fork,

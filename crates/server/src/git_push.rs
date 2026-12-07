@@ -243,14 +243,17 @@ pub(crate) enum Unlanded {
   AttemptsAtBound,
 }
 
-/// Derived: number of concurrent pipeline buffers (`in_flight` verifying on remote shards plus
-/// `pending_batch` inflating on the owner shard), so splitting the single-window pipeline budget
-/// across `PIPELINE_BUFFERS` keeps total in-flight bytes bounded to `<= 1x` single-window budget.
+/// Derived: number of concurrent pipeline buffers on a single-shard daemon (`in_flight` plus
+/// `pending_batch`, with no remote shadow copies), keeping total bytes within `<= 1x` single-window.
 const PIPELINE_BUFFERS: u64 = 2;
+
+/// Derived: copies retained per remote in-flight credit (`1` primary batch on remote shards plus
+/// `1` flat shadow copy on the owner shard for inline cross-batch `OFS_DELTA` resolution).
+const SHADOW_COPIES_PER_CREDIT: u64 = 2;
 
 /// Derived: concurrent in-flight verification batches queued across remote shards (`1` executing +
 /// `1` queued successor so remote shards never park idle while the owner shard settles the oldest
-/// batch); bounded together with `pending_batch` (`2 + 1 = 3` slots) under one `window_budget`.
+/// batch); bounded together with their shadow copies and `pending_batch` under one `window_budget`.
 const PIPELINE_IN_FLIGHT_CREDITS: usize = 2;
 
 /// Derived: total in-flight pipeline bytes across all concurrent buffers never exceed half of
@@ -267,6 +270,23 @@ fn pipeline_in_flight_credits(shards: usize) -> usize {
   } else {
     1
   }
+}
+
+/// Pure derivation of total concurrent buffer equivalents within `single_window`: on a single
+/// shard (R8 degenerate, no shadow copies) [`PIPELINE_BUFFERS`] (`2`), and on multi-shard daemons
+/// `credits * SHADOW_COPIES_PER_CREDIT + 1` (`2` primary + `2` shadow + `1` pending = `5`) so
+/// primary, shadow, and pending buffers fit together inside one `window_budget`.
+fn pipeline_total_buffers(shards: u64) -> u64 {
+  if shards <= 1 {
+    return PIPELINE_BUFFERS;
+  }
+  let credits = u64::try_from(pipeline_in_flight_credits(
+    usize::try_from(shards).unwrap_or(usize::MAX),
+  ))
+  .unwrap_or(1);
+  credits
+    .saturating_mul(SHADOW_COPIES_PER_CREDIT)
+    .saturating_add(1)
 }
 
 /// Pure derivation of the single-window byte budget across concurrent Git push pipeline buffers:
@@ -303,34 +323,16 @@ fn compute_group_bytes(quantum_group: u64, single_window: u64, shards: u64) -> u
   quantum_group.min(per_shard_half).max(1)
 }
 
-/// Pure derivation of the per-half target bytes for `pending_batch` given the single-window
-/// budget `single_window` and bytes already `in_flight_bytes` on remote workers: never exceeds
-/// `single_window / PIPELINE_BUFFERS` and trims further if `in_flight_bytes` overshot its half,
-/// keeping `in_flight_bytes + pending_batch` within `single_window` (floored at `window_bytes`).
-#[cfg(test)]
-fn pipeline_half_target(single_window: u64, in_flight_bytes: u64, window_bytes: u64) -> u64 {
-  let window_bytes = window_bytes.max(1);
-  let half = single_window
-    .checked_div(PIPELINE_BUFFERS)
-    .unwrap_or(0)
-    .max(window_bytes);
-  if in_flight_bytes == 0 {
-    return half.min(single_window.max(window_bytes));
-  }
-  let remaining = single_window.saturating_sub(in_flight_bytes);
-  half.min(remaining).max(window_bytes)
-}
-
 /// Pure derivation of the per-batch target bytes for the multi-credit streaming pipeline: sizes
 /// each batch to `group_bytes * shards * (credits + 1)` so every worker receives a full pipeline
-/// depth of quantum-ceiling [`VerifyGroup`]s per dispatch while keeping total pipeline buffers
-/// across all `credits + 1` concurrent slots well below `single_window` for bounded RSS, capped
-/// at `single_window / (credits + 1)` and remaining window headroom (R3, zero magic numbers).
+/// depth of quantum-ceiling [`VerifyGroup`]s per dispatch while capping each slot to
+/// `single_window / pipeline_total_buffers(shards)` and trimming to remaining headroom after
+/// `in_flight_total_bytes` (primary + shadow) so total retained bytes stay within `single_window`.
 fn compute_credit_batch_target(
   single_window: u64,
   group_bytes: u64,
   shards: u64,
-  in_flight_bytes: u64,
+  in_flight_total_bytes: u64,
   window_bytes: u64,
 ) -> u64 {
   let shards = shards.max(1);
@@ -340,20 +342,19 @@ fn compute_credit_batch_target(
   ))
   .unwrap_or(1);
   let slots = credits.saturating_add(1);
-  let slot_cap = single_window
-    .checked_div(slots)
-    .unwrap_or(0)
-    .max(window_bytes);
+  let buffers = pipeline_total_buffers(shards);
+  let slot_cap = single_window.checked_div(buffers).unwrap_or(0).max(1);
+  let floor = window_bytes.min(slot_cap).max(1);
   let balanced = group_bytes
     .max(1)
     .saturating_mul(shards)
     .saturating_mul(slots);
-  let base = balanced.min(slot_cap).max(window_bytes);
-  if in_flight_bytes == 0 {
-    return base.min(single_window.max(window_bytes));
+  let base = balanced.min(slot_cap).max(floor);
+  if in_flight_total_bytes == 0 {
+    return base.min(single_window.max(1));
   }
-  let remaining = single_window.saturating_sub(in_flight_bytes);
-  base.min(remaining).max(window_bytes)
+  let remaining = single_window.saturating_sub(in_flight_total_bytes);
+  base.min(remaining).max(floor.min(remaining.max(1)))
 }
 
 /// Releases every admission hold carried by `group` without admitting its objects.
@@ -712,16 +713,20 @@ impl InFlight {
 }
 
 /// Runs one work-stealing loop over `pending_groups` while `finish_fut` remains pending on remote
-/// shards, returning `Some(done)` immediately if `finish_fut` completes mid-steal.
+/// shards, returning `Some(done)` immediately if `finish_fut` completes mid-steal, and breaking
+/// once the shard's cooperative `ceiling_ns` deadline elapses or another task waits so the shard
+/// yields back to its watchdog loop (`finish_fut.await`) without overrunning its window.
 async fn steal_tail_while_pending<F>(
   mut finish_fut: core::pin::Pin<&mut F>,
   pending_groups: &mut IndexedVerifyGroups,
   pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
   remote_shards: usize,
+  ceiling_ns: u64,
 ) -> Option<Option<FinishedBatch>>
 where
   F: core::future::Future<Output = Option<FinishedBatch>>,
 {
+  let began = slates_rt::futures::now_ns();
   while pending_groups.len() > remote_shards {
     if slates_rt::futures::others_waiting() {
       break;
@@ -733,6 +738,9 @@ where
     if let Some(done) = poll_once(finish_fut.as_mut()).await {
       return Some(done);
     }
+    if slates_rt::futures::now_ns().saturating_sub(began) >= ceiling_ns {
+      break;
+    }
   }
   None
 }
@@ -743,7 +751,8 @@ where
 /// and
 /// (b) `active` is still pending on remote shards so the owner shard would otherwise park waiting
 /// for a credit to free up.
-/// Leaves at least `remote_shards` groups in `pending_groups` so remote workers never starve.
+/// Leaves at least `remote_shards` groups in `pending_groups` so remote workers never starve, and
+/// stops stealing at the shard's derived `step_ceiling_ns()` cooperative deadline.
 async fn await_batch_stealing_tail(
   active: InFlight,
   pending_groups: &mut IndexedVerifyGroups,
@@ -751,6 +760,7 @@ async fn await_batch_stealing_tail(
   remote_shards: usize,
   allow_steal: bool,
 ) -> Option<FinishedBatch> {
+  let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(active.quantum_ns);
   let mut finish_fut = core::pin::pin!(active.finish());
   if let Some(done) = poll_once(finish_fut.as_mut()).await {
     return done;
@@ -762,6 +772,7 @@ async fn await_batch_stealing_tail(
       pending_groups,
       pre_verified,
       remote_shards,
+      ceiling_ns,
     )
     .await
   {
@@ -1367,12 +1378,20 @@ impl<P> ReceivePack<P> {
     self.pending_batch.release_all(&mut self.admission);
   }
 
-  /// Total uncompressed bytes currently held across all in-flight pipeline batches.
+  /// Total uncompressed bytes currently held across all in-flight pipeline batches (primary copies).
   fn in_flight_bytes(&self) -> u64 {
     self
       .in_flight
       .iter()
       .fold(0u64, |acc, active| acc.saturating_add(active.bytes))
+  }
+
+  /// Total live bytes committed to in-flight pipeline batches across both primary worker batches
+  /// and owner-shard shadow slots (including `slot.index` footprint).
+  fn in_flight_total_bytes(&self) -> u64 {
+    self
+      .in_flight_bytes()
+      .saturating_add(self.pending_batch.in_flight_retained_bytes())
   }
 
   /// Flushes all in-flight batches eagerly before filling the next `pending_batch` when an
@@ -1385,45 +1404,51 @@ impl<P> ReceivePack<P> {
     if self
       .in_flight
       .front()
-      .is_some_and(|first| self.in_flight_bytes() >= first.window)
+      .is_some_and(|first| self.in_flight_total_bytes() >= first.window)
     {
       self.flush_all_in_flight(lender).await?;
     }
     Some(())
   }
 
-  /// Records the combined in-flight and pending pipeline bytes for test memory-bound checks.
+  /// Records the combined in-flight (primary + shadow) and pending pipeline bytes for test
+  /// memory-bound checks.
   #[cfg(test)]
   fn record_pipeline_peak(&mut self) {
     let live = self
-      .in_flight_bytes()
+      .in_flight_total_bytes()
       .saturating_add(self.pending_batch.bytes());
     self.peak_pipeline_bytes = self.peak_pipeline_bytes.max(live);
   }
 
-  /// Peak simultaneous `in_flight_bytes + pending_batch.bytes()` observed across this push.
+  /// Peak simultaneous `in_flight_bytes + in_flight_retained_bytes + pending_batch.bytes()`
+  /// observed across this push.
   #[cfg(test)]
   pub(crate) fn peak_pipeline_bytes(&self) -> u64 {
     self.peak_pipeline_bytes
   }
 
-  /// Live payload bytes retained across in-flight shadow slots (test helper).
+  /// Live payload + index bytes retained across in-flight shadow slots (test helper).
   #[cfg(test)]
   pub(crate) fn in_flight_retained_bytes(&self) -> u64 {
     self.pending_batch.in_flight_retained_bytes()
   }
 
-  /// Releases the oldest FIFO shadow slot when `has_shadow`, capping recycled buffer capacity to
-  /// one derived pipeline slot (`window / (PIPELINE_IN_FLIGHT_CREDITS + 1)`).
+  /// Releases the oldest FIFO shadow slot and its [`Admission`] hold when `has_shadow`, capping
+  /// recycled buffer + index capacity to one derived multi-shard pipeline slot
+  /// (`window / (PIPELINE_IN_FLIGHT_CREDITS * SHADOW_COPIES_PER_CREDIT + 1)`).
   fn release_settled_shadow(&mut self, has_shadow: bool, window: u64) {
     if !has_shadow {
       return;
     }
-    let slots = u64::try_from(PIPELINE_IN_FLIGHT_CREDITS.saturating_add(1)).unwrap_or(1);
-    let slot_cap = window.checked_div(slots).unwrap_or(0);
+    let buffers = u64::try_from(PIPELINE_IN_FLIGHT_CREDITS)
+      .unwrap_or(1)
+      .saturating_mul(SHADOW_COPIES_PER_CREDIT)
+      .saturating_add(1);
+    let slot_cap = window.checked_div(buffers).unwrap_or(0);
     self
       .pending_batch
-      .pop_in_flight(PIPELINE_IN_FLIGHT_CREDITS, slot_cap);
+      .pop_in_flight(&mut self.admission, PIPELINE_IN_FLIGHT_CREDITS, slot_cap);
   }
 
   /// Retained capacity (bytes) of the push's transient `queue_bytes` buffer (test helper).
@@ -1497,7 +1522,7 @@ impl<P> ReceivePack<P> {
     let Some(finished) = finished else {
       release_unverified_groups(core::mem::take(pending_groups), &mut self.admission);
       release_pre_verified_groups(core::mem::take(pre_verified), &mut self.admission);
-      self.pending_batch.clear_in_flight();
+      self.pending_batch.clear_in_flight(&mut self.admission);
       return None;
     };
     lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
@@ -1552,9 +1577,13 @@ impl<P> ReceivePack<P> {
     let credits = pipeline_in_flight_credits(meta.shards.len());
     let (mut groups, batch_bytes) = self.take_pending_groups(meta);
     let mut pre_verified = Vec::new();
+    let count: usize = groups.iter().map(|(_, group)| group.objects.len()).sum();
+    let launch_cost = batch_bytes.saturating_add(
+      slates_git::unpack::DeferredBatch::shadow_footprint(count, batch_bytes),
+    );
     while !self.in_flight.is_empty()
       && (self.in_flight.len() >= credits
-        || self.in_flight_bytes().saturating_add(batch_bytes) > meta.window_budget)
+        || self.in_flight_total_bytes().saturating_add(launch_cost) > meta.window_budget)
     {
       self
         .flush_front_stealing(
@@ -1675,7 +1704,10 @@ impl<P> ReceivePack<P> {
     };
     let has_shadow = active.has_shadow;
     let window = active.window;
-    let finished = active.finish().await?;
+    let Some(finished) = active.finish().await else {
+      self.pending_batch.clear_in_flight(&mut self.admission);
+      return None;
+    };
     lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
     self.release_settled_shadow(has_shadow, window);
     Some(())
@@ -1724,6 +1756,7 @@ impl<P> ReceivePack<P> {
       })
     });
     self.pending_batch.retain_in_flight(
+      &mut self.admission,
       group_entries.chain(pre_entries),
       count,
       batch_bytes,
@@ -1751,7 +1784,10 @@ impl<P> ReceivePack<P> {
     let remote_shards = remote_shard_count(meta);
     let scatter_remote = mode != LaunchMode::Local && remote_shards > 0 && !groups.is_empty();
     let has_shadow = if scatter_remote && mode == LaunchMode::RemoteAsync {
-      self.retain_batch_shadow(&groups, &pre_verified, batch_bytes, meta.window_budget)
+      let shadow_budget = meta
+        .window_budget
+        .saturating_sub(self.in_flight_bytes().saturating_add(batch_bytes));
+      self.retain_batch_shadow(&groups, &pre_verified, batch_bytes, shadow_budget)
     } else {
       false
     };
@@ -1790,7 +1826,7 @@ impl<P> ReceivePack<P> {
     });
   }
 
-  /// Snapshots routing and pacing metadata from `state` for [`Self::launch_pending`].
+  /// Snapshots routing and pacing metadata from `state` for [`Self::launch_groups`].
   fn dispatch_meta(&self, state: &ShardState) -> DispatchMeta {
     let (window_bytes, quantum_ns, window_budget, group_bytes) = self.pipeline_sizing(state);
     let room = state
@@ -1848,7 +1884,7 @@ impl<P> ReceivePack<P> {
   }
 
   /// Derived per-batch target bytes for `self.pending_batch` under multi-credit pipelining so all
-  /// concurrent buffers (`in_flight` + `pending_batch`) stay within `single_window`.
+  /// concurrent buffers (`in_flight` primary + shadow + `pending_batch`) stay within `single_window`.
   fn deferred_batch_target_on_shard(&self, state: &ShardState) -> u64 {
     let (window_bytes, _, window_budget, group_bytes) = self.pipeline_sizing(state);
     let shards = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
@@ -1856,7 +1892,7 @@ impl<P> ReceivePack<P> {
       window_budget,
       group_bytes,
       shards,
-      self.in_flight_bytes(),
+      self.in_flight_total_bytes(),
       window_bytes,
     )
   }
@@ -1868,7 +1904,7 @@ impl<P> ReceivePack<P> {
       meta.window_budget,
       meta.group_bytes,
       shards,
-      self.in_flight_bytes(),
+      self.in_flight_total_bytes(),
       meta.window_bytes,
     )
   }
@@ -1972,7 +2008,7 @@ impl<P> ReceivePack<P> {
       DeferredResolve::Done => {
         self.flush_all_in_flight(lender).await?;
         let _ = self.flush_pending_sync(lender, meta).await?;
-        self.pending_batch.clear_in_flight();
+        self.pending_batch.clear_in_flight(&mut self.admission);
         Some(Ok(true))
       }
       DeferredResolve::Away => self.finish_resolve_away(lender, meta).await,
@@ -2018,42 +2054,13 @@ impl<P> ReceivePack<P> {
       }
       return Some(Ok(false));
     }
-    let allow_async = outcome == DeferredResolve::Batch || !self.in_flight.is_empty();
-    if self
-      .launch_or_flush_pending(lender, meta, allow_async)
-      .await?
-    {
+    if self.flush_pending_sync(lender, meta).await? {
       return Some(Ok(true));
     }
     if !waited {
       slates_rt::futures::yield_now().await;
     }
     Some(Ok(false))
-  }
-
-  /// Launches `pending_batch` asynchronously onto remote shards when `allow_async` and multi-shard
-  /// remote scattering apply, otherwise flushes synchronously.
-  async fn launch_or_flush_pending<L: crate::vcs_http::git::ShardLender>(
-    &mut self,
-    lender: &mut L,
-    meta: &DispatchMeta,
-    allow_async: bool,
-  ) -> Option<bool> {
-    if self.pending_batch.is_empty() {
-      return Some(false);
-    }
-    let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
-    if allow_async && scatter_remote && remote_shard_count(meta) > 0 {
-      let (groups, batch_bytes) = self.take_pending_groups(meta);
-      self.launch_groups(
-        meta,
-        LaunchMode::RemoteAsync,
-        (groups, Vec::new(), batch_bytes),
-      );
-      let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_RESOLVE_BATCHES, 1));
-      return Some(false);
-    }
-    self.flush_pending_sync(lender, meta).await
   }
 
   /// Synchronously scatters and settles `pending_batch` (if non-empty) and finishes resolving
@@ -2172,7 +2179,7 @@ impl<P> ReceivePack<P> {
     err: slates_git::unpack::Refusal,
   ) {
     self.queue_bytes = Vec::new();
-    self.pending_batch.clear_in_flight();
+    self.pending_batch.clear_in_flight(&mut self.admission);
     let Self {
       repository,
       session,
@@ -2403,7 +2410,7 @@ impl<P> ReceivePack<P> {
     if finished {
       self.queue_bytes = Vec::new();
       if !self.session.is_resolving() {
-        self.pending_batch.clear_in_flight();
+        self.pending_batch.clear_in_flight(&mut self.admission);
       }
     }
     Ok(finished)
@@ -2655,7 +2662,7 @@ impl<P> ReceivePack<P> {
     let record = record_of(state, self.repository)?;
     let checked = self.session.checked().ok_or(PushFailed::Unchecked)?;
     self.queue_bytes = Vec::new();
-    self.pending_batch.clear_in_flight();
+    self.pending_batch.clear_in_flight(&mut self.admission);
     if let Some(hook) = git_hook(&record).filter(|_| !can_present) {
       self.give_back(state);
       let answering = self.declined(&mut Declining::hook(hook, state.hook_views.shows()), out)?;

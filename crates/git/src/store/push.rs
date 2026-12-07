@@ -36,12 +36,16 @@ use super::naming::NameRefused;
 use super::packed::{self, Base, Bases, InPack, PackSource, PackedRefused, Scratch};
 use super::repository::PositionMap;
 
-/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing pack byte offsets without SipHash.
+/// Derived: Knuth's 64-bit golden-ratio multiplier (odd, invertible mod 2^64) for fast keyed
+/// hashing of pack byte offsets without SipHash overhead.
 const OFFSET_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Deterministic zero-SipHash hasher for pack byte offsets (`u64`).
-#[derive(Default)]
-struct OffsetHasher(u64);
+/// Per-map seeded zero-SipHash hasher for pack byte offsets (`u64`), resisting HashDoS collision
+/// attacks while avoiding full SipHash overhead.
+struct OffsetHasher {
+  state: u64,
+  seed: u64,
+}
 
 impl std::hash::Hasher for OffsetHasher {
   #[inline]
@@ -49,30 +53,54 @@ impl std::hash::Hasher for OffsetHasher {
     let word = bytes
       .first_chunk::<{ core::mem::size_of::<u64>() }>()
       .map_or(0_u64, |head| u64::from_le_bytes(*head));
-    self.0 = self.0.wrapping_mul(OFFSET_HASH_MIX) ^ word;
+    self.state = (self.state ^ word).wrapping_mul(OFFSET_HASH_MIX);
   }
 
   #[inline]
   fn write_u64(&mut self, value: u64) {
-    self.0 = value.wrapping_mul(OFFSET_HASH_MIX);
+    self.state = (self.state ^ value).wrapping_mul(OFFSET_HASH_MIX);
   }
 
   #[inline]
   fn finish(&self) -> u64 {
-    self.0 ^ (self.0 >> u32::BITS)
+    let wide = u128::from(self.state ^ self.seed).wrapping_mul(u128::from(OFFSET_HASH_MIX));
+    let lo = u64::try_from(wide & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = u64::try_from(wide >> u64::BITS).unwrap_or(0);
+    lo ^ hi
   }
 }
 
-/// Deterministic [`std::hash::BuildHasher`] for [`OffsetHasher`].
-#[derive(Clone, Copy, Debug, Default)]
-struct OffsetBuildHasher;
+/// Per-map randomly seeded [`std::hash::BuildHasher`] for [`OffsetHasher`].
+#[derive(Clone, Copy, Debug)]
+struct OffsetBuildHasher {
+  seed: u64,
+}
+
+impl OffsetBuildHasher {
+  /// Creates a build hasher with a fresh per-map random seed derived from
+  /// [`std::collections::hash_map::RandomState`].
+  fn new() -> Self {
+    let seed =
+      std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0_u64);
+    Self { seed }
+  }
+}
+
+impl Default for OffsetBuildHasher {
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 impl std::hash::BuildHasher for OffsetBuildHasher {
   type Hasher = OffsetHasher;
 
   #[inline]
   fn build_hasher(&self) -> OffsetHasher {
-    OffsetHasher::default()
+    OffsetHasher {
+      state: self.seed,
+      seed: self.seed,
+    }
   }
 }
 
@@ -84,14 +112,18 @@ struct PackEntries {
   ordered: Vec<(u64, ObjectId)>,
   by_offset: HashMap<u64, u32, OffsetBuildHasher>,
   sorted_offsets: bool,
+  /// Lazily sorted copy of recorded offsets built only if [`Self::next_offset_after`] is queried
+  /// on an out-of-order fallback pack (`EntryTag::Fallback`); stays unallocated on live pushes.
+  sorted_fallback: RefCell<Vec<u64>>,
 }
 
 impl Default for PackEntries {
   fn default() -> Self {
     Self {
       ordered: Vec::new(),
-      by_offset: HashMap::with_hasher(OffsetBuildHasher),
+      by_offset: HashMap::with_hasher(OffsetBuildHasher::new()),
       sorted_offsets: true,
+      sorted_fallback: RefCell::new(Vec::new()),
     }
   }
 }
@@ -113,6 +145,7 @@ impl PackEntries {
     {
       self.sorted_offsets = false;
     }
+    self.sorted_fallback.get_mut().clear();
     let idx = self.ordered.len();
     self.ordered.push((offset, id));
     if let Ok(short) = u32::try_from(idx) {
@@ -137,11 +170,22 @@ impl PackEntries {
     self.ordered.get(idx).map(|(_, id)| id)
   }
 
-  /// Returns the smallest recorded entry offset strictly greater than `offset` (fallback span path).
+  /// Returns the smallest recorded entry offset strictly greater than `offset` (used only on the
+  /// `EntryTag::Fallback` span path when precomputed unpack metadata is absent; O(log N) via
+  /// `ordered` when sorted, or via lazily sorted `sorted_fallback` when out-of-order).
   fn next_offset_after(&self, offset: u64) -> Option<u64> {
     if self.sorted_offsets {
       let at = self.ordered.partition_point(|&(off, _)| off <= offset);
       return self.ordered.get(at).map(|&(off, _)| off);
+    }
+    if let Ok(mut sorted) = self.sorted_fallback.try_borrow_mut() {
+      if sorted.len() != self.ordered.len() {
+        sorted.clear();
+        sorted.extend(self.ordered.iter().map(|&(off, _)| off));
+        sorted.sort_unstable();
+      }
+      let at = sorted.partition_point(|&off| off <= offset);
+      return sorted.get(at).copied();
     }
     self
       .ordered
@@ -3448,11 +3492,28 @@ mod tests {
     assert_eq!(entries.len(), 3);
     let idx_a = entries.index_of(100).unwrap();
     let idx_b = entries.index_of(200).unwrap();
-    assert_eq!(entries.id_at(idx_a), Some(id_a));
-    assert_eq!(entries.id_at(idx_b), Some(id_b));
-    assert_eq!(entries.next_offset_after(100), Some(200));
-    assert_eq!(entries.next_offset_after(200), Some(300));
-    assert_eq!(entries.next_offset_after(300), None);
+    assert_eq!(
+      (entries.id_at(idx_a), entries.id_at(idx_b)),
+      (Some(id_a), Some(id_b))
+    );
+    assert_eq!(
+      (
+        entries.next_offset_after(100),
+        entries.next_offset_after(200),
+        entries.next_offset_after(300),
+      ),
+      (Some(200), Some(300), None)
+    );
+    // Subsequent out-of-order insert invalidates `sorted_fallback` cleanly.
+    let id_d = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"d").unwrap();
+    entries.insert(150, id_d);
+    assert_eq!(
+      (
+        entries.next_offset_after(100),
+        entries.next_offset_after(150),
+      ),
+      (Some(150), Some(200))
+    );
 
     let rows = [
       ObjectRow {
@@ -3510,5 +3571,232 @@ mod tests {
       );
       assert_eq!(reused, encode(row));
     }
+  }
+
+  /// Deterministic clock returning `0` for `zero_reads` samples and `deadline` thereafter, driving
+  /// a phase transition at the exact turn deadline without wall-clock dependence.
+  struct DeadlineAtTransitionClock {
+    zero_reads: usize,
+    deadline: u64,
+  }
+
+  impl Clock for DeadlineAtTransitionClock {
+    fn now_ns(&mut self) -> u64 {
+      if self.zero_reads == 0 {
+        return self.deadline;
+      }
+      self.zero_reads -= 1;
+      0
+    }
+  }
+
+  /// Admits `count` distinct blobs prefixed with `prefix` into `push`.
+  fn admit_prefix_blobs(
+    store: &mut ContentStore,
+    naming: &crate::store::GitNaming,
+    push: &mut Push,
+    prefix: &str,
+    count: usize,
+  ) {
+    for idx in 0..count {
+      let body = format!("{prefix}-{idx:06}").into_bytes();
+      push
+        .admit::<_, Infallible>(
+          store,
+          naming,
+          Incoming {
+            kind: Kind::Blob,
+            content: &body,
+            claimed: None,
+            depth: 0,
+          },
+        )
+        .unwrap();
+    }
+  }
+
+  /// Measures the exact `ContentStore::used()` delta written by one `Step::Rows` row under
+  /// `quantum.ns == 0`.
+  fn measure_single_row_delta(naming: &crate::store::GitNaming) -> u64 {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = Push::new(ObjectFormat::Sha1);
+    admit_prefix_blobs(&mut store, naming, &mut push, "stride-ref", 4);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    let mut clock = CountingClock::new();
+    let mut delta = 0u64;
+    loop {
+      let before = store.used();
+      let done = repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: 0,
+          },
+        )
+        .unwrap();
+      let added = store.used().saturating_sub(before);
+      if added > 0 && added < 4096 {
+        delta = added;
+        break;
+      }
+      if done {
+        break;
+      }
+    }
+    let _ = staging.abandon(&mut store);
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    delta
+  }
+
+  /// R1 P2 regression gate (`TurnPace::check` / `Staging::stride`):
+  /// Do: stage 2,047 blobs (`1+2+...+1024`) through `Step::Fresh`, then run `Step::Positions` on a
+  /// deterministic clock that ramps stride to `2048` and expires (`now >= deadline`) on the exact
+  /// `BatchOutcome::Transitioned` check into `Step::Rows`; then call `stage_turn` once with
+  /// `quantum.ns = 1`.
+  /// Expect: `Step::Rows` starts at stride `1` and writes strictly 1 row (`store.used()` delta
+  /// equals the 1-row baseline, never inheriting `Step::Positions`'s `2048` stride).
+  #[test]
+  fn stage_turn_resets_stride_on_phase_transition_at_deadline() {
+    let naming = crate::store::GitNaming {
+      format: ObjectFormat::Sha1,
+    };
+    let one_row_bytes = measure_single_row_delta(&naming);
+    assert!(one_row_bytes > 0, "1-row baseline delta must be non-zero");
+
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = Push::new(ObjectFormat::Sha1);
+    let exact_count = 2047usize;
+    admit_prefix_blobs(&mut store, &naming, &mut push, "stride-exact", exact_count);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    let mut unit_clock = CountingClock::new();
+    // Advance past Generations(1), Packing(1), Forking(1), and Fresh(2047 items + 1 transition).
+    for _ in 0..(3 + exact_count + 1) {
+      let done = repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut unit_clock,
+            ns: 0,
+          },
+        )
+        .unwrap();
+      assert!(!done);
+    }
+
+    // `Step::Positions` runs 11 doubling batches (2047 items) at t=0, then transitions to
+    // `Step::Rows` on batch 12 where `pace.check` reads `now == 100 >= deadline`.
+    let mut pos_clock = DeadlineAtTransitionClock {
+      zero_reads: 12,
+      deadline: 100,
+    };
+    let before_pos = store.used();
+    let done = repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut pos_clock,
+          ns: 100,
+        },
+      )
+      .unwrap();
+    assert!(!done);
+    assert_eq!(store.used(), before_pos, "Step::Positions writes no rows");
+
+    // Next turn enters `Step::Rows` with `quantum.ns = 1`: `CountingClock` advances +1 per read so
+    // the very first batch hits `now >= deadline` and must write strictly 1 row.
+    let mut row_clock = CountingClock::new();
+    let before_rows = store.used();
+    let done = repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut row_clock,
+          ns: 1,
+        },
+      )
+      .unwrap();
+    assert!(!done);
+    assert_eq!(
+      store.used().saturating_sub(before_rows),
+      one_row_bytes,
+      "Step::Rows must execute strictly 1 row after deadline-expired phase transition"
+    );
+    staging.abandon(&mut store).unwrap();
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+  }
+
+  /// R1 P3 HashDoS regression gate (`ObjectIdBuildHasher` & `OffsetBuildHasher`):
+  /// Do: build two fresh `ObjectIdBuildHasher` and `OffsetBuildHasher` instances and hash SHA-1
+  /// object ids (including keys differing only in high bits) and pack offsets.
+  /// Expect: each builder is deterministic across repeated calls, distinct builders produce
+  /// different hash outputs (per-map random seed), and SHA-1 hashing mixes beyond raw prefix folding.
+  #[test]
+  fn w6_seeded_hashers_randomize_per_map_and_mix_sha1_keys() {
+    use super::super::repository::ObjectIdBuildHasher;
+    use super::OffsetBuildHasher;
+    use std::hash::BuildHasher as _;
+
+    let oid_a = ObjectIdBuildHasher::new();
+    let oid_b = ObjectIdBuildHasher::new();
+    let mut raw_a = [0u8; 20];
+    let mut raw_b = [0u8; 20];
+    raw_a[..8].copy_from_slice(&0x0000_1234_5678_9abcu64.to_le_bytes());
+    raw_b[..8].copy_from_slice(&0x8000_1234_5678_9abcu64.to_le_bytes());
+    let id_a = ObjectId::from_bytes(ObjectFormat::Sha1, &raw_a).unwrap();
+    let id_b = ObjectId::from_bytes(ObjectFormat::Sha1, &raw_b).unwrap();
+    let id_c = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"seed-c").unwrap();
+    let id_d = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"seed-d").unwrap();
+
+    assert_eq!(oid_a.hash_one(id_a), oid_a.hash_one(id_a));
+    let raw_word = u64::from_le_bytes(raw_a[..8].try_into().unwrap());
+    let unmixed = raw_word ^ (raw_word >> u32::BITS);
+    assert_ne!(
+      oid_a.hash_one(id_a),
+      unmixed,
+      "SHA-1 ObjectIdHasher must not skip mixing"
+    );
+    let oids = [id_a, id_b, id_c, id_d];
+    assert!(
+      oids
+        .iter()
+        .any(|id| oid_a.hash_one(id) != oid_b.hash_one(id)),
+      "distinct ObjectIdBuildHasher instances must use independent random seeds"
+    );
+    assert!(
+      (0..4u8).any(|lane| {
+        let mut lo = raw_a;
+        let mut hi = raw_b;
+        lo[0] ^= lane;
+        hi[0] ^= lane;
+        let left = ObjectId::from_bytes(ObjectFormat::Sha1, &lo).unwrap();
+        let right = ObjectId::from_bytes(ObjectFormat::Sha1, &hi).unwrap();
+        (oid_a.hash_one(left) & 0xffff) != (oid_a.hash_one(right) & 0xffff)
+      }),
+      "high-bit key difference must avalanche into SwissTable H1 low bits"
+    );
+
+    let off_a = OffsetBuildHasher::new();
+    let off_b = OffsetBuildHasher::new();
+    let offsets = [12u64, 1024, 65_536, 1 << 40];
+    assert_eq!(off_a.hash_one(1024u64), off_a.hash_one(1024u64));
+    assert!(
+      offsets
+        .iter()
+        .any(|&off| off_a.hash_one(off) != off_b.hash_one(off)),
+      "distinct OffsetBuildHasher instances must use independent random seeds"
+    );
   }
 }

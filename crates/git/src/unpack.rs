@@ -746,13 +746,23 @@ pub struct Unverified {
   pub hold: Hold,
 }
 
-/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing pack entry indices (`usize`) without
-/// SipHash on the deferred `OFS_DELTA` lookup path.
+/// Derived: Knuth's 64-bit golden-ratio multiplier (odd, invertible mod 2^64) for fast keyed
+/// hashing of pack entry indices (`usize`) without SipHash on the deferred `OFS_DELTA` lookup path.
 const ENTRY_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Deterministic zero-SipHash hasher for pack entry indices (`usize`).
-#[derive(Default)]
-struct EntryIndexHasher(u64);
+/// Shape: byte footprint of one `InFlightSlot::index` entry (`(usize, (usize, usize))`).
+const SHADOW_INDEX_ENTRY_BYTES: usize = core::mem::size_of::<(usize, (usize, usize))>();
+
+/// Derived byte footprint of `count` shadow index entries (`count * SHADOW_INDEX_ENTRY_BYTES`).
+fn shadow_index_bytes(count: usize) -> u64 {
+  to_u64(count).saturating_mul(to_u64(SHADOW_INDEX_ENTRY_BYTES))
+}
+
+/// Per-map seeded zero-SipHash hasher for pack entry indices (`usize`).
+struct EntryIndexHasher {
+  state: u64,
+  seed: u64,
+}
 
 impl std::hash::Hasher for EntryIndexHasher {
   #[inline]
@@ -760,30 +770,54 @@ impl std::hash::Hasher for EntryIndexHasher {
     let word = bytes
       .first_chunk::<{ core::mem::size_of::<u64>() }>()
       .map_or(0_u64, |head| u64::from_le_bytes(*head));
-    self.0 = self.0.wrapping_mul(ENTRY_HASH_MIX) ^ word;
+    self.state = (self.state ^ word).wrapping_mul(ENTRY_HASH_MIX);
   }
 
   #[inline]
   fn write_usize(&mut self, value: usize) {
-    self.0 = to_u64(value).wrapping_mul(ENTRY_HASH_MIX);
+    self.state = (self.state ^ to_u64(value)).wrapping_mul(ENTRY_HASH_MIX);
   }
 
   #[inline]
   fn finish(&self) -> u64 {
-    self.0 ^ (self.0 >> u32::BITS)
+    let wide = u128::from(self.state ^ self.seed).wrapping_mul(u128::from(ENTRY_HASH_MIX));
+    let lo = u64::try_from(wide & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = u64::try_from(wide >> u64::BITS).unwrap_or(0);
+    lo ^ hi
   }
 }
 
-/// Deterministic [`std::hash::BuildHasher`] for [`EntryIndexHasher`].
-#[derive(Clone, Copy, Debug, Default)]
-struct EntryIndexBuildHasher;
+/// Per-map randomly seeded [`std::hash::BuildHasher`] for [`EntryIndexHasher`].
+#[derive(Clone, Copy, Debug)]
+struct EntryIndexBuildHasher {
+  seed: u64,
+}
+
+impl EntryIndexBuildHasher {
+  /// Creates a build hasher with a fresh per-map random seed derived from
+  /// [`std::collections::hash_map::RandomState`].
+  fn new() -> Self {
+    let seed =
+      std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0_u64);
+    Self { seed }
+  }
+}
+
+impl Default for EntryIndexBuildHasher {
+  fn default() -> Self {
+    Self::new()
+  }
+}
 
 impl std::hash::BuildHasher for EntryIndexBuildHasher {
   type Hasher = EntryIndexHasher;
 
   #[inline]
   fn build_hasher(&self) -> EntryIndexHasher {
-    EntryIndexHasher::default()
+    EntryIndexHasher {
+      state: self.seed,
+      seed: self.seed,
+    }
   }
 }
 
@@ -796,6 +830,8 @@ struct InFlightSlot {
   bytes: Vec<u8>,
   /// Maps pack entry index (`at`) -> `(start, len)` within `bytes`.
   index: HashMap<usize, (usize, usize), EntryIndexBuildHasher>,
+  /// Admission hold covering `bytes.len() + shadow_index_bytes(index.len())` while active.
+  hold: Option<Hold>,
 }
 
 impl InFlightSlot {
@@ -803,6 +839,27 @@ impl InFlightSlot {
   fn clear(&mut self) {
     self.bytes.clear();
     self.index.clear();
+  }
+
+  /// Total allocated capacity footprint of this slot across both payload buffer and index table.
+  fn capacity_bytes(&self) -> u64 {
+    to_u64(self.bytes.capacity()).saturating_add(shadow_index_bytes(self.index.capacity()))
+  }
+
+  /// Fills `self` from `entries` within `(count, byte_cap)`, returning `false` on overrun.
+  fn fill<'a, I>(&mut self, entries: I, count: usize, byte_cap: usize) -> bool
+  where
+    I: IntoIterator<Item = (usize, &'a [u8])>,
+  {
+    for (at, content) in entries {
+      if self.index.len() >= count || self.bytes.len().saturating_add(content.len()) > byte_cap {
+        return false;
+      }
+      let start = self.bytes.len();
+      self.bytes.extend_from_slice(content);
+      self.index.insert(at, (start, content.len()));
+    }
+    true
   }
 
   /// Borrows the retained payload for pack position `at`, if present in this slot.
@@ -826,23 +883,35 @@ pub struct DeferredBatch {
   /// Total uncompressed content bytes held in `objects`.
   bytes: u64,
   /// FIFO shadow copies of currently in-flight remote verification batches, bounded by the
-  /// caller's derived single-window pipeline budget.
+  /// caller's derived single-window pipeline budget and charged to [`Admission`].
   in_flight: VecDeque<InFlightSlot>,
   /// Recycled empty shadow slots reused across batches without repeated page faults.
   spare_slots: Vec<InFlightSlot>,
-  /// Total live bytes currently retained across `in_flight` slots.
+  /// Total live bytes (payload + `slot.index` footprint) currently retained across `in_flight` slots.
   in_flight_bytes: u64,
 }
 
 impl DeferredBatch {
+  /// Derived byte footprint of a shadow slot holding `count` entries totaling `total_bytes` of
+  /// uncompressed payloads (`total_bytes + count * size_of::<(usize, (usize, usize))>()`).
+  pub fn shadow_footprint(count: usize, total_bytes: u64) -> u64 {
+    total_bytes.saturating_add(shadow_index_bytes(count))
+  }
+
   /// Total uncompressed bytes currently buffered in this batch.
   pub fn bytes(&self) -> u64 {
     self.bytes
   }
 
-  /// Live payload bytes retained across currently in-flight shadow slots.
+  /// Live bytes (payload + `slot.index` footprint) retained across currently in-flight shadow slots.
   pub fn in_flight_retained_bytes(&self) -> u64 {
     self.in_flight_bytes
+  }
+
+  /// Number of recycled spare shadow slots currently cached (test non-vacuity helper).
+  #[cfg(test)]
+  pub(crate) fn spare_slots_len(&self) -> usize {
+    self.spare_slots.len()
   }
 
   /// Number of unverified objects buffered in this batch.
@@ -877,10 +946,12 @@ impl DeferredBatch {
   }
 
   /// Retains a flat shadow copy of `(at, content)` entries for a batch about to enter remote
-  /// verification when its `total_bytes` fits within the derived `budget`, returning `true` if a
-  /// FIFO shadow slot was pushed (to be popped via [`Self::pop_in_flight`] upon settlement).
+  /// verification when its combined payload + `slot.index` footprint fits within both `budget` and
+  /// `admission`, holding the exact footprint against `admission` until popped or cleared. Returns
+  /// `true` if a FIFO shadow slot was pushed (to be popped via [`Self::pop_in_flight`]).
   pub fn retain_in_flight<'a, I>(
     &mut self,
+    admission: &mut Admission,
     entries: I,
     count: usize,
     total_bytes: u64,
@@ -889,50 +960,63 @@ impl DeferredBatch {
   where
     I: IntoIterator<Item = (usize, &'a [u8])>,
   {
-    if count == 0 || total_bytes == 0 || self.in_flight_bytes.saturating_add(total_bytes) > budget {
+    let needed = Self::shadow_footprint(count, total_bytes);
+    if count == 0 || needed == 0 || self.in_flight_bytes.saturating_add(needed) > budget {
       return false;
     }
     let Ok(byte_cap) = usize::try_from(total_bytes) else {
       return false;
     };
+    let Ok(hold) = admission.hold(needed) else {
+      return false;
+    };
     let mut slot = self.spare_slots.pop().unwrap_or_default();
     slot.clear();
-    if slot.bytes.try_reserve(byte_cap).is_err() || slot.index.try_reserve(count).is_err() {
+    if slot.bytes.try_reserve(byte_cap).is_err()
+      || slot.index.try_reserve(count).is_err()
+      || !slot.fill(entries, count, byte_cap)
+    {
+      admission.release(hold);
       return false;
     }
-    for (at, content) in entries {
-      let start = slot.bytes.len();
-      slot.bytes.extend_from_slice(content);
-      slot.index.insert(at, (start, content.len()));
-    }
-    self.in_flight_bytes = self
-      .in_flight_bytes
-      .saturating_add(to_u64(slot.bytes.len()));
+    slot.hold = Some(hold);
+    self.in_flight_bytes = self.in_flight_bytes.saturating_add(needed);
     self.in_flight.push_back(slot);
     true
   }
 
-  /// Releases the oldest FIFO in-flight shadow slot after its batch has settled into `Reader` and
-  /// `Quarantine`, keeping at most `max_spare` empty buffers whose capacity stays within
-  /// `max_slot_bytes` for zero-fault reuse (dropping oversized spike buffers back to the OS).
-  pub fn pop_in_flight(&mut self, max_spare: usize, max_slot_bytes: u64) {
+  /// Releases the oldest FIFO in-flight shadow slot and its [`Admission`] hold after its batch has
+  /// settled into `Reader` and `Quarantine`, keeping at most `max_spare` empty buffers whose
+  /// combined payload + `slot.index` capacity stays within `max_slot_bytes` for zero-fault reuse
+  /// (dropping oversized payload or tiny-blob index buffers back to the OS).
+  pub fn pop_in_flight(
+    &mut self,
+    admission: &mut Admission,
+    max_spare: usize,
+    max_slot_bytes: u64,
+  ) {
     let Some(mut slot) = self.in_flight.pop_front() else {
       return;
     };
-    self.in_flight_bytes = self
-      .in_flight_bytes
-      .saturating_sub(to_u64(slot.bytes.len()));
-    let cap_fits = to_u64(slot.bytes.capacity()) <= max_slot_bytes;
+    if let Some(hold) = slot.hold.take() {
+      self.in_flight_bytes = self.in_flight_bytes.saturating_sub(hold.bytes());
+      admission.release(hold);
+    }
+    let cap_fits = slot.capacity_bytes() <= max_slot_bytes;
     slot.clear();
     if cap_fits && self.spare_slots.len() < max_spare {
       self.spare_slots.push(slot);
     }
   }
 
-  /// Drops every active and recycled in-flight shadow buffer, releasing all shadow memory back to
-  /// the OS before sealing or on teardown.
-  pub fn clear_in_flight(&mut self) {
-    self.in_flight = VecDeque::new();
+  /// Drops every active and recycled in-flight shadow buffer, releasing all shadow holds back to
+  /// `admission` and all shadow memory back to the OS before sealing or on teardown.
+  pub fn clear_in_flight(&mut self, admission: &mut Admission) {
+    while let Some(mut slot) = self.in_flight.pop_front() {
+      if let Some(hold) = slot.hold.take() {
+        admission.release(hold);
+      }
+    }
     self.spare_slots = Vec::new();
     self.in_flight_bytes = 0;
   }
@@ -951,7 +1035,7 @@ impl DeferredBatch {
     for object in self.take() {
       admission.release(object.hold);
     }
-    self.clear_in_flight();
+    self.clear_in_flight(admission);
   }
 }
 

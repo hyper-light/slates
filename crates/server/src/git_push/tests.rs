@@ -10157,8 +10157,8 @@ fn s5d_partial_homing_failure_never_runs_land_and_leaks_zero_holds() {
   assert_eq!(total_landed, 0, "no changeset landed on partial failure");
 }
 
-/// Verifies `compute_pipeline_window`, `pipeline_half_target`, and `compute_group_bytes` under
-/// ample admission and single-batch overshoot trimming.
+/// Verifies `compute_pipeline_window`, `compute_credit_batch_target`, and `compute_group_bytes`
+/// under ample admission and overshoot trimming.
 fn assert_pipeline_window_ample_and_overshoot() {
   // 5-shard Apple M5 Max profile: ~5 GB/s BLAKE3 (rate_batch ~250 MB), 256 KiB window, 2 GiB admission.
   let window_bytes = 256 * 1024;
@@ -10169,24 +10169,33 @@ fn assert_pipeline_window_ample_and_overshoot() {
 
   let single_window = super::compute_pipeline_window(rate_batch, shards, window_bytes, admission);
   assert_eq!(single_window, rate_batch);
-  let first_half = super::pipeline_half_target(single_window, 0, window_bytes);
-  let second_half = super::pipeline_half_target(single_window, first_half, window_bytes);
-  assert_eq!(first_half, 125_000_000);
-  assert_eq!(second_half, 125_000_000);
-  assert!(first_half.saturating_add(second_half) <= single_window);
+  let first_batch =
+    super::compute_credit_batch_target(single_window, quantum_group, shards, 0, window_bytes);
+  assert_eq!(first_batch, quantum_group * shards * 3);
+  assert!(
+    first_batch.saturating_mul(super::pipeline_total_buffers(shards)) <= single_window,
+    "all primary + shadow + pending buffers must fit inside single_window"
+  );
   assert_eq!(
     super::compute_group_bytes(quantum_group, single_window, shards),
     quantum_group
   );
 
-  // Overshoot trim: if batch 1 exceeds its half by 25 MB, batch 2 trims to stay <= 1x single_window.
-  let overshot = first_half + 25_000_000;
-  let trimmed = super::pipeline_half_target(single_window, overshot, window_bytes);
+  // Overshoot trim: if prior primary + shadow bytes consume most of single_window, the next batch
+  // trims to remaining headroom so total retained bytes stay <= 1x single_window.
+  let overshot = single_window - 5_000_000;
+  let trimmed = super::compute_credit_batch_target(
+    single_window,
+    quantum_group,
+    shards,
+    overshot,
+    window_bytes,
+  );
   assert_eq!(overshot + trimmed, single_window);
 }
 
 /// Verifies the small-rate shard floor and tight-admission caps on `compute_pipeline_window`,
-/// `pipeline_half_target`, and `compute_group_bytes`.
+/// `compute_credit_batch_target`, and `compute_group_bytes`.
 fn assert_pipeline_window_floor_and_tight_admission() {
   let window_bytes = 256 * 1024;
   let rate_batch = 250_000_000;
@@ -10198,13 +10207,12 @@ fn assert_pipeline_window_floor_and_tight_admission() {
   let floored = super::compute_pipeline_window(64 * 1024, shards, window_bytes, admission);
   assert_eq!(floored, window_bytes * shards);
 
-  // Tight admission: single_window respects admission / 2, half stays bounded, and group_bytes
-  // clamps to single_window / (PIPELINE_BUFFERS * shards) so every shard receives balanced work.
+  // Tight admission: single_window respects admission / 2, batch target fits all primary + shadow
+  // + pending buffers inside tight_window, and group_bytes clamps to single_window / (2 * shards).
   let tight_window = super::compute_pipeline_window(rate_batch, 4, 4096, 64 * 1024);
   assert_eq!(tight_window, 32 * 1024);
-  let tight_half = super::pipeline_half_target(tight_window, 0, 4096);
-  assert_eq!(tight_half, 16 * 1024);
-  assert!(tight_half * 2 <= tight_window);
+  let tight_batch = super::compute_credit_batch_target(tight_window, 4096, 4, 0, 4096);
+  assert!(tight_batch.saturating_mul(super::pipeline_total_buffers(4)) <= tight_window);
   assert_eq!(
     super::compute_group_bytes(quantum_group, tight_window, 4),
     4096
@@ -10256,9 +10264,9 @@ fn assert_live_dispatch_meta_formulas() {
 /// 1. Asserts `compute_pipeline_window` derives the combined two-buffer window directly from
 ///    `rate_batch` (floored at `window_bytes * shards`, capped at `admission / 2`) without
 ///    crushing multi-shard pushes into tiny 1 ms scatter waves.
-/// 2. Asserts `pipeline_half_target` splits the single-window budget across `PIPELINE_BUFFERS = 2`
-///    and trims the concurrent `pending_batch` whenever `in_flight_bytes` overshoots its half,
-///    keeping `in_flight_bytes + pending_target <= single_window` (`<= 1x` single-window budget).
+/// 2. Asserts `compute_credit_batch_target` splits the single-window budget across all concurrent
+///    primary + shadow + pending buffers and trims the next `pending_batch` whenever prior
+///    `in_flight` bytes consume most of `single_window`, keeping total bytes `<= 1x single_window`.
 /// 3. Asserts `compute_group_bytes` and `ReceivePack::dispatch_meta` derive `group_bytes` from
 ///    `STEP_QUANTUM_CEILING_NS` capped at `single_window / (PIPELINE_BUFFERS * shards)` so groups
 ///    maximize worker-side tree deduplication while keeping every remote shard balanced under
@@ -10574,9 +10582,9 @@ fn w7_pipelined_credit_and_batch_target_formulas() {
   );
   let m5_target = super::compute_credit_batch_target(250_000_000, 1_250_000, 5, 0, 256 * 1024);
   assert_eq!(m5_target, 1_250_000 * 5 * 3);
-  assert!(m5_target * 3 <= 250_000_000);
+  assert!(m5_target * 5 <= 250_000_000);
   let tight_target = super::compute_credit_batch_target(32 * 1024, 4096, 4, 0, 4096);
-  assert!(tight_target * 3 <= 32 * 1024);
+  assert!(tight_target * 5 <= 32 * 1024);
 }
 
 /// Verifies single-shard (R8) pipelined parity and non-vacuity (`PUSH_PIPELINE_ORIGIN_GROUPS > 0`)
@@ -10780,11 +10788,13 @@ fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending()
         }
         slates_rt::futures::yield_now().await;
       }
+      let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(1_000_000);
       let mid = super::steal_tail_while_pending(
         front_fut.as_mut(),
         &mut pending_starved,
         &mut pre_starved,
         3,
+        ceiling_ns,
       )
       .await;
       assert!(mid.is_none(), "front stayed pending throughout steals");
@@ -11226,4 +11236,86 @@ fn w7_in_flight_shadow_resolves_cross_batch_ofs_deltas_inline_and_drops_before_s
   assert_eq!(piped_files, built.files);
   assert_eq!(piped_files, serial_files);
   assert_single_shard_pipelined_parity(req, &built.files);
+}
+
+/// R1 P3 cooperative-deadline gate (`steal_tail_while_pending` / `step_ceiling_ns`):
+/// Do: drive `steal_tail_while_pending` with 6 pending groups, `remote_shards = 1`, a pending
+/// remote future, and an exhausted cooperative deadline (`ceiling_ns = 0`).
+/// Expect: tail-stealing breaks after strictly 1 group (leaving 5 groups untouched instead of
+/// running all 5 unchecked) so `await_batch_stealing_tail` parks on `finish_fut.await` and yields
+/// back to the shard watchdog loop.
+#[test]
+fn w7_steal_tail_breaks_at_step_ceiling_deadline() {
+  use slates_git::Admission;
+  use slates_git::object_name::{Kind, ObjectFormat};
+  use slates_git::unpack::Unverified;
+
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let mut admission = Admission::new(1 << 20);
+      let mut pending: super::IndexedVerifyGroups = (0..6usize)
+        .map(|idx| {
+          let hold = admission.hold(64).expect("hold");
+          (
+            idx,
+            super::VerifyGroup {
+              format: ObjectFormat::Sha1,
+              room: 1 << 20,
+              bytes: 64,
+              objects: vec![Unverified {
+                at: idx,
+                offset: u64::try_from(idx * 64).unwrap_or(0),
+                stored: 64,
+                crc: 0,
+                kind: Kind::Blob,
+                depth: 0,
+                content: vec![u8::try_from(idx).unwrap_or(0); 64],
+                hold,
+              }],
+            },
+          )
+        })
+        .collect();
+      let mut pre_verified = Vec::new();
+      let (tx, mut rx) = slates_rt::sync::channel::<()>(1).expect("channel");
+      let mut front_fut = core::pin::pin!(async move {
+        let _ = rx.recv().await;
+        Some(super::FinishedBatch {
+          verified: Vec::new(),
+          origin_groups: 0,
+        })
+      });
+      assert!(super::poll_once(front_fut.as_mut()).await.is_none());
+      for _ in 0..16 {
+        if !slates_rt::futures::others_waiting() {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      let mid =
+        super::steal_tail_while_pending(front_fut.as_mut(), &mut pending, &mut pre_verified, 1, 0)
+          .await;
+      let stolen = pre_verified.len();
+      let remaining = pending.len();
+      let _ = tx.try_send(());
+      let _ = front_fut.await;
+      super::release_unverified_groups(pending, &mut admission);
+      super::release_pre_verified_groups(pre_verified, &mut admission);
+      let _ = done_tx.send((mid.is_none(), stolen, remaining));
+    })
+    .expect("spawn ceiling test");
+    slates_rt::futures::detach(task).expect("detach");
+  });
+  let (stayed_pending, stolen, remaining) = done_rx
+    .recv_timeout(std::time::Duration::from_secs(30))
+    .expect("ceiling test recv");
+  daemon.stop();
+  assert!(stayed_pending, "front stayed pending across deadline break");
+  assert_eq!(
+    (stolen, remaining),
+    (1, 5),
+    "exhausted step_ceiling_ns must break tail-stealing after 1 group"
+  );
 }

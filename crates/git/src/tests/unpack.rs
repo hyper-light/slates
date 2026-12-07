@@ -1425,8 +1425,9 @@ fn assert_settle_shadow_and_drop(
   let base_id = blob_id(ObjectFormat::Sha1, base_bytes);
   let child_id = blob_id(ObjectFormat::Sha1, child_bytes);
   let base_len = crate::to_u64(base_bytes.len());
+  let footprint = super::DeferredBatch::shadow_footprint(1, base_len);
   assert_eq!(reader.settle_named(batch1[0].at, base_id).unwrap(), None);
-  batch.pop_in_flight(2, base_len * 2);
+  batch.pop_in_flight(admission, 2, footprint * 2);
   assert_eq!(batch.in_flight_retained_bytes(), 0);
   let expected = Some((
     Chain {
@@ -1443,7 +1444,7 @@ fn assert_settle_shadow_and_drop(
   for obj in batch1.into_iter().chain(batch2) {
     admission.release(obj.hold);
   }
-  batch.clear_in_flight();
+  batch.clear_in_flight(admission);
   assert_eq!(batch.in_flight_retained_bytes(), 0);
 }
 
@@ -1451,10 +1452,11 @@ fn assert_settle_shadow_and_drop(
 /// Do: feed a two-entry pack (`Whole` base + `OFS_DELTA` child) into `Reader::read_deferred`,
 /// taking Batch 1 (base) out of `DeferredBatch` while retaining it as an in-flight shadow slot,
 /// then feed Batch 2 (`OFS_DELTA` child) before settling Batch 1; also verify budget cap refusal,
-/// FIFO pop recycling, and `clear_in_flight`.
+/// admission charging/release, FIFO pop recycling, and `clear_in_flight`.
 /// Expect: child resolves inline into `batch` (`pending_names == 2`, zero `State::Waiting`),
 /// settles cleanly in FIFO pack order matching `read_whole`, over-budget `retain_in_flight`
-/// returns `false`, and `pop_in_flight`/`clear_in_flight` drop retained bytes to `0`.
+/// returns `false`, and `pop_in_flight`/`clear_in_flight` release both retained bytes and
+/// admission holds back to `0`.
 #[test]
 fn deferred_batch_retains_in_flight_bases_within_budget_and_drops_on_settle_or_clear() {
   let base_bytes = b"base-payload-for-cross-batch-ofs-delta-chain-0123456789".to_vec();
@@ -1478,19 +1480,25 @@ fn deferred_batch_retains_in_flight_bases_within_budget_and_drops_on_settle_or_c
   assert_eq!(batch.len(), 1);
   let batch1 = batch.take();
   let base_len = crate::to_u64(batch1[0].content.len());
+  let footprint = super::DeferredBatch::shadow_footprint(batch1.len(), base_len);
+  let left_before = admission.left();
   assert!(!batch.retain_in_flight(
+    &mut admission,
     batch1.iter().map(|obj| (obj.at, obj.content.as_slice())),
     batch1.len(),
     base_len,
-    base_len - 1,
+    footprint - 1,
   ));
+  assert_eq!(admission.left(), left_before);
   assert!(batch.retain_in_flight(
+    &mut admission,
     batch1.iter().map(|obj| (obj.at, obj.content.as_slice())),
     batch1.len(),
     base_len,
-    base_len * 2,
+    footprint * 2,
   ));
-  assert_eq!(batch.in_flight_retained_bytes(), base_len);
+  assert_eq!(batch.in_flight_retained_bytes(), footprint);
+  assert_eq!(admission.left(), left_before - footprint);
 
   reader
     .read_deferred(&pack[split..], &mut admission, &mut keep, &mut batch)
@@ -1512,5 +1520,104 @@ fn deferred_batch_retains_in_flight_bases_within_budget_and_drops_on_settle_or_c
     base_off,
     (&base_bytes, &child_bytes),
     [batch1, batch2],
+  );
+}
+
+/// R1 P3 shadow-slot index & admission accounting regression gate (A-582, R3):
+/// Do: feed batches of tiny 1-byte blobs into `DeferredBatch::retain_in_flight` where raw payload
+/// bytes fit inside `budget` / `admission`, but payload + `count * size_of::<(usize, (usize, usize))>()`
+/// exceeds `budget` or `admission`; then retain within budget and pop with a `max_slot_bytes` cap
+/// larger than payload capacity yet smaller than `slot.index` capacity.
+/// Expect:
+/// - `retain_in_flight` refuses when `payload + index_footprint > budget` or `> admission.left()`
+///   without charging `admission`,
+/// - when admitted, `in_flight_retained_bytes()` and `admission.left()` charge the exact combined
+///   payload + `slot.index` footprint and restore `admission.left()` cleanly on `pop_in_flight`
+///   and `clear_in_flight`,
+/// - `pop_in_flight` drops the oversized `slot.index` buffer instead of pinning it in `spare_slots`
+///   when `slot.index` capacity exceeds `max_slot_bytes`.
+#[test]
+fn deferred_batch_shadow_bounds_tiny_blob_index_footprint_and_admission() {
+  let count = 256usize;
+  let total_payload = crate::to_u64(count);
+  let footprint = super::DeferredBatch::shadow_footprint(count, total_payload);
+  assert!(
+    footprint > total_payload,
+    "index footprint must exceed tiny payload alone"
+  );
+
+  let mut batch = super::DeferredBatch::default();
+  let mut ample = crate::Admission::new(footprint * 4);
+  let initial_left = ample.left();
+
+  // Budget covers payload bytes (256 B) easily, yet is 1 byte shy of payload + `slot.index`.
+  let retained_over_budget = batch.retain_in_flight(
+    &mut ample,
+    (0..count).map(|at| (at, b"x".as_slice())),
+    count,
+    total_payload,
+    footprint - 1,
+  );
+  // Admission cap smaller than combined footprint refuses cleanly with zero hold taken.
+  let mut tight = crate::Admission::new(footprint - 1);
+  let retained_over_admission = batch.retain_in_flight(
+    &mut tight,
+    (0..count).map(|at| (at, b"x".as_slice())),
+    count,
+    total_payload,
+    footprint * 4,
+  );
+  assert_eq!(
+    (
+      retained_over_budget,
+      batch.in_flight_retained_bytes(),
+      ample.left(),
+      retained_over_admission,
+      tight.left(),
+    ),
+    (false, 0, initial_left, false, footprint - 1)
+  );
+
+  // Within both budget and admission: retained and charged, then popped with `max_slot_bytes`
+  // above payload capacity (`total_payload * 2`) but below `slot.index` capacity -> slot dropped!
+  let retained_fit = batch.retain_in_flight(
+    &mut ample,
+    (0..count).map(|at| (at, b"x".as_slice())),
+    count,
+    total_payload,
+    footprint,
+  );
+  assert_eq!(
+    (retained_fit, batch.in_flight_retained_bytes(), ample.left()),
+    (true, footprint, initial_left - footprint)
+  );
+
+  batch.pop_in_flight(&mut ample, 2, total_payload * 2);
+  assert_eq!(
+    (
+      batch.in_flight_retained_bytes(),
+      ample.left(),
+      batch.spare_slots_len(),
+    ),
+    (0, initial_left, 0),
+    "oversized tiny-blob slot.index must be dropped rather than pinned in spare_slots"
+  );
+
+  // `clear_in_flight` releases active holds and clears retained bytes cleanly.
+  assert!(batch.retain_in_flight(
+    &mut ample,
+    (0..count).map(|at| (at, b"x".as_slice())),
+    count,
+    total_payload,
+    footprint,
+  ));
+  batch.clear_in_flight(&mut ample);
+  assert_eq!(
+    (
+      batch.in_flight_retained_bytes(),
+      ample.left(),
+      batch.spare_slots_len(),
+    ),
+    (0, initial_left, 0)
   );
 }
