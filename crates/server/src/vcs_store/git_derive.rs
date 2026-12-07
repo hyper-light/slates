@@ -26,7 +26,7 @@
 //! **Cancellation.** The derivation lives in the map, keyed by its repository; a request dropped between turns leaks
 //! nothing, the next fetch carries it on, and freeing the repository drops it ([`abandon`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use slates_db::catalog::RepositoryId;
@@ -55,16 +55,28 @@ pub(crate) const TURNS_YIELDED: &str = "vcs_store.git_derive.turns_yielded";
 /// it gave the shard's other tasks, which a slow host's tasks ask more of. Format: a counter name.
 pub(crate) const READ_TURNS_YIELDED: &str = "vcs_store.git_derive.read_turns_yielded";
 
+/// Lifecycle state of the single background [`derive_behind`] task for one repository.
+struct BehindRun {
+  /// Monotonic generation identifying this task instance so an abandoned task never clobbers or
+  /// shares state with a subsequent [`derive_behind`] spawn.
+  generation: u64,
+  /// Waker registered while parked behind live fetch generation forks (`git_forks`).
+  waker: Option<std::task::Waker>,
+}
+
 /// The derivations under way, one a repository (the module doc's bounds), the repositories a task
-/// derives behind a push ([`derive_behind`]), active foreground readers, and wakers of background
-/// derivations parked while a live fetch holds a generation fork on the same repository.
+/// derives behind a push ([`derive_behind`]), and active foreground readers.
 #[derive(Default)]
-pub(crate) struct Derivings(
-  BTreeMap<RepositoryId, Deriving>,
-  BTreeSet<RepositoryId>,
-  BTreeMap<RepositoryId, u64>,
-  BTreeMap<RepositoryId, std::task::Waker>,
-);
+pub(crate) struct Derivings {
+  /// In-progress derivation state per repository.
+  under_way: BTreeMap<RepositoryId, Deriving>,
+  /// Active background [`derive_behind`] task per repository (generation + optional park waker).
+  behind: BTreeMap<RepositoryId, BehindRun>,
+  /// Reference count of active foreground [`derive_for_read`] readers per repository.
+  readers: BTreeMap<RepositoryId, u64>,
+  /// Monotonic generator for [`BehindRun::generation`].
+  next_behind: u64,
+}
 
 /// Counter: background [`derive_behind`] runs parked event-driven while a live fetch held a
 /// generation fork on the same repository, preventing shard contention on cold clones.
@@ -81,7 +93,10 @@ pub(crate) const BEHIND: &str = "vcs_store.git_derive.behind";
 
 impl fmt::Debug for Derivings {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    formatter.debug_set().entries(self.0.keys()).finish()
+    formatter
+      .debug_set()
+      .entries(self.under_way.keys())
+      .finish()
   }
 }
 
@@ -128,7 +143,7 @@ pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Turned {
 /// push's one quantum at most, since no client waits on it (main 01a20182's ruling of 2026-11-25), so whatever comes to
 /// the shard meets it within a quantum. Counted [`READ_TURNS`] or [`BEHIND_TURNS`] beside [`TURNS`].
 fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
-  let has_work = state.vcs_stores.derivings.0.contains_key(&id)
+  let has_work = state.vcs_stores.derivings.under_way.contains_key(&id)
     || state
       .vcs_stores
       .git_ref(id)
@@ -151,7 +166,7 @@ fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
   state.count(
     match driver {
       Driver::Reader => READ_TURNS,
-      Driver::Behind => BEHIND_TURNS,
+      Driver::Behind(_) => BEHIND_TURNS,
     },
     1,
   );
@@ -159,7 +174,7 @@ fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
   state.count(NS, took);
   let [ns, kept] = match driver {
     Driver::Reader => [BY_DRIVER[0], BY_DRIVER[1]],
-    Driver::Behind => [BY_DRIVER[2], BY_DRIVER[3]],
+    Driver::Behind(_) => [BY_DRIVER[2], BY_DRIVER[3]],
   };
   state.count(ns, took);
   if derived > 0 {
@@ -183,7 +198,7 @@ fn turn_as(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Turned {
 /// Re-inserts `deriving` for `id` when unfinished so the next turn resumes in place.
 fn keep_if_unfinished(derivings: &mut Derivings, id: RepositoryId, deriving: Deriving) {
   if !deriving.is_done() {
-    derivings.0.insert(id, deriving);
+    derivings.under_way.insert(id, deriving);
   }
 }
 
@@ -201,7 +216,7 @@ fn turn_lent(
     return None;
   };
   let repository = &store.repository;
-  let deriving = match stores.derivings.0.remove(&id) {
+  let deriving = match stores.derivings.under_way.remove(&id) {
     Some(deriving) => deriving,
     None if repository.derivations_due() => repository.deriving_due(content),
     None => return None,
@@ -250,7 +265,7 @@ fn paced(
   let began = slates_rt::futures::now_ns();
   // The task behind a push turns one quantum (a ceiling of the quantum ends it after its first); a reader to the ceiling.
   let ceiling = match driver {
-    Driver::Behind => quantum_ns,
+    Driver::Behind(_) => quantum_ns,
     Driver::Reader => slates_rt::futures::step_ceiling_ns()
       .unwrap_or(quantum_ns)
       .max(quantum_ns),
@@ -300,7 +315,10 @@ fn paced(
 #[cfg(test)]
 pub(crate) fn behind_and_under_way(state: &ShardState, id: RepositoryId) -> (bool, bool) {
   let derivings = &state.vcs_stores.derivings;
-  (derivings.1.contains(&id), derivings.0.contains_key(&id))
+  (
+    derivings.behind.contains_key(&id),
+    derivings.under_way.contains_key(&id),
+  )
 }
 
 /// Monotonic count of completed derivation units for repository `id`'s derivation under way, if any.
@@ -308,7 +326,7 @@ pub(crate) fn progress_epoch(state: &ShardState, id: RepositoryId) -> Option<u64
   state
     .vcs_stores
     .derivings
-    .0
+    .under_way
     .get(&id)
     .map(Deriving::progress_epoch)
 }
@@ -316,22 +334,33 @@ pub(crate) fn progress_epoch(state: &ShardState, id: RepositoryId) -> Option<u64
 /// Wakes a background [`derive_behind`] task parked while a live fetch held a generation fork on
 /// `id`.
 pub(crate) fn wake_behind(state: &mut ShardState, id: RepositoryId) {
-  if let Some(waker) = state.vcs_stores.derivings.3.remove(&id) {
+  if let Some(waker) = state
+    .vcs_stores
+    .derivings
+    .behind
+    .get_mut(&id)
+    .and_then(|run| run.waker.take())
+  {
     waker.wake();
   }
 }
 
-/// Drops repository `id`'s derivation under way, if any: its repository is freed.
+/// Drops repository `id`'s derivation under way, if any, and retires any parked [`derive_behind`]
+/// task so it wakes and exits cleanly without waiting for active fetch forks.
 pub(crate) fn abandon(state: &mut ShardState, id: RepositoryId) {
-  state.vcs_stores.derivings.0.remove(&id);
-  wake_behind(state, id);
+  state.vcs_stores.derivings.under_way.remove(&id);
+  if let Some(run) = state.vcs_stores.derivings.behind.remove(&id)
+    && let Some(waker) = run.waker
+  {
+    waker.wake();
+  }
 }
 
 /// Gives back the repository's delta-base cache populated by [`derive_behind`] once the background
-/// derivation ends with no active foreground reader, encoding, or push intake on `id`, preventing
-/// idle `reading.recent` memory from inflating peak RSS on subsequent clones.
+/// derivation parks or ends with no active foreground reader, encoding, or push intake on `id`,
+/// preventing idle `reading.recent` memory from inflating peak RSS on live or subsequent clones.
 fn release_behind_recent(state: &mut ShardState, id: RepositoryId) {
-  if state.vcs_stores.derivings.2.contains_key(&id)
+  if state.vcs_stores.derivings.readers.contains_key(&id)
     || super::git_encode::ahead_under_way(state, id)
     || super::git_encode::claim_under_way(state, id)
     || crate::vcs_share::intakes_live(id) > 0
@@ -345,6 +374,16 @@ fn release_behind_recent(state: &mut ShardState, id: RepositoryId) {
     state.count(super::git_encode::GIVEN_BACK_IDLE, recent);
   }
   super::settle(state);
+}
+
+/// Whether `generation` is still the active background [`derive_behind`] task for `id`.
+fn is_live_behind(state: &ShardState, id: RepositoryId, generation: u64) -> bool {
+  state
+    .vcs_stores
+    .derivings
+    .behind
+    .get(&id)
+    .is_some_and(|run| run.generation == generation)
 }
 
 /// Derives repository `id`'s versions behind a push of it as the push ends (main 01a20182's order of 2026-11-25: a first
@@ -362,17 +401,27 @@ pub(crate) fn derive_behind(state: &mut ShardState, id: RepositoryId) {
     .vcs_stores
     .git(id)
     .is_some_and(|(_, store)| store.repository.derivations_due());
-  if !due || !state.vcs_stores.derivings.1.insert(id) {
+  if !due || state.vcs_stores.derivings.behind.contains_key(&id) {
     return;
   }
+  let generation = state.vcs_stores.derivings.next_behind;
+  state.vcs_stores.derivings.next_behind = generation.wrapping_add(1);
+  state.vcs_stores.derivings.behind.insert(
+    id,
+    BehindRun {
+      generation,
+      waker: None,
+    },
+  );
   state.count(BEHIND, 1);
   let behind = async move {
     let mut brought = super::read_through::BroughtBack::default();
-    derive_bringing_back(id, &mut brought, Driver::Behind).await;
+    derive_bringing_back(id, &mut brought, Driver::Behind(generation)).await;
     brought.let_go();
     let _ = crate::state::with_state_counted(|state| {
-      state.vcs_stores.derivings.1.remove(&id);
-      state.vcs_stores.derivings.3.remove(&id);
+      if is_live_behind(state, id, generation) {
+        state.vcs_stores.derivings.behind.remove(&id);
+      }
       release_behind_recent(state, id);
       super::release_excess_extents(state);
     });
@@ -383,7 +432,7 @@ pub(crate) fn derive_behind(state: &mut ShardState, id: RepositoryId) {
     }
     // No task to spare: the first fetch derives, as before.
     Err(_) => {
-      state.vcs_stores.derivings.1.remove(&id);
+      state.vcs_stores.derivings.behind.remove(&id);
     }
   }
 }
@@ -397,7 +446,7 @@ pub(crate) fn derive_behind(state: &mut ShardState, id: RepositoryId) {
 /// one reader alone derives in 338 turns, 12.15 s).
 pub(crate) async fn derive_for_read(id: RepositoryId) {
   let _ = crate::state::with_state_counted(|state| {
-    let readers = state.vcs_stores.derivings.2.entry(id).or_default();
+    let readers = state.vcs_stores.derivings.readers.entry(id).or_default();
     *readers = readers.saturating_add(1);
     wake_behind(state, id);
   });
@@ -415,7 +464,7 @@ pub(crate) async fn derive_for_read(id: RepositoryId) {
     }
   });
   let _ = crate::state::with_state_counted(|state| {
-    let readers = &mut state.vcs_stores.derivings.2;
+    let readers = &mut state.vcs_stores.derivings.readers;
     let left = readers.get(&id).map_or(0, |count| count.saturating_sub(1));
     if left == 0 {
       readers.remove(&id);
@@ -426,30 +475,77 @@ pub(crate) async fn derive_for_read(id: RepositoryId) {
 }
 
 /// Who turns a derivation: a reader (a fetch's request, [`derive_for_read`]) or the task behind a push
-/// ([`derive_behind`]), which stops wherever a reader drives.
+/// ([`derive_behind`]), identified by its [`BehindRun::generation`], which stops wherever a reader
+/// drives or the run is abandoned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Driver {
   /// A reader, which turns to the end.
   Reader,
-  /// The task behind a push, which leaves the derivation to a reader that comes.
-  Behind,
+  /// The task behind a push (with its generation), which leaves the derivation to a reader or
+  /// exits if abandoned.
+  Behind(u64),
+}
+
+/// Whether `derive_behind` (`generation`) should release its resident windows and park behind live
+/// fetch forks (`git_forks`) on `id`.
+fn should_park_for_live_fetches(id: RepositoryId, generation: u64) -> bool {
+  crate::state::with_state_counted(|state| {
+    let handed = state
+      .vcs_stores
+      .derivings
+      .readers
+      .get(&id)
+      .is_some_and(|readers| *readers > 0);
+    is_live_behind(state, id, generation)
+      && !handed
+      && state.vcs_stores.git_ref(id).is_some()
+      && state.vcs_stores.git_forks.contains_key(&id)
+  })
+  .unwrap_or(false)
+}
+
+/// Releases `derive_behind`'s pinned `reading` window, `brought` windows, and idle `reading.recent`
+/// delta-base cache before parking event-driven behind live fetch forks (`git_forks`) so a parked
+/// background task holds zero unnecessary RSS during live clones.
+async fn park_behind_for_fetches(
+  id: RepositoryId,
+  generation: u64,
+  reading: &mut super::read_through::Reading,
+  brought: &mut super::read_through::BroughtBack,
+) {
+  if !should_park_for_live_fetches(id, generation) {
+    return;
+  }
+  // Drop the active `ReadPin` before letting go tracked windows so `let_go_read` can reclaim them.
+  reading.read();
+  brought.let_go_all();
+  let _ = crate::state::with_state_counted(|state| {
+    release_behind_recent(state, id);
+    super::release_excess_extents(state);
+  });
+  wait_for_live_fetches(id, generation).await;
 }
 
 /// Parks a background [`derive_behind`] task event-driven while any live fetch holds a generation
 /// fork (`git_forks`) on `id`, waking via [`wake_behind`] when the last fetch's fork drops, a
-/// foreground [`derive_for_read`] arrives, or the repository is abandoned.
-async fn wait_for_live_fetches(id: RepositoryId) {
+/// foreground [`derive_for_read`] arrives, or [`abandon`] retires the task.
+async fn wait_for_live_fetches(id: RepositoryId, generation: u64) {
   let mut counted = false;
   std::future::poll_fn(|cx| {
     let ready = crate::state::with_state_counted(|state| {
       let handed = state
         .vcs_stores
         .derivings
-        .2
+        .readers
         .get(&id)
         .is_some_and(|readers| *readers > 0);
-      if handed || state.vcs_stores.git_ref(id).is_none() {
-        state.vcs_stores.derivings.3.remove(&id);
+      if !is_live_behind(state, id, generation) || handed || state.vcs_stores.git_ref(id).is_none()
+      {
+        if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id)
+          && run.generation == generation
+        {
+          run.waker = None;
+        }
         return true;
       }
       if state.vcs_stores.git_forks.contains_key(&id) {
@@ -457,10 +553,14 @@ async fn wait_for_live_fetches(id: RepositoryId) {
           state.count(BEHIND_DEFERRED, 1);
           counted = true;
         }
-        state.vcs_stores.derivings.3.insert(id, cx.waker().clone());
+        if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id) {
+          run.waker = Some(cx.waker().clone());
+        }
         return false;
       }
-      state.vcs_stores.derivings.3.remove(&id);
+      if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id) {
+        run.waker = None;
+      }
       true
     })
     .unwrap_or(true);
@@ -473,9 +573,30 @@ async fn wait_for_live_fetches(id: RepositoryId) {
   .await;
 }
 
+/// Advances one derivation turn for `driver`, stopping a [`Driver::Behind`] task cleanly when
+/// abandoned or handed off to a foreground reader (`BEHIND_HANDED`).
+fn next_turn(state: &mut ShardState, id: RepositoryId, driver: Driver) -> Option<Turned> {
+  if let Driver::Behind(generation) = driver {
+    if !is_live_behind(state, id, generation) {
+      return None;
+    }
+    if state
+      .vcs_stores
+      .derivings
+      .readers
+      .get(&id)
+      .is_some_and(|readers| *readers > 0)
+    {
+      state.count(BEHIND_HANDED, 1);
+      return None;
+    }
+  }
+  Some(turn_as(state, id, driver))
+}
+
 /// [`derive_for_read`]'s and [`derive_behind`]'s turns, each window brought back kept in `brought`; the task behind a push
-/// stopping before a turn where a reader drives the repository, counted [`BEHIND_HANDED`], and parking event-driven
-/// while a live fetch holds a generation fork on the repository.
+/// stopping before a turn where a reader drives the repository, counted [`BEHIND_HANDED`], and releasing resident windows
+/// before parking event-driven while a live fetch holds a generation fork on the repository.
 async fn derive_bringing_back(
   id: RepositoryId,
   brought: &mut super::read_through::BroughtBack,
@@ -484,24 +605,10 @@ async fn derive_bringing_back(
   // The window the last bring-back put back, pinned until the next turn has read it (`read_through::Reading`).
   let mut reading = super::read_through::Reading::default();
   loop {
-    if driver == Driver::Behind {
-      wait_for_live_fetches(id).await;
+    if let Driver::Behind(generation) = driver {
+      park_behind_for_fetches(id, generation, &mut reading, brought).await;
     }
-    let step = crate::state::with_state_counted(|state| {
-      if driver == Driver::Behind
-        && state
-          .vcs_stores
-          .derivings
-          .2
-          .get(&id)
-          .is_some_and(|readers| *readers > 0)
-      {
-        state.count(BEHIND_HANDED, 1);
-        return None;
-      }
-      Some(turn_as(state, id, driver))
-    })
-    .flatten();
+    let step = crate::state::with_state_counted(|state| next_turn(state, id, driver)).flatten();
     reading.read();
     match step {
       Some(Turned::More) => slates_rt::futures::yield_now().await,

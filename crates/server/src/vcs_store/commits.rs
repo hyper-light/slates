@@ -746,6 +746,7 @@ async fn made_before_step(pending: &mut crate::made_commit::Pending) -> Before {
   // The windows let go the map's puts brought back of the green's files, let go again once the commit's objects are
   // made (`sealed_made` reads a lacked blob's bytes from the map), whatever that answered.
   let mut brought = Vec::new();
+  let (green, _) = pending.version();
   loop {
     match crate::state::with_state(|state| {
       map_turn(
@@ -755,19 +756,20 @@ async fn made_before_step(pending: &mut crate::made_commit::Pending) -> Before {
       )
     }) {
       None => return Before::Gone,
-      Some(Ok(true)) => break,
-      Some(Ok(false)) => slates_rt::futures::yield_now().await,
+      Some(Ok(MapStep::Done)) => break,
+      Some(Ok(MapStep::Yield)) => slates_rt::futures::yield_now().await,
+      Some(Ok(MapStep::WaitBuild)) => {
+        super::paths::whole_build::wait_until_built(green).await;
+      }
       Some(Err(why)) => {
         // A build begun and not finished gives back what its puts held.
         if let Some(change) = building.take() {
-          let (green, _) = pending.version();
           let _ = crate::state::with_state(|state| change.abandon(state, green));
         }
         return Before::Unmade(why);
       }
     }
   }
-  let (green, _) = pending.version();
   let made = crate::state::with_state(|state| {
     let made = sealed_made(state, pending);
     super::paths::let_go_again_after_build(state, green, core::mem::take(&mut brought));
@@ -822,10 +824,20 @@ enum MapTurned {
   Refused,
 }
 
+/// Next action for [`made_before_step`] after one [`map_turn`].
+enum MapStep {
+  /// The map is kept; proceed to seal the made commit.
+  Done,
+  /// More preview slices remain; yield cooperatively once and continue.
+  Yield,
+  /// A `whole_build` for this green is under way; wait event-driven until it finishes or retires.
+  WaitBuild,
+}
+
 /// One turn of the version's map over the held verdict's preview (`super::paths::over_preview_step`, A-824): the change's
 /// paths put from the preview a slice a turn, within the shard's step quantum (`whole_build::PreviewChange`, `building`
 /// between turns), then the change applied to the map before and kept; a root's first version's whole put the same way.
-/// Whether the map is kept. A head before with no map has its map built first, in the whole build's slices, once
+/// Returns [`MapStep`]. A head before with no map has its map built first, in the whole build's slices, once
 /// (`head_first`); a second need of it, or a put refused, leaves the commit unmade.
 fn map_turn(
   state: &mut ShardState,
@@ -835,11 +847,11 @@ fn map_turn(
     &mut Option<super::paths::whole_build::PreviewChange>,
     &mut Vec<slates_vcs::AwayAt>,
   ),
-) -> Result<bool, Unmade> {
+) -> Result<MapStep, Unmade> {
   use super::paths::OverPreviewStep;
   let (green, version) = pending.version();
   if super::paths::whole_build::building(state, green) {
-    return Ok(false);
+    return Ok(MapStep::WaitBuild);
   }
   let over =
     super::paths::over_preview(state, green, version).ok_or(Unmade::Store(GitRefused::NoStore))?;
@@ -873,15 +885,15 @@ fn map_turn(
     state.count(super::CHARGE_SHORT, 1);
   }
   match turned {
-    MapTurned::Kept => Ok(true),
+    MapTurned::Kept => Ok(MapStep::Done),
     MapTurned::HeadFirst if !*head_first => {
       *head_first = true;
       super::paths::whole_build::start(state, over.repository, green, version.saturating_sub(1));
-      Ok(false)
+      Ok(MapStep::WaitBuild)
     }
     MapTurned::More => {
       state.count(MAP_TURNS, 1);
-      Ok(false)
+      Ok(MapStep::Yield)
     }
     MapTurned::Put => {
       let Some((kept, let_go)) = building.take().map(|change| change.finish(state, green)) else {
@@ -894,7 +906,7 @@ fn map_turn(
       }
       brought.extend(let_go);
       state.count(MAP_TURNS, 1);
-      Ok(true)
+      Ok(MapStep::Done)
     }
     MapTurned::HeadFirst | MapTurned::Refused => {
       if let Some(change) = building.take() {

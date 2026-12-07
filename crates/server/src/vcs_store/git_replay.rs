@@ -106,7 +106,8 @@ enum Stage {
     admission: Admission,
   },
   /// Stepped 1-bit-per-object zero-indegree reachability scan over newly placed objects so replay
-  /// recovers `Repository::whole_repo_reachable` deterministically without changing `Record` v6.
+  /// recovers `Repository::whole_repo_reachable` deterministically from persisted `Record` v6 logs
+  /// (retaining zero-indegree roots in `uncovered` across non-atomic multi-ref sibling records).
   Reachability {
     /// Scan state (boxed to keep `Stage` compact).
     scan: Box<slates_git::store::PushReachabilityScan>,

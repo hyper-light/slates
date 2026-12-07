@@ -919,7 +919,7 @@ impl Walk {
       Pass::States
     };
     let count = pushed.objects().len();
-    let (states, referenced, shallow) = match alloc_walk_tables(request, count, admission) {
+    let tables = match alloc_walk_tables(request, count, admission) {
       Ok(tables) => tables,
       Err(refusal) => {
         tree_edges.release(admission);
@@ -927,9 +927,9 @@ impl Walk {
       }
     };
     Ok(Walk {
-      shallow,
-      states,
-      referenced,
+      shallow: tables.shallow,
+      states: tables.states,
+      referenced: tables.referenced,
       incomplete: false,
       tree_edges,
       trees_verified: false,
@@ -1373,13 +1373,23 @@ enum TargetVerdict {
   Away(u64),
 }
 
+/// Admission-charged working tables allocated for [`Walk::new_with_trees`].
+struct WalkTables {
+  /// Per-pushed-object connectivity verdict.
+  states: Vec<Connected>,
+  /// Compact 1-bit-per-pushed-object zero-indegree reference bitset.
+  referenced: Vec<u64>,
+  /// Sorted shallow commit ids from the push request.
+  shallow: Vec<ObjectId>,
+}
+
 /// Allocates and admission-charges the per-object state, zero-indegree bitset, and sorted shallow
 /// tables for [`Walk::new_with_trees`].
 fn alloc_walk_tables(
   request: &Request,
   count: usize,
   admission: &mut Admission,
-) -> Result<(Vec<Connected>, Vec<u64>, Vec<ObjectId>), Refusal> {
+) -> Result<WalkTables, Refusal> {
   let words = count.div_ceil(REFERENCED_WORD_BITS);
   admission
     .charge_items::<Connected>(count)
@@ -1394,7 +1404,11 @@ fn alloc_walk_tables(
   reserve(&mut referenced, words)?;
   referenced.resize(words, 0);
   let shallow = sorted(&request.shallow, admission)?;
-  Ok((states, referenced, shallow))
+  Ok(WalkTables {
+    states,
+    referenced,
+    shallow,
+  })
 }
 
 /// Checks one deduplicated tree target against `pushed` then `repository`, marking `referenced`

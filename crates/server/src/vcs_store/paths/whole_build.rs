@@ -128,8 +128,11 @@ struct Build {
   /// a refusal or an abandon (`super::let_go_again_after_build`).
   brought: Vec<slates_vcs::AwayAt>,
   /// Waker of [`drive`] while parked event-driven because a live Git fetch holds a generation fork
-  /// on `repository` and no VFS submits are parked waiting on this build.
+  /// on `repository` and no VFS submits or made commits are waiting on this build.
   fetch_waker: Option<std::task::Waker>,
+  /// Waker of a made-commit task awaiting [`wait_until_built`] for this build to finish or retire.
+  /// While present, [`wait_while_fetch_live`] never parks [`drive`] behind live Git fetches.
+  made_waiter: Option<std::task::Waker>,
 }
 
 /// Whether `green`'s map is being built whole: a submit to it is parked ([`park`]).
@@ -182,6 +185,7 @@ pub(crate) fn start(
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
     fetch_waker: None,
+    made_waiter: None,
   };
   state.vcs_stores.whole_builds.0.insert(green, build);
   state.count(BEGUN, 1);
@@ -220,6 +224,7 @@ pub(crate) fn start_change(
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
     fetch_waker: None,
+    made_waiter: None,
   };
   state.vcs_stores.whole_builds.0.insert(green, build);
   state.count(CHANGE_BEGUN, 1);
@@ -278,8 +283,45 @@ pub(crate) fn wake_for_repo(state: &mut ShardState, repository: RepositoryId) {
   }
 }
 
+/// Waits event-driven until any whole/change build under way for `green` finishes or is retired,
+/// registering `made_waiter` so [`wait_while_fetch_live`] never parks [`drive`] behind live Git
+/// fetches and waking [`drive`] immediately if already parked. Dropping the future clears the
+/// waiter mark without leaking.
+pub(crate) async fn wait_until_built(green: DbVolumeId) {
+  struct ClearWaiter(DbVolumeId);
+  impl Drop for ClearWaiter {
+    fn drop(&mut self) {
+      let _ = crate::state::with_state(|state| {
+        if let Some(build) = state.vcs_stores.whole_builds.0.get_mut(&self.0) {
+          build.made_waiter = None;
+        }
+      });
+    }
+  }
+  let _clear = ClearWaiter(green);
+  std::future::poll_fn(|cx| {
+    let done = crate::state::with_state_counted(|state| {
+      let Some(build) = state.vcs_stores.whole_builds.0.get_mut(&green) else {
+        return true;
+      };
+      build.made_waiter = Some(cx.waker().clone());
+      if let Some(waker) = build.fetch_waker.take() {
+        waker.wake();
+      }
+      false
+    })
+    .unwrap_or(true);
+    if done {
+      std::task::Poll::Ready(())
+    } else {
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
 /// Parks [`drive`] event-driven while a live Git fetch holds a generation fork on the build's
-/// repository and no VFS submits are parked waiting on `green`'s build.
+/// repository and no VFS submits or made commits are waiting on `green`'s build.
 async fn wait_while_fetch_live(green: DbVolumeId) {
   std::future::poll_fn(|cx| {
     let ready = crate::state::with_state_counted(|state| {
@@ -291,7 +333,7 @@ async fn wait_while_fetch_live(green: DbVolumeId) {
         .whole_builds
         .0
         .get(&green)
-        .filter(|build| build.parked.is_empty())
+        .filter(|build| build.parked.is_empty() && build.made_waiter.is_none())
         .map(|build| build.repository)
       else {
         return true;
@@ -547,6 +589,7 @@ pub(crate) fn preview_change(
     removed: std::collections::BTreeSet::new(),
     brought: Vec::new(),
     fetch_waker: None,
+    made_waiter: None,
   })
 }
 
@@ -644,6 +687,8 @@ fn finish(state: &mut ShardState, green: DbVolumeId, build: Build) {
     before,
     removed,
     mut brought,
+    mut fetch_waker,
+    mut made_waiter,
     ..
   } = build;
   if !kept {
@@ -677,6 +722,12 @@ fn finish(state: &mut ShardState, green: DbVolumeId, build: Build) {
     );
   }
   super::let_go_again_after_build(state, green, brought);
+  if let Some(waker) = fetch_waker.take() {
+    waker.wake();
+  }
+  if let Some(waker) = made_waiter.take() {
+    waker.wake();
+  }
   crate::verbs::resume_all(state, parked);
 }
 
@@ -754,6 +805,9 @@ pub(crate) fn abandon(state: &mut ShardState, repository: RepositoryId) {
 /// parked submits, for the caller.
 fn retire(state: &mut ShardState, green: DbVolumeId, mut build: Build) -> Vec<ParkedSubmit> {
   if let Some(waker) = build.fetch_waker.take() {
+    waker.wake();
+  }
+  if let Some(waker) = build.made_waiter.take() {
     waker.wake();
   }
   super::let_go_again_after_build(state, green, std::mem::take(&mut build.brought));

@@ -208,19 +208,26 @@ impl BroughtBack {
     Ok(Reading::of(brought))
   }
 
-  /// Lets go again each window kept ([`crate::vcs_store::let_go_read`]: a home holding it here keeps it, `Pinned`),
-  /// counted [`WRITE_PATH_LET_GO`]; none where the shard's state is not lent.
-  pub(crate) fn let_go(self) {
+  /// Lets go again each window kept so far without consuming `self`, clearing the tracked list so
+  /// callers parking between turns release resident pack-window memory before sleeping.
+  pub(crate) fn let_go_all(&mut self) {
     if self.0.is_empty() {
       return;
     }
+    let windows = core::mem::take(&mut self.0);
     let _ = with_state(|state| {
-      for window in &self.0 {
+      for window in &windows {
         if crate::vcs_store::let_go_read(state, window).is_ok() {
           state.count(WRITE_PATH_LET_GO, 1);
         }
       }
     });
+  }
+
+  /// Lets go again each window kept ([`crate::vcs_store::let_go_read`]: a home holding it here keeps it, `Pinned`),
+  /// counted [`WRITE_PATH_LET_GO`]; none where the shard's state is not lent.
+  pub(crate) fn let_go(mut self) {
+    self.let_go_all();
   }
 }
 

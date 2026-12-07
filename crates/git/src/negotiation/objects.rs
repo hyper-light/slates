@@ -574,7 +574,9 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     match want {
       Some((past, want)) => {
         let view = view_of(&self.asked, &self.held);
-        self.chosen.want(graph, &view, want, admission, counters)?;
+        self
+          .chosen
+          .want(graph, &view, (want, &self.sent), admission, counters)?;
         if graph.is_waiting() {
           return Ok(());
         }
@@ -700,8 +702,9 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
     Ok(())
   }
 
-  /// One unit of [`Stage::WantsReached`]: ensures each wanted tag chain, tree or blob is sent
-  /// regardless of the per-object filter (rule 4).
+  /// One unit of [`Stage::WantsReached`]: ensures each wanted object (commit, tree, blob) and
+  /// every tag in its chain (plus a wanted tag's peeled target) is sent regardless of the
+  /// per-object filter (git's `NOT_USER_GIVEN` rule, module doc rule 4).
   fn step_wants_reached<S: Graph<Node = N, Green = G>>(
     &mut self,
     graph: &S,
@@ -726,11 +729,10 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
           };
           current = next;
         }
-        Kind::Tree | Kind::Blob => {
+        Kind::Commit | Kind::Tree | Kind::Blob => {
           self.chosen.objects.insert(current, admission)?;
           break;
         }
-        Kind::Commit => break,
       }
     }
     self.stage = Stage::WantsReached {
@@ -1268,13 +1270,15 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
     Ok(())
   }
 
-  /// A want that is no commit, or a tag: the want and every tag of its chain, whatever the filter; a wanted tree's walk
-  /// begun with its entries met at depth 0.
+  /// A want (not answered by a run): the want and every tag of its chain, plus a wanted commit
+  /// (or a wanted tag's peeled commit) when it is among the commits being sent (`sent`), whatever
+  /// the filter (git's `NOT_USER_GIVEN` rule, module doc rule 4); a wanted tree's entries are met
+  /// at depth 0.
   fn want<S: Graph<Node = N>>(
     &mut self,
     graph: &S,
     view: &View<'_>,
-    want: N,
+    (want, sent): (N, &Held),
     admission: &mut Admission,
     counters: &mut Counters,
   ) -> Result<(), Refusal> {
@@ -1302,7 +1306,12 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
           self.objects.insert(current, admission)?;
           return Ok(());
         }
-        Kind::Commit => return Ok(()),
+        Kind::Commit => {
+          if sent.contains(current) {
+            self.objects.insert(current, admission)?;
+          }
+          return Ok(());
+        }
       }
     }
   }

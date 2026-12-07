@@ -4441,6 +4441,47 @@ fn assert_replay_orphan_blob() {
   }
 }
 
+/// Checks a push containing one unreachable orphan commit replays to `whole_repo_reachable == false`
+/// and stays `false` across a subsequent clean fast-forward push on `ref 0`.
+fn assert_replay_orphan_commit_stays_false_across_clean_push() {
+  let mut live = Live::new();
+  let (mut objs1, head1) = commit_of(&[(b"a".to_vec(), b"v1".to_vec())], &[], FIRST_DATE);
+  let (orphan_objs, _) = commit_of(
+    &[(b"orphan".to_vec(), b"unreferenced".to_vec())],
+    &[],
+    FIRST_DATE + 5,
+  );
+  objs1.extend(orphan_objs);
+  live
+    .push(&objs1, vec![(0, Some(head1))], 0)
+    .expect("push 1");
+  let (objs2, head2) = commit_of(
+    &[(b"a".to_vec(), b"v2".to_vec())],
+    &[head1],
+    FIRST_DATE + 10,
+  );
+  live
+    .push(&objs2, vec![(0, Some(head2))], 0)
+    .expect("push 2");
+  for stepped in [false, true] {
+    let mut content = empty_content();
+    for rec in &live.records {
+      live.fetched_into(&mut content, rec);
+    }
+    let mut store = GitStore::new(FORMAT);
+    replay_one(&mut content, &mut store, &live.records[0], stepped);
+    assert!(
+      !store.repository.whole_repo_reachable(),
+      "orphan commit replay (stepped={stepped}) must yield whole_repo_reachable == false"
+    );
+    replay_one(&mut content, &mut store, &live.records[1], stepped);
+    assert!(
+      !store.repository.whole_repo_reachable(),
+      "uncovered orphan commit (stepped={stepped}) must remain false after clean FF push"
+    );
+  }
+}
+
 /// Checks a clean push followed by a ref delete replays to `whole_repo_reachable == false`.
 fn assert_replay_after_delete(live: &Live) {
   for stepped in [false, true] {
@@ -4461,10 +4502,11 @@ fn assert_replay_after_delete(live: &Live) {
 
 /// R4 / Wave-4B Commit 1. Do: replay (both single-pass `replay_git` and stepped `GitReplay`) a
 /// clean single-ref push, a clean non-atomic 2-ref push, a push carrying an unreachable orphan
-/// blob, and a push followed by a ref delete. Expect: both replay paths recover identical exact
+/// blob, a push carrying an unreachable orphan commit followed by a clean FF push, and a push
+/// followed by a ref delete. Expect: both replay paths recover identical exact
 /// `whole_repo_reachable` (`true` on clean single-ref and completed non-atomic push, `false`
-/// mid-non-atomic push, `false` on orphan blob or delete) and exact `PackMeta` (`entry_count` and
-/// `has_external_ref_deltas`).
+/// mid-non-atomic push, `false` on orphan blob, orphan commit, or delete) and exact `PackMeta`
+/// (`entry_count` and `has_external_ref_deltas`).
 #[test]
 fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
   let mut live = Live::new();
@@ -4476,8 +4518,616 @@ fn replay_recovers_whole_repo_reachable_and_pack_meta_deterministically() {
   assert_replay_clean_single_ref(&live, u64::try_from(objects.len()).unwrap());
   assert_replay_non_atomic_two_ref();
   assert_replay_orphan_blob();
+  assert_replay_orphan_commit_stays_false_across_clean_push();
 
   live.push(&[], vec![(0, None)], 0).expect("delete");
   assert_eq!(live.records.len(), 2);
   assert_replay_after_delete(&live);
+}
+
+/// Polls until `pred` returns true on shard state or `limit` elapses, returning whether `pred`
+/// became true.
+async fn poll_until(
+  limit: std::time::Duration,
+  mut pred: impl FnMut(&mut ShardState) -> bool,
+) -> bool {
+  let deadline = slates_rt::futures::now_ns()
+    .saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX));
+  loop {
+    if on_state(&mut pred) {
+      return true;
+    }
+    if slates_rt::futures::now_ns() >= deadline {
+      return false;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Creates a VFS work on `green` editing `/a` and dispatches a recorded authored submit on `state`.
+fn submit_edit_recorded(
+  state: &mut ShardState,
+  green: slates_ipc::protocol::VolumeId,
+  serial: u32,
+) {
+  let ask = super::paths::tests::ask;
+  let made = ask(
+    state,
+    slates_ipc::protocol::RequestBody::CreateWork {
+      green,
+      name: format!("work-f1-{serial}"),
+    },
+  );
+  let slates_ipc::protocol::ReplyBody::WorkCreated { id: work, .. } = made else {
+    panic!("expected WorkCreated: {made:?}");
+  };
+  let edited = ask(
+    state,
+    slates_ipc::protocol::RequestBody::Edit {
+      work,
+      path: "/a".to_owned(),
+      at: 0,
+      delete_len: 0,
+      bytes: b"edit-".to_vec(),
+    },
+  );
+  assert!(
+    !matches!(edited, slates_ipc::protocol::ReplyBody::Refused { .. }),
+    "{edited:?}"
+  );
+  let id = slates_wire::request::RequestId {
+    client: 77,
+    sequence: serial,
+  };
+  let _ = crate::verbs::run_recorded_for_test(
+    state,
+    (77, id),
+    &owner(),
+    crate::identities::authored(work, "head-first edit"),
+  );
+}
+
+/// W4-B F1 (`event-driven`, `blast-radius`): a made commit whose version hits
+/// `OverPreviewStep::HeadFirst` (starting a `whole_build` with `parked` empty) must complete
+/// cleanly while a live Git fetch holds a `GitGeneration` fork, without `whole_build::drive`
+/// parking behind the fork or `made_before_step` busy-spinning.
+/// Do: push commit 1 to a Git repo, forget its kept head map so version 2 hits `HeadFirst`, hold a
+/// `GitGeneration` fork via `upload::hold_in`, submit a VFS work for version 2, and wait while the
+/// fork stays held.
+/// Expect: the `HeadFirst` build runs and the made commit lands (`head == 2`, `MADE >= 1`,
+/// `whole_build::BEGUN >= 1`) while the `GitGeneration` fork is still held.
+#[test]
+fn t_w4b_f1_head_first_made_commit_completes_while_git_fork_held() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, green) = super::paths::tests::git_made("f1-head-first").await;
+      let root = crate::verbs::to_db_volume(green);
+      let (objects, pushed) = commit_of(&[(b"a".to_vec(), b"one\n".to_vec())], &[], FIRST_DATE);
+      push_through_awaited(
+        (repository, root),
+        &objects,
+        (None, pushed, tree_of(&objects)),
+      )
+      .await;
+      // Forget version 1's map so version 2's preview hits `OverPreviewStep::HeadFirst`.
+      let (fork, begun_before, made_before) = on_state(|state| {
+        super::paths::forget_preview_head(state, root, 1);
+        let fork = super::upload::hold_in(state, repository, &owner()).expect("fork held");
+        let begun = state
+          .refusals
+          .get(super::paths::whole_build::BEGUN)
+          .copied()
+          .unwrap_or(0);
+        let made = state
+          .refusals
+          .get(super::commits::MADE)
+          .copied()
+          .unwrap_or(0);
+        submit_edit_recorded(state, green, 1);
+        (fork, begun, made)
+      });
+      // Safety timeout: fast failure (~2s) if parked/spinning, completes in <50ms when fixed.
+      let finished = poll_until(std::time::Duration::from_secs(2), |state| {
+        state.greens.get(&root).map(|g| g.head()) == Some(2)
+      })
+      .await;
+      let snapshot = on_state(|state| {
+        (
+          finished,
+          state.greens.get(&root).map(|g| g.head()),
+          state
+            .refusals
+            .get(super::paths::whole_build::BEGUN)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(begun_before),
+          state
+            .refusals
+            .get(super::commits::MADE)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(made_before),
+          state.vcs_stores.git_forks.contains_key(&repository),
+          super::paths::whole_build::building(state, root),
+        )
+      });
+      drop(fork);
+      snapshot
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (finished, head, begun, made, fork_still_held, still_building) = seen;
+  assert!(
+    finished,
+    "HeadFirst made commit must finish while GitGeneration fork is held: {seen:?}"
+  );
+  assert_eq!(head, Some(2));
+  assert!(begun >= 1, "HeadFirst must have started a whole_build");
+  assert_eq!(made, 1, "made commit must land while fork is held");
+  assert!(
+    fork_still_held,
+    "non-vacuity: fork remained live throughout"
+  );
+  assert!(!still_building);
+}
+
+/// Yields the current shard task `turns` times so any ready background tasks get polled.
+async fn yield_turns(turns: usize) {
+  for _ in 0..turns {
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Reads counter `name` from `state` (0 when absent).
+fn counter_of(state: &ShardState, name: &str) -> u64 {
+  state.refusals.get(name).copied().unwrap_or(0)
+}
+
+/// Whether `repository` still has underived versions on `state`.
+fn has_derivations_due(state: &ShardState, repository: RepositoryId) -> bool {
+  state
+    .vcs_stores
+    .git_ref(repository)
+    .is_some_and(|(_, store)| store.repository.derivations_due())
+}
+
+/// Creates a Git repo with one pushed commit whose version has underived reachability sets.
+async fn make_repo_with_derivation_due(
+  name: &str,
+) -> (RepositoryId, slates_ipc::protocol::VolumeId) {
+  let (repository, green) = super::paths::tests::git_made(name).await;
+  let root = crate::verbs::to_db_volume(green);
+  let (objects, pushed) = commit_of(
+    &[
+      (b"README".to_vec(), b"one\n".to_vec()),
+      (b"a".to_vec(), b"alpha\n".to_vec()),
+    ],
+    &[],
+    FIRST_DATE,
+  );
+  push_through_awaited(
+    (repository, root),
+    &objects,
+    (None, pushed, tree_of(&objects)),
+  )
+  .await;
+  assert!(
+    on_state(|state| has_derivations_due(state, repository)),
+    "pushed commit must leave derivations due"
+  );
+  (repository, green)
+}
+
+/// W4-B F2 test 1 (`tests-assert-behaviour`, `event-driven`): `derive_behind` must park
+/// event-driven while any `GitGeneration` fork is held (`BEHIND_DEFERRED >= 1`), remain parked
+/// while a second fork is still held, and wake and finish cleanly when the last fork drops.
+#[test]
+fn t_w4b_f2_derive_behind_parks_on_live_forks_and_wakes_on_last_drop() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, _) = make_repo_with_derivation_due("f2-park-wake").await;
+      let (fork1, fork2, deferred_before) = on_state(|state| {
+        let f1 = super::upload::hold_in(state, repository, &owner()).expect("fork 1");
+        let f2 = super::upload::hold_in(state, repository, &owner()).expect("fork 2");
+        let before = counter_of(state, super::git_derive::BEHIND_DEFERRED);
+        super::git_derive::derive_behind(state, repository);
+        (f1, f2, before)
+      });
+      let parked = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::git_derive::BEHIND_DEFERRED) > deferred_before
+      })
+      .await;
+      // Shape: 16 yields prove the parked task takes no turn while forks stay held.
+      yield_turns(16).await;
+      let while_two = on_state(|state| {
+        (
+          super::git_derive::behind_and_under_way(state, repository).0,
+          has_derivations_due(state, repository),
+        )
+      });
+      drop(fork1);
+      yield_turns(16).await;
+      let while_one = on_state(|state| {
+        (
+          super::git_derive::behind_and_under_way(state, repository).0,
+          has_derivations_due(state, repository),
+        )
+      });
+      drop(fork2);
+      let resumed = poll_until(std::time::Duration::from_secs(5), |state| {
+        !super::git_derive::behind_and_under_way(state, repository).0
+      })
+      .await;
+      let after = on_state(|state| {
+        (
+          counter_of(state, super::git_derive::BEHIND_DEFERRED).saturating_sub(deferred_before),
+          has_derivations_due(state, repository),
+        )
+      });
+      (parked, while_two, while_one, resumed, after)
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (parked, while_two, while_one, resumed, (deferred, due_after)) = seen;
+  assert!(parked, "derive_behind must park while forks are held");
+  assert_eq!(while_two, (true, true), "must stay parked with two forks");
+  assert_eq!(while_one, (true, true), "must stay parked with one fork");
+  assert!(resumed, "dropping last fork must wake derive_behind");
+  assert!(deferred >= 1, "BEHIND_DEFERRED non-vacuity counter moved");
+  assert!(!due_after, "derive_behind must finish all due derivations");
+}
+
+/// W4-B F2 test 2 (`tests-assert-behaviour`, `event-driven`): a foreground `derive_for_read`
+/// arriving while `derive_behind` is parked behind a live fork must wake `derive_behind` and hand
+/// off cleanly (`BEHIND_HANDED >= 1`), finishing derivation even while the fork stays held.
+#[test]
+fn t_w4b_f2_derive_for_read_wakes_and_hands_off_parked_derive_behind() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, _) = make_repo_with_derivation_due("f2-handoff").await;
+      let (fork, deferred_before, handed_before) = on_state(|state| {
+        let fork = super::upload::hold_in(state, repository, &owner()).expect("fork");
+        let deferred = counter_of(state, super::git_derive::BEHIND_DEFERRED);
+        let handed = counter_of(state, super::git_derive::BEHIND_HANDED);
+        super::git_derive::derive_behind(state, repository);
+        (fork, deferred, handed)
+      });
+      let parked = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::git_derive::BEHIND_DEFERRED) > deferred_before
+      })
+      .await;
+      super::git_derive::derive_for_read(repository).await;
+      let ended = poll_until(std::time::Duration::from_secs(5), |state| {
+        !super::git_derive::behind_and_under_way(state, repository).0
+      })
+      .await;
+      let result = on_state(|state| {
+        (
+          parked,
+          ended,
+          counter_of(state, super::git_derive::BEHIND_DEFERRED).saturating_sub(deferred_before),
+          counter_of(state, super::git_derive::BEHIND_HANDED).saturating_sub(handed_before),
+          has_derivations_due(state, repository),
+          state.vcs_stores.git_forks.contains_key(&repository),
+        )
+      });
+      drop(fork);
+      result
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (parked, ended, deferred, handed, due_after, fork_held) = seen;
+  assert!(parked && ended);
+  assert!(deferred >= 1, "BEHIND_DEFERRED must move");
+  assert!(handed >= 1, "BEHIND_HANDED must move on reader handoff");
+  assert!(!due_after, "reader must finish due derivations");
+  assert!(fork_held, "non-vacuity: fork stayed live during handoff");
+}
+
+/// W4-B F2 test 3 (`tests-assert-behaviour`, `event-driven`): `git_derive::abandon` while
+/// `derive_behind` is parked behind a live fork must wake and terminate the background task cleanly
+/// without waiting for the fork to drop.
+#[test]
+fn t_w4b_f2_abandon_wakes_and_ends_parked_derive_behind() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, _) = make_repo_with_derivation_due("f2-abandon").await;
+      let (fork, deferred_before) = on_state(|state| {
+        let fork = super::upload::hold_in(state, repository, &owner()).expect("fork");
+        let deferred = counter_of(state, super::git_derive::BEHIND_DEFERRED);
+        super::git_derive::derive_behind(state, repository);
+        (fork, deferred)
+      });
+      let parked = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::git_derive::BEHIND_DEFERRED) > deferred_before
+      })
+      .await;
+      on_state(|state| super::git_derive::abandon(state, repository));
+      let ended = poll_until(std::time::Duration::from_secs(5), |state| {
+        super::git_derive::behind_and_under_way(state, repository) == (false, false)
+      })
+      .await;
+      let result = on_state(|state| {
+        (
+          parked,
+          ended,
+          counter_of(state, super::git_derive::BEHIND_DEFERRED).saturating_sub(deferred_before),
+          super::git_derive::behind_and_under_way(state, repository),
+          state.vcs_stores.git_forks.contains_key(&repository),
+        )
+      });
+      drop(fork);
+      result
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (parked, ended, deferred, behind_state, fork_held) = seen;
+  assert!(parked && ended);
+  assert!(deferred >= 1, "BEHIND_DEFERRED must move");
+  assert_eq!(behind_state, (false, false));
+  assert!(fork_held, "non-vacuity: fork stayed live during abandon");
+}
+
+/// W4-B F2 test 4 (`tests-assert-behaviour`, `event-driven`): `whole_build::drive` parked behind a
+/// live `git_fork` must stay paused (`SLICES == 0`) while `parked` is empty, and wake immediately
+/// when a VFS submit arrives and calls `whole_build::park()`, finishing both the build and the
+/// submit while the fork stays held.
+#[test]
+fn t_w4b_f2_whole_build_parked_on_live_fork_wakes_on_vfs_submit_park() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, green) = super::paths::tests::git_made("f2-build-park").await;
+      let root = crate::verbs::to_db_volume(green);
+      let (fork, slices_before, parked_before) = on_state(|state| {
+        let fork = super::upload::hold_in(state, repository, &owner()).expect("fork");
+        (
+          fork,
+          counter_of(state, super::paths::whole_build::SLICES),
+          counter_of(state, super::paths::whole_build::PARKED),
+        )
+      });
+      let (objects, pushed) = commit_of(
+        &[
+          (b"a".to_vec(), b"alpha\n".to_vec()),
+          (b"b".to_vec(), b"beta\n".to_vec()),
+          (b"c".to_vec(), b"gamma\n".to_vec()),
+        ],
+        &[],
+        FIRST_DATE,
+      );
+      push_unsettled_awaited(
+        (repository, root),
+        &objects,
+        (None, pushed, tree_of(&objects)),
+      )
+      .await;
+      // Shape: 16 yields prove `whole_build::drive` stays parked behind the live fork with 0 slices.
+      yield_turns(16).await;
+      let paused = on_state(|state| {
+        (
+          super::paths::whole_build::building(state, root),
+          counter_of(state, super::paths::whole_build::SLICES).saturating_sub(slices_before),
+        )
+      });
+      on_state(|state| submit_edit_recorded(state, green, 1));
+      let finished = poll_until(std::time::Duration::from_secs(5), |state| {
+        state.greens.get(&root).map(|g| g.head()) == Some(2)
+      })
+      .await;
+      let after = on_state(|state| {
+        (
+          finished,
+          super::paths::whole_build::building(state, root),
+          counter_of(state, super::paths::whole_build::PARKED).saturating_sub(parked_before),
+          counter_of(state, super::paths::whole_build::SLICES).saturating_sub(slices_before),
+          state.vcs_stores.git_forks.contains_key(&repository),
+        )
+      });
+      drop(fork);
+      (paused, after)
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (
+    (building_while_paused, slices_while_paused),
+    (finished, still_building, parked, slices, fork_held),
+  ) = seen;
+  assert!(
+    building_while_paused && slices_while_paused == 0,
+    "whole_build::drive must park with 0 slices while fork is held and parked is empty"
+  );
+  assert!(finished && !still_building, "submit park() must wake drive");
+  assert!(parked >= 1, "PARKED non-vacuity counter must move");
+  assert!(slices >= 1, "SLICES must move once woken");
+  assert!(fork_held, "non-vacuity: fork stayed live throughout");
+}
+
+/// Appends branch `branch_name` at `head` with `objects` onto `repository` off `root` version 0.
+async fn push_branch_off_root(
+  (repository, root): (RepositoryId, DbVolumeId),
+  branch_name: &str,
+  objects: &[Brought],
+  head: ObjectId,
+) {
+  let mut sealed = on_state(|state| {
+    begun(state, repository, objects)
+      .seal(state)
+      .expect("seal branch")
+  });
+  landed_unless_empty(&mut sealed).await;
+  let change = vec![BranchChange::Create {
+    name: branch_name.to_owned(),
+    from: root,
+    version: 0,
+    work: None,
+  }];
+  let mv = [(Target::Created(branch_name.to_owned()), Some(head))];
+  on_state(|state| {
+    crate::repository::push::push_sealed(
+      state,
+      (&owner(), repository),
+      (change, None),
+      EntryParts::default(),
+      (&mut sealed, &mv),
+    )
+    .expect("branch appended");
+    sealed.abandon(state);
+  });
+}
+
+/// Pushes a multi-branch repository with separate landed packs and lets go all landed pack
+/// windows, returning `(repository, window_ids)` so callers can observe `derive_behind`
+/// read-through and release-on-park behavior.
+async fn setup_away_multi_branch_repo(name: &str) -> (RepositoryId, Vec<slates_vcs::ContentId>) {
+  let (repository, green) = super::paths::tests::git_made(name).await;
+  let root = crate::verbs::to_db_volume(green);
+  let window = on_state(|state| {
+    state
+      .vcs_stores
+      .content()
+      .map_or(1 << 18, slates_vcs::ContentStore::window)
+  });
+  let big_a: Vec<u8> = (0..window + 128)
+    .map(|i| u8::try_from(i % 251).unwrap())
+    .collect();
+  let (objs_a, head_a) = commit_of(&[(b"a".to_vec(), big_a)], &[], FIRST_DATE);
+  push_through_awaited(
+    (repository, root),
+    &objs_a,
+    (None, head_a, tree_of(&objs_a)),
+  )
+  .await;
+  // Shape: 4 extra branches in separate landed packs guarantee multiple away bring-backs.
+  for idx in 0_u64..4 {
+    let payload: Vec<u8> = (0..window + 128)
+      .map(|i| u8::try_from((i + usize::try_from(idx).unwrap() * 13 + 7) % 241).unwrap())
+      .collect();
+    let file = format!("f{idx}").into_bytes();
+    let (objs, head) = commit_of(&[(file, payload)], &[], FIRST_DATE + 10 + idx);
+    push_branch_off_root((repository, root), &format!("topic-{idx}"), &objs, head).await;
+  }
+
+  let windows = on_state(|state| {
+    let here = state.shard;
+    let packs: Vec<(slates_vcs::ContentId, u64)> = state
+      .vcs_stores
+      .git_ref(repository)
+      .map(|(_, store)| store.repository.packs().collect())
+      .unwrap_or_default();
+    let mut ids = Vec::new();
+    for (pack, len) in &packs {
+      super::let_go_landed_pack_among(state, pack, &[here]);
+      if let Some(content) = state.vcs_stores.content() {
+        let w = u64::try_from(content.window()).unwrap_or(1).max(1);
+        for idx in 0..len.div_ceil(w) {
+          if let Some((wid, _, _)) = content.window_holding(pack, *len, idx * w) {
+            ids.push(wid);
+          }
+        }
+      }
+    }
+    ids
+  });
+  (repository, windows)
+}
+
+/// W4-B F3 (`never-trade-functionality`): `derive_behind` must drop its `Reading` pin, release its
+/// `BroughtBack` pack windows (`WRITE_PATH_LET_GO`), and release idle `reading.recent` before
+/// parking behind a live `GitGeneration` fork, then resume cleanly once the fork drops.
+#[test]
+fn t_w4b_f3_derive_behind_releases_windows_before_parking() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repository, windows) = setup_away_multi_branch_repo("f3-release-on-park").await;
+      assert!(!windows.is_empty());
+      let all_away_before = on_state(|state| {
+        state
+          .vcs_stores
+          .content()
+          .is_some_and(|c| windows.iter().all(|w| c.is_away(w)))
+      });
+      assert!(all_away_before, "pack windows must start away");
+      let (brought_before, let_go_before, deferred_before) = on_state(|state| {
+        let b = counter_of(state, super::read_through::BROUGHT_BACK);
+        let l = counter_of(state, super::read_through::WRITE_PATH_LET_GO);
+        let d = counter_of(state, super::git_derive::BEHIND_DEFERRED);
+        super::git_derive::derive_behind(state, repository);
+        (b, l, d)
+      });
+      // Wait for at least one window bring-back while other packs remain away, then hold fork.
+      let brought_one = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::read_through::BROUGHT_BACK) > brought_before
+      })
+      .await;
+      let fork =
+        on_state(|state| super::upload::hold_in(state, repository, &owner()).expect("fork"));
+      let parked = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::git_derive::BEHIND_DEFERRED) > deferred_before
+      })
+      .await;
+      let while_parked = on_state(|state| {
+        let resident = state.vcs_stores.content().map_or(usize::MAX, |c| {
+          windows.iter().filter(|w| !c.is_away(w)).count()
+        });
+        (
+          resident,
+          counter_of(state, super::read_through::WRITE_PATH_LET_GO).saturating_sub(let_go_before),
+          counter_of(state, super::git_derive::BEHIND_DEFERRED).saturating_sub(deferred_before),
+          super::git_derive::behind_and_under_way(state, repository).0,
+        )
+      });
+      drop(fork);
+      let finished = poll_until(std::time::Duration::from_secs(5), |state| {
+        !super::git_derive::behind_and_under_way(state, repository).0
+      })
+      .await;
+      let due_after = on_state(|state| has_derivations_due(state, repository));
+      (brought_one, parked, while_parked, finished, due_after)
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (
+    brought_one,
+    parked,
+    (resident_while_parked, let_go_moved, deferred_moved, behind_while_parked),
+    finished,
+    due_after,
+  ) = seen;
+  assert!(brought_one && parked && finished);
+  assert!(
+    deferred_moved >= 1 && behind_while_parked,
+    "non-vacuity: derive_behind must actually park mid-derivation after bringing back a window"
+  );
+  assert_eq!(
+    resident_while_parked, 0,
+    "all brought-back windows must be released before parking (zero resident)"
+  );
+  assert!(
+    let_go_moved >= 1,
+    "WRITE_PATH_LET_GO non-vacuity counter must move BEFORE derive_behind ends"
+  );
+  assert!(!due_after, "derive_behind must finish after fork drops");
 }

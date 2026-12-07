@@ -2208,8 +2208,13 @@ fn one_round_skips_underived_versions_and_falls_back_cleanly() {
   repository.release(&mut store).unwrap();
 }
 
-/// Encodes a protocol v2 `fetch` request body for tests.
-fn v2_fetch_request(wants: &[ObjectId], filter: Option<&str>, ofs_delta: bool) -> Vec<u8> {
+/// Encodes a protocol v2 `fetch` request body for tests, with optional `have` lines.
+fn v2_fetch_request_with_haves(
+  wants: &[ObjectId],
+  haves: &[ObjectId],
+  filter: Option<&str>,
+  ofs_delta: bool,
+) -> Vec<u8> {
   let mut req = Vec::new();
   crate::pktline::write(crate::pktline::Packet::Data(b"command=fetch\n"), &mut req).unwrap();
   crate::pktline::write(
@@ -2229,9 +2234,18 @@ fn v2_fetch_request(wants: &[ObjectId], filter: Option<&str>, ofs_delta: bool) -
     let line = format!("want {want}\n");
     crate::pktline::write(crate::pktline::Packet::Data(line.as_bytes()), &mut req).unwrap();
   }
+  for have in haves {
+    let line = format!("have {have}\n");
+    crate::pktline::write(crate::pktline::Packet::Data(line.as_bytes()), &mut req).unwrap();
+  }
   crate::pktline::write(crate::pktline::Packet::Data(b"done\n"), &mut req).unwrap();
   crate::pktline::write(crate::pktline::Packet::Flush, &mut req).unwrap();
   req
+}
+
+/// Encodes a protocol v2 `fetch` request body for tests.
+fn v2_fetch_request(wants: &[ObjectId], filter: Option<&str>, ofs_delta: bool) -> Vec<u8> {
+  v2_fetch_request_with_haves(wants, &[], filter, ofs_delta)
 }
 
 /// Drives `upload::serve_in_turns` to completion, returning the raw pack bytes and final
@@ -2333,6 +2347,8 @@ struct TrapFixture {
   b1: Made,
   t1: Made,
   c1: Made,
+  b2: Made,
+  t2: Made,
   c2: Made,
   pack1: Vec<u8>,
   full_objs: BTreeSet<ObjectId>,
@@ -2368,6 +2384,8 @@ impl TrapFixture {
       b1,
       t1,
       c1,
+      b2,
+      t2,
       c2,
       pack1,
       full_objs,
@@ -2696,11 +2714,127 @@ fn assert_orphan_pack_exclusion(fx: &TrapFixture, visible_all: &[crate::store::N
   repo_o.release(&mut st_o).unwrap();
 }
 
+/// Verifies `object:type={blob,tree,tag}` parity between Path B and the negotiation slow path
+/// (forced by an unknown `have`), matching Git 2.56.1's `NOT_USER_GIVEN` rule: wanted tip commits
+/// and wanted tag chains (plus their peeled commit) are always included when sent, while
+/// `have c2` omits `c2` from the pack.
+fn assert_object_type_path_b_matches_slow_path(
+  fx: &TrapFixture,
+  repo: &Repository,
+  st: &ContentStore,
+  visible_all: &[crate::store::NamedRef<'_>],
+) {
+  let unknown = blob(fx.format, b"unknown-have-forcing-slow-path\n").id;
+  let all_objs = unpack_ids_and_kinds(fx.format, &fx.pack1);
+  let cases = [
+    ("object:type=blob", Kind::Blob),
+    ("object:type=tree", Kind::Tree),
+    ("object:type=tag", Kind::Tag),
+  ];
+  for (spec, kept_kind) in cases {
+    let mut expected: BTreeSet<ObjectId> = all_objs
+      .iter()
+      .filter(|(_, kind)| *kind == kept_kind)
+      .map(|(id, _)| *id)
+      .collect();
+    expected.insert(fx.c2.id);
+    let (fast, fast_c) = run_v2_clone(
+      repo,
+      st,
+      visible_all,
+      &v2_fetch_request(&[fx.c2.id], Some(spec), true),
+    );
+    let (slow, slow_c) = run_v2_clone(
+      repo,
+      st,
+      visible_all,
+      &v2_fetch_request_with_haves(&[fx.c2.id], &[unknown], Some(spec), true),
+    );
+    assert_eq!(fast_c.whole_repo_filtered_clones, 1, "{spec}: Path B");
+    assert_eq!(slow_c.whole_repo_filtered_clones, 0, "{spec}: slow path");
+    assert_eq!(unpacked_id_set(fx.format, &fast), expected, "{spec} fast");
+    assert_eq!(unpacked_id_set(fx.format, &slow), expected, "{spec} slow");
+  }
+  assert_object_type_wanted_tag_peels_to_sent_commit(fx);
+}
+
+/// Verifies `object:type=blob` parity for a wanted annotated tag pointing to a commit: Path B and
+/// the slow path both send tag + peeled commit + blobs, whereas adding `have c2` sends only the
+/// tag (matching `git 2.56.1` `pack-objects --revs`).
+fn assert_object_type_wanted_tag_peels_to_sent_commit(fx: &TrapFixture) {
+  let zero = ObjectId::null(fx.format);
+  let tag_text = format!(
+    "object {}\ntype commit\ntag v1\ntagger A U Thor <author@example.com> 1700000030 +0000\n\nrelease\n",
+    fx.c2.id
+  );
+  let tag = made(fx.format, Kind::Tag, tag_text.into_bytes());
+  let pack = test_pack_bytes(
+    fx.format,
+    &[
+      (Kind::Blob, &fx.b1.content),
+      (Kind::Tree, &fx.t1.content),
+      (Kind::Commit, &fx.c1.content),
+      (Kind::Blob, &fx.b2.content),
+      (Kind::Tree, &fx.t2.content),
+      (Kind::Commit, &fx.c2.content),
+      (Kind::Tag, &tag.content),
+    ],
+    &[],
+  );
+  let mut st = store_with_budget();
+  let mut repo = Repository::new(fx.format);
+  let _ = commit_single_ref_pack(
+    &mut st,
+    &mut repo,
+    &pack,
+    1,
+    crate::receive::Command {
+      old: zero,
+      new: tag.id,
+      name: b"refs/tags/v1".to_vec(),
+    },
+  );
+  let refs = [crate::store::NamedRef {
+    name: b"refs/tags/v1",
+    green: 1,
+  }];
+  let unknown = blob(fx.format, b"unknown-tag-have\n").id;
+  let (fast, fast_c) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request(&[tag.id], Some("object:type=blob"), true),
+  );
+  let (slow, slow_c) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request_with_haves(&[tag.id], &[unknown], Some("object:type=blob"), true),
+  );
+  let (had, _) = run_v2_clone(
+    &repo,
+    &st,
+    &refs,
+    &v2_fetch_request_with_haves(&[tag.id], &[fx.c2.id], Some("object:type=blob"), true),
+  );
+  let expected: BTreeSet<ObjectId> = [fx.b1.id, fx.b2.id, fx.c2.id, tag.id].into_iter().collect();
+  assert_eq!(fast_c.whole_repo_filtered_clones, 1);
+  assert_eq!(slow_c.whole_repo_filtered_clones, 0);
+  assert_eq!(unpacked_id_set(fx.format, &fast), expected);
+  assert_eq!(unpacked_id_set(fx.format, &slow), expected);
+  assert_eq!(
+    unpacked_id_set(fx.format, &had),
+    [tag.id].into_iter().collect(),
+    "have c2 must omit peeled commit even when wanted via tag"
+  );
+  repo.release(&mut st).unwrap();
+}
+
 /// R4 / Wave-4B Commit 2 (Traps 1, 2, 3, 5, 6, 7). Do: exercise Path A (direct verified pack
-/// stream), Path B (`--filter=blob:none` via `Repository::kinds` + sequential `OrderScan` + 0-lookup
-/// `Stage::Loose`), multi-pack, `!ofs-delta`, evicted `Away` pack window, orphan object, force-push,
-/// ref delete, and `PolicyHidden` ref omission. Expect: exact object sets and non-vacuity counters
-/// on every path with zero leaks.
+/// stream), Path B (`--filter=blob:none` and `object:type={blob,tree,tag}` via `Repository::kinds`,
+/// sequential `OrderScan`, and 0-lookup `Stage::Loose`), multi-pack, `!ofs-delta`, evicted `Away`
+/// pack window, orphan object, force-push, ref delete, and `PolicyHidden` ref omission. Expect:
+/// exact object sets and non-vacuity counters on every path with zero leaks.
 #[test]
 fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all_traps() {
   let fx = TrapFixture::build(ObjectFormat::Sha1);
@@ -2725,6 +2859,7 @@ fn whole_repo_direct_pack_and_filtered_clone_preserve_exact_semantics_across_all
   }];
 
   assert_single_pack_paths_and_no_ofs_delta(&fx, &repo, &st, &visible_all);
+  assert_object_type_path_b_matches_slow_path(&fx, &repo, &st, &visible_all);
   assert_no_ofs_delta_bypasses_path_a(&fx, &repo, &st, &visible_all);
   assert_evicted_away_window_resumes_path_a(&fx, &repo, &mut st, &visible_all);
   assert_multipack_hidden_ref_and_force_push_traps(&fx, &mut repo, &mut st, &visible_all);

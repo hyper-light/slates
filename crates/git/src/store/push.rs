@@ -172,7 +172,11 @@ impl PushReachabilityScan {
     None
   }
 
-  /// Collects all unreferenced ids from `self.ids`, bounded by `self.room`.
+  /// Collects all unreferenced zero-indegree ids from `self.ids`, bounded by `self.room`.
+  /// Unlike live [`crate::receive::connect::Walk::reachability`], replay intentionally retains
+  /// zero-indegree roots outside a single record's moves in `Repository::whole_repo_reachable`'s
+  /// `uncovered` set because `Record` v6 splits non-atomic multi-ref pushes across one pack-bearing
+  /// record plus subsequent pack-less move records.
   fn finish(&self) -> PushReachability {
     let mut admission = Admission::new(self.room);
     let mut roots = Vec::new();

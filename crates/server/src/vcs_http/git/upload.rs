@@ -894,11 +894,12 @@ impl<L: StoreLender> Upload<L> {
     .unwrap_or(floor)
   }
 
-  /// Derived live-turn byte ceiling aligned to whole Git pkt-lines (`MAX_LEN`): matches the
-  /// `LOOK_AHEAD_WINDOWS` content-store window batch brought resident ahead of each turn (e.g.
-  /// `2 × 256 KiB = 524,288 B` -> `8 × 65,520 B = 524,160 B` so a turn drains both look-ahead
-  /// windows without overrunning by 128 B into an unfetched 3rd window), falling back to
-  /// [`Self::cached_chunk_bytes`] when no shard content store is mounted.
+  /// Derived live-turn byte ceiling aligned to whole Git pkt-lines (`MAX_LEN`): caps each
+  /// owner-shard streaming turn at the largest whole-packet multiple not exceeding one
+  /// `LOOK_AHEAD_WINDOWS` content-store window batch (e.g. `2 × 256 KiB = 524,288 B` ->
+  /// `8 × 65,520 B = 524,160 B`), bounding per-turn wire output to the look-ahead window budget
+  /// while framing complete pkt-lines, falling back to [`Self::cached_chunk_bytes`] when no shard
+  /// content store is mounted.
   fn live_turn_target_bytes(&self) -> usize {
     let look_ahead_bytes = crate::state::with_state(|state| {
       state.vcs_stores.content().map(|content| {

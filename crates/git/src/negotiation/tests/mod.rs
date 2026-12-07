@@ -920,11 +920,12 @@ fn oracle_listed_haves(graph: &TestGraph, haves: &[ObjectId]) -> Vec<u32> {
   listed
 }
 
-/// A walked want: its chain of tags and, when it ends at a tree or blob, that object, chosen; a wanted tree's entries
-/// queued at depth 0.
+/// A walked want: its chain of tags and, when it ends at a tree, blob, or sent commit (git's
+/// `NOT_USER_GIVEN` rule), that object, chosen; a wanted tree's entries queued at depth 0.
 fn oracle_want(
   graph: &TestGraph,
   want: u32,
+  sent: &BTreeSet<u32>,
   chosen: &mut BTreeSet<u32>,
   roots: &mut Vec<(u32, u64)>,
 ) {
@@ -946,7 +947,12 @@ fn oracle_want(
         chosen.insert(current);
         return;
       }
-      Kind::Commit => return,
+      Kind::Commit => {
+        if sent.contains(&current) {
+          chosen.insert(current);
+        }
+        return;
+      }
     }
   }
 }
@@ -1106,7 +1112,7 @@ fn oracle_objects(
     .map(|commit| (graph.objects[at(*commit)].tree, 0))
     .collect();
   for want in walk_wants {
-    oracle_want(graph, *want, &mut chosen, &mut roots);
+    oracle_want(graph, *want, &sent, &mut chosen, &mut roots);
   }
   let sparse = match filter {
     Some(Filter::SparseOid(_)) => asks.sparse.as_ref(),
