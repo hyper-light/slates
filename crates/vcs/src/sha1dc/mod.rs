@@ -13,29 +13,37 @@
 //! uniform random blocks (95.26% return `ubc_mask == 0`).
 //!
 //! This module splits every 64-byte block along that boundary with **zero `unsafe`** in `slates`:
-//! 1. [`ubc`] expands only `W[0..65]` (the highest word `ubc_check` reads is `W[64]`) eight blocks at a time in
-//!    8-lane `[u32; 8]` arrays (`2 × u32x4` NEON/SSE registers per word, lazily allocated only when at least
-//!    [`OCTET_BLOCKS`] full blocks are present) so LLVM auto-vectorizes the message schedule and Stage 1 bit-condition
-//!    filters into 128-bit SIMD.
-//! 2. Contiguous zero-mask runs (95.26% of blocks, averaging ~20 blocks / ~1.3 KiB per run so data stays L1-hot) feed
-//!    directly into `sha1::block_api::compress` (RustCrypto `sha1 0.11.0`), which dispatches at run time to ARMv8
-//!    `vsha1c/p/m/su0/su1`, x86 SHA-NI, or scalar fallback (paired under `#[cfg(miri)]` via [`compress_clean_blocks`]
-//!    with canonical scalar `recompress::compress_block` because Miri does not emulate `llvm.aarch64.crypto.sha1h`).
-//! 3. Only the 4.74% of single blocks with `ubc_mask != 0` run [`recompress::compress_and_check`] starting from
+//! 1. [`bitslice`] processes full 64-block (`4 KiB`, `u64::BITS`) chunks on `>= 4 KiB` inputs using a hybrid
+//!    128-bit NEON (`add`/`shl`/`ushr`/`bif`/`sli`) + 4-instruction `u64` XOR-swap transpose (`3.95 ns/blk`), a
+//!    17-word linearized rolling bit-plane ring (`p = (bit + 20) & 31`, `3.7 KiB` ring + `2.8 KiB` UBC tail,
+//!    evaluating only the `843` live planes instead of `1,568`, `2.96 ns/blk`), and exact branchless 32-DV
+//!    bit-sliced evaluation (`0.42 ns/blk`, zero Stage 2 refinement) — cutting UBC from `21.85 ns/blk` to
+//!    `7.37 ns/blk` and pushing `200 KiB` throughput from `1,390 MB/s` to `2,027 MB/s` (`+45.9%`).
+//! 2. [`ubc`] handles `< 4 KiB` remainders via zero-spill 4-lane 128-bit NEON (`Quad([u32; 4])`, `OCTET_BLOCKS = 8`)
+//!    and 4-wide `rotl2` single-block expansion (`check_one`), keeping `64 B` (`~941 MB/s`) and `512 B`
+//!    (`~1,400–1,478 MB/s`) scratch-free and unregressed.
+//! 3. Contiguous zero-mask runs (95.26% of blocks, coalesced across 64-block chunk boundaries) feed directly into
+//!    `sha1::block_api::compress` (RustCrypto `sha1 0.11.0`), dispatching at run time to ARMv8 `vsha1c/p/m/su0/su1`,
+//!    x86 SHA-NI, or scalar fallback (paired under `#[cfg(miri)]` via [`compress_clean_blocks`] with canonical scalar
+//!    `recompress::compress_block` because Miri does not emulate `llvm.aarch64.crypto.sha1h`).
+//! 4. Only the 4.74% of single blocks with `ubc_mask != 0` run [`recompress::compress_and_check`] starting from
 //!    the exact incoming chaining state `ihv`, capturing rounds 58 and 65 and running Stevens's backward/forward
 //!    recompression for each set bit in `ubc_mask`.
 //!
 //! **What was rejected.** Whole-object fallback (running hardware SHA-1 first and falling back to scalar `sha1-checked`
 //! whenever any block in the object had `ubc_mask != 0`) was ruled out by probability before coding: at 4.74% per
 //! block, an 80–150 KiB Mercurial manifest (1,300–2,400 blocks) triggers at least one block with probability > 99.999%,
-//! giving zero speedup on large objects. Four-lane `[u32; 4]` (924 MB/s vs 1,363 MB/s for 8-lane), `if`-branching
-//! Stage 1 (breaks LLVM SLP), and raw NEON intrinsics without `unsafe` (E0133) were also measured and rejected.
+//! giving zero speedup on large objects. Pure `[u64; 2]` scalarized 6-stage transpose (`12,032` insns, `10.1 ns/blk`),
+//! unrolled `u16x8`/`u32x4` transpose (`16,103` insns/tile, `86.4 ns/blk`), byte-indexed `trn1_*` (`6,704` insns,
+//! `5.39 ns/blk`), split `expand_lo`/`expand_hi` (`4.32` vs `2.96 ns/blk`), and raw NEON intrinsics without `unsafe`
+//! (E0133) were also measured and rejected.
 //!
 //! **Oracle.** Held bit-for-bit against both `sha1-checked` and an in-tree 32-DV reference oracle across golden
-//! vectors, SHAttered-1/2 (including `>= 512`-byte inputs driving the 8-lane path), boundary lengths, arbitrary
-//! streaming chunk splits, all 32 disturbance vectors, all 32 UBC mask bits, unperturbed round-58/65 recompression,
-//! and proptest histories, with non-vacuity counters proving the 8-lane path, hardware fast path, and recompression
-//! slow path all execute.
+//! vectors, SHAttered-1/2 (including `>= 512 B`, `>= 4 KiB`, and `>= 8 KiB` inputs driving the octet and 64-block
+//! bit-sliced paths), boundary lengths (`256 B`, `512 B`, `4,096 B ± 64 B`, `8,192 B ± 64 B`), arbitrary streaming
+//! chunk splits, all 32 disturbance vectors, all 32 UBC mask bits at every lane offset `0..64`, unperturbed
+//! round-58/65 recompression, and proptest histories, with non-vacuity counters proving the 64-block bit-sliced,
+//! 8-block octet, hardware fast, and recompression slow paths all execute.
 //!
 //! **Upstream attribution.** The UBC filter and disturbance-vector tables translate Marc Stevens & Dan Shumow's
 //! `sha1collisiondetection` (`lib/ubc_check.c`, `lib/sha1.c`):
@@ -73,6 +81,7 @@
 //! SOFTWARE.
 //! ```
 
+mod bitslice;
 mod recompress;
 mod ubc;
 
@@ -139,6 +148,8 @@ pub struct Hasher {
   recompressed_blocks: u64,
   #[cfg(test)]
   octet_batches: u64,
+  #[cfg(test)]
+  bitslice_batches: u64,
 }
 
 impl Default for Hasher {
@@ -163,6 +174,8 @@ impl Hasher {
       recompressed_blocks: 0,
       #[cfg(test)]
       octet_batches: 0,
+      #[cfg(test)]
+      bitslice_batches: 0,
     }
   }
 
@@ -232,17 +245,64 @@ impl Hasher {
     }
   }
 
-  /// Processes a slice of complete 64-byte blocks: eight-block NEON/SSE SIMD UBC filtering when at least
-  /// [`OCTET_BLOCKS`] blocks are present, routing contiguous zero-mask runs directly to hardware SHA-1 compression
-  /// and passing already-expanded `W[0..57]` schedules straight to exact single-block recompression for triggered lanes.
+  /// Processes a slice of complete 64-byte blocks: 64-block bit-sliced UBC filtering when at least
+  /// [`bitslice::BITSLICE_BLOCKS`] (`4 KiB`) blocks are present, falling through to eight-block 4-lane SIMD octets
+  /// and single-block trailing filtering for the `< 4 KiB` remainder.
   fn process_blocks(&mut self, blocks: &[[u8; BLOCK_LEN]]) {
-    let (octets, trailing) = blocks.as_chunks::<OCTET_BLOCKS>();
+    let (batches, rest) = blocks.as_chunks::<{ bitslice::BITSLICE_BLOCKS }>();
+    if !batches.is_empty() {
+      self.process_bitsliced(blocks, batches);
+    }
+    let (octets, trailing) = rest.as_chunks::<OCTET_BLOCKS>();
     if !octets.is_empty() {
-      self.process_octets(blocks, octets);
+      self.process_octets(rest, octets);
     }
     if !trailing.is_empty() {
       self.process_trailing(trailing);
     }
+  }
+
+  /// Processes one or more full 64-block (`4 KiB`) chunks via 64-lane `u64` bit-sliced UBC filtering, reusing one
+  /// 6.5 KiB L1D-resident [`bitslice::BitSliceScratch`] across every chunk and coalescing contiguous zero-mask runs
+  /// directly across chunk boundaries into hardware SHA-1 compression.
+  #[inline(never)]
+  fn process_bitsliced(
+    &mut self,
+    blocks: &[[u8; BLOCK_LEN]],
+    batches: &[[[u8; BLOCK_LEN]; bitslice::BITSLICE_BLOCKS]],
+  ) {
+    let mut clean_start: usize = 0;
+    let mut scratch = bitslice::BitSliceScratch::new();
+
+    for (batch_index, batch) in batches.iter().enumerate() {
+      #[cfg(test)]
+      {
+        self.bitslice_batches = self.bitslice_batches.saturating_add(1);
+      }
+      let (dv, any) = bitslice::check_64(batch, &mut scratch);
+      if any == 0 {
+        continue;
+      }
+      let base = batch_index.saturating_mul(bitslice::BITSLICE_BLOCKS);
+      let mut remaining = any;
+      while remaining != 0 {
+        let lane_u32 = remaining.trailing_zeros();
+        remaining &= remaining.wrapping_sub(1);
+        let Ok(lane) = usize::try_from(lane_u32) else {
+          continue;
+        };
+        let block_index = base.saturating_add(lane);
+        self.flush_clean_run(blocks, clean_start, block_index);
+        if let Some(block) = batch.get(lane) {
+          let mask = bitslice::lane_mask(&dv, lane_u32);
+          self.process_triggered(block, mask);
+        }
+        clean_start = block_index.saturating_add(1);
+      }
+    }
+
+    let covered = batches.len().saturating_mul(bitslice::BITSLICE_BLOCKS);
+    self.flush_clean_run(blocks, clean_start, covered);
   }
 
   /// Processes one or more full eight-block octets via zero-spill 4-lane SIMD UBC, reusing one 352-byte
@@ -374,6 +434,12 @@ impl Hasher {
   #[cfg(test)]
   pub(crate) fn octet_batches(&self) -> u64 {
     self.octet_batches
+  }
+
+  /// Non-vacuity test counter: full 64-block bit-sliced chunks processed by [`Self::process_bitsliced`].
+  #[cfg(test)]
+  pub(crate) fn bitslice_batches(&self) -> u64 {
+    self.bitslice_batches
   }
 }
 

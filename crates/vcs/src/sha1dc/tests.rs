@@ -5,7 +5,8 @@ use proptest::prelude::*;
 use sha1_checked::{Digest, Sha1};
 
 use super::{
-  BLOCK_LEN, CollisionAttack, DIGEST_LEN, Hasher, OCTET_BLOCKS, hash, oracle, recompress, ubc,
+  BLOCK_LEN, CollisionAttack, DIGEST_LEN, Hasher, OCTET_BLOCKS, bitslice, hash, oracle, recompress,
+  ubc,
 };
 
 /// Format: first 320 bytes of Google/CWI's SHAttered PDF #1 (`git` t0013 / `hg` sha1dc collision prefix).
@@ -120,8 +121,9 @@ fn golden_and_boundary_lengths_match_oracle() {
   }
 }
 
-/// A-949 (non-vacuity): do hash 4,096 pseudorandom blocks (256 KiB). Expect the 8-lane SIMD path
-/// (`octet_batches == 512`), the hardware fast path (`fast_blocks > 3000`), and the Stevens recompression slow path
+/// A-949 (non-vacuity): do hash 4,096 pseudorandom blocks (256 KiB) plus a 512-byte tail-free octet input.
+/// Expect the 64-block bit-sliced path (`bitslice_batches == 64`), the 8-lane SIMD octet path (`octet_batches == 1`
+/// on 512 B), the hardware fast path (`fast_blocks > 3000`), and the Stevens recompression slow path
 /// (`recompressed_blocks > 20`) all to execute and match `sha1-checked`.
 #[test]
 fn both_hardware_fast_path_and_recompression_path_execute() {
@@ -134,14 +136,27 @@ fn both_hardware_fast_path_and_recompression_path_execute() {
   hasher.update(&corpus);
   let fast = hasher.fast_blocks();
   let recomp = hasher.recompressed_blocks();
-  let octets = hasher.octet_batches();
-  assert_eq!(octets, 512, "8-lane octet path count mismatch: {octets}");
+  let batches64 = hasher.bitslice_batches();
+  assert_eq!(
+    batches64, 64,
+    "64-block bit-sliced path count mismatch: {batches64}"
+  );
   assert!(fast > 3000, "hardware fast path did not fire: fast={fast}");
   assert!(
     recomp > 20,
     "recompression path did not fire: recomp={recomp}"
   );
   assert_eq!(hasher.finish(), sha1_checked_oracle(&corpus));
+
+  let mut small = Hasher::new();
+  small.update(&corpus[..512]);
+  assert_eq!(small.octet_batches(), 1, "512 B must drive octet path");
+  assert_eq!(
+    small.bitslice_batches(),
+    0,
+    "512 B must not drive 64-block bit-sliced path"
+  );
+  assert_eq!(small.finish(), sha1_checked_oracle(&corpus[..512]));
 }
 
 /// Verifies `cut` triggers `expected_err` both one-shot and under prime chunk splits.
@@ -695,4 +710,316 @@ proptest! {
     }
     prop_assert_eq!(streamed.finish(), expected);
   }
+}
+
+/// A-949 (64-block bit-sliced UBC oracle across all 64 lanes & all 32 DV bits): do compare `bitslice::check_64`
+/// bit-for-bit against `oracle::ubc_check` across structured edge blocks and seeded random batches until every DV
+/// bit `0..32` has fired at least once and every lane `0..64` has fired at least once.
+#[test]
+fn bitslice_64_matches_reference_oracle_across_all_32_dvs_and_64_lanes() {
+  let mut rng = SplitMix64(0x64b1_751c_e026_1207);
+  let mut structured = structured_edge_blocks().into_iter();
+  let mut scratch = bitslice::BitSliceScratch::new();
+  let mut seen_bits: u32 = 0;
+  let mut seen_lanes: u64 = 0;
+  let mut blocks_checked: u64 = 0;
+  let min_blocks: u64 = 16_384;
+  let max_blocks: u64 = 2_000_000;
+
+  while blocks_checked < max_blocks
+    && (blocks_checked < min_blocks || seen_bits != u32::MAX || seen_lanes != u64::MAX)
+  {
+    let mut batch = [[0u8; BLOCK_LEN]; bitslice::BITSLICE_BLOCKS];
+    for slot in &mut batch {
+      *slot = structured.next().unwrap_or_else(|| rng.next_block());
+    }
+    let (dv, any) = bitslice::check_64(&batch, &mut scratch);
+    for (lane, block) in batch.iter().enumerate() {
+      let ref_mask = oracle::ubc_check(&oracle::expand_ref(block));
+      let lane_u32 = u32::try_from(lane).unwrap();
+      let got_mask = bitslice::lane_mask(&dv, lane_u32);
+      assert_eq!(
+        got_mask, ref_mask,
+        "bitslice check_64 mismatch at block {blocks_checked} lane {lane}"
+      );
+      let any_bit = ((any >> lane_u32) & 1) != 0;
+      assert_eq!(
+        any_bit,
+        ref_mask != 0,
+        "bitslice any_triggered mismatch at block {blocks_checked} lane {lane}"
+      );
+      seen_bits |= ref_mask;
+      if ref_mask != 0 {
+        seen_lanes |= 1u64 << lane_u32;
+      }
+      blocks_checked += 1;
+    }
+  }
+  assert_eq!(seen_bits, u32::MAX, "missing DV bits: {:#010x}", !seen_bits);
+  assert_eq!(
+    seen_lanes,
+    u64::MAX,
+    "missing lane offsets: {:#018x}",
+    !seen_lanes
+  );
+}
+
+/// Verifies `slice` one-shot (checking exact non-vacuity batch & block counters) and across streaming chunk splits
+/// against `sha1-checked`.
+fn assert_boundary_slice(slice: &[u8]) {
+  let expected = sha1_checked_oracle(slice);
+  let mut oneshot = Hasher::new();
+  oneshot.update(slice);
+
+  let full_blocks = slice.len() / BLOCK_LEN;
+  let want_batches64 = u64::try_from(full_blocks / bitslice::BITSLICE_BLOCKS).unwrap();
+  let rem_blocks = full_blocks % bitslice::BITSLICE_BLOCKS;
+  let want_octets = u64::try_from(rem_blocks / OCTET_BLOCKS).unwrap();
+  assert_eq!(
+    oneshot.bitslice_batches(),
+    want_batches64,
+    "bitslice batch count mismatch at len {}",
+    slice.len()
+  );
+  assert_eq!(
+    oneshot.octet_batches(),
+    want_octets,
+    "octet batch count mismatch at len {}",
+    slice.len()
+  );
+  let padded_blocks = u64::try_from(oracle_padded_blocks(slice).len()).unwrap();
+  let pre_finish_blocks = oneshot.fast_blocks() + oneshot.recompressed_blocks();
+  assert_eq!(
+    pre_finish_blocks,
+    u64::try_from(full_blocks).unwrap(),
+    "block accounting mismatch before finish at len {}",
+    slice.len()
+  );
+  assert_eq!(
+    oneshot.finish(),
+    expected,
+    "one-shot mismatch at len {}",
+    slice.len()
+  );
+  assert!(padded_blocks > pre_finish_blocks);
+
+  for step in [1usize, 63, 64, 65, 255, 513, 4_097] {
+    let mut streamed = Hasher::new();
+    for piece in slice.chunks(step) {
+      streamed.update(piece);
+    }
+    assert_eq!(
+      streamed.finish(),
+      expected,
+      "streamed mismatch at len {} step {step}",
+      slice.len()
+    );
+  }
+}
+
+/// A-949 (multi-quad & multi-64-block boundary lengths + non-vacuity): do hash `256 B`, `512 B`,
+/// `4,096 B ± {0, 1, 64} B`, `4,608 B`, `8,192 B ± {0, 1, 64} B`, and `16,384 B + 128 B` both one-shot and under
+/// prime streaming splits. Expect bit-for-bit equality with `sha1-checked` and exact non-vacuity counts for
+/// `bitslice_batches`, `octet_batches`, and total compressed blocks.
+#[test]
+fn multi_quad_and_64_block_boundaries_match_oracle_with_non_vacuity() {
+  let max_len = 16_512usize;
+  let mut buf = Vec::with_capacity(max_len);
+  let mut seed: u64 = 0x4096_8192_2026_1207;
+  for _ in 0..max_len {
+    buf.push(next_byte(&mut seed));
+  }
+  let lengths = [
+    256usize, 512, 4_032, 4_095, 4_096, 4_097, 4_160, 4_608, 8_128, 8_191, 8_192, 8_193, 8_256,
+    16_384, 16_512,
+  ];
+  for len in lengths {
+    assert_boundary_slice(&buf[..len]);
+  }
+}
+
+/// Verifies a single colliding message triggers `expected` both one-shot (hitting `min_batches64` bit-sliced batches)
+/// and across cross-boundary streaming chunk splits.
+fn assert_shattered_bitslice_one(msg: &[u8], expected: CollisionAttack, min_batches64: u64) {
+  let mut hasher = Hasher::new();
+  hasher.update(msg);
+  let batches64 = hasher.bitslice_batches();
+  let fast = hasher.fast_blocks();
+  let recomp = hasher.recompressed_blocks();
+  assert_eq!(hasher.finish(), Err(expected));
+  assert!(
+    batches64 >= min_batches64,
+    "bitslice path count {batches64} < {min_batches64} for len {}",
+    msg.len()
+  );
+  assert!(fast > 0, "hardware fast path did not fire");
+  assert!(recomp > 0, "recompression slow path did not fire");
+
+  for step in [63usize, 513, 4_095, 4_097] {
+    let mut streamed = Hasher::new();
+    for piece in msg.chunks(step) {
+      streamed.update(piece);
+    }
+    assert_eq!(
+      streamed.finish(),
+      Err(expected),
+      "missed collision for len {} step {step}",
+      msg.len()
+    );
+  }
+}
+
+/// Builds a `320 + suffix_len` colliding pair from `SHATTERED_1`/`SHATTERED_2` and asserts both trigger
+/// `CollisionAttack` through `process_bitsliced` both one-shot and under cross-boundary streaming splits.
+fn assert_shattered_bitslice_collision(total_len: usize, min_batches64: u64) {
+  let suffix_len = total_len.saturating_sub(SHATTERED_1.len());
+  let mut suffix = vec![0u8; suffix_len];
+  let mut seed: u64 = 0x2026_1207_54a7_4096;
+  for byte in &mut suffix {
+    *byte = next_byte(&mut seed);
+  }
+  let mut msg_1 = Vec::with_capacity(total_len);
+  msg_1.extend_from_slice(SHATTERED_1);
+  msg_1.extend_from_slice(&suffix);
+  let mut msg_2 = Vec::with_capacity(total_len);
+  msg_2.extend_from_slice(SHATTERED_2);
+  msg_2.extend_from_slice(&suffix);
+  assert_ne!(msg_1, msg_2);
+
+  let expected = sha1_checked_oracle(&msg_1).unwrap_err();
+  assert_eq!(sha1_checked_oracle(&msg_2), Err(expected));
+  assert_shattered_bitslice_one(&msg_1, expected, min_batches64);
+  assert_shattered_bitslice_one(&msg_2, expected, min_batches64);
+}
+
+/// A-949 (SHAttered padded past 4 KiB & 8 KiB): do extend both SHAttered prefixes with identical suffixes to
+/// `4,096 B`, `4,160 B`, `4,672 B`, `8,192 B`, and `8,256 B` so the colliding blocks execute inside
+/// `process_bitsliced` (1 and 2 full 64-block chunks, with and without octet/trailing remainders). Expect
+/// `Err(CollisionAttack)` matching `sha1-checked` and non-vacuous execution of every path.
+#[test]
+fn shattered_padded_past_4kib_and_8kib_detected_via_bitslice_path() {
+  assert_shattered_bitslice_collision(4_096, 1);
+  assert_shattered_bitslice_collision(4_160, 1);
+  assert_shattered_bitslice_collision(4_672, 1);
+  assert_shattered_bitslice_collision(8_192, 2);
+  assert_shattered_bitslice_collision(8_256, 2);
+}
+
+/// Finds one clean block (`ubc_mask == 0`) and 32 witness blocks where witness `bit` has `(ubc_mask >> bit) & 1 == 1`.
+fn find_clean_and_32_dv_witnesses() -> ([u8; BLOCK_LEN], [([u8; BLOCK_LEN], u32); 32]) {
+  let mut rng = SplitMix64(0x32d7_0064_1a4e_2026);
+  let mut clean = None;
+  let mut witnesses: [Option<([u8; BLOCK_LEN], u32)>; 32] = [None; 32];
+  let mut found_mask: u32 = 0;
+
+  for _ in 0..2_000_000usize {
+    if clean.is_some() && found_mask == u32::MAX {
+      break;
+    }
+    let block = rng.next_block();
+    let mask = oracle::ubc_check(&oracle::expand_ref(&block));
+    if mask == 0 && clean.is_none() {
+      clean = Some(block);
+      continue;
+    }
+    let mut newly = mask & !found_mask;
+    while newly != 0 {
+      let bit = newly.trailing_zeros();
+      newly &= newly.wrapping_sub(1);
+      witnesses[usize::try_from(bit).unwrap()] = Some((block, mask));
+      found_mask |= 1u32 << bit;
+    }
+  }
+  assert_eq!(
+    found_mask,
+    u32::MAX,
+    "missing DV witnesses: {:#010x}",
+    !found_mask
+  );
+  let clean_block = clean.expect("clean block not found");
+  let table = witnesses.map(|entry| entry.expect("witness missing"));
+  (clean_block, table)
+}
+
+/// Places `witness` at every lane offset `0..64` inside a clean 64-block batch and asserts `bitslice::check_64`
+/// reports `expected_mask` at that lane alone and zero at the other 63 lanes.
+fn assert_witness_at_all_64_lanes(
+  dv_bit: usize,
+  clean: [u8; BLOCK_LEN],
+  witness: [u8; BLOCK_LEN],
+  expected_mask: u32,
+  scratch: &mut bitslice::BitSliceScratch,
+) {
+  assert_ne!((expected_mask >> dv_bit) & 1, 0);
+  for lane in 0..bitslice::BITSLICE_BLOCKS {
+    let mut batch = [clean; bitslice::BITSLICE_BLOCKS];
+    batch[lane] = witness;
+    let (dv, any) = bitslice::check_64(&batch, scratch);
+    let lane_u32 = u32::try_from(lane).unwrap();
+    assert_eq!(
+      any,
+      1u64 << lane_u32,
+      "unexpected any_triggered for DV bit {dv_bit} at lane {lane}"
+    );
+    assert_eq!(
+      bitslice::lane_mask(&dv, lane_u32),
+      expected_mask,
+      "lane_mask mismatch for DV bit {dv_bit} at lane {lane}"
+    );
+  }
+}
+
+/// Builds a 140-block (`8,960 B`) multi-64-block message containing all 32 DV witnesses across two 64-block batches
+/// plus a trailing octet and asserts public `Hasher` dispatches every DV bit matching the independent oracle.
+fn assert_multi_64_block_public_dv_seam(
+  clean: [u8; BLOCK_LEN],
+  witnesses: &[([u8; BLOCK_LEN], u32); 32],
+) {
+  let mut msg = Vec::with_capacity(140 * BLOCK_LEN);
+  for idx in 0..140usize {
+    if idx < 32 {
+      msg.extend_from_slice(&witnesses[idx].0);
+    } else if (64..96).contains(&idx) {
+      msg.extend_from_slice(&witnesses[idx - 64].0);
+    } else {
+      msg.extend_from_slice(&clean);
+    }
+  }
+  let (expected_digest, expected_blocks) = oracle_expected_dv_checks(&msg);
+  let ((result, batches64, octets, fast, recomp), observed) = recompress::observe_dv_checks(|| {
+    let mut hasher = Hasher::new();
+    hasher.update(&msg);
+    let b64 = hasher.bitslice_batches();
+    let oct = hasher.octet_batches();
+    let fb = hasher.fast_blocks();
+    let rc = hasher.recompressed_blocks();
+    (hasher.finish(), b64, oct, fb, rc)
+  });
+  assert_eq!(result, Ok(expected_digest));
+  assert_eq!(batches64, 2, "expected 2 full 64-block batches");
+  assert_eq!(octets, 1, "expected 1 trailing 8-block octet");
+  assert!(
+    fast > 0 && recomp == 64,
+    "unexpected fast={fast} recomp={recomp}"
+  );
+  dv_checks_match_per_block(&observed, &expected_blocks).unwrap();
+  let distinct = observed
+    .iter()
+    .fold(0u32, |acc, &(bit, _)| acc | (1u32 << bit));
+  assert_eq!(distinct, u32::MAX);
+}
+
+/// A-949 (exhaustive 32 DVs × 64 lane offsets): do place a witness block for every one of the 32 Stevens DV bits at
+/// every single lane offset `0..64` (2,048 single-lane placements) inside a clean 64-block batch, verifying
+/// `bitslice::check_64` produces the exact 32-bit `oracle::ubc_check` mask at that lane and zero at all other 63
+/// lanes, and stream all 32 witnesses across a multi-64-block (> 8 KiB) message through public `Hasher` under
+/// `observe_dv_checks`.
+#[test]
+fn all_32_dv_bits_detected_at_every_lane_offset_0_to_63() {
+  let (clean, witnesses) = find_clean_and_32_dv_witnesses();
+  let mut scratch = bitslice::BitSliceScratch::new();
+  for (dv_bit, &(witness, expected_mask)) in witnesses.iter().enumerate() {
+    assert_witness_at_all_64_lanes(dv_bit, clean, witness, expected_mask, &mut scratch);
+  }
+  assert_multi_64_block_public_dv_seam(clean, &witnesses);
 }
