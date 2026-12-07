@@ -704,12 +704,23 @@ pub fn getbundle(
   out: &mut Vec<u8>,
 ) -> Result<(), Refusal> {
   let mut answering = Answering::begin(store, asked, admission)?;
-  while answering.step(store, admission, out)? {
-    if answering.wants().is_some() {
-      return Err(unanswered());
+  answering.share_table_budget();
+  loop {
+    match answering.step(store, admission, out) {
+      Ok(true) => {
+        if answering.wants().is_some() {
+          return Err(unanswered());
+        }
+      }
+      Ok(false) => return Ok(()),
+      Err(Refusal::PastAdmission(past)) => {
+        if !answering.reclaim_table_budget(store, admission)? {
+          return Err(Refusal::PastAdmission(past));
+        }
+      }
+      Err(refused) => return Err(refused),
     }
   }
-  Ok(())
 }
 
 /// A `stream2` bundle2 clone's streaming state inside [`Answering`]: the revlog streamer, optional
@@ -895,6 +906,27 @@ impl Answering {
     Ok(false)
   }
 
+  /// Accounts `walk`'s retained tables directly against the caller's shared `Admission` on whole
+  /// [`getbundle`] calls so tables and emitted bytes never hold 2× admission simultaneously.
+  fn share_table_budget(&mut self) {
+    if let Some(walk) = &mut self.walk {
+      walk.share_table_budget();
+    }
+  }
+
+  /// Reclaims optional walk tables back into the shared `admission` before refusing a whole
+  /// [`getbundle`] call with `PastAdmission`.
+  fn reclaim_table_budget(
+    &mut self,
+    store: &impl Store,
+    admission: &mut Admission,
+  ) -> Result<bool, Refusal> {
+    match &mut self.walk {
+      Some(walk) => walk.reclaim_table_budget(store, admission),
+      None => Ok(false),
+    }
+  }
+
   /// Advances `self.walk` into `self.cg_scratch`, coalescing revisions up to the caller's derived
   /// `StepCopy` byte budget when finite (or emitting one unit per chunk when unstepped, preserving
   /// byte-exact chunk boundaries across sliced vs whole test runs).
@@ -912,7 +944,7 @@ impl Answering {
     let mut more = true;
     loop {
       let before = self.cg_scratch.len();
-      match walk.step(store, room, &mut self.cg_scratch) {
+      match walk.step_unit(store, room, before > 0, &mut self.cg_scratch) {
         Ok(step_more) => {
           more = step_more;
           if !more
@@ -1557,6 +1589,33 @@ fn by_links(store: &impl Store, outgoing: &Outgoing) -> bool {
     && outgoing.missing.len() == u64::from(store.count())
 }
 
+/// Runs `walk` to completion against one shared `admission`, charging retained tables directly to
+/// `admission` and reclaiming optional caches before refusing `PastAdmission`.
+fn drive_whole_walk(
+  walk: &mut Walk,
+  store: &impl Store,
+  admission: &mut Admission,
+) -> Result<Vec<u8>, Refusal> {
+  walk.share_table_budget();
+  let mut out = Vec::new();
+  loop {
+    match walk.step(store, admission, &mut out) {
+      Ok(true) => {
+        if walk.wants().is_some() {
+          return Err(unanswered());
+        }
+      }
+      Ok(false) => return Ok(out),
+      Err(Refusal::PastAdmission(past)) => {
+        if !walk.reclaim_table_budget(store, admission)? {
+          return Err(Refusal::PastAdmission(past));
+        }
+      }
+      Err(refused) => return Err(refused),
+    }
+  }
+}
+
 /// The changegroup of `outgoing` in `version`, its payload whole: [`Walk`]'s steps at once.
 pub fn changegroup(
   store: &impl Store,
@@ -1565,13 +1624,7 @@ pub fn changegroup(
   admission: &mut Admission,
 ) -> Result<Vec<u8>, Refusal> {
   let mut walk = Walk::begin(store, outgoing, version, admission)?;
-  let mut out = Vec::new();
-  while walk.step(store, admission, &mut out)? {
-    if walk.wants().is_some() {
-      return Err(unanswered());
-    }
-  }
-  Ok(out)
+  drive_whole_walk(&mut walk, store, admission)
 }
 
 /// The changegroup of `outgoing` in `version` made by the changesets that name each revision ([`Named`]),
@@ -1584,13 +1637,7 @@ pub(crate) fn named_changegroup_whole(
   admission: &mut Admission,
 ) -> Result<Vec<u8>, Refusal> {
   let mut walk = Walk::begun(store, outgoing, version, admission, false)?;
-  let mut out = Vec::new();
-  while walk.step(store, admission, &mut out)? {
-    if walk.wants().is_some() {
-      return Err(unanswered());
-    }
-  }
-  Ok(out)
+  drive_whole_walk(&mut walk, store, admission)
 }
 
 /// The refusal of a whole answer whose walk asks the changeset store between steps, which only an edge answering a step
@@ -1652,9 +1699,8 @@ impl BoundedNodes {
 }
 
 /// Bounded map of emitted revision text identities (`[u8; 32] -> V`), charged to a walk's
-/// [`Admission`] budget. Optional delta caches use FIFO eviction (`insert_bounded`) with clean
-/// `LogTexts` fallback on evicted bases; single-file delta maps use `insert_checked` and return
-/// their bytes when the file group closes.
+/// [`Admission`] budget with FIFO eviction (`insert_bounded`) and clean `Want::Texts` whole-text
+/// fallback on evicted bases across changesets, manifests, and files uniformly.
 #[derive(Debug)]
 struct BoundedSent<V> {
   /// Emitted text identity -> revision value.
@@ -1681,19 +1727,9 @@ impl<V> BoundedSent<V> {
     to_u64(core::mem::size_of::<([u8; 32], V)>().saturating_add(core::mem::size_of::<[u8; 32]>()))
   }
 
-  /// Derived: byte cost of one map-only entry (without FIFO ring).
-  fn map_entry_bytes() -> u64 {
-    to_u64(core::mem::size_of::<([u8; 32], V)>())
-  }
-
   /// Looks up a previously emitted text identity.
   fn get(&self, key: &[u8; 32]) -> Option<&V> {
     self.map.get(key)
-  }
-
-  /// Whether `key` is already present.
-  fn contains(&self, key: &[u8; 32]) -> bool {
-    self.map.contains_key(key)
   }
 
   /// Inserts `(key, value)` charging `budget`, evicting the oldest entry if `budget` is full.
@@ -1716,30 +1752,34 @@ impl<V> BoundedSent<V> {
     }
   }
 
-  /// Inserts `(key, value)` charging `budget`, returning `PastAdmission` if `budget` is exceeded.
-  fn insert_checked(
-    &mut self,
-    key: [u8; 32],
-    value: V,
-    budget: &mut Admission,
-  ) -> Result<(), PastAdmission> {
-    if let Some(slot) = self.map.get_mut(&key) {
-      *slot = value;
-      return Ok(());
-    }
-    let bytes = Self::map_entry_bytes();
-    budget.charge(bytes)?;
-    self.map.insert(key, value);
-    self.charged = self.charged.saturating_add(bytes);
-    Ok(())
-  }
-
   /// Clears all entries, frees heap storage, and returns charged bytes to `budget`.
   fn clear(&mut self, budget: &mut Admission) {
     self.map = HashMap::new();
     self.order = std::collections::VecDeque::new();
     budget.give_back(core::mem::take(&mut self.charged));
   }
+}
+
+/// Pending whole-text fallback for the front `files.ahead` revision when its stored delta base was
+/// evicted from `files.sent` (or absent from this answer).
+#[derive(Debug, Default)]
+enum FileWhole {
+  /// No whole-text fallback in progress.
+  #[default]
+  Idle,
+  /// Asked `Want::Texts` bounded by `most`, waiting for `Given::Texts` or `Given::TextsPast`.
+  Asking {
+    /// Byte bound sent in `Want::Texts`.
+    most: u64,
+  },
+  /// Store replied `Given::TextsPast` at `left`; refused while `room.left() <= left`, retried when
+  /// a later turn supplies `room.left() > left`.
+  Past {
+    /// Byte bound the store reported exceeded.
+    left: u64,
+  },
+  /// Rebuilt whole text returned by the store, ready to emit atomically.
+  Ready(Vec<u8>),
 }
 
 /// A changegroup made a unit at a time from what the store holds (A-745; 7.2's `cgpacker` with its
@@ -1764,8 +1804,10 @@ pub struct Walk {
   /// A fetch the links cannot walk, walked by the changesets that name each revision ([`Named`]),
   /// until its file section ([`Walk::pull`]).
   named: Option<Named>,
-  /// Request-scoped memory budget governing all retained lookup and delta-base tables across turns.
-  table_budget: Admission,
+  /// Cross-turn memory budget governing all retained lookup and delta-base tables when stepped
+  /// with independent per-turn rooms; `None` in whole [`getbundle`]/[`changegroup`] calls where
+  /// tables charge the caller's single shared `Admission` directly.
+  table_budget: Option<Admission>,
   /// Served changelog nodes indexed by served `Rev`, populated sequentially as the changelog is
   /// scanned for O(1) parent and link resolution in manifests and files.
   changelog_nodes: BoundedNodes,
@@ -1780,6 +1822,9 @@ pub struct Walk {
   /// Let-go changesets read ahead of their steps from the changeset store; `sent` records
   /// `(changeset_node, manifest_node)` so stored-delta changesets verify manifests without extra reads.
   changesets: Files<(Node, Node)>,
+  /// Last changeset emitted in `At::Changelog`, by `(text_id, changeset_node, manifest_node)`:
+  /// matches consecutive stored deltas in O(1) even when `table_budget` is zero.
+  changeset_last: Option<([u8; 32], Node, Node)>,
   /// Changeset whose stored delta base was absent from this changegroup: `(rev, row_text_id)`
   /// rebuilt whole via [`LogTexts`].
   changeset_whole: Option<(Rev, [u8; 32])>,
@@ -1822,6 +1867,14 @@ pub struct Walk {
   file_log_nodes: BoundedNodes,
   /// The file revisions read from the changeset store ahead of their steps ([`Ahead`]).
   files: Files<Node>,
+  /// Last file revision emitted in the currently open file group, by `(text_id, node)`: matches
+  /// consecutive stored deltas in O(1) even when `table_budget` is zero.
+  file_last: Option<([u8; 32], Node)>,
+  /// Pending whole-text fallback for the front `files.ahead` item when its stored base was
+  /// evicted from `files.sent` (or absent from this answer).
+  file_whole: FileWhole,
+  /// Link-walked file revisions emitted whole via `FileWhole` (non-vacuity counter).
+  files_whole_sent: u64,
   /// A pull's file section, once its changelog and manifests are written ([`Pull`]).
   pull: Option<Pull>,
   /// The changelog's and the manifests' texts rebuilt whole by the changeset store ([`LogTexts`]).
@@ -2065,8 +2118,10 @@ fn copy_hunk_prefix(data: &[u8], dst: &mut [u8; MANIFEST_LINE_LEN], dst_len: &mu
 }
 
 /// Reconstructs line 0 (the manifest node) of a changeset from its delta `delta_bytes` and its
-/// base's `base_manifest`, without touching the full base text or index; returns `None` only if
-/// the delta shifts bytes from past line 0 or is undecodable (triggering index fallback).
+/// base's `base_manifest`, without touching the full base text or index; validates every hunk's
+/// header and monotone `start >= base_pos` ordering across the entire delta (not just line 0) and
+/// returns `None` if any hunk is malformed, out of order, or shifts bytes from past line 0
+/// (triggering index fallback).
 fn manifest_from_delta(base_manifest: Node, delta_bytes: &[u8]) -> Option<Node> {
   let base_line = encode_manifest_line(&base_manifest);
   let mut out = [0u8; MANIFEST_LINE_LEN];
@@ -2078,20 +2133,16 @@ fn manifest_from_delta(base_manifest: Node, delta_bytes: &[u8]) -> Option<Node> 
     if start < base_pos {
       return None;
     }
-    copy_prefix_slice(
-      &base_line,
-      (base_pos, start.saturating_sub(base_pos)),
-      &mut out,
-      &mut out_len,
-    )?;
-    if out_len == MANIFEST_LINE_LEN {
-      break;
+    if out_len < MANIFEST_LINE_LEN {
+      copy_prefix_slice(
+        &base_line,
+        (base_pos, start.saturating_sub(base_pos)),
+        &mut out,
+        &mut out_len,
+      )?;
+      copy_hunk_prefix(hunk.data, &mut out, &mut out_len);
     }
-    copy_hunk_prefix(hunk.data, &mut out, &mut out_len);
     base_pos = end;
-    if out_len == MANIFEST_LINE_LEN {
-      break;
-    }
   }
   if out_len < MANIFEST_LINE_LEN {
     let need = MANIFEST_LINE_LEN.saturating_sub(out_len);
@@ -2160,7 +2211,7 @@ impl Walk {
         admission,
       )?))
     };
-    let table_budget = Admission::new(admission.left());
+    let table_budget = Some(Admission::new(admission.left()));
     Ok(Walk {
       missing: outgoing.missing.clone(),
       version,
@@ -2173,6 +2224,7 @@ impl Walk {
       changelog_done: false,
       changesets_resident: true,
       changesets: Files::new(true),
+      changeset_last: None,
       changeset_whole: None,
       changeset_deltas: 0,
       needed_manifests: HashSet::new(),
@@ -2192,13 +2244,52 @@ impl Walk {
       file_log_path: Vec::new(),
       file_log_nodes: BoundedNodes::default(),
       files: Files::new(false),
+      file_last: None,
+      file_whole: FileWhole::Idle,
+      files_whole_sent: 0,
       pull: None,
       logs: LogTexts::default(),
     })
   }
 
+  /// Charges retained tables directly to the step's shared `Admission` (whole [`getbundle`] /
+  /// [`changegroup`] calls, where `begin` and every `step` share one `Admission`).
+  fn share_table_budget(&mut self) {
+    self.table_budget = None;
+  }
+
+  /// Drops all optional lookup and delta-base tables, verifies any deferred `needed_manifests`
+  /// inline, returns every charged byte to `admission`, and caps subsequent optional table growth
+  /// at zero so a tight whole-answer `PastAdmission` retry can spend the reclaimed room on
+  /// required output. Returns `Ok(true)` when bytes were reclaimed.
+  fn reclaim_table_budget(
+    &mut self,
+    store: &impl Store,
+    admission: &mut Admission,
+  ) -> Result<bool, Refusal> {
+    if self.table_budget.is_some() || self.table_bytes_held() == 0 {
+      return Ok(false);
+    }
+    for manifest in core::mem::take(&mut self.needed_manifests) {
+      if !store.holds_manifest(&manifest) {
+        return Err(no_manifest());
+      }
+    }
+    admission.give_back(core::mem::take(&mut self.needed_manifests_charged));
+    self.changelog_nodes.clear(admission);
+    self.manifest_nodes.clear(admission);
+    self.file_log_nodes.clear(admission);
+    self.changesets.sent.clear(admission);
+    self.manifests.sent.clear(admission);
+    self.files.sent.clear(admission);
+    if let Some(named) = &mut self.named {
+      named.sent_manifest_texts.clear(admission);
+    }
+    self.table_budget = Some(Admission::new(0));
+    Ok(true)
+  }
+
   /// Total bytes currently held by this walk's bounded lookup and delta-base tables.
-  #[cfg(test)]
   pub(crate) fn table_bytes_held(&self) -> u64 {
     self
       .changelog_nodes
@@ -2225,6 +2316,19 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
+    self.step_unit(store, room, false, out)
+  }
+
+  /// Advances one changegroup unit; when `coalescing` is true (bytes already staged in the current
+  /// turn's `cg_scratch`), avoids issuing room-bounded `Want::Texts` with a spent `room.left()` so
+  /// the turn yields first and the next turn asks with its fresh `turn_room`.
+  fn step_unit(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    coalescing: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
     if !self.wants_answered_now(store) {
       return Ok(true);
     }
@@ -2232,9 +2336,9 @@ impl Walk {
       return self.step_named(store, room, out);
     }
     if self.pull.is_some() {
-      return self.step_pull(store, room, out);
+      return self.step_pull(store, (room, coalescing), out);
     }
-    self.step_linked(store, room, out)
+    self.step_linked(store, (room, coalescing), out)
   }
 
   /// Advances the `Named` walk (pulls & partial clones) until one unit is emitted or a store want
@@ -2253,7 +2357,7 @@ impl Walk {
       let written = match named.step(
         store,
         (&self.missing, self.version),
-        (&mut self.logs, &mut self.table_budget),
+        (&mut self.logs, self.table_budget.as_mut()),
         &mut self.manifest_deltas,
         room,
         out,
@@ -2277,7 +2381,8 @@ impl Walk {
       }
       self.logs.done();
       if written {
-        self.pull = Some(named.pull(&mut self.table_budget));
+        let budget = self.table_budget.as_mut().unwrap_or(room);
+        self.pull = Some(named.pull(budget));
       } else {
         self.named = Some(named);
       }
@@ -2289,7 +2394,7 @@ impl Walk {
   fn step_pull(
     &mut self,
     store: &impl Store,
-    room: &mut Admission,
+    (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
     let Some(pull) = &mut self.pull else {
@@ -2305,7 +2410,7 @@ impl Walk {
         };
         pull.give(given);
       }
-      let more = pull.step(store, self.version, room, out)?;
+      let more = pull.step(store, self.version, (room, coalescing), out)?;
       if pull.want.is_none() {
         return Ok(more);
       }
@@ -2317,7 +2422,7 @@ impl Walk {
   fn step_linked(
     &mut self,
     store: &impl Store,
-    room: &mut Admission,
+    (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
     loop {
@@ -2330,7 +2435,7 @@ impl Walk {
       self.at = match at {
         At::Changelog(from) => self.changeset(store, from, room, out)?,
         At::Manifests(position, sent) => self.manifest(store, (position, sent), room, out)?,
-        At::Files { open } => self.file(store, open, room, out)?,
+        At::Files { open } => self.file(store, open, (room, coalescing), out)?,
       };
       if self.wants().is_some() {
         if self.wants_answered_now(store) {
@@ -2404,14 +2509,43 @@ impl Walk {
     } else if self.manifests.want.is_some() {
       self.manifests.give(given);
     } else {
-      self.files.give(given);
+      self.give_files(given);
     }
   }
 
-  /// The file revisions a pull sent whole against the null base, its stored base not on the client
-  /// nor sent before it (main's ruling of 2026-11-21 08:45, counted).
+  /// Applies the store's reply to `self.files.want`, routing `FileWhole` `Want::Texts` replies
+  /// cleanly without poisoning `Files` row/chunk state.
+  fn give_files(&mut self, given: Given) {
+    let FileWhole::Asking { most } = self.file_whole else {
+      self.files.give(given);
+      return;
+    };
+    self.files.want = None;
+    match given {
+      Given::Texts(texts) => {
+        let mut iter = texts.into_iter();
+        match (iter.next(), iter.next()) {
+          (Some(text), None) => self.file_whole = FileWhole::Ready(text),
+          _ => {
+            self.file_whole = FileWhole::Idle;
+            self.files.unkept = true;
+          }
+        }
+      }
+      Given::TextsPast => self.file_whole = FileWhole::Past { left: most },
+      Given::Rows(_) | Given::Chunks(_) => {
+        self.file_whole = FileWhole::Idle;
+        self.files.unkept = true;
+      }
+    }
+  }
+
+  /// The file revisions sent whole against the null base because their stored base was absent or
+  /// evicted from `files.sent` (non-vacuity counter).
   pub fn whole_sent(&self) -> u64 {
-    self.pull.as_ref().map_or(0, |pull| pull.whole)
+    self
+      .files_whole_sent
+      .saturating_add(self.pull.as_ref().map_or(0, |pull| pull.whole))
   }
 
   /// The file revisions this walk sent as the changeset store keeps them.
@@ -2448,20 +2582,25 @@ impl Walk {
   }
 
   /// Records a scanned changelog entry's node in `changelog_nodes` when arriving in dense order
-  /// and within `table_budget`.
-  fn note_changelog_node(&mut self, rev: Rev, node: Node) {
-    self
-      .changelog_nodes
-      .note(u64::from(rev), node, &mut self.table_budget);
+  /// and within the active table budget.
+  fn note_changelog_node(&mut self, rev: Rev, node: Node, room: &mut Admission) {
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    self.changelog_nodes.note(u64::from(rev), node, budget);
   }
 
   /// Records a non-null manifest node for deferred verification in `finish_manifests` while
-  /// `table_budget` holds it, falling back to inline `store.holds_manifest` if `table_budget` is full.
-  fn record_needed_manifest(&mut self, store: &impl Store, manifest: Node) -> Result<(), Refusal> {
+  /// the active table budget holds it, falling back to inline `store.holds_manifest` if full.
+  fn record_needed_manifest(
+    &mut self,
+    store: &impl Store,
+    manifest: Node,
+    room: &mut Admission,
+  ) -> Result<(), Refusal> {
     if manifest == NULL_NODE || self.needed_manifests.contains(&manifest) {
       return Ok(());
     }
-    if self.table_budget.charge_items::<Node>(1).is_ok() {
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    if budget.charge_items::<Node>(1).is_ok() {
       self.needed_manifests.insert(manifest);
       self.needed_manifests_charged = self
         .needed_manifests_charged
@@ -2480,14 +2619,14 @@ impl Walk {
     &mut self,
     store: &impl Store,
     rev: Rev,
-    room: u64,
+    room: &mut Admission,
   ) -> Result<ChangelogEntry, Refusal> {
     while self.changelog_scan.front().is_some_and(|e| e.rev < rev) {
       let _ = self.changelog_scan.pop_front();
     }
     if self.changelog_scan.front().is_none_or(|e| e.rev != rev) {
       self.changelog_scan.clear();
-      let limit = batch_row_limit::<ChangelogEntry>(store, room);
+      let limit = batch_row_limit::<ChangelogEntry>(store, room.left());
       let mut batch = Vec::new();
       store.changelog_batch_from(rev, limit, &mut batch)?;
       self.changelog_done = batch.len() < limit;
@@ -2495,7 +2634,7 @@ impl Walk {
         self.changelog_next = last.rev.saturating_add(1);
       }
       for entry in batch {
-        self.note_changelog_node(entry.rev, entry.node);
+        self.note_changelog_node(entry.rev, entry.node, room);
         self.changelog_scan.push_back(entry);
       }
     }
@@ -2533,12 +2672,14 @@ impl Walk {
   ) -> Result<Option<At>, Refusal> {
     let Some(rev) = self.missing.next_from(from) else {
       changegroup::put_end(out);
-      self.changesets.sent.clear(&mut self.table_budget);
+      let budget = self.table_budget.as_mut().unwrap_or(room);
+      self.changesets.sent.clear(budget);
       self.changesets = Files::new(true);
+      self.changeset_last = None;
       self.changelog_scan.clear();
       return Ok(Some(At::Manifests(0, None)));
     };
-    let entry = self.peek_changelog_entry(store, rev, room.left())?;
+    let entry = self.peek_changelog_entry(store, rev, room)?;
     let parents = self.changelog_parents(store, &entry)?;
     if let Some((whole_rev, text_id)) = self.changeset_whole
       && whole_rev == rev
@@ -2579,12 +2720,14 @@ impl Walk {
       room,
       out,
     )?;
-    self.record_needed_manifest(store, manifest)?;
-    self.changesets.sent.insert_bounded(
-      *blake3::hash(&text).as_bytes(),
-      (entry.node, manifest),
-      &mut self.table_budget,
-    );
+    let text_id = *blake3::hash(&text).as_bytes();
+    self.record_needed_manifest(store, manifest, room)?;
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    self
+      .changesets
+      .sent
+      .insert_bounded(text_id, (entry.node, manifest), budget);
+    self.changeset_last = Some((text_id, entry.node, manifest));
     count_changeset_path(ChangesetPath::AtHandWhole);
     Ok(true)
   }
@@ -2612,7 +2755,7 @@ impl Walk {
     {
       self.changesets.ahead.clear();
       self.changesets.chunks_asked = 0;
-      self.ask_changelog_rows(store, entry.rev, room.left())?;
+      self.ask_changelog_rows(store, entry.rev, room)?;
       return Ok(false);
     }
     if self
@@ -2673,7 +2816,12 @@ impl Walk {
         count_changeset_path(ChangesetPath::StoredWhole);
         manifest
       }
-      Some(base) => match self.changesets.sent.get(&base).copied() {
+      Some(base) => match self
+        .changeset_last
+        .filter(|(text, _, _)| *text == base)
+        .map(|(_, base_node, base_manifest)| (base_node, base_manifest))
+        .or_else(|| self.changesets.sent.get(&base).copied())
+      {
         Some((base_node, base_manifest)) => {
           let manifest = self.put_stored_changeset_delta(
             store,
@@ -2695,12 +2843,14 @@ impl Walk {
         }
       },
     };
-    self.record_needed_manifest(store, manifest)?;
+    self.record_needed_manifest(store, manifest, room)?;
     let _ = self.changesets.ahead.pop_front();
+    let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .changesets
       .sent
-      .insert_bounded(row.text, (entry.node, manifest), &mut self.table_budget);
+      .insert_bounded(row.text, (entry.node, manifest), budget);
+    self.changeset_last = Some((row.text, entry.node, manifest));
     Ok(true)
   }
 
@@ -2768,11 +2918,13 @@ impl Walk {
       room,
       out,
     )?;
-    self.record_needed_manifest(store, manifest)?;
+    self.record_needed_manifest(store, manifest, room)?;
+    let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .changesets
       .sent
-      .insert_bounded(text_id, (entry.node, manifest), &mut self.table_budget);
+      .insert_bounded(text_id, (entry.node, manifest), budget);
+    self.changeset_last = Some((text_id, entry.node, manifest));
     self.changeset_whole = None;
     count_changeset_path(ChangesetPath::StoredFallback);
     let _ = self.changelog_scan.pop_front();
@@ -2798,9 +2950,10 @@ impl Walk {
     &mut self,
     store: &impl Store,
     from: Rev,
-    room: u64,
+    room: &mut Admission,
   ) -> Result<(), Refusal> {
-    let limit = batch_row_limit::<Ahead>(store, room);
+    let left = room.left();
+    let limit = batch_row_limit::<Ahead>(store, left);
     if self.changelog_scan.len() < limit && !self.changelog_done {
       let start = self
         .changelog_scan
@@ -2814,7 +2967,7 @@ impl Walk {
         self.changelog_next = last.rev.saturating_add(1);
       }
       for entry in batch {
-        self.note_changelog_node(entry.rev, entry.node);
+        self.note_changelog_node(entry.rev, entry.node, room);
         self.changelog_scan.push_back(entry);
       }
     }
@@ -2833,7 +2986,7 @@ impl Walk {
     }
     let path = crate::push::intake::CHANGELOG_PATH.to_vec();
     self.changesets.asked = vec![(path.clone(), items)];
-    self.changesets.room = room.min(store.text_bytes_a_step());
+    self.changesets.room = left.min(store.text_bytes_a_step());
     self.changesets.want = Some(crate::render::Want::Rows {
       logs: vec![(path, nodes)],
     });
@@ -2841,11 +2994,10 @@ impl Walk {
   }
 
   /// Records a scanned manifest row's node in `manifest_nodes` when arriving in dense order and
-  /// within `table_budget`.
-  fn note_manifest_node(&mut self, position: u64, node: Node) {
-    self
-      .manifest_nodes
-      .note(position, node, &mut self.table_budget);
+  /// within the active table budget.
+  fn note_manifest_node(&mut self, position: u64, node: Node, room: &mut Admission) {
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    self.manifest_nodes.note(position, node, budget);
   }
 
   /// Refills `manifest_scan` from [`Store::manifest_batch_from`] so the next `position` is at the
@@ -2854,7 +3006,7 @@ impl Walk {
     &mut self,
     store: &impl Store,
     position: u64,
-    room: u64,
+    room: &mut Admission,
   ) -> Result<Option<LogRowEntry>, Refusal> {
     while self
       .manifest_scan
@@ -2872,7 +3024,7 @@ impl Walk {
         return Ok(None);
       }
       self.manifest_scan.clear();
-      let limit = batch_row_limit::<LogRowEntry>(store, room);
+      let limit = batch_row_limit::<LogRowEntry>(store, room.left());
       let mut batch = Vec::new();
       store.manifest_batch_from(position, limit, &mut batch)?;
       self.manifest_done = batch.len() < limit;
@@ -2880,7 +3032,7 @@ impl Walk {
         self.manifest_next = last.position.saturating_add(1);
       }
       for entry in batch {
-        self.note_manifest_node(entry.position, entry.node);
+        self.note_manifest_node(entry.position, entry.node, room);
         self.manifest_scan.push_back(entry);
       }
     }
@@ -2925,8 +3077,8 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
-    let Some(entry) = self.peek_manifest_entry(store, position, room.left())? else {
-      return self.finish_manifests(out);
+    let Some(entry) = self.peek_manifest_entry(store, position, room)? else {
+      return self.finish_manifests(room, out);
     };
     let following = position.saturating_add(1);
     let Some(link) = entry.link.filter(|link| self.missing.contains(*link)) else {
@@ -2954,8 +3106,12 @@ impl Walk {
   }
 
   /// Verifies all referenced manifests were present, closes the manifest group, frees manifest
-  /// tables back to `table_budget`, and transitions to `At::Files`.
-  fn finish_manifests(&mut self, out: &mut Vec<u8>) -> Result<Option<At>, Refusal> {
+  /// tables back to the active table budget, and transitions to `At::Files`.
+  fn finish_manifests(
+    &mut self,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<At>, Refusal> {
     if !self.needed_manifests.is_empty() {
       return Err(no_manifest());
     }
@@ -2964,12 +3120,11 @@ impl Walk {
       changegroup::put_end(out);
     }
     self.needed_manifests = HashSet::new();
-    self
-      .table_budget
-      .give_back(core::mem::take(&mut self.needed_manifests_charged));
-    self.manifests.sent.clear(&mut self.table_budget);
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    budget.give_back(core::mem::take(&mut self.needed_manifests_charged));
+    self.manifests.sent.clear(budget);
     self.manifests = Files::new(true);
-    self.manifest_nodes.clear(&mut self.table_budget);
+    self.manifest_nodes.clear(budget);
     self.manifest_scan.clear();
     self.manifest_last = None;
     Ok(Some(At::Files { open: None }))
@@ -3016,10 +3171,11 @@ impl Walk {
       out,
     )?;
     let text_id = *blake3::hash(&logged.text).as_bytes();
+    let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .manifests
       .sent
-      .insert_bounded(text_id, entry.node, &mut self.table_budget);
+      .insert_bounded(text_id, entry.node, budget);
     self.manifest_last = Some((text_id, entry.node));
     count_manifest_path(ManifestPath::AtHandWhole);
     Ok(true)
@@ -3047,7 +3203,7 @@ impl Walk {
     {
       self.manifests.ahead.clear();
       self.manifests.chunks_asked = 0;
-      self.ask_manifest_rows(store, entry.position, room.left())?;
+      self.ask_manifest_rows(store, entry.position, room)?;
       return Ok(false);
     }
     if self
@@ -3130,21 +3286,24 @@ impl Walk {
         }
       }
       let _ = self.manifests.ahead.pop_front();
+      let budget = self.table_budget.as_mut().unwrap_or(room);
       self
         .manifests
         .sent
-        .insert_bounded(row.text, entry.node, &mut self.table_budget);
+        .insert_bounded(row.text, entry.node, budget);
       self.manifest_last = Some((row.text, entry.node));
       return Ok(true);
     }
     let _ = self.manifests.ahead.pop_front();
+    let left = room.left();
+    let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .manifests
       .sent
-      .insert_bounded(row.text, entry.node, &mut self.table_budget);
+      .insert_bounded(row.text, entry.node, budget);
     self.manifest_last = Some((row.text, entry.node));
     self.manifest_whole = Some(entry.position);
-    self.ask_single_log_text(store, WholeLog::Manifest, entry.node, room.left())?;
+    self.ask_single_log_text(store, WholeLog::Manifest, entry.node, left)?;
     Ok(false)
   }
 
@@ -3190,9 +3349,10 @@ impl Walk {
     &mut self,
     store: &impl Store,
     position: u64,
-    room: u64,
+    room: &mut Admission,
   ) -> Result<(), Refusal> {
-    let limit = batch_row_limit::<Ahead>(store, room);
+    let left = room.left();
+    let limit = batch_row_limit::<Ahead>(store, left);
     if self.manifest_scan.len() < limit && !self.manifest_done {
       let start = self
         .manifest_scan
@@ -3206,7 +3366,7 @@ impl Walk {
         self.manifest_next = last.position.saturating_add(1);
       }
       for entry in batch {
-        self.note_manifest_node(entry.position, entry.node);
+        self.note_manifest_node(entry.position, entry.node, room);
         self.manifest_scan.push_back(entry);
       }
     }
@@ -3225,7 +3385,7 @@ impl Walk {
     }
     let path = crate::push::intake::MANIFEST_PATH.to_vec();
     self.manifests.asked = vec![(path.clone(), items)];
-    self.manifests.room = room.min(store.text_bytes_a_step());
+    self.manifests.room = left.min(store.text_bytes_a_step());
     self.manifests.want = Some(crate::render::Want::Rows {
       logs: vec![(path, nodes)],
     });
@@ -3238,7 +3398,7 @@ impl Walk {
     &mut self,
     store: &impl Store,
     open: Option<Vec<u8>>,
-    room: &mut Admission,
+    (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
     if self.files.unkept {
@@ -3247,14 +3407,17 @@ impl Walk {
       });
     }
     if self.files.ahead.is_empty() {
-      if !self.ask_file_rows(store, room.left())? {
+      if !self.ask_file_rows(store, room)? {
         if open.is_some() {
           changegroup::put_end(out);
         }
         changegroup::put_end(out);
-        self.files.sent.clear(&mut self.table_budget);
-        self.file_log_nodes.clear(&mut self.table_budget);
-        self.changelog_nodes.clear(&mut self.table_budget);
+        let budget = self.table_budget.as_mut().unwrap_or(room);
+        self.files.sent.clear(budget);
+        self.file_last = None;
+        self.file_whole = FileWhole::Idle;
+        self.file_log_nodes.clear(budget);
+        self.changelog_nodes.clear(budget);
         return Ok(None);
       }
       return Ok(Some(At::Files { open }));
@@ -3268,46 +3431,113 @@ impl Walk {
       self.files.ask_chunks(room.left());
       return Ok(Some(At::Files { open }));
     }
-    self.emit_file_ahead(store, open, room, out)
+    self.emit_file_ahead(store, open, (room, coalescing), out)
   }
 
-  /// Ensures `table_budget` can hold one more `files.sent` entry (reclaiming optional node caches
-  /// first if tight) before mutating `out` in [`Walk::emit_file_ahead`].
-  fn ensure_file_sent_room(
+  /// Closes the previous file group (if any), writes the header of `path`, and resets per-file
+  /// delta-base caches when transitioning to a new file log.
+  fn open_file_group(
     &mut self,
-    text_id: &[u8; 32],
+    had_open: bool,
     opening_new: bool,
+    path: &[u8],
+    room: &mut Admission,
+    out: &mut Vec<u8>,
   ) -> Result<(), Refusal> {
-    if !opening_new && self.files.sent.contains(text_id) {
+    if !opening_new {
       return Ok(());
     }
-    let need = BoundedSent::<Node>::map_entry_bytes();
-    let reclaimable = if opening_new {
-      self.files.sent.charged
-    } else {
-      0
-    };
-    if self.table_budget.left().saturating_add(reclaimable) >= need {
-      return Ok(());
+    if had_open {
+      changegroup::put_end(out);
     }
-    self.file_log_nodes.clear(&mut self.table_budget);
-    self.changelog_nodes.clear(&mut self.table_budget);
-    let avail = self.table_budget.left().saturating_add(reclaimable);
-    if avail < need {
-      return Err(Refusal::PastAdmission(PastAdmission {
-        asked: need,
-        left: avail,
-      }));
-    }
+    changegroup::put_name(path, out).map_err(|_| unencodable("a path"))?;
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    self.files.sent.clear(budget);
+    self.file_last = None;
     Ok(())
   }
 
-  /// Emits the front ready `files.ahead` item atomically with respect to `PastAdmission`.
+  /// Pops the emitted front `files.ahead` item, updates bounded delta caches (`file_last` +
+  /// `files.sent`), and increments the matching non-vacuity counter.
+  fn finish_file_revision(
+    &mut self,
+    text_id: [u8; 32],
+    node: Node,
+    room: &mut Admission,
+    as_stored: bool,
+  ) {
+    let _ = self.files.ahead.pop_front();
+    let budget = self.table_budget.as_mut().unwrap_or(room);
+    self.files.sent.insert_bounded(text_id, node, budget);
+    self.file_last = Some((text_id, node));
+    if as_stored {
+      self.files.stored = self.files.stored.saturating_add(1);
+    } else {
+      self.files_whole_sent = self.files_whole_sent.saturating_add(1);
+    }
+  }
+
+  /// Emits the front `files.ahead` revision via `Want::Texts` when its stored delta base was
+  /// evicted from `files.sent` (or absent from this answer), staying atomic across `PastAdmission`
+  /// and avoiding spent-room `Want::Texts` asks while coalescing.
+  fn emit_file_fallback(
+    &mut self,
+    open: Option<Vec<u8>>,
+    opening_new: bool,
+    (row, header): (crate::render::StoredRevision, ([Node; 2], Node, u16)),
+    (room, coalescing): (&mut Admission, bool),
+    out: &mut Vec<u8>,
+  ) -> Result<Option<At>, Refusal> {
+    match &self.file_whole {
+      FileWhole::Ready(text) => {
+        let need = to_u64(text.len().saturating_add(delta::HUNK_HEADER_LEN));
+        require_room(room, need)?;
+        let Some(ahead) = self.files.ahead.front() else {
+          return Ok(Some(At::Files { open }));
+        };
+        let (node, found) = (ahead.node, ahead.path.clone());
+        self.open_file_group(open.is_some(), opening_new, &found, room, out)?;
+        let FileWhole::Ready(text) = core::mem::take(&mut self.file_whole) else {
+          return Err(Refusal::Store {
+            what: "a file revision",
+          });
+        };
+        let (parents, link, flags) = header;
+        self.put((node, parents, link, flags), &text, room, out)?;
+        self.finish_file_revision(row.text, node, room, false);
+        Ok(Some(At::Files { open: Some(found) }))
+      }
+      FileWhole::Past { left } if room.left() <= *left => {
+        Err(Refusal::PastAdmission(PastAdmission {
+          asked: left.saturating_add(1),
+          left: room.left(),
+        }))
+      }
+      FileWhole::Past { .. } | FileWhole::Idle => {
+        if coalescing {
+          return Ok(Some(At::Files { open }));
+        }
+        let most = room.left();
+        self.file_whole = FileWhole::Asking { most };
+        self.files.want = Some(crate::render::Want::Texts {
+          texts: vec![row.text],
+          most,
+        });
+        Ok(Some(At::Files { open }))
+      }
+      FileWhole::Asking { .. } => Err(Refusal::Store {
+        what: "a file revision",
+      }),
+    }
+  }
+
+  /// Emits the front ready `files.ahead` item atomically with respect to `PastAdmission`, falling
+  /// back to `Want::Texts` when its stored delta base was evicted from `files.sent`.
   fn emit_file_ahead(
     &mut self,
     store: &impl Store,
     open: Option<Vec<u8>>,
-    room: &mut Admission,
+    (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
     let Some(ahead) = self.files.ahead.front() else {
@@ -3318,9 +3548,7 @@ impl Walk {
         what: "a file revision the changeset store keeps no row of",
       });
     };
-    let stored = ahead.chunk.as_deref().unwrap_or_default();
-    let plain = plain_of(&row.place, stored, room.left())?;
-    let (parents, link, flags) = match ahead.meta {
+    let header = match ahead.meta {
       Some(meta) => meta,
       None => {
         let entry = store
@@ -3332,34 +3560,31 @@ impl Walk {
       }
     };
     let opening_new = open.as_deref() != Some(ahead.path.as_slice());
-    let base_node = match row.base {
-      None => None,
-      Some(base) if !opening_new => Some(*self.files.sent.get(&base).ok_or(Refusal::Store {
-        what: "a file revision whose stored base this answer did not send",
-      })?),
-      Some(_) => {
-        return Err(Refusal::Store {
-          what: "a file revision whose stored base this answer did not send",
-        });
+    let base_node = row.base.and_then(|base| {
+      if opening_new {
+        return None;
       }
-    };
+      self
+        .file_last
+        .filter(|(text, _)| *text == base)
+        .map(|(_, sent_node)| sent_node)
+        .or_else(|| self.files.sent.get(&base).copied())
+    });
+    if row.base.is_some() && base_node.is_none() {
+      return self.emit_file_fallback(open, opening_new, (row, header), (room, coalescing), out);
+    }
+    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let plain = plain_of(&row.place, stored, room.left())?;
     let hunk = if base_node.is_none() {
       delta::HUNK_HEADER_LEN
     } else {
       0
     };
     require_room(room, to_u64(plain.len().saturating_add(hunk)))?;
-    let node = ahead.node;
-    let found = ahead.path.clone();
+    let (node, found) = (ahead.node, ahead.path.clone());
     let plain_owned = plain.into_owned();
-    self.ensure_file_sent_room(&row.text, opening_new)?;
-    if opening_new {
-      if open.is_some() {
-        changegroup::put_end(out);
-      }
-      changegroup::put_name(&found, out).map_err(|_| unencodable("a path"))?;
-      self.files.sent.clear(&mut self.table_budget);
-    }
+    self.open_file_group(open.is_some(), opening_new, &found, room, out)?;
+    let (parents, link, flags) = header;
     match base_node {
       None => self.put((node, parents, link, flags), &plain_owned, room, out)?,
       Some(base) => self.put_delta(
@@ -3369,12 +3594,7 @@ impl Walk {
         out,
       )?,
     }
-    let _ = self.files.ahead.pop_front();
-    let _ = self
-      .files
-      .sent
-      .insert_checked(row.text, node, &mut self.table_budget);
-    self.files.stored = self.files.stored.saturating_add(1);
+    self.finish_file_revision(row.text, node, room, true);
     Ok(Some(At::Files { open: Some(found) }))
   }
 
@@ -3429,15 +3649,15 @@ impl Walk {
     path: &[u8],
     entry: &LogRowEntry,
     link: Rev,
+    room: &mut Admission,
   ) -> Result<Option<([Node; 2], Node, u16)>, Refusal> {
+    let budget = self.table_budget.as_mut().unwrap_or(room);
     if self.file_log_path.as_slice() != path {
       self.file_log_path.clear();
       self.file_log_path.extend_from_slice(path);
-      self.file_log_nodes.clear(&mut self.table_budget);
+      self.file_log_nodes.clear(budget);
     }
-    self
-      .file_log_nodes
-      .note(entry.position, entry.node, &mut self.table_budget);
+    self.file_log_nodes.note(entry.position, entry.node, budget);
     let RowMeta::Indexed { parents, flags } = entry.meta else {
       return Ok(None);
     };
@@ -3453,8 +3673,9 @@ impl Walk {
 
   /// Scans up to [`Store::rows_a_step`] file rows in contiguous batches and issues one
   /// [`crate::render::Want::Rows`]; returns `Ok(false)` at EOF when no further revisions remain.
-  fn ask_file_rows(&mut self, store: &impl Store, room: u64) -> Result<bool, Refusal> {
-    let limit = batch_row_limit::<Ahead>(store, room);
+  fn ask_file_rows(&mut self, store: &impl Store, room: &mut Admission) -> Result<bool, Refusal> {
+    let left = room.left();
+    let limit = batch_row_limit::<Ahead>(store, left);
     let mut asked: AskedRows = Vec::new();
     let mut taken = 0_usize;
     let mut scanned = 0_usize;
@@ -3464,7 +3685,7 @@ impl Walk {
       };
       scanned = scanned.saturating_add(1);
       if let Some(link) = entry.link.filter(|link| self.missing.contains(*link)) {
-        let meta = self.resolve_file_meta(store, &found, &entry, link)?;
+        let meta = self.resolve_file_meta(store, &found, &entry, link, room)?;
         let item = AskedItem {
           position: entry.position,
           node: entry.node,
@@ -3476,9 +3697,8 @@ impl Walk {
         }
         taken = taken.saturating_add(1);
       } else if self.file_log_path.as_slice() == found.as_slice() {
-        self
-          .file_log_nodes
-          .note(entry.position, entry.node, &mut self.table_budget);
+        let budget = self.table_budget.as_mut().unwrap_or(room);
+        self.file_log_nodes.note(entry.position, entry.node, budget);
       }
     }
     if asked.is_empty() {
@@ -3489,7 +3709,7 @@ impl Walk {
       .map(|(path, items)| (path.clone(), items.iter().map(|item| item.node).collect()))
       .collect();
     self.files.asked = asked;
-    self.files.room = room;
+    self.files.room = left;
     self.files.want = Some(crate::render::Want::Rows { logs });
     Ok(true)
   }
@@ -3630,9 +3850,10 @@ impl Pull {
       }
       Given::TextsPast => {
         self.data_asked.clear();
-        self.past = self.texts_most;
+        self.past = self.texts_most.take();
       }
       Given::Chunks(data) | Given::Texts(data) => {
+        self.texts_most = None;
         let asked = core::mem::take(&mut self.data_asked);
         self.short |= data.len() != asked.len();
         for (at, data) in asked.into_iter().zip(data) {
@@ -3644,20 +3865,55 @@ impl Pull {
     }
   }
 
+  /// Refuses a previously exceeded whole-text bound while `room` offers no more space; clears the
+  /// bound when a later turn supplies strictly more room so `ask_data` can retry cleanly.
+  fn check_past(&mut self, room: &Admission) -> Result<(), Refusal> {
+    if let Some(left) = self.past {
+      if room.left() <= left {
+        return Err(Refusal::PastAdmission(crate::PastAdmission {
+          asked: left.saturating_add(1),
+          left: room.left(),
+        }));
+      }
+      self.past = None;
+    }
+    Ok(())
+  }
+
+  /// Whether the front batched revision has no bytes yet.
+  fn front_needs_data(&self) -> bool {
+    self
+      .batch
+      .front()
+      .is_some_and(|batched| batched.data.is_none())
+  }
+
+  /// Whether [`Pull::ask_data`] would issue `Want::Texts` (no stored chunk pending, at least one
+  /// whole text pending).
+  fn next_data_is_whole(&self) -> bool {
+    let mut has_whole = false;
+    for batched in &self.batch {
+      if batched.data.is_some() {
+        continue;
+      }
+      match batched.send {
+        Some(Sending::Stored { .. }) => return false,
+        Some(Sending::Whole { .. }) => has_whole = true,
+        None => {}
+      }
+    }
+    has_whole
+  }
+
   /// Takes the pull's next unit (module docs of [`Pull`]): whether more follow.
   fn step(
     &mut self,
     store: &impl Store,
     version: Version,
-    room: &mut Admission,
+    (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    if let Some(left) = self.past {
-      return Err(Refusal::PastAdmission(crate::PastAdmission {
-        asked: left.saturating_add(1),
-        left,
-      }));
-    }
+    self.check_past(room)?;
     if self.short {
       return Err(Refusal::Store {
         what: "a file revision the changeset store gave short",
@@ -3691,12 +3947,10 @@ impl Pull {
     if self.batch.iter().any(|batched| batched.send.is_none()) {
       self.decide(store)?;
     }
-    if self
-      .batch
-      .front()
-      .is_some_and(|batched| batched.data.is_none())
-    {
-      self.ask_data(room.left());
+    if self.front_needs_data() {
+      if !coalescing || !self.next_data_is_whole() {
+        self.ask_data(room.left());
+      }
       return Ok(true);
     }
     let Some(Batched {
@@ -4079,7 +4333,7 @@ impl Named {
     &mut self,
     store: &impl Store,
     (missing, version): (&pull::Ranges, Version),
-    (logs, table_budget): (&mut LogTexts, &mut Admission),
+    (logs, table_budget): (&mut LogTexts, Option<&mut Admission>),
     manifest_deltas: &mut u64,
     room: &mut Admission,
     out: &mut Vec<u8>,
@@ -4129,7 +4383,7 @@ impl Named {
     &mut self,
     store: &impl Store,
     (node, link, version): (Node, Node, Version),
-    (logs, table_budget): (&mut LogTexts, &mut Admission),
+    (logs, mut table_budget): (&mut LogTexts, Option<&mut Admission>),
     manifest_deltas: &mut u64,
     room: &mut Admission,
     out: &mut Vec<u8>,
@@ -4138,7 +4392,13 @@ impl Named {
       return self.manifest_from_fallback(store, (node, link, version), logs, room, out);
     }
     if self.manifest_pending.node != Some(node)
-      && self.manifest_resident(store, (node, link, version), table_budget, room, out)?
+      && self.manifest_resident(
+        store,
+        (node, link, version),
+        table_budget.as_deref_mut(),
+        room,
+        out,
+      )?
     {
       return Ok(true);
     }
@@ -4158,7 +4418,7 @@ impl Named {
     &mut self,
     store: &impl Store,
     (node, link, version): (Node, Node, Version),
-    table_budget: &mut Admission,
+    table_budget: Option<&mut Admission>,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -4173,9 +4433,10 @@ impl Named {
       out,
     )?;
     let text_id = *blake3::hash(&logged.text).as_bytes();
+    let budget = table_budget.unwrap_or(room);
     self
       .sent_manifest_texts
-      .insert_bounded(text_id, node, table_budget);
+      .insert_bounded(text_id, node, budget);
     self.manifest_last = Some((text_id, node));
     count_manifest_path(ManifestPath::AtHandWhole);
     Ok(true)
@@ -4187,7 +4448,7 @@ impl Named {
     &mut self,
     store: &impl Store,
     (node, link, version): (Node, Node, Version),
-    (logs, table_budget): (&mut LogTexts, &mut Admission),
+    (logs, table_budget): (&mut LogTexts, Option<&mut Admission>),
     manifest_deltas: &mut u64,
     room: &mut Admission,
     out: &mut Vec<u8>,
@@ -4208,9 +4469,10 @@ impl Named {
     let decision = self.decide_named_manifest_base(store, row, entry.parents);
     let Some((base_node, path)) = decision else {
       self.manifest_pending.clear();
+      let budget = table_budget.unwrap_or(room);
       self
         .sent_manifest_texts
-        .insert_bounded(row.text, node, table_budget);
+        .insert_bounded(row.text, node, budget);
       self.manifest_last = Some((row.text, node));
       self.manifest_fallback = Some(node);
       logs.ask(store, WholeLog::Manifest, node)?;
@@ -4242,9 +4504,10 @@ impl Named {
       *manifest_deltas = manifest_deltas.saturating_add(1);
     }
     count_manifest_path(path);
+    let budget = table_budget.unwrap_or(room);
     self
       .sent_manifest_texts
-      .insert_bounded(row.text, node, table_budget);
+      .insert_bounded(row.text, node, budget);
     self.manifest_last = Some((row.text, node));
     self.manifest_pending.clear();
     Ok(true)

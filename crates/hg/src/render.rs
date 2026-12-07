@@ -1490,7 +1490,6 @@ impl Streaming {
     let byte_budget = self.step_copy.map_or(u64::MAX, |copy| copy.bytes);
     let mut rows_left = rows_a_step(store);
     let (mut rev, mut offset) = (rev, offset);
-    let mut coalesced = false;
     loop {
       let log = self.current.take().ok_or(Refused::TooLong)?;
       match self.index_entry_log(index, store, &log, (rev, offset, rows_left), admission, out) {
@@ -1508,15 +1507,11 @@ impl Streaming {
           if !self.can_coalesce_inline_log(next_log, (moved, byte_budget, rows_left), admission) {
             return Ok(Stage::Index(0, 0));
           }
-          coalesced = true;
           rev = 0;
           offset = 0;
         }
         Err(err) => {
           self.current = Some(log);
-          if coalesced {
-            return Ok(Stage::Index(0, 0));
-          }
           return Err(err);
         }
       }
@@ -1572,7 +1567,7 @@ impl Streaming {
       };
       offset = offset.saturating_add(len);
     }
-    true
+    offset == held.data
   }
 
   /// Validates one revision `idx` at `offset` of held inline `log`; returns its span length on success.

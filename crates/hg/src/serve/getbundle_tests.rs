@@ -2723,6 +2723,118 @@ fn manifest_from_delta_recovers_line_zero_and_defers_shifted_deltas() {
   assert_eq!(super::manifest_from_delta(base_mf, &shift_delta), None);
 }
 
+/// W6-HG-CG R2 P5 (`manifest_from_delta` boundary validation): do append valid, truncated,
+/// negative-length, and out-of-order trailing hunks after a valid line-0 replacement. Expect
+/// `Some(next_mf)` for valid monotone hunks and `None` for any malformed or out-of-order trailing
+/// hunk.
+#[test]
+fn manifest_from_delta_rejects_malformed_and_out_of_order_trailing_hunks() {
+  let base_mf: Node = [0x12; 20];
+  let next_mf: Node = [0xab; 20];
+  let next_hex: String = next_mf.iter().map(|b| format!("{b:02x}")).collect();
+  let mut line_zero = Vec::new();
+  line_zero.extend_from_slice(&0_i32.to_be_bytes());
+  line_zero.extend_from_slice(&41_i32.to_be_bytes());
+  line_zero.extend_from_slice(&41_i32.to_be_bytes());
+  line_zero.extend_from_slice(next_hex.as_bytes());
+  line_zero.push(b'\n');
+
+  // Valid line-0 hunk + valid monotone trailing hunk at 41..50 -> Some(next_mf).
+  let mut valid_two = line_zero.clone();
+  valid_two.extend_from_slice(&41_i32.to_be_bytes());
+  valid_two.extend_from_slice(&50_i32.to_be_bytes());
+  valid_two.extend_from_slice(&3_i32.to_be_bytes());
+  valid_two.extend_from_slice(b"abc");
+  assert_eq!(
+    super::manifest_from_delta(base_mf, &valid_two),
+    Some(next_mf)
+  );
+
+  // Valid line-0 hunk + truncated trailing header -> None.
+  let mut truncated = line_zero.clone();
+  truncated.extend_from_slice(&[0x00, 0x01, 0x02]);
+  assert_eq!(super::manifest_from_delta(base_mf, &truncated), None);
+
+  // Valid line-0 hunk + negative-length trailing hunk -> None.
+  let mut negative_len = line_zero.clone();
+  negative_len.extend_from_slice(&41_i32.to_be_bytes());
+  negative_len.extend_from_slice(&50_i32.to_be_bytes());
+  negative_len.extend_from_slice(&(-1_i32).to_be_bytes());
+  assert_eq!(super::manifest_from_delta(base_mf, &negative_len), None);
+
+  // Valid line-0 hunk + out-of-order trailing hunk (`start = 40 < prev_end = 41`) -> None.
+  let mut out_of_order = line_zero;
+  out_of_order.extend_from_slice(&40_i32.to_be_bytes());
+  out_of_order.extend_from_slice(&45_i32.to_be_bytes());
+  out_of_order.extend_from_slice(&2_i32.to_be_bytes());
+  out_of_order.extend_from_slice(b"xy");
+  assert_eq!(super::manifest_from_delta(base_mf, &out_of_order), None);
+}
+
+/// W6-HG-CG R2 P3 (whole `getbundle()` / `changegroup()` `table_budget` accounting): do run a
+/// shared-admission walk and whole `getbundle()` on a 20-commit let-go stored-delta history.
+/// Expect: every byte held in retained tables is charged directly against the shared `Admission`
+/// (never 2× admission across tables + output), reclaimed cleanly on tight room, and byte-exact.
+#[test]
+fn whole_getbundle_and_changegroup_account_table_budget_within_shared_admission() {
+  let (served, outgoing) = linear_let_go_store(20);
+  // 1. Verify direct shared-admission charging: at every step, spent admission >= table_bytes_held.
+  let initial = 1_u64 << 20;
+  let mut shared = Admission::new(initial);
+  let mut walk = super::Walk::begin(&served, &outgoing, Version::V03, &mut shared).unwrap();
+  walk.share_table_budget();
+  let mut out = Vec::new();
+  let mut peak_tables = 0_u64;
+  while walk.step(&served, &mut shared, &mut out).unwrap() {
+    let held = walk.table_bytes_held();
+    let spent = initial - shared.left();
+    assert!(
+      spent >= held,
+      "shared admission spent ({spent}) must include live table_bytes_held ({held})"
+    );
+    peak_tables = peak_tables.max(held);
+  }
+  assert!(
+    peak_tables > 0,
+    "expected retained tables to charge shared admission"
+  );
+  assert_eq!(walk.table_bytes_held(), 0);
+
+  // 2. Verify whole `getbundle()` with shared accounting + reclaim under tight admission.
+  let blob = caps(CLIENT_BLOB);
+  let asked = Asked {
+    bundlecaps: &blob,
+    ..Asked::default()
+  };
+  let mut full_out = Vec::new();
+  getbundle(&served, &asked, &mut room(), &mut full_out).unwrap();
+  let min_room = least_room(1 << 20, |budget| {
+    getbundle(
+      &served,
+      &asked,
+      &mut Admission::new(budget),
+      &mut Vec::new(),
+    )
+    .is_ok()
+  });
+  let mut tight_out = Vec::new();
+  getbundle(
+    &served,
+    &asked,
+    &mut Admission::new(min_room),
+    &mut tight_out,
+  )
+  .unwrap();
+  assert_eq!(tight_out, full_out);
+  let below = getbundle(
+    &served,
+    &asked,
+    &mut Admission::new(min_room - 1),
+    &mut Vec::new(),
+  );
+  assert!(matches!(below, Err(Refusal::PastAdmission(_))));
+}
+
 /// W6-HG-CG R1 P4: `Answering::step_walk` yields when `walk.step` skips a row without writing bytes
 /// instead of spinning through unbounded consecutive skipped rows.
 #[test]

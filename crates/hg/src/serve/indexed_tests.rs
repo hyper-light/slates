@@ -5162,4 +5162,352 @@ mod r1_regression {
       }
     }
   }
+
+  #[derive(Default)]
+  struct WantTally {
+    texts_answered: u64,
+    texts_past: u64,
+  }
+
+  fn answer_wants_counted(answering: &mut Answering, fixture: &RepoFixture, tally: &mut WantTally) {
+    while let Some(want) = answering.wants().cloned() {
+      match want {
+        Want::Rows { logs } => {
+          let out = logs
+            .iter()
+            .map(|(path, nodes)| {
+              nodes
+                .iter()
+                .map(|n| fixture.rows.get(&(path.clone(), *n)).copied())
+                .collect()
+            })
+            .collect();
+          answering.give(Given::Rows(out));
+        }
+        Want::Chunks { places } => {
+          let out = places
+            .iter()
+            .map(|p| fixture.chunks.get(&p.payload).cloned().unwrap_or_default())
+            .collect();
+          answering.give(Given::Chunks(out));
+        }
+        Want::Texts { texts: asked, most } => {
+          give_texts_counted(answering, fixture, &asked, most, tally);
+        }
+      }
+    }
+  }
+
+  fn give_texts_counted(
+    answering: &mut Answering,
+    fixture: &RepoFixture,
+    asked: &[[u8; 32]],
+    most: u64,
+    tally: &mut WantTally,
+  ) {
+    let mut total = 0_u64;
+    let mut out = Vec::new();
+    for id in asked {
+      let text = fixture.texts.get(id).cloned().unwrap_or_default();
+      total = total.saturating_add(u64::try_from(text.len()).unwrap());
+      if total > most {
+        tally.texts_past += 1;
+        answering.give(Given::TextsPast);
+        return;
+      }
+      out.push(text);
+    }
+    tally.texts_answered += u64::try_from(out.len()).unwrap();
+    answering.give(Given::Texts(out));
+  }
+
+  fn drive_turns_counted(
+    answering: &mut Answering,
+    view: &Indexed<'_>,
+    fixture: &RepoFixture,
+    turn_room: u64,
+  ) -> Result<(Vec<u8>, WantTally), Refusal> {
+    let mut wire = Vec::new();
+    let mut tally = WantTally::default();
+    for _ in 0..10_000 {
+      answer_wants_counted(answering, fixture, &mut tally);
+      let mut room = Admission::new(turn_room);
+      if !answering.step(view, &mut room, &mut wire)? {
+        return Ok((wire, tally));
+      }
+    }
+    Err(Refusal::Store {
+      what: "exceeded turn bound",
+    })
+  }
+
+  fn verify_file_group_sha1s(
+    cg: &Changegroup<'_>,
+    expected_count: usize,
+    initial_known: Option<(Node, Vec<u8>)>,
+  ) {
+    assert_eq!(cg.files.len(), 1);
+    assert_eq!(cg.files[0].revisions.len(), expected_count);
+    let mut texts: BTreeMap<Node, Vec<u8>> = BTreeMap::new();
+    if let Some((node, text)) = initial_known {
+      texts.insert(node, text);
+    }
+    for rev in cg.group(&cg.files[0].revisions) {
+      let base = if rev.base == NULL_NODE {
+        Vec::new()
+      } else {
+        texts[&rev.base].clone()
+      };
+      let text = delta::apply(&base, rev.data, &mut big_room()).unwrap();
+      assert_eq!(node::compute(&rev.p1, &rev.p2, &text).unwrap(), rev.node);
+      texts.insert(rev.node, text);
+    }
+  }
+
+  fn build_mixed_stored_and_whole_pull_fixture(
+    body_len: usize,
+    window: usize,
+  ) -> (RepoFixture, Node, Vec<u8>) {
+    let mut fixture = build_fixture(&FixtureSpec {
+      commits: 6,
+      body_len,
+      window,
+      chunk_stored: false,
+      cs_deltas: false,
+      skip_manifest_rev: None,
+      cs_flags: 0,
+    });
+    let mut file_nodes = Vec::new();
+    for rev in 0..6_u32 {
+      let row = fixture
+        .index
+        .revision(&fixture.store, Log::File(b"f.txt"), rev)
+        .unwrap();
+      file_nodes.push(row.node);
+    }
+    let base_file_row = fixture.rows[&(b"f.txt".to_vec(), file_nodes[0])];
+    let base_file_text = fixture.texts[&base_file_row.text].clone();
+    // Revs 1..=3: stored whole so coalescing packs 3 revisions in one turn.
+    for &fnode in &file_nodes[1..=3] {
+      let row = fixture.rows.get_mut(&(b"f.txt".to_vec(), fnode)).unwrap();
+      let ftext = fixture.texts[&row.text].clone();
+      let payload = ContentId::of(&ftext).0;
+      fixture.chunks.insert(payload, ftext.clone());
+      row.base = None;
+      row.place = StoredPlace {
+        payload,
+        offset: 0,
+        len: u64::try_from(ftext.len()).unwrap(),
+        chunk: false,
+      };
+    }
+    // Revs 4..=5: stored delta against an unheld base -> `Pull` chooses `Sending::Whole`.
+    for &fnode in &file_nodes[4..=5] {
+      fixture
+        .rows
+        .get_mut(&(b"f.txt".to_vec(), fnode))
+        .unwrap()
+        .base = Some([0xcd; 32]);
+    }
+    let_go_all(&mut fixture);
+    (fixture, file_nodes[0], base_file_text)
+  }
+
+  /// W6-HG-CG R2 P1: `Answering::step_walk` coalescing followed by a `Sending::Whole` file
+  /// revision must never issue `Want::Texts` with a spent `room.left()` or permanently poison
+  /// `Pull.past`, both when `turn_room < StepCopy.bytes` and when `turn_room > StepCopy.bytes`.
+  #[test]
+  fn r2_repro1_pull_coalescing_whole_file_revs_succeed_below_and_above_stepcopy() {
+    for (body_len, window, turn_room) in [(600, 4096, 2_000_u64), (30_000, 64 * 1024, 100_000_u64)]
+    {
+      let (fixture, base_node, base_text) =
+        build_mixed_stored_and_whole_pull_fixture(body_len, window);
+      let view = Indexed::new(
+        &fixture.index,
+        &fixture.store,
+        default_state(),
+        (StepCopy::unlearned(94_797, 128), &mut big_room()),
+      )
+      .unwrap();
+      let heads = hex(fixture.cs_nodes.last().unwrap());
+      let common = hex(&fixture.cs_nodes[0]);
+      let asked = Asked {
+        heads: heads.as_bytes(),
+        common: common.as_bytes(),
+        bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+        ..Asked::default()
+      };
+      let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+      let (wire, tally) = drive_turns_counted(&mut answering, &view, &fixture, turn_room).unwrap();
+      assert_eq!(
+        tally.texts_past, 0,
+        "coalescing must not waste Want::Texts -> TextsPast round-trips (turn_room={turn_room})"
+      );
+      assert!(
+        tally.texts_answered >= 2,
+        "expected >= 2 whole file revisions served via Want::Texts, got {}",
+        tally.texts_answered
+      );
+      let (_, cg) = decode_cg_from_bundle(&wire);
+      assert_eq!((cg.changelog.len(), cg.manifests.len()), (5, 5));
+      verify_file_group_sha1s(&cg, 5, Some((base_node, base_text)));
+    }
+  }
+
+  fn drive_texts_past_recovery(
+    answering: &mut Answering,
+    view: &Indexed<'_>,
+    fixture: &RepoFixture,
+  ) -> (Vec<u8>, WantTally, bool) {
+    let mut wire = Vec::new();
+    let mut tally = WantTally::default();
+    let mut hit_past = false;
+    for _ in 0..10_000 {
+      answer_wants_counted(answering, fixture, &mut tally);
+      let turn = if hit_past { 4_000 } else { 300 };
+      match answering.step(view, &mut Admission::new(turn), &mut wire) {
+        Ok(true) => {}
+        Ok(false) => break,
+        Err(Refusal::PastAdmission(_)) if !hit_past && tally.texts_past > 0 => {
+          let again = answering.step(view, &mut Admission::new(300), &mut wire);
+          assert!(matches!(again, Err(Refusal::PastAdmission(_))));
+          hit_past = true;
+        }
+        Err(Refusal::PastAdmission(_)) if !hit_past => {
+          if !answering
+            .step(view, &mut Admission::new(4_000), &mut wire)
+            .unwrap()
+          {
+            break;
+          }
+        }
+        Err(err) => panic!("unexpected refusal: {err:?}"),
+      }
+    }
+    (wire, tally, hit_past)
+  }
+
+  /// W6-HG-CG R2 P1 layer (a): when `Pull` genuinely hits `Given::TextsPast` on a turn too small
+  /// for a `Sending::Whole` file revision (`before == 0`), retrying at the same room refuses
+  /// `PastAdmission`, and retrying on a later turn with strictly more room clears `Pull.past` and
+  /// completes cleanly.
+  #[test]
+  fn r2_p1_pull_texts_past_clears_and_retries_on_larger_turn_room() {
+    let (fixture, base_node, base_text) = build_mixed_stored_and_whole_pull_fixture(600, 4096);
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      default_state(),
+      (StepCopy::unlearned(u64::MAX, 128), &mut big_room()),
+    )
+    .unwrap();
+    let heads = hex(fixture.cs_nodes.last().unwrap());
+    let common = hex(&fixture.cs_nodes[0]);
+    let asked = Asked {
+      heads: heads.as_bytes(),
+      common: common.as_bytes(),
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+    let (wire, tally, hit_past) = drive_texts_past_recovery(&mut answering, &view, &fixture);
+    assert!(
+      hit_past,
+      "expected Pull to trigger and recover from TextsPast"
+    );
+    assert_eq!(tally.texts_past, 1);
+    let (_, cg) = decode_cg_from_bundle(&wire);
+    assert_eq!((cg.changelog.len(), cg.manifests.len()), (5, 5));
+    verify_file_group_sha1s(&cg, 5, Some((base_node, base_text)));
+  }
+
+  /// W6-HG-CG R2 P3 (`repro2` + evicted `files.sent` fallback): cloning a 30-rev single-file
+  /// history under `begin_room = 1024 B` succeeds without `PastAdmission`, and when non-consecutive
+  /// file deltas rest on a base evicted from `files.sent`, `Walk` falls back cleanly to
+  /// `Want::Texts` (preserving exact SHA-1s and zero wasted `TextsPast` under coalescing).
+  #[test]
+  fn r2_repro2_tight_begin_room_single_file_clone_and_evicted_file_base_fallback() {
+    let mut linear = build_fixture(&FixtureSpec {
+      commits: 30,
+      body_len: 64,
+      window: 4096,
+      chunk_stored: true,
+      cs_deltas: true,
+      skip_manifest_rev: None,
+      cs_flags: 0,
+    });
+    let_go_all(&mut linear);
+    let view = Indexed::new(
+      &linear.index,
+      &linear.store,
+      default_state(),
+      (StepCopy::unlearned(94_797, 128), &mut big_room()),
+    )
+    .unwrap();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut ans = Answering::begin(&view, &asked, &mut Admission::new(1024)).unwrap();
+    let (wire, tally) = drive_turns_counted(&mut ans, &view, &linear, 64 * 1024 * 1024).unwrap();
+    assert_eq!(tally.texts_past, 0);
+    let (_, cg) = decode_cg_from_bundle(&wire);
+    assert_eq!((cg.changelog.len(), cg.manifests.len()), (30, 30));
+    verify_file_group_sha1s(&cg, 30, None);
+
+    // Now point file revs 15..30 as stored deltas against rev 0 so FIFO eviction of rev 0 from
+    // `files.sent` under `begin_room = 1024` forces `FileWhole` `Want::Texts` fallback!
+    let f0 = linear
+      .index
+      .revision(&linear.store, Log::File(b"f.txt"), 0)
+      .unwrap()
+      .node;
+    let f0_row = linear.rows[&(b"f.txt".to_vec(), f0)];
+    let f0_text = linear.texts[&f0_row.text].clone();
+    for rev in 15..30_u32 {
+      let fnode = linear
+        .index
+        .revision(&linear.store, Log::File(b"f.txt"), rev)
+        .unwrap()
+        .node;
+      let row = linear.rows.get_mut(&(b"f.txt".to_vec(), fnode)).unwrap();
+      let ftext = linear.texts[&row.text].clone();
+      let mut d = Vec::new();
+      delta::encode_lines(&f0_text, &ftext, &mut d).unwrap();
+      let mut chunk = Vec::new();
+      revlog_chunk::chunk(&d, Pass::Send, &mut chunk).unwrap();
+      let payload = ContentId::of(&chunk).0;
+      let len = u64::try_from(chunk.len()).unwrap();
+      linear.chunks.insert(payload, chunk);
+      row.base = Some(f0_row.text);
+      row.place = StoredPlace {
+        payload,
+        offset: 0,
+        len,
+        chunk: true,
+      };
+    }
+    let view2 = Indexed::new(
+      &linear.index,
+      &linear.store,
+      default_state(),
+      (StepCopy::unlearned(94_797, 128), &mut big_room()),
+    )
+    .unwrap();
+    for turn_room in [64 * 1024 * 1024_u64, 2_000_u64] {
+      let mut ans2 = Answering::begin(&view2, &asked, &mut Admission::new(1024)).unwrap();
+      let (wire2, tally2) = drive_turns_counted(&mut ans2, &view2, &linear, turn_room).unwrap();
+      assert_eq!(
+        tally2.texts_past, 0,
+        "coalescing must not waste Want::Texts -> TextsPast on evicted file base (turn_room={turn_room})"
+      );
+      assert!(
+        tally2.texts_answered > 0,
+        "expected Want::Texts fallback to fire for evicted files.sent base"
+      );
+      let (_, cg2) = decode_cg_from_bundle(&wire2);
+      assert_eq!((cg2.changelog.len(), cg2.manifests.len()), (30, 30));
+      verify_file_group_sha1s(&cg2, 30, None);
+    }
+  }
 }
