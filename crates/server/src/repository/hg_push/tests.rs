@@ -5262,16 +5262,18 @@ fn w7_hg_push_tip_retention_zero_workbuild_store_reads() {
       let commits: Vec<Commit> = vec![
         ("c0", "a-single-tip", shared, None, "default"),
         ("c1", "b-multi-tip", pad_a, Some(0), "default"),
-        ("c2", "b-multi-tip", pad_b, Some(1), "default"),
-        ("c3", "m-filler-1", pad_a, Some(2), "default"),
-        ("c4", "m-filler-2", pad_b, Some(3), "default"),
-        ("c5", "m-filler-3", pad_c, Some(4), "default"),
+        ("c2", "m-filler-1", pad_a, Some(1), "default"),
+        ("c3", "m-filler-2", pad_b, Some(2), "default"),
+        ("c4", "m-filler-3", pad_c, Some(3), "default"),
         // Non-tip revision of `z-later` shares exact ContentId with `a-single-tip` in a later
         // segment before being overwritten by `c7`, proving shared-window protection holds.
-        ("c6", "z-later", shared, Some(5), "default"),
-        ("c7", "z-later", updated, Some(6), "default"),
+        ("c5", "z-later", shared, Some(4), "default"),
       ];
-      let made = history_of(&commits);
+      let mut made = history_of(&commits);
+      let multi_edit = edited(&made, 5, ("b-multi-tip", pad_b, pad_a), "c6");
+      made.push(multi_edit);
+      let shared_overwrite = edited(&made, 6, ("z-later", updated, shared), "c7");
+      made.push(shared_overwrite);
       let all: Vec<usize> = (0..made.len()).collect();
       let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
       let hg = Hg::made("w7-tip-retain").await;

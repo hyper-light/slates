@@ -4419,10 +4419,11 @@ async fn store_wants_answered(
     .then_some(())
 }
 
-/// Derived: maximum buffered segments queued concurrently on the ordered `SegmentPipeline` task
-/// (SplinterDB's target fanout, matching `segment_resident_bytes` and `tip_retain_bytes`, bounded
-/// further by `Admission` charging every queued segment's `section_bytes`; R3).
-const SEGMENT_PIPELINE_DEPTH: usize = 8;
+/// Derived: double-buffered segment-landing queue depth (`2`: one segment landing on `slates-store`
+/// while the next prepared segment is buffered without stalling shard 0, matching the double-buffered
+/// verification pipeline; measured store utilization `rho = 2.27s / 7.19s = 0.31 < 1` so depth 2
+/// achieves full overlap without retaining 6 extra segments of resident texts in `ContentStore`, R3).
+const SEGMENT_PIPELINE_DEPTH: usize = 2;
 
 /// Metadata for one homed segment currently queued or landing in FIFO order on [`SegmentPipeline`].
 struct InFlightSegment {
@@ -4499,20 +4500,20 @@ impl SegmentPipeline {
     &mut self,
     disk: slates_store::owner::StoreHandle,
     repository: RepositoryId,
-    held: super::hg_run::HeldSegment,
+    mut held: super::hg_run::HeldSegment,
     meta: InFlightSegment,
   ) -> Result<(), PushOutcome> {
     if let Err(outcome) = self.ensure_worker(disk, repository) {
-      release_orphan_held(&held, true);
+      release_orphan_held(&mut held, true);
       return Err(outcome);
     }
     let Some(in_tx) = self.in_tx.as_ref() else {
-      release_orphan_held(&held, true);
+      release_orphan_held(&mut held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     };
     if let Err(err) = in_tx.try_send(held) {
-      let held = unpack_send_error(err);
-      release_orphan_held(&held, true);
+      let mut held = unpack_send_error(err);
+      release_orphan_held(&mut held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     }
     self.in_flight_bytes = self.in_flight_bytes.saturating_add(meta.section_charged);
@@ -4549,11 +4550,11 @@ async fn run_segment_pipeline_worker(
   while let Ok(held) = in_rx.recv().await {
     let ok = land_held_buffered(&disk, repository, &held).await.is_ok();
     if let Err(err) = out_tx.try_send((held, ok)) {
-      let (held, ok) = unpack_send_error(err);
-      release_orphan_held(&held, !ok);
+      let (mut held, ok) = unpack_send_error(err);
+      release_orphan_held(&mut held, !ok);
       held.forget().await;
-      while let Ok(leftover) = in_rx.recv().await {
-        release_orphan_held(&leftover, true);
+      while let Ok(mut leftover) = in_rx.recv().await {
+        release_orphan_held(&mut leftover, true);
         leftover.forget().await;
       }
       return;
@@ -4565,7 +4566,7 @@ async fn run_segment_pipeline_worker(
 /// in slices and returning both its `section_charged` and `charged` admission room.
 async fn settle_flight_result(
   pending: InFlightSegment,
-  (held, ok): (super::hg_run::HeldSegment, bool),
+  (mut held, ok): (super::hg_run::HeldSegment, bool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
@@ -4573,7 +4574,7 @@ async fn settle_flight_result(
   let kept = crate::state::with_state(|state| {
     landed_noted(
       state,
-      (&held, ok),
+      (&mut held, ok),
       (run, &pending.contents),
       &mut taking.counted,
     )
@@ -5061,7 +5062,7 @@ async fn segments_pipelined(
 
 /// Gives back `held` on the origin shard after a launch or detached-landing refusal, counting
 /// `SEGMENTS_UNLANDED` when `count_unlanded` is true and logging if the shard state is gone.
-fn release_orphan_held(held: &super::hg_run::HeldSegment, count_unlanded: bool) {
+fn release_orphan_held(held: &mut super::hg_run::HeldSegment, count_unlanded: bool) {
   if crate::state::with_state(|state| {
     if count_unlanded {
       state.count(super::hg_run::SEGMENTS_UNLANDED, 1);
@@ -5082,14 +5083,14 @@ fn release_orphan_held(held: &super::hg_run::HeldSegment, count_unlanded: bool) 
 async fn settle_segment_sync(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
-  held: super::hg_run::HeldSegment,
+  mut held: super::hg_run::HeldSegment,
   contents: &[slates_hg::filerev::FileContents],
   charged: u64,
   (room, run, taking): (&mut Admission, &mut super::hg_run::Run, &mut Taking),
 ) -> Option<Result<(), PushOutcome>> {
   let ok = land_held_buffered(disk, repository, &held).await.is_ok();
   let kept = crate::state::with_state(|state| {
-    landed_noted(state, (&held, ok), (run, contents), &mut taking.counted)
+    landed_noted(state, (&mut held, ok), (run, contents), &mut taking.counted)
   })?;
   match kept {
     Ok(kept) => {
@@ -5141,14 +5142,14 @@ enum SegmentDispatch {
 /// held section bytes; flushes `pipeline` first when `must_sync` is true.
 async fn dispatch_segment_land(
   (disk, repository, must_sync): (&slates_store::owner::StoreHandle, RepositoryId, bool),
-  held: super::hg_run::HeldSegment,
+  mut held: super::hg_run::HeldSegment,
   (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
   pipeline: &mut SegmentPipeline,
 ) -> Option<SegmentDispatch> {
   if must_sync {
     if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
-      release_orphan_held(&held, false);
+      release_orphan_held(&mut held, false);
       return Some(SegmentDispatch::Refused(outcome));
     }
     return Some(SegmentDispatch::Sync(Box::new(held), contents));
@@ -5158,7 +5159,7 @@ async fn dispatch_segment_land(
     .into_iter()
     .fold(0u64, u64::saturating_add);
   if let Err(outcome) = make_pipeline_room(pipeline, taking, room, run, section_bytes).await? {
-    release_orphan_held(&held, false);
+    release_orphan_held(&mut held, false);
     return Some(SegmentDispatch::Refused(outcome));
   }
   if room.charge(section_bytes).is_err() {
@@ -5189,18 +5190,18 @@ async fn start_segment_land(
   (pipeline, unsynced): (&mut SegmentPipeline, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
-  let held = match prepare_held_segment(repository, taking, &segment).await? {
+  let mut held = match prepare_held_segment(repository, taking, &segment).await? {
     Ok(held) => held,
     Err(outcome) => return Some(Err(outcome)),
   };
   let PushSegment {
     contents, charged, ..
   } = segment;
-  if let Err(refused) = sections_homed(run, &held).await? {
+  if let Err(refused) = sections_homed(run, &mut held).await? {
     return Some(Err(refused));
   }
   let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
-    release_orphan_held(&held, true);
+    release_orphan_held(&mut held, true);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
   #[cfg(test)]
@@ -5334,7 +5335,7 @@ fn sized_noted(
 /// segment noted in `run` ([`landed_segment`]): the bytes the segment kept, or the push's refusal.
 fn landed_noted(
   state: &mut ShardState,
-  (held, ok): (&super::hg_run::HeldSegment, bool),
+  (held, ok): (&mut super::hg_run::HeldSegment, bool),
   (run, contents): (&mut super::hg_run::Run, &[slates_hg::filerev::FileContents]),
   counted: &mut slates_hg::push::pins::Counted,
 ) -> Result<u64, PushOutcome> {
@@ -5367,7 +5368,7 @@ async fn record_paced(
 /// refused with the homing's words; none where the shard's state went away.
 async fn sections_homed(
   run: &mut super::hg_run::Run,
-  held: &super::hg_run::HeldSegment,
+  held: &mut super::hg_run::HeldSegment,
 ) -> Option<Result<(), PushOutcome>> {
   for (_, (identity, len)) in held.sections() {
     let source = crate::vcs_store::homes::HomeSource::Held(identity, len);

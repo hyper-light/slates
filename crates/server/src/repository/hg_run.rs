@@ -638,6 +638,9 @@ pub(crate) async fn let_go_committed(
         LET_GO_LONGEST_TURN_NS,
         slates_rt::futures::now_ns().saturating_sub(began),
       );
+      if crate::content_holder::held_now(state) >= segment_resident_bytes(state) {
+        let _ = crate::verbs::publish_shard(state);
+      }
       taken
     });
     let Some(taken) = taken else {
@@ -735,6 +738,9 @@ pub(crate) struct HeldSegment {
   pub(crate) payload: (slates_vcs::ContentId, u64),
   /// Its `Texts`, held whole on the origin: its identity and length.
   pub(crate) texts: (slates_vcs::ContentId, u64),
+  /// Whether this segment's sections still hold their `pin_unlanded` guards and origin name holds
+  /// until [`HeldSegment::given_back`] runs (cancel-safe via [`Drop`]).
+  pinned: bool,
 }
 
 impl HeldSegment {
@@ -801,16 +807,19 @@ impl HeldSegment {
     open.commit().await
   }
 
-  /// Gives back the origin's holds of its sections (`vcs_store::put_names`'), a slice a turn where they `landed`
-  /// ([`give_back_sections`]): each let go where it lies on the node's store, its home told to record where its windows
-  /// lie and let its copy go, brought back by `disk.piece` on a read, as a landed git pack is; its region hold stays,
-  /// the attempt's until the entry commits.
-  pub(crate) fn given_back(&self, state: &mut ShardState, landed: bool) {
-    give_back_sections(
-      state,
-      self.sections().map(|(_, (identity, _))| identity),
-      landed,
-    );
+  /// Gives back the origin's holds of its sections (`vcs_store::put_names_whole`'), releasing their
+  /// `pin_unlanded` guards first and letting them go a slice a turn where they `landed`
+  /// ([`give_back_sections`]): each let go where it lies on the node's store, its home told to record
+  /// where its windows lie and let its copy go, brought back by `disk.piece` on a read, as a landed
+  /// git pack is; its region hold stays, the attempt's until the entry commits.
+  pub(crate) fn given_back(&mut self, state: &mut ShardState, landed: bool) {
+    if !self.pinned {
+      return;
+    }
+    self.pinned = false;
+    let sections = self.sections().map(|(_, (identity, _))| identity);
+    unpin_sections(state, sections);
+    give_back_sections(state, sections, landed);
   }
 
   /// Forgets this segment's sequence from the node store when a pipelined landing finished after
@@ -833,6 +842,58 @@ impl HeldSegment {
         forgot.is_ok()
       );
     }
+  }
+}
+
+impl Drop for HeldSegment {
+  fn drop(&mut self) {
+    if self.pinned {
+      let _ = crate::state::with_state(|state| self.given_back(state, false));
+    }
+  }
+}
+
+/// Releases `ContentStore::pin_unlanded` guards held for each section in `sections`.
+fn unpin_sections(
+  state: &mut ShardState,
+  sections: impl IntoIterator<Item = slates_vcs::ContentId>,
+) {
+  crate::vcs_store::lent_state(state, |state| {
+    if let Some(content) = state.vcs_stores.content_mut() {
+      for identity in sections {
+        content.unpin_unlanded(&identity);
+      }
+    }
+  });
+}
+
+/// Puts one segment section whole in the origin content store (`put_names_whole`, bringing back any
+/// away windows from identical earlier landed sections) and pins its windows via `pin_unlanded` so
+/// concurrent async `letting_go` from an earlier segment cannot evict its bytes before landing reads
+/// them.
+fn put_held_section(state: &mut ShardState, bytes: &[u8]) -> Option<slates_vcs::ContentId> {
+  let identity = crate::vcs_store::put_names_whole(state, bytes)?;
+  let pinned = crate::vcs_store::lent_state(state, |state| {
+    state
+      .vcs_stores
+      .content_mut()
+      .is_some_and(|content| content.pin_unlanded(&identity).is_ok())
+  });
+  if !pinned {
+    crate::vcs_store::release_names(state, &identity);
+    return None;
+  }
+  Some(identity)
+}
+
+/// Unpins and releases already-put segment sections when [`segment_held`] aborts early.
+fn release_held_sections(
+  state: &mut ShardState,
+  sections: impl IntoIterator<Item = slates_vcs::ContentId> + Copy,
+) {
+  unpin_sections(state, sections);
+  for identity in sections {
+    crate::vcs_store::release_names(state, &identity);
   }
 }
 
@@ -872,25 +933,22 @@ pub(crate) fn segment_held(
     return Some(Err(record::WriteRefused::Allocation));
   }
   let length = |bytes: &[u8]| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-  // Put as any object is (the content store cuts it at its windows and names it by the plain BLAKE3 of its bytes, the
-  // key the node's store keeps a keyed section under: `SectionKind::keyed`).
-  let Some(record) = crate::vcs_store::put_names(state, &written) else {
+  // Put whole and pin unlanded (the content store cuts it at its windows and names it by the plain
+  // BLAKE3 of its bytes, the key the node's store keeps a keyed section under: `SectionKind::keyed`).
+  let Some(record) = put_held_section(state, &written) else {
     return Some(Err(record::WriteRefused::Allocation));
   };
-  let Some(payload) = crate::vcs_store::put_names(state, &chunks) else {
-    crate::vcs_store::release_names(state, &record);
+  let Some(payload) = put_held_section(state, &chunks) else {
+    release_held_sections(state, [record]);
     return Some(Err(record::WriteRefused::Allocation));
   };
   let texts = texts_section(&segment.texts, (payload.0, Some(&places)));
-  let Some(texts_held) = crate::vcs_store::put_names(state, &texts) else {
-    crate::vcs_store::release_names(state, &record);
-    crate::vcs_store::release_names(state, &payload);
+  let Some(texts_held) = put_held_section(state, &texts) else {
+    release_held_sections(state, [record, payload]);
     return Some(Err(record::WriteRefused::Allocation));
   };
   let Some(sequence) = state.vcs_stores.next_changeset(repository) else {
-    for put in [record, payload, texts_held] {
-      crate::vcs_store::release_names(state, &put);
-    }
+    release_held_sections(state, [record, payload, texts_held]);
     return None;
   };
   let header = Header {
@@ -909,6 +967,7 @@ pub(crate) fn segment_held(
     record: (record, length(&written)),
     payload: (payload, length(&chunks)),
     texts: (texts_held, length(&texts)),
+    pinned: true,
   }))
 }
 
