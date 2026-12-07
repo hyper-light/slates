@@ -26,7 +26,7 @@ use slates_vcs::ContentStore;
 
 use crate::index::{HgIndex, Log};
 use crate::read::to_u64;
-use crate::render::{StepCopy, cache_entry, entry_head_bound};
+use crate::render::{StepCopy, cache_entry, entry_head_bound, write_cache_entry};
 use crate::{Admission, NODE_LEN, Node, PastAdmission};
 
 /// Format: Mercurial 7.2 cache path for the `base` repoview branchmap (`branchmap.py:662,1095`).
@@ -147,7 +147,8 @@ impl StreamCaches {
     if all_revs.is_empty() {
       return Ok(Self::empty());
     }
-    let all_heads = group_heads((index, content), &all_revs)?;
+    admission.charge_items::<u32>(all_revs.len())?;
+    let all_heads = group_heads((index, content), &all_revs, admission)?;
     // Invalid UTF-8 raw branch bytes trigger locale-dependent Latin-1 decoding inside Mercurial's
     // `encoding.tolocal`, which can coalesce distinct raw keys; omit caches so stock `hg` builds
     // them under the client's locale without risk of mismatch.
@@ -354,15 +355,17 @@ impl StreamCaches {
   }
 }
 
-/// Writes one small `[c]` cache file header and bytes into `out`, charging both to `room`.
+/// Writes one small `[c]` cache file header and bytes into `out`, charging both atomically to
+/// `room` before writing so a `PastAdmission` refusal leaves both `room` and `out` untouched.
 fn write_small_file(
   file: &SmallCacheFile,
   room: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<(), CacheRefused> {
   let size = to_u64(file.bytes.len());
-  cache_entry(file.name, size, room, out).map_err(map_render_refused)?;
-  room.charge(size)?;
+  let total = entry_head_bound(file.name).saturating_add(size);
+  room.charge(total)?;
+  write_cache_entry(file.name, size, out);
   out.extend_from_slice(&file.bytes);
   Ok(())
 }
@@ -462,20 +465,27 @@ fn first_mutable_rev(
 }
 
 /// Groups ascending branch-head revision numbers by branch name, preserving ascending order inside
-/// each branch (`branchmap.py:497`).
+/// each branch (`branchmap.py:497`) and charging all map entries, branch names, and head slots to
+/// `admission` before allocating.
 fn group_heads(
   (index, content): (&HgIndex, &ContentStore),
   revs: &[u32],
+  admission: &mut Admission,
 ) -> Result<HeadsByBranch, CacheRefused> {
+  admission.charge_items::<(Node, bool)>(revs.len())?;
   let mut by_branch: HeadsByBranch = BTreeMap::new();
   for &rev in revs {
     let row = index
       .changeset(content, rev)
       .ok_or(CacheRefused::Unreadable)?;
-    by_branch
-      .entry(row.branch.to_vec())
-      .or_default()
-      .push((row.node, row.closed));
+    if let Some(nodes) = by_branch.get_mut(row.branch) {
+      nodes.push((row.node, row.closed));
+      continue;
+    }
+    let entry_bytes = to_u64(core::mem::size_of::<(Vec<u8>, Vec<(Node, bool)>)>())
+      .saturating_add(to_u64(row.branch.len()));
+    admission.charge(entry_bytes)?;
+    by_branch.insert(row.branch.to_vec(), vec![(row.node, row.closed)]);
   }
   Ok(by_branch)
 }
@@ -498,7 +508,8 @@ fn render_branch2_base(
     .branch_heads()
     .served((index, content), first_mutable, core::iter::empty())
     .map_err(|_| CacheRefused::Unreadable)?;
-  let base_heads = group_heads((index, content), &base_revs)?;
+  admission.charge_items::<u32>(base_revs.len())?;
+  let base_heads = group_heads((index, content), &base_revs, admission)?;
   render_branch2_full((index, content), first_mutable, &base_heads, admission)
 }
 
@@ -559,9 +570,11 @@ fn is_py_ascii_space(byte: u8) -> bool {
 }
 
 /// Whether all branch names in `heads` can be represented in `rbc-names-v2` and indexed in
-/// `rbc-revs-v2`'s 31-bit branch slot.
+/// `rbc-revs-v2`'s 31-bit branch slot. A lone empty branch `b""` serializes as empty bytes, which
+/// Mercurial (`rev_cache.py:169`) reads back as zero names instead of `[b""]`, so it is omitted.
 fn rbc_names_safe(heads: &HeadsByBranch) -> bool {
   u32::try_from(heads.len()).is_ok_and(|count| count <= RBC_INDEX_MASK)
+    && !(heads.len() == 1 && heads.contains_key(&b""[..]))
     && heads.keys().all(|branch| !branch.contains(&0))
 }
 
@@ -963,5 +976,88 @@ mod tests {
       &mut out,
     );
     assert!(matches!(refused, Err(CacheRefused::Past(_))));
+  }
+
+  /// R1 P4 (`rev_cache.py:169`): a lone empty branch `b""` omits both `branch2-*` and `rbc-*`,
+  /// while `[b"", b"default"]` omits `branch2-*` but still emits valid non-empty `rbc-names-v2`
+  /// (`b"\0default"`) and `rbc-revs-v2`.
+  #[test]
+  fn lone_empty_branch_omits_rbc_while_multi_branch_with_empty_keeps_rbc() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut lone_index = HgIndex::new();
+    let cs0 = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"", false);
+    lone_index
+      .append_changesets(&mut store, &[cs0])
+      .expect("append");
+    let mut room = Admission::new(1 << 20);
+    let lone_plan =
+      StreamCaches::plan((&lone_index, &store), (&[], false), &mut room).expect("plan");
+    assert_eq!(lone_plan.file_count(), 0);
+    assert_eq!(lone_plan.byte_count(), 0);
+
+    let mut both_index = HgIndex::new();
+    let n0 = node_of(1);
+    let rows = [
+      mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"", false),
+      mk_cs(&mut store, 2, n0, NULL_NODE, b"default", false),
+    ];
+    both_index
+      .append_changesets(&mut store, &rows)
+      .expect("append");
+    let mut both_plan =
+      StreamCaches::plan((&both_index, &store), (&[], false), &mut room).expect("plan");
+    let files = drain_caches(
+      &mut both_plan,
+      &both_index,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].1, RBC_NAMES_V2);
+    assert_eq!(files[0].2, b"\0default");
+    assert_eq!(files[1].1, RBC_REVS_V2);
+    assert_eq!(files[1].2.len(), 16);
+  }
+
+  /// R1 P3: `StreamCaches::plan` and `group_heads` charge branch-head slices, map entries, and
+  /// branch-name bytes to `admission` before allocating, refusing `CacheRefused::Past` on a tight
+  /// budget even when invalid UTF-8 branch names would otherwise return an empty plan.
+  #[test]
+  fn plan_and_group_heads_charge_admission_before_allocating() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs = mk_cs(
+      &mut store,
+      1,
+      NULL_NODE,
+      NULL_NODE,
+      b"raw-\xff-long-branch-name",
+      false,
+    );
+    index.append_changesets(&mut store, &[cs]).expect("append");
+
+    // Zero room refuses before grouping.
+    let mut zero = Admission::new(0);
+    assert!(matches!(
+      StreamCaches::plan((&index, &store), (&[], false), &mut zero),
+      Err(CacheRefused::Past(_))
+    ));
+
+    // Room for `all_revs` (`u32`) + `(Node, bool)` alone, not for the map entry + branch bytes.
+    let too_small =
+      u64::try_from(core::mem::size_of::<u32>() + core::mem::size_of::<(Node, bool)>()).unwrap();
+    let mut tight = Admission::new(too_small);
+    assert!(matches!(
+      StreamCaches::plan((&index, &store), (&[], false), &mut tight),
+      Err(CacheRefused::Past(_))
+    ));
+
+    // Generous room accounts for `all_revs` + `group_heads` and returns an empty plan for raw UTF-8.
+    let mut generous = Admission::new(1 << 20);
+    let before = generous.left();
+    let plan = StreamCaches::plan((&index, &store), (&[], false), &mut generous).expect("plan");
+    assert_eq!(plan.file_count(), 0);
+    assert!(generous.left() < before, "plan must charge group_heads");
   }
 }

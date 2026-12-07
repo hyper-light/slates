@@ -660,6 +660,16 @@ const STREAM2: &[u8] = b"STREAM2";
 /// Format: the store file of a non-publishing repository's phase roots, as a stream names it.
 const PHASEROOTS: &[u8] = b"phaseroots";
 
+/// Format: up to two 4-byte `u32` bundle2 payload chunk length headers written by
+/// [`crate::bundle2::put_payload_chunk`] on one `stream2` flush (the payload chunk plus the
+/// closing zero-length chunk when the `STREAM2` part finishes).
+const BUNDLE2_CHUNK_OVERHEAD: u64 = 8;
+
+/// Derived: two admission charges share one HTTP `stream2` turn's `room` — emitting plain payload
+/// bytes into `stream.scratch` and `http::Streamed::step` charging `compression::bound` for the
+/// flushed slice — so within-call coalescing caps at half of the turn's room.
+const STREAM2_TURN_CHARGES: u64 = 2;
+
 /// Format: a draft root's line before its node (`phases.draft`'s number and a space).
 const DRAFT_ROOT: &[u8] = b"1 ";
 
@@ -725,8 +735,8 @@ pub fn getbundle(
 
 /// A `stream2` bundle2 clone's streaming state inside [`Answering`]: the revlog streamer, optional
 /// `phaseroots` payload for non-publishing repositories, synthesized `[c]` cache entries
-/// (`branch2-*`, `rbc-*`), and a persistent staging buffer that coalesces small emissions across
-/// paced steps into `StepCopy`-sized bundle2 payload chunks.
+/// (`branch2-*`, `rbc-*`), and a reusable per-call staging buffer (cleared at entry and exit of
+/// [`streamed_payload`], never carrying uncharged bytes across calls or turns).
 #[derive(Debug)]
 struct Streamed {
   /// A stream clone's files ([`crate::render::Streaming`] framed as a `stream2` part's payload), while they are sent.
@@ -737,7 +747,7 @@ struct Streamed {
   caches: crate::stream_cache::StreamCaches,
   /// Whether `streaming` has emitted its final revlog byte.
   revlogs_done: bool,
-  /// Persistent chunk staging buffer coalescing small steps into `StepCopy`-sized bundle2 chunks.
+  /// Reusable per-call staging buffer coalescing small steps inside one [`streamed_payload`] call.
   scratch: Vec<u8>,
 }
 
@@ -1080,58 +1090,182 @@ fn streamed_head(
       let files = files.saturating_add(stream.caches.file_count());
       let bytes = bytes.saturating_add(stream.caches.byte_count());
       let built = stream_part(files, bytes);
-      crate::bundle2::put_part_header(&built_part(&built, 0), written)
-        .map_err(|_| unencodable("a part"))?;
-      room.charge(to_u64(written.len()))?;
+      let before = written.len();
+      if crate::bundle2::put_part_header(&built_part(&built, 0), written).is_err() {
+        written.truncate(before);
+        return Err(unencodable("a part"));
+      }
+      if let Err(past) = room.charge(to_u64(written.len())) {
+        written.truncate(before);
+        return Err(Refusal::PastAdmission(past));
+      }
       out.append(written);
       Ok(true)
     }
   }
 }
 
-/// Advances the `stream2` payload by one paced step into `stream.scratch` and flushes a coalesced
-/// bundle2 payload chunk once `stream.scratch` reaches `step_copy.bytes`, a store want pauses the
-/// stream, tight admission defers an item, or the `STREAM2` part ends.
+/// Advances the `stream2` payload strictly within one call into `stream.scratch`, coalescing tiny
+/// steps up to `min(step_copy.bytes, half_turn_room)` so `http::Streamed::step`'s compression
+/// charge always fits in the remaining half of the same turn's `room`, then flushes and clears
+/// `stream.scratch` before returning (never carrying uncharged bytes across calls or turns).
 fn streamed_payload(
   stream: &mut Streamed,
-  (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  logs: (&crate::index::HgIndex, &slates_vcs::ContentStore),
   step_copy: crate::render::StepCopy,
   room: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
-  let (more, deferred) = advance_streamed_once(stream, (index, content), step_copy, room)?;
-  let flush = !more
-    || deferred
-    || stream.streaming.wants().is_some()
-    || step_copy.bytes == u64::MAX
-    || to_u64(stream.scratch.len()) >= step_copy.bytes;
-  if flush && !stream.scratch.is_empty() {
-    crate::bundle2::put_payload_chunk(out, &stream.scratch).map_err(|_| unencodable("a chunk"))?;
-    stream.scratch.clear();
+  stream.scratch.clear();
+  let half_room = room
+    .left()
+    .saturating_sub(BUNDLE2_CHUNK_OVERHEAD)
+    .checked_div(STREAM2_TURN_CHARGES)
+    .unwrap_or(0);
+  let target = step_copy.bytes.min(half_room);
+  let more = match fill_streamed_scratch(stream, logs, step_copy, target, room) {
+    Ok(more) => more,
+    Err(err) => {
+      stream.scratch.clear();
+      return Err(err);
+    }
+  };
+  let flush = flush_streamed_scratch(&stream.scratch, more, out);
+  stream.scratch.clear();
+  flush?;
+  Ok(more)
+}
+
+/// Flushes non-empty `scratch` as one bundle2 payload chunk and appends the zero-length closing
+/// chunk when `!more`.
+fn flush_streamed_scratch(scratch: &[u8], more: bool, out: &mut Vec<u8>) -> Result<(), Refusal> {
+  if !scratch.is_empty() {
+    crate::bundle2::put_payload_chunk(out, scratch).map_err(|_| unencodable("a chunk"))?;
   }
   if !more {
     crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
   }
-  Ok(more)
+  Ok(())
+}
+
+/// Fills `stream.scratch` with one or more paced `stream2` steps up to `target` bytes, using the
+/// full `room` on the first write and a bounded sub-budget on subsequent coalesced steps so a
+/// second+ step never overshoots `target` or starves `http::Streamed::step`.
+fn fill_streamed_scratch(
+  stream: &mut Streamed,
+  logs: (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  step_copy: crate::render::StepCopy,
+  target: u64,
+  room: &mut Admission,
+) -> Result<bool, Refusal> {
+  let mut ran_data = false;
+  loop {
+    let before = stream.scratch.len();
+    let before_revlogs_done = stream.revlogs_done;
+    let was_data = !before_revlogs_done && stream.streaming.in_data();
+    let Some((more, deferred)) =
+      step_streamed_coalesced(stream, logs, step_copy, (before, target), room)?
+    else {
+      return Ok(true);
+    };
+    ran_data |= was_data;
+    if should_stop_coalescing(
+      stream,
+      step_copy,
+      (before, target),
+      (more, deferred, ran_data, before_revlogs_done),
+    ) {
+      return Ok(more);
+    }
+  }
+}
+
+/// Whether `fill_streamed_scratch` should flush `stream.scratch` and return after a step.
+fn should_stop_coalescing(
+  stream: &Streamed,
+  step_copy: crate::render::StepCopy,
+  (before, target): (usize, u64),
+  (more, deferred, ran_data, before_revlogs_done): (bool, bool, bool, bool),
+) -> bool {
+  let transitioned = !before_revlogs_done && stream.revlogs_done;
+  !more
+    || deferred
+    || stream.streaming.paused()
+    || step_copy.bytes == u64::MAX
+    || (ran_data && !stream.revlogs_done)
+    || (stream.scratch.len() == before && !transitioned)
+    || to_u64(stream.scratch.len()) >= target
+}
+
+/// Runs one step into `stream.scratch`: directly on `room` when `before == 0`, or under a bounded
+/// sub-admission on subsequent coalesced steps (`before > 0`). Returns `Ok(None)` when a second+
+/// step cannot fit in the remaining coalescing budget so the caller flushes cleanly.
+fn step_streamed_coalesced(
+  stream: &mut Streamed,
+  logs: (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  step_copy: crate::render::StepCopy,
+  (before, target): (usize, u64),
+  room: &mut Admission,
+) -> Result<Option<(bool, bool)>, Refusal> {
+  if before == 0 {
+    return advance_streamed_once(stream, logs, step_copy, room, room.left()).map(Some);
+  }
+  let used = to_u64(before);
+  let slice_cap = target.saturating_sub(used);
+  let safe_spend = room
+    .left()
+    .saturating_sub(used)
+    .saturating_sub(BUNDLE2_CHUNK_OVERHEAD)
+    .checked_div(STREAM2_TURN_CHARGES)
+    .unwrap_or(0);
+  let sub_budget = slice_cap.min(safe_spend);
+  if sub_budget == 0 {
+    return Ok(None);
+  }
+  let mut sub_room = Admission::new(sub_budget);
+  match advance_streamed_once(stream, logs, step_copy, &mut sub_room, room.left()) {
+    Ok(stepped) => {
+      let spent = sub_budget.saturating_sub(sub_room.left());
+      room.charge(spent)?;
+      Ok(Some(stepped))
+    }
+    Err(Refusal::PastAdmission(_)) => {
+      stream.scratch.truncate(before);
+      Ok(None)
+    }
+    Err(refused) => Err(refused),
+  }
 }
 
 /// Advances the `stream2` body by one paced step across revlogs, `phaseroots`, and `[c]` caches,
-/// returning `(more, deferred)`.
+/// returning `(more, deferred)`. Truncates `stream.scratch` back to `before` on any `Err` so a
+/// retried step can never leave partial bytes behind.
 fn advance_streamed_once(
   stream: &mut Streamed,
   (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
   step_copy: crate::render::StepCopy,
   room: &mut Admission,
+  room_hint: u64,
 ) -> Result<(bool, bool), Refusal> {
   if !stream.revlogs_done {
-    let revlogs_more = stream
-      .streaming
-      .step(index, content, room, &mut stream.scratch)
-      .map_err(super::stream::revlog_refused)?;
+    let before = stream.scratch.len();
+    let revlogs_more =
+      match stream
+        .streaming
+        .step_bounded(index, content, room, room_hint, &mut stream.scratch)
+      {
+        Ok(more) => more,
+        Err(refused) => {
+          stream.scratch.truncate(before);
+          return Err(super::stream::revlog_refused(refused));
+        }
+      };
     if revlogs_more {
       return Ok((true, false));
     }
     stream.revlogs_done = true;
+    let has_tail = stream.phaseroots.is_some() || !stream.caches.is_done();
+    return Ok((has_tail, false));
   }
   if stream.phaseroots.is_some() {
     if finish_streamed_phaseroots(stream, room)? {
@@ -1139,25 +1273,32 @@ fn advance_streamed_once(
     }
     return Ok((!stream.caches.is_done(), false));
   }
+  let before = stream.scratch.len();
   match stream
     .caches
     .step(
       (index, content),
       step_copy,
       room,
-      !stream.scratch.is_empty(),
+      before > 0,
       &mut stream.scratch,
     )
-    .map_err(cache_refused)?
+    .map_err(cache_refused)
   {
-    crate::stream_cache::StepOutcome::More => Ok((true, false)),
-    crate::stream_cache::StepOutcome::Deferred => Ok((true, true)),
-    crate::stream_cache::StepOutcome::Done => Ok((false, false)),
+    Ok(crate::stream_cache::StepOutcome::More) => Ok((true, false)),
+    Ok(crate::stream_cache::StepOutcome::Deferred) => Ok((true, true)),
+    Ok(crate::stream_cache::StepOutcome::Done) => Ok((false, false)),
+    Err(refused) => {
+      stream.scratch.truncate(before);
+      Err(refused)
+    }
   }
 }
 
-/// Appends `phaseroots` to `stream.scratch` after the revlogs finish, deferring to the next turn if
-/// `room` is already partially spent so a turn boundary never refuses a valid stream.
+/// Appends `phaseroots` to `stream.scratch` after the revlogs finish, charging header and body
+/// bytes atomically. Defers cleanly when `before > 0` and `room` is too tight; on any `Err`
+/// (including `before == 0`), restores `stream.phaseroots` and truncates `stream.scratch` so a
+/// multi-step turn retry never drops `phaseroots`.
 fn finish_streamed_phaseroots(
   stream: &mut Streamed,
   room: &mut Admission,
@@ -1166,18 +1307,20 @@ fn finish_streamed_phaseroots(
     return Ok(false);
   };
   let before = stream.scratch.len();
-  match crate::render::file_entry(PHASEROOTS, to_u64(roots.len()), room, &mut stream.scratch) {
-    Ok(()) => {
-      stream.scratch.extend_from_slice(&roots);
-      Ok(false)
-    }
-    Err(crate::render::Refused::Past(_)) if before > 0 => {
-      stream.scratch.truncate(before);
-      stream.phaseroots = Some(roots);
-      Ok(true)
-    }
-    Err(refused) => Err(super::stream::revlog_refused(refused)),
+  let size = to_u64(roots.len());
+  let total_charge = crate::render::entry_head_bound(PHASEROOTS).saturating_add(size);
+  if before > 0 && room.left() < total_charge {
+    stream.phaseroots = Some(roots);
+    return Ok(true);
   }
+  if let Err(past) = room.charge(total_charge) {
+    stream.scratch.truncate(before);
+    stream.phaseroots = Some(roots);
+    return Err(Refusal::PastAdmission(past));
+  }
+  crate::render::write_file_entry(PHASEROOTS, size, &mut stream.scratch);
+  stream.scratch.extend_from_slice(&roots);
+  Ok(false)
 }
 
 /// A stream clone's `phaseroots` where the repository is not publishing (7.2's `_walkstreamfullstorefiles`, after the

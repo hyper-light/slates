@@ -1126,6 +1126,11 @@ impl Streaming {
     }
   }
 
+  /// Whether the stream is currently emitting split-log data chunks (`Stage::Data`).
+  pub(crate) fn in_data(&self) -> bool {
+    matches!(self.stage, Stage::Data(_))
+  }
+
   /// Appends the answer's next part to `out`, what a step holds charged to `admission`: whether more follow. A step
   /// that needs the store's rows or chunks writes nothing and says what it wants ([`Streaming::wants`]). A refused step
   /// leaves the walk where it was.
@@ -1136,13 +1141,26 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refused> {
+    self.step_bounded(index, store, admission, admission.left(), out)
+  }
+
+  /// Like [`Streaming::step`], sizing any store-want batches (`Want::Rows` / `Want::Chunks`) to
+  /// `room_hint` while bounding bytes emitted on this slice to `admission`.
+  pub(crate) fn step_bounded(
+    &mut self,
+    index: &HgIndex,
+    store: &ContentStore,
+    admission: &mut Admission,
+    room_hint: u64,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refused> {
     if self.want.is_some() {
       return Ok(true);
     }
     if self.stage == Stage::Done {
       return Ok(false);
     }
-    self.room_hint = admission.left();
+    self.room_hint = room_hint;
     let stage = self.stage;
     let kind = StageKind::of(stage);
     let reads = store.reads();
@@ -1645,9 +1663,29 @@ impl Streaming {
     Ok(IndexOutcome::Stay(Stage::Index(rev, offset)))
   }
 
+  /// Computes the optional file header (at `rev == 0`), row charge, and atomic total charge for
+  /// [`Streaming::index_row`].
+  fn index_row_charge(
+    &self,
+    log: &Walked,
+    (rev, count): (u32, u32),
+    (inline, data, length): (bool, u64, u64),
+  ) -> (Option<(Vec<u8>, u64)>, u64, u64) {
+    let charge = to_u64(ENTRY_BYTES).saturating_add(if inline { length } else { 0 });
+    if rev != 0 {
+      return (None, charge, charge);
+    }
+    let name = log.store_path(b".i");
+    let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
+    let total_bytes = entries.saturating_add(if inline { data } else { 0 });
+    let total_charge = file_head_bound(self.framing, &name).saturating_add(charge);
+    (Some((name, total_bytes)), charge, total_charge)
+  }
+
   /// Revision `rev`'s entry of `log` from its `numbers`, written to `out` with its chunk where the log is inline: its
   /// chunk's length; or none, nothing written, where its inline chunk must be asked of the store or, not the run's
-  /// `first`, the room does not hold it.
+  /// `first`, the room does not hold it. Charges header and row bytes atomically before writing so a
+  /// `PastAdmission` refusal never leaves partial header bytes in `out`.
   fn index_row(
     &mut self,
     (log, rev, offset): (&Walked, u32, u64),
@@ -1666,6 +1704,14 @@ impl Streaming {
     let (seq, count) = self.front_log()?;
     let (inline, data, length) = self.sized_at(log, rev)?;
     let length = u64::from(length.ok_or_else(unreadable)?);
+    let (head, charge, total_charge) =
+      self.index_row_charge(log, (rev, count), (inline, data, length));
+    if !first && head.is_none() && admission.left() < charge {
+      return Ok(None);
+    }
+    if admission.left() < total_charge {
+      admission.charge(total_charge)?;
+    }
     // An inline log's chunk is had before anything is written, so a step that must ask the store writes nothing.
     let plain = if inline {
       self.chunk_at(seq, rev, Places::All)?
@@ -1675,23 +1721,11 @@ impl Streaming {
     if inline && plain.is_none() {
       return Ok(None);
     }
-    let head = if rev == 0 {
-      let name = log.store_path(b".i");
-      let entries = u64::from(count).saturating_mul(to_u64(ENTRY_BYTES));
-      let chunks = plain.as_ref().map_or(0, |_| data);
-      Some((name, entries.saturating_add(chunks)))
-    } else {
-      None
-    };
-    let charge = to_u64(ENTRY_BYTES).saturating_add(plain.as_ref().map_or(0, |_| length));
-    if !first && head.is_none() && admission.left() < charge {
-      return Ok(None);
-    }
-    if let Some((name, bytes)) = &head {
-      file_head(self.framing, (name, *bytes), admission, out)?;
-    }
-    admission.charge(charge)?;
     let entry = self.entry_of((log, rev, offset), length, numbers)?;
+    admission.charge(total_charge)?;
+    if let Some((name, bytes)) = &head {
+      write_file_head(self.framing, (name, *bytes), out);
+    }
     let at = out.len();
     entry.write(out)?;
     if rev == 0 {
@@ -1896,6 +1930,9 @@ impl Streaming {
       })?;
     if written > 0 && (written.saturating_add(length) > budget || admission.left() < length) {
       return Ok(None);
+    }
+    if admission.left() < length {
+      admission.charge(length)?;
     }
     let Some(plain) = self.chunk_at(seq, rev, Places::All)? else {
       return Ok(None);
@@ -2484,6 +2521,14 @@ fn file_head_bound(framing: Framing, name: &[u8]) -> u64 {
   }
 }
 
+/// Appends a file's head in `framing` after its bytes have already been charged to `Admission`.
+fn write_file_head(framing: Framing, (name, size): (&[u8], u64), out: &mut Vec<u8>) {
+  match framing {
+    Framing::V1 => write_file_line(&encode_dir(name), size, out),
+    Framing::V2 => write_file_entry(name, size, out),
+  }
+}
+
 /// A file's head in `framing` (`file_line` in V1, `file_entry` in V2).
 fn file_head(
   framing: Framing,
@@ -2505,6 +2550,27 @@ pub(crate) fn entry_head_bound(name: &[u8]) -> u64 {
     .saturating_add(1)
 }
 
+/// Appends a `stream2` entry header (7.2's `_emit2`) after its [`entry_head_bound`] bytes have
+/// already been charged to `Admission`.
+fn write_entry_head(source: u8, name: &[u8], size: u64, out: &mut Vec<u8>) {
+  out.push(source);
+  put_uvarint(to_u64(name.len()), out);
+  put_uvarint(size, out);
+  out.extend_from_slice(name);
+}
+
+/// Appends a store (`s`) `stream2` entry header after the caller has charged
+/// [`entry_head_bound`] (typically bundled with the entry's payload charge).
+pub(crate) fn write_file_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
+  write_entry_head(STORE_SOURCE, name, size, out);
+}
+
+/// Appends a cache (`c`) `stream2` entry header after the caller has charged
+/// [`entry_head_bound`] (typically bundled with the entry's payload charge).
+pub(crate) fn write_cache_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
+  write_entry_head(CACHE_SOURCE, name, size, out);
+}
+
 /// A file's head in a `stream2` part's payload (7.2's `_emit2`): its `source` byte (`s` for store,
 /// `c` for cache), its name's length and its size as unsigned varints, then its path.
 fn entry_head(
@@ -2515,10 +2581,7 @@ fn entry_head(
   out: &mut Vec<u8>,
 ) -> Result<(), Refused> {
   admission.charge(entry_head_bound(name))?;
-  out.push(source);
-  put_uvarint(to_u64(name.len()), out);
-  put_uvarint(size, out);
-  out.extend_from_slice(name);
+  write_entry_head(source, name, size, out);
   Ok(())
 }
 
@@ -2558,6 +2621,14 @@ pub(crate) fn put_uvarint(mut value: u64, out: &mut Vec<u8>) {
   }
 }
 
+/// Appends a V1 `stream_out` file line for already-encoded `line` and `size`.
+fn write_file_line(line: &[u8], size: u64, out: &mut Vec<u8>) {
+  out.extend_from_slice(line);
+  out.push(0);
+  out.extend_from_slice(crate::decimal::Decimal::unsigned(size).as_bytes());
+  out.push(b'\n');
+}
+
 /// A file's line in the answer: its store path through `encodedir`, a NUL, its size and a line end.
 fn file_line(
   name: &[u8],
@@ -2571,10 +2642,7 @@ fn file_line(
       .saturating_add(DECIMAL_BYTES)
       .saturating_add(2),
   )?;
-  out.extend_from_slice(&line);
-  out.push(0);
-  out.extend_from_slice(crate::decimal::Decimal::unsigned(size).as_bytes());
-  out.push(b'\n');
+  write_file_line(&line, size, out);
   Ok(())
 }
 

@@ -3673,69 +3673,88 @@ fn assert_stream2_non_vacuity(files: &[(u8, Vec<u8>, Vec<u8>)]) {
   }
 }
 
+/// Independent DAG oracle for branch heads over `0..prefix` computed directly from
+/// `index.changeset(store, rev)` parents without calling production `HgIndex::branch_heads()`.
+fn oracle_branch_heads(index: &HgIndex, store: &ContentStore, prefix: u32) -> Vec<u32> {
+  use std::collections::BTreeSet;
+  let rows: Vec<_> = (0..prefix)
+    .map(|rev| index.changeset(store, rev).unwrap())
+    .collect();
+  let mut ancestors: Vec<BTreeSet<u32>> = Vec::with_capacity(rows.len());
+  for row in &rows {
+    let mut set = BTreeSet::new();
+    for parent in [row.p1, row.p2] {
+      if parent != crate::index::NONE && parent < prefix {
+        set.insert(parent);
+        set.extend(&ancestors[usize::try_from(parent).unwrap()]);
+      }
+    }
+    ancestors.push(set);
+  }
+  let mut ended = BTreeSet::new();
+  for (rev_idx, row) in rows.iter().enumerate() {
+    for &anc in &ancestors[rev_idx] {
+      if rows[usize::try_from(anc).unwrap()].branch == row.branch {
+        ended.insert(anc);
+      }
+    }
+  }
+  (0..prefix).filter(|rev| !ended.contains(rev)).collect()
+}
+
+/// Formats an expected `BranchCacheV2` file from `oracle_branch_heads` over `0..prefix`.
+fn format_oracle_branch2(index: &HgIndex, store: &ContentStore, prefix: u32) -> Vec<u8> {
+  if prefix == 0 {
+    return b"0000000000000000000000000000000000000000 -1\n".to_vec();
+  }
+  let tip = prefix - 1;
+  let tip_node = index.changeset(store, tip).unwrap().node;
+  let mut by_branch: BTreeMap<Vec<u8>, Vec<(Node, bool)>> = BTreeMap::new();
+  for rev in oracle_branch_heads(index, store, prefix) {
+    let row = index.changeset(store, rev).unwrap();
+    by_branch
+      .entry(row.branch.to_vec())
+      .or_default()
+      .push((row.node, row.closed));
+  }
+  let mut out = Vec::new();
+  crate::pushkey::encode_hex(&tip_node, &mut out);
+  out.extend_from_slice(format!(" {tip}\n").as_bytes());
+  for (branch, nodes) in &by_branch {
+    for &(node, closed) in nodes {
+      crate::pushkey::encode_hex(&node, &mut out);
+      out.extend_from_slice(if closed { b" c " } else { b" o " });
+      out.extend_from_slice(branch);
+      out.push(b'\n');
+    }
+  }
+  out
+}
+
 /// Independent oracle for `stream2` `[c]` cache files (`branch2-base`, optional `branch2-served`,
-/// `rbc-names-v2`, `rbc-revs-v2`) computed directly by scanning changelog revisions.
+/// `rbc-names-v2`, `rbc-revs-v2`) computed directly by walking changelog parents and rows.
 fn expected_stream2_caches(
   index: &HgIndex,
   store: &ContentStore,
   draft_roots: &[Node],
   has_markers: bool,
 ) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
-  use std::collections::BTreeMap;
   let cl_len = index.len(store, Log::Changelog);
   let first_mutable = draft_roots
     .iter()
     .filter_map(|root| index.rev(store, Log::Changelog, root))
     .min()
     .unwrap_or(cl_len);
-  let format_branch2 = |prefix: u32, revs: &[u32]| -> Vec<u8> {
-    if prefix == 0 {
-      return b"0000000000000000000000000000000000000000 -1\n".to_vec();
-    }
-    let tip = prefix - 1;
-    let tip_node = index.changeset(store, tip).unwrap().node;
-    let mut by_branch: BTreeMap<Vec<u8>, Vec<(Node, bool)>> = BTreeMap::new();
-    for &rev in revs {
-      let row = index.changeset(store, rev).unwrap();
-      by_branch
-        .entry(row.branch.to_vec())
-        .or_default()
-        .push((row.node, row.closed));
-    }
-    let mut out = Vec::new();
-    crate::pushkey::encode_hex(&tip_node, &mut out);
-    out.extend_from_slice(format!(" {tip}\n").as_bytes());
-    for (branch, nodes) in &by_branch {
-      for &(node, closed) in nodes {
-        crate::pushkey::encode_hex(&node, &mut out);
-        out.extend_from_slice(if closed { b" c " } else { b" o " });
-        out.extend_from_slice(branch);
-        out.push(b'\n');
-      }
-    }
-    out
-  };
-  let all_heads = index.branch_heads().answer();
-  let base_heads = if first_mutable == 0 {
-    Vec::new()
-  } else if first_mutable >= cl_len {
-    all_heads.clone()
-  } else {
-    index
-      .branch_heads()
-      .served((index, store), first_mutable, core::iter::empty())
-      .unwrap()
-  };
   let mut out = vec![(
     b'c',
     b"branch2-base".to_vec(),
-    format_branch2(first_mutable, &base_heads),
+    format_oracle_branch2(index, store, first_mutable),
   )];
   if first_mutable < cl_len && !has_markers {
     out.push((
       b'c',
       b"branch2-served".to_vec(),
-      format_branch2(cl_len, &all_heads),
+      format_oracle_branch2(index, store, cl_len),
     ));
   }
   let mut names_set = std::collections::BTreeSet::new();
@@ -5630,5 +5649,617 @@ mod r1_regression {
       assert_eq!((cg2.changelog.len(), cg2.manifests.len()), (30, 30));
       verify_file_group_sha1s(&cg2, 30, None);
     }
+  }
+}
+
+/// W9 R1 regressions guarding `bug1` (duplicate `STREAM2` file header on `PastAdmission` retry),
+/// `bug2` (`finish_streamed_phaseroots` dropping `phaseroots` on `before == 0` multi-step turn
+/// retry), `bug3` (cross-turn uncharged `stream.scratch` HTTP 500 aborts), and `streamed_head`
+/// atomicity on `room.charge` failure.
+mod stream2_r1_regression {
+  use std::collections::BTreeMap;
+
+  use slates_vcs::{ContentId, ContentStore};
+
+  use crate::bundle2::{Bundle2, Event};
+  use crate::compression::Engine;
+  use crate::http::Request as HgRequest;
+  use crate::index::{HgIndex, Log, NewChangeset, NewRevision, ToSize};
+  use crate::phases::{Phase, PhaseHead};
+  use crate::render::{StepCopy, StoreWants, StoredPlace, StoredRevision, Want};
+  use crate::revlog_chunk::{self, Pass};
+  use crate::serve::Refusal;
+  use crate::serve::getbundle::{Answering, Asked, Given};
+  use crate::serve::http::{self as hg_http, Begun, Compression, Compressor, Media};
+  use crate::serve::indexed::{Indexed, State};
+  use crate::{Admission, NULL_NODE, Node, node};
+
+  struct Stream2Fixture {
+    store: ContentStore,
+    index: HgIndex,
+    rows: BTreeMap<Node, StoredRevision>,
+    chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    lengths: Vec<u32>,
+    tip: Node,
+  }
+
+  fn incompressible_ascii(seed: u64, len: usize) -> String {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+      state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+      let mut z = state;
+      z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+      z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+      let byte = u8::try_from((z ^ (z >> 31)) % 94).unwrap() + 0x21;
+      out.push(char::from(byte));
+    }
+    out
+  }
+
+  fn add_sized_file(fixture: &mut Stream2Fixture, path: &[u8], link: Node, seed: u64, len: usize) {
+    let ftext = incompressible_ascii(seed, len).into_bytes();
+    let fid = fixture.store.put_object(&ftext).unwrap();
+    let fnode = node::compute(&NULL_NODE, &NULL_NODE, &ftext).unwrap();
+    fixture
+      .index
+      .append_revisions(
+        &mut fixture.store,
+        Log::File(path),
+        &[NewRevision {
+          node: fnode,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          link,
+          flags: 0,
+          len: u64::try_from(ftext.len()).unwrap(),
+          bytes: fid,
+          block: None,
+        }],
+      )
+      .unwrap();
+    let mut fchunk = Vec::new();
+    revlog_chunk::chunk(&ftext, Pass::Send, &mut fchunk).unwrap();
+    let flen = u64::try_from(fchunk.len()).unwrap();
+    let fpayload = ContentId::of(&fchunk).0;
+    fixture.rows.insert(
+      fnode,
+      StoredRevision {
+        text: fid.0,
+        base: None,
+        place: StoredPlace {
+          payload: fpayload,
+          offset: 0,
+          len: flen,
+          chunk: true,
+        },
+      },
+    );
+    fixture.chunks.insert(fpayload, fchunk);
+    fixture
+      .index
+      .keep_sized(
+        &mut fixture.store,
+        Log::File(path),
+        ToSize {
+          from: 0,
+          lengths: &[u32::try_from(flen).unwrap()],
+          streamable: true,
+        },
+      )
+      .unwrap();
+  }
+
+  fn make_fixture(count: u32, body_len: usize, extra_files: &[(&[u8], usize)]) -> Stream2Fixture {
+    let mut fixture = Stream2Fixture {
+      store: ContentStore::new(16 * 1024 * 1024, 16 * 1024).unwrap(),
+      index: HgIndex::new(),
+      rows: BTreeMap::new(),
+      chunks: BTreeMap::new(),
+      lengths: Vec::new(),
+      tip: NULL_NODE,
+    };
+    let mut first_cs = NULL_NODE;
+    for revision in 0..count {
+      let body = incompressible_ascii(u64::from(revision), body_len);
+      let text = format!(
+        "{}\nreviewer\n{revision} 0\n\nreview revision {revision}{body}\n",
+        "0".repeat(40)
+      )
+      .into_bytes();
+      let id = fixture.store.put_object(&text).unwrap();
+      let hash = node::compute(&fixture.tip, &NULL_NODE, &text).unwrap();
+      if revision == 0 {
+        first_cs = hash;
+      }
+      fixture
+        .index
+        .append_changesets(
+          &mut fixture.store,
+          &[NewChangeset {
+            node: hash,
+            p1: fixture.tip,
+            p2: NULL_NODE,
+            flags: 0,
+            len: u64::try_from(text.len()).unwrap(),
+            text: id,
+            manifest: NULL_NODE,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      let mut chunk = Vec::new();
+      revlog_chunk::chunk(&text, Pass::Send, &mut chunk).unwrap();
+      let len = u64::try_from(chunk.len()).unwrap();
+      let payload = ContentId::of(&chunk).0;
+      fixture.rows.insert(
+        hash,
+        StoredRevision {
+          text: id.0,
+          base: None,
+          place: StoredPlace {
+            payload,
+            offset: 0,
+            len,
+            chunk: true,
+          },
+        },
+      );
+      fixture.chunks.insert(payload, chunk);
+      fixture.lengths.push(u32::try_from(len).unwrap());
+      fixture.tip = hash;
+    }
+    for (idx, (path, len)) in extra_files.iter().enumerate() {
+      add_sized_file(
+        &mut fixture,
+        path,
+        first_cs,
+        u64::try_from(idx + 1000).unwrap(),
+        *len,
+      );
+    }
+    fixture
+      .index
+      .keep_sized(
+        &mut fixture.store,
+        Log::Changelog,
+        ToSize {
+          from: 0,
+          lengths: &fixture.lengths,
+          streamable: true,
+        },
+      )
+      .unwrap();
+    fixture
+  }
+
+  fn feed_answering(answer: &mut Answering, f: &Stream2Fixture) {
+    match answer.wants().cloned() {
+      Some(Want::Rows { logs }) => answer.give(Given::Rows(
+        logs
+          .iter()
+          .map(|(_, nodes)| nodes.iter().map(|n| f.rows.get(n).copied()).collect())
+          .collect(),
+      )),
+      Some(Want::Chunks { places }) => answer.give(Given::Chunks(
+        places
+          .iter()
+          .map(|p| f.chunks[&p.payload].clone())
+          .collect(),
+      )),
+      Some(Want::Texts { .. }) => panic!("unexpected whole-text read"),
+      None => {}
+    }
+  }
+
+  fn feed_http(streamed: &mut hg_http::Streamed, f: &Stream2Fixture) {
+    match streamed.wants().cloned() {
+      Some(Want::Rows { logs }) => streamed.give_rows(
+        logs
+          .iter()
+          .map(|(_, nodes)| nodes.iter().map(|n| f.rows.get(n).copied()).collect())
+          .collect(),
+      ),
+      Some(Want::Chunks { places }) => streamed.give_chunks(
+        places
+          .iter()
+          .map(|p| f.chunks[&p.payload].clone())
+          .collect(),
+      ),
+      Some(Want::Texts { .. }) => panic!("unexpected whole-text read"),
+      None => {}
+    }
+  }
+
+  fn read_uvarint(payload: &[u8], at: &mut usize) -> Result<usize, String> {
+    let (mut val, mut shift) = (0_u64, 0_u32);
+    loop {
+      let Some(&b) = payload.get(*at) else {
+        return Err(format!("truncated varint at offset {}", *at));
+      };
+      *at += 1;
+      val |= u64::from(b & 0x7f) << shift;
+      if b & 0x80 == 0 {
+        return usize::try_from(val).map_err(|_| "varint overflow".to_string());
+      }
+      shift += 7;
+      if shift >= 64 {
+        return Err("varint too long".to_string());
+      }
+    }
+  }
+
+  fn verify_stream2_wire(wire: &[u8]) -> Result<Vec<(u8, String, usize)>, String> {
+    let mut adm = Admission::new(64 * 1024 * 1024);
+    let decoded = Bundle2::decode(wire, &mut adm).map_err(|e| format!("decode failed: {e:?}"))?;
+    let (part_idx, part) = decoded
+      .parts
+      .iter()
+      .enumerate()
+      .find(|(_, p)| p.kind.eq_ignore_ascii_case(b"stream2"))
+      .ok_or_else(|| "missing stream2 part".to_string())?;
+    let filecount: usize = part
+      .param(b"filecount")
+      .and_then(|v| core::str::from_utf8(v).ok())
+      .and_then(|s| s.parse().ok())
+      .ok_or("missing filecount")?;
+    let bytecount: usize = part
+      .param(b"bytecount")
+      .and_then(|v| core::str::from_utf8(v).ok())
+      .and_then(|s| s.parse().ok())
+      .ok_or("missing bytecount")?;
+    let payload = collect_part_payload(&decoded, part_idx);
+    parse_stream2_entries(&payload, filecount, bytecount)
+  }
+
+  fn collect_part_payload(decoded: &Bundle2<'_>, part_idx: usize) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut inside = false;
+    for ev in &decoded.events {
+      match ev {
+        Event::Open(i) if *i == part_idx => inside = true,
+        Event::Chunk(chunk) if inside => payload.extend_from_slice(chunk),
+        Event::Close if inside => inside = false,
+        _ => {}
+      }
+    }
+    payload
+  }
+
+  fn parse_stream2_entries(
+    payload: &[u8],
+    filecount: usize,
+    bytecount: usize,
+  ) -> Result<Vec<(u8, String, usize)>, String> {
+    let mut at = 0usize;
+    let mut files = Vec::new();
+    let mut sum_bytes = 0usize;
+    for idx in 0..filecount {
+      let &src = payload
+        .get(at)
+        .ok_or_else(|| format!("truncated stream2 at file #{idx}"))?;
+      if src != b's' && src != b'c' {
+        return Err(format!("invalid source 0x{src:02x} at file #{idx}"));
+      }
+      at += 1;
+      let namelen = read_uvarint(payload, &mut at)?;
+      let datalen = read_uvarint(payload, &mut at)?;
+      if at + namelen + datalen > payload.len() {
+        return Err(format!("truncated entry #{idx}"));
+      }
+      let name = String::from_utf8_lossy(&payload[at..at + namelen]).into_owned();
+      at += namelen + datalen;
+      sum_bytes += datalen;
+      files.push((src, name, datalen));
+    }
+    if at != payload.len() {
+      return Err(format!("trailing bytes: {at} != {}", payload.len()));
+    }
+    if sum_bytes != bytecount {
+      return Err(format!("bytecount mismatch: {bytecount} != {sum_bytes}"));
+    }
+    Ok(files)
+  }
+
+  fn stream2_asked() -> Asked<'static> {
+    Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+      cg: Some(b"0"),
+      stream: Some(b"1"),
+      ..Default::default()
+    }
+  }
+
+  /// Drives `answer` through the exact multi-step turn loop from `vcs_http/hg.rs::turn`
+  /// (`taken == true` catches `PastAdmission` and retries on the next turn). Returns
+  /// `Ok(Some((wire, past_retries)))` on completion, `Ok(None)` if it exceeded 4000 turns, or
+  /// `Err(refusal)` on a `taken == false` refusal.
+  fn drive_multi_step_turns(
+    answer: &mut Answering,
+    view: &Indexed<'_>,
+    f: &Stream2Fixture,
+    room_for_turn: impl Fn(usize) -> u64,
+  ) -> Result<Option<(Vec<u8>, usize)>, Refusal> {
+    let mut wire = Vec::new();
+    let mut past_retries = 0usize;
+    for turn in 0..4000 {
+      feed_answering(answer, f);
+      let mut room = Admission::new(room_for_turn(turn));
+      let mut taken = false;
+      loop {
+        if answer.wants().is_some() {
+          break;
+        }
+        match answer.step(view, &mut room, &mut wire) {
+          Ok(true) if answer.wants().is_some() => break,
+          Ok(true) => taken = true,
+          Ok(false) => return Ok(Some((wire, past_retries))),
+          Err(Refusal::PastAdmission(_)) if taken => {
+            past_retries += 1;
+            break;
+          }
+          Err(err) => return Err(err),
+        }
+      }
+    }
+    Ok(None)
+  }
+
+  struct PlainCompressor;
+  impl Compressor for PlainCompressor {
+    fn choose(&mut self, _media: Media, engines: &[Engine], _length: u64) -> Compression {
+      Compression {
+        engine: if engines.contains(&Engine::Uncompressed) {
+          Engine::Uncompressed
+        } else {
+          engines[0]
+        },
+        level: 0,
+      }
+    }
+  }
+
+  fn drive_http_one_step_turns(view: &Indexed<'_>, f: &Stream2Fixture, turn_room: u64) -> Vec<u8> {
+    let headers: &[(&[u8], &[u8])] = &[
+      (b"X-HgProto-1", b"0.1 0.2 comp=none,zstd,zlib"),
+      (
+        b"X-HgArg-1",
+        b"bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&stream=1",
+      ),
+    ];
+    let req = HgRequest {
+      query: b"cmd=getbundle",
+      headers,
+      body: &[],
+    };
+    let mut comp = PlainCompressor;
+    let mut init_room = Admission::new(8 * 1024 * 1024);
+    let mut streamed = match hg_http::begin(view, &req, 1024, &mut comp, &mut init_room) {
+      Begun::Streamed(s) => s,
+      Begun::Answered(a) => panic!("unexpected non-streamed answer: {:?}", a.refused),
+    };
+    let mut out = Vec::new();
+    for _ in 0..4000 {
+      feed_http(&mut streamed, f);
+      let mut room = Admission::new(turn_room);
+      if streamed.wants().is_some() {
+        continue;
+      }
+      match streamed.step(view, &mut room, &mut out) {
+        Ok(true) => {}
+        Ok(false) => return out,
+        Err(refused) => panic!("HTTP stream aborted on fresh turn: {refused:?}"),
+      }
+    }
+    panic!("HTTP stream did not complete in 4000 turns");
+  }
+
+  /// W9 R1 P1 (`bug1`): sweeping tight `turn_room` across `data/a.txt.i` + `00changelog.i` under
+  /// `vcs_http/hg.rs::turn` multi-step retry semantics must NEVER emit duplicate `STREAM2` file
+  /// headers when `Streaming::index_row` hits `PastAdmission` at `rev == 0`.
+  #[test]
+  fn stream2_bug1_no_duplicate_file_header_on_past_admission_retry() {
+    let f = make_fixture(4, 128, &[(b"a.txt", 36)]);
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(65_536, 64), &mut init_room),
+    )
+    .unwrap();
+    let asked = stream2_asked();
+    let mut total_past_retries = 0usize;
+    let mut completed = 0usize;
+    for turn_room in 120u64..420u64 {
+      let mut answer =
+        Answering::begin(&view, &asked, &mut Admission::new(8 * 1024 * 1024)).unwrap();
+      let Ok(done) = drive_multi_step_turns(&mut answer, &view, &f, |turn| {
+        if turn < 2 { 8 * 1024 * 1024 } else { turn_room }
+      }) else {
+        continue;
+      };
+      let (wire, retries) = done.expect("stream completed in 4000 turns");
+      completed += 1;
+      total_past_retries += retries;
+      let files = verify_stream2_wire(&wire)
+        .unwrap_or_else(|err| panic!("corrupt stream2 at turn_room={turn_room}: {err}"));
+      assert!(
+        files
+          .iter()
+          .any(|(s, n, _)| *s == b's' && n == "00changelog.i")
+      );
+    }
+    assert!(completed > 0, "at least one tight turn_room completed");
+    assert!(
+      total_past_retries > 0,
+      "sweep must actually exercise PastAdmission retries (non-vacuity)"
+    );
+  }
+
+  /// W9 R1 P2 (`bug2`): under `vcs_http/hg.rs::turn` multi-step semantics (`Deferred -> retry on
+  /// same exhausted room with before == 0 -> next turn`), `finish_streamed_phaseroots` must
+  /// restore `stream.phaseroots` on `PastAdmission` and deliver every file including `phaseroots`.
+  #[test]
+  fn stream2_bug2_phaseroots_preserved_across_multi_step_turn_exhaustion() {
+    let f = make_fixture(32, 320, &[]);
+    let max_chunk = u64::from(f.lengths.iter().copied().max().unwrap());
+    let turn_room = max_chunk + 10;
+    let roots = [PhaseHead {
+      phase: Phase::Draft,
+      node: f.tip,
+    }];
+    let state = State {
+      roots: &roots,
+      bookmarks: &[],
+      publishing: false,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(max_chunk, 64), &mut init_room),
+    )
+    .unwrap();
+    let mut answer = Answering::begin(&view, &stream2_asked(), &mut init_room).unwrap();
+    let (wire, retries) = drive_multi_step_turns(&mut answer, &view, &f, |_| turn_room)
+      .unwrap()
+      .expect("stream completed in 4000 turns");
+    assert!(
+      retries > 0,
+      "multi-step turn must actually retry past exhausted room (non-vacuity)"
+    );
+    let files = verify_stream2_wire(&wire).expect("valid stream2 wire");
+    assert!(
+      files
+        .iter()
+        .any(|(s, n, _)| *s == b's' && n == "phaseroots"),
+      "phaseroots must not be dropped: {files:?}"
+    );
+    assert!(
+      files
+        .iter()
+        .any(|(s, n, _)| *s == b'c' && n == "branch2-served"),
+      "branch2-served present: {files:?}"
+    );
+  }
+
+  /// W9 R1 P1 (`bug3`): HTTP `hg_http::Streamed::step` yielding after 1 step per turn must NEVER
+  /// accumulate uncharged bytes across turns or overshoot half of `turn_room` on coalescing
+  /// (tested on both ~50 KiB split chunks and consecutive ~40 KiB inline files under 120 KiB room).
+  #[test]
+  fn stream2_bug3_http_quantum_yield_never_aborts_on_coalesced_chunks() {
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let step_bytes = 65_536u64;
+    let turn_room = 120 * 1024u64;
+
+    // Case A: 4 split changelog chunks of ~50 KiB each.
+    let split = make_fixture(4, 60 * 1024, &[]);
+    let mut init = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &split.index,
+      &split.store,
+      state,
+      (StepCopy::unlearned(step_bytes, 64), &mut init),
+    )
+    .unwrap();
+    let wire_a = drive_http_one_step_turns(&view, &split, turn_room);
+    let body_a = wire_a
+      .strip_prefix(b"\x04none")
+      .expect("HTTP v0.2 none engine prefix");
+    let files_a = verify_stream2_wire(body_a).expect("valid split HTTP stream2");
+    assert!(
+      files_a
+        .iter()
+        .any(|(s, n, _)| *s == b's' && n == "00changelog.d")
+    );
+
+    // Case B: two consecutive ~40 KiB inline filelogs (2 * 40 KiB = 80 KiB > half of 120 KiB).
+    let inline = make_fixture(2, 64, &[(b"a.bin", 40 * 1024), (b"b.bin", 40 * 1024)]);
+    let mut init2 = Admission::new(8 * 1024 * 1024);
+    let view2 = Indexed::new(
+      &inline.index,
+      &inline.store,
+      state,
+      (StepCopy::unlearned(step_bytes, 64), &mut init2),
+    )
+    .unwrap();
+    let wire_b = drive_http_one_step_turns(&view2, &inline, turn_room);
+    let body_b = wire_b
+      .strip_prefix(b"\x04none")
+      .expect("HTTP v0.2 none engine prefix");
+    let files_b = verify_stream2_wire(body_b).expect("valid inline HTTP stream2");
+    assert!(
+      files_b
+        .iter()
+        .any(|(s, n, _)| *s == b's' && n == "data/a.bin.i")
+    );
+    assert!(
+      files_b
+        .iter()
+        .any(|(s, n, _)| *s == b's' && n == "data/b.bin.i")
+    );
+  }
+
+  /// W9 R1 P4: `streamed_head` must truncate `written` when `room.charge` fails so retrying on a
+  /// subsequent turn with sufficient room emits a single clean `HG20` + `STREAM2` part header.
+  #[test]
+  fn stream2_head_is_atomic_on_room_charge_failure() {
+    let f = make_fixture(2, 64, &[]);
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut init = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(65_536, 64), &mut init),
+    )
+    .unwrap();
+    let mut answer = Answering::begin(&view, &stream2_asked(), &mut init).unwrap();
+    let mut wire = Vec::new();
+    // Advance past Counted::Counting (Kept -> Head) into streamed_head with tiny room.
+    let mut tiny = Admission::new(16);
+    let refused = answer.step(&view, &mut tiny, &mut wire);
+    assert!(
+      matches!(refused, Err(Refusal::PastAdmission(_))),
+      "expected streamed_head PastAdmission on 16 B room, got {refused:?}"
+    );
+    assert!(wire.is_empty(), "refused streamed_head must write nothing");
+
+    // Retry with generous room and verify single clean STREAM2 part header.
+    let (rest, _) = drive_multi_step_turns(&mut answer, &view, &f, |_| 8 * 1024 * 1024)
+      .unwrap()
+      .expect("stream completed in 4000 turns");
+    wire.extend_from_slice(&rest);
+    let files = verify_stream2_wire(&wire).expect("valid stream2 after streamed_head retry");
+    assert!(
+      files
+        .iter()
+        .any(|(s, n, _)| *s == b's' && n == "00changelog.i")
+    );
+    assert!(
+      files
+        .iter()
+        .any(|(s, n, _)| *s == b'c' && n == "branch2-base")
+    );
   }
 }
