@@ -48,13 +48,27 @@
 use slates_http::Admission;
 use slates_http::body::{BodyReader, Step};
 use slates_http::gzip::{Gunzip, GunzipStep};
-use slates_http::head::{Coding, Framing, Head, HeadReader, HeadRefused, Progress, Version};
+use slates_http::head::{
+  Coding, Framing, Head, HeadReader, HeadRefused, Progress, Target, Version,
+};
 use slates_http::reply::{self, BadField, Body, Status};
 
 use crate::tls::HttpsSession;
 
 /// A reply's fields, each a name and a value, as a decision gives them.
 pub type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Prepared cleartext HTTP head for a fixed-length reply ([`Connection::begin_fixed_head`]),
+/// allowing the listener to transmit the formatted response head together with body slices in a
+/// single vectored socket write (`writev`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedHead<'a> {
+  /// Formatted HTTP status line, headers, framing (`Content-Length` or `Body::Empty`), optional
+  /// `Connection: close`, and terminating empty line.
+  pub head: &'a [u8],
+  /// Whether wire body bytes must follow `head` (`false` for `HEAD`, bodyless statuses, or `0`).
+  pub send_body: bool,
+}
 
 /// What a connection needs next.
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +133,22 @@ pub enum Decision {
     /// slices (`<= slates_http::gzip::STEP_BYTES`) by `Admission::new(limit)` while keeping
     /// request heads and chunked trailers bounded by `self.room`.
     body_room: Option<u64>,
+  },
+  /// Serve a request carrying no body immediately with fixed-length framing (`Content-Length:
+  /// length`, or `Body::Empty` for `204`/`304`, RFC 9110 §8.6), skipping body reading and going
+  /// straight to [`Next::Reply`]. Passing `ServeFixed` on a request with a body, `head_only: true`
+  /// on a non-`HEAD` request, invalid status/reason, non-zero `length` on bodyless statuses
+  /// (`204`/`205`/`304`), or invalid / edge-owned framing/connection fields falls back to a `500
+  /// Internal Server Error` staged close before any bytes are written.
+  ServeFixed {
+    /// The reply's status (`200..=599`).
+    status: Status,
+    /// The reply's fields, in order.
+    fields: Fields,
+    /// Whether the reply is the head alone (valid only on `HEAD`; always enforced for `HEAD`).
+    head_only: bool,
+    /// Exact wire body byte length announced in `Content-Length` (omitted on wire for `HEAD`).
+    length: u64,
   },
   /// Refuse it with `status` and `fields` (`WWW-Authenticate`, `Allow` and the like), no body.
   Refuse {
@@ -242,10 +272,185 @@ struct Reply {
   status: Status,
   /// When its status is decided.
   mode: StatusMode,
+  /// Known exact body byte length when fixed-length framing (`Content-Length`) is selected instead
+  /// of streaming chunked / close-delimited framing.
+  fixed_len: Option<u64>,
+  /// Body bytes already emitted for a fixed-length reply (`fixed_len.is_some()`).
+  fixed_sent: u64,
 }
 
-/// A reply started: its request, whether it is the head alone, and its head's bytes still to be sent.
-type ReplyStart = (Request, bool, Vec<u8>);
+/// A reply started: its request, whether wire body bytes are omitted (`HEAD` or bodyless status),
+/// and its optional fixed-length total.
+struct ReplyBegun {
+  request: Request,
+  omit_body: bool,
+  fixed_len: Option<u64>,
+}
+
+/// Byte span `start..end` inside [`Connection::input`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Span {
+  start: usize,
+  end: usize,
+}
+
+impl Span {
+  /// Computes the byte span of `slice` within `input[..consumed]` using safe address arithmetic.
+  fn of(base: usize, consumed: usize, slice: &[u8]) -> Option<Span> {
+    if slice.is_empty() {
+      return Some(Span { start: 0, end: 0 });
+    }
+    let start = slice.as_ptr().addr().checked_sub(base)?;
+    let end = start.checked_add(slice.len())?;
+    (end <= consumed).then_some(Span { start, end })
+  }
+
+  /// Borrows the subslice of `bytes` covered by this span.
+  fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
+    bytes.get(self.start..self.end)
+  }
+}
+
+/// Target stored by byte spans into [`Connection::input`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedTarget {
+  /// Origin or absolute target whose path and optional query lie inside `input`.
+  Path { path: Span, query: Option<Span> },
+  /// Absolute target with no path component (static `/`), plus optional query inside `input`.
+  Root { query: Option<Span> },
+  /// Asterisk form (`*`).
+  Asterisk,
+}
+
+/// Reusable span-indexed capture of the request head parsed in [`Connection::head_step`],
+/// eliminating the second full CRLF scan and header parse previously performed by [`Connection::head`].
+#[derive(Debug, Default)]
+struct ParsedHead {
+  method: Span,
+  target: Option<ParsedTarget>,
+  authority: Option<Span>,
+  fields: Vec<(Span, Span)>,
+}
+
+impl ParsedHead {
+  /// Captures byte spans of `head` within `input[..consumed]`, reusing `self.fields` capacity.
+  fn capture(&mut self, input: &[u8], consumed: usize, head: &Head<'_>) -> bool {
+    let base = input.as_ptr().addr();
+    let Some(method) = Span::of(base, consumed, head.method) else {
+      return false;
+    };
+    let Some(target) = capture_target(base, consumed, head.target) else {
+      return false;
+    };
+    let authority = match head.authority {
+      Some(authority) => match Span::of(base, consumed, authority) {
+        Some(span) => Some(span),
+        None => return false,
+      },
+      None => None,
+    };
+    self.fields.clear();
+    self.fields.reserve(head.fields.len());
+    for &(name, value) in &head.fields {
+      let (Some(n), Some(v)) = (
+        Span::of(base, consumed, name),
+        Span::of(base, consumed, value),
+      ) else {
+        self.fields.clear();
+        return false;
+      };
+      self.fields.push((n, v));
+    }
+    self.method = method;
+    self.target = Some(target);
+    self.authority = authority;
+    true
+  }
+
+  /// Reconstructs [`Head`] directly from `bytes` (`input[..head_len]`) and `request` without
+  /// re-scanning or re-validating lines.
+  fn materialize<'a>(&self, bytes: &'a [u8], request: Request) -> Option<Head<'a>> {
+    let method = self.method.slice(bytes)?;
+    let target = match self.target? {
+      ParsedTarget::Path { path, query } => Target::Path {
+        path: path.slice(bytes)?,
+        query: opt_slice(query, bytes)?,
+      },
+      ParsedTarget::Root { query } => Target::Path {
+        path: ROOT_PATH,
+        query: opt_slice(query, bytes)?,
+      },
+      ParsedTarget::Asterisk => Target::Asterisk,
+    };
+    let authority = opt_slice(self.authority, bytes)?;
+    let mut fields = Vec::with_capacity(self.fields.len());
+    for &(name, value) in &self.fields {
+      fields.push((name.slice(bytes)?, value.slice(bytes)?));
+    }
+    Some(Head {
+      method,
+      target,
+      version: request.version,
+      authority,
+      fields,
+      framing: request.framing,
+      coding: request.coding,
+      keep_alive: request.keep_alive,
+      expect_continue: request.expect_continue,
+    })
+  }
+
+  /// Clears captured spans, releasing backing capacity if it spiked above the keep-alive cap.
+  fn clear_bounded(&mut self) {
+    self.target = None;
+    self.authority = None;
+    let cap_bytes = self
+      .fields
+      .capacity()
+      .saturating_mul(core::mem::size_of::<(Span, Span)>());
+    if cap_bytes > KEEP_ALIVE_BUF_CAP {
+      self.fields = Vec::new();
+    } else {
+      self.fields.clear();
+    }
+  }
+
+  /// Drops all span storage immediately for idle or closed connections.
+  fn release(&mut self) {
+    self.target = None;
+    self.authority = None;
+    self.fields = Vec::new();
+  }
+}
+
+/// Resolves an optional byte span into an optional borrowed slice of `bytes`.
+fn opt_slice(span: Option<Span>, bytes: &[u8]) -> Option<Option<&[u8]>> {
+  match span {
+    Some(span) => span.slice(bytes).map(Some),
+    None => Some(None),
+  }
+}
+
+/// Captures `target` as a [`ParsedTarget`] relative to `input[..consumed]`.
+fn capture_target(base: usize, consumed: usize, target: Target<'_>) -> Option<ParsedTarget> {
+  match target {
+    Target::Asterisk => Some(ParsedTarget::Asterisk),
+    Target::Path { path, query } => {
+      let query_span = match query {
+        Some(slice) => Some(Span::of(base, consumed, slice)?),
+        None => None,
+      };
+      match Span::of(base, consumed, path) {
+        Some(path_span) => Some(ParsedTarget::Path {
+          path: path_span,
+          query: query_span,
+        }),
+        None if path == ROOT_PATH => Some(ParsedTarget::Root { query: query_span }),
+        None => None,
+      }
+    }
+  }
+}
 
 /// Where the loop is.
 enum State {
@@ -357,6 +562,10 @@ pub struct Connection {
   inflated: Vec<u8>,
   /// Bytes for the socket.
   output: Vec<u8>,
+  /// Reusable scratch buffer for rendering response heads before TLS sealing.
+  head_scratch: Vec<u8>,
+  /// Span-indexed parsed head waiting in [`State::Decide`], avoiding a second parse on [`Self::head`].
+  parsed: ParsedHead,
   /// The room each request is admitted.
   room: u64,
   /// The current request's admission.
@@ -379,6 +588,8 @@ impl Connection {
       input: Vec::new(),
       inflated: Vec::new(),
       output: Vec::new(),
+      head_scratch: Vec::new(),
+      parsed: ParsedHead::default(),
       room,
       admission: Admission::new(room),
       reader: HeadReader::new(),
@@ -400,6 +611,29 @@ impl Connection {
   /// Whether the connection is TLS.
   pub fn secure(&self) -> bool {
     self.tls.is_some()
+  }
+
+  /// Whether the undecided request head currently in [`Next::Decide`] carries a request body.
+  pub fn has_request_body(&self) -> bool {
+    matches!(self.state, State::Decide { request, .. } if request.has_body())
+  }
+
+  /// Releases empty/scratch keep-alive buffers when a connection parks idle past its bound so
+  /// long-idle keep-alive connections retain zero scratch capacity.
+  pub fn release_idle_buffers(&mut self) {
+    if self.input.is_empty() {
+      self.input = Vec::new();
+    }
+    if self.output.is_empty() {
+      self.output = Vec::new();
+    }
+    if self.inflated.is_empty() {
+      self.inflated = Vec::new();
+    }
+    self.head_scratch = Vec::new();
+    if !matches!(self.state, State::Decide { .. }) {
+      self.parsed.release();
+    }
   }
 
   /// What the connection needs next.
@@ -471,6 +705,10 @@ impl Connection {
       Ok(Progress::Partial) => Flow::Stop(Kind::Read),
       Ok(Progress::Complete { value, consumed }) => {
         let request = Request::of(&value);
+        if !self.parsed.capture(&self.input, consumed, &value) {
+          self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
+          return Flow::Again;
+        }
         self.state = State::Decide {
           head_len: consumed,
           request,
@@ -630,12 +868,19 @@ impl Connection {
   fn end(&mut self, ended: Ended) -> Flow {
     self.state = State::Closed;
     self.ended.get_or_insert(ended);
+    self.head_scratch = Vec::new();
+    self.parsed.release();
     Flow::Stop(Kind::Close)
   }
 
-  /// Drops the first `count` input bytes.
+  /// Drops the first `count` input bytes, taking the O(1) `clear` fast path when all bytes are
+  /// consumed (the common non-pipelined HTTP/1.1 request case).
   fn consume(&mut self, count: usize) {
-    self.input.drain(..count.min(self.input.len()));
+    if count >= self.input.len() {
+      self.input.clear();
+    } else {
+      self.input.drain(..count);
+    }
   }
 
   /// The bytes to write to the socket, lent: the caller writes them out, then says so ([`Connection::written`]), so the
@@ -645,11 +890,12 @@ impl Connection {
   }
 
   /// The bytes [`Connection::output`] lent were written out: they are cleared and the buffer kept while a reply
-  /// streams (A-830: no allocation per chunk), and released once the connection returns to `State::Head` so idle
-  /// keep-alive connections hold zero output buffer capacity.
+  /// streams (A-830: no allocation per chunk). When the connection returns to `State::Head`, small
+  /// buffers (`<= KEEP_ALIVE_BUF_CAP`) are retained for keep-alive reuse while oversized spikes are
+  /// released immediately.
   pub fn written(&mut self) {
     if matches!(self.state, State::Head) {
-      self.output = Vec::new();
+      clear_bounded(&mut self.output);
     } else {
       self.output.clear();
     }
@@ -686,15 +932,14 @@ impl Connection {
   }
 
   /// The head waiting for a decision, while [`Next::Decide`] is what the connection needs.
+  /// Materialized directly from the span index captured during [`Self::head_step`] without
+  /// re-scanning or re-parsing `self.input`.
   pub fn head(&self) -> Option<Head<'_>> {
-    let State::Decide { head_len, .. } = self.state else {
+    let State::Decide { head_len, request } = self.state else {
       return None;
     };
     let bytes = self.input.get(..head_len)?;
-    match HeadReader::new().read(bytes, &mut Admission::new(u64::MAX)) {
-      Ok(Progress::Complete { value, .. }) => Some(value),
-      _ => None,
-    }
+    self.parsed.materialize(bytes, request)
   }
 
   /// The decision on the head [`Next::Decide`] asked about.
@@ -702,6 +947,7 @@ impl Connection {
     let State::Decide { head_len, request } = self.state else {
       return;
     };
+    self.parsed.clear_bounded();
     self.consume(head_len);
     match decision {
       Decision::Serve {
@@ -710,6 +956,12 @@ impl Connection {
         status,
         body_room,
       } => self.serve(request, fields, (head_only, status, body_room)),
+      Decision::ServeFixed {
+        status,
+        fields,
+        head_only,
+        length,
+      } => self.serve_fixed(request, status, fields, head_only, length),
       Decision::Refuse { status, fields } => self.refuse(request, status, &fields),
       Decision::RefuseWithBody {
         status,
@@ -729,9 +981,7 @@ impl Connection {
     fields: Fields,
     (head_only, mode, body_room): (bool, StatusMode, Option<u64>),
   ) {
-    if (head_only && !request.head_only)
-      || rendered(request, Status::OK, &fields, &mut Vec::new()).is_err()
-    {
+    if (head_only && !request.head_only) || !valid_fields(&fields) {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return;
     }
@@ -741,6 +991,8 @@ impl Connection {
       started: false,
       status: Status::OK,
       mode,
+      fixed_len: None,
+      fixed_sent: 0,
     };
     if !request.has_body() {
       self.state = State::BodyEnded { request, reply };
@@ -761,6 +1013,39 @@ impl Connection {
     };
   }
 
+  /// Serves a bodyless request immediately with fixed-length framing (`Content-Length: length`, or
+  /// `Body::Empty` for `204`/`304`), going directly to [`State::Reply`] for either cleartext
+  /// vectored writing ([`Self::begin_fixed_head`]) or TLS streaming ([`Self::reply`]).
+  fn serve_fixed(
+    &mut self,
+    request: Request,
+    status: Status,
+    fields: Fields,
+    head_only: bool,
+    length: u64,
+  ) {
+    if request.has_body()
+      || (head_only && !request.head_only)
+      || !valid_fields(&fields)
+      || fixed_framing(status, length).is_none()
+    {
+      self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
+      return;
+    }
+    self.state = State::Reply {
+      request,
+      reply: Reply {
+        fields,
+        head_only: request.head_only,
+        started: false,
+        status,
+        mode: StatusMode::Streamed,
+        fixed_len: Some(length),
+        fixed_sent: 0,
+      },
+    };
+  }
+
   /// Sends `100 Continue` when the client waits for it and no body bytes have arrived yet,
   /// returning `false` if TLS fails.
   fn send_continue(&mut self, request: Request) -> bool {
@@ -776,17 +1061,41 @@ impl Connection {
     if reply.mode != StatusMode::AtHead || reply.head_only {
       return true;
     }
-    let mut head = Vec::new();
-    if rendered(request, Status::OK, &reply.fields, &mut head).is_err() {
+    let fields = std::mem::take(&mut reply.fields);
+    let framing = streaming_framing(request, Status::OK);
+    if !self.emit_head(Status::OK, &fields, framing, !request.kept()) {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return false;
     }
-    self.send(&head);
     if self.failed() {
       return false;
     }
     reply.started = true;
-    reply.fields = Fields::new();
+    true
+  }
+
+  /// Renders an HTTP response head once directly into `self.output` on cleartext connections, or
+  /// into reusable `self.head_scratch` before sealing on TLS connections, with zero heap
+  /// allocations. Returns `false` if any field is invalid (writing nothing).
+  fn emit_head(&mut self, status: Status, fields: &Fields, framing: Body, close: bool) -> bool {
+    if self.tls.is_none() {
+      return write_reply_head(status, fields, framing, close, &mut self.output);
+    }
+    self.head_scratch.clear();
+    if !write_reply_head(status, fields, framing, close, &mut self.head_scratch) {
+      return false;
+    }
+    let Some(session) = &mut self.tls else {
+      return true;
+    };
+    if session
+      .send(&self.head_scratch)
+      .and_then(|()| session.transmit(&mut self.output))
+      .is_err()
+    {
+      self.end(Ended::Tls);
+    }
+    clear_bounded(&mut self.head_scratch);
     true
   }
 
@@ -806,11 +1115,14 @@ impl Connection {
   /// stages (RFC 9112 §9.6).
   fn refuse_with_body(&mut self, request: Request, status: Status, fields: &Fields, body: &[u8]) {
     let keep = request.kept() && !request.has_body();
-    let Some(head) = render_refusal_head(status, fields, body.len(), self.room, !keep) else {
+    let Some(framing) = refusal_framing(status, body.len(), self.room) else {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return;
     };
-    self.send(&head);
+    if !self.emit_head(status, fields, framing, !keep) {
+      self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
+      return;
+    }
     if refusal_sends_body(status, request.head_only, body) && !self.failed() {
       self.send(body);
     }
@@ -826,12 +1138,17 @@ impl Connection {
 
   /// Refuses a head that broke HTTP/1.1, in stages: where its request ends is unknown.
   fn refuse_head(&mut self, refused: HeadRefused) {
-    let mut head = Vec::new();
-    if refused.reply(&mut head).is_err() {
-      head.clear();
-      reply::bare(refused.status(), Body::Length(0), true, &mut head);
+    self.head_scratch.clear();
+    if refused.reply(&mut self.head_scratch).is_err() {
+      self.head_scratch.clear();
+      reply::bare(
+        refused.status(),
+        Body::Length(0),
+        true,
+        &mut self.head_scratch,
+      );
     }
-    self.send(&head);
+    self.send_head_scratch();
     self.close_staged(Ended::Refused(refused.status()));
   }
 
@@ -864,16 +1181,35 @@ impl Connection {
       (Status::INTERNAL_SERVER_ERROR, Body::Length(0)),
       |framing| (status, framing),
     );
-    let mut head = Vec::new();
-    reply::bare(status, framing, true, &mut head);
-    self.send(&head);
+    self.head_scratch.clear();
+    reply::bare(status, framing, true, &mut self.head_scratch);
+    self.send_head_scratch();
     self.close_staged(Ended::Refused(status));
+  }
+
+  /// Moves bytes staged in `self.head_scratch` onto the wire (sealing on TLS) and clears scratch.
+  fn send_head_scratch(&mut self) {
+    match &mut self.tls {
+      None => self.output.extend_from_slice(&self.head_scratch),
+      Some(session) => {
+        if session
+          .send(&self.head_scratch)
+          .and_then(|()| session.transmit(&mut self.output))
+          .is_err()
+        {
+          self.end(Ended::Tls);
+        }
+      }
+    }
+    clear_bounded(&mut self.head_scratch);
   }
 
   /// Ends the connection in stages: releases unread input, seals `close_notify` after what was
   /// sent, then closes the write side and drains the rest.
   fn close_staged(&mut self, ended: Ended) {
     self.input = Vec::new();
+    self.head_scratch = Vec::new();
+    self.parsed.release();
     if self.failed() {
       return;
     }
@@ -919,15 +1255,18 @@ impl Connection {
     }
   }
 
-  /// Readies the connection for the client's next request, whose bytes may already be here; drops idle body/input
-  /// capacity when empty so parked keep-alive connections hold zero scratch buffers.
+  /// Readies the connection for the client's next request, whose bytes may already be here; retains
+  /// small buffers (`<= KEEP_ALIVE_BUF_CAP`) for zero-allocation HTTP/1.1 keep-alive reuse while
+  /// dropping oversized spikes immediately.
   fn next_request(&mut self) {
     self.state = State::Head;
     self.reader = HeadReader::new();
     self.admission = Admission::new(self.room);
-    self.inflated = Vec::new();
+    clear_bounded(&mut self.inflated);
+    clear_bounded(&mut self.head_scratch);
+    self.parsed.clear_bounded();
     if self.input.is_empty() {
-      self.input = Vec::new();
+      clear_bounded(&mut self.input);
     }
   }
 
@@ -935,7 +1274,7 @@ impl Connection {
   pub fn body_taken(&mut self) {
     match std::mem::replace(&mut self.pending, Pending::None) {
       Pending::Input { to, .. } => self.consume(to),
-      Pending::Inflated => self.inflated = Vec::new(),
+      Pending::Inflated => clear_bounded(&mut self.inflated),
       Pending::None => {}
     }
   }
@@ -944,17 +1283,17 @@ impl Connection {
   /// Taken only before any of the reply is sent, and only while a reply is under way; a field a reply cannot carry
   /// fails the request `500`, in stages.
   pub fn reply_fields(&mut self, fields: Fields) {
-    let State::Reply { request, reply } = &mut self.state else {
+    let State::Reply { reply, .. } = &mut self.state else {
       return;
     };
     if reply.started {
       return;
     }
-    reply.fields.extend(fields);
-    let carried = rendered(*request, reply.status, &reply.fields, &mut Vec::new()).is_ok();
-    if !carried {
+    if !valid_fields(&fields) {
       self.fail(Status::INTERNAL_SERVER_ERROR);
+      return;
     }
+    reply.fields.extend(fields);
   }
 
   /// The status the service names for its reply's head as its reply begins (the module doc), in place of `200`. Taken
@@ -977,32 +1316,136 @@ impl Connection {
       }
       StatusMode::Streamed | StatusMode::AtHead => status == Status::OK,
     };
-    if taken {
+    let length_ok = reply
+      .fixed_len
+      .is_none_or(|len| fixed_framing(status, len).is_some());
+    if taken && length_ok {
       reply.status = status;
       return;
     }
     self.fail(Status::INTERNAL_SERVER_ERROR);
   }
 
-  /// A reply under way: its request, whether it is the head alone, and its head's bytes when they are still to be sent
-  /// (rendered now, the reply then started). `None` off a reply; `Some(Err(_))` where a field cannot be carried.
-  fn begin_reply(&mut self) -> Option<Result<ReplyStart, BadField>> {
+  /// Announces the exact wire body byte length for the reply currently in [`State::Reply`],
+  /// switching framing from `Transfer-Encoding: chunked` / `UntilClose` to `Content-Length: length`
+  /// (or `Body::Empty` for `204`/`304`). Taken only before any byte of the reply is written;
+  /// incompatible status/length combinations fail the request `500` in stages.
+  pub fn reply_length(&mut self, length: u64) {
+    let State::Reply { reply, .. } = &mut self.state else {
+      return;
+    };
+    if reply.started {
+      return;
+    }
+    if fixed_framing(reply.status, length).is_none() {
+      self.fail(Status::INTERNAL_SERVER_ERROR);
+      return;
+    }
+    reply.fixed_len = Some(length);
+  }
+
+  /// Renders the response head for a cleartext fixed-length reply directly into `self.output` and
+  /// lends it to the listener for a single vectored socket write (`writev`) alongside the fixed
+  /// body slices. Returns `None` on TLS connections, already-started replies, or non-fixed replies.
+  /// After transmitting the head and body, the listener MUST call [`Self::finish_fixed_write`].
+  pub fn begin_fixed_head(&mut self) -> Option<FixedHead<'_>> {
+    if self.tls.is_some() || !self.output.is_empty() {
+      return None;
+    }
     let State::Reply { request, reply } = &mut self.state else {
       return None;
     };
-    let mut head = Vec::new();
-    if !reply.started {
-      if let Err(bad) = rendered(*request, reply.status, &reply.fields, &mut head) {
-        return Some(Err(bad));
-      }
-      reply.started = true;
-      reply.fields = Fields::new();
+    if reply.started {
+      return None;
     }
-    Some(Ok((
-      *request,
-      reply.head_only || reply.status.code == NO_CONTENT,
-      head,
-    )))
+    let length = reply.fixed_len?;
+    let framing = fixed_framing(reply.status, length)?;
+    let status = reply.status;
+    let close = !request.kept();
+    let send_body = !reply.head_only && carries_content(status) && length > 0;
+    let fields = std::mem::take(&mut reply.fields);
+    if !self.emit_head(status, &fields, framing, close) {
+      self.fail(Status::INTERNAL_SERVER_ERROR);
+      return None;
+    }
+    if let State::Reply { reply, .. } = &mut self.state {
+      reply.started = true;
+    }
+    Some(FixedHead {
+      head: &self.output,
+      send_body,
+    })
+  }
+
+  /// Completes a cleartext fixed-length reply started with [`Self::begin_fixed_head`], releasing
+  /// `self.output` (reusing small buffers up to `KEEP_ALIVE_BUF_CAP`), verifying that exactly the
+  /// expected wire body byte count was transmitted, and transitioning to the next keep-alive
+  /// request or clean connection close.
+  pub fn finish_fixed_write(&mut self, body_written: u64) {
+    clear_bounded(&mut self.output);
+    let State::Reply { request, reply } = &self.state else {
+      return;
+    };
+    if self.tls.is_some() || !reply.started {
+      return;
+    }
+    let Some(length) = reply.fixed_len else {
+      return;
+    };
+    let expected = if !reply.head_only && carries_content(reply.status) {
+      length
+    } else {
+      0
+    };
+    let kept = request.kept();
+    if body_written != expected {
+      self.abort_started();
+    } else if kept {
+      self.next_request();
+    } else {
+      self.state = State::Closing;
+    }
+  }
+
+  /// Starts the reply if not yet started, rendering its head once directly onto the wire (or TLS
+  /// scratch), and returns the reply's framing metadata. Returns `None` outside [`State::Reply`]
+  /// or if rendering/TLS failed.
+  fn begin_reply(&mut self) -> Option<ReplyBegun> {
+    let (request, status, fixed_len, omit_body, need_head) = match &self.state {
+      State::Reply { request, reply } => (
+        *request,
+        reply.status,
+        reply.fixed_len,
+        reply.head_only || !carries_content(reply.status),
+        !reply.started,
+      ),
+      _ => return None,
+    };
+    if need_head {
+      let fields = match &mut self.state {
+        State::Reply { reply, .. } => std::mem::take(&mut reply.fields),
+        _ => return None,
+      };
+      let Ok(framing) = reply_framing(request, status, fixed_len) else {
+        self.fail(Status::INTERNAL_SERVER_ERROR);
+        return None;
+      };
+      if !self.emit_head(status, &fields, framing, !request.kept()) {
+        self.fail(Status::INTERNAL_SERVER_ERROR);
+        return None;
+      }
+      if self.failed() {
+        return None;
+      }
+      if let State::Reply { reply, .. } = &mut self.state {
+        reply.started = true;
+      }
+    }
+    Some(ReplyBegun {
+      request,
+      omit_body,
+      fixed_len,
+    })
   }
 
   /// The service's bytes of its reply while its request's body is still being read: taken only on a route whose head
@@ -1021,23 +1464,46 @@ impl Connection {
     self.send_run(version, data);
   }
 
-  /// The service's next bytes of its reply: the head before the first, each run chunked (HTTP/1.1) or as it is
-  /// (HTTP/1.0); nothing past the head of a `HEAD`'s reply.
+  /// The service's next bytes of its reply: the head before the first, raw bytes when a fixed
+  /// [`Self::reply_length`] was set, or each run chunked (HTTP/1.1) / as-is (HTTP/1.0) otherwise;
+  /// nothing past the head of a `HEAD` or bodyless reply.
   pub fn reply(&mut self, data: &[u8]) {
-    let (request, head_only, head) = match self.begin_reply() {
-      None => return,
-      Some(Ok(begun)) => begun,
-      Some(Err(_)) => {
-        self.fail(Status::INTERNAL_SERVER_ERROR);
-        return;
-      }
+    let Some(begun) = self.begin_reply() else {
+      return;
     };
-    if !head.is_empty() {
-      self.send(&head);
+    if begun.omit_body || data.is_empty() {
+      return;
     }
-    if !head_only {
-      self.send_run(request.version, data);
+    match begun.fixed_len {
+      Some(total) => self.send_fixed_chunk(total, data),
+      None => self.send_run(begun.request.version, data),
     }
+  }
+
+  /// Emits one raw slice of a fixed-length reply (cleartext or TLS), aborting cleanly if the
+  /// service attempts to exceed its announced `Content-Length`.
+  fn send_fixed_chunk(&mut self, total: u64, data: &[u8]) {
+    let Some(add) = u64::try_from(data.len()).ok() else {
+      self.abort_started();
+      return;
+    };
+    let next = match &mut self.state {
+      State::Reply { reply, .. } => {
+        let Some(next) = reply.fixed_sent.checked_add(add) else {
+          self.abort_started();
+          return;
+        };
+        if next > total {
+          self.abort_started();
+          return;
+        }
+        reply.fixed_sent = next;
+        next
+      }
+      _ => return,
+    };
+    let _ = next;
+    self.send(data);
   }
 
   /// Sends one run of the reply's body as `version` frames it, each piece handed on as it is so the run is never
@@ -1058,25 +1524,29 @@ impl Connection {
     }
   }
 
-  /// The service's reply has ended: the head if none of the reply was sent, the last chunk (HTTP/1.1), then the next
+  /// The service's reply has ended: the head if none of the reply was sent, the last chunk (for
+  /// chunked HTTP/1.1 replies alone — never for fixed `Content-Length` replies), then the next
   /// request or the connection's end.
   pub fn reply_end(&mut self) {
-    let (request, head_only, mut bytes) = match self.begin_reply() {
-      None => return,
-      Some(Ok(begun)) => begun,
-      Some(Err(_)) => {
-        self.fail(Status::INTERNAL_SERVER_ERROR);
+    let Some(begun) = self.begin_reply() else {
+      return;
+    };
+    if let Some(total) = begun.fixed_len {
+      let sent = match &self.state {
+        State::Reply { reply, .. } => reply.fixed_sent,
+        _ => 0,
+      };
+      if !begun.omit_body && sent != total {
+        self.abort_started();
         return;
       }
-    };
-    if !head_only && request.version == Version::Http11 {
-      bytes.extend_from_slice(reply::LAST_CHUNK);
+    } else if !begun.omit_body && begun.request.version == Version::Http11 {
+      self.send(reply::LAST_CHUNK);
     }
-    self.send(&bytes);
     if self.failed() {
       return;
     }
-    if request.kept() {
+    if begun.request.kept() {
       self.next_request();
     } else {
       self.notify_close();
@@ -1129,9 +1599,111 @@ impl Connection {
 /// Format: `HEAD`, whose response never carries a body on the wire (RFC 9110 §9.3.2).
 const HEAD_METHOD: &[u8] = b"HEAD";
 
+/// Format: static root path `/` returned by `slates_http::head` for an absolute URI with no path
+/// component (RFC 9110 §4.2.3).
+const ROOT_PATH: &[u8] = b"/";
+
+/// Derived: keep-alive buffer retention ceiling per connection (`slates_http::MAX_LINE`, RFC 9112
+/// §3 single-line bound = 8000 B); keeps active keep-alive connections allocation-free while
+/// releasing oversized spikes immediately.
+const KEEP_ALIVE_BUF_CAP: usize = slates_http::MAX_LINE;
+
+/// Format: HTTP/1.1 status-line version prefix (RFC 9112 §4).
+const STATUS_VERSION: &[u8] = b"HTTP/1.1 ";
+
+/// Format: field name/value separator (RFC 9112 §5).
+const FIELD_SEPARATOR: &[u8] = b": ";
+
+/// Format: `Content-Length` framing field prefix (RFC 9110 §8.6).
+const CONTENT_LENGTH_FIELD: &[u8] = b"Content-Length: ";
+
+/// Format: `Transfer-Encoding: chunked\r\n` framing line (RFC 9112 §7.1).
+const CHUNKED_FIELD_LINE: &[u8] = b"Transfer-Encoding: chunked\r\n";
+
+/// Format: `Connection: close\r\n` field line (RFC 9112 §9.6).
+const CONNECTION_CLOSE_LINE: &[u8] = b"Connection: close\r\n";
+
+/// Format: base-10 radix for status code and `Content-Length` decimal formatting.
+const DECIMAL_RADIX: u64 = 10;
+
+/// Format: maximum ASCII decimal digits in a `u64` (`u64::MAX` = 20 digits).
+const U64_DECIMAL_DIGITS: usize = 20;
+
+/// Format: non-alphanumeric HTTP token bytes (`tchar`, RFC 9110 §5.6.2).
+const TCHAR_MARKS: &[u8] = b"!#$%&'*+-.^_`|~";
+
 /// Format: framing and connection field names owned by the edge across both served and refused
 /// heads (RFC 9112 §6.1, §6.3, §9.6).
 const OWNED_FRAMING_FIELDS: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"connection"];
+
+/// Appends the ASCII base-10 representation of `value` directly to `out` with zero heap allocation.
+fn push_u64_decimal(mut value: u64, out: &mut Vec<u8>) {
+  let mut buf = [0u8; U64_DECIMAL_DIGITS];
+  let mut idx = buf.len();
+  loop {
+    idx = idx.saturating_sub(1);
+    let digit = u8::try_from(value.checked_rem(DECIMAL_RADIX).unwrap_or(0)).unwrap_or(0);
+    if let Some(slot) = buf.get_mut(idx) {
+      *slot = b'0'.saturating_add(digit);
+    }
+    value = value.checked_div(DECIMAL_RADIX).unwrap_or(0);
+    if value == 0 {
+      break;
+    }
+  }
+  if let Some(digits) = buf.get(idx..) {
+    out.extend_from_slice(digits);
+  }
+}
+
+/// Renders an HTTP/1.1 response head directly into `out` with zero heap allocation (byte-identical
+/// to `slates_http::reply::head` without `to_string()` temporary `String` allocations).
+fn write_reply_head(
+  status: Status,
+  fields: &Fields,
+  framing: Body,
+  close: bool,
+  out: &mut Vec<u8>,
+) -> bool {
+  if !valid_fields(fields) {
+    return false;
+  }
+  out.extend_from_slice(STATUS_VERSION);
+  push_u64_decimal(u64::from(status.code), out);
+  out.push(b' ');
+  out.extend_from_slice(status.reason.as_bytes());
+  out.extend_from_slice(slates_http::CRLF);
+  for (name, value) in fields {
+    out.extend_from_slice(name);
+    out.extend_from_slice(FIELD_SEPARATOR);
+    out.extend_from_slice(value);
+    out.extend_from_slice(slates_http::CRLF);
+  }
+  match framing {
+    Body::Length(length) => {
+      out.extend_from_slice(CONTENT_LENGTH_FIELD);
+      push_u64_decimal(length, out);
+      out.extend_from_slice(slates_http::CRLF);
+    }
+    Body::Chunked => out.extend_from_slice(CHUNKED_FIELD_LINE),
+    Body::UntilClose | Body::Empty => {}
+  }
+  if close || framing == Body::UntilClose {
+    out.extend_from_slice(CONNECTION_CLOSE_LINE);
+  }
+  out.extend_from_slice(slates_http::CRLF);
+  true
+}
+
+/// Clears `buf` while retaining small capacity (`<= KEEP_ALIVE_BUF_CAP`) for keep-alive reuse, or
+/// drops oversized backing allocations immediately.
+fn clear_bounded(buf: &mut Vec<u8>) {
+  if buf.capacity() > KEEP_ALIVE_BUF_CAP {
+    *buf = Vec::new();
+  } else {
+    buf.clear();
+  }
+}
 
 /// Whether `fields` carries a framing or connection field that the edge itself emits on a head.
 fn has_owned_framing_field(fields: &Fields) -> bool {
@@ -1140,6 +1712,21 @@ fn has_owned_framing_field(fields: &Fields) -> bool {
       .iter()
       .any(|reserved| name.eq_ignore_ascii_case(reserved))
   })
+}
+
+/// Whether `fields` contains no edge-owned framing/connection headers and every field name is a
+/// valid HTTP token with valid field-value bytes (RFC 9110 §5.5, §5.6.2; zero allocations).
+fn valid_fields(fields: &Fields) -> bool {
+  !has_owned_framing_field(fields)
+    && fields.iter().all(|(name, value)| {
+      !name.is_empty()
+        && name
+          .iter()
+          .all(|byte| byte.is_ascii_alphanumeric() || TCHAR_MARKS.contains(byte))
+        && value
+          .iter()
+          .all(|byte| *byte == b'\t' || !byte.is_ascii_control())
+    })
 }
 
 /// Whether `reason` carries only bytes RFC 9112 §4 allows in a `reason-phrase`
@@ -1155,60 +1742,45 @@ fn refusal_sends_body(status: Status, head_only: bool, body: &[u8]) -> bool {
   !head_only && carries_content(status) && !body.is_empty()
 }
 
+/// Validates `status` and fixed body `length` against RFC 9110 §6.4.1, §8.6, and §15.3.6.
+fn fixed_framing(status: Status, length: u64) -> Option<Body> {
+  if !(Status::OK.code..=LAST_CODE).contains(&status.code) || !valid_reason(status.reason) {
+    return None;
+  }
+  match status.code {
+    NO_CONTENT | NOT_MODIFIED => (length == 0).then_some(Body::Empty),
+    RESET_CONTENT => (length == 0).then_some(Body::Length(0)),
+    _ => Some(Body::Length(length)),
+  }
+}
+
 /// Validates `status` and `body_len` against RFC 9110 §6.4.1, §8.6, and §15.3.6 and the
 /// connection's `room` bound, returning the reply framing or `None` when the refusal must fall back
 /// to `500 Internal Server Error`.
 fn refusal_framing(status: Status, body_len: usize, room: u64) -> Option<Body> {
-  if !(Status::OK.code..=LAST_CODE).contains(&status.code) || !valid_reason(status.reason) {
-    return None;
-  }
   let len = u64::try_from(body_len).ok().filter(|len| *len <= room)?;
-  match status.code {
-    NO_CONTENT | NOT_MODIFIED => (len == 0).then_some(Body::Empty),
-    RESET_CONTENT => (len == 0).then_some(Body::Length(0)),
-    _ => Some(Body::Length(len)),
-  }
+  fixed_framing(status, len)
 }
 
-/// Renders a refusal's head into a buffer; `None` if `status` is outside `200..=599`, its reason
-/// carries a control byte other than HTAB, `body_len` exceeds `room`, a bodyless status
-/// (`204`/`205`/`304`) carries a non-empty body, `fields` names a framing or connection header
-/// owned by the edge, or a field cannot be carried ([`BadField`]).
-fn render_refusal_head(
-  status: Status,
-  fields: &Fields,
-  body_len: usize,
-  room: u64,
-  close: bool,
-) -> Option<Vec<u8>> {
-  if has_owned_framing_field(fields) {
-    return None;
-  }
-  let framing = refusal_framing(status, body_len, room)?;
-  let mut head = Vec::new();
-  reply::head(status, &borrowed(fields), framing, close, &mut head).ok()?;
-  Some(head)
-}
-
-/// Renders a served reply's head for `request` into `out`: `status`, `fields`, chunked to HTTP/1.1
-/// and framed by the close to HTTP/1.0, `Connection: close` when the connection ends after it.
-/// Refused, writing nothing, when `fields` names an edge-owned framing/connection header
-/// (`Content-Length`, `Transfer-Encoding`, `Connection`) or a field cannot be carried.
-fn rendered(
-  request: Request,
-  status: Status,
-  fields: &Fields,
-  out: &mut Vec<u8>,
-) -> Result<(), BadField> {
-  if has_owned_framing_field(fields) {
-    return Err(BadField);
-  }
-  let body = match request.version {
+/// Framing for a streaming (non-fixed-length) reply.
+fn streaming_framing(request: Request, status: Status) -> Body {
+  match request.version {
     _ if status.code == NO_CONTENT => Body::Empty,
     Version::Http11 => Body::Chunked,
     Version::Http10 => Body::UntilClose,
-  };
-  reply::head(status, &borrowed(fields), body, !request.kept(), out)
+  }
+}
+
+/// Framing for a reply with optional fixed length `fixed_len`.
+fn reply_framing(
+  request: Request,
+  status: Status,
+  fixed_len: Option<u64>,
+) -> Result<Body, BadField> {
+  match fixed_len {
+    Some(length) => fixed_framing(status, length).ok_or(BadField),
+    None => Ok(streaming_framing(request, status)),
+  }
 }
 
 /// Format: `204 No Content` (RFC 9110 §15.3.5), a reply without content.
@@ -1229,14 +1801,6 @@ const LAST_CODE: u16 = 599;
 fn carries_content(status: Status) -> bool {
   (Status::OK.code..=LAST_CODE).contains(&status.code)
     && ![NO_CONTENT, RESET_CONTENT, NOT_MODIFIED].contains(&status.code)
-}
-
-/// `fields` as `slates-http`'s reply writer takes them.
-fn borrowed(fields: &Fields) -> Vec<(&[u8], &[u8])> {
-  fields
-    .iter()
-    .map(|(name, value)| (name.as_slice(), value.as_slice()))
-    .collect()
 }
 
 #[cfg(test)]

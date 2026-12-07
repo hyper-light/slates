@@ -1224,3 +1224,270 @@ fn rejected_framing_fields_drop_exchange_immediately_without_calling_reply_or_se
   assert_eq!(FRAMING_REJECT_SENT_CALLS.load(Ordering::SeqCst), 0);
   assert_eq!((seen.counts.refused, seen.serving), (2, 0));
 }
+
+/// Shape: multi-MiB payload (`4 MiB`) larger than loopback socket buffers, testing partial-write
+/// vectored/raw resumption and abrupt client disconnect mid-write.
+const LARGE_FIXED_BYTES: usize = 4 << 20;
+
+/// Shape: per-chunk slice size (`64 KiB`) emitted by [`FixedReplyExchange::Chunked`].
+const LARGE_FIXED_CHUNK: usize = 64 << 10;
+
+/// Fixed-length test exchange exercising both contiguous borrowed slices (`writev`) and
+/// multi-chunk streaming (`[head, chunk_0]` `writev` + raw chunks).
+enum FixedReplyExchange {
+  /// Contiguous slice answered via `fixed_reply_slices()`.
+  Slices { body: Vec<u8>, sent: bool },
+  /// Multi-chunk fixed body (`fixed_reply_slices() == None`, `fixed_reply_len() == Some(total)`).
+  Chunked { total: usize, sent: usize },
+}
+
+impl Exchange for FixedReplyExchange {
+  async fn body(&mut self, _run: &[u8]) -> Result<(), Failed> {
+    Ok(())
+  }
+
+  async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+    Ok(())
+  }
+
+  fn head_fields_complete(&self) -> bool {
+    true
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match self {
+      Self::Slices { body, sent: false } => u64::try_from(body.len()).ok(),
+      Self::Chunked { total, sent: 0 } => u64::try_from(*total).ok(),
+      _ => None,
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match self {
+      Self::Slices { body, sent: false } => Some((body.as_slice(), &[])),
+      _ => None,
+    }
+  }
+
+  async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+    match self {
+      Self::Slices { body, sent } => {
+        if !*sent {
+          out.extend_from_slice(body);
+          *sent = true;
+        }
+        Ok(false)
+      }
+      Self::Chunked { total, sent } => {
+        let left = total.saturating_sub(*sent);
+        let take = left.min(LARGE_FIXED_CHUNK);
+        let fill = u8::try_from((*sent / LARGE_FIXED_CHUNK) % 251).unwrap_or(0);
+        out.resize(out.len().saturating_add(take), fill);
+        *sent = sent.saturating_add(take);
+        Ok(*sent < *total)
+      }
+    }
+  }
+}
+
+/// Site serving `/small` (contiguous fixed slice), `/large` (`4 MiB` multi-chunk fixed), and
+/// `/close` (contiguous fixed slice).
+struct FixedSite;
+
+impl Site for FixedSite {
+  type Exchange = FixedReplyExchange;
+
+  async fn decide(&mut self, head: &Head<'_>, _secure: bool) -> Decided<FixedReplyExchange> {
+    let path = match head.target {
+      Target::Path { path, .. } => path,
+      Target::Asterisk => b"/",
+    };
+    let exchange = match path {
+      b"/large" => FixedReplyExchange::Chunked {
+        total: LARGE_FIXED_BYTES,
+        sent: 0,
+      },
+      b"/close" => FixedReplyExchange::Slices {
+        body: b"closing-now".to_vec(),
+        sent: false,
+      },
+      _ => FixedReplyExchange::Slices {
+        body: b"fixed-writev-ok".to_vec(),
+        sent: false,
+      },
+    };
+    Decided {
+      answer: Answer::Serve {
+        fields: vec![(
+          b"Content-Type".to_vec(),
+          b"application/octet-stream".to_vec(),
+        )],
+        head_only: head.method == super::HEAD,
+        status: StatusMode::Streamed,
+        exchange,
+      },
+      proven: true,
+    }
+  }
+}
+
+/// Reads one HTTP/1.1 `Content-Length` response from `stream` (handling `HEAD` with 0 body bytes).
+fn read_fixed_response(stream: &mut impl Read, is_head: bool) -> (String, Vec<u8>) {
+  let mut head_bytes = Vec::new();
+  let mut byte = [0u8; 1];
+  while !head_bytes.ends_with(b"\r\n\r\n") {
+    let n = stream.read(&mut byte).expect("read head byte");
+    assert!(n > 0, "unexpected EOF while reading response head");
+    head_bytes.push(byte[0]);
+  }
+  let head = String::from_utf8(head_bytes).expect("utf-8 head");
+  assert!(
+    !head.to_ascii_lowercase().contains("transfer-encoding:"),
+    "expected Content-Length framing, got: {head}"
+  );
+  let len: usize = head
+    .lines()
+    .find_map(|line| {
+      let (name, value) = line.split_once(':')?;
+      name
+        .eq_ignore_ascii_case("content-length")
+        .then(|| value.trim().parse().expect("numeric content-length"))
+    })
+    .expect("Content-Length header present");
+  if is_head || len == 0 {
+    return (head, Vec::new());
+  }
+  let mut body = vec![0u8; len];
+  stream.read_exact(&mut body).expect("read exact fixed body");
+  (head, body)
+}
+
+/// Checks that `body` matches the `4 MiB` pattern emitted by [`FixedReplyExchange::Chunked`].
+fn matches_large_fixed_pattern(body: &[u8]) -> bool {
+  body.len() == LARGE_FIXED_BYTES
+    && body
+      .chunks(LARGE_FIXED_CHUNK)
+      .enumerate()
+      .all(|(idx, chunk)| {
+        let expected = u8::try_from(idx % 251).unwrap_or(0);
+        chunk.iter().all(|b| *b == expected)
+      })
+}
+
+/// Runs the cleartext keep-alive + 4 MiB + abrupt mid-write disconnect scenario against `FixedSite`.
+fn drive_cleartext_fixed_client(address: SocketAddrV4) -> (Vec<u8>, String, bool, Vec<u8>, bool) {
+  let mut stream = connect(address);
+  stream
+    .write_all(b"GET /small HTTP/1.1\r\nHost: edge\r\n\r\n")
+    .expect("send small");
+  let (_, small) = read_fixed_response(&mut stream, false);
+
+  stream
+    .write_all(b"HEAD /small HTTP/1.1\r\nHost: edge\r\n\r\n")
+    .expect("send head");
+  let (head_wire, head_body) = read_fixed_response(&mut stream, true);
+  assert!(head_wire.contains("Content-Length: 15\r\n"), "{head_wire}");
+  assert!(head_body.is_empty());
+
+  stream
+    .write_all(b"GET /large HTTP/1.1\r\nHost: edge\r\n\r\n")
+    .expect("send large");
+  let (large_head, large_body) = read_fixed_response(&mut stream, false);
+  assert!(
+    large_head.contains(&format!("Content-Length: {LARGE_FIXED_BYTES}\r\n")),
+    "{large_head}"
+  );
+  let large_ok = matches_large_fixed_pattern(&large_body);
+
+  stream
+    .write_all(b"GET /close HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+    .expect("send close");
+  let (close_head, closed_body) = read_fixed_response(&mut stream, false);
+  assert!(close_head.contains("Connection: close\r\n"), "{close_head}");
+  let mut tail = Vec::new();
+  let closed_eof = stream.read_to_end(&mut tail).is_ok() && tail.is_empty();
+
+  let mut cut = connect(address);
+  cut
+    .write_all(b"GET /large HTTP/1.1\r\nHost: edge\r\n\r\n")
+    .expect("send cut large");
+  let mut partial = vec![0u8; LARGE_FIXED_CHUNK];
+  cut.read_exact(&mut partial).expect("read partial prefix");
+  drop(cut);
+
+  let mut probe = connect(address);
+  probe
+    .write_all(b"GET /small HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+    .expect("send probe");
+  let (_, probe_body) = read_fixed_response(&mut probe, false);
+  assert_eq!(probe_body, b"fixed-writev-ok");
+
+  (small, head_wire, large_ok, closed_body, closed_eof)
+}
+
+/// Runs the TLS keep-alive fixed `Content-Length` scenario against `FixedSite`.
+fn drive_tls_fixed_client(address: SocketAddrV4, cert: &CertificateDer<'static>) -> bool {
+  let mut tls = tls_client(address, cert);
+  tls
+    .write_all(b"HEAD /small HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    .expect("tls head");
+  let (h_wire, h_body) = read_fixed_response(&mut tls, true);
+  assert!(h_wire.contains("Content-Length: 15\r\n"));
+  assert!(h_body.is_empty());
+
+  tls
+    .write_all(b"GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    .expect("tls get");
+  let (_, g_body) = read_fixed_response(&mut tls, false);
+  assert_eq!(g_body, b"fixed-writev-ok");
+
+  tls
+    .write_all(b"GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    .expect("tls large");
+  let (_, l_body) = read_fixed_response(&mut tls, false);
+  matches_large_fixed_pattern(&l_body)
+}
+
+/// Wall 1 & Wall 4: Do: over loopback TCP (cleartext and TLS), drive `FixedSite` with:
+/// (1) cleartext keep-alive `GET /small` + `HEAD /small` + `GET /large` (`4 MiB`) +
+///     `GET /close` (`Connection: close`),
+/// (2) abrupt client disconnect mid-write after reading only `64 KiB` of `GET /large`,
+/// (3) TLS keep-alive `HEAD /small` + `GET /small` + `GET /large` (`4 MiB`).
+/// Expect: exact `Content-Length` framing with zero chunked headers, bit-exact `4 MiB` payloads,
+/// non-vacuous `fixed_writev_replies` counter movement, clean `Connection: close` EOF, and zero
+/// leaked seats (`serving == 0`) even after abrupt mid-write disconnect.
+#[test]
+fn fixed_writev_keepalive_head_close_large_partial_and_disconnect_mid_write() {
+  let global_before = super::fixed_writev_replies();
+  let ((small, head_only, large_ok, closed_body, closed_eof), seen) =
+    served_with(TWO_SEATS, None, || FixedSite, drive_cleartext_fixed_client);
+  assert_eq!(
+    (
+      small.as_slice(),
+      head_only.starts_with("HTTP/1.1 200 OK\r\n"),
+      large_ok,
+      closed_body.as_slice(),
+      closed_eof,
+      seen.serving,
+    ),
+    (
+      b"fixed-writev-ok".as_slice(),
+      true,
+      true,
+      b"closing-now".as_slice(),
+      true,
+      0,
+    )
+  );
+  assert!(seen.counts.fixed_writev_replies >= 5);
+  assert!(super::fixed_writev_replies() >= global_before.saturating_add(5));
+
+  let (id, cert) = identity();
+  let (tls_ok, tls_seen) = served_with(
+    TWO_SEATS,
+    Some(id),
+    || FixedSite,
+    move |address| drive_tls_fixed_client(address, &cert),
+  );
+  assert_eq!((tls_ok, tls_seen.serving), (true, 0));
+}

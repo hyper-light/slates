@@ -2303,3 +2303,275 @@ fn a948_connection_gunzip_exact_fit_multi_member_plus_one_and_eof_corruption() {
     );
   }
 }
+
+/// Drives one cleartext keep-alive request through `Decision::ServeFixed` + `begin_fixed_head` +
+/// `finish_fixed_write`, returning `(head_wire, send_body)`.
+fn serve_fixed_clear_once(
+  connection: &mut Connection,
+  request: &[u8],
+  status: Status,
+  fields: Fields,
+  body: &[u8],
+) -> (String, bool) {
+  connection.receive(request);
+  assert_eq!(connection.next_step(), Next::Decide);
+  let head_only = connection.head().expect("parsed head").method == b"HEAD";
+  let length = u64::try_from(body.len()).unwrap();
+  connection.decide(Decision::ServeFixed {
+    status,
+    fields,
+    head_only,
+    length,
+  });
+  assert_eq!(connection.next_step(), Next::Reply);
+  let fixed = connection.begin_fixed_head().expect("fixed head");
+  let wire = String::from_utf8(fixed.head.to_vec()).unwrap();
+  let send_body = fixed.send_body;
+  let body_written = if send_body { length } else { 0 };
+  connection.finish_fixed_write(body_written);
+  (wire, send_body)
+}
+
+/// Pumps decrypted TLS plaintext from `server` into `client` and appends to `plaintext`.
+fn pump_tls_output(
+  server: &mut Connection,
+  client: &mut ClientConnection,
+  plaintext: &mut Vec<u8>,
+) {
+  let mut bytes = server.output();
+  while !bytes.is_empty() {
+    let read = client.read_tls(&mut bytes).unwrap();
+    if read == 0 {
+      break;
+    }
+    let _ = client.process_new_packets().unwrap();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = client.reader().read(&mut buf) {
+      if n == 0 {
+        break;
+      }
+      plaintext.extend_from_slice(&buf[..n]);
+    }
+  }
+  server.written();
+}
+
+/// Flushes pending client TLS records into `server`.
+fn flush_tls_client(client: &mut ClientConnection, server: &mut Connection) {
+  let mut buf = Vec::new();
+  while client.wants_write() {
+    client.write_tls(&mut buf).unwrap();
+  }
+  if !buf.is_empty() {
+    server.receive(&buf);
+  }
+}
+
+/// Decides one TLS fixed-length request on `server`.
+fn decide_tls_fixed(server: &mut Connection, body_len: usize) {
+  let head_only = server.head().expect("tls head").method == b"HEAD";
+  let fields = vec![(b"Content-Type".to_vec(), b"text/plain".to_vec())];
+  let decision = if !server.has_request_body() {
+    Decision::ServeFixed {
+      status: Status::OK,
+      fields,
+      head_only,
+      length: u64::try_from(body_len).unwrap(),
+    }
+  } else {
+    Decision::Serve {
+      fields,
+      head_only: false,
+      status: StatusMode::Streamed,
+      body_room: None,
+    }
+  };
+  server.decide(decision);
+}
+
+/// Drives a sequence of TLS requests through `Decision::ServeFixed` or `reply_length`, returning
+/// decrypted plaintext received by the client.
+fn drive_tls_fixed(requests: &[&[u8]], bodies: &[&[u8]]) -> String {
+  let (server_id, mut client) = tls_pair();
+  let mut server = Connection::tls(HttpsSession::new(server_id.connection().unwrap()), ROOM);
+  let mut plaintext = Vec::new();
+  let mut idx = 0usize;
+  let mut sent_req = false;
+  loop {
+    flush_tls_client(&mut client, &mut server);
+    match server.next_step() {
+      Next::Write => pump_tls_output(&mut server, &mut client, &mut plaintext),
+      Next::Read if !client.is_handshaking() && !sent_req => {
+        if let Some(req) = requests.get(idx) {
+          client.writer().write_all(req).unwrap();
+          sent_req = true;
+        } else {
+          client.send_close_notify();
+          flush_tls_client(&mut client, &mut server);
+          server.peer_closed();
+        }
+      }
+      Next::Read | Next::BodyEnd => {}
+      Next::Decide => decide_tls_fixed(&mut server, bodies[idx].len()),
+      Next::Body(_) => server.body_taken(),
+      Next::Reply => {
+        let body = bodies[idx];
+        server.reply_length(u64::try_from(body.len()).unwrap());
+        server.reply(body);
+        server.reply_end();
+        idx += 1;
+        sent_req = false;
+      }
+      Next::Close => break,
+      other => panic!("unexpected tls step: {other:?}"),
+    }
+  }
+  String::from_utf8(plaintext).unwrap()
+}
+
+/// Verifies invalid `Decision::ServeFixed` calls fall back cleanly to staged `500`.
+fn assert_invalid_serve_fixed_refused() {
+  for (req, status, fields, len) in [
+    (
+      b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 1\r\n\r\nx".as_slice(),
+      Status::OK,
+      Fields::new(),
+      1u64,
+    ),
+    (
+      b"GET /n HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
+      Status::NO_CONTENT,
+      Fields::new(),
+      1u64,
+    ),
+    (
+      b"GET /f HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
+      Status::OK,
+      vec![(b"Content-Length".to_vec(), b"1".to_vec())],
+      1u64,
+    ),
+  ] {
+    let mut bad = Connection::clear(ROOM);
+    bad.receive(req);
+    assert_eq!(bad.next_step(), Next::Decide);
+    bad.decide(Decision::ServeFixed {
+      status,
+      fields,
+      head_only: false,
+      length: len,
+    });
+    assert_eq!(bad.next_step(), Next::Write);
+    assert_eq!(
+      String::from_utf8(bad.output().to_vec()).unwrap(),
+      STAGED_500
+    );
+    assert_eq!(
+      bad.ended(),
+      Some(Ended::Refused(Status::INTERNAL_SERVER_ERROR))
+    );
+  }
+}
+
+/// Verifies cleartext `finish_fixed_write` aborts on short writes without emitting a second head.
+fn assert_fixed_short_write_aborts() {
+  let mut short = Connection::clear(ROOM);
+  short.receive(b"GET /s HTTP/1.1\r\nHost: h\r\n\r\n");
+  assert_eq!(short.next_step(), Next::Decide);
+  short.decide(Decision::ServeFixed {
+    status: Status::OK,
+    fields: Fields::new(),
+    head_only: false,
+    length: 5,
+  });
+  assert_eq!(short.next_step(), Next::Reply);
+  assert!(short.begin_fixed_head().is_some());
+  short.finish_fixed_write(3);
+  assert_eq!(short.next_step(), Next::Close);
+  assert_eq!(short.ended(), Some(Ended::Aborted));
+}
+
+/// Wall 1 & Wall 2 (RFC 9110 §8.6, §9.3.2; RFC 9112 §6.3): Do: drive `Decision::ServeFixed`,
+/// `begin_fixed_head`, `finish_fixed_write`, `reply_length`, and `release_idle_buffers` across
+/// cleartext keep-alive (`GET` + `HEAD` + `204` + `Connection: close`), TLS keep-alive (`HEAD` +
+/// `GET` + `POST`), invalid-input guards, and short/over-write abort checks.
+/// Expect: exact `Content-Length` framing (no chunked encoding), `HEAD` omits wire body, `204`
+/// omits `Content-Length`, `Connection: close` ends cleanly, TLS frames fixed bodies cleanly,
+/// invalid decisions fall back to `500`, and length mismatches abort with `Ended::Aborted`.
+#[test]
+fn fixed_body_cleartext_and_tls_framing_honors_keepalive_head_close_and_aborts() {
+  let mut conn = Connection::clear(ROOM);
+  let (h1, send1) = serve_fixed_clear_once(
+    &mut conn,
+    b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n",
+    Status::OK,
+    vec![(b"Content-Type".to_vec(), b"text/plain".to_vec())],
+    b"hello",
+  );
+  assert_eq!(
+    (h1.as_str(), send1),
+    (
+      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n",
+      true
+    )
+  );
+  conn.release_idle_buffers();
+  let (h2, send2) = serve_fixed_clear_once(
+    &mut conn,
+    b"HEAD /b HTTP/1.1\r\nHost: h\r\n\r\n",
+    Status::OK,
+    vec![(b"Content-Type".to_vec(), b"text/plain".to_vec())],
+    b"ninebytes",
+  );
+  assert_eq!(
+    (h2.as_str(), send2),
+    (
+      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\n",
+      false
+    )
+  );
+  let (h3, send3) = serve_fixed_clear_once(
+    &mut conn,
+    b"GET /empty HTTP/1.1\r\nHost: h\r\n\r\n",
+    Status::NO_CONTENT,
+    Fields::new(),
+    b"",
+  );
+  assert_eq!(
+    (h3.as_str(), send3),
+    ("HTTP/1.1 204 No Content\r\n\r\n", false)
+  );
+  let (h4, send4) = serve_fixed_clear_once(
+    &mut conn,
+    b"GET /c HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    Status::OK,
+    Fields::new(),
+    b"bye",
+  );
+  assert_eq!(
+    (h4.as_str(), send4),
+    (
+      "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n",
+      true
+    )
+  );
+  assert_eq!(conn.next_step(), Next::Close);
+  assert_eq!(conn.ended(), Some(Ended::Completed));
+
+  assert_fixed_short_write_aborts();
+  assert_invalid_serve_fixed_refused();
+
+  let tls_wire = drive_tls_fixed(
+    &[
+      b"HEAD /a HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      b"GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+      b"POST /c HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok",
+    ],
+    &[b"hidden", b"alpha", b"omega!"],
+  );
+  let expected_tls = concat!(
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nalpha",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nomega!",
+  );
+  assert_eq!(tls_wire, expected_tls);
+}

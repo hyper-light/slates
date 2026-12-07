@@ -634,7 +634,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
     } else {
       shard
     };
-    Upload {
+    let mut upload = Upload {
       lender: self.lender.clone(),
       repository: start.repository.id,
       repo_name: start.repository.name.clone(),
@@ -661,7 +661,11 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       reading: crate::vcs_store::read_through::Reading::default(),
       last_away: None,
       fetch_turn: None,
+    };
+    if start.advertise {
+      let _ = upload.try_cached_advertise();
     }
+    upload
   }
 }
 
@@ -809,6 +813,27 @@ impl<L: StoreLender> Exchange for Upload<L> {
     Ok(())
   }
 
+  fn head_fields_complete(&self) -> bool {
+    true
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match &self.cached {
+      CachedReply::Bytes { data, sent: 0 } => u64::try_from(data.len()).ok(),
+      CachedReply::Pack {
+        guard, cursor: 0, ..
+      } => u64::try_from(guard.len()).ok(),
+      _ => None,
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match &self.cached {
+      CachedReply::Bytes { data, sent: 0 } => Some((data.as_slice(), &[])),
+      _ => None,
+    }
+  }
+
   async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
     if self.advertise {
       return self.finish_advertise_body().await;
@@ -914,7 +939,7 @@ impl<L: StoreLender> Upload<L> {
 
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
   async fn finish_advertise_body(&mut self) -> Result<(), Failed> {
-    if self.try_cached_advertise() {
+    if !matches!(self.cached, CachedReply::None) || self.try_cached_advertise() {
       return Ok(());
     }
     if let Some(owner) = self.remote_owner {
@@ -1069,9 +1094,9 @@ impl<L: StoreLender> Upload<L> {
 
   /// Streams one reply turn from a cached byte slice, pinned pack slot, or owner-shard channel.
   async fn reply_cached(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
-    let chunk_limit = self.cached_chunk_bytes();
-    match &mut self.cached {
-      CachedReply::Bytes { data, sent } => {
+    if matches!(self.cached, CachedReply::Bytes { .. }) {
+      let chunk_limit = self.cached_chunk_bytes();
+      if let CachedReply::Bytes { data, sent } = &mut self.cached {
         if *sent == 0 && data.len() <= chunk_limit {
           out.append(data);
           *sent = out.len();
@@ -1081,8 +1106,10 @@ impl<L: StoreLender> Upload<L> {
         let take = rest.len().min(chunk_limit);
         out.extend_from_slice(rest.get(..take).unwrap_or_default());
         *sent = sent.saturating_add(take);
-        Ok(*sent < data.len())
+        return Ok(*sent < data.len());
       }
+    }
+    match &mut self.cached {
       CachedReply::Pack {
         guard,
         cursor,
@@ -1106,16 +1133,16 @@ impl<L: StoreLender> Upload<L> {
         Ok(RemoteReply::Failed(failed)) => Err(failed),
         Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
       },
-      CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      CachedReply::Bytes { .. } | CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
 
   /// Streams one cached or owner-forwarded reply turn directly to `emit` without copying through
   /// an intermediate connection `Vec<u8>` or zero-filling scratch storage.
   async fn reply_cached_into(&mut self, emit: impl FnOnce(&[u8])) -> Result<bool, Failed> {
-    let chunk_limit = self.cached_chunk_bytes();
-    match &mut self.cached {
-      CachedReply::Bytes { data, sent } => {
+    if matches!(self.cached, CachedReply::Bytes { .. }) {
+      let chunk_limit = self.cached_chunk_bytes();
+      if let CachedReply::Bytes { data, sent } = &mut self.cached {
         let rest = data.get(*sent..).unwrap_or_default();
         let take = rest.len().min(chunk_limit);
         if let Some(slice) = rest.get(..take)
@@ -1124,8 +1151,10 @@ impl<L: StoreLender> Upload<L> {
           emit(slice);
         }
         *sent = sent.saturating_add(take);
-        Ok(*sent < data.len())
+        return Ok(*sent < data.len());
       }
+    }
+    match &mut self.cached {
       CachedReply::Pack {
         guard,
         cursor,
@@ -1147,7 +1176,7 @@ impl<L: StoreLender> Upload<L> {
         Ok(RemoteReply::Failed(failed)) => Err(failed),
         Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
       },
-      CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      CachedReply::Bytes { .. } | CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
 

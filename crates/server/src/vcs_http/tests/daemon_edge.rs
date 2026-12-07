@@ -8359,3 +8359,528 @@ fn a_fetchs_read_cache_keeps_every_interleaved_chain_whole() {
     "each chain built once: {deltas} deltas against {chains} chains {SPREAD_DEPTH} deep"
   );
 }
+
+/// Parses the HTTP status code and checks whether `Content-Length` framing (not chunked) was used.
+fn head_status_and_fixed(head: &str) -> (u16, bool) {
+  let code = head
+    .lines()
+    .next()
+    .and_then(|line| line.split_whitespace().nth(1))
+    .and_then(|digits| digits.parse::<u16>().ok())
+    .expect("HTTP status code");
+  let lower = head.to_ascii_lowercase();
+  let fixed = lower.contains("content-length:") && !lower.contains("transfer-encoding:");
+  (code, fixed)
+}
+
+/// Sends a `HEAD` request on `stream` and reads only the response headers (verifying 0 wire body).
+fn head_only_request(stream: &mut (impl Read + Write), request: &[u8]) -> String {
+  stream.write_all(request).expect("HEAD sent");
+  let mut head = Vec::new();
+  while !head.ends_with(b"\r\n\r\n") {
+    head.extend(line_of(stream));
+  }
+  String::from_utf8_lossy(&head).into_owned()
+}
+
+/// Revokes `token`'s credential record synchronously on its owning partition.
+fn revoke_token(daemon: &Daemon, token: &str) {
+  let id = crate::credentials::token_id(token.as_bytes());
+  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let proof = crate::credentials::revoke_proof(&state.issuer_secret, &id);
+    crate::verbs::dispatch(
+      state,
+      2,
+      &owner(),
+      RequestBody::RevokeCredential { id, proof },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialRevoked);
+}
+
+/// Sets repository `name`'s policy to allow anyone to read (`allow == true`) or owner-only.
+fn set_read_policy(daemon: &Daemon, name: &str, read_version: u64, allow_read: bool) {
+  let name = name.to_owned();
+  let rules = if allow_read {
+    vec![PolicyRule {
+      names: PolicyNames::Branches,
+      pattern: "*".to_owned(),
+      right: PolicyRight::Read,
+      effect: PolicyEffect::Allow,
+      who: PolicyWho::Anyone,
+    }]
+  } else {
+    Vec::new()
+  };
+  let seq = u32::try_from(read_version.saturating_add(1)).unwrap_or(1);
+  let reply = crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::verbs::dispatch(
+      state,
+      seq,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: name.clone(),
+        read: read_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// Reads the daemon's current wall clock in nanoseconds.
+fn daemon_wall_ns(daemon: &Daemon) -> u64 {
+  use slates_vfs::clock::Clock;
+  crate::daemon::observe_at(daemon, 0, |state| {
+    u64::try_from(state.clock.wall_ns()).unwrap_or(0)
+  })
+}
+
+/// Pre-built Git and Mercurial HTTP/1.1 request fixtures for keep-alive roofline tests.
+struct KeepAliveFixtures {
+  info_refs: Vec<u8>,
+  head_info_refs: Vec<u8>,
+  ls_refs: Vec<u8>,
+  fetch: Vec<u8>,
+  hg_caps: Vec<u8>,
+  hg_heads: Vec<u8>,
+  hg_batch: Vec<u8>,
+  hg_bundle: Vec<u8>,
+  hg_close: Vec<u8>,
+}
+
+/// Seeds one Git commit and one Mercurial history bundle, warms caches, and builds fixtures.
+fn seed_and_warm_keepalive_fixtures(port: u16, git_name: &str, hg_name: &str) -> KeepAliveFixtures {
+  let (push_req, tip, _) = spread_create(1, 1, Deltas::Star);
+  let mut seed = cleartext_client(port);
+  let mut git_push_wire = format!(
+    "POST /{git_name}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\r\n",
+    owner_bearer(),
+    push_req.len()
+  )
+  .into_bytes();
+  git_push_wire.extend_from_slice(&push_req);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &git_push_wire).0).0,
+    200
+  );
+  let hg_push = unbundle_request(hg_name, &wire_history_bundle());
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &hg_push).0).0,
+    200
+  );
+
+  let info_refs = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let head_info_refs = format!(
+    "HEAD /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let ls_body = ls_refs_all();
+  let mut ls_refs = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n{}\r\n\r\n",
+    ls_body.len(),
+    owner_bearer()
+  )
+  .into_bytes();
+  ls_refs.extend_from_slice(&ls_body);
+  let fetch_body = fetch_of(tip);
+  let mut fetch = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n{}\r\n\r\n",
+    fetch_body.len(),
+    owner_bearer()
+  )
+  .into_bytes();
+  fetch.extend_from_slice(&fetch_body);
+
+  let _ = head_and_body(&mut seed, &info_refs);
+  let _ = head_and_body(&mut seed, &ls_refs);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &fetch).0).0,
+    200
+  );
+
+  let hg_caps = format!(
+    "GET /{hg_name}?cmd=capabilities HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let hg_heads = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let hg_batch = format!(
+    "GET /{hg_name}?cmd=batch HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     X-HgArg-1: cmds=heads+%3Bcapabilities+\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let hg_close = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\nConnection: close\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let _ = head_and_body(&mut seed, &hg_caps);
+  let (_, heads_body) = head_and_body(&mut seed, &hg_heads);
+  let head_hex = String::from_utf8(heads_body)
+    .expect("utf8 head")
+    .trim()
+    .to_owned();
+  let _ = head_and_body(&mut seed, &hg_batch);
+  let hg_bundle = format!(
+    "GET /{hg_name}?cmd=getbundle HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Accept: application/mercurial-0.1\r\n\
+     X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%252C03&cg=1&common={}&heads={head_hex}\r\n\
+     X-HgProto-1: 0.1 0.2 comp=none\r\n\r\n",
+    owner_bearer(),
+    "0".repeat(40)
+  )
+  .into_bytes();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &hg_bundle).0).0,
+    200
+  );
+  KeepAliveFixtures {
+    info_refs,
+    head_info_refs,
+    ls_refs,
+    fetch,
+    hg_caps,
+    hg_heads,
+    hg_batch,
+    hg_bundle,
+    hg_close,
+  }
+}
+
+/// Runs Git + Hg + mixed `404`/`403`/`401`/`200` + `Connection: close` on one keep-alive TCP socket.
+fn assert_keepalive_sequence(port: u16, hg_name: &str, fx: &KeepAliveFixtures) {
+  let mut conn = cleartext_client(port);
+  let (h_info, b_info) = head_and_body(&mut conn, &fx.info_refs);
+  let h_head = head_only_request(&mut conn, &fx.head_info_refs);
+  assert_eq!(
+    (
+      head_status_and_fixed(&h_info),
+      !b_info.is_empty(),
+      head_status_and_fixed(&h_head),
+      h_head.contains(&format!("Content-Length: {}\r\n", b_info.len())),
+    ),
+    ((200, true), true, (200, true), true)
+  );
+  for req in [
+    &fx.ls_refs,
+    &fx.fetch,
+    &fx.hg_caps,
+    &fx.hg_heads,
+    &fx.hg_batch,
+    &fx.hg_bundle,
+  ] {
+    let (h, b) = head_and_body(&mut conn, req);
+    assert_eq!(
+      (head_status_and_fixed(&h), !b.is_empty()),
+      ((200, true), true),
+      "{h}"
+    );
+  }
+  assert_keepalive_mixed_refusals_and_close(&mut conn, hg_name, &fx.hg_close);
+}
+
+/// Runs mixed `404`/`403`/`401` refusals followed by a `200 Connection: close` on `conn`.
+fn assert_keepalive_mixed_refusals_and_close(
+  conn: &mut EdgeSocket,
+  hg_name: &str,
+  hg_close: &[u8],
+) {
+  let req_404 = format!(
+    "GET /does-not-exist?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  let req_403 = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {STRANGER_TOKEN}\r\n\r\n"
+  );
+  let req_401 = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer invalid_token\r\n\r\n"
+  );
+  for (req, expected) in [(&req_404, 404u16), (&req_403, 403), (&req_401, 401)] {
+    assert_eq!(
+      head_status_and_fixed(&head_and_body(conn, req.as_bytes()).0).0,
+      expected
+    );
+  }
+  let (h_close, b_close) = head_and_body(conn, hg_close);
+  let mut tail = Vec::new();
+  let clean_eof = conn.read_to_end(&mut tail).is_ok() && tail.is_empty();
+  assert_eq!(
+    (
+      head_status_and_fixed(&h_close),
+      !b_close.is_empty(),
+      clean_eof
+    ),
+    ((200, true), true, true),
+    "{h_close}"
+  );
+}
+
+/// Wall 1, Wall 3 & Wall 4: Do: on a live two-shard cleartext daemon hosting both a Git repository
+/// and a Mercurial repository, warm caches then drive a single HTTP/1.1 keep-alive TCP connection
+/// across Git (`info/refs`, `HEAD info/refs`, `ls-refs`, warm `fetch`), Mercurial (`capabilities`,
+/// `heads`, `batch`, warm `getbundle`), mixed `404`/`403`/`401`/`200` status codes, and a final
+/// `Connection: close`, plus fresh connections hitting L1 credential cache for Mercurial.
+/// Expect: every cached Git and Hg reply frames with exact `Content-Length` (zero chunked framing),
+/// `HEAD` sends headers without body bytes, mixed refusals keep the connection clean, and all four
+/// roofline non-vacuity counters (`fixed_writev_replies`, `cred_l1_hits`, `keepalive_auth_hits`,
+/// `hg_l1_auth_hits`) advance.
+#[test]
+fn keepalive_git_and_hg_sequences_use_fixed_writev_l1_cred_and_last_proven() {
+  let (daemon, _) = daemon_named(None);
+  let port = daemon.vcs_http_port().expect("cleartext edge started");
+  let git_name = name_on_the_repositorys_partition();
+  let hg_name = hg_name_on_the_repositorys_partition();
+  create(&daemon, &git_name);
+  create_empty_hg(&daemon, &hg_name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  enroll(&daemon, STRANGER_TOKEN, STRANGER, None);
+
+  let fx = seed_and_warm_keepalive_fixtures(port, &git_name, &hg_name);
+  let before = (
+    crate::vcs_http::fixed_writev_replies(),
+    crate::vcs_http::cred_l1_hits(),
+    crate::vcs_http::keepalive_auth_hits(),
+    crate::vcs_http::hg_l1_auth_hits(),
+  );
+
+  assert_keepalive_sequence(port, &hg_name, &fx);
+  for _ in 0..4 {
+    let mut second = cleartext_client(port);
+    let (h, _) = head_and_body(&mut second, &fx.hg_close);
+    assert_eq!(head_status_and_fixed(&h), (200, true));
+  }
+
+  let after = (
+    crate::vcs_http::fixed_writev_replies(),
+    crate::vcs_http::cred_l1_hits(),
+    crate::vcs_http::keepalive_auth_hits(),
+    crate::vcs_http::hg_l1_auth_hits(),
+  );
+  daemon.stop();
+  assert!(
+    after.0 > before.0 && after.1 > before.1 && after.2 > before.2 && after.3 > before.3,
+    "all 4 roofline counters must advance: {before:?} -> {after:?}"
+  );
+}
+
+/// Verifies immediate `401` on credential revocation and `403` on policy flip over live
+/// keep-alive sockets where `LastProven` was non-vacuously active.
+fn assert_keepalive_revoke_and_policy_flip(
+  daemon: &Daemon,
+  port: u16,
+  hg_name: &str,
+  reader_token: &str,
+  policy_token: &str,
+) {
+  let reader_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {reader_token}\r\n\r\n"
+  );
+  let mut revoke_conn = cleartext_client(port);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut revoke_conn, reader_req.as_bytes()).0).0,
+    200
+  );
+  let ka_before = crate::vcs_http::keepalive_auth_hits();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut revoke_conn, reader_req.as_bytes()).0).0,
+    200
+  );
+  assert!(crate::vcs_http::keepalive_auth_hits() > ka_before);
+  revoke_token(daemon, reader_token);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut revoke_conn, reader_req.as_bytes()).0).0,
+    401
+  );
+
+  let policy_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {policy_token}\r\n\r\n"
+  );
+  let mut policy_conn = cleartext_client(port);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut policy_conn, policy_req.as_bytes()).0).0,
+    200
+  );
+  let ka_pol = crate::vcs_http::keepalive_auth_hits();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut policy_conn, policy_req.as_bytes()).0).0,
+    200
+  );
+  assert!(crate::vcs_http::keepalive_auth_hits() > ka_pol);
+  set_read_policy(daemon, hg_name, 1, false);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut policy_conn, policy_req.as_bytes()).0).0,
+    403
+  );
+}
+
+/// Verifies mid-connection `Authorization` switches, missing header, and repeated header.
+fn assert_keepalive_auth_switch(port: u16, hg_name: &str) {
+  let owner_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  let stranger_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {STRANGER_TOKEN}\r\n\r\n"
+  );
+  let missing_req = format!("GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n\r\n");
+  let repeated_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\nAuthorization: Bearer extra\r\n\r\n",
+    owner_bearer()
+  );
+  let mut conn = cleartext_client(port);
+  for (req, expected) in [
+    (&owner_req, 200u16),
+    (&owner_req, 200),
+    (&stranger_req, 403),
+    (&missing_req, 401),
+    (&owner_req, 200),
+    (&repeated_req, 400),
+  ] {
+    assert_eq!(
+      head_status_and_fixed(&head_and_body(&mut conn, req.as_bytes()).0).0,
+      expected
+    );
+  }
+}
+
+/// Verifies immediate `401` on wall-clock token expiry for both Bearer and Basic keep-alive sockets.
+fn assert_keepalive_token_expiry(daemon: &Daemon, port: u16, hg_name: &str) {
+  let short_bearer = "slates_ka_short_bearer_tok";
+  // Basic base64("u:slates_ka_short_basic_tok") = "dTpzbGF0ZXNfa2Ffc2hvcnRfYmFzaWNfdG9r".
+  let short_basic_pw = "slates_ka_short_basic_tok";
+  let short_basic_hdr = "Authorization: Basic dTpzbGF0ZXNfa2Ffc2hvcnRfYmFzaWNfdG9r";
+  let expires_ns = daemon_wall_ns(daemon).saturating_add(250_000_000);
+  enroll(daemon, short_bearer, OWNER, Some(expires_ns));
+  enroll(daemon, short_basic_pw, OWNER, Some(expires_ns));
+  let bearer_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {short_bearer}\r\n\r\n"
+  );
+  let basic_req =
+    format!("GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{short_basic_hdr}\r\n\r\n");
+  let mut bearer_conn = cleartext_client(port);
+  let mut basic_conn = cleartext_client(port);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut bearer_conn, bearer_req.as_bytes()).0).0,
+    200
+  );
+  let ka_exp = crate::vcs_http::keepalive_auth_hits();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut bearer_conn, bearer_req.as_bytes()).0).0,
+    200
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut basic_conn, basic_req.as_bytes()).0).0,
+    200
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut basic_conn, basic_req.as_bytes()).0).0,
+    200
+  );
+  assert!(crate::vcs_http::keepalive_auth_hits() >= ka_exp.saturating_add(2));
+  #[allow(clippy::disallowed_methods)]
+  std::thread::sleep(Duration::from_millis(320));
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut bearer_conn, bearer_req.as_bytes()).0).0,
+    401
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut basic_conn, basic_req.as_bytes()).0).0,
+    401
+  );
+}
+
+/// Verifies TLS keep-alive fixed `Content-Length` framing on Git and Mercurial.
+fn assert_tls_keepalive_fixed_parity() {
+  let (id, cert) = identity();
+  let (tls_daemon, _) = daemon_named(Some(id));
+  let tls_port = tls_daemon.vcs_http_port().expect("tls edge started");
+  let tls_git = name_on_the_repositorys_partition();
+  let tls_hg = hg_name_on_the_repositorys_partition();
+  create(&tls_daemon, &tls_git);
+  create_empty_hg(&tls_daemon, &tls_hg);
+  enroll(&tls_daemon, OWNER_TOKEN, OWNER, None);
+  let mut tls = tls_client(tls_port, &cert);
+  let git_get = format!(
+    "GET /{tls_git}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  let hg_get = format!(
+    "GET /{tls_hg}?cmd=capabilities HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut tls, git_get.as_bytes()).0).0,
+    200
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut tls, hg_get.as_bytes()).0).0,
+    200
+  );
+  let (git_h, git_b) = head_and_body(&mut tls, git_get.as_bytes());
+  let (hg_h, hg_b) = head_and_body(&mut tls, hg_get.as_bytes());
+  tls_daemon.stop();
+  assert_eq!(head_status_and_fixed(&git_h), (200, true), "{git_h}");
+  assert!(!git_b.is_empty());
+  assert_eq!(head_status_and_fixed(&hg_h), (200, true), "{hg_h}");
+  assert!(!hg_b.is_empty());
+}
+
+/// Wall 3 Security Invariant & Wall 4: Do: on a live two-shard daemon, establish HTTP/1.1
+/// keep-alive TCP connections with proven `LastProven` active (asserting `keepalive_auth_hits`
+/// increments on request 2), then verify immediate 0 ns invalidation on the EXACT SAME TCP
+/// connection under: (1) `RevokeCredential` -> immediate `401`, (2) `SetRepositoryPolicy` denying
+/// the reader -> immediate `403`, (3) mid-connection `Authorization` switch / invalid / missing /
+/// repeated header -> immediate `403`/`401`/`400`, and (4) wall-clock expiry for BOTH Bearer and
+/// Basic tokens -> immediate `401`. Also verify TLS keep-alive `Content-Length` parity on Git+Hg.
+#[test]
+fn keepalive_auth_revocation_policy_flip_user_switch_and_expiry_invalidate_in_zero_ns() {
+  let (daemon, _) = daemon_named(None);
+  let port = daemon.vcs_http_port().expect("cleartext edge started");
+  let hg_name = hg_name_on_the_repositorys_partition();
+  create_empty_hg(&daemon, &hg_name);
+  let reader_uid: u32 = OWNER + 101;
+  let reader_token = "slates_ka_revoke_reader_tok";
+  let policy_token = "slates_ka_policy_reader_tok";
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  enroll(&daemon, STRANGER_TOKEN, STRANGER, None);
+  enroll(&daemon, reader_token, reader_uid, None);
+  enroll(&daemon, policy_token, reader_uid, None);
+  set_read_policy(&daemon, &hg_name, 0, true);
+
+  let warm_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\nConnection: close\r\n\r\n",
+    owner_bearer()
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut cleartext_client(port), warm_req.as_bytes()).0).0,
+    200
+  );
+  assert_keepalive_revoke_and_policy_flip(&daemon, port, &hg_name, reader_token, policy_token);
+  assert_keepalive_auth_switch(port, &hg_name);
+  assert_keepalive_token_expiry(&daemon, port, &hg_name);
+  daemon.stop();
+
+  assert_tls_keepalive_fixed_parity();
+}

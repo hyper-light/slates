@@ -110,3 +110,67 @@ fn a_long_replys_runs_make_no_allocation_once_the_first_has_sized_the_buffer() {
     }
   }
 }
+
+/// Runs one fixed-length keep-alive turn on `connection`, returning `(render_allocs, head_bytes)`.
+fn run_fixed_keepalive_turn(connection: &mut Connection, payload_len: u64) -> (usize, usize) {
+  let mut render_allocs = 0usize;
+  let mut head_bytes = 0usize;
+  loop {
+    match connection.next_step() {
+      Next::Read => connection.receive(GET),
+      Next::Decide => {
+        let head = connection.head().expect("parsed head");
+        assert_eq!(head.method, b"GET");
+        drop(head);
+        let before = CALLS.get();
+        connection.decide(Decision::ServeFixed {
+          status: slates_http::reply::Status::OK,
+          fields: Fields::new(),
+          head_only: false,
+          length: payload_len,
+        });
+        render_allocs += CALLS.get() - before;
+      }
+      Next::Reply => {
+        let before = CALLS.get();
+        let fixed = connection.begin_fixed_head().expect("fixed head");
+        assert!(fixed.send_body && fixed.head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        head_bytes += fixed.head.len();
+        connection.finish_fixed_write(payload_len);
+        render_allocs += CALLS.get() - before;
+        return (render_allocs, head_bytes);
+      }
+      other => panic!("unexpected step {other:?}"),
+    }
+  }
+}
+
+/// Wall 1 & Wall 2: Do: drive [`MEASURED_RUNS`] consecutive HTTP/1.1 keep-alive fixed-body `GET`
+/// requests through `Connection::clear` (`ParsedHead` single-pass borrow, `Decision::ServeFixed`,
+/// `begin_fixed_head`, and `finish_fixed_write`) after warming the connection buffers on request 0,
+/// counting allocator calls during the response-render path (`decide` + `begin_fixed_head` +
+/// `finish_fixed_write`) and across the whole turn.
+/// Expect: exact `Content-Length` head rendered on every request, **zero** allocations during the
+/// entire response rendering path across all [`MEASURED_RUNS`] turns, and at most the 2 unavoidable
+/// `slates_http::head::Head::fields` `Vec` allocations per full request turn.
+#[test]
+fn fixed_keepalive_requests_make_zero_allocations_after_warmup() {
+  let mut connection = Connection::clear(ROOM);
+  let payload_len = u64::try_from(b"001e# service=git-upload-pack\n0000".len()).unwrap();
+  let _ = run_fixed_keepalive_turn(&mut connection, payload_len);
+  let start_total = CALLS.get();
+  let mut render_allocs = 0usize;
+  let mut heads_written = 0usize;
+  for _ in 0..MEASURED_RUNS {
+    let (allocs, bytes) = run_fixed_keepalive_turn(&mut connection, payload_len);
+    render_allocs += allocs;
+    heads_written += bytes;
+  }
+  let total_made = CALLS.get() - start_total;
+  assert_eq!(render_allocs, 0, "keep-alive response render allocated");
+  assert!(
+    total_made <= MEASURED_RUNS * 2,
+    "{MEASURED_RUNS} keep-alive turns made {total_made} allocations (> 2 per turn)"
+  );
+  assert!(heads_written > 0);
+}

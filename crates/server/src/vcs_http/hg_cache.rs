@@ -259,7 +259,7 @@ pub(crate) fn invalidate_repo_in(state: &mut ShardState, id: RepositoryId) {
 
 /// Returns the calling shard's slot in [`COUNTERS`] (0 when invoked off a runtime shard in tests).
 fn counter_slot() -> usize {
-  let shard = crate::state::with_state(|state| state.shard).unwrap_or(0);
+  let shard = slates_rt::futures::shard_id().map_or(0, |id| id.0);
   usize::from(shard)
     .checked_rem(slates_rt::registry::MAX_SHARDS)
     .unwrap_or(0)

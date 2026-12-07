@@ -128,11 +128,39 @@ pub(crate) enum Unproven {
   Unanswered,
 }
 
+/// What a request's credential proved alongside an optional generation-validated edge cache lease
+/// enabling 0 ns keep-alive re-validation without re-hashing the token.
+#[derive(Clone, Debug)]
+pub(crate) struct ProvenTracked {
+  /// The proven principal and optional bearer expiry.
+  pub(crate) proven: Proven,
+  /// Generation-validated edge cache lease, present when proved against a live `EdgeCache`.
+  pub(crate) lease: Option<cache::CredentialLease>,
+  /// Whether this proof was satisfied from the shard's L1 credential cache without crossing shards.
+  pub(crate) from_l1: bool,
+}
+
+impl ProvenTracked {
+  /// Wraps `proven` without a keep-alive cache lease (mock authenticators or uncached paths).
+  pub(crate) fn untracked(proven: Proven) -> Self {
+    Self {
+      proven,
+      lease: None,
+      from_l1: false,
+    }
+  }
+}
+
 /// What proves a request's credentials to a principal (§4.13): the token a Basic credential carries as its password, or a
 /// bearer token, looked up in the credential record (`crate::credentials`).
 pub(crate) trait Authenticator {
   /// What `credential` proves.
   async fn prove(&self, credential: &Credential) -> Result<Proven, Unproven>;
+
+  /// What `credential` proves, along with an optional generation-validated edge cache lease.
+  async fn prove_tracked(&self, credential: &Credential) -> Result<ProvenTracked, Unproven> {
+    self.prove(credential).await.map(ProvenTracked::untracked)
+  }
 }
 
 /// Where a repository's name lives (§4.17.1: a name is unique on the partition a stable hash of it chooses).
@@ -352,6 +380,27 @@ impl<U: Exchange, R: Exchange> Exchange for HalfExchange<U, R> {
     }
   }
 
+  fn head_fields_complete(&self) -> bool {
+    match self {
+      HalfExchange::Upload(upload) => upload.head_fields_complete(),
+      HalfExchange::Receive(receive) => receive.head_fields_complete(),
+    }
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match self {
+      HalfExchange::Upload(upload) => upload.fixed_reply_len(),
+      HalfExchange::Receive(receive) => receive.fixed_reply_len(),
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match self {
+      HalfExchange::Upload(upload) => upload.fixed_reply_slices(),
+      HalfExchange::Receive(receive) => receive.fixed_reply_slices(),
+    }
+  }
+
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
     match self {
       HalfExchange::Upload(upload) => upload.reply_fields().await,
@@ -446,6 +495,28 @@ impl<E: Exchange> Exchange for GitExchange<E> {
 
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
     self.service.body(run).await
+  }
+
+  fn head_fields_complete(&self) -> bool {
+    self.service.head_fields_complete()
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    let body_len = self.service.fixed_reply_len()?;
+    u64::try_from(self.prelude.len())
+      .ok()?
+      .checked_add(body_len)
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    let (first, second) = self.service.fixed_reply_slices()?;
+    if self.prelude.is_empty() {
+      Some((first, second))
+    } else if second.is_empty() {
+      Some((self.prelude.as_slice(), first))
+    } else {
+      None
+    }
   }
 
   async fn body_end(&mut self, gone: ClientGone<'_>) -> Result<(), Failed> {
@@ -584,6 +655,20 @@ impl<L: LfsService> Exchange for LfsExchange<L> {
       .map_or(Status::INTERNAL_SERVER_ERROR, |answer| answer.status)
   }
 
+  fn fixed_reply_len(&self) -> Option<u64> {
+    self
+      .answer
+      .as_ref()
+      .and_then(|answer| u64::try_from(answer.body.len()).ok())
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    self
+      .answer
+      .as_ref()
+      .map(|answer| (answer.body.as_slice(), &[][..]))
+  }
+
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
     let fields = self.answer.as_ref().map(|answer| {
       let fields = answer.fields();
@@ -637,6 +722,27 @@ impl<E: Exchange, L: LfsService> Exchange for SiteExchange<E, L> {
     match self {
       SiteExchange::Git(git) => git.reply_status(),
       SiteExchange::Lfs(lfs) => lfs.reply_status(),
+    }
+  }
+
+  fn head_fields_complete(&self) -> bool {
+    match self {
+      SiteExchange::Git(git) => git.head_fields_complete(),
+      SiteExchange::Lfs(lfs) => lfs.head_fields_complete(),
+    }
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match self {
+      SiteExchange::Git(git) => git.fixed_reply_len(),
+      SiteExchange::Lfs(lfs) => lfs.fixed_reply_len(),
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match self {
+      SiteExchange::Git(git) => git.fixed_reply_slices(),
+      SiteExchange::Lfs(lfs) => lfs.fixed_reply_slices(),
     }
   }
 
@@ -1154,12 +1260,24 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     } else {
       Reply::Result(asked.service)
     };
+    // Defer writing the response head for upload-pack advertisements and warm-cached POST reads so
+    // cached `info/refs`, `ls-refs`, and pinned pack hits frame with exact `Content-Length` and
+    // cleartext `writev`, while pushes and cold upload-pack POSTs keep `AtHead` (A-722).
+    let status = if asked.service == Service::UploadPack
+      && (asked.advertise
+        || self
+          .repositories
+          .has_fresh_git_read_cache(&asked.repository))
+    {
+      StatusMode::Streamed
+    } else {
+      StatusMode::AtHead
+    };
     Decided {
       answer: Answer::Serve {
         fields: owned(&http::reply_fields(reply)),
         head_only: asked.head_only,
-        // git's smart services write their head before the body is read, as `http-backend` does (A-722).
-        status: StatusMode::AtHead,
+        status,
         exchange: SiteExchange::Git(GitExchange { prelude, service }),
       },
       proven: true,

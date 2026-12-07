@@ -261,6 +261,19 @@ enum Made {
   },
 }
 
+/// Derived: reply write chunk target for cached bulk clone payloads: one cooperative shard copy
+/// slice (`DaemonConfig::copy_slice_bytes`) bounded by one shard arena region
+/// (`DaemonConfig::large_class_bytes`) and floored by [`reply_write_window`].
+fn cached_bulk_chunk_bytes(request_room: u64) -> usize {
+  let floor = reply_write_window(request_room);
+  crate::state::with_state(|state| {
+    let copy_slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(floor);
+    let arena_region = usize::try_from(state.config.large_class_bytes).unwrap_or(floor);
+    arena_region.min(copy_slice).max(floor)
+  })
+  .unwrap_or(floor)
+}
+
 /// Derived: reply write chunk target when uncontended: the edge's per-request client region room
 /// (`RegionGeometry::total_bytes`), floored by `slates_http::MAX_LINE`, avoiding tens of thousands
 /// of tiny 8 KiB HTTP chunked frames on bulk stream and bundle2 clones.
@@ -709,7 +722,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     head: &Head<'_>,
     principal: &Principal,
   ) -> Option<Decided<HgExchange<S>>> {
-    if head.method != GET {
+    if head.method != GET || !wire_request(head, self.room) {
       return None;
     }
     let (namespace, _, _) = self.stores.cache_context()?;
@@ -737,7 +750,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     );
     Some(Decided {
       answer: Answer::Serve {
-        fields: Fields::new(),
+        fields: vec![(CONTENT_TYPE.to_vec(), media_type.to_vec())],
         head_only: false,
         status: StatusMode::Streamed,
         exchange,
@@ -982,6 +995,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// Bounded recorder teeing a bulk clone stream (`stream_out`, `stream2`, full `bundle2`) into
   /// the owner-shard bulk cache upon clean completion.
   bulk_recorder: Option<BulkRecorder>,
+  /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
+  /// small cache hits promoted straight into `Decision::ServeFixed`).
+  head_fields_sent: bool,
 }
 
 impl<S: HgStores> HgExchange<S> {
@@ -1011,6 +1027,7 @@ impl<S: HgStores> HgExchange<S> {
       pacing: crate::vcs_store::upload::Pacing::default(),
       streamed_since: None,
       bulk_recorder: None,
+      head_fields_sent: true,
     }
   }
 
@@ -1063,11 +1080,33 @@ impl<S: HgStores> HgExchange<S> {
       pacing: crate::vcs_store::upload::Pacing::default(),
       streamed_since: None,
       bulk_recorder: None,
+      head_fields_sent: false,
     })
   }
 }
 
 impl<S: HgStores> Exchange for HgExchange<S> {
+  fn head_fields_complete(&self) -> bool {
+    self.head_fields_sent
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match self.answered.as_ref() {
+      Some(Made::Whole(_, body)) => u64::try_from(body.len()).ok(),
+      Some(Made::CachedBulk {
+        lease, offset: 0, ..
+      }) => u64::try_from(lease.total_len()).ok(),
+      _ => None,
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match self.answered.as_ref() {
+      Some(Made::Whole(_, body)) => Some((body.as_slice(), &[])),
+      _ => None,
+    }
+  }
+
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
     // Main's hg leg at 608930048 (2026-11-25): a stream's turns ran about 100 ms apart; each write of its turns counted.
     if self.answered.is_some() || self.generation.is_some() {
@@ -1134,6 +1173,9 @@ impl<S: HgStores> Exchange for HgExchange<S> {
   }
 
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
+    if self.head_fields_sent {
+      return Ok(Fields::new());
+    }
     let media_type = match self.answered.as_ref() {
       Some(Made::Whole(media_type, _)) => *media_type,
       Some(Made::Streamed(streamed)) => streamed.media_type(),
@@ -1317,7 +1359,7 @@ impl<S: HgStores> HgExchange<S> {
       self.answered = Some(Made::CachedBulk {
         lease,
         offset: 0,
-        chunk_bytes: reply_write_window(self.request_room),
+        chunk_bytes: cached_bulk_chunk_bytes(self.request_room),
       });
       return None;
     }

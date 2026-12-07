@@ -247,6 +247,10 @@ pub(crate) struct Tracker {
   /// The resolution of the clock `measured_ns` was read from: the kernel's, until the shard's own clock timed the TLS
   /// handshake (whose granularity the caller's `G` holds).
   resolution_ns: u64,
+  /// Whether `measured_ns`/`resolution_ns` have already been populated from `TcpStream::round_trip`
+  /// (or from a completed TLS handshake). When `false`, the kernel RTT is queried lazily only if a
+  /// wait must arm a deadline for a phase that has no learned samples yet.
+  has_round_trip: bool,
   /// The edge's own work on the connection's TLS handshake so far, added to `R` while the handshake runs.
   worked_ns: u64,
   /// The back-offs its phase had taken when the connection's latest wait was armed ([`PhaseWaits::generation`]).
@@ -262,9 +266,38 @@ impl Tracker {
       current: None,
       measured_ns: round_trip.ns,
       resolution_ns: round_trip.resolution_ns,
+      has_round_trip: true,
       worked_ns: 0,
       armed_generation: 0,
     }
+  }
+
+  /// A connection's waits with deferred kernel RTT sampling: `TcpStream::round_trip` is queried
+  /// lazily only when a wait arms a deadline for a phase that has no learned samples yet.
+  pub(crate) fn lazy() -> Tracker {
+    Tracker {
+      proven: false,
+      unproven: PerPhase::default(),
+      current: None,
+      measured_ns: 0,
+      resolution_ns: 0,
+      has_round_trip: false,
+      worked_ns: 0,
+      armed_generation: 0,
+    }
+  }
+
+  /// Whether arming a deadline in `phase` requires sampling `TcpStream::round_trip` first (true
+  /// only when this tracker has no measurement yet and `phase` has no learned bound yet).
+  pub(crate) fn needs_round_trip(&self, phase: Phase, waits: &PhaseWaits) -> bool {
+    !self.has_round_trip && waits.bound_ns(phase).is_none()
+  }
+
+  /// Records a lazily sampled kernel TCP round trip on this connection's tracker.
+  pub(crate) fn set_round_trip(&mut self, round_trip: RoundTrip) {
+    self.measured_ns = round_trip.ns;
+    self.resolution_ns = round_trip.resolution_ns;
+    self.has_round_trip = true;
   }
 
   /// The edge spent `ns` of its own work on the connection's TLS handshake (its key exchange, its signature, its
@@ -337,6 +370,7 @@ impl Tracker {
       if current.phase == Phase::Handshake {
         self.measured_ns = waited_ns;
         self.resolution_ns = 0;
+        self.has_round_trip = true;
         self.worked_ns = 0;
       }
       self.learn(current.phase, waited_ns, waits);

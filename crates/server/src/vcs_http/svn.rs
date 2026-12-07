@@ -677,6 +677,13 @@ impl<A: Authenticator, R: Repositories, S> ToolLookup for SvnSite<A, R, S> {
     self.authenticator.prove(credential).await
   }
 
+  async fn prove_credential_tracked(
+    &self,
+    credential: &credential::Credential,
+  ) -> Result<super::git::ProvenTracked, Unproven> {
+    self.authenticator.prove_tracked(credential).await
+  }
+
   fn locate_repository(&self, name: &str) -> Located {
     self.repositories.locate(name)
   }

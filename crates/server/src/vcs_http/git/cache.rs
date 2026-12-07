@@ -1012,6 +1012,31 @@ impl EdgeCache {
     })
   }
 
+  /// Reads `len` bytes from `offset` in the shared pack pool directly into `out`, avoiding any
+  /// intermediate scratch copy (used by the cleartext fixed-length `writev` path).
+  fn read_pack_into(&self, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
+    let Ok(sparse) = self.sparse.try_borrow() else {
+      return false;
+    };
+    let start = out.len();
+    let Some(end) = start.checked_add(len) else {
+      return false;
+    };
+    if out.try_reserve(len).is_err() {
+      return false;
+    }
+    out.resize(end, 0);
+    let Some(dst) = out.get_mut(start..end) else {
+      out.truncate(start);
+      return false;
+    };
+    if sparse.read(offset, dst).is_err() {
+      out.truncate(start);
+      return false;
+    }
+    true
+  }
+
   /// Writes `bytes` into the shared pack pool at `offset`.
   fn write_pack_bytes(&self, offset: usize, bytes: &[u8]) -> bool {
     let Ok(mut sparse) = self.sparse.try_borrow_mut() else {
@@ -1101,14 +1126,23 @@ impl PackReadGuard {
     ok.then_some(take)
   }
 
-  /// Copies up to `max_bytes` starting at `cursor` into `out`, returning the number of bytes copied.
+  /// Copies up to `max_bytes` starting at `cursor` directly into `out` from the shared pack pool
+  /// without an intermediate scratch copy, returning the number of bytes read.
   pub(crate) fn copy_chunk(
     &self,
     cursor: usize,
     max_bytes: usize,
     out: &mut Vec<u8>,
   ) -> Option<usize> {
-    self.with_chunk(cursor, max_bytes, |slice| out.extend_from_slice(slice))
+    if cursor >= self.wire_len {
+      return Some(0);
+    }
+    let take = self.wire_len.saturating_sub(cursor).min(max_bytes);
+    let offset = self.wire_offset.checked_add(cursor)?;
+    let ok = self
+      .cache
+      .with(|cache| cache.read_pack_into(offset, take, out))?;
+    ok.then_some(take)
   }
 }
 
@@ -1221,13 +1255,29 @@ struct L1RefTable {
   entries: BTreeMap<String, L1RefEntry>,
 }
 
+/// Synchronous invalidation handle for a cached HTTP credential proof: validates in O(1) via
+/// `EdgeCache::partition_gen` (`Acquire` load) and live wall-clock expiry so credential
+/// revocation, consumer revocation, or expiry takes effect in 0 ns across keep-alive requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CredentialLease {
+  /// Edge instance id that recorded the partition generations below.
+  pub(crate) edge_id: u64,
+  /// Owner partition and live generation of the credential record (`cred_part_gen > 0`).
+  pub(crate) cred_partition: usize,
+  pub(crate) cred_part_gen: u64,
+  /// Optional owner partition and live generation of an enrolled consumer principal.
+  pub(crate) consumer_partition: Option<(usize, u64)>,
+  /// Optional credential expiry on the Unix wall clock (checked for BOTH Basic and Bearer tokens).
+  pub(crate) expires_ns: Option<u64>,
+}
+
 /// One shard-local L1 cached positive HTTP credential lookup (never stores raw tokens, only the
 /// 32-byte SHA-256 `token_id`, validated by partition generation and live wall clock).
 pub(crate) struct CachedCredential {
   /// Proven principal.
   pub(crate) principal: Principal,
-  /// Optional credential expiry in Unix wall-clock nanoseconds.
-  pub(crate) expires_ns: Option<u64>,
+  /// Synchronous invalidation lease for connection-local keep-alive reuse (`LastProven`).
+  pub(crate) lease: CredentialLease,
 }
 
 /// Internal L1 credential entry tagged with the credential and optional consumer partition epochs.
@@ -1677,34 +1727,85 @@ pub(crate) fn try_begin_pack(
     .flatten()
 }
 
+/// Returns this shard's active edge id when an HTTP edge cache is initialized here.
+pub(crate) fn edge_id_here() -> Option<u64> {
+  CACHE_HERE.with(Cell::get).map(|edge| edge.edge_id)
+}
+
+/// Validates a [`CredentialLease`] against this shard's live [`EdgeCache`] partition generations
+/// (`Acquire` loads; zero shared writes) and only consults `now_ns` when `lease.expires_ns` is
+/// `Some(_)`. Returns `false` immediately on edge restart, credential/consumer revocation, or
+/// wall-clock expiry.
+pub(crate) fn credential_lease_live(
+  lease: &CredentialLease,
+  now_ns: impl FnOnce() -> Option<u64>,
+) -> bool {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
+    return false;
+  };
+  if edge.edge_id != lease.edge_id || lease.cred_part_gen == 0 {
+    return false;
+  }
+  let gens_live = edge
+    .kept
+    .with(|cache| {
+      cache.partition_gen(lease.cred_partition) == lease.cred_part_gen
+        && lease
+          .consumer_partition
+          .is_none_or(|(p, part_gen)| part_gen > 0 && cache.partition_gen(p) == part_gen)
+    })
+    .unwrap_or(false);
+  if !gens_live {
+    return false;
+  }
+  lease
+    .expires_ns
+    .is_none_or(|exp| now_ns().is_some_and(|now| now < exp))
+}
+
 /// Looks up `token_id` in this shard's L1 credential cache, verifying live partition generations
-/// for both the credential record and any owning consumer plus live wall-clock expiry.
+/// for both the credential record and any owning consumer, and lazily consulting `now_ns` only
+/// when the cached credential carries an expiry timestamp.
 pub(crate) fn lookup_cached_credential(
   token_id: &[u8; 32],
-  now_ns: u64,
+  now_ns: impl FnOnce() -> Option<u64>,
 ) -> Option<CachedCredential> {
-  let kept = cache_here()?;
-  let edge_id = kept.with(|cache| cache.edge_id)?;
+  let edge = CACHE_HERE.with(Cell::get)?;
   L1_CREDS.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
     guard.clock = guard.clock.saturating_add(1);
     let tick = guard.clock;
     let entry = guard.entries.get_mut(token_id)?;
-    let cred_live = entry.edge_id == edge_id
-      && entry.cred_part_gen > 0
-      && kept.with(|c| c.partition_gen(entry.cred_partition)) == Some(entry.cred_part_gen);
-    let consumer_live = entry.consumer_partition.is_none_or(|(p, part_gen)| {
-      part_gen > 0 && kept.with(|c| c.partition_gen(p)) == Some(part_gen)
-    });
-    let not_expired = entry.expires_ns.is_none_or(|exp| now_ns < exp);
-    if !cred_live || !consumer_live || !not_expired {
+    let lease = CredentialLease {
+      edge_id: entry.edge_id,
+      cred_partition: entry.cred_partition,
+      cred_part_gen: entry.cred_part_gen,
+      consumer_partition: entry.consumer_partition,
+      expires_ns: entry.expires_ns,
+    };
+    let gens_live = lease.edge_id == edge.edge_id
+      && lease.cred_part_gen > 0
+      && edge
+        .kept
+        .with(|c| {
+          c.partition_gen(lease.cred_partition) == lease.cred_part_gen
+            && lease
+              .consumer_partition
+              .is_none_or(|(p, part_gen)| part_gen > 0 && c.partition_gen(p) == part_gen)
+        })
+        .unwrap_or(false);
+    let not_expired = gens_live
+      && lease
+        .expires_ns
+        .is_none_or(|exp| now_ns().is_some_and(|now| now < exp));
+    if !not_expired {
       guard.entries.remove(token_id);
       return None;
     }
     entry.last_use = tick;
     Some(CachedCredential {
       principal: entry.principal.clone(),
-      expires_ns: entry.expires_ns,
+      lease,
     })
   })
 }

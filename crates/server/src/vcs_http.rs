@@ -90,6 +90,7 @@ pub(crate) use daemon_edge::{ShardRepositories, bind, bounds_of, start};
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 
 use slates_db::catalog::{RepositoryRecord, VcsTool};
@@ -293,6 +294,122 @@ pub(crate) const REPLY_YIELD_GAP_MOST_NS: &str = "vcs_http.reply_yield_gap_most_
 /// counter name in the status report.
 pub(crate) const REPLY_YIELDS: &str = "vcs_http.reply_yields";
 
+/// Derived: keep-alive reply scratch retention ceiling per connection (`slates_http::MAX_LINE` =
+/// 8000 B, matching `slates_http_edge::connection::KEEP_ALIVE_BUF_CAP`), keeping small buffers
+/// warm across keep-alive turns while dropping large pack/bulk chunk buffers immediately.
+const KEEP_ALIVE_REPLY_CAP: usize = slates_http::MAX_LINE;
+
+/// Cache-line-padded per-shard roofline non-vacuity counters (`#[repr(align(128))]`, AGENTS.md §3)
+/// avoiding both cross-core atomic ping-pong and hot-path `ShardState` borrows.
+#[repr(align(128))]
+struct PaddedRooflineCounters {
+  /// Cleartext fixed-length (`Content-Length`) replies written via `begin_fixed_head` + `writev`.
+  fixed_writev_replies: AtomicU64,
+  /// Shard-local L1 credential cache hits across Git, Mercurial, and Subversion HTTP.
+  cred_l1_hits: AtomicU64,
+  /// Connection-local HTTP/1.1 keep-alive `LastProven` auth hits (skipping SHA-256 and L1 lookup).
+  keepalive_auth_hits: AtomicU64,
+  /// Mercurial HTTP requests served after fast L1 or keep-alive credential authentication.
+  hg_l1_auth_hits: AtomicU64,
+}
+
+impl PaddedRooflineCounters {
+  const fn new() -> Self {
+    Self {
+      fixed_writev_replies: AtomicU64::new(0),
+      cred_l1_hits: AtomicU64::new(0),
+      keepalive_auth_hits: AtomicU64::new(0),
+      hg_l1_auth_hits: AtomicU64::new(0),
+    }
+  }
+}
+
+/// Per-shard roofline non-vacuity counters indexed by runtime shard id.
+static ROOFLINE_COUNTERS: [PaddedRooflineCounters; slates_rt::registry::MAX_SHARDS] =
+  [const { PaddedRooflineCounters::new() }; slates_rt::registry::MAX_SHARDS];
+
+/// Returns the current shard's slot in [`ROOFLINE_COUNTERS`] (0 off a runtime shard).
+fn roofline_slot() -> usize {
+  let shard = slates_rt::futures::shard_id().map_or(0, |id| id.0);
+  usize::from(shard)
+    .checked_rem(slates_rt::registry::MAX_SHARDS)
+    .unwrap_or(0)
+}
+
+/// Records one cleartext fixed-length `writev` reply on this shard.
+pub(crate) fn record_fixed_writev_reply() {
+  if let Some(slot) = ROOFLINE_COUNTERS.get(roofline_slot()) {
+    slot.fixed_writev_replies.fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// Records one L1 credential cache hit on this shard.
+pub(crate) fn record_cred_l1_hit() {
+  if let Some(slot) = ROOFLINE_COUNTERS.get(roofline_slot()) {
+    slot.cred_l1_hits.fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// Records one connection-local keep-alive `LastProven` authentication hit on this shard.
+pub(crate) fn record_keepalive_auth_hit() {
+  if let Some(slot) = ROOFLINE_COUNTERS.get(roofline_slot()) {
+    slot.keepalive_auth_hits.fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// Records one Mercurial HTTP serve authenticated via L1 or keep-alive `LastProven`.
+pub(crate) fn record_hg_l1_auth_hit() {
+  if let Some(slot) = ROOFLINE_COUNTERS.get(roofline_slot()) {
+    slot.hg_l1_auth_hits.fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// Total cleartext fixed-length `writev` replies across all shards (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn fixed_writev_replies() -> u64 {
+  ROOFLINE_COUNTERS
+    .iter()
+    .map(|slot| slot.fixed_writev_replies.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total L1 credential cache hits across all shards (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn cred_l1_hits() -> u64 {
+  ROOFLINE_COUNTERS
+    .iter()
+    .map(|slot| slot.cred_l1_hits.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total connection-local keep-alive `LastProven` hits across all shards (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn keepalive_auth_hits() -> u64 {
+  ROOFLINE_COUNTERS
+    .iter()
+    .map(|slot| slot.keepalive_auth_hits.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total Mercurial requests authenticated via L1 or keep-alive `LastProven` (non-vacuity).
+#[cfg(test)]
+pub(crate) fn hg_l1_auth_hits() -> u64 {
+  ROOFLINE_COUNTERS
+    .iter()
+    .map(|slot| slot.hg_l1_auth_hits.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Clears `reply` while retaining small capacity (`<= KEEP_ALIVE_REPLY_CAP`) for keep-alive reuse
+/// and releasing oversized pack/bulk buffers immediately.
+fn clear_bounded_reply(reply: &mut Vec<u8>) {
+  if reply.capacity() > KEEP_ALIVE_REPLY_CAP {
+    *reply = Vec::new();
+  } else {
+    reply.clear();
+  }
+}
+
 /// A service's exchange for one request: it takes the request's body a run at a time and gives its reply a run at a time,
 /// each run handed on before the next is asked (the engine writes before it reads again).
 pub(crate) trait Exchange {
@@ -318,6 +435,23 @@ pub(crate) trait Exchange {
   /// ended: none unless the reply's outcome decides them, as a Mercurial command's decides its media type (A-650).
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
     Ok(Fields::new())
+  }
+  /// Whether all reply headers were already provided in `Answer::Serve::fields` so a bodyless
+  /// fixed-length reply can enter `Decision::ServeFixed` immediately at `Parts::decide`.
+  fn head_fields_complete(&self) -> bool {
+    false
+  }
+  /// Exact wire body byte length when known ahead of transmission (`Content-Length: N` instead of
+  /// `Transfer-Encoding: chunked`), enabling single-syscall cleartext `writev` and zero-chunked
+  /// streaming on cached packs and bundles.
+  fn fixed_reply_len(&self) -> Option<u64> {
+    None
+  }
+  /// Contiguous borrowed wire body slices `(first, second)` for a fixed-length reply when the full
+  /// payload already resides in RAM (`info/refs`, `ls-refs`, cached Hg metadata, LFS JSON), letting
+  /// cleartext responses write `[head, first, second]` in one vectored syscall with zero copies.
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    None
   }
   /// Appends to `out` what the reply may send while the request's body is still being read, on a route whose head is
   /// written at once (`StatusMode::AtHead`): git's keepalive while a long pack is read (A-722). Nothing by default.
@@ -503,6 +637,17 @@ pub(crate) trait Site {
 pub(crate) trait ToolLookup {
   /// Proves `credential` to a principal (or why not).
   async fn prove_credential(&self, credential: &Credential) -> Result<git::Proven, git::Unproven>;
+  /// Proves `credential` alongside an optional generation-validated edge cache lease for
+  /// connection-local HTTP/1.1 keep-alive reuse.
+  async fn prove_credential_tracked(
+    &self,
+    credential: &Credential,
+  ) -> Result<git::ProvenTracked, git::Unproven> {
+    self
+      .prove_credential(credential)
+      .await
+      .map(git::ProvenTracked::untracked)
+  }
   /// Where the repository named `name` lives.
   fn locate_repository(&self, name: &str) -> git::Located;
   /// The repository named `name` on this shard, if held here.
@@ -595,6 +740,19 @@ pub(crate) fn store_unavailable<E>(unrecovered: Option<&'static str>) -> Decided
 /// routes challenge via `GitSite` (`401` with `WWW-Authenticate` and `LFS-Authenticate`) and every
 /// other request challenges via `SvnSite` (`401` with `WWW-Authenticate`), so nonexistent, private
 /// Subversion, and private Git repositories answer identically before authentication.
+/// Connection-local cached credential proof for HTTP/1.1 keep-alive reuse: bounded by
+/// `slates_http::MAX_LINE`, compared in constant time against exact raw `Authorization` bytes, and
+/// synchronously invalidated in 0 ns via [`git::cache::credential_lease_live`] on credential or
+/// consumer revocation, edge restart, or wall-clock expiry.
+struct LastProven {
+  /// Exact raw `Authorization` field value bytes (`<= slates_http::MAX_LINE`).
+  raw_authorization: Vec<u8>,
+  /// Proven principal and optional bearer expiry.
+  proven: git::Proven,
+  /// Generation-validated edge cache lease.
+  lease: git::cache::CredentialLease,
+}
+
 pub(crate) struct ToolSites<G, H, S> {
   /// git's site.
   git: G,
@@ -606,6 +764,8 @@ pub(crate) struct ToolSites<G, H, S> {
   room: u64,
   /// Cross-shard routing stage for the request currently being decided.
   stage: RouteStage,
+  /// Connection-local keep-alive credential cache validated synchronously against `EdgeCache`.
+  last_proven: Option<LastProven>,
 }
 
 impl<G, H, S> ToolSites<G, H, S> {
@@ -617,6 +777,7 @@ impl<G, H, S> ToolSites<G, H, S> {
       svn,
       room,
       stage: RouteStage::Initial,
+      last_proven: None,
     }
   }
 }
@@ -653,6 +814,30 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Git(exchange) => exchange.body_end(gone).await,
       Self::Hg(exchange) => exchange.body_end(gone).await,
       Self::Svn(exchange) => exchange.body_end(gone).await,
+    }
+  }
+
+  fn head_fields_complete(&self) -> bool {
+    match self {
+      Self::Git(exchange) => exchange.head_fields_complete(),
+      Self::Hg(exchange) => exchange.head_fields_complete(),
+      Self::Svn(exchange) => exchange.head_fields_complete(),
+    }
+  }
+
+  fn fixed_reply_len(&self) -> Option<u64> {
+    match self {
+      Self::Git(exchange) => exchange.fixed_reply_len(),
+      Self::Hg(exchange) => exchange.fixed_reply_len(),
+      Self::Svn(exchange) => exchange.fixed_reply_len(),
+    }
+  }
+
+  fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
+    match self {
+      Self::Git(exchange) => exchange.fixed_reply_slices(),
+      Self::Hg(exchange) => exchange.fixed_reply_slices(),
+      Self::Svn(exchange) => exchange.fixed_reply_slices(),
     }
   }
 
@@ -792,8 +977,8 @@ fn classify_route(head: &Head<'_>, room: u64) -> SiteRoute {
 
 /// Outcome of proving `head`'s credentials once before consulting the repository catalog.
 enum PreAuth {
-  /// Credentials proved a principal.
-  Proven(git::Proven),
+  /// Credentials proved a principal; the boolean records whether L1 or keep-alive cache satisfied it.
+  Proven(git::Proven, bool),
   /// Credentials were missing, malformed, or did not prove a principal.
   Refused(git::Refused),
 }
@@ -852,9 +1037,38 @@ fn exact_lfs_bare_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate
 }
 
 impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
+  /// Checks connection-local keep-alive `LastProven` against `raw_auth` and live `EdgeCache`
+  /// partition generations / wall-clock expiry in constant time before parsing or hashing.
+  fn try_keepalive_auth(&self, raw_auth: &[u8]) -> Option<git::Proven> {
+    let last = self.last_proven.as_ref()?;
+    if !slates_http_edge::credential::same_secret(raw_auth, &last.raw_authorization)
+      || !git::cache::credential_lease_live(&last.lease, daemon_edge::wall_clock_ns)
+    {
+      return None;
+    }
+    record_keepalive_auth_hit();
+    Some(last.proven.clone())
+  }
+
   /// Proves `head`'s credentials once before any repository lookup so malformed or invalid
-  /// credentials never trigger a second parse or lookup.
-  async fn authenticate_before_lookup(&self, head: &Head<'_>) -> PreAuth {
+  /// credentials never trigger a second parse or lookup. Reuses `self.last_proven` on live
+  /// keep-alive hits with 0 ns synchronous invalidation via `EdgeCache` partition generations.
+  async fn authenticate_before_lookup(&mut self, head: &Head<'_>) -> PreAuth {
+    let raw_auth = match head.field(b"authorization") {
+      Ok(Some(raw)) => raw,
+      Ok(None) => {
+        self.last_proven = None;
+        return PreAuth::Refused(git::Refused::NoCredentials);
+      }
+      Err(_) => {
+        self.last_proven = None;
+        return PreAuth::Refused(git::Refused::MalformedCredentials);
+      }
+    };
+    if let Some(proven) = self.try_keepalive_auth(raw_auth) {
+      return PreAuth::Proven(proven, true);
+    }
+    self.last_proven = None;
     let credential = match slates_http_edge::credential::credential(head) {
       Ok(Some(credential)) => credential,
       Ok(None) | Err(CredentialRefused::UnknownScheme) => {
@@ -864,8 +1078,19 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
         return PreAuth::Refused(git::Refused::MalformedCredentials);
       }
     };
-    match self.svn.prove_credential(&credential).await {
-      Ok(proven) => PreAuth::Proven(proven),
+    match self.svn.prove_credential_tracked(&credential).await {
+      Ok(tracked) => {
+        if let Some(lease) = tracked.lease
+          && raw_auth.len() <= slates_http::MAX_LINE
+        {
+          self.last_proven = Some(LastProven {
+            raw_authorization: raw_auth.to_vec(),
+            proven: tracked.proven.clone(),
+            lease,
+          });
+        }
+        PreAuth::Proven(tracked.proven, tracked.from_l1)
+      }
       Err(unproven) => PreAuth::Refused(git::Refused::Unproven(unproven)),
     }
   }
@@ -1197,10 +1422,26 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
   }
 
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange> {
-    let decided = match self.authenticate_before_lookup(head).await {
-      PreAuth::Proven(proven) => self.decide_proven_stage(head, secure, &proven).await,
-      PreAuth::Refused(refused) => self.dispatch_unauthenticated(head, secure, refused).await,
+    let (decided, fast_auth) = match self.authenticate_before_lookup(head).await {
+      PreAuth::Proven(proven, fast) => {
+        (self.decide_proven_stage(head, secure, &proven).await, fast)
+      }
+      PreAuth::Refused(refused) => (
+        self.dispatch_unauthenticated(head, secure, refused).await,
+        false,
+      ),
     };
+    if fast_auth
+      && matches!(
+        &decided.answer,
+        Answer::Serve {
+          exchange: ToolExchange::Hg(_),
+          ..
+        }
+      )
+    {
+      record_hg_l1_auth_hit();
+    }
     if !matches!(decided.answer, Answer::Move { .. }) {
       self.set_route_stage(RouteStage::Initial);
     }
@@ -1230,6 +1471,8 @@ pub(crate) struct Counts {
   pub(crate) arrived: u64,
   /// Connections that moved to this shard and were closed with every seat taken and the arrivals' bound reached.
   pub(crate) arrivals_refused: u64,
+  /// Cleartext fixed-length (`Content-Length`) replies sent directly via `begin_fixed_head` + `writev`.
+  pub(crate) fixed_writev_replies: u64,
 }
 
 /// An edge's state on its shard, shared by its listener and its connections through a [`Kept`] handle: what bounds it,
@@ -1645,21 +1888,14 @@ where
       crate::fleet::count_refusal(NO_SESSION);
       continue;
     };
-    let Ok(round_trip) = stream.round_trip() else {
-      let _ =
-        state.with(|state| state.count(|counts| counts.failed = counts.failed.saturating_add(1)));
-      crate::fleet::count_refusal(NO_ROUND_TRIP);
-      continue;
-    };
     let seat = seat_for(state).await?;
     let slot = seat.slot;
-    let tracker = Tracker::new(round_trip);
     match spawn_child(drive(
       stream,
       connection,
       site.clone(),
       seat,
-      tracker,
+      Tracker::lazy(),
       RouteStage::Initial,
     )) {
       Ok(task) => {
@@ -1756,13 +1992,70 @@ thread_local! {
   static HTTP_READ_SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
-/// What [`Socket::write`] tells its caller while writing: the socket filled and now waits on the peer (once, at the
-/// first pend after [`WriteWaiting`] is live), or the phase's wait bound passed (once).
+/// What [`Socket::write_future`] tells its caller while writing: the socket filled and now waits on
+/// the peer (once, at the first pend after [`WriteWaiting`] is live), or the phase's wait bound
+/// passed (once, carrying its [`Overdue`] mark).
 enum WriteNotice {
   /// The write pended for the first time and is counted live.
   Pending,
   /// The wait deadline passed while writing.
-  Overdue,
+  Overdue(Overdue),
+}
+
+/// Arms a wait deadline for `phase` on `(stream, state, tracker)`, lazily sampling
+/// `TcpStream::round_trip` only when `tracker` has no RTT yet and `phase` has no learned samples.
+fn arm_phase(
+  stream: &TcpStream,
+  state: Kept<EdgeState>,
+  tracker: &mut Tracker,
+  phase: Phase,
+) -> Result<(u64, Overdue), ()> {
+  let needs_rt = state
+    .with(|edge| edge.with_waits(|waits| tracker.needs_round_trip(phase, waits)))
+    .flatten()
+    .ok_or(())?;
+  if needs_rt {
+    let Ok(round_trip) = stream.round_trip() else {
+      let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
+      crate::fleet::count_refusal(NO_ROUND_TRIP);
+      return Err(());
+    };
+    tracker.set_round_trip(round_trip);
+  }
+  let now = now_ns();
+  let granularity_ns = state.with(|edge| edge.bounds.granularity_ns()).ok_or(())?;
+  let deadline_ns = state
+    .with(|edge| edge.with_waits(|waits| tracker.deadline_ns(phase, now, granularity_ns, waits)))
+    .flatten()
+    .ok_or(())?;
+  Ok((deadline_ns, tracker.overdue(phase, deadline_ns)))
+}
+
+/// Polls a lazily armed write deadline once a socket write has pended.
+fn poll_write_deadline(
+  deadline: std::pin::Pin<&mut Option<slates_rt::futures::Sleep>>,
+  cx: &mut std::task::Context<'_>,
+  overdue: Option<Overdue>,
+  passed: &mut bool,
+  notify: &mut impl FnMut(WriteNotice),
+) -> Result<(), RtError> {
+  if *passed {
+    return Ok(());
+  }
+  let Some(timer) = deadline.as_pin_mut() else {
+    return Ok(());
+  };
+  match timer.poll(cx) {
+    Poll::Ready(Ok(())) => {
+      *passed = true;
+      if let Some(mark) = overdue {
+        notify(WriteNotice::Overdue(mark));
+      }
+      Ok(())
+    }
+    Poll::Ready(Err(refusal)) => Err(refusal),
+    Poll::Pending => Ok(()),
+  }
 }
 
 /// A connection's socket (holds no per-connection read buffer; reads borrow [`HTTP_READ_SCRATCH`] synchronously).
@@ -1772,82 +2065,65 @@ struct Socket {
 }
 
 impl Socket {
-  /// Reads into [`HTTP_READ_SCRATCH`] without retaining a per-connection buffer across waits, `overdue` called if
-  /// `deadline_ns` passes first, and passes any non-empty read slice synchronously to `on_bytes`.
-  async fn read_with(
-    &mut self,
-    deadline_ns: u64,
-    mut overdue: impl FnMut(),
-    on_bytes: impl FnOnce(&[u8]),
-  ) -> (Waited<usize>, bool) {
-    let started_ns = now_ns();
-    let mut marked = false;
-    let mut on_bytes = Some(on_bytes);
-    loop {
-      let immediate = HTTP_READ_SCRATCH.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < READ_BYTES {
-          buf.resize(READ_BYTES, 0);
-        }
-        match self.stream.read_now(buf.as_mut_slice()) {
-          Ok(Some(n)) => {
-            let waited_ns = now_ns().saturating_sub(started_ns);
-            if n > 0
-              && let Some(take) = on_bytes.take()
-            {
-              take(buf.get(..n).unwrap_or_default());
-            }
-            Ok(Some((n, waited_ns)))
-          }
-          Ok(None) => Ok(None),
-          Err(error) => Err(error),
-        }
-      });
-      match immediate {
-        Ok(Some((value, waited_ns))) => return (Waited::Done { value, waited_ns }, marked),
-        Err(_) => return (Waited::Failed, marked),
-        Ok(None) => match awaited(self.stream.wait_readable(), deadline_ns, &mut overdue).await {
-          Ok((Ok(()), was_overdue)) => marked |= was_overdue,
-          Ok((Err(_), was_overdue)) => return (Waited::Failed, marked | was_overdue),
-          Err(_) => return (Waited::Failed, false),
-        },
+  /// Tries one non-blocking read into [`HTTP_READ_SCRATCH`], invoking `on_bytes` synchronously on
+  /// non-empty data without arming timers or retaining per-connection scratch storage.
+  fn read_now_with(&self, on_bytes: impl FnOnce(&[u8])) -> Result<Option<usize>, RtError> {
+    HTTP_READ_SCRATCH.with(|cell| {
+      let mut buf = cell.borrow_mut();
+      if buf.len() < READ_BYTES {
+        buf.resize(READ_BYTES, 0);
       }
-    }
+      match self.stream.read_now(buf.as_mut_slice()) {
+        Ok(Some(n)) => {
+          if n > 0 {
+            on_bytes(buf.get(..n).unwrap_or_default());
+          }
+          Ok(Some(n))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+      }
+    })
   }
 
-  /// Writes `bytes` whole, calling `notify(WriteNotice::Pending)` once at the write's first pend after [`WriteWaiting`]
-  /// counts it live in `state` (A-859), and `notify(WriteNotice::Overdue)` once if `deadline_ns` passes first: returns
-  /// whether the write found the socket full and waited for the peer (A-859 part A: a link's pace), and whether the
-  /// wait was overdue.
-  async fn write(
-    &mut self,
+  /// Drives a socket write future (`write_all` or `send_records_vectored`), deferring timer
+  /// arming and [`WriteWaiting`] registration until the first `Poll::Pending` so fast non-blocking
+  /// writes execute zero timer or RTT syscalls.
+  async fn write_future<T>(
     state: Kept<EdgeState>,
-    bytes: &[u8],
-    deadline_ns: u64,
+    work: impl Future<Output = Result<T, RtError>>,
+    mut arm: impl FnMut() -> Result<(u64, Overdue), ()>,
     mut notify: impl FnMut(WriteNotice),
   ) -> (Waited<bool>, bool) {
     let started_ns = now_ns();
-    let mut write = std::pin::pin!(self.stream.write_all(bytes));
-    let mut deadline = std::pin::pin!(sleep(deadline_ns.saturating_sub(started_ns)));
+    let mut write = std::pin::pin!(work);
+    let mut deadline = std::pin::pin!(None::<slates_rt::futures::Sleep>);
     let mut held = None;
+    let mut armed_overdue = None;
     let mut passed = false;
     let outcome = std::future::poll_fn(|cx| {
       if let Poll::Ready(written) = write.as_mut().poll(cx) {
-        return Poll::Ready(Ok((written.map(|()| held.is_some()), passed)));
+        return Poll::Ready(Ok((written.map(|_| held.is_some()), passed)));
       }
       if held.is_none() {
         held = Some(WriteWaiting::begin(state));
         notify(WriteNotice::Pending);
-      }
-      if !passed {
-        match deadline.as_mut().poll(cx) {
-          Poll::Ready(Ok(())) => {
-            passed = true;
-            notify(WriteNotice::Overdue);
+        match arm() {
+          Ok((deadline_ns, overdue)) => {
+            armed_overdue = Some(overdue);
+            deadline.set(Some(sleep(deadline_ns.saturating_sub(now_ns()))));
           }
-          Poll::Ready(Err(refusal)) => return Poll::Ready(Err(refusal)),
-          Poll::Pending => {}
+          Err(()) => return Poll::Ready(Err(RtError::NotOnShardThread)),
         }
+      }
+      if let Err(refusal) = poll_write_deadline(
+        deadline.as_mut(),
+        cx,
+        armed_overdue,
+        &mut passed,
+        &mut notify,
+      ) {
+        return Poll::Ready(Err(refusal));
       }
       Poll::Pending
     })
@@ -1926,23 +2202,7 @@ impl<S: Site> Parts<S> {
   /// Where a wait in `phase` starting now passes its bound ([`Tracker::deadline_ns`]), and the mark its connection takes
   /// then: `Err` off the edge's shard, where no wait can be kept.
   fn armed(&mut self, phase: Phase) -> Result<(u64, Overdue), ()> {
-    let now = now_ns();
-    let granularity_ns = self
-      .state
-      .with(|state| state.bounds.granularity_ns())
-      .ok_or(())?;
-    let deadline_ns = self
-      .learning(|tracker, waits| tracker.deadline_ns(phase, now, granularity_ns, waits))
-      .ok_or(())?;
-    Ok((deadline_ns, self.tracker.overdue(phase, deadline_ns)))
-  }
-
-  /// What marks the connection's seat overdue as `overdue` says, when its wait passes its bound.
-  fn marker(&self, overdue: Overdue) -> impl FnMut() + use<S> {
-    let (state, slot) = (self.state, self.slot);
-    move || {
-      let _ = state.with(|state| state.mark(slot, Some(overdue)));
-    }
+    arm_phase(&self.socket.stream, self.state, &mut self.tracker, phase)
   }
 
   /// A wait ended: its overdue mark, if it took one, cleared; and, completed, it is heard in `phase` (however late).
@@ -1967,9 +2227,10 @@ impl<S: Site> Parts<S> {
   /// connection's buffer is kept for the next turn and a long reply makes no allocation a run (A-830).
   async fn write(&mut self, connection: &mut Connection) -> Flow {
     let phase = connection.phase();
-    let Ok((deadline_ns, overdue)) = self.armed(phase) else {
-      return Flow::End(Why::Failed);
-    };
+    if waits::whole(phase) {
+      let now = now_ns();
+      let _ = self.learning(|tracker, waits| tracker.observe(phase, now, waits));
+    }
     let bytes = u64::try_from(connection.output().len()).unwrap_or(u64::MAX);
     self.written = self.written.saturating_add(bytes);
     let waited = {
@@ -1977,36 +2238,51 @@ impl<S: Site> Parts<S> {
         socket,
         state,
         slot,
+        tracker,
         service,
         ..
       } = self;
       let state = *state;
       let slot = *slot;
+      let stream = &socket.stream;
       let notify = move |notice: WriteNotice| match notice {
         WriteNotice::Pending => {
           if let Some(started) = service.as_mut() {
             started.exchange.write_waits();
           }
         }
-        WriteNotice::Overdue => {
-          let _ = state.with(|state| state.mark(slot, Some(overdue)));
+        WriteNotice::Overdue(overdue) => {
+          let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
           if let Some(started) = service.as_mut() {
             started.exchange.reply_overdue();
           }
         }
       };
-      socket
-        .write(state, connection.output(), deadline_ns, notify)
-        .await
+      Socket::write_future(
+        state,
+        stream.write_all(connection.output()),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
     };
     connection.written();
+    self.finish_write_pacing(phase, bytes, waited)
+  }
+
+  /// Settles a completed write wait and notifies the active exchange of socket pacing (`A-859`).
+  fn finish_write_pacing(
+    &mut self,
+    phase: Phase,
+    bytes: u64,
+    waited: (Waited<bool>, bool),
+  ) -> Flow {
     let took = match &waited.0 {
       Waited::Done { waited_ns, .. } => Some(*waited_ns),
       Waited::Failed => None,
     };
     match self.settle(phase, waited) {
       Ok(pended) => {
-        // A-859 part A: the service hears how its reply's bytes were taken, a link's pace.
         if let (Some(ns), Some(started)) = (took, self.service.as_mut()) {
           started.exchange.sent(crate::vcs_store::upload::Sent {
             bytes,
@@ -2020,36 +2296,16 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Reads within the phase's wait and hands the bytes, or the client's close, to the engine.
+  /// Reads within the phase's wait (fast non-blocking `read_now` before arming timers) and hands
+  /// the bytes, or the client's close, to the engine.
   async fn read(&mut self, connection: &mut Connection) -> Flow {
     let phase = connection.phase();
-    let Ok((deadline_ns, overdue)) = self.armed(phase) else {
-      return Flow::End(Why::Failed);
-    };
+    let started_ns = now_ns();
+    let _ = self.learning(|tracker, waits| tracker.observe(phase, started_ns, waits));
     let mut receiving_ns = 0_u64;
-    let waited = {
-      let Self {
-        socket,
-        state,
-        slot,
-        service,
-        ..
-      } = self;
-      let state = *state;
-      let slot = *slot;
-      let marker = move || {
-        let _ = state.with(|state| state.mark(slot, Some(overdue)));
-        if let Some(started) = service.as_mut() {
-          started.exchange.body_overdue();
-        }
-      };
-      socket
-        .read_with(deadline_ns, marker, |bytes| {
-          receiving_ns = now_ns();
-          connection.receive(bytes);
-        })
-        .await
-    };
+    let waited = self
+      .read_until_bytes(connection, phase, started_ns, &mut receiving_ns)
+      .await;
     match waited {
       (Waited::Done { value: 0, .. }, overdue) => {
         if overdue {
@@ -2077,6 +2333,70 @@ impl<S: Site> Parts<S> {
     let after = connection.phase();
     let _ = self.learning(|tracker, waits| tracker.observe(after, now, waits));
     Flow::Go
+  }
+
+  /// Loops non-blocking `read_now_with` and lazily armed `wait_readable` until bytes or EOF arrive.
+  async fn read_until_bytes(
+    &mut self,
+    connection: &mut Connection,
+    phase: Phase,
+    started_ns: u64,
+    receiving_ns: &mut u64,
+  ) -> (Waited<usize>, bool) {
+    let mut marked = false;
+    let mut armed = None;
+    loop {
+      match self.socket.read_now_with(|bytes| {
+        *receiving_ns = now_ns();
+        connection.receive(bytes);
+      }) {
+        Ok(Some(value)) => {
+          return (
+            Waited::Done {
+              value,
+              waited_ns: now_ns().saturating_sub(started_ns),
+            },
+            marked,
+          );
+        }
+        Err(_) => return (Waited::Failed, marked),
+        Ok(None) => {}
+      }
+      let Ok((deadline_ns, overdue)) = self.arm_once(&mut armed, phase) else {
+        return (Waited::Failed, marked);
+      };
+      let (state, slot) = (self.state, self.slot);
+      let service = &mut self.service;
+      let conn = &mut *connection;
+      let marker = move || {
+        let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+        if let Some(started) = service.as_mut() {
+          started.exchange.body_overdue();
+        }
+        if phase == Phase::Idle {
+          conn.release_idle_buffers();
+        }
+      };
+      match awaited(self.socket.stream.wait_readable(), deadline_ns, marker).await {
+        Ok((Ok(()), was_overdue)) => marked |= was_overdue,
+        Ok((Err(_), was_overdue)) => return (Waited::Failed, marked | was_overdue),
+        Err(_) => return (Waited::Failed, marked),
+      }
+    }
+  }
+
+  /// Lazily arms `(deadline_ns, overdue)` once per read wait.
+  fn arm_once(
+    &mut self,
+    armed: &mut Option<(u64, Overdue)>,
+    phase: Phase,
+  ) -> Result<(u64, Overdue), ()> {
+    if let Some(pair) = *armed {
+      return Ok(pair);
+    }
+    let pair = self.armed(phase)?;
+    *armed = Some(pair);
+    Ok(pair)
   }
 
   /// Asks the site to decide the whole head, and gives the engine its decision.
@@ -2110,26 +2430,7 @@ impl<S: Site> Parts<S> {
         head_only,
         status,
         exchange,
-      } => {
-        let body_room = exchange.body_room();
-        self.site.set_route_stage(RouteStage::Initial);
-        self.service = Some(Started {
-          exchange,
-          head_only: head_only || is_head,
-          fields_given: false,
-          body_runs: 0,
-          streamed: false,
-        });
-        connection.decide(Decision::Serve {
-          fields,
-          head_only,
-          status,
-          body_room,
-        });
-        if !matches!(connection.phase(), Phase::Body | Phase::Reply) {
-          self.service = None;
-        }
-      }
+      } => self.decide_serve(connection, fields, (head_only, is_head, status), exchange),
       Answer::Refuse { status, fields } => {
         self.site.set_route_stage(RouteStage::Initial);
         self.service = None;
@@ -2150,6 +2451,55 @@ impl<S: Site> Parts<S> {
       }
     }
     Flow::Go
+  }
+
+  /// Installs a served exchange on `connection`, promoting bodyless fixed-length replies straight
+  /// into [`Decision::ServeFixed`] (exact `Content-Length` + cleartext `writev`).
+  fn decide_serve(
+    &mut self,
+    connection: &mut Connection,
+    fields: Fields,
+    (head_only, is_head, status): (bool, bool, StatusMode),
+    exchange: S::Exchange,
+  ) {
+    self.site.set_route_stage(RouteStage::Initial);
+    let fixed_len = (!connection.has_request_body() && exchange.head_fields_complete())
+      .then(|| exchange.fixed_reply_len())
+      .flatten();
+    if let Some(length) = fixed_len {
+      let reply_status = exchange.reply_status();
+      self.service = Some(Started {
+        exchange,
+        head_only: head_only || is_head,
+        fields_given: true,
+        body_runs: 0,
+        streamed: false,
+      });
+      connection.decide(Decision::ServeFixed {
+        status: reply_status,
+        fields,
+        head_only,
+        length,
+      });
+    } else {
+      let body_room = exchange.body_room();
+      self.service = Some(Started {
+        exchange,
+        head_only: head_only || is_head,
+        fields_given: false,
+        body_runs: 0,
+        streamed: false,
+      });
+      connection.decide(Decision::Serve {
+        fields,
+        head_only,
+        status,
+        body_room,
+      });
+    }
+    if !matches!(connection.phase(), Phase::Body | Phase::Reply) {
+      self.service = None;
+    }
   }
 
   /// Hands one run of the request's body to the service.
@@ -2231,6 +2581,13 @@ impl<S: Site> Parts<S> {
           self.service = None;
           return false;
         }
+        if let Some(length) = started.exchange.fixed_reply_len() {
+          connection.reply_length(length);
+          if connection.phase() != Phase::Reply {
+            self.service = None;
+            return false;
+          }
+        }
         true
       }
       Err(Failed(status)) => {
@@ -2263,10 +2620,19 @@ impl<S: Site> Parts<S> {
 
   /// Passes the service's next reply run to the engine, or the reply's end, flushing ready socket
   /// bytes before yielding on streamed runs so the kernel drains data in parallel with the yield.
-  /// The service's reply status and its reply fields go to the engine first, once, before any of the reply.
+  /// On cleartext fixed-length replies, writes the exact `Content-Length` head and body directly
+  /// via `send_records_vectored` / `write_all` without chunked framing or intermediate copies.
   async fn reply(&mut self, connection: &mut Connection) -> Flow {
     if !self.give_reply_fields(connection).await {
       return Flow::Go;
+    }
+    let is_fixed_clear = !self.secure
+      && self
+        .service
+        .as_ref()
+        .is_some_and(|started| started.exchange.fixed_reply_len().is_some());
+    if is_fixed_clear {
+      return self.reply_fixed_cleartext(connection).await;
     }
     let Some(started) = self.service.as_mut() else {
       connection.fail(Status::INTERNAL_SERVER_ERROR);
@@ -2301,6 +2667,258 @@ impl<S: Site> Parts<S> {
     Flow::Go
   }
 
+  /// Writes a cleartext fixed-length (`Content-Length: N`) reply directly to the socket, using one
+  /// `writev` syscall (`TcpStream::send_records_vectored`) for contiguous cached slices or `[head,
+  /// first_chunk]` + zero-chunked raw writes with fair `others_waiting()` pacing for large cached
+  /// packs/bundles.
+  async fn reply_fixed_cleartext(&mut self, connection: &mut Connection) -> Flow {
+    let phase = connection.phase();
+    let has_slices = self.service.as_ref().is_some_and(|started| {
+      started.head_only
+        || started.exchange.fixed_reply_len() == Some(0)
+        || started.exchange.fixed_reply_slices().is_some()
+    });
+    if has_slices {
+      self.reply_fixed_slices(connection, phase).await
+    } else {
+      self.reply_fixed_chunks(connection, phase).await
+    }
+  }
+
+  /// Writes `[head]` (`HEAD`/empty) or `[head, first, second]` in one vectored syscall directly
+  /// from borrowed cached buffers without copying into `Connection::output`.
+  async fn reply_fixed_slices(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
+    let Some(fixed) = connection.begin_fixed_head() else {
+      self.service = None;
+      return Flow::Go;
+    };
+    let head = fixed.head;
+    let send_body = fixed.send_body;
+    let (body_written, total_bytes, waited, pended) = {
+      let Self {
+        socket,
+        state,
+        slot,
+        tracker,
+        service,
+        ..
+      } = self;
+      let (first, second) = if send_body {
+        service
+          .as_ref()
+          .and_then(|started| started.exchange.fixed_reply_slices())
+          .unwrap_or((&[], &[]))
+      } else {
+        (&[][..], &[][..])
+      };
+      let body_written =
+        u64::try_from(first.len().saturating_add(second.len())).unwrap_or(u64::MAX);
+      let total_bytes = u64::try_from(head.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(body_written);
+      let (waited, pended) = write_fixed_vectored(
+        (&socket.stream, *state, *slot, tracker),
+        phase,
+        (head, first, second),
+      )
+      .await;
+      (body_written, total_bytes, waited, pended)
+    };
+    self.written = self.written.saturating_add(total_bytes);
+    let flow = self.finish_write_pacing(phase, total_bytes, waited);
+    if pended && let Some(started) = self.service.as_mut() {
+      started.exchange.write_waits();
+    }
+    if matches!(flow, Flow::End(_)) {
+      self.service = None;
+      connection.finish_fixed_write(0);
+      return flow;
+    }
+    self.service = None;
+    connection.finish_fixed_write(body_written);
+    self.count_fixed_writev_reply();
+    Flow::Go
+  }
+
+  /// Streams a multi-chunk cleartext fixed-length reply (cached Git pack / Hg bulk bundle) with
+  /// `[head, first_chunk]` in one `writev` followed by zero-chunked raw `write_all` chunks,
+  /// yielding cooperatively only when `others_waiting()` past the shard step quantum.
+  async fn reply_fixed_chunks(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
+    self.reserve_stream_buffers();
+    let mut head_written = false;
+    let mut body_written = 0_u64;
+    let mut burst_start_ns = now_ns();
+    loop {
+      let more = match self.next_fixed_chunk().await {
+        Ok(more) => more,
+        Err(Failed(status)) => {
+          return self.abort_fixed_chunks(connection, head_written, status);
+        }
+      };
+      let chunk_len = u64::try_from(self.reply.len()).unwrap_or(u64::MAX);
+      let flow = if !head_written {
+        head_written = true;
+        self.write_fixed_first_chunk(connection, phase).await
+      } else if !self.reply.is_empty() {
+        self.write_fixed_next_chunk(phase).await
+      } else {
+        Flow::Go
+      };
+      if matches!(flow, Flow::End(_)) {
+        clear_bounded_reply(&mut self.reply);
+        self.service = None;
+        connection.finish_fixed_write(0);
+        return flow;
+      }
+      body_written = body_written.saturating_add(chunk_len);
+      if !more {
+        break;
+      }
+      pace_fixed_chunks(&mut burst_start_ns).await;
+    }
+    clear_bounded_reply(&mut self.reply);
+    self.service = None;
+    connection.finish_fixed_write(body_written);
+    self.count_fixed_writev_reply();
+    Flow::Go
+  }
+
+  /// Pulls one chunk of a multi-chunk fixed reply into `self.reply`.
+  async fn next_fixed_chunk(&mut self) -> Result<bool, Failed> {
+    self.reply.clear();
+    let gone = ClientGone::watching(&self.socket.stream);
+    match self.service.as_mut() {
+      Some(started) => started.exchange.reply(&mut self.reply, gone).await,
+      None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+    }
+  }
+
+  /// Writes `[head, self.reply]` in one `writev` syscall for the first chunk of a fixed stream.
+  async fn write_fixed_first_chunk(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
+    let Some(fixed) = connection.begin_fixed_head() else {
+      return Flow::End(Why::Failed);
+    };
+    let head = fixed.head;
+    let total_bytes =
+      u64::try_from(head.len().saturating_add(self.reply.len())).unwrap_or(u64::MAX);
+    self.written = self.written.saturating_add(total_bytes);
+    let waited = {
+      let Self {
+        socket,
+        state,
+        slot,
+        tracker,
+        service,
+        reply,
+        ..
+      } = self;
+      let state = *state;
+      let slot = *slot;
+      let stream = &socket.stream;
+      let notify = move |notice: WriteNotice| match notice {
+        WriteNotice::Pending => {
+          if let Some(started) = service.as_mut() {
+            started.exchange.write_waits();
+          }
+        }
+        WriteNotice::Overdue(overdue) => {
+          let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+          if let Some(started) = service.as_mut() {
+            started.exchange.reply_overdue();
+          }
+        }
+      };
+      if reply.is_empty() {
+        Socket::write_future(
+          state,
+          stream.write_all(head),
+          || arm_phase(stream, state, tracker, phase),
+          notify,
+        )
+        .await
+      } else {
+        let records = [head, reply.as_slice()];
+        Socket::write_future(
+          state,
+          stream.send_records_vectored(&records),
+          || arm_phase(stream, state, tracker, phase),
+          notify,
+        )
+        .await
+      }
+    };
+    self.finish_write_pacing(phase, total_bytes, waited)
+  }
+
+  /// Writes one subsequent raw body chunk from `self.reply` via `TcpStream::write_all`.
+  async fn write_fixed_next_chunk(&mut self, phase: Phase) -> Flow {
+    let bytes = u64::try_from(self.reply.len()).unwrap_or(u64::MAX);
+    self.written = self.written.saturating_add(bytes);
+    let waited = {
+      let Self {
+        socket,
+        state,
+        slot,
+        tracker,
+        service,
+        reply,
+        ..
+      } = self;
+      let state = *state;
+      let slot = *slot;
+      let stream = &socket.stream;
+      let notify = move |notice: WriteNotice| match notice {
+        WriteNotice::Pending => {
+          if let Some(started) = service.as_mut() {
+            started.exchange.write_waits();
+          }
+        }
+        WriteNotice::Overdue(overdue) => {
+          let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+          if let Some(started) = service.as_mut() {
+            started.exchange.reply_overdue();
+          }
+        }
+      };
+      Socket::write_future(
+        state,
+        stream.write_all(reply.as_slice()),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
+    };
+    self.finish_write_pacing(phase, bytes, waited)
+  }
+
+  /// Cleanly fails or aborts a multi-chunk fixed reply if chunk production errors mid-stream.
+  fn abort_fixed_chunks(
+    &mut self,
+    connection: &mut Connection,
+    head_written: bool,
+    status: Status,
+  ) -> Flow {
+    clear_bounded_reply(&mut self.reply);
+    self.service = None;
+    if head_written {
+      connection.finish_fixed_write(0);
+    } else {
+      connection.fail(status);
+    }
+    Flow::Go
+  }
+
+  /// Records one completed cleartext fixed-length `writev` reply in both shard roofline counters
+  /// and `EdgeState::Counts`.
+  fn count_fixed_writev_reply(&self) {
+    record_fixed_writev_reply();
+    let _ = self.state.with(|edge| {
+      edge.count(|counts| {
+        counts.fixed_writev_replies = counts.fixed_writev_replies.saturating_add(1);
+      });
+    });
+  }
+
   /// Applies the result of one [`Exchange::reply_into`] step to `connection` and returns whether
   /// this streamed reply turn should flush and yield.
   fn settle_reply_run(
@@ -2323,13 +2941,13 @@ impl<S: Site> Parts<S> {
         true
       }
       Ok(false) => {
-        self.reply = Vec::new();
+        clear_bounded_reply(&mut self.reply);
         self.service = None;
         connection.reply_end();
         was_streamed
       }
       Err(Failed(status)) => {
-        self.reply = Vec::new();
+        clear_bounded_reply(&mut self.reply);
         // Its head is out, so the client sees its connection end, not this status: logged (goal 93).
         slates_machine::log_line!(
           "slates-server: a version-control HTTP reply under way was failed {status:?}"
@@ -2356,11 +2974,9 @@ impl<S: Site> Parts<S> {
   /// Reads and drops the client's bytes until it closes, within the drain's wait, a read a turn.
   async fn drain(&mut self) -> Why {
     loop {
-      let Ok((deadline_ns, overdue)) = self.armed(Phase::Drain) else {
-        return Why::Failed;
-      };
-      let marker = self.marker(overdue);
-      let waited = self.socket.read_with(deadline_ns, marker, |_| {}).await;
+      let started_ns = now_ns();
+      let _ = self.learning(|tracker, waits| tracker.observe(Phase::Drain, started_ns, waits));
+      let waited = self.drain_read_once(started_ns).await;
       match self.settle(Phase::Drain, waited) {
         Ok(0) => {
           let now = now_ns();
@@ -2370,6 +2986,39 @@ impl<S: Site> Parts<S> {
         }
         Ok(_) => yield_now().await,
         Err(why) => return why,
+      }
+    }
+  }
+
+  /// Drains one chunk (or EOF) from the socket, arming `Phase::Drain`'s deadline only on `WouldBlock`.
+  async fn drain_read_once(&mut self, started_ns: u64) -> (Waited<usize>, bool) {
+    let mut marked = false;
+    let mut armed = None;
+    loop {
+      match self.socket.read_now_with(|_| {}) {
+        Ok(Some(value)) => {
+          return (
+            Waited::Done {
+              value,
+              waited_ns: now_ns().saturating_sub(started_ns),
+            },
+            marked,
+          );
+        }
+        Err(_) => return (Waited::Failed, marked),
+        Ok(None) => {}
+      }
+      let Ok((deadline_ns, overdue)) = self.arm_once(&mut armed, Phase::Drain) else {
+        return (Waited::Failed, marked);
+      };
+      let (state, slot) = (self.state, self.slot);
+      let marker = move || {
+        let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+      };
+      match awaited(self.socket.stream.wait_readable(), deadline_ns, marker).await {
+        Ok((Ok(()), was_overdue)) => marked |= was_overdue,
+        Ok((Err(_), was_overdue)) => return (Waited::Failed, marked | was_overdue),
+        Err(_) => return (Waited::Failed, marked),
       }
     }
   }
@@ -2412,6 +3061,75 @@ impl<S: Site> Parts<S> {
       Next::Drain => Flow::End(self.drain().await),
       Next::Close => Flow::End(Why::Closed),
     }
+  }
+}
+
+/// Writes `[head]` via `write_all` when no body slices exist, or `[head, first, second]` (omitting
+/// empty slices) via `TcpStream::send_records_vectored` in a single vectored write.
+async fn write_fixed_vectored(
+  (stream, state, slot, tracker): (&TcpStream, Kept<EdgeState>, usize, &mut Tracker),
+  phase: Phase,
+  (head, first, second): (&[u8], &[u8], &[u8]),
+) -> ((Waited<bool>, bool), bool) {
+  let mut pended = false;
+  let notify = |notice: WriteNotice| match notice {
+    WriteNotice::Pending => pended = true,
+    WriteNotice::Overdue(overdue) => {
+      let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
+    }
+  };
+  let waited = match (first.is_empty(), second.is_empty()) {
+    (true, true) => {
+      Socket::write_future(
+        state,
+        stream.write_all(head),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
+    }
+    (false, true) => {
+      let records = [head, first];
+      Socket::write_future(
+        state,
+        stream.send_records_vectored(&records),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
+    }
+    (true, false) => {
+      let records = [head, second];
+      Socket::write_future(
+        state,
+        stream.send_records_vectored(&records),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
+    }
+    (false, false) => {
+      let records = [head, first, second];
+      Socket::write_future(
+        state,
+        stream.send_records_vectored(&records),
+        || arm_phase(stream, state, tracker, phase),
+        notify,
+      )
+      .await
+    }
+  };
+  (waited, pended)
+}
+
+/// Yields cooperatively between large fixed-reply chunks only when sibling tasks wait on this
+/// shard and a step quantum has elapsed, avoiding gratuitous yields on an idle shard.
+async fn pace_fixed_chunks(burst_start_ns: &mut u64) {
+  if slates_rt::futures::others_waiting()
+    && step_budget_ns().is_some_and(|budget| now_ns().saturating_sub(*burst_start_ns) >= budget)
+  {
+    yield_reply_run().await;
+    *burst_start_ns = now_ns();
   }
 }
 

@@ -39,22 +39,22 @@ use slates_http_edge::credential::Credential;
 use slates_rt::control::Control;
 use slates_rt::shard::Kept;
 use slates_rt::task::SpawnRequest;
-use slates_rt::tcp::{OwnedStream, RoundTrip, SocketAddrV4, TcpListener, TcpStream};
+use slates_rt::tcp::{OwnedStream, SocketAddrV4, TcpListener, TcpStream};
 use slates_rt::{RtError, Runtime, ShardId, futures};
 use slates_vfs::clock::Clock;
 
 use super::git::cache;
 use super::git::{
-  Authenticator, GitSite, Halves, LfsService, Located, Proven, ReceiveServices, Repositories,
-  ThisShard, Unproven, UploadServices,
+  Authenticator, GitSite, Halves, LfsService, Located, Proven, ProvenTracked, ReceiveServices,
+  Repositories, ThisShard, Unproven, UploadServices,
 };
 use super::hg::HgSite;
 use super::svn::SvnSite;
 use super::waits::Tracker;
 use super::{
-  Bounds, EdgeRefused, EdgeState, Listening, NO_ROUND_TRIP, NO_SESSION, NOT_DETACHED, RouteStage,
-  SPAWN_REFUSED, Seat, Site, ToolSites, admits_cleartext, drive, here, keep_here, seat_arrival,
-  serve, try_seat_now,
+  Bounds, EdgeRefused, EdgeState, Listening, NO_SESSION, NOT_DETACHED, RouteStage, SPAWN_REFUSED,
+  Seat, Site, ToolSites, admits_cleartext, drive, here, keep_here, seat_arrival, serve,
+  try_seat_now,
 };
 use crate::config::DaemonConfig;
 use crate::lfs::LfsCall;
@@ -68,37 +68,53 @@ const NOT_STARTED: &str = "vcs_http.not_started";
 const NOT_KEPT: &str = "vcs_http.not_kept";
 
 /// Proves a request's token by the credential record (the module doc), checking the accepting
-/// shard's generation-validated L1 credential cache first so hot Git reads avoid cross-shard hops.
+/// shard's generation-validated L1 credential cache first so hot Git, Mercurial, and Subversion
+/// HTTP reads avoid cross-shard hops.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RecordedCredentials;
 
 impl Authenticator for RecordedCredentials {
   async fn prove(&self, credential: &Credential) -> Result<Proven, Unproven> {
+    self
+      .prove_tracked(credential)
+      .await
+      .map(|tracked| tracked.proven)
+  }
+
+  async fn prove_tracked(&self, credential: &Credential) -> Result<ProvenTracked, Unproven> {
     let (token, bearer) = match credential {
       Credential::Basic { password, .. } => (password.as_slice(), false),
       Credential::Bearer(token) => (token.as_slice(), true),
     };
     let id = crate::credentials::token_id(token);
-    if let Some(now_ns) = wall_clock_ns()
-      && let Some(cached) = cache::lookup_cached_credential(&id, now_ns)
-    {
-      return Ok(Proven {
-        principal: cached.principal,
-        bearer_expires_ns: if bearer { cached.expires_ns } else { None },
+    if let Some(cached) = cache::lookup_cached_credential(&id, wall_clock_ns) {
+      super::record_cred_l1_hit();
+      return Ok(ProvenTracked {
+        proven: Proven {
+          principal: cached.principal,
+          bearer_expires_ns: if bearer {
+            cached.lease.expires_ns
+          } else {
+            None
+          },
+        },
+        lease: Some(cached.lease),
+        from_l1: true,
       });
     }
-    prove_from_record(id, bearer).await
+    prove_from_record_tracked(id, bearer).await
   }
 }
 
 /// Reads the current shard's wall clock in nanoseconds as `u64`.
-fn wall_clock_ns() -> Option<u64> {
+pub(super) fn wall_clock_ns() -> Option<u64> {
   crate::state::with_state(|state| state.clock.wall_ns()).and_then(|ns| u64::try_from(ns).ok())
 }
 
 /// Resolves `id` from its authoritative credential partition (and consumer partition when needed),
-/// caching positive live proofs in this shard's generation-validated L1 table.
-async fn prove_from_record(id: [u8; 32], bearer: bool) -> Result<Proven, Unproven> {
+/// caching positive live proofs in this shard's generation-validated L1 table and returning an
+/// optional edge lease for connection-local keep-alive reuse.
+async fn prove_from_record_tracked(id: [u8; 32], bearer: bool) -> Result<ProvenTracked, Unproven> {
   let cred_partition = crate::state::with_state(|state| {
     usize::from(crate::credentials::owner_of(&id, state.shards.len()))
   });
@@ -115,20 +131,32 @@ async fn prove_from_record(id: [u8; 32], bearer: bool) -> Result<Proven, Unprove
     return Err(Unproven::Expired);
   }
   let consumer_info = check_consumer_live(&record.principal).await?;
-  if let Some(cred_p) = cred_partition
-    && cred_gen > 0
-  {
-    cache::store_cached_credential(
-      id,
-      (cred_p, cred_gen),
-      consumer_info,
-      record.principal.clone(),
-      record.expires_ns,
-    );
-  }
-  Ok(Proven {
-    principal: record.principal,
-    bearer_expires_ns: if bearer { record.expires_ns } else { None },
+  let lease = match (cred_partition, cache::edge_id_here()) {
+    (Some(cred_p), Some(edge_id)) if cred_gen > 0 => {
+      cache::store_cached_credential(
+        id,
+        (cred_p, cred_gen),
+        consumer_info,
+        record.principal.clone(),
+        record.expires_ns,
+      );
+      Some(cache::CredentialLease {
+        edge_id,
+        cred_partition: cred_p,
+        cred_part_gen: cred_gen,
+        consumer_partition: consumer_info,
+        expires_ns: record.expires_ns,
+      })
+    }
+    _ => None,
+  };
+  Ok(ProvenTracked {
+    proven: Proven {
+      principal: record.principal,
+      bearer_expires_ns: if bearer { record.expires_ns } else { None },
+    },
+    lease,
+    from_l1: false,
   })
 }
 
@@ -569,18 +597,12 @@ where
         continue;
       }
     };
-    let Ok(round_trip) = stream.round_trip() else {
-      let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
-      crate::fleet::count_refusal(NO_ROUND_TRIP);
-      continue;
-    };
     let len = shard_ids.len().max(1);
     let idx = next_index.checked_rem(len).unwrap_or(0);
     next_index = next_index.wrapping_add(1);
     let target = shard_ids.get(idx).copied().unwrap_or(self_shard);
     route_balanced_stream(
       stream,
-      round_trip,
       state,
       site.clone(),
       (self_shard, target, idx, &shard_ids),
@@ -600,7 +622,6 @@ where
 /// so local seat saturation never stalls accepting connections for other shards.
 fn route_balanced_stream<S, M>(
   stream: TcpStream,
-  round_trip: RoundTrip,
   state: Kept<EdgeState>,
   site: M,
   (self_shard, target, idx, shard_ids): (u16, u16, usize, &[u16]),
@@ -611,16 +632,16 @@ where
 {
   if target == self_shard {
     if let Some(seat) = try_seat_now(state)? {
-      return serve_local_seated(stream, round_trip, state, seat, site);
+      return serve_local_seated(stream, state, seat, site);
     }
     let next_idx = idx
       .wrapping_add(1)
       .checked_rem(shard_ids.len().max(1))
       .unwrap_or(0);
-    dispatch_balanced(stream, Tracker::new(round_trip), site, shard_ids, next_idx);
+    dispatch_balanced(stream, Tracker::lazy(), site, shard_ids, next_idx);
     return Ok(());
   }
-  dispatch_balanced(stream, Tracker::new(round_trip), site, shard_ids, idx);
+  dispatch_balanced(stream, Tracker::lazy(), site, shard_ids, idx);
   Ok(())
 }
 
@@ -628,7 +649,6 @@ where
 /// without blocking the balanced accept loop.
 fn serve_local_seated<S, M>(
   stream: TcpStream,
-  round_trip: RoundTrip,
   state: Kept<EdgeState>,
   seat: Seat,
   site: M,
@@ -646,13 +666,12 @@ where
     return Ok(());
   };
   let slot = seat.slot;
-  let tracker = Tracker::new(round_trip);
   match futures::spawn_child(drive(
     stream,
     connection,
     site,
     seat,
-    tracker,
+    Tracker::lazy(),
     RouteStage::Initial,
   )) {
     Ok(task) => {
