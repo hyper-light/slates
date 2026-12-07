@@ -8798,8 +8798,12 @@ fn assert_keepalive_token_expiry(daemon: &Daemon, port: u16, hg_name: &str) {
     200
   );
   assert!(crate::vcs_http::keepalive_auth_hits() >= ka_exp.saturating_add(2));
-  #[allow(clippy::disallowed_methods)]
-  std::thread::sleep(Duration::from_millis(320));
+  while daemon_wall_ns(daemon) <= expires_ns {
+    let remaining_ns = expires_ns
+      .saturating_sub(daemon_wall_ns(daemon))
+      .saturating_add(1_000_000);
+    parked_until(std::time::Instant::now() + Duration::from_nanos(remaining_ns));
+  }
   assert_eq!(
     head_status_and_fixed(&head_and_body(&mut bearer_conn, bearer_req.as_bytes()).0).0,
     401

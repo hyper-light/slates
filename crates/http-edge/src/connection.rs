@@ -1344,6 +1344,22 @@ impl Connection {
     reply.fixed_len = Some(length);
   }
 
+  /// Whether this connection is ready to transmit a cleartext fixed-length reply through
+  /// [`Self::begin_fixed_head`]. Returns `false` on TLS connections, already-started replies
+  /// (such as [`StatusMode::AtHead`]), or replies without a fixed length.
+  pub fn can_begin_fixed_head(&self) -> bool {
+    if self.tls.is_some() || !self.output.is_empty() {
+      return false;
+    }
+    let State::Reply { reply, .. } = &self.state else {
+      return false;
+    };
+    !reply.started
+      && reply
+        .fixed_len
+        .is_some_and(|length| fixed_framing(reply.status, length).is_some())
+  }
+
   /// Renders the response head for a cleartext fixed-length reply directly into `self.output` and
   /// lends it to the listener for a single vectored socket write (`writev`) alongside the fixed
   /// body slices. Returns `None` on TLS connections, already-started replies, or non-fixed replies.

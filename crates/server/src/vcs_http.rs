@@ -2626,12 +2626,7 @@ impl<S: Site> Parts<S> {
     if !self.give_reply_fields(connection).await {
       return Flow::Go;
     }
-    let is_fixed_clear = !self.secure
-      && self
-        .service
-        .as_ref()
-        .is_some_and(|started| started.exchange.fixed_reply_len().is_some());
-    if is_fixed_clear {
+    if connection.can_begin_fixed_head() {
       return self.reply_fixed_cleartext(connection).await;
     }
     let Some(started) = self.service.as_mut() else {

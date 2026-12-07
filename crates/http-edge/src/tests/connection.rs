@@ -2575,3 +2575,61 @@ fn fixed_body_cleartext_and_tls_framing_honors_keepalive_head_close_and_aborts()
   );
   assert_eq!(tls_wire, expected_tls);
 }
+
+/// Wall 1 (`StatusMode::AtHead` compatibility): Do: decide a POST with `StatusMode::AtHead`
+/// (emitting the chunked `200 OK` head before the body), finish reading the body, call
+/// `reply_length`, and query `can_begin_fixed_head`.
+/// Expect: `can_begin_fixed_head()` is `false` and `begin_fixed_head()` is `None` because the
+/// chunked head was already sent, and `reply()` + `reply_end()` finish with valid chunked framing
+/// (`5\r\nhello\r\n0\r\n\r\n`) and `Ended::Completed`.
+#[test]
+fn at_head_reply_ignores_late_fixed_length_and_stays_chunked() {
+  let mut conn = Connection::clear(ROOM);
+  conn
+    .receive(b"POST /cold HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+  assert_eq!(conn.next_step(), Next::Decide);
+  conn.decide(Decision::Serve {
+    fields: vec![(b"Content-Type".to_vec(), b"text/plain".to_vec())],
+    head_only: false,
+    status: StatusMode::AtHead,
+    body_room: None,
+  });
+  let mut wire = Vec::new();
+  assert_eq!(conn.next_step(), Next::Write);
+  wire.extend_from_slice(conn.output());
+  conn.written();
+  let body_step = conn.next_step() == Next::Body(b"hi");
+  conn.body_taken();
+  let end_step = conn.next_step() == Next::BodyEnd;
+  let reply_step = conn.next_step() == Next::Reply;
+  conn.reply_length(5);
+  let fixed_blocked = !conn.can_begin_fixed_head() && conn.begin_fixed_head().is_none();
+  conn.reply(b"hello");
+  conn.reply_end();
+  let write_step = conn.next_step() == Next::Write;
+  wire.extend_from_slice(conn.output());
+  conn.written();
+  assert_eq!(
+    (
+      body_step,
+      end_step,
+      reply_step,
+      fixed_blocked,
+      write_step,
+      conn.next_step() == Next::Close,
+      conn.ended(),
+      String::from_utf8(wire).unwrap().as_str(),
+    ),
+    (
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      Some(Ended::Completed),
+      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+       5\r\nhello\r\n0\r\n\r\n",
+    )
+  );
+}
