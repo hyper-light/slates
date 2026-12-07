@@ -2757,3 +2757,82 @@ fn head_abort_fixed_write_ends_with_aborted() {
     (true, true, Some(false), true, true, Some(Ended::Aborted))
   );
 }
+
+/// R2 Nit 5 (`no-implicit-states`, `no-bolt-ons`): Do: decide requests with
+/// `StatusMode::AtHeadUnlessBuffered` across (a) headers-only POST, (b) partial fixed POST,
+/// (c) chunked POST (even with complete chunked bytes buffered), and (d) complete fixed POST.
+/// Expect: (a), (b), and (c) resolve to `AtHead` (emitting `HTTP/1.1 200 OK` immediately before
+/// reading the body), while (d) resolves to `Streamed` (no head written until `reply_length` +
+/// `can_begin_fixed_head()` succeeds).
+#[test]
+fn at_head_unless_buffered_emits_early_head_for_unbuffered_and_chunked_and_defers_for_buffered() {
+  let early_cases: [&[u8]; 3] = [
+    b"POST /u HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n",
+    b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhi",
+    b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+  ];
+  for wire in early_cases {
+    let mut conn = Connection::clear(ROOM);
+    conn.receive(wire);
+    assert_eq!(conn.next_step(), Next::Decide);
+    conn.decide(Decision::Serve {
+      fields: Fields::new(),
+      head_only: false,
+      status: StatusMode::AtHeadUnlessBuffered,
+      body_room: None,
+    });
+    assert_eq!(
+      conn.next_step(),
+      Next::Write,
+      "unbuffered/chunked AtHeadUnlessBuffered must emit early 200 head: {}",
+      String::from_utf8_lossy(wire)
+    );
+    assert!(conn.output().starts_with(b"HTTP/1.1 200 OK\r\n"));
+  }
+
+  let mut buffered = Connection::clear(ROOM);
+  buffered.receive(b"POST /b HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello");
+  assert_eq!(buffered.next_step(), Next::Decide);
+  buffered.decide(Decision::Serve {
+    fields: Fields::new(),
+    head_only: false,
+    status: StatusMode::AtHeadUnlessBuffered,
+    body_room: None,
+  });
+  assert_eq!(buffered.next_step(), Next::Body(b"hello"));
+  buffered.body_taken();
+  assert_eq!(buffered.next_step(), Next::BodyEnd);
+  assert_eq!(buffered.next_step(), Next::Reply);
+  buffered.reply_length(4);
+  assert!(buffered.can_begin_fixed_head());
+}
+
+/// R2 Nit 4 (`fail-safely`): Do: call `admit_fixed_chunk` with an over-length chunk BEFORE
+/// `begin_fixed_head()` has written the response head.
+/// Expect: returns `false` and stages a clean `HTTP/1.1 500 Internal Server Error` response
+/// (`Content-Length: 0`, `Connection: close`) rather than silently aborting with zero response.
+#[test]
+fn admit_fixed_chunk_overrun_before_head_answers_500_cleanly() {
+  let mut conn = Connection::clear(ROOM);
+  conn.receive(b"GET /bad HTTP/1.1\r\nHost: h\r\n\r\n");
+  assert_eq!(conn.next_step(), Next::Decide);
+  conn.decide(Decision::ServeFixed {
+    status: Status::OK,
+    fields: Fields::new(),
+    head_only: false,
+    length: 4,
+  });
+  assert_eq!(conn.next_step(), Next::Reply);
+  assert!(!conn.admit_fixed_chunk(9));
+  assert_eq!(conn.next_step(), Next::Write);
+  assert_eq!(
+    conn.output(),
+    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+  );
+  conn.written();
+  assert_eq!(conn.next_step(), Next::CloseWrite);
+  assert_eq!(
+    conn.ended(),
+    Some(Ended::Refused(Status::INTERNAL_SERVER_ERROR))
+  );
+}

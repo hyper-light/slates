@@ -287,10 +287,24 @@ impl Tracker {
     }
   }
 
+  /// Whether this tracker already holds a kernel or TLS round-trip measurement.
+  pub(crate) fn has_round_trip(&self) -> bool {
+    self.has_round_trip
+  }
+
   /// Whether arming a deadline in `phase` requires sampling `TcpStream::round_trip` first (true
   /// only when this tracker has no measurement yet and `phase` has no learned bound yet).
   pub(crate) fn needs_round_trip(&self, phase: Phase, waits: &PhaseWaits) -> bool {
     !self.has_round_trip && waits.bound_ns(phase).is_none()
+  }
+
+  /// Whether [`Self::observe`] has a whole-phase transition to record for `phase`, letting callers
+  /// skip no-op `PhaseWaits` borrows on steady-state silence reads (`Phase::Body`, etc.).
+  pub(crate) fn needs_observe(&self, phase: Phase) -> bool {
+    match self.current {
+      Some(current) => current.phase != phase,
+      None => whole(phase),
+    }
   }
 
   /// Records a lazily sampled kernel TCP round trip on this connection's tracker.

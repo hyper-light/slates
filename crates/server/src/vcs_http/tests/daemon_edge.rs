@@ -8735,6 +8735,16 @@ fn assert_keepalive_revoke_and_policy_flip(
 }
 
 /// Verifies mid-connection `Authorization` switches, missing header, and repeated header.
+/// Total cleartext fixed-length `writev` replies counted on `daemon`'s own edge shards (isolated
+/// from concurrent tests running in the same process under `--test-threads > 1`).
+fn edge_fixed_writev_replies(daemon: &Daemon) -> u64 {
+  (0..daemon.shards().len())
+    .map(|partition| counts_on(daemon, partition).fixed_writev_replies)
+    .fold(0, u64::saturating_add)
+}
+
+/// Verifies keep-alive auth cache refuses credential switches, scheme swaps, single-byte token
+/// mutations, trailing spaces, missing headers, and repeated headers on the same socket.
 fn assert_keepalive_auth_switch(port: u16, hg_name: &str) {
   let owner_req = format!(
     "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n{}\r\n\r\n",
@@ -8742,6 +8752,12 @@ fn assert_keepalive_auth_switch(port: u16, hg_name: &str) {
   );
   let stranger_req = format!(
     "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {STRANGER_TOKEN}\r\n\r\n"
+  );
+  let altered_byte_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OWNER_TOKEN}x\r\n\r\n"
+  );
+  let scheme_swap_req = format!(
+    "GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {OWNER_TOKEN}\r\n\r\n"
   );
   let missing_req = format!("GET /{hg_name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n\r\n");
   let repeated_req = format!(
@@ -8751,6 +8767,10 @@ fn assert_keepalive_auth_switch(port: u16, hg_name: &str) {
   let mut conn = cleartext_client(port);
   for (req, expected) in [
     (&owner_req, 200u16),
+    (&owner_req, 200),
+    (&altered_byte_req, 401),
+    (&owner_req, 200),
+    (&scheme_swap_req, 400),
     (&owner_req, 200),
     (&stranger_req, 403),
     (&missing_req, 401),
@@ -9009,14 +9029,15 @@ fn warm_git_upload_pack_emits_early_head_when_unbuffered_and_writev_when_buffere
   assert_early_head_then_incremental_fetch(port, &git_name, &inc_body);
 
   // (b) Single-packet buffered POST ls-refs on warmed repo still frames fixed Content-Length + writev.
-  let writev_before = crate::vcs_http::fixed_writev_replies();
+  let writev_before = edge_fixed_writev_replies(&daemon);
   let (ls_head, ls_resp) = head_and_body(&mut seed, &ls_refs);
-  let writev_after = crate::vcs_http::fixed_writev_replies();
+  let writev_after = edge_fixed_writev_replies(&daemon);
   daemon.stop();
   assert_eq!(head_status_and_fixed(&ls_head), (200, true), "{ls_head}");
   assert!(!ls_resp.is_empty());
-  assert!(
-    writev_after > writev_before,
-    "buffered warm ls-refs must use fixed writev: {writev_before} -> {writev_after}"
+  assert_eq!(
+    writev_after,
+    writev_before + 1,
+    "buffered warm ls-refs must use fixed writev on this edge: {writev_before} -> {writev_after}"
   );
 }

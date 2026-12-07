@@ -106,6 +106,13 @@ pub enum StatusMode {
   /// head unsent past the client's read window). Nothing the service names after the decision can change the head; a
   /// failure after it ends the connection short of the reply's end, which the client reads as one.
   AtHead,
+  /// Like [`Self::AtHead`] when the request body is not yet buffered whole (headers-only, partial
+  /// fixed-length, or chunked uploads emit `200 OK` immediately so streaming clients never stall;
+  /// A-722, A-948), and resolved to [`Self::Streamed`] inside [`Connection::decide`] when the
+  /// complete fixed-length body (or no body) is already buffered in [`Connection::input`], enabling
+  /// exact `Content-Length` + cleartext `writev` for warm single-packet Git POSTs without making
+  /// `Streamed + defer` representable.
+  AtHeadUnlessBuffered,
   /// After the request's body: the service names it as its reply begins ([`Connection::reply_status`]), `200` when it
   /// names no other (Git LFS, A-629; Subversion's site, A-681).
   AfterBody,
@@ -967,6 +974,7 @@ impl Connection {
     let State::Decide { head_len, request } = self.state else {
       return;
     };
+    let body_buffered = self.request_body_buffered();
     self.parsed.clear_bounded();
     self.consume(head_len);
     match decision {
@@ -975,7 +983,14 @@ impl Connection {
         head_only,
         status,
         body_room,
-      } => self.serve(request, fields, (head_only, status, body_room)),
+      } => {
+        let mode = match status {
+          StatusMode::AtHeadUnlessBuffered if body_buffered => StatusMode::Streamed,
+          StatusMode::AtHeadUnlessBuffered => StatusMode::AtHead,
+          other => other,
+        };
+        self.serve(request, fields, (head_only, mode, body_room));
+      }
       Decision::ServeFixed {
         status,
         fields,
@@ -1338,7 +1353,9 @@ impl Connection {
       StatusMode::AfterBody => {
         valid_reason(status.reason) && (carries_content(status) || status.code == NO_CONTENT)
       }
-      StatusMode::Streamed | StatusMode::AtHead => status == Status::OK,
+      StatusMode::Streamed | StatusMode::AtHead | StatusMode::AtHeadUnlessBuffered => {
+        status == Status::OK
+      }
     };
     let length_ok = reply
       .fixed_len
@@ -1419,13 +1436,14 @@ impl Connection {
 
   /// Checks that emitting `len` wire body bytes stays within the fixed reply's announced
   /// `Content-Length` (or `0` for `HEAD` / bodyless statuses) and advances `reply.fixed_sent`
-  /// BEFORE any bytes are written. On overflow or overrun, aborts cleanly via
-  /// [`Self::abort_fixed_write`] and returns `false` so no overrun bytes are ever emitted onto a
+  /// BEFORE any bytes are written. On overflow or overrun, fails cleanly with `500 Internal Server
+  /// Error` when the response head has not yet been written (`!reply.started`), or aborts
+  /// immediately via [`Self::abort_fixed_write`] once started so no overrun bytes ever reach a
   /// keep-alive stream. Used uniformly by both TLS (`send_fixed_chunk`) and cleartext direct fixed
   /// writes.
   pub fn admit_fixed_chunk(&mut self, len: usize) -> bool {
     let Ok(add) = u64::try_from(len) else {
-      self.abort_fixed_write();
+      self.fail_or_abort_fixed();
       return false;
     };
     let State::Reply { reply, .. } = &mut self.state else {
@@ -1440,15 +1458,26 @@ impl Connection {
       0
     };
     let Some(next) = reply.fixed_sent.checked_add(add) else {
-      self.abort_fixed_write();
+      self.fail_or_abort_fixed();
       return false;
     };
     if next > expected {
-      self.abort_fixed_write();
+      self.fail_or_abort_fixed();
       return false;
     }
     reply.fixed_sent = next;
     true
+  }
+
+  /// Answers a clean `500 Internal Server Error` if the fixed reply's head has not been written
+  /// yet, or aborts immediately (dropping any staged cleartext head) once started.
+  fn fail_or_abort_fixed(&mut self) {
+    let started = matches!(&self.state, State::Reply { reply, .. } if reply.started);
+    if started {
+      self.abort_fixed_write();
+    } else {
+      self.fail(Status::INTERNAL_SERVER_ERROR);
+    }
   }
 
   /// Aborts an in-flight fixed-length reply (on socket write failure — including `HEAD` or

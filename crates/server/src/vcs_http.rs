@@ -416,13 +416,6 @@ pub(crate) trait Exchange {
   fn body_room(&self) -> Option<u64> {
     None
   }
-  /// Whether a [`StatusMode::AtHead`] reply may defer writing its head to [`StatusMode::Streamed`]
-  /// when the entire request body is already buffered in the connection (enabling exact
-  /// `Content-Length` + cleartext `writev` for warm cached single-packet Git POSTs without ever
-  /// stalling streaming clients waiting for `HTTP/1.1 200 OK` before sending their body).
-  fn defer_head_when_buffered(&self) -> bool {
-    false
-  }
   /// Takes one run of the request's body, its framing and coding removed.
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed>;
   /// The request's body has ended; `gone` resolves if its client goes while the service answers it.
@@ -744,28 +737,40 @@ pub(crate) fn store_unavailable<E>(unrecovered: Option<&'static str>) -> Decided
 /// routes challenge via `GitSite` (`401` with `WWW-Authenticate` and `LFS-Authenticate`) and every
 /// other request challenges via `SvnSite` (`401` with `WWW-Authenticate`), so nonexistent, private
 /// Subversion, and private Git repositories answer identically before authentication.
-/// Format: BLAKE3 key-derivation context domain-separating connection-local keep-alive
-/// `Authorization` header digests from every other BLAKE3 digest in the daemon.
-const KEEPALIVE_AUTH_DIGEST_CONTEXT: &str = "slates-http-keepalive-auth-v1";
+/// Per-process random 32-byte key for keyed BLAKE3 `Authorization` digests stored in [`LastProven`],
+/// preventing offline dictionary guessing against heap dumps. Drawn once from OS entropy via
+/// `aws_lc_rs::rand::fill`; returns `None` if OS entropy is unavailable so keep-alive auth caching
+/// fails closed and falls through to normal credential verification.
+fn keepalive_auth_key() -> Option<&'static [u8; blake3::KEY_LEN]> {
+  static KEY: std::sync::OnceLock<Option<[u8; blake3::KEY_LEN]>> = std::sync::OnceLock::new();
+  KEY
+    .get_or_init(|| {
+      let mut key = [0u8; blake3::KEY_LEN];
+      aws_lc_rs::rand::fill(&mut key).ok().map(|()| key)
+    })
+    .as_ref()
+}
 
-/// Computes a fixed-size 32-byte domain-separated BLAKE3 digest over the length-prefixed raw
-/// `Authorization` field bytes (including scheme and value) so idle keep-alive connections retain
-/// zero raw credentials in memory.
-fn keepalive_auth_digest(raw_auth: &[u8]) -> [u8; blake3::OUT_LEN] {
-  let mut hasher = blake3::Hasher::new_derive_key(KEEPALIVE_AUTH_DIGEST_CONTEXT);
+/// Computes a fixed-size 32-byte keyed BLAKE3 digest over the length-prefixed raw `Authorization`
+/// field bytes (including scheme and value) using this process's random key so idle keep-alive
+/// connections retain zero raw credentials and resist offline credential guessing against heap
+/// dumps. Returns `None` if OS entropy could not initialize the per-process key.
+fn keepalive_auth_digest(raw_auth: &[u8]) -> Option<[u8; blake3::OUT_LEN]> {
+  let key = keepalive_auth_key()?;
+  let mut hasher = blake3::Hasher::new_keyed(key);
   let len = u64::try_from(raw_auth.len()).unwrap_or(u64::MAX);
   hasher.update(&len.to_le_bytes());
   hasher.update(raw_auth);
-  *hasher.finalize().as_bytes()
+  Some(*hasher.finalize().as_bytes())
 }
 
 /// Connection-local cached credential proof for HTTP/1.1 keep-alive reuse: holds only a fixed-size
-/// domain-separated 32-byte BLAKE3 digest (zero raw credentials in memory), compared in constant
+/// per-process keyed 32-byte BLAKE3 digest (zero raw credentials in memory), compared in constant
 /// time via `blake3::Hash` equality (`constant_time_eq::constant_time_eq_32`), and synchronously
 /// invalidated in 0 ns via [`git::cache::credential_lease_live`] on credential or consumer
 /// revocation, edge restart, or wall-clock expiry.
 struct LastProven {
-  /// Domain-separated BLAKE3 digest of the proven `Authorization` header value bytes.
+  /// Per-process keyed BLAKE3 digest of the proven `Authorization` header value bytes.
   auth_digest: [u8; blake3::OUT_LEN],
   /// Proven principal and optional bearer expiry.
   proven: git::Proven,
@@ -818,14 +823,6 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Git(exchange) => exchange.body_room(),
       Self::Hg(exchange) => exchange.body_room(),
       Self::Svn(exchange) => exchange.body_room(),
-    }
-  }
-
-  fn defer_head_when_buffered(&self) -> bool {
-    match self {
-      Self::Git(exchange) => exchange.defer_head_when_buffered(),
-      Self::Hg(exchange) => exchange.defer_head_when_buffered(),
-      Self::Svn(exchange) => exchange.defer_head_when_buffered(),
     }
   }
 
@@ -1066,11 +1063,11 @@ fn exact_lfs_bare_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate
 
 impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
   /// Checks connection-local keep-alive `LastProven` against `raw_auth` (via constant-time
-  /// 32-byte domain-separated BLAKE3 digest equality) and live `EdgeCache` partition generations /
+  /// 32-byte keyed BLAKE3 digest equality) and live `EdgeCache` partition generations /
   /// wall-clock expiry before parsing or performing a shard-L1/DB lookup.
   fn try_keepalive_auth(&self, raw_auth: &[u8]) -> Option<git::Proven> {
     let last = self.last_proven.as_ref()?;
-    let presented = blake3::Hash::from(keepalive_auth_digest(raw_auth));
+    let presented = blake3::Hash::from(keepalive_auth_digest(raw_auth)?);
     if presented != blake3::Hash::from(last.auth_digest)
       || !git::cache::credential_lease_live(&last.lease, daemon_edge::wall_clock_ns)
     {
@@ -1112,9 +1109,10 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       Ok(tracked) => {
         if let Some(lease) = tracked.lease
           && raw_auth.len() <= slates_http::MAX_LINE
+          && let Some(auth_digest) = keepalive_auth_digest(raw_auth)
         {
           self.last_proven = Some(LastProven {
-            auth_digest: keepalive_auth_digest(raw_auth),
+            auth_digest,
             proven: tracked.proven.clone(),
             lease,
           });
@@ -2040,22 +2038,26 @@ fn arm_phase(
   tracker: &mut Tracker,
   phase: Phase,
 ) -> Result<(u64, Overdue), ()> {
-  let needs_rt = state
-    .with(|edge| edge.with_waits(|waits| tracker.needs_round_trip(phase, waits)))
-    .flatten()
-    .ok_or(())?;
-  if needs_rt {
-    let Ok(round_trip) = stream.round_trip() else {
-      let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
-      crate::fleet::count_refusal(NO_ROUND_TRIP);
-      return Err(());
-    };
-    tracker.set_round_trip(round_trip);
+  if !tracker.has_round_trip() {
+    let needs_rt = state
+      .with(|edge| edge.with_waits(|waits| tracker.needs_round_trip(phase, waits)))
+      .flatten()
+      .ok_or(())?;
+    if needs_rt {
+      let Ok(round_trip) = stream.round_trip() else {
+        let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
+        crate::fleet::count_refusal(NO_ROUND_TRIP);
+        return Err(());
+      };
+      tracker.set_round_trip(round_trip);
+    }
   }
   let now = now_ns();
-  let granularity_ns = state.with(|edge| edge.bounds.granularity_ns()).ok_or(())?;
   let deadline_ns = state
-    .with(|edge| edge.with_waits(|waits| tracker.deadline_ns(phase, now, granularity_ns, waits)))
+    .with(|edge| {
+      let granularity_ns = edge.bounds.granularity_ns();
+      edge.with_waits(|waits| tracker.deadline_ns(phase, now, granularity_ns, waits))
+    })
     .flatten()
     .ok_or(())?;
   Ok((deadline_ns, tracker.overdue(phase, deadline_ns)))
@@ -2253,11 +2255,19 @@ impl<S: Site> Parts<S> {
     }
   }
 
+  /// Records a whole-phase transition when `self.tracker` needs one, skipping no-op `EdgeState`
+  /// borrows on steady-state silence waits (`Phase::Body`, `Phase::Reply`, etc.).
+  fn observe_phase(&mut self, phase: Phase, at_ns: u64) {
+    if self.tracker.needs_observe(phase) {
+      let _ = self.learning(|tracker, waits| tracker.observe(phase, at_ns, waits));
+    }
+  }
+
   /// Writes what the engine has to send, within the phase's wait: its output lent, written, then handed back, so the
   /// connection's buffer is kept for the next turn and a long reply makes no allocation a run (A-830).
   async fn write(&mut self, connection: &mut Connection) -> Flow {
     let phase = connection.phase();
-    if waits::whole(phase) {
+    if self.tracker.needs_observe(phase) {
       let now = now_ns();
       let _ = self.learning(|tracker, waits| tracker.observe(phase, now, waits));
     }
@@ -2331,9 +2341,9 @@ impl<S: Site> Parts<S> {
   async fn read(&mut self, connection: &mut Connection) -> Flow {
     let phase = connection.phase();
     let started_ns = now_ns();
-    let _ = self.learning(|tracker, waits| tracker.observe(phase, started_ns, waits));
+    self.observe_phase(phase, started_ns);
     let mut receiving_ns = 0_u64;
-    let waited = self
+    let (waited, done_ns) = self
       .read_until_bytes(connection, phase, started_ns, &mut receiving_ns)
       .await;
     match waited {
@@ -2353,47 +2363,55 @@ impl<S: Site> Parts<S> {
         }
       }
     }
-    let now = now_ns();
     if phase == Phase::Handshake {
       // The edge's own work on the handshake (its key exchange, its signature, its records), which the client's share
       // of the handshake matches: added to the connection's first measurement while the handshake runs ([`waits`]).
-      self.tracker.worked(now.saturating_sub(receiving_ns));
+      self.tracker.worked(done_ns.saturating_sub(receiving_ns));
     }
     // The bytes may have ended a whole phase: the first byte of a request ends its idleness and begins its head.
     let after = connection.phase();
-    let _ = self.learning(|tracker, waits| tracker.observe(after, now, waits));
+    self.observe_phase(after, done_ns);
     Flow::Go
   }
 
-  /// Loops non-blocking `read_now_with` and lazily armed `wait_readable` until bytes or EOF arrive.
+  /// Loops non-blocking `read_now_with` and lazily armed `wait_readable` until bytes or EOF arrive,
+  /// returning `(waited, done_ns)` so callers reuse the completion timestamp without a redundant
+  /// clock read.
   async fn read_until_bytes(
     &mut self,
     connection: &mut Connection,
     phase: Phase,
     started_ns: u64,
     receiving_ns: &mut u64,
-  ) -> (Waited<usize>, bool) {
+  ) -> ((Waited<usize>, bool), u64) {
     let mut marked = false;
     let mut armed = None;
+    let time_handshake = phase == Phase::Handshake;
     loop {
       match self.socket.read_now_with(|bytes| {
-        *receiving_ns = now_ns();
+        if time_handshake {
+          *receiving_ns = now_ns();
+        }
         connection.receive(bytes);
       }) {
         Ok(Some(value)) => {
+          let done_ns = now_ns();
           return (
-            Waited::Done {
-              value,
-              waited_ns: now_ns().saturating_sub(started_ns),
-            },
-            marked,
+            (
+              Waited::Done {
+                value,
+                waited_ns: done_ns.saturating_sub(started_ns),
+              },
+              marked,
+            ),
+            done_ns,
           );
         }
-        Err(_) => return (Waited::Failed, marked),
+        Err(_) => return ((Waited::Failed, marked), 0),
         Ok(None) => {}
       }
       let Ok((deadline_ns, overdue)) = self.arm_once(&mut armed, phase) else {
-        return (Waited::Failed, marked);
+        return ((Waited::Failed, marked), 0);
       };
       let (state, slot) = (self.state, self.slot);
       let service = &mut self.service;
@@ -2409,8 +2427,8 @@ impl<S: Site> Parts<S> {
       };
       match awaited(self.socket.stream.wait_readable(), deadline_ns, marker).await {
         Ok((Ok(()), was_overdue)) => marked |= was_overdue,
-        Ok((Err(_), was_overdue)) => return (Waited::Failed, marked | was_overdue),
-        Err(_) => return (Waited::Failed, marked),
+        Ok((Err(_), was_overdue)) => return ((Waited::Failed, marked | was_overdue), 0),
+        Err(_) => return ((Waited::Failed, marked), 0),
       }
     }
   }
@@ -2512,14 +2530,6 @@ impl<S: Site> Parts<S> {
         length,
       });
     } else {
-      let status = if status == StatusMode::AtHead
-        && connection.request_body_buffered()
-        && exchange.defer_head_when_buffered()
-      {
-        StatusMode::Streamed
-      } else {
-        status
-      };
       let body_room = exchange.body_room();
       self.service = Some(Started {
         exchange,
@@ -2733,8 +2743,9 @@ impl<S: Site> Parts<S> {
   /// Writes `[head]` (`HEAD`/empty via `write_all`) or `[head, first, second]` in one vectored
   /// `writev` syscall directly from borrowed cached buffers without copying into
   /// `Connection::output`. Validates body length via [`Connection::admit_fixed_chunk`] BEFORE
-  /// emitting any wire bytes, aborts explicitly on write failure (including `HEAD`), and counts
-  /// `fixed_writev_replies` strictly on completed vectored writes.
+  /// emitting any wire bytes (answering a clean `500 Internal Server Error` on pre-head overrun),
+  /// aborts explicitly on write failure (including `HEAD`), and counts `fixed_writev_replies`
+  /// strictly on completed vectored writes.
   async fn reply_fixed_slices(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
     if !connection.admit_fixed_chunk(self.fixed_slices_body_len()) {
       self.service = None;
@@ -2830,7 +2841,8 @@ impl<S: Site> Parts<S> {
   }
 
   /// Admits and transmits one buffered chunk in `self.reply`, returning `Some(flow)` on pre-write
-  /// length overrun or socket write failure so the caller exits immediately.
+  /// length overrun (clean `500 Internal Server Error` before the head is written, or immediate
+  /// abort once started) or socket write failure so the caller exits immediately.
   async fn emit_fixed_chunk(
     &mut self,
     connection: &mut Connection,
@@ -3053,7 +3065,7 @@ impl<S: Site> Parts<S> {
   async fn drain(&mut self) -> Why {
     loop {
       let started_ns = now_ns();
-      let _ = self.learning(|tracker, waits| tracker.observe(Phase::Drain, started_ns, waits));
+      self.observe_phase(Phase::Drain, started_ns);
       let waited = self.drain_read_once(started_ns).await;
       match self.settle(Phase::Drain, waited) {
         Ok(0) => {

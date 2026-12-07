@@ -1233,7 +1233,8 @@ const LARGE_FIXED_BYTES: usize = 4 << 20;
 const LARGE_FIXED_CHUNK: usize = 64 << 10;
 
 /// Fixed-length test exchange exercising contiguous borrowed slices (`writev`), multi-chunk
-/// streaming (`[head, chunk_0]` `writev` + raw chunks), and a hostile over-length chunk stream.
+/// streaming (`[head, chunk_0]` `writev` + raw chunks), and hostile over-length replies (both
+/// post-head chunk overrun and pre-head slice / first-chunk overrun).
 enum FixedReplyExchange {
   /// Contiguous slice answered via `fixed_reply_slices()`.
   Slices { body: Vec<u8>, sent: bool },
@@ -1241,6 +1242,10 @@ enum FixedReplyExchange {
   Chunked { total: usize, sent: usize },
   /// Multi-chunk stream announcing 8 bytes, emitting `b"abcd"` then overrunning with `b"efghij"`.
   Overrun { step: u8 },
+  /// Contiguous slice announcing 4 bytes while returning a 14-byte slice (pre-head violation).
+  OverrunSlices,
+  /// Multi-chunk stream announcing 4 bytes while emitting a 14-byte first chunk (pre-head violation).
+  OverrunFirstChunk,
 }
 
 impl Exchange for FixedReplyExchange {
@@ -1261,6 +1266,7 @@ impl Exchange for FixedReplyExchange {
       Self::Slices { body, sent: false } => u64::try_from(body.len()).ok(),
       Self::Chunked { total, sent: 0 } => u64::try_from(*total).ok(),
       Self::Overrun { step: 0 } => Some(8),
+      Self::OverrunSlices | Self::OverrunFirstChunk => Some(4),
       _ => None,
     }
   }
@@ -1268,6 +1274,7 @@ impl Exchange for FixedReplyExchange {
   fn fixed_reply_slices(&self) -> Option<(&[u8], &[u8])> {
     match self {
       Self::Slices { body, sent: false } => Some((body.as_slice(), &[])),
+      Self::OverrunSlices => Some((b"too-long-slice", &[])),
       _ => None,
     }
   }
@@ -1301,12 +1308,17 @@ impl Exchange for FixedReplyExchange {
           Ok(false)
         }
       },
+      Self::OverrunSlices | Self::OverrunFirstChunk => {
+        out.extend_from_slice(b"too-long-chunk");
+        Ok(false)
+      }
     }
   }
 }
 
 /// Site serving `/small` (contiguous fixed slice), `/large` (`4 MiB` multi-chunk fixed),
-/// `/close` (contiguous fixed slice), and `/overrun` (hostile over-length fixed chunk stream).
+/// `/close` (contiguous fixed slice), `/overrun` (post-head chunk overrun), `/overrun-slices`
+/// (pre-head slice overrun), and `/overrun-first-chunk` (pre-head first-chunk overrun).
 struct FixedSite;
 
 impl Site for FixedSite {
@@ -1323,6 +1335,8 @@ impl Site for FixedSite {
         sent: 0,
       },
       b"/overrun" => FixedReplyExchange::Overrun { step: 0 },
+      b"/overrun-slices" => FixedReplyExchange::OverrunSlices,
+      b"/overrun-first-chunk" => FixedReplyExchange::OverrunFirstChunk,
       b"/close" => FixedReplyExchange::Slices {
         body: b"closing-now".to_vec(),
         sent: false,
@@ -1600,16 +1614,40 @@ fn cleartext_fixed_chunk_overrun_aborts_before_emitting_excess_bytes() {
   );
 }
 
-/// R1 P3 (`no-leaked-secrets`): Do: compute `keepalive_auth_digest` over identical inputs, scheme
-/// changes, length changes, and single-byte changes, and compare against a bare unkeyed BLAKE3.
-/// Expect: deterministic 32-byte digest distinct from bare BLAKE3 and sensitive to scheme, length,
-/// and every input byte.
+/// R2 Nit 4 (`fail-safely`): Do: issue cleartext requests to both `/overrun-slices` (slice body
+/// exceeds announced `fixed_reply_len` before head emission) and `/overrun-first-chunk` (first
+/// streamed chunk exceeds announced `fixed_reply_len` before head emission).
+/// Expect: both answer cleanly with `HTTP/1.1 500 Internal Server Error` (`Content-Length: 0`,
+/// `Connection: close`) instead of silent socket abort, leaving `fixed_writev_replies == 0` and
+/// `serving == 0`.
 #[test]
-fn keepalive_auth_digest_is_domain_separated_and_sensitive_to_scheme_length_and_bits() {
-  let bearer = super::keepalive_auth_digest(b"Bearer token-alpha");
-  assert_eq!(bearer, super::keepalive_auth_digest(b"Bearer token-alpha"));
-  assert_ne!(bearer, *blake3::hash(b"Bearer token-alpha").as_bytes());
-  assert_ne!(bearer, super::keepalive_auth_digest(b"Basic token-alpha"));
-  assert_ne!(bearer, super::keepalive_auth_digest(b"Bearer token-alphb"));
-  assert_ne!(bearer, super::keepalive_auth_digest(b"Bearer token-alpha "));
+fn cleartext_fixed_pre_head_overrun_answers_500_for_both_slices_and_chunks() {
+  let expected =
+    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  for path in ["/overrun-slices", "/overrun-first-chunk"] {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: edge\r\n\r\n");
+    let (raw_wire, seen) = served_with(
+      TWO_SEATS,
+      None,
+      || FixedSite,
+      move |address| {
+        let mut stream = connect(address);
+        stream.write_all(request.as_bytes()).expect("send request");
+        let mut wire = Vec::new();
+        let _ = stream.read_to_end(&mut wire);
+        wire
+      },
+    );
+    assert_eq!(
+      raw_wire.as_slice(),
+      expected.as_slice(),
+      "pre-head overrun on {path} must answer clean 500: {:?}",
+      String::from_utf8_lossy(&raw_wire)
+    );
+    assert_eq!(
+      (seen.counts.fixed_writev_replies, seen.serving),
+      (0, 0),
+      "path={path}"
+    );
+  }
 }

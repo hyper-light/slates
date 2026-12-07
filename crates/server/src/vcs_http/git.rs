@@ -484,9 +484,6 @@ impl<U: GitServices, R: GitServices> GitServices for Halves<U, R> {
 pub(crate) struct GitExchange<E> {
   /// The prelude not yet given: `# service=<service>` and a flush for v0 and v1, nothing else.
   prelude: Vec<u8>,
-  /// Whether a [`StatusMode::AtHead`] reply may defer writing its head to [`StatusMode::Streamed`]
-  /// when the entire request body is already buffered (warm `POST /git-upload-pack` only).
-  defer_head_when_buffered: bool,
   /// The service's exchange.
   service: E,
 }
@@ -494,10 +491,6 @@ pub(crate) struct GitExchange<E> {
 impl<E: Exchange> Exchange for GitExchange<E> {
   fn body_room(&self) -> Option<u64> {
     self.service.body_room()
-  }
-
-  fn defer_head_when_buffered(&self) -> bool {
-    self.defer_head_when_buffered
   }
 
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
@@ -708,13 +701,6 @@ impl<E: Exchange, L: LfsService> Exchange for SiteExchange<E, L> {
     match self {
       SiteExchange::Git(git) => git.body_room(),
       SiteExchange::Lfs(lfs) => lfs.body_room(),
-    }
-  }
-
-  fn defer_head_when_buffered(&self) -> bool {
-    match self {
-      SiteExchange::Git(git) => git.defer_head_when_buffered(),
-      SiteExchange::Lfs(_) => false,
     }
   }
 
@@ -1275,30 +1261,28 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       Reply::Result(asked.service)
     };
     // `GET /info/refs?service=git-upload-pack` is bodyless and always uses `StatusMode::Streamed`
-    // (`Content-Length` + cleartext `writev`). `POST /git-upload-pack` keeps `StatusMode::AtHead`
-    // so headers-only streaming callers receive `HTTP/1.1 200 OK` before sending their POST body
-    // (A-722, A-948), and opts into deferring to `StatusMode::Streamed` ONLY when the repository
-    // has fresh cached refs AND the entire fixed request body is already buffered in the edge.
+    // (`Content-Length` + cleartext `writev`). Warm `POST /git-upload-pack` uses
+    // `StatusMode::AtHeadUnlessBuffered` so unbuffered/chunked streaming callers still receive
+    // `HTTP/1.1 200 OK` before sending their POST body (A-722, A-948), while complete single-packet
+    // fixed POSTs defer to `StatusMode::Streamed` inside `Connection::decide` for exact
+    // `Content-Length` + cleartext `writev`.
     let status = if asked.service == Service::UploadPack && asked.advertise {
       StatusMode::Streamed
+    } else if asked.service == Service::UploadPack
+      && self
+        .repositories
+        .has_fresh_git_read_cache(&asked.repository)
+    {
+      StatusMode::AtHeadUnlessBuffered
     } else {
       StatusMode::AtHead
     };
-    let defer_head_when_buffered = asked.service == Service::UploadPack
-      && !asked.advertise
-      && self
-        .repositories
-        .has_fresh_git_read_cache(&asked.repository);
     Decided {
       answer: Answer::Serve {
         fields: owned(&http::reply_fields(reply)),
         head_only: asked.head_only,
         status,
-        exchange: SiteExchange::Git(GitExchange {
-          prelude,
-          defer_head_when_buffered,
-          service,
-        }),
+        exchange: SiteExchange::Git(GitExchange { prelude, service }),
       },
       proven: true,
     }
