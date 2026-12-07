@@ -4273,3 +4273,893 @@ fn a_streams_gathering_row_cost_does_not_collapse_to_one_row_per_step_on_sealed_
     "gathering collapsed to 1 row/step (median={median}, sample={budget_rows:?})"
   );
 }
+
+mod r1_regression {
+  use std::collections::BTreeMap;
+
+  use slates_vcs::{ContentId, ContentStore, NewRow};
+
+  use super::{Indexed, State, hex};
+  use crate::bundle2::Bundle2;
+  use crate::changegroup::{Changegroup, Version};
+  use crate::index::{HgIndex, Log, NewChangeset, NewRevision, ToSize};
+  use crate::push::intake::{CHANGELOG_PATH, MANIFEST_PATH};
+  use crate::render::{StepCopy, StoredPlace, StoredRevision, Streaming, Want};
+  use crate::revlog_chunk::{self, Pass};
+  use crate::serve::Refusal;
+  use crate::serve::getbundle::{Answering, Asked, Given};
+  use crate::{Admission, NULL_NODE, Node, delta, node};
+
+  struct RepoFixture {
+    store: ContentStore,
+    index: HgIndex,
+    cs_nodes: Vec<Node>,
+    objects: Vec<ContentId>,
+    rows: BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    texts: BTreeMap<[u8; 32], Vec<u8>>,
+  }
+
+  struct FixtureSpec {
+    commits: usize,
+    body_len: usize,
+    window: usize,
+    chunk_stored: bool,
+    cs_deltas: bool,
+    skip_manifest_rev: Option<usize>,
+    cs_flags: u16,
+  }
+
+  fn big_room() -> Admission {
+    Admission::new(64 * 1024 * 1024)
+  }
+
+  fn record_stored_row(
+    fixture: &mut RepoFixture,
+    (log_path, rev_node): (&[u8], Node),
+    (text, prev_text): (&[u8], Option<&[u8]>),
+    (chunk_stored, make_delta): (bool, bool),
+  ) {
+    let text_id = ContentId::of(text).0;
+    fixture.texts.insert(text_id, text.to_vec());
+    let (base, plain) = match (make_delta, prev_text) {
+      (true, Some(prev)) => {
+        let mut encoded = Vec::new();
+        delta::encode_lines(prev, text, &mut encoded).unwrap();
+        (Some(ContentId::of(prev).0), encoded)
+      }
+      _ => (None, text.to_vec()),
+    };
+    let stored_bytes = if chunk_stored {
+      let mut chunk = Vec::new();
+      revlog_chunk::chunk(&plain, Pass::Send, &mut chunk).unwrap();
+      chunk
+    } else {
+      plain
+    };
+    let payload = ContentId::of(&stored_bytes).0;
+    let len = u64::try_from(stored_bytes.len()).unwrap();
+    fixture.chunks.insert(payload, stored_bytes);
+    fixture.rows.insert(
+      (log_path.to_vec(), rev_node),
+      StoredRevision {
+        text: text_id,
+        base,
+        place: StoredPlace {
+          payload,
+          offset: 0,
+          len,
+          chunk: chunk_stored,
+        },
+      },
+    );
+  }
+
+  fn make_file_text(rev: usize, body_len: usize) -> Vec<u8> {
+    let mut text = format!("commit-{rev:04}:").into_bytes();
+    for idx in 0..body_len {
+      let ch = u8::try_from((rev * 13 + idx * 7) % 26).unwrap();
+      text.push(b'a' + ch);
+    }
+    text.push(b'\n');
+    text
+  }
+
+  struct PrevCommit {
+    cs_node: Node,
+    mf_node: Node,
+    file_node: Node,
+    cs_text: Option<Vec<u8>>,
+    mf_text: Option<Vec<u8>>,
+    file_text: Option<Vec<u8>>,
+  }
+
+  fn append_one_commit(
+    fixture: &mut RepoFixture,
+    spec: &FixtureSpec,
+    rev: usize,
+    prev: &mut PrevCommit,
+  ) {
+    let ftext = make_file_text(rev, spec.body_len);
+    let fnode = node::compute(&prev.file_node, &NULL_NODE, &ftext).unwrap();
+    let f_id = fixture.store.put_object(&ftext).unwrap();
+    let mf_text = format!("f.txt\0{}\n", hex(&fnode)).into_bytes();
+    let mf_node = node::compute(&prev.mf_node, &NULL_NODE, &mf_text).unwrap();
+    let mf_id = fixture.store.put_object(&mf_text).unwrap();
+    let cs_text = format!(
+      "{}\nreviewer\n{rev} 0\nf.txt\n\ncommit {rev:04} {}\n",
+      hex(&mf_node),
+      "x".repeat(spec.body_len),
+    )
+    .into_bytes();
+    let cs_node = node::compute(&prev.cs_node, &NULL_NODE, &cs_text).unwrap();
+    let cs_id = fixture.store.put_object(&cs_text).unwrap();
+    fixture
+      .index
+      .append_changesets(
+        &mut fixture.store,
+        &[NewChangeset {
+          node: cs_node,
+          p1: prev.cs_node,
+          p2: NULL_NODE,
+          flags: spec.cs_flags,
+          len: u64::try_from(cs_text.len()).unwrap(),
+          text: cs_id,
+          manifest: mf_node,
+          closed: false,
+          branch: b"default",
+        }],
+      )
+      .unwrap();
+    if spec.skip_manifest_rev != Some(rev) {
+      fixture
+        .index
+        .append_revisions(
+          &mut fixture.store,
+          Log::Manifest,
+          &[NewRevision {
+            node: mf_node,
+            p1: prev.mf_node,
+            p2: NULL_NODE,
+            link: cs_node,
+            flags: 0,
+            len: u64::try_from(mf_text.len()).unwrap(),
+            bytes: mf_id,
+            block: None,
+          }],
+        )
+        .unwrap();
+    }
+    fixture
+      .index
+      .append_revisions(
+        &mut fixture.store,
+        Log::File(b"f.txt"),
+        &[NewRevision {
+          node: fnode,
+          p1: prev.file_node,
+          p2: NULL_NODE,
+          link: cs_node,
+          flags: 0,
+          len: u64::try_from(ftext.len()).unwrap(),
+          bytes: f_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+    record_stored_row(
+      fixture,
+      (CHANGELOG_PATH, cs_node),
+      (&cs_text, prev.cs_text.as_deref()),
+      (spec.chunk_stored, spec.cs_deltas),
+    );
+    record_stored_row(
+      fixture,
+      (MANIFEST_PATH, mf_node),
+      (&mf_text, prev.mf_text.as_deref()),
+      (spec.chunk_stored, true),
+    );
+    record_stored_row(
+      fixture,
+      (b"f.txt", fnode),
+      (&ftext, prev.file_text.as_deref()),
+      (spec.chunk_stored, true),
+    );
+    fixture.cs_nodes.push(cs_node);
+    fixture.objects.extend([cs_id, mf_id, f_id]);
+    prev.cs_node = cs_node;
+    prev.cs_text = Some(cs_text);
+    if spec.skip_manifest_rev != Some(rev) {
+      prev.mf_node = mf_node;
+      prev.mf_text = Some(mf_text);
+    }
+    prev.file_node = fnode;
+    prev.file_text = Some(ftext);
+  }
+
+  fn build_fixture(spec: &FixtureSpec) -> RepoFixture {
+    let mut fixture = RepoFixture {
+      store: ContentStore::new(32 * 1024 * 1024, spec.window).unwrap(),
+      index: HgIndex::new(),
+      cs_nodes: Vec::new(),
+      objects: Vec::new(),
+      rows: BTreeMap::new(),
+      chunks: BTreeMap::new(),
+      texts: BTreeMap::new(),
+    };
+    let mut prev = PrevCommit {
+      cs_node: NULL_NODE,
+      mf_node: NULL_NODE,
+      file_node: NULL_NODE,
+      cs_text: None,
+      mf_text: None,
+      file_text: None,
+    };
+    for rev in 0..spec.commits {
+      append_one_commit(&mut fixture, spec, rev, &mut prev);
+    }
+    fixture
+  }
+
+  fn let_go_all(fixture: &mut RepoFixture) {
+    let mut freed = 0_u64;
+    for id in &fixture.objects {
+      freed = freed.saturating_add(fixture.store.let_go_object_landed(id, &|_| None).0);
+    }
+    assert!(freed > 0, "expected let_go_object_landed to free objects");
+  }
+
+  fn answer_wants(answering: &mut Answering, fixture: &RepoFixture) {
+    while let Some(want) = answering.wants().cloned() {
+      match want {
+        Want::Rows { logs } => {
+          let out = logs
+            .iter()
+            .map(|(path, nodes)| {
+              nodes
+                .iter()
+                .map(|n| fixture.rows.get(&(path.clone(), *n)).copied())
+                .collect()
+            })
+            .collect();
+          answering.give(Given::Rows(out));
+        }
+        Want::Chunks { places } => {
+          let out = places
+            .iter()
+            .map(|p| fixture.chunks.get(&p.payload).cloned().unwrap_or_default())
+            .collect();
+          answering.give(Given::Chunks(out));
+        }
+        Want::Texts { texts: asked, most } => give_texts(answering, fixture, &asked, most),
+      }
+    }
+  }
+
+  fn give_texts(answering: &mut Answering, fixture: &RepoFixture, asked: &[[u8; 32]], most: u64) {
+    let mut total = 0_u64;
+    let mut out = Vec::new();
+    for id in asked {
+      let text = fixture.texts.get(id).cloned().unwrap_or_default();
+      total = total.saturating_add(u64::try_from(text.len()).unwrap());
+      if total > most {
+        answering.give(Given::TextsPast);
+        return;
+      }
+      out.push(text);
+    }
+    answering.give(Given::Texts(out));
+  }
+
+  fn drive_turns(
+    answering: &mut Answering,
+    view: &Indexed<'_>,
+    fixture: &RepoFixture,
+    turn_room: u64,
+  ) -> Result<Vec<u8>, Refusal> {
+    let mut wire = Vec::new();
+    for _ in 0..10_000 {
+      answer_wants(answering, fixture);
+      let mut room = Admission::new(turn_room);
+      if !answering.step(view, &mut room, &mut wire)? {
+        return Ok(wire);
+      }
+    }
+    Err(Refusal::Store {
+      what: "exceeded turn bound",
+    })
+  }
+
+  fn decode_cg_from_bundle(wire: &[u8]) -> (Version, Changegroup<'static>) {
+    let bundle = Bundle2::decode(wire, &mut big_room()).unwrap();
+    let (idx, part) = bundle
+      .top_level()
+      .find(|(_, part)| part.is(b"changegroup"))
+      .expect("changegroup part");
+    let version = Version::from_part_param(part.param(b"version")).unwrap();
+    let payload = bundle.payload_bytes(idx, &mut big_room()).unwrap();
+    let leaked: &'static [u8] = Box::leak(payload.into_boxed_slice());
+    let cg = Changegroup::decode(leaked, version, &mut big_room()).unwrap();
+    (version, cg)
+  }
+
+  fn default_state() -> State<'static> {
+    State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    }
+  }
+
+  /// W6-HG-CG R1 repro1: `Answering::step_walk` coalescing on `Named` pulls under bounded
+  /// `turn_room < StepCopy.bytes` must never drop `self.named` or partially mutate `seen_*` on
+  /// `PastAdmission`. Expect complete, decodable changegroup with all 9 changesets, 9 manifests,
+  /// and 1 file group.
+  #[test]
+  fn r1_repro1_named_pull_bounded_turn_room_stays_complete_and_atomic() {
+    let fixture = build_fixture(&FixtureSpec {
+      commits: 10,
+      body_len: 128,
+      window: 64 * 1024,
+      chunk_stored: false,
+      cs_deltas: false,
+      skip_manifest_rev: None,
+      cs_flags: 0,
+    });
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      default_state(),
+      (StepCopy::unlearned(94_797, 128), &mut big_room()),
+    )
+    .unwrap();
+    let heads = hex(fixture.cs_nodes.last().unwrap());
+    let common = hex(&fixture.cs_nodes[0]);
+    let asked = Asked {
+      heads: heads.as_bytes(),
+      common: common.as_bytes(),
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+    let wire = drive_turns(&mut answering, &view, &fixture, 1024).unwrap();
+    let (_, cg) = decode_cg_from_bundle(&wire);
+    assert_eq!(cg.changelog.len(), 9);
+    assert_eq!(cg.manifests.len(), 9);
+    assert_eq!(cg.files.len(), 1);
+    assert_eq!(cg.files[0].revisions.len(), 9);
+  }
+
+  /// W6-HG-CG R1 repro2: chunk-stored (`place.chunk == true`) clones and pulls under bounded
+  /// `turn_room < StepCopy.bytes` must yield cleanly on `PastAdmission` instead of failing with
+  /// `Refusal::Store`, while a genuinely corrupt chunk still refuses with `Refusal::Store`.
+  #[test]
+  fn r1_repro2_chunk_stored_clone_and_pull_under_bounded_turn_room() {
+    let mut fixture = build_fixture(&FixtureSpec {
+      commits: 12,
+      body_len: 400,
+      window: 4096,
+      chunk_stored: true,
+      cs_deltas: true,
+      skip_manifest_rev: None,
+      cs_flags: 0,
+    });
+    let_go_all(&mut fixture);
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      default_state(),
+      (StepCopy::unlearned(94_797, 128), &mut big_room()),
+    )
+    .unwrap();
+    let clone_asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut clone_ans = Answering::begin(&view, &clone_asked, &mut big_room()).unwrap();
+    let clone_wire = drive_turns(&mut clone_ans, &view, &fixture, 1800).unwrap();
+    let (_, clone_cg) = decode_cg_from_bundle(&clone_wire);
+    assert_eq!(clone_cg.changelog.len(), 12);
+    assert_eq!(clone_cg.manifests.len(), 12);
+    assert_eq!(clone_cg.files.len(), 1);
+
+    let heads = hex(fixture.cs_nodes.last().unwrap());
+    let common = hex(&fixture.cs_nodes[0]);
+    let pull_asked = Asked {
+      heads: heads.as_bytes(),
+      common: common.as_bytes(),
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut pull_ans = Answering::begin(&view, &pull_asked, &mut big_room()).unwrap();
+    let pull_wire = drive_turns(&mut pull_ans, &view, &fixture, 1800).unwrap();
+    let (_, pull_cg) = decode_cg_from_bundle(&pull_wire);
+    assert_eq!(pull_cg.changelog.len(), 11);
+    assert_eq!(pull_cg.manifests.len(), 11);
+    assert_eq!(pull_cg.files.len(), 1);
+
+    // Corrupt a chunk header: must still refuse with Refusal::Store, never PastAdmission.
+    if let Some(first_chunk) = fixture.chunks.values_mut().next() {
+      *first_chunk = vec![b'?', 0x01, 0x02, 0x03];
+    }
+    let mut corrupt_ans = Answering::begin(&view, &clone_asked, &mut big_room()).unwrap();
+    let err = drive_turns(&mut corrupt_ans, &view, &fixture, 64 * 1024).unwrap_err();
+    assert!(matches!(err, Refusal::Store { .. }), "got {err:?}");
+  }
+
+  /// W6-HG-CG R1 repro4: a stored-delta changeset whose manifest is missing from `HgIndex` must
+  /// refuse with `Refusal::Store { what: "a manifest revision" }`, never emit a broken changegroup.
+  #[test]
+  fn r1_repro4_stored_delta_changeset_refuses_missing_manifest() {
+    let mut fixture = build_fixture(&FixtureSpec {
+      commits: 8,
+      body_len: 300,
+      window: 4096,
+      chunk_stored: false,
+      cs_deltas: true,
+      skip_manifest_rev: Some(2),
+      cs_flags: 0,
+    });
+    let_go_all(&mut fixture);
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      default_state(),
+      (StepCopy::unlearned(u64::MAX, 128), &mut big_room()),
+    )
+    .unwrap();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+      ..Asked::default()
+    };
+    let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+    let err = drive_turns(&mut answering, &view, &fixture, 64 * 1024 * 1024).unwrap_err();
+    assert_eq!(
+      err,
+      Refusal::Store {
+        what: "a manifest revision",
+      }
+    );
+  }
+
+  struct InlineStreamFixture {
+    store: ContentStore,
+    index: HgIndex,
+    rows: BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: BTreeMap<[u8; 32], Vec<u8>>,
+  }
+
+  fn add_sized_chunk(
+    fixture: &mut InlineStreamFixture,
+    log: Log<'_>,
+    log_path: &[u8],
+    rev_node: Node,
+    text: &[u8],
+  ) {
+    let mut chunk = Vec::new();
+    revlog_chunk::chunk(text, Pass::Send, &mut chunk).unwrap();
+    let len = u32::try_from(chunk.len()).unwrap();
+    let payload = ContentId::of(&chunk).0;
+    fixture.chunks.insert(payload, chunk);
+    fixture.rows.insert(
+      (log_path.to_vec(), rev_node),
+      StoredRevision {
+        text: ContentId::of(text).0,
+        base: None,
+        place: StoredPlace {
+          payload,
+          offset: 0,
+          len: u64::from(len),
+          chunk: true,
+        },
+      },
+    );
+    fixture
+      .index
+      .keep_sized(
+        &mut fixture.store,
+        log,
+        ToSize {
+          from: 0,
+          lengths: &[len],
+          streamable: true,
+        },
+      )
+      .unwrap();
+  }
+
+  fn build_inline_stream_fixture(num_files: usize) -> InlineStreamFixture {
+    let mut fixture = InlineStreamFixture {
+      store: ContentStore::new(16 * 1024 * 1024, 64 * 1024).unwrap(),
+      index: HgIndex::new(),
+      rows: BTreeMap::new(),
+      chunks: BTreeMap::new(),
+    };
+    let mut mf_text = Vec::new();
+    let mut entries = Vec::new();
+    for idx in 0..num_files {
+      let path = format!("f{idx:02}.txt").into_bytes();
+      let ftext = format!("small inline file {idx:02}\n").into_bytes();
+      let fnode = node::compute(&NULL_NODE, &NULL_NODE, &ftext).unwrap();
+      let fid = fixture.store.put_object(&ftext).unwrap();
+      mf_text.extend_from_slice(&path);
+      mf_text.push(0);
+      mf_text.extend_from_slice(hex(&fnode).as_bytes());
+      mf_text.push(b'\n');
+      entries.push((path, fnode, ftext, fid));
+    }
+    let mf_node = node::compute(&NULL_NODE, &NULL_NODE, &mf_text).unwrap();
+    let mf_id = fixture.store.put_object(&mf_text).unwrap();
+    let cs_text = format!("{}\nreviewer\n0 0\n\ninitial\n", hex(&mf_node)).into_bytes();
+    let cs_node = node::compute(&NULL_NODE, &NULL_NODE, &cs_text).unwrap();
+    let cs_id = fixture.store.put_object(&cs_text).unwrap();
+    fixture
+      .index
+      .append_changesets(
+        &mut fixture.store,
+        &[NewChangeset {
+          node: cs_node,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          flags: 0,
+          len: u64::try_from(cs_text.len()).unwrap(),
+          text: cs_id,
+          manifest: mf_node,
+          closed: false,
+          branch: b"default",
+        }],
+      )
+      .unwrap();
+    fixture
+      .index
+      .append_revisions(
+        &mut fixture.store,
+        Log::Manifest,
+        &[NewRevision {
+          node: mf_node,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          link: cs_node,
+          flags: 0,
+          len: u64::try_from(mf_text.len()).unwrap(),
+          bytes: mf_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+    for (path, fnode, ftext, fid) in &entries {
+      fixture
+        .index
+        .append_revisions(
+          &mut fixture.store,
+          Log::File(path),
+          &[NewRevision {
+            node: *fnode,
+            p1: NULL_NODE,
+            p2: NULL_NODE,
+            link: cs_node,
+            flags: 0,
+            len: u64::try_from(ftext.len()).unwrap(),
+            bytes: *fid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      add_sized_chunk(&mut fixture, Log::File(path), path, *fnode, ftext);
+    }
+    add_sized_chunk(
+      &mut fixture,
+      Log::Manifest,
+      MANIFEST_PATH,
+      mf_node,
+      &mf_text,
+    );
+    add_sized_chunk(
+      &mut fixture,
+      Log::Changelog,
+      CHANGELOG_PATH,
+      cs_node,
+      &cs_text,
+    );
+    fixture
+  }
+
+  fn run_stream_with_budget(
+    fixture: &InlineStreamFixture,
+    budget: u64,
+    turn_room: u64,
+  ) -> (Vec<u8>, u64) {
+    let mut streaming = Streaming::v2();
+    streaming.set_step_copy(StepCopy::unlearned(budget, 128));
+    let mut out = Vec::new();
+    let mut index_emit_steps = 0_u64;
+    loop {
+      while let Some(want) = streaming.wants().cloned() {
+        match want {
+          Want::Rows { logs } => {
+            let rows = logs
+              .iter()
+              .map(|(p, ns)| {
+                ns.iter()
+                  .map(|n| fixture.rows.get(&(p.clone(), *n)).copied())
+                  .collect()
+              })
+              .collect();
+            streaming.give_rows(rows);
+          }
+          Want::Chunks { places } => {
+            let chunks = places
+              .iter()
+              .map(|p| fixture.chunks[&p.payload].clone())
+              .collect();
+            streaming.give_chunks(chunks);
+          }
+          Want::Texts { .. } => panic!("unexpected Want::Texts"),
+        }
+      }
+      let before_out = out.len();
+      let mut room = Admission::new(turn_room);
+      let more = streaming
+        .step(&fixture.index, &fixture.store, &mut room, &mut out)
+        .unwrap();
+      if out.len() > before_out {
+        assert!(
+          streaming.wants().is_none(),
+          "step wrote bytes and also set wants()"
+        );
+      }
+      let tally = streaming.take_tally();
+      if out.len() > before_out && tally.index.steps > 0 {
+        index_emit_steps = index_emit_steps.saturating_add(1);
+      }
+      if !more {
+        return (out, index_emit_steps);
+      }
+    }
+  }
+
+  /// W6-HG-CG R1 repro3: consecutive held inline file logs coalesce within `StepCopy` budget
+  /// (`index_emit_steps < num_inline_files`), producing byte-identical stream output to uncoalesced
+  /// emission while never emitting bytes on the same step that sets `wants()`.
+  #[test]
+  fn r1_repro3_streaming_coalesces_consecutive_held_inline_logs() {
+    let num_files = 16_usize;
+    let fixture = build_inline_stream_fixture(num_files);
+    let (coalesced_out, coalesced_steps) =
+      run_stream_with_budget(&fixture, 65_536, 64 * 1024 * 1024);
+    let (uncoalesced_out, _) = run_stream_with_budget(&fixture, 1, 64 * 1024 * 1024);
+    assert_eq!(coalesced_out, uncoalesced_out);
+    assert!(
+      coalesced_steps < u64::try_from(num_files).unwrap(),
+      "expected inline log coalescing (index_emit_steps={coalesced_steps} < {num_files})"
+    );
+  }
+
+  /// W6-HG-CG R1 repro3 hardening: a multi-revision inline log whose second chunk is unbuffered
+  /// must NOT coalesce into a prior log's step (never writing bytes and setting `wants()` in the
+  /// same step), and a stale-length second inline log must refuse cleanly on its own step.
+  #[test]
+  fn r1_repro3_multi_rev_partial_chunk_and_stale_second_log_stay_clean() {
+    let mut fixture = build_inline_stream_fixture(2);
+    // Add a second revision to f01.txt so f01.txt has 2 revisions (0 and 1).
+    let path1 = b"f01.txt";
+    let f0_node = fixture
+      .index
+      .revision(&fixture.store, Log::File(path1), 0)
+      .unwrap()
+      .node;
+    let f1_text = b"second inline revision of f01\n";
+    let f1_node = node::compute(&f0_node, &NULL_NODE, f1_text).unwrap();
+    let f1_id = fixture.store.put_object(f1_text).unwrap();
+    let cs0 = fixture.index.changeset(&fixture.store, 0).unwrap().node;
+    fixture
+      .index
+      .append_revisions(
+        &mut fixture.store,
+        Log::File(path1),
+        &[NewRevision {
+          node: f1_node,
+          p1: f0_node,
+          p2: NULL_NODE,
+          link: cs0,
+          flags: 0,
+          len: u64::try_from(f1_text.len()).unwrap(),
+          bytes: f1_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+    let mut chunk1 = Vec::new();
+    revlog_chunk::chunk(f1_text, Pass::Send, &mut chunk1).unwrap();
+    let len1 = u32::try_from(chunk1.len()).unwrap();
+    let payload1 = ContentId::of(&chunk1).0;
+    fixture.chunks.insert(payload1, chunk1);
+    fixture.rows.insert(
+      (path1.to_vec(), f1_node),
+      StoredRevision {
+        text: ContentId::of(f1_text).0,
+        base: None,
+        place: StoredPlace {
+          payload: payload1,
+          offset: 0,
+          len: u64::from(len1),
+          chunk: true,
+        },
+      },
+    );
+    fixture
+      .index
+      .keep_sized(
+        &mut fixture.store,
+        Log::File(path1),
+        ToSize {
+          from: 1,
+          lengths: &[len1],
+          streamable: true,
+        },
+      )
+      .unwrap();
+
+    // Tight turn_room forces chunks of f01.txt to arrive across separate Want::Chunks batches;
+    // run_stream_with_budget asserts no step both writes bytes and sets wants().
+    let (tight_out, _) = run_stream_with_budget(&fixture, 65_536, 400);
+    let (wide_out, _) = run_stream_with_budget(&fixture, 1, 64 * 1024 * 1024);
+    assert_eq!(tight_out, wide_out);
+
+    // Corrupt f01.txt rev 1 chunk length in the store: f00.txt must emit cleanly and f01.txt
+    // must refuse Refused::StaleLength on its own step (never desynchronizing stage/current).
+    if let Some(bytes) = fixture.chunks.get_mut(&payload1) {
+      bytes.push(0x00);
+    }
+    let mut streaming = Streaming::v2();
+    streaming.set_step_copy(StepCopy::unlearned(65_536, 128));
+    let mut out = Vec::new();
+    let mut err = None;
+    for _ in 0..100 {
+      while let Some(want) = streaming.wants().cloned() {
+        match want {
+          Want::Rows { logs } => {
+            let rows = logs
+              .iter()
+              .map(|(p, ns)| {
+                ns.iter()
+                  .map(|n| fixture.rows.get(&(p.clone(), *n)).copied())
+                  .collect()
+              })
+              .collect();
+            streaming.give_rows(rows);
+          }
+          Want::Chunks { places } => {
+            let chunks = places
+              .iter()
+              .map(|p| fixture.chunks[&p.payload].clone())
+              .collect();
+            streaming.give_chunks(chunks);
+          }
+          Want::Texts { .. } => panic!("unexpected Want::Texts"),
+        }
+      }
+      match streaming.step(&fixture.index, &fixture.store, &mut big_room(), &mut out) {
+        Ok(true) => {}
+        Ok(false) => break,
+        Err(refused) => {
+          err = Some(refused);
+          break;
+        }
+      }
+    }
+    assert!(
+      matches!(err, Some(crate::render::Refused::StaleLength { .. })),
+      "expected clean StaleLength refusal on second inline log, got {err:?}"
+    );
+  }
+
+  /// W6-HG-CG R1 P3: corrupt index rows in changelog, manifest, and file logs must refuse with
+  /// `Refusal::Store` instead of being silently skipped via `.flatten()`.
+  #[test]
+  fn r1_corrupt_index_row_refuses_store_instead_of_silently_skipping() {
+    for (label, key, expected_what) in [
+      (
+        "changelog",
+        vec![b'L', b'c', 0, 0, 0, 4],
+        "a changeset's node",
+      ),
+      (
+        "manifest",
+        vec![b'L', b'm', 0, 0, 0, 4],
+        "a manifest revision",
+      ),
+      (
+        "file",
+        vec![b'L', b'f', b'f', b'.', b't', b'x', b't', 0, 0, 0, 0, 4],
+        "a file revision",
+      ),
+    ] {
+      let mut fixture = build_fixture(&FixtureSpec {
+        commits: 4,
+        body_len: 64,
+        window: 4096,
+        chunk_stored: false,
+        cs_deltas: false,
+        skip_manifest_rev: None,
+        cs_flags: 0,
+      });
+      // Overwrite row 2 with a truncated 3-byte payload that fails `decode_numbers`.
+      fixture
+        .index
+        .rows()
+        .insert(
+          &mut fixture.store,
+          NewRow {
+            key: &key,
+            contents: &[],
+            payload: &[0xde, 0xad, 0xbe],
+          },
+        )
+        .unwrap();
+      let view = Indexed::new(
+        &fixture.index,
+        &fixture.store,
+        default_state(),
+        (StepCopy::unlearned(u64::MAX, 128), &mut big_room()),
+      )
+      .unwrap();
+      let asked = Asked {
+        bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%2C03%0A",
+        ..Asked::default()
+      };
+      let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+      let err = drive_turns(&mut answering, &view, &fixture, 64 * 1024 * 1024).unwrap_err();
+      assert_eq!(
+        err,
+        Refusal::Store {
+          what: expected_what,
+        },
+        "corrupt {label} row must refuse Store"
+      );
+    }
+  }
+
+  /// W6-HG-CG R1 P5: `Named::changeset` forwards real changelog revision flags in CG03 and masks
+  /// them to zero in CG02.
+  #[test]
+  fn r1_named_changeset_forwards_real_flags_in_cg03_and_masks_in_cg02() {
+    let fixture = build_fixture(&FixtureSpec {
+      commits: 3,
+      body_len: 32,
+      window: 4096,
+      chunk_stored: false,
+      cs_deltas: false,
+      skip_manifest_rev: None,
+      cs_flags: 0x0002,
+    });
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      default_state(),
+      (StepCopy::unlearned(u64::MAX, 128), &mut big_room()),
+    )
+    .unwrap();
+    let heads = hex(fixture.cs_nodes.last().unwrap());
+    let common = hex(&fixture.cs_nodes[0]);
+    for (caps, expected_flags) in [
+      (&b"HG20,bundle2=HG20%0Achangegroup%3D03%0A"[..], 0x0002_u16),
+      (&b"HG20,bundle2=HG20%0Achangegroup%3D02%0A"[..], 0_u16),
+    ] {
+      let asked = Asked {
+        heads: heads.as_bytes(),
+        common: common.as_bytes(),
+        bundlecaps: caps,
+        ..Asked::default()
+      };
+      let mut answering = Answering::begin(&view, &asked, &mut big_room()).unwrap();
+      let wire = drive_turns(&mut answering, &view, &fixture, 64 * 1024 * 1024).unwrap();
+      let (_, cg) = decode_cg_from_bundle(&wire);
+      assert_eq!(cg.changelog.len(), 2);
+      for rev in cg.group(&cg.changelog) {
+        assert_eq!(rev.flags, expected_flags);
+      }
+    }
+  }
+}

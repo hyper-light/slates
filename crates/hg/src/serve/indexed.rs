@@ -382,6 +382,38 @@ impl<'a> Indexed<'a> {
     Some(super::getbundle::Given::Chunks(chunks))
   }
 
+  /// Filtered changelog batch fallback when `left_out` is non-empty, reading each served row's
+  /// node, parents, flags, and manifest directly from the index.
+  fn filtered_changelog_batch(
+    &self,
+    from: Rev,
+    total: Rev,
+    limit: usize,
+    out: &mut Vec<super::getbundle::ChangelogEntry>,
+  ) -> Result<(), Refusal> {
+    let mut rev = from;
+    while out.len() < limit && rev < total {
+      let changelog_rev = self.changelog_rev(rev).ok_or(Refusal::Store {
+        what: "a changeset's node",
+      })?;
+      let row = self
+        .index
+        .changeset(self.store, changelog_rev)
+        .ok_or(Refusal::Store {
+          what: "a changeset's node",
+        })?;
+      out.push(super::getbundle::ChangelogEntry {
+        rev,
+        node: row.node,
+        parents: self.parents(rev),
+        flags: row.flags,
+        manifest: Some(row.manifest),
+      });
+      rev = rev.saturating_add(1);
+    }
+    Ok(())
+  }
+
   /// Why the changeset `node` is not served; `None` for one it serves, or one the changelog does not hold.
   pub fn left_out(&self, node: &Node) -> Option<LeftOut> {
     let rev = self.index.rev(self.store, Log::Changelog, node)?;
@@ -819,35 +851,31 @@ impl Store for Indexed<'_> {
     self.streams().then_some((self.index, self.store))
   }
 
+  fn changeset_meta(&self, rev: Rev) -> Option<(Node, u16)> {
+    let changelog_rev = self.changelog_rev(rev)?;
+    let row = self.index.changeset(self.store, changelog_rev)?;
+    Some((row.manifest, row.flags))
+  }
+
   fn changelog_batch_from(
     &self,
     from: Rev,
     limit: usize,
     out: &mut Vec<super::getbundle::ChangelogEntry>,
-  ) {
+  ) -> Result<(), Refusal> {
     let total = self.count();
     if !self.left_out.is_empty() {
-      let mut rev = from;
-      while out.len() < limit && rev < total {
-        let Some(node) = self.node(rev) else {
-          break;
-        };
-        out.push(super::getbundle::ChangelogEntry {
-          rev,
-          node,
-          parents: self.parents(rev),
-          flags: 0,
-        });
-        rev = rev.saturating_add(1);
-      }
-      return;
+      return self.filtered_changelog_batch(from, total, limit, out);
     }
     for entry in self
       .index
       .numbers_from(self.store, Log::Changelog, from)
-      .flatten()
+      .take(limit)
     {
-      if out.len() >= limit || entry.rev >= total {
+      let entry = entry.ok_or(Refusal::Store {
+        what: "a changeset's node",
+      })?;
+      if entry.rev >= total {
         break;
       }
       let parent = |raw: u32| (raw != NONE).then_some(raw);
@@ -856,8 +884,10 @@ impl Store for Indexed<'_> {
         node: entry.node,
         parents: [parent(entry.parents[0]), parent(entry.parents[1])],
         flags: entry.flags,
+        manifest: None,
       });
     }
+    Ok(())
   }
 
   fn manifest_batch_from(
@@ -865,18 +895,18 @@ impl Store for Indexed<'_> {
     from: u64,
     limit: usize,
     out: &mut Vec<super::getbundle::LogRowEntry>,
-  ) {
+  ) -> Result<(), Refusal> {
     let Ok(start) = u32::try_from(from) else {
-      return;
+      return Ok(());
     };
     for entry in self
       .index
       .numbers_from(self.store, Log::Manifest, start)
-      .flatten()
+      .take(limit)
     {
-      if out.len() >= limit {
-        break;
-      }
+      let entry = entry.ok_or(Refusal::Store {
+        what: "a manifest revision",
+      })?;
       let parent = |raw: u32| (raw != NONE).then(|| u64::from(raw));
       out.push(super::getbundle::LogRowEntry {
         position: u64::from(entry.rev),
@@ -888,6 +918,7 @@ impl Store for Indexed<'_> {
         link: self.served_rev(entry.link),
       });
     }
+    Ok(())
   }
 
   fn file_batch_from(
@@ -895,17 +926,17 @@ impl Store for Indexed<'_> {
     (path, position): (&[u8], u64),
     limit: usize,
     out: &mut Vec<(Vec<u8>, Vec<super::getbundle::LogRowEntry>)>,
-  ) -> usize {
+  ) -> Result<usize, Refusal> {
     let start = u32::try_from(position).unwrap_or(u32::MAX);
     let mut scanned = 0_usize;
     for entry in self
       .index
       .numbers_onward(self.store, Log::File(path), start)
-      .flatten()
+      .take(limit)
     {
-      if scanned >= limit {
-        break;
-      }
+      let entry = entry.ok_or(Refusal::Store {
+        what: "a file revision",
+      })?;
       let (Log::File(found), numbers) = entry else {
         break;
       };
@@ -922,7 +953,7 @@ impl Store for Indexed<'_> {
       super::getbundle::push_file_row(out, found, row);
       scanned = scanned.saturating_add(1);
     }
-    scanned
+    Ok(scanned)
   }
 }
 

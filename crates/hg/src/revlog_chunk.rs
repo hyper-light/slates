@@ -221,27 +221,64 @@ pub fn decode(
   crate::revlog::decode_chunk(stored, rev, admission)
 }
 
-/// `stored`, a chunk as a revlog keeps it, decoded into at most `most` bytes: its decoder's own memory charged apart
-/// ([`crate::compression`]'s `decoder_held`), so `most` bounds what it makes; none where it does not decode or makes
-/// more. The changeset store's reader of a text held as a chunk (goal 93, main's ruling (b) of 2026-11-25), installed by
-/// the daemon (`slates_store::texts::install_chunk_decoder`).
-pub fn decode_within(stored: &[u8], most: u64) -> Option<Vec<u8>> {
+/// Why a stored revlog chunk could not be decoded within its byte limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeRefused {
+  /// The decoded bytes exceed the caller's remaining admission (`most`).
+  PastAdmission(crate::PastAdmission),
+  /// The stored chunk header, stream, or framing is corrupt or unsupported.
+  Corrupt,
+}
+
+/// Decodes `stored` into at most `most` plain bytes (charging decoder state separately),
+/// distinguishing admission exhaustion from corrupt chunk data.
+fn decode_within_typed(stored: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused> {
   let engine = match stored.first() {
     Some(&crate::revlog::ZLIB) => crate::compression::Engine::Zlib,
     Some(&crate::revlog::ZSTD) => crate::compression::Engine::Zstd,
     _ => crate::compression::Engine::Uncompressed,
   };
-  let held = crate::compression::decoder_held(engine, stored).ok()?;
+  let held =
+    crate::compression::decoder_held(engine, stored).map_err(|_| DecodeRefused::Corrupt)?;
   let mut admission = crate::Admission::new(most.saturating_add(held));
-  let plain = decode(stored, 0, &mut admission).ok()?;
-  (u64::try_from(plain.len()).ok()? <= most).then_some(plain)
+  let plain = match decode(stored, 0, &mut admission) {
+    Ok(plain) => plain,
+    Err(crate::revlog::Refused::PastAdmission(past)) => {
+      return Err(DecodeRefused::PastAdmission(crate::PastAdmission {
+        asked: past.asked.max(most.saturating_add(1)),
+        left: most,
+      }));
+    }
+    Err(_) => return Err(DecodeRefused::Corrupt),
+  };
+  let len = to_u64(plain.len());
+  if len > most {
+    return Err(DecodeRefused::PastAdmission(crate::PastAdmission {
+      asked: len,
+      left: most,
+    }));
+  }
+  Ok(plain)
+}
+
+/// `stored`, a chunk as a revlog keeps it, decoded into at most `most` bytes: its decoder's own memory charged apart
+/// ([`crate::compression`]'s `decoder_held`), so `most` bounds what it makes; none where it does not decode or makes
+/// more. The changeset store's reader of a text held as a chunk (goal 93, main's ruling (b) of 2026-11-25), installed by
+/// the daemon (`slates_store::texts::install_chunk_decoder`).
+pub fn decode_within(stored: &[u8], most: u64) -> Option<Vec<u8>> {
+  decode_within_typed(stored, most).ok()
 }
 
 /// [`decode_within`] on a fetch's shard, counted on this thread ([`ChunkCounts::decode`], [`ChunkCounts::decode_most`]):
-/// a stored chunk a fetch sends as its delta.
-pub fn decode_counted(stored: &[u8], most: u64) -> Option<Vec<u8>> {
+/// a stored chunk a fetch sends as its delta. Returns [`DecodeRefused::PastAdmission`] when the
+/// decoded payload exceeds `most`, and [`DecodeRefused::Corrupt`] when the stored chunk is invalid.
+///
+/// # Errors
+/// [`DecodeRefused::PastAdmission`] if `most` is too small for the decoded bytes, or
+/// [`DecodeRefused::Corrupt`] if `stored` fails header or stream decoding.
+pub fn decode_counted(stored: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused> {
   let start = now_ns();
-  let plain = decode_within(stored, most)?;
+  let plain = decode_within_typed(stored, most)?;
   let spent = now_ns().saturating_sub(start);
   COUNTS.with(|counts| {
     let mut now = counts.get();
@@ -252,7 +289,7 @@ pub fn decode_counted(stored: &[u8], most: u64) -> Option<Vec<u8>> {
     now.decode_most = now.decode_most.max(to_u64(plain.len()));
     counts.set(now);
   });
-  Some(plain)
+  Ok(plain)
 }
 
 /// Whether a revlog whose chunks hold `data` bytes is inline (the module doc): one that may be (any but a changelog)

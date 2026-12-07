@@ -85,6 +85,8 @@ pub(crate) struct Served {
   absent_changeset_base: Option<Rev>,
   /// When set, reports a nonexistent delta base hash for this manifest position to test `NULL_NODE` fallback.
   absent_manifest_base: Option<u64>,
+  /// Optional finite `StepCopy.bytes` override for testing `Answering::step_walk` coalescing.
+  step_copy_bytes: Option<u64>,
 }
 
 impl Repository for Served {
@@ -271,7 +273,10 @@ impl Store for Served {
   }
 
   fn step_copy(&self) -> crate::render::StepCopy {
-    crate::render::StepCopy::unlearned(u64::MAX, super::super::tests::TEST_LINE)
+    crate::render::StepCopy::unlearned(
+      self.step_copy_bytes.unwrap_or(u64::MAX),
+      super::super::tests::TEST_LINE,
+    )
   }
 
   /// The test's changeset store answered at once (A-767 C1): each revision kept as its whole or delta,
@@ -2550,4 +2555,222 @@ fn a_pull_emits_stored_deltas_for_let_go_manifests_with_null_fallback_when_absen
   );
   let tip_bases = assert_pulled_manifests(&served, &out_tip, 3);
   assert_ne!(tip_bases[0].1, NULL_NODE);
+}
+
+/// W6-HG-CG R1 P1 (`Named::changeset` atomicity): do run `Walk::step` on a `Named` pull whose
+/// commit touches 3 distinct files, first with a tight room that covers `put_whole`, `manifests`,
+/// and 1 file but stops partway through `touched` files, then retry with generous room. Expect: the
+/// tight turn returns `PastAdmission` leaving `out` and `seen_*` untouched, and the retried
+/// changegroup carries all 3 files intact (zero dropped files or manifests).
+#[test]
+fn a_named_changeset_past_admission_mid_touched_files_leaves_state_atomic() {
+  let parents = [[None, None], [Some(0), None]];
+  let edits = [(vec![(0, 1)], 0), (vec![(0, 2), (1, 2), (2, 2)], 0)];
+  let (served, _) = filled(shaped(&parents), &edits);
+  let outgoing = Outgoing {
+    heads: vec![1],
+    common: vec![0],
+    missing: core::iter::once(1..2).collect(),
+  };
+  let mut walk = super::Walk::begin(&served, &outgoing, Version::V03, &mut room()).unwrap();
+  // Room large enough for `put_whole` + 1 manifest + 1 file (~250 B), too small for all 3 files.
+  let mut scratch = Vec::new();
+  let mut tight = Admission::new(350);
+  let err = walk.step(&served, &mut tight, &mut scratch).unwrap_err();
+  assert!(matches!(err, Refusal::PastAdmission(_)), "got {err:?}");
+  assert!(
+    scratch.is_empty(),
+    "PastAdmission must not write partial bytes"
+  );
+  while walk.step(&served, &mut room(), &mut scratch).unwrap() {}
+  let decoded = Changegroup::decode(&scratch, Version::V03, &mut room()).unwrap();
+  assert_eq!(decoded.changelog.len(), 1);
+  assert_eq!(decoded.manifests.len(), 1);
+  assert_eq!(decoded.files.len(), 3);
+}
+
+/// Verifies a 0-budget walk still refuses a missing manifest via inline `holds_manifest` fallback.
+fn assert_zero_budget_missing_manifest_refused(mut missing_mf: Served, outgoing: &Outgoing) {
+  let mf_pos5 = missing_mf
+    .manifests
+    .iter()
+    .find(|(_, kept)| kept.position == 5)
+    .map(|(node, _)| *node)
+    .unwrap();
+  missing_mf.manifests.remove(&mf_pos5);
+  let mut zero_begin = Admission::new(0);
+  let mut zero_walk =
+    super::Walk::begin(&missing_mf, outgoing, Version::V03, &mut zero_begin).unwrap();
+  let mut sink = Vec::new();
+  let mut refused = None;
+  loop {
+    match zero_walk.step(&missing_mf, &mut room(), &mut sink) {
+      Ok(true) => {}
+      Ok(false) => break,
+      Err(err) => {
+        refused = Some(err);
+        break;
+      }
+    }
+  }
+  assert_eq!(
+    refused,
+    Some(Refusal::Store {
+      what: "a manifest revision",
+    })
+  );
+}
+
+/// Verifies a `Named` pull under tight `begin` admission bounds `sent_manifest_texts` and completes.
+fn assert_named_pull_bounds_table_bytes(served: &Served) {
+  let pull_outgoing = Outgoing {
+    heads: vec![19],
+    common: vec![0],
+    missing: core::iter::once(1..20).collect(),
+  };
+  let mut named_begin = Admission::new(256);
+  let mut named_walk =
+    super::Walk::begin(served, &pull_outgoing, Version::V03, &mut named_begin).unwrap();
+  let named_cap = named_begin.left();
+  let mut pull_out = Vec::new();
+  while named_walk.step(served, &mut room(), &mut pull_out).unwrap() {
+    assert!(named_walk.table_bytes_held() <= named_cap);
+  }
+  assert_eq!(named_walk.table_bytes_held(), 0);
+  let pull_cg = Changegroup::decode(&pull_out, Version::V03, &mut room()).unwrap();
+  assert_eq!((pull_cg.changelog.len(), pull_cg.manifests.len()), (19, 19));
+}
+
+/// W6-HG-CG R1 P3 (bounded O(revs) tables): do clone a 20-commit let-go stored-delta history with
+/// a tight `begin` admission (smaller than unbounded tables) and verify `table_bytes_held()` never
+/// exceeds the `begin` cap and drops to zero at completion while decoded texts match the oracle
+/// byte-for-byte; also verify `Named` pull bounds `sent_manifest_texts` and 0-budget missing
+/// manifest falls back to inline `holds_manifest`.
+#[test]
+fn a_walk_and_named_bound_retained_tables_to_begin_admission() {
+  let (served, outgoing) = linear_let_go_store(20);
+  // 20-rev unbounded tables need >5,300 B; 1,200 B fits the 20-rev open-file map (1,040 B) while
+  // forcing eviction/capping on `changelog_nodes`, `manifest_nodes`, `changesets.sent`, `manifests.sent`.
+  let mut begin_room = Admission::new(1_200);
+  let mut walk = super::Walk::begin(&served, &outgoing, Version::V03, &mut begin_room).unwrap();
+  let cap = begin_room.left();
+  let mut out = Vec::new();
+  let mut peak = 0_u64;
+  while walk.step(&served, &mut room(), &mut out).unwrap() {
+    let held = walk.table_bytes_held();
+    assert!(
+      held <= cap,
+      "table_bytes_held {held} exceeded begin cap {cap}"
+    );
+    peak = peak.max(held);
+  }
+  assert!(peak > 0, "expected bounded tables to charge non-zero bytes");
+  assert_eq!(
+    walk.table_bytes_held(),
+    0,
+    "tables must be freed at walk end"
+  );
+  let decoded = Changegroup::decode(&out, Version::V03, &mut room()).unwrap();
+  assert_eq!((decoded.changelog.len(), decoded.manifests.len()), (20, 20));
+  assert_served_texts(&served, &decoded, false);
+
+  assert_named_pull_bounds_table_bytes(&served);
+  assert_zero_budget_missing_manifest_refused(served, &outgoing);
+}
+
+/// W6-HG-CG R1 P2/P3 (`manifest_from_delta`): do apply empty, line-0 replacement, partial line-0
+/// byte-level, and shift-past-line-0 deltas. Expect exact manifest node recovery on the first three
+/// and `None` (triggering index fallback) on the shift-past-line-0 delta.
+#[test]
+fn manifest_from_delta_recovers_line_zero_and_defers_shifted_deltas() {
+  let base_mf: Node = [0x12; 20];
+  let next_mf: Node = [0xab; 20];
+  let base_hex: String = base_mf.iter().map(|b| format!("{b:02x}")).collect();
+  let next_hex: String = next_mf.iter().map(|b| format!("{b:02x}")).collect();
+  let base_text = format!("{base_hex}\nauthor\n0 0\n\nmsg\n").into_bytes();
+  let next_text = format!("{next_hex}\nauthor\n0 0\n\nmsg\n").into_bytes();
+
+  // Empty delta: unchanged manifest.
+  assert_eq!(super::manifest_from_delta(base_mf, &[]), Some(base_mf));
+
+  // Standard line-based delta replacing line 0.
+  let mut line_delta = Vec::new();
+  delta::encode_lines(&base_text, &next_text, &mut line_delta).unwrap();
+  assert_eq!(
+    super::manifest_from_delta(base_mf, &line_delta),
+    Some(next_mf)
+  );
+
+  // Byte-level delta touching only bytes 4..8 inside line 0.
+  let mut partial_mf = base_mf;
+  partial_mf[2] = 0xff;
+  partial_mf[3] = 0x00;
+  let mut partial_delta = Vec::new();
+  partial_delta.extend_from_slice(&4_i32.to_be_bytes());
+  partial_delta.extend_from_slice(&8_i32.to_be_bytes());
+  partial_delta.extend_from_slice(&4_i32.to_be_bytes());
+  partial_delta.extend_from_slice(b"ff00");
+  assert_eq!(
+    super::manifest_from_delta(base_mf, &partial_delta),
+    Some(partial_mf)
+  );
+
+  // Delta deleting bytes 0..50 shifts bytes from past line 0: must return None for index fallback.
+  let mut shift_delta = Vec::new();
+  shift_delta.extend_from_slice(&0_i32.to_be_bytes());
+  shift_delta.extend_from_slice(&50_i32.to_be_bytes());
+  shift_delta.extend_from_slice(&0_i32.to_be_bytes());
+  assert_eq!(super::manifest_from_delta(base_mf, &shift_delta), None);
+}
+
+/// W6-HG-CG R1 P4: `Answering::step_walk` yields when `walk.step` skips a row without writing bytes
+/// instead of spinning through unbounded consecutive skipped rows.
+#[test]
+fn step_walk_yields_on_skipped_manifest_rows_without_spinning() {
+  let parents = [[None, None], [Some(0), None], [Some(1), None]];
+  let edits: Vec<Edit> = (0..3u8).map(|at| (vec![(0, at)], 0)).collect();
+  let (mut served, _) = filled(shaped(&parents), &edits);
+  served.step_copy_bytes = Some(64 * 1024);
+  // Add 5 unlinked manifest entries (whose link is not in `missing`) ahead of manifest end.
+  for pos in 3..8_u64 {
+    let mut mf_node = [0u8; 20];
+    mf_node[0] = u8::try_from(pos).unwrap();
+    served.manifests.insert(
+      mf_node,
+      Kept {
+        position: pos,
+        parents: [NULL_NODE, NULL_NODE],
+        link: [0xee; 20],
+        flags: 0,
+        text: format!("extra{pos}\0{}\n", "0".repeat(40)).into_bytes(),
+      },
+    );
+  }
+  let blob = caps(CLIENT_BLOB);
+  let asked = Asked {
+    bundlecaps: &blob,
+    ..Asked::default()
+  };
+  let mut answering = super::Answering::begin(&served, &asked, &mut room()).unwrap();
+  let mut out = Vec::new();
+  let mut empty_turns = 0_usize;
+  let mut total_turns = 0_usize;
+  loop {
+    let before = out.len();
+    let more = answering.step(&served, &mut room(), &mut out).unwrap();
+    total_turns += 1;
+    if out.len() == before {
+      empty_turns += 1;
+    }
+    assert!(total_turns < 100, "unexpected spin");
+    if !more {
+      break;
+    }
+  }
+  // Each of the 5 skipped manifest rows must yield (after the 1st skips into the chunk containing
+  // real manifests, the remaining 4+ yield with 0 bytes written rather than spinning).
+  assert!(
+    empty_turns >= 4,
+    "expected step_walk to yield on skipped manifest rows (empty_turns={empty_turns}, total={total_turns})"
+  );
 }
