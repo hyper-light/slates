@@ -1505,4 +1505,212 @@ mod single_read_tests {
     );
     daemon.stop();
   }
+
+  /// Drains pending destroys and import image cuts on the current shard until `held_charged == 0`.
+  async fn drain_import_cuts(id: RepositoryId) {
+    on(|state| {
+      let _ = crate::vcs_store::svn_view::with_view(state, (id, None), |_| ());
+      let _ = crate::verbs::publish_shard(state);
+    });
+    for _ in 0..MAX_SLICES {
+      let busy = on(|state| {
+        let destroying = crate::verbs::step_destroys(state);
+        if state.image_encoder.cut_is_in_flight() {
+          let _ = crate::content_holder::image_catch_up_slice(state);
+        }
+        let _ = crate::vcs_store::svn_view::with_view(state, (id, None), |_| ());
+        if !state.image_encoder.cut_is_in_flight() && state.vcs_stores.held_charged > 0 {
+          let _ = crate::verbs::publish_shard(state);
+        }
+        crate::content_holder::charge_held(state);
+        destroying || state.image_encoder.cut_is_in_flight() || state.vcs_stores.held_charged > 0
+      });
+      if !busy {
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+  }
+
+  /// Retries a bounded admission of `ask_bytes` on partition 0 across sibling want notifications
+  /// via the shard's timing wheel, returning `true` once reclaimed or `false` if permanently starved.
+  fn retry_cross_shard_admit(daemon: &crate::Daemon, ask_bytes: u64) -> bool {
+    /// Shape: bounded retry poll count for asynchronous cross-shard want delivery.
+    const MAX_RETRIES: usize = 100;
+    /// Shape: 10 ms timing-wheel pause between cross-shard want retries (D-9 non-blocking).
+    const RETRY_WAIT_NS: u64 = 10_000_000;
+
+    crate::test_store::run_at(
+      daemon,
+      0,
+      move || async move {
+        for _ in 0..MAX_RETRIES {
+          let ok = on(|state| {
+            match crate::verbs::admit(
+              state,
+              &owner(),
+              slates_ipc::protocol::SizeClass::Bounded { limit: ask_bytes },
+              slates_ipc::protocol::NamePolicy::Exact,
+              false,
+              None,
+            ) {
+              Ok(admitted) => {
+                crate::verbs::discard_admitted(state, admitted);
+                true
+              }
+              Err(_) => false,
+            }
+          });
+          if ok {
+            return true;
+          }
+          let _ = slates_rt::futures::sleep(RETRY_WAIT_NS).await;
+        }
+        false
+      },
+      TEST_WAIT,
+    )
+  }
+
+  /// W6-SVN R3 P2 Blocker (`verbs::reserve_bytes_reclaiming` must not poison multi-shard
+  /// `AnchorSegment::post_pool_want` latch): Do start a 2-shard stored daemon, import a 10-edit
+  /// history on shard 0 leaving exact 2-chunk mapped headroom on shard 0 while shard 1 claims all
+  /// remaining pool extents (`claimable == 0`, `capacity == demand`), run a Format 3 export on
+  /// shard 0 (which succeeds by evicting unpinned `Pieces::cached`), then release shard 1's filler
+  /// without publishing so shard 1 holds tens of MiB of idle extents, and ask shard 0 for a new
+  /// 8 MiB bounded volume. Expect: the succeeded cache-evicted Format 3 export leaves
+  /// `pool_want(0) == 0` and triggers zero `pool.want_nothing_to_give` on shard 1, and the
+  /// subsequent 8 MiB allocation triggers `pool.want_answered >= 1` on shard 1 and succeeds.
+  #[test]
+  fn t_w6_r3_format3_cache_eviction_does_not_poison_multi_shard_pool_want() {
+    /// Shape: 10 edits of `a.bin` so Walk 2 demotes historical fulltexts into `Pieces::cached`.
+    const EDITS: u64 = 10;
+    /// Shape: 100 KiB `a.bin` matching `svndiff::WINDOW_LIMIT` so one cached piece eats ~100 KiB.
+    const FILE1_BYTES: usize = 100 << 10;
+    /// Shape: 200 KiB `b.bin` pushing Format 3 across chunk 1 into chunk 2.
+    const FILE2_BYTES: usize = 200 << 10;
+    /// Shape: 64 MiB reserve per shard (128 MiB pool across 2 shards).
+    const SHARD_RESERVE: u64 = 64 << 20;
+    /// Shape: exact 2 chunks (512 KiB) matching `chunk_rounded(dump_bytes)`.
+    const EXACT_CHUNKS: u64 = 2;
+    /// Shape: 8 MiB follow-up admission requiring cross-shard reclamation from idle shard 1.
+    const RECLAIM_ASK_BYTES: u64 = 8 << 20;
+
+    let dump = build_starve_dump(EDITS, FILE1_BYTES, FILE2_BYTES);
+    let _store = crate::test_store::TestStore::start("pool-want-r3");
+    let handle = _store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(2, move |config| {
+      config.vcs_disk = Some(handle);
+      config.reserve_per_shard = SHARD_RESERVE;
+    });
+
+    // Step 1: Import on shard 0, drain image cuts, and hold shard 0's mapped extent leaving exact 2 chunks.
+    let (id, exact_two_chunks, filler0) = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || async move {
+        let (id, _) = crate::vcs_store::svn_import::tests::subversion("starve-2s").await;
+        let (loaded, _) = crate::vcs_store::svn_import::tests::imported(id, &dump).await;
+        assert!(loaded.is_ok(), "{loaded:?}");
+        drain_import_cuts(id).await;
+        let (exact_two_chunks, filler0) = on(|state| {
+          assert_eq!(state.vcs_stores.held_charged, 0);
+          let two = EXACT_CHUNKS.saturating_mul(super::chunk_bytes(state));
+          if state.store.budget.admittable() < two {
+            let mapped = state.store.reserve(two).expect("map initial shard 0 room");
+            state.store.budget.release(mapped);
+          }
+          let take = state.store.budget.admittable().saturating_sub(two);
+          let filler = (take > 0).then(|| {
+            state
+              .store
+              .budget
+              .reserve(take)
+              .expect("hold shard 0 mapped headroom")
+          });
+          assert_eq!(state.store.budget.admittable(), two);
+          (two, filler)
+        });
+        (id, exact_two_chunks, filler0)
+      },
+      TEST_WAIT,
+    );
+
+    // Step 2: Drain all remaining shared pool extents on shard 1 (`claimable == 0`, `capacity == demand`).
+    let filler1 = crate::daemon::observe_at(&daemon, 1, |state| {
+      let avail = state.store.admittable();
+      let res = state
+        .store
+        .reserve(avail)
+        .expect("claim remaining shared pool on shard 1");
+      assert_eq!(state.store.content.arena().claimable(), 0);
+      assert_eq!(state.store.budget.admittable(), 0);
+      res
+    });
+
+    // Step 3: Run Format 3 export on shard 0 under exact 2-chunk mapped headroom (`claimable == 0`).
+    let last = EDITS + 2;
+    let want_after_export = crate::test_store::run_at(
+      &daemon,
+      0,
+      move || async move {
+        on(|state| {
+          assert_eq!(state.store.budget.admittable(), exact_two_chunks);
+          assert_eq!(state.store.admittable(), exact_two_chunks);
+          assert_eq!(state.segment.pool_want(0).unwrap(), 0);
+        });
+        let (_dump_bytes, cap, _, _) =
+          export_and_publish(id, last, Format::Three, "f3-2s-exact", 1)
+            .await
+            .expect("Format 3 must succeed by evicting unpinned Pieces::cached");
+        assert_eq!(cap, exact_two_chunks);
+        on(|state| state.segment.pool_want(0).unwrap())
+      },
+      TEST_WAIT,
+    );
+
+    // Step 4: Release shard 1's filler without publishing so shard 1 holds idle releasable extents.
+    let ntg_after_export = crate::daemon::observe_at(&daemon, 1, move |state| {
+      state.store.budget.release(filler1);
+      assert!(
+        u64::try_from(state.store.content.arena().capacity()).unwrap() > state.store.demand(),
+        "non-vacuity: shard 1 must hold idle extents past demand"
+      );
+      state
+        .refusals
+        .get("pool.want_nothing_to_give")
+        .copied()
+        .unwrap_or(0)
+    });
+
+    // Step 5: Ask shard 0 for 8 MiB — must trigger cross-shard want reclamation from idle shard 1.
+    let reclaimed = retry_cross_shard_admit(&daemon, RECLAIM_ASK_BYTES);
+    let want_answered = crate::daemon::observe_at(&daemon, 1, |state| {
+      state
+        .refusals
+        .get("pool.want_answered")
+        .copied()
+        .unwrap_or(0)
+    });
+    let final_want = crate::daemon::observe_at(&daemon, 0, move |state| {
+      if let Some(res) = filler0 {
+        state.store.budget.release(res);
+      }
+      state.segment.pool_want(0).unwrap()
+    });
+    daemon.stop();
+
+    assert_eq!(
+      want_after_export, 0,
+      "cache-evicted Format 3 export must never latch pool_want[0] non-zero"
+    );
+    assert_eq!(
+      ntg_after_export, 0,
+      "cache-evicted Format 3 export must not send a spurious cross-shard want to shard 1"
+    );
+    assert!(
+      reclaimed && want_answered >= 1 && final_want == 0,
+      "shard 0 must reclaim idle extents from shard 1 (reclaimed={reclaimed}, want_answered={want_answered}, final_want={final_want})"
+    );
+  }
 }

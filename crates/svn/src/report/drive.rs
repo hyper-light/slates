@@ -1983,6 +1983,9 @@ impl UpcomingCollector<'_> {
   /// Collects upcoming texts from an open [`DirectoryFrame`]. Returns `true` only when the entire
   /// frame finished cleanly without hitting a cap or an unexpanded subdirectory.
   fn collect_frame(&mut self, dir: &DirectoryFrame, drive: &Drive) -> bool {
+    if skips_target_entries(dir.wc_depth, dir.requested_depth) {
+      return true;
+    }
     for (name, t_entry) in &dir.t_entries {
       if self.full() {
         return false;
@@ -2001,7 +2004,10 @@ impl UpcomingCollector<'_> {
 
   /// Records a changed file entry from an open [`DirectoryFrame`].
   fn collect_frame_file(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) {
-    let s_entry = dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File);
+    let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::File);
+    let s_entry = (!upgrade)
+      .then(|| dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File))
+      .flatten();
     if s_entry.is_some_and(|s| s.text == t_entry.text) {
       return;
     }
@@ -2038,7 +2044,10 @@ impl UpcomingCollector<'_> {
           .copied()
       })
       .flatten();
+    let child_wc = below(dir.wc_depth);
+    let child_req = below(dir.requested_depth);
     if s_entry.is_some_and(|s| s.id == t_entry.id)
+      && child_req <= child_wc
       && !drive.any_path_info(&join_relpath(&dir.e_path, name))
     {
       return true;
@@ -2051,8 +2060,8 @@ impl UpcomingCollector<'_> {
       PendingDir {
         source: s_entry.map(|s| s.id),
         target: t_entry.id,
-        wc_depth: below(dir.wc_depth),
-        requested_depth: below(dir.requested_depth),
+        wc_depth: child_wc,
+        requested_depth: child_req,
         after: None,
         buffered: Vec::new(),
         more: true,
@@ -2115,9 +2124,7 @@ impl UpcomingCollector<'_> {
     mut cur: PendingDir,
     stack: &mut Vec<PendingDir>,
   ) -> bool {
-    if cur.requested_depth == Depth::Empty
-      || (cur.requested_depth == Depth::Unknown && cur.wc_depth < Depth::Files)
-    {
+    if skips_target_entries(cur.wc_depth, cur.requested_depth) {
       return true;
     }
     while !self.full() {
@@ -2158,7 +2165,9 @@ impl UpcomingCollector<'_> {
       self.visit_index_file(index, s_id, &t_node);
       return None;
     }
-    if s_id == Some(t_id)
+    let child_wc = below(cur.wc_depth);
+    let child_req = below(cur.requested_depth);
+    if (s_id == Some(t_id) && child_req <= child_wc)
       || (!upgrade && (cur.wc_depth < Depth::Immediates || cur.requested_depth == Depth::Files))
     {
       return None;
@@ -2171,8 +2180,8 @@ impl UpcomingCollector<'_> {
     Some(PendingDir {
       source: s_dir,
       target: t_id,
-      wc_depth: below(cur.wc_depth),
-      requested_depth: below(cur.requested_depth),
+      wc_depth: child_wc,
+      requested_depth: child_req,
       after: None,
       buffered: Vec::new(),
       more: true,
@@ -2198,6 +2207,14 @@ impl UpcomingCollector<'_> {
       self.push(target);
     }
   }
+}
+
+/// Whether a directory at `(wc_depth, requested_depth)` skips all unreported target entries
+/// (`advance_directory_past_properties` + `target_update`).
+fn skips_target_entries(wc_depth: Depth, requested_depth: Depth) -> bool {
+  requested_depth == Depth::Empty
+    || requested_depth == Depth::Exclude
+    || (requested_depth == Depth::Unknown && wc_depth < Depth::Files)
 }
 
 /// Pushes `cur` back onto `stack` when siblings remain, followed by `child` for immediate DFS descent.

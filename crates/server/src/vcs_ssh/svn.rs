@@ -530,9 +530,11 @@ impl<R, V> SvnCommand<R, V> {
 
 impl<R, V> Drop for SvnCommand<R, V> {
   /// Releases any held fetched text piece and reclaims idle shard cache entries locally when
-  /// dropped outside `Running<C>`.
+  /// dropped outside `Running<C>`, including drops mid-`fetch_piece` after the prior piece was
+  /// demoted into `Pieces::cached`.
   fn drop(&mut self) {
-    self.release_fetched();
+    drop(self.fetched.take());
+    let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
   }
 }
 
@@ -3189,6 +3191,39 @@ mod store_unrecovered_tests {
         assert_eq!(
           retained_after, baseline_retained,
           "SvnCommand::drop must reclaim idle Pieces::cached retention without Running<C>"
+        );
+
+        // W6-SVN R3 P4: simulate mid-fetch_piece cancellation after `drop(self.fetched.take())`
+        // demoted the prior piece into `Pieces::cached` while `cmd.fetched` is now `None`.
+        let piece2 = crate::vcs_store::svn_view::FetchedPiece::fetch(id, wanted)
+          .await
+          .expect("fetch rev 1 piece again");
+        let mut cmd2 = SvnCommand::new(
+          OneRepo,
+          DroppableStore {
+            alive,
+            unrecovered: false,
+            records: test_records(),
+            record: None,
+          },
+          &owner_principal(),
+          test_bounds(),
+        )
+        .expect("second tunnel starts");
+        cmd2.fetched = Some(piece2);
+        drop(cmd2.fetched.take());
+        let retained_mid_fetch =
+          crate::state::with_state(|state| state.store.budget.retained()).unwrap();
+        assert!(
+          retained_mid_fetch > baseline_retained,
+          "non-vacuity: dropping fetched mid-fetch_piece must demote bytes into Pieces::cached"
+        );
+        drop(cmd2);
+        let retained_after_mid_drop =
+          crate::state::with_state(|state| state.store.budget.retained()).unwrap();
+        assert_eq!(
+          retained_after_mid_drop, baseline_retained,
+          "SvnCommand::drop must reclaim idle Pieces::cached even when cancelled mid-fetch_piece"
         );
       },
       WAIT,

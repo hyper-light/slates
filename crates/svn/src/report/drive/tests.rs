@@ -1763,3 +1763,137 @@ fn upcoming_texts_with_index_skips_subdir_files_for_immediates_wc_with_unknown_r
     "Drive must not send nested dir/* files (sent {sent_files:?})"
   );
 }
+
+/// Runs one `(scenario, wc_depth, requested_depth)` case through `Drive::next` step-by-step and
+/// returns `(union_of_all_upcoming, max_single_upcoming_len, expected_target_ids)`.
+fn run_depth_matrix_case(
+  (index, green): (&Index, &Green),
+  (s_rev, t_rev, start_empty): (Revision, Revision, bool),
+  (wc_depth, requested_depth): (Depth, Depth),
+) -> (
+  std::collections::BTreeSet<ContentIdentity>,
+  usize,
+  std::collections::BTreeSet<ContentIdentity>,
+) {
+  let locks = LockTable::new();
+  let sources = Sources {
+    index,
+    repository: green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut report = trunk_report(s_rev, t_rev, false);
+  report.requested_depth = requested_depth;
+  report.target_info.depth = wc_depth;
+  report.target_info.start_empty = start_empty;
+  let mut drive = Drive::new(report, b"u").with_direct_updates(true);
+  let mut emitted = Vec::new();
+  let mut union = std::collections::BTreeSet::new();
+  let mut max_len = 0usize;
+  loop {
+    let upcoming = drive.upcoming_texts_with_index(index, 64, 1 << 20);
+    max_len = max_len.max(upcoming.len());
+    union.extend(upcoming);
+    match drive.next(&sources, 1) {
+      Next::Call(
+        Call::Add {
+          kind: NodeKind::File,
+          path,
+          ..
+        }
+        | Call::Open {
+          kind: NodeKind::File,
+          path,
+          ..
+        },
+      ) => emitted.push(path.to_owned()),
+      Next::Call(_) | Next::Paused => {}
+      Next::Waiting(w) => panic!("in-memory fixture must not wait: {w:?}"),
+      Next::Ended => break,
+    }
+  }
+  let expected = emitted
+    .iter()
+    .map(|rel| {
+      index
+        .node(&format!("/trunk/{rel}"), t_rev)
+        .unwrap()
+        .unwrap()
+        .text()
+        .unwrap()
+        .identity
+    })
+    .collect();
+  (union, max_len, expected)
+}
+
+/// W6-SVN R3 P3 #1 (`UpcomingCollector` full 60-case depth-gating oracle): Do run ALL 60
+/// combinations of 3 scenarios (`start_empty_r2`, `update_r1_to_r2`, `same_rev_r1_to_r1`) × 4
+/// working-copy depths (`Empty`, `Files`, `Immediates`, `Infinity`) × 5 requested depths
+/// (`Unknown`, `Empty`, `Files`, `Immediates`, `Infinity`) over a 3-level tree (`/trunk/root_a.txt`,
+/// `/trunk/sub/child_b.txt`, `/trunk/sub/deep/leaf_c.txt`). Expect: 0/60 mismatches — across every
+/// step of every drive, the union of `upcoming_texts_with_index` equals the exact set of file texts
+/// `Drive` actually emits (zero over-prefetch and zero under-prefetch), and every non-empty case
+/// observes the full expected batch in a single call.
+#[test]
+fn upcoming_texts_with_index_matches_drive_across_full_depth_matrix() {
+  let hist = "\n\
+revision alice 2026-01-01T00:00:01.000000Z
+mkdir trunk
+put trunk/root_a.txt r1-root-a
+mkdir trunk/sub
+put trunk/sub/child_b.txt r1-child-b
+mkdir trunk/sub/deep
+put trunk/sub/deep/leaf_c.txt r1-leaf-c
+
+revision alice 2026-01-01T00:00:02.000000Z
+put trunk/root_a.txt r2-root-a
+put trunk/sub/child_b.txt r2-child-b
+put trunk/sub/deep/leaf_c.txt r2-leaf-c
+";
+  let (index, green) = green::repository_from(hist);
+  let wc_depths = [
+    Depth::Empty,
+    Depth::Files,
+    Depth::Immediates,
+    Depth::Infinity,
+  ];
+  let req_depths = [
+    Depth::Unknown,
+    Depth::Empty,
+    Depth::Files,
+    Depth::Immediates,
+    Depth::Infinity,
+  ];
+  let scenarios = [
+    ("start_empty_r2", 2u64, 2u64, true),
+    ("update_r1_to_r2", 1u64, 2u64, false),
+    ("same_rev_r1_to_r1", 1u64, 1u64, false),
+  ];
+  let mut checked = 0usize;
+  let mut failures = Vec::new();
+  for &(label, s_rev, t_rev, start_empty) in &scenarios {
+    for &wc in &wc_depths {
+      for &req in &req_depths {
+        checked += 1;
+        let (union, max_len, expected) =
+          run_depth_matrix_case((&index, &green), (s_rev, t_rev, start_empty), (wc, req));
+        if union != expected || max_len != expected.len() {
+          failures.push(format!(
+            "[{label}] wc={wc:?} req={req:?}: expected {} ids, union={}, max_single={max_len}",
+            expected.len(),
+            union.len(),
+          ));
+        }
+      }
+    }
+  }
+  assert_eq!(checked, 60, "non-vacuity: must exercise all 60 depth cases");
+  assert!(
+    failures.is_empty(),
+    "UpcomingCollector depth mismatches ({}/60):\n{}",
+    failures.len(),
+    failures.join("\n")
+  );
+}

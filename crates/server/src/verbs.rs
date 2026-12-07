@@ -7869,22 +7869,19 @@ fn release_version_hold(store: &mut slates_vfs::volume::Store, hold: u64) {
 }
 
 /// Reserves `bytes` from `store`, evicting purely unpinned speculative base-text cache entries
-/// (`svn_texts::evict_cached_for`) before returning `BudgetExceeded` so speculative LRU caching
-/// never starves a volume admission, clone, restore, or resize.
+/// (`svn_texts::evict_cached_for`) before growing from the shared content pool (`store.reserve`)
+/// so speculative LRU caching never starves bounded volume admission, clone, restore, or resize
+/// and never latches `AnchorSegment::post_pool_want` on a locally satisfied reservation.
 fn reserve_bytes_reclaiming(
   store: &mut slates_vfs::volume::Store,
   vcs_stores: &mut crate::vcs_store::VcsStores,
   bytes: u64,
 ) -> Result<slates_mem::budget::Reservation, slates_mem::MemError> {
-  match store.reserve(bytes) {
-    Ok(reservation) => Ok(reservation),
-    Err(slates_mem::MemError::BudgetExceeded { .. })
-      if crate::vcs_store::svn_texts::evict_cached_for(store, vcs_stores, bytes) > 0 =>
-    {
-      store.reserve(bytes)
-    }
-    Err(error) => Err(error),
+  if let Ok(reservation) = store.budget.reserve(bytes) {
+    return Ok(reservation);
   }
+  let _ = crate::vcs_store::svn_texts::evict_cached_for(store, vcs_stores, bytes);
+  store.reserve(bytes)
 }
 
 /// Grows an admitted bounded volume's byte reservation by `new − old` bytes, whole or not at all
@@ -16236,15 +16233,11 @@ fn resize(
     (old_version, new_allowance),
   );
   if let Some(old) = old {
-    let combined = old.bytes.saturating_add(grown.map_or(0, |g| g.bytes));
-    state
-      .store
-      .budget
-      .release(slates_mem::budget::Reservation { bytes: combined });
-    match reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, limit) {
-      Ok(r) => slot.reservation = Some(r),
-      Err(_) => slot.reservation = None,
-    }
+    slot.reservation = Some(settle_byte_reservation(
+      &mut state.store.budget,
+      old.bytes,
+      limit,
+    ));
   }
   count_kept(state, VOLUME_ALLOWANCE_REFUSED, allowed);
   count_kept(state, VOLUME_ALLOWANCE_REFUSED, entries_allowed);
@@ -30210,6 +30203,55 @@ mod resize_admission_tests {
       "a resize down floors the entry allowance at the entries the volume holds"
     );
     assert_eq!(refused, 0, "no allowance was refused");
+  }
+
+  /// W6-SVN R3 P5 (`verbs::resize` hold-safe bounded shrink): Do create a bounded volume of
+  /// `MADE_BYTES`, raise a pressure hold consuming all remaining admittable room plus `MADE_BYTES`
+  /// (so releasing and re-reserving `SMALLER_BYTES` would fail `BudgetExceeded`), and shrink the
+  /// volume to `SMALLER_BYTES`. Expect: `Resize` succeeds, the slot keeps its `SMALLER_BYTES`
+  /// reservation (`slot.reservation == Some(Reservation { bytes: SMALLER_BYTES })`), and shard
+  /// committed bytes drop by exactly `MADE_BYTES - SMALLER_BYTES`.
+  #[test]
+  fn a_bounded_shrink_under_pressure_hold_keeps_its_reservation() {
+    let (before_comm, after_comm, kept_reservation) = crate::daemon::audit_on_shard(|state| {
+      let volume = made(
+        state,
+        "shrink-under-hold",
+        SizeClass::Bounded { limit: MADE_BYTES },
+      );
+      let before_comm = state.store.budget.committed();
+      let hold = state.store.admittable().saturating_add(MADE_BYTES);
+      state.store.budget.set_hold(hold);
+      resized(
+        state,
+        volume,
+        SizeClass::Bounded {
+          limit: SMALLER_BYTES,
+        },
+      );
+      let after_comm = state.store.budget.committed();
+      let id = state
+        .db
+        .partition()
+        .volume_by_name("shrink-under-hold")
+        .unwrap()
+        .id;
+      let handle = state.by_id[&id];
+      let kept_reservation = state.volumes.get(handle).unwrap().reservation;
+      (before_comm, after_comm, kept_reservation)
+    });
+    assert_eq!(
+      kept_reservation,
+      Some(slates_mem::budget::Reservation {
+        bytes: SMALLER_BYTES
+      }),
+      "shrinking a bounded volume under a pressure hold must keep its settled reservation"
+    );
+    assert_eq!(
+      before_comm.saturating_sub(after_comm),
+      MADE_BYTES - SMALLER_BYTES,
+      "committed bytes must release only old - new (before={before_comm}, after={after_comm})"
+    );
   }
 }
 

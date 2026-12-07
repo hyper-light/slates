@@ -249,8 +249,9 @@ pub(crate) fn reclaim_if_idle(state: &mut ShardState) {
 
 /// Evicts purely unpinned [`Pieces::cached`] entries (never touching [`Pieces::pinned`]) to free
 /// at least the shard budget deficit for a `needed_bytes` reservation, returning the bytes
-/// credited back to `store.budget`. Called before returning `BudgetExceeded` on volume admission
-/// or resize so speculative base-text caching can never starve bounded or dynamic allocations.
+/// credited back to `store.budget`. Called on mapped-budget misses before growing from the shared
+/// pool so speculative base-text caching never starves bounded volume admission, clone, restore,
+/// or resize reservations.
 pub(crate) fn evict_cached_for(
   store: &mut slates_vfs::volume::Store,
   vcs_stores: &mut crate::vcs_store::VcsStores,
