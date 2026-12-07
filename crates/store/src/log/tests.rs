@@ -5974,3 +5974,211 @@ fn s4_r5_tail_batch_double_fault_recovers_intact_synced_records() {
     (vec![1, 2, 4, 5], r5_m.end(), 2)
   );
 }
+
+/// Loads `bytes` durably into a fresh `SimFile` with `seed`.
+fn s4_r6_load_image(seed: u64, bytes: &[u8]) -> SimFile {
+  let sim = file(seed);
+  sim.write_all_at(bytes, 0).unwrap();
+  sim.sync_data().unwrap();
+  sim
+}
+
+/// Asserts that reopening `image` at `from` classifies as clean (`0` barriers on idle `sync()` and
+/// `begin()`/`commit_buffered()`, `1` barrier on batch `sync()`), returning `(new_end, new_image)`.
+fn s4_r6_assert_clean_reopen_and_append(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  image: &[u8],
+  from: u64,
+  expected_end: u64,
+  next_seq: u64,
+) -> (u64, Vec<u8>) {
+  let mut log =
+    ChangesetLog::recover_sealed(s4_r6_load_image(seed, image), from, seal, |_, _| {}).unwrap();
+  assert_eq!((log.end(), log.sync_barriers()), (expected_end, 0));
+  assert_eq!(log.sync().unwrap(), expected_end);
+  assert_eq!(log.sync_barriers(), 0);
+  assert_eq!(log.sync().unwrap(), expected_end);
+  assert_eq!(log.sync_barriers(), 0);
+  let next = append_buffered(
+    &mut log,
+    next_seq,
+    &payload(u8::try_from(next_seq).unwrap(), 128),
+    64,
+  );
+  assert_eq!((next.offset, log.sync_barriers()), (expected_end, 0));
+  let synced = log.sync().unwrap();
+  assert_eq!((synced, log.sync_barriers()), (next.end(), 1));
+  (synced, s4_r4_image_of(log))
+}
+
+/// Verifies that clearing a corrupted 48-byte EOF fence leaves an all-zero 48-byte tail that
+/// reopens cleanly (`0` idle barriers, `1` batch barrier), and that a `< 48`-byte all-zero tail
+/// also reopens cleanly while a single non-zero byte makes it stale.
+fn s4_r6_assert_cleared_fence_and_short_zero_tails(seal: [u8; SEAL_BYTES]) {
+  let (mut log, _) = s4_sealed_sim(570, seal);
+  let _ = append(&mut log, 1, &payload(1, 1_024), 512);
+  let r2 = append_buffered(&mut log, 2, &payload(2, 1_024), 512);
+  let end = log.sync().unwrap();
+  assert_eq!(end, r2.end());
+  let mut corrupt_fence = s4_r4_image_of(log);
+  assert_eq!(
+    u64::try_from(corrupt_fence.len()).unwrap(),
+    end + u64::try_from(SYNC_FENCE_BYTES).unwrap()
+  );
+  let last = corrupt_fence.len() - 1;
+  corrupt_fence[last] ^= 0x01;
+
+  // Session 2 clears the corrupted 48-byte fence to all zeros (1 barrier, same file length).
+  let (mut cleared_log, _) = s4_recover_sealed(s4_r6_load_image(571, &corrupt_fence), seal);
+  assert_eq!(cleared_log.sync().unwrap(), end);
+  assert_eq!(cleared_log.sync_barriers(), 1);
+  let zero_fence_image = s4_r4_image_of(cleared_log);
+  assert_eq!(zero_fence_image.len(), corrupt_fence.len());
+  assert!(
+    zero_fence_image[usize::try_from(end).unwrap()..]
+      .iter()
+      .all(|b| *b == 0)
+  );
+
+  // Session 3 reopens the all-zero 48-byte tail cleanly.
+  let _ = s4_r6_assert_clean_reopen_and_append(572, seal, &zero_fence_image, 0, end, 3);
+  let _ = s4_r6_assert_clean_reopen_and_append(573, seal, &zero_fence_image, end, end, 3);
+
+  // Short (< 48 B) all-zero tail is clean; flipping 1 byte inside it restores Stale.
+  let mut short_zero = zero_fence_image[..usize::try_from(end).unwrap() + 16].to_vec();
+  let _ = s4_r6_assert_clean_reopen_and_append(574, seal, &short_zero, 0, end, 3);
+  let tail_last = short_zero.len() - 1;
+  short_zero[tail_last] = 0x01;
+  let (mut short_stale, _) = s4_recover_sealed(s4_r6_load_image(575, &short_zero), seal);
+  assert_eq!(short_stale.sync().unwrap(), end);
+  assert_eq!(short_stale.sync_barriers(), 1);
+}
+
+/// S4 R6 polish (P3 — `restale_and_partial_clear`): Do: recover a faulted stale post-cut tail and
+/// clear it durably via idle `sync()`, leaving `[end, old_len)` all zero; reopen across two more
+/// sessions (covering both an all-zero tail and a subsequent bound `SLSF` + all-zero suffix before
+/// old EOF), plus a cleared 48-byte stale fence and a short `< 48`-byte zero tail.
+/// Expect: every reopen after the finished clear pays `0` `sync_data` barriers on idle `sync()`
+/// and `begin()`, and exactly `1` barrier on a buffered batch + `sync()`.
+#[test]
+fn s4_r6_reopen_after_cleared_stale_tail_pays_zero_extra_barriers() {
+  let seal = [0x61u8; SEAL_BYTES];
+  let (mut faulted, locs, _) = s4_r5_build_stale_record_session(565, seal, true);
+  let (r5, r6) = (locs[4], locs[5]);
+  for rec in [r5, r6] {
+    let bit = usize::try_from(rec.offset).unwrap() + HEADER_BYTES / 2;
+    faulted[bit] ^= 0x01;
+  }
+
+  // Session 2 clears the stale tail once (1 barrier) and leaves [r5.offset, len) all zero.
+  let (mut log2, found2) = s4_recover_sealed(s4_r6_load_image(566, &faulted), seal);
+  let seqs2: Vec<u64> = found2.iter().map(|loc| loc.header.sequence).collect();
+  assert_eq!((seqs2, log2.end()), (vec![1, 2, 3, 4], r5.offset));
+  assert_eq!(log2.sync().unwrap(), r5.offset);
+  assert_eq!(log2.sync_barriers(), 1);
+  let image2 = s4_r4_image_of(log2);
+  assert!(
+    image2[usize::try_from(r5.offset).unwrap()..]
+      .iter()
+      .all(|b| *b == 0)
+  );
+
+  // Session 3 (all-zero tail) and Session 4 (bound SLSF + all-zero suffix before old EOF).
+  let (end3, image3) = s4_r6_assert_clean_reopen_and_append(567, seal, &image2, 0, r5.offset, 5);
+  assert!(u64::try_from(image3.len()).unwrap() > end3 + u64::try_from(SYNC_FENCE_BYTES).unwrap());
+  let _ = s4_r6_assert_clean_reopen_and_append(568, seal, &image2, r5.offset, r5.offset, 5);
+  let _ = s4_r6_assert_clean_reopen_and_append(569, seal, &image3, 0, end3, 6);
+
+  s4_r6_assert_cleared_fence_and_short_zero_tails(seal);
+}
+
+/// Asserts that mutating a single byte at `dirty_at` in an otherwise clean tail causes recovery to
+/// classify the tail as `Stale` and durably clear `[end, len)` on the first write (`1` barrier,
+/// surviving `Crash::LoseAll` with `[end, len)` zeroed).
+fn s4_r6_assert_single_nonzero_tail_byte_clears_before_write(
+  seed: u64,
+  seal: [u8; SEAL_BYTES],
+  clean_image: &[u8],
+  end: u64,
+  dirty_at: usize,
+) {
+  let mut dirty = clean_image.to_vec();
+  dirty[dirty_at] ^= 0x80;
+  let (mut log, _) = s4_recover_sealed(s4_r6_load_image(seed, &dirty), seal);
+  assert_eq!((log.end(), log.sync_barriers()), (end, 0));
+  let _ = append_buffered(&mut log, 9, &payload(9, 128), 64);
+  assert_eq!(log.sync_barriers(), 1);
+  let crashed = log.into_file();
+  crashed.crash(Crash::LoseAll).unwrap();
+  let mut after = vec![0u8; dirty.len()];
+  crashed.read_exact_at(&mut after, 0).unwrap();
+  assert!(
+    after[usize::try_from(end).unwrap()..]
+      .iter()
+      .all(|b| *b == 0),
+    "stale byte at {dirty_at} must be durably cleared before write"
+  );
+}
+
+/// S4 R6 polish (P3 partial-clear safety): Do: construct an all-zero cleared tail exceeding
+/// `VERIFY_PIECE` (> 64 KiB) and a post-append tail with bound `SLSF` + `> 64 KiB` zero suffix;
+/// flip a single non-zero byte at the start, middle (across chunk boundary), final byte, and just
+/// past the bound `SLSF`.
+/// Expect: every single non-zero byte in `[end, len)` (outside an intact bound `SLSF` at `end`)
+/// classifies as `Stale` and durably clears `[end, len)` before the first write (`sync_barriers ==
+/// 1`), surviving `Crash::LoseAll` with zero stale bytes remaining.
+#[test]
+fn s4_r6_partially_zeroed_tail_stays_stale_and_clears_before_write() {
+  let seal = [0x62u8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(576, seal);
+  let r1 = append(&mut log, 1, &payload(1, 2_000), 1_024);
+  let r2 = append_buffered(&mut log, 2, &payload(2, 80_000), 4_096);
+  let _ = log.sync().unwrap();
+  let mut faulted = s4_r4_image_of(log);
+  let flip = usize::try_from(r2.offset).unwrap() + HEADER_BYTES / 2;
+  faulted[flip] ^= 0x01;
+
+  // Clear the > 64 KiB stale tail once.
+  let (mut log2, _) = s4_recover_sealed(s4_r6_load_image(577, &faulted), seal);
+  assert_eq!(log2.end(), r1.end());
+  assert_eq!(log2.sync().unwrap(), r1.end());
+  let zeroed_image = s4_r4_image_of(log2);
+  let end = usize::try_from(r1.end()).unwrap();
+  assert!(zeroed_image.len() - end > VERIFY_PIECE);
+
+  // Single non-zero byte at tail start, past VERIFY_PIECE boundary, and at EOF - 1.
+  for (offset, dirty_at) in [
+    (0u64, end),
+    (1, end + VERIFY_PIECE + 7),
+    (2, zeroed_image.len() - 1),
+  ] {
+    s4_r6_assert_single_nonzero_tail_byte_clears_before_write(
+      578 + offset,
+      seal,
+      &zeroed_image,
+      r1.end(),
+      dirty_at,
+    );
+  }
+
+  // Bound SLSF followed by > 64 KiB zeros: any non-zero byte right after SLSF or at EOF stays Stale.
+  let (end3, fence_zero_image) =
+    s4_r6_assert_clean_reopen_and_append(581, seal, &zeroed_image, 0, r1.end(), 3);
+  let after_fence = usize::try_from(end3).unwrap() + SYNC_FENCE_BYTES;
+  assert!(fence_zero_image.len() > after_fence + VERIFY_PIECE);
+  s4_r6_assert_single_nonzero_tail_byte_clears_before_write(
+    582,
+    seal,
+    &fence_zero_image,
+    end3,
+    after_fence,
+  );
+  s4_r6_assert_single_nonzero_tail_byte_clears_before_write(
+    583,
+    seal,
+    &fence_zero_image,
+    end3,
+    fence_zero_image.len() - 1,
+  );
+}

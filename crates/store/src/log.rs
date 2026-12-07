@@ -670,16 +670,18 @@ enum SyncState {
 }
 
 /// Explicit state of bytes past [`ChangesetLog::end`] observed when recovery finishes: any
-/// unrecovered trailing bytes other than an intact bound `SLSF` sync-proof fence at EOF must be
-/// durably zeroed before the first append or sync so stale records or fences from earlier sessions
-/// can never prove unsynced writes in a later session.
+/// unrecovered non-zero trailing bytes outside an intact bound `SLSF` sync-proof fence at `end`
+/// must be durably zeroed before the first append or sync so stale records or fences from earlier
+/// sessions can never prove unsynced writes in a later session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TailState {
-  /// EOF sits at `end`, or at `end + SYNC_FENCE_BYTES` holding only the intact bound `SLSF`
-  /// sync-proof fence for `end`.
+  /// EOF sits at `end`, or `[end, len)` contains only an optional intact bound `SLSF` sync-proof
+  /// fence at `end` followed by zero bytes to EOF (including an already-zeroed `[end, len)` left
+  /// by a prior session's finished [`ChangesetLog::clear_stale_tail`]).
   Clean,
-  /// Recovery stopped at `end < tail_end` with stale bytes in `[end, tail_end)` that must be
-  /// durably zeroed before writing any new record past `end`.
+  /// Recovery stopped at `end < tail_end` with stale non-zero bytes in `[end, tail_end)` outside
+  /// a bound `SLSF` fence at `end` that must be durably zeroed before writing any new record past
+  /// `end`.
   Stale { tail_end: u64 },
 }
 
@@ -844,7 +846,7 @@ impl<F: BlockFile> ChangesetLog<F> {
         break;
       }
     }
-    let tail_state = classify_tail_state(&file, len, &progress)?;
+    let tail_state = classify_tail_state(&file, len, &progress, &mut verify_buf)?;
     Ok(Self {
       file,
       seal: Seal(seal),
@@ -1219,8 +1221,10 @@ impl<F: BlockFile> ChangesetLog<F> {
   /// verifies the `SLSF` marker and preserves healthy trailing records; the next record cleanly
   /// overwrites `SLSF` at `target_end`.
   ///
-  /// Idempotent when already synced with a clean tail (zero flush syscalls); if recovery stopped
-  /// below EOF leaving stale trailing bytes, clears `[end, tail_end)` durably once. Refused while
+  /// Idempotent when already synced with a clean tail — at EOF, with an optional bound `SLSF`
+  /// fence at `end` followed by zero bytes to EOF, or with an already-zeroed `[end, len)` —
+  /// executing zero flush syscalls; if recovery stopped below EOF leaving stale non-zero trailing
+  /// bytes, clears `[end, tail_end)` durably once. Refused while
   /// a record is open. After a failed flush (Rebello et al., ATC 2020), a retry re-verifies every
   /// buffered record in `[durable_end, buffered_end)` against `(offset, seal)` and re-writes those
   /// pages dirty in bounded chunks before calling `sync_data`, failing closed if any page was lost.
@@ -5061,33 +5065,89 @@ pub(crate) fn verify_seal_matches_log<F: BlockFile>(
   ))
 }
 
-/// Classifies any bytes remaining in `[progress.end, len)` after recovery finishes: returns
-/// [`TailState::Clean`] at EOF (`len == progress.end`) or when `[progress.end, len)` holds solely
-/// the intact [`SYNC_FENCE_BYTES`]-byte `SLSF` sync-proof fence bound to `progress.end` and its
-/// authenticated chain tip, and [`TailState::Stale`] otherwise.
-fn classify_tail_state<F: BlockFile>(
-  file: &F,
-  len: u64,
-  progress: &RecoverState,
-) -> Result<TailState, LogError> {
-  if len <= progress.end {
-    return Ok(TailState::Clean);
-  }
-  let fence_end = offset_after(progress.end, SYNC_FENCE_BYTES)?;
-  if len != fence_end {
-    return Ok(TailState::Stale { tail_end: len });
-  }
+/// Returns `true` when `bytes` at `progress.end` decode as an intact [`SYNC_FENCE_BYTES`]-byte
+/// `SLSF` sync-proof fence bound to `progress.end`, `progress.seal`, and its authenticated chain
+/// tip.
+fn is_bound_sync_fence(bytes: &[u8; SYNC_FENCE_BYTES], progress: &RecoverState) -> bool {
   let Some(expected_prefix) = progress
     .expected_prev_id
     .or_else(|| progress.last_anchor.map(|anchor| anchor.identity_prefix))
   else {
-    return Ok(TailState::Stale { tail_end: len });
+    return false;
   };
-  let mut bytes = [0u8; SYNC_FENCE_BYTES];
-  file.read_exact_at(&mut bytes, progress.end)?;
-  let bound = decode_sync_fence(&bytes, progress.end, &progress.seal)
-    .is_some_and(|fence| fence.prev_identity_prefix == expected_prefix);
-  Ok(if bound {
+  decode_sync_fence(bytes, progress.end, &progress.seal)
+    .is_some_and(|fence| fence.prev_identity_prefix == expected_prefix)
+}
+
+/// Inspects up to the first [`SYNC_FENCE_BYTES`] bytes at `progress.end`, returning the offset
+/// from which remaining bytes to `len` must all be zero, or `None` when a non-zero leading
+/// [`SYNC_FENCE_BYTES`]-byte block is not a bound `SLSF` sync-proof fence.
+fn clean_tail_prefix_end<F: BlockFile>(
+  file: &F,
+  len: u64,
+  progress: &RecoverState,
+) -> Result<Option<u64>, LogError> {
+  let fence_len = u64::try_from(SYNC_FENCE_BYTES).map_err(|_| LogError::TooLarge)?;
+  if len.saturating_sub(progress.end) < fence_len {
+    return Ok(Some(progress.end));
+  }
+  let mut head = [0u8; SYNC_FENCE_BYTES];
+  file.read_exact_at(&mut head, progress.end)?;
+  if is_bound_sync_fence(&head, progress) || head.iter().all(|byte| *byte == 0) {
+    return Ok(Some(
+      progress
+        .end
+        .checked_add(fence_len)
+        .ok_or(LogError::TooLarge)?,
+    ));
+  }
+  Ok(None)
+}
+
+/// Returns `true` when every byte in `[from, end)` is zero, reading in bounded [`VERIFY_PIECE`]
+/// chunks and stopping immediately on the first non-zero byte without writing or syncing `file`.
+fn is_all_zero_span<F: BlockFile>(
+  file: &F,
+  (from, end): (u64, u64),
+  buffer: &mut Vec<u8>,
+) -> Result<bool, LogError> {
+  let piece_cap = u64::try_from(VERIFY_PIECE).map_err(|_| LogError::TooLarge)?;
+  let mut at = from;
+  while at < end {
+    let take =
+      usize::try_from(end.saturating_sub(at).min(piece_cap)).map_err(|_| LogError::TooLarge)?;
+    buffer.resize(take, 0);
+    file.read_exact_at(buffer, at)?;
+    if buffer.iter().any(|byte| *byte != 0) {
+      return Ok(false);
+    }
+    let step = u64::try_from(take).map_err(|_| LogError::TooLarge)?;
+    at = at.checked_add(step).ok_or(LogError::TooLarge)?;
+  }
+  Ok(true)
+}
+
+/// Classifies any bytes remaining in `[progress.end, len)` after recovery finishes: returns
+/// [`TailState::Clean`] at EOF (`len <= progress.end`), when `[progress.end, len)` holds an
+/// optional intact [`SYNC_FENCE_BYTES`]-byte `SLSF` sync-proof fence bound to `progress.end` and
+/// its authenticated chain tip followed by only zero bytes to EOF, or when every byte in
+/// `[progress.end, len)` is already zero (for instance, after a prior session's finished
+/// [`ChangesetLog::clear_stale_tail`]); returns [`TailState::Stale`] on the first non-zero byte
+/// outside a bound `SLSF` at `progress.end`.
+fn classify_tail_state<F: BlockFile>(
+  file: &F,
+  len: u64,
+  progress: &RecoverState,
+  buffer: &mut Vec<u8>,
+) -> Result<TailState, LogError> {
+  if len <= progress.end {
+    return Ok(TailState::Clean);
+  }
+  let clean = match clean_tail_prefix_end(file, len, progress)? {
+    Some(zero_from) => zero_from == len || is_all_zero_span(file, (zero_from, len), buffer)?,
+    None => false,
+  };
+  Ok(if clean {
     TailState::Clean
   } else {
     TailState::Stale { tail_end: len }
