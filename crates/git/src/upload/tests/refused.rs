@@ -1622,3 +1622,525 @@ fn object_info_visibility_matches_serve_on_deferred_and_derived_refs_and_resumes
   let fetch_req = command("fetch", &fetch_refs);
   assert_deferred_visibility_parity(&derived_served, Version::V2, &fetch_req, None);
 }
+
+/// Builds a single-commit repository with one large `entries`-file root tree (at delta `depth`)
+/// plus a hidden branch so `!all_objects_visible`, returning `(repo, store, pack, tip, blobs)`.
+fn single_large_tree_repo(
+  entries: usize,
+  depth: u64,
+) -> (
+  crate::store::Repository,
+  slates_vcs::ContentStore,
+  Vec<u8>,
+  crate::object_name::ObjectId,
+  Vec<crate::object_name::ObjectId>,
+) {
+  use core::convert::Infallible;
+  let mut objects = Vec::new();
+  let mut tree = Vec::new();
+  let mut blobs = Vec::with_capacity(entries);
+  for idx in 0..entries {
+    let content = format!("blob-content-{idx:04}-{:020}\n", idx * 17).into_bytes();
+    let id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &content)
+        .unwrap();
+    blobs.push(id);
+    objects.push((crate::object_name::Kind::Blob, content));
+    tree.extend_from_slice(format!("100644 file_{idx:04}.txt\0").as_bytes());
+    tree.extend_from_slice(id.as_bytes());
+  }
+  let tree_id =
+    crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Tree, &tree).unwrap();
+  objects.push((crate::object_name::Kind::Tree, tree));
+  let commit =
+    format!("tree {tree_id}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nsingle\n")
+      .into_bytes();
+  let commit_id = crate::object_name::name_of(
+    ObjectFormat::Sha1,
+    crate::object_name::Kind::Commit,
+    &commit,
+  )
+  .unwrap();
+  objects.push((crate::object_name::Kind::Commit, commit));
+  let (_, hidden_commit_id) =
+    push_commit_objects(&mut objects, b"secret".to_vec(), b"h", None, 2, "hidden");
+  let (pack, offsets) = encode_whole_pack(&objects);
+  let mut store = slates_vcs::ContentStore::new(1 << 26, 1 << 12).unwrap();
+  let mut repo = crate::store::Repository::new(ObjectFormat::Sha1);
+  let naming = crate::store::GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for ((kind, content), offset) in objects.iter().zip(offsets) {
+    let incoming = crate::store::Incoming {
+      kind: *kind,
+      content,
+      claimed: None,
+      depth,
+    };
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming, offset))
+      .unwrap();
+  }
+  repo.seal(&store, &mut push).unwrap();
+  repo.stage(&mut store, &mut push).unwrap();
+  let m1 = repo.admit(&store, &push, 1, Some(commit_id)).unwrap();
+  let m2 = repo
+    .admit(&store, &push, 2, Some(hidden_commit_id))
+    .unwrap();
+  repo.commit(&mut store, &mut push, &[m1, m2]).unwrap();
+  push.abandon(&mut store).unwrap();
+  (repo, store, pack, commit_id, blobs)
+}
+
+/// Evicts all windows of `pack` and drives `serve_in_turns(...).holding()` with `resume_away`
+/// under `budget`, returning `(refusal, out_len, left, pauses, budget_most, widened, refused)`.
+fn run_evicted_budgeted_turns(
+  repo: &mut crate::store::Repository,
+  store: &mut slates_vcs::ContentStore,
+  pack: &[u8],
+  visible_refs: &[NamedRef<'_>],
+  request: &[u8],
+  budget: u64,
+) -> (Option<Refusal>, usize, u64, usize, u64, u64, u64) {
+  for window in pack.chunks(1 << 12).map(slates_vcs::ContentId::of) {
+    assert!(store.mark_landed(&window));
+    store.let_go_landed(&window, None).unwrap();
+  }
+  repo.let_go_recent(store);
+  let mut clock = TestTicks(0);
+  let mut packs = CountingPacks::new(crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  });
+  let mut admission = Admission::new(budget);
+  let mut answer = {
+    let served = Served {
+      repository: repo,
+      store,
+      refs: visible_refs,
+      head: b"refs/heads/main",
+    };
+    crate::upload::serve_in_turns(
+      &served,
+      Version::V2,
+      Asked::Request(request),
+      &mut packs,
+      &mut admission,
+    )
+    .holding()
+  };
+  let mut out = Vec::new();
+  let mut pauses = 0usize;
+  loop {
+    let written = {
+      let served = Served {
+        repository: repo,
+        store,
+        refs: visible_refs,
+        head: b"refs/heads/main",
+      };
+      answer.write_within(
+        &served,
+        &mut packs,
+        &mut admission,
+        &mut out,
+        65_536,
+        &mut || true,
+      )
+    };
+    if let Some(waited) = answer.held_away() {
+      let (window, start, len) = store
+        .away_window(&waited.pack, waited.len, waited.offset)
+        .expect("waited window let go");
+      let from = usize::try_from(start).unwrap();
+      let to = from + usize::try_from(len).unwrap();
+      store.bring_back(&window, &pack[from..to]).unwrap();
+      assert!(answer.resume_away());
+      pauses += 1;
+      continue;
+    }
+    if written == Written::End || answer.held().is_some() {
+      break;
+    }
+  }
+  (
+    answer.refusal().cloned(),
+    out.len(),
+    admission.left(),
+    pauses,
+    packs.read_cache_budget_most,
+    packs.read_cache_widened,
+    packs.read_cache_refused,
+  )
+}
+
+/// §4.17.2 "Access" & A-958 (paused-tree `opening_tree` deduplication in both `WantVisibility`
+/// and negotiation `Sets::open_one`): do serve a 50 KiB (`1,220`-entry, `depth = 10`) single-commit
+/// tree under a 4 MiB `Admission` once resident and once after letting every pack window go, for
+/// both v2 `object-info` (exercising `WantVisibility::open_tree_for_objects`) and v2 tip `fetch`
+/// (exercising `Sets::open_one`). Expect: evicted runs pause multiple times (`pauses > 1`),
+/// succeed with `refusal == None`, and match resident `read_cache_budget_most`, `read_cache_widened`,
+/// `read_cache_refused == 0`, and `Admission::left()` without inflating the read cache.
+#[test]
+fn paused_evicted_tree_does_not_double_charge_opening_tree_in_verifying_or_choosing() {
+  let budget = 4u64 * (1 << 20);
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let (repo_res, store_res, _, tip_id, blobs) = single_large_tree_repo(1_220, 10);
+  let oi_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
+    .chain(
+      (0..16)
+        .flat_map(|_| blobs.iter())
+        .map(|oid| format!("oid {oid}").into_bytes()),
+    )
+    .collect();
+  let oi_refs: Vec<&[u8]> = oi_args.iter().map(Vec::as_slice).collect();
+  let oi_req = command("object-info", &oi_refs);
+
+  let served_res = Served {
+    repository: &repo_res,
+    store: &store_res,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let mut clock_res = TestTicks(0);
+  let (oi_ref_res, oi_out_res, oi_left_res, oi_packs_res) =
+    run_budgeted_turns(&served_res, &oi_req, budget, &mut clock_res);
+  assert_eq!(oi_ref_res, None);
+
+  let (mut repo_ev, mut store_ev, pack_ev, _, _) = single_large_tree_repo(1_220, 10);
+  let (oi_ref_ev, oi_out_ev, oi_left_ev, oi_pauses, oi_budget_ev, oi_widened_ev, oi_refused_ev) =
+    run_evicted_budgeted_turns(
+      &mut repo_ev,
+      &mut store_ev,
+      &pack_ev,
+      &visible_refs,
+      &oi_req,
+      budget,
+    );
+  assert!(oi_pauses > 1, "non-vacuity: evicted tree must pause >1x");
+  assert_eq!(oi_ref_ev, None);
+  assert_eq!((oi_out_ev, oi_left_ev), (oi_out_res, oi_left_res));
+  assert_eq!(
+    (oi_budget_ev, oi_widened_ev, oi_refused_ev),
+    (
+      oi_packs_res.read_cache_budget_most,
+      oi_packs_res.read_cache_widened,
+      0
+    ),
+  );
+
+  // Also verify Sets::open_one in choosing phase (tip commit want skips WantVisibility).
+  let tip_fetch = command(
+    "fetch",
+    &[
+      format!("want {tip_id}").as_bytes(),
+      b"filter blob:none",
+      b"done",
+    ],
+  );
+  let (repo_c_res, store_c_res, _, _, _) = single_large_tree_repo(1_220, 10);
+  let served_c_res = Served {
+    repository: &repo_c_res,
+    store: &store_c_res,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let mut clock_c = TestTicks(0);
+  let (fe_ref_res, _, _, fe_packs_res) =
+    run_budgeted_turns(&served_c_res, &tip_fetch, budget, &mut clock_c);
+  assert_eq!(fe_ref_res, None);
+
+  let (mut repo_c_ev, mut store_c_ev, pack_c_ev, _, _) = single_large_tree_repo(1_220, 10);
+  let (fe_ref_ev, _, _, fe_pauses, fe_budget_ev, fe_widened_ev, fe_refused_ev) =
+    run_evicted_budgeted_turns(
+      &mut repo_c_ev,
+      &mut store_c_ev,
+      &pack_c_ev,
+      &visible_refs,
+      &tip_fetch,
+      budget,
+    );
+  assert!(
+    fe_pauses > 1,
+    "non-vacuity: choosing evicted tree must pause >1x"
+  );
+  assert_eq!(fe_ref_ev, None);
+  assert_eq!(
+    (fe_budget_ev, fe_widened_ev, fe_refused_ev),
+    (
+      fe_packs_res.read_cache_budget_most,
+      fe_packs_res.read_cache_widened,
+      0
+    ),
+  );
+}
+
+/// Builds a repository with `tree_refs` direct-tree lightweight tag refs (`refs/tags/t0000..`,
+/// each pointing directly to a `Kind::Tree` with `files_per_tree` entries at delta `depth`) plus
+/// one hidden commit ref so `!all_objects_visible`.
+fn direct_tree_tags_repo(
+  tree_refs: usize,
+  files_per_tree: usize,
+  depth: u64,
+) -> (
+  crate::store::Repository,
+  slates_vcs::ContentStore,
+  Vec<Vec<u8>>,
+  Vec<crate::object_name::ObjectId>,
+  crate::object_name::ObjectId,
+) {
+  use core::convert::Infallible;
+  let mut objects = Vec::new();
+  let mut filler = Vec::with_capacity(files_per_tree.saturating_sub(1));
+  for idx in 0..files_per_tree.saturating_sub(1) {
+    let content = format!("filler-blob-{idx:04}\n").into_bytes();
+    let id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &content)
+        .unwrap();
+    objects.push((crate::object_name::Kind::Blob, content));
+    filler.push((format!("f{idx:04}.txt"), id));
+  }
+  let mut tree_ids = Vec::with_capacity(tree_refs);
+  let mut step_blobs = Vec::with_capacity(tree_refs);
+  for step in 0..tree_refs {
+    let blob = format!("tree-tag-blob-{step:04}\n").into_bytes();
+    let blob_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &blob)
+        .unwrap();
+    step_blobs.push(blob_id);
+    objects.push((crate::object_name::Kind::Blob, blob));
+    let mut tree = Vec::new();
+    for (name, id) in &filler {
+      tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+      tree.extend_from_slice(id.as_bytes());
+    }
+    tree.extend_from_slice(b"100644 z_step.txt\0");
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Tree, &tree)
+        .unwrap();
+    objects.push((crate::object_name::Kind::Tree, tree));
+    tree_ids.push(tree_id);
+  }
+  let (hidden_blob_id, hidden_commit_id) = push_commit_objects(
+    &mut objects,
+    b"secret-direct-tree-blob\n".to_vec(),
+    b"secret",
+    None,
+    1_600_000_000,
+    "hidden",
+  );
+  let (pack, offsets) = encode_whole_pack(&objects);
+  let mut store = slates_vcs::ContentStore::new(1 << 26, 1 << 12).unwrap();
+  let mut repo = crate::store::Repository::new(ObjectFormat::Sha1);
+  let naming = crate::store::GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for ((kind, content), offset) in objects.iter().zip(offsets) {
+    let incoming = crate::store::Incoming {
+      kind: *kind,
+      content,
+      claimed: None,
+      depth,
+    };
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming, offset))
+      .unwrap();
+  }
+  repo.seal(&store, &mut push).unwrap();
+  repo.stage(&mut store, &mut push).unwrap();
+  let mut moves = Vec::with_capacity(tree_refs + 1);
+  let mut ref_names = Vec::with_capacity(tree_refs);
+  for (idx, tid) in tree_ids.iter().enumerate() {
+    let green = u64::try_from(idx + 1).unwrap();
+    ref_names.push(format!("refs/tags/t{idx:04}").into_bytes());
+    moves.push(repo.admit(&store, &push, green, Some(*tid)).unwrap());
+  }
+  let hid_green = u64::try_from(tree_refs + 1).unwrap();
+  moves.push(
+    repo
+      .admit(&store, &push, hid_green, Some(hidden_commit_id))
+      .unwrap(),
+  );
+  repo.commit(&mut store, &mut push, &moves).unwrap();
+  push.abandon(&mut store).unwrap();
+  (repo, store, ref_names, step_blobs, hidden_blob_id)
+}
+
+/// §4.17.2 "Access" & A-958 (direct-tree lightweight tag refs trigger `commit_begun` uniformly):
+/// do serve v2 `object-info` (4,500 oids) and v2 `fetch` (300 blobs) over 300 lightweight tags
+/// pointing directly to 100-entry trees (`depth = 10`) alongside a hidden ref under 4 MiB
+/// `Admission`. Expect: both succeed with `refusal == None`, `read_cache_widened == 0`,
+/// `read_cache_refused == 0`, `read_cache_budget_most <= 1 MiB`, `Admission::left() > 3 MiB`,
+/// `PositionCache` hits > 0, and hidden-only blob refused `NotOurs`.
+#[test]
+fn direct_tree_lightweight_tags_bound_admission_and_populate_position_cache() {
+  let tree_refs = 300usize;
+  let budget = 4u64 * (1 << 20);
+  let (repo_oi, store_oi, ref_names_oi, blobs_oi, hidden_blob) =
+    direct_tree_tags_repo(tree_refs, 100, 10);
+  let visible_oi: Vec<NamedRef<'_>> = ref_names_oi
+    .iter()
+    .enumerate()
+    .map(|(i, name)| NamedRef {
+      name: name.as_slice(),
+      green: u64::try_from(i + 1).unwrap(),
+    })
+    .collect();
+  let served_oi = Served {
+    repository: &repo_oi,
+    store: &store_oi,
+    refs: &visible_oi,
+    head: b"refs/heads/main",
+  };
+  let oi_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
+    .chain(
+      (0..15)
+        .flat_map(|_| blobs_oi.iter())
+        .map(|oid| format!("oid {oid}").into_bytes()),
+    )
+    .collect();
+  let oi_refs: Vec<&[u8]> = oi_args.iter().map(Vec::as_slice).collect();
+  let oi_req = command("object-info", &oi_refs);
+  let (oi_left, oi_hits) = assert_bounded_deferred_budget(&served_oi, &oi_req, budget, 200_000);
+  assert!(
+    oi_left > 3 * (1 << 20) && oi_hits > 0,
+    "direct-tree object-info left={oi_left} B, hits={oi_hits}"
+  );
+
+  let (repo_fe, store_fe, ref_names_fe, blobs_fe, _) = direct_tree_tags_repo(tree_refs, 100, 10);
+  let visible_fe: Vec<NamedRef<'_>> = ref_names_fe
+    .iter()
+    .enumerate()
+    .map(|(i, name)| NamedRef {
+      name: name.as_slice(),
+      green: u64::try_from(i + 1).unwrap(),
+    })
+    .collect();
+  let served_fe = Served {
+    repository: &repo_fe,
+    store: &store_fe,
+    refs: &visible_fe,
+    head: b"refs/heads/main",
+  };
+  let fe_args: Vec<Vec<u8>> = blobs_fe
+    .iter()
+    .map(|oid| format!("want {oid}").into_bytes())
+    .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+    .collect();
+  let fe_refs: Vec<&[u8]> = fe_args.iter().map(Vec::as_slice).collect();
+  let fe_req = command("fetch", &fe_refs);
+  let (fe_left, fe_hits) = assert_bounded_deferred_budget(&served_fe, &fe_req, budget, 1);
+  assert!(
+    fe_left > 3 * (1 << 20) && fe_hits > 0,
+    "direct-tree fetch left={fe_left} B, hits={fe_hits}"
+  );
+
+  // Hidden blob remains unreachable and refused NotOurs.
+  let hidden_req = command(
+    "fetch",
+    &[format!("want {hidden_blob}").as_bytes(), b"done"],
+  );
+  let mut clock = TestTicks(0);
+  let (hid_refusal, _, _, _) = run_budgeted_turns(&served_oi, &hidden_req, budget, &mut clock);
+  assert_eq!(
+    hid_refusal,
+    Some(Refusal::Negotiation(negotiation::Refusal::NotOurs {
+      id: hidden_blob,
+    }))
+  );
+}
+
+/// Steps a `.holding()` request under `room` and, if `choose` transitions to `held` with zero
+/// head bytes written yet, asserts `give_up()` drains the refusal and returns the `Written` value
+/// observed at the transition.
+fn probe_undecided_choosing_hold(served: &Served<'_>, fetch: &[u8], room: u64) -> Option<Written> {
+  let mut clock = TestTicks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(room);
+  let mut answer = crate::upload::serve_in_turns(
+    served,
+    Version::V2,
+    Asked::Request(fetch),
+    &mut packs,
+    &mut admission,
+  )
+  .holding();
+  if answer.held().is_some() {
+    return None;
+  }
+  let mut out = Vec::new();
+  let mut held_return = None;
+  for _ in 0..64 {
+    let written = answer.write_within(
+      served,
+      &mut packs,
+      &mut admission,
+      &mut out,
+      65_536,
+      &mut || true,
+    );
+    if answer.held().is_some() {
+      held_return = Some(written);
+      break;
+    }
+    if written == Written::End {
+      break;
+    }
+  }
+  let written = held_return.filter(|_| out.is_empty())?;
+  answer.give_up();
+  while answer.write_within(
+    served,
+    &mut packs,
+    &mut admission,
+    &mut out,
+    65_536,
+    &mut || true,
+  ) == Written::More
+  {}
+  assert!(matches!(answer.refusal(), Some(Refusal::PastAdmission(_))));
+  assert!(!out.is_empty());
+  Some(written)
+}
+
+/// A-958 (`Answer::write_within` returns `Written::More` when undecided `choosing` transitions
+/// into `self.held` on `PastAdmission`): do step a `.holding()` v2 `fetch` whose `choose` step
+/// runs past a tight `Admission` before sections are written (so `refuse_before` clears
+/// `self.choosing` and `hold_refused` moves the refusal words into `self.held`). Expect: that
+/// `write_within` call returns `Written::More` (never `Written::End`) with `answer.held().is_some()`,
+/// and calling `give_up()` then drains the refusal bytes and ends with `Written::End`.
+#[test]
+fn write_within_returns_more_when_undecided_choosing_holds_past_admission() {
+  let fixture = served::served();
+  let served = Served {
+    repository: &fixture.repository,
+    store: &fixture.store,
+    refs: &REFS,
+    head: b"refs/heads/main",
+  };
+  let fetch = command("fetch", &[&naming("want", THIRD), b"deepen 2", b"done"]);
+  let found = (1u64..=10_000).find_map(|room| {
+    probe_undecided_choosing_hold(&served, &fetch, room).map(|written| (room, written))
+  });
+  let (room, written) = found.expect(
+    "non-vacuity: must hit PastAdmission inside undecided choosing before writing head bytes",
+  );
+  assert_eq!(
+    written,
+    Written::More,
+    "room={room}: write_within must return Written::More when choosing transitions to held"
+  );
+}

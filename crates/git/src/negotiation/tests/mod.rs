@@ -2505,3 +2505,188 @@ fn a_clones_wanted_tips_are_painted_a_unit_each() {
   assert_eq!(stepped, whole);
   assert!(most <= 2, "a step read {most}");
 }
+
+/// Graph wrapper that injects `pauses_left` waiting retries on each tree's entry-id read and
+/// records how many times `opening_tree` was invoked per tree.
+struct PausingTrees<'g> {
+  graph: &'g TestGraph,
+  pauses_left: RefCell<BTreeMap<u32, usize>>,
+  waiting: std::cell::Cell<bool>,
+  opening_calls: RefCell<BTreeMap<u32, usize>>,
+}
+
+impl PausingTrees<'_> {
+  /// Returns `true` and marks `waiting` if `tree` still has injected pauses remaining.
+  fn maybe_pause(&self, tree: u32) -> bool {
+    let mut map = self.pauses_left.borrow_mut();
+    if let Some(left) = map.get_mut(&tree)
+      && *left > 0
+    {
+      *left -= 1;
+      self.waiting.set(true);
+      return true;
+    }
+    false
+  }
+}
+
+impl Graph for PausingTrees<'_> {
+  type Node = u32;
+  type Green = u32;
+
+  fn node(&self, id: &ObjectId) -> Option<u32> {
+    self.graph.node(id)
+  }
+  fn id(&self, node: u32) -> ObjectId {
+    self.graph.id(node)
+  }
+  fn kind(&self, node: u32) -> Kind {
+    self.graph.kind(node)
+  }
+  fn commit(&self, node: u32) -> Option<CommitRow<u32>> {
+    self.graph.commit(node)
+  }
+  fn parents(&self, commit: u32) -> impl Iterator<Item = u32> {
+    self.graph.parents(commit)
+  }
+  fn entries(&self, tree: u32) -> impl Iterator<Item = u32> {
+    self.graph.entries(tree)
+  }
+  fn entry_ids(&self, tree: u32) -> Vec<ObjectId> {
+    if self.maybe_pause(tree) {
+      return Vec::new();
+    }
+    self.graph.entry_ids(tree)
+  }
+  fn tree_entry_ids(&self, tree: u32) -> Vec<ObjectId> {
+    if self.maybe_pause(tree) {
+      return Vec::new();
+    }
+    self.graph.tree_entry_ids(tree)
+  }
+  fn diff_entry_ids(&self, tree: u32, against: u32) -> Vec<(ObjectId, Option<ObjectId>)> {
+    if self.maybe_pause(tree) {
+      return Vec::new();
+    }
+    self.graph.diff_entry_ids(tree, against)
+  }
+  fn diff_tree_entry_ids(&self, tree: u32, against: u32) -> Vec<(ObjectId, Option<ObjectId>)> {
+    if self.maybe_pause(tree) {
+      return Vec::new();
+    }
+    self.graph.diff_tree_entry_ids(tree, against)
+  }
+  fn opening_tree(&self, tree: u32, _admission: &mut Admission) {
+    *self.opening_calls.borrow_mut().entry(tree).or_default() += 1;
+  }
+  fn is_waiting(&self) -> bool {
+    self.waiting.get()
+  }
+  fn named_entries(&self, tree: u32) -> impl Iterator<Item = (u32, Vec<u8>)> {
+    self.graph.named_entries(tree)
+  }
+  fn size(&self, blob: u32) -> u64 {
+    self.graph.size(blob)
+  }
+  fn target(&self, tag: u32) -> Option<u32> {
+    self.graph.target(tag)
+  }
+  fn tips(&self) -> impl Iterator<Item = u32> {
+    self.graph.tips()
+  }
+  fn tags(&self) -> impl Iterator<Item = u32> {
+    self.graph.tags()
+  }
+  fn greens_at(&self, head: u32) -> impl Iterator<Item = (u32, u64)> {
+    self.graph.greens_at(head)
+  }
+  fn versions_at(&self, green: u32, head: u32) -> impl Iterator<Item = u64> {
+    self.graph.versions_at(green, head)
+  }
+  fn fast_forward(&self, green: u32, version: u64) -> bool {
+    self.graph.fast_forward(green, version)
+  }
+  fn brought(&self, green: u32, version: u64) -> impl Iterator<Item = u32> {
+    self.graph.brought(green, version)
+  }
+  fn tips_from(&self, from: usize) -> impl Iterator<Item = (usize, u32)> {
+    self.graph.tips_from(from)
+  }
+  fn tags_from(&self, from: usize) -> impl Iterator<Item = (usize, u32)> {
+    self.graph.tags_from(from)
+  }
+}
+
+/// A-958 (negotiation `Sets::open_one` pause/resume idempotency): do negotiate a two-commit
+/// history with a root tree and nested subtree where every tree read pauses 5 times on let-go
+/// pack windows (`graph.is_waiting() == true`). Expect: every tree charges `opening_tree`
+/// exactly once (never `pauses + 1` times), all injected pauses occur (non-vacuity), and the
+/// resulting pack matches the non-pausing oracle.
+#[test]
+fn paused_tree_retries_in_negotiation_charge_opening_tree_only_once() {
+  let mut graph = TestGraph::default();
+  let b1 = graph.new_blob(10);
+  let b2 = graph.new_blob(20);
+  let sub1 = graph.new_tree(&[b1]);
+  let root1 = graph.new_tree(&[sub1, b2]);
+  let c1 = graph.new_commit(&[], root1, 1);
+  let b3 = graph.new_blob(30);
+  let sub2 = graph.new_tree(&[b1, b3]);
+  let root2 = graph.new_tree(&[sub2, b2]);
+  let c2 = graph.new_commit(&[c1], root2, 2);
+  graph.tips.push(c2);
+
+  let wants = [graph.id(c2)];
+  let request = Request {
+    wants: &wants,
+    haves: &[],
+    done: true,
+    wait_for_done: false,
+    shallow: &[],
+    deepen: None,
+    filter: None,
+    sparse: None,
+    include_tag: false,
+    thin: false,
+  };
+  let expected = negotiate(&graph, &request, &mut Admission::new(u64::MAX)).unwrap();
+
+  let trees = [root1, sub1, root2, sub2];
+  let pauses_per_tree = 5usize;
+  let pausing = PausingTrees {
+    graph: &graph,
+    pauses_left: RefCell::new(trees.iter().map(|&t| (t, pauses_per_tree)).collect()),
+    waiting: std::cell::Cell::new(false),
+    opening_calls: RefCell::new(BTreeMap::new()),
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let Ok(super::Begun::Selecting(mut negotiating)) =
+    super::begin(&pausing, &request, &mut admission)
+  else {
+    panic!("expected stepped selection");
+  };
+  let mut pauses = 0usize;
+  let outcome = loop {
+    let step = negotiating
+      .step(&pausing, &mut admission, &mut || true)
+      .unwrap();
+    if pausing.waiting.replace(false) {
+      pauses += 1;
+      continue;
+    }
+    if let Some(done) = step {
+      break done;
+    }
+  };
+  assert_eq!(outcome, expected);
+  assert_eq!(pauses, trees.len() * pauses_per_tree);
+  let calls = pausing.opening_calls.borrow();
+  for tree in trees {
+    assert_eq!(
+      calls.get(&tree).copied(),
+      Some(1),
+      "tree {tree} charged opening_tree {:?} times across {pauses_per_tree} pauses",
+      calls.get(&tree)
+    );
+  }
+}

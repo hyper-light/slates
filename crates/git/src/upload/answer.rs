@@ -1094,6 +1094,8 @@ impl<K> Answer<K> {
 
   /// Gives up a held refusal ([`Answer::holding`]) or an in-place paused wait: answered as it
   /// would have been had it not been held, its words written next. Nothing when nothing is held.
+  /// Dropping an active `verifying` state leaves its temporary holds conservatively charged to the
+  /// discarded request's [`Admission`].
   pub fn give_up(&mut self) {
     if let Some((_, refusal)) = self.paused_away.take() {
       self.holds = false;
@@ -1198,6 +1200,8 @@ impl<K> Answer<K> {
       return if self.head_written < self.head.len()
         || self.choosing.is_some()
         || self.pack.is_some()
+        || self.held.is_some()
+        || self.paused_away.is_some()
       {
         Written::More
       } else {

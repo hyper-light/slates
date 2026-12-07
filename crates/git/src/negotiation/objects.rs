@@ -233,6 +233,10 @@ struct Sets<N> {
   /// signal, and a tree's entries are its user's to number). One tree at a time, its ids held from the admission while
   /// it is taken and given back once its last is (a tree's ids are the walk's for a while, never its answer's).
   taking: Option<Taking>,
+  /// Tree whose `graph.opening_tree` breadth was already charged before pausing on a let-go pack
+  /// window, so retries after bringing windows back do not double-charge `trees_met` or inflate
+  /// the read cache.
+  paused_tree: Option<N>,
 }
 
 /// A tree's entries being taken one a unit ([`Sets::taking`]).
@@ -416,6 +420,7 @@ impl<N: Copy + Ord + Into<u64> + TryFrom<u64>, G: Copy> Selecting<N, G> {
         path: Vec::new(),
         path_peak: Peak::default(),
         taking: None,
+        paused_tree: None,
       },
     }
   }
@@ -1163,7 +1168,9 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
       }
       _ => None,
     };
-    graph.opening_tree(tree, admission);
+    if self.paused_tree != Some(tree) {
+      graph.opening_tree(tree, admission);
+    }
     let trees_only = view.filter.is_some_and(Filter::skips_all_blobs);
     let entries = match (can_diff, trees_only) {
       (Some(base), true) => TakingEntries::Diff(graph.diff_tree_entry_ids(tree, base)),
@@ -1172,9 +1179,11 @@ impl<N: Copy + Ord + Into<u64>> Sets<N> {
       (None, false) => TakingEntries::Plain(graph.entry_ids(tree)),
     };
     if graph.is_waiting() {
+      self.paused_tree = Some(tree);
       self.open.push((tree, depth, against));
       return Ok(());
     }
+    self.paused_tree = None;
     self.mark_opened(tree, depth, admission)?;
     counters.trees = counters.trees.saturating_add(1);
     self.begin_taking(entries, depth, admission)

@@ -21,9 +21,10 @@
 //!    deferred, by one shared cooperatively sliced traversal (commits-only with generation pruning
 //!    when every unresolved object is a commit; commits, tags, and single-entry-per-unit tree reads
 //!    otherwise). Every verifier allocation is charged to the request's [`Admission`] before
-//!    allocating and released once verification finishes, per-commit position/read-cache breadth
-//!    resets via `commit_begun` before each commit's trees, and any let-go pack window pauses the
-//!    traversal in place without restarting.
+//!    admission room back once verification finishes, per-root-tree position/read-cache breadth
+//!    resets via `commit_begun` on first entry to each root tree (commit trees, tag-targeted
+//!    trees, and direct-tree refs), and any let-go pack window pauses the traversal in place
+//!    without restarting or double-charging `opening_tree`.
 
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -163,13 +164,13 @@ impl Visited {
     }
   }
 
-  /// Inserts `node`, charging any net byte growth to `admission` before allocating and recording
-  /// its [`Hold`].
+  /// Inserts `node`, charging any net byte growth to `admission` before allocating and coalescing
+  /// it into `traversal_hold`.
   fn insert(
     &mut self,
     node: u64,
     admission: &mut Admission,
-    holds: &mut Vec<Hold>,
+    traversal_hold: &mut Option<Hold>,
   ) -> Result<(), Refusal> {
     match &mut self.form {
       VisitedForm::Sparse(set) => {
@@ -178,7 +179,7 @@ impl Visited {
         }
         let needed =
           btree_entry_bytes::<u64, ()>().saturating_mul(to_u64(set.len().saturating_add(1)));
-        charge_visited_growth(&mut self.charged, needed, admission, holds)?;
+        charge_visited_growth(&mut self.charged, needed, admission, traversal_hold)?;
         set.insert(node);
         self.maybe_switch_to_bits();
         Ok(())
@@ -189,7 +190,7 @@ impl Visited {
         }
         let plan = plan_bit_growth(*start, words.len(), node, admission)?;
         let needed = bits_bytes(plan.new_len);
-        charge_visited_growth(&mut self.charged, needed, admission, holds)?;
+        charge_visited_growth(&mut self.charged, needed, admission, traversal_hold)?;
         apply_bit_plan(start, words, plan, node);
         Ok(())
       }
@@ -233,19 +234,90 @@ impl Visited {
   }
 }
 
-/// Charges `needed - charged` bytes to `admission` before allocating, appending the new [`Hold`].
+/// Charges `delta` temporary traversal bytes to `admission` and coalesces them into the single
+/// `traversal_hold`, eliminating any uncharged auxiliary `Vec<Hold>`.
+fn hold_traversal(
+  traversal_hold: &mut Option<Hold>,
+  delta: u64,
+  admission: &mut Admission,
+) -> Result<(), Refusal> {
+  if delta == 0 {
+    return Ok(());
+  }
+  let extra = admission.hold(delta).map_err(Refusal::PastAdmission)?;
+  match traversal_hold.take() {
+    None => *traversal_hold = Some(extra),
+    Some(prev) => {
+      let before = admission.left();
+      admission.release(prev);
+      admission.release(extra);
+      let combined = admission.left().saturating_sub(before);
+      if let Ok(merged) = admission.hold(combined) {
+        *traversal_hold = Some(merged);
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Adds `additional` to `current`, refusing with [`Refusal::PastAdmission`] on `usize` overflow.
+fn checked_add_len(
+  current: usize,
+  additional: usize,
+  admission: &Admission,
+) -> Result<usize, Refusal> {
+  current.checked_add(additional).ok_or_else(|| {
+    Refusal::PastAdmission(PastAdmission {
+      asked: u64::MAX,
+      left: admission.left(),
+    })
+  })
+}
+
+/// Pre-charges geometric power-of-two capacity growth on `vec` into `traversal_hold` and reserves
+/// that exact capacity before pushing, so `vec.capacity() * size_of::<T>()` never exceeds what
+/// `admission` authorized.
+fn reserve_vec_charged<T>(
+  vec: &mut Vec<T>,
+  charged_cap: &mut usize,
+  needed_len: usize,
+  admission: &mut Admission,
+  traversal_hold: &mut Option<Hold>,
+) -> Result<(), Refusal> {
+  if needed_len <= vec.capacity() {
+    return Ok(());
+  }
+  let target = needed_len.checked_next_power_of_two().unwrap_or(needed_len);
+  if target > *charged_cap {
+    let delta_items = target.saturating_sub(*charged_cap);
+    let delta_bytes = to_u64(size_of::<T>())
+      .checked_mul(to_u64(delta_items))
+      .ok_or_else(|| {
+        Refusal::PastAdmission(PastAdmission {
+          asked: u64::MAX,
+          left: admission.left(),
+        })
+      })?;
+    hold_traversal(traversal_hold, delta_bytes, admission)?;
+    *charged_cap = target;
+  }
+  vec.reserve_exact(target.saturating_sub(vec.len()));
+  Ok(())
+}
+
+/// Charges `needed - charged` bytes to `admission` before allocating, coalescing into
+/// `traversal_hold`.
 fn charge_visited_growth(
   charged: &mut u64,
   needed: u64,
   admission: &mut Admission,
-  holds: &mut Vec<Hold>,
+  traversal_hold: &mut Option<Hold>,
 ) -> Result<(), Refusal> {
   if needed <= *charged {
     return Ok(());
   }
   let delta = needed.saturating_sub(*charged);
-  let hold = admission.hold(delta).map_err(Refusal::PastAdmission)?;
-  holds.push(hold);
+  hold_traversal(traversal_hold, delta, admission)?;
   *charged = needed;
   Ok(())
 }
@@ -369,6 +441,32 @@ enum Phase {
   WalkObjects,
 }
 
+/// Node queued on [`WantVisibility::stack`], distinguishing root-tree boundaries (commit trees,
+/// annotated-tag target trees, and direct-tree visible ref heads) from subtrees and history nodes
+/// so `graph.commit_begun` fires uniformly once per root tree and never inside subtree descent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackItem {
+  /// Regular traversal node (commit, parent, tag, blob, or subtree beneath an already-begun root).
+  Node(u64),
+  /// Root-tree entry point: resets per-root-tree position/read-cache breadth via `commit_begun`
+  /// once when first opened.
+  RootTree(u64),
+}
+
+impl StackItem {
+  /// Object position carried by this stack entry.
+  fn node(self) -> u64 {
+    match self {
+      Self::Node(node) | Self::RootTree(node) => node,
+    }
+  }
+
+  /// Whether opening this tree begins a new root-tree working set (`graph.commit_begun`).
+  fn is_root_tree(self) -> bool {
+    matches!(self, Self::RootTree(_))
+  }
+}
+
 /// Active tree whose unresolved entry ids are being resolved one entry per unit.
 struct TakingTree {
   entries: Vec<ObjectId>,
@@ -388,18 +486,25 @@ pub(super) struct WantVisibility {
   first_missing: Option<(usize, ObjectId)>,
   /// Heads of visible refs whose reach sets were still deferred during [`Phase::DerivedRefs`].
   deferred_heads: Vec<u64>,
+  /// Charged capacity (in items) of `self.deferred_heads`.
+  deferred_charged: usize,
   /// Traversal stack for [`Phase::WalkCommits`] and [`Phase::WalkObjects`].
-  stack: Vec<u64>,
-  /// Peak charged `stack` length.
-  stack_peak: usize,
+  stack: Vec<StackItem>,
+  /// Charged capacity (in items) of `self.stack`.
+  stack_charged: usize,
   /// Visited nodes during the deferred graph walk.
   seen: Visited,
   /// Open tree whose entries are being taken one unit at a time during [`Phase::WalkObjects`].
   taking: Option<TakingTree>,
+  /// Tree whose `commit_begun` / `opening_tree` breadth was already charged before pausing on a
+  /// let-go pack window, so `resume_away` retries do not double-charge `trees_met` or inflate
+  /// the read cache.
+  paused_tree: Option<u64>,
   /// Current verification phase.
   phase: Phase,
-  /// Temporary traversal admission holds released by [`WantVisibility::release_traversal`].
-  holds: Vec<Hold>,
+  /// Single coalesced admission hold covering temporary traversal state (`seen`, `stack`, and
+  /// `deferred_heads`), released by [`WantVisibility::release_traversal`].
+  traversal_hold: Option<Hold>,
 }
 
 impl WantVisibility {
@@ -507,15 +612,17 @@ impl WantVisibility {
     if let Some(taking) = self.taking.take() {
       admission.release(taking.hold);
     }
-    for hold in self.holds.drain(..) {
+    if let Some(hold) = self.traversal_hold.take() {
       admission.release(hold);
     }
     self.seen = Visited::default();
     self.stack.clear();
     self.stack.shrink_to_fit();
-    self.stack_peak = 0;
+    self.stack_charged = 0;
     self.deferred_heads.clear();
     self.deferred_heads.shrink_to_fit();
+    self.deferred_charged = 0;
+    self.paused_tree = None;
     if self.unresolved.is_empty()
       && let Some(hold) = self.unresolved_hold.take()
     {
@@ -593,8 +700,14 @@ impl WantVisibility {
       }
       Ok(Some(false)) => self.advance_derived_cursor(ref_at, pos),
       Ok(None) => {
-        let hold = admission.hold(WORD_BYTES).map_err(Refusal::PastAdmission)?;
-        self.holds.push(hold);
+        let needed = checked_add_len(self.deferred_heads.len(), 1, admission)?;
+        reserve_vec_charged(
+          &mut self.deferred_heads,
+          &mut self.deferred_charged,
+          needed,
+          admission,
+          &mut self.traversal_hold,
+        )?;
         self.deferred_heads.push(head);
         self.advance_derived_ref(ref_at);
       }
@@ -665,7 +778,8 @@ impl WantVisibility {
       return Err(Refusal::Store(fault));
     }
     let heads = core::mem::take(&mut self.deferred_heads);
-    self.push_stack_batch(&heads, admission)?;
+    self.paused_tree = None;
+    self.push_deferred_heads(graph, &heads, commits_only, admission)?;
     self.phase = if commits_only {
       let floor = self.min_unresolved_generation(graph)?;
       Phase::WalkCommits { floor }
@@ -673,6 +787,34 @@ impl WantVisibility {
       Phase::WalkObjects
     };
     Ok(VisibilityStep::More)
+  }
+
+  /// Pushes deduplicated deferred visible ref heads onto `self.stack`, charging capacity growth
+  /// first and marking direct `Kind::Tree` heads as [`StackItem::RootTree`] during object walks.
+  fn push_deferred_heads(
+    &mut self,
+    graph: &StoreGraph<'_>,
+    heads: &[u64],
+    commits_only: bool,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    let needed = checked_add_len(self.stack.len(), heads.len(), admission)?;
+    reserve_vec_charged(
+      &mut self.stack,
+      &mut self.stack_charged,
+      needed,
+      admission,
+      &mut self.traversal_hold,
+    )?;
+    for &head in heads {
+      let item = if !commits_only && node_kind(graph, head)? == Kind::Tree {
+        StackItem::RootTree(head)
+      } else {
+        StackItem::Node(head)
+      };
+      self.stack.push(item);
+    }
+    Ok(())
   }
 
   /// Minimum commit generation among `self.unresolved` for pruning [`Phase::WalkCommits`].
@@ -695,17 +837,20 @@ impl WantVisibility {
     floor: u64,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
-    let Some(node) = self.stack.pop() else {
+    let Some(item) = self.stack.pop() else {
       return self.finish_exhausted();
     };
+    let node = item.node();
     if self.seen.contains(node) {
       return Ok(VisibilityStep::More);
     }
     match node_kind(graph, node)? {
-      Kind::Tag => self.visit_tag_for_commits(graph, node, admission),
-      Kind::Commit => self.visit_commit_for_commits(graph, node, floor, admission),
+      Kind::Tag => self.visit_tag_for_commits(graph, item, admission),
+      Kind::Commit => self.visit_commit_for_commits(graph, item, floor, admission),
       Kind::Tree | Kind::Blob => {
-        self.seen.insert(node, admission, &mut self.holds)?;
+        self
+          .seen
+          .insert(node, admission, &mut self.traversal_hold)?;
         Ok(VisibilityStep::More)
       }
     }
@@ -715,18 +860,21 @@ impl WantVisibility {
   fn visit_tag_for_commits(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
+    let node = item.node();
     let target = graph.target(node);
-    if let Some(status) = self.check_read_fault(graph, node)? {
+    if let Some(status) = self.check_read_fault(graph, item)? {
       return Ok(status);
     }
-    self.seen.insert(node, admission, &mut self.holds)?;
+    self
+      .seen
+      .insert(node, admission, &mut self.traversal_hold)?;
     if let Some(next) = target
       && !self.seen.contains(next)
     {
-      self.push_stack(next, admission)?;
+      self.push_stack(StackItem::Node(next), admission)?;
     }
     Ok(VisibilityStep::More)
   }
@@ -735,12 +883,13 @@ impl WantVisibility {
   fn visit_commit_for_commits(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
     floor: u64,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
+    let node = item.node();
     let row = graph.commit(node);
-    if let Some(status) = self.check_read_fault(graph, node)? {
+    if let Some(status) = self.check_read_fault(graph, item)? {
       return Ok(status);
     }
     self.unresolved.remove(&node);
@@ -749,14 +898,16 @@ impl WantVisibility {
     }
     let parents: Vec<u64> = if row.is_some_and(|commit| commit.generation >= floor) {
       let parents: Vec<u64> = graph.parents(node).collect();
-      if let Some(status) = self.check_read_fault(graph, node)? {
+      if let Some(status) = self.check_read_fault(graph, item)? {
         return Ok(status);
       }
       parents
     } else {
       Vec::new()
     };
-    self.seen.insert(node, admission, &mut self.holds)?;
+    self
+      .seen
+      .insert(node, admission, &mut self.traversal_hold)?;
     self.push_unseen(&parents, admission)?;
     Ok(VisibilityStep::More)
   }
@@ -771,9 +922,10 @@ impl WantVisibility {
     if let Some(taking) = self.taking.take() {
       return self.step_taking_entry(graph, taking, admission);
     }
-    let Some(node) = self.stack.pop() else {
+    let Some(item) = self.stack.pop() else {
       return self.finish_exhausted();
     };
+    let node = item.node();
     self.unresolved.remove(&node);
     if self.unresolved.is_empty() {
       return self.finish_when_unresolved_empty();
@@ -782,11 +934,13 @@ impl WantVisibility {
       return Ok(VisibilityStep::More);
     }
     match node_kind(graph, node)? {
-      Kind::Commit => self.visit_commit_for_objects(graph, node, admission),
-      Kind::Tree => self.open_tree_for_objects(graph, node, admission),
-      Kind::Tag => self.visit_tag_for_objects(graph, node, admission),
+      Kind::Commit => self.visit_commit_for_objects(graph, item, admission),
+      Kind::Tree => self.open_tree_for_objects(graph, item, admission),
+      Kind::Tag => self.visit_tag_for_objects(graph, item, admission),
       Kind::Blob => {
-        self.seen.insert(node, admission, &mut self.holds)?;
+        self
+          .seen
+          .insert(node, admission, &mut self.traversal_hold)?;
         Ok(VisibilityStep::More)
       }
     }
@@ -843,26 +997,29 @@ impl WantVisibility {
     admission: &mut Admission,
   ) -> Result<(), Refusal> {
     if node_kind(graph, child)? != Kind::Blob {
-      self.push_stack(child, admission)?;
+      self.push_stack(StackItem::Node(child), admission)?;
     }
     Ok(())
   }
 
   /// Visits one commit during [`Phase::WalkObjects`], queuing its parents before its root tree so
-  /// each commit's trees finish before descending to its parents and `commit_begun` resets
-  /// per-commit position/read-cache breadth.
+  /// each commit's trees finish before descending to its parents and `open_tree_for_objects`
+  /// resets per-root-tree position/read-cache breadth once on first open.
   fn visit_commit_for_objects(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
+    let node = item.node();
     let row = graph.commit(node);
     let parents: Vec<u64> = graph.parents(node).collect();
-    if let Some(status) = self.check_read_fault(graph, node)? {
+    if let Some(status) = self.check_read_fault(graph, item)? {
       return Ok(status);
     }
-    self.seen.insert(node, admission, &mut self.holds)?;
+    self
+      .seen
+      .insert(node, admission, &mut self.traversal_hold)?;
     let tree = if let Some(commit) = row {
       self.unresolved.remove(&commit.tree);
       if self.unresolved.is_empty() {
@@ -874,26 +1031,42 @@ impl WantVisibility {
     };
     self.push_unseen(&parents, admission)?;
     if let Some(tree) = tree {
-      self.push_stack(tree, admission)?;
-      graph.commit_begun(admission);
+      self.push_stack(StackItem::RootTree(tree), admission)?;
     }
     Ok(VisibilityStep::More)
   }
 
   /// Opens one tree during [`Phase::WalkObjects`] and stores its unresolved entry ids in
-  /// `self.taking` so subsequent units resolve them one entry at a time.
+  /// `self.taking` so subsequent units resolve them one entry at a time. Deduplicates both
+  /// `commit_begun` (for [`StackItem::RootTree`]) and `opening_tree` across pause/resume retries.
   fn open_tree_for_objects(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
-    graph.opening_tree(node, admission);
-    let entries = graph.entry_ids(node);
-    if let Some(status) = self.check_read_fault(graph, node)? {
-      return Ok(status);
+    let node = item.node();
+    if self.paused_tree != Some(node) {
+      if item.is_root_tree() {
+        graph.commit_begun(admission);
+      }
+      graph.opening_tree(node, admission);
     }
-    self.seen.insert(node, admission, &mut self.holds)?;
+    let entries = graph.entry_ids(node);
+    match self.check_read_fault(graph, item) {
+      Ok(Some(status)) => {
+        self.paused_tree = Some(node);
+        return Ok(status);
+      }
+      Ok(None) => self.paused_tree = None,
+      Err(err) => {
+        self.paused_tree = None;
+        return Err(err);
+      }
+    }
+    self
+      .seen
+      .insert(node, admission, &mut self.traversal_hold)?;
     if !entries.is_empty() {
       let bytes = to_u64(size_of::<ObjectId>()).saturating_mul(to_u64(entries.len()));
       let hold = admission.hold(bytes).map_err(Refusal::PastAdmission)?;
@@ -902,18 +1075,22 @@ impl WantVisibility {
     Ok(VisibilityStep::More)
   }
 
-  /// Visits one tag during [`Phase::WalkObjects`], queuing its non-blob target.
+  /// Visits one tag during [`Phase::WalkObjects`], queuing its non-blob target (marking direct
+  /// tree targets as [`StackItem::RootTree`]).
   fn visit_tag_for_objects(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
+    let node = item.node();
     let target = graph.target(node);
-    if let Some(status) = self.check_read_fault(graph, node)? {
+    if let Some(status) = self.check_read_fault(graph, item)? {
       return Ok(status);
     }
-    self.seen.insert(node, admission, &mut self.holds)?;
+    self
+      .seen
+      .insert(node, admission, &mut self.traversal_hold)?;
     if let Some(next) = target {
       self.unresolved.remove(&next);
       if self.unresolved.is_empty() {
@@ -922,25 +1099,27 @@ impl WantVisibility {
       if !self.seen.contains(next) {
         let kind = node_kind(graph, next)?;
         if kind != Kind::Blob {
-          self.push_stack(next, admission)?;
-          if kind == Kind::Tree {
-            graph.commit_begun(admission);
-          }
+          let next_item = if kind == Kind::Tree {
+            StackItem::RootTree(next)
+          } else {
+            StackItem::Node(next)
+          };
+          self.push_stack(next_item, admission)?;
         }
       }
     }
     Ok(VisibilityStep::More)
   }
 
-  /// Checks whether the most recent read on `node` paused on a let-go pack window (re-queuing
-  /// `node` for in-place resume) or recorded a hard graph fault.
+  /// Checks whether the most recent read on `item` paused on a let-go pack window (re-queuing
+  /// `item` for in-place resume) or recorded a hard graph fault.
   fn check_read_fault(
     &mut self,
     graph: &StoreGraph<'_>,
-    node: u64,
+    item: StackItem,
   ) -> Result<Option<VisibilityStep>, Refusal> {
     if graph.is_waiting() {
-      self.stack.push(node);
+      self.stack.push(item);
       return Ok(Some(VisibilityStep::Paused));
     }
     if let Some(fault) = graph.fault() {
@@ -949,38 +1128,43 @@ impl WantVisibility {
     Ok(None)
   }
 
-  /// Pushes `node` onto `self.stack`, charging any new peak depth to `admission`.
-  fn push_stack(&mut self, node: u64, admission: &mut Admission) -> Result<(), Refusal> {
-    self.stack.push(node);
-    self.charge_stack_peak(admission)
+  /// Pushes `item` onto `self.stack`, charging any capacity growth to `admission` before pushing.
+  fn push_stack(&mut self, item: StackItem, admission: &mut Admission) -> Result<(), Refusal> {
+    let needed = checked_add_len(self.stack.len(), 1, admission)?;
+    reserve_vec_charged(
+      &mut self.stack,
+      &mut self.stack_charged,
+      needed,
+      admission,
+      &mut self.traversal_hold,
+    )?;
+    self.stack.push(item);
+    Ok(())
   }
 
-  /// Pushes all `nodes` onto `self.stack`, charging any new peak depth to `admission`.
-  fn push_stack_batch(&mut self, nodes: &[u64], admission: &mut Admission) -> Result<(), Refusal> {
-    self.stack.extend_from_slice(nodes);
-    self.charge_stack_peak(admission)
-  }
-
-  /// Pushes each node in `nodes` not already in `self.seen` onto `self.stack`.
+  /// Pushes each node in `nodes` not already in `self.seen` onto `self.stack`, charging capacity
+  /// growth before pushing.
   fn push_unseen(&mut self, nodes: &[u64], admission: &mut Admission) -> Result<(), Refusal> {
-    for &node in nodes {
-      if !self.seen.contains(node) {
-        self.stack.push(node);
-      }
-    }
-    self.charge_stack_peak(admission)
-  }
-
-  /// Charges any `self.stack.len()` growth past `self.stack_peak` as a temporary hold.
-  fn charge_stack_peak(&mut self, admission: &mut Admission) -> Result<(), Refusal> {
-    if self.stack.len() <= self.stack_peak {
+    let add = nodes
+      .iter()
+      .filter(|&&node| !self.seen.contains(node))
+      .count();
+    if add == 0 {
       return Ok(());
     }
-    let grow = self.stack.len().saturating_sub(self.stack_peak);
-    let bytes = WORD_BYTES.saturating_mul(to_u64(grow));
-    let hold = admission.hold(bytes).map_err(Refusal::PastAdmission)?;
-    self.holds.push(hold);
-    self.stack_peak = self.stack.len();
+    let needed = checked_add_len(self.stack.len(), add, admission)?;
+    reserve_vec_charged(
+      &mut self.stack,
+      &mut self.stack_charged,
+      needed,
+      admission,
+      &mut self.traversal_hold,
+    )?;
+    for &node in nodes {
+      if !self.seen.contains(node) {
+        self.stack.push(StackItem::Node(node));
+      }
+    }
     Ok(())
   }
 
@@ -1072,15 +1256,17 @@ fn begin_filtered(
     unresolved_hold: Some(initial_hold),
     first_missing,
     deferred_heads: Vec::new(),
+    deferred_charged: 0,
     stack: Vec::new(),
-    stack_peak: 0,
+    stack_charged: 0,
     seen: Visited::default(),
     taking: None,
+    paused_tree: None,
     phase: Phase::DerivedRefs {
       ref_at: 0,
       after_pos: None,
     },
-    holds: Vec::new(),
+    traversal_hold: None,
   })))
 }
 
@@ -1142,7 +1328,6 @@ mod tests {
     words_len: usize,
     words_cap: usize,
     reallocs: usize,
-    holds_count: usize,
     wrapped_ring: bool,
   }
 
@@ -1164,19 +1349,19 @@ mod tests {
 
   /// Inserts every position yielded by `positions` into a fresh [`Visited`], checking
   /// capacity-within-charge on every step, dense-bitset promotion, membership at `probes`, full
-  /// hold release, and returning deterministic work/capacity statistics.
+  /// coalesced hold release, and returning deterministic work/capacity statistics.
   fn run_visited_order(
     positions: impl Iterator<Item = u64>,
     probes: &[u64],
     absent: u64,
   ) -> VisitedRun {
     let mut admission = Admission::new(u64::MAX);
-    let mut holds = Vec::new();
+    let mut hold = None;
     let mut visited = Visited::default();
     let mut last_cap = 0usize;
     let mut reallocs = 0usize;
     for pos in positions {
-      visited.insert(pos, &mut admission, &mut holds).unwrap();
+      visited.insert(pos, &mut admission, &mut hold).unwrap();
       assert_bits_capacity_within_charge(&visited, &admission);
       if let VisitedForm::Bits { words, .. } = &visited.form
         && words.capacity() != last_cap
@@ -1201,17 +1386,15 @@ mod tests {
     }
     assert!(!visited.contains(absent));
     let charged = visited.charged;
-    let holds_count = holds.len();
-    for hold in holds {
-      admission.release(hold);
-    }
+    let merged = hold.expect("non-vacuity: coalesced hold present");
+    assert_eq!(merged.bytes(), charged);
+    admission.release(merged);
     assert_eq!(admission.left(), u64::MAX);
     VisitedRun {
       charged,
       words_len,
       words_cap,
       reallocs,
-      holds_count,
       wrapped_ring,
     }
   }
@@ -1225,33 +1408,31 @@ mod tests {
       "sparse BTreeSet entry charge ({entry_bytes} B) must exceed bare word size"
     );
     let mut tight = Admission::new(entry_bytes.saturating_sub(1));
-    let mut tight_holds = Vec::new();
+    let mut tight_hold = None;
     let mut small = Visited::default();
     assert!(matches!(
-      small.insert(42, &mut tight, &mut tight_holds),
+      small.insert(42, &mut tight, &mut tight_hold),
       Err(Refusal::PastAdmission(_))
     ));
     assert!(!small.contains(42), "must not mutate set on PastAdmission");
-    assert!(tight_holds.is_empty());
+    assert!(tight_hold.is_none());
   }
 
   /// Verifies that small widely-separated sets stay sparse instead of allocating a span bitmap.
   fn assert_widely_separated_positions_stay_sparse() {
     let entry_bytes = btree_entry_bytes::<u64, ()>();
     let mut sparse_adm = Admission::new(u64::MAX);
-    let mut sparse_holds = Vec::new();
+    let mut sparse_hold = None;
     let mut sparse = Visited::default();
     sparse
-      .insert(10_000_000, &mut sparse_adm, &mut sparse_holds)
+      .insert(10_000_000, &mut sparse_adm, &mut sparse_hold)
       .unwrap();
-    sparse
-      .insert(0, &mut sparse_adm, &mut sparse_holds)
-      .unwrap();
+    sparse.insert(0, &mut sparse_adm, &mut sparse_hold).unwrap();
     assert!(matches!(sparse.form, VisitedForm::Sparse(_)));
     assert_eq!(sparse.charged, entry_bytes.saturating_mul(2));
-    for hold in sparse_holds {
-      sparse_adm.release(hold);
-    }
+    let merged = sparse_hold.expect("coalesced sparse hold");
+    assert_eq!(merged.bytes(), sparse.charged);
+    sparse_adm.release(merged);
     assert_eq!(sparse_adm.left(), u64::MAX);
   }
 
@@ -1263,13 +1444,13 @@ mod tests {
     let first = base_word * WORD_BITS;
     let last = (base_word + to_u64(word_count) - 1) * WORD_BITS;
     let mut admission = Admission::new(u64::MAX);
-    let mut holds = Vec::new();
+    let mut hold = None;
     let mut visited = Visited::default();
-    visited.insert(first, &mut admission, &mut holds).unwrap();
-    visited.insert(last, &mut admission, &mut holds).unwrap();
+    visited.insert(first, &mut admission, &mut hold).unwrap();
+    visited.insert(last, &mut admission, &mut hold).unwrap();
     for offset in 1..to_u64(seed_count).saturating_sub(1) {
       visited
-        .insert(first + offset, &mut admission, &mut holds)
+        .insert(first + offset, &mut admission, &mut hold)
         .unwrap();
       assert_bits_capacity_within_charge(&visited, &admission);
     }
@@ -1286,14 +1467,14 @@ mod tests {
       last + 301 * WORD_BITS,
     ];
     for pos in growth_probes {
-      visited.insert(pos, &mut admission, &mut holds).unwrap();
+      visited.insert(pos, &mut admission, &mut hold).unwrap();
       assert_bits_capacity_within_charge(&visited, &admission);
       assert!(visited.contains(pos));
     }
     assert!(visited.contains(first));
     assert!(visited.contains(last));
-    for hold in holds {
-      admission.release(hold);
+    if let Some(merged) = hold.take() {
+      admission.release(merged);
     }
     assert_eq!(admission.left(), u64::MAX);
   }
@@ -1319,7 +1500,6 @@ mod tests {
     );
     assert_eq!(asc.words_len, desc.words_len);
     assert_eq!(asc.words_cap, desc.words_cap);
-    assert_eq!(asc.holds_count, desc.holds_count);
     assert!(
       asc.reallocs <= 16 && desc.reallocs <= 16,
       "geometric bitset growth must reallocate O(log N) times (asc={}, desc={})",
@@ -1341,5 +1521,50 @@ mod tests {
     for (word_count, seed_count) in [(65usize, 64usize), (127, 64), (255, 64), (1025, 300)] {
       assert_non_power_of_two_switch_never_undercharges(word_count, seed_count);
     }
+  }
+
+  /// A-958 (`reserve_vec_charged` pre-charge & single coalesced [`Hold`]): do push `1..=2050`
+  /// [`StackItem`]s through `reserve_vec_charged` and also test refusal one byte short of the next
+  /// capacity tier. Expect: `stack.capacity() * size_of::<StackItem>()` never exceeds the single
+  /// coalesced hold, refusal leaves capacity and admission unchanged before allocating, and
+  /// releasing the single hold restores `Admission` completely.
+  #[test]
+  fn traversal_stack_precharges_exact_capacity_into_single_coalesced_hold() {
+    let item_bytes = to_u64(size_of::<StackItem>());
+    let mut tight = Admission::new(item_bytes.saturating_sub(1));
+    let mut tight_hold = None;
+    let mut tight_stack: Vec<StackItem> = Vec::new();
+    let mut tight_cap = 0usize;
+    assert!(matches!(
+      reserve_vec_charged(
+        &mut tight_stack,
+        &mut tight_cap,
+        1,
+        &mut tight,
+        &mut tight_hold
+      ),
+      Err(Refusal::PastAdmission(_))
+    ));
+    assert_eq!((tight_stack.capacity(), tight_cap), (0, 0));
+    assert!(tight_hold.is_none());
+
+    let mut admission = Admission::new(u64::MAX);
+    let mut hold = None;
+    let mut stack: Vec<StackItem> = Vec::new();
+    let mut charged_cap = 0usize;
+    for idx in 1..=2_050usize {
+      reserve_vec_charged(&mut stack, &mut charged_cap, idx, &mut admission, &mut hold).unwrap();
+      stack.push(StackItem::RootTree(to_u64(idx)));
+      let actual_bytes = to_u64(stack.capacity()).saturating_mul(item_bytes);
+      let held_bytes = hold.as_ref().map_or(0, Hold::bytes);
+      assert!(
+        actual_bytes <= held_bytes,
+        "stack cap {} ({actual_bytes} B) exceeded coalesced hold {held_bytes} B at len={idx}",
+        stack.capacity()
+      );
+      assert_eq!(admission.left(), u64::MAX.saturating_sub(held_bytes));
+    }
+    admission.release(hold.expect("single coalesced hold"));
+    assert_eq!(admission.left(), u64::MAX);
   }
 }
