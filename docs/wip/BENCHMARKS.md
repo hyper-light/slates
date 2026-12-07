@@ -21748,3 +21748,72 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/vfs_merge_land_bench.py \
   - Peak daemon RSS: **`56.80 MiB`** median (`55.48, 56.89, 56.95, 56.72 MiB`; mean `56.51 ± 0.69 MiB`); daemon FD deltas
     `[4, 4, 4, 4]` (`58 -> 62` on `4/4` rounds).
   - Recorded Stage 6C `gate_failures` (verbatim from `festival5_all20_vfs_land_2026_12_07_16_35_57.json`): `[]` (none).
+
+---
+
+## Festival #6 — Wave-9 Performance Certification (2026-12-07)
+
+**Hardware & toolchain:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
+`1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with `--bitmap-stock`).
+
+### 1. Stage 1A: `A-966` (Wave-9C Git Tree Fsck/Dedup Fusion, SWAR Scan, & Single-Pass Delta) — `git-push` (`<metrics>/festival6_w9c_git_push_2026_12_07_18_30_41.json`, `n = 4`, `overloaded_rounds = 0`, 2026-12-07)
+
+> **Load & binary provenance disclosure (`AGENTS.md §5`):** Stage 1A ran counterbalanced `git-push` (`rounds = 4`, `2`
+> base-first / `2` candidate-first, matched HTTP transport, bitmapped Apache `stock_http`, `git/git` dataset: `86,282`
+> commits, `424,984` objects, `2,041` refs, `~153.1 MB` wire pack, `utc_start = 2026-12-07T18:30:41Z`,
+> `utc_end = 2026-12-07T18:32:37Z`) at `load_start = { 7.27 10.21 12.43 }`, `load_end = { 9.58 10.24 12.15 }`,
+> `files_start = 267655`, `files_end = 267706`, with **`overloaded_rounds = 0`** and `invalid_load_probes = 0`.
+> Candidate `w9_git_tree` in Stage 1A measured pre-hardening `52409f5965` against `main_m20` (`slates-main-82bbdf75`,
+> `origin/main @ 82bbdf756b6e` / `00b46e2e5398`, `sha256: 3f5cbcb0…`) and bitmapped Apache `stock_http`. Follow-up
+> hardening commit `70aa4465a4` (post-hardening `slates-w9-git-tree`,
+> `sha256: 762d3e0c07ed7dfd6890a73263addf53ade6413d4d5ef953c09140c91f5bf72e`) adds 32-bit `hash_slot` mask-before-narrow,
+> `delta::apply_into` uncharged error-growth buffer release, unified `dotgit::maybe_dotgit_family`, and boundary tests
+> (`722/722` `slates-git`, `109/109` `slates-server --lib git_push`, `27/27` live `ci/interop/git-matrix.sh` at `1,133 MiB`
+> peak RSS, `0/0` `unsafe`); compounded post-hardening Wave-9 benchmark certification on `main` remains queued.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite git-push --rounds 4 --bitmap-stock \
+  --arm stock_http=stock-http \
+  --arm main_m20=slates:<bench>/bin/slates-main-82bbdf75 \
+  --arm w9_git_tree=slates:<bench>/bin/slates-w9-git-tree \
+  --base-arm main_m20 --candidate-arm w9_git_tree \
+  --out <metrics>/festival6_w9c_git_push_2026_12_07_18_30_41.json
+```
+
+| Operation (`n = 4`, `overloaded_rounds = 0`, `git/git` 86,282 commits / 424,984 objects / 2,041 refs) | `stock_http` (bitmapped Apache; all 4; med ± σ; CI95) | `main_m20` (`82bbdf756b6e`; all 4; med ± σ; CI95) | `w9_git_tree` (`A-966` pre-hardening `52409f5965`; all 4; med ± σ; CI95) | `w9_git_tree` vs `main_m20` (`CI95`, `MWU p`) | `w9_git_tree` vs `stock_http` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `git_push_full_server_s` (s) | `5.8888, 7.4459, 6.9847, 5.5733` (`6.4368 ± 0.8868`; `[5.5733, 7.4459]`) | `5.2639, 5.1825, 5.2145, 5.0008` (`5.1985 ± 0.1148`; `[5.0008, 5.2639]`) | `4.8051, 4.8186, 4.7845, 4.6973` (**`4.7948 ± 0.0545`**; `[4.6973, 4.8186]`) | **`1.084×`** (`1.0842×`, **`-0.4037 s`**, `[1.043, 1.108]`, **`p = 0.0286`**; `2.10×` lower σ) | **`1.342×`** (`1.3424×`, **`-1.6420 s`**, `[1.162, 1.553]`, **`p = 0.0286`**; **`16.26×` lower σ**) |
+| `git_push_full` E2E (s) | `8.8780, 10.0633, 10.3504, 8.1912` (`9.4707 ± 1.0122`; `[8.1912, 10.3504]`) | `8.3194, 8.1803, 8.0212, 7.8584` (`8.1008 ± 0.1992`; `[7.8584, 8.3194]`) | `7.8174, 7.4552, 7.5435, 7.4512` (**`7.4993 ± 0.1724`**; `[7.4512, 7.8174]`) | **`1.080×`** (`1.0802×`, **`-0.6014 s`**, `[1.026, 1.109]`, **`p = 0.0286`**; `1.16×` lower σ) | **`1.263×`** (`1.2629×`, **`-1.9713 s`**, `[1.092, 1.380]`, **`p = 0.0286`**; `5.87×` lower σ) |
+| `git_ls_remote_server_s` (s) | `0.031481, 0.044358, 0.035639, 0.027744` (`0.033560 ± 0.007138`; `[0.027744, 0.044358]`) | `0.002260, 0.002461, 0.002376, 0.001899` (`0.002318 ± 0.000247`; `[0.001899, 0.002461]`) | `0.002303, 0.002108, 0.001825, 0.002154` (**`0.002131 ± 0.000200`**; `[0.001825, 0.002303]`) | `1.088×` (`-0.000187 s`, `[0.891, 1.270]`, `p = 0.3429`; `1.23×` lower σ) | **`15.75×`** (`15.7515×`, `-0.031429 s`, `[12.88, 21.05]`, **`p = 0.0286`**; **`35.69×` lower σ**) |
+| `git_ls_remote` E2E (s) | `0.0539, 0.0698, 0.0568, 0.0461` (`0.0553 ± 0.0098`; `[0.0461, 0.0698]`) | `0.0267, 0.0228, 0.0264, 0.0247` (`0.0255 ± 0.0018`; `[0.0228, 0.0267]`) | `0.0223, 0.0266, 0.0245, 0.0239` (**`0.0242 ± 0.0018`**; `[0.0223, 0.0266]`) | `1.056×` (`-0.0014 s`, `[0.926, 1.150]`, `p = 0.4857`; `1.03×` lower σ) | **`2.29×`** (`2.2880×`, `-0.0312 s`, `[1.89, 2.88]`, **`p = 0.0286`**; `5.55×` lower σ) |
+
+- **Component microbenchmarks (`52409f5965`, `4,000` real `git/git` trees, `1,811,881` entries, `81.15 MiB`, `--release`):**
+  - `tree_fsck_alone`: `33.710 ± 0.459 ms` (`18.60 ns/entry`) -> **`20.499 ± 0.115 ms`** (`11.31 ns/entry`), **`1.64×`**.
+  - `tree_fsck + LocalTargetDedup`: `76.889 ± 3.266 ms` (`42.44 ns/entry`) -> **`31.007 ± 0.313 ms`** (`17.11 ns/entry`), **`2.48×`**.
+  - `verify_unpacked_group` (`1,000` trees, incl. SHA-1DC + BLAKE3): `35.682 ms` -> **`27.241 ms`**, **`1.31×`**.
+  - `delta_apply_into` (`5×400`): `1.191 ms` -> **`1.080 ms`**, **`1.10×`** (exact checksums preserved).
+- **Peak daemon RSS, wire bytes, FD deltas, and live interop compliance:**
+  - **Peak daemon RSS (honest caveat):** `w9_git_tree` **`1,216.40 MiB`** median (`1,216.20, 1,216.59, 1,205.20, 1,225.23 MiB`;
+    mean `1,215.81 ± 8.21 MiB`) vs `main_m20` `1,149.33 MiB` median (`1,137.94, 1,147.55, 1,151.11, 1,166.73 MiB`; mean
+    `1,150.83 ± 11.97 MiB`) — **`+67.07 MiB`** (`+5.84%`, `1.058×` RSS ratio within `1.15×` cap, `diff_ci95 [+49.66, +78.66] MiB`,
+    `sigma_shift = -5.60`, **`MWU p = 0.0286`**). While `1,216.40 MiB` sits close to `main_m20`'s Festival #5 Stage 1
+    median (`1,208.23 MiB`, range `1,147.75–1,225.88 MiB`), the Stage 1A paired delta is retained openly for re-check in
+    compounded post-hardening Wave-9 certification.
+  - **Daemon FD deltas:** `w9_git_tree` `[6, 7, 7, 7]` (median `7.0`, max `7`, `58 -> 64..65` FDs) vs `main_m20`
+    `[6, 6, 6, 31]` (median `6.0`, max `31`, `58 -> 64..89` FDs; rounds 2–3 `+1` excess `7` vs `6` triggers the harness
+    `max = 1 > 0` check despite lower peak FD count).
+  - **Wire bytes:** `git_push_full` request `153,070,163–153,070,517 B` / response `27,967 B` (`main_m20`:
+    `153,070,047–153,072,693 B` / `27,977 B`; `stock_http`: `153,069,709–153,072,851 B` / `28,201–28,206 B`);
+    `git_ls_remote` request `812 B` / response `115,433–115,451 B` (`stock_http`: `638 B` / `115,658–115,680 B`).
+  - **Live interop compliance (post-hardening `70aa4465a4`, `slates-w9-git-tree` `sha256: 762d3e0c07ed7dfd6890a73263addf53ade6413d4d5ef953c09140c91f5bf72e`, `ci/interop/git-matrix.sh` on `86,282`-commit `git/git`, 2026-12-07):**
+    - Recorded command: `PATH="/opt/homebrew/bin:$PATH" bash ci/interop/git-matrix.sh <bench>/bin/slates-w9-git-tree <git-src> <work>/git`
+    - Result: **`27/27` PASS** at **`1,133 MiB`** daemon peak RSS (`push-all 14 s / 952 MiB`, `clone 6 s / 1,040 MiB`,
+      `fsck 20 s / 934 MiB`, `deepen 14 s / 1,035 MiB`, `partial-clone 5 s / 1,107 MiB`, `partial-blame 3 s / 1,107 MiB`,
+      `ssh-clone 15 s / 1,133 MiB`).
+- **Recorded Stage 1A `gate_failures` (verbatim from `<metrics>/festival6_w9c_git_push_2026_12_07_18_30_41.json`):**
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  - `REGRESSION peak_rss_mib: w9_git_tree vs main_m20 delta=+67.070312MiB p=0.0286 diff_ci95=[+49.664062, +78.656250]MiB`
+  - `FD LEAK: w9_git_tree excess daemon FD delta max=1 > 0 (cand=[6, 7, 7, 7], base=[6, 6, 6, 31])`
