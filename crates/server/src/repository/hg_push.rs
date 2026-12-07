@@ -56,7 +56,7 @@
 //! record in A-687's kind (`slates_hg::import::record::write_push`, `Source::Push`), which a recovery replays into the
 //! index after the import's (`vcs_store::replay_hg`); a push that brought no revision records none.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 #[cfg(unix)]
 use slates_db::catalog::{HookPointName, RepositoryPolicy};
@@ -1805,17 +1805,27 @@ async fn unbundled(
   };
   let name = named_push(repository, bundle).await;
   let Some(changegroup) = unbundle.take_changegroup() else {
-    return landed_after_builds(repository, (principal, name), &unbundle, None, room).await;
+    return landed_after_builds(repository, (principal, name), &unbundle, None, None, room).await;
   };
   // Taken, its segments landed as they are cut, apart from the landing turn (`hg_run`); its entry committed in one step
   // under the turn, its fork re-based first where another landing replaced its index meanwhile (`Committing`).
-  let (mut forked, mut run) =
-    match take_sliced(repository, changegroup, lend_of(bundle), room).await? {
-      Ok(taken) => taken,
-      Err(outcome) => return Some(outcome),
-    };
-  let outcome = match recorded(repository, &mut forked, &mut run).await? {
-    Ok(()) => landed_recorded(repository, (principal, name), &unbundle, forked, room).await,
+  let (forked, mut run) = match take_sliced(repository, changegroup, lend_of(bundle), room).await? {
+    Ok(taken) => taken,
+    Err(outcome) => return Some(outcome),
+  };
+  let started = start_recorded(repository, &forked, &mut run).await?;
+  let outcome = match started {
+    Ok(pending) => {
+      landed_recorded(
+        repository,
+        (principal, name),
+        &unbundle,
+        forked,
+        pending.map(|land| (&mut run, land)),
+        room,
+      )
+      .await
+    }
     Err(outcome) => {
       give_back(Some(forked));
       Some(outcome)
@@ -1825,18 +1835,41 @@ async fn unbundled(
   outcome
 }
 
-/// [`unbundled`]'s landing once its run is recorded ([`landed_after_builds`]), held first where a test asked for it
-/// (`held_before_landing`).
+/// [`unbundled`]'s landing once its segment-list landing is launched ([`landed_after_builds`]),
+/// settling the segment-list barrier first when a test armed `TEST_HOLD_NEXT_LANDING`, or
+/// overlapping the `SLSF` sync barrier with worktree builds otherwise.
 async fn landed_recorded(
   repository: RepositoryId,
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
   forked: Forked,
+  pending_record: Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
   room: &mut Admission,
 ) -> Option<PushOutcome> {
   #[cfg(test)]
-  held_before_landing().await;
-  landed_after_builds(repository, (principal, name), unbundle, Some(forked), room).await
+  let (forked, pending_record) = {
+    let mut forked = forked;
+    let mut pending_record = pending_record;
+    if TEST_HOLD_NEXT_LANDING.with(core::cell::Cell::get) {
+      if let Some((run, pending)) = pending_record.take()
+        && let Err(outcome) = finish_recorded(&mut forked, run, pending).await?
+      {
+        give_back(Some(forked));
+        return Some(outcome);
+      }
+      held_before_landing().await;
+    }
+    (forked, pending_record)
+  };
+  landed_after_builds(
+    repository,
+    (principal, name),
+    unbundle,
+    Some(forked),
+    pending_record,
+    room,
+  )
+  .await
 }
 
 #[cfg(test)]
@@ -1917,6 +1950,62 @@ async fn settle_run(run: super::hg_run::Run, outcome: Option<&PushOutcome>) {
   }
 }
 
+/// Settles an overlapped [`hg_run::PendingListLand`] strictly before taking the landing turn or
+/// committing any register entry, releasing `ahead` and `forked` if the barrier fails.
+async fn settle_pending_record(
+  pending_record: &mut Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
+  forked: &mut Option<Forked>,
+  ahead: &[crate::held_ahead::HeldAhead],
+) -> Option<Result<(), PushOutcome>> {
+  let Some((run, pending)) = pending_record.take() else {
+    return Some(Ok(()));
+  };
+  let settled = match forked.as_mut() {
+    Some(forked_ref) => finish_recorded(forked_ref, run, pending).await?,
+    None => Ok(()),
+  };
+  if let Err(outcome) = settled {
+    let _ = crate::state::with_state(|state| crate::held_ahead::give_back(state, ahead));
+    give_back(forked.take());
+    return Some(Err(outcome));
+  }
+  Some(Ok(()))
+}
+
+/// Runs [`fresh_works_held_ahead`] and settles any overlapped [`hg_run::PendingListLand`]
+/// strictly before taking the landing turn or committing a register entry.
+async fn prepare_landing_try(
+  repository: RepositoryId,
+  (principal, name): (&Principal, [u8; 32]),
+  unbundle: &Unbundle,
+  (committing, forked, pending_record): (
+    &mut Committing,
+    &mut Option<Forked>,
+    &mut Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
+  ),
+  (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
+) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
+  let held = fresh_works_held_ahead(
+    repository,
+    (principal, name),
+    unbundle,
+    (committing, forked),
+    (room, pinned),
+  )
+  .await?;
+  let (plan, built, ahead) = match held {
+    Ok(prepared) => prepared,
+    Err(outcome) => {
+      give_back(forked.take());
+      return Some(Err(outcome));
+    }
+  };
+  if let Err(outcome) = settle_pending_record(pending_record, forked, &ahead).await? {
+    return Some(Err(outcome));
+  }
+  Some(Ok((plan, built, ahead)))
+}
+
 /// [`unbundle`]'s landing: its works built and held ahead, then `forked` recorded and landed in one step against the
 /// index as it is then, its repository's landing turn taken for that step alone ([`hg_run`](super::hg_run),
 /// [`Committing`]); a fork another landing made stale meanwhile re-based first, and its works built again.
@@ -1925,6 +2014,7 @@ async fn landed_after_builds(
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
   mut forked: Option<Forked>,
+  mut pending_record: Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
   room: &mut Admission,
 ) -> Option<PushOutcome> {
   let mut last_plan: Option<Vec<WorkKey>> = None;
@@ -1932,20 +2022,17 @@ async fn landed_after_builds(
   // The lines owing their pushes this push moves, made through the door and held until it ends (P2).
   let mut pinned = crate::green_ready::Pinned::default();
   loop {
-    let held = fresh_works_held_ahead(
+    let prepared = prepare_landing_try(
       repository,
       (principal, name),
       unbundle,
-      (&mut committing, &mut forked),
+      (&mut committing, &mut forked, &mut pending_record),
       (room, &mut pinned),
     )
     .await?;
-    let (plan, (mut built, named), ahead) = match held {
+    let (plan, (mut built, named), ahead) = match prepared {
       Ok(prepared) => prepared,
-      Err(outcome) => {
-        give_back(forked);
-        return Some(outcome);
-      }
+      Err(outcome) => return Some(outcome),
     };
     // Its named texts held whole for the landing's judge, through its end (A-887).
     let _pins = match readied(repository, (&mut committing, &mut forked), &named, &ahead).await? {
@@ -2573,8 +2660,14 @@ async fn waited_text_brought(
   if !vcs_store::hg_view::answer_store_wants(building, repository).await {
     return None;
   }
-  let brought =
-    crate::state::with_state(|state| brought_back(state, repository, forked, building)).flatten();
+  let brought = crate::state::with_state(|state| {
+    let ok = brought_back(state, repository, forked, building);
+    if ok.is_some() {
+      state.count(HG_PUSH_WORKBUILD_STORE_READS, 1);
+    }
+    ok
+  })
+  .flatten();
   Some(brought.is_some())
 }
 
@@ -3318,21 +3411,38 @@ fn held_over<'s>(
   Some(IndexHeld::with_given(index, content, given))
 }
 
-/// A push's record once its run of segment changesets landed ([`hg_run`](super::hg_run); main's ruling (b1)): its
-/// segment list homed in the region and landed ([`hg_run::list_landed`](super::hg_run::list_landed); ruling R), and the
-/// register's reference naming it (record v12), so its entry names the run by one homed object, counted landed. A push
-/// that kept no revision records none; one that kept some with no list landed is refused, `HOMED_SHORT` where the list's
-/// homing fell short and `UNLANDED` otherwise, nothing of it in the register (main's ruling of 2026-11-20, decision 1: no
-/// changeset store, no history). None when the shard's state is gone.
-async fn recorded(
+/// Launches [`hg_run::start_list_landed`] for a push that kept revisions so `slates-store` runs
+/// its single `SLSF` sync barrier and buffered-segment row drain concurrently with shard-0
+/// worktree building. Returns `Ok(None)` when no revisions were kept or the record is already set.
+async fn start_recorded(
   repository: RepositoryId,
+  forked: &Forked,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<Option<super::hg_run::PendingListLand>, PushOutcome>> {
+  if forked.record.is_some() || forked.intaken.logs.is_empty() {
+    return Some(Ok(None));
+  }
+  match super::hg_run::start_list_landed(run, repository).await? {
+    Ok(pending) => Some(Ok(Some(pending))),
+    Err(unlanded) => crate::state::with_state(|state| {
+      state.count(PUSH_UNLANDED, 1);
+      let words = match unlanded {
+        super::hg_run::ListUnlanded::Unhomed(refused) => unhomed_words(&refused),
+        _ => UNLANDED,
+      };
+      Err(PushOutcome::refused(&abort(words.to_vec())))
+    }),
+  }
+}
+
+/// Awaits `pending` ([`hg_run::finish_list_landed`]) and writes `forked.record` (record v12) once
+/// every segment and the segment list are durable on disk and at every region home.
+async fn finish_recorded(
   forked: &mut Forked,
   run: &mut super::hg_run::Run,
+  pending: super::hg_run::PendingListLand,
 ) -> Option<Result<(), PushOutcome>> {
-  if forked.record.is_some() || forked.intaken.logs.is_empty() {
-    return Some(Ok(()));
-  }
-  let listed = super::hg_run::list_landed(run, repository).await?;
+  let listed = super::hg_run::finish_list_landed(run, pending).await?;
   let attempt = run.attempt();
   crate::state::with_state(|state| match (listed, attempt) {
     (Ok((list, len, sequence)), Some(attempt)) => {
@@ -3521,7 +3631,7 @@ fn front(
 /// stays at most `1 / (fanout + 1)` of turn CPU while strictly honoring `step_ceiling_ns`
 /// (preserving keepalive tests where `step_ceiling_ns == 0`) and staying well under the 50 µs R9
 /// floor (R3).
-fn hg_paced_quantum(state: &ShardState, costs: &vcs_store::TurnCosts) -> u64 {
+pub(crate) fn hg_paced_quantum(state: &ShardState, costs: &vcs_store::TurnCosts) -> u64 {
   let base = vcs_store::hg_import::quantum_of(state);
   let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(base);
   let fanout: slates_machine::Derived<u64> = slates_machine::derived!(
@@ -3577,6 +3687,30 @@ pub(crate) const HG_PUSH_DISCARDED_BATCHES: &str = "vcs.hg.push_discarded_batche
 /// a counter name in the status report.
 pub(crate) const HG_PUSH_PIPELINED_BATCHES: &str = "vcs.hg.push_pipelined_batches";
 
+/// Counter: file texts `WorkBuild` had to read back from `slates-store` during post-intake
+/// worktree construction (`0` on full multi-segment pushes whose tip files fit within the
+/// derived tip-retention budget; non-vacuity counter). Format: a counter name in the status report.
+pub(crate) const HG_PUSH_WORKBUILD_STORE_READS: &str = "vcs.hg.push_workbuild_store_reads";
+
+/// Counter: tip file revisions retained resident across `segment_let_go` until `let_go_committed`
+/// (non-vacuity counter proving bounded tip retention actually ran). Format: a counter name in the
+/// status report.
+pub(crate) const HG_PUSH_TIP_FILES_RETAINED: &str = "vcs.hg.push_tip_files_retained";
+
+/// Bounded tip-file retention state active during files intake: keeps pushed head tip file
+/// revisions and their `ContentStore` windows resident across `segment_let_go` up to `budget`
+/// bytes (and prevents non-tip revisions sharing any retained window from evicting them), until
+/// `hg_run::let_go_committed` releases everything unconditionally at push commit.
+struct TipRetain {
+  /// File revision nodes referenced by pushed head manifests.
+  nodes: HashSet<slates_hg::Node>,
+  /// `ContentStore` window identities belonging to retained tip files (blocking shared-window
+  /// eviction by non-tip revisions in the same or later segments).
+  windows: HashSet<slates_vcs::ContentId>,
+  /// Remaining retained-byte budget derived by [`tip_retain_bytes`].
+  budget: u64,
+}
+
 /// A push's intake while it is taken (A-720), given back by its drop if it is not finished: a push whose connection
 /// ends mid-intake leaves the store as it was.
 pub(crate) struct Taking {
@@ -3594,9 +3728,11 @@ pub(crate) struct Taking {
   record_costs: vcs_store::TurnCosts,
   /// A segment chunk turn's measured cost, kept warm across segments (A-783).
   chunk_costs: vcs_store::TurnCosts,
-  /// Multi-revision tip file nodes and remaining byte budget retained resident through files intake
-  /// so post-intake worktree build reads them from RAM without walking disk delta chains.
-  tip_retain: Option<(HashSet<slates_hg::Node>, u64)>,
+  /// A segment let-go turn's measured cost, kept warm across segments (A-783).
+  let_go_costs: vcs_store::TurnCosts,
+  /// Tip file retention state active during files intake so post-intake `WorkBuild` reads tip
+  /// texts from RAM with zero store readbacks.
+  tip_retain: Option<TipRetain>,
   /// What its kept-but-unlanded revisions pin unlanded in its shard's content store (`ContentStore::pin_unlanded`),
   /// pinned after each slice, a segment's unpinned just before its let-go, the rest given back however the push ends.
   counted: slates_hg::push::pins::Counted,
@@ -3656,7 +3792,7 @@ fn note_slice_held(state: &mut ShardState, (freed, fresh): (&[u64; INTAKE_STAGES
 impl Taking {
   /// Derived `(max_bytes, max_items, remote_shards)` batch budget from `segment_resident_bytes`,
   /// `in_flight_bytes`, and `room.left()`, scaled by `divisor` (`2` on multi-shard daemons so two
-  /// in-flight double-buffered batches fit strictly within half one resident segment, `1` on
+  /// in-flight double-buffered batches fit strictly within one resident segment, `1` on
   /// single-shard daemons; R3, R8).
   fn batch_limits(
     state: &ShardState,
@@ -3664,13 +3800,14 @@ impl Taking {
     in_flight_bytes: u64,
     divisor: u64,
   ) -> (u64, usize, usize) {
-    let split = 2u64.saturating_mul(divisor.max(1));
-    let resident_half = super::hg_run::segment_resident_bytes(state)
-      .saturating_sub(in_flight_bytes)
+    let split = divisor.max(1);
+    let held_cap = super::hg_run::segment_bytes(state);
+    let resident_share = super::hg_run::segment_resident_bytes(state)
+      .saturating_sub(in_flight_bytes.min(held_cap))
       .checked_div(split)
       .unwrap_or(0);
-    let room_half = room.left().checked_div(split).unwrap_or(0);
-    let max_bytes = resident_half.min(room_half);
+    let room_share = room.left().checked_div(split).unwrap_or(0);
+    let max_bytes = resident_share.min(room_share);
     let workers = state.shards.len().saturating_sub(1).max(1);
     let item_overhead = u64::try_from(
       slates_hg::push::intake::batch_item_overhead()
@@ -3767,10 +3904,10 @@ impl Taking {
     outcome
   }
 
-  /// Populates `self.tip_retain` once when intake enters `Stage::Files`, collecting multi-revision
-  /// tip file nodes from the pushed head manifests so post-intake worktree build avoids walking
-  /// deep disk delta chains on `slates-store`.
-  fn maybe_init_tip_retain(&mut self, state: &ShardState, room: &Admission) {
+  /// Populates `self.tip_retain` once when intake enters `Stage::Files`, decoding pushed head
+  /// manifests inside `vcs_store::lent_state` so all tip file nodes (single- and multi-revision)
+  /// stay resident under the derived byte budget through post-intake `WorkBuild`.
+  fn maybe_init_tip_retain(&mut self, state: &mut ShardState, room: &Admission) {
     if self.tip_retain.is_some() {
       return;
     }
@@ -3780,29 +3917,32 @@ impl Taking {
     if !intake.in_files_stage() {
       return;
     }
-    let Some((_, payload)) = self.changegroup.as_ref() else {
-      return;
-    };
-    let Some(content) = state.vcs_stores.content() else {
-      return;
-    };
     let max_heads: slates_machine::Derived<usize> = slates_machine::derived!(
-      8,
-      "SplinterDB's target fanout, capping distinct pushed head manifests scanned for tip-file retention",
+      64,
+      "two levels of SplinterDB's target fanout (8^2), bounding distinct pushed head manifests scanned for tip-file retention",
       ["engine-structure.md §4"]
     );
-    let nodes = intake.multi_rev_tip_file_nodes(payload.as_slice(), content, max_heads.get());
+    let nodes = vcs_store::lent_state(state, |state| {
+      state
+        .vcs_stores
+        .content()
+        .map(|content| intake.tip_file_nodes(content, max_heads.get()))
+    })
+    .unwrap_or_default();
     let budget = tip_retain_bytes(state).min(room.left().checked_div(2).unwrap_or(0));
-    self.tip_retain = Some((nodes, budget));
+    self.tip_retain = Some(TipRetain {
+      nodes,
+      windows: HashSet::new(),
+      budget,
+    });
   }
 
-  /// Mutable view of `self.tip_retain` for [`segment_let_go`].
-  fn tip_retain_mut(&mut self) -> Option<(&HashSet<slates_hg::Node>, &mut u64)> {
-    self
-      .tip_retain
-      .as_mut()
-      .filter(|(nodes, budget)| !nodes.is_empty() && *budget > 0)
-      .map(|(nodes, budget)| (&*nodes, budget))
+  /// Mutable views of `self.tip_retain` and `self.let_go_costs` for [`segment_let_go`].
+  fn tip_retain_and_let_go_mut(&mut self) -> (Option<&mut TipRetain>, &mut vcs_store::TurnCosts) {
+    let retain = self.tip_retain.as_mut().filter(|retain| {
+      (!retain.nodes.is_empty() && retain.budget > 0) || !retain.windows.is_empty()
+    });
+    (retain, &mut self.let_go_costs)
   }
 
   /// Bounds the intake's batched base-cache once segment sizing and admission are settled.
@@ -4039,6 +4179,7 @@ fn begin_intake(
           costs: vcs_store::TurnCosts::ZERO,
           record_costs: vcs_store::TurnCosts::ZERO,
           chunk_costs: vcs_store::TurnCosts::ZERO,
+          let_go_costs: vcs_store::TurnCosts::ZERO,
           tip_retain: None,
           counted: slates_hg::push::pins::Counted::default(),
           sized: Vec::new(),
@@ -4278,20 +4419,146 @@ async fn store_wants_answered(
     .then_some(())
 }
 
-/// One homed segment changeset currently landing asynchronously on `slates-store` while all shards
-/// verify and ingest the next batch in parallel (at most one in flight, overlapping `F_FULLFSYNC`
-/// with multi-shard verification; cancel-safe via detached cleanup when dropped). `segment.ranges`
-/// and `segment.texts` are already consumed by [`prepare_held_segment`] and dropped before launch.
+/// Derived: maximum buffered segments queued concurrently on the ordered `SegmentPipeline` task
+/// (SplinterDB's target fanout, matching `segment_resident_bytes` and `tip_retain_bytes`, bounded
+/// further by `Admission` charging every queued segment's `section_bytes`; R3).
+const SEGMENT_PIPELINE_DEPTH: usize = 8;
+
+/// Metadata for one homed segment currently queued or landing in FIFO order on [`SegmentPipeline`].
 struct InFlightSegment {
-  /// File revisions to unpin and let go from `ContentStore` once durable.
+  /// File revisions to unpin and let go from `ContentStore` once buffered landing settles.
   contents: Vec<slates_hg::filerev::FileContents>,
   /// Admission room charged for this segment's kept texts (refunded once settled).
   charged: u64,
   /// Admission room charged for this segment's in-flight `HeldSegment` sections (`Record`,
   /// `Payload`, `Texts`), refunded once settled so pipelined memory is charged to `Admission`.
   section_charged: u64,
-  /// Single-slot completion channel delivering `(held, ok)` from the detached landing task.
-  outcome: slates_rt::sync::ChannelReceiver<(super::hg_run::HeldSegment, bool)>,
+}
+
+/// Ordered FIFO async segment-landing pipeline overlapping up to [`SEGMENT_PIPELINE_DEPTH`]
+/// buffered `slates-store` segment landings with multi-shard verification and segment preparation
+/// (R2: zero `Arc`/locks, R3: bounded by fanout + `Admission`, cancel-safe on drop).
+#[derive(Default)]
+struct SegmentPipeline {
+  /// Ordered submission channel into the single detached landing worker (lazily spawned).
+  in_tx: Option<slates_rt::sync::Sender<super::hg_run::HeldSegment>>,
+  /// Ordered completion channel delivering `(held, ok)` in exact FIFO submission order.
+  out_rx: Option<slates_rt::sync::ChannelReceiver<(super::hg_run::HeldSegment, bool)>>,
+  /// Metadata queue matching in-flight segments 1:1 in exact FIFO order.
+  pending: VecDeque<InFlightSegment>,
+  /// Total `section_charged` bytes across all currently in-flight segments.
+  in_flight_bytes: u64,
+}
+
+impl SegmentPipeline {
+  /// Whether no segments are currently in flight.
+  fn is_empty(&self) -> bool {
+    self.pending.is_empty()
+  }
+
+  /// Whether the FIFO pipeline reached [`SEGMENT_PIPELINE_DEPTH`].
+  fn is_full(&self) -> bool {
+    self.pending.len() >= SEGMENT_PIPELINE_DEPTH
+  }
+
+  /// Total held section bytes currently queued in flight.
+  fn in_flight_bytes(&self) -> u64 {
+    self.in_flight_bytes
+  }
+
+  /// Lazily spawns the single ordered detached segment-landing worker for `(disk, repository)`.
+  fn ensure_worker(
+    &mut self,
+    disk: slates_store::owner::StoreHandle,
+    repository: RepositoryId,
+  ) -> Result<(), PushOutcome> {
+    if self.in_tx.is_some() {
+      return Ok(());
+    }
+    let Ok((in_tx, mut in_rx)) =
+      slates_rt::sync::channel::<super::hg_run::HeldSegment>(SEGMENT_PIPELINE_DEPTH)
+    else {
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    };
+    let Ok((out_tx, out_rx)) = slates_rt::sync::channel(SEGMENT_PIPELINE_DEPTH) else {
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    };
+    let spawned = slates_rt::futures::spawn_detached(async move {
+      run_segment_pipeline_worker(disk, repository, &mut in_rx, out_tx).await;
+    });
+    if spawned.is_err() {
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    }
+    self.in_tx = Some(in_tx);
+    self.out_rx = Some(out_rx);
+    Ok(())
+  }
+
+  /// Enqueues one prepared, homed segment onto the ordered detached worker.
+  fn push(
+    &mut self,
+    disk: slates_store::owner::StoreHandle,
+    repository: RepositoryId,
+    held: super::hg_run::HeldSegment,
+    meta: InFlightSegment,
+  ) -> Result<(), PushOutcome> {
+    if let Err(outcome) = self.ensure_worker(disk, repository) {
+      release_orphan_held(&held, true);
+      return Err(outcome);
+    }
+    let Some(in_tx) = self.in_tx.as_ref() else {
+      release_orphan_held(&held, true);
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    };
+    if let Err(err) = in_tx.try_send(held) {
+      let held = unpack_send_error(err);
+      release_orphan_held(&held, true);
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    }
+    self.in_flight_bytes = self.in_flight_bytes.saturating_add(meta.section_charged);
+    self.pending.push_back(meta);
+    Ok(())
+  }
+
+  /// Pops the oldest pending metadata entry and subtracts its `section_charged` bytes.
+  fn pop_front(&mut self) -> Option<InFlightSegment> {
+    let meta = self.pending.pop_front()?;
+    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(meta.section_charged);
+    Some(meta)
+  }
+}
+
+/// Extracts the returned payload from any `slates_rt::sync::SyncError`.
+fn unpack_send_error<T>(err: slates_rt::sync::SyncError<T>) -> T {
+  match err {
+    slates_rt::sync::SyncError::Closed(value)
+    | slates_rt::sync::SyncError::Full(value)
+    | slates_rt::sync::SyncError::NotOnShardThread(value) => value,
+  }
+}
+
+/// Detached FIFO worker executing [`land_held_buffered`] in strict sequence order. If the push
+/// drops before draining completions, releases held memory and forgets the current segment plus
+/// every remaining queued segment so zero rows or content holds leak.
+async fn run_segment_pipeline_worker(
+  disk: slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  in_rx: &mut slates_rt::sync::ChannelReceiver<super::hg_run::HeldSegment>,
+  out_tx: slates_rt::sync::Sender<(super::hg_run::HeldSegment, bool)>,
+) {
+  while let Ok(held) = in_rx.recv().await {
+    let ok = land_held_buffered(&disk, repository, &held).await.is_ok();
+    if let Err(err) = out_tx.try_send((held, ok)) {
+      let (held, ok) = unpack_send_error(err);
+      release_orphan_held(&held, !ok);
+      held.forget().await;
+      while let Ok(leftover) = in_rx.recv().await {
+        release_orphan_held(&leftover, true);
+        leftover.forget().await;
+      }
+      return;
+    }
+  }
 }
 
 /// Settles one completed `(held, ok)` segment landing, unpinning and letting go of its file texts
@@ -4314,7 +4581,8 @@ async fn settle_flight_result(
   room.give_back(pending.section_charged);
   match kept {
     Ok(kept) => {
-      segment_let_go(run, &pending.contents, kept, taking.tip_retain_mut()).await?;
+      let (retain, let_go_costs) = taking.tip_retain_and_let_go_mut();
+      segment_let_go(run, &pending.contents, kept, retain, let_go_costs).await?;
       room.give_back(pending.charged);
       #[cfg(test)]
       super::hg_run::parked_for_a_crash(run).await;
@@ -4324,67 +4592,86 @@ async fn settle_flight_result(
   }
 }
 
-/// Awaits and settles any in-flight segment landing, unpinning and letting go of its file texts in
-/// slices and returning its charged admission room.
-async fn flush_segment(
-  in_flight: &mut Option<InFlightSegment>,
+/// Awaits and settles the oldest in-flight segment in `pipeline`.
+async fn flush_oldest_segment(
+  pipeline: &mut SegmentPipeline,
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  let Some(mut pending) = in_flight.take() else {
+  let Some(pending) = pipeline.pop_front() else {
     return Some(Ok(()));
   };
-  let result = match pending.outcome.recv().await {
-    Ok(result) => result,
-    Err(_) => {
-      room.give_back(pending.section_charged);
-      return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
-    }
+  let Some(out_rx) = pipeline.out_rx.as_mut() else {
+    room.give_back(pending.section_charged);
+    return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
-  settle_flight_result(pending, result, taking, room, run).await
-}
-
-/// Non-blockingly settles an in-flight segment if `slates-store` has already answered (`try_recv`),
-/// releasing its `ContentStore` texts, `HeldSegment` sections, and admission room before the next
-/// batch allocates.
-async fn flush_ready_segment(
-  in_flight: &mut Option<InFlightSegment>,
-  taking: &mut Taking,
-  room: &mut Admission,
-  run: &mut super::hg_run::Run,
-) -> Option<Result<(), PushOutcome>> {
-  let ready = {
-    let Some(pending) = in_flight.as_mut() else {
-      return Some(Ok(()));
-    };
-    match pending.outcome.try_recv() {
-      Ok(Some(result)) => Ok(result),
-      Ok(None) => return Some(Ok(())),
-      Err(_) => Err(()),
-    }
-  };
-  let Some(pending) = in_flight.take() else {
-    return Some(Ok(()));
-  };
-  let Ok(result) = ready else {
+  let Ok(result) = out_rx.recv().await else {
     room.give_back(pending.section_charged);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
   settle_flight_result(pending, result, taking, room, run).await
 }
 
-/// Handles an intake step refusal: if an in-flight segment holds admission room and the refusal is
-/// `PastAdmission`, flushes the segment first so its room returns; otherwise falls through to
-/// [`retaken`].
+/// Awaits and settles every in-flight segment in `pipeline` in strict FIFO order.
+async fn flush_all_segments(
+  pipeline: &mut SegmentPipeline,
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<(), PushOutcome>> {
+  while !pipeline.is_empty() {
+    if let Err(outcome) = flush_oldest_segment(pipeline, taking, room, run).await? {
+      return Some(Err(outcome));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// Non-blockingly settles every completed segment at the head of `pipeline` (`try_recv`), releasing
+/// `ContentStore` texts, `HeldSegment` sections, and admission room without parking shard 0.
+async fn flush_ready_segments(
+  pipeline: &mut SegmentPipeline,
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<(), PushOutcome>> {
+  while !pipeline.is_empty() {
+    let ready = {
+      let Some(out_rx) = pipeline.out_rx.as_mut() else {
+        return Some(Ok(()));
+      };
+      match out_rx.try_recv() {
+        Ok(Some(result)) => Ok(result),
+        Ok(None) => return Some(Ok(())),
+        Err(_) => Err(()),
+      }
+    };
+    let Some(pending) = pipeline.pop_front() else {
+      return Some(Ok(()));
+    };
+    let Ok(result) = ready else {
+      room.give_back(pending.section_charged);
+      return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
+    };
+    if let Err(outcome) = settle_flight_result(pending, result, taking, room, run).await? {
+      return Some(Err(outcome));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// Handles an intake step refusal: if in-flight segments hold admission room and the refusal is
+/// `PastAdmission`, flushes in-flight segments first so their room returns; otherwise falls
+/// through to [`retaken`].
 async fn handle_step_refusal(
   repository: RepositoryId,
   (taking, refused): (&mut Taking, IntakeRefused),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight): (&mut super::hg_run::Run, &mut Option<InFlightSegment>),
+  (run, pipeline): (&mut super::hg_run::Run, &mut SegmentPipeline),
 ) -> Option<Result<(), PushOutcome>> {
-  if in_flight.is_some() && refused.past_admission().is_some() {
-    return flush_segment(in_flight, taking, room, run).await;
+  if !pipeline.is_empty() && refused.past_admission().is_some() {
+    return flush_all_segments(pipeline, taking, room, run).await;
   }
   retaken(repository, (taking, refused), (room, admitted)).await
 }
@@ -4533,9 +4820,9 @@ async fn apply_and_pipeline_batch(
   taking: &mut Taking,
   (lend, done): (u64, Vec<slates_hg::push::intake::BatchDone>),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight, pipelined, unsynced): (
+  (run, pipeline, pipelined, unsynced): (
     &mut super::hg_run::Run,
-    &mut Option<InFlightSegment>,
+    &mut SegmentPipeline,
     &mut Option<PipelinedBatch>,
     &mut bool,
   ),
@@ -4550,7 +4837,7 @@ async fn apply_and_pipeline_batch(
     repository,
     taking,
     (room, *admitted),
-    (run, in_flight, unsynced),
+    (run, pipeline, unsynced),
   )
   .await?
   {
@@ -4563,7 +4850,7 @@ async fn apply_and_pipeline_batch(
       repository,
       (taking, refused),
       (room, admitted),
-      (run, in_flight),
+      (run, pipeline),
     )
     .await;
   }
@@ -4578,9 +4865,9 @@ async fn try_batch_step(
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight, pipelined, unsynced): (
+  (run, pipeline, pipelined, unsynced): (
     &mut super::hg_run::Run,
-    &mut Option<InFlightSegment>,
+    &mut SegmentPipeline,
     &mut Option<PipelinedBatch>,
     &mut bool,
   ),
@@ -4592,15 +4879,13 @@ async fn try_batch_step(
         repository,
         (taking, refused),
         (room, admitted),
-        (run, in_flight),
+        (run, pipeline),
       )
       .await?
       .map(|()| true),
     );
   }
-  let in_flight_bytes = in_flight
-    .as_ref()
-    .map_or(0, |flight| flight.section_charged);
+  let in_flight_bytes = pipeline.in_flight_bytes();
   let Some(done) = next_verified_batch(taking, room, in_flight_bytes, pipelined).await? else {
     return Some(Ok(false));
   };
@@ -4609,7 +4894,7 @@ async fn try_batch_step(
     taking,
     (lend, done),
     (room, admitted),
-    (run, in_flight, pipelined, unsynced),
+    (run, pipeline, pipelined, unsynced),
   )
   .await?
   {
@@ -4626,11 +4911,7 @@ async fn step_serial_slice(
   taking: &mut Taking,
   lend: u64,
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight, unsynced): (
-    &mut super::hg_run::Run,
-    &mut Option<InFlightSegment>,
-    &mut bool,
-  ),
+  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
 ) -> Option<Result<bool, PushOutcome>> {
   let stepped = crate::state::with_state(|state| {
     let res = taking.slice(state, lend, room);
@@ -4645,7 +4926,7 @@ async fn step_serial_slice(
     repository,
     taking,
     (room, *admitted),
-    (run, in_flight, unsynced),
+    (run, pipeline, unsynced),
   )
   .await?
   {
@@ -4655,7 +4936,7 @@ async fn step_serial_slice(
     repository,
     (taking, stepped),
     (room, admitted),
-    (run, in_flight, unsynced),
+    (run, pipeline, unsynced),
   )
   .await
 }
@@ -4665,11 +4946,7 @@ async fn settle_serial_outcome(
   repository: RepositoryId,
   (taking, stepped): (&mut Taking, Result<Stepped, IntakeRefused>),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, in_flight, unsynced): (
-    &mut super::hg_run::Run,
-    &mut Option<InFlightSegment>,
-    &mut bool,
-  ),
+  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
 ) -> Option<Result<bool, PushOutcome>> {
   match stepped {
     Ok(Stepped::More) => {
@@ -4677,12 +4954,12 @@ async fn settle_serial_outcome(
       Some(Ok(false))
     }
     Ok(Stepped::Done) => Some(
-      flush_segment(in_flight, taking, room, run)
+      flush_all_segments(pipeline, taking, room, run)
         .await?
         .map(|()| true),
     ),
     Ok(Stepped::Store) => {
-      if let Err(outcome) = flush_segment(in_flight, taking, room, run).await? {
+      if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
         return Some(Err(outcome));
       }
       store_wants_answered(taking, repository, unsynced).await?;
@@ -4694,7 +4971,7 @@ async fn settle_serial_outcome(
         repository,
         (taking, refused),
         (room, admitted),
-        (run, in_flight),
+        (run, pipeline),
       )
       .await?
       .map(|()| false),
@@ -4712,11 +4989,11 @@ async fn stepped_to_end(
   (room, admitted): (&mut Admission, &mut u64),
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  let mut in_flight: Option<InFlightSegment> = None;
+  let mut pipeline = SegmentPipeline::default();
   let mut pipelined: Option<PipelinedBatch> = None;
   let mut unsynced_buffered = false;
   loop {
-    if let Err(outcome) = flush_ready_segment(&mut in_flight, taking, room, run).await? {
+    if let Err(outcome) = flush_ready_segments(&mut pipeline, taking, room, run).await? {
       discard_pipelined(&mut pipelined);
       return Some(Err(outcome));
     }
@@ -4725,7 +5002,7 @@ async fn stepped_to_end(
       taking,
       lend,
       (room, admitted),
-      (run, &mut in_flight, &mut pipelined, &mut unsynced_buffered),
+      (run, &mut pipeline, &mut pipelined, &mut unsynced_buffered),
     )
     .await?
     {
@@ -4742,7 +5019,7 @@ async fn stepped_to_end(
       taking,
       lend,
       (room, admitted),
-      (run, &mut in_flight, &mut unsynced_buffered),
+      (run, &mut pipeline, &mut unsynced_buffered),
     )
     .await?
     {
@@ -4753,21 +5030,17 @@ async fn stepped_to_end(
   }
 }
 
-/// Pipelines each segment `taking` has cut onto the region and `slates-store` buffered (at most
-/// one segment landing in flight), flushing the previous in-flight landing before launching the
-/// next.
+/// Pipelines each segment `taking` has cut onto the region and `slates-store` buffered via the
+/// ordered FIFO [`SegmentPipeline`], draining completed segments non-blockingly and only waiting
+/// when the pipeline reaches [`SEGMENT_PIPELINE_DEPTH`] or `room` requires reclaimed space.
 async fn segments_pipelined(
   repository: RepositoryId,
   taking: &mut Taking,
   (room, admitted): (&mut Admission, u64),
-  (run, in_flight, unsynced): (
-    &mut super::hg_run::Run,
-    &mut Option<InFlightSegment>,
-    &mut bool,
-  ),
+  (run, pipeline, unsynced): (&mut super::hg_run::Run, &mut SegmentPipeline, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   while let Some(segment) = taking.take_segment() {
-    if let Err(outcome) = flush_segment(in_flight, taking, room, run).await? {
+    if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
       return Some(Err(outcome));
     }
     run.admission_held(admitted.saturating_sub(room.left()));
@@ -4776,7 +5049,7 @@ async fn segments_pipelined(
       taking,
       segment,
       (room, run),
-      (in_flight, unsynced),
+      (pipeline, unsynced),
     )
     .await?
     {
@@ -4804,62 +5077,6 @@ fn release_orphan_held(held: &super::hg_run::HeldSegment, count_unlanded: bool) 
   }
 }
 
-/// Spawns [`land_held_buffered`] asynchronously on a detached task delivering `(held, ok)` over a
-/// single-slot channel. Hands `held` in only after `spawn_detached` succeeds so a spawn refusal
-/// releases `held` cleanly. If the receiver was cancelled before completion, counts
-/// `SEGMENTS_UNLANDED` on failure, gives back held memory, and forgets the sequence regardless of
-/// outcome so partial or completed rows from a cancelled push are never left orphaned.
-fn spawn_segment_land(
-  disk: slates_store::owner::StoreHandle,
-  repository: RepositoryId,
-  held: super::hg_run::HeldSegment,
-  contents: Vec<slates_hg::filerev::FileContents>,
-  (charged, section_charged): (u64, u64),
-) -> Result<InFlightSegment, PushOutcome> {
-  let Ok((in_tx, mut in_rx)) = slates_rt::sync::channel::<super::hg_run::HeldSegment>(1) else {
-    release_orphan_held(&held, true);
-    return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
-  };
-  let Ok((out_tx, out_rx)) = slates_rt::sync::channel(1) else {
-    release_orphan_held(&held, true);
-    return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
-  };
-  let spawned = slates_rt::futures::spawn_detached(async move {
-    let Ok(held) = in_rx.recv().await else {
-      return;
-    };
-    let ok = land_held_buffered(&disk, repository, &held).await.is_ok();
-    if let Err(err) = out_tx.try_send((held, ok)) {
-      let (held, ok) = match err {
-        slates_rt::sync::SyncError::Closed(v)
-        | slates_rt::sync::SyncError::Full(v)
-        | slates_rt::sync::SyncError::NotOnShardThread(v) => v,
-      };
-      release_orphan_held(&held, !ok);
-      held.forget().await;
-    }
-  });
-  if spawned.is_err() {
-    release_orphan_held(&held, true);
-    return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
-  }
-  if let Err(err) = in_tx.try_send(held) {
-    let held = match err {
-      slates_rt::sync::SyncError::Closed(v)
-      | slates_rt::sync::SyncError::Full(v)
-      | slates_rt::sync::SyncError::NotOnShardThread(v) => v,
-    };
-    release_orphan_held(&held, true);
-    return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
-  }
-  Ok(InFlightSegment {
-    contents,
-    charged,
-    section_charged,
-    outcome: out_rx,
-  })
-}
-
 /// Settles `held` buffered on the current task (used when a test crash-park point is armed or
 /// when remaining admission room cannot absorb an overlapping in-flight segment).
 async fn settle_segment_sync(
@@ -4876,7 +5093,8 @@ async fn settle_segment_sync(
   })?;
   match kept {
     Ok(kept) => {
-      segment_let_go(run, contents, kept, taking.tip_retain_mut()).await?;
+      let (retain, let_go_costs) = taking.tip_retain_and_let_go_mut();
+      segment_let_go(run, contents, kept, retain, let_go_costs).await?;
       room.give_back(charged);
       #[cfg(test)]
       super::hg_run::parked_for_a_crash(run).await;
@@ -4886,15 +5104,89 @@ async fn settle_segment_sync(
   }
 }
 
-/// Prepares and homes `segment`, drops its consumed `ranges`/`texts` buffers, and launches its
-/// buffered landing asynchronously into `in_flight` (charging its held section bytes to `room`;
+/// Ensures `pipeline` has a free FIFO slot and `room` can absorb `section_bytes` by draining
+/// completed segments non-blockingly and awaiting oldest in-flight segments only when needed.
+async fn make_pipeline_room(
+  pipeline: &mut SegmentPipeline,
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+  section_bytes: u64,
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
+    return Some(Err(outcome));
+  }
+  while pipeline.is_full() || (room.left() < section_bytes && !pipeline.is_empty()) {
+    if let Err(outcome) = flush_oldest_segment(pipeline, taking, room, run).await? {
+      return Some(Err(outcome));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// Outcome of attempting to enqueue a homed segment onto [`SegmentPipeline`].
+enum SegmentDispatch {
+  /// Queued onto the async FIFO pipeline.
+  Queued,
+  /// Caller should settle this segment synchronously (admission room tight or test park armed).
+  Sync(
+    Box<super::hg_run::HeldSegment>,
+    Vec<slates_hg::filerev::FileContents>,
+  ),
+  /// Pipeline or store refused the segment.
+  Refused(PushOutcome),
+}
+
+/// Attempts to enqueue `held` onto `pipeline` when `must_sync` is false and `room` can charge its
+/// held section bytes; flushes `pipeline` first when `must_sync` is true.
+async fn dispatch_segment_land(
+  (disk, repository, must_sync): (&slates_store::owner::StoreHandle, RepositoryId, bool),
+  held: super::hg_run::HeldSegment,
+  (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
+  (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
+  pipeline: &mut SegmentPipeline,
+) -> Option<SegmentDispatch> {
+  if must_sync {
+    if let Err(outcome) = flush_all_segments(pipeline, taking, room, run).await? {
+      release_orphan_held(&held, false);
+      return Some(SegmentDispatch::Refused(outcome));
+    }
+    return Some(SegmentDispatch::Sync(Box::new(held), contents));
+  }
+  let section_bytes = held
+    .section_bytes()
+    .into_iter()
+    .fold(0u64, u64::saturating_add);
+  if let Err(outcome) = make_pipeline_room(pipeline, taking, room, run, section_bytes).await? {
+    release_orphan_held(&held, false);
+    return Some(SegmentDispatch::Refused(outcome));
+  }
+  if room.charge(section_bytes).is_err() {
+    return Some(SegmentDispatch::Sync(Box::new(held), contents));
+  }
+  let meta = InFlightSegment {
+    contents,
+    charged,
+    section_charged: section_bytes,
+  };
+  match pipeline.push(disk.clone(), repository, held, meta) {
+    Ok(()) => Some(SegmentDispatch::Queued),
+    Err(outcome) => {
+      room.give_back(section_bytes);
+      Some(SegmentDispatch::Refused(outcome))
+    }
+  }
+}
+
+/// Prepares and homes `segment`, drops its consumed `ranges`/`texts` buffers, and enqueues its
+/// buffered landing asynchronously onto `pipeline` (charging its held section bytes to `room`;
 /// settling synchronously if a test crash point is armed or `room` is tight).
 async fn start_segment_land(
   repository: RepositoryId,
   taking: &mut Taking,
   segment: PushSegment,
   (room, run): (&mut Admission, &mut super::hg_run::Run),
-  (in_flight, unsynced): (&mut Option<InFlightSegment>, &mut bool),
+  (pipeline, unsynced): (&mut SegmentPipeline, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
   let held = match prepare_held_segment(repository, taking, &segment).await? {
@@ -4915,23 +5207,22 @@ async fn start_segment_land(
   let must_sync = super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(core::cell::Cell::get) > 0;
   #[cfg(not(test))]
   let must_sync = false;
-  let section_bytes = held
-    .section_bytes()
-    .into_iter()
-    .fold(0u64, u64::saturating_add);
-  if !must_sync && room.charge(section_bytes).is_ok() {
-    return match spawn_segment_land(disk, repository, held, contents, (charged, section_bytes)) {
-      Ok(flight) => {
-        *in_flight = Some(flight);
-        *unsynced = true;
-        Some(Ok(()))
-      }
-      Err(outcome) => {
-        room.give_back(section_bytes);
-        Some(Err(outcome))
-      }
-    };
-  }
+  let (held, contents) = match dispatch_segment_land(
+    (&disk, repository, must_sync),
+    held,
+    (contents, charged),
+    (taking, room, run),
+    pipeline,
+  )
+  .await?
+  {
+    SegmentDispatch::Queued => {
+      *unsynced = true;
+      return Some(Ok(()));
+    }
+    SegmentDispatch::Sync(held, contents) => (*held, contents),
+    SegmentDispatch::Refused(outcome) => return Some(Err(outcome)),
+  };
   let res = settle_segment_sync(
     &disk,
     repository,
@@ -4967,40 +5258,27 @@ async fn record_segment_bytes(
   }
 }
 
-/// Chunks `segment`'s payload into stock revlog chunks, records its revision chunk lengths into
-/// `sized`, and holds the record and chunks in the content store (`hg_run::segment_held`).
-async fn chunk_and_hold_segment(
-  repository: RepositoryId,
-  segment: &PushSegment,
-  payload: &[u8],
-  written: Vec<u8>,
-  sized: &mut Vec<slates_hg::push::sized::Landed>,
+/// Finishes chunking a segment either from a pre-launched remote wave or cooperatively on shard 0.
+async fn finish_segment_chunks(
+  prelaunched: Option<PrelaunchedChunkWave>,
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   costs: &mut vcs_store::TurnCosts,
-) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
-  let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
-  let Some(slice) = segment_slice(segment, payload) else {
-    return unlanded();
-  };
-  let Some(chunks) = chunked_paced((&segment.texts, slice), costs).await? else {
-    return unlanded();
-  };
-  sized_noted(sized, segment, &chunks.1)?;
-  let held = crate::state::with_state(|state| {
-    super::hg_run::segment_held(state, repository, segment, (written, chunks))
-  })?;
-  match held {
-    Some(Ok(held)) => Some(Ok(held)),
-    _ => unlanded(),
+) -> Option<Option<super::hg_run::Chunks>> {
+  match prelaunched {
+    Some(first_wave) => finish_chunked_scattered(first_wave, (texts, slice), costs).await,
+    None => chunked_paced((texts, slice), costs).await,
   }
 }
 
-/// Builds `segment`'s record bytes, chunks its payload, records chunk lengths, and holds its
-/// sections in the content store (`hg_run::segment_held`).
+/// Builds `segment`'s record bytes and chunks its payload — launching the first multi-shard zstd
+/// chunking wave onto remote shards BEFORE encoding record bytes on shard 0 so compression and
+/// record encoding overlap — then records chunk lengths and holds its sections (`hg_run::segment_held`).
 async fn prepare_held_segment(
   repository: RepositoryId,
   taking: &mut Taking,
   segment: &PushSegment,
 ) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
+  let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   let Taking {
     intake,
     changegroup,
@@ -5011,11 +5289,27 @@ async fn prepare_held_segment(
     ..
   } = taking;
   let (intake, (_, payload)) = (intake.as_ref()?, changegroup.as_ref()?);
+  let Some(slice) = segment_slice(segment, payload) else {
+    return unlanded();
+  };
+  let prelaunched = launch_chunk_first_wave(&segment.texts, slice).await?;
   let written = match record_segment_bytes(intake, segment, *room, record_costs).await? {
     Ok(written) => written,
     Err(outcome) => return Some(Err(outcome)),
   };
-  chunk_and_hold_segment(repository, segment, payload, written, sized, chunk_costs).await
+  let Some(chunks) =
+    finish_segment_chunks(prelaunched, (&segment.texts, slice), chunk_costs).await?
+  else {
+    return unlanded();
+  };
+  sized_noted(sized, segment, &chunks.1)?;
+  let held = crate::state::with_state(|state| {
+    super::hg_run::segment_held(state, repository, segment, (written, chunks))
+  })?;
+  match held {
+    Some(Ok(held)) => Some(Ok(held)),
+    _ => unlanded(),
+  }
 }
 
 /// Each kept revision's chunk length as `segment` made it (`places`, each revision's range in its chunks), noted in
@@ -5088,36 +5382,115 @@ async fn sections_homed(
   Some(Ok(()))
 }
 
-/// Filters `contents` against a bounded multi-revision tip-retention set, keeping matching tip
-/// files resident in `ContentStore` up to `*budget` bytes (released unconditionally at push
-/// commit by `hg_run::let_go_committed`).
+/// Inserts every `ContentStore` window identity of `entry` into `windows`, avoiding allocation
+/// for single-window objects (`Form::Window`).
+fn record_entry_windows(
+  content: &slates_vcs::ContentStore,
+  entry: &slates_hg::filerev::FileContents,
+  windows: &mut HashSet<slates_vcs::ContentId>,
+) {
+  for identity in entry.identities() {
+    if content.form(identity) == Some(slates_vcs::Form::List) {
+      for (window, _) in content.object_layout(identity) {
+        windows.insert(window);
+      }
+    } else {
+      windows.insert(*identity);
+    }
+  }
+}
+
+/// Whether any window of `entry` is currently protected in `windows`.
+fn entry_shares_retained_window(
+  content: &slates_vcs::ContentStore,
+  entry: &slates_hg::filerev::FileContents,
+  windows: &HashSet<slates_vcs::ContentId>,
+) -> bool {
+  if windows.is_empty() {
+    return false;
+  }
+  for identity in entry.identities() {
+    if content.form(identity) == Some(slates_vcs::Form::List) {
+      if content
+        .object_layout(identity)
+        .iter()
+        .any(|(window, _)| windows.contains(window))
+      {
+        return true;
+      }
+    } else if windows.contains(identity) {
+      return true;
+    }
+  }
+  false
+}
+
+/// Byte length of `entry`'s objects currently resident in `content`.
+fn entry_content_bytes(
+  content: &slates_vcs::ContentStore,
+  entry: &slates_hg::filerev::FileContents,
+) -> u64 {
+  entry
+    .identities()
+    .filter_map(|identity| content.len_of(identity))
+    .fold(0, u64::saturating_add)
+}
+
+/// Filters `contents` against [`TipRetain`] in two passes: retains matching tip files (single-
+/// and multi-revision) up to `retain.budget`, records all of their `ContentStore` windows in
+/// `retain.windows`, and skips releasing any non-tip entry sharing a retained window (all
+/// retained entries are released unconditionally at push commit by `hg_run::let_go_committed`).
 fn filter_tip_retained(
   state: &mut ShardState,
   contents: &[slates_hg::filerev::FileContents],
-  (nodes, budget): (&HashSet<slates_hg::Node>, &mut u64),
+  retain: &mut TipRetain,
 ) -> Vec<slates_hg::filerev::FileContents> {
-  let mut release = Vec::with_capacity(contents.len());
-  for entry in contents {
-    if nodes.contains(&entry.node) {
-      let bytes = super::hg_run::contents_bytes(state, core::slice::from_ref(entry));
-      if bytes <= *budget {
-        *budget = budget.saturating_sub(bytes);
-        continue;
+  let (release, retained) = vcs_store::lent_state(state, |state| {
+    let Some(content) = state.vcs_stores.content() else {
+      return (contents.to_vec(), 0u64);
+    };
+    let mut kept = vec![false; contents.len()];
+    let mut retained = 0u64;
+    for (idx, entry) in contents.iter().enumerate() {
+      if retain.nodes.contains(&entry.node) {
+        let bytes = entry_content_bytes(content, entry);
+        if bytes <= retain.budget {
+          retain.budget = retain.budget.saturating_sub(bytes);
+          record_entry_windows(content, entry, &mut retain.windows);
+          if let Some(flag) = kept.get_mut(idx) {
+            *flag = true;
+          }
+          retained = retained.saturating_add(1);
+        }
       }
     }
-    release.push(entry.clone());
+    let release = contents
+      .iter()
+      .enumerate()
+      .filter(|(idx, entry)| {
+        !kept.get(*idx).copied().unwrap_or(false)
+          && !entry_shares_retained_window(content, entry, &retain.windows)
+      })
+      .map(|(_, entry)| entry.clone())
+      .collect();
+    (release, retained)
+  });
+  if retained > 0 {
+    state.count(HG_PUSH_TIP_FILES_RETAINED, retained);
   }
   release
 }
 
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
-/// slice of bytes, a revision at least, within half the step quantum), optionally retaining bounded multi-revision tip
-/// files resident until `let_go_committed` to eliminate delta-chain readback on `slates-store`.
+/// slice of bytes, a revision at least, under A-783 adaptive pacing), optionally retaining bounded tip files resident
+/// until `let_go_committed` to eliminate `Store::text_slice` readback during `WorkBuild`, and
+/// settling deferred arena frees via `publish_shard` whenever held frees reach one resident segment.
 async fn segment_let_go(
   run: &mut super::hg_run::Run,
   contents: &[slates_hg::filerev::FileContents],
   kept: u64,
-  retain: Option<(&HashSet<slates_hg::Node>, &mut u64)>,
+  retain: Option<&mut TipRetain>,
+  costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
   let filtered = match retain {
     Some(retain) => Some(crate::state::with_state(|state| {
@@ -5133,7 +5506,7 @@ async fn segment_let_go(
       if crate::content_holder::image_paused(state) {
         return None;
       }
-      Some(super::hg_run::let_go_landed_slice(state, rest))
+      Some(super::hg_run::let_go_landed_slice_paced(state, rest, costs))
     })?;
     let Some((more, taken)) = step else {
       break;
@@ -5146,6 +5519,9 @@ async fn segment_let_go(
     let (held, texts) = run.texts_landed((kept, freed));
     state.count_max(PUSH_HELD_HIGH_BYTES, held);
     state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
+    if crate::content_holder::held_now(state) >= super::hg_run::segment_resident_bytes(state) {
+      let _ = crate::verbs::publish_shard(state);
+    }
   })
 }
 
@@ -5453,19 +5829,118 @@ async fn compress_large_delta_paced(
   Some(true)
 }
 
-/// Scatters zstd revlog chunk compression across all daemon shards in copy-slice-bounded waves
-/// (`<= shards.len()` slices of `<= budget` bytes each), routing any single `> budget` delta to
-/// cooperative per-slice compression so both shard hold time and peak temporary scatter memory stay
-/// strictly bounded while keeping output byte-identical to serial [`chunk_turn`].
-async fn chunked_scattered(
-  (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
+/// Result of compressing one [`ChunkSlice`].
+type ChunkSliceResult = Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused>;
+
+/// In-flight remote scatter handle compressing a wave of [`ChunkSlice`] items.
+type ChunkScatter =
+  crate::xshard::ComputeScatter<ChunkSlice, ChunkSliceResult, fn(ChunkSlice) -> ChunkSliceResult>;
+
+/// Pre-launched first multi-shard zstd compression wave running on remote shards concurrently with
+/// owner-shard `record_segment_bytes` inside [`prepare_held_segment`].
+struct PrelaunchedChunkWave {
+  origin: u16,
+  shards: Vec<u16>,
+  quantum_ns: u64,
+  budget: u64,
+  began: u64,
+  next_at: usize,
+  scatter: ChunkScatter,
+}
+
+/// Packs and launches wave 0 of multi-shard zstd revlog chunk compression onto remote shards when
+/// the segment qualifies (`shards > 1`, multiple deltas, total plain bytes > `budget`), returning
+/// `Some(None)` on single-shard or tiny segments (R8).
+async fn launch_chunk_first_wave(
+  texts: &[slates_hg::push::intake::KeptText],
+  slice: &[u8],
+) -> Option<Option<PrelaunchedChunkWave>> {
+  let (origin, shards, quantum_ns, budget) = crate::state::with_state(|state| {
+    (
+      state.shard,
+      state.shards.clone(),
+      hg_remote_quantum(state),
+      state.config.copy_slice_bytes().max(1),
+    )
+  })?;
+  let total_plain = total_plain_bytes(texts);
+  if shards.len() <= 1 || texts.len() < shards.len() || total_plain <= budget {
+    return Some(None);
+  }
+  let began = slates_rt::futures::now_ns();
+  // Pack a whole segment's copy-slice-bounded chunks into wave 0 (segment_bytes / copy_slice_bytes,
+  // matching the derived segment size, at least 2 slices per remote worker) so all segment zstd
+  // compression overlaps with owner-shard `record_segment_bytes` in one scatter round-trip (R3).
+  let remote_workers = shards.len().saturating_sub(1).max(1);
+  let wave_slices = crate::state::with_state(|state| {
+    let seg = super::hg_run::segment_bytes(state);
+    usize::try_from(seg.div_ceil(budget))
+      .unwrap_or(remote_workers)
+      .max(remote_workers)
+  })?;
+  let Some((parts, next_at)) = pack_chunk_wave((texts, slice), 0, wave_slices, budget).await else {
+    return Some(None);
+  };
+  if parts.is_empty() {
+    return Some(None);
+  }
+  let work: fn(ChunkSlice) -> Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused> =
+    compress_chunk_slice;
+  let scatter = crate::xshard::ComputeScatter::launch_remote(
+    origin,
+    &shards,
+    parts,
+    |part| u64::try_from(part.bytes.len()).unwrap_or(u64::MAX),
+    work,
+    quantum_ns,
+  );
+  Some(Some(PrelaunchedChunkWave {
+    origin,
+    shards,
+    quantum_ns,
+    budget,
+    began,
+    next_at,
+    scatter,
+  }))
+}
+
+/// Completes a pre-launched wave 0 and any remaining chunk waves for a segment, counting exact
+/// compression telemetry identical to [`chunked_scattered`].
+async fn finish_chunked_scattered(
+  first: PrelaunchedChunkWave,
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<Option<super::hg_run::Chunks>> {
-  let began = slates_rt::futures::now_ns();
   let mut out: super::hg_run::Chunks = (Vec::new(), Vec::with_capacity(texts.len()));
   let mut stats = ChunkStats::default();
-  let mut at = 0usize;
+  let done0 = first.scatter.finish().await?;
+  if merge_chunk_wave(done0, &mut out, &mut stats, first.budget)
+    .await
+    .is_none()
+  {
+    return Some(None);
+  }
+  chunked_scattered_tail(
+    (first.origin, &first.shards, first.quantum_ns, first.budget),
+    (texts, slice, first.next_at, first.began),
+    (&mut out, &mut stats, costs),
+  )
+  .await
+}
+
+/// Runs remaining multi-shard zstd chunk compression waves starting from `start_at` and records
+/// exact chunk telemetry.
+async fn chunked_scattered_tail(
+  (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
+  (texts, slice, start_at, began): (&[slates_hg::push::intake::KeptText], &[u8], usize, u64),
+  (out, stats, costs): (
+    &mut super::hg_run::Chunks,
+    &mut ChunkStats,
+    &mut vcs_store::TurnCosts,
+  ),
+) -> Option<Option<super::hg_run::Chunks>> {
+  let mut at = start_at;
   let remote_workers = shards.len().saturating_sub(1).max(1);
   while at < texts.len() {
     let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, remote_workers, budget).await
@@ -5483,10 +5958,7 @@ async fn chunked_scattered(
       )
       .finish()
       .await?;
-      if merge_chunk_wave(done, &mut out, &mut stats, budget)
-        .await
-        .is_none()
-      {
+      if merge_chunk_wave(done, out, stats, budget).await.is_none() {
         return Some(None);
       }
       at = next_at;
@@ -5495,7 +5967,7 @@ async fn chunked_scattered(
     let Some(large) = texts.get(at) else {
       break;
     };
-    if !compress_large_delta_paced(large, slice, &mut out, &mut stats, (budget, costs)).await? {
+    if !compress_large_delta_paced(large, slice, out, stats, (budget, costs)).await? {
       return Some(None);
     }
     at = at.saturating_add(1);
@@ -5509,7 +5981,27 @@ async fn chunked_scattered(
     state.count(COMPRESS_STORED_BYTES, stats.stored);
     state.count(COMPRESS_NS, ended.saturating_sub(began));
   })?;
-  Some(Some(out))
+  Some(Some(core::mem::take(out)))
+}
+
+/// Scatters zstd revlog chunk compression across all daemon shards in copy-slice-bounded waves
+/// (`<= shards.len()` slices of `<= budget` bytes each), routing any single `> budget` delta to
+/// cooperative per-slice compression so both shard hold time and peak temporary scatter memory stay
+/// strictly bounded while keeping output byte-identical to serial [`chunk_turn`].
+async fn chunked_scattered(
+  (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<Option<super::hg_run::Chunks>> {
+  let began = slates_rt::futures::now_ns();
+  let mut out: super::hg_run::Chunks = (Vec::new(), Vec::with_capacity(texts.len()));
+  let mut stats = ChunkStats::default();
+  chunked_scattered_tail(
+    (origin, shards, quantum_ns, budget),
+    (texts, slice, 0, began),
+    (&mut out, &mut stats, costs),
+  )
+  .await
 }
 
 /// `texts`' deltas at their places in `slice` made into stock's revlog chunks a turn's steps at a time, a yield between

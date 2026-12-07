@@ -5237,3 +5237,84 @@ fn w7_hg_named_push_parallel_matches_serial_derive_key_bit_exact() {
     "non-vacuity: PUSH_NAME_PARALLEL must increment on multi-shard multi-subtree bundle"
   );
 }
+
+/// W7-HG-PUSH: Do: push a multi-segment history with single-rev tip files, multi-rev tip files,
+/// and a later non-tip revision sharing exact content bytes with an earlier retained tip file.
+/// Expect: push accepted, `SEGMENTS_LANDED >= 2`, `HG_PUSH_TIP_FILES_RETAINED > 0` (non-vacuity),
+/// and `HG_PUSH_WORKBUILD_STORE_READS == 0` (zero `Store::text_slice` readbacks during `WorkBuild`).
+#[test]
+fn w7_hg_push_tip_retention_zero_workbuild_store_reads() {
+  let daemon = w7_stored_daemon("w7-tip-retain", 4);
+  let (pushed, segments, tip_retained, workbuild_reads) = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      use crate::repository::svn_commit::tests::on;
+      let shared: &'static [u8] = Box::leak(
+        b"shared-tip-content-block\n"
+          .repeat(1200)
+          .into_boxed_slice(),
+      );
+      let updated: &'static [u8] =
+        Box::leak(b"updated-later-content\n".repeat(1200).into_boxed_slice());
+      let pad_a: &'static [u8] = Box::leak(b"segment-filler-a\n".repeat(2400).into_boxed_slice());
+      let pad_b: &'static [u8] = Box::leak(b"segment-filler-b\n".repeat(2400).into_boxed_slice());
+      let pad_c: &'static [u8] = Box::leak(b"segment-filler-c\n".repeat(2400).into_boxed_slice());
+      let commits: Vec<Commit> = vec![
+        ("c0", "a-single-tip", shared, None, "default"),
+        ("c1", "b-multi-tip", pad_a, Some(0), "default"),
+        ("c2", "b-multi-tip", pad_b, Some(1), "default"),
+        ("c3", "m-filler-1", pad_a, Some(2), "default"),
+        ("c4", "m-filler-2", pad_b, Some(3), "default"),
+        ("c5", "m-filler-3", pad_c, Some(4), "default"),
+        // Non-tip revision of `z-later` shares exact ContentId with `a-single-tip` in a later
+        // segment before being overwritten by `c7`, proving shared-window protection holds.
+        ("c6", "z-later", shared, Some(5), "default"),
+        ("c7", "z-later", updated, Some(6), "default"),
+      ];
+      let made = history_of(&commits);
+      let all: Vec<usize> = (0..made.len()).collect();
+      let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+      let hg = Hg::made("w7-tip-retain").await;
+      let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(32 << 10);
+      let before = on(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(crate::repository::hg_run::SEGMENTS_LANDED),
+          count(super::HG_PUSH_TIP_FILES_RETAINED),
+          count(super::HG_PUSH_WORKBUILD_STORE_READS),
+        )
+      });
+      let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+      crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+      let after = on(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(crate::repository::hg_run::SEGMENTS_LANDED),
+          count(super::HG_PUSH_TIP_FILES_RETAINED),
+          count(super::HG_PUSH_WORKBUILD_STORE_READS),
+        )
+      });
+      (
+        pushed,
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+      )
+    },
+    std::time::Duration::from_secs(60),
+  );
+  daemon.stop();
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert!(
+    segments >= 2,
+    "non-vacuity: push must span >= 2 landed segments (got {segments})"
+  );
+  assert!(
+    tip_retained > 0,
+    "non-vacuity: HG_PUSH_TIP_FILES_RETAINED must increment for pushed tip files"
+  );
+  assert_eq!(
+    workbuild_reads, 0,
+    "WorkBuild must read 0 tip files back from slates-store (got {workbuild_reads})"
+  );
+}

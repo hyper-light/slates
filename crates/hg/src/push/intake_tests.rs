@@ -4203,9 +4203,7 @@ fn drive_w7_pipelined_intake(
   loop {
     while pipe_intake.step_merge(pipe_st).unwrap() {}
     if pipe_intake.in_files_stage() && !saw_tip_nodes {
-      saw_tip_nodes = !pipe_intake
-        .multi_rev_tip_file_nodes(payload, pipe_st, 8)
-        .is_empty();
+      saw_tip_nodes = !pipe_intake.tip_file_nodes(pipe_st, 8).is_empty();
     }
     let next = take_next_pipelined_batch(
       pipe_intake,

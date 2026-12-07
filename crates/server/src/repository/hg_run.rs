@@ -445,21 +445,52 @@ pub(crate) fn let_go_windows(
   noting: Option<RepositoryId>,
   contents: &[FileContents],
 ) -> (u64, u64) {
-  let (freed, pinned, _) = let_go_windows_until(state, noting, contents, (u64::MAX, u64::MAX));
+  let (freed, pinned, _) = let_go_windows_until(
+    state,
+    noting,
+    contents,
+    (LetGoPace::Deadline(u64::MAX), u64::MAX),
+  );
   (freed, pinned)
 }
 
+/// How [`let_go_windows_until`] paces one turn: either a caller-supplied hard deadline (used when
+/// `TEST_LET_GO_TURN_NS` pins a deterministic test turn budget or for unbounded synchronous calls)
+/// or an A-783 adaptive paced turn amortizing `now_ns()` / `others_waiting()` probes across
+/// `ANSWER_STEP` revisions.
+enum LetGoPace<'a> {
+  /// Hard nanosecond deadline (`u64::MAX` for unbounded).
+  Deadline(u64),
+  /// Adaptive A-783 paced turn with warm per-step cost estimator.
+  Adaptive {
+    /// Active paced turn.
+    paced: slates_pace::Step,
+    /// Running step-cost estimate.
+    costs: &'a mut crate::vcs_store::TurnCosts,
+  },
+}
+
 /// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
-/// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes`) or half the step quantum is spent, a
-/// revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
-pub(crate) fn let_go_landed_slice(
+/// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes_within`) or the shard's A-783 adaptive paced
+/// turn is spent, a revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the
+/// revisions taken.
+pub(crate) fn let_go_landed_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
+  costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let deadline = slates_rt::futures::now_ns()
-    .saturating_add(state.config.step_quantum_ns().checked_div(2).unwrap_or(0));
-  let budget = state.config.copy_slice_bytes();
-  let (freed, pinned, taken) = let_go_windows_until(state, None, contents, (deadline, budget));
+  let quantum = super::hg_push::hg_paced_quantum(state, costs);
+  let paced = crate::vcs_store::paced_turn(quantum, slates_rt::futures::now_ns());
+  let budget = state
+    .config
+    .copy_slice_bytes_within(quantum)
+    .max(state.config.copy_slice_bytes());
+  let (freed, pinned, taken) = let_go_windows_until(
+    state,
+    None,
+    contents,
+    (LetGoPace::Adaptive { paced, costs }, budget),
+  );
   if freed > 0 {
     state.count(TEXT_BYTES_LET_GO, freed);
   }
@@ -469,7 +500,17 @@ pub(crate) fn let_go_landed_slice(
   (freed, taken)
 }
 
-/// [`let_go_windows`] over `contents` a revision at a time until the clock passes `deadline_ns` or `budget` bytes are
+/// [`let_go_landed_slice_paced`] using a fresh per-call [`crate::vcs_store::TurnCosts`].
+#[cfg(test)]
+pub(crate) fn let_go_landed_slice(
+  state: &mut ShardState,
+  contents: &[FileContents],
+) -> (u64, usize) {
+  let mut costs = crate::vcs_store::TurnCosts::ZERO;
+  let_go_landed_slice_paced(state, contents, &mut costs)
+}
+
+/// [`let_go_windows`] over `contents` a revision at a time until `pace` ends or `budget` bytes are
 /// let go, one revision at least: the bytes freed, the windows kept pinned, and how many revisions were taken. The
 /// budget bounds what one borrow frees into the frees held for the committed image, which the clock alone did not (a
 /// window's let-go costs the same whatever its length).
@@ -477,14 +518,14 @@ fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
-  (deadline_ns, budget): (u64, u64),
+  (mut pace, budget): (LetGoPace<'_>, u64),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
   if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
     return (0, 0, contents.len());
   }
   // The repository's windows are the shard's chunk store's, lent to its content store for the step.
-  crate::vcs_store::lent_state(state, |state| {
+  let out = crate::vcs_store::lent_state(state, |state| {
     crate::vcs_store::within_budget(state, 0, |stores| {
       let Some(content) = stores.content_mut() else {
         return (0, 0, contents.len());
@@ -507,13 +548,21 @@ fn let_go_windows_until(
           pinned = pinned.saturating_add(kept);
         }
         taken = taken.saturating_add(1);
-        if slates_rt::futures::now_ns() >= deadline_ns || freed >= budget {
+        let over_time = match &mut pace {
+          LetGoPace::Deadline(deadline_ns) => slates_rt::futures::now_ns() >= *deadline_ns,
+          LetGoPace::Adaptive { paced, costs } => !paced.more(crate::vcs_store::ANSWER_STEP, costs),
+        };
+        if over_time || freed >= budget {
           break;
         }
       }
       (freed, pinned, taken)
     })
-  })
+  });
+  if let LetGoPace::Adaptive { mut paced, costs } = pace {
+    paced.close(slates_rt::futures::now_ns(), costs);
+  }
+  out
 }
 
 /// Whether `path` names the changelog's or the manifest log's texts (`slates_hg::push::intake::CHANGELOG_PATH`,
@@ -530,40 +579,58 @@ pub(crate) const LET_GO_TURNS: &str = "vcs.hg.landed_let_go_turns";
 /// name in the status report.
 pub(crate) const LET_GO_LONGEST_TURN_NS: &str = "vcs.hg.landed_let_go_longest_turn_ns";
 
-/// The budget of one turn of [`let_go_committed`]: half the shard's step quantum, as a push's work builds a turn
-/// (`hg_push::built_works`), so the turn leaves the step room for what else the shard serves.
-fn let_go_turn_ns(state: &ShardState) -> u64 {
+/// Returns a test-pinned nanosecond turn budget when [`TEST_LET_GO_TURN_NS`] is armed, or `None`
+/// in production (where [`let_go_committed`] uses A-783 adaptive pacing).
+fn test_let_go_turn_ns() -> Option<u64> {
   #[cfg(test)]
   {
     let set = TEST_LET_GO_TURN_NS.with(core::cell::Cell::get);
     if set > 0 {
-      return set;
+      return Some(set);
     }
   }
-  (state.config.step_quantum_ns().checked_div(2).unwrap_or(0)).max(1)
+  None
 }
 
 /// Notes `contents`, the file revisions of `repository` its index now holds (a push's entry committed, an import
-/// landed), for a home and lets their windows go ([`let_go_windows`]), a turn at a time within [`let_go_turn_ns`],
-/// yielding between: a whole history's revisions are hundreds of thousands, never one poll's work. Counted into
-/// `freed_pinned` (the push's or the import's counters), with the turns and the longest. Ends where the shard's state
-/// is gone; what was not let go then stays held, read as before.
+/// landed), for a home and lets their windows go ([`let_go_windows`]), a turn at a time under A-783 adaptive pacing
+/// (or [`TEST_LET_GO_TURN_NS`] when set by a test), yielding between: a whole history's revisions are hundreds of
+/// thousands, never one poll's work. Counted into `freed_pinned` (the push's or the import's counters), with the turns
+/// and the longest. Ends where the shard's state is gone; what was not let go then stays held, read as before.
 pub(crate) async fn let_go_committed(
   repository: RepositoryId,
   contents: Vec<FileContents>,
   freed_pinned: (&'static str, &'static str),
 ) {
   let mut at = 0_usize;
+  let mut costs = crate::vcs_store::TurnCosts::ZERO;
   while let Some(rest) = contents.get(at..).filter(|rest| !rest.is_empty()) {
     // Each turn waits while a publication of the shard's image is owed past its bound (A-870 piece 2, main's progress
     // rule), woken by the publication that carries it up.
     crate::content_holder::image_resumed().await;
     let taken = crate::state::with_state(|state| {
       let began = slates_rt::futures::now_ns();
-      let deadline = began.saturating_add(let_go_turn_ns(state));
-      let budget = state.config.copy_slice_bytes();
+      let (pace, budget) = match test_let_go_turn_ns() {
+        Some(turn_ns) => (
+          LetGoPace::Deadline(began.saturating_add(turn_ns)),
+          state.config.copy_slice_bytes(),
+        ),
+        None => {
+          let quantum = super::hg_push::hg_paced_quantum(state, &costs);
+          (
+            LetGoPace::Adaptive {
+              paced: crate::vcs_store::paced_turn(quantum, began),
+              costs: &mut costs,
+            },
+            state
+              .config
+              .copy_slice_bytes_within(quantum)
+              .max(state.config.copy_slice_bytes()),
+          )
+        }
+      };
       let (freed, pinned, taken) =
-        let_go_windows_until(state, Some(repository), rest, (deadline, budget));
+        let_go_windows_until(state, Some(repository), rest, (pace, budget));
       state.count(freed_pinned.0, freed);
       state.count(freed_pinned.1, pinned);
       state.count(LET_GO_TURNS, 1);
@@ -905,16 +972,29 @@ pub(crate) async fn homed_for(
   Some((outcome, homed.bytes))
 }
 
-/// `run`'s segment list ([`record::write_segment_list`]) homed in the region and landed on the node's store as a
-/// changeset of its own at its repository's next sequence, its one `Record` keyed by identity (main 01a20182's
-/// correction 3 of ruling R: never held for the region past its landing, so nothing grows with the history), then let go
-/// at its home as a segment's sections are. The list's identity, length and sequence, for the register's record
-/// ([`record::write_homed_run_reference`]); refused where no segment landed, its homing fell short or the store refused
-/// it. None when the shard's state is gone.
-pub(crate) async fn list_landed(
+/// One segment-list landing in flight on `slates-store` (`disk.land` executing the single `SLSF`
+/// durability barrier and buffered-segment drain concurrently with shard-0 worktree building).
+/// Dropping before [`finish_list_landed`] cleanly lets go of the homed list object and forgets the
+/// landed sequence on the detached task so no orphaned row or content hold remains.
+pub(crate) struct PendingListLand {
+  /// Homed identity of the segment-list record.
+  identity: slates_vcs::ContentId,
+  /// Serialized byte length of the segment-list record.
+  len: u64,
+  /// Allocated repository sequence number for the segment-list changeset.
+  sequence: u64,
+  /// Single-slot channel delivering `true` once `disk.land` succeeds (`false` on refusal).
+  outcome: slates_rt::sync::ChannelReceiver<bool>,
+}
+
+/// Homed segment list written and `disk.land` launched asynchronously onto `slates-store` so
+/// shard-0 can build worktrees from retained RAM texts concurrently with the single `SLSF` sync
+/// barrier and buffered-segment row drain. Call [`finish_list_landed`] strictly before committing
+/// the register entry.
+pub(crate) async fn start_list_landed(
   run: &mut Run,
   repository: RepositoryId,
-) -> Option<Result<(slates_vcs::ContentId, u64, u64), ListUnlanded>> {
+) -> Option<Result<PendingListLand, ListUnlanded>> {
   let Some(list) = record::write_segment_list(&run.entries) else {
     return Some(Err(ListUnlanded::NoSegment));
   };
@@ -932,9 +1012,10 @@ pub(crate) async fn list_landed(
   let Some((disk, sequence)) = landing else {
     return Some(Err(ListUnlanded::NoStore));
   };
+  let repo_u128 = u128::from_be_bytes(repository.bytes);
   let header = Header {
     tool: Tool::Mercurial,
-    repository: u128::from_be_bytes(repository.bytes),
+    repository: repo_u128,
     sequence,
     judged_over: sequence.saturating_sub(1),
     grant: 0,
@@ -942,15 +1023,51 @@ pub(crate) async fn list_landed(
     time_ns: slates_rt::futures::now_ns(),
     sections: 0,
   };
-  let landed = disk.land(header, vec![(SectionKind::Record, bytes)]).await;
+  let Ok((out_tx, out_rx)) = slates_rt::sync::channel(1) else {
+    return Some(Err(ListUnlanded::StoreRefused));
+  };
+  let spawned = slates_rt::futures::spawn_detached(async move {
+    let ok = disk
+      .land(header, vec![(SectionKind::Record, bytes)])
+      .await
+      .is_ok();
+    if out_tx.try_send(ok).is_err() {
+      let _ = crate::state::with_state(|state| {
+        let shards = state.shards.clone();
+        crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
+      });
+      if ok {
+        let _ = disk.forget(repo_u128, sequence).await;
+      }
+    }
+  });
+  if spawned.is_err() {
+    return Some(Err(ListUnlanded::StoreRefused));
+  }
+  Some(Ok(PendingListLand {
+    identity,
+    len,
+    sequence,
+    outcome: out_rx,
+  }))
+}
+
+/// Awaits a [`PendingListLand`] launched by [`start_list_landed`], records its sequence in `run`,
+/// lets go of the homed list object, and waits on the region home durability barrier
+/// (`barrier_published`) before any register entry may name the run.
+pub(crate) async fn finish_list_landed(
+  run: &mut Run,
+  mut pending: PendingListLand,
+) -> Option<Result<(slates_vcs::ContentId, u64, u64), ListUnlanded>> {
+  let ok = pending.outcome.recv().await.unwrap_or(false);
   let shards = crate::state::with_state(|state| {
-    if landed.is_err() {
+    if !ok {
       return Err(ListUnlanded::StoreRefused);
     }
-    run.landed_at(sequence);
-    state.count(LIST_RECORD_BYTES, len);
+    run.landed_at(pending.sequence);
+    state.count(LIST_RECORD_BYTES, pending.len);
     let shards = state.shards.clone();
-    crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
+    crate::vcs_store::let_go_landed_pack_among(state, &pending.identity, &shards);
     Ok(state.shard)
   })?;
   let origin = match shards {
@@ -973,14 +1090,14 @@ pub(crate) async fn list_landed(
       crate::vcs_store::homes::HomeRefused::Unanswered,
     )));
   }
-  Some(Ok((identity, len, sequence)))
+  Some(Ok((pending.identity, pending.len, pending.sequence)))
 }
 
 /// Counter: the bytes of pushes' segment lists landed (ruling R: one homed list a push, 88 bytes a segment). Format: a
 /// counter name in the status report.
 pub(crate) const LIST_RECORD_BYTES: &str = "vcs.hg.push_list_bytes";
 
-/// Why a push's segment list was not landed ([`list_landed`]).
+/// Why a push's segment list was not landed ([`start_list_landed`], [`finish_list_landed`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ListUnlanded {
   /// No segment landed: nothing to name.

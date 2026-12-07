@@ -573,6 +573,10 @@ struct Taker {
   next_rev: Option<u32>,
   /// The identity of the text kept last, so the next revision's base is named without hashing it again.
   last_identity: Option<(Node, [u8; 32])>,
+  /// BLAKE3 identities of revisions committed in the immediately preceding verified batch so a
+  /// deterministically pipelined successor batch resolves non-last delta bases even if `cache`
+  /// evicted their text (cleared on log/stage transitions).
+  last_batch_identities: BTreeMap<Node, [u8; 32]>,
   /// Whether the log being taken has kept a revision yet.
   logged: bool,
   /// The path of the file group being taken, read at its opening, so each later step reads one range of the
@@ -1264,6 +1268,7 @@ impl Intake {
         next_rev: None,
         spares: Spares::within(room),
         last_identity: None,
+        last_batch_identities: BTreeMap::new(),
         logged: false,
         path: None,
         intaken: Intaken::default(),
@@ -1400,25 +1405,12 @@ impl Intake {
   }
 
   /// File revision nodes referenced by up to `max_heads` topological head manifests of this push
-  /// for files that carry more than one revision in the changegroup. Retaining those multi-revision
-  /// tip files in `ContentStore` until `let_go_committed` eliminates deep delta-chain readback on
-  /// `slates-store` during `built_works` / `bring_back_named` while leaving single-revision files
-  /// (and pushes with no multi-revision files) untouched.
-  pub fn multi_rev_tip_file_nodes<S: Source + ?Sized>(
-    &self,
-    payload: &S,
-    store: &ContentStore,
-    max_heads: usize,
-  ) -> HashSet<Node> {
-    let multi_rev_paths: HashSet<&[u8]> = self
-      .frame
-      .0
-      .files
-      .iter()
-      .filter(|(_, revisions)| revisions.len() > 1)
-      .filter_map(|(name, _)| payload.bytes(name.clone()).ok())
-      .collect();
-    if multi_rev_paths.is_empty() || max_heads == 0 {
+  /// (both single-revision and multi-revision tip files). Retaining those tip files resident in
+  /// `ContentStore` under the caller's derived byte cap until `let_go_committed` eliminates
+  /// `Store::text_slice` readback and re-hashing during post-intake `WorkBuild` and
+  /// `bring_back_named`.
+  pub fn tip_file_nodes(&self, store: &ContentStore, max_heads: usize) -> HashSet<Node> {
+    if max_heads == 0 {
       return HashSet::new();
     }
     let mut seen_manifests: BTreeSet<Node> = BTreeSet::new();
@@ -1430,18 +1422,17 @@ impl Intake {
       if seen_manifests.len() > max_heads {
         break;
       }
-      self.collect_manifest_tip_nodes(store, &manifest_node, &multi_rev_paths, &mut tip_nodes);
+      self.collect_manifest_tip_nodes(store, &manifest_node, &mut tip_nodes);
     }
     tip_nodes
   }
 
-  /// Decodes `manifest_node` from `self.taker.fork` and inserts file nodes matching
-  /// `multi_rev_paths` into `tip_nodes`.
+  /// Decodes `manifest_node` from `self.taker.fork` and inserts every referenced file revision
+  /// node into `tip_nodes`.
   fn collect_manifest_tip_nodes(
     &self,
     store: &ContentStore,
     manifest_node: &Node,
-    multi_rev_paths: &HashSet<&[u8]>,
     tip_nodes: &mut HashSet<Node>,
   ) {
     let Some(rev) = self.taker.fork.rev(store, Log::Manifest, manifest_node) else {
@@ -1454,9 +1445,7 @@ impl Intake {
       return;
     };
     for entry in entries {
-      if multi_rev_paths.contains(entry.path) {
-        tip_nodes.insert(entry.node);
-      }
+      tip_nodes.insert(entry.node);
     }
   }
 
@@ -1780,6 +1769,7 @@ impl Taker {
     self.cache.clear(&mut self.spares);
     self.positions.clear();
     self.last_identity = None;
+    self.last_batch_identities.clear();
     self.next_rev = None;
     self.logged = false;
     self.stage = stage;

@@ -328,7 +328,15 @@ fn verify_manifest(work: ManifestWork) -> Result<ManifestDone, Refused> {
     work.prev_for_delta,
     (&work.text, work.window),
   );
-  let hashed_text = PrehashedBytes::hash_for_store(work.text, work.window);
+  // Almost every manifest stores its delta (`hashed_delta`), only needing the full text's single
+  // BLAKE3 identity for `KeptText`. Computing a plain contiguous `Hashed::of` skips multi-window
+  // `ParallelWindowHasher` double-hashing (~1.68× BLAKE3) while still working seamlessly via
+  // `put_object_whole_hashed` on rare delta-chain resets.
+  let hashed_text = if hashed_delta.is_some() {
+    PrehashedBytes::Single(slates_vcs::Hashed::of(work.text))
+  } else {
+    PrehashedBytes::hash_for_store(work.text, work.window)
+  };
   Ok(ManifestDone {
     meta: work.meta,
     place: work.place,
@@ -760,6 +768,9 @@ pub struct LinearBatchCursor {
   next_at: usize,
   /// Last revision node and full text in batch `k`.
   last: (Node, Vec<u8>),
+  /// Additional `based_later` revisions in batch `k` (bounded by the batch's own byte cap) so
+  /// branch/merge deltas in batch `k + 1` resolve without stalling the remote pipeline.
+  bases: BTreeMap<Node, Vec<u8>>,
   /// Nodes included in batch `k` so batch `k + 1` recognizes them as known parents and skips
   /// duplicates without waiting for batch `k` to apply.
   seen: BTreeSet<Node>,
@@ -791,12 +802,14 @@ pub enum NextBatchCursor {
   },
 }
 
-/// Builds a [`LinearBatchCursor`] from the ending `(next_at, last_node, last_text)` and the
-/// batch's `batch_idx` keys when more revisions remain in the log (`next_at < log_len`).
+/// Builds a [`LinearBatchCursor`] from the ending `(next_at, last_node, last_text)`, bounded
+/// non-last `based_later` `bases`, and the batch's `batch_idx` keys when more revisions remain in
+/// the log (`next_at < log_len`).
 fn make_linear_cursor(
   next_at: usize,
   log_len: usize,
   last: Option<(Node, Vec<u8>)>,
+  bases: BTreeMap<Node, Vec<u8>>,
   batch_idx: &BTreeMap<Node, usize>,
 ) -> Option<Box<LinearBatchCursor>> {
   if next_at >= log_len {
@@ -807,8 +820,36 @@ fn make_linear_cursor(
   Some(Box::new(LinearBatchCursor {
     next_at,
     last,
+    bases,
     seen,
   }))
+}
+
+/// Collects `based_later` non-last revisions from a linear batch into a bounded cursor base map
+/// capped at `max_bytes` so branch/merge deltas in batch `k + 1` resolve without stalling.
+fn collect_cursor_bases<T>(
+  items: &[T],
+  max_bytes: u64,
+  extract: impl Fn(&T) -> Option<(Node, &[u8])>,
+) -> BTreeMap<Node, Vec<u8>> {
+  let mut bases = BTreeMap::new();
+  let mut used = 0u64;
+  let last_idx = items.len().saturating_sub(1);
+  for (idx, item) in items.iter().enumerate() {
+    if idx == last_idx {
+      continue;
+    }
+    let Some((node, text)) = extract(item) else {
+      continue;
+    };
+    let len = to_u64(text.len());
+    if used.saturating_add(len) > max_bytes {
+      break;
+    }
+    used = used.saturating_add(len);
+    bases.insert(node, text.to_vec());
+  }
+  bases
 }
 
 impl Intake {
@@ -927,19 +968,13 @@ impl Intake {
       NextBatchCursor::FileGroups {
         next_file,
         prev_paths,
-      } => {
-        let shard_share = max_bytes
-          .checked_div(to_u64(shards.max(1)))
-          .unwrap_or(max_bytes)
-          .max(to_u64(store.window()));
-        self.prepare_file_groups_batch(
-          payload,
-          store,
-          admission,
-          (*next_file, prev_paths),
-          (max_bytes, max_item_bytes, shard_share, max_items),
-        )
-      }
+      } => self.prepare_files_cursor(
+        payload,
+        store,
+        admission,
+        (*next_file, prev_paths),
+        (max_bytes, max_item_bytes, max_items, shards),
+      ),
       NextBatchCursor::FileRevs {
         file_idx,
         path,
@@ -987,6 +1022,44 @@ impl Intake {
           }
       }
     }
+  }
+
+  /// Prepares either consecutive self-contained file groups or (when `next_file` is a large
+  /// multi-revision file split across shards) its opening `FileRevs` batch, eliminating remote
+  /// pipeline bubbles across `FileGroups <-> FileRevs` transitions.
+  fn prepare_files_cursor<S: Source + ?Sized>(
+    &self,
+    payload: &S,
+    store: &ContentStore,
+    admission: &Admission,
+    (next_file, prev_paths): (usize, &BTreeSet<Vec<u8>>),
+    (max_bytes, max_item_bytes, max_items, shards): (u64, u64, usize, usize),
+  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+    let shard_share = max_bytes
+      .checked_div(to_u64(shards.max(1)))
+      .unwrap_or(max_bytes)
+      .max(to_u64(store.window()));
+    if let Some(batch) = self.prepare_file_groups_batch(
+      payload,
+      store,
+      admission,
+      (next_file, prev_paths),
+      (max_bytes, max_item_bytes, shard_share, max_items),
+    ) {
+      return Some(batch);
+    }
+    let (name, _) = self.frame.0.files.get(next_file)?;
+    let path = payload.bytes(name.clone()).ok()?;
+    if prev_paths.contains(path) || audit(path).is_err() {
+      return None;
+    }
+    self.prepare_file_revs_batch(
+      payload,
+      store,
+      admission,
+      (next_file, 0, Some(path), None),
+      (max_bytes, max_item_bytes, max_items),
+    )
   }
 
   /// Prepares a batch of changelog revisions for parallel verification.
@@ -1052,8 +1125,14 @@ impl Intake {
       return None;
     }
     let last = items.last().map(|item| (item.meta.node, item.text.clone()));
-    let next_cursor = make_linear_cursor(at, self.frame.0.changelog.len(), last, &batch_idx)
-      .map(NextBatchCursor::Changelog);
+    let next_cursor = make_linear_cursor(
+      at,
+      self.frame.0.changelog.len(),
+      last,
+      BTreeMap::new(),
+      &batch_idx,
+    )
+    .map(NextBatchCursor::Changelog);
     let work = items
       .into_iter()
       .map(|work| BatchWork::Changelog(Box::new(work)))
@@ -1152,7 +1231,12 @@ impl Intake {
       return None;
     }
     let last = items.last().map(|item| (item.meta.node, item.text.clone()));
-    let next_cursor = make_linear_cursor(at, self.frame.0.manifests.len(), last, &batch_idx)
+    let bases = collect_cursor_bases(&items, max_bytes, |item| {
+      item
+        .based_later
+        .then_some((item.meta.node, item.text.as_slice()))
+    });
+    let next_cursor = make_linear_cursor(at, self.frame.0.manifests.len(), last, bases, &batch_idx)
       .map(NextBatchCursor::Manifests);
     let work = items
       .into_iter()
@@ -1448,18 +1532,45 @@ impl Intake {
       item.keep_text = item.based_later || (idx == last_idx && !item.is_last_in_group);
     }
     let last = items.last().map(|item| (item.meta.node, item.text.clone()));
-    let next_cursor = make_linear_cursor(at, revisions.len(), last, &batch_idx).map(|cursor| {
-      NextBatchCursor::FileRevs {
-        file_idx,
-        path: path.to_vec(),
-        cursor,
-      }
+    let bases = collect_cursor_bases(&items, max_bytes, |item| {
+      item
+        .based_later
+        .then_some((item.meta.node, item.text.as_slice()))
     });
+    let next_cursor = self.next_file_revs_cursor(
+      (file_idx, path, at, revisions.len()),
+      last,
+      bases,
+      &batch_idx,
+    );
     let work = items
       .into_iter()
       .map(|work| BatchWork::FileRev(Box::new(work)))
       .collect();
     Some((work, next_cursor))
+  }
+
+  /// Builds the continuation cursor after a [`FileRevWork`] batch: stays in `FileRevs` while more
+  /// revisions remain in `file_idx`, or chains straight into `FileGroups` at `file_idx + 1`.
+  fn next_file_revs_cursor(
+    &self,
+    (file_idx, path, at, total_revs): (usize, &[u8], usize, usize),
+    last: Option<(Node, Vec<u8>)>,
+    bases: BTreeMap<Node, Vec<u8>>,
+    batch_idx: &BTreeMap<Node, usize>,
+  ) -> Option<NextBatchCursor> {
+    if let Some(cursor) = make_linear_cursor(at, total_revs, last, bases, batch_idx) {
+      return Some(NextBatchCursor::FileRevs {
+        file_idx,
+        path: path.to_vec(),
+        cursor,
+      });
+    }
+    let next_file = file_idx.saturating_add(1);
+    (next_file < self.frame.0.files.len()).then(|| NextBatchCursor::FileGroups {
+      next_file,
+      prev_paths: BTreeSet::from([path.to_vec()]),
+    })
   }
 
   /// Checks fast-path eligibility for one revision in a linear batch (`Changelog`, `Manifest`, or
@@ -1530,6 +1641,13 @@ impl Intake {
       if prev.last.0 == revision.base {
         return Some(LinearBase {
           bytes: Cow::Borrowed(prev.last.1.as_slice()),
+          identity: None,
+          rebuilt: false,
+        });
+      }
+      if let Some(base_text) = prev.bases.get(&revision.base) {
+        return Some(LinearBase {
+          bytes: Cow::Borrowed(base_text.as_slice()),
           identity: None,
           rebuilt: false,
         });
@@ -1626,13 +1744,17 @@ impl Intake {
         // Keep LSM merge work bounded between items; finish any remaining steps before next batch.
       }
     }
+    if !batch_identities.is_empty() {
+      self.taker.last_batch_identities = batch_identities;
+    }
     Ok(())
   }
 }
 
 impl Taker {
-  /// Resolves a pipelined batch's delta base identity from `self.last_identity` or `self.cache`
-  /// when the base was the trailing revision of the immediately preceding batch.
+  /// Resolves a pipelined batch's delta base identity from `self.last_identity`,
+  /// `self.last_batch_identities`, or `self.cache` when the base was in the immediately preceding
+  /// batch.
   fn fallback_base_identity(&self, base: &Node) -> Option<[u8; 32]> {
     if *base == NULL_NODE {
       return None;
@@ -1641,6 +1763,7 @@ impl Taker {
       .last_identity
       .filter(|(node, _)| node == base)
       .map(|(_, id)| id)
+      .or_else(|| self.last_batch_identities.get(base).copied())
       .or_else(|| self.cache.identity(base))
   }
 
