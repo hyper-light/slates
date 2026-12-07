@@ -2174,6 +2174,21 @@ fn require_room(room: &Admission, need: u64) -> Result<(), Refusal> {
   Ok(())
 }
 
+/// Runs `f` transactionally with respect to `room`: any bytes deducted from `room` are returned
+/// whenever `f` returns `Ok(None)` or `Err(_)`, so aborted or discarded resident-lending copies
+/// never leak or double-charge across retries.
+fn room_transaction<T>(
+  room: &mut Admission,
+  f: impl FnOnce(&mut Admission) -> Result<Option<T>, Refusal>,
+) -> Result<Option<T>, Refusal> {
+  let before = room.left();
+  let outcome = f(room);
+  if !matches!(outcome, Ok(Some(_))) {
+    room.give_back(before.saturating_sub(room.left()));
+  }
+  outcome
+}
+
 impl Walk {
   /// A walk of the changegroup of `outgoing` in `version`, at its start: by the links for a clone
   /// of every head ([`by_links`]: the client holds nothing, so every row is sent), else by the
@@ -2710,17 +2725,22 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    let Some(text) = store.changeset_text(entry.rev, room)? else {
+    let Some((text_id, manifest)) = room_transaction(room, |room| {
+      let Some(text) = store.changeset_text(entry.rev, room)? else {
+        return Ok(None);
+      };
+      let (manifest, _) = read_changeset(&text)?;
+      self.put(
+        (entry.node, parents, entry.node, entry.flags),
+        &text,
+        room,
+        out,
+      )?;
+      Ok(Some((*blake3::hash(&text).as_bytes(), manifest)))
+    })?
+    else {
       return Ok(false);
     };
-    let (manifest, _) = read_changeset(&text)?;
-    self.put(
-      (entry.node, parents, entry.node, entry.flags),
-      &text,
-      room,
-      out,
-    )?;
-    let text_id = *blake3::hash(&text).as_bytes();
     self.record_needed_manifest(store, manifest, room)?;
     let budget = self.table_budget.as_mut().unwrap_or(room);
     self
@@ -3130,6 +3150,41 @@ impl Walk {
     Ok(Some(At::Files { open: None }))
   }
 
+  /// Emits a consecutive resident manifest delta against `sent_node`, returning `Ok(false)` (and
+  /// refunding any temporary multi-window copy charge) when absent or resting on another base.
+  fn emit_resident_manifest_delta(
+    &mut self,
+    store: &impl Store,
+    entry: LogRowEntry,
+    link_node: Node,
+    (sent_position, sent_node): (u64, Node),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let emitted = room_transaction(room, |room| {
+      let Some((_, parents, flags, delta)) = store
+        .manifest_delta(entry.position, room)?
+        .filter(|(base, ..)| *base == sent_position)
+      else {
+        return Ok(None);
+      };
+      self.put_delta(
+        (entry.node, parents, link_node, flags),
+        (sent_node, &delta),
+        room,
+        out,
+      )?;
+      Ok(Some(()))
+    })?
+    .is_some();
+    if emitted {
+      count_manifest_path(ManifestPath::AtHandDelta);
+      self.manifest_deltas = self.manifest_deltas.saturating_add(1);
+      self.manifest_last = None;
+    }
+    Ok(emitted)
+  }
+
   /// Attempts to emit manifest `entry` at hand from the content store (stored delta on `sent` or
   /// whole text); returns `Ok(false)` when its content was let go to the changeset store.
   fn emit_resident_manifest(
@@ -3142,35 +3197,26 @@ impl Walk {
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
     let link_node = self.resolve_changeset_node(store, Some(link))?;
-    let stored = match sent {
-      Some((sent_position, sent_node)) => store
-        .manifest_delta(entry.position, room)?
-        .filter(|(base, ..)| *base == sent_position)
-        .map(|(_, parents, flags, delta)| (sent_node, parents, flags, delta)),
-      None => None,
-    };
-    if let Some((base, parents, flags, delta)) = stored {
-      self.put_delta(
-        (entry.node, parents, link_node, flags),
-        (base, &delta),
+    if let Some(sent_pair) = sent
+      && self.emit_resident_manifest_delta(store, entry, link_node, sent_pair, room, out)?
+    {
+      return Ok(true);
+    }
+    let Some(text_id) = room_transaction(room, |room| {
+      let Some(logged) = store.manifest(&entry.node, room)? else {
+        return Ok(None);
+      };
+      self.put(
+        (entry.node, logged.parents, link_node, logged.flags),
+        &logged.text,
         room,
         out,
       )?;
-      count_manifest_path(ManifestPath::AtHandDelta);
-      self.manifest_deltas = self.manifest_deltas.saturating_add(1);
-      self.manifest_last = None;
-      return Ok(true);
-    }
-    let Some(logged) = store.manifest(&entry.node, room)? else {
+      Ok(Some(*blake3::hash(&logged.text).as_bytes()))
+    })?
+    else {
       return Ok(false);
     };
-    self.put(
-      (entry.node, logged.parents, link_node, logged.flags),
-      &logged.text,
-      room,
-      out,
-    )?;
-    let text_id = *blake3::hash(&logged.text).as_bytes();
     let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .manifests
@@ -4422,17 +4468,22 @@ impl Named {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    let Some(logged) = store.manifest(&node, room)? else {
+    let Some(text_id) = room_transaction(room, |room| {
+      let Some(logged) = store.manifest(&node, room)? else {
+        return Ok(None);
+      };
+      put_whole(
+        (node, logged.parents, link, logged.flags),
+        version,
+        &logged.text,
+        room,
+        out,
+      )?;
+      Ok(Some(*blake3::hash(&logged.text).as_bytes()))
+    })?
+    else {
       return Ok(false);
     };
-    put_whole(
-      (node, logged.parents, link, logged.flags),
-      version,
-      &logged.text,
-      room,
-      out,
-    )?;
-    let text_id = *blake3::hash(&logged.text).as_bytes();
     let budget = table_budget.unwrap_or(room);
     self
       .sent_manifest_texts
@@ -4637,7 +4688,8 @@ impl Named {
 
   /// Missing changeset `rev` written whole, linked to itself, and what its manifest names at the paths it lists planned:
   /// whether it was taken. Its text, its manifest, and all touched file entries are validated and their full admission
-  /// charge verified before writing to `out` or mutating `self`, so a `PastAdmission` retry stays 100% atomic.
+  /// charge verified before writing to `out` or mutating `self`, and resident lending charges are rolled back on pause
+  /// or `PastAdmission`, so retries stay 100% atomic.
   fn changeset(
     &mut self,
     store: &impl Store,
@@ -4646,6 +4698,23 @@ impl Named {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
+    Ok(
+      room_transaction(room, |room| {
+        self.changeset_transactional(store, (rev, version), logs, room, out)
+      })?
+      .is_some(),
+    )
+  }
+
+  /// Transactional body of [`Named::changeset`], returning `Ok(None)` when pausing for [`LogTexts`].
+  fn changeset_transactional(
+    &mut self,
+    store: &impl Store,
+    (rev, version): (Rev, Version),
+    logs: &mut LogTexts,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<()>, Refusal> {
     let node = node_of(store, rev)?;
     let parent =
       |parent: Option<Rev>| parent.map_or(Ok(NULL_NODE), |parent| node_of(store, parent));
@@ -4655,7 +4724,7 @@ impl Named {
     let lent = store.changeset_text(rev, room)?;
     if lent.is_none() && logs.given(&node).is_none() {
       logs.ask(store, WholeLog::Changelog, node)?;
-      return Ok(false);
+      return Ok(None);
     }
     let text = lent
       .as_deref()
@@ -4665,7 +4734,7 @@ impl Named {
     let logged = store.manifest(&manifest, room)?;
     if logged.is_none() && logs.given(&manifest).is_none() {
       logs.ask(store, WholeLog::Manifest, manifest)?;
-      return Ok(false);
+      return Ok(None);
     }
     let (position, manifest_text, non_lent_charge) = match &logged {
       Some(logged) => (
@@ -4708,7 +4777,7 @@ impl Named {
       self.manifests.push((position, manifest, node));
     }
     self.commit_planned_files(store, node, planned.items);
-    Ok(true)
+    Ok(Some(()))
   }
 
   /// Inserts validated file entries from [`Named::plan_changeset_files`] into `seen_files` and

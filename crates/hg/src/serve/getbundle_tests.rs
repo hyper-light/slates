@@ -2886,3 +2886,899 @@ fn step_walk_yields_on_skipped_manifest_rows_without_spinning() {
     "expected step_walk to yield on skipped manifest rows (empty_turns={empty_turns}, total={total_turns})"
   );
 }
+
+/// Real `Indexed` view paired with an in-memory file-row table so `getbundle` / `changegroup` tests
+/// exercise production multi-window `ContentStore` lending and resident delta chains directly.
+struct SyncIndexed<'a> {
+  inner: &'a crate::serve::indexed::Indexed<'a>,
+  rows: &'a BTreeMap<(Vec<u8>, Node), crate::render::StoredRevision>,
+  chunks: &'a BTreeMap<[u8; 32], Vec<u8>>,
+  texts: &'a BTreeMap<[u8; 32], Vec<u8>>,
+  hide_manifest: Option<Node>,
+}
+
+impl Repository for SyncIndexed<'_> {
+  fn markers(&self) -> impl Iterator<Item = Marker<'_>> {
+    self.inner.markers()
+  }
+  fn count(&self) -> Rev {
+    self.inner.count()
+  }
+  fn node(&self, rev: Rev) -> Option<Node> {
+    self.inner.node(rev)
+  }
+  fn rev(&self, node: &Node) -> Option<Rev> {
+    self.inner.rev(node)
+  }
+  fn parents(&self, rev: Rev) -> [Option<Rev>; 2] {
+    self.inner.parents(rev)
+  }
+  fn branch(&self, rev: Rev) -> &[u8] {
+    self.inner.branch(rev)
+  }
+  fn closes(&self, rev: Rev) -> bool {
+    self.inner.closes(rev)
+  }
+  fn phase(&self, rev: Rev) -> Phase {
+    self.inner.phase(rev)
+  }
+  fn publishing(&self) -> bool {
+    self.inner.publishing()
+  }
+  fn bookmarks(&self) -> impl Iterator<Item = (&[u8], Node)> {
+    self.inner.bookmarks()
+  }
+  fn draft_roots(&self) -> impl Iterator<Item = Node> {
+    self.inner.draft_roots()
+  }
+  fn manifest_not_at_hand(&self, rev: Rev) -> Option<(Node, u64)> {
+    self.inner.manifest_not_at_hand(rev)
+  }
+  fn tags_file(&self, rev: Rev, admission: &mut Admission) -> Result<Option<Node>, Refusal> {
+    self.inner.tags_file(rev, admission)
+  }
+}
+
+impl Store for SyncIndexed<'_> {
+  fn rows_a_step(&self) -> u64 {
+    self.inner.rows_a_step()
+  }
+  fn text_bytes_a_step(&self) -> u64 {
+    self.inner.text_bytes_a_step()
+  }
+  fn step_copy(&self) -> crate::render::StepCopy {
+    self.inner.step_copy()
+  }
+  fn changeset_text(
+    &self,
+    rev: Rev,
+    room: &mut Admission,
+  ) -> Result<Option<Cow<'_, [u8]>>, PastAdmission> {
+    self.inner.changeset_text(rev, room)
+  }
+  fn manifest(
+    &self,
+    node: &Node,
+    room: &mut Admission,
+  ) -> Result<Option<Logged<'_>>, PastAdmission> {
+    if self.hide_manifest == Some(*node) {
+      return Ok(None);
+    }
+    self.inner.manifest(node, room)
+  }
+  fn file_entry(&self, path: &[u8], node: &Node) -> Option<super::FileEntry> {
+    self.inner.file_entry(path, node)
+  }
+  fn manifest_linked(&self, position: u64) -> Option<Walked> {
+    self.inner.manifest_linked(position)
+  }
+  fn file_linked_from(&self, from: (&[u8], u64)) -> Option<(Vec<u8>, u64, Walked)> {
+    self.inner.file_linked_from(from)
+  }
+  fn manifest_delta(
+    &self,
+    position: u64,
+    room: &mut Admission,
+  ) -> Result<Option<super::StoredDelta<'_>>, PastAdmission> {
+    self.inner.manifest_delta(position, room)
+  }
+  fn holds_manifest(&self, node: &Node) -> bool {
+    self.inner.holds_manifest(node)
+  }
+  fn log_text_len(&self, log: super::WholeLog, node: &Node) -> Option<u64> {
+    self.inner.log_text_len(log, node)
+  }
+  fn manifest_entry(&self, node: &Node) -> Option<super::FileEntry> {
+    self.inner.manifest_entry(node)
+  }
+  fn serves_every_changeset(&self) -> bool {
+    self.inner.serves_every_changeset()
+  }
+  fn changeset_meta(&self, rev: Rev) -> Option<(Node, u16)> {
+    self.inner.changeset_meta(rev)
+  }
+  fn changelog_batch_from(
+    &self,
+    from: Rev,
+    limit: usize,
+    out: &mut Vec<super::ChangelogEntry>,
+  ) -> Result<(), Refusal> {
+    self.inner.changelog_batch_from(from, limit, out)
+  }
+  fn manifest_batch_from(
+    &self,
+    from: u64,
+    limit: usize,
+    out: &mut Vec<super::LogRowEntry>,
+  ) -> Result<(), Refusal> {
+    self.inner.manifest_batch_from(from, limit, out)
+  }
+  fn file_batch_from(
+    &self,
+    from: (&[u8], u64),
+    limit: usize,
+    out: &mut Vec<(Vec<u8>, Vec<super::LogRowEntry>)>,
+  ) -> Result<usize, Refusal> {
+    self.inner.file_batch_from(from, limit, out)
+  }
+  fn stored_now(&self, want: &crate::render::Want) -> Option<super::Given> {
+    match want {
+      crate::render::Want::Rows { logs } => Some(super::Given::Rows(
+        logs
+          .iter()
+          .map(|(path, nodes)| {
+            nodes
+              .iter()
+              .map(|node| self.rows.get(&(path.clone(), *node)).copied())
+              .collect()
+          })
+          .collect(),
+      )),
+      crate::render::Want::Chunks { places } => Some(super::Given::Chunks(
+        places
+          .iter()
+          .map(|place| self.chunks.get(&place.payload).cloned().unwrap_or_default())
+          .collect(),
+      )),
+      crate::render::Want::Texts { texts: asked, most } => {
+        let mut total = 0_u64;
+        let mut out = Vec::new();
+        for id in asked {
+          let bytes = self.texts.get(id)?.clone();
+          total = total.saturating_add(u64::try_from(bytes.len()).unwrap());
+          if total > *most {
+            return Some(super::Given::TextsPast);
+          }
+          out.push(bytes);
+        }
+        Some(super::Given::Texts(out))
+      }
+    }
+  }
+}
+
+/// Owned resident store + index + file rows backing [`SyncIndexed`].
+struct ResidentRepo {
+  store: slates_vcs::ContentStore,
+  index: crate::index::HgIndex,
+  rows: BTreeMap<(Vec<u8>, Node), crate::render::StoredRevision>,
+  chunks: BTreeMap<[u8; 32], Vec<u8>>,
+  texts: BTreeMap<[u8; 32], Vec<u8>>,
+  cs_nodes: Vec<Node>,
+  mf_texts: Vec<Vec<u8>>,
+}
+
+/// Builds a resident repository with 4 KiB content windows, delta-stored manifests, a multi-window
+/// changeset (rev `commits - 2`), and a large multi-window manifest (rev `commits - 1`).
+fn resident_multi_window_repo(commits: usize) -> ResidentRepo {
+  let mut store = slates_vcs::ContentStore::new(32 * 1024 * 1024, 4_096).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let mut rows = BTreeMap::new();
+  let mut chunks = BTreeMap::new();
+  let mut texts = BTreeMap::new();
+  let mut cs_nodes = Vec::with_capacity(commits);
+  let mut mf_texts = Vec::with_capacity(commits);
+  let (mut p_cs, mut p_mf) = (NULL_NODE, NULL_NODE);
+  let f0 = b"x".to_vec();
+  let f0_n = node::compute(&NULL_NODE, &NULL_NODE, &f0).unwrap();
+  let f0_id = store.put_object(&f0).unwrap();
+  let f0_hex = String::from_utf8(hex(&f0_n)).unwrap();
+  for rev in 0..commits {
+    let mf_text = if rev + 1 == commits {
+      let mut buf = Vec::new();
+      for idx in 0..400_usize {
+        buf.extend_from_slice(format!("dir/file_{idx:04}.txt\0{f0_hex}\n").as_bytes());
+      }
+      buf
+    } else {
+      format!("f_{rev:04}.txt\0{f0_hex}\n").into_bytes()
+    };
+    let mf_n = node::compute(&p_mf, &NULL_NODE, &mf_text).unwrap();
+    let mf_id = store.put_object(&mf_text).unwrap();
+    let mf_hex = String::from_utf8(hex(&mf_n)).unwrap();
+    let cs_body = if rev + 2 == commits {
+      format!("c{rev}\n{}", "m".repeat(5_000))
+    } else {
+      format!("c{rev}\n")
+    };
+    let cs_text = format!("{mf_hex}\nrev\n{rev} 0\n\n{cs_body}").into_bytes();
+    let cs_n = node::compute(&p_cs, &NULL_NODE, &cs_text).unwrap();
+    let cs_id = store.put_object(&cs_text).unwrap();
+    index
+      .append_changesets(
+        &mut store,
+        &[crate::index::NewChangeset {
+          node: cs_n,
+          p1: p_cs,
+          p2: NULL_NODE,
+          flags: 0,
+          len: u64::try_from(cs_text.len()).unwrap(),
+          text: cs_id,
+          manifest: mf_n,
+          closed: false,
+          branch: b"default",
+        }],
+      )
+      .unwrap();
+    index
+      .append_revisions(
+        &mut store,
+        crate::index::Log::Manifest,
+        &[crate::index::NewRevision {
+          node: mf_n,
+          p1: p_mf,
+          p2: NULL_NODE,
+          link: cs_n,
+          flags: 0,
+          len: u64::try_from(mf_text.len()).unwrap(),
+          bytes: mf_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+    if rev == 0 {
+      index
+        .append_revisions(
+          &mut store,
+          crate::index::Log::File(b"f.txt"),
+          &[crate::index::NewRevision {
+            node: f0_n,
+            p1: NULL_NODE,
+            p2: NULL_NODE,
+            link: cs_n,
+            flags: 0,
+            len: u64::try_from(f0.len()).unwrap(),
+            bytes: f0_id,
+            block: None,
+          }],
+        )
+        .unwrap();
+      let tid = slates_vcs::ContentId::of(&f0).0;
+      texts.insert(tid, f0.clone());
+      chunks.insert(tid, f0.clone());
+      rows.insert(
+        (b"f.txt".to_vec(), f0_n),
+        crate::render::StoredRevision {
+          text: tid,
+          base: None,
+          place: crate::render::StoredPlace {
+            payload: tid,
+            offset: 0,
+            len: u64::try_from(f0.len()).unwrap(),
+            chunk: false,
+          },
+        },
+      );
+    }
+    cs_nodes.push(cs_n);
+    mf_texts.push(mf_text);
+    p_cs = cs_n;
+    p_mf = mf_n;
+  }
+  ResidentRepo {
+    store,
+    index,
+    rows,
+    chunks,
+    texts,
+    cs_nodes,
+    mf_texts,
+  }
+}
+
+/// Returns the peak retained table bytes observed across a shared-admission walk over `sync`.
+fn peak_shared_table_bytes(sync: &SyncIndexed<'_>, outgoing: &Outgoing) -> u64 {
+  let mut shared = Admission::new(16 * 1024 * 1024);
+  let mut walk = super::Walk::begin(sync, outgoing, Version::V03, &mut shared).unwrap();
+  walk.share_table_budget();
+  let mut out = Vec::new();
+  let mut peak = 0_u64;
+  while walk.step(sync, &mut shared, &mut out).unwrap() {
+    peak = peak.max(walk.table_bytes_held());
+  }
+  peak
+}
+
+/// Decodes a bundle2 stream into `(part_kind, concatenated_payload)` tuples so coalesced chunk
+/// boundaries (`StepCopy`) can vary while verifying byte-identical part payloads.
+fn bundle2_part_payloads(wire: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let stream = Bundle2::decode(wire, &mut room()).unwrap();
+  let mut parts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+  for event in &stream.events {
+    match event {
+      crate::bundle2::Event::Open(idx) => {
+        parts.push((stream.parts[*idx].kind.to_vec(), Vec::new()));
+      }
+      crate::bundle2::Event::Chunk(bytes) => {
+        parts.last_mut().unwrap().1.extend_from_slice(bytes);
+      }
+      crate::bundle2::Event::Close => {}
+      crate::bundle2::Event::Interrupt | crate::bundle2::Event::EmptyInterrupt => {
+        panic!("unexpected bundle2 interrupt event");
+      }
+    }
+  }
+  parts
+}
+
+/// Asserts strict monotonicity of `run` across `[exact_min, exact_min + span]`: `exact_min - 1`
+/// fails with `PastAdmission`, and every sampled budget in `[exact_min, exact_min + span]`
+/// succeeds with output semantically identical under `compare`.
+fn assert_monotone_admission<E: PartialEq + core::fmt::Debug>(
+  label: &str,
+  expected: &E,
+  exact_spent: u64,
+  span: u64,
+  run: impl Fn(u64) -> Result<Vec<u8>, Refusal>,
+  project: impl Fn(&[u8]) -> E,
+) {
+  let exact_min = least_room(exact_spent, |budget| run(budget).is_ok());
+  assert!(
+    matches!(
+      run(exact_min.saturating_sub(1)),
+      Err(Refusal::PastAdmission(_))
+    ),
+    "[{label}] expected PastAdmission at exact_min - 1 ({})",
+    exact_min.saturating_sub(1)
+  );
+  let stride = (span / 64).max(1);
+  let mut offset = 0_u64;
+  while offset <= span {
+    let budget = exact_min.saturating_add(offset);
+    let got = run(budget).unwrap_or_else(|err| {
+      panic!(
+        "[{label}] non-monotone Admission: succeeded at {exact_min} B, failed at {budget} B (+{offset} B) with {err:?}"
+      )
+    });
+    assert_eq!(
+      &project(&got),
+      expected,
+      "[{label}] output drift at budget={budget}"
+    );
+    offset = offset.saturating_add(stride);
+  }
+  let top = exact_min.saturating_add(span);
+  let got_top = run(top).unwrap_or_else(|err| {
+    panic!("[{label}] non-monotone Admission at top budget {top} B: {err:?}")
+  });
+  assert_eq!(
+    &project(&got_top),
+    expected,
+    "[{label}] output drift at top={top}"
+  );
+}
+
+/// W6-HG-CG R3 P2: do run whole `getbundle()` and `changegroup()` on both a clone (`Walk` link
+/// path) and a pull (`Named` path) over a real 4 KiB-window `ContentStore` with delta-stored
+/// manifests, a multi-window resident changeset, and a large multi-window resident manifest, for
+/// both unstepped (`StepCopy = u64::MAX`) and coalesced (`StepCopy = 94_797`). Expect: strict
+/// `Admission` monotonicity across `[exact_min, exact_min + table_bytes + manifest_len]` with zero
+/// leaked or double-charged resident-lending bytes on `PastAdmission` retry.
+#[test]
+fn resident_lending_admission_is_monotone_across_reclaim_and_coalescing() {
+  let repo = resident_multi_window_repo(300);
+  let mf_len = u64::try_from(repo.mf_texts.last().unwrap().len()).unwrap();
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let blob = caps(CLIENT_BLOB);
+  let common_hex = hex(&repo.cs_nodes[0]);
+  let clone_asked = Asked {
+    bundlecaps: &blob,
+    ..Asked::default()
+  };
+  let pull_asked = Asked {
+    bundlecaps: &blob,
+    common: &common_hex,
+    ..Asked::default()
+  };
+
+  for (step_label, step_bytes) in [("unstepped", u64::MAX), ("coalesced_94797", 94_797_u64)] {
+    let view = crate::serve::indexed::Indexed::new(
+      &repo.index,
+      &repo.store,
+      state,
+      (
+        crate::render::StepCopy::unlearned(step_bytes, 128),
+        &mut room(),
+      ),
+    )
+    .unwrap();
+    let sync = SyncIndexed {
+      inner: &view,
+      rows: &repo.rows,
+      chunks: &repo.chunks,
+      texts: &repo.texts,
+      hide_manifest: None,
+    };
+
+    for (mode_label, asked, common) in [
+      ("clone", clone_asked, &[][..]),
+      ("pull", pull_asked, common_hex.as_slice()),
+    ] {
+      let outgoing = pull::outgoing(&sync, &[], common, &mut room()).unwrap();
+      let table_bytes = peak_shared_table_bytes(&sync, &outgoing);
+      assert!(
+        table_bytes > mf_len,
+        "[{mode_label}] table_bytes ({table_bytes}) must exceed mf_len ({mf_len}) to cover reclaim hole"
+      );
+      let span = table_bytes.saturating_add(mf_len);
+
+      let mut expected_gb = Vec::new();
+      let mut big_gb = Admission::new(16 * 1024 * 1024);
+      getbundle(&sync, &asked, &mut big_gb, &mut expected_gb).unwrap();
+      let exact_gb = (16 * 1024 * 1024) - big_gb.left();
+      let expected_parts = bundle2_part_payloads(&expected_gb);
+      assert_monotone_admission(
+        &format!("getbundle:{mode_label}:{step_label}"),
+        &expected_parts,
+        exact_gb,
+        span,
+        |budget| {
+          let mut out = Vec::new();
+          getbundle(&sync, &asked, &mut Admission::new(budget), &mut out)?;
+          Ok(out)
+        },
+        bundle2_part_payloads,
+      );
+
+      if step_bytes == u64::MAX {
+        let mut big_cg = Admission::new(16 * 1024 * 1024);
+        let expected_cg = changegroup(&sync, &outgoing, Version::V03, &mut big_cg).unwrap();
+        let exact_cg = (16 * 1024 * 1024) - big_cg.left();
+        assert_monotone_admission(
+          &format!("changegroup:{mode_label}"),
+          &expected_cg,
+          exact_cg,
+          span,
+          |budget| changegroup(&sync, &outgoing, Version::V03, &mut Admission::new(budget)),
+          <[u8]>::to_vec,
+        );
+      }
+    }
+  }
+}
+
+/// Appends a single changeset + manifest revision pair to `(store, index)` using `stored` delta
+/// fields so tests can place an explicit non-consecutive resident manifest delta on `base`.
+fn append_resident_commit(
+  store: &mut slates_vcs::ContentStore,
+  index: &mut crate::index::HgIndex,
+  rev: usize,
+  (p_cs, p_mf): (Node, Node),
+  (mf_text, mf_bytes, stored): (&[u8], &[u8], crate::index::Stored),
+) -> (Node, Node) {
+  let mf_n = node::compute(&p_mf, &NULL_NODE, mf_text).unwrap();
+  let mf_id = store.put_object(mf_bytes).unwrap();
+  let cs_text = format!(
+    "{}\nrev\n{rev} 0\n\nc{rev}\n",
+    String::from_utf8(hex(&mf_n)).unwrap()
+  )
+  .into_bytes();
+  let cs_n = node::compute(&p_cs, &NULL_NODE, &cs_text).unwrap();
+  let cs_id = store.put_object(&cs_text).unwrap();
+  index
+    .append_changesets(
+      store,
+      &[crate::index::NewChangeset {
+        node: cs_n,
+        p1: p_cs,
+        p2: NULL_NODE,
+        flags: 0,
+        len: u64::try_from(cs_text.len()).unwrap(),
+        text: cs_id,
+        manifest: mf_n,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+  index
+    .append_stored(
+      store,
+      crate::index::Log::Manifest,
+      &[(
+        crate::index::NewRevision {
+          node: mf_n,
+          p1: p_mf,
+          p2: NULL_NODE,
+          link: cs_n,
+          flags: 0,
+          len: u64::try_from(mf_text.len()).unwrap(),
+          bytes: mf_id,
+          block: None,
+        },
+        stored,
+      )],
+    )
+    .unwrap();
+  (cs_n, mf_n)
+}
+
+/// W6-HG-CG R3 P4: do emit a resident manifest whose stored delta spans multiple 4 KiB windows and
+/// rests on a non-consecutive base (`base = 0 != sent_position = 1`), giving the manifest step the
+/// exact fulltext rebuild + emit budget (`mf2.len() * 2 + HUNK_HEADER_LEN`) with zero headroom for
+/// the discarded delta copy. Expect: the discarded temporary delta copy charge is refunded before
+/// Builds the 3-commit 4 KiB-window store whose manifest 2 rests on non-consecutive base 0 with a
+/// multi-window stored delta (`> 4096 B`).
+fn non_consecutive_delta_fixture() -> (
+  slates_vcs::ContentStore,
+  crate::index::HgIndex,
+  Node,
+  Vec<u8>,
+  u64,
+) {
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 4_096).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let f0_hex = String::from_utf8(hex(&[0x11; 20])).unwrap();
+  let mf0 = format!("a.txt\0{f0_hex}\n").into_bytes();
+  let mf1 = format!("b.txt\0{f0_hex}\n").into_bytes();
+  let mut mf2 = Vec::new();
+  for idx in 0..120_usize {
+    mf2.extend_from_slice(format!("c/file_{idx:04}.txt\0{f0_hex}\n").as_bytes());
+  }
+  let mut delta_0_to_2 = Vec::new();
+  delta::encode_lines(&mf0, &mf2, &mut delta_0_to_2).unwrap();
+  let delta_len = u64::try_from(delta_0_to_2.len()).unwrap();
+  assert!(
+    delta_len > 4_096,
+    "non-consecutive delta ({delta_len} B) must span >1 4 KiB window"
+  );
+  let (cs0, n_mf0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let (cs1, n_mf1) = append_resident_commit(
+    &mut store,
+    &mut index,
+    1,
+    (cs0, n_mf0),
+    (&mf1, &mf1, (u32::MAX, 0, 0)),
+  );
+  let (_cs2, n_mf2) = append_resident_commit(
+    &mut store,
+    &mut index,
+    2,
+    (cs1, n_mf1),
+    (&mf2, &delta_0_to_2, (0, delta_len, delta_len)),
+  );
+  (store, index, n_mf2, mf2, delta_len)
+}
+
+/// W6-HG-CG R3 P4: do emit a resident manifest whose stored delta spans multiple 4 KiB windows and
+/// rests on a non-consecutive base (`base = 0 != sent_position = 1`), giving the manifest step the
+/// exact fulltext rebuild + emit budget (`mf2.len() * 2 + HUNK_HEADER_LEN`) with zero headroom for
+/// the discarded delta copy. Expect: the discarded temporary delta copy charge is refunded before
+/// `store.manifest`, the step succeeds with `room.left() == 0`, and `manifest_delta` non-vacuously
+/// charged `delta_len > 4096` bytes when probed directly.
+#[test]
+fn discarded_non_consecutive_manifest_delta_refunds_copy_charge() {
+  let (store, index, n_mf2, mf2, delta_len) = non_consecutive_delta_fixture();
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &index,
+    &store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  let (rows, chunks, texts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+  let sync = SyncIndexed {
+    inner: &view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: None,
+  };
+
+  let mut probe = Admission::new(delta_len.saturating_add(128));
+  let lent = sync.manifest_delta(2, &mut probe).unwrap().unwrap();
+  assert_eq!(lent.0, 0, "manifest 2 delta must rest on base 0");
+  assert_eq!(delta_len.saturating_add(128) - probe.left(), delta_len);
+
+  let outgoing = pull::outgoing(&sync, &[], &[], &mut room()).unwrap();
+  let mut walk = super::Walk::begin(&sync, &outgoing, Version::V03, &mut room()).unwrap();
+  let mut out = Vec::new();
+  for _ in 0..6 {
+    let _ = walk.step(&sync, &mut room(), &mut out).unwrap();
+  }
+  let mf2_len = u64::try_from(mf2.len()).unwrap();
+  let exact_mf2_step = mf2_len
+    .saturating_mul(2)
+    .saturating_add(u64::try_from(delta::HUNK_HEADER_LEN).unwrap());
+  let mut tight = Admission::new(exact_mf2_step);
+  assert!(walk.step(&sync, &mut tight, &mut out).unwrap());
+  assert_eq!(tight.left(), 0);
+  while walk.step(&sync, &mut room(), &mut out).unwrap() {}
+  let decoded = Changegroup::decode(&out, Version::V03, &mut room()).unwrap();
+  let manifests = &decoded.revisions[decoded.manifests];
+  assert_eq!((manifests.len(), manifests[2].node), (3, n_mf2));
+  let rebuilt = delta::apply(&[], manifests[2].data, &mut room()).unwrap();
+  assert_eq!(rebuilt, mf2);
+}
+
+/// Fixture holding a 2-commit 4 KiB-window store whose rev 1 has both a multi-window resident
+/// changeset (`> 4 KiB`) and a multi-window consecutive resident manifest delta (`> 4 KiB`).
+struct MultiWindowPair {
+  store: slates_vcs::ContentStore,
+  index: crate::index::HgIndex,
+  cs0: Node,
+  n_mf1: Node,
+  mf1: Vec<u8>,
+  cs1_len: u64,
+  delta_len: u64,
+}
+
+/// Builds [`MultiWindowPair`] for testing transactional `PastAdmission` rollback across all four
+/// resident-lending paths.
+fn multi_window_pair_fixture() -> MultiWindowPair {
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 4_096).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let f0_hex = String::from_utf8(hex(&[0x22; 20])).unwrap();
+  let mf0 = format!("a.txt\0{f0_hex}\n").into_bytes();
+  let mut mf1 = Vec::new();
+  for idx in 0..120_usize {
+    mf1.extend_from_slice(format!("d/file_{idx:04}.txt\0{f0_hex}\n").as_bytes());
+  }
+  let mut delta_0_to_1 = Vec::new();
+  delta::encode_lines(&mf0, &mf1, &mut delta_0_to_1).unwrap();
+  let delta_len = u64::try_from(delta_0_to_1.len()).unwrap();
+  assert!(delta_len > 4_096);
+
+  let (cs0, n_mf0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let n_mf1 = node::compute(&n_mf0, &NULL_NODE, &mf1).unwrap();
+  let mf1_id = store.put_object(&delta_0_to_1).unwrap();
+  let cs1_text = format!(
+    "{}\nrev\n1 0\n\n{}\n",
+    String::from_utf8(hex(&n_mf1)).unwrap(),
+    "z".repeat(5_000)
+  )
+  .into_bytes();
+  let cs1_len = u64::try_from(cs1_text.len()).unwrap();
+  assert!(cs1_len > 4_096);
+  let cs1 = node::compute(&cs0, &NULL_NODE, &cs1_text).unwrap();
+  let cs1_id = store.put_object(&cs1_text).unwrap();
+  index
+    .append_changesets(
+      &mut store,
+      &[crate::index::NewChangeset {
+        node: cs1,
+        p1: cs0,
+        p2: NULL_NODE,
+        flags: 0,
+        len: cs1_len,
+        text: cs1_id,
+        manifest: n_mf1,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+  index
+    .append_stored(
+      &mut store,
+      crate::index::Log::Manifest,
+      &[(
+        crate::index::NewRevision {
+          node: n_mf1,
+          p1: n_mf0,
+          p2: NULL_NODE,
+          link: cs1,
+          flags: 0,
+          len: u64::try_from(mf1.len()).unwrap(),
+          bytes: mf1_id,
+          block: None,
+        },
+        (0, delta_len, delta_len),
+      )],
+    )
+    .unwrap();
+  MultiWindowPair {
+    store,
+    index,
+    cs0,
+    n_mf1,
+    mf1,
+    cs1_len,
+    delta_len,
+  }
+}
+
+/// Steps `walk` with `budget` and asserts it returns `Err(Refusal::PastAdmission(_))` with zero
+/// bytes deducted from `room`.
+fn assert_past_admission_preserves_room(
+  walk: &mut super::Walk,
+  store: &impl Store,
+  budget: u64,
+  out: &mut Vec<u8>,
+  label: &str,
+) {
+  let mut tight = Admission::new(budget);
+  let res = walk.step(store, &mut tight, out);
+  assert!(
+    matches!(res, Err(Refusal::PastAdmission(_))),
+    "[{label}] expected PastAdmission, got {res:?}"
+  );
+  assert_eq!(
+    tight.left(),
+    budget,
+    "[{label}] leaked resident-lending copy charge on PastAdmission"
+  );
+}
+
+/// W6-HG-CG R3 P2 (all 4 resident-lending paths): do force `PastAdmission` after a multi-window
+/// resident copy in `Walk::emit_resident_changeset`, `Walk::emit_resident_manifest` (consecutive
+/// `manifest_delta`), `Named::changeset`, and `Named::manifest_resident`, plus a `Named::changeset`
+/// `logs.ask(Manifest)` pause when the changeset is multi-window resident and its manifest is let
+/// go. Expect: every aborted attempt returns `room.left()` unchanged (zero bytes leaked) and the
+/// `logs.ask` pause charges the multi-window changeset copy once, not twice.
+#[test]
+fn resident_lending_past_admission_and_pause_are_transactional() {
+  let pair = multi_window_pair_fixture();
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &pair.index,
+    &pair.store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  let (rows, chunks, texts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+  let sync = SyncIndexed {
+    inner: &view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: None,
+  };
+
+  let clone_out = pull::outgoing(&sync, &[], &[], &mut room()).unwrap();
+  let mut walk = super::Walk::begin(&sync, &clone_out, Version::V03, &mut room()).unwrap();
+  let mut out = Vec::new();
+  assert!(walk.step(&sync, &mut room(), &mut out).unwrap());
+  assert_past_admission_preserves_room(
+    &mut walk,
+    &sync,
+    pair.cs1_len.saturating_add(100),
+    &mut out,
+    "Walk::emit_resident_changeset",
+  );
+  for _ in 0..3 {
+    let _ = walk.step(&sync, &mut room(), &mut out).unwrap();
+  }
+  assert_past_admission_preserves_room(
+    &mut walk,
+    &sync,
+    pair.delta_len.saturating_add(10),
+    &mut out,
+    "Walk::emit_resident_manifest(manifest_delta)",
+  );
+
+  let common_hex = hex(&pair.cs0);
+  let pull_out = pull::outgoing(&sync, &[], &common_hex, &mut room()).unwrap();
+  let mut pull_walk = super::Walk::begin(&sync, &pull_out, Version::V03, &mut room()).unwrap();
+  let mut pull_wire = Vec::new();
+  let mf1_len = u64::try_from(pair.mf1.len()).unwrap();
+  assert_past_admission_preserves_room(
+    &mut pull_walk,
+    &sync,
+    pair.cs1_len.saturating_add(mf1_len).saturating_add(10),
+    &mut pull_wire,
+    "Named::changeset",
+  );
+  for _ in 0..2 {
+    let _ = pull_walk.step(&sync, &mut room(), &mut pull_wire).unwrap();
+  }
+  assert_past_admission_preserves_room(
+    &mut pull_walk,
+    &sync,
+    mf1_len.saturating_add(10),
+    &mut pull_wire,
+    "Named::manifest_resident",
+  );
+
+  assert_named_changeset_pause_charges_once(
+    &view,
+    &pull_out,
+    (pair.n_mf1, &pair.mf1),
+    pair.cs1_len,
+  );
+}
+
+/// Verifies `Named::changeset` refunds a multi-window resident changeset copy when pausing for a
+/// let-go manifest (`logs.ask(Manifest)`) so the retry charges the copy once, not twice.
+fn assert_named_changeset_pause_charges_once(
+  view: &crate::serve::indexed::Indexed<'_>,
+  pull_out: &Outgoing,
+  (n_mf1, mf1): (Node, &[u8]),
+  cs1_len: u64,
+) {
+  let mf1_id = slates_vcs::ContentId::of(mf1).0;
+  let mf1_len = u64::try_from(mf1.len()).unwrap();
+  let mut rows = BTreeMap::new();
+  rows.insert(
+    (crate::push::intake::MANIFEST_PATH.to_vec(), n_mf1),
+    crate::render::StoredRevision {
+      text: mf1_id,
+      base: None,
+      place: crate::render::StoredPlace {
+        payload: mf1_id,
+        offset: 0,
+        len: mf1_len,
+        chunk: false,
+      },
+    },
+  );
+  let chunks = BTreeMap::new();
+  let mut texts = BTreeMap::new();
+  texts.insert(mf1_id, mf1.to_vec());
+  let sync = SyncIndexed {
+    inner: view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: Some(n_mf1),
+  };
+  let mut walk = super::Walk::begin(&sync, pull_out, Version::V03, &mut room()).unwrap();
+  let manifest_charge = u64::try_from(core::mem::size_of::<(u64, Node, Node)>()).unwrap();
+  let put_charge = cs1_len.saturating_add(u64::try_from(delta::HUNK_HEADER_LEN).unwrap());
+  let exact_single_copy = cs1_len
+    .saturating_add(mf1_len)
+    .saturating_add(manifest_charge)
+    .saturating_add(put_charge);
+  let mut exact = Admission::new(exact_single_copy);
+  assert!(walk.step(&sync, &mut exact, &mut Vec::new()).unwrap());
+  assert_eq!(
+    exact.left(),
+    0,
+    "Named::changeset must charge multi-window changeset copy once across logs.ask pause"
+  );
+}
