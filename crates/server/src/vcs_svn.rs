@@ -780,13 +780,6 @@ impl Drop for Conversation {
   }
 }
 
-/// Whether `ip` is a loopback address, canonicalizing IPv4-mapped IPv6 addresses
-/// (`::ffff:127.0.0.0/104`) so dual-stack listeners never misclassify IPv4-mapped loopback as
-/// remote (RFC 1122 §3.2.1.3, RFC 4291 §2.5.5.2).
-fn is_loopback_ip(ip: core::net::IpAddr) -> bool {
-  ip.to_canonical().is_loopback()
-}
-
 /// The repository a conversation opened: its id and name on the owner shard.
 struct Opened {
   /// Its id.
@@ -818,7 +811,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
   };
   let is_loopback = stream
     .local_addr()
-    .is_ok_and(|addr| is_loopback_ip(core::net::IpAddr::from(*addr.ip())));
+    .is_ok_and(|addr| addr.ip().is_loopback());
   connection.set_loopback(is_loopback);
   if let Some(copy_step) = crate::state::with_state(|state| {
     usize::try_from(state.config.copy_slice_bytes())
@@ -6052,37 +6045,5 @@ mod redteam_tests {
       compiled_after > compiled_before,
       "policy version bump must trigger immediate recompilation ({compiled_before} -> {compiled_after})"
     );
-  }
-
-  /// A-955 (`is_loopback_ip` canonicalization): Do evaluate IPv4 loopback, IPv6 loopback,
-  /// IPv4-mapped IPv6 loopback (`::ffff:127.0.0.1`), and remote IPv4/IPv6/IPv4-mapped addresses.
-  /// Expect: every loopback form including IPv4-mapped loopback returns `true`, and every remote
-  /// address returns `false`.
-  #[test]
-  fn loopback_ip_canonicalizes_ipv4_mapped_loopback_addresses() {
-    use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    for loopback in [
-      IpAddr::V4(Ipv4Addr::LOCALHOST),
-      IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-      IpAddr::V6(Ipv6Addr::LOCALHOST),
-      IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
-      IpAddr::V6(Ipv4Addr::new(127, 1, 2, 3).to_ipv6_mapped()),
-    ] {
-      assert!(
-        super::is_loopback_ip(loopback),
-        "{loopback} must be recognized as loopback"
-      );
-    }
-    for remote in [
-      IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-      IpAddr::V6("2001:db8::1".parse().unwrap()),
-      IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
-    ] {
-      assert!(
-        !super::is_loopback_ip(remote),
-        "{remote} must not be classified as loopback"
-      );
-    }
   }
 }

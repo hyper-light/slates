@@ -20652,14 +20652,14 @@ enabled on a scratch hardlinked copy vs `slates` loopback HTTP edge). Dataset: `
   uncompressed loopback transport).
 - **Dataset:** `git-2000.dump` (`458,114,318` bytes, `2,000` revisions, `4,872` regular files, `5,099` total checkout
   entries).
-- **Command & load discipline:** `clamber_bench.py --suite svn-ops --rounds 3` (counterbalanced arms: `base_first = 2`,
-  `cand_first = 1`; **`overloaded_rounds = 0`**, `invalid_load_probes = 0`, `load_start = { 13.84 18.55 20.29 }`,
-  `load_end = { 15.55 14.51 16.69 }`, UTC `2026-12-06T22:07:53Z..22:20:56Z`; artifact
-  `w4_fest6_svn_w5c_2026_12_06_21_20_37.json`).
+- **Command & load discipline:** `<program>/bench/clamber_bench.py --suite svn-ops --rounds 3` (counterbalanced arms:
+  `base_first = 2`, `cand_first = 1`; **`overloaded_rounds = 0`**, `invalid_load_probes = 0`,
+  `load_start = { 13.84 18.55 20.29 }`, `load_end = { 15.55 14.51 16.69 }`, UTC `2026-12-06T22:07:53Z..22:20:56Z`;
+  artifact `<program>/bench/results/w4_fest6_svn_w5c_2026_12_06_21_20_37.json`).
 - **Arms:** `stock_svn` (`svnserve -c 0 -T`) vs `main_1a8f` (`main @ 1a8fc75eacb1`) vs `w5c_svn` (Stage 6 binary built
   at `6d1c94ebc5` = Commits 1+2 `76379479e0`+`d0e1a6e5e9` + Commit 3 `6d1c94ebc5`). **Commit 3 (`6d1c94ebc5`, 1-shot
-  `svn commit` + `StagePace`) was measured-and-dropped** below; `clamber/w5c-svn-fast` retains Commits 1+2 plus the R1
-  blind-review polish (`A-955`).
+  `svn commit` + `StagePace`) was measured-and-dropped** below; `clamber/w5c-svn-fast` retains Commits 1+2 plus the
+  R1+R2 blind-review polish (`A-955`). **The post-polish binary has not yet been benchmarked.**
 
 ### 1. Stage 6 Quiesced `svn-ops` Results (`n = 3`, `overloaded_rounds = 0`, 2026-12-06)
 
@@ -20676,26 +20676,42 @@ enabled on a scratch hardlinked copy vs `slates` loopback HTTP edge). Dataset: `
 | `svn_commit_server_s` (s)* | `0.0649`, `0.0559`, `0.0649` (`0.0649 ± 0.0052`) | `0.0070`, `0.0071`, `0.0099` (`0.0071 ± 0.0016`) | `0.0125`, `0.0066`, `0.0144` (`0.0125 ± 0.0041`)* | `0.57×`* (**Commit 3 dropped**) | `5.19×`* |
 | `svn_load` (s)* | `129.461`, `132.228`, `128.848` (`129.461 ± 1.801`) | `5.442`, `4.827`, `4.954` (`4.954 ± 0.324`) | `5.524`, `4.846`, `5.514` (`5.514 ± 0.388`)* | `0.90×`* (**Commit 3 dropped**) | **`23.48×`** (`[23.3, 27.3]`, `p = 0.1`) |
 
-- **Daemon telemetry (Stage 6 binary `6d1c94ebc5` before R1 polish):** `vcs_svn.answers` dropped from `78,204` (`main`)
+- **Daemon telemetry (Stage 6 binary `6d1c94ebc5` before R1+R2 polish):** `vcs_svn.answers` dropped from `78,204` (`main`)
   to **`4,169`** (`18.8×` fewer shard answer turns), `vcs_svn.yield_wait_ns` dropped from `413.8 ms` to **`2.6 ms`**
   (`157×` reduction), `vcs_svn.policy_rules_cached = 4,136` vs `policy_rules_compiled = 9` (`99.8%` cache hit rate), and
   `vcs_store.svn_texts.piece_cache_hits = 3,181` with `piece_fetched` dropping from `11,498` to `3,924` (`2.93×` fewer
   store round-trips). Peak daemon RSS in the pre-polish binary was `562.34 MiB` (`560.44`, `562.34`, `588.58 MiB`) vs
-  `main_1a8f` `472.05 MiB` (`437.41`, `472.05`, `570.17 MiB`), FD delta `+10/+29/+23` vs `+19/+21/+31`; the R1 polish
-  wires `Pieces::cached` to `ShardBudget` (`charge_retention`/`credit_retention`) and drains it on idle
-  (`reclaim_if_idle`), removing the uncharged idle cache residency.
+  `main_1a8f` `472.05 MiB` (`437.41`, `472.05`, `570.17 MiB`), and daemon FD deltas were `+10/+29/+23` vs
+  `+19/+21/+31`.
+- **Recorded `gate_failures` (verbatim from `<program>/bench/results/w4_fest6_svn_w5c_2026_12_06_21_20_37.json` — all 7
+  failures disclosed):**
+  1. `UNDERPOWERED GATE: rounds=3 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  2. `RSS REGRESSION: w5c_svn peak RSS 562.34 MiB > 1.15x base 472.05 MiB`
+  3. `FD LEAK: w5c_svn excess daemon FD delta max=8 > 0 (cand=[10, 29, 23], base=[19, 21, 31])`
+  4. `COMPETITOR SHORTFALL svn_checkout_server_s: w5c_svn vs stock_svn speedup_ci95_lo=3.094x (median=6.047x) < 10.00x`
+  5. `COMPETITOR SHORTFALL svn_commit_server_s: w5c_svn vs stock_svn speedup_ci95_lo=3.887x (median=5.194x) < 10.00x`
+  6. `COMPETITOR SHORTFALL svn_update_1000_server_s: w5c_svn vs stock_svn speedup_ci95_lo=1.578x (median=2.018x) < 10.00x`
+  7. `COMPETITOR SHORTFALL svn_update_1_server_s: w5c_svn vs stock_svn speedup_ci95_lo=0.730x (median=0.795x) < 10.00x`
+- **Post-polish status (unmeasured):** R1+R2 polish wires `Pieces::cached` to `ShardBudget`
+  (`charge_retention`/`credit_retention` capped by live `budget.admittable().min(region.total_bytes())`) and reclaims
+  idle cache back to `0` retention on both `svn://` (`vcs_svn.rs`) and `svn_export` (`svn_export.rs`). Because
+  `peak_rss_mib` (`562.34 MiB`) is an active-read peak (which idle-time reclamation alone does not reduce) and the
+  post-polish binary has not yet been benchmarked, post-polish quiesced re-measurement of peak RSS, daemon FD deltas,
+  and statistical power remains **OPEN** in `docs/wip/GAPS.md`.
 
 ### 2. Measured-and-Rejected Record & Verification (`A-955`, 2026-12-06)
 
 - **Measured-and-dropped — Commit 3 (`6d1c94ebc5`, 1-shot `svn commit` + `StagePace`):** measured in Stage 6
-  (`w4_fest6_svn_w5c_2026_12_06_21_20_37.json`) with `svn_commit_server_s` regressing from `0.0071 s` (`main`) to
-  `0.0125 s` and `svn_load` from `4.954 s` to `5.514 s` (while `svn_checkout_server_s`, `svn_log_q_server_s`,
-  `svn_update_1000_server_s`, and `svn_update_1_server_s` came purely from Commits 1+2). Dropped from `clamber/w5c-svn-fast`;
-  Commits 1+2 (`76379479e0` + `d0e1a6e5e9`) + R1 polish retained.
+  (`<program>/bench/results/w4_fest6_svn_w5c_2026_12_06_21_20_37.json`) with `svn_commit_server_s` regressing from
+  `0.0071 s` (`main`) to `0.0125 s` and `svn_load` from `4.954 s` to `5.514 s` (while `svn_checkout_server_s`,
+  `svn_log_q_server_s`, `svn_update_1000_server_s`, and `svn_update_1_server_s` came purely from Commits 1+2). Dropped
+  from `clamber/w5c-svn-fast`; Commits 1+2 (`76379479e0` + `d0e1a6e5e9`) + R1+R2 polish retained.
 - **Compliance & probes:** **`66/66` `ci/interop/svn-matrix.sh`** (`33/33 ROUTE=svn` + `33/33 ROUTE=http`) PASS; blind
   R1 review (`w5c-svn-r1-claude`) **`VERDICT: CLEAR`** (`0` blockers, `run-probes.sh` 200,000-seed `grants_all()`
   soundness probe `0` errors, `simple_insertion_prefix` exact 17-byte ceiling and round-trip parity at every boundary
-  length, `format_decimal` exact).
+  length, `format_decimal` exact); blind R2 review (`w5c-svn-r2`) **`VERDICT: CLEAR`** (`0` blockers; `[P3]`/`[P4]`/`[P5]`
+  closed via `svn_export` idle reclaim + observable unit tests + `svn-export-retained-cache` repro passing, dead IPv6
+  helper removed, and verbatim gate-failure disclosure above).
 
 ---
 

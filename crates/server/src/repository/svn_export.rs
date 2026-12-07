@@ -188,18 +188,31 @@ pub(crate) struct ExportJob {
   waiting: Option<Wanted>,
   /// The piece fetched for the walk, held until the slice after the fetch has read it, then let go.
   fetched: Option<Wanted>,
+  /// Whether this export fetched any stored text piece through `svn_texts::fetch_piece` (so a drop
+  /// after `let_go_fetched` still reclaims any idle cached bytes charged to `ShardBudget`).
+  fetched_any: bool,
 }
 
 impl Drop for ExportJob {
   fn drop(&mut self) {
-    let holds = self.admitted.is_some() || self.fetched.is_some();
+    let holds = self.admitted.is_some() || self.fetched.is_some() || self.fetched_any;
     if holds && crate::state::with_state(|s| self.release(s)).is_none() {
       // A task that ended early with the state unreachable (a shutdown): nothing can be given back, and the process's
       // end returns it.
       self.admitted = None;
       self.fetched = None;
+      self.fetched_any = false;
     }
   }
+}
+
+/// Reclaims idle base-text cache entries when a walk step finishes or refuses so `svn_export` leaves
+/// zero cached bytes charged to `ShardBudget` when idle.
+fn finish_step(state: &mut ShardState, result: Result<bool, Refusal>) -> Result<bool, Refusal> {
+  if !matches!(result, Ok(false)) {
+    crate::vcs_store::svn_texts::reclaim_if_idle(state);
+  }
+  result
 }
 
 impl ExportJob {
@@ -231,12 +244,19 @@ impl ExportJob {
       volume,
       waiting: None,
       fetched: None,
+      fetched_any: false,
     }
   }
 
   /// One slice of the first walk, each revision's records measured, hashed and dropped; `true` once the range is
-  /// measured.
+  /// measured. Reclaims idle base-text cache on walk end or refusal.
   pub(crate) fn measure_step(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
+    let result = self.measure_slice(state);
+    finish_step(state, result)
+  }
+
+  /// Inner slice implementation for [`Self::measure_step`].
+  fn measure_slice(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
     if self.exporter.is_none() && self.measured.is_none() {
       self.exporter = Some(exporter(state, self.repository, self.range, self.format)?);
     }
@@ -318,8 +338,15 @@ impl ExportJob {
   }
 
   /// One slice of the second walk, a unit at a time: the stage written into the file a piece at a time, else the next
-  /// revision's records staged; `true` once the range is written and its bytes are the first walk's.
+  /// revision's records staged; `true` once the range is written and its bytes are the first walk's. Reclaims idle
+  /// base-text cache on walk end or refusal.
   pub(crate) fn write_step(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
+    let result = self.write_slice(state);
+    finish_step(state, result)
+  }
+
+  /// Inner slice implementation for [`Self::write_step`].
+  fn write_slice(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
     let (repository, file, piece) = (self.repository, self.file, self.piece);
     let ExportJob {
       exporter: walk,
@@ -406,6 +433,7 @@ impl ExportJob {
       return Err(Refusal::ContentUnavailable);
     }
     self.fetched = Some(wanted);
+    self.fetched_any = true;
     Ok(())
   }
 
@@ -422,7 +450,16 @@ impl ExportJob {
   }
 
   /// Records the volume, a plain volume of its own, moves it into the registry and publishes it; the reply.
+  /// Reclaims idle base-text cache before returning on either publication or refusal.
   pub(crate) fn publish(&mut self, state: &mut ShardState) -> Result<ReplyBody, Refusal> {
+    let result = self.publish_volume(state);
+    crate::vcs_store::svn_texts::reclaim_if_idle(state);
+    self.fetched_any = false;
+    result
+  }
+
+  /// Inner volume publication for [`Self::publish`].
+  fn publish_volume(&mut self, state: &mut ShardState) -> Result<ReplyBody, Refusal> {
     // Minted here, in the atom that records it, unless its name's alias named it: an id minted at `prepare` was the
     // next unrecorded one for every export prepared before the first published, so a second export side by side took
     // the first's id and was refused `AlreadyExists` at its record (measured: the whole history's export of the test
@@ -489,12 +526,15 @@ impl ExportJob {
     })
   }
 
-  /// Gives back what the export holds: the piece fetched for its walk, and the volume, discarded with its credits.
+  /// Gives back what the export holds: the piece fetched for its walk, the volume discarded with its credits, and any
+  /// idle base-text cache entries charged to the shard budget.
   pub(crate) fn release(&mut self, state: &mut ShardState) {
     let _ = self.let_go_fetched(state);
     if let Some(admitted) = self.admitted.take() {
       crate::verbs::discard_admitted(state, admitted);
     }
+    crate::vcs_store::svn_texts::reclaim_if_idle(state);
+    self.fetched_any = false;
   }
 }
 

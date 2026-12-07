@@ -227,6 +227,177 @@ fn an_export_reads_a_text_ram_does_not_hold_through_the_store() {
   assert_eq!(left, 0, "a fetched piece was kept");
 }
 
+/// Steps `job`'s first walk until it waits on a stored text piece, returning whether it paused.
+fn step_until_waiting(job: &mut ExportJob) -> bool {
+  for _ in 0..SLICE_LIMIT {
+    match on(|state| job.measure_step(state)) {
+      Ok(false) if job.waiting.is_some() => return true,
+      Ok(false) => {}
+      Ok(true) | Err(_) => return false,
+    }
+  }
+  false
+}
+
+/// A-955 (`svn_export` completion idle-cache reclaim): Do run two exports (`Format::Two` and
+/// `Format::Three`) over a 200 KiB stored text held only on disk to completion. Expect: both dumps
+/// publish, at least one piece is fetched through the store, zero pieces stay pinned, and the
+/// shard budget's observable `retained()` returns to its pre-export baseline (`0` cached base-text
+/// bytes left charged).
+#[test]
+fn t_a955_completed_export_reclaims_cached_base_text_retention() {
+  let bytes = crate::test_store::noise(200 << 10);
+  let (_store, daemon, _) =
+    crate::test_store::a_text_only_the_store_holds(&owner(), "stored", &bytes);
+  let before_retained =
+    crate::daemon::observe_first(&daemon, |state| state.store.budget.retained());
+  let asked = crate::daemon::observe_first(&daemon, |state| {
+    routed(state, 1);
+    let two = ask(state, (&owner(), "stored"), ((0, 1), false), "two");
+    routed(state, 2);
+    let three = ask(state, (&owner(), "stored"), ((0, 1), true), "three");
+    [two, three]
+  });
+  let held = (ReplyBody::Acknowledged, true);
+  assert_eq!(asked, [held.clone(), held]);
+  let began = Instant::now();
+  let made = loop {
+    let made = crate::daemon::observe_first(&daemon, |state| {
+      [dump_of(state, "two"), dump_of(state, "three")]
+    });
+    if made.iter().all(Option::is_some) || began.elapsed() > TASK_WAIT {
+      break made;
+    }
+  };
+  let (fetched, pinned, after_retained) = crate::daemon::observe_first(&daemon, |state| {
+    (
+      state
+        .refusals
+        .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+        .copied()
+        .unwrap_or(0),
+      state.vcs_stores.svn_pieces_held(),
+      state.store.budget.retained(),
+    )
+  });
+  daemon.stop();
+  assert!(made.iter().all(Option::is_some), "exports did not finish");
+  assert!(fetched >= 1, "expected at least one stored piece fetch");
+  assert_eq!(pinned, 0, "a fetched piece stayed pinned after export");
+  assert_eq!(
+    after_retained,
+    before_retained,
+    "completed export left {} cached base-text bytes charged in shard retention",
+    after_retained.saturating_sub(before_retained)
+  );
+}
+
+/// Runs an `ExportJob` mid-walk until `let_go_fetched` demotes piece 1 into `Pieces::cached`
+/// (`admitted == None`, `fetched == None`), then drops it; returns `(mid_walk_retained, after_drop)`.
+async fn run_drop_after_let_go(id: RepositoryId) -> (u64, (usize, u64)) {
+  let mut job = job_of(id, ((0, 1), Format::Two), "drop-cached");
+  assert!(step_until_waiting(&mut job));
+  assert_eq!(job.fetch_waited().await, Ok(()));
+  assert_eq!(on(|state| job.measure_step(state)), Ok(false));
+  let mid_walk_retained = on(|state| state.store.budget.retained());
+  drop(job);
+  let after_drop = on(|state| {
+    (
+      state.vcs_stores.svn_pieces_held(),
+      state.store.budget.retained(),
+    )
+  });
+  (mid_walk_retained, after_drop)
+}
+
+/// Pins one fetched piece in an `ExportJob`, drops it while pinned, and returns
+/// `(pinned_before_drop, after_drop)`.
+async fn run_drop_while_pinned(id: RepositoryId) -> (usize, (usize, u64)) {
+  let mut job = job_of(id, ((0, 1), Format::Two), "drop-pinned");
+  assert!(step_until_waiting(&mut job));
+  assert_eq!(job.fetch_waited().await, Ok(()));
+  let pinned_before = on(|state| state.vcs_stores.svn_pieces_held());
+  drop(job);
+  let after_drop = on(|state| {
+    (
+      state.vcs_stores.svn_pieces_held(),
+      state.store.budget.retained(),
+    )
+  });
+  (pinned_before, after_drop)
+}
+
+/// Completes walk 1, mutates revision 0 revprops, refuses walk 2 with `Unpublished`, and returns
+/// `(after_walk1_retained, before_walk2_retained, refused_unpublished, after_refusal)`.
+async fn run_walk_refusal(id: RepositoryId) -> (u64, u64, bool, (usize, u64)) {
+  let mut job = job_of(id, ((0, 1), Format::Two), "refused");
+  assert_eq!(measured(&mut job).await, Ok(()));
+  let after_walk1 = on(|state| state.store.budget.retained());
+  let properties = BTreeMap::from([(b"svn:log".to_vec(), b"changed during export".to_vec())]);
+  let changed = Record::RevisionProperties {
+    revision: 0,
+    properties,
+  };
+  assert_eq!(
+    crate::repository::svn_commit::land_record((&owner(), id), changed).await,
+    Some(Ok(()))
+  );
+  let before_walk2 = on(|state| state.store.budget.retained());
+  let outcome = written(&mut job).await;
+  let refused_unpublished = matches!(outcome, Err(Refusal::Unpublished { .. }));
+  let after_refusal = on(|state| {
+    (
+      state.vcs_stores.svn_pieces_held(),
+      state.store.budget.retained(),
+    )
+  });
+  on(|state| job.release(state));
+  (
+    after_walk1,
+    before_walk2,
+    refused_unpublished,
+    after_refusal,
+  )
+}
+
+/// A-955 (`svn_export` drop & refusal idle-cache reclaim): Do drop an `ExportJob` mid-walk after
+/// `let_go_fetched` demoted its first piece into the shard cache (with `admitted == None` and
+/// `fetched == None`), drop a second `ExportJob` while a piece is actively pinned, and refuse a
+/// third `ExportJob` with `Unpublished` on its second walk. Expect: non-vacuous retention growth
+/// mid-walk, followed by return to the exact pre-walk `budget.retained()` baseline and `0` pinned
+/// pieces on every terminal path.
+#[test]
+fn t_a955_dropped_and_refused_exports_reclaim_cached_base_text_retention() {
+  let bytes = crate::test_store::noise(200 << 10);
+  let (_store, daemon, id) =
+    crate::test_store::a_text_only_the_store_holds(&owner(), "stored", &bytes);
+  let (before_retained, cached_drop, pinned_drop, refusal) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let before = on(|state| state.store.budget.retained());
+      let cached = run_drop_after_let_go(id).await;
+      let pinned = run_drop_while_pinned(id).await;
+      let refused = run_walk_refusal(id).await;
+      (before, cached, pinned, refused)
+    },
+    TASK_WAIT,
+  );
+  daemon.stop();
+  assert!(
+    cached_drop.0 > before_retained,
+    "expected demoted piece to charge retention mid-walk ({} <= {before_retained})",
+    cached_drop.0
+  );
+  assert_eq!(cached_drop.1, (0, before_retained));
+  assert_eq!(pinned_drop, (1, (0, before_retained)));
+  assert_eq!(refusal.0, before_retained);
+  assert!(
+    refusal.2,
+    "second walk after revprop mutation must refuse Unpublished"
+  );
+  assert_eq!(refusal.3, (0, refusal.1));
+}
+
 /// The shard's counters a failed export test names: the export's, the image tasks' and the replies'.
 fn counters(state: &mut ShardState) -> Vec<String> {
   state
