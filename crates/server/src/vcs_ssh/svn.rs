@@ -517,6 +517,25 @@ enum PendingAuthz {
   StoreMissing,
 }
 
+impl<R, V> SvnCommand<R, V> {
+  /// Drops any held fetched text piece and reclaims idle shard cache entries when no active
+  /// reader remains (`A-955` R3 follow-up #1, matching `vcs_svn.rs`).
+  fn release_fetched(&mut self) {
+    if let Some(piece) = self.fetched.take() {
+      drop(piece);
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+    }
+  }
+}
+
+impl<R, V> Drop for SvnCommand<R, V> {
+  /// Releases any held fetched text piece and reclaims idle shard cache entries locally when
+  /// dropped outside `Running<C>`.
+  fn drop(&mut self) {
+    self.release_fetched();
+  }
+}
+
 impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
   /// A session for `principal` over `repositories` and `stores` within `bounds`, its greeting written; none when the
   /// greeting cannot be written, which its grammar's words never fail.
@@ -547,15 +566,6 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
       commits: 0,
       texts: HeldTexts::new(),
     })
-  }
-
-  /// Drops any held fetched text piece and reclaims idle shard cache entries when no active
-  /// reader remains (`A-955` R3 follow-up #1, matching `vcs_svn.rs`).
-  fn release_fetched(&mut self) {
-    if let Some(piece) = self.fetched.take() {
-      drop(piece);
-      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
-    }
   }
 
   /// What a step settles before it answers its call ([`Self::stepped`]): the piece the last wait fetched stays held while
@@ -2987,5 +2997,202 @@ mod store_unrecovered_tests {
       err.1.contains("unrecovered"),
       "expected unrecovered store message, got {err:?}"
     );
+  }
+
+  /// Builds a minimal 2-revision dump where rev 1's `trunk/a.bin` (`size` bytes) is overwritten in
+  /// rev 2 so rev 1 lives on disk in `--vcs-store` rather than in HEAD green.
+  fn two_rev_stored_dump(size: usize) -> Vec<u8> {
+    use slates_svn::dump::{
+      Event, Format, NodeAction, NodeHeader, Property, PropertySection, RevisionHeader,
+      TextSection, Uuid, Writer, section_len,
+    };
+    use slates_svn::index::NodeKind;
+
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-000000000957").unwrap();
+    let mut writer = Writer::new();
+    let mut out = Vec::new();
+    let empty_props = section_len(std::iter::empty::<Property<'_>>()).unwrap();
+    writer.write(&Event::Format(Format::Two), &mut out).unwrap();
+    writer.write(&Event::Uuid(uuid), &mut out).unwrap();
+    let write_rev = |w: &mut Writer, buf: &mut Vec<u8>, rev: u64| {
+      let prop = Property::Set {
+        name: b"svn:date",
+        value: b"2026-12-07T00:00:01.000000Z",
+      };
+      let plen = section_len([prop]).unwrap();
+      w.write(
+        &Event::Revision(RevisionHeader {
+          number: rev,
+          properties: Some(plen),
+        }),
+        buf,
+      )
+      .unwrap();
+      w.write(&Event::Property(prop), buf).unwrap();
+      w.write(&Event::PropertiesEnd, buf).unwrap();
+    };
+    let mut payload = crate::test_store::noise(size);
+    write_rev(&mut writer, &mut out, 0);
+    write_rev(&mut writer, &mut out, 1);
+    writer
+      .write(
+        &Event::Node(NodeHeader {
+          path: b"trunk".to_vec(),
+          kind: Some(NodeKind::Directory),
+          action: NodeAction::Add,
+          copy_from: None,
+          properties: Some(PropertySection {
+            delta: false,
+            length: empty_props,
+          }),
+          text: None,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    writer.write(&Event::PropertiesEnd, &mut out).unwrap();
+    writer
+      .write(
+        &Event::Node(NodeHeader {
+          path: b"trunk/a.bin".to_vec(),
+          kind: Some(NodeKind::File),
+          action: NodeAction::Add,
+          copy_from: None,
+          properties: Some(PropertySection {
+            delta: false,
+            length: empty_props,
+          }),
+          text: Some(TextSection {
+            delta: None,
+            md5: None,
+            sha1: None,
+            length: u64::try_from(payload.len()).unwrap(),
+          }),
+        }),
+        &mut out,
+      )
+      .unwrap();
+    writer.write(&Event::PropertiesEnd, &mut out).unwrap();
+    writer.write(&Event::Text(&payload), &mut out).unwrap();
+    writer.write(&Event::TextEnd, &mut out).unwrap();
+
+    payload[0] = payload[0].wrapping_add(1);
+    write_rev(&mut writer, &mut out, 2);
+    writer
+      .write(
+        &Event::Node(NodeHeader {
+          path: b"trunk/a.bin".to_vec(),
+          kind: Some(NodeKind::File),
+          action: NodeAction::Change,
+          copy_from: None,
+          properties: None,
+          text: Some(TextSection {
+            delta: None,
+            md5: None,
+            sha1: None,
+            length: u64::try_from(payload.len()).unwrap(),
+          }),
+        }),
+        &mut out,
+      )
+      .unwrap();
+    writer.write(&Event::Text(&payload), &mut out).unwrap();
+    writer.write(&Event::TextEnd, &mut out).unwrap();
+    writer.finish().unwrap();
+    out
+  }
+
+  /// W6-SVN R2 P5 #2 (`SvnCommand` local `Drop`): Do construct an `SvnCommand` directly (outside
+  /// `Running<C>`), attach a live `FetchedPiece` from `--vcs-store` on a shard with mapped extent
+  /// headroom, and drop `SvnCommand` directly. Expect: `SvnCommand::drop` calls `release_fetched`,
+  /// unpinning the piece and reclaiming `Pieces::cached` back to zero delta retained bytes.
+  #[test]
+  fn t_w6_r2_svn_command_drop_releases_fetched_and_reclaims_idle_cache() {
+    /// Shape: 100 KiB stored fulltext matching `WINDOW_LIMIT` so dropping `FetchedPiece` charges retention.
+    const PAYLOAD_BYTES: usize = 100 << 10;
+    /// Shape: 64 MiB shard reserve so mapped extent headroom allows `Pieces::insert_cached`.
+    const SHARD_RESERVE: u64 = 64 << 20;
+    /// Shape: 1 MiB mapped headroom reserved then released to ensure `budget.admittable() > PAYLOAD_BYTES`.
+    const MAP_HEADROOM: u64 = 1 << 20;
+    /// Shape: generous test wait budget for shard fixture completion.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    let dump = two_rev_stored_dump(PAYLOAD_BYTES);
+    let (_store, daemon) = crate::test_store::audit_daemon_stored_configured(|config| {
+      config.reserve_per_shard = SHARD_RESERVE;
+    });
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let (id, _) = crate::vcs_store::svn_import::tests::subversion("ssh-drop").await;
+        let (loaded, _) = crate::vcs_store::svn_import::tests::imported(id, &dump).await;
+        assert!(loaded.is_ok(), "{loaded:?}");
+        let (wanted, baseline_retained) = crate::state::with_state(|state| {
+          let reserve = state.store.reserve(MAP_HEADROOM).expect("map extent");
+          state.store.budget.release(reserve);
+          assert!(
+            state.store.budget.admittable() >= u64::try_from(PAYLOAD_BYTES).unwrap(),
+            "non-vacuity: mapped budget headroom must allow Pieces::insert_cached"
+          );
+          let text = crate::vcs_store::svn_view::with_view(state, (id, None), |view| {
+            view
+              .records
+              .index()
+              .node("/trunk/a.bin", 1)
+              .ok()
+              .flatten()
+              .and_then(|node| node.text())
+          })
+          .flatten()
+          .expect("rev 1 text");
+          (
+            slates_svn::reads::Wanted {
+              text: text.identity,
+              offset: 0,
+            },
+            state.store.budget.retained(),
+          )
+        })
+        .expect("shard state");
+
+        let piece = crate::vcs_store::svn_view::FetchedPiece::fetch(id, wanted)
+          .await
+          .expect("fetch rev 1 piece from disk");
+        let alive: &'static Cell<bool> = Box::leak(Box::new(Cell::new(true)));
+        let mut cmd = SvnCommand::new(
+          OneRepo,
+          DroppableStore {
+            alive,
+            unrecovered: false,
+            records: test_records(),
+            record: None,
+          },
+          &owner_principal(),
+          test_bounds(),
+        )
+        .expect("tunnel starts");
+        cmd.fetched = Some(piece);
+        assert_eq!(
+          crate::state::with_state(|state| state.vcs_stores.svn_pieces_held()).unwrap(),
+          1
+        );
+        drop(cmd);
+
+        let (held_after, retained_after) = crate::state::with_state(|state| {
+          (
+            state.vcs_stores.svn_pieces_held(),
+            state.store.budget.retained(),
+          )
+        })
+        .unwrap();
+        assert_eq!(held_after, 0, "SvnCommand::drop must unpin fetched piece");
+        assert_eq!(
+          retained_after, baseline_retained,
+          "SvnCommand::drop must reclaim idle Pieces::cached retention without Running<C>"
+        );
+      },
+      WAIT,
+    );
+    daemon.stop();
   }
 }

@@ -7647,21 +7647,24 @@ pub(crate) fn admit_over(
   base: AdmitBase<'_>,
 ) -> Result<Admitted, Box<ReplyBody>> {
   let reservation = match size {
-    SizeClass::Bounded { limit } => match state.store.reserve(limit) {
-      Ok(r) => Some(r),
-      Err(slates_mem::MemError::BudgetExceeded { available, .. }) => {
-        // Room the work in flight would make is waited for (`crate::room_wait`): the remakes of the pool's extents
-        // (A-789) and the teardowns of the volumes this shard destroys (A-884), so only a refusal that waits for
-        // nothing is the shard's first to report.
-        if !crate::room_wait::note_refusal(state, crate::room_wait::Room::Bytes, limit, available) {
-          report_first_budget_refusal(state, "bytes", Some(limit), available);
+    SizeClass::Bounded { limit } => {
+      match reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, limit) {
+        Ok(r) => Some(r),
+        Err(slates_mem::MemError::BudgetExceeded { available, .. }) => {
+          // Room the work in flight would make is waited for (`crate::room_wait`): the remakes of the pool's extents
+          // (A-789) and the teardowns of the volumes this shard destroys (A-884), so only a refusal that waits for
+          // nothing is the shard's first to report.
+          if !crate::room_wait::note_refusal(state, crate::room_wait::Room::Bytes, limit, available)
+          {
+            report_first_budget_refusal(state, "bytes", Some(limit), available);
+          }
+          return Err(Box::new(refused(Refusal::BudgetExceeded { available })));
         }
-        return Err(Box::new(refused(Refusal::BudgetExceeded { available })));
+        Err(e) => {
+          return Err(Box::new(refused(refusal_of_mem(&e))));
+        }
       }
-      Err(e) => {
-        return Err(Box::new(refused(refusal_of_mem(&e))));
-      }
-    },
+    }
     SizeClass::Dynamic { .. } => None,
   };
   // Reserve a bounded claim's inode allowance against the shard's version slab *before* creating the volume (§4.2:
@@ -7865,18 +7868,37 @@ fn release_version_hold(store: &mut slates_vfs::volume::Store, hold: u64) {
   }
 }
 
+/// Reserves `bytes` from `store`, evicting purely unpinned speculative base-text cache entries
+/// (`svn_texts::evict_cached_for`) before returning `BudgetExceeded` so speculative LRU caching
+/// never starves a volume admission, clone, restore, or resize.
+fn reserve_bytes_reclaiming(
+  store: &mut slates_vfs::volume::Store,
+  vcs_stores: &mut crate::vcs_store::VcsStores,
+  bytes: u64,
+) -> Result<slates_mem::budget::Reservation, slates_mem::MemError> {
+  match store.reserve(bytes) {
+    Ok(reservation) => Ok(reservation),
+    Err(slates_mem::MemError::BudgetExceeded { .. })
+      if crate::vcs_store::svn_texts::evict_cached_for(store, vcs_stores, bytes) > 0 =>
+    {
+      store.reserve(bytes)
+    }
+    Err(error) => Err(error),
+  }
+}
+
 /// Grows an admitted bounded volume's byte reservation by `new − old` bytes, whole or not at all
 /// (a shrink is settled after [`Volume::resize`] accepts the lower limit).
 fn grow_byte_reservation(
   store: &mut slates_vfs::volume::Store,
+  vcs_stores: &mut crate::vcs_store::VcsStores,
   old: u64,
   new: u64,
 ) -> Result<Option<slates_mem::budget::Reservation>, Refusal> {
   if new <= old {
     return Ok(None);
   }
-  store
-    .reserve(new.saturating_sub(old))
+  reserve_bytes_reclaiming(store, vcs_stores, new.saturating_sub(old))
     .map(Some)
     .map_err(|e| budget_refusal(&e))
 }
@@ -7920,7 +7942,12 @@ pub(crate) fn resize_admitted(
   let old_version = admitted.credits.version.map_or(0, |c| c.slots);
   let version_grown =
     grow_version_reservation(&mut state.store.versions, old_version, new_allowance)?;
-  let grown = match grow_byte_reservation(&mut state.store, old_reservation.bytes, new_limit) {
+  let grown = match grow_byte_reservation(
+    &mut state.store,
+    &mut state.vcs_stores,
+    old_reservation.bytes,
+    new_limit,
+  ) {
     Ok(grown) => grown,
     Err(refusal) => {
       release_credits(state, None, version_grown, None);
@@ -8169,9 +8196,10 @@ fn restore_credits(
   require_locked: bool,
 ) -> Result<Credits, Refusal> {
   let reservation = match size {
-    SizeClass::Bounded { limit } => {
-      Some(state.store.reserve(limit).map_err(|e| budget_refusal(&e))?)
-    }
+    SizeClass::Bounded { limit } => Some(
+      reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, limit)
+        .map_err(|e| budget_refusal(&e))?,
+    ),
     SizeClass::Dynamic { .. } => None,
   };
   let version = match size {
@@ -14311,15 +14339,17 @@ pub(crate) fn admit_clone(
     DbSizeClass::Dynamic { max } => SizeClass::Dynamic { max },
   };
   let reservation = match size {
-    SizeClass::Bounded { limit } => match state.store.reserve(limit) {
-      Ok(r) => Some(r),
-      Err(slates_mem::MemError::BudgetExceeded { available, .. }) => {
-        return Err(Box::new(refused(Refusal::BudgetExceeded { available })));
+    SizeClass::Bounded { limit } => {
+      match reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, limit) {
+        Ok(r) => Some(r),
+        Err(slates_mem::MemError::BudgetExceeded { available, .. }) => {
+          return Err(Box::new(refused(Refusal::BudgetExceeded { available })));
+        }
+        Err(e) => {
+          return Err(Box::new(refused(refusal_of_mem(&e))));
+        }
       }
-      Err(e) => {
-        return Err(Box::new(refused(refusal_of_mem(&e))));
-      }
-    },
+    }
     SizeClass::Dynamic { .. } => None,
   };
   // Take the clone's version slots *before* cloning (§4.2: reserve all credits or none before publishing), so a refusal
@@ -16162,7 +16192,7 @@ fn resize(
   let old = slot.reservation;
   let grow = old.map_or(0, |r| limit.saturating_sub(r.bytes));
   let grown = if grow > 0 {
-    match state.store.reserve(grow) {
+    match reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, grow) {
       Ok(r) => Some(r),
       Err(slates_mem::MemError::BudgetExceeded { available, .. }) => {
         if let Some(v) = version_grown {
@@ -16211,7 +16241,7 @@ fn resize(
       .store
       .budget
       .release(slates_mem::budget::Reservation { bytes: combined });
-    match state.store.reserve(limit) {
+    match reserve_bytes_reclaiming(&mut state.store, &mut state.vcs_stores, limit) {
       Ok(r) => slot.reservation = Some(r),
       Err(_) => slot.reservation = None,
     }

@@ -1117,4 +1117,392 @@ mod single_read_tests {
     );
     daemon.stop();
   }
+
+  /// Builds a Format 2 dump with `trunk/a.bin` (`file1_size`, edited `edits` times) followed by a
+  /// final revision adding `trunk/b.bin` (`file2_size`), so Format 3 Walk 2 fetches historical
+  /// `a.bin` pieces into `Pieces::cached` during chunk 1 before `b.bin` crosses into chunk 2.
+  fn build_starve_dump(edits: u64, file1_size: usize, file2_size: usize) -> Vec<u8> {
+    use slates_svn::dump::{
+      Event, NodeAction, NodeHeader, Property, PropertySection, RevisionHeader, TextSection, Uuid,
+      Writer, section_len,
+    };
+    use slates_svn::index::NodeKind;
+
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-000000000956").unwrap();
+    let mut writer = Writer::new();
+    let mut out = Vec::new();
+    let empty_props = section_len(std::iter::empty::<Property<'_>>()).unwrap();
+    writer.write(&Event::Format(Format::Two), &mut out).unwrap();
+    writer.write(&Event::Uuid(uuid), &mut out).unwrap();
+
+    let write_rev = |w: &mut Writer, buf: &mut Vec<u8>, rev: u64| {
+      let date = format!("2026-12-07T00:00:{:02}.000000Z", rev % 60);
+      let prop = Property::Set {
+        name: b"svn:date",
+        value: date.as_bytes(),
+      };
+      let plen = section_len([prop]).unwrap();
+      w.write(
+        &Event::Revision(RevisionHeader {
+          number: rev,
+          properties: Some(plen),
+        }),
+        buf,
+      )
+      .unwrap();
+      w.write(&Event::Property(prop), buf).unwrap();
+      w.write(&Event::PropertiesEnd, buf).unwrap();
+    };
+    let write_file =
+      |w: &mut Writer, buf: &mut Vec<u8>, path: &[u8], action: NodeAction, data: &[u8]| {
+        let props = (action == NodeAction::Add).then_some(PropertySection {
+          delta: false,
+          length: empty_props,
+        });
+        w.write(
+          &Event::Node(NodeHeader {
+            path: path.to_vec(),
+            kind: Some(NodeKind::File),
+            action,
+            copy_from: None,
+            properties: props,
+            text: Some(TextSection {
+              delta: None,
+              md5: None,
+              sha1: None,
+              length: u64::try_from(data.len()).unwrap(),
+            }),
+          }),
+          buf,
+        )
+        .unwrap();
+        if action == NodeAction::Add {
+          w.write(&Event::PropertiesEnd, buf).unwrap();
+        }
+        w.write(&Event::Text(data), buf).unwrap();
+        w.write(&Event::TextEnd, buf).unwrap();
+      };
+
+    write_rev(&mut writer, &mut out, 0);
+    let mut first = crate::test_store::noise(file1_size);
+    let mut second = crate::test_store::noise(file2_size);
+    for byte in &mut second {
+      *byte ^= 0x5a;
+    }
+    write_rev(&mut writer, &mut out, 1);
+    writer
+      .write(
+        &Event::Node(NodeHeader {
+          path: b"trunk".to_vec(),
+          kind: Some(NodeKind::Directory),
+          action: NodeAction::Add,
+          copy_from: None,
+          properties: Some(PropertySection {
+            delta: false,
+            length: empty_props,
+          }),
+          text: None,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    writer.write(&Event::PropertiesEnd, &mut out).unwrap();
+    write_file(
+      &mut writer,
+      &mut out,
+      b"trunk/a.bin",
+      NodeAction::Add,
+      &first,
+    );
+
+    for rev in 2..=(edits + 1) {
+      let idx = usize::try_from(rev).unwrap().wrapping_mul(4099) % file1_size;
+      first[idx] = first[idx].wrapping_add(1);
+      write_rev(&mut writer, &mut out, rev);
+      write_file(
+        &mut writer,
+        &mut out,
+        b"trunk/a.bin",
+        NodeAction::Change,
+        &first,
+      );
+    }
+    write_rev(&mut writer, &mut out, edits + 2);
+    write_file(
+      &mut writer,
+      &mut out,
+      b"trunk/b.bin",
+      NodeAction::Add,
+      &second,
+    );
+    writer.finish().unwrap();
+    out
+  }
+
+  /// Looks up the offset-0 [`slates_svn::reads::Wanted`] text identity for `path` at `rev` in repository `id`.
+  fn wanted_at(id: RepositoryId, path: &str, rev: u64) -> slates_svn::reads::Wanted {
+    let text = on(|state| {
+      crate::vcs_store::svn_view::with_view(state, (id, None), |view| {
+        view
+          .records
+          .index()
+          .node(path, rev)
+          .ok()
+          .flatten()
+          .and_then(|node| node.text())
+      })
+      .flatten()
+    })
+    .expect("revision file text");
+    slates_svn::reads::Wanted {
+      text: text.identity,
+      offset: 0,
+    }
+  }
+
+  /// Populates `Pieces::cached` with `cached_wanted` (non-vacuity: retained bytes strictly rise)
+  /// while a sibling piece remains pinned, then verifies `verbs::admit` and `verbs::resize` both
+  /// evict unpinned `Pieces::cached` instead of refusing `BudgetExceeded` and leave the sibling
+  /// pinned piece untouched.
+  async fn verify_admit_and_resize_reclaim_unpinned_cache(
+    id: RepositoryId,
+    cached_wanted: slates_svn::reads::Wanted,
+    chunk: u64,
+    two_chunks: u64,
+  ) {
+    use slates_ipc::protocol::{NamePolicy, ReplyBody, RequestBody, SizeClass};
+    let retained_before = on(|state| state.store.budget.retained());
+    let temp = crate::vcs_store::svn_view::FetchedPiece::fetch(id, cached_wanted)
+      .await
+      .expect("fetch piece to populate Pieces::cached");
+    drop(temp);
+    assert!(
+      on(|state| state.store.budget.retained()) > retained_before,
+      "non-vacuity: demoted piece must charge unpinned retention in Pieces::cached"
+    );
+
+    // Bounded admission of the exact 2-chunk budget must succeed by evicting unpinned cache.
+    let admitted = on(|state| {
+      crate::verbs::admit(
+        state,
+        &owner(),
+        SizeClass::Bounded { limit: two_chunks },
+        NamePolicy::Exact,
+        false,
+        None,
+      )
+    })
+    .expect("verbs::admit must evict unpinned Pieces::cached instead of refusing BudgetExceeded");
+    on(|state| {
+      assert_eq!(state.vcs_stores.svn_pieces_held(), 1);
+      crate::verbs::discard_admitted(state, admitted);
+    });
+
+    // Publish a 1-chunk bounded volume, repopulate Pieces::cached, and resize to 2 chunks.
+    let created = on(|state| {
+      crate::verbs::dispatch(
+        state,
+        0,
+        &owner(),
+        RequestBody::Create {
+          name: "resize-starve-check".to_owned(),
+          size: SizeClass::Bounded { limit: chunk },
+          names: NamePolicy::Exact,
+          require_locked: false,
+          base: None,
+        },
+      )
+    });
+    let ReplyBody::Created { id: vol_id } = created else {
+      panic!("expected Created, got {created:?}");
+    };
+    on(|state| {
+      let mapped = state.store.reserve(chunk).expect("map remaining chunk");
+      state.store.budget.release(mapped);
+    });
+    let temp2 = crate::vcs_store::svn_view::FetchedPiece::fetch(id, cached_wanted)
+      .await
+      .expect("repopulate Pieces::cached before resize");
+    drop(temp2);
+    assert!(
+      on(|state| state.store.budget.retained()) > retained_before,
+      "non-vacuity: Pieces::cached must hold retained bytes before verbs::resize"
+    );
+    let resized = on(|state| {
+      crate::verbs::dispatch(
+        state,
+        0,
+        &owner(),
+        RequestBody::Resize {
+          volume: vol_id,
+          size: SizeClass::Bounded { limit: two_chunks },
+        },
+      )
+    });
+    assert!(
+      matches!(resized, ReplyBody::Resized),
+      "verbs::resize must evict unpinned Pieces::cached instead of refusing BudgetExceeded (got {resized:?})"
+    );
+    on(|state| assert_eq!(state.vcs_stores.svn_pieces_held(), 1));
+    let _ = on(|state| {
+      crate::verbs::dispatch(state, 0, &owner(), RequestBody::Destroy { volume: vol_id })
+    });
+    for _ in 0..MAX_SLICES {
+      if !on(crate::verbs::step_destroys) {
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+  }
+
+  /// W6-SVN R2 P2 Blocker (unpinned `Pieces::cached` must never self-starve Format 3
+  /// `resize_admitted`, `verbs::admit`, or `verbs::resize`, even while a sibling piece is pinned):
+  /// Do import a 2-file history (`trunk/a.bin` 100 KiB edited 10 times + `trunk/b.bin` 200 KiB,
+  /// Format 3 dump ~310 KiB -> exact 2 chunks = 512 KiB), leave exact 2-chunk mapped extent
+  /// headroom (`budget.admittable() == 512 KiB`), pin rev 1's `trunk/a.bin` piece in
+  /// `svn_pieces.pinned` (`pinned_is_empty() == false`), and run Format 3 `ExportDump`, then
+  /// verify `verbs::admit` and `verbs::resize` under the same pinned-sibling + cached-retention
+  /// pressure. Expect: Format 3 `ExportDump`, `verbs::admit`, and `verbs::resize` all succeed by
+  /// evicting ONLY unpinned `Pieces::cached`, leaving the sibling pinned piece intact until
+  /// released and zero leaked bytes or retained cache once idle.
+  #[test]
+  fn t_w6_r2_format3_export_evicts_unpinned_cache_even_with_pinned_sibling() {
+    /// Shape: 10 edits of `a.bin` so Walk 2 demotes historical fulltexts into `Pieces::cached`.
+    const EDITS: u64 = 10;
+    /// Shape: 100 KiB `a.bin` matching `svndiff::WINDOW_LIMIT` so one cached piece eats ~100 KiB.
+    const FILE1_BYTES: usize = 100 << 10;
+    /// Shape: 200 KiB `b.bin` so the final revision pushes Format 3 across chunk 1 into chunk 2.
+    const FILE2_BYTES: usize = 200 << 10;
+    /// Shape: 64 MiB shard reserve so import succeeds while filler leaves exact 2-chunk headroom.
+    const SHARD_RESERVE: u64 = 64 << 20;
+    /// Shape: exact 2 chunks (512 KiB) matching `chunk_rounded(dump_bytes)` with zero extra slack.
+    const EXACT_CHUNKS: u64 = 2;
+
+    let dump = build_starve_dump(EDITS, FILE1_BYTES, FILE2_BYTES);
+    let (_store, daemon) = crate::test_store::audit_daemon_stored_configured(|config| {
+      config.reserve_per_shard = SHARD_RESERVE;
+    });
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let (id, _) = crate::vcs_store::svn_import::tests::subversion("starve").await;
+        let (loaded, _) = crate::vcs_store::svn_import::tests::imported(id, &dump).await;
+        assert!(loaded.is_ok(), "{loaded:?}");
+        let last = EDITS + 2;
+        let chunk = on(|state| super::chunk_bytes(state));
+        let exact_two_chunks = EXACT_CHUNKS.saturating_mul(chunk);
+
+        on(|state| {
+          let _ = crate::vcs_store::svn_view::with_view(state, (id, None), |_| ());
+          let _ = crate::verbs::publish_shard(state);
+        });
+        for _ in 0..MAX_SLICES {
+          let busy = on(|state| {
+            let destroying = crate::verbs::step_destroys(state);
+            if state.image_encoder.cut_is_in_flight() {
+              let _ = crate::content_holder::image_catch_up_slice(state);
+            }
+            let _ = crate::vcs_store::svn_view::with_view(state, (id, None), |_| ());
+            if !state.image_encoder.cut_is_in_flight() && state.vcs_stores.held_charged > 0 {
+              let _ = crate::verbs::publish_shard(state);
+            }
+            crate::content_holder::charge_held(state);
+            destroying
+              || state.image_encoder.cut_is_in_flight()
+              || state.vcs_stores.held_charged > 0
+          });
+          if !busy {
+            break;
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        let (filler, baseline) = on(|state| {
+          assert_eq!(
+            state.vcs_stores.held_charged, 0,
+            "non-vacuity: import image cut must be drained before taking budget baseline"
+          );
+          let full_avail = state.store.admittable();
+          let mapped = state.store.reserve(full_avail).expect("map shard extents");
+          state.store.budget.release(mapped);
+          let filler = reserve_filler_leaving(state, exact_two_chunks);
+          assert_eq!(
+            state.store.budget.admittable(),
+            exact_two_chunks,
+            "non-vacuity: shard must have mapped extent headroom so Pieces::insert_cached caches pieces"
+          );
+          (filler, budget_snapshot(state))
+        });
+
+        // Hold a sibling piece pinned throughout the export so `pinned_is_empty()` stays false.
+        let sibling_wanted = wanted_at(id, "/trunk/a.bin", 1);
+        let sibling = crate::vcs_store::svn_view::FetchedPiece::fetch(id, sibling_wanted)
+          .await
+          .expect("pin sibling piece");
+        assert_eq!(on(|state| state.vcs_stores.svn_pieces_held()), 1);
+
+        let (dump_bytes, cap, measured_bound, walk1_fetches) =
+          export_and_publish(id, last, Format::Three, "f3-exact-2-chunks", 1)
+            .await
+            .expect(
+              "Format 3 must evict unpinned Pieces::cached and succeed at exact 2-chunk budget",
+            );
+        let expected_cap = super::chunk_rounded(dump_bytes, chunk);
+        assert_eq!(walk1_fetches, 0);
+        assert_eq!(expected_cap, exact_two_chunks);
+        assert_eq!(cap, exact_two_chunks);
+        assert!(measured_bound > exact_two_chunks);
+        let after_export = on(|state| budget_snapshot(state));
+        assert_eq!(
+          after_export.0.saturating_sub(baseline.0),
+          exact_two_chunks,
+          "committed delta must equal exact 2-chunk volume capacity (baseline={baseline:?} after_export={after_export:?})"
+        );
+        assert_eq!(
+          after_export.4, 1,
+          "eviction must never touch Pieces::pinned sibling hold"
+        );
+
+        // Destroy the exported volume to free the 2 chunks, then verify verbs::admit and verbs::resize.
+        let exported_id = on(|state| {
+          state
+            .db
+            .partition()
+            .volume_by_name("f3-exact-2-chunks")
+            .unwrap()
+            .id
+        });
+        let _ = on(|state| {
+          crate::verbs::dispatch(
+            state,
+            0,
+            &owner(),
+            slates_ipc::protocol::RequestBody::Destroy {
+              volume: crate::verbs::to_wire_volume(exported_id),
+            },
+          )
+        });
+        for _ in 0..MAX_SLICES {
+          if !on(crate::verbs::step_destroys) {
+            break;
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        let cached_wanted = wanted_at(id, "/trunk/a.bin", 2);
+        verify_admit_and_resize_reclaim_unpinned_cache(id, cached_wanted, chunk, exact_two_chunks)
+          .await;
+
+        drop(sibling);
+        on(|state| {
+          crate::vcs_store::svn_texts::reclaim_if_idle(state);
+          if let Some(res) = filler {
+            state.store.budget.release(res);
+          }
+        });
+        assert_eq!(on(|state| state.vcs_stores.svn_pieces_held()), 0);
+        assert_eq!(on(|state| state.store.budget.retained()), baseline.3);
+      },
+      TEST_WAIT,
+    );
+    daemon.stop();
+  }
 }

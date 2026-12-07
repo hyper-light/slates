@@ -2115,7 +2115,9 @@ impl UpcomingCollector<'_> {
     mut cur: PendingDir,
     stack: &mut Vec<PendingDir>,
   ) -> bool {
-    if cur.requested_depth == Depth::Empty {
+    if cur.requested_depth == Depth::Empty
+      || (cur.requested_depth == Depth::Unknown && cur.wc_depth < Depth::Files)
+    {
       return true;
     }
     while !self.full() {

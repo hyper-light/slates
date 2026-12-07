@@ -54,9 +54,10 @@ struct CachedPiece {
 /// "Reading"): active reader holds live in `pinned` (counted by [`Pieces::len`]), while recently released and
 /// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte is charged to
 /// `state.store.budget` via `charge_retention` / `credit_retention`, trimmed against live `budget.admittable()` (after
-/// `content_holder::charge_held`) capped by [`piece_cache_ceiling`] on insert/demote, and reclaimed back to 0 by
-/// [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or `svn_export` read finishes or drops with no active pinned
-/// reader on the shard.
+/// `content_holder::charge_held`) capped by [`piece_cache_ceiling`] on insert/demote, evicted on
+/// demand by [`evict_cached_for`] before any volume admission or resize refuses `BudgetExceeded`,
+/// and reclaimed back to 0 by [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or
+/// `svn_export` read finishes or drops with no active pinned reader on the shard.
 #[derive(Debug, Default)]
 pub(crate) struct Pieces {
   /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
@@ -244,6 +245,28 @@ pub(crate) fn reclaim_if_idle(state: &mut ShardState) {
     } = state;
     vcs_stores.svn_pieces.evict_to(&mut store.budget, 0);
   }
+}
+
+/// Evicts purely unpinned [`Pieces::cached`] entries (never touching [`Pieces::pinned`]) to free
+/// at least the shard budget deficit for a `needed_bytes` reservation, returning the bytes
+/// credited back to `store.budget`. Called before returning `BudgetExceeded` on volume admission
+/// or resize so speculative base-text caching can never starve bounded or dynamic allocations.
+pub(crate) fn evict_cached_for(
+  store: &mut slates_vfs::volume::Store,
+  vcs_stores: &mut crate::vcs_store::VcsStores,
+  needed_bytes: u64,
+) -> u64 {
+  let before = vcs_stores.svn_pieces.cached_bytes;
+  if before == 0 {
+    return 0;
+  }
+  let deficit = store.budget.deficit(needed_bytes);
+  if deficit == 0 {
+    return 0;
+  }
+  let target = before.saturating_sub(deficit);
+  vcs_stores.svn_pieces.evict_to(&mut store.budget, target);
+  before.saturating_sub(vcs_stores.svn_pieces.cached_bytes)
 }
 
 /// Counter: a text piece a waiting drive read through the node's changeset store (C2 stage B part 2). Format: a counter

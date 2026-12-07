@@ -573,4 +573,32 @@ fn skip_text_refuses_after_partial_text_write() {
     .write(&Event::Text(b""), &mut empty_out)
     .unwrap();
   assert_eq!(empty_writer.skip_text(), Err(DumpError::OutOfOrder));
+
+  // Format 3 delta section: offset-0 skip_text succeeds, while post-Event::Delta refuses without
+  // mutating writer state so the delta section can still finish normally.
+  let delta_section = Some(TextSection {
+    delta: Some(DeltaBase {
+      md5: None,
+      sha1: None,
+    }),
+    md5: None,
+    sha1: None,
+    length: 4,
+  });
+  let (mut f3, mut f3_out) = in_revision_one(Format::Three);
+  f3.write(
+    &Event::Node(change(b"delta-skip", None, delta_section)),
+    &mut f3_out,
+  )
+  .unwrap();
+  assert_eq!(f3.skip_text(), Ok(6));
+  f3.write(
+    &Event::Node(change(b"delta-started", None, delta_section)),
+    &mut f3_out,
+  )
+  .unwrap();
+  f3.write(&Event::Delta(Version::Zero), &mut f3_out).unwrap();
+  assert_eq!(f3.skip_text(), Err(DumpError::OutOfOrder));
+  f3.write(&Event::TextEnd, &mut f3_out).unwrap();
+  f3.finish().unwrap();
 }

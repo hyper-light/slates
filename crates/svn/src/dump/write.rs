@@ -139,10 +139,11 @@ impl Writer {
       WriteState::DeltaHeader(left) => *left,
       _ => return Err(DumpError::OutOfOrder),
     };
-    self.state = WriteState::Between;
-    left
+    let skipped = left
       .checked_add(RECORD_END_LEN)
-      .ok_or(DumpError::OutOfOrder)
+      .ok_or(DumpError::OutOfOrder)?;
+    self.state = WriteState::Between;
+    Ok(skipped)
   }
 
   /// Ends the stream.

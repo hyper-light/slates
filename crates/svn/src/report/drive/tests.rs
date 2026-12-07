@@ -1677,3 +1677,89 @@ fn upcoming_texts_prefetches_base_and_target_when_direct_updates_uses_compressed
     "svndiff0+Stored with direct_updates=true must prefetch target only (got {stored_upcoming:?})"
   );
 }
+
+/// W6-SVN R2 P4 (`UpcomingCollector::step_pending_dir` depth gate): Do pause a `Depth::Immediates`
+/// working-copy update of `/trunk` with `requested_depth = Depth::Unknown` when `/trunk` enters
+/// `DirectoryPhase::Targets`, and call `upcoming_texts_with_index`. Expect: immediate child files
+/// (`/trunk/a.txt`, `/trunk/script.sh`) are prefetched, whereas files inside child directory
+/// `/trunk/dir/` (`/trunk/dir/b.txt`, whose child depth is `wc_depth = Empty`,
+/// `requested_depth = Unknown`) are NOT prefetched and are never emitted when the drive completes.
+#[test]
+fn upcoming_texts_with_index_skips_subdir_files_for_immediates_wc_with_unknown_requested_depth() {
+  let (index, green) = repository();
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut report = trunk_report(6, 6, false);
+  report.requested_depth = Depth::Unknown;
+  report.target_info.depth = Depth::Immediates;
+  report.target_info.start_empty = true;
+  let mut drive = Drive::new(report, b"u").with_direct_updates(true);
+  while !matches!(drive.next(&sources, 1), Next::Ended) {
+    let at_targets = drive.frames.iter().any(|f| {
+      matches!(f, Frame::Directory(d) if d.t_path == "/trunk" && d.phase == DirectoryPhase::Targets)
+    });
+    if at_targets {
+      break;
+    }
+  }
+  let upcoming = drive.upcoming_texts_with_index(&index, 64, 1 << 20);
+  let text_of = |path: &str| {
+    index
+      .node(path, 6)
+      .unwrap()
+      .unwrap()
+      .text()
+      .unwrap()
+      .identity
+  };
+  let immediate_a = text_of("/trunk/a.txt");
+  let immediate_script = text_of("/trunk/script.sh");
+  let nested_b = text_of("/trunk/dir/b.txt");
+
+  assert!(
+    upcoming.contains(&immediate_a) && upcoming.contains(&immediate_script),
+    "non-vacuity: immediate files of /trunk must still be prefetched (got {upcoming:?})"
+  );
+  assert!(
+    !upcoming.contains(&nested_b),
+    "Depth::Immediates with requested_depth=Unknown must not prefetch child file /trunk/dir/b.txt (got {upcoming:?})"
+  );
+
+  // Confirm actual Drive output matches: immediate files sent, nested /trunk/dir/* never sent.
+  let mut sent_files = Vec::new();
+  loop {
+    match drive.next(&sources, 1) {
+      Next::Call(
+        Call::Add {
+          kind: NodeKind::File,
+          path,
+          ..
+        }
+        | Call::Open {
+          kind: NodeKind::File,
+          path,
+          ..
+        },
+      ) => {
+        sent_files.push(path.to_owned());
+      }
+      Next::Call(_) | Next::Paused => {}
+      Next::Waiting(_) => panic!("in-memory fixture must not wait"),
+      Next::Ended => break,
+    }
+  }
+  assert!(
+    sent_files.iter().any(|p| p == "a.txt") && sent_files.iter().any(|p| p == "script.sh"),
+    "Drive must send immediate files (sent {sent_files:?})"
+  );
+  assert!(
+    sent_files.iter().all(|p| !p.starts_with("dir/")),
+    "Drive must not send nested dir/* files (sent {sent_files:?})"
+  );
+}
