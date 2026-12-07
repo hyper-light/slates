@@ -21111,11 +21111,12 @@ Both candidates below were measured on Apple M5 Max (`Mac17,6`) and **dropped** 
 
 **Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
 `1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
-`hg 7.2.4` (`hg serve`, `hg_compression = none`), and `svn` / `svnserve 1.15.0` (`-c 0`). Every stage below ran
+`hg 7.2.4` (`hg serve`, `hg_compression = none`), and `svn` / `svnserve 1.15.0` (`-c 0`). Stages 2, 3B, and 4 ran
 counterbalanced (`2` base-first / `2` candidate-first, `rounds = 4`) with **`overloaded_rounds = 0`** and
-`invalid_load_probes = 0`. All `4` round values per arm, medians, sample standard deviations (`σ`), bootstrap `CI95`,
-two-sided Mann-Whitney U `p`-values, peak RSS, daemon FD deltas, and verbatim harness `gate_failures` are reported
-below.
+`invalid_load_probes = 0`; Stage 1A ran `3` consecutive `provision_bench` runs (`3` sub-runs each) and Stage 1B ran
+`3` alternating rounds across all `9` HTTP/1.1 keep-alive workload×concurrency cells with companion post-Wave-8
+`/usr/bin/sample` kernel-roofline profiles. All round values per arm, medians, dispersions, confidence intervals /
+ratios, peak RSS, daemon FD deltas, and verbatim harness `gate_failures` are reported below.
 
 ### 1. Stage 2: `A-963` (`W7-GIT-PACER` Multi-Credit Work-Stealing Verify Pipeline & Bounded `OFS_DELTA` Shadow) — `git-push` (`festival4_stage2_git_push_2026_12_07_13_08_24.json`, `n = 4`, `overloaded_rounds = 0`, 2026-12-07)
 
@@ -21243,3 +21244,86 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/svn_bench.py \
   - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
   - `REGRESSION svn_update_1_server_s: main vs stock_svn delta=+0.000448s p=0.0286 diff_ci95=[+0.000217, +0.000774]s`
   - `FD LEAK: main daemon FD delta max=22 > 0`
+
+### Stage 1A & 1B: `A-964` (W7+W8 HTTP/1.1 Keep-Alive Edge Roofline & R9)
+
+> **Load & binary provenance disclosure (`AGENTS.md §5`):** Stages 1A and 1B measured the pre-R1 release binaries built
+> from `f69dc90ef865` (`<bench>/bin/provision_bench_w7_edge` `sha256: 949592f9…`, `<bench>/bin/slates-w7-edge-roofline`
+> `sha256: ca702b79…`) against `main` (`main@a8af56598eab`, `<bench>/bin/slates-main`), `stock_hg` (`hg serve 7.2.4`,
+> `hg_compression = none`), and tuned bitmapped Apache `stock_http` (`httpd 2.4.66` `KeepAlive On`, `256` workers +
+> `git 2.56.1` `git-http-backend`). Stage 1A ran `3` consecutive `provision_bench` runs (`loadavg_start = { 5.40 6.54 9.50 }`,
+> `loadavg_end = { 23.18 13.13 11.73 }` after the `64`-client oversubscribed tail); Stage 1B ran `3` alternating rounds
+> (`timestamp = 2026-12-07T12:59:59Z`, `loadavg_start = [12.49, 11.78, 11.31]`, Hg per-round `1m` loadavg
+> `12.49 / 10.40 / 8.34`, Git per-round `1m` loadavg `8.26 / 13.21 / 17.45`, `loadavg_end = [13.23, 12.60, 11.67]`).
+> Every Stage 1B cell recorded **`0` errors**, **`0` body-hash mismatches** (exact `response_fnv64` oracle parity), and
+> **`0` reconnects**. Post-merge quiesced verification on the final merged post-R1 binary (after R1 hardening
+> `79c841d8be`, verified live `56/56` adversarial probes on staged `sha256: 748c315c…`) remains queued.
+
+#### 1. Stage 1A: `3/3` R9 `provision_bench` (`<metrics>/festival4_stage1a_r9_w8_edge_2026_12_07_12_57_04.log`, 5 derived shards, 2026-12-07)
+
+**Recorded command:**
+
+```bash
+for run in 1 2 3; do
+  echo "--- RUN $run ---"
+  <bench>/bin/provision_bench_w7_edge
+done | tee <metrics>/festival4_stage1a_r9_w8_edge_2026_12_07_12_57_04.log
+```
+
+| Run (`5` derived shards, `50,000 ns` AC-2.1 floor) | Derived spin window / `rest_cpu_5_shards` | `spinning_1_p50` (med; all 3 sub-runs) | `spinning_1_p99` (med; all 3 sub-runs; AC-2.1) | `spinning_1_p999` / `max` (med) | `spinning_8_p50` / `p99` (med) | `own_shard_1_p50` / `p99` (med) | `parked_1_p50` / `p99` (med) |
+|---|---|---|---|---|---|---|---|
+| **Run 1** | `3,004 ns` / **`0`** (`3,008 ms`) | `11.917 µs` (`10.625, 11.958, 11.917`) | **`19.500 µs`** (`18.666, 19.750, 19.500`; **PASS**) | `27.625` / `37.709 µs` | `20.167` / `78.041 µs` | `7.166` / `30.458 µs` | `32.042` / `65.291 µs` |
+| **Run 2** | `6,145 ns` / **`0`** (`3,005 ms`) | `11.666 µs` (`10.000, 12.583, 11.666`) | **`18.917 µs`** (`16.458, 19.834, 18.917`; **PASS**) | `24.083` / `29.709 µs` | `19.500` / `76.167 µs` | `7.166` / `19.666 µs` | `32.958` / `64.250 µs` |
+| **Run 3** | `1,889 ns` / **`0`** (`3,002 ms`) | `13.166 µs` (`12.000, 13.209, 13.166`) | **`22.208 µs`** (`21.292, 22.375, 22.208`; **PASS**) | `26.833` / `30.541 µs` | `21.083` / `70.292 µs` | `7.041` / `29.083 µs` | `32.208` / `62.208 µs` |
+
+- **R9 summary:** `3/3` runs (`9/9` sub-runs, range `16.458–22.375 µs`) clear the `50.000 µs` AC-2.1 floor with `> 2.2×`
+  headroom and **`0` thousandths of a core** rest CPU across all 5 shards.
+
+#### 2. Stage 1B: `9/9` HTTP/1.1 Keep-Alive Roofline Sweep (`<metrics>/festival4_stage1b_keepalive_roofline_2026_12_07_12_59_59.json`, `n = 3`, 2026-12-07)
+
+**Recorded command (`http_keepalive_load_kq`, kqueue driver, `io_threads = 1` at `N = 1` / `8` at `N = 16, 64`, `warmup = 0.5 s`, `duration = 2.0 s`, alternating arm order across 3 rounds):**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/keepalive_roofline_bench.py \
+  --protocol both --levels 1,16,64 --rounds 3 --warmup 0.5 --duration 2.0 \
+  --load-bin <bench>/bin/http_keepalive_load_kq --io-threads 8 \
+  --arm stock_hg=stock-hg \
+  --arm stock_http=stock-http \
+  --arm main=slates:<bench>/bin/slates-main \
+  --arm w8_edge=slates:<bench>/bin/slates-w7-edge-roofline \
+  --out <metrics>/festival4_stage1b_keepalive_roofline_2026_12_07_12_59_59.json
+```
+
+| Workload & Concurrency (`n = 3`, `0` err / `0` mismatch / `0` reconn) | Stock competitor (`stock_hg` / bitmapped Apache `stock_http`; all 3; med; `p50`/`p99`/`p99.9` µs) | `main` (`a8af56598eab`; all 3; med; `p50`/`p99`/`p99.9` µs) | `w8_edge` (`A-964` pre-R1 `f69dc90ef865`; all 3; med; `p50`/`p99`/`p99.9` µs) | `w8_edge` vs `main` | `w8_edge` vs stock |
+|---|---|---|---|---|---|
+| Hg `?cmd=heads` (`41 B`) `N = 1` | `252.4, 215.9, 244.4` (`244.4 req/s`; `3,954`/`7,206`/`8,069`) | `46,707.6, 44,097.8, 51,255.9` (`46,707.6 req/s`; `20`/`46`/`75`) | `60,824.4, 52,259.1, 63,106.4` (**`60,824.4 req/s`**; `16`/`27`/`51`) | **`1.30×`** (`+30.2%`) | **`248.9×`** `stock_hg` |
+| Hg `?cmd=heads` (`41 B`) `N = 16` | `202.8, 207.3, 209.3` (`207.3 req/s`; `71,359`/`113,000`/`129,000`) | `147,830.9, 155,798.5, 149,791.8` (`149,791.8 req/s`; `104`/`197`/`235`) | `163,916.7, 150,150.6, 162,603.4` (**`162,603.4 req/s`**; `95`/`182`/`239`) | **`1.09×`** (`+8.6%`) | **`784.4×`** `stock_hg` |
+| Hg `?cmd=heads` (`41 B`) `N = 64` | `99.9, 147.8, 149.8` (`147.8 req/s`; `351,000`/`450,000`/`462,000`) | `145,536.7, 157,031.8, 152,103.4` (`152,103.4 req/s`; `411`/`753`/`998`) | `167,385.2, 169,024.3, 164,824.0` (**`167,385.2 req/s`**; `377`/`570`/`693`) | **`1.10×`** (`+10.0%`) | **`1,132.5×`** `stock_hg` |
+| Git v2 `info/refs` (`220 B` / stock `145 B`) `N = 1` | `74.0, 88.5, 85.5` (`85.5 req/s`; `11,275`/`15,873`/`21,260`) | `39,874.8, 41,066.3, 38,990.9` (`39,874.8 req/s`; `24`/`42`/`69`) | `58,122.0, 61,169.2, 53,426.3` (**`58,122.0 req/s`**; `16`/`32`/`61`) | **`1.46×`** (`+45.8%`) | **`679.8×`** Apache |
+| Git v2 `info/refs` (`220 B` / stock `145 B`) `N = 16` | `736.1, 731.1, 716.4` (`731.1 req/s`; `17,605`/`67,240`/`69,025`) | `138,603.4, 135,554.2, 127,915.4` (`135,554.2 req/s`; `115`/`227`/`333`) | `147,641.0, 156,097.0, 158,112.2` (**`156,097.0 req/s`**; `98`/`200`/`260`) | **`1.15×`** (`+15.2%`) | **`213.5×`** Apache |
+| Git v2 `info/refs` (`220 B` / stock `145 B`) `N = 64` | `881.0, 863.0, 857.4` (`863.0 req/s`; `32,250`/`94,827`/`130,000`) | `145,615.5, 143,589.9, 139,808.9` (`143,589.9 req/s`; `430`/`799`/`1,252`) | `160,563.4, 155,762.8, 166,248.0` (**`160,563.4 req/s`**; `385`/`692`/`1,018`) | **`1.12×`** (`+11.8%`) | **`186.1×`** Apache |
+| Git v2 `ls-refs` (`114.8 KiB`) `N = 1` | `79.5, 82.5, 83.0` (`82.5 req/s`; `11,920`/`13,533`/`13,932`) | `6,134.7, 6,062.6, 6,067.9` (`6,067.9 req/s`; `162`/`190`/`286`) | `7,390.5, 7,271.4, 7,273.4` (**`7,273.4 req/s`**, `796.7 MiB/s`; `135`/`168`/`244`) | **`1.20×`** (`+19.9%`) | **`88.2×`** Apache |
+| Git v2 `ls-refs` (`114.8 KiB`) `N = 16` | `611.6, 610.0, 648.1` (`611.6 req/s`; `22,901`/`72,904`/`76,187`) | `51,946.2, 53,607.3, 53,342.9` (`53,342.9 req/s`; `278`/`485`/`606`) | `57,117.1, 56,576.3, 57,210.3` (**`57,117.1 req/s`**, `6,256.6 MiB/s`; `260`/`454`/`1,188`) | **`1.07×`** (`+7.1%`) | **`93.4×`** Apache |
+| Git v2 `ls-refs` (`114.8 KiB`) `N = 64` | `776.1, 754.7, 751.4` (`754.7 req/s`; `53,738`/`169,000`/`212,000`) | `58,447.0, 58,674.6, 59,771.1` (`58,674.6 req/s`; `983`/`2,091`/`2,393`) | `62,711.2, 62,675.3, 61,656.2` (**`62,675.3 req/s`**, **`6,865.4 MiB/s`**; `985`/`1,761`/`2,091`) | **`1.07×`** (`+6.8%`) | **`83.0×`** Apache |
+
+- **Oracle parity, peak daemon RSS, and FDs:**
+  - Response digests (`response_fnv64`, `0` mismatches across all rounds/levels): Hg `?cmd=heads` `4c86e9663ab94d27` (`41 B`, identical across `stock_hg`, `main`, `w8_edge`), Git `ls-refs` `03433715093e6703` (`114,861 B`, identical across `stock_http`, `main`, `w8_edge`), Git `info/refs` `7fc305f61fd42609` (`220 B`, identical across `main` and `w8_edge`; Apache `stock_http` emits `145 B` / `894de20919ff9e6b` without `object-format`/`bundle-uri` capabilities).
+  - Hg peak daemon RSS: `w8_edge` `714.03, 707.23, 714.47 MiB` (median `714.03 MiB`) vs `main` `706.25, 705.02, 709.11 MiB` (median `706.25 MiB`); daemon FDs `58 -> 63` on `3/3` rounds for both arms.
+  - Git peak daemon RSS: `w8_edge` `1,330.00, 1,340.66, 1,324.86 MiB` (median `1,330.00 MiB`) vs `main` `1,321.44, 1,349.03, 1,312.97 MiB` (median `1,321.44 MiB`); daemon FDs `58 -> 102 / 99 / 105` vs `main` `58 -> 105 / 101 / 101`.
+
+#### 3. Before / After `/usr/bin/sample` Kernel-Roofline Proof (`N = 64`, 5 shards, 2026-12-07)
+
+Comparing pre-`A-960`/`A-964` `A-959` profiles (`<research>/wave6-rooflines-2026-12-07-samples/{D-load64-hg,B-load64-git}.sample.txt`, 1 ms sampling) against post-Wave-8 `w8_edge` profiles (`<traces>/w8_edge_post_hg_n64.sample.txt` and `<traces>/w8_edge_post_git_lr_n64.sample.txt`, 2 ms sampling) shows `A-964` + `A-960` pushed active shard execution to the macOS kernel `read`/`writev` roofline with symmetric 5-shard utilization:
+
+| Profile (`N = 64`, 5 shard threads) | Per-shard parked idle (`s0 / s1 / s2 / s3 / s4`) | 5-shard idle (`parked` / `all kevent`) | 5-shard active samples | Active `read + write/writev` (`%` of active / non-`kevent` active) | Active kernel total (`rd+wv+kev+clocks`) | Active userspace (`%` of active / `%` of total wall) |
+|---|---|---|---|---|---|---|
+| **Before (`A-959` pre-`A-960`/`A-964`):** Hg `?cmd=heads` (`D-load64-hg`, `7,920` samples) | **`6.8%`** / `60.5%` / `55.2%` / `61.3%` / `58.3%` (shard-0 `image_drain` spin) | `48.4%` (`3,834`) / `51.2%` (`4,055`) | `4,086` (`51.6%`) | `2,097` (`51.3%` / `54.3%`) | `2,558` (`62.6%`) | `1,528` (**`37.4%`** / `19.3%`) |
+| **Before (`A-959` pre-`A-964`):** Git v2 `info/refs` (`B-load64-git`, `7,870` samples) | `44.3%` / `48.6%` / `51.2%` / `46.2%` / `48.0%` | `47.7%` (`3,750`) / `51.3%` (`4,039`) | `4,120` (`52.4%`) | `2,192` (`53.2%` / `57.2%`) | `2,694` (`65.4%`) | `1,426` (**`34.6%`** / `18.1%`) |
+| **After (`A-964` + `A-960` `w8_edge`):** Hg `?cmd=heads` (`<traces>/w8_edge_post_hg_n64.sample.txt`, `5,605` samples) | **`69.6% / 67.9% / 70.7% / 70.6% / 68.2%`** (symmetric) | **`69.4%`** (`3,889`) / **`70.6%`** (`3,958`) | `1,716` (`30.6%`) | `709 rd + 665 wv = 1,374` (**`80.1%`** / **`83.4%`**) | **`1,517` (`88.4%`)** (`+69` `kevent64`, `+42` `selfusage`, `+32` clocks/other) | **`199` (`11.6%` / `3.55%`)** (`0` `image_drain`/malloc/`memmove`) |
+| **After (`A-964` + `A-960` `w8_edge`):** Git v2 `ls-refs` (`114.8 KiB`, `<traces>/w8_edge_post_git_lr_n64.sample.txt`, `5,640` samples) | **`71.1% / 75.3% / 75.2% / 71.7% / 72.8%`** (symmetric) | **`73.2%`** (`4,129`) / **`74.1%`** (`4,177`) | `1,511` (`26.8%`) | `234 rd + 1,032 wv = 1,266` (**`83.8%`** / **`86.5%`**) | **`1,354` (`89.6%`)** (`+48` `kevent64`, `+25` `selfusage`, `+15` clocks/other) | **`157` (`10.4%` / `2.78%`)** (`0` large frees / `0` copies) |
+
+- **Roofline interpretation:** On both workloads after `A-964`, all 5 shards idle symmetrically `~70–74%` in `kevent64`
+  (waiting on client/loopback kernel round trips) and spend **`~88–90%`** of their active CPU inside kernel syscalls
+  (`read`, `writev`, `kevent64`, clocks), leaving only **`2.8–3.6%`** of total shard wall time in Slates userspace. Further
+  non-pipelined HTTP/1.1 throughput gains are bounded by macOS loopback syscall cost and client concurrency rather than
+  Slates edge overhead.
