@@ -303,18 +303,10 @@ fn hash_target_bytes(kind: Kind, raw: &[u8]) -> u64 {
   mixed ^ (mixed >> u32::BITS)
 }
 
-/// Masks a 64-bit hash to a power-of-two table slot (`mask == table_len - 1`) before narrowing to
-/// `W`, so 32-bit (`i686`) targets spread across all slots instead of collapsing hashes with
-/// non-zero upper 32 bits onto slot `0`.
-#[inline]
-fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
-  W::try_from(hash & mask).unwrap_or_default()
-}
-
 /// Maps a 64-bit target hash onto a `usize` open-addressed slot (`mask == table_len - 1`).
 #[inline]
 fn hash_slot(hash: u64, mask: usize) -> usize {
-  hash_slot_as(hash, crate::to_u64(mask))
+  crate::hash_slot_as(hash, crate::to_u64(mask))
 }
 
 /// Probes `table` for a SHA-1 `(kind, raw)` target without constructing an [`ObjectId`].
@@ -1866,9 +1858,10 @@ mod hash_slot_tests {
   use std::collections::BTreeSet;
 
   use super::{
-    Sha1Target, Sha256Target, TargetStore, TreeTarget, hash_slot, hash_slot_as, hash_target_bytes,
+    Sha1Target, Sha256Target, TargetStore, TreeTarget, hash_slot, hash_target_bytes,
     probe_raw_sha1, probe_raw_sha256, probe_slot, rehash_table,
   };
+  use crate::hash_slot_as;
   use crate::object_name::{Kind, MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
 
   /// W9 P3 regression: verifies 64-bit-to-masked-slot narrowing masks BEFORE `TryFrom<u64>` so

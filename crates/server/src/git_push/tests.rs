@@ -10740,6 +10740,45 @@ where
     if pending_groups.len() <= remote_shards {
       return None;
     }
+    assert!(
+      slates_rt::futures::others_waiting(),
+      "u64::MAX ceiling may only return early while others_waiting()"
+    );
+    slates_rt::futures::yield_now().await;
+  }
+  None
+}
+
+/// Drives a single uncontended `steal_tail_while_pending(..., 0)` call past transient startup
+/// shard-0 background housekeeping (`others_waiting()`), retrying only while `pre_verified` is
+/// empty after confirming `others_waiting()` fired before the first pop. Exits immediately after
+/// one uncontended call so stealing `> 1` group still fails the `(1, 5)` ceiling assertion.
+async fn steal_tail_once_at_zero_ceiling<F>(
+  mut front_fut: core::pin::Pin<&mut F>,
+  pending_groups: &mut super::IndexedVerifyGroups,
+  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  remote_shards: usize,
+) -> Option<Option<super::FinishedBatch>>
+where
+  F: core::future::Future<Output = Option<super::FinishedBatch>>,
+{
+  for _ in 0..64 {
+    drain_others_waiting().await;
+    let mid = super::steal_tail_while_pending(
+      front_fut.as_mut(),
+      pending_groups,
+      pre_verified,
+      remote_shards,
+      0,
+    )
+    .await;
+    if mid.is_some() || !pre_verified.is_empty() {
+      return mid;
+    }
+    assert!(
+      slates_rt::futures::others_waiting(),
+      "steal_tail_while_pending(..., 0) may only return with 0 steals while others_waiting()"
+    );
     slates_rt::futures::yield_now().await;
   }
   None
@@ -11325,14 +11364,8 @@ fn w7_steal_tail_breaks_at_step_ceiling_deadline() {
         })
       });
       assert!(super::poll_once(front_fut.as_mut()).await.is_none());
-      for _ in 0..16 {
-        if !slates_rt::futures::others_waiting() {
-          break;
-        }
-        slates_rt::futures::yield_now().await;
-      }
       let mid =
-        super::steal_tail_while_pending(front_fut.as_mut(), &mut pending, &mut pre_verified, 1, 0)
+        steal_tail_once_at_zero_ceiling(front_fut.as_mut(), &mut pending, &mut pre_verified, 1)
           .await;
       let stolen = pre_verified.len();
       let remaining = pending.len();

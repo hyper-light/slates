@@ -580,8 +580,8 @@ pub(crate) fn let_go_landed_slice_paced(
 }
 
 /// One slice of already-landed older manifest texts let go once `Stage::Manifests` completes and
-/// head manifests have been decoded (`hg_push::release_older_manifests`), paced identically to
-/// [`let_go_landed_slice_paced`].
+/// head manifests have been decoded (`hg_push::release_older_manifests_with_pool`), paced
+/// identically to [`let_go_landed_slice_paced`].
 pub(crate) fn let_go_manifest_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],

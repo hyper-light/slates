@@ -73,6 +73,14 @@ pub(crate) fn to_u64(value: usize) -> u64 {
   u64::try_from(value).unwrap_or(u64::MAX)
 }
 
+/// Masks a 64-bit hash to a power-of-two table slot (`mask == table_len - 1`) before narrowing to
+/// `W`, so 32-bit (`i686`) targets spread across all slots instead of collapsing hashes with
+/// non-zero upper 32 bits onto slot `0` (or `mask`).
+#[inline]
+pub(crate) fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
+  W::try_from(hash & mask).unwrap_or_default()
+}
+
 #[cfg(test)]
 #[path = "tests/fixtures.rs"]
 mod fixtures;

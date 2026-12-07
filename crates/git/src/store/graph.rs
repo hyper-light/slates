@@ -183,14 +183,6 @@ pub struct PositionCounts {
   pub read_cache_budget_most: u64,
 }
 
-/// Masks a 64-bit hash to a power-of-two table set (`mask == sets - 1`) before narrowing to `W`,
-/// so 32-bit (`i686`) targets spread across all sets instead of collapsing hashes with non-zero
-/// upper 32 bits onto set `mask`.
-#[inline]
-fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
-  W::try_from(hash & mask).unwrap_or_default()
-}
-
 impl PositionCache {
   /// Extracts the leading 64-bit little-endian hash word from `id`.
   #[inline]
@@ -212,7 +204,7 @@ impl PositionCache {
       .checked_div(ways)
       .unwrap_or(0)
       .wrapping_sub(1);
-    let set: usize = hash_slot_as(Self::hash_prefix(id), crate::to_u64(mask));
+    let set: usize = crate::hash_slot_as(Self::hash_prefix(id), crate::to_u64(mask));
     let start = set.saturating_mul(ways);
     start..start.saturating_add(ways)
   }
@@ -896,7 +888,8 @@ mod tests;
 mod position_cache_hash_slot_tests {
   use std::collections::BTreeSet;
 
-  use super::{PositionCache, WAYS, hash_slot_as};
+  use super::{PositionCache, WAYS};
+  use crate::hash_slot_as;
   use crate::object_name::{MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
 
   /// Constructs an [`ObjectId`] of `format` whose leading 64-bit LE word equals `hash`.

@@ -562,6 +562,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
   hash
 }
 
+/// Masks a 64-bit hash to a power-of-two table slot (`mask == slots.len() - 1`) before narrowing
+/// to `W`, so 32-bit (`i686`) targets spread across all slots instead of collapsing hashes with
+/// non-zero upper 32 bits onto slot `0`.
+#[inline]
+fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
+  W::try_from(hash & mask).unwrap_or_default()
+}
+
 /// Flat open-addressed hash table mapping path strings in `Index::path_bytes` to their path numbers,
 /// replacing `BTreeMap<Box<str>, usize>` to eliminate duplicate string allocations and tree nodes.
 #[derive(Clone, Debug, Default)]
@@ -576,7 +584,10 @@ impl PathTable {
   /// Looks up `path`'s number using `path_bytes` and `paths`.
   fn get(&self, path: &str, path_bytes: &str, paths: &[PathEntry]) -> Option<usize> {
     let mask = self.slots.len().checked_sub(1)?;
-    let mut at = usize::try_from(fnv1a_64(path.as_bytes())).unwrap_or(0) & mask;
+    let mut at: usize = hash_slot_as(
+      fnv1a_64(path.as_bytes()),
+      u64::try_from(mask).unwrap_or(u64::MAX),
+    );
     for _ in 0..self.slots.len() {
       let slot = *self.slots.get(at)?;
       if slot == EMPTY_SLOT {
@@ -633,7 +644,10 @@ impl PathTable {
     let Some(mask) = slots.len().checked_sub(1) else {
       return;
     };
-    let mut at = usize::try_from(fnv1a_64(path.as_bytes())).unwrap_or(0) & mask;
+    let mut at: usize = hash_slot_as(
+      fnv1a_64(path.as_bytes()),
+      u64::try_from(mask).unwrap_or(u64::MAX),
+    );
     for _ in 0..slots.len() {
       if let Some(slot) = slots.get_mut(at)
         && *slot == EMPTY_SLOT
@@ -3375,3 +3389,100 @@ mod children;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod path_table_hash_slot_tests {
+  use std::collections::BTreeSet;
+
+  use super::{CompactEntries, EMPTY_SLOT, PathEntry, PathTable, fnv1a_64, hash_slot_as};
+
+  /// Verifies 64 real Subversion paths hash above `u32::MAX` and spread across slots under
+  /// `hash_slot_as::<u32>` (`i686` model), and round-trip through live `PathTable::insert`/`get`.
+  fn assert_live_paths_spread_and_round_trip() {
+    let mut path_bytes = String::new();
+    let mut paths = Vec::new();
+    let mut table = PathTable::default();
+    let mut high_bit_count = 0_usize;
+    let mut slots_32 = BTreeSet::new();
+
+    for idx in 0..64_u32 {
+      let path = format!("/trunk/src/module_{idx:02}.rs");
+      let hash = fnv1a_64(path.as_bytes());
+      if hash > u64::from(u32::MAX) {
+        high_bit_count += 1;
+      }
+      let slot_32 = hash_slot_as::<u32>(hash, 63);
+      let slot_host: usize = hash_slot_as(hash, 63);
+      assert_eq!(usize::try_from(slot_32).unwrap(), slot_host);
+      slots_32.insert(slot_32);
+
+      let start = u32::try_from(path_bytes.len()).unwrap();
+      let len = u32::try_from(path.len()).unwrap();
+      path_bytes.push_str(&path);
+      paths.push(PathEntry {
+        start,
+        len,
+        history: CompactEntries::Empty,
+        shapes: CompactEntries::Empty,
+      });
+      table.insert(idx, &path_bytes, &paths);
+    }
+
+    assert!(
+      high_bit_count >= 50,
+      "non-vacuity: FNV-1a hashes exceed u32::MAX"
+    );
+    assert!(
+      slots_32.len() >= 24,
+      "high-bit FNV-1a hashes must spread across 32-bit slots instead of collapsing onto slot 0"
+    );
+    for (idx, entry) in paths.iter().enumerate() {
+      let path = entry.as_str(&path_bytes).unwrap();
+      assert_eq!(table.get(path, &path_bytes, &paths), Some(idx));
+    }
+    assert_eq!(table.get("/trunk/absent.rs", &path_bytes, &paths), None);
+  }
+
+  /// W9 sibling regression (`PathTable::{get,place}` 32-bit `i686` hash-slot narrowing):
+  /// Do: evaluate `hash_slot_as::<u32>` across explicit high-bit 64-bit hashes, verify 64 real
+  /// Subversion path FNV-1a hashes spread across slots under `W = u32` and round-trip through
+  /// `PathTable`, and confirm `PathTable::place` lands a single high-bit path directly at its
+  /// masked slot rather than slot `0`.
+  /// Expect: masking happens BEFORE narrowing so 32-bit (`i686`) builds preserve low masked bits
+  /// instead of collapsing onto slot `0`.
+  #[test]
+  fn path_table_masks_fnv1a_hash_before_narrowing_for_32bit_targets() {
+    let cases = [
+      (0xdead_beef_0000_002a_u64, 63_u64, 0x2a_u32),
+      (u64::MAX, 63, 63),
+      ((1_u64 << 63) | 0x15, 127, 0x15),
+      ((1_u64 << 32) | 0x07, 4095, 0x07),
+      (0xffff_ffff_8000_0001_u64, u64::from(u32::MAX), 0x8000_0001),
+      (0x1234_5678_9abc_def0_u64, 0, 0),
+    ];
+    for (hash, mask, expected) in cases {
+      assert_eq!(hash_slot_as::<u32>(hash, mask), expected);
+      assert_eq!(
+        hash_slot_as::<usize>(hash, mask),
+        usize::try_from(expected).unwrap()
+      );
+    }
+
+    assert_live_paths_spread_and_round_trip();
+
+    // Direct slot placement check on an empty 64-slot table for a path with high 64-bit FNV-1a
+    // bits and a non-zero masked slot.
+    let probe_path = "/trunk/src/module_00.rs";
+    let probe_hash = fnv1a_64(probe_path.as_bytes());
+    let expected_slot: usize = hash_slot_as(probe_hash, 63);
+    assert!(probe_hash > u64::from(u32::MAX));
+    assert_ne!(
+      expected_slot, 0,
+      "choose a probe path whose masked slot is non-zero"
+    );
+    let mut slots = vec![EMPTY_SLOT; 64];
+    PathTable::place(&mut slots, 7, probe_path);
+    assert_eq!(slots[expected_slot], 7);
+    assert_eq!(slots[0], EMPTY_SLOT);
+  }
+}

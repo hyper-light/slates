@@ -5724,6 +5724,32 @@ impl VerifyPool {
     None
   }
 
+  /// Awaits one event from either `target` or `self.out_rx`, returning `Some(output)` if `target`
+  /// completes or no live worker completions remain in flight, or `None` after applying one worker
+  /// completion so the caller loops to pump and refill workers.
+  async fn await_target_or_worker_step<F: core::future::Future>(
+    &mut self,
+    mut target: core::pin::Pin<&mut F>,
+  ) -> Option<F::Output> {
+    if self.total_in_flight() == 0 {
+      return Some(target.await);
+    }
+    let Some(out_rx) = self.out_rx.as_mut() else {
+      return Some(target.await);
+    };
+    match poll_target_or_worker(target.as_mut(), out_rx).await {
+      TargetOrWorker::Target(out) => Some(out),
+      TargetOrWorker::Worker(Ok(done)) => {
+        self.apply_worker_done(done);
+        None
+      }
+      TargetOrWorker::Worker(Err(_)) => {
+        self.out_rx = None;
+        Some(target.await)
+      }
+    }
+  }
+
   /// Awaits `target` (e.g. `SegmentPipeline` store landing or remote zstd chunk wave) while
   /// keeping remote verify workers fed via dual event-driven polling and cooperatively stealing
   /// tail verify items on shard 0 strictly within [`verify_worker_ceiling_ns`].
@@ -5738,7 +5764,9 @@ impl VerifyPool {
     let ceiling_ns =
       verify_worker_ceiling_ns(slates_rt::futures::step_ceiling_ns(), self.quantum_ns);
     loop {
-      let _ = self.pump();
+      if !self.pump() {
+        return target.await;
+      }
       if let Some(out) = poll_once(target.as_mut()).await {
         return out;
       }
@@ -5750,19 +5778,8 @@ impl VerifyPool {
       {
         return out;
       }
-      if self.total_in_flight() == 0 {
-        return target.await;
-      }
-      let Some(out_rx) = self.out_rx.as_mut() else {
-        return target.await;
-      };
-      match poll_target_or_worker(target.as_mut(), out_rx).await {
-        TargetOrWorker::Target(out) => return out,
-        TargetOrWorker::Worker(Ok(done)) => self.apply_worker_done(done),
-        TargetOrWorker::Worker(Err(_)) => {
-          self.out_rx = None;
-          return target.await;
-        }
+      if let Some(out) = self.await_target_or_worker_step(target.as_mut()).await {
+        return out;
       }
     }
   }
@@ -9224,12 +9241,27 @@ mod verify_pool_tests {
     id: slates_rt::shard::TaskId,
     target_tx: slates_rt::sync::Sender<u64>,
     res_rx: slates_rt::sync::ChannelReceiver<Option<u64>>,
+    poll_rx: slates_rt::sync::ChannelReceiver<bool>,
     worker_rxs: Vec<slates_rt::sync::ChannelReceiver<super::VerifySlice>>,
     out_tx: slates_rt::sync::Sender<VerifySliceDone>,
   }
 
+  /// Outcome of [`run_concurrent_await_while_pumping_and_stealing`].
+  struct ConcurrentTargetParkOutcome {
+    found_delta: u64,
+    stolen_delta: u64,
+    polls_a_idle: Vec<bool>,
+    polls_b_idle: Vec<bool>,
+    polls_a_worker: Vec<bool>,
+    worker0_refilled: usize,
+    out_a: Option<u64>,
+    out_b: Option<u64>,
+  }
+
   /// Spawns one concurrent `await_while_pumping_and_stealing(target_fut, true)` task over a manual
   /// 2-worker [`VerifyPool`] loaded with an 8-item batch (4 dispatched + 4 pending stealable slices).
+  /// Records `poll.is_pending()` for every poll so the driver can assert strictly one `Poll::Pending`
+  /// with zero self-wake (`yield_now()`) while `others_waiting()` is true and `stolen == 0`.
   fn spawn_concurrent_target_await_task(part: &ChangegroupPart) -> ConcurrentTargetTask {
     let batch = sample_changelog_batch(part);
     let item_cap = batch.iter().map(BatchWork::weight).max().unwrap_or(1);
@@ -9242,12 +9274,25 @@ mod verify_pool_tests {
     );
     let (target_tx, mut target_rx) = slates_rt::sync::channel::<u64>(1).expect("target channel");
     let (res_tx, res_rx) = slates_rt::sync::channel::<Option<u64>>(1).expect("res channel");
+    let (poll_tx, poll_rx) = slates_rt::sync::channel::<bool>(16).expect("poll channel");
     let id = slates_rt::futures::spawn(async move {
+      let mut first_poll = true;
       let target_fut = core::pin::pin!(target_rx.recv());
-      let outcome = pool
-        .await_while_pumping_and_stealing(target_fut, true)
-        .await
-        .ok();
+      let mut fut = core::pin::pin!(pool.await_while_pumping_and_stealing(target_fut, true));
+      let outcome = core::future::poll_fn(|cx| {
+        if first_poll {
+          first_poll = false;
+          assert!(
+            slates_rt::futures::others_waiting(),
+            "non-vacuity: concurrent await_while_pumping_and_stealing requires others_waiting() on first poll"
+          );
+        }
+        let poll = fut.as_mut().poll(cx);
+        let _ = poll_tx.try_send(poll.is_pending());
+        poll
+      })
+      .await
+      .ok();
       let _ = res_tx.try_send(outcome);
     })
     .expect("spawn target await task");
@@ -9255,9 +9300,19 @@ mod verify_pool_tests {
       id,
       target_tx,
       res_rx,
+      poll_rx,
       worker_rxs,
       out_tx,
     }
+  }
+
+  /// Drains all recorded `poll.is_pending()` observations currently buffered in `poll_rx`.
+  fn drain_poll_observations(poll_rx: &mut slates_rt::sync::ChannelReceiver<bool>) -> Vec<bool> {
+    let mut polls = Vec::new();
+    while let Ok(Some(is_pending)) = poll_rx.try_recv() {
+      polls.push(is_pending);
+    }
+    polls
   }
 
   /// Completes one dispatched slice from `worker_rxs[0]` and sends its completion to `out_tx`.
@@ -9305,23 +9360,28 @@ mod verify_pool_tests {
   /// task A via a worker completion and both tasks via their targets.
   async fn run_concurrent_await_while_pumping_and_stealing(
     part: ChangegroupPart,
-  ) -> (u64, u64, usize, Option<u64>, Option<u64>) {
+  ) -> ConcurrentTargetParkOutcome {
     let before_found = read_waiting_found();
     let before_stolen = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS);
     let mut task_a = spawn_concurrent_target_await_task(&part);
     let mut task_b = spawn_concurrent_target_await_task(&part);
 
-    // Give both tasks 200 turns with neither targets nor worker completions arriving; if
-    // `yield_after_steal` called `yield_now()` when `stolen == 0` under `others_waiting()` instead
-    // of parking in `poll_target_or_worker`, `waiting_found` would explode by `>= 400`.
+    // Give both tasks 200 turns with neither targets nor worker completions arriving.
+    // If `yield_after_steal` called `yield_now()` when `stolen == 0` under `others_waiting()`
+    // instead of returning `None` directly to `poll_target_or_worker`, each task would wake its
+    // own waker on poll 1 and observe 2 pending polls here instead of 1; a loop-level busy-spin
+    // would additionally inflate `waiting_found`.
     for _ in 0..200 {
       slates_rt::futures::yield_now().await;
     }
     let found_delta = read_waiting_found().saturating_sub(before_found);
     let stolen_delta = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS).saturating_sub(before_stolen);
+    let polls_a_idle = drain_poll_observations(&mut task_a.poll_rx);
+    let polls_b_idle = drain_poll_observations(&mut task_b.poll_rx);
 
-    // Wake task A via one worker completion and confirm `poll_target_or_worker` applies it and
-    // refills worker 0 back up to `VERIFY_WORKER_CREDITS` (2) before waking both targets.
+    // Wake task A via one worker completion and confirm `poll_target_or_worker` applies it,
+    // refills worker 0 back up to `VERIFY_WORKER_CREDITS` (2), and re-parks in a single poll
+    // without self-waking before waking both targets.
     assert!(
       complete_one_worker_slice(&mut task_a.worker_rxs, &task_a.out_tx),
       "worker 0 must hold an initial dispatched slice"
@@ -9329,7 +9389,8 @@ mod verify_pool_tests {
     for _ in 0..4 {
       slates_rt::futures::yield_now().await;
     }
-    let worker0_queued_after_refill = drain_worker_zero_slices(&mut task_a.worker_rxs);
+    let polls_a_worker = drain_poll_observations(&mut task_a.poll_rx);
+    let worker0_refilled = drain_worker_zero_slices(&mut task_a.worker_rxs);
 
     let _ = task_a.target_tx.try_send(42);
     let _ = task_b.target_tx.try_send(99);
@@ -9343,49 +9404,151 @@ mod verify_pool_tests {
     let out_b = task_b.res_rx.try_recv().ok().flatten().flatten();
     // Keep worker channels alive until both tasks have joined so `out_rx` stays open throughout.
     drop((task_a.out_tx, task_b.worker_rxs, task_b.out_tx));
-    (
+    ConcurrentTargetParkOutcome {
       found_delta,
       stolen_delta,
-      worker0_queued_after_refill,
+      polls_a_idle,
+      polls_b_idle,
+      polls_a_worker,
+      worker0_refilled,
       out_a,
       out_b,
-    )
+    }
   }
 
-  /// W9-HG-STEAL R2 polish (`await_while_pumping_and_stealing` / `yield_after_steal` parks when
-  /// `stolen == 0` under `others_waiting()`):
+  /// W9-HG-STEAL R2 polish (`await_while_pumping_and_stealing` / `yield_after_steal` parks on poll
+  /// 1 without self-waking when `stolen == 0` under `others_waiting()`):
   /// Do: spawn two concurrent `VerifyPool::await_while_pumping_and_stealing(target_fut, true)`
   /// tasks on shard 0 with pending stealable slices while targets and remote completions are held
   /// back across 200 cooperative driver yields, then deliver one worker completion to task A and
   /// resolve both targets.
-  /// Expect: both tasks steal `0` items and park cleanly in `poll_target_or_worker` so
-  /// `rt.waiting_found` stays strictly bounded (`<= 40`, vs `>= 400` if `yield_after_steal` spun
-  /// `yield_now()`), task A refills worker 0 back to `VERIFY_WORKER_CREDITS` (2) on worker wake,
-  /// and both tasks return their exact target values `(Some(42), Some(99))`.
+  /// Expect: on poll 1 both tasks observe `others_waiting() == true`, steal `0` items, skip
+  /// `yield_now()` in `yield_after_steal` (returning `Poll::Pending` without waking their own
+  /// waker: strictly `1` pending poll each across 200 turns instead of `2` under a spurious
+  /// `yield_now()`), and park cleanly in `poll_target_or_worker` (`rt.waiting_found <= 40`);
+  /// waking task A via a worker completion runs strictly `1` additional pending poll (again without
+  /// self-waking) and refills worker 0 back to `VERIFY_WORKER_CREDITS` (2); and both tasks return
+  /// their exact target values `(Some(42), Some(99))`.
   #[test]
   fn w9_hg_verify_pool_concurrent_await_while_pumping_and_stealing_parks_without_spinning() {
     let part = linear_part(8);
     let daemon = verify_test_daemon("w9-target-park", 4);
-    let (found_delta, stolen_delta, worker0_refilled, out_a, out_b) =
-      crate::test_store::run_on_first(
-        &daemon,
-        move || run_concurrent_await_while_pumping_and_stealing(part.clone()),
-        std::time::Duration::from_secs(30),
-      );
+    let outcome = crate::test_store::run_on_first(
+      &daemon,
+      move || run_concurrent_await_while_pumping_and_stealing(part.clone()),
+      std::time::Duration::from_secs(30),
+    );
     daemon.stop();
-    assert_eq!((out_a, out_b), (Some(42), Some(99)));
+    assert_eq!((outcome.out_a, outcome.out_b), (Some(42), Some(99)));
     assert_eq!(
-      stolen_delta, 0,
+      outcome.stolen_delta, 0,
       "concurrent tasks under others_waiting() must steal 0 items before parking"
     );
     assert_eq!(
-      worker0_refilled,
+      (&outcome.polls_a_idle, &outcome.polls_b_idle),
+      (&vec![true], &vec![true]),
+      "await_while_pumping_and_stealing must return Poll::Pending without waking its own waker when others_waiting() && stolen == 0"
+    );
+    assert_eq!(
+      outcome.polls_a_worker,
+      vec![true],
+      "post-worker-completion loop iteration must re-park in 1 pending poll without self-waking"
+    );
+    assert_eq!(
+      outcome.worker0_refilled,
       super::VERIFY_WORKER_CREDITS,
       "poll_target_or_worker must wake on worker completion and refill worker 0 to full credit"
     );
     assert!(
-      found_delta <= 40,
-      "concurrent await_while_pumping_and_stealing must park in poll_target_or_worker instead of spinning: rt.waiting_found delta={found_delta}"
+      outcome.found_delta <= 40,
+      "concurrent await_while_pumping_and_stealing must park in poll_target_or_worker without loop spinning: rt.waiting_found delta={}",
+      outcome.found_delta
+    );
+  }
+
+  /// Target future that returns `Poll::Pending` on its first poll and `Poll::Ready(value)` on its
+  /// second poll, driving `await_while_pumping_and_stealing` past `poll_once(target)` into the
+  /// steal/park path without blocking.
+  struct PendingOnceTarget {
+    pending: bool,
+    value: u64,
+  }
+
+  impl core::future::Future for PendingOnceTarget {
+    type Output = u64;
+
+    fn poll(
+      mut self: core::pin::Pin<&mut Self>,
+      _cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<u64> {
+      if self.pending {
+        self.pending = false;
+        return core::task::Poll::Pending;
+      }
+      core::task::Poll::Ready(self.value)
+    }
+  }
+
+  /// Polls `pool.await_while_pumping_and_stealing(PendingOnceTarget, true)` twice with a no-op
+  /// waker, asserting poll 1 returns `Poll::Pending` and poll 2 returns `Poll::Ready(expected)`.
+  fn poll_await_target_pending_once(pool: &mut VerifyPool, expected: u64) {
+    let target = core::pin::pin!(PendingOnceTarget {
+      pending: true,
+      value: expected,
+    });
+    let mut fut = core::pin::pin!(pool.await_while_pumping_and_stealing(target, true));
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    assert!(
+      fut.as_mut().poll(&mut cx).is_pending(),
+      "first poll must return Poll::Pending directly from target.await"
+    );
+    assert_eq!(
+      fut.as_mut().poll(&mut cx),
+      core::task::Poll::Ready(expected),
+      "second poll must resolve directly from target.await"
+    );
+  }
+
+  /// W9-HG-STEAL R1 P5 (`await_while_pumping_and_stealing` fail-fast on closed pool):
+  /// Do: load two live 2-worker pools with pending stealable slices; close `out_tx` on pool (a),
+  /// and drop `worker_rxs` while worker 0 has free credit on pool (b); then drive
+  /// `await_while_pumping_and_stealing(target, true)` over a target pending on poll 1.
+  /// Expect: both pools detect `!self.pump()` on entry, skip `steal_while_target_pending` with
+  /// strictly `0` wasted steals (`pending_slices.len()` unchanged), and finish via `target.await`.
+  #[test]
+  fn w9_hg_verify_pool_await_while_pumping_and_stealing_fails_fast_when_closed() {
+    let part = linear_part(8);
+    let batch_a = sample_changelog_batch(&part);
+    let item_cap = batch_a.iter().map(BatchWork::weight).max().unwrap_or(1);
+
+    let (mut pool_a, _worker_rxs_a, out_tx_a) = manual_pool_with_two_workers();
+    pool_a.quantum_slice_bytes = item_cap;
+    pool_a.enqueue_batch(batch_a, None, None);
+    let pending_a = pool_a.pending_slices.len();
+    assert!(pending_a > 0 && pool_a.stealable_slice_pos().is_some());
+    drop(out_tx_a);
+    poll_await_target_pending_once(&mut pool_a, 77);
+    assert!(pool_a.out_rx.is_none());
+    assert_eq!(
+      pool_a.pending_slices.len(),
+      pending_a,
+      "closed out_rx must skip steal_while_target_pending with 0 wasted steals"
+    );
+
+    let batch_b = sample_changelog_batch(&part);
+    let (mut pool_b, worker_rxs_b, _out_tx_b) = manual_pool_with_two_workers();
+    pool_b.quantum_slice_bytes = item_cap;
+    pool_b.enqueue_batch(batch_b, None, None);
+    let pending_b = pool_b.pending_slices.len();
+    assert!(pending_b > 0 && pool_b.stealable_slice_pos().is_some());
+    pool_b.workers[0].in_flight = 0;
+    drop(worker_rxs_b);
+    poll_await_target_pending_once(&mut pool_b, 88);
+    assert_eq!(
+      pool_b.pending_slices.len(),
+      pending_b,
+      "closed worker channel must skip steal_while_target_pending with 0 wasted steals"
     );
   }
 }
