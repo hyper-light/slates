@@ -3964,10 +3964,58 @@ async fn taking_begun(
   Some(sized.map(|()| taking))
 }
 
-/// A slice's wants of the node's changeset store answered (a file delta's base landed before the push, A-767 C1);
-/// `None` where the intake or the store went away.
-async fn store_wants_answered(taking: &mut Taking, repository: RepositoryId) -> Option<()> {
+/// Syncs buffered segments once when `intake` wants a delta base whose rows are not yet published
+/// in `store.rows` (because an earlier buffered segment of this push was evicted from RAM). Leaves
+/// already-synced bases untouched with zero extra flush barriers (S7a).
+async fn sync_if_buffered_want_missing(
+  intake: &Intake,
+  repository: RepositoryId,
+  run: &mut super::hg_run::Run,
+) -> Option<()> {
+  use slates_hg::render::{StoreWants, Want};
+  if !run.has_unsynced_segments() {
+    return Some(());
+  }
+  let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
+    return Some(());
+  };
+  let missing = match intake.wants() {
+    Some(Want::Rows { logs }) => {
+      let asked: Vec<(Vec<u8>, Vec<Vec<u8>>)> = logs
+        .iter()
+        .map(|(log, nodes)| {
+          (
+            log.clone(),
+            nodes.iter().map(|node| node.to_vec()).collect(),
+          )
+        })
+        .collect();
+      let found = disk
+        .texts_by_tool(u128::from_be_bytes(repository.bytes), asked)
+        .await
+        .ok()?;
+      found.iter().any(|log| log.iter().any(Option::is_none))
+    }
+    Some(Want::Texts { .. } | Want::Chunks { .. }) => true,
+    None => false,
+  };
+  if missing {
+    disk.sync().await.ok()?;
+    run.note_synced();
+  }
+  Some(())
+}
+
+/// A slice's wants of the node's changeset store answered (a file delta's base landed before the
+/// push or in an earlier buffered segment of this push, A-767 C1 / S7a); `None` where the intake
+/// or the store went away.
+async fn store_wants_answered(
+  taking: &mut Taking,
+  repository: RepositoryId,
+  run: &mut super::hg_run::Run,
+) -> Option<()> {
   let intake = taking.intake.as_mut()?;
+  sync_if_buffered_want_missing(intake, repository, run).await?;
   vcs_store::hg_view::answer_store_wants(intake, repository)
     .await
     .then_some(())
@@ -4188,7 +4236,7 @@ async fn settle_serial_outcome(
       if let Err(outcome) = flush_segment(in_flight, taking, room, run).await? {
         return Some(Err(outcome));
       }
-      store_wants_answered(taking, repository).await?;
+      store_wants_answered(taking, repository, run).await?;
       Some(Ok(false))
     }
     Ok(Stepped::Wanted(range)) => Some(Err(intake_outcome(&whole_wanted(&[], range)))),

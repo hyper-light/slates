@@ -1531,6 +1531,29 @@ fn landed_refused(refused: LandedRefused) -> HomeReadRefused {
   HomeReadRefused::NotBroughtBack(refused)
 }
 
+/// Reads one piece of a landed pack at `offset`, syncing buffered store landings once if the
+/// pack's `P` row is not yet published in `store.rows` (S7a: a buffered push segment let go from
+/// RAM before its push's final `sync()`).
+async fn read_landed_piece(
+  disk: &slates_store::owner::StoreHandle,
+  at: LandedAt,
+  offset: u64,
+) -> Result<Vec<u8>, LandedRefused> {
+  match disk.piece(at.pack.0, at.len, offset).await {
+    Ok(Some(piece)) => Ok(piece),
+    Ok(None) => {
+      let _ = disk.sync().await;
+      disk
+        .piece(at.pack.0, at.len, offset)
+        .await
+        .ok()
+        .flatten()
+        .ok_or(LandedRefused::PackUnread)
+    }
+    Err(_) => Err(LandedRefused::PackUnread),
+  }
+}
+
 /// The `len` bytes of a window where `at` says it lies on the node's store `disk`, read a piece at a time: refused
 /// `PackUnread` where the store refuses or answers short, or the heap refuses room for them.
 async fn landed_bytes(
@@ -1545,12 +1568,7 @@ async fn landed_bytes(
   let end = at.offset.saturating_add(len);
   let mut offset = at.offset;
   while offset < end {
-    let piece = disk
-      .piece(at.pack.0, at.len, offset)
-      .await
-      .ok()
-      .flatten()
-      .ok_or(LandedRefused::PackUnread)?;
+    let piece = read_landed_piece(disk, at, offset).await?;
     if piece.is_empty() {
       return Err(LandedRefused::PackUnread);
     }

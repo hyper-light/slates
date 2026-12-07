@@ -257,6 +257,9 @@ pub(crate) struct Run {
   /// The latest ticket of each home shard its objects were kept on, this node's and each remote home's, waited on once
   /// before its entry names them ([`list_landed`]; group commit per shard). Bounded by its homes' shards.
   tickets: crate::vcs_store::homes::Barrier,
+  /// Whether one or more segments in this run landed buffered without a following `disk.sync()` yet
+  /// (S7a): consulted on mid-push `Stepped::Store` reads so intra-push bases sync only when missing.
+  unsynced_segments: bool,
   /// Whether it is settled.
   settled: bool,
 }
@@ -273,6 +276,7 @@ impl Run {
       entries: Vec::new(),
       attempt: crate::vcs_store::homes::AttemptHolds::default(),
       tickets: crate::vcs_store::homes::Barrier::default(),
+      unsynced_segments: false,
       settled: false,
     }
   }
@@ -282,6 +286,17 @@ impl Run {
     self.contents.extend_from_slice(contents);
     self.landed_at(entry.sequence);
     self.entries.push(entry);
+    self.unsynced_segments = true;
+  }
+
+  /// Whether this run has buffered segments whose rows may not yet be published in `store.rows`.
+  pub(crate) fn has_unsynced_segments(&self) -> bool {
+    self.unsynced_segments
+  }
+
+  /// Records that `StoreHandle::sync` has published all buffered segments landed so far.
+  pub(crate) fn note_synced(&mut self) {
+    self.unsynced_segments = false;
   }
 
   /// Notes changeset `sequence` of the run landed (a segment's, or its list's): forgotten with the run if no entry names
@@ -695,13 +710,11 @@ impl HeldSegment {
     }
   }
 
-  /// Lands it on the node's store through the store's sliced landing: each section a piece at a time
-  /// (`slates_store::store::PIECE_BYTES`) read from the origin's content store into one buffer each part hands back, as
-  /// git's push lands its pack (`git_push::landed_in_pieces`); committed, answered once durable. A piece the content store
-  /// no longer holds refuses it (`StoreError::NotStaged`).
-  pub(crate) async fn landed(
+  /// Opens a sliced landing on `self.disk` and streams all three sections (`Record`, `Payload`,
+  /// `Texts`) in [`slates_store::store::PIECE_BYTES`] slices from the origin's content store.
+  async fn stream_open(
     &self,
-  ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  ) -> Result<slates_store::owner::SlicedLanding, slates_store::owner::OwnerError> {
     use slates_store::store::PIECE_BYTES;
     let mut header = self.header;
     /// Format: a segment's sections: its record, its payload and its texts.
@@ -731,7 +744,35 @@ impl HeldSegment {
         buffer = open.part(buffer).await?;
       }
     }
-    open.commit().await
+    Ok(open)
+  }
+
+  /// Lands it on the node's store through `FORMAT = 4` buffered sliced landing (S7a / A-957):
+  /// streams each section in [`slates_store::store::PIECE_BYTES`] pieces and commits via
+  /// [`slates_store::owner::SlicedLanding::commit_buffered`] with zero per-segment `F_FULLFSYNC`
+  /// barriers, deferring the durability flush to [`list_landed`]. When the store's bounded
+  /// pending-buffered metadata queue (`Sizing::memory`) fills, flushes once via
+  /// [`StoreHandle::sync`] and retries buffered (falling back to synchronous commit only if this
+  /// single segment alone exceeds `Sizing::memory`).
+  pub(crate) async fn landed(
+    &self,
+  ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+    let open = self.stream_open().await?;
+    match open.commit_buffered().await {
+      Ok(located) => Ok(located),
+      Err(error) if is_buffered_queue_limit(&error) => {
+        self.disk.sync().await?;
+        let retry = self.stream_open().await?;
+        match retry.commit_buffered().await {
+          Ok(located) => Ok(located),
+          Err(retry_err) if is_buffered_queue_limit(&retry_err) => {
+            self.stream_open().await?.commit().await
+          }
+          Err(retry_err) => Err(retry_err),
+        }
+      }
+      Err(error) => Err(error),
+    }
   }
 
   /// Gives back the origin's holds of its sections (`vcs_store::put_names`'), a slice a turn where they `landed`
@@ -905,12 +946,50 @@ pub(crate) async fn homed_for(
   Some((outcome, homed.bytes))
 }
 
-/// `run`'s segment list ([`record::write_segment_list`]) homed in the region and landed on the node's store as a
-/// changeset of its own at its repository's next sequence, its one `Record` keyed by identity (main 01a20182's
-/// correction 3 of ruling R: never held for the region past its landing, so nothing grows with the history), then let go
-/// at its home as a segment's sections are. The list's identity, length and sequence, for the register's record
-/// ([`record::write_homed_run_reference`]); refused where no segment landed, its homing fell short or the store refused
-/// it. None when the shard's state is gone.
+/// Whether `error` is a store engine refusal (such as `PendingBuffered` reaching `Sizing::memory`
+/// during a buffered commit).
+fn is_buffered_queue_limit(error: &slates_store::owner::OwnerError) -> bool {
+  matches!(
+    error,
+    slates_store::owner::OwnerError::Store(slates_store::store::StoreError::Engine(_))
+  )
+}
+
+/// Appends the push's segment list record buffered onto `disk`, flushing once and retrying if
+/// `PendingBuffered` had no room left for the list record itself.
+async fn land_list_buffered(
+  disk: &StoreHandle,
+  header: Header,
+  bytes: Vec<u8>,
+  entries: &[record::SegmentEntry],
+) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  match disk
+    .land_buffered(header, vec![(SectionKind::Record, bytes)])
+    .await
+  {
+    Ok(located) => Ok(located),
+    Err(error) if is_buffered_queue_limit(&error) => {
+      disk.sync().await?;
+      let retry = record::write_segment_list(entries).ok_or(
+        slates_store::owner::OwnerError::Store(slates_store::store::StoreError::BadRow),
+      )?;
+      disk
+        .land_buffered(header, vec![(SectionKind::Record, retry)])
+        .await
+    }
+    Err(error) => Err(error),
+  }
+}
+
+/// `run`'s segment list ([`record::write_segment_list`]) homed in the region and landed buffered on
+/// the node's store as a changeset of its own at its repository's next sequence, followed by one
+/// single [`StoreHandle::sync`] durability barrier covering every buffered segment and the list
+/// itself (S7a / A-957). Its one `Record` is keyed by identity (main 01a20182's correction 3 of
+/// ruling R: never held for the region past its landing, so nothing grows with the history), then
+/// let go at its home as a segment's sections are. The list's identity, length and sequence, for
+/// the register's record ([`record::write_homed_run_reference`]); refused where no segment landed,
+/// its homing fell short, or the store refused the buffered landing or durability barrier. None
+/// when the shard's state is gone.
 pub(crate) async fn list_landed(
   run: &mut Run,
   repository: RepositoryId,
@@ -942,21 +1021,26 @@ pub(crate) async fn list_landed(
     time_ns: slates_rt::futures::now_ns(),
     sections: 0,
   };
-  let landed = disk.land(header, vec![(SectionKind::Record, bytes)]).await;
-  let shards = crate::state::with_state(|state| {
-    if landed.is_err() {
-      return Err(ListUnlanded::StoreRefused);
-    }
-    run.landed_at(sequence);
+  if land_list_buffered(&disk, header, bytes, &run.entries)
+    .await
+    .is_err()
+  {
+    return Some(Err(ListUnlanded::StoreRefused));
+  }
+  // Track the list sequence immediately so a failed sync or homing barrier forgets it cleanly.
+  run.landed_at(sequence);
+  // Single durability barrier covering all buffered segments and the segment list before any
+  // home barrier, `Db` `HgPush` commit, or client acknowledgement (S7a / A-957).
+  if disk.sync().await.is_err() {
+    return Some(Err(ListUnlanded::StoreRefused));
+  }
+  run.note_synced();
+  let origin = crate::state::with_state(|state| {
     state.count(LIST_RECORD_BYTES, len);
     let shards = state.shards.clone();
     crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
-    Ok(state.shard)
+    state.shard
   })?;
-  let origin = match shards {
-    Ok(origin) => origin,
-    Err(unlanded) => return Some(Err(unlanded)),
-  };
   // The one barrier (A-727's rule, group commit per shard): every object the record will name, through its list, durable
   // at every home, each home shard's latest ticket published (this node's each at its shard, a remote home's by one
   // exchange), before the record is written.
