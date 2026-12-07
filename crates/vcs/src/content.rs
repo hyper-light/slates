@@ -706,16 +706,21 @@ pub struct ParallelWindowHasher {
 
 impl ParallelWindowHasher {
   /// Begins wave-paced window hashing of non-empty `bytes` at `window` bytes per window.
-  /// Returns `None` if `bytes` is empty or `window` is zero.
-  pub fn new(bytes: Vec<u8>, window: usize) -> Option<Self> {
-    let window = NonZeroUsize::new(window)?.get();
+  /// Returns `Err(bytes)` preserving the original buffer if `bytes` is empty, `window` is zero,
+  /// or `HasherStamp::next()` is exhausted.
+  pub fn new(bytes: Vec<u8>, window: usize) -> Result<Self, Vec<u8>> {
+    let Some(window) = NonZeroUsize::new(window).map(NonZeroUsize::get) else {
+      return Err(bytes);
+    };
     if bytes.is_empty() {
-      return None;
+      return Err(bytes);
     }
-    let stamp = HasherStamp::next()?;
+    let Some(stamp) = HasherStamp::next() else {
+      return Err(bytes);
+    };
     let window_count = bytes.len().div_ceil(window);
     let use_hazmat = is_blake3_subtree_window(window);
-    Some(Self {
+    Ok(Self {
       stamp,
       bytes,
       window,
@@ -805,20 +810,27 @@ impl ParallelWindowHasher {
   }
 
   /// Finalizes all committed windows into a contiguous [`HashedWindows`], merging BLAKE3 subtree
-  /// chaining values without re-hashing the bytes. Returns `None` if any window is missing.
-  pub fn finish(self) -> Option<HashedWindows> {
+  /// chaining values without re-hashing the bytes. Returns `Err(bytes)` preserving the original
+  /// buffer if any window is missing or subtree merging fails.
+  pub fn finish(self) -> Result<HashedWindows, Vec<u8>> {
     if self.window_ids.len() != self.window_count || self.dispatched != self.window_count {
-      return None;
+      return Err(self.bytes);
     }
     let identity = if self.window_ids.len() == 1 {
-      self.window_ids.first().copied()?
+      let Some(id) = self.window_ids.first().copied() else {
+        return Err(self.bytes);
+      };
+      id
     } else if let Some(cvs) = self.subtree_cvs {
-      merge_blake3_cvs(cvs)?
+      let Some(id) = merge_blake3_cvs(cvs) else {
+        return Err(self.bytes);
+      };
+      id
     } else {
       ContentId::of(&self.bytes)
     };
     let len = self.bytes.len();
-    Some(HashedWindows {
+    Ok(HashedWindows {
       backing: WindowBacking::Contiguous(self.bytes),
       len,
       identity,
@@ -6079,11 +6091,25 @@ mod tests {
   }
 
   /// Asserts that `ParallelWindowHasher` atomically refuses empty/zero inputs, cross-hasher stamp
-  /// mismatches, wrong-length or reordered batches, concurrent uncommitted calls, and early finish.
+  /// mismatches, wrong-length or reordered batches, concurrent uncommitted calls, and early finish,
+  /// returning the exact original `Vec<u8>` buffer without reallocation on `new`/`finish` errors.
   fn assert_parallel_window_hasher_hostile_rejections() {
     let w = blake3::CHUNK_LEN;
-    let mut a = ParallelWindowHasher::new(patterned(3 * w + 5), w).unwrap();
+    let payload_a = patterned(3 * w + 5);
+    let mut a = ParallelWindowHasher::new(payload_a.clone(), w).unwrap();
+    let a_owned = patterned(3 * w + 5);
+    let a_owned_ptr = a_owned.as_ptr() as usize;
+    let a_early = ParallelWindowHasher::new(a_owned, w).unwrap();
     let mut b = ParallelWindowHasher::new(patterned(3 * w + 5), w).unwrap();
+    let zero_window_buf = vec![1u8; w];
+    let zero_window_ptr = zero_window_buf.as_ptr() as usize;
+    let zero_window_err = ParallelWindowHasher::new(zero_window_buf, 0).unwrap_err();
+    assert_eq!(zero_window_err.as_ptr() as usize, zero_window_ptr);
+    assert_eq!(zero_window_err, vec![1u8; w]);
+    assert_eq!(
+      ParallelWindowHasher::new(Vec::new(), w).unwrap_err(),
+      Vec::<u8>::new()
+    );
     let zero_batch = a.next_batch(0);
     let batch_a = a.next_batch(2).unwrap();
     let double_batch = a.next_batch(1);
@@ -6092,8 +6118,6 @@ mod tests {
     let digests_a: Vec<WindowDigest> = batch_a.into_iter().map(WindowWork::hash).collect();
     let digests_b: Vec<WindowDigest> = batch_b.into_iter().map(WindowWork::hash).collect();
     let rejected = (
-      ParallelWindowHasher::new(Vec::new(), w).is_none(),
-      ParallelWindowHasher::new(vec![1u8; w], 0).is_none(),
       zero_batch.is_none(),
       double_batch.is_none(),
       in_place_while_busy.is_none(),
@@ -6101,12 +6125,13 @@ mod tests {
       a.commit_batch(vec![digests_a[0]]).is_none(),
       a.commit_batch(vec![digests_a[1], digests_a[0]]).is_none(),
       a.commit_batch(digests_a).is_some(),
-      a.finish().is_none(),
     );
-    assert_eq!(
-      rejected,
-      (true, true, true, true, true, true, true, true, true, true)
-    );
+    assert_eq!(rejected, (true, true, true, true, true, true, true));
+    let returned_a = a.finish().unwrap_err();
+    assert_eq!(returned_a, payload_a);
+    let returned_early = a_early.finish().unwrap_err();
+    assert_eq!(returned_early.as_ptr() as usize, a_owned_ptr);
+    assert_eq!(returned_early, payload_a);
   }
 
   /// A-951 (`s5-r1-claude` [P4]): Do: hash single- and multi-window inputs (power-of-two and

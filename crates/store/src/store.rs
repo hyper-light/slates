@@ -176,7 +176,7 @@ const MIN_STORE_EXTENTS: u64 = 5;
 /// bounding [`has_non_seal_rows`] to O(1) time and RAM.
 const SEAL_CHECK_SCAN_LIMIT: usize = 2;
 /// What names the pending-buffered landing queue's refusal at its memory bound.
-const BUFFERED_LANDINGS: &str = "buffered store landings";
+pub const BUFFERED_LANDINGS: &str = "buffered store landings";
 
 /// What the store may hold, from its caller: the memory its shard lends it and the disk its grant allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +228,22 @@ pub enum StoreError {
   Unopened(Box<str>),
   /// The operating system random source refused to generate the store's per-store seal.
   SealRng,
+}
+
+impl StoreError {
+  /// Whether this error is the pending-buffered landing queue's memory-bound refusal
+  /// (`mantle_engine::error::Error::LimitExceeded { what: BUFFERED_LANDINGS, .. }`), signaling
+  /// that flushing pending buffered landings via a synchronous landing can clear the queue.
+  #[must_use]
+  pub fn is_buffered_queue_limit(&self) -> bool {
+    matches!(
+      self,
+      Self::Engine(mantle_engine::error::Error::LimitExceeded {
+        what: BUFFERED_LANDINGS,
+        ..
+      })
+    )
+  }
 }
 
 impl fmt::Display for StoreError {
@@ -6094,5 +6110,27 @@ mod keyed_spill_tests {
     let refused = harness.try_land_buffered(1, &payload, 120);
     assert!(matches!(refused, Err(StoreError::BadRow)));
     assert_eq!(harness.log.buffered_end(), end_before);
+  }
+
+  /// W7-HG-PUSH (R1 P4): Do: check `StoreError::is_buffered_queue_limit` against buffered-queue
+  /// `LimitExceeded`, a distinct engine `LimitExceeded`, non-limit engine errors, and non-engine
+  /// store errors.
+  /// Expect: returns `true` only for `LimitExceeded { what: BUFFERED_LANDINGS, .. }`.
+  #[test]
+  fn is_buffered_queue_limit_matches_only_buffered_landings_limit() {
+    let buffered_limit = StoreError::Engine(mantle_engine::error::Error::LimitExceeded {
+      what: BUFFERED_LANDINGS,
+      limit: 4096,
+    });
+    let other_limit = StoreError::Engine(mantle_engine::error::Error::LimitExceeded {
+      what: "extents",
+      limit: 16,
+    });
+    let invalid = StoreError::Engine(mantle_engine::error::Error::InvalidArgument { what: "bad" });
+    assert!(buffered_limit.is_buffered_queue_limit());
+    assert!(!other_limit.is_buffered_queue_limit());
+    assert!(!invalid.is_buffered_queue_limit());
+    assert!(!StoreError::NotStaged.is_buffered_queue_limit());
+    assert!(!StoreError::BadRow.is_buffered_queue_limit());
   }
 }

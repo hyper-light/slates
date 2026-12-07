@@ -646,14 +646,14 @@ async fn prepare_bytes(origin: u16, shards: &[u16], bytes: Vec<u8>) -> Option<Pr
   if bytes.len() <= window {
     return Some(PreparedHome::Hashed(slates_vcs::Hashed::of(bytes)));
   }
-  let mut hasher = slates_vcs::content::ParallelWindowHasher::new(bytes, window)?;
+  let mut hasher = slates_vcs::content::ParallelWindowHasher::new(bytes, window).ok()?;
   let wave_windows = parallel_wave_windows(hasher.window_count(), shards.len(), window);
   if wave_windows >= PARALLEL_WAVE_MIN {
     hash_waves_parallel(origin, shards, &mut hasher, wave_windows, quantum_ns).await?;
   } else {
     hash_in_place_paced(&mut hasher, quantum_ns).await?;
   }
-  Some(PreparedHome::Windows(hasher.finish()?))
+  Some(PreparedHome::Windows(hasher.finish().ok()?))
 }
 
 /// Keeps the object `bytes` on this shard, its home, held once more for its sender (cut at the store's windows, named by

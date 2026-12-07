@@ -129,3 +129,30 @@ fn a_refused_fork_leaves_the_index_and_the_store_as_they_were() {
   assert_eq!(index.len(&store, Log::Changelog), 0);
   assert_eq!(store.len(), 0, "a refused fork kept a hold");
 }
+
+/// W7-HG-PUSH (R1 P3): Do: run `PrehashedBytes::hash_for_store` across empty, single-window,
+/// non-subtree-window, zero-window, and multi-window inputs.
+/// Expect: every case preserves exact owned bytes and bit-exact BLAKE3 identity (zero truncation).
+#[test]
+fn w7_prehashed_bytes_hash_for_store_preserves_bytes_and_identity() {
+  let subtree = blake3::CHUNK_LEN * 4;
+  let cases = [
+    (Vec::new(), subtree, false),
+    (vec![0x11u8; 64], 0, false),
+    (vec![0x22u8; subtree], subtree, false),
+    (vec![0x33u8; subtree * 2 + 13], 3000, false),
+    (vec![0x44u8; subtree * 3 + 7], subtree, true),
+  ];
+  for (payload, window, expect_windows) in cases {
+    let oracle = slates_vcs::ContentId(*blake3::hash(&payload).as_bytes());
+    let expected_len = payload.len();
+    let hashed = super::PrehashedBytes::hash_for_store(payload.clone(), window);
+    assert_eq!(
+      matches!(hashed, super::PrehashedBytes::Windows(_)),
+      expect_windows
+    );
+    assert_eq!(hashed.identity(), oracle);
+    assert_eq!(hashed.len(), expected_len);
+    assert_eq!(hashed.into_bytes(), payload);
+  }
+}

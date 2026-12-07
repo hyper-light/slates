@@ -1159,6 +1159,9 @@ impl Drop for PendingListLand {
     }
     #[cfg(test)]
     release_list_land(self.sequence);
+    // Only let go as landed and forget when `disk.land` wrote the list (`true`); when it returned
+    // `false`, no store row exists and `run.abandon` / `AttemptHolds::drop` releases the homed
+    // list object.
     if let Ok(Some(true)) = self.outcome.try_recv() {
       let identity = self.identity;
       let _ = crate::state::with_state(|state| {
@@ -1227,6 +1230,8 @@ pub(crate) async fn start_list_landed(
       .land(header, vec![(SectionKind::Record, bytes)])
       .await
       .is_ok();
+    // When `disk.land` returned `false`, no store row exists and `run.abandon` /
+    // `AttemptHolds::drop` releases the homed list object.
     if out_tx.try_send(ok).is_err() && ok {
       let _ = crate::state::with_state(|state| {
         let shards = state.shards.clone();

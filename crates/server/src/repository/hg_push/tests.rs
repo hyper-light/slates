@@ -5412,3 +5412,493 @@ fn w7_hg_push_workbuild_store_read_settles_pending_list_land() {
     "concurrent loser must answer ERROR:PUSHRACED, never ERROR:ABORT"
   );
 }
+
+/// Builds one real pinned `HeldSegment` with a `KeptText` entry so landing it onto `slates-store`
+/// writes `C`, `P`, and `T` rows under a freshly allocated repository sequence.
+fn w7_make_held_segment(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  path: &[u8],
+  node: Node,
+  tag: u8,
+) -> super::super::hg_run::HeldSegment {
+  let written = vec![tag; 64];
+  let payload = vec![tag.wrapping_add(1); 128];
+  let payload_len = u64::try_from(payload.len()).unwrap();
+  let segment = slates_hg::push::intake::PushSegment {
+    slice: 0..payload_len,
+    ranges: Vec::new(),
+    texts: vec![slates_hg::push::intake::KeptText {
+      path: path.to_vec(),
+      node,
+      identity: *blake3::hash(&payload).as_bytes(),
+      len: payload_len,
+      base: None,
+      place: 0..payload_len,
+    }],
+    charged: payload_len,
+    contents: Vec::new(),
+  };
+  let places: Vec<core::ops::Range<u64>> = core::iter::once(0..payload_len).collect();
+  super::super::hg_run::segment_held(state, repository, &segment, (written, (payload, places)))
+    .expect("daemon holds a changeset store")
+    .expect("segment_held puts and pins all three sections")
+}
+
+/// W7-HG-PUSH (R1 P3): Do: land a real segment buffered via `land_held_buffered`, place the
+/// completed `(held, true)` unread in `SegmentPipeline::out_rx`, and drop `SegmentPipeline`; also
+/// place an unlanded `(held_err, false)` unread in a second `SegmentPipeline::out_rx` and drop it.
+/// Expect: dropping the first `SegmentPipeline` releases its RAM holds and spawns `held.forget()`,
+/// incrementing `RUN_ROWS_FORGOTTEN >= 3` with zero orphaned `C`/`P`/`T` rows left after
+/// `disk.sync()`, and dropping the second releases its RAM holds and increments `SEGMENTS_UNLANDED`
+/// by 1 without forgetting unrelated rows.
+#[test]
+fn w7_hg_segment_pipeline_drop_forgets_unread_completed_segment() {
+  let daemon = w7_stored_daemon("w7-segpipe-drop", 2);
+  let outcome = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      use crate::repository::svn_commit::tests::on;
+      let hg = Hg::made("w7-segpipe-drop").await;
+      let disk = on(|state| state.vcs_disk.clone()).expect("stored daemon has vcs_disk");
+      let repo_u128 = u128::from_be_bytes(hg.repository.bytes);
+      let orphan_path = b"orphan-segpipe.txt";
+      let orphan_node: Node = [0xAB; 20];
+
+      // Case 1: `(held_ok, true)` sitting unread in `out_rx` when `SegmentPipeline` drops.
+      let held_ok =
+        on(|state| w7_make_held_segment(state, hg.repository, orphan_path, orphan_node, 0x31));
+      let seq_ok = held_ok.entry().sequence;
+      let record_ok_id = held_ok.sections()[0].1.0;
+      super::land_held_buffered(&disk, hg.repository, &held_ok)
+        .await
+        .expect("buffered segment landing succeeds");
+
+      let before_ok = on(|state| {
+        (
+          counted(state, super::super::hg_run::RUN_ROWS_FORGOTTEN),
+          counted(state, super::super::hg_run::RUN_ROWS_UNFORGOTTEN),
+          counted(state, super::super::hg_run::SEGMENTS_UNLANDED),
+        )
+      });
+      let (out_tx, out_rx) = slates_rt::sync::channel(super::SEGMENT_PIPELINE_DEPTH).unwrap();
+      out_tx.try_send((held_ok, true)).unwrap();
+      let pipeline = super::SegmentPipeline {
+        in_tx: None,
+        out_rx: Some(out_rx),
+        pending: std::collections::VecDeque::new(),
+        in_flight_bytes: 0,
+      };
+      drop(pipeline);
+      drop(out_tx);
+      // Let the detached `held.forget()` submit its `Forget` before `disk.sync()` (FIFO queue),
+      // then yield so `held.forget()` records `RUN_ROWS_FORGOTTEN`.
+      slates_rt::futures::yield_now().await;
+      disk.sync().await.expect("store sync succeeds");
+      slates_rt::futures::yield_now().await;
+      slates_rt::futures::yield_now().await;
+
+      let changesets = disk
+        .changesets(repo_u128, 0, 16)
+        .await
+        .expect("changesets query succeeds");
+      let found_texts = disk
+        .texts_by_tool(
+          repo_u128,
+          vec![(orphan_path.to_vec(), vec![orphan_node.to_vec()])],
+        )
+        .await
+        .expect("texts_by_tool query succeeds");
+      let (after_ok, record_ok_still_held) = on(|state| {
+        let still_held = crate::vcs_store::lent_state(state, |state| {
+          state
+            .vcs_stores
+            .content()
+            .is_some_and(|content| content.contains(&record_ok_id))
+        });
+        (
+          (
+            counted(state, super::super::hg_run::RUN_ROWS_FORGOTTEN),
+            counted(state, super::super::hg_run::RUN_ROWS_UNFORGOTTEN),
+            counted(state, super::super::hg_run::SEGMENTS_UNLANDED),
+          ),
+          still_held,
+        )
+      });
+
+      // Case 2: `(held_err, false)` sitting unread in `out_rx` when `SegmentPipeline` drops.
+      let held_err = on(|state| {
+        w7_make_held_segment(
+          state,
+          hg.repository,
+          b"failed-segpipe.txt",
+          [0xCD; 20],
+          0x52,
+        )
+      });
+      let record_err_id = held_err.sections()[0].1.0;
+      let (err_tx, err_rx) = slates_rt::sync::channel(super::SEGMENT_PIPELINE_DEPTH).unwrap();
+      err_tx.try_send((held_err, false)).unwrap();
+      let pipeline_err = super::SegmentPipeline {
+        in_tx: None,
+        out_rx: Some(err_rx),
+        pending: std::collections::VecDeque::new(),
+        in_flight_bytes: 0,
+      };
+      drop(pipeline_err);
+      drop(err_tx);
+      slates_rt::futures::yield_now().await;
+      let (after_err, record_err_still_held) = on(|state| {
+        let still_held = crate::vcs_store::lent_state(state, |state| {
+          state
+            .vcs_stores
+            .content()
+            .is_some_and(|content| content.contains(&record_err_id))
+        });
+        (
+          (
+            counted(state, super::super::hg_run::RUN_ROWS_FORGOTTEN),
+            counted(state, super::super::hg_run::SEGMENTS_UNLANDED),
+          ),
+          still_held,
+        )
+      });
+
+      (
+        seq_ok,
+        changesets,
+        found_texts,
+        after_ok.0.saturating_sub(before_ok.0),
+        after_ok.1.saturating_sub(before_ok.1),
+        after_ok.2.saturating_sub(before_ok.2),
+        record_ok_still_held,
+        after_err.0.saturating_sub(after_ok.0),
+        after_err.1.saturating_sub(after_ok.2),
+        record_err_still_held,
+      )
+    },
+    TASK_WAIT,
+  );
+  daemon.stop();
+  let (
+    seq_ok,
+    changesets,
+    found_texts,
+    forgotten_ok,
+    unforgotten_ok,
+    unlanded_ok,
+    record_ok_still_held,
+    forgotten_err,
+    unlanded_err,
+    record_err_still_held,
+  ) = outcome;
+  assert!(
+    forgotten_ok >= 3,
+    "dropping SegmentPipeline with unread (held, true) must forget C/P/T rows (got {forgotten_ok})"
+  );
+  assert_eq!(unforgotten_ok, 0, "no forget failure expected");
+  assert_eq!(
+    unlanded_ok, 0,
+    "completed (held, true) must not count SEGMENTS_UNLANDED"
+  );
+  assert!(
+    !changesets.iter().any(|cs| cs.sequence == seq_ok),
+    "forgotten sequence {seq_ok} must not remain in store changesets: {changesets:?}"
+  );
+  assert_eq!(
+    found_texts,
+    vec![vec![None]],
+    "forgotten T row must not remain in slates-store after sync"
+  );
+  assert!(
+    !record_ok_still_held,
+    "record section hold must be released on SegmentPipeline::drop"
+  );
+  assert_eq!(
+    forgotten_err, 0,
+    "failed (held, false) must not trigger store forget"
+  );
+  assert_eq!(
+    unlanded_err, 1,
+    "failed (held, false) must increment SEGMENTS_UNLANDED by 1"
+  );
+  assert!(
+    !record_err_still_held,
+    "failed segment record hold must be released on SegmentPipeline::drop"
+  );
+}
+
+/// Puts one synthetic manifest byte slice into the shard's `ContentStore` and returns its
+/// `FileContents` descriptor for `release_older_manifests` unit tests.
+fn w7_put_manifest_in_store(
+  state: &mut ShardState,
+  node_tag: u8,
+  bytes: &[u8],
+) -> slates_hg::filerev::FileContents {
+  let need = u64::try_from(bytes.len()).unwrap().saturating_mul(2);
+  let identity = crate::vcs_store::within_budget(state, need, |stores| {
+    stores
+      .content_mut()
+      .expect("content store exists")
+      .put_object(bytes)
+      .expect("manifest put fits test budget")
+  });
+  slates_hg::filerev::FileContents {
+    path: slates_hg::push::intake::MANIFEST_PATH.to_vec(),
+    node: [node_tag; 20],
+    bytes: identity,
+    block: None,
+  }
+}
+
+/// Returns whether `identity` is held in `ContentStore` with at least one window marked `Away`.
+fn w7_manifest_is_away(state: &mut ShardState, identity: &slates_vcs::ContentId) -> bool {
+  crate::vcs_store::lent_state(state, |state| {
+    let content = state.vcs_stores.content().expect("content store exists");
+    content.contains(identity) && !content.aways_of(identity).is_empty()
+  })
+}
+
+/// Builds a deterministic two-window manifest byte buffer `[first_window || second_window]` whose
+/// windows are each `chunk` bytes so window sharing across manifests is exact.
+fn w7_two_window_manifest(chunk: usize, first_tag: u8, second_tag: u8) -> Vec<u8> {
+  let mut out = Vec::with_capacity(chunk * 2);
+  out.extend(std::iter::repeat_n(first_tag, chunk));
+  out.extend(std::iter::repeat_n(second_tag, chunk));
+  out
+}
+
+/// Direct phase of `w7_hg_release_older_manifests_retains_tail_shared_windows_and_incremental_push`:
+/// verifies tail retention, shared `ContentStore` window protection, non-tail eviction, and
+/// hoisted single-publication settlement across multiple slices.
+async fn w7_release_older_manifests_direct_phase(
+  repository: RepositoryId,
+) -> (Vec<bool>, u64, u64, usize) {
+  use crate::repository::svn_commit::tests::on;
+  let chunk = on(|state| state.store.content.chunk_bytes());
+  let two_windows = u64::try_from(chunk * 2).unwrap();
+  // Six 2-window manifests: M0/M2/M3/M4 are distinct older manifests; M1 shares its second window
+  // (0x5A) with tail manifest M5; `TEST_SEGMENT_BYTES = 2 * chunk` retains only M5 in the tail
+  // budget while `copy_slice_bytes` ~ 64 KiB forces `let_go_manifest_slice_paced` to take 1
+  // manifest per slice (4 slices total for M0, M2, M3, M4).
+  let shared_tag = 0x5Au8;
+  let m0_bytes = w7_two_window_manifest(chunk, 0x10, 0x11);
+  let m1_shared_bytes = w7_two_window_manifest(chunk, 0x20, shared_tag);
+  let m2_bytes = w7_two_window_manifest(chunk, 0x30, 0x31);
+  let m3_bytes = w7_two_window_manifest(chunk, 0x40, 0x41);
+  let m4_bytes = w7_two_window_manifest(chunk, 0x48, 0x49);
+  let m5_tail_bytes = w7_two_window_manifest(chunk, 0x50, shared_tag);
+  let manifests = on(|state| {
+    vec![
+      w7_put_manifest_in_store(state, 1, &m0_bytes),
+      w7_put_manifest_in_store(state, 2, &m1_shared_bytes),
+      w7_put_manifest_in_store(state, 3, &m2_bytes),
+      w7_put_manifest_in_store(state, 4, &m3_bytes),
+      w7_put_manifest_in_store(state, 5, &m4_bytes),
+      w7_put_manifest_in_store(state, 6, &m5_tail_bytes),
+    ]
+  });
+  let mut run = super::super::hg_run::Run::new(repository);
+  let dummy_entry = slates_hg::import::record::SegmentEntry {
+    sequence: 1,
+    record: ([0; 32], 0),
+    payload: ([0; 32], 0),
+    texts: ([0; 32], 0),
+  };
+  run.landed(dummy_entry, &manifests);
+  let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(two_windows);
+  let prev_page = crate::content_holder::TEST_PAGE_BYTES.replace(64 << 10);
+  let prev_memcpy = on(|state| {
+    let prev = state.config.memcpy_bytes_per_second;
+    let quantum = super::hg_paced_quantum(state, &crate::vcs_store::TurnCosts::ZERO)
+      .max(state.config.step_quantum_ns())
+      .max(1);
+    // Size `copy_slice_bytes` to ~64 KiB (< `two_windows` = 512 KiB) so `let_go_manifest_slice_paced`
+    // deterministically takes 1 manifest per slice (3 slices for M0, M2, M3) while image catch-up
+    // keeps a non-zero slice budget.
+    state.config.memcpy_bytes_per_second = (64u64 << 10).saturating_mul(2_000_000_000) / quantum;
+    // Drain the setup puts' image cut before sampling `SHARD_PUBLISHED` so the test measures only
+    // publications triggered during `release_older_manifests`.
+    state.image_encoder.ask();
+    while !crate::content_holder::image_turn(state).caught_up {}
+    let _ = crate::verbs::publish_shard_unasked(state);
+    prev
+  });
+  let before = on(|state| {
+    (
+      counted(state, crate::verbs::SHARD_PUBLISHED),
+      counted(state, super::super::hg_run::TEXT_BYTES_LET_GO),
+    )
+  });
+  let mut pipeline = super::SegmentPipeline::default();
+  let mut taking = super::Taking {
+    intake: None,
+    changegroup: None,
+    room: 0,
+    generation: 0,
+    costs: crate::vcs_store::TurnCosts::ZERO,
+    record_costs: crate::vcs_store::TurnCosts::ZERO,
+    chunk_costs: crate::vcs_store::TurnCosts::ZERO,
+    let_go_costs: crate::vcs_store::TurnCosts::ZERO,
+    tip_retain: None,
+    counted: slates_hg::push::pins::Counted::default(),
+    sized: Vec::new(),
+  };
+  let mut admission = room();
+  let res = super::release_older_manifests(&mut pipeline, &mut taking, &mut admission, &mut run)
+    .await
+    .expect("shard state alive");
+  assert!(res.is_ok(), "release_older_manifests must succeed: {res:?}");
+  // Disarm synthetic sequence so `Run::drop` does not attempt to forget dummy sequence 1.
+  let _ = run.committed();
+  crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+  crate::content_holder::TEST_PAGE_BYTES.set(prev_page);
+  let (away_flags, published_delta, let_go_delta, deferred_after) = on(|state| {
+    state.config.memcpy_bytes_per_second = prev_memcpy;
+    let flags: Vec<bool> = manifests
+      .iter()
+      .map(|entry| w7_manifest_is_away(state, &entry.bytes))
+      .collect();
+    (
+      flags,
+      counted(state, crate::verbs::SHARD_PUBLISHED).saturating_sub(before.0),
+      counted(state, super::super::hg_run::TEXT_BYTES_LET_GO).saturating_sub(before.1),
+      state.store.content.arena().deferred_bytes(),
+    )
+  });
+  (away_flags, published_delta, let_go_delta, deferred_after)
+}
+
+/// Builds the 18-commit history (1 seed + 16 long-path commits + 1 branch commit parented on
+/// commit 2) for the incremental-push phase of `w7_hg_release_older_manifests_*`.
+fn w7_older_manifest_incremental_history() -> (Vec<Made>, Vec<([u8; 32], u64)>) {
+  let mut commits: Vec<Commit> = vec![("seed", "seed.txt", b"seed\n", None, "default")];
+  for idx in 1..=16usize {
+    let name: &'static str =
+      Box::leak(format!("dir-{idx:02}/file-with-long-manifest-path-{idx:02}.txt").into_boxed_str());
+    let msg: &'static str = Box::leak(format!("c{idx}").into_boxed_str());
+    let body: &'static [u8] = Box::leak(
+      format!("payload-commit-{idx:02}\n")
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    commits.push((msg, name, body, Some(idx - 1), "default"));
+  }
+  commits.push((
+    "branch-from-evicted",
+    "branch/after-evict.txt",
+    b"branch-body\n",
+    Some(2),
+    "branch-evicted",
+  ));
+  let made = history_of(&commits);
+  let mut expected_texts: Vec<([u8; 32], u64)> = made
+    .iter()
+    .map(|entry| {
+      (
+        *blake3::hash(&entry.file.2).as_bytes(),
+        u64::try_from(entry.file.2.len()).unwrap(),
+      )
+    })
+    .collect();
+  expected_texts.sort();
+  (made, expected_texts)
+}
+
+/// W7-HG-PUSH (R1 P4): Do: (1) on a non-empty repository, run `release_older_manifests` over six
+/// 2-window manifests (4 distinct older manifests, 1 older manifest sharing a `ContentStore`
+/// window with the newest tail manifest, and the newest tail manifest) with slice pacing forced to
+/// 1 manifest/slice; (2) run an incremental multi-commit push onto the non-empty repository that
+/// evicts older manifests at `Stage::Manifests -> Stage::Files`, then push a follow-up branch
+/// commit parented on an evicted older manifest commit.
+/// Expect: (1) distinct older manifests are let go while both the tail manifest and the
+/// shared-window older manifest stay resident, `SHARD_PUBLISHED` stays strictly below 1/slice
+/// (`1..=2` across 4 slices), and `deferred_bytes == 0` afterward; (2) both incremental pushes are
+/// accepted with `HG_PUSH_WORKBUILD_STORE_READS == 0` and exact `file_texts_of` oracle parity.
+#[test]
+fn w7_hg_release_older_manifests_retains_tail_shared_windows_and_incremental_push() {
+  let daemon = w7_stored_daemon("w7-older-manifests", 4);
+  let (made, expected_texts) = w7_older_manifest_incremental_history();
+  let (direct, push_1, push_2, workbuild_reads, stored_texts) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      use crate::repository::svn_commit::tests::on;
+      let hg = Hg::made("w7-older-manifests").await;
+      let seed_bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+      let seed_out = pushed_bytes_to(hg.repository, &seed_bundle).await;
+      assert!(matches!(seed_out, Outcome::Accepted(_)), "{seed_out:?}");
+
+      let direct = w7_release_older_manifests_direct_phase(hg.repository).await;
+
+      let inc_1_indices: Vec<usize> = (1..=16).collect();
+      let inc_1_bundle = bundle2_push(&[made[0].node], &changegroup(&made, &inc_1_indices));
+      let inc_2_bundle = bundle2_push(&[made[16].node], &changegroup(&made, &[17]));
+
+      let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(1024);
+      let before_wb = on(|state| counted(state, super::HG_PUSH_WORKBUILD_STORE_READS));
+      let push_1 = pushed_bytes_to(hg.repository, &inc_1_bundle).await;
+      let wb_reads =
+        on(|state| counted(state, super::HG_PUSH_WORKBUILD_STORE_READS)).saturating_sub(before_wb);
+      crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+
+      let push_2 = pushed_bytes_to(hg.repository, &inc_2_bundle).await;
+      let mut stored_texts = on(|state| file_texts_of(state, hg.repository));
+      stored_texts.sort();
+      (direct, push_1, push_2, wb_reads, stored_texts)
+    },
+    TASK_WAIT,
+  );
+  daemon.stop();
+  assert_w7_older_manifests_direct_phase(direct);
+  assert!(matches!(push_1, Outcome::Accepted(_)), "{push_1:?}");
+  assert!(matches!(push_2, Outcome::Accepted(_)), "{push_2:?}");
+  assert_eq!(
+    workbuild_reads, 0,
+    "WorkBuild after release_older_manifests must read 0 tip texts from store"
+  );
+  assert_eq!(
+    stored_texts, expected_texts,
+    "incremental pushes before and after older-manifest eviction must preserve exact file texts"
+  );
+}
+
+/// Verifies the direct-phase outcomes of `w7_hg_release_older_manifests_*`.
+fn assert_w7_older_manifests_direct_phase(
+  (away_flags, published_delta, let_go_delta, deferred_after): (Vec<bool>, u64, u64, usize),
+) {
+  assert_eq!(
+    away_flags,
+    vec![true, false, true, true, true, false],
+    "M0/M2/M3/M4 must be let go (away), while shared-window M1 and tail M5 must stay resident"
+  );
+  assert!(
+    let_go_delta > 0,
+    "non-vacuity: release_older_manifests must let go of older manifest bytes"
+  );
+  assert!(
+    (1..=2).contains(&published_delta),
+    "hoisted settle_deferred_if_due must not publish on every slice (4 slices, got {published_delta})"
+  );
+  assert_eq!(
+    deferred_after, 0,
+    "all deferred manifest frees must be settled after release_older_manifests"
+  );
+}
+
+/// W7-HG-PUSH (R1 P4): Do: pass non-buffered-limit `OwnerError` variants to
+/// `is_buffered_queue_limit`. Expect: returns `false` for every non-queue-limit refusal (exact
+/// `LimitExceeded { what: BUFFERED_LANDINGS, .. }` matching is verified in `slates-store`).
+#[test]
+fn w7_hg_is_buffered_queue_limit_ignores_non_limit_errors() {
+  use slates_store::owner::OwnerError;
+  use slates_store::store::StoreError;
+  assert!(!super::is_buffered_queue_limit(&OwnerError::Busy));
+  assert!(!super::is_buffered_queue_limit(&OwnerError::Gone));
+  assert!(!super::is_buffered_queue_limit(&OwnerError::NotOnShard));
+  assert!(!super::is_buffered_queue_limit(&OwnerError::Store(
+    StoreError::NotStaged
+  )));
+  assert!(!super::is_buffered_queue_limit(&OwnerError::Store(
+    StoreError::BadRow
+  )));
+}

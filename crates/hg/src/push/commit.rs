@@ -99,13 +99,14 @@ impl PrehashedBytes {
     {
       return Self::Single(Hashed::of(bytes));
     }
-    let Some(mut hasher) = slates_vcs::content::ParallelWindowHasher::new(bytes, window) else {
-      return Self::Single(Hashed::of(Vec::new()));
+    let mut hasher = match slates_vcs::content::ParallelWindowHasher::new(bytes, window) {
+      Ok(hasher) => hasher,
+      Err(bytes) => return Self::Single(Hashed::of(bytes)),
     };
     while let Some(true) = hasher.hash_next_in_place() {}
     match hasher.finish() {
-      Some(windows) => Self::Windows(windows),
-      None => Self::Single(Hashed::of(Vec::new())),
+      Ok(windows) => Self::Windows(windows),
+      Err(bytes) => Self::Single(Hashed::of(bytes)),
     }
   }
 

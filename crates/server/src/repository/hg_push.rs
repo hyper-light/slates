@@ -4361,12 +4361,13 @@ async fn taking_begun(
   Some(sized.map(|()| taking))
 }
 
-/// Whether `error` is a store engine refusal (such as `PendingBuffered` reaching `Sizing::memory`
-/// during a buffered segment commit).
+/// Whether `error` is the pending-buffered landing queue's memory-bound refusal
+/// (`Error::LimitExceeded { what: BUFFERED_LANDINGS, .. }`), signaling that a synchronous landing
+/// (`HeldSegment::landed`) can flush pending buffered segments and complete this segment.
 fn is_buffered_queue_limit(error: &slates_store::owner::OwnerError) -> bool {
   matches!(
     error,
-    slates_store::owner::OwnerError::Store(slates_store::store::StoreError::Engine(_))
+    slates_store::owner::OwnerError::Store(store) if store.is_buffered_queue_limit()
   )
 }
 
@@ -4600,6 +4601,31 @@ impl SegmentPipeline {
     let meta = self.pending.pop_front()?;
     self.in_flight_bytes = self.in_flight_bytes.saturating_sub(meta.section_charged);
     Some(meta)
+  }
+}
+
+impl Drop for SegmentPipeline {
+  fn drop(&mut self) {
+    // Drop `in_tx` first so the detached worker accepts no further segments, then drain any
+    // already-delivered `(held, ok)` completion from `out_rx` before closing it so an unread
+    // `(held, true)` never orphans `C`/`P`/`T` rows in `slates-store` (any segment still inside
+    // the worker sees `out_tx.try_send` return `Closed` and cleans up there).
+    drop(self.in_tx.take());
+    if let Some(mut out_rx) = self.out_rx.take() {
+      while let Ok(Some((mut held, ok))) = out_rx.try_recv() {
+        release_orphan_held(&mut held, !ok);
+        if ok
+          && slates_rt::futures::spawn_detached(async move {
+            held.forget().await;
+          })
+          .is_err()
+        {
+          let _ = crate::state::with_state(|state| {
+            state.count(super::hg_run::RUN_ROWS_UNFORGOTTEN, 1);
+          });
+        }
+      }
+    }
   }
 }
 
@@ -5515,14 +5541,16 @@ fn entry_shares_retained_window(
   false
 }
 
-/// Byte length of `entry`'s objects currently resident in `content`.
+/// Byte length of `entry`'s objects currently held in `content`, walking the full window tree
+/// (`ContentStore::tree_bytes`) so multi-window `Form::List` manifests and tip files are weighed
+/// by their window bytes rather than only their root list node's length.
 fn entry_content_bytes(
   content: &slates_vcs::ContentStore,
   entry: &slates_hg::filerev::FileContents,
 ) -> u64 {
   entry
     .identities()
-    .filter_map(|identity| content.len_of(identity))
+    .map(|identity| content.tree_bytes(identity))
     .fold(0, u64::saturating_add)
 }
 
@@ -5626,9 +5654,7 @@ async fn release_older_manifests(
   while let Some(rest) = older.get(at..).filter(|rest| !rest.is_empty()) {
     crate::content_holder::image_resumed().await;
     let (more, taken) = crate::state::with_state(|state| {
-      let step = super::hg_run::let_go_manifest_slice_paced(state, rest, &mut taking.let_go_costs);
-      super::hg_run::settle_deferred_if_due(state);
-      step
+      super::hg_run::let_go_manifest_slice_paced(state, rest, &mut taking.let_go_costs)
     })?;
     freed = freed.saturating_add(more);
     at = at.saturating_add(taken.max(1));
