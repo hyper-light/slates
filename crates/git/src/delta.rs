@@ -454,8 +454,9 @@ pub fn apply(source: &[u8], delta: &[u8], admission: &mut Admission) -> Result<V
 
 /// [`apply`] into `target`, a buffer its caller reuses delta after delta (a push's intake, main 01a20182's ruling of
 /// 2026-11-28 01:23: one buffer an object was 2.3 GB made and freed for git/git v2.0.0): emptied, grown only where the
-/// target is longer than any before, then made. On any refusal, `target` is empty, nothing is charged, and any single-pass
-/// buffer growth past the caller's prior capacity is dropped immediately rather than retained uncharged.
+/// target is longer than any before, then made. On any refusal, `target` is empty, nothing is charged (except
+/// `AllocationRefused`, where the charge is kept as in [`apply`]), and any single-pass buffer growth past the caller's
+/// prior capacity is dropped immediately rather than retained uncharged.
 pub fn apply_into(
   source: &[u8],
   delta: &[u8],

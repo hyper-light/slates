@@ -183,14 +183,28 @@ pub struct PositionCounts {
   pub read_cache_budget_most: u64,
 }
 
+/// Masks a 64-bit hash to a power-of-two table set (`mask == sets - 1`) before narrowing to `W`,
+/// so 32-bit (`i686`) targets spread across all sets instead of collapsing hashes with non-zero
+/// upper 32 bits onto set `mask`.
+#[inline]
+fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
+  W::try_from(hash & mask).unwrap_or_default()
+}
+
 impl PositionCache {
-  /// The slots of the set `id` lives in: its first bytes, under the sets' mask, [`WAYS`] slots each (fewer where the
-  /// slots are fewer). With no slots, none.
-  fn set_of(&self, id: &ObjectId) -> core::ops::Range<usize> {
+  /// Extracts the leading 64-bit little-endian hash word from `id`.
+  #[inline]
+  fn hash_prefix(id: &ObjectId) -> u64 {
     let mut first = [0u8; core::mem::size_of::<u64>()];
     for (to, from) in first.iter_mut().zip(id.as_bytes()) {
       *to = *from;
     }
+    u64::from_le_bytes(first)
+  }
+
+  /// The slots of the set `id` lives in: its first bytes, under the sets' mask, [`WAYS`] slots each (fewer where the
+  /// slots are fewer). With no slots, none.
+  fn set_of(&self, id: &ObjectId) -> core::ops::Range<usize> {
     let ways = WAYS.min(self.slots.len()).max(1);
     let mask = self
       .slots
@@ -198,7 +212,7 @@ impl PositionCache {
       .checked_div(ways)
       .unwrap_or(0)
       .wrapping_sub(1);
-    let set = usize::try_from(u64::from_le_bytes(first)).unwrap_or(usize::MAX) & mask;
+    let set: usize = hash_slot_as(Self::hash_prefix(id), crate::to_u64(mask));
     let start = set.saturating_mul(ways);
     start..start.saturating_add(ways)
   }
@@ -877,3 +891,118 @@ impl Graph for StoreGraph<'_> {
 #[cfg(test)]
 #[path = "../tests/store_graph.rs"]
 mod tests;
+
+#[cfg(test)]
+mod position_cache_hash_slot_tests {
+  use std::collections::BTreeSet;
+
+  use super::{PositionCache, WAYS, hash_slot_as};
+  use crate::object_name::{MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
+
+  /// Constructs an [`ObjectId`] of `format` whose leading 64-bit LE word equals `hash`.
+  fn id_with_prefix(format: ObjectFormat, hash: u64, fill: u8) -> ObjectId {
+    let prefix = hash.to_le_bytes();
+    match format {
+      ObjectFormat::Sha1 => {
+        let mut raw = [fill; SHA1_RAW_LEN];
+        raw[..8].copy_from_slice(&prefix);
+        ObjectId::from_bytes(format, &raw).unwrap()
+      }
+      ObjectFormat::Sha256 => {
+        let mut raw = [fill; MAX_RAW_LEN];
+        raw[..8].copy_from_slice(&prefix);
+        ObjectId::from_bytes(format, &raw).unwrap()
+      }
+    }
+  }
+
+  /// Verifies 64 high-bit `ObjectId`s of `format` spread across all `sets` in `cache` under both
+  /// `hash_slot_as::<u32>` (`i686` model) and `PositionCache::set_of`.
+  fn assert_high_bit_ids_spread(
+    cache: &PositionCache,
+    format: ObjectFormat,
+    sets: usize,
+    fill: u8,
+  ) {
+    let mask = u64::try_from(sets - 1).unwrap();
+    let mut seen_32 = BTreeSet::new();
+    for idx in 0..64_u8 {
+      // Every leading 64-bit LE word sets bits 32..63 non-zero (would collapse to `mask == 63`
+      // under `u32::try_from(hash).unwrap_or(u32::MAX) & 63`).
+      let hash = (u64::from(idx.wrapping_add(1)) << 32) | u64::from(idx);
+      assert!(hash > u64::from(u32::MAX));
+      let id = id_with_prefix(format, hash, fill);
+      let slot_32 = hash_slot_as::<u32>(PositionCache::hash_prefix(&id), mask);
+      let range = cache.set_of(&id);
+      assert_eq!(range.len(), WAYS);
+      assert_eq!(range.start, usize::try_from(slot_32).unwrap() * WAYS);
+      seen_32.insert(slot_32);
+    }
+    assert_eq!(seen_32.len(), sets);
+  }
+
+  /// Verifies 16 live lookups across distinct high-bit sets (`> WAYS`) hit with zero conflicts.
+  fn assert_live_high_bit_lookups_hit(cache: &mut PositionCache) {
+    let ids: Vec<ObjectId> = (0..16_u8)
+      .map(|idx| {
+        id_with_prefix(
+          ObjectFormat::Sha1,
+          (0xbeef_cafe_u64 << 32) | u64::from(idx),
+          0x33,
+        )
+      })
+      .collect();
+    for (pos, id) in ids.iter().enumerate() {
+      let expected = u64::try_from(pos).unwrap();
+      assert_eq!(cache.position(id, || Some(expected)), Some(expected));
+    }
+    for (pos, id) in ids.iter().enumerate() {
+      let expected = u64::try_from(pos).unwrap();
+      assert_eq!(cache.position(id, || None), Some(expected));
+    }
+    let counts = cache.take_counts();
+    assert_eq!((counts.lookups, counts.hits, counts.conflicts), (16, 16, 0));
+  }
+
+  /// W9 sibling regression (`PositionCache::set_of` 32-bit `i686` hash-slot narrowing):
+  /// Do: evaluate `hash_slot_as::<u32>` and `PositionCache::set_of` across explicit high-bit 64-bit
+  /// hashes, 64 SHA-1 and 64 SHA-256 `ObjectId`s with non-zero upper 32 bits, an empty cache, and a
+  /// live 256-slot cache populated with 16 high-bit IDs spanning distinct sets.
+  /// Expect: masking happens BEFORE narrowing so 32-bit (`W = u32`) targets preserve low masked
+  /// bits and spread across all 64 sets rather than collapsing onto `mask`, empty caches map
+  /// out-of-bounds with zero spurious conflicts, and all 16 live lookups hit with zero conflicts.
+  #[test]
+  fn position_cache_set_of_masks_before_narrowing_for_high_64bit_hashes_and_32bit_targets() {
+    let cases = [
+      (0xdead_beef_0000_002a_u64, 63_u64, 0x2a_u32),
+      (u64::MAX, 63, 63),
+      ((1_u64 << 63) | 0x15, 127, 0x15),
+      ((1_u64 << 32) | 0x07, 4095, 0x07),
+      (0xffff_ffff_8000_0001_u64, u64::from(u32::MAX), 0x8000_0001),
+      (0x1234_5678_9abc_def0_u64, 0, 0),
+    ];
+    for (hash, mask, expected) in cases {
+      assert_eq!(hash_slot_as::<u32>(hash, mask), expected);
+      assert_eq!(
+        hash_slot_as::<usize>(hash, mask),
+        usize::try_from(expected).unwrap()
+      );
+    }
+
+    let sets = 64_usize;
+    let mut cache = PositionCache {
+      slots: vec![None; sets * WAYS],
+      ..PositionCache::default()
+    };
+    assert_high_bit_ids_spread(&cache, ObjectFormat::Sha1, sets, 0x11);
+    assert_high_bit_ids_spread(&cache, ObjectFormat::Sha256, sets, 0x22);
+
+    let mut empty = PositionCache::default();
+    let sample_id = id_with_prefix(ObjectFormat::Sha1, 0xfefe_fefe_fefe_fefe, 0xfe);
+    assert!(empty.slots.get(empty.set_of(&sample_id)).is_none());
+    assert_eq!(empty.position(&sample_id, || Some(7)), Some(7));
+    assert_eq!(empty.take_counts().conflicts, 0);
+
+    assert_live_high_bit_lookups_hit(&mut cache);
+  }
+}

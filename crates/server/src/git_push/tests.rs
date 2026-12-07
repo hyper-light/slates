@@ -10702,6 +10702,49 @@ fn run_pipelined_paced(
     .expect("pipelined paced push succeeded")
 }
 
+/// Yields up to `64` turns until shard 0 has no competing background housekeeping waiting.
+async fn drain_others_waiting() {
+  for _ in 0..64 {
+    if !slates_rt::futures::others_waiting() {
+      break;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+}
+
+/// Drives `steal_tail_while_pending` with an unbounded ceiling until `pending_groups` reaches
+/// `remote_shards` or `front_fut` resolves, yielding whenever live daemon background work
+/// (`pressure::sampler`, `heartbeat_loop`, `idle_sweep`) transiently triggers `others_waiting()`.
+async fn steal_tail_past_background_work<F>(
+  mut front_fut: core::pin::Pin<&mut F>,
+  pending_groups: &mut super::IndexedVerifyGroups,
+  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
+  remote_shards: usize,
+) -> Option<Option<super::FinishedBatch>>
+where
+  F: core::future::Future<Output = Option<super::FinishedBatch>>,
+{
+  for _ in 0..64 {
+    drain_others_waiting().await;
+    if let Some(done) = super::steal_tail_while_pending(
+      front_fut.as_mut(),
+      pending_groups,
+      pre_verified,
+      remote_shards,
+      u64::MAX,
+    )
+    .await
+    {
+      return Some(done);
+    }
+    if pending_groups.len() <= remote_shards {
+      return None;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+  None
+}
+
 /// Wave-7 work-stealing `await_batch_stealing_tail` deterministic unit gate (R3, R8):
 /// Do: drive `await_batch_stealing_tail` with 6 pending groups and `remote_shards = 3` in two
 /// deterministic schedules:
@@ -10781,20 +10824,14 @@ fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending()
         })
       });
       assert!(super::poll_once(front_fut.as_mut()).await.is_none());
-      // Drain any startup background shard housekeeping before asserting `!others_waiting()`.
-      for _ in 0..16 {
-        if !slates_rt::futures::others_waiting() {
-          break;
-        }
-        slates_rt::futures::yield_now().await;
-      }
-      let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(1_000_000);
-      let mid = super::steal_tail_while_pending(
+      // Deadline cutoff is tested separately by `w7_steal_tail_breaks_at_step_ceiling_deadline`;
+      // use an unbounded ceiling and re-enter past transient background shard housekeeping so
+      // debug builds under host load deterministically steal down to `remote_shards`.
+      let mid = steal_tail_past_background_work(
         front_fut.as_mut(),
         &mut pending_starved,
         &mut pre_starved,
         3,
-        ceiling_ns,
       )
       .await;
       assert!(mid.is_none(), "front stayed pending throughout steals");

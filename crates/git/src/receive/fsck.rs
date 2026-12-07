@@ -68,7 +68,9 @@ pub(crate) fn check_object(
 }
 
 /// Like [`check_object`], invoking `on_tree_entry` once for each decoded entry during the single
-/// `tree::fsck_each` pass when `kind == Kind::Tree`.
+/// `tree::fsck_each` pass when `kind == Kind::Tree`. `on_tree_entry` may run on a prefix of
+/// decoded entries before a tree refusal or `PastAdmission`, so callers must discard partial side
+/// effects on refusal.
 pub(crate) fn check_object_with_tree_entries(
   kind: Kind,
   content: &[u8],

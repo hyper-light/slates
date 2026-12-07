@@ -6,7 +6,7 @@
 //!    (`W[4q..4q+4]`) from 8 groups of 8 blocks, performs Stages 1–3 as a 128-bit NEON in-byte bit-select butterfly
 //!    (`add.16b`/`shl.16b`/`ushr.16b` + `bif.16b` + `sli.16b`), and finishes Stages 4–6 as a zero-spill 4-instruction
 //!    `u64` XOR-swap (`eor+lsr`, `and`, `eor+lsl`, `eor`), skipping dead input bit-planes (`be_byte 2` low nibble and
-//!    `be_byte 3` bits `5..7`) with zero `ldrb` scalarization and zero stack spills (`901` insns, `3.95 ns/blk`).
+//!    `be_byte 3` bits `5..7`) with zero `ldrb` scalarization and zero stack spills (`887` insns, `3.95 ns/blk`).
 //! 2. **17-word linearized rolling ring (`expand_rolling_64`)**: stores bit-planes in shifted linear order
 //!    `p = (bit + 20) & 31` (`0..28`), eliminating bit-31 wrap-around and skipping the 4 never-referenced bit
 //!    positions `{8, 9, 10, 11}` as well as dead per-step bit-planes (`843` vs `1,568` planes, a 46% reduction).
@@ -361,7 +361,7 @@ impl PlaneWord {
   const ZERO: Self = Self([0; PLANES]);
 }
 
-/// 12 UBC-relevant bit-planes (`p = 16..28`) of one word `W[35..=64]` across 64 blocks (96 B, 16-byte aligned).
+/// 12 UBC-relevant bit-planes (`p = 16..28`) of one word `W[35..=64]` across 64 blocks (96 B, 16-byte aligned within `BitSliceScratch`).
 type TailPlanes = [u64; TAIL_PLANES];
 
 /// 16-byte 128-bit NEON vector for Stages 1–3 (`u8x16`).

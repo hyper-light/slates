@@ -5731,6 +5731,7 @@ async fn w7_release_older_manifests_direct_phase(
     )
   });
   let mut pipeline = super::SegmentPipeline::default();
+  let mut verify_pool = super::VerifyPool::default();
   let mut taking = super::Taking {
     intake: None,
     changegroup: None,
@@ -5745,10 +5746,18 @@ async fn w7_release_older_manifests_direct_phase(
     sized: Vec::new(),
   };
   let mut admission = room();
-  let res = super::release_older_manifests(&mut pipeline, &mut taking, &mut admission, &mut run)
-    .await
-    .expect("shard state alive");
-  assert!(res.is_ok(), "release_older_manifests must succeed: {res:?}");
+  let res = super::release_older_manifests_with_pool(
+    (&mut pipeline, &mut verify_pool),
+    &mut taking,
+    &mut admission,
+    &mut run,
+  )
+  .await
+  .expect("shard state alive");
+  assert!(
+    res.is_ok(),
+    "release_older_manifests_with_pool must succeed: {res:?}"
+  );
   // Disarm synthetic sequence so `Run::drop` does not attempt to forget dummy sequence 1.
   let _ = run.committed();
   crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);

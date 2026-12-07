@@ -3708,9 +3708,9 @@ pub(crate) fn hg_paced_quantum(state: &ShardState, costs: &vcs_store::TurnCosts)
   floor.min(ceiling.max(base))
 }
 
-/// Derived remote-shard compute pacing quantum passed to `ComputeScatter::launch_remote` so worker
-/// shards amortize `others_waiting()` `kevent` probes across `fanout`× measured wake cost without
-/// exceeding `step_ceiling_ns` (R3).
+/// Derived remote-shard compute pacing quantum passed to `ComputeScatter::launch_remote` and
+/// `VerifyPool::ensure_workers` so worker shards amortize `others_waiting()` `kevent` probes
+/// across `fanout`× measured wake cost without exceeding `step_ceiling_ns` (R3).
 fn hg_remote_quantum(state: &ShardState) -> u64 {
   let base = state.config.step_quantum_ns();
   let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(base);
@@ -3743,8 +3743,9 @@ fn tip_retain_bytes(state: &ShardState) -> u64 {
 pub(crate) const HG_PUSH_ORIGIN_VERIFY_ITEMS: &str = "vcs.hg.push_origin_verify_items";
 
 /// Counter: Mercurial push verification items cooperatively stolen and executed on the origin
-/// shard while blocked awaiting remote workers (bounded by `step_ceiling_ns` and
-/// `!others_waiting()`; non-vacuity counter proving shard-0 cooperative work-stealing ran).
+/// shard while blocked awaiting remote workers (bounded by `verify_worker_ceiling_ns` /
+/// `STEP_QUANTUM_CEILING_NS`, the `quantum_slice_bytes` item weight cap, and `!others_waiting()`;
+/// non-vacuity counter proving shard-0 cooperative work-stealing ran).
 /// Format: a counter name in the status report.
 pub(crate) const HG_PUSH_ORIGIN_STOLEN_ITEMS: &str = "vcs.hg.push_origin_stolen_items";
 
@@ -5199,9 +5200,10 @@ fn spawn_verify_worker_slot(
 /// bounded capacity-[`VERIFY_WORKER_BURST_CREDITS`] channels so every worker executes slices strictly in
 /// FIFO order with zero inter-batch round-robin yields and zero per-batch task spawns. While shard
 /// 0 waits for remote slices (or an in-flight `SegmentPipeline` / zstd chunk wave), it pumps ready
-/// completions, refills idle workers, and cooperatively steals tail items strictly within
-/// `step_ceiling_ns()` while `!others_waiting()`. Dropping `VerifyPool` drops all channels so
-/// every remote worker exits cleanly with zero leaks or orphaned tasks.
+/// completions, refills idle workers, and cooperatively steals tail items (capped at
+/// `quantum_slice_bytes` per item) strictly within `verify_worker_ceiling_ns` (bounded by
+/// `STEP_QUANTUM_CEILING_NS`) while `!others_waiting()`. Dropping `VerifyPool` drops all channels
+/// so every remote worker exits cleanly with zero leaks or orphaned tasks.
 #[derive(Default)]
 struct VerifyPool {
   /// Persistent remote worker slots (empty on 1-shard daemons, R8).
@@ -5382,11 +5384,13 @@ impl VerifyPool {
     self.dispatch_ready_slices(credit_cap)
   }
 
-  /// Drains all currently queued completions from `self.out_rx` without parking.
+  /// Drains all currently queued completions from `self.out_rx` without parking. Returns `false`
+  /// when `out_rx` has closed while remote workers exist so `pump()` fails fast instead of wasting
+  /// a shard-0 steal turn.
   fn drain_ready_completions(&mut self) -> bool {
     loop {
       let Some(out_rx) = self.out_rx.as_mut() else {
-        return true;
+        return self.workers.is_empty();
       };
       match out_rx.try_recv() {
         Ok(Some(done)) => self.apply_worker_done(done),
@@ -5860,6 +5864,24 @@ fn prelaunch_after_apply(
   }
 }
 
+/// Updates `verify_pool` right after `taking.apply_batch`: discards speculative batches
+/// immediately on refusal (before `segments_pipelined` can steal doomed batch `k + 1` items), or
+/// pre-launches and burst-feeds batch `k + 2` when `applied_ok && !entered_files`.
+fn sync_verify_pool_after_apply(
+  applied_ok: bool,
+  entered_files: bool,
+  taking: &Taking,
+  (room, in_flight_bytes): (&Admission, u64),
+  verify_pool: &mut VerifyPool,
+) {
+  if !applied_ok {
+    verify_pool.discard_all_and_count();
+  } else if !entered_files {
+    prelaunch_after_apply(taking, room, in_flight_bytes, verify_pool);
+    let _ = verify_pool.pump_burst();
+  }
+}
+
 /// Commits `done` on the owner shard, pre-launches the next speculative batch before segment
 /// landing, pipelines any cut segments, and handles any intake refusal.
 async fn apply_and_pipeline_batch(
@@ -5887,10 +5909,13 @@ async fn apply_and_pipeline_batch(
     res.map(|res| (res, entered))
   })
   .flatten()?;
-  if applied.is_ok() && !entered_files {
-    prelaunch_after_apply(taking, room, pipeline.in_flight_bytes(), verify_pool);
-    let _ = verify_pool.pump_burst();
-  }
+  sync_verify_pool_after_apply(
+    applied.is_ok(),
+    entered_files,
+    taking,
+    (room, pipeline.in_flight_bytes()),
+    verify_pool,
+  );
   if let Err(outcome) = segments_pipelined(
     repository,
     taking,
@@ -5910,7 +5935,6 @@ async fn apply_and_pipeline_batch(
     return Some(Err(outcome));
   }
   if let Err(refused) = applied {
-    verify_pool.discard_all_and_count();
     return handle_step_refusal(
       repository,
       (taking, refused),
@@ -6656,19 +6680,6 @@ async fn release_older_manifests_with_pool(
     crate::vcs_store::release_excess_extents(state);
   })?;
   Some(Ok(()))
-}
-
-/// Test-only entry point for `hg_push/tests.rs` (outside this lane's writable paths), delegating
-/// straight to [`release_older_manifests_with_pool`] with an idle pool.
-#[cfg(test)]
-async fn release_older_manifests(
-  pipeline: &mut SegmentPipeline,
-  taking: &mut Taking,
-  room: &mut Admission,
-  run: &mut super::hg_run::Run,
-) -> Option<Result<(), PushOutcome>> {
-  let mut pool = VerifyPool::default();
-  release_older_manifests_with_pool((pipeline, &mut pool), taking, room, run).await
 }
 
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
@@ -9148,6 +9159,233 @@ mod verify_pool_tests {
     assert!(
       pending_polls >= VERIFY_WORKER_BURST_CREDITS - 1,
       "run_verify_worker must yield between back-to-back burst slices, got pending_polls={pending_polls}"
+    );
+  }
+
+  /// Polls `pool.await_front_batch(true)` once with a no-op waker and reports whether it
+  /// immediately failed fast with `Poll::Ready(None)`.
+  fn poll_await_front_failed_fast(pool: &mut VerifyPool) -> bool {
+    let mut fut = core::pin::pin!(pool.await_front_batch(true));
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    matches!(fut.as_mut().poll(&mut cx), core::task::Poll::Ready(None))
+  }
+
+  /// W9-HG-STEAL R2 polish (`drain_ready_completions` fail-fast on closed `out_rx`):
+  /// Do: (a) check an idle/single-shard `VerifyPool::default()` (`workers.is_empty()`,
+  /// `out_rx.is_none()`); (b) drop `out_tx` on a live 2-worker pool with pending stealable slices,
+  /// trigger `drain_ready_completions()` twice so the second call enters with `out_rx == None` and
+  /// `!workers.is_empty()`, then call `pump()` and poll `await_front_batch(true)` once.
+  /// Expect: (a) idle pool returns `true`; (b) both `drain_ready_completions()` calls and `pump()`
+  /// return `false`, and `await_front_batch(true)` fails fast (`Poll::Ready(None)`) without
+  /// wasting a shard-0 steal turn on any pending slice.
+  #[test]
+  fn w9_hg_verify_pool_drain_ready_completions_fails_fast_when_out_rx_closed() {
+    let mut idle = VerifyPool::default();
+    assert!(
+      idle.drain_ready_completions() && idle.pump(),
+      "idle/single-shard pool with no workers must keep drain_ready_completions and pump true"
+    );
+
+    let part = linear_part(8);
+    let batch = sample_changelog_batch(&part);
+    let item_cap = batch.iter().map(BatchWork::weight).max().unwrap_or(1);
+    let (mut pool, _worker_rxs, out_tx) = manual_pool_with_two_workers();
+    pool.quantum_slice_bytes = item_cap;
+    pool.enqueue_batch(batch, None, None);
+    let pending_before = pool.pending_slices.len();
+    assert!(
+      pending_before > 0 && pool.stealable_slice_pos().is_some(),
+      "test requires pending stealable slices before out_rx closes"
+    );
+
+    drop(out_tx);
+    assert!(
+      !pool.drain_ready_completions() && pool.out_rx.is_none(),
+      "first drain observes closed out_rx, clears out_rx, and returns false"
+    );
+    assert!(
+      !pool.drain_ready_completions() && !pool.pump(),
+      "subsequent drain and pump with out_rx == None and live workers must fail fast"
+    );
+    assert!(
+      poll_await_front_failed_fast(&mut pool),
+      "await_front_batch must fail fast on closed out_rx"
+    );
+    assert_eq!(
+      pool.pending_slices.len(),
+      pending_before,
+      "fail-fast must not waste a shard-0 steal turn on pending slices"
+    );
+  }
+
+  /// Controllable task handle and channels for concurrent `await_while_pumping_and_stealing` tests.
+  struct ConcurrentTargetTask {
+    id: slates_rt::shard::TaskId,
+    target_tx: slates_rt::sync::Sender<u64>,
+    res_rx: slates_rt::sync::ChannelReceiver<Option<u64>>,
+    worker_rxs: Vec<slates_rt::sync::ChannelReceiver<super::VerifySlice>>,
+    out_tx: slates_rt::sync::Sender<VerifySliceDone>,
+  }
+
+  /// Spawns one concurrent `await_while_pumping_and_stealing(target_fut, true)` task over a manual
+  /// 2-worker [`VerifyPool`] loaded with an 8-item batch (4 dispatched + 4 pending stealable slices).
+  fn spawn_concurrent_target_await_task(part: &ChangegroupPart) -> ConcurrentTargetTask {
+    let batch = sample_changelog_batch(part);
+    let item_cap = batch.iter().map(BatchWork::weight).max().unwrap_or(1);
+    let (mut pool, worker_rxs, out_tx) = manual_pool_with_two_workers();
+    pool.quantum_slice_bytes = item_cap;
+    pool.enqueue_batch(batch, None, None);
+    assert!(
+      pool.stealable_slice_pos().is_some(),
+      "concurrent target await test requires pending stealable slices"
+    );
+    let (target_tx, mut target_rx) = slates_rt::sync::channel::<u64>(1).expect("target channel");
+    let (res_tx, res_rx) = slates_rt::sync::channel::<Option<u64>>(1).expect("res channel");
+    let id = slates_rt::futures::spawn(async move {
+      let target_fut = core::pin::pin!(target_rx.recv());
+      let outcome = pool
+        .await_while_pumping_and_stealing(target_fut, true)
+        .await
+        .ok();
+      let _ = res_tx.try_send(outcome);
+    })
+    .expect("spawn target await task");
+    ConcurrentTargetTask {
+      id,
+      target_tx,
+      res_rx,
+      worker_rxs,
+      out_tx,
+    }
+  }
+
+  /// Completes one dispatched slice from `worker_rxs[0]` and sends its completion to `out_tx`.
+  fn complete_one_worker_slice(
+    worker_rxs: &mut [slates_rt::sync::ChannelReceiver<super::VerifySlice>],
+    out_tx: &slates_rt::sync::Sender<VerifySliceDone>,
+  ) -> bool {
+    let Some(rx) = worker_rxs.first_mut() else {
+      return false;
+    };
+    let Ok(Some(slice)) = rx.try_recv() else {
+      return false;
+    };
+    let results = slice
+      .items
+      .into_iter()
+      .map(|(index, item)| (index, verify_batch_item(item)))
+      .collect();
+    out_tx
+      .try_send(VerifySliceDone {
+        worker_idx: 0,
+        batch_seq: slice.batch_seq,
+        weight: slice.weight,
+        results,
+      })
+      .is_ok()
+  }
+
+  /// Counts and drains all queued slices currently waiting on `worker_rxs[0]`.
+  fn drain_worker_zero_slices(
+    worker_rxs: &mut [slates_rt::sync::ChannelReceiver<super::VerifySlice>],
+  ) -> usize {
+    let Some(rx) = worker_rxs.first_mut() else {
+      return 0;
+    };
+    let mut count = 0usize;
+    while let Ok(Some(_)) = rx.try_recv() {
+      count += 1;
+    }
+    count
+  }
+
+  /// Drives two concurrent `await_while_pumping_and_stealing(target_fut, true)` tasks on shard 0
+  /// while holding back targets and remote completions across `200` cooperative yields, then wakes
+  /// task A via a worker completion and both tasks via their targets.
+  async fn run_concurrent_await_while_pumping_and_stealing(
+    part: ChangegroupPart,
+  ) -> (u64, u64, usize, Option<u64>, Option<u64>) {
+    let before_found = read_waiting_found();
+    let before_stolen = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS);
+    let mut task_a = spawn_concurrent_target_await_task(&part);
+    let mut task_b = spawn_concurrent_target_await_task(&part);
+
+    // Give both tasks 200 turns with neither targets nor worker completions arriving; if
+    // `yield_after_steal` called `yield_now()` when `stolen == 0` under `others_waiting()` instead
+    // of parking in `poll_target_or_worker`, `waiting_found` would explode by `>= 400`.
+    for _ in 0..200 {
+      slates_rt::futures::yield_now().await;
+    }
+    let found_delta = read_waiting_found().saturating_sub(before_found);
+    let stolen_delta = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS).saturating_sub(before_stolen);
+
+    // Wake task A via one worker completion and confirm `poll_target_or_worker` applies it and
+    // refills worker 0 back up to `VERIFY_WORKER_CREDITS` (2) before waking both targets.
+    assert!(
+      complete_one_worker_slice(&mut task_a.worker_rxs, &task_a.out_tx),
+      "worker 0 must hold an initial dispatched slice"
+    );
+    for _ in 0..4 {
+      slates_rt::futures::yield_now().await;
+    }
+    let worker0_queued_after_refill = drain_worker_zero_slices(&mut task_a.worker_rxs);
+
+    let _ = task_a.target_tx.try_send(42);
+    let _ = task_b.target_tx.try_send(99);
+    slates_rt::futures::join(task_a.id)
+      .await
+      .expect("join task a");
+    slates_rt::futures::join(task_b.id)
+      .await
+      .expect("join task b");
+    let out_a = task_a.res_rx.try_recv().ok().flatten().flatten();
+    let out_b = task_b.res_rx.try_recv().ok().flatten().flatten();
+    // Keep worker channels alive until both tasks have joined so `out_rx` stays open throughout.
+    drop((task_a.out_tx, task_b.worker_rxs, task_b.out_tx));
+    (
+      found_delta,
+      stolen_delta,
+      worker0_queued_after_refill,
+      out_a,
+      out_b,
+    )
+  }
+
+  /// W9-HG-STEAL R2 polish (`await_while_pumping_and_stealing` / `yield_after_steal` parks when
+  /// `stolen == 0` under `others_waiting()`):
+  /// Do: spawn two concurrent `VerifyPool::await_while_pumping_and_stealing(target_fut, true)`
+  /// tasks on shard 0 with pending stealable slices while targets and remote completions are held
+  /// back across 200 cooperative driver yields, then deliver one worker completion to task A and
+  /// resolve both targets.
+  /// Expect: both tasks steal `0` items and park cleanly in `poll_target_or_worker` so
+  /// `rt.waiting_found` stays strictly bounded (`<= 40`, vs `>= 400` if `yield_after_steal` spun
+  /// `yield_now()`), task A refills worker 0 back to `VERIFY_WORKER_CREDITS` (2) on worker wake,
+  /// and both tasks return their exact target values `(Some(42), Some(99))`.
+  #[test]
+  fn w9_hg_verify_pool_concurrent_await_while_pumping_and_stealing_parks_without_spinning() {
+    let part = linear_part(8);
+    let daemon = verify_test_daemon("w9-target-park", 4);
+    let (found_delta, stolen_delta, worker0_refilled, out_a, out_b) =
+      crate::test_store::run_on_first(
+        &daemon,
+        move || run_concurrent_await_while_pumping_and_stealing(part.clone()),
+        std::time::Duration::from_secs(30),
+      );
+    daemon.stop();
+    assert_eq!((out_a, out_b), (Some(42), Some(99)));
+    assert_eq!(
+      stolen_delta, 0,
+      "concurrent tasks under others_waiting() must steal 0 items before parking"
+    );
+    assert_eq!(
+      worker0_refilled,
+      super::VERIFY_WORKER_CREDITS,
+      "poll_target_or_worker must wake on worker completion and refill worker 0 to full credit"
+    );
+    assert!(
+      found_delta <= 40,
+      "concurrent await_while_pumping_and_stealing must park in poll_target_or_worker instead of spinning: rt.waiting_found delta={found_delta}"
     );
   }
 }

@@ -890,6 +890,8 @@ pub fn fsck<'a>(
 
 /// Checks `bytes` as [`fsck`] does while invoking `on_entry` once for each decoded entry in walk
 /// order, fusing tree verification with worker-side target deduplication into a single pass.
+/// `on_entry` may run on a prefix of decoded entries before a tree refusal or `PastAdmission`,
+/// so callers must discard partial side effects on refusal.
 pub(crate) fn fsck_each<'a>(
   bytes: &'a [u8],
   format: ObjectFormat,
