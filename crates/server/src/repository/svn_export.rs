@@ -15,15 +15,19 @@
 //! caller lands the volume where it wants the file, under a grant (§4.15, R10: the disk is written only by a granted
 //! landing), or reads it through a mount.
 //!
-//! **Sliced, never held whole** (as A-459's archive). A task of the owner shard walks the range twice, a revision a unit
-//! within the shard's slice (`crate::image::sliced`): the first walk measures each revision's records and drops them, so
-//! the volume is admitted exactly (the dump's length rounded up to whole chunks, at least one, since a write is charged
-//! its chunk window, §4.5); the second walks the range again and writes each revision's records into the file, a copy
-//! slice at a time (`DaemonConfig::copy_slice_bytes`), so the export holds at most one revision's records at once. Both
-//! walks hash what they made (BLAKE3): a second walk that made other bytes than the first measured (the revisions changed
-//! under it, as an import setting revision 0's properties would) is refused `Unpublished`, counted ([`WALKS_DIFFERED`]),
-//! and nothing is published; ask again. The volume's record, its publication and the request's completion are one atom
-//! (`crate::image::complete`); a refusal discards the volume with its credits.
+//! **Sliced, never held whole, single fulltext read** (as A-459's archive; `A-955` R3 follow-up #2). A task of the
+//! owner shard runs a metadata-only sizing pass followed by one writing pass, each sliced within the shard's turn
+//! budget (`crate::image::sliced`):
+//! 1. The sizing pass (`Exporter::measure_step`) walks revision headers, properties, and index rows in O(rows) without
+//!    reading or decompressing any file text from the store, computing the exact byte length for format 2 and a
+//!    provable tight upper bound (`max_svndiff0_len`) for format 3 so the volume is admitted cleanly (rounded up to
+//!    whole chunks, at least one, §4.5), alongside a canonical BLAKE3 metadata-and-text-identity digest.
+//! 2. The writing pass (`Exporter::export`) reads every file fulltext ONCE and writes each revision's records into
+//!    `DUMP_FILE` a copy slice at a time (`DaemonConfig::copy_slice_bytes`), verifying every file's MD5/SHA-1 via
+//!    `dump::Writer` and comparing its canonical metadata-and-text-identity digest and byte length against the sizing
+//!    pass. Any concurrent revision/property/node change is refused `Unpublished`, counted ([`WALKS_DIFFERED`]), and
+//!    nothing is published; ask again. The volume's record, its publication and the request's completion are one atom
+//!    (`crate::image::complete`); a refusal discards the volume with its credits.
 
 use slates_db::catalog::{
   BaseRecord, PolicyRecord, Principal, RepositoryId, Role, SnapshotId as DbSnapshotId, VcsTool,
@@ -160,13 +164,12 @@ pub(crate) struct ExportJob {
   format: Format,
   /// The new volume's name.
   name: String,
-  /// The walk under way: the first, measuring, then the second, writing.
+  /// The walk under way: first metadata-only sizing, then the single fulltext writing pass.
   exporter: Option<Exporter>,
-  /// What the walk under way made, hashed as it goes.
-  hasher: blake3::Hasher,
-  /// The bytes the walk under way made.
+  /// The bytes the walk under way measured or wrote.
   length: u64,
-  /// The first walk's length and hash, once it ended.
+  /// The sizing pass's length (exact for Format 2, tight upper bound for Format 3) and canonical
+  /// metadata-and-text-identity digest, once it ended.
   measured: Option<(u64, [u8; 32])>,
   /// The records of the revision the second walk made last.
   stage: Vec<u8>,
@@ -231,7 +234,6 @@ impl ExportJob {
       format,
       name,
       exporter: None,
-      hasher: blake3::Hasher::new(),
       length: 0,
       measured: None,
       stage: Vec::new(),
@@ -255,57 +257,47 @@ impl ExportJob {
     finish_step(state, result)
   }
 
-  /// Inner slice implementation for [`Self::measure_step`].
+  /// Inner slice implementation for [`Self::measure_step`]: O(rows) metadata-only sizing without
+  /// reading or decompressing any file fulltext (`A-955` R3 follow-up #2).
   fn measure_slice(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
     if self.exporter.is_none() && self.measured.is_none() {
       self.exporter = Some(exporter(state, self.repository, self.range, self.format)?);
     }
     let repository = self.repository;
-    let mut scratch = Vec::new();
     let ExportJob {
       exporter: walk,
-      hasher,
       length,
-      waiting,
       ..
     } = self;
     let walk = walk.as_mut().ok_or_else(unreachable)?;
     let done = sliced(state, |s| {
-      let exported = crate::vcs_store::svn_view::with_view(s, (repository, None), |view| {
-        walk.export(view.records, view.texts, &mut scratch)
+      let measured = crate::vcs_store::svn_view::with_view(s, (repository, None), |view| {
+        walk.measure_step(view.records)
       })
       .ok_or(Refusal::ContentUnavailable)?;
-      match exported.map_err(|refusal| of_export(&refusal))? {
-        Exporting::Wrote(_) => {
-          hasher.update(&scratch);
-          *length = length.saturating_add(u64::try_from(scratch.len()).unwrap_or(u64::MAX));
-          scratch.clear();
+      match measured.map_err(|refusal| of_export(&refusal))? {
+        Some(bytes) => {
+          *length = length.saturating_add(bytes);
           Ok(None)
         }
-        Exporting::Waiting(wanted) => {
-          *waiting = Some(wanted);
-          Ok(Some(()))
-        }
-        Exporting::Done => Ok(Some(())),
+        None => Ok(Some(())),
       }
-    });
-    // Let go whatever the slice came to: a refused one read the piece as far as it went.
-    let read = self.let_go_fetched(state);
-    let done = done?;
-    // A walk waiting again for the piece fetched for it would wait for good.
-    if read.is_some() && self.waiting == read {
-      return Err(Refusal::ContentUnavailable);
-    }
-    if done.is_none() || self.waiting.is_some() {
+    })?;
+    if done.is_none() {
       return Ok(false);
     }
-    self.measured = Some((self.length, *self.hasher.finalize().as_bytes()));
+    let digest = self
+      .exporter
+      .as_ref()
+      .ok_or_else(unreachable)?
+      .metadata_digest();
+    self.measured = Some((self.length, digest));
     self.exporter = None;
     Ok(true)
   }
 
-  /// Admits the volume sized to the first walk (its length rounded up to whole chunks, at least one), makes the dump
-  /// file empty and owned as the root is, and starts the second walk.
+  /// Admits the volume sized to the sizing pass (its length rounded up to whole chunks, at least
+  /// one), makes the dump file empty and owned as the root is, and starts the single writing walk.
   pub(crate) fn prepare(&mut self, state: &mut ShardState) -> Result<(), Refusal> {
     let (length, _) = self.measured.ok_or_else(unreachable)?;
     let chunk = u64::try_from(state.store.content.chunk_bytes().max(1)).unwrap_or(u64::MAX);
@@ -332,14 +324,14 @@ impl ExportJob {
       .unwrap_or(usize::MAX)
       .max(1);
     self.exporter = Some(exporter(state, self.repository, self.range, self.format)?);
-    self.hasher = blake3::Hasher::new();
     self.length = 0;
     Ok(())
   }
 
-  /// One slice of the second walk, a unit at a time: the stage written into the file a piece at a time, else the next
-  /// revision's records staged; `true` once the range is written and its bytes are the first walk's. Reclaims idle
-  /// base-text cache on walk end or refusal.
+  /// One slice of the writing walk, a unit at a time: the stage written into the file a piece at a
+  /// time, else the next revision's records staged; `true` once the range is written and matches
+  /// the sizing pass's metadata digest and byte-length bound. Reclaims idle base-text cache on walk
+  /// end or refusal.
   pub(crate) fn write_step(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
     let result = self.write_slice(state);
     finish_step(state, result)
@@ -350,7 +342,6 @@ impl ExportJob {
     let (repository, file, piece) = (self.repository, self.file, self.piece);
     let ExportJob {
       exporter: walk,
-      hasher,
       length,
       stage,
       staged_written,
@@ -388,7 +379,6 @@ impl ExportJob {
       .ok_or(Refusal::ContentUnavailable)?;
       match exported.map_err(|refusal| of_export(&refusal))? {
         Exporting::Wrote(_) => {
-          hasher.update(stage);
           *length = length.saturating_add(u64::try_from(stage.len()).unwrap_or(u64::MAX));
           Ok(None)
         }
@@ -412,7 +402,12 @@ impl ExportJob {
     if done.is_none() || self.waiting.is_some() {
       return Ok(false);
     }
-    self.same_as_measured(state)?;
+    let digest = self
+      .exporter
+      .as_ref()
+      .ok_or_else(unreachable)?
+      .metadata_digest();
+    self.same_as_measured(state, digest)?;
     Ok(true)
   }
 
@@ -437,10 +432,19 @@ impl ExportJob {
     Ok(())
   }
 
-  /// Refuses a second walk that made other bytes than the first measured, counted (module doc).
-  fn same_as_measured(&self, state: &mut ShardState) -> Result<(), Refusal> {
-    let walked = (self.length, *self.hasher.finalize().as_bytes());
-    if self.measured == Some(walked) && self.written == self.length {
+  /// Refuses a writing walk whose metadata-and-text-identity digest or byte length differs from the
+  /// sizing pass, counted (module doc).
+  fn same_as_measured(&self, state: &mut ShardState, digest: [u8; 32]) -> Result<(), Refusal> {
+    let matches = self
+      .measured
+      .is_some_and(|(measured_len, measured_digest)| {
+        let length_ok = match self.format {
+          Format::Two => self.length == measured_len,
+          Format::Three => self.length <= measured_len,
+        };
+        measured_digest == digest && length_ok && self.written == self.length
+      });
+    if matches {
       return Ok(());
     }
     state.count(WALKS_DIFFERED, 1);
@@ -584,4 +588,166 @@ async fn export_steps(job: &mut ExportJob) -> Result<(), Refusal> {
     slates_rt::futures::yield_now().await;
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod single_read_tests {
+  use std::collections::BTreeMap;
+  use std::time::Duration;
+
+  use slates_db::catalog::RepositoryId;
+  use slates_ipc::protocol::Refusal;
+  use slates_svn::commit::record::Record;
+  use slates_svn::dump::Format;
+  use slates_wire::request::RequestId;
+
+  use super::{ExportJob, WALKS_DIFFERED};
+  use crate::repository::svn_commit::tests::on;
+  use crate::vcs_store::svn_import::tests::owner;
+
+  /// Shape: synthetic origin for export single-read non-vacuity test requests.
+  const ORIGIN: u64 = 9;
+  /// Shape: slice loop safety bound for unit tests.
+  const MAX_SLICES: usize = 1 << 16;
+  /// Shape: generous hang-guard timeout for shard task completion in debug builds.
+  const TEST_WAIT: Duration = Duration::from_secs(60);
+
+  fn piece_fetched() -> u64 {
+    on(|state| {
+      state
+        .refusals
+        .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+        .copied()
+        .unwrap_or(0)
+    })
+  }
+
+  fn new_job(id: RepositoryId, format: Format, name: &str) -> ExportJob {
+    ExportJob::new(
+      ((ORIGIN, RequestId::from_word(1)), owner()),
+      (id, (0, 1), format),
+      (name.to_owned(), None),
+    )
+  }
+
+  async fn run_single_export(id: RepositoryId, format: Format, name: &str) -> (u64, u64, Vec<u8>) {
+    let mut job = new_job(id, format, name);
+    let before_measure = piece_fetched();
+    for _ in 0..MAX_SLICES {
+      if on(|state| job.measure_step(state)).unwrap() {
+        break;
+      }
+      assert!(
+        job.waiting.is_none(),
+        "metadata-only Walk 1 must never wait on stored text pieces"
+      );
+    }
+    let walk1_fetches = piece_fetched().saturating_sub(before_measure);
+    on(|state| job.prepare(state)).unwrap();
+    let before_write = piece_fetched();
+    for _ in 0..MAX_SLICES {
+      if on(|state| job.write_step(state)).unwrap() {
+        break;
+      }
+      job.fetch_waited().await.unwrap();
+    }
+    let walk2_fetches = piece_fetched().saturating_sub(before_write);
+    let dump = on(|state| {
+      let volume = &job.admitted.as_ref().unwrap().volume;
+      let mut buf = vec![0u8; usize::try_from(job.written).unwrap()];
+      let read = volume.read(&state.store, job.file, 0, &mut buf).unwrap();
+      buf.truncate(read);
+      job.release(state);
+      buf
+    });
+    (walk1_fetches, walk2_fetches, dump)
+  }
+
+  /// A-955 R3 follow-up #2 (non-vacuity single fulltext read for `svn_export`): Do export a
+  /// 200 KiB stored text held only on disk in both Format 2 and Format 3, and also mutate r0
+  /// revprops between sizing and writing in Format 3. Expect: Walk 1 performs 0 store fetches for
+  /// both formats, Walk 2 fetches each `WINDOW_LIMIT` piece strictly ONCE (2 fetches for 200 KiB,
+  /// not 4), emitted dumps contain the exact payload, and mid-export mutation still triggers
+  /// `Refusal::Unpublished` + `WALKS_DIFFERED`.
+  #[test]
+  fn t_a955_svn_export_reads_stored_fulltexts_once() {
+    let bytes = crate::test_store::noise(200 << 10);
+    let expected_once = u64::try_from(
+      bytes
+        .len()
+        .div_ceil(usize::try_from(slates_svn::svndiff::WINDOW_LIMIT).unwrap()),
+    )
+    .unwrap();
+    let (_store, daemon, id) =
+      crate::test_store::a_text_only_the_store_holds(&owner(), "stored", &bytes);
+    let (r2, r3, f3_refused, walks_differed) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let r2 = run_single_export(id, Format::Two, "once-f2").await;
+        let r3 = run_single_export(id, Format::Three, "once-f3").await;
+
+        // Verify Format 3 WALKS_DIFFERED safety oracle after revprop mutation between Walk 1 & 2.
+        let mut job = new_job(id, Format::Three, "mut-f3");
+        while !on(|state| job.measure_step(state)).unwrap() {}
+        let changed = Record::RevisionProperties {
+          revision: 0,
+          properties: BTreeMap::from([(b"svn:log".to_vec(), b"mutated f3".to_vec())]),
+        };
+        assert_eq!(
+          crate::repository::svn_commit::land_record((&owner(), id), changed).await,
+          Some(Ok(()))
+        );
+        on(|state| job.prepare(state)).unwrap();
+        let mut outcome = Ok(false);
+        for _ in 0..MAX_SLICES {
+          outcome = on(|state| job.write_step(state));
+          match outcome {
+            Ok(true) | Err(_) => break,
+            Ok(false) => job.fetch_waited().await.unwrap(),
+          }
+        }
+        let wd = on(|state| {
+          job.release(state);
+          state.refusals.get(WALKS_DIFFERED).copied().unwrap_or(0)
+        });
+        (
+          r2,
+          r3,
+          matches!(outcome, Err(Refusal::Unpublished { .. })),
+          wd,
+        )
+      },
+      TEST_WAIT,
+    );
+    daemon.stop();
+    assert_eq!(r2.0, 0, "Format 2 Walk 1 must read 0 fulltext pieces");
+    assert_eq!(
+      r2.1, expected_once,
+      "Format 2 Walk 2 must fetch each stored text piece once (got {}, expected {expected_once})",
+      r2.1
+    );
+    assert!(
+      r2.2.windows(bytes.len()).any(|w| w == bytes.as_slice()),
+      "Format 2 dump must contain exact stored payload"
+    );
+    assert_eq!(r3.0, 0, "Format 3 Walk 1 must read 0 fulltext pieces");
+    assert_eq!(
+      r3.1, expected_once,
+      "Format 3 Walk 2 must fetch each stored text piece once (got {}, expected {expected_once})",
+      r3.1
+    );
+    assert!(
+      r3.2.windows(1024).any(|w| w == &bytes[..1024])
+        && r3
+          .2
+          .windows(1024)
+          .any(|w| w == &bytes[bytes.len() - 1024..]),
+      "Format 3 dump must contain exact stored payload windows"
+    );
+    assert!(
+      f3_refused,
+      "Format 3 must refuse Unpublished after mid-export mutation"
+    );
+    assert_eq!(walks_differed, 1, "WALKS_DIFFERED must increment once");
+  }
 }

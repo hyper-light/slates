@@ -1312,3 +1312,206 @@ fn upcoming_texts_bounds_directory_scan_on_sparse_large_directories() {
     "dense checkout scan must stay bounded ({scanned_dense})"
   );
 }
+
+/// Drives `r5 -> r6` with `with_direct_updates(true)` while asserting `forbidden_base` is never
+/// waited on or read, returning `(streams, saw_target_wait, direct_windows)`.
+fn run_direct_update_without_base(
+  index: &Index,
+  green: &Green,
+  locks: &LockTable,
+  forbidden_base: ContentIdentity,
+  expected_target: ContentIdentity,
+) -> (Vec<CapturedStream>, bool, u64) {
+  let withholding = Withholding {
+    green,
+    given: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+  };
+  let direct_sources = Sources {
+    index,
+    repository: &withholding,
+    locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut drive = Drive::new(trunk_report(5, 6, false), b"u")
+    .with_encoding(Version::Zero, Compression::Stored)
+    .with_direct_updates(true)
+    .with_copy_step(65_536);
+  let mut direct_streams: Vec<CapturedStream> = Vec::new();
+  let mut cur: Option<CapturedStream> = None;
+  let mut saw_target_wait = false;
+  loop {
+    match drive.next(&direct_sources, 1) {
+      Next::Ended => break,
+      Next::Paused => continue,
+      Next::Waiting(wanted) => {
+        assert_ne!(
+          wanted.text, forbidden_base,
+          "direct loopback update must never read base text"
+        );
+        saw_target_wait |= wanted.text == expected_target;
+        withholding
+          .given
+          .borrow_mut()
+          .insert((wanted.text, wanted.offset));
+      }
+      Next::Call(call) => record_captured_call(call, &mut cur, &mut direct_streams),
+    }
+  }
+  (
+    direct_streams,
+    saw_target_wait,
+    drive.direct_svndiff0_windows(),
+  )
+}
+
+/// Appends one editor delta call into `(cur, streams)` for test verification.
+fn record_captured_call(
+  call: Call<'_>,
+  cur: &mut Option<CapturedStream>,
+  streams: &mut Vec<CapturedStream>,
+) {
+  match call {
+    Call::ApplyTextDelta { base_md5 } => *cur = Some((base_md5, Vec::new())),
+    Call::DeltaPiece { bytes, .. } => cur.as_mut().unwrap().1.extend_from_slice(bytes),
+    Call::SimpleInsertion { header, bytes } => {
+      let (prefix, len) =
+        crate::report::editor::simple_insertion_prefix(header, bytes.len()).unwrap();
+      let buf = &mut cur.as_mut().unwrap().1;
+      buf.extend_from_slice(&prefix[..len]);
+      buf.extend_from_slice(bytes);
+    }
+    Call::TextDeltaEnd => streams.push(cur.take().unwrap()),
+    _ => {}
+  }
+}
+
+/// W6-SVN loopback direct update parity & zero-source-read proof: Do drive `r5 -> r6` with
+/// `with_direct_updates(true)` over `(Version::Zero, Compression::Stored)` while withholding ALL
+/// source-revision texts. Expect: zero waits/reads on source texts, `direct_svndiff0_windows() > 0`,
+/// identical `base_md5` and `CloseFile` MD5, and byte-for-byte identical reconstructed target bytes
+/// matching the `svndiff2+LZ4` delta path.
+#[test]
+fn direct_updates_skip_source_text_reads_with_exact_target_and_md5_parity() {
+  use crate::handshake::ClientCapabilities;
+
+  let (index, green, five, six) = big_texts();
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let caps = ClientCapabilities {
+    accepts_svndiff2: true,
+    ..ClientCapabilities::default()
+  };
+  let by_md5 = texts_by_md5(&green);
+
+  let (_, ref_streams, _) = collect_svndiff_streams(
+    &sources,
+    &caps,
+    5,
+    (Version::Two, Compression::Lz4),
+    Some(65_536),
+  );
+
+  let r5_id = index
+    .node("/trunk/big.txt", 5)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  let r6_id = index
+    .node("/trunk/big.txt", 6)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  assert_ne!(r5_id, r6_id);
+
+  let (direct_streams, saw_r6_wait, direct_windows) =
+    run_direct_update_without_base(&index, &green, &locks, r5_id, r6_id);
+  assert!(
+    saw_r6_wait,
+    "non-vacuity: drive must read target text r6_id"
+  );
+  assert!(
+    direct_windows > 0,
+    "direct loopback update must use SimpleInsertion windows"
+  );
+  assert_eq!(direct_streams.len(), ref_streams.len());
+  let mut saw_six = false;
+  for ((b_dir, s_dir), (b_ref, s_ref)) in direct_streams.iter().zip(&ref_streams) {
+    assert_eq!(b_dir, b_ref, "base_md5 must match reference");
+    let base = b_dir.map_or(&[][..], |md5| by_md5[&md5].as_slice());
+    let (_, w_dir) = crate::svndiff::decode_all(s_dir).unwrap();
+    let (_, w_ref) = crate::svndiff::decode_all(s_ref).unwrap();
+    let plain_dir = crate::svndiff::apply_all(base, &w_dir).unwrap();
+    let plain_ref = crate::svndiff::apply_all(base, &w_ref).unwrap();
+    assert_eq!(plain_dir, plain_ref);
+    saw_six |= plain_dir == six;
+  }
+  assert!(saw_six && five != six, "must verify big.txt target payload");
+}
+
+/// W6-SVN DFS cross-directory prefetch order: Do pause a checkout drive of `/trunk` before a
+/// subdirectory `dir/` that precedes sibling file `z.txt`, and call `upcoming_texts_with_index`.
+/// Expect: child files inside `dir/` appear BEFORE `z.txt` in exact `Drive` visit order, while
+/// `upcoming_texts` without an index stops at `dir/` instead of prefetching `z.txt` out of order.
+#[test]
+fn upcoming_texts_with_index_descends_subdirs_in_exact_dfs_order() {
+  let (index, green) = repository();
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut report = trunk_report(6, 6, false);
+  report.target_info.start_empty = true;
+  let mut drive = Drive::new(report, b"u").with_direct_updates(true);
+  // Advance until `/trunk` enters `DirectoryPhase::Targets`.
+  while !matches!(drive.next(&sources, 1), Next::Ended) {
+    let at_targets = drive.frames.iter().any(|f| {
+      matches!(f, Frame::Directory(d) if d.t_path == "/trunk" && d.phase == DirectoryPhase::Targets)
+    });
+    if at_targets {
+      break;
+    }
+  }
+  let dfs = drive.upcoming_texts_with_index(&index, 64, 1 << 20);
+  // `/trunk` has `a.txt`, `dir/{b.txt, c.bin}`, `script.sh`: DFS must visit `dir/b.txt` BEFORE `script.sh`.
+  let sub_file = index
+    .node("/trunk/dir/b.txt", 6)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  let later_file = index
+    .node("/trunk/script.sh", 6)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  let pos_sub = dfs.iter().position(|id| *id == sub_file);
+  let pos_later = dfs.iter().position(|id| *id == later_file);
+  assert!(
+    pos_sub.is_some() && pos_later.is_some() && pos_sub < pos_later,
+    "DFS index prefetch must place /trunk/dir/b.txt ({pos_sub:?}) before /trunk/script.sh ({pos_later:?})"
+  );
+  // Without index, prefetch must stop at `/trunk/dir/` and NOT prefetch `/trunk/script.sh` out of order.
+  let without_index = drive.upcoming_texts(64, 1 << 20);
+  assert!(
+    !without_index.contains(&sub_file) && !without_index.contains(&later_file),
+    "no-index upcoming_texts must stop at /trunk/dir/ instead of prefetching later sibling /trunk/script.sh"
+  );
+}

@@ -218,6 +218,31 @@ pub(super) fn entries(store: &impl MapRead, root: u32) -> Option<Vec<(usize, Nod
   Some(out)
 }
 
+/// Looks up `name` in the directory map rooted at `root`; returns `Some(Some(id))` if found,
+/// `Some(None)` if absent, or `None` on a corrupt map node.
+pub(super) fn get(store: &impl MapRead, root: u32, name: &str) -> Option<Option<NodeRevisionId>> {
+  if root == EMPTY {
+    return Some(None);
+  }
+  let mut handle = root;
+  loop {
+    match store.map_node(handle)? {
+      NodeRef::Leaf(entries) => {
+        let (place, found) = place_of(store, entries, name)?;
+        return Some(
+          found
+            .then(|| entries.get(place).map(|&(_, id)| NodeRevisionId(id)))
+            .flatten(),
+        );
+      }
+      NodeRef::Inner(children) => {
+        let idx = child_for(store, children, name)?;
+        handle = children.get(idx)?.1;
+      }
+    }
+  }
+}
+
 /// Up to `most` entries of the map of `root` in name order, those whose names come after `after` (all, without one),
 /// and whether more follow: a cursor's read, which descends past the subtrees at or before `after` and reads only the
 /// entries it gives, and one more.

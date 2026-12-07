@@ -336,7 +336,27 @@ fn write_integer(value: u64, out: &mut Vec<u8>) {
 /// How many integers a window begins with: its source view's offset and length, its target view's length, and its two
 /// sections' lengths.
 /// Format: `notes/svndiff` 28-37.
-const WINDOW_HEADER_FIELDS: usize = 5;
+pub const WINDOW_HEADER_FIELDS: usize = 5;
+
+/// Upper bound on one `svndiff0` window's non-payload overhead (5 header varints plus 1 new-data
+/// instruction opcode and length varint).
+/// Derived: `WINDOW_HEADER_FIELDS * INTEGER_LIMIT + 1 + INTEGER_LIMIT` from `notes/svndiff` and
+/// `deltify.rs` (`SHORTEST_KEPT = 4`, `BLOCK = 64`, `take_back` pops copies whole so every copy
+/// instruction saves at least as many new-data bytes as its instruction costs).
+const SVNDIFF0_WINDOW_OVERHEAD: u64 =
+  (WINDOW_HEADER_FIELDS * INTEGER_LIMIT + 1 + INTEGER_LIMIT) as u64;
+
+/// Provable upper bound on the `svndiff0` byte length emitted by [`deltas`] for a target text of
+/// `target_size` bytes (Format: `HEADER_LEN`, `WINDOW_LIMIT`, `WINDOW_HEADER_FIELDS`,
+/// `INTEGER_LIMIT`, and `deltify.rs`'s `SHORTEST_KEPT`/`BLOCK` invariants). For `target_size == 0`,
+/// `deltas` emits zero windows so only the 4-byte `SVN\0` header is written.
+pub fn max_svndiff0_len(target_size: u64) -> Option<u64> {
+  let windows = target_size.div_ceil(WINDOW_LIMIT);
+  let header = u64::try_from(HEADER_LEN).ok()?;
+  header
+    .checked_add(target_size)?
+    .checked_add(windows.checked_mul(SVNDIFF0_WINDOW_OVERHEAD)?)
+}
 
 /// The integers a window begins with, and how many bytes they took.
 #[derive(Clone, Copy, Debug)]

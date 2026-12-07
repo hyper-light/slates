@@ -751,6 +751,16 @@ struct Running<C> {
   held: bool,
 }
 
+impl<C> Drop for Running<C> {
+  /// Drops the running command first (releasing any pinned `svn+ssh` `FetchedPiece`) and then
+  /// reclaims idle `Pieces::cached` retention on the owning shard back to zero (`A-955` R3
+  /// follow-up #1).
+  fn drop(&mut self) {
+    self.command = None;
+    let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+  }
+}
+
 impl<C: Command> Running<C> {
   /// A command just started.
   fn started(command: C) -> Self {
@@ -1451,6 +1461,7 @@ where
       } = link;
       let _ =
         state.with(|state| state.count(|counts| counts.moved = counts.moved.saturating_add(1)));
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
       drop(seat);
       migrate::<S, M>(
         shard,
@@ -1681,3 +1692,79 @@ mod ssh_client;
 #[cfg(test)]
 #[path = "vcs_ssh/tests/serve.rs"]
 mod tests;
+
+#[cfg(test)]
+mod svn_reclaim_tests {
+  use std::time::Duration;
+
+  use slates_db::HostId;
+  use slates_db::catalog::Principal;
+  use slates_svn::reads::Wanted;
+
+  use super::Running;
+  use crate::vcs_store::svn_view::FetchedPiece;
+
+  /// Shape: synthetic owner uid for the SSH reclaim test repository.
+  const OWNER_UID: u32 = 1;
+  /// Shape: generous hang-guard timeout for shard task completion in debug builds.
+  const TEST_WAIT: Duration = Duration::from_secs(60);
+
+  /// A-955 R3 follow-up #1 (`svn+ssh` `Running::drop` `reclaim_if_idle` parity): Do hold a
+  /// `FetchedPiece` inside a `Running` command (the wrapper owning `SvnCommand` on the SSH edge),
+  /// drop `Running`, and expect the pinned piece to unpin and `Pieces::cached` retention in
+  /// `ShardBudget` to return to its exact pre-fetch baseline.
+  #[test]
+  fn t_a955_ssh_running_drop_reclaims_cached_svn_piece_retention() {
+    let bytes = crate::test_store::noise(200 << 10);
+    let owner = Principal::Uid {
+      host: HostId(0),
+      uid: OWNER_UID,
+    };
+    let (_store, daemon, id) =
+      crate::test_store::a_text_only_the_store_holds(&owner, "stored", &bytes);
+    let (before_retained, mid_pinned, after_drop) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let before = crate::state::with_state(|s| s.store.budget.retained()).unwrap();
+        let identity = crate::state::with_state(|s| {
+          s.vcs_stores
+            .subversion_records(id)
+            .and_then(|r| r.index().node("/trunk/a.bin", 1).ok().flatten())
+            .and_then(|n| n.text())
+            .map(|t| t.identity)
+        })
+        .flatten()
+        .expect("stored file text identity");
+        let piece = FetchedPiece::fetch(
+          id,
+          Wanted {
+            text: identity,
+            offset: 0,
+          },
+        )
+        .await
+        .expect("fetched piece");
+        let running = Running {
+          command: Some(piece),
+          refusal: Vec::new(),
+          next: super::Next::More,
+          held: false,
+        };
+        let pinned = crate::state::with_state(|s| s.vcs_stores.svn_pieces_held()).unwrap();
+        drop(running);
+        let after =
+          crate::state::with_state(|s| (s.vcs_stores.svn_pieces_held(), s.store.budget.retained()))
+            .unwrap();
+        (before, pinned, after)
+      },
+      TEST_WAIT,
+    );
+    daemon.stop();
+    assert_eq!(mid_pinned, 1, "non-vacuity: fetched piece must be pinned");
+    assert_eq!(
+      after_drop,
+      (0, before_retained),
+      "dropping SSH Running<C> must unpin FetchedPiece and reclaim cached retention to baseline"
+    );
+  }
+}

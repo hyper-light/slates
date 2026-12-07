@@ -362,6 +362,20 @@ impl Exchange {
     }
   }
 
+  /// Peeks at upcoming file text identities in exact DFS traversal order across open and child
+  /// directories via `index` so callers can batch-prefetch without thrashing across subdirectories.
+  pub fn upcoming_texts_with_index(
+    &self,
+    index: &crate::index::Index,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Driving(drive, _) => drive.upcoming_texts_with_index(index, max_items, max_bytes),
+      _ => Vec::new(),
+    }
+  }
+
   /// What the exchange waits on its client for now.
   pub fn awaiting(&self) -> Awaiting {
     if !self.held.is_empty() {
@@ -427,7 +441,9 @@ impl Exchange {
       }
       Progress::Finished { report, consumed } => {
         let encoding = super::editor::encoding_of(&self.capabilities, self.is_loopback);
-        let mut drive = Drive::new(*report, &self.uuid).with_encoding(encoding.0, encoding.1);
+        let mut drive = Drive::new(*report, &self.uuid)
+          .with_encoding(encoding.0, encoding.1)
+          .with_direct_updates(self.is_loopback);
         if let Some(copy_step) = self.copy_step {
           drive = drive.with_copy_step(copy_step);
         }

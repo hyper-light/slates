@@ -54,8 +54,9 @@ struct CachedPiece {
 /// "Reading"): active reader holds live in `pinned` (counted by [`Pieces::len`]), while recently released and
 /// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte is charged to
 /// `state.store.budget` via `charge_retention` / `credit_retention`, trimmed against live `budget.admittable()` (after
-/// `content_holder::charge_held`) capped by one slab region (`region_cache_cap`) on insert/demote, and reclaimed back
-/// to 0 by [`reclaim_if_idle`] once an `svn://` read finishes with no active pinned reader on the shard.
+/// `content_holder::charge_held`) capped by [`piece_cache_ceiling`] on insert/demote, and reclaimed back to 0 by
+/// [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or `svn_export` read finishes or drops with no active pinned
+/// reader on the shard.
 #[derive(Debug, Default)]
 pub(crate) struct Pieces {
   /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
@@ -207,19 +208,31 @@ fn lookup_piece_in<'a, V>(
   bytes_of(value).get(skip..).filter(|rest| !rest.is_empty())
 }
 
-/// Derived slab-region ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): at most
-/// one IPC slab region (`region.total_bytes()`).
-fn region_cache_cap(state: &ShardState) -> u64 {
-  u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX)
+/// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): one client
+/// window of shard copy slices (`copy_slice_bytes × region.slots`, matching [`plan_prefetch`]),
+/// floored by one IPC slab region (`region.total_bytes()`). On M5 Max (`copy_slice_bytes ≈ 109 KiB`,
+/// `slots = 32`), this yields ~3.34 MiB instead of thrashing at `region.total_bytes()` (~278 KiB),
+/// while staying strictly bounded by `store.budget.admittable()` and reclaimed to 0 on idle.
+fn piece_cache_ceiling(state: &ShardState) -> u64 {
+  let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
+  let window = state
+    .config
+    .copy_slice_bytes()
+    .saturating_mul(u64::from(state.config.region.slots.max(1)));
+  window.max(region)
 }
 
 /// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): capped by both
 /// live mapped shard budget headroom (`store.budget.admittable()`, after charging held image frees
-/// via `content_holder::charge_held`) and one slab region (`region.total_bytes()`), collapsing to 0
-/// under admission pressure.
+/// via `content_holder::charge_held`) and [`piece_cache_ceiling`], collapsing to 0 under admission
+/// pressure.
 fn piece_cache_cap(state: &mut ShardState) -> u64 {
   crate::content_holder::charge_held(state);
-  state.store.budget.admittable().min(region_cache_cap(state))
+  state
+    .store
+    .budget
+    .admittable()
+    .min(piece_cache_ceiling(state))
 }
 
 /// Clears [`Pieces::cached`] and credits its full retention charge back to `state.store.budget`
@@ -326,7 +339,7 @@ pub(crate) async fn prefetch_batch(
   };
   let _ = crate::state::with_state(|state| {
     crate::content_holder::charge_held(state);
-    let region = region_cache_cap(state);
+    let ceiling = piece_cache_ceiling(state);
     let mut added = 0u64;
     // Insert in reverse order so `wanted` (index 0) and the nearest upcoming siblings receive the
     // newest LRU ticks and survive eviction before farther-ahead prefetched entries.
@@ -339,7 +352,7 @@ pub(crate) async fn prefetch_batch(
       } = state;
       if vcs_stores
         .svn_pieces
-        .insert_cached(&mut store.budget, (identity, 0), bytes, region)
+        .insert_cached(&mut store.budget, (identity, 0), bytes, ceiling)
       {
         added = added.saturating_add(1);
       }
@@ -819,13 +832,13 @@ pub(crate) fn let_go(state: &mut ShardState, wanted: slates_svn::reads::Wanted) 
   };
   if let Some(bytes) = removed {
     crate::content_holder::charge_held(state);
-    let region = region_cache_cap(state);
+    let ceiling = piece_cache_ceiling(state);
     let ShardState {
       store, vcs_stores, ..
     } = state;
     let _ = vcs_stores
       .svn_pieces
-      .insert_cached(&mut store.budget, key, bytes, region);
+      .insert_cached(&mut store.budget, key, bytes, ceiling);
   }
 }
 

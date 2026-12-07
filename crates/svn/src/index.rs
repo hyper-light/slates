@@ -1646,6 +1646,55 @@ impl Index {
     Ok(Some((listed, more)))
   }
 
+  /// Up to `most` children of directory node-revision `id` whose names come after `after`, in
+  /// byte order without re-resolving any path (`A-759`, DFS batch prefetch). Returns `Ok(None)`
+  /// when `id` is not a directory.
+  ///
+  /// # Errors
+  /// [`IndexRefusal::UnknownNodeRevision`] or [`IndexRefusal::Corrupt`] on an invalid map.
+  pub fn dir_entries_after(
+    &self,
+    id: NodeRevisionId,
+    after: Option<&str>,
+    most: usize,
+  ) -> Result<Option<Listing>, IndexRefusal> {
+    let row = id
+      .index()
+      .and_then(|at| self.rows.get(at))
+      .ok_or(IndexRefusal::UnknownNodeRevision)?;
+    if row.kind != NodeKind::Directory {
+      return Ok(None);
+    }
+    let (held, more) =
+      children::entries_after(self, row.children, after, most).ok_or(IndexRefusal::Corrupt)?;
+    let mut listed = Vec::with_capacity(held.len());
+    for (key, child) in held {
+      let key = u32::try_from(key).map_err(|_| IndexRefusal::Corrupt)?;
+      let name = children::MapRead::key_name(self, key).ok_or(IndexRefusal::Corrupt)?;
+      listed.push((name.to_owned(), child));
+    }
+    Ok(Some((listed, more)))
+  }
+
+  /// Looks up child `name` directly in directory node-revision `id` without path resolution.
+  ///
+  /// # Errors
+  /// [`IndexRefusal::UnknownNodeRevision`] or [`IndexRefusal::Corrupt`] on an invalid map.
+  pub fn dir_child(
+    &self,
+    id: NodeRevisionId,
+    name: &str,
+  ) -> Result<Option<NodeRevisionId>, IndexRefusal> {
+    let row = id
+      .index()
+      .and_then(|at| self.rows.get(at))
+      .ok_or(IndexRefusal::UnknownNodeRevision)?;
+    if row.kind != NodeKind::Directory {
+      return Ok(None);
+    }
+    children::get(self, row.children, name).ok_or(IndexRefusal::Corrupt)
+  }
+
   /// The node-revision `id`, as [`Node::predecessor`] and [`Node::copy_root`] name one.
   pub fn node_revision(&self, id: NodeRevisionId) -> Result<Node<'_>, IndexRefusal> {
     let row = id

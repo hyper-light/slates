@@ -888,6 +888,7 @@ async fn first_slices<S: SvnStores>(
         *fetched = None;
         // A piece the node's store cannot give fails the request: the walk would wait for it again.
         let Some(piece) = stores.fetch(repository, wanted).await else {
+          let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
           return Err(Failed(Status::SERVICE_UNAVAILABLE));
         };
         *fetched = Some(piece);
@@ -903,16 +904,23 @@ async fn first_slices<S: SvnStores>(
       ReportProgress::More => false,
       ReportProgress::Done => {
         *fetched = None;
+        let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
         true
       }
       ReportProgress::Refused(answer) => {
+        *fetched = None;
+        let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
         return Ok(Answered::Whole {
           status: status_of(answer.status),
           headers: answer.headers,
           body: answer.body,
         });
       }
-      ReportProgress::Broken => return Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      ReportProgress::Broken => {
+        *fetched = None;
+        let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+        return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+      }
     };
     return Ok(Answered::Report {
       headers: report.headers(),
@@ -2380,11 +2388,13 @@ enum SteppedMerge {
 }
 
 impl<S: SvnStores> Drop for SvnExchange<S> {
-  /// Abandons an active streaming PUT if the HTTP exchange is dropped mid-body (e.g. client TCP
-  /// disconnect), closing its transaction so a later `MERGE` never commits an incomplete file;
-  /// does nothing when `put_id` is `None` (failed concurrent PUT or completed `end_stream`,
-  /// `A-947` Round 19 `R18-W1`).
+  /// Releases any pinned text piece and reclaims idle cached base-text retention back to the shard
+  /// budget (`A-955` R3 follow-up #1), then abandons an active streaming PUT if the HTTP exchange
+  /// is dropped mid-body (e.g. client TCP disconnect), closing its transaction so a later `MERGE`
+  /// never commits an incomplete file; does nothing for PUT abandonment when `put_id` is `None`
+  /// (failed concurrent PUT or completed `end_stream`, `A-947` Round 19 `R18-W1`).
   fn drop(&mut self) {
+    self.reclaim_fetched();
     let Some(streamed) = self.streamed.take() else {
       return;
     };
@@ -2404,6 +2414,13 @@ impl<S: SvnStores> Drop for SvnExchange<S> {
 }
 
 impl<S: SvnStores> SvnExchange<S> {
+  /// Drops any pinned piece held by this exchange and reclaims idle `Pieces::cached` retention on
+  /// the owning shard back to zero (`A-955` R3 follow-up #1).
+  fn reclaim_fetched(&mut self) {
+    self.fetched = None;
+    let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+  }
+
   /// One run of a streamed PUT's body handed to its transaction's drive (the file begun at the first run, its `If`
   /// tokens presented then), and held no longer; a run after a refusal is dropped. A run whose delta's base was let go
   /// (A-760 (b) 4d) waits while the base is brought back whole, then is taken again: once, since the run taken again
@@ -3273,6 +3290,18 @@ impl<S: SvnStores> Exchange for SvnExchange<S> {
   }
 
   async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+    let result = self.reply_step(out).await;
+    if !matches!(result, Ok(true)) {
+      self.reclaim_fetched();
+    }
+    result
+  }
+}
+
+impl<S: SvnStores> SvnExchange<S> {
+  /// One streaming reply slice for [`Exchange::reply`]; caller reclaims idle base-text cache on
+  /// every terminal `Ok(false)` or `Err(_)` outcome.
+  async fn reply_step(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
     match &mut self.answered {
       Some(Answered::Whole { body, .. }) => {
         out.append(body);
@@ -3381,3 +3410,235 @@ enum TextRead {
 #[cfg(test)]
 #[path = "tests/svn.rs"]
 mod tests;
+
+#[cfg(test)]
+mod reclaim_tests {
+  use std::time::Duration;
+
+  use slates_db::HostId;
+  use slates_db::catalog::Principal;
+  use slates_http::head::{Head, HeadReader, Progress};
+  use slates_http_edge::credential::Credential;
+
+  use super::super::git::{Authenticator, Proven, Unproven};
+  use super::super::{Answer, ClientGone, Exchange};
+  use super::{SvnExchange, SvnSite};
+  use crate::vcs_store::svn_view::ServedRecords;
+
+  /// Shape: room enough for the DAV reclaim test requests.
+  const TEST_ROOM: u64 = 1 << 20;
+  /// Shape: synthetic owner uid for the DAV reclaim test repository.
+  const OWNER_UID: u32 = 1;
+  /// Shape: synthetic Basic token for the DAV reclaim test (not a real credential).
+  const TEST_TOKEN: &str = "test-token-not-real";
+  /// Shape: generous hang-guard timeout for shard task completion in debug builds.
+  const TEST_WAIT: Duration = Duration::from_secs(60);
+  /// Format: SVN 1.8 replay-report body (`crates/svn/src/dav/fixtures/replay-report.xml`).
+  const REPLAY_BODY: &[u8] = b"<S:replay-report xmlns:S=\"svn:\"><S:include-path></S:include-path>\
+<S:low-water-mark>0</S:low-water-mark><S:send-deltas>1</S:send-deltas></S:replay-report>";
+
+  fn owner() -> Principal {
+    Principal::Uid {
+      host: HostId(0),
+      uid: OWNER_UID,
+    }
+  }
+
+  struct TestAuth;
+
+  impl Authenticator for TestAuth {
+    async fn prove(&self, credential: &Credential) -> Result<Proven, Unproven> {
+      let secret = match credential {
+        Credential::Basic { password, .. } => password.as_slice(),
+        Credential::Bearer(token) => token.as_slice(),
+      };
+      if secret == TEST_TOKEN.as_bytes() {
+        Ok(Proven {
+          principal: owner(),
+          bearer_expires_ns: None,
+        })
+      } else {
+        Err(Unproven::Unknown)
+      }
+    }
+  }
+
+  fn request_bytes(method: &str, target: &str) -> Vec<u8> {
+    format!(
+      "{method} {target} HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
+    )
+    .into_bytes()
+  }
+
+  fn parse_head(bytes: &[u8]) -> Head<'_> {
+    match HeadReader::new().read(bytes, &mut slates_http::Admission::new(TEST_ROOM)) {
+      Ok(Progress::Complete { value, .. }) => value,
+      other => panic!("unexpected head parse: {other:?}"),
+    }
+  }
+
+  fn dav_site() -> SvnSite<TestAuth, super::super::daemon_edge::ShardRepositories, ServedRecords> {
+    SvnSite::new(
+      "slates".to_owned(),
+      TEST_ROOM,
+      TestAuth,
+      super::super::daemon_edge::ShardRepositories,
+      ServedRecords,
+    )
+  }
+
+  async fn open_exchange(
+    site: &mut SvnSite<TestAuth, super::super::daemon_edge::ShardRepositories, ServedRecords>,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+  ) -> SvnExchange<ServedRecords> {
+    let asked = request_bytes(method, target);
+    let Answer::Serve { mut exchange, .. } = site.answer(&parse_head(&asked)).await.answer else {
+      panic!("expected Answer::Serve for {method} {target}");
+    };
+    if let Some(payload) = body {
+      exchange.body(payload).await.unwrap();
+    }
+    exchange.body_end(ClientGone::never()).await.unwrap();
+    exchange
+  }
+
+  fn shard_retention() -> (usize, u64) {
+    crate::state::with_state(|state| {
+      (
+        state.vcs_stores.svn_pieces_held(),
+        state.store.budget.retained(),
+      )
+    })
+    .expect("on shard")
+  }
+
+  /// A-955 R3 follow-up #1 (DAV `reclaim_if_idle` parity): Do run (1) a completed DAV `GET`,
+  /// (2) a completed DAV `REPORT` (`replay-report`), (3) a DAV `GET` dropped mid-transfer after
+  /// demoting piece 1 into `Pieces::cached`, and (4) a DAV `GET` dropped while holding an active
+  /// pinned `FetchedPiece` over a 200 KiB stored text held only on disk. Expect: non-vacuous
+  /// mid-request cache retention and pinning, followed by exact return to `(0 pinned, baseline
+  /// retained)` on completion (even before `SvnExchange` drops) and on every mid-request drop.
+  #[test]
+  fn t_a955_dav_reclaims_cached_base_text_retention_on_complete_and_drop() {
+    let bytes = crate::test_store::noise(200 << 10);
+    let (_store, daemon, _) =
+      crate::test_store::a_text_only_the_store_holds(&owner(), "stored", &bytes);
+    let (
+      before_retained,
+      after_get_pre_drop,
+      after_report_pre_drop,
+      mid_demoted,
+      after_demoted_drop,
+      mid_pinned,
+      after_pinned_drop,
+      fetched,
+    ) = crate::test_store::run_on_first(
+      &daemon,
+      || async {
+        let before = shard_retention().1;
+        let mut site = dav_site();
+
+        // 1. Completed GET reclaims before exchange drop.
+        let mut get_ex = open_exchange(&mut site, "GET", "/stored/trunk/a.bin", None).await;
+        let mut out = Vec::new();
+        while get_ex.reply(&mut out, ClientGone::never()).await.unwrap() {}
+        let get_pre_drop = shard_retention();
+        drop(get_ex);
+
+        // 2. Completed REPORT reclaims before exchange drop.
+        let mut rep_ex =
+          open_exchange(&mut site, "REPORT", "/stored/!svn/rev/1", Some(REPLAY_BODY)).await;
+        out.clear();
+        while rep_ex.reply(&mut out, ClientGone::never()).await.unwrap() {}
+        let rep_pre_drop = shard_retention();
+        drop(rep_ex);
+
+        // 3. Mid-GET drop after piece 1 was fetched, read, and demoted into Pieces::cached.
+        let mut drop_cached = open_exchange(&mut site, "GET", "/stored/trunk/a.bin", None).await;
+        out.clear();
+        // First reply waits & fetches piece 1; second reply reads piece 1 and demotes it.
+        assert!(
+          drop_cached
+            .reply(&mut out, ClientGone::never())
+            .await
+            .unwrap()
+        );
+        assert!(
+          drop_cached
+            .reply(&mut out, ClientGone::never())
+            .await
+            .unwrap()
+        );
+        let mid_demoted = shard_retention();
+        drop(drop_cached);
+        let after_demoted = shard_retention();
+
+        // 4. Mid-GET drop while piece 1 is actively pinned.
+        let mut drop_pinned = open_exchange(&mut site, "GET", "/stored/trunk/a.bin", None).await;
+        out.clear();
+        assert!(
+          drop_pinned
+            .reply(&mut out, ClientGone::never())
+            .await
+            .unwrap()
+        );
+        let mid_pinned = shard_retention();
+        drop(drop_pinned);
+        let after_pinned = shard_retention();
+
+        let fetched = crate::state::with_state(|state| {
+          state
+            .refusals
+            .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        (
+          before,
+          get_pre_drop,
+          rep_pre_drop,
+          mid_demoted,
+          after_demoted,
+          mid_pinned,
+          after_pinned,
+          fetched,
+        )
+      },
+      TEST_WAIT,
+    );
+    daemon.stop();
+    assert!(fetched >= 1, "expected at least one stored piece fetch");
+    assert_eq!(
+      after_get_pre_drop,
+      (0, before_retained),
+      "completed DAV GET must reclaim idle cache before drop"
+    );
+    assert_eq!(
+      after_report_pre_drop,
+      (0, before_retained),
+      "completed DAV REPORT must reclaim idle cache before drop"
+    );
+    assert!(
+      mid_demoted.1 > before_retained,
+      "non-vacuity: mid-GET demoted piece must charge retention ({} <= {before_retained})",
+      mid_demoted.1
+    );
+    assert_eq!(
+      after_demoted_drop,
+      (0, before_retained),
+      "mid-GET drop after demotion must reclaim idle cache"
+    );
+    assert_eq!(
+      mid_pinned.0, 1,
+      "non-vacuity: mid-GET fetch must pin 1 piece"
+    );
+    assert_eq!(
+      after_pinned_drop,
+      (0, before_retained),
+      "mid-GET drop while pinned must unpin and reclaim idle cache"
+    );
+  }
+}

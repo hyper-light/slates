@@ -1059,12 +1059,19 @@ async fn fetch_piece(
   conversation.fetched = None;
   let fetching = now_ns();
   if wanted.offset == 0
-    && let Some((max_items, max_bytes)) = prefetch_limits()
+    && let Some(upcoming) = crate::state::with_state(|state| {
+      let (max_items, max_bytes) = prefetch_limits_in(state);
+      let records = state.vcs_stores.subversion_records(repository)?;
+      Some(
+        conversation
+          .connection
+          .upcoming_texts_with_index(records.index(), max_items, max_bytes),
+      )
+    })
+    .flatten()
+    && !upcoming.is_empty()
   {
-    let upcoming = conversation.connection.upcoming_texts(max_items, max_bytes);
-    if !upcoming.is_empty() {
-      crate::vcs_store::svn_texts::prefetch_batch(repository, wanted, upcoming).await;
-    }
+    crate::vcs_store::svn_texts::prefetch_batch(repository, wanted, upcoming).await;
   }
   let fetched = FetchedPiece::fetch(repository, wanted).await;
   count_since(FETCH_WAIT_NS, fetching);
@@ -1076,18 +1083,20 @@ async fn fetch_piece(
 }
 
 /// Derived prefetch batch limits `(max_items, max_bytes)` from the shard's slab slots, copy slice
-/// size, and live mapped `ShardBudget` headroom (R3).
-fn prefetch_limits() -> Option<(usize, u64)> {
-  crate::state::with_state(|state| {
-    let slots = state.config.region.slots.max(1);
-    let max_items = usize::try_from(slots).unwrap_or(usize::MAX);
-    let max_bytes = state
-      .config
-      .copy_slice_bytes()
-      .saturating_mul(u64::from(slots))
-      .min(state.store.budget.admittable());
-    (max_items, max_bytes)
-  })
+/// size, host page size, and live mapped `ShardBudget` headroom (R3).
+fn prefetch_limits_in(state: &crate::state::ShardState) -> (usize, u64) {
+  let slots = state.config.region.slots.max(1);
+  let max_bytes = state
+    .config
+    .copy_slice_bytes()
+    .saturating_mul(u64::from(slots))
+    .min(state.store.budget.admittable());
+  let page = state.config.region.page.max(1);
+  let pages = max_bytes.checked_div(page).unwrap_or(0);
+  let max_items = usize::try_from(pages)
+    .unwrap_or(usize::MAX)
+    .max(usize::try_from(slots).unwrap_or(usize::MAX));
+  (max_items, max_bytes)
 }
 
 /// If `went` continues the conversation with no buffered client bytes left and no streamed fetch in

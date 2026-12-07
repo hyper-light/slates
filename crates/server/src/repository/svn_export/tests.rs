@@ -227,10 +227,21 @@ fn an_export_reads_a_text_ram_does_not_hold_through_the_store() {
   assert_eq!(left, 0, "a fetched piece was kept");
 }
 
-/// Steps `job`'s first walk until it waits on a stored text piece, returning whether it paused.
+/// Completes metadata-only Walk 1 and `prepare`, then steps Walk 2 until it waits on a stored
+/// text piece, returning whether it paused (`A-955` R3 follow-up #2: Walk 1 never reads texts).
 fn step_until_waiting(job: &mut ExportJob) -> bool {
   for _ in 0..SLICE_LIMIT {
     match on(|state| job.measure_step(state)) {
+      Ok(true) => break,
+      Ok(false) => {}
+      Err(_) => return false,
+    }
+  }
+  if on(|state| job.prepare(state)).is_err() {
+    return false;
+  }
+  for _ in 0..SLICE_LIMIT {
+    match on(|state| job.write_step(state)) {
       Ok(false) if job.waiting.is_some() => return true,
       Ok(false) => {}
       Ok(true) | Err(_) => return false,
@@ -292,13 +303,13 @@ fn t_a955_completed_export_reclaims_cached_base_text_retention() {
   );
 }
 
-/// Runs an `ExportJob` mid-walk until `let_go_fetched` demotes piece 1 into `Pieces::cached`
-/// (`admitted == None`, `fetched == None`), then drops it; returns `(mid_walk_retained, after_drop)`.
+/// Runs an `ExportJob` mid-write-walk until `let_go_fetched` demotes piece 1 into `Pieces::cached`
+/// (`fetched == None`), then drops it; returns `(mid_walk_retained, after_drop)`.
 async fn run_drop_after_let_go(id: RepositoryId) -> (u64, (usize, u64)) {
   let mut job = job_of(id, ((0, 1), Format::Two), "drop-cached");
   assert!(step_until_waiting(&mut job));
   assert_eq!(job.fetch_waited().await, Ok(()));
-  assert_eq!(on(|state| job.measure_step(state)), Ok(false));
+  assert_eq!(on(|state| job.write_step(state)), Ok(false));
   let mid_walk_retained = on(|state| state.store.budget.retained());
   drop(job);
   let after_drop = on(|state| {

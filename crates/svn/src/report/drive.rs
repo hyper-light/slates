@@ -767,6 +767,10 @@ pub struct Drive {
   failure: Option<DriveFailure>,
   /// The svndiff version and compression its deltas are encoded in.
   encoding: (Version, Compression),
+  /// Whether modified files over uncompressed `svndiff0` (loopback links) stream target bytes
+  /// directly via [`Call::SimpleInsertion`] with exact `base_md5` / `target_md5` headers instead
+  /// of reading historical base texts from disk and running xdelta.
+  direct_updates: bool,
   /// Derived copy-slice size (`1..=WINDOW_LIMIT`) for delta reads and piece writes.
   copy_step: usize,
   /// Reusable scratch buffer for owned fulltext runs or multi-part delta writes, eliminating
@@ -814,6 +818,7 @@ impl Drive {
       ended: false,
       failure: None,
       encoding: (Version::Zero, Compression::Stored),
+      direct_updates: false,
       copy_step: STEP_WORK,
       direct_scratch: Vec::new(),
       direct_svndiff0_windows: 0,
@@ -833,6 +838,15 @@ impl Drive {
     self
   }
 
+  /// Configures whether modified files under `(Version::Zero, Compression::Stored)` stream
+  /// target bytes directly via [`Call::SimpleInsertion`] (preserving `ApplyTextDelta.base_md5`
+  /// and `CloseFile.md5` verification while eliminating historical base reads and xdelta CPU on
+  /// local loopback links).
+  pub fn with_direct_updates(mut self, enabled: bool) -> Self {
+    self.direct_updates = enabled;
+    self
+  }
+
   /// Sets the derived copy-slice byte step (clamped to `1..=WINDOW_LIMIT`) for delta window reads
   /// and piece writes, replacing the 1 KiB default when a live shard supplies its measured copy
   /// slice.
@@ -847,6 +861,29 @@ impl Drive {
   /// Inspects at most `min(max_items * TEXTS_PER_FILE, UPCOMING_SCAN_CEILING)` directory entries
   /// across open frames so sparse updates in large directories stay bounded per shard turn.
   pub fn upcoming_texts(&self, max_items: usize, max_bytes: u64) -> Vec<ContentIdentity> {
+    self.collect_upcoming(None, max_items, max_bytes)
+  }
+
+  /// Peeks at upcoming file text identities in exact DFS traversal order across open and child
+  /// directories via `index`, bounding total inspected entries to
+  /// `min(max_items * TEXTS_PER_FILE, UPCOMING_SCAN_CEILING)` so batch prefetches never thrash
+  /// past subdirectories.
+  pub fn upcoming_texts_with_index(
+    &self,
+    index: &Index,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<ContentIdentity> {
+    self.collect_upcoming(Some(index), max_items, max_bytes)
+  }
+
+  /// Unified DFS collector for [`Self::upcoming_texts`] and [`Self::upcoming_texts_with_index`].
+  fn collect_upcoming(
+    &self,
+    index: Option<&Index>,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<ContentIdentity> {
     if max_items == 0 || max_bytes == 0 {
       note_upcoming_scanned(0);
       return Vec::new();
@@ -854,25 +891,24 @@ impl Drive {
     let scan_cap = max_items
       .saturating_mul(TEXTS_PER_FILE)
       .min(UPCOMING_SCAN_CEILING);
-    let mut scan_left = scan_cap;
-    let mut out = Vec::new();
-    let mut bytes = 0u64;
+    let mut collector = UpcomingCollector {
+      index,
+      direct_updates: self.direct_updates,
+      max_items,
+      max_bytes,
+      scan_left: scan_cap,
+      out: Vec::new(),
+      bytes: 0,
+    };
     for frame in self.frames.iter().rev() {
-      if let Frame::Directory(dir) = frame {
-        collect_dir_upcoming(
-          dir,
-          (max_items, max_bytes),
-          &mut scan_left,
-          &mut out,
-          &mut bytes,
-        );
-        if out.len() >= max_items || bytes >= max_bytes || scan_left == 0 {
-          break;
-        }
+      if let Frame::Directory(dir) = frame
+        && !collector.collect_frame(dir, self)
+      {
+        break;
       }
     }
-    note_upcoming_scanned(scan_cap.saturating_sub(scan_left));
-    out
+    note_upcoming_scanned(scan_cap.saturating_sub(collector.scan_left));
+    collector.out
   }
 
   /// The next call, made within `steps` steps of the walk; [`Next::Paused`] when they are spent
@@ -935,7 +971,7 @@ impl Drive {
   /// Checks whether `file` at [`FilePhase::Windows`] can emit a direct simple-insertion window or a
   /// zero-alloc made delta piece.
   fn peek_file_window_step(&self, file: &FileFrame) -> Option<DirectStep> {
-    if file.source.is_none()
+    if (file.source.is_none() || self.direct_updates)
       && self.encoding == (Version::Zero, Compression::Stored)
       && file.window.is_none()
       && file.target.text.is_some_and(|text| file.sent < text.size)
@@ -1867,53 +1903,255 @@ const TEXTS_PER_FILE: usize = 2;
 /// Derived: `LIST_STEP × LIST_STEP` from [`LIST_STEP`] (A-759).
 const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
 
-/// Collects upcoming changed-file base and target text identities from `dir` within `(max_items,
-/// max_bytes)`, inspecting at most `*scan_left` directory entries so sparse updates in large
-/// directories stay bounded per shard turn.
-fn collect_dir_upcoming(
-  dir: &DirectoryFrame,
-  (max_items, max_bytes): (usize, u64),
-  scan_left: &mut usize,
-  out: &mut Vec<ContentIdentity>,
-  bytes: &mut u64,
-) {
-  for (name, t_entry) in &dir.t_entries {
-    if out.len() >= max_items || *bytes >= max_bytes || *scan_left == 0 {
-      return;
-    }
-    *scan_left = scan_left.saturating_sub(1);
-    if t_entry.kind != NodeKind::File {
-      continue;
-    }
-    let s_entry = dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File);
-    if s_entry.is_some_and(|s| s.text == t_entry.text) {
-      continue;
-    }
-    for candidate in [s_entry.and_then(|s| s.text), t_entry.text]
-      .into_iter()
-      .flatten()
-    {
-      push_upcoming(candidate, (max_items, max_bytes), out, bytes);
-    }
-  }
+/// Bounded DFS state for collecting upcoming changed-file text identities in exact [`Drive`]
+/// visit order without prefetching past unexpanded subdirectories.
+struct UpcomingCollector<'a> {
+  /// Optional index for descending into upcoming child directories.
+  index: Option<&'a Index>,
+  /// Whether loopback direct updates skip reading historical `s_entry` base texts.
+  direct_updates: bool,
+  /// Maximum text identities to collect.
+  max_items: usize,
+  /// Maximum combined text bytes to collect.
+  max_bytes: u64,
+  /// Remaining directory entries permitted to inspect.
+  scan_left: usize,
+  /// Collected identities in traversal order.
+  out: Vec<ContentIdentity>,
+  /// Combined byte size of collected identities.
+  bytes: u64,
 }
 
-/// Appends `candidate` to `out` if non-empty, unique, and within `(max_items, max_bytes)`.
-fn push_upcoming(
-  candidate: Text,
-  (max_items, max_bytes): (usize, u64),
-  out: &mut Vec<ContentIdentity>,
-  bytes: &mut u64,
-) {
-  if candidate.size == 0
-    || out.len() >= max_items
-    || bytes.saturating_add(candidate.size) > max_bytes
-    || out.contains(&candidate.identity)
-  {
-    return;
+/// One pending subdirectory cursor on the DFS prefetch stack.
+struct PendingDir {
+  /// Corresponding source directory node-revision (if present and a directory).
+  source: Option<NodeRevisionId>,
+  /// Target directory node-revision.
+  target: NodeRevisionId,
+  /// Working-copy depth of this directory.
+  wc_depth: Depth,
+  /// Requested depth of this directory.
+  requested_depth: Depth,
+  /// Last child name visited (cursor for `Index::dir_entries_after`).
+  after: Option<String>,
+}
+
+impl UpcomingCollector<'_> {
+  /// Whether any collection bound (item count, byte cap, or scan ceiling) is reached.
+  fn full(&self) -> bool {
+    self.out.len() >= self.max_items || self.bytes >= self.max_bytes || self.scan_left == 0
   }
-  out.push(candidate.identity);
-  *bytes = bytes.saturating_add(candidate.size);
+
+  /// Appends `candidate` if non-empty, unique, and within `(max_items, max_bytes)`.
+  fn push(&mut self, candidate: Text) {
+    if candidate.size == 0
+      || self.out.len() >= self.max_items
+      || self.bytes.saturating_add(candidate.size) > self.max_bytes
+      || self.out.contains(&candidate.identity)
+    {
+      return;
+    }
+    self.out.push(candidate.identity);
+    self.bytes = self.bytes.saturating_add(candidate.size);
+  }
+
+  /// Collects upcoming texts from an open [`DirectoryFrame`]. Returns `true` only when the entire
+  /// frame finished cleanly without hitting a cap or an unexpanded subdirectory.
+  fn collect_frame(&mut self, dir: &DirectoryFrame, drive: &Drive) -> bool {
+    for (name, t_entry) in &dir.t_entries {
+      if self.full() {
+        return false;
+      }
+      self.scan_left = self.scan_left.saturating_sub(1);
+      if t_entry.kind == NodeKind::File {
+        self.collect_frame_file(dir, name, *t_entry);
+        continue;
+      }
+      if !self.collect_frame_subdir(dir, drive, name, *t_entry) {
+        return false;
+      }
+    }
+    !self.full()
+  }
+
+  /// Records a changed file entry from an open [`DirectoryFrame`].
+  fn collect_frame_file(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) {
+    let s_entry = dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File);
+    if s_entry.is_some_and(|s| s.text == t_entry.text) {
+      return;
+    }
+    if !self.direct_updates
+      && let Some(source) = s_entry.and_then(|s| s.text)
+    {
+      self.push(source);
+    }
+    if let Some(target) = t_entry.text {
+      self.push(target);
+    }
+  }
+
+  /// Handles a subdirectory entry in an open [`DirectoryFrame`]: skips unchanged or depth-excluded
+  /// directories, descends via `index` when available, or stops (returns `false`) rather than
+  /// prefetching sibling files that will be evicted while descending into this subdirectory.
+  fn collect_frame_subdir(
+    &mut self,
+    dir: &DirectoryFrame,
+    drive: &Drive,
+    name: &str,
+    t_entry: Dirent,
+  ) -> bool {
+    let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::Directory);
+    if !upgrade && (dir.wc_depth < Depth::Immediates || dir.requested_depth == Depth::Files) {
+      return true;
+    }
+    let s_entry = (!upgrade)
+      .then(|| {
+        dir
+          .s_entries
+          .get(name)
+          .filter(|s| s.kind == NodeKind::Directory)
+          .copied()
+      })
+      .flatten();
+    if s_entry.is_some_and(|s| s.id == t_entry.id)
+      && !drive.any_path_info(&join_relpath(&dir.e_path, name))
+    {
+      return true;
+    }
+    let Some(index) = self.index else {
+      return false;
+    };
+    self.descend_dir(
+      index,
+      PendingDir {
+        source: s_entry.map(|s| s.id),
+        target: t_entry.id,
+        wc_depth: below(dir.wc_depth),
+        requested_depth: below(dir.requested_depth),
+        after: None,
+      },
+    )
+  }
+
+  /// Iteratively descends into `root` in exact byte-order DFS via `index`, respecting depth and
+  /// all collection/scan caps. Returns `true` if the entire subtree completed within budget.
+  fn descend_dir(&mut self, index: &Index, root: PendingDir) -> bool {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+      if self.full() {
+        return false;
+      }
+      if !self.step_pending_dir(index, cur, &mut stack) {
+        return false;
+      }
+    }
+    !self.full()
+  }
+
+  /// Processes one chunk of children of `cur`, pushing continuations and child subdirectories onto
+  /// `stack` in DFS order.
+  fn step_pending_dir(
+    &mut self,
+    index: &Index,
+    cur: PendingDir,
+    stack: &mut Vec<PendingDir>,
+  ) -> bool {
+    if cur.requested_depth == Depth::Empty {
+      return true;
+    }
+    let Ok(Some((listed, more))) =
+      index.dir_entries_after(cur.target, cur.after.as_deref(), self.scan_left)
+    else {
+      return false;
+    };
+    let last_idx = listed.len().saturating_sub(1);
+    for (idx, (name, t_id)) in listed.into_iter().enumerate() {
+      if self.full() {
+        return false;
+      }
+      self.scan_left = self.scan_left.saturating_sub(1);
+      if self.visit_index_child(index, &cur, (&name, t_id), (idx < last_idx || more, stack)) {
+        return true;
+      }
+    }
+    if more && !self.full() {
+      return false;
+    }
+    !self.full()
+  }
+
+  /// Visits one child `(name, t_id)` inside `cur`. Returns `true` if a subdirectory was pushed
+  /// onto `stack` so the caller stops the current loop and descends immediately.
+  fn visit_index_child(
+    &mut self,
+    index: &Index,
+    cur: &PendingDir,
+    (name, t_id): (&str, NodeRevisionId),
+    (has_more_siblings, stack): (bool, &mut Vec<PendingDir>),
+  ) -> bool {
+    let Ok(t_node) = index.node_revision(t_id) else {
+      return false;
+    };
+    let upgrade = is_depth_upgrade(cur.wc_depth, cur.requested_depth, t_node.kind());
+    let s_id = (!upgrade)
+      .then(|| {
+        cur
+          .source
+          .and_then(|s| index.dir_child(s, name).ok().flatten())
+      })
+      .flatten();
+    if t_node.kind() == NodeKind::File {
+      self.visit_index_file(index, s_id, &t_node);
+      return false;
+    }
+    if s_id == Some(t_id)
+      || (!upgrade && (cur.wc_depth < Depth::Immediates || cur.requested_depth == Depth::Files))
+    {
+      return false;
+    }
+    if has_more_siblings {
+      stack.push(PendingDir {
+        source: cur.source,
+        target: cur.target,
+        wc_depth: cur.wc_depth,
+        requested_depth: cur.requested_depth,
+        after: Some(name.to_owned()),
+      });
+    }
+    let s_dir = s_id.filter(|&sid| {
+      index
+        .node_revision(sid)
+        .is_ok_and(|node| node.kind() == NodeKind::Directory)
+    });
+    stack.push(PendingDir {
+      source: s_dir,
+      target: t_id,
+      wc_depth: below(cur.wc_depth),
+      requested_depth: below(cur.requested_depth),
+      after: None,
+    });
+    true
+  }
+
+  /// Records changed file text identities for one child visited via `index`.
+  fn visit_index_file(&mut self, index: &Index, s_id: Option<NodeRevisionId>, t_node: &Node<'_>) {
+    let s_text = s_id
+      .and_then(|sid| index.node_revision(sid).ok())
+      .filter(|node| node.kind() == NodeKind::File)
+      .and_then(|node| node.text());
+    let t_text = t_node.text();
+    if s_text == t_text {
+      return;
+    }
+    if !self.direct_updates
+      && let Some(source) = s_text
+    {
+      self.push(source);
+    }
+    if let Some(target) = t_text {
+      self.push(target);
+    }
+  }
 }
 
 /// Revision date and author prepared for [`Call::EntryProperties`].

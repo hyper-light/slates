@@ -93,6 +93,10 @@ struct OpenText {
   digests: Option<Digests>,
 }
 
+/// The bytes [`record_end`] writes after a node's content block (two line feeds).
+/// Format: `dump.c` 1542 (`"\n\n"`).
+const RECORD_END_LEN: u64 = 2;
+
 impl Writer {
   /// A writer that has written nothing.
   pub fn new() -> Self {
@@ -120,6 +124,24 @@ impl Writer {
       Event::Window(window) => self.window(window, out),
       Event::TextEnd => self.text_end(out),
     }
+  }
+
+  /// Advances past an open text or delta section without reading or writing its payload bytes
+  /// (used by metadata-only export sizing), returning the exact byte count skipped (the section's
+  /// stated byte length plus the two trailing line feeds of [`record_end`]).
+  ///
+  /// # Errors
+  /// [`DumpError::OutOfOrder`] when no text or delta section is open at offset 0.
+  pub fn skip_text(&mut self) -> Result<u64, DumpError> {
+    let left = match &self.state {
+      WriteState::Text(text) => text.left,
+      WriteState::DeltaHeader(left) => *left,
+      _ => return Err(DumpError::OutOfOrder),
+    };
+    self.state = WriteState::Between;
+    left
+      .checked_add(RECORD_END_LEN)
+      .ok_or(DumpError::OutOfOrder)
   }
 
   /// Ends the stream.

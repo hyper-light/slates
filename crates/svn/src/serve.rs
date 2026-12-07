@@ -841,6 +841,22 @@ impl Connection {
     }
   }
 
+  /// Peeks at upcoming file text identities from an active report exchange in exact DFS traversal
+  /// order across subdirectories using `index`.
+  pub fn upcoming_texts_with_index(
+    &self,
+    index: &crate::index::Index,
+    max_items: usize,
+    max_bytes: u64,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Reporting(_, exchange) => {
+        exchange.upcoming_texts_with_index(index, max_items, max_bytes)
+      }
+      _ => Vec::new(),
+    }
+  }
+
   /// Sets or clears caller-supplied per-path commit rules for this session (live `SvnPolicy`
   /// compiled into [`commit_drive::CommitRules`]), also updating any in-flight commit drive so
   /// mid-edit policy revocations take effect on the very next editor command.

@@ -49,6 +49,7 @@ use crate::dump::{
 use crate::index::{Action, ChangedPath, ContentIdentity, NodeKind, Revision, Text};
 use crate::svndiff::{
   Compression, DeltasAt, Encoder, HEADER_LEN, Version, WINDOW_LIMIT, deltas, deltas_at,
+  max_svndiff0_len,
 };
 
 /// What one call of [`Exporter::export`] wrote.
@@ -84,6 +85,9 @@ pub struct Exporter {
   /// The most bytes of a whole text (format 2) one call writes: the caller's ([`Exporter::with_text_piece`]), a
   /// window's room until it says ([`WINDOW_LIMIT`]). The dump's bytes are the same whatever it is.
   text_piece: NonZeroUsize,
+  /// Canonical BLAKE3 fingerprint of every revision header, property section, node metadata, and
+  /// text identity walked so far, identical between [`Self::measure_step`] and [`Self::export`].
+  metadata: blake3::Hasher,
 }
 
 /// A revision's replay between calls of [`Exporter::export`]: its changed paths in the path driver's order, how many
@@ -179,6 +183,10 @@ impl Exporter {
         youngest,
       });
     }
+    let mut metadata = blake3::Hasher::new();
+    metadata.update(&format.number().to_be_bytes());
+    metadata.update(&first.to_be_bytes());
+    metadata.update(&last.to_be_bytes());
     Ok(Self {
       writer: Writer::new(),
       format,
@@ -188,7 +196,55 @@ impl Exporter {
       refused: None,
       drive: None,
       text_piece: window_room()?,
+      metadata,
     })
+  }
+
+  /// Finalizes the canonical BLAKE3 metadata-and-text-identity digest accumulated across every
+  /// revision and node walked by [`Self::measure_step`] or [`Self::export`].
+  pub fn metadata_digest(&self) -> [u8; 32] {
+    *self.metadata.finalize().as_bytes()
+  }
+
+  /// Advances one bounded metadata-only sizing step without reading or decompressing any file text
+  /// from a [`TextSource`] (`A-955` R3 follow-up #2). Returns `Ok(Some(bytes))` for one revision
+  /// header or changed path (exact byte length for [`Format::Two`], provable tight upper bound for
+  /// [`Format::Three`] via [`max_svndiff0_len`]), or `Ok(None)` when the range is complete.
+  ///
+  /// # Errors
+  /// [`MigrationRefusal`] matching [`Self::export`] on corrupt records or invalid headers.
+  pub fn measure_step(&mut self, repository: &Repository) -> Result<Option<u64>, MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    let Some(revision) = self.next else {
+      return Ok(None);
+    };
+    let mut scratch = Vec::new();
+    let result = if self.drive.is_some() {
+      self.step_measure(repository, revision, &mut scratch)
+    } else {
+      self.begin(repository, revision, &mut scratch).map(|done| {
+        let len = u64::try_from(scratch.len()).unwrap_or(u64::MAX);
+        (done, len)
+      })
+    };
+    match result {
+      Err(refusal) => {
+        self.refused = Some(refusal.clone());
+        Err(refusal)
+      }
+      Ok((false, bytes)) => Ok(Some(bytes)),
+      Ok((true, bytes)) => {
+        self.drive = None;
+        self.next = if revision < self.last {
+          revision.checked_add(1)
+        } else {
+          None
+        };
+        Ok(Some(bytes))
+      }
+    }
   }
 
   /// This export with each whole text (format 2) written `piece` bytes a call: what a caller sizes to the time its
@@ -257,6 +313,7 @@ impl Exporter {
     revision: Revision,
     out: &mut Vec<u8>,
   ) -> Result<bool, MigrationRefusal> {
+    let start = out.len();
     let mut stream = Stream {
       writer: &mut self.writer,
       out,
@@ -274,6 +331,10 @@ impl Exporter {
       properties: Some(properties_len(properties)?),
     }))?;
     stream.properties(properties)?;
+    if let Some(written) = out.get(start..) {
+      self.metadata.update(b"R");
+      hash_bytes(&mut self.metadata, written);
+    }
     if revision == 0 {
       return Ok(true);
     }
@@ -301,6 +362,59 @@ impl Exporter {
     Ok(false)
   }
 
+  /// One metadata-only sizing step of the pending revision: writes only headers and property
+  /// sections into `scratch` and skips file text payloads via [`Writer::skip_text`].
+  fn step_measure(
+    &mut self,
+    repository: &Repository,
+    revision: Revision,
+    scratch: &mut Vec<u8>,
+  ) -> Result<(bool, u64), MigrationRefusal> {
+    let deltas = deltas_room(self.format)?;
+    let Exporter {
+      writer,
+      drive,
+      metadata,
+      ..
+    } = self;
+    let pending = drive.as_mut().ok_or(MigrationRefusal::Corrupt)?;
+    let row = pending.rows.get(pending.at).cloned();
+    let mut drive = Drive {
+      repository,
+      revision,
+      deltas,
+      stream: Stream {
+        writer,
+        out: scratch,
+      },
+      stack: std::mem::take(&mut pending.stack),
+      last: pending.last.take(),
+      text: None,
+      measured: Measure::Bound,
+      metadata: Some(metadata),
+      skipped: 0,
+    };
+    let Some(row) = row else {
+      let skipped = drive.skipped;
+      drive.finish()?;
+      let len = u64::try_from(scratch.len())
+        .ok()
+        .and_then(|wrote| wrote.checked_add(skipped))
+        .ok_or(MigrationRefusal::Corrupt)?;
+      return Ok((true, len));
+    };
+    drive.step(&row)?;
+    let skipped = drive.skipped;
+    pending.at = pending.at.saturating_add(1);
+    pending.stack = drive.stack;
+    pending.last = drive.last;
+    let len = u64::try_from(scratch.len())
+      .ok()
+      .and_then(|wrote| wrote.checked_add(skipped))
+      .ok_or(MigrationRefusal::Corrupt)?;
+    Ok((false, len))
+  }
+
   /// Writes the pending revision's next changed path through the path driver, or, past its last, closes the
   /// directories still open; whether the revision is written.
   fn step(
@@ -310,7 +424,12 @@ impl Exporter {
     out: &mut Vec<u8>,
   ) -> Result<bool, MigrationRefusal> {
     let deltas = deltas_room(self.format)?;
-    let Exporter { writer, drive, .. } = self;
+    let Exporter {
+      writer,
+      drive,
+      metadata,
+      ..
+    } = self;
     let pending = drive.as_mut().ok_or(MigrationRefusal::Corrupt)?;
     if let Some(texting) = pending.text {
       let mut stream = Stream { writer, out };
@@ -350,6 +469,8 @@ impl Exporter {
         last: pending.last.clone(),
         text: None,
         measured: Measure::Wanted(std::cell::Cell::new(None)),
+        metadata: None,
+        skipped: 0,
       };
       dry.step(row)?;
       if let Measure::Wanted(wanted) = &dry.measured
@@ -373,6 +494,8 @@ impl Exporter {
       last: pending.last.take(),
       text: None,
       measured: Measure::Given(pending.measured.take()),
+      metadata: Some(metadata),
+      skipped: 0,
     };
     let Some(row) = row else {
       drive.finish()?;
@@ -454,9 +577,13 @@ struct Drive<'a> {
   last: Option<String>,
   /// The text the record it wrote last owes, written by the calls after it.
   text: Option<Texting>,
-  /// A delta's svndiff length: given, measured by the calls before this step; or wanted, by a step run only to learn
-  /// which delta its record carries.
+  /// A delta's svndiff length: given, measured by the calls before this step; wanted, by a step
+  /// run only to learn which delta its record carries; or bounded, for metadata-only sizing.
   measured: Measure,
+  /// Canonical metadata hasher (`None` on dry-run probes so records are hashed once).
+  metadata: Option<&'a mut blake3::Hasher>,
+  /// Bytes skipped past text/delta sections during metadata-only sizing ([`Measure::Bound`]).
+  skipped: u64,
 }
 
 /// A changed path's delta length, for its record's header (format 3).
@@ -465,6 +592,8 @@ enum Measure {
   Given(Option<u64>),
   /// The step is run to learn it: the texts of the delta it writes, set once it plans one.
   Wanted(std::cell::Cell<Option<(Option<Text>, Option<Text>)>>),
+  /// Metadata-only sizing: use [`max_svndiff0_len`] for Format 3 and skip writing text payloads.
+  Bound,
 }
 
 impl<'a> Drive<'a> {
@@ -547,6 +676,10 @@ impl<'a> Drive<'a> {
   fn close(&mut self) -> Result<(), MigrationRefusal> {
     let closed = self.stack.pop().ok_or(MigrationRefusal::Corrupt)?;
     for path in &closed.deleted {
+      if let Some(hasher) = self.metadata.as_deref_mut() {
+        hasher.update(b"D");
+        hash_bytes(hasher, path.as_bytes());
+      }
       self.record(&NodeHeader {
         path: path.as_bytes().to_vec(),
         kind: None,
@@ -738,6 +871,10 @@ impl<'a> Drive<'a> {
         wanted.set(Some((base_text, now.text)));
         u64::try_from(HEADER_LEN).map_err(|_| MigrationRefusal::Corrupt)?
       }
+      Measure::Bound => {
+        let target_size = now.text.map_or(0, |text| text.size);
+        max_svndiff0_len(target_size).ok_or(MigrationRefusal::Corrupt)?
+      }
       // Every format 3 step is run first to learn its delta, which is measured before it.
       Measure::Given(None) => return Err(MigrationRefusal::Corrupt),
     };
@@ -758,6 +895,9 @@ impl<'a> Drive<'a> {
     header: &NodeHeader,
     sections: Sections,
   ) -> Result<(), MigrationRefusal> {
+    if let Some(hasher) = self.metadata.as_deref_mut() {
+      hash_node_metadata(hasher, header, &sections);
+    }
     self.record(header)?;
     if let Some(properties) = sections.properties {
       for (name, value) in &properties.entries {
@@ -768,6 +908,20 @@ impl<'a> Drive<'a> {
         self.stream.event(&Event::Property(entry))?;
       }
       self.stream.event(&Event::PropertiesEnd)?;
+    }
+    if matches!(self.measured, Measure::Bound) {
+      if sections.text.is_some() {
+        let skipped = self
+          .stream
+          .writer
+          .skip_text()
+          .map_err(MigrationRefusal::Stream)?;
+        self.skipped = self
+          .skipped
+          .checked_add(skipped)
+          .ok_or(MigrationRefusal::Corrupt)?;
+      }
+      return Ok(());
     }
     // The text itself is written by the calls after this one, a window a call (`write_text`).
     self.text = match sections.text {
@@ -1090,5 +1244,280 @@ fn copy_header(kind: NodeKind, source: &str, revision: Revision, before: &Facts)
     path: source.as_bytes().to_vec(),
     md5: text.map(|text| text.md5),
     sha1: text.map(|text| text.sha1),
+  }
+}
+
+/// Feeds a length-delimited byte slice into `hasher`.
+fn hash_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+  let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+  hasher.update(&len.to_be_bytes());
+  hasher.update(bytes);
+}
+
+/// Feeds an optional [`Text`] identity, size, MD5, and SHA-1 into `hasher`.
+fn hash_text_meta(hasher: &mut blake3::Hasher, text: Option<Text>) {
+  match text {
+    None => {
+      hasher.update(&[0]);
+    }
+    Some(text) => {
+      hasher.update(&[1]);
+      hasher.update(&text.identity);
+      hasher.update(&text.size.to_be_bytes());
+      hasher.update(&text.md5);
+      hasher.update(&text.sha1);
+    }
+  }
+}
+
+/// Feeds canonical node record metadata, properties, and text identities into `hasher`,
+/// independent of Format 3's computed delta byte length so [`Exporter::measure_step`] and
+/// [`Exporter::export`] produce identical digests over unchanged revisions.
+fn hash_node_metadata(hasher: &mut blake3::Hasher, header: &NodeHeader, sections: &Sections) {
+  hasher.update(b"N");
+  hash_bytes(hasher, &header.path);
+  let kind_tag = match header.kind {
+    None => b"-",
+    Some(NodeKind::File) => b"F",
+    Some(NodeKind::Directory) => b"D",
+  };
+  hasher.update(kind_tag);
+  hash_bytes(hasher, header.action.word());
+  hash_copy_meta(hasher, header.copy_from.as_ref());
+  hash_props_meta(hasher, sections.properties.as_ref());
+  match &sections.text {
+    None => {
+      hasher.update(b"-");
+    }
+    Some(TextPlan::Whole(text)) => {
+      hasher.update(b"W");
+      hash_text_meta(hasher, *text);
+    }
+    Some(TextPlan::Delta { source, target, .. }) => {
+      hasher.update(b"X");
+      hash_text_meta(hasher, *source);
+      hash_text_meta(hasher, *target);
+    }
+  }
+}
+
+/// Feeds optional copy-source metadata into `hasher`.
+fn hash_copy_meta(hasher: &mut blake3::Hasher, copy: Option<&CopyFrom>) {
+  match copy {
+    None => {
+      hasher.update(&[0]);
+    }
+    Some(copy) => {
+      hasher.update(&[1]);
+      hasher.update(&copy.revision.to_be_bytes());
+      hash_bytes(hasher, &copy.path);
+      hash_opt_bytes(hasher, copy.md5.as_ref().map(<[u8; 16]>::as_slice));
+      hash_opt_bytes(hasher, copy.sha1.as_ref().map(<[u8; 20]>::as_slice));
+    }
+  }
+}
+
+/// Feeds optional property-section metadata into `hasher`.
+fn hash_props_meta(hasher: &mut blake3::Hasher, props: Option<&PropertyPlan>) {
+  match props {
+    None => {
+      hasher.update(&[0]);
+    }
+    Some(props) => {
+      hasher.update(&[1, u8::from(props.delta)]);
+      let count = u64::try_from(props.entries.len()).unwrap_or(u64::MAX);
+      hasher.update(&count.to_be_bytes());
+      for (name, value) in &props.entries {
+        hash_bytes(hasher, name);
+        hash_opt_bytes(hasher, value.as_deref());
+      }
+    }
+  }
+}
+
+/// Feeds an optional byte slice into `hasher`.
+fn hash_opt_bytes(hasher: &mut blake3::Hasher, bytes: Option<&[u8]>) {
+  match bytes {
+    None => {
+      hasher.update(&[0]);
+    }
+    Some(bytes) => {
+      hasher.update(&[1]);
+      hash_bytes(hasher, bytes);
+    }
+  }
+}
+
+#[cfg(test)]
+mod measure_tests {
+  use std::collections::BTreeMap;
+  use std::num::NonZeroUsize;
+
+  use super::{Exporter, Exporting};
+  use crate::dump::{Admission, Format, Uuid};
+  use crate::migration::records::{Repository, Room};
+  use crate::migration::{Importer, Importing, Standalone};
+  use crate::svndiff::{
+    Compression, Encoder, HEADER_LEN, Version, WINDOW_LIMIT, deltas, max_svndiff0_len,
+  };
+
+  /// Format: fixtures committed under `crates/svn/fixtures/dump/`.
+  const FULL_DUMP: &[u8] = include_bytes!("../../fixtures/dump/full.dump");
+  /// Format: Format 3 fixture committed under `crates/svn/fixtures/dump/`.
+  const DELTAS_DUMP: &[u8] = include_bytes!("../../fixtures/dump/deltas.dump");
+  /// Shape: maximum step guard for unit test export loops.
+  const MAX_STEPS: usize = 1 << 16;
+
+  fn load_full_repo() -> Standalone {
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-000000000628").unwrap();
+    let room = Room {
+      entries: 1 << 20,
+      bytes: 1 << 30,
+    };
+    let mut standalone =
+      Standalone::new(Repository::new(uuid, b"2026-11-19T00:00:00.000000Z", room).unwrap());
+    let mut importer = Importer::new(Admission {
+      buffer_bytes: 1 << 20,
+    });
+    let mut at = 0usize;
+    loop {
+      match standalone
+        .import(&mut importer, &FULL_DUMP[at..], true)
+        .unwrap()
+      {
+        Importing::Done => return standalone,
+        Importing::NeedMore { consumed, .. } | Importing::Base { consumed, .. } => at += consumed,
+        Importing::Commit {
+          record, consumed, ..
+        } => {
+          standalone.commit_record(*record).unwrap();
+          at += consumed;
+        }
+      }
+    }
+  }
+
+  fn run_measure(repo: &Repository, first: u64, last: u64, format: Format) -> (u64, [u8; 32]) {
+    let mut exp = Exporter::new(repo, first, last, format).unwrap();
+    let mut total = 0u64;
+    for _ in 0..MAX_STEPS {
+      match exp.measure_step(repo).unwrap() {
+        Some(bytes) => total += bytes,
+        None => return (total, exp.metadata_digest()),
+      }
+    }
+    panic!("measure_step exceeded {MAX_STEPS}");
+  }
+
+  fn run_export(
+    standalone: &Standalone,
+    first: u64,
+    last: u64,
+    format: Format,
+  ) -> (Vec<u8>, [u8; 32]) {
+    let mut exp = Exporter::new(standalone.records(), first, last, format).unwrap();
+    let mut out = Vec::new();
+    for _ in 0..MAX_STEPS {
+      match exp
+        .export(standalone.records(), standalone, &mut out)
+        .unwrap()
+      {
+        Exporting::Wrote(_) => {}
+        Exporting::Done => return (out, exp.metadata_digest()),
+        Exporting::Waiting(w) => panic!("unexpected wait {w:?}"),
+      }
+    }
+    panic!("export exceeded {MAX_STEPS}");
+  }
+
+  /// A-955 R3 follow-up #2: Do run metadata-only `measure_step` vs full `export` on both Format 2
+  /// and Format 3 over `full.dump`'s entire history. Expect: Format 2 measured length equals
+  /// exported bytes identically; Format 3 measured bound >= exported bytes; `metadata_digest()`
+  /// matches identically for both formats and diverges on any revision-property mutation.
+  #[test]
+  fn measure_step_matches_export_length_and_metadata_digest() {
+    let mut standalone = load_full_repo();
+    let last = standalone.records().youngest();
+
+    let (m2_len, m2_hash) = run_measure(standalone.records(), 0, last, Format::Two);
+    let (e2_bytes, e2_hash) = run_export(&standalone, 0, last, Format::Two);
+    assert_eq!(e2_bytes, FULL_DUMP);
+    assert_eq!(m2_len, u64::try_from(e2_bytes.len()).unwrap());
+    assert_eq!(m2_hash, e2_hash);
+
+    let (m3_bound, m3_hash) = run_measure(standalone.records(), 0, last, Format::Three);
+    let (e3_bytes, e3_hash) = run_export(&standalone, 0, last, Format::Three);
+    assert_eq!(e3_bytes, DELTAS_DUMP);
+    assert!(
+      m3_bound >= u64::try_from(e3_bytes.len()).unwrap(),
+      "Format 3 upper bound {m3_bound} < actual {}",
+      e3_bytes.len()
+    );
+    assert_eq!(m3_hash, e3_hash);
+
+    // Mutate r0 properties: metadata_digest MUST diverge.
+    standalone
+      .commit_record(crate::commit::record::Record::RevisionProperties {
+        revision: 0,
+        properties: BTreeMap::from([(b"svn:log".to_vec(), b"mutated".to_vec())]),
+      })
+      .unwrap();
+    let (_, mutated_hash_2) = run_measure(standalone.records(), 0, last, Format::Two);
+    let (_, mutated_hash_3) = run_measure(standalone.records(), 0, last, Format::Three);
+    assert_ne!(mutated_hash_2, m2_hash);
+    assert_ne!(mutated_hash_3, m3_hash);
+  }
+
+  /// Verifies `max_svndiff0_len` strictly dominates actual `svndiff0` encoding across empty,
+  /// boundary, patterned, and pseudo-random multi-window source/target pairs.
+  #[test]
+  fn max_svndiff0_len_dominates_actual_svndiff0_encoding() {
+    let room = NonZeroUsize::new(usize::try_from(WINDOW_LIMIT).unwrap()).unwrap();
+    let make_noise = |seed: u64, len: usize| -> Vec<u8> {
+      let mut x = seed;
+      (0..len)
+        .map(|_| {
+          x ^= x << 13;
+          x ^= x >> 7;
+          x ^= x << 17;
+          (x & 0xff) as u8
+        })
+        .collect()
+    };
+    let cases = [
+      (Vec::new(), Vec::new()),
+      (Vec::new(), vec![b'a']),
+      (b"hello world".to_vec(), b"hello there!".to_vec()),
+      (make_noise(1, 512), make_noise(2, 512)),
+      (make_noise(3, 102_400), make_noise(4, 102_400)),
+      (make_noise(5, 102_401), make_noise(6, 250_000)),
+      (
+        (0..204_800u32).map(|i| (i % 19) as u8).collect(),
+        (0..204_800u32)
+          .map(|i| if i % 67 == 0 { 0xff } else { (i % 19) as u8 })
+          .collect(),
+      ),
+    ];
+    for (source, target) in cases {
+      let mut encoded = Vec::new();
+      let mut enc = Encoder::new(Version::Zero);
+      encoded.extend_from_slice(&enc.header());
+      for window in deltas(&source, &target, room).unwrap() {
+        enc
+          .window(&window, Compression::Stored, &mut encoded)
+          .unwrap();
+      }
+      let bound = max_svndiff0_len(u64::try_from(target.len()).unwrap()).unwrap();
+      assert!(
+        u64::try_from(encoded.len()).unwrap() <= bound,
+        "encoded {} > bound {bound} for target len {}",
+        encoded.len(),
+        target.len()
+      );
+      if target.is_empty() {
+        assert_eq!(encoded.len(), HEADER_LEN);
+        assert_eq!(bound, u64::try_from(HEADER_LEN).unwrap());
+      }
+    }
   }
 }
