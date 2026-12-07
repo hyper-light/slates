@@ -26,7 +26,7 @@ use slates_vcs::ContentStore;
 
 use crate::index::{HgIndex, Log};
 use crate::read::to_u64;
-use crate::render::{StepCopy, cache_entry, entry_head_bound, write_cache_entry};
+use crate::render::{StepCopy, cache_entry, entry_head_bound};
 use crate::{Admission, NODE_LEN, Node, PastAdmission};
 
 /// Format: Mercurial 7.2 cache path for the `base` repoview branchmap (`branchmap.py:662,1095`).
@@ -88,12 +88,22 @@ pub(crate) enum StepOutcome {
   Done,
 }
 
-/// One small O(branches) `[c]` cache file pre-rendered during planning (`branch2-base`,
-/// `branch2-served`, or `rbc-names-v2`).
+/// Emission cursor for a pre-rendered `[c]` cache file (`SmallCacheFile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SmallCursor {
+  /// The `stream2` `[c]` file header has not yet been written.
+  Header,
+  /// The header has been written; body bytes from `offset..` remain.
+  Body { offset: usize },
+}
+
+/// One pre-rendered O(branches) `[c]` cache file (`branch2-base`, `branch2-served`, or
+/// `rbc-names-v2`), emitted in bounded slices under `StepCopy` and the turn's safe plain-byte cap.
 #[derive(Clone, Debug)]
 struct SmallCacheFile {
   name: &'static [u8],
   bytes: Vec<u8>,
+  cursor: SmallCursor,
 }
 
 /// Streaming cursor for `rbc-revs-v2` (`8 * count` bytes), emitted in `StepCopy`-paced batches.
@@ -143,11 +153,12 @@ impl StreamCaches {
     if cl_len == 0 {
       return Ok(Self::empty());
     }
-    let all_revs = index.branch_heads().answer();
-    if all_revs.is_empty() {
+    let head_count = index.branch_heads().head_count();
+    if head_count == 0 {
       return Ok(Self::empty());
     }
-    admission.charge_items::<u32>(all_revs.len())?;
+    admission.charge_items::<u32>(head_count)?;
+    let all_revs = index.branch_heads().answer();
     let all_heads = group_heads((index, content), &all_revs, admission)?;
     // Invalid UTF-8 raw branch bytes trigger locale-dependent Latin-1 decoding inside Mercurial's
     // `encoding.tolocal`, which can coalesce distinct raw keys; omit caches so stock `hg` builds
@@ -189,13 +200,13 @@ impl StreamCaches {
     self.small.is_empty() && self.rbc_revs.is_none()
   }
 
-  /// Advances `[c]` emission by one `StepCopy`-paced slice into `out`, charging every written
-  /// byte to `room`. When `has_prior_output` is true and `room` cannot hold the next entry or
-  /// record, returns [`StepOutcome::Deferred`] cleanly without refusing.
+  /// Advances `[c]` emission by one slice paced by `step_copy` and capped by `byte_cap`, charging
+  /// every written byte to `room`. When `has_prior_output` is true and `room` or `byte_cap` cannot
+  /// hold the next item, returns [`StepOutcome::Deferred`] cleanly without refusing.
   pub(crate) fn step(
     &mut self,
     (index, content): (&HgIndex, &ContentStore),
-    step_copy: StepCopy,
+    (step_copy, byte_cap): (StepCopy, u64),
     room: &mut Admission,
     has_prior_output: bool,
     out: &mut Vec<u8>,
@@ -204,9 +215,14 @@ impl StreamCaches {
       return Ok(StepOutcome::Done);
     }
     if !self.small.is_empty() {
-      return self.step_small(room, has_prior_output, out);
+      return self.step_small((step_copy, byte_cap), (room, has_prior_output), out);
     }
-    self.step_rbc_revs((index, content), step_copy, room, has_prior_output, out)
+    self.step_rbc_revs(
+      (index, content),
+      (step_copy, byte_cap),
+      (room, has_prior_output),
+      out,
+    )
   }
 
   /// Plans `branch2-base` (covering `0..first_mutable`) and, when non-publishing with draft roots
@@ -277,49 +293,60 @@ impl StreamCaches {
   fn push_small(&mut self, name: &'static [u8], bytes: Vec<u8>) {
     self.files = self.files.saturating_add(1);
     self.bytes = self.bytes.saturating_add(to_u64(bytes.len()));
-    self.small.push_back(SmallCacheFile { name, bytes });
+    self.small.push_back(SmallCacheFile {
+      name,
+      bytes,
+      cursor: SmallCursor::Header,
+    });
   }
 
-  /// Emits the front pre-rendered small `[c]` file, deferring cleanly if `has_prior_output` is
-  /// true and `room` cannot hold both its header and body.
+  /// Emits the front pre-rendered `[c]` file in bounded slices: its header once, then body slices
+  /// capped by both `step_copy.bytes` and `byte_cap`.
   fn step_small(
     &mut self,
-    room: &mut Admission,
-    has_prior_output: bool,
+    (step_copy, byte_cap): (StepCopy, u64),
+    (room, has_prior_output): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<StepOutcome, CacheRefused> {
-    let Some(front) = self.small.front() else {
+    let Some(front) = self.small.front_mut() else {
       return Ok(self.done_or_more());
     };
-    let size = to_u64(front.bytes.len());
-    let total_charge = entry_head_bound(front.name).saturating_add(size);
-    if has_prior_output && room.left() < total_charge {
-      return Ok(StepOutcome::Deferred);
-    }
-    let Some(file) = self.small.pop_front() else {
-      return Ok(self.done_or_more());
+    let room_before = room.left();
+    let budget = step_copy.bytes.min(byte_cap);
+    let wrote_head = match emit_small_header(front, (room, has_prior_output), out)? {
+      HeaderStep::Deferred => return Ok(StepOutcome::Deferred),
+      HeaderStep::Wrote => true,
+      HeaderStep::AlreadyWritten => false,
     };
-    let before = out.len();
-    if let Err(err) = write_small_file(&file, room, out) {
-      out.truncate(before);
-      self.small.push_front(file);
-      return Err(err);
+    let spent = room_before.saturating_sub(room.left());
+    let body_cap = budget.saturating_sub(spent);
+    match emit_small_body(front, body_cap, (room, has_prior_output || wrote_head), out)? {
+      BodyStep::Finished => {
+        let _ = self.small.pop_front();
+        Ok(self.done_or_more())
+      }
+      BodyStep::More => Ok(StepOutcome::More),
+      BodyStep::Deferred => Ok(if wrote_head {
+        StepOutcome::More
+      } else {
+        StepOutcome::Deferred
+      }),
     }
-    Ok(self.done_or_more())
   }
 
-  /// Emits one `StepCopy`-paced slice of `rbc-revs-v2` (header first, then revision records).
+  /// Emits one paced slice of `rbc-revs-v2` (header first, then revision records capped by both
+  /// `step_copy` and `byte_cap`).
   fn step_rbc_revs(
     &mut self,
     (index, content): (&HgIndex, &ContentStore),
-    step_copy: StepCopy,
-    room: &mut Admission,
-    has_prior_output: bool,
+    (step_copy, byte_cap): (StepCopy, u64),
+    (room, has_prior_output): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<StepOutcome, CacheRefused> {
     let Some(rbc) = self.rbc_revs.as_mut() else {
       return Ok(StepOutcome::Done);
     };
+    let room_before = room.left();
     let mut wrote = false;
     if !rbc.header_written {
       let head_bound = entry_head_bound(RBC_REVS_V2);
@@ -331,10 +358,12 @@ impl StreamCaches {
       rbc.header_written = true;
       wrote = true;
     }
+    let spent = room_before.saturating_sub(room.left());
+    let body_cap = byte_cap.saturating_sub(spent);
     let outcome = emit_rbc_batch(
       rbc,
       (index, content),
-      step_copy,
+      (step_copy, body_cap),
       (room, has_prior_output || wrote),
       out,
     )?;
@@ -342,7 +371,11 @@ impl StreamCaches {
       self.rbc_revs = None;
       return Ok(StepOutcome::Done);
     }
-    Ok(outcome)
+    Ok(if wrote && outcome == StepOutcome::Deferred {
+      StepOutcome::More
+    } else {
+      outcome
+    })
   }
 
   /// Returns `Done` if no further files remain, otherwise `More`.
@@ -355,26 +388,90 @@ impl StreamCaches {
   }
 }
 
-/// Writes one small `[c]` cache file header and bytes into `out`, charging both atomically to
-/// `room` before writing so a `PastAdmission` refusal leaves both `room` and `out` untouched.
-fn write_small_file(
-  file: &SmallCacheFile,
-  room: &mut Admission,
-  out: &mut Vec<u8>,
-) -> Result<(), CacheRefused> {
-  let size = to_u64(file.bytes.len());
-  let total = entry_head_bound(file.name).saturating_add(size);
-  room.charge(total)?;
-  write_cache_entry(file.name, size, out);
-  out.extend_from_slice(&file.bytes);
-  Ok(())
+/// Result of attempting to emit a pre-rendered `[c]` file's header.
+enum HeaderStep {
+  /// The header had already been written on a prior step.
+  AlreadyWritten,
+  /// The header was charged and written on this step.
+  Wrote,
+  /// Deferred cleanly because prior output existed and `room` could not fit the header.
+  Deferred,
 }
 
-/// Emits one paced batch of `rbc-revs-v2` 8-byte records into `out`.
+/// Result of attempting to emit a bounded body slice of a pre-rendered `[c]` file.
+enum BodyStep {
+  /// The final remaining bytes of the file were written.
+  Finished,
+  /// A slice was written and more bytes remain.
+  More,
+  /// Deferred cleanly because prior output existed and no budget/room remained.
+  Deferred,
+}
+
+/// Emits `file`'s `[c]` header once, charging `room` before writing so a refusal leaves both
+/// `room` and `file.cursor` untouched.
+fn emit_small_header(
+  file: &mut SmallCacheFile,
+  (room, has_prior_output): (&mut Admission, bool),
+  out: &mut Vec<u8>,
+) -> Result<HeaderStep, CacheRefused> {
+  if !matches!(file.cursor, SmallCursor::Header) {
+    return Ok(HeaderStep::AlreadyWritten);
+  }
+  let head_bound = entry_head_bound(file.name);
+  if has_prior_output && room.left() < head_bound {
+    return Ok(HeaderStep::Deferred);
+  }
+  cache_entry(file.name, to_u64(file.bytes.len()), room, out).map_err(map_render_refused)?;
+  file.cursor = SmallCursor::Body { offset: 0 };
+  Ok(HeaderStep::Wrote)
+}
+
+/// Emits one bounded body slice of `file` into `out`, capped by `body_cap` and `room.left()`,
+/// allowing a single byte on a fresh step (`!has_prior_output`) to guarantee forward progress.
+fn emit_small_body(
+  file: &mut SmallCacheFile,
+  body_cap: u64,
+  (room, has_prior_output): (&mut Admission, bool),
+  out: &mut Vec<u8>,
+) -> Result<BodyStep, CacheRefused> {
+  let SmallCursor::Body { offset } = file.cursor else {
+    return Err(CacheRefused::TooLong);
+  };
+  let remaining = file.bytes.len().saturating_sub(offset);
+  if remaining == 0 {
+    return Ok(BodyStep::Finished);
+  }
+  let allowed = body_cap.min(room.left());
+  if has_prior_output && allowed == 0 {
+    return Ok(BodyStep::Deferred);
+  }
+  let chunk_u64 = to_u64(remaining).min(allowed).max(1);
+  let chunk = usize::try_from(chunk_u64)
+    .unwrap_or(remaining)
+    .min(remaining);
+  let slice = file
+    .bytes
+    .get(offset..offset.saturating_add(chunk))
+    .ok_or(CacheRefused::TooLong)?;
+  room.charge(to_u64(slice.len()))?;
+  out.extend_from_slice(slice);
+  let next_offset = offset.saturating_add(slice.len());
+  if next_offset >= file.bytes.len() {
+    return Ok(BodyStep::Finished);
+  }
+  file.cursor = SmallCursor::Body {
+    offset: next_offset,
+  };
+  Ok(BodyStep::More)
+}
+
+/// Emits one paced batch of `rbc-revs-v2` 8-byte records into `out`, capped by both `step_copy`
+/// and `body_cap`.
 fn emit_rbc_batch(
   rbc: &mut RbcRevs,
   (index, content): (&HgIndex, &ContentStore),
-  step_copy: StepCopy,
+  (step_copy, body_cap): (StepCopy, u64),
   (room, has_prior_output): (&mut Admission, bool),
   out: &mut Vec<u8>,
 ) -> Result<StepOutcome, CacheRefused> {
@@ -382,10 +479,11 @@ fn emit_rbc_batch(
   if remaining == 0 {
     return Ok(StepOutcome::Done);
   }
-  if has_prior_output && room.left() < RBC_RECORD_BYTES {
+  let allowed_bytes = room.left().min(body_cap);
+  if has_prior_output && allowed_bytes < RBC_RECORD_BYTES {
     return Ok(StepOutcome::Deferred);
   }
-  let batch = rbc_batch_len(remaining, step_copy, room.left());
+  let batch = rbc_batch_len(remaining, step_copy, allowed_bytes);
   let bytes = u64::from(batch).saturating_mul(RBC_RECORD_BYTES);
   room.charge(bytes)?;
   out.reserve(usize::try_from(bytes).unwrap_or(0));
@@ -402,9 +500,12 @@ fn emit_rbc_batch(
 }
 
 /// Number of `rbc-revs-v2` records to emit in one paced step (at least 1, bounded by `remaining`,
-/// `step_copy`, and the remaining `room_left` bytes).
-fn rbc_batch_len(remaining: u32, step_copy: StepCopy, room_left: u64) -> u32 {
-  let room_fit = room_left.checked_div(RBC_RECORD_BYTES).unwrap_or(0).max(1);
+/// `step_copy`, and `allowed_bytes`).
+fn rbc_batch_len(remaining: u32, step_copy: StepCopy, allowed_bytes: u64) -> u32 {
+  let room_fit = allowed_bytes
+    .checked_div(RBC_RECORD_BYTES)
+    .unwrap_or(0)
+    .max(1);
   let paced = if step_copy.bytes == u64::MAX {
     u64::from(remaining)
   } else {
@@ -504,11 +605,15 @@ fn render_branch2_base(
   if first_mutable >= cl_len {
     return render_branch2_full((index, content), cl_len, all_heads, admission);
   }
+  let count = index
+    .branch_heads()
+    .prefix_head_count((index, content), first_mutable)
+    .map_err(|_| CacheRefused::Unreadable)?;
+  admission.charge_items::<u32>(count)?;
   let base_revs = index
     .branch_heads()
-    .served((index, content), first_mutable, core::iter::empty())
+    .prefix_heads((index, content), first_mutable, count)
     .map_err(|_| CacheRefused::Unreadable)?;
-  admission.charge_items::<u32>(base_revs.len())?;
   let base_heads = group_heads((index, content), &base_revs, admission)?;
   render_branch2_full((index, content), first_mutable, &base_heads, admission)
 }
@@ -669,7 +774,13 @@ mod tests {
     for _ in 0..10_000 {
       let mut room = Admission::new(turn_room);
       match caches
-        .step((index, store), step_copy, &mut room, false, &mut out)
+        .step(
+          (index, store),
+          (step_copy, u64::MAX),
+          &mut room,
+          false,
+          &mut out,
+        )
         .expect("step succeeds")
       {
         StepOutcome::More => {}
@@ -958,7 +1069,7 @@ mod tests {
     let deferred = plan
       .step(
         (&index, &store),
-        StepCopy::unlearned(64, 64),
+        (StepCopy::unlearned(64, 64), 64),
         &mut tiny,
         true,
         &mut out,
@@ -970,7 +1081,7 @@ mod tests {
     let mut tiny2 = Admission::new(1);
     let refused = plan.step(
       (&index, &store),
-      StepCopy::unlearned(64, 64),
+      (StepCopy::unlearned(64, 64), 64),
       &mut tiny2,
       false,
       &mut out,
@@ -1037,12 +1148,17 @@ mod tests {
     );
     index.append_changesets(&mut store, &[cs]).expect("append");
 
-    // Zero room refuses before grouping.
+    // Zero room refuses before `BranchHeads::answer()` is even called (non-vacuity via `answered`).
     let mut zero = Admission::new(0);
     assert!(matches!(
       StreamCaches::plan((&index, &store), (&[], false), &mut zero),
       Err(CacheRefused::Past(_))
     ));
+    assert_eq!(
+      index.branch_heads().answered(),
+      0,
+      "plan must refuse before calling BranchHeads::answer()"
+    );
 
     // Room for `all_revs` (`u32`) + `(Node, bool)` alone, not for the map entry + branch bytes.
     let too_small =
@@ -1059,5 +1175,88 @@ mod tests {
     let plan = StreamCaches::plan((&index, &store), (&[], false), &mut generous).expect("plan");
     assert_eq!(plan.file_count(), 0);
     assert!(generous.left() < before, "plan must charge group_heads");
+  }
+
+  /// W9 R2 P3: `BranchHeads::prefix_heads` matches `BranchHeads::served(..., empty)` and
+  /// `StreamCaches::plan` charges `prefix_head_count` before allocating `base_revs`.
+  #[test]
+  fn prefix_heads_matches_served_and_refuses_tight_admission_before_allocating() {
+    let (store, index, [_, n1, _]) = three_commit_draft_fixture();
+    let served_oracle = index
+      .branch_heads()
+      .served((&index, &store), 1, core::iter::empty())
+      .expect("served");
+    let count = index
+      .branch_heads()
+      .prefix_head_count((&index, &store), 1)
+      .expect("count");
+    let prefix = index
+      .branch_heads()
+      .prefix_heads((&index, &store), 1, count)
+      .expect("prefix");
+    assert_eq!(prefix, served_oracle);
+
+    // Give room for `all_revs` + `group_heads`, leaving 0 bytes before `render_branch2_base`.
+    let mut probe = Admission::new(1 << 20);
+    let _ = StreamCaches::plan((&index, &store), (&[], false), &mut probe).expect("probe");
+    let full_cost = (1 << 20) - probe.left();
+    let answered_before = index.branch_heads().answered();
+    let mut tight = Admission::new(full_cost.min(128));
+    let refused = StreamCaches::plan((&index, &store), (&[n1], false), &mut tight);
+    assert!(matches!(refused, Err(CacheRefused::Past(_))));
+    assert!(
+      index.branch_heads().answered() <= answered_before + 1,
+      "must refuse before calling prefix_heads"
+    );
+  }
+
+  /// W9 R2 P1/P3: `SmallCacheFile` and `RbcRevs` slice strictly within `min(step_copy.bytes,
+  /// byte_cap)` per step (even when `step_copy.bytes == u64::MAX`).
+  #[test]
+  fn small_cache_files_and_rbc_revs_slice_under_byte_cap() {
+    let (store, index, [_, n1, _]) = three_commit_draft_fixture();
+    let mut plan_room = Admission::new(1 << 20);
+    let mut plan =
+      StreamCaches::plan((&index, &store), (&[n1], false), &mut plan_room).expect("plan");
+    let cap = 48_u64;
+    let mut out = Vec::new();
+    let mut steps = 0_usize;
+    for _ in 0..1000 {
+      let mut room = Admission::new(1 << 20);
+      let before_room = room.left();
+      let outcome = plan
+        .step(
+          (&index, &store),
+          (StepCopy::unlearned(u64::MAX, 64), cap),
+          &mut room,
+          false,
+          &mut out,
+        )
+        .expect("step succeeds");
+      assert!(before_room.saturating_sub(room.left()) <= cap);
+      steps += 1;
+      if outcome == StepOutcome::Done {
+        break;
+      }
+    }
+    assert!(plan.is_done());
+    assert!(steps > 4, "expected multi-step slicing, got {steps}");
+    let names: Vec<&[u8]> = parse_stream2(&out)
+      .into_iter()
+      .map(|(_, n, _)| n)
+      .collect::<Vec<_>>()
+      .into_iter()
+      .map(|n| match n.as_slice() {
+        b"branch2-base" => BRANCH2_BASE,
+        b"branch2-served" => BRANCH2_SERVED,
+        b"rbc-names-v2" => RBC_NAMES_V2,
+        b"rbc-revs-v2" => RBC_REVS_V2,
+        other => panic!("unexpected cache file: {other:?}"),
+      })
+      .collect();
+    assert_eq!(
+      names,
+      vec![BRANCH2_BASE, BRANCH2_SERVED, RBC_NAMES_V2, RBC_REVS_V2]
+    );
   }
 }

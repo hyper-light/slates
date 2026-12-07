@@ -1141,17 +1141,19 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refused> {
-    self.step_bounded(index, store, admission, admission.left(), out)
+    self.step_bounded(index, store, admission, (admission.left(), u64::MAX), out)
   }
 
   /// Like [`Streaming::step`], sizing any store-want batches (`Want::Rows` / `Want::Chunks`) to
-  /// `room_hint` while bounding bytes emitted on this slice to `admission`.
+  /// `room_hint` while capping multi-item emission on this slice to `byte_cap` (in addition to
+  /// `StepCopy::bytes`, still allowing a single indivisible item on an empty slice to guarantee
+  /// forward progress).
   pub(crate) fn step_bounded(
     &mut self,
     index: &HgIndex,
     store: &ContentStore,
     admission: &mut Admission,
-    room_hint: u64,
+    (room_hint, byte_cap): (u64, u64),
     out: &mut Vec<u8>,
   ) -> Result<bool, Refused> {
     if self.want.is_some() {
@@ -1164,7 +1166,7 @@ impl Streaming {
     let stage = self.stage;
     let kind = StageKind::of(stage);
     let reads = store.reads();
-    let advanced = self.advance(stage, index, store, admission, out);
+    let advanced = self.advance(stage, index, store, byte_cap, admission, out);
     self.tally.add(kind, store.reads().saturating_sub(reads));
     self.stage = advanced?;
     Ok(self.stage != Stage::Done)
@@ -1176,6 +1178,7 @@ impl Streaming {
     stage: Stage,
     index: &HgIndex,
     store: &ContentStore,
+    byte_cap: u64,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
@@ -1191,8 +1194,10 @@ impl Streaming {
       }
       Stage::Counting(rev) => self.count(index, store, rev)?,
       Stage::Head => self.head(index, store, admission, out)?,
-      Stage::Index(rev, offset) => self.index_entry(index, store, (rev, offset), admission, out)?,
-      Stage::Data(rev) => self.data_chunk(rev, admission, out)?,
+      Stage::Index(rev, offset) => {
+        self.index_entry(index, store, (rev, offset), byte_cap, admission, out)?
+      }
+      Stage::Data(rev) => self.data_chunk(rev, byte_cap, admission, out)?,
       Stage::Done => Stage::Done,
     })
   }
@@ -1503,16 +1508,29 @@ impl Streaming {
     index: &HgIndex,
     store: &ContentStore,
     (rev, offset): (u32, u64),
+    byte_cap: u64,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
-    let start_len = out.len();
-    let byte_budget = self.step_copy.map_or(u64::MAX, |copy| copy.bytes);
+    let room_before = admission.left();
+    let byte_budget = self
+      .step_copy
+      .map_or(u64::MAX, |copy| copy.bytes)
+      .min(byte_cap);
     let mut rows_left = rows_a_step(store);
     let (mut rev, mut offset) = (rev, offset);
     loop {
       let log = self.current.take().ok_or(Refused::TooLong)?;
-      match self.index_entry_log(index, store, &log, (rev, offset, rows_left), admission, out) {
+      let spent = room_before.saturating_sub(admission.left());
+      let budget_left = byte_budget.saturating_sub(spent);
+      match self.index_entry_log(
+        (index, store),
+        &log,
+        (rev, offset),
+        (rows_left, budget_left),
+        admission,
+        out,
+      ) {
         Ok(IndexOutcome::Stay(stage)) => {
           self.current = Some(log);
           return Ok(stage);
@@ -1523,8 +1541,8 @@ impl Streaming {
           let Some(next_log) = self.current.as_ref() else {
             return Ok(Stage::Done);
           };
-          let moved = to_u64(out.len().saturating_sub(start_len));
-          if !self.can_coalesce_inline_log(next_log, (moved, byte_budget, rows_left), admission) {
+          let spent = room_before.saturating_sub(admission.left());
+          if !self.can_coalesce_inline_log(next_log, (spent, byte_budget, rows_left), admission) {
             return Ok(Stage::Index(0, 0));
           }
           rev = 0;
@@ -1539,15 +1557,15 @@ impl Streaming {
   }
 
   /// Whether `next_log` is an already-held inline log whose entire index+chunk payload is buffered,
-  /// pre-validated, and fits within the remaining `StepCopy` byte budget, row budget, and admission
-  /// room without triggering store wants or mid-step refusals.
+  /// pre-validated, and fits within the remaining `StepCopy` / safe byte budget, row budget, and
+  /// admission room without triggering store wants or mid-step refusals.
   fn can_coalesce_inline_log(
     &self,
     next_log: &Walked,
-    (moved, byte_budget, rows_left): (u64, u64, u64),
+    (spent, byte_budget, rows_left): (u64, u64, u64),
     admission: &Admission,
   ) -> bool {
-    if rows_left == 0 || moved >= byte_budget {
+    if rows_left == 0 || spent >= byte_budget {
       return false;
     }
     let Some(held) = self.held.front().filter(|held| held.log == *next_log) else {
@@ -1566,7 +1584,7 @@ impl Streaming {
       .saturating_mul(to_u64(ENTRY_BYTES))
       .saturating_add(data)
       .saturating_add(head_bound);
-    if moved.saturating_add(payload) > byte_budget || admission.left() < payload {
+    if spent.saturating_add(payload) > byte_budget || admission.left() < payload {
       return false;
     }
     self.inline_log_ready(next_log, held)
@@ -1616,10 +1634,10 @@ impl Streaming {
   /// Emits a run of entries for `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
   fn index_entry_log(
     &mut self,
-    index: &HgIndex,
-    store: &ContentStore,
+    (index, store): (&HgIndex, &ContentStore),
     log: &Walked,
-    (rev, offset, row_limit): (u32, u64, u64),
+    (rev, offset): (u32, u64),
+    (row_limit, byte_budget): (u64, u64),
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
@@ -1631,6 +1649,7 @@ impl Streaming {
       let (inline, data, _) = self.sized_at(log, rev)?;
       return self.index_end((log, inline, data), 0, admission, out);
     }
+    let room_before = admission.left();
     let before_rev = rev;
     let (mut rev, mut offset) = (rev, offset);
     for written in 0..row_limit.max(1) {
@@ -1645,7 +1664,15 @@ impl Streaming {
           log: unreadable_name(log),
           rev,
         })?;
-      match self.index_row((log, rev, offset), numbers, written == 0, admission, out)? {
+      let spent = room_before.saturating_sub(admission.left());
+      let budget_left = byte_budget.saturating_sub(spent);
+      match self.index_row(
+        (log, rev, offset),
+        numbers,
+        (written == 0, budget_left),
+        admission,
+        out,
+      )? {
         Some(length) => {
           rev = rev.saturating_add(1);
           offset = offset.saturating_add(length);
@@ -1684,13 +1711,13 @@ impl Streaming {
 
   /// Revision `rev`'s entry of `log` from its `numbers`, written to `out` with its chunk where the log is inline: its
   /// chunk's length; or none, nothing written, where its inline chunk must be asked of the store or, not the run's
-  /// `first`, the room does not hold it. Charges header and row bytes atomically before writing so a
-  /// `PastAdmission` refusal never leaves partial header bytes in `out`.
+  /// `first`, the room or remaining `budget_left` does not hold it. Charges header and row bytes atomically before
+  /// writing so a `PastAdmission` refusal never leaves partial header bytes in `out`.
   fn index_row(
     &mut self,
     (log, rev, offset): (&Walked, u32, u64),
     numbers: EntryNumbers,
-    first: bool,
+    (first, budget_left): (bool, u64),
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Option<u64>, Refused> {
@@ -1706,7 +1733,7 @@ impl Streaming {
     let length = u64::from(length.ok_or_else(unreadable)?);
     let (head, charge, total_charge) =
       self.index_row_charge(log, (rev, count), (inline, data, length));
-    if !first && head.is_none() && admission.left() < charge {
+    if !first && head.is_none() && (admission.left() < charge || charge > budget_left) {
       return Ok(None);
     }
     if admission.left() < total_charge {
@@ -1858,11 +1885,12 @@ impl Streaming {
   fn data_chunk(
     &mut self,
     rev: u32,
+    byte_cap: u64,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
     let log = self.current.take().ok_or(Refused::TooLong)?;
-    match self.data_chunk_log(&log, rev, admission, out) {
+    match self.data_chunk_log(&log, rev, byte_cap, admission, out) {
       Ok(IndexOutcome::Stay(stage)) => {
         self.current = Some(log);
         Ok(stage)
@@ -1887,16 +1915,21 @@ impl Streaming {
     &mut self,
     log: &Walked,
     rev: u32,
+    byte_cap: u64,
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
     let (seq, count) = self.front_log()?;
-    let budget = self.step_copy.map_or(u64::MAX, |copy| copy.bytes);
-    let (mut rev, mut written) = (rev, 0_u64);
+    let budget = self
+      .step_copy
+      .map_or(u64::MAX, |copy| copy.bytes)
+      .min(byte_cap);
+    let (mut rev, mut written, mut emitted) = (rev, 0_u64, false);
     while rev < count {
-      match self.data_one((log, seq, rev), (written, budget), admission, out)? {
+      match self.data_one((log, seq, rev), (written, budget, emitted), admission, out)? {
         Some(length) => {
           written = written.saturating_add(length);
+          emitted = true;
           rev = rev.saturating_add(1);
         }
         None => return Ok(IndexOutcome::Stay(Stage::Data(rev))),
@@ -1910,13 +1943,13 @@ impl Streaming {
   }
 
   /// Revision `rev`'s chunk of `log` (numbered `seq`) written to `out`, its stored bytes as a stream sends them: its
-  /// length. None, nothing written, where its run has written `written` bytes already and the chunk would take them past
-  /// `budget` or past the room, or where the store must be asked for it ([`Streaming::wants`]). Refused stale where the
-  /// chunk is not the length the index kept.
+  /// length. None, nothing written, where its run has emitted at least one revision already (`emitted`, including a
+  /// zero-byte empty chunk) and this chunk would take `written` past `budget` or past the room, or where the store
+  /// must be asked for it ([`Streaming::wants`]). Refused stale where the chunk is not the length the index kept.
   fn data_one(
     &mut self,
     (log, seq, rev): (&Walked, u64, u32),
-    (written, budget): (u64, u64),
+    (written, budget, emitted): (u64, u64, bool),
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Option<u64>, Refused> {
@@ -1928,7 +1961,7 @@ impl Streaming {
         log: unreadable_name(log),
         rev,
       })?;
-    if written > 0 && (written.saturating_add(length) > budget || admission.left() < length) {
+    if emitted && (written.saturating_add(length) > budget || admission.left() < length) {
       return Ok(None);
     }
     if admission.left() < length {
@@ -2563,12 +2596,6 @@ fn write_entry_head(source: u8, name: &[u8], size: u64, out: &mut Vec<u8>) {
 /// [`entry_head_bound`] (typically bundled with the entry's payload charge).
 pub(crate) fn write_file_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
   write_entry_head(STORE_SOURCE, name, size, out);
-}
-
-/// Appends a cache (`c`) `stream2` entry header after the caller has charged
-/// [`entry_head_bound`] (typically bundled with the entry's payload charge).
-pub(crate) fn write_cache_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
-  write_entry_head(CACHE_SOURCE, name, size, out);
 }
 
 /// A file's head in a `stream2` part's payload (7.2's `_emit2`): its `source` byte (`s` for store,

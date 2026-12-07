@@ -372,9 +372,53 @@ pub fn bound(engine: Engine, length: u64) -> u64 {
       .saturating_add(BZIP2_BOUND_EXTRA),
     Engine::Zstd => usize::try_from(length)
       .ok()
-      .map(zstd_safe::compress_bound)
-      .map_or(u64::MAX, to_u64),
+      .and_then(|len| {
+        let compressed = zstd_safe::compress_bound(len);
+        (compressed >= len).then_some(to_u64(compressed))
+      })
+      .unwrap_or(u64::MAX),
   }
+}
+
+/// Largest plain payload length `plain` that can be charged once and then compressed alongside
+/// `framing_overhead` uncharged framing bytes within `room_left`:
+///
+/// `plain + bound(engine, plain + framing_overhead) <= room_left`
+///
+/// Returns `0` when even zero plain bytes do not fit (`bound(engine, framing_overhead) > room_left`).
+/// Derived directly against [`bound`] (O(1) for [`Engine::Uncompressed`], O(log `room_left`) binary
+/// search otherwise) so every engine's exact expansion formula holds by construction without magic
+/// divisors.
+pub fn max_plain_within_room(engine: Engine, room_left: u64, framing_overhead: u64) -> u64 {
+  let fits = |plain: u64| -> bool {
+    let Some(total_plain) = plain.checked_add(framing_overhead) else {
+      return false;
+    };
+    plain
+      .checked_add(bound(engine, total_plain))
+      .is_some_and(|needed| needed <= room_left)
+  };
+  if !fits(0) {
+    return 0;
+  }
+  let mut hi = room_left
+    .saturating_sub(framing_overhead)
+    .checked_shr(1)
+    .unwrap_or(0);
+  if engine == Engine::Uncompressed {
+    return hi;
+  }
+  let mut lo = 0_u64;
+  while lo < hi {
+    let step = hi.saturating_sub(lo).checked_shr(1).unwrap_or(0);
+    let mid = hi.saturating_sub(step);
+    if fits(mid) {
+      lo = mid;
+    } else {
+      hi = mid.saturating_sub(1);
+    }
+  }
+  lo
 }
 
 /// Inflates `stream`, one whole stream of `engine`, onto the end of `out`. The memory the stream's header sizes for
@@ -1564,3 +1608,87 @@ impl Out for Matches<'_> {
 #[cfg(test)]
 #[path = "tests/compression.rs"]
 mod tests;
+
+#[cfg(test)]
+mod room_bound_tests {
+  use proptest::prelude::*;
+
+  use super::{ENGINES, Engine, bound, max_plain_within_room};
+
+  fn fits(engine: Engine, room_left: u64, framing_overhead: u64, plain: u64) -> bool {
+    let Some(total) = plain.checked_add(framing_overhead) else {
+      return false;
+    };
+    plain
+      .checked_add(bound(engine, total))
+      .is_some_and(|needed| needed <= room_left)
+  }
+
+  fn engine_strategy() -> impl Strategy<Value = Engine> {
+    prop::sample::select(ENGINES.as_slice())
+  }
+
+  fn room_strategy() -> impl Strategy<Value = u64> {
+    (0_u8..4, any::<u64>()).prop_map(|(bucket, raw)| match bucket {
+      0 => raw % 1025,
+      1 => 1025 + (raw % (512 * 1024)),
+      2 => u64::MAX - (raw % 1025),
+      _ => raw,
+    })
+  }
+
+  fn overhead_strategy() -> impl Strategy<Value = u64> {
+    (0_u8..4, any::<u64>()).prop_map(|(bucket, raw)| match bucket {
+      0 => raw % 65,
+      1 => 65 + (raw % (64 * 1024)),
+      2 => u64::MAX - (raw % 65),
+      _ => raw,
+    })
+  }
+
+  proptest! {
+    #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config::default()))]
+
+    /// W9 R2 P1: for all 4 compression engines and arbitrary `(room_left, framing_overhead)`,
+    /// `p = max_plain_within_room(...)` is the exact maximum satisfying
+    /// `p + bound(engine, p + overhead) <= room_left`, and `p + 1` strictly exceeds `room_left`
+    /// (or `p == 0` when even `0` plain bytes do not fit).
+    #[test]
+    fn max_plain_within_room_is_exact_for_all_engines(
+      engine in engine_strategy(),
+      room_left in room_strategy(),
+      framing_overhead in overhead_strategy(),
+    ) {
+      let plain = max_plain_within_room(engine, room_left, framing_overhead);
+      if !fits(engine, room_left, framing_overhead, 0) {
+        prop_assert_eq!(plain, 0);
+      } else {
+        prop_assert!(
+          fits(engine, room_left, framing_overhead, plain),
+          "plain={plain} must fit for engine={engine:?} room={room_left} overhead={framing_overhead}"
+        );
+        if let Some(next) = plain.checked_add(1) {
+          prop_assert!(
+            !fits(engine, room_left, framing_overhead, next),
+            "plain+1={next} must NOT fit for engine={engine:?} room={room_left} overhead={framing_overhead}"
+          );
+        }
+      }
+    }
+
+    /// Monotonicity of [`bound`] across all 4 engines, which [`max_plain_within_room`] relies on.
+    #[test]
+    fn bound_is_monotone_and_at_least_input_length(
+      engine in engine_strategy(),
+      a in room_strategy(),
+      b in room_strategy(),
+    ) {
+      let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+      let b_lo = bound(engine, lo);
+      let b_hi = bound(engine, hi);
+      prop_assert!(b_lo >= lo, "bound({engine:?}, {lo}) = {b_lo} < {lo}");
+      prop_assert!(b_hi >= hi, "bound({engine:?}, {hi}) = {b_hi} < {hi}");
+      prop_assert!(b_lo <= b_hi, "bound({engine:?}, {lo})={b_lo} > bound({hi})={b_hi}");
+    }
+  }
+}

@@ -601,6 +601,59 @@ pub struct BranchHeads {
 }
 
 impl BranchHeads {
+  /// Total number of current branch heads across all branches (read-only, zero allocation).
+  pub fn head_count(&self) -> usize {
+    self.heads.values().map(BTreeSet::len).sum()
+  }
+
+  /// Exact count of branch heads for the changelog prefix `0..first` (read-only, zero allocation)
+  /// so callers can charge admission before allocating the returned revision list.
+  pub(crate) fn prefix_head_count(
+    &self,
+    (index, store): (&HgIndex, &ContentStore),
+    first: u32,
+  ) -> Result<usize, Refused> {
+    let mut count: usize = self
+      .heads
+      .values()
+      .map(|revs| revs.range(..first).count())
+      .sum();
+    self
+      .endings
+      .visit_from((index, store), first, |(_, ended)| {
+        if ended < first {
+          count = count.saturating_add(1);
+        }
+      })?;
+    Ok(count)
+  }
+
+  /// Sorted branch-head revision numbers for the changelog prefix `0..first`, matching
+  /// [`BranchHeads::served`] with an empty served tail while allocating only the output `Vec`
+  /// (sized by [`BranchHeads::prefix_head_count`] so callers can charge admission beforehand).
+  pub(crate) fn prefix_heads(
+    &self,
+    (index, store): (&HgIndex, &ContentStore),
+    first: u32,
+    capacity: usize,
+  ) -> Result<Vec<u32>, Refused> {
+    let mut revs = Vec::with_capacity(capacity);
+    for heads in self.heads.values() {
+      revs.extend(heads.range(..first).copied());
+    }
+    self
+      .endings
+      .visit_from((index, store), first, |(_, ended)| {
+        if ended < first {
+          revs.push(ended);
+        }
+      })?;
+    self.answered.set(self.answered.get().saturating_add(1));
+    revs.sort_unstable();
+    revs.dedup();
+    Ok(revs)
+  }
+
   /// Every branch's heads, by number, lowest first, as `branch_head_revs` lists them; counted as an answer.
   pub fn answer(&self) -> Vec<u32> {
     self.answered.set(self.answered.get().saturating_add(1));
@@ -779,6 +832,44 @@ impl Endings {
     self.open.push(ending);
   }
 
+  /// First sealed chunk number whose last ending has `by >= rev` (or `self.sealed` if none).
+  fn first_chunk_from(
+    &self,
+    (index, store): (&HgIndex, &ContentStore),
+    rev: u32,
+  ) -> Result<u32, Refused> {
+    let (mut low, mut high) = (0_u32, self.sealed);
+    while low < high {
+      let middle = low.midpoint(high);
+      let last = ending_chunk_last_by((index, store), middle, rev)?;
+      if last < rev {
+        low = middle.saturating_add(1);
+      } else {
+        high = middle;
+      }
+    }
+    Ok(low)
+  }
+
+  /// Visits every ending `(by, ended)` with `by >= rev` in append order without heap allocation.
+  fn visit_from(
+    &self,
+    (index, store): (&HgIndex, &ContentStore),
+    rev: u32,
+    mut visit: impl FnMut(Ending),
+  ) -> Result<(), Refused> {
+    let start = self.first_chunk_from((index, store), rev)?;
+    for number in start..self.sealed {
+      visit_ending_chunk((index, store), number, rev, &mut visit)?;
+    }
+    for &ending in &self.open {
+      if ending.0 >= rev {
+        visit(ending);
+      }
+    }
+    Ok(())
+  }
+
   /// The endings by revisions at or after `rev` that `index` holds, in their order: the sealed chunks from the first
   /// whose last ending is by `rev` or after (found by a search of the chunks' rows), then the open chunk. Refused for a
   /// sealed chunk's row `index` does not hold whole.
@@ -787,56 +878,8 @@ impl Endings {
     (index, store): (&HgIndex, &ContentStore),
     rev: u32,
   ) -> Result<Vec<Ending>, Refused> {
-    let chunk = |number: u32| -> Result<Vec<Ending>, Refused> {
-      let row = index
-        .rows
-        .get(store, &endings_key_bytes(number))
-        .ok_or(Refused::Unread { rev })?;
-      let (pairs, rest) = row.payload().as_chunks::<ENDING_BYTES>();
-      if !rest.is_empty() || pairs.is_empty() {
-        return Err(Refused::Unread { rev });
-      }
-      Ok(
-        pairs
-          .iter()
-          .map(|pair| {
-            let (by, ended) = pair.split_at(ENDING_BYTES / 2);
-            let word = |bytes: &[u8]| <[u8; 4]>::try_from(bytes).map_or(NONE, u32::from_le_bytes);
-            (word(by), word(ended))
-          })
-          .collect(),
-      )
-    };
-    // The first sealed chunk whose last ending is by `rev` or after, each probe reading that ending alone.
-    let last_by = |number: u32| -> Result<u32, Refused> {
-      let row = index
-        .rows
-        .get(store, &endings_key_bytes(number))
-        .ok_or(Refused::Unread { rev })?;
-      let (_, last) = row
-        .payload()
-        .split_last_chunk::<ENDING_BYTES>()
-        .ok_or(Refused::Unread { rev })?;
-      let (by, _) = last
-        .split_first_chunk::<REV_BYTES>()
-        .ok_or(Refused::Unread { rev })?;
-      Ok(u32::from_le_bytes(*by))
-    };
-    let (mut low, mut high) = (0_u32, self.sealed);
-    while low < high {
-      let middle = low.midpoint(high);
-      let last = last_by(middle)?;
-      if last < rev {
-        low = middle.saturating_add(1);
-      } else {
-        high = middle;
-      }
-    }
     let mut endings = Vec::new();
-    for number in low..self.sealed {
-      endings.extend(chunk(number)?.into_iter().filter(|(by, _)| *by >= rev));
-    }
-    endings.extend(self.open.iter().copied().filter(|(by, _)| *by >= rev));
+    self.visit_from((index, store), rev, |ending| endings.push(ending))?;
     Ok(endings)
   }
 
@@ -857,6 +900,52 @@ impl Endings {
     }
     sealing
   }
+}
+
+/// Last ending's `by` revision in sealed chunk `number`, refusing an unread or malformed row.
+fn ending_chunk_last_by(
+  (index, store): (&HgIndex, &ContentStore),
+  number: u32,
+  rev: u32,
+) -> Result<u32, Refused> {
+  let row = index
+    .rows
+    .get(store, &endings_key_bytes(number))
+    .ok_or(Refused::Unread { rev })?;
+  let (_, last) = row
+    .payload()
+    .split_last_chunk::<ENDING_BYTES>()
+    .ok_or(Refused::Unread { rev })?;
+  let (by, _) = last
+    .split_first_chunk::<REV_BYTES>()
+    .ok_or(Refused::Unread { rev })?;
+  Ok(u32::from_le_bytes(*by))
+}
+
+/// Visits every `(by, ended)` with `by >= rev` in sealed chunk `number` without allocating.
+fn visit_ending_chunk(
+  (index, store): (&HgIndex, &ContentStore),
+  number: u32,
+  rev: u32,
+  visit: &mut impl FnMut(Ending),
+) -> Result<(), Refused> {
+  let row = index
+    .rows
+    .get(store, &endings_key_bytes(number))
+    .ok_or(Refused::Unread { rev })?;
+  let (pairs, rest) = row.payload().as_chunks::<ENDING_BYTES>();
+  if !rest.is_empty() || pairs.is_empty() {
+    return Err(Refused::Unread { rev });
+  }
+  for pair in pairs {
+    let (by_bytes, ended_bytes) = pair.split_at(REV_BYTES);
+    let by = <[u8; REV_BYTES]>::try_from(by_bytes).map_or(NONE, u32::from_le_bytes);
+    if by >= rev {
+      let ended = <[u8; REV_BYTES]>::try_from(ended_bytes).map_or(NONE, u32::from_le_bytes);
+      visit((by, ended));
+    }
+  }
+  Ok(())
 }
 
 /// The endings a sealed chunk holds in `store`: [`ENDINGS_CHUNK`], or as many as a window's table holds, one at least.

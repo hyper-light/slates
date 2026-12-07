@@ -3,9 +3,12 @@
 //! the served view with the revisions it names.
 //!
 //! **The parts**, in 7.2's order (`getbundle2partsorder`), each only where asked: `STREAM2` (a stream clone, `stream=1`:
-//! the repository's revlogs as their files, [`crate::render::Streaming`] framed as 7.2's `generatev2` frames them, its
-//! counts and requirements its mandatory parameters, then a non-publishing repository's `phaseroots`; no changegroup
-//! beside it, as 7.2's client asks `cg=0` with it), `CHANGEGROUP` (the highest version
+//! the repository's revlogs as their `[s]` store files, [`crate::render::Streaming`] framed as 7.2's `generatev2`
+//! frames them, followed by a non-publishing repository's `phaseroots` and synthesized `.hg/cache/` `[c]` cache files
+//! — `branch2-base`, optional `branch2-served`, `rbc-names-v2`, `rbc-revs-v2` via [`crate::stream_cache::StreamCaches`]
+//! — with `filecount`, `bytecount` and `requirements` as mandatory parameters and engine-aware within-call coalescing
+//! and slicing bounded by both `StepCopy` and [`crate::compression::max_plain_within_room`]; no changegroup beside it,
+//! as 7.2's client asks `cg=0` with it), `CHANGEGROUP` (the highest version
 //! the client's bundle2 capabilities list among `02` and `03`, its `version` mandatory and `nbchanges` advisory; none
 //! when nothing is missing, or when the client named no bundle2 capability at all), `BOOKMARKS` (`listbinbookmarks`;
 //! none when there are none), a `LISTKEYS` part for each namespace asked, `OBSMARKERS` (the markers relevant to the
@@ -665,11 +668,6 @@ const PHASEROOTS: &[u8] = b"phaseroots";
 /// closing zero-length chunk when the `STREAM2` part finishes).
 const BUNDLE2_CHUNK_OVERHEAD: u64 = 8;
 
-/// Derived: two admission charges share one HTTP `stream2` turn's `room` — emitting plain payload
-/// bytes into `stream.scratch` and `http::Streamed::step` charging `compression::bound` for the
-/// flushed slice — so within-call coalescing caps at half of the turn's room.
-const STREAM2_TURN_CHARGES: u64 = 2;
-
 /// Format: a draft root's line before its node (`phases.draft`'s number and a space).
 const DRAFT_ROOT: &[u8] = b"1 ";
 
@@ -747,6 +745,9 @@ struct Streamed {
   caches: crate::stream_cache::StreamCaches,
   /// Whether `streaming` has emitted its final revlog byte.
   revlogs_done: bool,
+  /// Wire compression engine used by the outer transport (defaulting to [`crate::compression::Engine::Uncompressed`])
+  /// so coalescing and slicing leave exact admission room for [`crate::compression::bound`].
+  engine: crate::compression::Engine,
   /// Reusable per-call staging buffer coalescing small steps inside one [`streamed_payload`] call.
   scratch: Vec<u8>,
 }
@@ -782,6 +783,14 @@ impl Answering {
   /// payloads uncompressed so pre-compressed zstd revlog chunks are never double-compressed.
   pub fn is_stream2(&self) -> bool {
     self.stream.is_some()
+  }
+
+  /// Sets the outer transport's wire compression engine so `stream2` within-call coalescing and
+  /// bounded slicing size each plain slice against [`crate::compression::max_plain_within_room`].
+  pub(crate) fn set_compression_engine(&mut self, engine: crate::compression::Engine) {
+    if let Some(stream) = &mut self.stream {
+      stream.engine = engine;
+    }
   }
 
   /// A stream clone's steps and reads by stage since the last take ([`crate::render::Streaming::take_tally`]); none for
@@ -1011,6 +1020,7 @@ fn begin_streamed(
     phaseroots,
     caches,
     revlogs_done: false,
+    engine: crate::compression::Engine::Uncompressed,
     scratch: Vec::new(),
   })
 }
@@ -1106,9 +1116,10 @@ fn streamed_head(
 }
 
 /// Advances the `stream2` payload strictly within one call into `stream.scratch`, coalescing tiny
-/// steps up to `min(step_copy.bytes, half_turn_room)` so `http::Streamed::step`'s compression
-/// charge always fits in the remaining half of the same turn's `room`, then flushes and clears
-/// `stream.scratch` before returning (never carrying uncharged bytes across calls or turns).
+/// steps and bounding multi-item slices up to `min(step_copy.bytes, max_plain_within_room)` so
+/// `http::Streamed::step`'s [`crate::compression::bound`] charge always fits in the remaining turn
+/// `room` for every compression engine, then flushes and clears `stream.scratch` before returning
+/// (never carrying uncharged bytes across calls or turns).
 fn streamed_payload(
   stream: &mut Streamed,
   logs: (&crate::index::HgIndex, &slates_vcs::ContentStore),
@@ -1117,12 +1128,9 @@ fn streamed_payload(
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
   stream.scratch.clear();
-  let half_room = room
-    .left()
-    .saturating_sub(BUNDLE2_CHUNK_OVERHEAD)
-    .checked_div(STREAM2_TURN_CHARGES)
-    .unwrap_or(0);
-  let target = step_copy.bytes.min(half_room);
+  let safe_plain =
+    crate::compression::max_plain_within_room(stream.engine, room.left(), BUNDLE2_CHUNK_OVERHEAD);
+  let target = step_copy.bytes.min(safe_plain);
   let more = match fill_streamed_scratch(stream, logs, step_copy, target, room) {
     Ok(more) => more,
     Err(err) => {
@@ -1197,9 +1205,10 @@ fn should_stop_coalescing(
     || to_u64(stream.scratch.len()) >= target
 }
 
-/// Runs one step into `stream.scratch`: directly on `room` when `before == 0`, or under a bounded
-/// sub-admission on subsequent coalesced steps (`before > 0`). Returns `Ok(None)` when a second+
-/// step cannot fit in the remaining coalescing budget so the caller flushes cleanly.
+/// Runs one step into `stream.scratch`: directly on `room` (with multi-item batching capped at
+/// `target`) when `before == 0`, or under an engine-aware bounded sub-admission on subsequent
+/// coalesced steps (`before > 0`). Returns `Ok(None)` when a second+ step cannot fit in the
+/// remaining coalescing budget so the caller flushes cleanly.
 fn step_streamed_coalesced(
   stream: &mut Streamed,
   logs: (&crate::index::HgIndex, &slates_vcs::ContentStore),
@@ -1208,22 +1217,27 @@ fn step_streamed_coalesced(
   room: &mut Admission,
 ) -> Result<Option<(bool, bool)>, Refusal> {
   if before == 0 {
-    return advance_streamed_once(stream, logs, step_copy, room, room.left()).map(Some);
+    return advance_streamed_once(stream, logs, (step_copy, target), room, room.left()).map(Some);
   }
   let used = to_u64(before);
   let slice_cap = target.saturating_sub(used);
-  let safe_spend = room
-    .left()
-    .saturating_sub(used)
-    .saturating_sub(BUNDLE2_CHUNK_OVERHEAD)
-    .checked_div(STREAM2_TURN_CHARGES)
-    .unwrap_or(0);
+  let safe_spend = crate::compression::max_plain_within_room(
+    stream.engine,
+    room.left(),
+    used.saturating_add(BUNDLE2_CHUNK_OVERHEAD),
+  );
   let sub_budget = slice_cap.min(safe_spend);
   if sub_budget == 0 {
     return Ok(None);
   }
   let mut sub_room = Admission::new(sub_budget);
-  match advance_streamed_once(stream, logs, step_copy, &mut sub_room, room.left()) {
+  match advance_streamed_once(
+    stream,
+    logs,
+    (step_copy, sub_budget),
+    &mut sub_room,
+    room.left(),
+  ) {
     Ok(stepped) => {
       let spent = sub_budget.saturating_sub(sub_room.left());
       room.charge(spent)?;
@@ -1243,23 +1257,25 @@ fn step_streamed_coalesced(
 fn advance_streamed_once(
   stream: &mut Streamed,
   (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
-  step_copy: crate::render::StepCopy,
+  (step_copy, byte_cap): (crate::render::StepCopy, u64),
   room: &mut Admission,
   room_hint: u64,
 ) -> Result<(bool, bool), Refusal> {
   if !stream.revlogs_done {
     let before = stream.scratch.len();
-    let revlogs_more =
-      match stream
-        .streaming
-        .step_bounded(index, content, room, room_hint, &mut stream.scratch)
-      {
-        Ok(more) => more,
-        Err(refused) => {
-          stream.scratch.truncate(before);
-          return Err(super::stream::revlog_refused(refused));
-        }
-      };
+    let revlogs_more = match stream.streaming.step_bounded(
+      index,
+      content,
+      room,
+      (room_hint, byte_cap),
+      &mut stream.scratch,
+    ) {
+      Ok(more) => more,
+      Err(refused) => {
+        stream.scratch.truncate(before);
+        return Err(super::stream::revlog_refused(refused));
+      }
+    };
     if revlogs_more {
       return Ok((true, false));
     }
@@ -1278,7 +1294,7 @@ fn advance_streamed_once(
     .caches
     .step(
       (index, content),
-      step_copy,
+      (step_copy, byte_cap),
       room,
       before > 0,
       &mut stream.scratch,

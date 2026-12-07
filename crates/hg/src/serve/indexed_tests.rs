@@ -5662,16 +5662,16 @@ mod stream2_r1_regression {
   use slates_vcs::{ContentId, ContentStore};
 
   use crate::bundle2::{Bundle2, Event};
-  use crate::compression::Engine;
+  use crate::compression::{self, Engine};
   use crate::http::Request as HgRequest;
   use crate::index::{HgIndex, Log, NewChangeset, NewRevision, ToSize};
   use crate::phases::{Phase, PhaseHead};
-  use crate::render::{StepCopy, StoreWants, StoredPlace, StoredRevision, Want};
+  use crate::render::{StepCopy, StoreWants, StoredPlace, StoredRevision, Streaming, Want};
   use crate::revlog_chunk::{self, Pass};
-  use crate::serve::Refusal;
   use crate::serve::getbundle::{Answering, Asked, Given};
   use crate::serve::http::{self as hg_http, Begun, Compression, Compressor, Media};
   use crate::serve::indexed::{Indexed, State};
+  use crate::serve::{Refusal, session};
   use crate::{Admission, NULL_NODE, Node, node};
 
   struct Stream2Fixture {
@@ -6260,6 +6260,495 @@ mod stream2_r1_regression {
       files
         .iter()
         .any(|(s, n, _)| *s == b'c' && n == "branch2-base")
+    );
+  }
+
+  struct ChoiceCompressor {
+    engine: Engine,
+    level: i32,
+  }
+
+  impl Compressor for ChoiceCompressor {
+    fn choose(&mut self, _media: Media, engines: &[Engine], _length: u64) -> Compression {
+      let engine = if engines.contains(&self.engine) {
+        self.engine
+      } else {
+        engines[0]
+      };
+      let level = match engine {
+        Engine::Uncompressed => 0,
+        Engine::Bzip2 => self.level.max(1),
+        _ => self.level,
+      };
+      Compression { engine, level }
+    }
+  }
+
+  fn make_branched_fixture(
+    count: u32,
+    distinct_branches: bool,
+    compressible_body: bool,
+  ) -> Stream2Fixture {
+    let mut f = Stream2Fixture {
+      store: ContentStore::new(64 * 1024 * 1024, 16 * 1024).unwrap(),
+      index: HgIndex::new(),
+      rows: BTreeMap::new(),
+      chunks: BTreeMap::new(),
+      lengths: Vec::new(),
+      tip: NULL_NODE,
+    };
+    for revision in 0..count {
+      let branch_owned = if distinct_branches {
+        format!("feature/team-alpha/release-branch-{revision:05}")
+      } else {
+        "default".to_string()
+      };
+      let text = if compressible_body {
+        format!(
+          "{}\nreviewer\n{revision} 0\n\ncommit {revision}\n",
+          "0".repeat(40)
+        )
+        .into_bytes()
+      } else {
+        format!(
+          "{}\nreviewer\n{revision} 0\nbranch:{branch_owned}\n\nreview revision {revision}\n",
+          "0".repeat(40)
+        )
+        .into_bytes()
+      };
+      let id = f.store.put_object(&text).unwrap();
+      let hash = node::compute(&f.tip, &NULL_NODE, &text).unwrap();
+      f.index
+        .append_changesets(
+          &mut f.store,
+          &[NewChangeset {
+            node: hash,
+            p1: f.tip,
+            p2: NULL_NODE,
+            flags: 0,
+            len: u64::try_from(text.len()).unwrap(),
+            text: id,
+            manifest: NULL_NODE,
+            closed: false,
+            branch: branch_owned.as_bytes(),
+          }],
+        )
+        .unwrap();
+      let mut chunk = Vec::new();
+      revlog_chunk::chunk(&text, Pass::Send, &mut chunk).unwrap();
+      let len = u64::try_from(chunk.len()).unwrap();
+      let payload = ContentId::of(&chunk).0;
+      f.rows.insert(
+        hash,
+        StoredRevision {
+          text: id.0,
+          base: None,
+          place: StoredPlace {
+            payload,
+            offset: 0,
+            len,
+            chunk: true,
+          },
+        },
+      );
+      f.chunks.insert(payload, chunk);
+      f.lengths.push(u32::try_from(len).unwrap());
+      f.tip = hash;
+    }
+    f.index
+      .keep_sized(
+        &mut f.store,
+        Log::Changelog,
+        ToSize {
+          from: 0,
+          lengths: &f.lengths,
+          streamable: true,
+        },
+      )
+      .unwrap();
+    f
+  }
+
+  fn add_file_revs(f: &mut Stream2Fixture, path: &[u8], link: Node, texts: &[Vec<u8>]) {
+    let mut parent = NULL_NODE;
+    let mut flens = Vec::new();
+    for ftext in texts {
+      let fid = f.store.put_object(ftext).unwrap();
+      let fnode = node::compute(&parent, &NULL_NODE, ftext).unwrap();
+      f.index
+        .append_revisions(
+          &mut f.store,
+          Log::File(path),
+          &[NewRevision {
+            node: fnode,
+            p1: parent,
+            p2: NULL_NODE,
+            link,
+            flags: 0,
+            len: u64::try_from(ftext.len()).unwrap(),
+            bytes: fid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      let mut fchunk = Vec::new();
+      revlog_chunk::chunk(ftext, Pass::Send, &mut fchunk).unwrap();
+      let flen = u64::try_from(fchunk.len()).unwrap();
+      let fpayload = ContentId::of(&fchunk).0;
+      f.rows.insert(
+        fnode,
+        StoredRevision {
+          text: fid.0,
+          base: None,
+          place: StoredPlace {
+            payload: fpayload,
+            offset: 0,
+            len: flen,
+            chunk: true,
+          },
+        },
+      );
+      f.chunks.insert(fpayload, fchunk);
+      flens.push(u32::try_from(flen).unwrap());
+      parent = fnode;
+    }
+    f.index
+      .keep_sized(
+        &mut f.store,
+        Log::File(path),
+        ToSize {
+          from: 0,
+          lengths: &flens,
+          streamable: true,
+        },
+      )
+      .unwrap();
+  }
+
+  fn inflate_http_stream2(
+    streamed: &hg_http::Streamed,
+    proto_header: Option<&[u8]>,
+    out: &[u8],
+  ) -> Vec<u8> {
+    let chosen = streamed.engine();
+    let mut plain = Vec::new();
+    let mut adm = Admission::new(128 * 1024 * 1024);
+    if proto_header.is_some() && streamed.media_type() == b"application/mercurial-0.2" {
+      let nlen = usize::from(out[0]);
+      let body = &out[1 + nlen..];
+      if chosen == Engine::Uncompressed {
+        return body.to_vec();
+      }
+      compression::inflate(chosen, body, &mut adm, &mut plain).expect("inflate v0.2 stream");
+    } else {
+      compression::inflate(Engine::Zlib, out, &mut adm, &mut plain).expect("inflate v0.1 zlib");
+    }
+    plain
+  }
+
+  fn drive_http_engine(
+    view: &Indexed<'_>,
+    f: &Stream2Fixture,
+    (proto_header, engine): (Option<&[u8]>, Engine),
+    (turn_room, one_step_per_turn): (u64, bool),
+  ) -> Vec<(u8, String, usize)> {
+    let mut headers: Vec<(&[u8], &[u8])> = Vec::new();
+    if let Some(proto) = proto_header {
+      headers.push((b"X-HgProto-1", proto));
+    }
+    headers.push((
+      b"X-HgArg-1",
+      b"bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&stream=1",
+    ));
+    let req = HgRequest {
+      query: b"cmd=getbundle",
+      headers: &headers,
+      body: &[],
+    };
+    let mut comp = ChoiceCompressor { engine, level: 1 };
+    let mut init_room = Admission::new(64 * 1024 * 1024);
+    let mut streamed = match hg_http::begin(view, &req, 1024, &mut comp, &mut init_room) {
+      Begun::Streamed(s) => s,
+      Begun::Answered(a) => panic!("unexpected non-streamed answer: {:?}", a.refused),
+    };
+    assert_eq!(streamed.engine(), engine);
+    let mut out = Vec::new();
+    for _ in 0..20_000 {
+      feed_http(&mut streamed, f);
+      let mut room = Admission::new(turn_room);
+      let mut taken = false;
+      loop {
+        if streamed.wants().is_some() {
+          break;
+        }
+        match streamed.step(view, &mut room, &mut out) {
+          Ok(true) if streamed.wants().is_some() => break,
+          Ok(true) => {
+            taken = true;
+            if one_step_per_turn {
+              break;
+            }
+          }
+          Ok(false) => {
+            let plain = inflate_http_stream2(&streamed, proto_header, &out);
+            return verify_stream2_wire(&plain).expect("valid stream2 wire");
+          }
+          Err(session::Refused::Serve(Refusal::PastAdmission(_))) if taken => break,
+          Err(refused) => {
+            panic!(
+              "HTTP 500 abort (engine={engine:?}, room={turn_room}, taken={taken}): {refused:?}"
+            )
+          }
+        }
+      }
+    }
+    panic!("HTTP stream2 did not finish in 20000 turns");
+  }
+
+  /// W9 R2 P1 (`compressed_coalescing`): engine-aware coalescing must succeed across all 4
+  /// compressed HTTP modes (`http_v1_zlib`, `http_v2_zstd`, `http_v2_zlib`, `http_v2_bzip2`) with
+  /// both `one_step = false` and `one_step = true`, never exceeding `compression::bound`.
+  #[test]
+  fn stream2_r2_compressed_coalescing_across_all_http_engines() {
+    let f = make_branched_fixture(500, false, true);
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(16 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(65_536, 64), &mut init_room),
+    )
+    .unwrap();
+    let cases: &[(Option<&[u8]>, Engine)] = &[
+      (None, Engine::Zlib),
+      (Some(b"0.1 0.2 comp=zstd,zlib"), Engine::Zstd),
+      (Some(b"0.1 0.2 comp=zlib"), Engine::Zlib),
+      (Some(b"0.1 0.2 comp=bzip2"), Engine::Bzip2),
+    ];
+    for &(proto, engine) in cases {
+      for one_step in [false, true] {
+        let files = drive_http_engine(&view, &f, (proto, engine), (50_000, one_step));
+        assert_eq!(files.len(), 5, "engine={engine:?} one_step={one_step}");
+      }
+    }
+  }
+
+  /// W9 R2 P1 (`unsliced_branch2`): a 2,000-branch repo (`branch2-base` ~ 166 KiB) under
+  /// `step_copy = 64 KiB`, `turn_room = 256 KiB` must slice `SmallCacheFile` cleanly across turns
+  /// for both default uncompressed HTTP v0.2 (`one_step = false/true`) and compressed engines.
+  #[test]
+  fn stream2_r2_sliced_branch2_multi_branch_uncompressed_and_compressed() {
+    let f = make_branched_fixture(2000, true, false);
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut init_room = Admission::new(64 * 1024 * 1024);
+    let view = Indexed::new(
+      &f.index,
+      &f.store,
+      state,
+      (StepCopy::unlearned(65_536, 64), &mut init_room),
+    )
+    .unwrap();
+    let cases: &[(Option<&[u8]>, Engine, bool)] = &[
+      (
+        Some(b"0.1 0.2 comp=none,zstd,zlib"),
+        Engine::Uncompressed,
+        false,
+      ),
+      (
+        Some(b"0.1 0.2 comp=none,zstd,zlib"),
+        Engine::Uncompressed,
+        true,
+      ),
+      (Some(b"0.1 0.2 comp=zstd,zlib"), Engine::Zstd, true),
+      (Some(b"0.1 0.2 comp=zlib"), Engine::Zlib, true),
+      (Some(b"0.1 0.2 comp=bzip2"), Engine::Bzip2, true),
+    ];
+    for &(proto, engine, one_step) in cases {
+      let files = drive_http_engine(&view, &f, (proto, engine), (256 * 1024, one_step));
+      assert_eq!(files.len(), 5);
+      let branch2_len = files
+        .iter()
+        .find(|(s, n, _)| *s == b'c' && n == "branch2-base")
+        .map(|(_, _, len)| *len)
+        .expect("branch2-base present");
+      assert!(
+        branch2_len > 128 * 1024,
+        "non-vacuity: branch2-base ({branch2_len}) must exceed half of 256 KiB turn room"
+      );
+    }
+  }
+
+  /// W9 R2 P3 (`r2_before0_inline` & `r2_before0_rbc`): multi-item batching on `before == 0`
+  /// (`can_coalesce_inline_log`, `index_entry_log`, `data_chunk_log`, `emit_rbc_batch`) must cap
+  /// at the engine's safe plain-byte target so `http::Streamed::step` never aborts with HTTP 500.
+  #[test]
+  fn stream2_r2_before0_multi_item_batching_respects_safe_plain_cap() {
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let proto = Some(b"0.1 0.2 comp=none,zstd,zlib".as_slice());
+
+    // Case A: two ~36 KiB inline files under 100-120 KiB room.
+    let f_a = make_fixture(2, 64, &[(b"a.bin", 36 * 1024), (b"b.bin", 36 * 1024)]);
+    let view_a = Indexed::new(
+      &f_a.index,
+      &f_a.store,
+      state,
+      (
+        StepCopy::unlearned(65_536, 64),
+        &mut Admission::new(16 * 1024 * 1024),
+      ),
+    )
+    .unwrap();
+    for room in [100 * 1024_u64, 110 * 1024, 120 * 1024] {
+      let files = drive_http_engine(&view_a, &f_a, (proto, Engine::Uncompressed), (room, true));
+      assert!(files.iter().any(|(_, n, _)| n == "data/b.bin.i"));
+    }
+
+    // Case B: single inline file with 80 revisions of ~1.2 KiB each under 100-140 KiB room.
+    let mut f_b = make_fixture(2, 64, &[]);
+    let link_b = f_b.index.changeset(&f_b.store, 0).unwrap().node;
+    let revs: Vec<Vec<u8>> = (0..80)
+      .map(|i| incompressible_ascii(i + 500, 1200).into_bytes())
+      .collect();
+    add_file_revs(&mut f_b, b"multi.bin", link_b, &revs);
+    let view_b = Indexed::new(
+      &f_b.index,
+      &f_b.store,
+      state,
+      (
+        StepCopy::unlearned(65_536, 64),
+        &mut Admission::new(16 * 1024 * 1024),
+      ),
+    )
+    .unwrap();
+    for room in [100 * 1024_u64, 120 * 1024, 140 * 1024] {
+      let files = drive_http_engine(&view_b, &f_b, (proto, Engine::Uncompressed), (room, true));
+      assert!(files.iter().any(|(_, n, _)| n == "data/multi.bin.i"));
+    }
+
+    // Case C: split changelog (100 chunks x 1.2 KiB) under 100-120 KiB room.
+    let f_c = make_fixture(100, 1200, &[]);
+    let view_c = Indexed::new(
+      &f_c.index,
+      &f_c.store,
+      state,
+      (
+        StepCopy::unlearned(65_536, 64),
+        &mut Admission::new(16 * 1024 * 1024),
+      ),
+    )
+    .unwrap();
+    for room in [100 * 1024_u64, 120 * 1024] {
+      let files = drive_http_engine(&view_c, &f_c, (proto, Engine::Uncompressed), (room, true));
+      assert!(files.iter().any(|(_, n, _)| n == "00changelog.d"));
+    }
+
+    // Case D: `rbc-revs-v2` (3,000 commits) under 10-16 KiB room (`one_step = false` and `true`).
+    let f_d = make_fixture(3000, 32, &[]);
+    let view_d = Indexed::new(
+      &f_d.index,
+      &f_d.store,
+      state,
+      (
+        StepCopy::unlearned(65_536, 64),
+        &mut Admission::new(16 * 1024 * 1024),
+      ),
+    )
+    .unwrap();
+    for room in [10_000_u64, 12_000, 14_000, 16_000] {
+      for one_step in [false, true] {
+        let files = drive_http_engine(
+          &view_d,
+          &f_d,
+          (proto, Engine::Uncompressed),
+          (room, one_step),
+        );
+        assert!(
+          files
+            .iter()
+            .any(|(s, n, _)| *s == b'c' && n == "rbc-revs-v2")
+        );
+      }
+    }
+  }
+
+  /// W9 R2 P4: in `Streaming::data_one`, emitting an empty (`length == 0`) chunk at `rev == 0`
+  /// followed by `admission.left() < rev1_length` must advance cleanly to `rev == 1` (`Ok(None)`)
+  /// without throwing `PastAdmission`, clearing `self.chunks`, or issuing a redundant `Want::Chunks`.
+  #[test]
+  fn stream2_r2_data_one_empty_chunk_avoids_redundant_chunk_want() {
+    let mut f = make_fixture(2, 64, &[]);
+    let link = f.index.changeset(&f.store, 0).unwrap().node;
+    let big = incompressible_ascii(99, 175 * 1024).into_bytes();
+    add_file_revs(&mut f, b"split_empty.bin", link, &[Vec::new(), big]);
+
+    let mut streaming = Streaming::v2();
+    streaming.set_step_copy(StepCopy::unlearned(65_536, 64));
+    let mut out = Vec::new();
+    let mut chunk_wants = 0_usize;
+    let mut tight_data_tested = false;
+    for _ in 0..200 {
+      if let Some(want) = streaming.wants().cloned() {
+        match want {
+          Want::Rows { logs } => streaming.give_rows(
+            logs
+              .iter()
+              .map(|(_, nodes)| nodes.iter().map(|n| f.rows.get(n).copied()).collect())
+              .collect(),
+          ),
+          Want::Chunks { places } => {
+            chunk_wants += 1;
+            streaming.give_chunks(
+              places
+                .iter()
+                .map(|p| f.chunks[&p.payload].clone())
+                .collect(),
+            );
+          }
+          Want::Texts { .. } => panic!("unexpected whole-text read"),
+        }
+      }
+      // Once chunks are prefetched for `Stage::Data(0)` (empty rev 0 + ~148 KiB rev 1), step once
+      // with a tight 1 KiB room: rev 0 (0 B) must commit and rev 1 must defer cleanly (`Ok(true)`)
+      // while keeping rev 1 buffered in `self.chunks`.
+      let use_tight = streaming.in_data() && chunk_wants == 1 && !tight_data_tested;
+      let mut room = Admission::new(if use_tight { 1024 } else { 16 * 1024 * 1024 });
+      let more = streaming
+        .step(&f.index, &f.store, &mut room, &mut out)
+        .expect("empty rev 0 + tight rev 1 must defer cleanly without PastAdmission");
+      if use_tight {
+        tight_data_tested = true;
+        assert!(
+          streaming.wants().is_none(),
+          "tight step after empty rev 0 must NOT trigger a redundant Want::Chunks"
+        );
+      }
+      if !more {
+        break;
+      }
+    }
+    assert!(
+      tight_data_tested,
+      "non-vacuity: tight Stage::Data(0) step ran"
+    );
+    assert_eq!(
+      chunk_wants, 1,
+      "all chunks fit in the single initial Want::Chunks prefetch; expected 0 redundant round-trips"
     );
   }
 }

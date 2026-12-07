@@ -419,7 +419,7 @@ pub fn begin(
 /// length is not known (or uncompressed when `prefer_uncompressed` holds, e.g. `STREAM2` stream clones whose
 /// revlog payloads are sent raw as in Mercurial 7.2), and its `0.2` header made.
 fn streaming(
-  answering: session::Producing,
+  mut answering: session::Producing,
   prefer_uncompressed: bool,
   request: &Request<'_>,
   compressor: &mut impl Compressor,
@@ -486,6 +486,9 @@ fn streaming(
   };
   let compressor = compression::StreamCompressor::new(choice.engine, choice.level)
     .map_err(Refused::Compression)?;
+  if let session::Producing::Bundle(bundle) = &mut answering {
+    bundle.set_compression_engine(choice.engine);
+  }
   Ok(Streamed {
     media_type,
     head: Some(head),
