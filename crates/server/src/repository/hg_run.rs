@@ -165,6 +165,53 @@ std::thread_local! {
   /// Set by a test on this shard's thread: once, after a push's fork is re-based off the landing turn, its repository's
   /// index is counted changed, as another push's landing between the re-base and the turn would change it.
   pub(crate) static TEST_STALE_AFTER_REBASE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// Set by a test on this shard's thread: parks detached [`start_list_landed`] tasks before
+  /// calling `disk.land` until [`finish_list_landed`] (or [`PendingListLand`]'s drop) releases
+  /// them, deterministically staging the window where buffered segment rows are not yet published
+  /// in `store.rows` while `WorkBuild` runs.
+  pub(crate) static TEST_HOLD_LIST_LAND: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// Detached [`start_list_landed`] tasks parked by [`TEST_HOLD_LIST_LAND`], keyed by list
+  /// changeset sequence so concurrent pushes release independently.
+  static TEST_HELD_LIST_LANDS: core::cell::RefCell<
+    std::collections::BTreeMap<u64, Option<core::task::Waker>>,
+  > = const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
+  /// Count of parked list-land tasks released by [`finish_list_landed`] or drop (non-vacuity).
+  pub(crate) static TEST_LIST_LAND_RELEASES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Parks a detached `start_list_landed` task for `sequence` while it remains held in
+/// [`TEST_HELD_LIST_LANDS`], woken directly when [`release_list_land`] removes it (R3: no sleep).
+#[cfg(test)]
+async fn parked_for_list_land(sequence: u64) {
+  core::future::poll_fn(|context| {
+    let still_held = TEST_HELD_LIST_LANDS.with(|held| {
+      let mut map = held.borrow_mut();
+      if let Some(slot) = map.get_mut(&sequence) {
+        *slot = Some(context.waker().clone());
+        true
+      } else {
+        false
+      }
+    });
+    if still_held {
+      core::task::Poll::Pending
+    } else {
+      core::task::Poll::Ready(())
+    }
+  })
+  .await;
+}
+
+/// Releases any detached `start_list_landed` task held for `sequence` and counts the release.
+#[cfg(test)]
+fn release_list_land(sequence: u64) {
+  let waker = TEST_HELD_LIST_LANDS.with(|held| held.borrow_mut().remove(&sequence));
+  if let Some(waker) = waker {
+    TEST_LIST_LAND_RELEASES.with(|count| count.set(count.get().saturating_add(1)));
+    if let Some(waker) = waker {
+      waker.wake();
+    }
+  }
 }
 
 /// Parks where a test's crash point is `run`'s segments landed so far ([`TEST_PARK_AFTER_SEGMENTS`]), until the test
@@ -592,6 +639,15 @@ fn test_let_go_turn_ns() -> Option<u64> {
   None
 }
 
+/// Publishes the shard image when deferred arena frees reach one disk segment
+/// ([`segment_bytes`]), called once per settled segment and per committed let-go turn so deferred
+/// frees settle before the next batch allocates without issuing per-slice publications (R3).
+pub(crate) fn settle_deferred_if_due(state: &mut ShardState) {
+  if crate::content_holder::held_now(state) >= segment_bytes(state) {
+    let _ = crate::verbs::publish_shard(state);
+  }
+}
+
 /// Notes `contents`, the file revisions of `repository` its index now holds (a push's entry committed, an import
 /// landed), for a home and lets their windows go ([`let_go_windows`]), a turn at a time under A-783 adaptive pacing
 /// (or [`TEST_LET_GO_TURN_NS`] when set by a test), yielding between: a whole history's revisions are hundreds of
@@ -638,9 +694,7 @@ pub(crate) async fn let_go_committed(
         LET_GO_LONGEST_TURN_NS,
         slates_rt::futures::now_ns().saturating_sub(began),
       );
-      if crate::content_holder::held_now(state) >= segment_resident_bytes(state) {
-        let _ = crate::verbs::publish_shard(state);
-      }
+      settle_deferred_if_due(state);
       taken
     });
     let Some(taken) = taken else {
@@ -1034,8 +1088,13 @@ pub(crate) async fn homed_for(
 /// One segment-list landing in flight on `slates-store` (`disk.land` executing the single `SLSF`
 /// durability barrier and buffered-segment drain concurrently with shard-0 worktree building).
 /// Dropping before [`finish_list_landed`] cleanly lets go of the homed list object and forgets the
-/// landed sequence on the detached task so no orphaned row or content hold remains.
+/// landed sequence whether `disk.land` finishes before or after drop, so no orphaned row or
+/// content hold remains.
 pub(crate) struct PendingListLand {
+  /// The node's changeset store (for cancel-safe cleanup when `disk.land` finished before drop).
+  disk: StoreHandle,
+  /// The repository key (`u128::from_be_bytes`).
+  repository: u128,
   /// Homed identity of the segment-list record.
   identity: slates_vcs::ContentId,
   /// Serialized byte length of the segment-list record.
@@ -1044,12 +1103,36 @@ pub(crate) struct PendingListLand {
   sequence: u64,
   /// Single-slot channel delivering `true` once `disk.land` succeeds (`false` on refusal).
   outcome: slates_rt::sync::ChannelReceiver<bool>,
+  /// Whether [`finish_list_landed`] already consumed `outcome`.
+  settled: bool,
+}
+
+impl Drop for PendingListLand {
+  fn drop(&mut self) {
+    if self.settled {
+      return;
+    }
+    #[cfg(test)]
+    release_list_land(self.sequence);
+    if let Ok(Some(true)) = self.outcome.try_recv() {
+      let identity = self.identity;
+      let _ = crate::state::with_state(|state| {
+        let shards = state.shards.clone();
+        crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
+      });
+      let disk = self.disk.clone();
+      let (repository, sequence) = (self.repository, self.sequence);
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let _ = disk.forget(repository, sequence).await;
+      });
+    }
+  }
 }
 
 /// Homed segment list written and `disk.land` launched asynchronously onto `slates-store` so
 /// shard-0 can build worktrees from retained RAM texts concurrently with the single `SLSF` sync
 /// barrier and buffered-segment row drain. Call [`finish_list_landed`] strictly before committing
-/// the register entry.
+/// the register entry or querying `slates-store` for rows from this push's buffered segments.
 pub(crate) async fn start_list_landed(
   run: &mut Run,
   repository: RepositoryId,
@@ -1085,29 +1168,41 @@ pub(crate) async fn start_list_landed(
   let Ok((out_tx, out_rx)) = slates_rt::sync::channel(1) else {
     return Some(Err(ListUnlanded::StoreRefused));
   };
+  #[cfg(test)]
+  if TEST_HOLD_LIST_LAND.with(core::cell::Cell::get) {
+    TEST_HELD_LIST_LANDS.with(|held| {
+      held.borrow_mut().insert(sequence, None);
+    });
+  }
+  let disk_for_task = disk.clone();
   let spawned = slates_rt::futures::spawn_detached(async move {
-    let ok = disk
+    #[cfg(test)]
+    parked_for_list_land(sequence).await;
+    let ok = disk_for_task
       .land(header, vec![(SectionKind::Record, bytes)])
       .await
       .is_ok();
-    if out_tx.try_send(ok).is_err() {
+    if out_tx.try_send(ok).is_err() && ok {
       let _ = crate::state::with_state(|state| {
         let shards = state.shards.clone();
         crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
       });
-      if ok {
-        let _ = disk.forget(repo_u128, sequence).await;
-      }
+      let _ = disk_for_task.forget(repo_u128, sequence).await;
     }
   });
   if spawned.is_err() {
+    #[cfg(test)]
+    release_list_land(sequence);
     return Some(Err(ListUnlanded::StoreRefused));
   }
   Some(Ok(PendingListLand {
+    disk,
+    repository: repo_u128,
     identity,
     len,
     sequence,
     outcome: out_rx,
+    settled: false,
   }))
 }
 
@@ -1118,7 +1213,10 @@ pub(crate) async fn finish_list_landed(
   run: &mut Run,
   mut pending: PendingListLand,
 ) -> Option<Result<(slates_vcs::ContentId, u64, u64), ListUnlanded>> {
+  #[cfg(test)]
+  release_list_land(pending.sequence);
   let ok = pending.outcome.recv().await.unwrap_or(false);
+  pending.settled = true;
   let shards = crate::state::with_state(|state| {
     if !ok {
       return Err(ListUnlanded::StoreRefused);

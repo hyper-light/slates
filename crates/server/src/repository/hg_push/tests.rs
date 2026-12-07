@@ -5320,3 +5320,95 @@ fn w7_hg_push_tip_retention_zero_workbuild_store_reads() {
     "WorkBuild must read 0 tip files back from slates-store (got {workbuild_reads})"
   );
 }
+
+/// W7-HG-PUSH (Fix #1): Do: arm `TEST_HOLD_LIST_LAND` so `PendingListLand`'s `disk.land` stays
+/// parked while `WorkBuild` queries `slates-store` for let-go buffered segment rows (both on a
+/// single push and on two concurrent divergent pushes). Expect: `WorkBuild` settles
+/// `PendingListLand` before querying `slates-store`, so the single push is accepted (never
+/// `ERROR:ABORT` / `WORK_TEXT_UNREAD`) and the concurrent loser deterministically answers
+/// `ERROR:PUSHRACED` (never `ERROR:ABORT`), with non-vacuity `releases >= 3`.
+#[test]
+fn w7_hg_push_workbuild_store_read_settles_pending_list_land() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let commits: [Commit; 3] = [
+    ("seed", "seed.txt", b"seed\n", None, "default"),
+    ("left", "left.txt", b"left\n", Some(0), "default"),
+    ("right", "right.txt", b"right\n", Some(0), "default"),
+  ];
+  let made = history_of(&commits);
+  let seed_bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+  let left_bundle = bundle2_push(&[made[0].node], &changegroup(&made, &[1]));
+  let right_bundle = bundle2_push(&[made[0].node], &changegroup(&made, &[2]));
+  let (single_outcome, concurrent_outcomes, releases) = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let hg = Hg::made("pending-list-land-race").await;
+      let prev_hold = crate::repository::hg_run::TEST_HOLD_LIST_LAND.replace(true);
+      let before_releases = crate::repository::hg_run::TEST_LIST_LAND_RELEASES.get();
+      let single = pushed_bytes_to(hg.repository, &seed_bundle).await;
+      let (sent, got) = std::sync::mpsc::sync_channel(2);
+      for bundle in [left_bundle, right_bundle] {
+        let tx = sent.clone();
+        let repository = hg.repository;
+        let task = slates_rt::futures::spawn(async move {
+          let principal = owner();
+          let heads = HeadsArgument::Force;
+          let mut admission = room();
+          let outcome =
+            super::unbundle(repository, (&principal, &heads, &bundle), &mut admission).await;
+          let _ = tx.send(outcome);
+        })
+        .unwrap();
+        slates_rt::futures::detach(task).unwrap();
+      }
+      // Wait cooperatively on this shard until both concurrent pushes answer.
+      let mut both = Vec::with_capacity(2);
+      while both.len() < 2 {
+        match got.try_recv() {
+          Ok(outcome) => both.push(outcome),
+          Err(std::sync::mpsc::TryRecvError::Empty) => slates_rt::futures::yield_now().await,
+          Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+        }
+      }
+      crate::repository::hg_run::TEST_HOLD_LIST_LAND.set(prev_hold);
+      let releases = crate::repository::hg_run::TEST_LIST_LAND_RELEASES
+        .get()
+        .saturating_sub(before_releases);
+      (single, both, releases)
+    },
+    TASK_WAIT,
+  );
+  daemon.stop();
+  assert!(
+    matches!(single_outcome, Outcome::Accepted(_)),
+    "single push with parked PendingListLand must settle before store readback, got {single_outcome:?}"
+  );
+  assert!(
+    releases >= 3,
+    "non-vacuity: parked PendingListLand must have been released for seed + both concurrent pushes (got {releases})"
+  );
+  let accepted = concurrent_outcomes
+    .iter()
+    .filter(|outcome| matches!(outcome, Some(Outcome::Accepted(_))))
+    .count();
+  let refused: Vec<&Reply> = concurrent_outcomes
+    .iter()
+    .filter_map(|outcome| match outcome {
+      Some(Outcome::Refused(reply)) => Some(reply),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    (accepted, refused.len()),
+    (1, 1),
+    "expected 1 accepted and 1 refused, got {concurrent_outcomes:?}"
+  );
+  assert_eq!(
+    error_parts(&encoded(refused[0])),
+    vec![(
+      b"ERROR:PUSHRACED".to_vec(),
+      Some(slates_hg::push::check::RACED.to_vec()),
+    )],
+    "concurrent loser must answer ERROR:PUSHRACED, never ERROR:ABORT"
+  );
+}

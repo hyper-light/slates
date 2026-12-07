@@ -1950,21 +1950,35 @@ async fn settle_run(run: super::hg_run::Run, outcome: Option<&PushOutcome>) {
   }
 }
 
-/// Settles an overlapped [`hg_run::PendingListLand`] strictly before taking the landing turn or
-/// committing any register entry, releasing `ahead` and `forked` if the barrier fails.
-async fn settle_pending_record(
-  pending_record: &mut Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
+/// An overlapped segment-list landing in flight during worktree builds, paired with its owning
+/// [`hg_run::Run`] so any `slates-store` readback or fork rebase can settle it on demand.
+type PendingRecord<'a> = Option<(&'a mut super::hg_run::Run, super::hg_run::PendingListLand)>;
+
+/// Settles an overlapped [`hg_run::PendingListLand`] before any `slates-store` readback, fork
+/// rebase, or landing turn so every buffered segment row is published in `store.rows`. On the
+/// uncontended `wb_reads == 0` path this is called only after `WorkBuild` finishes, keeping 100%
+/// overlap at zero extra latency.
+async fn settle_pending_if_any(
+  pending_record: &mut PendingRecord<'_>,
   forked: &mut Option<Forked>,
-  ahead: &[crate::held_ahead::HeldAhead],
 ) -> Option<Result<(), PushOutcome>> {
   let Some((run, pending)) = pending_record.take() else {
     return Some(Ok(()));
   };
-  let settled = match forked.as_mut() {
-    Some(forked_ref) => finish_recorded(forked_ref, run, pending).await?,
-    None => Ok(()),
-  };
-  if let Err(outcome) = settled {
+  match forked.as_mut() {
+    Some(forked_ref) => finish_recorded(forked_ref, run, pending).await,
+    None => Some(Ok(())),
+  }
+}
+
+/// Settles an overlapped [`hg_run::PendingListLand`] strictly before taking the landing turn or
+/// committing any register entry, releasing `ahead` and `forked` if the barrier fails.
+async fn settle_pending_record(
+  pending_record: &mut PendingRecord<'_>,
+  forked: &mut Option<Forked>,
+  ahead: &[crate::held_ahead::HeldAhead],
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = settle_pending_if_any(pending_record, forked).await? {
     let _ = crate::state::with_state(|state| crate::held_ahead::give_back(state, ahead));
     give_back(forked.take());
     return Some(Err(outcome));
@@ -1981,7 +1995,7 @@ async fn prepare_landing_try(
   (committing, forked, pending_record): (
     &mut Committing,
     &mut Option<Forked>,
-    &mut Option<(&mut super::hg_run::Run, super::hg_run::PendingListLand)>,
+    &mut PendingRecord<'_>,
   ),
   (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
 ) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
@@ -1989,7 +2003,7 @@ async fn prepare_landing_try(
     repository,
     (principal, name),
     unbundle,
-    (committing, forked),
+    (committing, forked, pending_record),
     (room, pinned),
   )
   .await?;
@@ -2256,23 +2270,33 @@ pub(crate) const WORKS_BUILT: &str = "vcs.hg.push_works_built";
 pub(crate) const WORK_TURNS: &str = "vcs.hg.push_work_turns";
 
 /// [`landed_after_builds`]' try, before its judge: a fork another landing made stale while its segments landed re-based
-/// first ([`Committing::fresh`]), then its works built and held ahead over it ([`works_held_ahead`]). The push's refusal
-/// where either refused it; `None` where the store went away.
+/// first ([`Committing::fresh`], settling any in-flight `PendingListLand` before rebase can query `slates-store`), then
+/// its works built and held ahead over it ([`works_held_ahead`]). The push's refusal where either refused it; `None`
+/// where the store went away.
 async fn fresh_works_held_ahead(
   repository: RepositoryId,
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
-  (committing, forked): (&mut Committing, &mut Option<Forked>),
+  (committing, forked, pending_record): (
+    &mut Committing,
+    &mut Option<Forked>,
+    &mut PendingRecord<'_>,
+  ),
   (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
 ) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
-  if let Err(outcome) = committing.fresh(repository, forked).await? {
-    return Some(Err(outcome));
+  if committing.holding.is_none() && stale(repository, forked.as_ref())? {
+    if let Err(outcome) = settle_pending_if_any(pending_record, forked).await? {
+      return Some(Err(outcome));
+    }
+    if let Err(outcome) = committing.fresh(repository, forked).await? {
+      return Some(Err(outcome));
+    }
   }
   works_held_ahead(
     repository,
     (principal, name),
     unbundle,
-    forked.as_ref(),
+    (forked, pending_record),
     (room, pinned),
   )
   .await
@@ -2286,14 +2310,14 @@ async fn works_held_ahead(
   repository: RepositoryId,
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
-  forked: Option<&Forked>,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
   (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
 ) -> Option<Result<(Vec<WorkKey>, BuiltWorks, Vec<crate::held_ahead::HeldAhead>), PushOutcome>> {
   let (plan, built) = match built_works(
     repository,
     (principal, name),
     unbundle,
-    forked,
+    (forked, pending_record),
     (room, pinned),
   )
   .await?
@@ -2388,7 +2412,7 @@ async fn built_works(
   repository: RepositoryId,
   (principal, name): (&Principal, [u8; 32]),
   unbundle: &Unbundle,
-  forked: Option<&Forked>,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
   (room, pinned): (&Admission, &mut crate::green_ready::Pinned),
 ) -> Option<Result<(Vec<WorkKey>, BuiltWorks), PushOutcome>> {
   // A-740: a shard stuck in a work's turn names it.
@@ -2407,7 +2431,7 @@ async fn built_works(
         repository,
         (principal, name),
         unbundle,
-        forked,
+        forked.as_ref(),
         (&mut Works::Planning(&mut plan), &mut planning_room),
       );
       (planned, (lent, planning_reading(state)))
@@ -2437,7 +2461,7 @@ async fn built_works(
     if built.contains_key(key) {
       continue;
     }
-    match built_one(repository, name, forked, key, room).await? {
+    match built_one(repository, name, (forked, pending_record), key, room).await? {
       Ok((increment, mut found)) => {
         named.append(&mut found);
         built.insert(*key, increment);
@@ -2471,7 +2495,7 @@ async fn made_for_moved(
 async fn built_one(
   repository: RepositoryId,
   name: [u8; 32],
-  forked: Option<&Forked>,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
   key: &WorkKey,
   room: &Admission,
 ) -> Option<Result<(Increment, Vec<NamedRevision>), PushOutcome>> {
@@ -2482,15 +2506,22 @@ async fn built_one(
     base: base.as_ref(),
     head: &head,
   };
-  let mut building = match begun_work(repository, forked, &moved, room).await? {
+  let mut building = match begun_work(repository, (forked, pending_record), &moved, room).await? {
     Ok(building) => building,
     Err(outcome) => return Some(Err(outcome)),
   };
-  let (increment, objects) =
-    match work_built(repository, forked, green, &mut building, room).await? {
-      Ok(built) => built,
-      Err(outcome) => return Some(Err(outcome)),
-    };
+  let (increment, objects) = match work_built(
+    repository,
+    (forked, pending_record),
+    green,
+    &mut building,
+    room,
+  )
+  .await?
+  {
+    Ok(built) => built,
+    Err(outcome) => return Some(Err(outcome)),
+  };
   let named = objects
     .into_iter()
     .filter_map(|object| {
@@ -2501,13 +2532,36 @@ async fn built_one(
   Some(Ok((increment, named)))
 }
 
+/// Settles any in-flight `PendingListLand` before reading a let-go changelog or manifest text from
+/// `slates-store` for [`begun_work`].
+async fn read_layout_log(
+  repository: RepositoryId,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
+  (log, node): (slates_hg::index::Log<'static>, Node),
+) -> Option<Result<Vec<u8>, PushOutcome>> {
+  if let Err(outcome) = settle_pending_if_any(pending_record, forked).await? {
+    return Some(Err(outcome));
+  }
+  let read = match forked.as_ref() {
+    Some(forked) => log_text_read(&mut ThisShard, (repository, forked), (log, node)).await,
+    None => log_text_read(&mut ThisShard, (repository, Committed), (log, node)).await,
+  };
+  match read {
+    Some(text) => {
+      let _ = crate::state::with_state(|state| state.count(WORK_LOG_TEXTS_READ, 1));
+      Some(Ok(text))
+    }
+    None => Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec())))),
+  }
+}
+
 /// `moved`'s work begun ([`built_works`]): its base's and its head's trees laid out in a turn of their own
 /// (`tree::begin_work`), a changeset or manifest the repository holds whose text was let go once landed read whole from
 /// the node's changeset store and given to the layout in its object's place, and the trees laid out again (goal 93, C1
 /// (1)), each text once, at most [`LAYOUT_TEXTS`]. What refused it; none when the store went away.
 async fn begun_work(
   repository: RepositoryId,
-  forked: Option<&Forked>,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
   moved: &Move<'_>,
   room: &Admission,
 ) -> Option<Result<tree::WorkBuild, PushOutcome>> {
@@ -2517,7 +2571,7 @@ async fn begun_work(
     let mut layout_room = *room;
     let begun = crate::state::with_state(|state| {
       vcs_store::lent_state(state, |state| {
-        let held = held_over(state, repository, forked, &given)?;
+        let held = held_over(state, repository, forked.as_ref(), &given)?;
         let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
         Some(tree::begin_work(
           moved,
@@ -2533,16 +2587,9 @@ async fn begun_work(
       Err(tree::WorkRefused::Layout(tree::LayoutRefusal::NotAtHand { log, node }))
         if given.len() < LAYOUT_TEXTS && !given.iter().any(|(read, _)| *read == node) =>
       {
-        let read = match forked {
-          Some(forked) => log_text_read(&mut ThisShard, (repository, forked), (log, node)).await,
-          None => log_text_read(&mut ThisShard, (repository, Committed), (log, node)).await,
-        };
-        match read {
-          Some(text) => {
-            let _ = crate::state::with_state(|state| state.count(WORK_LOG_TEXTS_READ, 1));
-            given.push((node, text));
-          }
-          None => return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec())))),
+        match read_layout_log(repository, (forked, pending_record), (log, node)).await? {
+          Ok(text) => given.push((node, text)),
+          Err(outcome) => return Some(Err(outcome)),
         }
       }
       Err(refused) => {
@@ -2591,6 +2638,22 @@ fn shard_pace_env(state: &ShardState) -> slates_pace::Env {
   }
 }
 
+/// Settles any in-flight `PendingListLand` before [`waited_text_brought`] queries `slates-store`
+/// so buffered segment rows are published in `store.rows`.
+async fn bring_waited_text(
+  repository: RepositoryId,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
+  building: &mut tree::WorkBuild,
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = settle_pending_if_any(pending_record, forked).await? {
+    return Some(Err(outcome));
+  }
+  if !waited_text_brought(repository, forked.as_ref(), building).await? {
+    return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
+  }
+  Some(Ok(()))
+}
+
 /// `building`'s work built ([`built_works`]): its builder advanced a turn at a time over `green` under A-783 adaptive
 /// pacing, the push's revisions read through its fork, a file revision a turn waited for read from the node's
 /// changeset store between turns ([`waited_text_brought`]). Its increment and the files it names by their stored objects
@@ -2598,7 +2661,7 @@ fn shard_pace_env(state: &ShardState) -> slates_pace::Env {
 /// away.
 async fn work_built(
   repository: RepositoryId,
-  forked: Option<&Forked>,
+  (forked, pending_record): (&mut Option<Forked>, &mut PendingRecord<'_>),
   green: DbVolumeId,
   building: &mut tree::WorkBuild,
   room: &Admission,
@@ -2619,15 +2682,17 @@ async fn work_built(
       state.count(WORK_TURNS, 1);
       vcs_store::lent_state(state, |state| {
         let engine = state.greens.get(&green)?;
-        let held = held_over(state, repository, forked, &[])?;
+        let held = held_over(state, repository, forked.as_ref(), &[])?;
         Some(building.advance(&engine, (&verified, &held)))
       })
     })
     .flatten()?;
     match advanced {
       None if building.ask_waited(room.left()) => {
-        if !waited_text_brought(repository, forked, building).await? {
-          return Some(Err(PushOutcome::refused(&abort(WORK_TEXT_UNREAD.to_vec()))));
+        if let Err(outcome) =
+          bring_waited_text(repository, (forked, pending_record), building).await?
+        {
+          return Some(Err(outcome));
         }
       }
       None => slates_rt::futures::yield_now().await,
@@ -4223,7 +4288,13 @@ async fn take_sliced(
   {
     return Some(Err(outcome));
   }
-  let forked = settled(taking)?;
+  let mut forked = settled(taking)?;
+  // Every segment's payload is already chunked, homed, and landed into `slates-store` when
+  // `intaken.texts` is empty (`size_fork` reads `changegroup.1` only for unsegmented `texts`), so
+  // free the raw changegroup buffer before `WorkBuild`, `HeldAhead`, and `land` allocate.
+  if forked.intaken.texts.is_empty() {
+    forked.changegroup.1 = Vec::new();
+  }
   // The fork's rows as its intake ended: they grow with the history (`PUSH_ROWS_BYTES`).
   let _ = crate::state::with_state(|state| {
     let rows = vcs_store::lent_state(state, |state| {
@@ -4419,11 +4490,12 @@ async fn store_wants_answered(
     .then_some(())
 }
 
-/// Derived: double-buffered segment-landing queue depth (`2`: one segment landing on `slates-store`
-/// while the next prepared segment is buffered without stalling shard 0, matching the double-buffered
-/// verification pipeline; measured store utilization `rho = 2.27s / 7.19s = 0.31 < 1` so depth 2
-/// achieves full overlap without retaining 6 extra segments of resident texts in `ContentStore`, R3).
-const SEGMENT_PIPELINE_DEPTH: usize = 2;
+/// Derived: single-slot async segment-landing pipeline depth (`1`: overlaps one buffered
+/// `slates-store` segment landing concurrently with shard 0's next-segment verification and
+/// preparation; measured store utilization `rho = 2.27s / 7.19s = 0.31 < 1` so depth 1 achieves
+/// full overlap while keeping shard 0's content arena under 4 × 64 MiB extents instead of spilling
+/// into a 5th 64 MiB extent with two concurrently-pinned segments, R3).
+const SEGMENT_PIPELINE_DEPTH: usize = 1;
 
 /// Metadata for one homed segment currently queued or landing in FIFO order on [`SegmentPipeline`].
 struct InFlightSegment {
@@ -4828,6 +4900,10 @@ async fn apply_and_pipeline_batch(
     &mut bool,
   ),
 ) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
+    discard_pipelined(pipelined);
+    return Some(Err(outcome));
+  }
   let applied = crate::state::with_state(|state| {
     let res = taking.apply_batch(state, lend, room, done);
     taking.maybe_init_tip_retain(state, room);
@@ -5485,7 +5561,7 @@ fn filter_tip_retained(
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
 /// slice of bytes, a revision at least, under A-783 adaptive pacing), optionally retaining bounded tip files resident
 /// until `let_go_committed` to eliminate `Store::text_slice` readback during `WorkBuild`, and
-/// settling deferred arena frees via `publish_shard` whenever held frees reach one resident segment.
+/// settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees reach one disk segment.
 async fn segment_let_go(
   run: &mut super::hg_run::Run,
   contents: &[slates_hg::filerev::FileContents],
@@ -5520,9 +5596,7 @@ async fn segment_let_go(
     let (held, texts) = run.texts_landed((kept, freed));
     state.count_max(PUSH_HELD_HIGH_BYTES, held);
     state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
-    if crate::content_holder::held_now(state) >= super::hg_run::segment_resident_bytes(state) {
-      let _ = crate::verbs::publish_shard(state);
-    }
+    super::hg_run::settle_deferred_if_due(state);
   })
 }
 
