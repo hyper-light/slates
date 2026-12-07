@@ -28,28 +28,29 @@
 //! a parent (`read_delta_parents(exact=False)`, the whole manifest where its revlog stored the delta against another
 //! revision), which yields the same revisions linked the same way, and besides them, now and then, one the client
 //! already holds through a changeset other than the one its file log links it to, which 7.2 sends again and this
-//! module does not: the client keeps one copy either way. Every revision travels as its full text against the null
-//! base, which every reader takes (`mdiff.trivialdiffheader`); held deltas and computed ones are the learned delta
-//! choice's (§4.17.3's tunables).
+//! module does not: the client keeps one copy either way. Across changesets, manifests and files uniformly, every
+//! revision whose stored delta base was already sent earlier in this changegroup (or is held common on the client)
+//! travels as its stored delta directly (versions 02 and 03 name each delta's base by node; 01 is never served), and
+//! falls back to full text against the null base (`mdiff.trivialdiffheader`) only when its stored base is absent.
 //!
 //! **Made a slice at a time** (A-745; §4.17.1 "A fetch's answer"). [`Answering`] writes the answer in steps, each given
-//! the served view and a room of its own: the stream's head, then the changegroup a unit a step ([`Walk`]), then the
-//! parts after it. A clone of every head (the client holding nothing, over a view that serves every changeset: the large
-//! case) is walked by its links, 7.2's own fast path (`fastpathlinkrev`): the missing changesets as ranges, the manifest
-//! log in its order and then the file logs from row to row, each revision whose log links it to a missing changeset, so
-//! nothing grows with the repository but the walk's place, and every row it visits is sent. Any other fetch (a pull,
-//! whose client holds the history before it; a pull of some heads; a view that hides changesets) takes the slow path
-//! below, bounded by what it sends. 7.2 walks a pull of every head by its links too, visiting every row to send a few:
-//! a one-changeset pull of Mercurial's history took 4.2 s here that way (goal 93 perf), so slates takes the slow path,
-//! which may resend a manifest the client holds (an empty changeset's, reused), which its `addgroup` drops.
+//! the served view and a room of its own: the stream's head, then the changegroup coalesced up to the derived
+//! `StepCopy` byte budget ([`Walk`]), then the parts after it. A clone of every head (the client holding nothing, over
+//! a view that serves every changeset: the large case) is walked by its links, 7.2's own fast path (`fastpathlinkrev`):
+//! contiguous range scans over the changelog, manifest log and file logs ([`Store::changelog_batch_from`],
+//! [`Store::manifest_batch_from`], [`Store::file_batch_from`]), so every revision is visited once in log order with
+//! O(1) parent and link resolution and no per-revision point lookups. Any other fetch (a pull, whose client holds the
+//! history before it; a pull of some heads; a view that hides changesets) takes the slow path below, bounded by what it
+//! sends. 7.2 walks a pull of every head by its links too, visiting every row to send a few: a one-changeset pull of
+//! Mercurial's history took 4.2 s here that way (goal 93 perf), so slates takes the slow path, which may resend a
+//! manifest the client holds (an empty changeset's, reused), which its `addgroup` drops.
 //!
-//! **Manifests let go** (main's ruling of 2026-11-25: a 57k clone made every let-go manifest whole on the store's
-//! owner, 79% of its store wait at hg-src's r4000, then gathered, encoded and copied it whole). A manifest the content
-//! store no longer holds is read as the changeset store keeps it, a batch of rows and of stored deltas or wholes ahead
-//! of its steps, as a file revision is: sent as its stored delta where that rests on the manifest sent just before it in
-//! this changegroup (versions 02 and 03 name each delta's base, and the client holds what was sent before; 01 is never
-//! served), its stored whole against the null base, and whole from a text the store makes only where its delta rests on
-//! another (a merge's, the client's own base). Counted a manifest at a time ([`ManifestPaths`]).
+//! **Changesets and manifests let go** (main's ruling of 2026-11-25, extended uniformly to changesets and all earlier
+//! sent bases): any changeset or manifest the content store no longer holds is read as the changeset store keeps it, a
+//! batch of rows and of stored deltas or wholes ahead of its steps, just as file revisions are: sent as its stored
+//! delta whenever its base text was already sent earlier in this changegroup (or held common on the client), as its
+//! stored whole against the null base when stored whole, and rebuilt whole through [`LogTexts`] only when its stored
+//! base is absent. Counted per revision ([`ChangesetPaths`], [`ManifestPaths`]).
 //!
 //! **Texts lent** (A-680). The store lends each text in place where it holds it in one piece and copies it otherwise,
 //! the copy charged to the request's admission before it is made ([`Store`]). Each missing changeset's text is lent
@@ -77,7 +78,7 @@ use crate::{
   phases, pushkey, quote,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The served view with what its changesets name: their texts, and the manifest and file logs' revisions (A-619 part
 /// 2). A text is lent (A-680): in place where the store holds it in one piece, else copied, the copy's bytes charged to
@@ -181,6 +182,127 @@ pub trait Store: Repository {
   fn revlogs(&self) -> Option<(&crate::index::HgIndex, &slates_vcs::ContentStore)> {
     None
   }
+
+  /// Appends up to `limit` served changelog entries starting at served revision `from`, in
+  /// ascending revision order, avoiding per-revision point lookups when backed by a contiguous
+  /// index (`HgIndex::numbers_from`). Default walks `Repository::node` and `Repository::parents`.
+  fn changelog_batch_from(&self, from: Rev, limit: usize, out: &mut Vec<ChangelogEntry>) {
+    let total = self.count();
+    let mut rev = from;
+    while out.len() < limit && rev < total {
+      let Some(node) = self.node(rev) else {
+        break;
+      };
+      out.push(ChangelogEntry {
+        rev,
+        node,
+        parents: self.parents(rev),
+        flags: 0,
+      });
+      rev = rev.saturating_add(1);
+    }
+  }
+
+  /// Appends up to `limit` manifest log entries starting at `from`, in ascending position order,
+  /// avoiding per-revision point lookups when backed by a contiguous index (`HgIndex::numbers_from`).
+  /// Default walks [`Store::manifest_linked`].
+  fn manifest_batch_from(&self, from: u64, limit: usize, out: &mut Vec<LogRowEntry>) {
+    let mut position = from;
+    while out.len() < limit {
+      let Some(linked) = self.manifest_linked(position) else {
+        break;
+      };
+      out.push(LogRowEntry {
+        position,
+        node: linked.node,
+        meta: RowMeta::Deferred,
+        link: linked.link,
+      });
+      position = position.saturating_add(1);
+    }
+  }
+
+  /// Appends up to `limit` file log entries starting at `from` (`(path, position)`), grouped by
+  /// path in file-log order, avoiding per-revision index searches when backed by a contiguous
+  /// index (`HgIndex::numbers_onward`). Returns the total rows scanned (which may be less than
+  /// `limit` at EOF). Default walks [`Store::file_linked_from`].
+  fn file_batch_from(
+    &self,
+    from: (&[u8], u64),
+    limit: usize,
+    out: &mut Vec<(Vec<u8>, Vec<LogRowEntry>)>,
+  ) -> usize {
+    let mut at = (from.0.to_vec(), from.1);
+    let mut scanned = 0_usize;
+    while scanned < limit {
+      let Some((found, position, linked)) = self.file_linked_from((&at.0, at.1)) else {
+        break;
+      };
+      let entry = LogRowEntry {
+        position,
+        node: linked.node,
+        meta: RowMeta::Deferred,
+        link: linked.link,
+      };
+      push_file_row(out, &found, entry);
+      scanned = scanned.saturating_add(1);
+      at = (found, position.saturating_add(1));
+    }
+    scanned
+  }
+}
+
+/// Appends `entry` under `path` in `groups`, reusing the trailing group when the path matches.
+pub(crate) fn push_file_row(
+  groups: &mut Vec<(Vec<u8>, Vec<LogRowEntry>)>,
+  path: &[u8],
+  entry: LogRowEntry,
+) {
+  match groups.last_mut() {
+    Some((last, entries)) if last.as_slice() == path => entries.push(entry),
+    _ => groups.push((path.to_vec(), vec![entry])),
+  }
+}
+
+/// One changelog row scanned sequentially from the served view ([`Store::changelog_batch_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChangelogEntry {
+  /// Served revision number.
+  pub rev: Rev,
+  /// Changeset node.
+  pub node: Node,
+  /// Parent served revision numbers (`None` for a null parent).
+  pub parents: [Option<Rev>; 2],
+  /// Revision flags (changegroup 03+; 0 in 02).
+  pub flags: u16,
+}
+
+/// Parent references and revision flags attached to a scanned manifest or file log row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowMeta {
+  /// Scanned directly from an ordered index: parent positions in the same log (`None` for null)
+  /// and revision flags, requiring no per-revision `Index::get`.
+  Indexed {
+    /// Parent positions in the same log.
+    parents: [Option<u64>; 2],
+    /// Revision flags.
+    flags: u16,
+  },
+  /// Deferred to `Store::manifest_entry` / `Store::file_entry` at emission time.
+  Deferred,
+}
+
+/// One manifest or file revision row scanned sequentially from its log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRowEntry {
+  /// Position in its log.
+  pub position: u64,
+  /// Revision node.
+  pub node: Node,
+  /// Parent positions and flags when scanned from an ordered index, else deferred.
+  pub meta: RowMeta,
+  /// Served revision of the changeset this revision links to, or `None` if unserved.
+  pub link: Option<Rev>,
 }
 
 /// A file revision as its log's row holds it ([`Store::file_entry`]): its position in its log, its parents' nodes, the
@@ -593,6 +715,9 @@ pub struct Answering {
   ended_tally: crate::render::StageTally,
   /// The changegroup, while one is sent.
   walk: Option<Walk>,
+  /// Reusable changegroup staging buffer so [`Answering::step`] batches revisions up to the
+  /// derived `StepCopy` budget into one bundle2 payload chunk without per-revision allocation.
+  cg_scratch: Vec<u8>,
   /// The parts after the changegroup and the stream's end, until the last step writes them.
   tail: Option<Vec<u8>>,
 }
@@ -706,6 +831,7 @@ impl Answering {
       stream,
       ended_tally: crate::render::StageTally::default(),
       walk,
+      cg_scratch: Vec::new(),
       tail: Some(tail),
     })
   }
@@ -729,22 +855,60 @@ impl Answering {
       out.extend_from_slice(&head);
       return Ok(true);
     }
-    if let Some(walk) = &mut self.walk {
-      let mut chunk = Vec::new();
-      let more = walk.step(store, room, &mut chunk)?;
-      if !chunk.is_empty() {
-        crate::bundle2::put_payload_chunk(out, &chunk).map_err(|_| unencodable("a chunk"))?;
-      }
-      if !more {
-        crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
-        self.walk = None;
-      }
+    if self.walk.is_some() {
+      self.step_walk(store, room, out)?;
       return Ok(true);
     }
     if let Some(tail) = self.tail.take() {
       out.extend_from_slice(&tail);
     }
     Ok(false)
+  }
+
+  /// Advances `self.walk` into `self.cg_scratch`, coalescing revisions up to the caller's derived
+  /// `StepCopy` byte budget when finite (or emitting one unit per chunk when unstepped, preserving
+  /// byte-exact chunk boundaries across sliced vs whole test runs).
+  fn step_walk(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<(), Refusal> {
+    let Some(walk) = &mut self.walk else {
+      return Ok(());
+    };
+    self.cg_scratch.clear();
+    let target = store.step_copy().bytes;
+    let mut more = true;
+    loop {
+      let before = self.cg_scratch.len();
+      match walk.step(store, room, &mut self.cg_scratch) {
+        Ok(step_more) => {
+          more = step_more;
+          if !more
+            || walk.wants().is_some()
+            || target == u64::MAX
+            || to_u64(self.cg_scratch.len()) >= target
+          {
+            break;
+          }
+        }
+        Err(Refusal::PastAdmission(_)) if before > 0 => {
+          self.cg_scratch.truncate(before);
+          break;
+        }
+        Err(refused) => return Err(refused),
+      }
+    }
+    if !self.cg_scratch.is_empty() {
+      crate::bundle2::put_payload_chunk(out, &self.cg_scratch)
+        .map_err(|_| unencodable("a chunk"))?;
+    }
+    if !more {
+      crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
+      self.walk = None;
+    }
+    Ok(())
   }
 }
 
@@ -940,20 +1104,80 @@ fn stream_asked(
   Ok(Some(crate::render::Streaming::v2()))
 }
 
-/// The bytes `stored` read at `place`, as the delta or whole it holds: as they are, or, where the place holds a revlog
-/// chunk (goal 93, main's ruling (b): content kept once, as stock's chunks), decoded on this shard within `most`, the
-/// step's room, which the caller charges them to; one chunk a step, counted (`revlog_chunk::decode_counted`).
-fn plain_of(
+/// The bytes `stored` read at `place`, as the delta or whole it holds: borrowed in place when stored
+/// plain, or decoded on this shard within `most` when stored as a revlog chunk (goal 93, main's
+/// ruling (b): content kept once, as stock's chunks; counted via `revlog_chunk::decode_counted`).
+fn plain_of<'a>(
   place: &crate::render::StoredPlace,
-  stored: Vec<u8>,
+  stored: &'a [u8],
   most: u64,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Cow<'a, [u8]>, Refusal> {
   if !place.chunk {
-    return Ok(stored);
+    return Ok(Cow::Borrowed(stored));
   }
-  crate::revlog_chunk::decode_counted(&stored, most).ok_or(Refusal::Store {
-    what: "a file revision's stored chunk",
-  })
+  crate::revlog_chunk::decode_counted(stored, most)
+    .map(Cow::Owned)
+    .ok_or(Refusal::Store {
+      what: "a file revision's stored chunk",
+    })
+}
+
+/// How a fetch's walk sent a changeset: counted per thread and drained by [`take_changeset_paths`].
+#[derive(Clone, Copy, Debug)]
+enum ChangesetPath {
+  /// At hand in the content store, sent whole against the null base.
+  AtHandWhole,
+  /// Let go once landed: sent as its stored delta against a base sent earlier in this changegroup.
+  StoredDelta,
+  /// Let go once landed: sent as its stored whole against the null base.
+  StoredWhole,
+  /// Let go once landed: sent whole from a text rebuilt by the store because its base was absent.
+  StoredFallback,
+}
+
+/// How a fetch's walk sent each changeset, on this thread since the last [`take_changeset_paths`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChangesetPaths {
+  /// At hand in the content store, whole.
+  pub at_hand_whole: u64,
+  /// Let go, sent as its stored delta against an already-sent base.
+  pub stored_delta: u64,
+  /// Let go, sent as its stored whole against the null base.
+  pub stored_whole: u64,
+  /// Let go, sent whole from a text rebuilt by the store.
+  pub stored_fallback: u64,
+}
+
+std::thread_local! {
+  /// This thread's [`ChangesetPaths`].
+  static CHANGESET_PATHS: core::cell::Cell<ChangesetPaths> = const {
+    core::cell::Cell::new(ChangesetPaths {
+      at_hand_whole: 0,
+      stored_delta: 0,
+      stored_whole: 0,
+      stored_fallback: 0,
+    })
+  };
+}
+
+/// Counts one changeset's path.
+fn count_changeset_path(path: ChangesetPath) {
+  CHANGESET_PATHS.with(|paths| {
+    let mut now = paths.get();
+    let at = match path {
+      ChangesetPath::AtHandWhole => &mut now.at_hand_whole,
+      ChangesetPath::StoredDelta => &mut now.stored_delta,
+      ChangesetPath::StoredWhole => &mut now.stored_whole,
+      ChangesetPath::StoredFallback => &mut now.stored_fallback,
+    };
+    *at = at.saturating_add(1);
+    paths.set(now);
+  });
+}
+
+/// This thread's changeset paths since the last call, begun again at zero.
+pub fn take_changeset_paths() -> ChangesetPaths {
+  CHANGESET_PATHS.with(|paths| paths.replace(ChangesetPaths::default()))
 }
 
 /// How a fetch's walk sent a manifest (main's churn at fed0b8164: a 57k clone's manifests made whole; main's ruling of
@@ -1346,27 +1570,26 @@ fn unanswered() -> Refusal {
 enum At {
   /// The changelog's group, from this served revision.
   Changelog(Rev),
-  /// The manifest log, from this position; the position and node of the manifest this answer sent last, which a
-  /// manifest kept as a delta against it is sent as.
+  /// The manifest log, from this position; the position and node of the manifest this answer sent
+  /// last when streaming resident manifests at hand.
   Manifests(u64, Option<(u64, Node)>),
-  /// The file logs, from this path and position; the path whose group is open, its name written.
+  /// The file logs; `open` is the path whose group header is currently open.
   Files {
-    /// The path the walk resumes at.
-    path: Vec<u8>,
-    /// The position in its log.
-    position: u64,
     /// The path whose group is open.
     open: Option<Vec<u8>>,
   },
 }
 
-/// A changegroup made a unit at a time from what the store holds (A-745; 7.2's `cgpacker` with its link-revision fast
-/// path, `fastpathlinkrev`): the missing changesets oldest first; the manifest log in its order, each revision whose
-/// link is a missing changeset, linked to it; then each file log in its path's order, each revision whose link is a
-/// missing changeset. A revision travels as its full text against the null base, which every reader takes
-/// (`mdiff.trivialdiffheader`). The walk holds its place alone: the missing changesets as ranges, and the log and
-/// position next. It never collects the paths the changesets touch: the file logs are walked from one to the next
-/// ([`Store::file_linked_from`]), and a log whose revisions no missing changeset links sends no group.
+/// A changegroup made a unit at a time from what the store holds (A-745; 7.2's `cgpacker` with its
+/// link-revision fast path, `fastpathlinkrev`): the missing changesets oldest first; the manifest
+/// log in its order, each revision whose link is a missing changeset, linked to it; then each file
+/// log in its path's order, each revision whose link is a missing changeset. Across changesets,
+/// manifests and files uniformly, stored deltas whose base was already sent in this changegroup
+/// travel as deltas directly (versions 02 and 03 name each delta's base), falling back to full text
+/// against the null base (`mdiff.trivialdiffheader`) only when the base is absent. Index metadata is
+/// scanned in contiguous batches ([`Store::changelog_batch_from`], [`Store::manifest_batch_from`],
+/// [`Store::file_batch_from`]) so parent and link nodes resolve in O(1) without per-revision point
+/// lookups.
 #[derive(Debug)]
 pub struct Walk {
   /// The changesets the client lacks.
@@ -1375,130 +1598,201 @@ pub struct Walk {
   version: Version,
   /// Where the walk stands; none once the changegroup's end is written.
   at: Option<At>,
-  /// A fetch the links cannot walk, walked by the changesets that name each revision ([`Named`]), until its file
-  /// section ([`Walk::pull`]).
+  /// A fetch the links cannot walk, walked by the changesets that name each revision ([`Named`]),
+  /// until its file section ([`Walk::pull`]).
   named: Option<Named>,
-  /// The manifests read from the changeset store ahead of their steps where they are not at hand, each sent as its
-  /// stored delta on the manifest sent before it ([`Walk::manifest`]; main's ruling of 2026-11-25).
+  /// Served changelog nodes indexed by served `Rev`, populated sequentially as the changelog is
+  /// scanned for O(1) parent and link resolution in manifests and files.
+  changelog_nodes: Vec<Node>,
+  /// Buffered sequential scan of served changelog rows ahead of the walk.
+  changelog_scan: std::collections::VecDeque<ChangelogEntry>,
+  /// Next served revision to request from [`Store::changelog_batch_from`].
+  changelog_next: Rev,
+  /// Whether [`Store::changelog_batch_from`] reached the end of the served changelog.
+  changelog_done: bool,
+  /// Whether the changelog walk is currently serving resident texts directly from the content store.
+  changesets_resident: bool,
+  /// Let-go changesets read ahead of their steps from the changeset store.
+  changesets: Files,
+  /// Changeset whose stored delta base was absent from this changegroup: rebuilt whole via
+  /// [`LogTexts`].
+  changeset_whole: Option<Rev>,
+  /// Changesets emitted as stored deltas (non-vacuity counter).
+  changeset_deltas: u64,
+  /// Non-null manifest nodes named by emitted full-text changesets, verified present in the
+  /// manifest log without per-changeset `Index::get`.
+  needed_manifests: HashSet<Node>,
+  /// Manifest nodes indexed by manifest log position for O(1) parent resolution.
+  manifest_nodes: Vec<Node>,
+  /// Buffered sequential scan of manifest log rows ahead of the walk.
+  manifest_scan: std::collections::VecDeque<LogRowEntry>,
+  /// Next manifest log position to request from [`Store::manifest_batch_from`].
+  manifest_next: u64,
+  /// Whether [`Store::manifest_batch_from`] reached the end of the manifest log.
+  manifest_done: bool,
+  /// Whether the manifest walk is currently serving resident texts/deltas from the content store.
+  manifests_resident: bool,
+  /// Let-go manifests read ahead of their steps from the changeset store.
   manifests: Files,
-  /// The manifest this answer sent last, by its text's identity and node, where the store's row named it: what a
-  /// stored delta must rest on to be sent as it is.
+  /// The manifest this answer sent last, by its text's identity and node: distinguishes
+  /// `StoredDelta` (consecutive) from `StoredParentDelta` (earlier base in `manifests.sent`).
   manifest_last: Option<([u8; 32], Node)>,
-  /// The manifest whose stored delta rests on another than the one sent before: sent whole, its text asked.
+  /// Manifest whose stored delta base was absent from this changegroup: rebuilt whole via
+  /// [`LogTexts`].
   manifest_whole: Option<u64>,
-  /// The parents of the manifests read ahead, asked in the same want of rows: each node's text's identity, what a
-  /// stored delta resting on a parent names (one batch's, let go with it).
-  manifest_parent_texts: BTreeMap<Node, [u8; 32]>,
-  /// Those parents' nodes, in the order asked, while their rows are awaited.
-  manifest_parents_asked: Vec<Node>,
+  /// Manifests emitted as stored deltas (non-vacuity counter).
+  manifest_deltas: u64,
+  /// Buffered sequential scan of file log groups ahead of `ask_file_rows`.
+  file_groups: std::collections::VecDeque<(Vec<u8>, std::collections::VecDeque<LogRowEntry>)>,
+  /// Cursor `(path, next_position)` for the next [`Store::file_batch_from`] scan.
+  file_next: (Vec<u8>, u64),
+  /// Whether [`Store::file_batch_from`] reached the end of all file logs.
+  file_done: bool,
+  /// Path currently tracked by `file_log_nodes`.
+  file_log_path: Vec<u8>,
+  /// Revision nodes of `file_log_path` indexed by log position for O(1) parent resolution.
+  file_log_nodes: Vec<Node>,
   /// The file revisions read from the changeset store ahead of their steps ([`Ahead`]).
   files: Files,
   /// A pull's file section, once its changelog and manifests are written ([`Pull`]).
   pull: Option<Pull>,
-  /// The changelog's and the manifests' texts read from the changeset store ([`LogTexts`]).
+  /// The changelog's and the manifests' texts rebuilt whole by the changeset store ([`LogTexts`]).
   logs: LogTexts,
 }
 
-/// The revisions whose rows are asked: each log's path, and its revisions' positions and nodes, in the walk's order.
-type AskedRows = Vec<(Vec<u8>, Vec<(u64, Node)>)>;
+/// One revision queued to be read from the changeset store ahead of its emission step.
+#[derive(Clone, Debug)]
+struct AskedItem {
+  /// Its position in its log (`Rev` for changelog, log position for manifest/file).
+  position: u64,
+  /// Its node.
+  node: Node,
+  /// Pre-resolved `(parents, link, flags)` when scanned from an indexed batch, or `None` when
+  /// deferred to [`Store::manifest_entry`] / [`Store::file_entry`].
+  meta: Option<([Node; 2], Node, u16)>,
+}
 
-/// The file section's reads of the changeset store (A-767 C1 step 1; main's ruling of 2026-11-21 08:45): each file
-/// revision sent as the store keeps it, its stored delta against the revision its base text was sent as earlier in
-/// this answer (an earlier revision of the same log), or its stored whole against the null base; no whole text read or
-/// made. The walk asks the store by [`Walk::wants`] before the step that needs it, a batch at a time: the rows of as
-/// many revisions ahead as the room the step was given holds, then the chunks of as many of those as it holds, given
-/// back by [`Walk::give`]. A revision the store keeps no row of, or whose stored base this answer did not send, is
-/// refused typed.
+/// The revisions whose rows are asked: each log's path and its queued items in the walk's order.
+type AskedRows = Vec<(Vec<u8>, Vec<AskedItem>)>;
+
+/// Read-ahead state for stored revisions of one log family (changelog, manifest, or files): asks
+/// [`crate::render::Want::Rows`] in bounded batches, then [`crate::render::Want::Chunks`], and
+/// tracks every text identity already emitted in the open group (`sent`) so any later revision
+/// whose stored delta base is already on the client travels directly as a stored delta.
 #[derive(Debug, Default)]
 struct Files {
   /// What the next step asks of the store.
   want: Option<crate::render::Want>,
-  /// The revisions whose rows are asked, each log's path and its revisions' positions and nodes, in the walk's order.
+  /// The revisions whose rows are asked, each log's path and its items in the walk's order.
   asked: AskedRows,
   /// The revisions read ahead, in the walk's order.
   ahead: std::collections::VecDeque<Ahead>,
-  /// How many of `ahead`'s front revisions have their chunks asked.
+  /// How many `ahead` items with `row.is_some() && chunk.is_none()` currently have chunks in flight.
   chunks_asked: usize,
-  /// A revision the store keeps no row of: refused at the next step.
+  /// Whether a missing stored row is tolerated (true for changelog/manifest so unlanded resident
+  /// revisions fall back cleanly to the content store; false for files where every row must exist).
+  allow_missing_row: bool,
+  /// A revision the store keeps no row of (or a short answer): refused at the next step.
   unkept: bool,
-  /// The open group's texts sent, by identity: the node each was sent as, which a later revision's stored delta names.
-  sent: BTreeMap<[u8; 32], Node>,
+  /// The open group's emitted texts by identity -> node sent as, for O(1) stored-delta lookup.
+  sent: HashMap<[u8; 32], Node>,
   /// The revisions sent as the store keeps them.
   stored: u64,
-  /// The room the step that asked was given: what sizes the chunks asked after the rows.
+  /// Byte bound for chunk batches asked immediately after rows arrive.
   room: u64,
 }
 
 impl Files {
-  /// The changeset store's answer to its [`Files::want`]: rows ask the chunks of as many of their revisions as the room
-  /// the asking step was given holds, at once; chunks are kept for their revisions.
-  fn give(&mut self, given: Given) {
-    let files = self;
-    let room = files.room;
-    files.want = None;
-    match given {
-      Given::Rows(rows) => {
-        let asked = core::mem::take(&mut files.asked);
-        if rows.len() != asked.len() {
-          files.unkept = true;
-        }
-        for ((path, revisions), rows) in asked.into_iter().zip(rows) {
-          if rows.len() != revisions.len() {
-            files.unkept = true;
-          }
-          for ((position, node), row) in revisions.into_iter().zip(rows) {
-            match row {
-              Some(row) => files.ahead.push_back(Ahead {
-                path: path.clone(),
-                position,
-                node,
-                row,
-                chunk: None,
-              }),
-              None => files.unkept = true,
-            }
-          }
-        }
-        if !files.unkept {
-          files.ask_chunks(room);
-        }
-      }
-      Given::Chunks(chunks) => {
-        let asked = core::mem::take(&mut files.chunks_asked);
-        for (ahead, chunk) in files.ahead.iter_mut().take(asked).zip(chunks) {
-          ahead.chunk = Some(chunk);
-        }
-      }
-      // A clone walked by its links sends every base before its delta: it asks no whole text.
-      Given::Texts(_) | Given::TextsPast => files.unkept = true,
+  /// Empty read-ahead queue configured for whether missing rows fall back to resident storage.
+  fn new(allow_missing_row: bool) -> Files {
+    Files {
+      allow_missing_row,
+      ..Files::default()
     }
   }
 
-  /// Asks the store for the chunks of the revisions read ahead that lack theirs, as many as `room`'s bytes hold (one
+  /// The changeset store's answer to [`Files::want`]: rows immediately ask chunks within `room`;
+  /// chunks populate the matching front entries.
+  fn give(&mut self, given: Given) {
+    self.want = None;
+    match given {
+      Given::Rows(rows) => self.give_rows(rows),
+      Given::Chunks(chunks) => self.give_chunks(chunks),
+      Given::Texts(_) | Given::TextsPast => self.unkept = true,
+    }
+  }
+
+  /// Records a [`Given::Rows`] batch and immediately issues [`Files::ask_chunks`] when valid.
+  fn give_rows(&mut self, rows: Vec<Vec<Option<crate::render::StoredRevision>>>) {
+    let asked = core::mem::take(&mut self.asked);
+    if rows.len() != asked.len() {
+      self.unkept = true;
+    }
+    for ((path, items), log_rows) in asked.into_iter().zip(rows) {
+      if log_rows.len() != items.len() {
+        self.unkept = true;
+      }
+      for (item, row) in items.into_iter().zip(log_rows) {
+        if row.is_none() && !self.allow_missing_row {
+          self.unkept = true;
+          continue;
+        }
+        self.ahead.push_back(Ahead {
+          path: path.clone(),
+          position: item.position,
+          node: item.node,
+          meta: item.meta,
+          row,
+          chunk: None,
+        });
+      }
+    }
+    if !self.unkept {
+      self.ask_chunks(self.room);
+    }
+  }
+
+  /// Attaches a [`Given::Chunks`] batch to the front `ahead` entries waiting for chunks.
+  fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
+    let asked = core::mem::take(&mut self.chunks_asked);
+    if chunks.len() != asked {
+      self.unkept = true;
+    }
+    for (ahead, chunk) in self
+      .ahead
+      .iter_mut()
+      .filter(|ahead| ahead.row.is_some() && ahead.chunk.is_none())
+      .take(asked)
+      .zip(chunks)
+    {
+      ahead.chunk = Some(chunk);
+    }
+  }
+
+  /// Asks the store for the chunks of read-ahead revisions lacking theirs, up to `room` bytes (one
   /// at least).
   fn ask_chunks(&mut self, room: u64) {
     let mut places = Vec::new();
     let mut bytes = 0_u64;
-    for ahead in self.ahead.iter().filter(|ahead| ahead.chunk.is_none()) {
-      if !places.is_empty() && bytes.saturating_add(ahead.row.place.len) > room {
+    for ahead in &self.ahead {
+      let (Some(row), None) = (ahead.row, &ahead.chunk) else {
+        continue;
+      };
+      if !places.is_empty() && bytes.saturating_add(row.place.len) > room {
         break;
       }
-      bytes = bytes.saturating_add(ahead.row.place.len);
-      places.push(ahead.row.place);
+      bytes = bytes.saturating_add(row.place.len);
+      places.push(row.place);
     }
-    self.chunks_asked = self
-      .ahead
-      .iter()
-      .take_while(|ahead| ahead.chunk.is_some())
-      .count()
-      .saturating_add(places.len());
     if !places.is_empty() {
+      self.chunks_asked = places.len();
       self.want = Some(crate::render::Want::Chunks { places });
     }
   }
 }
 
-/// A file revision read ahead of its step: where it is, its stored row, and its chunk once given.
+/// A revision read ahead of its step: its location, pre-resolved header metadata (when indexed),
+/// its stored row (or `None` when not landed in the changeset store), and its chunk once given.
 #[derive(Debug)]
 struct Ahead {
   /// Its log's path.
@@ -1507,16 +1801,49 @@ struct Ahead {
   position: u64,
   /// Its node.
   node: Node,
-  /// How the store keeps it.
-  row: crate::render::StoredRevision,
+  /// Pre-resolved `(parents, link, flags)` when scanned from an indexed batch.
+  meta: Option<([Node; 2], Node, u16)>,
+  /// How the store keeps it, or `None` if absent from the changeset store.
+  row: Option<crate::render::StoredRevision>,
   /// Its stored edit or whole, once given.
   chunk: Option<Vec<u8>>,
 }
 
+/// Derived row-scan batch cap bounded by both [`Store::rows_a_step`] and `room / size_of::<T>`.
+fn batch_row_limit<T>(store: &impl Store, room: u64) -> usize {
+  let item = to_u64(core::mem::size_of::<T>()).max(1);
+  let by_room = room.checked_div(item).unwrap_or(room);
+  usize::try_from(by_room.min(store.rows_a_step().max(1)))
+    .unwrap_or(usize::MAX)
+    .max(1)
+}
+
+/// Resolves a log-local parent position through a sequentially populated node table.
+fn resolve_position_node(nodes: &[Node], position: Option<u64>) -> Option<Node> {
+  match position {
+    None => Some(NULL_NODE),
+    Some(at) => usize::try_from(at)
+      .ok()
+      .and_then(|idx| nodes.get(idx).copied()),
+  }
+}
+
+/// Verifies `room` can cover `need` bytes before mutating `out` or popping read-ahead state, so a
+/// `PastAdmission` refusal leaves the walk clean to resume on the next turn.
+fn require_room(room: &Admission, need: u64) -> Result<(), Refusal> {
+  if room.left() < need {
+    return Err(Refusal::PastAdmission(PastAdmission {
+      asked: need,
+      left: room.left(),
+    }));
+  }
+  Ok(())
+}
+
 impl Walk {
-  /// A walk of the changegroup of `outgoing` in `version`, at its start: by the links for a clone of every head
-  /// ([`by_links`]: the client holds nothing, so every row is sent), else by the changesets that name each revision,
-  /// made whole within `admission`.
+  /// A walk of the changegroup of `outgoing` in `version`, at its start: by the links for a clone
+  /// of every head ([`by_links`]: the client holds nothing, so every row is sent), else by the
+  /// changesets that name each revision, made whole within `admission`.
   pub fn begin(
     store: &impl Store,
     outgoing: &Outgoing,
@@ -1532,9 +1859,8 @@ impl Walk {
     )
   }
 
-  /// A walk of the changegroup of `outgoing` in `version` at its start, by the links if `linked`, else by the
-  /// changesets that name each revision ([`Named`]), a unit a step, within
-  /// `admission`.
+  /// A walk of the changegroup of `outgoing` in `version` at its start, by the links if `linked`,
+  /// else by the changesets that name each revision ([`Named`]), a unit a step, within `admission`.
   fn begun(
     store: &impl Store,
     outgoing: &Outgoing,
@@ -1547,187 +1873,230 @@ impl Walk {
       version,
       at: Some(At::Changelog(0)),
       named: None,
-      manifests: Files::default(),
+      changelog_nodes: Vec::new(),
+      changelog_scan: std::collections::VecDeque::new(),
+      changelog_next: 0,
+      changelog_done: false,
+      changesets_resident: true,
+      changesets: Files::new(true),
+      changeset_whole: None,
+      changeset_deltas: 0,
+      needed_manifests: HashSet::new(),
+      manifest_nodes: Vec::new(),
+      manifest_scan: std::collections::VecDeque::new(),
+      manifest_next: 0,
+      manifest_done: false,
+      manifests_resident: true,
+      manifests: Files::new(true),
       manifest_last: None,
       manifest_whole: None,
-      manifest_parent_texts: BTreeMap::new(),
-      manifest_parents_asked: Vec::new(),
-      files: Files::default(),
+      manifest_deltas: 0,
+      file_groups: std::collections::VecDeque::new(),
+      file_next: (Vec::new(), 0),
+      file_done: false,
+      file_log_path: Vec::new(),
+      file_log_nodes: Vec::new(),
+      files: Files::new(false),
       pull: None,
       logs: LogTexts::default(),
     };
     if !linked {
-      walk.named = Some(Named {
-        held: common_ancestors(store, &outgoing.common, admission)?,
-        stage: NamedStage::Changelog(0),
-        manifests: Vec::new(),
-        seen_manifests: BTreeSet::new(),
-        files: BTreeMap::new(),
-        seen_files: BTreeSet::new(),
-      });
+      walk.named = Some(Named::new(common_ancestors(
+        store,
+        &outgoing.common,
+        admission,
+      )?));
       walk.at = None;
     }
     Ok(walk)
   }
 
-  /// Appends the next unit of the changegroup to `out`, a text lent charged to `room`: whether more follow.
+  /// Appends the next unit of the changegroup to `out`, a text lent charged to `room`: whether
+  /// more follow.
   pub fn step(
     &mut self,
     store: &impl Store,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    // A text a unit asked (`LogTexts`): given here where the store answers at once, else asked between steps.
-    if !self.logs_answered_now(store) {
+    if !self.wants_answered_now(store) {
       return Ok(true);
     }
-    if let Some(mut named) = self.named.take() {
-      loop {
-        let written = named.step(
-          store,
-          (&self.missing, self.version),
-          &mut self.logs,
-          room,
-          out,
-        )?;
-        if self.logs.want.is_some() {
-          if self.logs_answered_now(store) {
-            continue;
-          }
-          self.named = Some(named);
-          return Ok(true);
-        }
-        self.logs.done();
-        if written {
-          self.pull = Some(named.pull());
-        } else {
-          self.named = Some(named);
+    if self.named.is_some() {
+      return self.step_named(store, room, out);
+    }
+    if self.pull.is_some() {
+      return self.step_pull(store, room, out);
+    }
+    self.step_linked(store, room, out)
+  }
+
+  /// Advances the `Named` walk (pulls & partial clones) until one unit is emitted or a store want
+  /// must be answered between steps.
+  fn step_named(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(mut named) = self.named.take() else {
+      return Ok(false);
+    };
+    loop {
+      let written = named.step(
+        store,
+        (&self.missing, self.version),
+        &mut self.logs,
+        &mut self.manifest_deltas,
+        room,
+        out,
+      )?;
+      if self.logs.want.is_some() || named.want().is_some() {
+        self.named = Some(named);
+        if self.wants_answered_now(store) {
+          let Some(again) = self.named.take() else {
+            return Ok(false);
+          };
+          named = again;
+          continue;
         }
         return Ok(true);
       }
+      self.logs.done();
+      if written {
+        self.pull = Some(named.pull());
+      } else {
+        self.named = Some(named);
+      }
+      return Ok(true);
     }
-    if let Some(pull) = &mut self.pull {
-      if pull.ended {
-        return Ok(false);
-      }
-      loop {
-        while let Some(want) = pull.want.clone() {
-          let Some(given) = store.stored_now(&want) else {
-            return Ok(true);
-          };
-          pull.give(given);
-        }
-        let more = pull.step(store, self.version, room, out)?;
-        if pull.want.is_none() {
-          return Ok(more);
-        }
-      }
+  }
+
+  /// Advances a pull's file section until one unit is emitted or a store want pauses it.
+  fn step_pull(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(pull) = &mut self.pull else {
+      return Ok(false);
+    };
+    if pull.ended {
+      return Ok(false);
     }
     loop {
-      // A want the store answers at once (a whole answer's, [`Store::stored_now`]) is given here and the unit taken
-      // again; one it answers only between steps (the daemon's) stays, and the step takes nothing: its edge asks the
-      // store before the next.
-      while let Some(want) = self.files.want.clone() {
+      while let Some(want) = pull.want.clone() {
         let Some(given) = store.stored_now(&want) else {
           return Ok(true);
         };
-        self.give(given);
+        pull.give(given);
       }
-      // A refused step leaves the walk where it was, so a step given more room takes the same unit again.
+      let more = pull.step(store, self.version, room, out)?;
+      if pull.want.is_none() {
+        return Ok(more);
+      }
+    }
+  }
+
+  /// Advances the link-walked clone (`At::Changelog` -> `At::Manifests` -> `At::Files`) until one
+  /// unit is emitted or a store want pauses it.
+  fn step_linked(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    loop {
+      if !self.wants_answered_now(store) {
+        return Ok(true);
+      }
       let Some(at) = self.at.clone() else {
         return Ok(false);
       };
       self.at = match at {
         At::Changelog(from) => self.changeset(store, from, room, out)?,
         At::Manifests(position, sent) => self.manifest(store, (position, sent), room, out)?,
-        At::Files {
-          path,
-          position,
-          open,
-        } => self.file(store, (path, position), open, room, out)?,
+        At::Files { open } => self.file(store, open, room, out)?,
       };
-      if self.logs.want.is_some() {
-        if self.logs_answered_now(store) {
+      if self.wants().is_some() {
+        if self.wants_answered_now(store) {
           continue;
         }
         return Ok(true);
       }
       self.logs.done();
-      if self.files.want.is_none() {
-        return Ok(self.at.is_some());
-      }
+      return Ok(self.at.is_some());
     }
   }
 
-  /// What the next step asks of the changeset store, if anything ([`LogTexts`], [`Files`], [`Pull`]): given back by
-  /// [`Walk::give`] before it.
+  /// What the next step asks of the changeset store, if anything ([`LogTexts`], [`Named`],
+  /// [`Files`], [`Pull`]): given back by [`Walk::give`] before it.
   pub fn wants(&self) -> Option<&crate::render::Want> {
     if let Some(want) = &self.logs.want {
       return Some(want);
     }
-    match &self.pull {
-      Some(pull) => pull.want.as_ref(),
-      None => self.manifests.want.as_ref().or(self.files.want.as_ref()),
+    if let Some(named) = &self.named {
+      return named.want();
     }
+    if let Some(pull) = &self.pull {
+      return pull.want.as_ref();
+    }
+    self
+      .changesets
+      .want
+      .as_ref()
+      .or(self.manifests.want.as_ref())
+      .or(self.files.want.as_ref())
   }
 
-  /// Whether [`Walk::wants`] is a changeset's or a manifest's text asked whole ([`LogTexts`], goal 93 C1 (1) P5): a text
-  /// the walk reads to send a changeset or diff a manifest, never a file revision it sends whole.
+  /// Whether [`Walk::wants`] is a changeset's or a manifest's text asked whole ([`LogTexts`], goal
+  /// 93 C1 (1) P5): a text the walk reads to send a changeset or diff a manifest, never a file
+  /// revision it sends whole.
   pub fn reads_logs(&self) -> bool {
     self.logs.want.is_some()
   }
 
-  /// Whether every text a unit asked (`LogTexts`) and every manifest's row and chunk read ahead is answered now, by a
-  /// store that answers at once (a whole answer's, [`Store::stored_now`]); false where it answers only between steps
-  /// (the daemon's), its edge asking before the next.
-  fn logs_answered_now(&mut self, store: &impl Store) -> bool {
-    loop {
-      // A log's text first, then the manifests' rows and chunks read ahead ([`Walk::stored_manifest`]).
-      let want = self
-        .logs
-        .want
-        .clone()
-        .or_else(|| self.manifests.want.clone());
-      let Some(want) = want else {
-        return true;
-      };
+  /// Answers any active store want immediately via [`Store::stored_now`]; returns `false` when the
+  /// store answers asynchronously between turns.
+  fn wants_answered_now(&mut self, store: &impl Store) -> bool {
+    while let Some(want) = self.wants().cloned() {
       let Some(given) = store.stored_now(&want) else {
         return false;
       };
-      if self.logs.want.is_some() {
-        self.logs.give(given);
-      } else {
-        self.give_manifests(given);
-      }
+      self.give(given);
     }
+    true
   }
 
-  /// The changelog's and the manifests' texts this walk asked of the changeset store, their windows let go ([`LogTexts`]).
+  /// The changelog's and the manifests' texts this walk asked of the changeset store, their windows
+  /// let go ([`LogTexts`]).
   pub fn log_texts_asked(&self) -> u64 {
     self.logs.asked_count
   }
 
-  /// The changeset store's answer to [`Walk::wants`]: rows ask the chunks of as many of their revisions as the room the
-  /// asking step was given holds, at once.
+  /// The changeset store's answer to [`Walk::wants`]: rows ask the chunks of as many of their
+  /// revisions as the room the asking step was given holds, at once.
   pub fn give(&mut self, given: Given) {
     if self.logs.want.is_some() {
       self.logs.give(given);
-      return;
-    }
-    if let Some(pull) = &mut self.pull {
+    } else if let Some(named) = &mut self.named
+      && named.want().is_some()
+    {
+      named.give(given);
+    } else if let Some(pull) = &mut self.pull {
       pull.give(given);
-      return;
-    }
-    // The manifest log's reads first: the walk is in its manifests until its file section begins.
-    if self.manifests.want.is_some() {
-      self.give_manifests(given);
+    } else if self.changesets.want.is_some() {
+      self.changesets.give(given);
+    } else if self.manifests.want.is_some() {
+      self.manifests.give(given);
     } else {
       self.files.give(given);
     }
   }
 
-  /// The file revisions a pull sent whole against the null base, its stored base not on the client nor sent before it
-  /// (main's ruling of 2026-11-21 08:45, counted).
+  /// The file revisions a pull sent whole against the null base, its stored base not on the client
+  /// nor sent before it (main's ruling of 2026-11-21 08:45, counted).
   pub fn whole_sent(&self) -> u64 {
     self.pull.as_ref().map_or(0, |pull| pull.whole)
   }
@@ -1740,8 +2109,88 @@ impl Walk {
       .saturating_add(self.pull.as_ref().map_or(0, |pull| pull.stored))
   }
 
-  /// The missing changeset at or after `from`, or the changelog group's end; where its text is not at hand, asked of
-  /// the changeset store ([`LogTexts`]) and the same place taken again once given.
+  /// The changesets this walk emitted as stored deltas (non-vacuity counter).
+  pub fn changeset_deltas_sent(&self) -> u64 {
+    self.changeset_deltas
+  }
+
+  /// The manifests this walk emitted as stored deltas (non-vacuity counter).
+  pub fn manifest_deltas_sent(&self) -> u64 {
+    self.manifest_deltas
+  }
+
+  /// Resolves a served changeset revision number to its node in O(1) from `changelog_nodes`,
+  /// falling back to [`node_of`] if not yet buffered.
+  fn resolve_changeset_node(&self, store: &impl Store, rev: Option<Rev>) -> Result<Node, Refusal> {
+    let Some(rev) = rev else {
+      return Ok(NULL_NODE);
+    };
+    if let Some(node) = usize::try_from(rev)
+      .ok()
+      .and_then(|idx| self.changelog_nodes.get(idx).copied())
+    {
+      return Ok(node);
+    }
+    node_of(store, rev)
+  }
+
+  /// Records a scanned changelog entry's node in `changelog_nodes` when arriving in dense order.
+  fn note_changelog_node(&mut self, rev: Rev, node: Node) {
+    if usize::try_from(rev).ok() == Some(self.changelog_nodes.len()) {
+      self.changelog_nodes.push(node);
+    }
+  }
+
+  /// Returns the next scanned [`ChangelogEntry`] at `rev`, refilling `changelog_scan` from
+  /// [`Store::changelog_batch_from`] in bounded contiguous batches.
+  fn peek_changelog_entry(
+    &mut self,
+    store: &impl Store,
+    rev: Rev,
+    room: u64,
+  ) -> Result<ChangelogEntry, Refusal> {
+    while self.changelog_scan.front().is_some_and(|e| e.rev < rev) {
+      let _ = self.changelog_scan.pop_front();
+    }
+    if self.changelog_scan.front().is_none_or(|e| e.rev != rev) {
+      self.changelog_scan.clear();
+      let limit = batch_row_limit::<ChangelogEntry>(store, room);
+      let mut batch = Vec::new();
+      store.changelog_batch_from(rev, limit, &mut batch);
+      self.changelog_done = batch.len() < limit;
+      if let Some(last) = batch.last() {
+        self.changelog_next = last.rev.saturating_add(1);
+      }
+      for entry in batch {
+        self.note_changelog_node(entry.rev, entry.node);
+        self.changelog_scan.push_back(entry);
+      }
+    }
+    self
+      .changelog_scan
+      .front()
+      .copied()
+      .filter(|entry| entry.rev == rev)
+      .ok_or(Refusal::Store {
+        what: "a changeset's node",
+      })
+  }
+
+  /// Resolves the parents of a scanned changelog entry via `changelog_nodes`.
+  fn changelog_parents(
+    &self,
+    store: &impl Store,
+    entry: &ChangelogEntry,
+  ) -> Result<[Node; 2], Refusal> {
+    Ok([
+      self.resolve_changeset_node(store, entry.parents[0])?,
+      self.resolve_changeset_node(store, entry.parents[1])?,
+    ])
+  }
+
+  /// The missing changeset at or after `from`, or the changelog group's end. Resident changesets
+  /// are lent directly; let-go changesets use the unified stored-delta/chunk read-ahead path
+  /// ([`Walk::stored_changeset`]), falling back to [`LogTexts`] only when a stored base is absent.
   fn changeset(
     &mut self,
     store: &impl Store,
@@ -1751,47 +2200,340 @@ impl Walk {
   ) -> Result<Option<At>, Refusal> {
     let Some(rev) = self.missing.next_from(from) else {
       changegroup::put_end(out);
+      self.changesets = Files::new(true);
+      self.changelog_scan.clear();
       return Ok(Some(At::Manifests(0, None)));
     };
-    let node = node_of(store, rev)?;
-    let [first, second] = parents_of(store, rev)?;
-    let parent =
-      |parent: Option<Rev>| parent.map_or(Ok(NULL_NODE), |parent| node_of(store, parent));
-    let parents = [parent(first)?, parent(second)?];
-    let text = match store.changeset_text(rev, room)? {
-      Some(text) => text,
-      None => match self.logs.take(&node) {
-        Some(text) => {
-          room.charge(to_u64(text.len()))?;
-          Cow::Owned(text)
-        }
-        None => {
-          // This changeset's text and the next missing ones', as a step's bytes and the room hold them, in one batch.
-          let missing = &self.missing;
-          let mut ahead =
-            core::iter::successors(Some(rev), |at| missing.next_from(at.saturating_add(1)))
-              .map_while(|at| store.node(at));
-          let most = room.left().min(store.text_bytes_a_step());
-          self
-            .logs
-            .ask_batch(store, WholeLog::Changelog, (&mut ahead, most))?;
-          return Ok(Some(At::Changelog(from)));
-        }
-      },
-    };
-    let (manifest, _) = read_changeset(&text)?;
-    if manifest != NULL_NODE && !store.holds_manifest(&manifest) {
-      return Err(no_manifest());
+    let entry = self.peek_changelog_entry(store, rev, room.left())?;
+    let parents = self.changelog_parents(store, &entry)?;
+    if self.changeset_whole == Some(rev) {
+      return self.emit_changeset_fallback(store, entry, parents, room, out);
     }
-    self.put((node, parents, node, 0), &text, room, out)?;
+    if self.changesets_resident {
+      if self.emit_resident_changeset(store, entry, parents, room, out)? {
+        let _ = self.changelog_scan.pop_front();
+        return Ok(Some(At::Changelog(rev.saturating_add(1))));
+      }
+      self.changesets_resident = false;
+    }
+    if !self.stored_changeset(store, entry, parents, room, out)? {
+      return Ok(Some(At::Changelog(rev)));
+    }
+    let _ = self.changelog_scan.pop_front();
     Ok(Some(At::Changelog(rev.saturating_add(1))))
   }
 
-  /// The manifest at `position` where a missing changeset links it, or the manifest group's end. At hand: sent as the
-  /// delta the index keeps where its base is `sent`, the manifest this answer sent last ([`Store::manifest_delta`]), else
-  /// whole. Let go once landed: sent as the changeset store keeps it ([`Walk::stored_manifest`]), read ahead a batch at a
-  /// time, no text made; whole through the store's text ([`LogTexts`]) only where its stored delta rests on another
-  /// manifest than the one sent before it. Each way counted ([`ManifestPaths`]).
+  /// Attempts to emit `entry` directly from the content store; returns `Ok(false)` when its text
+  /// was let go to the changeset store.
+  fn emit_resident_changeset(
+    &mut self,
+    store: &impl Store,
+    entry: ChangelogEntry,
+    parents: [Node; 2],
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(text) = store.changeset_text(entry.rev, room)? else {
+      return Ok(false);
+    };
+    let (manifest, _) = read_changeset(&text)?;
+    self.put(
+      (entry.node, parents, entry.node, entry.flags),
+      &text,
+      room,
+      out,
+    )?;
+    if manifest != NULL_NODE {
+      self.needed_manifests.insert(manifest);
+    }
+    self
+      .changesets
+      .sent
+      .insert(*blake3::hash(&text).as_bytes(), entry.node);
+    count_changeset_path(ChangesetPath::AtHandWhole);
+    Ok(true)
+  }
+
+  /// Emits a let-go changeset through the unified stored-delta/chunk read-ahead path, falling back
+  /// to resident storage if the changeset store holds no row for an unlanded tail revision, or to
+  /// [`LogTexts`] when a stored delta's base is not in `changesets.sent`.
+  fn stored_changeset(
+    &mut self,
+    store: &impl Store,
+    entry: ChangelogEntry,
+    parents: [Node; 2],
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if core::mem::take(&mut self.changesets.unkept) {
+      return Err(no_changeset_text());
+    }
+    let target_pos = u64::from(entry.rev);
+    if self
+      .changesets
+      .ahead
+      .front()
+      .is_none_or(|ahead| ahead.position != target_pos)
+    {
+      self.changesets.ahead.clear();
+      self.changesets.chunks_asked = 0;
+      self.ask_changelog_rows(store, entry.rev, room.left());
+      return Ok(false);
+    }
+    if self
+      .changesets
+      .ahead
+      .front()
+      .is_some_and(|ahead| ahead.row.is_none())
+    {
+      if self.emit_resident_changeset(store, entry, parents, room, out)? {
+        let _ = self.changesets.ahead.pop_front();
+        if self.changesets.ahead.is_empty() {
+          self.changesets_resident = true;
+        }
+        return Ok(true);
+      }
+      return Err(no_changeset_text());
+    }
+    if self
+      .changesets
+      .ahead
+      .front()
+      .is_some_and(|ahead| ahead.chunk.is_none())
+    {
+      let limit = room.left().min(store.text_bytes_a_step());
+      self.changesets.ask_chunks(limit);
+      return Ok(false);
+    }
+    self.emit_stored_changeset(store, entry, parents, room, out)
+  }
+
+  /// Emits the front ready `changesets.ahead` item as a stored delta (if its base was sent
+  /// earlier), as a stored whole (against `NULL_NODE`), or switches to `changeset_whole` fallback.
+  fn emit_stored_changeset(
+    &mut self,
+    store: &impl Store,
+    entry: ChangelogEntry,
+    parents: [Node; 2],
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(ahead) = self.changesets.ahead.front() else {
+      return Ok(false);
+    };
+    let Some(row) = ahead.row else {
+      return Err(no_changeset_text());
+    };
+    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    match row.base {
+      None => {
+        let plain = plain_of(&row.place, stored, room.left())?;
+        let (manifest, _) = read_changeset(&plain)?;
+        self.put(
+          (entry.node, parents, entry.node, entry.flags),
+          &plain,
+          room,
+          out,
+        )?;
+        if manifest != NULL_NODE {
+          self.needed_manifests.insert(manifest);
+        }
+        count_changeset_path(ChangesetPath::StoredWhole);
+      }
+      Some(base) => match self.changesets.sent.get(&base).copied() {
+        Some(base_node) => {
+          let plain = plain_of(&row.place, stored, room.left())?;
+          self.put_delta(
+            (entry.node, parents, entry.node, entry.flags),
+            (base_node, &plain),
+            room,
+            out,
+          )?;
+          self.changeset_deltas = self.changeset_deltas.saturating_add(1);
+          count_changeset_path(ChangesetPath::StoredDelta);
+        }
+        None => {
+          let _ = self.changesets.ahead.pop_front();
+          self.changesets.sent.insert(row.text, entry.node);
+          self.changeset_whole = Some(entry.rev);
+          self.ask_single_log_text(store, WholeLog::Changelog, entry.node, room.left())?;
+          return Ok(false);
+        }
+      },
+    }
+    let _ = self.changesets.ahead.pop_front();
+    self.changesets.sent.insert(row.text, entry.node);
+    Ok(true)
+  }
+
+  /// Completes a changeset whose stored delta base was absent by emitting its rebuilt full text
+  /// against `NULL_NODE`.
+  fn emit_changeset_fallback(
+    &mut self,
+    store: &impl Store,
+    entry: ChangelogEntry,
+    parents: [Node; 2],
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<At>, Refusal> {
+    let Some(text) = self.logs.take(&entry.node) else {
+      self.ask_single_log_text(store, WholeLog::Changelog, entry.node, room.left())?;
+      return Ok(Some(At::Changelog(entry.rev)));
+    };
+    let (manifest, _) = read_changeset(&text)?;
+    let need = to_u64(
+      text
+        .len()
+        .saturating_mul(2)
+        .saturating_add(delta::HUNK_HEADER_LEN),
+    );
+    require_room(room, need)?;
+    room.charge(to_u64(text.len()))?;
+    self.put(
+      (entry.node, parents, entry.node, entry.flags),
+      &text,
+      room,
+      out,
+    )?;
+    if manifest != NULL_NODE {
+      self.needed_manifests.insert(manifest);
+    }
+    self.changeset_whole = None;
+    count_changeset_path(ChangesetPath::StoredFallback);
+    let _ = self.changelog_scan.pop_front();
+    Ok(Some(At::Changelog(entry.rev.saturating_add(1))))
+  }
+
+  /// Asks the store for a single rebuilt log text via [`LogTexts::ask_batch`] within step bytes.
+  fn ask_single_log_text(
+    &mut self,
+    store: &impl Store,
+    log: WholeLog,
+    node: Node,
+    room_left: u64,
+  ) -> Result<(), Refusal> {
+    let mut one = core::iter::once(node);
+    let most = room_left.min(store.text_bytes_a_step());
+    self.logs.ask_batch(store, log, (&mut one, most))
+  }
+
+  /// Asks the changeset store for the next batch of missing changelog rows starting at `from`,
+  /// bounded by [`Store::rows_a_step`] and `room`.
+  fn ask_changelog_rows(&mut self, store: &impl Store, from: Rev, room: u64) {
+    let limit = batch_row_limit::<Ahead>(store, room);
+    if self.changelog_scan.len() < limit && !self.changelog_done {
+      let start = self
+        .changelog_scan
+        .back()
+        .map_or(from, |last| last.rev.saturating_add(1));
+      let want = limit.saturating_sub(self.changelog_scan.len());
+      let mut batch = Vec::new();
+      store.changelog_batch_from(start, want, &mut batch);
+      self.changelog_done = batch.len() < want;
+      if let Some(last) = batch.last() {
+        self.changelog_next = last.rev.saturating_add(1);
+      }
+      for entry in batch {
+        self.note_changelog_node(entry.rev, entry.node);
+        self.changelog_scan.push_back(entry);
+      }
+    }
+    let mut items = Vec::new();
+    let mut nodes = Vec::new();
+    for entry in self.changelog_scan.iter().take(limit) {
+      if entry.rev < from || !self.missing.contains(entry.rev) {
+        continue;
+      }
+      items.push(AskedItem {
+        position: u64::from(entry.rev),
+        node: entry.node,
+        meta: None,
+      });
+      nodes.push(entry.node);
+    }
+    let path = crate::push::intake::CHANGELOG_PATH.to_vec();
+    self.changesets.asked = vec![(path.clone(), items)];
+    self.changesets.room = room.min(store.text_bytes_a_step());
+    self.changesets.want = Some(crate::render::Want::Rows {
+      logs: vec![(path, nodes)],
+    });
+  }
+
+  /// Records a scanned manifest row's node in `manifest_nodes` when arriving in dense order.
+  fn note_manifest_node(&mut self, position: u64, node: Node) {
+    if usize::try_from(position).ok() == Some(self.manifest_nodes.len()) {
+      self.manifest_nodes.push(node);
+    }
+  }
+
+  /// Refills `manifest_scan` from [`Store::manifest_batch_from`] so the next `position` is at the
+  /// front; returns `None` past the manifest log's end.
+  fn peek_manifest_entry(
+    &mut self,
+    store: &impl Store,
+    position: u64,
+    room: u64,
+  ) -> Option<LogRowEntry> {
+    while self
+      .manifest_scan
+      .front()
+      .is_some_and(|entry| entry.position < position)
+    {
+      let _ = self.manifest_scan.pop_front();
+    }
+    if self
+      .manifest_scan
+      .front()
+      .is_none_or(|entry| entry.position != position)
+    {
+      if self.manifest_done && position >= self.manifest_next {
+        return None;
+      }
+      self.manifest_scan.clear();
+      let limit = batch_row_limit::<LogRowEntry>(store, room);
+      let mut batch = Vec::new();
+      store.manifest_batch_from(position, limit, &mut batch);
+      self.manifest_done = batch.len() < limit;
+      if let Some(last) = batch.last() {
+        self.manifest_next = last.position.saturating_add(1);
+      }
+      for entry in batch {
+        self.note_manifest_node(entry.position, entry.node);
+        self.manifest_scan.push_back(entry);
+      }
+    }
+    self
+      .manifest_scan
+      .front()
+      .copied()
+      .filter(|entry| entry.position == position)
+  }
+
+  /// Resolves `(parents, link, flags)` for a scanned manifest entry using `manifest_nodes` and
+  /// `changelog_nodes`, falling back to [`Store::manifest_entry`] when deferred.
+  fn resolve_manifest_header(
+    &self,
+    store: &impl Store,
+    entry: &LogRowEntry,
+    link: Rev,
+  ) -> Result<([Node; 2], Node, u16), Refusal> {
+    let link_node = self.resolve_changeset_node(store, Some(link))?;
+    if let RowMeta::Indexed { parents, flags } = entry.meta
+      && let (Some(p1), Some(p2)) = (
+        resolve_position_node(&self.manifest_nodes, parents[0]),
+        resolve_position_node(&self.manifest_nodes, parents[1]),
+      )
+    {
+      return Ok(([p1, p2], link_node, flags));
+    }
+    let meta = store.manifest_entry(&entry.node).ok_or_else(no_manifest)?;
+    Ok((meta.parents, link_node, meta.flags))
+  }
+
+  /// The manifest at `position` where a missing changeset links it, or the manifest group's end.
+  /// Resident manifests emit at hand; let-go manifests stream from `manifests` with O(1) lookup
+  /// over every manifest already sent (`manifests.sent`), emitting stored deltas against consecutive
+  /// OR any earlier sent base (zero unnecessary fallbacks).
   fn manifest(
     &mut self,
     store: &impl Store,
@@ -1799,308 +2541,313 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
-    let Some(linked) = store.manifest_linked(position) else {
-      changegroup::put_end(out);
-      if self.version.has_tree_list() {
-        changegroup::put_end(out);
-      }
-      return Ok(Some(At::Files {
-        path: Vec::new(),
-        position: 0,
-        open: None,
-      }));
+    let Some(entry) = self.peek_manifest_entry(store, position, room.left()) else {
+      return self.finish_manifests(out);
     };
     let following = position.saturating_add(1);
-    let Some(link) = linked.link.filter(|link| self.missing.contains(*link)) else {
+    let Some(link) = entry.link.filter(|link| self.missing.contains(*link)) else {
+      let _ = self.manifest_scan.pop_front();
       return Ok(Some(At::Manifests(following, sent)));
     };
-    let link = node_of(store, link)?;
+    if self.manifest_whole == Some(position) {
+      let header = self.resolve_manifest_header(store, &entry, link)?;
+      return self.emit_manifest_fallback(store, entry, header, room, out);
+    }
+    if self.manifests_resident {
+      if self.emit_resident_manifest(store, entry, link, sent, room, out)? {
+        self.needed_manifests.remove(&entry.node);
+        let _ = self.manifest_scan.pop_front();
+        return Ok(Some(At::Manifests(following, Some((position, entry.node)))));
+      }
+      self.manifests_resident = false;
+    }
+    if !self.stored_manifest(store, entry, link, sent, room, out)? {
+      return Ok(Some(At::Manifests(position, sent)));
+    }
+    self.needed_manifests.remove(&entry.node);
+    let _ = self.manifest_scan.pop_front();
+    Ok(Some(At::Manifests(following, Some((position, entry.node)))))
+  }
+
+  /// Verifies all referenced manifests were present, closes the manifest group, frees manifest
+  /// tables, and transitions to `At::Files`.
+  fn finish_manifests(&mut self, out: &mut Vec<u8>) -> Result<Option<At>, Refusal> {
+    if !self.needed_manifests.is_empty() {
+      return Err(no_manifest());
+    }
+    changegroup::put_end(out);
+    if self.version.has_tree_list() {
+      changegroup::put_end(out);
+    }
+    self.manifests = Files::new(true);
+    self.manifest_nodes.clear();
+    self.manifest_scan.clear();
+    self.manifest_last = None;
+    Ok(Some(At::Files { open: None }))
+  }
+
+  /// Attempts to emit manifest `entry` at hand from the content store (stored delta on `sent` or
+  /// whole text); returns `Ok(false)` when its content was let go to the changeset store.
+  fn emit_resident_manifest(
+    &mut self,
+    store: &impl Store,
+    entry: LogRowEntry,
+    link: Rev,
+    sent: Option<(u64, Node)>,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let link_node = self.resolve_changeset_node(store, Some(link))?;
     let stored = match sent {
       Some((sent_position, sent_node)) => store
-        .manifest_delta(position, room)?
+        .manifest_delta(entry.position, room)?
         .filter(|(base, ..)| *base == sent_position)
         .map(|(_, parents, flags, delta)| (sent_node, parents, flags, delta)),
       None => None,
     };
     if let Some((base, parents, flags, delta)) = stored {
-      count_manifest_path(ManifestPath::AtHandDelta);
-      self.manifest_last = self.read_ahead_text(position, linked.node);
       self.put_delta(
-        (linked.node, parents, link, flags),
+        (entry.node, parents, link_node, flags),
         (base, &delta),
         room,
         out,
       )?;
-    } else if let Some(logged) = store.manifest(&linked.node, room)? {
-      count_manifest_path(ManifestPath::AtHandWhole);
-      self.manifest_last = self.read_ahead_text(position, linked.node);
-      self.put(
-        (linked.node, logged.parents, link, logged.flags),
-        &logged.text,
-        room,
-        out,
-      )?;
-    } else if !self.stored_manifest(store, (position, linked.node, link), room, out)? {
-      return Ok(Some(At::Manifests(position, sent)));
+      count_manifest_path(ManifestPath::AtHandDelta);
+      self.manifest_deltas = self.manifest_deltas.saturating_add(1);
+      self.manifest_last = None;
+      return Ok(true);
     }
-    Ok(Some(At::Manifests(
-      following,
-      Some((position, linked.node)),
-    )))
-  }
-
-  /// The manifest at `position` (`node`, linked to `link`) the content store no longer holds, sent as the changeset store
-  /// keeps it: its row and its stored delta or whole read ahead a batch at a time ([`Files`], as a file revision is), the
-  /// delta sent against the manifest sent just before it where it rests on that one's text, a whole against the null
-  /// base, a chunk decoded on the shard ([`plain_of`]). A delta resting on another manifest goes whole, its text made by
-  /// the store ([`LogTexts`]). Whether it was sent; false where this step asked the store and the same place is taken
-  /// again.
-  ///
-  /// The base rule (main's ruling of 2026-11-25, its condition 1): versions 02 and 03 name each delta's base by node,
-  /// and the client holds every manifest sent before in this changegroup, so the one sent just before is a base it
-  /// holds; version 01, whose base is always the revision before, is never served (A-619 part 2).
-  fn stored_manifest(
-    &mut self,
-    store: &impl Store,
-    (position, node, link): (u64, Node, Node),
-    room: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<bool, Refusal> {
-    if self.manifest_whole != Some(position) {
-      if core::mem::take(&mut self.manifests.unkept) {
-        return Err(no_manifest());
-      }
-      if self
-        .manifests
-        .ahead
-        .front()
-        .is_none_or(|ahead| ahead.position != position)
-      {
-        self.manifests.ahead.clear();
-        self.manifests.chunks_asked = 0;
-        self.ask_manifest_rows(store, position, room.left());
-        return Ok(false);
-      }
-      if self
-        .manifests
-        .ahead
-        .front()
-        .is_some_and(|ahead| ahead.chunk.is_none())
-      {
-        self.manifests.ask_chunks(room.left());
-        return Ok(false);
-      }
-      let Some(Ahead { row, chunk, .. }) = self.manifests.ahead.pop_front() else {
-        return Ok(false);
-      };
-      let last = self
-        .manifest_last
-        .filter(|(text, _)| Some(*text) == row.base)
-        .map(|(_, sent)| (sent, ManifestPath::StoredDelta))
-        .or_else(|| {
-          let base = row.base?;
-          self
-            .parent_held(store, (position, node), base)
-            .map(|parent| (parent, ManifestPath::StoredParentDelta))
-        });
-      if row.base.is_none() || last.is_some() {
-        let plain = plain_of(&row.place, chunk.unwrap_or_default(), room.left())?;
-        let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
-        match last {
-          Some((base, path)) => {
-            count_manifest_path(path);
-            self.put_delta(
-              (node, entry.parents, link, entry.flags),
-              (base, &plain),
-              room,
-              out,
-            )?;
-          }
-          None => {
-            count_manifest_path(ManifestPath::StoredWhole);
-            self.put((node, entry.parents, link, entry.flags), &plain, room, out)?;
-          }
-        }
-        self.manifest_last = Some((row.text, node));
-        return Ok(true);
-      }
-      // Resting on another manifest than the one sent before: whole, its text made by the store.
-      self.manifest_whole = Some(position);
-      self.manifest_last = Some((row.text, node));
-    }
-    let Some(text) = self.logs.take(&node) else {
-      let one = core::iter::once(node);
-      self.logs.ask_batch(
-        store,
-        WholeLog::Manifest,
-        (
-          &mut one.into_iter(),
-          room.left().min(store.text_bytes_a_step()),
-        ),
-      )?;
+    let Some(logged) = store.manifest(&entry.node, room)? else {
       return Ok(false);
     };
-    self.manifest_whole = None;
-    count_manifest_path(ManifestPath::StoredFallback);
-    let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
-    room.charge(to_u64(text.len()))?;
-    self.put((node, entry.parents, link, entry.flags), &text, room, out)?;
+    self.put(
+      (entry.node, logged.parents, link_node, logged.flags),
+      &logged.text,
+      room,
+      out,
+    )?;
+    let text_id = *blake3::hash(&logged.text).as_bytes();
+    self.manifests.sent.insert(text_id, entry.node);
+    self.manifest_last = Some((text_id, entry.node));
+    count_manifest_path(ManifestPath::AtHandWhole);
     Ok(true)
   }
 
-  /// The changeset store's answer to the manifests' want: a want of rows carries the parents' rows after the batch's
-  /// ([`Walk::ask_manifest_rows`]), kept by node for the batch; the rest is the read ahead's ([`Files::give`]).
-  fn give_manifests(&mut self, given: Given) {
-    let asked = core::mem::take(&mut self.manifest_parents_asked);
-    let given = match given {
-      Given::Rows(mut rows) if !asked.is_empty() => {
-        let parents = rows.pop().unwrap_or_default();
-        self.manifest_parent_texts.clear();
-        for (node, row) in asked.into_iter().zip(parents) {
-          if let Some(row) = row {
-            self.manifest_parent_texts.insert(node, row.text);
-          }
-        }
-        Given::Rows(rows)
-      }
-      other => other,
-    };
-    self.manifests.give(given);
-  }
-
-  /// The node of a parent of manifest `node` (at `position`) whose text is `base` and which the client holds when it
-  /// applies this one: sent earlier in this changegroup, a manifest before it a missing changeset links (main's ruling
-  /// of 2026-11-25: the rule's exact form; a fetch the links walk is a clone, so nothing is held another way). None where
-  /// no parent is that text, or the one that is was not sent here.
-  fn parent_held(
-    &self,
+  /// Emits a let-go manifest from `manifests.ahead`, falling back to resident storage if unlanded
+  /// (`row: None`), or to [`LogTexts`] only when its stored delta base was never sent earlier.
+  fn stored_manifest(
+    &mut self,
     store: &impl Store,
-    (position, node): (u64, Node),
-    base: [u8; 32],
-  ) -> Option<Node> {
-    let entry = store.manifest_entry(&node)?;
-    entry.parents.into_iter().find(|parent| {
-      *parent != NULL_NODE
-        && self.manifest_parent_texts.get(parent) == Some(&base)
-        && store.manifest_entry(parent).is_some_and(|held| {
-          held.position < position
-            && store
-              .manifest_linked(held.position)
-              .and_then(|linked| linked.link)
-              .is_some_and(|link| self.missing.contains(link))
-        })
-    })
-  }
-
-  /// The text identity and node of the manifest at `position` sent at hand, where its stored row was read ahead (one at
-  /// hand among let-go ones: an empty diff's window is never let go): taken, so a let-go manifest after it may rest on
-  /// it; none where its row was not read.
-  fn read_ahead_text(&mut self, position: u64, node: Node) -> Option<([u8; 32], Node)> {
-    let ahead = self
+    entry: LogRowEntry,
+    link: Rev,
+    sent: Option<(u64, Node)>,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if core::mem::take(&mut self.manifests.unkept) {
+      return Err(no_manifest());
+    }
+    if self
       .manifests
       .ahead
       .front()
-      .filter(|ahead| ahead.position == position)?;
-    let text = ahead.row.text;
-    if ahead.chunk.is_none() {
-      self.manifests.chunks_asked = self.manifests.chunks_asked.saturating_sub(1);
+      .is_none_or(|ahead| ahead.position != entry.position)
+    {
+      self.manifests.ahead.clear();
+      self.manifests.chunks_asked = 0;
+      self.ask_manifest_rows(store, entry.position, room.left());
+      return Ok(false);
     }
-    self.manifests.ahead.pop_front();
-    Some((text, node))
+    if self
+      .manifests
+      .ahead
+      .front()
+      .is_some_and(|ahead| ahead.row.is_none())
+    {
+      if self.emit_resident_manifest(store, entry, link, sent, room, out)? {
+        let _ = self.manifests.ahead.pop_front();
+        if self.manifests.ahead.is_empty() {
+          self.manifests_resident = true;
+        }
+        return Ok(true);
+      }
+      return Err(no_manifest());
+    }
+    if self
+      .manifests
+      .ahead
+      .front()
+      .is_some_and(|ahead| ahead.chunk.is_none())
+    {
+      let limit = room.left().min(store.text_bytes_a_step());
+      self.manifests.ask_chunks(limit);
+      return Ok(false);
+    }
+    let header = self.resolve_manifest_header(store, &entry, link)?;
+    self.emit_stored_manifest(store, entry, header, room, out)
   }
 
-  /// Asks the store for the rows of the manifests from `position` on that a missing changeset links, as many as `room`
-  /// holds (one at least), scanning a step's rows at most ([`Store::rows_a_step`]).
-  fn ask_manifest_rows(&mut self, store: &impl Store, position: u64, room: u64) {
-    let most = usize::try_from(
-      room
-        .checked_div(to_u64(core::mem::size_of::<Ahead>()).max(1))
-        .unwrap_or(room),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
-    let rows = store.rows_a_step().max(1);
-    let mut revisions = Vec::new();
-    let (mut at, mut scanned) = (position, 0_u64);
-    while revisions.len() < most && scanned < rows {
-      let Some(linked) = store.manifest_linked(at) else {
-        break;
-      };
-      scanned = scanned.saturating_add(1);
-      if linked.link.is_some_and(|link| self.missing.contains(link)) {
-        revisions.push((at, linked.node));
+  /// Emits the ready front `manifests.ahead` item against `manifest_last` (`StoredDelta`), any
+  /// earlier sent manifest in `manifests.sent` (`StoredParentDelta`), `NULL_NODE` (`StoredWhole`),
+  /// or initiates `manifest_whole` fallback (`StoredFallback`) when its base was never sent.
+  fn emit_stored_manifest(
+    &mut self,
+    store: &impl Store,
+    entry: LogRowEntry,
+    (parents, link, flags): ([Node; 2], Node, u16),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(ahead) = self.manifests.ahead.front() else {
+      return Ok(false);
+    };
+    let Some(row) = ahead.row else {
+      return Err(no_manifest());
+    };
+    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let matched = row.base.and_then(|base| {
+      self
+        .manifest_last
+        .filter(|(text, _)| *text == base)
+        .map(|(_, sent_node)| (sent_node, ManifestPath::StoredDelta))
+        .or_else(|| {
+          self
+            .manifests
+            .sent
+            .get(&base)
+            .copied()
+            .map(|sent_node| (sent_node, ManifestPath::StoredParentDelta))
+        })
+    });
+    if row.base.is_none() || matched.is_some() {
+      let plain = plain_of(&row.place, stored, room.left())?;
+      match matched {
+        Some((base_node, path)) => {
+          self.put_delta(
+            (entry.node, parents, link, flags),
+            (base_node, &plain),
+            room,
+            out,
+          )?;
+          self.manifest_deltas = self.manifest_deltas.saturating_add(1);
+          count_manifest_path(path);
+        }
+        None => {
+          self.put((entry.node, parents, link, flags), &plain, room, out)?;
+          count_manifest_path(ManifestPath::StoredWhole);
+        }
       }
-      at = at.saturating_add(1);
+      let _ = self.manifests.ahead.pop_front();
+      self.manifests.sent.insert(row.text, entry.node);
+      self.manifest_last = Some((row.text, entry.node));
+      return Ok(true);
+    }
+    let _ = self.manifests.ahead.pop_front();
+    self.manifests.sent.insert(row.text, entry.node);
+    self.manifest_last = Some((row.text, entry.node));
+    self.manifest_whole = Some(entry.position);
+    self.ask_single_log_text(store, WholeLog::Manifest, entry.node, room.left())?;
+    Ok(false)
+  }
+
+  /// Completes a manifest whose stored delta base was absent by emitting its rebuilt full text
+  /// against `NULL_NODE`.
+  fn emit_manifest_fallback(
+    &mut self,
+    store: &impl Store,
+    entry: LogRowEntry,
+    (parents, link, flags): ([Node; 2], Node, u16),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<At>, Refusal> {
+    let Some(text) = self.logs.take(&entry.node) else {
+      self.ask_single_log_text(store, WholeLog::Manifest, entry.node, room.left())?;
+      return Ok(Some(At::Manifests(entry.position, None)));
+    };
+    let need = to_u64(
+      text
+        .len()
+        .saturating_mul(2)
+        .saturating_add(delta::HUNK_HEADER_LEN),
+    );
+    require_room(room, need)?;
+    room.charge(to_u64(text.len()))?;
+    self.put((entry.node, parents, link, flags), &text, room, out)?;
+    self.manifest_whole = None;
+    self.needed_manifests.remove(&entry.node);
+    count_manifest_path(ManifestPath::StoredFallback);
+    let _ = self.manifest_scan.pop_front();
+    Ok(Some(At::Manifests(
+      entry.position.saturating_add(1),
+      Some((entry.position, entry.node)),
+    )))
+  }
+
+  /// Asks the changeset store for the next batch of manifest rows from `position` on, scanning at
+  /// most [`Store::rows_a_step`] rows in one contiguous range batch (no duplicate parent rows log).
+  fn ask_manifest_rows(&mut self, store: &impl Store, position: u64, room: u64) {
+    let limit = batch_row_limit::<Ahead>(store, room);
+    if self.manifest_scan.len() < limit && !self.manifest_done {
+      let start = self
+        .manifest_scan
+        .back()
+        .map_or(position, |last| last.position.saturating_add(1));
+      let want = limit.saturating_sub(self.manifest_scan.len());
+      let mut batch = Vec::new();
+      store.manifest_batch_from(start, want, &mut batch);
+      self.manifest_done = batch.len() < want;
+      if let Some(last) = batch.last() {
+        self.manifest_next = last.position.saturating_add(1);
+      }
+      for entry in batch {
+        self.note_manifest_node(entry.position, entry.node);
+        self.manifest_scan.push_back(entry);
+      }
+    }
+    let mut items = Vec::new();
+    let mut nodes = Vec::new();
+    for entry in self.manifest_scan.iter().take(limit) {
+      if entry.position < position || !entry.link.is_some_and(|link| self.missing.contains(link)) {
+        continue;
+      }
+      items.push(AskedItem {
+        position: entry.position,
+        node: entry.node,
+        meta: None,
+      });
+      nodes.push(entry.node);
     }
     let path = crate::push::intake::MANIFEST_PATH.to_vec();
-    let nodes: Vec<Node> = revisions.iter().map(|(_, node)| *node).collect();
-    // Each one's parents too, in the same want: a stored delta names its base by its text, which a parent's row gives.
-    let mut parents: Vec<Node> = nodes
-      .iter()
-      .filter_map(|node| store.manifest_entry(node))
-      .flat_map(|entry| entry.parents)
-      .filter(|parent| *parent != NULL_NODE)
-      .collect();
-    parents.sort_unstable();
-    parents.dedup();
-    self.manifests.asked = vec![(path.clone(), revisions)];
-    self.manifests.room = room;
-    // Asked only where there are parents: an empty log asked would come back as a second log the read ahead never asked
-    // (a batch of the root alone, whose parents are null), and [`Walk::give_manifests`] passes it on only when it asked.
-    let mut logs = vec![(path.clone(), nodes)];
-    if !parents.is_empty() {
-      logs.push((path, parents.clone()));
-    }
-    self.manifests.want = Some(crate::render::Want::Rows { logs });
-    self.manifest_parents_asked = parents;
+    self.manifests.asked = vec![(path.clone(), items)];
+    self.manifests.room = room.min(store.text_bytes_a_step());
+    self.manifests.want = Some(crate::render::Want::Rows {
+      logs: vec![(path, nodes)],
+    });
   }
 
-  /// The file revision at or after `from` where a missing changeset links it (its group's name first where it opens
-  /// one, the open group's end first where it is another path's), or the file list's end: sent as the changeset store
-  /// keeps it ([`Files`]), read ahead of this step; where it is not read yet, this step asks the store and takes the
-  /// same place again.
+  /// Emits the next file revision from `files.ahead`, scanning file logs in contiguous batches via
+  /// [`Store::file_batch_from`] with O(1) parent and link resolution.
   fn file(
     &mut self,
     store: &impl Store,
-    (path, position): (Vec<u8>, u64),
     open: Option<Vec<u8>>,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
-    let Some((found, position, linked)) = store.file_linked_from((&path, position)) else {
-      if open.is_some() {
-        changegroup::put_end(out);
-      }
-      changegroup::put_end(out);
-      return Ok(None);
-    };
-    let next = |open| At::Files {
-      path: found.clone(),
-      position: position.saturating_add(1),
-      open,
-    };
-    let Some(link) = linked.link.filter(|link| self.missing.contains(*link)) else {
-      return Ok(Some(next(open)));
-    };
     if self.files.unkept {
       return Err(Refusal::Store {
         what: "a file revision the changeset store keeps no row of",
       });
     }
-    let here = At::Files {
-      path: found.clone(),
-      position,
-      open: open.clone(),
-    };
-    let ready = matches!(
-      self.files.ahead.front(),
-      Some(ahead) if ahead.path == found && ahead.position == position
-    );
-    if !ready {
-      self.files.ahead.clear();
-      self.files.chunks_asked = 0;
-      self.ask_rows(store, (&found, position), room.left());
-      return Ok(Some(here));
+    if self.files.ahead.is_empty() {
+      if !self.ask_file_rows(store, room.left())? {
+        if open.is_some() {
+          changegroup::put_end(out);
+        }
+        changegroup::put_end(out);
+        return Ok(None);
+      }
+      return Ok(Some(At::Files { open }));
     }
     if self
       .files
@@ -2109,116 +2856,203 @@ impl Walk {
       .is_some_and(|ahead| ahead.chunk.is_none())
     {
       self.files.ask_chunks(room.left());
-      return Ok(Some(here));
+      return Ok(Some(At::Files { open }));
     }
-    let Some(Ahead {
-      node, row, chunk, ..
-    }) = self.files.ahead.pop_front()
-    else {
-      return Ok(Some(here));
+    self.emit_file_ahead(store, open, room, out)
+  }
+
+  /// Emits the front ready `files.ahead` item atomically with respect to `PastAdmission`.
+  fn emit_file_ahead(
+    &mut self,
+    store: &impl Store,
+    open: Option<Vec<u8>>,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Option<At>, Refusal> {
+    let Some(ahead) = self.files.ahead.front() else {
+      return Ok(Some(At::Files { open }));
     };
-    let chunk = plain_of(&row.place, chunk.unwrap_or_default(), room.left())?;
-    let FileEntry { parents, flags, .. } =
-      store.file_entry(&found, &node).ok_or(Refusal::Store {
-        what: "a file revision",
-      })?;
-    if open.as_deref() != Some(found.as_slice()) {
+    let Some(row) = ahead.row else {
+      return Err(Refusal::Store {
+        what: "a file revision the changeset store keeps no row of",
+      });
+    };
+    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let plain = plain_of(&row.place, stored, room.left())?;
+    let (parents, link, flags) = match ahead.meta {
+      Some(meta) => meta,
+      None => {
+        let entry = store
+          .file_entry(&ahead.path, &ahead.node)
+          .ok_or(Refusal::Store {
+            what: "a file revision",
+          })?;
+        (entry.parents, entry.link, entry.flags)
+      }
+    };
+    let opening_new = open.as_deref() != Some(ahead.path.as_slice());
+    let base_node = match row.base {
+      None => None,
+      Some(base) if !opening_new => Some(*self.files.sent.get(&base).ok_or(Refusal::Store {
+        what: "a file revision whose stored base this answer did not send",
+      })?),
+      Some(_) => {
+        return Err(Refusal::Store {
+          what: "a file revision whose stored base this answer did not send",
+        });
+      }
+    };
+    let hunk = if base_node.is_none() {
+      delta::HUNK_HEADER_LEN
+    } else {
+      0
+    };
+    require_room(room, to_u64(plain.len().saturating_add(hunk)))?;
+    let node = ahead.node;
+    let found = ahead.path.clone();
+    if opening_new {
       if open.is_some() {
         changegroup::put_end(out);
       }
       changegroup::put_name(&found, out).map_err(|_| unencodable("a path"))?;
       self.files.sent.clear();
     }
-    let link = node_of(store, link)?;
-    match row.base {
-      // A stored whole is its raw text (the store's contract, A-767 C1), sent as the one hunk 7.2 sends a whole in.
-      None => self.put((node, parents, link, flags), &chunk, room, out)?,
-      Some(base) => {
-        let base = *self.files.sent.get(&base).ok_or(Refusal::Store {
-          what: "a file revision whose stored base this answer did not send",
-        })?;
-        self.put_delta((node, parents, link, flags), (base, &chunk), room, out)?;
-      }
+    match base_node {
+      None => self.put((node, parents, link, flags), &plain, room, out)?,
+      Some(base) => self.put_delta((node, parents, link, flags), (base, &plain), room, out)?,
     }
+    let _ = self.files.ahead.pop_front();
     self.files.sent.insert(row.text, node);
     self.files.stored = self.files.stored.saturating_add(1);
-    Ok(Some(next(Some(found.clone()))))
+    Ok(Some(At::Files { open: Some(found) }))
   }
 
-  /// Asks the store for the rows of the file revisions from `from` on that a missing changeset links, as many as
-  /// `room` holds (one at least), each log's in turn, scanning a step's rows at most ([`Store::rows_a_step`]): a clone's
-  /// file section is the whole history's, never one step's scan or ask.
-  fn ask_rows(&mut self, store: &impl Store, (path, position): (&[u8], u64), room: u64) {
-    let most = usize::try_from(
-      room
-        .checked_div(to_u64(core::mem::size_of::<Ahead>()).max(1))
-        .unwrap_or(room),
-    )
-    .unwrap_or(usize::MAX)
-    .max(1);
+  /// Pops the next scanned `(path, LogRowEntry)` from `file_groups`, refilling from
+  /// [`Store::file_batch_from`] within `limit` rows when empty.
+  fn pop_file_scan(&mut self, store: &impl Store, limit: usize) -> Option<(Vec<u8>, LogRowEntry)> {
+    loop {
+      if let Some((path, entries)) = self.file_groups.front_mut() {
+        if let Some(entry) = entries.pop_front() {
+          let owned = path.clone();
+          if entries.is_empty() {
+            let _ = self.file_groups.pop_front();
+          }
+          return Some((owned, entry));
+        }
+        let _ = self.file_groups.pop_front();
+      }
+      if self.file_done {
+        return None;
+      }
+      let mut groups = Vec::new();
+      let scanned = store.file_batch_from(
+        (&self.file_next.0, self.file_next.1),
+        limit.max(1),
+        &mut groups,
+      );
+      self.file_done = scanned < limit.max(1);
+      if let Some((last_path, last_entries)) = groups.last()
+        && let Some(last_entry) = last_entries.last()
+      {
+        self.file_next = (last_path.clone(), last_entry.position.saturating_add(1));
+      }
+      for (path, entries) in groups {
+        self
+          .file_groups
+          .push_back((path, entries.into_iter().collect()));
+      }
+      if scanned == 0 {
+        return None;
+      }
+    }
+  }
+
+  /// Tracks per-file node table and resolves pre-indexed metadata for one file row when possible.
+  fn resolve_file_meta(
+    &mut self,
+    store: &impl Store,
+    path: &[u8],
+    entry: &LogRowEntry,
+    link: Rev,
+  ) -> Result<Option<([Node; 2], Node, u16)>, Refusal> {
+    if self.file_log_path.as_slice() != path {
+      self.file_log_path.clear();
+      self.file_log_path.extend_from_slice(path);
+      self.file_log_nodes.clear();
+    }
+    if usize::try_from(entry.position).ok() == Some(self.file_log_nodes.len()) {
+      self.file_log_nodes.push(entry.node);
+    }
+    let RowMeta::Indexed { parents, flags } = entry.meta else {
+      return Ok(None);
+    };
+    let (Some(p1), Some(p2)) = (
+      resolve_position_node(&self.file_log_nodes, parents[0]),
+      resolve_position_node(&self.file_log_nodes, parents[1]),
+    ) else {
+      return Ok(None);
+    };
+    let link_node = self.resolve_changeset_node(store, Some(link))?;
+    Ok(Some(([p1, p2], link_node, flags)))
+  }
+
+  /// Scans up to [`Store::rows_a_step`] file rows in contiguous batches and issues one
+  /// [`crate::render::Want::Rows`]; returns `Ok(false)` at EOF when no further revisions remain.
+  fn ask_file_rows(&mut self, store: &impl Store, room: u64) -> Result<bool, Refusal> {
+    let limit = batch_row_limit::<Ahead>(store, room);
     let mut asked: AskedRows = Vec::new();
     let mut taken = 0_usize;
-    let (mut scanned, rows) = (0_u64, store.rows_a_step().max(1));
-    let mut at = (path.to_vec(), position);
-    while taken < most && scanned < rows {
-      let Some((found, position, linked)) = store.file_linked_from((&at.0, at.1)) else {
+    let mut scanned = 0_usize;
+    while taken < limit && scanned < limit {
+      let Some((found, entry)) = self.pop_file_scan(store, limit.saturating_sub(scanned)) else {
         break;
       };
       scanned = scanned.saturating_add(1);
-      if linked.link.is_some_and(|link| self.missing.contains(link)) {
+      if let Some(link) = entry.link.filter(|link| self.missing.contains(*link)) {
+        let meta = self.resolve_file_meta(store, &found, &entry, link)?;
+        let item = AskedItem {
+          position: entry.position,
+          node: entry.node,
+          meta,
+        };
         match asked.last_mut() {
-          Some((last, revisions)) if *last == found => revisions.push((position, linked.node)),
-          _ => asked.push((found.clone(), vec![(position, linked.node)])),
+          Some((last, items)) if *last == found => items.push(item),
+          _ => asked.push((found, vec![item])),
         }
         taken = taken.saturating_add(1);
+      } else if self.file_log_path.as_slice() == found.as_slice()
+        && usize::try_from(entry.position).ok() == Some(self.file_log_nodes.len())
+      {
+        self.file_log_nodes.push(entry.node);
       }
-      at = (found, position.saturating_add(1));
+    }
+    if asked.is_empty() {
+      return Ok(!self.file_done || !self.file_groups.is_empty());
     }
     let logs = asked
       .iter()
-      .map(|(path, revisions)| {
-        (
-          path.clone(),
-          revisions.iter().map(|(_, node)| *node).collect(),
-        )
-      })
+      .map(|(path, items)| (path.clone(), items.iter().map(|item| item.node).collect()))
       .collect();
     self.files.asked = asked;
     self.files.room = room;
     self.files.want = Some(crate::render::Want::Rows { logs });
+    Ok(true)
   }
 
-  /// Appends one revision (its node, parents, link and flags) as the delta `data` against `base`, a revision sent
-  /// before it in this answer, its bytes charged to `room` before they are written.
+  /// Appends one revision (its node, parents, link and flags) as the delta `data` against `base`,
+  /// a revision sent before it in this answer, its bytes charged to `room` before they are written.
   fn put_delta(
     &self,
-    (node, parents, link, flags): (Node, [Node; 2], Node, u16),
-    (base, data): (Node, &[u8]),
+    revision: (Node, [Node; 2], Node, u16),
+    delta_bytes: (Node, &[u8]),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<(), Refusal> {
-    room.charge(to_u64(data.len()))?;
-    let revision = Revision {
-      node,
-      p1: parents[0],
-      p2: parents[1],
-      base,
-      link,
-      flags: if self.version == Version::V02 {
-        0
-      } else {
-        flags
-      },
-      info: None,
-      protocol_flags: 0,
-      data,
-      sidedata: None,
-    };
-    changegroup::put_revision(&revision, self.version, out).map_err(|_| unencodable("a revision"))
+    put_delta_version(revision, self.version, delta_bytes, room, out)
   }
 
-  /// Appends one revision (its node, parents, link and flags) as its full text against the null base, its bytes
-  /// charged to `room` before they are written.
+  /// Appends one revision (its node, parents, link and flags) as its full text against the null
+  /// base, its bytes charged to `room` before they are written.
   fn put(
     &self,
     revision: (Node, [Node; 2], Node, u16),
@@ -2414,7 +3248,7 @@ impl Pull {
       send: Some(send),
       data: Some(data),
       ..
-    }) = self.batch.pop_front()
+    }) = self.batch.front()
     else {
       return Err(Refusal::Store {
         what: "a file revision",
@@ -2429,23 +3263,25 @@ impl Pull {
       })?;
     let text = row.text;
     // A stored delta as its place holds it (a chunk decoded); a text made whole came back made.
-    let data = match send {
+    let plain = match send {
       Sending::Stored { .. } => plain_of(&row.place, data, room.left())?,
-      Sending::Whole { .. } => data,
+      Sending::Whole { .. } => Cow::Borrowed(data.as_slice()),
     };
-    if !self.open {
-      changegroup::put_name(&path, out).map_err(|_| unencodable("a path"))?;
-      self.open = true;
-    }
     // A stored whole is its raw text (the store's contract, A-767 C1), and a text made whole is one: each sent as the
     // one hunk 7.2 sends a whole in.
     let (base, made_whole) = match send {
-      Sending::Stored { base, .. } => (base, false),
+      Sending::Stored { base, .. } => (*base, false),
       Sending::Whole { .. } => (NULL_NODE, true),
     };
     let whole = base == NULL_NODE;
     let hunk = if whole { delta::HUNK_HEADER_LEN } else { 0 };
-    room.charge(to_u64(data.len().saturating_add(hunk)))?;
+    let need = to_u64(plain.len().saturating_add(hunk));
+    require_room(room, need)?;
+    if !self.open {
+      changegroup::put_name(&path, out).map_err(|_| unencodable("a path"))?;
+      self.open = true;
+    }
+    room.charge(need)?;
     let revision = Revision {
       node: planned.node,
       p1: planned.entry.parents[0],
@@ -2459,7 +3295,7 @@ impl Pull {
       },
       info: None,
       protocol_flags: 0,
-      data: &data,
+      data: &plain,
       sidedata: None,
     };
     let written = if whole {
@@ -2468,6 +3304,7 @@ impl Pull {
       changegroup::put_revision(&revision, version, out)
     };
     written.map_err(|_| unencodable("a revision"))?;
+    let _ = self.batch.pop_front();
     if made_whole {
       self.whole = self.whole.saturating_add(1);
     } else {
@@ -2648,15 +3485,69 @@ impl Pull {
   }
 }
 
+/// Pending changeset-store read for one let-go manifest in [`NamedStage::Manifests`].
+#[derive(Debug, Default)]
+struct NamedManifestPending {
+  /// Manifest node currently being resolved.
+  node: Option<Node>,
+  /// Active store want (rows of `[node, p1, p2]` or the single stored chunk).
+  want: Option<crate::render::Want>,
+  /// Nodes asked in the in-flight `Want::Rows`.
+  asked_nodes: Vec<Node>,
+  /// Stored rows returned for `[node, p1, p2]`.
+  rows: HashMap<Node, crate::render::StoredRevision>,
+  /// Stored chunk returned for `node`.
+  chunk: Option<Vec<u8>>,
+  /// Short or invalid store reply.
+  unkept: bool,
+}
+
+impl NamedManifestPending {
+  /// Clears pending state once the current manifest finishes or falls back to [`LogTexts`].
+  fn clear(&mut self) {
+    self.node = None;
+    self.want = None;
+    self.asked_nodes.clear();
+    self.rows.clear();
+    self.chunk = None;
+    self.unkept = false;
+  }
+
+  /// Applies the store's answer to `self.want`.
+  fn give(&mut self, given: Given) {
+    self.want = None;
+    match given {
+      Given::Rows(rows) => {
+        let asked = core::mem::take(&mut self.asked_nodes);
+        let log = rows.into_iter().next().unwrap_or_default();
+        if log.len() != asked.len() {
+          self.unkept = true;
+          return;
+        }
+        for (node, row) in asked.into_iter().zip(log) {
+          if let Some(row) = row {
+            self.rows.insert(node, row);
+          }
+        }
+      }
+      Given::Chunks(chunks) => match chunks.into_iter().next() {
+        Some(chunk) => self.chunk = Some(chunk),
+        None => self.unkept = true,
+      },
+      Given::Texts(_) | Given::TextsPast => self.unkept = true,
+    }
+  }
+}
+
 /// A fetch the links cannot walk (a pull, a clone of some heads; 7.2's `cgpacker` off its link-revision fast path),
 /// walked by the changesets that name each revision a unit a step (main 01a20182's order of 2026-11-22 10:40: a clone
 /// of half of Mercurial's 57,054-changeset history made this changegroup whole in one step, 4.1 s in a debug build,
 /// its shard killed for spinning). Each step one missing changeset, oldest first: its entry written whole, linked to
 /// itself, its manifest lent (once a changeset) and the file revisions its manifest names at the paths it lists
 /// planned, each linked to the first missing changeset naming it, those whose own link the client holds left out; then
-/// each manifest the missing changesets name, a step each in its log's order, lent again and written whole; then the
-/// file section ([`Pull`]). What it keeps between steps is the plan, never a text. Bounded by what the fetch sends,
-/// never the repository.
+/// each manifest the missing changesets name, a step each in its log's order, sent as its stored delta whenever its
+/// base was sent earlier or is held by the client (else rebuilt whole); then the file section ([`Pull`]). What it
+/// keeps between steps is the plan, never a text. Bounded by what the fetch sends, never the repository.
 #[derive(Debug)]
 struct Named {
   /// The changesets the client holds: the common heads and their ancestors.
@@ -2668,6 +3559,14 @@ struct Named {
   manifests: Vec<(u64, Node, Node)>,
   /// The manifests planned.
   seen_manifests: BTreeSet<Node>,
+  /// Manifests emitted in `NamedStage::Manifests` by text identity -> node (for stored deltas).
+  sent_manifest_texts: HashMap<[u8; 32], Node>,
+  /// Last manifest emitted in `NamedStage::Manifests`, by `(text_id, node)`.
+  manifest_last: Option<([u8; 32], Node)>,
+  /// Manifest currently awaiting a rebuilt full text via [`LogTexts`] because its base was absent.
+  manifest_fallback: Option<Node>,
+  /// Pending changeset-store read for a let-go manifest in `NamedStage::Manifests`.
+  manifest_pending: NamedManifestPending,
   /// The file revisions planned, by path, each with its position in its log.
   files: BTreeMap<Vec<u8>, Vec<(u64, PlannedRevision)>>,
   /// The file revisions looked up.
@@ -2684,6 +3583,32 @@ enum NamedStage {
 }
 
 impl Named {
+  /// Starts a `Named` walk for a client holding `held`.
+  fn new(held: RevSet) -> Named {
+    Named {
+      held,
+      stage: NamedStage::Changelog(0),
+      manifests: Vec::new(),
+      seen_manifests: BTreeSet::new(),
+      sent_manifest_texts: HashMap::new(),
+      manifest_last: None,
+      manifest_fallback: None,
+      manifest_pending: NamedManifestPending::default(),
+      files: BTreeMap::new(),
+      seen_files: BTreeSet::new(),
+    }
+  }
+
+  /// Active changeset-store want for a let-go manifest in `NamedStage::Manifests`.
+  fn want(&self) -> Option<&crate::render::Want> {
+    self.manifest_pending.want.as_ref()
+  }
+
+  /// Delivers the store's answer to [`Named::want`].
+  fn give(&mut self, given: Given) {
+    self.manifest_pending.give(given);
+  }
+
   /// The walk's next unit (the type's docs), what it lends and keeps charged to `room`: whether the manifests' group is
   /// written, the file section next ([`Named::pull`]).
   fn step(
@@ -2691,6 +3616,7 @@ impl Named {
     store: &impl Store,
     (missing, version): (&pull::Ranges, Version),
     logs: &mut LogTexts,
+    manifest_deltas: &mut u64,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -2717,33 +3643,224 @@ impl Named {
           }
           return Ok(true);
         };
-        if let Some(logged) = store.manifest(&node, room)? {
-          put_whole(
-            (node, logged.parents, link, logged.flags),
-            version,
-            &logged.text,
-            room,
-            out,
-          )?;
-        } else {
-          let Some(text) = logs.given(&node) else {
-            logs.ask(store, WholeLog::Manifest, node)?;
-            return Ok(false);
-          };
-          let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
-          room.charge(to_u64(text.len()))?;
-          put_whole(
-            (node, entry.parents, link, entry.flags),
-            version,
-            text,
-            room,
-            out,
-          )?;
+        if self.manifest(
+          store,
+          (node, link, version),
+          logs,
+          manifest_deltas,
+          room,
+          out,
+        )? {
+          self.stage = NamedStage::Manifests(at.saturating_add(1));
         }
-        self.stage = NamedStage::Manifests(at.saturating_add(1));
         Ok(false)
       }
     }
+  }
+
+  /// Emits one planned manifest in `NamedStage::Manifests`, reusing its stored delta whenever its
+  /// base was already sent in this changegroup or is held common on the client, and falling back to
+  /// `NULL_NODE` fulltext only when its stored base is absent.
+  fn manifest(
+    &mut self,
+    store: &impl Store,
+    (node, link, version): (Node, Node, Version),
+    logs: &mut LogTexts,
+    manifest_deltas: &mut u64,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if self.manifest_fallback == Some(node) {
+      return self.manifest_from_fallback(store, (node, link, version), logs, room, out);
+    }
+    if self.manifest_pending.node != Some(node)
+      && self.manifest_resident(store, (node, link, version), room, out)?
+    {
+      return Ok(true);
+    }
+    self.manifest_stored(
+      store,
+      (node, link, version),
+      logs,
+      manifest_deltas,
+      room,
+      out,
+    )
+  }
+
+  /// Attempts to emit a resident manifest at hand; returns `Ok(false)` when let go to the
+  /// changeset store (where [`Named::manifest_stored`] emits stored deltas).
+  fn manifest_resident(
+    &mut self,
+    store: &impl Store,
+    (node, link, version): (Node, Node, Version),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(logged) = store.manifest(&node, room)? else {
+      return Ok(false);
+    };
+    put_whole(
+      (node, logged.parents, link, logged.flags),
+      version,
+      &logged.text,
+      room,
+      out,
+    )?;
+    let text_id = *blake3::hash(&logged.text).as_bytes();
+    self.sent_manifest_texts.insert(text_id, node);
+    self.manifest_last = Some((text_id, node));
+    count_manifest_path(ManifestPath::AtHandWhole);
+    Ok(true)
+  }
+
+  /// Resolves a let-go manifest via `Want::Rows` + `Want::Chunks` (emitting a stored delta whenever
+  /// its base is sent earlier or held by the client), or falls back to [`LogTexts`].
+  fn manifest_stored(
+    &mut self,
+    store: &impl Store,
+    (node, link, version): (Node, Node, Version),
+    logs: &mut LogTexts,
+    manifest_deltas: &mut u64,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if self.manifest_pending.unkept {
+      self.manifest_pending.clear();
+      return Err(no_manifest());
+    }
+    let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
+    if self.manifest_pending.node != Some(node) {
+      self.ask_named_manifest_rows(node, entry.parents);
+      return Ok(false);
+    }
+    let Some(row) = self.manifest_pending.rows.get(&node).copied() else {
+      self.manifest_pending.clear();
+      return Err(no_manifest());
+    };
+    let decision = self.decide_named_manifest_base(store, row, entry.parents);
+    let Some((base_node, path)) = decision else {
+      self.manifest_pending.clear();
+      self.sent_manifest_texts.insert(row.text, node);
+      self.manifest_last = Some((row.text, node));
+      self.manifest_fallback = Some(node);
+      logs.ask(store, WholeLog::Manifest, node)?;
+      return Ok(false);
+    };
+    let Some(stored) = self.manifest_pending.chunk.as_deref() else {
+      self.manifest_pending.want = Some(crate::render::Want::Chunks {
+        places: vec![row.place],
+      });
+      return Ok(false);
+    };
+    let plain = plain_of(&row.place, stored, room.left())?;
+    if base_node == NULL_NODE {
+      put_whole(
+        (node, entry.parents, link, entry.flags),
+        version,
+        &plain,
+        room,
+        out,
+      )?;
+    } else {
+      put_delta_version(
+        (node, entry.parents, link, entry.flags),
+        version,
+        (base_node, &plain),
+        room,
+        out,
+      )?;
+      *manifest_deltas = manifest_deltas.saturating_add(1);
+    }
+    count_manifest_path(path);
+    self.sent_manifest_texts.insert(row.text, node);
+    self.manifest_last = Some((row.text, node));
+    self.manifest_pending.clear();
+    Ok(true)
+  }
+
+  /// Issues one `Want::Rows` for `node` and its non-null parents in `MANIFEST_PATH`.
+  fn ask_named_manifest_rows(&mut self, node: Node, parents: [Node; 2]) {
+    self.manifest_pending.clear();
+    let mut nodes = vec![node];
+    for parent in parents {
+      if parent != NULL_NODE && !nodes.contains(&parent) {
+        nodes.push(parent);
+      }
+    }
+    self.manifest_pending.node = Some(node);
+    self.manifest_pending.asked_nodes = nodes.clone();
+    self.manifest_pending.want = Some(crate::render::Want::Rows {
+      logs: vec![(crate::push::intake::MANIFEST_PATH.to_vec(), nodes)],
+    });
+  }
+
+  /// Picks `(base_node, path)` for a let-go manifest in `NamedStage::Manifests`, or `None` when
+  /// its stored base is neither already sent nor held common by the client.
+  fn decide_named_manifest_base(
+    &self,
+    store: &impl Store,
+    row: crate::render::StoredRevision,
+    parents: [Node; 2],
+  ) -> Option<(Node, ManifestPath)> {
+    let Some(base) = row.base else {
+      return Some((NULL_NODE, ManifestPath::StoredWhole));
+    };
+    if let Some((_, sent_node)) = self.manifest_last.filter(|(text, _)| *text == base) {
+      return Some((sent_node, ManifestPath::StoredDelta));
+    }
+    if let Some(sent_node) = self.sent_manifest_texts.get(&base).copied() {
+      return Some((sent_node, ManifestPath::StoredParentDelta));
+    }
+    parents
+      .into_iter()
+      .find(|parent| {
+        *parent != NULL_NODE
+          && self
+            .manifest_pending
+            .rows
+            .get(parent)
+            .is_some_and(|parent_row| parent_row.text == base)
+          && store
+            .manifest_entry(parent)
+            .and_then(|entry| store.rev(&entry.link))
+            .is_some_and(|rev| self.held.contains(rev))
+      })
+      .map(|parent| (parent, ManifestPath::StoredParentDelta))
+  }
+
+  /// Completes a `NamedStage::Manifests` fallback using a rebuilt full text from [`LogTexts`].
+  fn manifest_from_fallback(
+    &mut self,
+    store: &impl Store,
+    (node, link, version): (Node, Node, Version),
+    logs: &mut LogTexts,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    let Some(text) = logs.given(&node) else {
+      logs.ask(store, WholeLog::Manifest, node)?;
+      return Ok(false);
+    };
+    let entry = store.manifest_entry(&node).ok_or_else(no_manifest)?;
+    let need = to_u64(
+      text
+        .len()
+        .saturating_mul(2)
+        .saturating_add(delta::HUNK_HEADER_LEN),
+    );
+    require_room(room, need)?;
+    room.charge(to_u64(text.len()))?;
+    put_whole(
+      (node, entry.parents, link, entry.flags),
+      version,
+      text,
+      room,
+      out,
+    )?;
+    self.manifest_fallback = None;
+    count_manifest_path(ManifestPath::StoredFallback);
+    Ok(true)
   }
 
   /// Missing changeset `rev` written whole, linked to itself, and what its manifest names at the paths it lists planned:
@@ -2851,6 +3968,30 @@ impl Named {
       .collect();
     Pull::new(files, self.held)
   }
+}
+
+/// A revision written as delta `data` against `base` in `version`, its delta charged to `room`.
+fn put_delta_version(
+  (node, parents, link, flags): (Node, [Node; 2], Node, u16),
+  version: Version,
+  (base, data): (Node, &[u8]),
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), Refusal> {
+  room.charge(to_u64(data.len()))?;
+  let revision = Revision {
+    node,
+    p1: parents[0],
+    p2: parents[1],
+    base,
+    link,
+    flags: if version == Version::V02 { 0 } else { flags },
+    info: None,
+    protocol_flags: 0,
+    data,
+    sidedata: None,
+  };
+  changegroup::put_revision(&revision, version, out).map_err(|_| unencodable("a revision"))
 }
 
 /// A revision written whole against the null base in `version`, its delta charged to `room`.

@@ -4122,3 +4122,154 @@ fn assert_manifests_carried(answer: &[u8], saved: &BTreeMap<Node, Vec<u8>>) {
     assert_eq!(carried.get(node), Some(text), "manifest {node:?}'s text");
   }
 }
+
+/// Non-parent earlier manifest delta (W6-HG-CG): Mercurial revlogs store deltas against earlier
+/// non-parent manifests ("deltas against other" / inter-snapshots). Do: clone a let-go history
+/// where a later manifest's stored delta rests on revision 0 (an earlier non-parent manifest).
+/// Expect: sent directly as a stored delta (`stored_parent_delta >= 1`, `stored_fallback == 0`),
+/// and every manifest reconstructed from its named base matches the store's text and SHA-1 hash.
+#[test]
+fn a_clone_emits_let_go_manifest_stored_delta_against_non_parent_earlier_manifest() {
+  let mut store = store();
+  let index = a_pushed_line(&mut store, 8);
+  let total = index.len(&store, Log::Manifest);
+  assert!(total >= 8);
+  let saved: BTreeMap<Node, Vec<u8>> = (0..total)
+    .map(|rev| {
+      let node = index.revision(&store, Log::Manifest, rev).unwrap().node;
+      (
+        node,
+        index.revision_text(&store, Log::Manifest, rev).unwrap(),
+      )
+    })
+    .collect();
+  let (mut rows, mut places) = StoredManifests::rows_of(&index, &store);
+  // Rewrite the tip manifest's stored delta to rest on rev 0 (non-parent, non-previous).
+  let rev0_text = index.revision_text(&store, Log::Manifest, 0).unwrap();
+  let tip = total - 1;
+  let tip_row = index.revision(&store, Log::Manifest, tip).unwrap();
+  let tip_text = index.revision_text(&store, Log::Manifest, tip).unwrap();
+  let diff = crate::push::manifest_row::diff_of(&rev0_text, &tip_text, store.window()).unwrap();
+  let payload = *blake3::hash(&diff).as_bytes();
+  let len = u64::try_from(diff.len()).unwrap();
+  places.insert(payload, diff);
+  rows.insert(
+    tip_row.node,
+    crate::render::StoredRevision {
+      text: *blake3::hash(&tip_text).as_bytes(),
+      base: Some(*blake3::hash(&rev0_text).as_bytes()),
+      place: crate::render::StoredPlace {
+        payload,
+        offset: 0,
+        len,
+        chunk: false,
+      },
+    },
+  );
+  let objects: Vec<ContentId> = (0..total)
+    .map(|rev| index.revision(&store, Log::Manifest, rev).unwrap().bytes)
+    .collect();
+  let freed: u64 = objects.iter().map(|o| store.let_go_object(o)).sum();
+  assert!(freed > 0);
+  let state = State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = Indexed::new(&index, &store, state, (UNSTEPPED, &mut room())).unwrap();
+  let mut source = StoredManifests {
+    rows,
+    places,
+    files: whole_texts(&index, &store),
+  };
+  let caps = stream_caps(b"HG20\nchangegroup=01,02,03");
+  let asked = super::super::getbundle::Asked {
+    bundlecaps: &caps,
+    ..super::super::getbundle::Asked::default()
+  };
+  let _ = super::super::getbundle::take_manifest_paths();
+  let answer = answered_getbundle(&view, &asked, &mut source).unwrap();
+  let paths = super::super::getbundle::take_manifest_paths();
+  assert!(
+    paths.stored_parent_delta >= 1,
+    "non-parent earlier manifest base reused as stored delta: {paths:?}"
+  );
+  assert_eq!(paths.stored_fallback, 0, "zero fallbacks: {paths:?}");
+  assert_manifests_carried(&answer, &saved);
+}
+
+/// `RowCost` feedback stability on multi-run sealed stores (W6-HG-CG). Do: stream a sealed stock
+/// history while updating `RowCost` on every step from `Streaming::take_tally().gathered` at a
+/// copy rate whose slice holds ~20 rows at the build's own `first_ns` (matching release's 1.66 µs /
+/// 85 ns ratio without failing under unoptimized debug speed or host load). Expect: `RowCost`
+/// stays strictly below `step_bytes` (never collapsing into the 1-row/step death spiral), and the
+/// median budget-ended step gathers > 1 row.
+#[test]
+fn a_streams_gathering_row_cost_does_not_collapse_to_one_row_per_step_on_sealed_runs() {
+  let Some(mut dot) = stock_history("rowcost-stable") else {
+    eprintln!(
+      "SKIPPED a_streams_gathering_row_cost_does_not_collapse_to_one_row_per_step_on_sealed_runs: no `hg` here"
+    );
+    return;
+  };
+  let (window, base) = SERVER_LAYOUT;
+  let (rows_m, ns_m, rate_m) = MEASURED_GATHERING;
+  let first_ns = probe_row_ns(window, base, rate_m).max(1);
+  // Scale copy rate to this build's probed per-row speed so the slice ratio matches release (`MEASURED_GATHERING`).
+  let release_row_ns = (ns_m / rows_m).max(1);
+  let rate =
+    u64::try_from((u128::from(rate_m) * u128::from(release_row_ns) / u128::from(first_ns)).max(1))
+      .unwrap_or(u64::MAX);
+  let mut store = ContentStore::new(1 << 26, window).unwrap();
+  let mut imported = import(&mut dot, &mut store, Admission::new(1 << 26)).unwrap();
+  sized_by(&mut imported.index, &mut store, &|index, store| {
+    Box::new(whole_texts(index, store))
+  });
+  imported.index.rows().seal_all(&mut store).unwrap();
+  let mut streaming = crate::render::Streaming::default();
+  let mut cost = crate::render::RowCost::default();
+  let mut source = whole_texts(&imported.index, &store);
+  let mut out = Vec::new();
+  let mut budget_rows = Vec::new();
+  loop {
+    crate::render::answer_want(&mut streaming, &mut source).unwrap();
+    let copy = crate::render::StepCopy {
+      row: cost.row_bytes(first_ns, (rate, base.bytes)),
+      clock: Some(test_now_ns),
+      ..base
+    };
+    streaming.set_step_copy(copy);
+    let more = streaming
+      .step(&imported.index, &store, &mut room(), &mut out)
+      .unwrap();
+    let (rows, ns) = streaming.take_tally().gathered;
+    if rows > 0 {
+      cost.observe((rows, ns));
+    }
+    for traced in streaming.take_gather_trace() {
+      if traced.ended == crate::render::GatherEnd::Budget {
+        budget_rows.push(traced.rows);
+      }
+    }
+    if !more {
+      break;
+    }
+  }
+  let learned = cost.row_bytes(first_ns, (rate, base.bytes));
+  assert!(
+    learned < base.bytes,
+    "RowCost collapsed to step_bytes ({learned} >= {}, first_ns={first_ns}, rate={rate})",
+    base.bytes
+  );
+  assert!(
+    !budget_rows.is_empty(),
+    "expected budget-ended gathering steps"
+  );
+  budget_rows.sort_unstable();
+  let median = budget_rows[budget_rows.len() / 2];
+  assert!(
+    median > 1,
+    "gathering collapsed to 1 row/step (median={median}, sample={budget_rows:?})"
+  );
+}

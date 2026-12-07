@@ -79,6 +79,12 @@ pub(crate) struct Served {
   rows_a_step: Option<u64>,
   /// The rows each rows' ask named, in order: what the walk asked of its store.
   rows_asked: std::cell::RefCell<Vec<usize>>,
+  /// When set, stores each changeset after rev 0 as a delta against the changeset before it.
+  changeset_stored_deltas: bool,
+  /// When set, reports a nonexistent delta base hash for this changelog revision to test `NULL_NODE` fallback.
+  absent_changeset_base: Option<Rev>,
+  /// When set, reports a nonexistent delta base hash for this manifest position to test `NULL_NODE` fallback.
+  absent_manifest_base: Option<u64>,
 }
 
 impl Repository for Served {
@@ -140,19 +146,45 @@ impl Served {
     let position = kept.position.checked_sub(1)?;
     log.values().find(|other| other.position == position)
   }
+  /// The changeset before `rev` when `changeset_stored_deltas` is enabled.
+  fn changeset_before(&self, rev: Rev) -> Option<&Vec<u8>> {
+    if !self.changeset_stored_deltas {
+      return None;
+    }
+    let prev = rev.checked_sub(1)?;
+    let prev_node = self.history.node(prev)?;
+    self.changesets.get(&prev_node)
+  }
+
   /// Looks up a single stored row for `(path, node)` in the mock changeset store.
   fn stored_row(&self, path: &[u8], node: &Node) -> Option<crate::render::StoredRevision> {
     use crate::render::{StoredPlace, StoredRevision};
     if path == crate::push::intake::CHANGELOG_PATH {
       let text = self.changesets.get(node)?;
       let identity = *blake3::hash(text).as_bytes();
+      let rev = self.history.rev(node);
+      let (base, offset) = if rev.is_some() && rev == self.absent_changeset_base {
+        (Some(*blake3::hash(b"absent-changeset-base").as_bytes()), 0)
+      } else if let Some(prev) = rev.and_then(|rev| self.changeset_before(rev)) {
+        (Some(*blake3::hash(prev).as_bytes()), 1)
+      } else {
+        (None, 0)
+      };
       return Some(StoredRevision {
         text: identity,
-        base: None,
+        base,
         place: StoredPlace {
           payload: identity,
-          offset: 0,
-          len: u64::try_from(text.len()).unwrap(),
+          offset,
+          len: u64::try_from(
+            text.len()
+              + if offset == 1 {
+                delta::HUNK_HEADER_LEN
+              } else {
+                0
+              },
+          )
+          .unwrap(),
           chunk: false,
         },
       });
@@ -166,10 +198,21 @@ impl Served {
       path == crate::push::intake::MANIFEST_PATH || (!self.files_lost && !self.rows_lost)
     })?;
     let identity = *blake3::hash(&kept.text).as_bytes();
-    let before = self.before(log, kept);
+    let absent_manifest = path == crate::push::intake::MANIFEST_PATH
+      && self.absent_manifest_base == Some(kept.position);
+    let before = if absent_manifest {
+      None
+    } else {
+      self.before(log, kept)
+    };
+    let base = if absent_manifest {
+      Some(*blake3::hash(b"absent-manifest-base").as_bytes())
+    } else {
+      before.map(|before| *blake3::hash(&before.text).as_bytes())
+    };
     Some(StoredRevision {
       text: identity,
-      base: before.map(|before| *blake3::hash(&before.text).as_bytes()),
+      base,
       // A delta's place is told from a whole's by its offset: the test store's own convention.
       place: StoredPlace {
         payload: identity,
@@ -201,11 +244,21 @@ impl Served {
       }
       return Some(chunk);
     }
-    self
+    let (node, text) = self
       .changesets
-      .values()
-      .find(|text| *blake3::hash(text).as_bytes() == place.payload)
-      .cloned()
+      .iter()
+      .find(|(_, text)| *blake3::hash(text).as_bytes() == place.payload)?;
+    if place.offset == 1
+      && let Some(prev) = self
+        .history
+        .rev(node)
+        .and_then(|rev| self.changeset_before(rev))
+    {
+      let mut chunk = Vec::new();
+      delta::encode_lines(prev, text, &mut chunk).ok()?;
+      return Some(chunk);
+    }
+    Some(text.clone())
   }
 }
 
@@ -2247,4 +2300,254 @@ fn a_named_walk_with_an_empty_touched_commit_between_chained_manifests_finishes_
   assert_eq!(got.changelog.len(), want.changelog.len());
   assert_eq!(got.manifests.len(), want.manifests.len());
   assert_eq!(got.files.len(), want.files.len());
+}
+
+/// Applies every revision in `revisions` against the base it names (or a caller-supplied pre-held
+/// base map), verifying exact SHA-1 node identity when `verify_sha1` is true, and returning decoded
+/// texts by node.
+fn apply_group_oracle(
+  group: &Changegroup<'_>,
+  revisions: &core::ops::Range<usize>,
+  pre_held: &HashMap<Node, Vec<u8>>,
+  verify_sha1: bool,
+) -> HashMap<Node, Vec<u8>> {
+  let mut texts = pre_held.clone();
+  for revision in group.group(revisions) {
+    let base = if revision.base == NULL_NODE {
+      Vec::new()
+    } else {
+      texts
+        .get(&revision.base)
+        .cloned()
+        .expect("changegroup delta base must be held or sent earlier")
+    };
+    let text = delta::apply(&base, revision.data, &mut room()).unwrap();
+    if verify_sha1 {
+      assert_eq!(
+        crate::node::compute(&revision.p1, &revision.p2, &text),
+        Ok(revision.node)
+      );
+    }
+    texts.insert(revision.node, text);
+  }
+  texts
+}
+
+/// Checks every decoded changeset and manifest text against `served`.
+fn assert_served_texts(served: &Served, decoded: &Changegroup<'_>, verify_cs_sha1: bool) {
+  let empty = HashMap::new();
+  let cs_texts = apply_group_oracle(decoded, &decoded.changelog, &empty, verify_cs_sha1);
+  let mf_texts = apply_group_oracle(decoded, &decoded.manifests, &empty, true);
+  assert_eq!(cs_texts.len(), served.changesets.len());
+  assert_eq!(mf_texts.len(), served.manifests.len());
+  for (node, want) in &served.changesets {
+    assert_eq!(cs_texts.get(node), Some(want));
+  }
+  for (node, kept) in &served.manifests {
+    assert_eq!(mf_texts.get(node), Some(&kept.text));
+  }
+}
+
+/// Verifies stored-delta changesets & manifests on 7.2's real SHA-1 captured history (`cloned()`).
+fn assert_real_history_stored_deltas() {
+  let mut real = cloned();
+  real.logs_away = true;
+  real.stored_deltas = true;
+  real.changeset_stored_deltas = true;
+  let blob = caps(CLIENT_BLOB);
+  let asked = Asked {
+    bundlecaps: &blob,
+    ..Asked::default()
+  };
+  let _ = super::take_changeset_paths();
+  let _ = super::take_manifest_paths();
+  let mut stream = Vec::new();
+  getbundle(&real, &asked, &mut room(), &mut stream).unwrap();
+  let real_cs = super::take_changeset_paths();
+  let real_mf = super::take_manifest_paths();
+  assert!(real_cs.stored_delta > 0 && real_cs.stored_fallback == 0);
+  assert!(real_mf.stored_delta > 0 && real_mf.stored_fallback == 0);
+  let bundle = Bundle2::decode(&stream, &mut room()).unwrap();
+  let (index, part) = bundle
+    .top_level()
+    .find(|(_, part)| part.is(b"changegroup"))
+    .unwrap();
+  let version = Version::from_part_param(part.param(b"version")).unwrap();
+  let payload = bundle.payload_bytes(index, &mut room()).unwrap();
+  let real_cg = Changegroup::decode(&payload, version, &mut room()).unwrap();
+  assert_served_texts(&real, &real_cg, true);
+}
+
+/// Builds a linear `line`-commit let-go store with stored deltas across all three logs.
+fn linear_let_go_store(line: u32) -> (Served, Outgoing) {
+  let parents: Vec<[Option<Rev>; 2]> = (0..line).map(|rev| [rev.checked_sub(1), None]).collect();
+  let edits: Vec<Edit> = (0..line)
+    .map(|at| (vec![(0, u8::try_from(at).unwrap())], 0))
+    .collect();
+  let (mut served, _) = filled(shaped(&parents), &edits);
+  served.logs_away = true;
+  served.stored_deltas = true;
+  served.changeset_stored_deltas = true;
+  let outgoing = Outgoing {
+    heads: vec![line - 1],
+    common: Vec::new(),
+    missing: core::iter::once(0..line).collect(),
+  };
+  (served, outgoing)
+}
+
+/// Unified stored-delta emission across changesets, manifests, and files (W6-HG-CG). Do: clone a
+/// 12-commit let-go history whose changesets, manifests, and files are all stored as deltas against
+/// their predecessors, plus 7.2's real SHA-1 captured history (`cloned()`) with let-go stored-delta
+/// changesets & manifests. Expect: every changeset and manifest after revision 0 emitted directly
+/// as a stored delta (`changeset_deltas_sent > 0`, `manifest_deltas_sent > 0`, `stored_fallback == 0`,
+/// `log_texts_asked == 0`), and every decoded changeset, manifest, and file byte-exact with its
+/// oracle text and (on `cloned()`) exact SHA-1 node hash.
+#[test]
+fn a_clone_emits_stored_deltas_for_let_go_changesets_and_manifests_with_exact_parity() {
+  let line = 12u32;
+  let (served, outgoing) = linear_let_go_store(line);
+  let _ = super::take_changeset_paths();
+  let _ = super::take_manifest_paths();
+  let mut walk = super::Walk::begin(&served, &outgoing, Version::V03, &mut room()).unwrap();
+  let mut out = Vec::new();
+  while walk.step(&served, &mut room(), &mut out).unwrap() {}
+  let cs_paths = super::take_changeset_paths();
+  let mf_paths = super::take_manifest_paths();
+  let expected_deltas = u64::from(line - 1);
+  assert_eq!(
+    (
+      walk.changeset_deltas_sent(),
+      walk.manifest_deltas_sent(),
+      walk.log_texts_asked()
+    ),
+    (expected_deltas, expected_deltas, 0)
+  );
+  assert_eq!(
+    (
+      cs_paths.stored_whole,
+      cs_paths.stored_delta,
+      cs_paths.stored_fallback
+    ),
+    (1, expected_deltas, 0)
+  );
+  assert_eq!(
+    (
+      mf_paths.stored_whole,
+      mf_paths.stored_delta,
+      mf_paths.stored_fallback
+    ),
+    (1, expected_deltas, 0)
+  );
+  let decoded = Changegroup::decode(&out, Version::V03, &mut room()).unwrap();
+  assert_served_texts(&served, &decoded, false);
+  assert_real_history_stored_deltas();
+}
+
+/// Returns the delta base node emitted for `node` inside `revisions`.
+fn emitted_base(
+  decoded: &Changegroup<'_>,
+  revisions: &core::ops::Range<usize>,
+  node: Node,
+) -> Node {
+  decoded
+    .group(revisions)
+    .iter()
+    .find(|rev| rev.node == node)
+    .unwrap()
+    .base
+}
+
+/// Exact `NULL_NODE` fallback when a stored delta base is absent (W6-HG-CG). Do: clone a let-go
+/// history where one changeset (rev 3) and one manifest (pos 4) report a stored delta base absent
+/// from the changegroup, while all other revisions chain normally. Expect: rev 3 and pos 4 fall
+/// back cleanly to `base == NULL_NODE` (`stored_fallback == 1` each, `log_texts_asked >= 2`), all
+/// other revisions still emit stored deltas, and every decoded text matches its oracle byte-for-byte.
+#[test]
+fn a_clone_falls_back_to_null_base_when_stored_changeset_or_manifest_base_is_absent() {
+  let (mut served, outgoing) = linear_let_go_store(8);
+  served.absent_changeset_base = Some(3);
+  served.absent_manifest_base = Some(4);
+  let _ = super::take_changeset_paths();
+  let _ = super::take_manifest_paths();
+  let mut walk = super::Walk::begin(&served, &outgoing, Version::V03, &mut room()).unwrap();
+  let mut out = Vec::new();
+  while walk.step(&served, &mut room(), &mut out).unwrap() {}
+  let cs_paths = super::take_changeset_paths();
+  let mf_paths = super::take_manifest_paths();
+  assert_eq!((cs_paths.stored_fallback, mf_paths.stored_fallback), (1, 1));
+  assert!(cs_paths.stored_delta >= 5 && mf_paths.stored_delta >= 5 && walk.log_texts_asked() >= 2);
+  let decoded = Changegroup::decode(&out, Version::V03, &mut room()).unwrap();
+  let cs3 = served.history.node(3).unwrap();
+  let mf4 = served
+    .manifests
+    .iter()
+    .find(|(_, kept)| kept.position == 4)
+    .map(|(node, _)| *node)
+    .unwrap();
+  assert_eq!(emitted_base(&decoded, &decoded.changelog, cs3), NULL_NODE);
+  assert_eq!(emitted_base(&decoded, &decoded.manifests, mf4), NULL_NODE);
+  assert_served_texts(&served, &decoded, false);
+}
+
+/// Checks manifest texts decoded from `out` against `served` given manifests up to `held_max_pos`.
+fn assert_pulled_manifests(served: &Served, out: &[u8], held_max_pos: u64) -> Vec<(Node, Node)> {
+  let decoded = Changegroup::decode(out, Version::V03, &mut room()).unwrap();
+  let held: HashMap<Node, Vec<u8>> = served
+    .manifests
+    .iter()
+    .filter(|(_, kept)| kept.position <= held_max_pos)
+    .map(|(node, kept)| (*node, kept.text.clone()))
+    .collect();
+  let texts = apply_group_oracle(&decoded, &decoded.manifests, &held, true);
+  let mf_group = decoded.group(&decoded.manifests);
+  for rev in mf_group {
+    assert_eq!(
+      texts.get(&rev.node),
+      Some(&served.manifests[&rev.node].text)
+    );
+  }
+  mf_group.iter().map(|rev| (rev.node, rev.base)).collect()
+}
+
+/// Pull (`Named`) stored-delta emission for let-go manifests (W6-HG-CG). Do: on a 5-commit history
+/// (root 0, sibling branch 1, and chain 2 -> 3 -> 4 off root 0), pull `heads=[4]` with `common=[0]`
+/// over let-go stored-delta manifests (`stored_deltas = true`, `logs_away = true`). Manifest 2's
+/// stored delta rests on unpulled sibling 1 (absent -> `NULL_NODE` fallback), while manifests 3 and
+/// 4 rest on earlier sent manifests 2 and 3 (`stored_delta >= 2`); and a linear pull of `[4]` with
+/// `common=[3]` emits manifest 4 as a stored delta against client-held parent 3 (`stored_parent_delta`).
+#[test]
+fn a_pull_emits_stored_deltas_for_let_go_manifests_with_null_fallback_when_absent() {
+  let parents = [
+    [None, None],
+    [Some(0), None],
+    [Some(0), None],
+    [Some(2), None],
+    [Some(3), None],
+  ];
+  let edits: Vec<Edit> = (0..5u8).map(|at| (vec![(0, at)], 0)).collect();
+  let (mut served, _) = filled(shaped(&parents), &edits);
+  served.logs_away = true;
+  served.stored_deltas = true;
+
+  let _ = super::take_manifest_paths();
+  let (out, ..) = pulled(&served, &[4], &[0]);
+  let paths = super::take_manifest_paths();
+  assert_eq!((paths.stored_fallback, paths.stored_delta), (1, 2));
+  let bases = assert_pulled_manifests(&served, &out, 0);
+  assert_eq!(bases.len(), 3);
+  assert_eq!(
+    (bases[0].1, bases[1].1, bases[2].1),
+    (NULL_NODE, bases[0].0, bases[1].0)
+  );
+
+  let _ = super::take_manifest_paths();
+  let (out_tip, ..) = pulled(&served, &[4], &[3]);
+  let tip_paths = super::take_manifest_paths();
+  assert_eq!(
+    (tip_paths.stored_parent_delta, tip_paths.stored_fallback),
+    (1, 0)
+  );
+  let tip_bases = assert_pulled_manifests(&served, &out_tip, 3);
+  assert_ne!(tip_bases[0].1, NULL_NODE);
 }

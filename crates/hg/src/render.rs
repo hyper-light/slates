@@ -967,6 +967,8 @@ struct GatherStep {
   reads_at: u64,
   /// The rows walked.
   rows: u64,
+  /// Nanoseconds spent advancing rows (excluding initial table opens already charged by `reads`).
+  row_ns: u64,
   /// What a row costs ([`row_charge`]).
   row_bytes: u64,
   /// The tables its walks met, for the tests' rule.
@@ -982,6 +984,7 @@ impl GatherStep {
       rows_most: rows_a_step(store),
       reads_at: store.reads(),
       rows: 0,
+      row_ns: 0,
       row_bytes: row_charge(),
       #[cfg(test)]
       tables: 0,
@@ -1225,23 +1228,23 @@ impl Streaming {
     }
     let mut step = GatherStep::begin(store, self.step_copy);
     let room = self.room_hint;
-    let clock = self.step_copy.and_then(|copy| copy.clock);
-    let began = clock.map(|now| now());
     let ended = match self.gathering.as_mut() {
       Some(gathering) => gather(gathering, (index, store), (&mut step, room))?,
       None => GatherEnd::Logs,
     };
-    let took = clock
-      .zip(began)
-      .map_or(0, |(now, began)| now().saturating_sub(began));
-    self.tally.gathered = (
-      self.tally.gathered.0.saturating_add(step.rows),
-      self.tally.gathered.1.saturating_add(took),
-    );
+    let reads = store.reads().saturating_sub(step.reads_at);
+    // Record marginal row-scan time (not initial table opens already charged via `read_charge`),
+    // and ignore single-row open-dominated steps so `RowCost` cannot lock into a 1-row/step spiral.
+    if step.rows > 1 || reads == 0 {
+      self.tally.gathered = (
+        self.tally.gathered.0.saturating_add(step.rows),
+        self.tally.gathered.1.saturating_add(step.row_ns),
+      );
+    }
     #[cfg(test)]
     self.gather_trace.push(GatherTraced {
       rows: step.rows,
-      reads: store.reads().saturating_sub(step.reads_at),
+      reads,
       tables: step.tables,
       ended,
     });
@@ -1490,25 +1493,79 @@ impl Streaming {
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<Stage, Refused> {
-    let log = self.current.take().ok_or(Refused::TooLong)?;
-    match self.index_entry_log(index, store, &log, (rev, offset), admission, out) {
-      Ok(IndexOutcome::Stay(stage)) => {
-        self.current = Some(log);
-        Ok(stage)
-      }
-      Ok(IndexOutcome::NextLog(next)) => {
-        self.current = next;
-        Ok(if self.current.is_some() {
-          Stage::Index(0, 0)
-        } else {
-          Stage::Done
-        })
-      }
-      Err(err) => {
-        self.current = Some(log);
-        Err(err)
+    let start_len = out.len();
+    let byte_budget = self.step_copy.map_or(u64::MAX, |copy| copy.bytes);
+    let mut rows_left = rows_a_step(store);
+    let (mut rev, mut offset) = (rev, offset);
+    loop {
+      let log = self.current.take().ok_or(Refused::TooLong)?;
+      let before_rows = rev;
+      match self.index_entry_log(index, store, &log, (rev, offset, rows_left), admission, out) {
+        Ok(IndexOutcome::Stay(stage)) => {
+          self.current = Some(log);
+          return Ok(stage);
+        }
+        Ok(IndexOutcome::NextLog(next)) => {
+          let emitted = u64::from(rev.saturating_sub(before_rows)).max(1);
+          rows_left = rows_left.saturating_sub(emitted);
+          self.current = next;
+          let Some(next_log) = self.current.as_ref() else {
+            return Ok(Stage::Done);
+          };
+          let moved = to_u64(out.len().saturating_sub(start_len));
+          if !self.can_coalesce_inline_log(next_log, moved, byte_budget, rows_left, admission) {
+            return Ok(Stage::Index(0, 0));
+          }
+          rev = 0;
+          offset = 0;
+        }
+        Err(err) => {
+          self.current = Some(log);
+          return Err(err);
+        }
       }
     }
+  }
+
+  /// Whether `next_log` is an already-held inline log whose entire index+chunk payload fits within
+  /// the remaining `StepCopy` byte budget, row budget, and admission room without extra store asks.
+  fn can_coalesce_inline_log(
+    &self,
+    next_log: &Walked,
+    moved: u64,
+    byte_budget: u64,
+    rows_left: u64,
+    admission: &Admission,
+  ) -> bool {
+    if rows_left == 0 || moved >= byte_budget {
+      return false;
+    }
+    let Some(held) = self.held.front().filter(|held| held.log == *next_log) else {
+      return false;
+    };
+    let count = to_u64(held.revisions.len());
+    if count == 0 || count > rows_left {
+      return false;
+    }
+    let Ok((true, data, _)) = self.sized_at(next_log, 0) else {
+      return false;
+    };
+    // Ensure the first chunk is already buffered so coalescing never triggers an extra store ask.
+    if !self
+      .chunks
+      .front()
+      .is_some_and(|(at_seq, at_rev, _)| (*at_seq, *at_rev) == (held.seq, 0))
+    {
+      return false;
+    }
+    let head_bound = to_u64(next_log.store_path(b".i").len())
+      .saturating_add(UVARINT_BYTES.saturating_mul(2))
+      .saturating_add(DECIMAL_BYTES.saturating_add(2));
+    let payload = count
+      .saturating_mul(to_u64(ENTRY_BYTES))
+      .saturating_add(data)
+      .saturating_add(head_bound);
+    moved.saturating_add(payload) <= byte_budget && admission.left() >= payload
   }
 
   /// Emits a run of entries for `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
@@ -1517,7 +1574,7 @@ impl Streaming {
     index: &HgIndex,
     store: &ContentStore,
     log: &Walked,
-    (rev, offset): (u32, u64),
+    (rev, offset, row_limit): (u32, u64, u64),
     admission: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<IndexOutcome, Refused> {
@@ -1530,7 +1587,7 @@ impl Streaming {
       return self.index_end((log, inline, data), admission, out);
     }
     let (mut rev, mut offset) = (rev, offset);
-    for written in 0..rows_a_step(store) {
+    for written in 0..row_limit.max(1) {
       if rev >= count {
         break;
       }
@@ -1548,6 +1605,12 @@ impl Streaming {
           offset = offset.saturating_add(length);
         }
         None => break,
+      }
+    }
+    if rev >= count {
+      let (inline, data, _) = self.sized_at(log, rev)?;
+      if inline {
+        return self.index_end((log, inline, data), admission, out);
       }
     }
     Ok(IndexOutcome::Stay(Stage::Index(rev, offset)))
@@ -2054,11 +2117,20 @@ fn gather_walk<'s>(
     (&gathering.at.0, gathering.at.1),
     (&mut gathering.at_log_number, step),
   );
+  let clock = step.copy.and_then(|copy| copy.clock);
+  let mut loop_start = clock.map(|now| now());
+  let record_row_ns = |step: &mut GatherStep, began: Option<u64>| {
+    if let (Some(now), Some(start)) = (clock, began) {
+      step.row_ns = step.row_ns.saturating_add(now().saturating_sub(start));
+    }
+  };
   loop {
     if step.spent(store) {
+      record_row_ns(step, loop_start);
       return Ok(Some(GatherEnd::Budget));
     }
     let Some(row) = walk.next() else {
+      record_row_ns(step, loop_start);
       // Past the walk's last log: the changelog after the file logs and the manifest log, nothing after it.
       let next = (gathering.at.0 != Walked::Changelog).then_some(Walked::Changelog);
       let last = next.is_none();
@@ -2070,6 +2142,7 @@ fn gather_walk<'s>(
       if numbers.rev != 0 {
         return Err(unreadable_at(gathering));
       }
+      record_row_ns(step, loop_start);
       let next = Walked::of(row_log);
       gathering.log_ended(Some(next.clone()));
       spans = spans_walk(
@@ -2078,10 +2151,12 @@ fn gather_walk<'s>(
         (&next, 0),
         (&mut gathering.at_log_number, step),
       );
+      loop_start = clock.map(|now| now());
     } else if numbers.rev != gathering.at.1 {
       return Err(unreadable_at(gathering));
     }
     if gathering.past_room((room, step.row_bytes)) {
+      record_row_ns(step, loop_start);
       gathering.left_for_next();
       return Ok(Some(GatherEnd::Room));
     }
@@ -2251,25 +2326,18 @@ const BTREE_B: u64 = 6;
 /// Format: the keys a node of std's B-tree holds at most (`2B - 1`, [`BTREE_B`]).
 const BTREE_CAPACITY: u64 = 2 * BTREE_B - 1;
 
-/// Derived (main 01a20182's ruling of 2026-11-27 22:13): what one read of the content store moves, in `line`-byte cache
-/// lines, as bytes. A read lends a table in place, its window never copied (`ContentStore::get`, then
-/// `TableView::open_known`, which checks the frame alone), so its cost is what it touches: the table's frame
-/// (`TABLE_FRAME_BYTES` over a line, rounded up); two lines a probe of a positioned walk's binary search over the
-/// offsets (the offset word's and its key's), ⌈log2 window⌉ probes bounding a table of a window's rows; and the store's
-/// own lookup of the table, two B-tree maps (`objects`, then `entries`) each its height over the contents held a level,
-/// a node's keys over a line and the node's own line a level. At a 256 KiB window and a 128-byte line, about 4.6 KB plus
-/// the lookup, against the window's 256 KiB it was charged before (hg-src's index stage a step a row: 238,557 steps).
+/// Derived (main 01a20182's ruling of 2026-11-27 22:13, tightened to exact row count): what one read of the content
+/// store moves, in `line`-byte cache lines, as bytes. A read lends a table in place (`ContentStore::get`, then
+/// `TableView::open_known`), so its cost is what it touches: the table's frame (`TABLE_FRAME_BYTES` over a line,
+/// rounded up); one line per binary-search probe over at most `window / size_of::<EntryNumbers>()` rows in the table;
+/// and two lines per B-tree level across `store.len()` objects.
 pub(crate) fn read_charge(store: &ContentStore, line: u64) -> u64 {
   let line = line.max(1);
   let frame = to_u64(slates_vcs::table::TABLE_FRAME_BYTES).div_ceil(line);
-  let probes = ceil_log2(to_u64(store.window())).saturating_mul(2);
-  let node = BTREE_CAPACITY
-    .saturating_mul(to_u64(core::mem::size_of::<slates_vcs::ContentId>()))
-    .div_ceil(line)
-    .saturating_add(1);
-  let lookup = btree_height(to_u64(store.len()))
-    .saturating_mul(node)
-    .saturating_mul(2);
+  let max_rows = to_u64(store.window())
+    .div_ceil(to_u64(core::mem::size_of::<crate::index::EntryNumbers>()).max(1));
+  let probes = ceil_log2(max_rows);
+  let lookup = btree_height(to_u64(store.len())).saturating_mul(2);
   frame
     .saturating_add(probes)
     .saturating_add(lookup)

@@ -196,6 +196,10 @@ pub struct Indexed<'a> {
   /// Each want of texts the tests' changeset store answered: how many texts, and the bytes they held together.
   #[cfg(test)]
   texts_asked: core::cell::RefCell<Vec<(usize, u64)>>,
+  /// Payload identities produced from `log_texts` so `Want::Chunks` on let-go log texts is counted
+  /// in `texts_asked` alongside `Want::Texts`.
+  #[cfg(test)]
+  log_payloads: core::cell::RefCell<std::collections::HashSet<[u8; 32]>>,
 }
 
 impl<'a> Indexed<'a> {
@@ -246,6 +250,8 @@ impl<'a> Indexed<'a> {
       log_texts: Default::default(),
       #[cfg(test)]
       texts_asked: Default::default(),
+      #[cfg(test)]
+      log_payloads: Default::default(),
     })
   }
 
@@ -294,7 +300,8 @@ impl<'a> Indexed<'a> {
           for node in nodes {
             let mut room = Admission::new(u64::MAX);
             let saved = self.log_texts.0.get(&(path.clone(), *node)).cloned();
-            if saved.is_some() {
+            let from_log = saved.is_some();
+            if from_log {
               self
                 .log_texts
                 .1
@@ -311,6 +318,9 @@ impl<'a> Indexed<'a> {
               let identity = *blake3::hash(&text).as_bytes();
               let len = to_u64(text.len());
               texts.borrow_mut().insert(identity, text);
+              if from_log {
+                self.log_payloads.borrow_mut().insert(identity);
+              }
               StoredRevision {
                 text: identity,
                 base: None,
@@ -327,15 +337,7 @@ impl<'a> Indexed<'a> {
         }
         Some(super::getbundle::Given::Rows(rows))
       }
-      Want::Chunks { places } => {
-        let held = texts.borrow();
-        let mut chunks = Vec::new();
-        for place in places {
-          // A stored whole is its raw text (the store's contract, A-767 C1).
-          chunks.push(held.get(&place.payload)?.clone());
-        }
-        Some(super::getbundle::Given::Chunks(chunks))
-      }
+      Want::Chunks { places } => self.given_chunks_from_texts(texts, places),
       Want::Texts { texts: asked, most } => {
         let held = texts.borrow();
         let mut made = Vec::new();
@@ -352,6 +354,32 @@ impl<'a> Indexed<'a> {
         Some(super::getbundle::Given::Texts(made))
       }
     }
+  }
+
+  /// Answers [`crate::render::Want::Chunks`] from `texts` while recording let-go log chunk fetches.
+  #[cfg(test)]
+  fn given_chunks_from_texts(
+    &self,
+    texts: &core::cell::RefCell<std::collections::BTreeMap<[u8; 32], Vec<u8>>>,
+    places: &[crate::render::StoredPlace],
+  ) -> Option<super::getbundle::Given> {
+    let held = texts.borrow();
+    let log_payloads = self.log_payloads.borrow();
+    let mut chunks = Vec::new();
+    let mut log_count = 0_usize;
+    let mut log_bytes = 0_u64;
+    for place in places {
+      let chunk = held.get(&place.payload)?.clone();
+      if log_payloads.contains(&place.payload) {
+        log_count = log_count.saturating_add(1);
+        log_bytes = log_bytes.saturating_add(to_u64(chunk.len()));
+      }
+      chunks.push(chunk);
+    }
+    if log_count > 0 {
+      self.texts_asked.borrow_mut().push((log_count, log_bytes));
+    }
+    Some(super::getbundle::Given::Chunks(chunks))
   }
 
   /// Why the changeset `node` is not served; `None` for one it serves, or one the changelog does not hold.
@@ -789,6 +817,112 @@ impl Store for Indexed<'_> {
 
   fn revlogs(&self) -> Option<(&HgIndex, &ContentStore)> {
     self.streams().then_some((self.index, self.store))
+  }
+
+  fn changelog_batch_from(
+    &self,
+    from: Rev,
+    limit: usize,
+    out: &mut Vec<super::getbundle::ChangelogEntry>,
+  ) {
+    let total = self.count();
+    if !self.left_out.is_empty() {
+      let mut rev = from;
+      while out.len() < limit && rev < total {
+        let Some(node) = self.node(rev) else {
+          break;
+        };
+        out.push(super::getbundle::ChangelogEntry {
+          rev,
+          node,
+          parents: self.parents(rev),
+          flags: 0,
+        });
+        rev = rev.saturating_add(1);
+      }
+      return;
+    }
+    for entry in self
+      .index
+      .numbers_from(self.store, Log::Changelog, from)
+      .flatten()
+    {
+      if out.len() >= limit || entry.rev >= total {
+        break;
+      }
+      let parent = |raw: u32| (raw != NONE).then_some(raw);
+      out.push(super::getbundle::ChangelogEntry {
+        rev: entry.rev,
+        node: entry.node,
+        parents: [parent(entry.parents[0]), parent(entry.parents[1])],
+        flags: entry.flags,
+      });
+    }
+  }
+
+  fn manifest_batch_from(
+    &self,
+    from: u64,
+    limit: usize,
+    out: &mut Vec<super::getbundle::LogRowEntry>,
+  ) {
+    let Ok(start) = u32::try_from(from) else {
+      return;
+    };
+    for entry in self
+      .index
+      .numbers_from(self.store, Log::Manifest, start)
+      .flatten()
+    {
+      if out.len() >= limit {
+        break;
+      }
+      let parent = |raw: u32| (raw != NONE).then(|| u64::from(raw));
+      out.push(super::getbundle::LogRowEntry {
+        position: u64::from(entry.rev),
+        node: entry.node,
+        meta: super::getbundle::RowMeta::Indexed {
+          parents: [parent(entry.parents[0]), parent(entry.parents[1])],
+          flags: entry.flags,
+        },
+        link: self.served_rev(entry.link),
+      });
+    }
+  }
+
+  fn file_batch_from(
+    &self,
+    (path, position): (&[u8], u64),
+    limit: usize,
+    out: &mut Vec<(Vec<u8>, Vec<super::getbundle::LogRowEntry>)>,
+  ) -> usize {
+    let start = u32::try_from(position).unwrap_or(u32::MAX);
+    let mut scanned = 0_usize;
+    for entry in self
+      .index
+      .numbers_onward(self.store, Log::File(path), start)
+      .flatten()
+    {
+      if scanned >= limit {
+        break;
+      }
+      let (Log::File(found), numbers) = entry else {
+        break;
+      };
+      let parent = |raw: u32| (raw != NONE).then(|| u64::from(raw));
+      let row = super::getbundle::LogRowEntry {
+        position: u64::from(numbers.rev),
+        node: numbers.node,
+        meta: super::getbundle::RowMeta::Indexed {
+          parents: [parent(numbers.parents[0]), parent(numbers.parents[1])],
+          flags: numbers.flags,
+        },
+        link: self.served_rev(numbers.link),
+      };
+      super::getbundle::push_file_row(out, found, row);
+      scanned = scanned.saturating_add(1);
+    }
+    scanned
   }
 }
 
