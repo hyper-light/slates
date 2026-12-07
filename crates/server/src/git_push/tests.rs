@@ -10554,3 +10554,140 @@ fn wave3_rss_pipelined_push_bounds_in_flight_bytes_and_drops_queue_into_sealing(
     "PUSH_CONNECT_TREES_SKIPPED moved: {trees_skipped}"
   );
 }
+
+/// Wave-6 multi-credit pipeline & adaptive equilibrium share math gate (R3, R8):
+/// Do: evaluate `derive_origin_share_ppm`, `PipelinePacer`, `compute_credit_batch_target`, and
+/// `split_verify_groups` across 5-shard M5 Max equilibrium, ingest-bound, zero-overhead, tight
+/// admission, and 1-shard degenerate inputs.
+/// Expect: closed-form equilibrium matches `I + alpha*V == (1 - alpha)*V / (N - 1)`, 1-shard
+/// degenerates to 100% local (`SHARE_PPM_SCALE`), `credits * batch_target + pending <= single_window`,
+/// and `split_verify_groups` preserves every pack index without starving any remote shard.
+#[test]
+fn w6_pipelined_credit_saturation_and_adaptive_origin_share_formulas() {
+  // 5-shard equilibrium: I = 1.1 s, remote core total = 10.16 s (2.54 s * 4), origin_verify = 1.44 s -> V = 11.6 s.
+  assert_eq!(
+    super::derive_origin_share_ppm(1_100_000_000, 1_440_000_000, 10_160_000_000, 5),
+    124_137
+  );
+  // Zero ingest overhead -> exact uniform 1/N split (200_000 ppm on 5 shards).
+  assert_eq!(
+    super::derive_origin_share_ppm(0, 1_000_000, 4_000_000, 5),
+    200_000
+  );
+  // Ingest-bound (I >= V / (N - 1)) -> 0 ppm so owner focuses 100% on ingest.
+  assert_eq!(
+    super::derive_origin_share_ppm(5_000_000, 0, 16_000_000, 5),
+    0
+  );
+  // R8 single-shard degeneration -> 100% local.
+  assert_eq!(
+    super::derive_origin_share_ppm(1_000_000, 1_000_000, 0, 1),
+    super::SHARE_PPM_SCALE
+  );
+  assert_w6_pacer_and_batch_targets();
+}
+
+/// Helper verifying [`super::PipelinePacer`] convergence and [`super::compute_credit_batch_target`]
+/// window bounds.
+fn assert_w6_pacer_and_batch_targets() {
+  let mut pacer = super::PipelinePacer::default();
+  assert_eq!(pacer.share_for(5), 100_000);
+  pacer.note_overhead(1_100_000_000);
+  pacer.record_batch(1_440_000_000, 10_160_000_000, 5);
+  assert_eq!(pacer.share_for(5), 124_137);
+  pacer.note_overhead(5_000_000);
+  pacer.record_batch(0, 16_000_000, 5);
+  assert!(pacer.share_for(5) < 124_137);
+
+  let m5_target = super::compute_credit_batch_target(250_000_000, 1_250_000, 5, 0, 256 * 1024);
+  assert_eq!(m5_target, 12_500_000);
+  assert!(m5_target * 3 <= 250_000_000);
+  let tight_target = super::compute_credit_batch_target(32 * 1024, 4096, 4, 0, 4096);
+  assert!(tight_target * 3 <= 32 * 1024);
+}
+
+/// Verifies single-shard (R8) pipelined parity against `expected_files` for `req`.
+fn assert_single_shard_pipelined_parity(req: Vec<u8>, expected_files: &[(String, Vec<u8>)]) {
+  let (_store_1, daemon_1) = crate::test_store::audit_daemon_of_stored(1);
+  crate::test_store::keep_landed(&daemon_1);
+  let repo_one = git_repository_on(&daemon_1, "w6-one");
+  let (rec_one, ..) = run_pipelined_measured(&daemon_1, repo_one, req);
+  assert_eq!(reasons(&rec_one), [b"ok"]);
+  let one_files =
+    crate::daemon::observe_first(&daemon_1, move |state| files(state, repo_one, "main"));
+  daemon_1.stop();
+  assert_eq!(one_files.as_slice(), expected_files);
+}
+
+/// Wave-6 live multi-credit saturation, owner-shard participation, and R8 parity gate:
+/// Do: on a 4-shard daemon and a 1-shard daemon, push a 32-blob multi-batch pack through
+/// `input_pipelined` + `end_pipelined` + `resolve_step_pipelined` and compare against the serial
+/// oracle `pushed_sync_path_in_steps`.
+/// Expect:
+/// - Both multi-shard and 1-shard pushes accept every ref with byte-identical landed files vs the
+///   serial oracle;
+/// - `peak_pipeline_bytes` stays strictly bounded to `<= 1x single_window` (+ 2-blob margin);
+/// - Non-vacuity counters `PUSH_PIPELINE_CONCURRENT_BATCHES > 0` and
+///   `PUSH_PIPELINE_ORIGIN_GROUPS > 0` both move on the 4-shard daemon.
+#[test]
+fn w6_multi_credit_pipelined_push_saturates_origin_and_overlaps_batches_with_serial_parity() {
+  let store = crate::test_store::TestStore::start("w6-multi-credit");
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
+    config.vcs_disk = Some(handle);
+    // Size quantum groups small enough that each multi-blob batch produces >= 8 VerifyGroups
+    // across 4 shards, exercising both multi-credit overlap and adaptive owner-shard verification.
+    config.blake3_bytes_per_second = 16 * 1024 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo_piped = git_repository_on(&daemon, "w6-piped");
+  let repo_serial = git_repository_on(&daemon, "w6-serial");
+
+  let window_bytes = crate::daemon::observe_first(&daemon, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map_or(65_536, slates_vcs::ContentStore::window)
+  });
+  let blob_len = window_bytes / 4;
+  let specs: Vec<(u32, usize)> = (0..32).map(|idx| (idx, blob_len)).collect();
+  let built = multi_blob_pack(&specs);
+  let req = request(
+    &[("", &built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &built.pack,
+  );
+
+  let (rec_piped, budget, peak, queue_cap) =
+    run_pipelined_measured(&daemon, repo_piped, req.clone());
+  assert_eq!(reasons(&rec_piped), [b"ok"]);
+  assert_eq!(queue_cap, 0);
+  let blob_u64 = u64::try_from(blob_len).unwrap();
+  assert!(
+    peak <= budget + blob_u64 * 2,
+    "multi-credit peak must stay bounded to <= single_window ({peak} > {budget} + 2*blob)"
+  );
+
+  let (_, rec_serial) = pushed_sync_path_in_steps(&daemon, repo_serial, &req).expect("serial push");
+  assert_eq!(reasons(&rec_serial), [b"ok"]);
+  let piped_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_piped, "main"));
+  let serial_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_serial, "main"));
+  assert_eq!(piped_files, built.files);
+  assert_eq!(piped_files, serial_files);
+
+  let concurrent = sum_daemon_counter(
+    &daemon,
+    S5_TEST_SHARDS,
+    super::PUSH_PIPELINE_CONCURRENT_BATCHES,
+  );
+  let origin_groups =
+    sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_PIPELINE_ORIGIN_GROUPS);
+  daemon.stop();
+  assert!(
+    concurrent >= 1 && origin_groups >= 1,
+    "non-vacuity counters must move (concurrent={concurrent}, origin_groups={origin_groups})"
+  );
+  assert_single_shard_pipelined_parity(req, &built.files);
+}

@@ -930,7 +930,10 @@ fn settle_one_verified<R: Repository + ?Sized>(
       return Err(refusal);
     }
   };
-  if refused.is_none() && item.kind != crate::object_name::Kind::Blob && !repository.holds(&body.id)
+  if refused.is_none()
+    && item.kind != crate::object_name::Kind::Blob
+    && (body.fsck_refusal.is_some() || !body.special.is_empty())
+    && !repository.holds(&body.id)
   {
     if let Some(finding) = body.fsck_refusal {
       *refused = Some((body.id, finding));

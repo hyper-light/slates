@@ -20,16 +20,14 @@
 //! **Given back.** A staging refused gives back its fork; one abandoned before its end is given back by
 //! [`Staging::abandon`].
 
-use std::collections::BTreeMap;
-
 use slates_vcs::{ContentId, ContentStore, Index, NewRow};
 
 use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
 use super::super::naming::kind_of;
 use super::super::push::{PackEntry, Push, Staged, StoredAt};
-use super::super::rows::{self, ObjectRow};
-use super::{GenerationMap, ObjectIdBuildHasher, Repository, StoreRefused};
+use super::super::rows;
+use super::{GenerationMap, ObjectIdBuildHasher, PositionMap, Repository, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
 
 /// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
@@ -211,7 +209,7 @@ enum Step {
     /// Each type's next position.
     next_of: KindSlots,
     /// The positions given.
-    positions: BTreeMap<ObjectId, u64>,
+    positions: PositionMap,
   },
   /// Each new object's rows inserted into the fork, an object a unit.
   Rows {
@@ -224,9 +222,13 @@ enum Step {
     /// The next one to write.
     at: usize,
     /// The positions given.
-    positions: BTreeMap<ObjectId, u64>,
+    positions: PositionMap,
     /// The fork written into.
     fork: Index,
+    /// Reused row-payload scratch buffer avoiding per-object `Vec<u8>` allocations.
+    payload_buf: Vec<u8>,
+    /// Reused commit-parent position buffer avoiding per-commit `Vec<u64>` allocations.
+    parents_buf: Vec<u64>,
   },
   /// The fork's tail sealed, a table a unit.
   Sealing {
@@ -235,7 +237,7 @@ enum Step {
     /// The runs of positions given each type.
     kinds: Vec<(u64, u64, Kind)>,
     /// The positions given.
-    positions: BTreeMap<ObjectId, u64>,
+    positions: PositionMap,
     /// The fork sealed.
     fork: Index,
   },
@@ -569,7 +571,7 @@ impl Repository {
     for (id, number, ..) in push.placed_after(cursor.as_ref()).take(stride) {
       ran = ran.saturating_add(1);
       *after = Some(id);
-      if self.indexed(store, &id).is_some() {
+      if self.has_indexed(store, &id) {
         continue;
       }
       let kind = kind_of(number).ok_or(StoreRefused::Malformed { id })?;
@@ -598,7 +600,7 @@ impl Repository {
       };
       ran = ran.saturating_add(1);
       *after = Some(id);
-      if self.indexed(store, &id).is_some() {
+      if self.has_indexed(store, &id) {
         continue;
       }
       let kind = kind_of(held.number).ok_or(StoreRefused::Malformed { id })?;
@@ -637,13 +639,15 @@ impl Repository {
         return Err(refused);
       }
     };
+    let mut positions = PositionMap::with_hasher(ObjectIdBuildHasher);
+    let _ = positions.try_reserve(fresh.len());
     *step = Step::Positions {
       fork,
       base,
       fresh,
       at: 0,
       next_of,
-      positions: BTreeMap::new(),
+      positions,
     };
     Ok(BatchOutcome::Transitioned)
   }
@@ -661,16 +665,27 @@ impl Repository {
       at,
       positions,
       fork,
+      payload_buf,
+      parents_buf,
       ..
     } = step
     else {
       return Ok(BatchOutcome::Ended);
     };
     let ran = match (!push.has_loose(), push.stored_pack()) {
-      (true, Some((pack_id, _))) => {
-        self.rows_placed_batch(store, push, pack_id, (fresh, at, positions, fork), stride)?
-      }
-      _ => self.rows_mixed_batch(store, push, (fresh, at, positions, fork), stride)?,
+      (true, Some((pack_id, _))) => self.rows_placed_batch(
+        store,
+        push,
+        pack_id,
+        (fresh, at, positions, fork, payload_buf, parents_buf),
+        stride,
+      )?,
+      _ => self.rows_mixed_batch(
+        store,
+        push,
+        (fresh, at, positions, fork, payload_buf, parents_buf),
+        stride,
+      )?,
     };
     if ran > 0 {
       return Ok(BatchOutcome::Worked(ran));
@@ -702,11 +717,13 @@ impl Repository {
     store: &mut ContentStore,
     push: &mut Push,
     pack_id: ContentId,
-    (fresh, at, positions, fork): (
+    (fresh, at, positions, fork, payload_buf, parents_buf): (
       &[FreshItem],
       &mut usize,
-      &BTreeMap<ObjectId, u64>,
+      &PositionMap,
       &mut Index,
+      &mut Vec<u8>,
+      &mut Vec<u64>,
     ),
     stride: usize,
   ) -> Result<usize, StoreRefused> {
@@ -735,7 +752,7 @@ impl Repository {
           push,
           positions,
           (item, pack_id, len, Some(entry)),
-          fork,
+          (fork, payload_buf, parents_buf),
         )?;
         *at = at.saturating_add(1);
         ran = ran.saturating_add(1);
@@ -752,11 +769,13 @@ impl Repository {
     &self,
     store: &mut ContentStore,
     push: &mut Push,
-    (fresh, at, positions, fork): (
+    (fresh, at, positions, fork, payload_buf, parents_buf): (
       &[FreshItem],
       &mut usize,
-      &BTreeMap<ObjectId, u64>,
+      &PositionMap,
       &mut Index,
+      &mut Vec<u8>,
+      &mut Vec<u64>,
     ),
     stride: usize,
   ) -> Result<usize, StoreRefused> {
@@ -774,7 +793,7 @@ impl Repository {
         push,
         positions,
         (item, content, held.len, pack),
-        fork,
+        (fork, payload_buf, parents_buf),
       )?;
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
@@ -787,9 +806,9 @@ impl Repository {
     &self,
     store: &mut ContentStore,
     push: &Push,
-    positions: &BTreeMap<ObjectId, u64>,
+    positions: &PositionMap,
     (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
-    fork: &mut Index,
+    (fork, payload_buf, parents_buf): (&mut Index, &mut Vec<u8>, &mut Vec<u64>),
   ) -> Result<(), StoreRefused> {
     let FreshItem { id, kind, position } = object;
     let pack = match offset {
@@ -810,23 +829,18 @@ impl Repository {
     } else {
       None
     };
-    let row = ObjectRow {
-      kind,
-      len,
-      position,
-      pack,
-      commit: self.commit_row(store, push, positions, &id, kind)?,
-      tag_target,
-    };
+    let commit = self
+      .commit_parts_into(store, push, positions, (&id, kind), parents_buf)?
+      .map(|(tree, date, generation)| (tree, date, generation, parents_buf.as_slice()));
+    rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload_buf);
     let key = rows::object_key(&id);
-    let payload = rows::encode(&row);
     let contents = [content];
     fork.insert(
       store,
       NewRow {
         key: &key,
         contents: &contents,
-        payload: &payload,
+        payload: payload_buf,
       },
     )?;
     let key = rows::position_key(position);
@@ -927,6 +941,8 @@ fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, Store
     at: 0,
     positions,
     fork,
+    payload_buf: Vec::new(),
+    parents_buf: Vec::new(),
   };
   Ok(BatchOutcome::Transitioned)
 }

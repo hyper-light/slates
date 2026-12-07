@@ -21,10 +21,60 @@ use std::collections::{BTreeSet, BinaryHeap};
 use slates_vcs::ContentStore;
 
 use super::super::hook_view::Quantum;
+use super::super::learn::Clock;
 use super::super::positions::Positions;
 use super::super::push::Push;
 use super::{Chain, Members, Move, Place, Reach, Repository, StagedAt, StoreRefused};
 use crate::object_name::{Kind, ObjectId};
+
+/// Derived: binary halving so adaptive clock pacing in [`Repository::admit_turn`] targets half the
+/// remaining turn quantum, converging in O(log N) clock reads without overshooting the deadline.
+const ADMIT_QUANTUM_HALF_DIVISOR: u128 = 2;
+
+/// Adaptive per-turn clock pacer for [`Repository::admit_turn`]: starts at stride 1 so
+/// `quantum.ns == 0` executes strictly one unit, scaling batch stride from measured clock rate.
+struct AdmitPace {
+  deadline: u64,
+  last_sample: u64,
+  stride: usize,
+}
+
+impl AdmitPace {
+  /// Starts pacing an admission turn from `start` until `deadline`.
+  fn new(start: u64, deadline: u64) -> AdmitPace {
+    AdmitPace {
+      deadline,
+      last_sample: start,
+      stride: 1,
+    }
+  }
+
+  /// Samples `clock`, updates `stride`, and returns `true` once `deadline` has been reached.
+  fn check(&mut self, clock: &mut dyn Clock, ran: usize) -> bool {
+    let now = clock.now_ns();
+    if now >= self.deadline {
+      return true;
+    }
+    let elapsed = now.saturating_sub(self.last_sample);
+    self.last_sample = now;
+    let doubled = self.stride.saturating_add(self.stride).max(1);
+    if elapsed == 0 {
+      self.stride = doubled;
+      return false;
+    }
+    let remaining = self.deadline.saturating_sub(now);
+    let target = u128::from(remaining)
+      .checked_div(ADMIT_QUANTUM_HALF_DIVISOR)
+      .unwrap_or(0);
+    let units = u128::from(crate::to_u64(ran))
+      .saturating_mul(target)
+      .checked_div(u128::from(elapsed))
+      .unwrap_or(1);
+    let next = usize::try_from(units).unwrap_or(usize::MAX);
+    self.stride = next.clamp(1, doubled);
+    false
+  }
+}
 
 /// A move's admission under way (module docs).
 #[derive(Debug)]
@@ -220,14 +270,19 @@ impl Repository {
     admitting: &mut Admitting,
     quantum: Quantum<'_>,
   ) -> Result<bool, StoreRefused> {
-    let deadline = quantum.clock.now_ns().saturating_add(quantum.ns);
+    let start = quantum.clock.now_ns();
+    let mut pace = AdmitPace::new(start, start.saturating_add(quantum.ns));
     loop {
-      let phase = core::mem::replace(&mut admitting.phase, Phase::Taken);
-      admitting.phase = self.admission_unit(store, push, admitting, phase)?;
-      if matches!(admitting.phase, Phase::Done(_)) {
-        return Ok(true);
+      let mut ran = 0usize;
+      while ran < pace.stride {
+        let phase = core::mem::replace(&mut admitting.phase, Phase::Taken);
+        admitting.phase = self.admission_unit(store, push, admitting, phase)?;
+        ran = ran.saturating_add(1);
+        if matches!(admitting.phase, Phase::Done(_)) {
+          return Ok(true);
+        }
       }
-      if quantum.clock.now_ns() >= deadline {
+      if pace.check(quantum.clock, ran) {
         return Ok(false);
       }
     }
@@ -280,13 +335,13 @@ impl Repository {
     push: &Push,
     descent: &mut Descent,
   ) -> Result<Option<Option<(u64, usize)>>, StoreRefused> {
+    if self.peeled_ids.is_empty() {
+      return Ok(Some(None));
+    }
     let Some(id) = descent.next() else {
       return Ok(Some(None));
     };
-    let noted = self
-      .indexed(store, &id)
-      .and_then(|(row, _)| self.peeled.get(&row.position).copied());
-    if let Some(found) = noted {
+    if let Some(&found) = self.peeled_ids.get(&id) {
       return Ok(Some(Some(found)));
     }
     self.count(|counters| counters.base_searched = counters.base_searched.saturating_add(1));

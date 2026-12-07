@@ -21,7 +21,7 @@ use super::naming::{GitNaming, kind_of};
 use super::packed::{self, Base, Bases, InPack, Scratch};
 use super::positions::Positions;
 use super::push::{PackMeta, Push, PushReachability, Staged, StoredAt, stored_bytes};
-use super::rows::{self, CommitRow, ObjectRow};
+use super::rows::{self, ObjectRow};
 use reach::Sets;
 
 // Objects by an abbreviated name (A-640 part 4), a child of this module so it reads the index kept here.
@@ -73,7 +73,7 @@ const OID_HASH_WORD_BYTES: usize = size_of::<u64>();
 /// Deterministic zero-SipHash hasher for [`ObjectId`] keys (already cryptographic SHA-1/SHA-256
 /// digests) used inside commit generation numbering.
 #[derive(Default)]
-pub(super) struct ObjectIdHasher(u64);
+pub(crate) struct ObjectIdHasher(u64);
 
 impl std::hash::Hasher for ObjectIdHasher {
   #[inline]
@@ -97,7 +97,7 @@ impl std::hash::Hasher for ObjectIdHasher {
 
 /// Deterministic [`std::hash::BuildHasher`] for [`ObjectIdHasher`].
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ObjectIdBuildHasher;
+pub(crate) struct ObjectIdBuildHasher;
 
 impl std::hash::BuildHasher for ObjectIdBuildHasher {
   type Hasher = ObjectIdHasher;
@@ -111,6 +111,15 @@ impl std::hash::BuildHasher for ObjectIdBuildHasher {
 /// Generation lookup table keyed by [`ObjectId`], avoiding `BTreeMap` tree search cost during
 /// commit sealing.
 pub(super) type GenerationMap = std::collections::HashMap<ObjectId, u64, ObjectIdBuildHasher>;
+
+/// Object-id to staged position hash table, avoiding `BTreeMap` tree search cost during staging
+/// (`Step::Positions`, `Step::Rows`) and commit planning.
+pub(crate) type PositionMap = std::collections::HashMap<ObjectId, u64, ObjectIdBuildHasher>;
+
+/// Commit-id mirror of `Repository::peeled`, enabling O(1) peeled-base checks during create/rewrite
+/// admission without per-commit `Index::get` lookups.
+pub(super) type PeeledIdMap =
+  std::collections::HashMap<ObjectId, (u64, usize), ObjectIdBuildHasher>;
 
 /// Why the store refused. Each changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,6 +727,7 @@ pub(crate) struct CommitState {
   unvalued: u64,
   heads: HeadMap,
   peeled: BTreeMap<u64, (u64, usize)>,
+  peeled_ids: PeeledIdMap,
   holders: BTreeMap<u64, BTreeMap<u64, usize>>,
   holder_entries: usize,
   charged: u64,
@@ -750,6 +760,9 @@ pub struct Repository {
   /// create's or a rewrite's search back at its admission meets as its base. Made by the commits alone, in the log's
   /// order, so a store made again from the log holds the same.
   peeled: BTreeMap<u64, (u64, usize)>,
+  /// Lockstep `ObjectId`-keyed mirror of [`Self::peeled`] so [`admitting`] checks peeled bases in
+  /// O(1) without per-commit `Index::get` lookups.
+  peeled_ids: PeeledIdMap,
   /// For each commit some version's head names, by its position, each green with such a version and its newest one
   /// (goal 93): what a push's search for the green holding a commit reads ([`Repository::holders`]), so what it costs
   /// follows the greens holding that commit, never the repository's greens. Added to as each version commits; versions
@@ -848,6 +861,7 @@ impl Repository {
       unvalued: 0,
       heads: BTreeMap::new(),
       peeled: BTreeMap::new(),
+      peeled_ids: PeeledIdMap::with_hasher(ObjectIdBuildHasher),
       holders: BTreeMap::new(),
       holder_entries: 0,
       charged: 0,
@@ -978,6 +992,12 @@ impl Repository {
     let mut counters = self.counters.get();
     change(&mut counters);
     self.counters.set(counters);
+  }
+
+  /// Whether `id` already has an object row in this repository's index, without decoding its row
+  /// or allocating commit parent lists.
+  pub(super) fn has_indexed(&self, store: &ContentStore, id: &ObjectId) -> bool {
+    self.next_position > 0 && self.index.get(store, &rows::object_key(id)).is_some()
   }
 
   /// The row of the object `id` names, and its root content.
@@ -1213,6 +1233,7 @@ impl Repository {
       unvalued: self.unvalued,
       heads: self.heads.clone(),
       peeled: self.peeled.clone(),
+      peeled_ids: self.peeled_ids.clone(),
       holders: self.holders.clone(),
       holder_entries: self.holder_entries,
       charged: self.charged,
@@ -1592,7 +1613,8 @@ impl Repository {
     }
   }
 
-  /// A commit's parents, from the push or from its row.
+  /// A commit's parents, from the push or from its row (decoding only parent positions without
+  /// allocating intermediate full-row structures).
   fn parents(
     &self,
     store: &ContentStore,
@@ -1602,22 +1624,24 @@ impl Repository {
     if let Some(arrived) = push.commits().get(id) {
       return Ok(push.commit_parents(arrived).to_vec());
     }
-    let (row, _) = self
-      .indexed(store, id)
+    let found = self
+      .index
+      .get(store, &rows::object_key(id))
       .ok_or(StoreRefused::Missing { id: *id })?;
-    let commit = row.commit.ok_or(StoreRefused::NotACommit { id: *id })?;
-    commit
-      .parents
-      .iter()
+    let parents =
+      rows::decode_commit_parents(found.payload()).ok_or(StoreRefused::NotACommit { id: *id })?;
+    parents
+      .into_iter()
       .map(|parent| {
         self
-          .id_at(store, *parent)
+          .id_at(store, parent)
           .ok_or(StoreRefused::Unreadable { id: *id })
       })
       .collect()
   }
 
-  /// A commit's generation number, from the push (sealed) or from its row.
+  /// A commit's generation number, from the push (sealed) or directly from its row header without
+  /// allocating its parent list.
   fn generation(
     &self,
     store: &ContentStore,
@@ -1627,12 +1651,12 @@ impl Repository {
     if let Some(arrived) = push.commits().get(id) {
       return Ok(arrived.generation);
     }
-    let (row, _) = self
-      .indexed(store, id)
+    let found = self
+      .index
+      .get(store, &rows::object_key(id))
       .ok_or(StoreRefused::Missing { id: *id })?;
-    row
-      .commit
-      .map(|commit| commit.generation)
+    rows::decode_commit_header(found.payload())
+      .map(|(_, _, generation)| generation)
       .ok_or(StoreRefused::NotACommit { id: *id })
   }
 
@@ -1932,11 +1956,13 @@ impl Repository {
       let generation = match done.get(parent) {
         Some(generation) => *generation,
         None => {
-          let (row, _) = self
-            .indexed(store, parent)
+          let found = self
+            .index
+            .get(store, &rows::object_key(parent))
             .ok_or(StoreRefused::Missing { id: *parent })?;
-          let commit = row.commit.ok_or(StoreRefused::NotACommit { id: *parent })?;
-          commit.generation
+          let (_, _, generation) = rows::decode_commit_header(found.payload())
+            .ok_or(StoreRefused::NotACommit { id: *parent })?;
+          generation
         }
       };
       greatest = greatest.max(generation);
@@ -2312,7 +2338,7 @@ impl Repository {
     &self,
     store: &mut ContentStore,
     moves: &[Move],
-    (base, positions, kinds): (u64, &BTreeMap<ObjectId, u64>, usize),
+    (base, positions, kinds): (u64, &PositionMap, usize),
   ) -> Result<Prepared, StoreRefused> {
     let (mut planned, entries) = self.plan(store, moves, (base, positions))?;
     let before = store.used();
@@ -2406,16 +2432,14 @@ impl Repository {
     self.next_position = next;
     // A-850: each version's commit, the first version noted under it, for a later create's search back.
     for (movement, version) in moves.iter().zip(&versions) {
-      let position = movement
-        .peeled
-        .and_then(|commit| self.indexed(store, &commit))
-        .map(|(row, _)| row.position);
-      if let Some(position) = position {
+      if let Some(commit) = movement.peeled
+        && let Some(position) = self.indexed_position(store, &commit)
+      {
         let version = usize::try_from(*version).unwrap_or(usize::MAX);
-        self
-          .peeled
-          .entry(position)
-          .or_insert((movement.green, version));
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.peeled.entry(position) {
+          slot.insert((movement.green, version));
+          self.peeled_ids.insert(commit, (movement.green, version));
+        }
       }
     }
     self.note_holders(moves, &versions);
@@ -2616,7 +2640,7 @@ impl Repository {
     store: &ContentStore,
     moves: &[Move],
     planned: &mut [Planned],
-    (base, positions): (u64, &BTreeMap<ObjectId, u64>),
+    (base, positions): (u64, &PositionMap),
   ) -> Result<Option<Landed>, StoreRefused> {
     let given = to_u64(positions.len());
     let Some(first) = moves.first().filter(|_| given > 0) else {
@@ -2760,31 +2784,31 @@ impl Repository {
     Ok(())
   }
 
-  /// The position of `id`: given now, or its row's.
+  /// The position of `id`: given now, or decoded directly from its index row without full decode.
   fn position_of(
     &self,
     store: &ContentStore,
-    positions: &BTreeMap<ObjectId, u64>,
+    positions: &PositionMap,
     id: &ObjectId,
   ) -> Result<u64, StoreRefused> {
     if let Some(position) = positions.get(id) {
       return Ok(*position);
     }
     self
-      .indexed(store, id)
-      .map(|(row, _)| row.position)
+      .indexed_position(store, id)
       .ok_or(StoreRefused::Missing { id: *id })
   }
 
-  /// A fresh commit's part of its row: its tree and parents by position, its date and generation number.
-  fn commit_row(
+  /// Resolves a fresh commit's `(tree, date, generation)` and writes its parent positions into
+  /// `parents_buf`, avoiding a per-commit `Vec<u64>` heap allocation during staging.
+  fn commit_parts_into(
     &self,
     store: &ContentStore,
     push: &Push,
-    positions: &BTreeMap<ObjectId, u64>,
-    id: &ObjectId,
-    kind: Kind,
-  ) -> Result<Option<CommitRow>, StoreRefused> {
+    positions: &PositionMap,
+    (id, kind): (&ObjectId, Kind),
+    parents_buf: &mut Vec<u64>,
+  ) -> Result<Option<(u64, u64, u64)>, StoreRefused> {
     if kind != Kind::Commit {
       return Ok(None);
     }
@@ -2792,17 +2816,15 @@ impl Repository {
       .commits()
       .get(id)
       .ok_or(StoreRefused::Unreadable { id: *id })?;
-    let parents = push
-      .commit_parents(arrived)
-      .iter()
-      .map(|parent| self.position_of(store, positions, parent))
-      .collect::<Result<Vec<u64>, StoreRefused>>()?;
-    Ok(Some(CommitRow {
-      tree: self.position_of(store, positions, &arrived.tree)?,
-      date: arrived.date,
-      generation: arrived.generation,
-      parents,
-    }))
+    parents_buf.clear();
+    for parent in push.commit_parents(arrived) {
+      parents_buf.push(self.position_of(store, positions, parent)?);
+    }
+    Ok(Some((
+      self.position_of(store, positions, &arrived.tree)?,
+      arrived.date,
+      arrived.generation,
+    )))
   }
 
   /// Each move's version as `commit` will make it, read from the repository as it stands and changing nothing: its
@@ -2814,7 +2836,7 @@ impl Repository {
     &self,
     store: &ContentStore,
     moves: &[Move],
-    (base, positions): (u64, &BTreeMap<ObjectId, u64>),
+    (base, positions): (u64, &PositionMap),
   ) -> Result<(Vec<Planned>, usize), StoreRefused> {
     let mut planned = Vec::with_capacity(moves.len());
     let mut entries = self.head_entries;
@@ -2885,7 +2907,7 @@ impl Repository {
     &self,
     store: &ContentStore,
     members: &Members,
-    (base, positions): (u64, &BTreeMap<ObjectId, u64>),
+    (base, positions): (u64, &PositionMap),
   ) -> Result<Positions, StoreRefused> {
     if let Some(staged) = &members.staged
       && staged.stage == (base, positions.len())
@@ -3128,6 +3150,7 @@ impl Repository {
       unvalued: self.unvalued,
       heads: self.heads.clone(),
       peeled: self.peeled.clone(),
+      peeled_ids: self.peeled_ids.clone(),
       holders: self.holders.clone(),
       holder_entries: self.holder_entries,
       charged: self.charged,

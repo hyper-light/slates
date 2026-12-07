@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::ops::Bound;
 
@@ -34,6 +34,133 @@ use crate::objects::commit::Commit;
 use super::hook_view::Quantum;
 use super::naming::NameRefused;
 use super::packed::{self, Base, Bases, InPack, PackSource, PackedRefused, Scratch};
+use super::repository::PositionMap;
+
+/// Derived: Knuth's 64-bit golden-ratio multiplier for hashing pack byte offsets without SipHash.
+const OFFSET_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Deterministic zero-SipHash hasher for pack byte offsets (`u64`).
+#[derive(Default)]
+struct OffsetHasher(u64);
+
+impl std::hash::Hasher for OffsetHasher {
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let word = bytes
+      .first_chunk::<{ core::mem::size_of::<u64>() }>()
+      .map_or(0_u64, |head| u64::from_le_bytes(*head));
+    self.0 = self.0.wrapping_mul(OFFSET_HASH_MIX) ^ word;
+  }
+
+  #[inline]
+  fn write_u64(&mut self, value: u64) {
+    self.0 = value.wrapping_mul(OFFSET_HASH_MIX);
+  }
+
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0 ^ (self.0 >> u32::BITS)
+  }
+}
+
+/// Deterministic [`std::hash::BuildHasher`] for [`OffsetHasher`].
+#[derive(Clone, Copy, Debug, Default)]
+struct OffsetBuildHasher;
+
+impl std::hash::BuildHasher for OffsetBuildHasher {
+  type Hasher = OffsetHasher;
+
+  #[inline]
+  fn build_hasher(&self) -> OffsetHasher {
+    OffsetHasher::default()
+  }
+}
+
+/// Append-only pack entry offset directory: stores `(offset, ObjectId)` in arrival order so
+/// `Placed::delta_back` can address delta bases by stable `u32` array index in O(1) without
+/// `BTreeMap` descents during [`Push::decode_entry`], backed by an O(1) offset hash table.
+#[derive(Debug)]
+struct PackEntries {
+  ordered: Vec<(u64, ObjectId)>,
+  by_offset: HashMap<u64, u32, OffsetBuildHasher>,
+  sorted_offsets: bool,
+}
+
+impl Default for PackEntries {
+  fn default() -> Self {
+    Self {
+      ordered: Vec::new(),
+      by_offset: HashMap::with_hasher(OffsetBuildHasher),
+      sorted_offsets: true,
+    }
+  }
+}
+
+impl PackEntries {
+  /// Inserts or updates `(offset, id)` in O(1) amortized while preserving stable `u32` indices.
+  fn insert(&mut self, offset: u64, id: ObjectId) {
+    if let Some(&idx) = self.by_offset.get(&offset) {
+      if let Some(slot) = usize::try_from(idx)
+        .ok()
+        .and_then(|index| self.ordered.get_mut(index))
+      {
+        slot.1 = id;
+      }
+      return;
+    }
+    if let Some(&(last_offset, _)) = self.ordered.last()
+      && offset <= last_offset
+    {
+      self.sorted_offsets = false;
+    }
+    let idx = self.ordered.len();
+    self.ordered.push((offset, id));
+    if let Ok(short) = u32::try_from(idx) {
+      self.by_offset.insert(offset, short);
+    }
+  }
+
+  /// Returns the stable `u32` index for `offset` in O(1).
+  fn index_of(&self, offset: u64) -> Option<u32> {
+    self.by_offset.get(&offset).copied()
+  }
+
+  /// Returns the object id at stable array index `index` in O(1) without hashing or tree search.
+  fn id_at(&self, index: u32) -> Option<ObjectId> {
+    let idx = usize::try_from(index).ok()?;
+    self.ordered.get(idx).map(|(_, id)| *id)
+  }
+
+  /// Looks up the object id at `offset` in O(1).
+  fn get(&self, offset: u64) -> Option<&ObjectId> {
+    let idx = usize::try_from(*self.by_offset.get(&offset)?).ok()?;
+    self.ordered.get(idx).map(|(_, id)| id)
+  }
+
+  /// Returns the smallest recorded entry offset strictly greater than `offset` (fallback span path).
+  fn next_offset_after(&self, offset: u64) -> Option<u64> {
+    if self.sorted_offsets {
+      let at = self.ordered.partition_point(|&(off, _)| off <= offset);
+      return self.ordered.get(at).map(|&(off, _)| off);
+    }
+    self
+      .ordered
+      .iter()
+      .filter(|&&(off, _)| off > offset)
+      .map(|&(off, _)| off)
+      .min()
+  }
+
+  /// Number of recorded pack entries.
+  fn len(&self) -> usize {
+    self.ordered.len()
+  }
+
+  /// Moves the flat entry vector out for incremental [`Shedding`] and drops the offset index.
+  fn into_vec(self) -> Vec<(u64, ObjectId)> {
+    self.ordered
+  }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -505,7 +632,7 @@ pub(crate) struct Staged {
   /// The fork the rows are written into.
   pub(crate) fork: Index,
   /// The position each staged object was given, by id.
-  pub(crate) positions: BTreeMap<ObjectId, u64>,
+  pub(crate) positions: PositionMap,
   /// The repository's next position when the fork was made, which the positions follow.
   pub(crate) base: u64,
   /// The runs of positions given each type, `[start, end)` (A-639: by type, then id): what a position's type is read
@@ -546,11 +673,12 @@ enum EntryTag {
   Fallback,
   /// Precomputed `(raw_len, crc)` for a whole (non-delta) pack entry.
   Whole,
-  /// Precomputed `(raw_len, crc)` for an in-pack delta whose base lies at `offset - delta_back`
-  /// in `Push::entries` (zero side-map storage for >99% of pack deltas).
+  /// Precomputed `(raw_len, crc)` for an in-pack delta whose base lives at `Placed::delta_back`
+  /// as a stable `u32` array index into `Push::entries` (O(1) decode, zero side-map storage for
+  /// >99% of pack deltas).
   DeltaBack,
   /// Precomputed `(raw_len, crc)` whose delta base `ObjectId` lives in `Push::delta_bases`
-  /// (thin-pack `REF_DELTA`, forward `REF_DELTA`, or delta distance >= 4 GiB).
+  /// (thin-pack `REF_DELTA`, forward `REF_DELTA`, or entry index >= `u32::MAX`).
   DeltaSpilled,
 }
 
@@ -569,7 +697,7 @@ struct Placed {
   raw_len: u32,
   /// Precomputed IEEE CRC32 of the raw pack entry bytes.
   crc: u32,
-  /// Distance back to the base entry (`offset - base_offset`) when `entry_tag == DeltaBack`.
+  /// Stable `u32` index into `Push::entries` naming the delta base when `entry_tag == DeltaBack`.
   delta_back: u32,
   /// Its type's number.
   number: u8,
@@ -587,11 +715,11 @@ pub struct Shedding {
   commits: BTreeMap<ObjectId, Arrived>,
   tags: BTreeMap<ObjectId, (ObjectId, Option<Kind>)>,
   placed: BTreeMap<ObjectId, Placed>,
-  entries: BTreeMap<u64, ObjectId>,
+  entries: Vec<(u64, ObjectId)>,
   passed_over: BTreeMap<ObjectId, u64>,
   delta_bases: BTreeMap<u64, ObjectId>,
   large_raw_lens: BTreeMap<u64, u64>,
-  positions: BTreeMap<ObjectId, u64>,
+  positions: Option<std::collections::hash_map::IntoIter<ObjectId, u64>>,
 }
 
 impl Shedding {
@@ -605,7 +733,7 @@ impl Shedding {
       self.passed_over.len(),
       self.delta_bases.len(),
       self.large_raw_lens.len(),
-      self.positions.len(),
+      self.positions.as_ref().map_or(0, ExactSizeIterator::len),
     ]
     .into_iter()
     .fold(0_u64, |total, len| total.saturating_add(crate::to_u64(len)))
@@ -628,12 +756,13 @@ impl Shedding {
         .map(drop)
         .or_else(|| self.tags.pop_first().map(drop))
         .or_else(|| self.placed.pop_first().map(drop))
-        .or_else(|| self.entries.pop_first().map(drop))
+        .or_else(|| self.entries.pop().map(drop))
         .or_else(|| self.passed_over.pop_first().map(drop))
         .or_else(|| self.delta_bases.pop_first().map(drop))
         .or_else(|| self.large_raw_lens.pop_first().map(drop))
-        .or_else(|| self.positions.pop_first().map(drop));
+        .or_else(|| self.positions.as_mut().and_then(Iterator::next).map(drop));
       if one.is_none() {
+        self.positions = None;
         return (true, freed);
       }
       freed = freed.saturating_add(1);
@@ -693,7 +822,7 @@ pub struct Push {
   /// Where each entry of `pack` begins, every one its source sent, those the repository held already among them, and
   /// the object it holds (A-864): what tells an entry's raw length (to the next entry, or the pack's trailer) and an
   /// offset delta's base, as git's pack index does.
-  entries: BTreeMap<u64, ObjectId>,
+  entries: PackEntries,
   /// Offsets in `pack` for objects the repository already indexed and the push passed over: allows
   /// in-pack delta resolution and connectivity checks to read them directly from RAM (`pack`/`recent`)
   /// rather than hitting a let-go window of an older landed pack on disk.
@@ -746,7 +875,7 @@ impl Push {
       reachability: ReachabilityState::Tracking(DirectReachability::default()),
       pack_whole: false,
       placed: BTreeMap::new(),
-      entries: BTreeMap::new(),
+      entries: PackEntries::default(),
       passed_over: BTreeMap::new(),
       delta_bases: BTreeMap::new(),
       large_raw_lens: BTreeMap::new(),
@@ -866,14 +995,12 @@ impl Push {
     let candidate_off = base_offset
       .or_else(|| self.placed.get(&base_id).map(|placed| placed.offset))
       .or_else(|| self.passed_over.get(&base_id).copied());
-    if let Some(back) = candidate_off
-      .and_then(|base_off| offset.checked_sub(base_off))
-      .and_then(|diff| u32::try_from(diff).ok())
-      .filter(|&back| {
-        back > 0 && self.entries.get(&offset.saturating_sub(u64::from(back))) == Some(&base_id)
-      })
+    if let Some(base_idx) = candidate_off
+      .filter(|&base_off| base_off != offset)
+      .and_then(|base_off| self.entries.index_of(base_off))
+      .filter(|&idx| self.entries.id_at(idx) == Some(base_id))
     {
-      return (raw_len_u32, crc, back, EntryTag::DeltaBack);
+      return (raw_len_u32, crc, base_idx, EntryTag::DeltaBack);
     }
     self.delta_bases.insert(offset, base_id);
     (raw_len_u32, crc, 0, EntryTag::DeltaSpilled)
@@ -893,10 +1020,7 @@ impl Push {
     let (base, external_ref) = match placed.entry_tag {
       EntryTag::Fallback => return None,
       EntryTag::Whole => (None, false),
-      EntryTag::DeltaBack => {
-        let base_off = placed.offset.checked_sub(u64::from(placed.delta_back))?;
-        (Some(*self.entries.get(&base_off)?), false)
-      }
+      EntryTag::DeltaBack => (Some(self.entries.id_at(placed.delta_back)?), false),
       EntryTag::DeltaSpilled => {
         let base_id = *self.delta_bases.get(&placed.offset)?;
         let external =
@@ -1769,11 +1893,7 @@ impl Push {
     let trailer = self
       .pack_len
       .checked_sub(crate::to_u64(self.format.raw_len()))?;
-    let end = self
-      .entries
-      .range(offset.saturating_add(1)..)
-      .next()
-      .map_or(trailer, |(next, _)| *next);
+    let end = self.entries.next_offset_after(offset).unwrap_or(trailer);
     let raw_len = end.checked_sub(offset)?;
     Some((offset, raw_len))
   }
@@ -1787,7 +1907,7 @@ impl Push {
     match representation {
       crate::entry::Representation::Whole(_) => Some((None, false)),
       crate::entry::Representation::OfsDelta { base } => {
-        Some((Some(*self.entries.get(&base)?), false))
+        Some((Some(*self.entries.get(base)?), false))
       }
       crate::entry::Representation::RefDelta { base } => {
         let external = !self.placed.contains_key(&base) && !self.passed_over.contains_key(&base);
@@ -1937,7 +2057,7 @@ impl Push {
     self.commit_parents = Vec::new();
     self.shedding.tags = core::mem::take(&mut self.tags);
     self.shedding.placed = core::mem::take(&mut self.placed);
-    self.shedding.entries = core::mem::take(&mut self.entries);
+    self.shedding.entries = core::mem::take(&mut self.entries).into_vec();
     self.shedding.passed_over = core::mem::take(&mut self.passed_over);
     self.shedding.delta_bases = core::mem::take(&mut self.delta_bases);
     self.shedding.large_raw_lens = core::mem::take(&mut self.large_raw_lens);
@@ -1961,7 +2081,7 @@ impl Push {
     self.pack_len = 0;
     self.pack_header_len = 0;
     self.placed = BTreeMap::new();
-    self.entries = BTreeMap::new();
+    self.entries = PackEntries::default();
     self.passed_over = BTreeMap::new();
     self.delta_bases = BTreeMap::new();
     self.large_raw_lens = BTreeMap::new();
@@ -1994,8 +2114,8 @@ impl Push {
   }
 
   /// Keeps the positions its stage gave, which its landing took, to be freed with the rest it gave up ([`Shedding`]).
-  pub(crate) fn shed_positions(&mut self, positions: BTreeMap<ObjectId, u64>) {
-    self.shedding.positions = positions;
+  pub(crate) fn shed_positions(&mut self, positions: PositionMap) {
+    self.shedding.positions = Some(positions.into_iter());
   }
 
   /// The rows staged, if the push was staged.
@@ -2039,7 +2159,7 @@ impl Push {
       }
       self.pack_len = 0;
       self.pack_header_len = 0;
-      self.entries = BTreeMap::new();
+      self.entries = PackEntries::default();
       self.passed_over = BTreeMap::new();
       self.delta_bases = BTreeMap::new();
       self.large_raw_lens = BTreeMap::new();
@@ -3303,5 +3423,92 @@ mod tests {
     push.abandon(&mut store).unwrap();
     repo.release(&mut store).unwrap();
     assert_eq!((store.used(), store.charged()), (0, 0));
+  }
+
+  /// Wave-6 `PackEntries` & zero-alloc `rows::encode_parts_into` parity gate:
+  /// Do: insert entries in-order, out-of-order, and duplicate-offset into `PackEntries`, and
+  /// compare `rows::encode_parts_into` against `rows::encode` across whole, packed, commit, and
+  /// tag rows.
+  /// Expect: stable `u32` indices resolve every base id in O(1), `next_offset_after` matches the
+  /// exact sorted successor regardless of arrival order, and `encode_parts_into` produces
+  /// byte-identical payloads to `encode`.
+  #[test]
+  fn w6_pack_entries_out_of_order_and_rows_encode_parts_parity() {
+    use super::super::rows::{CommitRow, ObjectRow, PackedRow, encode, encode_parts_into};
+    use super::PackEntries;
+
+    let id_a = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"a").unwrap();
+    let id_b = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"b").unwrap();
+    let id_c = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, b"c").unwrap();
+    let mut entries = PackEntries::default();
+    entries.insert(100, id_a);
+    entries.insert(300, id_c);
+    entries.insert(200, id_b);
+    entries.insert(200, id_b);
+    assert_eq!(entries.len(), 3);
+    let idx_a = entries.index_of(100).unwrap();
+    let idx_b = entries.index_of(200).unwrap();
+    assert_eq!(entries.id_at(idx_a), Some(id_a));
+    assert_eq!(entries.id_at(idx_b), Some(id_b));
+    assert_eq!(entries.next_offset_after(100), Some(200));
+    assert_eq!(entries.next_offset_after(200), Some(300));
+    assert_eq!(entries.next_offset_after(300), None);
+
+    let rows = [
+      ObjectRow {
+        kind: Kind::Blob,
+        len: 42,
+        position: 7,
+        pack: Some(PackedRow {
+          offset: 100,
+          len: 30,
+          crc: 0xdead_beef,
+          base: Some(3),
+        }),
+        commit: None,
+        tag_target: None,
+      },
+      ObjectRow {
+        kind: Kind::Commit,
+        len: 210,
+        position: 0,
+        pack: None,
+        commit: Some(CommitRow {
+          tree: 1,
+          date: 1_700_000_000,
+          generation: 5,
+          parents: vec![2, 4],
+        }),
+        tag_target: None,
+      },
+      ObjectRow {
+        kind: Kind::Tag,
+        len: 90,
+        position: 9,
+        pack: Some(PackedRow {
+          offset: 200,
+          len: 50,
+          crc: 0x1234_5678,
+          base: None,
+        }),
+        commit: None,
+        tag_target: Some(0),
+      },
+    ];
+    let mut reused = Vec::new();
+    for row in &rows {
+      let commit = row
+        .commit
+        .as_ref()
+        .map(|c| (c.tree, c.date, c.generation, c.parents.as_slice()));
+      encode_parts_into(
+        (row.kind, row.len, row.position),
+        row.pack,
+        commit,
+        row.tag_target,
+        &mut reused,
+      );
+      assert_eq!(reused, encode(row));
+    }
   }
 }

@@ -228,36 +228,68 @@ pub fn position_key(position: u64) -> RowKey {
 
 /// An object row's payload.
 pub fn encode(row: &ObjectRow) -> Vec<u8> {
-  let mark = if row.pack.is_some() { IN_PACK } else { 0 };
-  let mut out = vec![row.kind.pack_number() | mark];
-  for word in [row.len, row.position] {
+  let mut out = Vec::new();
+  encode_into(row, &mut out);
+  out
+}
+
+/// Encodes `row` into `out` (clearing `out` first), reusing `out`'s allocation across objects.
+pub fn encode_into(row: &ObjectRow, out: &mut Vec<u8>) {
+  let commit = row.commit.as_ref().map(|commit| {
+    (
+      commit.tree,
+      commit.date,
+      commit.generation,
+      commit.parents.as_slice(),
+    )
+  });
+  encode_parts_into(
+    (row.kind, row.len, row.position),
+    row.pack,
+    commit,
+    row.tag_target,
+    out,
+  );
+}
+
+/// Encodes an object row directly from its fields into `out` (clearing `out` first) without
+/// allocating an intermediate [`ObjectRow`] or parent `Vec`.
+pub fn encode_parts_into(
+  (kind, len, position): (Kind, u64, u64),
+  pack: Option<PackedRow>,
+  commit: Option<(u64, u64, u64, &[u64])>,
+  tag_target: Option<u64>,
+  out: &mut Vec<u8>,
+) {
+  out.clear();
+  let mark = if pack.is_some() { IN_PACK } else { 0 };
+  out.push(kind.pack_number() | mark);
+  for word in [len, position] {
     out.extend_from_slice(&word.to_le_bytes());
   }
-  if let Some(pack) = row.pack {
+  if let Some(pack) = pack {
     let base = pack.base.map_or(0, |base| base.saturating_add(1));
     for word in [pack.offset, pack.len, u64::from(pack.crc), base] {
       out.extend_from_slice(&word.to_le_bytes());
     }
   }
-  if let Some(commit) = &row.commit {
-    for word in [commit.tree, commit.date, commit.generation] {
+  if let Some((tree, date, generation, parents)) = commit {
+    for word in [tree, date, generation] {
       out.extend_from_slice(&word.to_le_bytes());
     }
-    let count = u32::try_from(commit.parents.len()).unwrap_or(u32::MAX);
+    let count = u32::try_from(parents.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
-    for parent in commit
-      .parents
+    for parent in parents
       .iter()
       .take(usize::try_from(count).unwrap_or(usize::MAX))
     {
       out.extend_from_slice(&parent.to_le_bytes());
     }
   }
-  if row.kind == Kind::Tag {
-    let target = row.tag_target.map_or(0, |pos| pos.saturating_add(1));
+  if kind == Kind::Tag {
+    let target = tag_target.map_or(0, |pos| pos.saturating_add(1));
     out.extend_from_slice(&target.to_le_bytes());
   }
-  out
 }
 
 /// A cursor over a payload's fields, every read checked.
