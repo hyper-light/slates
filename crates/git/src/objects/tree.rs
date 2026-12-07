@@ -1093,7 +1093,7 @@ fn check_backslash_names<'a>(
   })
 }
 
-/// Checks `.`, `..`, `.git*`, and symlink-only special names with a single first-byte dispatch.
+/// Checks `.`, `..`, `.git*`, and symlink-only special names via [`dotgit::maybe_dotgit_family`].
 #[inline]
 fn check_special_names<'a>(
   entry: &Entry<'a>,
@@ -1101,12 +1101,10 @@ fn check_special_names<'a>(
   (checked, admission): (&mut Checked<'a>, &mut Admission),
 ) -> Result<(), PastAdmission> {
   let name = entry.name;
-  let maybe_dotgit = match name.first().copied().unwrap_or(0) {
-    b'.' => check_dot_prefix(name, flags),
-    b'g' | b'G' => dotgit::maybe_dotgit_after_g(name),
-    b'~' => name.len() >= dotgit::SHORT_NAME_BASE,
-    byte => !byte.is_ascii(),
-  };
+  if name.first() == Some(&b'.') {
+    check_dot_or_dotdot(name, flags);
+  }
+  let maybe_dotgit = dotgit::maybe_dotgit_family(name);
   if maybe_dotgit {
     check_dotgit_names(entry, flags, (checked, admission))?;
   }
@@ -1116,18 +1114,14 @@ fn check_special_names<'a>(
   Ok(())
 }
 
-/// Checks `.` and `..` on dot-prefixed names and returns whether full `.git*` checks are needed.
+/// Flags `.` and `..` entries on dot-prefixed names.
 #[cold]
-fn check_dot_prefix(name: &[u8], flags: &mut Flags) -> bool {
+fn check_dot_or_dotdot(name: &[u8], flags: &mut Flags) {
   if name == b"." {
     flags.set(FLAG_DOT);
-    return false;
-  }
-  if name == b".." {
+  } else if name == b".." {
     flags.set(FLAG_DOTDOT);
-    return false;
   }
-  dotgit::maybe_dotgit_after_dot(name)
 }
 
 /// Checks symlink-only special dotfiles (`.gitignore`, `.mailmap`).

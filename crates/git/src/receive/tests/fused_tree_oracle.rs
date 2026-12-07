@@ -202,6 +202,169 @@ fn fused_verify_unpacked_group_matches_two_pass_reference_across_edge_cases() {
   }
 }
 
+/// Builds a valid sorted tree with entries `start..end` (`f00`..`f99`) and distinct raw digests.
+fn make_indexed_tree(range: core::ops::Range<u8>, format: ObjectFormat) -> Vec<u8> {
+  let mut out = Vec::new();
+  for idx in range {
+    let name = format!("f{idx:02}");
+    out.extend_from_slice(&make_entry(b"100644", name.as_bytes(), idx + 1, format));
+  }
+  out
+}
+
+/// Runs `verify_unpacked_group`, asserts zero `fsck_refusal` on every item, releases admission
+/// holds, and returns `(malformed, trees_covered, unique_target_count)`.
+fn run_clean_dedup_group(
+  format: ObjectFormat,
+  room: u64,
+  objects: &[(Kind, Vec<u8>)],
+) -> (bool, usize, usize) {
+  let mut adm = Admission::new(u64::MAX);
+  let group = verify_unpacked_group(format, room, to_unverified(objects, &mut adm));
+  for item in group.items {
+    assert_eq!(item.outcome.as_ref().unwrap().fsck_refusal, None);
+    adm.release(item.hold);
+  }
+  (
+    group.trees.malformed,
+    group.trees.trees_covered,
+    group.trees.targets_vec().len(),
+  )
+}
+
+/// Verifies `LocalTargetDedup` exact 50% load boundary (`32` unique + duplicates inside 64 slots)
+/// vs `33rd` unique target triggering `64 -> 128` rehash overflow for one [`ObjectFormat`].
+fn assert_load_and_rehash_boundary(format: ObjectFormat) {
+  let item_bytes = u64::try_from(1 + format.raw_len()).unwrap();
+  let exact_64_cap = 64 * item_bytes + 64 * 4;
+  let room_64 = exact_64_cap * 4;
+  let room_128 = (exact_64_cap + 64 * 4) * 4;
+
+  let tree_32 = make_indexed_tree(0..32, format);
+  let tree_32_dups = make_indexed_tree(0..32, format);
+  let tree_33rd = make_indexed_tree(32..33, format);
+
+  let fits = vec![
+    (Kind::Tree, tree_32.clone()),
+    (Kind::Tree, tree_32_dups.clone()),
+  ];
+  assert_eq!(
+    run_clean_dedup_group(format, room_64, &fits),
+    (false, 2, 32),
+    "{format:?}"
+  );
+
+  let overflows = vec![
+    (Kind::Tree, tree_32),
+    (Kind::Tree, tree_32_dups),
+    (Kind::Tree, tree_33rd),
+  ];
+  let (malformed, _, unique_count) = run_clean_dedup_group(format, room_64, &overflows);
+  assert!(malformed, "{format:?}");
+  assert_eq!(unique_count, 0, "{format:?}");
+
+  // Non-vacuity: adding the exact 64 extra `u32` slots (`+256 B`) lets the 33rd target rehash.
+  assert_eq!(
+    run_clean_dedup_group(format, room_128, &overflows),
+    (false, 3, 33),
+    "{format:?}"
+  );
+}
+
+/// W9 P4 boundary test: checks `LocalTargetDedup` at exact 50% load (`32` unique + duplicates
+/// fitting in `room = exact_64_cap * 4`) and overflow when the 33rd unique triggers `64 -> 128`
+/// rehashing, across both SHA-1 and SHA-256.
+#[test]
+fn local_target_dedup_respects_50_percent_load_and_rehash_cap_boundary() {
+  for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+    assert_load_and_rehash_boundary(format);
+  }
+}
+
+/// Verifies `tree::fsck_each` propagates `PastAdmission` identically to `tree::fsck` for one
+/// [`ObjectFormat`] across `.gitmodules`, `.gitattributes`, and ordering candidate stack charges.
+fn assert_fsck_each_past_admission(format: ObjectFormat) {
+  let one_ref_bytes = u64::try_from(core::mem::size_of::<&[u8]>()).unwrap();
+
+  let with_gitmodules = [
+    make_entry(b"100644", b"!", 0x11, format),
+    make_entry(b"100644", b".gitmodules", 0x22, format),
+  ]
+  .concat();
+  let mut visited = 0_usize;
+  let got = tree::fsck_each(
+    &with_gitmodules,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(0),
+    |_| visited += 1,
+  );
+  let expected = tree::fsck(
+    &with_gitmodules,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(0),
+  );
+  assert_eq!(got, expected);
+  assert!(got.is_err());
+  assert_eq!(visited, 1);
+
+  let both_special = [
+    make_entry(b"100644", b".gitattributes", 0x33, format),
+    make_entry(b"100644", b".gitmodules", 0x44, format),
+  ]
+  .concat();
+  let mut visited_one = 0_usize;
+  let got_one = tree::fsck_each(
+    &both_special,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(one_ref_bytes),
+    |_| visited_one += 1,
+  );
+  let expected_one = tree::fsck(
+    &both_special,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(one_ref_bytes),
+  );
+  assert_eq!(got_one, expected_one);
+  assert!(got_one.is_err());
+  assert_eq!(visited_one, 1);
+
+  let prefix_candidate = [
+    make_entry(b"100644", b"foo", 0x55, format),
+    make_entry(b"100644", b"foo-a", 0x66, format),
+  ]
+  .concat();
+  let mut visited_cand = 0_usize;
+  let got_cand = tree::fsck_each(
+    &prefix_candidate,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(0),
+    |_| visited_cand += 1,
+  );
+  let expected_cand = tree::fsck(
+    &prefix_candidate,
+    format,
+    Strictness::Strict,
+    &mut Admission::new(0),
+  );
+  assert_eq!(got_cand, expected_cand);
+  assert!(got_cand.is_err());
+  assert_eq!(visited_cand, 2);
+}
+
+/// W9 P4 admission test: verifies `tree::fsck_each` propagates `PastAdmission` identically to
+/// `tree::fsck` on `.gitmodules`, `.gitattributes`, and ordering candidate-stack charges.
+#[test]
+fn tree_fsck_each_propagates_past_admission_identically_to_fsck() {
+  for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+    assert_fsck_each_past_admission(format);
+  }
+}
+
 /// Strategy generating a small worker group of sorted/unsorted/special trees.
 fn tree_group_strategy() -> impl Strategy<Value = Vec<(Kind, Vec<u8>)>> {
   let tree = proptest::collection::vec((0_u8..7, 0_u8..8, 1_u8..12), 0..6).prop_map(|entries| {

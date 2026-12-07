@@ -36,12 +36,17 @@
 //! The first rule broken in the delta's order is the refusal, and a copy past both the source's end and the target's is
 //! `CopyOutsideSource`.
 //!
-//! **Bounds, none of them a literal.** Applying walks the delta twice: once to check every instruction against the
-//! source and the target's declared size, making nothing, and once to make the target, after [`apply`] has charged all
-//! of its bytes to the admission. So a delta naming a target its instructions do not make, or one larger than its
-//! request was admitted, is refused before a byte of it is allocated; and an allocation the system refuses is refused by
-//! kind (`AllocationRefused`), never a panic. The format bounds each instruction: an insert's 127 bytes, a copy's
-//! 24-bit size within the source.
+//! **Bounds, none of them a literal.** [`apply_to`] walks the delta twice: once to check every instruction against the
+//! source and the target's declared size, making nothing, and once to emit into `out`. [`apply`] and [`apply_into`]
+//! replay in a single checked pass when `sizes.target` fits within `min(admission.left(), source.len() + delta.len())`
+//! (or within the caller buffer's existing capacity and `admission.left()`), charging `admission` only after every
+//! instruction validates and reaches the declared size exactly; if single-pass replay fails after growing `target`, the
+//! newly grown buffer is dropped immediately so no uncharged heap capacity is retained. Amplifying deltas past
+//! `source.len() + delta.len()` (without existing capacity), targets past `admission.left()`, or failed
+//! pre-reservations fall back to the two-pass check-then-charge-then-allocate path, preserving exact refusal precedence
+//! without unverified amplification allocations; and an allocation the system refuses is refused by kind
+//! (`AllocationRefused`), never a panic. The format bounds each instruction: an insert's 127 bytes, a copy's 24-bit
+//! size within the source.
 
 use crate::out::Out;
 use crate::{Admission, PastAdmission, to_u64};
@@ -433,9 +438,14 @@ pub fn apply_to(source: &[u8], delta: &[u8], out: &mut impl Out) -> Result<Sizes
   Ok(sizes)
 }
 
-/// Rebuilds the target `delta` makes from `source`: checked whole first, then its declared size charged to `admission`,
-/// then made in memory reserved once. Refused, nothing charged or allocated, for a delta that is not one for this
-/// source or a target past the admission; refused by kind, the charge kept, if the system will not give the memory.
+/// Rebuilds the target `delta` makes from `source`, charging its declared size to `admission`.
+///
+/// Replays in a single checked pass into a bounded pre-reservation up to `min(admission.left(),
+/// source.len() + delta.len())` and drops any newly grown buffer on refusal with nothing charged;
+/// larger amplifying targets or targets past `admission.left()` use the two-pass check-first path.
+/// Refused, nothing charged, for a delta that is not one for this source or a target past the
+/// admission; refused by kind (`AllocationRefused`), the charge kept, if the system will not give
+/// the memory.
 pub fn apply(source: &[u8], delta: &[u8], admission: &mut Admission) -> Result<Vec<u8>, Refusal> {
   let mut target = Vec::new();
   apply_into(source, delta, admission, &mut target)?;
@@ -444,7 +454,8 @@ pub fn apply(source: &[u8], delta: &[u8], admission: &mut Admission) -> Result<V
 
 /// [`apply`] into `target`, a buffer its caller reuses delta after delta (a push's intake, main 01a20182's ruling of
 /// 2026-11-28 01:23: one buffer an object was 2.3 GB made and freed for git/git v2.0.0): emptied, grown only where the
-/// target is longer than any before, then made. Refused as [`apply`] is, `target` then empty.
+/// target is longer than any before, then made. On any refusal, `target` is empty, nothing is charged, and any single-pass
+/// buffer growth past the caller's prior capacity is dropped immediately rather than retained uncharged.
 pub fn apply_into(
   source: &[u8],
   delta: &[u8],
@@ -460,32 +471,56 @@ pub fn apply_into(
       source: source_len,
     });
   }
+  let prev_cap = target.capacity();
   let input_bound = source_len.saturating_add(to_u64(delta.len()));
   if sizes.target <= admission.left()
     && let Ok(len) = usize::try_from(sizes.target)
-    && (target.capacity() >= len || sizes.target <= input_bound)
+    && (prev_cap >= len || sizes.target <= input_bound)
     && target.try_reserve_exact(len).is_ok()
   {
-    return apply_single_pass(source, delta, start, sizes.target, admission, target);
+    let plan = SinglePassPlan {
+      start,
+      target_len: sizes.target,
+      prev_cap,
+    };
+    return apply_single_pass(source, delta, plan, admission, target);
   }
   apply_into_two_pass(source, delta, admission, target)
 }
 
+/// Parameters for [`apply_single_pass`], capturing the instruction offset, declared length, and the
+/// caller buffer's pre-reservation capacity so any error drops uncharged growth.
+struct SinglePassPlan {
+  start: usize,
+  target_len: u64,
+  prev_cap: usize,
+}
+
 /// Single-pass checked delta replay into pre-reserved `target`, charging `admission` only after
-/// every instruction validates and reaches `target_len` exactly.
+/// every instruction validates and reaches `plan.target_len` exactly, and dropping any growth past
+/// `plan.prev_cap` on error so no uncharged heap capacity is retained.
 fn apply_single_pass(
   source: &[u8],
   delta: &[u8],
-  start: usize,
-  target_len: u64,
+  plan: SinglePassPlan,
   admission: &mut Admission,
   target: &mut Vec<u8>,
 ) -> Result<(), Refusal> {
-  if let Err(refusal) = apply_instructions_into(source, delta, start, target_len, target) {
-    target.clear();
+  let outcome = apply_instructions_into(source, delta, plan.start, plan.target_len, target)
+    .and_then(|()| {
+      admission
+        .charge(plan.target_len)
+        .map_err(Refusal::PastAdmission)
+    });
+  if let Err(refusal) = outcome {
+    if target.capacity() > plan.prev_cap {
+      *target = Vec::new();
+    } else {
+      target.clear();
+    }
     return Err(refusal);
   }
-  admission.charge(target_len).map_err(Refusal::PastAdmission)
+  Ok(())
 }
 
 /// Two-pass checked replay used when `sizes.target` exceeds `admission`, exceeds `source + delta`
@@ -752,6 +787,75 @@ mod w9_oracle_tests {
     assert_malformed_precedence_and_clear(source);
   }
 
+  /// Builds the malformed 9-byte delta claiming `65_536` target bytes against a `65_536`-byte
+  /// source and failing at byte 8 on the reserved opcode `0x00`.
+  fn malformed_nine_byte_delta() -> Vec<u8> {
+    let mut bad = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 65_536,
+        target: 65_536,
+      },
+      &mut bad,
+    );
+    write_insert(b"x", &mut bad);
+    bad.push(0x00);
+    assert_eq!(bad.len(), 9);
+    bad
+  }
+
+  /// Verifies a pre-sized reuse buffer drops uncharged growth past `prev_cap` on error while
+  /// preserving already-admitted capacity when the failing delta fits within `prev_cap`.
+  fn assert_pre_sized_reuse_capacity_policy(source: &[u8], bad_large: &[u8], budget: u64) {
+    let mut adm = Admission::new(budget);
+    let mut grown_reuse = Vec::with_capacity(64);
+    let small_cap = grown_reuse.capacity();
+    grown_reuse.extend_from_slice(b"prior");
+    let err = apply_into(source, bad_large, &mut adm, &mut grown_reuse).unwrap_err();
+    assert_eq!(err, Refusal::Reserved { at: 8 });
+    assert!(grown_reuse.is_empty());
+    assert!(grown_reuse.capacity() <= small_cap);
+    assert_eq!(adm.left(), budget);
+
+    let mut kept_reuse = Vec::with_capacity(64);
+    let kept_cap = kept_reuse.capacity();
+    let mut small_bad = Vec::new();
+    write_sizes(
+      Sizes {
+        source: 65_536,
+        target: 32,
+      },
+      &mut small_bad,
+    );
+    small_bad.push(0x00);
+    let err = apply_into(source, &small_bad, &mut adm, &mut kept_reuse).unwrap_err();
+    assert!(matches!(err, Refusal::Reserved { .. }));
+    assert!(kept_reuse.is_empty());
+    assert_eq!(kept_reuse.capacity(), kept_cap);
+    assert_eq!(adm.left(), budget);
+  }
+
+  /// W9 P3 regression: a malformed 9-byte delta against a 64 KiB source into a reused `Vec` must
+  /// not retain uncharged heap growth on error (`capacity == prev_cap` when starting empty,
+  /// `capacity <= prev_cap` when growing past an existing buffer, and `capacity == prev_cap` when
+  /// staying within existing capacity).
+  #[test]
+  fn malformed_single_pass_delta_releases_uncharged_capacity_growth() {
+    let source = vec![b'a'; 65_536];
+    let bad_nine_byte = malformed_nine_byte_delta();
+    let budget = 128 * 1024;
+    let mut adm = Admission::new(budget);
+    let mut reuse = Vec::new();
+    let prev_cap = reuse.capacity();
+    let err = apply_into(&source, &bad_nine_byte, &mut adm, &mut reuse).unwrap_err();
+    assert_eq!(err, Refusal::Reserved { at: 8 });
+    assert!(reuse.is_empty());
+    assert_eq!(reuse.capacity(), prev_cap);
+    assert_eq!(adm.left(), budget);
+
+    assert_pre_sized_reuse_capacity_policy(&source, &bad_nine_byte, budget);
+  }
+
   proptest! {
     #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config {
       cases: 1024,
@@ -786,12 +890,14 @@ mod w9_oracle_tests {
       prop_assert_eq!(adm_apply.left(), adm_ref.left());
 
       let mut reuse = Vec::with_capacity(64);
+      let prev_cap = reuse.capacity();
       reuse.extend_from_slice(b"junk");
       let got_into = apply_into(&source, &d, &mut adm_into, &mut reuse).map(|()| reuse.clone());
       prop_assert_eq!(&got_into, &expected);
       prop_assert_eq!(adm_into.left(), adm_ref.left());
       if got_into.is_err() {
         prop_assert!(reuse.is_empty());
+        prop_assert!(reuse.capacity() <= prev_cap);
       }
     }
   }

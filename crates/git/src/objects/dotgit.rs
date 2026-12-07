@@ -152,7 +152,7 @@ fn is_ntfs_git(name: &[u8]) -> bool {
 const SHORT_NAME_PREFIX: usize = 6;
 
 /// Format: the characters of an 8.3 short name's base (path.c's fall-back loop, `i < 8`).
-pub(crate) const SHORT_NAME_BASE: usize = 8;
+const SHORT_NAME_BASE: usize = 8;
 
 /// Format: exclusive upper bound of indices (`1..=SHORT_NAME_PREFIX`) where any `g`/`G`-prefixed
 /// NTFS short name (`git~1`, `gitmod~1`, `gi7eba~1`, `g~123456`) must carry its `~` (`path.c`).
@@ -253,7 +253,7 @@ fn fall_back_short_name(name: &[u8], prefix: &[u8; SHORT_NAME_PREFIX]) -> Option
 /// Prefilter for a name whose first byte is `.`: returns `true` whenever it can match any
 /// `.git*` special name (`dotgit`, `dotgitmodules`, `dotgitattributes`, `dotgitignore`).
 #[inline]
-pub(crate) fn maybe_dotgit_after_dot(name: &[u8]) -> bool {
+fn maybe_dotgit_after_dot(name: &[u8]) -> bool {
   name
     .get(1)
     .is_some_and(|&second| matches!(second, b'g' | b'G') || !second.is_ascii())
@@ -262,7 +262,7 @@ pub(crate) fn maybe_dotgit_after_dot(name: &[u8]) -> bool {
 /// Prefilter for a name whose first byte is `g` or `G`: returns `true` whenever it can match an
 /// NTFS short name for `.git`, `.gitmodules`, `.gitattributes`, or `.gitignore`.
 #[inline]
-pub(crate) fn maybe_dotgit_after_g(name: &[u8]) -> bool {
+fn maybe_dotgit_after_g(name: &[u8]) -> bool {
   name.len() >= NTFS_GIT_SHORT_LEN
     && name
       .get(1)
@@ -280,9 +280,8 @@ pub(crate) fn maybe_dotgit_after_g(name: &[u8]) -> bool {
 /// `gitmod~1..4`, `gitatt~1..4`, `gitign~1..4`, and fallback prefixes `gi7eba`/`gi7d29`/`gi250a`)
 /// all have length `>= 5`, byte 1 in `{i, I, ~}`, and a `~` within bytes `1..7`; and `~`-prefixed
 /// fallback short names require length `>= 8`.
-#[cfg(test)]
 #[inline]
-pub(crate) fn maybe_dotgit_family(name: &[u8]) -> bool {
+pub(super) fn maybe_dotgit_family(name: &[u8]) -> bool {
   let Some(&first) = name.first() else {
     return false;
   };

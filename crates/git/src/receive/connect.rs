@@ -303,6 +303,20 @@ fn hash_target_bytes(kind: Kind, raw: &[u8]) -> u64 {
   mixed ^ (mixed >> u32::BITS)
 }
 
+/// Masks a 64-bit hash to a power-of-two table slot (`mask == table_len - 1`) before narrowing to
+/// `W`, so 32-bit (`i686`) targets spread across all slots instead of collapsing hashes with
+/// non-zero upper 32 bits onto slot `0`.
+#[inline]
+fn hash_slot_as<W: TryFrom<u64> + Default>(hash: u64, mask: u64) -> W {
+  W::try_from(hash & mask).unwrap_or_default()
+}
+
+/// Maps a 64-bit target hash onto a `usize` open-addressed slot (`mask == table_len - 1`).
+#[inline]
+fn hash_slot(hash: u64, mask: usize) -> usize {
+  hash_slot_as(hash, crate::to_u64(mask))
+}
+
 /// Probes `table` for a SHA-1 `(kind, raw)` target without constructing an [`ObjectId`].
 #[inline]
 fn probe_raw_sha1(
@@ -313,7 +327,7 @@ fn probe_raw_sha1(
   hash: u64,
 ) -> Option<(usize, bool)> {
   let mask = table.len().checked_sub(1)?;
-  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+  let mut slot = hash_slot(hash, mask);
   for _ in 0..table.len() {
     let entry = *table.get(slot)?;
     if entry == 0 {
@@ -341,7 +355,7 @@ fn probe_raw_sha256(
   hash: u64,
 ) -> Option<(usize, bool)> {
   let mask = table.len().checked_sub(1)?;
-  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+  let mut slot = hash_slot(hash, mask);
   for _ in 0..table.len() {
     let entry = *table.get(slot)?;
     if entry == 0 {
@@ -385,7 +399,7 @@ fn probe_raw_slot(
 fn probe_slot(table: &[u32], targets: &TargetStore, target: TreeTarget) -> Option<(usize, bool)> {
   let mask = table.len().checked_sub(1)?;
   let hash = hash_target_bytes(target.kind, target.id.as_bytes());
-  let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+  let mut slot = hash_slot(hash, mask);
   for _ in 0..table.len() {
     let entry = *table.get(slot)?;
     if entry == 0 {
@@ -409,7 +423,7 @@ fn rehash_table(targets: &TargetStore, new_slots: usize) -> Option<Vec<u32>> {
   for idx in 0..targets.len() {
     let code = u32::try_from(idx.saturating_add(1)).ok()?;
     let hash = targets.hash_at(idx)?;
-    let mut slot = usize::try_from(hash).unwrap_or(0) & mask;
+    let mut slot = hash_slot(hash, mask);
     for _ in 0..new_slots {
       let cell = table.get_mut(slot)?;
       if *cell == 0 {
@@ -1845,4 +1859,110 @@ fn tree_edges_raw(
     }
   }
   Ok(whole)
+}
+
+#[cfg(test)]
+mod hash_slot_tests {
+  use std::collections::BTreeSet;
+
+  use super::{
+    Sha1Target, Sha256Target, TargetStore, TreeTarget, hash_slot, hash_slot_as, hash_target_bytes,
+    probe_raw_sha1, probe_raw_sha256, probe_slot, rehash_table,
+  };
+  use crate::object_name::{Kind, MAX_RAW_LEN, ObjectFormat, ObjectId, SHA1_RAW_LEN};
+
+  /// W9 P3 regression: verifies 64-bit-to-masked-slot narrowing masks BEFORE `TryFrom<u64>` so
+  /// 32-bit (`i686`, modeled via `W = u32`) builds spread hashes with non-zero upper 32 bits
+  /// across table slots rather than collapsing them onto slot `0`.
+  #[test]
+  fn hash_slot_preserves_masked_low_bits_for_high_64bit_hashes_and_32bit_targets() {
+    let cases = [
+      (0xdead_beef_0000_002a_u64, 63_u64, 0x2a_u32),
+      (u64::MAX, 63, 63),
+      ((1_u64 << 63) | 0x15, 127, 0x15),
+      ((1_u64 << 32) | 0x07, 4095, 0x07),
+      (0xffff_ffff_8000_0001_u64, u64::from(u32::MAX), 0x8000_0001),
+      (0x1234_5678_9abc_def0_u64, 0, 0),
+    ];
+    for (hash, mask, expected) in cases {
+      assert_eq!(hash_slot_as::<u32>(hash, mask), expected);
+      assert_eq!(
+        hash_slot(hash, usize::try_from(mask).unwrap()),
+        usize::try_from(expected).unwrap()
+      );
+    }
+
+    let mut high_bit_count = 0_usize;
+    let mut slots_32 = BTreeSet::new();
+    for seed in 1_u8..=64 {
+      let mut raw = [seed; SHA1_RAW_LEN];
+      raw[0] = seed.wrapping_mul(37);
+      let hash = hash_target_bytes(Kind::Blob, &raw);
+      if hash > u64::from(u32::MAX) {
+        high_bit_count += 1;
+      }
+      let slot_32 = hash_slot_as::<u32>(hash, 63);
+      let slot_host = hash_slot(hash, 63);
+      assert_eq!(usize::try_from(slot_32).unwrap(), slot_host);
+      slots_32.insert(slot_32);
+    }
+    // Non-vacuity: nearly all 64-bit mixed hashes exceed u32::MAX and still spread across slots.
+    assert!(high_bit_count >= 50);
+    assert!(slots_32.len() >= 24);
+  }
+
+  /// W9 P3 regression: verifies `rehash_table`, `probe_raw_sha1`, `probe_raw_sha256`, and
+  /// `probe_slot` agree on exact `hash_slot` placement for both SHA-1 and SHA-256 targets.
+  #[test]
+  fn table_probe_and_rehash_sites_agree_on_masked_slot_placement() {
+    let raw1 = [0x5a_u8; SHA1_RAW_LEN];
+    let hash1 = hash_target_bytes(Kind::Blob, &raw1);
+    let expected_slot1 = hash_slot(hash1, 63);
+    let target1 = TreeTarget {
+      kind: Kind::Blob,
+      id: ObjectId::from_bytes(ObjectFormat::Sha1, &raw1).unwrap(),
+    };
+    let store1 = TargetStore::Sha1(vec![Sha1Target {
+      kind: Kind::Blob,
+      bytes: raw1,
+    }]);
+    let table1 = rehash_table(&store1, 64).unwrap();
+    assert_eq!(table1[expected_slot1], 1);
+    assert_eq!(
+      probe_slot(&table1, &store1, target1),
+      Some((expected_slot1, true))
+    );
+    let TargetStore::Sha1(ref items1) = store1 else {
+      panic!("expected Sha1 store");
+    };
+    assert_eq!(
+      probe_raw_sha1(&table1, items1, Kind::Blob, &raw1, hash1),
+      Some((expected_slot1, true))
+    );
+
+    let raw256 = [0xa5_u8; MAX_RAW_LEN];
+    let hash256 = hash_target_bytes(Kind::Tree, &raw256);
+    let expected_slot256 = hash_slot(hash256, 63);
+    let target256 = TreeTarget {
+      kind: Kind::Tree,
+      id: ObjectId::from_bytes(ObjectFormat::Sha256, &raw256).unwrap(),
+    };
+    let store256 = TargetStore::Sha256(vec![Sha256Target {
+      kind: Kind::Tree,
+      bytes: raw256,
+    }]);
+    let table256 = rehash_table(&store256, 64).unwrap();
+    assert_eq!(table256[expected_slot256], 1);
+    assert_eq!(
+      probe_slot(&table256, &store256, target256),
+      Some((expected_slot256, true))
+    );
+    let TargetStore::Sha256(ref items256) = store256 else {
+      panic!("expected Sha256 store");
+    };
+    assert_eq!(
+      probe_raw_sha256(&table256, items256, Kind::Tree, &raw256, hash256),
+      Some((expected_slot256, true))
+    );
+  }
 }
