@@ -1515,3 +1515,165 @@ fn upcoming_texts_with_index_descends_subdirs_in_exact_dfs_order() {
     "no-index upcoming_texts must stop at /trunk/dir/ instead of prefetching later sibling /trunk/script.sh"
   );
 }
+
+/// Advances a fresh direct-update checkout drive of `/trunk` at `rev` until `/trunk` enters `Targets`.
+fn drive_checkout_to_trunk_targets(index: &Index, green: &Green, rev: Revision) -> Drive {
+  let locks = LockTable::new();
+  let sources = Sources {
+    index,
+    repository: green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut report = trunk_report(rev, rev, false);
+  report.target_info.start_empty = true;
+  let mut drive = Drive::new(report, b"u").with_direct_updates(true);
+  while !matches!(drive.next(&sources, 1), Next::Ended) {
+    let at_targets = drive.frames.iter().any(|f| {
+      matches!(f, Frame::Directory(d) if d.t_path == "/trunk" && d.phase == DirectoryPhase::Targets)
+    });
+    if at_targets {
+      break;
+    }
+  }
+  drive
+}
+
+/// Builds a mixed `/trunk/sub` history of `count` entries alternating subdirs-with-files and files,
+/// returning `(history_script, expected_dfs_paths)`.
+fn mixed_subdir_history(count: usize) -> (String, Vec<String>) {
+  let date = "2026-01-01T00:00:01.000000Z";
+  let mut hist = format!("\nrevision alice {date}\nmkdir trunk\nmkdir trunk/sub\n");
+  let mut paths = Vec::with_capacity(count);
+  for idx in 0..count {
+    if idx % 2 == 0 {
+      hist.push_str(&format!(
+        "mkdir trunk/sub/e{idx:02}\nput trunk/sub/e{idx:02}/inner.txt body-{idx}\\n\n"
+      ));
+      paths.push(format!("/trunk/sub/e{idx:02}/inner.txt"));
+    } else {
+      hist.push_str(&format!("put trunk/sub/e{idx:02} body-{idx}\\n\n"));
+      paths.push(format!("/trunk/sub/e{idx:02}"));
+    }
+  }
+  (hist, paths)
+}
+
+/// W6-SVN R1 (`UpcomingCollector` linear B-tree listing across empty subdirs and chunk refills):
+/// Do run `upcoming_texts_with_index` over `/trunk/sub` containing `UPCOMING_SCAN_CEILING` (256)
+/// empty subdirectories plus a trailing file, and also over a mixed directory larger than
+/// `LIST_STEP` (20 entries alternating subdirs-with-files and files). Expect: the 256-subdir scan
+/// materializes at most `UPCOMING_SCAN_CEILING` B-tree entries (not `O(UPCOMING_SCAN_CEILING^2)`
+/// = 32,896), and the mixed directory visits every nested and sibling file in exact DFS byte order
+/// across `LIST_STEP` cursor refills.
+#[test]
+fn upcoming_texts_with_index_bounds_btree_reads_across_many_empty_subdirs() {
+  let date = "2026-01-01T00:00:01.000000Z";
+  let mut empty_hist = format!("\nrevision alice {date}\nmkdir trunk\nmkdir trunk/sub\n");
+  for idx in 0..UPCOMING_SCAN_CEILING {
+    empty_hist.push_str(&format!("mkdir trunk/sub/d{idx:03}\n"));
+  }
+  empty_hist.push_str("put trunk/sub/z.txt tail\\n\n");
+  let (index, green) = green::repository_from(&empty_hist);
+  let drive = drive_checkout_to_trunk_targets(&index, &green, 1);
+  let _ = drive.upcoming_texts_with_index(&index, UPCOMING_SCAN_CEILING, u64::MAX);
+  let listed = take_last_upcoming_listed();
+  let scanned = take_last_upcoming_scanned();
+  assert!(
+    listed > 0 && listed <= UPCOMING_SCAN_CEILING,
+    "256 empty subdirs must materialize <= {UPCOMING_SCAN_CEILING} B-tree entries (got {listed})"
+  );
+  assert_eq!(scanned, UPCOMING_SCAN_CEILING);
+
+  // Mixed directory larger than LIST_STEP (20 entries) verifying exact DFS order across chunk refills.
+  let mixed_count = LIST_STEP + 4;
+  let (mixed_hist, expected_paths) = mixed_subdir_history(mixed_count);
+  let (m_index, m_green) = green::repository_from(&mixed_hist);
+  let m_drive = drive_checkout_to_trunk_targets(&m_index, &m_green, 1);
+  let got = m_drive.upcoming_texts_with_index(&m_index, 64, 1 << 20);
+  let m_listed = take_last_upcoming_listed();
+  let expected_ids: Vec<ContentIdentity> = expected_paths
+    .iter()
+    .map(|p| {
+      m_index
+        .node(p, 1)
+        .unwrap()
+        .unwrap()
+        .text()
+        .unwrap()
+        .identity
+    })
+    .collect();
+  assert_eq!(
+    got, expected_ids,
+    "DFS order must hold across LIST_STEP refills"
+  );
+  assert!(
+    m_listed <= mixed_count * 2,
+    "mixed dir must materialize linear B-tree entries (got {m_listed})"
+  );
+}
+
+/// W6-SVN R1 (`Drive::collect_upcoming` encoding gate): Do configure `Drive` for `r5 -> r6` with
+/// `with_encoding(Version::Two, Compression::Lz4).with_direct_updates(true)` and compare against
+/// `with_encoding(Version::Zero, Compression::Stored).with_direct_updates(true)`. Expect: the
+/// compressed `svndiff2` drive still prefetches BOTH base (`r5`) and target (`r6`) text identities
+/// because `peek_file_window_step` only skips base reads for `(Version::Zero, Compression::Stored)`,
+/// whereas the uncompressed `svndiff0/Stored` drive prefetches only the target identity.
+#[test]
+fn upcoming_texts_prefetches_base_and_target_when_direct_updates_uses_compressed_encoding() {
+  let (index, green, _, _) = big_texts();
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &green,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let r5_id = index
+    .node("/trunk/big.txt", 5)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  let r6_id = index
+    .node("/trunk/big.txt", 6)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  assert_ne!(r5_id, r6_id);
+
+  let advance_to_trunk_targets = |encoding: (Version, Compression)| -> Drive {
+    let mut drive = Drive::new(trunk_report(5, 6, false), b"u")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(true);
+    while !matches!(drive.next(&sources, 1), Next::Ended) {
+      let at_targets = drive.frames.iter().any(|f| {
+        matches!(f, Frame::Directory(d) if d.t_path == "/trunk" && d.phase == DirectoryPhase::Targets)
+      });
+      if at_targets {
+        break;
+      }
+    }
+    drive
+  };
+
+  let compressed = advance_to_trunk_targets((Version::Two, Compression::Lz4));
+  let compressed_upcoming = compressed.upcoming_texts_with_index(&index, 16, 1 << 20);
+  assert!(
+    compressed_upcoming.contains(&r5_id) && compressed_upcoming.contains(&r6_id),
+    "svndiff2+LZ4 with direct_updates=true must prefetch BOTH base and target (got {compressed_upcoming:?})"
+  );
+
+  let stored = advance_to_trunk_targets((Version::Zero, Compression::Stored));
+  let stored_upcoming = stored.upcoming_texts_with_index(&index, 16, 1 << 20);
+  assert!(
+    !stored_upcoming.contains(&r5_id) && stored_upcoming.contains(&r6_id),
+    "svndiff0+Stored with direct_updates=true must prefetch target only (got {stored_upcoming:?})"
+  );
+}

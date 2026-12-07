@@ -7865,6 +7865,90 @@ fn release_version_hold(store: &mut slates_vfs::volume::Store, hold: u64) {
   }
 }
 
+/// Grows an admitted bounded volume's byte reservation by `new − old` bytes, whole or not at all
+/// (a shrink is settled after [`Volume::resize`] accepts the lower limit).
+fn grow_byte_reservation(
+  store: &mut slates_vfs::volume::Store,
+  old: u64,
+  new: u64,
+) -> Result<Option<slates_mem::budget::Reservation>, Refusal> {
+  if new <= old {
+    return Ok(None);
+  }
+  store
+    .reserve(new.saturating_sub(old))
+    .map(Some)
+    .map_err(|e| budget_refusal(&e))
+}
+
+/// Settles a bounded volume's byte reservation to `new` bytes once a resize is accepted: any
+/// growth was already reserved before [`Volume::resize`], so only a shrink releases `old − new`
+/// bytes without disturbing the kept claim (safe even under an active pressure hold).
+fn settle_byte_reservation(
+  budget: &mut slates_mem::budget::ShardBudget,
+  old: u64,
+  new: u64,
+) -> slates_mem::budget::Reservation {
+  if new < old {
+    budget.release(slates_mem::budget::Reservation {
+      bytes: old.saturating_sub(new),
+    });
+  }
+  slates_mem::budget::Reservation { bytes: new }
+}
+
+/// Resizes an unpublished bounded [`Admitted`] volume to `new_limit`, updating its byte
+/// reservation, version-slab credit, and volume allowances atomically. On refusal, neither
+/// shard budgets nor `admitted` change.
+pub(crate) fn resize_admitted(
+  state: &mut ShardState,
+  admitted: &mut Admitted,
+  new_limit: u64,
+) -> Result<(), Refusal> {
+  let Some(old_reservation) = admitted.credits.reservation else {
+    return Err(Refusal::Unsupported {
+      feature: "resizing a non-bounded admitted volume".to_owned(),
+    });
+  };
+  if admitted.credits.lock.is_some() || admitted.volume.holds_versions() {
+    return Err(Refusal::Unsupported {
+      feature: "resizing a locked or version-holding admitted volume".to_owned(),
+    });
+  }
+  let size = SizeClass::Bounded { limit: new_limit };
+  let new_allowance = inode_allowance(state, size).max(admitted.volume.inode_usage().0);
+  let old_version = admitted.credits.version.map_or(0, |c| c.slots);
+  let version_grown =
+    grow_version_reservation(&mut state.store.versions, old_version, new_allowance)?;
+  let grown = match grow_byte_reservation(&mut state.store, old_reservation.bytes, new_limit) {
+    Ok(grown) => grown,
+    Err(refusal) => {
+      release_credits(state, None, version_grown, None);
+      return Err(refusal);
+    }
+  };
+  if let Err(e) = admitted.volume.resize(new_limit) {
+    release_credits(state, grown, version_grown, None);
+    return Err(refusal_of_vfs(&e));
+  }
+  let allowed = admitted.volume.set_inode_allowance(new_allowance);
+  let entries = entry_allowance(size).max(admitted.volume.entry_usage().0);
+  let entries_allowed = admitted.volume.set_entry_allowance(entries);
+  admitted.credits.version = Some(settle_version_reservation(
+    &mut state.store.versions,
+    old_version,
+    new_allowance,
+  ));
+  admitted.credits.reservation = Some(settle_byte_reservation(
+    &mut state.store.budget,
+    old_reservation.bytes,
+    new_limit,
+  ));
+  count_kept(state, VOLUME_ALLOWANCE_REFUSED, allowed);
+  count_kept(state, VOLUME_ALLOWANCE_REFUSED, entries_allowed);
+  Ok(())
+}
+
 /// Discards an admitted volume that will not be recorded: its blocks back to the store, its credits back to their
 /// ledgers (a strict volume's locked entitlement with its credit's drop).
 pub(crate) fn discard_admitted(state: &mut ShardState, admitted: Admitted) {

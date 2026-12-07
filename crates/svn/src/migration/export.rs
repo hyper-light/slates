@@ -208,8 +208,9 @@ impl Exporter {
 
   /// Advances one bounded metadata-only sizing step without reading or decompressing any file text
   /// from a [`TextSource`] (`A-955` R3 follow-up #2). Returns `Ok(Some(bytes))` for one revision
-  /// header or changed path (exact byte length for [`Format::Two`], provable tight upper bound for
-  /// [`Format::Three`] via [`max_svndiff0_len`]), or `Ok(None)` when the range is complete.
+  /// header or changed path (exact byte length for [`Format::Two`], provable upper bound for
+  /// [`Format::Three`] via [`max_svndiff0_len`], which can exceed the emitted delta length when
+  /// files share history across revisions), or `Ok(None)` when the range is complete.
   ///
   /// # Errors
   /// [`MigrationRefusal`] matching [`Self::export`] on corrupt records or invalid headers.
@@ -395,12 +396,8 @@ impl Exporter {
       skipped: 0,
     };
     let Some(row) = row else {
-      let skipped = drive.skipped;
       drive.finish()?;
-      let len = u64::try_from(scratch.len())
-        .ok()
-        .and_then(|wrote| wrote.checked_add(skipped))
-        .ok_or(MigrationRefusal::Corrupt)?;
+      let len = u64::try_from(scratch.len()).map_err(|_| MigrationRefusal::Corrupt)?;
       return Ok((true, len));
     };
     drive.step(&row)?;

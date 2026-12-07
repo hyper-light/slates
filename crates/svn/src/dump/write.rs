@@ -88,6 +88,7 @@ enum Then {
 #[derive(Clone, Debug)]
 struct OpenText {
   left: u64,
+  started: bool,
   expected_md5: Option<Md5>,
   expected_sha1: Option<Sha1>,
   digests: Option<Digests>,
@@ -134,7 +135,7 @@ impl Writer {
   /// [`DumpError::OutOfOrder`] when no text or delta section is open at offset 0.
   pub fn skip_text(&mut self) -> Result<u64, DumpError> {
     let left = match &self.state {
-      WriteState::Text(text) => text.left,
+      WriteState::Text(text) if !text.started => text.left,
       WriteState::DeltaHeader(left) => *left,
       _ => return Err(DumpError::OutOfOrder),
     };
@@ -319,6 +320,7 @@ impl Writer {
     }
     out.extend_from_slice(bytes);
     text.left = text.left.saturating_sub(length);
+    text.started = true;
     Ok(())
   }
 
@@ -397,6 +399,7 @@ fn text_state(text: Option<TextSection>) -> Result<WriteState, DumpError> {
       };
       WriteState::Text(Box::new(OpenText {
         left: section.length,
+        started: false,
         expected_md5: section.md5,
         expected_sha1: section.sha1,
         digests,

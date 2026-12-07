@@ -549,14 +549,23 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
     })
   }
 
+  /// Drops any held fetched text piece and reclaims idle shard cache entries when no active
+  /// reader remains (`A-955` R3 follow-up #1, matching `vcs_svn.rs`).
+  fn release_fetched(&mut self) {
+    if let Some(piece) = self.fetched.take() {
+      drop(piece);
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+    }
+  }
+
   /// What a step settles before it answers its call ([`Self::stepped`]): the piece the last wait fetched stays held while
   /// the read goes on, since a call reads only a quantum of the drive's steps in it (goal 93), and goes once its answer
-  /// ended; a refusal the commit's drive answered is named in the daemon's log (the client is told Subversion's words
-  /// alone); and the bases a commit brought back, its own, are given back once none is under way (landed, refused or
-  /// aborted).
+  /// ended (reclaiming any idle cached base texts); a refusal the commit's drive answered is named in the daemon's log
+  /// (the client is told Subversion's words alone); and the bases a commit brought back, its own, are given back once
+  /// none is under way (landed, refused or aborted).
   fn settle_before_step(&mut self) {
     if !self.connection.fetching() {
-      self.fetched = None;
+      self.release_fetched();
     }
     if let Some(refused) = self.connection.take_drive_refused() {
       slates_machine::log_line!(
@@ -575,7 +584,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
   /// bytes it took given back.
   async fn stepped(&mut self, gone: ClientGone<'_>) -> Stepped {
     if let Some(status) = self.exit {
-      self.fetched = None;
+      self.release_fetched();
       self.brought.give_back();
       return exited(status);
     }
@@ -644,15 +653,19 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
   /// Fetches one let-go read piece for the active repository, ending the session if absent.
   async fn fetch_piece(&mut self, wanted: reads::Wanted) {
     // The drive moved on from the piece held to another.
-    self.fetched = None;
+    drop(self.fetched.take());
     let Some(id) = self.opened.as_ref().map(|record| record.id) else {
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
       self.not_held();
       return;
     };
     // A piece the node's store cannot give ends the session: the drive would wait for it again.
     match self.stores.fetch(id, wanted).await {
       Some(piece) => self.fetched = Some(piece),
-      None => self.not_held(),
+      None => {
+        let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+        self.not_held();
+      }
     }
   }
 
@@ -714,6 +727,9 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
 
   /// `consumed` bytes of the input done with: the step that took them, the tunnel's end where one was reached.
   fn consumed(&mut self, consumed: usize) -> Stepped {
+    if self.exit.is_some() {
+      self.release_fetched();
+    }
     let taken = consumed.min(self.input.len());
     self.input.drain(..taken);
     Stepped {
@@ -757,7 +773,7 @@ impl<R: Repositories, V: SvnStores> SvnCommand<R, V> {
         Location::Found(located) => {
           let here = crate::state::with_state(|state| state.shard);
           if here != Some(located.shard) {
-            self.fetched = None;
+            self.release_fetched();
             self.brought.give_back();
             let target = located.shard;
             self.pending_open = Some((found_url, located));

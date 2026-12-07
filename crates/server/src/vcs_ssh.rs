@@ -1699,72 +1699,211 @@ mod svn_reclaim_tests {
 
   use slates_db::HostId;
   use slates_db::catalog::Principal;
-  use slates_svn::reads::Wanted;
+  use slates_svn::report::exchange::Budget;
+  use slates_svn::serve::Limits;
 
   use super::Running;
-  use crate::vcs_store::svn_view::FetchedPiece;
+  use super::site::{ClientGone, Command, Next};
+  use super::svn::{SvnCommand, TunnelBounds};
+  use crate::vcs_http::ShardRepositories;
+  use crate::vcs_store::svn_view::TunnelRecords;
 
   /// Shape: synthetic owner uid for the SSH reclaim test repository.
   const OWNER_UID: u32 = 1;
   /// Shape: generous hang-guard timeout for shard task completion in debug builds.
   const TEST_WAIT: Duration = Duration::from_secs(60);
+  /// Shape: tunnel room large enough for ra_svn handshake and 200 KiB `get-file` reply in tests.
+  const TEST_ROOM: usize = 1 << 20;
+  /// Shape: step limit well past a 200 KiB `get-file` over `SvnCommand`.
+  const MAX_STEPS: usize = 1 << 12;
 
-  /// A-955 R3 follow-up #1 (`svn+ssh` `Running::drop` `reclaim_if_idle` parity): Do hold a
-  /// `FetchedPiece` inside a `Running` command (the wrapper owning `SvnCommand` on the SSH edge),
-  /// drop `Running`, and expect the pinned piece to unpin and `Pieces::cached` retention in
-  /// `ShardBudget` to return to its exact pre-fetch baseline.
+  fn test_command(owner: &Principal) -> SvnCommand<ShardRepositories, TunnelRecords> {
+    let bounds = TunnelBounds {
+      limits: Limits {
+        item_bytes: TEST_ROOM,
+        report_room: TEST_ROOM,
+        most_open: 256,
+      },
+      budget: Budget {
+        room: TEST_ROOM,
+        steps: 256,
+        quantum: None,
+      },
+      commit_room: TEST_ROOM,
+    };
+    SvnCommand::new(ShardRepositories, TunnelRecords, owner, bounds).expect("svn command")
+  }
+
+  /// Drains `cmd`'s stdout/stderr into `out` and steps until `Next::Input` (or `stop_when` fires).
+  async fn drive_command(
+    cmd: &mut SvnCommand<ShardRepositories, TunnelRecords>,
+    out: &mut Vec<u8>,
+    stop_when_pinned: bool,
+  ) -> (Next, usize, u64) {
+    let mut peak_pinned = 0usize;
+    let mut peak_retained = 0u64;
+    for _ in 0..MAX_STEPS {
+      let stepped = cmd.step(ClientGone::never()).await.expect("svn step");
+      let (err, stdout) = cmd.output();
+      assert!(
+        err.is_empty(),
+        "unexpected svnserve stderr: {}",
+        String::from_utf8_lossy(err)
+      );
+      let out_len = stdout.len();
+      out.extend_from_slice(stdout);
+      cmd.sent(0, out_len);
+      let (pinned, retained) =
+        crate::state::with_state(|s| (s.vcs_stores.svn_pieces_held(), s.store.budget.retained()))
+          .unwrap();
+      peak_pinned = peak_pinned.max(pinned);
+      peak_retained = peak_retained.max(retained);
+      if stop_when_pinned && pinned > 0 {
+        return (stepped.next, peak_pinned, peak_retained);
+      }
+      if matches!(stepped.next, Next::Input | Next::Exited(_)) {
+        return (stepped.next, peak_pinned, peak_retained);
+      }
+    }
+    panic!("SvnCommand did not settle within {MAX_STEPS} steps");
+  }
+
+  /// Sends `wire_in` (if non-empty) to `cmd`, drives to `Next::Input`, and asserts `expect` appears in stdout.
+  async fn expect_round(
+    cmd: &mut SvnCommand<ShardRepositories, TunnelRecords>,
+    wire_in: &[u8],
+    expect: &[u8],
+  ) {
+    if !wire_in.is_empty() {
+      cmd.input(wire_in).unwrap();
+    }
+    let mut out = Vec::new();
+    let (next, _, _) = drive_command(cmd, &mut out, false).await;
+    assert!(matches!(next, Next::Input), "session must await client");
+    assert!(out.windows(expect.len()).any(|w| w == expect));
+  }
+
+  /// Handshakes an open `SvnCommand` session for `svn+ssh://127.0.0.1/stored`.
+  async fn handshake(cmd: &mut SvnCommand<ShardRepositories, TunnelRecords>) {
+    expect_round(cmd, b"", b") ) ) ").await;
+    let url = b"svn+ssh://127.0.0.1/stored";
+    let hello = format!(
+      "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) {}:{} ) ",
+      url.len(),
+      std::str::from_utf8(url).unwrap()
+    );
+    expect_round(cmd, hello.as_bytes(), b"EXTERNAL").await;
+    expect_round(cmd, b"( EXTERNAL ( 0: ) ) ", url).await;
+  }
+
+  /// A-955 R3 follow-up #1 (`svn+ssh` `SvnCommand` pre-drop idle reclaim + mid-read `Running::drop`
+  /// reclaim): Do drive a real `SvnCommand<ShardRepositories, TunnelRecords>` through `ra_svn`
+  /// handshake and `get-file` over a 200 KiB stored-only text, keeping the tunnel open in
+  /// `Next::Input`; then drive a second `SvnCommand` inside `Running` until a piece is pinned and
+  /// drop `Running` mid-read. Expect: non-vacuous piece fetches from disk, exact `0`-delta
+  /// `ShardBudget::retained()` and `0` pinned pieces IMMEDIATELY after `get-file` finishes while
+  /// the SSH tunnel remains open (pre-drop), AND exact `0`-delta reclaim when dropped mid-read.
   #[test]
-  fn t_a955_ssh_running_drop_reclaims_cached_svn_piece_retention() {
+  fn t_a955_ssh_svn_command_reclaims_cached_piece_pre_drop_and_on_drop() {
     let bytes = crate::test_store::noise(200 << 10);
     let owner = Principal::Uid {
       host: HostId(0),
       uid: OWNER_UID,
     };
-    let (_store, daemon, id) =
+    let (_store, daemon, _id) =
       crate::test_store::a_text_only_the_store_holds(&owner, "stored", &bytes);
-    let (before_retained, mid_pinned, after_drop) = crate::test_store::run_on_first(
+    let bytes_len = bytes.len();
+    let (before_ret, idle_snap, drop_snap, fetches, wire_len) = crate::test_store::run_on_first(
       &daemon,
       move || async move {
         let before = crate::state::with_state(|s| s.store.budget.retained()).unwrap();
-        let identity = crate::state::with_state(|s| {
-          s.vcs_stores
-            .subversion_records(id)
-            .and_then(|r| r.index().node("/trunk/a.bin", 1).ok().flatten())
-            .and_then(|n| n.text())
-            .map(|t| t.identity)
+        let before_fetches = crate::state::with_state(|s| {
+          s.refusals
+            .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+            .copied()
+            .unwrap_or(0)
         })
-        .flatten()
-        .expect("stored file text identity");
-        let piece = FetchedPiece::fetch(
-          id,
-          Wanted {
-            text: identity,
-            offset: 0,
-          },
-        )
-        .await
-        .expect("fetched piece");
-        let running = Running {
-          command: Some(piece),
-          refusal: Vec::new(),
-          next: super::Next::More,
-          held: false,
-        };
-        let pinned = crate::state::with_state(|s| s.vcs_stores.svn_pieces_held()).unwrap();
-        drop(running);
-        let after =
+        .unwrap();
+
+        // Part 1: complete get-file while the SvnCommand stays alive & open in Next::Input.
+        let mut cmd = test_command(&owner);
+        handshake(&mut cmd).await;
+        cmd
+          .input(b"( get-file ( 11:trunk/a.bin ( 1 ) false true ) ) ")
+          .unwrap();
+        let mut wire = Vec::new();
+        let (next, peak_pinned, peak_retained) = drive_command(&mut cmd, &mut wire, false).await;
+        assert!(
+          matches!(next, Next::Input),
+          "tunnel must stay open in Next::Input"
+        );
+        let after_idle =
           crate::state::with_state(|s| (s.vcs_stores.svn_pieces_held(), s.store.budget.retained()))
             .unwrap();
-        (before, pinned, after)
+        drop(cmd);
+
+        // Part 2: drop Running<SvnCommand> mid-read while a fetched piece is actively pinned.
+        let mut mid_cmd = test_command(&owner);
+        handshake(&mut mid_cmd).await;
+        mid_cmd
+          .input(b"( get-file ( 11:trunk/a.bin ( 1 ) false true ) ) ")
+          .unwrap();
+        let mut partial = Vec::new();
+        let (_, mid_pinned, _) = drive_command(&mut mid_cmd, &mut partial, true).await;
+        let running = Running {
+          command: Some(mid_cmd),
+          refusal: Vec::new(),
+          next: Next::More,
+          held: false,
+        };
+        drop(running);
+        let after_drop =
+          crate::state::with_state(|s| (s.vcs_stores.svn_pieces_held(), s.store.budget.retained()))
+            .unwrap();
+        let fetches = crate::state::with_state(|s| {
+          s.refusals
+            .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap()
+        .saturating_sub(before_fetches);
+        (
+          before,
+          (peak_pinned, peak_retained, after_idle),
+          (mid_pinned, after_drop),
+          fetches,
+          wire.len(),
+        )
       },
       TEST_WAIT,
     );
     daemon.stop();
-    assert_eq!(mid_pinned, 1, "non-vacuity: fetched piece must be pinned");
+    assert!(
+      fetches >= 1,
+      "non-vacuity: get-file must fetch stored pieces"
+    );
+    assert!(
+      wire_len > bytes_len,
+      "get-file must stream full stored payload ({wire_len} <= {bytes_len})"
+    );
+    assert!(
+      idle_snap.0 >= 1 && idle_snap.1 > before_ret,
+      "non-vacuity: get-file must pin & retain cached bytes mid-read ({idle_snap:?} vs {before_ret})"
+    );
     assert_eq!(
-      after_drop,
-      (0, before_retained),
-      "dropping SSH Running<C> must unpin FetchedPiece and reclaim cached retention to baseline"
+      idle_snap.2,
+      (0, before_ret),
+      "open idle SvnCommand must reclaim cached bytes to baseline immediately after get-file finishes (pre-drop)"
+    );
+    assert!(
+      drop_snap.0 >= 1,
+      "non-vacuity: second SvnCommand must hold a pinned piece before Running::drop"
+    );
+    assert_eq!(
+      drop_snap.1,
+      (0, before_ret),
+      "dropping Running<SvnCommand> mid-read must unpin and reclaim cached retention to baseline"
     );
   }
 }

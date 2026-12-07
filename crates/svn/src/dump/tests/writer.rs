@@ -519,3 +519,58 @@ fn a_delta_node_is_written_with_dump_c_s_header_order_and_read_back() {
   );
   assert_eq!(read_whole(&written).unwrap(), events);
 }
+
+/// W6-SVN R1 (`Writer::skip_text` offset-0 contract): Do call `skip_text()` at offset 0 of a whole
+/// text section, then on a second node write partial bytes via `Event::Text` (with a deliberately
+/// mismatched MD5) and call `skip_text()`. Expect: offset-0 `skip_text()` succeeds (`length + 2`),
+/// while post-partial `skip_text()` returns `Err(DumpError::OutOfOrder)` without transitioning out
+/// of the open text section, so completing the text still enforces MD5 verification.
+#[test]
+fn skip_text_refuses_after_partial_text_write() {
+  let (mut writer, mut out) = in_revision_one(Format::Two);
+  writer
+    .write(&Event::Node(change(b"skip-ok", None, whole(5))), &mut out)
+    .unwrap();
+  assert_eq!(writer.skip_text(), Ok(7));
+
+  let expected_wrong_md5 = [1u8; 16];
+  writer
+    .write(
+      &Event::Node(change(
+        b"partial",
+        None,
+        Some(TextSection {
+          delta: None,
+          md5: Some(expected_wrong_md5),
+          sha1: None,
+          length: 5,
+        }),
+      )),
+      &mut out,
+    )
+    .unwrap();
+  writer.write(&Event::Text(b"he"), &mut out).unwrap();
+  let before_skip = out.clone();
+  assert_eq!(writer.skip_text(), Err(DumpError::OutOfOrder));
+  assert_eq!(out, before_skip);
+
+  // Writer stayed in the open text section and still enforces checksum verification at TextEnd.
+  writer.write(&Event::Text(b"llo"), &mut out).unwrap();
+  assert!(matches!(
+    writer.write(&Event::TextEnd, &mut out),
+    Err(DumpError::ChecksumMismatch { .. })
+  ));
+
+  // Even an empty Event::Text marks the text section as started, refusing skip_text().
+  let (mut empty_writer, mut empty_out) = in_revision_one(Format::Two);
+  empty_writer
+    .write(
+      &Event::Node(change(b"empty-started", None, whole(0))),
+      &mut empty_out,
+    )
+    .unwrap();
+  empty_writer
+    .write(&Event::Text(b""), &mut empty_out)
+    .unwrap();
+  assert_eq!(empty_writer.skip_text(), Err(DumpError::OutOfOrder));
+}

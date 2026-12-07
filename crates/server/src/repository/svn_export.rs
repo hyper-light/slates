@@ -20,13 +20,16 @@
 //! budget (`crate::image::sliced`):
 //! 1. The sizing pass (`Exporter::measure_step`) walks revision headers, properties, and index rows in O(rows) without
 //!    reading or decompressing any file text from the store, computing the exact byte length for format 2 and a
-//!    provable tight upper bound (`max_svndiff0_len`) for format 3 so the volume is admitted cleanly (rounded up to
-//!    whole chunks, at least one, §4.5), alongside a canonical BLAKE3 metadata-and-text-identity digest.
+//!    provable upper bound (`max_svndiff0_len`) for format 3 alongside a canonical BLAKE3 metadata-and-text-identity
+//!    digest. Format 2 admits its exact chunk-rounded volume upfront; format 3 admits incrementally by whole chunks
+//!    during the writing pass (capped at the upper bound and live shard budget) and seals to its exact written dump
+//!    length rounded up to whole chunks (at least one, §4.5) before publication.
 //! 2. The writing pass (`Exporter::export`) reads every file fulltext ONCE and writes each revision's records into
-//!    `DUMP_FILE` a copy slice at a time (`DaemonConfig::copy_slice_bytes`), verifying every file's MD5/SHA-1 via
-//!    `dump::Writer` and comparing its canonical metadata-and-text-identity digest and byte length against the sizing
-//!    pass. Any concurrent revision/property/node change is refused `Unpublished`, counted ([`WALKS_DIFFERED`]), and
-//!    nothing is published; ask again. The volume's record, its publication and the request's completion are one atom
+//!    `DUMP_FILE` a copy slice at a time (`DaemonConfig::copy_slice_bytes`), verifying every format 2 file's MD5/SHA-1
+//!    via `dump::Writer` (while format 3 relies on the changeset store's BLAKE3 content integrity) and comparing its
+//!    canonical metadata-and-text-identity digest and byte length against the sizing pass. Any concurrent
+//!    revision/property/node change is refused `Unpublished`, counted ([`WALKS_DIFFERED`]), and nothing is published;
+//!    ask again. The volume's record, its publication and the request's completion are one atom
 //!    (`crate::image::complete`); a refusal discards the volume with its credits.
 
 use slates_db::catalog::{
@@ -168,7 +171,7 @@ pub(crate) struct ExportJob {
   exporter: Option<Exporter>,
   /// The bytes the walk under way measured or wrote.
   length: u64,
-  /// The sizing pass's length (exact for Format 2, tight upper bound for Format 3) and canonical
+  /// The sizing pass's length (exact for Format 2, provable upper bound for Format 3) and canonical
   /// metadata-and-text-identity digest, once it ended.
   measured: Option<(u64, [u8; 32])>,
   /// The records of the revision the second walk made last.
@@ -216,6 +219,58 @@ fn finish_step(state: &mut ShardState, result: Result<bool, Refusal>) -> Result<
     crate::vcs_store::svn_texts::reclaim_if_idle(state);
   }
   result
+}
+
+/// Chunk size of `state`'s content store in bytes (at least 1).
+fn chunk_bytes(state: &ShardState) -> u64 {
+  u64::try_from(state.store.content.chunk_bytes().max(1)).unwrap_or(u64::MAX)
+}
+
+/// Rounds `length` up to whole `chunk`-byte chunks, at least one chunk (§4.5).
+fn chunk_rounded(length: u64, chunk: u64) -> u64 {
+  length.div_ceil(chunk).max(1).saturating_mul(chunk)
+}
+
+/// Refusal when the repository changed between the sizing and writing walks.
+fn walks_differed() -> Refusal {
+  Refusal::Unpublished {
+    reason: "the repository's revisions changed while they were exported: ask again".to_owned(),
+  }
+}
+
+/// Writes one copy-slice piece of `stage[*staged_written..]` into `file` of `admitted`, growing a
+/// format-3 export's bounded admission incrementally by whole chunks up to `measured_len` (an
+/// overshoot means revisions changed between walks and refuses `Unpublished`).
+fn write_staged_piece(
+  state: &mut ShardState,
+  admitted: &mut Admitted,
+  (file, piece, measured_len): (InodeNo, usize, u64),
+  stage: &[u8],
+  (staged_written, written): (&mut usize, &mut u64),
+) -> Result<(), Refusal> {
+  let end = stage.len().min(staged_written.saturating_add(piece));
+  let bytes = stage.get(*staged_written..end).ok_or_else(unreachable)?;
+  let next_written = written.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+  if next_written > measured_len {
+    state.count(WALKS_DIFFERED, 1);
+    return Err(walks_differed());
+  }
+  let needed = chunk_rounded(next_written, chunk_bytes(state));
+  if needed > admitted.volume.capacity_bytes() {
+    crate::verbs::resize_admitted(state, admitted, needed)?;
+  }
+  let wrote = admitted
+    .volume
+    .write(&mut state.store, file, *written, bytes)
+    .map_err(|error| refusal_of_vfs(&error))?;
+  if wrote == 0 {
+    // A write that lands nothing would loop for good: the volume's own refusal, which a short write stands for.
+    return Err(refusal_of_vfs(&slates_vfs::VfsError::NoSpace));
+  }
+  *staged_written = staged_written.saturating_add(wrote);
+  *written = written.saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
+  state.count(PIECES_WRITTEN, 1);
+  Ok(())
 }
 
 impl ExportJob {
@@ -296,14 +351,18 @@ impl ExportJob {
     Ok(true)
   }
 
-  /// Admits the volume sized to the sizing pass (its length rounded up to whole chunks, at least
-  /// one), makes the dump file empty and owned as the root is, and starts the single writing walk.
+  /// Admits the volume (for Format 2 sized to its exact chunk-rounded dump length; for Format 3
+  /// initialized at one chunk and grown incrementally by whole chunks as delta bytes are written
+  /// before sealing to the exact written chunk-rounded length on publish), makes the dump file
+  /// empty and owned as the root is, and starts the single writing walk.
   pub(crate) fn prepare(&mut self, state: &mut ShardState) -> Result<(), Refusal> {
     let (length, _) = self.measured.ok_or_else(unreachable)?;
-    let chunk = u64::try_from(state.store.content.chunk_bytes().max(1)).unwrap_or(u64::MAX);
-    let size = SizeClass::Bounded {
-      limit: length.div_ceil(chunk).max(1).saturating_mul(chunk),
+    let chunk = chunk_bytes(state);
+    let limit = match self.format {
+      Format::Two => chunk_rounded(length, chunk),
+      Format::Three => chunk,
     };
+    let size = SizeClass::Bounded { limit };
     let admitted =
       crate::verbs::admit(state, &self.principal, size, NamePolicy::Exact, false, None)
         .map_err(|reply| crate::verbs::reply_refusal(*reply))?;
@@ -339,6 +398,7 @@ impl ExportJob {
 
   /// Inner slice implementation for [`Self::write_step`].
   fn write_slice(&mut self, state: &mut ShardState) -> Result<bool, Refusal> {
+    let (measured_len, _) = self.measured.ok_or_else(unreachable)?;
     let (repository, file, piece) = (self.repository, self.file, self.piece);
     let ExportJob {
       exporter: walk,
@@ -356,19 +416,13 @@ impl ExportJob {
     };
     let done = sliced(state, |s| {
       if *staged_written < stage.len() {
-        let end = stage.len().min(staged_written.saturating_add(piece));
-        let bytes = stage.get(*staged_written..end).ok_or_else(unreachable)?;
-        let wrote = admitted
-          .volume
-          .write(&mut s.store, file, *written, bytes)
-          .map_err(|error| refusal_of_vfs(&error))?;
-        if wrote == 0 {
-          // A write that lands nothing would loop for good: the volume's own refusal, which a short write stands for.
-          return Err(refusal_of_vfs(&slates_vfs::VfsError::NoSpace));
-        }
-        *staged_written = staged_written.saturating_add(wrote);
-        *written = written.saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
-        s.count(PIECES_WRITTEN, 1);
+        write_staged_piece(
+          s,
+          admitted,
+          (file, piece, measured_len),
+          stage,
+          (staged_written, written),
+        )?;
         return Ok(None);
       }
       stage.clear();
@@ -448,9 +502,7 @@ impl ExportJob {
       return Ok(());
     }
     state.count(WALKS_DIFFERED, 1);
-    Err(Refusal::Unpublished {
-      reason: "the repository's revisions changed while they were exported: ask again".to_owned(),
-    })
+    Err(walks_differed())
   }
 
   /// Records the volume, a plain volume of its own, moves it into the registry and publishes it; the reply.
@@ -472,6 +524,13 @@ impl ExportJob {
       Some(id) => id,
       None => fresh_volume_id(state).ok_or_else(crate::verbs::ids_exhausted)?,
     };
+    let final_limit = chunk_rounded(self.written, chunk_bytes(state));
+    {
+      let admitted = self.admitted.as_mut().ok_or_else(unreachable)?;
+      if admitted.volume.capacity_bytes() != final_limit {
+        crate::verbs::resize_admitted(state, admitted, final_limit)?;
+      }
+    }
     let admitted = self.admitted.take().ok_or_else(unreachable)?;
     let limit = admitted.volume.capacity_bytes();
     let record = VolumeRecord {
@@ -749,5 +808,313 @@ mod single_read_tests {
       "Format 3 must refuse Unpublished after mid-export mutation"
     );
     assert_eq!(walks_differed, 1, "WALKS_DIFFERED must increment once");
+  }
+
+  /// Builds a Format 2 dump containing one `size`-byte noise file followed by `edits` 1-byte
+  /// modifications so fulltext sum is `(edits + 1) * size` while Format 3 deltas stay ~1 file.
+  fn build_edited_dump(edits: u64, size: usize) -> Vec<u8> {
+    use slates_svn::dump::{
+      Event, NodeAction, NodeHeader, Property, PropertySection, RevisionHeader, TextSection, Uuid,
+      Writer, section_len,
+    };
+    use slates_svn::index::NodeKind;
+
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-000000000955").unwrap();
+    let mut writer = Writer::new();
+    let mut out = Vec::new();
+    let empty_props = section_len(std::iter::empty::<Property<'_>>()).unwrap();
+    writer.write(&Event::Format(Format::Two), &mut out).unwrap();
+    writer.write(&Event::Uuid(uuid), &mut out).unwrap();
+
+    let write_rev = |w: &mut Writer, buf: &mut Vec<u8>, rev: u64| {
+      let date = format!("2026-12-07T00:00:{:02}.000000Z", rev % 60);
+      let prop = Property::Set {
+        name: b"svn:date",
+        value: date.as_bytes(),
+      };
+      let plen = section_len([prop]).unwrap();
+      w.write(
+        &Event::Revision(RevisionHeader {
+          number: rev,
+          properties: Some(plen),
+        }),
+        buf,
+      )
+      .unwrap();
+      w.write(&Event::Property(prop), buf).unwrap();
+      w.write(&Event::PropertiesEnd, buf).unwrap();
+    };
+    let write_file = |w: &mut Writer, buf: &mut Vec<u8>, action: NodeAction, data: &[u8]| {
+      let props = (action == NodeAction::Add).then_some(PropertySection {
+        delta: false,
+        length: empty_props,
+      });
+      w.write(
+        &Event::Node(NodeHeader {
+          path: b"trunk/blob.bin".to_vec(),
+          kind: Some(NodeKind::File),
+          action,
+          copy_from: None,
+          properties: props,
+          text: Some(TextSection {
+            delta: None,
+            md5: None,
+            sha1: None,
+            length: u64::try_from(data.len()).unwrap(),
+          }),
+        }),
+        buf,
+      )
+      .unwrap();
+      if action == NodeAction::Add {
+        w.write(&Event::PropertiesEnd, buf).unwrap();
+      }
+      w.write(&Event::Text(data), buf).unwrap();
+      w.write(&Event::TextEnd, buf).unwrap();
+    };
+
+    write_rev(&mut writer, &mut out, 0);
+    let mut payload = crate::test_store::noise(size);
+    write_rev(&mut writer, &mut out, 1);
+    writer
+      .write(
+        &Event::Node(NodeHeader {
+          path: b"trunk".to_vec(),
+          kind: Some(NodeKind::Directory),
+          action: NodeAction::Add,
+          copy_from: None,
+          properties: Some(PropertySection {
+            delta: false,
+            length: empty_props,
+          }),
+          text: None,
+        }),
+        &mut out,
+      )
+      .unwrap();
+    writer.write(&Event::PropertiesEnd, &mut out).unwrap();
+    write_file(&mut writer, &mut out, NodeAction::Add, &payload);
+
+    for rev in 2..=(edits + 1) {
+      let idx = usize::try_from(rev).unwrap().wrapping_mul(4099) % size;
+      payload[idx] = payload[idx].wrapping_add(1);
+      write_rev(&mut writer, &mut out, rev);
+      write_file(&mut writer, &mut out, NodeAction::Change, &payload);
+    }
+    writer.finish().unwrap();
+    out
+  }
+
+  /// Runs a full `ExportJob` (Walk 1 -> prepare -> Walk 2 -> publish) on the current shard,
+  /// returning `(dump_bytes, volume_capacity, measured_bound, walk1_fetches)` or releasing on error.
+  async fn export_and_publish(
+    id: RepositoryId,
+    last: u64,
+    format: Format,
+    name: &str,
+    req_seq: u32,
+  ) -> Result<(u64, u64, u64, u64), Refusal> {
+    let mut job = ExportJob::new(
+      ((ORIGIN, RequestId::from_word(u64::from(req_seq))), owner()),
+      (id, (0, last), format),
+      (name.to_owned(), None),
+    );
+    let before_measure = piece_fetched();
+    for _ in 0..MAX_SLICES {
+      match on(|state| job.measure_step(state)) {
+        Ok(true) => break,
+        Ok(false) => assert!(job.waiting.is_none()),
+        Err(refusal) => {
+          on(|state| job.release(state));
+          return Err(refusal);
+        }
+      }
+    }
+    let walk1_fetches = piece_fetched().saturating_sub(before_measure);
+    let measured_bound = job.measured.map_or(0, |(len, _)| len);
+    if let Err(refusal) = on(|state| job.prepare(state)) {
+      on(|state| job.release(state));
+      return Err(refusal);
+    }
+    for _ in 0..MAX_SLICES {
+      match on(|state| job.write_step(state)) {
+        Ok(true) => break,
+        Ok(false) => {
+          if let Err(refusal) = job.fetch_waited().await {
+            on(|state| job.release(state));
+            return Err(refusal);
+          }
+        }
+        Err(refusal) => {
+          on(|state| job.release(state));
+          return Err(refusal);
+        }
+      }
+    }
+    let published = on(|state| match job.publish(state) {
+      Ok(slates_ipc::protocol::ReplyBody::DumpExported { dump_bytes, .. }) => {
+        let vol = state
+          .db
+          .partition()
+          .volume_by_name(name)
+          .expect("published export record");
+        let handle = state.by_id[&vol.id];
+        let cap = state.volumes.get(handle).unwrap().volume.capacity_bytes();
+        assert_eq!(
+          vol.policy.size,
+          slates_db::catalog::SizeClass::Bounded { limit: cap }
+        );
+        Ok((dump_bytes, cap))
+      }
+      Ok(other) => panic!("unexpected publish reply: {other:?}"),
+      Err(refusal) => {
+        job.release(state);
+        Err(refusal)
+      }
+    })?;
+    Ok((published.0, published.1, measured_bound, walk1_fetches))
+  }
+
+  /// Reserves a filler claim leaving `admittable_bytes` admittable on this shard (immune to the
+  /// daemon's background pressure sampler, unlike `budget.set_hold`).
+  fn reserve_filler_leaving(
+    state: &mut crate::state::ShardState,
+    admittable_bytes: u64,
+  ) -> Option<slates_mem::budget::Reservation> {
+    let avail = state.store.admittable();
+    let take = avail.saturating_sub(admittable_bytes);
+    let res = (take > 0).then(|| state.store.reserve(take).expect("filler reserve"));
+    assert_eq!(state.store.admittable(), admittable_bytes);
+    res
+  }
+
+  /// Snapshot of shard byte, version, metadata, and retained commitments for leak assertions.
+  fn budget_snapshot(state: &crate::state::ShardState) -> (u64, u64, u64, u64, usize) {
+    (
+      state.store.budget.committed(),
+      state.store.versions.committed(),
+      state.store.metadata.committed(),
+      state.store.budget.retained(),
+      state.vcs_stores.svn_pieces_held(),
+    )
+  }
+
+  /// W6-SVN R1 Blocker #1 (Format 3 exact chunk-rounded admission & zero false-positive
+  /// `BudgetExceeded`): Do import a 256 KiB file edited 10 times (fulltext sum > 2.8 MiB, Format 3
+  /// delta dump ~268 KiB -> 2 chunks = 512 KiB) on an 8 MiB shard, hold filler capacity so shard
+  /// `admittable()` is 1 MiB (`actual_dump_chunks <= admittable < fulltext_sum`), and run Format 2
+  /// and Format 3 exports; then narrow `admittable()` to 1 chunk (`< actual_dump_chunks`) and run
+  /// Format 3 again. Expect: Format 2 refuses `BudgetExceeded` with 0 leaked credits; Format 3
+  /// succeeds under the 1 MiB budget with `0` Walk-1 text reads, exact `capacity_bytes ==
+  /// chunk_rounded(dump_bytes)`, and exact committed byte delta `== capacity_bytes` (NOT
+  /// `fulltext_sum`); and under the 1-chunk budget Format 3 refuses `BudgetExceeded` cleanly with
+  /// 0 leaked bytes, versions, metadata, or retained cache bytes.
+  #[test]
+  fn t_w6_r1_format3_export_admits_exact_chunks_and_succeeds_under_tight_budget() {
+    /// Shape: number of 1-byte edits so fulltext sum exceeds 10x the Format 3 delta dump.
+    const EDITS: u64 = 10;
+    /// Shape: 256 KiB payload matching one chunk window so edits push Format 3 to 2 chunks.
+    const PAYLOAD_BYTES: usize = 256 << 10;
+    /// Shape: 64 MiB shard reserve so import succeeds while filler reservations stay small and deterministic.
+    const SHARD_RESERVE: u64 = 64 << 20;
+    /// Shape: 4-chunk tight budget (1 MiB) strictly between Format 3 actual (2 chunks) and fulltext sum (> 11 chunks).
+    const TIGHT_CHUNKS: u64 = 4;
+
+    let dump = build_edited_dump(EDITS, PAYLOAD_BYTES);
+    let (_store, daemon) = crate::test_store::audit_daemon_stored_configured(|config| {
+      config.reserve_per_shard = SHARD_RESERVE;
+    });
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let (id, _) = crate::vcs_store::svn_import::tests::subversion("edits").await;
+        let (loaded, _) = crate::vcs_store::svn_import::tests::imported(id, &dump).await;
+        assert!(loaded.is_ok(), "{loaded:?}");
+        let last = EDITS + 1;
+        let chunk = on(|state| super::chunk_bytes(state));
+        let tight_budget = TIGHT_CHUNKS.saturating_mul(chunk);
+
+        // Drain any background releases left by `imported` before measuring export budget deltas.
+        for _ in 0..MAX_SLICES {
+          if !on(crate::verbs::step_destroys) {
+            break;
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        on(|state| {
+          let _ = crate::vcs_store::svn_view::with_view(state, (id, None), |_| ());
+          let _ = crate::verbs::publish_shard(state);
+        });
+        let (filler1, baseline) = on(|state| {
+          let filler = reserve_filler_leaving(state, tight_budget);
+          (filler, budget_snapshot(state))
+        });
+
+        // Format 2 exceeds the 1 MiB tight budget and must refuse cleanly with zero leaks.
+        let f2 = export_and_publish(id, last, Format::Two, "f2-tight", 1).await;
+        assert!(
+          matches!(f2, Err(Refusal::BudgetExceeded { .. })),
+          "Format 2 must refuse BudgetExceeded under 1 MiB budget (got {f2:?})"
+        );
+        assert_eq!(on(|state| budget_snapshot(state)), baseline);
+
+        // Format 3 fits easily inside 1 MiB even though Walk 1's upper bound exceeds 2.8 MiB!
+        let (dump_bytes, cap, measured_bound, walk1_fetches) =
+          export_and_publish(id, last, Format::Three, "f3-tight", 2)
+            .await
+            .expect("Format 3 must succeed when actual_dump <= admittable < fulltext_sum");
+        let expected_cap = super::chunk_rounded(dump_bytes, chunk);
+        let after_f3 = on(|state| budget_snapshot(state));
+        assert_eq!(walk1_fetches, 0, "Format 3 Walk 1 must read 0 fulltexts");
+        assert!(
+          measured_bound > tight_budget,
+          "non-vacuity: Walk 1 upper bound ({measured_bound}) must exceed tight budget ({tight_budget})"
+        );
+        assert_eq!(
+          cap, expected_cap,
+          "Format 3 volume capacity must equal exact written dump rounded up to chunks"
+        );
+        assert_eq!(
+          after_f3.0.saturating_sub(baseline.0),
+          expected_cap,
+          "permanently committed bytes must equal exact chunk-rounded dump length (baseline={baseline:?} after_f3={after_f3:?})"
+        );
+        assert!(
+          after_f3.0.saturating_sub(baseline.0) < measured_bound / 4,
+          "Format 3 must not permanently reserve fulltext upper bound"
+        );
+        assert_eq!(
+          after_f3.3, baseline.3,
+          "idle cache retention must return to 0 delta"
+        );
+        assert_eq!(after_f3.4, 0, "no fetched pieces left pinned");
+
+        // Now tighten below actual Format 3 size (1 chunk < 2 chunks): must refuse cleanly with 0 leaks.
+        let (filler2, before_too_tight) = on(|state| {
+          let filler = reserve_filler_leaving(state, chunk);
+          (filler, budget_snapshot(state))
+        });
+        let f3_too_tight = export_and_publish(id, last, Format::Three, "f3-too-tight", 3).await;
+        assert!(
+          matches!(f3_too_tight, Err(Refusal::BudgetExceeded { .. })),
+          "Format 3 exceeding admittable must refuse BudgetExceeded (got {f3_too_tight:?})"
+        );
+        assert_eq!(
+          on(|state| budget_snapshot(state)),
+          before_too_tight,
+          "mid-write Format 3 BudgetExceeded must leak 0 bytes, versions, metadata, or retained cache"
+        );
+        on(|state| {
+          if let Some(res) = filler2 {
+            state.store.budget.release(res);
+          }
+          if let Some(res) = filler1 {
+            state.store.budget.release(res);
+          }
+        });
+      },
+      TEST_WAIT,
+    );
+    daemon.stop();
   }
 }

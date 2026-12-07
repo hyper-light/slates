@@ -877,6 +877,12 @@ impl Drive {
     self.collect_upcoming(Some(index), max_items, max_bytes)
   }
 
+  /// Whether this drive emits modified files directly via [`DirectStep::SimpleInsertion`] without
+  /// reading historical base texts (only active for uncompressed `svndiff0` / `Stored` encoding).
+  fn uses_direct_updates(&self) -> bool {
+    self.direct_updates && self.encoding == (Version::Zero, Compression::Stored)
+  }
+
   /// Unified DFS collector for [`Self::upcoming_texts`] and [`Self::upcoming_texts_with_index`].
   fn collect_upcoming(
     &self,
@@ -886,6 +892,7 @@ impl Drive {
   ) -> Vec<ContentIdentity> {
     if max_items == 0 || max_bytes == 0 {
       note_upcoming_scanned(0);
+      note_upcoming_listed(0);
       return Vec::new();
     }
     let scan_cap = max_items
@@ -893,10 +900,11 @@ impl Drive {
       .min(UPCOMING_SCAN_CEILING);
     let mut collector = UpcomingCollector {
       index,
-      direct_updates: self.direct_updates,
+      direct_updates: self.uses_direct_updates(),
       max_items,
       max_bytes,
       scan_left: scan_cap,
+      listed_entries: 0,
       out: Vec::new(),
       bytes: 0,
     };
@@ -908,6 +916,7 @@ impl Drive {
       }
     }
     note_upcoming_scanned(scan_cap.saturating_sub(collector.scan_left));
+    note_upcoming_listed(collector.listed_entries);
     collector.out
   }
 
@@ -971,8 +980,8 @@ impl Drive {
   /// Checks whether `file` at [`FilePhase::Windows`] can emit a direct simple-insertion window or a
   /// zero-alloc made delta piece.
   fn peek_file_window_step(&self, file: &FileFrame) -> Option<DirectStep> {
-    if (file.source.is_none() || self.direct_updates)
-      && self.encoding == (Version::Zero, Compression::Stored)
+    if ((file.source.is_none() && self.encoding == (Version::Zero, Compression::Stored))
+      || self.uses_direct_updates())
       && file.window.is_none()
       && file.target.text.is_some_and(|text| file.sent < text.size)
     {
@@ -1916,6 +1925,8 @@ struct UpcomingCollector<'a> {
   max_bytes: u64,
   /// Remaining directory entries permitted to inspect.
   scan_left: usize,
+  /// Total directory entries materialized from `Index::dir_entries_after` during this collection.
+  listed_entries: usize,
   /// Collected identities in traversal order.
   out: Vec<ContentIdentity>,
   /// Combined byte size of collected identities.
@@ -1932,8 +1943,22 @@ struct PendingDir {
   wc_depth: Depth,
   /// Requested depth of this directory.
   requested_depth: Depth,
-  /// Last child name visited (cursor for `Index::dir_entries_after`).
+  /// Last child name fetched from the index (cursor for the next `Index::dir_entries_after` refill).
   after: Option<String>,
+  /// Unvisited entries fetched in the current [`LIST_STEP`] chunk, reversed so `pop()` yields byte order.
+  buffered: Vec<(String, NodeRevisionId)>,
+  /// Whether `target` has more entries beyond `after`.
+  more: bool,
+}
+
+/// Outcome of advancing one entry in a [`PendingDir`].
+enum PendingStep {
+  /// Next unvisited `(name, target_id)` entry in byte order.
+  Child(String, NodeRevisionId),
+  /// Directory finished all children cleanly.
+  Done,
+  /// Index query failed; stop descending.
+  Stop,
 }
 
 impl UpcomingCollector<'_> {
@@ -2029,6 +2054,8 @@ impl UpcomingCollector<'_> {
         wc_depth: below(dir.wc_depth),
         requested_depth: below(dir.requested_depth),
         after: None,
+        buffered: Vec::new(),
+        more: true,
       },
     )
   }
@@ -2048,49 +2075,74 @@ impl UpcomingCollector<'_> {
     !self.full()
   }
 
-  /// Processes one chunk of children of `cur`, pushing continuations and child subdirectories onto
-  /// `stack` in DFS order.
+  /// Refills `cur.buffered` with up to `LIST_STEP.min(self.scan_left)` entries from `index`,
+  /// keeping unvisited siblings across child directory descents so listing stays `O(scan_cap)`.
+  fn refill_pending_dir(&mut self, index: &Index, cur: &mut PendingDir) -> bool {
+    let limit = LIST_STEP.min(self.scan_left);
+    let Ok(Some((mut listed, more))) =
+      index.dir_entries_after(cur.target, cur.after.as_deref(), limit)
+    else {
+      return false;
+    };
+    self.listed_entries = self.listed_entries.saturating_add(listed.len());
+    cur.after = listed.last().map(|(name, _)| name.clone());
+    cur.more = more;
+    listed.reverse();
+    cur.buffered = listed;
+    true
+  }
+
+  /// Pops the next child from `cur`, refilling one bounded [`LIST_STEP`] chunk when needed.
+  fn next_pending_child(&mut self, index: &Index, cur: &mut PendingDir) -> PendingStep {
+    if cur.buffered.is_empty() && (!cur.more || !self.refill_pending_dir(index, cur)) {
+      return if cur.more {
+        PendingStep::Stop
+      } else {
+        PendingStep::Done
+      };
+    }
+    match cur.buffered.pop() {
+      Some((name, t_id)) => PendingStep::Child(name, t_id),
+      None => PendingStep::Done,
+    }
+  }
+
+  /// Processes buffered children of `cur`, refilling in bounded [`LIST_STEP`] chunks and pushing
+  /// continuations and child subdirectories onto `stack` in exact DFS order.
   fn step_pending_dir(
     &mut self,
     index: &Index,
-    cur: PendingDir,
+    mut cur: PendingDir,
     stack: &mut Vec<PendingDir>,
   ) -> bool {
     if cur.requested_depth == Depth::Empty {
       return true;
     }
-    let Ok(Some((listed, more))) =
-      index.dir_entries_after(cur.target, cur.after.as_deref(), self.scan_left)
-    else {
-      return false;
-    };
-    let last_idx = listed.len().saturating_sub(1);
-    for (idx, (name, t_id)) in listed.into_iter().enumerate() {
-      if self.full() {
-        return false;
-      }
+    while !self.full() {
+      let (name, t_id) = match self.next_pending_child(index, &mut cur) {
+        PendingStep::Child(name, t_id) => (name, t_id),
+        PendingStep::Done => return true,
+        PendingStep::Stop => return false,
+      };
       self.scan_left = self.scan_left.saturating_sub(1);
-      if self.visit_index_child(index, &cur, (&name, t_id), (idx < last_idx || more, stack)) {
+      if let Some(child) = self.visit_index_child(index, &cur, (&name, t_id)) {
+        push_pending_descent(cur, child, stack);
         return true;
       }
     }
-    if more && !self.full() {
-      return false;
-    }
-    !self.full()
+    false
   }
 
-  /// Visits one child `(name, t_id)` inside `cur`. Returns `true` if a subdirectory was pushed
-  /// onto `stack` so the caller stops the current loop and descends immediately.
+  /// Visits one child `(name, t_id)` inside `cur`. Returns `Some(child)` when the collector must
+  /// descend into a changed subdirectory before continuing `cur`'s remaining siblings.
   fn visit_index_child(
     &mut self,
     index: &Index,
     cur: &PendingDir,
     (name, t_id): (&str, NodeRevisionId),
-    (has_more_siblings, stack): (bool, &mut Vec<PendingDir>),
-  ) -> bool {
+  ) -> Option<PendingDir> {
     let Ok(t_node) = index.node_revision(t_id) else {
-      return false;
+      return None;
     };
     let upgrade = is_depth_upgrade(cur.wc_depth, cur.requested_depth, t_node.kind());
     let s_id = (!upgrade)
@@ -2102,35 +2154,27 @@ impl UpcomingCollector<'_> {
       .flatten();
     if t_node.kind() == NodeKind::File {
       self.visit_index_file(index, s_id, &t_node);
-      return false;
+      return None;
     }
     if s_id == Some(t_id)
       || (!upgrade && (cur.wc_depth < Depth::Immediates || cur.requested_depth == Depth::Files))
     {
-      return false;
-    }
-    if has_more_siblings {
-      stack.push(PendingDir {
-        source: cur.source,
-        target: cur.target,
-        wc_depth: cur.wc_depth,
-        requested_depth: cur.requested_depth,
-        after: Some(name.to_owned()),
-      });
+      return None;
     }
     let s_dir = s_id.filter(|&sid| {
       index
         .node_revision(sid)
         .is_ok_and(|node| node.kind() == NodeKind::Directory)
     });
-    stack.push(PendingDir {
+    Some(PendingDir {
       source: s_dir,
       target: t_id,
       wc_depth: below(cur.wc_depth),
       requested_depth: below(cur.requested_depth),
       after: None,
-    });
-    true
+      buffered: Vec::new(),
+      more: true,
+    })
   }
 
   /// Records changed file text identities for one child visited via `index`.
@@ -2152,6 +2196,14 @@ impl UpcomingCollector<'_> {
       self.push(target);
     }
   }
+}
+
+/// Pushes `cur` back onto `stack` when siblings remain, followed by `child` for immediate DFS descent.
+fn push_pending_descent(cur: PendingDir, child: PendingDir, stack: &mut Vec<PendingDir>) {
+  if !cur.buffered.is_empty() || cur.more {
+    stack.push(cur);
+  }
+  stack.push(child);
 }
 
 /// Revision date and author prepared for [`Call::EntryProperties`].
@@ -2335,6 +2387,8 @@ thread_local! {
   static MOST_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
   /// Entries inspected by the last [`Drive::upcoming_texts`] call on this thread.
   static LAST_UPCOMING_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// B-tree entries materialized from `Index::dir_entries_after` during the last [`Drive::upcoming_texts_with_index`] call.
+  static LAST_UPCOMING_LISTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Notes a listing step's entries, for the tests that hold every step to [`LIST_STEP`].
@@ -2357,6 +2411,16 @@ fn note_upcoming_scanned(entries: usize) {
 #[cfg(not(test))]
 fn note_upcoming_scanned(_entries: usize) {}
 
+/// Notes how many entries [`Drive::upcoming_texts_with_index`] materialized via `dir_entries_after`.
+#[cfg(test)]
+fn note_upcoming_listed(entries: usize) {
+  LAST_UPCOMING_LISTED.with(|last| last.set(entries));
+}
+
+/// Outside tests, prefetch listing counts are not tracked.
+#[cfg(not(test))]
+fn note_upcoming_listed(_entries: usize) {}
+
 /// The most entries one listing step read on this thread since the last call, and the tally begun again.
 #[cfg(test)]
 pub(crate) fn take_most_listed() -> usize {
@@ -2367,6 +2431,12 @@ pub(crate) fn take_most_listed() -> usize {
 #[cfg(test)]
 pub(crate) fn take_last_upcoming_scanned() -> usize {
   LAST_UPCOMING_SCANNED.with(|last| last.replace(0))
+}
+
+/// How many B-tree entries the last [`Drive::upcoming_texts_with_index`] call materialized on this thread.
+#[cfg(test)]
+pub(crate) fn take_last_upcoming_listed() -> usize {
+  LAST_UPCOMING_LISTED.with(|last| last.replace(0))
 }
 
 /// A property list's properties in name order, each name UTF-8 as every property name is.
