@@ -5049,3 +5049,579 @@ fn t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice() {
     "no batch past its bound, no text asked twice"
   );
 }
+
+/// Counts a shard status counter by `name`.
+fn s7a_counter(name: &str) -> u64 {
+  crate::repository::svn_commit::tests::on(|state| state.refusals.get(name).copied().unwrap_or(0))
+}
+
+/// Builds a 6-commit history whose files are distinct and includes a delta edit over an earlier
+/// commit's file so multi-segment pushes exercise both buffered landings and delta readback.
+fn s7a_six_commit_history() -> Vec<Made> {
+  let mut made = history_of(&[
+    ("one", "alpha.txt", b"alpha initial body\n", None, "default"),
+    ("two", "beta.txt", b"beta body\n", Some(0), "default"),
+    ("three", "gamma.txt", b"gamma body\n", Some(1), "default"),
+    ("four", "delta.txt", b"delta body\n", Some(2), "default"),
+    ("five", "epsilon.txt", b"epsilon body\n", Some(3), "default"),
+  ]);
+  let sixth = edited(
+    &made,
+    4,
+    (
+      "alpha.txt",
+      b"alpha revised body after earlier segments\n",
+      b"alpha initial body\n",
+    ),
+    "six",
+  );
+  made.push(sixth);
+  made
+}
+
+/// Verifies every pushed file revision recovers byte-for-byte from `disk` after reopen.
+async fn s7a_assert_reopened_texts(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  expected: &[(&[u8], Node, &[u8])],
+) {
+  let repo_key = u128::from_be_bytes(repository.bytes);
+  let logs: Vec<(Vec<u8>, Vec<Vec<u8>>)> = expected
+    .iter()
+    .map(|(path, node, _)| (path.to_vec(), vec![node.to_vec()]))
+    .collect();
+  let found = disk
+    .texts_by_tool(repo_key, logs)
+    .await
+    .expect("reopened texts_by_tool");
+  assert_eq!(found.len(), expected.len(), "every pushed file log found");
+  for ((path, _, want_bytes), rows) in expected.iter().zip(found) {
+    let (identity, row) = rows.into_iter().next().flatten().unwrap_or_else(|| {
+      panic!(
+        "missing reopened text row for {}",
+        String::from_utf8_lossy(path)
+      )
+    });
+    assert_eq!(
+      row.len,
+      u64::try_from(want_bytes.len()).unwrap(),
+      "reopened text length for {}",
+      String::from_utf8_lossy(path)
+    );
+    let mut got = Vec::with_capacity(want_bytes.len());
+    while got.len() < want_bytes.len() {
+      let piece = disk
+        .text(repo_key, identity, u64::try_from(got.len()).unwrap())
+        .await
+        .expect("reopened text read")
+        .expect("reopened text present");
+      assert!(
+        !piece.is_empty(),
+        "short text read for {}",
+        String::from_utf8_lossy(path)
+      );
+      got.extend_from_slice(&piece);
+    }
+    assert_eq!(
+      got.as_slice(),
+      *want_bytes,
+      "reopened text bytes for {}",
+      String::from_utf8_lossy(path)
+    );
+  }
+}
+
+/// S7a non-vacuity: Do: on a stored shard, force 1-byte segments so a 6-changeset push cuts into
+/// multiple segments plus one segment list, and measure `StoreHandle::buffered_landings_synced()`
+/// before and after the push. Expect: push accepted, `segments >= 3`, and
+/// `buffered_landings_synced` advances by all `segments + 1` landings (`>= 4`).
+#[test]
+fn s7a_multi_segment_push_buffers_and_syncs_all_landings() {
+  crate::test_store::run_on_stored_shard(|| async move {
+    let hg = Hg::made("s7a-nonvacuity").await;
+    let made = s7a_six_commit_history();
+    let disk = crate::repository::svn_commit::tests::on(|state| {
+      state.vcs_disk.clone().expect("stored shard disk")
+    });
+    let synced_before = disk
+      .buffered_landings_synced()
+      .await
+      .expect("buffered_landings_synced before");
+    let segments_before = s7a_counter(super::super::hg_run::SEGMENTS_LANDED);
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(1));
+    let outcome = pushed_bytes_to(
+      hg.repository,
+      &crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0, 1, 2, 3, 4, 5]),
+    )
+    .await;
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(0));
+    assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+    let segments = s7a_counter(super::super::hg_run::SEGMENTS_LANDED) - segments_before;
+    let synced = disk
+      .buffered_landings_synced()
+      .await
+      .expect("buffered_landings_synced after")
+      - synced_before;
+    assert!(segments >= 3, "expected multi-segment push: {segments}");
+    assert_eq!(
+      synced,
+      segments + 1,
+      "every segment ({segments}) plus its segment list must land buffered and sync once"
+    );
+  });
+}
+
+/// S7a durability and reopen parity: Do: push a 6-changeset multi-segment history onto a
+/// `TestStore`-backed daemon, verify buffered landings synced, stop the daemon, reopen `Store`
+/// from disk via `restart_owner()`, and read back every changeset row and pushed file text.
+#[test]
+fn s7a_buffered_push_survives_store_reopen_with_exact_revisions_and_file_texts() {
+  let (mut store, daemon) = crate::test_store::audit_daemon_stored();
+  let hg = made_on(&daemon, "s7a-reopen");
+  let made = s7a_six_commit_history();
+  let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0, 1, 2, 3, 4, 5]);
+  let repo = hg.repository;
+  let (before_rows, segments, synced, expected_files) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("stored shard disk")
+      });
+      let repo_key = u128::from_be_bytes(repo.bytes);
+      let before_rows = u64::try_from(
+        disk
+          .changesets(repo_key, 0, 256)
+          .await
+          .expect("before rows")
+          .len(),
+      )
+      .unwrap();
+      let before_synced = disk.buffered_landings_synced().await.expect("before");
+      let before_seg = s7a_counter(super::super::hg_run::SEGMENTS_LANDED);
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(1));
+      let outcome = pushed_bytes_to(repo, &bundle).await;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(0));
+      assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+      let segments = s7a_counter(super::super::hg_run::SEGMENTS_LANDED) - before_seg;
+      let synced = disk.buffered_landings_synced().await.expect("after") - before_synced;
+      let expected_files: Vec<(Vec<u8>, Node, Vec<u8>)> =
+        made.iter().map(|commit| commit.file.clone()).collect();
+      (before_rows, segments, synced, expected_files)
+    },
+    NAMED_PATIENCE,
+  );
+  assert!(segments >= 3, "expected multi-segment push: {segments}");
+  assert_eq!(synced, segments + 1, "buffered landings synced mismatch");
+  daemon.stop();
+  store.restart_owner();
+  let reopened_handle = store.handle();
+  let reopened_daemon = crate::daemon::audit_daemon_configured(move |config| {
+    config.vcs_disk = Some(reopened_handle);
+  });
+  let reopened_count = crate::test_store::run_on_first(
+    &reopened_daemon,
+    move || async move {
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("reopened store disk")
+      });
+      let repo_key = u128::from_be_bytes(repo.bytes);
+      let rows = disk
+        .changesets(repo_key, 0, 256)
+        .await
+        .expect("reopened changesets");
+      let expected_refs: Vec<(&[u8], Node, &[u8])> = expected_files
+        .iter()
+        .map(|(p, n, b)| (p.as_slice(), *n, b.as_slice()))
+        .collect();
+      s7a_assert_reopened_texts(&disk, repo, &expected_refs).await;
+      u64::try_from(rows.len()).unwrap()
+    },
+    NAMED_PATIENCE,
+  );
+  reopened_daemon.stop();
+  assert_eq!(
+    reopened_count,
+    before_rows + segments + 1,
+    "all segments and segment list survive Store reopen"
+  );
+}
+
+/// S7a mid-push `Stepped::Store` readback over buffered segments: Do: force 1-byte segment cuts
+/// and push a 2 KiB file plus a delta edit over it. Expect: `INTAKE_BASE_ASKS > 0`, all buffered
+/// landings synced, and both revisions recover byte-for-byte.
+#[test]
+fn s7a_mid_push_buffered_base_readback_succeeds_across_segments() {
+  /// Shape: 2 KiB initial body exceeding a 1-byte test base cache so the delta edit forces
+  /// mid-push `Stepped::Store` readback across buffered segments.
+  const BIG_INITIAL: [u8; 2048] = [b'a'; 2048];
+  crate::test_store::run_on_stored_shard(|| async move {
+    let hg = Hg::made("s7a-midpush-base").await;
+    let mut updated = BIG_INITIAL.to_vec();
+    updated[0] = b'z';
+    let mut made = history_of(&[("base", "big.txt", &BIG_INITIAL, None, "default")]);
+    let second = edited(&made, 0, ("big.txt", &updated, &BIG_INITIAL), "edit big");
+    made.push(second);
+    let disk = crate::repository::svn_commit::tests::on(|state| {
+      state.vcs_disk.clone().expect("stored shard disk")
+    });
+    let base_asks_before = s7a_counter(crate::vcs_store::hg_view::INTAKE_BASE_ASKS);
+    let synced_before = disk.buffered_landings_synced().await.expect("before");
+    let seg_before = s7a_counter(super::super::hg_run::SEGMENTS_LANDED);
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(1));
+    let outcome = pushed_bytes_to(
+      hg.repository,
+      &crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0, 1]),
+    )
+    .await;
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(0));
+    assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+    let base_asks = s7a_counter(crate::vcs_store::hg_view::INTAKE_BASE_ASKS) - base_asks_before;
+    let segments = s7a_counter(super::super::hg_run::SEGMENTS_LANDED) - seg_before;
+    let synced = disk.buffered_landings_synced().await.expect("after") - synced_before;
+    assert!(
+      base_asks > 0,
+      "mid-push Stepped::Store must exercise buffered base readback: {base_asks}"
+    );
+    assert_eq!(synced, segments + 1, "all buffered landings synced");
+    let expected = [
+      (
+        made[0].file.0.as_slice(),
+        made[0].file.1,
+        BIG_INITIAL.as_slice(),
+      ),
+      (
+        made[1].file.0.as_slice(),
+        made[1].file.1,
+        updated.as_slice(),
+      ),
+    ];
+    s7a_assert_reopened_texts(&disk, hg.repository, &expected).await;
+  });
+}
+
+/// Parks a multi-segment push after two buffered segments land, cancels it before `list_landed`,
+/// and confirms `RUNS_ABANDONED` and `RUN_ROWS_FORGOTTEN` fire cleanly.
+fn s7a_cancel_mid_push_after_two_segments(
+  daemon: &crate::daemon::Daemon,
+  repo: RepositoryId,
+  bundle: Vec<u8>,
+) {
+  std::thread_local! {
+    static ABORT_TASK: core::cell::Cell<Option<slates_rt::TaskId>> = const { core::cell::Cell::new(None) };
+  }
+  let seg_before = crate::daemon::observe_first(daemon, |state| {
+    counted(state, super::super::hg_run::SEGMENTS_LANDED)
+  });
+  let aband_before = crate::daemon::observe_first(daemon, |state| {
+    counted(state, super::super::hg_run::RUNS_ABANDONED)
+  });
+  let forgot_before = crate::daemon::observe_first(daemon, |state| {
+    counted(state, super::super::hg_run::RUN_ROWS_FORGOTTEN)
+  });
+  crate::daemon::observe_first(daemon, move |_| {
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(1));
+    super::super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(|at| at.set(2));
+    super::super::hg_run::TEST_RELEASE.with(|rel| rel.set(false));
+    let task = slates_rt::futures::spawn(async move {
+      let _ = pushed_bytes_to(repo, &bundle).await;
+    })
+    .expect("spawn aborted push");
+    ABORT_TASK.with(|slot| slot.set(Some(task)));
+  });
+  assert!(
+    until(daemon, move |state| {
+      counted(state, super::super::hg_run::SEGMENTS_LANDED) >= seg_before + 2
+    }),
+    "two buffered segments did not land before park"
+  );
+  crate::daemon::observe_first(daemon, |_| {
+    let task = ABORT_TASK.with(core::cell::Cell::take).expect("task");
+    slates_rt::futures::cancel(task).expect("cancel push");
+    super::super::hg_run::TEST_SEGMENT_BYTES.with(|bound| bound.set(0));
+    super::super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(|at| at.set(0));
+    super::super::hg_run::TEST_RELEASE.with(|rel| rel.set(false));
+  });
+  assert!(
+    until(daemon, move |state| {
+      counted(state, super::super::hg_run::RUNS_ABANDONED) > aband_before
+        && counted(state, super::super::hg_run::RUN_ROWS_FORGOTTEN) > forgot_before
+    }),
+    "abandoned buffered segments were not forgotten"
+  );
+}
+
+/// S7a error / abort safety: Do: push a 1-commit baseline, cancel a multi-segment push after two
+/// buffered segments land, then push a clean second commit. Expect: aborted segments forgotten,
+/// history unchanged at baseline, and follow-up push accepted.
+#[test]
+fn s7a_aborted_buffered_push_forgets_segments_and_preserves_history() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let hg = made_on(&daemon, "s7a-abort");
+  let made = s7a_six_commit_history();
+  let base_bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+  let rest_bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[1, 2, 3, 4, 5]);
+  let next_bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[1]);
+  let repo = hg.repository;
+  let base_rows = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("stored disk")
+      });
+      let before = disk.buffered_landings_synced().await.expect("before");
+      let outcome = pushed_bytes_to(repo, &base_bundle).await;
+      assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+      let after = disk.buffered_landings_synced().await.expect("after");
+      assert!(after >= before + 2, "baseline push buffered + synced");
+      disk
+        .changesets(u128::from_be_bytes(repo.bytes), 0, 256)
+        .await
+        .expect("baseline rows")
+    },
+    NAMED_PATIENCE,
+  );
+  s7a_cancel_mid_push_after_two_segments(&daemon, repo, rest_bundle);
+  let (after_abort_changesets, after_abort_rows) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("stored disk")
+      });
+      let rows = disk
+        .changesets(u128::from_be_bytes(repo.bytes), 0, 256)
+        .await
+        .expect("rows after abort");
+      let count = crate::repository::svn_commit::tests::on(|state| hg.changesets(state));
+      (count, rows)
+    },
+    NAMED_PATIENCE,
+  );
+  assert_eq!(
+    after_abort_changesets, 1,
+    "repository history unchanged after abort"
+  );
+  assert_eq!(
+    after_abort_rows, base_rows,
+    "all aborted buffered segments were forgotten from the store"
+  );
+  let followup = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let outcome = pushed_bytes_to(repo, &next_bundle).await;
+      let count = crate::repository::svn_commit::tests::on(|state| hg.changesets(state));
+      (outcome, count)
+    },
+    NAMED_PATIENCE,
+  );
+  daemon.stop();
+  assert!(
+    matches!(followup.0, Outcome::Accepted(_)),
+    "{:?}",
+    followup.0
+  );
+  assert_eq!(followup.1, 2, "follow-up push lands cleanly after abort");
+}
+
+/// Deterministic pseudo-random byte generator (xorshift64*) for S5 bit-exactness and
+/// incompressible multi-window payload tests.
+fn s5_patterned_bytes(len: usize, seed: u64) -> Vec<u8> {
+  let mut state = seed.max(1);
+  let mut out = Vec::with_capacity(len);
+  while out.len() < len {
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+    let take = (len - out.len()).min(word.len());
+    out.extend_from_slice(&word[..take]);
+  }
+  out
+}
+
+/// Reference serial `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)` oracle over
+/// `repository.bytes || bundle`.
+fn s5_serial_push_name(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
+  let mut hasher = blake3::Hasher::new_derive_key(super::PUSH_NAME_CONTEXT);
+  hasher.update(&repository.bytes);
+  hasher.update(bundle);
+  *hasher.finalize().as_bytes()
+}
+
+/// Runs the S5 `blake3::hazmat` derive-key subtree split + merge path deterministically.
+fn s5_hazmat_push_name_for_subtree_len(
+  repository: RepositoryId,
+  bundle: &[u8],
+  subtree_len: usize,
+  use_inline_tail: bool,
+) -> [u8; 32] {
+  let logical_len = repository.bytes.len() + bundle.len();
+  let subtree_count = logical_len.div_ceil(subtree_len);
+  if subtree_count < 2 {
+    return s5_serial_push_name(repository, bundle);
+  }
+  let context_key = blake3::hazmat::hash_derive_key_context(super::PUSH_NAME_CONTEXT);
+  let mut cvs = Vec::with_capacity(subtree_count);
+  let limit = if use_inline_tail {
+    subtree_count - 1
+  } else {
+    subtree_count
+  };
+  for index in 0..limit {
+    let item =
+      super::build_push_name_subtree(context_key, &repository.bytes, bundle, (index, subtree_len))
+        .expect("valid subtree item");
+    cvs.push(super::hash_push_name_subtree(item));
+  }
+  if use_inline_tail {
+    let tail = super::hash_push_name_tail_in_place(
+      &context_key,
+      repository.bytes.len(),
+      bundle,
+      (subtree_count - 1, subtree_len),
+    )
+    .expect("valid inline tail");
+    cvs.push(tail);
+  }
+  super::merge_derive_key_cvs(cvs, &context_key).expect("merged root")
+}
+
+/// S5 bit-exactness oracle for `named_push`: Do: hash deterministic bundles across all required
+/// sizes and subtree boundaries for `T in {1024, 65536, 262144}`. Expect: bit-exact equality with
+/// serial `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)`.
+#[test]
+fn s5_named_push_hazmat_matches_serial_derive_key_across_all_boundaries() {
+  let repository = RepositoryId {
+    bytes: [
+      0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+      0x10,
+    ],
+  };
+  let required = [
+    0usize, 1, 16, 1007, 1008, 1009, 1024, 2048, 65_536, 262_144, 1_500_000,
+  ];
+  let max_bundle = 7 * 262_144;
+  let corpus = s5_patterned_bytes(max_bundle, 0x55a1_cafe_babe_1234);
+  for subtree_len in [blake3::CHUNK_LEN, 65_536, 262_144] {
+    let prefix = repository.bytes.len();
+    let boundaries = [
+      subtree_len - prefix - 1,
+      subtree_len - prefix,
+      subtree_len - prefix + 1,
+      2 * subtree_len - prefix - 1,
+      2 * subtree_len - prefix,
+      2 * subtree_len - prefix + 1,
+      3 * subtree_len - prefix,
+      3 * subtree_len - prefix + 1,
+      4 * subtree_len - prefix,
+      4 * subtree_len - prefix + 1,
+      5 * subtree_len - prefix + 1,
+      7 * subtree_len - prefix + 1,
+    ];
+    for len in required.into_iter().chain(boundaries) {
+      let bundle = &corpus[..len];
+      let serial = s5_serial_push_name(repository, bundle);
+      let full = s5_hazmat_push_name_for_subtree_len(repository, bundle, subtree_len, false);
+      let tail = s5_hazmat_push_name_for_subtree_len(repository, bundle, subtree_len, true);
+      assert_eq!(
+        full, serial,
+        "hazmat full mismatch at T={subtree_len}, len={len}"
+      );
+      assert_eq!(
+        tail, serial,
+        "hazmat inline-tail mismatch at T={subtree_len}, len={len}"
+      );
+    }
+  }
+}
+
+/// S5 multi-shard `named_push` non-vacuity and bit-exactness: Do: on a 2-shard stored daemon,
+/// invoke `named_push` on multi-wave, exact-boundary, and small bundles. Expect: bit-exact digests
+/// and `PUSH_NAME_PARALLEL` counts `(1, 1, 0)`.
+#[test]
+fn s5_named_push_scatters_across_shards_bit_exact_and_counted() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let repo = RepositoryId {
+    bytes: [
+      0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xab,
+      0xcd,
+    ],
+  };
+  let (big_ok, exact_ok, small_ok, counts) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let window =
+        crate::repository::svn_commit::tests::on(|state| state.store.content.chunk_bytes());
+      let c0 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let big = s5_patterned_bytes(5 * window + 17, 0x1111);
+      let big_got = super::named_push(repo, &big).await;
+      let big_ok = big_got == s5_serial_push_name(repo, &big);
+      let c1 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let exact = s5_patterned_bytes(4 * window - repo.bytes.len(), 0x2222);
+      let exact_got = super::named_push(repo, &exact).await;
+      let exact_ok = exact_got == s5_serial_push_name(repo, &exact);
+      let c2 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let small = s5_patterned_bytes(window - repo.bytes.len(), 0x3333);
+      let small_got = super::named_push(repo, &small).await;
+      let small_ok = small_got == s5_serial_push_name(repo, &small);
+      let c3 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      (big_ok, exact_ok, small_ok, (c1 - c0, c2 - c1, c3 - c2))
+    },
+    NAMED_PATIENCE,
+  );
+  daemon.stop();
+  assert!(big_ok, "5*window + 17 bundle digest mismatch");
+  assert!(exact_ok, "4*window - 16 boundary digest mismatch");
+  assert!(small_ok, "small bundle digest mismatch");
+  assert_eq!(
+    counts,
+    (1, 1, 0),
+    "PUSH_NAME_PARALLEL non-vacuity counts (big, exact, small)"
+  );
+}
+
+/// S5 `segment_held` pre-hashing non-vacuity and readback parity: Do: on a 2-shard stored daemon,
+/// push an incompressible multi-window file (`5 * window` bytes). Expect: push accepted,
+/// `prehashed_object_puts >= 3` (record, payload, texts), and byte-exact recovery from the store.
+#[test]
+fn s5_segment_held_prehashes_sections_without_rehash_and_recovers_bit_exact() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let hg = made_on(&daemon, "s5-segment-prehash");
+  let repo = hg.repository;
+  let prehashed_delta = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let window =
+        crate::repository::svn_commit::tests::on(|state| state.store.content.chunk_bytes());
+      let body: &'static [u8] =
+        Box::leak(s5_patterned_bytes(5 * window + 37, 0x9999).into_boxed_slice());
+      let made = history_of(&[("large", "blob.bin", body, None, "default")]);
+      let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+      let pre_before = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(0, |content| content.counters().prehashed_object_puts)
+      });
+      let outcome = pushed_bytes_to(repo, &bundle).await;
+      assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+      let pre_after = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(0, |content| content.counters().prehashed_object_puts)
+      });
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("stored shard disk")
+      });
+      let expected = [(made[0].file.0.as_slice(), made[0].file.1, body)];
+      s7a_assert_reopened_texts(&disk, repo, &expected).await;
+      pre_after - pre_before
+    },
+    NAMED_PATIENCE,
+  );
+  daemon.stop();
+  assert!(
+    prehashed_delta >= 3,
+    "record, payload, and texts sections must use pre-hashed puts: {prehashed_delta}"
+  );
+}

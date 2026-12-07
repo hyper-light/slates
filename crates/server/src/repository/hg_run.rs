@@ -57,6 +57,8 @@
 //! crash a recovery applies only the sequences the register names, and the next landing takes the last named plus one,
 //! its row the newest landing there.
 
+use std::collections::HashSet;
+
 use slates_db::catalog::RepositoryId;
 use slates_hg::filerev::FileContents;
 use slates_hg::import::record;
@@ -230,6 +232,18 @@ pub(crate) fn segment_resident_bytes(state: &ShardState) -> u64 {
   segment_bytes(state).saturating_mul(fanout.get())
 }
 
+/// Derived byte cap for retaining multi-revision tip file texts resident until the push commits
+/// (eliminating redundant delta-chain readback from `slates-store` when building worktrees right
+/// after intake, without growing peak RSS since `bring_back_named` pins tip files anyway; R3).
+pub(crate) fn tip_retain_bytes(state: &ShardState) -> u64 {
+  let fanout: slates_machine::Derived<u64> = slates_machine::derived!(
+    8,
+    "SplinterDB's target fanout, sizing retained multi-revision tip file texts as one fanout above a resident segment",
+    ["engine-structure.md §4"]
+  );
+  segment_resident_bytes(state).saturating_mul(fanout.get())
+}
+
 /// A push's run of segment changesets (module docs): its repository, the store it lands on, and the sequences its
 /// segments landed at, as ranges. Settled committed where an entry named it, else forgotten, and a run dropped
 /// unsettled forgets itself.
@@ -257,6 +271,9 @@ pub(crate) struct Run {
   /// The latest ticket of each home shard its objects were kept on, this node's and each remote home's, waited on once
   /// before its entry names them ([`list_landed`]; group commit per shard). Bounded by its homes' shards.
   tickets: crate::vcs_store::homes::Barrier,
+  /// Whether one or more segments in this run landed buffered without a following `disk.sync()` yet
+  /// (S7a): consulted on mid-push `Stepped::Store` reads so intra-push bases sync only when missing.
+  unsynced_segments: bool,
   /// Whether it is settled.
   settled: bool,
 }
@@ -273,6 +290,7 @@ impl Run {
       entries: Vec::new(),
       attempt: crate::vcs_store::homes::AttemptHolds::default(),
       tickets: crate::vcs_store::homes::Barrier::default(),
+      unsynced_segments: false,
       settled: false,
     }
   }
@@ -282,6 +300,17 @@ impl Run {
     self.contents.extend_from_slice(contents);
     self.landed_at(entry.sequence);
     self.entries.push(entry);
+    self.unsynced_segments = true;
+  }
+
+  /// Whether this run has buffered segments whose rows may not yet be published in `store.rows`.
+  pub(crate) fn has_unsynced_segments(&self) -> bool {
+    self.unsynced_segments
+  }
+
+  /// Records that `StoreHandle::sync` has published all buffered segments landed so far.
+  pub(crate) fn note_synced(&mut self) {
+    self.unsynced_segments = false;
   }
 
   /// Notes changeset `sequence` of the run landed (a segment's, or its list's): forgotten with the run if no entry names
@@ -445,21 +474,35 @@ pub(crate) fn let_go_windows(
   noting: Option<RepositoryId>,
   contents: &[FileContents],
 ) -> (u64, u64) {
-  let (freed, pinned, _) = let_go_windows_until(state, noting, contents, (u64::MAX, u64::MAX));
+  let (freed, pinned, _) =
+    let_go_windows_until(state, noting, contents, None, (u64::MAX, u64::MAX));
   (freed, pinned)
 }
 
 /// One slice of a landed segment's file texts let go (`hg_push::segment_let_go`): `contents` a revision at a time
 /// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes`) or half the step quantum is spent, a
 /// revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the revisions taken.
+#[cfg(test)]
 pub(crate) fn let_go_landed_slice(
   state: &mut ShardState,
   contents: &[FileContents],
 ) -> (u64, usize) {
+  let_go_landed_slice_retaining(state, contents, None)
+}
+
+/// [`let_go_landed_slice`], keeping multi-revision tip file nodes in `retain` resident within
+/// their remaining byte budget until [`let_go_committed`] releases them unconditionally after
+/// worktree build.
+pub(crate) fn let_go_landed_slice_retaining(
+  state: &mut ShardState,
+  contents: &[FileContents],
+  retain: Option<(&HashSet<slates_hg::Node>, &mut u64)>,
+) -> (u64, usize) {
   let deadline = slates_rt::futures::now_ns()
     .saturating_add(state.config.step_quantum_ns().checked_div(2).unwrap_or(0));
   let budget = state.config.copy_slice_bytes();
-  let (freed, pinned, taken) = let_go_windows_until(state, None, contents, (deadline, budget));
+  let (freed, pinned, taken) =
+    let_go_windows_until(state, None, contents, retain, (deadline, budget));
   if freed > 0 {
     state.count(TEXT_BYTES_LET_GO, freed);
   }
@@ -467,6 +510,30 @@ pub(crate) fn let_go_landed_slice(
     state.count(TEXTS_PINNED, pinned);
   }
   (freed, taken)
+}
+
+/// Whether `revision` should stay resident for post-intake worktree construction, deducting its
+/// byte length from `retain`'s remaining budget when kept.
+fn retain_tip_revision(
+  content: &slates_vcs::ContentStore,
+  revision: &FileContents,
+  retain: &mut Option<(&HashSet<slates_hg::Node>, &mut u64)>,
+) -> bool {
+  let Some((nodes, budget)) = retain.as_mut() else {
+    return false;
+  };
+  if !nodes.contains(&revision.node) {
+    return false;
+  }
+  let bytes = revision
+    .identities()
+    .filter_map(|identity| content.len_of(identity))
+    .fold(0u64, u64::saturating_add);
+  if **budget < bytes {
+    return false;
+  }
+  **budget = budget.saturating_sub(bytes);
+  true
 }
 
 /// [`let_go_windows`] over `contents` a revision at a time until the clock passes `deadline_ns` or `budget` bytes are
@@ -477,6 +544,7 @@ fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
+  mut retain: Option<(&HashSet<slates_hg::Node>, &mut u64)>,
   (deadline_ns, budget): (u64, u64),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
@@ -494,7 +562,9 @@ fn let_go_windows_until(
         // The changelog's and the manifests' texts go only once their changeset is named (a push's entry committed, an
         // import landed): until then the push's work and intake read them (goal 93, C1 (1) P5, main's ruling of
         // 2026-11-23 20:53).
-        if noting.is_none() && is_log_path(&revision.path) {
+        if noting.is_none()
+          && (is_log_path(&revision.path) || retain_tip_revision(content, revision, &mut retain))
+        {
           taken = taken.saturating_add(1);
           continue;
         }
@@ -563,7 +633,7 @@ pub(crate) async fn let_go_committed(
       let deadline = began.saturating_add(let_go_turn_ns(state));
       let budget = state.config.copy_slice_bytes();
       let (freed, pinned, taken) =
-        let_go_windows_until(state, Some(repository), rest, (deadline, budget));
+        let_go_windows_until(state, Some(repository), rest, None, (deadline, budget));
       state.count(freed_pinned.0, freed);
       state.count(freed_pinned.1, pinned);
       state.count(LET_GO_TURNS, 1);
@@ -695,13 +765,11 @@ impl HeldSegment {
     }
   }
 
-  /// Lands it on the node's store through the store's sliced landing: each section a piece at a time
-  /// (`slates_store::store::PIECE_BYTES`) read from the origin's content store into one buffer each part hands back, as
-  /// git's push lands its pack (`git_push::landed_in_pieces`); committed, answered once durable. A piece the content store
-  /// no longer holds refuses it (`StoreError::NotStaged`).
-  pub(crate) async fn landed(
+  /// Opens a sliced landing on `self.disk` and streams all three sections (`Record`, `Payload`,
+  /// `Texts`) in [`slates_store::store::PIECE_BYTES`] slices from the origin's content store.
+  async fn stream_open(
     &self,
-  ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  ) -> Result<slates_store::owner::SlicedLanding, slates_store::owner::OwnerError> {
     use slates_store::store::PIECE_BYTES;
     let mut header = self.header;
     /// Format: a segment's sections: its record, its payload and its texts.
@@ -731,7 +799,38 @@ impl HeldSegment {
         buffer = open.part(buffer).await?;
       }
     }
-    open.commit().await
+    Ok(open)
+  }
+
+  /// Flushes pending buffered landings once and retries buffered commit, falling back to a
+  /// synchronous commit only if this single segment alone exceeds `Sizing::memory`.
+  async fn retry_landed_after_sync(
+    &self,
+  ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+    self.disk.sync().await?;
+    match self.stream_open().await?.commit_buffered().await {
+      Ok(located) => Ok(located),
+      Err(retry_err) if is_buffered_queue_limit(&retry_err) => {
+        self.stream_open().await?.commit().await
+      }
+      Err(retry_err) => Err(retry_err),
+    }
+  }
+
+  /// Lands it on the node's store through `FORMAT = 4` buffered sliced landing (S7a / A-957):
+  /// streams each section in [`slates_store::store::PIECE_BYTES`] pieces and commits via
+  /// `commit_buffered()` so durability barriers amortize into [`list_landed`]'s single
+  /// `StoreHandle::sync()`. If the bounded `PendingBuffered` budget refuses, flushes once and
+  /// retries buffered (falling back to synchronous `commit()` only if this segment alone exceeds
+  /// `Sizing::memory`).
+  pub(crate) async fn landed(
+    &self,
+  ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+    match self.stream_open().await?.commit_buffered().await {
+      Ok(located) => Ok(located),
+      Err(error) if is_buffered_queue_limit(&error) => self.retry_landed_after_sync().await,
+      Err(error) => Err(error),
+    }
   }
 
   /// Gives back the origin's holds of its sections (`vcs_store::put_names`'), a slice a turn where they `landed`
@@ -788,34 +887,94 @@ pub(crate) fn give_back_sections(
   }
 }
 
-/// `segment` of a push to `repository` held for its landing ([`HeldSegment`]): its `Record` `written` (by `hg_push`'s
-/// record turns over the intake's fork, a turn's steps at a time), its `Payload` its kept revisions' deltas as stock's
-/// revlog chunks (`chunks`, made a step at a time; goal 93, main's ruling (b)) and its `Texts` the index naming each
-/// revision held as a chunk there, each put whole in the content store, the buffers dropped here; its sequence the repository's
-/// next, its owner shard's to allocate (module docs). None where the node holds no store; refused where the chunks are
-/// not one a kept revision, or the content store refused a put.
-pub(crate) fn segment_held(
+/// One segment section (`Record`, `Payload`, or `Texts`) pre-hashed off the owner shard into
+/// single- or multi-window BLAKE3 identities so owner-shard storage skips re-hashing.
+enum PrehashedSection {
+  /// Single-window (or non-subtree-window) pre-hashed bytes.
+  Single(slates_vcs::Hashed<Vec<u8>>),
+  /// Multi-window pre-hashed bytes carrying both whole-object and per-window identities.
+  Windows(slates_vcs::content::HashedWindows),
+}
+
+impl PrehashedSection {
+  /// Hashes `bytes` in one pass using `ParallelWindowHasher` when multi-window subtree-aligned,
+  /// else `Hashed::of`.
+  fn hash_for_window(bytes: Vec<u8>, window: usize) -> Self {
+    if bytes.is_empty()
+      || bytes.len() <= window
+      || !slates_vcs::content::is_blake3_subtree_window(window)
+    {
+      return Self::Single(slates_vcs::Hashed::of(bytes));
+    }
+    let Some(mut hasher) = slates_vcs::content::ParallelWindowHasher::new(bytes, window) else {
+      return Self::Single(slates_vcs::Hashed::of(Vec::new()));
+    };
+    while let Some(true) = hasher.hash_next_in_place() {}
+    match hasher.finish() {
+      Some(windows) => Self::Windows(windows),
+      None => Self::Single(slates_vcs::Hashed::of(Vec::new())),
+    }
+  }
+
+  /// Plain BLAKE3 identity of the whole section.
+  fn identity(&self) -> slates_vcs::ContentId {
+    match self {
+      Self::Single(hashed) => hashed.identity(),
+      Self::Windows(windows) => windows.identity(),
+    }
+  }
+
+  /// Byte length of the section.
+  fn len(&self) -> u64 {
+    let raw = match self {
+      Self::Single(hashed) => hashed.bytes().len(),
+      Self::Windows(windows) => windows.len(),
+    };
+    u64::try_from(raw).unwrap_or(u64::MAX)
+  }
+}
+
+/// Inserts a [`PrehashedSection`] into the shard's content store whole without re-running BLAKE3,
+/// preserving the exact lend/settle contract of [`crate::vcs_store::put_names`].
+fn put_prehashed_names(
+  state: &mut ShardState,
+  section: &PrehashedSection,
+) -> Option<slates_vcs::ContentId> {
+  let need = section.len();
+  crate::vcs_store::within_budget(state, need, |stores| {
+    let content = stores.content_mut()?;
+    match section {
+      PrehashedSection::Single(hashed) => content.put_object_whole_hashed(hashed.as_ref()).ok(),
+      PrehashedSection::Windows(windows) => {
+        let id = content.put_object_hashed_windows(windows).ok()?;
+        if content.holds_whole(&id) {
+          Some(id)
+        } else {
+          let _ = content.release(&id);
+          let whole = windows.clone().into_hashed();
+          content.put_object_whole_hashed(whole.as_ref()).ok()
+        }
+      }
+    }
+  })
+}
+
+/// Stores the three pre-hashed segment sections into the origin's content store and allocates the
+/// repository's next changeset sequence.
+fn store_prehashed_segment(
   state: &mut ShardState,
   repository: RepositoryId,
-  segment: &PushSegment,
-  (written, (chunks, places)): (Vec<u8>, Chunks),
+  (record_pre, payload_pre, texts_pre): (PrehashedSection, PrehashedSection, PrehashedSection),
 ) -> Option<Result<HeldSegment, record::WriteRefused>> {
   let disk = state.vcs_disk.clone()?;
-  if places.len() != segment.texts.len() {
-    return Some(Err(record::WriteRefused::Allocation));
-  }
-  let length = |bytes: &[u8]| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-  // Put as any object is (the content store cuts it at its windows and names it by the plain BLAKE3 of its bytes, the
-  // key the node's store keeps a keyed section under: `SectionKind::keyed`).
-  let Some(record) = crate::vcs_store::put_names(state, &written) else {
+  let Some(record) = put_prehashed_names(state, &record_pre) else {
     return Some(Err(record::WriteRefused::Allocation));
   };
-  let Some(payload) = crate::vcs_store::put_names(state, &chunks) else {
+  let Some(payload) = put_prehashed_names(state, &payload_pre) else {
     crate::vcs_store::release_names(state, &record);
     return Some(Err(record::WriteRefused::Allocation));
   };
-  let texts = texts_section(&segment.texts, (payload.0, Some(&places)));
-  let Some(texts_held) = crate::vcs_store::put_names(state, &texts) else {
+  let Some(texts_held) = put_prehashed_names(state, &texts_pre) else {
     crate::vcs_store::release_names(state, &record);
     crate::vcs_store::release_names(state, &payload);
     return Some(Err(record::WriteRefused::Allocation));
@@ -839,10 +998,54 @@ pub(crate) fn segment_held(
   Some(Ok(HeldSegment {
     disk,
     header,
-    record: (record, length(&written)),
-    payload: (payload, length(&chunks)),
-    texts: (texts_held, length(&texts)),
+    record: (record, record_pre.len()),
+    payload: (payload, payload_pre.len()),
+    texts: (texts_held, texts_pre.len()),
   }))
+}
+
+/// `segment` of a push to `repository` held for its landing ([`HeldSegment`]): pre-hashes its
+/// `Record` and `Payload` across shards via `xshard::scatter_compute` and `ParallelWindowHasher`
+/// so owner-shard content storage runs zero BLAKE3, encodes `Texts` against the pre-hashed payload
+/// identity, puts all three whole in the origin content store, drops the buffers, and allocates
+/// the repository's next sequence. None where the node holds no store or the shard state went
+/// away; refused where chunk counts mismatch or the content store refused a put.
+pub(crate) async fn segment_held(
+  repository: RepositoryId,
+  segment: &PushSegment,
+  (written, (chunks, places)): (Vec<u8>, Chunks),
+) -> Option<Result<HeldSegment, record::WriteRefused>> {
+  if places.len() != segment.texts.len() {
+    return Some(Err(record::WriteRefused::Allocation));
+  }
+  let (origin, shards, quantum_ns, window) = crate::state::with_state(|state| {
+    state.vcs_disk.as_ref()?;
+    let window = state.vcs_stores.content()?.window();
+    Some((
+      state.shard,
+      state.shards.clone(),
+      state.config.step_quantum_ns(),
+      window,
+    ))
+  })??;
+  let hashed = crate::xshard::scatter_compute(
+    origin,
+    &shards,
+    vec![(written, window), (chunks, window)],
+    |(bytes, _)| u64::try_from(bytes.len()).unwrap_or(u64::MAX).max(1),
+    |(bytes, win)| PrehashedSection::hash_for_window(bytes, win),
+    quantum_ns,
+  )
+  .await?;
+  let mut iter = hashed.into_iter();
+  let (Some(record_pre), Some(payload_pre)) = (iter.next(), iter.next()) else {
+    return Some(Err(record::WriteRefused::Allocation));
+  };
+  let texts = texts_section(&segment.texts, (payload_pre.identity().0, Some(&places)));
+  let texts_pre = PrehashedSection::hash_for_window(texts, window);
+  crate::state::with_state(|state| {
+    store_prehashed_segment(state, repository, (record_pre, payload_pre, texts_pre))
+  })?
 }
 
 /// Counter: a push's object (a segment's `Record` or `Payload`, or its run's segment list) homed in the region at
@@ -905,12 +1108,50 @@ pub(crate) async fn homed_for(
   Some((outcome, homed.bytes))
 }
 
-/// `run`'s segment list ([`record::write_segment_list`]) homed in the region and landed on the node's store as a
-/// changeset of its own at its repository's next sequence, its one `Record` keyed by identity (main 01a20182's
-/// correction 3 of ruling R: never held for the region past its landing, so nothing grows with the history), then let go
-/// at its home as a segment's sections are. The list's identity, length and sequence, for the register's record
-/// ([`record::write_homed_run_reference`]); refused where no segment landed, its homing fell short or the store refused
-/// it. None when the shard's state is gone.
+/// Whether `error` is a store engine refusal (such as `PendingBuffered` reaching `Sizing::memory`
+/// during a buffered commit).
+fn is_buffered_queue_limit(error: &slates_store::owner::OwnerError) -> bool {
+  matches!(
+    error,
+    slates_store::owner::OwnerError::Store(slates_store::store::StoreError::Engine(_))
+  )
+}
+
+/// Appends the push's segment list record buffered onto `disk`, flushing once and retrying if
+/// `PendingBuffered` had no room left for the list record itself.
+async fn land_list_buffered(
+  disk: &StoreHandle,
+  header: Header,
+  bytes: Vec<u8>,
+  entries: &[record::SegmentEntry],
+) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  match disk
+    .land_buffered(header, vec![(SectionKind::Record, bytes)])
+    .await
+  {
+    Ok(located) => Ok(located),
+    Err(error) if is_buffered_queue_limit(&error) => {
+      disk.sync().await?;
+      let retry = record::write_segment_list(entries).ok_or(
+        slates_store::owner::OwnerError::Store(slates_store::store::StoreError::BadRow),
+      )?;
+      disk
+        .land_buffered(header, vec![(SectionKind::Record, retry)])
+        .await
+    }
+    Err(error) => Err(error),
+  }
+}
+
+/// `run`'s segment list ([`record::write_segment_list`]) homed in the region and landed buffered on
+/// the node's store as a changeset of its own at its repository's next sequence, followed by one
+/// single [`StoreHandle::sync`] durability barrier covering every buffered segment and the list
+/// itself (S7a / A-957). Its one `Record` is keyed by identity (main 01a20182's correction 3 of
+/// ruling R: never held for the region past its landing, so nothing grows with the history), then
+/// let go at its home as a segment's sections are. The list's identity, length and sequence, for
+/// the register's record ([`record::write_homed_run_reference`]); refused where no segment landed,
+/// its homing fell short, or the store refused the buffered landing or durability barrier. None
+/// when the shard's state is gone.
 pub(crate) async fn list_landed(
   run: &mut Run,
   repository: RepositoryId,
@@ -942,21 +1183,26 @@ pub(crate) async fn list_landed(
     time_ns: slates_rt::futures::now_ns(),
     sections: 0,
   };
-  let landed = disk.land(header, vec![(SectionKind::Record, bytes)]).await;
-  let shards = crate::state::with_state(|state| {
-    if landed.is_err() {
-      return Err(ListUnlanded::StoreRefused);
-    }
-    run.landed_at(sequence);
+  if land_list_buffered(&disk, header, bytes, &run.entries)
+    .await
+    .is_err()
+  {
+    return Some(Err(ListUnlanded::StoreRefused));
+  }
+  // Track the list sequence immediately so a failed sync or homing barrier forgets it cleanly.
+  run.landed_at(sequence);
+  // Single durability barrier covering all buffered segments and the segment list before any
+  // home barrier, `Db` `HgPush` commit, or client acknowledgement (S7a / A-957).
+  if disk.sync().await.is_err() {
+    return Some(Err(ListUnlanded::StoreRefused));
+  }
+  run.note_synced();
+  let origin = crate::state::with_state(|state| {
     state.count(LIST_RECORD_BYTES, len);
     let shards = state.shards.clone();
     crate::vcs_store::let_go_landed_pack_among(state, &identity, &shards);
-    Ok(state.shard)
+    state.shard
   })?;
-  let origin = match shards {
-    Ok(origin) => origin,
-    Err(unlanded) => return Some(Err(unlanded)),
-  };
   // The one barrier (A-727's rule, group commit per shard): every object the record will name, through its list, durable
   // at every home, each home shard's latest ticket published (this node's each at its shard, a remote home's by one
   // exchange), before the record is written.

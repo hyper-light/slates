@@ -69,6 +69,79 @@ impl From<index::Refused> for Unindexed {
   }
 }
 
+/// Owned bytes paired with their worker-computed BLAKE3 identity (either single-window [`Hashed`]
+/// or multi-window [`slates_vcs::content::HashedWindows`] computed in one pass on a worker shard
+/// so owner-shard storage skips per-window re-hashing).
+pub(crate) enum PrehashedBytes {
+  /// Single-window (or non-subtree-window) pre-hashed bytes.
+  Single(Hashed<Vec<u8>>),
+  /// Multi-window pre-hashed bytes carrying both whole-object and per-window identities.
+  Windows(slates_vcs::content::HashedWindows),
+}
+
+/// Borrowed view of [`PrehashedBytes`] for [`Puts::put_prehashed`].
+#[derive(Clone)]
+pub(crate) enum PrehashedBytesRef<'a> {
+  /// Single-window pre-hashed slice.
+  Single(Hashed<&'a [u8]>),
+  /// Multi-window pre-hashed object.
+  Windows(&'a slates_vcs::content::HashedWindows),
+}
+
+impl PrehashedBytes {
+  /// Hashes `bytes` once on a worker shard: computes per-window + whole-object identities in one
+  /// BLAKE3 pass via [`slates_vcs::content::ParallelWindowHasher`] when `bytes.len() > window`
+  /// and `window` is a BLAKE3 subtree multiple, or [`Hashed::of`] otherwise.
+  pub(crate) fn hash_for_store(bytes: Vec<u8>, window: usize) -> Self {
+    if bytes.is_empty()
+      || bytes.len() <= window
+      || !slates_vcs::content::is_blake3_subtree_window(window)
+    {
+      return Self::Single(Hashed::of(bytes));
+    }
+    let Some(mut hasher) = slates_vcs::content::ParallelWindowHasher::new(bytes, window) else {
+      return Self::Single(Hashed::of(Vec::new()));
+    };
+    while let Some(true) = hasher.hash_next_in_place() {}
+    match hasher.finish() {
+      Some(windows) => Self::Windows(windows),
+      None => Self::Single(Hashed::of(Vec::new())),
+    }
+  }
+
+  /// Plain BLAKE3 identity of the whole object.
+  pub(crate) fn identity(&self) -> ContentId {
+    match self {
+      Self::Single(hashed) => hashed.identity(),
+      Self::Windows(windows) => windows.identity(),
+    }
+  }
+
+  /// Byte length of the object.
+  pub(crate) fn len(&self) -> usize {
+    match self {
+      Self::Single(hashed) => hashed.bytes().len(),
+      Self::Windows(windows) => windows.len(),
+    }
+  }
+
+  /// Borrowed reference for [`Puts::put_prehashed`].
+  pub(crate) fn as_ref(&self) -> PrehashedBytesRef<'_> {
+    match self {
+      Self::Single(hashed) => PrehashedBytesRef::Single(hashed.as_ref()),
+      Self::Windows(windows) => PrehashedBytesRef::Windows(windows),
+    }
+  }
+
+  /// Recovers the owned byte buffer.
+  pub(crate) fn into_bytes(self) -> Vec<u8> {
+    match self {
+      Self::Single(hashed) => hashed.into_bytes(),
+      Self::Windows(windows) => windows.into_bytes(),
+    }
+  }
+}
+
 /// The holds the texts' puts took, given back once the rows hold the contents or the push is refused.
 #[derive(Default)]
 struct Puts(Vec<ContentId>);
@@ -81,13 +154,27 @@ impl Puts {
     Ok(identity)
   }
 
-  /// Keeps pre-hashed `hashed` as content without re-running BLAKE3 on the owner shard.
-  fn put_hashed(
+  /// Keeps pre-hashed `prehashed` as content whole without re-running BLAKE3 on the owner shard
+  /// (using `put_object_hashed_windows` for multi-window objects and bringing back whole only if a
+  /// previously let-go shared window is missing).
+  fn put_prehashed(
     &mut self,
     store: &mut ContentStore,
-    hashed: Hashed<&[u8]>,
+    prehashed: PrehashedBytesRef<'_>,
   ) -> Result<ContentId, Unindexed> {
-    let identity = store.put_object_whole_hashed(hashed)?;
+    let identity = match prehashed {
+      PrehashedBytesRef::Single(hashed) => store.put_object_whole_hashed(hashed)?,
+      PrehashedBytesRef::Windows(windows) => {
+        let identity = store.put_object_hashed_windows(windows)?;
+        if store.holds_whole(&identity) {
+          identity
+        } else {
+          let _ = store.release(&identity);
+          let hashed = windows.clone().into_hashed();
+          store.put_object_whole_hashed(hashed.as_ref())?
+        }
+      }
+    };
     self.0.push(identity);
     Ok(identity)
   }
@@ -164,10 +251,10 @@ pub(crate) struct PrecomputedFile<'a> {
   pub(crate) p1: Node,
   /// Stored second parent after `filerev::split` issue6528 normalization.
   pub(crate) p2: Node,
-  /// Pre-hashed file body bytes.
-  pub(crate) hashed_bytes: Hashed<&'a [u8]>,
+  /// Pre-hashed file body bytes (single- or multi-window).
+  pub(crate) hashed_bytes: PrehashedBytesRef<'a>,
   /// Optional pre-hashed metadata block bytes.
-  pub(crate) hashed_block: Option<Hashed<&'a [u8]>>,
+  pub(crate) hashed_block: Option<PrehashedBytesRef<'a>>,
 }
 
 /// Worker-precomputed metadata and BLAKE3 identities for [`keep_one_prepared`], allowing owner-shard
@@ -176,7 +263,7 @@ pub(crate) enum PrecomputedKeep<'a> {
   /// Changeset text already decoded and BLAKE3-hashed on a worker shard.
   Changeset {
     /// Pre-hashed changeset text.
-    hashed: Hashed<&'a [u8]>,
+    hashed: PrehashedBytesRef<'a>,
     /// Decoded manifest node.
     manifest: Node,
     /// Decoded branch name.
@@ -186,6 +273,16 @@ pub(crate) enum PrecomputedKeep<'a> {
   },
   /// Manifest revision with optional pre-hashed text and optional verified incoming delta.
   Manifest(PrecomputedManifest<'a>),
+  /// Manifest revision whose exact stored content (delta or whole snapshot) was already
+  /// pre-hashed on a worker shard and whose `(base, delta_len, chain)` fields are known.
+  StoredManifest {
+    /// Full manifest text byte length.
+    whole: u64,
+    /// Pre-hashed delta or whole manifest content to store in `ContentStore`.
+    content: PrehashedBytesRef<'a>,
+    /// Stored delta fields `(base_rev, delta_len, chain)` or `WHOLE`.
+    stored: crate::index::Stored,
+  },
   /// File revision already split and BLAKE3-hashed on a worker shard.
   File(PrecomputedFile<'a>),
   /// Streamed file or manifest revision taken a window at a time (goal 93, C1 (2)): its whole
@@ -242,6 +339,20 @@ pub(crate) fn keep_one_prepared(
       }),
       Some(content),
     ) => keep_stored_manifest(
+      fork,
+      store,
+      (arrived, content, whole, stored),
+      (&mut puts, admission),
+    ),
+    (
+      Log::Manifest,
+      Some(PrecomputedKeep::StoredManifest {
+        whole,
+        content,
+        stored,
+      }),
+      _,
+    ) => keep_prehashed_stored_manifest(
       fork,
       store,
       (arrived, content, whole, stored),
@@ -353,16 +464,56 @@ fn keep_default_revision(
   )
 }
 
+/// Appends one manifest whose delta or whole snapshot content was pre-hashed on a worker shard.
+fn keep_prehashed_stored_manifest(
+  fork: &mut HgIndex,
+  store: &mut ContentStore,
+  (arrived, content, whole, stored): (&Arrived, PrehashedBytesRef<'_>, u64, crate::index::Stored),
+  (puts, admission): (&mut Puts, &mut Admission),
+) -> Result<Option<KeptOne>, Unindexed> {
+  let content_id = puts.put_prehashed(store, content)?;
+  admission
+    .charge_items::<NewRevision>(1)
+    .map_err(Unindexed::from)?;
+  let row = NewRevision {
+    node: arrived.node,
+    p1: arrived.p1,
+    p2: arrived.p2,
+    link: arrived.link,
+    flags: 0,
+    len: whole,
+    bytes: content_id,
+    block: None,
+  };
+  let revs = fork
+    .append_stored(store, Log::Manifest, &[(row, stored)])
+    .map_err(Unindexed::from)?;
+  let stored_bytes = if stored.0 != crate::index::NONE {
+    stored.1
+  } else {
+    whole
+  };
+  Ok(revs.first().copied().map(|rev| KeptOne {
+    rev,
+    bytes: content_id,
+    block: None,
+    stored_bytes,
+  }))
+}
+
 /// Appends one changeset whose text was already decoded and BLAKE3-hashed on a worker shard.
 fn keep_precomputed_changeset(
   fork: &mut HgIndex,
   store: &mut ContentStore,
   arrived: &Arrived,
-  (hashed, manifest, branch, closed): (Hashed<&[u8]>, Node, &[u8], bool),
+  (hashed, manifest, branch, closed): (PrehashedBytesRef<'_>, Node, &[u8], bool),
   puts: &mut Puts,
 ) -> Result<Option<KeptOne>, Unindexed> {
-  let text_len = to_u64(hashed.bytes().len());
-  let text = puts.put_hashed(store, hashed)?;
+  let text_len = match &hashed {
+    PrehashedBytesRef::Single(h) => to_u64(h.bytes().len()),
+    PrehashedBytesRef::Windows(w) => to_u64(w.len()),
+  };
+  let text = puts.put_prehashed(store, hashed)?;
   let row = NewChangeset {
     node: arrived.node,
     p1: arrived.p1,
@@ -438,9 +589,9 @@ fn keep_precomputed_file(
 ) -> Result<Option<KeptOne>, Unindexed> {
   let block = file
     .hashed_block
-    .map(|hashed| puts.put_hashed(store, hashed))
+    .map(|hashed| puts.put_prehashed(store, hashed))
     .transpose()?;
-  let bytes = puts.put_hashed(store, file.hashed_bytes)?;
+  let bytes = puts.put_prehashed(store, file.hashed_bytes)?;
   let row = NewRevision {
     node: arrived.node,
     p1: file.p1,
