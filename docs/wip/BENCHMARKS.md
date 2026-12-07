@@ -20966,3 +20966,79 @@ preserved on record):
      (`p50 = 25.67 µs`) vs `main` **`46.29 µs`** (`p50 = 25.75 µs`) — dead-even within noise (`AGENTS.md §5`: a dead-even
      A/B does not land).
    - **Decision:** Dropped.
+
+---
+
+## Festival #3: Zero-Overload `A-957` Store Certification, `A-960` (`W6-IMAGE-DRAIN`) Peak RSS Reduction, and Measured-and-Rejected Wave-6/7 Candidates (2026-12-07)
+
+**Hardware & environment:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
+`1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with bitmap repack),
+`hg 7.2.4` (`hg serve`), and macOS `libbarrier_trace.dylib` `F_FULLFSYNC` interposer. Datasets: `git/git` (`86,282`
+commits, `424,984` objects, `2,041` refs), `hg-src` (`57,036` changesets), and `store_batch` (`293 × 64 KiB` segments).
+
+### 1. `A-957` (`S4 FORMAT = 4` Store Batch Sync) — Festival #3 Stage 5 Zero-Overload Re-Certification (`festival3_stage5_store_a957_2026_12_07_08_08_49.json`, `n = 8`, `overloaded_rounds = 0`, 2026-12-07)
+
+**Recorded command (`clamber_bench.py --suite store`, counterbalanced 4 base-first / 4 candidate-first, `overloaded_rounds = 0`, `load_start = { 13.50 16.61 16.15 }`, `load_end = { 11.13 15.80 15.87 }`):**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <program>/bench/clamber_bench.py \
+  --suite store --rounds 8 --segments 293 --seg-bytes 65536 \
+  --arm stock_fs=stock-fs \
+  --arm parent=slates:<program>/bench/bin/store_batch_cand#per-segment \
+  --arm a957_f4=slates:<program>/bench/bin/store_batch_cand#buffered \
+  --base-arm parent --candidate-arm a957_f4 \
+  --require-win store_batch_wall_s \
+  --out ~/.astack/slates/logging/metrics/festival3_stage5_store_a957_2026_12_07_08_08_49.json
+```
+
+| Arm (`n = 8`, `overloaded_rounds = 0`) | `store_batch_wall_s` (all 8, s) | Median ± σ (s) | OS-traced landing `F_FULLFSYNC` barriers | Median RSS (MiB) | Reopen verified | Comparison (`MWU p`) |
+|---|---|---|---|---|---|---|
+| `parent` (`store_batch_cand#per-segment`) | `1.3088, 1.3190, 1.3701, 1.3170, 1.3318, 1.3050, 1.3375, 1.4369` | `1.3254 ± 0.0440` | `293` (`8/8`) | `8.77` (`[8.44..8.95]`) | `8/8` | baseline |
+| `a957_f4` (`store_batch_cand#buffered`, `FORMAT = 4` + `SLSF`) | `0.0720, 0.0817, 0.0776, 0.0889, 0.0896, 0.0737, 0.0718, 0.2137` | **`0.0796 ± 0.0480`** (`CI95 [0.0720, 0.0896]`) | **`1`** (`8/8`) | **`8.89`** (`[8.88..9.03]`) | `8/8` | **`16.64×`** vs `parent` (**`MWU p = 0.000155`**, `CI95 [14.75, 18.38]`) |
+| `stock_fs` (raw unchecksummed write + 1 flush) | `0.0120, 0.0112, 0.0096, 0.0101, 0.0094, 0.0094, 0.0155, 0.0105` | `0.0103 ± 0.0021` | `1` (`8/8`) | — | — | `0.129×` (`p = 0.000155`; Rev 5 physical floor) |
+
+### 2. `A-960` (`W6-IMAGE-DRAIN` O(delta) `image_drain` & `ChunkArena` Fixes) — Festival #3 Stage 4 Peak RSS & Live Push/Read Telemetry (`festival3_stage4_keepalive_kq_2026_12_07_07_57_22.json`, `n = 3`, 2026-12-07)
+
+> **Load disclosure (`AGENTS.md §5`):** Stage 4 ran the kqueue HTTP/1.1 keep-alive driver (`levels = [1, 16, 64]`,
+> `warmup = 0.5 s`, `duration = 2.0 s`, `rounds = 3`, counterbalanced alternating arm order) at `loadavg_start =
+> [8.25, 11.03, 15.04]`, `loadavg_end = [16.13, 17.40, 16.40]` with `0` errors, `0` body-hash mismatches, and `0`
+> reconnects across every arm.
+
+| Workload & Metric | `slates_main` (`main@978eabbc`; all N, med) | `w5b` (`A-959`; all N, med) | `w6_drain` (`A-960`; all N, med) | Delta (`w6_drain`) |
+|---|---|---|---|---|
+| Stage 4 Git peak RSS (`n = 3`, MiB) | `1,419.41, 1,430.62, 1,320.12` (`1,419.41`) | `1,573.22, 1,446.20, 1,467.73` (`1,467.73`) | `1,335.20, 1,337.23, 1,329.95` (**`1,335.20`**, r3 **`1,329.95`**) | **`-137.8 MiB`** r3 (`1,468 -> 1,330 MiB`), **`-132.5 MiB`** med vs `w5b`; **`-84.2 MiB`** med vs `main@978eabbc` |
+| Stage 4 Hg peak RSS (`n = 3`, MiB) | `727.55, 727.70, 726.48` (`727.55`) | `730.69, 737.86, 731.69` (`731.69`) | `712.39, 718.06, 723.16` (**`718.06`**) | **`-13.6 MiB`** vs `w5b`, **`-9.5 MiB`** vs `main@978eabbc` |
+| Stage 1 `hg-ops` peak RSS (`n = 4`, MiB) | `1,131.80, 1,117.06, 1,138.58, 1,113.88` (`1,124.43`) | — | `1,116.72, 1,102.00, 1,107.14, 1,108.72` (**`1,107.93`**) | **`-16.5 MiB`** med (lower on `4/4` rounds) |
+| Live 57k `hg push` + 3 s `N = 64` `?cmd=heads` | `cut_paid_slices = 405,434` (`+26,152` during reads); `encode_turns = 406,820`; shard-0 `content_ranges.arena.allocated = 185.5 MiB`; `image_drain` CPU `30.5–39.4%` | — | `cut_paid_slices = 277` (**`+0`** during reads); `encode_turns = 1,327` (**`+0`**); shard-0 arena **`516.0 KiB`**; `image_drain` CPU **`0` samples** (`124,323 req/s`, `p50 = 465 µs`, `0` err) | **`1,464×`** fewer paid slices, **`368×`** less held shard-0 arena |
+
+### 3. Measured-and-Rejected Wave-6 / Wave-7 Candidates (`AGENTS.md §5`, 2026-12-07)
+
+Both candidates below were measured on Apple M5 Max (`Mac17,6`) and **dropped** (never merged to `main`):
+
+1. **`W6-HG-PUSH` (`clamber/w6-hg-push @ dcc154877`) — REJECTED:**
+   - **Hypothesis:** combine `PendingRowData::Keyed` 1-barrier spill, buffered Hg segments with a single `FORMAT = 4`
+     `StoreHandle::sync()`, parallel `ManifestChain` batches, `PrehashedBytes`, speculative `PipelinedBatch` double
+     buffering (`ComputeScatter::launch_remote`), and bounded multi-rev tip-file retention to beat `hg_push_full`.
+   - **Measured results (`festival3_stage1_hg_ops_2026_12_07_07_13_47.json`, `n = 4`, `57,036`-changeset `hg-src`,
+     disclosing `overloaded_rounds = 13` from concurrent host bursts):**
+     - `hg_push_full_server_s` was **slower in 4/4 rounds**: `12.9105, 16.0808, 13.4317, 12.4298 s` (median
+       **`13.1711 ± 1.6306 s`**) vs `slates_main` (`main@978eabbc`) `12.6488, 13.6406, 13.0862, 12.0251 s` (median
+       **`12.8675 ± 0.6836 s`**) — **`+0.304 s` slower** with **`2.39×` (`~2.4×`) worse σ**.
+     - `hg_clone_u_server_s` regressed **`6.5510 ± 0.3959 s`** (`6.7139, 7.1026, 6.3882, 6.2004 s`) ->
+       **`7.0371 ± 0.6317 s`** (`6.5972, 7.4769, 7.6434, 6.3712 s`; client E2E `10.50 s -> 13.66 s`).
+   - **Root cause (CPU profile):** moved work off idle threads onto critical-path shard-0 (`7.47 s -> 10.51 s` CPU,
+     `+3.04 s`): `ComputeScatter` executed bucket 0 plus backpressure fallback chunks on shard-0, cursor mismatches
+     discarded speculative batches (`pipelined.take()`), and `PrehashedBytes::hash_for_store` moved BLAKE3 from the
+     69%-idle store thread onto shard-0 (`+0.35 s`), while single-barrier `__fcntl` savings (`-0.91 s`) sat off the
+     critical path.
+   - **Decision:** Dropped (branch preserved on record at `dcc154877`).
+2. **`W7-EDGE-ROOFLINE` E3 (`17` shards across heterogeneous Super + Performance cores) — REJECTED:**
+   - **Hypothesis:** place shards on all 17 non-control physical cores of Apple M5 Max (`6 Super + 12 Performance`,
+     minus 1 control core) to scale HTTP keep-alive throughput past the 5-Super-shard plateau while keeping homes on
+     Super shards for R9 `< 50 µs`.
+   - **Measured results (`provision_bench` via `PROVISION_BENCH_SHARDS=17` vs default 5 Super shards, 2026-12-07):**
+     - `17` heterogeneous shards: `provision.spinning_1_p99` = **`156.71 µs`** (`own_shard = 73.88 µs` > `50 µs` R9
+       hard gate — **FAIL**).
+     - `5` Super shards: `provision.spinning_1_p99` = **`18.54 µs`** (`p50 = 10.88 µs`, `CI95 [17.79, 19.33] µs` —
+       **PASS**).
+   - **Decision:** Dropped E3 per R9 (`AGENTS.md §1`).
