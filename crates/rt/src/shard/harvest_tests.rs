@@ -120,3 +120,106 @@ fn a_quiet_shards_asks_a_harvests_cost_apart_each_harvest() {
   let (asks, harvests) = got.recv().unwrap();
   assert_eq!((asks, harvests), (QUIET_ASKS, QUIET_ASKS));
 }
+
+/// Shape: synthetic drain-phase work duration (10 ms) far above a zero-timeout empty driver
+/// harvest (~1 µs), isolating whether `after_work` excludes drain work from `learn_turn`.
+const DRAIN_WORK_NS: u64 = 10_000_000;
+
+/// R1 P4 (`ShardContext::after_work` `learn_turn` empty-harvest duration):
+/// Do: on a wake-tracking shard holding one idle socket readiness interest and a poller whose
+/// callback spends [`DRAIN_WORK_NS`] returning `false`, enqueue a no-op control wake (`Cancel` on
+/// an already-completed task) so `step()` executes drain work with `ready.is_empty()` (`did_work
+/// == true`), then run `after_work(outcome)` to perform an empty immediate harvest.
+/// Expect: `learn_turn` records only the empty harvest duration
+/// (`harvest_cost_ns() < DRAIN_WORK_NS / 4`), never the drain callback's `10 ms` duration.
+#[test]
+#[cfg_attr(miri, ignore)] // polls the real OS driver (kqueue/epoll) on a real clock
+fn after_work_empty_harvest_excludes_drain_time_from_learned_turn() {
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::{Duration, Instant};
+
+  use crate::control::Control;
+  use crate::runtime::WakeTracking;
+
+  static DELAY_ARMED: AtomicBool = AtomicBool::new(false);
+
+  let runtime = LocalRuntime::new(&RuntimeConfig {
+    shards: 1,
+    tasks_per_shard: 8,
+    timers_per_shard: 8,
+    ring_entries: 8,
+    step_budget_ns: 1_000_000,
+    timer_tick_ns: 100_000,
+    batch: 8,
+    pin: false,
+    cores: Vec::new(),
+    page_bytes: 4096,
+    spin_ns: 0,
+    wake_tracking: Some(WakeTracking {
+      prior_ns: 100_000,
+      shift: 3,
+      idle_ratio: 1,
+      idle_floor_ns: 0,
+      idle_ceiling_ns: u64::MAX,
+      quantum_ceiling_ns: u64::MAX,
+    }),
+  })
+  .unwrap();
+
+  let done_task = runtime.spawn(async {}).unwrap();
+  runtime.context().detach(done_task).unwrap();
+  runtime.run_until_idle();
+
+  let poller_task = runtime
+    .spawn(async {
+      futures::idle().await;
+    })
+    .unwrap();
+  let _waiter = runtime
+    .spawn(async {
+      let listener = crate::tcp::TcpListener::bind(
+        crate::tcp::SocketAddrV4::new(crate::tcp::Ipv4Addr::LOCALHOST, 0),
+        4,
+      )
+      .unwrap();
+      let _ = listener.accept().await;
+    })
+    .unwrap();
+  runtime.run_until_idle();
+
+  runtime
+    .context()
+    .register_poller(
+      poller_task,
+      Box::new(|| {
+        if DELAY_ARMED.swap(false, Ordering::SeqCst) {
+          let end = Instant::now() + Duration::from_nanos(DRAIN_WORK_NS);
+          while Instant::now() < end {
+            std::hint::spin_loop();
+          }
+        }
+        false
+      }),
+    )
+    .unwrap();
+
+  DELAY_ARMED.store(true, Ordering::SeqCst);
+  registry::send_control(runtime.shard_id().0, Control::Cancel(done_task.0)).unwrap();
+  let outcome = runtime.context().step();
+  assert!(outcome.did_work, "drain_control must report work");
+  assert!(
+    !DELAY_ARMED.load(Ordering::SeqCst),
+    "non-vacuity: poller must have executed the synthetic drain delay"
+  );
+  let _ = runtime.context().after_work(outcome);
+
+  let learned = runtime.context().harvest_cost_ns();
+  assert!(
+    learned > 0,
+    "non-vacuity: empty harvest must teach held_turn"
+  );
+  assert!(
+    learned < DRAIN_WORK_NS / 4,
+    "after_work learn_turn must exclude drain work ({DRAIN_WORK_NS} ns), got {learned} ns"
+  );
+}

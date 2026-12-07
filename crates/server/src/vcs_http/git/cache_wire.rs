@@ -360,16 +360,18 @@ fn normalize_borrowed_prefixes(query: &mut LsRefsQueryRef<'_>) {
 }
 
 /// Zero-allocation strict parser for a protocol v2 `ls-refs` command request carrying at most
-/// [`INLINE_LS_REFS_PREFIXES`] prefixes; returns `None` for any other command, excess prefixes,
-/// trailing bytes, or syntax/format mismatch so callers fall back to the full `Upload` path.
+/// [`INLINE_LS_REFS_PREFIXES`] prefixes, enforcing the exact structural `Admission` charge of
+/// `v2_request::decode` in the single pkt-line pass; returns `None` for any other command, excess
+/// prefixes, trailing bytes, admission overrun, or syntax/format mismatch so callers fall back to
+/// the full `Upload` path.
 pub(crate) fn parse_v2_ls_refs_borrowed<'a>(
   request_bytes: &'a [u8],
   format: ObjectFormat,
   room: u64,
 ) -> Option<LsRefsQueryRef<'a>> {
-  if u64::try_from(request_bytes.len()).ok()? > room {
-    return None;
-  }
+  let mut admission = Admission::new(room);
+  let head_charge = u64::try_from(core::mem::size_of::<Line<v2_request::Head<'_>>>()).ok()?;
+  let arg_charge = u64::try_from(core::mem::size_of::<Line<LsRefsArgument<'_>>>()).ok()?;
   let mut at = 0usize;
   let mut saw_cmd = false;
   let mut in_args = false;
@@ -387,12 +389,14 @@ pub(crate) fn parse_v2_ls_refs_borrowed<'a>(
     at = at.checked_add(took)?;
     match (in_args, packet) {
       (false, Packet::Data(raw)) => {
+        admission.charge(head_charge).ok()?;
         if !parse_v2_ls_refs_head_line(strip_v2_line(raw)?, &mut saw_cmd, &mut seen_format) {
           return None;
         }
       }
       (false, Packet::Delim) => in_args = true,
       (true, Packet::Data(raw)) => {
+        admission.charge(arg_charge).ok()?;
         if !parse_v2_ls_refs_arg_line(strip_v2_line(raw)?, &mut query) {
           return None;
         }

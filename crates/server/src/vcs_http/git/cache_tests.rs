@@ -3150,3 +3150,379 @@ fn wave8_fast_keepalive_info_refs_and_large_ls_refs_make_zero_large_frees() {
       && wv_after >= wv_before + 32
   );
 }
+
+/// Appends one pkt-line carrying `payload` (without validation so hostile inputs can be built).
+fn push_pkt(out: &mut Vec<u8>, payload: &[u8]) {
+  let total = payload.len().saturating_add(4);
+  out.extend_from_slice(format!("{total:04x}").as_bytes());
+  out.extend_from_slice(payload);
+}
+
+/// R1 P4 (`parse_v2_ls_refs_borrowed` Admission parity at tight `room`):
+/// Do: build a minimal valid `ls-refs` body carrying 1 head line and 6 `peel\n` argument lines
+/// (raw wire length well below `v2_request::decode`'s structural item charge) and test both
+/// `parse_v2_ls_refs_borrowed` and `parse_v2_ls_refs` at `charge - 1` and `charge`.
+/// Expect: both refuse (`None`) at `charge - 1` and both accept matching queries at `charge`.
+#[test]
+fn parse_v2_ls_refs_borrowed_matches_admission_at_tight_room() {
+  use slates_git::v2::Line;
+  use slates_git::v2::ls_refs::Argument as LsRefsArgument;
+  use slates_git::v2::request::Head as V2Head;
+
+  let wire = ls_refs_body(&[
+    b"peel\n", b"peel\n", b"peel\n", b"peel\n", b"peel\n", b"peel\n",
+  ]);
+  let head_charge = core::mem::size_of::<Line<V2Head<'static>>>();
+  let arg_charge = core::mem::size_of::<Line<LsRefsArgument<'static>>>().saturating_mul(6);
+  let exact_room = u64::try_from(head_charge.saturating_add(arg_charge)).expect("room");
+  assert!(
+    u64::try_from(wire.len()).expect("len") < exact_room,
+    "non-vacuity: wire bytes ({}) must be below structural admission charge ({exact_room})",
+    wire.len()
+  );
+  assert_eq!(
+    parse_v2_ls_refs(&wire, GitFormat::Sha1, exact_room - 1),
+    None
+  );
+  assert_eq!(
+    super::super::cache_wire::parse_v2_ls_refs_borrowed(&wire, GitFormat::Sha1, exact_room - 1),
+    None,
+    "borrowed parser must enforce the exact same structural Admission charge as v2_request::decode"
+  );
+  let owned = parse_v2_ls_refs(&wire, GitFormat::Sha1, exact_room).expect("exact room fits");
+  let borrowed =
+    super::super::cache_wire::parse_v2_ls_refs_borrowed(&wire, GitFormat::Sha1, exact_room)
+      .expect("borrowed parser must admit at exact structural room");
+  assert!(borrowed.matches(&owned));
+}
+
+/// Builds a proptest wire payload and its raw `ref-prefix ` count for differential oracle testing.
+fn build_proptest_v2_wire(
+  head_lines: &[Vec<u8>],
+  delim: u8,
+  arg_lines: &[Vec<u8>],
+  flush: bool,
+  trailing: &[u8],
+) -> (Vec<u8>, usize) {
+  let mut wire = Vec::new();
+  for line in head_lines {
+    push_pkt(&mut wire, line);
+  }
+  if delim == 1 {
+    wire.extend_from_slice(b"0001");
+  } else if delim == 2 {
+    wire.extend_from_slice(b"0002");
+  }
+  let mut raw_prefixes = 0usize;
+  for line in arg_lines {
+    push_pkt(&mut wire, line);
+    let stripped = line.strip_suffix(b"\n").unwrap_or(line);
+    if stripped.starts_with(b"ref-prefix ") {
+      raw_prefixes = raw_prefixes.saturating_add(1);
+    }
+  }
+  if flush {
+    wire.extend_from_slice(b"0000");
+  }
+  wire.extend_from_slice(trailing);
+  (wire, raw_prefixes)
+}
+
+/// Asserts soundness (and completeness for `<= 8` raw prefixes) between `parse_v2_ls_refs_borrowed`
+/// and canonical `parse_v2_ls_refs`.
+fn assert_ls_refs_parsers_agree(
+  wire: &[u8],
+  format: GitFormat,
+  room: u64,
+  raw_prefixes: Option<usize>,
+) {
+  let owned = parse_v2_ls_refs(wire, format, room);
+  let borrowed = super::super::cache_wire::parse_v2_ls_refs_borrowed(wire, format, room);
+  if let Some(fast) = borrowed {
+    let canonical = owned.expect("borrowed parser admitted a wire input that canonical refused");
+    assert!(
+      fast.matches(&canonical) && fast.to_owned_query() == canonical,
+      "borrowed {fast:?} != canonical {canonical:?}"
+    );
+  } else if let (Some(canonical), Some(prefixes)) = (owned, raw_prefixes)
+    && prefixes <= 8
+  {
+    panic!("borrowed parser missed eligible <=8-prefix ls-refs: canonical={canonical:?}");
+  }
+}
+
+/// Maps a proptest selector index to a representative protocol v2 head line.
+fn head_line_from_idx(idx: u8) -> Vec<u8> {
+  const HEAD_LINES: [&[u8]; 16] = [
+    b"command=ls-refs\n",
+    b"command=ls-refs",
+    b"command=fetch\n",
+    b"command=unknown\n",
+    b"agent=git/2.56\n",
+    b"agent",
+    b"session-id=abc\n",
+    b"server-option=opt=1\n",
+    b"object-format=sha1\n",
+    b"object-format=sha256\n",
+    b"object-format=bogus\n",
+    b"promisor-remote=x\n",
+    b"unknown-cap=1\n",
+    b"agent=bad\0nul\n",
+    b"agent=bad\nlf\n",
+    b"",
+  ];
+  HEAD_LINES[usize::from(idx) % HEAD_LINES.len()].to_vec()
+}
+
+/// Maps a proptest selector index + arbitrary prefix tail to a protocol v2 `ls-refs` arg line.
+fn arg_line_from_parts((idx, mut tail): (u8, Vec<u8>)) -> Vec<u8> {
+  const FIXED_ARGS: [&[u8]; 12] = [
+    b"peel\n",
+    b"peel",
+    b"symrefs\n",
+    b"unborn\n",
+    b"ref-prefix \n",
+    b"ref-prefix refs/heads/\n",
+    b"ref-prefix refs/heads/main\n",
+    b"ref-prefix refs/tags/\n",
+    b"ref-prefix HEAD",
+    b"ref-prefix bad\0nul\n",
+    b"ref-prefix bad\nlf\n",
+    b"unknown-arg\n",
+  ];
+  if usize::from(idx) < FIXED_ARGS.len() {
+    return FIXED_ARGS[usize::from(idx)].to_vec();
+  }
+  let mut line = b"ref-prefix refs/".to_vec();
+  line.append(&mut tail);
+  line.push(b'\n');
+  line
+}
+
+/// Maps a proptest selector index to a valid client capability line.
+fn valid_cap_from_idx(idx: u8) -> Vec<u8> {
+  const VALID_CAPS: [&[u8]; 4] = [
+    b"agent=git/2.56\n",
+    b"session-id=sid\n",
+    b"object-format=sha1\n",
+    b"object-format=sha256\n",
+  ];
+  VALID_CAPS[usize::from(idx) % VALID_CAPS.len()].to_vec()
+}
+
+/// Maps `(tight, room)` to either a tight room (`0..=max_tight`) or generous `1 MiB` room.
+fn pick_room(tight: bool, raw: u64, max_tight: u64) -> u64 {
+  if tight {
+    raw % max_tight.saturating_add(1)
+  } else {
+    1u64 << 20
+  }
+}
+
+proptest::proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config {
+    cases: slates_test_seeds::cases(if cfg!(miri) { 4 } else { 256 }),
+    ..proptest::test_runner::Config::default()
+  }))]
+
+  /// R1 P5 (differential oracle: `parse_v2_ls_refs_borrowed` == `parse_v2_ls_refs` on structured
+  /// protocol v2 inputs including tight `room`, `> 8` prefixes, duplicate/invalid caps, and trailing bytes).
+  #[test]
+  fn parse_v2_ls_refs_borrowed_matches_parse_v2_ls_refs_structured(
+    head_idxs in proptest::collection::vec(0u8..16, 0..6),
+    delim in 0u8..=2,
+    arg_parts in proptest::collection::vec((0u8..16, proptest::collection::vec(b'a'..=b'z', 0..12)), 0..12),
+    flush in proptest::bool::ANY,
+    trailing in proptest::collection::vec(proptest::num::u8::ANY, 0..4),
+    sha256 in proptest::bool::ANY,
+    tight_room in proptest::bool::ANY,
+    raw_room in 0u64..=1024,
+  ) {
+    let head_lines: Vec<Vec<u8>> = head_idxs.into_iter().map(head_line_from_idx).collect();
+    let arg_lines: Vec<Vec<u8>> = arg_parts.into_iter().map(arg_line_from_parts).collect();
+    let format = if sha256 { GitFormat::Sha256 } else { GitFormat::Sha1 };
+    let room = pick_room(tight_room, raw_room, 1024);
+    let (wire, raw_prefixes) = build_proptest_v2_wire(&head_lines, delim, &arg_lines, flush, &trailing);
+    assert_ls_refs_parsers_agree(&wire, format, room, Some(raw_prefixes));
+  }
+
+  /// R1 P5 (differential oracle: arbitrary/malformed pkt-line bytes never diverge between
+  /// `parse_v2_ls_refs_borrowed` and `parse_v2_ls_refs`).
+  #[test]
+  fn parse_v2_ls_refs_borrowed_matches_parse_v2_ls_refs_arbitrary_bytes(
+    wire in proptest::collection::vec(proptest::num::u8::ANY, 0..160),
+    sha256 in proptest::bool::ANY,
+    tight_room in proptest::bool::ANY,
+    raw_room in 0u64..=512,
+  ) {
+    let format = if sha256 { GitFormat::Sha256 } else { GitFormat::Sha1 };
+    let room = pick_room(tight_room, raw_room, 512);
+    assert_ls_refs_parsers_agree(&wire, format, room, None);
+  }
+
+  /// R1 P5 (differential oracle: valid `command=ls-refs` wire requests with 0..12 arguments —
+  /// including `> 8` prefixes, overlapping prefixes, and tight `room` around the structural
+  /// Admission boundary — stay exact across `parse_v2_ls_refs_borrowed` and `parse_v2_ls_refs`).
+  #[test]
+  fn parse_v2_ls_refs_borrowed_matches_parse_v2_ls_refs_valid_tight_room(
+    cap_idxs in proptest::collection::vec(0u8..4, 0..3),
+    arg_parts in proptest::collection::vec((0u8..16, proptest::collection::vec(b'a'..=b'z', 0..12)), 0..12),
+    sha256 in proptest::bool::ANY,
+    room in 0u64..=512,
+  ) {
+    let mut head_lines = vec![b"command=ls-refs\n".to_vec()];
+    head_lines.extend(cap_idxs.into_iter().map(valid_cap_from_idx));
+    let arg_lines: Vec<Vec<u8>> = arg_parts.into_iter().map(arg_line_from_parts).collect();
+    let format = if sha256 { GitFormat::Sha256 } else { GitFormat::Sha1 };
+    let (wire, raw_prefixes) = build_proptest_v2_wire(&head_lines, 1, &arg_lines, true, &[]);
+    assert_ls_refs_parsers_agree(&wire, format, room, Some(raw_prefixes));
+  }
+}
+
+/// Builds a synthetic open-read Git [`super::super::cache_wire::RefSnapshot`] for L1 policy-cache
+/// byte-budget tests.
+fn policy_budget_snapshot() -> super::super::cache_wire::RefSnapshot {
+  use slates_db::catalog::{
+    ObjectFormat as DbObjectFormat, PolicyEffect as DbPolicyEffect, PolicyNames as DbPolicyNames,
+    PolicyRight as DbPolicyRight, PolicyRule as DbPolicyRule, PolicyWho as DbPolicyWho,
+    RepositoryPolicy, RepositoryRecord, VcsTool as DbVcsTool,
+  };
+  let record = RepositoryRecord {
+    index_bits: 0,
+    id: RepositoryId { bytes: [0x61; 16] },
+    name: "policy-budget-repo".to_owned(),
+    tool: DbVcsTool::Git,
+    format: DbObjectFormat::Sha1,
+    default_branch: Some("refs/heads/main".to_owned()),
+    owner: owner_principal(),
+    policy: RepositoryPolicy {
+      version: 1,
+      rules: vec![DbPolicyRule {
+        names: DbPolicyNames::Refs,
+        pattern: "refs/*".to_owned(),
+        right: DbPolicyRight::Read,
+        effect: DbPolicyEffect::Allow,
+        who: DbPolicyWho::Anyone,
+      }],
+      hooks: Vec::new(),
+      hooks_env: Vec::new(),
+      signers: Vec::new(),
+      hg_publishing: true,
+    },
+  };
+  super::super::cache_wire::RefSnapshot {
+    record,
+    head: b"refs/heads/main".to_vec(),
+    format: GitFormat::Sha1,
+    refs: Vec::new(),
+  }
+}
+
+/// Builds a synthetic Windows `Principal::Sid` carrying a payload of `len` repeated `ch` bytes.
+fn synthetic_sid(ch: char, len: usize) -> Principal {
+  Principal::Sid {
+    host: HostId(1),
+    sid: format!("S-1-5-21-{}", ch.to_string().repeat(len)),
+  }
+}
+
+/// Verifies `insert_l1_ref` drops old `policy_cache` storage and resets `policy_cache_bytes` to `0`.
+fn assert_l1_ref_replacement_resets_policy_bytes(
+  snapshot: super::super::cache_wire::RefSnapshot,
+  sid: &Principal,
+  limits: (usize, usize),
+) {
+  super::insert_l1_ref(99, 2, 0, 1, snapshot.clone());
+  super::L1_REFS.with(|table| {
+    let mut guard = table.borrow_mut();
+    let idx = guard
+      .entries
+      .iter()
+      .position(|e| e.snapshot.record.name == "policy-budget-repo")
+      .expect("inserted");
+    assert_eq!(guard.entries[idx].reaches_read(sid, limits), Some(true));
+    assert!(guard.entries[idx].policy_cache_bytes >= 380);
+  });
+  super::insert_l1_ref(99, 2, 0, 2, snapshot);
+  super::L1_REFS.with(|table| {
+    let mut guard = table.borrow_mut();
+    let idx = guard
+      .entries
+      .iter()
+      .position(|e| e.snapshot.record.name == "policy-budget-repo")
+      .expect("replaced");
+    assert_eq!(
+      (
+        guard.entries[idx].policy_cache_bytes,
+        guard.entries[idx].policy_cache.is_empty()
+      ),
+      (0, true)
+    );
+    guard.entries.clear();
+  });
+}
+
+/// Verifies byte-cap eviction and oversized-SID live fallback on one `L1RefEntry`.
+fn assert_l1_entry_policy_byte_eviction(entry: &mut super::L1RefEntry, limits: (usize, usize)) {
+  let (_, byte_cap) = limits;
+  let (sid2, sid3) = (synthetic_sid('b', 380), synthetic_sid('c', 380));
+  assert_eq!(entry.reaches_read(&sid2, limits), Some(true));
+  assert_eq!(entry.reaches_read(&sid3, limits), Some(true));
+  assert_eq!(
+    entry.policy_cache_bytes,
+    super::policy_cache_heap_bytes(&entry.policy_cache)
+  );
+  assert!(entry.policy_cache_bytes <= byte_cap && entry.policy_cache.len() <= 2);
+
+  let huge_sid = synthetic_sid('z', byte_cap.saturating_add(128));
+  let before_huge = entry.policy_cache_bytes;
+  assert_eq!(entry.reaches_read(&huge_sid, limits), Some(true));
+  assert_eq!(entry.policy_cache_bytes, before_huge);
+}
+
+/// R1 P3 (`L1RefEntry::policy_cache` byte-budget enforcement alongside `cred_cap`):
+/// Do: insert an `L1RefEntry` with an open-read Git snapshot, evaluate `reaches_read` and
+/// `all_refs_visible` with Windows `Principal::Sid` strings that stay under `cred_cap` count while
+/// crossing the derived byte cap (`policy_cache_byte_cap`), an oversized SID `> byte_cap`, and
+/// finally evict/replace the `L1RefEntry` via `insert_l1_ref`.
+/// Expect: `policy_cache_bytes` tracks exact heap capacity (`policy_cache_heap_bytes`), updating
+/// an existing principal in-place adds 0 bytes, crossing `byte_cap` clears prior entries to stay
+/// strictly `<= byte_cap`, oversized SIDs still return live verdicts without caching, and
+/// replacement resets `policy_cache_bytes` to `0`.
+#[test]
+fn l1_ref_policy_cache_enforces_byte_budget_and_updates_on_insert_and_eviction() {
+  let snapshot = policy_budget_snapshot();
+  let cred_cap = 16usize;
+  let byte_cap = super::policy_cache_byte_cap(cred_cap, 1024);
+  let limits = (cred_cap, byte_cap);
+  assert!(byte_cap <= 1024 && byte_cap > 0);
+  let mut entry = super::L1RefEntry {
+    edge_id: 1,
+    owner_partition: 0,
+    owner_part_gen: 1,
+    snapshot: snapshot.clone(),
+    rendered_ls_refs: Vec::new(),
+    rendered_ls_refs_bytes: 0,
+    policy_cache: Vec::new(),
+    policy_cache_bytes: 0,
+    last_use: 1,
+  };
+
+  let sid1 = synthetic_sid('a', 380);
+  assert_eq!(entry.reaches_read(&sid1, limits), Some(true));
+  let after_sid1 = entry.policy_cache_bytes;
+  assert_eq!(
+    after_sid1,
+    super::policy_cache_heap_bytes(&entry.policy_cache)
+  );
+  assert!(after_sid1 >= 380 && after_sid1 <= byte_cap);
+
+  assert_eq!(entry.all_refs_visible(&sid1, limits), Some(true));
+  assert_eq!(
+    (entry.policy_cache_bytes, entry.policy_cache.len()),
+    (after_sid1, 1)
+  );
+
+  assert_l1_entry_policy_byte_eviction(&mut entry, limits);
+  assert_l1_ref_replacement_resets_policy_bytes(snapshot, &sid1, limits);
+}

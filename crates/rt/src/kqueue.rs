@@ -123,8 +123,9 @@ mod os {
     }
   }
 
-  /// Drops a pending readiness change for `(raw, writable)` if not yet flushed, or queues an
-  /// internal `EV_DISABLE` so an already-flushed persistent knote cannot fire after cancellation.
+  /// Drops any pending non-internal readiness change for `(raw, writable)` and queues one
+  /// internal `EV_DISABLE` unless one is already queued, so an already-flushed persistent knote
+  /// cannot fire even after a second registration followed by cancellation before `wait()`.
   pub(super) fn forget_change(changes: &mut Vec<RawEvent>, raw: i32, writable: bool) {
     let ident = raw_to_ident(raw);
     let filter = if writable {
@@ -132,9 +133,14 @@ mod os {
     } else {
       libc::EVFILT_READ
     };
-    let before = changes.len();
     changes.retain(|ev| !(ev.ident == ident && ev.filter == filter && ev.udata != INTERNAL_TAG));
-    if changes.len() == before {
+    let already_disabling = changes.iter().any(|ev| {
+      ev.ident == ident
+        && ev.filter == filter
+        && ev.udata == INTERNAL_TAG
+        && (ev.flags & libc::EV_DISABLE) != 0
+    });
+    if !already_disabling {
       changes.push(libc::kevent64_s {
         ident,
         filter,
@@ -540,6 +546,61 @@ mod tests {
     driver.wait(Some(0), &mut out).unwrap();
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].user_data, TAG_REUSED);
+
+    drop(driver);
+    drop(registration);
+  }
+
+  /// R1 P3 (`kqueue::os::forget_change` suppression contract):
+  /// Do: flush an enabled persistent read knote (`register -> wait` with no data), queue a second
+  /// `register_readable` on the same descriptor before `wait()`, immediately call
+  /// `forget_readiness`, then write bytes to the pipe and `wait(Some(0))`; also verify double
+  /// `forget_readiness` and `forget_readiness -> register_readable -> wait` recovery.
+  /// Expect: the already-flushed knote is disabled in the kernel (`out.is_empty()`), double forget
+  /// emits zero spurious completions, and re-registering after forget delivers the new tag cleanly.
+  #[test]
+  #[cfg_attr(miri, ignore)]
+  fn forget_readiness_disables_flushed_knote_even_after_queued_re_register() {
+    let prepared = os_driver().unwrap();
+    let (registration, _control) =
+      crate::registry::register(2, 1, crate::runtime::register_kick(prepared.kick_fd)).unwrap();
+    let kick = crate::registry::with_entry(registration.shard(), |entry| entry.kick).unwrap();
+    let mut driver = (prepared.seed)(kick).unwrap();
+
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    let raw = reader.as_raw_fd();
+    let mut out = Vec::new();
+    let mut byte = [0u8; 1];
+
+    // Step 1: flush an armed knote (`TAG_FIRST`) into the kernel while the pipe is empty.
+    driver.register_readable(raw, TAG_FIRST).unwrap();
+    driver.wait(Some(0), &mut out).unwrap();
+    assert!(out.is_empty(), "{out:?}");
+
+    // Step 2: queue a second registration (`TAG_SECOND`), then cancel via one `forget_readiness`
+    // before `wait()`. Even though the pending `TAG_SECOND` change is dropped, the previously
+    // flushed kernel knote must still be disabled.
+    driver.register_readable(raw, TAG_SECOND).unwrap();
+    driver.forget_readiness(raw, false);
+    rustix::io::write(&writer, &[7]).unwrap();
+    driver.wait(Some(0), &mut out).unwrap();
+    assert!(
+      out.is_empty(),
+      "previously flushed knote must be disabled after register -> wait -> register -> forget -> wait: {out:?}"
+    );
+
+    // Step 3: double `forget_readiness` must not emit spurious completions.
+    driver.forget_readiness(raw, false);
+    driver.forget_readiness(raw, false);
+    driver.wait(Some(0), &mut out).unwrap();
+    assert!(out.is_empty(), "double forget must emit nothing: {out:?}");
+
+    // Step 4: re-registering after forget re-enables readiness with the new tag on unread bytes.
+    driver.register_readable(raw, TAG_REUSED).unwrap();
+    driver.wait(Some(0), &mut out).unwrap();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].user_data, TAG_REUSED);
+    let _ = rustix::io::read(&reader, &mut byte).unwrap();
 
     drop(driver);
     drop(registration);

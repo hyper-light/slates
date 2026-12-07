@@ -576,11 +576,29 @@ fn hash_wire_key_parts<H: core::hash::Hasher>(
 }
 
 /// Heap bytes owned by `principal` beyond `size_of::<Principal>()`.
-fn principal_heap_bytes(principal: &Principal) -> usize {
+pub(crate) fn principal_heap_bytes(principal: &Principal) -> usize {
   match principal {
     Principal::Sid { sid, .. } => sid.capacity(),
     Principal::Uid { .. } | Principal::Certificate { .. } | Principal::Consumer { .. } => 0,
   }
+}
+
+/// Exact heap bytes a fresh `principal.clone()` allocates (`sid.len()` for Windows SIDs; `0` on Unix).
+pub(crate) fn principal_cloned_heap_bytes(principal: &Principal) -> usize {
+  match principal {
+    Principal::Sid { sid, .. } => sid.len(),
+    Principal::Uid { .. } | Principal::Certificate { .. } | Principal::Consumer { .. } => 0,
+  }
+}
+
+/// Exact owned heap bytes held by `verdicts` (`Vec` backing buffer + per-principal heap strings).
+fn read_verdicts_heap_bytes(verdicts: &Vec<(Principal, bool)>) -> usize {
+  verdicts
+    .capacity()
+    .saturating_mul(core::mem::size_of::<(Principal, bool)>())
+    .saturating_add(verdicts.iter().fold(0usize, |acc, (principal, _)| {
+      acc.saturating_add(principal_heap_bytes(principal))
+    }))
 }
 
 /// Heap bytes owned by `rule` beyond `size_of::<PolicyRule>()`.
@@ -725,24 +743,68 @@ impl SmallEntry {
     }
   }
 
-  /// Evaluates or reuses the cached `Right::Read` policy verdict for `principal` on this
-  /// epoch-validated snapshot (zero heap allocations on warm hits). Returns `None` if the policy
-  /// cannot be compiled.
-  pub(crate) fn reaches_read(&mut self, principal: &Principal) -> Option<bool> {
-    if let Some(&(_, allowed)) = self.read_verdicts.iter().find(|(p, _)| p == principal) {
-      return Some(allowed);
-    }
-    let allowed = crate::vcs_policy::reaches(
-      &self.repository,
-      principal,
-      &[crate::vcs_policy::Right::Read],
-    )
-    .ok()?;
-    if self.read_verdicts.len() >= SMALL_POLICY_VERDICT_CAP {
-      self.read_verdicts.clear();
-    }
-    self.read_verdicts.push((principal.clone(), allowed));
-    Some(allowed)
+  /// Returns the cached `Right::Read` policy verdict for `principal` on this epoch-validated
+  /// snapshot with zero heap allocations on warm hits.
+  fn cached_read_verdict(&self, principal: &Principal) -> Option<bool> {
+    self
+      .read_verdicts
+      .iter()
+      .find(|(known, _)| known == principal)
+      .map(|&(_, allowed)| allowed)
+  }
+
+  /// Exact owned heap bytes currently held by `self.read_verdicts`.
+  fn verdicts_heap_bytes(&self) -> usize {
+    read_verdicts_heap_bytes(&self.read_verdicts)
+  }
+}
+
+/// Plans whether inserting one principal carrying `sid_bytes` of cloned heap storage into
+/// `entry.read_verdicts` fits within `cap`, returning `(should_clear, target_vec_cap,
+/// projected_entry_bytes)` or `None` if even a single verdict would exceed `cap`.
+fn plan_verdict_growth(
+  entry: &SmallEntry,
+  sid_bytes: usize,
+  cap: usize,
+) -> Option<(bool, usize, usize)> {
+  let elem_size = core::mem::size_of::<(Principal, bool)>();
+  let old_verdicts = entry.verdicts_heap_bytes();
+  let base_bytes = entry.bytes.saturating_sub(old_verdicts);
+  let min_one = base_bytes
+    .saturating_add(elem_size)
+    .saturating_add(sid_bytes);
+  if min_one > cap {
+    return None;
+  }
+  let len = entry.read_verdicts.len();
+  let vec_cap = entry.read_verdicts.capacity();
+  if len >= SMALL_POLICY_VERDICT_CAP {
+    return Some((true, 1, min_one));
+  }
+  let existing_sids = old_verdicts.saturating_sub(vec_cap.saturating_mul(elem_size));
+  let desired_cap = if len < vec_cap {
+    vec_cap
+  } else {
+    vec_cap
+      .saturating_mul(BULK_GROWTH_FACTOR)
+      .clamp(1, SMALL_POLICY_VERDICT_CAP)
+  };
+  let desired_total = base_bytes
+    .saturating_add(desired_cap.saturating_mul(elem_size))
+    .saturating_add(existing_sids)
+    .saturating_add(sid_bytes);
+  if desired_total <= cap {
+    return Some((false, desired_cap, desired_total));
+  }
+  let tight_cap = len.saturating_add(1);
+  let tight_total = base_bytes
+    .saturating_add(tight_cap.saturating_mul(elem_size))
+    .saturating_add(existing_sids)
+    .saturating_add(sid_bytes);
+  if tight_total <= cap {
+    Some((false, tight_cap, tight_total))
+  } else {
+    Some((true, 1, min_one))
   }
 }
 
@@ -851,6 +913,15 @@ impl ShardSmallCache {
     }
   }
 
+  /// Effective byte cap after applying any test override.
+  fn effective_cap(&self, cap: usize) -> usize {
+    #[cfg(test)]
+    if let Some(override_cap) = self.cap_override {
+      return override_cap;
+    }
+    cap
+  }
+
   /// Evicts least-recently-used tail entries in O(1) per eviction ONLY while `used + needed > cap`.
   fn make_room(&mut self, needed: usize, cap: usize) {
     while self.used_bytes.saturating_add(needed) > cap {
@@ -859,6 +930,127 @@ impl ShardSmallCache {
       };
       self.remove_slot(oldest);
     }
+  }
+
+  /// Evicts least-recently-used tail entries other than `keep_slot` while `used + needed > cap`.
+  fn evict_other_lru(&mut self, keep_slot: usize, needed: usize, cap: usize) {
+    while self.used_bytes.saturating_add(needed) > cap {
+      let Some(oldest) = self.tail else {
+        break;
+      };
+      if oldest == keep_slot {
+        break;
+      }
+      self.remove_slot(oldest);
+    }
+  }
+
+  /// Clears cached `read_verdicts` on `slot` and releases their accounted heap bytes immediately.
+  fn clear_slot_verdicts(&mut self, slot: usize) {
+    let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) else {
+      return;
+    };
+    let old_verdicts = node.entry.verdicts_heap_bytes();
+    if old_verdicts == 0 && node.entry.read_verdicts.is_empty() {
+      return;
+    }
+    node.entry.read_verdicts = Vec::new();
+    node.entry.bytes = node.entry.bytes.saturating_sub(old_verdicts);
+    self.used_bytes = self.used_bytes.saturating_sub(old_verdicts);
+  }
+
+  /// Reserves up to `target_cap`, pushes `(principal, allowed)` onto `slot`'s `read_verdicts`,
+  /// and reconciles `entry.bytes` and `self.used_bytes` strictly within `cap`.
+  fn push_verdict_and_account(
+    &mut self,
+    slot: usize,
+    principal: &Principal,
+    allowed: bool,
+    target_cap: usize,
+    cap: usize,
+  ) {
+    let Some(node) = self.nodes.get_mut(slot).and_then(Option::as_mut) else {
+      return;
+    };
+    let old_entry = node.entry.bytes;
+    let base_bytes = old_entry.saturating_sub(node.entry.verdicts_heap_bytes());
+    let need = target_cap.saturating_sub(node.entry.read_verdicts.len());
+    if node.entry.read_verdicts.capacity() < target_cap {
+      node.entry.read_verdicts.reserve_exact(need);
+    }
+    node.entry.read_verdicts.push((principal.clone(), allowed));
+    let actual_entry = base_bytes.saturating_add(node.entry.verdicts_heap_bytes());
+    let next_used = self
+      .used_bytes
+      .saturating_sub(old_entry)
+      .saturating_add(actual_entry);
+    if next_used > cap {
+      node.entry.read_verdicts = Vec::new();
+      node.entry.bytes = base_bytes;
+      self.used_bytes = self
+        .used_bytes
+        .saturating_sub(old_entry)
+        .saturating_add(base_bytes);
+      return;
+    }
+    node.entry.bytes = actual_entry;
+    self.used_bytes = next_used;
+  }
+
+  /// Caches `(principal, allowed)` on `slot` while strictly enforcing `self.used_bytes <= cap`
+  /// (evicting other LRU entries first, then clearing stale verdicts on `slot` if needed).
+  fn cache_read_verdict(&mut self, slot: usize, principal: &Principal, allowed: bool, cap: usize) {
+    let sid_bytes = principal_cloned_heap_bytes(principal);
+    let Some((should_clear, mut target_cap, projected_entry)) = self
+      .nodes
+      .get(slot)
+      .and_then(Option::as_ref)
+      .and_then(|node| plan_verdict_growth(&node.entry, sid_bytes, cap))
+    else {
+      return;
+    };
+    if should_clear {
+      self.clear_slot_verdicts(slot);
+    }
+    let old_entry = self
+      .nodes
+      .get(slot)
+      .and_then(Option::as_ref)
+      .map_or(0, |node| node.entry.bytes);
+    let mut delta = projected_entry.saturating_sub(old_entry);
+    self.evict_other_lru(slot, delta, cap);
+    if self.used_bytes.saturating_add(delta) > cap {
+      self.clear_slot_verdicts(slot);
+      target_cap = 1;
+      delta = core::mem::size_of::<(Principal, bool)>().saturating_add(sid_bytes);
+      self.evict_other_lru(slot, delta, cap);
+    }
+    if self.used_bytes.saturating_add(delta) <= cap {
+      self.push_verdict_and_account(slot, principal, allowed, target_cap, cap);
+    }
+  }
+
+  /// Evaluates or reuses `Right::Read` policy for `principal` on `slot` with zero allocations on
+  /// warm hits and exact byte-cap accounting into `self.used_bytes` on verdict inserts.
+  fn reaches_read_slot(
+    &mut self,
+    slot: usize,
+    principal: &Principal,
+    cap_bytes: usize,
+  ) -> Option<bool> {
+    let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+    if let Some(allowed) = node.entry.cached_read_verdict(principal) {
+      return Some(allowed);
+    }
+    let allowed = crate::vcs_policy::reaches(
+      &node.entry.repository,
+      principal,
+      &[crate::vcs_policy::Right::Read],
+    )
+    .ok()?;
+    let cap = self.effective_cap(cap_bytes);
+    self.cache_read_verdict(slot, principal, allowed, cap);
+    Some(allowed)
   }
 
   /// Allocates a slot index from the free list or appends to the arena.
@@ -885,8 +1077,7 @@ impl ShardSmallCache {
     share_eligible: bool,
     shared_origin: Option<(usize, u64)>,
   ) -> (bool, bool) {
-    #[cfg(test)]
-    let cap = self.cap_override.unwrap_or(cap);
+    let cap = self.effective_cap(cap);
     if entry.bytes > cap || current_epoch(entry.repo_id) != entry.epoch {
       return (false, false);
     }
@@ -2102,21 +2293,31 @@ pub(crate) fn check_small_fast(
   owner_live: Option<(RepositoryId, u64)>,
   principal: &Principal,
 ) -> SmallFastCheck {
-  with_small_fast_slot(key, cap_bytes, |slot, entry| {
+  with_small_fast_slot(key, cap_bytes, |cache, slot| {
+    let Some(node) = cache.nodes.get(slot).and_then(Option::as_ref) else {
+      return SmallFastCheck::Miss;
+    };
+    let (repo_id, policy_version, media_type, epoch, body_len) = (
+      node.entry.repo_id,
+      node.entry.policy_version,
+      node.entry.media_type,
+      node.entry.epoch,
+      node.entry.body.len(),
+    );
     if let Some((live_id, live_policy_ver)) = owner_live
-      && (entry.repo_id != live_id || entry.policy_version != live_policy_ver)
+      && (repo_id != live_id || policy_version != live_policy_ver)
     {
-      return SmallFastCheck::Invalidate(entry.repo_id);
+      return SmallFastCheck::Invalidate(repo_id);
     }
-    if entry.media_type != slates_hg::http::MEDIA_TYPE_V1 {
+    if media_type != slates_hg::http::MEDIA_TYPE_V1 {
       return SmallFastCheck::Miss;
     }
-    match entry.reaches_read(principal) {
+    match cache.reaches_read_slot(slot, principal, cap_bytes) {
       Some(true) => SmallFastCheck::Ready(SmallFastHandle {
         slot,
-        repo_id: entry.repo_id,
-        epoch: entry.epoch,
-        body_len: entry.body.len(),
+        repo_id,
+        epoch,
+        body_len,
       }),
       _ => SmallFastCheck::Miss,
     }
@@ -2145,14 +2346,15 @@ pub(crate) fn with_small_slot_body<R>(
 }
 
 /// Zero-allocation borrowed lookup into `HG_SMALL_CACHE` (and `SHARED_SMALL` with bounded local
-/// caching on off-owner shards): invokes `f(slot, &mut SmallEntry)` directly while borrowing the
-/// entry in-place, eliminating `WireKey`, `RepositoryRecord`, and payload `Vec<u8>` allocations on
-/// warm keep-alive hits. Off-owner cached copies track their `(slot_idx, seqlock_seq)` in
-/// `SHARED_SMALL` so shared-set evictions invalidate them immediately.
+/// caching on off-owner shards): invokes `f(&mut ShardSmallCache, slot)` directly while borrowing
+/// the cache in-place, eliminating `WireKey`, `RepositoryRecord`, and payload `Vec<u8>` allocations
+/// on warm keep-alive hits while permitting exact byte-cap accounting on verdict inserts. Off-owner
+/// cached copies track their `(slot_idx, seqlock_seq)` in `SHARED_SMALL` so shared-set evictions
+/// invalidate them immediately.
 fn with_small_fast_slot<R>(
   key: WireKeyRef<'_>,
   cap_bytes: usize,
-  f: impl FnOnce(usize, &mut SmallEntry) -> R,
+  f: impl FnOnce(&mut ShardSmallCache, usize) -> R,
 ) -> Option<R> {
   let key_like: &dyn WireKeyLike = &key;
   let mut f = Some(f);
@@ -2162,8 +2364,7 @@ fn with_small_fast_slot<R>(
       return None;
     }
     let slot = cache.get_slot_mut(key_like)?;
-    let node = cache.nodes.get_mut(slot).and_then(Option::as_mut)?;
-    f.take().map(|cb| cb(slot, &mut node.entry))
+    f.take().map(|cb| cb(&mut cache, slot))
   });
   if local.is_some() {
     return local;
@@ -2192,8 +2393,7 @@ fn with_small_fast_slot<R>(
       return None;
     }
     let slot = cache.get_slot_mut(key_like)?;
-    let node = cache.nodes.get_mut(slot).and_then(Option::as_mut)?;
-    f.take().map(|cb| cb(slot, &mut node.entry))
+    f.take().map(|cb| cb(&mut cache, slot))
   })
 }
 
@@ -4422,5 +4622,143 @@ mod tests {
       (tiny, ci, m5, big),
       (2, 16, 72, slates_rt::registry::MAX_SHARDS)
     );
+  }
+
+  /// Builds a synthetic open-read Mercurial `RepositoryRecord` for local cache budget tests.
+  fn open_read_record(repo_id: RepositoryId, name: &str) -> RepositoryRecord {
+    use slates_db::catalog::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+    RepositoryRecord {
+      index_bits: 0,
+      id: repo_id,
+      name: name.to_owned(),
+      tool: VcsTool::Mercurial,
+      format: ObjectFormat::Sha1,
+      default_branch: None,
+      owner: Principal::Uid {
+        host: HostId(0),
+        uid: OWNER,
+      },
+      policy: RepositoryPolicy {
+        version: 1,
+        rules: vec![PolicyRule {
+          names: PolicyNames::Branches,
+          pattern: "*".to_owned(),
+          right: PolicyRight::Read,
+          effect: PolicyEffect::Allow,
+          who: PolicyWho::Anyone,
+        }],
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    }
+  }
+
+  /// Builds a synthetic Windows `Principal::Sid` carrying `len` repeated digits `digit`.
+  fn synthetic_hg_sid(digit: char, len: usize) -> Principal {
+    Principal::Sid {
+      host: HostId(1),
+      sid: format!("S-1-5-21-{}", digit.to_string().repeat(len)),
+    }
+  }
+
+  /// Publishes two open-read small entries under a tight derived `cap` and returns `(cap, key2_ref)`.
+  fn seed_two_small_entries_for_sid_budget(
+    ns: u64,
+    repo_id: RepositoryId,
+  ) -> (usize, super::WireKeyRef<'static>) {
+    let epoch = current_epoch(repo_id);
+    let key1 = WireKey {
+      namespace: ns,
+      repo_name: "sid-repo-1".to_owned(),
+      cmd: WireCmd::Heads,
+      args: Vec::new(),
+    };
+    let key2 = WireKey {
+      namespace: ns,
+      repo_name: "sid-repo-2".to_owned(),
+      cmd: WireCmd::Heads,
+      args: Vec::new(),
+    };
+    let e1 = SmallEntry::new(
+      &key1,
+      repo_id,
+      epoch,
+      open_read_record(repo_id, "sid-repo-1"),
+      slates_hg::http::MEDIA_TYPE_V1,
+      b"0000\n".to_vec(),
+    );
+    let e2 = SmallEntry::new(
+      &key2,
+      repo_id,
+      epoch,
+      open_read_record(repo_id, "sid-repo-2"),
+      slates_hg::http::MEDIA_TYPE_V1,
+      b"1111\n".to_vec(),
+    );
+    let cap = e1
+      .bytes
+      .saturating_add(e2.bytes)
+      .saturating_add(core::mem::size_of::<(Principal, bool)>().saturating_mul(2))
+      .saturating_add(512);
+    publish_small(key1, e1, cap, 0);
+    publish_small(key2, e2, cap, 0);
+    let key2_ref = super::WireKeyRef {
+      namespace: ns,
+      repo_name: "sid-repo-2",
+      cmd: WireCmd::Heads,
+      args: b"",
+    };
+    (cap, key2_ref)
+  }
+
+  /// Asserts `check_small_fast` returns `Ready` and leaves `small_used_bytes_for_test() <= cap`.
+  fn assert_small_fast_ready_within_cap(
+    key: super::WireKeyRef<'_>,
+    cap: usize,
+    principal: &Principal,
+  ) -> usize {
+    assert!(matches!(
+      super::check_small_fast(key, cap, None, principal),
+      super::SmallFastCheck::Ready(_)
+    ));
+    let used = small_used_bytes_for_test();
+    assert!(used <= cap, "used_bytes {used} must stay <= cap {cap}");
+    used
+  }
+
+  /// R1 P3 (`SmallEntry::read_verdicts` byte-budget accounting, including Windows `Principal::Sid`):
+  /// Do: insert two small entries under a tight `cap_bytes`, evaluate `check_small_fast` with
+  /// Windows `Principal::Sid` strings (medium, eviction-triggering, and oversized `> cap_bytes`),
+  /// then invalidate the repository.
+  /// Expect: `small_used_bytes_for_test()` grows by `read_verdicts` capacity + `sid.capacity()`,
+  /// never exceeds `cap_bytes`, still answers live policy verdicts for oversized SIDs without
+  /// caching them, and returns to `0` after repository eviction.
+  #[test]
+  fn small_read_verdicts_charge_and_bound_shard_cache_bytes_including_windows_sids() {
+    clear_local_for_test();
+    set_small_cap_for_test(None);
+    let repo_id = RepositoryId { bytes: [0x51; 16] };
+    let (cap, key2_ref) = seed_two_small_entries_for_sid_budget(0x51d0_cafe_u64, repo_id);
+    let used_before = small_used_bytes_for_test();
+
+    let sid1 = synthetic_hg_sid('1', 256);
+    let used_after_sid1 = assert_small_fast_ready_within_cap(key2_ref, cap, &sid1);
+    assert!(used_after_sid1 >= used_before.saturating_add(256));
+    assert_eq!(
+      assert_small_fast_ready_within_cap(key2_ref, cap, &sid1),
+      used_after_sid1
+    );
+
+    let sid2 = synthetic_hg_sid('2', 400);
+    let _ = assert_small_fast_ready_within_cap(key2_ref, cap, &sid2);
+
+    let huge_sid = synthetic_hg_sid('9', cap.saturating_add(64));
+    let _ = assert_small_fast_ready_within_cap(key2_ref, cap, &huge_sid);
+
+    invalidate_repo(repo_id);
+    assert_eq!(small_used_bytes_for_test(), 0);
+    clear_local_for_test();
   }
 }

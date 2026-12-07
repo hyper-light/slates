@@ -2336,9 +2336,10 @@ struct Parts<S: Site> {
   /// Reusable header-slice backing storage recycled across keep-alive `Connection::head_with` calls
   /// (zero per-request allocations, capped at `KEEP_ALIVE_BUF_CAP`).
   head_fields: Vec<Field<'static>>,
-  /// Most recent timestamp sampled at the end of `Parts::read` and reused by `Parts::decide` in the
-  /// same turn so warm keep-alive requests skip redundant `mach_absolute_time` calls.
-  turn_ns: u64,
+  /// Timestamp sampled at the end of a `Parts::read` that landed in `Phase::Head`, consumed once
+  /// by `Parts::decide` in the same turn so warm keep-alive requests skip a redundant clock read
+  /// without ever carrying a stale `Phase::Body`/`Phase::Handshake` timestamp across pipelined turns.
+  turn_ns: Option<u64>,
   /// The bytes the connection has written on this shard: what an abnormal end logs beside its reason ([`count_end`]).
   written: u64,
 }
@@ -2388,6 +2389,7 @@ impl<S: Site> Parts<S> {
   /// Writes what the engine has to send, within the phase's wait: its output lent, written, then handed back, so the
   /// connection's buffer is kept for the next turn and a long reply makes no allocation a run (A-830).
   async fn write(&mut self, connection: &mut Connection) -> Flow {
+    self.turn_ns = None;
     let phase = connection.phase();
     if self.tracker.needs_observe(phase) {
       let now = now_ns();
@@ -2461,6 +2463,7 @@ impl<S: Site> Parts<S> {
   /// Reads within the phase's wait (fast non-blocking `read_now` before arming timers) and hands
   /// the bytes, or the client's close, to the engine.
   async fn read(&mut self, connection: &mut Connection) -> Flow {
+    self.turn_ns = None;
     let phase = connection.phase();
     let started_ns = now_ns();
     self.observe_phase(phase, started_ns);
@@ -2493,7 +2496,7 @@ impl<S: Site> Parts<S> {
     // The bytes may have ended a whole phase: the first byte of a request ends its idleness and begins its head.
     let after = connection.phase();
     self.observe_phase(after, done_ns);
-    self.turn_ns = done_ns;
+    self.turn_ns = (after == Phase::Head).then_some(done_ns);
     Flow::Go
   }
 
@@ -2597,11 +2600,7 @@ impl<S: Site> Parts<S> {
   /// Asks the site to decide the whole head, taking the zero-allocation cached fast path when
   /// available and falling through to the full async site decision otherwise.
   async fn decide(&mut self, connection: &mut Connection) -> Flow {
-    let now = if self.turn_ns != 0 {
-      std::mem::take(&mut self.turn_ns)
-    } else {
-      now_ns()
-    };
+    let now = self.turn_ns.take().unwrap_or_else(now_ns);
     // The head is whole: its wait completed.
     let _ = self.learning(|tracker, waits| tracker.end(now, waits));
     let buffered_body = connection.buffered_body();
@@ -3624,7 +3623,7 @@ async fn drive<S, M>(
     service: None,
     reply: Vec::new(),
     head_fields: Vec::new(),
-    turn_ns: 0,
+    turn_ns: None,
     written: 0,
   };
   match parts.serve(&mut connection).await {

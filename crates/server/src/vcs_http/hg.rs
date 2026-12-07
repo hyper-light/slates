@@ -882,8 +882,9 @@ pub(crate) fn query_might_have_cmd(query: &[u8]) -> bool {
 
 /// Zero-allocation parser for plain unescaped `GET /<repo>?cmd=...` requests targeting cacheable
 /// low-cardinality read-only Mercurial wire commands (`heads`, `capabilities`, `branchmap`,
-/// `listkeys`), returning `None` on any escape, `X-Hg*` header, or non-fast command so full
-/// `HgSite` routing runs unchanged.
+/// `listkeys`), enforcing exact [`route`] + `hg_http::command` `Admission` parity (decoded path +
+/// field bytes + per-field structural charge) and returning `None` on any escape, `X-Hg*` header,
+/// admission overrun, or non-fast command so full `HgSite` routing runs unchanged.
 fn parse_fast_hg_small_request<'a>(
   head: &Head<'a>,
   room: u64,
@@ -898,13 +899,7 @@ fn parse_fast_hg_small_request<'a>(
   else {
     return None;
   };
-  let path_u64 = u64::try_from(path.len()).ok()?;
-  let query_u64 = u64::try_from(query.len()).ok()?;
-  if path_u64.saturating_add(query_u64) > room
-    || path.contains(&b'%')
-    || path.contains(&b'+')
-    || query.contains(&b'%')
-    || query.contains(&b'+')
+  if path.contains(&b'%') || path.contains(&b'+') || query.contains(&b'%') || query.contains(&b'+')
   {
     return None;
   }
@@ -915,20 +910,28 @@ fn parse_fast_hg_small_request<'a>(
   }) {
     return None;
   }
+  let mut admission = Admission::new(room);
+  admission.charge(to_u64(path.len())).ok()?;
   let name_bytes = trimmed(path);
   if name_bytes.is_empty() {
     return None;
   }
   let repo_name = std::str::from_utf8(name_bytes).ok()?;
-  let (cmd, args) = parse_fast_hg_query(query)?;
+  let (cmd, args) = parse_fast_hg_query(query, &mut admission)?;
   Some((repo_name, cmd, args))
 }
 
 /// Extracts `(WireCmd, args)` from an unescaped Mercurial query string, matching `hg_wire::Fields`
-/// semantics (last `cmd`, first `namespace`).
-fn parse_fast_hg_query(query: &[u8]) -> Option<(WireCmd, &[u8])> {
+/// semantics (last `cmd`, first `namespace`) and charging exact decoded field bytes plus
+/// per-field structural overhead against `admission` in one pass.
+fn parse_fast_hg_query<'a>(
+  query: &'a [u8],
+  admission: &mut Admission,
+) -> Option<(WireCmd, &'a [u8])> {
   let mut last_cmd: Option<&[u8]> = None;
   let mut first_namespace: Option<&[u8]> = None;
+  let mut field_bytes = 0usize;
+  let mut field_count = 0usize;
   for field in query.split(|&b| b == b'&').filter(|f| !f.is_empty()) {
     let (name, value) = match field.iter().position(|&b| b == b'=') {
       Some(eq) => (
@@ -937,12 +940,20 @@ fn parse_fast_hg_query(query: &[u8]) -> Option<(WireCmd, &[u8])> {
       ),
       None => (field, &[][..]),
     };
+    field_bytes = field_bytes
+      .saturating_add(name.len())
+      .saturating_add(value.len());
+    field_count = field_count.saturating_add(1);
     if name == b"cmd" {
       last_cmd = Some(value);
     } else if name == b"namespace" && first_namespace.is_none() {
       first_namespace = Some(value);
     }
   }
+  admission.charge(to_u64(field_bytes)).ok()?;
+  admission
+    .charge(to_u64(core::mem::size_of::<(&[u8], &[u8])>()).saturating_mul(to_u64(field_count)))
+    .ok()?;
   match last_cmd? {
     b"heads" => Some((WireCmd::Heads, &[])),
     b"capabilities" => Some((WireCmd::Capabilities, &[])),

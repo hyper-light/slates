@@ -217,6 +217,8 @@ struct Seen {
   serving: usize,
   /// Each phase's completed waits and reaps, in [`PHASES`]' order.
   learned: [(u64, u64); 6],
+  /// Learned `Phase::Reply` bound (`tail_ns + LIVENESS_BUDGET_NS`) once at least one reply completed.
+  reply_bound_ns: Option<u64>,
   /// The writes still counted waiting on their clients ([`super::WRITES_WAITING`]).
   writes_waiting: u64,
 }
@@ -227,6 +229,9 @@ fn seen(state: &EdgeState) -> Seen {
     counts: state.counts(),
     serving: state.serving(),
     learned: PHASES.map(|phase| state.learned(phase)),
+    reply_bound_ns: state
+      .with_waits(|waits| waits.bound_ns(Phase::Reply))
+      .flatten(),
     writes_waiting: state.writes_waiting(),
   }
 }
@@ -1650,4 +1655,123 @@ fn cleartext_fixed_pre_head_overrun_answers_500_for_both_slices_and_chunks() {
       "path={path}"
     );
   }
+}
+
+/// Exchange whose `body_end` sleeps [`MOMENT_NS`] before answering `slow-ok`, simulating a slow
+/// POST whose body read happens in `Phase::Body` with a pipelined request right behind it.
+#[derive(Default)]
+struct SlowBodyExchange {
+  body: Vec<u8>,
+  replied: bool,
+}
+
+impl Exchange for SlowBodyExchange {
+  async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
+    self.body.extend_from_slice(run);
+    Ok(())
+  }
+
+  async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+    let _ = slates_rt::futures::sleep(MOMENT_NS).await;
+    Ok(())
+  }
+
+  async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+    if self.replied {
+      return Ok(false);
+    }
+    self.replied = true;
+    out.extend_from_slice(b"slow:");
+    out.extend_from_slice(&self.body);
+    Ok(true)
+  }
+}
+
+/// Site serving `POST /slow-body` through [`SlowBodyExchange`] and `GET /fast` through the
+/// zero-alloc `FastPrepared::Static` cleartext fast path.
+struct PipelinedFastSite;
+
+impl Site for PipelinedFastSite {
+  type Exchange = SlowBodyExchange;
+
+  fn try_prepare_fast(
+    &mut self,
+    head: &Head<'_>,
+    _buffered_body: Option<&[u8]>,
+  ) -> Option<super::FastPrepared> {
+    let Target::Path { path: b"/fast", .. } = head.target else {
+      return None;
+    };
+    Some(super::FastPrepared::Static {
+      fields: &[],
+      head_only: false,
+      body: b"fast-ok",
+    })
+  }
+
+  async fn decide(&mut self, _head: &Head<'_>, _secure: bool) -> Decided<SlowBodyExchange> {
+    Decided {
+      answer: Answer::Serve {
+        fields: Vec::new(),
+        head_only: false,
+        status: StatusMode::Streamed,
+        exchange: SlowBodyExchange::default(),
+      },
+      proven: true,
+    }
+  }
+}
+
+/// R1 P3 (`Parts::turn_ns` stale timestamp across pipelined `Phase::Body` -> next `Phase::Head`):
+/// Do: send `POST /slow-body` with `Expect: 100-continue`, wait for `100 Continue` so the server
+/// is guaranteed to be reading in `Phase::Body`, then send Request 1's body plus pipelined
+/// `GET /fast` in one TCP write while Request 1's `body_end` sleeps [`MOMENT_NS`].
+/// Expect: both replies arrive byte-for-byte intact (`slow:body` then `fast-ok`), `GET /fast`
+/// executes `execute_fast_cleartext` (`fixed_writev_replies == 1`), and `Phase::Reply`'s learned
+/// tail excludes Request 1's [`MOMENT_NS`] body delay (`reply_tail_ns < MOMENT_NS / 2`).
+#[test]
+fn pipelined_body_read_does_not_leak_stale_turn_ns_into_fast_reply_bound() {
+  let ((slow_reply, fast_reply), seen) = served_with(
+    TWO_SEATS,
+    None,
+    || PipelinedFastSite,
+    |address| {
+      let mut stream = connect(address);
+      stream
+        .write_all(
+          b"POST /slow-body HTTP/1.1\r\nHost: edge\r\nContent-Length: 4\r\n\
+            Expect: 100-continue\r\n\r\n",
+        )
+        .expect("send slow POST head");
+      let cont = read_until(&mut stream, b"\r\n\r\n");
+      assert_eq!(cont, b"HTTP/1.1 100 Continue\r\n\r\n");
+      stream
+        .write_all(b"bodyGET /fast HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+        .expect("send body + pipelined fast GET");
+      let first = read_until(&mut stream, LAST_CHUNK);
+      let (second, clean) = read_to_end(&mut stream);
+      assert!(
+        clean,
+        "connection must end cleanly after pipelined fast GET"
+      );
+      (first, second)
+    },
+  );
+  assert_eq!(
+    dechunked(&slow_reply).as_deref(),
+    Some(b"slow:body".as_slice())
+  );
+  assert_eq!(
+    fast_reply,
+    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfast-ok"
+  );
+  assert_eq!((seen.counts.fixed_writev_replies, seen.serving), (1, 0));
+  let reply_tail_ns = seen
+    .reply_bound_ns
+    .expect("Phase::Reply must record completed waits")
+    .saturating_sub(LIVENESS_BUDGET_NS);
+  assert!(
+    reply_tail_ns < MOMENT_NS / 2,
+    "pipelined fast GET must not inherit stale Phase::Body turn_ns ({MOMENT_NS} ns delay), got reply tail {reply_tail_ns} ns"
+  );
 }

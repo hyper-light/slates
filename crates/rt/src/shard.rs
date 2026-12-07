@@ -1829,6 +1829,7 @@ impl ShardContext {
       // make zero thread-CPU syscalls.
       self.update_attribution(|tracker| tracker.ensure_window(|| self.account_now_at(poll_now)));
     }
+    let mut polled_any = false;
     for (polled, slot) in ready.iter().enumerate() {
       did_work = true;
       self
@@ -1836,6 +1837,7 @@ impl ShardContext {
         .set(ready.len().saturating_sub(polled.saturating_add(1)));
       if let Some(next_now) = self.poll_slot(*slot, poll_now) {
         poll_now = next_now;
+        polled_any = true;
       }
       // A task this poll ran began to hold the shard alone: the rest of the batch waits for it, in its order.
       if alone.is_none() && self.held_alone() {
@@ -1847,6 +1849,9 @@ impl ShardContext {
     }
     self.batch_left.set(0);
     self.local.finish_drain(ready);
+    if did_work && !polled_any {
+      poll_now = self.now_ns();
+    }
     self.step_now_ns.set(poll_now);
     let (exit, next_deadline_ns) = self
       .with_inner(|inner| {

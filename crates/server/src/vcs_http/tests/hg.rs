@@ -1414,3 +1414,190 @@ fn an_unrecovered_hg_repository_returns_503_with_typed_refusal_body() {
     )
   );
 }
+
+/// R1 P4 (`parse_fast_hg_small_request` Admission parity at tight `room`):
+/// Do: construct `GET /hg?a&b&c&d&cmd=heads` whose raw path+query length (20 B) is far below
+/// `route` / `hg_http::command`'s structural `Admission` charge (`path + field_bytes + 5 *
+/// size_of::<(&[u8], &[u8])>()`), and test at `charge - 1` and `charge`.
+/// Expect: at `charge - 1` both `route` (`414`) and `parse_fast_hg_small_request` (`None`) refuse;
+/// at `charge` both succeed and agree with `head_small_wire_key`.
+#[test]
+fn parse_fast_hg_small_request_matches_admission_at_tight_room() {
+  let raw = request("GET", "/hg?a&b&c&d&cmd=heads", &[OWNER_BEARER]);
+  let parsed = head(&raw);
+  let exact_room = u64::try_from(
+    3usize
+      .saturating_add(12)
+      .saturating_add(5usize.saturating_mul(core::mem::size_of::<(&[u8], &[u8])>())),
+  )
+  .expect("room");
+  assert!(
+    20 < exact_room,
+    "non-vacuity: raw length < structural charge"
+  );
+  assert_eq!(
+    super::route(&parsed, exact_room - 1).err(),
+    Some(Status::URI_TOO_LONG)
+  );
+  assert_eq!(
+    super::parse_fast_hg_small_request(&parsed, exact_room - 1),
+    None,
+    "fast Hg parser must refuse when structural Admission charge exceeds room"
+  );
+  let routed = super::route(&parsed, exact_room).expect("exact room routes");
+  let fast = super::parse_fast_hg_small_request(&parsed, exact_room)
+    .expect("fast Hg parser admits at exact structural room");
+  let key = super::head_small_wire_key(7, &routed.name, &parsed, exact_room)
+    .expect("canonical wire key at exact room");
+  assert_eq!(
+    (fast.0, fast.1, fast.2),
+    (key.repo_name.as_str(), key.cmd, key.args.as_slice())
+  );
+}
+
+/// Builds a synthetic `Head` and verifies soundness + plain-subset completeness between
+/// `parse_fast_hg_small_request` and canonical `route` + `head_small_wire_key`.
+fn assert_hg_fast_parser_agrees(
+  method: &[u8],
+  framing: slates_http::head::Framing,
+  path: &[u8],
+  query: Option<&[u8]>,
+  fields: Vec<(&[u8], &[u8])>,
+  room: u64,
+) {
+  use super::hg_cache::WireCmd;
+
+  let head = Head {
+    method,
+    target: slates_http::head::Target::Path { path, query },
+    version: slates_http::head::Version::Http11,
+    authority: Some(b"localhost"),
+    fields,
+    framing,
+    coding: slates_http::head::Coding::Identity,
+    keep_alive: true,
+    expect_continue: false,
+  };
+  let ns = 42u64;
+  let fast = super::parse_fast_hg_small_request(&head, room);
+  let routed = super::route(&head, room).ok();
+  let canonical = routed
+    .as_ref()
+    .filter(|r| !r.name.is_empty())
+    .and_then(|r| super::head_small_wire_key(ns, &r.name, &head, room));
+  if let Some((repo, cmd, args)) = fast {
+    assert!(
+      super::wire_request(&head, room),
+      "fast Hg hit must satisfy wire_request"
+    );
+    let key = canonical.expect("fast Hg parser admitted a request canonical refused");
+    assert_eq!(
+      (repo, cmd, args),
+      (key.repo_name.as_str(), key.cmd, key.args.as_slice())
+    );
+    return;
+  }
+  let plain_eligible = method == b"GET"
+    && framing == slates_http::head::Framing::None
+    && query.is_some_and(|q| !q.contains(&b'%') && !q.contains(&b'+'))
+    && !path.contains(&b'%')
+    && !path.contains(&b'+')
+    && !head.fields.iter().any(|(name, _)| {
+      name
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-hg"))
+    });
+  if plain_eligible
+    && let Some(key) = canonical
+    && key.cmd != WireCmd::Batch
+  {
+    panic!("fast Hg parser missed plain eligible small request: {key:?}");
+  }
+}
+
+fn hg_query_piece_from_idx(idx: u8) -> &'static [u8] {
+  const PIECES: [&[u8]; 21] = [
+    b"cmd=heads",
+    b"cmd=capabilities",
+    b"cmd=branchmap",
+    b"cmd=listkeys",
+    b"cmd=batch",
+    b"cmd=known",
+    b"cmd=unbundle",
+    b"cmd=%68eads",
+    b"cmd=",
+    b"cmd",
+    b"namespace=bookmarks",
+    b"namespace=phases",
+    b"namespace=a+b",
+    b"namespace=a%20b",
+    b"namespace=",
+    b"namespace",
+    b"cmds=heads+",
+    b"a=1",
+    b"k",
+    b"x=y=z",
+    b"",
+  ];
+  PIECES[usize::from(idx) % PIECES.len()]
+}
+
+fn hg_path_from_idx(idx: u8) -> &'static [u8] {
+  const PATHS: [&[u8]; 8] = [
+    b"/hg",
+    b"/hg/",
+    b"//org/repo//",
+    b"/",
+    b"/repo%20name",
+    b"/repo+name",
+    b"/bad%2fname",
+    &[b'/', 0xff, b'a'],
+  ];
+  PATHS[usize::from(idx) % PATHS.len()]
+}
+
+proptest::proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config {
+    cases: slates_test_seeds::cases(if cfg!(miri) { 4 } else { 256 }),
+    ..proptest::test_runner::Config::default()
+  }))]
+
+  /// R1 P5 (differential oracle: `parse_fast_hg_small_request` == `route` + `head_small_wire_key`
+  /// across arbitrary methods, framing, paths, duplicate/empty params, `X-Hg*` headers,
+  /// percent-encoding, and tight `room` limits).
+  #[test]
+  fn parse_fast_hg_small_request_matches_canonical_wire_key_proptest(
+    method_idx in 0u8..3,
+    framing_idx in 0u8..4,
+    path_idx in 0u8..8,
+    has_query in proptest::bool::ANY,
+    piece_idxs in proptest::collection::vec(0u8..21, 0..8),
+    header_idx in 0u8..4,
+    tight_room in proptest::bool::ANY,
+    raw_room in 0u64..=512,
+  ) {
+    let method: &[u8] = match method_idx {
+      0 => b"GET",
+      1 => b"POST",
+      _ => b"HEAD",
+    };
+    let framing = match framing_idx {
+      0 => slates_http::head::Framing::None,
+      1 => slates_http::head::Framing::Length(0),
+      2 => slates_http::head::Framing::Length(4),
+      _ => slates_http::head::Framing::Chunked,
+    };
+    let path = hg_path_from_idx(path_idx);
+    let pieces: Vec<&[u8]> = piece_idxs.into_iter().map(hg_query_piece_from_idx).collect();
+    let joined = pieces.join(&b'&');
+    let query = has_query.then_some(joined.as_slice());
+    let fields: Vec<(&[u8], &[u8])> = match header_idx {
+      0 => vec![(b"Host", b"localhost")],
+      1 => vec![(b"Host", b"localhost"), (b"X-HgArg-1", b"namespace=phases")],
+      2 => vec![(b"Host", b"localhost"), (b"x-hgproto-1", b"0.1 0.2")],
+      _ => vec![(b"Host", b"localhost"), (b"X-HgArgs-Post", b"0")],
+    };
+    let room = if tight_room { raw_room } else { 1u64 << 20 };
+    assert_hg_fast_parser_agrees(method, framing, path, query, fields, room);
+  }
+}

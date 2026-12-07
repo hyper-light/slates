@@ -1235,6 +1235,34 @@ impl Drop for PackWriteGuard {
   }
 }
 
+/// Format: maximum textual byte length of a Windows SID per MS-DTYP §2.4.2.1
+/// (`S-255-281474976710655` = 21 B plus `SID_MAX_SUB_AUTHORITIES` (15) × `-4294967295` (11 B) = 186 B).
+const MAX_SID_TEXT_BYTES: usize = 21 + 15 * 11;
+
+/// Derived: geometric growth factor for bounded per-entry policy verdict vectors (CLRS amortized O(N)).
+const POLICY_CACHE_GROWTH: usize = 2;
+
+/// Derived: per-entry byte ceiling for [`L1RefEntry::policy_cache`] — enough for `cred_cap`
+/// entries carrying full MS-DTYP Windows SIDs, bounded above by `ref_slot_bytes`.
+fn policy_cache_byte_cap(cred_cap: usize, ref_slot_bytes: usize) -> usize {
+  let per_entry =
+    core::mem::size_of::<(Principal, PrincipalPolicy)>().saturating_add(MAX_SID_TEXT_BYTES);
+  cred_cap
+    .max(1)
+    .saturating_mul(per_entry)
+    .min(ref_slot_bytes)
+}
+
+/// Exact owned heap bytes held by `cache` (`Vec` backing buffer + per-principal heap strings).
+fn policy_cache_heap_bytes(cache: &Vec<(Principal, PrincipalPolicy)>) -> usize {
+  cache
+    .capacity()
+    .saturating_mul(core::mem::size_of::<(Principal, PrincipalPolicy)>())
+    .saturating_add(cache.iter().fold(0usize, |acc, (principal, _)| {
+      acc.saturating_add(crate::vcs_http::hg_cache::principal_heap_bytes(principal))
+    }))
+}
+
 /// Cached per-principal read and visibility verdicts for one generation-validated [`L1RefEntry`];
 /// cleared automatically whenever `owner_part_gen` bumps on push, policy edit, destroy, or yield.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1245,8 +1273,9 @@ struct PrincipalPolicy {
 
 /// One shard-local L1 cached [`RefSnapshot`] with pre-rendered unrestricted `ls-refs` wire answers
 /// and bounded per-principal policy verdicts.
-/// The rendered query list is bounded in total bytes by the edge's derived `ref_slot_bytes`,
-/// clearing the whole list when adding a new rendered query would exceed that byte ceiling.
+/// The rendered query list is bounded in total bytes by the edge's derived `ref_slot_bytes`, and
+/// `policy_cache` is bounded by both `cred_cap` entries and [`policy_cache_byte_cap`] heap bytes
+/// (including Windows `Principal::Sid` strings).
 struct L1RefEntry {
   edge_id: u64,
   owner_partition: usize,
@@ -1255,13 +1284,19 @@ struct L1RefEntry {
   rendered_ls_refs: Vec<(LsRefsQuery, Vec<u8>)>,
   rendered_ls_refs_bytes: usize,
   policy_cache: Vec<(Principal, PrincipalPolicy)>,
+  policy_cache_bytes: usize,
   last_use: u64,
 }
 
 impl L1RefEntry {
   /// Returns cached or freshly evaluated `vcs_policy::reaches(..., &[Right::Read])` for
-  /// `principal` on this generation-validated snapshot, bounded by `policy_cap`.
-  fn reaches_read(&mut self, principal: &Principal, policy_cap: usize) -> Option<bool> {
+  /// `principal` on this generation-validated snapshot, bounded by `(policy_cap, byte_cap)`
+  /// (zero heap allocations on warm hits).
+  fn reaches_read(
+    &mut self,
+    principal: &Principal,
+    (policy_cap, byte_cap): (usize, usize),
+  ) -> Option<bool> {
     if let Some(cached) = self
       .policy_cache
       .iter()
@@ -1276,16 +1311,20 @@ impl L1RefEntry {
       &[crate::vcs_policy::Right::Read],
     )
     .ok()?;
-    self.store_policy(principal, policy_cap, |slot| {
+    self.store_policy(principal, (policy_cap, byte_cap), |slot| {
       slot.reaches_read = Some(allowed)
     });
     Some(allowed)
   }
 
   /// Returns cached or freshly evaluated [`all_refs_visible`] for `principal` on this
-  /// generation-validated snapshot, bounded by `policy_cap` (eliminates O(refs) policy scans on
-  /// warm keep-alive `ls-refs` hits).
-  fn all_refs_visible(&mut self, principal: &Principal, policy_cap: usize) -> Option<bool> {
+  /// generation-validated snapshot, bounded by `(policy_cap, byte_cap)` (eliminates O(refs) policy
+  /// scans on warm keep-alive `ls-refs` hits with zero heap allocations).
+  fn all_refs_visible(
+    &mut self,
+    principal: &Principal,
+    (policy_cap, byte_cap): (usize, usize),
+  ) -> Option<bool> {
     if let Some(cached) = self
       .policy_cache
       .iter()
@@ -1295,29 +1334,90 @@ impl L1RefEntry {
       return Some(cached);
     }
     let unrestricted = all_refs_visible(&self.snapshot, principal)?;
-    self.store_policy(principal, policy_cap, |slot| {
+    self.store_policy(principal, (policy_cap, byte_cap), |slot| {
       slot.all_refs_visible = Some(unrestricted);
     });
     Some(unrestricted)
   }
 
-  /// Inserts or updates `principal`'s cached policy entry, clearing the list at `policy_cap`.
+  /// Plans whether inserting one principal carrying `sid_bytes` of cloned heap storage fits within
+  /// `(policy_cap, byte_cap)`, returning `(should_clear, target_vec_cap)`.
+  fn plan_policy_growth(
+    &self,
+    policy_cap: usize,
+    byte_cap: usize,
+    sid_bytes: usize,
+  ) -> (bool, usize) {
+    let elem_size = core::mem::size_of::<(Principal, PrincipalPolicy)>();
+    let len = self.policy_cache.len();
+    let vec_cap = self.policy_cache.capacity();
+    if len >= policy_cap.max(1) {
+      return (true, 1);
+    }
+    let existing_sids = self
+      .policy_cache_bytes
+      .saturating_sub(vec_cap.saturating_mul(elem_size));
+    let desired_cap = if len < vec_cap {
+      vec_cap
+    } else {
+      vec_cap
+        .saturating_mul(POLICY_CACHE_GROWTH)
+        .clamp(1, policy_cap.max(1))
+    };
+    let desired_bytes = desired_cap
+      .saturating_mul(elem_size)
+      .saturating_add(existing_sids)
+      .saturating_add(sid_bytes);
+    if desired_bytes <= byte_cap {
+      return (false, desired_cap);
+    }
+    let tight_cap = len.saturating_add(1);
+    let tight_bytes = tight_cap
+      .saturating_mul(elem_size)
+      .saturating_add(existing_sids)
+      .saturating_add(sid_bytes);
+    if tight_bytes <= byte_cap {
+      (false, tight_cap)
+    } else {
+      (true, 1)
+    }
+  }
+
+  /// Inserts or updates `principal`'s cached policy entry while enforcing both `policy_cap`
+  /// entries and `byte_cap` heap bytes (`policy_cache_bytes <= byte_cap`).
   fn store_policy(
     &mut self,
     principal: &Principal,
-    policy_cap: usize,
+    (policy_cap, byte_cap): (usize, usize),
     update: impl FnOnce(&mut PrincipalPolicy),
   ) {
     if let Some((_, existing)) = self.policy_cache.iter_mut().find(|(p, _)| p == principal) {
       update(existing);
       return;
     }
-    if self.policy_cache.len() >= policy_cap.max(1) {
-      self.policy_cache.clear();
+    let sid_bytes = crate::vcs_http::hg_cache::principal_cloned_heap_bytes(principal);
+    let min_one = core::mem::size_of::<(Principal, PrincipalPolicy)>().saturating_add(sid_bytes);
+    if min_one > byte_cap {
+      return;
+    }
+    let (should_clear, target_cap) = self.plan_policy_growth(policy_cap, byte_cap, sid_bytes);
+    if should_clear {
+      self.policy_cache = Vec::new();
+      self.policy_cache_bytes = 0;
+    }
+    if self.policy_cache.capacity() < target_cap {
+      self
+        .policy_cache
+        .reserve_exact(target_cap.saturating_sub(self.policy_cache.len()));
     }
     let mut entry = PrincipalPolicy::default();
     update(&mut entry);
     self.policy_cache.push((principal.clone(), entry));
+    self.policy_cache_bytes = policy_cache_heap_bytes(&self.policy_cache);
+    if self.policy_cache_bytes > byte_cap {
+      self.policy_cache = Vec::new();
+      self.policy_cache_bytes = 0;
+    }
   }
 }
 
@@ -1728,7 +1828,11 @@ pub(crate) fn fast_info_refs_bytes(
     if entry.snapshot.record.tool != slates_db::catalog::VcsTool::Git {
       return None;
     }
-    if entry.reaches_read(principal, edge.cred_cap) != Some(true) {
+    let policy_limits = (
+      edge.cred_cap,
+      policy_cache_byte_cap(edge.cred_cap, edge.ref_slot_bytes),
+    );
+    if entry.reaches_read(principal, policy_limits) != Some(true) {
       return None;
     }
     super::cache_wire::v2_advertisement_bytes(entry.snapshot.format, room)
@@ -1803,14 +1907,23 @@ pub(crate) fn prepare_fast_ls_refs(
   request_bytes: &[u8],
   room: u64,
 ) -> Option<PreparedLsRefs> {
+  let body_len = u64::try_from(request_bytes.len()).ok()?;
+  let answer_room = room.checked_sub(body_len)?;
   let prepared = with_fresh_ref_snapshot(repo_name, |edge, entry_idx, entry| {
     if entry.snapshot.record.tool != slates_db::catalog::VcsTool::Git {
       return None;
     }
-    let query_ref =
-      super::cache_wire::parse_v2_ls_refs_borrowed(request_bytes, entry.snapshot.format, room)?;
-    if entry.reaches_read(principal, edge.cred_cap) != Some(true)
-      || entry.all_refs_visible(principal, edge.cred_cap) != Some(true)
+    let query_ref = super::cache_wire::parse_v2_ls_refs_borrowed(
+      request_bytes,
+      entry.snapshot.format,
+      answer_room,
+    )?;
+    let policy_limits = (
+      edge.cred_cap,
+      policy_cache_byte_cap(edge.cred_cap, edge.ref_slot_bytes),
+    );
+    if entry.reaches_read(principal, policy_limits) != Some(true)
+      || entry.all_refs_visible(principal, policy_limits) != Some(true)
     {
       return None;
     }
@@ -1829,7 +1942,7 @@ pub(crate) fn prepare_fast_ls_refs(
       });
     }
     let owned_query = query_ref.to_owned_query();
-    let rendered = render_v2_ls_refs(&entry.snapshot, principal, &owned_query, room)?;
+    let rendered = render_v2_ls_refs(&entry.snapshot, principal, &owned_query, answer_room)?;
     let body_len = rendered.len();
     let query_idx = cache_rendered_ls_refs(entry, owned_query, rendered, edge.ref_slot_bytes)?;
     Some(PreparedLsRefs {
@@ -1924,7 +2037,11 @@ fn render_or_reuse_ls_refs(
   room: u64,
   (rendered_budget_bytes, policy_cap): (usize, usize),
 ) -> Option<Vec<u8>> {
-  let unrestricted = entry.all_refs_visible(principal, policy_cap) == Some(true);
+  let policy_limits = (
+    policy_cap,
+    policy_cache_byte_cap(policy_cap, rendered_budget_bytes),
+  );
+  let unrestricted = entry.all_refs_visible(principal, policy_limits) == Some(true);
   if unrestricted
     && let Some((_, cached)) = entry
       .rendered_ls_refs
@@ -2147,6 +2264,7 @@ fn insert_l1_ref(
       rendered_ls_refs: Vec::new(),
       rendered_ls_refs_bytes: 0,
       policy_cache: Vec::new(),
+      policy_cache_bytes: 0,
       last_use: tick,
     };
     if let Some(existing) = guard
