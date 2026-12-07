@@ -1411,3 +1411,106 @@ fn read_back_turn(
     },
   )
 }
+
+fn assert_settle_shadow_and_drop(
+  reader: &mut Reader<'_, NoIndex>,
+  batch: &mut super::DeferredBatch,
+  admission: &mut crate::Admission,
+  base_off: u64,
+  expected_bytes: (&[u8], &[u8]),
+  batches: [Vec<super::Unverified>; 2],
+) {
+  let (base_bytes, child_bytes) = expected_bytes;
+  let [batch1, batch2] = batches;
+  let base_id = blob_id(ObjectFormat::Sha1, base_bytes);
+  let child_id = blob_id(ObjectFormat::Sha1, child_bytes);
+  let base_len = crate::to_u64(base_bytes.len());
+  assert_eq!(reader.settle_named(batch1[0].at, base_id).unwrap(), None);
+  batch.pop_in_flight(2, base_len * 2);
+  assert_eq!(batch.in_flight_retained_bytes(), 0);
+  let expected = Some((
+    Chain {
+      base: base_id,
+      depth: 1,
+    },
+    Some(base_off),
+  ));
+  assert_eq!(
+    reader.settle_named(batch2[0].at, child_id).unwrap(),
+    expected
+  );
+  assert_eq!(reader.pending_names(), 0);
+  for obj in batch1.into_iter().chain(batch2) {
+    admission.release(obj.hold);
+  }
+  batch.clear_in_flight();
+  assert_eq!(batch.in_flight_retained_bytes(), 0);
+}
+
+/// Wave-7 in-flight shadow base resolution and budget enforcement (R3, R4):
+/// Do: feed a two-entry pack (`Whole` base + `OFS_DELTA` child) into `Reader::read_deferred`,
+/// taking Batch 1 (base) out of `DeferredBatch` while retaining it as an in-flight shadow slot,
+/// then feed Batch 2 (`OFS_DELTA` child) before settling Batch 1; also verify budget cap refusal,
+/// FIFO pop recycling, and `clear_in_flight`.
+/// Expect: child resolves inline into `batch` (`pending_names == 2`, zero `State::Waiting`),
+/// settles cleanly in FIFO pack order matching `read_whole`, over-budget `retain_in_flight`
+/// returns `false`, and `pop_in_flight`/`clear_in_flight` drop retained bytes to `0`.
+#[test]
+fn deferred_batch_retains_in_flight_bases_within_budget_and_drops_on_settle_or_clear() {
+  let base_bytes = b"base-payload-for-cross-batch-ofs-delta-chain-0123456789".to_vec();
+  let child_bytes = b"base-payload-for-cross-batch-ofs-delta-chain-UPDATED!".to_vec();
+  let delta = delta_between(&base_bytes, &child_bytes);
+
+  let mut builder = Builder::new(ObjectFormat::Sha1);
+  let base_off = builder.put(Representation::Whole(Kind::Blob), &base_bytes);
+  let child_off = builder.put(Representation::OfsDelta { base: base_off }, &delta);
+  let pack = builder.finish();
+  let split = usize::try_from(child_off).unwrap();
+
+  let mut admission = unbounded();
+  let mut reader = Reader::new(ObjectFormat::Sha1, &NoIndex);
+  let mut keep = super::Held::default();
+  let mut batch = super::DeferredBatch::default();
+
+  reader
+    .read_deferred(&pack[..split], &mut admission, &mut keep, &mut batch)
+    .unwrap();
+  assert_eq!(batch.len(), 1);
+  let batch1 = batch.take();
+  let base_len = crate::to_u64(batch1[0].content.len());
+  assert!(!batch.retain_in_flight(
+    batch1.iter().map(|obj| (obj.at, obj.content.as_slice())),
+    batch1.len(),
+    base_len,
+    base_len - 1,
+  ));
+  assert!(batch.retain_in_flight(
+    batch1.iter().map(|obj| (obj.at, obj.content.as_slice())),
+    batch1.len(),
+    base_len,
+    base_len * 2,
+  ));
+  assert_eq!(batch.in_flight_retained_bytes(), base_len);
+
+  reader
+    .read_deferred(&pack[split..], &mut admission, &mut keep, &mut batch)
+    .unwrap();
+  let batch2 = batch.take();
+  assert_eq!(
+    (
+      batch2.len(),
+      reader.pending_names(),
+      batch2[0].depth,
+      &batch2[0].content
+    ),
+    (1, 2, 1, &child_bytes)
+  );
+  assert_settle_shadow_and_drop(
+    &mut reader,
+    &mut batch,
+    &mut admission,
+    base_off,
+    (&base_bytes, &child_bytes),
+    [batch1, batch2],
+  );
+}

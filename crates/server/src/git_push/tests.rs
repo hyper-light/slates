@@ -10431,8 +10431,11 @@ fn assert_wave3_multi_batch_overlap(
     CAPABILITIES,
     &built.pack,
   );
+  // `whole_pack_with_offsets` writes stored (uncompressed) zlib blocks, so feeding one-blob
+  // socket-sized chunks (`blob_len`) lets Batch 2 & 3 overlap Batch 1 in flight rather than
+  // letting Batch 1 complete and eagerly settle across ~2,000 128-byte drips.
   let (rec_a, budget_a, peak_a, queue_cap_a) =
-    run_pipelined_measured(daemon, repo_multi, normal_req.clone());
+    run_pipelined_paced(daemon, repo_multi, normal_req.clone(), blob_len, 0);
   assert_eq!(reasons(&rec_a), [b"ok"]);
   assert_eq!(queue_cap_a, 0, "queue_bytes must drop before Sealing");
   let blob_len_u64 = u64::try_from(blob_len).unwrap();
@@ -10745,6 +10748,7 @@ fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending()
         pre_verified: Vec::new(),
         local: Vec::new(),
         single_shard: false,
+        has_shadow: false,
         bytes: 0,
         window: 1 << 20,
         quantum_ns: 1_000_000,
@@ -10769,6 +10773,13 @@ fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending()
         })
       });
       assert!(super::poll_once(front_fut.as_mut()).await.is_none());
+      // Drain any startup background shard housekeeping before asserting `!others_waiting()`.
+      for _ in 0..16 {
+        if !slates_rt::futures::others_waiting() {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
       let mid = super::steal_tail_while_pending(
         front_fut.as_mut(),
         &mut pending_starved,
@@ -10797,6 +10808,7 @@ fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending()
         pre_verified: pre_starved,
         local: Vec::new(),
         single_shard: false,
+        has_shadow: false,
         bytes: 6 * 64,
         window: 1 << 20,
         quantum_ns: 1_000_000,
@@ -10964,5 +10976,254 @@ fn w7_help_only_when_blocked_keeps_origin_free_and_steals_only_on_starvation_wit
     concurrent >= 1,
     "multi-credit pipeline must overlap batches on remote shards (concurrent={concurrent})"
   );
+  assert_single_shard_pipelined_parity(req, &built.files);
+}
+
+/// Builds a pack with 8 whole base blobs followed by 8 `OFS_DELTA` children (one per base blob)
+/// plus a tree and commit naming all 16 files so multi-batch pipelining tests exercise real
+/// cross-batch `OFS_DELTA` chains spanning in-flight remote batches.
+fn cross_batch_ofs_delta_pack(blob_len: usize) -> MultiBlobPack {
+  use slates_git::entry::{self, Header, Representation};
+  use slates_git::object_name::{Kind, name_of};
+  let mut pack = Vec::new();
+  let mut writer = slates_git::pack::Writer::new(ObjectFormat::Sha1, 18, &mut pack);
+  let mut at = entry::PACK_HEADER_LEN;
+  let mut base_offsets = Vec::with_capacity(8);
+  let mut base_contents = Vec::with_capacity(8);
+  let mut tree_entries = Vec::with_capacity(16);
+  let mut expected_files = Vec::with_capacity(16);
+  for idx in 0..8u32 {
+    let bytes = compressible_tagged_blob(idx, blob_len);
+    let id = name_of(ObjectFormat::Sha1, Kind::Blob, &bytes).unwrap();
+    let name = format!("base-{idx:02}.txt");
+    tree_entries.push((name.clone(), id));
+    expected_files.push((name, bytes.clone()));
+    base_offsets.push(at);
+    base_contents.push(bytes.clone());
+    let header = Header {
+      representation: Representation::Whole(Kind::Blob),
+      size: u64::try_from(bytes.len()).unwrap(),
+    };
+    let zlib = stored_zlib(&bytes);
+    entry::write(header, at, &mut writer).unwrap();
+    slates_git::out::Out::put(&mut writer, &zlib);
+    at += entry::written_len(header, at).unwrap() + u64::try_from(zlib.len()).unwrap();
+  }
+  for idx in 0..8usize {
+    let mut child = base_contents[idx].clone();
+    let patch = format!("delta-child-{idx:02}");
+    child[..patch.len()].copy_from_slice(patch.as_bytes());
+    let id = name_of(ObjectFormat::Sha1, Kind::Blob, &child).unwrap();
+    let name = format!("child-{idx:02}.txt");
+    tree_entries.push((name.clone(), id));
+    expected_files.push((name, child.clone()));
+    let delta = build_copy_replace_delta(&base_contents[idx], &child, patch.len());
+    let header = Header {
+      representation: Representation::OfsDelta {
+        base: base_offsets[idx],
+      },
+      size: u64::try_from(delta.len()).unwrap(),
+    };
+    let zlib = stored_zlib(&delta);
+    entry::write(header, at, &mut writer).unwrap();
+    slates_git::out::Out::put(&mut writer, &zlib);
+    at += entry::written_len(header, at).unwrap() + u64::try_from(zlib.len()).unwrap();
+  }
+  tree_entries.sort_by(|a, b| a.0.cmp(&b.0));
+  expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+  let mut tree = Vec::new();
+  for (name, id) in &tree_entries {
+    tree.extend_from_slice(b"100644 ");
+    tree.extend_from_slice(name.as_bytes());
+    tree.push(0);
+    tree.extend_from_slice(id.as_bytes());
+  }
+  let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+  let commit = format!(
+    "tree {tree_id}\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\nw7 cross-batch ofs_delta\n"
+  )
+  .into_bytes();
+  let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap();
+  for (kind, content) in [(Kind::Tree, tree), (Kind::Commit, commit)] {
+    let header = Header {
+      representation: Representation::Whole(kind),
+      size: u64::try_from(content.len()).unwrap(),
+    };
+    let zlib = stored_zlib(&content);
+    entry::write(header, at, &mut writer).unwrap();
+    slates_git::out::Out::put(&mut writer, &zlib);
+    at += entry::written_len(header, at).unwrap() + u64::try_from(zlib.len()).unwrap();
+  }
+  writer.finish().unwrap();
+  MultiBlobPack {
+    tip: commit_id,
+    pack,
+    files: expected_files,
+  }
+}
+
+fn push_delta_varint(mut value: usize, dst: &mut Vec<u8>) {
+  loop {
+    let mut byte = u8::try_from(value & 0x7f).unwrap();
+    value >>= 7;
+    if value != 0 {
+      byte |= 0x80;
+    }
+    dst.push(byte);
+    if value == 0 {
+      break;
+    }
+  }
+}
+
+fn push_delta_copy_op(off: usize, len: usize, dst: &mut Vec<u8>) {
+  let mut cmd = 0x80u8;
+  let mut params = Vec::new();
+  for shift in [0u32, 8, 16, 24] {
+    let byte = u8::try_from((off >> shift) & 0xff).unwrap();
+    if byte != 0 {
+      cmd |= 1 << (shift / 8);
+      params.push(byte);
+    }
+  }
+  for (idx, shift) in [(4u8, 0u32), (5, 8), (6, 16)] {
+    let byte = u8::try_from((len >> shift) & 0xff).unwrap();
+    if byte != 0 {
+      cmd |= 1 << idx;
+      params.push(byte);
+    }
+  }
+  dst.push(cmd);
+  dst.extend_from_slice(&params);
+}
+
+/// Encodes a valid Git delta replacing the first `prefix_len` bytes of `base` with `target[..prefix_len]`
+/// and copying the remainder from `base`.
+fn build_copy_replace_delta(base: &[u8], target: &[u8], prefix_len: usize) -> Vec<u8> {
+  let mut out = Vec::new();
+  push_delta_varint(base.len(), &mut out);
+  push_delta_varint(target.len(), &mut out);
+  out.push(u8::try_from(prefix_len).unwrap());
+  out.extend_from_slice(&target[..prefix_len]);
+  let mut off = prefix_len;
+  while off < base.len() {
+    let len = (base.len() - off).min(65_535);
+    push_delta_copy_op(off, len, &mut out);
+    off += len;
+  }
+  out
+}
+
+async fn run_shadow_pipelined_push(
+  repo: RepositoryId,
+  req: Vec<u8>,
+  chunk_len: usize,
+) -> (Received, u64) {
+  let mut lender = crate::vcs_http::git::ThisShard;
+  let mut push = crate::state::with_state(|state| {
+    ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+  })
+  .unwrap()
+  .unwrap();
+  for piece in req.chunks(chunk_len) {
+    push
+      .input_pipelined(&mut lender, piece)
+      .await
+      .unwrap()
+      .unwrap();
+  }
+  push.end_pipelined(&mut lender).await.unwrap().unwrap();
+  while push.is_resolving() {
+    push
+      .resolve_step_pipelined(&mut lender)
+      .await
+      .unwrap()
+      .unwrap();
+  }
+  let shadow_after_intake = push.in_flight_retained_bytes();
+  let mut answer = Vec::new();
+  let rec = loop {
+    match crate::state::with_state(|state| push.answer_step(state, &mut answer))
+      .unwrap()
+      .unwrap()
+    {
+      Answering::Answered(rec) => break *rec,
+      Answering::Turned => {
+        push.bring_back_waited().await;
+        carry_awaited(&mut push).await.unwrap();
+        slates_rt::futures::yield_now().await;
+      }
+      #[cfg(unix)]
+      Answering::Hook(_) => panic!("no hook configured"),
+    }
+  };
+  (rec, shadow_after_intake)
+}
+
+/// Wave-7 cross-batch `OFS_DELTA` inline shadow resolution & memory drop gate (R3, R5, R8):
+/// Do: on a 4-shard store-backed daemon, push 8 whole blobs followed by 8 cross-batch `OFS_DELTA`
+/// children spanning multiple in-flight batches; compare against serial intake and 1-shard R8.
+/// Expect: `PUSH_PHASE_INPUT_BATCHES >= 2`, `PUSH_PHASE_RESOLVE_OBJECTS == 0` (zero waiting
+/// `OFS_DELTA` punts), zero retained shadow bytes entering `Sealing`, and byte-identical landed
+/// files across 4-shard, 1-shard, and serial oracle.
+#[test]
+fn w7_in_flight_shadow_resolves_cross_batch_ofs_deltas_inline_and_drops_before_sealing() {
+  let store = crate::test_store::TestStore::start("w7-shadow-ofs");
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(S5_TEST_SHARDS, move |config| {
+    config.vcs_disk = Some(handle);
+    config.blake3_bytes_per_second = 4 * 1024 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo_piped = git_repository_on(&daemon, "w7-shadow-piped");
+  let repo_serial = git_repository_on(&daemon, "w7-shadow-serial");
+  let window_bytes = crate::daemon::observe_first(&daemon, |state| {
+    state
+      .vcs_stores
+      .content()
+      .map_or(65_536, slates_vcs::ContentStore::window)
+  });
+  let blob_len = window_bytes / 2;
+  let built = cross_batch_ofs_delta_pack(blob_len);
+  let req = request(
+    &[("", &built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &built.pack,
+  );
+  let (sent, got) = std::sync::mpsc::sync_channel(1);
+  let req_for_task = req.clone();
+  crate::daemon::observe_first(&daemon, move |_| {
+    let task = slates_rt::futures::spawn(async move {
+      let _ = sent.send(run_shadow_pipelined_push(repo_piped, req_for_task, blob_len).await);
+    })
+    .expect("spawn shadow ofs test");
+    slates_rt::futures::detach(task).expect("detach");
+  });
+  let (rec, shadow_after_intake) = got
+    .recv_timeout(std::time::Duration::from_secs(60))
+    .expect("shadow ofs recv");
+  assert_eq!(
+    (reasons(&rec), shadow_after_intake),
+    (vec![b"ok".to_vec()], 0)
+  );
+  let input_batches = sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_PHASE_INPUT_BATCHES);
+  let resolve_objects =
+    sum_daemon_counter(&daemon, S5_TEST_SHARDS, super::PUSH_PHASE_RESOLVE_OBJECTS);
+  let (_, rec_serial) = pushed_sync_path_in_steps(&daemon, repo_serial, &req).expect("serial");
+  let piped_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_piped, "main"));
+  let serial_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_serial, "main"));
+  daemon.stop();
+  assert!(
+    input_batches >= 2,
+    "non-vacuity: pack must span >= 2 pipelined batches (got {input_batches})"
+  );
+  assert_eq!(
+    (reasons(&rec_serial), resolve_objects),
+    (vec![b"ok".to_vec()], 0)
+  );
+  assert_eq!(piped_files, built.files);
+  assert_eq!(piped_files, serial_files);
   assert_single_shard_pipelined_parity(req, &built.files);
 }

@@ -587,6 +587,18 @@ type RemoteScatterFuture = core::pin::Pin<
   Box<dyn core::future::Future<Output = Option<Vec<slates_git::receive::VerifiedGroup>>> + Send>,
 >;
 
+/// How a verification batch is launched onto worker shards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+  /// Verified locally on the owner shard (1-shard R8 or sub-window tail).
+  Local,
+  /// Scattered to remote shards and drained synchronously before more unpacking (`has_shadow = false`).
+  RemoteSync,
+  /// Scattered asynchronously while unpacking continues; retains a bounded shadow copy so
+  /// subsequent `OFS_DELTA` entries resolve inline instead of punting to `State::Waiting`.
+  RemoteAsync,
+}
+
 /// Active verification batch across remote worker shards (or locally on 1 shard, R8), reassembled
 /// in exact pack order on completion.
 struct InFlight {
@@ -600,6 +612,8 @@ struct InFlight {
   local: IndexedVerifyGroups,
   /// Whether this batch ran on a single-shard daemon (no remote shards available, R8).
   single_shard: bool,
+  /// Whether `ReceivePack::pending_batch` holds a matching FIFO shadow slot for this batch.
+  has_shadow: bool,
   /// Uncompressed bytes held by this batch across all groups.
   bytes: u64,
   /// Single-window byte budget snapshotted when this batch launched.
@@ -1393,6 +1407,25 @@ impl<P> ReceivePack<P> {
     self.peak_pipeline_bytes
   }
 
+  /// Live payload bytes retained across in-flight shadow slots (test helper).
+  #[cfg(test)]
+  pub(crate) fn in_flight_retained_bytes(&self) -> u64 {
+    self.pending_batch.in_flight_retained_bytes()
+  }
+
+  /// Releases the oldest FIFO shadow slot when `has_shadow`, capping recycled buffer capacity to
+  /// one derived pipeline slot (`window / (PIPELINE_IN_FLIGHT_CREDITS + 1)`).
+  fn release_settled_shadow(&mut self, has_shadow: bool, window: u64) {
+    if !has_shadow {
+      return;
+    }
+    let slots = u64::try_from(PIPELINE_IN_FLIGHT_CREDITS.saturating_add(1)).unwrap_or(1);
+    let slot_cap = window.checked_div(slots).unwrap_or(0);
+    self
+      .pending_batch
+      .pop_in_flight(PIPELINE_IN_FLIGHT_CREDITS, slot_cap);
+  }
+
   /// Retained capacity (bytes) of the push's transient `queue_bytes` buffer (test helper).
   #[cfg(test)]
   pub(crate) fn queue_bytes_capacity(&self) -> usize {
@@ -1421,9 +1454,13 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
   ) -> Option<()> {
     if !self.pending_batch.is_empty() {
-      let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
+      let mode = if self.pending_batch.bytes() >= meta.window_bytes {
+        LaunchMode::RemoteSync
+      } else {
+        LaunchMode::Local
+      };
       let (groups, batch_bytes) = self.take_pending_groups(meta);
-      self.launch_groups(meta, scatter_remote, (groups, Vec::new(), batch_bytes));
+      self.launch_groups(meta, mode, (groups, Vec::new(), batch_bytes));
       self.flush_all_in_flight(lender).await?;
     }
     Some(())
@@ -1447,6 +1484,8 @@ impl<P> ReceivePack<P> {
     let Some(active) = self.in_flight.pop_front() else {
       return Some(());
     };
+    let has_shadow = active.has_shadow;
+    let window = active.window;
     let finished = await_batch_stealing_tail(
       active,
       pending_groups,
@@ -1458,9 +1497,11 @@ impl<P> ReceivePack<P> {
     let Some(finished) = finished else {
       release_unverified_groups(core::mem::take(pending_groups), &mut self.admission);
       release_pre_verified_groups(core::mem::take(pre_verified), &mut self.admission);
+      self.pending_batch.clear_in_flight();
       return None;
     };
     lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
+    self.release_settled_shadow(has_shadow, window);
     Some(())
   }
 
@@ -1478,11 +1519,14 @@ impl<P> ReceivePack<P> {
       let Some(active) = self.in_flight.pop_front() else {
         break;
       };
+      let has_shadow = active.has_shadow;
+      let window = active.window;
       let finished = active.reassemble_remote(remote_done)?;
       lender.lend(|state| {
         state.count(PUSH_PHASE_EAGER_SETTLES, 1);
         self.settle_finished_on_shard(state, finished);
       })?;
+      self.release_settled_shadow(has_shadow, window);
     }
     Some(())
   }
@@ -1522,7 +1566,11 @@ impl<P> ReceivePack<P> {
         )
         .await?;
     }
-    self.launch_groups(meta, true, (groups, pre_verified, batch_bytes));
+    self.launch_groups(
+      meta,
+      LaunchMode::RemoteAsync,
+      (groups, pre_verified, batch_bytes),
+    );
     let _ = crate::state::with_state(|state| state.count(batch_counter, 1));
     Some(())
   }
@@ -1544,8 +1592,12 @@ impl<P> ReceivePack<P> {
         .await?;
     }
     if !groups.is_empty() || !pre_verified.is_empty() {
-      let scatter_remote = batch_bytes >= meta.window_bytes && remote_shards > 0;
-      self.launch_groups(meta, scatter_remote, (groups, pre_verified, batch_bytes));
+      let mode = if batch_bytes >= meta.window_bytes && remote_shards > 0 {
+        LaunchMode::RemoteSync
+      } else {
+        LaunchMode::Local
+      };
+      self.launch_groups(meta, mode, (groups, pre_verified, batch_bytes));
       self.flush_all_in_flight(lender).await?;
     }
     let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
@@ -1578,7 +1630,7 @@ impl<P> ReceivePack<P> {
       DeferredStep::More(Some(meta)) => {
         let began = slates_rt::futures::now_ns();
         self
-          .dispatch_more_batch(lender, &meta, PUSH_PHASE_INPUT_BATCHES, false)
+          .dispatch_more_batch(lender, &meta, PUSH_PHASE_INPUT_BATCHES, true)
           .await?;
         let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
         let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_INPUT_FLUSH_NS, elapsed));
@@ -1621,8 +1673,11 @@ impl<P> ReceivePack<P> {
     let Some(active) = self.in_flight.pop_front() else {
       return Some(());
     };
+    let has_shadow = active.has_shadow;
+    let window = active.window;
     let finished = active.finish().await?;
     lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
+    self.release_settled_shadow(has_shadow, window);
     Some(())
   }
 
@@ -1637,13 +1692,52 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
-  /// Launches `groups` onto remote shards (when `scatter_remote && remote_shards > 0`) or locally
-  /// (1-shard R8 / sub-window tail), attaching any `pre_verified` groups already completed while
-  /// blocked and pushing the handle onto the FIFO `self.in_flight` queue.
+  /// Retains a bounded flat shadow copy of `(groups, pre_verified)` payloads inside
+  /// `self.pending_batch` so subsequent `OFS_DELTA` entries resolve inline while the batch
+  /// verifies remotely; returns `true` if a FIFO shadow slot was pushed.
+  fn retain_batch_shadow(
+    &mut self,
+    groups: &IndexedVerifyGroups,
+    pre_verified: &[(usize, slates_git::receive::VerifiedGroup)],
+    batch_bytes: u64,
+    budget: u64,
+  ) -> bool {
+    let group_count: usize = groups.iter().map(|(_, group)| group.objects.len()).sum();
+    let pre_count: usize = pre_verified
+      .iter()
+      .map(|(_, group)| group.items.len())
+      .sum();
+    let count = group_count.saturating_add(pre_count);
+    let group_entries = groups.iter().flat_map(|(_, group)| {
+      group
+        .objects
+        .iter()
+        .map(|object| (object.at, object.content.as_slice()))
+    });
+    let pre_entries = pre_verified.iter().flat_map(|(_, group)| {
+      group.items.iter().filter_map(|item| {
+        item
+          .outcome
+          .as_ref()
+          .ok()
+          .map(|body| (item.at, body.content.as_slice()))
+      })
+    });
+    self.pending_batch.retain_in_flight(
+      group_entries.chain(pre_entries),
+      count,
+      batch_bytes,
+      budget,
+    )
+  }
+
+  /// Launches `groups` onto remote shards (when `mode != LaunchMode::Local && remote_shards > 0`)
+  /// or locally (1-shard R8 / sub-window tail), attaching any `pre_verified` groups already
+  /// completed while blocked and pushing the handle onto the FIFO `self.in_flight` queue.
   fn launch_groups(
     &mut self,
     meta: &DispatchMeta,
-    scatter_remote: bool,
+    mode: LaunchMode,
     (groups, pre_verified, batch_bytes): (
       IndexedVerifyGroups,
       Vec<(usize, slates_git::receive::VerifiedGroup)>,
@@ -1655,7 +1749,13 @@ impl<P> ReceivePack<P> {
       return;
     }
     let remote_shards = remote_shard_count(meta);
-    let (local, remote) = if !scatter_remote || remote_shards == 0 || groups.is_empty() {
+    let scatter_remote = mode != LaunchMode::Local && remote_shards > 0 && !groups.is_empty();
+    let has_shadow = if scatter_remote && mode == LaunchMode::RemoteAsync {
+      self.retain_batch_shadow(&groups, &pre_verified, batch_bytes, meta.window_budget)
+    } else {
+      false
+    };
+    let (local, remote) = if !scatter_remote {
       (groups, None)
     } else {
       let (indices, payloads): (Vec<usize>, Vec<VerifyGroup>) = groups.into_iter().unzip();
@@ -1683,6 +1783,7 @@ impl<P> ReceivePack<P> {
       pre_verified,
       local,
       single_shard: remote_shards == 0,
+      has_shadow,
       bytes: batch_bytes,
       window: meta.window_budget,
       quantum_ns: meta.quantum_ns,
@@ -1871,6 +1972,7 @@ impl<P> ReceivePack<P> {
       DeferredResolve::Done => {
         self.flush_all_in_flight(lender).await?;
         let _ = self.flush_pending_sync(lender, meta).await?;
+        self.pending_batch.clear_in_flight();
         Some(Ok(true))
       }
       DeferredResolve::Away => self.finish_resolve_away(lender, meta).await,
@@ -1943,7 +2045,11 @@ impl<P> ReceivePack<P> {
     let scatter_remote = self.pending_batch.bytes() >= meta.window_bytes;
     if allow_async && scatter_remote && remote_shard_count(meta) > 0 {
       let (groups, batch_bytes) = self.take_pending_groups(meta);
-      self.launch_groups(meta, true, (groups, Vec::new(), batch_bytes));
+      self.launch_groups(
+        meta,
+        LaunchMode::RemoteAsync,
+        (groups, Vec::new(), batch_bytes),
+      );
       let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_RESOLVE_BATCHES, 1));
       return Some(false);
     }
@@ -2066,6 +2172,7 @@ impl<P> ReceivePack<P> {
     err: slates_git::unpack::Refusal,
   ) {
     self.queue_bytes = Vec::new();
+    self.pending_batch.clear_in_flight();
     let Self {
       repository,
       session,
@@ -2295,6 +2402,9 @@ impl<P> ReceivePack<P> {
       .map_err(|failed| self.bounded(failed))?;
     if finished {
       self.queue_bytes = Vec::new();
+      if !self.session.is_resolving() {
+        self.pending_batch.clear_in_flight();
+      }
     }
     Ok(finished)
   }
@@ -2545,6 +2655,7 @@ impl<P> ReceivePack<P> {
     let record = record_of(state, self.repository)?;
     let checked = self.session.checked().ok_or(PushFailed::Unchecked)?;
     self.queue_bytes = Vec::new();
+    self.pending_batch.clear_in_flight();
     if let Some(hook) = git_hook(&record).filter(|_| !can_present) {
       self.give_back(state);
       let answering = self.declined(&mut Declining::hook(hook, state.hook_views.shows()), out)?;
