@@ -96,7 +96,9 @@ use std::task::Poll;
 use slates_db::catalog::{RepositoryRecord, VcsTool};
 use slates_http::head::Head;
 use slates_http::reply::Status;
-use slates_http_edge::connection::{Connection, Decision, Ended, Fields, Next, Phase, StatusMode};
+use slates_http_edge::connection::{
+  Connection, Decision, Ended, Fields, KEEP_ALIVE_BUF_CAP, Next, Phase, StatusMode,
+};
 use slates_http_edge::credential::{Credential, CredentialRefused};
 use slates_http_edge::tls::{HttpsSession, ServingIdentity};
 use slates_rt::TaskId;
@@ -294,11 +296,6 @@ pub(crate) const REPLY_YIELD_GAP_MOST_NS: &str = "vcs_http.reply_yield_gap_most_
 /// counter name in the status report.
 pub(crate) const REPLY_YIELDS: &str = "vcs_http.reply_yields";
 
-/// Derived: keep-alive reply scratch retention ceiling per connection (`slates_http::MAX_LINE` =
-/// 8000 B, matching `slates_http_edge::connection::KEEP_ALIVE_BUF_CAP`), keeping small buffers
-/// warm across keep-alive turns while dropping large pack/bulk chunk buffers immediately.
-const KEEP_ALIVE_REPLY_CAP: usize = slates_http::MAX_LINE;
-
 /// Cache-line-padded per-shard roofline non-vacuity counters (`#[repr(align(128))]`, AGENTS.md §3)
 /// avoiding both cross-core atomic ping-pong and hot-path `ShardState` borrows.
 #[repr(align(128))]
@@ -400,10 +397,10 @@ pub(crate) fn hg_l1_auth_hits() -> u64 {
     .fold(0, u64::saturating_add)
 }
 
-/// Clears `reply` while retaining small capacity (`<= KEEP_ALIVE_REPLY_CAP`) for keep-alive reuse
+/// Clears `reply` while retaining small capacity (`<= KEEP_ALIVE_BUF_CAP`) for keep-alive reuse
 /// and releasing oversized pack/bulk buffers immediately.
 fn clear_bounded_reply(reply: &mut Vec<u8>) {
-  if reply.capacity() > KEEP_ALIVE_REPLY_CAP {
+  if reply.capacity() > KEEP_ALIVE_BUF_CAP {
     *reply = Vec::new();
   } else {
     reply.clear();
@@ -418,6 +415,13 @@ pub(crate) trait Exchange {
   /// keeping request heads and chunked trailers bounded by `Bounds::room`.
   fn body_room(&self) -> Option<u64> {
     None
+  }
+  /// Whether a [`StatusMode::AtHead`] reply may defer writing its head to [`StatusMode::Streamed`]
+  /// when the entire request body is already buffered in the connection (enabling exact
+  /// `Content-Length` + cleartext `writev` for warm cached single-packet Git POSTs without ever
+  /// stalling streaming clients waiting for `HTTP/1.1 200 OK` before sending their body).
+  fn defer_head_when_buffered(&self) -> bool {
+    false
   }
   /// Takes one run of the request's body, its framing and coding removed.
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed>;
@@ -740,13 +744,29 @@ pub(crate) fn store_unavailable<E>(unrecovered: Option<&'static str>) -> Decided
 /// routes challenge via `GitSite` (`401` with `WWW-Authenticate` and `LFS-Authenticate`) and every
 /// other request challenges via `SvnSite` (`401` with `WWW-Authenticate`), so nonexistent, private
 /// Subversion, and private Git repositories answer identically before authentication.
-/// Connection-local cached credential proof for HTTP/1.1 keep-alive reuse: bounded by
-/// `slates_http::MAX_LINE`, compared in constant time against exact raw `Authorization` bytes, and
-/// synchronously invalidated in 0 ns via [`git::cache::credential_lease_live`] on credential or
-/// consumer revocation, edge restart, or wall-clock expiry.
+/// Format: BLAKE3 key-derivation context domain-separating connection-local keep-alive
+/// `Authorization` header digests from every other BLAKE3 digest in the daemon.
+const KEEPALIVE_AUTH_DIGEST_CONTEXT: &str = "slates-http-keepalive-auth-v1";
+
+/// Computes a fixed-size 32-byte domain-separated BLAKE3 digest over the length-prefixed raw
+/// `Authorization` field bytes (including scheme and value) so idle keep-alive connections retain
+/// zero raw credentials in memory.
+fn keepalive_auth_digest(raw_auth: &[u8]) -> [u8; blake3::OUT_LEN] {
+  let mut hasher = blake3::Hasher::new_derive_key(KEEPALIVE_AUTH_DIGEST_CONTEXT);
+  let len = u64::try_from(raw_auth.len()).unwrap_or(u64::MAX);
+  hasher.update(&len.to_le_bytes());
+  hasher.update(raw_auth);
+  *hasher.finalize().as_bytes()
+}
+
+/// Connection-local cached credential proof for HTTP/1.1 keep-alive reuse: holds only a fixed-size
+/// domain-separated 32-byte BLAKE3 digest (zero raw credentials in memory), compared in constant
+/// time via `blake3::Hash` equality (`constant_time_eq::constant_time_eq_32`), and synchronously
+/// invalidated in 0 ns via [`git::cache::credential_lease_live`] on credential or consumer
+/// revocation, edge restart, or wall-clock expiry.
 struct LastProven {
-  /// Exact raw `Authorization` field value bytes (`<= slates_http::MAX_LINE`).
-  raw_authorization: Vec<u8>,
+  /// Domain-separated BLAKE3 digest of the proven `Authorization` header value bytes.
+  auth_digest: [u8; blake3::OUT_LEN],
   /// Proven principal and optional bearer expiry.
   proven: git::Proven,
   /// Generation-validated edge cache lease.
@@ -798,6 +818,14 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Git(exchange) => exchange.body_room(),
       Self::Hg(exchange) => exchange.body_room(),
       Self::Svn(exchange) => exchange.body_room(),
+    }
+  }
+
+  fn defer_head_when_buffered(&self) -> bool {
+    match self {
+      Self::Git(exchange) => exchange.defer_head_when_buffered(),
+      Self::Hg(exchange) => exchange.defer_head_when_buffered(),
+      Self::Svn(exchange) => exchange.defer_head_when_buffered(),
     }
   }
 
@@ -1037,11 +1065,13 @@ fn exact_lfs_bare_candidate(head: &Head<'_>, room: u64) -> Option<ExactCandidate
 }
 
 impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
-  /// Checks connection-local keep-alive `LastProven` against `raw_auth` and live `EdgeCache`
-  /// partition generations / wall-clock expiry in constant time before parsing or hashing.
+  /// Checks connection-local keep-alive `LastProven` against `raw_auth` (via constant-time
+  /// 32-byte domain-separated BLAKE3 digest equality) and live `EdgeCache` partition generations /
+  /// wall-clock expiry before parsing or performing a shard-L1/DB lookup.
   fn try_keepalive_auth(&self, raw_auth: &[u8]) -> Option<git::Proven> {
     let last = self.last_proven.as_ref()?;
-    if !slates_http_edge::credential::same_secret(raw_auth, &last.raw_authorization)
+    let presented = blake3::Hash::from(keepalive_auth_digest(raw_auth));
+    if presented != blake3::Hash::from(last.auth_digest)
       || !git::cache::credential_lease_live(&last.lease, daemon_edge::wall_clock_ns)
     {
       return None;
@@ -1084,7 +1114,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
           && raw_auth.len() <= slates_http::MAX_LINE
         {
           self.last_proven = Some(LastProven {
-            raw_authorization: raw_auth.to_vec(),
+            auth_digest: keepalive_auth_digest(raw_auth),
             proven: tracked.proven.clone(),
             lease,
           });
@@ -2482,6 +2512,14 @@ impl<S: Site> Parts<S> {
         length,
       });
     } else {
+      let status = if status == StatusMode::AtHead
+        && connection.request_body_buffered()
+        && exchange.defer_head_when_buffered()
+      {
+        StatusMode::Streamed
+      } else {
+        status
+      };
       let body_room = exchange.body_room();
       self.service = Some(Started {
         exchange,
@@ -2680,16 +2718,35 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Writes `[head]` (`HEAD`/empty) or `[head, first, second]` in one vectored syscall directly
-  /// from borrowed cached buffers without copying into `Connection::output`.
+  /// Wire body byte length of a contiguous slice reply (`0` for `HEAD` or zero-length replies).
+  fn fixed_slices_body_len(&self) -> usize {
+    self
+      .service
+      .as_ref()
+      .filter(|started| !started.head_only && started.exchange.fixed_reply_len() != Some(0))
+      .and_then(|started| started.exchange.fixed_reply_slices())
+      .map_or(0, |(first, second)| {
+        first.len().saturating_add(second.len())
+      })
+  }
+
+  /// Writes `[head]` (`HEAD`/empty via `write_all`) or `[head, first, second]` in one vectored
+  /// `writev` syscall directly from borrowed cached buffers without copying into
+  /// `Connection::output`. Validates body length via [`Connection::admit_fixed_chunk`] BEFORE
+  /// emitting any wire bytes, aborts explicitly on write failure (including `HEAD`), and counts
+  /// `fixed_writev_replies` strictly on completed vectored writes.
   async fn reply_fixed_slices(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
+    if !connection.admit_fixed_chunk(self.fixed_slices_body_len()) {
+      self.service = None;
+      return Flow::Go;
+    }
     let Some(fixed) = connection.begin_fixed_head() else {
       self.service = None;
       return Flow::Go;
     };
     let head = fixed.head;
     let send_body = fixed.send_body;
-    let (body_written, total_bytes, waited, pended) = {
+    let (vectored, total_bytes, waited, pended) = {
       let Self {
         socket,
         state,
@@ -2706,6 +2763,7 @@ impl<S: Site> Parts<S> {
       } else {
         (&[][..], &[][..])
       };
+      let vectored = !first.is_empty() || !second.is_empty();
       let body_written =
         u64::try_from(first.len().saturating_add(second.len())).unwrap_or(u64::MAX);
       let total_bytes = u64::try_from(head.len())
@@ -2717,7 +2775,7 @@ impl<S: Site> Parts<S> {
         (head, first, second),
       )
       .await;
-      (body_written, total_bytes, waited, pended)
+      (vectored, total_bytes, waited, pended)
     };
     self.written = self.written.saturating_add(total_bytes);
     let flow = self.finish_write_pacing(phase, total_bytes, waited);
@@ -2726,22 +2784,24 @@ impl<S: Site> Parts<S> {
     }
     if matches!(flow, Flow::End(_)) {
       self.service = None;
-      connection.finish_fixed_write(0);
+      connection.abort_fixed_write();
       return flow;
     }
     self.service = None;
-    connection.finish_fixed_write(body_written);
-    self.count_fixed_writev_reply();
+    if connection.finish_fixed_write() && vectored {
+      self.count_fixed_writev_reply();
+    }
     Flow::Go
   }
 
   /// Streams a multi-chunk cleartext fixed-length reply (cached Git pack / Hg bulk bundle) with
   /// `[head, first_chunk]` in one `writev` followed by zero-chunked raw `write_all` chunks,
-  /// yielding cooperatively only when `others_waiting()` past the shard step quantum.
+  /// admitting every chunk via [`Connection::admit_fixed_chunk`] BEFORE writing so an over-length
+  /// chunk aborts cleanly without emitting excess bytes onto a keep-alive stream.
   async fn reply_fixed_chunks(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
     self.reserve_stream_buffers();
     let mut head_written = false;
-    let mut body_written = 0_u64;
+    let mut used_vectored = false;
     let mut burst_start_ns = now_ns();
     loop {
       let more = match self.next_fixed_chunk().await {
@@ -2750,22 +2810,12 @@ impl<S: Site> Parts<S> {
           return self.abort_fixed_chunks(connection, head_written, status);
         }
       };
-      let chunk_len = u64::try_from(self.reply.len()).unwrap_or(u64::MAX);
-      let flow = if !head_written {
-        head_written = true;
-        self.write_fixed_first_chunk(connection, phase).await
-      } else if !self.reply.is_empty() {
-        self.write_fixed_next_chunk(phase).await
-      } else {
-        Flow::Go
-      };
-      if matches!(flow, Flow::End(_)) {
-        clear_bounded_reply(&mut self.reply);
-        self.service = None;
-        connection.finish_fixed_write(0);
-        return flow;
+      if let Some(early) = self
+        .emit_fixed_chunk(connection, phase, &mut head_written, &mut used_vectored)
+        .await
+      {
+        return early;
       }
-      body_written = body_written.saturating_add(chunk_len);
       if !more {
         break;
       }
@@ -2773,9 +2823,42 @@ impl<S: Site> Parts<S> {
     }
     clear_bounded_reply(&mut self.reply);
     self.service = None;
-    connection.finish_fixed_write(body_written);
-    self.count_fixed_writev_reply();
+    if connection.finish_fixed_write() && used_vectored {
+      self.count_fixed_writev_reply();
+    }
     Flow::Go
+  }
+
+  /// Admits and transmits one buffered chunk in `self.reply`, returning `Some(flow)` on pre-write
+  /// length overrun or socket write failure so the caller exits immediately.
+  async fn emit_fixed_chunk(
+    &mut self,
+    connection: &mut Connection,
+    phase: Phase,
+    head_written: &mut bool,
+    used_vectored: &mut bool,
+  ) -> Option<Flow> {
+    if !connection.admit_fixed_chunk(self.reply.len()) {
+      clear_bounded_reply(&mut self.reply);
+      self.service = None;
+      return Some(Flow::Go);
+    }
+    let flow = if !*head_written {
+      *head_written = true;
+      *used_vectored = !self.reply.is_empty();
+      self.write_fixed_first_chunk(connection, phase).await
+    } else if !self.reply.is_empty() {
+      self.write_fixed_next_chunk(phase).await
+    } else {
+      Flow::Go
+    };
+    if matches!(flow, Flow::End(_)) {
+      clear_bounded_reply(&mut self.reply);
+      self.service = None;
+      connection.abort_fixed_write();
+      return Some(flow);
+    }
+    None
   }
 
   /// Pulls one chunk of a multi-chunk fixed reply into `self.reply`.
@@ -2896,7 +2979,7 @@ impl<S: Site> Parts<S> {
     clear_bounded_reply(&mut self.reply);
     self.service = None;
     if head_written {
-      connection.finish_fixed_write(0);
+      connection.abort_fixed_write();
     } else {
       connection.fail(status);
     }

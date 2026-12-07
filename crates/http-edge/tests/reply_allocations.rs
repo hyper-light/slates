@@ -136,7 +136,8 @@ fn run_fixed_keepalive_turn(connection: &mut Connection, payload_len: u64) -> (u
         let fixed = connection.begin_fixed_head().expect("fixed head");
         assert!(fixed.send_body && fixed.head.starts_with(b"HTTP/1.1 200 OK\r\n"));
         head_bytes += fixed.head.len();
-        connection.finish_fixed_write(payload_len);
+        assert!(connection.admit_fixed_chunk(usize::try_from(payload_len).unwrap()));
+        assert!(connection.finish_fixed_write());
         render_allocs += CALLS.get() - before;
         return (render_allocs, head_bytes);
       }

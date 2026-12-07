@@ -217,7 +217,8 @@ pub enum Ended {
 /// The facts of a request its body, its reply and the next request depend on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Request {
-  /// Its version: an HTTP/1.1 reply is chunked, an HTTP/1.0 one framed by the close.
+  /// Its version: streaming HTTP/1.1 replies are chunked, streaming HTTP/1.0 ones are framed by
+  /// the close, and HTTP/1.0 connections always close after one exchange.
   version: Version,
   /// Whether the connection is kept after it.
   keep_alive: bool,
@@ -250,8 +251,10 @@ impl Request {
       || matches!(self.framing, Framing::Length(length) if length > 0)
   }
 
-  /// Whether the connection is kept once this request's exchange ends: HTTP/1.1 and not asked to close, since an
-  /// HTTP/1.0 reply is framed by the close.
+  /// Whether the connection is kept once this request's exchange ends: HTTP/1.1 and not asked to
+  /// close. HTTP/1.0 connections always close after one exchange — streaming HTTP/1.0 replies are
+  /// framed by the close, and fixed-length HTTP/1.0 replies emit `Content-Length` with
+  /// `Connection: close` because HTTP/1.0 defaults to non-persistent connections (RFC 9112 §9.3).
   fn kept(self) -> bool {
     self.keep_alive && self.version == Version::Http11
   }
@@ -618,6 +621,23 @@ impl Connection {
     matches!(self.state, State::Decide { request, .. } if request.has_body())
   }
 
+  /// Whether the undecided request head currently in [`Next::Decide`] either carries no body or
+  /// already has its complete fixed `Content-Length` body buffered in `self.input` (never `true`
+  /// for chunked bodies, partial fixed-length bodies, or outside [`Next::Decide`]).
+  pub fn request_body_buffered(&self) -> bool {
+    let State::Decide { head_len, request } = self.state else {
+      return false;
+    };
+    match request.framing {
+      Framing::None => true,
+      Framing::Length(length) => {
+        let buffered = self.input.len().saturating_sub(head_len);
+        u64::try_from(buffered).is_ok_and(|have| have >= length)
+      }
+      Framing::Chunked => false,
+    }
+  }
+
   /// Releases empty/scratch keep-alive buffers when a connection parks idle past its bound so
   /// long-idle keep-alive connections retain zero scratch capacity.
   pub fn release_idle_buffers(&mut self) {
@@ -981,7 +1001,7 @@ impl Connection {
     fields: Fields,
     (head_only, mode, body_room): (bool, StatusMode, Option<u64>),
   ) {
-    if (head_only && !request.head_only) || !valid_fields(&fields) {
+    if (head_only && !request.head_only) || !allows_fields(&fields) {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return;
     }
@@ -1026,7 +1046,7 @@ impl Connection {
   ) {
     if request.has_body()
       || (head_only && !request.head_only)
-      || !valid_fields(&fields)
+      || !allows_fields(&fields)
       || fixed_framing(status, length).is_none()
     {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
@@ -1076,13 +1096,17 @@ impl Connection {
 
   /// Renders an HTTP response head once directly into `self.output` on cleartext connections, or
   /// into reusable `self.head_scratch` before sealing on TLS connections, with zero heap
-  /// allocations. Returns `false` if any field is invalid (writing nothing).
+  /// allocations via [`slates_http::reply::write_head`]. Returns `false` if any field is invalid or
+  /// edge-owned (writing nothing).
   fn emit_head(&mut self, status: Status, fields: &Fields, framing: Body, close: bool) -> bool {
+    if has_owned_framing_field(fields) {
+      return false;
+    }
     if self.tls.is_none() {
-      return write_reply_head(status, fields, framing, close, &mut self.output);
+      return reply::write_head(status, fields, framing, close, &mut self.output).is_ok();
     }
     self.head_scratch.clear();
-    if !write_reply_head(status, fields, framing, close, &mut self.head_scratch) {
+    if reply::write_head(status, fields, framing, close, &mut self.head_scratch).is_err() {
       return false;
     }
     let Some(session) = &mut self.tls else {
@@ -1289,7 +1313,7 @@ impl Connection {
     if reply.started {
       return;
     }
-    if !valid_fields(&fields) {
+    if !allows_fields(&fields) {
       self.fail(Status::INTERNAL_SERVER_ERROR);
       return;
     }
@@ -1393,20 +1417,65 @@ impl Connection {
     })
   }
 
+  /// Checks that emitting `len` wire body bytes stays within the fixed reply's announced
+  /// `Content-Length` (or `0` for `HEAD` / bodyless statuses) and advances `reply.fixed_sent`
+  /// BEFORE any bytes are written. On overflow or overrun, aborts cleanly via
+  /// [`Self::abort_fixed_write`] and returns `false` so no overrun bytes are ever emitted onto a
+  /// keep-alive stream. Used uniformly by both TLS (`send_fixed_chunk`) and cleartext direct fixed
+  /// writes.
+  pub fn admit_fixed_chunk(&mut self, len: usize) -> bool {
+    let Ok(add) = u64::try_from(len) else {
+      self.abort_fixed_write();
+      return false;
+    };
+    let State::Reply { reply, .. } = &mut self.state else {
+      return false;
+    };
+    let Some(length) = reply.fixed_len else {
+      return false;
+    };
+    let expected = if !reply.head_only && carries_content(reply.status) {
+      length
+    } else {
+      0
+    };
+    let Some(next) = reply.fixed_sent.checked_add(add) else {
+      self.abort_fixed_write();
+      return false;
+    };
+    if next > expected {
+      self.abort_fixed_write();
+      return false;
+    }
+    reply.fixed_sent = next;
+    true
+  }
+
+  /// Aborts an in-flight fixed-length reply (on socket write failure — including `HEAD` or
+  /// zero-length replies — or on an over-length chunk), releasing any staged cleartext head in
+  /// `self.output` and transitioning immediately to [`Ended::Aborted`].
+  pub fn abort_fixed_write(&mut self) {
+    if self.tls.is_none() {
+      clear_bounded(&mut self.output);
+    }
+    self.abort_started();
+  }
+
   /// Completes a cleartext fixed-length reply started with [`Self::begin_fixed_head`], releasing
-  /// `self.output` (reusing small buffers up to `KEEP_ALIVE_BUF_CAP`), verifying that exactly the
-  /// expected wire body byte count was transmitted, and transitioning to the next keep-alive
-  /// request or clean connection close.
-  pub fn finish_fixed_write(&mut self, body_written: u64) {
+  /// `self.output` (reusing small buffers up to [`KEEP_ALIVE_BUF_CAP`]), verifying that every
+  /// expected wire body byte was admitted via [`Self::admit_fixed_chunk`], and transitioning to
+  /// the next keep-alive request or clean connection close. Returns `true` iff the reply completed
+  /// cleanly without aborting.
+  pub fn finish_fixed_write(&mut self) -> bool {
     clear_bounded(&mut self.output);
     let State::Reply { request, reply } = &self.state else {
-      return;
+      return false;
     };
     if self.tls.is_some() || !reply.started {
-      return;
+      return false;
     }
     let Some(length) = reply.fixed_len else {
-      return;
+      return false;
     };
     let expected = if !reply.head_only && carries_content(reply.status) {
       length
@@ -1414,12 +1483,15 @@ impl Connection {
       0
     };
     let kept = request.kept();
-    if body_written != expected {
+    if reply.fixed_sent != expected {
       self.abort_started();
+      false
     } else if kept {
       self.next_request();
+      true
     } else {
       self.state = State::Closing;
+      true
     }
   }
 
@@ -1491,34 +1563,18 @@ impl Connection {
       return;
     }
     match begun.fixed_len {
-      Some(total) => self.send_fixed_chunk(total, data),
+      Some(_) => self.send_fixed_chunk(data),
       None => self.send_run(begun.request.version, data),
     }
   }
 
-  /// Emits one raw slice of a fixed-length reply (cleartext or TLS), aborting cleanly if the
-  /// service attempts to exceed its announced `Content-Length`.
-  fn send_fixed_chunk(&mut self, total: u64, data: &[u8]) {
-    let Some(add) = u64::try_from(data.len()).ok() else {
-      self.abort_started();
+  /// Emits one raw slice of a fixed-length reply (cleartext or TLS), aborting cleanly via
+  /// [`Self::admit_fixed_chunk`] before sending if the service would exceed its announced
+  /// `Content-Length`.
+  fn send_fixed_chunk(&mut self, data: &[u8]) {
+    if !self.admit_fixed_chunk(data.len()) {
       return;
-    };
-    let next = match &mut self.state {
-      State::Reply { reply, .. } => {
-        let Some(next) = reply.fixed_sent.checked_add(add) else {
-          self.abort_started();
-          return;
-        };
-        if next > total {
-          self.abort_started();
-          return;
-        }
-        reply.fixed_sent = next;
-        next
-      }
-      _ => return,
-    };
-    let _ = next;
+    }
     self.send(data);
   }
 
@@ -1620,96 +1676,14 @@ const HEAD_METHOD: &[u8] = b"HEAD";
 const ROOT_PATH: &[u8] = b"/";
 
 /// Derived: keep-alive buffer retention ceiling per connection (`slates_http::MAX_LINE`, RFC 9112
-/// §3 single-line bound = 8000 B); keeps active keep-alive connections allocation-free while
-/// releasing oversized spikes immediately.
-const KEEP_ALIVE_BUF_CAP: usize = slates_http::MAX_LINE;
-
-/// Format: HTTP/1.1 status-line version prefix (RFC 9112 §4).
-const STATUS_VERSION: &[u8] = b"HTTP/1.1 ";
-
-/// Format: field name/value separator (RFC 9112 §5).
-const FIELD_SEPARATOR: &[u8] = b": ";
-
-/// Format: `Content-Length` framing field prefix (RFC 9110 §8.6).
-const CONTENT_LENGTH_FIELD: &[u8] = b"Content-Length: ";
-
-/// Format: `Transfer-Encoding: chunked\r\n` framing line (RFC 9112 §7.1).
-const CHUNKED_FIELD_LINE: &[u8] = b"Transfer-Encoding: chunked\r\n";
-
-/// Format: `Connection: close\r\n` field line (RFC 9112 §9.6).
-const CONNECTION_CLOSE_LINE: &[u8] = b"Connection: close\r\n";
-
-/// Format: base-10 radix for status code and `Content-Length` decimal formatting.
-const DECIMAL_RADIX: u64 = 10;
-
-/// Format: maximum ASCII decimal digits in a `u64` (`u64::MAX` = 20 digits).
-const U64_DECIMAL_DIGITS: usize = 20;
-
-/// Format: non-alphanumeric HTTP token bytes (`tchar`, RFC 9110 §5.6.2).
-const TCHAR_MARKS: &[u8] = b"!#$%&'*+-.^_`|~";
+/// §3 single-line bound = 8000 B); covers HTTP request/response heads and small wire replies
+/// (`info/refs`, `ls-refs`, Mercurial metadata) without retaining oversized bulk/pack buffers across
+/// idle keep-alive turns.
+pub const KEEP_ALIVE_BUF_CAP: usize = slates_http::MAX_LINE;
 
 /// Format: framing and connection field names owned by the edge across both served and refused
 /// heads (RFC 9112 §6.1, §6.3, §9.6).
 const OWNED_FRAMING_FIELDS: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"connection"];
-
-/// Appends the ASCII base-10 representation of `value` directly to `out` with zero heap allocation.
-fn push_u64_decimal(mut value: u64, out: &mut Vec<u8>) {
-  let mut buf = [0u8; U64_DECIMAL_DIGITS];
-  let mut idx = buf.len();
-  loop {
-    idx = idx.saturating_sub(1);
-    let digit = u8::try_from(value.checked_rem(DECIMAL_RADIX).unwrap_or(0)).unwrap_or(0);
-    if let Some(slot) = buf.get_mut(idx) {
-      *slot = b'0'.saturating_add(digit);
-    }
-    value = value.checked_div(DECIMAL_RADIX).unwrap_or(0);
-    if value == 0 {
-      break;
-    }
-  }
-  if let Some(digits) = buf.get(idx..) {
-    out.extend_from_slice(digits);
-  }
-}
-
-/// Renders an HTTP/1.1 response head directly into `out` with zero heap allocation (byte-identical
-/// to `slates_http::reply::head` without `to_string()` temporary `String` allocations).
-fn write_reply_head(
-  status: Status,
-  fields: &Fields,
-  framing: Body,
-  close: bool,
-  out: &mut Vec<u8>,
-) -> bool {
-  if !valid_fields(fields) {
-    return false;
-  }
-  out.extend_from_slice(STATUS_VERSION);
-  push_u64_decimal(u64::from(status.code), out);
-  out.push(b' ');
-  out.extend_from_slice(status.reason.as_bytes());
-  out.extend_from_slice(slates_http::CRLF);
-  for (name, value) in fields {
-    out.extend_from_slice(name);
-    out.extend_from_slice(FIELD_SEPARATOR);
-    out.extend_from_slice(value);
-    out.extend_from_slice(slates_http::CRLF);
-  }
-  match framing {
-    Body::Length(length) => {
-      out.extend_from_slice(CONTENT_LENGTH_FIELD);
-      push_u64_decimal(length, out);
-      out.extend_from_slice(slates_http::CRLF);
-    }
-    Body::Chunked => out.extend_from_slice(CHUNKED_FIELD_LINE),
-    Body::UntilClose | Body::Empty => {}
-  }
-  if close || framing == Body::UntilClose {
-    out.extend_from_slice(CONNECTION_CLOSE_LINE);
-  }
-  out.extend_from_slice(slates_http::CRLF);
-  true
-}
 
 /// Clears `buf` while retaining small capacity (`<= KEEP_ALIVE_BUF_CAP`) for keep-alive reuse, or
 /// drops oversized backing allocations immediately.
@@ -1730,19 +1704,10 @@ fn has_owned_framing_field(fields: &Fields) -> bool {
   })
 }
 
-/// Whether `fields` contains no edge-owned framing/connection headers and every field name is a
-/// valid HTTP token with valid field-value bytes (RFC 9110 §5.5, §5.6.2; zero allocations).
-fn valid_fields(fields: &Fields) -> bool {
-  !has_owned_framing_field(fields)
-    && fields.iter().all(|(name, value)| {
-      !name.is_empty()
-        && name
-          .iter()
-          .all(|byte| byte.is_ascii_alphanumeric() || TCHAR_MARKS.contains(byte))
-        && value
-          .iter()
-          .all(|byte| *byte == b'\t' || !byte.is_ascii_control())
-    })
+/// Whether `fields` contains no edge-owned framing/connection headers and every field passes
+/// [`slates_http::reply::fields_valid`] (RFC 9110 §5.5, §5.6.2; zero allocations).
+fn allows_fields(fields: &Fields) -> bool {
+  !has_owned_framing_field(fields) && reply::fields_valid(fields)
 }
 
 /// Whether `reason` carries only bytes RFC 9112 §4 allows in a `reason-phrase`

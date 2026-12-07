@@ -193,6 +193,60 @@ pub const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 /// §10.1.1, §15.2.1).
 pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
+/// Format: base-10 radix for status code and `Content-Length` decimal formatting.
+const DECIMAL_RADIX: u64 = 10;
+
+/// Format: maximum ASCII decimal digits in a `u64` (`u64::MAX` = 20 digits).
+const U64_DECIMAL_DIGITS: usize = 20;
+
+/// Whether a reply can carry the field `name: value`: a token for its name, and no control byte
+/// other than HTAB in its value (RFC 9110 §5.5, §5.6.2).
+pub fn carries(name: &[u8], value: &[u8]) -> bool {
+  is_token(name) && value.iter().all(|byte| is_field_byte(*byte))
+}
+
+/// Whether a reply can carry every `(name, value)` field pair in `fields`.
+pub fn fields_valid<'a, N, V, I>(fields: I) -> bool
+where
+  N: AsRef<[u8]> + 'a,
+  V: AsRef<[u8]> + 'a,
+  I: IntoIterator<Item = &'a (N, V)>,
+{
+  fields
+    .into_iter()
+    .all(|(name, value)| carries(name.as_ref(), value.as_ref()))
+}
+
+/// Writes a reply's head directly to `out` with zero heap allocations: the status line, `fields`
+/// in order, the body's framing, `Connection: close` when `close` (or when the body runs until the
+/// close), and the empty line. Accepts any cloneable iterator of `&(N, V)` byte-slice pairs
+/// (such as `&[(&[u8], &[u8])]` or `&[(Vec<u8>, Vec<u8>)]`), refusing and writing nothing if any
+/// field cannot be carried.
+pub fn write_head<'a, N, V, I>(
+  status: Status,
+  fields: I,
+  body: Body,
+  close: bool,
+  out: &mut Vec<u8>,
+) -> Result<(), BadField>
+where
+  N: AsRef<[u8]> + 'a,
+  V: AsRef<[u8]> + 'a,
+  I: IntoIterator<Item = &'a (N, V)>,
+  I::IntoIter: Clone,
+{
+  let iter = fields.into_iter();
+  if !fields_valid(iter.clone()) {
+    return Err(BadField);
+  }
+  status_line(status, out);
+  for (name, value) in iter {
+    field(name.as_ref(), value.as_ref(), out);
+  }
+  framing(body, close, out);
+  Ok(())
+}
+
 /// Writes a reply's head to `out`: the status line, `fields` in order, the body's framing, `Connection: close` when
 /// `close` (or when the body runs until the close), and the empty line. Refused, writing nothing, when a field could not
 /// be carried.
@@ -203,15 +257,7 @@ pub fn head(
   close: bool,
   out: &mut Vec<u8>,
 ) -> Result<(), BadField> {
-  if !fields.iter().all(|(name, value)| carries(name, value)) {
-    return Err(BadField);
-  }
-  status_line(status, out);
-  for (name, value) in fields {
-    field(name, value, out);
-  }
-  framing(body, close, out);
-  Ok(())
+  write_head(status, fields, body, close, out)
 }
 
 /// Writes a reply's head with no fields of the caller's: the status line, the body's framing and `Connection: close`
@@ -222,20 +268,46 @@ pub fn bare(status: Status, body: Body, close: bool, out: &mut Vec<u8>) {
   framing(body, close, out);
 }
 
-/// Writes the status line.
+/// Appends the ASCII base-10 representation of `value` directly to `out` using a stack buffer with
+/// zero heap allocation.
+fn push_u64_decimal(mut value: u64, out: &mut Vec<u8>) {
+  let mut buf = [0u8; U64_DECIMAL_DIGITS];
+  let mut idx = buf.len();
+  loop {
+    idx = idx.saturating_sub(1);
+    let digit = u8::try_from(value.checked_rem(DECIMAL_RADIX).unwrap_or(0)).unwrap_or(0);
+    if let Some(slot) = buf.get_mut(idx) {
+      *slot = b'0'.saturating_add(digit);
+    }
+    value = value.checked_div(DECIMAL_RADIX).unwrap_or(0);
+    if value == 0 {
+      break;
+    }
+  }
+  if let Some(digits) = buf.get(idx..) {
+    out.extend_from_slice(digits);
+  }
+}
+
+/// Writes the status line with zero heap allocation.
 fn status_line(status: Status, out: &mut Vec<u8>) {
   out.extend_from_slice(STATUS_VERSION);
-  out.extend_from_slice(status.code.to_string().as_bytes());
+  push_u64_decimal(u64::from(status.code), out);
   out.push(b' ');
   out.extend_from_slice(status.reason.as_bytes());
   out.extend_from_slice(CRLF);
 }
 
 /// Writes the body's framing field, `Connection: close` when `close` or when the body runs until the close, and the
-/// empty line that ends the head.
+/// empty line that ends the head, with zero heap allocation.
 fn framing(body: Body, close: bool, out: &mut Vec<u8>) {
   match body {
-    Body::Length(length) => field(CONTENT_LENGTH, length.to_string().as_bytes(), out),
+    Body::Length(length) => {
+      out.extend_from_slice(CONTENT_LENGTH);
+      out.extend_from_slice(FIELD_SEPARATOR);
+      push_u64_decimal(length, out);
+      out.extend_from_slice(CRLF);
+    }
     Body::Chunked => field(TRANSFER_ENCODING, CHUNKED, out),
     Body::UntilClose | Body::Empty => {}
   }
@@ -243,11 +315,6 @@ fn framing(body: Body, close: bool, out: &mut Vec<u8>) {
     field(CONNECTION, CLOSE, out);
   }
   out.extend_from_slice(CRLF);
-}
-
-/// Whether a reply can carry the field `name: value`: a token for its name, and no control byte but HTAB in its value.
-fn carries(name: &[u8], value: &[u8]) -> bool {
-  is_token(name) && value.iter().all(|byte| is_field_byte(*byte))
 }
 
 /// Writes the field line `name: value`.

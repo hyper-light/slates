@@ -1232,13 +1232,15 @@ const LARGE_FIXED_BYTES: usize = 4 << 20;
 /// Shape: per-chunk slice size (`64 KiB`) emitted by [`FixedReplyExchange::Chunked`].
 const LARGE_FIXED_CHUNK: usize = 64 << 10;
 
-/// Fixed-length test exchange exercising both contiguous borrowed slices (`writev`) and
-/// multi-chunk streaming (`[head, chunk_0]` `writev` + raw chunks).
+/// Fixed-length test exchange exercising contiguous borrowed slices (`writev`), multi-chunk
+/// streaming (`[head, chunk_0]` `writev` + raw chunks), and a hostile over-length chunk stream.
 enum FixedReplyExchange {
   /// Contiguous slice answered via `fixed_reply_slices()`.
   Slices { body: Vec<u8>, sent: bool },
   /// Multi-chunk fixed body (`fixed_reply_slices() == None`, `fixed_reply_len() == Some(total)`).
   Chunked { total: usize, sent: usize },
+  /// Multi-chunk stream announcing 8 bytes, emitting `b"abcd"` then overrunning with `b"efghij"`.
+  Overrun { step: u8 },
 }
 
 impl Exchange for FixedReplyExchange {
@@ -1258,6 +1260,7 @@ impl Exchange for FixedReplyExchange {
     match self {
       Self::Slices { body, sent: false } => u64::try_from(body.len()).ok(),
       Self::Chunked { total, sent: 0 } => u64::try_from(*total).ok(),
+      Self::Overrun { step: 0 } => Some(8),
       _ => None,
     }
   }
@@ -1286,12 +1289,24 @@ impl Exchange for FixedReplyExchange {
         *sent = sent.saturating_add(take);
         Ok(*sent < *total)
       }
+      Self::Overrun { step } => match *step {
+        0 => {
+          *step = 1;
+          out.extend_from_slice(b"abcd");
+          Ok(true)
+        }
+        _ => {
+          *step = 2;
+          out.extend_from_slice(b"efghij");
+          Ok(false)
+        }
+      },
     }
   }
 }
 
-/// Site serving `/small` (contiguous fixed slice), `/large` (`4 MiB` multi-chunk fixed), and
-/// `/close` (contiguous fixed slice).
+/// Site serving `/small` (contiguous fixed slice), `/large` (`4 MiB` multi-chunk fixed),
+/// `/close` (contiguous fixed slice), and `/overrun` (hostile over-length fixed chunk stream).
 struct FixedSite;
 
 impl Site for FixedSite {
@@ -1307,6 +1322,7 @@ impl Site for FixedSite {
         total: LARGE_FIXED_BYTES,
         sent: 0,
       },
+      b"/overrun" => FixedReplyExchange::Overrun { step: 0 },
       b"/close" => FixedReplyExchange::Slices {
         body: b"closing-now".to_vec(),
         sent: false,
@@ -1479,8 +1495,8 @@ fn fixed_writev_keepalive_head_close_large_partial_and_disconnect_mid_write() {
       0,
     )
   );
-  assert!(seen.counts.fixed_writev_replies >= 5);
-  assert!(super::fixed_writev_replies() >= global_before.saturating_add(5));
+  assert_eq!(seen.counts.fixed_writev_replies, 4);
+  assert!(super::fixed_writev_replies() >= global_before.saturating_add(4));
 
   let (id, cert) = identity();
   let (tls_ok, tls_seen) = served_with(
@@ -1490,4 +1506,110 @@ fn fixed_writev_keepalive_head_close_large_partial_and_disconnect_mid_write() {
     move |address| drive_tls_fixed_client(address, &cert),
   );
   assert_eq!((tls_ok, tls_seen.serving), (true, 0));
+}
+
+/// R1 P3 (`observable-by-default`): Do: issue a scalar `HEAD /small` alone on one edge instance,
+/// then issue `HEAD /small` followed by body-bearing fixed `GET /small` on another edge instance.
+/// Expect: scalar `HEAD` (`write_all(head)`) leaves `fixed_writev_replies` at `0`, while
+/// body-bearing fixed `GET` (`send_records_vectored`) increments `fixed_writev_replies` by `+1`.
+#[test]
+fn head_fixed_reply_does_not_count_writev_while_body_get_does() {
+  let (_, head_seen) = served_with(
+    TWO_SEATS,
+    None,
+    || FixedSite,
+    |address| {
+      let mut stream = connect(address);
+      stream
+        .write_all(b"HEAD /small HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+        .expect("send head");
+      let (head_wire, body) = read_fixed_response(&mut stream, true);
+      assert!(head_wire.contains("Content-Length: 15\r\n"), "{head_wire}");
+      assert!(body.is_empty());
+    },
+  );
+  assert_eq!(
+    (head_seen.counts.fixed_writev_replies, head_seen.serving),
+    (0, 0)
+  );
+
+  let global_before = super::fixed_writev_replies();
+  let (_, both_seen) = served_with(
+    TWO_SEATS,
+    None,
+    || FixedSite,
+    |address| {
+      let mut stream = connect(address);
+      stream
+        .write_all(b"HEAD /small HTTP/1.1\r\nHost: edge\r\n\r\n")
+        .expect("send head");
+      let (head_wire, head_body) = read_fixed_response(&mut stream, true);
+      assert!(head_wire.contains("Content-Length: 15\r\n"), "{head_wire}");
+      assert!(head_body.is_empty());
+      stream
+        .write_all(b"GET /small HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+        .expect("send get");
+      let (_, get_body) = read_fixed_response(&mut stream, false);
+      assert_eq!(get_body, b"fixed-writev-ok");
+    },
+  );
+  assert_eq!(
+    (both_seen.counts.fixed_writev_replies, both_seen.serving),
+    (1, 0)
+  );
+  assert!(super::fixed_writev_replies() >= global_before.saturating_add(1));
+}
+
+/// R1 P4 (`fail-safely`, pre-write length guard on cleartext `reply_fixed_chunks`): Do: drive a
+/// cleartext HTTP/1.1 keep-alive `GET /overrun` whose exchange announces `Content-Length: 8`,
+/// yields `"abcd"` (4 bytes), and then yields `"efghij"` (6 bytes -> total 10 > 8).
+/// Expect: the edge aborts via `Connection::admit_fixed_chunk` BEFORE emitting a single byte of
+/// `"efghij"`, closing the socket after only the head + `"abcd"`, leaving `fixed_writev_replies`
+/// at `0` and `serving` at `0`.
+#[test]
+fn cleartext_fixed_chunk_overrun_aborts_before_emitting_excess_bytes() {
+  let (raw_wire, seen) = served_with(
+    TWO_SEATS,
+    None,
+    || FixedSite,
+    |address| {
+      let mut stream = connect(address);
+      stream
+        .write_all(b"GET /overrun HTTP/1.1\r\nHost: edge\r\n\r\n")
+        .expect("send overrun");
+      let mut wire = Vec::new();
+      let _ = stream.read_to_end(&mut wire);
+      wire
+    },
+  );
+  let expected =
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8\r\n\r\nabcd";
+  assert_eq!(
+    raw_wire.as_slice(),
+    expected.as_slice(),
+    "overrunning chunk must never reach the wire: {:?}",
+    String::from_utf8_lossy(&raw_wire)
+  );
+  assert_eq!(
+    (
+      seen.counts.fixed_writev_replies,
+      seen.serving,
+      seen.counts.failed
+    ),
+    (0, 0, 1)
+  );
+}
+
+/// R1 P3 (`no-leaked-secrets`): Do: compute `keepalive_auth_digest` over identical inputs, scheme
+/// changes, length changes, and single-byte changes, and compare against a bare unkeyed BLAKE3.
+/// Expect: deterministic 32-byte digest distinct from bare BLAKE3 and sensitive to scheme, length,
+/// and every input byte.
+#[test]
+fn keepalive_auth_digest_is_domain_separated_and_sensitive_to_scheme_length_and_bits() {
+  let bearer = super::keepalive_auth_digest(b"Bearer token-alpha");
+  assert_eq!(bearer, super::keepalive_auth_digest(b"Bearer token-alpha"));
+  assert_ne!(bearer, *blake3::hash(b"Bearer token-alpha").as_bytes());
+  assert_ne!(bearer, super::keepalive_auth_digest(b"Basic token-alpha"));
+  assert_ne!(bearer, super::keepalive_auth_digest(b"Bearer token-alphb"));
+  assert_ne!(bearer, super::keepalive_auth_digest(b"Bearer token-alpha "));
 }

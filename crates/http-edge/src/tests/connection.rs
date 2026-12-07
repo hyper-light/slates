@@ -2327,8 +2327,9 @@ fn serve_fixed_clear_once(
   let fixed = connection.begin_fixed_head().expect("fixed head");
   let wire = String::from_utf8(fixed.head.to_vec()).unwrap();
   let send_body = fixed.send_body;
-  let body_written = if send_body { length } else { 0 };
-  connection.finish_fixed_write(body_written);
+  let body_written = if send_body { body.len() } else { 0 };
+  assert!(connection.admit_fixed_chunk(body_written));
+  assert!(connection.finish_fixed_write());
   (wire, send_body)
 }
 
@@ -2485,7 +2486,8 @@ fn assert_fixed_short_write_aborts() {
   });
   assert_eq!(short.next_step(), Next::Reply);
   assert!(short.begin_fixed_head().is_some());
-  short.finish_fixed_write(3);
+  assert!(short.admit_fixed_chunk(3));
+  assert!(!short.finish_fixed_write());
   assert_eq!(short.next_step(), Next::Close);
   assert_eq!(short.ended(), Some(Ended::Aborted));
 }
@@ -2631,5 +2633,127 @@ fn at_head_reply_ignores_late_fixed_length_and_stays_chunked() {
       "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
        5\r\nhello\r\n0\r\n\r\n",
     )
+  );
+}
+
+/// R1 P2: Do: query `Connection::request_body_buffered()` across bodyless GET, `Content-Length: 0`,
+/// headers-only POST, partial fixed POST, complete fixed POST, pipelined fixed POST, chunked POST
+/// (even with `0\r\n\r\n` already buffered), and outside `Next::Decide`.
+/// Expect: `true` strictly for bodyless and complete fixed-length bodies in `Next::Decide`, and
+/// `false` for incomplete fixed bodies, chunked bodies, and non-`Decide` states.
+#[test]
+fn request_body_buffered_distinguishes_complete_fixed_from_partial_and_chunked() {
+  let cases: [(&[u8], bool); 7] = [
+    (b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n", true),
+    (
+      b"POST /z HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n",
+      true,
+    ),
+    (
+      b"POST /h HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n",
+      false,
+    ),
+    (
+      b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhi!",
+      false,
+    ),
+    (
+      b"POST /f HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
+      true,
+    ),
+    (
+      b"POST /q HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhelloGET /n HTTP/1.1\r\n",
+      true,
+    ),
+    (
+      b"POST /c HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      false,
+    ),
+  ];
+  for (wire, expected) in cases {
+    let mut conn = Connection::clear(ROOM);
+    assert!(!conn.request_body_buffered());
+    conn.receive(wire);
+    assert_eq!(conn.next_step(), Next::Decide);
+    assert_eq!(
+      conn.request_body_buffered(),
+      expected,
+      "{}",
+      String::from_utf8_lossy(wire)
+    );
+  }
+}
+
+/// R1 P4 (`admit_fixed_chunk` pre-write overrun guard): Do: start a cleartext fixed-length reply
+/// announcing 8 bytes, admit a 4-byte chunk, then attempt to admit a 5-byte chunk (total 9 > 8).
+/// Expect: `admit_fixed_chunk(5)` returns `false`, clears staged `output`, and transitions directly
+/// to `Next::Close` with `Ended::Aborted` BEFORE any excess bytes are written.
+#[test]
+fn fixed_chunk_overrun_aborts_before_emission() {
+  let mut overrun = Connection::clear(ROOM);
+  overrun.receive(b"GET /big HTTP/1.1\r\nHost: h\r\n\r\n");
+  let decide_step = overrun.next_step() == Next::Decide;
+  overrun.decide(Decision::ServeFixed {
+    status: Status::OK,
+    fields: Fields::new(),
+    head_only: false,
+    length: 8,
+  });
+  let reply_step = overrun.next_step() == Next::Reply;
+  let head_ok = overrun.begin_fixed_head().is_some();
+  let first_ok = overrun.admit_fixed_chunk(4);
+  let second_ok = overrun.admit_fixed_chunk(5);
+  assert_eq!(
+    (
+      decide_step,
+      reply_step,
+      head_ok,
+      first_ok,
+      second_ok,
+      overrun.output().is_empty(),
+      overrun.next_step() == Next::Close,
+      overrun.ended(),
+    ),
+    (
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      Some(Ended::Aborted)
+    )
+  );
+}
+
+/// R1 P5 (`abort_fixed_write` on `HEAD`): Do: start a cleartext `HEAD` fixed reply and abort it
+/// via `abort_fixed_write()`.
+/// Expect: `output` is cleared and the connection transitions directly to `Next::Close` with
+/// `Ended::Aborted` (never transitioning back to keep-alive as `finish_fixed_write()` would).
+#[test]
+fn head_abort_fixed_write_ends_with_aborted() {
+  let mut head_fail = Connection::clear(ROOM);
+  head_fail.receive(b"HEAD /h HTTP/1.1\r\nHost: h\r\n\r\n");
+  let decide_step = head_fail.next_step() == Next::Decide;
+  head_fail.decide(Decision::ServeFixed {
+    status: Status::OK,
+    fields: Fields::new(),
+    head_only: true,
+    length: 12,
+  });
+  let reply_step = head_fail.next_step() == Next::Reply;
+  let send_body = head_fail.begin_fixed_head().map(|fixed| fixed.send_body);
+  head_fail.abort_fixed_write();
+  assert_eq!(
+    (
+      decide_step,
+      reply_step,
+      send_body,
+      head_fail.output().is_empty(),
+      head_fail.next_step() == Next::Close,
+      head_fail.ended(),
+    ),
+    (true, true, Some(false), true, true, Some(Ended::Aborted))
   );
 }

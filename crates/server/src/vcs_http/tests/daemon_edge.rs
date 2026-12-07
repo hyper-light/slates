@@ -8888,3 +8888,135 @@ fn keepalive_auth_revocation_policy_flip_user_switch_and_expiry_invalidate_in_ze
 
   assert_tls_keepalive_fixed_parity();
 }
+
+/// Builds a Git v2 incremental `fetch` request body (`want` + `have` + `done`).
+fn incremental_fetch_body(want: ObjectId, have: ObjectId) -> Vec<u8> {
+  let mut body = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut body).expect("command");
+  pktline::write(Packet::Delim, &mut body).expect("delim");
+  for line in [
+    format!("want {want}\n"),
+    format!("have {have}\n"),
+    "no-progress\n".to_owned(),
+    "done\n".to_owned(),
+  ] {
+    pktline::write(Packet::Data(line.as_bytes()), &mut body).expect("arg");
+  }
+  pktline::write(Packet::Flush, &mut body).expect("flush");
+  body
+}
+
+/// Sends headers-only `POST /<repo>/git-upload-pack` on a raw socket, asserts `HTTP/1.1 200` arrives
+/// BEFORE sending `payload`, then sends `payload` and verifies a complete pack arrives.
+fn assert_early_head_then_incremental_fetch(port: u16, git_name: &str, payload: &[u8]) {
+  let mut stream =
+    ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connect");
+  stream
+    .set_read_timeout(Some(Duration::from_secs(2)))
+    .expect("read timeout");
+  let req_head = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Content-Length: {}\r\nConnection: close\r\n\r\n",
+    owner_bearer(),
+    payload.len()
+  );
+  stream
+    .write_all(req_head.as_bytes())
+    .expect("write headers only");
+  let mut resp_head = Vec::new();
+  while !resp_head.ends_with(b"\r\n\r\n") {
+    let mut byte = [0u8; 1];
+    stream
+      .read_exact(&mut byte)
+      .expect("early HTTP/1.1 200 head must arrive before POST body is sent");
+    resp_head.push(byte[0]);
+  }
+  let head_text = String::from_utf8(resp_head).expect("utf-8 head");
+  assert!(
+    head_text.starts_with("HTTP/1.1 200 OK\r\n"),
+    "expected early 200 OK before body, got: {head_text}"
+  );
+  stream
+    .write_all(payload)
+    .expect("write incremental fetch body after early 200 head");
+  let body = body_of(&mut stream, &head_text);
+  assert!(
+    body.windows(4).any(|w| w == b"PACK"),
+    "expected PACK payload after early head ({} bytes)",
+    body.len()
+  );
+}
+
+/// R1 P2 (`never-trade-functionality`, A-722, A-948): Do: on a live daemon with warmed Git refs
+/// cache, (a) send headers-only `POST /<repo>/git-upload-pack` (`Content-Length` body withheld
+/// until response head arrives) and complete an incremental fetch (`want`+`have`), and (b) send a
+/// single-packet buffered `POST /<repo>/git-upload-pack` `ls-refs`.
+/// Expect: (a) receives `HTTP/1.1 200 OK` BEFORE sending the POST body and completes with a `PACK`,
+/// while (b) STILL frames with exact `Content-Length` + cleartext `writev` (`fixed_writev_replies`
+/// advances).
+#[test]
+fn warm_git_upload_pack_emits_early_head_when_unbuffered_and_writev_when_buffered() {
+  let (daemon, _) = daemon_named(None);
+  let port = daemon.vcs_http_port().expect("cleartext edge started");
+  let git_name = name_on_the_repositorys_partition();
+  create(&daemon, &git_name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+
+  let chained = chained_create(64, 1);
+  let (have, want) = (chained.commits[0].0, chained.commits[1].0);
+  let mut seed = cleartext_client(port);
+  let mut push_wire = format!(
+    "POST /{git_name}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\r\n",
+    owner_bearer(),
+    chained.request.len()
+  )
+  .into_bytes();
+  push_wire.extend_from_slice(&chained.request);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &push_wire).0).0,
+    200
+  );
+
+  // Warm the repository's Git read cache (info/refs + ls-refs).
+  let info_refs = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\n\r\n",
+    owner_bearer()
+  );
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, info_refs.as_bytes()).0).0,
+    200
+  );
+  let ls_body = ls_refs_all();
+  let mut ls_refs = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n{}\r\n\r\n",
+    ls_body.len(),
+    owner_bearer()
+  )
+  .into_bytes();
+  ls_refs.extend_from_slice(&ls_body);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &ls_refs).0).0,
+    200
+  );
+
+  // (a) Unbuffered headers-only POST on warmed repo must emit early 200 OK before body arrives.
+  let inc_body = incremental_fetch_body(want, have);
+  assert_early_head_then_incremental_fetch(port, &git_name, &inc_body);
+
+  // (b) Single-packet buffered POST ls-refs on warmed repo still frames fixed Content-Length + writev.
+  let writev_before = crate::vcs_http::fixed_writev_replies();
+  let (ls_head, ls_resp) = head_and_body(&mut seed, &ls_refs);
+  let writev_after = crate::vcs_http::fixed_writev_replies();
+  daemon.stop();
+  assert_eq!(head_status_and_fixed(&ls_head), (200, true), "{ls_head}");
+  assert!(!ls_resp.is_empty());
+  assert!(
+    writev_after > writev_before,
+    "buffered warm ls-refs must use fixed writev: {writev_before} -> {writev_after}"
+  );
+}
