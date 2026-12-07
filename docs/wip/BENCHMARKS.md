@@ -21754,7 +21754,8 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/vfs_merge_land_bench.py \
 ## Festival #6 — Wave-9 Performance Certification (2026-12-07)
 
 **Hardware & toolchain:** Apple M5 Max (`Mac17,6`, 18 cores: 6 Super + 12 Performance, 128 GiB RAM, macOS arm64), Rust
-`1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with `--bitmap-stock`).
+`1.98.1` (`--release`), Homebrew `git 2.56.1` (`git-http-backend` behind Apache `httpd 2.4.66` with `--bitmap-stock`),
+and Homebrew `hg 7.2.4` (`hg serve` HTTP).
 
 ### 1. Stage 1A: `A-966` (Wave-9C Git Tree Fsck/Dedup Fusion, SWAR Scan, & Single-Pass Delta) — `git-push` (`<metrics>/festival6_w9c_git_push_2026_12_07_18_30_41.json`, `n = 4`, `overloaded_rounds = 0`, 2026-12-07)
 
@@ -21817,3 +21818,106 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
   - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
   - `REGRESSION peak_rss_mib: w9_git_tree vs main_m20 delta=+67.070312MiB p=0.0286 diff_ci95=[+49.664062, +78.656250]MiB`
   - `FD LEAK: w9_git_tree excess daemon FD delta max=1 > 0 (cand=[6, 7, 7, 7], base=[6, 6, 6, 31])`
+
+### 2. Stage 2: `A-967` (Wave-9A Zero-Unsafe 64-Block Bit-Sliced + 4-Lane NEON SHA-1DC UBC & 5-Round Unrolled Recompression) — Release Microbenchmarks, Preliminary Noisy-Host Stage 2A/2B (`git-push` / `hg-push`), and Live Interop (2026-12-07)
+
+#### 2A. Single-Core Release Microbenchmarks & Codegen (`e0b48a9f7` / pre-rebase `7ff286a17` & polished `4b16f2a63d` / `2a59cb828d`, `slates-w9-sha1dc` `sha256: b61914f5d1f0f8a7754c562706e2358d865eb258a19f7bafdeeb93b2bb0896ba`)
+
+- **Interleaved release microbenchmark (`11` alternating rounds on `e0b48a9f7` / pre-rebase `7ff286a17` vs `63e5da60f` / `0c1c785c` [4-lane NEON only] and `origin/main @ 00b46e2e5398` [A-949 8-lane SOA]; Apple M5 Max, Rust `1.98.1 --release`; raw HW ARMv8 SHA-1 roofline `~2,973–3,030 MB/s`; single-core HW ARMv8 SHA-1DC roofline `~2,550 MB/s` accounting for mandatory `4.74%` scalar recompression):**
+
+| Input Size | Base `00b46e2e5398` (A-949 8-lane SOA) | Step 1 `0c1c785c` (4-lane NEON + `rotl2`) | `A-967` (`7ff286a17` / `4b16f2a63d`, 64-blk bit-sliced + 4-lane NEON) | `A-967` vs `0c1c785c` | `A-967` vs Base `00b46e2e5398` |
+|---|---|---|---|---|---|
+| `64 B` | `338.7 MB/s` | `941.3 MB/s` (`867.6 MB/s` 5-rd) | **`941.3 MB/s`** | `+0.01%` | **`2.78×`** |
+| `512 B` | `996.9 MB/s` | `1,399.3 MB/s` (`1,147.5 MB/s` 5-rd) | **`1,478.1 MB/s`** | `+5.63%` | **`1.48×`** |
+| `4 KiB` | `1,308.4 MB/s` | `1,367.7 MB/s` (`1,344.2 MB/s` 5-rd) | **`1,800.8 MB/s`** | `+31.67%` | **`1.38×`** |
+| `16 KiB` | `1,342.5 MB/s` | `1,353.9 MB/s` | **`1,923.7 MB/s`** | `+42.08%` (**`9.1×` tighter σ**) | **`1.43×`** |
+| `200 KiB` | `1,342.5 MB/s` | `1,389.7 MB/s` (`1,372.3 MB/s` 5-rd) | **`2,027.0 MB/s`** (peak `2,049.6 MB/s`) | `+45.86%` | **`1.51×`** (**`79.5%`** of `2,550 MB/s` HW SHA-1DC roofline) |
+
+- **Per-block UBC breakdown, struct sizes, & arm64 `otool -tV` codegen parity (`4b16f2a63d`, `slates-w9-sha1dc` `sha256: b61914f5…`):**
+  - `bitslice::check_64`: **`7.37 ns/blk`** total (`transpose_64` `3.95 ns/blk` [`887` insns, `0` spills] + `expand_rolling_64` `2.96 ns/blk` [`3,341` insns, `843` live planes vs `1,568` full = `-46%`] + `eval_all_32_dvs` `0.42 ns/blk` [`eval_b0_dvs` `705` insns + `eval_b2_dvs` `229` insns, `0` spills, zero Stage 2 refinement]) vs `ubc::check_octet` `21.85 ns/blk` (**`2.96×`** faster UBC).
+  - Struct sizes: `BitSliceScratch` = **`7,712 B`** (`7.53 KiB`: `3,808 B` 17-word × 28-plane rolling ring + `2,880 B` 30-word × 12-plane UBC tail + `1,024 B` tile staging), `OctetScratch` = **`912 B`** (`[Quad; 57]`, down from `2,080 B`), `Hasher` = **`96 B`** (zero heap allocation).
+  - Stack frames & safety: `#[cfg_attr(not(debug_assertions), inline(always))]` + `#[cfg_attr(debug_assertions, inline)]` on the 9 `bitslice.rs` helpers cuts debug frames (`expand_rolling_64` `107.8 KiB -> 48 B`, `transpose_64` `58.9 KiB -> 128 B`, peak debug stack `116.5 KiB -> 12.9 KiB`) with exact release parity (`~9.5 KiB` total peak release stack frame [`process_bitsliced` `8,480 B` + `expand_rolling_64` `1,280 B`], `expand_57_x4` `144` insns / `0` spills, `stage1_b0_x4` `340` insns / `0` spills, `stage1_b2_x4` `276` insns / `3` NEON spills, **`0` bounds checks / `0` panics / `0` `brk`** across all release `sha1dc` symbols, **`0/0` `unsafe`** in `slates-vcs`).
+  - **Measured-and-rejected alternatives:** pure `[u64; 2]` scalarized 6-stage transpose (`12,032` insns, `10.1 ns/blk`), unrolled `u16x8`/`u32x4` transpose (`16,103` insns/tile, `86.4 ns/blk`), byte-indexed `trn1_*` (`6,704` insns, `5.39 ns/blk`), split `expand_lo`/`expand_hi` (`4.32` vs `2.96 ns/blk`), and raw NEON intrinsics without `unsafe` (`E0133`).
+
+#### 2B. Stage 2A `git-push` (`<metrics>/festival6_w9a_git_push_2026_12_07_20_18_45.json`, `n = 4`, HOST-LOAD CONTAMINATED: `overloaded_rounds = 11` — Preliminary Observation Only)
+
+> **Contaminated-host disclosure (`AGENTS.md §5`):** Stage 2A ran counterbalanced `git-push` (`rounds = 4`, `2`
+> base-first / `2` candidate-first, matched HTTP transport, bitmapped Apache `stock_http`, `git/git` dataset: `86,282`
+> commits, `424,984` objects, `2,041` refs, `~153.1 MB` wire pack, `utc_start = 2026-12-07T20:18:44Z`,
+> `utc_end = 2026-12-07T20:21:16Z`) under heavy unrelated external host load (`load_start = { 16.33 10.93 14.38 }`,
+> `load_end = { 21.33 16.23 16.04 }`, per-round 1-min loadavg `16.33–30.23`, `files_start = 268877`,
+> `files_end = 268806`), triggering **`overloaded_rounds = 11`** (`invalid_load_probes = 0`). These numbers are recorded
+> strictly as a **preliminary noisy-host observation** and are **NOT quiet-host certification**; quiet-host
+> (`overloaded_rounds = 0`) certification remains queued on compounded `main`.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite git-push --rounds 4 --bitmap-stock \
+  --arm stock_http=stock-http \
+  --arm main_m20=slates:<bench>/bin/slates-main-82bbdf75 \
+  --arm w9_sha1dc=slates:<bench>/bin/slates-w9-sha1dc \
+  --base-arm main_m20 --candidate-arm w9_sha1dc \
+  --out <metrics>/festival6_w9a_git_push_2026_12_07_20_18_45.json
+```
+
+| Operation (`n = 4`, **CONTAMINATED `overloaded_rounds = 11`**, loadavg `16.33–30.23`, `git/git`) | `stock_http` (bitmapped Apache; all 4; med ± σ; CI95) | `main_m20` (`82bbdf756b6e`; all 4; med ± σ; CI95) | `w9_sha1dc` (`A-967` `b61914f5…`; all 4; med ± σ; CI95) | `w9_sha1dc` vs `main_m20` (`CI95`, `MWU p`) | `w9_sha1dc` vs `stock_http` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `git_push_full_server_s` (s) | `9.7916, 12.2489, 7.6120, 5.9720` (`8.7018 ± 2.7229`; `[5.9720, 12.2489]`) | `6.7006, 7.6222, 6.0157, 5.2632` (`6.3582 ± 1.0040`; `[5.2632, 7.6222]`) | `5.9457, 5.4964, 6.3033, 5.9890` (`5.9673 ± 0.3322`; `[5.4964, 6.3033]`) | `1.066×` (`-0.3909 s`, `[0.882, 1.277]`, `p = 0.4857`; `3.02×` lower σ) | `1.458×` (`-2.7345 s`, `[1.001, 2.053]`, `p = 0.1143`; `8.20×` lower σ) |
+| `git_push_full` E2E (s) | `15.2707, 17.5317, 10.9795, 8.7568` (`13.1251 ± 3.9878`; `[8.7568, 17.5317]`) | `10.8011, 13.1874, 9.4076, 8.3464` (`10.1043 ± 2.0919`; `[8.3464, 13.1874]`) | `9.3991, 9.0249, 10.3169, 9.7197` (`9.5594 ± 0.5473`; `[9.0249, 10.3169]`) | `1.057×` (`-0.5450 s`, `[0.860, 1.380]`, `p = 0.6857`; `3.82×` lower σ) | `1.373×` (`-3.5657 s`, `[0.916, 1.834]`, `p = 0.3429`; `7.29×` lower σ) |
+| `git_ls_remote_server_s` (s) | `0.039303, 0.046266, 0.038278, 0.032660` (`0.038790 ± 0.005584`; `[0.032660, 0.046266]`) | `0.002642, 0.003876, 0.004285, 0.002493` (`0.003259 ± 0.000891`; `[0.002493, 0.004285]`) | `0.004203, 0.002694, 0.003300, 0.002622` (`0.002997 ± 0.000732`; `[0.002622, 0.004203]`) | `1.087×` (`-0.000262 s`, `[0.664, 1.535]`, `p = 1.0000`) | `12.94×` (`-0.035793 s`, `[9.11, 16.12]`, `p = 0.0286`) |
+| `git_ls_remote` E2E (s) | `0.0660, 0.0795, 0.0605, 0.0543` (`0.0632 ± 0.0107`; `[0.0543, 0.0795]`) | `0.0309, 0.0367, 0.0349, 0.0278` (`0.0329 ± 0.0040`; `[0.0278, 0.0367]`) | `0.0457, 0.0411, 0.0369, 0.0375` (`0.0393 ± 0.0040`; `[0.0369, 0.0457]`) | `0.838×` (`+0.0064 s`, `[0.677, 0.970]`, `p = 0.0286`; noisy client-load artifact while server time was faster) | `1.610×` (`-0.0239 s`, `[1.32, 2.02]`, `p = 0.0286`) |
+
+- **Stage 2A RSS, FD deltas, & wire bytes (loaded host):** peak daemon RSS `w9_sha1dc` `1,175.15 MiB` median (`1,191.48, 1,161.61, 1,188.69, 1,155.36 MiB`; mean `1,174.29 ± 18.46 MiB`) vs `main_m20` `1,195.41 MiB` (`-20.26 MiB`, `p = 0.6857`); daemon FD deltas `w9_sha1dc` `[6, 20, 46, 47]` (`58 -> 64..105`) vs `main_m20` `[6, 7, 20, 6]` (`58 -> 64..78`, tracked for quiet-host re-check); wire bytes `git_push_full` request `153,071,058–153,072,856 B` / response `27,977 B` (`main_m20`: `153,070,738–153,072,010 B` / `27,977 B`; `stock_http`: `153,069,756–153,071,131 B` / `28,201–28,216 B`).
+- **Recorded Stage 2A `gate_failures` (verbatim from `<metrics>/festival6_w9a_git_push_2026_12_07_20_18_45.json`):**
+  - `OVERLOADED HOST: 11 arm-runs exceeded host core load threshold (keep decisions require quiesced host)`
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  - `REGRESSION git_ls_remote: w9_sha1dc vs main_m20 delta=+0.006374s p=0.0286 diff_ci95=[+0.001405, +0.014323]s`
+  - `FD LEAK: w9_sha1dc excess daemon FD delta max=41 > 0 (cand=[6, 20, 46, 47], base=[6, 7, 20, 6])`
+
+#### 2C. Stage 2B `hg-push` (`<metrics>/festival6_w9a_w9d_hg_push_2026_12_07_20_18_45.json`, `n = 4`, HOST-LOAD CONTAMINATED: `overloaded_rounds = 4` — Preliminary Observation Only)
+
+> **Contaminated-host disclosure (`AGENTS.md §5`):** Stage 2B ran counterbalanced `hg-push` (`rounds = 4`, `2`
+> base-first / `2` candidate-first, matched HTTP `compression = none` transport, `hg-src` dataset: `57,036` changesets,
+> `~161.4 MB` wire bundle, `utc_start = 2026-12-07T20:21:16Z`, `utc_end = 2026-12-07T20:24:56Z`) under concurrent
+> external host load (`load_start = { 21.33 16.23 16.04 }`, `load_end = { 24.82 17.34 16.33 }`, per-round 1-min loadavg
+> `12.42–24.82`, `files_start = 268804`, `files_end = 270430`), triggering **`overloaded_rounds = 4`**
+> (`invalid_load_probes = 0`). The 4-arm JSON also included an orthogonal Hg work-stealing arm (`w9_hg_steal`, evaluated
+> separately). Even under load, `w9_sha1dc` swept `main_m20` `4/4` on `hg_push_full_server_s` (`1.143×`, `p = 0.0286`),
+> but these numbers remain strictly a **preliminary noisy-host observation** and **NOT quiet-host certification**;
+> quiet-host (`overloaded_rounds = 0`) certification remains queued on compounded `main`.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite hg-push --rounds 4 \
+  --arm stock_hg=stock-hg \
+  --arm main_m20=slates:<bench>/bin/slates-main-82bbdf75 \
+  --arm w9_sha1dc=slates:<bench>/bin/slates-w9-sha1dc \
+  --arm w9_hg_steal=slates:<bench>/bin/slates-w9-hg-steal \
+  --base-arm main_m20 --candidate-arm w9_sha1dc \
+  --out <metrics>/festival6_w9a_w9d_hg_push_2026_12_07_20_18_45.json
+```
+
+| Operation (`n = 4`, **CONTAMINATED `overloaded_rounds = 4`**, loadavg `12.42–24.82`, `hg-src` 57,036 csets) | `stock_hg` (`hg 7.2.4`; all 4; med ± σ; CI95) | `main_m20` (`82bbdf756b6e`; all 4; med ± σ; CI95) | `w9_sha1dc` (`A-967` `b61914f5…`; all 4; med ± σ; CI95) | `w9_sha1dc` vs `main_m20` (`CI95`, `MWU p`) | `w9_sha1dc` vs `stock_hg` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `7.4434, 7.3100, 6.6981, 11.7610` (`7.3767 ± 2.3280`; `[6.6981, 11.7610]`) | `6.9332, 7.0086, 7.7001, 8.4072` (`7.3543 ± 0.6892`; `[6.9332, 8.4072]`) | `6.2158, 6.1635, 6.9202, 6.6518` (**`6.4338 ± 0.3619`**; `[6.1635, 6.9202]`) | **`1.143×`** (`1.1431×`, **`-0.9205 s`**, `[1.027, 1.307]`, **`p = 0.0286`**; `1.90×` lower σ) | `1.147×` (`1.1466×`, `-0.9429 s`, `[1.032, 1.828]`, `p = 0.0571`; `6.43×` lower σ) |
+| `hg_push_full` E2E (s) | `11.3678, 10.8429, 9.8007, 17.8946` (`11.1053 ± 3.6703`; `[9.8007, 17.8946]`) | `10.0476, 9.9843, 11.7421, 12.2697` (`10.8948 ± 1.1692`; `[9.9843, 12.2697]`) | `9.3600, 9.3699, 11.1943, 10.4640` (`9.9169 ± 0.8964`; `[9.3600, 11.1943]`) | `1.099×` (`-0.9779 s`, `[0.925, 1.282]`, `p = 0.3429`; `1.30×` lower σ) | `1.120×` (`-1.1884 s`, `[0.953, 1.804]`, `p = 0.2000`; `4.09×` lower σ) |
+| `hg_identify_server_s` (s) | `0.004725, 0.004083, 0.004012, 0.005746` (`0.004404 ± 0.000803`; `[0.004012, 0.005746]`) | `0.000360, 0.000340, 0.000355, 0.000392` (`0.000358 ± 0.000022`; `[0.000340, 0.000392]`) | `0.000382, 0.000331, 0.000391, 0.000371` (`0.000376 ± 0.000026`; `[0.000331, 0.000391]`) | `0.950×` (`+0.000019 s`, `[0.892, 1.088]`, `p = 0.8857`) | **`11.70×`** (`-0.004028 s`, `[10.48, 15.48]`, **`p = 0.0286`**) |
+| `hg_identify` E2E (s) | `0.1427, 0.1164, 0.1290, 0.1401` (`0.1345 ± 0.0120`; `[0.1164, 0.1427]`) | `0.1549, 0.1378, 0.1935, 0.2443` (`0.1742 ± 0.0473`; `[0.1378, 0.2443]`) | `0.1437, 0.1216, 0.1681, 0.1426` (`0.1432 ± 0.0190`; `[0.1216, 0.1681]`) | `1.217×` (`-0.0311 s`, `[0.939, 1.714]`, `p = 0.3429`) | `0.940×` (`+0.0087 s`, `[0.767, 1.107]`, `p = 0.3429`) |
+
+- **Stage 2B RSS, FD deltas, & wire bytes (loaded host):** peak daemon RSS `w9_sha1dc` `1,009.88 MiB` median (`1,021.66, 1,010.06, 989.03, 1,009.70 MiB`; mean `1,007.61 ± 13.58 MiB`) vs `main_m20` `1,017.68 MiB` (`-7.80 MiB`, `p = 0.4857`); daemon FD deltas `w9_sha1dc` `[5, 5, 5, 5]` (`58 -> 63` on `4/4` rounds, identical to `main_m20` `[5, 5, 5, 5]`, `0` excess); wire bytes `hg_push_full` request `161,381,903 B` / response `1,658 B` (`main_m20`: `161,381,903 B` / `1,656 B`; `stock_hg`: `161,380,893 B` / `2,557 B`).
+- **Recorded Stage 2B `gate_failures` (verbatim from `<metrics>/festival6_w9a_w9d_hg_push_2026_12_07_20_18_45.json`):**
+  - `OVERLOADED HOST: 4 arm-runs exceeded host core load threshold (keep decisions require quiesced host)`
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+
+#### 2D. Live Interop Compliance (`slates-w9-sha1dc`, `sha256: b61914f5d1f0f8a7754c562706e2358d865eb258a19f7bafdeeb93b2bb0896ba`, 2026-12-07)
+
+- **Git compliance (`ci/interop/git-matrix.sh`, `git 2.56.1`, `86,282`-commit `git/git`):**
+  - Recorded command: `PATH="/opt/homebrew/bin:$PATH" bash ci/interop/git-matrix.sh <bench>/bin/slates-w9-sha1dc <git-src> <work>/git`
+  - Result: **`27/27` PASS** at **`1,134 MiB`** daemon peak RSS (`push-all 13 s / 955 MiB`, `clone 6 s / 1,044 MiB`, `fsck 23 s / 932 MiB`, `deepen 14 s / 1,037 MiB`, `partial-clone 4 s / 1,110 MiB`, `partial-blame 2 s / 1,110 MiB`, `ssh-clone 7 s / 1,134 MiB`).
+- **Mercurial compliance (`ci/interop/hg-matrix.sh`, `hg 7.2.4`, `57,036`-changeset `hg-src`):**
+  - Recorded command: `PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w9-sha1dc <hg-src> <work>/hg`
+  - Result: **`30/30` PASS** at **`957 MiB`** daemon peak RSS (`push-all 17 s / 957 MiB`, `clone 7 s / 769 MiB`, `verify 9 s / 769 MiB`, `stream-clone 2 s / 828 MiB`, `ssh-clone 7 s / 852 MiB`, `evo-verify 0 s / 709 MiB`).
