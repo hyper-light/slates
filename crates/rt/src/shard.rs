@@ -403,6 +403,9 @@ pub struct ShardContext {
   /// Timestamp (shard clock, ns) when the driver was last harvested or waited in, shared by the
   /// busy loop and [`ShardContext::others_waiting`] so neither exceeds [`busy_harvest_due`].
   last_harvest_ns: Cell<u64>,
+  /// Most recent shard-clock reading taken during [`Self::step`], reused by [`Self::run`] to
+  /// avoid back-to-back clock reads between a step's end and its post-work harvest check.
+  step_now_ns: Cell<u64>,
   fixed_spin_ns: u64,
   /// Whether the shard's thread holds Linux's round-robin real-time class (`slates_machine::round_robin`, 84a's Linux
   /// half): then it never spins idle. It parks at once when it has no work, its idle window none and its closed-loop
@@ -620,6 +623,7 @@ impl ShardContext {
       harvested_at_ns: Cell::new(0),
       batch_left: Cell::new(0),
       last_harvest_ns: Cell::new(0),
+      step_now_ns: Cell::new(0),
       fixed_spin_ns: config.spin_ns,
       parks_at_once: slates_machine::round_robin::holds() == Some(true),
       real_time: driver.kind() != DriverKind::Simulation,
@@ -940,8 +944,8 @@ impl ShardContext {
 
   /// Folds one finished wait into the measured scheduler overrun ([`Self::scheduler_overrun_ns`]):
   /// the shard waited for the absolute `deadline_ns` and this step is the first to run after it.
-  fn note_wait_overrun(&self, inner: &ShardInner, deadline_ns: u64) {
-    let overrun = inner.driver.now_ns().saturating_sub(deadline_ns);
+  fn note_wait_overrun(&self, deadline_ns: u64, now_ns: u64) {
+    let overrun = now_ns.saturating_sub(deadline_ns);
     let held = self.scheduler_overrun_ns.get();
     let forgotten = held.saturating_sub(held >> OVERRUN_FORGET_SHIFT);
     let measured = forgotten.max(overrun);
@@ -1515,18 +1519,7 @@ impl ShardContext {
         registry::note_exited(self.id);
         break;
       }
-      if outcome.did_work {
-        // No more often than a harvest costs, measured from the last one's end ([`crate::busy_harvest`]): on macOS an
-        // empty harvest sleeps about 13 µs, and stamped before it, every busy step after the first slept.
-        let now = self.now_ns();
-        let quantum = self.quantum_ns();
-        let needs_harvest = !self.interests.borrow().is_empty()
-          || self
-            .with_inner(|inner| inner.driver.has_pending())
-            .unwrap_or(false);
-        if needs_harvest {
-          let _ = self.try_busy_harvest(now, quantum);
-        }
+      if outcome.did_work && self.after_work(outcome) {
         continue;
       }
       if self.spin_after_activity(outcome.next_deadline_ns) {
@@ -1552,13 +1545,49 @@ impl ShardContext {
     self.exited.set(true);
   }
 
+  /// Handles post-work driver harvesting after a productive [`Self::step`]: when tasks remain
+  /// queued locally or inbound, runs the bounded [`Self::try_busy_harvest`] anti-starvation check;
+  /// when the local queue just emptied with active socket interests, performs one immediate
+  /// zero-timeout batch harvest (`kevent64(KEVENT_FLAG_IMMEDIATE)` on macOS) so concurrent ready
+  /// connections stream into the next step without an empty step or park, and falls straight
+  /// through to idle spin / park if nothing is ready. Returns `true` when the loop should step
+  /// again immediately.
+  fn after_work(&self, outcome: StepOutcome) -> bool {
+    let needs_harvest = !self.interests.borrow().is_empty()
+      || self
+        .with_inner(|inner| inner.driver.has_pending())
+        .unwrap_or(false);
+    if !needs_harvest {
+      return true;
+    }
+    let now = self.step_now_ns.get();
+    if !self.local.is_empty() || self.has_inbound() {
+      let quantum = self.quantum_ns();
+      let _ = self.try_busy_harvest(now, quantum);
+      return true;
+    }
+    let (any, woke) = self.harvest_io_at(now);
+    let after = self.now_ns();
+    if !any {
+      self.learn_turn(after.saturating_sub(now));
+    }
+    self.last_harvest_ns.set(after);
+    if woke || self.has_inbound() || outcome.next_deadline_ns.is_some_and(|d| d <= after) {
+      return true;
+    }
+    self
+      .with_inner(|inner| inner.driver.has_pending() || self.wake_ready_pollers(inner))
+      .unwrap_or(false)
+      || !self.local.is_empty()
+  }
+
   /// Runs a non-blocking busy harvest if [`busy_harvest_due`] says its interval has passed,
   /// updating `last_harvest_ns` and learning empty harvest cost; otherwise counts a deferred
   /// harvest once `quantum` has elapsed. Returns `true` only when a task was actually woken.
   fn try_busy_harvest(&self, now: u64, quantum: u64) -> bool {
     let last_wait_ns = self.last_harvest_ns.get();
     if busy_harvest_due(last_wait_ns, now, quantum, self.harvest_cost_ns()) {
-      let (any, woke) = self.harvest_io();
+      let (any, woke) = self.harvest_io_at(now);
       let after = self.now_ns();
       if !any {
         self.learn_turn(after.saturating_sub(now));
@@ -1584,7 +1613,12 @@ impl ShardContext {
   /// believe it is. A driver error other than loss is left for the next real wait to surface; loss is
   /// likewise deferred (this is a best-effort poll, not the loop's liveness point).
   fn harvest_io(&self) -> (bool, bool) {
-    self.harvested_at_ns.set(self.now_ns());
+    self.harvest_io_at(self.now_ns())
+  }
+
+  /// [`Self::harvest_io`] using a caller-supplied shard clock reading to avoid redundant clock syscalls.
+  fn harvest_io_at(&self, now_ns: u64) -> (bool, bool) {
+    self.harvested_at_ns.set(now_ns);
     self
       .with_inner(|inner| {
         let mut completions = std::mem::take(&mut inner.completions);
@@ -1629,9 +1663,6 @@ impl ShardContext {
     ) {
       entry.pulse.record_held_turn(met);
     }
-    if found {
-      self.wait_ended();
-    }
     found
   }
 
@@ -1650,7 +1681,7 @@ impl ShardContext {
       // message whose kick this harvest took is visible to the looks after it. Looked at before the harvest, a message
       // published between the look and the harvest lost its kick to the harvest, and a spin ending on that turn parked
       // with the message unseen and no kick left to wake it.
-      let (_, woke) = self.harvest_io();
+      let (_, woke) = self.harvest_io_at(turn_began);
       if woke
         || self.has_inbound()
         || self
@@ -1751,13 +1782,8 @@ impl ShardContext {
       };
     }
     let _entered = registry::enter(self);
-    // While a long poll has gone unattributed, each step opens a window at its start, so the next long
-    // poll is judged by the step's own CPU alone; an unarmed shard reads neither clock.
-    if self.real_time {
-      self.update_attribution(|tracker| tracker.step_began(|| self.account_now()));
-    }
     let mut did_work = false;
-    let (drained, batch, alone) = self
+    let (drained, batch, alone, step_now) = self
       .with_inner(|inner| {
         inner.counters.steps = inner.counters.steps.saturating_add(1);
         // The pulse an observer on another thread reads (`registry::Pulse`): a handful of plain stores on a
@@ -1772,18 +1798,19 @@ impl ShardContext {
             inner.counters.longest_step_ns,
           );
         }
+        let now = inner.driver.now_ns();
         // The first step after a wait: how late it runs against the deadline the wait was for is the
         // shard's measured scheduler overrun (`scheduler_overrun_ns`).
         if let Some(deadline) = self.waited_for_ns.take() {
-          self.note_wait_overrun(inner, deadline);
+          self.note_wait_overrun(deadline, now);
         }
         let mut work = self.drain_control(inner);
         work |= self.drain_inbound(inner);
-        work |= self.expire_timers(inner);
+        work |= self.expire_timers(inner, now);
         work |= self.wake_ready_pollers(inner);
-        (work, inner.config.batch, live_alone(inner))
+        (work, inner.config.batch, live_alone(inner), now)
       })
-      .unwrap_or((false, 1, None));
+      .unwrap_or((false, 1, None, 0));
     did_work |= drained;
     // At most one batch, oldest first: a step costs its batch, not the ready set (`LocalQueue`). A shard a task holds
     // alone polls that task only, when it is ready ([`Self::spawn_alone`]).
@@ -1791,12 +1818,25 @@ impl ShardContext {
       Some(holder) => self.local.take_slot(holder.index()),
       None => self.local.take_ready(batch.max(1)),
     };
+    let mut poll_now = if drained && !ready.is_empty() {
+      self.now_ns()
+    } else {
+      step_now
+    };
+    if !ready.is_empty() && self.real_time {
+      // Open an attribution window lazily only before a non-empty ready batch and only when
+      // closed (after a wait) or dirtied by a short poll: empty steps and back-to-back long polls
+      // make zero thread-CPU syscalls.
+      self.update_attribution(|tracker| tracker.ensure_window(|| self.account_now_at(poll_now)));
+    }
     for (polled, slot) in ready.iter().enumerate() {
       did_work = true;
       self
         .batch_left
         .set(ready.len().saturating_sub(polled.saturating_add(1)));
-      self.poll_slot(*slot);
+      if let Some(next_now) = self.poll_slot(*slot, poll_now) {
+        poll_now = next_now;
+      }
       // A task this poll ran began to hold the shard alone: the rest of the batch waits for it, in its order.
       if alone.is_none() && self.held_alone() {
         self
@@ -1807,6 +1847,7 @@ impl ShardContext {
     }
     self.batch_left.set(0);
     self.local.finish_drain(ready);
+    self.step_now_ns.set(poll_now);
     let (exit, next_deadline_ns) = self
       .with_inner(|inner| {
         (
@@ -1863,7 +1904,6 @@ impl ShardContext {
       }
       None => lost = self.wait_in_driver(deadline_ns),
     }
-    self.wait_ended();
     if lost {
       self.fail_all();
     }
@@ -1967,6 +2007,9 @@ impl ShardContext {
       .max(self.poll_allowed_until_ns.get());
     let quantum = allowed_until.saturating_sub(poll_started_ns);
     if ended_ns <= allowed_until {
+      if self.real_time {
+        self.update_attribution(Tracker::short_poll);
+      }
       return None;
     }
     if !self.real_time {
@@ -1979,16 +2022,9 @@ impl ShardContext {
     Some(attributed)
   }
 
-  /// A wait ended: while a long poll has gone unattributed, a window opens now.
-  fn wait_ended(&self) {
-    if self.real_time {
-      self.update_attribution(|tracker| tracker.wait_ended(|| self.account_now()));
-    }
-  }
-
-  /// The thread's account and the shard clock now: an attribution window's start.
-  fn account_now(&self) -> Option<(attribution::ThreadAccount, u64)> {
-    attribution::thread_account().map(|account| (account, self.now_ns()))
+  /// The thread's account and the shard clock `now_ns`: an attribution window's start.
+  fn account_now_at(&self, now_ns: u64) -> Option<(attribution::ThreadAccount, u64)> {
+    attribution::thread_account().map(|account| (account, now_ns))
   }
 
   /// Applies `change` to the attribution tracker.
@@ -2309,8 +2345,7 @@ impl ShardContext {
     }
   }
 
-  fn expire_timers(&self, inner: &mut ShardInner) -> bool {
-    let now = inner.driver.now_ns();
+  fn expire_timers(&self, inner: &mut ShardInner, now: u64) -> bool {
     let mut fired = std::mem::take(&mut inner.fired);
     inner.timers.advance(now, &mut fired);
     let any = !fired.is_empty();
@@ -2324,24 +2359,21 @@ impl ShardContext {
     any
   }
 
-  fn poll_slot(&self, slot: u32) {
+  fn poll_slot(&self, slot: u32, start: u64) -> Option<u64> {
     self.local.clear_pending(slot);
     let taken = self.with_inner(|inner| take_future(inner, slot)).flatten();
-    let Some(PollTaken {
+    let PollTaken {
       mut future,
       generation,
       cancelled,
       label,
       polls,
-    }) = taken
-    else {
-      return;
-    };
+    } = taken?;
     if cancelled {
       // The future is dropped outside any borrow: destructors may wake other tasks.
       drop(future);
       self.with_inner(|inner| finish(inner, &self.local, slot, Outcome::Cancelled));
-      return;
+      return Some(self.now_ns());
     }
     let word = Encoded::pack(self.id, slot, generation).unwrap_or(Encoded::from_word(0));
     let waker = waker_for(word);
@@ -2351,7 +2383,6 @@ impl ShardContext {
     if let Some(entry) = self.entry {
       entry.pulse.record_polling(label, polls.saturating_add(1));
     }
-    let start = self.now_ns();
     let poll = future.as_mut().poll(&mut cx);
     let ended = self.now_ns();
     self.current_task.set(None);
@@ -2379,7 +2410,11 @@ impl ShardContext {
     {
       entry.pulse.record_longest_polling();
     }
+    let had_drop = polled
+      .as_ref()
+      .is_some_and(|(_, dropped)| dropped.is_some());
     drop(polled);
+    Some(if had_drop { self.now_ns() } else { ended })
   }
 }
 

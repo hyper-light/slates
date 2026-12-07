@@ -1098,7 +1098,7 @@ impl Connection {
     }
     let fields = std::mem::take(&mut reply.fields);
     let framing = streaming_framing(request, Status::OK);
-    if !self.emit_head(Status::OK, &fields, framing, !request.kept()) {
+    if !self.emit_validated_head(Status::OK, &fields, framing, !request.kept()) {
       self.refuse_staged(Status::INTERNAL_SERVER_ERROR);
       return false;
     }
@@ -1110,17 +1110,31 @@ impl Connection {
   }
 
   /// Renders an HTTP response head once directly into `self.output` on cleartext connections, or
-  /// into reusable `self.head_scratch` before sealing on TLS connections, with zero heap
-  /// allocations via [`slates_http::reply::write_head`]. Returns `false` if any field is invalid or
-  /// edge-owned (writing nothing).
+  /// into reusable `self.head_scratch` before sealing on TLS connections, rejecting edge-owned
+  /// framing/connection fields before writing anything.
   fn emit_head(&mut self, status: Status, fields: &Fields, framing: Body, close: bool) -> bool {
     if has_owned_framing_field(fields) {
       return false;
     }
+    self.emit_validated_head(status, fields, framing, close)
+  }
+
+  /// Renders an HTTP response head whose `fields` have already passed [`allows_fields`], skipping
+  /// the duplicate edge-owned framing scan and pre-reserving the output buffer on initial use so
+  /// the first response on a connection avoids repeated tiny reallocations.
+  fn emit_validated_head(
+    &mut self,
+    status: Status,
+    fields: &Fields,
+    framing: Body,
+    close: bool,
+  ) -> bool {
     if self.tls.is_none() {
+      reserve_head_if_unallocated(&mut self.output, status, fields);
       return reply::write_head(status, fields, framing, close, &mut self.output).is_ok();
     }
     self.head_scratch.clear();
+    reserve_head_if_unallocated(&mut self.head_scratch, status, fields);
     if reply::write_head(status, fields, framing, close, &mut self.head_scratch).is_err() {
       return false;
     }
@@ -1421,7 +1435,7 @@ impl Connection {
     let close = !request.kept();
     let send_body = !reply.head_only && carries_content(status) && length > 0;
     let fields = std::mem::take(&mut reply.fields);
-    if !self.emit_head(status, &fields, framing, close) {
+    if !self.emit_validated_head(status, &fields, framing, close) {
       self.fail(Status::INTERNAL_SERVER_ERROR);
       return None;
     }
@@ -1547,7 +1561,7 @@ impl Connection {
         self.fail(Status::INTERNAL_SERVER_ERROR);
         return None;
       };
-      if !self.emit_head(status, &fields, framing, !request.kept()) {
+      if !self.emit_validated_head(status, &fields, framing, !request.kept()) {
         self.fail(Status::INTERNAL_SERVER_ERROR);
         return None;
       }
@@ -1713,6 +1727,30 @@ pub const KEEP_ALIVE_BUF_CAP: usize = slates_http::MAX_LINE;
 /// Format: framing and connection field names owned by the edge across both served and refused
 /// heads (RFC 9112 §6.1, §6.3, §9.6).
 const OWNED_FRAMING_FIELDS: [&[u8]; 3] = [b"content-length", b"transfer-encoding", b"connection"];
+
+/// Format: upper bound on static HTTP/1.1 response head framing bytes (`HTTP/1.1 200 \r\n`,
+/// `Content-Length: <u64::MAX>\r\n`, `Connection: close\r\n`, and terminating `\r\n`).
+const HEAD_FRAMING_OVERHEAD: usize = 72;
+
+/// Format: separator and line-ending bytes per rendered HTTP header field (`": "` + `"\r\n"`,
+/// RFC 9112 §5).
+const FIELD_SEPARATOR_BYTES: usize = 4;
+
+/// Pre-reserves an unallocated response head buffer once per connection so the first head render
+/// avoids multiple small reallocations while steady-state keep-alive requests reuse the buffer.
+fn reserve_head_if_unallocated(buf: &mut Vec<u8>, status: Status, fields: &Fields) {
+  if buf.capacity() != 0 {
+    return;
+  }
+  let mut estimate = HEAD_FRAMING_OVERHEAD.saturating_add(status.reason.len());
+  for (name, value) in fields {
+    estimate = estimate
+      .saturating_add(name.len())
+      .saturating_add(value.len())
+      .saturating_add(FIELD_SEPARATOR_BYTES);
+  }
+  buf.reserve(estimate);
+}
 
 /// Clears `buf` while retaining small capacity (`<= KEEP_ALIVE_BUF_CAP`) for keep-alive reuse, or
 /// drops oversized backing allocations immediately.

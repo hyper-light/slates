@@ -9044,3 +9044,142 @@ fn warm_git_upload_pack_emits_early_head_when_unbuffered_and_writev_when_buffere
     "buffered warm ls-refs must use fixed writev on this edge: {writev_before} -> {writev_after}"
   );
 }
+
+/// Updates a Git repository's read policy on `REPOSITORY` using a valid `refs/heads/*` rule.
+fn set_git_read_policy(daemon: &Daemon, name: &str, read_version: u64, allow_anyone: bool) {
+  use slates_ipc::protocol::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+  let name = name.to_owned();
+  let rules = if allow_anyone {
+    vec![PolicyRule {
+      names: PolicyNames::Refs,
+      pattern: "refs/heads/*".to_owned(),
+      right: PolicyRight::Read,
+      effect: PolicyEffect::Allow,
+      who: PolicyWho::Anyone,
+    }]
+  } else {
+    Vec::new()
+  };
+  let seq = u32::try_from(read_version.saturating_add(1)).unwrap_or(1);
+  let reply = crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    crate::verbs::dispatch(
+      state,
+      seq,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: name.clone(),
+        read: read_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// E1 (§4.13 instant credential revocation on live HTTP/1.1 keep-alive connections):
+/// Do: on a live two-shard daemon with a warmed Git repository, authenticate on one persistent
+/// keep-alive TCP connection with HTTP Basic auth (confirming request 2 hits the per-connection
+/// credential memo via `keepalive_auth_hits`), revoke the token via `RevokeCredential`, send
+/// another Git `info/refs` request on the EXACT SAME connection, then rotate to a live Bearer
+/// reader token on the same connection (confirming `keepalive_auth_hits` advances again) and
+/// tighten repository read policy via `SetRepositoryPolicy` before sending a Git `ls-refs` POST.
+/// Expect: Basic auth succeeds twice (`200`), the very next request after revocation on the same
+/// keep-alive socket refuses immediately (`401`), rotating to the live Bearer token succeeds
+/// (`200`), and the very next `ls-refs` request after policy denial refuses immediately (`403`).
+#[test]
+fn git_and_basic_keepalive_revocation_and_rotation_refuse_immediately_on_same_connection() {
+  let (daemon, _) = daemon_named(None);
+  let port = daemon.vcs_http_port().expect("cleartext edge started");
+  let git_name = name_on_the_repositorys_partition();
+  create(&daemon, &git_name);
+  let reader_uid: u32 = OWNER + 109;
+  let basic_pw = "slates_w7_basic_reader_tok";
+  // base64("u:slates_w7_basic_reader_tok") = "dTpzbGF0ZXNfdzdfYmFzaWNfcmVhZGVyX3Rvaw==".
+  let basic_hdr = "Authorization: Basic dTpzbGF0ZXNfdzdfYmFzaWNfcmVhZGVyX3Rvaw==";
+  let bearer_tok = "slates_w7_git_reader_tok";
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  enroll(&daemon, basic_pw, reader_uid, None);
+  enroll(&daemon, bearer_tok, reader_uid, None);
+  set_git_read_policy(&daemon, &git_name, 0, true);
+
+  // Seed one commit and warm the Git read cache.
+  let chained = chained_create(64, 1);
+  let mut seed = cleartext_client(port);
+  let mut push_wire = format!(
+    "POST /{git_name}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\r\n",
+    owner_bearer(),
+    chained.request.len()
+  )
+  .into_bytes();
+  push_wire.extend_from_slice(&chained.request);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut seed, &push_wire).0).0,
+    200
+  );
+
+  let basic_info_refs = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{basic_hdr}\r\n\r\n"
+  );
+  let bearer_info_refs = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\nAuthorization: Bearer {bearer_tok}\r\n\r\n"
+  );
+  let ls_body = ls_refs_all();
+  let mut bearer_ls_refs = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\
+     Authorization: Bearer {bearer_tok}\r\n\r\n",
+    ls_body.len()
+  )
+  .into_bytes();
+  bearer_ls_refs.extend_from_slice(&ls_body);
+
+  let mut conn = cleartext_client(port);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, basic_info_refs.as_bytes()).0).0,
+    200
+  );
+  let ka_basic = crate::vcs_http::keepalive_auth_hits();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, basic_info_refs.as_bytes()).0).0,
+    200
+  );
+  assert!(
+    crate::vcs_http::keepalive_auth_hits() > ka_basic,
+    "second Basic keep-alive request must hit the credential memo"
+  );
+
+  // Instant §4.13 revocation on the exact same keep-alive TCP connection -> immediate 401.
+  revoke_token(&daemon, basic_pw);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, basic_info_refs.as_bytes()).0).0,
+    401
+  );
+
+  // Rotate to a live Bearer token on the same keep-alive TCP connection -> 200 twice, then deny policy -> 403.
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, bearer_info_refs.as_bytes()).0).0,
+    200
+  );
+  let ka_bearer = crate::vcs_http::keepalive_auth_hits();
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, &bearer_ls_refs).0).0,
+    200
+  );
+  assert!(
+    crate::vcs_http::keepalive_auth_hits() > ka_bearer,
+    "second Bearer keep-alive request must hit the credential memo"
+  );
+  set_git_read_policy(&daemon, &git_name, 1, false);
+  assert_eq!(
+    head_status_and_fixed(&head_and_body(&mut conn, &bearer_ls_refs).0).0,
+    403
+  );
+  daemon.stop();
+}

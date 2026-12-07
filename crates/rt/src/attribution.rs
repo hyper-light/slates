@@ -205,6 +205,9 @@ pub(crate) fn attribute(window: &Window, quantum_ns: u64) -> Attribution {
 pub(crate) struct Tracker {
   /// The open window's start: the thread's account and the shard clock then.
   window_start: Option<(ThreadAccount, u64)>,
+  /// Whether a short poll ran since `window_start` opened, so earlier work sits inside the open
+  /// window and an armed shard should refresh before the next batch.
+  window_dirty: bool,
   /// Whether the runtime yielded the thread inside a poll since the window opened.
   yielded: bool,
   /// Whether step starts and wait ends open windows.
@@ -224,10 +227,32 @@ impl Tracker {
 
   /// A step begins: while armed, a window opens at what `read` returns — the thread's account and the
   /// shard clock — called only then, so an unarmed shard reads neither.
+  #[cfg(test)]
   pub(crate) fn step_began(&mut self, read: impl FnOnce() -> Option<(ThreadAccount, u64)>) {
     if self.armed {
       self.window_start = read();
+      self.window_dirty = false;
       self.yielded = false;
+    }
+  }
+
+  /// Ensures an armed shard holds a fresh window right before polling a non-empty ready batch:
+  /// opens a new window only when no window is open (after a wait) or a short poll dirtied the
+  /// open window. Reuses the clean window `long_poll` just opened across back-to-back long polls
+  /// and reads nothing on empty steps or unarmed shards.
+  pub(crate) fn ensure_window(&mut self, read: impl FnOnce() -> Option<(ThreadAccount, u64)>) {
+    if self.armed && (self.window_start.is_none() || self.window_dirty) {
+      self.window_start = read();
+      self.window_dirty = false;
+      self.yielded = false;
+    }
+  }
+
+  /// Marks an open window dirty after a poll that stayed within the step quantum (so it did not
+  /// read the thread's account), ensuring the next batch refreshes the window while armed.
+  pub(crate) fn short_poll(&mut self) {
+    if self.window_start.is_some() {
+      self.window_dirty = true;
     }
   }
 
@@ -239,6 +264,7 @@ impl Tracker {
   /// A wait (a spin or a park) begins: the window closes, and a busy period that ran no long poll disarms.
   pub(crate) fn wait_began(&mut self) {
     self.window_start = None;
+    self.window_dirty = false;
     self.yielded = false;
     if self.period_worked {
       if !self.period_long {
@@ -250,9 +276,11 @@ impl Tracker {
   }
 
   /// A wait ended: while armed, a window opens at what `read` returns (called only then).
+  #[cfg(test)]
   pub(crate) fn wait_ended(&mut self, read: impl FnOnce() -> Option<(ThreadAccount, u64)>) {
     if self.armed {
       self.window_start = read();
+      self.window_dirty = false;
       self.yielded = false;
     }
   }
@@ -306,6 +334,7 @@ impl Tracker {
 
   fn open(&mut self, now_ns: u64, reading: Option<ThreadAccount>) {
     self.window_start = reading.map(|account| (account, now_ns));
+    self.window_dirty = false;
     self.yielded = false;
   }
 }
@@ -535,5 +564,51 @@ mod tests {
       matches!((before, after), (Some(before), Some(after)) if after > before),
       "{before:?} → {after:?}"
     );
+  }
+
+  /// E1(b) (§4.3, A-31): `ensure_window` avoids redundant thread-CPU reads across back-to-back
+  /// long polls (reusing the clean window `long_poll` just opened), refreshes only after a short
+  /// poll dirtied the window or after a wait closed it, and reads nothing while unarmed.
+  #[test]
+  fn ensure_window_reuses_clean_long_poll_window_and_refreshes_only_when_closed_or_dirty() {
+    let mut tracker = Tracker::default();
+    let mut reads = 0u64;
+    tracker.ensure_window(|| {
+      reads += 1;
+      at(0, account(0, None))
+    });
+    assert_eq!(reads, 0, "unarmed shard must not read");
+    // First long poll arms and opens a clean window at its end reading.
+    assert_eq!(
+      tracker.long_poll(0, QUANTUM_NS * 2, account(100, None), QUANTUM_NS),
+      Attribution::NoWindow
+    );
+    assert!(tracker.armed());
+    // Back-to-back batch after a long poll reuses the clean window with zero extra reads.
+    tracker.ensure_window(|| {
+      reads += 1;
+      at(QUANTUM_NS * 2, account(100, None))
+    });
+    assert_eq!(reads, 0, "clean window from long_poll must be reused");
+    // A short poll dirties the open window; the next batch refreshes it once.
+    tracker.short_poll();
+    tracker.ensure_window(|| {
+      reads += 1;
+      at(QUANTUM_NS * 3, account(150, None))
+    });
+    assert_eq!(reads, 1, "dirty window must refresh once");
+    tracker.ensure_window(|| {
+      reads += 1;
+      at(QUANTUM_NS * 3, account(150, None))
+    });
+    assert_eq!(reads, 1, "fresh window must not re-read");
+    // A wait closes the window; the next batch opens one fresh window.
+    tracker.step_ended(true);
+    tracker.wait_began();
+    tracker.ensure_window(|| {
+      reads += 1;
+      at(QUANTUM_NS * 10, account(200, None))
+    });
+    assert_eq!(reads, 2, "closed window after wait must open once");
   }
 }

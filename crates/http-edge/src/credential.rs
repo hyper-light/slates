@@ -88,8 +88,16 @@ const BASIC: &[u8] = b"Basic";
 /// Format: as [`BASIC`].
 const BEARER: &[u8] = b"Bearer";
 
-/// Format: base64's alphabet (RFC 4648 §4, Table 1), each character's value its place.
-const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// Format: decoded bytes produced by one 4-character base64 quantum (RFC 4648 §4).
+const BYTES_PER_QUANTUM: usize = 3;
+/// Format: RFC 4648 §4 base64 sextet offset for lowercase ASCII letters (`'a'` = 26).
+const LOWER_SEXTET_OFFSET: u32 = 26;
+/// Format: RFC 4648 §4 base64 sextet offset for ASCII digits (`'0'` = 52).
+const DIGIT_SEXTET_OFFSET: u32 = 52;
+/// Format: RFC 4648 §4 base64 sextet value for `'+'` (62).
+const PLUS_SEXTET: u32 = 62;
+/// Format: RFC 4648 §4 base64 sextet value for `'/'` (63).
+const SLASH_SEXTET: u32 = 63;
 /// Format: base64's pad character (RFC 4648 §4).
 const PAD: u8 = b'=';
 /// Format: the characters of one base64 quantum, and the bits each holds (RFC 4648 §4: a 24-bit group as "4 encoded
@@ -156,19 +164,22 @@ fn split_scheme(value: &[u8]) -> (&[u8], &[u8]) {
 /// A Basic credential: base64 read strictly, split at its first colon, neither part holding a control byte (RFC 7617
 /// §2: "The user-id and password MUST NOT contain any control characters").
 fn basic(text: &[u8]) -> Result<Credential, CredentialRefused> {
-  let decoded = decode_base64(text).ok_or(CredentialRefused::Malformed)?;
+  let mut decoded = decode_base64(text).ok_or(CredentialRefused::Malformed)?;
   let colon = decoded
     .iter()
     .position(|byte| *byte == USER_PASS_SEPARATOR)
     .ok_or(CredentialRefused::Malformed)?;
   let user = decoded.get(..colon).unwrap_or_default();
-  let password = decoded.get(colon.saturating_add(1)..).unwrap_or_default();
+  let password_start = colon.saturating_add(1);
+  let password = decoded.get(password_start..).unwrap_or_default();
   if user.iter().chain(password).any(u8::is_ascii_control) {
     return Err(CredentialRefused::Malformed);
   }
+  let password = decoded.split_off(password_start);
+  decoded.truncate(colon);
   Ok(Credential::Basic {
-    user: user.to_vec(),
-    password: password.to_vec(),
+    user: decoded,
+    password,
   })
 }
 
@@ -203,7 +214,7 @@ fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
   if !rest.is_empty() || quanta.is_empty() || padding > MOST_PADDING || body.contains(&PAD) {
     return None;
   }
-  let mut out = Vec::new();
+  let mut out = Vec::with_capacity(quanta.len().saturating_mul(BYTES_PER_QUANTUM));
   for quantum in quanta {
     let value = quantum.iter().try_fold(0u32, |value, character| {
       let sextet = if *character == PAD {
@@ -216,16 +227,29 @@ fn decode_base64(text: &[u8]) -> Option<Vec<u8>> {
     let [_, high, middle, low] = value.to_be_bytes();
     out.extend_from_slice(&[high, middle, low]);
   }
-  let dropped = out.split_off(out.len().saturating_sub(padding));
-  dropped.iter().all(|byte| *byte == 0).then_some(out)
+  let keep = out.len().saturating_sub(padding);
+  let trailing = out.get(keep..)?;
+  if !trailing.iter().all(|byte| *byte == 0) {
+    return None;
+  }
+  out.truncate(keep);
+  Some(out)
 }
 
-/// The value of one base64 character.
+/// The value of one base64 character (RFC 4648 §4, Table 1) in O(1).
 fn sextet(character: u8) -> Option<u32> {
-  BASE64
-    .iter()
-    .position(|known| *known == character)
-    .and_then(|place| u32::try_from(place).ok())
+  match character {
+    b'A'..=b'Z' => Some(u32::from(character.saturating_sub(b'A'))),
+    b'a'..=b'z' => {
+      Some(u32::from(character.saturating_sub(b'a')).saturating_add(LOWER_SEXTET_OFFSET))
+    }
+    b'0'..=b'9' => {
+      Some(u32::from(character.saturating_sub(b'0')).saturating_add(DIGIT_SEXTET_OFFSET))
+    }
+    b'+' => Some(PLUS_SEXTET),
+    b'/' => Some(SLASH_SEXTET),
+    _ => None,
+  }
 }
 
 /// The `WWW-Authenticate` values a 401 carries, on every connection: Basic with its charset first, then Bearer, each
