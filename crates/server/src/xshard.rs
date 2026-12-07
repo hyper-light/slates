@@ -1295,6 +1295,11 @@ where
     let mut local = Vec::new();
     let mut remote = Vec::with_capacity(targets.len());
     let mut dispatched: u64 = 0;
+    let remote_targets: Vec<u16> = targets
+      .iter()
+      .copied()
+      .filter(|&shard| shard != origin)
+      .collect();
     for (target, bucket) in targets.into_iter().zip(buckets) {
       if bucket.is_empty() {
         continue;
@@ -1303,7 +1308,14 @@ where
         local.push(bucket);
         continue;
       }
-      match dispatch_compute_chunk(target, bucket, work, quantum_ns) {
+      match dispatch_remote_bucket(
+        target,
+        &remote_targets,
+        include_origin,
+        bucket,
+        work,
+        quantum_ns,
+      ) {
         Ok(receiver) => {
           remote.push(receiver);
           dispatched = dispatched.saturating_add(1);
@@ -1321,6 +1333,12 @@ where
       work,
       quantum_ns,
     }
+  }
+
+  /// Number of items retained on the origin shard (`0` on multi-shard [`Self::launch_remote`]
+  /// dispatches without backpressure fallback; non-vacuity telemetry).
+  pub(crate) fn local_items(&self) -> usize {
+    self.local.iter().map(Vec::len).sum()
   }
 
   /// Runs any local chunks cooperatively on `origin`, awaits every remote chunk, and returns all
@@ -1412,6 +1430,39 @@ fn assign_lpt_buckets<I>(
 
 /// Indexed compute slice moved across shards and reassembled in original order.
 type IndexedChunk<T> = Vec<(usize, T)>;
+
+/// Dispatches `bucket` to `primary` via [`dispatch_compute_chunk`]; when `!include_origin`
+/// (`launch_remote`) and `primary` hits transient backpressure, retries sibling remote shards in
+/// `remote_targets` before falling back to the origin shard.
+fn dispatch_remote_bucket<I, O, F>(
+  primary: u16,
+  remote_targets: &[u16],
+  include_origin: bool,
+  bucket: IndexedChunk<I>,
+  work: F,
+  quantum_ns: u64,
+) -> Result<slates_rt::sync::ChannelReceiver<IndexedChunk<O>>, IndexedChunk<I>>
+where
+  I: Send + 'static,
+  O: Send + 'static,
+  F: Fn(I) -> O + Copy + Send + 'static,
+{
+  let mut pending = match dispatch_compute_chunk(primary, bucket, work, quantum_ns) {
+    Ok(receiver) => return Ok(receiver),
+    Err(returned) if include_origin => return Err(returned),
+    Err(returned) => returned,
+  };
+  for &fallback in remote_targets {
+    if fallback == primary {
+      continue;
+    }
+    match dispatch_compute_chunk(fallback, pending, work, quantum_ns) {
+      Ok(receiver) => return Ok(receiver),
+      Err(returned) => pending = returned,
+    }
+  }
+  Err(pending)
+}
 
 /// Dispatches `chunk` to `target` via `Control::Spawn` and bounded 1-slot handoff channels so a
 /// `ControlFull` or cell-capacity refusal returns `chunk` intact for local execution.

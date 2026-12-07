@@ -54,7 +54,7 @@ use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, manifest, nod
 #[path = "intake_batch.rs"]
 mod batch;
 
-pub use batch::{BatchDone, BatchWork, batch_item_overhead, verify_batch_item};
+pub use batch::{BatchDone, BatchWork, NextBatchCursor, batch_item_overhead, verify_batch_item};
 
 /// Why an intake was refused; its caller gives its fork back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -548,6 +548,10 @@ struct Taker {
   known_manifests: HashSet<Node>,
   /// Each new changeset and the manifest its text names.
   manifest_of: Vec<(Node, Node)>,
+  /// Topological head changesets brought by this push mapped to their manifest nodes: each child
+  /// evicts its parents so only push heads remain (typically 1-2 entries), letting `Stage::Files`
+  /// retain multi-revision tip file texts until `let_go_committed` without delta-chain readback.
+  head_manifests: BTreeMap<Node, Node>,
   /// The file revisions the new manifests' written entries name (each file's path and node) that the fork lacked when
   /// each was read, each once across the push, however many snapshots name it (main 01a20182's order of 2026-11-22
   /// 05:13): what the files' check reads once every file is taken ([`Taker::files_present`]).
@@ -1042,10 +1046,14 @@ struct Streamed {
 /// What reading a revision's text as its log's reader reads it found ([`Taker::read_of`]), noted once it is kept
 /// ([`Taker::apply_read`]).
 enum ReadAs {
-  /// A changeset, and the manifest it names.
+  /// A changeset, its parents, and the manifest its text names.
   Changeset {
     /// The changeset's node.
     node: Node,
+    /// First parent node.
+    p1: Node,
+    /// Second parent node.
+    p2: Node,
     /// Its manifest's node.
     manifest: Node,
   },
@@ -1246,6 +1254,7 @@ impl Intake {
         known_changesets: HashSet::new(),
         known_manifests: HashSet::new(),
         manifest_of: Vec::new(),
+        head_manifests: BTreeMap::new(),
         awaited: BTreeSet::new(),
         bringing,
         last: None,
@@ -1371,6 +1380,83 @@ impl Intake {
   pub fn cut_rest(&mut self) {
     if let Some(cutting) = self.taker.cutting.as_mut() {
       cutting.cut();
+    }
+  }
+
+  /// Whether intake has entered the `Stage::Files` phase (all changesets and manifests taken).
+  pub fn in_files_stage(&self) -> bool {
+    matches!(self.taker.stage, Stage::Files { .. })
+  }
+
+  /// Advances one pending size-tiered LSM compaction step on `self.taker.fork` without advancing
+  /// `self.taker.stage`, returning `Ok(true)` if a merge step ran (`Ok(false)` when no merge is
+  /// pending). Allows the caller to finish LSM merges cooperatively while remote shards verify the
+  /// next deterministic batch in parallel.
+  pub fn step_merge(&mut self, store: &mut ContentStore) -> Result<bool, Refused> {
+    if self.taker.merging.is_none() {
+      return Ok(false);
+    }
+    Ok(self.taker.merge_step(store)?.is_some())
+  }
+
+  /// File revision nodes referenced by up to `max_heads` topological head manifests of this push
+  /// for files that carry more than one revision in the changegroup. Retaining those multi-revision
+  /// tip files in `ContentStore` until `let_go_committed` eliminates deep delta-chain readback on
+  /// `slates-store` during `built_works` / `bring_back_named` while leaving single-revision files
+  /// (and pushes with no multi-revision files) untouched.
+  pub fn multi_rev_tip_file_nodes<S: Source + ?Sized>(
+    &self,
+    payload: &S,
+    store: &ContentStore,
+    max_heads: usize,
+  ) -> HashSet<Node> {
+    let multi_rev_paths: HashSet<&[u8]> = self
+      .frame
+      .0
+      .files
+      .iter()
+      .filter(|(_, revisions)| revisions.len() > 1)
+      .filter_map(|(name, _)| payload.bytes(name.clone()).ok())
+      .collect();
+    if multi_rev_paths.is_empty() || max_heads == 0 {
+      return HashSet::new();
+    }
+    let mut seen_manifests: BTreeSet<Node> = BTreeSet::new();
+    let mut tip_nodes: HashSet<Node> = HashSet::new();
+    for &manifest_node in self.taker.head_manifests.values() {
+      if manifest_node == NULL_NODE || !seen_manifests.insert(manifest_node) {
+        continue;
+      }
+      if seen_manifests.len() > max_heads {
+        break;
+      }
+      self.collect_manifest_tip_nodes(store, &manifest_node, &multi_rev_paths, &mut tip_nodes);
+    }
+    tip_nodes
+  }
+
+  /// Decodes `manifest_node` from `self.taker.fork` and inserts file nodes matching
+  /// `multi_rev_paths` into `tip_nodes`.
+  fn collect_manifest_tip_nodes(
+    &self,
+    store: &ContentStore,
+    manifest_node: &Node,
+    multi_rev_paths: &HashSet<&[u8]>,
+    tip_nodes: &mut HashSet<Node>,
+  ) {
+    let Some(rev) = self.taker.fork.rev(store, Log::Manifest, manifest_node) else {
+      return;
+    };
+    let Some(text) = self.taker.fork.revision_text(store, Log::Manifest, rev) else {
+      return;
+    };
+    let Ok(entries) = manifest::decode(&text) else {
+      return;
+    };
+    for entry in entries {
+      if multi_rev_paths.contains(entry.path) {
+        tip_nodes.insert(entry.node);
+      }
     }
   }
 
@@ -2352,7 +2438,12 @@ impl Taker {
       if !self.known_changesets.contains(&node) {
         admission.charge_items::<Node>(1)?;
       }
-      return Ok(ReadAs::Changeset { node, manifest });
+      return Ok(ReadAs::Changeset {
+        node,
+        p1: revision.p1,
+        p2: revision.p2,
+        manifest,
+      });
     }
     match log {
       Log::File(path) => {
@@ -2375,12 +2466,29 @@ impl Taker {
     Ok(ReadAs::File)
   }
 
+  /// Records `node`'s manifest as a push head and retires its parents from `head_manifests`.
+  pub(crate) fn note_changeset_head(&mut self, node: Node, p1: Node, p2: Node, manifest: Node) {
+    if p1 != NULL_NODE {
+      self.head_manifests.remove(&p1);
+    }
+    if p2 != NULL_NODE {
+      self.head_manifests.remove(&p2);
+    }
+    self.head_manifests.insert(node, manifest);
+  }
+
   /// Notes what [`Taker::read_of`] read and charged: a changeset's manifest, a manifest's entries written.
   fn apply_read(&mut self, read: ReadAs) {
     match read {
-      ReadAs::Changeset { node, manifest } => {
+      ReadAs::Changeset {
+        node,
+        p1,
+        p2,
+        manifest,
+      } => {
         self.known_changesets.insert(node);
         self.manifest_of.push((node, manifest));
+        self.note_changeset_head(node, p1, p2, manifest);
         self.intaken.changesets.push(node);
       }
       ReadAs::Manifest { awaited } => self.awaited.extend(awaited),

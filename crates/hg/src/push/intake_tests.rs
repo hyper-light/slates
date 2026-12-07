@@ -4182,3 +4182,148 @@ fn prepare_file_groups_batch_splits_delta_expanding_multi_rev_files() {
   );
   taking.abandon(&mut st).unwrap();
 }
+
+/// Drives `pipe_intake` to completion using deterministic double-buffered pipelining, returning
+/// `(cursor_hits, cursor_misses, saw_tip_nodes)`.
+fn drive_w7_pipelined_intake(
+  pipe_intake: &mut Intake,
+  payload: &[u8],
+  pipe_st: &mut ContentStore,
+  pipe_room: &mut Admission,
+  limits: (u64, usize, usize),
+) -> (usize, usize, bool) {
+  let mut pipelined: Option<(
+    super::NextBatchCursor,
+    Vec<super::BatchDone>,
+    Option<super::NextBatchCursor>,
+  )> = None;
+  let mut cursor_hits = 0usize;
+  let mut cursor_misses = 0usize;
+  let mut saw_tip_nodes = false;
+  loop {
+    while pipe_intake.step_merge(pipe_st).unwrap() {}
+    if pipe_intake.in_files_stage() && !saw_tip_nodes {
+      saw_tip_nodes = !pipe_intake
+        .multi_rev_tip_file_nodes(payload, pipe_st, 8)
+        .is_empty();
+    }
+    let next = take_next_pipelined_batch(
+      pipe_intake,
+      payload,
+      (pipe_st, pipe_room, limits),
+      &mut pipelined,
+      (&mut cursor_hits, &mut cursor_misses),
+    );
+    if let Some((done, next_cursor)) = next {
+      if let Some(cursor) = next_cursor
+        && let Some((next_work, after_cursor)) =
+          pipe_intake.prepare_batch_from_cursor(payload, pipe_st, pipe_room, &cursor, limits)
+      {
+        let next_done: Vec<_> = next_work
+          .into_iter()
+          .map(super::verify_batch_item)
+          .collect();
+        pipelined = Some((cursor, next_done, after_cursor));
+      }
+      pipe_intake.apply_batch(pipe_st, pipe_room, done).unwrap();
+      continue;
+    }
+    match pipe_intake.step(payload, pipe_st, pipe_room).unwrap() {
+      Stepped::More => {}
+      Stepped::Done => return (cursor_hits, cursor_misses, saw_tip_nodes),
+      other => panic!("unexpected serial step outcome: {other:?}"),
+    }
+  }
+}
+
+/// Consumes a matching pipelined batch or prepares a fresh batch for `drive_w7_pipelined_intake`.
+fn take_next_pipelined_batch(
+  pipe_intake: &Intake,
+  payload: &[u8],
+  (pipe_st, pipe_room, limits): (&ContentStore, &Admission, (u64, usize, usize)),
+  pipelined: &mut Option<(
+    super::NextBatchCursor,
+    Vec<super::BatchDone>,
+    Option<super::NextBatchCursor>,
+  )>,
+  (hits, misses): (&mut usize, &mut usize),
+) -> Option<(Vec<super::BatchDone>, Option<super::NextBatchCursor>)> {
+  if let Some((expected, done, next_cursor)) = pipelined.take() {
+    if pipe_intake.matches_cursor(&expected) {
+      *hits += 1;
+      return Some((done, next_cursor));
+    }
+    *misses += 1;
+  }
+  pipe_intake
+    .prepare_batch_pipelined(payload, pipe_st, pipe_room, limits)
+    .map(|(work, next_cursor)| {
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      (done, next_cursor)
+    })
+}
+
+/// W7-HG-PUSH: Do: drive a multi-commit, multi-file, multi-revision changegroup through
+/// deterministic double-buffered pipelining (`prepare_batch_pipelined` -> `prepare_batch_from_cursor`
+/// -> `step_merge` -> `matches_cursor` -> `apply_batch`) with small item caps so multiple cursor
+/// handoffs occur in Changelog, Manifests, FileGroups, and FileRevs, and compare against serial
+/// `Intake::step`.
+/// Expect: zero cursor mismatches, >0 pipelined cursor handoffs, and bit-exact identical
+/// `changesets`, `kept`, and `texts` (including base identities) vs serial intake.
+#[test]
+fn w7_deterministic_pipelined_cursor_matches_serial_with_zero_discards() {
+  let part = stock();
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let mut serial_room = Admission::new(1 << 30);
+  let mut serial_intake = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut serial_idx,
+    &mut serial_st,
+    &mut serial_room,
+  )
+  .unwrap();
+  while more(
+    &serial_intake
+      .step(&part.payload, &mut serial_st, &mut serial_room)
+      .unwrap(),
+  ) {}
+  let (serial_fork, serial_intaken) = finished(serial_intake);
+
+  let mut pipe_idx = HgIndex::new();
+  let mut pipe_st = store();
+  let mut pipe_room = Admission::new(1 << 30);
+  let mut pipe_intake = Intake::begin(
+    (part.version, part.payload.as_slice()),
+    &mut pipe_idx,
+    &mut pipe_st,
+    &mut pipe_room,
+  )
+  .unwrap();
+
+  let (cursor_hits, cursor_misses, saw_tip_nodes) = drive_w7_pipelined_intake(
+    &mut pipe_intake,
+    part.payload.as_slice(),
+    &mut pipe_st,
+    &mut pipe_room,
+    (256 * 1024, 3, 4),
+  );
+  let (pipe_fork, pipe_intaken) = finished(pipe_intake);
+  assert!(
+    cursor_hits > 0,
+    "expected deterministic pipelined cursor handoffs"
+  );
+  assert_eq!(
+    cursor_misses, 0,
+    "deterministic pipelined cursor must never mismatch"
+  );
+  assert!(
+    saw_tip_nodes,
+    "multi-rev stock changegroup should expose tip file nodes"
+  );
+  assert_eq!(pipe_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(pipe_intaken.kept, serial_intaken.kept);
+  assert_eq!(pipe_intaken.texts, serial_intaken.texts);
+  serial_fork.release(&mut serial_st).unwrap();
+  pipe_fork.release(&mut pipe_st).unwrap();
+}

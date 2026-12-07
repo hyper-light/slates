@@ -5049,3 +5049,191 @@ fn t_goal93_a_lines_batches_hold_to_their_bound_and_ask_no_text_twice() {
     "no batch past its bound, no text asked twice"
   );
 }
+
+/// Starts a stored daemon with `shards` shards derived cleanly via `DaemonConfig::derive`.
+fn w7_stored_daemon(name: &str, shards: u16) -> crate::test_store::StoredDaemon {
+  let profile = crate::daemon::test_profile();
+  let instance = format!("{name}-{}-{shards}", std::process::id());
+  let config = crate::DaemonConfig::derive(&profile, &instance, Some(shards));
+  let daemon = crate::test_store::StoredDaemon::start(
+    name,
+    &profile,
+    config,
+    crate::SegmentSource::Create { name: instance },
+  )
+  .expect("w7 stored daemon starts");
+  daemon.bootstrap(true).expect("w7 stored daemon bootstraps");
+  daemon
+}
+
+/// W7-HG-PUSH: Do: push a multi-commit, multi-file, multi-segment history onto a 4-shard stored
+/// daemon with tight segment size so multiple batches and segments execute end-to-end.
+/// Expect: push accepted, `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0` (zero planned verification on shard
+/// 0), `HG_PUSH_DISCARDED_BATCHES == 0` (zero discarded speculative batches), and non-vacuity
+/// `COMPUTE_SCATTER_REMOTE_CHUNKS > 0` plus `SEGMENTS_LANDED >= 2`.
+#[test]
+fn w7_hg_multi_shard_push_zero_origin_verify_and_zero_discarded_batches() {
+  let daemon = w7_stored_daemon("w7-multi", 4);
+  let (pushed, origin_items, discarded, remote_chunks, segments) = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      use crate::repository::svn_commit::tests::on;
+      let (made, all) = sized_wide_history(WIDE_TREE, 2, 16 << 10);
+      let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+      let hg = Hg::made("w7-multi").await;
+      let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(64 << 10);
+      let before = on(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+          count(super::HG_PUSH_DISCARDED_BATCHES),
+          count(crate::xshard::COMPUTE_SCATTER_REMOTE_CHUNKS),
+          count(crate::repository::hg_run::SEGMENTS_LANDED),
+        )
+      });
+      let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+      crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+      let after = on(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+          count(super::HG_PUSH_DISCARDED_BATCHES),
+          count(crate::xshard::COMPUTE_SCATTER_REMOTE_CHUNKS),
+          count(crate::repository::hg_run::SEGMENTS_LANDED),
+        )
+      });
+      (
+        pushed,
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        after.3 - before.3,
+      )
+    },
+    std::time::Duration::from_secs(60),
+  );
+  daemon.stop();
+  assert!(matches!(pushed, Outcome::Accepted(_)), "{pushed:?}");
+  assert_eq!(
+    origin_items, 0,
+    "multi-shard push must execute 0 verification items on shard 0"
+  );
+  assert_eq!(
+    discarded, 0,
+    "deterministic multi-shard push must discard 0 pipelined batches"
+  );
+  assert!(
+    remote_chunks > 0,
+    "non-vacuity: remote shards must execute compute chunks"
+  );
+  assert!(
+    segments >= 2,
+    "non-vacuity: multi-segment push must land >= 2 buffered segments (got {segments})"
+  );
+}
+
+/// W7-HG-PUSH / R8: Do: push the same history to a 1-shard daemon and a 4-shard daemon.
+/// Expect: identical accepted outcomes and identical file texts stored on both, with 1-shard
+/// degenerating cleanly locally (`HG_PUSH_ORIGIN_VERIFY_ITEMS > 0`) and 4-shard running 100%
+/// remotely (`HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`, `HG_PUSH_DISCARDED_BATCHES == 0`).
+#[test]
+fn w7_hg_one_shard_vs_multi_shard_differential_parity() {
+  let (made, all) = sized_wide_history(12, 2, 4 << 10);
+  let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
+
+  let run_with_shards = |shard_count: u16| {
+    let daemon = w7_stored_daemon("w7-r8", shard_count);
+    let bundle = bundle.clone();
+    let res = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        use crate::repository::svn_commit::tests::on;
+        let hg = Hg::made("w7-r8").await;
+        let pushed = pushed_bytes_to(hg.repository, &bundle).await;
+        let (texts, origin_items, discarded) = on(|state| {
+          let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+          (
+            file_texts_of(state, hg.repository),
+            count(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+            count(super::HG_PUSH_DISCARDED_BATCHES),
+          )
+        });
+        (pushed, texts, origin_items, discarded)
+      },
+      std::time::Duration::from_secs(60),
+    );
+    daemon.stop();
+    res
+  };
+
+  let (one_out, one_texts, one_origin, one_discarded) = run_with_shards(1);
+  let (four_out, four_texts, four_origin, four_discarded) = run_with_shards(4);
+  assert!(matches!(one_out, Outcome::Accepted(_)), "{one_out:?}");
+  assert!(matches!(four_out, Outcome::Accepted(_)), "{four_out:?}");
+  assert_eq!(
+    one_texts, four_texts,
+    "R8: 1-shard and 4-shard must store identical file texts"
+  );
+  assert!(
+    one_origin > 0,
+    "R8 non-vacuity: 1-shard must run verification locally"
+  );
+  assert_eq!(
+    four_origin, 0,
+    "4-shard must run 0 verification items on shard 0"
+  );
+  assert_eq!(one_discarded, 0);
+  assert_eq!(four_discarded, 0);
+}
+
+/// W7-HG-PUSH: Do: call `named_push` on a 4-shard daemon over a multi-subtree bundle (`>= 8`
+/// content windows) and compare against serial `blake3::Hasher::new_derive_key`.
+/// Expect: bit-exact digest match and non-vacuity `PUSH_NAME_PARALLEL >= 1`.
+#[test]
+fn w7_hg_named_push_parallel_matches_serial_derive_key_bit_exact() {
+  let daemon = w7_stored_daemon("w7-name", 4);
+  let (got, expected, parallel_count) = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      use crate::repository::svn_commit::tests::on;
+      let chunk = on(|state| state.store.content.chunk_bytes());
+      let repo = RepositoryId {
+        bytes: *b"w7-hg-name-repo!",
+      };
+      let bundle_len = chunk.saturating_mul(9).saturating_add(777);
+      let bundle: Vec<u8> = (0..bundle_len)
+        .map(|idx| u8::try_from((idx.wrapping_mul(31).wrapping_add(17)) & 0xff).unwrap_or(0))
+        .collect();
+      let mut ref_hasher = blake3::Hasher::new_derive_key(super::PUSH_NAME_CONTEXT);
+      ref_hasher.update(&repo.bytes);
+      ref_hasher.update(&bundle);
+      let expected = *ref_hasher.finalize().as_bytes();
+      let before = on(|state| {
+        state
+          .refusals
+          .get(super::PUSH_NAME_PARALLEL)
+          .copied()
+          .unwrap_or(0)
+      });
+      let got = super::named_push(repo, &bundle).await;
+      let after = on(|state| {
+        state
+          .refusals
+          .get(super::PUSH_NAME_PARALLEL)
+          .copied()
+          .unwrap_or(0)
+      });
+      (got, expected, after - before)
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  assert_eq!(
+    got, expected,
+    "parallel named_push must match serial BLAKE3 derive-key bit-exact"
+  );
+  assert!(
+    parallel_count >= 1,
+    "non-vacuity: PUSH_NAME_PARALLEL must increment on multi-shard multi-subtree bundle"
+  );
+}

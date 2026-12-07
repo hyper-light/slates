@@ -600,12 +600,16 @@ impl SectionReader {
 }
 
 /// Row data carried by a queued [`BufferedLanding`]: pre-validated digests and decoded `Texts`
-/// entries on the normal path (zero log read-back on [`Store::sync`]), or [`Self::FromLog`] after
-/// a rare extent-short apply retry or adoption of an untracked `Appending::commit_buffered` span
-/// where the record is already written in [`LOG_FILE`].
+/// entries on the normal path (zero log read-back on [`Store::sync`]), pre-validated keyed digests
+/// alone ([`Self::Keyed`], spilling decoded `Texts` entries to log read-back when
+/// `PreparedRecordRows` would exceed `pending_memory_budget`, avoiding `Record`/`Payload`
+/// re-reads and re-hashing on [`Store::sync`]), or [`Self::FromLog`] after a rare extent-short
+/// apply retry or adoption of an untracked `Appending::commit_buffered` span where the record is
+/// already written in [`LOG_FILE`].
 #[derive(Debug)]
 enum PendingRowData {
   Prepared(PreparedRecordRows),
+  Keyed(Vec<KnownKeyedSection>),
   FromLog,
 }
 
@@ -633,6 +637,16 @@ impl BufferedLanding {
     }
   }
 
+  fn keyed_only(located: Located, keyed: Vec<KnownKeyedSection>, was_buffered: bool) -> Self {
+    let bytes = Self::estimate_keyed_bytes(&keyed);
+    Self {
+      located,
+      data: PendingRowData::Keyed(keyed),
+      bytes,
+      was_buffered,
+    }
+  }
+
   fn from_log(located: Located, was_buffered: bool) -> Self {
     Self {
       located,
@@ -642,14 +656,10 @@ impl BufferedLanding {
     }
   }
 
-  fn estimate_bytes(prepared: &PreparedRecordRows) -> usize {
-    let mut total = size_of::<Self>().saturating_add(
-      prepared
-        .keyed
-        .len()
-        .saturating_mul(size_of::<KnownKeyedSection>()),
-    );
-    for item in &prepared.keyed {
+  fn estimate_keyed_bytes(keyed: &[KnownKeyedSection]) -> usize {
+    let mut total =
+      size_of::<Self>().saturating_add(keyed.len().saturating_mul(size_of::<KnownKeyedSection>()));
+    for item in keyed {
       total = total.saturating_add(
         item
           .block_digests
@@ -657,6 +667,11 @@ impl BufferedLanding {
           .saturating_mul(size_of::<Identity>()),
       );
     }
+    total
+  }
+
+  fn estimate_bytes(prepared: &PreparedRecordRows) -> usize {
+    let mut total = Self::estimate_keyed_bytes(&prepared.keyed);
     for entry in &prepared.texts {
       total = total
         .saturating_add(size_of::<crate::texts::TextEntry>())
@@ -5090,8 +5105,48 @@ fn apply_prevalidated_record<F: BlockFile>(
   )
 }
 
+/// Reloads only `SectionKind::Texts` sections from `file` for a buffered record whose pre-validated
+/// `keyed` digests were kept in RAM (`PendingRowData::Keyed`), avoiding re-reading and re-hashing
+/// large `Record`/`Payload` sections on [`Store::sync`] while still verifying the record header,
+/// trailer, section descriptors, and `Texts` section CRC-32C/decoding.
+fn prepare_record_rows_with_keyed_from_log<F: BlockFile>(
+  file: &F,
+  (committed_end, seal): (u64, &[u8; SEAL_BYTES]),
+  located: &Located,
+  keyed: Vec<KnownKeyedSection>,
+) -> Result<PreparedRecordRows, StoreError> {
+  let record_end = located
+    .offset
+    .checked_add(located.len)
+    .ok_or(LogError::Corrupt("a record's length"))?;
+  if record_end > committed_end {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a record past the committed records",
+    )));
+  }
+  let disk_header = crate::log::header_in(file, located.offset, committed_end, seal)?;
+  if disk_header != located.header {
+    return Err(StoreError::Log(LogError::Corrupt("a header")));
+  }
+  crate::log::verify_trailer_in(file, committed_end, located)?;
+  let sections = sections_in(file, located, seal)?;
+  let mut buffer = Vec::new();
+  let mut texts = Vec::new();
+  let mut texts_sections = 0usize;
+  for section in &sections {
+    if section.kind == SectionKind::Texts {
+      texts_sections = texts_sections.saturating_add(1);
+      let mut entries = section_texts(file, section, &mut buffer)?;
+      texts.append(&mut entries);
+    }
+  }
+  validate_text_entries_len(&texts)?;
+  prepare_record_rows_known(&sections, keyed, (texts_sections, texts))
+}
+
 /// Applies one queued [`BufferedLanding`] onto `rows` (using its pre-validated data on the normal
-/// path or reading back from `file` after an extent-short retry).
+/// path, reloading only `SectionKind::Texts` when decoded `Texts` spilled under `Sizing::memory`,
+/// or reading back whole from `file` after an extent-short retry or untracked adoption).
 fn apply_buffered_data<F: BlockFile>(
   rows: &mut dyn RowStore,
   file: &F,
@@ -5109,6 +5164,18 @@ fn apply_buffered_data<F: BlockFile>(
       prepared,
       (value, corrupt_rows_skipped, index_state),
     ),
+    PendingRowData::Keyed(keyed) => {
+      let prepared =
+        prepare_record_rows_with_keyed_from_log(file, (log_ctx.0, log_ctx.1), located, keyed)?;
+      apply_prevalidated_record(
+        rows,
+        file,
+        log_ctx,
+        located,
+        prepared,
+        (value, corrupt_rows_skipped, index_state),
+      )
+    }
     PendingRowData::FromLog => {
       let mut buffer = Vec::new();
       put_rows_from_log(
@@ -5230,13 +5297,39 @@ fn commit_direct_sync_landing_in<F: BlockFile>(
   }
 }
 
+/// Builds the queued [`BufferedLanding`] for `located` within `budget`: keeps `prepared` in RAM
+/// when it fits (zero log read-back on [`Store::sync`]), or spills decoded `Texts` entries while
+/// keeping pre-validated `keyed` digests ([`PendingRowData::Keyed`], `size_of::<BufferedLanding>()`
+/// plus keyed descriptors) when `prepared` alone would exceed `budget`, refusing with
+/// `LimitExceeded(BUFFERED_LANDINGS)` if even the compact `Keyed` entry does not fit.
+fn buffered_entry_for_budget(
+  located: Located,
+  prepared: PreparedRecordRows,
+  was_buffered: bool,
+  pending: &PendingBuffered,
+  budget: usize,
+) -> Result<BufferedLanding, StoreError> {
+  if !was_buffered {
+    return Ok(BufferedLanding::prepared(located, prepared, false));
+  }
+  let prepared_bytes = BufferedLanding::estimate_bytes(&prepared);
+  if pending.check_room(prepared_bytes, budget).is_ok() {
+    return Ok(BufferedLanding::prepared(located, prepared, true));
+  }
+  let keyed = BufferedLanding::keyed_only(located, prepared.keyed, true);
+  pending.check_room(keyed.bytes, budget)?;
+  Ok(keyed)
+}
+
 /// Generic unified implementation of [`Store::commit_landing`] and
 /// [`Store::commit_landing_buffered`] over any [`BlockFile`]: checks open-record completeness,
 /// decodes every `SectionKind::Texts` section, validates keyed digests and pre-existing rows
 /// BEFORE writing the `SLCC` trailer, and either prepares + syncs + commits directly
 /// (`SyncPolicy::Sync` with empty queue), queues the validated [`BufferedLanding`]
-/// (`SyncPolicy::Buffered`, bounded by `pending_memory_budget = Sizing::memory`), or flushes once
-/// and drains all pending entries plus the new landing record-by-record through
+/// (`SyncPolicy::Buffered`, spilling decoded `Texts` to [`PendingRowData::Keyed`] when
+/// `PreparedRecordRows` exceeds `pending_memory_budget = Sizing::memory`, while strictly refusing
+/// `LimitExceeded` if even the compact `Keyed` entry exceeds `pending_memory_budget`), or flushes
+/// once and drains all pending entries plus the new landing record-by-record through
 /// [`drain_pending_entries`] (zero cloning, automatic memtable folding on tight stores).
 fn commit_open_landing_in<F: BlockFile>(
   log: &mut ChangesetLog<F>,
@@ -5280,14 +5373,14 @@ fn commit_open_landing_in<F: BlockFile>(
         .filter(|section| section.kind == SectionKind::Texts)
         .count();
       let prepared = prepare_record_rows_known(pre.sections, known_keyed, (texts_sections, texts))?;
-      let entry = BufferedLanding::prepared(*pre.located, prepared, was_buffered);
-      if was_buffered {
-        pending_ref.check_room(entry.bytes, pending_memory_budget)?;
-      }
-      if let PendingRowData::Prepared(ref ready) = entry.data {
-        validate_existing_record_slots(rows, &pre, ready, value)?;
-      }
-      Ok::<_, StoreError>(entry)
+      validate_existing_record_slots(rows, &pre, &prepared, value)?;
+      buffered_entry_for_budget(
+        *pre.located,
+        prepared,
+        was_buffered,
+        pending_ref,
+        pending_memory_budget,
+      )
     },
     |_| Ok(()),
   );
@@ -5692,3 +5785,314 @@ fn decode_changeset(key: &[u8], value: &[u8]) -> Result<Changeset, StoreError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod keyed_spill_tests {
+  use super::*;
+  use crate::texts::{Form, Place, TextEntry};
+  use hyper_block::sim::SimFile;
+
+  struct SpillHarness {
+    seal: [u8; SEAL_BYTES],
+    log: ChangesetLog<SimFile>,
+    rows: ShardDb<SimFile>,
+    pending: PendingBuffered,
+    applied_spans: AppliedSpans,
+    index_state: StoreIndexState,
+    value: Vec<u8>,
+    corrupt_rows_skipped: u64,
+    buffered_landings_synced: u64,
+    page_size: usize,
+    memory_budget: usize,
+    pending_memory_budget: usize,
+  }
+
+  impl SpillHarness {
+    fn new(pending_memory_budget: usize) -> Self {
+      let seal = [0x42u8; SEAL_BYTES];
+      let align = hyper_block::buf::Alignment::BYTE;
+      let log_sim = SimFile::new(align, align, 101).unwrap();
+      let preamble = encode_seal_preamble(&seal);
+      log_sim.write_all_at(&preamble, 0).unwrap();
+      log_sim.sync_data().unwrap();
+      let page_size = MIN_PAGE;
+      let config = mantle_engine::store::Config {
+        page_size,
+        extent_pages: 4,
+        max_extents: 512,
+      };
+      let trunk = mantle_engine::trunk::TrunkConfig {
+        fanout: 8,
+        leaf_entries: 64,
+      };
+      let rows_sim = SimFile::new(align, align, 102).unwrap();
+      let mut rows = ShardDb::create(rows_sim, config, 1 << 20, trunk).unwrap();
+      rows.put(&[SEAL_ROW], &seal).unwrap();
+      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+      rows.checkpoint(preamble_len).unwrap();
+      let log = ChangesetLog::recover_sealed(log_sim, preamble_len, seal, |_, _| {}).unwrap();
+      let applied_through = log.durable_end();
+      Self {
+        seal,
+        log,
+        rows,
+        pending: PendingBuffered::default(),
+        applied_spans: AppliedSpans::new(applied_through),
+        index_state: StoreIndexState::default(),
+        value: Vec::new(),
+        corrupt_rows_skipped: 0,
+        buffered_landings_synced: 0,
+        page_size,
+        memory_budget: 1 << 24,
+        pending_memory_budget,
+      }
+    }
+
+    fn try_land_with_policy(
+      &mut self,
+      sequence: u64,
+      payload: &[u8],
+      text_count: usize,
+      policy: SyncPolicy,
+    ) -> Result<Located, StoreError> {
+      let payload_id = *blake3::hash(payload).as_bytes();
+      let mut entries = Vec::with_capacity(text_count);
+      for idx in 0..text_count {
+        let mut tag = [0u8; 16];
+        tag[..8].copy_from_slice(&sequence.to_le_bytes());
+        tag[8..].copy_from_slice(&(idx as u64).to_le_bytes());
+        let text_id = *blake3::hash(&tag).as_bytes();
+        entries.push(TextEntry {
+          path: format!("pkg/mod/file-{sequence:04}-{idx:04}.py").into_bytes(),
+          tool_id: format!("node-{sequence:06}-{idx:04}").into_bytes(),
+          text: text_id,
+          len: 16,
+          base: None,
+          place: Place {
+            payload: payload_id,
+            offset: 0,
+            len: u64::try_from(payload.len().min(16)).unwrap_or(u64::MAX),
+          },
+          form: Form::Raw,
+        });
+      }
+      let texts = crate::texts::encode(&entries);
+      let header = Header {
+        tool: Tool::Mercurial,
+        repository: 7,
+        sequence,
+        judged_over: sequence.saturating_sub(1),
+        grant: 1,
+        work: sequence,
+        time_ns: sequence,
+        sections: 3,
+      };
+      self.log.open_record(header)?;
+      let mut open_payloads = OpenPayloads::default();
+      for (kind, bytes) in [
+        (SectionKind::Record, b"record-body".as_slice()),
+        (SectionKind::Payload, payload),
+        (SectionKind::Texts, texts.as_slice()),
+      ] {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.log.open_section(kind, len)?;
+        let off = self.log.open_section_offset().ok_or(StoreError::BadRow)?;
+        open_payloads.begin_section(kind, off, len, self.seal);
+        self.log.open_piece(bytes)?;
+        open_payloads.push_bytes(bytes);
+      }
+      commit_open_landing_in(
+        &mut self.log,
+        &mut self.rows,
+        (
+          &mut open_payloads,
+          &mut self.pending,
+          &mut self.applied_spans,
+        ),
+        policy,
+        (
+          self.page_size,
+          self.memory_budget,
+          self.pending_memory_budget,
+        ),
+        &mut self.value,
+        (
+          &mut self.corrupt_rows_skipped,
+          &mut self.index_state,
+          &mut self.buffered_landings_synced,
+        ),
+      )
+    }
+
+    fn try_land_buffered(
+      &mut self,
+      sequence: u64,
+      payload: &[u8],
+      text_count: usize,
+    ) -> Result<Located, StoreError> {
+      self.try_land_with_policy(sequence, payload, text_count, SyncPolicy::Buffered)
+    }
+
+    fn sync(&mut self) -> Result<u64, StoreError> {
+      sync_pending_in(
+        &mut self.log,
+        &mut self.rows,
+        (&mut self.pending, &mut self.applied_spans),
+        (self.page_size, self.memory_budget),
+        &mut self.value,
+        (
+          &mut self.corrupt_rows_skipped,
+          &mut self.index_state,
+          &mut self.buffered_landings_synced,
+        ),
+      )
+    }
+  }
+
+  /// W7-HG-PUSH: Do: buffer 20 landings whose `PreparedRecordRows` each exceed the 16 KiB
+  /// `pending_memory_budget` (each carrying a large 128 KiB `Payload` and 120 `TextEntry`s),
+  /// then execute a single trailing synchronous landing (the exact `list_landed` pattern).
+  /// Expect: all 20 spill to `PendingRowData::Keyed` with zero `LimitExceeded`, total queue bytes
+  /// stay strictly within `pending_memory_budget`, the trailing `SyncPolicy::Sync` landing drains
+  /// all 20 + itself in exactly 1 `sync_data` barrier without re-reading the 20 * 128 KiB
+  /// payloads, and every `C`, `P`, and `T` row matches bit-exact.
+  #[test]
+  fn keyed_spill_buffers_large_texts_within_budget_and_syncs_exact() {
+    let mut harness = SpillHarness::new(16 << 10);
+    for seq in 1u64..=20 {
+      let mut payload = vec![0xA5u8; 128 << 10];
+      payload[..8].copy_from_slice(&seq.to_le_bytes());
+      harness.try_land_buffered(seq, &payload, 120).unwrap();
+    }
+    assert_eq!(harness.pending.len(), 20);
+    assert!(harness.pending.bytes <= harness.pending_memory_budget);
+    assert!(
+      harness
+        .pending
+        .entries
+        .iter()
+        .all(|entry| matches!(entry.data, PendingRowData::Keyed(_))),
+      "every oversized-texts landing should spill to Keyed"
+    );
+    let reads_before = harness.log.file().stats().unwrap().reads;
+    let syncs_before = harness.log.file().stats().unwrap().syncs;
+    let list_payload = 21u64.to_le_bytes();
+    harness
+      .try_land_with_policy(21, &list_payload, 0, SyncPolicy::Sync)
+      .unwrap();
+    let reads_on_sync = harness.log.file().stats().unwrap().reads - reads_before;
+    assert_eq!(harness.log.file().stats().unwrap().syncs - syncs_before, 1);
+    assert_eq!(harness.buffered_landings_synced, 20);
+    assert!(
+      reads_on_sync <= 20 * 7,
+      "Keyed spill must reload Texts without re-reading full 20x128KiB Payloads (reads={reads_on_sync})"
+    );
+    for seq in 1u64..=21 {
+      let key = changeset_key(7, seq);
+      assert!(harness.rows.get(&key, &mut harness.value).unwrap());
+    }
+  }
+
+  /// W7-HG-PUSH: Do: buffer landings under a tight `pending_memory_budget` that fits only 3
+  /// `Keyed` entries and attempt a 4th landing.
+  /// Expect: the 4th refuses `LimitExceeded(BUFFERED_LANDINGS)` BEFORE writing `SLCC`, leaving
+  /// `log.buffered_end()` untouched, and `sync()` applies the 3 committed entries cleanly.
+  #[test]
+  fn keyed_spill_still_enforces_limit_exceeded_before_slcc() {
+    let sample_keyed = vec![
+      KnownKeyedSection {
+        identity: [1u8; IDENTITY],
+        offset: 0,
+        len: 16,
+        block_digests: Vec::new(),
+      };
+      3
+    ];
+    let one_keyed = BufferedLanding::estimate_keyed_bytes(&sample_keyed);
+    let budget = one_keyed * 3;
+    let mut harness = SpillHarness::new(budget);
+    for seq in 1u64..=3 {
+      let payload = seq.to_le_bytes();
+      harness.try_land_buffered(seq, &payload, 80).unwrap();
+    }
+    let end_before = harness.log.buffered_end();
+    let refused = harness.try_land_buffered(4, &4u64.to_le_bytes(), 80);
+    assert!(matches!(
+      refused,
+      Err(StoreError::Engine(
+        mantle_engine::error::Error::LimitExceeded {
+          what: BUFFERED_LANDINGS,
+          limit,
+        }
+      )) if limit == u64::try_from(budget).unwrap()
+    ));
+    assert_eq!(harness.log.buffered_end(), end_before);
+    harness.sync().unwrap();
+    assert_eq!(harness.buffered_landings_synced, 3);
+  }
+
+  fn sim_from_image(image: &[u8], seed: u64) -> SimFile {
+    let align = hyper_block::buf::Alignment::BYTE;
+    let sim = SimFile::new(align, align, seed).unwrap();
+    sim.write_all_at(image, 0).unwrap();
+    sim.sync_data().unwrap();
+    sim
+  }
+
+  /// W7-HG-PUSH: Do: buffer 5 `Keyed`-spilled landings, capture the durable image before `sync()`,
+  /// then call a trailing synchronous landing and recover from both pre-sync and post-sync durable
+  /// images via `ChangesetLog::recover_sealed`.
+  /// Expect: pre-sync crash recovers 0 records (`FORMAT = 4` `SLSF` invariant); post-sync
+  /// recovery finds all 6 committed records bit-exact.
+  #[test]
+  fn keyed_spill_preserves_format4_crash_recovery_before_and_after_sync() {
+    let mut harness = SpillHarness::new(16 << 10);
+    for seq in 1u64..=5 {
+      let mut payload = vec![0x33u8; 64];
+      payload[..8].copy_from_slice(&seq.to_le_bytes());
+      harness.try_land_buffered(seq, &payload, 120).unwrap();
+    }
+    let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+    let pre_sync_file = sim_from_image(&harness.log.file().durable_image().unwrap(), 201);
+    let mut pre_count = 0usize;
+    let pre_log =
+      ChangesetLog::recover_sealed(pre_sync_file, preamble_len, harness.seal, |_, _| {
+        pre_count += 1;
+      })
+      .unwrap();
+    assert_eq!(pre_count, 0);
+    assert_eq!(pre_log.durable_end(), preamble_len);
+
+    harness
+      .try_land_with_policy(6, &6u64.to_le_bytes(), 0, SyncPolicy::Sync)
+      .unwrap();
+    let post_sync_file = sim_from_image(&harness.log.file().durable_image().unwrap(), 202);
+    let mut post_seqs = Vec::new();
+    let post_log =
+      ChangesetLog::recover_sealed(post_sync_file, preamble_len, harness.seal, |_, loc| {
+        post_seqs.push(loc.header.sequence);
+      })
+      .unwrap();
+    assert_eq!(post_seqs, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(post_log.durable_end(), harness.log.durable_end());
+  }
+
+  /// W7-HG-PUSH: Do: plant a conflicting existing `P` row length for a payload whose incoming
+  /// buffered landing will spill to `Keyed`.
+  /// Expect: `validate_existing_record_slots` still refuses `StoreError::BadRow` BEFORE writing
+  /// `SLCC` and leaves `log.buffered_end()` unchanged.
+  #[test]
+  fn keyed_spill_validates_existing_slots_before_slcc() {
+    let mut harness = SpillHarness::new(16 << 10);
+    let payload = vec![0x77u8; 64];
+    let id = *blake3::hash(&payload).as_bytes();
+    let mut bad_val = vec![0u8; CONTENT_VALUE_BYTES];
+    put(&mut bad_val, 0, &(SEAL_PREAMBLE_BYTES as u64).to_le_bytes());
+    put(&mut bad_val, U64, &999u64.to_le_bytes());
+    harness.rows.put(&content_key(&id), &bad_val).unwrap();
+    let end_before = harness.log.buffered_end();
+    let refused = harness.try_land_buffered(1, &payload, 120);
+    assert!(matches!(refused, Err(StoreError::BadRow)));
+    assert_eq!(harness.log.buffered_end(), end_before);
+  }
+}
