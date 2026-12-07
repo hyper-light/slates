@@ -608,6 +608,13 @@ impl Clone for Directory {
 thread_local! {
   /// Test support (F2): the directory pages this thread's copies of a [`Directory`] copied.
   static DIRECTORY_PAGES_COPIED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  /// Test support: [`Directory::page_of`] lookups run on this thread (non-vacuity work counter for [`Encoder::mark`]).
+  static PAGE_OF_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  /// Test support: `committed` length lookups ([`committed_len_in`]) run on this thread (non-vacuity work counter for
+  /// [`Encoder::cut_cost`]).
+  static CUT_COST_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  /// Test support: `committed` lookups run by [`Encoder::in_flight_left`] on this thread (non-vacuity work counter).
+  static IN_FLIGHT_LEFT_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl Directory {
@@ -633,6 +640,8 @@ impl Directory {
   /// The page `coordinate` lies in: its page in the directory, or, in a gap no page of it covers, the largest aligned
   /// page the gap holds (a directory of no page is one page of every coordinate).
   pub(crate) fn page_of(&self, coordinate: u64) -> Page {
+    #[cfg(test)]
+    PAGE_OF_LOOKUPS.with(|count| count.set(count.get().saturating_add(1)));
     let before = self
       .pages
       .range(..=coordinate)
@@ -717,6 +726,10 @@ pub(crate) struct Encoder {
   pending: BTreeMap<(Family, Page), Option<Vec<u8>>>,
   /// The pages a change since lies in, not yet in a cut: the next cut's.
   dirty: BTreeSet<(Family, Page)>,
+  /// Committed bytes of every page currently in [`Encoder::dirty`]: maintained incrementally on every insert/remove of
+  /// `dirty` and every update of `committed` so [`Encoder::cut_cost`], [`Encoder::due`] and [`Encoder::hold`] stay
+  /// O(1) instead of scanning `dirty` against `committed` on every drain and borrow.
+  dirty_cost: u64,
   /// The cut in flight: begun, its publication not yet committed.
   cut: Option<Cut>,
   /// Owed since a publication found the pages dirty: the turn it began at and how many turns it may take
@@ -724,8 +737,10 @@ pub(crate) struct Encoder {
   owed: Option<(u64, u64)>,
   /// The turns the encoder has run.
   turns: u64,
-  /// Whether a task is encoding on to publish once caught up (`content_holder::image_catch_up`).
-  catching_up: bool,
+  /// Next ownership token assigned to a spawned `content_holder::image_catch_up` task.
+  catch_up_next: u64,
+  /// Ownership token of the live `content_holder::image_catch_up` task, `None` when none is running.
+  catching_up: Option<u64>,
   /// When the encoder last turned, on the host's monotonic clock ([`Encoder::note_turned`]): the catch-up's reading.
   turned_ns: u64,
   /// Whether the elective changes pause for the held frees ([`Encoder::pause_for_held`]) until the cut in flight
@@ -733,6 +748,12 @@ pub(crate) struct Encoder {
   held_paused: bool,
   /// The held frees each doubling line last logged ([`HeldLine`], [`Encoder::held_log_due`]).
   held_logged: HeldLogged,
+  /// Highest held-frees reading forwarded to `IMAGE_HELD_PEAK` on this shard, so non-peak drains skip a refusal-map
+  /// lookup.
+  held_drain_peak: u64,
+  /// Highest held-frees reading forwarded to `IMAGE_HELD_AT_BORROW_PEAK` on this shard, so non-peak borrows skip a
+  /// refusal-map lookup.
+  held_borrow_peak: u64,
   /// The tasks whose elective changes wait while paused ([`Encoder::paused`]), each once (`Waker::will_wake`), woken by
   /// the publication that carries the cut ([`Encoder::committed`]). Bound: the let-go tasks live on the shard (a landed
   /// pack's queue, one; a committed hg run's or import's, one each).
@@ -765,6 +786,10 @@ pub(crate) struct Encoder {
 struct Cut {
   /// Its pages not yet re-encoded, each frozen in its store until it is.
   remaining: BTreeSet<(Family, Page)>,
+  /// Cached `(page_bytes, in_flight_left)` over [`Cut::remaining`], updated incrementally as pages are popped in
+  /// [`Encoder::turn`] or split back in [`Encoder::split_at_stop`], so steady-state borrows read [`Encoder::in_flight_left`]
+  /// in O(1) instead of scanning `remaining` against `committed`.
+  left_cache: core::cell::Cell<Option<(u64, u64)>>,
   /// Of its pages, where their changes since the committed cut lie ([`Encoder::dirty_marks`] at its begin).
   marked: BTreeMap<(Family, Page), Marked>,
   /// Its generation in homes' tickets.
@@ -841,6 +866,41 @@ fn read_allocated(held: &[Entry], capacity: usize, grown_to: usize) -> usize {
   )
 }
 
+/// Committed bytes of `key` in `committed`, zero when no cut has committed `key`.
+fn committed_len_in(committed: &BTreeMap<(Family, Page), Vec<u8>>, key: &(Family, Page)) -> u64 {
+  #[cfg(test)]
+  CUT_COST_PROBES.with(|count| count.set(count.get().saturating_add(1)));
+  committed
+    .get(key)
+    .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+/// Mean bytes of an entry of `key`'s committed piece (its bytes over its count), zero when uncommitted.
+fn committed_entry_bytes_in(
+  committed: &BTreeMap<(Family, Page), Vec<u8>>,
+  key: (Family, Page),
+) -> u64 {
+  let Some(bytes) = committed.get(&key) else {
+    return 0;
+  };
+  let count = bytes
+    .get(1..PAGE_HEAD)
+    .and_then(|count| count.try_into().ok())
+    .map_or(0, u32::from_le_bytes);
+  u64::try_from(bytes.len())
+    .unwrap_or(u64::MAX)
+    .checked_div(u64::from(count))
+    .unwrap_or(0)
+}
+
+/// Records `coordinate` in `marked`, returning 1 when newly inserted into a coordinate-tracked page, else 0.
+fn mark_coordinate(marked: &mut Marked, coordinate: u64) -> u64 {
+  match marked {
+    Marked::Whole => 0,
+    Marked::At(marks) => u64::from(marks.insert(coordinate)),
+  }
+}
+
 impl Encoder {
   /// The encoder of a recovered image's `pages` (each family's page and its piece's bytes): its committed cut.
   pub(crate) fn restored(pages: Vec<((Family, Page), Vec<u8>)>) -> Encoder {
@@ -861,36 +921,80 @@ impl Encoder {
     }
   }
 
+  /// Inserts `key` into [`Encoder::dirty`] and adds its committed bytes to [`Encoder::dirty_cost`].
+  fn insert_dirty(&mut self, key: (Family, Page)) -> bool {
+    if !self.dirty.insert(key) {
+      return false;
+    }
+    self.dirty_cost = self
+      .dirty_cost
+      .saturating_add(committed_len_in(&self.committed, &key));
+    true
+  }
+
+  /// Removes `key` from [`Encoder::dirty`] and subtracts its committed bytes from [`Encoder::dirty_cost`].
+  fn remove_dirty(&mut self, key: &(Family, Page)) -> bool {
+    if !self.dirty.remove(key) {
+      return false;
+    }
+    self.dirty_cost = self
+      .dirty_cost
+      .saturating_sub(committed_len_in(&self.committed, key));
+    true
+  }
+
+  /// Records a new drain-time held-frees peak, returning `true` only when `held` raised it.
+  pub(crate) fn note_held_drain_peak(&mut self, held: u64) -> bool {
+    if held <= self.held_drain_peak {
+      return false;
+    }
+    self.held_drain_peak = held;
+    true
+  }
+
+  /// Records a new borrow-end held-frees peak, returning `true` only when `held` raised it.
+  pub(crate) fn note_held_borrow_peak(&mut self, held: u64) -> bool {
+    if held <= self.held_borrow_peak {
+      return false;
+    }
+    self.held_borrow_peak = held;
+    true
+  }
+
   /// Notes the coordinates of `family`'s entries changed since: the pages they lie in are dirty.
   pub(crate) fn mark(&mut self, family: Family, coordinates: impl IntoIterator<Item = u64>) {
+    let mut coordinates = coordinates.into_iter().peekable();
+    let paused = self.paused();
     // Read in place: a copy of the directory would be a family's size of work a drain.
     let empty = Directory::default();
-    let directory = self.working.families.get(&family).unwrap_or(&empty);
-    let mut pages: BTreeMap<Page, Vec<u64>> = BTreeMap::new();
-    for coordinate in coordinates {
-      pages
-        .entry(directory.page_of(coordinate))
-        .or_default()
-        .push(coordinate);
-    }
-    let paused = self.paused();
-    for (page, at) in pages {
-      let entry = self.committed_entry_bytes((family, page));
-      let marked = self
-        .dirty_marks
-        .entry((family, page))
+    let Encoder {
+      committed,
+      dirty_marks,
+      working,
+      dirty,
+      dirty_cost,
+      dirtied_paused,
+      changed,
+      ..
+    } = self;
+    let directory = working.families.get(&family).unwrap_or(&empty);
+    while let Some(first) = coordinates.next() {
+      let page = directory.page_of(first);
+      let key = (family, page);
+      let entry = committed_entry_bytes_in(committed, key);
+      let marked = dirty_marks
+        .entry(key)
         .or_insert_with(|| Marked::At(BTreeSet::new()));
-      let mut fresh = 0u64;
-      if let Marked::At(marks) = marked {
-        for coordinate in at {
-          if marks.insert(coordinate) {
-            fresh = fresh.saturating_add(1);
-          }
-        }
+      let mut fresh = mark_coordinate(marked, first);
+      while let Some(next) = coordinates.next_if(|coordinate| page.contains(*coordinate)) {
+        fresh = fresh.saturating_add(mark_coordinate(marked, next));
       }
-      self.changed = self.changed.saturating_add(fresh.saturating_mul(entry));
-      if self.dirty.insert((family, page)) && paused {
-        self.dirtied_paused.insert((family, page));
+      *changed = changed.saturating_add(fresh.saturating_mul(entry));
+      if dirty.insert(key) {
+        *dirty_cost = dirty_cost.saturating_add(committed_len_in(committed, &key));
+        if paused {
+          dirtied_paused.insert(key);
+        }
       }
     }
   }
@@ -945,15 +1049,25 @@ impl Encoder {
   /// least (a page no cut committed is still encoded, up to a page); none where no cut is in flight. What the
   /// catch-up's wake weighs the held frees against (`content_holder::image_catch_up_slice`).
   pub(crate) fn in_flight_left(&self, page_bytes: u64) -> u64 {
-    self.cut.as_ref().map_or(0, |cut| {
-      cut.remaining.iter().fold(0u64, |left, page| {
-        let committed = self
-          .committed
-          .get(page)
-          .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        left.saturating_add(committed.max(page_bytes))
-      })
-    })
+    let Some(cut) = self.cut.as_ref() else {
+      return 0;
+    };
+    if cut.remaining.is_empty() {
+      return 0;
+    }
+    if let Some((cached_pb, cached_left)) = cut.left_cache.get()
+      && cached_pb == page_bytes
+    {
+      return cached_left;
+    }
+    let left = cut.remaining.iter().fold(0u64, |left, page| {
+      #[cfg(test)]
+      IN_FLIGHT_LEFT_PROBES.with(|count| count.set(count.get().saturating_add(1)));
+      let committed = committed_len_in(&self.committed, page);
+      left.saturating_add(committed.max(page_bytes))
+    });
+    cut.left_cache.set(Some((page_bytes, left)));
+    left
   }
 
   /// The cadence's state for a log line: a cut in flight, the pages dirty, the next cut's cost, the bytes changed and
@@ -971,30 +1085,25 @@ impl Encoder {
 
   /// What the next cut costs: the committed bytes of the pages dirty now (a page no cut has committed costs nothing).
   fn cut_cost(&self) -> u64 {
+    self.dirty_cost
+  }
+
+  /// Reference recomputation of [`Encoder::cut_cost`] for oracle parity checks.
+  #[cfg(test)]
+  fn cut_cost_oracle(&self) -> u64 {
     self.dirty.iter().fold(0u64, |cost, page| {
-      cost.saturating_add(
-        self
-          .committed
-          .get(page)
-          .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
-      )
+      cost.saturating_add(committed_len_in(&self.committed, page))
     })
   }
 
-  /// The mean bytes of an entry of `page`'s committed piece (its bytes over its count), none for a page no cut
-  /// committed: what one change there is counted as ([`Encoder::changed`]).
-  fn committed_entry_bytes(&self, page: (Family, Page)) -> u64 {
-    let Some(bytes) = self.committed.get(&page) else {
-      return 0;
-    };
-    let count = bytes
-      .get(1..PAGE_HEAD)
-      .and_then(|count| count.try_into().ok())
-      .map_or(0, u32::from_le_bytes);
-    u64::try_from(bytes.len())
-      .unwrap_or(u64::MAX)
-      .checked_div(u64::from(count))
-      .unwrap_or(0)
+  /// Reference recomputation of [`Encoder::in_flight_left`] for oracle parity checks.
+  #[cfg(test)]
+  fn in_flight_left_oracle(&self, page_bytes: u64) -> u64 {
+    self.cut.as_ref().map_or(0, |cut| {
+      cut.remaining.iter().fold(0u64, |left, page| {
+        left.saturating_add(committed_len_in(&self.committed, page).max(page_bytes))
+      })
+    })
   }
 
   /// Whether pages are dirty and no cut is in flight or due: a publication now carries the committed cut again, and
@@ -1015,11 +1124,13 @@ impl Encoder {
       return None;
     }
     let remaining = core::mem::take(&mut self.dirty);
+    self.dirty_cost = 0;
     let pages: Vec<(Family, Page)> = remaining.iter().copied().collect();
     self.asked = false;
     self.changed = 0;
     self.cut = Some(Cut {
       remaining,
+      left_cache: core::cell::Cell::new(None),
       marked: core::mem::take(&mut self.dirty_marks),
       generation,
       begun_at: self.turns,
@@ -1064,7 +1175,7 @@ impl Encoder {
   /// on, whether a publication is owed, the turns since the cut in flight began (none without one), and the turns run.
   pub(crate) fn catch_up_reading(&self) -> (bool, bool, Option<u64>, u64) {
     (
-      self.catching_up,
+      self.catching_up.is_some(),
       self.owed.is_some(),
       self
         .cut
@@ -1113,7 +1224,7 @@ impl Encoder {
       stopped
     };
     while spent < limit {
-      let Some((family, page)) = self.cut.as_mut().and_then(|cut| cut.remaining.pop_first()) else {
+      let Some((family, page)) = self.pop_next_cut_page() else {
         break;
       };
       // Changed only where its committed piece says (A-930): appended to, or cut from, the piece; else re-encoded whole,
@@ -1178,6 +1289,19 @@ impl Encoder {
       allocated: u64::try_from(allocated).unwrap_or(u64::MAX),
       encoded_by_family: by_family,
     }
+  }
+
+  /// Pops the next page from the cut in flight and decrements [`Cut::left_cache`] incrementally when populated.
+  fn pop_next_cut_page(&mut self) -> Option<(Family, Page)> {
+    let cut = self.cut.as_mut()?;
+    let key = cut.remaining.pop_first()?;
+    if let Some((cached_pb, cached_left)) = cut.left_cache.get() {
+      let weight = committed_len_in(&self.committed, &key).max(cached_pb);
+      cut
+        .left_cache
+        .set(Some((cached_pb, cached_left.saturating_sub(weight))));
+    }
+    Some(key)
   }
 
   /// Where `page` of `family` changed since the committed cut, measured against its committed piece (A-930): the
@@ -1401,7 +1525,7 @@ impl Encoder {
       .or_default()
       .replace(page, pages.iter().copied());
     // A change since the cut marked the page for the next cut; split, its pages are marked whole in its place.
-    if pages != [page] && self.dirty.remove(&key) {
+    if pages != [page] && self.remove_dirty(&key) {
       self.dirty_marks.remove(&key);
       self.dirty_whole(family, &pages);
     }
@@ -1461,7 +1585,7 @@ impl Encoder {
       .or_default()
       .replace(page, planned.into_iter().map(|(page, _)| page));
     // A change since the cut marked the page for the next cut; split, its halves are marked whole in its place.
-    if !split.is_empty() && self.dirty.remove(&(family, page)) {
+    if !split.is_empty() && self.remove_dirty(&(family, page)) {
       self.dirty_marks.remove(&(family, page));
       self.dirty_whole(family, &split);
     }
@@ -1471,7 +1595,7 @@ impl Encoder {
   /// Marks `pages` of `family` dirty whole: each re-encoded whole in the next cut, never appended.
   fn dirty_whole(&mut self, family: Family, pages: &[Page]) {
     for page in pages {
-      self.dirty.insert((family, *page));
+      let _ = self.insert_dirty((family, *page));
       self.dirty_marks.insert((family, *page), Marked::Whole);
     }
   }
@@ -1528,8 +1652,7 @@ impl Encoder {
         self.pending.insert((family, *into), bytes);
         self.note_last((family, *into), entries);
         encoded.push((family, *into));
-      } else if let Some(cut) = self.cut.as_mut() {
-        cut.remaining.insert((family, *into));
+      } else if self.push_cut_page((family, *into)) {
         back = back.saturating_add(1);
       }
     }
@@ -1542,7 +1665,7 @@ impl Encoder {
       .replace(page, pages.iter().copied());
     // A change since the cut marked the page for the next cut, or first dirtied it in a pause: its pages take its place,
     // whole.
-    if self.dirty.remove(&(family, page)) {
+    if self.remove_dirty(&(family, page)) {
       self.dirty_marks.remove(&(family, page));
       self.dirty_whole(family, &pages);
     }
@@ -1551,6 +1674,51 @@ impl Encoder {
       *bound = bound.saturating_add(back.saturating_mul(2));
     }
     (kept, encoded_len)
+  }
+
+  /// Inserts `key` into the cut in flight and increments [`Cut::left_cache`] when populated. Returns `true` while a cut
+  /// is in flight (matching `split_at_stop`'s owed-bound accounting).
+  fn push_cut_page(&mut self, key: (Family, Page)) -> bool {
+    let Some(cut) = self.cut.as_mut() else {
+      return false;
+    };
+    if cut.remaining.insert(key)
+      && let Some((cached_pb, cached_left)) = cut.left_cache.get()
+    {
+      let weight = committed_len_in(&self.committed, &key).max(cached_pb);
+      cut
+        .left_cache
+        .set(Some((cached_pb, cached_left.saturating_add(weight))));
+    }
+    true
+  }
+
+  /// Applies one pending page update into [`Encoder::committed`] and keeps [`Encoder::dirty_cost`] exact if the page is
+  /// also marked dirty for the next cut.
+  fn apply_committed_page(&mut self, page: (Family, Page), bytes: Option<Vec<u8>>) {
+    let (old_len, new_len) = match bytes {
+      Some(bytes) => {
+        let new_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let old_len = self
+          .committed
+          .insert(page, bytes)
+          .map_or(0, |old| u64::try_from(old.len()).unwrap_or(u64::MAX));
+        (old_len, new_len)
+      }
+      None => {
+        let old_len = self
+          .committed
+          .remove(&page)
+          .map_or(0, |old| u64::try_from(old.len()).unwrap_or(u64::MAX));
+        (old_len, 0)
+      }
+    };
+    if self.dirty.contains(&page) {
+      self.dirty_cost = self
+        .dirty_cost
+        .saturating_sub(old_len)
+        .saturating_add(new_len);
+    }
   }
 
   /// The pages a publication carries, where the cut is wholly encoded ([`Encoder::complete`]): each page re-encoded
@@ -1604,14 +1772,7 @@ impl Encoder {
     let generation = self.cut.take().map(|cut| cut.generation);
     let mut lasts = core::mem::take(&mut self.pending_last);
     for (page, bytes) in core::mem::take(&mut self.pending) {
-      match bytes {
-        Some(bytes) => {
-          self.committed.insert(page, bytes);
-        }
-        None => {
-          self.committed.remove(&page);
-        }
-      }
+      self.apply_committed_page(page, bytes);
       match lasts.remove(&page) {
         Some(last) => {
           self.committed_last.insert(page, last);
@@ -1683,20 +1844,36 @@ impl Encoder {
     (self.turns, self.dirty.len().saturating_add(cut), self.owed)
   }
 
-  /// Notes a task encoding on, where none is: whether this one is to start it.
-  pub(crate) fn start_catching_up(&mut self) -> bool {
-    !core::mem::replace(&mut self.catching_up, true)
+  /// Test support: active ownership token of the live `image_catch_up` task, if any.
+  #[cfg(test)]
+  pub(crate) fn catch_up_token(&self) -> Option<u64> {
+    self.catching_up
   }
 
-  /// Notes the catching-up task ended.
-  pub(crate) fn stop_catching_up(&mut self) {
-    self.catching_up = false;
+  /// Notes a task encoding on where none is, returning its unique ownership token (`None` if one is already running).
+  pub(crate) fn start_catching_up(&mut self) -> Option<u64> {
+    if self.catching_up.is_some() {
+      return None;
+    }
+    let token = self.catch_up_next;
+    self.catch_up_next = token.wrapping_add(1);
+    self.catching_up = Some(token);
+    Some(token)
   }
 
-  /// Whether a publication is owed and no task is encoding on to make it: a catch-up whose publication was refused, or
-  /// whose task could not be spawned, which the shard's sweep begins again (`content_holder::image_retry_owed`).
+  /// Notes the catching-up task owning `token` ended; ignores stale tokens so an old task can never clear a successor.
+  pub(crate) fn stop_catching_up(&mut self, token: u64) -> bool {
+    if self.catching_up != Some(token) {
+      return false;
+    }
+    self.catching_up = None;
+    true
+  }
+
+  /// Whether a publication is owed (or an unowed cut was left in flight by a refused publication) and no task is
+  /// encoding on to make it, which the shard's sweep begins again (`content_holder::image_retry_owed`).
   pub(crate) fn owed_unattended(&self) -> bool {
-    self.owed.is_some() && !self.catching_up
+    (self.owed.is_some() || self.cut.is_some()) && self.catching_up.is_none()
   }
 }
 
@@ -2445,9 +2622,39 @@ mod tests {
     encoder.mark(Family::Windows, [7u64]);
     encoder.ask();
     assert!(encoder.begin(1).is_some(), "a cut begun");
-    assert!(encoder.start_catching_up(), "a catch-up noted");
+    assert!(encoder.start_catching_up().is_some(), "a catch-up noted");
     let _lag = encoder.skipped();
     assert_eq!(encoder.catch_up_reading(), (true, true, Some(0), 0));
+  }
+
+  /// A-870 piece 2 / AC-9.2 (§3 cancellation safety by construction): `Encoder::start_catching_up` issues a unique
+  /// ownership token per task, and `Encoder::stop_catching_up` clears `catching_up` only for the active owner's token.
+  /// Do: acquire a first token, verify a duplicate start is refused, release with the first token, acquire a second
+  /// token, then attempt to stop with the stale first token. Expect: the stale stop returns `false` and leaves the
+  /// successor task's ownership intact; stopping with the second token returns `true` and clears ownership.
+  #[test]
+  fn a_stale_catch_up_token_cannot_clear_a_successor_tasks_ownership() {
+    let mut encoder = Encoder::default();
+    let first = encoder.start_catching_up().expect("first catch-up token");
+    assert!(
+      encoder.start_catching_up().is_none(),
+      "duplicate catch-up start refused while first owns it"
+    );
+    assert!(encoder.stop_catching_up(first), "owner token releases flag");
+    let second = encoder
+      .start_catching_up()
+      .expect("successor catch-up token");
+    assert_ne!(first, second, "distinct generation tokens");
+    assert!(
+      !encoder.stop_catching_up(first),
+      "stale token must never clear a newer catch-up task's ownership"
+    );
+    assert!(
+      encoder.catch_up_reading().0,
+      "successor catch-up remains active after stale stop"
+    );
+    assert!(encoder.stop_catching_up(second), "successor token releases");
+    assert!(!encoder.catch_up_reading().0);
   }
 
   /// The held frees at a borrow's end counted (`content_holder::note_held_at_borrow`, item 2's reading). Do: on a
@@ -2802,20 +3009,21 @@ mod tests {
     let window = daemon.spin_window_ns().unwrap_or(u64::MAX);
     let mut step_cpu = 0u64;
     let (ids, batch) = stretched_objects(&daemon, &mut step_cpu);
-    let (spent_before, begun, granule) = stretched_step(&daemon, &mut step_cpu, |state| {
-      crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(LOADED_PAGE));
-      let _ = let_go_and_note(state, (0, ENTRIES));
-      let before = stretched_spent(state);
-      // The test's wakes alone drive this cut (and the borrows' own ends, `content_holder::borrow_closed`): a catch-up
-      // noted running, so its publication spawns no task to race them between the scene's borrows.
-      let _noted = state.image_encoder.start_catching_up();
-      crate::verbs::publish_shard(state).unwrap();
-      let begun = state
-        .image_encoder
-        .cut_in_flight()
-        .map(|(generation, _)| generation);
-      (before, begun, state.store.content.arena().granule())
-    });
+    let (spent_before, begun, granule, catch_up_token) =
+      stretched_step(&daemon, &mut step_cpu, |state| {
+        crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(LOADED_PAGE));
+        let _ = let_go_and_note(state, (0, ENTRIES));
+        let before = stretched_spent(state);
+        // The test's wakes alone drive this cut (and the borrows' own ends, `content_holder::borrow_closed`): a catch-up
+        // noted running, so its publication spawns no task to race them between the scene's borrows.
+        let token = state.image_encoder.start_catching_up();
+        crate::verbs::publish_shard(state).unwrap();
+        let begun = state
+          .image_encoder
+          .cut_in_flight()
+          .map(|(generation, _)| generation);
+        (before, begun, state.store.content.arena().granule(), token)
+      });
     let (mut most, mut wakes) = (0u64, 0u64);
     for released in ids.chunks(batch) {
       let released = released.to_vec();
@@ -2847,7 +3055,9 @@ mod tests {
     }
     let cut = stretched_step(&daemon, &mut step_cpu, move |state| {
       crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
-      state.image_encoder.stop_catching_up();
+      if let Some(token) = catch_up_token {
+        let _ = state.image_encoder.stop_catching_up(token);
+      }
       stretched_spent(state).saturating_sub(spent_before)
     });
     daemon.stop();
@@ -4499,6 +4709,26 @@ mod tests {
       }
     }
 
+    /// Verifies that the encoder's incremental `dirty_cost` and `Cut::left_cache` match full recomputation at `step`.
+    fn check_cost_caches(&mut self, state: &crate::state::ShardState, step: usize) {
+      let cached_cost = state.image_encoder.cut_cost();
+      let oracle_cost = state.image_encoder.cut_cost_oracle();
+      if cached_cost != oracle_cost {
+        self.found.push(format!(
+          "step {step}: incremental dirty_cost {cached_cost} drifted from oracle {oracle_cost}"
+        ));
+      }
+      let page_size =
+        u64::try_from(crate::content_holder::image_page_bytes(state)).unwrap_or(u64::MAX);
+      let cached_left = state.image_encoder.in_flight_left(page_size);
+      let oracle_left = state.image_encoder.in_flight_left_oracle(page_size);
+      if cached_left != oracle_left {
+        self.found.push(format!(
+          "step {step}: cached in_flight_left {cached_left} drifted from oracle {oracle_left}"
+        ));
+      }
+    }
+
     /// The checks at `step` (module test docs): the image a restart reads is the last carried cut, entry for entry; no
     /// window it names has its block held by another window now; the owed publication's lag within its bound.
     fn check(&mut self, state: &mut crate::state::ShardState, step: usize) {
@@ -4536,6 +4766,7 @@ mod tests {
         }
       }
       let (turns, dirty, owed) = state.image_encoder.progress();
+      self.check_cost_caches(state, step);
       match owed {
         None => self.paused = None,
         Some((since, bound)) => {
@@ -4900,6 +5131,324 @@ mod tests {
     assert!(
       deferred > 0,
       "no cut's commit stopped the chain: A-930's cadence never ran"
+    );
+  }
+
+  /// Shape: committed pages held in the work-count test (same order as a whole-history push).
+  const LARGE_HELD_PAGES: u64 = 4_096;
+  /// Shape: pages already dirty when a small delta is drained repeatedly.
+  const LARGE_DIRTY_PAGES: u64 = 1_024;
+  /// Shape: repeated drain/cadence/borrow probes run against the large held image.
+  const WORK_PROBES: usize = 40;
+  /// Shape: sequential coordinates marked in one page run (e.g. a batch of `Windows` or `Aways`).
+  const SEQUENTIAL_DELTA: u64 = 256;
+
+  /// Builds a restored [`Encoder`] with [`LARGE_HELD_PAGES`] committed pages of `page_size` bytes each at `depth`,
+  /// with the first [`LARGE_DIRTY_PAGES`] marked dirty.
+  fn large_dirty_encoder(depth: u8, page_size: usize) -> Encoder {
+    let shift = 64 - u32::from(depth);
+    let pages: Vec<((Family, Page), Vec<u8>)> = (0..LARGE_HELD_PAGES)
+      .map(|at| {
+        let page = Page {
+          depth,
+          start: at << shift,
+        };
+        let mut bytes = vec![0u8; page_size];
+        bytes[0] = PAGE_VERSION;
+        bytes[1..5].copy_from_slice(&4u32.to_le_bytes());
+        ((Family::Windows, page), bytes)
+      })
+      .collect();
+    let mut encoder = Encoder::restored(pages);
+    encoder.mark(
+      Family::Windows,
+      (0..LARGE_DIRTY_PAGES).map(|at| at << shift),
+    );
+    encoder
+  }
+
+  /// Runs [`WORK_PROBES`] cadence/drain probes on `encoder`, verifying `cut_cost` equals `expected_cost` with zero
+  /// committed-table scans and verifying non-vacuity via `cut_cost_oracle` (which must probe once per dirty page).
+  /// Returns the recorded `CUT_COST_PROBES` from the `WORK_PROBES` steady-state calls.
+  fn probe_cut_cost_work(encoder: &mut Encoder, expected_cost: u64) -> usize {
+    CUT_COST_PROBES.with(|count| count.set(0));
+    for step in 0..WORK_PROBES {
+      encoder.hold(u64::try_from(step).unwrap());
+      assert_eq!(encoder.cut_cost(), expected_cost, "exact dirty cost");
+      let _ = (encoder.due(), encoder.deferred());
+    }
+    let steady_probes = CUT_COST_PROBES.with(core::cell::Cell::get);
+    CUT_COST_PROBES.with(|count| count.set(0));
+    assert_eq!(
+      encoder.cut_cost_oracle(),
+      expected_cost,
+      "oracle cut_cost matches independent reference"
+    );
+    let oracle_probes = CUT_COST_PROBES.with(core::cell::Cell::get);
+    assert_eq!(
+      oracle_probes,
+      usize::try_from(LARGE_DIRTY_PAGES).unwrap(),
+      "non-vacuity: committed_len_in scan in cut_cost_oracle must move CUT_COST_PROBES once per dirty page"
+    );
+    steady_probes
+  }
+
+  /// A-870 piece 2 / A-930 / AC-0.10 / AC-9.2 (non-vacuity work-count gate): draining a small or empty delta over a
+  /// large held image with many dirty pages must do O(delta) work, not O(|dirty| log |committed|) or
+  /// O(|remaining| log |committed|) scans. Do: restore an encoder holding [`LARGE_HELD_PAGES`] committed pages, dirty
+  /// [`LARGE_DIRTY_PAGES`] of them, call `hold`/`due`/`deferred` [`WORK_PROBES`] times, verify non-vacuity via
+  /// `cut_cost_oracle`, mark 1 coordinate and a sequential batch of [`SEQUENTIAL_DELTA`] coordinates in one page, then
+  /// begin a cut and call `in_flight_left` [`WORK_PROBES`] times. Expect: `cut_cost` and `in_flight_left` match
+  /// independent reference sums byte-for-byte; `CUT_COST_PROBES == 0` across all [`WORK_PROBES`] probes while
+  /// `cut_cost_oracle()` moves `CUT_COST_PROBES` by [`LARGE_DIRTY_PAGES`] (non-vacuity);
+  /// `IN_FLIGHT_LEFT_PROBES <= LARGE_DIRTY_PAGES + 2` (at most one initial scan across all [`WORK_PROBES`] calls),
+  /// `PAGE_OF_LOOKUPS <= 2` for the sequential batch, and `DIRECTORY_PAGES_COPIED == 0`.
+  #[test]
+  fn draining_a_small_delta_over_a_large_held_image_does_delta_work_not_held_scans() {
+    /// Shape: directory depth for the work-count test's restored pages (`2^12 = 4,096` pages).
+    const DEPTH: u8 = 12;
+    /// Shape: committed byte length per restored page in the work-count test.
+    const PAGE_SIZE: usize = 128;
+    /// Shape: page byte cap passed to `in_flight_left` in the work-count test.
+    const PAGE_LIMIT: u64 = 4096;
+    let shift = 64 - u32::from(DEPTH);
+    let mut encoder = large_dirty_encoder(DEPTH, PAGE_SIZE);
+
+    DIRECTORY_PAGES_COPIED.with(|count| count.set(0));
+    let expected_cost = LARGE_DIRTY_PAGES * u64::try_from(PAGE_SIZE).unwrap();
+    let cost_probes = probe_cut_cost_work(&mut encoder, expected_cost);
+
+    encoder.mark(Family::Windows, [LARGE_DIRTY_PAGES << shift]);
+    assert_eq!(
+      encoder.cut_cost(),
+      (LARGE_DIRTY_PAGES + 1) * u64::try_from(PAGE_SIZE).unwrap(),
+      "dirty cost updated incrementally on mark"
+    );
+    PAGE_OF_LOOKUPS.with(|count| count.set(0));
+    let run_start = (LARGE_DIRTY_PAGES + 1) << shift;
+    encoder.mark(Family::Windows, run_start..run_start + SEQUENTIAL_DELTA);
+    let seq_lookups = PAGE_OF_LOOKUPS.with(core::cell::Cell::get);
+
+    encoder.ask();
+    let begun = encoder.begin(1).expect("cut begun");
+    assert_eq!(begun.len(), usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap());
+    assert_eq!(encoder.cut_cost(), 0, "dirty cost resets to 0 on begin");
+    IN_FLIGHT_LEFT_PROBES.with(|count| count.set(0));
+    let expected_left = (LARGE_DIRTY_PAGES + 2) * PAGE_LIMIT;
+    for _ in 0..WORK_PROBES {
+      assert_eq!(encoder.in_flight_left(PAGE_LIMIT), expected_left);
+    }
+    let left_probes = IN_FLIGHT_LEFT_PROBES.with(core::cell::Cell::get);
+    let copied = DIRECTORY_PAGES_COPIED.with(core::cell::Cell::get);
+
+    assert_eq!(
+      cost_probes, 0,
+      "cut_cost scanned committed {cost_probes} times across {WORK_PROBES} drains (must be O(1))"
+    );
+    assert!(
+      left_probes <= usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap(),
+      "in_flight_left scanned {left_probes} times across {WORK_PROBES} calls (must cache O(1) after initial fill)"
+    );
+    assert!(
+      seq_lookups <= 2,
+      "sequential mark of {SEQUENTIAL_DELTA} coordinates in one page called page_of {seq_lookups} times"
+    );
+    assert_eq!(copied, 0, "directory copied {copied} pages");
+  }
+
+  /// Prepares an unowed wholly-encoded cut in flight on `state` with held granule frees (`held_now > 0`), simulating a
+  /// publication that began a cut in `image_turn` and returned `Err` before `image_committed`.
+  fn setup_unowed_in_flight_cut(state: &mut crate::state::ShardState) {
+    let ids = put_objects(state, (0, ENTRIES / 4));
+    state.image_encoder.ask();
+    while !crate::content_holder::image_turn(state).caught_up {}
+    crate::verbs::publish_shard(state).unwrap();
+
+    let granule_ids = granule_objects(state, (ENTRIES / 4, STARVED_BATCH * 4));
+    state.image_encoder.ask();
+    while !crate::content_holder::image_turn(state).caught_up {}
+    crate::verbs::publish_shard(state).unwrap();
+
+    let every_other: Vec<slates_vcs::ContentId> = ids.iter().step_by(2).copied().collect();
+    let_go(state, &every_other);
+    state.image_encoder.ask();
+    while !crate::content_holder::image_turn(state).caught_up {}
+    assert!(state.image_encoder.cut_is_in_flight());
+    assert!(!state.image_encoder.owed());
+
+    let_go(state, &granule_ids);
+    assert!(crate::content_holder::held_now(state) > 0);
+  }
+
+  /// Drains all owed cuts on `state` via `image_catch_up_step`.
+  fn drain_owed_steps(state: &mut crate::state::ShardState) {
+    while state.image_encoder.owed() {
+      let _ = crate::content_holder::image_catch_up_step(state);
+    }
+  }
+
+  /// Recovers an unowed cut via `image_retry_owed`, flushes owed frees through a lend + publish, and returns
+  /// `(committed_equals_shard, held_after)`.
+  fn recover_unowed_cut_and_flush(state: &mut crate::state::ShardState) -> (bool, u64) {
+    assert!(
+      crate::content_holder::image_retry_owed(state),
+      "retry_owed adopts the unowed cut in flight"
+    );
+    drain_owed_steps(state);
+    state.purge_seen_allocations = state.store.content.arena().allocations();
+    let _ = crate::content_holder::image_retry_owed(state);
+    drain_owed_steps(state);
+    let committed = crate::verbs::committed_held(state)
+      .map(|held| crate::content_holder::paged_entries_of(&held));
+    let equal = committed == Some(crate::content_holder::paged_entries_now(state));
+    assert_eq!(
+      crate::content_holder::held_parts(state).1,
+      0,
+      "no chunks remain held for the cut once recovered"
+    );
+    crate::vcs_store::within_budget(state, 0, |_| ());
+    crate::verbs::publish_shard(state).unwrap();
+    drain_owed_steps(state);
+    (equal, crate::content_holder::held_now(state))
+  }
+
+  /// A-870 piece 2 / F2 / A-930 / AC-0.10 / AC-9.2: an unowed cut in flight (whether from a refused publication or a
+  /// stale catch-up wake) must NEVER spin `borrow_closed` on every subsequent read-only borrow, and MUST be adopted
+  /// and committed by `image_retry_owed` with full recovery and held-frees parity. Do: put and publish objects, let
+  /// half go, begin a cut via `image_turn` without marking `owed` (matching a publish that failed after `image_turn`),
+  /// free granule objects so `held_now > in_flight_left`, run 50 read-only `borrow_closed` calls, then run
+  /// `image_retry_owed` and drain to completion. Expect: 0 `IMAGE_CUT_PAID_SLICES` and 0 `IMAGE_TURNS` during the 50
+  /// read-only borrows, `owed_unattended() == true` so the sweep schedules recovery, and after `image_retry_owed` +
+  /// catch-up the cut commits with exact recovery parity and `held_now == 0`.
+  #[test]
+  fn an_unowed_cut_in_flight_does_not_spin_borrow_closed_and_recovers_on_retry() {
+    /// Shape: read-only shard borrows closed after an unowed cut is left in flight.
+    const READ_BORROWS: usize = 50;
+    let (paid_during_reads, turns_during_reads, unattended, recovered_equal, held_after) =
+      crate::daemon::audit_on_shard(|state| {
+        crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(STARVED_PAGE));
+        setup_unowed_in_flight_cut(state);
+        let counted = |state: &crate::state::ShardState, name: &str| {
+          state.refusals.get(name).copied().unwrap_or(0)
+        };
+        let paid_before = counted(state, crate::content_holder::IMAGE_CUT_PAID_SLICES);
+        let turns_before = counted(state, crate::content_holder::IMAGE_TURNS);
+        for _ in 0..READ_BORROWS {
+          crate::content_holder::borrow_closed(state);
+        }
+        let paid_during =
+          counted(state, crate::content_holder::IMAGE_CUT_PAID_SLICES) - paid_before;
+        let turns_during = counted(state, crate::content_holder::IMAGE_TURNS) - turns_before;
+        let unattended = state.image_encoder.owed_unattended();
+        let (equal, held_after) = recover_unowed_cut_and_flush(state);
+        crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+        (paid_during, turns_during, unattended, equal, held_after)
+      });
+    assert_eq!(
+      paid_during_reads, 0,
+      "borrow_closed spun {paid_during_reads} paid slices across {READ_BORROWS} read borrows"
+    );
+    assert_eq!(
+      turns_during_reads, 0,
+      "borrow_closed ran {turns_during_reads} wasted turns across {READ_BORROWS} read borrows"
+    );
+    assert!(
+      unattended,
+      "unowed in-flight cut must report owed_unattended so idle_sweep recovers it"
+    );
+    assert!(
+      recovered_equal,
+      "recovered committed image must equal shard entries after retry"
+    );
+    assert_eq!(
+      held_after, 0,
+      "all held frees released once recovered cut commits"
+    );
+  }
+
+  /// A-870 piece 2 / F2 / A-930 / AC-0.10 / AC-9.2: when a spawned `image_catch_up` task is yielded while
+  /// `borrow_closed` completes and commits the owed cut, `catching_up` must stay owned by that live task (preventing
+  /// duplicate spawns), and when the task next wakes with `owed == false` and dirty pages `due == true`,
+  /// `image_catch_up_task_slice` must release `catching_up` for its token and exit without starting an orphaned
+  /// unowed cut.
+  #[test]
+  fn a_stale_catch_up_wake_after_a_cut_commits_does_not_orphan_a_cut_or_spin_borrow_closed() {
+    /// Shape: read-only shard borrows closed after the stale catch-up wake exits.
+    const READ_BORROWS: usize = 50;
+    let (still_catching_after_borrow, keep_going, catching_after_wake, in_flight_after_wake, paid) =
+      crate::daemon::audit_on_shard(|state| {
+        crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(STARVED_PAGE));
+        let _begun = starved_cut(state);
+        assert!(state.image_encoder.owed(), "cut 1 owed");
+        let token = state
+          .image_encoder
+          .catch_up_token()
+          .expect("starved_cut spawned catch-up task");
+
+        // `borrow_closed` pays for and commits Cut #1 while the spawned catch-up task is yielded.
+        let objects = granule_objects(state, (ENTRIES, LENT_STEP_OBJECTS));
+        let_go(state, &objects);
+        crate::content_holder::borrow_closed(state);
+        while state.image_encoder.owed() {
+          let _ = crate::content_holder::image_catch_up_step(state);
+        }
+        let still_catching = state.image_encoder.catch_up_reading().0;
+        assert!(!state.image_encoder.cut_is_in_flight(), "cut 1 committed");
+
+        // Subsequent mutations dirty pages and hold frees so `due() == true` while `owed() == false`.
+        let more = granule_objects(state, (ENTRIES + LENT_STEP_OBJECTS, STARVED_BATCH * 4));
+        crate::verbs::publish_shard(state).unwrap();
+        while state.image_encoder.owed() {
+          let _ = crate::content_holder::image_catch_up_step(state);
+        }
+        let_go(state, &more);
+        crate::content_holder::image_drain(state);
+        assert!(state.image_encoder.due(), "dirty pages are due");
+        assert!(!state.image_encoder.owed(), "no publication is owed");
+
+        // The stale `image_catch_up` task wakes from `yield_now().await`.
+        let keep_going = crate::content_holder::image_catch_up_task_slice(state, token);
+        let catching_after = state.image_encoder.catch_up_reading().0;
+        let in_flight_after = state.image_encoder.cut_is_in_flight();
+
+        let paid_before = state
+          .refusals
+          .get(crate::content_holder::IMAGE_CUT_PAID_SLICES)
+          .copied()
+          .unwrap_or(0);
+        for _ in 0..READ_BORROWS {
+          crate::content_holder::borrow_closed(state);
+        }
+        let paid_after = state
+          .refusals
+          .get(crate::content_holder::IMAGE_CUT_PAID_SLICES)
+          .copied()
+          .unwrap_or(0);
+        crate::content_holder::TEST_PAGE_BYTES.with(|bytes| bytes.set(0));
+        (
+          still_catching,
+          keep_going,
+          catching_after,
+          in_flight_after,
+          paid_after - paid_before,
+        )
+      });
+    assert!(
+      still_catching_after_borrow,
+      "borrow_closed must not clear catching_up owned by a live image_catch_up task"
+    );
+    assert!(!keep_going, "stale catch-up wake must exit immediately");
+    assert!(
+      !catching_after_wake,
+      "exiting catch-up task must release catching_up"
+    );
+    assert!(
+      !in_flight_after_wake,
+      "stale catch-up wake must not begin an orphaned unowed cut"
+    );
+    assert_eq!(
+      paid, 0,
+      "read borrows after stale wake must run 0 paid slices"
     );
   }
 }

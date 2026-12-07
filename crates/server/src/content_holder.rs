@@ -794,41 +794,85 @@ fn away_entries(
   more
 }
 
-/// The coordinates of `family`'s entries kept or let go since the last committed publication: the pages a delta
-/// re-encodes lie there (A-870 piece 1).
-fn changed_coordinates(state: &ShardState, family: crate::image_pages::Family) -> Vec<u64> {
+/// Drains the chunk windows' changed handles into the encoder, skipping work when none changed.
+fn drain_windows(state: &mut ShardState) {
+  let ShardState {
+    vcs_stores,
+    image_encoder,
+    ..
+  } = state;
+  let Some(windows) = crate::vcs_store::chunk_windows_mut(vcs_stores) else {
+    return;
+  };
+  let handles = windows.changed_handles();
+  if handles.is_empty() {
+    return;
+  }
+  image_encoder.mark(crate::image_pages::Family::Windows, handles);
+  windows.clear_changes();
+}
+
+/// Drains the content store's changed lists, names and let-go numbers into the encoder in one pass (calling
+/// `ContentStore::changes` once instead of once per family), skipping `clear_changes` when none changed.
+fn drain_content(state: &mut ShardState) {
   use crate::image_pages::Family;
-  let content = state.vcs_stores.content();
-  match family {
-    Family::Windows => crate::vcs_store::chunk_windows(&state.vcs_stores)
-      .map(|windows| windows.changed_handles())
-      .unwrap_or_default(),
-    Family::Lists => content.map_or_else(Vec::new, |content| {
-      content
-        .changes()
-        .0
+  let ShardState {
+    vcs_stores,
+    image_encoder,
+    ..
+  } = state;
+  let Some(content) = vcs_stores.content_mut() else {
+    return;
+  };
+  let mut drained = false;
+  {
+    let (lists, names) = content.changes();
+    if !lists.is_empty() {
+      image_encoder.mark(
+        Family::Lists,
+        lists.iter().map(|(identity, _)| coordinate_of(identity)),
+      );
+      drained = true;
+    }
+    if !names.is_empty() {
+      image_encoder.mark(
+        Family::Names,
+        names.iter().map(|(identity, _)| coordinate_of(identity)),
+      );
+      drained = true;
+    }
+  }
+  // The Aways family's coordinates are let-go numbers (A-923).
+  let aways = content.away_changes();
+  if !aways.is_empty() {
+    image_encoder.mark(Family::Aways, aways);
+    drained = true;
+  }
+  if drained {
+    content.clear_changes();
+  }
+}
+
+/// Drains homes' changed region holds and landed records into the encoder, skipping work when empty.
+fn drain_homes(state: &mut ShardState) {
+  use crate::image_pages::Family;
+  let region = crate::vcs_store::homes::region_changes();
+  if !region.is_empty() {
+    state.image_encoder.mark(
+      Family::RegionHolds,
+      region.iter().map(|(identity, _)| coordinate_of(identity)),
+    );
+    crate::vcs_store::homes::region_changes_committed();
+  }
+  let landed = crate::vcs_store::homes::landed_changes();
+  if !landed.is_empty() {
+    state.image_encoder.mark(
+      Family::Landed,
+      landed
         .iter()
-        .map(|(identity, _)| coordinate_of(identity))
-        .collect()
-    }),
-    Family::Names => content.map_or_else(Vec::new, |content| {
-      content
-        .changes()
-        .1
-        .iter()
-        .map(|(identity, _)| coordinate_of(identity))
-        .collect()
-    }),
-    // The Aways family's coordinates are let-go numbers (A-923).
-    Family::Aways => content.map_or_else(Vec::new, slates_vcs::ContentStore::away_changes),
-    Family::RegionHolds => crate::vcs_store::homes::region_changes()
-      .iter()
-      .map(|(identity, _)| coordinate_of(identity))
-      .collect(),
-    Family::Landed => crate::vcs_store::homes::landed_changes()
-      .iter()
-      .map(|(identity, _, _)| coordinate_of(identity))
-      .collect(),
+        .map(|(identity, _, _)| coordinate_of(identity)),
+    );
+    crate::vcs_store::homes::landed_changes_committed();
   }
 }
 
@@ -1205,25 +1249,90 @@ pub(crate) fn image_committed(state: &mut ShardState, carried: bool) {
   }
   let lag = state.image_encoder.skipped();
   state.count_max(IMAGE_LONGEST_LAG, lag);
-  if state.image_encoder.start_catching_up() {
-    let started = slates_rt::futures::spawn(image_catch_up()).and_then(slates_rt::futures::detach);
-    if started.is_err() {
-      state.image_encoder.stop_catching_up();
-      state.count(IMAGE_CATCH_UP_REFUSED, 1);
+  spawn_catch_up(state, None);
+}
+
+/// Spawns [`image_catch_up`] if none is already live on this shard; records `on_started` when spawned, or releases
+/// `catching_up` for that token and counts [`IMAGE_CATCH_UP_REFUSED`] if the runtime refuses the spawn.
+fn spawn_catch_up(state: &mut ShardState, on_started: Option<&'static str>) {
+  let Some(token) = state.image_encoder.start_catching_up() else {
+    return;
+  };
+  let started =
+    slates_rt::futures::spawn(image_catch_up(token)).and_then(slates_rt::futures::detach);
+  if started.is_ok() {
+    if let Some(counter) = on_started {
+      state.count(counter, 1);
+    }
+  } else {
+    let _ = state.image_encoder.stop_catching_up(token);
+    state.count(IMAGE_CATCH_UP_REFUSED, 1);
+  }
+}
+
+/// Releases [`crate::image_pages::Encoder::catching_up`] for its exact ownership token if [`image_catch_up`] is dropped
+/// before its loop ends (cancellation safety by construction, §3). A stale token never clears a newer task's ownership,
+/// and any refused borrow or retention check during drop is counted via `with_state_counted`.
+struct CatchUpGuard(Option<u64>);
+
+impl Drop for CatchUpGuard {
+  fn drop(&mut self) {
+    if let Some(token) = self.0.take() {
+      let _ = crate::state::with_state_counted(|state| {
+        let _ = state.image_encoder.stop_catching_up(token);
+      });
     }
   }
 }
 
-/// Encodes a turn at a time, yielding between, until every change is encoded, then publishes the shard (A-870 piece 2):
-/// what a publication that found a change not yet encoded leaves owed. Ends where the shard's state is gone.
-async fn image_catch_up() {
+/// Encodes a turn at a time, yielding between, until no publication is owed or a catch-up publication is refused
+/// (A-870 piece 2): what a publication that found a change not yet encoded leaves owed. Ends where the shard's state is
+/// gone, or once another path (`borrow_closed`, a publication) already committed the owed cut.
+async fn image_catch_up(token: u64) {
+  let mut guard = CatchUpGuard(Some(token));
   loop {
-    let done = crate::state::with_state(image_catch_up_slice);
-    if done != Some(false) {
+    let keep_going =
+      crate::state::with_state_counted(|state| image_catch_up_task_slice(state, token));
+    if keep_going != Some(true) {
+      if keep_going == Some(false) {
+        guard.0 = None;
+      }
       return;
     }
     slates_rt::futures::yield_now().await;
   }
+}
+
+/// One wake of [`image_catch_up`]: exits without starting a new cut if nothing is owed (closing the race where
+/// `borrow_closed` or a publication committed the previous cut while this task was yielded, which previously began an
+/// unowed cut that never published and spun `borrow_closed` on every subsequent borrow). Returns `true` while this task
+/// should yield and continue driving an owed cut, `false` once it has released `catching_up` for `token` and should
+/// exit.
+pub(crate) fn image_catch_up_task_slice(state: &mut ShardState, token: u64) -> bool {
+  if !state.image_encoder.owed() {
+    let _ = state.image_encoder.stop_catching_up(token);
+    return false;
+  }
+  let before = state
+    .refusals
+    .get(IMAGE_CATCH_UP_PUBLISH_REFUSED)
+    .copied()
+    .unwrap_or(0);
+  let ended = image_catch_up_slice(state);
+  if !ended {
+    return true;
+  }
+  let refused = state
+    .refusals
+    .get(IMAGE_CATCH_UP_PUBLISH_REFUSED)
+    .copied()
+    .unwrap_or(0)
+    > before;
+  if !refused && state.image_encoder.owed() {
+    return true;
+  }
+  let _ = state.image_encoder.stop_catching_up(token);
+  false
 }
 
 /// Format: the status counter of catch-up slices a closing borrow ran because the frees held for the cut in flight had
@@ -1275,7 +1384,10 @@ pub(crate) fn charge_held(state: &mut ShardState) {
 /// own chunk store, a placeholder then.
 pub(crate) fn borrow_closed(state: &mut ShardState) {
   charge_held(state);
-  if !state.image_encoder.cut_is_in_flight() || state.vcs_stores.chunks_lent() {
+  if !state.image_encoder.cut_is_in_flight()
+    || !state.image_encoder.owed()
+    || state.vcs_stores.chunks_lent()
+  {
     return;
   }
   let held = held_now(state);
@@ -1323,6 +1435,7 @@ pub(crate) const IMAGE_HELD_PAUSES: &str = "vcs_store.image.held_pauses";
 /// frees counted ([`held_now`], `Encoder::due`), so what is held is at most the free rate times a cut's duration and
 /// the commit gap, both kept bounded so.
 pub(crate) fn image_catch_up_slice(state: &mut ShardState) -> bool {
+  image_drain(state);
   let held = held_now(state);
   let left = state
     .image_encoder
@@ -1333,7 +1446,7 @@ pub(crate) fn image_catch_up_slice(state: &mut ShardState) -> bool {
     .max(held.saturating_sub(left));
   let mut spent = 0u64;
   loop {
-    let (ended, bytes) = image_catch_up_step(state);
+    let (ended, bytes) = image_catch_up_step_inner(state, false);
     if ended {
       return true;
     }
@@ -1346,14 +1459,20 @@ pub(crate) fn image_catch_up_slice(state: &mut ShardState) -> bool {
 
 /// One step of the catch-up ([`image_catch_up`]): a turn, and where the cut is wholly encoded the catch-up's end and its
 /// publication. Whether it ended, and the bytes the turn spent.
+#[cfg(test)]
 pub(crate) fn image_catch_up_step(state: &mut ShardState) -> (bool, u64) {
-  // The turn takes the changes since first (`image_begin`): no drain of its own here.
-  let turned = image_turn(state);
+  image_catch_up_step_inner(state, true)
+}
+
+/// Shared body of [`image_catch_up_step`] and [`image_catch_up_slice`]: drains pending store changes only when `drain`
+/// is true (once per slice, since nothing mutates stores between steps inside one exclusive borrow). Never clears
+/// `catching_up`, which belongs solely to the spawned [`image_catch_up`] task.
+fn image_catch_up_step_inner(state: &mut ShardState, drain: bool) -> (bool, u64) {
+  let turned = image_turn_inner(state, drain);
   if !turned.caught_up {
     // A turn of no bytes popped pages of no entry: the cut's pages are finite, so the slice still ends.
     return (false, turned.bytes.max(1));
   }
-  state.image_encoder.stop_catching_up();
   if state.image_encoder.owed() {
     if catch_up_publication(state).is_err() {
       // Refused (its room, a recovery not complete, …): the publication stays owed, never dropped, and the shard's
@@ -1511,16 +1630,19 @@ pub(crate) const IMAGE_HELD_AT_BORROW_PEAK: &str = "vcs_store.image.held_at_borr
 /// ran while held went from about 313 MB to 3.68 GB, so the drain's own line said nothing of why the cut in flight
 /// was not turned; a borrow ends many times a turn. A line a doubling, so at most the bits of a byte count.
 fn note_held_at_borrow(state: &mut ShardState, held: u64) {
-  let peak = state
-    .refusals
-    .get(IMAGE_HELD_AT_BORROW_PEAK)
-    .copied()
-    .unwrap_or(0);
+  if held == 0 {
+    return;
+  }
   let floor = state.config.copy_slice_bytes();
   if state
     .image_encoder
     .held_log_due(crate::image_pages::HeldLine::Borrow, held, floor)
   {
+    let peak = state
+      .refusals
+      .get(IMAGE_HELD_AT_BORROW_PEAK)
+      .copied()
+      .unwrap_or(0);
     let (catching_up, owed, since_begun, turns) = state.image_encoder.catch_up_reading();
     let idle_ns = slates_rt::futures::now_ns().saturating_sub(state.image_encoder.turned_ns());
     slates_machine::log_line!(
@@ -1530,7 +1652,9 @@ fn note_held_at_borrow(state: &mut ShardState, held: u64) {
       state.partition
     );
   }
-  state.count_max(IMAGE_HELD_AT_BORROW_PEAK, held);
+  if state.image_encoder.note_held_borrow_peak(held) {
+    state.count_max(IMAGE_HELD_AT_BORROW_PEAK, held);
+  }
 }
 
 /// The shard's content arena as a borrow of its state begins ([`note_borrow_held`]): its held frees, and what tells
@@ -1662,34 +1786,27 @@ pub(crate) fn image_retry_owed(state: &mut ShardState) -> bool {
   // push that published nothing held its frees until a ticket (main's 57k at 81950e77c: a held peak of 161,943,552
   // bytes, one idle cut a run).
   image_drain(state);
+  if state.image_encoder.cut_is_in_flight() && !state.image_encoder.owed() {
+    let _ = state.image_encoder.skipped();
+  }
   let idle = state.image_encoder.deferred()
     && state.store.content.arena().allocations() == state.purge_seen_allocations;
   if idle {
     state.image_encoder.ask();
   }
-  if state.image_encoder.can_begin() && image_begin(state) {
+  if state.image_encoder.can_begin() && image_begin_drained(state) {
     let _ = state.image_encoder.skipped();
-    state.count(
-      if idle {
-        IMAGE_IDLE_CUTS
-      } else {
-        IMAGE_SWEEP_CUTS
-      },
-      1,
-    );
+    let kind = if idle {
+      IMAGE_IDLE_CUTS
+    } else {
+      IMAGE_SWEEP_CUTS
+    };
+    state.count(kind, 1);
   }
   if !state.image_encoder.owed() {
     return false;
   }
-  if state.image_encoder.start_catching_up() {
-    let started = slates_rt::futures::spawn(image_catch_up()).and_then(slates_rt::futures::detach);
-    if started.is_ok() {
-      state.count(IMAGE_CATCH_UP_RETRIED, 1);
-    } else {
-      state.image_encoder.stop_catching_up();
-      state.count(IMAGE_CATCH_UP_REFUSED, 1);
-    }
-  }
+  spawn_catch_up(state, Some(IMAGE_CATCH_UP_RETRIED));
   true
 }
 
@@ -1697,28 +1814,20 @@ pub(crate) fn image_retry_owed(state: &mut ShardState) -> bool {
 /// piece 2): the encoder is their one reader. Their coordinates: windows' handles, the content store's lists, names
 /// and windows let go, homes' region holds and landed records.
 pub(crate) fn image_drain(state: &mut ShardState) {
-  for family in crate::image_pages::Family::ALL {
-    let coordinates = changed_coordinates(state, family);
-    state.image_encoder.mark(family, coordinates);
-  }
-  if let Some(windows) = crate::vcs_store::chunk_windows_mut(&mut state.vcs_stores) {
-    windows.clear_changes();
-  }
-  if let Some(content) = state.vcs_stores.content_mut() {
-    content.clear_changes();
-  }
-  crate::vcs_store::homes::region_changes_committed();
-  crate::vcs_store::homes::landed_changes_committed();
+  drain_windows(state);
+  drain_content(state);
+  drain_homes(state);
   // What a deferred cut keeps in memory (A-930's cadence): the frees the arena holds for the committed cut.
   let held = held_now(state);
   state.image_encoder.hold(held);
   // Each doubling of the held peak said with the cadence's state (main's 57k of 2026-11-27: a 357,847,040-byte peak to
   // explain), a line a doubling, so at most the bits of a byte count.
-  let peak = state.refusals.get(IMAGE_HELD_PEAK).copied().unwrap_or(0);
+  let floor = state.config.copy_slice_bytes();
   if state
     .image_encoder
-    .held_log_due(crate::image_pages::HeldLine::Drain, held, 1 << 20)
+    .held_log_due(crate::image_pages::HeldLine::Drain, held, floor)
   {
+    let peak = state.refusals.get(IMAGE_HELD_PEAK).copied().unwrap_or(0);
     let (in_flight, dirty, cost, changed, held_now, due) = state.image_encoder.cadence_reading();
     slates_machine::log_line!(
       "slates-server: partition {}: {held_now} bytes held freed for the committed image (the peak was {peak}): cut in \
@@ -1726,7 +1835,9 @@ pub(crate) fn image_drain(state: &mut ShardState) {
       state.partition
     );
   }
-  state.count_max(IMAGE_HELD_PEAK, held);
+  if state.image_encoder.note_held_drain_peak(held) {
+    state.count_max(IMAGE_HELD_PEAK, held);
+  }
 }
 
 /// Begins an image cut where none is in flight and a page is dirty (F2): the changes taken first, so the cut is this
@@ -1734,6 +1845,11 @@ pub(crate) fn image_drain(state: &mut ShardState) {
 /// generation in homes' tickets begun; the chunks the windows free held for it. Whether a cut is in flight after.
 pub(crate) fn image_begin(state: &mut ShardState) -> bool {
   image_drain(state);
+  image_begin_drained(state)
+}
+
+/// [`image_begin`] after [`image_drain`] has already run in the same exclusive borrow.
+fn image_begin_drained(state: &mut ShardState) -> bool {
   if !state.image_encoder.can_begin() {
     return state.image_encoder.cut_is_in_flight();
   }
@@ -1833,7 +1949,17 @@ fn cut_ended(state: &mut ShardState) {
 /// re-encoded as at its moment, at most the page size spent (and the one page crossing it), each thawed once encoded;
 /// counted.
 pub(crate) fn image_turn(state: &mut ShardState) -> crate::image_pages::Turned {
-  let _in_flight = image_begin(state);
+  image_turn_inner(state, true)
+}
+
+/// Shared body of [`image_turn`] and [`image_catch_up_step_inner`], draining pending store changes only when `drain` is
+/// true.
+fn image_turn_inner(state: &mut ShardState, drain: bool) -> crate::image_pages::Turned {
+  let _in_flight = if drain {
+    image_begin(state)
+  } else {
+    image_begin_drained(state)
+  };
   count_cut_preimages(state);
   let limit = page_bytes(state);
   let mut encoder = core::mem::take(&mut state.image_encoder);

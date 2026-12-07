@@ -479,6 +479,10 @@ impl ChunkArena {
       .held()
       .map(|slot| slot.dirty.recorded_bytes())
       .fold(0usize, usize::saturating_add);
+    // Discardable frees arriving behind `purge_cursor` during an unfinished walk set `purge_owed`: report `more` so
+    // callers (`daemon::purge_if_idle`, `staging::give_back_past`) do not treat the arena as settled until the
+    // wrap-around walk visits them (the next call clears `purge_owed` as its walk begins, guaranteeing termination).
+    done.more = self.purge_owed;
     done.visited = visited;
     done
   }
@@ -2077,6 +2081,57 @@ mod tests {
     assert!(
       all_are(arena.bytes_mut(blocks[2]).unwrap(), 0, p, 7),
       "the live block keeps its bytes"
+    );
+  }
+
+  /// A-105 / A-742 / AC-9.2 (goal 93 P7: `daemon::purge_if_idle` clears `give_back_keep` on `!purged.more`, and
+  /// `staging::give_back_past` stops on `!purged.more`). Do: allocate four single-page blocks, free blocks 1 and 3,
+  /// purge one block so the cursor pauses before block 3, free block 0 behind the cursor (setting `purge_owed`), then
+  /// resume `purge(1)` to the end of the region and continue while `more` holds. Expect: the step finishing the first
+  /// walk reports `more == true` because block 0 remains unvisited behind the cursor; the next step wraps around,
+  /// purges block 0, leaves `resident_free_bytes() == 0`, and terminates with `more == false`; a further `purge(1)`
+  /// visits zero runs and stays `more == false`.
+  #[test]
+  fn a_resumed_purge_hitting_the_end_with_frees_behind_its_cursor_reports_more_and_finishes() {
+    let p = page();
+    let mut arena = ChunkArena::new(p).discarding_from(p);
+    arena
+      .add_region(Region::map(p * 8, p, false).unwrap())
+      .unwrap();
+    let blocks: Vec<Extent> = (0..4)
+      .map(|_| arena.alloc(p, Owner::Volume).unwrap())
+      .collect();
+    arena.free(blocks[1]).unwrap();
+    arena.free(blocks[3]).unwrap();
+    let first = arena.purge(1);
+    assert!(first.more, "cursor pauses after block 1: {first:?}");
+    arena.free(blocks[0]).unwrap();
+    // Resuming reaches the end of the region after visiting block 3, while block 0 sits unpurged behind the cursor.
+    let tail = arena.purge(1);
+    assert!(
+      tail.more,
+      "end of resumed walk with a discardable block behind cursor must report more == true: {tail:?}"
+    );
+    assert_eq!(
+      arena.resident_free_bytes(),
+      p,
+      "block 0 is still resident and free until the wrap-around walk visits it"
+    );
+    let wrap = arena.purge(1);
+    assert!(
+      !wrap.more,
+      "wrap-around walk finishes block 0 and strictly terminates: {wrap:?}"
+    );
+    assert_eq!(
+      arena.resident_free_bytes(),
+      0,
+      "all freed pages given back after wrap-around"
+    );
+    let idle = arena.purge(1);
+    assert_eq!(
+      idle,
+      Purged::default(),
+      "settled arena visits nothing and reports more == false"
     );
   }
 
