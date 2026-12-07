@@ -3557,6 +3557,88 @@ fn a_partial_clones_lazy_fetch_of_many_blobs_is_answered_over_the_daemons_edge()
   assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), LAZY_BLOBS);
 }
 
+/// Builds a create-branch push for `refs/heads/temp` holding one unique blob, plus a follow-up
+/// delete-branch push for `refs/heads/temp`, returning `(create_req, delete_req, temp_blob_id)`.
+fn temp_branch_create_and_delete() -> (Vec<u8>, Vec<u8>, ObjectId) {
+  use slates_git::object_name::Kind;
+  let blob = b"temp-branch-unreachable-blob\n";
+  let blob_id = git_name(Kind::Blob, blob);
+  let mut tree = b"100644 temp\0".to_vec();
+  tree.extend_from_slice(blob_id.as_bytes());
+  let tree_id = git_name(Kind::Tree, &tree);
+  let commit = format!(
+    "tree {tree_id}\nauthor A <a@example.com> 1700000000 +0000\n\
+     committer A <a@example.com> 1700000000 +0000\n\ntemp\n"
+  )
+  .into_bytes();
+  let commit_id = git_name(Kind::Commit, &commit);
+  let pack = stored_pack(&[
+    (Kind::Commit, &commit),
+    (Kind::Tree, &tree),
+    (Kind::Blob, blob),
+  ]);
+  let mut create_req = Vec::new();
+  let create_line = format!("{ZERO} {commit_id} refs/heads/temp\0{CAPABILITIES}");
+  pktline::write(Packet::Data(create_line.as_bytes()), &mut create_req).expect("create cmd");
+  pktline::write(Packet::Flush, &mut create_req).expect("create flush");
+  create_req.extend_from_slice(&pack);
+  let mut delete_req = Vec::new();
+  let delete_line = format!("{commit_id} {ZERO} refs/heads/temp\0{CAPABILITIES}");
+  pktline::write(Packet::Data(delete_line.as_bytes()), &mut delete_req).expect("delete cmd");
+  pktline::write(Packet::Flush, &mut delete_req).expect("delete flush");
+  (create_req, delete_req, blob_id)
+}
+
+/// A-958 / §4.17.2 "Access" (Case 2: `!whole_repo_reachable()` with deferred reach sets): do push
+/// [`LONG_HISTORY`] commits on `refs/heads/main`, push and delete an unrelated `refs/heads/temp`
+/// branch (flipping `whole_repo_reachable` to false while `main`'s reach sets remain deferred),
+/// then lazily fetch [`LAZY_BLOBS`] blobs of `main` and separately attempt to fetch the deleted
+/// branch's unreachable blob. Expect: the 2,900-blob fetch answers `200` with all [`LAZY_BLOBS`]
+/// blobs through the cooperatively-sliced shared visibility walk (zero watchdog kill), and the
+/// unreachable blob from deleted `temp` is refused `not our ref`.
+#[test]
+fn a_partial_clones_lazy_fetch_of_many_blobs_after_branch_delete_stays_cooperative_and_refuses_orphans()
+ {
+  use slates_git::object_name::Kind;
+  let (identity, certificate) = identity();
+  let daemon = daemon(identity);
+  let port = daemon.vcs_http_port().expect("the edge started");
+  let name = name_on_the_repositorys_partition();
+  create(&daemon, &name);
+  enroll(&daemon, OWNER_TOKEN, OWNER, None);
+  let edge = (port, &certificate);
+  let (request, _) = long_history(LONG_HISTORY);
+  let created = pushed(edge, &name, &request);
+  let (temp_create, temp_delete, orphan_blob) = temp_branch_create_and_delete();
+  let temp_created = pushed(edge, &name, &temp_create);
+  let temp_deleted = pushed(edge, &name, &temp_delete);
+  let blobs: Vec<ObjectId> = (0..LAZY_BLOBS)
+    .map(|at| git_name(Kind::Blob, format!("line {at}\n").as_bytes()))
+    .collect();
+  let fetched = uploaded(edge, &name, &lazy_fetch_of(&blobs));
+  let orphan = uploaded(edge, &name, &lazy_fetch_of(&[orphan_blob]));
+  daemon.stop();
+  assert_git_pushed(&created);
+  assert_git_pushed(&temp_created);
+  assert_git_pushed(&temp_deleted);
+  let answer = String::from_utf8_lossy(
+    fetched
+      .1
+      .get(..fetched.1.len().min(400))
+      .unwrap_or_default(),
+  )
+  .into_owned();
+  assert_eq!(fetched.0, 200, "{answer}");
+  assert!(answer.starts_with("000dpackfile\n"), "{answer}");
+  assert_eq!(ids_in(&fetched_pack(&fetched.1)).len(), LAZY_BLOBS);
+  let orphan_text = String::from_utf8_lossy(&orphan.1);
+  assert_eq!(orphan.0, 200, "{orphan_text}");
+  assert!(
+    orphan_text.contains(&format!("not our ref {orphan_blob}")),
+    "unreachable blob from deleted branch must be refused: {orphan_text}"
+  );
+}
+
 /// Shape: [`merge_history`]'s main line: each of its commits after the first merges a topic.
 const MERGE_MAINLINE: usize = 150;
 /// Shape: each topic's commits, as long as a typical git/git topic series.
@@ -7561,10 +7643,12 @@ fn step_phases(daemon: &Daemon) -> ([u64; 5], [u64; 5]) {
 
 /// Main 01a20182's order of 2026-11-25 (78 to 87 % of a clone's polls still past the step quantum once the walk took a
 /// tree's entries one a unit; which part of a fetch's step runs long). Do: start a two-shard store-backed daemon with its
-/// edge; push a create of `main` at a commit of one [`LET_GO_FILE`]-byte file; clone it over the edge. Expect: the clone
-/// `200`; each phase of its steps timed (the answer's own step the longest of some, above nothing); and the steps past
-/// the quantum counted each under one phase (`vcs_store.git_upload.long_steps.{refs,lend,work,settle,count}`), no more of
-/// them than the fetch's steps. Red before: no phase counted.
+/// edge; push a create of `main` at a commit of one [`LET_GO_FILE`]-byte file; issue a negotiated fetch (`deepen 1` via
+/// [`shallow_fetch_of`], since A-958's clean whole-repo clone skips negotiation choosing by design) over the edge. Expect:
+/// the fetch `200`; choosing units timed by kind, pack writes timed, each phase of its steps timed (the answer's own step
+/// the longest of some, above nothing); and the steps past the quantum counted each under one phase
+/// (`vcs_store.git_upload.long_steps.{refs,lend,work,settle,count}`), no more of them than the fetch's steps. Red before:
+/// no phase counted.
 #[test]
 fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
   let (identity, certificate) = identity();
@@ -7578,7 +7662,7 @@ fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
   assert_git_pushed(&pushed(edge, &name, &request));
   let steps_counted = || counted_on(&daemon, REPOSITORY, crate::vcs_store::upload::STEPS);
   let steps_before = steps_counted();
-  let fetched = uploaded(edge, &name, &fetch_of(commit));
+  let fetched = uploaded(edge, &name, &shallow_fetch_of(commit));
   let steps = steps_counted().saturating_sub(steps_before);
   let (long, most) = step_phases(&daemon);
   let (long_work, work_most) = work_stages(&daemon);

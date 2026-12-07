@@ -500,17 +500,25 @@ struct CachedWindow<'c> {
   bytes: Cow<'c, [u8]>,
 }
 
-/// What a turn's units read: the repository, the store, the owner's clock and exchange, and the request's admission.
+/// What a turn's units read: the repository, the store, the owner's clock and exchange, the turn's
+/// start and quantum budget, and the request's admission.
 struct Context<'c> {
   repository: &'c Repository,
   store: &'c ContentStore,
   clock: &'c mut dyn Clock,
+  start_ns: u64,
+  quantum_ns: u64,
   exchange: Exchange,
   admission: &'c mut Admission,
   cached_window: Option<CachedWindow<'c>>,
 }
 
 impl<'c> Context<'c> {
+  /// Whether this turn has spent its allotted `quantum_ns` on `self.clock`.
+  fn turn_spent(&mut self) -> bool {
+    self.clock.now_ns().saturating_sub(self.start_ns) >= self.quantum_ns
+  }
+
   /// Loads window `index` of `(pack, len)` into the turn-local cache when not already loaded,
   /// returning whether the window is available in `self.cached_window`.
   fn load_window(&mut self, pack: ContentId, len: u64, index: u64) -> bool {
@@ -915,6 +923,8 @@ impl<A: Answered> Upload<A> {
       repository,
       store,
       clock,
+      start_ns: start,
+      quantum_ns,
       exchange,
       admission,
       cached_window: None,
@@ -1843,9 +1853,9 @@ impl<A: Answered> Upload<A> {
     Ok(())
   }
 
-  /// One unit of sequential `[b"o", b"p")` index scanning (`Stage::OrderScan`): streams up to a
-  /// window's worth of object rows sequentially, keeping every row whose position is in
-  /// `self.wanted` with zero random `Index::get` probes and zero position-row reads.
+  /// One unit of sequential `[b"o", b"p")` index scanning (`Stage::OrderScan`): streams up to one
+  /// window's worth of [`OrderedEntry`] rows sequentially, checking the turn's quantum every
+  /// [`word_bits`] rows so large repositories never overrun a shard quantum.
   fn order_scan_unit(
     &mut self,
     cx: &mut Context<'_>,
@@ -1855,7 +1865,8 @@ impl<A: Answered> Upload<A> {
       .as_ref()
       .map_or(&[rows::OBJECT_KEY], rows::RowKey::as_slice);
     let end = &[rows::POSITION_KEY];
-    let limit = handles(cx.store).max(1);
+    let limit = order_entries(cx.store);
+    let stride = word_bits();
     let mut scanned = 0_usize;
     for row in cx.repository.index().iter_range(cx.store, (start, end)) {
       if after
@@ -1866,16 +1877,16 @@ impl<A: Answered> Upload<A> {
       }
       scanned = scanned.saturating_add(1);
       let key = row.key();
-      let more = scanned >= limit;
-      let next_after = more.then(|| rows::RowKey::from_slice(key)).flatten();
+      let stop = scanned >= limit || (scanned.checked_rem(stride) == Some(0) && cx.turn_spent());
+      let next_after = stop.then(|| rows::RowKey::from_slice(key)).flatten();
       if let Some(meta) = rows::decode_order_meta(row.payload())
         && self.wanted.contains(meta.2)
         && let Some(content) = row.contents().next()
       {
         self.push_ordered_meta(cx, content, meta)?;
       }
-      if more {
-        return Ok(Stage::OrderScan { after: next_after });
+      if let Some(next) = next_after {
+        return Ok(Stage::OrderScan { after: Some(next) });
       }
     }
     if to_u64(self.order.len()) != self.wanted.len() {
@@ -1910,14 +1921,15 @@ impl<A: Answered> Upload<A> {
       .unwrap_or(0)
   }
 
-  /// One unit of the loose stage's order for sparse `wanted` sets (A-864 piece 1): scans up to a
+  /// One unit of the loose stage's order for sparse `wanted` sets (A-864 piece 1): scans up to one
   /// window's worth of contiguous wanted positions sequentially via `Index::iter_range` over `b'p'`
-  /// and decodes each object row without heap allocations (`rows::decode_order_meta`).
+  /// and decodes each object row without heap allocations (`rows::decode_order_meta`), yielding as
+  /// soon as the turn's quantum is spent so random `Index::get` probes never overrun a shard step.
   fn order_unit(&mut self, cx: &mut Context<'_>, from: u64) -> Result<Stage, StoreRefused> {
     let Some(first) = self.wanted.next_from(from) else {
       return Ok(self.finish_order(cx));
     };
-    let limit = to_u64(handles(cx.store).max(1));
+    let limit = to_u64(order_entries(cx.store));
     let mut run_end = first.saturating_add(1);
     while run_end.saturating_sub(first) < limit && self.wanted.contains(run_end) {
       run_end = run_end.saturating_add(1);
@@ -1947,6 +1959,9 @@ impl<A: Answered> Upload<A> {
       }
       self.push_ordered_meta(cx, content, meta)?;
       expected = expected.saturating_add(1);
+      if expected < run_end && cx.turn_spent() {
+        return Ok(Stage::Order { from: expected });
+      }
     }
     if expected < run_end {
       return Err(StoreRefused::NoPosition { position: expected });
@@ -3244,6 +3259,17 @@ pub(super) fn handles(store: &ContentStore) -> usize {
   store
     .window()
     .checked_div(size_of::<u64>())
+    .unwrap_or(0)
+    .max(1)
+}
+
+/// The [`OrderedEntry`] records one content window holds (`store.window() / size_of::<OrderedEntry>()`),
+/// bounding one unit of [`Upload::order_scan_unit`] or [`Upload::order_unit`] even under an
+/// unbounded quantum (R3).
+fn order_entries(store: &ContentStore) -> usize {
+  store
+    .window()
+    .checked_div(size_of::<OrderedEntry>())
     .unwrap_or(0)
     .max(1)
 }

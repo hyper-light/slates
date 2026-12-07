@@ -1258,3 +1258,113 @@ fn a868_a_deflate_state_taken_again_deflates_byte_for_byte_as_a_fresh_one() {
     deflaters::counts()
   );
 }
+
+/// Streams `answer` with `quantum_ns`, returning `(pack, counters, order_turns)` where
+/// `order_turns` counts turns completed while only the 12-byte pack header has been written
+/// (measuring `Stage::OrderScan` / `Stage::Order` slicing directly).
+fn streamed_with_order_turns(
+  repository: &Repository,
+  store: &ContentStore,
+  answer: Answer,
+  quantum_ns: u64,
+) -> (Vec<u8>, UploadCounters, usize) {
+  let mut upload = Upload::new(answer, repository);
+  let mut clock = Ticks(0);
+  let mut pack = Vec::new();
+  let mut admission = Admission::new(u64::MAX);
+  let mut order_turns = 0usize;
+  loop {
+    let turn = Turn {
+      clock: &mut clock,
+      exchange: EXCHANGE,
+      quantum_ns,
+    };
+    let progress = upload
+      .advance(repository, store, turn, &mut admission, &mut pack)
+      .unwrap();
+    if to_u64(pack.len()) == PACK_HEADER_LEN {
+      order_turns += 1;
+    }
+    if progress == Progress::Done {
+      return (pack, upload.counters(), order_turns);
+    }
+  }
+}
+
+/// Asserts that streaming `wanted` with `quantum_ns = 1` matches `quantum_ns = u64::MAX` byte for
+/// byte, takes no kept-part copy, and performs at least `min_order_turns` ordering turns.
+fn assert_order_slicing_parity(
+  repository: &Repository,
+  store: &ContentStore,
+  wanted: &Positions,
+  min_order_turns: usize,
+  label: &str,
+) {
+  let (one_pack, one_counters, one_order) =
+    streamed_with_order_turns(repository, store, Answer::objects(wanted), u64::MAX);
+  let (sliced_pack, sliced_counters, sliced_order) =
+    streamed_with_order_turns(repository, store, Answer::objects(wanted), 1);
+  assert_eq!(sliced_pack, one_pack, "{label}: pack byte parity");
+  assert_eq!((one_counters.turns, one_order), (1, 0), "{label}");
+  assert_eq!(
+    (sliced_counters.parts_copied, sliced_counters.parts_by_entry),
+    (0, 0),
+    "{label}: non-vacuity: unencoded repo must not use kept parts"
+  );
+  assert!(
+    sliced_order >= min_order_turns,
+    "{label}: order_turns={sliced_order} < {min_order_turns}, counters={sliced_counters:?}"
+  );
+}
+
+/// A-958 sibling loop sweep (`Stage::OrderScan` and `Stage::Order` quantum slicing): do stream both
+/// a dense wanted set (`Stage::OrderScan`) and a sparse wanted set (`Stage::Order`) over an
+/// unencoded repository with `quantum_ns = 1` vs `quantum_ns = u64::MAX`. Expect: byte-identical
+/// pack output in both cases, zero kept-part copies (non-vacuity), and multiple ordering turns
+/// under `quantum_ns = 1`, proving neither order stage spins across thousands of rows without
+/// yielding.
+#[test]
+fn order_scan_and_sparse_order_slice_cooperatively_under_tight_quantum() {
+  let format = ObjectFormat::Sha1;
+  let mut store = store();
+  let mut repository = Repository::new(format);
+  let files: Vec<Made> = (0..400usize)
+    .map(|index| blob(format, format!("order-slice-blob-{index:04}\n").as_bytes()))
+    .collect();
+  let names: Vec<String> = (0..files.len())
+    .map(|index| format!("f{index:04}"))
+    .collect();
+  let entries: Vec<(Mode, &[u8], ObjectId)> = files
+    .iter()
+    .zip(&names)
+    .map(|(file, name)| (Mode::File, name.as_bytes(), file.id))
+    .collect();
+  let root = tree(format, &entries);
+  let head = commit(format, root.id, &[], 1);
+  let mut objects = vec![head.clone(), root];
+  objects.extend(files.iter().cloned());
+  push_and_move(&mut repository, &mut store, objects, &[(1, Some(head.id))]).unwrap();
+  let all = reached_now(&repository, &store, 1);
+  let word_bits = usize::try_from(u64::BITS).unwrap();
+  assert_order_slicing_parity(
+    &repository,
+    &store,
+    &all,
+    usize::try_from(all.len()).unwrap() / word_bits,
+    "OrderScan",
+  );
+  let sparse_positions: Vec<u64> = files
+    .iter()
+    .take(12)
+    .map(|made| repository.object(&store, &made.id).unwrap().position)
+    .collect();
+  let sparse = Positions::of(sparse_positions);
+  assert_order_slicing_parity(
+    &repository,
+    &store,
+    &sparse,
+    usize::try_from(sparse.len()).unwrap(),
+    "Order",
+  );
+  repository.release(&mut store).unwrap();
+}

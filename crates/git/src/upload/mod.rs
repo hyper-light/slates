@@ -73,6 +73,7 @@ mod refs;
 mod revision;
 mod sparse;
 mod v0;
+mod visibility;
 
 pub use answer::{Answer, Written};
 pub use fragments::{Fragments, Planned, Streamed};
@@ -180,6 +181,13 @@ pub(super) fn whole_repo_plan(
     && repo.next_position() > 0
     && repo.all_live_refs_visible(served.refs);
   if !eligible {
+    return None;
+  }
+  // Short-circuit non-whole-repo requests (such as multi-thousand-blob promisor fetches) in O(W)
+  // OID comparisons before performing W LSM index lookups in `sorted_want_positions`.
+  let first_head = repo.live_head_positions().next()?;
+  let first_head_id = repo.id_at(served.store, first_head)?;
+  if !request.wants.contains(&first_head_id) {
     return None;
   }
   let want_positions = sorted_want_positions(graph, request.wants)?;
@@ -675,6 +683,11 @@ struct VisibleObjects<'g, 'r> {
   graph: &'g StoreGraph<'r>,
   /// The underlying store metadata.
   stored: object_info::Stored<'r>,
+  /// Whether [`visibility::all_objects_visible`] already guarantees every indexed object is visible.
+  all_visible: bool,
+  /// Memoized per-node visibility across `object_info_charged`'s measure and emit passes when
+  /// `!all_visible` (never caching results after a store fault).
+  seen: core::cell::RefCell<std::collections::BTreeMap<u64, bool>>,
 }
 
 impl object_info::ObjectInfo for VisibleObjects<'_, '_> {
@@ -683,10 +696,24 @@ impl object_info::ObjectInfo for VisibleObjects<'_, '_> {
       return None;
     }
     let node = crate::negotiation::Graph::node(self.graph, id)?;
-    if !self.graph.is_visible_want(node) {
+    if !self.all_visible && !self.node_visible(node) {
       return None;
     }
     self.stored.info(id)
+  }
+}
+
+impl VisibleObjects<'_, '_> {
+  /// Checks visibility of `node`, memoizing fault-free verdicts across measure and emit passes.
+  fn node_visible(&self, node: u64) -> bool {
+    if let Some(&visible) = self.seen.borrow().get(&node) {
+      return visible;
+    }
+    let visible = self.graph.is_visible_want(node);
+    if self.graph.fault().is_none() {
+      self.seen.borrow_mut().insert(node, visible);
+    }
+    visible
   }
 }
 
@@ -707,6 +734,8 @@ fn object_info_answer(
       repository: served.repository,
       content: served.store,
     },
+    all_visible: visibility::all_objects_visible(served),
+    seen: core::cell::RefCell::new(std::collections::BTreeMap::new()),
   };
   let format = served.repository.format();
   // A note an earlier read left is not this request's (matching `upload/answer.rs` and

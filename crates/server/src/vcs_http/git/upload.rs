@@ -337,28 +337,50 @@ impl<'a> DepthOneScan<'a> {
   }
 }
 
-/// Returns `true` when `request` is a valid protocol v2 `fetch` asking for a single-tip
-/// `deepen 1` shallow snapshot (`haves` empty, `shallow` empty, no `deepen-since`, no
-/// `deepen-not`, no `deepen-relative`).
-fn is_fresh_depth_one_v2_fetch(version: Version, request: &[u8], room: u64) -> bool {
+/// Result of a single-pass classification of a protocol v2 `fetch` request for [`needs_encode`].
+#[derive(Clone, Copy, Debug, Default)]
+struct V2FetchClass {
+  /// Valid protocol v2 `fetch` with zero `have` lines (clone, filtered clone, shallow clone, or
+  /// promisor lazy fetch).
+  fresh: bool,
+  /// Fresh single-tip `deepen 1` shallow snapshot (`haves` empty, `shallow` empty, no `deepen-since`,
+  /// `deepen-not`, or `deepen-relative`).
+  fresh_depth_one: bool,
+}
+
+/// Decodes `request` once to classify whether it is a fresh v2 `fetch` (`haves.is_empty()`) and
+/// whether it is a fresh single-tip `deepen 1` shallow snapshot, avoiding double-decoding large
+/// promisor lazy-fetch request bodies.
+fn classify_v2_fetch(request: &[u8], room: u64) -> V2FetchClass {
+  use slates_git::v2::fetch::Argument;
   use slates_git::v2::request::{Arguments, Command, Request};
 
-  if version != Version::V2 {
-    return false;
-  }
   let mut admission = Admission::new(room);
   let Ok(Request::Command(command)) = slates_git::v2::request::decode(request, &mut admission)
   else {
-    return false;
+    return V2FetchClass::default();
   };
   if command.command() != Command::Fetch {
-    return false;
+    return V2FetchClass::default();
   }
   let Arguments::Fetch(arguments) = command.arguments else {
-    return false;
+    return V2FetchClass::default();
   };
+  let mut has_have = false;
+  let mut depth_one_ok = true;
   let mut scan = DepthOneScan::default();
-  arguments.iter().all(|line| scan.apply(line.value)) && scan.is_fresh_depth_one()
+  for line in &arguments {
+    if matches!(line.value, Argument::Have(_)) {
+      has_have = true;
+    }
+    if depth_one_ok && !scan.apply(line.value) {
+      depth_one_ok = false;
+    }
+  }
+  V2FetchClass {
+    fresh: !has_have,
+    fresh_depth_one: depth_one_ok && scan.is_fresh_depth_one(),
+  }
 }
 
 /// Format: protocol v0/v1 pkt-line prefix for a `want` line.
@@ -366,28 +388,6 @@ const V0_WANT_PREFIX: &[u8] = b"want ";
 
 /// Format: protocol v0/v1 pkt-line prefix for a `have` line.
 const V0_HAVE_PREFIX: &[u8] = b"have ";
-
-/// Returns `true` when `request` is a valid protocol v2 `fetch` with no `have` lines (a fresh
-/// clone, filtered clone, shallow clone, or deepening without haves).
-fn is_fresh_v2_fetch(request: &[u8], room: u64) -> bool {
-  use slates_git::v2::fetch::Argument;
-  use slates_git::v2::request::{Arguments, Command, Request};
-
-  let mut admission = Admission::new(room);
-  let Ok(Request::Command(command)) = slates_git::v2::request::decode(request, &mut admission)
-  else {
-    return false;
-  };
-  if command.command() != Command::Fetch {
-    return false;
-  }
-  let Arguments::Fetch(arguments) = command.arguments else {
-    return false;
-  };
-  !arguments
-    .iter()
-    .any(|line| matches!(line.value, Argument::Have(_)))
-}
 
 /// Returns `true` when `request` is a valid protocol v0/v1 upload-pack request with at least one
 /// `want` line and zero `have` lines.
@@ -418,22 +418,14 @@ fn is_fresh_v0_fetch(request: &[u8]) -> bool {
   has_want
 }
 
-/// Returns `true` when `request` at `version` is a fetch with empty `haves`.
-fn is_fresh_fetch(version: Version, request: &[u8], room: u64) -> bool {
-  match version {
-    Version::V2 => is_fresh_v2_fetch(request, room),
-    Version::V0 | Version::V1 => is_fresh_v0_fetch(request),
-  }
-}
-
 /// Whether `request` requires synchronous `derive_for_read` + `encode_for_fetch` before serving.
 ///
 /// A fresh single-tip `depth=1` protocol v2 fetch walks only the tip commit and its tree.
 /// On packed repositories (`!has_unpacked_objects`), ALL fresh fetches (`haves.is_empty()` — full
-/// clones, blobless/filtered clones, shallow clones, single-branch clones) skip foreground
-/// derivation and trigger bounded background `derive_behind` instead (`git_encode` is already a
-/// no-op when every object lies packed); incremental fetches (`haves` non-empty) and repos with
-/// unpacked objects still wait on `encode`.
+/// clones, blobless/filtered clones, shallow clones, single-branch clones, promisor lazy fetches)
+/// skip foreground derivation and trigger bounded background `derive_behind` instead (`git_encode`
+/// is already a no-op when every object lies packed); incremental fetches (`haves` non-empty) and
+/// repos with unpacked objects still wait on `encode`.
 pub(crate) fn needs_encode(
   version: Version,
   request: &[u8],
@@ -443,10 +435,16 @@ pub(crate) fn needs_encode(
   if !fetches(version, request) {
     return false;
   }
-  if is_fresh_depth_one_v2_fetch(version, request, room) {
-    return false;
+  match version {
+    Version::V2 => {
+      let class = classify_v2_fetch(request, room);
+      if class.fresh_depth_one {
+        return false;
+      }
+      has_unpacked_objects || !class.fresh
+    }
+    Version::V0 | Version::V1 => has_unpacked_objects || !is_fresh_v0_fetch(request),
   }
-  has_unpacked_objects || !is_fresh_fetch(version, request, room)
 }
 
 /// A window an answer's read-through brought back or pinned (A-864 piece 3): its pack, where it ends there, and its

@@ -50,7 +50,8 @@
 
 use std::collections::BTreeSet;
 
-use super::answer::{self, Answer, Framing};
+use super::answer::{self, Answer, Framing, PendingFetch, Verifying};
+use super::visibility::{BegunVisibility, WantVisibility};
 use super::{AGENT, PackPlan, PackSource, Refusal, Served, charged, refs, sparse};
 use crate::http::Version;
 use crate::negotiation::{self, Deepen, Filter, Graph, ShallowInfo};
@@ -62,7 +63,7 @@ use crate::v0::{
   self as codec, AckStatus, AdvertisedRef, Capabilities, Capability, ClientLine, ServerLine,
   ShallowUpdate,
 };
-use crate::{Admission, to_u64};
+use crate::{Admission, Hold, to_u64};
 
 /// Format: the capabilities this server advertises that are a word alone, in `send_ref`'s order.
 const FLAGS: [&[u8]; 15] = [
@@ -508,15 +509,7 @@ pub(super) fn answer<P: PackSource>(
     return Ok(Answer::whole(Vec::new()));
   }
   let graph = StoreGraph::new(served.repository, served.store, served.refs);
-  if let Some(id) = asked.wants.iter().find(|id| {
-    !graph
-      .node(id)
-      .is_some_and(|node| graph.is_visible_want(node))
-  }) {
-    return Err(Refusal::Negotiation(negotiation::Refusal::NotOurs {
-      id: *id,
-    }));
-  }
+  WantVisibility::resolve_all(&graph, served, &asked.wants, admission)?;
   let not = asked
     .not
     .iter()
@@ -856,6 +849,89 @@ fn at_flush(
   }
 }
 
+/// Owned protocol v0/v1 request preserved across cooperative [`WantVisibility`] turns.
+pub(super) struct PendingV0 {
+  wants: Vec<ObjectId>,
+  haves: Vec<ObjectId>,
+  shallow: Vec<ObjectId>,
+  depth: Option<u32>,
+  since: Option<u64>,
+  not: Vec<Vec<u8>>,
+  filter: Option<Vec<u8>>,
+  chosen: Chosen,
+  done: bool,
+  hold: Hold,
+}
+
+impl PendingV0 {
+  /// Converts a parsed [`Asked`] into owned storage, charging copied `deepen-not` and `filter`
+  /// byte lengths to `admission`.
+  fn of(asked: Asked<'_>, chosen: Chosen, admission: &mut Admission) -> Result<Self, Refusal> {
+    let copied = asked
+      .not
+      .iter()
+      .fold(0_u64, |sum, rev| sum.saturating_add(to_u64(rev.len())))
+      .saturating_add(asked.filter.map_or(0, |spec| to_u64(spec.len())));
+    let hold = admission.hold(copied).map_err(Refusal::PastAdmission)?;
+    Ok(Self {
+      wants: asked.wants,
+      haves: asked.haves,
+      shallow: asked.shallow,
+      depth: asked.depth,
+      since: asked.since,
+      not: asked.not.into_iter().map(<[u8]>::to_vec).collect(),
+      filter: asked.filter.map(<[u8]>::to_vec),
+      chosen,
+      done: asked.done,
+      hold,
+    })
+  }
+
+  /// Releases the temporary byte hold when verification aborts.
+  pub(super) fn release(self, admission: &mut Admission) {
+    admission.release(self.hold);
+  }
+
+  /// Continues v0/v1 stepped answer construction once [`WantVisibility`] proves all wants visible.
+  pub(super) fn finish<P: PackSource>(
+    self,
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    packs: &mut P,
+    admission: &mut Admission,
+  ) -> Result<Answer<P::Pack>, Refusal> {
+    let Self {
+      wants,
+      haves,
+      shallow,
+      depth,
+      since,
+      not,
+      filter,
+      chosen,
+      done,
+      hold,
+    } = self;
+    let asked = Asked {
+      wants,
+      lists: Vec::new(),
+      shallow,
+      depth,
+      since,
+      not: not.iter().map(Vec::as_slice).collect(),
+      filter: filter.as_deref(),
+      haves,
+      done,
+    };
+    let answered = finish_in_turns(graph, served, &asked, chosen, packs, admission);
+    drop(asked);
+    drop(not);
+    drop(filter);
+    admission.release(hold);
+    answered
+  }
+}
+
 /// A v0 or v1 request answered in turns (A-745 item 3; §4.17.1 "A fetch's answer" rule 3): what the request bounds is
 /// read and checked now, as [`answer`](fn@answer) reads it; then the answer's steps ([`Answer::write_within`]) make its
 /// acknowledgments a have a unit, each `ready` the server asks stepped a parent a unit ([`negotiation::Ready`]), and its
@@ -874,35 +950,54 @@ pub(super) fn answer_in_turns<P: PackSource>(
   if asked.wants.is_empty() {
     return Ok(Answer::whole(Vec::new()));
   }
+  let chosen = asked.chosen();
   let graph = StoreGraph::new(served.repository, served.store, served.refs);
-  if let Some(id) = asked.wants.iter().find(|id| {
-    !graph
-      .node(id)
-      .is_some_and(|node| graph.is_visible_want(node))
-  }) {
-    return Err(Refusal::Negotiation(negotiation::Refusal::NotOurs {
-      id: *id,
-    }));
+  match WantVisibility::begin(&graph, served, &asked.wants, admission)? {
+    BegunVisibility::Visible => finish_in_turns(&graph, served, &asked, chosen, packs, admission),
+    BegunVisibility::Checking(vis) => {
+      let vis = *vis;
+      let pending = match PendingV0::of(asked, chosen, admission) {
+        Ok(pending) => pending,
+        Err(refusal) => {
+          vis.release(admission);
+          return Err(refusal);
+        }
+      };
+      Ok(Answer::verifying(Verifying::new(
+        vis,
+        PendingFetch::V0(pending),
+      )))
+    }
   }
+}
+
+/// Continues [`answer_in_turns`] after want visibility has been verified.
+fn finish_in_turns<P: PackSource>(
+  graph: &StoreGraph<'_>,
+  served: &Served<'_>,
+  asked: &Asked<'_>,
+  chosen: Chosen,
+  packs: &mut P,
+  admission: &mut Admission,
+) -> Result<Answer<P::Pack>, Refusal> {
   let not = asked
     .not
     .iter()
-    .map(|rev| refs::deepen_not(&graph, served, rev))
+    .map(|rev| refs::deepen_not(graph, served, rev))
     .collect::<Result<Vec<ObjectId>, Refusal>>()?;
   let filter = asked
     .filter
     .map(Filter::parse)
     .transpose()
     .map_err(Refusal::Filter)?;
-  let chosen = asked.chosen();
-  let sparse = sparse::read(&graph, served, filter.as_ref(), admission)?;
+  let sparse = sparse::read(graph, served, filter.as_ref(), admission)?;
   let request = negotiation::Request {
     wants: &asked.wants,
     haves: &asked.haves,
     done: true,
     wait_for_done: false,
     shallow: &asked.shallow,
-    deepen: deepen(&asked, &not, chosen.relative),
+    deepen: deepen(asked, &not, chosen.relative),
     filter: filter.as_ref(),
     sparse: sparse.patterns.as_ref(),
     include_tag: chosen.include_tag,
@@ -910,7 +1005,7 @@ pub(super) fn answer_in_turns<P: PackSource>(
   };
   if asked.done
     && sparse.dies.is_none()
-    && let Some(whole) = super::whole_repo_plan(&graph, served, &request, chosen.ofs_delta)
+    && let Some(whole) = super::whole_repo_plan(graph, served, &request, chosen.ofs_delta)
   {
     if let Some(fault) = graph.fault() {
       return Err(Refusal::Store(fault));
@@ -928,7 +1023,7 @@ pub(super) fn answer_in_turns<P: PackSource>(
   }
   let deepens = request.deepen.is_some();
   let shallow_snapshot = super::is_shallow_snapshot(&request);
-  let begun = negotiation::begin(&graph, &request, admission).map_err(Refusal::Negotiation)?;
+  let begun = negotiation::begin(graph, &request, admission).map_err(Refusal::Negotiation)?;
   if let Some(fault) = graph.fault() {
     return Err(Refusal::Store(fault));
   }

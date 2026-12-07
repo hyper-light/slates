@@ -358,6 +358,8 @@ fn object_info_charged_avoids_double_measure_pass() {
         repository: served.repository,
         content: served.store,
       },
+      all_visible: super::super::visibility::all_objects_visible(&served),
+      seen: core::cell::RefCell::new(std::collections::BTreeMap::new()),
     },
     lookups: core::cell::Cell::new(0),
   };

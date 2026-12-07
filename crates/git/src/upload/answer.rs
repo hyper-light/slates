@@ -24,8 +24,9 @@
 //! band-3 words, and no flush; with no band, what came before the pack alone. What `pack-objects` writes as it reads
 //! the filter's name and lives on (a warning) is relayed the same way before the pack.
 
-use super::fetch::{Before, Sections};
-use super::v0::Opened;
+use super::fetch::{Before, PendingV2, Sections};
+use super::v0::{Opened, PendingV0};
+use super::visibility::{VisibilityStep, WantVisibility};
 use super::{ABORT, PackPlan, PackRefused, PackSource, Refusal, Refused, Served};
 use crate::negotiation::{
   Acknowledgments, Answer as NegotiatedAnswer, Counters, Filter, Negotiating, Outcome,
@@ -191,6 +192,8 @@ pub struct Answer<K> {
   ends_session: bool,
   /// The pack's objects still being chosen, before its source begins (A-745).
   choosing: Option<Box<Choosing>>,
+  /// Cooperatively-sliced want visibility verification before negotiation begins (A-958).
+  verifying: Option<Box<Verifying>>,
   /// Whether a negotiation refused past its admission before the pack's source begins is held for its caller, not
   /// answered (A-855: a refusal costs time, never an answer; [`Answer::holding`]).
   holds: bool,
@@ -206,6 +209,70 @@ pub struct Answer<K> {
   /// over as it makes them (A-855: the answer made again is the same answer, byte for byte, under the generation both
   /// were made from).
   already: usize,
+}
+
+/// Parsed fetch request held while [`WantVisibility`] proves every non-tip want is reachable from
+/// visible refs in cooperative turns.
+pub(super) enum PendingFetch {
+  /// Protocol v2 `fetch`.
+  V2(PendingV2),
+  /// Protocol v0/v1 stateless fetch.
+  V0(PendingV0),
+}
+
+impl PendingFetch {
+  /// Whether pre-section refusals must be encoded on band 3 (`sideband-all`).
+  fn multiplexed(&self) -> bool {
+    match self {
+      PendingFetch::V2(pending) => pending.multiplexed(),
+      PendingFetch::V0(_) => false,
+    }
+  }
+
+  /// Releases temporary request-list admission holds when verification aborts early.
+  fn release(self, admission: &mut Admission) {
+    match self {
+      PendingFetch::V2(pending) => pending.release(admission),
+      PendingFetch::V0(pending) => pending.release(admission),
+    }
+  }
+
+  /// Completes request setup into the final [`Answer`] once every want is proven visible.
+  fn finish<P: PackSource>(
+    self,
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    packs: &mut P,
+    admission: &mut Admission,
+  ) -> Result<Answer<P::Pack>, Refused> {
+    match self {
+      PendingFetch::V2(pending) => pending.finish(graph, served, packs, admission),
+      PendingFetch::V0(pending) => pending
+        .finish(graph, served, packs, admission)
+        .map_err(Refused::plain),
+    }
+  }
+}
+
+/// Active want-visibility verification stepped inside [`Answer::write_within`].
+pub(super) struct Verifying {
+  /// Cooperatively-sliced reachability verifier.
+  visibility: WantVisibility,
+  /// Continuation constructing the fetch answer once all wants are proven visible.
+  pending: PendingFetch,
+  /// Position cache lent to each step's [`StoreGraph`] and forwarded to [`Choosing`].
+  positions: PositionCache,
+}
+
+impl Verifying {
+  /// Creates a new stepped verification stage for `visibility` and continuation `pending`.
+  pub(super) fn new(visibility: WantVisibility, pending: PendingFetch) -> Self {
+    Self {
+      visibility,
+      pending,
+      positions: PositionCache::default(),
+    }
+  }
 }
 
 /// Pack encoding options carried from a negotiated request to [`PackPlan`].
@@ -336,6 +403,7 @@ impl<K> Answer<K> {
       counters: None,
       ends_session: false,
       choosing: None,
+      verifying: None,
       holds: false,
       held: None,
       paused_away: None,
@@ -428,6 +496,123 @@ impl<K> Answer<K> {
     Answer {
       choosing: Some(Box::new(choosing)),
       ..Answer::whole(Vec::new())
+    }
+  }
+
+  /// An answer whose non-tip wants are still being verified for visible-ref reachability in turns.
+  pub(super) fn verifying(verifying: Verifying) -> Answer<K> {
+    Answer {
+      verifying: Some(Box::new(verifying)),
+      ..Answer::whole(Vec::new())
+    }
+  }
+
+  /// Steps [`Self::verifying`] within `spent` and transitions into negotiation/streaming once all
+  /// wants are proven visible, or refuses/pauses cleanly on hidden wants, faults, or let-go pack
+  /// windows.
+  fn verify_wants<P: PackSource<Pack = K>>(
+    &mut self,
+    served: &Served<'_>,
+    packs: &mut P,
+    admission: &mut Admission,
+    spent: &mut dyn FnMut() -> bool,
+  ) {
+    let (holds, already) = (self.holds, self.already);
+    let Some(mut verifying) = self.verifying.take() else {
+      return;
+    };
+    let positions = core::mem::take(&mut verifying.positions);
+    let graph =
+      StoreGraph::new(served.repository, served.store, served.refs).with_positions(positions);
+    let _ = served.repository.waiting();
+    let stepped = verifying.visibility.step(&graph, served, admission, spent);
+    let fault = graph.fault();
+    let mut positions = graph.into_positions();
+    packs.chose(positions.take_counts());
+    match stepped {
+      Ok(VisibilityStep::More) => {
+        verifying.positions = positions;
+        self.verifying = Some(verifying);
+      }
+      Ok(VisibilityStep::Paused) => {
+        self.pause_or_refuse_verifying(verifying, positions, (served, fault), admission);
+      }
+      Ok(VisibilityStep::Visible) => {
+        self.complete_verifying(verifying, positions, (served, packs), admission);
+      }
+      Err(refusal) => {
+        let multiplexed = verifying.pending.multiplexed();
+        verifying.visibility.release(admission);
+        verifying.pending.release(admission);
+        *self = Answer::refused(Refused {
+          refusal,
+          multiplexed,
+        });
+      }
+    }
+    self.holds = holds;
+    self.already = already;
+    if self.held.is_none()
+      && self.paused_away.is_none()
+      && self.pack.is_none()
+      && self.refusal.is_some()
+      && let Some(waited) = served.repository.waiting()
+    {
+      self.hold_away(waited, (0, 0));
+      return;
+    }
+    self.hold_refused();
+  }
+
+  /// Pauses [`Self::verifying`] in place on a let-go pack window when `self.holds` is enabled, or
+  /// refuses immediately with `Refusal::Store`.
+  fn pause_or_refuse_verifying(
+    &mut self,
+    mut verifying: Box<Verifying>,
+    positions: PositionCache,
+    (served, fault): (&Served<'_>, Option<crate::store::GraphFault>),
+    admission: &mut Admission,
+  ) {
+    let refusal = fault.map_or(
+      Refusal::Store(crate::store::GraphFault::NoRow { position: 0 }),
+      Refusal::Store,
+    );
+    if self.holds
+      && let Some(waited) = served.repository.waiting()
+    {
+      verifying.positions = positions;
+      self.verifying = Some(verifying);
+      self.paused_away = Some((waited, refusal));
+      return;
+    }
+    let multiplexed = verifying.pending.multiplexed();
+    verifying.visibility.release(admission);
+    verifying.pending.release(admission);
+    *self = Answer::refused(Refused {
+      refusal,
+      multiplexed,
+    });
+  }
+
+  /// Completes verification by releasing visibility holds and running the request's continuation.
+  fn complete_verifying<P: PackSource<Pack = K>>(
+    &mut self,
+    verifying: Box<Verifying>,
+    positions: PositionCache,
+    (served, packs): (&Served<'_>, &mut P),
+    admission: &mut Admission,
+  ) {
+    verifying.visibility.release(admission);
+    let graph =
+      StoreGraph::new(served.repository, served.store, served.refs).with_positions(positions);
+    let finished = verifying.pending.finish(&graph, served, packs, admission);
+    let mut positions = graph.into_positions();
+    let mut counts = positions.take_counts();
+    counts.entries_most = finished.as_ref().map_or(0, Answer::entries_most);
+    packs.chose(counts);
+    *self = finished.unwrap_or_else(Answer::refused);
+    if let Some(choosing) = self.choosing.as_mut() {
+      choosing.positions = positions;
     }
   }
 
@@ -888,6 +1073,13 @@ impl<K> Answer<K> {
   pub fn give_up(&mut self) {
     if let Some((_, refusal)) = self.paused_away.take() {
       self.holds = false;
+      if let Some(verifying) = self.verifying.take() {
+        *self = Answer::refused(Refused {
+          refusal,
+          multiplexed: verifying.pending.multiplexed(),
+        });
+        return;
+      }
       let undecided = self
         .choosing
         .as_ref()
@@ -962,6 +1154,20 @@ impl<K> Answer<K> {
     }
     if self.held.is_some() || self.paused_away.is_some() {
       return Written::More;
+    }
+    if self.verifying.is_some() {
+      self.verify_wants(served, packs, admission, spent);
+      return if self.head_written < self.head.len()
+        || self.verifying.is_some()
+        || self.choosing.is_some()
+        || self.pack.is_some()
+        || self.held.is_some()
+        || self.paused_away.is_some()
+      {
+        Written::More
+      } else {
+        Written::End
+      };
     }
     if self.choosing.is_some() {
       self.choose(served, packs, admission, spent);

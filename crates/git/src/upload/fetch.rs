@@ -20,10 +20,11 @@
 //! refs were wanted by name, then the packfile section's header; the pack follows as the answer is stepped, or, when
 //! the request's `sparse:oid` filter's blob was not resolved or read, git's words for it (the `answer` module).
 
-use super::answer::{Answer, Framing, Said};
+use super::answer::{Answer, Framing, PendingFetch, Said, Verifying};
 use super::sparse;
+use super::visibility::{BegunVisibility, WantVisibility};
 use super::{PackPlan, PackSource, Refusal, Refused, Served, Sink, charged, refs};
-use crate::negotiation::{self, Acknowledgments, Deepen, Filter, Graph as _, Outcome, ShallowInfo};
+use crate::negotiation::{self, Acknowledgments, Deepen, Filter, Outcome, ShallowInfo};
 use crate::object_name::{ObjectFormat, ObjectId};
 use crate::store::StoreGraph;
 use crate::v2::fetch::{Argument, Event, Response, Section, WantedRef};
@@ -124,6 +125,112 @@ impl Asked<'_> {
   }
 }
 
+/// Owned protocol v2 `fetch` request preserved across cooperative [`WantVisibility`] turns.
+pub(super) struct PendingV2 {
+  wants: Vec<ObjectId>,
+  haves: Vec<ObjectId>,
+  shallow: Vec<ObjectId>,
+  not: Vec<ObjectId>,
+  wanted: Vec<(ObjectId, Vec<u8>)>,
+  depth: Option<u32>,
+  since: Option<u64>,
+  filter: Option<Filter>,
+  flags: Flags,
+  lists: Hold,
+  names: Hold,
+}
+
+impl PendingV2 {
+  /// Converts a borrowed [`Asked`] into owned storage, charging copied `want-ref` name bytes to
+  /// `admission`.
+  fn of(asked: Asked<'_>, lists: Hold, admission: &mut Admission) -> Result<Self, Refusal> {
+    let name_bytes = asked.wanted.iter().fold(0_u64, |sum, wanted| {
+      sum.saturating_add(crate::to_u64(wanted.name.len()))
+    });
+    let names = match admission.hold(name_bytes) {
+      Ok(hold) => hold,
+      Err(past) => {
+        drop(asked);
+        admission.release(lists);
+        return Err(Refusal::PastAdmission(past));
+      }
+    };
+    let wanted = asked
+      .wanted
+      .into_iter()
+      .map(|item| (item.id, item.name.to_vec()))
+      .collect();
+    Ok(Self {
+      wants: asked.wants,
+      haves: asked.haves,
+      shallow: asked.shallow,
+      not: asked.not,
+      wanted,
+      depth: asked.depth,
+      since: asked.since,
+      filter: asked.filter,
+      flags: asked.flags,
+      lists,
+      names,
+    })
+  }
+
+  /// Whether pre-section refusals are framed on band 3 (`sideband-all`).
+  pub(super) fn multiplexed(&self) -> bool {
+    self.flags.multiplexed
+  }
+
+  /// Releases both temporary request-list holds when verification aborts.
+  pub(super) fn release(self, admission: &mut Admission) {
+    admission.release(self.names);
+    admission.release(self.lists);
+  }
+
+  /// Builds the fetch answer once [`WantVisibility`] has proven every want reachable.
+  pub(super) fn finish<P: PackSource>(
+    self,
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    packs: &mut P,
+    admission: &mut Admission,
+  ) -> Result<Answer<P::Pack>, Refused> {
+    let Self {
+      wants,
+      haves,
+      shallow,
+      not,
+      wanted,
+      depth,
+      since,
+      filter,
+      flags,
+      lists,
+      names,
+    } = self;
+    let borrowed: Vec<WantedRef<'_>> = wanted
+      .iter()
+      .map(|(id, name)| WantedRef { id: *id, name })
+      .collect();
+    let asked = Asked {
+      wants,
+      haves,
+      shallow,
+      not,
+      wanted: borrowed,
+      depth,
+      since,
+      filter,
+      flags,
+    };
+    let answered = finish_answer(graph, served, &asked, packs, admission, true);
+    drop(asked);
+    drop(wanted);
+    admission.release(names);
+    admission.release(lists);
+    answered
+  }
+}
+
 /// Answers a `fetch` request's `arguments` (`upload_pack_v2`): its pack, when it carries one, from `packs`; refused on
 /// band 3 when it asked for `sideband-all`.
 pub(super) fn answer<P: PackSource>(
@@ -155,17 +262,53 @@ pub(super) fn answer<P: PackSource>(
       return Err(refused(refusal));
     }
   };
-  if let Some(&id) = asked.wants.iter().find(|id| {
-    !graph
-      .node(id)
-      .is_some_and(|node| graph.is_visible_want(node))
-  }) {
+  if turns {
+    match WantVisibility::begin(graph, served, &asked.wants, admission) {
+      Ok(BegunVisibility::Visible) => {}
+      Ok(BegunVisibility::Checking(vis)) => {
+        let vis = *vis;
+        let pending = match PendingV2::of(asked, lists, admission) {
+          Ok(pending) => pending,
+          Err(refusal) => {
+            vis.release(admission);
+            return Err(refused(refusal));
+          }
+        };
+        return Ok(Answer::verifying(Verifying::new(
+          vis,
+          PendingFetch::V2(pending),
+        )));
+      }
+      Err(refusal) => {
+        drop(asked);
+        admission.release(lists);
+        return Err(refused(refusal));
+      }
+    }
+  } else if let Err(refusal) = WantVisibility::resolve_all(graph, served, &asked.wants, admission) {
     drop(asked);
     admission.release(lists);
-    return Err(refused(Refusal::Negotiation(
-      negotiation::Refusal::NotOurs { id },
-    )));
+    return Err(refused(refusal));
   }
+  let answered = finish_answer(graph, served, &asked, packs, admission, turns);
+  drop(asked);
+  admission.release(lists);
+  answered
+}
+
+/// Continues a v2 `fetch` after want visibility has been verified.
+fn finish_answer<P: PackSource>(
+  graph: &StoreGraph<'_>,
+  served: &Served<'_>,
+  asked: &Asked<'_>,
+  packs: &mut P,
+  admission: &mut Admission,
+  turns: bool,
+) -> Result<Answer<P::Pack>, Refused> {
+  let refused = |refusal: Refusal| Refused {
+    refusal,
+    multiplexed: asked.flags.multiplexed,
+  };
   let sparse = sparse::read(graph, served, asked.filter.as_ref(), admission).map_err(refused)?;
   let request = negotiation::Request {
     wants: &asked.wants,
@@ -186,14 +329,14 @@ pub(super) fn answer<P: PackSource>(
     None
   };
   let answer = if let Some(whole) = fast {
-    written_whole_repo(served, &asked, whole, packs, sparse, admission).map_err(refused)?
+    written_whole_repo(served, asked, whole, packs, sparse, admission).map_err(refused)?
   } else if turns {
     match negotiation::begin(graph, &request, admission)
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?
     {
       negotiation::Begun::Answered(outcome) => written(
         served,
-        (&asked, shallow_snapshot),
+        (asked, shallow_snapshot),
         *outcome,
         packs,
         sparse,
@@ -201,7 +344,7 @@ pub(super) fn answer<P: PackSource>(
       ),
       negotiation::Begun::Selecting(negotiating) => choosing(
         served,
-        (&asked, shallow_snapshot),
+        (asked, shallow_snapshot),
         *negotiating,
         sparse,
         admission,
@@ -213,7 +356,7 @@ pub(super) fn answer<P: PackSource>(
       .map_err(|refusal| refused(Refusal::Negotiation(refusal)))?;
     written(
       served,
-      (&asked, shallow_snapshot),
+      (asked, shallow_snapshot),
       outcome,
       packs,
       sparse,
@@ -221,8 +364,6 @@ pub(super) fn answer<P: PackSource>(
     )
     .map_err(refused)?
   };
-  drop(asked);
-  admission.release(lists);
   match graph.fault() {
     Some(fault) => Err(refused(Refusal::Store(fault))),
     None => Ok(answer),

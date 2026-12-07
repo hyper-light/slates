@@ -574,3 +574,360 @@ fn objects_only_reachable_from_hidden_refs_are_refused_in_v2_v0_and_object_info(
   assert_object_info_hides_hidden(&fixture, &visible, &[b"type"], "commit");
   assert_object_info_hides_hidden(&fixture, &visible, &[b"size", b"type"], "152 commit");
 }
+
+/// A test clock that steps one nanosecond per reading.
+struct TestTicks(u64);
+
+impl crate::store::learn::Clock for TestTicks {
+  fn now_ns(&mut self) -> u64 {
+    self.0 += 1;
+    self.0
+  }
+}
+
+/// Shape: fixed test exchange rates (one nanosecond per byte) for deferred visibility tests.
+const TEST_EXCHANGE: crate::store::learn::Exchange = crate::store::learn::Exchange {
+  ns: 1,
+  bytes: 1,
+  rates: crate::store::learn::Rates {
+    deflate_ns_per_kib: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    deflate_saved_per_mille: [500; 10],
+    search_ns_per_kib: 1,
+  },
+};
+
+/// Encodes `objects` as a raw pack v2 and returns `(pack_bytes, entry_offsets)`.
+fn encode_whole_pack(objects: &[(crate::object_name::Kind, Vec<u8>)]) -> (Vec<u8>, Vec<u64>) {
+  use std::io::Write as _;
+  let mut pack = crate::pack::SIGNATURE.to_vec();
+  pack.extend_from_slice(&2u32.to_be_bytes());
+  pack.extend_from_slice(&u32::try_from(objects.len()).unwrap().to_be_bytes());
+  let mut offsets = Vec::with_capacity(objects.len());
+  for (kind, content) in objects {
+    let offset = u64::try_from(pack.len()).unwrap();
+    offsets.push(offset);
+    let header = crate::entry::Header {
+      representation: crate::entry::Representation::Whole(*kind),
+      size: u64::try_from(content.len()).unwrap(),
+    };
+    crate::entry::write(header, offset, &mut pack).unwrap();
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(content).unwrap();
+    pack.extend_from_slice(&enc.finish().unwrap());
+  }
+  let sum = crate::pack::checksum_of(ObjectFormat::Sha1, &pack).unwrap();
+  pack.extend_from_slice(sum.as_bytes());
+  (pack, offsets)
+}
+
+/// Builds a blob, single-entry tree, and commit on top of `parent`.
+fn push_commit_objects(
+  objects: &mut Vec<(crate::object_name::Kind, Vec<u8>)>,
+  blob: Vec<u8>,
+  entry_name: &[u8],
+  parent: Option<crate::object_name::ObjectId>,
+  stamp: usize,
+  message: &str,
+) -> (crate::object_name::ObjectId, crate::object_name::ObjectId) {
+  let blob_id =
+    crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Blob, &blob).unwrap();
+  let mut tree = [b"100644 ", entry_name, b"\0"].concat();
+  tree.extend_from_slice(blob_id.as_bytes());
+  let tree_id =
+    crate::object_name::name_of(ObjectFormat::Sha1, crate::object_name::Kind::Tree, &tree).unwrap();
+  let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+  let commit = format!(
+    "tree {tree_id}\n{parent_line}author A <a@example.com> {stamp} +0000\n\
+     committer A <a@example.com> {stamp} +0000\n\n{message}\n"
+  )
+  .into_bytes();
+  let commit_id = crate::object_name::name_of(
+    ObjectFormat::Sha1,
+    crate::object_name::Kind::Commit,
+    &commit,
+  )
+  .unwrap();
+  objects.push((crate::object_name::Kind::Blob, blob));
+  objects.push((crate::object_name::Kind::Tree, tree));
+  objects.push((crate::object_name::Kind::Commit, commit));
+  (blob_id, commit_id)
+}
+
+/// Builds a fresh pushed pack holding a 12-commit visible branch (green 1) and a hidden branch
+/// (green 2) WITHOUT deriving reach sets, returning `(repo, store, pack, visible_blobs, hidden_blob)`.
+fn deferred_hidden_pack_repo() -> (
+  crate::store::Repository,
+  slates_vcs::ContentStore,
+  Vec<u8>,
+  Vec<crate::object_name::ObjectId>,
+  crate::object_name::ObjectId,
+) {
+  use core::convert::Infallible;
+  let mut objects = Vec::new();
+  let mut visible_blobs = Vec::new();
+  let mut parent = None;
+  for step in 0..12usize {
+    let (blob_id, commit_id) = push_commit_objects(
+      &mut objects,
+      format!("deferred-visible-blob-{step}\n").into_bytes(),
+      b"f",
+      parent,
+      1_700_000_000 + step,
+      &format!("c{step}"),
+    );
+    parent = Some(commit_id);
+    visible_blobs.push(blob_id);
+  }
+  let (hidden_blob_id, hidden_commit_id) = push_commit_objects(
+    &mut objects,
+    b"deferred-hidden-only-blob\n".to_vec(),
+    b"secret",
+    None,
+    1_700_000_099,
+    "hidden",
+  );
+  let (pack, offsets) = encode_whole_pack(&objects);
+  let mut store = slates_vcs::ContentStore::new(1 << 24, 1 << 12).unwrap();
+  let mut repo = crate::store::Repository::new(ObjectFormat::Sha1);
+  let naming = crate::store::GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for ((kind, content), offset) in objects.iter().zip(offsets) {
+    let incoming = crate::store::Incoming {
+      kind: *kind,
+      content,
+      claimed: None,
+      depth: 0,
+    };
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming, offset))
+      .unwrap();
+  }
+  repo.seal(&store, &mut push).unwrap();
+  repo.stage(&mut store, &mut push).unwrap();
+  let vis_mv = repo.admit(&store, &push, 1, parent).unwrap();
+  let hid_mv = repo
+    .admit(&store, &push, 2, Some(hidden_commit_id))
+    .unwrap();
+  repo
+    .commit(&mut store, &mut push, &[vis_mv, hid_mv])
+    .unwrap();
+  push.abandon(&mut store).unwrap();
+  (repo, store, pack, visible_blobs, hidden_blob_id)
+}
+
+/// Runs `serve` and `serve_in_turns` (stepped one unit per call) on `served` with `request` and
+/// asserts identical wire output and refusal.
+fn assert_deferred_visibility_parity(
+  served: &Served<'_>,
+  version: Version,
+  request: &[u8],
+  expected_refusal: Option<Refusal>,
+) {
+  let mut clock_a = TestTicks(0);
+  let mut packs_a = crate::upload::Fragments {
+    clock: &mut clock_a,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut adm_a = Admission::new(u64::MAX);
+  let mut whole = serve(
+    served,
+    version,
+    Asked::Request(request),
+    &mut packs_a,
+    &mut adm_a,
+  );
+  let mut bytes_a = Vec::new();
+  while whole.write(served, &mut packs_a, &mut adm_a, &mut bytes_a, 65_536) == Written::More {}
+  let mut clock_b = TestTicks(0);
+  let mut packs_b = crate::upload::Fragments {
+    clock: &mut clock_b,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut adm_b = Admission::new(u64::MAX);
+  let mut stepped = crate::upload::serve_in_turns(
+    served,
+    version,
+    Asked::Request(request),
+    &mut packs_b,
+    &mut adm_b,
+  );
+  let mut bytes_b = Vec::new();
+  let mut turns = 0usize;
+  while stepped.write_within(
+    served,
+    &mut packs_b,
+    &mut adm_b,
+    &mut bytes_b,
+    65_536,
+    &mut || true,
+  ) == Written::More
+  {
+    turns += 1;
+  }
+  assert_eq!(bytes_b, bytes_a, "serve_in_turns must match serve");
+  assert_eq!(whole.refusal(), expected_refusal.as_ref());
+  assert_eq!(stepped.refusal(), expected_refusal.as_ref());
+  assert!(
+    turns > 1,
+    "non-vacuity: deferred visibility stepped in turns"
+  );
+}
+
+/// Evicts all windows of `pack` and verifies `WantVisibility` pauses in place and resumes via
+/// `resume_away` without restarting the request.
+fn assert_deferred_visibility_resumes_let_go_windows(
+  repo: &mut crate::store::Repository,
+  store: &mut slates_vcs::ContentStore,
+  pack: &[u8],
+  visible_refs: &[NamedRef<'_>],
+  request: &[u8],
+) {
+  for window in pack.chunks(1 << 12).map(slates_vcs::ContentId::of) {
+    assert!(store.mark_landed(&window));
+    store.let_go_landed(&window, None).unwrap();
+  }
+  repo.let_go_recent(store);
+  let mut clock = TestTicks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let served_evicted = Served {
+    repository: repo,
+    store,
+    refs: visible_refs,
+    head: b"refs/heads/main",
+  };
+  let mut answer = crate::upload::serve_in_turns(
+    &served_evicted,
+    Version::V2,
+    Asked::Request(request),
+    &mut packs,
+    &mut admission,
+  )
+  .holding();
+  let mut out = Vec::new();
+  let mut resumed = 0usize;
+  loop {
+    let served_now = Served {
+      repository: repo,
+      store,
+      refs: visible_refs,
+      head: b"refs/heads/main",
+    };
+    let written = answer.write_within(
+      &served_now,
+      &mut packs,
+      &mut admission,
+      &mut out,
+      65_536,
+      &mut || true,
+    );
+    if let Some(waited) = answer.held_away() {
+      let (window, start, len) = store
+        .away_window(&waited.pack, waited.len, waited.offset)
+        .expect("waited window let go");
+      let from = usize::try_from(start).unwrap();
+      let to = from + usize::try_from(len).unwrap();
+      store.bring_back(&window, &pack[from..to]).unwrap();
+      assert!(
+        answer.resume_away(),
+        "deferred visibility must pause and resume in place without restarting"
+      );
+      resumed += 1;
+      continue;
+    }
+    if written == Written::End {
+      break;
+    }
+  }
+  assert!(
+    resumed > 0,
+    "non-vacuity: evicted pack triggered resume_away"
+  );
+  assert_eq!(answer.refusal(), None);
+}
+
+/// §4.17.2 "Access" & A-958 (cooperatively-sliced `WantVisibility` with hidden ref, deferred reach
+/// sets, exact refusal order, v2/v0 parity, and let-go pack window pause-in-place resume).
+#[test]
+fn deferred_want_visibility_verifies_many_blobs_in_turns_and_pauses_on_let_go_windows() {
+  let (mut repo, mut store, pack, visible_blobs, hidden_blob) = deferred_hidden_pack_repo();
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  let v2_args: Vec<Vec<u8>> = visible_blobs
+    .iter()
+    .map(|oid| format!("want {oid}").into_bytes())
+    .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+    .collect();
+  let v2_refs: Vec<&[u8]> = v2_args.iter().map(Vec::as_slice).collect();
+  let v2_visible = command("fetch", &v2_refs);
+  assert_deferred_visibility_parity(&served, Version::V2, &v2_visible, None);
+  let missing = id(UNKNOWN);
+  let v2_precedence = command(
+    "fetch",
+    &[
+      format!("want {}", visible_blobs[0]).as_bytes(),
+      format!("want {hidden_blob}").as_bytes(),
+      format!("want {missing}").as_bytes(),
+      b"done",
+    ],
+  );
+  assert_deferred_visibility_parity(
+    &served,
+    Version::V2,
+    &v2_precedence,
+    Some(Refusal::Negotiation(negotiation::Refusal::NotOurs {
+      id: hidden_blob,
+    })),
+  );
+  let mut v0_visible = Vec::new();
+  for (idx, oid) in visible_blobs.iter().enumerate() {
+    let line = if idx == 0 {
+      format!("want {oid} side-band-64k\n")
+    } else {
+      format!("want {oid}\n")
+    };
+    v0_visible.extend(pkt(line.as_bytes()));
+  }
+  v0_visible.extend_from_slice(b"0000");
+  v0_visible.extend(pkt(b"done\n"));
+  assert_deferred_visibility_parity(&served, Version::V0, &v0_visible, None);
+  let v0_hidden = [
+    pkt(format!("want {} side-band-64k\n", visible_blobs[0]).as_bytes()),
+    pkt(format!("want {hidden_blob}\n").as_bytes()),
+    b"0000".to_vec(),
+    pkt(b"done\n"),
+  ]
+  .concat();
+  assert_deferred_visibility_parity(
+    &served,
+    Version::V0,
+    &v0_hidden,
+    Some(Refusal::Negotiation(negotiation::Refusal::NotOurs {
+      id: hidden_blob,
+    })),
+  );
+  assert_deferred_visibility_resumes_let_go_windows(
+    &mut repo,
+    &mut store,
+    &pack,
+    &visible_refs,
+    &v2_visible,
+  );
+}
