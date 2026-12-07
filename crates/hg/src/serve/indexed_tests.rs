@@ -1380,6 +1380,7 @@ fn read_stream2_varint(payload: &[u8], at: &mut usize) -> usize {
 
 /// One file unpacked from a `STREAM2` bundle2 part payload.
 struct Stream2File {
+  source: u8,
   name: Vec<u8>,
   data: Vec<u8>,
 }
@@ -1390,7 +1391,11 @@ fn parse_stream2_entries(payload: &[u8], filecount: usize) -> (Vec<Stream2File>,
   let mut files = Vec::with_capacity(filecount);
   let mut total_bytes = 0_usize;
   for _ in 0..filecount {
-    assert_eq!(payload[at], b's');
+    let source = payload[at];
+    assert!(
+      matches!(source, b's' | b'c'),
+      "unexpected stream2 source byte: {source:#x}"
+    );
     at += 1;
     let name_len = read_stream2_varint(payload, &mut at);
     let data_len = read_stream2_varint(payload, &mut at);
@@ -1399,7 +1404,7 @@ fn parse_stream2_entries(payload: &[u8], filecount: usize) -> (Vec<Stream2File>,
     let data = payload[at..at + data_len].to_vec();
     at += data_len;
     total_bytes += data.len();
-    files.push(Stream2File { name, data });
+    files.push(Stream2File { source, name, data });
   }
   assert_eq!(at, payload.len());
   (files, total_bytes)
@@ -1519,16 +1524,23 @@ fn getbundle_stream2_sends_bundle2_stream2_part_with_unencoded_revlogs() {
   let payload = first_bundle2_part_payload(&decoded);
   let (files, total_bytes) = parse_stream2_entries(&payload, filecount);
   assert_eq!(total_bytes, bytecount);
-  assert!(
+  let cl_len = usize::try_from(imported.index.len(&store, Log::Changelog)).unwrap();
+  assert_stream2_has_store_and_cache_entries(&files, cl_len);
+}
+
+fn assert_stream2_has_store_and_cache_entries(files: &[Stream2File], cl_len: usize) {
+  let has = |src: u8, name: &[u8]| {
     files
       .iter()
-      .any(|file| file.name == b"00changelog.i" && !file.data.is_empty())
-  );
-  assert!(
-    files
-      .iter()
-      .any(|file| file.name == b"phaseroots" && !file.data.is_empty())
-  );
+      .any(|file| file.source == src && file.name == name && !file.data.is_empty())
+  };
+  assert!(has(b's', b"00changelog.i"));
+  assert!(has(b's', b"phaseroots"));
+  assert!(has(b'c', b"branch2-base"));
+  assert!(has(b'c', b"rbc-names-v2"));
+  assert!(files.iter().any(|file| {
+    file.source == b'c' && file.name == b"rbc-revs-v2" && file.data.len() == cl_len * 8
+  }));
 }
 
 /// A changeset store whose changelog revisions after the first are kept as deltas, each against the revision `against`
@@ -3622,10 +3634,12 @@ fn stream2_of_states(publishing: bool) {
       .filter(|(_, bytes)| !bytes.is_empty())
       .map(|(name, bytes)| (b's', name, bytes))
       .collect();
+  let mut draft_roots: Vec<Node> = Vec::new();
   if !publishing {
     let mut drafts: Vec<Node> = view.draft_roots().collect();
     assert!(!drafts.is_empty(), "a draft root to send (non-vacuity)");
     drafts.sort_unstable();
+    drafts.dedup();
     let mut lines = Vec::new();
     for root in &drafts {
       lines.extend_from_slice(b"1 ");
@@ -3633,13 +3647,120 @@ fn stream2_of_states(publishing: bool) {
       lines.push(b'\n');
     }
     expected.push((b's', b"phaseroots".to_vec(), lines));
+    draft_roots = drafts;
   }
+  expected.extend(expected_stream2_caches(
+    &imported.index,
+    &store,
+    &draft_roots,
+    view.markers().next().is_some() || imported.index.markers_len(&store) > 0,
+  ));
   assert_eq!(files, expected, "publishing: {publishing}");
-  assert!(
-    files.iter().any(|(_, name, _)| name == b"00changelog.i"),
-    "the changelog sent (non-vacuity)"
-  );
+  assert_stream2_non_vacuity(&files);
   stream2_params_name(part, &files);
+}
+
+fn assert_stream2_non_vacuity(files: &[(u8, Vec<u8>, Vec<u8>)]) {
+  for (src, name, label) in [
+    (b's', &b"00changelog.i"[..], "the changelog"),
+    (b'c', &b"branch2-base"[..], "branch2-base cache"),
+    (b'c', &b"rbc-revs-v2"[..], "rbc-revs-v2 cache"),
+  ] {
+    assert!(
+      files.iter().any(|(s, n, _)| *s == src && n == name),
+      "{label} sent (non-vacuity)"
+    );
+  }
+}
+
+/// Independent oracle for `stream2` `[c]` cache files (`branch2-base`, optional `branch2-served`,
+/// `rbc-names-v2`, `rbc-revs-v2`) computed directly by scanning changelog revisions.
+fn expected_stream2_caches(
+  index: &HgIndex,
+  store: &ContentStore,
+  draft_roots: &[Node],
+  has_markers: bool,
+) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+  use std::collections::BTreeMap;
+  let cl_len = index.len(store, Log::Changelog);
+  let first_mutable = draft_roots
+    .iter()
+    .filter_map(|root| index.rev(store, Log::Changelog, root))
+    .min()
+    .unwrap_or(cl_len);
+  let format_branch2 = |prefix: u32, revs: &[u32]| -> Vec<u8> {
+    if prefix == 0 {
+      return b"0000000000000000000000000000000000000000 -1\n".to_vec();
+    }
+    let tip = prefix - 1;
+    let tip_node = index.changeset(store, tip).unwrap().node;
+    let mut by_branch: BTreeMap<Vec<u8>, Vec<(Node, bool)>> = BTreeMap::new();
+    for &rev in revs {
+      let row = index.changeset(store, rev).unwrap();
+      by_branch
+        .entry(row.branch.to_vec())
+        .or_default()
+        .push((row.node, row.closed));
+    }
+    let mut out = Vec::new();
+    crate::pushkey::encode_hex(&tip_node, &mut out);
+    out.extend_from_slice(format!(" {tip}\n").as_bytes());
+    for (branch, nodes) in &by_branch {
+      for &(node, closed) in nodes {
+        crate::pushkey::encode_hex(&node, &mut out);
+        out.extend_from_slice(if closed { b" c " } else { b" o " });
+        out.extend_from_slice(branch);
+        out.push(b'\n');
+      }
+    }
+    out
+  };
+  let all_heads = index.branch_heads().answer();
+  let base_heads = if first_mutable == 0 {
+    Vec::new()
+  } else if first_mutable >= cl_len {
+    all_heads.clone()
+  } else {
+    index
+      .branch_heads()
+      .served((index, store), first_mutable, core::iter::empty())
+      .unwrap()
+  };
+  let mut out = vec![(
+    b'c',
+    b"branch2-base".to_vec(),
+    format_branch2(first_mutable, &base_heads),
+  )];
+  if first_mutable < cl_len && !has_markers {
+    out.push((
+      b'c',
+      b"branch2-served".to_vec(),
+      format_branch2(cl_len, &all_heads),
+    ));
+  }
+  let mut names_set = std::collections::BTreeSet::new();
+  for rev in 0..cl_len {
+    names_set.insert(index.changeset(store, rev).unwrap().branch.to_vec());
+  }
+  let names: Vec<Vec<u8>> = names_set.into_iter().collect();
+  let rbc_names = names.join(&0u8);
+  let mut rbc_revs = Vec::with_capacity(usize::try_from(cl_len).unwrap() * 8);
+  for rev in 0..cl_len {
+    let row = index.changeset(store, rev).unwrap();
+    let idx = u32::try_from(
+      names
+        .iter()
+        .position(|n| n.as_slice() == row.branch)
+        .unwrap(),
+    )
+    .unwrap();
+    let info = idx | if row.closed { 0x8000_0000 } else { 0 };
+    rbc_revs.extend_from_slice(&row.node[..4]);
+    rbc_revs.extend_from_slice(&info.to_be_bytes());
+  }
+  out.push((b'c', b"rbc-names-v2".to_vec(), rbc_names));
+  out.push((b'c', b"rbc-revs-v2".to_vec(), rbc_revs));
+  out
 }
 
 /// `part`'s parameters name `files`: their count, their bytes, and the rendered store's requirements, quoted.

@@ -470,14 +470,16 @@ pub(crate) fn let_go_landed(
   freed
 }
 
-/// The bytes `contents`' objects hold in the shard's content store, their windows let go or not.
+/// The bytes `contents`' objects hold in the shard's content store, walking each object's full
+/// window tree (`ContentStore::tree_bytes`) so multi-window `Form::List` objects report their
+/// child windows rather than only the root list node's length (matching A-965).
 pub(crate) fn contents_bytes(state: &mut ShardState, contents: &[FileContents]) -> u64 {
   crate::vcs_store::lent_state(state, |state| {
     state.vcs_stores.content().map_or(0, |content| {
       contents
         .iter()
         .flat_map(FileContents::identities)
-        .filter_map(|identity| content.len_of(identity))
+        .map(|identity| content.tree_bytes(identity))
         .fold(0, u64::saturating_add)
     })
   })
@@ -1353,4 +1355,88 @@ pub(crate) fn texts_section(
     })
     .collect();
   slates_store::texts::encode(&entries)
+}
+
+#[cfg(test)]
+mod tests {
+  use slates_hg::filerev::FileContents;
+
+  use super::contents_bytes;
+
+  /// P4 telemetry sibling (matching A-965): do store a multi-window `Form::List` payload (>2x the
+  /// shard content window) plus a small metadata block in the shard's `ContentStore` and call
+  /// `hg_run::contents_bytes`. Expect `contents_bytes` to equal the full `tree_bytes` across root
+  /// list + child windows + block, strictly exceeding the root-only `len_of` sum.
+  #[test]
+  fn hg_run_contents_bytes_accounts_for_multi_window_list_tree() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let owner = slates_db::catalog::Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let _repo = crate::test_store::created(
+        &owner,
+        (
+          "hg-run-tree-bytes",
+          slates_ipc::protocol::VcsTool::Mercurial,
+          slates_ipc::protocol::ObjectFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await;
+      let (measured, expected_tree, root_only_len, payload_len) =
+        crate::state::with_state(|state| {
+          let (bytes_id, block_id, expected_tree, root_only_len, payload_len) =
+            crate::vcs_store::within_budget(state, 1 << 22, |stores| {
+              let content = stores.content_mut().expect("shard has content store");
+              let window = content.window();
+              let payload_len = window.saturating_mul(2).saturating_add(137);
+              let payload: Vec<u8> = (0..payload_len)
+                .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) & 0xff).unwrap_or(0))
+                .collect();
+              let block = b"copy: prev.txt\ncopyrev: 0000000000000000000000000000000000000000\n";
+              let bytes_id = content
+                .put_object(&payload)
+                .expect("admit multi-window payload");
+              let block_id = content.put_object(block).expect("admit metadata block");
+              let expected_tree = content
+                .tree_bytes(&bytes_id)
+                .saturating_add(content.tree_bytes(&block_id));
+              let root_only_len = content
+                .len_of(&bytes_id)
+                .unwrap_or(0)
+                .saturating_add(content.len_of(&block_id).unwrap_or(0));
+              (
+                bytes_id,
+                block_id,
+                expected_tree,
+                root_only_len,
+                u64::try_from(payload_len).expect("payload_len u64"),
+              )
+            });
+          let entries = [FileContents {
+            path: b"big.bin".to_vec(),
+            node: [7u8; 20],
+            bytes: bytes_id,
+            block: Some(block_id),
+          }];
+          let measured = contents_bytes(state, &entries);
+          (measured, expected_tree, root_only_len, payload_len)
+        })
+        .expect("shard state");
+
+      assert!(
+        root_only_len < payload_len,
+        "non-vacuity: multi-window Form::List root len_of ({root_only_len}) must be < payload ({payload_len})"
+      );
+      assert_eq!(
+        measured, expected_tree,
+        "contents_bytes must sum full tree_bytes across Form::List windows"
+      );
+      assert!(
+        measured >= payload_len,
+        "contents_bytes ({measured}) must cover full payload ({payload_len})"
+      );
+    });
+  }
 }

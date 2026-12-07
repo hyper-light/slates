@@ -1,0 +1,967 @@
+//! Mercurial 7.2 `stream2` `[c]` (`.hg/cache/`) cache synthesis (§4.17.3 "Pull and clone";
+//! `mercurial/streamclone.py` `_srccache = b'c'`, `mercurial/branchmap.py` `BranchCacheV2`,
+//! `mercurial/branching/rev_cache.py` `revbranchcache` v2, `mercurial/repoview.py`
+//! `computeimpactable` \[C\]).
+//!
+//! Stock Mercurial 7.2 sends `.hg/cache/` files (`branch2-base`, optional `branch2-served`,
+//! `rbc-names-v2`, `rbc-revs-v2`) at the end of a `STREAM2` bundle2 part using source byte `'c'`.
+//! Without them, `hg clone -U --stream` closes its transaction by calling `repo.updatecaches(tr)`,
+//! which decompresses every changelog revision on disk to rebuild `branch2-base` and
+//! `rbc-{names,revs}-v2` from scratch (measured at 0.79 s / 60% of total clone time on the
+//! 57,036-changeset Mercurial repository).
+//!
+//! **O(branches) upfront planning, paced streaming emission.** Every branch that appears anywhere
+//! in the changelog owns at least one head in `HgIndex::branch_heads()` (`BranchHeads::note`
+//! inserts every appended revision into its branch's head set and never removes a branch key).
+//! Planning therefore discovers every branch name, renders `branch2-base` (and `branch2-served`
+//! when non-publishing with draft roots and zero obsolescence markers) and `rbc-names-v2`, and
+//! computes exact `filecount` and `bytecount` for `rbc-revs-v2` (`8 * changelog_len` bytes) in
+//! O(branch heads) before the `STREAM2` part header is written. `rbc-revs-v2` itself is never
+//! buffered whole: it streams in `StepCopy`-paced, `Admission`-charged batches directly from
+//! `HgIndex::changeset`.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use slates_vcs::ContentStore;
+
+use crate::index::{HgIndex, Log};
+use crate::read::to_u64;
+use crate::render::{StepCopy, cache_entry, entry_head_bound};
+use crate::{Admission, NODE_LEN, Node, PastAdmission};
+
+/// Format: Mercurial 7.2 cache path for the `base` repoview branchmap (`branchmap.py:662,1095`).
+pub(crate) const BRANCH2_BASE: &[u8] = b"branch2-base";
+/// Format: Mercurial 7.2 cache path for the `served` repoview branchmap (`branchmap.py:662,1095`).
+pub(crate) const BRANCH2_SERVED: &[u8] = b"branch2-served";
+/// Format: Mercurial 7.2 rev-branch-cache branch-names file (`rev_cache.py:34`).
+pub(crate) const RBC_NAMES_V2: &[u8] = b"rbc-names-v2";
+/// Format: Mercurial 7.2 rev-branch-cache per-revision table (`rev_cache.py:35`).
+pub(crate) const RBC_REVS_V2: &[u8] = b"rbc-revs-v2";
+
+/// Format: `branch2-base` header for an empty `base` filter (`nullid` + `nullrev = -1`,
+/// `branchmap.py:522,1117`), emitted when revision 0 itself is draft.
+const EMPTY_BASE_HEADER: &[u8] = b"0000000000000000000000000000000000000000 -1\n";
+/// Format: bytes per `rbc-revs-v2` record (`_rbcrevslen = 8`: 4-byte node prefix + 4-byte
+/// big-endian branch/closed word, `rev_cache.py:42`).
+const RBC_RECORD_BYTES: u64 = 8;
+/// Format: leading node bytes stored in each `rbc-revs-v2` record (`rev_cache.py:39`).
+const RBC_NODE_PREFIX_BYTES: usize = 4;
+/// Format: high bit of the 32-bit `rbc-revs-v2` branch info word marking a branch-closing
+/// changeset (`_rbccloseflag = 0x80000000`, `rev_cache.py:41`).
+const RBC_CLOSED_BIT: u32 = 0x8000_0000;
+/// Format: 31-bit branch index mask in `rbc-revs-v2` (`_rbcbranchidxmask = 0x7fffffff`,
+/// `rev_cache.py:40`).
+const RBC_INDEX_MASK: u32 = 0x7fff_ffff;
+/// Format: hex-encoded SHA-1 node length (`2 * NODE_LEN`).
+const HEX_NODE_BYTES: usize = NODE_LEN * 2;
+/// Format: fixed ASCII overhead on one `branch2-*` head line (`" o "` or `" c "` plus `"\n"`).
+const BRANCH2_LINE_OVERHEAD: usize = HEX_NODE_BYTES + 4;
+/// Format: fixed ASCII overhead on a `branch2-*` header line (40 hex + space + decimal rev + `\n`).
+const BRANCH2_HEADER_MAX: usize = HEX_NODE_BYTES + 12;
+
+/// Why synthesizing or streaming a `stream2` `[c]` cache entry was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CacheRefused {
+  /// Exceeded the caller's memory admission.
+  Past(PastAdmission),
+  /// A changelog revision named by `HgIndex` could not be read back.
+  Unreadable,
+  /// A cache payload size exceeded representable bounds.
+  TooLong,
+}
+
+impl From<PastAdmission> for CacheRefused {
+  fn from(past: PastAdmission) -> Self {
+    Self::Past(past)
+  }
+}
+
+/// Result of advancing [`StreamCaches::step`] by one paced slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepOutcome {
+  /// Made progress and more `[c]` bytes remain.
+  More,
+  /// Deferred cleanly because the turn's remaining admission room could not fit the next item
+  /// after bytes were already written on this turn.
+  Deferred,
+  /// Every planned `[c]` cache file has been written completely.
+  Done,
+}
+
+/// One small O(branches) `[c]` cache file pre-rendered during planning (`branch2-base`,
+/// `branch2-served`, or `rbc-names-v2`).
+#[derive(Clone, Debug)]
+struct SmallCacheFile {
+  name: &'static [u8],
+  bytes: Vec<u8>,
+}
+
+/// Streaming cursor for `rbc-revs-v2` (`8 * count` bytes), emitted in `StepCopy`-paced batches.
+#[derive(Clone, Debug)]
+struct RbcRevs {
+  /// Total changelog revisions (`0..count`).
+  count: u32,
+  /// Next revision to write.
+  next_rev: u32,
+  /// Whether the `stream2` `[c] rbc-revs-v2` header has already been written.
+  header_written: bool,
+  /// Branch name bytes -> 0-based index in `rbc-names-v2` (strictly `<= RBC_INDEX_MASK`).
+  branch_index: BTreeMap<Vec<u8>, u32>,
+}
+
+/// Planned and streaming `[c]` cache entries appended after store files in a `STREAM2` part.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamCaches {
+  /// Exact `[c]` file count included in the `STREAM2` `filecount` parameter.
+  files: u64,
+  /// Exact `[c]` data bytes included in the `STREAM2` `bytecount` parameter.
+  bytes: u64,
+  /// Small O(branches) cache files emitted before `rbc-revs-v2`.
+  small: VecDeque<SmallCacheFile>,
+  /// Optional paced `rbc-revs-v2` stream.
+  rbc_revs: Option<RbcRevs>,
+}
+
+/// Grouped branch heads: branch name bytes -> heads in ascending revision order `(node, closed)`.
+type HeadsByBranch = BTreeMap<Vec<u8>, Vec<(Node, bool)>>;
+
+impl StreamCaches {
+  /// An empty cache plan (zero files, zero bytes).
+  pub(crate) fn empty() -> Self {
+    Self::default()
+  }
+
+  /// Plans the exact Mercurial 7.2 `[c]` cache files for `(index, content)` given the repository's
+  /// `draft_roots` (empty when publishing or all-public) and whether any obsolescence markers are
+  /// present (`has_markers`). All in-memory buffers kept in the plan are charged to `admission`.
+  pub(crate) fn plan(
+    (index, content): (&HgIndex, &ContentStore),
+    (draft_roots, has_markers): (&[Node], bool),
+    admission: &mut Admission,
+  ) -> Result<Self, CacheRefused> {
+    let cl_len = index.len(content, Log::Changelog);
+    if cl_len == 0 {
+      return Ok(Self::empty());
+    }
+    let all_revs = index.branch_heads().answer();
+    if all_revs.is_empty() {
+      return Ok(Self::empty());
+    }
+    let all_heads = group_heads((index, content), &all_revs)?;
+    // Invalid UTF-8 raw branch bytes trigger locale-dependent Latin-1 decoding inside Mercurial's
+    // `encoding.tolocal`, which can coalesce distinct raw keys; omit caches so stock `hg` builds
+    // them under the client's locale without risk of mismatch.
+    if !all_heads
+      .keys()
+      .all(|branch| core::str::from_utf8(branch).is_ok())
+    {
+      return Ok(Self::empty());
+    }
+    let mut plan = Self::empty();
+    let first_mutable = first_mutable_rev((index, content), cl_len, draft_roots);
+    if all_heads.keys().all(|branch| is_branch2_safe(branch)) {
+      plan.plan_branch2(
+        (index, content),
+        (cl_len, first_mutable, has_markers),
+        &all_heads,
+        admission,
+      )?;
+    }
+    if rbc_names_safe(&all_heads) {
+      plan.plan_rbc(cl_len, &all_heads, admission)?;
+    }
+    Ok(plan)
+  }
+
+  /// Number of `[c]` cache files this plan will emit.
+  pub(crate) fn file_count(&self) -> u64 {
+    self.files
+  }
+
+  /// Total data byte count across all `[c]` cache files this plan will emit.
+  pub(crate) fn byte_count(&self) -> u64 {
+    self.bytes
+  }
+
+  /// Whether no `[c]` cache bytes remain to emit.
+  pub(crate) fn is_done(&self) -> bool {
+    self.small.is_empty() && self.rbc_revs.is_none()
+  }
+
+  /// Advances `[c]` emission by one `StepCopy`-paced slice into `out`, charging every written
+  /// byte to `room`. When `has_prior_output` is true and `room` cannot hold the next entry or
+  /// record, returns [`StepOutcome::Deferred`] cleanly without refusing.
+  pub(crate) fn step(
+    &mut self,
+    (index, content): (&HgIndex, &ContentStore),
+    step_copy: StepCopy,
+    room: &mut Admission,
+    has_prior_output: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<StepOutcome, CacheRefused> {
+    if self.is_done() {
+      return Ok(StepOutcome::Done);
+    }
+    if !self.small.is_empty() {
+      return self.step_small(room, has_prior_output, out);
+    }
+    self.step_rbc_revs((index, content), step_copy, room, has_prior_output, out)
+  }
+
+  /// Plans `branch2-base` (covering `0..first_mutable`) and, when non-publishing with draft roots
+  /// and zero obsolescence markers, `branch2-served` (covering `0..cl_len`).
+  fn plan_branch2(
+    &mut self,
+    (index, content): (&HgIndex, &ContentStore),
+    (cl_len, first_mutable, has_markers): (u32, u32, bool),
+    all_heads: &HeadsByBranch,
+    admission: &mut Admission,
+  ) -> Result<(), CacheRefused> {
+    let base_bytes = render_branch2_base(
+      (index, content),
+      (cl_len, first_mutable),
+      all_heads,
+      admission,
+    )?;
+    self.push_small(BRANCH2_BASE, base_bytes);
+    if first_mutable < cl_len && !has_markers {
+      let served_bytes = render_branch2_full((index, content), cl_len, all_heads, admission)?;
+      self.push_small(BRANCH2_SERVED, served_bytes);
+    }
+    Ok(())
+  }
+
+  /// Plans `rbc-names-v2` and the streaming [`RbcRevs`] state for `rbc-revs-v2`.
+  fn plan_rbc(
+    &mut self,
+    cl_len: u32,
+    all_heads: &HeadsByBranch,
+    admission: &mut Admission,
+  ) -> Result<(), CacheRefused> {
+    let names_len = all_heads
+      .keys()
+      .map(|branch| to_u64(branch.len()))
+      .fold(0_u64, u64::saturating_add)
+      .saturating_add(to_u64(all_heads.len().saturating_sub(1)));
+    // Charge both the rendered `rbc-names-v2` buffer and the branch lookup map kept across steps.
+    let map_charge = names_len
+      .saturating_add(to_u64(all_heads.len()).saturating_mul(to_u64(core::mem::size_of::<u32>())));
+    admission.charge(names_len.saturating_add(map_charge))?;
+    let mut names_bytes = Vec::with_capacity(usize::try_from(names_len).unwrap_or(0));
+    let mut branch_index = BTreeMap::new();
+    for (idx, branch) in all_heads.keys().enumerate() {
+      if idx > 0 {
+        names_bytes.push(0);
+      }
+      names_bytes.extend_from_slice(branch);
+      let code = u32::try_from(idx).map_err(|_| CacheRefused::TooLong)?;
+      branch_index.insert(branch.clone(), code);
+    }
+    let revs_bytes = u64::from(cl_len)
+      .checked_mul(RBC_RECORD_BYTES)
+      .ok_or(CacheRefused::TooLong)?;
+    self.push_small(RBC_NAMES_V2, names_bytes);
+    self.files = self.files.saturating_add(1);
+    self.bytes = self.bytes.saturating_add(revs_bytes);
+    self.rbc_revs = Some(RbcRevs {
+      count: cl_len,
+      next_rev: 0,
+      header_written: false,
+      branch_index,
+    });
+    Ok(())
+  }
+
+  /// Records one pre-rendered small `[c]` file in the plan and updates totals.
+  fn push_small(&mut self, name: &'static [u8], bytes: Vec<u8>) {
+    self.files = self.files.saturating_add(1);
+    self.bytes = self.bytes.saturating_add(to_u64(bytes.len()));
+    self.small.push_back(SmallCacheFile { name, bytes });
+  }
+
+  /// Emits the front pre-rendered small `[c]` file, deferring cleanly if `has_prior_output` is
+  /// true and `room` cannot hold both its header and body.
+  fn step_small(
+    &mut self,
+    room: &mut Admission,
+    has_prior_output: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<StepOutcome, CacheRefused> {
+    let Some(front) = self.small.front() else {
+      return Ok(self.done_or_more());
+    };
+    let size = to_u64(front.bytes.len());
+    let total_charge = entry_head_bound(front.name).saturating_add(size);
+    if has_prior_output && room.left() < total_charge {
+      return Ok(StepOutcome::Deferred);
+    }
+    let Some(file) = self.small.pop_front() else {
+      return Ok(self.done_or_more());
+    };
+    let before = out.len();
+    if let Err(err) = write_small_file(&file, room, out) {
+      out.truncate(before);
+      self.small.push_front(file);
+      return Err(err);
+    }
+    Ok(self.done_or_more())
+  }
+
+  /// Emits one `StepCopy`-paced slice of `rbc-revs-v2` (header first, then revision records).
+  fn step_rbc_revs(
+    &mut self,
+    (index, content): (&HgIndex, &ContentStore),
+    step_copy: StepCopy,
+    room: &mut Admission,
+    has_prior_output: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<StepOutcome, CacheRefused> {
+    let Some(rbc) = self.rbc_revs.as_mut() else {
+      return Ok(StepOutcome::Done);
+    };
+    let mut wrote = false;
+    if !rbc.header_written {
+      let head_bound = entry_head_bound(RBC_REVS_V2);
+      if has_prior_output && room.left() < head_bound {
+        return Ok(StepOutcome::Deferred);
+      }
+      let total_bytes = u64::from(rbc.count).saturating_mul(RBC_RECORD_BYTES);
+      cache_entry(RBC_REVS_V2, total_bytes, room, out).map_err(map_render_refused)?;
+      rbc.header_written = true;
+      wrote = true;
+    }
+    let outcome = emit_rbc_batch(
+      rbc,
+      (index, content),
+      step_copy,
+      (room, has_prior_output || wrote),
+      out,
+    )?;
+    if rbc.next_rev >= rbc.count {
+      self.rbc_revs = None;
+      return Ok(StepOutcome::Done);
+    }
+    Ok(outcome)
+  }
+
+  /// Returns `Done` if no further files remain, otherwise `More`.
+  fn done_or_more(&self) -> StepOutcome {
+    if self.is_done() {
+      StepOutcome::Done
+    } else {
+      StepOutcome::More
+    }
+  }
+}
+
+/// Writes one small `[c]` cache file header and bytes into `out`, charging both to `room`.
+fn write_small_file(
+  file: &SmallCacheFile,
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), CacheRefused> {
+  let size = to_u64(file.bytes.len());
+  cache_entry(file.name, size, room, out).map_err(map_render_refused)?;
+  room.charge(size)?;
+  out.extend_from_slice(&file.bytes);
+  Ok(())
+}
+
+/// Emits one paced batch of `rbc-revs-v2` 8-byte records into `out`.
+fn emit_rbc_batch(
+  rbc: &mut RbcRevs,
+  (index, content): (&HgIndex, &ContentStore),
+  step_copy: StepCopy,
+  (room, has_prior_output): (&mut Admission, bool),
+  out: &mut Vec<u8>,
+) -> Result<StepOutcome, CacheRefused> {
+  let remaining = rbc.count.saturating_sub(rbc.next_rev);
+  if remaining == 0 {
+    return Ok(StepOutcome::Done);
+  }
+  if has_prior_output && room.left() < RBC_RECORD_BYTES {
+    return Ok(StepOutcome::Deferred);
+  }
+  let batch = rbc_batch_len(remaining, step_copy, room.left());
+  let bytes = u64::from(batch).saturating_mul(RBC_RECORD_BYTES);
+  room.charge(bytes)?;
+  out.reserve(usize::try_from(bytes).unwrap_or(0));
+  for offset in 0..batch {
+    let rev = rbc.next_rev.saturating_add(offset);
+    write_rbc_record(rbc, (index, content), rev, out)?;
+  }
+  rbc.next_rev = rbc.next_rev.saturating_add(batch);
+  Ok(if rbc.next_rev >= rbc.count {
+    StepOutcome::Done
+  } else {
+    StepOutcome::More
+  })
+}
+
+/// Number of `rbc-revs-v2` records to emit in one paced step (at least 1, bounded by `remaining`,
+/// `step_copy`, and the remaining `room_left` bytes).
+fn rbc_batch_len(remaining: u32, step_copy: StepCopy, room_left: u64) -> u32 {
+  let room_fit = room_left.checked_div(RBC_RECORD_BYTES).unwrap_or(0).max(1);
+  let paced = if step_copy.bytes == u64::MAX {
+    u64::from(remaining)
+  } else {
+    let per_rev = step_copy.row.max(RBC_RECORD_BYTES);
+    step_copy.bytes.checked_div(per_rev).unwrap_or(1).max(1)
+  };
+  let chosen = u64::from(remaining).min(paced).min(room_fit).max(1);
+  u32::try_from(chosen).unwrap_or(remaining)
+}
+
+/// Encodes one 8-byte `rbc-revs-v2` record (`node[0..4]` + big-endian `(idx | closed_bit)`).
+fn write_rbc_record(
+  rbc: &RbcRevs,
+  (index, content): (&HgIndex, &ContentStore),
+  rev: u32,
+  out: &mut Vec<u8>,
+) -> Result<(), CacheRefused> {
+  let row = index
+    .changeset(content, rev)
+    .ok_or(CacheRefused::Unreadable)?;
+  let prefix = row
+    .node
+    .get(..RBC_NODE_PREFIX_BYTES)
+    .ok_or(CacheRefused::Unreadable)?;
+  let &branch_idx = rbc
+    .branch_index
+    .get(row.branch)
+    .ok_or(CacheRefused::Unreadable)?;
+  let mut info = branch_idx & RBC_INDEX_MASK;
+  if row.closed {
+    info |= RBC_CLOSED_BIT;
+  }
+  out.extend_from_slice(prefix);
+  out.extend_from_slice(&info.to_be_bytes());
+  Ok(())
+}
+
+/// Converts a `crate::render::Refused` from [`cache_entry`] into [`CacheRefused`].
+fn map_render_refused(err: crate::render::Refused) -> CacheRefused {
+  match err {
+    crate::render::Refused::Past(past) => CacheRefused::Past(past),
+    _ => CacheRefused::TooLong,
+  }
+}
+
+/// Lowest changelog revision among `draft_roots` present in `index`, or `cl_len` when every
+/// changeset is public (Mercurial 7.2 `repoview.py:computeimpactable`).
+fn first_mutable_rev(
+  (index, content): (&HgIndex, &ContentStore),
+  cl_len: u32,
+  draft_roots: &[Node],
+) -> u32 {
+  draft_roots
+    .iter()
+    .filter_map(|root| index.rev(content, Log::Changelog, root))
+    .min()
+    .unwrap_or(cl_len)
+}
+
+/// Groups ascending branch-head revision numbers by branch name, preserving ascending order inside
+/// each branch (`branchmap.py:497`).
+fn group_heads(
+  (index, content): (&HgIndex, &ContentStore),
+  revs: &[u32],
+) -> Result<HeadsByBranch, CacheRefused> {
+  let mut by_branch: HeadsByBranch = BTreeMap::new();
+  for &rev in revs {
+    let row = index
+      .changeset(content, rev)
+      .ok_or(CacheRefused::Unreadable)?;
+    by_branch
+      .entry(row.branch.to_vec())
+      .or_default()
+      .push((row.node, row.closed));
+  }
+  Ok(by_branch)
+}
+
+/// Renders `branch2-base` for the public prefix `0..first_mutable`.
+fn render_branch2_base(
+  (index, content): (&HgIndex, &ContentStore),
+  (cl_len, first_mutable): (u32, u32),
+  all_heads: &HeadsByBranch,
+  admission: &mut Admission,
+) -> Result<Vec<u8>, CacheRefused> {
+  if first_mutable == 0 {
+    admission.charge(to_u64(EMPTY_BASE_HEADER.len()))?;
+    return Ok(EMPTY_BASE_HEADER.to_vec());
+  }
+  if first_mutable >= cl_len {
+    return render_branch2_full((index, content), cl_len, all_heads, admission);
+  }
+  let base_revs = index
+    .branch_heads()
+    .served((index, content), first_mutable, core::iter::empty())
+    .map_err(|_| CacheRefused::Unreadable)?;
+  let base_heads = group_heads((index, content), &base_revs)?;
+  render_branch2_full((index, content), first_mutable, &base_heads, admission)
+}
+
+/// Renders a `BranchCacheV2` body covering `0..prefix_len` with `heads` (`branchmap.py:742-756,
+/// 1115-1120`), charging its exact size to `admission`.
+fn render_branch2_full(
+  (index, content): (&HgIndex, &ContentStore),
+  prefix_len: u32,
+  heads: &HeadsByBranch,
+  admission: &mut Admission,
+) -> Result<Vec<u8>, CacheRefused> {
+  let tip_rev = prefix_len.checked_sub(1).ok_or(CacheRefused::Unreadable)?;
+  let tip_node = index
+    .changeset(content, tip_rev)
+    .ok_or(CacheRefused::Unreadable)?
+    .node;
+  let bound = branch2_size_bound(heads);
+  admission.charge(bound)?;
+  let mut out = Vec::with_capacity(usize::try_from(bound).unwrap_or(0));
+  crate::pushkey::encode_hex(&tip_node, &mut out);
+  out.push(b' ');
+  out.extend_from_slice(crate::decimal::Decimal::unsigned(u64::from(tip_rev)).as_bytes());
+  out.push(b'\n');
+  for (branch, nodes) in heads {
+    for &(node, closed) in nodes {
+      crate::pushkey::encode_hex(&node, &mut out);
+      out.extend_from_slice(if closed { b" c " } else { b" o " });
+      out.extend_from_slice(branch);
+      out.push(b'\n');
+    }
+  }
+  Ok(out)
+}
+
+/// Upper bound in bytes for a `BranchCacheV2` file holding `heads`.
+fn branch2_size_bound(heads: &HeadsByBranch) -> u64 {
+  let body = heads.iter().fold(0_u64, |acc, (branch, nodes)| {
+    let line = to_u64(BRANCH2_LINE_OVERHEAD).saturating_add(to_u64(branch.len()));
+    acc.saturating_add(line.saturating_mul(to_u64(nodes.len())))
+  });
+  to_u64(BRANCH2_HEADER_MAX).saturating_add(body)
+}
+
+/// Whether `branch` survives `branchmap.py:647-650` (`line.split(b" ", 2)` and `label.strip()`)
+/// round-trip byte-for-byte.
+fn is_branch2_safe(branch: &[u8]) -> bool {
+  let (Some(&first), Some(&last)) = (branch.first(), branch.last()) else {
+    return false;
+  };
+  !is_py_ascii_space(first)
+    && !is_py_ascii_space(last)
+    && !branch.iter().any(|&byte| byte == b'\n' || byte == b'\r')
+}
+
+/// Format: Python `bytes.strip()` ASCII whitespace set (`b' \t\n\r\x0b\x0c'`).
+fn is_py_ascii_space(byte: u8) -> bool {
+  matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Whether all branch names in `heads` can be represented in `rbc-names-v2` and indexed in
+/// `rbc-revs-v2`'s 31-bit branch slot.
+fn rbc_names_safe(heads: &HeadsByBranch) -> bool {
+  u32::try_from(heads.len()).is_ok_and(|count| count <= RBC_INDEX_MASK)
+    && heads.keys().all(|branch| !branch.contains(&0))
+}
+
+#[cfg(test)]
+mod tests {
+  use slates_vcs::{ContentId, ContentStore};
+
+  use super::{
+    BRANCH2_BASE, BRANCH2_SERVED, CacheRefused, RBC_CLOSED_BIT, RBC_NAMES_V2, RBC_REVS_V2,
+    StepOutcome, StreamCaches,
+  };
+  use crate::index::{HgIndex, NewChangeset};
+  use crate::render::StepCopy;
+  use crate::{Admission, NULL_NODE, Node};
+
+  fn node_of(tag: u8) -> Node {
+    let mut node = [0u8; 20];
+    node[0] = tag;
+    node[1] = tag.wrapping_mul(17);
+    node[2] = tag.wrapping_mul(31);
+    node[3] = tag.wrapping_mul(53);
+    node[19] = tag.wrapping_add(1);
+    node
+  }
+
+  fn put_text(store: &mut ContentStore, tag: u8) -> ContentId {
+    let body = format!("changeset-{tag}\n");
+    store.put(body.as_bytes()).expect("admit text")
+  }
+
+  fn mk_cs(
+    store: &mut ContentStore,
+    tag: u8,
+    p1: Node,
+    p2: Node,
+    branch: &'static [u8],
+    closed: bool,
+  ) -> NewChangeset<'static> {
+    NewChangeset {
+      node: node_of(tag),
+      p1,
+      p2,
+      flags: 0,
+      len: 12,
+      text: put_text(store, tag),
+      manifest: NULL_NODE,
+      closed,
+      branch,
+    }
+  }
+
+  fn hex(node: &Node) -> String {
+    let mut out = Vec::new();
+    crate::pushkey::encode_hex(node, &mut out);
+    String::from_utf8(out).expect("hex utf8")
+  }
+
+  fn parse_stream2(mut payload: &[u8]) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+    let read_uvarint = |rest: &mut &[u8]| -> usize {
+      let (mut val, mut shift) = (0_u64, 0_u32);
+      loop {
+        let (&b, tail) = rest.split_first().expect("varint byte");
+        *rest = tail;
+        val |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+          return usize::try_from(val).expect("usize");
+        }
+        shift += 7;
+      }
+    };
+    let mut files = Vec::new();
+    while let Some((&src, tail)) = payload.split_first() {
+      payload = tail;
+      let name_len = read_uvarint(&mut payload);
+      let data_len = read_uvarint(&mut payload);
+      let (name, tail) = payload.split_at(name_len);
+      let (data, tail) = tail.split_at(data_len);
+      files.push((src, name.to_vec(), data.to_vec()));
+      payload = tail;
+    }
+    files
+  }
+
+  fn drain_caches(
+    caches: &mut StreamCaches,
+    index: &HgIndex,
+    store: &ContentStore,
+    step_copy: StepCopy,
+    turn_room: u64,
+  ) -> Vec<(u8, Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for _ in 0..10_000 {
+      let mut room = Admission::new(turn_room);
+      match caches
+        .step((index, store), step_copy, &mut room, false, &mut out)
+        .expect("step succeeds")
+      {
+        StepOutcome::More => {}
+        StepOutcome::Deferred => panic!("unexpected defer on fresh room"),
+        StepOutcome::Done => break,
+      }
+    }
+    assert!(caches.is_done(), "caches finished");
+    let files = parse_stream2(&out);
+    assert_eq!(u64::try_from(files.len()).unwrap(), caches.file_count());
+    let total_bytes: u64 = files
+      .iter()
+      .map(|(_, _, b)| u64::try_from(b.len()).unwrap())
+      .sum();
+    assert_eq!(total_bytes, caches.byte_count());
+    assert!(files.iter().all(|(src, _, _)| *src == b'c'));
+    files
+  }
+
+  /// Empty repository emits zero `[c]` cache files and zero bytes (matching stock hg 7.2).
+  #[test]
+  fn empty_repo_plans_zero_cache_files() {
+    let store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let index = HgIndex::new();
+    let mut room = Admission::new(1 << 20);
+    let plan = StreamCaches::plan((&index, &store), (&[], false), &mut room).expect("plan");
+    assert_eq!(plan.file_count(), 0);
+    assert_eq!(plan.byte_count(), 0);
+    assert!(plan.is_done());
+  }
+
+  /// Single public commit emits exact `branch2-base`, `rbc-names-v2`, and `rbc-revs-v2` (and no
+  /// `branch2-served`, matching stock hg 7.2 where `served` inherits `base`).
+  #[test]
+  fn single_public_commit_emits_exact_branch2_base_and_rbc() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs0 = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false);
+    index.append_changesets(&mut store, &[cs0]).expect("append");
+
+    let mut room = Admission::new(1 << 20);
+    let mut plan = StreamCaches::plan((&index, &store), (&[], false), &mut room).expect("plan");
+    let files = drain_caches(
+      &mut plan,
+      &index,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+
+    assert_eq!(files.len(), 3);
+    let n0 = node_of(1);
+    let expected_branch2 = format!("{} 0\n{} o default\n", hex(&n0), hex(&n0));
+    assert_eq!(files[0].1, BRANCH2_BASE);
+    assert_eq!(files[0].2, expected_branch2.as_bytes());
+    assert_eq!(files[1].1, RBC_NAMES_V2);
+    assert_eq!(files[1].2, b"default");
+    assert_eq!(files[2].1, RBC_REVS_V2);
+    let mut expected_rbc = Vec::new();
+    expected_rbc.extend_from_slice(&n0[..4]);
+    expected_rbc.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(files[2].2, expected_rbc);
+  }
+
+  /// Multi-branch DAG with closed branch, reopened/merged topological branch heads, and UTF-8
+  /// non-ASCII branch name produces exact `branch2-base`, `rbc-names-v2`, and `rbc-revs-v2`.
+  #[test]
+  fn multi_branch_closed_merged_and_utf8_heads_match_hg_format() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let n0 = node_of(10);
+    let n1 = node_of(11);
+    let n2 = node_of(12);
+    let n3 = node_of(13);
+    let n4 = node_of(14);
+    let n5 = node_of(15);
+    let rows = [
+      // rev 0: default root
+      mk_cs(&mut store, 10, NULL_NODE, NULL_NODE, b"default", false),
+      // rev 1: feat/café branch head (later superseded through default -> rev 4!)
+      mk_cs(&mut store, 11, n0, NULL_NODE, "feat/café".as_bytes(), false),
+      // rev 2: closed branch head
+      mk_cs(&mut store, 12, n0, NULL_NODE, b"old", true),
+      // rev 3: default merges rev 1 (still leaves rev 1 as feat/café head until rev 4!)
+      mk_cs(&mut store, 13, n0, n1, b"default", false),
+      // rev 4: feat/café off rev 3 (ends rev 1 through default via uncertain walk!)
+      mk_cs(&mut store, 14, n3, NULL_NODE, "feat/café".as_bytes(), false),
+      // rev 5: second head on default off rev 0 (closed)
+      mk_cs(&mut store, 15, n0, NULL_NODE, b"default", true),
+    ];
+    index.append_changesets(&mut store, &rows).expect("append");
+
+    let mut room = Admission::new(1 << 20);
+    let mut plan = StreamCaches::plan((&index, &store), (&[], false), &mut room).expect("plan");
+    // Step with tight StepCopy to exercise paced `rbc-revs-v2` slicing across steps.
+    let files = drain_caches(
+      &mut plan,
+      &index,
+      &store,
+      StepCopy::unlearned(16, 64),
+      1 << 20,
+    );
+
+    let expected_branch2 = format!(
+      "{} 5\n{} o default\n{} c default\n{} o feat/café\n{} c old\n",
+      hex(&n5),
+      hex(&n3),
+      hex(&n5),
+      hex(&n4),
+      hex(&n2),
+    );
+    assert_eq!(files[0].1, BRANCH2_BASE);
+    assert_eq!(files[0].2, expected_branch2.as_bytes());
+
+    assert_eq!(files[1].1, RBC_NAMES_V2);
+    assert_eq!(files[1].2, "default\0feat/café\0old".as_bytes());
+
+    // Branch indices: default=0, feat/café=1, old=2.
+    assert_eq!(files[2].1, RBC_REVS_V2);
+    let mut expected_rbc = Vec::new();
+    for (node, idx, closed) in [
+      (n0, 0u32, false),
+      (n1, 1u32, false),
+      (n2, 2u32, true),
+      (n3, 0u32, false),
+      (n4, 1u32, false),
+      (n5, 0u32, true),
+    ] {
+      expected_rbc.extend_from_slice(&node[..4]);
+      let info = idx | if closed { RBC_CLOSED_BIT } else { 0 };
+      expected_rbc.extend_from_slice(&info.to_be_bytes());
+    }
+    assert_eq!(files[2].2, expected_rbc);
+  }
+
+  fn three_commit_draft_fixture() -> (ContentStore, HgIndex, [Node; 3]) {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let n0 = node_of(1);
+    let n1 = node_of(2);
+    let n2 = node_of(3);
+    let rows = [
+      mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false),
+      mk_cs(&mut store, 2, n0, NULL_NODE, b"draft-br", false),
+      mk_cs(&mut store, 3, n1, NULL_NODE, b"default", false),
+    ];
+    index.append_changesets(&mut store, &rows).expect("append");
+    (store, index, [n0, n1, n2])
+  }
+
+  /// Non-publishing repo with partial public prefix emits `branch2-base` for `0..first_mutable`
+  /// plus `branch2-served` when no obsmarkers exist, and omits `branch2-served` when markers exist.
+  #[test]
+  fn non_publishing_partial_draft_splits_base_and_served() {
+    let (store, index, [n0, n1, n2]) = three_commit_draft_fixture();
+    let mut room = Admission::new(1 << 20);
+    let mut plan = StreamCaches::plan((&index, &store), (&[n1], false), &mut room).expect("plan");
+    let files = drain_caches(
+      &mut plan,
+      &index,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[0].1, BRANCH2_BASE);
+    assert_eq!(
+      files[0].2,
+      format!("{} 0\n{} o default\n", hex(&n0), hex(&n0)).as_bytes()
+    );
+    assert_eq!(files[1].1, BRANCH2_SERVED);
+    assert_eq!(
+      files[1].2,
+      format!(
+        "{} 2\n{} o default\n{} o draft-br\n",
+        hex(&n2),
+        hex(&n2),
+        hex(&n1)
+      )
+      .as_bytes()
+    );
+    assert_eq!(files[2].1, RBC_NAMES_V2);
+    assert_eq!(files[3].1, RBC_REVS_V2);
+  }
+
+  /// Non-publishing repos with obsmarkers omit `branch2-served`; all-draft repos (`first_mutable == 0`)
+  /// emit the empty `-1` `branch2-base` header alongside `branch2-served`.
+  #[test]
+  fn non_publishing_markers_and_all_draft_base_headers() {
+    let (store, index, [n0, n1, _]) = three_commit_draft_fixture();
+    let mut room = Admission::new(1 << 20);
+    let mut plan_m = StreamCaches::plan((&index, &store), (&[n1], true), &mut room).expect("plan");
+    let files_m = drain_caches(
+      &mut plan_m,
+      &index,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files_m.len(), 3);
+    assert_eq!(files_m[0].1, BRANCH2_BASE);
+    assert_eq!(files_m[1].1, RBC_NAMES_V2);
+    assert_eq!(files_m[2].1, RBC_REVS_V2);
+
+    let mut plan_all_draft =
+      StreamCaches::plan((&index, &store), (&[n0], false), &mut room).expect("plan");
+    let files_d = drain_caches(
+      &mut plan_all_draft,
+      &index,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files_d.len(), 4);
+    assert_eq!(files_d[0].1, BRANCH2_BASE);
+    assert_eq!(
+      files_d[0].2,
+      b"0000000000000000000000000000000000000000 -1\n"
+    );
+    assert_eq!(files_d[1].1, BRANCH2_SERVED);
+  }
+
+  /// Invalid UTF-8 branch names omit all caches safely; newline/whitespace branch names omit
+  /// `branch2-*` while keeping `rbc-*`; NUL branch names omit `rbc-*` while keeping `branch2-*`.
+  #[test]
+  fn exotic_branch_names_are_safely_guarded() {
+    // 1. Invalid UTF-8 raw bytes -> 0 files.
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"raw-\xff-br", false);
+    index.append_changesets(&mut store, &[cs]).expect("append");
+    let mut room = Admission::new(1 << 20);
+    let plan = StreamCaches::plan((&index, &store), (&[], false), &mut room).expect("plan");
+    assert_eq!(plan.file_count(), 0);
+
+    // 2. Trailing space -> omits branch2-*, keeps rbc-*.
+    let mut index2 = HgIndex::new();
+    let cs2 = mk_cs(&mut store, 2, NULL_NODE, NULL_NODE, b"spaced ", false);
+    index2
+      .append_changesets(&mut store, &[cs2])
+      .expect("append");
+    let mut plan2 = StreamCaches::plan((&index2, &store), (&[], false), &mut room).expect("plan");
+    let files2 = drain_caches(
+      &mut plan2,
+      &index2,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files2.len(), 2);
+    assert_eq!(files2[0].1, RBC_NAMES_V2);
+    assert_eq!(files2[1].1, RBC_REVS_V2);
+
+    // 3. Embedded NUL -> omits rbc-*, keeps branch2-base.
+    let mut index3 = HgIndex::new();
+    let cs3 = mk_cs(&mut store, 3, NULL_NODE, NULL_NODE, b"a\0b", false);
+    index3
+      .append_changesets(&mut store, &[cs3])
+      .expect("append");
+    let mut plan3 = StreamCaches::plan((&index3, &store), (&[], false), &mut room).expect("plan");
+    let files3 = drain_caches(
+      &mut plan3,
+      &index3,
+      &store,
+      StepCopy::unlearned(u64::MAX, 64),
+      1 << 20,
+    );
+    assert_eq!(files3.len(), 1);
+    assert_eq!(files3[0].1, BRANCH2_BASE);
+  }
+
+  /// Admission exhaustion defers cleanly when `has_prior_output` is true and refuses `Past` when
+  /// nothing has been emitted on the turn yet.
+  #[test]
+  fn tight_admission_defers_with_prior_output_and_refuses_when_empty() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false);
+    index.append_changesets(&mut store, &[cs]).expect("append");
+
+    let mut plan_room = Admission::new(1 << 20);
+    let mut plan =
+      StreamCaches::plan((&index, &store), (&[], false), &mut plan_room).expect("plan");
+    let mut out = Vec::new();
+    let mut tiny = Admission::new(1);
+    let deferred = plan
+      .step(
+        (&index, &store),
+        StepCopy::unlearned(64, 64),
+        &mut tiny,
+        true,
+        &mut out,
+      )
+      .expect("defers cleanly");
+    assert_eq!(deferred, StepOutcome::Deferred);
+    assert!(out.is_empty());
+
+    let mut tiny2 = Admission::new(1);
+    let refused = plan.step(
+      (&index, &store),
+      StepCopy::unlearned(64, 64),
+      &mut tiny2,
+      false,
+      &mut out,
+    );
+    assert!(matches!(refused, Err(CacheRefused::Past(_))));
+  }
+}

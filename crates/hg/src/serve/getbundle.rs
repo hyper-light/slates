@@ -724,16 +724,20 @@ pub fn getbundle(
 }
 
 /// A `stream2` bundle2 clone's streaming state inside [`Answering`]: the revlog streamer, optional
-/// `phaseroots` payload for non-publishing repositories, and a reusable staging buffer so each
-/// turn emits one `StepCopy`-budgeted payload slice without per-turn `Vec` allocation.
+/// `phaseroots` payload for non-publishing repositories, synthesized `[c]` cache entries
+/// (`branch2-*`, `rbc-*`), and a persistent staging buffer that coalesces small emissions across
+/// paced steps into `StepCopy`-sized bundle2 payload chunks.
 #[derive(Debug)]
 struct Streamed {
   /// A stream clone's files ([`crate::render::Streaming`] framed as a `stream2` part's payload), while they are sent.
   streaming: crate::render::Streaming,
   /// A stream clone's `phaseroots`, sent after its revlogs where the repository is not publishing.
   phaseroots: Option<Vec<u8>>,
-  /// Reusable chunk staging buffer so [`streamed_payload`] emits one `StepCopy`-budgeted slice per
-  /// turn as one bundle2 payload chunk without allocating a fresh `Vec` each turn.
+  /// Synthesized Mercurial 7.2 `.hg/cache/` (`[c]`) entries emitted after store files.
+  caches: crate::stream_cache::StreamCaches,
+  /// Whether `streaming` has emitted its final revlog byte.
+  revlogs_done: bool,
+  /// Persistent chunk staging buffer coalescing small steps into `StepCopy`-sized bundle2 chunks.
   scratch: Vec<u8>,
 }
 
@@ -821,11 +825,7 @@ impl Answering {
     let caps = bundle2_capabilities(asked.bundlecaps, admission, &mut unquoted)?;
     let outgoing = pull::outgoing(store, asked.heads, asked.common, admission)?;
     let stream = match stream_asked(store, asked.stream, &caps)? {
-      Some(streaming) => Some(Box::new(Streamed {
-        streaming,
-        phaseroots: stream_phaseroots(store, admission)?,
-        scratch: Vec::new(),
-      })),
+      Some(streaming) => Some(Box::new(begin_streamed(store, streaming, admission)?)),
       None => None,
     };
     // A stream clone carries every changeset; 7.2's client asks it with `cg=0`, and none is sent beside it.
@@ -975,11 +975,54 @@ impl Answering {
   }
 }
 
+/// Builds [`Streamed`] for a `stream2` clone: collects optional `phaseroots` and plans exact
+/// Mercurial 7.2 `[c]` cache files (`branch2-*`, `rbc-*`) in O(branches), charging in-memory
+/// buffers to `admission`.
+fn begin_streamed(
+  store: &impl Store,
+  streaming: crate::render::Streaming,
+  admission: &mut Admission,
+) -> Result<Streamed, Refusal> {
+  let (phaseroots, draft_roots) = stream_phaseroots(store, admission)?;
+  let caches = match store.revlogs() {
+    Some((index, content)) => {
+      let has_markers = store.markers().next().is_some() || index.markers_len(content) > 0;
+      crate::stream_cache::StreamCaches::plan(
+        (index, content),
+        (&draft_roots, has_markers),
+        admission,
+      )
+      .map_err(cache_refused)?
+    }
+    None => crate::stream_cache::StreamCaches::empty(),
+  };
+  Ok(Streamed {
+    streaming,
+    phaseroots,
+    caches,
+    revlogs_done: false,
+    scratch: Vec::new(),
+  })
+}
+
+/// Converts a `[c]` stream-cache refusal into a `getbundle` [`Refusal`].
+fn cache_refused(err: crate::stream_cache::CacheRefused) -> Refusal {
+  match err {
+    crate::stream_cache::CacheRefused::Past(past) => Refusal::PastAdmission(past),
+    crate::stream_cache::CacheRefused::Unreadable => Refusal::Store {
+      what: "a changeset's branch",
+    },
+    crate::stream_cache::CacheRefused::TooLong => Refusal::Store {
+      what: "a cache entry",
+    },
+  }
+}
+
 /// A stream clone's step (7.2's `addpartbundlestream2`, version `v2`): while its files are counted, advances up to a
 /// window's worth of rows a step without writing; then writes the stream's head and `stream2` part header; then emits
-/// one `StepCopy`-budgeted slice of file entries into one payload chunk a turn; then writes `phaseroots` and the part's
-/// end. Whether it has more to write. A store that keeps no row of a revision the stream must send is refused before
-/// anything is written (7.2 serves no stream of a store it cannot read; `stream_out` answers `1`).
+/// `StepCopy`-coalesced bundle2 payload chunks of revlogs, optional `phaseroots`, and `[c]` caches, ending with the
+/// closing zero-length chunk. Whether it has more to write. A store that keeps no row of a revision the stream must
+/// send is refused before anything is written (7.2 serves no stream of a store it cannot read; `stream_out` answers `1`).
 fn streamed_step(
   stream: &mut Streamed,
   head: &mut Option<Vec<u8>>,
@@ -988,14 +1031,15 @@ fn streamed_step(
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
   let logs = store.revlogs().ok_or(Refusal::Store { what: "a revlog" })?;
-  stream.streaming.set_step_copy(store.step_copy());
+  let step_copy = store.step_copy();
+  stream.streaming.set_step_copy(step_copy);
   if let Some(written) = head.as_mut() {
     if streamed_head(stream, written, logs, room, out)? {
       *head = None;
     }
     return Ok(true);
   }
-  streamed_payload(stream, logs, room, out)
+  streamed_payload(stream, logs, step_copy, room, out)
 }
 
 /// Advances counting up to [`crate::render::rows_a_step`] steps per turn, and once counted writes `HG20` and the
@@ -1033,6 +1077,8 @@ fn streamed_head(
         ),
         None => (files, bytes),
       };
+      let files = files.saturating_add(stream.caches.file_count());
+      let bytes = bytes.saturating_add(stream.caches.byte_count());
       let built = stream_part(files, bytes);
       crate::bundle2::put_part_header(&built_part(&built, 0), written)
         .map_err(|_| unencodable("a part"))?;
@@ -1043,30 +1089,71 @@ fn streamed_head(
   }
 }
 
-/// Advances the `stream2` payload by one `StepCopy`-budgeted slice into `stream.scratch`, appends
-/// `phaseroots` once revlogs finish, and emits one bundle2 payload chunk (plus the closing
-/// zero-length chunk when done).
+/// Advances the `stream2` payload by one paced step into `stream.scratch` and flushes a coalesced
+/// bundle2 payload chunk once `stream.scratch` reaches `step_copy.bytes`, a store want pauses the
+/// stream, tight admission defers an item, or the `STREAM2` part ends.
 fn streamed_payload(
   stream: &mut Streamed,
   (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  step_copy: crate::render::StepCopy,
   room: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<bool, Refusal> {
-  stream.scratch.clear();
-  let mut more = stream
-    .streaming
-    .step(index, content, room, &mut stream.scratch)
-    .map_err(super::stream::revlog_refused)?;
-  if !more {
-    more = finish_streamed_phaseroots(stream, room)?;
-  }
-  if !stream.scratch.is_empty() {
+  let (more, deferred) = advance_streamed_once(stream, (index, content), step_copy, room)?;
+  let flush = !more
+    || deferred
+    || stream.streaming.wants().is_some()
+    || step_copy.bytes == u64::MAX
+    || to_u64(stream.scratch.len()) >= step_copy.bytes;
+  if flush && !stream.scratch.is_empty() {
     crate::bundle2::put_payload_chunk(out, &stream.scratch).map_err(|_| unencodable("a chunk"))?;
+    stream.scratch.clear();
   }
   if !more {
     crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
   }
   Ok(more)
+}
+
+/// Advances the `stream2` body by one paced step across revlogs, `phaseroots`, and `[c]` caches,
+/// returning `(more, deferred)`.
+fn advance_streamed_once(
+  stream: &mut Streamed,
+  (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
+  step_copy: crate::render::StepCopy,
+  room: &mut Admission,
+) -> Result<(bool, bool), Refusal> {
+  if !stream.revlogs_done {
+    let revlogs_more = stream
+      .streaming
+      .step(index, content, room, &mut stream.scratch)
+      .map_err(super::stream::revlog_refused)?;
+    if revlogs_more {
+      return Ok((true, false));
+    }
+    stream.revlogs_done = true;
+  }
+  if stream.phaseroots.is_some() {
+    if finish_streamed_phaseroots(stream, room)? {
+      return Ok((true, true));
+    }
+    return Ok((!stream.caches.is_done(), false));
+  }
+  match stream
+    .caches
+    .step(
+      (index, content),
+      step_copy,
+      room,
+      !stream.scratch.is_empty(),
+      &mut stream.scratch,
+    )
+    .map_err(cache_refused)?
+  {
+    crate::stream_cache::StepOutcome::More => Ok((true, false)),
+    crate::stream_cache::StepOutcome::Deferred => Ok((true, true)),
+    crate::stream_cache::StepOutcome::Done => Ok((false, false)),
+  }
 }
 
 /// Appends `phaseroots` to `stream.scratch` after the revlogs finish, deferring to the next turn if
@@ -1095,19 +1182,19 @@ fn finish_streamed_phaseroots(
 
 /// A stream clone's `phaseroots` where the repository is not publishing (7.2's `_walkstreamfullstorefiles`, after the
 /// revlogs; its client takes the stream's phases for its own and asks none): each draft root, sorted, as 7.2's
-/// `_writeroots` writes it (`1 <hex node>`); none for a publishing repository, whose every changeset is public, nor
-/// where no changeset is draft. A
-/// secret changeset serves no stream ([`stream_asked`]). Its bytes charged to `admission`.
+/// `_writeroots` writes it (`1 <hex node>`), paired with the deduplicated draft root nodes (reused to compute the
+/// `base` filter boundary for `branch2-base`); `(None, [])` for a publishing repository or where no changeset is draft.
+/// A secret changeset serves no stream ([`stream_asked`]). Its bytes charged to `admission`.
 fn stream_phaseroots(
   store: &impl Store,
   admission: &mut Admission,
-) -> Result<Option<Vec<u8>>, Refusal> {
+) -> Result<(Option<Vec<u8>>, Vec<Node>), Refusal> {
   if store.publishing() {
-    return Ok(None);
+    return Ok((None, Vec::new()));
   }
   let mut roots: Vec<Node> = store.draft_roots().collect();
   if roots.is_empty() {
-    return Ok(None);
+    return Ok((None, Vec::new()));
   }
   roots.sort_unstable();
   roots.dedup();
@@ -1120,7 +1207,7 @@ fn stream_phaseroots(
     crate::pushkey::encode_hex(root, &mut bytes);
     bytes.push(NEWLINE);
   }
-  Ok(Some(bytes))
+  Ok((Some(bytes), roots))
 }
 
 /// The `stream2` part of a stream sending `files` files of `bytes` bytes, its payload sent apart: its counts and the

@@ -105,6 +105,7 @@ pub mod revlog_chunk;
 pub mod serve;
 pub mod ssh;
 pub mod store;
+pub(crate) mod stream_cache;
 pub mod tags;
 pub mod wire;
 

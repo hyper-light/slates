@@ -75,6 +75,8 @@ const FLAGS_BITS: u32 = 16;
 const OBSSTORE: &[u8] = b"obsstore";
 /// Format: a `stream2` file's source byte for the store (7.2's `_srcstore`).
 const STORE_SOURCE: u8 = b's';
+/// Format: a `stream2` file's source byte for `.hg/cache/` (7.2's `_srccache`).
+const CACHE_SOURCE: u8 = b'c';
 /// Format: the most bytes an unsigned varint of a `u64` takes (64 bits at seven a byte, rounded up).
 const UVARINT_BYTES: u64 = 10;
 /// Format: the bits of a varint's byte that carry the value.
@@ -2495,25 +2497,51 @@ fn file_head(
   }
 }
 
-/// A file's head in a `stream2` part's payload (7.2's `_emit2`): its source, the store (`s`); its name's length and its
-/// size, each an unsigned varint; then its store path before encoding.
+/// Upper bound on bytes [`entry_head`] charges for a `stream2` file entry named `name`.
+pub(crate) fn entry_head_bound(name: &[u8]) -> u64 {
+  // Format: the source's byte, two varints of at most `UVARINT_BYTES` each, and the name.
+  to_u64(name.len())
+    .saturating_add(UVARINT_BYTES.saturating_mul(2))
+    .saturating_add(1)
+}
+
+/// A file's head in a `stream2` part's payload (7.2's `_emit2`): its `source` byte (`s` for store,
+/// `c` for cache), its name's length and its size as unsigned varints, then its path.
+fn entry_head(
+  source: u8,
+  name: &[u8],
+  size: u64,
+  admission: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), Refused> {
+  admission.charge(entry_head_bound(name))?;
+  out.push(source);
+  put_uvarint(to_u64(name.len()), out);
+  put_uvarint(size, out);
+  out.extend_from_slice(name);
+  Ok(())
+}
+
+/// A store file's head in a `stream2` part's payload (7.2's `_emit2`): source `s` (`_srcstore`),
+/// its name's length and its size as unsigned varints, then its store path before encoding.
 pub(crate) fn file_entry(
   name: &[u8],
   size: u64,
   admission: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<(), Refused> {
-  // Format: the source's byte, two varints of at most `UVARINT_BYTES` each, and the name.
-  admission.charge(
-    to_u64(name.len())
-      .saturating_add(UVARINT_BYTES.saturating_mul(2))
-      .saturating_add(1),
-  )?;
-  out.push(STORE_SOURCE);
-  put_uvarint(to_u64(name.len()), out);
-  put_uvarint(size, out);
-  out.extend_from_slice(name);
-  Ok(())
+  entry_head(STORE_SOURCE, name, size, admission, out)
+}
+
+/// A cache file's head in a `stream2` part's payload (7.2's `_emit2`): source `c` (`_srccache`),
+/// its name's length and its size as unsigned varints, then its cache path under `.hg/cache/`.
+pub(crate) fn cache_entry(
+  name: &[u8],
+  size: u64,
+  admission: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), Refused> {
+  entry_head(CACHE_SOURCE, name, size, admission, out)
 }
 
 /// Appends `value` as an unsigned varint (7.2's `util.uvarintencode`): seven bits a byte, least significant first, the
