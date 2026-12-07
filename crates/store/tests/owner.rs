@@ -14,7 +14,7 @@ use slates_land::store_root::{StoreGrant, StoreRoot};
 use slates_rt::runtime::{LocalRuntime, RuntimeConfig};
 use slates_store::log::{Header, SectionKind, Tool};
 use slates_store::owner::StoreOwner;
-use slates_store::store::Sizing;
+use slates_store::store::{Sizing, Store};
 
 fn scratch(name: &str) -> PathBuf {
   let dir =
@@ -1079,6 +1079,31 @@ fn read_section_verifies_inline_bytes_at_boundary() {
   let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Opens `dir` directly as a [`Store`], runs [`Store::scrub`], and returns `(durable_end, sequences)`
+/// for repository 11 so owner tests verify recovery and durability strictly through observable APIs.
+fn open_and_scrub_repo11(dir: &Path) -> (u64, Vec<u64>) {
+  let grant = StoreGrant {
+    repository: 1,
+    target: StoreRoot::identify(dir).unwrap(),
+    issued_ns: 0,
+  };
+  let sizing = Sizing {
+    memory: 512 << 10,
+    disk: 1 << 30,
+    extent_bytes: 64 << 10,
+    fanout: 8,
+  };
+  let mut store = Store::open(StoreRoot::open(dir, &grant).unwrap(), sizing).unwrap();
+  store.scrub().unwrap();
+  let seqs = store
+    .changesets(11, 0, 10)
+    .unwrap()
+    .into_iter()
+    .map(|row| row.sequence)
+    .collect();
+  (store.durable_end(), seqs)
+}
+
 /// S4 (A-904): Do: drive `StoreOwner` / `StoreHandle` / `SlicedLanding` with
 /// `SlicedLanding::commit_buffered`, `StoreHandle::land_buffered`, `StoreHandle::sync` (including
 /// a `sync()` submitted concurrently while a sliced landing is open), `StoreHandle::forget` on a
@@ -1088,7 +1113,8 @@ fn read_section_verifies_inline_bytes_at_boundary() {
 /// `sync()` with `buffered_landings_synced == 3`, the concurrent `sync()` waits cleanly until the
 /// open sliced landing commits, `forget` of a buffered landing syncs+forgets without resurrection,
 /// and clean `StoreOwner::stop()` syncs and checkpoints the trailing buffered landing so reopening
-/// recovers `[1, 2, 3, 4]` intact.
+/// and `scrub()` recover `[1, 2, 3, 4]` intact and a subsequent append lands at `durable_end` and
+/// survives another reopen and `scrub()`.
 #[test]
 fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
   let dir = scratch("s4-owner-buffered");
@@ -1213,33 +1239,47 @@ fn s4_owner_buffered_sliced_and_whole_landings_sync_barrier_and_stop_fence() {
   assert_eq!(synced_count, 3);
   owner.stop().unwrap();
 
-  // Clean stop synced and checkpointed seq=4 (leaving the 48-byte `SLSF` sync-proof fence right at
-  // `durable_end`): reopen must recover [1, 2, 3, 4] and p4 intact!
-  let log_path = dir.join("changesets");
-  let bytes = std::fs::read(&log_path).unwrap();
-  let fence_bytes = u64::try_from(slates_store::log::SYNC_FENCE_BYTES).unwrap();
-  assert_eq!(
-    u64::try_from(bytes.len()).unwrap(),
-    durable_end + fence_bytes
-  );
-  let fence_at = usize::try_from(durable_end).unwrap();
-  assert_eq!(
-    &bytes[fence_at..fence_at + slates_store::log::SYNC_FENCE_MAGIC.len()],
-    &slates_store::log::SYNC_FENCE_MAGIC
-  );
+  // Clean stop synced and checkpointed seq=4: direct reopen + scrub must observe [1, 2, 3, 4] at
+  // `durable_end`, and a subsequent append over the reopened owner must continue at `durable_end`
+  // and survive another stop + reopen + scrub cleanly (R5).
+  assert_eq!(open_and_scrub_repo11(&dir), (durable_end, vec![1, 2, 3, 4]));
 
+  let p5 = vec![0xE5u8; 2_048];
+  let id5 = *blake3::hash(&p5).as_bytes();
   let reopened = start(&dir);
   let handle = reopened.handle();
-  let (seqs, p4_found) = runtime
-    .block_on(async move {
-      let rows = handle.changesets(11, 0, 10).await.unwrap();
-      let seqs: Vec<u64> = rows.iter().map(|row| row.sequence).collect();
-      let p4 = handle.piece(id_unsynced, 3_072, 0).await.unwrap();
-      (seqs, p4)
+  let (seqs, p4_found, r5_offset, r5_end) = runtime
+    .block_on({
+      let p5 = p5.clone();
+      async move {
+        let rows = handle.changesets(11, 0, 10).await.unwrap();
+        let seqs: Vec<u64> = rows.iter().map(|row| row.sequence).collect();
+        let p4 = handle.piece(id_unsynced, 3_072, 0).await.unwrap();
+        let r5 = handle
+          .land(header(5), vec![(SectionKind::Payload, p5)])
+          .await
+          .unwrap();
+        (seqs, p4, r5.offset, r5.end())
+      }
     })
     .unwrap();
   assert_eq!(seqs, vec![1, 2, 3, 4]);
   assert_eq!(p4_found.as_deref(), Some(p_unsynced.as_slice()));
+  assert_eq!(r5_offset, durable_end);
   reopened.stop().unwrap();
+
+  assert_eq!(open_and_scrub_repo11(&dir), (r5_end, vec![1, 2, 3, 4, 5]));
+  let reopened_again = start(&dir);
+  let handle = reopened_again.handle();
+  let (p4_again, p5_found) = runtime
+    .block_on(async move {
+      let p4 = handle.piece(id_unsynced, 3_072, 0).await.unwrap();
+      let p5 = handle.piece(id5, 2_048, 0).await.unwrap();
+      (p4, p5)
+    })
+    .unwrap();
+  assert_eq!(p4_again.as_deref(), Some(p_unsynced.as_slice()));
+  assert_eq!(p5_found.as_deref(), Some(p5.as_slice()));
+  reopened_again.stop().unwrap();
   let _ = std::fs::remove_dir_all(&dir);
 }

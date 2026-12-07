@@ -1286,14 +1286,17 @@ impl<F: BlockFile> ChangesetLog<F> {
   }
 
   /// Writes the checked open record's trailer for `located`, then either buffers (`SyncPolicy::Buffered`)
-  /// or flushes (`SyncPolicy::Sync`) and advances the log cursors accordingly. A refused trailer
-  /// write lets the record go ([`Self::abandon_record`]): the commit is refused, so the record must
-  /// read uncommitted whatever part of the trailer reached the file. On a refused flush while
-  /// [`SyncState::Synced`], the trailer reached the file and may already be durable so the first
-  /// section's closed head stays as written (A-946 R22). On a refused flush while
-  /// [`SyncState::Buffered`], the refused synchronous record past `end` is neutralized as an
-  /// authenticated `UnwrittenTail` and recorded in [`SyncState::SyncFailed`] so [`ChangesetLog::sync`]
-  /// durably invalidates it alongside `[durable_end, end)` and never resurrects the failed commit.
+  /// or flushes (`SyncPolicy::Sync`) and advances the log cursors accordingly. When a `SyncPolicy::Sync`
+  /// commit closes pending buffered records (`record.chain.durable_end_at_write < record.start`), it
+  /// appends the best-effort [`SYNC_FENCE_BYTES`]-byte authenticated `SLSF` sync-proof fence at `past`
+  /// with zero extra flush barriers, matching [`ChangesetLog::sync`]. A refused trailer write lets the
+  /// record go ([`Self::abandon_record`]): the commit is refused, so the record must read uncommitted
+  /// whatever part of the trailer reached the file. On a refused flush while [`SyncState::Synced`], the
+  /// trailer reached the file and may already be durable so the first section's closed head stays as
+  /// written (A-946 R22). On a refused flush while [`SyncState::Buffered`], the refused synchronous
+  /// record past `end` is neutralized as an authenticated `UnwrittenTail` and recorded in
+  /// [`SyncState::SyncFailed`] so [`ChangesetLog::sync`] durably invalidates it alongside
+  /// `[durable_end, end)` and never resurrects the failed commit.
   fn write_commit(
     &mut self,
     mut located: Located,
@@ -1337,6 +1340,9 @@ impl<F: BlockFile> ChangesetLog<F> {
         self.last_anchor = Some(anchor);
         self.last_identity_prefix = anchor.identity_prefix;
         self.sync_state = SyncState::Synced;
+        if record.chain.durable_end_at_write < record.start {
+          self.write_sync_fence(past, anchor.identity_prefix);
+        }
         Ok(located)
       }
     }
@@ -4246,18 +4252,22 @@ struct DamagedFrame {
 }
 
 /// O(1) tentative range tracked across a post-gap Rule C proof scan: the earliest tentative record
-/// offset to rewind to once proven, plus the `(end, identity_prefix)` of the latest tentative
-/// record seen so a trailing `SLSF` fence binds cryptographically to the batch's last record.
+/// offset to rewind to once proven, the highest `durable_end_at_write` seen across tentative
+/// candidates (preserving Rule A monotonicity against older stale frames), and the
+/// `(end, identity_prefix)` of the latest tentative record so a trailing `SLSF` fence binds
+/// cryptographically to the batch's last record.
 #[derive(Clone, Copy, Default)]
 struct TentativeSpan {
   first_offset: Option<u64>,
   last_end: Option<(u64, [u8; PREV_ID_BYTES])>,
+  max_durable_end: u64,
 }
 
 impl TentativeSpan {
   fn record(&mut self, located: &Located) {
     self.first_offset.get_or_insert(located.offset);
     self.last_end = Some((located.end(), id_prefix(&located.identity)));
+    self.max_durable_end = self.max_durable_end.max(located.durable_end_at_write);
   }
 
   fn is_empty(self) -> bool {
@@ -4463,8 +4473,9 @@ fn try_accept_scan_candidate<F: BlockFile>(
   progress: &mut RecoverState,
   each: &mut impl FnMut(&F, &Located),
 ) -> Option<bool> {
+  let min_durable = progress.min_durable_end.max(tentative.max_durable_end);
   if candidate.durable_end_at_write > candidate.offset
-    || candidate.durable_end_at_write < progress.min_durable_end
+    || candidate.durable_end_at_write < min_durable
   {
     return None;
   }
@@ -4492,53 +4503,120 @@ fn try_accept_scan_candidate<F: BlockFile>(
   None
 }
 
+/// Outcome of checking whether an intact `SLCC` trailer directly before an `SLSF` fence binds a
+/// single header-broken committed record spanning `[gap_at, fence.durable_end)` to `fence`.
+enum FenceTrailerBind {
+  /// Intact `SLCC` trailer directly before `fence.durable_end` matched `fence.prev_identity_prefix`
+  /// and spanned `[gap_at, fence.durable_end)`.
+  Bound,
+  /// No matching trailer bound `[gap_at, fence.durable_end)` to `fence`.
+  Unbound,
+  /// Recovery-wide linear read budget ran out before reading the trailer.
+  BudgetExhausted,
+}
+
+/// Checks whether the [`TRAILER_BYTES`] directly preceding `fence.durable_end` decode as a valid
+/// `SLCC` trailer for a single committed record starting at `gap_at` whose identity prefix matches
+/// `fence.prev_identity_prefix`.
+fn probe_fence_trailer_bind<F: BlockFile>(
+  file: &F,
+  gap_at: u64,
+  fence: SyncFence,
+  budget: &mut ResyncBudget,
+) -> Result<FenceTrailerBind, LogError> {
+  let trailer_bytes = u64::try_from(TRAILER_BYTES).map_err(|_| LogError::TooLarge)?;
+  let Some(trailer_at) = fence
+    .durable_end
+    .checked_sub(trailer_bytes)
+    .filter(|at| *at >= gap_at)
+  else {
+    return Ok(FenceTrailerBind::Unbound);
+  };
+  if !spend_read(budget) {
+    return Ok(FenceTrailerBind::BudgetExhausted);
+  }
+  let mut trailer = [0u8; TRAILER_BYTES];
+  file.read_exact_at(&mut trailer, trailer_at)?;
+  let Some((identity, record_len)) = decode_trailer(&trailer) else {
+    return Ok(FenceTrailerBind::Unbound);
+  };
+  let bound = record_len >= MIN_RECORD_BYTES
+    && id_prefix(&identity) == fence.prev_identity_prefix
+    && fence.durable_end.checked_sub(record_len) == Some(gap_at);
+  Ok(if bound {
+    FenceTrailerBind::Bound
+  } else {
+    FenceTrailerBind::Unbound
+  })
+}
+
+/// Evaluates an `SLSF` sync-proof fence encountered with no verified tentative records after
+/// `gap_at`: accepts only when bound directly to `damaged_frame` or to an intact `SLCC` trailer
+/// spanning `[gap_at, fence.durable_end)`.
+fn try_accept_tail_fence<F: BlockFile>(
+  file: &F,
+  gap_at: u64,
+  damaged_frame: Option<DamagedFrame>,
+  fence: SyncFence,
+  progress: &mut RecoverState,
+) -> Result<Option<bool>, LogError> {
+  if let Some(damaged) = damaged_frame {
+    if damaged.next != fence.durable_end || fence.prev_identity_prefix != damaged.recorded_prefix {
+      return Ok(None);
+    }
+    progress.proven_durable_end = progress.proven_durable_end.max(fence.durable_end);
+    accept_damaged_tail_frame(progress, gap_at, damaged);
+    return Ok(Some(false));
+  }
+  match probe_fence_trailer_bind(file, gap_at, fence, &mut progress.budget)? {
+    FenceTrailerBind::Bound => {
+      progress.proven_durable_end = progress.proven_durable_end.max(fence.durable_end);
+      record_skipped_gap(progress, gap_at, Some(fence.durable_end), fence.durable_end);
+      Ok(Some(false))
+    }
+    FenceTrailerBind::Unbound => Ok(None),
+    FenceTrailerBind::BudgetExhausted => {
+      progress.budget_exhausted = true;
+      Ok(Some(false))
+    }
+  }
+}
+
 /// Evaluates an authenticated `SLSF` sync-proof fence found during [`scan_post_gap_proof`],
-/// returning `Some(true)` to rewind once to `tentative.first_offset`, `Some(false)` to stop
-/// cleanly when no healthy trailing record precedes the fence, or `None` when the fence fails
-/// chain binding and scanning should continue.
-fn try_accept_scan_fence(
+/// accepting it only when cryptographically bound to the frame ending at `fence.durable_end`:
+/// `tentative.last_end == Some((fence.durable_end, fence.prev_identity_prefix))` when tentative
+/// records precede it, or [`try_accept_tail_fence`] when no tentative records precede it.
+///
+/// Returns `Ok(Some(true))` to rewind once to `tentative.first_offset`, `Ok(Some(false))` to stop
+/// cleanly on a bound damaged tail or exhausted budget, or `Ok(None)` when the fence is unbound so
+/// scanning continues past it.
+fn try_accept_scan_fence<F: BlockFile>(
+  file: &F,
   gap_at: u64,
   damaged_frame: Option<DamagedFrame>,
   fence: SyncFence,
   tentative: TentativeSpan,
   progress: &mut RecoverState,
-) -> Option<bool> {
+) -> Result<Option<bool>, LogError> {
   if fence.durable_end <= gap_at || fence.durable_end < progress.min_durable_end {
-    return None;
+    return Ok(None);
   }
-  if let Some((tent_end, tent_prefix)) = tentative.last_end
-    && tent_end == fence.durable_end
-    && fence.prev_identity_prefix != tent_prefix
-  {
-    return None;
-  }
-  if tentative.is_empty()
-    && let Some(damaged) = damaged_frame
-    && damaged.next == fence.durable_end
-    && fence.prev_identity_prefix != damaged.recorded_prefix
-  {
-    return None;
+  let Some(tent_off) = tentative.first_offset else {
+    return try_accept_tail_fence(file, gap_at, damaged_frame, fence, progress);
+  };
+  if tentative.last_end != Some((fence.durable_end, fence.prev_identity_prefix)) {
+    return Ok(None);
   }
   progress.proven_durable_end = progress.proven_durable_end.max(fence.durable_end);
-  if let Some(tent_off) = tentative.first_offset
-    && tent_off < progress.proven_durable_end
-  {
-    record_skipped_gap(
-      progress,
-      gap_at,
-      damaged_frame.map(|frame| frame.next),
-      tent_off,
-    );
-    progress.cursor = tent_off;
-    progress.expected_prev_id = None;
-    return Some(true);
-  }
-  if let Some(damaged) = damaged_frame
-    && damaged.next <= progress.proven_durable_end
-  {
-    accept_damaged_tail_frame(progress, gap_at, damaged);
-  }
-  Some(false)
+  record_skipped_gap(
+    progress,
+    gap_at,
+    damaged_frame.map(|frame| frame.next),
+    tent_off,
+  );
+  progress.cursor = tent_off;
+  progress.expected_prev_id = None;
+  Ok(Some(true))
 }
 
 /// Scans forward linearly from `scan_start` under `progress.budget` with O(1) extra memory
@@ -4582,7 +4660,7 @@ fn scan_post_gap_proof<F: BlockFile>(
       }
       ResyncOutcome::SyncFence(fence) => {
         if let Some(keep_going) =
-          try_accept_scan_fence(gap_at, damaged_frame, fence, *tentative, progress)
+          try_accept_scan_fence(file, gap_at, damaged_frame, fence, *tentative, progress)?
         {
           return Ok(keep_going);
         }
@@ -4604,9 +4682,46 @@ fn scan_post_gap_proof<F: BlockFile>(
   Ok(false)
 }
 
+/// Evaluates one verified candidate during [`prove_midbatch_continuation`], returning `Some(proven)`
+/// once `candidate.durable_end_at_write > from`, or advancing `chain_tip` strictly along a
+/// contiguous hash-chained batch suffix.
+fn step_midbatch_candidate(
+  from: u64,
+  batch_durable_end: u64,
+  candidate: &Located,
+  chain_tip: &mut (u64, [u8; PREV_ID_BYTES]),
+) -> Option<u64> {
+  if candidate.durable_end_at_write > candidate.offset
+    || candidate.durable_end_at_write < batch_durable_end
+  {
+    return None;
+  }
+  if candidate.durable_end_at_write > from {
+    return Some(candidate.durable_end_at_write);
+  }
+  if candidate.offset == chain_tip.0 && candidate.prev_identity_prefix == chain_tip.1 {
+    *chain_tip = (candidate.end(), id_prefix(&candidate.identity));
+  }
+  None
+}
+
+/// Returns `true` when `fence` cryptographically closes the contiguous hash-chained mid-batch
+/// suffix ending at `chain_tip` past `from`.
+fn midbatch_fence_proves(
+  from: u64,
+  batch_durable_end: u64,
+  chain_tip: (u64, [u8; PREV_ID_BYTES]),
+  fence: SyncFence,
+) -> bool {
+  fence.durable_end > from
+    && fence.durable_end >= batch_durable_end
+    && chain_tip == (fence.durable_end, fence.prev_identity_prefix)
+}
+
 /// Scans forward past a contiguous mid-batch candidate at `from` whose pre-anchor record before
 /// `from` could not be verified (`AnchorDurability::UnverifiedPrior`), returning `Some(proven)`
-/// once a later verified record or `SLSF` sync fence proves `proven > from`.
+/// once a later verified record proves `durable_end_at_write > from` or an `SLSF` sync fence is
+/// strictly bound to the contiguous hash-chained suffix starting at `from`.
 fn prove_midbatch_continuation<F: BlockFile>(
   file: &F,
   (from, first_end, len): (u64, u64, u64),
@@ -4616,7 +4731,7 @@ fn prove_midbatch_continuation<F: BlockFile>(
   buffers: (&mut ScanWindow, &mut Vec<u8>),
 ) -> Result<Option<u64>, LogError> {
   let mut scan = first_end;
-  let mut last_seen = (first_end, first_prefix);
+  let mut chain_tip = (first_end, first_prefix);
   while scan < len {
     match resync_from(
       file,
@@ -4631,20 +4746,15 @@ fn prove_midbatch_continuation<F: BlockFile>(
       }
       ResyncOutcome::Eof => return Ok(None),
       ResyncOutcome::Found(candidate) => {
-        if candidate.durable_end_at_write <= candidate.offset
-          && candidate.durable_end_at_write >= batch_durable_end
+        if let Some(proven) =
+          step_midbatch_candidate(from, batch_durable_end, &candidate, &mut chain_tip)
         {
-          if candidate.durable_end_at_write > from {
-            return Ok(Some(candidate.durable_end_at_write));
-          }
-          last_seen = (candidate.end(), id_prefix(&candidate.identity));
+          return Ok(Some(proven));
         }
         scan = candidate.end();
       }
       ResyncOutcome::SyncFence(fence) => {
-        let chain_ok =
-          last_seen.0 != fence.durable_end || fence.prev_identity_prefix == last_seen.1;
-        if fence.durable_end > from && fence.durable_end >= batch_durable_end && chain_ok {
+        if midbatch_fence_proves(from, batch_durable_end, chain_tip, fence) {
           return Ok(Some(fence.durable_end));
         }
         scan = offset_after(fence.durable_end, SYNC_FENCE_BYTES)?;

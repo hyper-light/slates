@@ -5400,3 +5400,224 @@ fn s4_r3_tail_batch_media_faults_and_sync_fence_properties() {
   s4_r3_check_sync_fence_safety_and_forgery(seal);
   s4_r3_check_false_magic_before_eof_sync_fence(seal);
 }
+
+/// Reads the full backing image of `log` into memory.
+fn s4_r4_image_of(log: ChangesetLog<SimFile>) -> Vec<u8> {
+  let sim = log.into_file();
+  let mut image = vec![0u8; usize::try_from(sim.len().unwrap()).unwrap()];
+  sim.read_exact_at(&mut image, 0).unwrap();
+  image
+}
+
+/// Verifies that `scan_post_gap_proof` rejects an unbound stale `SLSF` fence and continues
+/// scanning past it to reach a real proving synchronous record later in the file.
+fn s4_r4_check_scan_past_unbound_fence(seal: [u8; SEAL_BYTES]) {
+  let (mut log, _) = s4_sealed_sim(542, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 2_000), 1_024);
+  let r2 = append_buffered(&mut log, 2, &payload(2, 4_000), 1_024);
+  let _r3 = append(&mut log, 3, &payload(3, 2_000), 1_024);
+  let mut image = s4_r4_image_of(log);
+  // Corrupt r2's header and plant an authenticated-at-offset-mid unbound SLSF inside r2's body.
+  let hdr_bit = usize::try_from(r2.offset).unwrap() + HEADER_BYTES / 2;
+  image[hdr_bit] ^= 0x01;
+  let mid = r2.offset + 2_000;
+  let stale = encode_sync_fence(mid, [0xAA; PREV_ID_BYTES], &seal);
+  let mid_idx = usize::try_from(mid).unwrap();
+  image[mid_idx..mid_idx + SYNC_FENCE_BYTES].copy_from_slice(&stale);
+  let got = s4_r3_recover_with_flips(&image, seal, &[], Err(0));
+  assert_eq!(got.0, vec![1, 3]);
+  assert_eq!(got.2, 1);
+}
+
+/// S4 R4 regression (P2 / P4 — `stale_fence_hole` + bound tail-loss accounting): Do: sync `r1`,
+/// buffer `r2..r4` (3 KiB) + `r5` (40 KiB) + `sync()` (writing `SLSF` at `F = r5.end()`), flip 1
+/// bit in `r5`'s header, recover in Session 2, append unsynced `rA` (seq 10, 5 KiB) and `rB`
+/// (seq 11, 1 KiB) ending before `F`, and simulate power loss losing `rA` (both restored to old
+/// bytes and zeroed) while `rB` persists. Also verify `recover_sealed_from_anchor(r4.end())`, a
+/// stale-fence non-miscount check after `rA` advances past `r5.offset`, and scanning past an
+/// unbound fence to a later proving record.
+/// Expect: Session 2 recovers `[1, 2, 3, 4]` at `r5.offset` with `skipped == 1` (P4); Session 3
+/// rejects the unbound stale `SLSF` at `F` across all three variants (never returning `11` without
+/// `10`, P2); after valid `rA` + broken unsynced `rB`, stale `SLSF(F)` yields `skipped == 0`; and
+/// scanning past an unbound fence still finds a genuine later synchronous record.
+#[test]
+fn s4_r4_stale_fence_never_proves_unsynced_hole_and_counts_tail_loss() {
+  let seal = [0x5Au8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(540, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 3_000), 1_024);
+  let _r2 = append_buffered(&mut log, 2, &payload(2, 3_000), 1_024);
+  let _r3 = append_buffered(&mut log, 3, &payload(3, 3_000), 1_024);
+  let r4 = append_buffered(&mut log, 4, &payload(4, 3_000), 1_024);
+  let r5 = append_buffered(&mut log, 5, &payload(5, 40_000), 1_024);
+  let fence_at = log.sync().unwrap();
+  assert_eq!(fence_at, r5.end());
+
+  let mut faulted = s4_r4_image_of(log);
+  let r5_hdr_bit = usize::try_from(r5.offset).unwrap() + HEADER_BYTES / 2;
+  faulted[r5_hdr_bit] ^= 0x01;
+
+  // Session 2: header-broken r5 directly before bound SLSF(F) must report skipped == 1 (P4).
+  let sim2 = file(541);
+  sim2.write_all_at(&faulted, 0).unwrap();
+  sim2.sync_data().unwrap();
+  let mut seqs2 = Vec::new();
+  let mut log2 = ChangesetLog::recover_sealed(sim2, 0, seal, |_, loc| {
+    seqs2.push(loc.header.sequence);
+  })
+  .unwrap();
+  assert_eq!(
+    (seqs2, log2.end(), log2.skipped()),
+    (vec![1, 2, 3, 4], r5.offset, 1)
+  );
+
+  let ra = append_buffered(&mut log2, 10, &payload(10, 5_000), 1_024);
+  let rb = append_buffered(&mut log2, 11, &payload(11, 1_000), 1_024);
+  assert!(rb.end() < fence_at);
+  let image2 = s4_r4_image_of(log2);
+
+  let (ra_from, ra_to) = (
+    usize::try_from(ra.offset).unwrap(),
+    usize::try_from(ra.end()).unwrap(),
+  );
+  let mut restored = image2.clone();
+  restored[ra_from..ra_to].copy_from_slice(&faulted[ra_from..ra_to]);
+  assert_eq!(
+    s4_r3_recover_with_flips(&restored, seal, &[], Err(0)),
+    (vec![1, 2, 3, 4], r5.offset, 0)
+  );
+
+  let mut zeroed = image2.clone();
+  zeroed[ra_from..ra_to].fill(0);
+  assert_eq!(
+    s4_r3_recover_with_flips(&zeroed, seal, &[], Err(0)),
+    (vec![1, 2, 3, 4], r5.offset, 0)
+  );
+
+  let anchor = AnchorFacts {
+    offset: r4.end(),
+    durable_end: r4.durable_end_at_write,
+    identity_prefix: Some(id_prefix(&r4.identity)),
+  };
+  assert_eq!(
+    s4_r3_recover_with_flips(&restored, seal, &[], Ok(anchor)),
+    (Vec::new(), r5.offset, 0)
+  );
+
+  // Valid rA followed by broken unsynced rB must NOT miscount stale SLSF(F) as a skipped record.
+  let rb_hdr_bit = rb.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  assert_eq!(
+    s4_r3_recover_with_flips(&image2, seal, &[rb_hdr_bit], Err(0)),
+    (vec![1, 2, 3, 4, 10], ra.end(), 0)
+  );
+
+  s4_r4_check_scan_past_unbound_fence(seal);
+}
+
+/// S4 R4 regression (P2 — `prove_midbatch_continuation` strict fence binding): Do: leave a stale
+/// `SLSF` fence at `F` after a header-broken synced record, write an unsynced `(r3_old, r4_orphan)`
+/// pair before `F`, drop `r3_old`, replace it with synchronous `r3_new` ending exactly at
+/// `r4_orphan.offset`, flip 1 bit in `r3_new`'s trailer so `recover_sealed` from `r3_new.end()`
+/// enters `prove_midbatch_continuation`.
+/// Expect: `prove_midbatch_continuation` rejects the unbound stale `SLSF` at `F` and refuses
+/// `r4_orphan`, returning `([], r3_new.end(), 0)`.
+#[test]
+fn s4_r4_midbatch_proof_rejects_unbound_stale_fence_past_cut() {
+  let seal = [0x5Bu8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(543, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 512), 256);
+  let r2 = append(&mut log, 2, &payload(2, 512), 256);
+  let r3_big = append_buffered(&mut log, 3, &payload(3, 20_000), 1_024);
+  let fence_at = log.sync().unwrap();
+  assert_eq!(fence_at, r3_big.end());
+
+  let mut faulted = s4_r4_image_of(log);
+  let r3_hdr_bit = usize::try_from(r3_big.offset).unwrap() + HEADER_BYTES / 2;
+  faulted[r3_hdr_bit] ^= 0x01;
+
+  // Session 2: recover at r2.end() (stale SLSF stays at F), append unsynced r3_old + r4_orphan.
+  let sim2 = file(544);
+  sim2.write_all_at(&faulted, 0).unwrap();
+  sim2.sync_data().unwrap();
+  let (mut log2, _) = s4_recover_sealed(sim2, seal);
+  assert_eq!(log2.end(), r2.end());
+  let r3_old = append_buffered(&mut log2, 3, &payload(30, 1_024), 512);
+  let r4_orphan = append_buffered(&mut log2, 4, &payload(40, 1_024), 512);
+  assert!(r4_orphan.end() < fence_at);
+  let mut img2 = s4_r4_image_of(log2);
+  let (o3_from, o3_to) = (
+    usize::try_from(r3_old.offset).unwrap(),
+    usize::try_from(r3_old.end()).unwrap(),
+  );
+  img2[o3_from..o3_to].fill(0x55);
+
+  // Session 3: recover at r2.end(), write synchronous r3_new ending exactly at r4_orphan.offset.
+  let sim3 = file(545);
+  sim3.write_all_at(&img2, 0).unwrap();
+  sim3.sync_data().unwrap();
+  let (mut log3, _) = s4_recover_sealed(sim3, seal);
+  assert_eq!(log3.end(), r2.end());
+  let r3_new = append(&mut log3, 3, &payload(99, 1_024), 512);
+  assert_eq!(r3_new.end(), r4_orphan.offset);
+  let img3 = s4_r4_image_of(log3);
+
+  let trl_bit = r3_new.end() - u64::try_from(TRAILER_BYTES).unwrap() + 40;
+  assert_eq!(
+    s4_r3_recover_with_flips(&img3, seal, &[trl_bit], Err(r3_new.end())),
+    (Vec::new(), r3_new.end(), 0)
+  );
+}
+
+/// S4 R4 regression (P3 / P4 — `sync_commit_closes_batch`): Do: land `r1` synchronously, buffer
+/// `r2..=r4`, then close the batch with synchronous `r5` (`commit()`), asserting zero extra sync
+/// barriers (`sync_barriers == 2`). Flip 1 bit in `r3`'s payload, `r3`'s header, `r5`'s payload,
+/// and `r5`'s header, and verify a subsequent append overwrites the fence at `r5.end()`.
+/// Expect: both `r3` faults recover `[1, 2, 4, 5]` at `r5.end()` with `skipped == 1`; both `r5`
+/// faults report `skipped == 1` (`r5` payload keeps `end == r5.end()`, `r5` header stops at
+/// `r5.offset`); and `r6` starts cleanly at `r5.end()`.
+#[test]
+fn s4_r4_sync_commit_closing_buffered_batch_survives_media_fault() {
+  let seal = [0x5Cu8; SEAL_BYTES];
+  let (mut log, _) = s4_sealed_sim(546, seal);
+  let _r1 = append(&mut log, 1, &payload(1, 3_000), 1_024);
+  let _r2 = append_buffered(&mut log, 2, &payload(2, 3_000), 1_024);
+  let r3 = append_buffered(&mut log, 3, &payload(3, 3_000), 1_024);
+  let _r4 = append_buffered(&mut log, 4, &payload(4, 3_000), 1_024);
+  let r5 = append(&mut log, 5, &payload(5, 3_000), 1_024);
+  assert_eq!(log.sync_barriers(), 2);
+  assert_eq!(log.durable_end(), r5.end());
+
+  let image = s4_r4_image_of(log);
+  let r3_pay = r3.offset + r3.len / 2;
+  let r3_hdr = r3.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let r5_pay = r5.offset + r5.len / 2;
+  let r5_hdr = r5.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[], Err(0)),
+    (vec![1, 2, 3, 4, 5], r5.end(), 0)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_pay], Err(0)),
+    (vec![1, 2, 4, 5], r5.end(), 1)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r3_hdr], Err(0)),
+    (vec![1, 2, 4, 5], r5.end(), 1)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r5_pay], Err(0)),
+    (vec![1, 2, 3, 4], r5.end(), 1)
+  );
+  assert_eq!(
+    s4_r3_recover_with_flips(&image, seal, &[r5_hdr], Err(0)),
+    (vec![1, 2, 3, 4], r5.offset, 1)
+  );
+
+  // Appending r6 after reopen starts cleanly at r5.end() (overwriting the fence in place).
+  let sim = file(547);
+  sim.write_all_at(&image, 0).unwrap();
+  sim.sync_data().unwrap();
+  let (mut reopened, _) = s4_recover_sealed(sim, seal);
+  let r6 = append(&mut reopened, 6, &payload(6, 1_024), 512);
+  assert_eq!(r6.offset, r5.end());
+}

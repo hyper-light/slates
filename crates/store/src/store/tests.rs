@@ -16298,3 +16298,192 @@ fn s4_r3_store_midbatch_checkpoint_anchor_and_tail_batch_media_faults() {
     &payloads_eof,
   );
 }
+
+/// Runs one `stale_fence_hole_store` power-loss variant (`zero_five_prime = false` restores
+/// pre-session-2 bytes over `5'`, `true` zeroes `5'`), asserting `Store::open` recovers
+/// `[1, 2, 3, 4]` with zero hole and clean `Store::scrub()`.
+fn s4_r4_assert_stale_fence_store_variant(label: &str, zero_five_prime: bool) {
+  let dir = ScratchDir::new(label);
+  let staging = Staging::new(1 << 20);
+  let p1 = pattern_bytes(2_000, 11, 3);
+  let p2 = pattern_bytes(2_000, 22, 3);
+  let p3 = pattern_bytes(2_000, 33, 3);
+  let p4 = pattern_bytes(2_000, 44, 3);
+  let p5 = pattern_bytes(40_000, 55, 5);
+  let (r5_offset, fence_at) = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    store
+      .land(
+        s4_header(gid, 1, 1, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&p1))],
+        &staging,
+      )
+      .unwrap();
+    for (seq, body) in [(2, &p2), (3, &p3), (4, &p4)] {
+      store
+        .land_buffered(
+          s4_header(gid, 1, seq, 1),
+          &[(SectionKind::Payload, Contents::Bytes(body))],
+          &staging,
+        )
+        .unwrap();
+    }
+    let r5 = store
+      .land_buffered(
+        s4_header(gid, 1, 5, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&p5))],
+        &staging,
+      )
+      .unwrap();
+    let fence = store.sync().unwrap();
+    (r5.offset, fence)
+  };
+
+  let log_path = dir.path().join(LOG_FILE);
+  let mut before_s2 = s4_read_file_bytes(&log_path);
+  let flip_at = usize::try_from(r5_offset).unwrap() + HEADER_BYTES / 2;
+  before_s2[flip_at] ^= 0x01;
+  s4_write_file_bytes(&log_path, &before_s2);
+
+  let (a_offset, a_len) = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    let seqs2: Vec<u64> = store
+      .changesets(1, 0, 16)
+      .unwrap()
+      .iter()
+      .map(|row| row.sequence)
+      .collect();
+    assert_eq!(seqs2, vec![1, 2, 3, 4], "{label}: session2 open");
+    assert_eq!(store.durable_end(), r5_offset);
+    let a = store
+      .land_buffered(
+        s4_header(gid, 1, 5, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x5Au8; 5_000]))],
+        &staging,
+      )
+      .unwrap();
+    let b = store
+      .land_buffered(
+        s4_header(gid, 1, 6, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&[0x66u8; 1_000]))],
+        &staging,
+      )
+      .unwrap();
+    assert!(b.end() < fence_at);
+    (a.offset, a.len)
+  };
+
+  let mut after_loss = s4_read_file_bytes(&log_path);
+  let from = usize::try_from(a_offset).unwrap();
+  let to = from + usize::try_from(a_len).unwrap();
+  if zero_five_prime {
+    after_loss[from..to].fill(0);
+  } else {
+    after_loss[from..to].copy_from_slice(&before_s2[from..to]);
+  }
+  s4_write_file_bytes(&log_path, &after_loss);
+
+  let mut store = open_store(dir.path());
+  let seqs3: Vec<u64> = store
+    .changesets(1, 0, 16)
+    .unwrap()
+    .iter()
+    .map(|row| row.sequence)
+    .collect();
+  assert_eq!(
+    seqs3,
+    vec![1, 2, 3, 4],
+    "{label}: stale fence must never admit seq 6 without seq 5"
+  );
+  assert_eq!(store.durable_end(), r5_offset);
+  store.scrub().unwrap();
+}
+
+/// S4 R4 Store-level regression (P2 — `stale_fence_hole_store`): Do: sync `1`, buffer `2..=5`
+/// (`5` is 40 KiB) + `Store::sync()`, flip 1 bit in `5`'s header, reopen in Session 2 (ending at
+/// `5.offset < F`), append unsynced `5'` (5 KiB) and `6'` (1 KiB) ending before `F`, simulate
+/// power loss losing `5'` (both restored to pre-session-2 bytes and zeroed) while `6'` persists.
+/// Expect: Session 3 `Store::open` returns `[1, 2, 3, 4]` (never `[1, 2, 3, 4, 6]`), `durable_end`
+/// stays at `5.offset`, and `Store::scrub()` returns `Ok(())`.
+#[test]
+fn s4_r4_store_stale_fence_never_admits_power_loss_hole() {
+  s4_r4_assert_stale_fence_store_variant("s4-r4-stale-restore", false);
+  s4_r4_assert_stale_fence_store_variant("s4-r4-stale-zero", true);
+}
+
+/// S4 R4 Store-level regression (P3 — `sync_land_closes_batch_store`): Do: `land(1)`,
+/// `land_buffered(2..=4)`, and close the pending batch with synchronous `land(5)` (asserting
+/// `landing_sync_barriers == 2`, zero extra barrier), then flip 1 bit in `3`'s header or payload
+/// and reopen both with `rows` kept and with `rows` removed (full log rebuild).
+/// Expect: every reopen recovers `[1, 2, 4, 5]` with exact payload readback and clean `scrub()`.
+#[test]
+fn s4_r4_store_sync_land_closing_buffered_batch_survives_media_fault() {
+  let dir = ScratchDir::new("s4-r4-sync-closes-seed");
+  let staging = Staging::new(1 << 20);
+  let payloads: Vec<Vec<u8>> = (1u8..=5)
+    .map(|seq| pattern_bytes(2_500, seq.wrapping_mul(19), 5))
+    .collect();
+  let r3 = {
+    let mut store = open_store(dir.path());
+    let gid = store.grant().id;
+    store
+      .land(
+        s4_header(gid, 1, 1, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[0]))],
+        &staging,
+      )
+      .unwrap();
+    let mut r3_loc = None;
+    for seq in 2u64..=4 {
+      let body = &payloads[usize::try_from(seq - 1).unwrap()];
+      let loc = store
+        .land_buffered(
+          s4_header(gid, 1, seq, 1),
+          &[(SectionKind::Payload, Contents::Bytes(body))],
+          &staging,
+        )
+        .unwrap();
+      if seq == 3 {
+        r3_loc = Some(loc);
+      }
+    }
+    store
+      .land(
+        s4_header(gid, 1, 5, 1),
+        &[(SectionKind::Payload, Contents::Bytes(&payloads[4]))],
+        &staging,
+      )
+      .unwrap();
+    assert_eq!(store.buffered_landings_pending(), 0);
+    assert_eq!(store.buffered_landings_synced(), 3);
+    assert_eq!(
+      store.log_sync_barriers() - store.preamble_sync_barriers(),
+      2
+    );
+    r3_loc.unwrap()
+  };
+
+  let log_bytes = s4_read_file_bytes(&dir.path().join(LOG_FILE));
+  let rows_bytes = s4_read_file_bytes(&dir.path().join(ROWS_FILE));
+  let hdr_bit = r3.offset + u64::try_from(HEADER_BYTES / 2).unwrap();
+  let pay_bit = r3.offset + r3.len / 2;
+
+  for (label, rows, flip) in [
+    (
+      "s4-r4-sync-close-hdr-rows",
+      Some(rows_bytes.as_slice()),
+      hdr_bit,
+    ),
+    ("s4-r4-sync-close-hdr-rebuild", None, hdr_bit),
+    (
+      "s4-r4-sync-close-pay-rows",
+      Some(rows_bytes.as_slice()),
+      pay_bit,
+    ),
+    ("s4-r4-sync-close-pay-rebuild", None, pay_bit),
+  ] {
+    s4_r3_assert_store_recovery(label, &log_bytes, rows, &[flip], &[1, 2, 4, 5], &payloads);
+  }
+}
