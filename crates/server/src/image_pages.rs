@@ -610,8 +610,8 @@ thread_local! {
   static DIRECTORY_PAGES_COPIED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
   /// Test support: [`Directory::page_of`] lookups run on this thread (non-vacuity work counter for [`Encoder::mark`]).
   static PAGE_OF_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-  /// Test support: `committed` length lookups ([`committed_len_in`]) run on this thread (non-vacuity work counter for
-  /// [`Encoder::cut_cost`]).
+  /// Test support: reads on [`committed_pages::CommittedPages`] (`get` / `iter`) run on this thread (structurally
+  /// bypass-proof non-vacuity work counter for [`Encoder::cut_cost`] and [`Encoder::in_flight_left`]).
   static CUT_COST_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
   /// Test support: `committed` lookups run by [`Encoder::in_flight_left`] on this thread (non-vacuity work counter).
   static IN_FLIGHT_LEFT_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -698,6 +698,71 @@ enum Marked {
 pub(crate) type EntryCoordinate<'a> =
   &'a dyn Fn(Family, &[u8; slates_vfs::recover::HELD_PIECE_KEY_BYTES], &[u8]) -> Option<u64>;
 
+/// Test support: records one point read or iterated entry on `committed_pages::CommittedPages`.
+#[cfg(test)]
+fn note_committed_probe() {
+  CUT_COST_PROBES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+/// Encapsulated committed-page table whose read accessors are structurally counted under `#[cfg(test)]` so no caller
+/// in `image_pages` can read or scan `Encoder::committed` without moving `CUT_COST_PROBES`.
+mod committed_pages {
+  use std::collections::BTreeMap;
+
+  use super::{Family, Page};
+
+  /// Committed page bytes keyed by `(Family, Page)` with a private map field so every read goes through the counted
+  /// accessors.
+  #[derive(Debug, Default)]
+  pub(super) struct CommittedPages {
+    /// Each committed page's encoded bytes, kept private to this module so no caller can bypass the read counter.
+    pages: BTreeMap<(Family, Page), Vec<u8>>,
+  }
+
+  impl CommittedPages {
+    /// Builds the committed table from recovered page pieces.
+    pub(super) fn from_pages(pages: Vec<((Family, Page), Vec<u8>)>) -> Self {
+      Self {
+        pages: pages.into_iter().collect(),
+      }
+    }
+
+    /// Reads `key`'s committed bytes, incrementing `CUT_COST_PROBES` under `#[cfg(test)]`.
+    pub(super) fn get(&self, key: &(Family, Page)) -> Option<&[u8]> {
+      #[cfg(test)]
+      super::note_committed_probe();
+      self.pages.get(key).map(Vec::as_slice)
+    }
+
+    /// Reads `key`'s committed byte length, zero when uncommitted (counted via [`Self::get`]).
+    pub(super) fn len_of(&self, key: &(Family, Page)) -> u64 {
+      self
+        .get(key)
+        .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Inserts or replaces `key`'s committed bytes, returning the previous bytes if any.
+    pub(super) fn insert(&mut self, key: (Family, Page), bytes: Vec<u8>) -> Option<Vec<u8>> {
+      self.pages.insert(key, bytes)
+    }
+
+    /// Removes `key`'s committed bytes, returning the removed bytes if any.
+    pub(super) fn remove(&mut self, key: &(Family, Page)) -> Option<Vec<u8>> {
+      self.pages.remove(key)
+    }
+
+    /// Iterates every committed page for checkpoint emission ([`super::Encoder::whole`]), counting each yielded entry
+    /// under `#[cfg(test)]`.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&(Family, Page), &[u8])> + '_ {
+      self.pages.iter().map(|(key, bytes)| {
+        #[cfg(test)]
+        super::note_committed_probe();
+        (key, bytes.as_slice())
+      })
+    }
+  }
+}
+
 /// What a shard's image encoder holds (A-870 piece 2; main 01a20182's ruling of 2026-11-23: the encoding moves off the
 /// publication's step, the image a cut of one moment). The pages of the last committed cut, as their bytes, so a
 /// checkpoint copies them; the cut in flight ([`Encoder::begin`]: the pages dirty at its moment, each frozen in its
@@ -708,8 +773,8 @@ pub(crate) type EntryCoordinate<'a> =
 /// Otherwise it carries the committed cut again, and the arena keeps every block that cut names.
 #[derive(Debug, Default)]
 pub(crate) struct Encoder {
-  /// Each page's bytes in the last committed cut.
-  committed: BTreeMap<(Family, Page), Vec<u8>>,
+  /// Each page's bytes in the last committed cut, encapsulated so every read is counted in tests.
+  committed: committed_pages::CommittedPages,
   /// The last coordinate of each committed page's entries, where this encoder encoded it (a recovered image's pages
   /// have none until re-encoded once): past it, a change appends (goal 93, the Aways append rule).
   committed_last: BTreeMap<(Family, Page), u64>,
@@ -866,23 +931,8 @@ fn read_allocated(held: &[Entry], capacity: usize, grown_to: usize) -> usize {
   )
 }
 
-/// Committed bytes of `key` in `committed`, zero when no cut has committed `key`.
-fn committed_len_in(committed: &BTreeMap<(Family, Page), Vec<u8>>, key: &(Family, Page)) -> u64 {
-  #[cfg(test)]
-  CUT_COST_PROBES.with(|count| count.set(count.get().saturating_add(1)));
-  committed
-    .get(key)
-    .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-}
-
-/// Mean bytes of an entry of `key`'s committed piece (its bytes over its count), zero when uncommitted.
-fn committed_entry_bytes_in(
-  committed: &BTreeMap<(Family, Page), Vec<u8>>,
-  key: (Family, Page),
-) -> u64 {
-  let Some(bytes) = committed.get(&key) else {
-    return 0;
-  };
+/// Mean bytes of an entry of a committed page piece (its bytes over its count), zero when empty or malformed.
+fn committed_entry_bytes(bytes: &[u8]) -> u64 {
   let count = bytes
     .get(1..PAGE_HEAD)
     .and_then(|count| count.try_into().ok())
@@ -915,7 +965,7 @@ impl Encoder {
         .collect(),
     };
     Encoder {
-      committed: pages.into_iter().collect(),
+      committed: committed_pages::CommittedPages::from_pages(pages),
       working: directories,
       ..Encoder::default()
     }
@@ -926,9 +976,7 @@ impl Encoder {
     if !self.dirty.insert(key) {
       return false;
     }
-    self.dirty_cost = self
-      .dirty_cost
-      .saturating_add(committed_len_in(&self.committed, &key));
+    self.dirty_cost = self.dirty_cost.saturating_add(self.committed.len_of(&key));
     true
   }
 
@@ -937,9 +985,7 @@ impl Encoder {
     if !self.dirty.remove(key) {
       return false;
     }
-    self.dirty_cost = self
-      .dirty_cost
-      .saturating_sub(committed_len_in(&self.committed, key));
+    self.dirty_cost = self.dirty_cost.saturating_sub(self.committed.len_of(key));
     true
   }
 
@@ -981,7 +1027,8 @@ impl Encoder {
     while let Some(first) = coordinates.next() {
       let page = directory.page_of(first);
       let key = (family, page);
-      let entry = committed_entry_bytes_in(committed, key);
+      let committed_bytes = committed.get(&key);
+      let entry = committed_bytes.map_or(0, committed_entry_bytes);
       let marked = dirty_marks
         .entry(key)
         .or_insert_with(|| Marked::At(BTreeSet::new()));
@@ -991,7 +1038,8 @@ impl Encoder {
       }
       *changed = changed.saturating_add(fresh.saturating_mul(entry));
       if dirty.insert(key) {
-        *dirty_cost = dirty_cost.saturating_add(committed_len_in(committed, &key));
+        let len = committed_bytes.map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        *dirty_cost = dirty_cost.saturating_add(len);
         if paused {
           dirtied_paused.insert(key);
         }
@@ -1063,7 +1111,7 @@ impl Encoder {
     let left = cut.remaining.iter().fold(0u64, |left, page| {
       #[cfg(test)]
       IN_FLIGHT_LEFT_PROBES.with(|count| count.set(count.get().saturating_add(1)));
-      let committed = committed_len_in(&self.committed, page);
+      let committed = self.committed.len_of(page);
       left.saturating_add(committed.max(page_bytes))
     });
     cut.left_cache.set(Some((page_bytes, left)));
@@ -1092,7 +1140,7 @@ impl Encoder {
   #[cfg(test)]
   fn cut_cost_oracle(&self) -> u64 {
     self.dirty.iter().fold(0u64, |cost, page| {
-      cost.saturating_add(committed_len_in(&self.committed, page))
+      cost.saturating_add(self.committed.len_of(page))
     })
   }
 
@@ -1101,7 +1149,7 @@ impl Encoder {
   fn in_flight_left_oracle(&self, page_bytes: u64) -> u64 {
     self.cut.as_ref().map_or(0, |cut| {
       cut.remaining.iter().fold(0u64, |left, page| {
-        left.saturating_add(committed_len_in(&self.committed, page).max(page_bytes))
+        left.saturating_add(self.committed.len_of(page).max(page_bytes))
       })
     })
   }
@@ -1296,7 +1344,7 @@ impl Encoder {
     let cut = self.cut.as_mut()?;
     let key = cut.remaining.pop_first()?;
     if let Some((cached_pb, cached_left)) = cut.left_cache.get() {
-      let weight = committed_len_in(&self.committed, &key).max(cached_pb);
+      let weight = self.committed.len_of(&key).max(cached_pb);
       cut
         .left_cache
         .set(Some((cached_pb, cached_left.saturating_sub(weight))));
@@ -1685,7 +1733,7 @@ impl Encoder {
     if cut.remaining.insert(key)
       && let Some((cached_pb, cached_left)) = cut.left_cache.get()
     {
-      let weight = committed_len_in(&self.committed, &key).max(cached_pb);
+      let weight = self.committed.len_of(&key).max(cached_pb);
       cut
         .left_cache
         .set(Some((cached_pb, cached_left.saturating_add(weight))));
@@ -1740,14 +1788,14 @@ impl Encoder {
       let pages = self
         .committed
         .iter()
-        .map(|(page, bytes)| (*page, bytes.as_slice()))
+        .map(|(page, bytes)| (*page, bytes))
         .collect();
       return (pages, false);
     }
     let mut pages: BTreeMap<(Family, Page), &[u8]> = self
       .committed
       .iter()
-      .map(|(page, bytes)| (*page, bytes.as_slice()))
+      .map(|(page, bytes)| (*page, bytes))
       .collect();
     for (page, bytes) in &self.pending {
       match bytes {
@@ -5188,7 +5236,7 @@ mod tests {
     assert_eq!(
       oracle_probes,
       usize::try_from(LARGE_DIRTY_PAGES).unwrap(),
-      "non-vacuity: committed_len_in scan in cut_cost_oracle must move CUT_COST_PROBES once per dirty page"
+      "non-vacuity: committed read scan in cut_cost_oracle must move CUT_COST_PROBES once per dirty page"
     );
     steady_probes
   }
@@ -5234,11 +5282,13 @@ mod tests {
     assert_eq!(begun.len(), usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap());
     assert_eq!(encoder.cut_cost(), 0, "dirty cost resets to 0 on begin");
     IN_FLIGHT_LEFT_PROBES.with(|count| count.set(0));
+    CUT_COST_PROBES.with(|count| count.set(0));
     let expected_left = (LARGE_DIRTY_PAGES + 2) * PAGE_LIMIT;
     for _ in 0..WORK_PROBES {
       assert_eq!(encoder.in_flight_left(PAGE_LIMIT), expected_left);
     }
     let left_probes = IN_FLIGHT_LEFT_PROBES.with(core::cell::Cell::get);
+    let left_committed_probes = CUT_COST_PROBES.with(core::cell::Cell::get);
     let copied = DIRECTORY_PAGES_COPIED.with(core::cell::Cell::get);
 
     assert_eq!(
@@ -5246,8 +5296,9 @@ mod tests {
       "cut_cost scanned committed {cost_probes} times across {WORK_PROBES} drains (must be O(1))"
     );
     assert!(
-      left_probes <= usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap(),
-      "in_flight_left scanned {left_probes} times across {WORK_PROBES} calls (must cache O(1) after initial fill)"
+      left_probes <= usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap()
+        && left_committed_probes <= usize::try_from(LARGE_DIRTY_PAGES + 2).unwrap(),
+      "in_flight_left scanned {left_probes}/{left_committed_probes} times across {WORK_PROBES} calls (must cache O(1) after initial fill)"
     );
     assert!(
       seq_lookups <= 2,

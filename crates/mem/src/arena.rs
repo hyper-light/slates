@@ -239,7 +239,10 @@ pub struct ChunkArena {
 pub struct Purged {
   /// Bytes whose pages went back to the OS.
   pub bytes: usize,
-  /// Whether free blocks remain to visit: the next call resumes where this one stopped.
+  /// Whether more purge work remains: mid-walk, the next call resumes at the paused cursor; at a walk's end, a
+  /// wrap-around walk from the start is owed because discardable frees arrived while the walk was paused (conservative:
+  /// if those frees landed ahead of the cursor and were already given back, the wrap-around walk may revisit kept short
+  /// runs once before settling).
   pub more: bool,
   /// Bytes of free runs this call left resident for being shorter than the discard size
   /// ([`ChunkArena::discarding_from`]): taken out of [`ChunkArena::resident_free_bytes`], yet in RAM until reused (the
@@ -857,14 +860,12 @@ impl ChunkArena {
       })?;
     // The last region moves into the freed place, so its position follows it.
     let removed = self.slots.swap_remove(at);
-    self.resident_free = self
-      .resident_free
-      .saturating_sub(removed.dirty.recorded_bytes());
     if let Some(moved) = self.slots.get(at).map(|slot| slot.id)
       && let Some(place) = self.position.get_mut(usize::from(moved))
     {
       *place = Some(at);
     }
+    self.advance_purge_cursor_past(id);
     self.order.retain(|held| *held != id);
     while self.position.last().is_some_and(Option::is_none) {
       self.position.pop();
@@ -875,6 +876,22 @@ impl ChunkArena {
       .resident_free
       .saturating_sub(removed.dirty.recorded_bytes());
     Ok(removed.region)
+  }
+
+  /// Moves an active purge cursor off region `id` before `id` leaves [`ChunkArena::order`]: to the next region in
+  /// `order` at offset 0 so later regions' discardable free runs are never skipped, or to `None` when `id` was the
+  /// last region (leaving [`ChunkArena::purge_owed`] intact if earlier regions took frees behind the cursor).
+  fn advance_purge_cursor_past(&mut self, id: u16) {
+    if !matches!(self.purge_cursor, Some((at_region, _)) if at_region == id) {
+      return;
+    }
+    let next_region = self
+      .order
+      .iter()
+      .position(|held| *held == id)
+      .and_then(|index| self.order.get(index.saturating_add(1)))
+      .copied();
+    self.purge_cursor = next_region.map(|region| (region, 0));
   }
 
   /// Regions the arena holds.
@@ -2132,6 +2149,83 @@ mod tests {
       idle,
       Purged::default(),
       "settled arena visits nothing and reports more == false"
+    );
+  }
+
+  /// Builds a two-region arena whose purge cursor is paused inside wholly-free region `a` while region `b` still
+  /// holds a single discardable free page.
+  fn arena_with_paused_cursor_in_first_region(p: usize) -> (ChunkArena, u16) {
+    let mut arena = ChunkArena::new(p).discarding_from(p);
+    let region_a = arena
+      .add_region(Region::map(p * 8, p, false).unwrap())
+      .unwrap();
+    let region_b = arena
+      .add_region(Region::map(p * 8, p, false).unwrap())
+      .unwrap();
+    let in_a: Vec<Extent> = (0..8)
+      .map(|_| arena.alloc(p, Owner::Volume).unwrap())
+      .collect();
+    let in_b: Vec<Extent> = (0..2)
+      .map(|_| arena.alloc(p, Owner::Volume).unwrap())
+      .collect();
+    assert!(
+      in_a.iter().all(|extent| extent.region == region_a)
+        && in_b.iter().all(|extent| extent.region == region_b),
+      "allocations fill region a before spilling into region b"
+    );
+    // Discard [2, 4) in `a` so freeing the remaining blocks leaves two disjoint runs: [0, 2) and [4, 8).
+    arena.free(in_a[2]).unwrap();
+    arena.free(in_a[3]).unwrap();
+    let _ = arena.purge(usize::MAX);
+    for at in [0usize, 1, 4, 5, 6, 7] {
+      arena.free(in_a[at]).unwrap();
+    }
+    arena.free(in_b[0]).unwrap();
+    let paused = arena.purge(1);
+    assert!(
+      paused.more,
+      "purge(1) visits a's first run and pauses inside region a: {paused:?}"
+    );
+    (arena, region_a)
+  }
+
+  /// A-98 / A-105 / A-742 / AC-9.2: removing the region a paused purge cursor points into must not strand later
+  /// regions' discardable free runs resident. Do: add two eight-page regions `a` and `b`, free non-contiguous runs in
+  /// `a` and one page in `b`, pause `purge(1)` mid-region inside `a`, remove wholly-free region `a`, then resume
+  /// `purge(usize::MAX)`. Expect: the resumed purge visits `b`'s discardable run, gives it back (`bytes == p` outside
+  /// Miri), clears `resident_free_bytes()` to 0, settles with `more == false`, and a further `purge` visits nothing.
+  #[test]
+  fn a_removed_region_under_a_paused_purge_cursor_still_purges_later_regions() {
+    let p = page();
+    let (mut arena, region_a) = arena_with_paused_cursor_in_first_region(p);
+    assert!(
+      arena.remove_region(region_a).is_ok(),
+      "wholly-free region a can be removed while cursor points into it"
+    );
+    let resumed = arena.purge(usize::MAX);
+    assert_eq!(
+      resumed.visited, 1,
+      "resumed purge must visit region b's discardable free run: {resumed:?}"
+    );
+    assert!(
+      !resumed.more,
+      "resumed purge finishes region b and settles: {resumed:?}"
+    );
+    if !cfg!(miri) {
+      assert_eq!(
+        resumed.bytes, p,
+        "region b's free page goes back to the OS: {resumed:?}"
+      );
+    }
+    assert_eq!(
+      arena.resident_free_bytes(),
+      0,
+      "no discardable free bytes remain resident after resuming past removed region a"
+    );
+    assert_eq!(
+      arena.purge(usize::MAX),
+      Purged::default(),
+      "settled arena visits nothing on a subsequent purge"
     );
   }
 
