@@ -1854,8 +1854,8 @@ impl<A: Answered> Upload<A> {
   }
 
   /// One unit of sequential `[b"o", b"p")` index scanning (`Stage::OrderScan`): streams up to one
-  /// window's worth of [`OrderedEntry`] rows sequentially, checking the turn's quantum every
-  /// [`word_bits`] rows so large repositories never overrun a shard quantum.
+  /// window's worth of [`OrderedEntry`] rows sequentially, yielding as soon as the turn's quantum
+  /// is spent so large repositories never overrun a shard quantum.
   fn order_scan_unit(
     &mut self,
     cx: &mut Context<'_>,
@@ -1866,7 +1866,6 @@ impl<A: Answered> Upload<A> {
       .map_or(&[rows::OBJECT_KEY], rows::RowKey::as_slice);
     let end = &[rows::POSITION_KEY];
     let limit = order_entries(cx.store);
-    let stride = word_bits();
     let mut scanned = 0_usize;
     for row in cx.repository.index().iter_range(cx.store, (start, end)) {
       if after
@@ -1877,7 +1876,7 @@ impl<A: Answered> Upload<A> {
       }
       scanned = scanned.saturating_add(1);
       let key = row.key();
-      let stop = scanned >= limit || (scanned.checked_rem(stride) == Some(0) && cx.turn_spent());
+      let stop = scanned >= limit || cx.turn_spent();
       let next_after = stop.then(|| rows::RowKey::from_slice(key)).flatten();
       if let Some(meta) = rows::decode_order_meta(row.payload())
         && self.wanted.contains(meta.2)
@@ -3377,6 +3376,20 @@ fn version_index(green: u64, version: u64) -> Result<usize, StoreRefused> {
 /// An entry's header the writer refused, as the store says it.
 fn entry_refused(refusal: entry::Refusal) -> StoreRefused {
   StoreRefused::Encoding(FragmentRefused::Entry(refusal))
+}
+
+impl Repository {
+  /// Whether `green`'s version `version`'s derived reached set contains `position`, descending the
+  /// persistent tree with zero heap allocations; `Ok(None)` while the version's sets are deferred.
+  pub(crate) fn reached_has(
+    &self,
+    store: &ContentStore,
+    green: u64,
+    version: usize,
+    position: u64,
+  ) -> Result<Option<bool>, StoreRefused> {
+    self.reached_contains(store, green, version, position)
+  }
 }
 
 fn to_u64(len: usize) -> u64 {

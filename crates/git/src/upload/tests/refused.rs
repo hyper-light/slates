@@ -931,3 +931,303 @@ fn deferred_want_visibility_verifies_many_blobs_in_turns_and_pauses_on_let_go_wi
     &v2_visible,
   );
 }
+
+/// Builds a repository whose visible branch (`green = 1`) has `commits` commits (one blob each)
+/// and a hidden branch (`green = 2`), with reach sets deferred (not derived).
+fn deferred_line_repo(
+  commits: usize,
+) -> (
+  crate::store::Repository,
+  slates_vcs::ContentStore,
+  Vec<crate::object_name::ObjectId>,
+) {
+  use core::convert::Infallible;
+  let mut objects = Vec::new();
+  let mut visible_blobs = Vec::new();
+  let mut parent = None;
+  for step in 0..commits {
+    let (blob_id, commit_id) = push_commit_objects(
+      &mut objects,
+      format!("review-visible-blob-{step}\n").into_bytes(),
+      b"f",
+      parent,
+      1_700_000_000 + step,
+      &format!("c{step}"),
+    );
+    parent = Some(commit_id);
+    visible_blobs.push(blob_id);
+  }
+  let (_, hidden_commit_id) = push_commit_objects(
+    &mut objects,
+    b"review-hidden-only-blob\n".to_vec(),
+    b"secret",
+    None,
+    1_600_000_000,
+    "hidden",
+  );
+  let (pack, offsets) = encode_whole_pack(&objects);
+  let mut store = slates_vcs::ContentStore::new(1 << 26, 1 << 12).unwrap();
+  let mut repo = crate::store::Repository::new(ObjectFormat::Sha1);
+  let naming = crate::store::GitNaming {
+    format: ObjectFormat::Sha1,
+  };
+  let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+  push.extend_pack(&mut store, &pack).unwrap();
+  for ((kind, content), offset) in objects.iter().zip(offsets) {
+    let incoming = crate::store::Incoming {
+      kind: *kind,
+      content,
+      claimed: None,
+      depth: 0,
+    };
+    push
+      .admit_placed::<_, Infallible>(&store, &naming, (incoming, offset))
+      .unwrap();
+  }
+  repo.seal(&store, &mut push).unwrap();
+  repo.stage(&mut store, &mut push).unwrap();
+  let vis_mv = repo.admit(&store, &push, 1, parent).unwrap();
+  let hid_mv = repo
+    .admit(&store, &push, 2, Some(hidden_commit_id))
+    .unwrap();
+  repo
+    .commit(&mut store, &mut push, &[vis_mv, hid_mv])
+    .unwrap();
+  push.abandon(&mut store).unwrap();
+  (repo, store, visible_blobs)
+}
+
+/// Runs `serve_in_turns` + `write_within` with a spent-at-once quantum, returning
+/// `(longest_call_ns, calls, answered_ok, output_bytes)`.
+fn longest_turn_call(served: &Served<'_>, request: &[u8]) -> (u128, usize, bool, usize) {
+  let mut clock = TestTicks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let began = std::time::Instant::now();
+  let mut answer = crate::upload::serve_in_turns(
+    served,
+    Version::V2,
+    Asked::Request(request),
+    &mut packs,
+    &mut admission,
+  );
+  let mut longest = began.elapsed().as_nanos();
+  let mut calls = 1usize;
+  let mut out = Vec::new();
+  loop {
+    let call = std::time::Instant::now();
+    let written = answer.write_within(
+      served,
+      &mut packs,
+      &mut admission,
+      &mut out,
+      65_536,
+      &mut || true,
+    );
+    longest = longest.max(call.elapsed().as_nanos());
+    calls += 1;
+    if written == Written::End {
+      break;
+    }
+  }
+  (longest, calls, answer.refusal().is_none(), out.len())
+}
+
+/// §4.17.2 "Access" & A-958 (protocol v2 `object-info` cooperative slicing repro): do ask
+/// `object-info` for every visible blob across deferred histories of 150, 300, and 600 commits with
+/// a hidden branch present, stepping `serve_in_turns`/`write_within` one unit per call. Expect:
+/// `object-info` steps cooperatively (`calls > commits`) and its longest single call stays linear
+/// (growth `< 8x` for 4x history), never executing an O(W × N) unsliced per-oid walk.
+#[test]
+fn deferred_object_info_visibility_slices_cooperatively_without_quadratic_blowup() {
+  let mut object_info_longest = Vec::new();
+  let mut fetch_longest = Vec::new();
+  for commits in [150usize, 300, 600] {
+    let (repo, store, blobs) = deferred_line_repo(commits);
+    let visible_refs = [NamedRef {
+      name: b"refs/heads/main",
+      green: 1,
+    }];
+    let served = Served {
+      repository: &repo,
+      store: &store,
+      refs: &visible_refs,
+      head: b"refs/heads/main",
+    };
+    let info_args: Vec<Vec<u8>> = core::iter::once(b"size".to_vec())
+      .chain(blobs.iter().map(|oid| format!("oid {oid}").into_bytes()))
+      .collect();
+    let info_refs: Vec<&[u8]> = info_args.iter().map(Vec::as_slice).collect();
+    let info = command("object-info", &info_refs);
+    let fetch_args: Vec<Vec<u8>> = blobs
+      .iter()
+      .map(|oid| format!("want {oid}").into_bytes())
+      .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+      .collect();
+    let fetch_refs: Vec<&[u8]> = fetch_args.iter().map(Vec::as_slice).collect();
+    let fetch = command("fetch", &fetch_refs);
+    let oi = longest_turn_call(&served, &info);
+    let fe = longest_turn_call(&served, &fetch);
+    eprintln!(
+      "commits={commits} object-info: longest {} us over {} calls (ok={}, {} bytes); fetch: longest {} us over {} calls (ok={}, {} bytes)",
+      oi.0 / 1000,
+      oi.1,
+      oi.2,
+      oi.3,
+      fe.0 / 1000,
+      fe.1,
+      fe.2,
+      fe.3
+    );
+    assert!(oi.2, "object-info must succeed for visible blobs");
+    assert!(
+      oi.1 > commits,
+      "object-info must slice deferred visibility across turns (got {} calls for {commits} commits)",
+      oi.1
+    );
+    object_info_longest.push(oi.0);
+    fetch_longest.push(fe.0);
+  }
+  let oi_growth = object_info_longest[2] as f64 / object_info_longest[0].max(1) as f64;
+  let fe_growth = fetch_longest[2] as f64 / fetch_longest[0].max(1) as f64;
+  eprintln!(
+    "growth x4 history: object-info longest x{oi_growth:.1}, fetch longest x{fe_growth:.1}"
+  );
+  assert!(
+    oi_growth < 8.0,
+    "object-info longest single call grew x{oi_growth:.1} for x4 history (quadratic)"
+  );
+}
+
+/// Builds a protocol v2 `object-info` request asking for `size` and `type` of `oids`.
+fn object_info_size_type_request(oids: &[crate::object_name::ObjectId]) -> Vec<u8> {
+  let args: Vec<Vec<u8>> = [b"size".to_vec(), b"type".to_vec()]
+    .into_iter()
+    .chain(oids.iter().map(|oid| format!("oid {oid}").into_bytes()))
+    .collect();
+  let refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+  command("object-info", &refs)
+}
+
+/// §4.17.2 "Access" & A-958 (`object-info` parity, hidden/missing isolation, empty visible refs,
+/// derived-ref zero-alloc slicing, and let-go pack window pause-in-place resume).
+#[test]
+fn object_info_visibility_matches_serve_on_deferred_and_derived_refs_and_resumes_let_go_windows() {
+  let (mut repo, mut store, pack, visible_blobs, hidden_blob) = deferred_hidden_pack_repo();
+  let visible_refs = [NamedRef {
+    name: b"refs/heads/main",
+    green: 1,
+  }];
+  let missing = id(UNKNOWN);
+  let mut oids = visible_blobs.clone();
+  oids.push(hidden_blob);
+  oids.push(missing);
+  oids.push(visible_blobs[0]);
+  let request = object_info_size_type_request(&oids);
+
+  // 1. Deferred reach sets: serve vs serve_in_turns parity, visible answered, hidden/missing hidden.
+  let served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  assert_deferred_visibility_parity(&served, Version::V2, &request, None);
+  let mut clock = TestTicks(0);
+  let mut packs = crate::upload::Fragments {
+    clock: &mut clock,
+    exchange: TEST_EXCHANGE,
+    quantum_ns: u64::MAX,
+  };
+  let mut admission = Admission::new(u64::MAX);
+  let mut ans = serve(
+    &served,
+    Version::V2,
+    Asked::Request(&request),
+    &mut packs,
+    &mut admission,
+  );
+  let mut out = Vec::new();
+  while ans.write(&served, &mut packs, &mut admission, &mut out, 65_536) == Written::More {}
+  let text = String::from_utf8_lossy(&out);
+  assert!(
+    text.contains(&format!("{} 24 blob", visible_blobs[0])),
+    "{text}"
+  );
+  assert!(
+    text.contains(&format!("{hidden_blob} ")),
+    "hidden must be unknown: {text}"
+  );
+  assert!(
+    !text.contains(&format!("{hidden_blob} 27")),
+    "hidden size leaked: {text}"
+  );
+  assert!(
+    text.contains(&format!("{missing} ")),
+    "missing must be unknown: {text}"
+  );
+
+  // 2. Empty visible refs: every oid answers as unknown, never refused.
+  let empty_served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &[],
+    head: b"refs/heads/main",
+  };
+  let mut empty_ans = crate::upload::serve_in_turns(
+    &empty_served,
+    Version::V2,
+    Asked::Request(&request),
+    &mut packs,
+    &mut admission,
+  );
+  let mut empty_out = Vec::new();
+  while empty_ans.write_within(
+    &empty_served,
+    &mut packs,
+    &mut admission,
+    &mut empty_out,
+    65_536,
+    &mut || true,
+  ) == Written::More
+  {}
+  assert_eq!(empty_ans.refusal(), None);
+  let empty_text = String::from_utf8_lossy(&empty_out);
+  assert!(
+    empty_text.contains(&format!("{} ", visible_blobs[0])),
+    "{empty_text}"
+  );
+  assert!(!empty_text.contains("blob"), "{empty_text}");
+
+  // 3. Let-go pack window pauses object-info visibility in place and resumes via resume_away.
+  assert_deferred_visibility_resumes_let_go_windows(
+    &mut repo,
+    &mut store,
+    &pack,
+    &visible_refs,
+    &request,
+  );
+
+  // 4. Derived reach sets: Phase::DerivedRefs checks one (ref, position) per unit with zero-alloc
+  // reached_has and slices across multiple turns for both object-info and fetch.
+  crate::served::derive_all(&repo, &mut store);
+  let derived_served = Served {
+    repository: &repo,
+    store: &store,
+    refs: &visible_refs,
+    head: b"refs/heads/main",
+  };
+  assert_deferred_visibility_parity(&derived_served, Version::V2, &request, None);
+  let fetch_args: Vec<Vec<u8>> = visible_blobs
+    .iter()
+    .map(|oid| format!("want {oid}").into_bytes())
+    .chain([b"filter blob:none".to_vec(), b"done".to_vec()])
+    .collect();
+  let fetch_refs: Vec<&[u8]> = fetch_args.iter().map(Vec::as_slice).collect();
+  let fetch_req = command("fetch", &fetch_refs);
+  assert_deferred_visibility_parity(&derived_served, Version::V2, &fetch_req, None);
+}

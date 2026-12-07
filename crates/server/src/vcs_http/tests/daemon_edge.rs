@@ -3589,13 +3589,33 @@ fn temp_branch_create_and_delete() -> (Vec<u8>, Vec<u8>, ObjectId) {
   (create_req, delete_req, blob_id)
 }
 
+/// Protocol v2 `object-info` requesting `size` for each oid in `oids`.
+fn object_info_of(oids: &[ObjectId]) -> Vec<u8> {
+  use slates_git::pktline::{self, Packet};
+  let mut request = Vec::new();
+  pktline::write(Packet::Data(b"command=object-info\n"), &mut request).expect("command");
+  pktline::write(Packet::Delim, &mut request).expect("delim");
+  pktline::write(Packet::Data(b"size\n"), &mut request).expect("size");
+  for oid in oids {
+    pktline::write(
+      Packet::Data(format!("oid {oid}\n").as_bytes()),
+      &mut request,
+    )
+    .expect("oid");
+  }
+  pktline::write(Packet::Flush, &mut request).expect("flush");
+  request
+}
+
 /// A-958 / §4.17.2 "Access" (Case 2: `!whole_repo_reachable()` with deferred reach sets): do push
 /// [`LONG_HISTORY`] commits on `refs/heads/main`, push and delete an unrelated `refs/heads/temp`
 /// branch (flipping `whole_repo_reachable` to false while `main`'s reach sets remain deferred),
-/// then lazily fetch [`LAZY_BLOBS`] blobs of `main` and separately attempt to fetch the deleted
-/// branch's unreachable blob. Expect: the 2,900-blob fetch answers `200` with all [`LAZY_BLOBS`]
-/// blobs through the cooperatively-sliced shared visibility walk (zero watchdog kill), and the
-/// unreachable blob from deleted `temp` is refused `not our ref`.
+/// then lazily fetch [`LAZY_BLOBS`] blobs of `main`, request protocol v2 `object-info` for all
+/// [`LAZY_BLOBS`] blobs plus the deleted branch's unreachable blob, and separately attempt to fetch
+/// the deleted branch's unreachable blob. Expect: both the 2,900-blob fetch and the 2,901-oid
+/// `object-info` answer `200` through the cooperatively-sliced shared visibility walk (zero
+/// watchdog kill), `object-info` reports every visible blob's size while hiding `orphan_blob` as
+/// unknown, and fetching `orphan_blob` is refused `not our ref`.
 #[test]
 fn a_partial_clones_lazy_fetch_of_many_blobs_after_branch_delete_stays_cooperative_and_refuses_orphans()
  {
@@ -3615,12 +3635,32 @@ fn a_partial_clones_lazy_fetch_of_many_blobs_after_branch_delete_stays_cooperati
   let blobs: Vec<ObjectId> = (0..LAZY_BLOBS)
     .map(|at| git_name(Kind::Blob, format!("line {at}\n").as_bytes()))
     .collect();
+  let mut info_oids = blobs.clone();
+  info_oids.push(orphan_blob);
+  let info = uploaded(edge, &name, &object_info_of(&info_oids));
   let fetched = uploaded(edge, &name, &lazy_fetch_of(&blobs));
   let orphan = uploaded(edge, &name, &lazy_fetch_of(&[orphan_blob]));
   daemon.stop();
   assert_git_pushed(&created);
   assert_git_pushed(&temp_created);
   assert_git_pushed(&temp_deleted);
+  assert_eq!(info.0, 200);
+  let info_text = String::from_utf8_lossy(&info.1);
+  assert!(
+    info_text.contains(&format!("{} 7", blobs[0])),
+    "visible blob size missing from object-info: {}",
+    info_text
+      .get(..info_text.len().min(300))
+      .unwrap_or_default()
+  );
+  assert!(
+    info_text.contains(&format!("{orphan_blob} ")),
+    "deleted-branch orphan blob must answer unknown in object-info"
+  );
+  assert!(
+    !info_text.contains(&format!("{orphan_blob} 1")),
+    "deleted-branch orphan blob size leaked in object-info"
+  );
   let answer = String::from_utf8_lossy(
     fetched
       .1
@@ -7641,14 +7681,43 @@ fn step_phases(daemon: &Daemon) -> ([u64; 5], [u64; 5]) {
   )
 }
 
+/// Asserts clean whole-repo clone phase and pack-write telemetry recorded before the shallow
+/// choosing fetch runs.
+fn assert_clean_clone_phase_telemetry(
+  status: u16,
+  steps: u64,
+  (long, most): ([u64; 5], [u64; 5]),
+  (long_work, work_most): ([u64; 3], [u64; 3]),
+) {
+  eprintln!(
+    "clean clone steps by phase: long {long:?}, longest ns {most:?}, work {work_most:?}, of {steps} steps"
+  );
+  assert_eq!(status, 200);
+  assert!(most[2] > 0, "the clean clone's own step timed: {most:?}");
+  assert!(
+    work_most[2] > 0,
+    "the clean clone's pack writes timed: {work_most:?}"
+  );
+  assert!(
+    steps > 0 && long.iter().sum::<u64>() <= steps,
+    "a clean-clone long step counted once: {long:?} of {steps}"
+  );
+  assert!(
+    long_work.iter().sum::<u64>() <= long[2],
+    "a clean-clone long work step counted under one stage: {long_work:?} of {}",
+    long[2]
+  );
+}
+
 /// Main 01a20182's order of 2026-11-25 (78 to 87 % of a clone's polls still past the step quantum once the walk took a
 /// tree's entries one a unit; which part of a fetch's step runs long). Do: start a two-shard store-backed daemon with its
-/// edge; push a create of `main` at a commit of one [`LET_GO_FILE`]-byte file; issue a negotiated fetch (`deepen 1` via
-/// [`shallow_fetch_of`], since A-958's clean whole-repo clone skips negotiation choosing by design) over the edge. Expect:
-/// the fetch `200`; choosing units timed by kind, pack writes timed, each phase of its steps timed (the answer's own step
-/// the longest of some, above nothing); and the steps past the quantum counted each under one phase
-/// (`vcs_store.git_upload.long_steps.{refs,lend,work,settle,count}`), no more of them than the fetch's steps. Red before:
-/// no phase counted.
+/// edge; push a create of `main` at a commit of one [`LET_GO_FILE`]-byte file; first run a clean whole-repo clone
+/// ([`fetch_of`]) and capture its phase telemetry, then run a negotiated shallow fetch ([`shallow_fetch_of`], since
+/// A-958's clean whole-repo clone skips negotiation choosing by design) and capture choosing-unit and pack-write stage
+/// telemetry. Expect: both fetches `200`; the clean whole-repo clone times its step phases (`most[2] > 0`,
+/// `long.sum() <= steps`, `work_most[2] > 0`); and the shallow fetch times choosing units by kind, pack writes, and
+/// per-stage work (`long_work.sum() <= long[2]`), with long steps across both fetches bounded by total steps. Red
+/// before: no phase counted.
 #[test]
 fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
   let (identity, certificate) = identity();
@@ -7662,8 +7731,12 @@ fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
   assert_git_pushed(&pushed(edge, &name, &request));
   let steps_counted = || counted_on(&daemon, REPOSITORY, crate::vcs_store::upload::STEPS);
   let steps_before = steps_counted();
-  let fetched = uploaded(edge, &name, &shallow_fetch_of(commit));
-  let steps = steps_counted().saturating_sub(steps_before);
+  let clone_fetched = uploaded(edge, &name, &fetch_of(commit));
+  let clone_steps = steps_counted().saturating_sub(steps_before);
+  let clone_phases = step_phases(&daemon);
+  let clone_work = work_stages(&daemon);
+  let shallow_fetched = uploaded(edge, &name, &shallow_fetch_of(commit));
+  let total_steps = steps_counted().saturating_sub(steps_before);
   let (long, most) = step_phases(&daemon);
   let (long_work, work_most) = work_stages(&daemon);
   let units = |names: [&'static str; slates_git::negotiation::KINDS]| {
@@ -7674,6 +7747,7 @@ fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
     units(crate::vcs_store::upload::UNIT_NS_MOST),
   );
   daemon.stop();
+  assert_clean_clone_phase_telemetry(clone_fetched.0, clone_steps, clone_phases, clone_work);
   eprintln!("choosing units by kind: long {long_units:?}, longest ns {unit_most:?}");
   assert!(
     unit_most.iter().any(|most| *most > 0),
@@ -7686,12 +7760,12 @@ fn a_fetchs_long_steps_are_counted_by_the_phase_of_the_step_that_ran_longest() {
     "a step long by its work counted under one stage: {long_work:?} of {}",
     long[2]
   );
-  eprintln!("fetch steps by phase: long {long:?}, longest ns {most:?}, of {steps} steps");
-  assert_eq!(fetched.0, 200);
+  eprintln!("all fetch steps by phase: long {long:?}, longest ns {most:?}, of {total_steps} steps");
+  assert_eq!(shallow_fetched.0, 200);
   assert!(most[2] > 0, "the answer's own step timed: {most:?}");
   assert!(
-    steps > 0 && long.iter().sum::<u64>() <= steps,
-    "a long step counted once: {long:?} of {steps}"
+    total_steps > clone_steps && long.iter().sum::<u64>() <= total_steps,
+    "a long step counted once: {long:?} of {total_steps}"
   );
 }
 

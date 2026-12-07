@@ -20,7 +20,7 @@
 //! refs were wanted by name, then the packfile section's header; the pack follows as the answer is stepped, or, when
 //! the request's `sparse:oid` filter's blob was not resolved or read, git's words for it (the `answer` module).
 
-use super::answer::{Answer, Framing, PendingFetch, Said, Verifying};
+use super::answer::{Answer, Framing, PendingVerification, Said, Verifying};
 use super::sparse;
 use super::visibility::{BegunVisibility, WantVisibility};
 use super::{PackPlan, PackSource, Refusal, Refused, Served, Sink, charged, refs};
@@ -264,7 +264,7 @@ pub(super) fn answer<P: PackSource>(
   };
   if turns {
     match WantVisibility::begin(graph, served, &asked.wants, admission) {
-      Ok(BegunVisibility::Visible) => {}
+      Ok(BegunVisibility::Done) => {}
       Ok(BegunVisibility::Checking(vis)) => {
         let vis = *vis;
         let pending = match PendingV2::of(asked, lists, admission) {
@@ -276,7 +276,7 @@ pub(super) fn answer<P: PackSource>(
         };
         return Ok(Answer::verifying(Verifying::new(
           vis,
-          PendingFetch::V2(pending),
+          PendingVerification::V2(pending),
         )));
       }
       Err(refusal) => {

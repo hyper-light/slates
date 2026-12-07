@@ -1,38 +1,81 @@
-//! Cooperatively-sliced want visibility verification for upload-pack (§4.17.2 "Access", A-745,
-//! A-958): proves every wanted object exists in the repository and is reachable from at least one
-//! ref visible to the reader (`uploadpack.allowReachableSHA1InWant` combined with
+//! Cooperatively-sliced object visibility verification for upload-pack (§4.17.2 "Access", A-745,
+//! A-958): proves whether requested objects exist in the repository and are reachable from at
+//! least one ref visible to the reader (`uploadpack.allowReachableSHA1InWant` combined with
 //! `transfer.hideRefs`).
 //!
-//! **One unified path across v2, v0/v1, and single-shot/stepped callers.**
+//! **One unified path across v2 `fetch`, v0/v1 `fetch`, v2 `object-info`, and single-shot/stepped
+//! callers.**
 //! 1. **O(1) whole-repo proof (`all_objects_visible`)**: when the repository has at least one
 //!    visible ref, `Repository::whole_repo_reachable()` holds (every committed object in
 //!    `0..next_position` is proven reachable from live refs), and `Repository::all_live_refs_visible`
 //!    holds (zero live refs are hidden by read policy), every existing object in the repository is
-//!    visible with zero graph walks; wants only verify existence (`Graph::node`).
-//! 2. **O(W log R) visible-tip proof**: when `!all_objects_visible`, any want whose position is
-//!    directly a visible ref head is accepted immediately without touching reach sets or trees.
-//! 3. **O(N) single shared reachability check (never O(W × N))**: remaining non-tip wants are
-//!    checked together against each visible ref's derived reach set (one ref per unit), and only if
-//!    any remain against refs whose reach sets are still deferred, by one shared cooperatively
-//!    sliced traversal (commits-only with generation pruning when every unresolved want is a
-//!    commit; commits, tags, and single-entry-per-unit tree reads otherwise). Every allocation is
-//!    charged to the request's [`Admission`] and released once verification finishes, and any
-//!    let-go pack window pauses the traversal in place without restarting.
+//!    visible with zero graph walks; `fetch` wants only verify existence (`Graph::node`), and
+//!    `object-info` reads metadata directly.
+//! 2. **O(W log R) visible-tip proof**: when `!all_objects_visible`, any requested object whose
+//!    position is directly a visible ref head is accepted immediately without touching reach sets
+//!    or trees.
+//! 3. **O(N) single shared reachability check (never O(W × N))**: remaining non-tip positions are
+//!    checked together against each visible ref's derived reach set via zero-allocation
+//!    [`crate::store::Repository::reached_has`] (one `(ref, position)` descent per unit, skipping
+//!    deferred refs in O(1)), and only if any remain against refs whose reach sets are still
+//!    deferred, by one shared cooperatively sliced traversal (commits-only with generation pruning
+//!    when every unresolved object is a commit; commits, tags, and single-entry-per-unit tree reads
+//!    otherwise). Every allocation is charged to the request's [`Admission`] before allocating and
+//!    released once verification finishes, and any let-go pack window pauses the traversal in place
+//!    without restarting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use core::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
 use super::{Refusal, Served};
 use crate::negotiation::{self, Graph as _};
 use crate::object_name::{Kind, ObjectId};
-use crate::store::{GraphFault, StoreGraph, StoreRefused};
-use crate::{Admission, Hold, to_u64};
+use crate::store::{GraphFault, StoreGraph};
+use crate::{Admission, Hold, PastAdmission, to_u64};
 
 /// Format: number of object positions represented by one `u64` bitmap word in [`Visited`].
 const WORD_BITS: u64 = u64::BITS as u64;
 
 /// Format: byte size of one `u64` bitmap word in [`Visited`].
 const WORD_BYTES: u64 = size_of::<u64>() as u64;
+
+/// Format: branching factor `B` of Rust's standard library B-tree (`alloc::collections::btree::node`,
+/// tier C): a node holds at most `2B - 1` entries and every non-root node at least `B - 1`.
+const BTREE_B: usize = 6;
+
+/// Derived: worst-case amortized heap bytes per entry of `BTreeMap<K, V>` / `BTreeSet<K>`
+/// (matching `crates/cluster/src/content.rs`'s `btree_entry_bytes`): a leaf holds `2B - 1` keys
+/// and values plus parent/index/len metadata, an internal node adds `2B` child pointers, each
+/// rounded up to a power-of-two allocator size class, divided by minimum fill `B - 1`.
+fn btree_entry_bytes<K, V>() -> u64 {
+  let capacity = BTREE_B.saturating_mul(2).saturating_sub(1);
+  let link = size_of::<usize>();
+  let leaf = link
+    .saturating_add(size_of::<u16>().saturating_mul(2))
+    .saturating_add(
+      size_of::<K>()
+        .saturating_add(size_of::<V>())
+        .saturating_mul(capacity),
+    );
+  let internal = leaf.saturating_add(link.saturating_mul(capacity.saturating_add(1)));
+  let rounded = |bytes: usize| to_u64(bytes.checked_next_power_of_two().unwrap_or(bytes));
+  rounded(leaf)
+    .saturating_add(rounded(internal))
+    .div_ceil(to_u64(BTREE_B.saturating_sub(1)).max(1))
+}
+
+/// Derived: heap bytes reserved by a `VecDeque<u64>` holding `word_count` bitmap words, rounding
+/// up to a power-of-two ring capacity so geometric growth slack is charged before allocation.
+fn bits_bytes(word_count: usize) -> u64 {
+  let cap = word_count.checked_next_power_of_two().unwrap_or(word_count);
+  WORD_BYTES.saturating_mul(to_u64(cap))
+}
+
+/// Aligns `position` down to the start of its [`WORD_BITS`]-wide bitmap word.
+fn align_word(position: u64) -> u64 {
+  position.saturating_sub(position.checked_rem(WORD_BITS).unwrap_or(0))
+}
 
 /// Whether every committed object in `served.repository` is guaranteed reachable from at least one
 /// ref in `served.refs` (zero unreachable objects and zero hidden live refs).
@@ -42,11 +85,22 @@ pub(super) fn all_objects_visible(served: &Served<'_>) -> bool {
     && served.repository.all_live_refs_visible(served.refs)
 }
 
-/// Outcome of initializing want visibility verification for a fetch request.
+/// Verification policy for [`WantVisibility`]: `fetch` refuses on the earliest non-visible or
+/// missing want; `object-info` classifies every requested oid without refusing invisible oids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+  /// Protocol v2 or v0/v1 `fetch`: every want must exist and be reachable from a visible ref.
+  RequireAll,
+  /// Protocol v2 `object-info`: classify the visible subset and leave invisible positions in
+  /// `unresolved` rather than refusing `NotOurs`.
+  Classify,
+}
+
+/// Outcome of initializing object visibility verification.
 pub(super) enum BegunVisibility {
-  /// Every wanted object is already proven visible (or `wants` is empty).
-  Visible,
-  /// Non-tip wants require stepped reachability verification against visible refs.
+  /// Every requested object is already proven visible (or classified with zero non-tip checks).
+  Done,
+  /// Non-tip objects require stepped reachability verification against visible refs.
   Checking(Box<WantVisibility>),
 }
 
@@ -57,13 +111,16 @@ pub(super) enum VisibilityStep {
   More,
   /// A read stopped on a let-go pack window; bring the window back and resume in place.
   Paused,
-  /// Every wanted object has been proven reachable from visible refs.
-  Visible,
+  /// Verification finished (`RequireAll`: every want visible; `Classify`: `unresolved` holds the
+  /// exact set of invisible existing positions).
+  Done,
 }
 
-/// Compact visited-node set charged to the request's [`Admission`] via [`Hold`]s so every byte is
-/// returned once verification completes: starts sparse (`BTreeSet<u64>`) and switches to a dense
-/// bitset over `start..` whenever a bitset costs fewer bytes than the sparse entries.
+/// Compact visited-node set charged to the request's [`Admission`] before allocation via [`Hold`]s
+/// so every byte is returned once verification completes: starts sparse (`BTreeSet<u64>`, charged
+/// with full B-tree node overhead) and switches to a `VecDeque<u64>` dense bitset whenever dense
+/// storage costs strictly fewer bytes, giving amortized O(1) growth at both ends (ascending and
+/// descending arrival orders alike).
 #[derive(Debug, Default)]
 struct Visited {
   form: VisitedForm,
@@ -74,13 +131,21 @@ struct Visited {
 #[derive(Debug)]
 enum VisitedForm {
   Sparse(BTreeSet<u64>),
-  Bits { start: u64, words: Vec<u64> },
+  Bits { start: u64, words: VecDeque<u64> },
 }
 
 impl Default for VisitedForm {
   fn default() -> Self {
     Self::Sparse(BTreeSet::new())
   }
+}
+
+/// Planned dense-bitset growth computed before charging [`Admission`] and mutating storage.
+struct BitPlan {
+  new_start: u64,
+  prepend: usize,
+  new_len: usize,
+  index: usize,
 }
 
 impl Visited {
@@ -92,69 +157,181 @@ impl Visited {
     }
   }
 
-  /// Inserts `node`, charging any net byte growth to `admission` and recording its [`Hold`].
+  /// Inserts `node`, charging any net byte growth to `admission` before allocating and recording
+  /// its [`Hold`].
   fn insert(
     &mut self,
     node: u64,
     admission: &mut Admission,
     holds: &mut Vec<Hold>,
   ) -> Result<(), Refusal> {
-    let added = match &mut self.form {
-      VisitedForm::Sparse(set) => set.insert(node),
-      VisitedForm::Bits { start, words } => set_bit_word(start, words, node),
-    };
-    if !added {
-      return Ok(());
+    match &mut self.form {
+      VisitedForm::Sparse(set) => {
+        if set.contains(&node) {
+          return Ok(());
+        }
+        let needed =
+          btree_entry_bytes::<u64, ()>().saturating_mul(to_u64(set.len().saturating_add(1)));
+        charge_visited_growth(&mut self.charged, needed, admission, holds)?;
+        set.insert(node);
+        self.maybe_switch_to_bits();
+        Ok(())
+      }
+      VisitedForm::Bits { start, words } => {
+        if bit_is_set(*start, words, node) {
+          return Ok(());
+        }
+        let plan = plan_bit_growth(*start, words.len(), node, admission)?;
+        let needed = bits_bytes(plan.new_len);
+        charge_visited_growth(&mut self.charged, needed, admission, holds)?;
+        apply_bit_plan(start, words, plan, node);
+        Ok(())
+      }
     }
-    self.maybe_switch_to_bits();
-    let needed = self.bytes();
-    if needed > self.charged {
-      let delta = needed.saturating_sub(self.charged);
-      let hold = admission.hold(delta).map_err(Refusal::PastAdmission)?;
-      holds.push(hold);
-      self.charged = needed;
-    }
-    Ok(())
   }
 
-  /// Current tracked byte footprint of this visited set.
-  fn bytes(&self) -> u64 {
-    match &self.form {
-      VisitedForm::Sparse(set) => WORD_BYTES.saturating_mul(to_u64(set.len())),
-      VisitedForm::Bits { words, .. } => WORD_BYTES.saturating_mul(to_u64(words.len())),
-    }
-  }
-
-  /// Switches from sparse `BTreeSet` to dense bitset once the dense bitset uses fewer words.
+  /// Switches from sparse `BTreeSet` to a `VecDeque<u64>` dense bitset once at least one bitmap
+  /// word of nodes ([`WORD_BITS`]) has been visited and dense storage uses strictly fewer bytes
+  /// than the sparse B-tree entries (needing zero extra admission charge).
   fn maybe_switch_to_bits(&mut self) {
     let VisitedForm::Sparse(set) = &self.form else {
       return;
     };
+    if to_u64(set.len()) < WORD_BITS {
+      return;
+    }
     let (Some(&first), Some(&last)) = (set.first(), set.last()) else {
       return;
     };
-    let aligned = first.saturating_sub(first.checked_rem(WORD_BITS).unwrap_or(0));
+    let aligned = align_word(first);
     let span_words = last
       .saturating_sub(aligned)
       .saturating_add(1)
       .div_ceil(WORD_BITS);
-    if span_words >= to_u64(set.len()) {
-      return;
-    }
     let Ok(word_count) = usize::try_from(span_words) else {
       return;
     };
-    let mut start = aligned;
-    let mut words = vec![0u64; word_count];
-    for &pos in set {
-      let _ = set_bit_word(&mut start, &mut words, pos);
+    let sparse_bytes = btree_entry_bytes::<u64, ()>().saturating_mul(to_u64(set.len()));
+    if bits_bytes(word_count) >= sparse_bytes {
+      return;
     }
-    self.form = VisitedForm::Bits { start, words };
+    let mut words = VecDeque::with_capacity(word_count);
+    words.resize(word_count, 0);
+    for &pos in set {
+      set_bit_in_bounds(aligned, &mut words, pos);
+    }
+    self.form = VisitedForm::Bits {
+      start: aligned,
+      words,
+    };
+  }
+}
+
+/// Charges `needed - charged` bytes to `admission` before allocating, appending the new [`Hold`].
+fn charge_visited_growth(
+  charged: &mut u64,
+  needed: u64,
+  admission: &mut Admission,
+  holds: &mut Vec<Hold>,
+) -> Result<(), Refusal> {
+  if needed <= *charged {
+    return Ok(());
+  }
+  let delta = needed.saturating_sub(*charged);
+  let hold = admission.hold(delta).map_err(Refusal::PastAdmission)?;
+  holds.push(hold);
+  *charged = needed;
+  Ok(())
+}
+
+/// Computes how a dense `VecDeque<u64>` bitset must grow to hold `position` without mutating it.
+fn plan_bit_growth(
+  start: u64,
+  len: usize,
+  position: u64,
+  admission: &Admission,
+) -> Result<BitPlan, Refusal> {
+  let overflow = || {
+    Refusal::PastAdmission(PastAdmission {
+      asked: u64::MAX,
+      left: admission.left(),
+    })
+  };
+  let aligned = align_word(position);
+  if len == 0 {
+    return Ok(BitPlan {
+      new_start: aligned,
+      prepend: 0,
+      new_len: 1,
+      index: 0,
+    });
+  }
+  if aligned < start {
+    let prepend_u64 = start
+      .saturating_sub(aligned)
+      .checked_div(WORD_BITS)
+      .unwrap_or(0);
+    let prepend = usize::try_from(prepend_u64).map_err(|_| overflow())?;
+    let new_len = len.checked_add(prepend).ok_or_else(overflow)?;
+    return Ok(BitPlan {
+      new_start: aligned,
+      prepend,
+      new_len,
+      index: 0,
+    });
+  }
+  let offset = position.saturating_sub(start);
+  let index =
+    usize::try_from(offset.checked_div(WORD_BITS).unwrap_or(0)).map_err(|_| overflow())?;
+  let needed_len = index.checked_add(1).ok_or_else(overflow)?;
+  Ok(BitPlan {
+    new_start: start,
+    prepend: 0,
+    new_len: len.max(needed_len),
+    index,
+  })
+}
+
+/// Applies a pre-charged [`BitPlan`] to `(start, words)` and sets `position`'s bit.
+fn apply_bit_plan(start: &mut u64, words: &mut VecDeque<u64>, plan: BitPlan, position: u64) {
+  if plan.prepend > 0 {
+    words.reserve(plan.prepend);
+    for _ in 0..plan.prepend {
+      words.push_front(0);
+    }
+    *start = plan.new_start;
+  } else if words.is_empty() {
+    *start = plan.new_start;
+    words.push_back(0);
+  } else if plan.new_len > words.len() {
+    words.resize(plan.new_len, 0);
+  }
+  let shift = u32::try_from(
+    position
+      .saturating_sub(*start)
+      .checked_rem(WORD_BITS)
+      .unwrap_or(0),
+  )
+  .unwrap_or(0);
+  if let Some(word) = words.get_mut(plan.index) {
+    *word |= 1u64.wrapping_shl(shift);
+  }
+}
+
+/// Sets `position`'s bit inside a pre-sized `VecDeque<u64>` starting at `start`.
+fn set_bit_in_bounds(start: u64, words: &mut VecDeque<u64>, position: u64) {
+  let offset = position.saturating_sub(start);
+  let Ok(index) = usize::try_from(offset.checked_div(WORD_BITS).unwrap_or(0)) else {
+    return;
+  };
+  let shift = u32::try_from(offset.checked_rem(WORD_BITS).unwrap_or(0)).unwrap_or(0);
+  if let Some(word) = words.get_mut(index) {
+    *word |= 1u64.wrapping_shl(shift);
   }
 }
 
 /// Returns whether `position`'s bit is set in `words` starting at `start`.
-fn bit_is_set(start: u64, words: &[u64], position: u64) -> bool {
+fn bit_is_set(start: u64, words: &VecDeque<u64>, position: u64) -> bool {
   let Some(offset) = position.checked_sub(start) else {
     return false;
   };
@@ -167,45 +344,16 @@ fn bit_is_set(start: u64, words: &[u64], position: u64) -> bool {
     .is_some_and(|word| (*word & 1u64.wrapping_shl(shift)) != 0)
 }
 
-/// Sets `position`'s bit in `(start, words)`, growing `words` on either side if needed.
-fn set_bit_word(start: &mut u64, words: &mut Vec<u64>, position: u64) -> bool {
-  let aligned = position.saturating_sub(position.checked_rem(WORD_BITS).unwrap_or(0));
-  if words.is_empty() {
-    *start = aligned;
-  } else if aligned < *start {
-    let prepend = usize::try_from(
-      start
-        .saturating_sub(aligned)
-        .checked_div(WORD_BITS)
-        .unwrap_or(0),
-    )
-    .unwrap_or(0);
-    words.splice(0..0, core::iter::repeat_n(0u64, prepend));
-    *start = aligned;
-  }
-  let offset = position.saturating_sub(*start);
-  let Ok(index) = usize::try_from(offset.checked_div(WORD_BITS).unwrap_or(0)) else {
-    return false;
-  };
-  if index >= words.len() {
-    words.resize(index.saturating_add(1), 0);
-  }
-  let shift = u32::try_from(offset.checked_rem(WORD_BITS).unwrap_or(0)).unwrap_or(0);
-  let mask = 1u64.wrapping_shl(shift);
-  match words.get_mut(index) {
-    Some(word) if (*word & mask) == 0 => {
-      *word |= mask;
-      true
-    }
-    _ => false,
-  }
-}
-
 /// Phase of a [`WantVisibility`] verification.
 #[derive(Debug)]
 enum Phase {
-  /// Checking derived reach sets of visible refs `ref_at..`, collecting deferred heads.
-  DerivedRefs { ref_at: usize },
+  /// Checking derived reach sets of visible refs `ref_at..` one `(ref, position)` zero-alloc tree
+  /// descent per unit (`after_pos` is the last position checked on `ref_at`), collecting deferred
+  /// heads.
+  DerivedRefs {
+    ref_at: usize,
+    after_pos: Option<u64>,
+  },
   /// Shared commit-only walk (generation >= `floor`) from deferred visible heads.
   WalkCommits { floor: u64 },
   /// Shared commit/tag/tree walk from deferred visible heads, slicing trees one entry per unit.
@@ -218,11 +366,16 @@ struct TakingTree {
   hold: Hold,
 }
 
-/// Cooperatively-sliced visibility verifier for non-tip wants when `!all_objects_visible`.
+/// Cooperatively-sliced visibility verifier for non-tip objects when `!all_objects_visible`.
 pub(super) struct WantVisibility {
-  /// Remaining wants not yet proven visible: `position -> (first_request_index, id)`.
+  /// Whether unresolved objects refuse (`RequireAll`) or remain classified invisible (`Classify`).
+  mode: Mode,
+  /// Remaining objects not yet proven visible: `position -> (first_request_index, id)`.
   unresolved: BTreeMap<u64, (usize, ObjectId)>,
-  /// First nonexistent want encountered in request order (`index >` every entry in `unresolved`).
+  /// Admission hold for `self.unresolved`, kept until final emission in [`Mode::Classify`].
+  unresolved_hold: Option<Hold>,
+  /// First nonexistent want encountered in request order (`RequireAll` only; always `None` in
+  /// `Classify`).
   first_missing: Option<(usize, ObjectId)>,
   /// Heads of visible refs whose reach sets were still deferred during [`Phase::DerivedRefs`].
   deferred_heads: Vec<u64>,
@@ -236,14 +389,14 @@ pub(super) struct WantVisibility {
   taking: Option<TakingTree>,
   /// Current verification phase.
   phase: Phase,
-  /// Temporary admission holds released when verification ends ([`WantVisibility::release`]).
+  /// Temporary traversal admission holds released by [`WantVisibility::release_traversal`].
   holds: Vec<Hold>,
 }
 
 impl WantVisibility {
-  /// Initializes want visibility verification for `wants`.
+  /// Initializes want visibility verification for a `fetch` (`wants`).
   ///
-  /// Fast-exits immediately with [`BegunVisibility::Visible`] when `wants` is empty, when
+  /// Fast-exits immediately with [`BegunVisibility::Done`] when `wants` is empty, when
   /// [`all_objects_visible`] holds and every want exists, or when every want is a visible ref tip.
   pub(super) fn begin(
     graph: &StoreGraph<'_>,
@@ -252,7 +405,7 @@ impl WantVisibility {
     admission: &mut Admission,
   ) -> Result<BegunVisibility, Refusal> {
     let Some(&first_want) = wants.first() else {
-      return Ok(BegunVisibility::Visible);
+      return Ok(BegunVisibility::Done);
     };
     if served.refs.is_empty() {
       return Err(not_ours(first_want));
@@ -260,10 +413,31 @@ impl WantVisibility {
     if all_objects_visible(served) {
       return check_all_exist(graph, wants);
     }
-    begin_filtered(graph, served, wants, admission)
+    begin_filtered(
+      graph,
+      served,
+      wants.iter().copied(),
+      Mode::RequireAll,
+      admission,
+    )
   }
 
-  /// Resolves want visibility synchronously to completion (used by single-shot `upload::serve`).
+  /// Initializes object visibility classification for `object-info` (`oids`) when
+  /// `!all_objects_visible` and `!served.refs.is_empty()`.
+  ///
+  /// Fast-exits immediately with [`BegunVisibility::Done`] when every existing requested oid is
+  /// already a visible ref tip (or none exist in the repository).
+  pub(super) fn begin_classify(
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    oids: impl Iterator<Item = ObjectId>,
+    admission: &mut Admission,
+  ) -> Result<BegunVisibility, Refusal> {
+    begin_filtered(graph, served, oids, Mode::Classify, admission)
+  }
+
+  /// Resolves `fetch` want visibility synchronously to completion (used by single-shot
+  /// `upload::serve`).
   pub(super) fn resolve_all(
     graph: &StoreGraph<'_>,
     served: &Served<'_>,
@@ -274,34 +448,74 @@ impl WantVisibility {
       return Ok(());
     };
     let mut vis = *vis;
-    let outcome = loop {
-      match vis.step(graph, served, admission, &mut || false) {
-        Ok(VisibilityStep::Visible) => break Ok(()),
-        Ok(VisibilityStep::More) => {}
-        Ok(VisibilityStep::Paused) => {
-          let fault = graph.fault().unwrap_or(GraphFault::NoRow { position: 0 });
-          break Err(Refusal::Store(fault));
-        }
-        Err(refusal) => break Err(refusal),
-      }
-    };
+    let outcome = vis.finish_all(graph, served, admission);
     vis.release(admission);
     outcome
   }
 
-  /// Releases every temporary admission hold owned by this verifier back into `admission`.
-  pub(super) fn release(mut self, admission: &mut Admission) {
+  /// Runs an already-initialized [`WantVisibility`] synchronously to completion (single-shot
+  /// `upload::serve` for both `fetch` and `object-info`).
+  pub(super) fn finish_all(
+    &mut self,
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    admission: &mut Admission,
+  ) -> Result<(), Refusal> {
+    loop {
+      match self.step(graph, served, admission, &mut || false) {
+        Ok(VisibilityStep::Done) => return Ok(()),
+        Ok(VisibilityStep::More) => {}
+        Ok(VisibilityStep::Paused) => {
+          let refusal = graph.fault().map_or_else(
+            || Refusal::WindowAway(served.repository.peek_waiting()),
+            Refusal::Store,
+          );
+          return Err(refusal);
+        }
+        Err(refusal) => return Err(refusal),
+      }
+    }
+  }
+
+  /// Whether `position` remained unresolved (invisible) after verification finished.
+  pub(super) fn is_unresolved(&self, position: u64) -> bool {
+    self.unresolved.contains_key(&position)
+  }
+
+  /// Releases traversal state and holds (`seen`, `stack`, `deferred_heads`, `taking`), plus
+  /// `unresolved_hold` if no unresolved positions remain, so final answer encoding gets that
+  /// admission room back immediately.
+  pub(super) fn release_traversal(&mut self, admission: &mut Admission) {
     if let Some(taking) = self.taking.take() {
       admission.release(taking.hold);
     }
     for hold in self.holds.drain(..) {
       admission.release(hold);
     }
+    self.seen = Visited::default();
+    self.stack.clear();
+    self.stack.shrink_to_fit();
+    self.stack_peak = 0;
+    self.deferred_heads.clear();
+    self.deferred_heads.shrink_to_fit();
+    if self.unresolved.is_empty()
+      && let Some(hold) = self.unresolved_hold.take()
+    {
+      admission.release(hold);
+    }
+  }
+
+  /// Releases every temporary admission hold owned by this verifier back into `admission`.
+  pub(super) fn release(mut self, admission: &mut Admission) {
+    self.release_traversal(admission);
+    if let Some(hold) = self.unresolved_hold.take() {
+      admission.release(hold);
+    }
   }
 
   /// Advances verification by one or more bounded units until `spent()` reports the shard quantum
-  /// exhausted, a let-go pack window is encountered ([`VisibilityStep::Paused`]), all wants are
-  /// proven visible ([`VisibilityStep::Visible`]), or a refusal is decided.
+  /// exhausted, a let-go pack window is encountered ([`VisibilityStep::Paused`]), verification
+  /// completes ([`VisibilityStep::Done`]), or a refusal is decided.
   pub(super) fn step(
     &mut self,
     graph: &StoreGraph<'_>,
@@ -311,7 +525,9 @@ impl WantVisibility {
   ) -> Result<VisibilityStep, Refusal> {
     loop {
       let progressed = match self.phase {
-        Phase::DerivedRefs { ref_at } => self.step_derived_ref(graph, served, ref_at, admission)?,
+        Phase::DerivedRefs { ref_at, after_pos } => {
+          self.step_derived_ref(graph, served, (ref_at, after_pos), admission)?
+        }
         Phase::WalkCommits { floor } => self.step_commit(graph, floor, admission)?,
         Phase::WalkObjects => self.step_object(graph, admission)?,
       };
@@ -321,47 +537,95 @@ impl WantVisibility {
     }
   }
 
-  /// Checks one visible ref's derived reach set, or transitions to the deferred graph walk once
+  /// Checks one `(ref_at, pos)` pair against that visible ref's persistent reached tree with zero
+  /// heap allocations, skipping deferred refs in O(1) and transitioning to the deferred walk once
   /// all visible refs have been inspected.
   fn step_derived_ref(
     &mut self,
     graph: &StoreGraph<'_>,
     served: &Served<'_>,
-    ref_at: usize,
+    (ref_at, after_pos): (usize, Option<u64>),
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
     let Some(named) = served.refs.get(ref_at) else {
       return self.begin_deferred_walk(graph, admission);
     };
-    self.phase = Phase::DerivedRefs {
-      ref_at: ref_at.saturating_add(1),
-    };
     let Some(head) = graph.head(named.green) else {
+      self.advance_derived_ref(ref_at);
       return Ok(VisibilityStep::More);
     };
-    let versions = served.repository.versions(named.green);
-    let Some(newest) = versions.checked_sub(1) else {
+    let Some(newest) = served.repository.versions(named.green).checked_sub(1) else {
+      self.advance_derived_ref(ref_at);
       return Ok(VisibilityStep::More);
     };
-    match served.repository.reached(served.store, named.green, newest) {
-      Ok(positions) => {
-        self.unresolved.retain(|pos, _| !positions.contains(*pos));
+    let Some(pos) = self.next_unresolved_after(after_pos) else {
+      self.advance_derived_ref(ref_at);
+      return Ok(VisibilityStep::More);
+    };
+    match served
+      .repository
+      .reached_has(served.store, named.green, newest, pos)
+    {
+      Ok(Some(true)) => {
+        self.unresolved.remove(&pos);
         if self.unresolved.is_empty() {
           return self.finish_when_unresolved_empty();
         }
+        self.advance_derived_cursor(ref_at, pos);
       }
-      Err(StoreRefused::Deferred { .. }) => {
+      Ok(Some(false)) => self.advance_derived_cursor(ref_at, pos),
+      Ok(None) => {
         let hold = admission.hold(WORD_BYTES).map_err(Refusal::PastAdmission)?;
         self.holds.push(hold);
         self.deferred_heads.push(head);
+        self.advance_derived_ref(ref_at);
       }
       Err(refused) => return Err(Refusal::Store(GraphFault::Store(refused))),
     }
     Ok(VisibilityStep::More)
   }
 
-  /// Transitions from derived-ref inspection into either immediate refusal (no deferred heads) or
-  /// one shared commit-only / full-object graph walk over deduplicated deferred heads.
+  /// Returns the lowest key in `self.unresolved` strictly greater than `after_pos` (or the lowest
+  /// key when `after_pos` is `None`).
+  fn next_unresolved_after(&self, after_pos: Option<u64>) -> Option<u64> {
+    match after_pos {
+      None => self.unresolved.keys().next().copied(),
+      Some(prev) => self
+        .unresolved
+        .range((Bound::Excluded(prev), Bound::Unbounded))
+        .next()
+        .map(|(&pos, _)| pos),
+    }
+  }
+
+  /// Advances [`Phase::DerivedRefs`] to the next visible ref.
+  fn advance_derived_ref(&mut self, ref_at: usize) {
+    self.phase = Phase::DerivedRefs {
+      ref_at: ref_at.saturating_add(1),
+      after_pos: None,
+    };
+  }
+
+  /// Advances [`Phase::DerivedRefs`] past `checked_pos` on `ref_at`, or directly to `ref_at + 1`
+  /// if no higher unresolved key remains.
+  fn advance_derived_cursor(&mut self, ref_at: usize, checked_pos: u64) {
+    if self
+      .unresolved
+      .keys()
+      .next_back()
+      .is_none_or(|&last| checked_pos >= last)
+    {
+      self.advance_derived_ref(ref_at);
+    } else {
+      self.phase = Phase::DerivedRefs {
+        ref_at,
+        after_pos: Some(checked_pos),
+      };
+    }
+  }
+
+  /// Transitions from derived-ref inspection into completion/refusal (no deferred heads) or one
+  /// shared commit-only / full-object graph walk over deduplicated deferred heads.
   fn begin_deferred_walk(
     &mut self,
     graph: &StoreGraph<'_>,
@@ -371,7 +635,7 @@ impl WantVisibility {
       return self.finish_when_unresolved_empty();
     }
     if self.deferred_heads.is_empty() {
-      return Err(self.earliest_refusal());
+      return self.finish_exhausted();
     }
     self.deferred_heads.sort_unstable();
     self.deferred_heads.dedup();
@@ -414,7 +678,7 @@ impl WantVisibility {
     admission: &mut Admission,
   ) -> Result<VisibilityStep, Refusal> {
     let Some(node) = self.stack.pop() else {
-      return Err(self.earliest_refusal());
+      return self.finish_exhausted();
     };
     if self.seen.contains(node) {
       return Ok(VisibilityStep::More);
@@ -490,7 +754,7 @@ impl WantVisibility {
       return self.step_taking_entry(graph, taking, admission);
     }
     let Some(node) = self.stack.pop() else {
-      return Err(self.earliest_refusal());
+      return self.finish_exhausted();
     };
     self.unresolved.remove(&node);
     if self.unresolved.is_empty() {
@@ -677,26 +941,31 @@ impl WantVisibility {
     Ok(())
   }
 
-  /// Completes verification once `self.unresolved` is empty: returns [`VisibilityStep::Visible`]
-  /// unless an earlier missing want (`self.first_missing`) must be refused.
+  /// Completes verification once `self.unresolved` is empty: returns [`VisibilityStep::Done`]
+  /// unless an earlier missing want (`self.first_missing` in `RequireAll`) must be refused.
   fn finish_when_unresolved_empty(&self) -> Result<VisibilityStep, Refusal> {
     match self.first_missing {
       Some((_, id)) => Err(not_ours(id)),
-      None => Ok(VisibilityStep::Visible),
+      None => Ok(VisibilityStep::Done),
     }
   }
 
-  /// Refusal naming the earliest non-visible or missing want in original request order.
-  fn earliest_refusal(&self) -> Refusal {
-    let best = self
+  /// Concludes verification once no visible refs or deferred heads remain to search: succeeds in
+  /// [`Mode::Classify`] (leaving invisible positions in `self.unresolved`), or refuses the
+  /// earliest non-visible or missing want in [`Mode::RequireAll`].
+  fn finish_exhausted(&self) -> Result<VisibilityStep, Refusal> {
+    if self.mode == Mode::Classify {
+      return Ok(VisibilityStep::Done);
+    }
+    match self
       .unresolved
       .values()
       .copied()
       .chain(self.first_missing)
-      .min_by_key(|(index, _)| *index);
-    match best {
-      Some((_, id)) => not_ours(id),
-      None => Refusal::Store(GraphFault::NoRow { position: 0 }),
+      .min_by_key(|(index, _)| *index)
+    {
+      Some((_, id)) => Err(not_ours(id)),
+      None => Ok(VisibilityStep::Done),
     }
   }
 }
@@ -709,36 +978,41 @@ fn check_all_exist(graph: &StoreGraph<'_>, wants: &[ObjectId]) -> Result<BegunVi
     }
     return Err(not_ours(id));
   }
-  Ok(BegunVisibility::Visible)
+  Ok(BegunVisibility::Done)
 }
 
 /// Initializes a [`WantVisibility`] when `!all_objects_visible`: accepts visible ref tips in
-/// O(W log R) and collects only non-tip existing wants (before the first missing want, if any).
+/// O(W log R), propagates any store fault from `graph.node`, and collects non-tip existing
+/// positions charged with B-tree entry overhead.
 fn begin_filtered(
   graph: &StoreGraph<'_>,
   served: &Served<'_>,
-  wants: &[ObjectId],
+  oids: impl Iterator<Item = ObjectId>,
+  mode: Mode,
   admission: &mut Admission,
 ) -> Result<BegunVisibility, Refusal> {
   let tips = sorted_visible_tips(graph, served);
   let mut unresolved: BTreeMap<u64, (usize, ObjectId)> = BTreeMap::new();
   let mut first_missing: Option<(usize, ObjectId)> = None;
   let before = admission.left();
-  for (index, &id) in wants.iter().enumerate() {
+  for (index, id) in oids.enumerate() {
     let Some(node) = graph.node(&id) else {
-      first_missing = Some((index, id));
-      break;
+      if let Some(fault) = graph.fault() {
+        release_since(admission, before);
+        return Err(Refusal::Store(fault));
+      }
+      if mode == Mode::RequireAll {
+        first_missing = Some((index, id));
+        break;
+      }
+      continue;
     };
     if tips.binary_search(&node).is_ok() {
       continue;
     }
-    if let std::collections::btree_map::Entry::Vacant(slot) = unresolved.entry(node) {
-      if let Err(past) = admission.charge_items::<(u64, usize, ObjectId)>(1) {
-        let held = admission.held_since(before);
-        admission.release(held);
-        return Err(Refusal::PastAdmission(past));
-      }
-      slot.insert((index, id));
+    if let Err(refusal) = insert_unresolved(&mut unresolved, (node, index, id), admission) {
+      release_since(admission, before);
+      return Err(refusal);
     }
   }
   let initial_hold = admission.held_since(before);
@@ -746,20 +1020,47 @@ fn begin_filtered(
     admission.release(initial_hold);
     return match first_missing {
       Some((_, id)) => Err(not_ours(id)),
-      None => Ok(BegunVisibility::Visible),
+      None => Ok(BegunVisibility::Done),
     };
   }
   Ok(BegunVisibility::Checking(Box::new(WantVisibility {
+    mode,
     unresolved,
+    unresolved_hold: Some(initial_hold),
     first_missing,
     deferred_heads: Vec::new(),
     stack: Vec::new(),
     stack_peak: 0,
     seen: Visited::default(),
     taking: None,
-    phase: Phase::DerivedRefs { ref_at: 0 },
-    holds: vec![initial_hold],
+    phase: Phase::DerivedRefs {
+      ref_at: 0,
+      after_pos: None,
+    },
+    holds: Vec::new(),
   })))
+}
+
+/// Inserts a non-tip existing position into `unresolved`, charging B-tree entry overhead first.
+fn insert_unresolved(
+  unresolved: &mut BTreeMap<u64, (usize, ObjectId)>,
+  (node, index, id): (u64, usize, ObjectId),
+  admission: &mut Admission,
+) -> Result<(), Refusal> {
+  if let std::collections::btree_map::Entry::Vacant(slot) = unresolved.entry(node) {
+    let entry_bytes = btree_entry_bytes::<u64, (usize, ObjectId)>();
+    admission
+      .charge(entry_bytes)
+      .map_err(Refusal::PastAdmission)?;
+    slot.insert((index, id));
+  }
+  Ok(())
+}
+
+/// Releases every byte charged to `admission` since `before`.
+fn release_since(admission: &mut Admission, before: u64) {
+  let held = admission.held_since(before);
+  admission.release(held);
 }
 
 /// Sorted deduplicated positions of every visible ref's current head.
@@ -777,4 +1078,109 @@ fn sorted_visible_tips(graph: &StoreGraph<'_>, served: &Served<'_>) -> Vec<u64> 
 /// Constructs a `Refusal::Negotiation(NotOurs { id })`.
 fn not_ours(id: ObjectId) -> Refusal {
   Refusal::Negotiation(negotiation::Refusal::NotOurs { id })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Inserts every position yielded by `positions` into a fresh [`Visited`], verifying membership
+  /// at `probes`, dense-bitset promotion, full hold release, and returning `(elapsed_ns, charged)`.
+  fn run_visited_order(
+    positions: impl Iterator<Item = u64>,
+    probes: &[u64],
+    absent: u64,
+  ) -> (u128, u64) {
+    let mut admission = Admission::new(u64::MAX);
+    let mut holds = Vec::new();
+    let mut visited = Visited::default();
+    let began = std::time::Instant::now();
+    for pos in positions {
+      visited.insert(pos, &mut admission, &mut holds).unwrap();
+    }
+    let elapsed = began.elapsed().as_nanos().max(1);
+    assert!(
+      matches!(visited.form, VisitedForm::Bits { .. }),
+      "non-vacuity: dense span switched to Bits"
+    );
+    for &probe in probes {
+      assert!(visited.contains(probe));
+    }
+    assert!(!visited.contains(absent));
+    let charged = visited.charged;
+    for hold in holds {
+      admission.release(hold);
+    }
+    assert_eq!(admission.left(), u64::MAX);
+    (elapsed, charged)
+  }
+
+  /// Verifies sparse B-tree entry accounting and charge-before-allocate refusal under tight
+  /// admission.
+  fn assert_tight_admission_refuses_before_allocating() {
+    let entry_bytes = btree_entry_bytes::<u64, ()>();
+    assert!(
+      entry_bytes > WORD_BYTES,
+      "sparse BTreeSet entry charge ({entry_bytes} B) must exceed bare word size"
+    );
+    let mut tight = Admission::new(entry_bytes.saturating_sub(1));
+    let mut tight_holds = Vec::new();
+    let mut small = Visited::default();
+    assert!(matches!(
+      small.insert(42, &mut tight, &mut tight_holds),
+      Err(Refusal::PastAdmission(_))
+    ));
+    assert!(!small.contains(42), "must not mutate set on PastAdmission");
+    assert!(tight_holds.is_empty());
+  }
+
+  /// Verifies that small widely-separated sets stay sparse instead of allocating a span bitmap.
+  fn assert_widely_separated_positions_stay_sparse() {
+    let entry_bytes = btree_entry_bytes::<u64, ()>();
+    let mut sparse_adm = Admission::new(u64::MAX);
+    let mut sparse_holds = Vec::new();
+    let mut sparse = Visited::default();
+    sparse
+      .insert(10_000_000, &mut sparse_adm, &mut sparse_holds)
+      .unwrap();
+    sparse
+      .insert(0, &mut sparse_adm, &mut sparse_holds)
+      .unwrap();
+    assert!(matches!(sparse.form, VisitedForm::Sparse(_)));
+    assert_eq!(sparse.charged, entry_bytes.saturating_mul(2));
+    for hold in sparse_holds {
+      sparse_adm.release(hold);
+    }
+    assert_eq!(sparse_adm.left(), u64::MAX);
+  }
+
+  /// A-958 (`Visited` dense bitset ascending/descending parity, B-tree charge, and charge-before-
+  /// allocate): do insert descending and ascending position ranges into [`Visited`], and also test
+  /// a tight [`Admission`]. Expect: identical membership to `BTreeSet`, dense-bitset switch fires
+  /// (non-vacuity), descending inserts complete in linear time comparable to ascending (no
+  /// quadratic prepend), sparse entries charge realistic B-tree overhead, and tight admission
+  /// refuses before allocating.
+  #[test]
+  fn visited_handles_descending_positions_linearly_and_charges_before_allocating() {
+    assert_tight_admission_refuses_before_allocating();
+    assert_widely_separated_positions_stay_sparse();
+    let count = 200_000u64;
+    let probes = [0, 1, 63, 64, count / 2, count - 1];
+    let (asc_ns, asc_charged) = run_visited_order(0..count, &probes, count);
+    let (desc_ns, desc_charged) = run_visited_order((0..count).rev(), &probes, count);
+    assert_eq!(
+      asc_charged, desc_charged,
+      "ascending and descending identical spans must charge identical bytes"
+    );
+    let ratio = desc_ns as f64 / asc_ns as f64;
+    eprintln!(
+      "Visited n={count}: asc={} us, desc={} us, ratio={ratio:.2}x, charged={desc_charged} B",
+      asc_ns / 1000,
+      desc_ns / 1000,
+    );
+    assert!(
+      ratio < 10.0,
+      "descending inserts must be linear O(N), not quadratic (ratio={ratio:.2}x)"
+    );
+  }
 }

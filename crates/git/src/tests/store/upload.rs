@@ -1345,12 +1345,11 @@ fn order_scan_and_sparse_order_slice_cooperatively_under_tight_quantum() {
   objects.extend(files.iter().cloned());
   push_and_move(&mut repository, &mut store, objects, &[(1, Some(head.id))]).unwrap();
   let all = reached_now(&repository, &store, 1);
-  let word_bits = usize::try_from(u64::BITS).unwrap();
   assert_order_slicing_parity(
     &repository,
     &store,
     &all,
-    usize::try_from(all.len()).unwrap() / word_bits,
+    usize::try_from(all.len()).unwrap(),
     "OrderScan",
   );
   let sparse_positions: Vec<u64> = files

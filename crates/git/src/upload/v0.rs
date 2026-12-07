@@ -50,7 +50,7 @@
 
 use std::collections::BTreeSet;
 
-use super::answer::{self, Answer, Framing, PendingFetch, Verifying};
+use super::answer::{self, Answer, Framing, PendingVerification, Verifying};
 use super::visibility::{BegunVisibility, WantVisibility};
 use super::{AGENT, PackPlan, PackSource, Refusal, Served, charged, refs, sparse};
 use crate::http::Version;
@@ -953,7 +953,7 @@ pub(super) fn answer_in_turns<P: PackSource>(
   let chosen = asked.chosen();
   let graph = StoreGraph::new(served.repository, served.store, served.refs);
   match WantVisibility::begin(&graph, served, &asked.wants, admission)? {
-    BegunVisibility::Visible => finish_in_turns(&graph, served, &asked, chosen, packs, admission),
+    BegunVisibility::Done => finish_in_turns(&graph, served, &asked, chosen, packs, admission),
     BegunVisibility::Checking(vis) => {
       let vis = *vis;
       let pending = match PendingV0::of(asked, chosen, admission) {
@@ -965,7 +965,7 @@ pub(super) fn answer_in_turns<P: PackSource>(
       };
       Ok(Answer::verifying(Verifying::new(
         vis,
-        PendingFetch::V0(pending),
+        PendingVerification::V0(pending),
       )))
     }
   }

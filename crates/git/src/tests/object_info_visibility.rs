@@ -17,7 +17,7 @@ use crate::pktline::{self, Packet};
 use crate::store::packed::Waited;
 use crate::store::{GitNaming, Incoming, NamedRef, Push, Repository};
 use crate::upload::{
-  Asked, PackPlan, PackRefused, PackSource, Refusal, Served, Written, serve_in_turns,
+  Asked, PackPlan, PackRefused, PackSource, Refusal, Served, Written, serve, serve_in_turns,
 };
 use crate::{Admission, PastAdmission};
 
@@ -223,7 +223,8 @@ impl PushedRepo {
     drain(&served, &mut answer, &mut packs)
   }
 
-  /// Asserts serving `request` while windows are evicted refuses with `Refusal::Store(_)`.
+  /// Asserts serving `request` while windows are evicted refuses with `Refusal::Store(_)` both on
+  /// single-shot `serve` and when `serve_in_turns` pauses on `held_away()` and gives up.
   fn assert_unreadable_refuses_store(
     &self,
     visible_refs: &[NamedRef<'_>],
@@ -236,9 +237,24 @@ impl PushedRepo {
       refs: visible_refs,
       head,
     };
+    let mut single_packs = NoPacks::default();
+    let mut single_adm = Admission::new(u64::MAX);
+    let single = serve(
+      &served,
+      Version::V2,
+      Asked::Request(request),
+      &mut single_packs,
+      &mut single_adm,
+    );
+    assert!(
+      !single_packs.called,
+      "object-info must not begin or write a pack"
+    );
+    assert_store_refusal(single.refusal());
+
     let mut packs = NoPacks::default();
     let mut admission = Admission::new(u64::MAX);
-    let answer = serve_in_turns(
+    let mut answer = serve_in_turns(
       &served,
       Version::V2,
       Asked::Request(request),
@@ -246,11 +262,17 @@ impl PushedRepo {
       &mut admission,
     )
     .holding();
+    let mut out = Vec::new();
+    while answer.held_away().is_none()
+      && answer.write(&served, &mut packs, &mut admission, &mut out, 65_536) == Written::More
+    {}
+    assert!(answer.held_away().is_some());
+    answer.give_up();
     assert!(!packs.called, "object-info must not begin or write a pack");
     assert_store_refusal(answer.refusal());
   }
 
-  /// Drives the HTTP/SSH bring-back retry loop (`answer.refusal().and(repository.waiting())`)
+  /// Drives the HTTP/SSH stepped bring-back loop (`answer.write` + `held_away()` / `resume_away()`)
   /// until `request` succeeds, returning `(response_bytes, brought_windows)`.
   fn serve_with_bring_back(
     &mut self,
@@ -258,41 +280,58 @@ impl PushedRepo {
     head: &[u8],
     request: &[u8],
   ) -> (Vec<u8>, usize) {
-    let mut brought = 0usize;
-    let mut last = None;
-    loop {
+    let mut packs = NoPacks::default();
+    let mut admission = Admission::new(u64::MAX);
+    let mut answer = {
       let served = Served {
         repository: &self.repository,
         store: &self.store,
         refs: visible_refs,
         head,
       };
-      let mut packs = NoPacks::default();
-      let mut admission = Admission::new(u64::MAX);
-      let mut answer = serve_in_turns(
+      serve_in_turns(
         &served,
         Version::V2,
         Asked::Request(request),
         &mut packs,
         &mut admission,
       )
-      .holding();
+      .holding()
+    };
+    let mut brought = 0usize;
+    let mut last = None;
+    let mut out = Vec::new();
+    loop {
+      let written = {
+        let served = Served {
+          repository: &self.repository,
+          store: &self.store,
+          refs: visible_refs,
+          head,
+        };
+        answer.write(&served, &mut packs, &mut admission, &mut out, 65_536)
+      };
       assert!(!packs.called, "object-info must not begin or write a pack");
-      if let Some(waited) = answer.refusal().and(served.repository.waiting()) {
-        assert_store_refusal(answer.refusal());
+      if let Some(waited) = answer.held_away() {
         assert_ne!(last, Some(waited), "bring-back must make progress");
         last = Some(waited);
         self.bring_back_waited(waited);
+        assert!(
+          answer.resume_away(),
+          "object-info visibility must pause and resume in place"
+        );
         brought += 1;
         continue;
       }
-      assert_eq!(
-        answer.refusal(),
-        None,
-        "unexpected refusal: {:?}",
-        answer.refusal()
-      );
-      return (drain(&served, &mut answer, &mut packs), brought);
+      if written == Written::End {
+        assert_eq!(
+          answer.refusal(),
+          None,
+          "unexpected refusal: {:?}",
+          answer.refusal()
+        );
+        return (out, brought);
+      }
     }
   }
 }

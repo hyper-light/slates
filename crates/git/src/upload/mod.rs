@@ -440,6 +440,9 @@ pub enum Refusal {
   Negotiation(negotiation::Refusal),
   /// A read the store could not make while the answer was made (A-640 part 1).
   Store(GraphFault),
+  /// A read paused on a let-go pack window (`Waited`) that the caller could not bring back (A-864,
+  /// A-958).
+  WindowAway(Option<crate::store::packed::Waited>),
   /// The pack's source refused.
   Pack(PackRefused),
   /// What the answer would keep is past the request's admission.
@@ -487,7 +490,7 @@ impl Refusal {
         said(&[b"unable to parse sparse filter data in ", &hex(id)])
       }
       Refusal::Negotiation(refusal) => negotiation_words(refusal),
-      Refusal::Store(_) | Refusal::Pack(_) => said(&[ABORT]),
+      Refusal::Store(_) | Refusal::WindowAway(_) | Refusal::Pack(_) => said(&[ABORT]),
       Refusal::PastAdmission(_) => said(&[PAST_ADMISSION]),
       Refusal::Refs { .. } => said(&[b"upload-pack: the server's refs are out of order"]),
     }
@@ -667,65 +670,193 @@ fn command_answer<P: PackSource>(
     Arguments::LsRefs(arguments) => refs::ls_refs(graph, served, &arguments, admission)
       .map(Answer::whole)
       .map_err(Refused::plain),
-    Arguments::ObjectInfo(arguments) => object_info_answer(graph, served, &arguments, admission)
-      .map(Answer::whole)
-      .map_err(Refused::plain),
+    Arguments::ObjectInfo(arguments) => {
+      return object_info_answer(graph, served, (arguments, decoded), admission, turns);
+    }
     Arguments::BundleUri => Err(Refused::plain(Refusal::Command(Command::BundleUri))),
   };
   admission.release(decoded);
   answered
 }
 
+/// Owned protocol v2 `object-info` arguments preserved across cooperative [`visibility::WantVisibility`]
+/// turns alongside their decode [`Hold`].
+struct PendingObjectInfo {
+  arguments: Vec<Line<object_info::Argument>>,
+  decoded: Hold,
+}
+
+impl PendingObjectInfo {
+  /// Releases the decoded arguments hold when verification aborts early.
+  fn release(self, admission: &mut Admission) {
+    drop(self.arguments);
+    admission.release(self.decoded);
+  }
+
+  /// Emits the `object-info` response once [`visibility::WantVisibility`] has classified every
+  /// non-tip requested oid, releasing `decoded` once emission finishes.
+  fn finish<K>(
+    self,
+    graph: &StoreGraph<'_>,
+    served: &Served<'_>,
+    checked: &visibility::WantVisibility,
+    admission: &mut Admission,
+  ) -> Result<Answer<K>, Refused> {
+    let emitted = object_info_emit(
+      graph,
+      served,
+      &self.arguments,
+      ObjectVisibility::Checked(checked),
+      admission,
+    );
+    drop(self.arguments);
+    admission.release(self.decoded);
+    emitted.map(Answer::whole).map_err(Refused::plain)
+  }
+}
+
+/// Pre-verified visibility verdict consulted by [`VisibleObjects`] during `object-info` emission
+/// (zero graph walks per oid).
+enum ObjectVisibility<'v> {
+  /// Zero visible refs: every object answers as unknown.
+  NoneVisible,
+  /// Every existing requested object is proven visible (`all_objects_visible` or all tips).
+  AllVisible,
+  /// Filtered repository verified by [`visibility::WantVisibility`]: every existing object whose
+  /// position is absent from `unresolved` is visible.
+  Checked(&'v visibility::WantVisibility),
+}
+
 /// Object metadata visible through `graph`: objects not reachable from any visible ref answer as
 /// absent so hidden refs cannot be probed via `object-info` (`size` or `type`).
-struct VisibleObjects<'g, 'r> {
+struct VisibleObjects<'g, 'r, 'v> {
   /// The repository graph restricted to visible refs.
   graph: &'g StoreGraph<'r>,
   /// The underlying store metadata.
   stored: object_info::Stored<'r>,
-  /// Whether [`visibility::all_objects_visible`] already guarantees every indexed object is visible.
-  all_visible: bool,
-  /// Memoized per-node visibility across `object_info_charged`'s measure and emit passes when
-  /// `!all_visible` (never caching results after a store fault).
-  seen: core::cell::RefCell<std::collections::BTreeMap<u64, bool>>,
+  /// Pre-verified visibility rule for every requested oid.
+  visibility: ObjectVisibility<'v>,
 }
 
-impl object_info::ObjectInfo for VisibleObjects<'_, '_> {
+impl object_info::ObjectInfo for VisibleObjects<'_, '_, '_> {
   fn info(&self, id: &ObjectId) -> Option<object_info::ObjectMeta> {
     if self.graph.fault().is_some() {
       return None;
     }
-    let node = crate::negotiation::Graph::node(self.graph, id)?;
-    if !self.all_visible && !self.node_visible(node) {
-      return None;
+    match self.visibility {
+      ObjectVisibility::NoneVisible => None,
+      ObjectVisibility::AllVisible => self.stored.info(id),
+      ObjectVisibility::Checked(checked) => {
+        let row = self.stored.repository.object(self.stored.content, id)?;
+        if checked.is_unresolved(row.position) {
+          return None;
+        }
+        Some(object_info::ObjectMeta {
+          size: row.len,
+          kind: row.kind,
+        })
+      }
     }
-    self.stored.info(id)
   }
 }
 
-impl VisibleObjects<'_, '_> {
-  /// Checks visibility of `node`, memoizing fault-free verdicts across measure and emit passes.
-  fn node_visible(&self, node: u64) -> bool {
-    if let Some(&visible) = self.seen.borrow().get(&node) {
-      return visible;
-    }
-    let visible = self.graph.is_visible_want(node);
-    if self.graph.fault().is_none() {
-      self.seen.borrow_mut().insert(node, visible);
-    }
-    visible
-  }
+/// Yields every requested [`ObjectId`] from `object-info` `arguments` in request order.
+fn object_info_oids(
+  arguments: &[Line<object_info::Argument>],
+) -> impl Iterator<Item = ObjectId> + '_ {
+  arguments.iter().filter_map(|line| match line.value {
+    object_info::Argument::Oid(id) => Some(id),
+    object_info::Argument::Size | object_info::Argument::Type => None,
+  })
 }
 
 /// The `object-info` answer to `arguments`, each size and type from the store's rows (A-624's
-/// `Stored`), restricted to objects reachable from visible refs. Any store fault encountered while
-/// proving visibility (including a let-go pack window noted on the repository) refuses the answer
-/// with [`Refusal::Store`] so callers bring the window back and retry instead of reporting a
-/// visible object as unknown.
-fn object_info_answer(
+/// `Stored`), restricted to objects reachable from visible refs through the shared
+/// [`visibility::WantVisibility`] engine (A-958). In `turns` mode, non-tip visibility on filtered
+/// repositories steps cooperatively through [`Answer::verifying`] so large `object-info` batches
+/// never overrun a shard quantum.
+fn object_info_answer<K>(
+  graph: &StoreGraph<'_>,
+  served: &Served<'_>,
+  (arguments, decoded): (Vec<Line<object_info::Argument>>, Hold),
+  admission: &mut Admission,
+  turns: bool,
+) -> Result<Answer<K>, Refused> {
+  // A note an earlier read left is not this request's (matching `upload/answer.rs` and
+  // `store/upload.rs`): clear stale waiting state before proving visibility.
+  let _ = served.repository.waiting();
+  let immediate =
+    if object_info_oids(&arguments).next().is_none() || visibility::all_objects_visible(served) {
+      Some(ObjectVisibility::AllVisible)
+    } else if served.refs.is_empty() {
+      Some(ObjectVisibility::NoneVisible)
+    } else {
+      None
+    };
+  if let Some(vis) = immediate {
+    let emitted = object_info_emit(graph, served, &arguments, vis, admission);
+    drop(arguments);
+    admission.release(decoded);
+    return emitted.map(Answer::whole).map_err(Refused::plain);
+  }
+  match visibility::WantVisibility::begin_classify(
+    graph,
+    served,
+    object_info_oids(&arguments),
+    admission,
+  ) {
+    Ok(visibility::BegunVisibility::Done) => {
+      let emitted = object_info_emit(
+        graph,
+        served,
+        &arguments,
+        ObjectVisibility::AllVisible,
+        admission,
+      );
+      drop(arguments);
+      admission.release(decoded);
+      emitted.map(Answer::whole).map_err(Refused::plain)
+    }
+    Ok(visibility::BegunVisibility::Checking(vis)) if turns => {
+      Ok(Answer::verifying(answer::Verifying::new(
+        *vis,
+        answer::PendingVerification::ObjectInfo(PendingObjectInfo { arguments, decoded }),
+      )))
+    }
+    Ok(visibility::BegunVisibility::Checking(vis)) => {
+      let mut vis = *vis;
+      let outcome = vis.finish_all(graph, served, admission);
+      vis.release_traversal(admission);
+      let emitted = outcome.and_then(|()| {
+        object_info_emit(
+          graph,
+          served,
+          &arguments,
+          ObjectVisibility::Checked(&vis),
+          admission,
+        )
+      });
+      vis.release(admission);
+      drop(arguments);
+      admission.release(decoded);
+      emitted.map(Answer::whole).map_err(Refused::plain)
+    }
+    Err(refusal) => {
+      drop(arguments);
+      admission.release(decoded);
+      Err(Refused::plain(refusal))
+    }
+  }
+}
+
+/// Measures, charges to `admission`, and emits an `object-info` response using `visibility` in two
+/// total passes (one measure pass + one write pass via [`object_info_charged`]), aborting with
+/// [`Refusal::Store`] on any store fault recorded on `graph`.
+fn object_info_emit(
   graph: &StoreGraph<'_>,
   served: &Served<'_>,
   arguments: &[Line<object_info::Argument>],
+  visibility: ObjectVisibility<'_>,
   admission: &mut Admission,
 ) -> Result<Vec<u8>, Refusal> {
   let objects = VisibleObjects {
@@ -734,14 +865,15 @@ fn object_info_answer(
       repository: served.repository,
       content: served.store,
     },
-    all_visible: visibility::all_objects_visible(served),
-    seen: core::cell::RefCell::new(std::collections::BTreeMap::new()),
+    visibility,
   };
-  let format = served.repository.format();
-  // A note an earlier read left is not this request's (matching `upload/answer.rs` and
-  // `store/upload.rs`): clear stale waiting state before proving visibility.
-  let _ = served.repository.waiting();
-  object_info_charged(graph, arguments, format, &objects, admission)
+  object_info_charged(
+    graph,
+    arguments,
+    served.repository.format(),
+    &objects,
+    admission,
+  )
 }
 
 /// Measures, charges to `admission`, and emits an `object-info` response using `objects` in two

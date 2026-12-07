@@ -317,15 +317,39 @@ fn object_info_answers_the_sizes_stock_git_printed() {
 
 /// Counting wrapper over [`super::super::VisibleObjects`] asserting each OID lookup runs at most
 /// once per measure/emit pass (2x total, never 4x).
-struct CountingVisible<'g, 'r> {
-  inner: super::super::VisibleObjects<'g, 'r>,
+struct CountingVisible<'g, 'r, 'v> {
+  inner: super::super::VisibleObjects<'g, 'r, 'v>,
   lookups: core::cell::Cell<usize>,
 }
 
-impl ObjectInfo for CountingVisible<'_, '_> {
+impl ObjectInfo for CountingVisible<'_, '_, '_> {
   fn info(&self, id: &ObjectId) -> Option<ObjectMeta> {
     self.lookups.set(self.lookups.get().saturating_add(1));
     self.inner.info(id)
+  }
+}
+
+/// Classifies `oids` via [`super::super::visibility::WantVisibility::begin_classify`] synchronously
+/// for `object_info_charged` tests.
+fn classify_for_test(
+  graph: &crate::store::StoreGraph<'_>,
+  served: &crate::upload::Served<'_>,
+  oids: &[ObjectId],
+  admission: &mut Admission,
+) -> Option<super::super::visibility::WantVisibility> {
+  match super::super::visibility::WantVisibility::begin_classify(
+    graph,
+    served,
+    oids.iter().copied(),
+    admission,
+  )
+  .unwrap()
+  {
+    super::super::visibility::BegunVisibility::Done => None,
+    super::super::visibility::BegunVisibility::Checking(mut vis) => {
+      vis.finish_all(graph, served, admission).unwrap();
+      Some(*vis)
+    }
   }
 }
 
@@ -340,10 +364,11 @@ fn object_info_charged_avoids_double_measure_pass() {
   let visible_refs = [served::REFS[0]];
   let served = super::serving(&fixture, &visible_refs, super::MAIN_REF);
   let graph = crate::store::StoreGraph::new(served.repository, served.store, served.refs);
-  let visible_oid = id(THIRD);
-  let missing_oid = id("1111111111111111111111111111111111111111");
-  let hidden_oid = id(TAG);
-  let oids = [visible_oid, missing_oid, hidden_oid];
+  let oids = [
+    id(THIRD),
+    id("1111111111111111111111111111111111111111"),
+    id(TAG),
+  ];
   let arguments = [
     crate::v2::Line::lf(object_info::Argument::Size),
     crate::v2::Line::lf(object_info::Argument::Type),
@@ -351,6 +376,12 @@ fn object_info_charged_avoids_double_measure_pass() {
     crate::v2::Line::lf(object_info::Argument::Oid(oids[1])),
     crate::v2::Line::lf(object_info::Argument::Oid(oids[2])),
   ];
+  let mut verify_adm = Admission::new(u64::MAX);
+  let checked = classify_for_test(&graph, &served, &oids, &mut verify_adm);
+  let visibility = checked.as_ref().map_or(
+    super::super::ObjectVisibility::AllVisible,
+    super::super::ObjectVisibility::Checked,
+  );
   let counting = CountingVisible {
     inner: super::super::VisibleObjects {
       graph: &graph,
@@ -358,8 +389,7 @@ fn object_info_charged_avoids_double_measure_pass() {
         repository: served.repository,
         content: served.store,
       },
-      all_visible: super::super::visibility::all_objects_visible(&served),
-      seen: core::cell::RefCell::new(std::collections::BTreeMap::new()),
+      visibility,
     },
     lookups: core::cell::Cell::new(0),
   };
@@ -396,17 +426,26 @@ fn object_info_charged_avoids_double_measure_pass() {
   .unwrap();
   assert_eq!(bytes, reference);
 
+  assert_object_info_charged_refusals(&graph, &arguments, oids.len(), &counting);
+  if let Some(vis) = checked {
+    vis.release(&mut verify_adm);
+  }
+}
+
+/// Asserts `object_info_charged` refuses tight admission and wrong-format oids with bounded
+/// lookups.
+fn assert_object_info_charged_refusals(
+  graph: &crate::store::StoreGraph<'_>,
+  arguments: &[crate::v2::Line<object_info::Argument>],
+  oid_count: usize,
+  counting: &CountingVisible<'_, '_, '_>,
+) {
   counting.lookups.set(0);
   let mut tight = Admission::new(1);
-  let past = super::super::object_info_charged(
-    &graph,
-    &arguments,
-    ObjectFormat::Sha1,
-    &counting,
-    &mut tight,
-  );
+  let past =
+    super::super::object_info_charged(graph, arguments, ObjectFormat::Sha1, counting, &mut tight);
   assert!(matches!(past, Err(Refusal::PastAdmission(_))));
-  assert_eq!(counting.lookups.get(), oids.len());
+  assert_eq!(counting.lookups.get(), oid_count);
 
   counting.lookups.set(0);
   let sha256_oid = ObjectId::from_hex(
@@ -420,10 +459,10 @@ fn object_info_charged_avoids_double_measure_pass() {
   ];
   let mut roomy = Admission::new(u64::MAX);
   let wire_err = super::super::object_info_charged(
-    &graph,
+    graph,
     &wrong_format,
     ObjectFormat::Sha1,
-    &counting,
+    counting,
     &mut roomy,
   );
   assert!(matches!(wire_err, Err(Refusal::Wire(_))));

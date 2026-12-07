@@ -211,62 +211,69 @@ pub struct Answer<K> {
   already: usize,
 }
 
-/// Parsed fetch request held while [`WantVisibility`] proves every non-tip want is reachable from
-/// visible refs in cooperative turns.
-pub(super) enum PendingFetch {
+/// Parsed request held while [`WantVisibility`] proves or classifies non-tip object reachability
+/// from visible refs in cooperative turns.
+pub(super) enum PendingVerification {
   /// Protocol v2 `fetch`.
   V2(PendingV2),
   /// Protocol v0/v1 stateless fetch.
   V0(PendingV0),
+  /// Protocol v2 `object-info`.
+  ObjectInfo(super::PendingObjectInfo),
 }
 
-impl PendingFetch {
+impl PendingVerification {
   /// Whether pre-section refusals must be encoded on band 3 (`sideband-all`).
   fn multiplexed(&self) -> bool {
     match self {
-      PendingFetch::V2(pending) => pending.multiplexed(),
-      PendingFetch::V0(_) => false,
+      PendingVerification::V2(pending) => pending.multiplexed(),
+      PendingVerification::V0(_) | PendingVerification::ObjectInfo(_) => false,
     }
   }
 
-  /// Releases temporary request-list admission holds when verification aborts early.
+  /// Releases temporary request admission holds when verification aborts early.
   fn release(self, admission: &mut Admission) {
     match self {
-      PendingFetch::V2(pending) => pending.release(admission),
-      PendingFetch::V0(pending) => pending.release(admission),
+      PendingVerification::V2(pending) => pending.release(admission),
+      PendingVerification::V0(pending) => pending.release(admission),
+      PendingVerification::ObjectInfo(pending) => pending.release(admission),
     }
   }
 
-  /// Completes request setup into the final [`Answer`] once every want is proven visible.
+  /// Completes request setup into the final [`Answer`] once visibility verification finishes.
   fn finish<P: PackSource>(
     self,
     graph: &StoreGraph<'_>,
     served: &Served<'_>,
     packs: &mut P,
+    visibility: &WantVisibility,
     admission: &mut Admission,
   ) -> Result<Answer<P::Pack>, Refused> {
     match self {
-      PendingFetch::V2(pending) => pending.finish(graph, served, packs, admission),
-      PendingFetch::V0(pending) => pending
+      PendingVerification::V2(pending) => pending.finish(graph, served, packs, admission),
+      PendingVerification::V0(pending) => pending
         .finish(graph, served, packs, admission)
         .map_err(Refused::plain),
+      PendingVerification::ObjectInfo(pending) => {
+        pending.finish(graph, served, visibility, admission)
+      }
     }
   }
 }
 
-/// Active want-visibility verification stepped inside [`Answer::write_within`].
+/// Active object-visibility verification stepped inside [`Answer::write_within`].
 pub(super) struct Verifying {
   /// Cooperatively-sliced reachability verifier.
   visibility: WantVisibility,
-  /// Continuation constructing the fetch answer once all wants are proven visible.
-  pending: PendingFetch,
+  /// Continuation constructing the request's answer once visibility verification finishes.
+  pending: PendingVerification,
   /// Position cache lent to each step's [`StoreGraph`] and forwarded to [`Choosing`].
   positions: PositionCache,
 }
 
 impl Verifying {
   /// Creates a new stepped verification stage for `visibility` and continuation `pending`.
-  pub(super) fn new(visibility: WantVisibility, pending: PendingFetch) -> Self {
+  pub(super) fn new(visibility: WantVisibility, pending: PendingVerification) -> Self {
     Self {
       visibility,
       pending,
@@ -537,7 +544,7 @@ impl<K> Answer<K> {
       Ok(VisibilityStep::Paused) => {
         self.pause_or_refuse_verifying(verifying, positions, (served, fault), admission);
       }
-      Ok(VisibilityStep::Visible) => {
+      Ok(VisibilityStep::Done) => {
         self.complete_verifying(verifying, positions, (served, packs), admission);
       }
       Err(refusal) => {
@@ -565,7 +572,7 @@ impl<K> Answer<K> {
   }
 
   /// Pauses [`Self::verifying`] in place on a let-go pack window when `self.holds` is enabled, or
-  /// refuses immediately with `Refusal::Store`.
+  /// refuses immediately with `Refusal::Store` / `Refusal::WindowAway`.
   fn pause_or_refuse_verifying(
     &mut self,
     mut verifying: Box<Verifying>,
@@ -573,18 +580,19 @@ impl<K> Answer<K> {
     (served, fault): (&Served<'_>, Option<crate::store::GraphFault>),
     admission: &mut Admission,
   ) {
-    let refusal = fault.map_or(
-      Refusal::Store(crate::store::GraphFault::NoRow { position: 0 }),
-      Refusal::Store,
-    );
     if self.holds
       && let Some(waited) = served.repository.waiting()
     {
+      let refusal = fault.map_or(Refusal::WindowAway(Some(waited)), Refusal::Store);
       verifying.positions = positions;
       self.verifying = Some(verifying);
       self.paused_away = Some((waited, refusal));
       return;
     }
+    let refusal = fault.map_or_else(
+      || Refusal::WindowAway(served.repository.peek_waiting()),
+      Refusal::Store,
+    );
     let multiplexed = verifying.pending.multiplexed();
     verifying.visibility.release(admission);
     verifying.pending.release(admission);
@@ -594,18 +602,23 @@ impl<K> Answer<K> {
     });
   }
 
-  /// Completes verification by releasing visibility holds and running the request's continuation.
+  /// Completes verification by releasing traversal holds, running the request's continuation, and
+  /// releasing any remaining unresolved-set hold.
   fn complete_verifying<P: PackSource<Pack = K>>(
     &mut self,
-    verifying: Box<Verifying>,
+    mut verifying: Box<Verifying>,
     positions: PositionCache,
     (served, packs): (&Served<'_>, &mut P),
     admission: &mut Admission,
   ) {
-    verifying.visibility.release(admission);
+    verifying.visibility.release_traversal(admission);
     let graph =
       StoreGraph::new(served.repository, served.store, served.refs).with_positions(positions);
-    let finished = verifying.pending.finish(&graph, served, packs, admission);
+    let finished =
+      verifying
+        .pending
+        .finish(&graph, served, packs, &verifying.visibility, admission);
+    verifying.visibility.release(admission);
     let mut positions = graph.into_positions();
     let mut counts = positions.take_counts();
     counts.entries_most = finished.as_ref().map_or(0, Answer::entries_most);
@@ -724,10 +737,9 @@ impl<K> Answer<K> {
       && let Ok(None) = stepped
       && let Some(waited) = served.repository.waiting()
     {
-      let refusal = graph.fault().map_or(
-        Refusal::Store(crate::store::GraphFault::NoRow { position: 0 }),
-        Refusal::Store,
-      );
+      let refusal = graph
+        .fault()
+        .map_or(Refusal::WindowAway(Some(waited)), Refusal::Store);
       self.paused_away = Some((waited, refusal));
       return;
     }
