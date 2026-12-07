@@ -2594,7 +2594,7 @@ fn write_entry_head(source: u8, name: &[u8], size: u64, out: &mut Vec<u8>) {
 
 /// Appends a store (`s`) `stream2` entry header after the caller has charged
 /// [`entry_head_bound`] (typically bundled with the entry's payload charge).
-pub(crate) fn write_file_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
+fn write_file_entry(name: &[u8], size: u64, out: &mut Vec<u8>) {
   write_entry_head(STORE_SOURCE, name, size, out);
 }
 

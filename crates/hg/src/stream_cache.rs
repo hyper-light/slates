@@ -81,8 +81,8 @@ impl From<PastAdmission> for CacheRefused {
 pub(crate) enum StepOutcome {
   /// Made progress and more `[c]` bytes remain.
   More,
-  /// Deferred cleanly because the turn's remaining admission room could not fit the next item
-  /// after bytes were already written on this turn.
+  /// Deferred cleanly because the turn's remaining admission room or byte budget could not fit the
+  /// next item after bytes were already written on this turn.
   Deferred,
   /// Every planned `[c]` cache file has been written completely.
   Done,
@@ -142,7 +142,7 @@ impl SlicedFile {
   ) -> Result<StepOutcome, CacheRefused> {
     let room_before = room.left();
     let budget = step_copy.bytes.min(byte_cap);
-    let wrote_head = match emit_sliced_header(self, (room, has_prior_output), out)? {
+    let wrote_head = match emit_sliced_header(self, budget, (room, has_prior_output), out)? {
       HeaderStep::Deferred => return Ok(StepOutcome::Deferred),
       HeaderStep::Wrote => true,
       HeaderStep::AlreadyWritten => false,
@@ -389,7 +389,7 @@ impl StreamCaches {
     let mut wrote = false;
     if !rbc.header_written {
       let head_bound = entry_head_bound(RBC_REVS_V2);
-      if has_prior_output && room.left() < head_bound {
+      if has_prior_output && room.left().min(byte_cap) < head_bound {
         return Ok(StepOutcome::Deferred);
       }
       let total_bytes = u64::from(rbc.count).saturating_mul(RBC_RECORD_BYTES);
@@ -433,7 +433,7 @@ enum HeaderStep {
   AlreadyWritten,
   /// The header was charged and written on this step.
   Wrote,
-  /// Deferred cleanly because prior output existed and `room` could not fit the header.
+  /// Deferred cleanly because prior output existed and `room` or `budget` could not fit the header.
   Deferred,
 }
 
@@ -451,6 +451,7 @@ enum BodyStep {
 /// refusal leaves both `room` and `file.cursor` untouched.
 fn emit_sliced_header(
   file: &mut SlicedFile,
+  budget: u64,
   (room, has_prior_output): (&mut Admission, bool),
   out: &mut Vec<u8>,
 ) -> Result<HeaderStep, CacheRefused> {
@@ -458,7 +459,7 @@ fn emit_sliced_header(
     return Ok(HeaderStep::AlreadyWritten);
   }
   let head_bound = entry_head_bound(file.name);
-  if has_prior_output && room.left() < head_bound {
+  if has_prior_output && room.left().min(budget) < head_bound {
     return Ok(HeaderStep::Deferred);
   }
   let len = to_u64(file.bytes.len());
@@ -736,7 +737,7 @@ mod tests {
     RBC_REVS_V2, SlicedFile, StepOutcome, StreamCaches,
   };
   use crate::index::{HgIndex, NewChangeset};
-  use crate::render::StepCopy;
+  use crate::render::{StepCopy, entry_head_bound};
   use crate::{Admission, NULL_NODE, Node};
 
   fn node_of(tag: u8) -> Node {
@@ -1338,6 +1339,49 @@ mod tests {
     );
   }
 
+  fn assert_tight_header_defer_and_refusal(file: &mut SlicedFile, cap: u64, out: &mut Vec<u8>) {
+    let mut tiny = Admission::new(10);
+    assert_eq!(
+      file
+        .step((StepCopy::unlearned(cap, 64), cap), (&mut tiny, true), out)
+        .expect("defer"),
+      StepOutcome::Deferred
+    );
+    assert!(out.is_empty());
+
+    let mut tiny_fresh = Admission::new(10);
+    assert!(matches!(
+      file.step(
+        (StepCopy::unlearned(cap, 64), cap),
+        (&mut tiny_fresh, false),
+        out,
+      ),
+      Err(CacheRefused::Past(_))
+    ));
+    assert!(out.is_empty());
+  }
+
+  fn drain_sliced_file_under_cap(file: &mut SlicedFile, cap: u64, out: &mut Vec<u8>) -> usize {
+    let mut steps = 0_usize;
+    for _ in 0..100 {
+      let mut step_room = Admission::new(1 << 20);
+      let before = step_room.left();
+      let outcome = file
+        .step(
+          (StepCopy::unlearned(cap, 64), cap),
+          (&mut step_room, false),
+          out,
+        )
+        .expect("slice");
+      assert!(before.saturating_sub(step_room.left()) <= cap);
+      steps += 1;
+      if outcome == StepOutcome::Done {
+        break;
+      }
+    }
+    steps
+  }
+
   /// W9 R3 P2: `SlicedFile` with `EntrySource::Store` emits `[s]` headers once, slices body bytes
   /// under `byte_cap` and `room`, defers cleanly on `has_prior_output`, and never duplicates
   /// headers or drops bytes across `PastAdmission` retries.
@@ -1349,33 +1393,8 @@ mod tests {
     let mut out = Vec::new();
     let cap = 48_u64;
 
-    // 1. Tight room with `has_prior_output == true` defers cleanly without writing.
-    let mut tiny = Admission::new(10);
-    assert_eq!(
-      file
-        .step(
-          (StepCopy::unlearned(cap, 64), cap),
-          (&mut tiny, true),
-          &mut out
-        )
-        .expect("defer"),
-      StepOutcome::Deferred
-    );
-    assert!(out.is_empty());
+    assert_tight_header_defer_and_refusal(&mut file, cap, &mut out);
 
-    // 2. Tight room with `has_prior_output == false` refuses `Past` without mutating cursor.
-    let mut tiny_fresh = Admission::new(10);
-    assert!(matches!(
-      file.step(
-        (StepCopy::unlearned(cap, 64), cap),
-        (&mut tiny_fresh, false),
-        &mut out,
-      ),
-      Err(CacheRefused::Past(_))
-    ));
-    assert!(out.is_empty());
-
-    // 3. Emit header + first body slice under `cap`, then inject a 0-room body retry, then finish.
     let mut room = Admission::new(1 << 20);
     assert_eq!(
       file
@@ -1396,28 +1415,122 @@ mod tests {
       ),
       Err(CacheRefused::Past(_))
     ));
-    let mut steps = 1_usize;
-    for _ in 0..100 {
-      let mut step_room = Admission::new(1 << 20);
-      let before = step_room.left();
-      let outcome = file
-        .step(
-          (StepCopy::unlearned(cap, 64), cap),
-          (&mut step_room, false),
-          &mut out,
-        )
-        .expect("slice");
-      assert!(before.saturating_sub(step_room.left()) <= cap);
-      steps += 1;
-      if outcome == StepOutcome::Done {
-        break;
-      }
-    }
+    let steps = 1 + drain_sliced_file_under_cap(&mut file, cap, &mut out);
     assert!(steps > 4, "expected multi-step slicing, got {steps}");
-    let parsed = parse_stream2(&out);
-    assert_eq!(parsed.len(), 1);
-    assert_eq!(parsed[0].0, b's');
-    assert_eq!(parsed[0].1, b"phaseroots");
-    assert_eq!(parsed[0].2, payload);
+    assert_eq!(
+      parse_stream2(&out),
+      vec![(b's', b"phaseroots".to_vec(), payload)]
+    );
+  }
+
+  /// W9 R4 P4: `SlicedFile::step` with `has_prior_output = true` defers with zero bytes written
+  /// and zero admission charged when `room.left() >= head_bound` but `budget < head_bound` (from
+  /// either `byte_cap` or `step_copy.bytes`), while a fresh step (`has_prior_output = false`)
+  /// still makes forward progress.
+  #[test]
+  fn sliced_file_header_defers_when_budget_below_head_bound_with_prior_output() {
+    let mut file = SlicedFile::new(EntrySource::Store, b"phaseroots", vec![1, 2, 3, 4]);
+    let head_bound = entry_head_bound(b"phaseroots");
+    let start_room = head_bound + 64;
+    let mut room = Admission::new(start_room);
+    let mut out = Vec::new();
+
+    let by_cap = file
+      .step(
+        (StepCopy::unlearned(u64::MAX, 64), head_bound - 1),
+        (&mut room, true),
+        &mut out,
+      )
+      .expect("defers on byte_cap");
+    assert_eq!(by_cap, StepOutcome::Deferred);
+    assert!(out.is_empty());
+    assert_eq!(room.left(), start_room);
+
+    let by_step = file
+      .step(
+        (StepCopy::unlearned(head_bound - 1, 64), u64::MAX),
+        (&mut room, true),
+        &mut out,
+      )
+      .expect("defers on step_copy");
+    assert_eq!(by_step, StepOutcome::Deferred);
+    assert!(out.is_empty());
+    assert_eq!(room.left(), start_room);
+
+    let fresh = file
+      .step(
+        (StepCopy::unlearned(u64::MAX, 64), head_bound - 1),
+        (&mut room, false),
+        &mut out,
+      )
+      .expect("fresh step emits header");
+    assert_eq!(fresh, StepOutcome::More);
+    assert!(!out.is_empty());
+  }
+
+  /// W9 R4 P4: `StreamCaches::step` at the `rbc-revs-v2` header boundary with
+  /// `has_prior_output = true` and `room.left() >= head_bound > byte_cap` returns
+  /// `StepOutcome::Deferred` with zero bytes written and preserves the cursor for the next step.
+  #[test]
+  fn rbc_revs_header_defers_when_byte_cap_below_head_bound_with_prior_output() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false);
+    index.append_changesets(&mut store, &[cs]).expect("append");
+    let mut plan_room = Admission::new(1 << 20);
+    let mut plan =
+      StreamCaches::plan((&index, &store), (&[], false), &mut plan_room).expect("plan");
+
+    let mut prefix = Vec::new();
+    for _ in 0..2 {
+      let mut step_room = Admission::new(1 << 20);
+      let outcome = plan
+        .step(
+          (&index, &store),
+          (StepCopy::unlearned(u64::MAX, 64), u64::MAX),
+          &mut step_room,
+          false,
+          &mut prefix,
+        )
+        .expect("small cache file");
+      assert_eq!(outcome, StepOutcome::More);
+    }
+    let prefix_names: Vec<Vec<u8>> = parse_stream2(&prefix)
+      .into_iter()
+      .map(|(_, n, _)| n)
+      .collect();
+    assert_eq!(
+      prefix_names,
+      vec![BRANCH2_BASE.to_vec(), RBC_NAMES_V2.to_vec()]
+    );
+
+    let head_bound = entry_head_bound(RBC_REVS_V2);
+    let start_room = head_bound + 64;
+    let mut room = Admission::new(start_room);
+    let mut out = Vec::new();
+    let deferred = plan
+      .step(
+        (&index, &store),
+        (StepCopy::unlearned(u64::MAX, 64), head_bound - 1),
+        &mut room,
+        true,
+        &mut out,
+      )
+      .expect("defers on rbc header byte_cap");
+    assert_eq!(deferred, StepOutcome::Deferred);
+    assert!(out.is_empty());
+    assert_eq!(room.left(), start_room);
+
+    let done = plan
+      .step(
+        (&index, &store),
+        (StepCopy::unlearned(u64::MAX, 64), u64::MAX),
+        &mut room,
+        false,
+        &mut out,
+      )
+      .expect("finishes rbc-revs-v2");
+    assert_eq!(done, StepOutcome::Done);
+    assert_eq!(parse_stream2(&out)[0].1, RBC_REVS_V2);
   }
 }
