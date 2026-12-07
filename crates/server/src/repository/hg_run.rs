@@ -829,43 +829,75 @@ pub(crate) fn give_back_sections(
   }
 }
 
-/// `segment` of a push to `repository` held for its landing ([`HeldSegment`]): its `Record` `written` (by `hg_push`'s
-/// record turns over the intake's fork, a turn's steps at a time), its `Payload` its kept revisions' deltas as stock's
-/// revlog chunks (`chunks`, made a step at a time; goal 93, main's ruling (b)) and its `Texts` the index naming each
-/// revision held as a chunk there, each put whole in the content store, the buffers dropped here; its sequence the repository's
-/// next, its owner shard's to allocate (module docs). None where the node holds no store; refused where the chunks are
-/// not one a kept revision, or the content store refused a put.
-pub(crate) fn segment_held(
+/// Puts a pre-hashed section (`Hashed` or `Windows`) into the origin shard's content store without
+/// re-hashing whole-object or per-window BLAKE3 on the owner shard (S5 / A-951).
+fn put_prepared_names(
+  state: &mut ShardState,
+  prepared: &crate::vcs_store::homes::HomeSource,
+) -> Option<(slates_vcs::ContentId, u64)> {
+  match prepared {
+    crate::vcs_store::homes::HomeSource::Hashed(hashed) => {
+      let len = u64::try_from(hashed.bytes().len()).unwrap_or(u64::MAX);
+      let id = crate::vcs_store::within_budget(state, len, |stores| {
+        stores
+          .content_mut()
+          .and_then(|content| content.put_object_hashed(hashed.as_ref()).ok())
+      })?;
+      Some((id, len))
+    }
+    crate::vcs_store::homes::HomeSource::Windows(windows) => {
+      let len = u64::try_from(windows.len()).unwrap_or(u64::MAX);
+      let id = crate::vcs_store::within_budget(state, len, |stores| {
+        stores
+          .content_mut()
+          .and_then(|content| content.put_object_hashed_windows(windows).ok())
+      })?;
+      Some((id, len))
+    }
+    crate::vcs_store::homes::HomeSource::Bytes(bytes) => {
+      let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+      let id = crate::vcs_store::put_names(state, bytes)?;
+      Some((id, len))
+    }
+    crate::vcs_store::homes::HomeSource::Held(..) => None,
+  }
+}
+
+/// Stores pre-hashed `(record, payload, texts)` into the origin shard's content store in one
+/// borrow, drops each buffer right after storing so peak RAM never exceeds a single segment, and
+/// allocates the segment's sequence.
+fn hold_prepared_sections(
   state: &mut ShardState,
   repository: RepositoryId,
-  segment: &PushSegment,
-  (written, (chunks, places)): (Vec<u8>, Chunks),
-) -> Option<Result<HeldSegment, record::WriteRefused>> {
-  let disk = state.vcs_disk.clone()?;
-  if places.len() != segment.texts.len() {
-    return Some(Err(record::WriteRefused::Allocation));
-  }
-  let length = |bytes: &[u8]| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-  // Put as any object is (the content store cuts it at its windows and names it by the plain BLAKE3 of its bytes, the
-  // key the node's store keeps a keyed section under: `SectionKind::keyed`).
-  let Some(record) = crate::vcs_store::put_names(state, &written) else {
-    return Some(Err(record::WriteRefused::Allocation));
+  (record_src, payload_src, texts_src): (
+    crate::vcs_store::homes::HomeSource,
+    crate::vcs_store::homes::HomeSource,
+    crate::vcs_store::homes::HomeSource,
+  ),
+) -> Result<HeldSegment, record::WriteRefused> {
+  let Some(disk) = state.vcs_disk.clone() else {
+    return Err(record::WriteRefused::Allocation);
   };
-  let Some(payload) = crate::vcs_store::put_names(state, &chunks) else {
-    crate::vcs_store::release_names(state, &record);
-    return Some(Err(record::WriteRefused::Allocation));
+  let Some(record) = put_prepared_names(state, &record_src) else {
+    return Err(record::WriteRefused::Allocation);
   };
-  let texts = texts_section(&segment.texts, (payload.0, Some(&places)));
-  let Some(texts_held) = crate::vcs_store::put_names(state, &texts) else {
-    crate::vcs_store::release_names(state, &record);
-    crate::vcs_store::release_names(state, &payload);
-    return Some(Err(record::WriteRefused::Allocation));
+  drop(record_src);
+  let Some(payload) = put_prepared_names(state, &payload_src) else {
+    crate::vcs_store::release_names(state, &record.0);
+    return Err(record::WriteRefused::Allocation);
   };
+  drop(payload_src);
+  let Some(texts) = put_prepared_names(state, &texts_src) else {
+    crate::vcs_store::release_names(state, &record.0);
+    crate::vcs_store::release_names(state, &payload.0);
+    return Err(record::WriteRefused::Allocation);
+  };
+  drop(texts_src);
   let Some(sequence) = state.vcs_stores.next_changeset(repository) else {
-    for put in [record, payload, texts_held] {
+    for put in [record.0, payload.0, texts.0] {
       crate::vcs_store::release_names(state, &put);
     }
-    return None;
+    return Err(record::WriteRefused::Allocation);
   };
   let header = Header {
     tool: Tool::Mercurial,
@@ -877,13 +909,43 @@ pub(crate) fn segment_held(
     time_ns: slates_rt::futures::now_ns(),
     sections: 0,
   };
-  Some(Ok(HeldSegment {
+  Ok(HeldSegment {
     disk,
     header,
-    record: (record, length(&written)),
-    payload: (payload, length(&chunks)),
-    texts: (texts_held, length(&texts)),
-  }))
+    record,
+    payload,
+    texts,
+  })
+}
+
+/// `segment` of a push to `repository` pre-hashed across shards via S5 `blake3::hazmat`
+/// (`homes::prepare_prehashed`) and held for its landing ([`HeldSegment`]): its `Record` `written`
+/// (by `hg_push`'s record turns over the intake's fork), its `Payload` its kept revisions' deltas
+/// as stock's revlog chunks (`chunks`), and its `Texts` the index naming each revision held as a
+/// chunk there. Pre-hashing runs before taking any content-store holds (100% cancel-safe), then
+/// one owner-shard borrow stores all three with zero whole-object or per-window BLAKE3 re-hashing
+/// and drops each buffer immediately. None when the shard's state went away.
+pub(crate) async fn segment_held(
+  repository: RepositoryId,
+  segment: &PushSegment,
+  (written, (chunks, places)): (Vec<u8>, Chunks),
+) -> Option<Result<HeldSegment, record::WriteRefused>> {
+  if places.len() != segment.texts.len() {
+    return Some(Err(record::WriteRefused::Allocation));
+  }
+  let (origin, shards, has_disk) = crate::state::with_state(|state| {
+    (state.shard, state.shards.clone(), state.vcs_disk.is_some())
+  })?;
+  if !has_disk {
+    return Some(Err(record::WriteRefused::Allocation));
+  }
+  let record_src = crate::vcs_store::homes::prepare_prehashed(origin, &shards, written).await?;
+  let payload_src = crate::vcs_store::homes::prepare_prehashed(origin, &shards, chunks).await?;
+  let texts = texts_section(&segment.texts, (payload_src.identity().0, Some(&places)));
+  let texts_src = crate::vcs_store::homes::prepare_prehashed(origin, &shards, texts).await?;
+  crate::state::with_state(|state| {
+    hold_prepared_sections(state, repository, (record_src, payload_src, texts_src))
+  })
 }
 
 /// Counter: a push's object (a segment's `Record` or `Payload`, or its run's segment list) homed in the region at

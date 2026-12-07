@@ -4502,12 +4502,9 @@ async fn chunk_and_hold_segment(
     return unlanded();
   };
   sized_noted(sized, segment, &chunks.1)?;
-  let held = crate::state::with_state(|state| {
-    super::hg_run::segment_held(state, repository, segment, (written, chunks))
-  })?;
-  match held {
-    Some(Ok(held)) => Some(Ok(held)),
-    _ => unlanded(),
+  match super::hg_run::segment_held(repository, segment, (written, chunks)).await? {
+    Ok(held) => Some(Ok(held)),
+    Err(_) => unlanded(),
   }
 }
 
@@ -5809,10 +5806,217 @@ fn heads_hold(
   })
 }
 
-/// A push's name (module docs, "The driver"; A-618: every work's identity begins with it), hashed from its repository
-/// and its bundle's bytes a quantum at a time (A-767 C1, the push spin: a 96 MiB bundle hashed in each judging's one
-/// step held the shard for seconds), so its judgings take it, never hash it again.
+/// Counter: Mercurial push bundle names computed via parallel cross-shard `blake3::hazmat`
+/// subtree hashing (`named_push`, S5). Format: a counter name in the status report.
+pub(crate) const PUSH_NAME_PARALLEL: &str = "vcs.hg.push_name_parallel";
+
+/// Derived: minimum two-way fan-in required before cross-shard parallel subtree hashing of a
+/// push bundle pays for dispatch and keeps transient wave copies strictly below half the bundle
+/// (mirrors `vcs_store::homes::PARALLEL_WAVE_MIN`, R3).
+const PUSH_NAME_WAVE_MIN: usize = 2;
+
+/// Format: pairwise arity of a BLAKE3 Merkle binary tree node (§2.1 of the BLAKE3 specification).
+const BLAKE3_TREE_ARITY: usize = 2;
+
+/// One chunk-aligned BLAKE3 subtree of the logical stream `repository.bytes || bundle`
+/// dispatched to a worker shard for parallel derive-key hashing (S5).
+struct PushNameSubtree {
+  /// Pre-hashed BLAKE3 derive-key context key for [`PUSH_NAME_CONTEXT`].
+  context_key: blake3::hazmat::ContextKey,
+  /// Exact byte offset in the logical stream `repository.bytes || bundle` (multiple of `subtree_len`).
+  input_offset: u64,
+  /// Subtree bytes (`1..=subtree_len`).
+  bytes: Vec<u8>,
+}
+
+/// Stateless worker entry point hashing one chunk-aligned subtree into its non-root BLAKE3
+/// chaining value under `DeriveKeyMaterial` mode (S5).
+fn hash_push_name_subtree(item: PushNameSubtree) -> blake3::hazmat::ChainingValue {
+  use blake3::hazmat::HasherExt as _;
+  let mut hasher = blake3::Hasher::new_from_context_key(&item.context_key);
+  if item.input_offset > 0 {
+    hasher.set_input_offset(item.input_offset);
+  }
+  hasher.update(&item.bytes);
+  hasher.finalize_non_root()
+}
+
+/// Derived parallel wave width (subtrees per scatter wave) for a logical stream of
+/// `subtree_count` subtrees of `subtree_len` bytes across `shard_count` shards: zero when
+/// single-shard, non-power-of-two `subtree_len`, or fewer than `2 * PUSH_NAME_WAVE_MIN` subtrees,
+/// and bounded to `shard_count.min(subtree_count / PUSH_NAME_WAVE_MIN)` so transient wave copies
+/// stay strictly below half the bundle (R3).
+fn push_name_wave_width(subtree_count: usize, shard_count: usize, subtree_len: usize) -> usize {
+  if shard_count < PUSH_NAME_WAVE_MIN || !slates_vcs::content::is_blake3_subtree_window(subtree_len)
+  {
+    return 0;
+  }
+  shard_count.min(subtree_count / PUSH_NAME_WAVE_MIN)
+}
+
+/// Extracts the bytes and exact logical `input_offset` for subtree `index` of size `subtree_len`
+/// over the logical stream `prefix || bundle`. Subtree `0` hashes `prefix || bundle[0 .. T - P]`
+/// at offset `0`; subtree `k >= 1` hashes `bundle[k*T - P .. min((k+1)*T - P, bundle.len())]` at
+/// exact chunk-aligned `input_offset = k * T`.
+fn build_push_name_subtree(
+  context_key: blake3::hazmat::ContextKey,
+  prefix: &[u8],
+  bundle: &[u8],
+  (index, subtree_len): (usize, usize),
+) -> Option<PushNameSubtree> {
+  if subtree_len <= prefix.len() {
+    return None;
+  }
+  let logical_start = index.checked_mul(subtree_len)?;
+  let input_offset = u64::try_from(logical_start).ok()?;
+  if index == 0 {
+    let take_bundle = subtree_len.checked_sub(prefix.len())?.min(bundle.len());
+    let tail = bundle.get(..take_bundle)?;
+    let mut bytes = Vec::with_capacity(prefix.len().checked_add(tail.len())?);
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(tail);
+    return Some(PushNameSubtree {
+      context_key,
+      input_offset: 0,
+      bytes,
+    });
+  }
+  let bundle_start = logical_start.checked_sub(prefix.len())?;
+  let bundle_end = bundle_start.checked_add(subtree_len)?.min(bundle.len());
+  let slice = bundle.get(bundle_start..bundle_end)?;
+  if slice.is_empty() {
+    return None;
+  }
+  Some(PushNameSubtree {
+    context_key,
+    input_offset,
+    bytes: slice.to_vec(),
+  })
+}
+
+/// Hashes the final single trailing subtree (`index >= 1`) directly from `bundle` with zero copy.
+fn hash_push_name_tail_in_place(
+  context_key: &blake3::hazmat::ContextKey,
+  prefix_len: usize,
+  bundle: &[u8],
+  (index, subtree_len): (usize, usize),
+) -> Option<blake3::hazmat::ChainingValue> {
+  use blake3::hazmat::HasherExt as _;
+  let logical_start = index.checked_mul(subtree_len)?;
+  let input_offset = u64::try_from(logical_start).ok()?;
+  let bundle_start = logical_start.checked_sub(prefix_len)?;
+  let bundle_end = bundle_start.checked_add(subtree_len)?.min(bundle.len());
+  let slice = bundle.get(bundle_start..bundle_end)?;
+  if slice.is_empty() {
+    return None;
+  }
+  let mut hasher = blake3::Hasher::new_from_context_key(context_key);
+  hasher.set_input_offset(input_offset);
+  hasher.update(slice);
+  Some(hasher.finalize_non_root())
+}
+
+/// Merges two or more contiguous power-of-two-aligned BLAKE3 subtree chaining values into the
+/// exact root digest matching `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)` (§2.1 of the
+/// BLAKE3 specification).
+fn merge_derive_key_cvs(
+  mut cvs: Vec<blake3::hazmat::ChainingValue>,
+  context_key: &blake3::hazmat::ContextKey,
+) -> Option<[u8; 32]> {
+  if cvs.len() < BLAKE3_TREE_ARITY {
+    return None;
+  }
+  let mode = blake3::hazmat::Mode::DeriveKeyMaterial(context_key);
+  while cvs.len() > BLAKE3_TREE_ARITY {
+    let (pairs, remainder) = cvs.as_chunks::<BLAKE3_TREE_ARITY>();
+    let mut next = Vec::with_capacity(pairs.len().saturating_add(remainder.len()));
+    for [left, right] in pairs {
+      next.push(blake3::hazmat::merge_subtrees_non_root(left, right, mode));
+    }
+    if let Some(&tail) = remainder.first() {
+      next.push(tail);
+    }
+    cvs = next;
+  }
+  let [left, right] = cvs.as_slice() else {
+    return None;
+  };
+  Some(*blake3::hazmat::merge_subtrees_root(left, right, mode).as_bytes())
+}
+
+/// Scatters parallel `blake3::hazmat` derive-key subtree hashing across `shards` in bounded waves
+/// of `wave_width` subtrees (S5), counting [`PUSH_NAME_PARALLEL`] on completion.
+async fn named_push_parallel(
+  (origin, shards, quantum_ns): (u16, &[u16], u64),
+  repository: RepositoryId,
+  bundle: &[u8],
+  (subtree_len, subtree_count, wave_width): (usize, usize, usize),
+) -> Option<[u8; 32]> {
+  let context_key = blake3::hazmat::hash_derive_key_context(PUSH_NAME_CONTEXT);
+  let mut cvs = Vec::with_capacity(subtree_count);
+  let mut next = 0usize;
+  while subtree_count.saturating_sub(next) >= PUSH_NAME_WAVE_MIN {
+    let take = subtree_count.saturating_sub(next).min(wave_width);
+    let mut batch = Vec::with_capacity(take);
+    for offset in 0..take {
+      let index = next.checked_add(offset)?;
+      batch.push(build_push_name_subtree(
+        context_key,
+        &repository.bytes,
+        bundle,
+        (index, subtree_len),
+      )?);
+    }
+    let weight =
+      |item: &PushNameSubtree| u64::try_from(item.bytes.len()).unwrap_or(u64::MAX).max(1);
+    let work: fn(PushNameSubtree) -> blake3::hazmat::ChainingValue = hash_push_name_subtree;
+    let wave =
+      crate::xshard::scatter_compute(origin, shards, batch, weight, work, quantum_ns).await?;
+    cvs.extend(wave);
+    next = next.checked_add(take)?;
+  }
+  if next < subtree_count {
+    cvs.push(hash_push_name_tail_in_place(
+      &context_key,
+      repository.bytes.len(),
+      bundle,
+      (next, subtree_len),
+    )?);
+  }
+  let digest = merge_derive_key_cvs(cvs, &context_key)?;
+  let _ = crate::state::with_state(|state| state.count(PUSH_NAME_PARALLEL, 1));
+  Some(digest)
+}
+
+/// A push's name (module docs, "The driver"; A-618: every work's identity begins with it), hashed
+/// from `repository.bytes || bundle` under `PUSH_NAME_CONTEXT` derive-key mode: scatters parallel
+/// `blake3::hazmat` subtree hashing across shards in bounded waves above the derived parallel
+/// threshold (S5), and cooperates via `hashed_sliced` on single-shard daemons or smaller bundles
+/// (A-767 C1, R8).
 async fn named_push(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
+  let scatter = crate::state::with_state(|state| {
+    let subtree_len = state.store.content.chunk_bytes();
+    let shards = state.shards.clone();
+    let quantum_ns = state.config.step_quantum_ns();
+    (state.shard, shards, quantum_ns, subtree_len)
+  });
+  if let Some((origin, shards, quantum_ns, subtree_len)) = scatter
+    && let Some(logical_len) = repository.bytes.len().checked_add(bundle.len())
+  {
+    let subtree_count = logical_len.div_ceil(subtree_len.max(1));
+    let wave_width = push_name_wave_width(subtree_count, shards.len(), subtree_len);
+    if wave_width >= PUSH_NAME_WAVE_MIN
+      && let Some(digest) = named_push_parallel(
+        (origin, &shards, quantum_ns),
+        repository,
+        bundle,
+        (subtree_len, subtree_count, wave_width),
+      )
+      .await
+    {
+      return digest;
+    }
+  }
   let mut hasher = blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT);
   hasher.update(&repository.bytes);
   *hashed_sliced(hasher, bundle).await.finalize().as_bytes()

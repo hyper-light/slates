@@ -5108,11 +5108,20 @@ async fn s7a_assert_reopened_texts(
       "reopened text length for {}",
       String::from_utf8_lossy(path)
     );
-    let got = disk
-      .text(repo_key, identity, 0)
-      .await
-      .expect("reopened text read")
-      .expect("reopened text present");
+    let mut got = Vec::with_capacity(want_bytes.len());
+    while got.len() < want_bytes.len() {
+      let piece = disk
+        .text(repo_key, identity, u64::try_from(got.len()).unwrap())
+        .await
+        .expect("reopened text read")
+        .expect("reopened text present");
+      assert!(
+        !piece.is_empty(),
+        "short text read for {}",
+        String::from_utf8_lossy(path)
+      );
+      got.extend_from_slice(&piece);
+    }
     assert_eq!(
       got.as_slice(),
       *want_bytes,
@@ -5421,4 +5430,224 @@ fn s7a_aborted_buffered_push_forgets_segments_and_preserves_history() {
     followup.0
   );
   assert_eq!(followup.1, 2, "follow-up push lands cleanly after abort");
+}
+
+/// Deterministic pseudo-random byte generator (xorshift64*) for S5 bit-exactness and
+/// incompressible multi-window payload tests.
+fn s5_patterned_bytes(len: usize, seed: u64) -> Vec<u8> {
+  let mut state = seed.max(1);
+  let mut out = Vec::with_capacity(len);
+  while out.len() < len {
+    state ^= state >> 12;
+    state ^= state << 25;
+    state ^= state >> 27;
+    let word = state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
+    let take = (len - out.len()).min(word.len());
+    out.extend_from_slice(&word[..take]);
+  }
+  out
+}
+
+/// Reference serial `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)` oracle over
+/// `repository.bytes || bundle`.
+fn s5_serial_push_name(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
+  let mut hasher = blake3::Hasher::new_derive_key(super::PUSH_NAME_CONTEXT);
+  hasher.update(&repository.bytes);
+  hasher.update(bundle);
+  *hasher.finalize().as_bytes()
+}
+
+/// Runs the S5 `blake3::hazmat` derive-key subtree split + merge path deterministically for one
+/// `(repository, bundle, subtree_len)` tuple (both with and without the zero-copy final tail).
+fn s5_hazmat_push_name_for_subtree_len(
+  repository: RepositoryId,
+  bundle: &[u8],
+  subtree_len: usize,
+  use_inline_tail: bool,
+) -> [u8; 32] {
+  let logical_len = repository.bytes.len() + bundle.len();
+  let subtree_count = logical_len.div_ceil(subtree_len);
+  if subtree_count < 2 {
+    return s5_serial_push_name(repository, bundle);
+  }
+  let context_key = blake3::hazmat::hash_derive_key_context(super::PUSH_NAME_CONTEXT);
+  let mut cvs = Vec::with_capacity(subtree_count);
+  let limit = if use_inline_tail {
+    subtree_count - 1
+  } else {
+    subtree_count
+  };
+  for index in 0..limit {
+    let item =
+      super::build_push_name_subtree(context_key, &repository.bytes, bundle, (index, subtree_len))
+        .expect("valid subtree item");
+    cvs.push(super::hash_push_name_subtree(item));
+  }
+  if use_inline_tail {
+    let tail = super::hash_push_name_tail_in_place(
+      &context_key,
+      repository.bytes.len(),
+      bundle,
+      (subtree_count - 1, subtree_len),
+    )
+    .expect("valid inline tail");
+    cvs.push(tail);
+  }
+  super::merge_derive_key_cvs(cvs, &context_key).expect("merged root")
+}
+
+/// S5 bit-exactness oracle for `named_push`: Do: hash deterministic bundles across all required
+/// sizes (`0, 1, 16, 1007, 1008, 1009, 1024, 2048, 65536, 262144, 1_500_000`) plus exact
+/// `T - 17, T - 16, T - 15, 2*T - 16, 2*T - 15, 3*T - 15, 4*T - 16, 4*T - 15, 7*T - 15`
+/// boundaries for `T in {1024, 65536, 262144}`, with both full-subtree and inline-tail paths.
+/// Expect: BIT-FOR-BIT equality with serial `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)`
+/// for every `(T, len)` pair.
+#[test]
+fn s5_named_push_hazmat_matches_serial_derive_key_across_all_boundaries() {
+  let repository = RepositoryId {
+    bytes: [
+      0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+      0x10,
+    ],
+  };
+  let required = [
+    0usize, 1, 16, 1007, 1008, 1009, 1024, 2048, 65_536, 262_144, 1_500_000,
+  ];
+  let max_bundle = 7 * 262_144;
+  let corpus = s5_patterned_bytes(max_bundle, 0x55a1_cafe_babe_1234);
+  for subtree_len in [blake3::CHUNK_LEN, 65_536, 262_144] {
+    let prefix = repository.bytes.len();
+    let boundaries = [
+      subtree_len - prefix - 1,
+      subtree_len - prefix,
+      subtree_len - prefix + 1,
+      2 * subtree_len - prefix - 1,
+      2 * subtree_len - prefix,
+      2 * subtree_len - prefix + 1,
+      3 * subtree_len - prefix,
+      3 * subtree_len - prefix + 1,
+      4 * subtree_len - prefix,
+      4 * subtree_len - prefix + 1,
+      5 * subtree_len - prefix + 1,
+      7 * subtree_len - prefix + 1,
+    ];
+    for len in required.into_iter().chain(boundaries) {
+      let bundle = &corpus[..len];
+      let serial = s5_serial_push_name(repository, bundle);
+      let full = s5_hazmat_push_name_for_subtree_len(repository, bundle, subtree_len, false);
+      let tail = s5_hazmat_push_name_for_subtree_len(repository, bundle, subtree_len, true);
+      assert_eq!(
+        full, serial,
+        "hazmat full mismatch at T={subtree_len}, len={len}"
+      );
+      assert_eq!(
+        tail, serial,
+        "hazmat inline-tail mismatch at T={subtree_len}, len={len}"
+      );
+    }
+  }
+}
+
+/// S5 multi-shard `named_push` non-vacuity and bit-exactness: Do: on a 2-shard stored daemon,
+/// invoke `named_push` on (a) a bundle of `5 * window + 17` bytes (multi-wave scatter + inline
+/// tail), (b) an exact `4 * window - 16` boundary bundle (multi-wave, zero tail), and (c) a small
+/// `window - 16` bundle below the derived parallel threshold. Expect: all three digests equal
+/// serial `blake3::Hasher::new_derive_key(PUSH_NAME_CONTEXT)` bit-for-bit, and `PUSH_NAME_PARALLEL`
+/// advances by `2` (exactly once for each parallel-eligible bundle and `0` for the small bundle).
+#[test]
+fn s5_named_push_scatters_across_shards_bit_exact_and_counted() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let repo = RepositoryId {
+    bytes: [
+      0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xab,
+      0xcd,
+    ],
+  };
+  let (big_ok, exact_ok, small_ok, counts) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let window =
+        crate::repository::svn_commit::tests::on(|state| state.store.content.chunk_bytes());
+      let c0 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let big = s5_patterned_bytes(5 * window + 17, 0x1111);
+      let big_got = super::named_push(repo, &big).await;
+      let big_ok = big_got == s5_serial_push_name(repo, &big);
+      let c1 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let exact = s5_patterned_bytes(4 * window - repo.bytes.len(), 0x2222);
+      let exact_got = super::named_push(repo, &exact).await;
+      let exact_ok = exact_got == s5_serial_push_name(repo, &exact);
+      let c2 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      let small = s5_patterned_bytes(window - repo.bytes.len(), 0x3333);
+      let small_got = super::named_push(repo, &small).await;
+      let small_ok = small_got == s5_serial_push_name(repo, &small);
+      let c3 = s7a_counter(super::PUSH_NAME_PARALLEL);
+      (big_ok, exact_ok, small_ok, (c1 - c0, c2 - c1, c3 - c2))
+    },
+    NAMED_PATIENCE,
+  );
+  daemon.stop();
+  assert!(big_ok, "5*window + 17 bundle digest mismatch");
+  assert!(exact_ok, "4*window - 16 boundary digest mismatch");
+  assert!(small_ok, "small bundle digest mismatch");
+  assert_eq!(
+    counts,
+    (1, 1, 0),
+    "PUSH_NAME_PARALLEL non-vacuity counts (big, exact, small)"
+  );
+}
+
+/// S5 `segment_held` pre-hashing non-vacuity and readback parity: Do: on a 2-shard stored daemon,
+/// push an incompressible multi-window file (`5 * window` bytes) so the segment's revlog payload
+/// exceeds `4 * window` bytes and triggers cross-shard `blake3::hazmat` pre-hashing inside
+/// `hg_run::segment_held`. Expect: push accepted, `prehashed_object_puts` and
+/// `PARALLEL_HASHED_OBJECTS` both advance, and the pushed file recovers byte-for-byte from the
+/// store.
+#[test]
+fn s5_segment_held_prehashes_sections_without_rehash_and_recovers_bit_exact() {
+  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
+  let hg = made_on(&daemon, "s5-segment-prehash");
+  let repo = hg.repository;
+  let (prehashed_delta, parallel_delta) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let window =
+        crate::repository::svn_commit::tests::on(|state| state.store.content.chunk_bytes());
+      let body: &'static [u8] =
+        Box::leak(s5_patterned_bytes(5 * window + 37, 0x9999).into_boxed_slice());
+      let made = history_of(&[("large", "blob.bin", body, None, "default")]);
+      let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+      let pre_before = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(0, |content| content.counters().prehashed_object_puts)
+      });
+      let par_before = s7a_counter(crate::vcs_store::homes::PARALLEL_HASHED_OBJECTS);
+      let outcome = pushed_bytes_to(repo, &bundle).await;
+      assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+      let pre_after = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(0, |content| content.counters().prehashed_object_puts)
+      });
+      let par_after = s7a_counter(crate::vcs_store::homes::PARALLEL_HASHED_OBJECTS);
+      let disk = crate::repository::svn_commit::tests::on(|state| {
+        state.vcs_disk.clone().expect("stored shard disk")
+      });
+      let expected = [(made[0].file.0.as_slice(), made[0].file.1, body)];
+      s7a_assert_reopened_texts(&disk, repo, &expected).await;
+      (pre_after - pre_before, par_after - par_before)
+    },
+    NAMED_PATIENCE,
+  );
+  daemon.stop();
+  assert!(
+    prehashed_delta >= 3,
+    "record, payload, and texts sections must use pre-hashed puts: {prehashed_delta}"
+  );
+  assert!(
+    parallel_delta >= 1,
+    "multi-window payload must trigger parallel hazmat hashing: {parallel_delta}"
+  );
 }

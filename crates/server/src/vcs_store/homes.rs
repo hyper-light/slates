@@ -656,6 +656,19 @@ async fn prepare_bytes(origin: u16, shards: &[u16], bytes: Vec<u8>) -> Option<Pr
   Some(PreparedHome::Windows(hasher.finish()?))
 }
 
+/// Pre-hashes raw contiguous `bytes` into a verified [`HomeSource`] (`Hashed` or `Windows`), using
+/// bounded cross-shard parallel `blake3::hazmat` waves when eligible and cooperative in-place
+/// hashing otherwise (S5 / A-951, R8).
+pub(crate) async fn prepare_prehashed(
+  origin: u16,
+  shards: &[u16],
+  bytes: Vec<u8>,
+) -> Option<HomeSource> {
+  prepare_bytes(origin, shards, bytes)
+    .await
+    .map(PreparedHome::into_source)
+}
+
 /// Keeps the object `bytes` on this shard, its home, held once more for its sender (cut at the store's windows, named by
 /// the BLAKE3 of its bytes, the identity rule): its identity, and the ticket an
 /// entry naming it waits on (module docs, "Durable before named"). The shard's content
