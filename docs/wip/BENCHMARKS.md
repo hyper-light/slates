@@ -21921,3 +21921,85 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
 - **Mercurial compliance (`ci/interop/hg-matrix.sh`, `hg 7.2.4`, `57,036`-changeset `hg-src`):**
   - Recorded command: `PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w9-sha1dc <hg-src> <work>/hg`
   - Result: **`30/30` PASS** at **`957 MiB`** daemon peak RSS (`push-all 17 s / 957 MiB`, `clone 7 s / 769 MiB`, `verify 9 s / 769 MiB`, `stream-clone 2 s / 828 MiB`, `ssh-clone 7 s / 852 MiB`, `evo-verify 0 s / 709 MiB`).
+
+### 3. Stage 1B & Stage 2B: `A-968` (Wave-9D Persistent Multi-Credit Mercurial `VerifyPool`, Cooperative Shard-0 Work-Stealing, & Zero-Clone File Hashing) — `hg-push` and Live Interop (2026-12-07)
+
+#### 3A. Stage 1B `hg-push` (`<metrics>/festival6_w9d_hg_push_2026_12_07_18_30_41.json`, `n = 4`, `overloaded_rounds = 0`, Pre-Hardening `fff1f931c6`)
+
+> **Load & binary provenance disclosure (`AGENTS.md §5`):** Stage 1B ran counterbalanced `hg-push` (`rounds = 4`, `2`
+> base-first / `2` candidate-first, matched HTTP `compression = none` transport, `hg-src` dataset: `57,036` changesets,
+> `~161.4 MB` wire bundle, `utc_start = 2026-12-07T18:32:37Z`, `utc_end = 2026-12-07T18:34:55Z`) at
+> `load_start = { 9.58 10.24 12.15 }`, `load_end = { 6.67 8.93 11.34 }` (per-round 1-min loadavg `6.67–9.72`),
+> `files_start = 267703`, `files_end = 267719`, with **`overloaded_rounds = 0`** and `invalid_load_probes = 0`.
+> Candidate `w9_hg_steal` in Stage 1B measured **pre-hardening `fff1f931c6`** (rebased `eb0ec5222e`; pre-hardening
+> binary `sha256: 9cb8c520b51c770875fb3409ef7b009cdd0e2347dbe5dbfa454a2c5c5713f409` — **NOT** post-hardening
+> `58945886…`) against `main_m20` (`slates-main-82bbdf75`, `origin/main @ 82bbdf756b6e` / `00b46e2e5398`,
+> `sha256: 3f5cbcb0…`) and `stock_hg` (`hg serve 7.2.4`). Post-hardening commit `45e0941d11` (`1e2a29092e`,
+> `slates-w9-hg-steal`, `sha256: 5894588613de76ae4585a940e0fabcdf2aab4b239c1ce654269c3110ba3ebf91`) adds explicit
+> `StealStop` spin-free parking, the `quantum_slice_bytes` stealing cap, `verify_worker_ceiling_ns` burst pacing,
+> safe `PrehashedBytes::Windows` `materialize_group_base`, active-pool `release_older_manifests_with_pool`, and
+> expanded tests (`541/541` `slates-hg`, `151/151` `slates-server --lib hg_`, `7/7` `verify_pool_tests`, **`30/30`**
+> live `ci/interop/hg-matrix.sh` at `961 MiB` peak RSS); quiet-host post-hardening certification on compounded `main`
+> remains queued.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite hg-push --rounds 4 \
+  --arm stock_hg=stock-hg \
+  --arm main_m20=slates:<bench>/bin/slates-main-82bbdf75 \
+  --arm w9_hg_steal=slates:<bench>/bin/slates-w9-hg-steal \
+  --base-arm main_m20 --candidate-arm w9_hg_steal \
+  --out <metrics>/festival6_w9d_hg_push_2026_12_07_18_30_41.json
+```
+
+| Operation (`n = 4`, `overloaded_rounds = 0`, `hg-src` 57,036 csets) | `stock_hg` (`hg 7.2.4`; all 4; med ± σ; CI95) | `main_m20` (`82bbdf756b6e`; all 4; med ± σ; CI95) | `w9_hg_steal` (`A-968` pre-hardening `fff1f931c6`; all 4; med ± σ; CI95) | `w9_hg_steal` vs `main_m20` (`CI95`, `MWU p`) | `w9_hg_steal` vs `stock_hg` (`CI95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `6.5463, 8.6262, 6.2749, 6.4350` (`6.4907 ± 1.1093`; `[6.2749, 8.6262]`) | `6.9770, 6.4963, 6.5861, 6.5953` (`6.5907 ± 0.2136`; `[6.4963, 6.9770]`) | `6.2313, 6.0192, 6.1365, 6.1954` (**`6.1660 ± 0.0929`**; `[6.0192, 6.2313]`) | **`1.069×`** (`1.0689×`, **`-0.4247 s`**, `[1.051, 1.132]`, **`p = 0.0286`**; **`2.30×` lower σ**) | **`1.053×`** (`1.0527×`, **`-0.3247 s`**, `[1.018, 1.399]`, **`p = 0.0286`**; **`11.94×` lower σ**) |
+| `hg_push_full` E2E (s) | `10.0659, 11.5774, 9.2091, 9.3149` (`9.6904 ± 1.0925`; `[9.2091, 11.5774]`) | `9.8708, 9.4989, 9.3594, 9.4529` (`9.4759 ± 0.2245`; `[9.3594, 9.8708]`) | `9.1557, 10.0116, 8.9946, 9.1313` (**`9.1435 ± 0.4643`**; `[8.9946, 10.0116]`) | `1.036×` (`1.0364×`, `-0.3324 s`, `[0.947, 1.080]`, `p = 0.3429`; `0.48×` σ ratio) | `1.060×` (`1.0598×`, `-0.5469 s`, `[0.962, 1.266]`, `p = 0.1143`; `2.35×` lower σ) |
+| `hg_identify_server_s` (s) | `0.005485, 0.006606, 0.004959, 0.006721` (`0.006046 ± 0.000861`; `[0.004959, 0.006721]`) | `0.000318, 0.000282, 0.000298, 0.000320` (`0.000308 ± 0.000018`; `[0.000282, 0.000320]`) | `0.000319, 0.000263, 0.000347, 0.000343` (`0.000331 ± 0.000039`; `[0.000263, 0.000347]`) | `0.930×` (`+0.000023 s`, `[0.837, 1.171]`, `p = 0.4857`) | **`18.24×`** (`18.2399×`, `-0.005714 s`, `[15.04, 23.07]`, **`p = 0.0286`**; **`22.08×` lower σ**) |
+| `hg_identify` E2E (s) | `0.1192, 0.1221, 0.1313, 0.1174` (`0.1207 ± 0.0062`; `[0.1174, 0.1313]`) | `0.1195, 0.1067, 0.1106, 0.1101` (`0.1103 ± 0.0055`; `[0.1067, 0.1195]`) | `0.1096, 0.1013, 0.1079, 0.1095` (**`0.1087 ± 0.0039`**; `[0.1013, 0.1096]`) | `1.015×` (`-0.0016 s`, `[0.982, 1.133]`, `p = 0.2000`; `1.40×` lower σ) | **`1.110×`** (`1.1101×`, `-0.0120 s`, `[1.079, 1.217]`, **`p = 0.0286`**; `1.58×` lower σ) |
+
+- **Stage 1B RSS, FD deltas, & wire bytes (zero-overload):**
+  - Peak daemon RSS: `w9_hg_steal` **`1,008.44 MiB`** median (`1,004.97, 1,005.48, 1,011.39, 1,012.11 MiB`; mean `1,008.49 ± 3.78 MiB`) vs `main_m20` `1,012.34 MiB` (`1,010.55, 1,006.28, 1,014.14, 1,020.67 MiB`; mean `1,012.91 ± 6.09 MiB`) — **`-3.91 MiB`** (`1.0039×` lower, `diff_ci95 [-12.44, +3.34] MiB`, `sigma_shift = +0.64`, `p = 0.3429`, `1.61×` lower σ).
+  - Daemon FD deltas: `w9_hg_steal` `[5, 5, 5, 5]` (`58 -> 63` on `4/4` rounds), identical to `main_m20` `[5, 5, 5, 5]` (`0` excess).
+  - Wire bytes: `hg_push_full` request `161,381,903 B` / response `1,662 B` (`main_m20`: `161,381,903 B` / `1,656 B`; `stock_hg`: `161,380,893 B` / `2,557 B`); `hg_identify` request `892 B` / response `840 B` (`main_m20`: `892 B` / `834 B`; `stock_hg`: `460 B` / `934 B`).
+- **Recorded Stage 1B `gate_failures` (verbatim from `<metrics>/festival6_w9d_hg_push_2026_12_07_18_30_41.json`):**
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+
+#### 3B. Stage 2B `hg-push` (`<metrics>/festival6_w9a_w9d_hg_push_2026_12_07_20_18_45.json`, `n = 4`, HOST-LOAD CONTAMINATED: `overloaded_rounds = 4` — Preliminary Observation Only, Post-Hardening `45e0941d11` / `sha256: 58945886…`)
+
+> **Contaminated-host & provenance disclosure (`AGENTS.md §5`):** Stage 2B is the same 4-arm counterbalanced `hg-push`
+> run documented for `w9_sha1dc` in `§2C` (`utc_start = 2026-12-07T20:21:16Z`, `utc_end = 2026-12-07T20:24:56Z`,
+> `load_start = { 21.33 16.23 16.04 }`, `load_end = { 24.82 17.34 16.33 }`, per-round 1-min loadavg `12.42–24.82`,
+> `files_start = 268804`, `files_end = 270430`, **`overloaded_rounds = 4`**, `invalid_load_probes = 0`), here reporting
+> its **`w9_hg_steal` arm**, which measured **post-hardening `45e0941d11`** (`1e2a29092e`, `slates-w9-hg-steal`,
+> `sha256: 5894588613de76ae4585a940e0fabcdf2aab4b239c1ce654269c3110ba3ebf91`). Two of the four `overloaded: true`
+> arm-runs landed directly on `w9_hg_steal` (Round 1 at `load 18.73 -> 16.87` and Round 4 at `load 17.29 -> 19.13`),
+> while `0/4` rounds of `main_m20` were flagged overloaded (`load 12.42–17.29`); on the two non-overloaded rounds
+> (Rounds 2 & 3 at `load 12.84–13.88`), post-hardening `w9_hg_steal` ran `6.4883 s` and `6.6177 s` vs `main_m20`
+> `7.0086 s` and `7.7001 s` (`-0.520 s` and `-1.082 s`). Because the run was contaminated by external host load, these
+> numbers are recorded strictly as a **preliminary noisy-host observation** and **NOT quiet-host certification**;
+> quiet-host (`overloaded_rounds = 0`) post-hardening certification on compounded `main` remains queued. (Because the
+> 4-arm JSON passed `--candidate-arm w9_sha1dc`, the `w9_hg_steal` vs `main_m20` and `stock_hg` ratios, deltas, and
+> exact two-sided `4×4` MWU `p`-values below are computed directly from the JSON's recorded round arrays and `summary`.)
+
+| Operation (`n = 4`, **CONTAMINATED `overloaded_rounds = 4`**, loadavg `12.42–24.82`, `hg-src` 57,036 csets) | `stock_hg` (`hg 7.2.4`; all 4; med ± σ; CI95) | `main_m20` (`82bbdf756b6e`; all 4; med ± σ; CI95) | `w9_hg_steal` (`A-968` post-hardening `45e0941d11` `58945886…`; all 4; med ± σ; CI95) | `w9_hg_steal` vs `main_m20` (exact `4×4` MWU `p`) | `w9_hg_steal` vs `stock_hg` (exact `4×4` MWU `p`) |
+|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `7.4434, 7.3100, 6.6981, 11.7610` (`7.3767 ± 2.3280`; `[6.6981, 11.7610]`) | `6.9332, 7.0086, 7.7001, 8.4072` (`7.3543 ± 0.6892`; `[6.9332, 8.4072]`) | `8.5128` [overloaded], `6.4883`, `6.6177`, `9.0377` [overloaded] (`7.5652 ± 1.3019`; `[6.4883, 9.0377]`) | `0.972×` (`+0.2109 s`, `p = 1.0000`, `0.53×` σ ratio; non-overloaded R2–R3 `-0.520 / -1.082 s`) | `0.975×` (`+0.1885 s`, `p = 0.6857`, `1.79×` lower σ) |
+| `hg_push_full` E2E (s) | `11.3678, 10.8429, 9.8007, 17.8946` (`11.1053 ± 3.6703`; `[9.8007, 17.8946]`) | `10.0476, 9.9843, 11.7421, 12.2697` (`10.8948 ± 1.1692`; `[9.9843, 12.2697]`) | `14.1398` [overloaded], `9.7847`, `9.7981`, `13.9849` [overloaded] (`11.8915 ± 2.4667`; `[9.7847, 14.1398]`) | `0.916×` (`+0.9967 s`, `p = 1.0000`, `0.47×` σ ratio) | `0.934×` (`+0.7862 s`, `p = 0.6857`, `1.49×` lower σ) |
+| `hg_identify_server_s` (s) | `0.004725, 0.004083, 0.004012, 0.005746` (`0.004404 ± 0.000803`; `[0.004012, 0.005746]`) | `0.000360, 0.000340, 0.000355, 0.000392` (`0.000358 ± 0.000022`; `[0.000340, 0.000392]`) | `0.000353, 0.000464, 0.000358, 0.000527` (`0.000411 ± 0.000085`; `[0.000353, 0.000527]`) | `0.871×` (`+0.000053 s`, `p = 0.4857`) | **`10.72×`** (`-0.003993 s`, **`p = 0.0286`**, `9.48×` lower σ) |
+| `hg_identify` E2E (s) | `0.1427, 0.1164, 0.1290, 0.1401` (`0.1345 ± 0.0120`; `[0.1164, 0.1427]`) | `0.1549, 0.1378, 0.1935, 0.2443` (`0.1742 ± 0.0473`; `[0.1378, 0.2443]`) | `0.1410, 0.1590, 0.1473, 0.2592` (`0.1532 ± 0.0555`; `[0.1410, 0.2592]`) | `1.137×` (`-0.0210 s`, `p = 1.0000`) | `0.878×` (`+0.0187 s`, `p = 0.0571`) |
+
+- **Stage 2B RSS, FD deltas, & wire bytes (loaded host, `w9_hg_steal`):** peak daemon RSS `1,026.35 MiB` median (`1,030.02, 1,026.64, 1,004.47, 1,026.06 MiB`; mean `1,021.80 ± 11.68 MiB`) vs `main_m20` `1,017.68 MiB` (`+8.67 MiB`, `1.009×`); daemon FD deltas `[5, 5, 5, 5]` (`58 -> 63` on `4/4` rounds, identical to `main_m20`, `0` excess); wire bytes `hg_push_full` request `161,381,903 B` / response `1,662 B`.
+- **Recorded Stage 2B `gate_failures` (verbatim from `<metrics>/festival6_w9a_w9d_hg_push_2026_12_07_20_18_45.json`):**
+  - `OVERLOADED HOST: 4 arm-runs exceeded host core load threshold (keep decisions require quiesced host)`
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+
+#### 3C. Live Interop Compliance & Post-Hardening Verification (`45e0941d11` / `1e2a29092e`, `slates-w9-hg-steal`, `sha256: 5894588613de76ae4585a940e0fabcdf2aab4b239c1ce654269c3110ba3ebf91`, 2026-12-07)
+
+- **Mercurial compliance (`ci/interop/hg-matrix.sh`, `hg 7.2.4`, `57,036`-changeset `hg-src`):**
+  - Recorded command: `PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w9-hg-steal <hg-src> <work>/hg`
+  - Result: **`30/30` PASS** at **`961 MiB`** daemon peak RSS (`push-all 15 s / 961 MiB`, `clone 7 s / 776 MiB`, `verify 10 s / 770 MiB`, `stream-clone 2 s / 826 MiB`, `ssh-clone 11 s / 850 MiB`, `ssh-push 2 s / 829 MiB`, `evo-verify 1 s / 708 MiB`).
+- **Post-hardening unit/integration verification (`45e0941d11` / rebased `1e2a29092e`, `0` new `unsafe` [`slates-hg 0/0`, `slates-server 11/11`]):** `541/541` `slates-hg` (`535` unit + `6` `push_heap`), `151/151` `slates-server --lib hg_`, and `7/7` `slates-server --lib verify_pool_tests` (verifying spin-free `StealStop::OthersWaiting` parking, `quantum_slice_bytes` weight cap on shard-0 stealing, `run_verify_worker` burst-slice pacing under `verify_worker_ceiling_ns`, out-of-order multi-credit & speculative discard credit accounting, cancel-safe `VerifyPool::drop`, and live 4-shard non-vacuous `HG_PUSH_ORIGIN_STOLEN_ITEMS > 0` / `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`).
