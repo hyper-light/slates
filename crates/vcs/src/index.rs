@@ -47,7 +47,15 @@
 //! content in the same budget. An insert past the budget is refused with nothing changed; a batch
 //! ([`Index::insert_all`]) is checked whole, its order, its rows and its room, before any of it is applied; a seal's
 //! tables are admitted as one step ([`ContentStore::put_tables`]), and a merge's a table a step, a refusal giving back
-//! what the merge had put.
+//! what the merge had put. Bulk callers with strictly ascending keys proven absent from the index stream rows straight
+//! into window-sized tables through [`SortedRunBuilder`], leaving byte-for-byte identical runs without per-row lookups
+//! or tail allocations.
+
+mod sorted;
+#[cfg(test)]
+mod tests;
+
+pub use sorted::SortedRunBuilder;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -180,6 +188,9 @@ pub struct IndexCounters {
   /// The runs those lookups passed over on their key filter's word, resolving nothing: the filter's non-vacuity
   /// counter.
   pub filter_rejections: u64,
+  /// Rows written through [`SortedRunBuilder`], bypassing tail insertion and per-row lookups: the
+  /// streaming path's non-vacuity counter.
+  pub streamed_rows: u64,
 }
 
 /// One table of a run: its identity, the byte ranges of its first and last keys inside its [`Run`]'s

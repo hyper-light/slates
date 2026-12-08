@@ -3,23 +3,27 @@
 //!
 //! **What.** [`Repository::stage`]'s work (A-722 part 3), and the seal before it ([`Repository::seal`]), cut into units
 //! a turn takes as many of as its quantum allows, one at least: a commit's generation number; a held object checked
-//! against the index (new, or held already); a new object given its position; a new object's two rows, its object row
-//! and its position row, inserted into the fork; one table of the fork's tail sealed ([`Index::seal_step`]). The
-//! positions are A-639's, by type and then id, given without sorting the push: the new objects are met in their ids'
-//! order and counted by type first, so each type's run starts where the types before it end and each object takes its
-//! type's next position.
+//! against the index (new, or held already); a new object given its position; pass 1 streaming each new object's `b'o'`
+//! row in ascending id order into a [`SortedRunBuilder`]; pass 2 streaming each new object's `b'p'` row in ascending
+//! position order by kind; and finalizing the last partial table into the fork ([`Step::Sealing`]). The positions are
+//! A-639's, by type and then id, given without sorting the push: the new objects are met in their ids' order and
+//! counted by type first, so each type's run starts where the types before it end and each object takes its type's next
+//! position.
 //!
 //! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
 //! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
 //! strictly one unit per turn and every phase transition resets the batch stride to one.
 //!
-//! **One layout.** Rows inserted one at a time make the tail an insert of them all at once makes, and a tail sealed a
-//! table a step makes the run a whole seal makes, so a push staged in many turns or in one ([`Repository::stage`] runs
-//! the same units to their end) leaves the same tables: a store made again from the log is the live one.
+//! **One layout.** Because every object in `fresh` is absent from the fork, every assigned position is at least `base`,
+//! and `b'o' < b'p'`, streaming object rows then position rows directly through [`SortedRunBuilder`] flushes full tables
+//! in exact key order and produces tables, fences, key filters, holds, and charges byte-for-byte identical to inserting
+//! all rows into the fork's tail and calling `seal_all`: a push staged in many turns or in one ([`Repository::stage`])
+//! leaves the same tables, so a store made again from the log is the live one.
 //!
-//! **Given back.** A staging refused gives back its fork; one abandoned before its end is given back by
-//! [`Staging::abandon`].
+//! **Given back.** A staging refused gives back its fork and sorted-run builder; one abandoned before its end is given
+//! back by [`Staging::abandon`].
 
+use slates_vcs::index::SortedRunBuilder;
 use slates_vcs::{ContentId, ContentStore, Index, NewRow};
 
 use super::super::hook_view::Quantum;
@@ -36,6 +40,9 @@ const QUANTUM_HALF_DIVISOR: u128 = 2;
 
 /// Format: git's four object kinds (`Commit`, `Tree`, `Blob`, `Tag`).
 const KIND_COUNT: usize = 4;
+
+/// Format: every staged git object writes one `b'o'` object row and one `b'p'` position row.
+const ROWS_PER_OBJECT: u64 = 2;
 
 /// Compact staging record for one new object: its id, type, and assigned position (48 bytes vs
 /// 144 bytes previously, saving ~40.7 MiB on 424k-object pushes). Full storage metadata (`content`,
@@ -171,6 +178,53 @@ pub struct Staging {
   stride: usize,
 }
 
+/// Streaming cursor walking `fresh` in ascending `(kind, position)` order without sorting or
+/// allocating an auxiliary position array.
+#[derive(Clone, Copy, Debug, Default)]
+struct PositionCursor {
+  kind_at: usize,
+  scan_at: usize,
+  emitted: u64,
+}
+
+impl PositionCursor {
+  /// Advances `self` to the beginning of the next kind run.
+  fn next_kind(&mut self) {
+    self.kind_at = self.kind_at.saturating_add(1);
+    self.scan_at = 0;
+    self.emitted = 0;
+  }
+
+  /// Finds the next item in strictly ascending position order and returns it alongside the
+  /// updated cursor (leaving `self` untouched until the caller commits the row).
+  fn peek_next(
+    &self,
+    fresh: &[FreshItem],
+    kinds: &[(u64, u64, Kind)],
+  ) -> Option<(FreshItem, PositionCursor)> {
+    let mut cursor = *self;
+    while let Some(&(start, end, target_kind)) = kinds.get(cursor.kind_at) {
+      let need = end.saturating_sub(start);
+      let Some(offset) = fresh
+        .get(cursor.scan_at..)
+        .and_then(|rest| rest.iter().position(|item| item.kind == target_kind))
+      else {
+        cursor.next_kind();
+        continue;
+      };
+      let at = cursor.scan_at.saturating_add(offset);
+      let item = *fresh.get(at)?;
+      cursor.scan_at = at.saturating_add(1);
+      cursor.emitted = cursor.emitted.saturating_add(1);
+      if cursor.emitted >= need {
+        cursor.next_kind();
+      }
+      return Some((item, cursor));
+    }
+    None
+  }
+}
+
 /// A staging's step.
 #[derive(Debug)]
 enum Step {
@@ -222,26 +276,46 @@ enum Step {
     /// The positions given.
     positions: PositionMap,
   },
-  /// Each new object's rows inserted into the fork, an object a unit.
+  /// Pass 1: each new object's `b'o'` row streamed in ascending id order into `builder`.
   Rows {
     /// The next position as the fork was made.
     base: u64,
     /// The runs of positions given each type (`Staged::kinds`).
     kinds: Vec<(u64, u64, Kind)>,
-    /// The new objects.
+    /// The new objects, in strictly ascending id order.
     fresh: Vec<FreshItem>,
-    /// The next one to write.
+    /// The next object row to stream.
     at: usize,
     /// The positions given.
     positions: PositionMap,
-    /// The fork written into.
+    /// The fork awaiting the completed sorted run.
     fork: Index,
+    /// Streaming sorted-run builder flushing full tables directly to the store.
+    builder: SortedRunBuilder,
     /// Reused row-payload scratch buffer avoiding per-object `Vec<u8>` allocations.
     payload_buf: Vec<u8>,
     /// Reused commit-parent position buffer avoiding per-commit `Vec<u64>` allocations.
     parents_buf: Vec<u64>,
   },
-  /// The fork's tail sealed, a table a unit.
+  /// Pass 2: each new object's `b'p'` row streamed in ascending position order (by `kinds`) into
+  /// `builder`.
+  PositionRows {
+    /// The next position as the fork was made.
+    base: u64,
+    /// The runs of positions given each type (`Staged::kinds`).
+    kinds: Vec<(u64, u64, Kind)>,
+    /// The new objects, in ascending position order within each kind.
+    fresh: Vec<FreshItem>,
+    /// Next `(kind, scan, emitted)` position cursor.
+    cursor: PositionCursor,
+    /// The positions given.
+    positions: PositionMap,
+    /// The fork awaiting the completed sorted run.
+    fork: Index,
+    /// Streaming sorted-run builder continuing from pass 1.
+    builder: SortedRunBuilder,
+  },
+  /// Flushes the builder's final partial table into `fork` and publishes [`Staged`].
   Sealing {
     /// The next position as the fork was made.
     base: u64,
@@ -249,8 +323,10 @@ enum Step {
     kinds: Vec<(u64, u64, Kind)>,
     /// The positions given.
     positions: PositionMap,
-    /// The fork sealed.
+    /// The fork receiving the completed run.
     fork: Index,
+    /// Streaming sorted-run builder holding at most one final partial table.
+    builder: SortedRunBuilder,
   },
   /// Staged, or given back.
   Ended,
@@ -293,10 +369,11 @@ impl Staging {
           crate::to_u64(stack.capacity())
             .saturating_mul(crate::to_u64(core::mem::size_of::<(ObjectId, bool)>())),
         ),
-      Step::Fresh { fresh, .. } | Step::Positions { fresh, .. } | Step::Rows { fresh, .. } => {
-        crate::to_u64(fresh.capacity())
-          .saturating_mul(crate::to_u64(core::mem::size_of::<FreshItem>()))
-      }
+      Step::Fresh { fresh, .. }
+      | Step::Positions { fresh, .. }
+      | Step::Rows { fresh, .. }
+      | Step::PositionRows { fresh, .. } => crate::to_u64(fresh.capacity())
+        .saturating_mul(crate::to_u64(core::mem::size_of::<FreshItem>())),
       Step::Packing | Step::Forking | Step::Sealing { .. } | Step::Ended => 0,
     }
   }
@@ -312,14 +389,20 @@ impl Staging {
 #[cfg(test)]
 pub(crate) const FRESH_ITEM_SIZE: usize = core::mem::size_of::<FreshItem>();
 
-/// Releases any fork held by `step` and transitions it to [`Step::Ended`].
+/// Releases any fork and sorted-run builder held by `step` and transitions it to [`Step::Ended`].
 fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRefused> {
   match core::mem::replace(step, Step::Ended) {
-    Step::Fresh { fork, .. }
-    | Step::Positions { fork, .. }
-    | Step::Rows { fork, .. }
-    | Step::Sealing { fork, .. } => fork.release(store).map_err(StoreRefused::from),
-    _ => Ok(()),
+    Step::Fresh { fork, .. } | Step::Positions { fork, .. } => {
+      fork.release(store).map_err(StoreRefused::from)
+    }
+    Step::Rows { fork, builder, .. }
+    | Step::PositionRows { fork, builder, .. }
+    | Step::Sealing { fork, builder, .. } => {
+      let first = builder.abort(store);
+      let second = fork.release(store);
+      first.and(second).map_err(StoreRefused::from)
+    }
+    Step::Generations { .. } | Step::Packing | Step::Forking | Step::Ended => Ok(()),
   }
 }
 
@@ -433,6 +516,7 @@ impl Repository {
       Step::Fresh { .. } => self.fresh_batch(store, push, step, stride),
       Step::Positions { .. } => positions_batch(step, stride),
       Step::Rows { .. } => self.rows_batch(store, push, step, stride),
+      Step::PositionRows { .. } => position_rows_batch(store, step, stride),
       Step::Sealing { .. } => sealing_step(store, push, step),
       Step::Ended => Ok(BatchOutcome::Ended),
     }
@@ -667,7 +751,8 @@ impl Repository {
     Ok(BatchOutcome::Transitioned)
   }
 
-  /// Executes up to `stride` row-insertion units in place, or begins [`Step::Sealing`].
+  /// Executes up to `stride` object-row streaming units in place, then transitions to
+  /// [`Step::PositionRows`] (or directly to [`Step::Sealing`] when `fresh` is empty).
   fn rows_batch(
     &self,
     store: &mut ContentStore,
@@ -679,7 +764,7 @@ impl Repository {
       fresh,
       at,
       positions,
-      fork,
+      builder,
       payload_buf,
       parents_buf,
       ..
@@ -692,51 +777,35 @@ impl Repository {
         store,
         push,
         pack_id,
-        (fresh, at, positions, fork, payload_buf, parents_buf),
+        (fresh, at, positions, builder, payload_buf, parents_buf),
         stride,
       )?,
       _ => self.rows_mixed_batch(
         store,
         push,
-        (fresh, at, positions, fork, payload_buf, parents_buf),
+        (fresh, at, positions, builder, payload_buf, parents_buf),
         stride,
       )?,
     };
     if ran > 0 {
       return Ok(BatchOutcome::Worked(ran));
     }
-    let Step::Rows {
-      base,
-      kinds,
-      positions,
-      fork,
-      ..
-    } = core::mem::replace(step, Step::Ended)
-    else {
-      return Ok(BatchOutcome::Ended);
-    };
-    *step = Step::Sealing {
-      base,
-      kinds,
-      positions,
-      fork,
-    };
-    Ok(BatchOutcome::Transitioned)
+    transition_after_object_rows(step)
   }
 
   /// Pack-only fast path for [`Self::rows_batch`]: walks `push.placed_after` in lockstep with
-  /// `fresh[*at..]` so each row reads its length and precomputed pack entry in O(1) amortized
-  /// without per-item `BTreeMap` descents or copying metadata into `fresh`.
+  /// `fresh[*at..]` so each object row reads its length and precomputed pack entry in O(1)
+  /// amortized and streams directly into `builder` in ascending `b'o'` key order.
   fn rows_placed_batch(
     &self,
     store: &mut ContentStore,
     push: &mut Push,
     pack_id: ContentId,
-    (fresh, at, positions, fork, payload_buf, parents_buf): (
+    (fresh, at, positions, builder, payload_buf, parents_buf): (
       &[FreshItem],
       &mut usize,
       &PositionMap,
-      &mut Index,
+      &mut SortedRunBuilder,
       &mut Vec<u8>,
       &mut Vec<u64>,
     ),
@@ -762,12 +831,12 @@ impl Repository {
         let (entry, external_ref) =
           self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
         has_external |= external_ref;
-        self.rows_of(
+        self.object_row_of(
           store,
           push,
           positions,
           (item, pack_id, len, Some(entry)),
-          (fork, payload_buf, parents_buf),
+          (builder, payload_buf, parents_buf),
         )?;
         *at = at.saturating_add(1);
         ran = ran.saturating_add(1);
@@ -784,11 +853,11 @@ impl Repository {
     &self,
     store: &mut ContentStore,
     push: &mut Push,
-    (fresh, at, positions, fork, payload_buf, parents_buf): (
+    (fresh, at, positions, builder, payload_buf, parents_buf): (
       &[FreshItem],
       &mut usize,
       &PositionMap,
-      &mut Index,
+      &mut SortedRunBuilder,
       &mut Vec<u8>,
       &mut Vec<u64>,
     ),
@@ -803,12 +872,12 @@ impl Repository {
         .object(&item.id)
         .ok_or(StoreRefused::Unreadable { id: item.id })?;
       let (content, pack) = self.stored_for_row(store, push, &item.id)?;
-      self.rows_of(
+      self.object_row_of(
         store,
         push,
         positions,
         (item, content, held.len, pack),
-        (fork, payload_buf, parents_buf),
+        (builder, payload_buf, parents_buf),
       )?;
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
@@ -816,14 +885,14 @@ impl Repository {
     Ok(ran)
   }
 
-  /// Inserts `object`'s rows into `fork`: its object row, with a commit's part, and its position row.
-  fn rows_of(
+  /// Streams `object`'s `b'o'` object row (with its pack, commit, or tag metadata) into `builder`.
+  fn object_row_of(
     &self,
     store: &mut ContentStore,
     push: &Push,
     positions: &PositionMap,
     (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
-    (fork, payload_buf, parents_buf): (&mut Index, &mut Vec<u8>, &mut Vec<u64>),
+    (builder, payload_buf, parents_buf): (&mut SortedRunBuilder, &mut Vec<u8>, &mut Vec<u64>),
   ) -> Result<(), StoreRefused> {
     let FreshItem { id, kind, position } = object;
     let pack = match offset {
@@ -850,7 +919,7 @@ impl Repository {
     rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload_buf);
     let key = rows::object_key(&id);
     let contents = [content];
-    fork.insert(
+    builder.push(
       store,
       NewRow {
         key: &key,
@@ -858,17 +927,103 @@ impl Repository {
         payload: payload_buf,
       },
     )?;
-    let key = rows::position_key(position);
-    fork.insert(
+    Ok(())
+  }
+}
+
+/// Transitions [`Step::Rows`] to [`Step::PositionRows`] (dropping object-row scratch buffers),
+/// or directly to [`Step::Sealing`] when `fresh` is empty.
+fn transition_after_object_rows(step: &mut Step) -> Result<BatchOutcome, StoreRefused> {
+  let Step::Rows {
+    base,
+    kinds,
+    fresh,
+    positions,
+    fork,
+    builder,
+    ..
+  } = core::mem::replace(step, Step::Ended)
+  else {
+    return Ok(BatchOutcome::Ended);
+  };
+  *step = if fresh.is_empty() {
+    Step::Sealing {
+      base,
+      kinds,
+      positions,
+      fork,
+      builder,
+    }
+  } else {
+    Step::PositionRows {
+      base,
+      kinds,
+      fresh,
+      cursor: PositionCursor::default(),
+      positions,
+      fork,
+      builder,
+    }
+  };
+  Ok(BatchOutcome::Transitioned)
+}
+
+/// Executes up to `stride` `b'p'` position-row streaming units in ascending position order, then
+/// eagerly drops `fresh` and transitions to [`Step::Sealing`].
+fn position_rows_batch(
+  store: &mut ContentStore,
+  step: &mut Step,
+  stride: usize,
+) -> Result<BatchOutcome, StoreRefused> {
+  let Step::PositionRows {
+    kinds,
+    fresh,
+    cursor,
+    builder,
+    ..
+  } = step
+  else {
+    return Ok(BatchOutcome::Ended);
+  };
+  let mut ran = 0usize;
+  while ran < stride {
+    let Some((item, next_cursor)) = cursor.peek_next(fresh, kinds) else {
+      break;
+    };
+    let key = rows::position_key(item.position);
+    builder.push(
       store,
       NewRow {
         key: &key,
         contents: &[],
-        payload: id.as_bytes(),
+        payload: item.id.as_bytes(),
       },
     )?;
-    Ok(())
+    *cursor = next_cursor;
+    ran = ran.saturating_add(1);
   }
+  if ran > 0 {
+    return Ok(BatchOutcome::Worked(ran));
+  }
+  let Step::PositionRows {
+    base,
+    kinds,
+    positions,
+    fork,
+    builder,
+    ..
+  } = core::mem::replace(step, Step::Ended)
+  else {
+    return Ok(BatchOutcome::Ended);
+  };
+  *step = Step::Sealing {
+    base,
+    kinds,
+    positions,
+    fork,
+    builder,
+  };
+  Ok(BatchOutcome::Transitioned)
 }
 
 /// Computes each kind's starting position run from `base` and per-kind counts (A-639: by type,
@@ -949,6 +1104,7 @@ fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, Store
       run
     })
     .collect();
+  let expected_rows = crate::to_u64(fresh.len()).saturating_mul(ROWS_PER_OBJECT);
   *step = Step::Rows {
     base,
     kinds,
@@ -956,30 +1112,30 @@ fn positions_batch(step: &mut Step, stride: usize) -> Result<BatchOutcome, Store
     at: 0,
     positions,
     fork,
+    builder: SortedRunBuilder::new(expected_rows),
     payload_buf: Vec::new(),
     parents_buf: Vec::new(),
   };
   Ok(BatchOutcome::Transitioned)
 }
 
-/// One unit of [`Step::Sealing`]: seals one table of the fork's tail, publishing [`Staged`] when
-/// finished.
+/// One unit of [`Step::Sealing`]: flushes the final buffered table of `builder` into `fork` and
+/// publishes [`Staged`].
 fn sealing_step(
   store: &mut ContentStore,
   push: &mut Push,
   step: &mut Step,
 ) -> Result<BatchOutcome, StoreRefused> {
-  let Step::Sealing { fork, .. } = step else {
+  let Step::Sealing { fork, builder, .. } = step else {
     return Ok(BatchOutcome::Ended);
   };
-  if !fork.seal_step(store)? {
-    return Ok(BatchOutcome::Transitioned);
-  }
+  builder.finish_into(fork, store)?;
   let Step::Sealing {
     base,
     kinds,
     positions,
     fork,
+    ..
   } = core::mem::replace(step, Step::Ended)
   else {
     return Ok(BatchOutcome::Ended);
@@ -991,4 +1147,559 @@ fn sealing_step(
     kinds,
   });
   Ok(BatchOutcome::Ended)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::convert::Infallible;
+
+  use slates_vcs::{ContentRefused, ContentStore, Index, IndexRefused, NewRow};
+
+  use super::super::super::hook_view::Quantum;
+  use super::super::super::learn::Clock;
+  use super::super::super::push::{Incoming, Push};
+  use super::super::super::rows;
+  use super::super::{Repository, StoreRefused};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+
+  /// Shape: small window so a ~30-object multi-kind push spans 12+ tables.
+  const TEST_WINDOW: usize = 256;
+
+  /// Shape: ample test store budget for staging oracle and abandon checks.
+  const TEST_BUDGET: u64 = 16 << 20;
+
+  /// Deterministic monotonic test clock advancing 1 ns per call.
+  struct StepClock(u64);
+
+  impl Clock for StepClock {
+    fn now_ns(&mut self) -> u64 {
+      let now = self.0;
+      self.0 = self.0.saturating_add(1);
+      now
+    }
+  }
+
+  /// One generated git object (kind, id, raw bytes) for multi-kind staging fixtures.
+  #[derive(Clone)]
+  struct FixtureObject {
+    kind: Kind,
+    id: ObjectId,
+    bytes: Vec<u8>,
+  }
+
+  /// Creates one raw git object of `kind` with `bytes`.
+  fn make_object(kind: Kind, bytes: Vec<u8>) -> FixtureObject {
+    let id = name_of(ObjectFormat::Sha1, kind, &bytes).unwrap();
+    FixtureObject { kind, id, bytes }
+  }
+
+  /// Builds a multi-kind object set (blobs, trees, root + child + merge commits, annotated tags)
+  /// large enough to span 12+ 256-byte tables.
+  fn multi_kind_fixture(
+    tag_prefix: &str,
+    blob_count: usize,
+    parent: Option<ObjectId>,
+  ) -> Vec<FixtureObject> {
+    let mut objects = Vec::new();
+    let mut tree_bytes = Vec::new();
+    for idx in 0..blob_count {
+      let blob = make_object(
+        Kind::Blob,
+        format!("{tag_prefix}-blob-{idx:04}\n").into_bytes(),
+      );
+      tree_bytes.extend_from_slice(format!("100644 f{idx:04}.txt\0").as_bytes());
+      tree_bytes.extend_from_slice(blob.id.as_bytes());
+      objects.push(blob);
+    }
+    let tree = make_object(Kind::Tree, tree_bytes);
+    let root_parent = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+    let c0 = make_object(
+      Kind::Commit,
+      format!(
+        "tree {}\n{root_parent}author A <a@e> 100 +0000\ncommitter A <a@e> 100 +0000\n\n{tag_prefix}-c0\n",
+        tree.id
+      )
+      .into_bytes(),
+    );
+    let c1 = make_object(
+      Kind::Commit,
+      format!(
+        "tree {}\nparent {}\nauthor A <a@e> 101 +0000\ncommitter A <a@e> 101 +0000\n\n{tag_prefix}-c1\n",
+        tree.id, c0.id
+      )
+      .into_bytes(),
+    );
+    let merge = make_object(
+      Kind::Commit,
+      format!(
+        "tree {}\nparent {}\nparent {}\nauthor A <a@e> 102 +0000\ncommitter A <a@e> 102 +0000\n\n{tag_prefix}-m\n",
+        tree.id, c0.id, c1.id
+      )
+      .into_bytes(),
+    );
+    let tag = make_object(
+      Kind::Tag,
+      format!(
+        "object {}\ntype commit\ntag {tag_prefix}-v1\ntagger A <a@e> 103 +0000\n\nannotated\n",
+        merge.id
+      )
+      .into_bytes(),
+    );
+    objects.extend([tree, c0, c1, merge, tag]);
+    objects
+  }
+
+  /// Admits `objects` into a fresh `Push` using loose quarantine objects.
+  fn admit_objects(store: &mut ContentStore, repo: &Repository, objects: &[FixtureObject]) -> Push {
+    let mut push = Push::new(ObjectFormat::Sha1);
+    let naming = repo.naming();
+    for object in objects {
+      push
+        .admit::<_, Infallible>(
+          store,
+          &naming,
+          Incoming {
+            kind: object.kind,
+            claimed: Some(object.id),
+            content: &object.bytes,
+            depth: 0,
+          },
+        )
+        .unwrap();
+    }
+    push
+  }
+
+  /// Admits `objects` into a fresh pack-placed `Push` exercising the `rows_placed_batch` fast path.
+  fn admit_packed_objects(store: &mut ContentStore, objects: &[FixtureObject]) -> Push {
+    let pack = crate::pack::of_whole(
+      ObjectFormat::Sha1,
+      objects.iter().map(|o| (o.kind, o.bytes.as_slice())),
+    )
+    .unwrap();
+    let mut push = Push::new(ObjectFormat::Sha1);
+    push.extend_pack(store, &pack).unwrap();
+    for (idx, object) in objects.iter().enumerate() {
+      let offset = 12u64 + u64::try_from(idx).unwrap() * 32;
+      let incoming = Incoming {
+        kind: object.kind,
+        claimed: Some(object.id),
+        content: &object.bytes,
+        depth: 0,
+      };
+      push
+        .admit_placed_named_with_entry::<Infallible>(
+          store,
+          (incoming, offset),
+          object.id,
+          (24, 0x1357_2468 + u32::try_from(idx).unwrap(), None),
+        )
+        .unwrap();
+    }
+    push
+  }
+
+  /// Resolves `(content, Option<PackedRow>)` for the reference oracle from either loose or packed storage.
+  fn oracle_storage_of(
+    repo: &Repository,
+    store: &ContentStore,
+    push: &Push,
+    positions: &super::PositionMap,
+    id: &ObjectId,
+  ) -> (slates_vcs::ContentId, Option<rows::PackedRow>) {
+    match push.stored(id).unwrap() {
+      super::StoredAt::Whole(content) => (content, None),
+      super::StoredAt::InPack(place) => {
+        let entry = push.entry_of(store, id).unwrap().unwrap();
+        let base = entry
+          .base
+          .map(|base| repo.position_of(store, positions, &base).unwrap());
+        (
+          place.pack,
+          Some(rows::PackedRow {
+            offset: place.offset,
+            len: entry.raw_len,
+            crc: entry.crc,
+            base,
+          }),
+        )
+      }
+    }
+  }
+
+  /// Reference oracle: builds a fork from `repo`'s index using `Index::insert` + `Index::seal_all`
+  /// on the exact same fresh objects and assigned positions as `staged`.
+  fn build_reference_fork(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &Push,
+    staged: &super::super::super::push::Staged,
+  ) -> Index {
+    let mut ref_fork = repo.index.fork(store).unwrap();
+    let mut ids: Vec<ObjectId> = staged.positions.keys().copied().collect();
+    ids.sort();
+    let mut payload_buf = Vec::new();
+    let mut parents_buf = Vec::new();
+    for id in ids {
+      let position = staged.positions[&id];
+      let held = push.object(&id).unwrap();
+      let kind = super::kind_of(held.number).unwrap();
+      let (content, pack) = oracle_storage_of(repo, store, push, &staged.positions, &id);
+      let tag_target = (kind == Kind::Tag)
+        .then(|| push.tag_target(&id))
+        .flatten()
+        .and_then(|target| repo.position_of(store, &staged.positions, &target).ok());
+      let commit = repo
+        .commit_parts_into(
+          store,
+          push,
+          &staged.positions,
+          (&id, kind),
+          &mut parents_buf,
+        )
+        .unwrap()
+        .map(|(tree, date, generation)| (tree, date, generation, parents_buf.as_slice()));
+      rows::encode_parts_into(
+        (kind, held.len, position),
+        pack,
+        commit,
+        tag_target,
+        &mut payload_buf,
+      );
+      let obj_key = rows::object_key(&id);
+      ref_fork
+        .insert(
+          store,
+          NewRow {
+            key: &obj_key,
+            contents: &[content],
+            payload: &payload_buf,
+          },
+        )
+        .unwrap();
+      let pos_key = rows::position_key(position);
+      ref_fork
+        .insert(
+          store,
+          NewRow {
+            key: &pos_key,
+            contents: &[],
+            payload: id.as_bytes(),
+          },
+        )
+        .unwrap();
+    }
+    ref_fork.seal_all(store).unwrap();
+    ref_fork
+  }
+
+  /// Drives `repo.stage_turn` to completion with `quantum_ns` and returns the turn count.
+  fn drive_to_end(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &mut Push,
+    quantum_ns: u64,
+  ) -> usize {
+    let mut staging = repo.sealing(store, push).unwrap();
+    let mut clock = StepClock(0);
+    let mut turns = 0usize;
+    loop {
+      turns += 1;
+      if repo
+        .stage_turn(
+          store,
+          push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: quantum_ns,
+          },
+        )
+        .unwrap()
+      {
+        assert!(staging.is_ended());
+        return turns;
+      }
+    }
+  }
+
+  /// Stages `objects` on top of an optional `seed` push and returns `(repo, store, push, ref_fork)`.
+  fn stage_and_build_oracle(
+    seed: Option<&[FixtureObject]>,
+    objects: &[FixtureObject],
+    quantum_ns: u64,
+  ) -> (Repository, ContentStore, Push, Index) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    if let Some(seed_objs) = seed {
+      let mut seed_push = admit_objects(&mut store, &repo, seed_objs);
+      drive_to_end(&mut repo, &mut store, &mut seed_push, u64::MAX);
+      let tip = seed_objs
+        .iter()
+        .rev()
+        .find(|o| o.kind == Kind::Commit)
+        .unwrap()
+        .id;
+      let mv = repo.admit(&store, &seed_push, 1, Some(tip)).unwrap();
+      repo.commit(&mut store, &mut seed_push, &[mv]).unwrap();
+    }
+    let mut push = admit_objects(&mut store, &repo, objects);
+    drive_to_end(&mut repo, &mut store, &mut push, quantum_ns);
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    push.set_staged(staged);
+    (repo, store, push, ref_fork)
+  }
+
+  /// Asserts exact byte-for-byte parity between the staged streaming fork and `ref_fork`, plus
+  /// non-vacuity (`streamed_rows == expected_rows`, `lookups == 0`).
+  fn assert_staged_matches_oracle(
+    store: &ContentStore,
+    staged: &super::super::super::push::Staged,
+    ref_fork: &Index,
+    expected_rows: u64,
+    min_tables: u64,
+  ) {
+    assert!(staged.fork.fences() >= min_tables);
+    assert_eq!(
+      (
+        staged.fork.run_tables(),
+        staged.fork.rows(),
+        staged.fork.fences(),
+        staged.fork.counters().streamed_rows,
+        staged.fork.counters().lookups,
+      ),
+      (
+        ref_fork.run_tables(),
+        ref_fork.rows(),
+        ref_fork.fences(),
+        expected_rows,
+        0,
+      )
+    );
+    let streamed_rows: Vec<_> = staged
+      .fork
+      .iter(store)
+      .map(|r| (r.key().to_vec(), r.body().to_vec()))
+      .collect();
+    let ref_rows: Vec<_> = ref_fork
+      .iter(store)
+      .map(|r| (r.key().to_vec(), r.body().to_vec()))
+      .collect();
+    assert_eq!(streamed_rows, ref_rows);
+  }
+
+  /// Releases `ref_fork`, `push`, and `repo` and verifies `store` is completely empty.
+  fn cleanup_oracle_run(repo: Repository, mut store: ContentStore, push: Push, ref_fork: Index) {
+    ref_fork.release(&mut store).unwrap();
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert_eq!(
+      (store.is_empty(), store.used(), store.charged()),
+      (true, 0, 0)
+    );
+  }
+
+  /// A-722, §4.17.2. Do: stage a multi-kind pack-placed push (`rows_placed_batch` hot path) and a
+  /// single-object push through `SortedRunBuilder` and compare against the reference `insert` +
+  /// `seal_all` oracle. Expect: exact byte-for-byte table `ContentId`, fence, row, and budget
+  /// parity with `lookups == 0` and zero leaks on release.
+  #[test]
+  fn staging_pack_placed_stream_matches_reference_oracle_and_single_object() {
+    let packed = multi_kind_fixture("pack", 26, None);
+    let expected_rows = u64::try_from(packed.len() * 2).unwrap();
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_packed_objects(&mut store, &packed);
+    drive_to_end(&mut repo, &mut store, &mut push, u64::MAX);
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 12);
+    push.set_staged(staged);
+    cleanup_oracle_run(repo, store, push, ref_fork);
+
+    // Single-object, single-table push.
+    let single = vec![make_object(Kind::Blob, b"only-blob\n".to_vec())];
+    let (repo_s, store_s, push_s, ref_s) = stage_and_build_oracle(None, &single, 0);
+    assert_staged_matches_oracle(&store_s, push_s.staged().unwrap(), &ref_s, 2, 1);
+    assert_eq!(push_s.staged().unwrap().fork.fences(), 1);
+    cleanup_oracle_run(repo_s, store_s, push_s, ref_s);
+  }
+
+  /// A-722, §4.17.2. Do: stage a multi-kind (Commit + Tree + Blob + Tag) push spanning 12+ tables
+  /// under both full-quantum and `quantum.ns == 0` unit stepping, then stage an incremental push
+  /// over an existing repository (mixing duplicate + fresh objects across all 4 kinds) and an
+  /// empty-fresh push. Expect: exact byte-for-byte table `ContentId`, fence, row, and budget
+  /// parity with the reference `insert` + `seal_all` oracle, with `lookups == 0`.
+  #[test]
+  fn staging_sorted_stream_matches_reference_oracle_across_modes_and_incremental() {
+    let initial = multi_kind_fixture("init", 26, None);
+    let expected_init_rows = u64::try_from(initial.len() * 2).unwrap();
+
+    // 1. Full quantum vs reference oracle.
+    let (repo_full, store_full, push_full, ref_full) =
+      stage_and_build_oracle(None, &initial, u64::MAX);
+    let staged_full = push_full.staged().unwrap();
+    assert_staged_matches_oracle(&store_full, staged_full, &ref_full, expected_init_rows, 12);
+    let full_tables = staged_full.fork.run_tables();
+    cleanup_oracle_run(repo_full, store_full, push_full, ref_full);
+
+    // 2. Unit-stepped (`quantum.ns == 0`) vs reference oracle and full-quantum tables.
+    let (repo_unit, store_unit, push_unit, ref_unit) = stage_and_build_oracle(None, &initial, 0);
+    let staged_unit = push_unit.staged().unwrap();
+    assert_staged_matches_oracle(&store_unit, staged_unit, &ref_unit, expected_init_rows, 12);
+    assert_eq!(staged_unit.fork.run_tables(), full_tables);
+    cleanup_oracle_run(repo_unit, store_unit, push_unit, ref_unit);
+
+    // 3. Incremental push (some duplicate objects + fresh multi-kind objects) vs reference oracle.
+    let seed_tip = initial
+      .iter()
+      .rev()
+      .find(|o| o.kind == Kind::Commit)
+      .unwrap()
+      .id;
+    let mut inc = multi_kind_fixture("inc", 12, Some(seed_tip));
+    let expected_inc_rows = u64::try_from(inc.len() * 2).unwrap();
+    inc.extend_from_slice(&initial[..4]);
+    let (repo_inc, store_inc, push_inc, ref_inc) = stage_and_build_oracle(Some(&initial), &inc, 0);
+    assert_staged_matches_oracle(
+      &store_inc,
+      push_inc.staged().unwrap(),
+      &ref_inc,
+      expected_inc_rows,
+      18,
+    );
+    cleanup_oracle_run(repo_inc, store_inc, push_inc, ref_inc);
+
+    // 4. Empty-fresh push (all objects already indexed) produces zero new runs.
+    let (repo_dup, store_dup, push_dup, ref_dup) =
+      stage_and_build_oracle(Some(&initial), &initial[..3], 0);
+    assert_staged_matches_oracle(&store_dup, push_dup.staged().unwrap(), &ref_dup, 0, 12);
+    cleanup_oracle_run(repo_dup, store_dup, push_dup, ref_dup);
+  }
+
+  /// Steps a fresh staging for `stop_after` unit turns, abandons it, and verifies zero store leaks.
+  fn assert_abandon_after_turns(objects: &[FixtureObject], stop_after: usize) -> bool {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_objects(&mut store, &repo, objects);
+    let before = (store.used(), store.charged(), store.census());
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    let mut clock = StepClock(0);
+    let mut ended = false;
+    for _ in 0..stop_after {
+      if repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: 0,
+          },
+        )
+        .unwrap()
+      {
+        ended = true;
+        break;
+      }
+    }
+    staging.abandon(&mut store).unwrap();
+    if !ended {
+      assert_eq!(
+        (store.used(), store.charged(), store.census()),
+        before,
+        "abandon after {stop_after} turns leaked store state"
+      );
+    }
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert_eq!(
+      (store.is_empty(), store.used(), store.charged()),
+      (true, 0, 0)
+    );
+    ended
+  }
+
+  /// A-722, §4.17.2. Do: abandon a multi-kind, multi-table staging at every single unit turn from
+  /// `0` through completion (covering `Generations`, `Packing`, `Forking`, `Fresh`, `Positions`,
+  /// `Rows` mid-table and post-flush, `PositionRows` mid-table and post-flush, and `Sealing`).
+  /// Expect: every abandoned turn restores exact pre-staging `ContentStore` holds and charges.
+  #[test]
+  fn staging_abandon_at_every_unit_turn_releases_all_tables_and_holds() {
+    let objects = multi_kind_fixture("abnd", 10, None);
+    let mut turn = 0usize;
+    while !assert_abandon_after_turns(&objects, turn) {
+      turn += 1;
+    }
+    assert!(
+      turn > objects.len() * 3,
+      "must traverse every staging phase"
+    );
+  }
+
+  /// Advances staging until `at_step(&staging.step)` holds, tightens budget to `store.used()`,
+  /// asserts `OverBudget` refusal on the next turn, and confirms zero leaked holds or charges.
+  fn assert_over_budget_at_phase(objects: &[FixtureObject], at_step: fn(&super::Step) -> bool) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_objects(&mut store, &repo, objects);
+    let before = (store.used(), store.charged(), store.census());
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    let mut clock = StepClock(0);
+    while !at_step(&staging.step) {
+      assert!(
+        !repo
+          .stage_turn(
+            &mut store,
+            &mut push,
+            &mut staging,
+            Quantum {
+              clock: &mut clock,
+              ns: 0,
+            },
+          )
+          .unwrap()
+      );
+    }
+    store.set_budget(store.used());
+    let err = repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut clock,
+          ns: 0,
+        },
+      )
+      .unwrap_err();
+    assert!(matches!(
+      err,
+      StoreRefused::Index(IndexRefused::Content(ContentRefused::OverBudget { .. }))
+    ));
+    assert!(staging.is_ended());
+    assert_eq!((store.used(), store.charged(), store.census()), before);
+    store.set_budget(TEST_BUDGET);
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert!(store.is_empty());
+  }
+
+  /// A-722, §4.2. Do: exhaust store budget mid-`Rows` (after flushing tables), mid-`PositionRows`,
+  /// and at `Sealing`. Expect: typed `OverBudget` refusal, staging marked ended, and zero leaked
+  /// holds or charges in `ContentStore`.
+  #[test]
+  fn staging_mid_stream_over_budget_refuses_and_leaves_zero_leaks() {
+    let objects = multi_kind_fixture("oob", 10, None);
+    assert_over_budget_at_phase(
+      &objects,
+      |step| matches!(step, super::Step::Rows { at, .. } if *at == 6),
+    );
+    assert_over_budget_at_phase(
+      &objects,
+      |step| matches!(step, super::Step::PositionRows { cursor, .. } if cursor.kind_at > 0),
+    );
+    assert_over_budget_at_phase(&objects, |step| matches!(step, super::Step::Sealing { .. }));
+  }
 }
