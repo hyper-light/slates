@@ -2305,6 +2305,9 @@ impl Repository {
         return Err(refused);
       }
     }
+    if from.is_none() {
+      self.count(|counters| counters.bases_found = counters.bases_found.saturating_add(1));
+    }
     *from = Some(StagedBase::Committed(green, at));
     Ok(movement)
   }

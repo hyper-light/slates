@@ -2421,7 +2421,7 @@ fn t_a722_p4_a_move_admitted_over_many_turns_is_the_one_its_append_lands() {
       }
       (sealed, built, turns)
     });
-    let kept = sealed.prepared.len();
+    let kept = sealed.prepared_len();
     let changes = vec![BranchChange::Update {
       green: root,
       work: built,
@@ -2430,7 +2430,7 @@ fn t_a722_p4_a_move_admitted_over_many_turns_is_the_one_its_append_lands() {
     appended_awaited(repository, changes, (&mut sealed, &moves))
       .await
       .expect("appended");
-    let left = sealed.prepared.len();
+    let left = sealed.prepared_len();
     on_state(|state| {
       sealed.abandon(state);
       let head = state
@@ -4045,7 +4045,11 @@ fn seal_pack_push_on_shard(
     moves: Vec::new(),
     keyed: Vec::new(),
     objects: RecordWriter::default(),
-    prepared: Vec::new(),
+    prepared_by_slot: std::collections::HashMap::new(),
+    unslotted_prepared: Vec::new(),
+    pending_slots: Vec::new(),
+    admitted_meta: None,
+    committed_slots: std::collections::HashMap::new(),
     admission_seen: slates_git::away::WaitOnce::default(),
     restage_seen: slates_git::away::WaitOnce::default(),
     named: None,
@@ -4233,7 +4237,11 @@ fn assert_corrupt_non_away_pack_fails_without_wait(
     moves: Vec::new(),
     keyed: Vec::new(),
     objects: RecordWriter::default(),
-    prepared: Vec::new(),
+    prepared_by_slot: std::collections::HashMap::new(),
+    unslotted_prepared: Vec::new(),
+    pending_slots: Vec::new(),
+    admitted_meta: None,
+    committed_slots: std::collections::HashMap::new(),
     admission_seen: slates_git::away::WaitOnce::default(),
     restage_seen: slates_git::away::WaitOnce::default(),
     named: None,

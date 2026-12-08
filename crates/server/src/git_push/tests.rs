@@ -8669,7 +8669,7 @@ struct PauseReadyOnce<'j> {
 }
 
 impl slates_git::receive::Judge for PauseReadyOnce<'_> {
-  type Accepted = slates_git::receive::works::Entry;
+  type Accepted = super::AcceptedEntry;
 
   fn rank(
     &mut self,
@@ -9323,12 +9323,12 @@ fn t_a727_d1a3_a_crash_left_attempts_holds_resolve_by_the_repositorys_records() 
 const NEW_REFS: usize = 5;
 
 /// A push of [`NEW_REFS`] new refs to repository `name` on an audit shard, each a tag at one commit, its first command
-/// asking `capabilities`: its reasons, and what the landing counted most of the creates one step made itself and of one
-/// step's time.
+/// asking `capabilities`: its reasons, what the landing counted most of the creates one step made itself, one step's
+/// time, and intra-batch A-850 base hits.
 fn landing_counts_of_a_push_of_new_refs(
   name: &'static str,
   capabilities: &'static [u8],
-) -> (Vec<Vec<u8>>, u64, u64) {
+) -> (Vec<Vec<u8>>, u64, u64, u64) {
   on_stored_shard_awaited([name], move |[repository]| async move {
     let (head, objects) = flat_commit(1, "a tagged commit", None);
     let head = head.to_string();
@@ -9348,30 +9348,32 @@ fn landing_counts_of_a_push_of_new_refs(
         reasons(&received),
         count(crate::repository::push::LANDING_STEP_CREATES),
         count(crate::repository::push::LANDING_STEP_NS),
+        count(crate::vcs_store::INTRA_BATCH_BASES_HIT),
       )
     })
   })
 }
 
-/// Wave 10 batched non-atomic creates (preserving A-850): the first tag anchors the newly-pushed
-/// commit in `git.repository` so every subsequent sibling tag shares it as its A-850 base, and the
-/// remaining `NEW_REFS - 1` sibling tags commit together in one batched `push_sealed` transaction;
-/// with `atomic`, all five land in one step. Do: push five new tags at one commit to a fresh
-/// repository without `atomic`, then again to another with `atomic`. Expect: every ref `ok` in
-/// both, `NEW_REFS - 1` creates in the batched non-atomic landing step, `NEW_REFS` in the atomic
-/// landing step, and each step's time counted.
+/// Wave 12-C batched non-atomic creates (preserving A-850 via cooperative intra-batch `StagedBase`):
+/// all `NEW_REFS` tags at one commit batch together in one `push_sealed` landing step, with the
+/// `NEW_REFS - 1` sibling tags resolving their A-850 base to the first staged tag; with `atomic`,
+/// all five land in one step too. Do: push five new tags at one commit to a fresh repository
+/// without `atomic`, then again to another with `atomic`. Expect: every ref `ok` in both,
+/// `NEW_REFS` creates in both landing steps, `INTRA_BATCH_BASES_HIT == NEW_REFS - 1` in the
+/// batched non-atomic push, and each step's time counted.
 #[test]
 fn a_push_of_new_refs_counts_the_creates_its_landing_step_made_and_the_steps_time() {
   let all = u64::try_from(NEW_REFS).unwrap();
-  let batched_siblings = u64::try_from(NEW_REFS - 1).unwrap();
-  let (said, creates, took) = landing_counts_of_a_push_of_new_refs("landing-counts", CAPABILITIES);
+  let intra_siblings = u64::try_from(NEW_REFS - 1).unwrap();
+  let (said, creates, took, intra_hits) =
+    landing_counts_of_a_push_of_new_refs("landing-counts", CAPABILITIES);
   assert_eq!(said, vec![b"ok".to_vec(); NEW_REFS]);
   assert_eq!(
-    (creates, took > 0),
-    (batched_siblings, true),
-    "sibling non-atomic creates after the anchor commit batch into one landing step, timed"
+    (creates, took > 0, intra_hits),
+    (all, true, intra_siblings),
+    "all non-atomic creates batch into one landing step with NEW_REFS - 1 intra-batch A-850 base hits, timed"
   );
-  let (said, creates, took) = landing_counts_of_a_push_of_new_refs("landing-atomic", ATOMIC);
+  let (said, creates, took, _) = landing_counts_of_a_push_of_new_refs("landing-atomic", ATOMIC);
   assert_eq!(said, vec![b"ok".to_vec(); NEW_REFS]);
   assert_eq!((creates, took > 0), (all, true), "all in one step, timed");
 }

@@ -938,6 +938,7 @@ mod w12c_tests {
       })
     );
     // Valid same-commit prior move accepted.
+    assert_eq!(repo.counters().bases_found, 0);
     let prior = [(100, 0, c1)];
     let ok_dup = repo
       .based_with_prior(&store, &push, m_dup, Some((100, 0)), &prior)
@@ -948,6 +949,17 @@ mod w12c_tests {
       .based_with_prior(&store, &push, m2, Some((100, 0)), &prior)
       .expect("child ok");
     assert_eq!(ok_child.base(), Some((100, 0)));
+    assert_eq!(
+      repo.counters().bases_found,
+      2,
+      "based_with_prior must bump bases_found when installing a base onto an unbased replay move"
+    );
+    // Re-basing an already-based move must not double-count bases_found.
+    let ok_rebased = repo
+      .based_with_prior(&store, &push, ok_child, Some((100, 0)), &prior)
+      .expect("rebase ok");
+    assert_eq!(ok_rebased.base(), Some((100, 0)));
+    assert_eq!(repo.counters().bases_found, 2);
     // Higher-generation prior move (`c2` as base for `c1`) must refuse!
     let bad_order = [(102, 0, c2)];
     assert_eq!(
