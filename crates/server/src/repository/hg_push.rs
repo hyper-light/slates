@@ -6568,11 +6568,11 @@ fn entry_shares_retained_window(
       if content
         .object_layout(identity)
         .iter()
-        .any(|(window, _)| windows.contains(window))
+        .any(|(window, _)| windows.contains(&content.root_of(window)))
       {
         return true;
       }
-    } else if windows.contains(identity) {
+    } else if windows.contains(&content.root_of(identity)) {
       return true;
     }
   }
@@ -6637,8 +6637,38 @@ fn filter_tip_retained(
   release
 }
 
+/// Collects unique resolved `Form::Window` identities of `entry` not already in `protected`,
+/// along with their combined unique window byte length (`ContentStore::len_of`).
+fn entry_unique_new_windows(
+  content: &slates_vcs::ContentStore,
+  entry: &slates_hg::filerev::FileContents,
+  protected: &HashSet<slates_vcs::ContentId>,
+) -> (Vec<slates_vcs::ContentId>, u64) {
+  let mut added = Vec::new();
+  let mut added_set = HashSet::new();
+  let mut bytes = 0_u64;
+  for identity in entry.identities() {
+    let mut visit = |window: slates_vcs::ContentId| {
+      let resolved = content.root_of(&window);
+      if !protected.contains(&resolved) && added_set.insert(resolved) {
+        bytes = bytes.saturating_add(content.len_of(&resolved).unwrap_or(0));
+        added.push(resolved);
+      }
+    };
+    if content.form(identity) == Some(slates_vcs::Form::List) {
+      for (window, _) in content.object_layout(identity) {
+        visit(window);
+      }
+    } else {
+      visit(*identity);
+    }
+  }
+  (added, bytes)
+}
+
 /// Selects trailing manifest windows from `contents` strictly within `keep_budget` when no active
-/// `Intake` fork is attached (used by direct `release_older_manifests_with_pool` tests).
+/// `Intake` fork is attached (used by direct `release_older_manifests_with_pool` tests), using
+/// unique-window byte accounting and stopping on overflow.
 fn select_trailing_manifest_windows(
   content: &slates_vcs::ContentStore,
   contents: &[slates_hg::filerev::FileContents],
@@ -6651,11 +6681,12 @@ fn select_trailing_manifest_windows(
     .rev()
     .filter(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
   {
-    let bytes = entry_content_bytes(content, entry);
-    if retained_bytes == 0 || retained_bytes.saturating_add(bytes) <= keep_budget {
-      retained_bytes = retained_bytes.saturating_add(bytes);
-      record_entry_windows(content, entry, &mut protected);
+    let (new_windows, bytes) = entry_unique_new_windows(content, entry, &protected);
+    if retained_bytes.saturating_add(bytes) > keep_budget {
+      break;
     }
+    retained_bytes = retained_bytes.saturating_add(bytes);
+    protected.extend(new_windows);
   }
   protected
 }
@@ -10615,6 +10646,18 @@ mod tip_residency_tests {
         0,
         "hottest repo's tip manifest windows must stay resident"
       );
+      assert!(
+        read_counter(super::super::hg_run::TIP_RESIDENCY_LRU_EVICTIONS) > 0,
+        "non-vacuity: shard LRU eviction counter must move"
+      );
+      assert!(
+        read_counter(super::super::hg_run::TIP_RESIDENCY_EVICT_QUEUED_MOST) > 0,
+        "non-vacuity: peak queued tip eviction counter must move"
+      );
+      assert!(
+        read_counter(super::super::hg_run::TIP_RESIDENCY_BYTES) > 0,
+        "non-vacuity: peak protected tip residency bytes counter must move"
+      );
     });
   }
 
@@ -10696,6 +10739,155 @@ mod tip_residency_tests {
         0,
         "incremental push on Branch A must incur zero begun_work log reads"
       );
+    });
+  }
+
+  /// W12-A1a R2 P1 Blocker #1 red-first test: dropping `let_go_committed` right at its first
+  /// `yield_now().await` after `refresh_tip_residency` LRU-evicts repo A must NOT permanently leak
+  /// repo A's evicted tip windows in `ContentStore`.
+  #[test]
+  fn let_go_committed_cancellation_does_not_leak_evicted_tip_windows() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let shard_cap: u64 = 10 * 1024;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(shard_cap));
+      let repo_a = create_hg_repo("w12-a1a-cancel-repo-a").await;
+      let repo_b = create_hg_repo("w12-a1a-cancel-repo-b").await;
+
+      // Build ~7 KiB manifest per repo (90 files * ~72B/line) so repo A + repo B > 10 KiB cap,
+      // forcing repo B's `refresh_tip_residency` to LRU-evict repo A.
+      let make_history = |prefix: &'static str| -> Vec<Made> {
+        let paths: Vec<&'static str> = (0..90)
+          .map(|idx| -> &'static str {
+            Box::leak(format!("{prefix}/pkg{}/file_name_{idx:03}.txt", idx / 10).into_boxed_str())
+          })
+          .collect();
+        let commits: Vec<Commit> = (0..90)
+          .map(|idx| {
+            (
+              prefix,
+              paths[idx],
+              b"v\n".as_slice(),
+              idx.checked_sub(1),
+              "default",
+            )
+          })
+          .collect();
+        history_of(&commits)
+      };
+
+      let made_a = make_history("ra");
+      let all_a: Vec<usize> = (0..made_a.len()).collect();
+      pushed_changegroup(repo_a, changegroup(&made_a, &all_a)).await;
+      let repo_a_windows = tip_manifest_windows(repo_a, &made_a[made_a.len() - 1].manifest.0);
+      assert!(
+        !repo_a_windows.is_empty(),
+        "non-vacuity: repo A tip windows"
+      );
+      assert!(
+        super::super::hg_run::tip_residency_holds_repo(repo_a),
+        "non-vacuity: repo A tracked in TipResidency"
+      );
+      assert_eq!(
+        inspect_windows(&repo_a_windows).1,
+        0,
+        "non-vacuity: repo A tip windows resident before repo B push"
+      );
+
+      // Push repo B and drop its future the exact poll `refresh_tip_residency` evicts repo A
+      // (while `let_go_committed` is parked at its first `yield_now().await`).
+      let made_b = make_history("rb");
+      let all_b: Vec<usize> = (0..made_b.len()).collect();
+      let part_b = changegroup(&made_b, &all_b);
+      let cancelled_mid_let_go = {
+        let mut push_fut = std::pin::pin!(pushed_changegroup(repo_b, part_b));
+        core::future::poll_fn(|cx| match push_fut.as_mut().poll(cx) {
+          core::task::Poll::Ready(()) => core::task::Poll::Ready(false),
+          core::task::Poll::Pending => {
+            if !super::super::hg_run::tip_residency_holds_repo(repo_a) {
+              core::task::Poll::Ready(true)
+            } else {
+              core::task::Poll::Pending
+            }
+          }
+        })
+        .await
+      };
+      assert!(
+        cancelled_mid_let_go,
+        "non-vacuity: push future must be dropped mid-let_go_committed after LRU eviction"
+      );
+
+      // Pump the shard so the detached cooperative drainer finishes all queued tip evictions.
+      for _ in 0..128 {
+        if inspect_windows(&repo_a_windows).1 == repo_a_windows.len() {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(0));
+      assert_eq!(
+        inspect_windows(&repo_a_windows).1,
+        repo_a_windows.len(),
+        "cancelling let_go_committed mid-drain must NOT permanently leak LRU-evicted repo A windows"
+      );
+    });
+  }
+
+  /// W12-A1a R2 P3 #1 test: `select_trailing_manifest_windows` strictly enforces `keep_budget`
+  /// (never bypassing for an oversized trailing entry), stops on overflow (`break`), and counts
+  /// shared windows once.
+  #[test]
+  fn select_trailing_manifest_windows_enforces_strict_budget_and_unique_windows() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let _repo = create_hg_repo("w12-a1a-trailing-budget").await;
+      let (w_old, w_mid, w_tip) = crate::state::with_state(|state| {
+        crate::vcs_store::within_budget(state, 1 << 20, |stores| {
+          let content = stores.content_mut().expect("content");
+          let w_old = content.put_object(&[b'a'; 600]).expect("old");
+          let w_mid = content.put_object(&[b'b'; 800]).expect("mid");
+          let w_tip = content.put_object(&[b'c'; 1000]).expect("tip");
+          (w_old, w_mid, w_tip)
+        })
+      })
+      .expect("put manifests");
+      let entry = |node_byte: u8, bytes: slates_vcs::ContentId| slates_hg::filerev::FileContents {
+        path: slates_hg::push::intake::MANIFEST_PATH.to_vec(),
+        node: [node_byte; 20],
+        bytes,
+        block: None,
+      };
+      // Contents: old (600B), mid (800B), dup-tip (shares w_tip, 0 new bytes), tip (1000B).
+      let contents = vec![
+        entry(1, w_old),
+        entry(2, w_mid),
+        entry(3, w_tip),
+        entry(4, w_tip),
+      ];
+      crate::state::with_state(|state| {
+        crate::vcs_store::lent_state(state, |state| {
+          let content = state.vcs_stores.content().expect("content");
+          // Budget < tip (500B < 1000B): strict cap retains nothing (no retained_bytes == 0 bypass!).
+          let too_small = super::select_trailing_manifest_windows(content, &contents, 500);
+          assert!(
+            too_small.is_empty(),
+            "oversized trailing manifest must not bypass keep_budget"
+          );
+          // Budget = 1000B: retains tip + dup-tip (0 additional unique bytes), breaks at mid (800B)
+          // without skipping past mid to grab old (600B).
+          let exact_tip = super::select_trailing_manifest_windows(content, &contents, 1000);
+          assert_eq!(exact_tip.len(), 1);
+          assert!(exact_tip.contains(&w_tip));
+          assert!(!exact_tip.contains(&w_mid));
+          assert!(!exact_tip.contains(&w_old));
+          // Budget = 1800B: retains tip (1000B) + dup-tip (+0B) + mid (+800B) = 1800B, breaks at old.
+          let tip_and_mid = super::select_trailing_manifest_windows(content, &contents, 1800);
+          assert_eq!(tip_and_mid.len(), 2);
+          assert!(tip_and_mid.contains(&w_tip));
+          assert!(tip_and_mid.contains(&w_mid));
+          assert!(!tip_and_mid.contains(&w_old));
+        });
+      })
+      .expect("verify trailing budget");
     });
   }
 }

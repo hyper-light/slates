@@ -1933,9 +1933,10 @@ fn a_submit_over_a_green_whose_repository_awaits_its_rebuild_is_refused_until_it
 /// `keep_landed`), rebuild the fixtures' repository as one push; leave it awaiting its rebuild, its store and texts gone
 /// (`test_store::awaiting_rebuild`); rebuild it as its successor does (`test_store::rebuilt_after_takeover`) and wait for
 /// the store to stand and its let-go to end. Expect: texts asked for identities the store never knew
-/// (`vcs_store.hg_replay_unknown_asked`), as many revisions let go again (`vcs_store.hg_brought_back_let_go`), and none
-/// of the rebuilt index's changelog, manifest or file objects held whole after (the empty window aside, never let go).
-/// Failing first: every one the rebuild brought back held, nothing let go.
+/// (`vcs_store.hg_replay_unknown_asked`), as many revisions let go again (`vcs_store.hg_brought_back_let_go`), zero
+/// file texts and zero non-tip changelog objects held whole after, and only the active open branch-head changelog and
+/// manifest delta chain retained within `segment_resident_bytes` (W12-A1a). Failing first: every one the rebuild brought
+/// back held, nothing let go.
 #[test]
 fn a_successors_rebuild_lets_go_the_texts_it_brought_back_once_it_lands() {
   let (_store, daemon) = crate::test_store::audit_daemon_stored();

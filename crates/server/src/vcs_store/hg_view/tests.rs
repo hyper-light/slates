@@ -285,8 +285,8 @@ fn a_clone_reads_the_generation_it_began_on_whatever_lands_or_is_rebuilt_meanwhi
 /// Mercurial resolves a branch's name to its tip-most head; `v1` the first changeset, made from `mark`, the bookmark that
 /// heads it; `mid` refused `Unsupported`, since no line or bookmark heads it; and `nope` `NotFound`. Since A-767 C1
 /// (main's ruling (A)) a name that reaches the tags has the heads' `.hgtags` read from the changeset store at the verb's
-/// door first: a read for `default` and for `v1`, none for `tip`. And `mark`'s from `default` reads its head's manifest,
-/// let go once its push landed as production lets one go, to learn that it names no `.hgtags` yet.
+/// door first: a read for `default` and for `v1`, none for `tip`. Since W12-A1a, `mark`'s active tip manifest stays
+/// resident within the shard tip-residency cap, so `mark` learns commit 0 names no `.hgtags` with zero store reads.
 #[test]
 fn a_branch_from_a_name_follows_mercurials_lookup_bookmark_tag_then_branch() {
   use slates_ipc::protocol::Refusal;

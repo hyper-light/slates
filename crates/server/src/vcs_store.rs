@@ -569,6 +569,10 @@ pub(crate) struct VcsStores {
   /// 2026-11-27 23:39): what each stream's and recount's gathering steps took, which every step's row charge is learned
   /// from ([`hg_view::step_copy`]).
   pub(crate) hg_row_cost: slates_hg::render::RowCost,
+  /// Shard-owned Mercurial active branch-head tip-chain window residency table (`W12-A1a`, R2:
+  /// hosted on `ShardState.vcs_stores` so `state::take()` tears it down cleanly on shard shutdown
+  /// with zero cross-shard thread-local leakage).
+  pub(crate) hg_tip_residency: crate::repository::hg_run::TipResidency,
   /// Each HTTP commit under way (A-681 part C: a transaction a POST made, between its requests), by repository and
   /// transaction name, with the key of the principal that made it and the monotonic instant of its last step: at most
   /// one a repository and principal, a new POST replacing the older ([`VcsStores::begin_dav_commit`]), so bounded by the
@@ -1096,6 +1100,17 @@ impl VcsStores {
   /// (`crate::git_hooks`, A-665 part 2).
   pub(crate) fn content_mut(&mut self) -> Option<&mut ContentStore> {
     self.content.as_mut()
+  }
+
+  /// Disjoint mutable borrow of the shard's content store and Mercurial tip-residency table
+  /// (`W12-A1a`, R2: zero `RefCell` or detached thread-local state).
+  pub(crate) fn content_and_hg_tip_residency_mut(
+    &mut self,
+  ) -> (
+    Option<&mut ContentStore>,
+    &mut crate::repository::hg_run::TipResidency,
+  ) {
+    (self.content.as_mut(), &mut self.hg_tip_residency)
   }
 
   /// What the stores hold of the shard's budget.

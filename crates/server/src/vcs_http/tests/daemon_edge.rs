@@ -6427,12 +6427,13 @@ fn a_push_whose_works_base_was_let_go_reads_it_from_the_changeset_store() {
 /// landed, an import's as a push's). Do: start a two-shard daemon over loopback TLS; import the `states` repository into
 /// one Mercurial repository and land it; into another, empty, push a line of [`LET_GO_LINE`] changesets but its last,
 /// then its last alone; look at every changelog and manifest row's object in the repositories' shard's content store;
-/// clone each whole (`getbundle`), and pull the second's last changeset over its line before it. Expect every such
-/// object let go (no window of it held), before the clones and after; each clone's and the pull's changegroup verified
-/// by the push's own verifier, every text hashing to its node (the pull's over what the line's clone brought); the
-/// second push's intake asked its texts of the node's changeset store, the parent manifest's read-back counted apart;
-/// the pull's changelog and manifest texts read whole counted as such (`vcs_store.hg_pull_log_texts`), never as file
-/// revisions sent whole (`vcs_store.hg_pull_whole_texts` unmoved: main's hg_interop round at a30ffbdb8,
+/// clone each whole (`getbundle`), and pull both the second's last changeset over its line before it and an evicted
+/// non-tip changeset (rev 1 over rev 0). Expect every non-tip changelog and manifest object evicted while active open
+/// branch-head tip chains remain bounded within `segment_resident_bytes` (`W12-A1a`), unchanged before and after clones
+/// and pulls; each clone's and pull's changegroup verified by the push's own verifier, every text hashing to its node;
+/// the warm tip push `last` incurs zero intake `LOG_TEXTS_ASKED`; and the evicted non-tip pull reads its cold changelog
+/// from the store (`vcs_store.hg_pull_log_texts > 0`), never as file revisions sent whole (`vcs_store.hg_pull_whole_texts`
+/// unmoved: main's hg_interop round at a30ffbdb8,
 /// `a_pull_of_one_changeset_sends_its_large_files_stored_delta_as_stock_does`, counted 3). Red before: the import and the
 /// push kept every changelog and manifest object whole.
 #[test]
