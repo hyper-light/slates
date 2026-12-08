@@ -12566,3 +12566,219 @@ fn w10_r2_batch_kind_transition_flushes_homogeneous_batch_before_note_kind() {
     assert_eq!(u2_files, vec![("text".to_owned(), text(true))]);
   });
 }
+
+/// Wave-10 R3 P2 gate (`ServerJudge::planned` `Entry::Retire` live-binding CAS check):
+/// Do: seed materialized `victim_old` and `slow` at `FIRST` with `SECOND` indexed; start an
+/// `--atomic` push `[DELETE refs/heads/victim_old, UPDATE refs/heads/slow]`; advance cooperative
+/// `Deciding::step` turns until both commands are judged (`dec.ahead.updates` populated before
+/// `Appending`); concurrently `RetireBranch("victim_old")` and `BindBranch("innocent_new", green)`
+/// on the same green; then run the remaining atomic append steps.
+/// Expect: atomic push fails with `[ATOMIC_TRANSACTION_FAILED, ATOMIC_TRANSACTION_FAILED]` naming
+/// `refs/heads/victim_old`, `innocent_new` survives bound to `victim_green` with `FIRST` content,
+/// `victim_old` stays unbound, and `slow` stays untouched at `FIRST` (`green_head` unchanged).
+#[test]
+fn w10_r3_atomic_retire_rejects_concurrent_retire_and_rebind_cas() {
+  on_stored_shard_awaited(["w10-r3-atomic-retire"], |[repo]| async move {
+    seed_materialized_branches(repo, &["victim_old", "slow"]).await;
+    let (victim_green, slow_green, slow_head_before) = on_state(|state| {
+      let repositories = state.db.partition().repositories();
+      let victim = repositories.branch(repo, "victim_old").expect("victim_old");
+      let slow = repositories.branch(repo, "slow").expect("slow");
+      (victim, slow, state.db.partition().green_head(slow))
+    });
+    let req = request(
+      &[
+        (FIRST, "", b"refs/heads/victim_old"),
+        (FIRST, SECOND, b"refs/heads/slow"),
+      ],
+      ATOMIC,
+      empty_pack(),
+    );
+    let (push, received) = on_state(|state| {
+      let (_, mut push) = started(state, repo);
+      push.input(state, &req).unwrap();
+      push.end(state).unwrap();
+      let mut dec = take_ready_deciding(state, &mut push);
+      let mut done = false;
+      while !done && dec.ahead.tried.is_none() {
+        done = step_direct_server_judge(state, &mut push, &mut dec, false);
+      }
+      assert!(
+        !done,
+        "atomic push must still be before Appending when both commands finish judging"
+      );
+      let retired = dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::RetireBranch {
+          repository: "w10-r3-atomic-retire".to_owned(),
+          name: "victim_old".to_owned(),
+        },
+      );
+      assert!(matches!(retired, ReplyBody::Acknowledged), "{retired:?}");
+      let rebound = dispatch(
+        state,
+        1,
+        &owner(),
+        RequestBody::BindBranch {
+          repository: "w10-r3-atomic-retire".to_owned(),
+          name: "innocent_new".to_owned(),
+          green: super::to_wire_volume(victim_green),
+        },
+      );
+      assert!(matches!(rebound, ReplyBody::Acknowledged), "{rebound:?}");
+      while !step_direct_server_judge(state, &mut push, &mut dec, false) {}
+      dec.ahead.give_back(state);
+      dec.sealed.abandon(state);
+      dec.non_atomic_batch.release_admission(&mut push.admission);
+      (push, dec.deciding.received())
+    });
+    dropped_in_a_step(push);
+    assert_eq!(
+      reasons(&received),
+      [ATOMIC_TRANSACTION_FAILED, ATOMIC_TRANSACTION_FAILED],
+      "atomic DELETE must reject with Moved when target green was concurrently retired and rebound"
+    );
+    assert_first_line_names(&received, b"refs/heads/victim_old");
+    let (old_bound, new_green, new_files, slow_head_after, slow_files) = on_state(|state| {
+      (
+        bound(state, repo, "victim_old"),
+        state
+          .db
+          .partition()
+          .repositories()
+          .branch(repo, "innocent_new"),
+        files(state, repo, "innocent_new"),
+        state.db.partition().green_head(slow_green),
+        files(state, repo, "slow"),
+      )
+    });
+    assert!(!old_bound, "retired victim_old must stay unbound");
+    assert_eq!(
+      new_green,
+      Some(victim_green),
+      "rebound innocent_new must survive intact on victim_green"
+    );
+    assert_eq!(new_files, vec![("text".to_owned(), text(false))]);
+    assert_eq!(
+      slow_head_after, slow_head_before,
+      "atomic transaction rollback must leave sibling slow untouched"
+    );
+    assert_eq!(slow_files, vec![("text".to_owned(), text(false))]);
+  });
+}
+
+/// Runs a non-atomic push directly on the shard with pre-seeded `NonAtomicBatch` pacing state and
+/// returns `(received, (last_kind, ema_ns_per_ref, batch_limit))` right after stepping completes.
+fn run_paced_non_atomic_push(
+  repo: RepositoryId,
+  req: &[u8],
+  seed: (Option<super::BatchKind>, u64, usize),
+  assert_sync_refs: &[&[u8]],
+) -> (
+  slates_git::receive::Received,
+  (Option<super::BatchKind>, u64, usize),
+) {
+  let (push, dec, snapshot) = on_state(|state| {
+    let (_, mut push) = started(state, repo);
+    push.input(state, req).unwrap();
+    push.end(state).unwrap();
+    let mut dec = take_ready_deciding(state, &mut push);
+    for name in assert_sync_refs {
+      assert!(
+        dec.non_atomic_batch.must_commit_sync(name),
+        "expected sync bypass on {}",
+        String::from_utf8_lossy(name)
+      );
+    }
+    dec.non_atomic_batch.last_kind = seed.0;
+    dec.non_atomic_batch.ema_ns_per_ref = seed.1;
+    dec.non_atomic_batch.batch_limit = seed.2;
+    while !step_direct_server_judge(state, &mut push, &mut dec, false) {}
+    let snapshot = (
+      dec.non_atomic_batch.last_kind,
+      dec.non_atomic_batch.ema_ns_per_ref,
+      dec.non_atomic_batch.batch_limit,
+    );
+    (push, dec, snapshot)
+  });
+  (finish_staged_non_atomic_push(push, dec), snapshot)
+}
+
+/// Wave-10 R3 P3 gate (`must_commit_non_atomic_sync` bypass must not contaminate `NonAtomicBatch`
+/// timing/limit for another `BatchKind`, while normal homogeneous staged flushes still pace):
+/// Do:
+///   (a) seed `NonAtomicBatch` with `last_kind = Some(BatchKind::Update)`, `ema = 1`, `limit = 1`
+///       and run an intra-push D/F sync-bypass pair `[DELETE df_a, CREATE df_a/child]`;
+///   (b) seed `last_kind = Some(BatchKind::Update)`, `ema = u64::MAX / 4`, `limit = 1` and run a
+///       second sync-bypass pair `[DELETE df_b, CREATE df_b/child]`;
+///   (c) non-vacuity check: seed `last_kind = Some(BatchKind::Update)`, `ema = 1`, `limit = 1`
+///       and run a normal homogeneous staged `Update` `[UPDATE u1]`.
+/// Expect: in (a) and (b), sync bypass commits `ok` without altering `(last_kind, ema, limit)`;
+/// in (c), normal staged flush commits `ok` and updates `(ema, limit)` from `(1, 1)` on every host
+/// speed.
+#[test]
+fn w10_r3_sync_bypass_does_not_contaminate_non_atomic_batch_timing() {
+  on_stored_shard_awaited(["w10-r3-sync-timing"], |[repo]| async move {
+    seed_materialized_branches(repo, &["df_a", "df_b", "u1"]).await;
+
+    let req_a = request(
+      &[
+        (FIRST, "", b"refs/heads/df_a"),
+        ("", FIRST, b"refs/heads/df_a/child"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (rec_a, snap_a) = run_paced_non_atomic_push(
+      repo,
+      &req_a,
+      (Some(super::BatchKind::Update), 1, 1),
+      &[b"refs/heads/df_a", b"refs/heads/df_a/child"],
+    );
+    assert_eq!(reasons(&rec_a), vec![b"ok".to_vec(); 2]);
+    assert_eq!(
+      snap_a,
+      (Some(super::BatchKind::Update), 1, 1),
+      "fast D/F sync bypass must not raise another BatchKind's batch_limit or alter its EMA"
+    );
+
+    let sentinel_ema = u64::MAX / 4;
+    let req_b = request(
+      &[
+        (FIRST, "", b"refs/heads/df_b"),
+        ("", FIRST, b"refs/heads/df_b/child"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (rec_b, snap_b) = run_paced_non_atomic_push(
+      repo,
+      &req_b,
+      (Some(super::BatchKind::Update), sentinel_ema, 1),
+      &[b"refs/heads/df_b", b"refs/heads/df_b/child"],
+    );
+    assert_eq!(reasons(&rec_b), vec![b"ok".to_vec(); 2]);
+    assert_eq!(
+      snap_b,
+      (Some(super::BatchKind::Update), sentinel_ema, 1),
+      "D/F sync bypass must not pull down another BatchKind's high EMA"
+    );
+
+    let req_c = request(
+      &[(FIRST, SECOND, b"refs/heads/u1")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (rec_c, snap_c) =
+      run_paced_non_atomic_push(repo, &req_c, (Some(super::BatchKind::Update), 1, 1), &[]);
+    assert_eq!(reasons(&rec_c), vec![b"ok".to_vec()]);
+    assert_eq!(snap_c.0, Some(super::BatchKind::Update));
+    assert_ne!(
+      (snap_c.1, snap_c.2),
+      (1, 1),
+      "normal homogeneous staged flush at batch_limit == 1 must still drive record_commit_timing"
+    );
+  });
+}

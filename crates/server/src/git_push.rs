@@ -2408,6 +2408,19 @@ impl<P> ReceivePack<P> {
     result
   }
 
+  /// Releases admission, any in-progress restaging, ahead holds, and the sealed push when a
+  /// decision fails before completion.
+  fn abandon_decision(&mut self, state: &mut ShardState, mut decision: DecidingPush) {
+    decision
+      .non_atomic_batch
+      .release_admission(&mut self.admission);
+    if let Some(staging) = decision.restaging.take() {
+      SealedPush::abandon_staging(state, staging);
+    }
+    decision.ahead.give_back(state);
+    decision.sealed.abandon(state);
+  }
+
   /// Inner body of [`Self::decision_turn`].
   fn decision_turn_inner(
     &mut self,
@@ -2421,11 +2434,7 @@ impl<P> ReceivePack<P> {
         return Ok(None);
       }
       Err(failed) => {
-        decision
-          .non_atomic_batch
-          .release_admission(&mut self.admission);
-        decision.ahead.give_back(state);
-        decision.sealed.abandon(state);
+        self.abandon_decision(state, decision);
         return Err(failed);
       }
     }
@@ -2437,11 +2446,8 @@ impl<P> ReceivePack<P> {
     let done = match done {
       Ok(done) => done,
       Err(refused) => {
-        // What it judged ahead holds retention on its greens: given back with the decision.
-        decision
-          .non_atomic_batch
-          .release_admission(&mut self.admission);
-        decision.ahead.give_back(state);
+        // What it judged ahead and its sealed push hold shard resources: given back with the decision.
+        self.abandon_decision(state, decision);
         return Err(PushFailed::Exchange(refused));
       }
     };
@@ -4740,13 +4746,9 @@ impl Judge for ServerJudge<'_> {
     let item_bytes = staged_item_bytes(command, &planned, &ns, green.is_some());
     if self.must_commit_non_atomic_sync(command, &planned, chain_bound, item_bytes) {
       self.flush_non_atomic();
-      let began = self.state.clock.monotonic_ns();
       let res = self.appended(vec![planned]);
-      let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
       if res.is_err() {
         self.push.restore_uncommitted_prepared();
-      } else {
-        self.non_atomic_batch.record_commit_timing(1, elapsed);
       }
       res.map_err(declined)?;
       return Ok(Vec::new());
@@ -5188,19 +5190,11 @@ impl ServerJudge<'_> {
     }
   }
 
-  /// Commits each surviving non-atomic entry independently after a batched transaction refusal,
-  /// running unborn-default deferred updates after deferred creates so creates still branch from
-  /// version 0 of the empty default green.
+  /// Commits each surviving non-atomic entry independently after a batched transaction refusal.
+  /// Every flushed batch is homogeneous by [`BatchKind`] (`needs_flush_for_planned`), so
+  /// `CreateDeferred` and `UpdateDeferred` never share a fallback slice.
   fn commit_non_atomic_fallback(&mut self, surviving: Vec<(Command, Planned)>) {
-    let mut deferred_updates = Vec::new();
     for (command, planned) in surviving {
-      if matches!(planned.0, BranchChange::UpdateDeferred { .. }) {
-        deferred_updates.push((command, planned));
-      } else {
-        self.commit_non_atomic_one(command, planned);
-      }
-    }
-    for (command, planned) in deferred_updates {
       self.commit_non_atomic_one(command, planned);
     }
   }
@@ -5675,6 +5669,9 @@ impl ServerJudge<'_> {
       }
       Entry::Retire { green, position } => {
         let green = at_position(state, repository, (green, position), at)?;
+        if bound(state, repository, &command.name) != Some(green) {
+          return Err(Unappended::Moved { at });
+        }
         let repositories = state.db.partition().repositories();
         let (_, name) = repositories
           .binding_of(green)
