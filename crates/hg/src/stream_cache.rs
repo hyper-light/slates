@@ -314,14 +314,27 @@ impl StreamCaches {
   }
 
   /// Builds a ready [`StreamCaches`] from a generation-keyed [`CachedStreamCaches`] snapshot,
-  /// charging every copied byte and descriptor slot to `admission` before allocating so
+  /// charging every copied byte and descriptor slot atomically to `admission` before allocating so
   /// tight-admission callers can fall back cleanly to unbuffered streaming [`Self::plan`].
   pub(crate) fn from_cached(
     cached: &CachedStreamCaches,
     admission: &mut Admission,
   ) -> Result<Self, CacheRefused> {
-    admission.charge(cached.bytes)?;
-    admission.charge_items::<SlicedFile>(cached.entries.len())?;
+    let overhead = to_u64(cached.entries.len())
+      .checked_mul(to_u64(core::mem::size_of::<SlicedFile>()))
+      .ok_or_else(|| {
+        CacheRefused::Past(PastAdmission {
+          asked: u64::MAX,
+          left: admission.left(),
+        })
+      })?;
+    let needed = cached.bytes.checked_add(overhead).ok_or_else(|| {
+      CacheRefused::Past(PastAdmission {
+        asked: u64::MAX,
+        left: admission.left(),
+      })
+    })?;
+    admission.charge(needed)?;
     let mut small = VecDeque::with_capacity(cached.entries.len());
     for (name, bytes) in &cached.entries {
       small.push_back(SlicedFile::new(EntrySource::Cache, name, bytes.clone()));
@@ -336,12 +349,12 @@ impl StreamCaches {
   }
 
   /// Exact `Admission` charge required to capture this plan into a [`CachedStreamCaches`] snapshot
-  /// (`self.bytes` plus one `(&'static [u8], Vec<u8>)` descriptor per file).
-  fn capture_charge_bytes(&self) -> u64 {
+  /// (`self.bytes` plus one `(&'static [u8], Vec<u8>)` descriptor per file), or `None` on overflow.
+  fn capture_charge_bytes(&self) -> Option<u64> {
     let overhead = self
       .files
-      .saturating_mul(to_u64(core::mem::size_of::<(&'static [u8], Vec<u8>)>()));
-    self.bytes.saturating_add(overhead)
+      .checked_mul(to_u64(core::mem::size_of::<(&'static [u8], Vec<u8>)>()))?;
+    self.bytes.checked_add(overhead)
   }
 
   /// Whether this plan is eligible for paced capture within both `max_bytes` and `admission`.
@@ -349,7 +362,9 @@ impl StreamCaches {
     self.files > 0
       && self.bytes <= max_bytes
       && self.capture.is_none()
-      && self.capture_charge_bytes() <= admission.left()
+      && self
+        .capture_charge_bytes()
+        .is_some_and(|needed| needed <= admission.left())
   }
 
   /// Whether paced capture is currently active on this plan.
@@ -362,10 +377,10 @@ impl StreamCaches {
   /// capture footprint (`self.bytes` plus entry descriptors). Returns `true` when capture is
   /// active, or `false` when declined cleanly without allocating uncharged bytes.
   pub(crate) fn enable_capture(&mut self, max_bytes: u64, admission: &mut Admission) -> bool {
-    if !self.can_capture(max_bytes, admission) {
+    let Some(charge) = self.capture_charge_bytes() else {
       return false;
-    }
-    if admission.charge(self.capture_charge_bytes()).is_err() {
+    };
+    if !self.can_capture(max_bytes, admission) || admission.charge(charge).is_err() {
       return false;
     }
     let mut entries = Vec::with_capacity(usize::try_from(self.files).unwrap_or(0));
@@ -1830,5 +1845,74 @@ mod tests {
     }
     assert!(live.take_completed_capture().is_none());
     assert!(!out.is_empty());
+  }
+
+  /// Asserts `from_cached` refuses `boundary` atomically without deducting from `Admission` and
+  /// that immediate `StreamCaches::plan` fallback produces byte-exact `cold_entries`.
+  fn assert_boundary_fallback(
+    snapshot: &super::CachedStreamCaches,
+    (index, store): (&HgIndex, &ContentStore),
+    boundary: u64,
+    cold_entries: &[(u8, Vec<u8>, Vec<u8>)],
+  ) {
+    let mut room = Admission::new(boundary);
+    let refused = StreamCaches::from_cached(snapshot, &mut room);
+    assert!(matches!(refused, Err(CacheRefused::Past(_))));
+    assert_eq!(room.left(), boundary);
+    let mut fallback =
+      StreamCaches::plan((index, store), (&[], false), &mut room).expect("plan fallback");
+    assert_eq!(
+      drain_caches(
+        &mut fallback,
+        index,
+        store,
+        StepCopy::unlearned(256, 64),
+        1 << 20
+      ),
+      cold_entries
+    );
+  }
+
+  /// R2 Blocker #1 regression: do call [`StreamCaches::from_cached`] with an [`Admission`] budget
+  /// strictly inside `[cached.bytes, cached.bytes + entries.len() * size_of::<SlicedFile>())`,
+  /// then immediately fall back to [`StreamCaches::plan`] on the same `Admission` (matching
+  /// `getbundle::plan_stream_caches`). Expect: `from_cached` refuses atomically with
+  /// `CacheRefused::Past`, leaves `admission.left()` completely unchanged (zero bytes leaked), and
+  /// the subsequent `StreamCaches::plan` fallback succeeds with byte-exact parity to a cold clone.
+  #[test]
+  fn from_cached_boundary_refusal_preserves_admission_for_plan_fallback() {
+    let mut store = ContentStore::new(8 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let mut prev = NULL_NODE;
+    for rev in 1..=255_u8 {
+      let cs = mk_cs(&mut store, rev, prev, NULL_NODE, b"default", false);
+      prev = cs.node;
+      index.append_changesets(&mut store, &[cs]).expect("append");
+    }
+
+    let step = StepCopy::unlearned(256, 64);
+    let mut prime_room = Admission::new(1 << 20);
+    let mut live =
+      StreamCaches::plan((&index, &store), (&[], false), &mut prime_room).expect("plan");
+    assert!(live.enable_capture(1 << 20, &mut prime_room));
+    let cold_bytes = drain_caches(&mut live, &index, &store, step, 1 << 20);
+    let snapshot = live.take_completed_capture().expect("completed snapshot");
+    let overhead =
+      super::to_u64(snapshot.entries().len()) * super::to_u64(core::mem::size_of::<SlicedFile>());
+    assert!(overhead > 0);
+
+    for boundary in [snapshot.byte_len(), snapshot.byte_len() + overhead - 1] {
+      assert_boundary_fallback(&snapshot, (&index, &store), boundary, &cold_bytes);
+    }
+
+    let exact = snapshot.byte_len() + overhead;
+    let mut exact_room = Admission::new(exact);
+    let mut replayed =
+      StreamCaches::from_cached(&snapshot, &mut exact_room).expect("exact budget succeeds");
+    assert_eq!(exact_room.left(), 0);
+    assert_eq!(
+      drain_caches(&mut replayed, &index, &store, step, 1 << 20),
+      cold_bytes
+    );
   }
 }

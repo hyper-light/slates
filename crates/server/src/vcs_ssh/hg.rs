@@ -253,8 +253,8 @@ fn hidden_refused(principal: &Principal) -> Vec<u8> {
 
 /// A request's step: its answer admitted the room a fetch's turn is (A-745 rule 2), as over HTTP (a `lookup` reads each
 /// head's manifest for its `.hgtags`, past the edge's room in hg's own history; the input stays bounded by the
-/// channel's window). A stream begun is held in this same turn, with no wait between, so every later turn reads what
-/// this one read.
+/// channel's window). The generation is held before `stdio.step` so `stream2` `[c]` capture claims attach directly to
+/// the held generation, and dropped immediately if the command does not enter streaming mode.
 fn answered_step<S: HgStores>(
   stores: &mut S,
   (repository, room): (RepositoryId, u64),
@@ -267,15 +267,16 @@ fn answered_step<S: HgStores>(
   let answer_room = stores
     .fetch_turn(repository)
     .map_or(room, |(turn_room, _)| turn_room);
+  let mut held_room = Admission::new(room);
+  let held = stores.hold(repository, &mut held_room).ok_or_else(unheld)?;
   let mut admission = Admission::new(answer_room);
   let progress = stores
-    .lend(repository, &mut admission, |store, left| {
+    .lend_held(&held, &mut admission, |store, left| {
       stdio.step(store, left.left())
     })
     .ok_or_else(unheld)?;
   if stdio.streaming() {
-    let mut held = Admission::new(room);
-    *generation = Some(stores.hold(repository, &mut held).ok_or_else(unheld)?);
+    *generation = Some(held);
   }
   step_ran(began);
   Ok(progress)
@@ -459,5 +460,153 @@ impl<S: HgStores> Command for HgCommand<S> {
       self.stdio.sent_stderr(stderr);
       self.stdio.sent_stdout(stdout);
     }
+  }
+}
+
+#[cfg(test)]
+mod stream_dedup_tests {
+  use super::HgCommand;
+  use super::site::{ClientGone, Command as _, Next};
+  use crate::repository::svn_commit::tests::on;
+  use crate::vcs_store::hg_view::{
+    STREAM_CACHE_HITS, ServedViews, cache_memo_tests::repo_with_commits, decode_bundle2_parts,
+    held_forks_count, stream_cache_memo_snapshot,
+  };
+
+  /// Formats an SSH wire `getbundle` `stream2` command frame.
+  fn ssh_stream2_command() -> Vec<u8> {
+    let mut cmd = b"getbundle\n* 3\n".to_vec();
+    for (key, value) in [
+      (
+        b"bundlecaps".as_slice(),
+        b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A".as_slice(),
+      ),
+      (b"cg".as_slice(), b"0".as_slice()),
+      (b"stream".as_slice(), b"1".as_slice()),
+    ] {
+      cmd.extend_from_slice(key);
+      cmd.extend_from_slice(format!(" {}\n", value.len()).as_bytes());
+      cmd.extend_from_slice(value);
+    }
+    cmd
+  }
+
+  /// Takes all buffered stdout from `command`, asserting empty stderr.
+  fn take_stdout(command: &mut HgCommand<ServedViews>, out: &mut Vec<u8>) {
+    let (err, stdout) = command.output();
+    assert!(
+      err.is_empty(),
+      "unexpected SSH stderr: {:?}",
+      String::from_utf8_lossy(err)
+    );
+    let (err_len, out_len) = (err.len(), stdout.len());
+    out.extend_from_slice(stdout);
+    command.sent(err_len, out_len);
+  }
+
+  /// Drains one real SSH [`HgCommand`] session until `Next::Exited` or `Next::Input`.
+  async fn drain_ssh_command(command: &mut HgCommand<ServedViews>) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+      take_stdout(command, &mut out);
+      let stepped = command.step(ClientGone::never()).await.expect("ssh step");
+      take_stdout(command, &mut out);
+      if matches!(stepped.next, Next::Input | Next::Exited(_)) {
+        return out;
+      }
+    }
+  }
+
+  /// R2 Blocker #2 SSH edge test: drives 4 concurrent cold `stream2` clones through the REAL
+  /// `vcs_ssh::hg::HgCommand` (`Command::input` -> `Command::step` -> streamed turns) lifecycle
+  /// on `ServedViews`, plus non-streamed (`heads`) commands. Expect: exactly 1 capture claim
+  /// granted, `in_flight` stays active across concurrent SSH streams, exactly 1 completed save
+  /// with byte-identical responses, a 5th SSH clone hits `STREAM_CACHE_HITS`, and zero `hg_forks`
+  /// remain held on completion or non-streamed commands.
+  #[test]
+  fn hg_ssh_edge_deduplicates_concurrent_cold_stream2_captures_and_releases_non_streamed_holds() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (owner, id) = repo_with_commits("hg-ssh-dedup", 64).await;
+
+      // Non-streamed SSH command must leave zero held generations/forks.
+      let mut heads_cmd = HgCommand::new(ServedViews, (id, owner.clone()), 1 << 20, false);
+      heads_cmd.input(b"heads\n").expect("input heads");
+      assert!(!drain_ssh_command(&mut heads_cmd).await.is_empty());
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      // Start 4 concurrent cold SSH `stream2` clones through the real `HgCommand::step` path.
+      let stream_cmd = ssh_stream2_command();
+      {
+        let mut aborted = HgCommand::new(ServedViews, (id, owner.clone()), 1 << 20, false);
+        aborted.input(&stream_cmd).expect("input abort stream2");
+        let _ = aborted
+          .step(ClientGone::never())
+          .await
+          .expect("begin abort stream2");
+        assert_eq!(stream_cache_memo_snapshot().2, 1);
+        assert_eq!(on(|state| held_forks_count(state, id)), 1);
+      }
+      assert_eq!(stream_cache_memo_snapshot().2, 0);
+      assert_eq!(stream_cache_memo_snapshot().3, 0);
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      let (claims_before, saves_before, _, _) = stream_cache_memo_snapshot();
+      let mut commands = Vec::with_capacity(4);
+      for _ in 0..4 {
+        let mut cmd = HgCommand::new(ServedViews, (id, owner.clone()), 1 << 20, false);
+        cmd.input(&stream_cmd).expect("input stream2");
+        let _ = cmd.step(ClientGone::never()).await.expect("begin stream2");
+        commands.push(cmd);
+      }
+      let (claims_mid, saves_mid, in_flight_len, in_flight_bytes) = stream_cache_memo_snapshot();
+      assert_eq!(
+        claims_mid.saturating_sub(claims_before),
+        1,
+        "4 concurrent cold SSH stream2 clones must grant exactly 1 capture claim"
+      );
+      assert_eq!(saves_mid, saves_before);
+      assert_eq!(
+        in_flight_len, 1,
+        "in_flight claim must stay active across concurrent SSH streams"
+      );
+      assert!(in_flight_bytes > 0);
+
+      let mut replies = Vec::with_capacity(4);
+      for cmd in &mut commands {
+        replies.push(drain_ssh_command(cmd).await);
+      }
+      let expected_parts = decode_bundle2_parts(&replies[0]);
+      for reply in &replies[1..] {
+        assert_eq!(
+          decode_bundle2_parts(reply),
+          expected_parts,
+          "concurrent SSH stream2 payloads must match byte-for-byte"
+        );
+      }
+      let (claims_after, saves_after, in_flight_end, in_flight_bytes_end) =
+        stream_cache_memo_snapshot();
+      assert_eq!(claims_after.saturating_sub(claims_before), 1);
+      assert_eq!(
+        saves_after.saturating_sub(saves_before),
+        1,
+        "4 concurrent cold SSH stream2 clones must save exactly once"
+      );
+      assert_eq!((in_flight_end, in_flight_bytes_end), (0, 0));
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      // A 5th SSH stream2 clone must hit STREAM_CACHE_MEMO directly with byte-identical output.
+      let hits_before = on(|state| state.refusals.get(STREAM_CACHE_HITS).copied().unwrap_or(0));
+      let mut warm_cmd = HgCommand::new(ServedViews, (id, owner), 1 << 20, false);
+      warm_cmd.input(&stream_cmd).expect("input warm stream2");
+      let warm_out = drain_ssh_command(&mut warm_cmd).await;
+      assert_eq!(decode_bundle2_parts(&warm_out), expected_parts);
+      let hits_after = on(|state| state.refusals.get(STREAM_CACHE_HITS).copied().unwrap_or(0));
+      assert_eq!(
+        hits_after,
+        hits_before.saturating_add(1),
+        "warm SSH stream2 clone must hit STREAM_CACHE_MEMO"
+      );
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
   }
 }

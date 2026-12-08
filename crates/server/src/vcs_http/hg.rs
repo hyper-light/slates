@@ -506,6 +506,9 @@ enum CommandKind {
   Wire(Permission),
 }
 
+/// Format: Mercurial 7.2 wire commands whose `hg_http::begin` call can return `Begun::Streamed`.
+const STREAMABLE_COMMANDS: [&[u8]; 3] = [b"getbundle", b"stream_out", b"lookup"];
+
 /// What a routed head names: its repository, and the wire command its query names, if any.
 struct Routed {
   /// The repository's name.
@@ -518,6 +521,8 @@ struct Routed {
   pushkey: bool,
   /// Whether the command is `batch`, whose `pushkey` calls are landed between its others (A-758).
   batch: bool,
+  /// Whether the command can return `Begun::Streamed` (`getbundle`, `stream_out`, `lookup`).
+  streamable: bool,
 }
 
 /// What a request's credentials came to.
@@ -632,6 +637,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
     match HgExchange::new(self.stores.clone(), pushing, head, room) {
       Some(mut exchange) => {
         exchange.batcher = batcher;
+        exchange.streamable = routed.streamable;
         Decided {
           answer: Answer::Serve {
             fields: Fields::new(),
@@ -1038,6 +1044,9 @@ fn route(head: &Head<'_>, room: u64) -> Result<Routed, Status> {
     unbundle: command.as_deref() == Some(hg_http::UNBUNDLE),
     pushkey: command.as_deref() == Some(slates_hg::serve::keys::COMMAND),
     batch: command.as_deref() == Some(hg_http::BATCH),
+    streamable: command
+      .as_deref()
+      .is_some_and(|cmd| STREAMABLE_COMMANDS.contains(&cmd)),
   })
 }
 
@@ -1123,6 +1132,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
   /// small cache hits promoted straight into `Decision::ServeFixed`).
   head_fields_sent: bool,
+  /// Whether the routed wire command can return `Begun::Streamed` (`getbundle`, `stream_out`,
+  /// `lookup`), so `finish_read` holds a [`HgStores::Hold`] before invoking `hg_http::begin`.
+  streamable: bool,
 }
 
 impl<S: HgStores> HgExchange<S> {
@@ -1153,6 +1165,7 @@ impl<S: HgStores> HgExchange<S> {
       streamed_since: None,
       bulk_recorder: None,
       head_fields_sent: true,
+      streamable: false,
     }
   }
 
@@ -1206,6 +1219,7 @@ impl<S: HgStores> HgExchange<S> {
       streamed_since: None,
       bulk_recorder: None,
       head_fields_sent: false,
+      streamable: false,
     })
   }
 }
@@ -1434,24 +1448,63 @@ impl<S: HgStores> HgExchange<S> {
     if self.answered.is_some() {
       return Ok(());
     }
-    let made = self
-      .stores
-      .lend(id, answering, |store, room| {
-        match hg_http::begin(store, request, header_line(), &mut LearnedCompressor, room) {
-          hg_http::Begun::Answered(answered) => Made::Whole(answered.media_type, answered.body),
-          hg_http::Begun::Streamed(streamed) => Made::Streamed(streamed),
-        }
-      })
-      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    let (made, held_generation) = self.begin_read(request, answering)?;
     match made {
       Made::Whole(media_type, body) => {
+        drop(held_generation);
         self.maybe_publish_small(cache_ctx, small_key, media_type, &body);
         self.answered = Some(Made::Whole(media_type, body));
         Ok(())
       }
-      Made::Streamed(streamed) => self.begin_streamed(streamed, bulk_key, cache_ctx).await,
+      Made::Streamed(streamed) => {
+        let generation = match held_generation {
+          Some(generation) => generation,
+          None => {
+            let mut held = Admission::new(self.request_room);
+            self
+              .stores
+              .hold(id, &mut held)
+              .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?
+          }
+        };
+        self
+          .begin_streamed(streamed, generation, bulk_key, cache_ctx)
+          .await
+      }
       Made::CachedBulk { .. } => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
+  }
+
+  /// Begins a read wire exchange through `hg_http::begin`, pre-holding a [`HgStores::Hold`] when
+  /// the command can stream (`getbundle`, `stream_out`, `lookup`) so `stream2` `[c]` capture
+  /// claims attach directly to the held generation rather than an ephemeral view.
+  fn begin_read(
+    &mut self,
+    request: &hg_wire::Request<'_>,
+    answering: &mut Admission,
+  ) -> Result<(Made, Option<S::Hold>), Failed> {
+    let id = self.repository.id;
+    if self.streamable {
+      let mut held = Admission::new(self.request_room);
+      let generation = self
+        .stores
+        .hold(id, &mut held)
+        .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+      let made = self
+        .stores
+        .lend_held(&generation, answering, |store, room| {
+          begin_wire(store, request, room)
+        })
+        .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+      return Ok((made, Some(generation)));
+    }
+    let made = self
+      .stores
+      .lend(id, answering, |store, room| {
+        begin_wire(store, request, room)
+      })
+      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
+    Ok((made, None))
   }
 
   /// Checks the owner-shard bulk cache for a cacheable full-clone request before invoking
@@ -1543,11 +1596,12 @@ impl<S: HgStores> HgExchange<S> {
   }
 
   /// Starts a streamed reply (`stream_out`, `stream2`, `getbundle`, `lookup`) on a bulk cache
-  /// miss, holding a generation, answering initial store wants, and attaching a bounded
-  /// [`BulkRecorder`] when the stream is cacheable.
+  /// miss, answering initial store wants over the already-held `generation` and attaching a
+  /// bounded [`BulkRecorder`] when the stream is cacheable.
   async fn begin_streamed(
     &mut self,
     mut streamed: Box<hg_http::Streamed>,
+    generation: S::Hold,
     bulk_key: Option<BulkKey>,
     cache_ctx: Option<(u64, usize, usize)>,
   ) -> Result<(), Failed> {
@@ -1557,12 +1611,6 @@ impl<S: HgStores> HgExchange<S> {
       hg_cache::record_bulk_miss();
     }
     self.streamed_since = Some(slates_rt::futures::now_ns());
-    // Taken in the turn the answer began, with no wait between, so every later turn reads what this one read.
-    let mut held = Admission::new(self.request_room);
-    let generation = self
-      .stores
-      .hold(id, &mut held)
-      .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     // Answer any initial store wants before `reply_fields` commits HTTP 200 so a store refusal answers 503
     // cleanly instead of truncating a 200 body.
     if slates_hg::render::StoreWants::wants(&*streamed).is_some()
@@ -1735,6 +1783,14 @@ impl<S: HgStores> HgExchange<S> {
       Some(Err(_)) => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
       None => Err(Failed(Status::SERVICE_UNAVAILABLE)),
     }
+  }
+}
+
+/// Runs `hg_http::begin` over a lent store and wraps its result as [`Made`].
+fn begin_wire(store: &impl Store, request: &hg_wire::Request<'_>, room: &mut Admission) -> Made {
+  match hg_http::begin(store, request, header_line(), &mut LearnedCompressor, room) {
+    hg_http::Begun::Answered(answered) => Made::Whole(answered.media_type, answered.body),
+    hg_http::Begun::Streamed(streamed) => Made::Streamed(streamed),
   }
 }
 
@@ -2148,3 +2204,217 @@ fn heads_match_all(heads: &[u8], expected: &[slates_hg::Node]) -> bool {
 #[cfg(test)]
 #[path = "tests/hg.rs"]
 mod tests;
+
+#[cfg(test)]
+mod stream_dedup_tests {
+  use slates_db::catalog::Principal;
+  use slates_http::head::{Head, HeadReader, Progress};
+
+  use super::{HgExchange, HgSite};
+  use crate::repository::svn_commit::tests::on;
+  use crate::vcs_http::daemon_edge::{DaemonHgSite, RecordedCredentials, ShardRepositories};
+  use crate::vcs_http::git::Proven;
+  use crate::vcs_http::{Answer, ClientGone, Exchange as _, Site as _};
+  use crate::vcs_store::hg_view::{
+    DecodedBundle2Part, STREAM_CACHE_HITS, ServedViews, cache_memo_tests::repo_with_commits,
+    decode_bundle2_parts, held_forks_count, stream_cache_memo_snapshot,
+  };
+
+  /// Inflates an HTTP `application/mercurial-0.1` (zlib) or `0.2` (`\x04none`) bundle2 body and
+  /// decodes its unframed bundle2 parts for chunk-boundary-independent byte-exact comparison.
+  fn decode_http_bundle2(body: &[u8]) -> Vec<DecodedBundle2Part> {
+    if let Some(plain) = body.strip_prefix(b"\x04none") {
+      return decode_bundle2_parts(plain);
+    }
+    let mut inflated = Vec::new();
+    slates_hg::compression::inflate(
+      slates_hg::compression::Engine::Zlib,
+      body,
+      &mut slates_hg::Admission::new(u64::MAX),
+      &mut inflated,
+    )
+    .expect("inflate http bundle2");
+    decode_bundle2_parts(&inflated)
+  }
+
+  /// Parses an HTTP/1.1 request head for driving real [`HgSite`] tests.
+  fn parse_http_head(raw: &[u8]) -> Head<'_> {
+    match HeadReader::new().read(raw, &mut slates_http::Admission::new(1 << 20)) {
+      Ok(Progress::Complete { value, .. }) => value,
+      other => panic!("parse_http_head failed: {other:?}"),
+    }
+  }
+
+  /// Builds a real daemon `HgSite` backed by [`ServedViews`] on the active shard.
+  fn daemon_http_site() -> DaemonHgSite {
+    HgSite::new(
+      "slates",
+      1 << 20,
+      RecordedCredentials,
+      ShardRepositories,
+      ServedViews,
+    )
+  }
+
+  /// Starts one real HTTP `HgExchange` through `HgSite::decide_proven` and `Exchange::body_end`.
+  async fn start_http_exchange(
+    site: &mut DaemonHgSite,
+    owner: &Principal,
+    raw: &[u8],
+  ) -> HgExchange<ServedViews> {
+    let proven = Proven {
+      principal: owner.clone(),
+      bearer_expires_ns: None,
+    };
+    let head = parse_http_head(raw);
+    let Answer::Serve { mut exchange, .. } = site.decide_proven(&head, false, &proven).await.answer
+    else {
+      panic!("expected Answer::Serve from HgSite");
+    };
+    exchange
+      .body_end(ClientGone::never())
+      .await
+      .expect("body_end succeeds");
+    exchange
+  }
+
+  /// Drains an already-begun real HTTP `HgExchange` to completion and returns its reply bytes.
+  async fn drain_http_exchange(exchange: &mut HgExchange<ServedViews>) -> Vec<u8> {
+    let _ = exchange.reply_fields().await.expect("reply_fields");
+    let mut out = Vec::new();
+    while exchange
+      .reply(&mut out, ClientGone::never())
+      .await
+      .expect("reply step")
+    {}
+    out
+  }
+
+  /// Verifies non-streamed (`heads`, direct `lookup key=0`, refused `getbundle`) and completed
+  /// streamed (`lookup key=default`) HTTP wire commands leave zero held generations.
+  async fn assert_non_streamed_leaves_no_holds(
+    site: &mut DaemonHgSite,
+    owner: &Principal,
+    name: &str,
+    id: slates_db::catalog::RepositoryId,
+  ) {
+    let whole_requests = [
+      format!("GET /{name}?cmd=heads HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+      format!("GET /{name}?cmd=lookup HTTP/1.1\r\nHost: localhost\r\nX-HgArg-1: key=0\r\n\r\n"),
+      format!(
+        "GET /{name}?cmd=getbundle HTTP/1.1\r\nHost: localhost\r\nX-HgArg-1: heads=nothex\r\n\r\n"
+      ),
+    ];
+    for req in whole_requests {
+      let mut ex = start_http_exchange(site, owner, req.as_bytes()).await;
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+      assert!(!drain_http_exchange(&mut ex).await.is_empty());
+    }
+
+    let tag_lookup_req = format!(
+      "GET /{name}?cmd=lookup HTTP/1.1\r\nHost: localhost\r\nX-HgArg-1: key=default\r\n\r\n"
+    );
+    let mut tag_ex = start_http_exchange(site, owner, tag_lookup_req.as_bytes()).await;
+    assert!(!drain_http_exchange(&mut tag_ex).await.is_empty());
+    assert_eq!(on(|state| held_forks_count(state, id)), 0);
+  }
+
+  /// Verifies dropping an active cold HTTP `stream2` exchange mid-stream immediately releases its
+  /// in-flight capture claim and held generation without leaving any leak.
+  async fn assert_http_abort_releases_claim_and_hold(
+    site: &mut DaemonHgSite,
+    owner: &Principal,
+    req: &[u8],
+    id: slates_db::catalog::RepositoryId,
+  ) {
+    let exchange = start_http_exchange(site, owner, req).await;
+    let (_, _, in_flight_len, in_flight_bytes) = stream_cache_memo_snapshot();
+    assert_eq!(in_flight_len, 1);
+    assert!(in_flight_bytes > 0);
+    assert_eq!(on(|state| held_forks_count(state, id)), 1);
+    drop(exchange);
+    let (_, _, after_len, after_bytes) = stream_cache_memo_snapshot();
+    assert_eq!((after_len, after_bytes), (0, 0));
+    assert_eq!(on(|state| held_forks_count(state, id)), 0);
+  }
+
+  /// R2 Blocker #2 HTTP edge test: drives 4 concurrent cold `stream2` clones through the REAL
+  /// `HgSite` -> `HgExchange` (`decide_proven` -> `body_end` -> `reply`) lifecycle on
+  /// `ServedViews`, plus non-streamed (`heads`, `lookup`) and mid-stream drop. Expect: exactly 1
+  /// in-flight capture claim granted across all 4 concurrent streams, `in_flight` remains active
+  /// while all 4 stream concurrently, exactly 1 completed save with byte-identical responses, a
+  /// warm clone hits `STREAM_CACHE_HITS`, and zero `hg_forks` remain held after non-streamed,
+  /// completed, or aborted HTTP requests.
+  #[test]
+  fn hg_http_edge_deduplicates_concurrent_cold_stream2_captures_and_releases_non_streamed_holds() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let name = "hg-http-dedup";
+      let (owner, id) = repo_with_commits(name, 64).await;
+      let mut site = daemon_http_site();
+      assert_non_streamed_leaves_no_holds(&mut site, &owner, name, id).await;
+
+      let stream2_req = format!(
+        "GET /{name}?cmd=getbundle&cg=0&stream=1&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      );
+      assert_http_abort_releases_claim_and_hold(&mut site, &owner, stream2_req.as_bytes(), id)
+        .await;
+      let (claims_before, saves_before, _, _) = stream_cache_memo_snapshot();
+      let mut exchanges = Vec::with_capacity(4);
+      for _ in 0..4 {
+        exchanges.push(start_http_exchange(&mut site, &owner, stream2_req.as_bytes()).await);
+      }
+      let (claims_mid, saves_mid, in_flight_len, in_flight_bytes) = stream_cache_memo_snapshot();
+      assert_eq!(
+        claims_mid.saturating_sub(claims_before),
+        1,
+        "4 concurrent cold HTTP stream2 clones must grant exactly 1 capture claim"
+      );
+      assert_eq!(saves_mid, saves_before);
+      assert_eq!(
+        in_flight_len, 1,
+        "in_flight claim must stay active across concurrent HTTP streams"
+      );
+      assert!(in_flight_bytes > 0);
+
+      let mut bodies = Vec::with_capacity(4);
+      for exchange in &mut exchanges {
+        bodies.push(drain_http_exchange(exchange).await);
+      }
+      let expected_parts = decode_http_bundle2(&bodies[0]);
+      for body in &bodies[1..] {
+        assert_eq!(
+          decode_http_bundle2(body),
+          expected_parts,
+          "concurrent HTTP stream2 payloads must match byte-for-byte"
+        );
+      }
+      let (claims_after, saves_after, in_flight_end, in_flight_bytes_end) =
+        stream_cache_memo_snapshot();
+      assert_eq!(claims_after.saturating_sub(claims_before), 1);
+      assert_eq!(
+        saves_after.saturating_sub(saves_before),
+        1,
+        "4 concurrent cold HTTP stream2 clones must save exactly once"
+      );
+      assert_eq!((in_flight_end, in_flight_bytes_end), (0, 0));
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      // A 5th HTTP stream2 clone with a distinct X-HgProto header bypasses bulk cache and hits
+      // STREAM_CACHE_MEMO directly.
+      let hits_before = on(|state| state.refusals.get(STREAM_CACHE_HITS).copied().unwrap_or(0));
+      let proto_req = format!(
+        "GET /{name}?cmd=getbundle&cg=0&stream=1&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A HTTP/1.1\r\nHost: localhost\r\nX-HgProto-1: 0.1 0.2 comp=none\r\n\r\n"
+      );
+      let mut warm_ex = start_http_exchange(&mut site, &owner, proto_req.as_bytes()).await;
+      let warm_body = drain_http_exchange(&mut warm_ex).await;
+      assert_eq!(decode_http_bundle2(&warm_body), expected_parts);
+      let hits_after = on(|state| state.refusals.get(STREAM_CACHE_HITS).copied().unwrap_or(0));
+      assert_eq!(
+        hits_after,
+        hits_before.saturating_add(1),
+        "warm HTTP stream2 clone must hit STREAM_CACHE_MEMO"
+      );
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
+  }
+}

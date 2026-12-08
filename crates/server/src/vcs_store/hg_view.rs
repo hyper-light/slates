@@ -896,6 +896,10 @@ pub(crate) struct Generation {
   /// The bytes its answer has written so far, as its edge reports them (`HgStores::wrote`): learned as the repository's
   /// fetch demand once the answer ends.
   written: core::cell::Cell<u64>,
+  /// Repository cache epoch captured synchronously at `hold_in` (`hg_cache::current_epoch`),
+  /// preventing a stale pre-policy/pre-phase/pre-obsmarker `stream2` clone from evicting a newer
+  /// post-mutation `STREAM_CACHE_MEMO` entry.
+  cache_epoch: u64,
   /// Lazily computed `stream2` `[c]` cache key cached once across every turn of this held fetch.
   stream_cache_key: Cell<Option<StreamCacheKey>>,
   /// Exclusive in-flight `stream2` `[c]` capture claim held by this fetch, released on save or drop.
@@ -989,6 +993,7 @@ pub(crate) fn hold_in(
   if !held(state, id) {
     return None;
   }
+  let cache_epoch = crate::vcs_http::hg_cache::current_epoch(id);
   let register = register_of(state, id, room).ok()?;
   let stamp = {
     let (_, store) = state.vcs_stores.mercurial_ref(id)?;
@@ -1026,6 +1031,7 @@ pub(crate) fn hold_in(
     register,
     _fetching: crate::vcs_share::Live::fetch(id),
     written: core::cell::Cell::new(0),
+    cache_epoch,
     stream_cache_key: Cell::new(None),
     stream_capture_claim: Cell::new(None),
   })
@@ -1341,6 +1347,8 @@ struct StreamCacheMemo {
   bytes: usize,
   in_flight: Vec<(StreamCacheKey, usize)>,
   in_flight_bytes: usize,
+  claims_granted: u64,
+  completed_saves: u64,
 }
 
 impl StreamCacheMemo {
@@ -1376,6 +1384,7 @@ impl StreamCacheMemo {
     }
     self.in_flight_bytes = self.in_flight_bytes.saturating_add(claim_len);
     self.in_flight.push((key, claim_len));
+    self.claims_granted = self.claims_granted.saturating_add(1);
     true
   }
 
@@ -1403,6 +1412,7 @@ impl StreamCacheMemo {
       self.bytes = self.bytes.saturating_sub(old.accounted_bytes);
     }
     self.bytes = self.bytes.saturating_add(len);
+    self.completed_saves = self.completed_saves.saturating_add(1);
     self.entries.push_back(StreamCacheMemoEntry {
       key,
       value,
@@ -1718,6 +1728,19 @@ fn try_answer_tip_log_cache<W: slates_hg::render::StoreWants + ?Sized>(
   }
 }
 
+/// Lifetime backing of [`LazyStreamCache`]: either a held [`Generation`] (spanning all turns of
+/// a streamed fetch and owning an RAII in-flight capture claim) or an ephemeral single-step view
+/// (which may read existing memo snapshots but never claims an in-flight capture).
+enum StreamCacheSlots<'s> {
+  /// Backed by a held [`Generation`] across streamed turns.
+  Held {
+    key: &'s Cell<Option<StreamCacheKey>>,
+    claim: &'s Cell<Option<StreamCacheKey>>,
+  },
+  /// Single-step ephemeral lend; never acquires an in-flight capture claim.
+  Ephemeral { key: Cell<Option<StreamCacheKey>> },
+}
+
 /// Lazy `stream2` `[c]` cache memo context attached to [`ServedView`]: avoids eager BLAKE3 hashing
 /// on non-`stream2` commands and caches the computed [`StreamCacheKey`] once per [`Generation`].
 struct LazyStreamCache<'s> {
@@ -1729,21 +1752,24 @@ struct LazyStreamCache<'s> {
   index: &'s HgIndex,
   content: &'s ContentStore,
   cap: usize,
-  held_key: Option<&'s Cell<Option<StreamCacheKey>>>,
-  held_claim: Option<&'s Cell<Option<StreamCacheKey>>>,
-  local_key: Cell<Option<StreamCacheKey>>,
-  local_claim: Cell<Option<StreamCacheKey>>,
+  slots: StreamCacheSlots<'s>,
 }
 
 impl LazyStreamCache<'_> {
   /// Returns the key slot (held across turns when lent via [`Generation`], else view-local).
   fn key_slot(&self) -> &Cell<Option<StreamCacheKey>> {
-    self.held_key.unwrap_or(&self.local_key)
+    match &self.slots {
+      StreamCacheSlots::Held { key, .. } => key,
+      StreamCacheSlots::Ephemeral { key } => key,
+    }
   }
 
-  /// Returns the claim slot (owned by [`Generation`] when held, else released on view drop).
-  fn claim_slot(&self) -> &Cell<Option<StreamCacheKey>> {
-    self.held_claim.unwrap_or(&self.local_claim)
+  /// Returns the capture claim slot owned by [`Generation`], or `None` on ephemeral views.
+  fn claim_slot(&self) -> Option<&Cell<Option<StreamCacheKey>>> {
+    match &self.slots {
+      StreamCacheSlots::Held { claim, .. } => Some(claim),
+      StreamCacheSlots::Ephemeral { .. } => None,
+    }
   }
 
   /// Computes [`StreamCacheKey`] once on first `stream2` demand and caches it in [`Self::key_slot`].
@@ -1771,14 +1797,6 @@ impl LazyStreamCache<'_> {
 pub(crate) struct ServedView<'s> {
   inner: Indexed<'s>,
   stream_cache: LazyStreamCache<'s>,
-}
-
-impl Drop for ServedView<'_> {
-  fn drop(&mut self) {
-    if let Some(claim) = self.stream_cache.local_claim.take() {
-      release_stream_cache_claim(&claim);
-    }
-  }
 }
 
 impl HgRepository for ServedView<'_> {
@@ -1943,7 +1961,12 @@ impl Store for ServedView<'_> {
   }
 
   fn try_claim_stream_cache_capture(&self, bytes: u64) -> bool {
-    let slot = self.stream_cache.claim_slot();
+    if !self.stream_cache.is_current_stamp {
+      return false;
+    }
+    let Some(slot) = self.stream_cache.claim_slot() else {
+      return false;
+    };
     if slot.get().is_some() {
       return false;
     }
@@ -1961,13 +1984,16 @@ impl Store for ServedView<'_> {
   }
 
   fn abort_stream_cache_capture(&self) {
-    if let Some(claim) = self.stream_cache.claim_slot().take() {
+    if let Some(claim) = self.stream_cache.claim_slot().and_then(Cell::take) {
       release_stream_cache_claim(&claim);
     }
   }
 
   fn save_stream_caches(&self, cached: CachedStreamCaches) {
-    if let Some(claim) = self.stream_cache.claim_slot().take() {
+    let Some(slot) = self.stream_cache.claim_slot() else {
+      return;
+    };
+    if let Some(claim) = slot.take() {
       release_stream_cache_claim(&claim);
     }
     if !self.stream_cache.is_current_stamp {
@@ -2024,7 +2050,8 @@ fn lend_served_held_in<R>(
   let stamp = generation.stamp?;
   let made = super::lent_state(state, |state| {
     let (content, store) = state.vcs_stores.mercurial_ref(generation.id)?;
-    let is_current_stamp = (store.generation, store.index.stamp()) == stamp;
+    let is_current_stamp = (store.generation, store.index.stamp()) == stamp
+      && crate::vcs_http::hg_cache::current_epoch(generation.id) == generation.cache_epoch;
     let fork = state
       .vcs_stores
       .hg_forks
@@ -2044,10 +2071,10 @@ fn lend_served_held_in<R>(
         index: &fork.index,
         content,
         cap: crate::vcs_http::hg_cache::small_cache_cap_bytes(state),
-        held_key: Some(&generation.stream_cache_key),
-        held_claim: Some(&generation.stream_capture_claim),
-        local_key: Cell::new(None),
-        local_claim: Cell::new(None),
+        slots: StreamCacheSlots::Held {
+          key: &generation.stream_cache_key,
+          claim: &generation.stream_capture_claim,
+        },
       },
     };
     let stepped = step(&view, room);
@@ -2092,10 +2119,9 @@ fn lend_served_in<R>(
         index: &store.index,
         content,
         cap: crate::vcs_http::hg_cache::small_cache_cap_bytes(state),
-        held_key: None,
-        held_claim: None,
-        local_key: Cell::new(None),
-        local_claim: Cell::new(None),
+        slots: StreamCacheSlots::Ephemeral {
+          key: Cell::new(None),
+        },
       },
     };
     Some(step(&view, room))
@@ -2112,8 +2138,68 @@ fn lend_served_in<R>(
   made
 }
 
+/// Reads `(claims_granted, completed_saves, in_flight_len, in_flight_bytes)` from
+/// [`STREAM_CACHE_MEMO`] for edge deduplication tests.
 #[cfg(test)]
-mod cache_memo_tests {
+pub(crate) fn stream_cache_memo_snapshot() -> (u64, u64, usize, usize) {
+  STREAM_CACHE_MEMO.with(|cell| {
+    let memo = cell.borrow();
+    (
+      memo.claims_granted,
+      memo.completed_saves,
+      memo.in_flight.len(),
+      memo.in_flight_bytes,
+    )
+  })
+}
+
+/// Counts live `hg_forks` held on `state` for repository `id` for edge leak tests.
+#[cfg(test)]
+pub(crate) fn held_forks_count(state: &ShardState, id: RepositoryId) -> usize {
+  state.vcs_stores.hg_forks.get(&id).map_or(0, Vec::len)
+}
+
+/// One decoded bundle2 part (`kind`, `params`, concatenated `payload`) for chunk-independent
+/// byte-exact equality checks in stream2 tests.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DecodedBundle2Part {
+  kind: Vec<u8>,
+  params: Vec<(Vec<u8>, Vec<u8>)>,
+  payload: Vec<u8>,
+}
+
+/// Decodes a bundle2 stream into [`DecodedBundle2Part`] entries so semantic equality assertions
+/// verify exact headers, parameters (`filecount`, `bytecount`, `requirements`), and concatenated
+/// payload bytes independently of step-quantum chunk framing boundaries.
+#[cfg(test)]
+pub(crate) fn decode_bundle2_parts(raw: &[u8]) -> Vec<DecodedBundle2Part> {
+  let bundle =
+    slates_hg::bundle2::Bundle2::decode(raw, &mut Admission::new(u64::MAX)).expect("bundle2");
+  bundle
+    .parts
+    .iter()
+    .enumerate()
+    .map(|(idx, part)| {
+      let params = part
+        .params
+        .iter()
+        .map(|param| (param.key.to_vec(), param.value.to_vec()))
+        .collect();
+      let payload = bundle
+        .payload_bytes(idx, &mut Admission::new(u64::MAX))
+        .expect("part payload");
+      DecodedBundle2Part {
+        kind: part.kind.to_vec(),
+        params,
+        payload,
+      }
+    })
+    .collect()
+}
+
+#[cfg(test)]
+pub(crate) mod cache_memo_tests {
   use slates_db::catalog::{Principal, RepositoryId};
   use slates_hg::Admission;
   use slates_hg::serve::getbundle::{Answering, Asked};
@@ -2480,7 +2566,7 @@ mod cache_memo_tests {
   }
 
   /// Creates a Mercurial repo with a linear chain of `count` commits for stream-cache tests.
-  async fn repo_with_commits(name: &str, count: usize) -> (Principal, RepositoryId) {
+  pub(crate) async fn repo_with_commits(name: &str, count: usize) -> (Principal, RepositoryId) {
     let push_bytes = linear_commits_bundle(count);
     let owner = Principal::Uid {
       host: slates_db::HostId(0),
@@ -2574,6 +2660,16 @@ mod cache_memo_tests {
       assert!(hold_lazy.stream_cache_key.get().is_none());
       drop(hold_lazy);
 
+      // Ephemeral lend views must never acquire an in-flight capture claim.
+      let ephemeral_claimed = stores
+        .lend(id, &mut room, |view, _| {
+          slates_hg::serve::getbundle::Store::try_claim_stream_cache_capture(view, 128)
+        })
+        .expect("ephemeral lend");
+      assert!(!ephemeral_claimed);
+      assert_eq!(super::stream_cache_memo_snapshot().2, 0);
+      assert_eq!(super::stream_cache_memo_snapshot().3, 0);
+
       let asked = Asked {
         bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
         cg: Some(b"0"),
@@ -2592,7 +2688,10 @@ mod cache_memo_tests {
         )
       });
       let tight = run_stream2_with_budget(id, plan_only_spent.saturating_add(64)).await;
-      assert_eq!(tight, baseline);
+      assert_eq!(
+        super::decode_bundle2_parts(&tight),
+        super::decode_bundle2_parts(&baseline)
+      );
       let after = on(|state| {
         (
           counter(state, STREAM_CACHE_HITS),
@@ -2757,6 +2856,88 @@ mod cache_memo_tests {
           Some(manifest_b.clone())
         );
       });
+    });
+  }
+
+  /// R2 P4 #1 regression: do start a cold `stream2` clone A before toggling `hg_publishing`
+  /// (which bumps `hg_cache::current_epoch(id)` while leaving `(store.generation, index.stamp())`
+  /// unchanged), complete post-mutation clone B to populate `STREAM_CACHE_MEMO`, and then finish
+  /// stale clone A. Expect: stale clone A releases its in-flight claim WITHOUT saving or evicting
+  /// clone B's live post-mutation memo entry, so clone C immediately hits `STREAM_CACHE_HITS`.
+  #[test]
+  fn hg_stream_cache_stale_pre_policy_clone_does_not_evict_post_mutation_memo() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let name = "hg-stale-epoch";
+      let (owner, id) = repo_with_commits(name, 16).await;
+      let mut stores = ServedViews;
+      let asked = Asked {
+        bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+        cg: Some(b"0"),
+        stream: Some(b"1"),
+        ..Default::default()
+      };
+
+      // Start clone A before policy mutation (claims capture at pre-mutation cache_epoch).
+      let mut room_a = Admission::new(1 << 24);
+      let hold_a = stores.hold(id, &mut room_a).expect("hold a");
+      let mut ans_a = stores
+        .lend_held(&hold_a, &mut room_a, |view, r| {
+          Answering::begin(view, &asked, r)
+        })
+        .expect("lent a")
+        .expect("begin a");
+
+      // Toggle `hg_publishing` (bumps hg_cache::current_epoch(id), stamp unchanged).
+      on(|state| toggle_publishing(state, &owner, name, id));
+
+      // Complete post-mutation clone B -> populates STREAM_CACHE_MEMO for the new policy.
+      let post_b = run_stream2(id).await;
+      let (_, saves_after_b, _, _) = super::stream_cache_memo_snapshot();
+
+      // Finish stale pre-mutation clone A -> must release claim without evicting B's entry.
+      let mut wire_a = Vec::new();
+      loop {
+        while ans_a.wants().is_some() {
+          let mut wants = AnswerWants(&mut ans_a);
+          assert!(
+            stores
+              .answer_wants((&hold_a, id, 1 << 20), &mut wants)
+              .await
+          );
+        }
+        let mut step_room = Admission::new(1 << 22);
+        let more = stores
+          .lend_held(&hold_a, &mut step_room, |view, r| {
+            ans_a.step(view, r, &mut wire_a)
+          })
+          .expect("lent step a")
+          .expect("step a");
+        if !more {
+          break;
+        }
+      }
+      drop(hold_a);
+
+      let (_, saves_after_a, in_flight_len, in_flight_bytes) = super::stream_cache_memo_snapshot();
+      assert_eq!((in_flight_len, in_flight_bytes), (0, 0));
+      assert_eq!(
+        saves_after_a, saves_after_b,
+        "stale pre-policy clone must not overwrite live post-mutation STREAM_CACHE_MEMO"
+      );
+
+      // Post-mutation clone C must still hit B's cached entry directly!
+      let hits_before_c = on(|state| counter(state, STREAM_CACHE_HITS));
+      let post_c = run_stream2(id).await;
+      assert_eq!(
+        super::decode_bundle2_parts(&post_c),
+        super::decode_bundle2_parts(&post_b)
+      );
+      let hits_after_c = on(|state| counter(state, STREAM_CACHE_HITS));
+      assert_eq!(
+        hits_after_c,
+        hits_before_c.saturating_add(1),
+        "live post-mutation memo entry must survive stale pre-policy clone completion"
+      );
     });
   }
 }

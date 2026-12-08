@@ -1994,7 +1994,7 @@ fn collect_committed_tip_logs(
   let mut entries = Vec::new();
   let mut seen_manifests = HashSet::new();
   for cs_node in heads.into_iter().take(max_heads) {
-    if slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns {
+    if deadline_expired(Some((started, budget_ns))) {
       break;
     }
     collect_head_log_entries(
@@ -2039,7 +2039,7 @@ fn collect_head_log_entries(
   }
   if cs_row.manifest == slates_hg::NULL_NODE
     || !seen_manifests.insert(cs_row.manifest)
-    || slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns
+    || deadline_expired(Some((started, budget_ns)))
   {
     return;
   }
@@ -2061,9 +2061,9 @@ fn collect_head_log_entries(
 }
 
 /// Reconstructs committed manifest `manifest_node` in memory without calling `slates-store`:
-/// reads directly from `(index, content)` when its `ContentStore` chain is resident, or applies
-/// resident deltas above a previously cached ancestor manifest bounded by `cap_u64` and
-/// `(started, budget_ns)`.
+/// walks the manifest delta chain within `(cap_u64, started, budget_ns)` and applies resident
+/// deltas above either a resident base or a previously cached ancestor manifest, enforcing the
+/// deadline at every chain hop and every delta application.
 fn resolve_committed_manifest_text(
   state: &ShardState,
   repository: RepositoryId,
@@ -2071,25 +2071,22 @@ fn resolve_committed_manifest_text(
   manifest_node: Node,
   (cap_u64, started, budget_ns): (u64, u64, u64),
 ) -> Option<Vec<u8>> {
-  let mf_rev = index.rev(content, slates_hg::index::Log::Manifest, &manifest_node)?;
-  let mf_row = index.revision(content, slates_hg::index::Log::Manifest, mf_rev)?;
-  if mf_row.len > cap_u64 {
-    return None;
-  }
-  if let Some(text) = index.revision_text(content, slates_hg::index::Log::Manifest, mf_rev) {
-    return Some(text);
-  }
-  let needed = needed_manifest_chain(index, content, manifest_node)?;
-  if needed.away_len > cap_u64 || needed.max_len > cap_u64 {
-    return None;
-  }
-  let away_text = hg_view::cached_manifest_text_by_node(state, repository, needed.away)?;
-  apply_needed_manifest_within(
-    away_text,
-    &needed.deltas,
-    cap_u64,
-    Some((started, budget_ns)),
-  )
+  let deadline = Some((started, budget_ns));
+  let (base_text, deltas) =
+    match walk_manifest_chain(index, content, manifest_node, (Some(cap_u64), deadline))? {
+      ManifestChain::Resident { base, deltas } => {
+        let base_text = match base {
+          Some((bytes, len)) => content.object_bytes(&bytes, len)?,
+          None => Vec::new(),
+        };
+        (base_text, deltas)
+      }
+      ManifestChain::Away(needed) => {
+        let away_text = hg_view::cached_manifest_text_by_node(state, repository, needed.away)?;
+        (away_text, needed.deltas)
+      }
+    };
+  apply_needed_manifest_within(base_text, &deltas, cap_u64, deadline)
 }
 
 /// A push's run once its outcome stands. Committed, its file revisions are noted for a home and let go a turn at a time
@@ -3387,6 +3384,13 @@ pub(crate) struct NeededManifest {
   pub(crate) deltas: Vec<Vec<u8>>,
 }
 
+/// Whether an optional `(started, budget_ns)` deadline has elapsed on the shard clock.
+fn deadline_expired(deadline: Option<(u64, u64)>) -> bool {
+  deadline.is_some_and(|(started, budget_ns)| {
+    slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns
+  })
+}
+
 /// Applies `deltas` on top of `text` (oldest first), bounding every intermediate patched text to
 /// `cap_bytes` via `Admission` and aborting early if `deadline` `(started, budget_ns)` expires.
 fn apply_needed_manifest_within(
@@ -3396,9 +3400,7 @@ fn apply_needed_manifest_within(
   deadline: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
   for delta in deltas {
-    if let Some((started, budget_ns)) = deadline
-      && slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns
-    {
+    if deadline_expired(deadline) {
       return None;
     }
     let mut room = slates_hg::Admission::new(cap_bytes);
@@ -3440,7 +3442,7 @@ pub(crate) fn missing_endpoint_logs(
     }
     if cs_row.manifest != slates_hg::NULL_NODE
       && !missing_mf.iter().any(|seen| seen.target == cs_row.manifest)
-      && let Some(needed) = needed_manifest_chain(index, content, cs_row.manifest)
+      && let Some(needed) = needed_manifest_chain(index, content, cs_row.manifest, None)
     {
       missing_mf.push(needed);
     }
@@ -3448,44 +3450,118 @@ pub(crate) fn missing_endpoint_logs(
   (missing_cs, missing_mf)
 }
 
-/// Walks `target`'s manifest delta chain in `index`: returns `None` when every link is resident in
-/// `content`, or `Some(NeededManifest)` naming the first let-go ancestor plus any resident deltas
-/// sitting above it (handles both already-landed let-go manifests and fresh unlanded resident
-/// deltas sitting on top of a let-go base).
-fn needed_manifest_chain(
+/// Outcome of walking a manifest's delta chain in `(index, content)`.
+enum ManifestChain {
+  /// Every link down to the base is resident in `content`: optional `(content_id, len)` of the
+  /// non-empty full-text base plus oldest-first resident deltas above it.
+  Resident {
+    base: Option<(slates_vcs::ContentId, u64)>,
+    deltas: Vec<Vec<u8>>,
+  },
+  /// Walk hit a let-go ancestor on `vcs_disk` with oldest-first resident deltas above it.
+  Away(NeededManifest),
+}
+
+/// Single step while walking a manifest delta chain backward from `target` toward its base.
+enum ManifestStep {
+  /// Continue walking at `base_rev`, optionally recording a resident delta byte vector.
+  Next {
+    base_rev: u32,
+    delta: Option<Vec<u8>>,
+  },
+  /// Reached a resident base (empty when `None`, else `(content_id, len)`).
+  ResidentBase(Option<(slates_vcs::ContentId, u64)>),
+  /// Reached a let-go ancestor `(away, away_len)`.
+  AwayBase { away: Node, away_len: u64 },
+}
+
+/// Classifies one manifest row during a backward delta-chain walk.
+fn classify_manifest_row(
+  content: &slates_vcs::ContentStore,
+  row: &slates_hg::index::RevisionRow,
+) -> Option<ManifestStep> {
+  if row.base != slates_hg::index::NONE && row.stored == 0 {
+    return Some(ManifestStep::Next {
+      base_rev: row.base,
+      delta: None,
+    });
+  }
+  if row.base == slates_hg::index::NONE && row.len == 0 {
+    return Some(ManifestStep::ResidentBase(None));
+  }
+  if !content.holds_whole(&row.bytes) {
+    return Some(ManifestStep::AwayBase {
+      away: row.node,
+      away_len: row.len,
+    });
+  }
+  if row.base == slates_hg::index::NONE {
+    return Some(ManifestStep::ResidentBase(Some((row.bytes, row.len))));
+  }
+  let delta = content.object_bytes(&row.bytes, row.stored)?;
+  Some(ManifestStep::Next {
+    base_rev: row.base,
+    delta: Some(delta),
+  })
+}
+
+/// Walks `target`'s manifest delta chain in `(index, content)` within an optional intermediate
+/// text-length cap and `(started, budget_ns)` deadline.
+fn walk_manifest_chain(
   index: &HgIndex,
   content: &slates_vcs::ContentStore,
   target: Node,
-) -> Option<NeededManifest> {
+  (cap_u64, deadline): (Option<u64>, Option<(u64, u64)>),
+) -> Option<ManifestChain> {
   let mut rev = index.rev(content, slates_hg::index::Log::Manifest, &target)?;
   let mut deltas = Vec::new();
   let mut max_len = 0_u64;
   loop {
+    if deadline_expired(deadline) {
+      return None;
+    }
     let row = index.revision(content, slates_hg::index::Log::Manifest, rev)?;
     max_len = max_len.max(row.len);
-    if row.base != slates_hg::index::NONE && row.stored == 0 {
-      rev = row.base;
-      continue;
-    }
-    if row.base == slates_hg::index::NONE && row.len == 0 {
+    if cap_u64.is_some_and(|cap| max_len > cap) {
       return None;
     }
-    if !content.holds_whole(&row.bytes) {
-      deltas.reverse();
-      return Some(NeededManifest {
-        target,
-        away: row.node,
-        away_len: row.len,
-        max_len,
-        deltas,
-      });
+    match classify_manifest_row(content, &row)? {
+      ManifestStep::Next { base_rev, delta } => {
+        deltas.extend(delta);
+        rev = base_rev;
+      }
+      ManifestStep::ResidentBase(base) => {
+        deltas.reverse();
+        return Some(ManifestChain::Resident { base, deltas });
+      }
+      ManifestStep::AwayBase { away, away_len } => {
+        deltas.reverse();
+        return Some(ManifestChain::Away(NeededManifest {
+          target,
+          away,
+          away_len,
+          max_len,
+          deltas,
+        }));
+      }
     }
-    if row.base == slates_hg::index::NONE {
-      return None;
-    }
-    let delta = content.object_bytes(&row.bytes, row.stored)?;
-    deltas.push(delta);
-    rev = row.base;
+  }
+}
+
+/// Walks `target`'s manifest delta chain in `index` within an optional `(started, budget_ns)`
+/// deadline: returns `None` when every link is resident in `content` (or the deadline expires), or
+/// `Some(NeededManifest)` naming the first let-go ancestor plus any resident deltas sitting above
+/// it (handles both already-landed let-go manifests and fresh unlanded resident deltas sitting on
+/// top of a let-go base).
+fn needed_manifest_chain(
+  index: &HgIndex,
+  content: &slates_vcs::ContentStore,
+  target: Node,
+  deadline: Option<(u64, u64)>,
+) -> Option<NeededManifest> {
+  match walk_manifest_chain(index, content, target, (None, deadline))? {
+    ManifestChain::Away(needed) => Some(needed),
+    ManifestChain::Resident { .. } => None,
   }
 }
 
@@ -9838,6 +9914,172 @@ mod verify_pool_tests {
         hits_after_inc1 > hits_after_inc0,
         "second incremental push must also hit refreshed tip-log cache"
       );
+    });
+  }
+
+  /// Builds an in-memory resident 4-revision manifest delta chain (`rev 3 -> rev 2 -> rev 1 ->
+  /// rev 0` base) in a fresh `(HgIndex, ContentStore)` and verifies `rev 3` is a non-base delta.
+  fn build_resident_manifest_chain(
+    made: &[super::tests::Made],
+  ) -> (slates_hg::index::HgIndex, slates_vcs::ContentStore) {
+    let mut content = slates_vcs::ContentStore::new(4 << 20, 4096).expect("content store");
+    let mut index = slates_hg::index::HgIndex::new();
+    for item in made {
+      let cs_bytes = content.put(&item.text).expect("put changeset");
+      let cs = slates_hg::index::NewChangeset {
+        node: item.node,
+        p1: item.p1,
+        p2: slates_hg::NULL_NODE,
+        flags: 0,
+        len: u64::try_from(item.text.len()).expect("cs len"),
+        text: cs_bytes,
+        manifest: item.manifest.0,
+        closed: false,
+        branch: b"default",
+      };
+      index
+        .append_changesets(&mut content, &[cs])
+        .expect("append changeset");
+      let bytes = content.put(&item.manifest.2).expect("put manifest");
+      let rev = slates_hg::index::NewRevision {
+        node: item.manifest.0,
+        p1: item.manifest.1,
+        p2: slates_hg::NULL_NODE,
+        link: item.node,
+        flags: 0,
+        len: u64::try_from(item.manifest.2.len()).expect("len"),
+        bytes,
+        block: None,
+      };
+      index
+        .append_revisions(&mut content, slates_hg::index::Log::Manifest, &[rev])
+        .expect("append manifest rev");
+    }
+    let tip_rev = index
+      .rev(
+        &content,
+        slates_hg::index::Log::Manifest,
+        &made.last().expect("tip").manifest.0,
+      )
+      .expect("tip rev");
+    let tip_row = index
+      .revision(&content, slates_hg::index::Log::Manifest, tip_rev)
+      .expect("tip row");
+    assert_ne!(
+      tip_row.base,
+      slates_hg::index::NONE,
+      "tip manifest must be a resident delta chain over earlier revisions"
+    );
+    (index, content)
+  }
+
+  /// R2 P4 #2 regression: do invoke `resolve_committed_manifest_text` and `needed_manifest_chain`
+  /// with an already-expired deadline (`budget_ns = 0`) and with `STEP_QUANTUM_CEILING_NS` on BOTH
+  /// a resident multi-delta manifest chain and a post-commit away manifest chain. Expect:
+  /// `budget_ns = 0` aborts immediately returning `None` on both resident and away chains, while
+  /// the generous deadline resolves the exact committed manifest text.
+  #[test]
+  fn hg_tip_log_resolve_committed_manifest_honors_deadline_on_resident_chain() {
+    let commits = [
+      ("a.txt", "c0", b"base-0".as_slice(), None, "default"),
+      ("b.txt", "c1", b"base-1".as_slice(), Some(0), "default"),
+      ("c.txt", "c2", b"base-2".as_slice(), Some(1), "default"),
+      ("d.txt", "c3", b"base-3".as_slice(), Some(2), "default"),
+    ];
+    let made = super::tests::history_of(&commits);
+    let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0, 1, 2, 3]);
+    let expected_manifest = made.last().expect("tip").manifest.2.clone();
+    let tip_manifest_node = made.last().expect("tip").manifest.0;
+
+    crate::test_store::run_on_stored_shard(move || async move {
+      let owner = slates_db::catalog::Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let repo = crate::test_store::created(
+        &owner,
+        (
+          "hg-manifest-deadline",
+          slates_ipc::protocol::VcsTool::Mercurial,
+          slates_ipc::protocol::ObjectFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+      let force = slates_hg::push::check::HeadsArgument::Force;
+      let mut room = slates_hg::Admission::new(1 << 24);
+      let pushed = super::unbundle(repo, (&owner, &force, &bundle), &mut room).await;
+      assert!(matches!(pushed, Some(super::PushOutcome::Accepted(_))));
+
+      crate::repository::svn_commit::tests::on(|state| {
+        let (res_index, res_content) = build_resident_manifest_chain(&made);
+        let now = slates_rt::futures::now_ns();
+        let cap = u64::try_from(crate::vcs_http::hg_cache::small_cache_cap_bytes(state))
+          .unwrap_or(u64::MAX);
+
+        // 1. Resident multi-delta manifest chain: budget_ns = 0 must abort immediately; generous
+        // budget must reconstruct exact manifest text.
+        assert_eq!(
+          super::resolve_committed_manifest_text(
+            state,
+            repo,
+            (&res_index, &res_content),
+            tip_manifest_node,
+            (cap, now, 0),
+          ),
+          None,
+          "expired deadline (budget_ns=0) must abort resident delta chain walk immediately"
+        );
+        assert_eq!(
+          super::resolve_committed_manifest_text(
+            state,
+            repo,
+            (&res_index, &res_content),
+            tip_manifest_node,
+            (cap, now, crate::config::STEP_QUANTUM_CEILING_NS),
+          ),
+          Some(expected_manifest.clone())
+        );
+
+        // 2. Post-commit away manifest chain: both `needed_manifest_chain` and
+        // `resolve_committed_manifest_text` must honor `budget_ns = 0` and succeed within ceiling.
+        let (expired_needed, live_needed, expired_away, generous_away) =
+          crate::vcs_store::lent_state(state, |state| {
+            let (content, store) = state.vcs_stores.mercurial_ref(repo).expect("hg store");
+            let exp_need = super::needed_manifest_chain(
+              &store.index,
+              content,
+              tip_manifest_node,
+              Some((now, 0)),
+            );
+            let ok_need = super::needed_manifest_chain(
+              &store.index,
+              content,
+              tip_manifest_node,
+              Some((now, crate::config::STEP_QUANTUM_CEILING_NS)),
+            );
+            let expired = super::resolve_committed_manifest_text(
+              state,
+              repo,
+              (&store.index, content),
+              tip_manifest_node,
+              (cap, now, 0),
+            );
+            let generous = super::resolve_committed_manifest_text(
+              state,
+              repo,
+              (&store.index, content),
+              tip_manifest_node,
+              (cap, now, crate::config::STEP_QUANTUM_CEILING_NS),
+            );
+            (exp_need, ok_need, expired, generous)
+          });
+        assert!(expired_needed.is_none());
+        assert!(live_needed.is_some());
+        assert_eq!(expired_away, None);
+        assert_eq!(generous_away, Some(expected_manifest.clone()));
+      });
     });
   }
 }
