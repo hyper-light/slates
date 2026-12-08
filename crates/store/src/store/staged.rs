@@ -125,23 +125,57 @@ impl<'a, F: BlockFile> StagedRows<'a, F> {
   }
 
   /// Stages `value` (a deletion when `None`) under `key`, refusing `LimitExceeded` with nothing
-  /// staged when the buffer would pass its budget.
+  /// staged when the buffer would pass its budget. Takes one `BTreeMap` lookup whenever the
+  /// addition fits within `budget`, checking the prior entry only at the budget edge.
   fn stage(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
     let added = key.len().saturating_add(value.map_or(0, <[u8]>::len));
-    let released = self.writes.get(key).map_or(0, |old| {
-      key.len().saturating_add(old.as_ref().map_or(0, Vec::len))
-    });
+    if self
+      .staged_bytes
+      .checked_add(added)
+      .is_some_and(|sum| sum <= self.budget)
+    {
+      let old = self.writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+      let released = old.map_or(0, |prev| {
+        key.len().saturating_add(prev.as_ref().map_or(0, Vec::len))
+      });
+      self.staged_bytes = self
+        .staged_bytes
+        .saturating_sub(released)
+        .saturating_add(added);
+      return Ok(());
+    }
+    self.stage_at_budget(key, value, added)
+  }
+
+  /// Boundary path of [`Self::stage`] when `staged_bytes + added` would pass `budget`: updates an
+  /// existing staged key in place when releasing its prior bytes keeps total bytes within `budget`,
+  /// else refuses `LimitExceeded` without mutating `self.writes`.
+  fn stage_at_budget(
+    &mut self,
+    key: &[u8],
+    value: Option<&[u8]>,
+    added: usize,
+  ) -> Result<(), Error> {
+    let limit = u64::try_from(self.budget).unwrap_or(u64::MAX);
+    let Some(existing) = self.writes.get_mut(key) else {
+      return Err(Error::LimitExceeded {
+        what: STAGED_ROWS,
+        limit,
+      });
+    };
+    let released = key
+      .len()
+      .saturating_add(existing.as_ref().map_or(0, Vec::len));
     let total = self
       .staged_bytes
       .saturating_sub(released)
-      .saturating_add(added);
-    if total > self.budget {
-      return Err(Error::LimitExceeded {
+      .checked_add(added)
+      .filter(|total| *total <= self.budget)
+      .ok_or(Error::LimitExceeded {
         what: STAGED_ROWS,
-        limit: u64::try_from(self.budget).unwrap_or(u64::MAX),
-      });
-    }
-    self.writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        limit,
+      })?;
+    *existing = value.map(<[u8]>::to_vec);
     self.staged_bytes = total;
     Ok(())
   }

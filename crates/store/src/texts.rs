@@ -442,6 +442,52 @@ const KEEPER_SEQUENCE_AT: usize = 1 + REPOSITORY + IDENTITY;
 const TOOLS: u8 = b'I';
 /// Format: a tool id row's key before the id: the tag, the repository, the path's BLAKE3 (the id's bytes follow).
 const TOOL_KEY_FIXED: usize = 1 + REPOSITORY + IDENTITY;
+/// Format: a tool id row's value: the text's identity followed by its [`TextRow`].
+const TOOL_VALUE_BYTES: usize = IDENTITY + TEXT_VALUE_BYTES;
+/// Format: mantle branch leaf entry framing per row beyond its key suffix and value bytes:
+/// 2-byte slot + 4-byte head + 2-byte suffix len + 1-byte op + 2-byte value len (`LEAST_ENTRY`).
+const LEAF_ENTRY_FRAMING: usize = 2 + 4 + 2 + 1 + 2;
+
+/// Derived: maximum `I` rows that fit in one engine leaf page of `page_size` bytes for tool ids
+/// averaging `avg_id_bytes` bytes (prefix-compressed against [`TOOL_KEY_FIXED`]):
+/// `page_size / (LEAF_ENTRY_FRAMING + TOOL_VALUE_BYTES + avg_id_bytes)`, floored at 1.
+fn tool_rows_per_leaf(page_size: usize, avg_id_bytes: usize) -> usize {
+  let entry_bytes = LEAF_ENTRY_FRAMING
+    .saturating_add(TOOL_VALUE_BYTES)
+    .saturating_add(avg_id_bytes);
+  page_size.checked_div(entry_bytes).unwrap_or(1).max(1)
+}
+
+/// Derived: whether `stats` shows a sparse key distribution where finishing remaining asks via
+/// Bloom-filtered point lookups (`ShardDb::get`) beats continuing prefix scans (`ShardDb::scan`):
+/// - Always switch if the page coalesced at most one distinct ask (`matched_unique <= 1`).
+/// - When `trunk_opened == 0`, every scanned row lives in the hash-indexed memtable (`HashMem`),
+///   where point lookups probe one slot with no leaf-page amortization (`scanned > matched_unique`).
+/// - When `trunk_opened > 0`, starting a scan page reads `trunk_opened` landing leaf pages (one
+///   per open branch, without Bloom filtering) plus `scanned / rows_per_leaf` sequential pages,
+///   whereas Bloom-filtered point lookups read at most one leaf page per matched ask; multiplying
+///   by `rows_per_leaf` avoids integer truncation:
+///   `trunk_opened * rows_per_leaf + scanned > matched_unique * rows_per_leaf`.
+fn is_sparse_scan(
+  stats: PageStats,
+  page_size: usize,
+  avg_id_bytes: usize,
+  trunk_opened: u64,
+) -> bool {
+  if stats.matched_unique <= 1 {
+    return true;
+  }
+  if trunk_opened == 0 {
+    return stats.scanned > stats.matched_unique;
+  }
+  let rows_per_leaf = tool_rows_per_leaf(page_size, avg_id_bytes);
+  let opened = usize::try_from(trunk_opened).unwrap_or(usize::MAX);
+  let scan_cost = opened
+    .saturating_mul(rows_per_leaf)
+    .saturating_add(stats.scanned);
+  let point_cost = stats.matched_unique.saturating_mul(rows_per_leaf);
+  scan_cost > point_cost
+}
 
 /// How a landed text is made ([`Store::text_row`]): the changeset that kept it, its length, its edit's base (none for a
 /// whole), and where the edit or the whole lies.
@@ -459,18 +505,30 @@ pub struct TextRow {
   pub form: Form,
 }
 
-/// The ids a [`Store::texts_by_tools`] ask names, with their places among them in key order.
+/// Packs up to the first [`LONG`] bytes of `id` into a big-endian `u64` (zero-padded on the right).
+/// Monotonic with lexicographic byte order (`prefix(a) < prefix(b) => a < b`), resolving almost
+/// every random hash comparison in a single register compare without chasing heap pointers.
+fn tool_id_prefix(id: &[u8]) -> u64 {
+  let mut bytes = [0u8; LONG];
+  let take = id.len().min(LONG);
+  if let (Some(dst), Some(src)) = (bytes.get_mut(..take), id.get(..take)) {
+    dst.copy_from_slice(src);
+  }
+  u64::from_be_bytes(bytes)
+}
+
+/// The ids a [`Store::texts_by_tools`] ask names, with their `(prefix, place)` pairs in key order.
 struct Asked<'a> {
   /// The ids, as asked.
   tool_ids: &'a [Vec<u8>],
-  /// Their places, in the ids' key order.
-  order: &'a [usize],
+  /// Their `(prefix, place)` pairs, in the ids' key order.
+  order: &'a [(u64, usize)],
 }
 
 impl Asked<'_> {
   /// The `at`th id in key order.
   fn id(&self, at: usize) -> Option<&[u8]> {
-    let place = *self.order.get(at)?;
+    let (_, place) = *self.order.get(at)?;
     self.tool_ids.get(place).map(Vec::as_slice)
   }
 }
@@ -478,37 +536,128 @@ impl Asked<'_> {
 /// One asked tool id's answer: the version a page held for it, or `None` while no page has.
 type AskedVersion = Option<(Identity, TextRow)>;
 
+/// Key-shape summary of a sorted [`Asked`] batch, computed once to size scratch buffers and derive
+/// [`tool_rows_per_leaf`] from the batch's actual tool id lengths.
+#[derive(Clone, Copy, Debug)]
+struct BatchKeyShape {
+  unique: usize,
+  max_id_len: usize,
+  avg_id_len: usize,
+}
+
+/// Computes distinct key count, maximum id length, and mean id length across sorted `asked`.
+fn batch_key_shape(asked: &Asked<'_>) -> BatchKeyShape {
+  let mut unique = 0usize;
+  let mut max_id_len = 0usize;
+  let mut total_id_bytes = 0usize;
+  let mut prev: Option<&[u8]> = None;
+  for at in 0..asked.order.len() {
+    let Some(id) = asked.id(at) else {
+      continue;
+    };
+    if prev != Some(id) {
+      unique = unique.saturating_add(1);
+      max_id_len = max_id_len.max(id.len());
+      total_id_bytes = total_id_bytes.saturating_add(id.len());
+      prev = Some(id);
+    }
+  }
+  let avg_id_len = total_id_bytes.checked_div(unique).unwrap_or(0);
+  BatchKeyShape {
+    unique,
+    max_id_len,
+    avg_id_len,
+  }
+}
+
+/// Per-page density counts returned by [`found_in_page`].
+#[derive(Clone, Copy, Debug, Default)]
+struct PageStats {
+  scanned: usize,
+  matched_unique: usize,
+  skipped_unique: usize,
+}
+
+/// Sorts `(tool_id_prefix, place)` pairs in lexicographic key order without allocating a merge
+/// buffer; equal prefixes fall back to full byte comparisons.
+fn sort_tool_order(tool_ids: &[Vec<u8>]) -> Vec<(u64, usize)> {
+  let mut order: Vec<(u64, usize)> = tool_ids
+    .iter()
+    .enumerate()
+    .map(|(place, id)| (tool_id_prefix(id), place))
+    .collect();
+  order.sort_unstable_by(|a, b| {
+    a.0
+      .cmp(&b.0)
+      .then_with(|| tool_ids.get(a.1).cmp(&tool_ids.get(b.1)))
+  });
+  order
+}
+
+/// Advances `*at` past every asked id satisfying `pred`, returning how many distinct ids were
+/// skipped (identical consecutive ids are never split across calls).
+fn skip_asked_while(asked: &Asked<'_>, at: &mut usize, pred: impl Fn(&[u8]) -> bool) -> usize {
+  let mut skipped = 0usize;
+  let mut prev: Option<&[u8]> = None;
+  while let Some(id) = asked.id(*at) {
+    if !pred(id) {
+      break;
+    }
+    if prev != Some(id) {
+      skipped = skipped.saturating_add(1);
+      prev = Some(id);
+    }
+    *at = at.saturating_add(1);
+  }
+  skipped
+}
+
+/// Writes `version` into every slot of `found` whose sorted ask equals `tool_id`, advancing `*at`.
+fn fill_matching_slots(
+  asked: &Asked<'_>,
+  at: &mut usize,
+  tool_id: &[u8],
+  version: (Identity, TextRow),
+  found: &mut [AskedVersion],
+) {
+  while asked.id(*at) == Some(tool_id) {
+    if let Some(slot) = asked
+      .order
+      .get(*at)
+      .and_then(|&(_, place)| found.get_mut(place))
+    {
+      *slot = Some(version);
+    }
+    *at = at.saturating_add(1);
+  }
+}
+
 /// Writes each version a page's `rows` (keys under `start`, in key order) holds for an asked id into `found` at the
-/// id's place, the asks from `at` on matched as the rows pass them; the last id the page read in `last`. Whether the
-/// page read any row of the path.
+/// id's place, the asks from `at` on matched as the rows pass them; the last id the page read in `last`. Returns
+/// [`PageStats`] counting inspected rows, distinct matched asks, and distinct absent asks passed.
 fn found_in_page(
   rows: &mantle_engine::rows::Rows,
   start: &[u8],
   (asked, at): (&Asked<'_>, &mut usize),
   (found, last): (&mut [AskedVersion], &mut Vec<u8>),
-) -> Result<bool, StoreError> {
-  let mut any = false;
+) -> Result<PageStats, StoreError> {
+  let mut stats = PageStats::default();
   for (key, value) in rows.iter() {
     let Some(tool_id) = key.strip_prefix(start) else {
       continue;
     };
-    while asked.id(*at).is_some_and(|id| id < tool_id) {
-      *at = at.saturating_add(1);
-    }
+    let skipped = skip_asked_while(asked, at, |id| id < tool_id);
+    stats.skipped_unique = stats.skipped_unique.saturating_add(skipped);
     if asked.id(*at) == Some(tool_id) {
       let version = decode_tool_value(value)?;
-      while asked.id(*at) == Some(tool_id) {
-        if let Some(slot) = asked.order.get(*at).and_then(|place| found.get_mut(*place)) {
-          *slot = Some(version);
-        }
-        *at = at.saturating_add(1);
-      }
+      stats.matched_unique = stats.matched_unique.saturating_add(1);
+      fill_matching_slots(asked, at, tool_id, version, found);
     }
     last.clear();
     last.extend_from_slice(tool_id);
-    any = true;
+    stats.scanned = stats.scanned.saturating_add(1);
   }
-  Ok(any)
+  Ok(stats)
 }
 
 /// What a [`TextCache`] holds, as a memory status reports it (goal 93, main's ruling of 2026-11-25: after hg's 57k push
@@ -1049,10 +1198,144 @@ fn write_tool_row_entry(
   Ok(())
 }
 
+/// Copies `src` into `buf` starting at `at` without panicking on out-of-bounds slices.
+fn stamp_bytes(buf: &mut [u8], at: usize, src: &[u8]) {
+  if let Some(dst) = buf.get_mut(at..at.saturating_add(src.len())) {
+    dst.copy_from_slice(src);
+  }
+}
+
+/// Reusable pre-prefixed key buffers for one [`put_entries`] call: stamps the fixed tag,
+/// big-endian repository id, and changeset sequence once up front, caches the last hashed path so
+/// consecutive revlog entries of the same path skip BLAKE3 re-hashing, and reuses one `Vec<u8>`
+/// for variable-length `I` keys with zero per-entry heap allocations.
+struct PutKeyBuffers<'e> {
+  keeper: [u8; KEEPER_KEY_BYTES],
+  history: [u8; HISTORY_KEY_BYTES],
+  text: [u8; TEXT_KEY_BYTES],
+  tool: Vec<u8>,
+  last_path: Option<&'e [u8]>,
+}
+
+impl<'e> PutKeyBuffers<'e> {
+  /// Initializes fixed `K`, `H`, `T`, and `I` key prefixes for `(repository, sequence)`.
+  fn new(repository: u128, sequence: u64, max_tool_id_len: usize) -> Self {
+    let repo_bytes = repository.to_be_bytes();
+    let seq_bytes = sequence.to_be_bytes();
+    let mut keeper = [0u8; KEEPER_KEY_BYTES];
+    stamp_bytes(&mut keeper, 0, &[KEEPERS]);
+    stamp_bytes(&mut keeper, 1, &repo_bytes);
+    stamp_bytes(&mut keeper, KEEPER_SEQUENCE_AT, &seq_bytes);
+    let mut history = [0u8; HISTORY_KEY_BYTES];
+    stamp_bytes(&mut history, 0, &[HISTORY]);
+    stamp_bytes(&mut history, 1, &repo_bytes);
+    stamp_bytes(&mut history, TOOL_KEY_FIXED, &seq_bytes);
+    let mut text = [0u8; TEXT_KEY_BYTES];
+    stamp_bytes(&mut text, 0, &[TEXTS]);
+    stamp_bytes(&mut text, 1, &repo_bytes);
+    let mut tool = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(max_tool_id_len));
+    tool.push(TOOLS);
+    tool.extend_from_slice(&repo_bytes);
+    tool.resize(TOOL_KEY_FIXED, 0);
+    Self {
+      keeper,
+      history,
+      text,
+      tool,
+      last_path: None,
+    }
+  }
+
+  /// Updates the cached `path_hash` in `history` and `tool` only when `path` changed.
+  fn set_path(&mut self, path: &'e [u8]) {
+    if self.last_path == Some(path) {
+      return;
+    }
+    let hash = *blake3::hash(path).as_bytes();
+    stamp_bytes(&mut self.history, REPO_PREFIX_BYTES, &hash);
+    stamp_bytes(&mut self.tool, REPO_PREFIX_BYTES, &hash);
+    self.last_path = Some(path);
+  }
+
+  /// Formats `K[repo, text, seq, ordinal]` in place.
+  fn keeper_for(&mut self, text: &Identity, ordinal: u32) -> &[u8] {
+    stamp_bytes(&mut self.keeper, REPO_PREFIX_BYTES, text);
+    stamp_bytes(
+      &mut self.keeper,
+      KEEPER_SEQUENCE_AT.saturating_add(LONG),
+      &ordinal.to_be_bytes(),
+    );
+    &self.keeper
+  }
+
+  /// Formats `H[repo, last_path_hash, seq, ordinal]` in place.
+  fn history_for(&mut self, ordinal: u32) -> &[u8] {
+    stamp_bytes(
+      &mut self.history,
+      TOOL_KEY_FIXED.saturating_add(LONG),
+      &ordinal.to_be_bytes(),
+    );
+    &self.history
+  }
+
+  /// Formats `I[repo, last_path_hash, tool_id]` into the reused `tool` buffer.
+  fn tool_for(&mut self, tool_id: &[u8]) -> &[u8] {
+    self.tool.truncate(TOOL_KEY_FIXED);
+    self.tool.extend_from_slice(tool_id);
+    &self.tool
+  }
+
+  /// Formats `T[repo, text]` in place.
+  fn text_for(&mut self, text: &Identity) -> &[u8] {
+    stamp_bytes(&mut self.text, REPO_PREFIX_BYTES, text);
+    &self.text
+  }
+}
+
+/// Per-operation cache of landed payload lengths (`P` rows), holding the most recently queried
+/// identity inline so single-payload landings avoid hashing and map allocation entirely.
+#[derive(Default)]
+struct PayloadLenCache {
+  last: Option<(Identity, Option<u64>)>,
+  rest: std::collections::HashMap<Identity, Option<u64>>,
+}
+
+impl PayloadLenCache {
+  /// Returns `P[payload]`'s landed length (or `None` when absent), querying `rows` at most once
+  /// per distinct payload identity.
+  fn landed_len(
+    &mut self,
+    rows: &mut dyn crate::store::RowStore,
+    payload: &Identity,
+    scratch: &mut Vec<u8>,
+  ) -> Result<Option<u64>, StoreError> {
+    if let Some((cached_id, len)) = self.last
+      && cached_id == *payload
+    {
+      return Ok(len);
+    }
+    if let Some(&len) = self.rest.get(payload) {
+      self.last = Some((*payload, len));
+      return Ok(len);
+    }
+    scratch.clear();
+    let key = crate::store::content_key(payload);
+    let resolved = if rows.get(&key, scratch)? {
+      Some(checked_landed_len(rows, &key, scratch)?)
+    } else {
+      None
+    };
+    if let Some((prev_id, prev_len)) = self.last.replace((*payload, resolved)) {
+      self.rest.insert(prev_id, prev_len);
+    }
+    Ok(resolved)
+  }
+}
+
 /// Reusable state carried across Phase B indexing in [`put_entries`].
 struct PutIndexState<'a> {
   deleted_payloads: Option<&'a std::collections::HashSet<Identity>>,
-  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  payload_lens: PayloadLenCache,
   deleted_payload_existing: std::collections::HashSet<Identity>,
   tool_watch_payloads: std::collections::HashSet<Identity>,
   healed_dead_tool: bool,
@@ -1065,12 +1348,12 @@ impl<'a> PutIndexState<'a> {
   fn new(deleted_payloads: Option<&'a std::collections::HashSet<Identity>>) -> Self {
     Self {
       deleted_payloads,
-      payload_lens: std::collections::HashMap::new(),
+      payload_lens: PayloadLenCache::default(),
       deleted_payload_existing: std::collections::HashSet::new(),
       tool_watch_payloads: std::collections::HashSet::new(),
       healed_dead_tool: false,
-      value: Vec::with_capacity(TEXT_VALUE_BYTES),
-      held: Vec::with_capacity(TEXT_VALUE_BYTES),
+      value: Vec::with_capacity(TOOL_VALUE_BYTES),
+      held: Vec::with_capacity(TOOL_VALUE_BYTES),
       scratch: Vec::new(),
     }
   }
@@ -1133,6 +1416,43 @@ fn next_live_row_base(
   Ok(Some(row.base))
 }
 
+/// Unified text-id set and duplicate-multiplicity table for one [`put_entries`] batch, avoiding a
+/// second hash table allocation and second pass over `entries`.
+enum WrittenTexts {
+  Single(Identity),
+  Many(std::collections::HashMap<Identity, bool>),
+}
+
+impl WrittenTexts {
+  fn from_entries(entries: &[TextEntry]) -> Self {
+    if let [only] = entries {
+      return Self::Single(only.text);
+    }
+    let mut seen = std::collections::HashMap::with_capacity(entries.len());
+    for entry in entries {
+      seen
+        .entry(entry.text)
+        .and_modify(|dup| *dup = true)
+        .or_insert(false);
+    }
+    Self::Many(seen)
+  }
+
+  fn is_duplicate(&self, text: &Identity) -> bool {
+    match self {
+      Self::Single(_) => false,
+      Self::Many(seen) => seen.get(text).copied().unwrap_or(false),
+    }
+  }
+
+  fn contains(&self, text: &Identity) -> bool {
+    match self {
+      Self::Single(only) => *only == *text,
+      Self::Many(seen) => seen.contains_key(text),
+    }
+  }
+}
+
 /// Which existing rows a [`put_entries`] base walk steps through rather than trusts (A-946 R18 B1).
 /// The persisted `W` rows name every unhealthy `T` row of a repository, so any other row whose
 /// payload is live heads a healthy chain; only this call's own texts, whose rows it may have just
@@ -1141,7 +1461,7 @@ fn next_live_row_base(
 /// fresh rows (A-946 R18b). An existing text's own chain is walked whole by Phase C1, so its health
 /// never rests on the `W` rows.
 struct WalkBound<'a> {
-  written: &'a std::collections::HashSet<Identity>,
+  written: &'a WrittenTexts,
   watched: Option<&'a std::collections::HashSet<Identity>>,
 }
 
@@ -1158,10 +1478,7 @@ fn bounded_step(
   rows: &mut dyn crate::store::RowStore,
   (repository, text): (u128, &Identity),
   bound: Option<&WalkBound<'_>>,
-  (payload_lens, scratch): (
-    &mut std::collections::HashMap<Identity, Option<u64>>,
-    &mut Vec<u8>,
-  ),
+  (payload_lens, scratch): (&mut PayloadLenCache, &mut Vec<u8>),
 ) -> Result<Option<Option<Identity>>, StoreError> {
   let Some(row) = read_text_row(rows, repository, text, scratch)? else {
     return Ok(None);
@@ -1193,6 +1510,17 @@ impl StaticHealthCache {
     })
   }
 
+  /// Returns `Some(true)` / `Some(false)` when `id` is already memoized, avoiding `walk` setup.
+  fn known(&self, id: &Identity) -> Option<bool> {
+    if self.healthy.contains(id) {
+      Some(true)
+    } else if self.unhealthy.contains(id) {
+      Some(false)
+    } else {
+      None
+    }
+  }
+
   /// [`Self::is_healthy`] bounded by `bound`: a trusted row with a live payload ends the walk
   /// healthy, so a healthy chain costs O(1) rows however long it is.
   fn is_healthy_within(
@@ -1200,11 +1528,11 @@ impl StaticHealthCache {
     rows: &mut dyn crate::store::RowStore,
     (repository, start): (u128, Identity),
     bound: &WalkBound<'_>,
-    (payload_lens, scratch): (
-      &mut std::collections::HashMap<Identity, Option<u64>>,
-      &mut Vec<u8>,
-    ),
+    (payload_lens, scratch): (&mut PayloadLenCache, &mut Vec<u8>),
   ) -> Result<bool, StoreError> {
+    if let Some(verdict) = self.known(&start) {
+      return Ok(verdict);
+    }
     self.walk(start, |text| {
       bounded_step(
         rows,
@@ -1250,45 +1578,23 @@ impl StaticHealthCache {
   }
 }
 
-/// Counts text-id multiplicity across `entries`: `false` = seen once, `true` = seen multiple
-/// times. Skips map allocation when `entries.len() <= 1`.
-fn count_duplicate_texts(entries: &[TextEntry]) -> std::collections::HashMap<Identity, bool> {
-  if entries.len() <= 1 {
-    return std::collections::HashMap::new();
-  }
-  let mut seen = std::collections::HashMap::with_capacity(entries.len());
-  for entry in entries {
-    seen
-      .entry(entry.text)
-      .and_modify(|dup| *dup = true)
-      .or_insert(false);
-  }
-  seen
-}
-
 /// Writes `K`, `H`, and (when absent or upgrading a dead-`P` row with a live-`P` entry) `I` rows
-/// for one `(index, entry)` of `header`, tracking any dead-`P` `I` watches and any existing `T`
+/// for one `(index, entry)` of `sequence`, tracking any dead-`P` `I` watches and any existing `T`
 /// row referencing a shared deleted payload. Writes `T[entry.text]` directly in O(1) when absent
 /// and unique in `entries`; otherwise returns the entry's [`DeferredPut`] classification.
-fn put_entry_indexes(
+fn put_entry_indexes<'e>(
   rows: &mut dyn crate::store::RowStore,
-  header: &crate::log::Header,
+  sequence: u64,
   (index, ordinal, is_duplicate): (usize, u32, bool),
-  entry: &TextEntry,
-  state: &mut PutIndexState<'_>,
+  entry: &'e TextEntry,
+  (keys, state): (&mut PutKeyBuffers<'e>, &mut PutIndexState<'_>),
 ) -> Result<Option<DeferredPut>, StoreError> {
-  let path_hash = *blake3::hash(&entry.path).as_bytes();
-  rows.put(
-    &keeper_key(header.repository, &entry.text, (header.sequence, ordinal)),
-    &[],
-  )?;
-  rows.put(
-    &history_key(header.repository, &path_hash, (header.sequence, ordinal)),
-    &entry.text,
-  )?;
+  keys.set_path(&entry.path);
+  rows.put(keys.keeper_for(&entry.text, ordinal), &[])?;
+  rows.put(keys.history_for(ordinal), &entry.text)?;
   if !entry.tool_id.is_empty() {
-    let key = tool_key(header.repository, &path_hash, &entry.tool_id);
-    match put_tool_row(rows, &key, (header.sequence, entry), state)? {
+    let key = keys.tool_for(&entry.tool_id);
+    match put_tool_row(rows, key, (sequence, entry), state)? {
       ToolPutResult::Live => {}
       ToolPutResult::HealedDead => state.healed_dead_tool = true,
       ToolPutResult::DeadWatch(existing_p, incoming_p) => {
@@ -1299,9 +1605,9 @@ fn put_entry_indexes(
       }
     }
   }
-  let t_key = text_key(header.repository, &entry.text);
+  let t_key = keys.text_for(&entry.text);
   state.held.clear();
-  if rows.get(&t_key, &mut state.held)? {
+  if rows.get(t_key, &mut state.held)? {
     let existing = decode_row(&state.held).ok_or(StoreError::BadRow)?;
     if state
       .deleted_payloads
@@ -1314,12 +1620,9 @@ fn put_entry_indexes(
   if is_duplicate {
     return Ok(Some(DeferredPut::DupAbsent(index)));
   }
-  write_text_row(
-    rows,
-    (header.repository, header.sequence),
-    entry,
-    &mut state.value,
-  )?;
+  state.value.clear();
+  put_row_value(&mut state.value, sequence, entry);
+  rows.put(t_key, &state.value)?;
   Ok(None)
 }
 
@@ -1414,7 +1717,7 @@ struct PutChainCache<W> {
   known_healthy: std::collections::HashSet<Identity>,
   known_unresolvable: std::collections::HashSet<Identity>,
   blocked_on: std::collections::HashMap<Identity, Identity>,
-  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  payload_lens: PayloadLenCache,
   dependents: std::collections::HashMap<Identity, Vec<W>>,
   newly_healthy: std::collections::VecDeque<Identity>,
 }
@@ -1424,23 +1727,10 @@ struct PutChainCache<W> {
 fn cached_payload_live(
   rows: &mut dyn crate::store::RowStore,
   place: &Place,
-  payload_lens: &mut std::collections::HashMap<Identity, Option<u64>>,
+  payload_lens: &mut PayloadLenCache,
   scratch: &mut Vec<u8>,
 ) -> Result<bool, StoreError> {
-  let landed = match payload_lens.get(&place.payload) {
-    Some(&cached) => cached,
-    None => {
-      scratch.clear();
-      let key = crate::store::content_key(&place.payload);
-      let resolved = if rows.get(&key, scratch)? {
-        Some(checked_landed_len(rows, &key, scratch)?)
-      } else {
-        None
-      };
-      payload_lens.insert(place.payload, resolved);
-      resolved
-    }
-  };
+  let landed = payload_lens.landed_len(rows, &place.payload, scratch)?;
   Ok(landed.is_some_and(|landed_len| {
     place
       .offset
@@ -1840,7 +2130,7 @@ impl UnhealthyWatches {
 struct WatchCollector {
   known_healthy: std::collections::HashSet<Identity>,
   walked_unhealthy: std::collections::HashSet<Identity>,
-  payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+  payload_lens: PayloadLenCache,
   scratch: Vec<u8>,
   watch: RepoWatch,
 }
@@ -1848,7 +2138,7 @@ struct WatchCollector {
 impl WatchCollector {
   fn new(
     known_healthy: std::collections::HashSet<Identity>,
-    payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+    payload_lens: PayloadLenCache,
   ) -> Self {
     Self {
       known_healthy,
@@ -1980,7 +2270,7 @@ fn collect_watch_for_text_ids(
       std::collections::HashSet::new(),
     ));
   }
-  let mut collector = WatchCollector::new(known_healthy, std::collections::HashMap::new());
+  let mut collector = WatchCollector::new(known_healthy, PayloadLenCache::default());
   for &text_id in text_ids {
     collector.watch_text_row(rows, repository, text_id)?;
     let keepers = keepers_of(rows, (repository, &text_id), None)?;
@@ -1996,12 +2286,12 @@ fn collect_watch_for_text_ids(
 
 impl<W> PutChainCache<W> {
   fn new(known_healthy: std::collections::HashSet<Identity>) -> Self {
-    Self::with_payload_lens(known_healthy, std::collections::HashMap::new())
+    Self::with_payload_lens(known_healthy, PayloadLenCache::default())
   }
 
   fn with_payload_lens(
     known_healthy: std::collections::HashSet<Identity>,
-    payload_lens: std::collections::HashMap<Identity, Option<u64>>,
+    payload_lens: PayloadLenCache,
   ) -> Self {
     Self {
       known_healthy,
@@ -2365,38 +2655,44 @@ fn collect_unpromoted_put_watch(
 /// Watches each `T` row Phase B wrote fresh that a cold rebuild would find unhealthy (a dead
 /// payload, or a base chain not reaching a live whole text), as [`collect_unpromoted_put_watch`]
 /// watches deferred entries, so live, reopened, and rebuilt `W` rows agree. Runs after promotion,
-/// which can heal a base a fresh row names. Each base walk is bounded by `bound`, so a delta landed
-/// on a healthy chain reads O(1) rows rather than its whole chain: 800 sequential one-delta
-/// landings replayed 46.82x the time of 100 walking to the root (A-946 R18 B1).
+/// which can heal a base a fresh row names. Reuses `payload_lens`/`scratch` and memoizes each
+/// verified fresh entry into `health`, so consecutive revlog deltas resolve their base in O(1)
+/// without re-reading staged `T` rows; each base walk is bounded by `bound` (A-946 R18 B1).
 fn collect_fresh_put_watch(
   rows: &mut dyn crate::store::RowStore,
   repository: u128,
   entries: &[TextEntry],
   (fresh, bound): (&[usize], &WalkBound<'_>),
+  (known_healthy, payload_lens, scratch): (
+    std::collections::HashSet<Identity>,
+    &mut PayloadLenCache,
+    &mut Vec<u8>,
+  ),
 ) -> Result<RepoWatch, StoreError> {
-  let mut health = StaticHealthCache::default();
-  let mut payload_lens = std::collections::HashMap::new();
-  let mut scratch = Vec::new();
+  let mut health = StaticHealthCache {
+    healthy: known_healthy,
+    unhealthy: std::collections::HashSet::new(),
+  };
   let mut unhealthy = Vec::new();
   for entry in fresh.iter().filter_map(|&index| entries.get(index)) {
-    let healthy = cached_payload_live(rows, &entry.place, &mut payload_lens, &mut scratch)?
+    let healthy = cached_payload_live(rows, &entry.place, payload_lens, scratch)?
       && match entry.base {
-        Some(base) => health.is_healthy_within(
-          rows,
-          (repository, base),
-          bound,
-          (&mut payload_lens, &mut scratch),
-        )?,
+        Some(base) => {
+          health.is_healthy_within(rows, (repository, base), bound, (payload_lens, scratch))?
+        }
         None => true,
       };
-    if !healthy {
+    if healthy {
+      health.healthy.insert(entry.text);
+    } else {
+      health.unhealthy.insert(entry.text);
       unhealthy.push(entry);
     }
   }
   if unhealthy.is_empty() {
     return Ok(RepoWatch::default());
   }
-  let mut collector = WatchCollector::new(health.healthy, payload_lens);
+  let mut collector = WatchCollector::new(health.healthy, core::mem::take(payload_lens));
   for entry in unhealthy {
     collector.watch.texts.insert(entry.text);
     collector.watch_place_and_base(rows, repository, &entry.place, entry.base)?;
@@ -2406,14 +2702,15 @@ fn collect_fresh_put_watch(
 
 /// Runs Phase C2 (memoized O(N) worklist promotion, each incoming entry's base walk bounded by
 /// `bound`) and Phase C3 (fallbacks) for `pending_set`, returning
-/// `(watch, overwrote_deleted_payload_t)` for entries left unpromoted.
+/// `(watch, overwrote_deleted_payload_t, known_healthy)` for entries left unpromoted and restoring
+/// `state.payload_lens` when all pending entries converged healthy.
 fn promote_pending_puts(
   rows: &mut dyn crate::store::RowStore,
   (target, bound): ((u128, u64), &WalkBound<'_>),
   entries: &[TextEntry],
   pending_set: PendingPutSet,
   state: &mut PutIndexState<'_>,
-) -> Result<(RepoWatch, bool), StoreError> {
+) -> Result<(RepoWatch, bool, std::collections::HashSet<Identity>), StoreError> {
   let mut cache = PutChainCache::with_payload_lens(
     pending_set.known_healthy,
     core::mem::take(&mut state.payload_lens),
@@ -2465,7 +2762,12 @@ fn promote_pending_puts(
     .iter()
     .any(|id| !cache.known_healthy.contains(id));
   if !any_unpromoted {
-    return Ok((RepoWatch::default(), ctx.overwrote_deleted_payload_t));
+    state.payload_lens = cache.payload_lens;
+    return Ok((
+      RepoWatch::default(),
+      ctx.overwrote_deleted_payload_t,
+      cache.known_healthy,
+    ));
   }
   let prior_existing = snapshot_unpromoted_existing(
     rows,
@@ -2489,7 +2791,11 @@ fn promote_pending_puts(
     (&pending_set.pending, &prior_existing),
     cache,
   )?;
-  Ok((watch, ctx.overwrote_deleted_payload_t))
+  Ok((
+    watch,
+    ctx.overwrote_deleted_payload_t,
+    std::collections::HashSet::new(),
+  ))
 }
 
 /// Puts the `K`, `H`, `I`, and `T` rows for already-decoded `entries` of a landed changeset's
@@ -2521,31 +2827,40 @@ pub(crate) fn put_entries(
   }
   let deleted_set: Option<std::collections::HashSet<Identity>> =
     (!deleted_payloads.is_empty()).then(|| deleted_payloads.iter().copied().collect());
-  let duplicates = count_duplicate_texts(&entries);
-  let written = entries.iter().map(|entry| entry.text).collect();
+  let written = WrittenTexts::from_entries(&entries);
   let bound = WalkBound {
     written: &written,
     watched,
   };
+  let max_tool_id_len = entries
+    .iter()
+    .map(|entry| entry.tool_id.len())
+    .max()
+    .unwrap_or(0);
+  let mut keys = PutKeyBuffers::new(header.repository, header.sequence, max_tool_id_len);
   let mut state = PutIndexState::new(deleted_set.as_ref());
   let mut deferred = Vec::new();
   let mut fresh = Vec::new();
   for (index, entry) in entries.iter().enumerate() {
     let ordinal = u32::try_from(index).map_err(|_| StoreError::BadRow)?;
-    let is_duplicate = duplicates.get(&entry.text).copied().unwrap_or(false);
+    let is_duplicate = written.is_duplicate(&entry.text);
     match put_entry_indexes(
       rows,
-      header,
+      header.sequence,
       (index, ordinal, is_duplicate),
       entry,
-      &mut state,
+      (&mut keys, &mut state),
     )? {
       Some(item) => deferred.push(item),
       None => fresh.push(index),
     }
   }
-  let (mut watch, overwrote_deleted_payload_t) = if deferred.is_empty() {
-    (RepoWatch::default(), false)
+  let (mut watch, overwrote_deleted_payload_t, known_healthy) = if deferred.is_empty() {
+    (
+      RepoWatch::default(),
+      false,
+      std::collections::HashSet::new(),
+    )
   } else {
     let pending_set = filter_unhealthy_pending(
       rows,
@@ -2555,7 +2870,7 @@ pub(crate) fn put_entries(
       &mut state.scratch,
     )?;
     if pending_set.pending.is_empty() {
-      (RepoWatch::default(), false)
+      (RepoWatch::default(), false, pending_set.known_healthy)
     } else {
       promote_pending_puts(
         rows,
@@ -2566,7 +2881,13 @@ pub(crate) fn put_entries(
       )?
     }
   };
-  let fresh_watch = collect_fresh_put_watch(rows, header.repository, &entries, (&fresh, &bound))?;
+  let fresh_watch = collect_fresh_put_watch(
+    rows,
+    header.repository,
+    &entries,
+    (&fresh, &bound),
+    (known_healthy, &mut state.payload_lens, &mut state.scratch),
+  )?;
   watch.texts.extend(fresh_watch.texts);
   watch.text_payloads.extend(fresh_watch.text_payloads);
   watch.tool_payloads.extend(state.tool_watch_payloads);
@@ -3302,7 +3623,7 @@ fn collect_watch_for_pending(
   }
   let mut collector = WatchCollector::new(
     core::mem::take(&mut state.known_healthy),
-    std::collections::HashMap::new(),
+    PayloadLenCache::default(),
   );
   for item in pending {
     collector.watch_text_row(rows, repository, item.text_id)?;
@@ -3547,10 +3868,7 @@ fn match_group_keepers<'g>(
   group: &'g [RetiredTool],
   keepers: &[(u64, u32)],
   (entries_of, keeper_cache): (&mut EntriesOf<'_>, &mut KeeperTextsCache),
-  (payload_lens, scratch): (
-    &mut std::collections::HashMap<Identity, Option<u64>>,
-    &mut Vec<u8>,
-  ),
+  (payload_lens, scratch): (&mut PayloadLenCache, &mut Vec<u8>),
 ) -> Result<GroupToolMatches<'g>, StoreError> {
   let mut matches: GroupToolMatches<'g> = std::collections::HashMap::new();
   let mut remaining_live = 0usize;
@@ -3703,7 +4021,7 @@ fn promote_retired_tool_rows(
       .or_default()
       .push(tool);
   }
-  let mut payload_lens = std::collections::HashMap::new();
+  let mut payload_lens = PayloadLenCache::default();
   let mut scratch = Vec::new();
   let mut held = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
   for ((repo, text_id), group) in grouped {
@@ -3755,7 +4073,7 @@ fn collect_dead_tools_in_repo(
   per_page: usize,
 ) -> Result<Vec<RetiredTool>, StoreError> {
   let prefix = repo_prefix(TOOLS, repository);
-  let mut payload_lens = std::collections::HashMap::new();
+  let mut payload_lens = PayloadLenCache::default();
   let mut scratch = Vec::new();
   let mut dead = Vec::new();
   scan_prefix(rows, &prefix, per_page, |rows, key, entry| {
@@ -4403,13 +4721,32 @@ fn history_key(
   key
 }
 
+/// Fixed 49-byte prefix of an `I` row key: tag, big-endian repository id, and path BLAKE3.
+fn tool_prefix(repository: u128, path: &Identity) -> [u8; TOOL_KEY_FIXED] {
+  let mut prefix = [0u8; TOOL_KEY_FIXED];
+  stamp_bytes(&mut prefix, 0, &[TOOLS]);
+  stamp_bytes(&mut prefix, 1, &repository.to_be_bytes());
+  stamp_bytes(&mut prefix, REPO_PREFIX_BYTES, path);
+  prefix
+}
+
+/// Formats `prefix || tool_id` into reusable scratch buffer `key` without reallocating when `key`
+/// already holds `prefix` and enough capacity.
+fn write_tool_key(key: &mut Vec<u8>, prefix: &[u8; TOOL_KEY_FIXED], tool_id: &[u8]) {
+  if key.len() < TOOL_KEY_FIXED {
+    key.clear();
+    key.extend_from_slice(prefix);
+  } else {
+    key.truncate(TOOL_KEY_FIXED);
+  }
+  key.extend_from_slice(tool_id);
+}
+
 /// A tool id row's key: the tag, the repository, the path's BLAKE3, the id's bytes.
 fn tool_key(repository: u128, path: &Identity, tool_id: &[u8]) -> Vec<u8> {
+  let prefix = tool_prefix(repository, path);
   let mut key = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(tool_id.len()));
-  key.push(TOOLS);
-  key.extend_from_slice(&repository.to_be_bytes());
-  key.extend_from_slice(path);
-  key.extend_from_slice(tool_id);
+  write_tool_key(&mut key, &prefix, tool_id);
   key
 }
 
@@ -4966,86 +5303,115 @@ impl Store {
     found
   }
 
-  /// Point-reads one tool id row of `path` in `repository`, counting one engine read.
-  fn tool_get(
+  /// Point-reads one already-formatted `I` row `key`, reusing `value` and counting one point read.
+  fn tool_get_key(
     &mut self,
-    repository: u128,
-    hash: &Identity,
-    tool_id: &[u8],
+    key: &[u8],
     value: &mut Vec<u8>,
   ) -> Result<Option<(Identity, TextRow)>, StoreError> {
     value.clear();
-    self.tool_read();
-    if !self
-      .rows_mut()
-      .get(&tool_key(repository, hash, tool_id), value)?
-    {
+    self.tool_point_read();
+    if !self.rows_mut().get(key, value)? {
       return Ok(None);
     }
     decode_tool_value(value).map(Some)
   }
 
-  /// Point-reads `tool_id` once and writes the version into every remaining slot in `slots`.
-  fn point_fill_tail(
+  /// Finishes every remaining asked id in `asked` from `start_at` onward using O(unique) point
+  /// lookups with reused `key` and `value` buffers, writing each found version into all duplicate
+  /// slots in `found`.
+  fn point_fill_remaining(
     &mut self,
-    repository: u128,
-    hash: &Identity,
-    tool_id: &[u8],
-    slots: &[usize],
+    prefix: &[u8; TOOL_KEY_FIXED],
+    asked: &Asked<'_>,
+    start_at: usize,
+    (key, value): (&mut Vec<u8>, &mut Vec<u8>),
     found: &mut [AskedVersion],
   ) -> Result<(), StoreError> {
-    let mut value = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
-    if let Some(version) = self.tool_get(repository, hash, tool_id, &mut value)? {
-      for &place in slots {
-        if let Some(slot) = found.get_mut(place) {
-          *slot = Some(version);
-        }
+    if value.capacity() < TOOL_VALUE_BYTES {
+      value.reserve(TOOL_VALUE_BYTES.saturating_sub(value.len()));
+    }
+    let mut at = start_at;
+    while let Some(id) = asked.id(at) {
+      write_tool_key(key, prefix, id);
+      if let Some(version) = self.tool_get_key(key, value)? {
+        fill_matching_slots(asked, &mut at, id, version, found);
+      } else {
+        skip_asked_while(asked, &mut at, |next| next == id);
       }
     }
     Ok(())
   }
 
-  /// Reads multiple `tool_ids` under `hash` in key order: each scan begins at the next asked id not yet passed, uses
-  /// the store's kept scan buffers, and writes found versions straight into the answer without an ask map or copied
-  /// ids; a lone remaining unique id finishes with a point lookup.
+  /// Scans one bounded `I`-table page starting at `key` up to `end`, recording scan and row-count
+  /// counters and returning `(stats, more, trunk_branches_opened)`.
+  fn scan_tool_page(
+    &mut self,
+    (key, prefix, end): (&[u8], &[u8; TOOL_KEY_FIXED], Option<&[u8]>),
+    limit: usize,
+    (asked, at): (&Asked<'_>, &mut usize),
+    (found, last): (&mut [AskedVersion], &mut Vec<u8>),
+  ) -> Result<(PageStats, bool, u64), StoreError> {
+    let opened_before = self.rows_scan_opened();
+    self.tool_scan_read();
+    let (read, more) = self.scan_rows((key, end, limit), |rows, _| {
+      found_in_page(rows, prefix, (asked, at), (found, last))
+    })?;
+    let stats = read?;
+    self.add_tool_rows_scanned(stats.scanned);
+    let opened = self.rows_scan_opened().saturating_sub(opened_before);
+    Ok((stats, more, opened))
+  }
+
+  /// Reads multiple `tool_ids` under `hash` on one unified adaptive path: sorts ask positions in
+  /// key order without merge-buffer allocation, probes with a bounded prefix scan using the store's
+  /// kept scan buffers, keeps scanning when hit density beats [`is_sparse_scan`], and switches
+  /// immediately to O(unique) point lookups with reused key/value buffers when keys are sparse
+  /// (such as random SHA-1 revlog node batches).
   fn scan_tools_by_order(
     &mut self,
     repository: u128,
     hash: &Identity,
     tool_ids: &[Vec<u8>],
   ) -> Result<Vec<AskedVersion>, StoreError> {
-    let start = tool_key(repository, hash, &[]);
-    let end = prefix_end(&start);
-    let mut order: Vec<usize> = (0..tool_ids.len()).collect();
-    order.sort_by(|a, b| tool_ids.get(*a).cmp(&tool_ids.get(*b)));
+    let prefix = tool_prefix(repository, hash);
+    let end = prefix_end(&prefix);
+    let order = sort_tool_order(tool_ids);
     let mut found: Vec<AskedVersion> = vec![None; tool_ids.len()];
     let asked = Asked {
       tool_ids,
       order: &order,
     };
+    let shape = batch_key_shape(&asked);
+    let mut key = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(shape.max_id_len));
+    key.extend_from_slice(&prefix);
+    let mut value = Vec::new();
     let mut last: Vec<u8> = Vec::new();
-    let tail_id = asked.id(order.len().saturating_sub(1));
-    // The asks before `at` (in key order) are passed: found, or held by no row; the next scan begins at the one at it.
     let mut at = 0usize;
+    let mut unique_left = shape.unique;
     while let Some(first) = asked.id(at) {
-      if tail_id == Some(first) {
-        let slots = order.get(at..).unwrap_or_default();
-        self.point_fill_tail(repository, hash, first, slots, &mut found)?;
+      if unique_left <= 1 {
+        self.point_fill_remaining(&prefix, &asked, at, (&mut key, &mut value), &mut found)?;
         break;
       }
-      let from = tool_key(repository, hash, first);
-      let page = order.len().saturating_sub(at).max(1);
-      self.tool_read();
-      let (read, more) = self.scan_rows((&from, end.as_deref(), page), |rows, _| {
-        found_in_page(rows, &start, (&asked, &mut at), (&mut found, &mut last))
-      })?;
-      // A row that did not decode refuses the ask, whether rows are left or not.
-      let any = read?;
-      if !more || !any {
+      write_tool_key(&mut key, &prefix, first);
+      let (stats, more, opened) = self.scan_tool_page(
+        (&key, &prefix, end.as_deref()),
+        unique_left,
+        (&asked, &mut at),
+        (&mut found, &mut last),
+      )?;
+      if !more || stats.scanned == 0 {
         break;
       }
-      while asked.id(at).is_some_and(|id| id <= last.as_slice()) {
-        at = at.saturating_add(1);
+      let tail_skipped = skip_asked_while(&asked, &mut at, |id| id <= last.as_slice());
+      unique_left = unique_left
+        .saturating_sub(stats.matched_unique)
+        .saturating_sub(stats.skipped_unique)
+        .saturating_sub(tail_skipped);
+      if is_sparse_scan(stats, self.page_size(), shape.avg_id_len, opened) {
+        self.point_fill_remaining(&prefix, &asked, at, (&mut key, &mut value), &mut found)?;
+        break;
       }
     }
     Ok(found)
@@ -5068,8 +5434,9 @@ impl Store {
     }
     let hash = *blake3::hash(path).as_bytes();
     if let [only] = tool_ids {
-      let mut value = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
-      return Ok(vec![self.tool_get(repository, &hash, only, &mut value)?]);
+      let key = tool_key(repository, &hash, only);
+      let mut value = Vec::with_capacity(TOOL_VALUE_BYTES);
+      return Ok(vec![self.tool_get_key(&key, &mut value)?]);
     }
     self.scan_tools_by_order(repository, &hash, tool_ids)
   }

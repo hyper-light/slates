@@ -842,6 +842,15 @@ pub struct Store {
   /// The engine reads (a lookup, or a page of a scan) that answered versions by their tool ids
   /// ([`Store::texts_by_tools`]): the counter its scan is held to.
   tool_reads: u64,
+  /// Non-vacuity counter: engine point lookups (`ShardDb::get`) executed by
+  /// [`Store::texts_by_tools`].
+  tool_point_reads: u64,
+  /// Non-vacuity counter: engine prefix scan pages (`ShardDb::scan`) executed by
+  /// [`Store::texts_by_tools`].
+  tool_scan_reads: u64,
+  /// Non-vacuity counter: total `I` rows inspected across prefix scan pages in
+  /// [`Store::texts_by_tools`].
+  tool_rows_scanned: u64,
   /// The buffers every scan of the rows reads into ([`Store::scan_rows`]), kept across scans.
   scan: ScanScratch,
   /// The open landing's keyed sections hashed (both whole-section BLAKE3 identity and per-block
@@ -1116,6 +1125,21 @@ impl Store {
     self.tool_reads
   }
 
+  /// Engine point lookups (`ShardDb::get`) executed by [`Store::texts_by_tools`] so far.
+  pub fn tool_point_reads(&self) -> u64 {
+    self.tool_point_reads
+  }
+
+  /// Engine prefix scan pages (`ShardDb::scan`) executed by [`Store::texts_by_tools`] so far.
+  pub fn tool_scan_reads(&self) -> u64 {
+    self.tool_scan_reads
+  }
+
+  /// Total `I` rows inspected across prefix scan pages in [`Store::texts_by_tools`] so far.
+  pub fn tool_rows_scanned(&self) -> u64 {
+    self.tool_rows_scanned
+  }
+
   /// Where the durably synced changeset log records end (`durable_end <= buffered_end`).
   pub fn durable_end(&self) -> u64 {
     self.log.durable_end()
@@ -1151,9 +1175,32 @@ impl Store {
     self.preamble_sync_barriers
   }
 
-  /// Counts one engine read that answered versions by their tool ids.
-  pub(crate) fn tool_read(&mut self) {
+  /// Counts one engine point lookup that answered versions by their tool ids.
+  pub(crate) fn tool_point_read(&mut self) {
     self.tool_reads = self.tool_reads.saturating_add(1);
+    self.tool_point_reads = self.tool_point_reads.saturating_add(1);
+  }
+
+  /// Counts one engine prefix scan page that answered versions by their tool ids.
+  pub(crate) fn tool_scan_read(&mut self) {
+    self.tool_reads = self.tool_reads.saturating_add(1);
+    self.tool_scan_reads = self.tool_scan_reads.saturating_add(1);
+  }
+
+  /// Counts `rows` `I`-table entries inspected during a [`Store::texts_by_tools`] prefix scan page.
+  pub(crate) fn add_tool_rows_scanned(&mut self, rows: usize) {
+    let added = u64::try_from(rows).unwrap_or(u64::MAX);
+    self.tool_rows_scanned = self.tool_rows_scanned.saturating_add(added);
+  }
+
+  /// Configured engine leaf page size in bytes.
+  pub(crate) fn page_size(&self) -> usize {
+    self.page_size
+  }
+
+  /// Total trunk branches opened by engine scans so far (O(1) counter read).
+  pub(crate) fn rows_scan_opened(&self) -> u64 {
+    self.rows.scan_filtered().1
   }
 
   /// Counts one log read that answered places.
@@ -3303,6 +3350,9 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     corrupt_rows_skipped: replayed.corrupt_rows_skipped,
     place_reads: 0,
     tool_reads: 0,
+    tool_point_reads: 0,
+    tool_scan_reads: 0,
+    tool_rows_scanned: 0,
     scan: ScanScratch::default(),
     open_payloads: OpenPayloads::default(),
     pending_buffered: PendingBuffered::default(),
@@ -4872,9 +4922,15 @@ fn record_landing_shared_payloads(
   }
   let self_owned =
     self_owned_landing_payloads(rows, located, &prepared.keyed, already_existing, value)?;
+  let mut last_checked: Option<Identity> = None;
   for entry in &prepared.texts {
-    if !self_owned.contains(&entry.place.payload) {
-      index_state.insert_shared(rows, entry.place.payload)?;
+    let payload = entry.place.payload;
+    if last_checked == Some(payload) {
+      continue;
+    }
+    last_checked = Some(payload);
+    if !self_owned.contains(&payload) {
+      index_state.insert_shared(rows, payload)?;
     }
   }
   Ok(())
