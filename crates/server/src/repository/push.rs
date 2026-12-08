@@ -268,6 +268,9 @@ enum Step {
     version: u64,
     record: Box<VolumeRecord>,
     work: Option<Increment>,
+    /// Original `work.base` before rebasing to 0 on the new green, so an unapplied step restores
+    /// losslessly back into [`BranchChange::Create`].
+    work_base: u64,
     /// The push its green owes as version 1, where the create defers its work (P2).
     deferred: Option<slates_merge::push::DeferredPush>,
   },
@@ -301,6 +304,60 @@ impl Step {
       Step::Update { green, work } => Some((*green, work)),
       Step::Create { record, work, .. } => work.as_mut().map(|work| (record.id, work)),
       Step::Delete { .. } | Step::Defer { .. } => None,
+    }
+  }
+
+  /// Converts an unapplied planned step back into its original [`BranchChange`].
+  fn into_branch_change(self) -> BranchChange {
+    match self {
+      Step::Update { green, work } => BranchChange::Update { green, work },
+      Step::Create {
+        name,
+        from,
+        version,
+        deferred: Some(push),
+        ..
+      } => BranchChange::CreateDeferred {
+        name,
+        from,
+        version,
+        push,
+      },
+      Step::Create {
+        name,
+        from,
+        version,
+        work,
+        work_base,
+        deferred: None,
+        ..
+      } => BranchChange::Create {
+        name,
+        from,
+        version,
+        work: work.map(|work| Increment {
+          base: work_base,
+          ..work
+        }),
+      },
+      Step::Defer { green, push } => BranchChange::UpdateDeferred { green, push },
+      Step::Delete { name, version, .. } => BranchChange::Delete { name, version },
+    }
+  }
+}
+
+/// Restores moved `post_state` and named-run read buffers from unapplied [`Verdict::Held`]
+/// verdicts back into their owning [`Step`] increments when a push fails before commit.
+fn restore_verdicts(steps: &mut [Step], verdicts: Vec<Option<Verdict>>) {
+  for (step, verdict) in steps.iter_mut().zip(verdicts) {
+    if let (Some((_, work)), Some(Verdict::Held(judged))) = (step.work_mut(), verdict) {
+      let (post_state, read) = judged.into_buffers();
+      if !post_state.is_empty() {
+        work.post_state = post_state;
+      }
+      if work.read_run(0).is_none() {
+        work.named.read = read;
+      }
     }
   }
 }
@@ -831,15 +888,28 @@ pub(crate) type StoreMove = (
 #[cfg_attr(not(test), allow(dead_code))] // Its caller outside tests is git's push path (A-654).
 pub(crate) fn push_sealed(
   state: &mut ShardState,
+  who: (&Principal, RepositoryId),
+  (mut changes, prepared): (Vec<BranchChange>, Option<&mut PreparedCreates>),
+  parts: EntryParts,
+  sealed: (&mut crate::vcs_store::SealedPush, &[StoreMove]),
+) -> Result<Appended, AppendRefused> {
+  push_sealed_in_place(state, who, (&mut changes, prepared), parts, sealed)
+}
+
+/// [`push_sealed`] taking `changes` in place: drained empty on `Ok`, or restored intact in
+/// original order on `Err` so a non-atomic batch fallback reuses pre-built [`BranchChange`]
+/// payloads without cloning on the happy path or rebuilding via synchronous `verdict()`.
+pub(crate) fn push_sealed_in_place(
+  state: &mut ShardState,
   (principal, repository): (&Principal, RepositoryId),
-  (changes, prepared): (Vec<BranchChange>, Option<&mut PreparedCreates>),
+  (changes, prepared): (&mut Vec<BranchChange>, Option<&mut PreparedCreates>),
   parts: EntryParts,
   (sealed, moves): (&mut crate::vcs_store::SealedPush, &[StoreMove]),
 ) -> Result<Appended, AppendRefused> {
   if sealed.repository() != repository {
     return Err(AppendRefused::Repository(Refusal::NotFound));
   }
-  push_holding(
+  push_holding_in_place(
     state,
     (principal, repository),
     (changes, &[], prepared),
@@ -963,12 +1033,29 @@ enum Stored<'p, 'u> {
   Lfs(&'p mut LfsUpload<'u>),
 }
 
-/// [`push`], [`push_sealed`], [`push_imported`], [`push_hg`] and [`push_lfs`]'s one path, with what the entry's objects are, if any.
+/// [`push`], [`push_sealed`], [`push_imported`], [`push_hg`] and [`push_lfs`]'s owning entry point
+/// over [`push_holding_in_place`].
 fn push_holding(
+  state: &mut ShardState,
+  who: (&Principal, RepositoryId),
+  (mut changes, ahead, prepared): (
+    Vec<BranchChange>,
+    &[crate::held_ahead::HeldAhead],
+    Option<&mut PreparedCreates>,
+  ),
+  parts: EntryParts,
+  stored: Option<Stored<'_, '_>>,
+) -> Result<Appended, AppendRefused> {
+  push_holding_in_place(state, who, (&mut changes, ahead, prepared), parts, stored)
+}
+
+/// One unified push path taking `changes` in place: drained empty on `Ok`, or restored intact in
+/// original order on `Err`.
+fn push_holding_in_place(
   state: &mut ShardState,
   (principal, repository): (&Principal, RepositoryId),
   (changes, ahead, prepared): (
-    Vec<BranchChange>,
+    &mut Vec<BranchChange>,
     &[crate::held_ahead::HeldAhead],
     Option<&mut PreparedCreates>,
   ),
@@ -1001,17 +1088,18 @@ fn push_holding(
   if moves_state {
     crate::state_log::admit(state).map_err(AppendRefused::Repository)?;
   }
-  let steps = plan(state, &record, principal, changes).map_err(AppendRefused::Changes)?;
+  let mut steps = plan(state, &record, principal, changes).map_err(AppendRefused::Changes)?;
   let mut held = Held::default();
   let pushed = push_planned(
     state,
     &record,
-    (steps, parts),
+    (&mut steps, parts),
     (&mut held, ahead, prepared),
     stored,
   );
   if pushed.is_err() {
     held.give_back(state);
+    *changes = steps.into_iter().map(Step::into_branch_change).collect();
   } else {
     // The entry's objects are the repository's content, charged to this shard's memory budget as retention, never the
     // partition's merge budget (A-662; `vcs_store::settle_objects`). A push was admitted what its shard could hold by
@@ -1039,102 +1127,163 @@ pub(crate) fn check_entry(
     .map_err(|error| AppendRefused::Entry(refusal_of_db(&error)))
 }
 
-/// Plans every change by its rules (module docs, item 1), or names every change refused.
+/// Metadata produced by validating one [`BranchChange`] by shared borrow before draining `changes`
+/// into [`Step`]s so a refused plan leaves `changes` untouched.
+enum ValidatedChange {
+  Update,
+  Create {
+    record: Box<VolumeRecord>,
+    version: u64,
+  },
+  CreateDeferred {
+    record: Box<VolumeRecord>,
+    version: u64,
+  },
+  UpdateDeferred,
+  Delete {
+    green: DbVolumeId,
+  },
+}
+
+/// Validates every change by its rules (module docs, item 1) without consuming `changes`, then
+/// drains `changes` into [`Step`]s only when all changes pass; refused, `changes` stays intact.
 fn plan(
   state: &mut ShardState,
   record: &RepositoryRecord,
   principal: &Principal,
-  changes: Vec<BranchChange>,
+  changes: &mut Vec<BranchChange>,
 ) -> Result<Vec<Step>, Vec<ChangeRefused>> {
   let mut greens = BTreeSet::new();
   let mut names = BTreeSet::new();
-  let mut steps = Vec::new();
+  let mut validated = Vec::with_capacity(changes.len());
   let mut refused = Vec::new();
   // Each new branch's id is minted at its own offset, since none is recorded before the entry (A-694).
   let mut minted = 0u64;
-  for (index, change) in changes.into_iter().enumerate() {
-    // Every change's green first (A-927's sweep): one this shard did not recover is refused before its engine is read.
-    if let Some(Err(refusal)) =
-      named_green(state, record.id, &change).map(|green| state.recovered(green))
-    {
-      refused.push(ChangeRefused {
-        index,
-        why: ChangeRefusal::Refused(refusal),
-      });
-      continue;
-    }
-    let planned = match change {
-      BranchChange::Update { green, work } => {
-        plan_update(state, record.id, (green, work), &mut greens)
-      }
-      BranchChange::Create {
-        name,
-        from,
-        version,
-        work,
-      } => {
-        let planned = plan_create(
-          state,
-          (record, principal),
-          (name, from, version, work),
-          (&mut names, minted),
-        );
-        if planned.is_ok() {
-          minted = minted.saturating_add(1);
-        }
-        planned
-      }
-      BranchChange::CreateDeferred {
-        name,
-        from,
-        version,
-        push,
-      } => {
-        let planned = plan_create(
-          state,
-          (record, principal),
-          (name, from, version, None),
-          (&mut names, minted),
-        )
-        .map(|step| match step {
-          Step::Create {
-            name,
-            from,
-            version,
-            record,
-            work,
-            ..
-          } => Step::Create {
-            name,
-            from,
-            version,
-            record,
-            work,
-            deferred: Some(push),
-          },
-          other => other,
-        });
-        if planned.is_ok() {
-          minted = minted.saturating_add(1);
-        }
-        planned
-      }
-      BranchChange::UpdateDeferred { green, push } => {
-        plan_update_deferred(state, record.id, (green, push), &mut greens)
-      }
-      BranchChange::Delete { name, version } => {
-        plan_delete(state, record.id, (name, version), (&mut names, &mut greens))
-      }
-    };
-    match planned {
-      Ok(step) => steps.push(step),
+  for (index, change) in changes.iter().enumerate() {
+    match validate_change(
+      state,
+      (record, principal),
+      change,
+      (&mut greens, &mut names, &mut minted),
+    ) {
+      Ok(valid) => validated.push(valid),
       Err(why) => refused.push(ChangeRefused { index, why }),
     }
   }
-  if refused.is_empty() {
-    Ok(steps)
-  } else {
-    Err(refused)
+  if !refused.is_empty() {
+    return Err(refused);
+  }
+  Ok(
+    changes
+      .drain(..)
+      .zip(validated)
+      .map(|(change, valid)| materialize_step(change, valid))
+      .collect(),
+  )
+}
+
+/// Validates a single [`BranchChange`] by shared borrow.
+fn validate_change(
+  state: &mut ShardState,
+  (record, principal): (&RepositoryRecord, &Principal),
+  change: &BranchChange,
+  (greens, names, minted): (&mut BTreeSet<DbVolumeId>, &mut BTreeSet<String>, &mut u64),
+) -> Result<ValidatedChange, ChangeRefusal> {
+  // Every change's green first (A-927's sweep): one this shard did not recover is refused before its engine is read.
+  if let Some(Err(refusal)) =
+    named_green(state, record.id, change).map(|green| state.recovered(green))
+  {
+    return Err(ChangeRefusal::Refused(refusal));
+  }
+  match change {
+    BranchChange::Update { green, work } => {
+      plan_update(state, record.id, (*green, work), greens).map(|()| ValidatedChange::Update)
+    }
+    BranchChange::Create {
+      name,
+      from,
+      version,
+      work,
+    } => {
+      let (version, record) = plan_create(
+        state,
+        (record, principal),
+        (name, *from, *version, work.as_ref()),
+        (names, *minted),
+      )?;
+      *minted = minted.saturating_add(1);
+      Ok(ValidatedChange::Create { record, version })
+    }
+    BranchChange::CreateDeferred {
+      name,
+      from,
+      version,
+      ..
+    } => {
+      let (version, record) = plan_create(
+        state,
+        (record, principal),
+        (name, *from, *version, None),
+        (names, *minted),
+      )?;
+      *minted = minted.saturating_add(1);
+      Ok(ValidatedChange::CreateDeferred { record, version })
+    }
+    BranchChange::UpdateDeferred { green, push } => {
+      plan_update_deferred(state, record.id, (*green, push), greens)
+        .map(|()| ValidatedChange::UpdateDeferred)
+    }
+    BranchChange::Delete { name, version } => {
+      plan_delete(state, record.id, (name, *version), (names, greens))
+        .map(|green| ValidatedChange::Delete { green })
+    }
+  }
+}
+
+/// Moves one validated [`BranchChange`] into its [`Step`] without cloning.
+fn materialize_step(change: BranchChange, valid: ValidatedChange) -> Step {
+  match (change, valid) {
+    (BranchChange::Update { green, work }, _) => Step::Update { green, work },
+    (
+      BranchChange::Create {
+        name, from, work, ..
+      },
+      ValidatedChange::Create { record, version },
+    ) => {
+      let work_base = work.as_ref().map_or(0, |inc| inc.base);
+      // The work was made against `from` at `version`, which the new green holds as its version 0.
+      let work = work.map(|work| Increment { base: 0, ..work });
+      Step::Create {
+        name,
+        from,
+        version,
+        record,
+        work,
+        work_base,
+        deferred: None,
+      }
+    }
+    (
+      BranchChange::CreateDeferred {
+        name, from, push, ..
+      },
+      ValidatedChange::CreateDeferred { record, version },
+    ) => Step::Create {
+      name,
+      from,
+      version,
+      record,
+      work: None,
+      work_base: 0,
+      deferred: Some(push),
+    },
+    (BranchChange::UpdateDeferred { green, push }, _) => Step::Defer { green, push },
+    (BranchChange::Delete { name, version }, ValidatedChange::Delete { green }) => Step::Delete {
+      name,
+      green,
+      version,
+    },
+    _ => placeholder(),
   }
 }
 
@@ -1167,9 +1316,9 @@ fn is_member(state: &ShardState, repository: RepositoryId, green: DbVolumeId) ->
 fn plan_update(
   state: &mut ShardState,
   repository: RepositoryId,
-  (green, work): (DbVolumeId, Increment),
+  (green, work): (DbVolumeId, &Increment),
   greens: &mut BTreeSet<DbVolumeId>,
-) -> Result<Step, ChangeRefusal> {
+) -> Result<(), ChangeRefusal> {
   if !is_member(state, repository, green) {
     return Err(ChangeRefusal::Refused(Refusal::NotFound));
   }
@@ -1179,8 +1328,7 @@ fn plan_update(
   if state.fenced_greens.contains_key(&green) || !state.greens.contains_key(&green) {
     return Err(ChangeRefusal::Refused(Refusal::ContentUnavailable));
   }
-  gates(state, green, &work)?;
-  Ok(Step::Update { green, work })
+  gates(state, green, work)
 }
 
 /// Whether an update of `green` passes [`plan_update`]'s rules but the once-only one and the gates: a member of
@@ -1199,9 +1347,9 @@ fn update_admissible(state: &ShardState, repository: RepositoryId, green: DbVolu
 fn plan_update_deferred(
   state: &mut ShardState,
   repository: RepositoryId,
-  (green, push): (DbVolumeId, slates_merge::push::DeferredPush),
+  (green, push): (DbVolumeId, &slates_merge::push::DeferredPush),
   greens: &mut BTreeSet<DbVolumeId>,
-) -> Result<Step, ChangeRefusal> {
+) -> Result<(), ChangeRefusal> {
   if !is_member(state, repository, green) {
     return Err(ChangeRefusal::Refused(Refusal::NotFound));
   }
@@ -1215,7 +1363,7 @@ fn plan_update_deferred(
   if state.fenced_greens.contains_key(&green) || !based {
     return Err(ChangeRefusal::Refused(Refusal::ContentUnavailable));
   }
-  Ok(Step::Defer { green, push })
+  Ok(())
 }
 
 /// The gates every merge into `green` passes (§4.16; A-285, A-321): a write policy that lets merges happen without an
@@ -1270,12 +1418,12 @@ fn requires_evidence(state: &ShardState, green: DbVolumeId) -> bool {
 fn plan_create(
   state: &mut ShardState,
   (record, principal): (&RepositoryRecord, &Principal),
-  (name, from, version, work): (String, DbVolumeId, u64, Option<Increment>),
+  (name, from, version, work): (&str, DbVolumeId, u64, Option<&Increment>),
   (names, minted): (&mut BTreeSet<String>, u64),
-) -> Result<Step, ChangeRefusal> {
+) -> Result<(u64, Box<VolumeRecord>), ChangeRefusal> {
   let refused = ChangeRefusal::Refused;
-  super::free_name(state, record.id, &name).map_err(refused)?;
-  if !names.insert(name.clone()) {
+  super::free_name(state, record.id, name).map_err(refused)?;
+  if !names.insert(name.to_owned()) {
     return Err(ChangeRefusal::Twice);
   }
   if !is_member(state, record.id, from) {
@@ -1286,22 +1434,13 @@ fn plan_create(
   let id =
     crate::verbs::fresh_family_id_at(state, crate::verbs::family_of(record.id.bytes), minted)
       .ok_or_else(|| refused(crate::verbs::family_ids_exhausted()))?;
-  let named = super::member_name(&record.name, &name, id).map_err(refused)?;
+  let named = super::member_name(&record.name, name, id).map_err(refused)?;
   let require_evidence = requires_evidence(state, from);
-  if require_evidence && work.as_ref().is_some_and(|work| work.evidence.is_empty()) {
+  if require_evidence && work.is_some_and(|work| work.evidence.is_empty()) {
     return Err(refused(Refusal::EvidenceRequired));
   }
   let record = super::member_record(state, principal, (id, named), require_evidence);
-  // The work was made against `from` at `version`, which the new green holds as its version 0.
-  let work = work.map(|work| Increment { base: 0, ..work });
-  Ok(Step::Create {
-    name,
-    from,
-    version,
-    record: Box::new(record),
-    work,
-    deferred: None,
-  })
+  Ok((version, Box::new(record)))
 }
 
 /// A delete's rules: a name the repository binds, named once in the push, its green not moved past the version the
@@ -1309,27 +1448,23 @@ fn plan_create(
 fn plan_delete(
   state: &ShardState,
   repository: RepositoryId,
-  (name, version): (String, u64),
+  (name, version): (&str, u64),
   (names, greens): (&mut BTreeSet<String>, &mut BTreeSet<DbVolumeId>),
-) -> Result<Step, ChangeRefusal> {
+) -> Result<DbVolumeId, ChangeRefusal> {
   let green = state
     .db
     .partition()
     .repositories()
-    .branch(repository, &name)
+    .branch(repository, name)
     .ok_or(ChangeRefusal::Refused(Refusal::NotFound))?;
-  if !names.insert(name.clone()) || !greens.insert(green) {
+  if !names.insert(name.to_owned()) || !greens.insert(green) {
     return Err(ChangeRefusal::Twice);
   }
   let head = state.db.partition().green_head(green);
   if head != version {
     return Err(ChangeRefusal::Moved { head });
   }
-  Ok(Step::Delete {
-    name,
-    green,
-    version,
-  })
+  Ok(green)
 }
 
 /// Counted most: the greens whose work one push's landing step secured, judged, held and committed (goal 93, the landing
@@ -1404,7 +1539,7 @@ fn prepare_create(
   state: &mut ShardState,
   step: Step,
   ahead: &[crate::held_ahead::HeldAhead],
-) -> Result<PreparedCreate, AppendRefused> {
+) -> Result<PreparedCreate, (Box<Step>, AppendRefused)> {
   let mut prepared = PreparedCreate {
     step,
     held: Held::default(),
@@ -1413,8 +1548,9 @@ fn prepare_create(
   match prepare_into(state, &mut prepared, ahead) {
     Ok(()) => Ok(prepared),
     Err(refused) => {
-      prepared.give_back(state);
-      Err(refused)
+      let PreparedCreate { step, held, .. } = prepared;
+      held.give_back(state);
+      Err((Box::new(step), refused))
     }
   }
 }
@@ -1434,7 +1570,13 @@ fn prepare_into(
   make(state, steps, held).map_err(AppendRefused::Changes)?;
   secure(state, (steps, &[false]), held).map_err(AppendRefused::Changes)?;
   let verdicts = judge(state, (steps, &[false]), held).map_err(AppendRefused::Changes)?;
-  let increments = hold_increments(state, (steps, &verdicts), ahead)?;
+  let increments = match hold_increments(state, (steps, &verdicts), ahead) {
+    Ok(increments) => increments,
+    Err(refused) => {
+      restore_verdicts(steps, verdicts);
+      return Err(refused);
+    }
+  };
   let committed = match commit(state, steps, verdicts) {
     Ok(committed) => committed,
     Err(refused) => {
@@ -1507,7 +1649,13 @@ fn creates_made(
         }
         let planned = core::mem::replace(step, placeholder());
         made_here = made_here.saturating_add(1);
-        prepare_create(state, planned, ahead).map_err(|refused| at_index(refused, index))?
+        match prepare_create(state, planned, ahead) {
+          Ok(made) => made,
+          Err((returned, refused)) => {
+            *step = *returned;
+            return Err(at_index(refused, index));
+          }
+        }
       }
     };
     let PreparedCreate {
@@ -1649,7 +1797,7 @@ impl PreparedCreates {
         });
       }
     }
-    let steps = plan(state, &record, principal, creates).map_err(|refused| {
+    let steps = plan(state, &record, principal, &mut creates).map_err(|refused| {
       AppendRefused::Changes(
         refused
           .into_iter()
@@ -1832,7 +1980,9 @@ impl PreparedCreates {
     let deadline = slates_rt::futures::now_ns().saturating_add(budget);
     state.count(CREATE_SLICES, 1);
     while let Some(step) = self.planned.pop_front() {
-      self.made.push(prepare_create(state, step, ahead)?);
+      self
+        .made
+        .push(prepare_create(state, step, ahead).map_err(|(_, refused)| refused)?);
       if slates_rt::futures::now_ns() >= deadline {
         break;
       }
@@ -1880,7 +2030,7 @@ impl PreparedCreates {
 fn push_planned(
   state: &mut ShardState,
   record: &RepositoryRecord,
-  (steps, parts): (Vec<Step>, EntryParts),
+  (steps, parts): (&mut [Step], EntryParts),
   (held, ahead, prepared): (
     &mut Held,
     &[crate::held_ahead::HeldAhead],
@@ -1901,40 +2051,25 @@ fn push_planned(
   landed
 }
 
-/// [`push_planned`]'s step.
-fn landed_planned(
+/// Prepared commit payload returned by [`prepare_commit_entry`] before verdicts commit.
+enum CommitReady {
+  NoChange,
+  Ready {
+    entry: RepositoryEntry,
+    made: Vec<VolumeRecord>,
+    store_committed: bool,
+  },
+}
+
+/// Builds the register entry, runs the register guard (`admit`), and commits any side-store payload
+/// (`vcs_store::commit`, `place_imported`, or `admit_lfs`) before verdicts apply.
+fn prepare_commit_entry(
   state: &mut ShardState,
   record: &RepositoryRecord,
-  (mut steps, parts): (Vec<Step>, EntryParts),
-  (held, ahead, prepared): (
-    &mut Held,
-    &[crate::held_ahead::HeldAhead],
-    Option<&mut PreparedCreates>,
-  ),
+  (steps, verdicts): (&[Step], &[Option<Verdict>]),
+  parts: EntryParts,
   mut stored: Option<Stored<'_, '_>>,
-) -> Result<Appended, AppendRefused> {
-  let mut prepared = prepared;
-  let (mut adopted, mut created) =
-    creates_made(state, &mut steps, (held, ahead, prepared.as_deref_mut()))?;
-  updates_taken(
-    state,
-    &steps,
-    (held, prepared),
-    (&mut adopted, &mut created),
-  );
-  let works = steps
-    .iter()
-    .zip(&adopted)
-    .filter(|(step, adopted)| step.work().is_some() && !**adopted)
-    .count();
-  state.count_max(LANDING_STEP_WORKS, u64::try_from(works).unwrap_or(u64::MAX));
-  secure(state, (&steps, &adopted), held).map_err(AppendRefused::Changes)?;
-  let mut verdicts = judge(state, (&mut steps, &adopted), held).map_err(AppendRefused::Changes)?;
-  for (verdict, made) in verdicts.iter_mut().zip(created.iter_mut()) {
-    if let Some(made) = made.take() {
-      *verdict = Some(made);
-    }
-  }
+) -> Result<CommitReady, AppendRefused> {
   let made: Vec<VolumeRecord> = steps
     .iter()
     .filter_map(|step| match step {
@@ -1942,7 +2077,7 @@ fn landed_planned(
       _ => None,
     })
     .collect();
-  let mut entry = entry(record.id, (&steps, &verdicts), parts);
+  let mut entry = entry(record.id, (steps, verdicts), parts);
   // An entry of no change whose caller brings a record records that record alone: a Subversion repository's UUID or a
   // revision's properties (A-652 part 3), which move no green. A sealed push's objects, set below, and a revision's
   // record ride with the changes they came with.
@@ -1951,7 +2086,7 @@ fn landed_planned(
   let uploads = matches!(stored, Some(Stored::Lfs(_)));
   match stored.as_mut() {
     Some(Stored::Git((sealed, moves))) => {
-      entry.objects = sealed_record(state, (&steps, &entry), (&mut **sealed, *moves))?;
+      entry.objects = sealed_record(state, (steps, &entry), (&mut **sealed, *moves))?;
     }
     Some(Stored::Imported((_, bytes)) | Stored::Pushed(bytes)) => {
       entry.objects = core::mem::take(bytes);
@@ -1973,46 +2108,113 @@ fn landed_planned(
       && entry.versions.is_empty()
       && entry.names.is_empty()
       && entry.state.is_empty());
-  admit(state, &made, &entry, &steps)?;
+  admit(state, &made, &entry, steps)?;
   if !changes_anything {
-    // Every work was sent before and nothing else changes: nothing is recorded, and what was secured is given back.
-    settle_secured(state, held);
-    return Ok(answer(&steps, &verdicts));
+    return Ok(CommitReady::NoChange);
   }
   // The store commits the push's objects, takes the import's index, or keeps the upload's LFS object, between the
   // guard and the apply (A-662, A-687, A-629 part 3), so a refusal here applies nothing.
-  let store_committed = match stored {
+  let store_committed = commit_stored(state, record.id, stored)?;
+  Ok(CommitReady::Ready {
+    entry,
+    made,
+    store_committed,
+  })
+}
+
+/// Commits the side-store payload of `stored` between the register's guard and the entry's apply.
+fn commit_stored(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  stored: Option<Stored<'_, '_>>,
+) -> Result<bool, AppendRefused> {
+  match stored {
     Some(Stored::Git((sealed, _))) => {
-      if let Err(refused) = crate::vcs_store::commit(state, sealed) {
-        return Err(AppendRefused::Entry(crate::vcs_store::refusal_of(
-          state, &refused,
-        )));
-      }
-      true
+      crate::vcs_store::commit(state, sealed)
+        .map_err(|refused| AppendRefused::Entry(crate::vcs_store::refusal_of(state, &refused)))?;
+      Ok(true)
     }
     Some(Stored::Imported((index, _))) => {
-      crate::vcs_store::hg_import::place_imported(state, record.id, index)
+      crate::vcs_store::hg_import::place_imported(state, repository, index)
         .map_err(AppendRefused::Entry)?;
-      true
+      Ok(true)
     }
     // The landing puts its fork in the index's place once the entry is appended (A-680 part 2c).
-    Some(Stored::Pushed(_)) | None => false,
+    Some(Stored::Pushed(_)) | None => Ok(false),
     Some(Stored::Lfs(upload)) => {
-      let kept = crate::vcs_store::admit_lfs(state, record.id, (&upload.oid, upload.bytes));
-      if let Err(refused) = kept {
+      if let Err(refused) =
+        crate::vcs_store::admit_lfs(state, repository, (&upload.oid, upload.bytes))
+      {
         let refusal = crate::vcs_store::lfs_refusal_of(state, &refused);
         upload.refused = Some(refused);
         return Err(AppendRefused::Entry(refusal));
       }
-      true
+      Ok(true)
     }
+  }
+}
+
+/// [`push_planned`]'s step.
+fn landed_planned(
+  state: &mut ShardState,
+  record: &RepositoryRecord,
+  (steps, parts): (&mut [Step], EntryParts),
+  (held, ahead, prepared): (
+    &mut Held,
+    &[crate::held_ahead::HeldAhead],
+    Option<&mut PreparedCreates>,
+  ),
+  stored: Option<Stored<'_, '_>>,
+) -> Result<Appended, AppendRefused> {
+  let mut prepared = prepared;
+  let (mut adopted, mut created) =
+    creates_made(state, steps, (held, ahead, prepared.as_deref_mut()))?;
+  updates_taken(state, steps, (held, prepared), (&mut adopted, &mut created));
+  let works = steps
+    .iter()
+    .zip(&adopted)
+    .filter(|(step, adopted)| step.work().is_some() && !**adopted)
+    .count();
+  state.count_max(LANDING_STEP_WORKS, u64::try_from(works).unwrap_or(u64::MAX));
+  if let Err(refused) = secure(state, (steps, &adopted), held) {
+    restore_verdicts(steps, created);
+    return Err(AppendRefused::Changes(refused));
+  }
+  let mut verdicts = match judge(state, (steps, &adopted), held) {
+    Ok(verdicts) => verdicts,
+    Err(refused) => {
+      restore_verdicts(steps, created);
+      return Err(AppendRefused::Changes(refused));
+    }
+  };
+  for (verdict, made) in verdicts.iter_mut().zip(created.iter_mut()) {
+    if let Some(made) = made.take() {
+      *verdict = Some(made);
+    }
+  }
+  let ready = match prepare_commit_entry(state, record, (steps, &verdicts), parts, stored) {
+    Ok(ready) => ready,
+    Err(refused) => {
+      restore_verdicts(steps, verdicts);
+      return Err(refused);
+    }
+  };
+  let CommitReady::Ready {
+    entry,
+    made,
+    store_committed,
+  } = ready
+  else {
+    // Every work was sent before and nothing else changes: nothing is recorded, and what was secured is given back.
+    settle_secured(state, held);
+    return Ok(answer(steps, &verdicts));
   };
   let moved: Vec<(DbVolumeId, u64)> = entry
     .versions
     .iter()
     .map(|version| (version.green, version.version))
     .collect();
-  let applied = apply_planned(state, (&steps, verdicts), (entry, made), (held, ahead));
+  let applied = apply_planned(state, (steps, verdicts), (entry, made), (held, ahead));
   if applied.is_err() && store_committed {
     // The store is ahead of a log that refused the entry: made again from the log (A-662).
     crate::vcs_store::rebuild(state, record.id);
@@ -2088,13 +2290,14 @@ fn resolve(
 /// recorded as one log record, and each version's merge record enqueued.
 fn apply_planned(
   state: &mut ShardState,
-  (steps, verdicts): (&[Step], Vec<Option<Verdict>>),
+  (steps, verdicts): (&mut [Step], Vec<Option<Verdict>>),
   (entry, made): (RepositoryEntry, Vec<VolumeRecord>),
   (held, ahead): (&mut Held, &[crate::held_ahead::HeldAhead]),
 ) -> Result<Appended, AppendRefused> {
   let increments = match hold_increments(state, (steps, &verdicts), ahead) {
     Ok(increments) => increments,
     Err(refused) => {
+      restore_verdicts(steps, verdicts);
       // `hold_increments` gave back every increment, the prepared creates' among them.
       held.increments.clear();
       return Err(refused);
@@ -2328,6 +2531,7 @@ fn judge(
   if refused.is_empty() {
     Ok(verdicts)
   } else {
+    restore_verdicts(steps, verdicts);
     Err(refused)
   }
 }
@@ -2518,29 +2722,35 @@ fn admit(
 /// What a step's commit made: the version, and what its chain entry records of it.
 type Committed = Vec<Option<(u64, Vec<slates_merge::chain_entry::Applied>, bool)>>;
 
+/// Whether every held verdict and deferred update still matches its green's live head.
+fn commit_heads_stand(state: &ShardState, steps: &[Step], verdicts: &[Option<Verdict>]) -> bool {
+  for (step, verdict) in steps.iter().zip(verdicts) {
+    if let (Some((green, _)), Some(Verdict::Held(judged))) = (step.work(), verdict)
+      && state.greens.get(&green).map(|engine| engine.head()) != Some(judged.at())
+    {
+      return false;
+    }
+    // A deferred update's green still at its push's base, owing nothing: confirmed before anything commits.
+    if let Step::Defer { green, push } = step
+      && state.greens.get(green).map(|engine| engine.head()) != Some(push.push().base_version)
+    {
+      return false;
+    }
+  }
+  true
+}
+
 /// Commits every held verdict (`Green::commit_judged`), each at the head it was judged at, which nothing moved since:
 /// every held verdict's head is confirmed before the first commits, so the commits happen all or none.
 fn commit(
   state: &mut ShardState,
-  steps: &[Step],
+  steps: &mut [Step],
   verdicts: Vec<Option<Verdict>>,
 ) -> Result<Committed, AppendRefused> {
-  for (step, verdict) in steps.iter().zip(&verdicts) {
-    if let (Some((green, _)), Some(Verdict::Held(judged))) = (step.work(), verdict) {
-      let head = state.greens.get(&green).map(|engine| engine.head());
-      if head != Some(judged.at()) {
-        state.count(PUSH_COMMIT_REFUSED, 1);
-        return Err(AppendRefused::Entry(Refusal::ContentUnavailable));
-      }
-    }
-    // A deferred update's green still at its push's base, owing nothing: confirmed before anything commits.
-    if let Step::Defer { green, push } = step {
-      let head = state.greens.get(green).map(|engine| engine.head());
-      if head != Some(push.push().base_version) {
-        state.count(PUSH_COMMIT_REFUSED, 1);
-        return Err(AppendRefused::Entry(Refusal::ContentUnavailable));
-      }
-    }
+  if !commit_heads_stand(state, steps, &verdicts) {
+    state.count(PUSH_COMMIT_REFUSED, 1);
+    restore_verdicts(steps, verdicts);
+    return Err(AppendRefused::Entry(Refusal::ContentUnavailable));
   }
   let mut committed = Vec::new();
   for (step, verdict) in steps.iter().zip(verdicts) {

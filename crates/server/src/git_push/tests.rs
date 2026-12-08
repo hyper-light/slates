@@ -11508,6 +11508,13 @@ async fn seed_fallback_repo_on_shard(repo: RepositoryId) {
 fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
   on_stored_shard_awaited(["w10-fallback"], |[repo]| async move {
     seed_fallback_repo_on_shard(repo).await;
+    let one_call_before = on_state(|state| {
+      state
+        .refusals
+        .get(super::ONE_CALL_BUILDS)
+        .copied()
+        .unwrap_or(0)
+    });
     // (a) Concurrent CAS race on `b1` while `[b1, b2]` are staged in push 1's `non_atomic_batch`.
     let req_1 = request(
       &[
@@ -11587,11 +11594,16 @@ fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
       empty_pack(),
     );
     let rec_2 = pushed_awaited(repo, &req_2).await;
-    let (fallbacks_after_b, main_files, b4_bound) = on_state(|state| {
+    let (fallbacks_after_b, one_call_after, main_files, b4_bound) = on_state(|state| {
       (
         state
           .refusals
           .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
           .copied()
           .unwrap_or(0),
         files(state, repo, "main"),
@@ -11608,6 +11620,10 @@ fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
       "batch refusal falls back per-ref: main and b4 land, only fenced b3 fails"
     );
     assert!(fallbacks_after_b > fallbacks_after_a);
+    assert_eq!(
+      one_call_after, one_call_before,
+      "B6 invariant: non-atomic batch fallback must never run synchronous one-call verdict builds"
+    );
     assert_eq!(main_files, vec![("text".to_owned(), text(true))]);
     assert!(b4_bound);
   });
@@ -12099,5 +12115,454 @@ fn w10_r1_sealed_push_retains_prepared_moves_across_failed_admit() {
       restored_ok,
       "subsequent admit must succeed with restored prepared move"
     );
+  });
+}
+
+/// Stages every command of non-atomic push `req` in `dec.non_atomic_batch` without flushing yet.
+fn stage_non_atomic_push(
+  repo: RepositoryId,
+  req: &[u8],
+) -> (ReceivePack, Box<super::DecidingPush>) {
+  on_state(|state| {
+    let (_, mut push) = started(state, repo);
+    push.input(state, req).unwrap();
+    push.end(state).unwrap();
+    let mut dec = take_ready_deciding(state, &mut push);
+    while !step_direct_server_judge(state, &mut push, &mut dec, false) {}
+    (push, dec)
+  })
+}
+
+/// Flushes a staged non-atomic push, cleans up its admission/ahead/sealed state, and returns its
+/// final wire-ordered `Received` report.
+fn finish_staged_non_atomic_push(
+  mut push: ReceivePack,
+  mut dec: Box<super::DecidingPush>,
+) -> slates_git::receive::Received {
+  let received = on_state(|state| {
+    dec.flush_non_atomic(
+      state,
+      (&push.principal, push.session.hidden(), &push.waits),
+      &mut push.admission,
+    );
+    dec.ahead.give_back(state);
+    dec.sealed.abandon(state);
+    let late = dec.non_atomic_batch.take_late_declined();
+    dec.non_atomic_batch.release_admission(&mut push.admission);
+    let mut received = dec.deciding.received();
+    super::apply_late_declined(&mut received, late);
+    received
+  });
+  dropped_in_a_step(push);
+  received
+}
+
+/// Seeds `repo` with `main` plus materialized `branches` at `FIRST` and indexes `SECOND`.
+async fn seed_materialized_branches(repo: RepositoryId, branches: &[&str]) {
+  let mut seed_specs: Vec<(&str, &str, Vec<u8>)> = vec![("", FIRST, b"refs/heads/main".to_vec())];
+  for name in branches {
+    seed_specs.push(("", FIRST, format!("refs/heads/{name}").into_bytes()));
+  }
+  let refs: Vec<(&str, &str, &[u8])> = seed_specs
+    .iter()
+    .map(|(old, new, name)| (*old, *new, name.as_slice()))
+    .collect();
+  let seed_1 = request(&refs, CAPABILITIES, pack_of(scenario!("create").request));
+  assert_eq!(
+    reasons(&pushed_awaited(repo, &seed_1).await),
+    vec![b"ok".to_vec(); refs.len()]
+  );
+  let seed_2 = request(
+    &[("", SECOND, b"refs/heads/seed-tip")],
+    CAPABILITIES,
+    pack_of(scenario!("update").request),
+  );
+  assert_eq!(
+    reasons(&pushed_awaited(repo, &seed_2).await),
+    vec![b"ok".to_vec()]
+  );
+  on_state(|state| {
+    for name in core::iter::once("main").chain(branches.iter().copied()) {
+      if let Some(green) = state.db.partition().repositories().branch(repo, name) {
+        crate::green_ready::made_now(state, green);
+      }
+    }
+  });
+}
+
+/// Wave-10 R2 Blocker #1 gate (staged Update/Delete live branch-binding CAS verification):
+/// Do:
+///   (a) stage `[UPDATE u_ret (FIRST->SECOND), UPDATE u_ret_sib (FIRST->SECOND)]`, concurrently
+///       retire/delete `u_ret` before flush, then flush;
+///   (b) stage `[UPDATE u_rec (FIRST->SECOND), UPDATE u_rec_sib (FIRST->SECOND)]`, concurrently
+///       delete + recreate `u_rec` at `SECOND` before flush, then flush;
+///   (c) stage `[DELETE d_rec (FIRST->""), DELETE d_rec_sib (FIRST->"")]`, concurrently delete +
+///       recreate `d_rec` at `SECOND` (same version 1 on a brand-new green) before flush, then
+///       flush.
+/// Expect: in (a) `u_ret` is rejected `ng`, stays unbound, and its retired green's head does NOT
+/// advance while `u_ret_sib` commits `ok`; in (b) `u_rec` is rejected `ng` with its old green
+/// untouched while `u_rec_sib` commits `ok`; in (c) `d_rec` delete is rejected `ng` and the newly
+/// recreated `d_rec` branch survives at `SECOND` while `d_rec_sib` is deleted `ok`.
+#[test]
+fn w10_r2_staged_update_and_delete_reject_concurrent_retire_and_recreate() {
+  on_stored_shard_awaited(["w10-r2-cas"], |[repo]| async move {
+    seed_materialized_branches(
+      repo,
+      &[
+        "u_ret",
+        "u_ret_sib",
+        "u_rec",
+        "u_rec_sib",
+        "d_rec",
+        "d_rec_sib",
+      ],
+    )
+    .await;
+
+    // (a) Concurrent retire during staged Update.
+    let (u_ret_green, u_ret_head_before) = on_state(|state| {
+      let green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repo, "u_ret")
+        .expect("u_ret");
+      (green, state.db.partition().green_head(green))
+    });
+    let req_a = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/u_ret"),
+        (FIRST, SECOND, b"refs/heads/u_ret_sib"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push_a, dec_a) = stage_non_atomic_push(repo, &req_a);
+    let del_a = request(
+      &[(FIRST, "", b"refs/heads/u_ret")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &del_a).await), vec![b"ok"]);
+    let rec_a = finish_staged_non_atomic_push(push_a, dec_a);
+    assert_eq!(
+      reasons(&rec_a),
+      vec![b"failed to update ref".to_vec(), b"ok".to_vec()],
+      "staged Update on concurrently retired branch must fail CAS while sibling commits"
+    );
+    let (u_ret_bound, u_ret_head_after, u_ret_sib_files) = on_state(|state| {
+      (
+        bound(state, repo, "u_ret"),
+        state.db.partition().green_head(u_ret_green),
+        files(state, repo, "u_ret_sib"),
+      )
+    });
+    assert!(!u_ret_bound, "retired branch u_ret must stay unbound");
+    assert_eq!(
+      u_ret_head_after, u_ret_head_before,
+      "retired orphaned green must never be mutated by staged Update"
+    );
+    assert_eq!(u_ret_sib_files, vec![("text".to_owned(), text(true))]);
+
+    // (b) Concurrent delete + recreate during staged Update.
+    let (u_rec_old_green, u_rec_old_head) = on_state(|state| {
+      let green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repo, "u_rec")
+        .expect("u_rec");
+      (green, state.db.partition().green_head(green))
+    });
+    let req_b = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/u_rec"),
+        (FIRST, SECOND, b"refs/heads/u_rec_sib"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push_b, dec_b) = stage_non_atomic_push(repo, &req_b);
+    let del_b = request(
+      &[(FIRST, "", b"refs/heads/u_rec")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &del_b).await), vec![b"ok"]);
+    let recre_b = request(
+      &[("", SECOND, b"refs/heads/u_rec")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &recre_b).await), vec![b"ok"]);
+    let rec_b = finish_staged_non_atomic_push(push_b, dec_b);
+    assert_eq!(
+      reasons(&rec_b),
+      vec![b"failed to update ref".to_vec(), b"ok".to_vec()],
+      "staged Update on concurrently deleted+recreated branch must fail CAS"
+    );
+    let (u_rec_old_head_after, u_rec_new_green, u_rec_sib_files) = on_state(|state| {
+      (
+        state.db.partition().green_head(u_rec_old_green),
+        state.db.partition().repositories().branch(repo, "u_rec"),
+        files(state, repo, "u_rec_sib"),
+      )
+    });
+    assert_eq!(u_rec_old_head_after, u_rec_old_head);
+    assert!(u_rec_new_green.is_some() && u_rec_new_green != Some(u_rec_old_green));
+    assert_eq!(u_rec_sib_files, vec![("text".to_owned(), text(true))]);
+
+    // (c) Concurrent delete + recreate (at SECOND, version 1) during staged Delete.
+    let req_c = request(
+      &[
+        (FIRST, "", b"refs/heads/d_rec"),
+        (FIRST, "", b"refs/heads/d_rec_sib"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push_c, dec_c) = stage_non_atomic_push(repo, &req_c);
+    let del_c = request(
+      &[(FIRST, "", b"refs/heads/d_rec")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &del_c).await), vec![b"ok"]);
+    let recre_c = request(
+      &[("", SECOND, b"refs/heads/d_rec")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &recre_c).await), vec![b"ok"]);
+    let rec_c = finish_staged_non_atomic_push(push_c, dec_c);
+    assert_eq!(
+      reasons(&rec_c),
+      vec![b"failed to update ref".to_vec(), b"ok".to_vec()],
+      "staged Delete must reject CAS after concurrent delete+recreate at new commit"
+    );
+    let (d_rec_bound, d_rec_files, d_rec_sib_bound) = on_state(|state| {
+      if let Some(green) = state.db.partition().repositories().branch(repo, "d_rec") {
+        crate::green_ready::made_now(state, green);
+      }
+      (
+        bound(state, repo, "d_rec"),
+        files(state, repo, "d_rec"),
+        bound(state, repo, "d_rec_sib"),
+      )
+    });
+    assert!(
+      d_rec_bound,
+      "recreated d_rec branch must survive stale Delete"
+    );
+    assert_eq!(d_rec_files, vec![("text".to_owned(), text(true))]);
+    assert!(!d_rec_sib_bound, "sibling delete d_rec_sib must succeed");
+  });
+}
+
+/// Wave-10 R2 Blocker #2 gate (multi-update non-atomic batch fallback preserves B6
+/// `ONE_CALL_BUILDS == 0` across both `plan`-stage and `landed_planned`-stage refusals):
+/// Do:
+///   (a) gate `e1` and `e2` with `WriteMode::Ask`, push both non-atomically so the 2-ref `Update`
+///       batch fails in `plan` (`ApprovalRequired`) and falls back per-ref;
+///   (b) stage `[ok_u (FIRST->SECOND), rej_u (FIRST->SECOND)]` and invalidate `rej_u`'s base so
+///       both pass `plan`, `updates_taken` adopts `ok_u`, and `rej_u` fails in `judge()` inside
+///       `landed_planned`, forcing verdict-buffer restoration and per-ref fallback.
+/// Expect: in (a) both report `ng`, `NON_ATOMIC_BATCH_FALLBACKS` increments, and
+/// `ONE_CALL_BUILDS == 0`; in (b) `ok_u` commits `ok` with `SECOND` content, `rej_u` reports `ng`,
+/// `NON_ATOMIC_BATCH_FALLBACKS` increments, and `ONE_CALL_BUILDS == 0`.
+#[test]
+fn w10_r2_multi_update_fallback_preserves_zero_one_call_builds() {
+  on_stored_shard_awaited(["w10-r2-fb"], |[repo]| async move {
+    seed_materialized_branches(repo, &["e1", "e2", "ok_u", "rej_u"]).await;
+    let (one_call_before, fallbacks_before) = on_state(|state| {
+      for name in ["e1", "e2"] {
+        let green = state
+          .db
+          .partition()
+          .repositories()
+          .branch(repo, name)
+          .expect("branch");
+        let op = slates_db::op::Op::VolumeWritePolicySet {
+          id: green,
+          policy: slates_db::catalog::WritePolicy {
+            merge: slates_db::catalog::WriteMode::Ask,
+            land: slates_db::catalog::WriteMode::Bypass,
+            require_signed_merges: false,
+          },
+        };
+        state.db.mutate(&mut state.segment, &op, 0).unwrap();
+      }
+      (
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+
+    // (a) `plan`-stage refusal on both updates (`ApprovalRequired`).
+    let req_a = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/e1"),
+        (FIRST, SECOND, b"refs/heads/e2"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let rec_a = pushed_awaited(repo, &req_a).await;
+    assert_eq!(
+      reasons(&rec_a),
+      vec![
+        b"failed to update ref".to_vec(),
+        b"failed to update ref".to_vec()
+      ]
+    );
+    let (one_call_a, fallbacks_a) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+    assert!(fallbacks_a > fallbacks_before);
+    assert_eq!(
+      one_call_a, one_call_before,
+      "plan-stage Update fallback must never invoke synchronous one-call builds"
+    );
+
+    // (b) `landed_planned`-stage refusal: stage `[ok_u, rej_u]` and invalidate `rej_u`'s base so
+    // `plan` passes, `updates_taken` adopts `ok_u`, and `judge()` rejects `rej_u` with
+    // `BaseUnavailable`.
+    let req_b = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/ok_u"),
+        (FIRST, SECOND, b"refs/heads/rej_u"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push_b, mut dec_b) = stage_non_atomic_push(repo, &req_b);
+    if let Some(rej_entry) = dec_b.non_atomic_batch.entries.get_mut(1)
+      && let crate::repository::push::BranchChange::Update { work, .. } = &mut rej_entry.planned.0
+    {
+      work.base = u64::MAX;
+      work.id = [0xee; 32];
+    }
+    let rec_b = finish_staged_non_atomic_push(push_b, dec_b);
+    let (one_call_b, fallbacks_b, ok_u_files) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+          .copied()
+          .unwrap_or(0),
+        files(state, repo, "ok_u"),
+      )
+    });
+    assert_eq!(
+      reasons(&rec_b),
+      vec![b"ok".to_vec(), b"failed to update ref".to_vec()],
+      "post-updates_taken landed_planned failure must restore ok_u buffers and commit ok_u cleanly"
+    );
+    assert!(fallbacks_b > fallbacks_a);
+    assert_eq!(
+      one_call_b, one_call_before,
+      "landed_planned-stage Update fallback must preserve ONE_CALL_BUILDS == 0"
+    );
+    assert_eq!(ok_u_files, vec![("text".to_owned(), text(true))]);
+  });
+}
+
+/// Wave-10 R2 P3 gate (`stage_non_atomic_and_pace` flushes prior homogeneous batch before
+/// `note_kind` on `BatchKind` transitions):
+/// Do: seed materialized `u1`, `u2` at `FIRST` with `SECOND` indexed, then send one non-atomic
+/// push carrying 2 `CreateDeferred` tags (`c1`, `c2` at `FIRST`) followed by 2 `Update` branches
+/// (`u1`, `u2` from `FIRST -> SECOND`) — 4 refs total, below `initial_batch_limit() == 5`.
+/// Expect: all 4 refs commit `ok` across 2 separate homogeneous batch commits (`NON_ATOMIC_BATCH_COMMITS == 2`,
+/// `NON_ATOMIC_BATCH_REFS == 4`), never mixed into 1 batch, with `ONE_CALL_BUILDS == 0`.
+#[test]
+fn w10_r2_batch_kind_transition_flushes_homogeneous_batch_before_note_kind() {
+  on_stored_shard_awaited(["w10-r2-kind"], |[repo]| async move {
+    seed_materialized_branches(repo, &["u1", "u2"]).await;
+    let (before_commits, before_refs, before_one_call) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_COMMITS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_REFS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+    let req = request(
+      &[
+        ("", FIRST, b"refs/tags/c1"),
+        ("", FIRST, b"refs/tags/c2"),
+        (FIRST, SECOND, b"refs/heads/u1"),
+        (FIRST, SECOND, b"refs/heads/u2"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let rec = pushed_awaited(repo, &req).await;
+    assert_eq!(reasons(&rec), vec![b"ok".to_vec(); 4]);
+    let (commits_delta, refs_delta, one_call_after, u1_files, u2_files) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_COMMITS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before_commits),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_REFS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before_refs),
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0),
+        files(state, repo, "u1"),
+        files(state, repo, "u2"),
+      )
+    });
+    assert_eq!(
+      (commits_delta, refs_delta),
+      (2, 4),
+      "CreateDeferred -> Update kind transition must flush prior homogeneous batch before note_kind"
+    );
+    assert_eq!(one_call_after, before_one_call);
+    assert_eq!(u1_files, vec![("text".to_owned(), text(true))]);
+    assert_eq!(u2_files, vec![("text".to_owned(), text(true))]);
   });
 }

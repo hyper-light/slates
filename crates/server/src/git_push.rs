@@ -127,7 +127,7 @@ use slates_vcs::Work;
 use crate::git_protect::{StoreBrings, declined, right_of};
 use crate::repository::push::{
   AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, PreparedCreates,
-  StoreMove, push_sealed,
+  StoreMove, push_sealed_in_place,
 };
 use crate::state::ShardState;
 use crate::vcs_policy::{Asked, Brings, Compiled, Name, PushRefusal, Right, admit, admit_right};
@@ -4003,88 +4003,6 @@ enum BatchKind {
   Delete,
 }
 
-/// Copy-only metadata needed to reconstruct a [`slates_merge::push::DeferredPush`] on rare per-ref
-/// fallback without cloning `Planned` on the happy path.
-#[derive(Clone, Copy)]
-struct DeferredSpec {
-  base_version: u64,
-  base_tree: Option<slates_merge::push::ObjectKey>,
-  tree: slates_merge::push::ObjectKey,
-}
-
-impl DeferredSpec {
-  /// Captures the copyable fields of `push`.
-  fn of(push: &slates_merge::push::DeferredPush) -> Self {
-    let view = push.push();
-    Self {
-      base_version: view.base_version,
-      base_tree: view.base_tree,
-      tree: view.tree,
-    }
-  }
-
-  /// Reconstructs the [`slates_merge::push::DeferredPush`] for push `name` and head `new`.
-  fn into_deferred(self, name: [u8; 32], new: &ObjectId) -> slates_merge::push::DeferredPush {
-    slates_merge::push::DeferredPush::of(&slates_merge::push::Push {
-      name,
-      base_version: self.base_version,
-      base_tree: self.base_tree,
-      tree: self.tree,
-      head: Some(new.as_bytes()),
-    })
-  }
-}
-
-/// Stack-only descriptor paired with `Command` when moving `Planned` directly into `push_sealed`
-/// so happy-path batch commits clone zero `Planned` values.
-#[derive(Clone, Copy)]
-enum FallbackPlan {
-  CreateDeferred {
-    from: DbVolumeId,
-    version: u64,
-    spec: DeferredSpec,
-  },
-  UpdateDeferred {
-    green: DbVolumeId,
-    spec: DeferredSpec,
-  },
-  Delete {
-    green: DbVolumeId,
-    version: u64,
-  },
-  Rejudge,
-}
-
-impl FallbackPlan {
-  /// Extracts a copyable fallback plan from `planned` before moving `planned` into `push_sealed`.
-  fn from_planned(planned: &Planned) -> Self {
-    match &planned.0 {
-      BranchChange::CreateDeferred {
-        from,
-        version,
-        push,
-        ..
-      } => Self::CreateDeferred {
-        from: *from,
-        version: *version,
-        spec: DeferredSpec::of(push),
-      },
-      BranchChange::UpdateDeferred { green, push } => Self::UpdateDeferred {
-        green: *green,
-        spec: DeferredSpec::of(push),
-      },
-      BranchChange::Delete { version, .. } => match planned.1.0 {
-        Target::Green(green) => Self::Delete {
-          green,
-          version: *version,
-        },
-        Target::Created(_) => Self::Rejudge,
-      },
-      BranchChange::Update { .. } | BranchChange::Create { .. } => Self::Rejudge,
-    }
-  }
-}
-
 /// One accepted non-atomic command staged for a quantum-bounded batched `push_sealed` DB
 /// transaction.
 struct StagedNonAtomic {
@@ -4395,23 +4313,25 @@ impl NonAtomicBatch {
     core::mem::take(&mut self.yield_requested)
   }
 
-  /// Resets EMA and clamps `batch_limit` back to [`initial_batch_limit`] when transitioning
-  /// between command kinds so fast creates or deletes never oversize a heavier update batch.
+  /// Resets EMA and `batch_limit` to [`initial_batch_limit`] when transitioning between command
+  /// kinds so neither a fast prior kind oversizes a heavier kind nor a slow prior kind wedges a
+  /// faster kind at 1.
   fn note_kind(&mut self, kind: BatchKind) {
     if self.last_kind != Some(kind) {
       self.ema_ns_per_ref = 0;
-      self.batch_limit = self.effective_limit().min(initial_batch_limit());
+      self.batch_limit = initial_batch_limit();
       self.last_kind = Some(kind);
     }
   }
 
-  /// Adapts `batch_limit` from the measured `elapsed_ns` of a committed multi-ref batch (ignoring
-  /// forced 1-ref flushes such as the anchor commit that also commits one-time pack objects).
+  /// Adapts `batch_limit` from the measured `elapsed_ns` of a committed batch (ignoring forced
+  /// 1-ref flushes while `batch_limit > 1`, such as the anchor commit that also commits one-time
+  /// pack objects, while still letting a `batch_limit == 1` ceiling recover once flushes are fast).
   fn record_commit_timing(&mut self, flushed: usize, elapsed_ns: u64) {
-    if flushed <= 1 {
+    let cur = self.effective_limit();
+    if flushed == 0 || (flushed == 1 && cur > 1) {
       return;
     }
-    let cur = self.effective_limit();
     let flushed_u64 = u64::try_from(flushed).unwrap_or(u64::MAX).max(1);
     let per_ref = elapsed_ns
       .saturating_add(flushed_u64.saturating_sub(1))
@@ -4453,10 +4373,10 @@ impl NonAtomicBatch {
   }
 
   /// Whether staged entries must flush before appending another planned change (same name, same
-  /// green, delete/non-delete switch, chain room cap, adaptive batch limit, or `Admission` room).
+  /// green, kind/delete switch, chain room cap, adaptive batch limit, or `Admission` room).
   fn needs_flush_for_planned(
     &self,
-    (ns, green, is_delete): (&str, Option<DbVolumeId>, bool),
+    (ns, green, kind, is_delete): (&str, Option<DbVolumeId>, BatchKind, bool),
     (chain_bound, chain_room): (usize, usize),
     (item_bytes, admission_cap): (u64, u64),
   ) -> bool {
@@ -4464,6 +4384,7 @@ impl NonAtomicBatch {
       return false;
     }
     self.has_delete != is_delete
+      || self.last_kind.is_some_and(|prev| prev != kind)
       || self.entries.len() >= self.effective_limit()
       || self.names.contains(ns)
       || green.is_some_and(|id| self.greens.contains(&id))
@@ -4999,7 +4920,7 @@ impl ServerJudge<'_> {
   ) {
     let chain_room = self.state.db.partition().green_chain_room();
     if self.non_atomic_batch.needs_flush_for_planned(
-      (&ns, green, is_delete),
+      (&ns, green, kind, is_delete),
       (chain_bound, chain_room),
       (item_bytes, self.batch_admission_cap),
     ) {
@@ -5098,7 +5019,7 @@ impl ServerJudge<'_> {
   }
 
   /// Whether `planned` carries a large materialized `Increment` above the shard's single-quantum
-  /// copy slice, so committing it solo avoids cloning large work payloads on the batch path.
+  /// copy slice, so committing it solo keeps each `push_sealed` step within the shard's R9 budget.
   fn is_large_work_change(&self, planned: &Planned, chain_bound: usize) -> bool {
     if !matches!(
       planned.0,
@@ -5151,20 +5072,48 @@ impl ServerJudge<'_> {
     surviving
   }
 
-  /// Verifies live CAS and (when `df_moved`) live D/F and create-name preconditions for one staged
-  /// non-atomic entry.
+  /// Verifies that `command.name` is still bound to `green`, that `green`'s log head still equals
+  /// `expected`, and (when `df_moved` on a non-unborn update or delete) that `green`'s live Git
+  /// head still equals `command.old`.
+  fn check_staged_binding_and_head(
+    &self,
+    command: &Command,
+    (green, expected): (DbVolumeId, u64),
+    df_moved: bool,
+  ) -> Result<(), Declined> {
+    let live_binding = bound(self.state, self.record.id, &command.name) == Some(green);
+    let live_version = self.state.db.partition().green_head(green) == expected;
+    if !live_binding || !live_version {
+      return Err(works::append_declined(
+        &command.name,
+        &Unappended::Moved { at: 0 },
+      ));
+    }
+    if df_moved
+      && !command.is_create()
+      && self
+        .state
+        .vcs_stores
+        .git_ref(self.record.id)
+        .is_some_and(|store| git_head(store, green_key(green)) != Some(command.old))
+    {
+      return Err(works::append_declined(
+        &command.name,
+        &Unappended::Moved { at: 0 },
+      ));
+    }
+    Ok(())
+  }
+
+  /// Verifies live branch binding, CAS head, and (when `df_moved`) live Git head, D/F, and
+  /// create-name preconditions for one staged non-atomic entry.
   fn check_staged_precondition(
     &self,
     item: &StagedNonAtomic,
     df_moved: bool,
   ) -> Result<(), Declined> {
-    if let Some((green, expected)) = item.expected_head
-      && self.state.db.partition().green_head(green) != expected
-    {
-      return Err(works::append_declined(
-        &item.command.name,
-        &Unappended::Moved { at: 0 },
-      ));
+    if let Some(expected) = item.expected_head {
+      self.check_staged_binding_and_head(&item.command, expected, df_moved)?;
     }
     if !df_moved || item.command.is_delete() {
       return Ok(());
@@ -5174,17 +5123,7 @@ impl ServerJudge<'_> {
       item.planned.0,
       BranchChange::Create { .. } | BranchChange::CreateDeferred { .. }
     );
-    if is_create
-      && namespace_of(&item.command.name).is_some_and(|ns| {
-        self
-          .state
-          .db
-          .partition()
-          .repositories()
-          .branch(self.record.id, ns)
-          .is_some()
-      })
-    {
+    if is_create && bound(self.state, self.record.id, &item.command.name).is_some() {
       return Err(works::append_declined(
         &item.command.name,
         &Unappended::Moved { at: 0 },
@@ -5195,7 +5134,8 @@ impl ServerJudge<'_> {
 
   /// Commits `surviving` staged non-atomic entries in one `push_sealed` transaction by move (zero
   /// `Planned` cloning on the happy path), adapting per-ref quantum pacing from elapsed time and
-  /// falling back to per-ref commit using stack-only [`FallbackPlan`] descriptors on batch refusal.
+  /// falling back to per-ref commit using the restored pre-built [`Planned`] payloads on batch
+  /// refusal (keeping B6 `ONE_CALL_BUILDS == 0`).
   fn commit_staged_non_atomic(&mut self, mut surviving: Vec<StagedNonAtomic>) {
     if surviving.len() == 1 {
       if let Some(item) = surviving.pop() {
@@ -5217,14 +5157,16 @@ impl ServerJudge<'_> {
     }
     let batch_len = surviving.len();
     let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
-    let mut planned_batch = Vec::with_capacity(batch_len);
-    let mut fallbacks = Vec::with_capacity(batch_len);
+    let mut commands = Vec::with_capacity(batch_len);
+    let mut changes = Vec::with_capacity(batch_len);
+    let mut moves = Vec::with_capacity(batch_len);
     for item in surviving {
-      fallbacks.push((item.command, FallbackPlan::from_planned(&item.planned)));
-      planned_batch.push(item.planned);
+      commands.push(item.command);
+      changes.push(item.planned.0);
+      moves.push(item.planned.1);
     }
     let began = self.state.clock.monotonic_ns();
-    let res = self.appended(planned_batch);
+    let res = self.appended_in_place(&mut changes, &moves);
     let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
     match res {
       Ok(()) => {
@@ -5237,7 +5179,11 @@ impl ServerJudge<'_> {
       Err(_) => {
         self.push.restore_uncommitted_prepared();
         self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
-        self.commit_non_atomic_fallback(fallbacks);
+        let remaining: Vec<(Command, Planned)> = commands
+          .into_iter()
+          .zip(changes.into_iter().zip(moves))
+          .collect();
+        self.commit_non_atomic_fallback(remaining);
       }
     }
   }
@@ -5245,93 +5191,28 @@ impl ServerJudge<'_> {
   /// Commits each surviving non-atomic entry independently after a batched transaction refusal,
   /// running unborn-default deferred updates after deferred creates so creates still branch from
   /// version 0 of the empty default green.
-  fn commit_non_atomic_fallback(&mut self, fallbacks: Vec<(Command, FallbackPlan)>) {
+  fn commit_non_atomic_fallback(&mut self, surviving: Vec<(Command, Planned)>) {
     let mut deferred_updates = Vec::new();
-    for (command, plan) in fallbacks {
-      if matches!(plan, FallbackPlan::UpdateDeferred { .. }) {
-        deferred_updates.push((command, plan));
+    for (command, planned) in surviving {
+      if matches!(planned.0, BranchChange::UpdateDeferred { .. }) {
+        deferred_updates.push((command, planned));
       } else {
-        self.commit_non_atomic_one(command, plan);
+        self.commit_non_atomic_one(command, planned);
       }
     }
-    for (command, plan) in deferred_updates {
-      self.commit_non_atomic_one(command, plan);
-    }
-  }
-
-  /// Reconstructs [`Planned`] for one fallback command after a refused multi-ref transaction.
-  fn rebuild_fallback_planned(
-    &mut self,
-    command: &Command,
-    plan: FallbackPlan,
-  ) -> Result<Planned, Declined> {
-    let declined = |unappended: Unappended| works::append_declined(&command.name, &unappended);
-    match plan {
-      FallbackPlan::CreateDeferred {
-        from,
-        version,
-        spec,
-      } => {
-        let name = namespace_of(&command.name)
-          .ok_or_else(|| declined(refused_at(0, NOT_A_NAME)))?
-          .to_owned();
-        let push = spec.into_deferred(self.name, &command.new);
-        Ok((
-          BranchChange::CreateDeferred {
-            name: name.clone(),
-            from,
-            version,
-            push,
-          },
-          (Target::Created(name), Some(command.new)),
-        ))
-      }
-      FallbackPlan::UpdateDeferred { green, spec } => {
-        let push = spec.into_deferred(self.name, &command.new);
-        Ok((
-          BranchChange::UpdateDeferred { green, push },
-          (Target::Green(green), Some(command.new)),
-        ))
-      }
-      FallbackPlan::Delete { green, version } => {
-        let name = self
-          .state
-          .db
-          .partition()
-          .repositories()
-          .binding_of(green)
-          .map(|(_, bound_name)| bound_name.to_owned())
-          .or_else(|| namespace_of(&command.name).map(str::to_owned))
-          .ok_or_else(|| declined(Unappended::Moved { at: 0 }))?;
-        Ok((
-          BranchChange::Delete { name, version },
-          (Target::Green(green), None),
-        ))
-      }
-      FallbackPlan::Rejudge => {
-        let mut zero = Admission::new(0);
-        let empty =
-          Pushed::new(&[], None, &mut zero).map_err(|_| declined(Unappended::Moved { at: 0 }))?;
-        let entry = self.verdict(command, &empty)?;
-        self.planned(command, entry, 0).map_err(declined)
-      }
+    for (command, planned) in deferred_updates {
+      self.commit_non_atomic_one(command, planned);
     }
   }
 
-  /// Re-checks live D/F and commits a single staged non-atomic entry, recording any refusal in
-  /// `late_declined` without disturbing sibling commands.
-  fn commit_non_atomic_one(&mut self, command: Command, plan: FallbackPlan) {
+  /// Re-checks live D/F and commits a single staged non-atomic entry using its restored
+  /// pre-built [`Planned`] payload, recording any refusal in `late_declined` without disturbing
+  /// sibling commands.
+  fn commit_non_atomic_one(&mut self, command: Command, planned: Planned) {
     if let Err(declined) = self.check_append_df(&command, receive::REFNAME_CONFLICT) {
       self.non_atomic_batch.push_late_declined(command, declined);
       return;
     }
-    let planned = match self.rebuild_fallback_planned(&command, plan) {
-      Ok(planned) => planned,
-      Err(declined) => {
-        self.non_atomic_batch.push_late_declined(command, declined);
-        return;
-      }
-    };
     if let Err(unappended) = self.appended(vec![planned]) {
       self.push.restore_uncommitted_prepared();
       let declined = works::append_declined(&command.name, &unappended);
@@ -5783,6 +5664,9 @@ impl ServerJudge<'_> {
         increment,
       } => {
         let green = at_position(state, repository, (green, position), at)?;
+        if bound(state, repository, &command.name) != Some(green) {
+          return Err(Unappended::Moved { at });
+        }
         let change = BranchChange::Update {
           green,
           work: increment,
@@ -5810,7 +5694,18 @@ impl ServerJudge<'_> {
   /// Appends `planned` as one entry through A-635's append with the push's objects (A-662's `push_sealed`); why not, at
   /// the change refused.
   fn appended(&mut self, planned: Vec<Planned>) -> Result<(), Unappended> {
-    let (changes, moves): (Vec<BranchChange>, Vec<StoreMove>) = planned.into_iter().unzip();
+    let (mut changes, moves): (Vec<BranchChange>, Vec<StoreMove>) = planned.into_iter().unzip();
+    self.appended_in_place(&mut changes, &moves)
+  }
+
+  /// [`Self::appended`] preserving `changes` intact on `Err` so non-atomic batch fallback reuses
+  /// pre-built [`BranchChange`] payloads directly without happy-path cloning or synchronous
+  /// `verdict()` rebuilds.
+  fn appended_in_place(
+    &mut self,
+    changes: &mut Vec<BranchChange>,
+    moves: &[StoreMove],
+  ) -> Result<(), Unappended> {
     let greens: Vec<Option<DbVolumeId>> = moves
       .iter()
       .map(|(target, _)| match target {
@@ -5819,12 +5714,12 @@ impl ServerJudge<'_> {
       })
       .collect();
     let who = (self.principal, self.record.id);
-    push_sealed(
+    push_sealed_in_place(
       &mut *self.state,
       who,
       (changes, Some(&mut self.ahead.updates)),
       EntryParts::default(),
-      (&mut *self.push, &moves),
+      (&mut *self.push, moves),
     )
     .map(|_| ())
     .map_err(|refused| unappended(&refused, &greens))
