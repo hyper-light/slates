@@ -4383,11 +4383,12 @@ impl NonAtomicBatch {
   }
 
   /// Whether staged entries must flush before appending another planned change (kind switch,
-  /// adaptive batch limit, same name, same green, chain room cap, or `Admission` room).
+  /// adaptive batch limit, same name, same green, chain room or R9 work-byte cap, or `Admission`
+  /// room).
   fn needs_flush_for_planned(
     &self,
     (ns, green, kind): (&str, Option<DbVolumeId>, BatchKind),
-    (chain_bound, chain_room): (usize, usize),
+    (chain_bound, chain_room, work_byte_cap): (usize, usize, usize),
     (item_bytes, admission_cap): (u64, u64),
   ) -> bool {
     if self.entries.is_empty() {
@@ -4397,7 +4398,8 @@ impl NonAtomicBatch {
       || self.entries.len() >= self.effective_limit()
       || self.names.contains(ns)
       || green.is_some_and(|id| self.greens.contains(&id))
-      || (chain_bound > 0 && self.staged_chain_bytes.saturating_add(chain_bound) > chain_room)
+      || (chain_bound > 0
+        && self.staged_chain_bytes.saturating_add(chain_bound) > chain_room.min(work_byte_cap))
       || self.active_buffer_bytes().saturating_add(item_bytes) > admission_cap
   }
 
@@ -4931,7 +4933,8 @@ impl ServerJudge<'_> {
   }
 
   /// Stages one non-atomic command with `Admission`, kind-transition, adaptive quantum ceiling,
-  /// and `others_waiting()` pacing so each `push_sealed` transaction stays within R9.
+  /// cumulative R9 work-byte cap, and `others_waiting()` pacing so each `push_sealed` transaction
+  /// stays within R9.
   fn stage_non_atomic_and_pace(
     &mut self,
     staged: StagedNonAtomic,
@@ -4939,11 +4942,13 @@ impl ServerJudge<'_> {
     (chain_bound, item_bytes): (usize, u64),
   ) {
     let chain_room = self.state.db.partition().green_chain_room();
-    if self.non_atomic_batch.needs_flush_for_planned(
+    let work_byte_cap = self.non_atomic_work_byte_cap();
+    let mut flushed = self.non_atomic_batch.needs_flush_for_planned(
       (&ns, green, kind),
-      (chain_bound, chain_room),
+      (chain_bound, chain_room, work_byte_cap),
       (item_bytes, self.batch_admission_cap),
-    ) {
+    );
+    if flushed {
       self.flush_non_atomic();
     }
     self.non_atomic_batch.note_kind(kind);
@@ -4957,15 +4962,18 @@ impl ServerJudge<'_> {
       (uncommitted_new_commit, chain_bound, df_rev),
       (item_bytes, quantum),
     );
-    let at_limit = self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit();
-    if at_limit {
+    if self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit() {
       self.flush_non_atomic();
-      if slates_rt::futures::others_waiting() {
-        self.non_atomic_batch.yield_requested = true;
-      }
-    } else if self.non_atomic_batch.probe_others_waiting(quantum) {
-      // Hand the shard back immediately without running a synchronous `push_sealed` ahead of the
-      // waiting request; staged refs remain safely buffered for the next turn.
+      flushed = true;
+    }
+    let waiting = if flushed {
+      slates_rt::futures::others_waiting()
+    } else {
+      self.non_atomic_batch.probe_others_waiting(quantum)
+    };
+    if waiting {
+      // Hand the shard back immediately without running another synchronous `push_sealed` ahead of
+      // the waiting request; staged refs remain safely buffered for the next turn.
       self.non_atomic_batch.yield_requested = true;
     }
   }
@@ -5030,10 +5038,28 @@ impl ServerJudge<'_> {
     }
   }
 
-  /// Whether `planned` carries a large materialized `Increment` above the half-target copy slice
-  /// of [`NON_ATOMIC_BATCH_TARGET_NS`] (`125 µs` of copy time, half of `250 µs`), preserving 4x
-  /// headroom beneath the `500 µs` R9 step ceiling while still committing genuinely multi-MiB
-  /// increments solo.
+  /// Maximum materialized work bytes one non-atomic `push_sealed` transaction may carry within
+  /// [`NON_ATOMIC_BATCH_TARGET_NS`]: the smaller of the shard's half-target BLAKE3/archive slice
+  /// (`hold_increment` encode + BLAKE3 archive) and half-target copy slice, at least `1`.
+  fn non_atomic_work_byte_cap(&self) -> usize {
+    let cap = self
+      .state
+      .config
+      .archive_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)
+      .min(
+        self
+          .state
+          .config
+          .copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS),
+      )
+      .max(1);
+    usize::try_from(cap).unwrap_or(usize::MAX)
+  }
+
+  /// Whether `planned` carries a materialized `Increment` exceeding
+  /// [`Self::non_atomic_work_byte_cap`] (`archive_slice_bytes_within` capped by
+  /// `copy_slice_bytes_within` over [`NON_ATOMIC_BATCH_TARGET_NS`]), so committing it solo keeps
+  /// each `push_sealed` step bounded against `hold_increment`'s archive/copy rate under R9.
   fn is_large_work_change(&self, planned: &Planned, chain_bound: usize) -> bool {
     if !matches!(
       planned.0,
@@ -5041,12 +5067,7 @@ impl ServerJudge<'_> {
     ) {
       return false;
     }
-    let clone_cap = self
-      .state
-      .config
-      .copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)
-      .max(1);
-    u64::try_from(chain_bound).unwrap_or(u64::MAX) > clone_cap
+    chain_bound > self.non_atomic_work_byte_cap()
   }
 
   /// Flushes every staged command of a non-atomic push in one `push_sealed` transaction, evicting

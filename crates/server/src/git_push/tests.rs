@@ -348,6 +348,19 @@ where
   on_stored_shard_configured_awaited(names, |_| {}, history)
 }
 
+/// [`on_stored_shard_awaited`] with [`configure_release_blake3_floor`] applied so multi-update
+/// `NonAtomicBatch` tests stay deterministic across unoptimized `-O0` debug builds.
+fn on_batch_update_shard_awaited<T, F, const N: usize>(
+  names: [&'static str; N],
+  history: impl FnOnce([RepositoryId; N]) -> F + Clone + Send + 'static,
+) -> T
+where
+  T: Send + 'static,
+  F: std::future::Future<Output = T> + 'static,
+{
+  on_stored_shard_configured_awaited(names, configure_release_blake3_floor, history)
+}
+
 /// [`on_stored_shard_awaited`] with the daemon's configuration changed by `configure` first.
 pub(crate) fn on_stored_shard_configured_awaited<T, F, const N: usize>(
   names: [&'static str; N],
@@ -11506,7 +11519,7 @@ async fn seed_fallback_repo_on_shard(repo: RepositoryId) {
 /// `NON_ATOMIC_BATCH_FALLBACKS` increments again.
 #[test]
 fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
-  on_stored_shard_awaited(["w10-fallback"], |[repo]| async move {
+  on_batch_update_shard_awaited(["w10-fallback"], |[repo]| async move {
     seed_fallback_repo_on_shard(repo).await;
     let one_call_before = on_state(|state| {
       state
@@ -12205,7 +12218,7 @@ async fn seed_materialized_branches(repo: RepositoryId, branches: &[&str]) {
 /// recreated `d_rec` branch survives at `SECOND` while `d_rec_sib` is deleted `ok`.
 #[test]
 fn w10_r2_staged_update_and_delete_reject_concurrent_retire_and_recreate() {
-  on_stored_shard_awaited(["w10-r2-cas"], |[repo]| async move {
+  on_batch_update_shard_awaited(["w10-r2-cas"], |[repo]| async move {
     seed_materialized_branches(
       repo,
       &[
@@ -12372,7 +12385,7 @@ fn w10_r2_staged_update_and_delete_reject_concurrent_retire_and_recreate() {
 /// `NON_ATOMIC_BATCH_FALLBACKS` increments, and `ONE_CALL_BUILDS == 0`.
 #[test]
 fn w10_r2_multi_update_fallback_preserves_zero_one_call_builds() {
-  on_stored_shard_awaited(["w10-r2-fb"], |[repo]| async move {
+  on_batch_update_shard_awaited(["w10-r2-fb"], |[repo]| async move {
     seed_materialized_branches(repo, &["e1", "e2", "ok_u", "rej_u"]).await;
     let (one_call_before, fallbacks_before) = on_state(|state| {
       for name in ["e1", "e2"] {
@@ -12500,7 +12513,7 @@ fn w10_r2_multi_update_fallback_preserves_zero_one_call_builds() {
 /// `NON_ATOMIC_BATCH_REFS == 4`), never mixed into 1 batch, with `ONE_CALL_BUILDS == 0`.
 #[test]
 fn w10_r2_batch_kind_transition_flushes_homogeneous_batch_before_note_kind() {
-  on_stored_shard_awaited(["w10-r2-kind"], |[repo]| async move {
+  on_batch_update_shard_awaited(["w10-r2-kind"], |[repo]| async move {
     seed_materialized_branches(repo, &["u1", "u2"]).await;
     let (before_commits, before_refs, before_one_call) = on_state(|state| {
       (
@@ -12720,7 +12733,7 @@ fn run_paced_non_atomic_push(
 /// speed.
 #[test]
 fn w10_r3_sync_bypass_does_not_contaminate_non_atomic_batch_timing() {
-  on_stored_shard_awaited(["w10-r3-sync-timing"], |[repo]| async move {
+  on_batch_update_shard_awaited(["w10-r3-sync-timing"], |[repo]| async move {
     seed_materialized_branches(repo, &["df_a", "df_b", "u1"]).await;
 
     let req_a = request(
@@ -13186,7 +13199,7 @@ struct MaterializedUpdateCounts {
   one_call_builds: u64,
   landing_step_works: u64,
   landing_step_ns: u64,
-  clone_cap: u64,
+  work_byte_cap: u64,
 }
 
 /// Seeds `branches` at a `payload_bytes`-sized `f.txt` commit, materializes every branch, and
@@ -13238,10 +13251,19 @@ async fn push_materialized_large_file_updates(
       assert_eq!(
         files(state, repo, branch),
         vec![("f.txt".to_owned(), after_blob.clone())],
-        "landed 64 KiB payload on {branch} must match byte for byte"
+        "landed payload on {branch} must match byte for byte"
       );
     }
     let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    let work_byte_cap = state
+      .config
+      .archive_slice_bytes_within(super::NON_ATOMIC_BATCH_TARGET_NS)
+      .min(
+        state
+          .config
+          .copy_slice_bytes_within(super::NON_ATOMIC_BATCH_TARGET_NS),
+      )
+      .max(1);
     MaterializedUpdateCounts {
       reasons: reasons(&rec),
       batch_commits: count(super::NON_ATOMIC_BATCH_COMMITS).saturating_sub(before_commits),
@@ -13249,40 +13271,54 @@ async fn push_materialized_large_file_updates(
       one_call_builds: count(super::ONE_CALL_BUILDS).saturating_sub(before_one_call),
       landing_step_works: count(crate::repository::push::LANDING_STEP_WORKS),
       landing_step_ns: count(crate::repository::push::LANDING_STEP_NS),
-      clone_cap: state
-        .config
-        .copy_slice_bytes_within(super::NON_ATOMIC_BATCH_TARGET_NS)
-        .max(1),
+      work_byte_cap,
     }
   })
 }
 
-/// Asserts that 64 KiB materialized updates within the `NON_ATOMIC_BATCH_TARGET_NS` half-target
-/// copy slice batch through `NonAtomicBatch` without synchronous fallback or un-adopted works.
+/// Ensures `blake3_bytes_per_second` meets a release-representative floor (`2.4 GiB/s` -> `300 KiB`
+/// half-target archive slice over `NON_ATOMIC_BATCH_TARGET_NS`, matching Apple M5 Max release) so
+/// unoptimized `-O0` debug `cargo test` builds (where pure-Rust `blake3` probes ~25x slower at
+/// ~90–100 MB/s -> ~11.5 KiB cap) still exercise multi-ref `NonAtomicBatch` `Update` staging, CAS
+/// fallback, and kind transitions deterministically without relaxing any production R9 gate.
+fn configure_release_blake3_floor(config: &mut crate::config::DaemonConfig) {
+  const RELEASE_BLAKE3_BYTES_PER_SECOND: u64 = 300 * 1024 * 8_000;
+  config.blake3_bytes_per_second = config
+    .blake3_bytes_per_second
+    .max(RELEASE_BLAKE3_BYTES_PER_SECOND);
+}
+
+/// Asserts that 64 KiB materialized updates within the `NON_ATOMIC_BATCH_TARGET_NS` unified work
+/// byte cap batch through `NonAtomicBatch` without synchronous fallback or un-adopted works.
 fn assert_64k_updates_batch(payload_bytes: usize) {
   const BATCH_BRANCHES: [&str; 6] = ["b1", "b2", "b3", "b4", "b5", "b6"];
-  let counts = on_stored_shard_awaited(["w10-r6-64k-batch"], move |[repo]| async move {
-    push_materialized_large_file_updates(repo, &BATCH_BRANCHES, payload_bytes).await
-  });
+  let counts = on_stored_shard_configured_awaited(
+    ["w10-r6-64k-batch"],
+    configure_release_blake3_floor,
+    move |[repo]| async move {
+      push_materialized_large_file_updates(repo, &BATCH_BRANCHES, payload_bytes).await
+    },
+  );
   let payload_u64 = u64::try_from(payload_bytes).expect("payload fits u64");
   assert_eq!(counts.reasons, vec![b"ok".to_vec(); BATCH_BRANCHES.len()]);
   assert!(
-    counts.clone_cap > payload_u64,
-    "default profile half-target copy slice ({}) must exceed 64 KiB",
-    counts.clone_cap
+    counts.work_byte_cap > payload_u64,
+    "release-rate work_byte_cap ({}) must exceed 64 KiB",
+    counts.work_byte_cap
   );
   assert!(
     counts.batch_commits >= 1 && counts.batch_refs >= 2,
-    "64 KiB materialized Updates must batch through NonAtomicBatch (got commits={}, refs={})",
+    "64 KiB materialized Updates must batch through NonAtomicBatch (got commits={}, refs={}, cap={})",
     counts.batch_commits,
-    counts.batch_refs
+    counts.batch_refs,
+    counts.work_byte_cap
   );
   assert_eq!((counts.one_call_builds, counts.landing_step_works), (0, 0));
   assert!(counts.landing_step_ns > 0);
 }
 
-/// Asserts that materialized updates exceeding `copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)`
-/// still bypass `NonAtomicBatch` and commit solo to preserve the `500 µs` R9 step ceiling.
+/// Asserts that materialized updates exceeding `non_atomic_work_byte_cap()` via the
+/// `copy_slice_bytes_within` arm bypass `NonAtomicBatch` and commit solo to preserve R9.
 fn assert_over_budget_updates_commit_solo(payload_bytes: usize) {
   const SOLO_BRANCHES: [&str; 4] = ["s1", "s2", "s3", "s4"];
   let payload_u64 = u64::try_from(payload_bytes).expect("payload fits u64");
@@ -13290,6 +13326,7 @@ fn assert_over_budget_updates_commit_solo(payload_bytes: usize) {
   let solo = on_stored_shard_configured_awaited(
     ["w10-r6-64k-solo-r9"],
     move |config| {
+      configure_release_blake3_floor(config);
       config.memcpy_bytes_per_second = slow_memcpy;
     },
     move |[repo]| async move {
@@ -13298,36 +13335,341 @@ fn assert_over_budget_updates_commit_solo(payload_bytes: usize) {
   );
   assert_eq!(solo.reasons, vec![b"ok".to_vec(); SOLO_BRANCHES.len()]);
   assert!(
-    solo.clone_cap < payload_u64,
-    "over-budget profile half-target copy slice ({}) must stay below 64 KiB",
-    solo.clone_cap
+    solo.work_byte_cap < payload_u64,
+    "over-budget profile work_byte_cap ({}) must stay below 64 KiB",
+    solo.work_byte_cap
   );
   assert_eq!(
     (solo.batch_commits, solo.batch_refs),
     (0, 0),
-    "increments exceeding copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS) must commit solo for R9"
+    "increments exceeding non_atomic_work_byte_cap() must commit solo for R9"
   );
   assert_eq!((solo.one_call_builds, solo.landing_step_works), (0, 0));
 }
 
 /// Wave-10 R6 regression gate (`ServerJudge::is_large_work_change` uses
-/// `NON_ATOMIC_BATCH_TARGET_NS` instead of `step_quantum_ns()`):
+/// `non_atomic_work_byte_cap()` over `NON_ATOMIC_BATCH_TARGET_NS` instead of `step_quantum_ns()`):
 /// Do:
-///   (a) on a default shard, seed and materialize 6 branches at a 64 KiB `f.txt` commit, then
-///       push a non-atomic update rewriting `f.txt` across all 6 branches;
+///   (a) on a shard with release-representative BLAKE3 throughput, seed and materialize 6 branches
+///       at a 64 KiB `f.txt` commit, then push a non-atomic update rewriting `f.txt` across all 6
+///       branches;
 ///   (b) on a shard whose `memcpy_bytes_per_second` prices `copy_slice_bytes_within(
-///       NON_ATOMIC_BATCH_TARGET_NS)` at half the 64 KiB payload (over-budget for R9), repeat the
-///       same 4-branch non-atomic update.
+///       NON_ATOMIC_BATCH_TARGET_NS)` at half the 64 KiB payload (binding the `min` arm of
+///       `non_atomic_work_byte_cap()`), repeat the same 4-branch non-atomic update.
 /// Expect:
 ///   (a) all 6 refs commit `ok` with byte-identical 64 KiB contents, batch through
 ///       `NonAtomicBatch` (`NON_ATOMIC_BATCH_COMMITS >= 1`, `NON_ATOMIC_BATCH_REFS >= 2`), keep
 ///       `ONE_CALL_BUILDS == 0` and `LANDING_STEP_WORKS == 0`, and record landing step timing;
-///   (b) when an increment genuinely exceeds `copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)`,
-///       every ref still commits `ok` solo (`NON_ATOMIC_BATCH_COMMITS == 0`,
-///       `NON_ATOMIC_BATCH_REFS == 0`) to preserve the `500 µs` R9 step ceiling.
+///   (b) when an increment genuinely exceeds `non_atomic_work_byte_cap()`, every ref still commits
+///       `ok` solo (`NON_ATOMIC_BATCH_COMMITS == 0`, `NON_ATOMIC_BATCH_REFS == 0`) to preserve the
+///       `500 µs` R9 step ceiling.
 #[test]
 fn w10_r6_materialized_64k_updates_batch_within_r9_target() {
   const PAYLOAD_BYTES: usize = 64 * 1024;
   assert_64k_updates_batch(PAYLOAD_BYTES);
   assert_over_budget_updates_commit_solo(PAYLOAD_BYTES);
+}
+
+/// Configures a deterministic shard profile mirroring Apple M5 Max release: `archive_slice_bytes`
+/// for `NON_ATOMIC_BATCH_TARGET_NS` (250 µs, half-slice 125 µs) is `300 KiB` while `copy_slice_bytes`
+/// is `2.5 MiB`, isolating the BLAKE3/archive work-byte anchor and cumulative `staged_chain_bytes`
+/// cap independently of host load.
+fn configure_r7_archive_vs_memcpy_profile(config: &mut crate::config::DaemonConfig) {
+  config.blake3_bytes_per_second = 300 * 1024 * 8_000;
+  config.memcpy_bytes_per_second = 20_000_000_000;
+}
+
+/// Asserts that `256 KiB` materialized updates (each below the `300 KiB` `work_byte_cap`, but two
+/// exceeding it) flush solo at the cumulative `staged_chain_bytes` cap and that `512 KiB` updates
+/// commit solo against `archive_slice_bytes_within` even while `copy_slice_bytes_within` is 2.5 MiB.
+fn assert_r7_cold_256k_and_512k_updates_never_pack_over_cap() {
+  const BRANCHES_256K: [&str; 6] = ["b1", "b2", "b3", "b4", "b5", "b6"];
+  const BRANCHES_512K: [&str; 4] = ["l1", "l2", "l3", "l4"];
+  let (c256, c512) = on_stored_shard_configured_awaited(
+    ["w10-r7-256k", "w10-r7-512k"],
+    configure_r7_archive_vs_memcpy_profile,
+    |[repo_256, repo_512]| async move {
+      let c256 = push_materialized_large_file_updates(repo_256, &BRANCHES_256K, 256 * 1024).await;
+      let c512 = push_materialized_large_file_updates(repo_512, &BRANCHES_512K, 512 * 1024).await;
+      (c256, c512)
+    },
+  );
+  assert_eq!(c256.work_byte_cap, 300 * 1024);
+  assert_eq!(c256.reasons, vec![b"ok".to_vec(); BRANCHES_256K.len()]);
+  assert_eq!(
+    (c256.batch_commits, c256.batch_refs),
+    (0, 0),
+    "6x 256 KiB Updates under 300 KiB work_byte_cap must flush solo before staging a 2nd ref"
+  );
+  assert_eq!((c256.one_call_builds, c256.landing_step_works), (0, 0));
+  assert_eq!(c512.reasons, vec![b"ok".to_vec(); BRANCHES_512K.len()]);
+  assert_eq!(
+    (c512.batch_commits, c512.batch_refs),
+    (0, 0),
+    "4x 512 KiB Updates exceeding 300 KiB archive work_byte_cap must commit solo"
+  );
+  assert_eq!((c512.one_call_builds, c512.landing_step_works), (0, 0));
+}
+
+/// Seeds `n_warm` tiny materialized branches (`w01..`) and `n_large` `256 KiB` materialized
+/// branches (`b01..`) whose update commits rank strictly after the tiny warmup commit, then pushes
+/// all `n_warm + n_large` updates in one non-atomic push.
+async fn run_warmed_small_plus_256k_push(
+  repo: RepositoryId,
+  n_warm: usize,
+  n_large: usize,
+) -> (Vec<Vec<u8>>, u64, u64, u64, u64) {
+  let small_after = b"small-after\n".to_vec();
+  let large_after = vec![b'L'; 256 * 1024];
+  let (s1, s1_objs) = single_blob_commit(b"small-before\n", "s1", None);
+  let (s2, s2_objs) = single_blob_commit(&small_after, "s2", Some(s1));
+  let (l1, l1_objs) = single_blob_commit(&vec![b'A'; 256 * 1024], "l1", Some(s2));
+  let (l2, l2_objs) = single_blob_commit(&large_after, "l2", Some(l1));
+  let (s1_hex, s2_hex, l1_hex, l2_hex) = (
+    s1.to_string(),
+    s2.to_string(),
+    l1.to_string(),
+    l2.to_string(),
+  );
+  let warm_names: Vec<String> = (1..=n_warm).map(|n| format!("w{n:02}")).collect();
+  let large_names: Vec<String> = (1..=n_large).map(|n| format!("b{n:02}")).collect();
+  let warm_refs: Vec<String> = warm_names
+    .iter()
+    .map(|n| format!("refs/heads/{n}"))
+    .collect();
+  let large_refs: Vec<String> = large_names
+    .iter()
+    .map(|n| format!("refs/heads/{n}"))
+    .collect();
+
+  let mut seed_objs = s1_objs;
+  seed_objs.extend(s2_objs.iter().cloned());
+  seed_objs.extend(l1_objs);
+  let mut seed_cmds: Vec<(&str, &str, &[u8])> = warm_refs
+    .iter()
+    .map(|r| ("", s1_hex.as_str(), r.as_bytes()))
+    .collect();
+  seed_cmds.extend(
+    large_refs
+      .iter()
+      .map(|r| ("", l1_hex.as_str(), r.as_bytes())),
+  );
+  let seed_rec = pushed_awaited(
+    repo,
+    &request(&seed_cmds, CAPABILITIES, &pack_of_objects(&seed_objs)),
+  )
+  .await;
+  assert_eq!(reasons(&seed_rec), vec![b"ok".to_vec(); n_warm + n_large]);
+  for name in warm_names.iter().chain(large_names.iter()) {
+    materialize_branch(repo, name);
+  }
+  let (before_commits, before_refs, before_one_call) = on_state(|state| {
+    let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    (
+      count(super::NON_ATOMIC_BATCH_COMMITS),
+      count(super::NON_ATOMIC_BATCH_REFS),
+      count(super::ONE_CALL_BUILDS),
+    )
+  });
+
+  let mut upd_objs = s2_objs;
+  upd_objs.extend(l2_objs);
+  let mut upd_cmds: Vec<(&str, &str, &[u8])> = warm_refs
+    .iter()
+    .map(|r| (s1_hex.as_str(), s2_hex.as_str(), r.as_bytes()))
+    .collect();
+  upd_cmds.extend(
+    large_refs
+      .iter()
+      .map(|r| (l1_hex.as_str(), l2_hex.as_str(), r.as_bytes())),
+  );
+  let rec = pushed_awaited(
+    repo,
+    &request(&upd_cmds, CAPABILITIES, &pack_of_objects(&upd_objs)),
+  )
+  .await;
+  on_state(|state| {
+    for name in &warm_names {
+      assert_eq!(
+        files(state, repo, name),
+        vec![("f.txt".to_owned(), small_after.clone())]
+      );
+    }
+    for name in &large_names {
+      assert_eq!(
+        files(state, repo, name),
+        vec![("f.txt".to_owned(), large_after.clone())]
+      );
+    }
+    let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    (
+      reasons(&rec),
+      count(super::NON_ATOMIC_BATCH_COMMITS).saturating_sub(before_commits),
+      count(super::NON_ATOMIC_BATCH_REFS).saturating_sub(before_refs),
+      count(super::ONE_CALL_BUILDS).saturating_sub(before_one_call),
+      count(crate::repository::push::LANDING_STEP_WORKS),
+    )
+  })
+}
+
+/// Asserts that warming `BatchKind::Update` with tiny updates cannot cause subsequent `256 KiB`
+/// updates in the same push to pack `>= 2` large updates into one `push_sealed` transaction, while
+/// `5x 64 KiB` updates split cleanly at `4` refs (`<= 300 KiB`) and non-materialized deferred tag
+/// creates/deletes still batch cleanly.
+fn assert_r7_warmed_mixed_updates_and_deferred_creates() {
+  const N_WARM: usize = 12;
+  const N_LARGE: usize = 6;
+  const BRANCHES_64K: [&str; 5] = ["k1", "k2", "k3", "k4", "k5"];
+  let (warm_res, c64, tag_counts) = on_stored_shard_configured_awaited(
+    ["w10-r7-warm-mixed", "w10-r7-64k-cap", "w10-r7-deferred"],
+    configure_r7_archive_vs_memcpy_profile,
+    |[repo_warm, repo_64, repo_tags]| async move {
+      let warm_res = run_warmed_small_plus_256k_push(repo_warm, N_WARM, N_LARGE).await;
+      let c64 = push_materialized_large_file_updates(repo_64, &BRANCHES_64K, 64 * 1024).await;
+      let seed = request(
+        &[("", FIRST, b"refs/heads/main")],
+        CAPABILITIES,
+        pack_of(scenario!("create").request),
+      );
+      assert_eq!(
+        reasons(&pushed_awaited(repo_tags, &seed).await),
+        vec![b"ok"]
+      );
+      let (bc0, br0) = on_state(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(super::NON_ATOMIC_BATCH_COMMITS),
+          count(super::NON_ATOMIC_BATCH_REFS),
+        )
+      });
+      let tags: Vec<String> = (0..12).map(|n| format!("refs/tags/t{n:02}")).collect();
+      let create_cmds: Vec<(&str, &str, &[u8])> =
+        tags.iter().map(|t| ("", FIRST, t.as_bytes())).collect();
+      let delete_cmds: Vec<(&str, &str, &[u8])> =
+        tags.iter().map(|t| (FIRST, "", t.as_bytes())).collect();
+      assert_eq!(
+        reasons(
+          &pushed_awaited(
+            repo_tags,
+            &request(&create_cmds, CAPABILITIES, empty_pack())
+          )
+          .await
+        ),
+        vec![b"ok".to_vec(); tags.len()]
+      );
+      let (bc1, br1) = on_state(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(super::NON_ATOMIC_BATCH_COMMITS),
+          count(super::NON_ATOMIC_BATCH_REFS),
+        )
+      });
+      assert_eq!(
+        reasons(
+          &pushed_awaited(
+            repo_tags,
+            &request(&delete_cmds, CAPABILITIES, empty_pack())
+          )
+          .await
+        ),
+        vec![b"ok".to_vec(); tags.len()]
+      );
+      let (bc2, br2) = on_state(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          count(super::NON_ATOMIC_BATCH_COMMITS),
+          count(super::NON_ATOMIC_BATCH_REFS),
+        )
+      });
+      let tag_counts = (
+        (bc1.saturating_sub(bc0), br1.saturating_sub(br0)),
+        (bc2.saturating_sub(bc1), br2.saturating_sub(br1)),
+      );
+      (warm_res, c64, tag_counts)
+    },
+  );
+  let (warm_reasons, warm_commits, warm_refs, warm_one_call, warm_works) = warm_res;
+  assert_eq!(warm_reasons, vec![b"ok".to_vec(); N_WARM + N_LARGE]);
+  assert!(
+    warm_commits >= 1 && warm_refs >= 5,
+    "tiny warmup updates must still batch (got commits={warm_commits}, refs={warm_refs})"
+  );
+  assert!(
+    warm_refs <= u64::try_from(N_WARM + 1).expect("fits u64"),
+    "warmed BatchKind::Update must never pack >=2 256 KiB Updates past 300 KiB work_byte_cap (got batch_refs={warm_refs}, commits={warm_commits})"
+  );
+  assert_eq!((warm_one_call, warm_works), (0, 0));
+  assert_eq!(c64.reasons, vec![b"ok".to_vec(); BRANCHES_64K.len()]);
+  assert_eq!(
+    (c64.batch_commits, c64.batch_refs),
+    (1, 4),
+    "5x 64 KiB Updates under 300 KiB work_byte_cap must flush 4 refs before staging the 5th"
+  );
+  assert_eq!((c64.one_call_builds, c64.landing_step_works), (0, 0));
+  let ((create_commits, create_refs), (delete_commits, delete_refs)) = tag_counts;
+  assert!(
+    create_commits >= 1 && create_refs >= 5,
+    "non-materialized deferred tag creates must remain batched (got commits={create_commits}, refs={create_refs})"
+  );
+  assert!(
+    delete_commits >= 1 && delete_refs >= 5,
+    "chain_bound == 0 tag deletes must remain batched (got commits={delete_commits}, refs={delete_refs})"
+  );
+}
+
+/// Asserts on the real unconfigured host profile that small materialized updates (`1 KiB`) batch
+/// cleanly while `512 KiB` updates commit solo without needing any rate override.
+fn assert_r7_unconfigured_host_profile_bounds() {
+  const SMALL_BRANCHES: [&str; 4] = ["u1", "u2", "u3", "u4"];
+  const LARGE_BRANCHES: [&str; 3] = ["h1", "h2", "h3"];
+  let (small, large) = on_stored_shard_awaited(
+    ["w10-r7-host-small", "w10-r7-host-large"],
+    |[repo_small, repo_large]| async move {
+      let small = push_materialized_large_file_updates(repo_small, &SMALL_BRANCHES, 1024).await;
+      let large =
+        push_materialized_large_file_updates(repo_large, &LARGE_BRANCHES, 512 * 1024).await;
+      (small, large)
+    },
+  );
+  assert_eq!(small.reasons, vec![b"ok".to_vec(); SMALL_BRANCHES.len()]);
+  assert!(
+    small.batch_commits >= 1 && small.batch_refs >= 2,
+    "1 KiB materialized Updates on unconfigured host profile must batch (got commits={}, refs={}, cap={})",
+    small.batch_commits,
+    small.batch_refs,
+    small.work_byte_cap
+  );
+  assert_eq!(large.reasons, vec![b"ok".to_vec(); LARGE_BRANCHES.len()]);
+  assert_eq!(
+    (large.batch_commits, large.batch_refs),
+    (0, 0),
+    "512 KiB materialized Updates on unconfigured host profile must commit solo (cap={})",
+    large.work_byte_cap
+  );
+}
+
+/// Wave-10 R7 regression gate (`ServerJudge::non_atomic_work_byte_cap` + cumulative
+/// `staged_chain_bytes` R9 cap in `NonAtomicBatch::needs_flush_for_planned`):
+/// Do:
+///   (a) on a shard whose `archive_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)` is `300 KiB`
+///       while `copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)` is `2.5 MiB`, push `6x 256 KiB`
+///       materialized Updates and `4x 512 KiB` materialized Updates;
+///   (b) on the same profile, push `12` tiny materialized Updates followed by `6x 256 KiB`
+///       materialized Updates in one non-atomic push (warming `BatchKind::Update`), `5x 64 KiB`
+///       materialized Updates, and `12` deferred tag creates + `12` tag deletes;
+///   (c) on the unconfigured host profile, push `4x 1 KiB` and `3x 512 KiB` materialized Updates.
+/// Expect:
+///   (a) both `256 KiB` (cumulative cap flush before 2nd ref) and `512 KiB` (single-item
+///       `is_large_work_change` solo bypass) commit every ref `ok` with `(batch_commits, batch_refs)
+///       == (0, 0)` and `ONE_CALL_BUILDS == 0`;
+///   (b) warmed tiny+256 KiB batches tiny updates without ever packing `>= 2` `256 KiB` updates
+///       (`batch_refs <= 13`), `5x 64 KiB` updates split deterministically at `(1, 4)` under the
+///       `300 KiB` cumulative cap, and deferred tag creates/deletes remain batched (`commits >= 2`,
+///       `refs >= 20`);
+///   (c) unconfigured host profile batches `1 KiB` updates and commits `512 KiB` updates solo.
+#[test]
+fn w10_r7_non_atomic_work_byte_cap_bounds_cumulative_staged_updates() {
+  assert_r7_cold_256k_and_512k_updates_never_pack_over_cap();
+  assert_r7_warmed_mixed_updates_and_deferred_creates();
+  assert_r7_unconfigured_host_profile_bounds();
 }
