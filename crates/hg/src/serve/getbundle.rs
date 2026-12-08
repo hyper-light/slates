@@ -960,7 +960,8 @@ impl Answering {
       return Ok(());
     };
     self.cg_scratch.clear();
-    let target = store.step_copy().bytes;
+    let step_copy = store.step_copy();
+    let target = step_copy.bytes;
     let mut more = true;
     loop {
       let before = self.cg_scratch.len();
@@ -980,9 +981,13 @@ impl Answering {
           self.cg_scratch.truncate(before);
           break;
         }
-        Err(refused) => return Err(refused),
+        Err(refused) => {
+          walk.decoder.trim(step_copy);
+          return Err(refused);
+        }
       }
     }
+    walk.decoder.trim(step_copy);
     if !self.cg_scratch.is_empty() {
       crate::bundle2::put_payload_chunk(out, &self.cg_scratch)
         .map_err(|_| unencodable("a chunk"))?;
@@ -1424,26 +1429,264 @@ fn stream_asked(
   Ok(Some(crate::render::Streaming::v2()))
 }
 
-/// The bytes `stored` read at `place`, as the delta or whole it holds: borrowed in place when stored
-/// plain, or decoded on this shard within `most` when stored as a revlog chunk (goal 93, main's
-/// ruling (b): content kept once, as stock's chunks; counted via `revlog_chunk::decode_counted`).
-/// Distinguishes admission exhaustion (`Refusal::PastAdmission`) from corrupt chunks (`Refusal::Store`).
-fn plain_of<'a>(
-  place: &crate::render::StoredPlace,
-  stored: &'a [u8],
-  most: u64,
-) -> Result<Cow<'a, [u8]>, Refusal> {
-  if !place.chunk {
-    return Ok(Cow::Borrowed(stored));
-  }
-  match crate::revlog_chunk::decode_counted(stored, most) {
-    Ok(plain) => Ok(Cow::Owned(plain)),
-    Err(crate::revlog_chunk::DecodeRefused::PastAdmission(past)) => {
-      Err(Refusal::PastAdmission(past))
+/// Stored-chunk decode counts accumulated on this thread since the last [`take_decode_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCounts {
+  /// Stored revlog chunks decoded.
+  pub chunks: u64,
+  /// Plain bytes produced from stored chunks.
+  pub plain_bytes: u64,
+  /// Nanoseconds spent decoding stored chunks (when [`crate::render::StepCopy::clock`] or
+  /// `revlog_chunk::install_clock` is set).
+  pub ns: u64,
+  /// Largest single decoded chunk in bytes.
+  pub most_bytes: u64,
+  /// Zstd frames decoded by reusing an existing `DCtx` (non-vacuity counter).
+  pub dctx_reuses: u64,
+  /// Compressed chunks decoded into a reused scratch buffer without discarding it (non-vacuity).
+  pub scratch_reuses: u64,
+}
+
+std::thread_local! {
+  /// This thread's [`DecodeCounts`].
+  static DECODE_COUNTS: core::cell::Cell<DecodeCounts> = const {
+    core::cell::Cell::new(DecodeCounts {
+      chunks: 0,
+      plain_bytes: 0,
+      ns: 0,
+      most_bytes: 0,
+      dctx_reuses: 0,
+      scratch_reuses: 0,
+    })
+  };
+}
+
+/// Samples `step_copy.clock` when set, falling back to `revlog_chunk::now_ns()` so chunk decode
+/// timing stays consistent across stepped and unstepped callers.
+fn decode_clock_ns(step_copy: crate::render::StepCopy) -> u64 {
+  step_copy
+    .clock
+    .map_or_else(crate::revlog_chunk::now_ns, |clock| clock())
+}
+
+/// Records one decoded stored revlog chunk on both this thread's [`DECODE_COUNTS`] and
+/// `crate::revlog_chunk::record_decoded` so shard telemetry (`vcs_store.hg_fetch_decompress_*`)
+/// stays exact.
+fn count_decoded(
+  (plain_bytes, stored_bytes): (usize, usize),
+  ns: u64,
+  (reused_dctx, reused_scratch): (bool, bool),
+) {
+  crate::revlog_chunk::record_decoded(plain_bytes, stored_bytes, ns);
+  let bytes = to_u64(plain_bytes);
+  DECODE_COUNTS.with(|counts| {
+    let mut now = counts.get();
+    now.chunks = now.chunks.saturating_add(1);
+    now.plain_bytes = now.plain_bytes.saturating_add(bytes);
+    now.ns = now.ns.saturating_add(ns);
+    now.most_bytes = now.most_bytes.max(bytes);
+    if reused_dctx {
+      now.dctx_reuses = now.dctx_reuses.saturating_add(1);
     }
-    Err(crate::revlog_chunk::DecodeRefused::Corrupt) => Err(Refusal::Store {
-      what: "a file revision's stored chunk",
-    }),
+    if reused_scratch {
+      now.scratch_reuses = now.scratch_reuses.saturating_add(1);
+    }
+    counts.set(now);
+  });
+}
+
+/// This thread's stored-chunk decode counts since the last call, reset to zero.
+pub fn take_decode_counts() -> DecodeCounts {
+  DECODE_COUNTS.with(|counts| counts.replace(DecodeCounts::default()))
+}
+
+/// Refusal for a corrupt or unsupported stored revlog chunk.
+fn corrupt_chunk() -> Refusal {
+  Refusal::Store {
+    what: "a file revision's stored chunk",
+  }
+}
+
+/// Retained scratch capacity cap derived from `step_copy.bytes` (falling back to Mercurial's
+/// `revlog_chunk::MAX_INLINE_DATA` on unstepped calls so huge chunks never leave capacity spikes).
+fn scratch_retain_cap(step_copy: crate::render::StepCopy) -> usize {
+  let cap = if step_copy.bytes == u64::MAX {
+    crate::revlog_chunk::MAX_INLINE_DATA
+  } else {
+    step_copy.bytes
+  };
+  usize::try_from(cap).unwrap_or(usize::MAX)
+}
+
+/// Maps a [`crate::compression::StreamRefusal`] from chunk decoding to [`Refusal`], preserving
+/// `PastAdmission` vs `Store` distinction for callers.
+fn map_chunk_stream_refusal(err: crate::compression::StreamRefusal, most: u64) -> Refusal {
+  match err {
+    crate::compression::StreamRefusal::PastAdmission { past, .. } => {
+      Refusal::PastAdmission(PastAdmission {
+        asked: past.asked.max(most.saturating_add(1)),
+        left: most,
+      })
+    }
+    _ => corrupt_chunk(),
+  }
+}
+
+/// Checks that decoded `len` bytes stay within `most`, returning `PastAdmission` otherwise.
+fn check_decoded_len(len: usize, most: u64) -> Result<(), Refusal> {
+  let len_u64 = to_u64(len);
+  if len_u64 > most {
+    return Err(Refusal::PastAdmission(PastAdmission {
+      asked: len_u64,
+      left: most,
+    }));
+  }
+  Ok(())
+}
+
+/// Reusable revlog-chunk decoder owned by [`Walk`] across all stored-chunk emissions (`Walk`,
+/// `Named`, and `Pull`), reusing one `zstd_safe::DCtx` and one bounded scratch `Vec` (R2, R3).
+#[derive(Default)]
+struct ChunkDecoder {
+  /// Reused zstd decompression context across chunks.
+  zstd: crate::compression::ZstdDecoder,
+  /// Reused output buffer for compressed chunks, trimmed to `scratch_retain_cap` after huge chunks.
+  scratch: Vec<u8>,
+  /// Non-vacuity count of compressed chunks decoded into an already-allocated `scratch`.
+  scratch_reuses: u64,
+}
+
+impl core::fmt::Debug for ChunkDecoder {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("ChunkDecoder")
+      .field("dctx_reuses", &self.zstd.reuses())
+      .field("scratch_cap", &self.scratch.capacity())
+      .field("scratch_reuses", &self.scratch_reuses)
+      .finish()
+  }
+}
+
+impl ChunkDecoder {
+  /// Clears `self.scratch` and sheds excess capacity above `retain_cap` so a single huge chunk
+  /// never leaves a permanent capacity spike.
+  fn prepare_scratch(&mut self, retain_cap: usize) {
+    self.scratch.clear();
+    if self.scratch.capacity() > retain_cap {
+      self.scratch = Vec::new();
+    }
+  }
+
+  /// Releases oversized scratch capacity above `scratch_retain_cap(step_copy)` and drops any
+  /// oversized streaming `DCtx` between walk turns.
+  fn trim(&mut self, step_copy: crate::render::StepCopy) {
+    self.zstd.trim();
+    self.scratch.clear();
+    if self.scratch.capacity() > scratch_retain_cap(step_copy) {
+      self.scratch = Vec::new();
+    }
+  }
+
+  /// Decodes `stored` at `place` within `most` plain bytes: borrows raw/uncompressed chunks with
+  /// zero allocation, and inflates zstd/zlib chunks into `self.scratch` reusing `self.zstd`.
+  fn decode_plain<'a>(
+    &'a mut self,
+    place: &crate::render::StoredPlace,
+    stored: &'a [u8],
+    most: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<&'a [u8], Refusal> {
+    if !place.chunk {
+      return Ok(stored);
+    }
+    let start = decode_clock_ns(step_copy);
+    match stored.first() {
+      None => Ok(&[]),
+      Some(&0) => self.borrow_raw(stored, stored.len(), most, start, step_copy),
+      Some(&b'u') => self.borrow_raw(
+        stored.get(1..).unwrap_or_default(),
+        stored.len(),
+        most,
+        start,
+        step_copy,
+      ),
+      Some(&crate::revlog::ZLIB) => self.decode_zlib(stored, most, start, step_copy),
+      Some(&crate::revlog::ZSTD) => self.decode_zstd(stored, most, start, step_copy),
+      Some(_) => Err(corrupt_chunk()),
+    }
+  }
+
+  /// Validates and counts an uncompressed stored revlog chunk (`0x00` or `u`-prefixed) in place.
+  fn borrow_raw<'a>(
+    &self,
+    plain: &'a [u8],
+    stored_len: usize,
+    most: u64,
+    start: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<&'a [u8], Refusal> {
+    check_decoded_len(plain.len(), most)?;
+    let elapsed = decode_clock_ns(step_copy).saturating_sub(start);
+    count_decoded((plain.len(), stored_len), elapsed, (false, false));
+    Ok(plain)
+  }
+
+  /// Inflates a zlib revlog chunk into `self.scratch` within `most` plain bytes.
+  fn decode_zlib(
+    &mut self,
+    stored: &[u8],
+    most: u64,
+    start: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<&[u8], Refusal> {
+    self.prepare_scratch(scratch_retain_cap(step_copy));
+    let held = crate::compression::decoder_held(crate::compression::Engine::Zlib, stored)
+      .map_err(|_| corrupt_chunk())?;
+    let mut admission = Admission::new(most.saturating_add(held));
+    let reused_scratch =
+      crate::compression::inflate_zlib_reused(stored, &mut admission, &mut self.scratch)
+        .map_err(|err| map_chunk_stream_refusal(err, most))?;
+    check_decoded_len(self.scratch.len(), most)?;
+    if reused_scratch {
+      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
+    }
+    let elapsed = decode_clock_ns(step_copy).saturating_sub(start);
+    count_decoded(
+      (self.scratch.len(), stored.len()),
+      elapsed,
+      (false, reused_scratch),
+    );
+    Ok(self.scratch.as_slice())
+  }
+
+  /// Inflates a zstd revlog chunk into `self.scratch` reusing `self.zstd` within `most` bytes.
+  fn decode_zstd(
+    &mut self,
+    stored: &[u8],
+    most: u64,
+    start: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<&[u8], Refusal> {
+    self.prepare_scratch(scratch_retain_cap(step_copy));
+    let reuses_before = self.zstd.reuses();
+    let held = crate::compression::decoder_held(crate::compression::Engine::Zstd, stored)
+      .map_err(|_| corrupt_chunk())?;
+    let mut admission = Admission::new(most.saturating_add(held));
+    let reused_scratch = self
+      .zstd
+      .inflate_into(stored, &mut admission, &mut self.scratch)
+      .map_err(|err| map_chunk_stream_refusal(err, most))?;
+    check_decoded_len(self.scratch.len(), most)?;
+    if reused_scratch {
+      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
+    }
+    let elapsed = decode_clock_ns(step_copy).saturating_sub(start);
+    let reused_dctx = self.zstd.reuses() > reuses_before;
+    count_decoded(
+      (self.scratch.len(), stored.len()),
+      elapsed,
+      (reused_dctx, reused_scratch),
+    );
+    Ok(self.scratch.as_slice())
   }
 }
 
@@ -2136,6 +2379,8 @@ pub struct Walk {
   pull: Option<Pull>,
   /// The changelog's and the manifests' texts rebuilt whole by the changeset store ([`LogTexts`]).
   logs: LogTexts,
+  /// Reused revlog-chunk decoder (`DCtx` + bounded scratch buffer) shared across every stored chunk.
+  decoder: ChunkDecoder,
 }
 
 /// One revision queued to be read from the changeset store ahead of its emission step.
@@ -2521,6 +2766,7 @@ impl Walk {
       files_whole_sent: 0,
       pull: None,
       logs: LogTexts::default(),
+      decoder: ChunkDecoder::default(),
     })
   }
 
@@ -2630,7 +2876,7 @@ impl Walk {
         store,
         (&self.missing, self.version),
         (&mut self.logs, self.table_budget.as_mut()),
-        &mut self.manifest_deltas,
+        (&mut self.manifest_deltas, &mut self.decoder),
         room,
         out,
       ) {
@@ -2682,7 +2928,13 @@ impl Walk {
         };
         pull.give(given);
       }
-      let more = pull.step(store, self.version, (room, coalescing), out)?;
+      let more = pull.step(
+        store,
+        self.version,
+        &mut self.decoder,
+        (room, coalescing),
+        out,
+      )?;
       if pull.want.is_none() {
         return Ok(more);
       }
@@ -3080,13 +3332,17 @@ impl Walk {
       return Err(no_changeset_text());
     };
     let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let step_copy = store.step_copy();
     let manifest = match row.base {
       None => {
-        let plain = plain_of(&row.place, stored, room.left())?;
-        let (manifest, _) = read_changeset(&plain)?;
-        self.put(
+        let plain = self
+          .decoder
+          .decode_plain(&row.place, stored, room.left(), step_copy)?;
+        let (manifest, _) = read_changeset(plain)?;
+        put_whole(
           (entry.node, parents, entry.node, entry.flags),
-          &plain,
+          self.version,
+          plain,
           room,
           out,
         )?;
@@ -3100,8 +3356,9 @@ impl Walk {
         .or_else(|| self.changesets.sent.get(&base).copied())
       {
         Some((base_node, base_manifest)) => {
-          let manifest = self.put_stored_changeset_delta(
-            store,
+          let manifest = put_stored_changeset_delta(
+            &mut self.decoder,
+            (store, self.version, step_copy),
             entry,
             (parents, row.place, stored),
             (base_node, base_manifest),
@@ -3129,38 +3386,6 @@ impl Walk {
       .insert_bounded(row.text, (entry.node, manifest), budget);
     self.changeset_last = Some((row.text, entry.node, manifest));
     Ok(true)
-  }
-
-  /// Decodes and writes one stored-delta changeset, returning its verified manifest node (from
-  /// `entry.manifest`, the delta's line-0 prefix against `base_manifest`, or `Store::changeset_meta`).
-  fn put_stored_changeset_delta(
-    &self,
-    store: &impl Store,
-    entry: ChangelogEntry,
-    (parents, place, stored): ([Node; 2], crate::render::StoredPlace, &[u8]),
-    (base_node, base_manifest): (Node, Node),
-    room: &mut Admission,
-    out: &mut Vec<u8>,
-  ) -> Result<Node, Refusal> {
-    let plain = plain_of(&place, stored, room.left())?;
-    let manifest = entry
-      .manifest
-      .or_else(|| manifest_from_delta(base_manifest, &plain))
-      .or_else(|| {
-        store
-          .changeset_meta(entry.rev)
-          .map(|(manifest, _)| manifest)
-      })
-      .ok_or(Refusal::Store {
-        what: "a changeset's manifest node",
-      })?;
-    self.put_delta(
-      (entry.node, parents, entry.node, entry.flags),
-      (base_node, &plain),
-      room,
-      out,
-    )?;
-    Ok(manifest)
   }
 
   /// Completes a changeset whose stored delta base was absent by emitting its rebuilt full text
@@ -3571,12 +3796,15 @@ impl Walk {
         })
     });
     if row.base.is_none() || matched.is_some() {
-      let plain = plain_of(&row.place, stored, room.left())?;
+      let plain = self
+        .decoder
+        .decode_plain(&row.place, stored, room.left(), store.step_copy())?;
       match matched {
         Some((base_node, path)) => {
-          self.put_delta(
+          put_delta_version(
             (entry.node, parents, link, flags),
-            (base_node, &plain),
+            self.version,
+            (base_node, plain),
             room,
             out,
           )?;
@@ -3584,7 +3812,13 @@ impl Walk {
           count_manifest_path(path);
         }
         None => {
-          self.put((entry.node, parents, link, flags), &plain, room, out)?;
+          put_whole(
+            (entry.node, parents, link, flags),
+            self.version,
+            plain,
+            room,
+            out,
+          )?;
           count_manifest_path(ManifestPath::StoredWhole);
         }
       }
@@ -3747,17 +3981,17 @@ impl Walk {
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<(), Refusal> {
-    if !opening_new {
-      return Ok(());
-    }
-    if had_open {
-      changegroup::put_end(out);
-    }
-    changegroup::put_name(path, out).map_err(|_| unencodable("a path"))?;
-    let budget = self.table_budget.as_mut().unwrap_or(room);
-    self.files.sent.clear(budget);
-    self.file_last = None;
-    Ok(())
+    open_file_group_parts(
+      (had_open, opening_new),
+      path,
+      (
+        &mut self.files.sent,
+        &mut self.file_last,
+        self.table_budget.as_mut(),
+      ),
+      room,
+      out,
+    )
   }
 
   /// Pops the emitted front `files.ahead` item, updates bounded delta caches (`file_last` +
@@ -3877,22 +4111,34 @@ impl Walk {
       return self.emit_file_fallback(open, opening_new, (row, header), (room, coalescing), out);
     }
     let stored = ahead.chunk.as_deref().unwrap_or_default();
-    let plain = plain_of(&row.place, stored, room.left())?;
+    let (node, found) = (ahead.node, ahead.path.clone());
+    let plain = self
+      .decoder
+      .decode_plain(&row.place, stored, room.left(), store.step_copy())?;
     let hunk = if base_node.is_none() {
       delta::HUNK_HEADER_LEN
     } else {
       0
     };
     require_room(room, to_u64(plain.len().saturating_add(hunk)))?;
-    let (node, found) = (ahead.node, ahead.path.clone());
-    let plain_owned = plain.into_owned();
-    self.open_file_group(open.is_some(), opening_new, &found, room, out)?;
+    open_file_group_parts(
+      (open.is_some(), opening_new),
+      &found,
+      (
+        &mut self.files.sent,
+        &mut self.file_last,
+        self.table_budget.as_mut(),
+      ),
+      room,
+      out,
+    )?;
     let (parents, link, flags) = header;
     match base_node {
-      None => self.put((node, parents, link, flags), &plain_owned, room, out)?,
-      Some(base) => self.put_delta(
+      None => put_whole((node, parents, link, flags), self.version, plain, room, out)?,
+      Some(base) => put_delta_version(
         (node, parents, link, flags),
-        (base, &plain_owned),
+        self.version,
+        (base, plain),
         room,
         out,
       )?,
@@ -4213,6 +4459,7 @@ impl Pull {
     &mut self,
     store: &impl Store,
     version: Version,
+    decoder: &mut ChunkDecoder,
     (room, coalescing): (&mut Admission, bool),
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -4276,8 +4523,10 @@ impl Pull {
     let text = row.text;
     // A stored delta as its place holds it (a chunk decoded); a text made whole came back made.
     let plain = match send {
-      Sending::Stored { .. } => plain_of(&row.place, data, room.left())?,
-      Sending::Whole { .. } => Cow::Borrowed(data.as_slice()),
+      Sending::Stored { .. } => {
+        decoder.decode_plain(&row.place, data, room.left(), store.step_copy())?
+      }
+      Sending::Whole { .. } => data.as_slice(),
     };
     // A stored whole is its raw text (the store's contract, A-767 C1), and a text made whole is one: each sent as the
     // one hunk 7.2 sends a whole in.
@@ -4307,7 +4556,7 @@ impl Pull {
       },
       info: None,
       protocol_flags: 0,
-      data: &plain,
+      data: plain,
       sidedata: None,
     };
     let written = if whole {
@@ -4637,7 +4886,7 @@ impl Named {
     store: &impl Store,
     (missing, version): (&pull::Ranges, Version),
     (logs, table_budget): (&mut LogTexts, Option<&mut Admission>),
-    manifest_deltas: &mut u64,
+    (manifest_deltas, decoder): (&mut u64, &mut ChunkDecoder),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -4668,7 +4917,7 @@ impl Named {
           store,
           (node, link, version),
           (logs, table_budget),
-          manifest_deltas,
+          (manifest_deltas, decoder),
           room,
           out,
         )? {
@@ -4687,7 +4936,7 @@ impl Named {
     store: &impl Store,
     (node, link, version): (Node, Node, Version),
     (logs, mut table_budget): (&mut LogTexts, Option<&mut Admission>),
-    manifest_deltas: &mut u64,
+    (manifest_deltas, decoder): (&mut u64, &mut ChunkDecoder),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -4709,7 +4958,7 @@ impl Named {
       store,
       (node, link, version),
       (logs, table_budget),
-      manifest_deltas,
+      (manifest_deltas, decoder),
       room,
       out,
     )
@@ -4757,7 +5006,7 @@ impl Named {
     store: &impl Store,
     (node, link, version): (Node, Node, Version),
     (logs, table_budget): (&mut LogTexts, Option<&mut Admission>),
-    manifest_deltas: &mut u64,
+    (manifest_deltas, decoder): (&mut u64, &mut ChunkDecoder),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
@@ -4792,12 +5041,12 @@ impl Named {
       });
       return Ok(false);
     };
-    let plain = plain_of(&row.place, stored, room.left())?;
+    let plain = decoder.decode_plain(&row.place, stored, room.left(), store.step_copy())?;
     if base_node == NULL_NODE {
       put_whole(
         (node, entry.parents, link, entry.flags),
         version,
-        &plain,
+        plain,
         room,
         out,
       )?;
@@ -4805,7 +5054,7 @@ impl Named {
       put_delta_version(
         (node, entry.parents, link, entry.flags),
         version,
-        (base_node, &plain),
+        (base_node, plain),
         room,
         out,
       )?;
@@ -5080,6 +5329,69 @@ impl Named {
       .collect();
     Pull::new(files, self.held)
   }
+}
+
+/// Decodes and writes one stored-delta changeset using `decoder`, returning its verified manifest
+/// node (from `entry.manifest`, the delta's line-0 prefix against `base_manifest`, or
+/// `Store::changeset_meta`).
+fn put_stored_changeset_delta(
+  decoder: &mut ChunkDecoder,
+  (store, version, step_copy): (&impl Store, Version, crate::render::StepCopy),
+  entry: ChangelogEntry,
+  (parents, place, stored): ([Node; 2], crate::render::StoredPlace, &[u8]),
+  (base_node, base_manifest): (Node, Node),
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<Node, Refusal> {
+  let plain = decoder.decode_plain(&place, stored, room.left(), step_copy)?;
+  let manifest = entry
+    .manifest
+    .or_else(|| manifest_from_delta(base_manifest, plain))
+    .or_else(|| {
+      store
+        .changeset_meta(entry.rev)
+        .map(|(manifest, _)| manifest)
+    })
+    .ok_or(Refusal::Store {
+      what: "a changeset's manifest node",
+    })?;
+  put_delta_version(
+    (entry.node, parents, entry.node, entry.flags),
+    version,
+    (base_node, plain),
+    room,
+    out,
+  )?;
+  Ok(manifest)
+}
+
+/// Per-file delta-base caches reset when opening a new file group in [`open_file_group_parts`].
+type FileGroupReset<'a> = (
+  &'a mut BoundedSent<Node>,
+  &'a mut Option<([u8; 32], Node)>,
+  Option<&'a mut Admission>,
+);
+
+/// Closes any previous file group, writes `path`'s header, and resets per-file delta caches without
+/// borrowing `Walk::files.ahead` or `Walk::decoder` so callers emit stored chunks with zero copy.
+fn open_file_group_parts(
+  (had_open, opening_new): (bool, bool),
+  path: &[u8],
+  (sent, file_last, table_budget): FileGroupReset<'_>,
+  room: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), Refusal> {
+  if !opening_new {
+    return Ok(());
+  }
+  if had_open {
+    changegroup::put_end(out);
+  }
+  changegroup::put_name(path, out).map_err(|_| unencodable("a path"))?;
+  let budget = table_budget.unwrap_or(room);
+  sent.clear(budget);
+  *file_last = None;
+  Ok(())
 }
 
 /// A revision written as delta `data` against `base` in `version`, its delta charged to `room`.
@@ -5622,5 +5934,159 @@ mod stream_slice_tests {
       contains_phaseroots(&wire),
       "deferred phaseroots entry missing from stream2 payload"
     );
+  }
+
+  /// Encodes `plain` as a revlog chunk through `revlog_chunk::chunk`.
+  fn zstd_chunk_of(plain: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    revlog_chunk::chunk(plain, revlog_chunk::Pass::Send, &mut out).expect("zstd chunk");
+    out
+  }
+
+  /// Verifies [`super::ChunkDecoder`] refuses tight admission and invalid chunk headers by kind.
+  fn assert_chunk_decoder_refusals(
+    decoder: &mut super::ChunkDecoder,
+    place: &crate::render::StoredPlace,
+    zstd_chunk: &[u8],
+    step: StepCopy,
+  ) {
+    assert!(matches!(
+      decoder.decode_plain(place, zstd_chunk, 16, step),
+      Err(super::Refusal::PastAdmission(_))
+    ));
+    assert!(matches!(
+      decoder.decode_plain(place, b"?", 1 << 20, step),
+      Err(super::Refusal::Store { .. })
+    ));
+  }
+
+  /// Do: decode a mix of zstd, zlib, `u`-prefixed, leading-NUL raw, and oversized zstd revlog
+  /// chunks through one [`super::ChunkDecoder`] under a bounded `StepCopy`, then call `trim`.
+  /// Expect: bit-exact outputs, non-vacuity `dctx_reuses > 0` and `scratch_reuses > 0`, oversized
+  /// scratch capacity shed back below `step_copy.bytes`, `revlog_chunk::take_counts` decode
+  /// counters populated identically for shard telemetry, and tight-admission / corrupt chunks
+  /// refused by kind.
+  #[test]
+  fn chunk_decoder_reuses_dctx_and_scratch_and_sheds_oversized_capacity() {
+    let _ = super::take_decode_counts();
+    let _ = revlog_chunk::take_counts();
+    let mut decoder = super::ChunkDecoder::default();
+    let place = crate::render::StoredPlace {
+      payload: [0; 32],
+      offset: 0,
+      len: 0,
+      chunk: true,
+    };
+    let step = StepCopy::unlearned(4096, 64);
+    let plain_a = b"alpha chunk payload ".repeat(40);
+    let plain_b = b"beta chunk payload ".repeat(50);
+    let plain_huge = b"oversized chunk ".repeat(1024);
+    let plain_zlib = b"zlib chunk payload ".repeat(32);
+    let (zstd_a, zstd_b, huge_chunk) = (
+      zstd_chunk_of(&plain_a),
+      zstd_chunk_of(&plain_b),
+      zstd_chunk_of(&plain_huge),
+    );
+    let mut zlib_chunk = Vec::new();
+    crate::compression::compress(
+      crate::compression::Engine::Zlib,
+      6,
+      &plain_zlib,
+      &mut zlib_chunk,
+    )
+    .expect("zlib chunk");
+
+    let cases: [(&[u8], &[u8]); 6] = [
+      (&zstd_a, &plain_a),
+      (&zstd_b, &plain_b),
+      (&zlib_chunk, &plain_zlib),
+      (b"\0raw bdiff header bytes", b"\0raw bdiff header bytes"),
+      (b"uuncompressed text", b"uncompressed text"),
+      (&huge_chunk, &plain_huge),
+    ];
+    for (stored, expected) in cases {
+      let decoded = decoder.decode_plain(&place, stored, 1 << 20, step).unwrap();
+      assert_eq!(decoded, expected);
+    }
+    assert!(decoder.scratch.capacity() > 4096);
+    decoder.trim(step);
+    assert!(decoder.scratch.capacity() <= 4096);
+    assert_chunk_decoder_refusals(&mut decoder, &place, &zstd_b, step);
+    assert_chunk_decoder_counts(plain_huge.len());
+  }
+
+  /// Verifies both `getbundle::take_decode_counts` and `revlog_chunk::take_counts` recorded reuse
+  /// and exact byte telemetry.
+  fn assert_chunk_decoder_counts(min_plain_bytes: usize) {
+    let counts = super::take_decode_counts();
+    let chunk_counts = revlog_chunk::take_counts();
+    assert!(counts.dctx_reuses >= 2, "expected DCtx reuse: {counts:?}");
+    assert!(
+      counts.scratch_reuses >= 2,
+      "expected scratch reuse: {counts:?}"
+    );
+    assert!(counts.plain_bytes >= u64::try_from(min_plain_bytes).unwrap_or(0));
+    assert_eq!(chunk_counts.decode.chunks, counts.chunks);
+    assert_eq!(chunk_counts.decode.plain_bytes, counts.plain_bytes);
+    assert_eq!(chunk_counts.decode_most, counts.most_bytes);
+  }
+
+  /// Do: warm [`super::ChunkDecoder`]'s scratch to 4096 B, then decode a small zlib chunk under a
+  /// tight `most = 512` (so `run_into_reused` discards the oversized scratch), then decode a second
+  /// small zlib chunk under generous `most = 4096`. Expect: discarded scratch does NOT increment
+  /// `DecodeCounts::scratch_reuses`, while genuinely preserved scratch increments it by 1.
+  #[test]
+  fn chunk_decoder_does_not_count_discarded_scratch_as_reuse() {
+    let _ = super::take_decode_counts();
+    let mut decoder = super::ChunkDecoder::default();
+    let place = crate::render::StoredPlace {
+      payload: [0; 32],
+      offset: 0,
+      len: 0,
+      chunk: true,
+    };
+    let step = StepCopy::unlearned(8192, 64);
+    let large = b"warm-scratch-".repeat(320); // 4160 bytes
+    let small = b"small-zlib-chunk";
+    let (mut large_zlib, mut small_zlib) = (Vec::new(), Vec::new());
+    crate::compression::compress(crate::compression::Engine::Zlib, 6, &large, &mut large_zlib)
+      .expect("large zlib");
+    crate::compression::compress(crate::compression::Engine::Zlib, 6, small, &mut small_zlib)
+      .expect("small zlib");
+
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &large_zlib, 8192, step)
+        .unwrap(),
+      large.as_slice()
+    );
+    assert!(decoder.scratch.capacity() >= 4096);
+    let _ = super::take_decode_counts();
+    let before_reuses = decoder.scratch_reuses;
+
+    // Tight `most = 512 < scratch.capacity()` forces `run_into_reused` to discard `scratch`.
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &small_zlib, 512, step)
+        .unwrap(),
+      small.as_slice()
+    );
+    let after_discard = super::take_decode_counts();
+    assert_eq!(
+      after_discard.scratch_reuses, 0,
+      "discarded scratch must not increment DECODE_SCRATCH_REUSES"
+    );
+    assert_eq!(decoder.scratch_reuses, before_reuses);
+
+    // Generous `most = 4096 >= scratch.capacity()` genuinely reuses `scratch`.
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &small_zlib, 4096, step)
+        .unwrap(),
+      small.as_slice()
+    );
+    let after_reuse = super::take_decode_counts();
+    assert_eq!(after_reuse.scratch_reuses, 1);
+    assert_eq!(decoder.scratch_reuses, before_reuses.saturating_add(1));
   }
 }

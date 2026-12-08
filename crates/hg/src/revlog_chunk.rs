@@ -184,7 +184,7 @@ pub fn install_clock(clock: fn() -> u64) -> bool {
 }
 
 /// The installed clock's reading; zero with none.
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
   CLOCK.get().map_or(0, |clock| clock())
 }
 
@@ -269,6 +269,23 @@ pub fn decode_within(stored: &[u8], most: u64) -> Option<Vec<u8>> {
   decode_within_typed(stored, most).ok()
 }
 
+/// Records one decoded stored revlog chunk on this thread's [`COUNTS`] (`decode` and
+/// `decode_most`), shared by [`decode_counted`] and `serve::getbundle`'s reusable chunk decoder so
+/// shard decompression telemetry stays exact without per-chunk heap allocation.
+pub(crate) fn record_decoded(plain_bytes: usize, stored_bytes: usize, ns: u64) {
+  let plain = to_u64(plain_bytes);
+  let stored = to_u64(stored_bytes);
+  COUNTS.with(|counts| {
+    let mut now = counts.get();
+    now.decode.chunks = now.decode.chunks.saturating_add(1);
+    now.decode.plain_bytes = now.decode.plain_bytes.saturating_add(plain);
+    now.decode.stored_bytes = now.decode.stored_bytes.saturating_add(stored);
+    now.decode.ns = now.decode.ns.saturating_add(ns);
+    now.decode_most = now.decode_most.max(plain);
+    counts.set(now);
+  });
+}
+
 /// [`decode_within`] on a fetch's shard, counted on this thread ([`ChunkCounts::decode`], [`ChunkCounts::decode_most`]):
 /// a stored chunk a fetch sends as its delta. Returns [`DecodeRefused::PastAdmission`] when the
 /// decoded payload exceeds `most`, and [`DecodeRefused::Corrupt`] when the stored chunk is invalid.
@@ -280,15 +297,7 @@ pub fn decode_counted(stored: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused
   let start = now_ns();
   let plain = decode_within_typed(stored, most)?;
   let spent = now_ns().saturating_sub(start);
-  COUNTS.with(|counts| {
-    let mut now = counts.get();
-    now.decode.chunks = now.decode.chunks.saturating_add(1);
-    now.decode.plain_bytes = now.decode.plain_bytes.saturating_add(to_u64(plain.len()));
-    now.decode.stored_bytes = now.decode.stored_bytes.saturating_add(to_u64(stored.len()));
-    now.decode.ns = now.decode.ns.saturating_add(spent);
-    now.decode_most = now.decode_most.max(to_u64(plain.len()));
-    counts.set(now);
-  });
+  record_decoded(plain.len(), stored.len(), spent);
   Ok(plain)
 }
 

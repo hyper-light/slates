@@ -7971,6 +7971,10 @@ async fn land_sliced(
     }
     slates_rt::futures::yield_now().await;
   }
+  // Size the push's fork cooperatively through one `SortedRunBuilder` run (A-970, R9) before the
+  // landing step so bulk pushes emit one clean sorted run under the shard's turn quantum instead of
+  // dozens of unmerged single-table runs inside synchronous `land`.
+  size_optional_fork(repository, prepared.forked.as_mut()).await?;
   slates_rt::futures::yield_now().await;
   let landing_step = slates_rt::futures::doing("hg_push::landing");
   let landed = crate::state::with_state(|state| {
@@ -7985,6 +7989,131 @@ async fn land_sliced(
   });
   drop(landing_step);
   landed.flatten()
+}
+
+/// RAII drop guard releasing any in-flight `SortedRunBuilder` inside [`slates_hg::push::sized::SizedStager`]
+/// if [`size_fork_sliced`] is cancelled mid-yield (cancellation safety by construction).
+struct SizingGuard(Option<slates_hg::push::sized::SizedStager>);
+
+impl Drop for SizingGuard {
+  fn drop(&mut self) {
+    if let Some(stager) = self.0.take() {
+      let _ = crate::state::with_state(|state| {
+        vcs_store::within_budget(state, 0, |stores| {
+          if let Some(content) = stores.content_mut() {
+            let _ = stager.abort(content);
+          }
+        });
+      });
+    }
+  }
+}
+
+/// Upper-bound `ContentStore` room needed to size `landed` via [`slates_hg::index::HgIndex::sized_charge`].
+fn sized_room_for(landed: &[slates_hg::push::sized::Landed]) -> u64 {
+  let logs: BTreeSet<&[u8]> = landed.iter().map(|rev| rev.path.as_slice()).collect();
+  let path_bytes = logs
+    .iter()
+    .map(|path| u64::try_from(path.len()).unwrap_or(u64::MAX))
+    .fold(0_u64, u64::saturating_add);
+  let revisions = u64::try_from(landed.len()).unwrap_or(u64::MAX);
+  let log_count = u64::try_from(logs.len()).unwrap_or(u64::MAX);
+  slates_hg::index::HgIndex::sized_charge(revisions, (log_count, path_bytes))
+}
+
+/// Takes `forked`'s segment-noted and unsegmented revisions for cooperative sizing, counting
+/// `SIZED_REFUSED` once on raw compression failure so synchronous `hg_sized::size_fork` does not
+/// retry or double-count.
+fn collect_landed_for_sizing(
+  forked: &mut Forked,
+) -> Option<Result<Vec<slates_hg::push::sized::Landed>, ()>> {
+  let mut landed = core::mem::take(&mut forked.sized);
+  let texts = core::mem::take(&mut forked.intaken.texts);
+  if !texts.is_empty() {
+    match slates_hg::push::sized::raw(&texts, &forked.changegroup.1) {
+      Ok(rest) => landed.extend(rest),
+      Err(_) => {
+        crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+        return Some(Err(()));
+      }
+    }
+  }
+  Some(Ok(landed))
+}
+
+/// Runs one cooperatively paced turn of `stager` against `forked.fork` within `room`.
+fn size_fork_turn(
+  stager: &mut slates_hg::push::sized::SizedStager,
+  forked: &mut Forked,
+  landed: &[slates_hg::push::sized::Landed],
+  room: u64,
+  costs: &vcs_store::TurnCosts,
+) -> Option<Option<Result<slates_hg::push::sized::SizeStep, slates_hg::index::Refused>>> {
+  crate::state::with_state(|state| {
+    let quantum = hg_paced_quantum(state, costs);
+    let mut clock = slates_rt::futures::now_ns;
+    vcs_store::within_budget(state, room, |stores| {
+      let content = stores.content_mut()?;
+      Some(stager.step_turn(&mut forked.fork, content, landed, quantum, &mut clock))
+    })
+  })
+}
+
+/// Cooperatively sizes `forked` when present via [`size_fork_sliced`].
+async fn size_optional_fork(repository: RepositoryId, forked: Option<&mut Forked>) -> Option<()> {
+  match forked {
+    Some(forked) => size_fork_sliced(repository, forked).await,
+    None => Some(()),
+  }
+}
+
+/// Sizes `forked`'s kept revisions cooperatively across shard turns through one
+/// `SortedRunBuilder` run (A-970, R9), leaving `forked.sized` and `forked.intaken.texts` empty so
+/// synchronous `hg_sized::size_fork` inside [`land`] is an O(1) no-op.
+async fn size_fork_sliced(repository: RepositoryId, forked: &mut Forked) -> Option<()> {
+  let _doing = slates_rt::futures::doing("hg_push::size_fork");
+  if crate::state::with_state(|state| is_stale(state, repository, forked))? {
+    return Some(());
+  }
+  let Ok(mut landed) = collect_landed_for_sizing(forked)? else {
+    return Some(());
+  };
+  if landed.is_empty() {
+    return Some(());
+  }
+  let room = sized_room_for(&landed);
+  let costs = vcs_store::TurnCosts::default();
+  let mut guard = SizingGuard(Some(slates_hg::push::sized::SizedStager::new()));
+  loop {
+    let stager = guard.0.as_mut()?;
+    let stepped = size_fork_turn(stager, forked, &landed, room, &costs)?;
+    match stepped {
+      Some(Ok(slates_hg::push::sized::SizeStep::More)) => {
+        if guard
+          .0
+          .as_ref()
+          .is_some_and(slates_hg::push::sized::SizedStager::is_past_grouping)
+          && !landed.is_empty()
+        {
+          landed = Vec::new();
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      Some(Ok(slates_hg::push::sized::SizeStep::Done(kept))) => {
+        guard.0 = None;
+        crate::state::with_state(|state| {
+          state.count(vcs_store::hg_sized::SIZED, kept.sized);
+          state.count(vcs_store::hg_sized::UNSIZED_LOGS, kept.unsized_logs);
+        })?;
+        return Some(());
+      }
+      Some(Err(_)) | None => {
+        guard.0 = None;
+        crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+        return Some(());
+      }
+    }
+  }
 }
 
 /// The landing's judging, in 7.2's order (module docs, "The driver"): over the served view as it is at landing, the
@@ -9550,5 +9679,351 @@ mod verify_pool_tests {
       pending_b,
       "closed worker channel must skip steal_while_target_pending with 0 wasted steals"
     );
+  }
+
+  /// Helper building a fresh unsized fork from `part` inside `state`'s content store.
+  fn build_unsized_test_fork(
+    state: &mut crate::state::ShardState,
+    part: &ChangegroupPart,
+  ) -> (HgIndex, Intaken, Vec<slates_hg::push::sized::Landed>) {
+    crate::vcs_store::within_budget(state, 1 << 24, |stores| {
+      let content = stores.content_mut().expect("content store");
+      let mut index = HgIndex::new();
+      let mut room = Admission::new(u64::MAX);
+      let mut intake = Intake::begin(
+        (part.version, part.payload.as_slice()),
+        &mut index,
+        content,
+        &mut room,
+      )
+      .expect("intake begin");
+      while intake
+        .step(&part.payload, content, &mut room)
+        .expect("intake step")
+        != slates_hg::push::intake::Stepped::Done
+      {}
+      let (mut fork, intaken) = intake.finish().ok().expect("intake finish");
+      let _ = fork.rows().seal_all(content).expect("seal baseline");
+      let landed = slates_hg::push::sized::raw(&intaken.texts, &part.payload).expect("sized raw");
+      index.release(content).expect("release base");
+      (fork, intaken, landed)
+    })
+  }
+
+  /// Builds a synthetic unsized `HgIndex` + `Vec<Landed>` exceeding one `256 KiB` table window
+  /// (`8_200` file revisions across 10 logs plus 1 changeset/manifest = `~275 KiB`), guaranteeing
+  /// `SizedStager` selects `SortedRunBuilder` on a real daemon shard.
+  fn build_bulk_unsized_fork(
+    state: &mut crate::state::ShardState,
+  ) -> (HgIndex, Vec<slates_hg::push::sized::Landed>) {
+    crate::vcs_store::within_budget(state, 1 << 24, |stores| {
+      let content = stores.content_mut().expect("content");
+      let mut fork = HgIndex::new();
+      let cs_text = b"bulk-cs\n";
+      let cs_id = *blake3::hash(cs_text).as_bytes();
+      let cs_content = content.put_object(cs_text).expect("cs");
+      let cs_node = [0x11u8; 20];
+      let mf_node = [0x22u8; 20];
+      fork
+        .append_changesets(
+          content,
+          &[slates_hg::index::NewChangeset {
+            node: cs_node,
+            p1: slates_hg::NULL_NODE,
+            p2: slates_hg::NULL_NODE,
+            flags: 0,
+            len: u64::try_from(cs_text.len()).expect("len"),
+            text: cs_content,
+            manifest: mf_node,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .expect("cs append");
+      let mf_text = b"f0\x0000000000000000000000000000000000000000\n";
+      let mf_id = *blake3::hash(mf_text).as_bytes();
+      let mf_content = content.put_object(mf_text).expect("mf");
+      fork
+        .append_stored(
+          content,
+          slates_hg::index::Log::Manifest,
+          &[(
+            slates_hg::index::NewRevision {
+              node: mf_node,
+              p1: slates_hg::NULL_NODE,
+              p2: slates_hg::NULL_NODE,
+              link: cs_node,
+              flags: 0,
+              len: u64::try_from(mf_text.len()).expect("len"),
+              bytes: mf_content,
+              block: None,
+            },
+            (slates_hg::index::NONE, 0, 0),
+          )],
+        )
+        .expect("mf append");
+      let mut landed = vec![
+        slates_hg::push::sized::Landed {
+          path: slates_hg::push::intake::CHANGELOG_PATH.to_vec(),
+          node: cs_node,
+          len: 32,
+          identity: cs_id,
+          base: None,
+        },
+        slates_hg::push::sized::Landed {
+          path: slates_hg::push::intake::MANIFEST_PATH.to_vec(),
+          node: mf_node,
+          len: 48,
+          identity: mf_id,
+          base: None,
+        },
+      ];
+      let file_text = b"x";
+      let file_id = *blake3::hash(file_text).as_bytes();
+      let file_content = content.put_object(file_text).expect("file");
+      for file_idx in 0_u32..10 {
+        let path = format!("dir/file-{file_idx}.txt").into_bytes();
+        let mut batch = Vec::with_capacity(820);
+        let mut prev = slates_hg::NULL_NODE;
+        for rev in 0_u32..820 {
+          let mut seed = [0u8; 8];
+          seed[0..4].copy_from_slice(&file_idx.to_be_bytes());
+          seed[4..8].copy_from_slice(&rev.to_be_bytes());
+          let node = *blake3::hash(&seed)
+            .as_bytes()
+            .first_chunk::<20>()
+            .expect("20");
+          batch.push((
+            slates_hg::index::NewRevision {
+              node,
+              p1: prev,
+              p2: slates_hg::NULL_NODE,
+              link: cs_node,
+              flags: 0,
+              len: 1,
+              bytes: file_content,
+              block: None,
+            },
+            (slates_hg::index::NONE, 0, 0),
+          ));
+          landed.push(slates_hg::push::sized::Landed {
+            path: path.clone(),
+            node,
+            len: 20,
+            identity: file_id,
+            base: None,
+          });
+          prev = node;
+        }
+        fork
+          .append_stored(content, slates_hg::index::Log::File(&path), &batch)
+          .expect("file append");
+      }
+      content.release(&cs_content).expect("release cs");
+      content.release(&mf_content).expect("release mf");
+      content.release(&file_content).expect("release file");
+      fork.rows().seal_all(content).expect("seal");
+      (fork, landed)
+    })
+  }
+
+  /// Exercises `SizingGuard::drop` outside `with_state` after buffering/flushing rows in
+  /// `SortedRunBuilder`, verifying zero store leak.
+  fn check_sizing_guard_drop() -> (HgIndex, u64, u64) {
+    let (mut unsized_fork, landed, mid_baseline) = crate::state::with_state(|state| {
+      let (fork2, landed) = build_bulk_unsized_fork(state);
+      let mid = state
+        .vcs_stores
+        .content()
+        .map_or(0, slates_vcs::ContentStore::used);
+      (fork2, landed, mid)
+    })
+    .expect("unsized bulk fork");
+    {
+      let mut guard = super::SizingGuard(Some(slates_hg::push::sized::SizedStager::new()));
+      let charged_mid = crate::state::with_state(|state| {
+        let mut clock = || 0_u64;
+        crate::vcs_store::within_budget(state, 1 << 24, |stores| {
+          let content = stores.content_mut().expect("content");
+          let stager = guard.0.as_mut().expect("stager");
+          let mut turns = 0_u32;
+          while turns < 10_000 {
+            turns = turns.saturating_add(1);
+            let _ = stager
+              .step_turn(&mut unsized_fork, content, &landed, 0, &mut clock)
+              .expect("step");
+            if content.used() > mid_baseline {
+              break;
+            }
+          }
+          content.used()
+        })
+      })
+      .expect("step guard");
+      assert!(
+        charged_mid > mid_baseline,
+        "non-vacuity: guard must hold buffered SortedRunBuilder rows before drop"
+      );
+    }
+    let after_drop = crate::state::with_state(|state| {
+      state
+        .vcs_stores
+        .content()
+        .map_or(0, slates_vcs::ContentStore::used)
+    })
+    .expect("after drop");
+    (unsized_fork, mid_baseline, after_drop)
+  }
+
+  /// W11-B (live cooperative `size_fork_sliced` + `SizingGuard` cancel safety):
+  /// Do: on a live daemon shard, (a) run `size_fork_sliced` on a tiny single-window fork
+  /// (`linear_part(12)`, 36 rows <= 256 KiB window) and verify it writes into the in-memory tail
+  /// with zero extra runs (`added_runs == 0`, `rendered().is_some()`, `SIZED >= 36`); (b) run
+  /// `size_fork_sliced` on a bulk multi-table fork (`8_202` revisions > 256 KiB window) and verify
+  /// it streams every `S` + `X` row through `SortedRunBuilder` (`streamed_rows > 8_200`,
+  /// `own_runs()` grows by strictly 1, `rendered().is_some()`); (c) start a `SizingGuard` over a
+  /// bulk `SizedStager`, step it into `SizedRows`, and drop the guard outside `with_state`.
+  /// Expect: `ContentStore::used()` returns to exact baseline (zero leaks).
+  #[test]
+  fn w11b_hg_size_fork_sliced_streams_one_run_and_guard_drop_is_leak_free() {
+    let daemon = verify_test_daemon("w11b-size-fork", 2);
+    let part = linear_part(12);
+    let (
+      small_runs,
+      small_rendered,
+      sized_delta,
+      bulk_streamed,
+      bulk_runs,
+      bulk_rendered,
+      mid_baseline,
+      after_drop,
+      after_all,
+    ) = crate::test_store::run_on_first(
+      &daemon,
+      move || {
+        let part = part.clone();
+        async move {
+          let repo = slates_db::catalog::RepositoryId {
+            bytes: [0x5Au8; 16],
+          };
+          let (mut fork, intaken, _, generation) = crate::state::with_state(|state| {
+            let record = slates_db::catalog::RepositoryRecord {
+              id: repo,
+              name: "w11b-size-fork".to_owned(),
+              tool: slates_db::catalog::VcsTool::Mercurial,
+              format: slates_db::catalog::ObjectFormat::Sha1,
+              default_branch: None,
+              owner: slates_db::catalog::Principal::Uid {
+                host: slates_db::HostId(0),
+                uid: 0,
+              },
+              policy: slates_db::catalog::RepositoryPolicy::default(),
+              index_bits: 0,
+            };
+            crate::vcs_store::make(state, &record);
+            let generation = state.vcs_stores.generation_of(repo).expect("repo gen");
+            let (fork, intaken, landed) = build_unsized_test_fork(state, &part);
+            (fork, intaken, landed, generation)
+          })
+          .expect("setup on shard");
+          let small_runs_before = fork.rows().own_runs();
+          let sized_before = read_counter(crate::vcs_store::hg_sized::SIZED);
+          let mut small_forked = super::Forked {
+            fork,
+            intaken,
+            generation,
+            record: None,
+            changegroup: (part.version, part.payload.clone()),
+            room: u64::MAX,
+            segments: Vec::new(),
+            sized: Vec::new(),
+          };
+          super::size_fork_sliced(repo, &mut small_forked)
+            .await
+            .expect("small size_fork_sliced");
+          assert!(small_forked.sized.is_empty() && small_forked.intaken.texts.is_empty());
+          let small_runs = small_forked
+            .fork
+            .rows()
+            .own_runs()
+            .saturating_sub(small_runs_before);
+          let small_rendered = small_forked.fork.rendered().is_some();
+          let sized_delta =
+            read_counter(crate::vcs_store::hg_sized::SIZED).saturating_sub(sized_before);
+
+          let (mut bulk_fork, bulk_landed) =
+            crate::state::with_state(build_bulk_unsized_fork).expect("bulk fork");
+          let bulk_runs_before = bulk_fork.rows().own_runs();
+          let mut bulk_forked = super::Forked {
+            fork: bulk_fork,
+            intaken: super::Intaken::default(),
+            generation,
+            record: None,
+            changegroup: (part.version, Vec::new()),
+            room: u64::MAX,
+            segments: Vec::new(),
+            sized: bulk_landed,
+          };
+          super::size_fork_sliced(repo, &mut bulk_forked)
+            .await
+            .expect("bulk size_fork_sliced");
+          let bulk_streamed = bulk_forked.fork.rows().counters().streamed_rows;
+          let bulk_runs = bulk_forked
+            .fork
+            .rows()
+            .own_runs()
+            .saturating_sub(bulk_runs_before);
+          let bulk_rendered = bulk_forked.fork.rendered().is_some();
+
+          let (unsized_fork, mid_baseline, after_drop) = check_sizing_guard_drop();
+          let after_all = crate::state::with_state(|state| {
+            let _ = super::release_index(state, unsized_fork);
+            let _ = super::release_index(state, bulk_forked.fork);
+            let _ = super::release_index(state, small_forked.fork);
+            state
+              .vcs_stores
+              .content()
+              .map_or(0, slates_vcs::ContentStore::used)
+          })
+          .expect("release forks");
+          (
+            small_runs,
+            small_rendered,
+            sized_delta,
+            bulk_streamed,
+            bulk_runs,
+            bulk_rendered,
+            mid_baseline,
+            after_drop,
+            after_all,
+          )
+        }
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert_eq!(
+      small_runs, 0,
+      "single-window push must stay in RAM tail with zero extra runs"
+    );
+    assert!(small_rendered, "small sized fork must be stream-renderable");
+    assert!(
+      sized_delta >= 36,
+      "expected 12 cs + 12 mf + 12 file revisions sized"
+    );
+    assert!(
+      bulk_streamed > 8_200,
+      "non-vacuity: multi-table bulk push must stream through SortedRunBuilder"
+    );
+    assert_eq!(
+      bulk_runs, 1,
+      "multi-table bulk size_fork_sliced must emit strictly 1 sorted run"
+    );
+    assert!(bulk_rendered, "bulk sized fork must be stream-renderable");
+    assert_eq!(
+      after_drop, mid_baseline,
+      "SizingGuard::drop mid-stream must release every buffered row and table charge"
+    );
+    assert_eq!(after_all, 0, "releasing forks must leave zero store leaks");
   }
 }

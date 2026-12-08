@@ -99,10 +99,10 @@ const NUMBER_ROW: u8 = b'X';
 const SIZED_ROW: u8 = b'S';
 
 /// Format: a sized row's key: its tag, the log's number and the revision's.
-const SIZED_KEY_BYTES: usize = 1 + REV_BYTES + REV_BYTES;
+pub(crate) const SIZED_KEY_BYTES: usize = 1 + REV_BYTES + REV_BYTES;
 
 /// Format: a sized row's body: the chunk's length (`u32`) and its offset among the log's chunks (`u64`).
-const SIZED_BODY_BYTES: usize = REV_BYTES + LEN_BYTES;
+pub(crate) const SIZED_BODY_BYTES: usize = REV_BYTES + LEN_BYTES;
 
 /// Shape: what a sized row adds a revision, its key and body before the index table's own framing of a row
 /// ([`SIZED_KEY_BYTES`] and [`SIZED_BODY_BYTES`]), the figure main 01a20182's ruling of 2026-11-27 18:58 weighed: about
@@ -119,6 +119,14 @@ pub const SIZED_ROW_CHARGE: usize = SIZED_ROW_BYTES + 1 + slates_vcs::index::TAI
 /// the tail's slot.
 const NUMBER_ROW_CHARGE: usize = 1 + 2 + REV_BYTES + 1 + slates_vcs::index::TAIL_SLOT_BYTES;
 
+/// Derived: fixed per-run framing overhead when streaming sized rows via [`slates_vcs::index::SortedRunBuilder`]
+/// (one table frame, one fence slot, and one minimum 64-bit key-filter word, doubled to cover
+/// sealing any pre-existing tail before attaching the new sorted run).
+const SIZED_RUN_OVERHEAD: usize = 2
+  * (slates_vcs::table::TABLE_FRAME_BYTES
+    + slates_vcs::index::FENCE_SLOT_BYTES
+    + core::mem::size_of::<u64>());
+
 /// Format: the changelog's log key.
 const CHANGELOG_KEY: u8 = b'c';
 
@@ -132,7 +140,7 @@ const FILE_KEY: u8 = b'f';
 const PATH_END: u8 = 0;
 
 /// Format: the bytes of a revision number.
-const REV_BYTES: usize = 4;
+pub(crate) const REV_BYTES: usize = 4;
 
 /// Format: the bytes of 7.2's index flags.
 const FLAGS_BYTES: usize = 2;
@@ -1034,6 +1042,34 @@ pub enum KeptSized {
   Unsized,
 }
 
+/// Snapshot of [`KeptRendered`] accumulated across logs during batch [`slates_vcs::index::SortedRunBuilder`]
+/// staging before atomically committing onto [`HgIndex`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptSnapshot(KeptRendered);
+
+/// Validated sizing plan for one log before streaming its fresh rows into a [`slates_vcs::index::SortedRunBuilder`].
+pub(crate) enum PlannedSizedLog {
+  /// An earlier revision of the log is unsized; nothing is emitted for this log.
+  Unsized,
+  /// Validated log whose fresh rows (`fresh_from..`, starting at `fresh_start_offset`, skipping
+  /// `fresh_skip` already-identical leading lengths, with optional newly assigned `number_key`)
+  /// are ready to stream in key order.
+  Sized {
+    /// Assigned log number (`NUMBER_ROW` value).
+    number: u32,
+    /// Encoded `NUMBER_ROW` key (`b'X' || log_key`) when this log was newly numbered.
+    number_key: Option<Vec<u8>>,
+    /// First revision number absent from the index.
+    fresh_from: u32,
+    /// Cumulative chunk byte offset at `fresh_from`.
+    fresh_start_offset: u64,
+    /// Number of leading revisions in `lengths` already held with identical spans.
+    fresh_skip: usize,
+    /// Number of newly sized revisions (`lengths.len() - fresh_skip`).
+    new: u64,
+  },
+}
+
 /// The buffers a revision's text is rebuilt from its chain through (goal 93, C1; w-perf's attribution of Mercurial's
 /// own push: `revision_text`'s rebuilds allocated 2.57 GB freed within a second, 1.24 GB of it in the band glibc keeps,
 /// and `object_bytes`' copies of the whole each chain begins from 0.62 GB): the text before the delta applied last, and
@@ -1457,25 +1493,191 @@ impl HgIndex {
   fn totals_after(
     &self,
     log: Log<'_>,
-    (revisions, data): (u32, u64),
+    before: (u32, u64),
     grown: (u32, u64),
   ) -> Result<Rendered, Refused> {
-    let before = crate::render::rendered_files(log, (revisions, data));
-    let after = crate::render::rendered_files(log, grown);
-    let files = self
-      .kept
-      .files
-      .checked_sub(before.files)
-      .and_then(|files| files.checked_add(after.files));
-    let bytes = self
-      .kept
-      .bytes
-      .checked_sub(before.bytes)
-      .and_then(|bytes| bytes.checked_add(after.bytes));
-    match (files, bytes) {
-      (Some(files), Some(bytes)) => Ok(Rendered { files, bytes }),
-      _ => Err(Refused::RenderedOverflow),
+    totals_after_kept(&self.kept, log, before, grown)
+  }
+
+  /// Captures the current [`KeptRendered`] counters for transactional batch sizing.
+  pub(crate) fn kept_snapshot(&self) -> KeptSnapshot {
+    KeptSnapshot(self.kept)
+  }
+
+  /// Validates one log's sizing input against `self` and advances `kept` without mutating `self`
+  /// or allocating per-row key buffers, skipping redundant `Index::get` probes on newly numbered
+  /// logs (whose `SIZED_ROW` keys cannot exist in `self`).
+  pub(crate) fn plan_sized_log(
+    &self,
+    store: &ContentStore,
+    kept: &mut KeptSnapshot,
+    log: Log<'_>,
+    sizes: ToSize<'_>,
+  ) -> Result<PlannedSizedLog, Refused> {
+    let end = sizes
+      .from
+      .checked_add(u32::try_from(sizes.lengths.len()).map_err(|_| Refused::LogFull)?)
+      .ok_or(Refused::LogFull)?;
+    if end > self.len(store, log) {
+      return Err(Refused::SizedOutOfOrder { rev: end });
     }
+    let (number, numbered) = match self.log_number(store, log) {
+      Some(number) => (number, false),
+      None => (kept.0.next_log, true),
+    };
+    let Some(start) = self.sized_start_offset(store, number, numbered, sizes.from) else {
+      return Ok(PlannedSizedLog::Unsized);
+    };
+    let (held, new, fresh_start_offset, data) = self.scan_sized_spans(
+      store,
+      (number, numbered),
+      (sizes.from, start),
+      sizes.lengths,
+    )?;
+    let held_u32 = u32::try_from(held).map_err(|_| Refused::LogFull)?;
+    let fresh_from = sizes.from.saturating_add(held_u32);
+    let totals = totals_after_kept(&kept.0, log, (fresh_from, fresh_start_offset), (end, data))?;
+    let next_log = if numbered {
+      number.checked_add(1).ok_or(Refused::LogFull)?
+    } else {
+      kept.0.next_log
+    };
+    kept.0.files = totals.files;
+    kept.0.bytes = totals.bytes;
+    kept.0.sized = kept.0.sized.saturating_add(new);
+    kept.0.unstreamable |= !sizes.streamable;
+    kept.0.next_log = next_log;
+    Ok(PlannedSizedLog::Sized {
+      number,
+      number_key: numbered.then(|| number_key(log)),
+      fresh_from,
+      fresh_start_offset,
+      fresh_skip: held,
+      new,
+    })
+  }
+
+  /// Starting chunk byte offset before `from`, or `None` when `from > 0` and revision `from - 1`
+  /// is not sized yet.
+  fn sized_start_offset(
+    &self,
+    store: &ContentStore,
+    number: u32,
+    numbered: bool,
+    from: u32,
+  ) -> Option<u64> {
+    let Some(last) = from.checked_sub(1) else {
+      return Some(0);
+    };
+    if numbered {
+      return None;
+    }
+    let span = self.span_of(store, number, last)?;
+    Some(span.offset.saturating_add(u64::from(span.len)))
+  }
+
+  /// Validates cumulative chunk offsets for `lengths` starting at `(from, start)`, counting
+  /// already-held leading spans when `!numbered` and returning `(held, new, fresh_start_offset, end_offset)`.
+  fn scan_sized_spans(
+    &self,
+    store: &ContentStore,
+    (number, numbered): (u32, bool),
+    (from, start): (u32, u64),
+    lengths: &[u32],
+  ) -> Result<(usize, u64, u64, u64), Refused> {
+    let mut offset = start;
+    if numbered {
+      for &len in lengths {
+        offset = offset
+          .checked_add(u64::from(len))
+          .ok_or(Refused::RenderedOverflow)?;
+      }
+      return Ok((0, to_u64(lengths.len()), start, offset));
+    }
+    let mut held = 0_usize;
+    let mut new = 0_u64;
+    let mut fresh_start_offset = start;
+    for (rev, &len) in (from..).zip(lengths) {
+      let span = ChunkSpan { offset, len };
+      offset = offset
+        .checked_add(u64::from(len))
+        .ok_or(Refused::RenderedOverflow)?;
+      match self.span_of(store, number, rev) {
+        Some(existing) if existing == span && new == 0 => {
+          held = held.saturating_add(1);
+          fresh_start_offset = offset;
+        }
+        Some(_) => return Err(Refused::SizedOutOfOrder { rev }),
+        None => new = new.saturating_add(1),
+      }
+    }
+    Ok((held, new, fresh_start_offset, offset))
+  }
+
+  /// Attaches a completed sorted run of sized and log-number rows from `builder` onto `self`,
+  /// atomically committing `kept` totals once `builder.finish_into` succeeds.
+  pub(crate) fn finish_sorted_sized(
+    &mut self,
+    store: &mut ContentStore,
+    builder: &mut slates_vcs::index::SortedRunBuilder,
+    kept: KeptSnapshot,
+    any_sized: bool,
+  ) -> Result<u64, Refused> {
+    let written = builder.finish_into(&mut self.rows, store)?;
+    if any_sized {
+      self.kept = kept.0;
+    }
+    if written > 0 {
+      self.mutation = self.mutation.saturating_add(1);
+    }
+    Ok(written)
+  }
+
+  /// Inserts one fresh sized (`b'S'`) or log-number (`b'X'`) row into the index's in-memory tail
+  /// for single-window landings (`batch_table_bytes <= store.window()`).
+  pub(crate) fn insert_sized_tail_row(
+    &mut self,
+    store: &mut ContentStore,
+    key: &[u8],
+    payload: &[u8],
+  ) -> Result<(), Refused> {
+    let inserted = self.rows.insert(
+      store,
+      NewRow {
+        key,
+        contents: &[],
+        payload,
+      },
+    )?;
+    if inserted == slates_vcs::Inserted::New {
+      self.mutation = self.mutation.saturating_add(1);
+    }
+    Ok(())
+  }
+
+  /// Seals the in-memory tail if the single-window sized batch pushed it past `store.window()`
+  /// (counting any refused seal identically to [`HgIndex::insert`]), then commits `kept` totals.
+  pub(crate) fn finish_tail_sized(
+    &mut self,
+    store: &mut ContentStore,
+    kept: KeptSnapshot,
+    any_sized: bool,
+  ) {
+    if self.rows.seal_due(store) && self.rows.seal(store).is_err() {
+      self.seals_refused = self.seals_refused.saturating_add(1);
+    }
+    if any_sized {
+      self.kept = kept.0;
+    }
+  }
+
+  /// Encodes one sized row's fixed-size stack key and payload without heap allocation.
+  pub(crate) fn sized_row_bytes(
+    number: u32,
+    rev: u32,
+    span: ChunkSpan,
+  ) -> ([u8; SIZED_KEY_BYTES], [u8; SIZED_BODY_BYTES]) {
+    (sized_key_bytes(number, rev), sized_body(span))
   }
 
   /// Inserts the sized `rows` of `log` (numbered `number`), with its number row where `numbered`, as one batch.
@@ -1509,13 +1711,18 @@ impl HgIndex {
     Ok(())
   }
 
-  /// What sizing `revisions` revisions over `logs` logs charges the store at most ([`SIZED_ROW_CHARGE`] a revision, and
-  /// a log's number row, its key's `path_bytes` and its body, a log): the room a landing lends its sizing.
+  /// What sizing `revisions` revisions over `logs` logs charges the store at most ([`SIZED_ROW_CHARGE`] a revision,
+  /// a log's number row with its `path_bytes`, and [`SIZED_RUN_OVERHEAD`] for the sealed sorted run): the room a
+  /// landing lends its sizing.
   pub fn sized_charge(revisions: u64, (logs, path_bytes): (u64, u64)) -> u64 {
+    if revisions == 0 && logs == 0 {
+      return 0;
+    }
     revisions
       .saturating_mul(to_u64(SIZED_ROW_CHARGE))
       .saturating_add(logs.saturating_mul(to_u64(NUMBER_ROW_CHARGE)))
       .saturating_add(path_bytes)
+      .saturating_add(to_u64(SIZED_RUN_OVERHEAD))
   }
 
   /// `log`'s number ([`NUMBER_ROW`]); none for a log never sized.
@@ -2061,6 +2268,30 @@ impl HgIndex {
 /// `count` as a `u64`, saturating (a count of rows or bytes in memory never reaches it).
 fn to_u64(count: usize) -> u64 {
   u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// The rendered totals once `log` grows from `before` `(revisions, data)` to `grown`, computed
+/// against `kept` without mutating `kept`.
+fn totals_after_kept(
+  kept: &KeptRendered,
+  log: Log<'_>,
+  before: (u32, u64),
+  grown: (u32, u64),
+) -> Result<Rendered, Refused> {
+  let prev = crate::render::rendered_files(log, before);
+  let next = crate::render::rendered_files(log, grown);
+  let files = kept
+    .files
+    .checked_sub(prev.files)
+    .and_then(|files| files.checked_add(next.files));
+  let bytes = kept
+    .bytes
+    .checked_sub(prev.bytes)
+    .and_then(|bytes| bytes.checked_add(next.bytes));
+  match (files, bytes) {
+    (Some(files), Some(bytes)) => Ok(Rendered { files, bytes }),
+    _ => Err(Refused::RenderedOverflow),
+  }
 }
 
 /// A group's numbering, as 7.2's `addgroup` numbers one.
