@@ -1173,22 +1173,128 @@ impl HashMem {
         }
     }
 
-    /// Updates `self.first` and `self.skip` once for an entire sorted batch bounded by
-    /// `(first_key, last_key)` (since every intermediate key shares at least their common prefix).
-    fn widen_prefix_for_sorted(&mut self, first_key: &[u8], last_key: &[u8]) {
+    /// Common prefix length after inserting a sorted batch bounded by `(first_key, last_key)`,
+    /// computed without mutating `self.first`, `self.skip`, or `self.tail_stale`.
+    fn sorted_batch_skip(&self, first_key: &[u8], last_key: &[u8]) -> usize {
         if self.arena.is_empty() {
-            self.first.clear();
-            self.first.extend_from_slice(first_key);
-            self.skip = crate::util::keys::common_prefix(first_key, last_key);
-            return;
+            return crate::util::keys::common_prefix(first_key, last_key);
         }
         let prefix_slice = self.first.get(..self.skip).unwrap_or(&self.first);
-        let shared = crate::util::keys::common_prefix(prefix_slice, first_key)
-            .min(crate::util::keys::common_prefix(prefix_slice, last_key));
-        if shared < self.skip {
-            self.skip = shared;
-            self.tail_stale = self.tail.len();
+        crate::util::keys::common_prefix(prefix_slice, first_key)
+            .min(crate::util::keys::common_prefix(prefix_slice, last_key))
+    }
+
+    /// Commits the shared prefix update computed by [`Self::sorted_batch_skip`] once a sorted batch
+    /// has been fully validated and appended.
+    fn apply_batch_prefix(
+        &mut self,
+        arena_before: usize,
+        first_key: &[u8],
+        run_skip: usize,
+        tail_before: usize,
+    ) {
+        if arena_before == 0 {
+            self.first.clear();
+            self.first.extend_from_slice(first_key);
+            self.skip = run_skip;
+        } else if run_skip < self.skip {
+            self.skip = run_skip;
+            self.tail_stale = tail_before;
         }
+    }
+
+    /// Validates one entry emitted during [`Self::insert_sorted_batch`] against declared count,
+    /// key bounds, and strict ascending order.
+    fn validate_batch_entry(
+        &self,
+        (first_key, last_key): (&[u8], &[u8]),
+        (inserted, count): (usize, usize),
+        prev_entry: Option<u32>,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        if inserted >= count {
+            return Err(Error::InvalidArgument {
+                what: "a batch with more entries than declared",
+            });
+        }
+        if key < first_key || key > last_key {
+            return Err(Error::InvalidArgument {
+                what: "a batch entry outside its declared key bounds",
+            });
+        }
+        if let Some(prev) = prev_entry
+            && self.key(prev) >= key
+        {
+            return Err(Error::InvalidArgument {
+                what: "a batch not in strictly ascending key order",
+            });
+        }
+        Ok(())
+    }
+
+    /// Rolls back any partial mutations from a failed [`Self::insert_sorted_batch`], restoring
+    /// `self.arena`, `self.index`, `self.len`, and `self.tail` (or returning `keys` to `self.bufs`)
+    /// so `get`, `walk`, and `take_mirror` remain strictly consistent.
+    fn rollback_sorted_batch(
+        &mut self,
+        arena_before: usize,
+        tail_before: usize,
+        direct_run: bool,
+        keys: Vec<Keyed>,
+    ) {
+        if direct_run {
+            self.give_buf(keys);
+        } else {
+            self.tail.truncate(tail_before);
+        }
+        if self.arena.len() == arena_before {
+            return;
+        }
+        self.arena.truncate(arena_before);
+        self.index.clear();
+        self.len = 0;
+        let mut at = 0usize;
+        while at < self.arena.len() {
+            let Ok(entry) = u32::try_from(at) else {
+                break;
+            };
+            let Ok((k, _, _, end)) = read_at(&self.arena, entry) else {
+                break;
+            };
+            let h = hash(k);
+            let arena = &self.arena;
+            if self
+                .index
+                .put(
+                    h,
+                    entry,
+                    |e| self::key(arena, e) == k,
+                    |e| hash(self::key(arena, e)),
+                )
+                .is_none()
+            {
+                self.len = self.len.saturating_add(1);
+            }
+            at = end;
+        }
+    }
+
+    /// Installs a completed direct sorted run into `self.runs` and pays its order debt.
+    fn finish_sorted_run(
+        &mut self,
+        keys: Vec<Keyed>,
+        run_skip: usize,
+        (inserted, order_bound, room): (usize, usize, usize),
+    ) -> usize {
+        let target = level(keys.len());
+        let mut moved = self.ensure_level_room(target);
+        self.runs.push(Run {
+            skip: run_skip,
+            keys,
+        });
+        self.schedule();
+        moved = moved.saturating_add(self.pay_batch_debt(inserted, order_bound, room));
+        moved
     }
 
     /// Finishes any open merge at `target` (cascading through finished merge outputs) so pushing
@@ -1251,6 +1357,10 @@ impl HashMem {
     /// Inserts a strictly ascending, duplicate-free batch of `count` entries (bounded by
     /// `(first_key, last_key)` and worst-case `bytes` arena bytes) visited by `visit`.
     ///
+    /// Strictly atomic on failure: if `visit` returns `Err` or emits a count other than `count`,
+    /// every partial mutation to `arena`, `index`, `len`, and `tail` is rolled back and `first`,
+    /// `skip`, `tail_stale`, `runs`, and `mirror` stay untouched.
+    ///
     /// When `ordered` is true and `count >= 2`, constructs a completed sorted [`Run`] directly in
     /// one linear pass (skipping the tail's radix sort and tie-group merge sort), folds it into
     /// `self.runs` while preserving `MAX_RUNS`, and returns the order-work units moved.
@@ -1264,6 +1374,12 @@ impl HashMem {
         ) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         if count == 0 {
+            let mut reject = |_: &[u8], _: Op, _: &[u8], _: u64| -> Result<(), Error> {
+                Err(Error::InvalidArgument {
+                    what: "a batch with more entries than declared",
+                })
+            };
+            visit(&mut reject)?;
             return Ok(0);
         }
         if first_key > last_key {
@@ -1284,8 +1400,8 @@ impl HashMem {
         }
         let direct_run = ordered && count >= 2;
         let arena_before = self.arena.len();
-        self.widen_prefix_for_sorted(first_key, last_key);
-        let run_skip = self.skip;
+        let tail_before = self.tail.len();
+        let run_skip = self.sorted_batch_skip(first_key, last_key);
         let mut keys = if direct_run {
             self.take_buf(count)
         } else {
@@ -1294,18 +1410,7 @@ impl HashMem {
         let mut prev_entry: Option<u32> = None;
         let mut inserted = 0usize;
         let mut step = |key: &[u8], op: Op, value: &[u8], h: u64| -> Result<(), Error> {
-            if key < first_key || key > last_key {
-                return Err(Error::InvalidArgument {
-                    what: "a batch entry outside its declared key bounds",
-                });
-            }
-            if let Some(prev) = prev_entry
-                && self.key(prev) >= key
-            {
-                return Err(Error::InvalidArgument {
-                    what: "a batch not in strictly ascending key order",
-                });
-            }
+            self.validate_batch_entry((first_key, last_key), (inserted, count), prev_entry, key)?;
             let entry = self.append_entry(key, h, op, value)?;
             prev_entry = Some(entry);
             inserted = inserted.saturating_add(1);
@@ -1321,20 +1426,21 @@ impl HashMem {
             }
             Ok(())
         };
-        let res = visit(&mut step);
-        self.mirror_since(arena_before);
-        if let Err(error) = res {
-            if direct_run {
-                self.give_buf(keys);
+        let res = visit(&mut step).and_then(|()| {
+            if inserted == count {
+                Ok(())
+            } else {
+                Err(Error::InvalidArgument {
+                    what: "a batch whose entry count does not match what was declared",
+                })
             }
+        });
+        if let Err(error) = res {
+            self.rollback_sorted_batch(arena_before, tail_before, direct_run, keys);
             return Err(error);
         }
-        if inserted == 0 {
-            if direct_run {
-                self.give_buf(keys);
-            }
-            return Ok(0);
-        }
+        self.apply_batch_prefix(arena_before, first_key, run_skip, tail_before);
+        self.mirror_since(arena_before);
         if !ordered {
             return Ok(0);
         }
@@ -1342,15 +1448,7 @@ impl HashMem {
         if !direct_run {
             return Ok(self.order_put(inserted, order_bound, room));
         }
-        let target = level(keys.len());
-        let mut moved = self.ensure_level_room(target);
-        self.runs.push(Run {
-            skip: run_skip,
-            keys,
-        });
-        self.schedule();
-        moved = moved.saturating_add(self.pay_batch_debt(inserted, order_bound, room));
-        Ok(moved)
+        Ok(self.finish_sorted_run(keys, run_skip, (inserted, order_bound, room)))
     }
 
     /// Sorts the tail into a run, so a walk sees every entry: what a scan of this memtable asks
@@ -3263,5 +3361,126 @@ mod tests {
             },
         );
         assert!(matches!(dup, Err(Error::InvalidArgument { .. })));
+    }
+
+    fn assert_mem_matches_oracle(m: &mut HashMem, oracle: &BTreeMap<Vec<u8>, (Op, Vec<u8>)>) {
+        assert_eq!(m.len(), oracle.len());
+        let mut val = Vec::new();
+        for (k, (op, expected)) in oracle {
+            assert_eq!(m.get(k, &mut val).unwrap(), Some(*op), "get mismatch on {k:?}");
+            assert_eq!(&val, expected, "value mismatch on {k:?}");
+        }
+        assert!(m.mirrored(), "mirror must remain whole after rollback");
+        let skip = m.skip();
+        let mirror = m.take_mirror().unwrap();
+        assert_eq!(mirror, m.arena);
+        let mut sorter = Sorter::default();
+        assert_eq!(sorter.sort(&mirror, skip).unwrap(), oracle.len());
+        let mut mirror_rows = Vec::new();
+        sorter
+            .each(&mirror, |k, op, v, _| {
+                mirror_rows.push((k.to_vec(), (op, v.to_vec())));
+                Ok(())
+            })
+            .unwrap();
+        m.seal();
+        let mut walked = Vec::new();
+        m.walk(|k, op, v| {
+            walked.push((k.to_vec(), (op, v.to_vec())));
+            Ok(())
+        })
+        .unwrap();
+        let expected: Vec<_> = oracle.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(walked, expected, "walk must match oracle");
+        assert_eq!(mirror_rows, expected, "mirror must match oracle");
+    }
+
+    /// Do: fail `insert_sorted_batch` mid-batch on a fresh mirrored memtable, on a seeded mirrored
+    /// memtable with pre-existing overwritten and deleted keys (both `ordered = true` and
+    /// `ordered = false`), and on count mismatches (`inserted < count`, `inserted > count`,
+    /// `count == 0` with an emitted entry).
+    /// Expect: every failure rolls back atomically with zero split-brain between `get`, `walk`,
+    /// `take_mirror`, `len`, and `skip`.
+    #[test]
+    fn insert_sorted_batch_rolls_back_atomically_on_mid_batch_error_and_count_mismatch() {
+        for ordered in [true, false] {
+            // (a) Fresh mirrored memtable: unsorted 2nd entry after appending 1st entry.
+            let mut fresh = HashMem::new(1 << 16).unwrap();
+            fresh.mirror_into(Vec::new()).unwrap();
+            let err = fresh.insert_sorted_batch((2, 64), (b"a", b"c"), (ordered, 8), |emit| {
+                emit(b"c", Op::Put, b"val_c", hash(b"c"))?;
+                emit(b"a", Op::Put, b"val_a", hash(b"a"))
+            });
+            assert!(matches!(err, Err(Error::InvalidArgument { .. })));
+            let mut probe = Vec::new();
+            assert_eq!(fresh.get(b"c", &mut probe).unwrap(), None);
+            assert_eq!(fresh.bytes(), 0);
+            assert_eq!(fresh.skip(), 0);
+            assert_mem_matches_oracle(&mut fresh, &BTreeMap::new());
+
+            // (b) Seeded memtable with overwritten and deleted keys: mid-batch overwrite + new key
+            // followed by error (unsorted, LimitExceeded, and count mismatches).
+            let mut seeded = HashMem::new(1 << 16).unwrap();
+            seeded.mirror_into(Vec::new()).unwrap();
+            let mut oracle: BTreeMap<Vec<u8>, (Op, Vec<u8>)> = BTreeMap::new();
+            for (k, op, v) in [
+                (&b"b"[..], Op::Put, &b"b1"[..]),
+                (&b"c"[..], Op::Put, &b"old1"[..]),
+                (&b"c"[..], Op::Put, &b"old2"[..]),
+                (&b"d"[..], Op::Delete, &b""[..]),
+            ] {
+                seeded.insert(k, op, v).unwrap();
+                oracle.insert(k.to_vec(), (op, v.to_vec()));
+            }
+            seeded.seal();
+            let before_bytes = seeded.bytes();
+            let before_skip = seeded.skip();
+
+            // Mid-batch unsorted error after adding new key `b"a"` and overwriting `b"c"`.
+            let err = seeded.insert_sorted_batch((3, 96), (b"a", b"z"), (ordered, 8), |emit| {
+                emit(b"a", Op::Put, b"new_a", hash(b"a"))?;
+                emit(b"c", Op::Put, b"new_c", hash(b"c"))?;
+                emit(b"b", Op::Put, b"out_of_order", hash(b"b"))
+            });
+            assert!(matches!(err, Err(Error::InvalidArgument { .. })));
+            assert_eq!(seeded.get(b"a", &mut probe).unwrap(), None);
+            assert_eq!(seeded.bytes(), before_bytes);
+            assert_eq!(seeded.skip(), before_skip);
+
+            // Count mismatch: fewer entries emitted than declared.
+            let fewer = seeded.insert_sorted_batch((3, 96), (b"a", b"c"), (ordered, 8), |emit| {
+                emit(b"a", Op::Put, b"new_a", hash(b"a"))?;
+                emit(b"c", Op::Put, b"new_c", hash(b"c"))
+            });
+            assert!(matches!(fewer, Err(Error::InvalidArgument { .. })));
+            assert_eq!(seeded.get(b"a", &mut probe).unwrap(), None);
+            assert_eq!(seeded.bytes(), before_bytes);
+
+            // Count mismatch: more entries emitted than declared.
+            let more = seeded.insert_sorted_batch((1, 64), (b"a", b"c"), (ordered, 8), |emit| {
+                emit(b"a", Op::Put, b"new_a", hash(b"a"))?;
+                emit(b"c", Op::Put, b"new_c", hash(b"c"))
+            });
+            assert!(matches!(more, Err(Error::InvalidArgument { .. })));
+            assert_eq!(seeded.get(b"a", &mut probe).unwrap(), None);
+            assert_eq!(seeded.bytes(), before_bytes);
+
+            // Count mismatch: count == 0 but visit emits an entry.
+            let extra_zero =
+                seeded.insert_sorted_batch((0, 0), (b"", b""), (ordered, 8), |emit| {
+                    emit(b"a", Op::Put, b"new_a", hash(b"a"))
+                });
+            assert!(matches!(extra_zero, Err(Error::InvalidArgument { .. })));
+            assert_eq!(seeded.bytes(), before_bytes);
+
+            // Count mismatch: count == 2 but visit emits 0 entries.
+            let empty_mismatch =
+                seeded.insert_sorted_batch((2, 64), (b"a", b"c"), (ordered, 8), |_| Ok(()));
+            assert!(matches!(empty_mismatch, Err(Error::InvalidArgument { .. })));
+            assert_eq!(seeded.bytes(), before_bytes);
+            assert_eq!(seeded.skip(), before_skip);
+
+            assert_mem_matches_oracle(&mut seeded, &oracle);
+        }
     }
 }

@@ -489,8 +489,11 @@ fn staged_buffer_reuses_capacity_across_sequential_commits_without_stale_rows() 
     committed.unwrap();
     buffer = returned;
     assert!(
-      buffer.arena.capacity() > 0 && buffer.entries.capacity() > 0,
-      "reused StagedBuffer should keep sub-floor capacity across rounds"
+      buffer.arena.capacity() > 0
+        && buffer.entries.capacity() > 0
+        && !buffer.buckets.is_empty()
+        && buffer.buckets.iter().all(Option::is_none),
+      "reused StagedBuffer should keep sub-floor capacity and zeroed buckets across rounds"
     );
     assert!(buffer.entries.is_empty() && buffer.arena.is_empty());
   }
@@ -498,4 +501,168 @@ fn staged_buffer_reuses_capacity_across_sequential_commits_without_stale_rows() 
     paged(&mut base, (b"", None), 32),
     model_range(&model, (b"", None))
   );
+}
+
+/// W11-C R1 P2 #1 (`StagedBuffer::ensure_sorted` short NUL-padded key order): Do: stage `<= 8`-byte
+/// and `> 8`-byte keys sharing zero-padded 8-byte prefixes (`""`, `"\0"`, `"\0\0"`, `"a"`,
+/// `"a\0"`, `"a\0\0\0\0\0\0"`, `"a\0\0\0\0\0\0\0"`, `"a\0\0\0\0\0\0\0\0"`, `"a\0\0\0\0\0\0\0x"`)
+/// in strictly descending order over a seeded base, then run bounded/unbounded scans at multiple
+/// limits and commit to base.
+///
+/// Expect: every scan and the committed engine match `BTreeMap` in strict lexicographic order, and
+/// `prepare`/`commit_to_base` never refuses valid writes as out of order.
+#[test]
+fn staged_rows_order_short_nul_padded_keys_identically_to_btree_map() {
+  let mut base = sim_rows_db(29);
+  let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+  base.put(b"a\0", b"base-a0").unwrap();
+  model.insert(b"a\0".to_vec(), b"base-a0".to_vec());
+  base.put(b"b", b"base-b").unwrap();
+  model.insert(b"b".to_vec(), b"base-b".to_vec());
+
+  let descending: &[(&[u8], &[u8])] = &[
+    (b"aa", b"v-aa"),
+    (b"a\0\0\0\0\0\0\0x", b"v-a7x"),
+    (b"a\0\0\0\0\0\0\0\0", b"v-a8"),
+    (b"a\0\0\0\0\0\0\0", b"v-a7"),
+    (b"a\0\0\0\0\0\0", b"v-a6"),
+    (b"a\0", b"v-a1"),
+    (b"a", b"v-a"),
+    (b"\0\0", b"v-00"),
+    (b"\0", b"v-0"),
+    (b"", b"v-empty"),
+  ];
+  let mut staged = StagedRows::new(&mut base, BOUNDS, usize::MAX);
+  for &(key, val) in descending {
+    staged.put(key, val).unwrap();
+    model.insert(key.to_vec(), val.to_vec());
+  }
+
+  let ranges: [(&[u8], Option<&[u8]>); 6] = [
+    (b"", None),
+    (b"", Some(b"\0")),
+    (b"a", Some(b"a\0")),
+    (b"a\0", Some(b"a\0\0\0\0\0\0\0")),
+    (b"a\0\0\0\0\0\0\0", Some(b"a\0\0\0\0\0\0\0x")),
+    (b"\0", Some(b"aa")),
+  ];
+  for limit in [1usize, 2, 16] {
+    for range in ranges {
+      assert_eq!(
+        paged(&mut staged, range, limit),
+        model_range(&model, range),
+        "limit {limit} range {range:?}"
+      );
+    }
+  }
+  staged.commit_to_base().unwrap();
+  assert_eq!(
+    paged(&mut base, (b"", None), 16),
+    model_range(&model, (b"", None))
+  );
+}
+
+/// W11-C R1 P2 #3 (`StagedBuffer` arena bound under multi-key shrink-in-place overwrites): Do:
+/// under a 64 KiB budget, repeatedly stage a 40 KiB payload on 1,500 distinct keys and shrink each
+/// key in place to `b""`, then stage one more 40 KiB key and commit to base.
+///
+/// Expect: arena length stays bounded (`<= 2 * budget`) and arena capacity stays `O(budget)`
+/// across the whole loop, every key reads back its exact value, and `commit_to_base` matches the
+/// `BTreeMap` oracle.
+#[test]
+fn staged_buffer_bounds_arena_under_multi_key_shrink_in_place_overwrites() {
+  let mut base = sim_rows_db(31);
+  let budget = 64 * 1024;
+  let mut staged = StagedRows::new(&mut base, BOUNDS, budget);
+  let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+  let big = vec![0x55u8; 40 * 1024];
+  let mut peak_len = 0usize;
+  let mut peak_cap = 0usize;
+  for idx in 0..1_500u32 {
+    let key = format!("m{idx:05}").into_bytes();
+    staged.put(&key, &big).unwrap();
+    peak_len = peak_len.max(staged.writes.arena.len());
+    peak_cap = peak_cap.max(staged.writes.arena.capacity());
+    staged.put(&key, b"").unwrap();
+    peak_len = peak_len.max(staged.writes.arena.len());
+    peak_cap = peak_cap.max(staged.writes.arena.capacity());
+    model.insert(key, Vec::new());
+  }
+  assert!(
+    peak_len <= budget * 2,
+    "arena len exceeded 2x budget: peak_len={peak_len}, budget={budget}"
+  );
+  assert!(
+    peak_cap <= budget * 4,
+    "arena capacity exceeded 4x budget: peak_cap={peak_cap}, budget={budget}"
+  );
+  staged.put(b"final-large", &big).unwrap();
+  let mut val = Vec::new();
+  assert!(staged.get(b"final-large", &mut val).unwrap());
+  assert_eq!(val, big);
+  assert!(
+    staged.writes.arena.len() <= budget * 2,
+    "stage() must compact when crossing budget with >50% slack (len={})",
+    staged.writes.arena.len()
+  );
+  // Shrink `final-large` to fit `sim_rows_db`'s 4 KiB branch pages before committing to base.
+  staged.put(b"final-large", b"final-ok").unwrap();
+  model.insert(b"final-large".to_vec(), b"final-ok".to_vec());
+  staged.commit_to_base().unwrap();
+  assert_eq!(
+    paged(&mut base, (b"", None), 64),
+    model_range(&model, (b"", None))
+  );
+
+  // Non-vacuity: `stage()` itself compacts when a new key pushes `arena.len()` past `budget` with
+  // >= 50% shrink-in-place waste.
+  let mut stage_base = sim_rows_db(32);
+  let mut stage_only = StagedRows::new(&mut stage_base, BOUNDS, budget);
+  let fifty_kib = vec![0xAAu8; 50 * 1024];
+  stage_only.put(b"k0", &fifty_kib).unwrap();
+  stage_only.put(b"k0", b"").unwrap();
+  assert_eq!(stage_only.writes.arena.len(), 2 + fifty_kib.len());
+  stage_only.put(b"k1", &big).unwrap();
+  assert_eq!(
+    stage_only.writes.arena.len(),
+    2 + 2 + big.len(),
+    "stage() must compact when crossing budget with >= 50% waste"
+  );
+}
+
+/// W11-C R1 P3 (`StagedBuffer::clear_for_reuse` true bucket reuse): Do: commit three rounds of 40
+/// distinct keys each reusing one [`super::StagedBuffer`], recording `buckets.as_ptr()` and
+/// `buckets.capacity()` after round 1.
+///
+/// Expect: rounds 2 and 3 keep the exact same `buckets` allocation pointer and capacity with zero
+/// re-doubling or reallocation while sub-floor, and every bucket slot is `None` after clear.
+#[test]
+fn staged_buffer_reuses_bucket_table_allocation_in_place_across_rounds() {
+  let mut base = sim_rows_db(37);
+  let mut buffer = super::StagedBuffer::default();
+  let mut first_ptr: Option<*const Option<std::num::NonZeroU32>> = None;
+  let mut first_cap = 0usize;
+  for round in 0..3u64 {
+    let mut staged = StagedRows::with_buffer(&mut base, buffer, BOUNDS, usize::MAX);
+    for idx in 0..40u64 {
+      let key = key_of(round * 100 + idx);
+      staged.put(&key, b"val").unwrap();
+    }
+    let (returned, committed) = staged.commit_to_base_with_fold_reuse(|_| Ok(true));
+    committed.unwrap();
+    buffer = returned;
+    assert!(!buffer.buckets.is_empty(), "sub-floor buckets kept live");
+    assert!(buffer.buckets.iter().all(Option::is_none));
+    if let Some(expected_ptr) = first_ptr {
+      assert_eq!(
+        buffer.buckets.as_ptr(),
+        expected_ptr,
+        "buckets allocation must be reused in place on round {round}"
+      );
+      assert_eq!(buffer.buckets.capacity(), first_cap);
+    } else {
+      first_ptr = Some(buffer.buckets.as_ptr());
+      first_cap = buffer.buckets.capacity();
+    }
+  }
 }

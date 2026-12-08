@@ -26,10 +26,10 @@
 //! The buffer counts every staged key and value byte and refuses `LimitExceeded` past its budget,
 //! before the engine changes: the store passes the engine file's allowance (`Sizing::disk`), since
 //! rows past it could not be stored at all. Overwrites reuse their arena slot in place when the
-//! new value fits and compact dead bytes once half the arena is dead past `budget`, so arena RAM
-//! stays strictly bounded even under repeated overwrites of one key. Its pages read exactly as the
-//! engine's do (`ShardDb::scan`): live rows of `[from, end)` in key order, a staged value over the
-//! engine's, a staged deletion hiding the engine's row.
+//! new value fits and compact unused arena bytes once slack reaches half the arena past `budget`,
+//! so arena RAM stays strictly bounded even under repeated or shrink-in-place overwrites. Its pages
+//! read exactly as the engine's do (`ShardDb::scan`): live rows of `[from, end)` in key order, a
+//! staged value over the engine's, a staged deletion hiding the engine's row.
 
 use std::cmp::Ordering;
 use std::iter::Peekable;
@@ -52,8 +52,8 @@ const LOAD_NUMERATOR: usize = 3;
 const LOAD_DENOMINATOR: usize = 4;
 /// Format: bytes packed into a big-endian `u64` sort prefix (`size_of::<u64>()`).
 const PREFIX_BYTES: usize = size_of::<u64>();
-/// Derived: dead-byte compaction ratio denominator (compact overwritten arena bytes once dead
-/// bytes reach half the arena and the arena passes `budget`).
+/// Derived: unused-byte compaction ratio denominator (compact unused arena bytes once slack
+/// reaches half the arena and the arena passes `budget`).
 const COMPACT_DEAD_DIVISOR: usize = 2;
 
 /// Packs up to the first [`PREFIX_BYTES`] bytes of `key` into a big-endian `u64` (zero-padded on
@@ -86,14 +86,6 @@ impl StagedValue {
       Self::Delete => 0,
     }
   }
-
-  /// Arena bytes owned by this value slot (reclaimed into `dead_bytes` when replaced or deleted).
-  fn cap(self) -> usize {
-    match self {
-      Self::Put { cap, .. } => cap,
-      Self::Delete => 0,
-    }
-  }
 }
 
 /// One distinct staged key's descriptor inside [`StagedBuffer`].
@@ -115,7 +107,6 @@ pub(crate) struct StagedBuffer {
   buckets: Vec<Option<NonZeroU32>>,
   sorted: Vec<(u64, u32)>,
   staged_bytes: usize,
-  dead_bytes: usize,
   sorted_dirty: bool,
 }
 
@@ -138,7 +129,6 @@ impl StagedBuffer {
     {
       self.entries = Vec::new();
     }
-    self.buckets.clear();
     if self
       .buckets
       .capacity()
@@ -146,6 +136,8 @@ impl StagedBuffer {
       >= floor
     {
       self.buckets = Vec::new();
+    } else {
+      self.buckets.fill(None);
     }
     self.sorted.clear();
     if self
@@ -157,7 +149,6 @@ impl StagedBuffer {
       self.sorted = Vec::new();
     }
     self.staged_bytes = 0;
-    self.dead_bytes = 0;
     self.sorted_dirty = false;
   }
 
@@ -264,13 +255,14 @@ impl StagedBuffer {
     Ok(())
   }
 
-  /// Compacts dead overwritten bytes out of `self.arena` when dead bytes pass half the arena past
-  /// `budget`, keeping arena memory strictly bounded under repeated overwrites.
+  /// Compacts unused arena bytes out of `self.arena` when slack reaches half the arena past
+  /// `budget`, keeping arena memory strictly bounded under repeated and shrink-in-place overwrites.
   fn maybe_compact_arena(&mut self, budget: usize) {
-    if self.dead_bytes == 0
-      || self.arena.len() <= budget
-      || self.dead_bytes.saturating_mul(COMPACT_DEAD_DIVISOR) < self.arena.len()
-    {
+    if self.arena.len() <= budget {
+      return;
+    }
+    let waste = self.arena.len().saturating_sub(self.staged_bytes);
+    if waste.saturating_mul(COMPACT_DEAD_DIVISOR) < self.arena.len() {
       return;
     }
     let mut fresh = Vec::with_capacity(self.staged_bytes);
@@ -294,7 +286,6 @@ impl StagedBuffer {
       }
     }
     self.arena = fresh;
-    self.dead_bytes = 0;
   }
 
   /// Updates an already-staged entry at `idx`, refusing `LimitExceeded` without mutating when the
@@ -337,8 +328,7 @@ impl StagedBuffer {
           cap,
         }
       }
-      (old, Some(new_bytes)) => {
-        self.dead_bytes = self.dead_bytes.saturating_add(old.cap());
+      (_, Some(new_bytes)) => {
         let offset = self.arena.len();
         self.arena.extend_from_slice(new_bytes);
         StagedValue::Put {
@@ -347,10 +337,7 @@ impl StagedBuffer {
           cap: new_bytes.len(),
         }
       }
-      (old, None) => {
-        self.dead_bytes = self.dead_bytes.saturating_add(old.cap());
-        StagedValue::Delete
-      }
+      (_, None) => StagedValue::Delete,
     };
     if let Some(slot) = self.entries.get_mut(idx) {
       slot.value = next_value;
@@ -408,6 +395,7 @@ impl StagedBuffer {
     Self::put_bucket(&mut self.buckets, idx, hash);
     self.staged_bytes = total;
     self.sorted_dirty = true;
+    self.maybe_compact_arena(budget);
     Ok(())
   }
 
@@ -440,9 +428,7 @@ impl StagedBuffer {
           .get(usize::try_from(b.1).unwrap_or(usize::MAX))
           .and_then(|e| arena.get(e.key_offset..e.key_offset.saturating_add(e.key_len)))
           .unwrap_or(&[]);
-        ka.get(PREFIX_BYTES..)
-          .unwrap_or(&[])
-          .cmp(kb.get(PREFIX_BYTES..).unwrap_or(&[]))
+        ka.cmp(kb)
       })
     });
     self.sorted_dirty = false;

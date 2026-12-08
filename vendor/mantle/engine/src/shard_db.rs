@@ -2882,11 +2882,14 @@ impl<F: BlockFile> ShardDb<F> {
             Prepared::Empty => Ok(()),
             Prepared::Memtable { bytes, len } => self.insert_batch(writes, (len, bytes)),
             Prepared::Branch(branch) => {
-                if let Some(records) = self.records.as_mut() {
-                    writes.visit(|key, _, h| {
+                if let Some(records) = self.records.as_mut()
+                    && let Err(error) = writes.visit(|key, _, h| {
                         records.invalidate(key, h);
                         Ok(())
-                    })?;
+                    })
+                {
+                    branch.release_extents(&mut self.store)?;
+                    return Err(error);
                 }
                 self.give_back_kept();
                 self.kept_whole = false;
@@ -2915,7 +2918,9 @@ impl<F: BlockFile> ShardDb<F> {
             });
         }
         let Some((first_key, last_key)) = writes.bounds() else {
-            return Ok(());
+            return Err(Error::InvalidArgument {
+                what: "a batch whose bounds do not match its length",
+            });
         };
         let t = self.timed.then(std::time::Instant::now);
         let ordered = self.order_paced || !self.mem.mirrored();
@@ -9807,6 +9812,91 @@ mod batch_tests {
         let prepared = db.prepare_sorted_batch(&valid).unwrap();
         assert!(matches!(
             db.commit_sorted_batch(prepared, &other),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert_eq!(rows(&mut db), before);
+    }
+
+    /// Do: prepare a `Prepared::Branch` batch with the record cache enabled, then fail `visit`
+    /// during `commit_sorted_batch` record-cache invalidation.
+    /// Expect: `commit_sorted_batch` returns the visit error, leaves existing rows unchanged, and
+    /// releases every extent owned by the branch (`check_references` passes).
+    #[test]
+    fn commit_sorted_batch_releases_branch_extents_on_visit_error() {
+        struct FailOnThirdVisit {
+            entries: Vec<(Vec<u8>, Option<Vec<u8>>, u64)>,
+            calls: std::cell::Cell<usize>,
+        }
+        impl SortedBatch for FailOnThirdVisit {
+            fn len(&self) -> usize {
+                self.entries.len()
+            }
+            fn bounds(&self) -> Option<(&[u8], &[u8])> {
+                let first = self.entries.first()?.0.as_slice();
+                let last = self.entries.last()?.0.as_slice();
+                Some((first, last))
+            }
+            fn visit<'a>(
+                &'a self,
+                mut emit: impl FnMut(&'a [u8], Option<&'a [u8]>, u64) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                let n = self.calls.get();
+                self.calls.set(n.saturating_add(1));
+                if n >= 2 {
+                    return Err(Error::InvalidArgument {
+                        what: "simulated visit failure during commit",
+                    });
+                }
+                for (k, v, h) in &self.entries {
+                    emit(k.as_slice(), v.as_deref(), *h)?;
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        db.set_record_cache(64 * 1024);
+        db.put(b"seed", b"1").unwrap();
+        let before = rows(&mut db);
+
+        let large_map = puts("branch", 350, 40);
+        let batch = FailOnThirdVisit {
+            entries: large_map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone(), key_hash(k)))
+                .collect(),
+            calls: std::cell::Cell::new(0),
+        };
+        let prepared = db.prepare_sorted_batch(&batch).unwrap();
+        assert!(matches!(
+            db.commit_sorted_batch(prepared, &batch),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert_eq!(rows(&mut db), before);
+        db.check_references().unwrap();
+
+        // Non-empty `Prepared::Memtable` committed with a batch reporting `bounds() == None` must
+        // be refused rather than silently returning `Ok(())`.
+        struct NoBoundsBatch(usize);
+        impl SortedBatch for NoBoundsBatch {
+            fn len(&self) -> usize {
+                self.0
+            }
+            fn bounds(&self) -> Option<(&[u8], &[u8])> {
+                None
+            }
+            fn visit<'a>(
+                &'a self,
+                _emit: impl FnMut(&'a [u8], Option<&'a [u8]>, u64) -> Result<(), Error>,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        let small = SliceBatch::from_map(&puts("nb", 2, 8));
+        let prepared_mem = db.prepare_sorted_batch(&small).unwrap();
+        assert!(matches!(
+            db.commit_sorted_batch(prepared_mem, &NoBoundsBatch(2)),
             Err(Error::InvalidArgument { .. })
         ));
         assert_eq!(rows(&mut db), before);
