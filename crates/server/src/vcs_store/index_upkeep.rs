@@ -47,6 +47,9 @@ pub(crate) const STEPS: &str = "vcs_store.index_upkeep.steps";
 /// Counter: a merge given up (a fork came to share its runs) or refused by the store (past its room); nothing changed.
 /// Format: a counter name.
 pub(crate) const GIVEN_UP: &str = "vcs_store.index_upkeep.given_up";
+/// Counter: background upkeep task paused event-driven behind an active interactive foreground
+/// turn (`foreground_gate`). Format: a counter name.
+pub(crate) const DEFERRED: &str = "vcs_store.index_upkeep.deferred";
 
 /// The merges under way, by the repository's key.
 #[derive(Debug, Default)]
@@ -123,13 +126,23 @@ fn begin(state: &mut ShardState, id: RepositoryId, runs: usize) {
   }
 }
 
-/// Drives repository `id`'s merge a slice at a time, yielding between slices, until it ends.
+/// Drives repository `id`'s merge a slice at a time, parking event-driven whenever an interactive
+/// VCS foreground turn is active on this shard and yielding between slices until the merge ends.
 async fn drive(id: RepositoryId) {
-  while crate::state::with_state_counted(|state| {
-    let budget = slates_rt::futures::step_budget_ns().unwrap_or(0);
-    slice(state, id, budget)
-  }) == Some(true)
-  {
+  loop {
+    if super::foreground_gate::wait_idle().await {
+      let _ = crate::state::with_state_counted(|state| state.count(DEFERRED, 1));
+    }
+    let more = crate::state::with_state_counted(|state| {
+      if super::foreground_gate::is_active() {
+        return true;
+      }
+      let budget = slates_rt::futures::step_budget_ns().unwrap_or(0);
+      slice(state, id, budget)
+    });
+    if more != Some(true) {
+      return;
+    }
     slates_rt::futures::yield_now().await;
   }
 }
@@ -157,7 +170,7 @@ pub(crate) fn slice(state: &mut ShardState, id: RepositoryId, budget_ns: u64) ->
     match stepped {
       Some(Ok(MergeStep::More)) => {
         state.vcs_stores.index_upkeep.0.insert(id, job);
-        if now.saturating_sub(began) >= budget_ns {
+        if slates_rt::futures::others_waiting() || now.saturating_sub(began) >= budget_ns {
           return true;
         }
       }

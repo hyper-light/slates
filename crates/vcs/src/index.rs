@@ -587,13 +587,22 @@ fn tail_cost(key: &[u8], body: &[u8]) -> Result<u64, IndexRefused> {
   Ok(u64::try_from(bytes).map_err(|_| TableRefused::TooLarge)?)
 }
 
-/// Takes one hold of each content, or none: a refusal gives back the holds taken before it.
+/// Takes one hold of each content, or none: groups consecutive identical identities into a single
+/// [`ContentStore::hold_n`] call and gives back every earlier run on refusal.
 fn hold_all(store: &mut ContentStore, contents: &[ContentId]) -> Result<(), IndexRefused> {
-  for (taken, content) in contents.iter().enumerate() {
-    if let Err(refused) = store.hold(content) {
-      give_back(store, contents.get(..taken).unwrap_or_default())?;
+  let mut index = 0_usize;
+  while let Some(&first) = contents.get(index) {
+    let mut end = index.saturating_add(1);
+    while contents.get(end) == Some(&first) {
+      end = end.saturating_add(1);
+    }
+    let count =
+      u64::try_from(end.saturating_sub(index)).map_err(|_| ContentRefused::CountExhausted)?;
+    if let Err(refused) = store.hold_n(&first, count) {
+      give_back(store, contents.get(..index).unwrap_or_default())?;
       return Err(refused.into());
     }
+    index = end;
   }
   Ok(())
 }

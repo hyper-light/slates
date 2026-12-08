@@ -286,6 +286,157 @@ impl<B> Hashed<B> {
   }
 }
 
+/// Streaming, non-forgeable plain-BLAKE3 assembler for one window's bytes arriving in bounded
+/// pieces (such as `slates-store` 64 KiB pieces covering a 256 KiB content window).
+///
+/// Owns its backing buffer privately inside `slates-vcs`, hashing each contiguous prefix as soon
+/// as pieces land while bytes remain L1-hot and overlapping hashing with store I/O. Already-hashed
+/// prefixes are strictly immutable and overlapping or out-of-bounds writes are refused, so
+/// [`HashedWindowBuilder::finish`] guarantees the returned [`Hashed<Vec<u8>>`] equals
+/// `Hashed::of(bytes)` bit-for-bit.
+#[derive(Debug)]
+pub struct HashedWindowBuilder {
+  bytes: Vec<u8>,
+  hashed_to: usize,
+  /// Sorted, non-overlapping written spans strictly past `hashed_to` awaiting earlier pieces.
+  pending: Vec<(usize, usize)>,
+  hasher: blake3::Hasher,
+}
+
+impl HashedWindowBuilder {
+  /// Reserves an exact `len`-byte buffer for streaming window assembly; returns `None` on OOM.
+  pub fn try_new(len: usize) -> Option<Self> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    Some(Self {
+      bytes,
+      hashed_to: 0,
+      pending: Vec::new(),
+      hasher: blake3::Hasher::new(),
+    })
+  }
+
+  /// Writes `src` into `offset..offset + src.len()`, immediately hashing any newly contiguous
+  /// prefix starting at `hashed_to`. Returns `false` (leaving state unchanged) if the range is
+  /// out of bounds, touches already-hashed bytes, or overlaps an earlier pending span.
+  pub fn write_at(&mut self, offset: usize, src: &[u8]) -> bool {
+    if src.is_empty() {
+      return offset <= self.bytes.len();
+    }
+    let Some(end) = offset.checked_add(src.len()) else {
+      return false;
+    };
+    if offset < self.hashed_to || end > self.bytes.len() {
+      return false;
+    }
+    if offset == self.hashed_to {
+      return self.write_contiguous(offset, end, src);
+    }
+    self.write_pending(offset, end, src)
+  }
+
+  /// Copies `src` directly at the contiguous frontier `offset == self.hashed_to` and drains any
+  /// immediately following pending spans.
+  fn write_contiguous(&mut self, offset: usize, end: usize, src: &[u8]) -> bool {
+    if self.pending.first().is_some_and(|&(start, _)| end > start) {
+      return false;
+    }
+    let Some(dst) = self.bytes.get_mut(offset..end) else {
+      return false;
+    };
+    dst.copy_from_slice(src);
+    self.hasher.update(src);
+    self.hashed_to = end;
+    self.drain_pending();
+    true
+  }
+
+  /// Records an out-of-order span past `self.hashed_to`, rejecting any overlap with existing spans.
+  fn write_pending(&mut self, offset: usize, end: usize, src: &[u8]) -> bool {
+    let pos = self.pending.partition_point(|&(start, _)| start < offset);
+    let overlaps_prev = pos
+      .checked_sub(1)
+      .and_then(|prev| self.pending.get(prev))
+      .is_some_and(|&(_, prev_end)| prev_end > offset);
+    let overlaps_next = self
+      .pending
+      .get(pos)
+      .is_some_and(|&(next_start, _)| end > next_start);
+    if overlaps_prev || overlaps_next {
+      return false;
+    }
+    let Some(dst) = self.bytes.get_mut(offset..end) else {
+      return false;
+    };
+    dst.copy_from_slice(src);
+    self.pending.insert(pos, (offset, end));
+    true
+  }
+
+  /// Hashes any leading pending spans that now connect contiguously to `self.hashed_to`.
+  fn drain_pending(&mut self) {
+    while self
+      .pending
+      .first()
+      .is_some_and(|&(start, _)| start == self.hashed_to)
+    {
+      let (start, end) = self.pending.remove(0);
+      if let Some(slice) = self.bytes.get(start..end) {
+        self.hasher.update(slice);
+        self.hashed_to = end;
+      }
+    }
+  }
+
+  /// Truncates the unhashed tail to `new_len` (used when a pipelined read observes a short piece
+  /// and switches to sequential [`Self::push_tail`]). Refuses if `new_len` cuts into already-hashed
+  /// bytes, exceeds `bytes.len()`, or splits an existing pending span.
+  pub fn truncate_unhashed(&mut self, new_len: usize) -> bool {
+    if new_len < self.hashed_to || new_len > self.bytes.len() {
+      return false;
+    }
+    if self
+      .pending
+      .iter()
+      .any(|&(start, end)| start < new_len && end > new_len)
+    {
+      return false;
+    }
+    self.pending.retain(|&(_, end)| end <= new_len);
+    self.bytes.truncate(new_len);
+    true
+  }
+
+  /// Appends `src` after all preceding bytes are already written and hashed (`pending.is_empty()`
+  /// and `hashed_to == bytes.len()`), hashing `src` immediately.
+  pub fn push_tail(&mut self, src: &[u8]) -> bool {
+    if !self.pending.is_empty() || self.hashed_to != self.bytes.len() {
+      return false;
+    }
+    let Some(next) = self.hashed_to.checked_add(src.len()) else {
+      return false;
+    };
+    self.bytes.extend_from_slice(src);
+    self.hasher.update(src);
+    self.hashed_to = next;
+    true
+  }
+
+  /// Finalizes the assembled window into [`Hashed<Vec<u8>>`] once every byte `0..len` has been
+  /// written and hashed in order; returns `None` if any gap remains.
+  pub fn finish(self) -> Option<Hashed<Vec<u8>>> {
+    if !self.pending.is_empty() || self.hashed_to != self.bytes.len() {
+      return None;
+    }
+    let identity = ContentId(*self.hasher.finalize().as_bytes());
+    Some(Hashed {
+      bytes: self.bytes,
+      identity,
+    })
+  }
+}
+
 /// Format: two child chaining values combined per parent compression in BLAKE3's binary tree.
 const BLAKE3_PAIR: usize = 2;
 
@@ -1156,6 +1307,11 @@ pub struct ContentCounters {
   /// Full aligned windows kept directly in [`ContentStore::put_window`] without copying through
   /// `writing.pending`.
   pub direct_window_writes: u64,
+  /// Multi-holder updates applied in a single lookup through [`ContentStore::hold_n`] (`count > 1`).
+  pub batched_holds: u64,
+  /// Let-go windows brought back via [`ContentStore::bring_back_hashed`] with a streaming
+  /// pre-verified [`Hashed`] digest.
+  pub hashed_bring_backs: u64,
 }
 
 /// What a put did: the content's identity, and whether its bytes were stored new or were held already.
@@ -2139,8 +2295,8 @@ impl ContentStore {
 
   /// Keeps an index's tables ([`crate::index`]) as one step: each is held once more, stored new or found held already,
   /// in place of `discharged` bytes a structure beside the store charged and now gives back, and with `charged` bytes
-  /// it charges now. Every table is checked against the window and the whole step against the budget before anything
-  /// changes: refused, nothing changed.
+  /// it charges now. Every table is checked against the window, hashed once, and admitted against the budget before
+  /// anything changes: refused, nothing changed.
   pub fn put_tables(
     &mut self,
     tables: &[&[u8]],
@@ -2151,40 +2307,109 @@ impl ContentStore {
       .charged_bytes
       .checked_sub(discharged)
       .ok_or(ContentRefused::NotCharged)?;
-    let mut counted: BTreeSet<ContentId> = BTreeSet::new();
-    let mut need = charged;
-    for table in tables {
-      self.within_window(table.len())?;
-      let identity = ContentId::named(Form::Table, table);
-      if let Some(held) = self.entries.get(&identity) {
-        held
-          .holders
-          .checked_add(1)
-          .ok_or(ContentRefused::CountExhausted)?;
-      } else if counted.insert(identity) {
-        need = need
-          .checked_add(width(table.len())?)
-          .ok_or(ContentRefused::CountExhausted)?;
-      }
-    }
-    self.admit(need, discharged)?;
-    self.charged_bytes = left_charged
+    let next_charged = left_charged
       .checked_add(charged)
       .ok_or(ContentRefused::CountExhausted)?;
+    if let [table] = tables {
+      return self.put_one_table(table, (discharged, charged, next_charged));
+    }
+    let (ids, need) = self.plan_tables(tables, charged)?;
+    self.admit(need, discharged)?;
+    self.charged_bytes = next_charged;
     let mut stored = Vec::with_capacity(tables.len());
-    for table in tables {
-      stored.push(self.keep_admitted(Form::Table, table)?);
+    for (identity, table) in ids.into_iter().zip(tables) {
+      stored.push(self.keep_admitted_with_id(identity, Form::Table, table)?);
     }
     Ok(stored)
   }
 
-  /// [`ContentStore::keep`] for bytes whose room was admitted already.
-  fn keep_admitted(&mut self, form: Form, bytes: &[u8]) -> Result<Stored, ContentRefused> {
-    let identity = ContentId::named(form, bytes);
+  /// Zero-collection fast path of [`Self::put_tables`] for a single table (the steady-state path
+  /// of `SortedRunBuilder::flush_table`, `Index::seal_step`, and `Index::merge_step`): hashes
+  /// `table` once, checks `is_away` and holder overflow, admits, and keeps.
+  fn put_one_table(
+    &mut self,
+    table: &[u8],
+    (discharged, charged, next_charged): (u64, u64, u64),
+  ) -> Result<Vec<Stored>, ContentRefused> {
+    self.within_window(table.len())?;
+    let identity = ContentId::named(Form::Table, table);
+    let table_need = match self.entries.get(&identity) {
+      Some(held) => {
+        held
+          .holders
+          .checked_add(1)
+          .ok_or(ContentRefused::CountExhausted)?;
+        if matches!(held.kept, Kept::Away { .. }) {
+          width(table.len())?
+        } else {
+          0
+        }
+      }
+      None => width(table.len())?,
+    };
+    let need = charged
+      .checked_add(table_need)
+      .ok_or(ContentRefused::CountExhausted)?;
+    self.admit(need, discharged)?;
+    self.charged_bytes = next_charged;
+    let put = self.keep_admitted_with_id(identity, Form::Table, table)?;
+    Ok(vec![put])
+  }
+
+  /// Validates every table in `tables`, hashes each once, accounts for duplicate identities (both
+  /// new bytes and cumulative holder overflow) plus any away entries, and returns `(ids, need)`.
+  fn plan_tables(
+    &self,
+    tables: &[&[u8]],
+    charged: u64,
+  ) -> Result<(Vec<ContentId>, u64), ContentRefused> {
+    let mut ids = Vec::with_capacity(tables.len());
+    let mut counts: BTreeMap<ContentId, (u64, usize)> = BTreeMap::new();
+    for table in tables {
+      self.within_window(table.len())?;
+      let identity = ContentId::named(Form::Table, table);
+      ids.push(identity);
+      let entry = counts.entry(identity).or_insert((0, table.len()));
+      entry.0 = entry
+        .0
+        .checked_add(1)
+        .ok_or(ContentRefused::CountExhausted)?;
+    }
+    let mut need = charged;
+    for (identity, (count, len)) in counts {
+      let extra = match self.entries.get(&identity) {
+        Some(held) => {
+          held
+            .holders
+            .checked_add(count)
+            .ok_or(ContentRefused::CountExhausted)?;
+          if matches!(held.kept, Kept::Away { .. }) {
+            width(len)?
+          } else {
+            0
+          }
+        }
+        None => width(len)?,
+      };
+      need = need
+        .checked_add(extra)
+        .ok_or(ContentRefused::CountExhausted)?;
+    }
+    Ok((ids, need))
+  }
+
+  /// [`ContentStore::keep_with_id`] for bytes whose room was admitted already and whose `identity`
+  /// was computed once in [`Self::put_tables`].
+  fn keep_admitted_with_id(
+    &mut self,
+    identity: ContentId,
+    form: Form,
+    bytes: &[u8],
+  ) -> Result<Stored, ContentRefused> {
     if self.entries.contains_key(&identity) {
       // A window let go is brought back by its own bytes put again (A-724 piece 4).
       if self.is_away(&identity) {
-        self.bring_back(&identity, bytes)?;
+        self.bring_back_verified(&identity, bytes)?;
       }
       self.hold(&identity)?;
       self.counters.deduplicated = self.counters.deduplicated.saturating_add(1);
@@ -2202,6 +2427,13 @@ impl ContentStore {
 
   /// Counts one more holder of the content `identity` names.
   pub fn hold(&mut self, identity: &ContentId) -> Result<(), ContentRefused> {
+    self.hold_n(identity, 1)
+  }
+
+  /// Counts `count` more holders of the content `identity` names in a single lookup. Refuses
+  /// `NotHeld` if absent or `CountExhausted` if `holders + count > u64::MAX`, leaving state
+  /// unchanged.
+  pub fn hold_n(&mut self, identity: &ContentId, count: u64) -> Result<(), ContentRefused> {
     let identity = &self.resolve(identity);
     let held = self
       .entries
@@ -2209,8 +2441,11 @@ impl ContentStore {
       .ok_or(ContentRefused::NotHeld)?;
     held.holders = held
       .holders
-      .checked_add(1)
+      .checked_add(count)
       .ok_or(ContentRefused::CountExhausted)?;
+    if count > 1 {
+      self.counters.batched_holds = self.counters.batched_holds.saturating_add(1);
+    }
     Ok(())
   }
 
@@ -2753,22 +2988,46 @@ impl ContentStore {
     self.bring_back_checked(identity, (len, number), bytes)
   }
 
+  /// [`ContentStore::bring_back`] for bytes already hashed inside `slates-vcs` ([`Hashed::of`] or
+  /// [`HashedWindowBuilder::finish`]): checks length, away state, and exact plain-BLAKE3 identity
+  /// equality without re-hashing `hashed.bytes()` on the owner shard.
+  pub fn bring_back_hashed(
+    &mut self,
+    identity: &ContentId,
+    hashed: Hashed<&[u8]>,
+  ) -> Result<(), ContentRefused> {
+    let resolved = self.resolve(identity);
+    let (len, number) = match self.entries.get(&resolved).map(|held| &held.kept) {
+      Some(Kept::Away { len, number }) => (*len, *number),
+      _ => return Err(ContentRefused::NotHeld),
+    };
+    if hashed.bytes.len() != len || hashed.identity != resolved {
+      return Err(ContentRefused::NotHeld);
+    }
+    self.bring_back_checked(resolved, (len, number), hashed.bytes)?;
+    self.counters.hashed_bring_backs = self.counters.hashed_bring_backs.saturating_add(1);
+    Ok(())
+  }
+
   /// [`ContentStore::bring_back`] when `identity` was already computed as `ContentId::of(bytes)`
-  /// inside `slates-vcs`: checks length and away state without re-hashing `bytes`.
+  /// inside `slates-vcs`: checks length, resolution, and away state without re-hashing `bytes`.
   fn bring_back_verified(
     &mut self,
     identity: &ContentId,
     bytes: &[u8],
   ) -> Result<(), ContentRefused> {
-    let identity = self.resolve(identity);
-    let (len, number) = match self.entries.get(&identity).map(|held| &held.kept) {
+    let resolved = self.resolve(identity);
+    if resolved != *identity {
+      return Err(ContentRefused::NotHeld);
+    }
+    let (len, number) = match self.entries.get(&resolved).map(|held| &held.kept) {
       Some(Kept::Away { len, number }) => (*len, *number),
       _ => return Err(ContentRefused::NotHeld),
     };
     if bytes.len() != len {
       return Err(ContentRefused::NotHeld);
     }
-    self.bring_back_checked(identity, (len, number), bytes)
+    self.bring_back_checked(resolved, (len, number), bytes)
   }
 
   /// Inserts verified `bytes` back into storage for an away window `(len, number)`.
@@ -2842,7 +3101,7 @@ impl ContentStore {
     for piece in bytes.chunks(self.window.get()) {
       let window = ContentId::of(piece);
       if self.is_away(&window) {
-        self.bring_back(&window, piece)?;
+        self.bring_back_verified(&window, piece)?;
         back = back.saturating_add(1);
       }
     }
@@ -6160,5 +6419,209 @@ mod tests {
       }
     }
     assert_parallel_window_hasher_hostile_rejections();
+  }
+
+  /// W11-A (`tests-assert-behaviour`): verifies `ContentStore::hold_n` (0, 1, N, `NotHeld`, and
+  /// `CountExhausted` with zero state mutation) and `batched_holds` non-vacuity counter.
+  #[test]
+  fn w11a_hold_n_batches_holders_and_refuses_overflow_or_missing_cleanly() {
+    let mut store = ContentStore::new(4096, 256).unwrap();
+    let id = store.put(b"batch-hold-payload").unwrap();
+    let missing = ContentId::of(b"absent-payload");
+    assert_eq!(store.hold_n(&missing, 0), Err(ContentRefused::NotHeld));
+    assert_eq!(store.hold_n(&missing, 5), Err(ContentRefused::NotHeld));
+    store.hold_n(&id, 0).unwrap();
+    assert_eq!((store.holders(&id), store.counters().batched_holds), (1, 0));
+    store.hold_n(&id, 1).unwrap();
+    assert_eq!((store.holders(&id), store.counters().batched_holds), (2, 0));
+    store.hold_n(&id, 42).unwrap();
+    assert_eq!(
+      (store.holders(&id), store.counters().batched_holds),
+      (44, 1)
+    );
+    assert_eq!(
+      store.hold_n(&id, u64::MAX - 43),
+      Err(ContentRefused::CountExhausted)
+    );
+    assert_eq!(
+      (store.holders(&id), store.counters().batched_holds),
+      (44, 1)
+    );
+    store.hold_n(&id, u64::MAX - 44).unwrap();
+    assert_eq!(store.holders(&id), u64::MAX);
+    assert_eq!(store.hold(&id), Err(ContentRefused::CountExhausted));
+  }
+
+  /// W11-A (`tests-assert-behaviour`): verifies `ContentStore::put_tables` single-table fast path,
+  /// multi-table duplicate deduplication, and atomic `CountExhausted` refusal when duplicate tables
+  /// in one batch would cumulatively overflow `holders` (zero partial mutation).
+  #[test]
+  fn w11a_put_tables_handles_single_duplicate_and_overflow_atomically() {
+    let mut store = ContentStore::new(4096, 256).unwrap();
+    store.charge(20).unwrap();
+    let t1 = b"table-one-bytes";
+    let t2 = b"table-two-bytes";
+    let single = store.put_tables(&[t1.as_slice()], 10, 4).unwrap();
+    let id1 = single[0].identity;
+    assert_eq!(
+      (
+        single.len(),
+        single[0].fresh,
+        id1,
+        store.holders(&id1),
+        store.charged()
+      ),
+      (1, true, ContentId::named(Form::Table, t1), 1, 14)
+    );
+
+    // Duplicate new table `t2` alongside existing `t1`: `t2` counted once for budget, held twice.
+    let batch = store
+      .put_tables(&[t2.as_slice(), t1.as_slice(), t2.as_slice()], 4, 2)
+      .unwrap();
+    assert_eq!(
+      (
+        batch[0].fresh,
+        batch[1].fresh,
+        batch[2].fresh,
+        store.holders(&batch[0].identity),
+        store.holders(&id1),
+        store.charged(),
+      ),
+      (true, false, false, 2, 2, 12)
+    );
+
+    // Push `t1`'s holders to `u64::MAX - 1`: a batch naming `t1` twice must refuse CountExhausted
+    // before mutating `charged_bytes` or any table's holder count.
+    store.hold_n(&id1, u64::MAX - 3).unwrap();
+    let before = (
+      store.used(),
+      store.charged(),
+      store.holders(&id1),
+      store.counters().deduplicated,
+    );
+    assert_eq!(
+      store.put_tables(&[t1.as_slice(), t1.as_slice()], 2, 5),
+      Err(ContentRefused::CountExhausted)
+    );
+    assert_eq!(
+      (
+        store.used(),
+        store.charged(),
+        store.holders(&id1),
+        store.counters().deduplicated,
+      ),
+      before
+    );
+  }
+
+  /// W11-A (`tests-assert-behaviour`): verifies `HashedWindowBuilder` in-order, out-of-order,
+  /// short-read truncate + `push_tail`, and hostile overlap/incomplete rejection.
+  #[test]
+  fn w11a_hashed_window_builder_streams_ordered_out_of_order_and_short_reads() {
+    let payload = patterned(4 * 64 + 19);
+    let expected = Hashed::of(payload.clone());
+
+    // In-order pieces.
+    let mut in_order = HashedWindowBuilder::try_new(payload.len()).unwrap();
+    for (idx, chunk) in payload.chunks(64).enumerate() {
+      assert!(in_order.write_at(idx * 64, chunk));
+    }
+    assert_eq!(in_order.finish(), Some(expected.clone()));
+
+    // Out-of-order pieces (3, 1, 4, 0, 2) + hostile overlap/mutation rejections.
+    let mut ooo = HashedWindowBuilder::try_new(payload.len()).unwrap();
+    let pieces: Vec<(usize, &[u8])> = payload
+      .chunks(64)
+      .enumerate()
+      .map(|(i, c)| (i * 64, c))
+      .collect();
+    assert_eq!(
+      [
+        ooo.write_at(pieces[3].0, pieces[3].1),
+        ooo.write_at(pieces[3].0 + 1, b"x"),
+        ooo.write_at(pieces[1].0, pieces[1].1),
+        ooo.write_at(pieces[4].0, pieces[4].1),
+        ooo.write_at(pieces[0].0, pieces[0].1),
+        ooo.write_at(0, b"z"),
+        ooo.write_at(64, b"z"),
+        ooo.write_at(pieces[2].0, pieces[2].1),
+      ],
+      [true, false, true, true, true, false, false, true]
+    );
+    assert_eq!(ooo.finish(), Some(expected.clone()));
+
+    // Short-read truncate + sequential `push_tail` and incomplete rejection.
+    let mut short = HashedWindowBuilder::try_new(payload.len()).unwrap();
+    let short_ok = [
+      short.write_at(0, &payload[..64]),
+      short.write_at(64, &payload[64..90]),
+      short.write_at(128, &payload[128..192]),
+      short.truncate_unhashed(50),
+      short.truncate_unhashed(90),
+      short.push_tail(&payload[90..150]),
+      short.push_tail(&payload[150..]),
+    ];
+    let mut incomplete = HashedWindowBuilder::try_new(payload.len()).unwrap();
+    let incomplete_wrote = incomplete.write_at(0, &payload[..64]);
+    assert_eq!(
+      (
+        short_ok,
+        short.finish(),
+        incomplete_wrote,
+        incomplete.finish()
+      ),
+      (
+        [true, true, true, false, true, true, true],
+        Some(expected),
+        true,
+        None
+      )
+    );
+  }
+
+  /// W11-A (`tests-assert-behaviour`): verifies `ContentStore::bring_back_hashed` refuses
+  /// non-away windows, bit-flips, and wrong-length slices, and brings back valid windows while
+  /// moving `hashed_bring_backs` (non-vacuity).
+  #[test]
+  fn w11a_bring_back_hashed_verifies_exact_digest_and_counts_non_vacuity() {
+    let payload = patterned(4 * 64 + 19);
+    let expected = Hashed::of(payload.clone());
+    let mut store = ContentStore::new(4096, 512).unwrap();
+    let id = store.put(&payload).unwrap();
+    let marked = store.mark_landed(&id);
+    let while_present = store.bring_back_hashed(&id, expected.as_ref());
+    store.let_go(&id).unwrap();
+
+    let mut flipped = payload.clone();
+    flipped[100] ^= 0x01;
+    let bad_hash = Hashed::of(flipped);
+    let short_hash = Hashed::of(payload[..payload.len() - 1].to_vec());
+    assert_eq!(
+      (
+        marked,
+        while_present,
+        store.bring_back_hashed(&id, bad_hash.as_ref()),
+        store.bring_back_hashed(&id, short_hash.as_ref()),
+        store.is_away(&id),
+        store.counters().hashed_bring_backs,
+      ),
+      (
+        true,
+        Err(ContentRefused::NotHeld),
+        Err(ContentRefused::NotHeld),
+        Err(ContentRefused::NotHeld),
+        true,
+        0,
+      )
+    );
+    store.bring_back_hashed(&id, expected.as_ref()).unwrap();
+    assert_eq!(
+      (
+        store.is_away(&id),
+        store.counters().hashed_bring_backs,
+        store.bytes_of(&id).as_deref(),
+      ),
+      (false, 1, Some(payload.as_slice()))
+    );
   }
 }

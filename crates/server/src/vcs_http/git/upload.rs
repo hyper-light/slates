@@ -939,6 +939,7 @@ impl<L: StoreLender> Upload<L> {
 
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
   async fn finish_advertise_body(&mut self) -> Result<(), Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
     if !matches!(self.cached, CachedReply::None) || self.try_cached_advertise() {
       return Ok(());
     }
@@ -977,6 +978,7 @@ impl<L: StoreLender> Upload<L> {
 
   /// Resolves `POST /git-upload-pack` via `ls-refs` cache, pack wire cache, remote owner, or live store.
   async fn finish_post_body(&mut self) -> Result<(), Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
     trim_request_buffer(
       &mut self.lender,
       &mut self.request,
@@ -1183,6 +1185,7 @@ impl<L: StoreLender> Upload<L> {
   /// Runs one live owner-shard upload-pack reply turn, teeing raw framed bytes into `pack_capture`
   /// when capturing a cacheable fresh fetch.
   async fn reply_live(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
     let target_bytes = self.live_turn_target_bytes();
     let Self {
       lender,

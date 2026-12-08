@@ -3414,13 +3414,22 @@ fn put_values(
   Ok(values)
 }
 
-/// Holds every one of `ids` in `store`; refused one, gives back those it held and answers the refusal.
+/// Holds every one of `ids` in `store`, batching consecutive identical identities via
+/// [`ContentStore::hold_n`]; refused one, gives back every earlier run and answers the refusal.
 fn hold_all(store: &mut ContentStore, ids: &[ContentId]) -> Result<(), StoreRefused> {
-  for (at, id) in ids.iter().enumerate() {
-    if let Err(refused) = store.hold(id) {
-      let _ = give_back(store, ids.get(..at).unwrap_or_default());
+  let mut index = 0_usize;
+  while let Some(&first) = ids.get(index) {
+    let mut end = index.saturating_add(1);
+    while ids.get(end) == Some(&first) {
+      end = end.saturating_add(1);
+    }
+    let count =
+      u64::try_from(end.saturating_sub(index)).map_err(|_| ContentRefused::CountExhausted)?;
+    if let Err(refused) = store.hold_n(&first, count) {
+      let _ = give_back(store, ids.get(..index).unwrap_or_default());
       return Err(StoreRefused::from(refused));
     }
+    index = end;
   }
   Ok(())
 }

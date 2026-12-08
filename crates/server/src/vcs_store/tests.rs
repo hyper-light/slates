@@ -4052,6 +4052,7 @@ fn seal_pack_push_on_shard(
     packed: None,
     landed: 0,
     attempt: super::homes::AttemptHolds::default(),
+    _foreground: super::foreground_turn(),
   };
   (sealed, pack_id, pack)
 }
@@ -4240,6 +4241,7 @@ fn assert_corrupt_non_away_pack_fails_without_wait(
     packed: None,
     landed: 0,
     attempt: super::homes::AttemptHolds::default(),
+    _foreground: super::foreground_turn(),
   };
   let waits = slates_git::away::Waits::default();
   let mut staging = None;
@@ -5130,4 +5132,245 @@ fn t_w4b_f3_derive_behind_releases_windows_before_parking() {
     "WRITE_PATH_LET_GO non-vacuity counter must move BEFORE derive_behind ends"
   );
   assert!(!due_after, "derive_behind must finish after fork drops");
+}
+
+/// W11-A (`tests-assert-behaviour`, `event-driven`): verifies `ForegroundTurn` nested RAII counts,
+/// drop on early `Err` return, and zero leaked wakers when a parked `wait_idle` future is dropped
+/// (cancelled) before foreground turns end.
+#[test]
+fn t_w11a_foreground_gate_error_cancel_drops_and_waiter_cleanup() {
+  use core::future::Future;
+  use core::task::{Context, Poll, Waker};
+
+  fn nested_error_turn() -> Result<u64, u64> {
+    let _g2 = super::foreground_turn();
+    Err(super::foreground_gate::active_count())
+  }
+
+  let initial = (
+    super::foreground_gate::active_count(),
+    super::foreground_gate::waiter_count(),
+  );
+  let g1 = super::foreground_turn();
+  let after_g1 = super::foreground_gate::active_count();
+  let err_active = nested_error_turn();
+  let after_err = super::foreground_gate::active_count();
+
+  // Poll `wait_idle` while `g1` is held so it registers a waker, then cancel (drop) the future
+  // and assert the waiter slot is reclaimed immediately with zero leaks.
+  let mut parked = Box::pin(super::foreground_gate::wait_idle());
+  let mut cx = Context::from_waker(Waker::noop());
+  let polled = parked.as_mut().poll(&mut cx);
+  let waiters_parked = super::foreground_gate::waiter_count();
+  drop(parked);
+  let waiters_cancelled = super::foreground_gate::waiter_count();
+  drop(g1);
+  assert_eq!(
+    (
+      initial,
+      after_g1,
+      err_active,
+      after_err,
+      polled,
+      waiters_parked,
+      waiters_cancelled,
+      super::foreground_gate::active_count(),
+      super::foreground_gate::waiter_count(),
+    ),
+    ((0, 0), 1, Err(2), 1, Poll::Pending, 1, 0, 0, 0)
+  );
+}
+
+/// W11-A (`tests-assert-behaviour`, `event-driven`): verifies `index_upkeep::drive` parks
+/// event-driven while any shard `ForegroundTurn` is active (taking zero merge steps), then wakes
+/// immediately when the turn drops, increments `DEFERRED` (non-vacuity), and compacts to 1 run.
+#[test]
+fn t_w11a_index_upkeep_drive_parks_on_foreground_turn_and_wakes_on_drop() {
+  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool};
+
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (id, _) = crate::test_store::created(
+        &owner(),
+        (
+          "fg-upkeep",
+          VcsTool::Mercurial,
+          WireFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await;
+      let (steps_before, merged_before, deferred_before) = on_state(|state| {
+        let room = state.store.admittable();
+        super::within_budget(state, room, |stores| {
+          let (content, store) = stores.mercurial(id).expect("hg store");
+          let index = store.index.rows();
+          for batch in 0..4u8 {
+            for at in 0..64u8 {
+              index
+                .insert(
+                  content,
+                  slates_vcs::NewRow {
+                    key: &[b'Z', batch, at],
+                    contents: &[],
+                    payload: &[7; 512],
+                  },
+                )
+                .unwrap();
+            }
+            index.seal_all(content).unwrap();
+          }
+        });
+        (
+          counter_of(state, super::index_upkeep::STEPS),
+          counter_of(state, super::index_upkeep::MERGED),
+          counter_of(state, super::index_upkeep::DEFERRED),
+        )
+      });
+
+      let fg = super::foreground_turn();
+      on_state(|state| super::index_upkeep::looked_up(state, id, 1_000));
+      yield_turns(16).await;
+      let while_active = on_state(|state| {
+        (
+          counter_of(state, super::index_upkeep::STEPS).saturating_sub(steps_before),
+          counter_of(state, super::index_upkeep::MERGED).saturating_sub(merged_before),
+          super::foreground_gate::waiter_count(),
+        )
+      });
+      drop(fg);
+
+      let finished = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::index_upkeep::MERGED) > merged_before
+      })
+      .await;
+      let after = on_state(|state| {
+        let runs = state
+          .vcs_stores
+          .mercurial(id)
+          .map_or(usize::MAX, |(_, store)| {
+            store.index.rows().run_tables().len()
+          });
+        (
+          counter_of(state, super::index_upkeep::DEFERRED).saturating_sub(deferred_before),
+          counter_of(state, super::index_upkeep::MERGED).saturating_sub(merged_before),
+          runs,
+          super::foreground_gate::waiter_count(),
+        )
+      });
+      (while_active, finished, after)
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (
+    (steps_active, merged_active, waiters_active),
+    finished,
+    (deferred, merged, runs, waiters_after),
+  ) = seen;
+  assert_eq!(
+    (steps_active, merged_active),
+    (0, 0),
+    "index_upkeep::drive must take zero steps while a foreground turn is active"
+  );
+  assert!(
+    waiters_active >= 1,
+    "non-vacuity: index_upkeep::drive must be parked in foreground_gate"
+  );
+  assert!(
+    finished,
+    "dropping foreground turn must wake index_upkeep::drive"
+  );
+  assert!(deferred >= 1, "DEFERRED non-vacuity counter must move");
+  assert_eq!((merged, runs, waiters_after), (1, 1, 0));
+}
+
+/// W11-A (`tests-assert-behaviour`, `event-driven`): verifies (1) `git_derive::derive_behind` on
+/// repo A parks event-driven while a foreground fetch (`GitGeneration`) runs on sibling repo B
+/// (zero turns stolen across repos on the same shard) and wakes on repo B's drop; (2) foreground
+/// `git_derive::derive_for_read` is NEVER blocked by an active `ForegroundTurn`.
+#[test]
+fn t_w11a_derive_behind_parks_on_sibling_foreground_and_derive_for_read_never_blocks() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let seen = crate::test_store::run_on_first(
+    &daemon,
+    || async move {
+      let (repo_a, _) = make_repo_with_derivation_due("fg-derive-a").await;
+      let (repo_b, _) = make_repo_with_derivation_due("fg-derive-b").await;
+      let (fork_b, deferred_before) = on_state(|state| {
+        let fork = super::upload::hold_in(state, repo_b, &owner()).expect("fork b");
+        let before = counter_of(state, super::git_derive::BEHIND_DEFERRED);
+        super::git_derive::derive_behind(state, repo_a);
+        (fork, before)
+      });
+      let parked = poll_until(std::time::Duration::from_secs(5), |state| {
+        counter_of(state, super::git_derive::BEHIND_DEFERRED) > deferred_before
+      })
+      .await;
+      yield_turns(16).await;
+      let while_sibling_active = on_state(|state| {
+        (
+          super::git_derive::behind_and_under_way(state, repo_a).0,
+          has_derivations_due(state, repo_a),
+          state.vcs_stores.git_forks.contains_key(&repo_a),
+        )
+      });
+      drop(fork_b);
+      let resumed = poll_until(std::time::Duration::from_secs(5), |state| {
+        !super::git_derive::behind_and_under_way(state, repo_a).0
+      })
+      .await;
+      let due_a_after = on_state(|state| has_derivations_due(state, repo_a));
+
+      // Foreground `derive_for_read` must run to completion even while a `ForegroundTurn` is held.
+      let fg = super::foreground_turn();
+      super::git_derive::derive_for_read(repo_b).await;
+      let fg_still_active = super::foreground_active();
+      let due_b_after = on_state(|state| has_derivations_due(state, repo_b));
+      drop(fg);
+
+      (
+        parked,
+        while_sibling_active,
+        resumed,
+        due_a_after,
+        fg_still_active,
+        due_b_after,
+        super::foreground_gate::waiter_count(),
+      )
+    },
+    std::time::Duration::from_secs(30),
+  );
+  daemon.stop();
+  let (
+    parked,
+    (behind_alive, due_while_active, repo_a_has_fork),
+    resumed,
+    due_a_after,
+    fg_still_active,
+    due_b_after,
+    waiters_after,
+  ) = seen;
+  assert!(parked && resumed);
+  assert!(
+    !repo_a_has_fork,
+    "non-vacuity: repo A had no git_fork; deferral came from sibling repo B's foreground turn"
+  );
+  assert_eq!((behind_alive, due_while_active), (true, true));
+  assert!(
+    !due_a_after,
+    "repo A must finish deriving once repo B drops"
+  );
+  assert!(
+    fg_still_active,
+    "foreground turn stayed held during derive_for_read"
+  );
+  assert!(
+    !due_b_after,
+    "derive_for_read must never block on ForegroundGate"
+  );
+  assert_eq!(waiters_after, 0);
 }

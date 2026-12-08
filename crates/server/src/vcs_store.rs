@@ -107,6 +107,170 @@ pub(crate) mod commits;
 pub(crate) mod durable;
 #[allow(unused_imports)] // `ContentTicket` names the barrier's term for its callers.
 pub(crate) use durable::{BarrierRefused, ContentTicket, content_durable, content_ticket};
+pub(crate) mod foreground_gate {
+  //! Shard-local event-driven foreground gate pausing background VCS maintenance
+  //! (`index_upkeep::drive` and `git_derive::derive_behind`) whenever an interactive VCS
+  //! request turn is active on this shard (R2: zero locks, zero atomics, thread-local
+  //! `RefCell` outside `ShardState` so RAII drops remain sound even while `ShardState` is
+  //! borrowed).
+
+  use core::cell::RefCell;
+  use core::future::poll_fn;
+  use core::task::{Poll, Waker};
+  use std::collections::BTreeMap;
+
+  struct Gate {
+    active: u64,
+    next_waiter: u64,
+    waiters: BTreeMap<u64, Waker>,
+  }
+
+  std::thread_local! {
+    static GATE: RefCell<Gate> = const { RefCell::new(Gate {
+      active: 0,
+      next_waiter: 0,
+      waiters: BTreeMap::new(),
+    }) };
+  }
+
+  /// RAII guard marking one active interactive VCS foreground turn on this shard.
+  /// Dropping the last active guard wakes every parked background maintenance task immediately.
+  #[derive(Debug)]
+  pub(crate) struct ForegroundTurn {
+    held: bool,
+  }
+
+  /// Acquires one foreground turn guard on the current shard thread.
+  pub(crate) fn acquire() -> ForegroundTurn {
+    let held = GATE
+      .try_with(|gate| {
+        if let Ok(mut gate) = gate.try_borrow_mut() {
+          gate.active = gate.active.saturating_add(1);
+          return true;
+        }
+        false
+      })
+      .unwrap_or(false);
+    ForegroundTurn { held }
+  }
+
+  impl Drop for ForegroundTurn {
+    fn drop(&mut self) {
+      if !self.held {
+        return;
+      }
+      self.held = false;
+      let to_wake = GATE
+        .try_with(|gate| {
+          let Ok(mut gate) = gate.try_borrow_mut() else {
+            return BTreeMap::new();
+          };
+          gate.active = gate.active.saturating_sub(1);
+          if gate.active == 0 && !gate.waiters.is_empty() {
+            core::mem::take(&mut gate.waiters)
+          } else {
+            BTreeMap::new()
+          }
+        })
+        .unwrap_or_default();
+      for waker in to_wake.into_values() {
+        waker.wake();
+      }
+    }
+  }
+
+  /// Whether any interactive VCS foreground turn is currently active on this shard.
+  pub(crate) fn is_active() -> bool {
+    GATE
+      .try_with(|gate| gate.try_borrow().is_ok_and(|gate| gate.active > 0))
+      .unwrap_or(false)
+  }
+
+  /// Current active foreground turn count on this shard (unit tests).
+  #[cfg(test)]
+  pub(crate) fn active_count() -> u64 {
+    GATE
+      .try_with(|gate| gate.try_borrow().map_or(0, |gate| gate.active))
+      .unwrap_or(0)
+  }
+
+  /// Current parked waiter count on this shard (unit tests checking cancellation cleanup).
+  #[cfg(test)]
+  pub(crate) fn waiter_count() -> usize {
+    GATE
+      .try_with(|gate| gate.try_borrow().map_or(0, |gate| gate.waiters.len()))
+      .unwrap_or(0)
+  }
+
+  /// Cancellation-safe waiter slot in [`GATE`]: dropping removes any registered waker.
+  #[derive(Default)]
+  pub(crate) struct WaiterRegistration {
+    id: Option<u64>,
+  }
+
+  impl WaiterRegistration {
+    /// Registers or refreshes `waker` while foreground work is active.
+    pub(crate) fn register(&mut self, waker: &Waker) {
+      let _ = GATE.try_with(|gate| {
+        let Ok(mut gate) = gate.try_borrow_mut() else {
+          return;
+        };
+        let id = match self.id {
+          Some(existing) => existing,
+          None => {
+            let allocated = gate.next_waiter;
+            gate.next_waiter = allocated.wrapping_add(1);
+            self.id = Some(allocated);
+            allocated
+          }
+        };
+        gate.waiters.insert(id, waker.clone());
+      });
+    }
+
+    /// Removes any registered waker from [`GATE`].
+    pub(crate) fn clear(&mut self) {
+      let Some(id) = self.id.take() else {
+        return;
+      };
+      let _ = GATE.try_with(|gate| {
+        if let Ok(mut gate) = gate.try_borrow_mut() {
+          gate.waiters.remove(&id);
+        }
+      });
+    }
+  }
+
+  impl Drop for WaiterRegistration {
+    fn drop(&mut self) {
+      self.clear();
+    }
+  }
+
+  /// Parks event-driven until zero interactive foreground turns are active on this shard.
+  /// Returns `true` if the task actually parked at least once (for non-vacuity counting).
+  pub(crate) async fn wait_idle() -> bool {
+    let mut waiter = WaiterRegistration::default();
+    let mut parked = false;
+    poll_fn(|cx| {
+      if !is_active() {
+        waiter.clear();
+        return Poll::Ready(parked);
+      }
+      parked = true;
+      waiter.register(cx.waker());
+      if !is_active() {
+        waiter.clear();
+        return Poll::Ready(parked);
+      }
+      Poll::Pending
+    })
+    .await
+  }
+}
+pub(crate) use foreground_gate::{
+  ForegroundTurn, acquire as foreground_turn, is_active as foreground_active,
+};
 pub(crate) mod git_derive;
 pub(crate) mod git_encode;
 pub(crate) mod git_replay;
@@ -2126,6 +2290,8 @@ pub(crate) struct GitPush {
   push: Push,
   /// The record, as written so far.
   record: RecordWriter,
+  /// Holds the shard's foreground gate while this push is active, pausing background maintenance.
+  _foreground: ForegroundTurn,
 }
 
 /// A git push sealed: what A-635's append commits beside its entry, with the moves that append admits
@@ -2166,6 +2332,8 @@ pub(crate) struct SealedPush {
   /// Its holds in the region and the attempt they are for until its record commits (A-727 (d1a)): made at its homing's
   /// first ask ([`SealedPush::home_owner`]), let go if the push is dropped in flight (`homes::AttemptHolds`).
   attempt: homes::AttemptHolds,
+  /// Holds the shard's foreground gate until this push commits, abandons, or drops.
+  _foreground: ForegroundTurn,
 }
 
 /// Puts a push's names' rows `bytes` into the shard's content store as one content, held for its record (A-724 piece
@@ -2610,6 +2778,7 @@ impl GitPush {
       repository,
       push: Push::new(store.repository.format()),
       record: RecordWriter::default(),
+      _foreground: foreground_turn(),
     })
   }
 
@@ -2923,6 +3092,7 @@ impl SealingPush {
           packed: None,
           landed: 0,
           attempt: homes::AttemptHolds::default(),
+          _foreground: self.push._foreground,
         })))
       }
       Err(refused) => {

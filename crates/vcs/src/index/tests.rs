@@ -1382,3 +1382,85 @@ fn sorted_run_builder_chunked_filter_prep_matches_oracle_and_handles_abort_and_b
   assert_abort_during_and_after_filter_prep();
   assert_budget_shift_invalidates_stale_filter_prep();
 }
+
+/// W11-A (`tests-assert-behaviour`): Do: (1) stream 64 pack-placed rows sharing one `pack`
+/// `ContentId` through `SortedRunBuilder` and assert `ContentStore::counters().batched_holds > 0`,
+/// exact oracle holder counts, and clean deduplication/abort; (2) exercise `hold_all` rollback on
+/// both `NotHeld` and `CountExhausted` after earlier batched runs; (3) push rows whose deferred
+/// `count - 1` holds would overflow `u64::MAX` at flush and assert atomic `CountExhausted` refusal
+/// with zero store mutation.
+#[test]
+fn w11a_sorted_run_builder_batches_holds_and_rolls_back_overflow_atomically() {
+  let mut store = test_store();
+  let pack = store.put(b"w11a-batched-pack").unwrap();
+  let rows = large_filter_rows(pack, 64);
+  let mut streamed = Index::new();
+  let mut builder = SortedRunBuilder::new(u64::try_from(rows.len()).unwrap());
+  push_all(&mut builder, &mut store, &rows);
+  builder.finish_into(&mut streamed, &mut store).unwrap();
+  assert!(
+    store.counters().batched_holds >= 1 && store.holders(&pack) == 1 + 64,
+    "SortedRunBuilder must settle repeated pack holds via hold_n"
+  );
+
+  // `hold_all` rollback on missing id and `CountExhausted` leaves all earlier holders unchanged.
+  let missing = ContentId::of(b"w11a-missing-content");
+  let c2 = store.put(b"w11a-overflow-target").unwrap();
+  store.hold_n(&c2, u64::MAX - 2).unwrap();
+  let before = store.holders(&pack);
+  assert_eq!(
+    (
+      super::hold_all(&mut store, &[pack, pack, pack, missing]),
+      super::hold_all(&mut store, &[pack, pack, c2, c2]),
+      store.holders(&pack),
+      store.holders(&c2),
+    ),
+    (
+      Err(IndexRefused::Content(ContentRefused::NotHeld)),
+      Err(IndexRefused::Content(ContentRefused::CountExhausted)),
+      before,
+      u64::MAX - 1,
+    )
+  );
+
+  // Deferred `SortedRunBuilder` flush refusal when `count - 1` would overflow `c2`: refuses
+  // `CountExhausted` before `put_tables`, leaving `index` empty and `abort` releasing the 1 pin.
+  let mut overflow_builder = SortedRunBuilder::new(2);
+  let c2_holders_before = store.holders(&c2);
+  let used_before = store.used();
+  for (key, payload) in [(b"k0".as_slice(), b"p0".as_slice()), (b"k1", b"p1")] {
+    overflow_builder
+      .push(
+        &mut store,
+        NewRow {
+          key,
+          contents: &[c2],
+          payload,
+        },
+      )
+      .unwrap();
+  }
+  let mut target = Index::new();
+  let refused = overflow_builder.finish_into(&mut target, &mut store);
+  overflow_builder.abort(&mut store).unwrap();
+  let used_after_abort = store.used();
+  streamed.release(&mut store).unwrap();
+  assert_eq!(
+    (
+      refused,
+      target.rows(),
+      target.run_tables().len(),
+      store.holders(&c2),
+      used_after_abort,
+      store.holders(&pack),
+    ),
+    (
+      Err(IndexRefused::Content(ContentRefused::CountExhausted)),
+      0,
+      0,
+      c2_holders_before,
+      used_before,
+      1,
+    )
+  );
+}

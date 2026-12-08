@@ -8,16 +8,14 @@
 //! identical to [`Index::insert`] followed by [`Index::seal_all`].
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
 use crate::content::{ContentId, ContentRefused, ContentStore, Stored};
 use crate::filter::{FilterBuilder, FilterPlan, KeyFilter, KeyHash};
 use crate::table::{TABLE_FRAME_BYTES, TABLE_MAGIC, TableRefused, body_len, compare_keys, row_len};
 
-use super::{
-  FENCE_SLOT_BYTES, Fence, Index, IndexRefused, NewRow, Run, give_back, hold_all, note_all,
-  release_table,
-};
+use super::{FENCE_SLOT_BYTES, Fence, Index, IndexRefused, NewRow, Run, note_all, release_table};
 
 /// Format: bytes of one offset entry and of the row count in a table frame (`crate::table`).
 const WORD_BYTES: usize = size_of::<u64>();
@@ -92,8 +90,10 @@ pub struct SortedRunBuilder {
   has_flushed: bool,
   /// Budget bytes currently charged for the active table's buffered rows.
   buffered_charged: u64,
-  /// Content identities held by the active table's buffered rows.
-  buffered_contents: Vec<ContentId>,
+  /// Run-length encoded `(identity, count)` contents named by the active table's buffered rows.
+  /// Each run acquires 1 pin in `store` when started (verifying existence and keeping the content
+  /// alive) and settles any `count - 1` extra holds via [`ContentStore::hold_n`] on fresh flush.
+  buffered_runs: Vec<(ContentId, u64)>,
   /// Precomputed key hashes of the active table's buffered rows.
   buffered_hashes: Vec<KeyHash>,
   /// Reusable frame buffer assembled before [`ContentStore::put_tables`].
@@ -132,7 +132,7 @@ impl SortedRunBuilder {
       prev_flushed_key: Vec::new(),
       has_flushed: false,
       buffered_charged: 0,
-      buffered_contents: Vec::new(),
+      buffered_runs: Vec::new(),
       buffered_hashes: Vec::new(),
       table_buf: Vec::new(),
       run_fences: Vec::new(),
@@ -258,7 +258,12 @@ impl SortedRunBuilder {
     }
     let entry_start = u64::try_from(self.entries.len()).map_err(|_| TableRefused::TooLarge)?;
     let next_rows = self.rows.checked_add(1).ok_or(TableRefused::TooLarge)?;
-    acquire_row(store, row.contents, valid.row_charge)?;
+    acquire_row_runs(
+      store,
+      &mut self.buffered_runs,
+      row.contents,
+      valid.row_charge,
+    )?;
     self.append_row(
       row,
       RowPlacement {
@@ -320,8 +325,8 @@ impl SortedRunBuilder {
   /// Releases every buffered content hold, buffered charge, flushed table, and fence/filter charge
   /// held by this builder. Goes on past a refusal and answers the first.
   pub fn abort(mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
-    let mut first = give_back(store, &self.buffered_contents);
-    self.buffered_contents.clear();
+    let mut first = release_run_pins(store, &self.buffered_runs);
+    self.buffered_runs.clear();
     let buffered = take(&mut self.buffered_charged);
     if buffered > 0 {
       first = first.and(store.discharge(buffered).map_err(IndexRefused::from));
@@ -401,7 +406,6 @@ impl SortedRunBuilder {
     self.last_key_span = Some((key_start, key_end));
     self.rows = place.next_rows;
     self.buffered_charged = self.buffered_charged.saturating_add(place.row_charge);
-    self.buffered_contents.extend_from_slice(row.contents);
     self.buffered_hashes.push(KeyHash::of(row.key));
   }
 
@@ -466,6 +470,7 @@ impl SortedRunBuilder {
     let last_span = self.last_key_span.ok_or(IndexRefused::LayerMissing)?;
     let last_len = last_span.1.saturating_sub(last_span.0);
     let fence = fence_charge_of(self.first_key.len(), last_len)?;
+    check_deferred_holds(store, &self.buffered_runs)?;
     let (filter_plan, charge) = self.plan_flush_filter(store, fence)?;
     self.encode_table_buf()?;
     if let Some(plan) = filter_plan {
@@ -489,11 +494,7 @@ impl SortedRunBuilder {
     charge: u64,
     (last_start, last_end): (usize, usize),
   ) -> Result<(), IndexRefused> {
-    let given_back = if put.fresh {
-      Ok(())
-    } else {
-      give_back(store, &self.buffered_contents)
-    };
+    let settled = settle_flushed_runs(store, &self.buffered_runs, put.fresh);
     if let Some(filter) = new_filter {
       self.run_filter = Some(filter);
     }
@@ -519,7 +520,7 @@ impl SortedRunBuilder {
     self.run_charged = self.run_charged.saturating_add(charge);
     self.run_deduplicated = self.run_deduplicated.saturating_add(u64::from(!put.fresh));
     self.reset_active_table();
-    given_back
+    settled
   }
 
   /// Clears active-table buffers while retaining their heap capacity for subsequent tables.
@@ -530,25 +531,149 @@ impl SortedRunBuilder {
     self.first_key.clear();
     self.last_key_span = None;
     self.buffered_charged = 0;
-    self.buffered_contents.clear();
+    self.buffered_runs.clear();
     self.buffered_hashes.clear();
   }
 }
 
-/// Acquires holds for `contents` and charges `row_charge`, rolling back holds if charging fails.
-fn acquire_row(
+/// Acquires holds for `contents` (pinning each newly started run once in `store` and batching
+/// consecutive repeats into `buffered_runs` for [`ContentStore::hold_n`] at flush) and charges
+/// `row_charge`, rolling back cleanly on any refusal.
+fn acquire_row_runs(
   store: &mut ContentStore,
+  buffered_runs: &mut Vec<(ContentId, u64)>,
   contents: &[ContentId],
   row_charge: u64,
 ) -> Result<(), IndexRefused> {
-  if !contents.is_empty() {
-    hold_all(store, contents)?;
+  if contents.is_empty() {
+    return store.charge(row_charge).map_err(IndexRefused::from);
+  }
+  if let [single] = contents
+    && let Some((last_id, count)) = buffered_runs.last_mut()
+    && *last_id == *single
+  {
+    let next = count.checked_add(1).ok_or(ContentRefused::CountExhausted)?;
+    store.charge(row_charge)?;
+    *count = next;
+    return Ok(());
+  }
+  acquire_row_runs_general(store, buffered_runs, contents, row_charge)
+}
+
+/// General multi-content run-length hold and charge acquisition with strict rollback.
+fn acquire_row_runs_general(
+  store: &mut ContentStore,
+  buffered_runs: &mut Vec<(ContentId, u64)>,
+  contents: &[ContentId],
+  row_charge: u64,
+) -> Result<(), IndexRefused> {
+  let saved_len = buffered_runs.len();
+  let saved_tail = buffered_runs.last().map(|&(_, count)| count);
+  for &id in contents {
+    if let Some((last_id, count)) = buffered_runs.last_mut()
+      && *last_id == id
+    {
+      let Some(next) = count.checked_add(1) else {
+        rollback_runs(store, buffered_runs, saved_len, saved_tail);
+        return Err(ContentRefused::CountExhausted.into());
+      };
+      *count = next;
+      continue;
+    }
+    if let Err(refused) = store.hold(&id) {
+      rollback_runs(store, buffered_runs, saved_len, saved_tail);
+      return Err(refused.into());
+    }
+    buffered_runs.push((id, 1));
   }
   if let Err(refused) = store.charge(row_charge) {
-    if !contents.is_empty() {
-      give_back(store, contents)?;
-    }
+    rollback_runs(store, buffered_runs, saved_len, saved_tail);
     return Err(refused.into());
   }
   Ok(())
+}
+
+/// Releases every run newly pushed at or past `saved_len` and restores the previous tail count.
+fn rollback_runs(
+  store: &mut ContentStore,
+  buffered_runs: &mut Vec<(ContentId, u64)>,
+  saved_len: usize,
+  saved_tail: Option<u64>,
+) {
+  for (id, _) in buffered_runs.drain(saved_len..) {
+    let _ = store.release(&id);
+  }
+  if let (Some(tail), Some(count)) = (buffered_runs.last_mut(), saved_tail) {
+    tail.1 = count;
+  }
+}
+
+/// Pre-checks that settling all deferred `count - 1` holds in `buffered_runs` cannot overflow any
+/// content's `u64` holder count before [`ContentStore::put_tables`] mutates `store`.
+fn check_deferred_holds(
+  store: &ContentStore,
+  buffered_runs: &[(ContentId, u64)],
+) -> Result<(), IndexRefused> {
+  if let [(id, count)] = buffered_runs {
+    let extra = count.saturating_sub(1);
+    if extra > 0 {
+      store
+        .holders(id)
+        .checked_add(extra)
+        .ok_or(ContentRefused::CountExhausted)?;
+    }
+    return Ok(());
+  }
+  let mut totals: BTreeMap<ContentId, u64> = BTreeMap::new();
+  for &(id, count) in buffered_runs {
+    let extra = count.saturating_sub(1);
+    if extra == 0 {
+      continue;
+    }
+    let root = store.root_of(&id);
+    let slot = totals.entry(root).or_insert(0);
+    *slot = slot
+      .checked_add(extra)
+      .ok_or(ContentRefused::CountExhausted)?;
+  }
+  for (root, extra) in totals {
+    store
+      .holders(&root)
+      .checked_add(extra)
+      .ok_or(ContentRefused::CountExhausted)?;
+  }
+  Ok(())
+}
+
+/// Settles `buffered_runs` once a table flushes: fresh tables acquire the deferred `count - 1`
+/// holds in one [`ContentStore::hold_n`] call per run; deduplicated tables release the single pin
+/// taken per run.
+fn settle_flushed_runs(
+  store: &mut ContentStore,
+  buffered_runs: &[(ContentId, u64)],
+  fresh: bool,
+) -> Result<(), IndexRefused> {
+  if !fresh {
+    return release_run_pins(store, buffered_runs);
+  }
+  let mut first = Ok(());
+  for &(id, count) in buffered_runs {
+    let extra = count.saturating_sub(1);
+    if extra > 0 {
+      first = first.and(store.hold_n(&id, extra).map_err(IndexRefused::from));
+    }
+  }
+  first
+}
+
+/// Releases the single initial hold taken per run in `buffered_runs`, continuing past any refusal.
+fn release_run_pins(
+  store: &mut ContentStore,
+  buffered_runs: &[(ContentId, u64)],
+) -> Result<(), IndexRefused> {
+  let mut first = Ok(());
+  for &(id, _) in buffered_runs {
+    first = first.and(store.release(&id).map(drop).map_err(IndexRefused::from));
+  }
+  first
 }

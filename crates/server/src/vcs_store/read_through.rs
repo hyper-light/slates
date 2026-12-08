@@ -334,12 +334,12 @@ where
     }
   }
 
-  /// Polls every active piece future once, copying each completed piece directly into its exact
-  /// byte range inside `bytes` and dropping the piece immediately so no second window copy lives
-  /// in memory.
+  /// Polls every active piece future once, copying and streaming-hashing each completed piece
+  /// directly into its exact byte range inside `builder` while still L1-hot and dropping the piece
+  /// immediately so no second window copy lives in memory.
   fn poll_active(
     &mut self,
-    bytes: &mut [u8],
+    builder: &mut slates_vcs::content::HashedWindowBuilder,
     cx: &mut core::task::Context<'_>,
   ) -> Result<(), ReadThroughRefused> {
     let mut idx = 0;
@@ -352,7 +352,7 @@ where
         continue;
       };
       let finished = self.active.swap_remove(idx);
-      self.apply_piece(finished.spec_idx, res, bytes)?;
+      self.apply_piece(finished.spec_idx, res, builder)?;
     }
     if let Some((short_idx, _)) = self.short {
       self.active.retain(|slot| slot.spec_idx < short_idx);
@@ -360,12 +360,13 @@ where
     Ok(())
   }
 
-  /// Copies one ready piece directly into `bytes` at `spec.dst`, recording the earliest short read.
+  /// Copies one ready piece directly into `builder` at `spec.dst`, recording the earliest short
+  /// read.
   fn apply_piece(
     &mut self,
     spec_idx: usize,
     res: Result<Option<Vec<u8>>, slates_store::owner::OwnerError>,
-    bytes: &mut [u8],
+    builder: &mut slates_vcs::content::HashedWindowBuilder,
   ) -> Result<(), ReadThroughRefused> {
     let Some(&spec) = self.specs.get(spec_idx) else {
       return Ok(());
@@ -375,11 +376,11 @@ where
       .filter(|piece| !piece.is_empty())
       .ok_or(ReadThroughRefused::Missing { at: spec.at })?;
     let take = spec.want.min(piece.len());
-    if let (Some(dst), Some(src)) = (
-      bytes.get_mut(spec.dst..spec.dst.saturating_add(take)),
-      piece.get(..take),
-    ) {
-      dst.copy_from_slice(src);
+    let src = piece.get(..take).unwrap_or_default();
+    if !builder.write_at(spec.dst, src) {
+      return Err(ReadThroughRefused::Refused(
+        slates_vcs::ContentRefused::NotHeld,
+      ));
     }
     if take < spec.want {
       let short_rel = spec.dst.saturating_add(take);
@@ -392,13 +393,13 @@ where
   }
 }
 
-/// Fetches every piece in `specs` directly into its exact byte range inside `bytes` with at most
-/// `max_in_flight` concurrent futures, returning `Ok(None)` when every piece arrived full or
-/// `Ok(Some(short_rel))` with the earliest short-read relative offset so the caller can truncate
-/// and resume sequentially.
+/// Fetches every piece in `specs` directly into its exact byte range inside `builder` (incrementally
+/// computing its plain BLAKE3 digest as contiguous pieces arrive) with at most `max_in_flight`
+/// concurrent futures, returning `Ok(None)` when every piece arrived full or `Ok(Some(short_rel))`
+/// with the earliest short-read relative offset so the caller can truncate and resume sequentially.
 async fn fetch_pieces_into<F, Fut>(
   specs: &[PieceSpec],
-  bytes: &mut [u8],
+  builder: &mut slates_vcs::content::HashedWindowBuilder,
   max_in_flight: usize,
   mut spawn: F,
 ) -> Result<Option<usize>, ReadThroughRefused>
@@ -416,7 +417,7 @@ where
       let launched_before = state.next_launch;
       state.launch_up_to_bound(&mut spawn);
       let active_before = state.active.len();
-      if let Err(err) = state.poll_active(bytes, cx) {
+      if let Err(err) = state.poll_active(builder, cx) {
         return core::task::Poll::Ready(Err(err));
       }
       let limit = state.launch_limit();
@@ -434,28 +435,27 @@ where
 }
 
 /// Reads `[start, start + len)` of landed pack `identity` (`total_len` bytes) from `disk`,
-/// writing each `PIECE_BYTES` chunk directly into its final slot in one pre-sized window buffer
-/// under bounded concurrency ([`piece_pipeline_bound`]) and one [`patience_ns`] budget, falling
-/// back to sequential [`piece_within`] only if a piece returns short.
+/// streaming each `PIECE_BYTES` chunk directly into a [`slates_vcs::content::HashedWindowBuilder`]
+/// under bounded concurrency ([`piece_pipeline_bound`]) and one [`patience_ns`] budget so plain
+/// BLAKE3 window verification overlaps `slates-store` I/O on L1-hot pieces, falling back to
+/// sequential [`piece_within`] only if a piece returns short.
 async fn read_window_bytes(
   disk: &slates_store::owner::StoreHandle,
   (identity, total_len): (slates_vcs::ContentId, u64),
   (start, len): (u64, u64),
   window_bytes: usize,
-) -> Result<Vec<u8>, ReadThroughRefused> {
+) -> Result<slates_vcs::Hashed<Vec<u8>>, ReadThroughRefused> {
   let end = start.saturating_add(len);
   let window_len = usize::try_from(len)
     .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
-  let mut bytes = Vec::new();
-  bytes
-    .try_reserve_exact(window_len)
-    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
-  bytes.resize(window_len, 0);
+  let mut builder = slates_vcs::content::HashedWindowBuilder::try_new(window_len).ok_or(
+    ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted),
+  )?;
   let specs = piece_specs(start, end);
   let max_in_flight = piece_pipeline_bound(window_bytes);
   let short_rel = match slates_rt::futures::within(
     patience_ns(),
-    fetch_pieces_into(&specs, &mut bytes, max_in_flight, |at| {
+    fetch_pieces_into(&specs, &mut builder, max_in_flight, |at| {
       disk.piece(identity.0, total_len, at)
     }),
   )
@@ -468,19 +468,28 @@ async fn read_window_bytes(
     }
     Err(refused) => return Err(ReadThroughRefused::Owner(format!("{refused:?}"))),
   };
-  let Some(short_rel) = short_rel else {
-    return Ok(bytes);
-  };
-  bytes.truncate(short_rel);
-  let mut at = start.saturating_add(u64::try_from(short_rel).unwrap_or(u64::MAX));
-  while at < end {
-    let piece = piece_within(disk, (identity, total_len, at)).await?;
-    let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
-    let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
-    bytes.extend_from_slice(taken);
-    at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
+  if let Some(short_rel) = short_rel {
+    if !builder.truncate_unhashed(short_rel) {
+      return Err(ReadThroughRefused::Refused(
+        slates_vcs::ContentRefused::NotHeld,
+      ));
+    }
+    let mut at = start.saturating_add(u64::try_from(short_rel).unwrap_or(u64::MAX));
+    while at < end {
+      let piece = piece_within(disk, (identity, total_len, at)).await?;
+      let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
+      let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
+      if !builder.push_tail(taken) {
+        return Err(ReadThroughRefused::Refused(
+          slates_vcs::ContentRefused::NotHeld,
+        ));
+      }
+      at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
+    }
   }
-  Ok(bytes)
+  builder.finish().ok_or(ReadThroughRefused::Refused(
+    slates_vcs::ContentRefused::NotHeld,
+  ))
 }
 
 /// [`bring_back`], naming the window it brought back, its bytes and its reader's pin; none where it is back already. A
@@ -519,7 +528,7 @@ pub(crate) async fn bring_back_window(
         return Ok(0);
       }
       content
-        .bring_back(&window, &bytes)
+        .bring_back_hashed(&window, bytes.as_ref())
         .map(|()| len)
         .map_err(ReadThroughRefused::Refused)
     });
@@ -649,11 +658,17 @@ mod tests {
         })
         .flatten();
         let counted = crate::state::with_state(|state| {
-          state
-            .refusals
-            .get(super::BROUGHT_BACK)
-            .copied()
-            .unwrap_or(0)
+          (
+            state
+              .refusals
+              .get(super::BROUGHT_BACK)
+              .copied()
+              .unwrap_or(0),
+            state
+              .vcs_stores
+              .content()
+              .map_or(0, |content| content.counters().hashed_bring_backs),
+          )
         });
         let _ = sent.send((let_go, brought, again, read == Some(bytes), counted));
       })
@@ -671,7 +686,7 @@ mod tests {
     );
     assert_eq!(again, Ok(0), "a window back already is nothing to do");
     assert!(whole, "the object read whole as it was put");
-    assert_eq!(counted, Some(4));
+    assert_eq!(counted, Some((4, 4)));
   }
 
   /// Goal 93 item 2b(a) (main 01a20182's rulings of 2026-11-22 06:58, and 21:15: a window is pinned only where this
@@ -1181,13 +1196,18 @@ mod tests {
       cancelled: 0,
       schedule,
     });
-    let mut out = vec![0_u8; expected.len()];
-    let short = drive_local(super::fetch_pieces_into(specs, &mut out, 3, |at| {
+    let mut builder = slates_vcs::content::HashedWindowBuilder::try_new(expected.len()).unwrap();
+    let short = drive_local(super::fetch_pieces_into(specs, &mut builder, 3, |at| {
       ScriptedPieceFuture::launch(&broker, at)
     }))
     .expect("direct piece assembly succeeds");
     assert_eq!(short, None);
-    assert_eq!(out, expected, "out-of-order pieces assemble bit-for-bit");
+    let hashed = builder.finish().expect("complete window hashes cleanly");
+    assert_eq!(
+      hashed,
+      slates_vcs::Hashed::of(expected.to_vec()),
+      "out-of-order pieces assemble and hash bit-for-bit"
+    );
     let stats = broker.borrow();
     assert_eq!(stats.in_flight, 0);
     assert_eq!(stats.cancelled, 0);
@@ -1214,17 +1234,24 @@ mod tests {
       cancelled: 0,
       schedule: short_schedule,
     });
-    let mut short_out = vec![0_u8; expected.len()];
-    let short_at = drive_local(super::fetch_pieces_into(specs, &mut short_out, 3, |at| {
-      ScriptedPieceFuture::launch(&short_broker, at)
-    }))
+    let mut short_builder =
+      slates_vcs::content::HashedWindowBuilder::try_new(expected.len()).unwrap();
+    let short_at = drive_local(super::fetch_pieces_into(
+      specs,
+      &mut short_builder,
+      3,
+      |at| ScriptedPieceFuture::launch(&short_broker, at),
+    ))
     .expect("short piece returns truncation offset cleanly");
     if let Some(trunc) = short_at {
-      short_out.truncate(trunc);
+      assert!(short_builder.truncate_unhashed(trunc));
+      let hashed_prefix = short_builder
+        .finish()
+        .expect("truncated prefix hashes cleanly");
       assert_eq!(
-        short_out.as_slice(),
-        &expected[..trunc],
-        "prefix before short read (including slower piece 0) is bit-exact"
+        hashed_prefix,
+        slates_vcs::Hashed::of(expected[..trunc].to_vec()),
+        "prefix before short read (including slower piece 0) is bit-exact and pre-hashed"
       );
     }
     let stats = short_broker.borrow();

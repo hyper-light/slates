@@ -487,7 +487,7 @@ enum Driver {
 }
 
 /// Whether `derive_behind` (`generation`) should release its resident windows and park behind live
-/// fetch forks (`git_forks`) on `id`.
+/// fetch forks (`git_forks`) or any active shard foreground turn (`foreground_gate`).
 fn should_park_for_live_fetches(id: RepositoryId, generation: u64) -> bool {
   crate::state::with_state_counted(|state| {
     let handed = state
@@ -499,14 +499,65 @@ fn should_park_for_live_fetches(id: RepositoryId, generation: u64) -> bool {
     is_live_behind(state, id, generation)
       && !handed
       && state.vcs_stores.git_ref(id).is_some()
-      && state.vcs_stores.git_forks.contains_key(&id)
+      && (state.vcs_stores.git_forks.contains_key(&id) || super::foreground_active())
   })
   .unwrap_or(false)
 }
 
+/// Clears `behind`'s parked waker for `id` when `generation` still owns the entry.
+fn clear_behind_waker(state: &mut ShardState, id: RepositoryId, generation: u64) {
+  if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id)
+    && run.generation == generation
+  {
+    run.waker = None;
+  }
+}
+
+/// Evaluates whether `derive_behind` (`generation`) may resume or must stay parked behind live
+/// fetch forks or shard foreground turns, registering both waker paths as needed.
+fn poll_behind_defer(
+  state: &mut ShardState,
+  (id, generation): (RepositoryId, u64),
+  counted: &mut bool,
+  fg_waiter: &mut super::foreground_gate::WaiterRegistration,
+  waker: &std::task::Waker,
+) -> bool {
+  let handed = state
+    .vcs_stores
+    .derivings
+    .readers
+    .get(&id)
+    .is_some_and(|readers| *readers > 0);
+  if !is_live_behind(state, id, generation) || handed || state.vcs_stores.git_ref(id).is_none() {
+    clear_behind_waker(state, id, generation);
+    fg_waiter.clear();
+    return true;
+  }
+  let fg_active = super::foreground_active();
+  if !state.vcs_stores.git_forks.contains_key(&id) && !fg_active {
+    clear_behind_waker(state, id, generation);
+    fg_waiter.clear();
+    return true;
+  }
+  if !*counted {
+    state.count(BEHIND_DEFERRED, 1);
+    *counted = true;
+  }
+  if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id) {
+    run.waker = Some(waker.clone());
+  }
+  if fg_active {
+    fg_waiter.register(waker);
+  } else {
+    fg_waiter.clear();
+  }
+  false
+}
+
 /// Releases `derive_behind`'s pinned `reading` window, `brought` windows, and idle `reading.recent`
-/// delta-base cache before parking event-driven behind live fetch forks (`git_forks`) so a parked
-/// background task holds zero unnecessary RSS during live clones.
+/// delta-base cache before parking event-driven behind live fetch forks (`git_forks`) or active
+/// shard foreground turns (`foreground_gate`) so a parked background task holds zero unnecessary
+/// RSS during live clones or pushes.
 async fn park_behind_for_fetches(
   id: RepositoryId,
   generation: u64,
@@ -527,44 +578,25 @@ async fn park_behind_for_fetches(
 }
 
 /// Parks a background [`derive_behind`] task event-driven while any live fetch holds a generation
-/// fork (`git_forks`) on `id`, waking via [`wake_behind`] when the last fetch's fork drops, a
-/// foreground [`derive_for_read`] arrives, or [`abandon`] retires the task.
+/// fork (`git_forks`) on `id` OR any interactive VCS foreground turn is active on this shard,
+/// waking via [`wake_behind`] (fork drop, foreground [`derive_for_read`], or [`abandon`]) or via
+/// `foreground_gate` when the last foreground turn drops.
 async fn wait_for_live_fetches(id: RepositoryId, generation: u64) {
   let mut counted = false;
+  let mut fg_waiter = super::foreground_gate::WaiterRegistration::default();
   std::future::poll_fn(|cx| {
     let ready = crate::state::with_state_counted(|state| {
-      let handed = state
-        .vcs_stores
-        .derivings
-        .readers
-        .get(&id)
-        .is_some_and(|readers| *readers > 0);
-      if !is_live_behind(state, id, generation) || handed || state.vcs_stores.git_ref(id).is_none()
-      {
-        if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id)
-          && run.generation == generation
-        {
-          run.waker = None;
-        }
-        return true;
-      }
-      if state.vcs_stores.git_forks.contains_key(&id) {
-        if !counted {
-          state.count(BEHIND_DEFERRED, 1);
-          counted = true;
-        }
-        if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id) {
-          run.waker = Some(cx.waker().clone());
-        }
-        return false;
-      }
-      if let Some(run) = state.vcs_stores.derivings.behind.get_mut(&id) {
-        run.waker = None;
-      }
-      true
+      poll_behind_defer(
+        state,
+        (id, generation),
+        &mut counted,
+        &mut fg_waiter,
+        cx.waker(),
+      )
     })
     .unwrap_or(true);
     if ready {
+      fg_waiter.clear();
       std::task::Poll::Ready(())
     } else {
       std::task::Poll::Pending

@@ -44,6 +44,25 @@ const KIND_COUNT: usize = 4;
 /// Format: every staged git object writes one `b'o'` object row and one `b'p'` position row.
 const ROWS_PER_OBJECT: u64 = 2;
 
+/// Returns the immediate lexicographic predecessor of `id` in `id.format()` so
+/// `Push::placed_after(predecessor_id(id).as_ref())` seeks directly to `id` in O(log N) without
+/// linearly scanning prior duplicate entries, or `None` for the all-zero id (`Bound::Unbounded`).
+fn predecessor_id(id: ObjectId) -> Option<ObjectId> {
+  let format = id.format();
+  let raw_len = format.raw_len();
+  let mut bytes = [0u8; crate::object_name::MAX_RAW_LEN];
+  let slice = bytes.get_mut(..raw_len)?;
+  slice.copy_from_slice(id.as_bytes());
+  for byte in slice.iter_mut().rev() {
+    if *byte > 0 {
+      *byte = byte.saturating_sub(1);
+      return ObjectId::from_bytes(format, slice);
+    }
+    *byte = u8::MAX;
+  }
+  None
+}
+
 /// Compact staging record for one new object: its id, type, and assigned position (48 bytes vs
 /// 144 bytes previously, saving ~40.7 MiB on 424k-object pushes). Full storage metadata (`content`,
 /// `len`, and pack `(offset, raw_len, crc, base)`) stays on [`Push`] and streams in lockstep during
@@ -928,9 +947,10 @@ impl Repository {
     transition_after_object_rows(step)
   }
 
-  /// Pack-only fast path for [`Self::rows_batch`]: walks `push.placed_after` in lockstep with
-  /// `fresh[*at..]` so each object row reads its length and precomputed pack entry in O(1)
-  /// amortized and streams directly into `builder` in ascending `b'o'` key order.
+  /// Pack-only fast path for [`Self::rows_batch`]: starts directly at `fresh[*at]` via its exact
+  /// lexicographic predecessor (O(log N), zero linear duplicate-gap scans) and advances in lockstep
+  /// with `fresh[*at..]` in O(1) amortized on dense packs while seeking past any sparse duplicate
+  /// gap in O(log N).
   fn rows_placed_batch(
     &self,
     store: &mut ContentStore,
@@ -946,10 +966,10 @@ impl Repository {
     ),
     (stride, allow_flush): (usize, bool),
   ) -> Result<Option<BatchOutcome>, StoreRefused> {
-    let cursor = (*at)
-      .checked_sub(1)
-      .and_then(|prev| fresh.get(prev))
-      .map(|item| item.id);
+    let Some(first_item) = fresh.get(*at).copied() else {
+      return Ok(None);
+    };
+    let cursor = predecessor_id(first_item.id);
     let mut ran = 0usize;
     let mut has_external = false;
     let mut stop = None;
@@ -960,8 +980,19 @@ impl Repository {
         let Some(item) = fresh.get(*at).copied() else {
           break;
         };
-        let (len, entry, external_ref) =
-          self.next_placed_entry(store, push, &mut placed_iter, &item.id)?;
+        let (len, entry, external_ref) = match placed_iter.next() {
+          Some((placed_id, _, len, offset, precomputed)) if placed_id == item.id => {
+            let (entry, external_ref) =
+              self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
+            (len, entry, external_ref)
+          }
+          Some((placed_id, ..)) if placed_id < item.id => {
+            let pred = predecessor_id(item.id);
+            placed_iter = push.placed_after(pred.as_ref());
+            self.next_placed_entry(store, push, &mut placed_iter, &item.id)?
+          }
+          _ => return Err(StoreRefused::Unreadable { id: item.id }),
+        };
         if let Some(outcome) = self.try_push_object_row(
           store,
           push,
@@ -988,7 +1019,8 @@ impl Repository {
     Ok(stop.or_else(|| batch_progress(ran, flushed)))
   }
 
-  /// Advances `placed_iter` to `id` and resolves its pack entry and external-ref flag.
+  /// Reads the next entry from `placed_iter` and verifies it matches `id`, resolving its pack
+  /// entry and external-ref flag.
   fn next_placed_entry(
     &self,
     store: &ContentStore,
@@ -997,7 +1029,7 @@ impl Repository {
     id: &ObjectId,
   ) -> Result<(u64, InPackFresh, bool), StoreRefused> {
     let Some((_, _, len, offset, precomputed)) =
-      placed_iter.find(|(placed_id, ..)| placed_id == id)
+      placed_iter.next().filter(|(placed_id, ..)| placed_id == id)
     else {
       return Err(StoreRefused::Unreadable { id: *id });
     };
@@ -2640,5 +2672,79 @@ mod tests {
     assert_small_push_single_turn_256k(1);
     assert_small_push_single_turn_256k(10);
     assert_small_push_single_turn_256k(200);
+  }
+
+  /// W11-A (`tests-assert-behaviour`): verifies `predecessor_id` handles all-zero ids, single-byte
+  /// decrement, multi-byte borrow across zero runs, and max ids across both SHA-1 (20 B) and
+  /// SHA-256 (32 B), and that `rows_placed_batch` stages sparse fresh objects separated by large
+  /// duplicate gaps bit-for-bit identically to the reference oracle across single-unit turns.
+  #[test]
+  fn predecessor_id_and_sparse_duplicate_gap_staging_match_oracle() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+      let n = format.raw_len();
+      let zero = ObjectId::null(format);
+      assert_eq!(super::predecessor_id(zero), None);
+
+      let mut one_bytes = vec![0u8; n];
+      one_bytes[n - 1] = 1;
+      let one = ObjectId::from_bytes(format, &one_bytes).unwrap();
+      assert_eq!(super::predecessor_id(one), Some(zero));
+
+      let mut borrow_bytes = vec![0u8; n];
+      borrow_bytes[0] = 0x10;
+      let borrow_id = ObjectId::from_bytes(format, &borrow_bytes).unwrap();
+      let mut expected = vec![0xFFu8; n];
+      expected[0] = 0x0F;
+      let expected_id = ObjectId::from_bytes(format, &expected).unwrap();
+      assert_eq!(super::predecessor_id(borrow_id), Some(expected_id));
+      assert!(expected_id < borrow_id);
+
+      let max_id = ObjectId::from_bytes(format, &vec![0xFFu8; n]).unwrap();
+      let mut max_prev = vec![0xFFu8; n];
+      max_prev[n - 1] = 0xFE;
+      assert_eq!(
+        super::predecessor_id(max_id),
+        ObjectId::from_bytes(format, &max_prev)
+      );
+    }
+
+    // Seed 120 already-indexed blobs, then push a pack containing all 120 duplicates plus 5 fresh
+    // blobs scattered across the id space; stage with quantum=0 (1 unit/turn) and quantum=MAX
+    // and assert exact oracle parity.
+    let base_blobs = make_sha1_blobs("dup-base", 120);
+    let mut mixed = base_blobs.clone();
+    mixed.extend(make_sha1_blobs("sparse-fresh", 5));
+    for quantum_ns in [0u64, u64::MAX] {
+      let mut store = ContentStore::new(1 << 24, 1 << 12).unwrap();
+      let mut repo = Repository::new(ObjectFormat::Sha1);
+      let mut seed = admit_packed_objects(&mut store, &base_blobs);
+      repo.seal(&store, &mut seed).unwrap();
+      repo.stage(&mut store, &mut seed).unwrap();
+      let mv = repo
+        .admit(&store, &seed, 1, Some(base_blobs[0].id))
+        .unwrap();
+      repo.commit(&mut store, &mut seed, &[mv]).unwrap();
+
+      let mut push = admit_packed_objects(&mut store, &mixed);
+      let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+      let mut clock = StepClock(0);
+      while !repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: quantum_ns,
+          },
+        )
+        .unwrap()
+      {}
+      let staged = push.take_staged().unwrap();
+      let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+      assert_staged_matches_oracle(&store, &staged, &ref_fork, 10, 1);
+      push.set_staged(staged);
+      cleanup_oracle_run(repo, store, push, ref_fork);
+    }
   }
 }
