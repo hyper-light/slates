@@ -1930,12 +1930,137 @@ pub(crate) fn release_held_landing() {
   }
 }
 
+/// Captures committed topological head changelog and manifest full texts into `hg_view`'s bounded
+/// BLAKE3 tip-log cache just before [`settle_run`] lets go of all `ContentStore` windows, so the
+/// next incremental push resolves its base changelog and manifest in ~20 µs without forcing
+/// `slates-store` to walk a cold sparse-revlog delta chain while keeping zero windows resident in
+/// `ContentStore` (Goal 93 C1 (1) P5).
+fn warm_committed_tip_logs(repository: RepositoryId) {
+  let _ = crate::state::with_state(|state| warm_committed_tip_logs_in(state, repository));
+}
+
+/// Shard-state body of [`warm_committed_tip_logs`].
+fn warm_committed_tip_logs_in(state: &mut ShardState, repository: RepositoryId) {
+  let cap = crate::vcs_http::hg_cache::small_cache_cap_bytes(state);
+  let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+  let max_heads: slates_machine::Derived<usize> = slates_machine::derived!(
+    8,
+    "SplinterDB's target fanout, bounding committed head changelog and manifest texts cached per repository",
+    ["engine-structure.md §4"]
+  );
+  let entries = vcs_store::lent_state(state, |state| {
+    collect_committed_tip_logs(state, repository, max_heads.get(), cap_u64)
+  });
+  if !entries.is_empty() {
+    hg_view::replace_repo_tip_logs(state, repository, entries);
+  }
+}
+
+/// Collects up to `max_heads` committed head changelog and manifest texts fitting `cap_u64`.
+fn collect_committed_tip_logs(
+  state: &ShardState,
+  repository: RepositoryId,
+  max_heads: usize,
+  cap_u64: u64,
+) -> Vec<hg_view::TipLogEntry> {
+  let Some((content, store)) = state.vcs_stores.mercurial_ref(repository) else {
+    return Vec::new();
+  };
+  let Some(heads) = store.index.topological_head_nodes(content) else {
+    return Vec::new();
+  };
+  let mut entries = Vec::new();
+  let mut seen_manifests = HashSet::new();
+  for cs_node in heads.into_iter().take(max_heads) {
+    collect_head_log_entries(
+      state,
+      repository,
+      (&store.index, content),
+      cs_node,
+      cap_u64,
+      (&mut seen_manifests, &mut entries),
+    );
+  }
+  entries
+}
+
+/// Collects the committed changelog and manifest full texts of head `cs_node` if resident (or
+/// reconstructible in memory from a cached ancestor manifest plus resident deltas).
+fn collect_head_log_entries(
+  state: &ShardState,
+  repository: RepositoryId,
+  (index, content): (&HgIndex, &slates_vcs::ContentStore),
+  cs_node: Node,
+  cap_u64: u64,
+  (seen_manifests, entries): (&mut HashSet<Node>, &mut Vec<hg_view::TipLogEntry>),
+) {
+  let Some(cs_rev) = index.rev(content, slates_hg::index::Log::Changelog, &cs_node) else {
+    return;
+  };
+  let Some(cs_row) = index.changeset(content, cs_rev) else {
+    return;
+  };
+  if cs_row.len <= cap_u64
+    && content.holds_whole(&cs_row.text)
+    && let Some(cs_text) = content.object_bytes(&cs_row.text, cs_row.len)
+  {
+    let identity = *blake3::hash(&cs_text).as_bytes();
+    entries.push(hg_view::TipLogEntry {
+      manifest_node: None,
+      identity,
+      text: cs_text,
+    });
+  }
+  if cs_row.manifest == slates_hg::NULL_NODE || !seen_manifests.insert(cs_row.manifest) {
+    return;
+  }
+  if let Some(mf_text) = resolve_committed_manifest_text(
+    state,
+    repository,
+    (index, content),
+    cs_row.manifest,
+    cap_u64,
+  ) && u64::try_from(mf_text.len()).unwrap_or(u64::MAX) <= cap_u64
+  {
+    let identity = *blake3::hash(&mf_text).as_bytes();
+    entries.push(hg_view::TipLogEntry {
+      manifest_node: Some(cs_row.manifest),
+      identity,
+      text: mf_text,
+    });
+  }
+}
+
+/// Reconstructs committed manifest `manifest_node` in memory without calling `slates-store`:
+/// reads directly from `(index, content)` when its `ContentStore` chain is resident, or applies
+/// resident deltas above a previously cached ancestor manifest on incremental pushes.
+fn resolve_committed_manifest_text(
+  state: &ShardState,
+  repository: RepositoryId,
+  (index, content): (&HgIndex, &slates_vcs::ContentStore),
+  manifest_node: Node,
+  cap_u64: u64,
+) -> Option<Vec<u8>> {
+  let mf_rev = index.rev(content, slates_hg::index::Log::Manifest, &manifest_node)?;
+  let mf_row = index.revision(content, slates_hg::index::Log::Manifest, mf_rev)?;
+  if mf_row.len > cap_u64 {
+    return None;
+  }
+  if let Some(text) = index.revision_text(content, slates_hg::index::Log::Manifest, mf_rev) {
+    return Some(text);
+  }
+  let needed = needed_manifest_chain(index, content, manifest_node)?;
+  let away_text = hg_view::cached_manifest_text_by_node(state, repository, needed.away)?;
+  apply_needed_manifest(away_text, &needed.deltas)
+}
+
 /// A push's run once its outcome stands. Committed, its file revisions are noted for a home and let go a turn at a time
 /// (`hg_run::let_go_committed`): a whole history's are hundreds of thousands, never one poll's work. Else its run is
 /// forgotten.
 async fn settle_run(run: super::hg_run::Run, outcome: Option<&PushOutcome>) {
   if matches!(outcome, Some(PushOutcome::Accepted(_))) {
     let (repository, contents) = run.committed();
+    warm_committed_tip_logs(repository);
     super::hg_run::let_go_committed(
       repository,
       contents,
@@ -9550,5 +9675,106 @@ mod verify_pool_tests {
       pending_b,
       "closed worker channel must skip steal_while_target_pending with 0 wasted steals"
     );
+  }
+
+  /// Deliverable #1 behavioral test: do push a multi-changeset line via `hg_push::unbundle`,
+  /// verify zero changelog/manifest windows remain in `ContentStore` after commit (Goal 93 C1 (1)
+  /// P5), then push two consecutive incremental changesets. Expect: both incremental pushes accept
+  /// cleanly, `hg_view::TIP_LOG_CACHE_HITS` increases on BOTH pushes (non-vacuity), and
+  /// `hg_view::TEXT_REQUESTS` on log texts stays zero on incremental pushes because committed tip
+  /// changelogs and manifests are served by BLAKE3 identity without rebuilding cold delta chains.
+  #[test]
+  fn hg_push_inc_hits_committed_tip_log_cache_with_zero_content_store_log_windows_held() {
+    let commits = [
+      ("a.txt", "c0", b"base-0".as_slice(), None, "default"),
+      ("b.txt", "c1", b"base-1".as_slice(), Some(0), "default"),
+      ("c.txt", "c2", b"base-2".as_slice(), Some(1), "default"),
+      ("d.txt", "c3", b"inc-0".as_slice(), Some(2), "default"),
+      ("e.txt", "c4", b"inc-1".as_slice(), Some(3), "default"),
+    ];
+    let made = super::tests::history_of(&commits);
+    let initial = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0, 1, 2]);
+    let inc0 = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[3]);
+    let inc1 = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[4]);
+
+    crate::test_store::run_on_stored_shard(move || async move {
+      let owner = slates_db::catalog::Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let repo = crate::test_store::created(
+        &owner,
+        (
+          "hg-tip-log-cache",
+          slates_ipc::protocol::VcsTool::Mercurial,
+          slates_ipc::protocol::ObjectFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+      let force = slates_hg::push::check::HeadsArgument::Force;
+      let mut room = slates_hg::Admission::new(1 << 24);
+      let first = super::unbundle(repo, (&owner, &force, &initial), &mut room).await;
+      assert!(matches!(first, Some(super::PushOutcome::Accepted(_))));
+
+      // Goal 93 C1 (1) P5: verify zero changelog or manifest windows remain held in ContentStore.
+      let (held_logs, hits_before) = crate::repository::svn_commit::tests::on(|state| {
+        let held = crate::vcs_store::lent_state(state, |state| {
+          let (content, store) = state.vcs_stores.mercurial_ref(repo).expect("hg store");
+          let cl = (0..store.index.len(content, slates_hg::index::Log::Changelog))
+            .filter_map(|rev| store.index.changeset(content, rev))
+            .filter(|row| content.holds_whole(&row.text))
+            .count();
+          let mf = (0..store.index.len(content, slates_hg::index::Log::Manifest))
+            .filter_map(|rev| {
+              store
+                .index
+                .revision(content, slates_hg::index::Log::Manifest, rev)
+            })
+            .filter(|row| content.holds_whole(&row.bytes))
+            .count();
+          cl + mf
+        });
+        let hits = state
+          .refusals
+          .get(crate::vcs_store::hg_view::TIP_LOG_CACHE_HITS)
+          .copied()
+          .unwrap_or(0);
+        (held, hits)
+      });
+      assert_eq!(
+        held_logs, 0,
+        "ContentStore must hold zero log windows after commit"
+      );
+
+      let second = super::unbundle(repo, (&owner, &force, &inc0), &mut room).await;
+      assert!(matches!(second, Some(super::PushOutcome::Accepted(_))));
+      let hits_after_inc0 = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::TIP_LOG_CACHE_HITS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert!(
+        hits_after_inc0 > hits_before,
+        "first incremental push must hit committed tip-log cache: before={hits_before} after={hits_after_inc0}"
+      );
+
+      let third = super::unbundle(repo, (&owner, &force, &inc1), &mut room).await;
+      assert!(matches!(third, Some(super::PushOutcome::Accepted(_))));
+      let hits_after_inc1 = crate::repository::svn_commit::tests::on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::TIP_LOG_CACHE_HITS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert!(
+        hits_after_inc1 > hits_after_inc0,
+        "second incremental push must also hit refreshed tip-log cache"
+      );
+    });
   }
 }

@@ -174,6 +174,54 @@ struct RbcRevs {
   branch_index: BTreeMap<Vec<u8>, u32>,
 }
 
+/// Immutable snapshot of synthesized `stream2` `[c]` cache files (`branch2-base`, optional
+/// `branch2-served`, `rbc-names-v2`, `rbc-revs-v2`) captured at the completion of one paced
+/// `stream2` clone and replayed directly on subsequent clones at the exact same view generation
+/// without re-scanning `HgIndex::branch_heads` or `HgIndex::changeset` (R2: owned value, zero
+/// `Arc`/`Mutex`; R3: bounded by the caller's derived cache budget).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedStreamCaches {
+  /// Exact `[c]` file count included in the `STREAM2` `filecount` parameter.
+  files: u64,
+  /// Exact `[c]` data byte count included in the `STREAM2` `bytecount` parameter.
+  bytes: u64,
+  /// Pre-rendered `(cache_filename, body_bytes)` pairs in exact emission order.
+  entries: Vec<(&'static [u8], Vec<u8>)>,
+}
+
+impl CachedStreamCaches {
+  /// Total body byte length across all cached `[c]` files (used for bounded cache accounting).
+  pub fn byte_len(&self) -> u64 {
+    self.bytes
+  }
+
+  /// Number of `[c]` cache files stored in this snapshot.
+  pub fn file_count(&self) -> u64 {
+    self.files
+  }
+
+  /// Pre-rendered `(name, body)` entries in emission order.
+  pub fn entries(&self) -> &[(&'static [u8], Vec<u8>)] {
+    &self.entries
+  }
+}
+
+/// In-flight capture of synthesized `[c]` cache bytes during an uncached paced `stream2` clone,
+/// sealed into [`CachedStreamCaches`] only once [`StreamCaches::step`] reaches [`StepOutcome::Done`].
+#[derive(Clone, Debug)]
+struct CacheCapture {
+  /// Exact `[c]` file count of the plan.
+  files: u64,
+  /// Exact `[c]` byte count of the plan.
+  bytes: u64,
+  /// Pre-rendered small files cloned at capture start, followed by `rbc-revs-v2` once complete.
+  entries: Vec<(&'static [u8], Vec<u8>)>,
+  /// Paced `rbc-revs-v2` bytes accumulated as batches emit.
+  rbc_bytes: Vec<u8>,
+  /// Whether `rbc-revs-v2` is still streaming into `rbc_bytes`.
+  capturing_rbc: bool,
+}
+
 /// Planned and streaming `[c]` cache entries appended after store files in a `STREAM2` part.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreamCaches {
@@ -181,10 +229,12 @@ pub(crate) struct StreamCaches {
   files: u64,
   /// Exact `[c]` data bytes included in the `STREAM2` `bytecount` parameter.
   bytes: u64,
-  /// Small O(branches) cache files emitted before `rbc-revs-v2`.
+  /// Small O(branches) cache files (or all cached files on a memo hit) emitted before `rbc-revs-v2`.
   small: VecDeque<SlicedFile>,
   /// Optional paced `rbc-revs-v2` stream.
   rbc_revs: Option<RbcRevs>,
+  /// Optional in-flight capture sealed into [`CachedStreamCaches`] on completion.
+  capture: Option<CacheCapture>,
 }
 
 /// Grouped branch heads: branch name bytes -> heads in ascending revision order `(node, closed)`.
@@ -238,6 +288,64 @@ impl StreamCaches {
       plan.plan_rbc(cl_len, &all_heads, admission)?;
     }
     Ok(plan)
+  }
+
+  /// Builds a ready [`StreamCaches`] from a generation-keyed [`CachedStreamCaches`] snapshot,
+  /// charging every copied byte to `admission` before allocating so tight-admission callers can
+  /// fall back cleanly to unbuffered streaming [`Self::plan`].
+  pub(crate) fn from_cached(
+    cached: &CachedStreamCaches,
+    admission: &mut Admission,
+  ) -> Result<Self, CacheRefused> {
+    admission.charge(cached.bytes)?;
+    let mut small = VecDeque::with_capacity(cached.entries.len());
+    for (name, bytes) in &cached.entries {
+      small.push_back(SlicedFile::new(EntrySource::Cache, name, bytes.clone()));
+    }
+    Ok(Self {
+      files: cached.files,
+      bytes: cached.bytes,
+      small,
+      rbc_revs: None,
+      capture: None,
+    })
+  }
+
+  /// Enables paced capture of this uncached plan into a [`CachedStreamCaches`] snapshot when the
+  /// plan is non-empty and its total bytes fit within `max_bytes`.
+  pub(crate) fn enable_capture(&mut self, max_bytes: u64) {
+    if self.files == 0 || self.bytes > max_bytes || self.capture.is_some() {
+      return;
+    }
+    let entries = self
+      .small
+      .iter()
+      .map(|file| (file.name, file.bytes.clone()))
+      .collect();
+    self.capture = Some(CacheCapture {
+      files: self.files,
+      bytes: self.bytes,
+      entries,
+      rbc_bytes: Vec::new(),
+      capturing_rbc: self.rbc_revs.is_some(),
+    });
+  }
+
+  /// Takes the completed [`CachedStreamCaches`] snapshot once all planned `[c]` files have been
+  /// emitted cleanly; returns `None` if capture was not enabled or emission did not finish.
+  pub(crate) fn take_completed_capture(&mut self) -> Option<CachedStreamCaches> {
+    if !self.is_done() {
+      return None;
+    }
+    let capture = self.capture.take()?;
+    if capture.capturing_rbc {
+      return None;
+    }
+    Some(CachedStreamCaches {
+      files: capture.files,
+      bytes: capture.bytes,
+      entries: capture.entries,
+    })
   }
 
   /// Number of `[c]` cache files this plan will emit.
@@ -399,6 +507,7 @@ impl StreamCaches {
     }
     let spent = room_before.saturating_sub(room.left());
     let body_cap = byte_cap.saturating_sub(spent);
+    let rbc_start = out.len();
     let outcome = emit_rbc_batch(
       rbc,
       (index, content),
@@ -406,8 +515,18 @@ impl StreamCaches {
       (room, has_prior_output || wrote),
       out,
     )?;
+    if let Some(capture) = self.capture.as_mut().filter(|cap| cap.capturing_rbc)
+      && let Some(emitted) = out.get(rbc_start..)
+    {
+      capture.rbc_bytes.extend_from_slice(emitted);
+    }
     if rbc.next_rev >= rbc.count {
       self.rbc_revs = None;
+      if let Some(capture) = self.capture.as_mut().filter(|cap| cap.capturing_rbc) {
+        let finished_rbc = core::mem::take(&mut capture.rbc_bytes);
+        capture.entries.push((RBC_REVS_V2, finished_rbc));
+        capture.capturing_rbc = false;
+      }
       return Ok(StepOutcome::Done);
     }
     Ok(if wrote && outcome == StepOutcome::Deferred {
@@ -1532,5 +1651,73 @@ mod tests {
       .expect("finishes rbc-revs-v2");
     assert_eq!(done, StepOutcome::Done);
     assert_eq!(parse_stream2(&out)[0].1, RBC_REVS_V2);
+  }
+
+  /// Do: plan and stream `[c]` cache files with paced capture enabled (including `branch2-base`,
+  /// `branch2-served`, `rbc-names-v2`, `rbc-revs-v2`), seal the snapshot on completion, then replay
+  /// via [`StreamCaches::from_cached`] and verify tight-admission fallback. Expect: replayed wire
+  /// bytes match the live stream byte-for-byte, incomplete capture returns `None`, and tight
+  /// admission refuses `from_cached` before allocating.
+  #[test]
+  fn captured_stream_caches_replay_byte_identically_and_honor_admission() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs0 = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false);
+    let cs1 = mk_cs(&mut store, 2, cs0.node, NULL_NODE, b"topic", false);
+    let cs2 = mk_cs(&mut store, 3, cs1.node, NULL_NODE, b"topic", true);
+    index
+      .append_changesets(&mut store, &[cs0, cs1, cs2])
+      .expect("append");
+    let draft = [cs1.node];
+    let mut room = Admission::new(1 << 20);
+    let mut live = StreamCaches::plan((&index, &store), (&draft, false), &mut room).expect("plan");
+    live.enable_capture(1 << 20);
+    assert!(live.take_completed_capture().is_none());
+
+    let mut live_out = Vec::new();
+    loop {
+      let outcome = live
+        .step(
+          (&index, &store),
+          (StepCopy::unlearned(32, 64), 32),
+          &mut room,
+          false,
+          &mut live_out,
+        )
+        .expect("step live");
+      if outcome == StepOutcome::Done {
+        break;
+      }
+    }
+    let snapshot = live
+      .take_completed_capture()
+      .expect("completed snapshot after Done");
+    assert_eq!(snapshot.file_count(), 4);
+    assert!(snapshot.byte_len() > 0);
+
+    let mut tight = Admission::new(snapshot.byte_len().saturating_sub(1));
+    assert!(matches!(
+      StreamCaches::from_cached(&snapshot, &mut tight),
+      Err(CacheRefused::Past(_))
+    ));
+
+    let mut replay_room = Admission::new(1 << 20);
+    let mut replayed = StreamCaches::from_cached(&snapshot, &mut replay_room).expect("from_cached");
+    let mut replay_out = Vec::new();
+    loop {
+      let outcome = replayed
+        .step(
+          (&index, &store),
+          (StepCopy::unlearned(32, 64), 32),
+          &mut replay_room,
+          false,
+          &mut replay_out,
+        )
+        .expect("step replay");
+      if outcome == StepOutcome::Done {
+        break;
+      }
+    }
+    assert_eq!(replay_out, live_out);
   }
 }
