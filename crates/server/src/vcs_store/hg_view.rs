@@ -65,6 +65,7 @@ impl HgStores for ServedViews {
     room: &mut Admission,
     step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
   ) -> Option<R> {
+    let _foreground = super::foreground_turn();
     crate::state::with_state(|state| lend_held_in(state, hold, room, step)).flatten()
   }
 
@@ -82,6 +83,7 @@ impl HgStores for ServedViews {
     room: &mut Admission,
     step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
   ) -> Option<R> {
+    let _foreground = super::foreground_turn();
     crate::state::with_state(|state| lend_in(state, id, room, step)).flatten()
   }
 
@@ -91,7 +93,6 @@ impl HgStores for ServedViews {
     pushing: Pushing<'_>,
     room: &mut Admission,
   ) -> Option<Outcome> {
-    let _foreground = super::foreground_turn();
     if !crate::state::with_state(|state| held(state, id)).unwrap_or(false) {
       return None;
     }
@@ -131,6 +132,7 @@ impl HgStores for ServedViews {
     (_, id, _): (&Generation, RepositoryId, u64),
     wants: &mut dyn slates_hg::render::StoreWants,
   ) -> bool {
+    let _foreground = super::foreground_turn();
     answer_store_wants(wants, id).await
   }
 
@@ -816,8 +818,6 @@ pub(crate) struct Generation {
   /// The fetch counted live while its streamed answer holds this generation (A-724 piece 3d: a fetch's room is a claim
   /// of its own).
   _fetching: crate::vcs_share::Live,
-  /// Holds the shard's foreground gate while this Mercurial fetch generation is active.
-  _foreground: super::ForegroundTurn,
   /// The bytes its answer has written so far, as its edge reports them (`HgStores::wrote`): learned as the repository's
   /// fetch demand once the answer ends.
   written: core::cell::Cell<u64>,
@@ -940,7 +940,6 @@ pub(crate) fn hold_in(
     stamp: Some(stamp),
     register,
     _fetching: crate::vcs_share::Live::fetch(id),
-    _foreground: super::foreground_turn(),
     written: core::cell::Cell::new(0),
   })
 }

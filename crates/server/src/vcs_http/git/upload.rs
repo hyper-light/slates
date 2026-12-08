@@ -978,7 +978,6 @@ impl<L: StoreLender> Upload<L> {
 
   /// Resolves `POST /git-upload-pack` via `ls-refs` cache, pack wire cache, remote owner, or live store.
   async fn finish_post_body(&mut self) -> Result<(), Failed> {
-    let _foreground = crate::vcs_store::foreground_turn();
     trim_request_buffer(
       &mut self.lender,
       &mut self.request,
@@ -1185,7 +1184,7 @@ impl<L: StoreLender> Upload<L> {
   /// Runs one live owner-shard upload-pack reply turn, teeing raw framed bytes into `pack_capture`
   /// when capturing a cacheable fresh fetch.
   async fn reply_live(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
-    let _foreground = crate::vcs_store::foreground_turn();
+    let foreground = crate::vcs_store::foreground_turn();
     let target_bytes = self.live_turn_target_bytes();
     let Self {
       lender,
@@ -1249,6 +1248,7 @@ impl<L: StoreLender> Upload<L> {
       *last_written_ns = now;
     }
     if made.held().is_some() {
+      drop(foreground);
       self.wait_for_room().await?;
       return Ok(true);
     }
@@ -1519,6 +1519,28 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
+  /// Acquires the per-repository FIFO fetch turn without holding `ForegroundTurn`, then re-checks
+  /// `EdgeCache` so concurrent cold bursts immediately reuse a warm pack without rebuilding it.
+  async fn acquire_fetch_turn_or_hit(
+    &mut self,
+    pending_capture: Option<&(super::cache_wire::PackCacheKey, usize, u64)>,
+  ) -> bool {
+    // Serialize active pack-generating fetches per repository on this shard (FIFO) so concurrent
+    // fetches finish in order with hot L1/L2 cache and bounded memory rather than lockstepping
+    // hundreds of pack streams; metadata verbs (`info/refs`, `ls-refs`, `object-info`) never
+    // wait here, and slow/overdue peers release the turn in `reply_overdue`.
+    self.fetch_turn = Some(crate::vcs_share::turns::take_fetch(self.repository).await);
+    if let Some((key, owner_p, owner_gen)) = pending_capture
+      && super::cache::partition_gen(*owner_p) == *owner_gen
+      && let Some(guard) = super::cache::try_open_pack(key, *owner_p, *owner_gen)
+    {
+      self.fetch_turn = None;
+      self.install_pack_hit(guard);
+      return true;
+    }
+    false
+  }
+
   /// Builds a POST upload-pack answer, serializing active pack-generating fetches per repository
   /// (FIFO) while leaving metadata verbs (`ls-refs`, `object-info`, `bundle-uri`) unqueued.
   /// Re-checks `EdgeCache` after acquiring the FIFO turn so concurrent cold bursts immediately reuse
@@ -1528,22 +1550,18 @@ impl<L: StoreLender> Upload<L> {
     pending_capture: Option<(super::cache_wire::PackCacheKey, usize, u64)>,
   ) -> Result<Option<Answer<<L::Packs as PackSource>::Pack>>, Failed> {
     let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
+    let is_fetch = fetches(self.version, &self.request);
     // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
     // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
-    if fetches(self.version, &self.request) {
-      // Serialize active pack-generating fetches per repository on this shard (FIFO) so concurrent
-      // fetches finish in order with hot L1/L2 cache and bounded memory rather than lockstepping
-      // hundreds of pack streams; metadata verbs (`info/refs`, `ls-refs`, `object-info`) never
-      // wait here, and slow/overdue peers release the turn in `reply_overdue`.
-      self.fetch_turn = Some(crate::vcs_share::turns::take_fetch(self.repository).await);
-      if let Some((ref key, owner_p, owner_gen)) = pending_capture
-        && super::cache::partition_gen(owner_p) == owner_gen
-        && let Some(guard) = super::cache::try_open_pack(key, owner_p, owner_gen)
-      {
-        self.fetch_turn = None;
-        self.install_pack_hit(guard);
-        return Ok(None);
-      }
+    if is_fetch
+      && self
+        .acquire_fetch_turn_or_hit(pending_capture.as_ref())
+        .await
+    {
+      return Ok(None);
+    }
+    let _foreground = crate::vcs_store::foreground_turn();
+    if is_fetch {
       let unpacked = self.lender.has_unpacked_objects(self.repository);
       if needs_encode(self.version, &self.request, self.admitted, unpacked) {
         self.lender.encode(self.repository).await;

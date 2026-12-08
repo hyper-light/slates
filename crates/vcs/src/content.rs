@@ -294,6 +294,10 @@ impl<B> Hashed<B> {
 /// prefixes are strictly immutable and overlapping or out-of-bounds writes are refused, so
 /// [`HashedWindowBuilder::finish`] guarantees the returned [`Hashed<Vec<u8>>`] equals
 /// `Hashed::of(bytes)` bit-for-bit.
+///
+/// `pending` uses a sorted `Vec` that is cache-optimal for bounded store piece pipelines
+/// (typically 4–16 pieces per 256 KiB window); callers should not feed unboundedly many tiny
+/// out-of-order spans into one builder.
 #[derive(Debug)]
 pub struct HashedWindowBuilder {
   bytes: Vec<u8>,

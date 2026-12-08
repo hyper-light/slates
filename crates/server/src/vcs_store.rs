@@ -135,9 +135,11 @@ pub(crate) mod foreground_gate {
 
   /// RAII guard marking one active interactive VCS foreground turn on this shard.
   /// Dropping the last active guard wakes every parked background maintenance task immediately.
+  /// `!Send + !Sync`: strictly pinned to the shard thread whose thread-local [`GATE`] it updates.
   #[derive(Debug)]
   pub(crate) struct ForegroundTurn {
     held: bool,
+    _local: core::marker::PhantomData<*const ()>,
   }
 
   /// Acquires one foreground turn guard on the current shard thread.
@@ -151,7 +153,10 @@ pub(crate) mod foreground_gate {
         false
       })
       .unwrap_or(false);
-    ForegroundTurn { held }
+    ForegroundTurn {
+      held,
+      _local: core::marker::PhantomData,
+    }
   }
 
   impl Drop for ForegroundTurn {
@@ -203,9 +208,11 @@ pub(crate) mod foreground_gate {
   }
 
   /// Cancellation-safe waiter slot in [`GATE`]: dropping removes any registered waker.
+  /// `!Send + !Sync`: strictly pinned to the shard thread whose thread-local [`GATE`] it updates.
   #[derive(Default)]
   pub(crate) struct WaiterRegistration {
     id: Option<u64>,
+    _local: core::marker::PhantomData<*const ()>,
   }
 
   impl WaiterRegistration {
@@ -247,30 +254,32 @@ pub(crate) mod foreground_gate {
     }
   }
 
-  /// Parks event-driven until zero interactive foreground turns are active on this shard.
-  /// Returns `true` if the task actually parked at least once (for non-vacuity counting).
-  pub(crate) async fn wait_idle() -> bool {
+  /// Parks event-driven until zero interactive foreground turns are active on this shard,
+  /// invoking `on_park` once on the first `Poll::Pending` so live observability counters reflect
+  /// an active deferral while parked rather than only after wakeup.
+  pub(crate) async fn wait_idle(mut on_park: impl FnMut()) {
     let mut waiter = WaiterRegistration::default();
     let mut parked = false;
     poll_fn(|cx| {
       if !is_active() {
         waiter.clear();
-        return Poll::Ready(parked);
+        return Poll::Ready(());
       }
-      parked = true;
       waiter.register(cx.waker());
       if !is_active() {
         waiter.clear();
-        return Poll::Ready(parked);
+        return Poll::Ready(());
+      }
+      if !parked {
+        parked = true;
+        on_park();
       }
       Poll::Pending
     })
-    .await
+    .await;
   }
 }
-pub(crate) use foreground_gate::{
-  ForegroundTurn, acquire as foreground_turn, is_active as foreground_active,
-};
+pub(crate) use foreground_gate::{acquire as foreground_turn, is_active as foreground_active};
 pub(crate) mod git_derive;
 pub(crate) mod git_encode;
 pub(crate) mod git_replay;
@@ -2290,8 +2299,6 @@ pub(crate) struct GitPush {
   push: Push,
   /// The record, as written so far.
   record: RecordWriter,
-  /// Holds the shard's foreground gate while this push is active, pausing background maintenance.
-  _foreground: ForegroundTurn,
 }
 
 /// A git push sealed: what A-635's append commits beside its entry, with the moves that append admits
@@ -2332,8 +2339,6 @@ pub(crate) struct SealedPush {
   /// Its holds in the region and the attempt they are for until its record commits (A-727 (d1a)): made at its homing's
   /// first ask ([`SealedPush::home_owner`]), let go if the push is dropped in flight (`homes::AttemptHolds`).
   attempt: homes::AttemptHolds,
-  /// Holds the shard's foreground gate until this push commits, abandons, or drops.
-  _foreground: ForegroundTurn,
 }
 
 /// Puts a push's names' rows `bytes` into the shard's content store as one content, held for its record (A-724 piece
@@ -2542,6 +2547,7 @@ impl SealedPush {
     stores: (&mut Store, &mut VcsStores),
     moves: Vec<RecordedMove>,
   ) -> Result<(), GitRefused> {
+    let _foreground = foreground_turn();
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
     let admitted = lent_to_read(stores, |stores| {
       let (content, store) = stores.git_ref(repository).ok_or(GitRefused::NoStore)?;
@@ -2586,6 +2592,7 @@ impl SealedPush {
     (staging, ns): (&mut Option<slates_git::store::Staging>, u64),
     waits: &slates_git::away::Waits,
   ) -> bool {
+    let _foreground = foreground_turn();
     let repository = self.repository;
     let push = &mut self.push;
     // Nothing to stage again, and none under way: current at once, no room reckoned (each decision step asks).
@@ -2665,6 +2672,7 @@ impl SealedPush {
     (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
     waits: &slates_git::away::Waits,
   ) -> bool {
+    let _foreground = foreground_turn();
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
     if prepared.iter().any(|admitted| admitted.to() == Some(to)) {
       return true;
@@ -2778,7 +2786,6 @@ impl GitPush {
       repository,
       push: Push::new(store.repository.format()),
       record: RecordWriter::default(),
-      _foreground: foreground_turn(),
     })
   }
 
@@ -2810,6 +2817,7 @@ impl GitPush {
     sent: u64,
     input: &[u8],
   ) -> Result<(), GitRefused> {
+    let _foreground = foreground_turn();
     let owed = usize::try_from(sent.saturating_sub(self.push.pack_len())).unwrap_or(usize::MAX);
     let from = input.len().saturating_sub(owed);
     let piece = input.get(from..).unwrap_or_default();
@@ -2857,6 +2865,7 @@ impl GitPush {
     settled: Vec<slates_git::receive::SettledObject>,
     admission: &mut slates_git::Admission,
   ) -> Result<(), GitRefused> {
+    let _foreground = foreground_turn();
     let mut iter = settled.into_iter();
     let admitted = within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
@@ -2900,6 +2909,7 @@ impl GitPush {
       &[u8],
     ),
   ) -> Result<(), GitRefused> {
+    let _foreground = foreground_turn();
     within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
       for (queued, _) in objects {
@@ -2942,6 +2952,7 @@ impl GitPush {
     state: &mut ShardState,
     objects: &[Incoming<'_>],
   ) -> Result<(), GitRefused> {
+    let _foreground = foreground_turn();
     let format = self.push.format();
     let (pack, offsets) = slates_git::pack::of_whole_placed(
       format,
@@ -3056,6 +3067,7 @@ impl SealingPush {
   /// One turn of the seal, held to `ns` of the shard's clock and a unit at least, its rows' room lent. Refused, the push
   /// and its staging are given back.
   pub(crate) fn turn(mut self, state: &mut ShardState, ns: u64) -> Result<SealTurn, GitRefused> {
+    let _foreground = foreground_turn();
     let repository = self.push.repository;
     let (push, staging) = (&mut self.push.push, &mut self.staging);
     let turned = within_budget(state, self.room, |stores| match stores.git(repository) {
@@ -3092,7 +3104,6 @@ impl SealingPush {
           packed: None,
           landed: 0,
           attempt: homes::AttemptHolds::default(),
-          _foreground: self.push._foreground,
         })))
       }
       Err(refused) => {
@@ -3308,6 +3319,7 @@ fn based_moves(
 /// them, then each moved green's derived value kept. Committed, the store holds the push's objects and later records
 /// hold its moves alone. Refused, nothing of the store changed and the push still holds its objects.
 pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<(), GitRefused> {
+  let _foreground = foreground_turn();
   let repository = sealed.repository;
   // The pack the staging put in the content store, where its changeset landed on the node's store (A-767 C5).
   let landed_pack = (sealed.landed > 0)

@@ -177,6 +177,7 @@ impl StoreLender for ShardStores {
     reads: crate::vcs_http::git::upload::PackReads,
     resident: &mut crate::vcs_http::git::upload::Resident,
   ) {
+    let _foreground = super::foreground_turn();
     read_ahead(reads, resident).await;
   }
 
@@ -184,6 +185,7 @@ impl StoreLender for ShardStores {
     &mut self,
     waited: slates_git::store::packed::Waited,
   ) -> Option<super::read_through::Reading> {
+    let _foreground = super::foreground_turn();
     bring_back_window_within(waited)
       .await
       .ok()
@@ -227,6 +229,7 @@ impl StoreLender for ShardStores {
   /// amended), every version admitted with no walk has its sets derived, a turn at a time ([`super::git_derive`]), waited
   /// for whole: the answer is made from them.
   async fn encode(&mut self, id: RepositoryId) {
+    let _foreground = super::foreground_turn();
     // A-864 piece 2: the answer's own reads are brought back a turn ahead (`read_ahead`); its encoding's packs, where
     // one is due, by the encoding (`git_encode::encode_within`).
     // A-614 amended: the sets of versions admitted with no walk derived first, which the answer and the encoding read.
@@ -1083,8 +1086,6 @@ pub(crate) struct GitGeneration {
   head: Vec<u8>,
   /// The fetch counted live while its answer holds this generation (A-724 piece 3d: a fetch's room is a claim of its own).
   _fetching: crate::vcs_share::Live,
-  /// Holds the shard's foreground gate while this Git fetch generation is active.
-  _foreground: super::ForegroundTurn,
   /// The bytes the answer has written so far, as its edge reports them ([`StoreLender::wrote`]): learned as the
   /// repository's fetch demand once the answer ends.
   written: core::cell::Cell<u64>,
@@ -1154,7 +1155,6 @@ pub(crate) fn hold_in(
     refs,
     head,
     _fetching: crate::vcs_share::Live::fetch(id),
-    _foreground: super::foreground_turn(),
     written: core::cell::Cell::new(0),
   })
 }

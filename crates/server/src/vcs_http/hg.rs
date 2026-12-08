@@ -1408,6 +1408,7 @@ impl<S: HgStores> HgExchange<S> {
     request: &hg_wire::Request<'_>,
     answering: &mut Admission,
   ) -> Result<(), Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
     let cache_ctx = self.stores.cache_context();
     let small_key = cache_ctx.and_then(|(ns, _, _)| {
       request_small_wire_key(ns, &self.repository.name, request, self.request_room)
@@ -1589,6 +1590,7 @@ impl<S: HgStores> HgExchange<S> {
     mut streamed: Box<hg_http::Streamed>,
     out: &mut Vec<u8>,
   ) -> Result<bool, Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
     let before_out = out.len();
     let started = slates_rt::futures::now_ns();
     let quantum = self

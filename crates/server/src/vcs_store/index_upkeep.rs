@@ -130,9 +130,10 @@ fn begin(state: &mut ShardState, id: RepositoryId, runs: usize) {
 /// VCS foreground turn is active on this shard and yielding between slices until the merge ends.
 async fn drive(id: RepositoryId) {
   loop {
-    if super::foreground_gate::wait_idle().await {
+    super::foreground_gate::wait_idle(|| {
       let _ = crate::state::with_state_counted(|state| state.count(DEFERRED, 1));
-    }
+    })
+    .await;
     let more = crate::state::with_state_counted(|state| {
       if super::foreground_gate::is_active() {
         return true;
