@@ -1950,6 +1950,12 @@ impl ShardBulkCache {
     let cap = self.effective_cap(limit);
     body.shrink_to_fit();
     let final_cap = body.capacity();
+    if final_cap > charged {
+      self.queue_shard_release(shard_charged);
+      self.flush_shard_releases();
+      record_bulk_refused();
+      return false;
+    }
     let final_shard = if shard_charged > 0 {
       let want = u64::try_from(final_cap).unwrap_or(shard_charged);
       let excess = shard_charged.saturating_sub(want);
@@ -2020,6 +2026,17 @@ impl ShardBulkCache {
   }
 }
 
+/// Explicit lifecycle state of an owner-shard [`BulkRecorder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecorderState {
+  /// Actively accepting `reserve_hint`, `extend`, and `finish`.
+  Recording,
+  /// Aborted after an unshrinkable allocation rollback; no further writes or commit allowed.
+  Aborted,
+  /// Completed via `finish()` or `Drop`; active key and charges already released.
+  Finished,
+}
+
 /// `!Send` owner-shard bulk payload recorder enforcing single-recorder-per-key deduplication,
 /// live `ShardBudget` capacity accounting, and automatic rollback on drop.
 pub(crate) struct BulkRecorder {
@@ -2030,14 +2047,30 @@ pub(crate) struct BulkRecorder {
   limit: usize,
   charged: usize,
   shard_charged: u64,
-  active: bool,
+  state: RecorderState,
   _not_send: PhantomData<*const ()>,
 }
 
 impl BulkRecorder {
+  /// Releases `(delta, shard_delta)` back to [`HG_BULK_CACHE`] and `ShardBudget`.
+  fn release_delta(delta: usize, shard_delta: u64) {
+    if delta == 0 && shard_delta == 0 {
+      return;
+    }
+    HG_BULK_CACHE.with(|cell| {
+      if let Ok(mut cache) = cell.try_borrow_mut() {
+        cache.release_recording(delta, shard_delta);
+      }
+    });
+  }
+
   /// Grows `self.body` to at least `target` while charging exact `Vec::capacity()` deltas against
-  /// [`ShardBulkCache`] and live `ShardBudget`.
+  /// [`ShardBulkCache`] and live `ShardBudget`, rolling back cleanly on any refusal so
+  /// `self.body.capacity() <= self.charged` always holds.
   fn try_grow_to(&mut self, target: usize) -> bool {
+    if self.state != RecorderState::Recording {
+      return false;
+    }
     let delta = target.saturating_sub(self.charged);
     let reserved = HG_BULK_CACHE.with(|cell| {
       cell
@@ -2053,38 +2086,76 @@ impl BulkRecorder {
       .try_reserve_exact(target.saturating_sub(self.body.len()))
       .is_err()
     {
-      HG_BULK_CACHE.with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
-          cache.release_recording(delta, shard_delta);
-        }
-      });
+      Self::release_delta(delta, shard_delta);
       return false;
     }
     self.charged = self.charged.saturating_add(delta);
     self.shard_charged = self.shard_charged.saturating_add(shard_delta);
+    self.reconcile_allocator_rounding(delta, shard_delta)
+  }
+
+  /// Charges any excess `Vec::capacity()` added by allocator rounding past `self.charged`; if
+  /// refused by `self.limit` or `ShardBudget`, frees or shrinks the uncharged capacity and rolls
+  /// back the reservation before returning `false`.
+  fn reconcile_allocator_rounding(&mut self, delta: usize, shard_delta: u64) -> bool {
     let actual = self.body.capacity();
-    if actual > self.charged {
-      let extra = actual.saturating_sub(self.charged);
-      let extra_res = HG_BULK_CACHE.with(|cell| {
-        cell
-          .try_borrow_mut()
-          .ok()?
-          .reserve_recording(extra, self.limit)
-      });
-      let Some(extra_shard) = extra_res else {
-        return false;
-      };
+    if actual <= self.charged {
+      return true;
+    }
+    let extra = actual.saturating_sub(self.charged);
+    let extra_res = HG_BULK_CACHE.with(|cell| {
+      cell
+        .try_borrow_mut()
+        .ok()?
+        .reserve_recording(extra, self.limit)
+    });
+    if let Some(extra_shard) = extra_res {
       self.charged = actual;
       self.shard_charged = self.shard_charged.saturating_add(extra_shard);
+      return true;
     }
-    true
+    self.rollback_uncharged_growth(delta, shard_delta);
+    false
+  }
+
+  /// Rolls back an uncharged allocator-rounded allocation so zero uncharged capacity persists.
+  fn rollback_uncharged_growth(&mut self, delta: usize, shard_delta: u64) {
+    if self.body.is_empty() {
+      let all_charged = self.charged;
+      let all_shard = self.shard_charged;
+      self.body = Vec::new();
+      self.charged = 0;
+      self.shard_charged = 0;
+      Self::release_delta(all_charged, all_shard);
+      return;
+    }
+    let prior_charged = self.charged.saturating_sub(delta);
+    self.body.shrink_to(prior_charged);
+    if self.body.capacity() > prior_charged {
+      self.body.shrink_to_fit();
+    }
+    let shrunk_cap = self.body.capacity();
+    if shrunk_cap <= prior_charged {
+      self.charged = prior_charged;
+      self.shard_charged = self.shard_charged.saturating_sub(shard_delta);
+      Self::release_delta(delta, shard_delta);
+    } else if shrunk_cap > self.charged {
+      let all_charged = self.charged;
+      let all_shard = self.shard_charged;
+      self.body = Vec::new();
+      self.charged = 0;
+      self.shard_charged = 0;
+      self.state = RecorderState::Aborted;
+      Self::release_delta(all_charged, all_shard);
+    }
   }
 
   /// Pre-sizes `self.body` once from a known stream payload lower bound (`Streaming::counted()`),
   /// strictly bounded by `self.limit` and live `ShardBudget`, avoiding repeated doubling reallocs
   /// and over-allocation on cold stream clones.
   pub(crate) fn reserve_hint(&mut self, hint_bytes: usize) {
-    if !self.body.is_empty()
+    if self.state != RecorderState::Recording
+      || !self.body.is_empty()
       || hint_bytes == 0
       || hint_bytes <= self.body.capacity()
       || hint_bytes > self.limit
@@ -2098,6 +2169,10 @@ impl BulkRecorder {
   /// Appends `slice` while staying within `self.limit` and the shard's live budget; returns
   /// `false` (and counts [`HG_BULK_CACHE_REFUSED`]) if refused or if the repository epoch moved.
   pub(crate) fn extend(&mut self, slice: &[u8]) -> bool {
+    if self.state != RecorderState::Recording {
+      record_bulk_refused();
+      return false;
+    }
     if slice.is_empty() {
       return true;
     }
@@ -2132,20 +2207,27 @@ impl BulkRecorder {
 
   /// Commits the recorded bulk payload into [`HG_BULK_CACHE`] (releasing its active-recorder slot
   /// and reconciling its budget charge); returns whether the payload was cached. Leaves
-  /// `self.active` set and logs explicitly if `HG_BULK_CACHE` is already borrowed so failures are
-  /// never silently swallowed.
+  /// `self.state` un-finished and logs explicitly if `HG_BULK_CACHE` is already borrowed so
+  /// failures are never silently swallowed.
   pub(crate) fn finish(mut self) -> bool {
+    let was_aborted = self.state == RecorderState::Aborted;
     let committed = HG_BULK_CACHE.with(|cell| {
       let Ok(mut cache) = cell.try_borrow_mut() else {
         return None;
       };
-      self.active = false;
+      self.state = RecorderState::Finished;
       let key = self.key.clone();
-      let meta = (self.policy_version, self.media_type, self.limit);
-      let body = core::mem::take(&mut self.body);
       let charges = (self.charged, self.shard_charged);
       self.charged = 0;
       self.shard_charged = 0;
+      if was_aborted {
+        cache.active_recorders.remove(&key);
+        cache.release_recording(charges.0, charges.1);
+        record_bulk_refused();
+        return Some(false);
+      }
+      let meta = (self.policy_version, self.media_type, self.limit);
+      let body = core::mem::take(&mut self.body);
       Some(cache.commit_recorder(key, meta, body, charges))
     });
     match committed {
@@ -2163,14 +2245,14 @@ impl BulkRecorder {
 
 impl Drop for BulkRecorder {
   fn drop(&mut self) {
-    if !self.active {
+    if self.state == RecorderState::Finished {
       return;
     }
     let released = HG_BULK_CACHE.with(|cell| {
       let Ok(mut cache) = cell.try_borrow_mut() else {
         return false;
       };
-      self.active = false;
+      self.state = RecorderState::Finished;
       let charged = self.charged;
       let shard_charged = self.shard_charged;
       self.charged = 0;
@@ -2517,7 +2599,7 @@ pub(crate) fn begin_bulk_recorder(
     limit: cap_bytes,
     charged: 0,
     shard_charged: 0,
-    active: true,
+    state: RecorderState::Recording,
     _not_send: PhantomData,
   })
 }
@@ -4808,6 +4890,109 @@ mod tests {
     assert_eq!(lease.total_len(), 4096);
     drop(lease);
     invalidate_repo(repo_id);
+    clear_local_for_test();
+  }
+
+  /// Asserts `reserve_hint(cap)` on a fresh recorder with non-power-of-two `cap` never leaves
+  /// uncharged capacity or skews `recording_bytes`.
+  fn assert_reserve_hint_cap_invariant(cap: usize) {
+    let repo_id = RepositoryId { bytes: [0x63; 16] };
+    let key = super::BulkKey {
+      namespace: 0x6300,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: format!("hint-{cap}").into_bytes(),
+    };
+    let mut recorder =
+      super::begin_bulk_recorder(key, 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    recorder.reserve_hint(cap);
+    assert!(recorder.body.capacity() <= recorder.charged && recorder.charged <= cap);
+    drop(recorder);
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+  }
+
+  /// Asserts allocator rounding past `limit` on an empty `body` drops the oversized allocation and
+  /// rolls back `(delta, shard_delta)` cleanly so later `extend` charges exact capacity.
+  fn assert_empty_rounding_rollback(repo_id: RepositoryId, cap: usize) {
+    let key = super::BulkKey {
+      namespace: 0x6400,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"rounding-empty".to_vec(),
+    };
+    let mut recorder =
+      super::begin_bulk_recorder(key, 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    recorder.body = Vec::with_capacity(5000);
+    assert!(!recorder.try_grow_to(cap));
+    assert_eq!(recorder.body.capacity(), 0);
+    assert_eq!(recorder.charged, 0);
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+    assert!(recorder.extend(&vec![0xab; 2048]));
+    assert!(recorder.body.capacity() <= recorder.charged && recorder.charged <= cap);
+    assert_eq!(super::bulk_recording_bytes_for_test(), recorder.charged);
+    drop(recorder);
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+  }
+
+  /// Finishes `rec`, verifies the leased byte length, invalidates `repo_id`, and asserts zero
+  /// residual `recording_bytes`.
+  fn assert_recorder_commits_and_releases(
+    rec: super::BulkRecorder,
+    key: &super::BulkKey,
+    repo_id: RepositoryId,
+    expected_len: usize,
+  ) {
+    assert!(rec.finish());
+    let lease = super::lease_bulk(key, 1).unwrap();
+    assert_eq!(lease.total_len(), expected_len);
+    drop(lease);
+    invalidate_repo(repo_id);
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+  }
+
+  /// Asserts allocator rounding past `limit` on a non-empty `body` shrinks back cleanly, preserves
+  /// prior prefix bytes, and allows subsequent bounded `extend` + `finish`.
+  fn assert_nonempty_rounding_rollback(repo_id: RepositoryId, cap: usize) {
+    let key = super::BulkKey {
+      namespace: 0x6400,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"rounding-nonempty".to_vec(),
+    };
+    let mut rec =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    assert!(rec.extend(&vec![0x11; 1024]));
+    let prior_charged = rec.charged;
+    let mut rounded = Vec::with_capacity(5000);
+    rounded.extend_from_slice(&rec.body);
+    rec.body = rounded;
+    assert!(!rec.try_grow_to(cap));
+    assert!(rec.body.capacity() <= rec.charged && rec.charged <= cap);
+    assert_eq!(rec.charged, prior_charged);
+    assert_eq!(super::bulk_recording_bytes_for_test(), prior_charged);
+    assert_eq!(rec.body, vec![0x11; 1024]);
+    assert!(rec.extend(&vec![0x22; 1024]));
+    assert_recorder_commits_and_releases(rec, &key, repo_id, 2048);
+  }
+
+  /// W12-A2 R1 Blocker #3: Do: test `reserve_hint(cap)` with non-power-of-two caps (`4097`,
+  /// `5000`, `limit`) and simulate allocator rounding past `limit` (`actual > charged` when
+  /// `reserve_recording(extra, limit)` returns `None`) on both empty and non-empty `body`.
+  /// Expect: `body.capacity() <= charged && charged <= cap` always holds, failed growth rolls back
+  /// `(delta, shard_delta)` cleanly, and subsequent `extend()` never writes into uncharged
+  /// capacity or skews `recording_bytes` / `ShardBudget`.
+  #[test]
+  fn bulk_recorder_try_grow_and_reserve_hint_never_leak_uncharged_capacity() {
+    clear_local_for_test();
+    for cap in [4097usize, 5000usize, 8192usize] {
+      assert_reserve_hint_cap_invariant(cap);
+    }
+    let repo_id = RepositoryId { bytes: [0x64; 16] };
+    assert_empty_rounding_rollback(repo_id, 4097);
+    assert_nonempty_rounding_rollback(repo_id, 4097);
     clear_local_for_test();
   }
 }

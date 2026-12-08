@@ -1524,15 +1524,8 @@ impl HgIndex {
   ) -> impl Iterator<Item = Option<(u32, ChangesetRow<'s>)>> + use<'s> {
     let [s0, s1, s2, s3] = start.to_be_bytes();
     let start_key = [LOG_ROW, CHANGELOG_KEY, s0, s1, s2, s3];
-    let end_key = if start >= end {
-      start_key.to_vec()
-    } else if end == u32::MAX {
-      past_prefix(&[LOG_ROW, CHANGELOG_KEY])
-    } else {
-      let [e0, e1, e2, e3] = end.to_be_bytes();
-      vec![LOG_ROW, CHANGELOG_KEY, e0, e1, e2, e3]
-    };
-    let exclude_max = end == u32::MAX;
+    let [e0, e1, e2, e3] = start.max(end).to_be_bytes();
+    let end_key = [LOG_ROW, CHANGELOG_KEY, e0, e1, e2, e3];
     self
       .rows
       .iter_range(store, (&start_key, &end_key))
@@ -1542,9 +1535,6 @@ impl HgIndex {
           return None;
         }
         let rev = u32::from_be_bytes(*rest.first_chunk::<REV_BYTES>()?);
-        if exclude_max && rev == u32::MAX {
-          return None;
-        }
         Some(read_changeset(&row).map(|changeset| (rev, changeset)))
       })
   }
@@ -3178,5 +3168,63 @@ mod topo_heads_tests {
       .expect("merge on fork");
     assert_eq!(forked.topological_head_revs(), vec![1, 4]);
     assert_matches(&forked, &store);
+  }
+
+  /// W12-A2 P4 #1 (`HgIndex::changesets_range` half-open `[start, end)` boundary): Do: append
+  /// revisions 0..3 and query `changesets_range` with `(0, u32::MAX)`, `(1, 3)`, `(2, 2)`, and
+  /// `(3, 1)`. Expect: half-open `[start, end)` matches `changeset(rev)` in ascending order with
+  /// zero off-by-one or overflow at `end == u32::MAX` and empty iterators when `start >= end`.
+  #[test]
+  fn changesets_range_handles_u32_max_and_empty_bounds() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("content store");
+    let mut index = HgIndex::new();
+    let n0 = node_of(10);
+    let n1 = node_of(11);
+    let n2 = node_of(12);
+    let t0 = put_text(&mut store, 10);
+    let t1 = put_text(&mut store, 11);
+    let t2 = put_text(&mut store, 12);
+    let mk = |node, p1, text| NewChangeset {
+      node,
+      p1,
+      p2: NULL_NODE,
+      flags: 0,
+      len: 9,
+      text,
+      manifest: NULL_NODE,
+      closed: false,
+      branch: b"default",
+    };
+    index
+      .append_changesets(
+        &mut store,
+        &[mk(n0, NULL_NODE, t0), mk(n1, n0, t1), mk(n2, n1, t2)],
+      )
+      .expect("append");
+
+    let all: Vec<(u32, Node)> = index
+      .changesets_range(&store, 0, u32::MAX)
+      .map(|item| {
+        let (rev, row) = item.expect("row");
+        (rev, row.node)
+      })
+      .collect();
+    assert_eq!(all, vec![(0, n0), (1, n1), (2, n2)]);
+
+    let sub: Vec<(u32, Node)> = index
+      .changesets_range(&store, 1, 3)
+      .map(|item| {
+        let (rev, row) = item.expect("row");
+        (rev, row.node)
+      })
+      .collect();
+    assert_eq!(sub, vec![(1, n1), (2, n2)]);
+
+    assert_eq!(index.changesets_range(&store, 2, 2).count(), 0);
+    assert_eq!(index.changesets_range(&store, 3, 1).count(), 0);
+    assert_eq!(
+      index.changesets_range(&store, u32::MAX, u32::MAX).count(),
+      0
+    );
   }
 }

@@ -668,6 +668,49 @@ const PHASEROOTS: &[u8] = b"phaseroots";
 /// closing zero-length chunk when the `STREAM2` part finishes).
 const BUNDLE2_CHUNK_OVERHEAD: u64 = 8;
 
+/// Format: 4-byte big-endian `u32` bundle2 payload chunk length prefix
+/// (`crate::bundle2::put_payload_chunk`).
+const BUNDLE2_CHUNK_LEN_BYTES: u64 = 4;
+
+/// Format: 2-byte HTTP `application/mercurial-0.2` wire compression engine tag (`UN`).
+const HTTP_V2_ENGINE_TAG_BYTES: u64 = 2;
+
+/// Format: 8-byte `HG20` bundle2 stream header plus 4-byte zero end-of-stream marker.
+const BUNDLE2_STREAM_WRAP_BYTES: u64 = 12;
+
+/// Format: fixed `STREAM2` part header framing and parameter keys (`4B len + 1B type_len +
+/// 7B "STREAM2" + 4B part_id + 2B param_counts + 6B param len headers + "bytecount" (9) +
+/// "filecount" (9) + "requirements" (12)`).
+const STREAM2_PART_KEYS_BYTES: u64 = 54;
+
+/// Format: maximum decimal ASCII bytes of a `u64` parameter value (`u64::MAX` = 20 digits).
+const DECIMAL_U64_BYTES: u64 = 20;
+
+/// Format: worst-case URL percent-encoding factor (`%XX` = 3 bytes per input byte).
+const URL_QUOTE_FACTOR: u64 = 3;
+
+/// Derived: minimum coalesced `stream2` payload chunk granularity (one 4 KiB page) for bounding
+/// 4-byte bundle2 payload chunk headers in [`Answering::stream_byte_hint`].
+const STREAM2_CHUNK_GRANULARITY: u64 = 4096;
+
+/// Derived: bundle2 and HTTP V2 framing overhead around a `STREAM2` payload of `bytes` raw file
+/// bytes (fixed stream/part headers, closing chunks, and per-page payload chunk length prefixes).
+fn stream2_bundle_framing_allowance(bytes: u64) -> u64 {
+  let reqs_quoted =
+    to_u64(crate::render::STREAM_REQUIREMENTS.len()).saturating_mul(URL_QUOTE_FACTOR);
+  let fixed = HTTP_V2_ENGINE_TAG_BYTES
+    .saturating_add(BUNDLE2_STREAM_WRAP_BYTES)
+    .saturating_add(STREAM2_PART_KEYS_BYTES)
+    .saturating_add(DECIMAL_U64_BYTES.saturating_mul(2))
+    .saturating_add(reqs_quoted)
+    .saturating_add(BUNDLE2_CHUNK_OVERHEAD);
+  let chunks = bytes
+    .div_ceil(STREAM2_CHUNK_GRANULARITY)
+    .max(1)
+    .saturating_mul(BUNDLE2_CHUNK_LEN_BYTES);
+  fixed.saturating_add(chunks)
+}
+
 /// Format: a draft root's line before its node (`phases.draft`'s number and a space).
 const DRAFT_ROOT: &[u8] = b"1 ";
 
@@ -856,18 +899,32 @@ impl Answering {
     self.walk.as_ref()?.peek_next_chunks(room)
   }
 
-  /// Estimated total payload bytes once a `stream2` clone's count stage completes (`Counted::Served`),
-  /// used by `BulkRecorder` to pre-size its buffer cleanly within the shard admission ceiling.
+  /// Estimated total framed payload bytes once a `stream2` clone's count stage completes
+  /// (`Counted::Served`), including derived per-file entry headers, bundle2 stream/part/chunk
+  /// framing, and any pre-encoded trailing parts so `BulkRecorder::reserve_hint` avoids a 2x
+  /// reallocation copy right before cold stream-clone completion.
   pub fn stream_byte_hint(&self) -> Option<u64> {
     let stream = self.stream.as_ref()?;
-    let crate::render::Counted::Served { bytes, .. } = stream.streaming.counted() else {
+    let crate::render::Counted::Served { files, bytes } = stream.streaming.counted() else {
       return None;
     };
-    let phaseroots = stream.phaseroots.as_ref().map_or(0, |r| r.byte_len());
+    let (files, bytes) = match stream.phaseroots.as_ref() {
+      Some(roots) => (
+        files.saturating_add(1),
+        bytes.saturating_add(roots.byte_len()),
+      ),
+      None => (files, bytes),
+    };
+    let files = files.saturating_add(stream.caches.file_count());
+    let bytes = bytes.saturating_add(stream.caches.byte_count());
+    let entry_headers = crate::render::stream2_entry_framing_allowance(files);
+    let bundle_framing = stream2_bundle_framing_allowance(bytes);
+    let tail = self.tail.as_ref().map_or(0, |tail| to_u64(tail.len()));
     Some(
       bytes
-        .saturating_add(phaseroots)
-        .saturating_add(stream.caches.byte_count()),
+        .saturating_add(entry_headers)
+        .saturating_add(bundle_framing)
+        .saturating_add(tail),
     )
   }
 
@@ -1913,6 +1970,8 @@ pub struct PendingDecodeBatch {
   pub data: Vec<u8>,
   /// Per-chunk offset, framing flag, and admission limit inside `data`.
   pub specs: Vec<DecodeChunkSpec>,
+  /// Cumulative decoded plain-byte ceiling across the entire batch (derived from caller's room).
+  pub max_total_bytes: u64,
   /// Step copy budget bounding scratch retention inside worker decoders.
   pub step_copy: crate::render::StepCopy,
 }
@@ -1968,18 +2027,35 @@ pub struct DecodedChunksSlice {
 }
 
 /// Decodes `specs` referencing `data` into one contiguous [`DecodedChunksSlice`] using a local
-/// [`ChunkDecoder`] (zero shard TLS mutation, `Send`-clean for `BulkPool` workers).
+/// [`ChunkDecoder`] (zero shard TLS mutation, `Send`-clean for `BulkPool` workers), enforcing a
+/// cumulative plain-byte cap of `max_total_bytes.min(u32::MAX)` and fallible `try_reserve`
+/// allocations so compressible chunks cannot blow out memory.
 pub fn decode_chunks_slice(
   data: &[u8],
   specs: &[DecodeChunkSpec],
+  max_total_bytes: u64,
   step_copy: crate::render::StepCopy,
 ) -> DecodedChunksSlice {
+  let batch_cap = max_total_bytes.min(u64::from(u32::MAX));
   let mut decoder = ChunkDecoder::default();
   let mut out = Vec::new();
-  let mut results = Vec::with_capacity(specs.len());
+  let mut results = Vec::new();
+  if results.try_reserve_exact(specs.len()).is_err() {
+    return DecodedChunksSlice {
+      data: Vec::new(),
+      results: Vec::new(),
+      stats: DecodedBatchStats::default(),
+    };
+  }
   let mut stats = DecodedBatchStats::default();
   for spec in specs {
-    let outcome = decode_one_spec(&mut decoder, data, *spec, step_copy, (&mut out, &mut stats));
+    let outcome = decode_one_spec(
+      &mut decoder,
+      data,
+      *spec,
+      (batch_cap, step_copy),
+      (&mut out, &mut stats),
+    );
     results.push(outcome);
   }
   DecodedChunksSlice {
@@ -1989,12 +2065,13 @@ pub fn decode_chunks_slice(
   }
 }
 
-/// Decodes one [`DecodeChunkSpec`] appending plain bytes to `out` and accumulating `stats`.
+/// Decodes one [`DecodeChunkSpec`] appending plain bytes to `out` within `batch_cap` and
+/// accumulating `stats`.
 fn decode_one_spec(
   decoder: &mut ChunkDecoder,
   data: &[u8],
   spec: DecodeChunkSpec,
-  step_copy: crate::render::StepCopy,
+  (batch_cap, step_copy): (u64, crate::render::StepCopy),
   (out, stats): (&mut Vec<u8>, &mut DecodedBatchStats),
 ) -> Result<core::ops::Range<u32>, crate::revlog_chunk::DecodeRefused> {
   let start_in =
@@ -2004,54 +2081,91 @@ fn decode_one_spec(
   let stored = data
     .get(start_in..end_in)
     .ok_or(crate::revlog_chunk::DecodeRefused::Corrupt)?;
+  let used = to_u64(out.len());
+  let batch_left = batch_cap.saturating_sub(used);
+  let effective_most = spec.most.min(batch_left);
   let t0 = decode_clock_ns(step_copy);
   let (plain, reused_dctx, reused_scratch) =
-    decoder.decode_plain_local(spec.is_chunk, stored, spec.most, step_copy)?;
+    decoder.decode_plain_local(spec.is_chunk, stored, effective_most, step_copy)?;
   let elapsed = decode_clock_ns(step_copy).saturating_sub(t0);
-  let out_start = u32::try_from(out.len()).map_err(|_| {
+  let (out_start, out_end) = checked_output_range(out.len(), plain.len(), batch_left)?;
+  if out.try_reserve(plain.len()).is_err() {
+    return Err(crate::revlog_chunk::DecodeRefused::PastAdmission(
+      PastAdmission {
+        asked: used.saturating_add(to_u64(plain.len())),
+        left: batch_left,
+      },
+    ));
+  }
+  out.extend_from_slice(plain);
+  if spec.is_chunk {
+    record_batch_spec_stats(
+      stats,
+      (to_u64(plain.len()), to_u64(stored.len()), elapsed),
+      (reused_dctx, reused_scratch),
+    );
+  }
+  Ok(out_start..out_end)
+}
+
+/// Computes checked `Range<u32>` bounds for appending `plain_len` bytes onto `out_len`.
+fn checked_output_range(
+  out_len: usize,
+  plain_len: usize,
+  batch_left: u64,
+) -> Result<(u32, u32), crate::revlog_chunk::DecodeRefused> {
+  let out_start = u32::try_from(out_len).map_err(|_| {
     crate::revlog_chunk::DecodeRefused::PastAdmission(PastAdmission {
-      asked: to_u64(out.len()).saturating_add(to_u64(plain.len())),
-      left: u64::from(u32::MAX),
+      asked: to_u64(out_len).saturating_add(to_u64(plain_len)),
+      left: batch_left,
     })
   })?;
   let out_end_usize =
-    out
-      .len()
-      .checked_add(plain.len())
+    out_len
+      .checked_add(plain_len)
       .ok_or(crate::revlog_chunk::DecodeRefused::PastAdmission(
         PastAdmission {
           asked: u64::MAX,
-          left: u64::from(u32::MAX),
+          left: batch_left,
         },
       ))?;
   let out_end = u32::try_from(out_end_usize).map_err(|_| {
     crate::revlog_chunk::DecodeRefused::PastAdmission(PastAdmission {
       asked: to_u64(out_end_usize),
-      left: u64::from(u32::MAX),
+      left: batch_left,
     })
   })?;
-  out.extend_from_slice(plain);
-  if spec.is_chunk {
-    let plain_u64 = to_u64(plain.len());
-    stats.chunks = stats.chunks.saturating_add(1);
-    stats.plain_bytes = stats.plain_bytes.saturating_add(plain_u64);
-    stats.stored_bytes = stats.stored_bytes.saturating_add(to_u64(stored.len()));
-    stats.most_bytes = stats.most_bytes.max(plain_u64);
-    stats.ns = stats.ns.saturating_add(elapsed);
-    if reused_dctx {
-      stats.dctx_reuses = stats.dctx_reuses.saturating_add(1);
-    }
-    if reused_scratch {
-      stats.scratch_reuses = stats.scratch_reuses.saturating_add(1);
-    }
+  Ok((out_start, out_end))
+}
+
+/// Accumulates one decoded chunk's counters into `stats`.
+fn record_batch_spec_stats(
+  stats: &mut DecodedBatchStats,
+  (plain_bytes, stored_bytes, elapsed): (u64, u64, u64),
+  (reused_dctx, reused_scratch): (bool, bool),
+) {
+  stats.chunks = stats.chunks.saturating_add(1);
+  stats.plain_bytes = stats.plain_bytes.saturating_add(plain_bytes);
+  stats.stored_bytes = stats.stored_bytes.saturating_add(stored_bytes);
+  stats.most_bytes = stats.most_bytes.max(plain_bytes);
+  stats.ns = stats.ns.saturating_add(elapsed);
+  if reused_dctx {
+    stats.dctx_reuses = stats.dctx_reuses.saturating_add(1);
   }
-  Ok(out_start..out_end)
+  if reused_scratch {
+    stats.scratch_reuses = stats.scratch_reuses.saturating_add(1);
+  }
 }
 
 /// Decodes an entire [`PendingDecodeBatch`] serially on the calling thread (inline default of the
 /// `W12-A2b` `BulkPool` seam; R8 single unified path when `workers == 0`).
 pub fn decode_chunks_batch(batch: PendingDecodeBatch) -> DecodedChunkBatch {
-  let slice = decode_chunks_slice(&batch.data, &batch.specs, batch.step_copy);
+  let slice = decode_chunks_slice(
+    &batch.data,
+    &batch.specs,
+    batch.max_total_bytes,
+    batch.step_copy,
+  );
   DecodedChunkBatch {
     tag: batch.tag,
     data: slice.data,
@@ -2065,12 +2179,13 @@ fn fold_decoded_batch_stats(stats: DecodedBatchStats) {
   if stats.chunks == 0 {
     return;
   }
-  if let (Ok(plain), Ok(stored)) = (
-    usize::try_from(stats.plain_bytes),
-    usize::try_from(stats.stored_bytes),
-  ) {
-    crate::revlog_chunk::record_decoded(plain, stored, stats.ns);
-  }
+  crate::revlog_chunk::record_decoded_batch(
+    stats.chunks,
+    stats.plain_bytes,
+    stats.stored_bytes,
+    stats.most_bytes,
+    stats.ns,
+  );
   DECODE_COUNTS.with(|counts| {
     let mut now = counts.get();
     now.chunks = now.chunks.saturating_add(stats.chunks);
@@ -2900,7 +3015,11 @@ enum ChunkBatchPayload {
   Stored(crate::render::FlatChunks),
   StoredVecs(Vec<Vec<u8>>),
   Decoded(DecodedChunkBatch),
-  InFlight,
+  /// Batch moved out via [`Files::take_decode_batch`] awaiting a matching [`DecodedChunkBatch`] of
+  /// exactly `len` entries.
+  InFlight {
+    len: usize,
+  },
 }
 
 /// One live chunk batch referenced by one or more [`Ahead`] items in [`Files`].
@@ -3154,7 +3273,9 @@ impl<V> Files<V> {
   }
 
   /// Extracts the front undecoded flat `ChunkBatchBuf` for off-shard or parallel
-  /// [`decode_chunks_batch`] decompression (`W12-A2b` `BulkPool` seam).
+  /// [`decode_chunks_batch`] decompression (`W12-A2b` `BulkPool` seam), emitting zero-byte skipped
+  /// specs for indices already consumed from `self.ahead` so index positions stay aligned with zero
+  /// dead-byte decode/copy cost.
   fn take_decode_batch(
     &mut self,
     queue: DecodeQueue,
@@ -3166,58 +3287,49 @@ impl<V> Files<V> {
       .iter()
       .position(|batch| matches!(batch.payload, ChunkBatchPayload::Stored(_)))?;
     let batch_id = self.chunk_batches.get(pos)?.id;
-    let mut specs_is_chunk = Vec::new();
-    for ahead in &self.ahead {
-      if let ChunkRef::Stored {
-        batch_id: id,
-        index,
-      } = ahead.chunk
-        && id == batch_id
-      {
-        let is_chunk = ahead.row.is_some_and(|row| row.place.chunk);
-        if specs_is_chunk.len() <= index {
-          specs_is_chunk.resize(index.saturating_add(1), false);
-        }
-        if let Some(slot) = specs_is_chunk.get_mut(index) {
-          *slot = is_chunk;
-        }
-      }
-    }
+    let live_mask = collect_live_mask(&self.ahead, batch_id);
     let batch = self.chunk_batches.get_mut(pos)?;
-    let ChunkBatchPayload::Stored(flat) =
-      core::mem::replace(&mut batch.payload, ChunkBatchPayload::InFlight)
-    else {
+    let expected_len = match &batch.payload {
+      ChunkBatchPayload::Stored(flat) => flat.ranges.len(),
+      _ => return None,
+    };
+    let ChunkBatchPayload::Stored(flat) = core::mem::replace(
+      &mut batch.payload,
+      ChunkBatchPayload::InFlight { len: expected_len },
+    ) else {
       return None;
     };
-    let mut specs = Vec::with_capacity(flat.ranges.len());
-    for (index, range) in flat.ranges.iter().enumerate() {
-      let is_chunk = specs_is_chunk.get(index).copied().unwrap_or(false);
-      specs.push(DecodeChunkSpec {
-        start: range.start,
-        end: range.end,
-        is_chunk,
-        most: max_bytes,
-      });
-    }
+    let specs = build_decode_specs(&flat.ranges, &live_mask, max_bytes);
     Some(PendingDecodeBatch {
       tag: DecodeBatchTag { queue, batch_id },
       data: flat.data,
       specs,
+      max_total_bytes: max_bytes.min(u64::from(u32::MAX)),
       step_copy,
     })
   }
 
-  /// Installs a completed [`DecodedChunkBatch`] into its matching `InFlight` batch buffer.
+  /// Installs a completed [`DecodedChunkBatch`] into its matching `InFlight` batch buffer,
+  /// refusing (`self.unkept = true`) on missing target, non-`InFlight` state, or mismatched length.
   fn give_decoded_batch(&mut self, decoded: DecodedChunkBatch) {
     let batch_id = decoded.tag.batch_id;
-    fold_decoded_batch_stats(decoded.stats);
     let Some(batch) = self
       .chunk_batches
       .iter_mut()
       .find(|batch| batch.id == batch_id)
     else {
+      self.unkept = true;
       return;
     };
+    let ChunkBatchPayload::InFlight { len } = batch.payload else {
+      self.unkept = true;
+      return;
+    };
+    if decoded.results.len() != len {
+      self.unkept = true;
+      return;
+    }
+    fold_decoded_batch_stats(decoded.stats);
     batch.payload = ChunkBatchPayload::Decoded(decoded);
     for ahead in &mut self.ahead {
       if let ChunkRef::Stored {
@@ -3230,6 +3342,59 @@ impl<V> Files<V> {
       }
     }
   }
+}
+
+/// Scans `ahead` for live entries referencing `batch_id`, returning `Some(is_chunk)` at live
+/// indices and `None` at indices already consumed from `ahead`.
+fn collect_live_mask(
+  ahead: &std::collections::VecDeque<Ahead>,
+  batch_id: u64,
+) -> Vec<Option<bool>> {
+  let mut live_mask = Vec::new();
+  for entry in ahead {
+    if let ChunkRef::Stored {
+      batch_id: id,
+      index,
+    } = entry.chunk
+      && id == batch_id
+    {
+      let is_chunk = entry.row.is_some_and(|row| row.place.chunk);
+      if live_mask.len() <= index {
+        live_mask.resize(index.saturating_add(1), None);
+      }
+      if let Some(slot) = live_mask.get_mut(index) {
+        *slot = Some(is_chunk);
+      }
+    }
+  }
+  live_mask
+}
+
+/// Builds index-aligned [`DecodeChunkSpec`] items for `ranges`, substituting a zero-byte no-op
+/// spec for indices already consumed before [`Files::take_decode_batch`].
+fn build_decode_specs(
+  ranges: &[core::ops::Range<u32>],
+  live_mask: &[Option<bool>],
+  max_bytes: u64,
+) -> Vec<DecodeChunkSpec> {
+  let mut specs = Vec::with_capacity(ranges.len());
+  for (index, range) in ranges.iter().enumerate() {
+    match live_mask.get(index).copied().flatten() {
+      Some(is_chunk) => specs.push(DecodeChunkSpec {
+        start: range.start,
+        end: range.end,
+        is_chunk,
+        most: max_bytes,
+      }),
+      None => specs.push(DecodeChunkSpec {
+        start: 0,
+        end: 0,
+        is_chunk: false,
+        most: 0,
+      }),
+    }
+  }
+  specs
 }
 
 /// Borrows the stored or pre-decoded chunk payload of `ahead.front()` from `chunk_batches`,
@@ -4151,7 +4316,7 @@ impl Walk {
     let front_chunk = self
       .changesets
       .front_chunk()
-      .unwrap_or(FrontChunk::Stored(&[]));
+      .ok_or_else(no_changeset_text)?;
     let step_copy = store.step_copy();
     let manifest = match row.base {
       None => {
@@ -4603,10 +4768,7 @@ impl Walk {
     let Some(row) = ahead.row else {
       return Err(no_manifest());
     };
-    let front_chunk = self
-      .manifests
-      .front_chunk()
-      .unwrap_or(FrontChunk::Stored(&[]));
+    let front_chunk = self.manifests.front_chunk().ok_or_else(no_manifest)?;
     let matched = row.base.and_then(|base| {
       self
         .manifest_last
@@ -4956,8 +5118,10 @@ impl Walk {
       return self.emit_file_fallback(open, opening_new, (row, header), (room, coalescing), out);
     }
     let node = ahead.node;
-    let front_chunk = front_chunk_in(&self.files.ahead, &self.files.chunk_batches)
-      .unwrap_or(FrontChunk::Stored(&[]));
+    let front_chunk =
+      front_chunk_in(&self.files.ahead, &self.files.chunk_batches).ok_or(Refusal::Store {
+        what: "a file revision",
+      })?;
     let plain = resolve_front_plain(
       &mut self.decoder,
       &row.place,
@@ -7200,7 +7364,7 @@ mod stream_slice_tests {
       });
     }
 
-    let slice = super::decode_chunks_slice(&data, &specs, step);
+    let slice = super::decode_chunks_slice(&data, &specs, 1 << 20, step);
     // Off-shard batch decode must not mutate shard TLS telemetry until `fold_decoded_batch_stats`.
     assert_eq!(super::take_decode_counts().chunks, 0);
     assert_eq!(slice.stats.chunks, 5);
@@ -7227,10 +7391,524 @@ mod stream_slice_tests {
         (got, want) => panic!("item {idx} refusal mismatch: got {got:?}, want {want:?}"),
       }
     }
+    assert_folded_batch_stats(slice.stats);
+  }
+
+  /// Verifies that folding `stats` updates both `getbundle::take_decode_counts` and
+  /// `revlog_chunk::take_counts` with exact chunk counts, byte sums, and per-chunk maximum.
+  fn assert_folded_batch_stats(stats: super::DecodedBatchStats) {
     let _ = super::take_decode_counts();
-    super::fold_decoded_batch_stats(slice.stats);
+    let _ = revlog_chunk::take_counts();
+    super::fold_decoded_batch_stats(stats);
     let folded = super::take_decode_counts();
-    assert_eq!(folded.chunks, slice.stats.chunks);
-    assert_eq!(folded.plain_bytes, slice.stats.plain_bytes);
+    let chunk_counts = revlog_chunk::take_counts();
+    assert_eq!(folded.chunks, stats.chunks);
+    assert_eq!(folded.plain_bytes, stats.plain_bytes);
+    assert_eq!(folded.most_bytes, stats.most_bytes);
+    assert_eq!(chunk_counts.decode.chunks, stats.chunks);
+    assert_eq!(chunk_counts.decode.plain_bytes, stats.plain_bytes);
+    assert_eq!(chunk_counts.decode.stored_bytes, stats.stored_bytes);
+    assert_eq!(chunk_counts.decode_most, stats.most_bytes);
+  }
+
+  /// Packs `chunks` into one contiguous [`crate::render::FlatChunks`] for `give_chunks_flat`.
+  fn pack_flat(chunks: &[&[u8]]) -> crate::render::FlatChunks {
+    let mut data = Vec::new();
+    let mut ranges = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+      let start = u32::try_from(data.len()).unwrap();
+      data.extend_from_slice(chunk);
+      let end = u32::try_from(data.len()).unwrap();
+      ranges.push(start..end);
+    }
+    crate::render::FlatChunks { data, ranges }
+  }
+
+  /// Builds a let-go fixture (non-resident changelog delta, manifest, and file) so `Walk` uses
+  /// `Files::chunk_batches` and supports `take_decode_batch` / `give_decoded_batch`.
+  struct StoredWalkFixture {
+    store: ContentStore,
+    index: HgIndex,
+    rows: BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    tip: Node,
+  }
+
+  fn stored_walk_fixture() -> StoredWalkFixture {
+    let mut mut_store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows = BTreeMap::new();
+    let mut chunks = BTreeMap::new();
+
+    let file_text = b"hello file body\n".to_vec();
+    let file_node = node::compute(&NULL_NODE, &NULL_NODE, &file_text).unwrap();
+    let file_id = mut_store.put_object(&file_text).unwrap();
+    let mut file_chunk = Vec::new();
+    revlog_chunk::chunk(&file_text, Pass::Send, &mut file_chunk).unwrap();
+    let file_payload = ContentId::of(&file_chunk).0;
+    rows.insert(
+      (b"a.txt".to_vec(), file_node),
+      StoredRevision {
+        text: file_id.0,
+        base: None,
+        place: StoredPlace {
+          payload: file_payload,
+          offset: 0,
+          len: super::to_u64(file_chunk.len()),
+          chunk: true,
+        },
+      },
+    );
+    chunks.insert(file_payload, file_chunk);
+
+    let mut manifest_text = b"a.txt\0".to_vec();
+    crate::pushkey::encode_hex(&file_node, &mut manifest_text);
+    manifest_text.push(b'\n');
+    let manifest_node = node::compute(&NULL_NODE, &NULL_NODE, &manifest_text).unwrap();
+    let manifest_id = mut_store.put_object(&manifest_text).unwrap();
+    let mut manifest_chunk = Vec::new();
+    revlog_chunk::chunk(&manifest_text, Pass::Send, &mut manifest_chunk).unwrap();
+    let manifest_payload = ContentId::of(&manifest_chunk).0;
+    rows.insert(
+      (crate::push::intake::MANIFEST_PATH.to_vec(), manifest_node),
+      StoredRevision {
+        text: manifest_id.0,
+        base: None,
+        place: StoredPlace {
+          payload: manifest_payload,
+          offset: 0,
+          len: super::to_u64(manifest_chunk.len()),
+          chunk: true,
+        },
+      },
+    );
+    chunks.insert(manifest_payload, manifest_chunk);
+
+    let mut cs0_text = Vec::new();
+    crate::pushkey::encode_hex(&manifest_node, &mut cs0_text);
+    cs0_text.extend_from_slice(b"\nauthor\n0 0\na.txt\n\nc0\n");
+    let cs0_node = node::compute(&NULL_NODE, &NULL_NODE, &cs0_text).unwrap();
+    let cs0_id = mut_store.put_object(&cs0_text).unwrap();
+    let mut cs0_chunk = Vec::new();
+    revlog_chunk::chunk(&cs0_text, Pass::Send, &mut cs0_chunk).unwrap();
+    let cs0_payload = ContentId::of(&cs0_chunk).0;
+    rows.insert(
+      (crate::push::intake::CHANGELOG_PATH.to_vec(), cs0_node),
+      StoredRevision {
+        text: cs0_id.0,
+        base: None,
+        place: StoredPlace {
+          payload: cs0_payload,
+          offset: 0,
+          len: super::to_u64(cs0_chunk.len()),
+          chunk: true,
+        },
+      },
+    );
+    chunks.insert(cs0_payload, cs0_chunk);
+
+    let mut cs1_text = Vec::new();
+    crate::pushkey::encode_hex(&manifest_node, &mut cs1_text);
+    cs1_text.extend_from_slice(b"\nauthor\n1 0\n\nc1\n");
+    let cs1_node = node::compute(&cs0_node, &NULL_NODE, &cs1_text).unwrap();
+    let cs1_id = mut_store.put_object(&cs1_text).unwrap();
+    let mut cs1_delta = Vec::new();
+    crate::delta::encode_lines(&cs0_text, &cs1_text, &mut cs1_delta).unwrap();
+    let mut cs1_chunk = Vec::new();
+    revlog_chunk::chunk(&cs1_delta, Pass::Send, &mut cs1_chunk).unwrap();
+    let cs1_payload = ContentId::of(&cs1_chunk).0;
+    rows.insert(
+      (crate::push::intake::CHANGELOG_PATH.to_vec(), cs1_node),
+      StoredRevision {
+        text: cs1_id.0,
+        base: Some(cs0_id.0),
+        place: StoredPlace {
+          payload: cs1_payload,
+          offset: 0,
+          len: super::to_u64(cs1_chunk.len()),
+          chunk: true,
+        },
+      },
+    );
+    chunks.insert(cs1_payload, cs1_chunk);
+
+    index
+      .append_changesets(
+        &mut mut_store,
+        &[
+          NewChangeset {
+            node: cs0_node,
+            p1: NULL_NODE,
+            p2: NULL_NODE,
+            flags: 0,
+            len: super::to_u64(cs0_text.len()),
+            text: cs0_id,
+            manifest: manifest_node,
+            closed: false,
+            branch: b"default",
+          },
+          NewChangeset {
+            node: cs1_node,
+            p1: cs0_node,
+            p2: NULL_NODE,
+            flags: 0,
+            len: super::to_u64(cs1_text.len()),
+            text: cs1_id,
+            manifest: manifest_node,
+            closed: false,
+            branch: b"default",
+          },
+        ],
+      )
+      .unwrap();
+    index
+      .append_revisions(
+        &mut mut_store,
+        Log::Manifest,
+        &[crate::index::NewRevision {
+          node: manifest_node,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          link: cs0_node,
+          flags: 0,
+          len: super::to_u64(manifest_text.len()),
+          bytes: manifest_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+    index
+      .append_revisions(
+        &mut mut_store,
+        Log::File(b"a.txt"),
+        &[crate::index::NewRevision {
+          node: file_node,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          link: cs0_node,
+          flags: 0,
+          len: super::to_u64(file_text.len()),
+          bytes: file_id,
+          block: None,
+        }],
+      )
+      .unwrap();
+
+    for id in [file_id, manifest_id, cs0_id, cs1_id] {
+      let _ = mut_store.let_go_object_landed(&id, &|_| None);
+    }
+
+    StoredWalkFixture {
+      store: mut_store,
+      index,
+      rows,
+      chunks,
+      tip: cs1_node,
+    }
+  }
+
+  fn feed_flat_want(answer: &mut Answering, fx: &StoredWalkFixture) {
+    match answer.wants().cloned() {
+      Some(Want::Rows { logs }) => answer.give(Given::Rows(
+        logs
+          .iter()
+          .map(|(path, nodes)| {
+            nodes
+              .iter()
+              .map(|n| fx.rows.get(&(path.clone(), *n)).copied())
+              .collect()
+          })
+          .collect(),
+      )),
+      Some(Want::Chunks { places }) => {
+        let refs: Vec<&[u8]> = places
+          .iter()
+          .map(|p| fx.chunks[&p.payload].as_slice())
+          .collect();
+        answer.give_chunks_flat(pack_flat(&refs));
+      }
+      Some(Want::Texts { .. }) => panic!("unexpected whole-text read"),
+      None => {}
+    }
+  }
+
+  /// Advances `answer` over `view`/`fx` until `stop(&answer)` holds, appending emitted wire bytes.
+  fn advance_walk_until(
+    answer: &mut Answering,
+    view: &Indexed<'_>,
+    fx: &StoredWalkFixture,
+    out: &mut Vec<u8>,
+    stop: impl Fn(&Answering) -> bool,
+  ) {
+    for _ in 0..64 {
+      feed_flat_want(answer, fx);
+      if stop(answer) {
+        return;
+      }
+      let more = answer
+        .step(view, &mut Admission::new(8 * 1024 * 1024), out)
+        .unwrap();
+      if !more {
+        return;
+      }
+    }
+  }
+
+  /// Verifies that stepping while a batch is `InFlight` or after installing a malformed empty
+  /// [`super::DecodedChunkBatch`] refuses with `Err(Refusal::Store { .. })` and writes 0 bytes.
+  fn assert_in_flight_and_malformed_refused(
+    answer: &mut Answering,
+    view: &Indexed<'_>,
+    step: StepCopy,
+  ) {
+    let pending = answer
+      .take_decode_batch(1 << 20, step)
+      .expect("batch ready for take_decode_batch");
+    let mut corrupt_out = Vec::new();
+    let in_flight = answer.step(view, &mut Admission::new(8 * 1024 * 1024), &mut corrupt_out);
+    assert!(
+      matches!(in_flight, Err(super::Refusal::Store { .. })),
+      "stepping while InFlight must refuse with Refusal::Store, got {in_flight:?}"
+    );
+    assert!(corrupt_out.is_empty());
+
+    answer.give_decoded_batch(super::DecodedChunkBatch::from_parts(
+      pending.tag(),
+      Vec::new(),
+      Vec::new(),
+      Default::default(),
+    ));
+    let malformed = answer.step(view, &mut Admission::new(8 * 1024 * 1024), &mut corrupt_out);
+    assert!(
+      matches!(malformed, Err(super::Refusal::Store { .. })),
+      "stepping after malformed DecodedChunkBatch must refuse with Refusal::Store, got {malformed:?}"
+    );
+    assert!(corrupt_out.is_empty());
+  }
+
+  /// W12-A2 R1 Blocker #2: Do: advance a let-go changegroup walk until the manifest (and file)
+  /// chunk batch is loaded via `give_chunks_flat`, call `take_decode_batch` without calling
+  /// `give_decoded_batch` (leaving the batch `InFlight`), and call `answer.step`; also test
+  /// delivering a malformed empty `DecodedChunkBatch::from_parts(tag, Vec::new(), Vec::new(), ..)`.
+  /// Expect: both refuse with `Err(Refusal::Store { .. })` and write zero corrupted revision bytes.
+  #[test]
+  fn walk_refuses_in_flight_and_malformed_decoded_batch_without_empty_corruption() {
+    let fx = stored_walk_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut room = Admission::new(8 * 1024 * 1024);
+    let step = StepCopy::unlearned(16_384, 64);
+    let view = Indexed::new(&fx.index, &fx.store, state, (step, &mut room)).unwrap();
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&fx.tip, &mut heads_hex);
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &heads_hex,
+      ..Default::default()
+    };
+
+    let mut manifest_answer = Answering::begin(&view, &asked, &mut room).unwrap();
+    let mut wire = Vec::new();
+    advance_walk_until(&mut manifest_answer, &view, &fx, &mut wire, |a| {
+      a.walk.as_ref().is_some_and(|w| {
+        matches!(w.at, Some(super::At::Manifests(_, _))) && !w.manifests.chunk_batches.is_empty()
+      })
+    });
+    assert_in_flight_and_malformed_refused(&mut manifest_answer, &view, step);
+
+    let mut file_answer = Answering::begin(&view, &asked, &mut room).unwrap();
+    wire.clear();
+    advance_walk_until(&mut file_answer, &view, &fx, &mut wire, |a| {
+      a.walk.as_ref().is_some_and(|w| {
+        matches!(w.at, Some(super::At::Files { .. })) && !w.files.chunk_batches.is_empty()
+      })
+    });
+    assert_in_flight_and_malformed_refused(&mut file_answer, &view, step);
+  }
+
+  /// Asserts that `got_wire` and `want_wire` decode to identical changegroup part payloads.
+  fn assert_bundle2_payload_equal(got_wire: &[u8], want_wire: &[u8]) {
+    let mut room = Admission::new(8 * 1024 * 1024);
+    let want_bundle = crate::bundle2::Bundle2::decode(want_wire, &mut room).unwrap();
+    let got_bundle = crate::bundle2::Bundle2::decode(got_wire, &mut room).unwrap();
+    assert_eq!(got_bundle.parts.len(), want_bundle.parts.len());
+    assert_eq!(
+      got_bundle.payload_bytes(0, &mut room).unwrap(),
+      want_bundle.payload_bytes(0, &mut room).unwrap()
+    );
+  }
+
+  /// W12-A2 P3 #1 (partially-drained `ChunkBatchBuf` before `take_decode_batch`): Do: load a
+  /// 2-changeset flat batch (`cs0`, `cs1`), emit `cs0` inline (consuming index 0 so index 0 is
+  /// dead and index 1 remains live), then call `take_decode_batch` -> `decode_chunks_batch` ->
+  /// `give_decoded_batch` and finish emitting the changegroup.
+  /// Expect: spec 0 is `DecodeChunkSpec { start: 0, end: 0, is_chunk: false, most: 0 }`,
+  /// `decode_chunks_batch` decodes only 1 chunk (zero dead-byte copy into `DecodedChunkBatch::data`),
+  /// and the full changegroup equals the inline baseline byte-for-byte.
+  #[test]
+  fn take_decode_batch_skips_already_consumed_indices_with_zero_dead_copy() {
+    let fx = stored_walk_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut room = Admission::new(8 * 1024 * 1024);
+    let step = StepCopy::unlearned(16_384, 64);
+    let view = Indexed::new(&fx.index, &fx.store, state, (step, &mut room)).unwrap();
+    let tiny_view = Indexed::new(
+      &fx.index,
+      &fx.store,
+      state,
+      (StepCopy::unlearned(1, 1), &mut room),
+    )
+    .unwrap();
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&fx.tip, &mut heads_hex);
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &heads_hex,
+      ..Default::default()
+    };
+
+    let mut baseline = Answering::begin(&view, &asked, &mut room).unwrap();
+    let mut want_wire = Vec::new();
+    advance_walk_until(&mut baseline, &view, &fx, &mut want_wire, |_| false);
+
+    let mut answer = Answering::begin(&view, &asked, &mut room).unwrap();
+    let mut got_wire = Vec::new();
+    advance_walk_until(&mut answer, &view, &fx, &mut got_wire, |a| {
+      a.walk
+        .as_ref()
+        .is_some_and(|w| !w.changesets.chunk_batches.is_empty())
+    });
+    assert!(answer.step(&tiny_view, &mut room, &mut got_wire).unwrap());
+    let pending = answer
+      .take_decode_batch(1 << 20, step)
+      .expect("partially-drained changeset batch ready for take_decode_batch");
+    assert_eq!(pending.specs.len(), 2);
+    assert_eq!(
+      pending.specs[0],
+      super::DecodeChunkSpec {
+        start: 0,
+        end: 0,
+        is_chunk: false,
+        most: 0,
+      }
+    );
+    assert!(pending.specs[1].is_chunk && pending.specs[1].end > pending.specs[1].start);
+
+    let decoded = super::decode_chunks_batch(pending);
+    assert_eq!(decoded.stats.chunks, 1);
+    assert_eq!(decoded.results[0], Ok(0..0));
+    answer.give_decoded_batch(decoded);
+    advance_walk_until(&mut answer, &view, &fx, &mut got_wire, |_| false);
+    assert_bundle2_payload_equal(&got_wire, &want_wire);
+  }
+
+  /// Packs `count` identical copies of `chunk` into `(data, specs)` with per-chunk cap `most`.
+  fn pack_repeated_specs(
+    chunk: &[u8],
+    count: usize,
+    most: u64,
+  ) -> (Vec<u8>, Vec<super::DecodeChunkSpec>) {
+    let mut data = Vec::new();
+    let mut specs = Vec::with_capacity(count);
+    for _ in 0..count {
+      let start = u32::try_from(data.len()).unwrap();
+      data.extend_from_slice(chunk);
+      let end = u32::try_from(data.len()).unwrap();
+      specs.push(super::DecodeChunkSpec {
+        start,
+        end,
+        is_chunk: true,
+        most,
+      });
+    }
+    (data, specs)
+  }
+
+  /// W12-A2 P3 #2 (`decode_chunks_slice` cumulative output cap): Do: pack 4 highly compressible
+  /// zstd chunks (each 1024 plain bytes, `spec.most = 2048`) and call `decode_chunks_slice` with
+  /// `max_total_bytes = 2500`.
+  /// Expect: chunks 0 and 1 succeed (2048 bytes <= 2500), chunks 2 and 3 refuse with
+  /// `Err(DecodeRefused::PastAdmission(_))`, and `slice.data.len() <= 2500`.
+  #[test]
+  fn decode_chunks_slice_enforces_cumulative_output_cap() {
+    let step = StepCopy::unlearned(16_384, 64);
+    let plain = vec![b'z'; 1024];
+    let mut zstd_chunk = Vec::new();
+    revlog_chunk::chunk(&plain, revlog_chunk::Pass::Send, &mut zstd_chunk).unwrap();
+    assert!(zstd_chunk.len() < 64);
+
+    let (data, specs) = pack_repeated_specs(&zstd_chunk, 4, 2048);
+    let slice = super::decode_chunks_slice(&data, &specs, 2500, step);
+    assert_eq!(slice.data.len(), 2048);
+    assert_eq!(slice.stats.chunks, 2);
+    assert!(slice.results[0].is_ok() && slice.results[1].is_ok());
+    assert!(matches!(
+      slice.results[2],
+      Err(revlog_chunk::DecodeRefused::PastAdmission(_))
+    ));
+    assert!(matches!(
+      slice.results[3],
+      Err(revlog_chunk::DecodeRefused::PastAdmission(_))
+    ));
+  }
+
+  /// W12-A2 P3 #3 (`stream_byte_hint` framing allowance): Do: render a complete `stream2` clone
+  /// from `sized_fixture()` and compare the hint returned once counted against both raw data bytes
+  /// and the full rendered bundle2 wire length.
+  /// Expect: `stream_byte_hint()` exceeds raw payload bytes and covers the full rendered wire body
+  /// (so `BulkRecorder::reserve_hint` avoids a 2x reallocation copy right before completion).
+  #[test]
+  fn stream_byte_hint_includes_framing_allowance_covering_wire_payload() {
+    let fx = sized_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let room = || Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(
+      &fx.index,
+      &fx.store,
+      state,
+      (StepCopy::unlearned(16_384, 64), &mut room()),
+    )
+    .unwrap();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+      cg: Some(b"0"),
+      stream: Some(b"1"),
+      ..Default::default()
+    };
+    let mut answer = Answering::begin(&view, &asked, &mut room()).unwrap();
+    let mut wire = Vec::new();
+    let mut hint = None;
+    for _ in 0..512 {
+      feed_want(&mut answer, &fx.rows, &fx.chunks);
+      let more = answer.step(&view, &mut room(), &mut wire).unwrap();
+      if hint.is_none() {
+        hint = answer.stream_byte_hint();
+      }
+      if !more {
+        break;
+      }
+    }
+    let hint = hint.expect("stream_byte_hint available once counted");
+    let wire_len = super::to_u64(wire.len());
+    assert!(
+      hint >= wire_len.saturating_add(super::HTTP_V2_ENGINE_TAG_BYTES),
+      "stream_byte_hint ({hint}) must cover full framed wire payload ({wire_len} + HTTP V2 tag)"
+    );
   }
 }

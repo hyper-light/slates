@@ -305,14 +305,12 @@ impl Producing {
   }
 
   /// Estimated total payload bytes once a stream clone's count stage completes (`Counted::Served`),
-  /// used to pre-size `BulkRecorder` cleanly within shard admission ceilings.
+  /// including derived per-file and bundle2 framing overhead, used to pre-size `BulkRecorder`
+  /// cleanly within shard admission ceilings.
   pub fn stream_byte_hint(&self) -> Option<u64> {
     match self {
       Producing::Bundle(answering) => answering.stream_byte_hint(),
-      Producing::Revlogs(streaming) => match streaming.counted() {
-        crate::render::Counted::Served { bytes, .. } => Some(bytes),
-        _ => None,
-      },
+      Producing::Revlogs(streaming) => streaming.stream_byte_hint(),
       Producing::Lookup(_) => None,
     }
   }

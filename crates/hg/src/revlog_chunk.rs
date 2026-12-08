@@ -359,21 +359,37 @@ pub fn decode_within(stored: &[u8], most: u64) -> Option<Vec<u8>> {
   decode_within_typed(stored, most).ok()
 }
 
+/// Records a batch of decoded stored revlog chunks on this thread's [`COUNTS`] (`decode` and
+/// `decode_most`), operating directly on `u64` counters so batch folding preserves exact chunk
+/// counts, per-chunk maxima, and 32-bit (`i686`) totals without `usize` truncation.
+pub(crate) fn record_decoded_batch(
+  chunks: u64,
+  plain_bytes: u64,
+  stored_bytes: u64,
+  most_bytes: u64,
+  ns: u64,
+) {
+  if chunks == 0 {
+    return;
+  }
+  COUNTS.with(|counts| {
+    let mut now = counts.get();
+    now.decode.chunks = now.decode.chunks.saturating_add(chunks);
+    now.decode.plain_bytes = now.decode.plain_bytes.saturating_add(plain_bytes);
+    now.decode.stored_bytes = now.decode.stored_bytes.saturating_add(stored_bytes);
+    now.decode.ns = now.decode.ns.saturating_add(ns);
+    now.decode_most = now.decode_most.max(most_bytes);
+    counts.set(now);
+  });
+}
+
 /// Records one decoded stored revlog chunk on this thread's [`COUNTS`] (`decode` and
 /// `decode_most`), shared by [`decode_counted`] and `serve::getbundle`'s reusable chunk decoder so
 /// shard decompression telemetry stays exact without per-chunk heap allocation.
 pub(crate) fn record_decoded(plain_bytes: usize, stored_bytes: usize, ns: u64) {
   let plain = to_u64(plain_bytes);
   let stored = to_u64(stored_bytes);
-  COUNTS.with(|counts| {
-    let mut now = counts.get();
-    now.decode.chunks = now.decode.chunks.saturating_add(1);
-    now.decode.plain_bytes = now.decode.plain_bytes.saturating_add(plain);
-    now.decode.stored_bytes = now.decode.stored_bytes.saturating_add(stored);
-    now.decode.ns = now.decode.ns.saturating_add(ns);
-    now.decode_most = now.decode_most.max(plain);
-    counts.set(now);
-  });
+  record_decoded_batch(1, plain, stored, plain, ns);
 }
 
 /// [`decode_within`] on a fetch's shard, counted on this thread ([`ChunkCounts::decode`], [`ChunkCounts::decode_most`]):

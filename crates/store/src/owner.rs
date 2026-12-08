@@ -315,6 +315,8 @@ enum Request {
     places: Vec<Place>,
     max_bytes: u64,
   },
+  /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`].
+  FlatChunkBatches,
 }
 
 impl Request {
@@ -342,6 +344,7 @@ impl Request {
       Request::TextsByTool { .. } => "texts by tool",
       Request::Places { .. } => "places",
       Request::PlacesFlat { .. } => "places flat",
+      Request::FlatChunkBatches => "flat chunk batches",
     }
   }
 }
@@ -764,6 +767,7 @@ impl fmt::Debug for Request {
         .field("places", &places.len())
         .field("max_bytes", max_bytes)
         .finish_non_exhaustive(),
+      Request::FlatChunkBatches => f.write_str("FlatChunkBatches"),
       Request::Read { offset, len } => f
         .debug_struct("Read")
         .field("offset", offset)
@@ -1207,6 +1211,7 @@ fn dispatch_request(
     Request::PlacesFlat { places, max_bytes } => store
       .places_bytes_flat(staging, &places, max_bytes)
       .map(Reply::PlacesFlat),
+    Request::FlatChunkBatches => Ok(Reply::Count(store.flat_chunk_batches())),
     Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
   }
 }
@@ -1791,6 +1796,15 @@ impl StoreHandle {
     }
   }
 
+  /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`] so far
+  /// ([`Store::flat_chunk_batches`]).
+  pub async fn flat_chunk_batches(&self) -> Result<u64, OwnerError> {
+    match self.ask_read(Request::FlatChunkBatches).await? {
+      Reply::Count(count) => Ok(count),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
   /// Non-blocking submission of a [`Store::places_bytes_flat`] read for 1-deep double-buffered
   /// prefetch: returns `Some(PendingPlacesFlat)` when queued cleanly, or `None` if the owner
   /// channel is full, closed, or off-shard (never stalling or failing a caller). Dropping the
@@ -1810,7 +1824,8 @@ impl StoreHandle {
       request: Request::PlacesFlat { places, max_bytes },
     };
     if self.requests.try_send(asked).is_err() {
-      return_reply_channel(self.reply_pool_cap, (sender, answers));
+      // Dropping `asked` lets `ReplySlot::drop` push a `Gone` sentinel into `answers`; abandon
+      // `(sender, answers)` without returning to `REPLY_POOL` (matching `ask_inner`).
       return None;
     }
     Some(PendingPlacesFlat {

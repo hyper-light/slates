@@ -85,6 +85,17 @@ const UVARINT_LOW: u64 = 0x7f;
 const UVARINT_SHIFT: u32 = 7;
 /// Format: the bit of a varint's byte that says another follows.
 const UVARINT_MORE: u8 = 0x80;
+/// Format: Mercurial 7.2's longest unhashed fncache/dotencode store path (`store._maxstorepathlen`).
+const STREAM_HINT_PATH_BYTES: u64 = 120;
+/// Derived: worst-case `stream_out` (V1) head bytes (`0\n<files> <bytes>\n`): two decimal `u64`
+/// counts plus four status/separator bytes (matching `Streaming::head`).
+const STREAM_V1_HEAD_BYTES: u64 = DECIMAL_BYTES * 2 + 4;
+/// Derived: per-file `stream_out` (V1) entry header allowance (`<path>\0<decimal>\n`):
+/// `STREAM_HINT_PATH_BYTES` + `DECIMAL_BYTES` + NUL + newline.
+const STREAM_V1_ENTRY_ALLOWANCE: u64 = STREAM_HINT_PATH_BYTES + DECIMAL_BYTES + 2;
+/// Derived: per-file `stream2` (V2) entry header allowance (`<source><uvarint><uvarint><path>`):
+/// 1 source byte + two `UVARINT_BYTES` varints + `STREAM_HINT_PATH_BYTES`.
+const STREAM_V2_ENTRY_ALLOWANCE: u64 = STREAM_HINT_PATH_BYTES + UVARINT_BYTES * 2 + 1;
 
 /// One rendered file: its path from the repository's root, and its bytes.
 pub type File = (Vec<u8>, Vec<u8>);
@@ -1251,6 +1262,16 @@ impl Streaming {
         bytes: self.counted.1,
       },
     }
+  }
+
+  /// Estimated total framed bytes once counting completes (`Counted::Served`), adding the derived
+  /// per-file entry header allowance for `self.framing` so `BulkRecorder::reserve_hint` avoids a
+  /// 2x reallocation copy right before cold stream-clone completion.
+  pub fn stream_byte_hint(&self) -> Option<u64> {
+    let Counted::Served { files, bytes } = self.counted() else {
+      return None;
+    };
+    Some(bytes.saturating_add(stream_framing_allowance(self.framing, files)))
   }
 
   /// What the next step needs of the changeset store, if anything: given back by [`Streaming::give_rows`] or
@@ -2791,6 +2812,22 @@ fn unreadable_name(log: &Walked) -> Vec<u8> {
     Walked::Manifest => vec![0],
     Walked::Changelog => Vec::new(),
   }
+}
+
+/// Derived: framing byte allowance for `files` stream entries under `framing` (V1 `stream_out`
+/// head + per-file `<path>\0<size>\n`, or V2 `stream2` per-file `<src><uvarint><uvarint><path>`).
+fn stream_framing_allowance(framing: Framing, files: u64) -> u64 {
+  match framing {
+    Framing::V1 => {
+      STREAM_V1_HEAD_BYTES.saturating_add(files.saturating_mul(STREAM_V1_ENTRY_ALLOWANCE))
+    }
+    Framing::V2 => files.saturating_mul(STREAM_V2_ENTRY_ALLOWANCE),
+  }
+}
+
+/// Derived: per-file entry header allowance for `files` entries inside a `STREAM2` bundle2 part.
+pub(crate) fn stream2_entry_framing_allowance(files: u64) -> u64 {
+  stream_framing_allowance(Framing::V2, files)
 }
 
 /// Upper bound on bytes [`file_head`] charges for `name` under `framing`.

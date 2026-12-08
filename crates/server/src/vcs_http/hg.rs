@@ -1665,14 +1665,21 @@ impl<S: HgStores> HgExchange<S> {
     Ok(())
   }
 
-  /// Fulfills `streamed`'s active store want, consuming a matching 1-deep in-flight
-  /// [`ChunkPrefetch`] when available and falling back to [`HgStores::answer_wants`] otherwise.
+  /// Fulfills `streamed`'s active store want, short-circuiting immediately when no want is pending
+  /// (avoiding an extra `answer_wants` / `foreground_turn()` cycle), consuming a matching 1-deep
+  /// in-flight [`ChunkPrefetch`] when available, and falling back to [`HgStores::answer_wants`]
+  /// otherwise.
   async fn fulfill_streamed_wants(
     &mut self,
     streamed: &mut hg_http::Streamed,
   ) -> Result<(), Failed> {
-    if let Some(slates_hg::render::Want::Chunks { places }) =
-      slates_hg::render::StoreWants::wants(&*streamed)
+    if self.generation.is_none() {
+      return Err(Failed(Status::SERVICE_UNAVAILABLE));
+    }
+    let Some(want) = slates_hg::render::StoreWants::wants(&*streamed) else {
+      return Ok(());
+    };
+    if let slates_hg::render::Want::Chunks { places } = want
       && let Some(prefetch) = self.prefetch.take()
       && prefetch.places().starts_with(places.as_slice())
     {
@@ -1688,19 +1695,17 @@ impl<S: HgStores> HgExchange<S> {
       slates_hg::render::StoreWants::give_chunks_flat(&mut *streamed, flat);
       return Ok(());
     }
-    let answered = match self.generation.as_ref() {
-      Some(generation) => {
-        self
-          .stores
-          .answer_wants(
-            (generation, self.repository.id, self.request_room),
-            &mut *streamed,
-          )
-          .await
-      }
-      None => false,
+    let Some(generation) = self.generation.as_ref() else {
+      return Err(Failed(Status::SERVICE_UNAVAILABLE));
     };
-    if !answered {
+    if !self
+      .stores
+      .answer_wants(
+        (generation, self.repository.id, self.request_room),
+        &mut *streamed,
+      )
+      .await
+    {
       return Err(Failed(Status::SERVICE_UNAVAILABLE));
     }
     Ok(())
