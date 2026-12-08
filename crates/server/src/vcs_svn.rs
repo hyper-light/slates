@@ -1105,8 +1105,10 @@ async fn fetch_piece(
 }
 
 /// Satisfies an offset-0 miss either by harvesting an overlapped 1-deep double-buffered batch
-/// containing `wanted.text` or (when no prefetch is active) by batch-prefetching the initial
-/// half-ceiling batch starting at `wanted`.
+/// containing `wanted.text` or (when no matching prefetch is active) by discarding any diverged
+/// prefetch slot and batch-prefetching the half-ceiling batch starting at `wanted`. Keeps a
+/// non-matching slot only when `wanted.text` is individually oversized (`> half_batch_cap`) and
+/// was intentionally skipped by `collect_next_candidates`.
 async fn satisfy_offset_zero_prefetch(
   repository: RepositoryId,
   conversation: &Conversation,
@@ -1123,7 +1125,10 @@ async fn satisfy_offset_zero_prefetch(
     return;
   }
   if prefetch.is_some() {
-    return;
+    if crate::vcs_store::svn_texts::is_oversized_for_prefetch(repository, &wanted.text) {
+      return;
+    }
+    *prefetch = None;
   }
   let upcoming = collect_upcoming_non_resident(repository, conversation);
   if !upcoming.is_empty() {
@@ -1277,10 +1282,19 @@ fn pacing_exhausted(
   elapsed >= ceiling_ns || (elapsed >= quantum_ns && futures::others_waiting())
 }
 
+/// Whether a single `connection.receive` call transitioned out of a multi-turn fetch/stream/report
+/// or commit-edit phase, requiring `receive_paced` to return immediately so `answer` drops its
+/// held store generation (`SvnHold`) and `step` releases `prefetch`/`fetched`/`brought` before any
+/// pipelined next command runs on live sources.
+fn exited_held_phase(connection: &Connection, was_fetching: bool, was_editing: bool) -> bool {
+  (was_fetching && !connection.fetching())
+    || (was_editing && !matches!(connection.waiting(), slates_svn::serve::Waiting::Edit))
+}
+
 /// Runs `connection.receive` over `sources` under A-783 adaptive pacing, coalescing pipelined
 /// `Turn::Took` commands (e.g. `set-path` + `finish-report` entering a report drive) and
-/// consecutive streaming `Next::Again` slices into `out` until `flush_bytes` is reached, another
-/// task is waiting past `quantum_ns`, or `ceiling_ns` elapses. Returns
+/// consecutive streaming `Next::Again` slices into `out` until a held phase exits, `flush_bytes`
+/// is reached, another task is waiting past `quantum_ns`, or `ceiling_ns` elapses. Returns
 /// `(consumed_prefix, next, turns_answered)`.
 fn receive_paced(
   connection: &mut Connection,
@@ -1294,21 +1308,24 @@ fn receive_paced(
   let mut consumed_prefix = 0usize;
   let mut turns = 0u64;
   loop {
+    let was_fetching = connection.fetching();
+    let was_editing = matches!(connection.waiting(), slates_svn::serve::Waiting::Edit);
     let remaining = input.get(consumed_prefix..).unwrap_or_default();
     let turn = connection.receive(Some(sources), remaining, out, budget);
     turns = turns.saturating_add(1);
+    let exited = exited_held_phase(connection, was_fetching, was_editing);
     if let Ok(Turn::Took { consumed }) = turn {
       consumed_prefix = consumed_prefix.saturating_add(consumed);
       if consumed_prefix >= input.len() && !connection.fetching() {
         return (consumed_prefix, Next::Consume(0), turns);
       }
-      if pacing_exhausted(out.len(), began, pacing) {
+      if exited || pacing_exhausted(out.len(), began, pacing) {
         return (consumed_prefix, Next::Again, turns);
       }
       continue;
     }
     let next = next_of(connection, turn, out);
-    if !matches!(next, Next::Again) || pacing_exhausted(out.len(), began, pacing) {
+    if exited || !matches!(next, Next::Again) || pacing_exhausted(out.len(), began, pacing) {
       return (consumed_prefix, next, turns);
     }
   }
@@ -3151,6 +3168,7 @@ fn refuse(connection: &mut Connection, unserved: Unserved<'_>, out: &mut Vec<u8>
 }
 
 /// Where the repository a client's URL leads into lives ([`locate`]).
+#[derive(Debug)]
 pub(crate) enum Location {
   /// Found.
   Found(Located),
@@ -3175,33 +3193,61 @@ pub(crate) struct Located {
 type LocateFuture =
   std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Option<Option<(usize, String)>>)>>>;
 
-/// Polls all remote shard lookup futures concurrently, returning `None` if any shard fails to
-/// answer within the liveness budget or the deepest [`Located`] match across all shards.
+/// Outcome of polling one pending remote shard lookup future inside [`join_locate_remotes`].
+enum LocatePoll {
+  /// Remote lookup is still in flight.
+  Pending,
+  /// Remote lookup completed (updating `deepest` or `unanswered`).
+  Done,
+  /// Remote lookup matched `depth >= max_depth`; no deeper candidate can exist on any shard.
+  MaxHit,
+}
+
+/// Polls one remote shard lookup slot and updates `(deepest, unanswered)`.
+fn poll_locate_slot(
+  slot: &mut Option<LocateFuture>,
+  cx: &mut std::task::Context<'_>,
+  deepest: &mut Option<Located>,
+  max_depth: usize,
+  unanswered: &mut bool,
+) -> LocatePoll {
+  let Some(fut) = slot.as_mut() else {
+    return LocatePoll::Done;
+  };
+  let Poll::Ready((shard, held)) = fut.as_mut().poll(cx) else {
+    return LocatePoll::Pending;
+  };
+  *slot = None;
+  match held {
+    None => *unanswered = true,
+    Some(Some((depth, name))) if deepest.as_ref().is_none_or(|found| depth > found.depth) => {
+      *deepest = Some(Located { shard, name, depth });
+      if depth >= max_depth {
+        return LocatePoll::MaxHit;
+      }
+    }
+    Some(_) => {}
+  }
+  LocatePoll::Done
+}
+
+/// Polls all remote shard lookup futures concurrently, short-circuiting immediately as soon as
+/// any remote reply matches the deepest possible candidate (`depth >= max_depth`) and dropping
+/// remaining pending futures, or returning [`Location::Unanswered`] if any shard fails to answer
+/// within the liveness budget without a `max_depth` hit.
 async fn join_locate_remotes(
   mut deepest: Option<Located>,
+  max_depth: usize,
   mut pending: Vec<Option<LocateFuture>>,
 ) -> Location {
   let mut unanswered = false;
   std::future::poll_fn(|cx| {
     let mut still_running = false;
     for slot in &mut pending {
-      let Some(fut) = slot.as_mut() else {
-        continue;
-      };
-      match fut.as_mut().poll(cx) {
-        Poll::Pending => still_running = true,
-        Poll::Ready((shard, held)) => {
-          *slot = None;
-          match held {
-            None => unanswered = true,
-            Some(Some((depth, name)))
-              if deepest.as_ref().is_none_or(|found| depth > found.depth) =>
-            {
-              deepest = Some(Located { shard, name, depth });
-            }
-            Some(_) => {}
-          }
-        }
+      match poll_locate_slot(slot, cx, &mut deepest, max_depth, &mut unanswered) {
+        LocatePoll::Pending => still_running = true,
+        LocatePoll::Done => {}
+        LocatePoll::MaxHit => return Poll::Ready(()),
       }
     }
     if still_running {
@@ -3211,6 +3257,13 @@ async fn join_locate_remotes(
     }
   })
   .await;
+  if let Some(best) = deepest
+    .as_ref()
+    .filter(|hit| hit.depth >= max_depth)
+    .cloned()
+  {
+    return Location::Found(best);
+  }
   if unanswered {
     return Location::Unanswered;
   }
@@ -3268,7 +3321,7 @@ pub(crate) async fn locate(found: &Found) -> Location {
       }) as LocateFuture)
     })
     .collect();
-  join_locate_remotes(deepest, pending).await
+  join_locate_remotes(deepest, max_depth, pending).await
 }
 
 /// The longest of `names`, each with the depth it takes, that this shard holds as a Subversion repository.

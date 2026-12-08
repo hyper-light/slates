@@ -309,6 +309,22 @@ struct CursorFrame {
   handle: u32,
   /// Next entry or child index within `handle` (`next_idx < len`).
   next_idx: usize,
+  /// Subtree height above leaves (`0` for `Leaf`, `1` for `Inner` over leaves, ...).
+  height: u8,
+}
+
+/// Computes the uniform leaf height of committed node `handle` (`0` for a leaf).
+fn height_of(store: &impl MapRead, mut handle: u32) -> Option<u8> {
+  let mut height = 0u8;
+  loop {
+    match store.map_node(handle)? {
+      NodeRef::Leaf(_) => return Some(height),
+      NodeRef::Inner(children) => {
+        handle = children.first()?.1;
+        height = height.checked_add(1)?;
+      }
+    }
+  }
 }
 
 /// Lazy in-order cursor over a persistent child B-tree positioned strictly after an optional name.
@@ -323,11 +339,13 @@ impl DiffCursor {
     if root == EMPTY {
       return Some(Self { stack: Vec::new() });
     }
+    let mut height = height_of(store, root)?;
     let Some(bound) = after else {
       return Some(Self {
         stack: vec![CursorFrame {
           handle: root,
           next_idx: 0,
+          height,
         }],
       });
     };
@@ -336,17 +354,23 @@ impl DiffCursor {
     loop {
       match store.map_node(handle)? {
         NodeRef::Inner(children) => {
+          let child_height = height.checked_sub(1)?;
           let idx = child_for(store, children, bound)?;
           let next = idx.saturating_add(1);
           if next < children.len() {
             stack.push(CursorFrame {
               handle,
               next_idx: next,
+              height,
             });
           }
           handle = children.get(idx)?.1;
+          height = child_height;
         }
         NodeRef::Leaf(entries) => {
+          if height != 0 {
+            return None;
+          }
           let (place, found) = place_of(store, entries, bound)?;
           let start = if found {
             place.saturating_add(1)
@@ -357,6 +381,7 @@ impl DiffCursor {
             stack.push(CursorFrame {
               handle,
               next_idx: start,
+              height: 0,
             });
           }
           return Some(Self { stack });
@@ -368,6 +393,11 @@ impl DiffCursor {
   /// Whether no entries remain in this cursor.
   fn is_empty(&self) -> bool {
     self.stack.is_empty()
+  }
+
+  /// Height of the top frame (`0` for a leaf or empty cursor).
+  fn top_height(&self) -> u8 {
+    self.stack.last().map_or(0, |frame| frame.height)
   }
 
   /// Advances the top frame past its current entry/child, popping it when exhausted.
@@ -388,11 +418,13 @@ impl DiffCursor {
     let NodeRef::Inner(children) = store.map_node(top.handle)? else {
       return Some(false);
     };
+    let child_height = top.height.checked_sub(1)?;
     let child = children.get(top.next_idx)?.1;
     self.advance_top(children.len());
     self.stack.push(CursorFrame {
       handle: child,
       next_idx: 0,
+      height: child_height,
     });
     Some(true)
   }
@@ -441,6 +473,15 @@ fn try_skip_shared(
   try_skip_child_handles(store, (source, sf), (target, tf))
 }
 
+/// Returns `(children.len(), next_child_handle)` when `frame` points at an inner node,
+/// `Some(None)` for a leaf, or `None` on a corrupt handle/index.
+fn next_inner_child(store: &impl MapRead, frame: CursorFrame) -> Option<Option<(usize, u32)>> {
+  match store.map_node(frame.handle)? {
+    NodeRef::Inner(children) => Some(Some((children.len(), children.get(frame.next_idx)?.1))),
+    NodeRef::Leaf(_) => Some(None),
+  }
+}
+
 /// Checks whether either cursor's next inner-node child handle matches the other cursor's next
 /// child or whole top node, popping both sides in O(1) when identical.
 fn try_skip_child_handles(
@@ -448,16 +489,8 @@ fn try_skip_child_handles(
   (source, sf): (&mut DiffCursor, CursorFrame),
   (target, tf): (&mut DiffCursor, CursorFrame),
 ) -> Option<Option<u32>> {
-  let s_node = store.map_node(sf.handle)?;
-  let t_node = store.map_node(tf.handle)?;
-  let s_child = match s_node {
-    NodeRef::Inner(sc) => Some((sc.len(), sc.get(sf.next_idx)?.1)),
-    NodeRef::Leaf(_) => None,
-  };
-  let t_child = match t_node {
-    NodeRef::Inner(tc) => Some((tc.len(), tc.get(tf.next_idx)?.1)),
-    NodeRef::Leaf(_) => None,
-  };
+  let s_child = next_inner_child(store, sf)?;
+  let t_child = next_inner_child(store, tf)?;
   if let (Some((slen, sh)), Some((tlen, th))) = (s_child, t_child)
     && sh == th
   {
@@ -535,6 +568,24 @@ fn step_leaf_pair(
   }
 }
 
+/// Descends whichever cursor's top frame has greater subtree height (`Some(true)`), or returns
+/// `Some(false)` once both cursors sit at leaf frames (`height == 0`). Keeping heights aligned
+/// ensures shared internal subtrees in mismatched-height trees skip in 1 unit instead of 32 leaf
+/// skips.
+fn descend_higher(
+  store: &impl MapRead,
+  source: &mut DiffCursor,
+  target: &mut DiffCursor,
+) -> Option<bool> {
+  let s_height = source.top_height();
+  let t_height = target.top_height();
+  if s_height == 0 && t_height == 0 {
+    return Some(false);
+  }
+  let cursor = if s_height >= t_height { source } else { target };
+  cursor.descend_if_inner(store)?.then_some(true)
+}
+
 /// Advances a dual-cursor structural diff by one unit (shared subtree skip, single-side drain, or
 /// leaf pair comparison), returning the key advanced and whether a shared subtree was skipped.
 fn advance_diff_unit(
@@ -557,7 +608,7 @@ fn advance_diff_unit(
     if let Some(skipped) = try_skip_shared(store, source, target)? {
       return Some((skipped, true));
     }
-    if source.descend_if_inner(store)? || target.descend_if_inner(store)? {
+    if descend_higher(store, source, target)? {
       continue;
     }
     let key = step_leaf_pair(store, source, target, diffs)?;

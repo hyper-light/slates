@@ -429,3 +429,47 @@ proptest! {
     run(&changes, batch);
   }
 }
+
+/// W12-E R1 P4 #1 (height-aware structural diff descent): Do build a committed height-2 tree
+/// (`source`, 500 entries) and grow it into a committed height-3 tree (`target`, 1,200 entries) by
+/// appending new entries at the right tail so `source` and `target` share height-1 internal
+/// subtrees at mismatched heights. Expect: forward (`height 2 -> height 3`) and reverse
+/// (`height 3 -> height 2`) diffs match the oracle AND achieve identical minimal subtree skip
+/// counts (skipping shared height-1 internal subtrees in 1 unit instead of 32 leaf skips).
+#[test]
+fn diff_after_descends_taller_side_first_for_mismatched_tree_heights() {
+  let mut store = Store::default();
+  let mut root = EMPTY;
+  let mut source_model = BTreeMap::new();
+  for idx in 0..500u16 {
+    let key = store.key("d", &name(idx));
+    root = set(&mut store, root, key, NodeRevisionId(u32::from(idx))).unwrap();
+    source_model.insert(name(idx), usize::from(idx));
+  }
+  store.committed = store.nodes.len();
+  let source_root = root;
+  let source_height = height_of(&store, source_root).unwrap();
+
+  let mut target_model = source_model.clone();
+  for idx in 500..1_200u16 {
+    let key = store.key("d", &name(idx));
+    root = set(&mut store, root, key, NodeRevisionId(u32::from(idx))).unwrap();
+    target_model.insert(name(idx), usize::from(idx));
+  }
+  store.committed = store.nodes.len();
+  let target_root = root;
+  let target_height = height_of(&store, target_root).unwrap();
+  assert!(
+    target_height > source_height,
+    "non-vacuity: target height ({target_height}) must exceed source height ({source_height})"
+  );
+
+  let (forward, fwd_skips) = diff_by_cursor(&store, source_root, target_root, 1_000, 1_000);
+  let (reverse, rev_skips) = diff_by_cursor(&store, target_root, source_root, 1_000, 1_000);
+  assert_eq!(forward, model_diff(&source_model, &target_model));
+  assert_eq!(reverse, model_diff(&target_model, &source_model));
+  assert!(
+    fwd_skips > 0 && fwd_skips == rev_skips,
+    "height-aware descent must skip shared height-1 subtrees symmetrically: fwd={fwd_skips}, rev={rev_skips}"
+  );
+}

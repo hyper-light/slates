@@ -1961,7 +1961,7 @@ fn single_revision_one_file_update_skips_unchanged_subtrees_with_zero_wasted_sca
       Next::Call(_) | Next::Paused => {}
       Next::Waiting(wanted) => {
         waits += 1;
-        let upcoming = drive.upcoming_texts_filtered(&index, 64, 1 << 20, |_| false);
+        let upcoming = drive.upcoming_texts_filtered(&index, None, (64, 1 << 20), |_| false);
         scanned_at_wait = take_last_upcoming_scanned();
         upcoming_at_wait = upcoming.len();
         withheld
@@ -2024,11 +2024,12 @@ fn upcoming_texts_filtered_skips_resident_batch_to_collect_next_batch() {
       Next::Call(_) | Next::Paused => {}
     }
   };
-  let batch0 = drive.upcoming_texts_filtered(&index, 19, 1 << 20, |_| false);
+  let batch0 = drive.upcoming_texts_filtered(&index, None, (19, 1 << 20), |_| false);
   assert_eq!(batch0.len(), 19);
   let mut resident: std::collections::BTreeSet<ContentIdentity> = batch0.iter().copied().collect();
   resident.insert(first_wanted.text);
-  let batch1 = drive.upcoming_texts_filtered(&index, 20, 1 << 20, |id| resident.contains(id));
+  let batch1 =
+    drive.upcoming_texts_filtered(&index, None, (20, 1 << 20), |id| resident.contains(id));
   assert_eq!(batch1.len(), 20);
   assert!(
     batch1.iter().all(|id| !resident.contains(id)),
@@ -2047,4 +2048,79 @@ fn upcoming_texts_filtered_skips_resident_batch_to_collect_next_batch() {
     })
     .collect();
   assert_eq!(batch1, expected);
+}
+
+/// W12-E R1 P2 #2 + P3 #2 (`UpcomingCollector` authz, reported subtrees, and duplicate-before-cap):
+/// Do (1) pause a checkout at `/trunk/a.txt` with `/trunk/secret/*` denied by read rules,
+/// `/trunk/excluded/*` reported with `Depth::Exclude`, and `/trunk/z/z0..z1` readable; and (2)
+/// test duplicate identical file content exceeding `max_bytes` if double-counted followed by a
+/// distinct small file fitting in `max_bytes`. Expect: (1) lookahead skips `/trunk/secret` and
+/// `/trunk/excluded` completely and returns `/trunk/z/*`; (2) duplicate content does not halt
+/// lookahead before the subsequent distinct small file is collected.
+#[test]
+fn upcoming_texts_filtered_skips_denied_and_reported_subtrees_and_dedups_before_max_bytes() {
+  let hist = "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+    mkdir trunk\n\
+    put trunk/a.txt alpha-body\n\
+    mkdir trunk/excluded\n\
+    put trunk/excluded/e0.txt excluded-body-0\n\
+    mkdir trunk/secret\n\
+    put trunk/secret/s0.txt secret-body-0\n\
+    mkdir trunk/z\n\
+    put trunk/z/dup0.txt 0123456789abcdef\n\
+    put trunk/z/dup1.txt 0123456789abcdef\n\
+    put trunk/z/tail.txt ok\n";
+  let (index, green) = green::repository_from(hist);
+  let withheld = Withholding {
+    green: &green,
+    given: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+  };
+  let locks = LockTable::new();
+  let raw = b"[/]\n* = r\n[/trunk/secret]\n* =\n";
+  let authz = crate::authz::Authz::parse(raw, None, crate::authz::Bounds::of(raw, None)).unwrap();
+  let rules = authz.rules(b"", crate::authz::Principal::Anonymous);
+  let sources = Sources {
+    index: &index,
+    repository: &withheld,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&rules),
+  };
+  let mut report = trunk_report(1, 1, false);
+  report.target_info.start_empty = true;
+  report.paths.push(crate::report::PathInfo {
+    path: "excluded".to_owned(),
+    revision: Some(1),
+    depth: Depth::Exclude,
+    start_empty: false,
+    lock_token: None,
+    link_path: None,
+  });
+  let mut drive = Drive::new(report, b"u");
+  loop {
+    match drive.next(&sources, 1) {
+      Next::Waiting(_) => break,
+      Next::Call(Call::CloseEdit) | Next::Ended => panic!("expected text wait on /trunk/a.txt"),
+      Next::Call(_) | Next::Paused => {}
+    }
+  }
+  let id_of = |path: &str| {
+    index
+      .node(path, 1)
+      .unwrap()
+      .unwrap()
+      .text()
+      .unwrap()
+      .identity
+  };
+  let dup_id = id_of("/trunk/z/dup0.txt");
+  let tail_id = id_of("/trunk/z/tail.txt");
+  // `dup0` (16 B) + `dup1` (16 B duplicate) + `tail` (2 B): `max_bytes = 20` fits `dup0 + tail`
+  // (18 B) ONLY if `dup1` is deduplicated before the `max_bytes` overflow check (P3 #2).
+  let got = drive.upcoming_texts_filtered(&index, Some(&rules), (16, 20), |_| false);
+  assert_eq!(
+    got,
+    vec![dup_id, tail_id],
+    "lookahead must skip /trunk/excluded and /trunk/secret AND deduplicate dup1 before max_bytes"
+  );
 }

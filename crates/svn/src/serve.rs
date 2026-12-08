@@ -534,6 +534,18 @@ impl Established {
     ReadRules::for_principal(&mut self.read_rules, &self.session.principal, policy)
   }
 
+  /// The session's active compiled read rules, if any (without recompiling from a `Policy`).
+  fn active_read_rules(&self) -> Option<&authz::PrincipalRules> {
+    if self.policy_read_rules.is_some() {
+      return self.policy_read_rules.as_ref();
+    }
+    self
+      .read_rules
+      .as_ref()
+      .filter(|compiled| compiled.principal == self.session.principal)
+      .and_then(|compiled| compiled.rules.as_ref())
+  }
+
   /// The session's effective policy-derived commit rules: explicit [`Self::policy_commit_rules`]
   /// when configured, else a read-guard wrapper around [`Self::policy_read_rules`] so denied read
   /// paths are never reachable through `open-file` / `apply-textdelta` / `COPY` even when a caller
@@ -858,7 +870,8 @@ impl Connection {
   }
 
   /// Peeks at upcoming non-resident file text identities from an active report exchange via
-  /// `index`, skipping identities matching `skip` for 1-deep double-buffered prefetch.
+  /// `index`, respecting the session's active read rules and skipping identities matching `skip`
+  /// for 1-deep double-buffered prefetch.
   pub fn upcoming_texts_filtered(
     &self,
     index: &crate::index::Index,
@@ -867,9 +880,12 @@ impl Connection {
     skip: impl Fn(&crate::index::ContentIdentity) -> bool,
   ) -> Vec<crate::index::ContentIdentity> {
     match &self.phase {
-      Phase::Reporting(_, exchange) => {
-        exchange.upcoming_texts_filtered(index, max_items, max_bytes, skip)
-      }
+      Phase::Reporting(established, exchange) => exchange.upcoming_texts_filtered(
+        index,
+        established.active_read_rules(),
+        (max_items, max_bytes),
+        skip,
+      ),
       _ => Vec::new(),
     }
   }

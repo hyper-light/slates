@@ -903,9 +903,12 @@ impl Drive {
   /// Inspects at most `min(max_items * TEXTS_PER_FILE, UPCOMING_SCAN_CEILING)` directory entries
   /// across open frames so sparse updates in large directories stay bounded per shard turn.
   pub fn upcoming_texts(&self, max_items: usize, max_bytes: u64) -> Vec<ContentIdentity> {
-    self.collect_upcoming(None, (max_items, max_bytes), UPCOMING_SCAN_CEILING, |_| {
-      false
-    })
+    self.collect_upcoming(
+      (None, None),
+      (max_items, max_bytes),
+      UPCOMING_SCAN_CEILING,
+      |_| false,
+    )
   }
 
   /// Peeks at upcoming file text identities in exact DFS traversal order across open and child
@@ -919,7 +922,7 @@ impl Drive {
     max_bytes: u64,
   ) -> Vec<ContentIdentity> {
     self.collect_upcoming(
-      Some(index),
+      (Some(index), None),
       (max_items, max_bytes),
       UPCOMING_SCAN_CEILING,
       |_| false,
@@ -927,19 +930,25 @@ impl Drive {
   }
 
   /// Peeks at upcoming non-resident file text identities in exact DFS traversal order across open
-  /// and child directories via `index`, skipping any identity for which `skip` returns `true`
-  /// without charging it to `(max_items, max_bytes)`. Used by 1-deep double-buffered prefetch to
-  /// collect batch `K + 1` past an already-resident batch `K` within a bounded
+  /// and child directories via `index`, skipping authz-denied paths (`rules`), pending reported
+  /// subtrees (`self.lookahead`), and any identity for which `skip` returns `true` without
+  /// charging it to `(max_items, max_bytes)`. Used by 1-deep double-buffered prefetch to collect
+  /// batch `K + 1` past an already-resident batch `K` within a bounded
   /// `UPCOMING_SCAN_CEILING × TEXTS_PER_FILE` entry scan ceiling.
   pub fn upcoming_texts_filtered(
     &self,
     index: &Index,
-    max_items: usize,
-    max_bytes: u64,
+    rules: Option<&PrincipalRules>,
+    (max_items, max_bytes): (usize, u64),
     skip: impl Fn(&ContentIdentity) -> bool,
   ) -> Vec<ContentIdentity> {
     let double_ceiling = UPCOMING_SCAN_CEILING.saturating_mul(TEXTS_PER_FILE);
-    self.collect_upcoming(Some(index), (max_items, max_bytes), double_ceiling, skip)
+    self.collect_upcoming(
+      (Some(index), rules),
+      (max_items, max_bytes),
+      double_ceiling,
+      skip,
+    )
   }
 
   /// Whether this drive emits modified files directly via [`DirectStep::SimpleInsertion`] without
@@ -952,7 +961,7 @@ impl Drive {
   /// [`Self::upcoming_texts_filtered`].
   fn collect_upcoming<F: Fn(&ContentIdentity) -> bool>(
     &self,
-    index: Option<&Index>,
+    (index, rules): (Option<&Index>, Option<&PrincipalRules>),
     (max_items, max_bytes): (usize, u64),
     scan_ceiling: usize,
     skip: F,
@@ -963,8 +972,11 @@ impl Drive {
       return Vec::new();
     }
     let scan_cap = max_items.saturating_mul(TEXTS_PER_FILE).min(scan_ceiling);
+    let reported = sorted_reported_paths(&self.lookahead);
     let mut collector = UpcomingCollector {
       index,
+      rules,
+      reported,
       direct_updates: self.uses_direct_updates(),
       max_items,
       max_bytes,
@@ -977,7 +989,7 @@ impl Drive {
     };
     for frame in self.frames.iter().rev() {
       if let Frame::Directory(dir) = frame
-        && !collector.collect_frame(dir, self)
+        && !collector.collect_frame(dir)
       {
         break;
       }
@@ -2100,13 +2112,44 @@ const DIFF_STEP_BUDGET: usize = DIR_MAP_FANOUT * TEXTS_PER_FILE;
 /// (256 in-memory `BTreeMap::get` lookups), bounding sparse-directory prefetch scans to one shard
 /// turn regardless of directory size or `max_items`.
 /// Derived: `LIST_STEP × LIST_STEP` from [`LIST_STEP`] (A-759).
-const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
+pub const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
+
+/// Collects sorted references to pending `lookahead` report paths (zero allocation when empty) so
+/// [`UpcomingCollector`] checks reported files and subtrees in `O(log L)`.
+fn sorted_reported_paths(lookahead: &VecDeque<PathInfo>) -> Vec<&str> {
+  if lookahead.is_empty() {
+    return Vec::new();
+  }
+  let mut paths: Vec<&str> = lookahead.iter().map(|info| info.path.as_str()).collect();
+  paths.sort_unstable();
+  paths.dedup();
+  paths
+}
+
+/// Lexicographical comparison of `path` against `"{prefix}/"` without heap allocation, returning
+/// `Equal` iff `path` lies strictly beneath `prefix`.
+fn cmp_beneath_prefix(path: &str, prefix: &str) -> std::cmp::Ordering {
+  let path_bytes = path.as_bytes();
+  let prefix_bytes = prefix.as_bytes();
+  let common = path_bytes.len().min(prefix_bytes.len());
+  match path_bytes.get(..common).cmp(&prefix_bytes.get(..common)) {
+    std::cmp::Ordering::Equal => match path_bytes.get(prefix_bytes.len()) {
+      None => std::cmp::Ordering::Less,
+      Some(&byte) => byte.cmp(&b'/'),
+    },
+    other => other,
+  }
+}
 
 /// Bounded DFS state for collecting upcoming changed-file text identities in exact [`Drive`]
-/// visit order without prefetching past unexpanded subdirectories.
+/// visit order without prefetching past unexpanded subdirectories or into denied/reported paths.
 struct UpcomingCollector<'a, F> {
   /// Optional index for descending into upcoming child directories.
   index: Option<&'a Index>,
+  /// Optional per-path read authorization rules (`None` means all paths readable).
+  rules: Option<&'a PrincipalRules>,
+  /// Sorted pending `lookahead` report paths for `O(log L)` reported-subtree skipping.
+  reported: Vec<&'a str>,
   /// Whether loopback direct updates skip reading historical `s_entry` base texts.
   direct_updates: bool,
   /// Maximum text identities to collect.
@@ -2133,6 +2176,10 @@ struct PendingDir {
   source: Option<NodeRevisionId>,
   /// Target directory node-revision.
   target: NodeRevisionId,
+  /// Target repository fspath (for `may_read` authorization checks).
+  t_path: String,
+  /// Editor relative path (for pending `lookahead` report checks).
+  e_path: String,
   /// Working-copy depth of this directory.
   wc_depth: Depth,
   /// Requested depth of this directory.
@@ -2161,12 +2208,39 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     self.out.len() >= self.max_items || self.bytes >= self.max_bytes || self.scan_left == 0
   }
 
+  /// Whether `(parent_t_path, name)` is readable under `self.rules` (zero allocation when `None`).
+  fn path_readable(&self, parent_t_path: &str, name: &str) -> bool {
+    let Some(rules) = self.rules else {
+      return true;
+    };
+    may_read(Some(rules), &join_fspath(parent_t_path, name))
+  }
+
+  /// Whether `(parent_e_path, name)` or any path beneath it is pending in the client report
+  /// (zero allocation when `self.reported` is empty).
+  fn path_reported(&self, parent_e_path: &str, name: &str) -> bool {
+    if self.reported.is_empty() {
+      return false;
+    }
+    let e_path = join_relpath(parent_e_path, name);
+    self.reported.binary_search(&e_path.as_str()).is_ok()
+      || self
+        .reported
+        .binary_search_by(|path| cmp_beneath_prefix(path, &e_path))
+        .is_ok()
+  }
+
   /// Appends `candidate` if non-empty, not skipped, unique, and within `(max_items, max_bytes)`.
-  /// Stops collecting (preserving a contiguous DFS prefix with zero holes) the moment a
-  /// batch-fitting candidate would overflow `max_bytes`, skipping only a single oversized file
-  /// (`candidate.size > max_bytes`) when the batch is still empty.
+  /// Deduplicates before checking `max_bytes` so zero-cost duplicate identities never prematurely
+  /// halt lookahead; stops collecting the moment a new batch-fitting candidate overflows
+  /// `max_bytes`, skipping only a single oversized file (`candidate.size > max_bytes`) when the
+  /// batch is still empty.
   fn push(&mut self, candidate: Text) {
-    if candidate.size == 0 || (self.skip)(&candidate.identity) || self.out.len() >= self.max_items {
+    if candidate.size == 0
+      || (self.skip)(&candidate.identity)
+      || self.out.len() >= self.max_items
+      || self.seen.contains(&candidate.identity)
+    {
       return;
     }
     if self.bytes.saturating_add(candidate.size) > self.max_bytes {
@@ -2175,16 +2249,14 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
       }
       return;
     }
-    if !self.seen.insert(candidate.identity) {
-      return;
-    }
+    self.seen.insert(candidate.identity);
     self.out.push(candidate.identity);
     self.bytes = self.bytes.saturating_add(candidate.size);
   }
 
   /// Collects upcoming texts from an open [`DirectoryFrame`]. Returns `true` only when the entire
   /// frame finished cleanly without hitting a cap or an unexpanded subdirectory.
-  fn collect_frame(&mut self, dir: &DirectoryFrame, drive: &Drive) -> bool {
+  fn collect_frame(&mut self, dir: &DirectoryFrame) -> bool {
     if skips_target_entries(dir.wc_depth, dir.requested_depth) {
       return true;
     }
@@ -2197,15 +2269,19 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
         self.collect_frame_file(dir, name, *t_entry);
         continue;
       }
-      if !self.collect_frame_subdir(dir, drive, name, *t_entry) {
+      if !self.collect_frame_subdir(dir, name, *t_entry) {
         return false;
       }
     }
     !self.full()
   }
 
-  /// Records a changed file entry from an open [`DirectoryFrame`].
+  /// Records a changed file entry from an open [`DirectoryFrame`], skipping denied or reported
+  /// files.
   fn collect_frame_file(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) {
+    if !self.path_readable(&dir.t_path, name) || self.path_reported(&dir.e_path, name) {
+      return;
+    }
     let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::File);
     let s_entry = (!upgrade)
       .then(|| dir.s_entries.get(name).filter(|s| s.kind == NodeKind::File))
@@ -2223,16 +2299,14 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     }
   }
 
-  /// Handles a subdirectory entry in an open [`DirectoryFrame`]: skips unchanged or depth-excluded
-  /// directories, descends via `index` when available, or stops (returns `false`) rather than
-  /// prefetching sibling files that will be evicted while descending into this subdirectory.
-  fn collect_frame_subdir(
-    &mut self,
-    dir: &DirectoryFrame,
-    drive: &Drive,
-    name: &str,
-    t_entry: Dirent,
-  ) -> bool {
+  /// Handles a subdirectory entry in an open [`DirectoryFrame`]: skips authz-denied, reported,
+  /// unchanged, or depth-excluded directories, descends via `index` when available, or stops
+  /// (returns `false`) rather than prefetching sibling files that will be evicted while descending
+  /// into this subdirectory.
+  fn collect_frame_subdir(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) -> bool {
+    if !self.path_readable(&dir.t_path, name) || self.path_reported(&dir.e_path, name) {
+      return true;
+    }
     let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::Directory);
     if !upgrade && (dir.wc_depth < Depth::Immediates || dir.requested_depth == Depth::Files) {
       return true;
@@ -2248,10 +2322,7 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
       .flatten();
     let child_wc = below(dir.wc_depth);
     let child_req = below(dir.requested_depth);
-    if s_entry.is_some_and(|s| s.id == t_entry.id)
-      && child_req <= child_wc
-      && !drive.any_path_info(&join_relpath(&dir.e_path, name))
-    {
+    if s_entry.is_some_and(|s| s.id == t_entry.id) && child_req <= child_wc {
       return true;
     }
     let Some(index) = self.index else {
@@ -2262,6 +2333,8 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
       PendingDir {
         source: s_entry.map(|s| s.id),
         target: t_entry.id,
+        t_path: join_fspath(&dir.t_path, name),
+        e_path: join_relpath(&dir.e_path, name),
         wc_depth: child_wc,
         requested_depth: child_req,
         after: None,
@@ -2344,14 +2417,18 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     false
   }
 
-  /// Visits one child `(name, t_id)` inside `cur`. Returns `Some(child)` when the collector must
-  /// descend into a changed subdirectory before continuing `cur`'s remaining siblings.
+  /// Visits one child `(name, t_id)` inside `cur`, skipping authz-denied or reported subtrees.
+  /// Returns `Some(child)` when the collector must descend into a changed subdirectory before
+  /// continuing `cur`'s remaining siblings.
   fn visit_index_child(
     &mut self,
     index: &Index,
     cur: &PendingDir,
     (name, t_id): (&str, NodeRevisionId),
   ) -> Option<PendingDir> {
+    if !self.path_readable(&cur.t_path, name) || self.path_reported(&cur.e_path, name) {
+      return None;
+    }
     let Ok(t_node) = index.node_revision(t_id) else {
       return None;
     };
@@ -2382,6 +2459,8 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     Some(PendingDir {
       source: s_dir,
       target: t_id,
+      t_path: join_fspath(&cur.t_path, name),
+      e_path: join_relpath(&cur.e_path, name),
       wc_depth: child_wc,
       requested_depth: child_req,
       after: None,

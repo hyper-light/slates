@@ -1622,10 +1622,10 @@ fn svn_counter_total(daemon: &crate::daemon::Daemon, name: &'static str) -> u64 
     .sum()
 }
 
-/// W12-E double-buffered checkout prefetch non-vacuity and payload parity. Do: import a 320-file
-/// repository (exceeding `UPCOMING_SCAN_CEILING` = 256 so checkout spans multiple batches) on a
-/// `StoredDaemon`, drive a full `svn://` checkout (`start_empty = true`), and verify the streamed
-/// edit. Expect: first, middle, and final file payloads arrive intact,
+/// W12-E double-buffered checkout prefetch non-vacuity and payload parity. Do: derive the fixture
+/// size as `3 × prefetch_half_limits_in` (spanning `>= 3` half-ceiling batches on both 4 KiB- and
+/// 16 KiB-page hosts) on a `StoredDaemon`, drive a full `svn://` checkout (`start_empty = true`),
+/// and verify the streamed edit. Expect: first, middle, and final file payloads arrive intact,
 /// `vcs_store.svn_texts.prefetch_overlap_hits > 0`, and zero cache/inflight/budget bytes remain
 /// after completion.
 #[test]
@@ -1633,8 +1633,18 @@ fn double_buffered_checkout_overlaps_prefetch_and_preserves_exact_payloads() {
   let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
   let port = daemon.vcs_svn_port().expect("the listener started");
   enrolled(&daemon);
+  let (batch_items, _) = crate::daemon::observe_at(
+    &daemon,
+    LISTENER,
+    crate::vcs_store::svn_texts::prefetch_half_limits_in,
+  );
+  assert!(
+    batch_items > 0 && batch_items <= slates_svn::report::drive::UPCOMING_SCAN_CEILING,
+    "derived batch item cap must stay in 1..=UPCOMING_SCAN_CEILING (got {batch_items})"
+  );
+  let file_count = batch_items.saturating_mul(3);
   let name = name_on("svn-dblbuf-", LISTENER);
-  let dump = many_files_dump(320, 1024, b"single-file-r2\n");
+  let dump = many_files_dump(file_count, 1024, b"single-file-r2\n");
   let made = name.clone();
   let loaded = crate::test_store::run_at(
     &daemon,
@@ -1680,10 +1690,13 @@ fn double_buffered_checkout_overlaps_prefetch_and_preserves_exact_payloads() {
   assert!(finished, "checkout must finish cleanly");
   drop(signed);
 
+  let first_tag = "W12E-FILE-0000:".to_owned();
+  let mid_tag = format!("W12E-FILE-{:04}:", file_count / 2);
+  let last_tag = format!("W12E-FILE-{:04}:", file_count - 1);
   for tag in [
-    b"W12E-FILE-0000:".as_slice(),
-    b"W12E-FILE-0160:",
-    b"W12E-FILE-0319:",
+    first_tag.as_bytes(),
+    mid_tag.as_bytes(),
+    last_tag.as_bytes(),
   ] {
     assert!(
       answer.windows(tag.len()).any(|window| window == tag),
@@ -1694,7 +1707,7 @@ fn double_buffered_checkout_overlaps_prefetch_and_preserves_exact_payloads() {
   let overlap_hits = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS);
   assert!(
     overlap_hits > 0,
-    "non-vacuity: expected svn_prefetch_overlap_hits > 0 across 320-file checkout, got {overlap_hits}"
+    "non-vacuity: expected svn_prefetch_overlap_hits > 0 across {file_count}-file checkout, got {overlap_hits}"
   );
   let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
   assert_eq!(
@@ -1905,4 +1918,570 @@ fn single_revision_update_over_svn_protocol_delivers_exact_delta_without_prefetc
   );
   let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
   assert_eq!((pinned, cached, inflight), (0, 0, 0));
+}
+
+/// Builds a format-2 Subversion dump containing a single revision 1 with `/trunk/a.txt`,
+/// `/trunk/secret/s000..s{secret_count-1}` (to be denied by policy), and
+/// `/trunk/z/z000..z{public_count-1}`, plus revision 2 adding `/trunk/r2.txt` so all r1 texts are
+/// non-HEAD historical texts stored in the changeset store.
+fn authz_subtree_dump(secret_count: usize, public_count: usize, file_bytes: usize) -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let props = |pairs: &[(&str, &str)]| {
+    let mut out = String::new();
+    for (name, value) in pairs {
+      out.push_str(&prop(name, value));
+    }
+    out.push_str("PROPS-END\n");
+    out
+  };
+  let empty = props(&[]);
+  let r0 = props(&[("svn:date", "2026-12-08T00:00:00.000000Z")]);
+  let r1 = props(&[
+    ("svn:author", "alice"),
+    ("svn:date", "2026-12-08T00:00:01.000000Z"),
+    ("svn:log", "r1"),
+  ]);
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-00000000c12f\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n",
+    r0.len(),
+    r1.len()
+  )
+  .into_bytes();
+  for dir in ["trunk", "trunk/secret", "trunk/z"] {
+    dump.extend_from_slice(
+      format!(
+        "Node-path: {dir}\nNode-kind: dir\nNode-action: add\nProp-content-length: {0}\nContent-length: {0}\n\n{empty}\n",
+        empty.len()
+      )
+      .as_bytes(),
+    );
+  }
+  let add_file = |dump: &mut Vec<u8>, path: &str, tag: &str, seed: usize| {
+    let mut body = vec![0u8; file_bytes];
+    let prefix = tag.len().min(body.len());
+    body[..prefix].copy_from_slice(&tag.as_bytes()[..prefix]);
+    for (pos, byte) in body.iter_mut().enumerate().skip(prefix) {
+      *byte = u8::try_from((seed.wrapping_mul(29).wrapping_add(pos)) % 251).unwrap_or(0);
+    }
+    let header = format!(
+      "Node-path: {path}\nNode-kind: file\nNode-action: add\nProp-content-length: {}\nText-content-length: {}\nContent-length: {}\n\n{empty}",
+      empty.len(),
+      body.len(),
+      empty.len() + body.len()
+    );
+    dump.extend_from_slice(header.as_bytes());
+    dump.extend_from_slice(&body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  add_file(&mut dump, "trunk/a.txt", "PUBLIC-A:", 1);
+  for idx in 0..secret_count {
+    add_file(
+      &mut dump,
+      &format!("trunk/secret/s{idx:03}.txt"),
+      &format!("SECRET-{idx:03}:"),
+      1000 + idx,
+    );
+  }
+  for idx in 0..public_count {
+    add_file(
+      &mut dump,
+      &format!("trunk/z/z{idx:03}.txt"),
+      &format!("PUBLIC-Z-{idx:03}:"),
+      2000 + idx,
+    );
+  }
+  let r2 = props(&[
+    ("svn:author", "alice"),
+    ("svn:date", "2026-12-08T00:00:02.000000Z"),
+    ("svn:log", "r2"),
+  ]);
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n{r2}\n",
+      r2.len()
+    )
+    .as_bytes(),
+  );
+  add_file(&mut dump, "trunk/r2.txt", "R2-HEAD:", 9999);
+  dump
+}
+
+/// Resolves the [`slates_db::catalog::RepositoryId`] for `name` on `partition`.
+fn svn_repo_id(
+  daemon: &crate::daemon::Daemon,
+  partition: usize,
+  name: &str,
+) -> slates_db::catalog::RepositoryId {
+  let name = name.to_owned();
+  crate::daemon::observe_at(daemon, partition, move |state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(&name)
+      .expect("repository must exist")
+      .id
+  })
+}
+
+/// Triggers an in-place store rebuild on `partition` for `repo_id` (moving any held generation G1
+/// into `svn_held` while rebuilding live generation G2) and waits until the rebuilt store is lent.
+fn rebuild_svn_store_and_wait(
+  daemon: &crate::daemon::Daemon,
+  partition: usize,
+  repo_id: slates_db::catalog::RepositoryId,
+) {
+  crate::daemon::observe_at(daemon, partition, move |state| {
+    crate::vcs_store::rebuild(state, repo_id);
+  });
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  loop {
+    let ready = crate::daemon::observe_at(daemon, partition, move |state| {
+      state.vcs_stores.subversion_records(repo_id).is_some() && !state.vcs_stores.importing(repo_id)
+    });
+    if ready {
+      break;
+    }
+    assert!(
+      std::time::Instant::now() < deadline,
+      "timed out waiting for rebuilt Subversion store"
+    );
+    std::thread::yield_now();
+  }
+}
+
+/// W12-E R1 P1 Blocker #1 (Test 1): Do open a report on generation G1 (at r1), hold it open at
+/// `close-edit` while rebuilding the store to G2 and committing r2, then pipeline
+/// `( success ( ) ) ( get-latest-rev ( ) ) ` in one TCP write. Expect: the server breaks at the
+/// report phase exit, drops G1's `SvnHold`, and answers `get-latest-rev` with live `r2` (not
+/// stale `r1`).
+#[cfg(unix)]
+#[test]
+fn pipelined_get_latest_rev_after_report_close_reads_fresh_generation() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-pipe-rev-", LISTENER);
+  create_svn(&daemon, LISTENER, &name);
+  let repo_id = svn_repo_id(&daemon, LISTENER, &name);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+
+  // Commit r1 (`new.txt`).
+  let mut writer = sign_in(port, &greeting, &format!("svn://127.0.0.1:{port}/{name}"));
+  let added = asked(&mut writer.stream, &new_file_commit(), 5);
+  assert!(added.ends_with(" ) ( ) ) "), "{added}");
+
+  // Client 1 drives Report #1 to `close-edit` so `conversation.held` holds G1 (youngest == 1).
+  let mut reader = sign_in(port, &greeting, &format!("svn://127.0.0.1:{port}/{name}"));
+  reader
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write report 1");
+  let (_edit, whole) = read_answer(&mut reader.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "report 1 must reach close-edit");
+
+  // Rebuild store so G1 moves into `svn_held`, then commit r2 on live G2.
+  rebuild_svn_store_and_wait(&daemon, LISTENER, repo_id);
+  let edited = asked(&mut writer.stream, &file_edit_commit(), 5);
+  assert!(!edited.contains("failure"), "{edited}");
+  drop(writer);
+
+  // Pipeline `( success ( ) ) ( get-latest-rev ( ) ) ` in ONE TCP write.
+  reader
+    .stream
+    .write_all(b"( success ( ) ) ( get-latest-rev ( ) ) ")
+    .expect("write pipelined close + get-latest-rev");
+  let (reply, ok) = read_answer(&mut reader.stream, (b"( success (", 3), b") ) ");
+  assert!(ok, "pipelined reply must complete");
+  let text = String::from_utf8_lossy(&reply);
+  assert!(
+    text.ends_with("( success ( 2 ) ) "),
+    "pipelined get-latest-rev after report close must read live G2 (r2), got: {text}"
+  );
+}
+
+/// W12-E R1 P1 Blocker #1 (Test 2): Do drive Report #1 (with prefetch active on r1) to
+/// `close-edit`, rebuild the store so G1 (at r1) moves into `svn_held`, commit r2 on live G2, then
+/// pipeline `( success ( ) )` + Report #2 targeting `r2` in ONE TCP write. Expect: Report #2 runs
+/// on fresh G2 (reaching `close-edit` with zero `E160006` error) and Report #1's prefetch/fetched
+/// state is completely cleared.
+#[cfg(unix)]
+#[test]
+fn pipelined_second_report_after_report_close_uses_fresh_generation_and_clears_prefetch() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-pipe-upd-", LISTENER);
+  create_svn(&daemon, LISTENER, &name);
+  let repo_id = svn_repo_id(&daemon, LISTENER, &name);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+
+  // Commit r1 (`new.txt`).
+  let mut writer = sign_in(port, &greeting, &format!("svn://127.0.0.1:{port}/{name}"));
+  let added = asked(&mut writer.stream, &new_file_commit(), 5);
+  assert!(added.ends_with(" ) ( ) ) "), "{added}");
+
+  // Report #1 reaches `close-edit` while holding G1 (youngest == 1) and fetched piece state.
+  let mut reader = sign_in(port, &greeting, &format!("svn://127.0.0.1:{port}/{name}"));
+  reader
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write report 1");
+  let (_edit1, whole1) = read_answer(&mut reader.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole1, "report 1 must reach close-edit");
+
+  // Move G1 to `svn_held` via rebuild and commit r2 onto live G2.
+  rebuild_svn_store_and_wait(&daemon, LISTENER, repo_id);
+  let edited = asked(&mut writer.stream, &file_edit_commit(), 5);
+  assert!(!edited.contains("failure"), "{edited}");
+  drop(writer);
+
+  // Pipeline Report #1 close + Report #2 (targeting r2) in ONE TCP write.
+  reader
+    .stream
+    .write_all(
+      b"( success ( ) ) \
+        ( update ( ( 2 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 false ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write pipelined report 1 ack + report 2");
+  let (reply, ok) = read_answer(&mut reader.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  let text = String::from_utf8_lossy(&reply);
+  assert!(
+    ok && !text.contains("160006") && !text.contains("failure"),
+    "pipelined Report #2 must run on live G2 (r2), not stale G1 (E160006): {text}"
+  );
+  reader
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack report 2");
+  let (_done, finished) = read_answer(
+    &mut reader.stream,
+    (b"( success ( ) ) ", 1),
+    b"( success ( ) ) ",
+  );
+  assert!(finished, "report 2 must finish cleanly");
+  drop(reader);
+
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
+  assert_eq!(
+    (pinned, cached, inflight),
+    (0, 0, 0),
+    "both reports' piece and prefetch state must be released"
+  );
+}
+
+/// W12-E R1 P1 Blocker #1 (Test 3): Do commit `new.txt` (whose text is let go), start an edit that
+/// brings the let-go delta base into `conversation.brought`, then pipeline
+/// `( abort-edit ( ) ) ( update ( ( 1 ) 0: true unknown false false ) ) ` in ONE TCP write.
+/// Expect: `receive_paced` breaks at the `Waiting::Edit -> Waiting::Command` exit so `step`
+/// releases `conversation.brought` before `update` runs (`holds_whole == false` while `update`
+/// parks in `Waiting::Report`).
+#[cfg(unix)]
+#[test]
+fn pipelined_update_after_commit_abort_releases_brought_bases() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let name = name_on("svn-abort-pipe-", OTHER);
+  create_svn(&daemon, OTHER, &name);
+  let repo_id = svn_repo_id(&daemon, OTHER, &name);
+
+  let mut signed = sign_in(port, &greeting, &format!("svn://127.0.0.1:{port}/{name}"));
+  signed
+    .stream
+    .set_read_timeout(Some(Duration::from_nanos(HOOK_PATIENCE_NS)))
+    .expect("the client's wait");
+  let added = asked(&mut signed.stream, &new_file_commit(), 5);
+  assert!(added.ends_with(" ) ( ) ) "), "{added}");
+
+  let base_id = crate::daemon::observe_at(&daemon, OTHER, move |state| {
+    state
+      .vcs_stores
+      .subversion_records(repo_id)
+      .unwrap()
+      .index()
+      .node("/new.txt", 1)
+      .unwrap()
+      .unwrap()
+      .text()
+      .unwrap()
+      .identity
+  });
+  let held_before = crate::daemon::observe_at(&daemon, OTHER, move |state| {
+    state
+      .vcs_stores
+      .content()
+      .is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(base_id)))
+  });
+  assert!(!held_before, "non-vacuity: r1 base text must be let go");
+
+  // Begin an edit whose delta chunk triggers `Due::Text` -> `conversation.brought.bring`.
+  let window: &[u8] = b"SVN\x00\x00\x0b\x10\x03\x05\x0b\x00\x85more\n";
+  let mut partial = b"( commit ( 4:edit ( ) false ( ( 7:svn:log 4:edit ) ) ) ) \
+    ( open-root ( ( 1 ) 2:d0 ) ) \
+    ( open-file ( 7:new.txt 2:d0 2:c1 ( 1 ) ) ) \
+    ( apply-textdelta ( 2:c1 ( ) ) ) "
+    .to_vec();
+  partial.extend_from_slice(format!("( textdelta-chunk ( 2:c1 {}:", window.len()).as_bytes());
+  partial.extend_from_slice(window);
+  partial.extend_from_slice(b" ) ) ");
+  let started = asked(&mut signed.stream, &partial, 2);
+  assert!(!started.contains("failure"), "{started}");
+
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  loop {
+    let brought = crate::daemon::observe_at(&daemon, OTHER, move |state| {
+      state
+        .vcs_stores
+        .content()
+        .is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(base_id)))
+    });
+    if brought {
+      break;
+    }
+    assert!(
+      std::time::Instant::now() < deadline,
+      "timed out waiting for commit edit to bring let-go base text"
+    );
+    std::thread::yield_now();
+  }
+
+  // Pipeline `( abort-edit ( ) )` + `( update ... )` in ONE TCP write; connection enters
+  // `Waiting::Report` and stays open while we inspect `content.holds_whole(&base_id)`.
+  let after_abort = asked(
+    &mut signed.stream,
+    b"( abort-edit ( ) ) ( update ( ( 1 ) 0: true unknown false false ) ) ",
+    2,
+  );
+  assert!(
+    !after_abort.contains("failure"),
+    "pipelined abort-edit + update must succeed: {after_abort}"
+  );
+
+  let still_held = crate::daemon::observe_at(&daemon, OTHER, move |state| {
+    state
+      .vcs_stores
+      .content()
+      .is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(base_id)))
+  });
+  assert!(
+    !still_held,
+    "conversation.brought must be released on abort-edit BEFORE pipelined update runs"
+  );
+}
+
+/// Applies a read policy allowing `/` and denying `denied_path` for `repository` on `partition`.
+fn set_read_deny_policy(
+  daemon: &crate::daemon::Daemon,
+  partition: usize,
+  repository: &str,
+  denied_path: &str,
+) {
+  use slates_ipc::protocol::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+
+  let repo_name = repository.to_owned();
+  let denied = denied_path.to_owned();
+  let policy_reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: repo_name,
+        read: 0,
+        rules: vec![
+          PolicyRule {
+            names: PolicyNames::Paths,
+            pattern: "/".to_owned(),
+            right: PolicyRight::Read,
+            effect: PolicyEffect::Allow,
+            who: PolicyWho::Anyone,
+          },
+          PolicyRule {
+            names: PolicyNames::Paths,
+            pattern: denied,
+            right: PolicyRight::Read,
+            effect: PolicyEffect::Deny,
+            who: PolicyWho::Anyone,
+          },
+        ],
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(policy_reply, ReplyBody::Acknowledged);
+}
+
+/// W12-E R1 P2 Blocker #2: Do import a repository with `/trunk/a.txt`, `/trunk/secret/s000..s255`
+/// (denied by `SvnPolicy`), and `/trunk/z/z000..z399` at non-HEAD `r1`, then check out `r1` over
+/// `svn://`. Expect: `/trunk/a.txt` and `/trunk/z/*` payloads arrive intact, zero `/trunk/secret/*`
+/// bytes leak, double-buffered prefetch stays active across `/trunk/z/*`
+/// (`prefetch_overlap_hits > 0`, `piece_fetched << 400`), and zero pinned/cached/inflight bytes
+/// remain afterward.
+#[test]
+fn denied_subtree_does_not_wedge_double_buffered_prefetch() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-authz-prefetch-", LISTENER);
+  let dump = authz_subtree_dump(256, 400, 1024);
+  let made = name.clone();
+  let loaded = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      imported(id, dump).await.0.map(|loaded| loaded.youngest)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+  set_read_deny_policy(&daemon, LISTENER, &name, "/trunk/secret");
+
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let mut signed = sign_in(
+    port,
+    &greeting,
+    &format!("svn://127.0.0.1:{port}/{name}/trunk"),
+  );
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write checkout report");
+  let (answer, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "checkout must reach close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let (_done, finished) = read_answer(
+    &mut signed.stream,
+    (b"( success ( ) ) ", 1),
+    b"( success ( ) ) ",
+  );
+  assert!(finished, "checkout must finish cleanly");
+  drop(signed);
+
+  for tag in [
+    b"PUBLIC-A:".as_slice(),
+    b"PUBLIC-Z-000:",
+    b"PUBLIC-Z-200:",
+    b"PUBLIC-Z-399:",
+  ] {
+    assert!(
+      answer.windows(tag.len()).any(|window| window == tag),
+      "missing expected public payload {:?}",
+      String::from_utf8_lossy(tag)
+    );
+  }
+  assert!(
+    !answer
+      .windows(b"SECRET-".len())
+      .any(|window| window == b"SECRET-"),
+    "denied /trunk/secret bytes must never leak"
+  );
+  let overlap_hits = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS);
+  let pieces_fetched = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PIECE_FETCHED);
+  assert!(
+    overlap_hits > 0 && pieces_fetched < 50,
+    "denied /trunk/secret must not wedge double-buffered prefetch for /trunk/z/* (overlap_hits={overlap_hits}, pieces_fetched={pieces_fetched})"
+  );
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
+  assert_eq!(
+    (pinned, cached, inflight),
+    (0, 0, 0),
+    "completed checkout must release all pinned, cached, and inflight bytes"
+  );
+}
+
+/// W12-E R1 P3 #4 (`join_locate_remotes` early short-circuit): Do join one permanently pending
+/// slow remote shard future with one ready remote shard future answering `depth == max_depth`.
+/// Expect: `join_locate_remotes` resolves immediately to `Location::Found` without waiting for
+/// the pending slow shard, and drops the pending future cleanly.
+#[test]
+fn join_locate_remotes_short_circuits_on_max_depth_hit() {
+  use std::sync::atomic::AtomicBool;
+
+  static SLOW_DROPPED: AtomicBool = AtomicBool::new(false);
+  SLOW_DROPPED.store(false, Ordering::SeqCst);
+
+  struct SlowGuard;
+  impl Drop for SlowGuard {
+    fn drop(&mut self) {
+      SLOW_DROPPED.store(true, Ordering::SeqCst);
+    }
+  }
+
+  let waker = std::task::Waker::noop();
+  let mut cx = std::task::Context::from_waker(waker);
+
+  let pending: Vec<Option<super::LocateFuture>> = vec![
+    Some(Box::pin(async {
+      let _guard = SlowGuard;
+      std::future::pending::<(u16, Option<Option<(usize, String)>>)>().await
+    })),
+    Some(Box::pin(async {
+      (2u16, Some(Some((3usize, "org/team/repo".to_owned()))))
+    })),
+  ];
+  let result = {
+    let mut join = std::pin::pin!(super::join_locate_remotes(None, 3, pending));
+    join.as_mut().poll(&mut cx)
+  };
+  match result {
+    std::task::Poll::Ready(super::Location::Found(located)) => {
+      assert_eq!(
+        located,
+        super::Located {
+          shard: 2,
+          name: "org/team/repo".to_owned(),
+          depth: 3,
+        }
+      );
+    }
+    other => panic!("expected immediate Ready(Location::Found) on max_depth hit, got {other:?}"),
+  }
+  assert!(
+    SLOW_DROPPED.load(Ordering::SeqCst),
+    "pending slow shard lookup future must be dropped once max_depth short-circuits"
+  );
 }

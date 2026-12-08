@@ -141,9 +141,23 @@ impl Pieces {
     held.1 = held.1.saturating_add(1);
   }
 
+  /// Total `ShardBudget` bytes available to `cached` if all current cached entries were evicted
+  /// (exact unpromised headroom plus `self.cached_bytes`, excluding other committed bytes and
+  /// `self.inflight_bytes`).
+  fn cache_budget_room(&self, budget: &slates_mem::budget::ShardBudget) -> u64 {
+    let other_committed = budget.committed().saturating_sub(self.cached_bytes);
+    budget
+      .capacity()
+      .saturating_sub(other_committed)
+      .saturating_sub(budget.headroom())
+      .saturating_sub(budget.hold())
+  }
+
   /// Retains `bytes` at `key` inside the bounded LRU cache charged to `budget` under
-  /// `budget.admittable().min(region_cap)`, evicting oldest entries first and dropping `bytes` if
-  /// it exceeds the live cap or `charge_retention` refuses it. Returns whether `bytes` was cached.
+  /// `min(cache_budget_room(budget), region_cap - inflight_bytes)` (draining `cached` and refusing
+  /// whenever `budget` is under a pressure hold with zero `admittable()` room), evicting oldest
+  /// entries first and dropping `bytes` if it exceeds the live cap or `charge_retention` refuses
+  /// it. Returns whether `bytes` was cached.
   fn insert_cached(
     &mut self,
     budget: &mut slates_mem::budget::ShardBudget,
@@ -151,12 +165,16 @@ impl Pieces {
     bytes: Vec<u8>,
     region_cap: u64,
   ) -> bool {
+    if budget.hold() > 0 && budget.admittable() == 0 {
+      self.evict_to(budget, 0);
+      return false;
+    }
     if let Some(old) = self.cached.remove(&key) {
       self.lru.remove(&(old.tick, key.0, key.1));
       self.credit_bytes(budget, u64::try_from(old.bytes.len()).unwrap_or(u64::MAX));
     }
     let available_region = region_cap.saturating_sub(self.inflight_bytes);
-    let cap = budget.admittable().min(available_region);
+    let cap = self.cache_budget_room(budget).min(available_region);
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if size == 0 || size > cap {
       self.evict_to(budget, cap);
@@ -175,8 +193,9 @@ impl Pieces {
   }
 
   /// Reserves `bytes` in `budget` for a 1-deep double-buffered prefetch within `region_cap`,
-  /// evicting oldest consumed entries from `cached` first when needed so `cached_bytes +
-  /// inflight_bytes <= region_cap` holds strictly.
+  /// verifying that `bytes` fits in both `region_cap - inflight_bytes` and live `ShardBudget` room
+  /// before evicting oldest consumed entries from `cached`, so a refused reservation never
+  /// destructively evicts live cache and `cached_bytes + inflight_bytes <= region_cap` holds.
   fn reserve_inflight(
     &mut self,
     budget: &mut slates_mem::budget::ShardBudget,
@@ -184,10 +203,18 @@ impl Pieces {
     region_cap: u64,
   ) -> bool {
     let ceiling = region_cap.saturating_sub(self.inflight_bytes);
-    if bytes == 0 || bytes > ceiling {
+    let total_budget = self.cache_budget_room(budget);
+    if (budget.hold() > 0 && budget.admittable() == 0)
+      || bytes == 0
+      || bytes > ceiling
+      || bytes > total_budget
+    {
       return false;
     }
-    self.evict_to(budget, ceiling.saturating_sub(bytes));
+    let target = ceiling
+      .saturating_sub(bytes)
+      .min(total_budget.saturating_sub(bytes));
+    self.evict_to(budget, target);
     if bytes > budget.admittable() || budget.charge_retention(bytes).is_err() {
       return false;
     }
@@ -283,9 +310,13 @@ fn piece_cache_cap(state: &mut ShardState) -> u64 {
 }
 
 /// Clears [`Pieces::cached`] and credits its full retention charge back to `state.store.budget`
-/// when no waiting reader currently holds a pinned piece on this shard.
+/// when no waiting reader currently holds a pinned piece or an in-flight double-buffered prefetch
+/// on this shard.
 pub(crate) fn reclaim_if_idle(state: &mut ShardState) {
-  if state.vcs_stores.svn_pieces.pinned_is_empty() && state.vcs_stores.svn_pieces.cached_bytes > 0 {
+  if state.vcs_stores.svn_pieces.pinned_is_empty()
+    && state.vcs_stores.svn_pieces.inflight_bytes == 0
+    && state.vcs_stores.svn_pieces.cached_bytes > 0
+  {
     let ShardState {
       store, vcs_stores, ..
     } = state;
@@ -634,7 +665,10 @@ fn half_batch_cap(state: &mut ShardState) -> u64 {
 }
 
 /// Derived `(max_items, max_bytes)` limits for one half of the 1-deep double-buffered prefetch
-/// pipeline on `state` (R3).
+/// pipeline on `state` (R3): item count is capped at
+/// [`slates_svn::report::drive::UPCOMING_SCAN_CEILING`] so active batch `K` never exceeds half of
+/// `upcoming_texts_filtered`'s `UPCOMING_SCAN_CEILING × TEXTS_PER_FILE` scan window, guaranteeing
+/// a full lookahead batch `K + 1` on both 4 KiB- and 16 KiB-page hosts.
 pub(crate) fn prefetch_half_limits_in(state: &mut ShardState) -> (usize, u64) {
   let slots = state.config.region.slots.max(1);
   let max_bytes = half_batch_cap(state);
@@ -642,8 +676,30 @@ pub(crate) fn prefetch_half_limits_in(state: &mut ShardState) -> (usize, u64) {
   let pages = max_bytes.checked_div(page).unwrap_or(0);
   let max_items = usize::try_from(pages)
     .unwrap_or(usize::MAX)
-    .max(usize::try_from(slots).unwrap_or(usize::MAX));
+    .max(usize::try_from(slots).unwrap_or(usize::MAX))
+    .min(slates_svn::report::drive::UPCOMING_SCAN_CEILING);
   (max_items, max_bytes)
+}
+
+/// Whether `identity` in `repository` is individually larger than a non-zero [`half_batch_cap`]
+/// (and therefore intentionally skipped by `collect_next_candidates` so an active in-flight
+/// [`SvnPrefetch`] for following files should be kept rather than discarded).
+pub(crate) fn is_oversized_for_prefetch(
+  repository: RepositoryId,
+  identity: &ContentIdentity,
+) -> bool {
+  crate::state::with_state(|state| {
+    let cap = half_batch_cap(state);
+    if cap == 0 {
+      return false;
+    }
+    state
+      .vcs_stores
+      .subversion_records(repository)
+      .and_then(|records| records.stored_len(identity))
+      .is_some_and(|len| len > cap)
+  })
+  .unwrap_or(false)
 }
 
 /// Returns whether `identity` of `repository` is already resident in RAM (in the green, content
@@ -1894,5 +1950,182 @@ mod tests {
     assert_eq!(retained_during, total_during);
     assert_eq!((after_cancel.0, after_cancel.1), (0, after_cancel.2));
     assert_eq!(after_evict, (0, 0, 0));
+  }
+
+  /// W12-E R1 P2 Blocker #4a (`Pieces::reserve_inflight` non-destructive refusal and budget-aware
+  /// eviction): Do seed `ShardBudget::new(700, 0)` with 600 B of cached pieces, then (1) attempt an
+  /// unfittable 800 B `reserve_inflight` within `region_cap = 1_024`, (2) set a pressure hold
+  /// collapsing `admittable()` to 0 and attempt a 500 B `reserve_inflight`, and (3) release the
+  /// hold and reserve 500 B when 2 × 300 B cached entries can be evicted to fit it. Expect:
+  /// unfittable and pressure-held refusals return `false` WITHOUT evicting cached bytes
+  /// (`cached_bytes == 600`), while the fittable 500 B reservation evicts stale cache and succeeds.
+  #[test]
+  fn pieces_reserve_inflight_preserves_cache_on_refusal_and_evicts_when_fittable() {
+    let mut budget = slates_mem::budget::ShardBudget::new(700, 0);
+    let mut pieces = Pieces::default();
+    let id_a = *blake3::hash(b"r1-reserve-a").as_bytes();
+    let id_b = *blake3::hash(b"r1-reserve-b").as_bytes();
+    assert!(pieces.insert_cached(&mut budget, (id_a, 0), vec![1u8; 300], 1_024));
+    assert!(pieces.insert_cached(&mut budget, (id_b, 0), vec![2u8; 300], 1_024));
+    assert_eq!((pieces.cached_bytes(), budget.retained()), (600, 600));
+
+    let refused_over_budget = pieces.reserve_inflight(&mut budget, 800, 1_024);
+    assert!(!refused_over_budget, "800 B exceeds 700 B ShardBudget");
+    assert_eq!(
+      (
+        pieces.cached_bytes(),
+        pieces.inflight_bytes(),
+        budget.retained()
+      ),
+      (600, 0, 600),
+      "refused reserve_inflight must not destructively evict live cached entries"
+    );
+
+    budget.set_hold(budget.admittable());
+    let refused_under_pressure = pieces.reserve_inflight(&mut budget, 500, 1_024);
+    assert!(
+      !refused_under_pressure,
+      "pressure hold with zero admittable must refuse reserve_inflight"
+    );
+    assert_eq!(
+      (
+        pieces.cached_bytes(),
+        pieces.inflight_bytes(),
+        budget.retained()
+      ),
+      (600, 0, 600),
+      "pressure-held refusal must preserve existing cache without destructive eviction"
+    );
+
+    budget.set_hold(0);
+    let admitted = pieces.reserve_inflight(&mut budget, 500, 1_024);
+    assert!(
+      admitted,
+      "500 B fits in 700 B ShardBudget once stale cache entries are evicted"
+    );
+    assert_eq!(
+      (
+        pieces.cached_bytes(),
+        pieces.inflight_bytes(),
+        budget.retained()
+      ),
+      (0, 500, 500)
+    );
+  }
+
+  /// W12-E R1 P2 Blocker #4b (`Pieces::insert_cached` tight-budget accounting): Do create
+  /// `ShardBudget::new(512, 0)` and insert 4 × 128 B cached entries with `region_cap = 1_024`.
+  /// Expect: all 4 entries survive (`cached_bytes == 512`, `budget.retained() == 512`) with zero
+  /// self-eviction from double-subtracting `cached_bytes`.
+  #[test]
+  fn pieces_insert_cached_does_not_self_evict_under_tight_budget() {
+    let mut budget = slates_mem::budget::ShardBudget::new(512, 0);
+    let mut pieces = Pieces::default();
+    let ids = [
+      *blake3::hash(b"tight-0").as_bytes(),
+      *blake3::hash(b"tight-1").as_bytes(),
+      *blake3::hash(b"tight-2").as_bytes(),
+      *blake3::hash(b"tight-3").as_bytes(),
+    ];
+    for (idx, id) in ids.iter().enumerate() {
+      let byte = u8::try_from(idx + 1).unwrap();
+      assert!(
+        pieces.insert_cached(&mut budget, (*id, 0), vec![byte; 128], 1_024),
+        "entry {idx} must fit in 512 B ShardBudget"
+      );
+    }
+    assert_eq!((pieces.cached_bytes(), budget.retained()), (512, 512));
+    for (idx, id) in ids.iter().enumerate() {
+      assert!(
+        pieces.at(id, 0).is_some(),
+        "entry {idx} must survive without self-eviction"
+      );
+    }
+  }
+
+  /// W12-E R1 P3 #1 (`reclaim_if_idle` inflight guard): Do seed cached pieces and an active
+  /// `inflight_bytes` reservation on a shard with zero pinned pieces, call `reclaim_if_idle`, then
+  /// release `inflight_bytes` and call `reclaim_if_idle` again. Expect: active `inflight_bytes`
+  /// shields sibling cached entries from premature reclamation; once `inflight_bytes == 0`,
+  /// `reclaim_if_idle` drains `cached_bytes` back to 0.
+  #[test]
+  fn reclaim_if_idle_preserves_cache_while_inflight_prefetch_is_active() {
+    let daemon = crate::daemon::audit_daemon_configured(|_| {});
+    let (during_inflight, after_release) = crate::daemon::observe_first(&daemon, |state| {
+      let ceiling = piece_cache_ceiling(state);
+      let grow = state.store.budget.deficit(ceiling);
+      state.store.budget.extend(grow);
+      let id = *blake3::hash(b"sibling-cached").as_bytes();
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      assert!(vcs_stores.svn_pieces.insert_cached(
+        &mut store.budget,
+        (id, 0),
+        vec![7u8; 256],
+        ceiling
+      ));
+      assert!(
+        vcs_stores
+          .svn_pieces
+          .reserve_inflight(&mut store.budget, 256, ceiling)
+      );
+      reclaim_if_idle(state);
+      let during = (
+        state.vcs_stores.svn_pieces.cached_bytes(),
+        state.vcs_stores.svn_pieces.inflight_bytes(),
+      );
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      vcs_stores
+        .svn_pieces
+        .release_inflight(&mut store.budget, 256);
+      reclaim_if_idle(state);
+      let after = (
+        state.vcs_stores.svn_pieces.cached_bytes(),
+        state.vcs_stores.svn_pieces.inflight_bytes(),
+      );
+      (during, after)
+    });
+    daemon.stop();
+    assert_eq!(
+      during_inflight,
+      (256, 256),
+      "reclaim_if_idle must not wipe cached batch while another connection holds inflight_bytes"
+    );
+    assert_eq!(after_release, (0, 0));
+  }
+
+  /// W12-E R1 P2 #3 & P3 #3 (`prefetch_half_limits_in` 4 KiB-page cap): Do simulate a 4 KiB-page
+  /// host with a multi-MiB half-ceiling budget where `max_bytes / page > 512`. Expect:
+  /// `prefetch_half_limits_in` caps `max_items` at `UPCOMING_SCAN_CEILING` (256) so Batch K never
+  /// starves Batch K + 1 out of `upcoming_texts_filtered`'s 512-entry double scan window.
+  #[test]
+  fn prefetch_half_limits_caps_max_items_to_upcoming_scan_ceiling_on_4k_pages() {
+    let daemon = crate::daemon::audit_daemon_configured(|_| {});
+    let (max_items, max_bytes) = crate::daemon::observe_first(&daemon, |state| {
+      let saved_page = state.config.region.page;
+      let saved_slots = state.config.region.slots;
+      state.config.region.page = 4_096;
+      state.config.region.slots = saved_slots.max(1).saturating_mul(4);
+      let ceiling = piece_cache_ceiling(state);
+      let grow = state.store.budget.deficit(ceiling.saturating_mul(2));
+      state.store.budget.extend(grow);
+      let limits = prefetch_half_limits_in(state);
+      state.config.region.page = saved_page;
+      state.config.region.slots = saved_slots;
+      limits
+    });
+    daemon.stop();
+    assert!(
+      max_bytes / 4_096 > u64::try_from(slates_svn::report::drive::UPCOMING_SCAN_CEILING).unwrap(),
+      "non-vacuity: 4 KiB pages across half_batch_cap ({max_bytes} B) must exceed UPCOMING_SCAN_CEILING"
+    );
+    assert_eq!(
+      max_items,
+      slates_svn::report::drive::UPCOMING_SCAN_CEILING,
+      "prefetch_half_limits_in must cap max_items to UPCOMING_SCAN_CEILING on 4 KiB-page hosts"
+    );
   }
 }
