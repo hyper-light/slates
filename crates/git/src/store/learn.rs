@@ -13,9 +13,12 @@
 //! - **The level** ([`Levels`]): for each kind of object and each level zlib defines, the bytes
 //!   in, the bytes out and the time, summed over sampled objects; the level is the one whose
 //!   saved bytes most outweigh its time at the exchange (§4.11's cost model). A kind's levels are
-//!   sampled once, on the first object of it the repository encodes (its first window), and each
-//!   sample's time is the owner's measured rate ([`Rates`]), never a clock's, so the level is one
-//!   function of the bytes and the machine's rates (main's ruling, 2026-11-20).
+//!   sampled once, after [`LevelSampler`](super::fragment::LevelSampler) aggregates representative
+//!   bytes of that kind up to one deflate window (clamped to the content store's window) —
+//!   deflating provisionally from [`Rates`] beforehand so a single tiny or incompressible object
+//!   cannot lock in a biased level — and each sample's time is the owner's measured rate
+//!   ([`Rates`]), never a clock's, so the level is one function of the bytes and the machine's
+//!   rates (main's ruling, 2026-11-20).
 //! - **The depth** ([`Depth`]): the deepest delta chain a push's pack carried, as the
 //!   deployment's own git clients chose it (their `pack.depth`), at most git's own limit; before
 //!   any push carried a delta, the encoder makes none.
@@ -159,7 +162,7 @@ impl Rates {
 pub const GIT_DEFAULT_LEVEL: u32 = 6;
 
 /// Format: thousandths, the unit of [`Rates::deflate_saved_per_mille`].
-const PER_MILLE: u64 = 1000;
+pub(crate) const PER_MILLE: u64 = 1000;
 
 /// `len` text-like bytes: words of lowercase letters drawn by a xorshift generator from a fixed seed, separated by
 /// spaces and a line break every few words.
@@ -218,7 +221,7 @@ impl Exchange {
   }
 
   /// What saving `saved` bytes at a cost of `ns` is worth, in the exchange's units, to compare.
-  fn net(&self, saved: u64, ns: u64) -> i128 {
+  pub(crate) fn net(&self, saved: u64, ns: u64) -> i128 {
     let worth = i128::from(saved).saturating_mul(i128::from(self.ns));
     worth.saturating_sub(i128::from(ns).saturating_mul(i128::from(self.bytes)))
   }
@@ -316,6 +319,23 @@ impl Levels {
       slot.1.saturating_add(output),
       slot.2.saturating_add(ns),
     );
+  }
+
+  /// Recorded `(input, output, ns)` totals for `(kind, level)` in tests.
+  #[cfg(test)]
+  pub(crate) fn recorded(&self, kind: Kind, level: u32) -> Option<(u64, u64, u64)> {
+    self.samples.get(&(kind.pack_number(), level)).copied()
+  }
+
+  /// Number of distinct zlib levels sampled so far for `kind` in tests.
+  #[cfg(test)]
+  pub(crate) fn sampled_count(&self, kind: Kind) -> u32 {
+    let number = kind.pack_number();
+    (0..LEVELS)
+      .filter(|&level| self.samples.contains_key(&(number, level)))
+      .count()
+      .try_into()
+      .unwrap_or(u32::MAX)
   }
 }
 

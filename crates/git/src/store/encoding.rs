@@ -437,7 +437,9 @@ impl Encoding {
       .as_ref()
       .map_or(0, |(bytes, _)| to_u64(bytes.len()));
     let stage = match &self.stage {
-      Stage::Encode { part, .. } => to_u64(part.bytes.len()),
+      Stage::Encode { part, .. } => {
+        to_u64(part.bytes.len()).saturating_add(part.encoder.sampler_bytes())
+      }
       Stage::Keep { objects, blobs, .. } => {
         to_u64(objects.0.len()).saturating_add(to_u64(blobs.0.len()))
       }

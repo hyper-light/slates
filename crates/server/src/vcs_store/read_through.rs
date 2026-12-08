@@ -86,7 +86,7 @@ thread_local! {
 }
 
 /// The patience for one read of the node's store: [`PATIENCE_NS`], or a test's on this shard's thread.
-fn patience_ns() -> u64 {
+pub(crate) fn read_patience_ns() -> u64 {
   #[cfg(test)]
   {
     let test = TEST_PATIENCE_NS.with(core::cell::Cell::get);
@@ -97,24 +97,37 @@ fn patience_ns() -> u64 {
   PATIENCE_NS
 }
 
+/// One read of the landed pack `identity` (`len` bytes) from `at` on the node's store `disk`,
+/// without arming a [`PATIENCE_NS`] timer inside the future itself.
+async fn piece_unbounded(
+  disk: &slates_store::owner::StoreHandle,
+  (identity, len, at): (slates_vcs::ContentId, u64, u64),
+) -> Result<Vec<u8>, ReadThroughRefused> {
+  #[cfg(test)]
+  if TEST_UNANSWERED.with(core::cell::Cell::get) {
+    std::future::pending::<()>().await;
+  }
+  disk
+    .piece(identity.0, len, at)
+    .await
+    .map_err(|refused| ReadThroughRefused::Owner(format!("{refused:?}")))?
+    .filter(|piece| !piece.is_empty())
+    .ok_or(ReadThroughRefused::Missing { at })
+}
+
 /// One read of the landed pack `identity` (`len` bytes) from `at` on the node's store `disk`, waited for at most
-/// [`patience_ns`]: refused `Unanswered` past it, counted [`UNANSWERED`].
+/// [`read_patience_ns`]: refused `Unanswered` past it, counted [`UNANSWERED`].
 async fn piece_within(
   disk: &slates_store::owner::StoreHandle,
   (identity, len, at): (slates_vcs::ContentId, u64, u64),
 ) -> Result<Vec<u8>, ReadThroughRefused> {
-  let read = async {
-    #[cfg(test)]
-    if TEST_UNANSWERED.with(core::cell::Cell::get) {
-      std::future::pending::<()>().await;
-    }
-    disk.piece(identity.0, len, at).await
-  };
-  match slates_rt::futures::within(patience_ns(), read).await {
-    Ok(Some(answered)) => answered
-      .map_err(|refused| ReadThroughRefused::Owner(format!("{refused:?}")))?
-      .filter(|piece| !piece.is_empty())
-      .ok_or(ReadThroughRefused::Missing { at }),
+  match slates_rt::futures::within(
+    read_patience_ns(),
+    piece_unbounded(disk, (identity, len, at)),
+  )
+  .await
+  {
+    Ok(Some(answered)) => answered,
     Ok(None) => {
       let _ = with_state(|state| state.count(UNANSWERED, 1));
       Err(ReadThroughRefused::Unanswered { at })
@@ -252,6 +265,15 @@ fn piece_pipeline_bound(window_bytes: usize) -> usize {
     ]
   )
   .value
+}
+
+/// Derived: peak piece-channel reply buffer bytes coexisting with `HashedWindowBuilder` while
+/// reading `spec_len` bytes of a `window_bytes` content window (`min(spec_len,
+/// piece_pipeline_bound(window_bytes) * PIECE_BYTES)`, R3).
+pub(crate) fn piece_pipeline_bytes(spec_len: u64, window_bytes: usize) -> u64 {
+  let max_in_flight = u64::try_from(piece_pipeline_bound(window_bytes)).unwrap_or(u64::MAX);
+  let piece_bytes = u64::try_from(slates_store::store::PIECE_BYTES).unwrap_or(u64::MAX);
+  spec_len.min(max_in_flight.saturating_mul(piece_bytes))
 }
 
 /// One scheduled piece within a window read: absolute pack offset, destination offset inside the
@@ -436,8 +458,8 @@ where
 
 /// Reads `[start, start + len)` of landed pack `identity` (`total_len` bytes) from `disk`,
 /// streaming each `PIECE_BYTES` chunk directly into a [`slates_vcs::content::HashedWindowBuilder`]
-/// under bounded concurrency ([`piece_pipeline_bound`]) and one [`patience_ns`] budget so plain
-/// BLAKE3 window verification overlaps `slates-store` I/O on L1-hot pieces, falling back to
+/// under bounded concurrency ([`piece_pipeline_bound`]) and one [`read_patience_ns`] budget so
+/// plain BLAKE3 window verification overlaps `slates-store` I/O on L1-hot pieces, falling back to
 /// sequential [`piece_within`] only if a piece returns short.
 async fn read_window_bytes(
   disk: &slates_store::owner::StoreHandle,
@@ -454,7 +476,7 @@ async fn read_window_bytes(
   let specs = piece_specs(start, end);
   let max_in_flight = piece_pipeline_bound(window_bytes);
   let short_rel = match slates_rt::futures::within(
-    patience_ns(),
+    read_patience_ns(),
     fetch_pieces_into(&specs, &mut builder, max_in_flight, |at| {
       disk.piece(identity.0, total_len, at)
     }),
@@ -469,27 +491,87 @@ async fn read_window_bytes(
     Err(refused) => return Err(ReadThroughRefused::Owner(format!("{refused:?}"))),
   };
   if let Some(short_rel) = short_rel {
-    if !builder.truncate_unhashed(short_rel) {
-      return Err(ReadThroughRefused::Refused(
-        slates_vcs::ContentRefused::NotHeld,
-      ));
-    }
-    let mut at = start.saturating_add(u64::try_from(short_rel).unwrap_or(u64::MAX));
-    while at < end {
-      let piece = piece_within(disk, (identity, total_len, at)).await?;
-      let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
-      let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
-      if !builder.push_tail(taken) {
-        return Err(ReadThroughRefused::Refused(
-          slates_vcs::ContentRefused::NotHeld,
-        ));
-      }
-      at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
-    }
+    finish_short_tail(
+      &mut builder,
+      disk,
+      (identity, total_len),
+      (start, end, short_rel),
+      true,
+    )
+    .await?;
   }
   builder.finish().ok_or(ReadThroughRefused::Refused(
     slates_vcs::ContentRefused::NotHeld,
   ))
+}
+
+/// Reads `[start, start + len)` from `disk` into [`slates_vcs::content::HashedWindowBuilder`]
+/// without arming an internal [`PATIENCE_NS`] timer, so speculative prefetch futures launched
+/// before a slow peer TCP write never expire while waiting on the socket; active waiters enforce
+/// [`read_patience_ns`] around the wait itself.
+async fn read_window_bytes_unbounded(
+  disk: &slates_store::owner::StoreHandle,
+  (identity, total_len): (slates_vcs::ContentId, u64),
+  (start, len): (u64, u64),
+  window_bytes: usize,
+) -> Result<slates_vcs::Hashed<Vec<u8>>, ReadThroughRefused> {
+  let end = start.saturating_add(len);
+  let window_len = usize::try_from(len)
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
+  let mut builder = slates_vcs::content::HashedWindowBuilder::try_new(window_len).ok_or(
+    ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted),
+  )?;
+  let specs = piece_specs(start, end);
+  let max_in_flight = piece_pipeline_bound(window_bytes);
+  let short_rel = fetch_pieces_into(&specs, &mut builder, max_in_flight, |at| {
+    disk.piece(identity.0, total_len, at)
+  })
+  .await?;
+  if let Some(short_rel) = short_rel {
+    finish_short_tail(
+      &mut builder,
+      disk,
+      (identity, total_len),
+      (start, end, short_rel),
+      false,
+    )
+    .await?;
+  }
+  builder.finish().ok_or(ReadThroughRefused::Refused(
+    slates_vcs::ContentRefused::NotHeld,
+  ))
+}
+
+/// Truncates `builder` at `short_rel` and streams the remaining bytes sequentially via `disk`.
+async fn finish_short_tail(
+  builder: &mut slates_vcs::content::HashedWindowBuilder,
+  disk: &slates_store::owner::StoreHandle,
+  (identity, total_len): (slates_vcs::ContentId, u64),
+  (start, end, short_rel): (u64, u64, usize),
+  bounded: bool,
+) -> Result<(), ReadThroughRefused> {
+  if !builder.truncate_unhashed(short_rel) {
+    return Err(ReadThroughRefused::Refused(
+      slates_vcs::ContentRefused::NotHeld,
+    ));
+  }
+  let mut at = start.saturating_add(u64::try_from(short_rel).unwrap_or(u64::MAX));
+  while at < end {
+    let piece = if bounded {
+      piece_within(disk, (identity, total_len, at)).await?
+    } else {
+      piece_unbounded(disk, (identity, total_len, at)).await?
+    };
+    let want = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
+    let taken = piece.get(..want.min(piece.len())).unwrap_or_default();
+    if !builder.push_tail(taken) {
+      return Err(ReadThroughRefused::Refused(
+        slates_vcs::ContentRefused::NotHeld,
+      ));
+    }
+    at = at.saturating_add(u64::try_from(taken.len()).unwrap_or(u64::MAX));
+  }
+  Ok(())
 }
 
 /// Metadata required to read one `Away` pack window directly from `slates-store` off the shard's
@@ -547,6 +629,22 @@ pub(crate) fn away_window_spec(
   }))
 }
 
+/// Verifies that `hashed` has exact length `spec.len` and plain BLAKE3 identity
+/// `spec.expected_window`.
+fn verify_window_digest(
+  spec: &AwayWindowSpec,
+  hashed: slates_vcs::Hashed<Vec<u8>>,
+) -> Result<slates_vcs::Hashed<Vec<u8>>, ReadThroughRefused> {
+  let expected_len = usize::try_from(spec.len)
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::NotHeld))?;
+  if hashed.bytes().len() != expected_len || hashed.identity() != spec.expected_window {
+    return Err(ReadThroughRefused::Refused(
+      slates_vcs::ContentRefused::NotHeld,
+    ));
+  }
+  Ok(hashed)
+}
+
 /// Reads `[spec.start, spec.start + spec.len)` from `spec.disk`, streaming `PIECE_BYTES` chunks
 /// directly into [`slates_vcs::content::HashedWindowBuilder`], and verifies that the finalized
 /// plain BLAKE3 digest and length equal `spec.expected_window` and `spec.len`.
@@ -560,14 +658,23 @@ pub(crate) async fn read_verified_window(
     spec.window_bytes,
   )
   .await?;
-  let expected_len = usize::try_from(spec.len)
-    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::NotHeld))?;
-  if hashed.bytes().len() != expected_len || hashed.identity() != spec.expected_window {
-    return Err(ReadThroughRefused::Refused(
-      slates_vcs::ContentRefused::NotHeld,
-    ));
-  }
-  Ok(hashed)
+  verify_window_digest(&spec, hashed)
+}
+
+/// Speculative-prefetch counterpart to [`read_verified_window`] that omits internal `within`
+/// timers so slow peer TCP writes never expire `StoreOwner` read patience before an active turn
+/// awaits the slot.
+pub(crate) async fn read_verified_window_unbounded(
+  spec: AwayWindowSpec,
+) -> Result<slates_vcs::Hashed<Vec<u8>>, ReadThroughRefused> {
+  let hashed = read_window_bytes_unbounded(
+    &spec.disk,
+    (spec.identity, spec.total_len),
+    (spec.start, spec.len),
+    spec.window_bytes,
+  )
+  .await?;
+  verify_window_digest(&spec, hashed)
 }
 
 /// Installs an already-BLAKE3-verified [`slates_vcs::Hashed<Vec<u8>>`] window into the shard's

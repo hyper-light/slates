@@ -301,6 +301,9 @@ pub(crate) struct UploadCommand<L: StoreLender> {
   last_written_ns: u64,
   /// The windows its answer brought back and has not let go (A-864 piece 3).
   resident: crate::vcs_http::git::upload::Resident,
+  /// Bounded pipelined `Away`-window prefetch queue shared with HTTP Git upload-pack (W12-D),
+  /// boxed lazily when streaming a pack to keep `ToolCommand::Upload` lean for idle/ref sessions.
+  prefetch: Option<Box<crate::vcs_store::upload::PackPrefetch>>,
   /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
   /// `write_answer` turn reads it (`vcs_store::read_through::Reading`).
   reading: crate::vcs_store::read_through::Reading,
@@ -346,6 +349,7 @@ impl<L: StoreLender> UploadCommand<L> {
       keepalive_ns,
       last_written_ns: slates_rt::futures::now_ns(),
       resident: crate::vcs_http::git::upload::Resident::new(),
+      prefetch: None,
       reading: crate::vcs_store::read_through::Reading::default(),
       request: Vec::new(),
       charged_request: 0,
@@ -577,24 +581,31 @@ impl<L: StoreLender> UploadCommand<L> {
     Ok(away)
   }
 
-  /// A turn of the answer being written ([`Command::step`]): the windows its next write reads brought back first, then
-  /// one step of the answer ([`UploadCommand::write_answer`]), and, once it is written, every window it brought back
-  /// let go.
+  /// A turn of the answer being written ([`Command::step`]): prepares pack windows through the
+  /// unified `PackPrefetch` pipeline, runs one step of the answer ([`UploadCommand::write_answer`]),
+  /// and kicks the next prefetch batch before yielding to the SSH socket write.
   async fn answer_turn(&mut self) -> Result<Stepped, Refused> {
-    // A-864 piece 2: the windows the next turn reads brought back first, off the turn.
-    if let Some(pack) = self.answer.as_ref().and_then(|made| made.pack_source()) {
-      let reads = L::pack_reads(pack);
-      if reads.next.is_some() {
-        self.lender.let_go_behind(&mut self.resident, reads.next);
-      }
-      self.lender.read_ahead(reads, &mut self.resident).await;
+    if let Some(pack) = self.answer.as_mut().and_then(Answer::pack_source_mut) {
+      let prefetch = self.prefetch.get_or_insert_with(Box::default);
+      self
+        .lender
+        .prepare_pack_turn(pack, &mut self.resident, prefetch)
+        .await;
     }
-    let next = self.write_answer()?;
+    let (next, more) = self.write_answer()?;
+    if let Some(pack) = self.answer.as_ref().and_then(Answer::pack_source) {
+      let prefetch = self.prefetch.get_or_insert_with(Box::default);
+      self
+        .lender
+        .kick_pack_prefetch(pack, &self.resident, prefetch, more)
+        .await;
+    }
     Ok(Stepped { consumed: 0, next })
   }
 
-  /// Writes one step of the answer, a whole pkt-line's room at most; what follows once it has ended.
-  fn write_answer(&mut self) -> Result<Next, Refused> {
+  /// Writes one step of the answer, a whole pkt-line's room at most; returns what follows and
+  /// whether the active pack stream has more bytes ready to prefetch.
+  fn write_answer(&mut self) -> Result<(Next, bool), Refused> {
     let Self {
       lender,
       repository,
@@ -607,21 +618,25 @@ impl<L: StoreLender> UploadCommand<L> {
       last_written_ns,
       last_away,
       resident,
+      prefetch,
       reading,
       request,
       charged_request,
+      pacing,
       ..
     } = self;
     let Some(made) = answer.as_mut() else {
-      return Ok(Next::More);
+      return Ok((Next::More, false));
     };
     let before = out.len();
+    let streaming_pack = made.pack_source().is_some();
     let step = |served: &Served<'_>, packs: &mut L::Packs| {
       let _waiting = crate::vcs_store::WaitingScope::enter(served.repository);
       let mut spent = packs.turn();
       made.write_within(served, packs, admission, out, MAX_LEN, &mut spent)
     };
     let written = match generation.as_ref() {
+      Some(held) if streaming_pack => lender.lend_held_objects(held, step),
       Some(held) => lender.lend_held(held, step),
       None => lender.lend_objects(*repository, step),
     }
@@ -646,8 +661,9 @@ impl<L: StoreLender> UploadCommand<L> {
     // let-go window its pack's choice met, its sections written, is kept, not dropped as written; the next step brings
     // the window back and makes it again past what it wrote (`read_through_held`), as the HTTP edge does.
     // A-855: an answer held for room, its keepalive written meanwhile, is kept for `wait_for_room`.
-    if written == Written::More || made.held_away().is_some() || made.held().is_some() {
-      return Ok(Next::More);
+    let held = made.held_away().is_some() || made.held().is_some();
+    if written == Written::More || held {
+      return Ok((Next::More, written == Written::More && !held));
     }
     // A refusal is the answer's to say, as it is made or as it is written (a pack's choice refused midway): its session
     // dies as git's upload-pack dies.
@@ -655,16 +671,21 @@ impl<L: StoreLender> UploadCommand<L> {
       *after = After::Die;
     }
     *answer = None;
+    *pacing = crate::vcs_store::upload::Pacing::default();
     release_request_buffer(lender, request, charged_request);
+    if let Some(mut queue) = prefetch.take() {
+      lender.release_pack_prefetch(&mut queue);
+    }
     // The answer is written: unpin (and let go if no sibling work is live on this repository)
     // before giving back its generation so the last fetch's idle give-back sees zero pins left.
     lender.let_go_finished(*repository, resident, generation.is_some());
     *generation = None;
-    Ok(match after {
+    let next = match after {
       After::Next => Next::More,
       After::End => Next::Exited(0),
       After::Die => Next::Exited(GIT_DIE_STATUS),
-    })
+    };
+    Ok((next, false))
   }
 
   /// Refuses a session at protocol v0 or v1 at its start (the module doc's protocols): one `ERR` packet, written as
@@ -839,6 +860,9 @@ impl<L: StoreLender> UploadCommand<L> {
 impl<L: StoreLender> Drop for UploadCommand<L> {
   fn drop(&mut self) {
     self.reading.read();
+    if let Some(mut queue) = self.prefetch.take() {
+      self.lender.release_pack_prefetch(&mut queue);
+    }
     if let Some(mut incoming) = self.incoming.take() {
       incoming.release_charge(&mut self.lender);
     }
@@ -910,19 +934,137 @@ impl<L: StoreLender> Command for UploadCommand<L> {
     self.out.drain(..stdout.min(self.out.len()));
   }
 
-  /// A write of the connection while an answer is written (A-859 part A on SSH, as the HTTP edge's `Upload::sent`):
-  /// learned into the shard's link price once a write of an answer has waited for the client; the advertisement's and a
-  /// negotiation's teach nothing, their bytes too few to fill a socket.
+  /// A write of the connection while an answer is written (A-859 part A / W12-D on SSH, sharing
+  /// the unified [`crate::vcs_http::git::upload::pace_git_write`] path with HTTP upload-pack).
   fn paced(&mut self, sent: crate::vcs_store::upload::Sent) {
     if self.answer.is_none() {
       return;
     }
-    if let Some(taught) = self.pacing.sent(sent) {
-      self.lender.paced(taught);
-    }
+    crate::vcs_http::git::upload::pace_git_write(&mut self.pacing, &mut self.lender, sent);
   }
 }
 
 #[cfg(test)]
 #[path = "tests/git.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w12d_ssh_tests {
+  use super::UploadCommand;
+  use crate::vcs_ssh::site::{ClientGone, Command, Next};
+  use crate::vcs_store::read_through;
+  use crate::vcs_store::upload::{
+    DIRECT_PACK_BYPASS_WINDOWS, DIRECT_PACK_STREAMS, PREFETCH_OVERLAP_HITS, ShardStores,
+    w12d_tests::{extract_v2_pack, setup_away_pack_daemon, v2_fetch_req},
+  };
+  use slates_git::http::Version;
+
+  /// W12-D R1 P3 #5: SSH Git upload-pack (`vcs_ssh::git::UploadCommand`) shares the exact same
+  /// `PackPrefetch` bypass pipeline (`direct_pack_bypass_windows >= 8`, `prefetch_overlap_hits > 0`,
+  /// `BROUGHT_BACK == 0`) and leaks 0 `ShardBudget` bytes on mid-flight drop.
+  #[test]
+  fn r1_p3_ssh_git_uses_pack_prefetch_bypass_and_zero_leak_drop() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-ssh", 24, 100_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = v2_fetch_req(commit_id, true);
+    crate::daemon::observe_first(&daemon, move |state| {
+      let brought_before = state
+        .refusals
+        .get(read_through::BROUGHT_BACK)
+        .copied()
+        .unwrap_or(0);
+      let task = slates_rt::futures::spawn(async move {
+        let owner = crate::git_push::tests::owner();
+        let mut cmd = UploadCommand::new(
+          ShardStores,
+          (repo_id, owner.clone()),
+          Version::V2,
+          5_000_000_000,
+        );
+        let gone = ClientGone::never();
+        loop {
+          let stepped = cmd.step(gone).await.unwrap();
+          let len = cmd.output().1.len();
+          if len > 0 {
+            cmd.sent(0, len);
+          }
+          if matches!(stepped.next, Next::Input) {
+            break;
+          }
+        }
+        cmd.input(&req).unwrap();
+        cmd.input(b"0000").unwrap();
+        cmd.input_end();
+        let mut wire = Vec::new();
+        loop {
+          let stepped = cmd.step(gone).await.unwrap();
+          let out = cmd.output().1.to_vec();
+          if !out.is_empty() {
+            cmd.sent(0, out.len());
+            wire.extend_from_slice(&out);
+          }
+          if matches!(stepped.next, Next::Exited(_)) {
+            break;
+          }
+        }
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(DIRECT_PACK_STREAMS),
+            c(DIRECT_PACK_BYPASS_WINDOWS),
+            c(PREFETCH_OVERLAP_HITS),
+            c(read_through::BROUGHT_BACK) - brought_before,
+          )
+        })
+        .unwrap();
+        let before = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        {
+          let mut cmd2 =
+            UploadCommand::new(ShardStores, (repo_id, owner), Version::V2, 5_000_000_000);
+          loop {
+            let stepped = cmd2.step(gone).await.unwrap();
+            let len = cmd2.output().1.len();
+            if len > 0 {
+              cmd2.sent(0, len);
+            }
+            if matches!(stepped.next, Next::Input) {
+              break;
+            }
+          }
+          cmd2.input(&req).unwrap();
+          let _ = cmd2.step(gone).await.unwrap();
+          let _ = cmd2.step(gone).await.unwrap();
+          let len = cmd2.output().1.len();
+          if len > 0 {
+            cmd2.sent(0, len);
+          }
+        }
+        let after = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let _ = tx.send((wire, stats, before, after));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (wire, (dp_streams, dp_bypass, overlap, brought), before, after) =
+      rx.recv().expect("ssh test finished");
+    daemon.stop();
+    assert_eq!(
+      extract_v2_pack(&wire),
+      expected_pack,
+      "SSH Path A byte-exact"
+    );
+    assert_eq!(dp_streams, 1, "SSH Path A fired");
+    assert!(
+      dp_bypass >= u64::try_from(win_ids.len()).unwrap(),
+      "SSH bypassed ContentStore: {dp_bypass} vs {}",
+      win_ids.len()
+    );
+    assert!(overlap > 0, "SSH prefetch overlap non-vacuous: {overlap}");
+    assert_eq!(brought, 0, "SSH Path A zero bring_back churn");
+    assert_eq!(
+      after, before,
+      "SSH mid-flight drop leaks 0 ShardBudget bytes"
+    );
+  }
+}

@@ -1041,6 +1041,7 @@ fn t_a859_a_shard_prices_a_fetched_byte_cold_until_its_link_is_learned() {
 #[test]
 fn t_a859_an_answer_slow_for_its_own_making_teaches_its_link_price_nothing() {
   use super::{LinkPrice, Pacing, Sent};
+  use slates_git::store::learn::{Exchange, Rates};
   let mut pacing = Pacing::default();
   let taught: Vec<(u64, u64)> = (0..1_000)
     .filter_map(|_| {
@@ -1052,11 +1053,41 @@ fn t_a859_an_answer_slow_for_its_own_making_teaches_its_link_price_nothing() {
     })
     .collect();
   assert!(taught.is_empty(), "{taught:?}");
+  // Same scenario through the unified Git upload-pack pacing entry point (`sent_git`): 64 MiB
+  // made slowly at 640 KB/s (100 ms per 64 KiB chunk, `waited: false`) must teach NOTHING.
+  let git_rates = Rates {
+    deflate_ns_per_kib: [
+      2_000, 8_000, 9_000, 11_000, 14_000, 17_000, 20_000, 26_000, 40_000, 60_000,
+    ],
+    deflate_saved_per_mille: [0, 520, 540, 560, 580, 590, 600, 605, 608, 610],
+    search_ns_per_kib: 4_000,
+  };
+  let cold = Exchange::cold(git_rates);
+  let mut git_pacing = Pacing::default();
+  let mut clock_ns = 0_u64;
+  let git_taught: Vec<(u64, u64)> = (0..1_024)
+    .filter_map(|_| {
+      clock_ns = clock_ns.saturating_add(100_000_000);
+      git_pacing.sent_git(
+        Sent {
+          bytes: 64 << 10,
+          ns: 2_000,
+          waited: false,
+        },
+        clock_ns,
+        cold,
+      )
+    })
+    .collect();
+  assert!(
+    git_taught.is_empty(),
+    "slow-making Git upload-pack answer must teach nothing: {git_taught:?}"
+  );
   let mut price = LinkPrice::default();
   for _ in 0..200 {
     price.learn((1_000_000, 1 << 20));
   }
-  let rates = slates_git::store::learn::Rates {
+  let rates = Rates {
     deflate_ns_per_kib: [1; 10],
     deflate_saved_per_mille: [500; 10],
     search_ns_per_kib: 1,

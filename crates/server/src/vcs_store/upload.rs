@@ -264,6 +264,10 @@ impl StoreLender for ShardStores {
     let _ = crate::state::with_state_counted(|state| learn_link(state, taught));
   }
 
+  fn cold_exchange(&self) -> Option<Exchange> {
+    crate::state::with_state(|state| Exchange::cold(state.config.git_rates))
+  }
+
   /// A-718: every version of repository `id` encoded as its fragments and kept, a turn at a time, before a fetch's answer
   /// is made, so the answer copies them rather than searching its objects for deltas ([`super::git_encode`]); waited for
   /// at most one liveness window, past which the answer begins and a task finishes the encoding behind it. First (A-614
@@ -478,7 +482,8 @@ pub(crate) const PREFETCH_OVERLAP_HITS: &str = "vcs_store.git_resident.prefetch_
 /// Derived: maximum number of `Away` content windows kept in flight in [`PackPrefetch`]: one
 /// cooperative copy slice's windows (`copy_slice_bytes / window`), floored at two look-ahead
 /// batches (`2 * LOOK_AHEAD_WINDOWS = 4`), capped by [`slates_archive::format::CHUNK_PAGES`], and
-/// bounded by the shard's remaining admission room (`room_bytes / window`, R3).
+/// bounded by the shard's remaining admission room divided by each slot's peak in-flight footprint
+/// (`window + piece_pipeline_bytes(window)`, R3).
 pub(crate) fn prefetch_pipeline_depth(
   copy_slice_bytes: u64,
   window_bytes: usize,
@@ -504,7 +509,12 @@ pub(crate) fn prefetch_pipeline_depth(
     ]
   )
   .get();
-  let admitted = usize::try_from(room_bytes.checked_div(window).unwrap_or(0)).unwrap_or(usize::MAX);
+  let per_slot = window.saturating_add(super::read_through::piece_pipeline_bytes(
+    window,
+    window_bytes,
+  ));
+  let admitted =
+    usize::try_from(room_bytes.checked_div(per_slot).unwrap_or(0)).unwrap_or(usize::MAX);
   target.min(admitted)
 }
 
@@ -536,12 +546,19 @@ fn release_prefetch_budget(bytes: u64) {
   if bytes == 0 {
     return;
   }
-  let _ = crate::state::with_state_counted(|state| {
+  if crate::state::with_state_counted(|state| {
     state
       .store
       .budget
       .release(slates_mem::budget::Reservation { bytes });
-  });
+  })
+  .is_none()
+  {
+    slates_machine::log_line!(
+      "slates-server: PackPrefetch could not release {bytes} bytes: shard state is not lent on \
+       this thread"
+    );
+  }
 }
 
 /// Type alias for an in-flight BLAKE3-verified window read-through future.
@@ -559,7 +576,7 @@ enum PrefetchSlotState {
   InFlight(VerifiedWindowFuture),
   /// Window bytes arrived and passed `HashedWindowBuilder` BLAKE3 digest verification.
   Ready(slates_vcs::Hashed<Vec<u8>>),
-  /// Read-through or BLAKE3 digest verification failed.
+  /// Read-through or BLAKE3 digest verification failed (0-byte tombstone once transitioned).
   Failed(super::read_through::ReadThroughRefused),
 }
 
@@ -568,10 +585,31 @@ struct PrefetchSlot {
   pack: slates_vcs::ContentId,
   total_len: u64,
   index: u64,
+  /// Live `ShardBudget` bytes held by this slot: peak `window_bytes + piece_pipeline_bytes`
+  /// while `InFlight`, `window_bytes` once `Ready`, and `0` once `Failed`.
   charged: u64,
+  /// Final window buffer length (`spec.len`), retained to release the piece-pipeline half upon
+  /// `InFlight -> Ready`.
+  window_bytes: u64,
   /// `true` when launched during a prior turn's post-step kick before TCP write.
   overlapped: bool,
   state: PrefetchSlotState,
+}
+
+impl PrefetchSlot {
+  /// Transitions this slot to `Failed(err)` and returns its remaining charged bytes to release.
+  fn mark_failed(&mut self, err: super::read_through::ReadThroughRefused) -> u64 {
+    self.state = PrefetchSlotState::Failed(err);
+    core::mem::take(&mut self.charged)
+  }
+
+  /// Transitions this slot to `Ready(hashed)` and returns the released piece-pipeline byte delta.
+  fn mark_ready(&mut self, hashed: slates_vcs::Hashed<Vec<u8>>) -> u64 {
+    self.state = PrefetchSlotState::Ready(hashed);
+    let excess = self.charged.saturating_sub(self.window_bytes);
+    self.charged = self.charged.saturating_sub(excess);
+    excess
+  }
 }
 
 /// Cached `ContentStore::object_layout` for a single `DirectPack` packfile so expected window
@@ -592,7 +630,7 @@ struct CachedPackLayout {
 #[derive(Default)]
 pub(crate) struct PackPrefetch {
   slots: Vec<PrefetchSlot>,
-  layout: Option<CachedPackLayout>,
+  layout: Option<Box<CachedPackLayout>>,
   handed_bytes: u64,
   charged_bytes: u64,
 }
@@ -645,18 +683,24 @@ impl PackPrefetch {
   }
 
   /// Polls every `InFlight` slot once with `cx` without blocking, transitioning completed slots to
-  /// `Ready` or `Failed`.
+  /// `Ready` (releasing the in-flight piece-pipeline budget half) or `Failed` (releasing all slot
+  /// budget to leave a 0-byte tombstone).
   fn poll_nonblocking(&mut self, cx: &mut core::task::Context<'_>) {
+    let mut freed = 0_u64;
     for slot in &mut self.slots {
       let PrefetchSlotState::InFlight(fut) = &mut slot.state else {
         continue;
       };
       if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
-        slot.state = match res {
-          Ok(hashed) => PrefetchSlotState::Ready(hashed),
-          Err(err) => PrefetchSlotState::Failed(err),
+        let delta = match res {
+          Ok(hashed) => slot.mark_ready(hashed),
+          Err(err) => slot.mark_failed(err),
         };
+        freed = freed.saturating_add(delta);
       }
+    }
+    if freed > 0 {
+      self.release(freed);
     }
   }
 
@@ -688,13 +732,12 @@ impl PackPrefetch {
     self.slots.swap_remove(idx)
   }
 
-  /// Drops any slot whose `(pack, index)` is absent from `keep` and releases its `ShardBudget`.
-  fn prune_outside(&mut self, keep: &[(slates_vcs::ContentId, u64)]) {
+  /// Drops any slot where `keep(slot)` returns `false` and releases its `ShardBudget` without
+  /// allocating a temporary keep list.
+  fn prune_where(&mut self, mut keep: impl FnMut(&PrefetchSlot) -> bool) {
     let mut freed = 0_u64;
     self.slots.retain(|slot| {
-      let kept = keep
-        .iter()
-        .any(|&(pack, index)| pack == slot.pack && index == slot.index);
+      let kept = keep(slot);
       if !kept {
         freed = freed.saturating_add(slot.charged);
       }
@@ -705,7 +748,9 @@ impl PackPrefetch {
     }
   }
 
-  /// Caches `ContentStore::object_layout(&pack)` once per `DirectPack` stream when budget allows.
+  /// Caches `ContentStore::object_layout(&pack)` once per `DirectPack` stream, reserving the
+  /// expected layout footprint against `ShardBudget` BEFORE allocating `object_layout` and
+  /// reconciling against actual `Vec::capacity()` (matching `reserve_request_bytes`).
   fn ensure_layout(&mut self, pack: slates_vcs::ContentId, total_len: u64) {
     if self
       .layout
@@ -717,6 +762,23 @@ impl PackPrefetch {
     if let Some(old) = self.layout.take() {
       self.release(old.charged);
     }
+    let Some(window_bytes) = crate::state::with_state(|state| {
+      state
+        .vcs_stores
+        .content()
+        .map(slates_vcs::ContentStore::window)
+    })
+    .flatten() else {
+      return;
+    };
+    let entry_bytes = to_u64(core::mem::size_of::<(slates_vcs::ContentId, u64)>());
+    let expected_entries = total_len.div_ceil(to_u64(window_bytes).max(1));
+    let Some(estimated) = expected_entries.checked_mul(entry_bytes) else {
+      return;
+    };
+    if !self.charge(estimated) {
+      return;
+    }
     let resolved = crate::state::with_state(|state| {
       let content = state.vcs_stores.content()?;
       let windows = content.object_layout(&pack);
@@ -725,24 +787,87 @@ impl PackPrefetch {
     })
     .flatten();
     let Some((identity, window_bytes, windows)) = resolved else {
+      self.release(estimated);
       return;
     };
-    let charged = to_u64(
-      windows
-        .len()
-        .saturating_mul(core::mem::size_of::<(slates_vcs::ContentId, u64)>()),
-    );
-    if !self.charge(charged) {
+    let Some(charged) = self.reconcile_layout_charge(estimated, windows.capacity(), entry_bytes)
+    else {
+      drop(windows);
       return;
-    }
-    self.layout = Some(CachedPackLayout {
+    };
+    self.layout = Some(Box::new(CachedPackLayout {
       pack,
       identity,
       total_len,
       window_bytes,
       windows,
       charged,
-    });
+    }));
+  }
+
+  /// Reconciles pre-charged `estimated` layout bytes against actual `Vec::capacity() * entry_bytes`,
+  /// rolling back `estimated` cleanly if additional capacity cannot be charged.
+  fn reconcile_layout_charge(
+    &mut self,
+    estimated: u64,
+    capacity: usize,
+    entry_bytes: u64,
+  ) -> Option<u64> {
+    let actual = to_u64(capacity).saturating_mul(entry_bytes);
+    if actual > estimated {
+      let extra = actual.saturating_sub(estimated);
+      if !self.charge(extra) {
+        self.release(estimated);
+        return None;
+      }
+      return Some(actual);
+    }
+    let excess = estimated.saturating_sub(actual);
+    if excess > 0 {
+      self.release(excess);
+    }
+    Some(actual)
+  }
+
+  /// Returns `true` when window `index` of `(pack, total_len)` is currently resident in
+  /// `ContentStore` (not `Away`).
+  fn is_direct_window_resident(
+    &self,
+    pack: slates_vcs::ContentId,
+    total_len: u64,
+    window_bytes: usize,
+    index: u64,
+  ) -> bool {
+    if let Some(layout) = self
+      .layout
+      .as_ref()
+      .filter(|l| l.pack == pack && l.total_len == total_len)
+    {
+      let Some(&(expected_window, _)) = usize::try_from(index)
+        .ok()
+        .and_then(|idx| layout.windows.get(idx))
+      else {
+        return false;
+      };
+      return crate::state::with_state(|state| {
+        state
+          .vcs_stores
+          .content()
+          .is_some_and(|content| !content.is_away(&expected_window))
+      })
+      .unwrap_or(false);
+    }
+    let offset = index.saturating_mul(to_u64(window_bytes).max(1));
+    if offset >= total_len {
+      return false;
+    }
+    crate::state::with_state(|state| {
+      let content = state.vcs_stores.content()?;
+      let (window, _, _) = content.window_holding(&pack, total_len, offset)?;
+      Some(!content.is_away(&window))
+    })
+    .flatten()
+    .unwrap_or(false)
   }
 
   /// Resolves an `AwayWindowSpec` for `(pack, total_len, index)` using cached `object_layout`
@@ -803,21 +928,27 @@ impl PackPrefetch {
     .flatten()
   }
 
-  /// Charges `spec.len` against live `ShardBudget` and spawns a verified window read-through slot.
+  /// Charges peak in-flight footprint (`spec.len + piece_pipeline_bytes`) against live
+  /// `ShardBudget` and spawns an unbounded verified window read-through slot (patience is
+  /// enforced only around active waits, never while waiting on peer TCP writes).
   fn enqueue_spec(&mut self, spec: super::read_through::AwayWindowSpec, overlapped: bool) -> bool {
     if self.find_slot(spec.pack, spec.index).is_some() {
       return true;
     }
-    if !self.charge(spec.len) {
+    let pipeline = super::read_through::piece_pipeline_bytes(spec.len, spec.window_bytes);
+    let peak = spec.len.saturating_add(pipeline);
+    if !self.charge(peak) {
       return false;
     }
-    let (pack, total_len, index, charged) = (spec.pack, spec.total_len, spec.index, spec.len);
-    let fut = Box::pin(super::read_through::read_verified_window(spec)) as VerifiedWindowFuture;
+    let (pack, total_len, index, window_bytes) = (spec.pack, spec.total_len, spec.index, spec.len);
+    let fut =
+      Box::pin(super::read_through::read_verified_window_unbounded(spec)) as VerifiedWindowFuture;
     self.slots.push(PrefetchSlot {
       pack,
       total_len,
       index,
-      charged,
+      charged: peak,
+      window_bytes,
       overlapped,
       state: PrefetchSlotState::InFlight(fut),
     });
@@ -837,9 +968,8 @@ impl PackPrefetch {
     let step = to_u64(window_bytes).max(1);
     let total_windows = total_len.div_ceil(step);
     let end_index = start_index.saturating_add(to_u64(depth)).min(total_windows);
-    let keep: Vec<(slates_vcs::ContentId, u64)> =
-      (start_index..end_index).map(|idx| (pack, idx)).collect();
-    self.prune_outside(&keep);
+    self
+      .prune_where(|slot| slot.pack == pack && slot.index >= start_index && slot.index < end_index);
     for idx in start_index..end_index {
       if self.slots.len() >= depth {
         break;
@@ -855,24 +985,77 @@ impl PackPrefetch {
     }
   }
 
-  /// Awaits until every `(pack, index)` in `targets` that exists in `self.slots` is no longer
-  /// `InFlight`, polling all active slots concurrently on every wake.
-  async fn await_indices(&mut self, pack: slates_vcs::ContentId, targets: &[u64]) {
-    core::future::poll_fn(|cx| {
+  /// Whether any target `(pack, idx)` in `targets` is still `InFlight`.
+  fn targets_in_flight(&self, pack: slates_vcs::ContentId, targets: &[u64]) -> bool {
+    targets.iter().any(|&idx| {
+      self
+        .find_slot(pack, idx)
+        .and_then(|pos| self.slots.get(pos))
+        .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)))
+    })
+  }
+
+  /// Marks every still-`InFlight` target in `targets` failed with `make_err(at)` and releases its
+  /// `ShardBudget`.
+  fn fail_in_flight_targets(
+    &mut self,
+    pack: slates_vcs::ContentId,
+    targets: &[u64],
+    step: u64,
+    mut make_err: impl FnMut(u64) -> super::read_through::ReadThroughRefused,
+  ) {
+    let mut freed = 0_u64;
+    for &idx in targets {
+      if let Some(pos) = self.find_slot(pack, idx)
+        && let Some(slot) = self.slots.get_mut(pos)
+        && matches!(slot.state, PrefetchSlotState::InFlight(_))
+      {
+        let at = idx.saturating_mul(step);
+        freed = freed.saturating_add(slot.mark_failed(make_err(at)));
+      }
+    }
+    if freed > 0 {
+      self.release(freed);
+    }
+  }
+
+  /// Awaits until every `(pack, index)` in `targets` is no longer `InFlight`, polling once
+  /// non-blockingly first and arming `read_patience_ns()` strictly around the active wait so slow
+  /// peer TCP drainage never expires `StoreOwner` read patience.
+  async fn await_indices(
+    &mut self,
+    pack: slates_vcs::ContentId,
+    targets: &[u64],
+    window_bytes: usize,
+  ) {
+    self.poll_once().await;
+    if !self.targets_in_flight(pack, targets) {
+      return;
+    }
+    let step = to_u64(window_bytes).max(1);
+    let wait = core::future::poll_fn(|cx| {
       self.poll_nonblocking(cx);
-      let still_running = targets.iter().any(|&idx| {
-        self
-          .find_slot(pack, idx)
-          .and_then(|pos| self.slots.get(pos))
-          .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)))
-      });
-      if still_running {
+      if self.targets_in_flight(pack, targets) {
         core::task::Poll::Pending
       } else {
         core::task::Poll::Ready(())
       }
-    })
-    .await;
+    });
+    match slates_rt::futures::within(super::read_through::read_patience_ns(), wait).await {
+      Ok(Some(())) => {}
+      Ok(None) => {
+        let _ = crate::state::with_state(|state| state.count(super::read_through::UNANSWERED, 1));
+        self.fail_in_flight_targets(pack, targets, step, |at| {
+          super::read_through::ReadThroughRefused::Unanswered { at }
+        });
+      }
+      Err(refused) => {
+        let reason = format!("{refused:?}");
+        self.fail_in_flight_targets(pack, targets, step, |_| {
+          super::read_through::ReadThroughRefused::Owner(reason.clone())
+        });
+      }
+    }
   }
 }
 
@@ -888,6 +1071,11 @@ async fn prepare_direct_pack_turn(
   let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
     return;
   };
+  if depth > 0 && !resident.is_empty() {
+    let _ = crate::state::with_state_counted(|state| {
+      let_go_behind(state, resident, Some(cursor));
+    });
+  }
   let step = to_u64(window_bytes).max(1);
   let cursor_idx = cursor.offset.checked_div(step).unwrap_or(0);
   if pack
@@ -918,61 +1106,92 @@ async fn prepare_direct_pack_turn(
     .filter(|&idx| prefetch.find_slot(cursor.pack, idx).is_some())
     .collect();
   if !targets.is_empty() {
-    prefetch.await_indices(cursor.pack, &targets).await;
+    prefetch
+      .await_indices(cursor.pack, &targets, window_bytes)
+      .await;
   }
-  drain_ready_direct_windows(pack, prefetch, (cursor.pack, cursor_idx), want);
+  drain_ready_direct_windows(
+    pack,
+    prefetch,
+    (cursor.pack, cursor.len, window_bytes, cursor_idx),
+    want,
+  );
 }
 
-/// Pops up to `max_supply` consecutive completed `DirectPack` bypass windows starting at
-/// `start_idx`, rejecting immediately on BLAKE3 integrity mismatch (`ContentRefused::NotHeld`) and
-/// handing verified buffers to `pack`.
+/// Outcome of draining one index inside [`drain_ready_direct_windows`].
+enum DirectDrain {
+  /// Continue to the next index in `0..max_supply`.
+  Continue,
+  /// Stop draining further indices this turn.
+  Stop,
+}
+
+/// Handles one slot at `pos` (`offset` from `start_idx`) for [`drain_ready_direct_windows`]:
+/// supplies `Ready` windows, immediately rejects `Failed` at `offset == 0`, and leaves `Failed`
+/// at `offset > 0` as a 0-byte tombstone so `kick_direct_pack_prefetch` never re-launches it.
+fn drain_direct_slot(
+  pack: &mut Streamed,
+  prefetch: &mut PackPrefetch,
+  pos: usize,
+  offset: usize,
+  overlap_hits: &mut u64,
+) -> DirectDrain {
+  match prefetch.slots.get(pos).map(|s| &s.state) {
+    Some(PrefetchSlotState::InFlight(_)) | None => return DirectDrain::Stop,
+    Some(PrefetchSlotState::Failed(_)) if offset > 0 => return DirectDrain::Stop,
+    _ => {}
+  }
+  let slot = prefetch.take_slot(pos);
+  match slot.state {
+    PrefetchSlotState::Ready(hashed) => {
+      if slot.overlapped {
+        *overlap_hits = overlap_hits.saturating_add(1);
+      }
+      prefetch.handed_bytes = prefetch.handed_bytes.saturating_add(slot.charged);
+      pack.supply_direct_window(slates_git::upload::DirectWindow {
+        pack: slot.pack,
+        len: slot.total_len,
+        index: slot.index,
+        hashed,
+      });
+      DirectDrain::Continue
+    }
+    PrefetchSlotState::Failed(_) => {
+      prefetch.release(slot.charged);
+      let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+      pack.reject_direct_window();
+      DirectDrain::Stop
+    }
+    PrefetchSlotState::InFlight(_) => {
+      prefetch.release(slot.charged);
+      DirectDrain::Stop
+    }
+  }
+}
+
+/// Pops up to `max_supply` completed `DirectPack` bypass windows starting at `start_idx`,
+/// skipping indices already resident in `ContentStore`, rejecting any failure immediately once
+/// reached (`offset == 0`), and leaving future failures (`offset > 0`) as 0-byte tombstones.
 fn drain_ready_direct_windows(
   pack: &mut Streamed,
   prefetch: &mut PackPrefetch,
-  (pack_id, start_idx): (slates_vcs::ContentId, u64),
+  (pack_id, total_len, window_bytes, start_idx): (slates_vcs::ContentId, u64, usize, u64),
   max_supply: usize,
 ) {
   let mut overlap_hits = 0_u64;
   for offset in 0..max_supply {
     let idx = start_idx.saturating_add(to_u64(offset));
     let Some(pos) = prefetch.find_slot(pack_id, idx) else {
+      if prefetch.is_direct_window_resident(pack_id, total_len, window_bytes, idx) {
+        continue;
+      }
       break;
     };
     if matches!(
-      prefetch.slots.get(pos).map(|s| &s.state),
-      Some(PrefetchSlotState::InFlight(_))
+      drain_direct_slot(pack, prefetch, pos, offset, &mut overlap_hits),
+      DirectDrain::Stop
     ) {
       break;
-    }
-    let slot = prefetch.take_slot(pos);
-    match slot.state {
-      PrefetchSlotState::Ready(hashed) => {
-        if slot.overlapped {
-          overlap_hits = overlap_hits.saturating_add(1);
-        }
-        prefetch.handed_bytes = prefetch.handed_bytes.saturating_add(slot.charged);
-        pack.supply_direct_window(slates_git::upload::DirectWindow {
-          pack: slot.pack,
-          len: slot.total_len,
-          index: slot.index,
-          hashed,
-        });
-      }
-      PrefetchSlotState::Failed(err) => {
-        prefetch.release(slot.charged);
-        let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
-        if matches!(
-          err,
-          super::read_through::ReadThroughRefused::Refused(slates_vcs::ContentRefused::NotHeld)
-        ) {
-          pack.reject_direct_window();
-        }
-        break;
-      }
-      PrefetchSlotState::InFlight(_) => {
-        prefetch.release(slot.charged);
-        break;
-      }
     }
   }
   if overlap_hits > 0 {
@@ -1083,7 +1302,7 @@ async fn await_path_b_batch(
     })
     .collect();
   let mut fallback_results: Vec<Option<BroughtResult>> = (0..sources.len()).map(|_| None).collect();
-  poll_path_b_sources(&mut sources, &mut fallback_results, prefetch).await;
+  poll_path_b_sources(&mut sources, &mut fallback_results, prefetch, step).await;
   install_path_b_results(
     plans,
     (sources, fallback_results),
@@ -1093,50 +1312,182 @@ async fn await_path_b_batch(
   )
 }
 
-/// Polls all active Path B fallback futures and [`PackPrefetch`] slots concurrently until every
-/// window needed by the current turn has completed.
-async fn poll_path_b_sources(
+/// Performs one non-blocking poll pass across all Path B `sources` and active [`PackPrefetch`]
+/// slots, returning `true` if any required source is still pending.
+fn poll_path_b_once(
   sources: &mut [PathBSource],
   fallback_results: &mut [Option<BroughtResult>],
   prefetch: &mut PackPrefetch,
-) {
-  core::future::poll_fn(|cx| {
-    prefetch.poll_nonblocking(cx);
-    let mut pending = false;
-    for (idx, source) in sources.iter_mut().enumerate() {
-      match source {
-        PathBSource::Resident => {}
-        PathBSource::Prefetch(pack, win_idx) => {
-          let running = prefetch
-            .find_slot(*pack, *win_idx)
-            .and_then(|pos| prefetch.slots.get(pos))
-            .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)));
-          if running {
-            pending = true;
-          }
-        }
-        PathBSource::Fallback(slot) => {
-          if let Some(fut) = slot.as_mut() {
-            match fut.as_mut().poll(cx) {
-              core::task::Poll::Ready(out) => {
-                *slot = None;
-                if let Some(dst) = fallback_results.get_mut(idx) {
-                  *dst = Some(out);
-                }
+  cx: &mut core::task::Context<'_>,
+) -> bool {
+  prefetch.poll_nonblocking(cx);
+  let mut pending = false;
+  for (idx, source) in sources.iter_mut().enumerate() {
+    match source {
+      PathBSource::Resident => {}
+      PathBSource::Prefetch(pack, win_idx) => {
+        let running = prefetch
+          .find_slot(*pack, *win_idx)
+          .and_then(|pos| prefetch.slots.get(pos))
+          .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)));
+        pending |= running;
+      }
+      PathBSource::Fallback(slot) => {
+        if let Some(fut) = slot.as_mut() {
+          match fut.as_mut().poll(cx) {
+            core::task::Poll::Ready(out) => {
+              *slot = None;
+              if let Some(dst) = fallback_results.get_mut(idx) {
+                *dst = Some(out);
               }
-              core::task::Poll::Pending => pending = true,
             }
+            core::task::Poll::Pending => pending = true,
           }
         }
       }
     }
-    if pending {
+  }
+  pending
+}
+
+/// Fails all still-pending Path B `Prefetch` and `Fallback` sources when active patience expires.
+fn fail_pending_path_b_sources(
+  sources: &mut [PathBSource],
+  fallback_results: &mut [Option<BroughtResult>],
+  prefetch: &mut PackPrefetch,
+  step: u64,
+  reason: Option<&str>,
+) {
+  let mut freed = 0_u64;
+  let mut timed_out_prefetch = false;
+  for (idx, source) in sources.iter_mut().enumerate() {
+    match source {
+      PathBSource::Resident => {}
+      PathBSource::Prefetch(pack, win_idx) => {
+        if let Some(pos) = prefetch.find_slot(*pack, *win_idx)
+          && let Some(slot) = prefetch.slots.get_mut(pos)
+          && matches!(slot.state, PrefetchSlotState::InFlight(_))
+        {
+          let err = match reason {
+            None => {
+              timed_out_prefetch = true;
+              super::read_through::ReadThroughRefused::Unanswered {
+                at: win_idx.saturating_mul(step),
+              }
+            }
+            Some(msg) => super::read_through::ReadThroughRefused::Owner(msg.to_owned()),
+          };
+          freed = freed.saturating_add(slot.mark_failed(err));
+        }
+      }
+      PathBSource::Fallback(slot) => {
+        if slot.take().is_some() {
+          let _ =
+            crate::state::with_state_counted(|state| state.count(BRING_BACK_PAST_PATIENCE, 1));
+          if let Some(dst) = fallback_results.get_mut(idx) {
+            *dst = Some(Err(super::read_through::ReadThroughRefused::NoStore));
+          }
+        }
+      }
+    }
+  }
+  if timed_out_prefetch {
+    let _ = crate::state::with_state(|state| state.count(super::read_through::UNANSWERED, 1));
+  }
+  if freed > 0 {
+    prefetch.release(freed);
+  }
+}
+
+/// Polls all active Path B fallback futures and [`PackPrefetch`] slots concurrently, enforcing
+/// `read_patience_ns()` strictly around the active wait so slow peer TCP writes never expire
+/// `StoreOwner` patience.
+async fn poll_path_b_sources(
+  sources: &mut [PathBSource],
+  fallback_results: &mut [Option<BroughtResult>],
+  prefetch: &mut PackPrefetch,
+  step: u64,
+) {
+  let still_pending = core::future::poll_fn(|cx| {
+    core::task::Poll::Ready(poll_path_b_once(sources, fallback_results, prefetch, cx))
+  })
+  .await;
+  if !still_pending {
+    return;
+  }
+  let wait = core::future::poll_fn(|cx| {
+    if poll_path_b_once(sources, fallback_results, prefetch, cx) {
       core::task::Poll::Pending
     } else {
       core::task::Poll::Ready(())
     }
-  })
-  .await;
+  });
+  match slates_rt::futures::within(super::read_through::read_patience_ns(), wait).await {
+    Ok(Some(())) => {}
+    Ok(None) => fail_pending_path_b_sources(sources, fallback_results, prefetch, step, None),
+    Err(refused) => {
+      let msg = format!("{refused:?}");
+      fail_pending_path_b_sources(sources, fallback_results, prefetch, step, Some(&msg));
+    }
+  }
+}
+
+/// Consumes one completed [`PackPrefetch`] slot for Path B and installs its verified bytes into
+/// `ContentStore` without any disk or IPC wait.
+fn take_path_b_prefetch_result(
+  prefetch: &mut PackPrefetch,
+  (pack, win_idx): (slates_vcs::ContentId, u64),
+  plan: &AheadPlan,
+  overlap_hits: &mut u64,
+) -> Option<BroughtResult> {
+  let pos = prefetch.find_slot(pack, win_idx)?;
+  let slot = prefetch.take_slot(pos);
+  prefetch.release(slot.charged);
+  match slot.state {
+    PrefetchSlotState::Ready(hashed) => {
+      if slot.overlapped {
+        *overlap_hits = overlap_hits.saturating_add(1);
+      }
+      Some(super::read_through::install_brought_window(
+        plan.waited.pack,
+        plan.window,
+        &hashed,
+      ))
+    }
+    PrefetchSlotState::Failed(err) => Some(Err(err)),
+    PrefetchSlotState::InFlight(_) => None,
+  }
+}
+
+/// Records one ready Path B window in `resident`, updating stopped/ahead counters and
+/// `BROUGHT_AGAIN`.
+fn record_path_b_brought(
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  (pack, end, window): (slates_vcs::ContentId, u64, slates_vcs::ContentId),
+  (bytes, pin): (u64, super::named_objects::ReadPin),
+  (is_stopped, next): (bool, Option<slates_git::store::packed::Waited>),
+  (stopped_n, ahead_n): (&mut u64, &mut u64),
+) {
+  let again = resident.push(
+    crate::vcs_http::git::upload::Brought {
+      pack,
+      end,
+      window,
+      pinned: is_stopped.then_some(next).flatten(),
+    },
+    pin,
+  );
+  if bytes == 0 {
+    return;
+  }
+  if is_stopped {
+    *stopped_n = stopped_n.saturating_add(1);
+  } else {
+    *ahead_n = ahead_n.saturating_add(1);
+  }
+  if again {
+    let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
+  }
 }
 
 /// Installs completed Path B windows into `ContentStore` and `resident`, counting overlap hits,
@@ -1162,51 +1513,26 @@ fn install_path_b_results(
       PathBSource::Resident => None,
       PathBSource::Fallback(_) => fallback,
       PathBSource::Prefetch(pack, win_idx) => {
-        let Some(pos) = prefetch.find_slot(pack, win_idx) else {
+        let Some(brought) =
+          take_path_b_prefetch_result(prefetch, (pack, win_idx), &plan, &mut overlap_hits)
+        else {
           continue;
         };
-        let slot = prefetch.take_slot(pos);
-        prefetch.release(slot.charged);
-        match slot.state {
-          PrefetchSlotState::Ready(hashed) => {
-            if slot.overlapped {
-              overlap_hits = overlap_hits.saturating_add(1);
-            }
-            Some(super::read_through::install_brought_window(
-              plan.waited.pack,
-              plan.window,
-              &hashed,
-            ))
-          }
-          PrefetchSlotState::Failed(err) => Some(Err(err)),
-          PrefetchSlotState::InFlight(_) => continue,
-        }
+        Some(brought)
       }
     };
-    let AheadFetched::Ready(bytes, pin) = finish_ahead_result(plan.window, plan.pre_pin, res)
-    else {
+    let (pack, end, window, waited) = (plan.waited.pack, plan.end, plan.window, plan.waited);
+    let AheadFetched::Ready(bytes, pin) = finish_ahead_result(window, plan.pre_pin, res) else {
       continue;
     };
-    let is_stopped = idx == 0 && stopped == Some(plan.waited);
-    let again = resident.push(
-      crate::vcs_http::git::upload::Brought {
-        pack: plan.waited.pack,
-        end: plan.end,
-        window: plan.window,
-        pinned: is_stopped.then_some(next).flatten(),
-      },
-      pin,
+    let is_stopped = idx == 0 && stopped == Some(waited);
+    record_path_b_brought(
+      resident,
+      (pack, end, window),
+      (bytes, pin),
+      (is_stopped, next),
+      (&mut stopped_n, &mut ahead_n),
     );
-    if bytes > 0 {
-      if is_stopped {
-        stopped_n = stopped_n.saturating_add(1);
-      } else {
-        ahead_n = ahead_n.saturating_add(1);
-      }
-      if again {
-        let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
-      }
-    }
   }
   if overlap_hits > 0 {
     let _ =
@@ -1252,9 +1578,11 @@ async fn kick_path_b_prefetch(
   })
   .flatten()
   .unwrap_or_default();
-  let keep: Vec<(slates_vcs::ContentId, u64)> =
-    specs.iter().map(|spec| (spec.pack, spec.index)).collect();
-  prefetch.prune_outside(&keep);
+  prefetch.prune_where(|slot| {
+    specs
+      .iter()
+      .any(|spec| spec.pack == slot.pack && spec.index == slot.index)
+  });
   for spec in specs {
     if prefetch.slots.len() >= depth {
       break;
@@ -2619,6 +2947,11 @@ pub(super) fn exchange(state: &ShardState) -> Exchange {
 /// writes the peer paced rather than on a few that happened to meet a full buffer.
 const LINK_LEARNED_FROM: u64 = 1 << 20;
 
+/// Derived: Linux TCP send-buffer autotuning ceiling (`net.ipv4.tcp_wmem` default max = 4 MiB,
+/// matching the OS send-buffer bound cited on [`LINK_LEARNED_FROM`], R3). Unblocked socket writes
+/// (`!Sent::waited`) prove remote peer delivery only for bytes strictly exceeding this ceiling.
+pub(crate) const SO_SNDBUF_CEILING: u64 = 4 << 20;
+
 /// Format: the bytes a link's price remembers before both its sums are halved (A-859 part A): 64 MiB, a few clones of
 /// a mid-sized repository, so the price follows the links the shard sends over now and an old one fades.
 const LINK_MEMORY: u64 = 64 << 20;
@@ -2631,12 +2964,13 @@ pub(crate) const WRITTEN: &str = "vcs_store.git_upload.written_bytes";
 /// part A; its non-vacuity: the price moved). Format: a counter name.
 pub(crate) const LINK_LEARNED: &str = "vcs_store.git_link.learned_bytes";
 
-/// The price of a byte on this shard's links (A-859 part A, main 01a20182's ruling of 2026-11-22 06:32): the
-/// nanoseconds the edges' writes of git's fetch answers waited for the peer to take their bytes, over those bytes, each
-/// answer's counted from its first write that found the socket full ([`Sent::waited`]), since writes into a buffer with
-/// room take no time whatever the link and would read a slow link as free. Time slates spends making the answer is not
-/// in it, so a clone slow for its encoding never prices its link dearer (the loop a whole answer's wall time would make).
-/// Both sums are halved past [`LINK_MEMORY`], so the price is the recent links'.
+/// The price of a byte on this shard's links (A-859 part A / W12-D, main 01a20182's ruling of
+/// 2026-11-22 06:32): learned from writes past an answer's first full-socket wait ([`Sent::waited`])
+/// OR, for Git upload-pack answers that drain strictly past [`SO_SNDBUF_CEILING`] without blocking,
+/// from the sound wall-clock upper bound `wall_elapsed_ns / (written_bytes - SO_SNDBUF_CEILING)`
+/// ONLY when that delivery rate is strictly faster than `Exchange::cold(rates)`. Slow-making
+/// answers and slow WAN links buffered inside `SO_SNDBUF` never satisfy that bound and teach
+/// nothing while unblocked, preserving A-859. Both sums halve past [`LINK_MEMORY`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LinkPrice {
   /// The nanoseconds the writes waited.
@@ -2678,38 +3012,96 @@ pub(crate) struct Sent {
   pub(crate) waited: bool,
 }
 
-/// What a fetch's answer has learned of its link (A-859 part A): nothing until a write waits for the peer; from it on,
-/// each write's bytes and time, learned into the shard's [`LinkPrice`] as they are written.
+/// Explicit pacing lifecycle state for one fetch answer (A-859 part A / W12-D).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PacingState {
+  /// No bytes written yet on this answer.
+  #[default]
+  Idle,
+  /// Unblocked writes observed without a full-socket wait; tracks monotonic start and cumulative
+  /// unblocked bytes so bytes strictly past [`SO_SNDBUF_CEILING`] bound true link `ns/byte`.
+  Unblocked {
+    started_ns: u64,
+    written_bytes: u64,
+    taught_bytes: u64,
+    taught_ns: u64,
+  },
+  /// At least one write waited for the peer on a full socket; every subsequent write teaches
+  /// `(Sent::ns, Sent::bytes)`.
+  Waited,
+}
+
+/// What a fetch's answer has learned of its link (A-859 part A / W12-D): on waited links, each
+/// write's bytes and socket wait time from the first full-socket write on ([`Pacing::sent`]); on
+/// unblocked fast Git links, the wall-clock excess delivery bound strictly past
+/// [`SO_SNDBUF_CEILING`] gated strictly faster than `Exchange::cold` ([`Pacing::sent_git`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pacing {
-  /// Whether a write has waited.
-  waited: bool,
-  /// Cumulative connection bytes written through [`Self::sent_or_drained`] so unblocked writes may
-  /// contribute only strictly after the peer has actively drained past [`LINK_LEARNED_FROM`].
-  written: u64,
+  state: PacingState,
 }
 
 impl Pacing {
-  /// What `sent` teaches the shard's price: its bytes and time once this or an earlier write has waited; none before.
+  /// What `sent` teaches the shard's price: its bytes and time once this or an earlier write has
+  /// waited; none before. Used directly by Mercurial (`vcs_http/hg.rs`) and non-shard test lenders.
   pub(crate) fn sent(&mut self, sent: Sent) -> Option<(u64, u64)> {
-    self.waited |= sent.waited;
-    self.waited.then_some((sent.ns, sent.bytes))
+    if sent.waited {
+      self.state = PacingState::Waited;
+    }
+    matches!(self.state, PacingState::Waited).then_some((sent.ns, sent.bytes))
   }
 
-  /// What `sent` teaches Git upload-pack's shard [`LinkPrice`]: preserves A-859's `Sent::waited`
-  /// guard for all initial socket-buffer fills (`<= LINK_LEARNED_FROM`, 1 MiB) so slow WAN links
-  /// are never mispriced as memory speed, and allows subsequent unblocked writes to contribute
-  /// only after cumulative connection bytes written exceed [`LINK_LEARNED_FROM`], proving the peer
-  /// actively drained > 1 MiB without stalling.
-  pub(crate) fn sent_or_drained(&mut self, sent: Sent) -> Option<(u64, u64)> {
-    self.waited |= sent.waited;
-    let prior = self.written;
-    self.written = self.written.saturating_add(sent.bytes);
-    if self.waited || prior >= LINK_LEARNED_FROM {
-      Some((sent.ns, sent.bytes))
-    } else {
-      None
+  /// Unified Git upload-pack link pacing (HTTP and SSH): once a write waits (`Sent::waited`),
+  /// learns `(sent.ns, sent.bytes)` exactly as A-859; while unblocked, NEVER feeds isolated
+  /// kernel memcpy `sent.ns` — instead computes the physical upper bound
+  /// `wall_elapsed_ns / (written_bytes - SO_SNDBUF_CEILING)` from monotonic `now_ns`, teaching
+  /// incremental excess `(delta_wall_ns, delta_excess_bytes)` ONLY when that delivery rate is
+  /// strictly faster than `cold` (`Exchange::cold(rates)`).
+  pub(crate) fn sent_git(&mut self, sent: Sent, now_ns: u64, cold: Exchange) -> Option<(u64, u64)> {
+    if sent.waited {
+      self.state = PacingState::Waited;
     }
+    if matches!(self.state, PacingState::Waited) {
+      return Some((sent.ns, sent.bytes));
+    }
+    if sent.bytes == 0 {
+      return None;
+    }
+    if matches!(self.state, PacingState::Idle) {
+      self.state = PacingState::Unblocked {
+        started_ns: now_ns.saturating_sub(sent.ns),
+        written_bytes: 0,
+        taught_bytes: 0,
+        taught_ns: 0,
+      };
+    }
+    let PacingState::Unblocked {
+      started_ns,
+      written_bytes,
+      taught_bytes,
+      taught_ns,
+    } = &mut self.state
+    else {
+      return None;
+    };
+    *written_bytes = written_bytes.saturating_add(sent.bytes);
+    let excess = written_bytes.saturating_sub(SO_SNDBUF_CEILING);
+    if excess == 0 {
+      return None;
+    }
+    let wall_ns = now_ns.saturating_sub(*started_ns).max(*taught_ns);
+    let faster_than_cold = u128::from(wall_ns).saturating_mul(u128::from(cold.bytes))
+      < u128::from(cold.ns).saturating_mul(u128::from(excess));
+    if !faster_than_cold {
+      return None;
+    }
+    let new_bytes = excess.saturating_sub(*taught_bytes);
+    if new_bytes == 0 {
+      return None;
+    }
+    let new_ns = wall_ns.saturating_sub(*taught_ns);
+    *taught_bytes = excess;
+    *taught_ns = wall_ns;
+    Some((new_ns, new_bytes))
   }
 }
 
@@ -3047,7 +3439,7 @@ impl Clock for ShardClock {
 }
 
 #[cfg(test)]
-mod w12d_tests {
+pub(crate) mod w12d_tests {
   use super::*;
   use crate::vcs_http::git::{GitServices, Start, UploadServices};
   use crate::vcs_store::read_through;
@@ -3079,24 +3471,58 @@ mod w12d_tests {
   }
 
   fn assert_wan_link_price_safety(levels: &Levels) {
+    let cold = Exchange::cold(TEST_RATES);
     let mut wan_pacing = Pacing::default();
     let mut wan_price = LinkPrice::default();
+    let mut clock_ns = 0_u64;
+    // 4 MiB Linux SO_SNDBUF burst on 1 Mbps WAN (64 x 64 KiB, waited=false, 2 us memcpy).
+    for _ in 0..64 {
+      clock_ns = clock_ns.saturating_add(2_000);
+      let taught = wan_pacing.sent_git(
+        Sent {
+          bytes: 64 << 10,
+          ns: 2_000,
+          waited: false,
+        },
+        clock_ns,
+        cold,
+      );
+      assert_eq!(
+        taught, None,
+        "initial <= 4 MiB SO_SNDBUF fill must not price WAN"
+      );
+    }
+    // 5th MiB draining over 8 seconds on 1 Mbps WAN (8,000 ns/B >> Exchange::cold): teaches nothing.
     for _ in 0..16 {
-      let taught = wan_pacing.sent_or_drained(Sent {
-        bytes: 64 << 10,
-        ns: 1_000,
-        waited: false,
-      });
-      assert_eq!(taught, None, "initial <= 1 MiB fill must not price WAN");
+      clock_ns = clock_ns.saturating_add(500_000_000);
+      assert_eq!(
+        wan_pacing.sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: 2_000,
+            waited: false,
+          },
+          clock_ns,
+          cold,
+        ),
+        None
+      );
     }
     assert_eq!(wan_price.exchange(TEST_RATES), None);
+    // Once socket blocks (`waited: true`), normal A-859 learning teaches true WAN speed.
     for _ in 0..16 {
+      let wait_ns = (64 << 10) * 1_000;
+      clock_ns = clock_ns.saturating_add(wait_ns);
       let taught = wan_pacing
-        .sent_or_drained(Sent {
-          bytes: 64 << 10,
-          ns: (64 << 10) * 1_000,
-          waited: true,
-        })
+        .sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: wait_ns,
+            waited: true,
+          },
+          clock_ns,
+          cold,
+        )
         .expect("waited WAN write teaches");
       wan_price.learn(taught);
     }
@@ -3108,28 +3534,41 @@ mod w12d_tests {
     );
   }
 
-  fn assert_loopback_link_price_warms_past_1mib(levels: &Levels) {
+  fn assert_loopback_link_price_warms_past_sndbuf(levels: &Levels) {
+    let cold = Exchange::cold(TEST_RATES);
     let mut lo_pacing = Pacing::default();
     let mut lo_price = LinkPrice::default();
-    for _ in 0..16 {
+    let mut clock_ns = 0_u64;
+    // First 4 MiB (= SO_SNDBUF_CEILING): teaches nothing while filling buffer ceiling.
+    for _ in 0..64 {
+      clock_ns = clock_ns.saturating_add(400_000);
       assert_eq!(
-        lo_pacing.sent_or_drained(Sent {
-          bytes: 64 << 10,
-          ns: 2_000,
-          waited: false,
-        }),
+        lo_pacing.sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: 2_000,
+            waited: false,
+          },
+          clock_ns,
+          cold,
+        ),
         None
       );
     }
-    for _ in 0..32 {
-      let taught = lo_pacing
-        .sent_or_drained(Sent {
+    // Next 4 MiB drained in ~16 ms wall time (~40 ms total for 8 MiB -> ~10 ns/B < cold ~32 ns/B).
+    for _ in 0..64 {
+      clock_ns = clock_ns.saturating_add(250_000);
+      if let Some(taught) = lo_pacing.sent_git(
+        Sent {
           bytes: 64 << 10,
           ns: 2_000,
           waited: false,
-        })
-        .expect("past 1 MiB drained teaches fast loopback");
-      lo_price.learn(taught);
+        },
+        clock_ns,
+        cold,
+      ) {
+        lo_price.learn(taught);
+      }
     }
     let lo_exchange = lo_price.exchange(TEST_RATES).expect("loopback learned");
     let cold_level = levels
@@ -3139,25 +3578,28 @@ mod w12d_tests {
       .level(Kind::Blob, lo_exchange)
       .expect("loopback level");
     assert!(cold_level > 0, "cold default compresses");
-    assert_eq!(lo_level, 0, "loopback past 1 MiB drained picks level 0");
+    assert_eq!(
+      lo_level, 0,
+      "fast loopback past 4 MiB drained picks level 0"
+    );
   }
 
   /// W12-D WAN-safety + loopback-consistency `LinkPrice` test:
-  /// (a) Initial unblocked writes `<= LINK_LEARNED_FROM` (1 MiB, filling an empty socket send
-  ///     buffer on a slow WAN link) NEVER teach `LinkPrice`, and once the WAN socket blocks
+  /// (a) Initial unblocked writes `<= SO_SNDBUF_CEILING` (4 MiB, Linux autotuned send buffer) and
+  ///     slow unblocked writes on 1 Mbps WAN NEVER teach `LinkPrice`; once the socket blocks
   ///     (`waited: true`) `LinkPrice` learns true slow WAN speed and picks compressed output.
-  /// (b) Sustained unblocked writes strictly past `LINK_LEARNED_FROM` (proving a fast loopback peer
-  ///     actively drained > 1 MiB without stalling) warm a cold shard's `LinkPrice` so
-  ///     `Levels::level` transitions off `Exchange::cold` to level `0`, eliminating the cold cliff.
+  /// (b) Sustained fast unblocked loopback delivery past `SO_SNDBUF_CEILING` (~40 ms wall time
+  ///     for 8 MiB) satisfies the physical upper bound strictly faster than `Exchange::cold` and
+  ///     warms `LinkPrice` to level `0`.
   #[test]
   fn w12d_link_price_wan_safe_and_loopback_consistent() {
     let levels = trained_blob_levels();
     assert_wan_link_price_safety(&levels);
-    assert_loopback_link_price_warms_past_1mib(&levels);
+    assert_loopback_link_price_warms_past_sndbuf(&levels);
   }
 
   /// Builds a protocol v2 `fetch` request for `want`, optionally advertising `ofs-delta`.
-  fn v2_fetch_req(want: ObjectId, ofs_delta: bool) -> Vec<u8> {
+  pub(crate) fn v2_fetch_req(want: ObjectId, ofs_delta: bool) -> Vec<u8> {
     let mut req = Vec::new();
     pktline::write(Packet::Data(b"command=fetch\n"), &mut req).unwrap();
     pktline::write(Packet::Delim, &mut req).unwrap();
@@ -3172,7 +3614,7 @@ mod w12d_tests {
   }
 
   /// Extracts raw packfile bytes from a protocol v2 sideband `packfile` response.
-  fn extract_v2_pack(wire: &[u8]) -> Vec<u8> {
+  pub(crate) fn extract_v2_pack(wire: &[u8]) -> Vec<u8> {
     let marker = b"000dpackfile\n";
     let start = wire
       .windows(marker.len())
@@ -3249,7 +3691,7 @@ mod w12d_tests {
 
   /// Seeds a real store-backed daemon with a single multi-window (`>= 8` windows) Git packfile
   /// landed in `slates-store` with EVERY pack window let go (`Away`).
-  fn setup_away_pack_daemon(
+  pub(crate) fn setup_away_pack_daemon(
     name: &str,
     blob_count: usize,
     blob_size: usize,
@@ -3573,5 +4015,506 @@ mod w12d_tests {
     assert_path_b_prefetch_overlap(&daemon, repo_id, commit_id);
     assert_disconnect_cancellation_releases_budget(&daemon, repo_id, commit_id);
     daemon.stop();
+  }
+
+  /// W12-D R1 Blocker #1: slow-making server (640 KB/s over 64 MiB), 4 MiB Linux `SO_SNDBUF`
+  /// burst on 1 Mbps WAN, and adversarial slow-then-burst WAN sequence must NEVER poison
+  /// `LinkPrice` to level 0.
+  #[test]
+  fn r1_blocker1_red_first_wan_and_slow_making_never_poison_link_price() {
+    let cold = Exchange::cold(TEST_RATES);
+    let mut slow_server = Pacing::default();
+    let mut clock_ns = 0_u64;
+    let taught: Vec<(u64, u64)> = (0..1_024)
+      .filter_map(|_| {
+        // 64 KiB every 100 ms = 640 KB/s (1,562 ns/B >> cold)
+        clock_ns = clock_ns.saturating_add(100_000_000);
+        slow_server.sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: 2_000,
+            waited: false,
+          },
+          clock_ns,
+          cold,
+        )
+      })
+      .collect();
+    assert!(
+      taught.is_empty(),
+      "slow-making server with waited=false must teach nothing, got {} samples",
+      taught.len()
+    );
+    let mut wan_4mib = Pacing::default();
+    let mut wan_clock = 0_u64;
+    let burst: Vec<(u64, u64)> = (0..64)
+      .filter_map(|_| {
+        wan_clock = wan_clock.saturating_add(2_000);
+        wan_4mib.sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: 2_000,
+            waited: false,
+          },
+          wan_clock,
+          cold,
+        )
+      })
+      .collect();
+    assert!(
+      burst.is_empty(),
+      "4 MiB Linux SO_SNDBUF burst on 1 Mbps WAN must teach nothing, got {} samples",
+      burst.len()
+    );
+    // Adversarial slow-drain (32s for 1 Mbps) followed by a 1 MiB burst into emptied SO_SNDBUF:
+    wan_clock = wan_clock.saturating_add(32_000_000_000);
+    let post_drain_burst: Vec<(u64, u64)> = (0..16)
+      .filter_map(|_| {
+        wan_clock = wan_clock.saturating_add(2_000);
+        wan_4mib.sent_git(
+          Sent {
+            bytes: 64 << 10,
+            ns: 2_000,
+            waited: false,
+          },
+          wan_clock,
+          cold,
+        )
+      })
+      .collect();
+    assert!(
+      post_drain_burst.is_empty(),
+      "post-drain WAN burst into emptied SO_SNDBUF must teach nothing: {post_drain_burst:?}"
+    );
+  }
+
+  /// W12-D R1 Blocker #2: a speculative `PackPrefetch` slot with `len > CHUNK_PAGES *
+  /// PIECE_BYTES` (2 MiB) launched before a slow WAN TCP pause `> TEST_PATIENCE_NS` must NOT fail
+  /// with false `ReadThroughRefused::Unanswered` on a healthy `StoreOwner`.
+  #[test]
+  fn r1_blocker2_prefetch_does_not_timeout_during_slow_tcp_wait() {
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::git_push::tests::git_repository_on(&daemon, "w12d-b2");
+    let big_len = 2usize << 20;
+    let payload: Vec<u8> = (0..big_len)
+      .map(|i| u8::try_from((i.wrapping_mul(17) ^ (i >> 4)) % 251).unwrap())
+      .collect();
+    let expected = slates_vcs::ContentId::of(&payload);
+    let (disk, header, parts) = crate::daemon::observe_first(&daemon, move |state| {
+      let header = slates_store::log::Header {
+        tool: slates_store::log::Tool::Git,
+        repository: 7,
+        sequence: 0,
+        judged_over: 0,
+        grant: 0,
+        work: 0,
+        time_ns: slates_rt::futures::now_ns(),
+        sections: 0,
+      };
+      (
+        state.vcs_disk.clone().unwrap(),
+        header,
+        vec![(slates_store::log::SectionKind::Payload, payload)],
+      )
+    });
+    assert!(crate::test_store::land_blocking(
+      disk.clone(),
+      header,
+      parts
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(20_000_000));
+        let spec = read_through::AwayWindowSpec {
+          disk,
+          pack: expected,
+          identity: expected,
+          total_len: u64::try_from(big_len).unwrap(),
+          index: 0,
+          expected_window: expected,
+          start: 0,
+          len: u64::try_from(big_len).unwrap(),
+          window_bytes: big_len,
+        };
+        let mut prefetch = PackPrefetch::default();
+        assert!(prefetch.enqueue_spec(spec, true));
+        // Simulates `kick_pack_prefetch` before TCP write: launches wave 1 (16 pieces = 1 MiB).
+        prefetch.poll_once().await;
+        // Simulates a slow WAN TCP write taking 3x TEST_PATIENCE_NS before turn 2 polls again.
+        let _ = slates_rt::futures::sleep(60_000_000).await;
+        prefetch.await_indices(expected, &[0], big_len).await;
+        let ok = matches!(
+          prefetch.slots.first().map(|s| &s.state),
+          Some(PrefetchSlotState::Ready(_))
+        );
+        let unanswered = crate::state::with_state(|s| {
+          s.refusals
+            .get(read_through::UNANSWERED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap_or(0);
+        prefetch.clear();
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(0));
+        let _ = tx.send((ok, unanswered));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (ok, unanswered) = rx.recv().expect("blocker2 finished");
+    daemon.stop();
+    assert!(ok, "healthy StoreOwner must succeed after slow TCP wait");
+    assert_eq!(unanswered, 0, "must record 0 false UNANSWERED");
+  }
+
+  /// W12-D R1 Blocker #3: `PackPrefetch` charges peak `window + piece_pipeline_bytes` while
+  /// `InFlight`, releases the piece-pipeline half upon `Ready`, releases 100% on `clear`/`Drop`,
+  /// and refuses `ensure_layout` before allocating when `ShardBudget` is tight.
+  #[test]
+  fn r1_blocker3_prefetch_peak_ram_accounting_and_layout_precharge() {
+    let (_dir, daemon, _repo_id, _commit_id, pack, _win_ids) =
+      setup_away_pack_daemon("w12d-b3", 12, 100_000);
+    let pack_len = u64::try_from(pack.len()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(_repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let window_bytes = state.vcs_stores.content().unwrap().window();
+      let task = slates_rt::futures::spawn(async move {
+        let base_committed = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let mut prefetch = PackPrefetch::default();
+        // 1) Tighten ShardBudget so `ensure_layout` cannot fit and must refuse before allocating.
+        let hold_bytes = crate::state::with_state(|s| {
+          let avail = s.store.admittable();
+          let reserve = avail.saturating_sub(16);
+          assert!(s.store.grow(reserve).is_ok(), "drain shard admittable room");
+          reserve
+        })
+        .unwrap();
+        prefetch.ensure_layout(pack_root, pack_len);
+        let refused_layout = prefetch.layout.is_none() && prefetch.charged_bytes == 0;
+        let _ = crate::state::with_state(|s| {
+          s.store
+            .budget
+            .release(slates_mem::budget::Reservation { bytes: hold_bytes });
+        });
+        // 2) With room available, `ensure_layout` charges `windows.capacity() * size_of`.
+        prefetch.ensure_layout(pack_root, pack_len);
+        let layout_charged = prefetch.layout.as_ref().map_or(0, |l| l.charged);
+        let layout_cap_bytes = prefetch.layout.as_ref().map_or(0, |l| {
+          to_u64(
+            l.windows
+              .capacity()
+              .saturating_mul(core::mem::size_of::<(slates_vcs::ContentId, u64)>()),
+          )
+        });
+        // 3) Enqueue one `Away` window: peak charged must equal `layout + spec.len + pipeline`.
+        let spec = prefetch
+          .direct_spec(pack_root, pack_len, 0)
+          .expect("away 0");
+        let expected_pipeline = read_through::piece_pipeline_bytes(spec.len, spec.window_bytes);
+        let expected_peak = layout_charged + spec.len + expected_pipeline;
+        assert!(prefetch.enqueue_spec(spec.clone(), true));
+        let charged_in_flight = prefetch.charged_bytes;
+        // 4) After completion -> `Ready`, piece-pipeline half is released so charged == layout + spec.len.
+        prefetch.await_indices(pack_root, &[0], window_bytes).await;
+        let charged_ready = prefetch.charged_bytes;
+        let expected_ready = layout_charged + spec.len;
+        // 5) Drop/clear returns 100% of charged bytes to ShardBudget.
+        drop(prefetch);
+        let end_committed = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let _ = tx.send((
+          refused_layout,
+          layout_charged,
+          layout_cap_bytes,
+          charged_in_flight,
+          expected_peak,
+          charged_ready,
+          expected_ready,
+          base_committed,
+          end_committed,
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (
+      refused_layout,
+      layout_charged,
+      layout_cap_bytes,
+      charged_in_flight,
+      expected_peak,
+      charged_ready,
+      expected_ready,
+      base_committed,
+      end_committed,
+    ) = rx.recv().expect("blocker3 finished");
+    daemon.stop();
+    assert!(
+      refused_layout,
+      "ensure_layout must refuse under tight budget"
+    );
+    assert_eq!(
+      layout_charged, layout_cap_bytes,
+      "layout charged == capacity bytes"
+    );
+    assert_eq!(
+      charged_in_flight, expected_peak,
+      "peak in-flight = window + pipeline"
+    );
+    assert_eq!(
+      charged_ready, expected_ready,
+      "Ready releases pipeline half"
+    );
+    assert_eq!(end_committed, base_committed, "drop leaks 0 bytes");
+  }
+
+  /// W12-D R1 Blocker #4: an `Unanswered` failure on window 0 fails in 1x patience (<= 1
+  /// `UNANSWERED` and <= 1 `RESIDENT_REFUSED`), and a `Missing` failure on window 1 after window 0
+  /// leaves a 0-byte tombstone that never re-launches and fails cleanly once reached.
+  #[test]
+  fn r1_blocker4_unanswered_direct_window_fails_once_without_retries() {
+    let (_dir, daemon, repo_id, commit_id, _expected_pack, _win_ids) =
+      setup_away_pack_daemon("w12d-b4", 24, 100_000);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = v2_fetch_req(commit_id, true);
+    crate::daemon::observe_first(&daemon, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(15_000_000));
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let mut ex = services.start(&start).unwrap();
+        ex.run_body_bytes(&req).await.unwrap();
+        ex.run_body_end().await.unwrap();
+        read_through::TEST_UNANSWERED.with(|c| c.set(true));
+        let mut wire = Vec::new();
+        while ex.run_reply(&mut wire).await.unwrap() {
+          slates_rt::futures::yield_now().await;
+        }
+        read_through::TEST_UNANSWERED.with(|c| c.set(false));
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(0));
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (c(read_through::UNANSWERED), c(RESIDENT_REFUSED))
+        })
+        .unwrap();
+        let _ = tx.send(stats);
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (unanswered, resident_refused) = rx.recv().expect("blocker4 finished");
+    // Part B: Window 0 Ready + Window 1 Missing tombstone never re-launches.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let window_bytes = state.vcs_stores.content().unwrap().window();
+      let step = to_u64(window_bytes).max(1);
+      let mut prefetch = PackPrefetch::default();
+      prefetch.slots.push(PrefetchSlot {
+        pack: pack_root,
+        total_len: step * 4,
+        index: 0,
+        charged: 0,
+        window_bytes: step,
+        overlapped: false,
+        state: PrefetchSlotState::Ready(slates_vcs::Hashed::of(vec![0u8; window_bytes])),
+      });
+      prefetch.slots.push(PrefetchSlot {
+        pack: pack_root,
+        total_len: step * 4,
+        index: 1,
+        charged: 0,
+        window_bytes: step,
+        overlapped: false,
+        state: PrefetchSlotState::Failed(read_through::ReadThroughRefused::Missing { at: step }),
+      });
+      // Kick at start_index = 1 must keep the existing 0-byte Failed tombstone without replacing it.
+      prefetch.enqueue_direct_windows((pack_root, step * 4, window_bytes), (1, 2), true);
+      let still_tombstone = prefetch
+        .find_slot(pack_root, 1)
+        .and_then(|pos| prefetch.slots.get(pos))
+        .is_some_and(|s| matches!(s.state, PrefetchSlotState::Failed(_)) && s.charged == 0);
+      prefetch.clear();
+      let _ = tx2.send(still_tombstone);
+    });
+    let still_tombstone = rx2.recv().expect("tombstone check");
+    daemon.stop();
+    assert!(
+      unanswered <= 1,
+      "DirectPack must fail on 1x Unanswered without retrying, got {unanswered}"
+    );
+    assert!(
+      resident_refused <= 1,
+      "DirectPack must count <= 1 RESIDENT_REFUSED, got {resident_refused}"
+    );
+    assert!(
+      still_tombstone,
+      "Failed tombstone at offset > 0 must stay 0-byte and never be re-launched"
+    );
+  }
+
+  /// W12-D R1 P3 #1 & #2: mixed resident window 0 + Away window 1 supplies window 1 in the same
+  /// turn without breaking at offset 0, and transient `depth == 0` pins in `resident` are
+  /// released once `depth > 0` resumes.
+  #[test]
+  fn r1_p3_mixed_resident_away_turn_and_resident_pin_release() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-mixed", 24, 100_000);
+    // Bring back ONLY window 0 so window 0 is resident while windows 1..N remain Away!
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = v2_fetch_req(commit_id, true);
+    let req2 = req.clone();
+    let win0 = win_ids[0];
+    let pack_len = u64::try_from(expected_pack.len()).unwrap();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        let brought0 = read_through::bring_back_window(slates_git::store::packed::Waited {
+          pack: pack_root,
+          len: pack_len,
+          offset: 0,
+        })
+        .await
+        .expect("bring back win0")
+        .expect("win0 was away");
+        let win0_resident =
+          crate::state::with_state(|s| !s.vcs_stores.content().unwrap().is_away(&win0)).unwrap();
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let mut ex = services.start(&start).unwrap();
+        ex.run_body_bytes(&req).await.unwrap();
+        ex.run_body_end().await.unwrap();
+        let mut wire = Vec::new();
+        while ex.run_reply(&mut wire).await.unwrap() {
+          slates_rt::futures::yield_now().await;
+        }
+        drop(brought0);
+        let _ = crate::state::with_state(|s| crate::vcs_store::let_go_read(s, &win0));
+        // P3 #2: transient `depth == 0` turn falls back to `read_ahead` (pinning windows in
+        // `resident`); once `ShardBudget` frees up (`depth > 0`), subsequent mid-fetch turns MUST
+        // release those pins via `let_go_behind` BEFORE EOF!
+        let let_go_before =
+          crate::state::with_state(|s| s.refusals.get(LET_GO_BEHIND).copied().unwrap_or(0))
+            .unwrap();
+        let mut ex2 = services.start(&start).unwrap();
+        ex2.run_body_bytes(&req2).await.unwrap();
+        ex2.run_body_end().await.unwrap();
+        // Tighten budget below 1 prefetch slot (`< 2 * window`) for turn 1 so `depth == 0`.
+        let win_size =
+          crate::state::with_state(|s| s.vcs_stores.content().unwrap().window()).unwrap();
+        let tight_hold = crate::state::with_state(|s| {
+          let avail = s.store.budget.admittable();
+          let keep = to_u64(win_size).saturating_add(to_u64(win_size) / 2);
+          let take = avail.saturating_sub(keep);
+          let _ = s.store.grow(take);
+          take
+        })
+        .unwrap();
+        let mut wire2 = Vec::new();
+        // Run turns until `read_ahead` pins at least one window under `depth == 0`.
+        let mut more = true;
+        for _ in 0..3 {
+          more = ex2.run_reply(&mut wire2).await.unwrap();
+          if crate::state::with_state(|s| s.refusals.get(AHEAD_BROUGHT).copied().unwrap_or(0))
+            .unwrap_or(0)
+            > 0
+          {
+            break;
+          }
+        }
+        // Restore budget so `depth > 0`, advance mid-fetch turns (not yet EOF) and observe
+        // `LET_GO_BEHIND` firing BEFORE EOF!
+        let _ = crate::state::with_state(|s| {
+          s.store
+            .budget
+            .release(slates_mem::budget::Reservation { bytes: tight_hold });
+        });
+        let mut mid_fetch_released = false;
+        while more {
+          more = ex2.run_reply(&mut wire2).await.unwrap();
+          if more {
+            let now_lg =
+              crate::state::with_state(|s| s.refusals.get(LET_GO_BEHIND).copied().unwrap_or(0))
+                .unwrap();
+            if now_lg > let_go_before {
+              mid_fetch_released = true;
+            }
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (c(DIRECT_PACK_BYPASS_WINDOWS), c(PREFETCH_OVERLAP_HITS))
+        })
+        .unwrap();
+        let _ = tx.send((win0_resident, wire, wire2, stats, mid_fetch_released));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (win0_resident, wire, wire2, (dp_bypass, overlap), mid_fetch_released) =
+      rx.recv().expect("mixed test finished");
+    daemon.stop();
+    assert!(win0_resident, "window 0 must be resident for mixed test");
+    assert_eq!(
+      extract_v2_pack(&wire),
+      expected_pack,
+      "mixed resident+Away pack byte-exact"
+    );
+    assert_eq!(
+      extract_v2_pack(&wire2),
+      expected_pack,
+      "transient depth=0 -> depth>0 pack byte-exact"
+    );
+    assert!(
+      dp_bypass >= u64::try_from(win_ids.len() - 1).unwrap(),
+      "all Away windows bypassed ContentStore: {dp_bypass}"
+    );
+    assert!(overlap > 0, "mixed resident+Away still overlaps prefetch");
+    assert!(
+      mid_fetch_released,
+      "transient depth==0 resident pins must be released mid-fetch once depth>0 resumes"
+    );
   }
 }

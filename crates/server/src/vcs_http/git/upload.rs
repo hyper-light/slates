@@ -153,10 +153,17 @@ pub(crate) trait StoreLender {
   /// lender that learns nothing does nothing.
   fn wrote(&mut self, _hold: &Self::Hold, _bytes: u64) {}
 
-  /// A fetch's answer wrote `bytes` past its first write that waited for the peer, taken in `ns` (A-859 part A,
-  /// `crate::vcs_store::upload::Pacing`): what the shard's link price is learned from. A lender that learns nothing does
-  /// nothing.
+  /// A fetch's answer taught the shard's link price `(ns, bytes)` either past its first waited
+  /// socket write or from the wall-clock excess upper bound strictly past `SO_SNDBUF_CEILING`
+  /// when delivery proved strictly faster than `Exchange::cold` (A-859 part A / W12-D,
+  /// `crate::vcs_store::upload::Pacing`). A lender that learns nothing does nothing.
   fn paced(&mut self, _taught: (u64, u64)) {}
+
+  /// The shard's cold exchange (`Exchange::cold(rates)`) used by [`pace_git_write`] to gate
+  /// unblocked wall-clock link-price learning; `None` for non-shard test lenders.
+  fn cold_exchange(&self) -> Option<slates_git::store::learn::Exchange> {
+    None
+  }
 
   /// Where an answer's `pack` reads next and the let-go window its last turn stopped at (A-864 piece 2): none by
   /// default, for a source that reads no let-go window.
@@ -800,16 +807,13 @@ impl<L: StoreLender> Exchange for Upload<L> {
     self.fetch_turn = None;
   }
 
-  /// A write of the answer (A-859 part A / W12-D): preserves A-859's `Sent::waited` guard for
-  /// initial socket-buffer fills (`<= 1 MiB`) and allows unblocked writes past `1 MiB` drained to
-  /// warm the shard's link price on fast loopback links; an advertisement's teaches nothing.
+  /// A write of the answer (A-859 part A / W12-D): feeds the unified Git pacing path
+  /// ([`pace_git_write`]); an advertisement's teaches nothing.
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
     if self.advertise || self.answer.is_none() {
       return;
     }
-    if let Some(taught) = self.pacing.sent_or_drained(sent) {
-      self.lender.paced(taught);
-    }
+    pace_git_write(&mut self.pacing, &mut self.lender, sent);
   }
 
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
@@ -1490,6 +1494,23 @@ pub(crate) fn trim_request_buffer<L: StoreLender>(
     let freed = charged_request.saturating_sub(new_cap);
     *charged_request = new_cap;
     lender.release_request(freed);
+  }
+}
+
+/// Unified Git upload-pack link-price pacing path shared by HTTP (`Upload::sent`) and SSH
+/// (`UploadCommand::paced`): uses wall-clock excess pacing against the shard's `Exchange::cold`
+/// when available, falling back to strict `Sent::waited` pacing on non-shard test lenders (A-859).
+pub(crate) fn pace_git_write<L: StoreLender>(
+  pacing: &mut crate::vcs_store::upload::Pacing,
+  lender: &mut L,
+  sent: crate::vcs_store::upload::Sent,
+) {
+  let taught = match lender.cold_exchange() {
+    Some(cold) => pacing.sent_git(sent, slates_rt::futures::now_ns(), cold),
+    None => pacing.sent(sent),
+  };
+  if let Some(taught) = taught {
+    lender.paced(taught);
   }
 }
 

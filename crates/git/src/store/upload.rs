@@ -98,7 +98,9 @@ use crate::pack;
 use crate::{Admission, Hold, PastAdmission};
 
 use super::deltas::{Search, SearchStep, delta_most};
-use super::fragment::{self, Encoder, FragmentRefused, Learning, Placed, Stored, ToEncode};
+use super::fragment::{
+  self, Encoder, FragmentRefused, Learning, LevelChoice, Placed, Put, Putting, Stored, ToEncode,
+};
 use super::learn::{Clock, Exchange, Levels, Window};
 use super::packed::{self, InPack};
 use super::positions::Positions;
@@ -479,6 +481,16 @@ struct Searching {
   best: Option<(usize, Vec<u8>)>,
 }
 
+/// Cooperatively sampling zlib levels `0..LEVELS` (one trial per [`Upload::step`] unit, A-718)
+/// before starting a streamed deflate for [`Upload::send_whole`] or [`Upload::searched`].
+struct Sampling {
+  kind: Kind,
+  level: u32,
+  header: entry::StackHeader,
+  from: Deflated,
+  len: u64,
+}
+
 /// Bytes owed to the pack before anything else is judged.
 enum Pending {
   /// The bytes `from` to `to` of a kept content `len` bytes long.
@@ -488,8 +500,12 @@ enum Pending {
     from: u64,
     to: u64,
   },
+  /// Cooperatively sampling zlib levels (one trial per step) before deflating.
+  Sample(Box<Sampling>),
   /// An object being deflated.
   Deflate(Deflating),
+  /// A loose object `<= store.window()` being encoded cooperatively one step at a time (A-718).
+  Put(Box<Putting>),
   /// An object past a window being searched.
   Search(Box<Searching>),
 }
@@ -676,6 +692,8 @@ pub struct Upload<A> {
   levels: Levels,
   depth: u64,
   encoder: Encoder,
+  /// Live `Admission` hold matching `self.encoder.sampler_bytes()` (A-856).
+  sampler_hold: Option<Hold>,
   /// For each kind, the objects past a window a later one's search may try, the nearest last.
   large: BTreeMap<Kind, VecDeque<Large>>,
   /// Where each object the loose stage sent begins in the pack, by its position (A-859: a reused delta names a base
@@ -881,6 +899,7 @@ impl<A: Answered> Upload<A> {
       levels,
       depth,
       encoder,
+      sampler_hold: None,
       large: BTreeMap::new(),
       loose_at: LoosePlacement::new(),
       ahead: Vec::new(),
@@ -1194,7 +1213,10 @@ impl<A: Answered> Upload<A> {
     };
     loop {
       match self.step(&mut context, out) {
-        Ok(Progress::Done) => return Ok(Progress::Done),
+        Ok(Progress::Done) => {
+          self.release_sampler(context.admission);
+          return Ok(Progress::Done);
+        }
         // A unit met a let-go window and stopped, nothing of it written: the turn ends, the window to be brought back.
         Ok(Progress::More) if self.is_waiting() => return Ok(Progress::More),
         // A unit done: a later stop, at any window, is waited for again.
@@ -1207,6 +1229,7 @@ impl<A: Answered> Upload<A> {
           }
         }
         Err(refused) => {
+          self.release_sampler(context.admission);
           self.stage = Stage::Refused(refused);
           return Err(refused);
         }
@@ -1625,8 +1648,93 @@ impl<A: Answered> Upload<A> {
     Ok(self.answer.admits(row.kind, row.len))
   }
 
-  /// An object sent whole: its header now, and what deflates its bytes a window a unit, at the level learned for its
-  /// kind or chosen by sampling its first window.
+  /// Reconciles `self.sampler_hold` against `self.encoder.sampler_bytes()` (A-856), dropping
+  /// buffered samples cleanly without refusing the fetch when `admission` has no room.
+  fn try_admit_sampler(&mut self, admission: &mut Admission) -> bool {
+    let held = self.encoder.sampler_bytes();
+    let prior = self.sampler_hold.as_ref().map_or(0, Hold::bytes);
+    if held == prior {
+      return true;
+    }
+    if let Some(old) = self.sampler_hold.take() {
+      admission.release(old);
+    }
+    if held == 0 {
+      return true;
+    }
+    match admission.hold(held) {
+      Ok(hold) => {
+        self.sampler_hold = Some(hold);
+        true
+      }
+      Err(_) => {
+        self.encoder.clear_sampler();
+        false
+      }
+    }
+  }
+
+  /// Drops buffered sampler bytes and returns `self.sampler_hold` to `admission`.
+  fn release_sampler(&mut self, admission: &mut Admission) {
+    self.encoder.clear_sampler();
+    if let Some(hold) = self.sampler_hold.take() {
+      admission.release(hold);
+    }
+  }
+
+  /// Starts either immediate `Pending::Deflate` (emitting `header` now) or cooperative
+  /// `Pending::Sample` (one trial level per unit, emitting `header` once sampling completes).
+  fn begin_deflate_or_sample(
+    &mut self,
+    cx: &mut Context<'_>,
+    (kind, sample, header, from, len): (Kind, &[u8], entry::StackHeader, Deflated, u64),
+    out: &mut impl Out,
+  ) -> Pending {
+    if !self.levels.has_kind(kind) {
+      cx.repository.copy_levels_into(&mut self.levels);
+    }
+    let learning = Learning {
+      window: &mut self.window,
+      levels: &mut self.levels,
+      depth: self.depth,
+      exchange: cx.exchange,
+    };
+    let choice = self
+      .encoder
+      .prepare_level(kind, sample, cx.store.window(), &learning);
+    let admitted = self.try_admit_sampler(cx.admission);
+    match choice {
+      LevelChoice::Sample { level } if admitted => Pending::Sample(Box::new(Sampling {
+        kind,
+        level,
+        header,
+        from,
+        len,
+      })),
+      LevelChoice::Ready(level) => {
+        self.emit(header.as_slice(), out);
+        Pending::Deflate(Deflating {
+          from,
+          len,
+          next: 0,
+          compress: super::deflaters::deflater(level),
+        })
+      }
+      LevelChoice::Sample { .. } => {
+        let level = fragment::provisional_level(cx.exchange);
+        self.emit(header.as_slice(), out);
+        Pending::Deflate(Deflating {
+          from,
+          len,
+          next: 0,
+          compress: super::deflaters::deflater(level),
+        })
+      }
+    }
+  }
+
+  /// An object sent whole: its header now (or after cooperative sampling), and what deflates its
+  /// bytes a window a unit, at the level learned for its kind or chosen by sampling.
   fn send_whole(
     &mut self,
     cx: &mut Context<'_>,
@@ -1656,34 +1764,16 @@ impl<A: Answered> Upload<A> {
         (Cow::Owned(first), Deflated::Read(bytes))
       }
     };
-    if !self.levels.has_kind(row.kind) {
-      cx.repository.copy_levels_into(&mut self.levels);
-    }
-    let had_level = self.levels.has_kind(row.kind);
-    let mut learning = Learning {
-      window: &mut self.window,
-      levels: &mut self.levels,
-      depth: self.depth,
-      exchange: cx.exchange,
-    };
-    let level = self
-      .encoder
-      .level_for(row.kind, &first, &mut learning)
-      .map_err(StoreRefused::Encoding)?;
-    if !had_level && self.levels.has_kind(row.kind) {
-      cx.repository.note_levels(&self.levels);
-    }
-    self.emit(written.as_slice(), out);
-    Ok(Some(Pending::Deflate(Deflating {
-      from,
-      len: row.len,
-      next: 0,
-      compress: super::deflaters::deflater(level),
-    })))
+    Ok(Some(self.begin_deflate_or_sample(
+      cx,
+      (row.kind, &first, written, from, row.len),
+      out,
+    )))
   }
 
-  /// One unit of what is owed: a window of kept bytes copied, a window of an object or a delta deflated, or a unit of
-  /// a search; what is owed after it.
+  /// One unit of what is owed: a window of kept bytes copied, one cooperative zlib level sample,
+  /// a window of an object or a delta deflated, one cooperative loose encode step, or a unit of a
+  /// search; what is owed after it.
   fn owed(
     &mut self,
     cx: &mut Context<'_>,
@@ -1697,8 +1787,103 @@ impl<A: Answered> Upload<A> {
         from,
         to,
       } => self.copy_window(cx.store, (content, len), (from, to), out),
+      Pending::Sample(sampling) => self.sample_unit(cx, sampling, out),
       Pending::Deflate(deflating) => self.deflate_window(cx, deflating, out),
+      Pending::Put(putting) => self.put_unit(cx, putting, out),
       Pending::Search(searching) => self.search_unit(cx, searching, out),
+    }
+  }
+
+  /// Executes exactly ONE cooperative zlib level trial for `sampling`, transitioning to
+  /// `Pending::Deflate` once all `0..LEVELS` have been sampled (A-718).
+  fn sample_unit(
+    &mut self,
+    cx: &mut Context<'_>,
+    mut sampling: Box<Sampling>,
+    out: &mut impl Out,
+  ) -> Result<Option<Pending>, StoreRefused> {
+    let had_level = self.levels.has_kind(sampling.kind);
+    let mut learning = Learning {
+      window: &mut self.window,
+      levels: &mut self.levels,
+      depth: self.depth,
+      exchange: cx.exchange,
+    };
+    let next = self
+      .encoder
+      .sample_step(
+        sampling.kind,
+        &[],
+        sampling.level,
+        cx.store.window(),
+        &mut learning,
+      )
+      .map_err(StoreRefused::Encoding)?;
+    let _ = self.try_admit_sampler(cx.admission);
+    match next {
+      LevelChoice::Sample { level } => {
+        sampling.level = level;
+        Ok(Some(Pending::Sample(sampling)))
+      }
+      LevelChoice::Ready(chosen) => {
+        if !had_level && self.levels.has_kind(sampling.kind) {
+          cx.repository.note_levels(&self.levels);
+        }
+        self.emit(sampling.header.as_slice(), out);
+        Ok(Some(Pending::Deflate(Deflating {
+          from: sampling.from,
+          len: sampling.len,
+          next: 0,
+          compress: super::deflaters::deflater(chosen),
+        })))
+      }
+    }
+  }
+
+  /// Executes ONE cooperative step of encoding a loose object `<= store.window()` (one delta
+  /// search step, one zlib level trial, or one deflate slice, A-718).
+  fn put_unit(
+    &mut self,
+    cx: &mut Context<'_>,
+    mut putting: Box<Putting>,
+    out: &mut impl Out,
+  ) -> Result<Option<Pending>, StoreRefused> {
+    let kind = putting.kind();
+    let had_level = self.levels.has_kind(kind);
+    let window = cx.store.window().max(1);
+    let unit = putting.unit_bytes(&cx.exchange.rates, cx.quantum_ns, window);
+    let mut learning = Learning {
+      window: &mut self.window,
+      levels: &mut self.levels,
+      depth: self.depth,
+      exchange: cx.exchange,
+    };
+    let stepped = self
+      .encoder
+      .step(&mut putting, &mut learning, unit)
+      .map_err(StoreRefused::Encoding)?;
+    let _ = self.try_admit_sampler(cx.admission);
+    if !had_level && self.levels.has_kind(kind) {
+      cx.repository.note_levels(&self.levels);
+    }
+    match stepped {
+      Put::More(bytes) => {
+        if !bytes.is_empty() {
+          self.emit(&bytes, out);
+        }
+        Ok(Some(Pending::Put(putting)))
+      }
+      Put::Done(bytes, placed) => {
+        if !bytes.is_empty() {
+          self.emit(&bytes, out);
+        }
+        if placed.stored == Stored::Whole {
+          self.counters.loose_whole = self.counters.loose_whole.saturating_add(1);
+        } else {
+          self.counters.loose_deltas = self.counters.loose_deltas.saturating_add(1);
+        }
+        Ok(None)
+      }
     }
   }
 
@@ -2438,7 +2623,7 @@ impl<A: Answered> Upload<A> {
       bytes,
       named: None,
     };
-    self.encode_loose(cx, object, out)?;
+    self.pending = Some(self.encode_loose(cx, object));
     Ok(next)
   }
 
@@ -2450,49 +2635,36 @@ impl<A: Answered> Upload<A> {
     cx: &mut Context<'_>,
     position: u64,
   ) -> Result<(), StoreRefused> {
-    if self.loose_at.is_dense() {
+    if self.loose_at.is_dense() || self.prepaid.remove(&position) {
       return Ok(());
     }
-    if !self.prepaid.remove(&position) {
-      cx.admission
-        .charge_items::<(u64, u64)>(1)
-        .map_err(|_| StoreRefused::PackTooLarge)?;
+    if cx.admission.charge_items::<(u64, u64)>(1).is_err() {
+      if self.sampler_hold.is_some() {
+        self.release_sampler(cx.admission);
+        cx.admission
+          .charge_items::<(u64, u64)>(1)
+          .map_err(|_| StoreRefused::PackTooLarge)?;
+      } else {
+        return Err(StoreRefused::PackTooLarge);
+      }
     }
     Ok(())
   }
 
-  /// `object`, read where it lies, encoded with the fragments' encoder and emitted, counted as sent whole or as a delta.
-  fn encode_loose(
-    &mut self,
-    cx: &Context<'_>,
-    object: ToEncode,
-    out: &mut impl Out,
-  ) -> Result<(), StoreRefused> {
+  /// Begins cooperative encoding of `object` with the fragments' encoder (one delta trial, level
+  /// sample, or deflate slice per [`Upload::step`] unit, A-718).
+  fn encode_loose(&mut self, cx: &Context<'_>, object: ToEncode) -> Pending {
     let kind = object.kind;
     if !self.levels.has_kind(kind) {
       cx.repository.copy_levels_into(&mut self.levels);
     }
-    let had_level = self.levels.has_kind(kind);
-    let mut learning = Learning {
+    let learning = Learning {
       window: &mut self.window,
       levels: &mut self.levels,
       depth: self.depth,
       exchange: cx.exchange,
     };
-    let (entry, placed) = self
-      .encoder
-      .put(object, self.at, &mut learning)
-      .map_err(StoreRefused::Encoding)?;
-    if !had_level && self.levels.has_kind(kind) {
-      cx.repository.note_levels(&self.levels);
-    }
-    if placed.stored == Stored::Whole {
-      self.counters.loose_whole = self.counters.loose_whole.saturating_add(1);
-    } else {
-      self.counters.loose_deltas = self.counters.loose_deltas.saturating_add(1);
-    }
-    self.emit(&entry, out);
-    Ok(())
+    Pending::Put(Box::new(self.encoder.begin(object, self.at, &learning)))
   }
 
   /// `id`'s pushed entry sent on as it lies (A-859, git's pack reuse), once its check holds (a whole entry's data
@@ -2998,7 +3170,16 @@ impl<A: Answered> Upload<A> {
   ) -> Result<Option<Pending>, StoreRefused> {
     let candidates = self.candidates(target.1.kind, cx.exchange);
     if !candidates.is_empty() {
-      match cx.admission.hold(search_charge(target.1.len, &candidates)) {
+      let need = search_charge(target.1.len, &candidates);
+      let held = cx.admission.hold(need).or_else(|err| {
+        if self.sampler_hold.is_some() {
+          self.release_sampler(cx.admission);
+          cx.admission.hold(need)
+        } else {
+          Err(err)
+        }
+      });
+      match held {
         Ok(hold) => {
           return Ok(Some(Pending::Search(Box::new(searching(
             target, candidates, hold,
@@ -3171,24 +3352,9 @@ impl<A: Answered> Upload<A> {
     };
     let mut written = entry::StackHeader::new();
     entry::write(header, self.at, &mut written).map_err(entry_refused)?;
-    let first = delta.get(..cx.store.window()).unwrap_or(delta.as_slice());
-    if !self.levels.has_kind(row.kind) {
-      cx.repository.copy_levels_into(&mut self.levels);
-    }
-    let had_level = self.levels.has_kind(row.kind);
-    let mut learning = Learning {
-      window: &mut self.window,
-      levels: &mut self.levels,
-      depth: self.depth,
-      exchange: cx.exchange,
-    };
-    let level = self
-      .encoder
-      .level_for(row.kind, first, &mut learning)
-      .map_err(StoreRefused::Encoding)?;
-    if !had_level && self.levels.has_kind(row.kind) {
-      cx.repository.note_levels(&self.levels);
-    }
+    let delta_len = to_u64(delta.len());
+    let first_len = cx.store.window().min(delta.len());
+    let first = delta.get(..first_len).unwrap_or(delta.as_slice()).to_vec();
     let large = Large {
       id,
       kind: row.kind,
@@ -3197,15 +3363,20 @@ impl<A: Answered> Upload<A> {
       at: self.at,
       depth: base.depth.saturating_add(1),
     };
-    self.emit(written.as_slice(), out);
+    let pending = self.begin_deflate_or_sample(
+      cx,
+      (
+        row.kind,
+        &first,
+        written,
+        Deflated::Made { delta, hold },
+        delta_len,
+      ),
+      out,
+    );
     self.counters.loose_deltas = self.counters.loose_deltas.saturating_add(1);
     self.remember_large(large, cx.exchange);
-    Ok(Pending::Deflate(Deflating {
-      len: to_u64(delta.len()),
-      from: Deflated::Made { delta, hold },
-      next: 0,
-      compress: super::deflaters::deflater(level),
-    }))
+    Ok(pending)
   }
 
   /// The trailer, once the entries sent are the ones the header counted.
@@ -3961,5 +4132,177 @@ mod w12d_direct_pack_tests {
       .expect_err("corrupted window 1 must be rejected");
     assert_eq!(err, StoreRefused::FragmentUnreadable);
     assert!(second.is_empty(), "corrupt bytes must never be emitted");
+  }
+
+  struct TickingClock(u64);
+  impl Clock for TickingClock {
+    fn now_ns(&mut self) -> u64 {
+      let now = self.0;
+      self.0 = self.0.saturating_add(10);
+      now
+    }
+  }
+
+  struct LooseAnswer {
+    objects: Positions,
+  }
+
+  impl Answered for LooseAnswer {
+    fn runs(&self) -> &[Versions] {
+      &[]
+    }
+    fn objects(&self) -> &Positions {
+      &self.objects
+    }
+    fn thin(&self) -> bool {
+      false
+    }
+    fn ofs_delta(&self) -> bool {
+      true
+    }
+    fn admits(&self, _kind: Kind, _size: u64) -> bool {
+      true
+    }
+  }
+
+  struct VecEntries {
+    items: Vec<(Kind, ObjectId, Vec<u8>)>,
+    at: usize,
+  }
+
+  impl crate::store::Entries for VecEntries {
+    type Refused = core::convert::Infallible;
+    fn next_entry(&mut self) -> Option<Result<crate::store::Incoming<'_>, Self::Refused>> {
+      let (kind, id, content) = self.items.get(self.at)?;
+      self.at += 1;
+      Some(Ok(crate::store::Incoming {
+        kind: *kind,
+        claimed: Some(*id),
+        content,
+        depth: 0,
+      }))
+    }
+  }
+
+  fn seed_loose_blobs_repo(
+    window_bytes: usize,
+    blobs: Vec<(String, Vec<u8>)>,
+  ) -> (ContentStore, Repository, Positions) {
+    let mut store = ContentStore::new(u64::MAX, window_bytes).expect("store");
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut items = Vec::with_capacity(blobs.len() + 2);
+    let mut tree_entries = Vec::with_capacity(blobs.len());
+    for (name, blob) in blobs {
+      let id = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &blob).unwrap();
+      tree_entries.push((name, id));
+      items.push((Kind::Blob, id, blob));
+    }
+    tree_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut tree_bytes = Vec::new();
+    for (name, id) in &tree_entries {
+      tree_bytes.extend_from_slice(b"100644 ");
+      tree_bytes.extend_from_slice(name.as_bytes());
+      tree_bytes.push(0);
+      tree_bytes.extend_from_slice(id.as_bytes());
+    }
+    let tree_id = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Tree, &tree_bytes).unwrap();
+    let commit_bytes = format!(
+      "tree {tree_id}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nc\n"
+    )
+    .into_bytes();
+    let commit_id =
+      crate::object_name::name_of(ObjectFormat::Sha1, Kind::Commit, &commit_bytes).unwrap();
+    items.push((Kind::Tree, tree_id, tree_bytes));
+    items.push((Kind::Commit, commit_id, commit_bytes));
+    let mut push = crate::store::Push::new(ObjectFormat::Sha1);
+    push
+      .admit_all(&mut store, &repo.naming(), &mut VecEntries { items, at: 0 })
+      .expect("admit");
+    repo.seal(&store, &mut push).expect("seal");
+    let mv = repo.admit(&store, &push, 1, Some(commit_id)).expect("move");
+    repo.commit(&mut store, &mut push, &[mv]).expect("commit");
+    let mut positions = Positions::new();
+    for pos in 0..repo.next_position() {
+      positions.insert(pos);
+    }
+    (store, repo, positions)
+  }
+
+  fn measure_max_trials_per_turn(
+    repo: &Repository,
+    store: &ContentStore,
+    positions: Positions,
+  ) -> (u32, bool) {
+    let mut upload = Upload::new(LooseAnswer { objects: positions }, repo);
+    let mut admission = Admission::new(u64::MAX);
+    let mut clock = TickingClock(0);
+    let mut out = Vec::new();
+    let mut max_trials = 0u32;
+    let mut prev_sampled = 0u32;
+    let mut saw_charged = false;
+    loop {
+      let progress = upload
+        .advance(
+          repo,
+          store,
+          Turn {
+            clock: &mut clock,
+            exchange: test_exchange(),
+            quantum_ns: 1,
+          },
+          &mut admission,
+          &mut out,
+        )
+        .expect("upload advances");
+      saw_charged |= upload.sampler_hold.is_some();
+      let sampled = upload.levels.sampled_count(Kind::Blob);
+      max_trials = max_trials.max(sampled.saturating_sub(prev_sampled));
+      prev_sampled = sampled;
+      if progress == Progress::Done {
+        break;
+      }
+    }
+    assert_eq!(upload.sampler_hold, None, "sampler hold released on Done");
+    assert_eq!(upload.encoder.sampler_bytes(), 0, "sampler cleared on Done");
+    (max_trials, saw_charged)
+  }
+
+  /// W12-D Blocker #5(b): `Upload::advance` with tight `quantum_ns` across loose blobs totaling
+  /// at least 32 KiB must sample at most 1 zlib trial level per step on both `Pending::Put` and
+  /// `Pending::Sample`, while accounting sampler bytes in `Admission`.
+  #[test]
+  fn r1_blocker5b_upload_advance_samples_at_most_one_level_per_step() {
+    let small_blobs: Vec<(String, Vec<u8>)> = (0..4u32)
+      .map(|idx| {
+        let mut blob = Vec::with_capacity(12_000);
+        for line in 0..300u32 {
+          blob.extend_from_slice(
+            format!("blob {idx} line {line}: cooperative sampling keeps shard quanta bounded\n")
+              .as_bytes(),
+          );
+        }
+        (format!("b{idx}.txt"), blob)
+      })
+      .collect();
+    let (store, repo, positions) = seed_loose_blobs_repo(64 << 10, small_blobs);
+    let (max_put_trials, saw_charged) = measure_max_trials_per_turn(&repo, &store, positions);
+    assert!(
+      saw_charged,
+      "LevelSampler buffer must be charged to Admission"
+    );
+    assert!(repo.learned_levels().has_kind(Kind::Blob));
+    assert_eq!(max_put_trials, 1, "Pending::Put runs <= 1 trial/step");
+
+    let mut big_blob = Vec::with_capacity(40_000);
+    for line in 0..900u32 {
+      big_blob.extend_from_slice(
+        format!("large line {line}: streaming send_whole samples cooperatively\n").as_bytes(),
+      );
+    }
+    let (small_store, large_repo, pos2) =
+      seed_loose_blobs_repo(16 << 10, vec![("big.txt".to_owned(), big_blob)]);
+    let (max_sample_trials, _) = measure_max_trials_per_turn(&large_repo, &small_store, pos2);
+    assert!(large_repo.learned_levels().has_kind(Kind::Blob));
+    assert_eq!(max_sample_trials, 1, "Pending::Sample runs <= 1 trial/step");
   }
 }
