@@ -1095,3 +1095,290 @@ fn sorted_run_builder_recovers_or_aborts_when_acquire_row_fails_after_table_flus
   assert_post_flush_acquire_refusal(flush_slack, true);
   assert_post_flush_acquire_refusal(flush_slack, false);
 }
+
+/// Asserts that `SortedRunBuilder::finish_into` under `set_budget_out_of_reach(budget)` returns
+/// `ContentRefused::OutOfReach` (matching `Index::seal_all`) without allocating or leaking.
+fn assert_out_of_reach_finish_into(expected_rows: u64, out_of_reach_budget: Option<u64>) {
+  let mut store = test_store();
+  let mut builder = SortedRunBuilder::new(expected_rows);
+  builder
+    .push(
+      &mut store,
+      NewRow {
+        key: b"k0",
+        contents: &[],
+        payload: b"payload",
+      },
+    )
+    .unwrap();
+  let budget = out_of_reach_budget.unwrap_or_else(|| store.used());
+  store.set_budget_out_of_reach(budget);
+  let mut index = Index::new();
+  let err = builder.finish_into(&mut index, &mut store).unwrap_err();
+  assert!(
+    matches!(err, IndexRefused::Content(ContentRefused::OutOfReach { need }) if need > 0),
+    "expected OutOfReach on finish_into (expected_rows={expected_rows}, budget={budget}), got {err:?}"
+  );
+  assert_eq!((index.rows(), index.run_tables().len()), (0, 0));
+  store.set_budget(BUDGET);
+  builder.abort(&mut store).unwrap();
+  assert!(store.is_empty());
+}
+
+/// Asserts that `SortedRunBuilder::push` triggering table-0 flush under
+/// `set_budget_out_of_reach(budget)` returns `ContentRefused::OutOfReach` without leaking.
+fn assert_out_of_reach_table0_push(expected_rows: u64, out_of_reach_budget: Option<u64>) {
+  let mut store = test_store();
+  let mut builder = SortedRunBuilder::new(expected_rows);
+  builder
+    .push(
+      &mut store,
+      NewRow {
+        key: b"a",
+        contents: &[],
+        payload: &[1u8; 150],
+      },
+    )
+    .unwrap();
+  let budget = out_of_reach_budget.unwrap_or_else(|| store.used());
+  store.set_budget_out_of_reach(budget);
+  let err = builder
+    .push(
+      &mut store,
+      NewRow {
+        key: b"b",
+        contents: &[],
+        payload: &[2u8; 150],
+      },
+    )
+    .unwrap_err();
+  assert!(
+    matches!(err, IndexRefused::Content(ContentRefused::OutOfReach { need }) if need > 0),
+    "expected OutOfReach on push table-0 flush (expected_rows={expected_rows}, budget={budget}), got {err:?}"
+  );
+  assert_eq!(builder.flushed_tables(), 0);
+  store.set_budget(BUDGET);
+  builder.abort(&mut store).unwrap();
+  assert!(store.is_empty());
+}
+
+/// A-722, §4.2. Do: mark `ContentStore` out-of-reach (`set_budget_out_of_reach(store.used())` and
+/// `set_budget_out_of_reach(1 << 20)` with slack) and trigger table-0 flush via
+/// `SortedRunBuilder::prepare_filter_chunk`, `push`, and `finish_into`, including hostile
+/// `expected_rows = u64::MAX`. Expect: typed `ContentRefused::OutOfReach` matching
+/// `Index::seal_all` before any `KeyFilter` allocation, and zero store leaks on `abort`.
+#[test]
+fn sorted_run_builder_refuses_out_of_reach_on_table0_flush_and_finish_without_allocating() {
+  assert_out_of_reach_finish_into(1, None);
+  assert_out_of_reach_finish_into(100_000, Some(BUDGET));
+  assert_out_of_reach_finish_into(u64::MAX, Some(BUDGET));
+  assert_out_of_reach_table0_push(1_000, None);
+  assert_out_of_reach_table0_push(100_000, Some(BUDGET));
+  assert_out_of_reach_table0_push(u64::MAX, Some(BUDGET));
+
+  // prepare_filter_chunk must also refuse OutOfReach before reserving backing words.
+  for (expected, budget) in [
+    (100_000_u64, Some(BUDGET)),
+    (u64::MAX, Some(BUDGET)),
+    (1_000, None),
+  ] {
+    let mut store = test_store();
+    let mut builder = SortedRunBuilder::new(expected);
+    builder
+      .push(
+        &mut store,
+        NewRow {
+          key: b"k0",
+          contents: &[],
+          payload: b"p",
+        },
+      )
+      .unwrap();
+    let cap = budget.unwrap_or_else(|| store.used());
+    store.set_budget_out_of_reach(cap);
+    let err = builder
+      .prepare_filter_chunk(&store, store.window())
+      .unwrap_err();
+    assert!(
+      matches!(err, IndexRefused::Content(ContentRefused::OutOfReach { need }) if need > 0),
+      "expected OutOfReach on prepare_filter_chunk (expected={expected}), got {err:?}"
+    );
+    store.set_budget(BUDGET);
+    builder.abort(&mut store).unwrap();
+    assert!(store.is_empty());
+  }
+}
+
+/// Generates `count` strictly ascending rows referencing `pack`.
+fn large_filter_rows(pack: ContentId, count: usize) -> Vec<SampleRow> {
+  (0..count)
+    .map(|idx| SampleRow {
+      key: format!("key-{idx:06}").into_bytes(),
+      contents: vec![pack],
+      payload: vec![u8::try_from(idx % 251).unwrap(); 12],
+    })
+    .collect()
+}
+
+/// Exercises aborting a `SortedRunBuilder` mid-`prepare_filter_chunk` (after 1 chunk) and after
+/// full pre-warming (before table 0 flushes), confirming exact store restoration.
+fn assert_abort_during_and_after_filter_prep() {
+  for finish_prep in [false, true] {
+    let mut store = test_store();
+    let pack = store.put(b"prep-abort-pack").unwrap();
+    let base_used = store.used();
+    let mut builder = SortedRunBuilder::new(1_000);
+    builder
+      .push(
+        &mut store,
+        NewRow {
+          key: b"k0",
+          contents: &[pack],
+          payload: &[0xAA; 120],
+        },
+      )
+      .unwrap();
+    assert!(builder.needs_filter_prep(&store));
+    let mut chunks = 0usize;
+    while builder
+      .prepare_filter_chunk(&store, store.window())
+      .unwrap()
+    {
+      chunks += 1;
+      if !finish_prep {
+        break;
+      }
+    }
+    assert!(
+      chunks >= 1,
+      "non-vacuity: 1000-row filter on 256 B window requires multiple chunks"
+    );
+    assert_eq!(builder.needs_filter_prep(&store), !finish_prep);
+    builder.abort(&mut store).unwrap();
+    assert_eq!(
+      (store.used(), store.charged(), store.holders(&pack)),
+      (base_used, 0, 1)
+    );
+    store.release(&pack).unwrap();
+    assert!(store.is_empty());
+  }
+}
+
+/// Asserts `needs_filter_prep` skips small filters and `will_flush_next` tracks window bounds.
+fn assert_small_prep_and_will_flush_bounds() {
+  let mut store = test_store();
+  let mut builder = SortedRunBuilder::new(4);
+  assert!(!builder.needs_filter_prep(&store));
+  assert!(!builder.will_flush_next(WINDOW, 4, 0, 10));
+  builder
+    .push(
+      &mut store,
+      NewRow {
+        key: b"k000",
+        contents: &[],
+        payload: &[1u8; 150],
+      },
+    )
+    .unwrap();
+  assert!(!builder.will_flush_next(WINDOW, 4, 0, 10));
+  assert!(builder.will_flush_next(WINDOW, 4, 0, 150));
+  assert!(
+    !builder.will_flush_next(WINDOW, 4, 0, WINDOW),
+    "a single row past window refuses RowPastWindow without flushing"
+  );
+  builder.abort(&mut store).unwrap();
+  assert!(store.is_empty());
+}
+
+/// Asserts multi-chunk `prepare_filter_chunk` produces bit-for-bit oracle parity on 500 rows.
+fn assert_multi_chunk_filter_prep_oracle() {
+  let (mut ref_store, mut stream_store) = (test_store(), test_store());
+  let ref_pack = ref_store.put(b"chunked-prep-pack").unwrap();
+  let stream_pack = stream_store.put(b"chunked-prep-pack").unwrap();
+  let rows = large_filter_rows(stream_pack, 500);
+  let ref_rows = large_filter_rows(ref_pack, 500);
+  let mut builder = SortedRunBuilder::new(u64::try_from(rows.len()).unwrap());
+  assert!(builder.needs_filter_prep(&stream_store));
+  let mut chunks = 0usize;
+  loop {
+    chunks += 1;
+    if !builder
+      .prepare_filter_chunk(&stream_store, stream_store.window())
+      .unwrap()
+    {
+      break;
+    }
+  }
+  assert!(
+    chunks >= 2,
+    "non-vacuity: 500-row filter must span >= 2 chunks on 256 B window"
+  );
+  assert!(!builder.needs_filter_prep(&stream_store));
+  push_all(&mut builder, &mut stream_store, &rows);
+  let mut streamed = Index::new();
+  builder
+    .finish_into(&mut streamed, &mut stream_store)
+    .unwrap();
+  let mut reference = Index::new();
+  apply_reference(&mut reference, &mut ref_store, &ref_rows);
+  assert_indexes_identical(
+    &streamed,
+    &stream_store,
+    &reference,
+    &ref_store,
+    &stream_pack,
+  );
+  release_and_assert_empty(
+    streamed,
+    &mut stream_store,
+    reference,
+    &mut ref_store,
+    &ref_pack,
+  );
+}
+
+/// Asserts a budget shift across a `TIER_BASE` probe boundary after pre-warming recomputes the
+/// exact flush-time budget's `KeyFilter`.
+fn assert_budget_shift_invalidates_stale_filter_prep() {
+  let large_budget: u64 = 1u64 << 36;
+  let (mut ref_s, mut str_s) = (
+    ContentStore::new(large_budget, WINDOW).unwrap(),
+    ContentStore::new(BUDGET, WINDOW).unwrap(),
+  );
+  let rp = ref_s.put(b"shift-pack").unwrap();
+  let sp = str_s.put(b"shift-pack").unwrap();
+  let s_rows = large_filter_rows(sp, 300);
+  let r_rows = large_filter_rows(rp, 300);
+  let mut shifted = SortedRunBuilder::new(u64::try_from(s_rows.len()).unwrap());
+  while shifted
+    .prepare_filter_chunk(&str_s, str_s.window())
+    .unwrap()
+  {}
+  str_s.set_budget(large_budget);
+  assert!(
+    shifted.needs_filter_prep(&str_s),
+    "budget shift changing filter plan must invalidate stale pre-warmed filter"
+  );
+  push_all(&mut shifted, &mut str_s, &s_rows);
+  let mut str_idx = Index::new();
+  shifted.finish_into(&mut str_idx, &mut str_s).unwrap();
+  let mut ref_idx = Index::new();
+  apply_reference(&mut ref_idx, &mut ref_s, &r_rows);
+  assert_indexes_identical(&str_idx, &str_s, &ref_idx, &ref_s, &sp);
+  release_and_assert_empty(str_idx, &mut str_s, ref_idx, &mut ref_s, &rp);
+}
+
+/// A-722, §4.17.1. Do: exercise `will_flush_next`, `needs_filter_prep`, and cooperative chunked
+/// `prepare_filter_chunk` on `SortedRunBuilder`: (1) small push (`filter_bytes <= window`) skips
+/// prep; (2) large push (`500` rows on 256 B window -> multi-chunk filter) pre-warms across
+/// multiple slices and matches `Index::insert` + `seal_all` bit-for-bit; (3) abort mid-prep and
+/// post-prep leaves zero leaks; (4) raising `store.budget()` across a `TIER_BASE` probe boundary
+/// between pre-warming and table-0 flush still produces the flush-time budget's exact `KeyFilter`.
+/// Expect: exact oracle parity, non-vacuity chunk counts, and zero store leaks.
+#[test]
+fn sorted_run_builder_chunked_filter_prep_matches_oracle_and_handles_abort_and_budget_shift() {
+  assert_small_prep_and_will_flush_bounds();
+  assert_multi_chunk_filter_prep_oracle();
+  assert_abort_during_and_after_filter_prep();
+  assert_budget_shift_invalidates_stale_filter_prep();
+}

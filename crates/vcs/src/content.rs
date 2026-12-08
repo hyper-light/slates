@@ -1585,7 +1585,7 @@ impl ContentStore {
 
   /// Refuses `need` more bytes unless the budget has room for them once `freed` charged bytes are given back, and any
   /// byte at all while the budget is out of reach ([`ContentStore::set_budget_out_of_reach`]).
-  fn admit(&self, need: u64, freed: u64) -> Result<(), ContentRefused> {
+  pub(crate) fn admit(&self, need: u64, freed: u64) -> Result<(), ContentRefused> {
     if self.out_of_reach && need > 0 {
       return Err(ContentRefused::OutOfReach { need });
     }

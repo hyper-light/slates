@@ -140,19 +140,66 @@ impl FilterPlan {
     self.words.checked_mul(WORD_BYTES)
   }
 
+  /// Reserves the filter's backing word array without zero-filling it yet so callers can fault
+  /// multi-megabyte filters in bounded byte slices via [`FilterBuilder::zero_chunk`]. Returns
+  /// `None` if `words` exceeds `usize::MAX` or the allocator refuses the reservation.
+  pub(crate) fn begin(self) -> Option<FilterBuilder> {
+    let target_words = usize::try_from(self.words).ok()?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(target_words).ok()?;
+    Some(FilterBuilder {
+      plan: self,
+      target_words,
+      words,
+    })
+  }
+
   /// Allocates the planned zeroed filter without aborting on OOM or silently dropping the filter
   /// on 32-bit targets. Uses sequential zero-fill so large filters fault pages sequentially rather
   /// than causing random page faults during `note_all`. Returns `None` if `words` exceeds
   /// `usize::MAX` or the allocator refuses the reservation.
   pub(crate) fn allocate(self) -> Option<KeyFilter> {
-    let count = usize::try_from(self.words).ok()?;
-    let mut words = Vec::new();
-    words.try_reserve_exact(count).ok()?;
-    words.resize(count, 0);
-    Some(KeyFilter {
-      words: words.into_boxed_slice(),
-      probes: self.probes,
-    })
+    self.begin().map(FilterBuilder::finish)
+  }
+}
+
+/// Cooperative chunked builder for a [`KeyFilter`] that reserves its backing word array once and
+/// zero-fills in bounded byte slices so multi-megabyte filters fault pages incrementally within
+/// a shard's step quantum.
+#[derive(Debug)]
+pub(crate) struct FilterBuilder {
+  plan: FilterPlan,
+  target_words: usize,
+  words: Vec<u64>,
+}
+
+impl FilterBuilder {
+  /// The [`FilterPlan`] this builder was initialized for.
+  pub(crate) fn plan(&self) -> FilterPlan {
+    self.plan
+  }
+
+  /// Zero-fills up to `max_bytes` (at least one word) of the filter's backing array, faulting
+  /// those pages sequentially. Returns `true` when more chunks remain, `false` once complete.
+  pub(crate) fn zero_chunk(&mut self, max_bytes: usize) -> bool {
+    let word_bytes = usize::try_from(WORD_BYTES).unwrap_or(1);
+    let chunk_words = max_bytes.checked_div(word_bytes).unwrap_or(0).max(1);
+    let next_len = self
+      .words
+      .len()
+      .saturating_add(chunk_words)
+      .min(self.target_words);
+    self.words.resize(next_len, 0);
+    self.words.len() < self.target_words
+  }
+
+  /// Zero-fills any remaining words and finalizes the [`KeyFilter`].
+  pub(crate) fn finish(mut self) -> KeyFilter {
+    self.words.resize(self.target_words, 0);
+    KeyFilter {
+      words: self.words.into_boxed_slice(),
+      probes: self.plan.probes,
+    }
   }
 }
 

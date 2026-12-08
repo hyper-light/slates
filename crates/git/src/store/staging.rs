@@ -104,12 +104,14 @@ struct TurnPace {
   transition_cap: u64,
   last_sample: u64,
   stride: usize,
+  flush_ns: u64,
+  worked: bool,
 }
 
 impl TurnPace {
-  /// Starts pacing a turn from `start` until `deadline`, seeded with `initial_stride` (`1` when
-  /// `deadline == start` so zero-quantum turns execute strictly one unit).
-  fn new(start: u64, deadline: u64, initial_stride: usize) -> TurnPace {
+  /// Starts pacing a turn from `start` until `deadline`, seeded with `(initial_stride, flush_ns)`
+  /// (`stride = 1` when `deadline <= start` so zero-quantum turns execute strictly one unit).
+  fn new(start: u64, deadline: u64, initial_stride: usize, flush_ns: u64) -> TurnPace {
     let half = u64::try_from(
       u128::from(deadline.saturating_sub(start))
         .checked_div(QUANTUM_HALF_DIVISOR)
@@ -125,26 +127,52 @@ impl TurnPace {
       } else {
         initial_stride.max(1)
       },
+      flush_ns,
+      worked: false,
     }
   }
 
-  /// Samples `clock`, updates `stride`, and returns `true` once the turn's deadline has been met
-  /// (or a phase/kind transition arrives once at least half the quantum is already spent, keeping
-  /// a new phase's startup work from stacking onto an almost-exhausted turn).
+  /// Whether a table flush may start on the next batch without stacking onto an already
+  /// half-spent turn or exceeding the remaining quantum based on the last measured flush time.
+  /// Always `true` before the first batch of a turn so every turn makes strict forward progress
+  /// (including `quantum.ns == 0`).
+  fn allow_flush(&self) -> bool {
+    !self.worked
+      || (self.last_sample < self.transition_cap
+        && self.deadline.saturating_sub(self.last_sample) >= self.flush_ns)
+  }
+
+  /// Samples `clock`, updates `stride` (and `flush_ns` after a table flush), and returns `true`
+  /// once the turn's deadline has been met (or a phase/kind/pre-flush boundary arrives without
+  /// enough remaining quantum to absorb the next step).
   fn check(&mut self, clock: &mut dyn Clock, outcome: BatchOutcome) -> bool {
+    self.worked = true;
     if matches!(outcome, BatchOutcome::Transitioned | BatchOutcome::Ended) {
       self.stride = 1;
     }
+    if matches!(outcome, BatchOutcome::YieldForFlush) {
+      return true;
+    }
     let now = clock.now_ns();
+    let elapsed = now.saturating_sub(self.last_sample);
+    if matches!(outcome, BatchOutcome::Flushed(_)) {
+      self.flush_ns = elapsed;
+    }
     if now >= self.deadline {
       return true;
     }
-    let elapsed = now.saturating_sub(self.last_sample);
     self.last_sample = now;
     match outcome {
-      BatchOutcome::Worked(ran) => self.adapt(ran, elapsed, self.deadline.saturating_sub(now)),
+      BatchOutcome::Worked(ran) | BatchOutcome::Flushed(ran) => {
+        self.adapt(ran, elapsed, self.deadline.saturating_sub(now));
+      }
+      BatchOutcome::BeforeFlush(ran) => {
+        self.adapt(ran, elapsed, self.deadline.saturating_sub(now));
+        return !self.allow_flush();
+      }
+      BatchOutcome::FilterChunk => {}
       BatchOutcome::Transitioned => return now >= self.transition_cap,
-      BatchOutcome::Ended => return true,
+      BatchOutcome::YieldForFlush | BatchOutcome::Ended => return true,
     }
     false
   }
@@ -170,12 +198,60 @@ impl TurnPace {
 
 /// Outcome of one in-place step batch.
 enum BatchOutcome {
-  /// Executed `usize` units inside the current phase without transitioning.
+  /// Executed `usize` units inside the current phase without transitioning or flushing.
   Worked(usize),
-  /// Executed one phase-transition unit (or one seal/pack/fork unit).
+  /// Executed `usize` units ending with a table flush so `TurnPace` records its measured duration.
+  Flushed(usize),
+  /// Executed `usize` units and stopped before a flushing row so `TurnPace` checks the clock
+  /// (yielding unless enough quantum remains for the flush).
+  BeforeFlush(usize),
+  /// Stopped before a flushing row at batch start because insufficient quantum remains on this
+  /// turn; yields immediately so the flush starts on a fresh turn.
+  YieldForFlush,
+  /// Pre-warmed one bounded chunk (`store.window()` bytes) of table 0's [`KeyFilter`] while more
+  /// chunks remain; preserves `stride` and yields once the turn deadline is reached.
+  FilterChunk,
+  /// Executed one phase-transition, kind-transition, seal/pack/fork, or final filter-prep unit.
   Transitioned,
   /// Staging reached [`Step::Ended`].
   Ended,
+}
+
+/// Action to take before pushing a row that would flush `builder`'s active table.
+enum PreFlush {
+  /// Proceed with pushing the row (which will flush the active table).
+  Push,
+  /// Stop this batch immediately and return this outcome to `TurnPace`.
+  Stop(BatchOutcome),
+}
+
+/// Enforces bounded flush pacing and cooperative table-0 [`KeyFilter`] pre-warming before a row
+/// that would flush `builder`'s active table.
+fn check_pre_flush(
+  store: &ContentStore,
+  builder: &mut SortedRunBuilder,
+  (key_len, contents_len, payload_len): (usize, usize, usize),
+  (ran, allow_flush): (usize, bool),
+) -> Result<PreFlush, StoreRefused> {
+  if !builder.will_flush_next(store.window(), key_len, contents_len, payload_len) {
+    return Ok(PreFlush::Push);
+  }
+  if ran > 0 {
+    return Ok(PreFlush::Stop(BatchOutcome::BeforeFlush(ran)));
+  }
+  if builder.flushed_tables() == 0 && builder.needs_filter_prep(store) {
+    let more = builder.prepare_filter_chunk(store, store.window())?;
+    let outcome = if more {
+      BatchOutcome::FilterChunk
+    } else {
+      BatchOutcome::Transitioned
+    };
+    return Ok(PreFlush::Stop(outcome));
+  }
+  if !allow_flush {
+    return Ok(PreFlush::Stop(BatchOutcome::YieldForFlush));
+  }
+  Ok(PreFlush::Push)
 }
 
 /// A push's seal and stage under way (module docs).
@@ -183,9 +259,25 @@ enum BatchOutcome {
 pub struct Staging {
   /// What comes next.
   step: Step,
-  /// Learned adaptive batch stride persisted across consecutive turns in the same phase (reset to
-  /// `1` on every phase transition so `quantum.ns == 0` still runs strictly one unit).
+  /// Learned adaptive batch stride persisted across consecutive turns in the same phase
+  /// (`TurnPace::new` forces `stride = 1` unconditionally when `quantum.ns == 0` via
+  /// `deadline <= start`, and `TurnPace::check` resets `stride = 1` on every phase and kind
+  /// transition).
   stride: usize,
+  /// Measured elapsed nanoseconds of the most recent table flush, used by `TurnPace::allow_flush`
+  /// so a flush never starts with less remaining quantum than the observed flush cost.
+  flush_ns: u64,
+}
+
+/// Outcome of inspecting one slot in [`Step::PositionRows`].
+enum SlotStep {
+  /// Inspected one slot without completing the active kind.
+  Advanced,
+  /// Completed the active kind (`emitted >= need` or `scan_at >= fresh.len()`).
+  KindDone,
+  /// Stopped before pushing a flushing `b'p'` row so `TurnPace` checks the clock or pre-warms
+  /// table 0's [`KeyFilter`].
+  Stop(BatchOutcome),
 }
 
 /// Streaming cursor walking `fresh` in ascending `(kind, position)` order without sorting or
@@ -205,31 +297,40 @@ impl PositionCursor {
     self.emitted = 0;
   }
 
-  /// Inspects the single slot at `self.scan_at` for `target_kind`, emitting its `b'p'` row before
-  /// advancing `self` so an `OverBudget` refusal leaves `self` untouched with zero skipped or
-  /// duplicated rows. Returns `true` when this kind run is complete (`emitted >= need` or
-  /// `scan_at >= fresh.len()`).
+  /// Inspects the single slot at `self.scan_at` for `target_kind`, checking pre-flush pacing and
+  /// emitting its `b'p'` row before advancing `self` so a pre-flush yield or `OverBudget` refusal
+  /// leaves `self` untouched with zero skipped or duplicated rows.
   fn step_slot(
     &mut self,
     store: &mut ContentStore,
     builder: &mut SortedRunBuilder,
     fresh: &[FreshItem],
     (target_kind, need): (Kind, u64),
-  ) -> Result<bool, StoreRefused> {
+    (ran, allow_flush): (usize, bool),
+  ) -> Result<SlotStep, StoreRefused> {
     if self.emitted >= need {
-      return Ok(true);
+      return Ok(SlotStep::KindDone);
     }
     let Some(&item) = fresh.get(self.scan_at) else {
-      return Ok(true);
+      return Ok(SlotStep::KindDone);
     };
     let next_emitted = if item.kind == target_kind {
       let key = rows::position_key(item.position);
+      let payload = item.id.as_bytes();
+      if let PreFlush::Stop(outcome) = check_pre_flush(
+        store,
+        builder,
+        (key.len(), 0, payload.len()),
+        (ran, allow_flush),
+      )? {
+        return Ok(SlotStep::Stop(outcome));
+      }
       builder.push(
         store,
         NewRow {
           key: &key,
           contents: &[],
-          payload: item.id.as_bytes(),
+          payload,
         },
       )?;
       self.emitted.saturating_add(1)
@@ -238,7 +339,11 @@ impl PositionCursor {
     };
     self.scan_at = self.scan_at.saturating_add(1);
     self.emitted = next_emitted;
-    Ok(self.emitted >= need || self.scan_at >= fresh.len())
+    if self.emitted >= need || self.scan_at >= fresh.len() {
+      Ok(SlotStep::KindDone)
+    } else {
+      Ok(SlotStep::Advanced)
+    }
   }
 }
 
@@ -445,6 +550,7 @@ impl Repository {
         stack: Vec::new(),
       },
       stride: 1,
+      flush_ns: 0,
     })
   }
 
@@ -465,6 +571,7 @@ impl Repository {
     Ok(Staging {
       step: Step::Packing,
       stride: 1,
+      flush_ns: 0,
     })
   }
 
@@ -478,9 +585,19 @@ impl Repository {
     quantum: Quantum<'_>,
   ) -> Result<bool, StoreRefused> {
     let start = quantum.clock.now_ns();
-    let mut pace = TurnPace::new(start, start.saturating_add(quantum.ns), staging.stride);
+    let mut pace = TurnPace::new(
+      start,
+      start.saturating_add(quantum.ns),
+      staging.stride,
+      staging.flush_ns,
+    );
     loop {
-      let outcome = match self.step_batch(store, push, &mut staging.step, pace.stride) {
+      let outcome = match self.step_batch(
+        store,
+        push,
+        &mut staging.step,
+        (pace.stride, pace.allow_flush()),
+      ) {
         Ok(outcome) => outcome,
         Err(refused) => {
           abandon_step(&mut staging.step, store)?;
@@ -493,6 +610,7 @@ impl Repository {
       }
       if pace.check(quantum.clock, outcome) {
         staging.stride = pace.stride;
+        staging.flush_ns = pace.flush_ns;
         return Ok(false);
       }
     }
@@ -524,7 +642,7 @@ impl Repository {
     store: &mut ContentStore,
     push: &mut Push,
     step: &mut Step,
-    stride: usize,
+    (stride, allow_flush): (usize, bool),
   ) -> Result<BatchOutcome, StoreRefused> {
     match step {
       Step::Generations { .. } => self.generations_batch(store, push, step, stride),
@@ -532,8 +650,8 @@ impl Repository {
       Step::Forking => self.forking_step(store, push, step),
       Step::Fresh { .. } => self.fresh_batch(store, push, step, stride),
       Step::Positions { .. } => positions_batch(step, stride),
-      Step::Rows { .. } => self.rows_batch(store, push, step, stride),
-      Step::PositionRows { .. } => position_rows_batch(store, step, stride),
+      Step::Rows { .. } => self.rows_batch(store, push, step, (stride, allow_flush)),
+      Step::PositionRows { .. } => position_rows_batch(store, step, (stride, allow_flush)),
       Step::Sealing { .. } => sealing_step(store, push, step),
       Step::Ended => Ok(BatchOutcome::Ended),
     }
@@ -775,7 +893,7 @@ impl Repository {
     store: &mut ContentStore,
     push: &mut Push,
     step: &mut Step,
-    stride: usize,
+    budget: (usize, bool),
   ) -> Result<BatchOutcome, StoreRefused> {
     let Step::Rows {
       fresh,
@@ -789,23 +907,23 @@ impl Repository {
     else {
       return Ok(BatchOutcome::Ended);
     };
-    let ran = match (!push.has_loose(), push.stored_pack()) {
+    let outcome = match (!push.has_loose(), push.stored_pack()) {
       (true, Some((pack_id, _))) => self.rows_placed_batch(
         store,
         push,
         pack_id,
         (fresh, at, positions, builder, payload_buf, parents_buf),
-        stride,
+        budget,
       )?,
       _ => self.rows_mixed_batch(
         store,
         push,
         (fresh, at, positions, builder, payload_buf, parents_buf),
-        stride,
+        budget,
       )?,
     };
-    if ran > 0 {
-      return Ok(BatchOutcome::Worked(ran));
+    if let Some(outcome) = outcome {
+      return Ok(outcome);
     }
     transition_after_object_rows(step)
   }
@@ -826,14 +944,15 @@ impl Repository {
       &mut Vec<u8>,
       &mut Vec<u64>,
     ),
-    stride: usize,
-  ) -> Result<usize, StoreRefused> {
+    (stride, allow_flush): (usize, bool),
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
     let cursor = (*at)
       .checked_sub(1)
       .and_then(|prev| fresh.get(prev))
       .map(|item| item.id);
     let mut ran = 0usize;
     let mut has_external = false;
+    let mut stop = None;
     let flushed_before = builder.flushed_tables();
     {
       let mut placed_iter = push.placed_after(cursor.as_ref());
@@ -841,21 +960,20 @@ impl Repository {
         let Some(item) = fresh.get(*at).copied() else {
           break;
         };
-        let Some((_, _, len, offset, precomputed)) =
-          placed_iter.find(|(placed_id, ..)| *placed_id == item.id)
-        else {
-          return Err(StoreRefused::Unreadable { id: item.id });
-        };
-        let (entry, external_ref) =
-          self.entry_for_placed(store, push, &item.id, offset, precomputed)?;
-        has_external |= external_ref;
-        self.object_row_of(
+        let (len, entry, external_ref) =
+          self.next_placed_entry(store, push, &mut placed_iter, &item.id)?;
+        if let Some(outcome) = self.try_push_object_row(
           store,
           push,
           positions,
           (item, pack_id, len, Some(entry)),
           (builder, payload_buf, parents_buf),
-        )?;
+          (ran, allow_flush),
+        )? {
+          stop = Some(outcome);
+          break;
+        }
+        has_external |= external_ref;
         *at = at.saturating_add(1);
         ran = ran.saturating_add(1);
         if builder.flushed_tables() > flushed_before {
@@ -866,7 +984,25 @@ impl Repository {
     if has_external {
       push.note_external_ref_deltas(true);
     }
-    Ok(ran)
+    let flushed = builder.flushed_tables() > flushed_before;
+    Ok(stop.or_else(|| batch_progress(ran, flushed)))
+  }
+
+  /// Advances `placed_iter` to `id` and resolves its pack entry and external-ref flag.
+  fn next_placed_entry(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    placed_iter: &mut impl Iterator<Item = (ObjectId, u8, u64, u64, Option<PackEntry>)>,
+    id: &ObjectId,
+  ) -> Result<(u64, InPackFresh, bool), StoreRefused> {
+    let Some((_, _, len, offset, precomputed)) =
+      placed_iter.find(|(placed_id, ..)| placed_id == id)
+    else {
+      return Err(StoreRefused::Unreadable { id: *id });
+    };
+    let (entry, external_ref) = self.entry_for_placed(store, push, id, offset, precomputed)?;
+    Ok((len, entry, external_ref))
   }
 
   /// General fallback for [`Self::rows_batch`] when loose quarantine objects are present.
@@ -882,8 +1018,8 @@ impl Repository {
       &mut Vec<u8>,
       &mut Vec<u64>,
     ),
-    stride: usize,
-  ) -> Result<usize, StoreRefused> {
+    (stride, allow_flush): (usize, bool),
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
     let mut ran = 0usize;
     let flushed_before = builder.flushed_tables();
     while ran < stride {
@@ -894,31 +1030,37 @@ impl Repository {
         .object(&item.id)
         .ok_or(StoreRefused::Unreadable { id: item.id })?;
       let (content, pack) = self.stored_for_row(store, push, &item.id)?;
-      self.object_row_of(
+      if let Some(outcome) = self.try_push_object_row(
         store,
         push,
         positions,
         (item, content, held.len, pack),
         (builder, payload_buf, parents_buf),
-      )?;
+        (ran, allow_flush),
+      )? {
+        return Ok(Some(outcome));
+      }
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
       if builder.flushed_tables() > flushed_before {
         break;
       }
     }
-    Ok(ran)
+    Ok(batch_progress(
+      ran,
+      builder.flushed_tables() > flushed_before,
+    ))
   }
 
-  /// Streams `object`'s `b'o'` object row (with its pack, commit, or tag metadata) into `builder`.
-  fn object_row_of(
+  /// Encodes `object`'s `b'o'` row into `payload_buf` and returns its stack key.
+  fn encode_object_row(
     &self,
-    store: &mut ContentStore,
+    store: &ContentStore,
     push: &Push,
     positions: &PositionMap,
-    (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
-    (builder, payload_buf, parents_buf): (&mut SortedRunBuilder, &mut Vec<u8>, &mut Vec<u64>),
-  ) -> Result<(), StoreRefused> {
+    (object, len, offset): (FreshItem, u64, Option<InPackFresh>),
+    (payload_buf, parents_buf): (&mut Vec<u8>, &mut Vec<u64>),
+  ) -> Result<rows::RowKey, StoreRefused> {
     let FreshItem { id, kind, position } = object;
     let pack = match offset {
       Some((offset, raw, crc, base)) => Some(rows::PackedRow {
@@ -942,7 +1084,33 @@ impl Repository {
       .commit_parts_into(store, push, positions, (&id, kind), parents_buf)?
       .map(|(tree, date, generation)| (tree, date, generation, parents_buf.as_slice()));
     rows::encode_parts_into((kind, len, position), pack, commit, tag_target, payload_buf);
-    let key = rows::object_key(&id);
+    Ok(rows::object_key(&id))
+  }
+
+  /// Encodes `object`'s `b'o'` row, checks pre-flush pacing / table-0 filter pre-warming, and
+  /// pushes it into `builder`. Returns `Some(outcome)` when pre-flush pacing stops the batch
+  /// before pushing.
+  fn try_push_object_row(
+    &self,
+    store: &mut ContentStore,
+    push: &Push,
+    positions: &PositionMap,
+    (object, content, len, offset): (FreshItem, ContentId, u64, Option<InPackFresh>),
+    (builder, payload_buf, parents_buf): (&mut SortedRunBuilder, &mut Vec<u8>, &mut Vec<u64>),
+    pacing: (usize, bool),
+  ) -> Result<Option<BatchOutcome>, StoreRefused> {
+    let key = self.encode_object_row(
+      store,
+      push,
+      positions,
+      (object, len, offset),
+      (payload_buf, parents_buf),
+    )?;
+    if let PreFlush::Stop(outcome) =
+      check_pre_flush(store, builder, (key.len(), 1, payload_buf.len()), pacing)?
+    {
+      return Ok(Some(outcome));
+    }
     let contents = [content];
     builder.push(
       store,
@@ -952,7 +1120,7 @@ impl Repository {
         payload: payload_buf,
       },
     )?;
-    Ok(())
+    Ok(None)
   }
 }
 
@@ -1023,7 +1191,7 @@ fn transition_to_sealing(step: &mut Step) -> BatchOutcome {
 fn position_rows_batch(
   store: &mut ContentStore,
   step: &mut Step,
-  stride: usize,
+  (stride, allow_flush): (usize, bool),
 ) -> Result<BatchOutcome, StoreRefused> {
   let Step::PositionRows {
     kinds,
@@ -1040,26 +1208,49 @@ fn position_rows_batch(
   };
   let need = end.saturating_sub(start);
   let mut ran = 0usize;
-  let mut kind_done = false;
   let flushed_before = builder.flushed_tables();
   while ran < stride {
-    kind_done = cursor.step_slot(store, builder, fresh, (target_kind, need))?;
-    ran = ran.saturating_add(1);
-    if kind_done {
-      cursor.next_kind();
-      break;
+    match cursor.step_slot(
+      store,
+      builder,
+      fresh,
+      (target_kind, need),
+      (ran, allow_flush),
+    )? {
+      SlotStep::Advanced => {
+        ran = ran.saturating_add(1);
+        if builder.flushed_tables() > flushed_before {
+          break;
+        }
+      }
+      SlotStep::KindDone => {
+        cursor.next_kind();
+        return Ok(if cursor.kind_at >= kinds.len() {
+          transition_to_sealing(step)
+        } else {
+          BatchOutcome::Transitioned
+        });
+      }
+      SlotStep::Stop(outcome) => return Ok(outcome),
     }
-    if builder.flushed_tables() > flushed_before {
-      break;
-    }
   }
-  if !kind_done {
-    return Ok(BatchOutcome::Worked(ran));
+  Ok(if builder.flushed_tables() > flushed_before {
+    BatchOutcome::Flushed(ran)
+  } else {
+    BatchOutcome::Worked(ran)
+  })
+}
+
+/// Maps `(ran, flushed)` at batch end to `Flushed` or `Worked` (`None` when zero units ran).
+fn batch_progress(ran: usize, flushed: bool) -> Option<BatchOutcome> {
+  if ran == 0 {
+    return None;
   }
-  if cursor.kind_at >= kinds.len() {
-    return Ok(transition_to_sealing(step));
-  }
-  Ok(BatchOutcome::Transitioned)
+  Some(if flushed {
+    BatchOutcome::Flushed(ran)
+  } else {
+    BatchOutcome::Worked(ran)
+  })
 }
 
 /// Computes each kind's starting position run from `base` and per-kind counts (A-639: by type,
@@ -2131,5 +2322,323 @@ mod tests {
       (store.is_empty(), store.used(), store.charged()),
       (true, 0, 0)
     );
+  }
+
+  /// Asserts that small pushes (`count` objects) on macOS arm64's 256 KiB window complete in
+  /// strictly 1 turn at `500 µs` quantum with zero extra filter-prep or pre-flush turns.
+  fn assert_small_push_single_turn_256k(count: usize) {
+    let window_256k: usize = 256 << 10;
+    let budget_64g: u64 = 64u64 << 30;
+    let quantum_500us: u64 = 500_000;
+    let blobs = make_sha1_blobs(&format!("small-{count}"), count);
+    let mut store = ContentStore::new(budget_64g, window_256k).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, &blobs, &[]);
+    let turns = drive_to_end(&mut repo, &mut store, &mut push, quantum_500us);
+    assert_eq!(
+      turns, 1,
+      "small {count}-object push on 256 KiB window must finish in strictly 1 turn"
+    );
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert!(store.is_empty());
+  }
+
+  /// Steps `Step::Rows` unit-by-unit until the first zero-store-delta filter-prep turn runs.
+  fn step_until_filter_prep_turn(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &mut Push,
+    staging: &mut super::Staging,
+  ) -> bool {
+    let mut clock = StepClock(0);
+    while matches!(staging.step, super::Step::Rows { .. }) {
+      let used_before = store.used();
+      let done = repo
+        .stage_turn(
+          store,
+          push,
+          staging,
+          Quantum {
+            clock: &mut clock,
+            ns: 0,
+          },
+        )
+        .unwrap();
+      assert!(!done);
+      if store.used() == used_before {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Exercises abandoning `Staging` mid-`prepare_filter_chunk` and confirms exact store recovery.
+  fn assert_abandon_mid_filter_prep(blobs: &[FixtureObject]) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, blobs, &[]);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      matches!(step, super::Step::Forking)
+    });
+    let before_abort = (store.used(), store.charged(), store.census());
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      matches!(step, super::Step::Rows { .. })
+    });
+    assert!(matches!(
+      &staging.step,
+      super::Step::Rows { builder, .. } if builder.needs_filter_prep(&store)
+    ));
+    assert!(
+      step_until_filter_prep_turn(&mut repo, &mut store, &mut push, &mut staging),
+      "non-vacuity: 300-object push on 256 B window must hit filter pre-warming before table 0 flush"
+    );
+    staging.abandon(&mut store).unwrap();
+    assert_eq!(
+      (store.used(), store.charged(), store.census()),
+      before_abort
+    );
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert!(store.is_empty());
+  }
+
+  /// Counts cooperative filter-prep unit turns before table 0 flushes and checks oracle parity.
+  fn assert_chunked_filter_prep_oracle(blobs: &[FixtureObject]) {
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, blobs, &[]);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      matches!(step, super::Step::Rows { .. })
+    });
+    let mut unit_clock = StepClock(0);
+    let mut prep_turns = 0usize;
+    while let super::Step::Rows { at, builder, .. } = &staging.step {
+      if builder.flushed_tables() > 0 {
+        break;
+      }
+      let at_before = *at;
+      let used_before = store.used();
+      let done = repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut unit_clock,
+            ns: 0,
+          },
+        )
+        .unwrap();
+      assert!(!done);
+      let same_row = matches!(&staging.step, super::Step::Rows { at, .. } if *at == at_before);
+      if same_row && store.used() == used_before {
+        prep_turns += 1;
+      }
+    }
+    assert!(
+      prep_turns >= 2,
+      "expected >= 2 cooperative filter-prep turns before table-0 flush, got {prep_turns}"
+    );
+    while !repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut unit_clock,
+          ns: u64::MAX,
+        },
+      )
+      .unwrap()
+    {}
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    let expected_rows = u64::try_from(blobs.len() * 2).unwrap();
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 10);
+    push.set_staged(staged);
+    cleanup_oracle_run(repo, store, push, ref_fork);
+  }
+
+  /// Deterministic test clock returning `0` for `zero_reads` samples, then stepping through
+  /// `after` (repeating the final timestamp once exhausted).
+  struct ScriptClock<'a> {
+    zero_reads: usize,
+    after: &'a [u64],
+    idx: usize,
+  }
+
+  impl Clock for ScriptClock<'_> {
+    fn now_ns(&mut self) -> u64 {
+      if self.zero_reads > 0 {
+        self.zero_reads -= 1;
+        return 0;
+      }
+      let now = self
+        .after
+        .get(self.idx)
+        .copied()
+        .or_else(|| self.after.last().copied())
+        .unwrap_or(0);
+      if self.idx + 1 < self.after.len() {
+        self.idx += 1;
+      }
+      now
+    }
+  }
+
+  /// Runs one non-terminal staging turn with `clock` and `quantum_ns` and returns `(at, flushed)`
+  /// from `Step::Rows`.
+  fn run_rows_turn(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &mut Push,
+    staging: &mut super::Staging,
+    clock: &mut dyn Clock,
+    quantum_ns: u64,
+  ) -> (usize, u64) {
+    let done = repo
+      .stage_turn(
+        store,
+        push,
+        staging,
+        Quantum {
+          clock,
+          ns: quantum_ns,
+        },
+      )
+      .unwrap();
+    assert!(!done);
+    let super::Step::Rows { at, builder, .. } = &staging.step else {
+      panic!("expected Step::Rows, got {:?}", staging.step);
+    };
+    (*at, builder.flushed_tables())
+  }
+
+  /// Exercises 256 KiB pre-flush yielding on both `transition_cap` (table 0) and adaptive
+  /// `flush_ns` below `transition_cap` (table 1), then checks exact oracle parity.
+  fn assert_256k_pre_flush_and_adaptive_flush_ns() {
+    let window_256k: usize = 256 << 10;
+    let budget_64g: u64 = 64u64 << 30;
+    let quantum_500us: u64 = 500_000;
+    let blobs = make_sha1_blobs("win256k", 6_500);
+    let mut store = ContentStore::new(budget_64g, window_256k).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, &blobs, &[]);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      matches!(step, super::Step::Rows { .. })
+    });
+
+    // 1. Batch 12 hits table 0's boundary at t = 300 us (>= transition_cap 250 us): yields before flush.
+    let mut pre0 = DeadlineClock {
+      zero_reads: 12,
+      deadline: 300_000,
+    };
+    let (at0, flushed0) = run_rows_turn(
+      &mut repo,
+      &mut store,
+      &mut push,
+      &mut staging,
+      &mut pre0,
+      quantum_500us,
+    );
+    assert!(
+      at0 > 2_047,
+      "non-vacuity: batch 12 must buffer into table 0"
+    );
+    assert_eq!(
+      flushed0, 0,
+      "must yield before table-0 flush past transition_cap"
+    );
+
+    // 2. Fresh turn flushes table 0 in 350 us and records flush_ns = 350 us.
+    let mut flush0 = ScriptClock {
+      zero_reads: 1,
+      after: &[350_000, quantum_500us],
+      idx: 0,
+    };
+    let (_, flushed_after0) = run_rows_turn(
+      &mut repo,
+      &mut store,
+      &mut push,
+      &mut staging,
+      &mut flush0,
+      quantum_500us,
+    );
+    assert_eq!(flushed_after0, 1);
+
+    // 3. Table 1 boundary at t = 200 us (< 250 us transition_cap, remaining 300 us < 350 us): yields.
+    let mut pre1 = DeadlineClock {
+      zero_reads: 12,
+      deadline: 200_000,
+    };
+    let (_, flushed_pre1) = run_rows_turn(
+      &mut repo,
+      &mut store,
+      &mut push,
+      &mut staging,
+      &mut pre1,
+      quantum_500us,
+    );
+    assert_eq!(
+      flushed_pre1, 1,
+      "adaptive flush_ns must yield before table-1 flush when remaining < measured flush time"
+    );
+
+    // 4. Fresh turn starts at t = 0 (allow_flush = true) and flushes table 1 cleanly.
+    let mut flush1 = DeadlineClock {
+      zero_reads: 1,
+      deadline: quantum_500us,
+    };
+    let (_, flushed_after1) = run_rows_turn(
+      &mut repo,
+      &mut store,
+      &mut push,
+      &mut staging,
+      &mut flush1,
+      quantum_500us,
+    );
+    assert_eq!(flushed_after1, 2);
+
+    let mut finish_clock = StepClock(0);
+    while !repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut finish_clock,
+          ns: u64::MAX,
+        },
+      )
+      .unwrap()
+    {}
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    let expected_rows = u64::try_from(blobs.len() * 2).unwrap();
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 3);
+    push.set_staged(staged);
+    cleanup_oracle_run(repo, store, push, ref_fork);
+  }
+
+  /// A-722, A-928, R9. Do: (1) stage 6,500 pack-placed blobs on macOS arm64's 256 KiB window at
+  /// `500 µs` quantum with deterministic clocks exercising both `transition_cap` and adaptive
+  /// `flush_ns` pre-flush yields; (2) exercise cooperative chunked `KeyFilter` pre-warming and
+  /// mid-prep `abandon` on a 300-object push; (3) stage small pushes (`1`, `10`, `200` objects) on
+  /// the 256 KiB window. Expect: both pre-flush guards yield before flushing and flush cleanly on
+  /// the next fresh turn, chunked filter prep runs in bounded turns with zero leaks on abandon and
+  /// byte-for-byte oracle parity, and small pushes finish in strictly 1 turn.
+  #[test]
+  fn staging_pre_flush_yields_past_transition_cap_and_prewarms_large_filter_chunks() {
+    assert_256k_pre_flush_and_adaptive_flush_ns();
+    let prep_blobs = make_sha1_blobs("prep-blob", 300);
+    assert_abandon_mid_filter_prep(&prep_blobs);
+    assert_chunked_filter_prep_oracle(&prep_blobs);
+    assert_small_push_single_turn_256k(1);
+    assert_small_push_single_turn_256k(10);
+    assert_small_push_single_turn_256k(200);
   }
 }

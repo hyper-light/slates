@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::mem::{size_of, take};
 
 use crate::content::{ContentId, ContentRefused, ContentStore, Stored};
-use crate::filter::{FilterPlan, KeyFilter, KeyHash};
+use crate::filter::{FilterBuilder, FilterPlan, KeyFilter, KeyHash};
 use crate::table::{TABLE_FRAME_BYTES, TABLE_MAGIC, TableRefused, body_len, compare_keys, row_len};
 
 use super::{
@@ -49,6 +49,19 @@ fn fence_charge_of(first_len: usize, last_len: usize) -> Result<u64, IndexRefuse
     .and_then(|bytes| bytes.checked_add(FENCE_SLOT_BYTES))
     .and_then(|bytes| u64::try_from(bytes).ok())
     .ok_or(TableRefused::TooLarge.into())
+}
+
+/// Cooperative pre-warming state for table 0's [`KeyFilter`] before table 0 flushes and charges
+/// `filter_bytes` to [`ContentStore`].
+#[derive(Debug, Default)]
+enum FilterPrep {
+  /// No filter has been pre-warmed yet.
+  #[default]
+  None,
+  /// Backing array reserved and partially zero-filled via [`SortedRunBuilder::prepare_filter_chunk`].
+  Warming(FilterBuilder),
+  /// Backing array fully zero-faulted and ready for O(1) move into `run_filter` when table 0 flushes.
+  Ready(FilterPlan, KeyFilter),
 }
 
 /// Streaming builder for one fresh sorted [`Run`] (module docs).
@@ -101,6 +114,8 @@ pub struct SortedRunBuilder {
   run_deduplicated: u64,
   /// The run's key filter, allocated and charged with the first flushed table.
   run_filter: Option<KeyFilter>,
+  /// Pre-warmed table-0 key filter (uncharged until table 0 flushes into `store`).
+  filter_prep: FilterPrep,
 }
 
 impl SortedRunBuilder {
@@ -128,12 +143,102 @@ impl SortedRunBuilder {
       run_charged: 0,
       run_deduplicated: 0,
       run_filter: None,
+      filter_prep: FilterPrep::None,
     }
   }
 
   /// Number of immutable tables already flushed into [`ContentStore`] for the in-progress run.
   pub fn flushed_tables(&self) -> u64 {
     u64::try_from(self.run_fences.len()).unwrap_or(u64::MAX)
+  }
+
+  /// Whether pushing a row with `(key_len, contents_len, payload_len)` into a store of `window`
+  /// bytes would flush the currently buffered active table before appending the row.
+  pub fn will_flush_next(
+    &self,
+    window: usize,
+    key_len: usize,
+    contents_len: usize,
+    payload_len: usize,
+  ) -> bool {
+    if self.rows == 0 {
+      return false;
+    }
+    let Some(row_bytes) =
+      body_len(contents_len, payload_len).and_then(|body| row_len(key_len, body))
+    else {
+      return false;
+    };
+    let Some(alone) = TABLE_FRAME_BYTES.checked_add(row_bytes) else {
+      return false;
+    };
+    alone <= window && self.table_len().saturating_add(row_bytes) > window
+  }
+
+  /// Whether table 0's planned [`KeyFilter`] exceeds one store window and has not yet finished
+  /// cooperative chunked pre-warming via [`Self::prepare_filter_chunk`].
+  pub fn needs_filter_prep(&self, store: &ContentStore) -> bool {
+    if self.run_filter.is_some() {
+      return false;
+    }
+    let rows = self.expected_rows.max(self.rows);
+    if rows == 0 {
+      return false;
+    }
+    let Some(plan) = KeyFilter::plan(rows, store.budget()) else {
+      return false;
+    };
+    let Some(filter_bytes) = plan.bytes() else {
+      return false;
+    };
+    let window = u64::try_from(store.window()).unwrap_or(u64::MAX);
+    if filter_bytes <= window {
+      return false;
+    }
+    !matches!(self.filter_prep, FilterPrep::Ready(ready_plan, _) if ready_plan == plan)
+  }
+
+  /// Pre-warms table 0's [`KeyFilter`] by reserving its backing array once and zero-filling up to
+  /// `max_bytes` per call so multi-megabyte filters fault pages cooperatively within a shard's
+  /// step quantum. Checks [`ContentStore::admit`] before any allocation and leaves `run_filter`
+  /// unset (and `store` uncharged) until table 0 flushes, preserving [`Self::abort`] and
+  /// [`Self::finish_into`] accounting.
+  ///
+  /// Returns `Ok(true)` while more chunks remain and `Ok(false)` once ready (or if table 0 has
+  /// already flushed).
+  pub fn prepare_filter_chunk(
+    &mut self,
+    store: &ContentStore,
+    max_bytes: usize,
+  ) -> Result<bool, IndexRefused> {
+    if self.run_filter.is_some() {
+      return Ok(false);
+    }
+    let plan = KeyFilter::plan(self.expected_rows.max(self.rows), store.budget())
+      .ok_or(TableRefused::TooLarge)?;
+    let filter_bytes = plan.bytes().ok_or(TableRefused::TooLarge)?;
+    if filter_bytes == 0 {
+      return Ok(false);
+    }
+    store.admit(filter_bytes, self.buffered_charged)?;
+    if matches!(self.filter_prep, FilterPrep::Ready(ready_plan, _) if ready_plan == plan) {
+      return Ok(false);
+    }
+    if !matches!(&self.filter_prep, FilterPrep::Warming(builder) if builder.plan() == plan) {
+      self.filter_prep = FilterPrep::None;
+      let builder = plan.begin().ok_or(TableRefused::TooLarge)?;
+      self.filter_prep = FilterPrep::Warming(builder);
+    }
+    let FilterPrep::Warming(builder) = &mut self.filter_prep else {
+      return Ok(false);
+    };
+    if builder.zero_chunk(max_bytes) {
+      return Ok(true);
+    }
+    if let FilterPrep::Warming(done) = take(&mut self.filter_prep) {
+      self.filter_prep = FilterPrep::Ready(plan, done.finish());
+    }
+    Ok(false)
   }
 
   /// Appends one fresh row whose key strictly follows every previous key pushed to this builder,
@@ -318,8 +423,8 @@ impl SortedRunBuilder {
     Ok(())
   }
 
-  /// Plans the first-table [`KeyFilter`] (if not yet allocated) and enforces `store`'s budget
-  /// before any filter heap allocation occurs.
+  /// Plans the first-table [`KeyFilter`] (if not yet allocated) and enforces `store`'s budget and
+  /// out-of-reach guard via [`ContentStore::admit`] before any filter heap allocation occurs.
   fn plan_flush_filter(
     &self,
     store: &ContentStore,
@@ -334,19 +439,26 @@ impl SortedRunBuilder {
     let charge = fence
       .checked_add(filter_bytes)
       .ok_or(TableRefused::TooLarge)?;
-    let room_after = store
-      .budget()
-      .saturating_sub(store.used().saturating_sub(self.buffered_charged));
-    if charge > room_after {
-      return Err(
-        ContentRefused::OverBudget {
-          need: charge,
-          room: room_after,
-        }
-        .into(),
-      );
-    }
+    store.admit(charge, self.buffered_charged)?;
     Ok((Some(plan), charge))
+  }
+
+  /// Ensures `self.filter_prep` holds a finalized [`KeyFilter`] matching `plan`, reusing any
+  /// pre-warmed or partially warmed buffer in place.
+  fn ensure_prepared_filter(&mut self, plan: FilterPlan) -> Result<(), IndexRefused> {
+    match take(&mut self.filter_prep) {
+      FilterPrep::Ready(ready_plan, filter) if ready_plan == plan => {
+        self.filter_prep = FilterPrep::Ready(ready_plan, filter);
+      }
+      FilterPrep::Warming(builder) if builder.plan() == plan => {
+        self.filter_prep = FilterPrep::Ready(plan, builder.finish());
+      }
+      _ => {
+        let filter = plan.allocate().ok_or(TableRefused::TooLarge)?;
+        self.filter_prep = FilterPrep::Ready(plan, filter);
+      }
+    }
+    Ok(())
   }
 
   /// Flushes the non-empty active table to `store` and records its fence and key-filter bits.
@@ -356,12 +468,15 @@ impl SortedRunBuilder {
     let fence = fence_charge_of(self.first_key.len(), last_len)?;
     let (filter_plan, charge) = self.plan_flush_filter(store, fence)?;
     self.encode_table_buf()?;
-    let new_filter = match filter_plan {
-      Some(plan) => Some(plan.allocate().ok_or(TableRefused::TooLarge)?),
-      None => None,
-    };
+    if let Some(plan) = filter_plan {
+      self.ensure_prepared_filter(plan)?;
+    }
     let stored = store.put_tables(&[self.table_buf.as_slice()], self.buffered_charged, charge)?;
     let put = *stored.first().ok_or(IndexRefused::LayerMissing)?;
+    let new_filter = match (filter_plan, take(&mut self.filter_prep)) {
+      (Some(_), FilterPrep::Ready(_, filter)) => Some(filter),
+      _ => None,
+    };
     self.record_flushed(store, put, new_filter, charge, last_span)
   }
 
