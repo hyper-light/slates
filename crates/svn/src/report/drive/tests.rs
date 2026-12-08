@@ -2124,3 +2124,113 @@ fn upcoming_texts_filtered_skips_denied_and_reported_subtrees_and_dedups_before_
     "lookahead must skip /trunk/excluded and /trunk/secret AND deduplicate dup1 before max_bytes"
   );
 }
+
+/// W12-E R2 P4 #1 (`UpcomingCollector` non-excluded reported directory & reported descendants):
+/// Do pause a drive during `DirectoryPhase::Report` on reported `/trunk/a.txt` when `/trunk/sub`
+/// is (1) reported with non-excluded `Depth::Infinity`, (2) has a reported descendant
+/// `/trunk/sub/nested.txt`, or (3) is reported with exact `Depth::Exclude`, followed by sibling
+/// `/trunk/z/tail.txt`. Expect: (1) and (2) halt lookahead at `sub` (`vec![]`) so `z/tail.txt` is
+/// not prefetched out of order before `Drive` descends into `sub`, while (3) continues past exact
+/// `Depth::Exclude` and collects `z/tail.txt`.
+#[test]
+fn upcoming_texts_filtered_stops_at_non_excluded_reported_dir_but_skips_exact_exclude() {
+  let hist = "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+    mkdir trunk\n\
+    put trunk/a.txt alpha-r1\n\
+    mkdir trunk/sub\n\
+    put trunk/sub/nested.txt nested-r1\n\
+    mkdir trunk/z\n\
+    put trunk/z/tail.txt tail-r1\n\
+    revision alice 2026-01-01T00:00:02.000000Z\n\
+    put trunk/a.txt alpha-r2\n\
+    put trunk/sub/nested.txt nested-r2\n\
+    put trunk/z/tail.txt tail-r2\n";
+  let (index, green) = green::repository_from(hist);
+  let tail_r1_id = index
+    .node("/trunk/z/tail.txt", 1)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+  let tail_r2_id = index
+    .node("/trunk/z/tail.txt", 2)
+    .unwrap()
+    .unwrap()
+    .text()
+    .unwrap()
+    .identity;
+
+  let run_case = |second_report: crate::report::PathInfo| -> Vec<ContentIdentity> {
+    let withheld = Withholding {
+      green: &green,
+      given: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+    };
+    let locks = LockTable::new();
+    let sources = Sources {
+      index: &index,
+      repository: &withheld,
+      locks: &locks,
+      now: NOW,
+      rules: None,
+    };
+    let mut report = trunk_report(1, 2, false);
+    report.paths.push(crate::report::PathInfo {
+      path: "a.txt".to_owned(),
+      revision: Some(1),
+      depth: Depth::Infinity,
+      start_empty: false,
+      lock_token: None,
+      link_path: None,
+    });
+    report.paths.push(second_report);
+    let mut drive = Drive::new(report, b"u");
+    loop {
+      match drive.next(&sources, 1) {
+        Next::Waiting(_) => break,
+        Next::Call(Call::CloseEdit) | Next::Ended => panic!("expected text wait on a.txt"),
+        Next::Call(_) | Next::Paused => {}
+      }
+    }
+    drive.upcoming_texts_filtered(&index, None, (16, 1 << 20), |_| false)
+  };
+
+  let got_non_excluded_dir = run_case(crate::report::PathInfo {
+    path: "sub".to_owned(),
+    revision: Some(1),
+    depth: Depth::Infinity,
+    start_empty: true,
+    lock_token: None,
+    link_path: None,
+  });
+  let got_reported_descendant = run_case(crate::report::PathInfo {
+    path: "sub/nested.txt".to_owned(),
+    revision: Some(1),
+    depth: Depth::Infinity,
+    start_empty: false,
+    lock_token: None,
+    link_path: None,
+  });
+  let got_exact_exclude = run_case(crate::report::PathInfo {
+    path: "sub".to_owned(),
+    revision: Some(1),
+    depth: Depth::Exclude,
+    start_empty: false,
+    lock_token: None,
+    link_path: None,
+  });
+
+  assert!(
+    got_non_excluded_dir.is_empty(),
+    "must stop at non-excluded reported dir instead of prefetching z/tail.txt out of order: {got_non_excluded_dir:?}"
+  );
+  assert!(
+    got_reported_descendant.is_empty(),
+    "must stop at dir with reported descendant instead of prefetching z/tail.txt out of order: {got_reported_descendant:?}"
+  );
+  assert_eq!(
+    got_exact_exclude,
+    vec![tail_r1_id, tail_r2_id],
+    "exact Depth::Exclude dir must still be skipped to collect z/tail.txt"
+  );
+}

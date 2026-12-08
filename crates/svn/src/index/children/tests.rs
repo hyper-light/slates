@@ -473,3 +473,52 @@ fn diff_after_descends_taller_side_first_for_mismatched_tree_heights() {
     "height-aware descent must skip shared height-1 subtrees symmetrically: fwd={fwd_skips}, rev={rev_skips}"
   );
 }
+
+/// W12-E R2 P3 #1 (`last_key_of` height bound against corrupt rightmost cycles): Do build two
+/// distinct height-2 roots sharing a corrupt inner child whose leftmost child is a valid leaf
+/// (so `height_of` returns `Some(2)`) while its rightmost child cycles back to itself, plus verify
+/// a premature leaf at non-zero height. Expect: `diff_after` and `last_key_of` both terminate
+/// immediately with `None` (`IndexRefusal::Corrupt`) instead of looping infinitely.
+#[test]
+fn last_key_of_and_diff_after_refuse_corrupt_rightmost_cycle_and_mismatched_leaf_height() {
+  let mut store = Store::default();
+  let k0 = u32::try_from(store.key("d", "a")).unwrap();
+  let k1 = u32::try_from(store.key("d", "b")).unwrap();
+  let k2 = u32::try_from(store.key("d", "c")).unwrap();
+  let k3 = u32::try_from(store.key("d", "d")).unwrap();
+
+  let leaf = store.push_map_node(MapNode::Leaf(vec![(k0, 1)])).unwrap();
+  let cyclic_handle = u32::try_from(store.nodes.len()).unwrap();
+  let cyclic = store
+    .push_map_node(MapNode::Inner(vec![(k0, leaf), (k1, cyclic_handle)]))
+    .unwrap();
+  assert_eq!(cyclic, cyclic_handle);
+  let source_root = store
+    .push_map_node(MapNode::Inner(vec![(k0, cyclic), (k2, leaf)]))
+    .unwrap();
+  let target_root = store
+    .push_map_node(MapNode::Inner(vec![(k0, cyclic), (k3, leaf)]))
+    .unwrap();
+  store.committed = store.nodes.len();
+
+  assert_eq!(
+    height_of(&store, source_root),
+    Some(2),
+    "non-vacuity: leftmost chain must have valid height 2 so diff_after reaches last_key_of"
+  );
+  assert_eq!(
+    last_key_of(&store, cyclic, 1),
+    None,
+    "rightmost self-cycle must return None when height budget runs out"
+  );
+  assert_eq!(
+    last_key_of(&store, leaf, 1),
+    None,
+    "leaf encountered at non-zero height must return None"
+  );
+  assert_eq!(
+    diff_after(&store, (source_root, target_root), None, (16, 64)),
+    None,
+    "diff_after skipping shared cyclic subtree must return None (Corrupt) instead of hanging"
+  );
+}

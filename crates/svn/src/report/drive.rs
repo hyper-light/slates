@@ -2114,16 +2114,50 @@ const DIFF_STEP_BUDGET: usize = DIR_MAP_FANOUT * TEXTS_PER_FILE;
 /// Derived: `LIST_STEP × LIST_STEP` from [`LIST_STEP`] (A-759).
 pub const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
 
+/// One pending `lookahead` report path with whether its exact entry excludes the path.
+#[derive(Clone, Copy)]
+struct ReportedEntry<'a> {
+  /// Editor-relative report path.
+  path: &'a str,
+  /// Whether this exact path was reported with `Depth::Exclude`.
+  excluded: bool,
+}
+
+/// Classification of a candidate child path against pending `lookahead` report entries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportedKind {
+  /// Neither the path nor any descendant is pending in `lookahead`.
+  None,
+  /// The exact path is reported with `Depth::Exclude` and has no reported descendants.
+  Excluded,
+  /// The path is reported with a non-excluded depth, or has reported descendants beneath it.
+  Reported,
+}
+
 /// Collects sorted references to pending `lookahead` report paths (zero allocation when empty) so
-/// [`UpcomingCollector`] checks reported files and subtrees in `O(log L)`.
-fn sorted_reported_paths(lookahead: &VecDeque<PathInfo>) -> Vec<&str> {
+/// [`UpcomingCollector`] distinguishes exact `Depth::Exclude` paths from non-excluded reported
+/// subtrees in `O(log L)`.
+fn sorted_reported_paths(lookahead: &VecDeque<PathInfo>) -> Vec<ReportedEntry<'_>> {
   if lookahead.is_empty() {
     return Vec::new();
   }
-  let mut paths: Vec<&str> = lookahead.iter().map(|info| info.path.as_str()).collect();
-  paths.sort_unstable();
-  paths.dedup();
-  paths
+  let mut entries: Vec<ReportedEntry<'_>> = lookahead
+    .iter()
+    .map(|info| ReportedEntry {
+      path: info.path.as_str(),
+      excluded: info.depth == Depth::Exclude,
+    })
+    .collect();
+  entries.sort_unstable_by(|left, right| left.path.cmp(right.path));
+  entries.dedup_by(|dup, kept| {
+    if dup.path == kept.path {
+      kept.excluded &= dup.excluded;
+      true
+    } else {
+      false
+    }
+  });
+  entries
 }
 
 /// Lexicographical comparison of `path` against `"{prefix}/"` without heap allocation, returning
@@ -2148,8 +2182,8 @@ struct UpcomingCollector<'a, F> {
   index: Option<&'a Index>,
   /// Optional per-path read authorization rules (`None` means all paths readable).
   rules: Option<&'a PrincipalRules>,
-  /// Sorted pending `lookahead` report paths for `O(log L)` reported-subtree skipping.
-  reported: Vec<&'a str>,
+  /// Sorted pending `lookahead` report paths for `O(log L)` reported-subtree handling.
+  reported: Vec<ReportedEntry<'a>>,
   /// Whether loopback direct updates skip reading historical `s_entry` base texts.
   direct_updates: bool,
   /// Maximum text identities to collect.
@@ -2202,6 +2236,18 @@ enum PendingStep {
   Stop,
 }
 
+/// Disposition of one child entry visited via `index` during [`UpcomingCollector`] DFS.
+enum IndexChild {
+  /// Entry collected or skipped (file, unchanged dir, authz-denied, or exact `Depth::Exclude`);
+  /// continue to the next sibling in this directory.
+  Continue,
+  /// Unreported changed subdirectory; descend into it before continuing siblings.
+  Descend(PendingDir),
+  /// Non-excluded reported directory or directory with reported descendants; halt lookahead so
+  /// siblings past it are not prefetched out of order before [`Drive`] descends into it.
+  Stop,
+}
+
 impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
   /// Whether any collection bound (item count, byte cap, or scan ceiling) is reached.
   fn full(&self) -> bool {
@@ -2216,18 +2262,30 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     may_read(Some(rules), &join_fspath(parent_t_path, name))
   }
 
-  /// Whether `(parent_e_path, name)` or any path beneath it is pending in the client report
-  /// (zero allocation when `self.reported` is empty).
-  fn path_reported(&self, parent_e_path: &str, name: &str) -> bool {
+  /// Classifies `(parent_e_path, name)` against pending `lookahead` report entries (zero
+  /// allocation when `self.reported` is empty).
+  fn report_kind(&self, parent_e_path: &str, name: &str) -> ReportedKind {
     if self.reported.is_empty() {
-      return false;
+      return ReportedKind::None;
     }
     let e_path = join_relpath(parent_e_path, name);
-    self.reported.binary_search(&e_path.as_str()).is_ok()
-      || self
-        .reported
-        .binary_search_by(|path| cmp_beneath_prefix(path, &e_path))
-        .is_ok()
+    if self
+      .reported
+      .binary_search_by(|entry| cmp_beneath_prefix(entry.path, &e_path))
+      .is_ok()
+    {
+      return ReportedKind::Reported;
+    }
+    match self
+      .reported
+      .binary_search_by(|entry| entry.path.cmp(e_path.as_str()))
+    {
+      Ok(idx) if self.reported.get(idx).is_some_and(|entry| entry.excluded) => {
+        ReportedKind::Excluded
+      }
+      Ok(_) => ReportedKind::Reported,
+      Err(_) => ReportedKind::None,
+    }
   }
 
   /// Appends `candidate` if non-empty, not skipped, unique, and within `(max_items, max_bytes)`.
@@ -2279,7 +2337,9 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
   /// Records a changed file entry from an open [`DirectoryFrame`], skipping denied or reported
   /// files.
   fn collect_frame_file(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) {
-    if !self.path_readable(&dir.t_path, name) || self.path_reported(&dir.e_path, name) {
+    if !self.path_readable(&dir.t_path, name)
+      || self.report_kind(&dir.e_path, name) != ReportedKind::None
+    {
       return;
     }
     let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::File);
@@ -2299,13 +2359,19 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
     }
   }
 
-  /// Handles a subdirectory entry in an open [`DirectoryFrame`]: skips authz-denied, reported,
-  /// unchanged, or depth-excluded directories, descends via `index` when available, or stops
-  /// (returns `false`) rather than prefetching sibling files that will be evicted while descending
-  /// into this subdirectory.
+  /// Handles a subdirectory entry in an open [`DirectoryFrame`]: skips authz-denied, exact
+  /// `Depth::Exclude`, unchanged, or depth-excluded directories; stops (`false`) on non-excluded
+  /// reported directories or directories with reported descendants (or when `index` is absent) so
+  /// siblings past it are never prefetched out of order before [`Drive`] descends into it;
+  /// otherwise descends via `index`.
   fn collect_frame_subdir(&mut self, dir: &DirectoryFrame, name: &str, t_entry: Dirent) -> bool {
-    if !self.path_readable(&dir.t_path, name) || self.path_reported(&dir.e_path, name) {
+    if !self.path_readable(&dir.t_path, name) {
       return true;
+    }
+    match self.report_kind(&dir.e_path, name) {
+      ReportedKind::None => {}
+      ReportedKind::Excluded => return true,
+      ReportedKind::Reported => return false,
     }
     let upgrade = is_depth_upgrade(dir.wc_depth, dir.requested_depth, NodeKind::Directory);
     if !upgrade && (dir.wc_depth < Depth::Immediates || dir.requested_depth == Depth::Files) {
@@ -2409,29 +2475,53 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
         PendingStep::Stop => return false,
       };
       self.scan_left = self.scan_left.saturating_sub(1);
-      if let Some(child) = self.visit_index_child(index, &cur, (&name, t_id)) {
-        push_pending_descent(cur, child, stack);
-        return true;
+      match self.visit_index_child(index, &cur, (&name, t_id)) {
+        IndexChild::Continue => {}
+        IndexChild::Descend(child) => {
+          push_pending_descent(cur, child, stack);
+          return true;
+        }
+        IndexChild::Stop => return false,
       }
     }
     false
   }
 
-  /// Visits one child `(name, t_id)` inside `cur`, skipping authz-denied or reported subtrees.
-  /// Returns `Some(child)` when the collector must descend into a changed subdirectory before
-  /// continuing `cur`'s remaining siblings.
+  /// Visits one child `(name, t_id)` inside `cur`, skipping authz-denied entries, exact
+  /// `Depth::Exclude` entries, and reported files while stopping lookahead on non-excluded
+  /// reported directories or directories with reported descendants.
   fn visit_index_child(
     &mut self,
     index: &Index,
     cur: &PendingDir,
     (name, t_id): (&str, NodeRevisionId),
-  ) -> Option<PendingDir> {
-    if !self.path_readable(&cur.t_path, name) || self.path_reported(&cur.e_path, name) {
-      return None;
+  ) -> IndexChild {
+    if !self.path_readable(&cur.t_path, name) {
+      return IndexChild::Continue;
+    }
+    let reported = self.report_kind(&cur.e_path, name);
+    if reported == ReportedKind::Excluded {
+      return IndexChild::Continue;
     }
     let Ok(t_node) = index.node_revision(t_id) else {
-      return None;
+      return IndexChild::Continue;
     };
+    if reported == ReportedKind::Reported {
+      return match t_node.kind() {
+        NodeKind::Directory => IndexChild::Stop,
+        NodeKind::File => IndexChild::Continue,
+      };
+    }
+    self.visit_unreported_index_child(index, cur, (name, t_id, &t_node))
+  }
+
+  /// Processes an unreported, readable index child `(name, t_id, t_node)` inside `cur`.
+  fn visit_unreported_index_child(
+    &mut self,
+    index: &Index,
+    cur: &PendingDir,
+    (name, t_id, t_node): (&str, NodeRevisionId, &Node<'_>),
+  ) -> IndexChild {
     let upgrade = is_depth_upgrade(cur.wc_depth, cur.requested_depth, t_node.kind());
     let s_id = (!upgrade)
       .then(|| {
@@ -2441,22 +2531,22 @@ impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
       })
       .flatten();
     if t_node.kind() == NodeKind::File {
-      self.visit_index_file(index, s_id, &t_node);
-      return None;
+      self.visit_index_file(index, s_id, t_node);
+      return IndexChild::Continue;
     }
     let child_wc = below(cur.wc_depth);
     let child_req = below(cur.requested_depth);
     if (s_id == Some(t_id) && child_req <= child_wc)
       || (!upgrade && (cur.wc_depth < Depth::Immediates || cur.requested_depth == Depth::Files))
     {
-      return None;
+      return IndexChild::Continue;
     }
     let s_dir = s_id.filter(|&sid| {
       index
         .node_revision(sid)
         .is_ok_and(|node| node.kind() == NodeKind::Directory)
     });
-    Some(PendingDir {
+    IndexChild::Descend(PendingDir {
       source: s_dir,
       target: t_id,
       t_path: join_fspath(&cur.t_path, name),

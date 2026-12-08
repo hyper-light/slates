@@ -52,13 +52,14 @@ struct CachedPiece {
 
 /// Text pieces read through the node's changeset store for drives waiting on them (C2 stage B part 2; module docs,
 /// "Reading"): active reader holds live in `pinned` (counted by [`Pieces::len`]), while recently released and
-/// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte is charged to
-/// `state.store.budget` via `charge_retention` / `credit_retention`, trimmed against live `budget.admittable()` (after
-/// `content_holder::charge_held`) capped by [`piece_cache_ceiling`] on insert/demote, evicted on
-/// mapped-budget misses by [`evict_cached_for`] before growing from the shared pool for bounded
-/// volume admission, clone, restore, or resize reservations, and reclaimed back to 0 by
-/// [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or `svn_export` read finishes or drops
-/// with no active pinned reader on the shard.
+/// directory-prefetched non-HEAD base texts live in bounded LRU `cached`. Every cached byte and active double-buffered
+/// prefetch reservation (`inflight_bytes`) is charged to `state.store.budget` via `charge_retention` /
+/// `credit_retention`, bounded by `min(cache_budget_room(budget), piece_cache_ceiling - inflight_bytes)` (after
+/// `content_holder::charge_held`, collapsing to 0 under a pressure hold with zero `budget.admittable()` room) on
+/// insert/demote and prefetch planning, evicted on mapped-budget misses by [`evict_cached_for`] before growing from the
+/// shared pool for bounded volume admission, clone, restore, or resize reservations, and reclaimed back to 0 by
+/// [`reclaim_if_idle`] once an `svn://`, DAV, `svn+ssh`, or `svn_export` read finishes or drops with no active pinned
+/// reader and no in-flight double-buffered prefetch (`inflight_bytes == 0`) on the shard.
 #[derive(Debug, Default)]
 pub(crate) struct Pieces {
   /// Pieces pinned by an active waiting reader (`FetchedPiece`), keyed by `(identity, offset)`.
@@ -286,7 +287,7 @@ fn lookup_piece_in<'a, V>(
 /// window of shard copy slices (`copy_slice_bytes × region.slots`, matching [`plan_prefetch`]),
 /// floored by one IPC slab region (`region.total_bytes()`). On M5 Max (`copy_slice_bytes ≈ 109 KiB`,
 /// `slots = 32`), this yields ~3.34 MiB instead of thrashing at `region.total_bytes()` (~278 KiB),
-/// while staying strictly bounded by `store.budget.admittable()` and reclaimed to 0 on idle.
+/// while staying strictly bounded by [`Pieces::cache_budget_room`] and reclaimed to 0 on idle.
 fn piece_cache_ceiling(state: &ShardState) -> u64 {
   let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
   let window = state
@@ -297,16 +298,22 @@ fn piece_cache_ceiling(state: &ShardState) -> u64 {
 }
 
 /// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): capped by both
-/// live mapped shard budget headroom (`store.budget.admittable()`, after charging held image frees
-/// via `content_holder::charge_held`) and [`piece_cache_ceiling`], collapsing to 0 under admission
-/// pressure.
+/// reusable shard budget room ([`Pieces::cache_budget_room`], after charging held image frees via
+/// `content_holder::charge_held`) and [`piece_cache_ceiling`] less live `inflight_bytes`,
+/// collapsing to 0 under a pressure hold with zero `budget.admittable()` room.
 fn piece_cache_cap(state: &mut ShardState) -> u64 {
   crate::content_holder::charge_held(state);
+  let budget = &state.store.budget;
+  if budget.hold() > 0 && budget.admittable() == 0 {
+    return 0;
+  }
+  let available_region =
+    piece_cache_ceiling(state).saturating_sub(state.vcs_stores.svn_pieces.inflight_bytes);
   state
-    .store
-    .budget
-    .admittable()
-    .min(piece_cache_ceiling(state))
+    .vcs_stores
+    .svn_pieces
+    .cache_budget_room(budget)
+    .min(available_region)
 }
 
 /// Clears [`Pieces::cached`] and credits its full retention charge back to `state.store.budget`
@@ -496,11 +503,13 @@ enum PrefetchState {
 }
 
 /// 1-deep double-buffered async prefetch handle owned by one active `svn://` report stream.
-/// Strictly bounded to one half of [`piece_cache_ceiling`] (`<= piece_cache_cap / PREFETCH_BUFFERS`)
-/// and 100% cancellation-safe on drop via [`PrefetchLease`].
+/// Strictly bounded to one half of [`piece_cache_cap`] at launch (`batch_cap`) and 100%
+/// cancellation-safe on drop via [`PrefetchLease`].
 pub(crate) struct SvnPrefetch {
   /// Repository the batch belongs to.
   repository: RepositoryId,
+  /// Launch-time single-half byte cap (`half_batch_cap`) used when packing this batch.
+  batch_cap: u64,
   /// In-flight future or ready payload.
   state: PrefetchState,
   /// RAII `ShardBudget` reservation guard.
@@ -519,20 +528,57 @@ impl SvnPrefetch {
     if upcoming.is_empty() {
       return None;
     }
-    let (disk, identities, total) =
-      crate::state::with_state(|state| plan_next_prefetch(state, repository, upcoming))
-        .flatten()?;
+    let planned = crate::state::with_state(|state| plan_next_prefetch(state, repository, upcoming))
+      .flatten()?;
     let from = u128::from_be_bytes(repository.bytes);
-    let ids_for_req = identities.clone();
+    let ids_for_req = planned.identities.clone();
     let future: PrefetchFuture =
-      Box::pin(async move { disk.texts(from, ids_for_req, total).await });
+      Box::pin(async move { planned.disk.texts(from, ids_for_req, planned.total).await });
     let mut slot = Self {
       repository,
-      state: PrefetchState::InFlight { identities, future },
-      lease: PrefetchLease { reserved: total },
+      batch_cap: planned.batch_cap,
+      state: PrefetchState::InFlight {
+        identities: planned.identities,
+        future,
+      },
+      lease: PrefetchLease {
+        reserved: planned.total,
+      },
     };
     let alive = core::future::poll_fn(|cx| core::task::Poll::Ready(slot.poll_progress(cx))).await;
     alive.then_some(slot)
+  }
+
+  /// Whether `identity` in `repository` is individually larger than this slot's launch-time
+  /// `batch_cap` (and therefore intentionally skipped by `collect_next_candidates` so this
+  /// in-flight batch for following files should be kept rather than discarded). Returns `false`
+  /// when `repository` differs or `state.store.budget` is under a pressure hold with zero
+  /// `admittable()` room so active reservations release promptly under admission pressure.
+  pub(crate) fn is_oversized(&self, repository: RepositoryId, identity: &ContentIdentity) -> bool {
+    crate::state::with_state(|state| self.is_oversized_in(state, repository, identity))
+      .unwrap_or(false)
+  }
+
+  /// Shard-state evaluation of [`Self::is_oversized`].
+  fn is_oversized_in(
+    &self,
+    state: &mut ShardState,
+    repository: RepositoryId,
+    identity: &ContentIdentity,
+  ) -> bool {
+    if self.repository != repository || self.batch_cap == 0 {
+      return false;
+    }
+    crate::content_holder::charge_held(state);
+    let budget = &state.store.budget;
+    if budget.hold() > 0 && budget.admittable() == 0 {
+      return false;
+    }
+    state
+      .vcs_stores
+      .subversion_records(repository)
+      .and_then(|records| records.stored_len(identity))
+      .is_some_and(|len| len > self.batch_cap)
   }
 
   /// Advances an in-flight prefetch non-blockingly using the owning shard task context `cx`,
@@ -681,27 +727,6 @@ pub(crate) fn prefetch_half_limits_in(state: &mut ShardState) -> (usize, u64) {
   (max_items, max_bytes)
 }
 
-/// Whether `identity` in `repository` is individually larger than a non-zero [`half_batch_cap`]
-/// (and therefore intentionally skipped by `collect_next_candidates` so an active in-flight
-/// [`SvnPrefetch`] for following files should be kept rather than discarded).
-pub(crate) fn is_oversized_for_prefetch(
-  repository: RepositoryId,
-  identity: &ContentIdentity,
-) -> bool {
-  crate::state::with_state(|state| {
-    let cap = half_batch_cap(state);
-    if cap == 0 {
-      return false;
-    }
-    state
-      .vcs_stores
-      .subversion_records(repository)
-      .and_then(|records| records.stored_len(identity))
-      .is_some_and(|len| len > cap)
-  })
-  .unwrap_or(false)
-}
-
 /// Returns whether `identity` of `repository` is already resident in RAM (in the green, content
 /// store, or `Pieces` cache/pinned table) and therefore needs no `StoreOwner` prefetch.
 pub(crate) fn is_resident_in(
@@ -803,13 +828,26 @@ fn plan_prefetch(
   (identities.len() > 1).then_some((disk, identities, batch_cap))
 }
 
+/// Planned and budget-reserved 1-deep double-buffered prefetch batch returned by
+/// [`plan_next_prefetch`].
+struct PlannedPrefetch {
+  /// Changeset store handle for the async `texts` fetch.
+  disk: slates_store::owner::StoreHandle,
+  /// Non-resident text identities in exact DFS traversal order.
+  identities: Vec<ContentIdentity>,
+  /// Total bytes reserved in `ShardBudget` and [`Pieces::inflight_bytes`].
+  total: u64,
+  /// Launch-time [`half_batch_cap`] recorded on [`SvnPrefetch`] for oversized-file checks.
+  batch_cap: u64,
+}
+
 /// Plans and reserves `ShardBudget` room for a 1-deep double-buffered next batch from `upcoming`
 /// within [`half_batch_cap`].
 fn plan_next_prefetch(
   state: &mut ShardState,
   repository: RepositoryId,
   upcoming: Vec<ContentIdentity>,
-) -> Option<(slates_store::owner::StoreHandle, Vec<ContentIdentity>, u64)> {
+) -> Option<PlannedPrefetch> {
   let disk = state.vcs_disk.clone()?;
   let ceiling = piece_cache_ceiling(state);
   let batch_cap = half_batch_cap(state);
@@ -826,7 +864,12 @@ fn plan_next_prefetch(
   {
     return None;
   }
-  Some((disk, identities, total))
+  Some(PlannedPrefetch {
+    disk,
+    identities,
+    total,
+    batch_cap,
+  })
 }
 
 /// Filters `upcoming` to a contiguous prefix of unique, stored, non-resident texts fitting within
@@ -2127,5 +2170,209 @@ mod tests {
       slates_svn::report::drive::UPCOMING_SCAN_CEILING,
       "prefetch_half_limits_in must cap max_items to UPCOMING_SCAN_CEILING on 4 KiB-page hosts"
     );
+  }
+
+  /// Helper: builds a minimal `SvnRecords` holding stored text lengths for `(id, len)` entries.
+  fn records_with_stored_lengths(entries: &[(ContentIdentity, u64)]) -> SvnRecords {
+    let uuid = slates_svn::dump::Uuid::parse(b"00000000-0000-4000-8000-00000000c201").unwrap();
+    let room = Room {
+      entries: 1 << 10,
+      bytes: 1 << 20,
+    };
+    let mut records = SvnRecords::new(uuid, b"2026-12-08T00:00:00.000000Z", room).unwrap();
+    let mut revision = crate::repository::svn_commit::tests::first();
+    for &(identity, len) in entries {
+      revision.stored.insert(identity, len);
+    }
+    let _ = records.take_texts(&mut revision);
+    let checked = records.check(revision).unwrap();
+    records.apply(checked).unwrap();
+    records
+  }
+
+  /// W12-E R2 P2 Blocker #1a (`piece_cache_cap` / `SvnPrefetch::is_oversized` with active
+  /// `inflight_bytes`): Do configure a `4 MiB` `ShardBudget` (`hold == 0`), capture launch-time
+  /// `batch_cap` on an active `SvnPrefetch` with `cached = 1_750_000` and `inflight = 1_750_000`,
+  /// and check `SvnPrefetch::is_oversized` for (1) a `400 KiB` file, (2) a file strictly larger
+  /// than launch `batch_cap`, and (3) that oversized file once an admission pressure hold collapses
+  /// `admittable()` to 0. Expect: `false` for `400 KiB`, `true` for `> launch batch_cap`, and
+  /// `false` under admission hold, with `half_batch_cap` remaining stable while `inflight` is live.
+  #[test]
+  fn prefetch_oversized_check_does_not_false_positive_while_inflight_is_active() {
+    let daemon = crate::daemon::audit_daemon_configured(|_| {});
+    let repo_id = RepositoryId { bytes: [0x21; 16] };
+    let id_400k = *blake3::hash(b"r2-file-400k").as_bytes();
+    let id_huge = *blake3::hash(b"r2-file-huge").as_bytes();
+    let len_400k = 400 * 1_024u64;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    crate::daemon::observe_first(&daemon, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        let (saved_budget, saved_slots, launch_cap, half_during, slot) =
+          crate::state::with_state(|state| {
+            let saved_slots = state.config.region.slots;
+            let min_slots = u32::try_from(
+              (4 * 1_024 * 1_024u64).div_ceil(state.config.copy_slice_bytes().max(1)),
+            )
+            .unwrap_or(u32::MAX);
+            state.config.region.slots = saved_slots.max(min_slots);
+            let saved_budget = core::mem::replace(
+              &mut state.store.budget,
+              slates_mem::budget::ShardBudget::new(4 * 1_024 * 1_024, 0),
+            );
+            let ceiling = piece_cache_ceiling(state);
+            assert!(
+              ceiling >= 4 * 1_024 * 1_024,
+              "non-vacuity: ceiling ({ceiling}) must be >= 4 MiB"
+            );
+            let id_cached = *blake3::hash(b"r2-cached-1750k").as_bytes();
+            let ShardState {
+              store, vcs_stores, ..
+            } = state;
+            assert!(vcs_stores.svn_pieces.insert_cached(
+              &mut store.budget,
+              (id_cached, 0),
+              vec![1u8; 1_750_000],
+              ceiling,
+            ));
+            let launch_cap = half_batch_cap(state);
+            let len_huge = launch_cap.saturating_add(1);
+            let records = records_with_stored_lengths(&[(id_400k, len_400k), (id_huge, len_huge)]);
+            state.vcs_stores.entries.insert(
+              repo_id,
+              super::super::RepositoryStore::Subversion(Box::new(super::super::SvnStore {
+                records: Some(records),
+                ..super::super::SvnStore::default()
+              })),
+            );
+            let ShardState {
+              store, vcs_stores, ..
+            } = state;
+            assert!(
+              vcs_stores
+                .svn_pieces
+                .reserve_inflight(&mut store.budget, 1_750_000, ceiling)
+            );
+            let half_during = half_batch_cap(state);
+            let slot = SvnPrefetch {
+              repository: repo_id,
+              batch_cap: launch_cap,
+              state: PrefetchState::Ready {
+                entries: Vec::new(),
+              },
+              lease: PrefetchLease {
+                reserved: 1_750_000,
+              },
+            };
+            (saved_budget, saved_slots, launch_cap, half_during, slot)
+          })
+          .unwrap();
+
+        let oversized_400k = slot.is_oversized(repo_id, &id_400k);
+        let oversized_huge = slot.is_oversized(repo_id, &id_huge);
+        let _ = crate::state::with_state(|state| {
+          let hold = state.store.budget.admittable().max(1);
+          state.store.budget.set_hold(hold);
+        });
+        let oversized_under_hold = slot.is_oversized(repo_id, &id_huge);
+        drop(slot);
+        let remaining_inflight = crate::state::with_state(|state| {
+          let inflight = state.vcs_stores.svn_pieces.inflight_bytes();
+          let ShardState {
+            store, vcs_stores, ..
+          } = state;
+          vcs_stores.svn_pieces.evict_to(&mut store.budget, 0);
+          vcs_stores.entries.remove(&repo_id);
+          store.budget = saved_budget;
+          state.config.region.slots = saved_slots;
+          inflight
+        })
+        .unwrap();
+        let _ = tx.send((
+          launch_cap,
+          half_during,
+          oversized_400k,
+          oversized_huge,
+          oversized_under_hold,
+          remaining_inflight,
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (launch_cap, half_during, oversized_400k, oversized_huge, oversized_under_hold, inflight) =
+      rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("oversized check task completed");
+    daemon.stop();
+    assert_eq!(launch_cap, 2 * 1_024 * 1_024);
+    assert!(
+      half_during > len_400k,
+      "half_batch_cap with live cached+inflight must reflect cache_budget_room, not raw admittable (got {half_during})"
+    );
+    assert!(
+      !oversized_400k,
+      "400 KiB file must not be falsely treated as oversized while inflight_bytes is live"
+    );
+    assert!(
+      oversized_huge,
+      "file strictly larger than launch batch_cap ({launch_cap} B) must be classified oversized"
+    );
+    assert!(
+      !oversized_under_hold,
+      "admission pressure hold with zero admittable must return false so active prefetch drops"
+    );
+    assert_eq!(
+      inflight, 0,
+      "dropping SvnPrefetch must release inflight_bytes"
+    );
+  }
+
+  /// W12-E R2 P2 Blocker #1b (`piece_cache_cap` Zeno collapse on tight `2 MiB` budget):
+  /// Do configure a `2 MiB` `ShardBudget` (`hold == 0`) and iteratively install `half_batch_cap`
+  /// batches via `install_prefetched` across 10 batches. Expect: `half_batch_cap` stays stable
+  /// (`>= 512 KiB`) across all 10 batches rather than collapsing geometrically toward 0.
+  #[test]
+  fn piece_cache_cap_does_not_zeno_collapse_across_iterative_prefetches_on_tight_budget() {
+    let daemon = crate::daemon::audit_daemon_configured(|_| {});
+    let caps = crate::daemon::observe_first(&daemon, |state| {
+      let saved_slots = state.config.region.slots;
+      let min_slots =
+        u32::try_from((4 * 1_024 * 1_024u64).div_ceil(state.config.copy_slice_bytes().max(1)))
+          .unwrap_or(u32::MAX);
+      state.config.region.slots = saved_slots.max(min_slots);
+      let saved_budget = core::mem::replace(
+        &mut state.store.budget,
+        slates_mem::budget::ShardBudget::new(2 * 1_024 * 1_024, 0),
+      );
+      assert!(
+        state.store.budget.capacity() <= piece_cache_ceiling(state),
+        "non-vacuity: tight 2 MiB budget must be <= piece_cache_ceiling"
+      );
+      let mut observed = Vec::new();
+      for batch_idx in 0u32..10 {
+        let cap = half_batch_cap(state);
+        observed.push(cap);
+        let id = *blake3::hash(&batch_idx.to_le_bytes()).as_bytes();
+        let size = usize::try_from(cap).unwrap();
+        if size > 0 {
+          let added = install_prefetched(state, vec![(id, vec![0x5Au8; size])]);
+          assert_eq!(added, 1, "batch {batch_idx} of {size} B must install");
+        }
+      }
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      vcs_stores.svn_pieces.evict_to(&mut store.budget, 0);
+      store.budget = saved_budget;
+      state.config.region.slots = saved_slots;
+      observed
+    });
+    daemon.stop();
+    let floor = 512 * 1_024u64;
+    for (idx, &cap) in caps.iter().enumerate() {
+      assert!(
+        cap >= floor,
+        "batch {idx} half_batch_cap collapsed to {cap} B (< {floor} B); caps={caps:?}"
+      );
+    }
   }
 }

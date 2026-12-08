@@ -444,12 +444,22 @@ impl DiffCursor {
   }
 }
 
-/// Returns the rightmost path key held anywhere under committed node `handle`.
-fn last_key_of(store: &impl MapRead, mut handle: u32) -> Option<u32> {
+/// Returns the rightmost path key held anywhere under committed node `handle` at exact subtree
+/// `height` (`0` for a leaf), returning `None` if the chain violates `height` (e.g. a corrupt
+/// rightmost cycle).
+fn last_key_of(store: &impl MapRead, mut handle: u32, mut height: u8) -> Option<u32> {
   loop {
     match store.map_node(handle)? {
-      NodeRef::Inner(children) => handle = children.last()?.1,
-      NodeRef::Leaf(entries) => return entries.last().map(|&(key, _)| key),
+      NodeRef::Inner(children) => {
+        height = height.checked_sub(1)?;
+        handle = children.last()?.1;
+      }
+      NodeRef::Leaf(entries) => {
+        if height != 0 {
+          return None;
+        }
+        return entries.last().map(|&(key, _)| key);
+      }
     }
   }
 }
@@ -465,7 +475,7 @@ fn try_skip_shared(
     return Some(None);
   };
   if sf == tf {
-    let end = last_key_of(store, sf.handle)?;
+    let end = last_key_of(store, sf.handle, sf.height)?;
     source.stack.pop();
     target.stack.pop();
     return Some(Some(end));
@@ -494,7 +504,7 @@ fn try_skip_child_handles(
   if let (Some((slen, sh)), Some((tlen, th))) = (s_child, t_child)
     && sh == th
   {
-    let end = last_key_of(store, sh)?;
+    let end = last_key_of(store, sh, sf.height.checked_sub(1)?)?;
     source.advance_top(slen);
     target.advance_top(tlen);
     return Some(Some(end));
@@ -503,7 +513,7 @@ fn try_skip_child_handles(
     && tf.next_idx == 0
     && sh == tf.handle
   {
-    let end = last_key_of(store, tf.handle)?;
+    let end = last_key_of(store, tf.handle, tf.height)?;
     source.advance_top(slen);
     target.stack.pop();
     return Some(Some(end));
@@ -512,7 +522,7 @@ fn try_skip_child_handles(
     && sf.next_idx == 0
     && th == sf.handle
   {
-    let end = last_key_of(store, sf.handle)?;
+    let end = last_key_of(store, sf.handle, sf.height)?;
     target.advance_top(tlen);
     source.stack.pop();
     return Some(Some(end));

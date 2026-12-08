@@ -1107,7 +1107,7 @@ async fn fetch_piece(
 /// Satisfies an offset-0 miss either by harvesting an overlapped 1-deep double-buffered batch
 /// containing `wanted.text` or (when no matching prefetch is active) by discarding any diverged
 /// prefetch slot and batch-prefetching the half-ceiling batch starting at `wanted`. Keeps a
-/// non-matching slot only when `wanted.text` is individually oversized (`> half_batch_cap`) and
+/// non-matching slot only when `wanted.text` is individually oversized (`> slot.batch_cap`) and
 /// was intentionally skipped by `collect_next_candidates`.
 async fn satisfy_offset_zero_prefetch(
   repository: RepositoryId,
@@ -1124,12 +1124,13 @@ async fn satisfy_offset_zero_prefetch(
     }
     return;
   }
-  if prefetch.is_some() {
-    if crate::vcs_store::svn_texts::is_oversized_for_prefetch(repository, &wanted.text) {
-      return;
-    }
-    *prefetch = None;
+  if prefetch
+    .as_ref()
+    .is_some_and(|slot| slot.is_oversized(repository, &wanted.text))
+  {
+    return;
   }
+  *prefetch = None;
   let upcoming = collect_upcoming_non_resident(repository, conversation);
   if !upcoming.is_empty() {
     crate::vcs_store::svn_texts::prefetch_batch(repository, wanted, upcoming).await;

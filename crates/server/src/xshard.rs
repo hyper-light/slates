@@ -929,6 +929,15 @@ pub async fn call_in_shard_time_given_room<T: Send + 'static>(
     return state::with_state(work);
   }
   let id = register();
+  // Bind the registration to its drop guard before awaiting control-channel room (matching
+  // `task_on`), so cancelling this future while suspended in `given_room_in_shard_time` still
+  // removes `id` from thread-local `PENDING`.
+  let call: CrossShardCall<T> = CrossShardCall {
+    target: shard,
+    id: Some(id),
+    ready: None,
+    _thread: PhantomData,
+  };
   let task = SpawnRequest::new(
     Box::pin(async move {
       let result = state::with_state(work);
@@ -943,16 +952,9 @@ pub async fn call_in_shard_time_given_room<T: Send + 'static>(
     None,
   );
   if !given_room_in_shard_time(shard, Control::Spawn(Box::new(task)), budget_ns).await {
-    forget(id);
     return None;
   }
   // The target delivers what `state::with_state` answered, an `Option<T>`, which the call's future reads as such.
-  let call: CrossShardCall<T> = CrossShardCall {
-    target: shard,
-    id: Some(id),
-    ready: None,
-    _thread: PhantomData,
-  };
   within_shard_time(call, budget_ns).await
 }
 
@@ -2505,6 +2507,65 @@ mod tests {
     rx.recv_timeout(std::time::Duration::from_secs(15))
       .expect("scatter test completed");
     daemon.stop();
+  }
+
+  /// W12-E R2 P2 Blocker #2 (`call_in_shard_time_given_room` cancel-drop hygiene): Do fill a
+  /// stand-in target shard's control channel to capacity (`ControlFull`), poll
+  /// `call_in_shard_time_given_room` once (`Poll::Pending`), drop the future immediately, and
+  /// inspect thread-local `PENDING`. Expect: `PENDING` has 1 entry while suspended and 0 entries
+  /// after drop (zero leaked `PENDING` slots on cancellation).
+  #[test]
+  fn dropping_call_in_shard_time_given_room_while_waiting_for_room_leaks_zero_pending() {
+    let daemon = crate::daemon::audit_daemon();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (registration, receiver) = crate::daemon::observe_first(&daemon, move |state| {
+      let origin = state.shard;
+      let (registration, receiver) = registry::register(
+        4,
+        1,
+        registry::RegisterKick::Kick(slates_rt::driver::Kick::none()),
+      )
+      .unwrap();
+      let target = registration.shard();
+      let filler = SpawnRequest::new(Box::pin(async {}), None);
+      registry::send_control(target, Control::Spawn(Box::new(filler))).unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        let before = PENDING.with(|m| m.borrow().len());
+        let mut fut = Box::pin(call_in_shard_time_given_room(
+          origin,
+          target,
+          |_| 1u8,
+          REPLY_ROOM_NS,
+        ));
+        let first_poll = core::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+        let during = PENDING.with(|m| m.borrow().len());
+        drop(fut);
+        let after = PENDING.with(|m| m.borrow().len());
+        let _ = tx.send((first_poll.is_pending(), before, during, after));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+      (registration, receiver)
+    });
+    let (was_pending, before, during, after) = rx
+      .recv_timeout(std::time::Duration::from_secs(10))
+      .expect("cancel-drop test task completed");
+    drop(receiver);
+    drop(registration);
+    daemon.stop();
+    assert!(
+      was_pending,
+      "non-vacuity: call_in_shard_time_given_room must suspend when target control channel is full"
+    );
+    assert_eq!(
+      during,
+      before + 1,
+      "non-vacuity: suspended call must hold one PENDING registration"
+    );
+    assert_eq!(
+      after, before,
+      "dropping call_in_shard_time_given_room while waiting for room must remove its PENDING entry"
+    );
   }
 }
 
