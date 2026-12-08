@@ -2539,6 +2539,24 @@ impl SealedPush {
     Err(GitRefused::Unlanded)
   }
 
+  /// Restores any uncommitted non-delete moves from a refused `push_sealed` attempt back into
+  /// `self.prepared` so per-ref fallback retains pre-admitted moves without synchronous re-walks.
+  pub(crate) fn restore_uncommitted_prepared(&mut self) {
+    let uncommitted = core::mem::take(&mut self.moves);
+    self.keyed.clear();
+    restore_prepared(&mut self.prepared, uncommitted);
+  }
+
+  /// Non-vacuity check: whether `self.prepared` currently retains a pre-admitted move targeting
+  /// `to` (used by fallback retention tests).
+  #[cfg(test)]
+  pub(crate) fn has_prepared_for(&self, to: ObjectId) -> bool {
+    self
+      .prepared
+      .iter()
+      .any(|admitted| admitted.to() == Some(to))
+  }
+
   /// Admits `moves` (each a green's key, its version once the entry moves it, and its new head) in place of any
   /// admitted before, against the store as it is now: what one append commits. The admission walks the push's trees
   /// and tags within the room lent for it ([`lent_to_read`]). Refused, the push keeps what it holds.
@@ -2548,28 +2566,11 @@ impl SealedPush {
     moves: Vec<RecordedMove>,
   ) -> Result<(), GitRefused> {
     let _foreground = foreground_turn();
+    self.restore_uncommitted_prepared();
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
     let admitted = lent_to_read(stores, |stores| {
       let (content, store) = stores.git_ref(repository).ok_or(GitRefused::NoStore)?;
-      moves
-        .iter()
-        .map(|(green, _, head)| {
-          let taken = head.and_then(|to| {
-            let current = store.repository.current_head(*green);
-            let at = prepared
-              .iter()
-              .position(|admitted| admitted.to() == Some(to) && admitted.from_head() == current)?;
-            Some(prepared.swap_remove(at).of_green(*green))
-          });
-          match taken {
-            Some(admitted) => Ok(admitted),
-            None => store
-              .repository
-              .admit(content, push, *green, *head)
-              .map_err(GitRefused::Store),
-          }
-        })
-        .collect::<Result<Vec<Move>, GitRefused>>()
+      admit_moves_preserving_prepared((content, store, push), prepared, &moves)
     })?;
     self.moves = admitted;
     self.keyed = moves;
@@ -2710,6 +2711,50 @@ impl SealedPush {
       (Err(_), _) => true,
     }
   }
+}
+
+/// Restores uncommitted non-delete moves back into `prepared`, deduplicating by `(to, from_head)`
+/// so a refused `push_sealed` or partial [`SealedPush::admit`] never drops pre-admitted moves.
+fn restore_prepared(prepared: &mut Vec<Move>, moves: Vec<Move>) {
+  for admitted in moves {
+    if admitted.to().is_some()
+      && !prepared
+        .iter()
+        .any(|kept| kept.to() == admitted.to() && kept.from_head() == admitted.from_head())
+    {
+      prepared.push(admitted);
+    }
+  }
+}
+
+/// Admits every move in `moves`, consuming matching pre-admitted entries from `prepared` and
+/// restoring all taken entries if any later move fails admission.
+fn admit_moves_preserving_prepared(
+  (content, store, push): (&ContentStore, &GitStore, &Push),
+  prepared: &mut Vec<Move>,
+  moves: &[RecordedMove],
+) -> Result<Vec<Move>, GitRefused> {
+  let mut admitted = Vec::with_capacity(moves.len());
+  for &(green, _, head) in moves {
+    let taken = head.and_then(|to| {
+      let current = store.repository.current_head(green);
+      let at = prepared
+        .iter()
+        .position(|entry| entry.to() == Some(to) && entry.from_head() == current)?;
+      Some(prepared.swap_remove(at).of_green(green))
+    });
+    match taken {
+      Some(entry) => admitted.push(entry),
+      None => match store.repository.admit(content, push, green, head) {
+        Ok(entry) => admitted.push(entry),
+        Err(err) => {
+          restore_prepared(prepared, admitted);
+          return Err(GitRefused::Store(err));
+        }
+      },
+    }
+  }
+  Ok(admitted)
 }
 
 /// One lent restage unit turn for [`SealedPush::restage_turn`]: starts or resumes `staging` for
@@ -3334,6 +3379,8 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
       (&sealed.moves, &sealed.keyed),
     )
   })?;
+  sealed.moves.clear();
+  sealed.keyed.clear();
   sealed.objects = RecordWriter::default();
   sealed.homed_committed();
   settle_landings_sliced(state, repository);

@@ -174,10 +174,32 @@ pub(super) enum StealStop {
   OthersWaiting,
 }
 
+/// Moves every real [`slates_git::Hold`] out of `groups` onto the owner shard, replacing each
+/// remote task's hold with a zero-byte stub so early [`GitVerifyPool::clear_and_release`] can
+/// release 100% of in-flight admission bytes immediately even while remote workers execute.
+fn detach_group_holds(groups: &mut [VerifyGroup]) -> Vec<Vec<slates_git::Hold>> {
+  let mut zero = Admission::new(0);
+  groups
+    .iter_mut()
+    .map(|group| {
+      let mut holds = Vec::with_capacity(group.objects.len());
+      for object in &mut group.objects {
+        if let Ok(stub) = zero.hold(0) {
+          holds.push(core::mem::replace(&mut object.hold, stub));
+        }
+      }
+      holds
+    })
+    .collect()
+}
+
 /// Reassembly buffer for one queued verification batch in exact pack order.
 struct QueuedBatch {
   seq: u64,
   slots: Vec<Option<VerifiedGroup>>,
+  /// Owner-shard admission holds detached from remote groups before cross-shard dispatch, indexed
+  /// by `group_idx` and restored into each `VerifiedGroup` on completion.
+  holds: Vec<Vec<slates_git::Hold>>,
   remaining: usize,
   origin_groups: u64,
   local_tasks: Vec<(usize, VerifyGroup)>,
@@ -193,6 +215,7 @@ impl QueuedBatch {
   fn new(
     seq: u64,
     len: usize,
+    holds: Vec<Vec<slates_git::Hold>>,
     local_tasks: Vec<(usize, VerifyGroup)>,
     (single_shard, has_shadow): (bool, bool),
     (bytes, window, quantum_ns): (u64, u64, u64),
@@ -202,6 +225,7 @@ impl QueuedBatch {
     Self {
       seq,
       slots,
+      holds,
       remaining: len,
       origin_groups: 0,
       local_tasks,
@@ -213,11 +237,18 @@ impl QueuedBatch {
     }
   }
 
-  /// Stores one verified group at its exact pack-order slot.
-  fn place(&mut self, group_idx: usize, verified: VerifiedGroup) {
+  /// Stores one verified group at its exact pack-order slot, restoring its detached owner-shard
+  /// admission holds when present.
+  fn place(&mut self, group_idx: usize, mut verified: VerifiedGroup) {
     if let Some(slot) = self.slots.get_mut(group_idx)
       && slot.is_none()
     {
+      if let Some(group_holds) = self.holds.get_mut(group_idx) {
+        let taken = core::mem::take(group_holds);
+        for (item, hold) in verified.items.iter_mut().zip(taken) {
+          item.hold = hold;
+        }
+      }
       *slot = Some(verified);
       self.remaining = self.remaining.saturating_sub(1);
     }
@@ -236,6 +267,11 @@ impl QueuedBatch {
 
   /// Releases all admission holds still held inside this batch on error or teardown.
   fn release_all(self, admission: &mut Admission) {
+    for group_holds in self.holds {
+      for hold in group_holds {
+        admission.release(hold);
+      }
+    }
     for (_, group) in self.local_tasks {
       release_unverified_group(group, admission);
     }
@@ -479,11 +515,18 @@ impl GitVerifyPool {
   pub(super) fn shutdown(&mut self) {
     self.workers.clear();
     self.out_rx = None;
+    self.initialized = false;
   }
 
-  /// Releases every admission hold carried by queued batches and pending tasks, then shuts down
-  /// all persistent remote workers.
+  /// Drains ready completions, releases every admission hold carried by queued batches (including
+  /// detached holds for tasks already in remote worker channels or executing remotely) and pending
+  /// tasks, then shuts down all persistent remote workers.
   pub(super) fn clear_and_release(&mut self, admission: &mut Admission) {
+    if let Some(out_rx) = self.out_rx.as_mut() {
+      while let Ok(Some(done)) = out_rx.try_recv() {
+        release_verified_group(done.verified, admission);
+      }
+    }
     while let Some(task) = self.pending_tasks.pop_front() {
       release_unverified_group(task.group, admission);
     }
@@ -564,6 +607,7 @@ impl GitVerifyPool {
       self.batches.push_back(QueuedBatch::new(
         seq,
         len,
+        Vec::new(),
         local_tasks,
         (!self.has_remote_workers(), has_shadow),
         (batch_bytes, meta.window_budget, meta.quantum_ns),
@@ -571,11 +615,13 @@ impl GitVerifyPool {
       return Ok(false);
     }
     let slice_cap = compute_verify_group_bytes(meta.group_bytes, batch_bytes, self.workers.len());
-    let groups = group_unverified(raw, meta.format, meta.room, slice_cap);
+    let mut groups = group_unverified(raw, meta.format, meta.room, slice_cap);
+    let holds = detach_group_holds(&mut groups);
     let len = groups.len();
     self.batches.push_back(QueuedBatch::new(
       seq,
       len,
+      holds,
       Vec::new(),
       (false, has_shadow),
       (batch_bytes, meta.window_budget, meta.quantum_ns),
@@ -900,9 +946,10 @@ impl GitVerifyPool {
 
   /// Queues a batch directly into `self.pending_tasks` without pumping workers (for deterministic
   /// stealing unit tests).
-  pub(super) fn push_test_batch(&mut self, groups: Vec<VerifyGroup>) -> u64 {
+  pub(super) fn push_test_batch(&mut self, mut groups: Vec<VerifyGroup>) -> u64 {
     let seq = self.next_seq;
     self.next_seq = self.next_seq.saturating_add(1);
+    let holds = detach_group_holds(&mut groups);
     let len = groups.len();
     let bytes = groups
       .iter()
@@ -910,6 +957,7 @@ impl GitVerifyPool {
     self.batches.push_back(QueuedBatch::new(
       seq,
       len,
+      holds,
       Vec::new(),
       (false, false),
       (bytes, bytes.max(1), self.quantum_ns),

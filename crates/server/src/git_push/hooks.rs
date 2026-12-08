@@ -518,6 +518,7 @@ fn admitted<P>(
     // The policy's check alone judges nothing ahead.
     ahead: &mut super::JudgedAhead::new(),
     non_atomic_batch: &mut super::NonAtomicBatch::default(),
+    batch_admission_cap: u64::MAX,
     policy_checked: &mut None,
     create_prepared: &mut None,
     last_df_clean: core::cell::RefCell::new(None),

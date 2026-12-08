@@ -2692,6 +2692,7 @@ impl Judging {
         door: &mut self.door,
         ahead: &mut self.ahead,
         non_atomic_batch: &mut self.non_atomic_batch,
+        batch_admission_cap: u64::MAX,
         policy_checked: &mut self.policy_checked,
         create_prepared: &mut self.create_prepared,
         last_df_clean: core::cell::RefCell::new(None),
@@ -8796,6 +8797,10 @@ fn step_direct_server_judge(
     create_prepared,
     ..
   } = decision;
+  let batch_admission_cap = push
+    .admission
+    .left()
+    .saturating_add(non_atomic_batch.active_buffer_bytes());
   let inner = super::ServerJudge {
     state,
     push: sealed,
@@ -8813,6 +8818,7 @@ fn step_direct_server_judge(
     door,
     ahead,
     non_atomic_batch,
+    batch_admission_cap,
     policy_checked,
     create_prepared,
     last_df_clean: core::cell::RefCell::new(None),
@@ -8975,6 +8981,7 @@ async fn assert_server_judge_fails_closed_without_git_store(repository: Reposito
         door,
         ahead,
         non_atomic_batch,
+        batch_admission_cap: u64::MAX,
         policy_checked,
         create_prepared,
         last_df_clean: core::cell::RefCell::new(None),
@@ -9592,6 +9599,7 @@ fn t_rt_git_push_sees_pool_admittable_room_when_local_arena_full() {
     decision.flush_non_atomic(
       state,
       (&ff_push.principal, ff_push.session.hidden(), &ff_push.waits),
+      &mut ff_push.admission,
     );
     decision.sealed.abandon(state);
     state.store.budget.credit_retention(local_room);
@@ -9734,6 +9742,7 @@ fn t_rt_git_push_admitted_does_not_leak_shared_waiting() {
         door,
         ahead,
         non_atomic_batch,
+        batch_admission_cap: u64::MAX,
         policy_checked,
         create_prepared,
         last_df_clean: core::cell::RefCell::new(None),
@@ -11245,6 +11254,63 @@ fn w7_in_flight_shadow_resolves_cross_batch_ofs_deltas_inline_and_drops_before_s
   assert_single_shard_pipelined_parity(req, &built.files);
 }
 
+/// Sub-case (d) of `w7_steal_tail_breaks_at_step_ceiling_deadline`: `verify_worker_ceiling_ns`
+/// stays strictly positive and capped at `STEP_QUANTUM_CEILING_NS`.
+fn assert_worker_ceiling_capped_to_step_quantum() {
+  let ceiling = super::verify_pool::verify_worker_ceiling_ns(Some(u64::MAX), u64::MAX);
+  assert!(
+    ceiling <= crate::config::STEP_QUANTUM_CEILING_NS && ceiling > 0,
+    "worker ceiling must be positive and <= STEP_QUANTUM_CEILING_NS (got {ceiling})"
+  );
+}
+
+/// Sub-case (a) of `w7_steal_tail_breaks_at_step_ceiling_deadline`: exhausted ceiling (`0 ns`)
+/// breaks after strictly 1 stolen group with `StealStop::HitCeiling`.
+fn assert_steal_breaks_at_exhausted_ceiling(admission: &mut slates_git::Admission) {
+  use super::verify_pool::StealStop;
+
+  let (mut pool, mut rxs, _out) = make_manual_verify_pool(1, 1024);
+  assert_eq!(pool.worker_count(), 1);
+  pool.push_test_batch(make_test_verify_groups(8, 64, admission));
+  assert!(pool.test_pump());
+  assert_eq!(pool.pending_tasks_len(), 6);
+  let res = pool.steal_front_turn(0, || 100, || false);
+  assert_eq!(res, Some((1, StealStop::HitCeiling)));
+  assert_eq!(pool.pending_tasks_len(), 5);
+  for rx in &mut rxs {
+    while let Ok(Some(task)) = rx.try_recv() {
+      super::verify_pool::release_unverified_group(task.group, admission);
+    }
+  }
+  pool.clear_and_release(admission);
+}
+
+/// Sub-case (b) of `w7_steal_tail_breaks_at_step_ceiling_deadline`: `others_waiting() == true`
+/// steals 0 groups with `StealStop::OthersWaiting` so the caller parks event-driven on `out_rx`.
+fn assert_steal_yields_when_others_waiting(admission: &mut slates_git::Admission) {
+  use super::verify_pool::StealStop;
+
+  let (mut pool, _rxs, _out) = make_manual_verify_pool(1, 1024);
+  pool.push_test_batch(make_test_verify_groups(4, 64, admission));
+  let res = pool.steal_front_turn(u64::MAX, || 0, || true);
+  assert_eq!(res, Some((0, StealStop::OthersWaiting)));
+  assert_eq!(pool.pending_tasks_len(), 4);
+  pool.clear_and_release(admission);
+}
+
+/// Sub-case (c) of `w7_steal_tail_breaks_at_step_ceiling_deadline`: single-item weight cap skips
+/// oversized groups on the owner shard with `StealStop::Exhausted`.
+fn assert_steal_skips_oversized_groups(admission: &mut slates_git::Admission) {
+  use super::verify_pool::StealStop;
+
+  let (mut pool, _rxs, _out) = make_manual_verify_pool(1, 32);
+  pool.push_test_batch(make_test_verify_groups(3, 64, admission));
+  let res = pool.steal_front_turn(u64::MAX, || 0, || false);
+  assert_eq!(res, Some((0, StealStop::Exhausted)));
+  assert_eq!(pool.pending_tasks_len(), 3);
+  pool.clear_and_release(admission);
+}
+
 /// R9 cooperative-deadline, `OthersWaiting`, and single-item weight-cap gate on
 /// [`super::verify_pool::GitVerifyPool::steal_front_turn`]:
 /// Do: (a) run `steal_front_turn` with 6 pending groups and an exhausted ceiling (`0 ns`);
@@ -11258,46 +11324,11 @@ fn w7_in_flight_shadow_resolves_cross_batch_ofs_deltas_inline_and_drops_before_s
 /// (d) `verify_worker_ceiling_ns <= STEP_QUANTUM_CEILING_NS`.
 #[test]
 fn w7_steal_tail_breaks_at_step_ceiling_deadline() {
-  use super::verify_pool::{StealStop, verify_worker_ceiling_ns};
-
-  let ceiling = verify_worker_ceiling_ns(Some(u64::MAX), u64::MAX);
-  assert!(
-    ceiling <= crate::config::STEP_QUANTUM_CEILING_NS && ceiling > 0,
-    "worker ceiling must be positive and <= STEP_QUANTUM_CEILING_NS (got {ceiling})"
-  );
-
+  assert_worker_ceiling_capped_to_step_quantum();
   let mut admission = slates_git::Admission::new(1 << 20);
-  // (a) Exhausted ceiling -> breaks after strictly 1 stolen group (leaving 5 pending after pumping 2).
-  let (mut pool_a, mut rxs_a, _out_a) = make_manual_verify_pool(1, 1024);
-  assert_eq!(pool_a.worker_count(), 1);
-  pool_a.push_test_batch(make_test_verify_groups(8, 64, &mut admission));
-  assert!(pool_a.test_pump());
-  assert_eq!(pool_a.pending_tasks_len(), 6);
-  let res_a = pool_a.steal_front_turn(0, || 100, || false);
-  assert_eq!(res_a, Some((1, StealStop::HitCeiling)));
-  assert_eq!(pool_a.pending_tasks_len(), 5);
-  for rx in &mut rxs_a {
-    while let Ok(Some(task)) = rx.try_recv() {
-      super::verify_pool::release_unverified_group(task.group, &mut admission);
-    }
-  }
-  pool_a.clear_and_release(&mut admission);
-
-  // (b) OthersWaiting -> steals 0 groups so caller parks event-driven on out_rx.
-  let (mut pool_b, _rxs_b, _out_b) = make_manual_verify_pool(1, 1024);
-  pool_b.push_test_batch(make_test_verify_groups(4, 64, &mut admission));
-  let res_b = pool_b.steal_front_turn(u64::MAX, || 0, || true);
-  assert_eq!(res_b, Some((0, StealStop::OthersWaiting)));
-  assert_eq!(pool_b.pending_tasks_len(), 4);
-  pool_b.clear_and_release(&mut admission);
-
-  // (c) Single-item weight cap -> oversized group skipped on owner shard.
-  let (mut pool_c, _rxs_c, _out_c) = make_manual_verify_pool(1, 32);
-  pool_c.push_test_batch(make_test_verify_groups(3, 64, &mut admission));
-  let res_c = pool_c.steal_front_turn(u64::MAX, || 0, || false);
-  assert_eq!(res_c, Some((0, StealStop::Exhausted)));
-  assert_eq!(pool_c.pending_tasks_len(), 3);
-  pool_c.clear_and_release(&mut admission);
+  assert_steal_breaks_at_exhausted_ceiling(&mut admission);
+  assert_steal_yields_when_others_waiting(&mut admission);
+  assert_steal_skips_oversized_groups(&mut admission);
   assert_eq!(admission.left(), 1 << 20);
 }
 
@@ -11486,7 +11517,7 @@ fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
       CAPABILITIES,
       empty_pack(),
     );
-    let (push_1, mut dec_1) = on_state(|state| {
+    let (mut push_1, mut dec_1) = on_state(|state| {
       let (_, mut push_1) = started(state, repo);
       push_1.input(state, &req_1).unwrap();
       push_1.end(state).unwrap();
@@ -11506,10 +11537,14 @@ fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
       dec_1.flush_non_atomic(
         state,
         (&push_1.principal, push_1.session.hidden(), &push_1.waits),
+        &mut push_1.admission,
       );
       dec_1.ahead.give_back(state);
       dec_1.sealed.abandon(state);
-      let late = core::mem::take(&mut dec_1.non_atomic_batch.late_declined);
+      let late = dec_1.non_atomic_batch.take_late_declined();
+      dec_1
+        .non_atomic_batch
+        .release_admission(&mut push_1.admission);
       let mut received = dec_1.deciding.received();
       super::apply_late_declined(&mut received, late);
       let fallbacks = state
@@ -11673,4 +11708,396 @@ fn w10_verify_pool_mid_flight_drop_corrupt_pack_and_shard_counts() {
     corrupt_files.is_empty(),
     "corrupt pack must leave main empty"
   );
+}
+
+/// Wave-10 R1 Blocker #2 gate (phantom-ref D/F poisoning):
+/// Do: seed `main` at `FIRST`, then send one non-atomic push creating BOTH a valid ~4,200-char
+/// git ref `refs/heads/foo/<21*200 x>` (exceeding `verbs::longest_name()`) and its sibling parent
+/// `refs/heads/foo`.
+/// Expect: the overly long descendant is declined immediately before `applied_refs` records it,
+/// `refs/heads/foo` commits `ok`, and `foo` is bound in the repository.
+#[test]
+fn w10_r1_phantom_df_long_ref_does_not_poison_valid_sibling() {
+  on_stored_shard_awaited(["w10-r1-df"], |[repo]| async move {
+    let seed = request(
+      &[("", FIRST, b"refs/heads/main")],
+      CAPABILITIES,
+      pack_of(scenario!("create").request),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+    let long_tail = vec!["x".repeat(200); 21].join("/");
+    let long_ref = format!("refs/heads/foo/{long_tail}");
+    let push_req = request(
+      &[
+        ("", FIRST, long_ref.as_bytes()),
+        ("", FIRST, b"refs/heads/foo"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let rec = pushed_awaited(repo, &push_req).await;
+    let got = reasons(&rec);
+    assert_ne!(got.first().map(Vec::as_slice), Some(b"ok".as_slice()));
+    assert_eq!(got.get(1).map(Vec::as_slice), Some(b"ok".as_slice()));
+    let (foo_bound, long_bound) = on_state(|state| {
+      (
+        bound(state, repo, "foo"),
+        bound(state, repo, &format!("foo/{long_tail}")),
+      )
+    });
+    assert!(foo_bound, "valid sibling refs/heads/foo must commit");
+    assert!(!long_bound, "invalid long descendant must stay unbound");
+  });
+}
+
+/// Wave-10 R1 Blocker #3 gate (`Update -> Create` A-850/A-753 base sharing):
+/// Do: seed `main` at `FIRST` (materialized at version 1), then push `UPDATE refs/heads/main`
+/// (`FIRST -> SECOND`) alongside `CREATE refs/tags/v2` (`"" -> SECOND`) with `SECOND`'s pack in
+/// one non-atomic push.
+/// Expect: both refs succeed `ok`, `main` flushes before `v2` (never batched into one multi-ref
+/// commit), and `v2`'s lineage origin branches directly from `(main, version 2)`.
+#[test]
+fn w10_r1_update_then_create_flushes_for_a850_base_sharing() {
+  on_stored_shard_awaited(["w10-r1-a850"], |[repo]| async move {
+    let seed = request(
+      &[("", FIRST, b"refs/heads/main")],
+      CAPABILITIES,
+      pack_of(scenario!("create").request),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+    let (main_green, before_commits, before_refs) = on_state(|state| {
+      let main_green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repo, "main")
+        .expect("main");
+      crate::green_ready::made_now(state, main_green);
+      (
+        main_green,
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_COMMITS)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_REFS)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+    let req = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/main"),
+        ("", SECOND, b"refs/tags/v2"),
+      ],
+      CAPABILITIES,
+      pack_of(scenario!("update").request),
+    );
+    let rec = pushed_awaited(repo, &req).await;
+    assert_eq!(reasons(&rec), vec![b"ok".to_vec(), b"ok".to_vec()]);
+    let (batch_commits, batch_refs, v2_origin) = on_state(|state| {
+      let repos = state.db.partition().repositories();
+      let v2_green = repos.branch(repo, "refs/tags/v2").expect("v2");
+      let origin = repos.member(v2_green).map(|m| m.origin);
+      (
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_COMMITS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before_commits),
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_REFS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before_refs),
+        origin,
+      )
+    });
+    assert_eq!(
+      (batch_commits, batch_refs),
+      (0, 0),
+      "uncommitted Update bringing new commit SECOND must flush before Create v2"
+    );
+    assert_eq!(
+      v2_origin,
+      Some(slates_db::catalog::MemberOrigin::Branch {
+        from: main_green,
+        version: 2,
+      }),
+      "v2 must branch from (main, version 2) via A-850/A-753 holding_head"
+    );
+  });
+}
+
+/// Wave-10 R1 Blocker #1 gate (adaptive quantum pacing + kind reset + multi-batch create/delete
+/// commits with Admission release):
+/// Do: (a) drive `NonAtomicBatch::record_commit_timing` and `note_kind` through fast, slow, and
+/// over-ceiling timings; (b) push 18 non-atomic tag creates then 18 non-atomic tag deletes on a
+/// stored shard.
+/// Expect: (a) batch limit ramps up smoothly (`<= 2x` per flush), shrinks immediately when over
+/// target/ceiling, and resets to `initial_batch_limit()` on kind transitions; (b) all 18 creates
+/// and all 18 deletes succeed across quantum-bounded batches without leaking `Admission` holds.
+#[test]
+fn w10_r1_non_atomic_batch_adaptive_quantum_pacing_and_kind_reset() {
+  let init = super::initial_batch_limit();
+  let mut batch = super::NonAtomicBatch::default();
+  assert_eq!(batch.effective_limit(), init);
+  batch.note_kind(super::BatchKind::CreateDeferred);
+  batch.record_commit_timing(init, 50_000);
+  let ramped = batch.effective_limit();
+  assert_eq!(ramped, init.saturating_mul(2));
+  batch.record_commit_timing(ramped, crate::config::STEP_QUANTUM_CEILING_NS + 100_000);
+  assert!(batch.effective_limit() <= ramped / 2);
+  batch.record_commit_timing(batch.effective_limit(), 20_000);
+  let before_switch = batch.effective_limit();
+  batch.note_kind(super::BatchKind::Delete);
+  assert!(batch.effective_limit() <= init.min(before_switch.max(init)));
+
+  on_stored_shard_awaited(["w10-r1-pace"], |[repo]| async move {
+    let seed = request(
+      &[("", FIRST, b"refs/heads/main")],
+      CAPABILITIES,
+      pack_of(scenario!("create").request),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+    let tags: Vec<String> = (0..18).map(|idx| format!("refs/tags/p{idx:02}")).collect();
+    let create_cmds: Vec<(&str, &str, &[u8])> =
+      tags.iter().map(|t| ("", FIRST, t.as_bytes())).collect();
+    let create_rec = pushed_awaited(repo, &request(&create_cmds, CAPABILITIES, empty_pack())).await;
+    assert_eq!(reasons(&create_rec), vec![b"ok".to_vec(); 18]);
+    let delete_cmds: Vec<(&str, &str, &[u8])> =
+      tags.iter().map(|t| (FIRST, "", t.as_bytes())).collect();
+    let delete_rec = pushed_awaited(repo, &request(&delete_cmds, CAPABILITIES, empty_pack())).await;
+    assert_eq!(reasons(&delete_rec), vec![b"ok".to_vec(); 18]);
+    let remaining: usize = on_state(|state| {
+      tags
+        .iter()
+        .filter(|t| bound(state, repo, t.as_str()))
+        .count()
+    });
+    assert_eq!(remaining, 0);
+  });
+}
+
+/// Wave-10 R1 P3/P5 gate (`GitVerifyPool::clear_and_release` in-flight hold reclamation +
+/// `shutdown()` resetting `initialized`):
+/// Do: pump 2 groups into a manual worker's `in_rx` channel and push 1 completed `GitVerifyDone`
+/// into `out_rx`, then call `clear_and_release(&mut admission)` WITHOUT draining `rxs`; verify
+/// `ensure_workers` can re-initialize workers after `shutdown()`.
+/// Expect: 100% of `admission.left()` is reclaimed immediately with zero leaked bytes, and
+/// `shutdown()` resets `initialized` so subsequent `ensure_workers` restores remote workers.
+#[test]
+fn w10_r1_verify_pool_clear_and_release_reclaims_in_flight_holds_and_resets_shutdown() {
+  let mut admission = slates_git::Admission::new(1 << 20);
+  let (mut pool, mut rxs, out_tx) = make_manual_verify_pool(1, 1024);
+  let seq = pool.push_test_batch(make_test_verify_groups(5, 128, &mut admission));
+  assert!(pool.test_pump());
+  let popped = rxs[0].try_recv().ok().flatten().expect("dispatched task");
+  let verified = super::verify_pool::run_verify_group(popped.group);
+  let done = super::verify_pool::GitVerifyDone {
+    worker_idx: 0,
+    batch_seq: seq,
+    group_idx: popped.group_idx,
+    weight: 128,
+    verified,
+  };
+  assert!(out_tx.try_send(done).is_ok());
+  assert!(admission.left() < (1 << 20));
+  // Leave the remaining dispatched task inside `rxs[0]` and `done` inside `out_rx` untouched.
+  pool.clear_and_release(&mut admission);
+  assert_eq!(
+    admission.left(),
+    1 << 20,
+    "clear_and_release must reclaim 100% of in-flight remote and out_rx admission holds"
+  );
+  assert!(!pool.has_remote_workers());
+
+  let daemon = crate::daemon::audit_daemon_of(2);
+  let reinit_workers = crate::daemon::observe_first(&daemon, |state| {
+    let mut live_pool = super::verify_pool::GitVerifyPool::default();
+    let meta = super::DispatchMeta {
+      origin: state.shard,
+      shards: state.shards.clone(),
+      quantum_ns: state.config.step_quantum_ns(),
+      quantum_slice_bytes: 4096,
+      window_bytes: 4096,
+      window_budget: 16384,
+      group_bytes: 4096,
+      format: slates_git::object_name::ObjectFormat::Sha1,
+      room: 1 << 20,
+    };
+    live_pool.ensure_workers(&meta);
+    let first = live_pool.has_remote_workers();
+    live_pool.shutdown();
+    let after_shutdown = live_pool.has_remote_workers();
+    live_pool.ensure_workers(&meta);
+    let after_reinit = live_pool.has_remote_workers();
+    live_pool.shutdown();
+    (first, after_shutdown, after_reinit)
+  });
+  daemon.stop();
+  assert_eq!(reinit_workers, (true, false, true));
+}
+
+/// Wave-10 R1 P3 gate (policy-denied update skips `ahead_turn` and clears `self.preparing` before
+/// a subsequent create):
+/// Do: seed materialized `main` at `FIRST`, configure policy denying `Submit` on `refs/heads/main`,
+/// and send one non-atomic push updating `refs/heads/main` (`FIRST -> SECOND`) and creating
+/// `refs/heads/feat` (`"" -> SECOND`).
+/// Expect: `main` is declined with `HOOK_DECLINED`, `feat` succeeds `ok`, and `UPDATE_SLICES`
+/// stays 0 for the policy-denied update.
+#[test]
+fn w10_r1_policy_denied_update_skips_ahead_turn_and_clears_preparing() {
+  on_stored_shard_awaited(["w10-r1-policy"], |[repo]| async move {
+    let seed = request(
+      &[("", FIRST, b"refs/heads/main")],
+      CAPABILITIES,
+      pack_of(scenario!("create").request),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+    let before_slices = on_state(|state| {
+      let main_green = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repo, "main")
+        .expect("main");
+      crate::green_ready::made_now(state, main_green);
+      set_policy(
+        state,
+        "w10-r1-policy",
+        0,
+        (
+          vec![deny(PolicyRight::Submit, "refs/heads/main")],
+          Vec::new(),
+        ),
+      );
+      state
+        .refusals
+        .get(crate::repository::push::UPDATE_SLICES)
+        .copied()
+        .unwrap_or(0)
+    });
+    let req = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/main"),
+        ("", SECOND, b"refs/heads/feat"),
+      ],
+      CAPABILITIES,
+      pack_of(scenario!("update").request),
+    );
+    let rec = pushed_awaited(repo, &req).await;
+    let (after_slices, feat_bound) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(crate::repository::push::UPDATE_SLICES)
+          .copied()
+          .unwrap_or(0),
+        bound(state, repo, "feat"),
+      )
+    });
+    assert_eq!(
+      reasons(&rec),
+      vec![protected::HOOK_DECLINED.to_vec(), b"ok".to_vec()]
+    );
+    assert!(feat_bound);
+    assert_eq!(
+      after_slices, before_slices,
+      "policy-denied update must not run judge_update_ahead"
+    );
+  });
+}
+
+/// Wave-10 R1 P4 gate (`SealedPush::prepared` retention across failed `admit` / `push_sealed`):
+/// Do: seal a push containing `FIRST`, run `admission_turn` so its move is pre-admitted in
+/// `SealedPush::prepared`, invoke `SealedPush::admit` with a 2-move batch whose second move names
+/// a missing object (causing `admit` to return `Err`), then invoke `SealedPush::admit` for the
+/// valid first move alone and call `restore_uncommitted_prepared` before admitting it again.
+/// Expect: the failed 2-move `admit` restores the pre-admitted move, and subsequent single-move
+/// `admit` calls succeed cleanly.
+#[test]
+fn w10_r1_sealed_push_retains_prepared_moves_across_failed_admit() {
+  on_stored_shard_awaited(["w10-r1-prep"], |[repo]| async move {
+    let seed = request(
+      &[("", FIRST, b"refs/heads/main")],
+      CAPABILITIES,
+      pack_of(scenario!("create").request),
+    );
+    assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+    let req = request(
+      &[("", FIRST, b"refs/heads/other")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push, mut dec) = on_state(|state| {
+      let (_, mut push) = started(state, repo);
+      push.input(state, &req).unwrap();
+      push.end(state).unwrap();
+      let dec = take_ready_deciding(state, &mut push);
+      (push, dec)
+    });
+    let first_oid = named(FIRST);
+    let missing_oid = named(SECOND);
+    let (failed_batch_err, kept_after_partial_admit, retry_ok, kept_after_restore, restored_ok) =
+      on_state(|state| {
+        let key = super::unheld_key(repo);
+        let mut admitting = None;
+        let ns = state.config.step_quantum_ns();
+        while !dec
+          .sealed
+          .admission_turn(state, (key, first_oid), (&mut admitting, ns), &push.waits)
+        {}
+        assert!(dec.sealed.has_prepared_for(first_oid));
+        let batch_res = dec.sealed.admit(
+          (&mut state.store, &mut state.vcs_stores),
+          vec![(key, 1, Some(first_oid)), (key, 2, Some(missing_oid))],
+        );
+        let kept_after_partial = dec.sealed.has_prepared_for(first_oid);
+        let retry_res = dec.sealed.admit(
+          (&mut state.store, &mut state.vcs_stores),
+          vec![(key, 1, Some(first_oid))],
+        );
+        dec.sealed.restore_uncommitted_prepared();
+        let kept_after_restore = dec.sealed.has_prepared_for(first_oid);
+        let restored_res = dec.sealed.admit(
+          (&mut state.store, &mut state.vcs_stores),
+          vec![(key, 1, Some(first_oid))],
+        );
+        dec.ahead.give_back(state);
+        dec.sealed.abandon(state);
+        (
+          batch_res.is_err(),
+          kept_after_partial,
+          retry_res.is_ok(),
+          kept_after_restore,
+          restored_res.is_ok(),
+        )
+      });
+    dropped_in_a_step(push);
+    assert!(
+      failed_batch_err,
+      "batch containing missing object must fail"
+    );
+    assert!(
+      kept_after_partial_admit,
+      "partial admit failure must restore taken prepared move"
+    );
+    assert!(
+      retry_ok,
+      "single move must succeed after failed batch admit"
+    );
+    assert!(
+      kept_after_restore,
+      "restore_uncommitted_prepared must put uncommitted move back in prepared"
+    );
+    assert!(
+      restored_ok,
+      "subsequent admit must succeed with restored prepared move"
+    );
+  });
 }

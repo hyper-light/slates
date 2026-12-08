@@ -2362,6 +2362,10 @@ impl<P> ReceivePack<P> {
     verdicts: HookVerdicts,
   ) -> Result<DecidingPush, PushFailed> {
     let checked = self.session.take_checked().ok_or(PushFailed::Unchecked)?;
+    let mut non_atomic_batch = NonAtomicBatch::default();
+    if !checked.request.requested.atomic {
+      non_atomic_batch.init_df_sync(&checked.request.commands, &mut self.admission);
+    }
     let deciding = Deciding::new(checked, &mut self.admission).map_err(PushFailed::Exchange)?;
     Ok(DecidingPush {
       record,
@@ -2377,7 +2381,7 @@ impl<P> ReceivePack<P> {
       making_room: None,
       door: None,
       ahead: JudgedAhead::new(),
-      non_atomic_batch: NonAtomicBatch::default(),
+      non_atomic_batch,
       policy_checked: None,
       create_prepared: None,
       homing: Homing::Due,
@@ -2417,6 +2421,9 @@ impl<P> ReceivePack<P> {
         return Ok(None);
       }
       Err(failed) => {
+        decision
+          .non_atomic_batch
+          .release_admission(&mut self.admission);
         decision.ahead.give_back(state);
         decision.sealed.abandon(state);
         return Err(failed);
@@ -2431,6 +2438,9 @@ impl<P> ReceivePack<P> {
       Ok(done) => done,
       Err(refused) => {
         // What it judged ahead holds retention on its greens: given back with the decision.
+        decision
+          .non_atomic_batch
+          .release_admission(&mut self.admission);
         decision.ahead.give_back(state);
         return Err(PushFailed::Exchange(refused));
       }
@@ -2458,11 +2468,18 @@ impl<P> ReceivePack<P> {
         self.answer = AnswerState::Deciding(Box::new(decision));
         return Ok(None);
       }
-      decision.flush_non_atomic(state, (&self.principal, self.session.hidden(), &self.waits));
+      decision.flush_non_atomic(
+        state,
+        (&self.principal, self.session.hidden(), &self.waits),
+        &mut self.admission,
+      );
     }
     decision.ahead.give_back(state);
     decision.sealed.abandon(state);
-    let late_declined = core::mem::take(&mut decision.non_atomic_batch.late_declined);
+    let late_declined = decision.non_atomic_batch.take_late_declined();
+    decision
+      .non_atomic_batch
+      .release_admission(&mut self.admission);
     #[cfg(unix)]
     let then = decision.then;
     #[cfg(not(unix))]
@@ -2632,6 +2649,25 @@ impl<P> ReceivePack<P> {
           )
     );
     deciding_wait || self.waits.peek().is_some()
+  }
+
+  /// Whether `answer_step_paced` should return `Answering::Turned` after a step (output produced,
+  /// edge I/O or non-atomic batch yield requested, keepalive due, or step ceiling reached).
+  fn should_stop_paced(
+    &mut self,
+    (out_len, before_out): (usize, usize),
+    silent_until: Option<u64>,
+    (now, began, ceiling): (u64, u64, u64),
+  ) -> bool {
+    let decision_yield = match &mut self.answer {
+      AnswerState::Deciding(decision) => decision.non_atomic_batch.take_yield_requested(),
+      _ => false,
+    };
+    out_len > before_out
+      || self.needs_edge_io()
+      || decision_yield
+      || silent_until.is_some_and(|until| now >= until)
+      || now.saturating_sub(began) >= ceiling
   }
 
   /// What a decision asks the edge to carry off the shard's step ([`Homing`], [`Carry`]), once: the edge awaits
@@ -2835,11 +2871,7 @@ impl<P: crate::git_hooks::PresentView> ReceivePack<P> {
         break step;
       }
       let now = slates_rt::futures::now_ns();
-      if out.len() > before_out
-        || self.needs_edge_io()
-        || silent_until.is_some_and(|until| now >= until)
-        || now.saturating_sub(began) >= ceiling
-      {
+      if self.should_stop_paced((out.len(), before_out), silent_until, (now, began, ceiling)) {
         break Answering::Turned;
       }
       if now >= next_ask {
@@ -2996,11 +3028,7 @@ impl<P> ReceivePack<P> {
         break step;
       }
       let now = slates_rt::futures::now_ns();
-      if out.len() > before_out
-        || self.needs_edge_io()
-        || silent_until.is_some_and(|until| now >= until)
-        || now.saturating_sub(began) >= ceiling
-      {
+      if self.should_stop_paced((out.len(), before_out), silent_until, (now, began, ceiling)) {
         break Answering::Turned;
       }
       if now >= next_ask {
@@ -3932,7 +3960,133 @@ impl PreparedCreateEntry {
   }
 }
 
-/// One accepted non-atomic command staged for a single batched `push_sealed` DB transaction.
+/// Derived: target duration for one batched non-atomic `push_sealed` transaction: half of
+/// [`crate::config::STEP_QUANTUM_CEILING_NS`] (`250 µs`), matching the half-quantum slice rule
+/// so each batch keeps 2x headroom beneath the `500 µs` R9 step ceiling (`LOADED_LATENCY_BAR / 2`,
+/// A-928).
+const NON_ATOMIC_BATCH_TARGET_NS: u64 = crate::config::STEP_QUANTUM_CEILING_NS / 2;
+const _: () = assert!(NON_ATOMIC_BATCH_TARGET_NS >= 1);
+
+/// Derived: initial per-flush ref ceiling before the first multi-ref batch measurement on this
+/// push: [`NON_ATOMIC_BATCH_TARGET_NS`] divided by [`crate::config::PROVISION_FLOOR_NS`] (`5`
+/// refs, pricing each ref against the `50 µs` R9 provision floor).
+const NON_ATOMIC_INITIAL_BATCH_LIMIT_U64: u64 =
+  NON_ATOMIC_BATCH_TARGET_NS / crate::config::PROVISION_FLOOR_NS;
+
+/// Derived: maximum per-flush growth multiple (`2x`) so the adaptive batch ceiling ramps smoothly
+/// without overshooting [`crate::config::STEP_QUANTUM_CEILING_NS`].
+const NON_ATOMIC_GROWTH_FACTOR: usize = 2;
+
+/// Derived: EMA smoothing divisor (`2`) averaging prior and observed per-ref nanoseconds on fast
+/// batches so a single cache-hot flush cannot spike the next batch past the step ceiling.
+const NON_ATOMIC_EMA_DIVISOR: u64 = 2;
+
+/// Format: two `':'` separators in `repository::member_name` (`"{repository}:{branch}:{id_hex}"`).
+const MEMBER_NAME_SEPARATORS: usize = 2;
+
+/// Format: two ASCII hex digits per byte of [`DbVolumeId`] in `repository::member_name`.
+const HEX_DIGITS_PER_BYTE: usize = 2;
+
+/// Initial per-flush ref ceiling derived from [`NON_ATOMIC_INITIAL_BATCH_LIMIT_U64`] (at least 1).
+fn initial_batch_limit() -> usize {
+  usize::try_from(NON_ATOMIC_INITIAL_BATCH_LIMIT_U64)
+    .unwrap_or(1)
+    .max(1)
+}
+
+/// Kind of non-atomic commands in a batch, used to recalibrate per-ref quantum pacing whenever a
+/// push switches between lightweight deferred creates, materialized updates, and deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchKind {
+  CreateDeferred,
+  Update,
+  Delete,
+}
+
+/// Copy-only metadata needed to reconstruct a [`slates_merge::push::DeferredPush`] on rare per-ref
+/// fallback without cloning `Planned` on the happy path.
+#[derive(Clone, Copy)]
+struct DeferredSpec {
+  base_version: u64,
+  base_tree: Option<slates_merge::push::ObjectKey>,
+  tree: slates_merge::push::ObjectKey,
+}
+
+impl DeferredSpec {
+  /// Captures the copyable fields of `push`.
+  fn of(push: &slates_merge::push::DeferredPush) -> Self {
+    let view = push.push();
+    Self {
+      base_version: view.base_version,
+      base_tree: view.base_tree,
+      tree: view.tree,
+    }
+  }
+
+  /// Reconstructs the [`slates_merge::push::DeferredPush`] for push `name` and head `new`.
+  fn into_deferred(self, name: [u8; 32], new: &ObjectId) -> slates_merge::push::DeferredPush {
+    slates_merge::push::DeferredPush::of(&slates_merge::push::Push {
+      name,
+      base_version: self.base_version,
+      base_tree: self.base_tree,
+      tree: self.tree,
+      head: Some(new.as_bytes()),
+    })
+  }
+}
+
+/// Stack-only descriptor paired with `Command` when moving `Planned` directly into `push_sealed`
+/// so happy-path batch commits clone zero `Planned` values.
+#[derive(Clone, Copy)]
+enum FallbackPlan {
+  CreateDeferred {
+    from: DbVolumeId,
+    version: u64,
+    spec: DeferredSpec,
+  },
+  UpdateDeferred {
+    green: DbVolumeId,
+    spec: DeferredSpec,
+  },
+  Delete {
+    green: DbVolumeId,
+    version: u64,
+  },
+  Rejudge,
+}
+
+impl FallbackPlan {
+  /// Extracts a copyable fallback plan from `planned` before moving `planned` into `push_sealed`.
+  fn from_planned(planned: &Planned) -> Self {
+    match &planned.0 {
+      BranchChange::CreateDeferred {
+        from,
+        version,
+        push,
+        ..
+      } => Self::CreateDeferred {
+        from: *from,
+        version: *version,
+        spec: DeferredSpec::of(push),
+      },
+      BranchChange::UpdateDeferred { green, push } => Self::UpdateDeferred {
+        green: *green,
+        spec: DeferredSpec::of(push),
+      },
+      BranchChange::Delete { version, .. } => match planned.1.0 {
+        Target::Green(green) => Self::Delete {
+          green,
+          version: *version,
+        },
+        Target::Created(_) => Self::Rejudge,
+      },
+      BranchChange::Update { .. } | BranchChange::Create { .. } => Self::Rejudge,
+    }
+  }
+}
+
+/// One accepted non-atomic command staged for a quantum-bounded batched `push_sealed` DB
+/// transaction.
 struct StagedNonAtomic {
   command: Command,
   /// Expected `(green, head_version)` read by `Verdicts` for CAS verification prior to commit.
@@ -3940,19 +4094,46 @@ struct StagedNonAtomic {
   planned: Planned,
 }
 
-/// Buffered accepted commands of a non-atomic push committed together in one `push_sealed` DB
-/// transaction when uncontended, with deterministic CAS/D/F pre-filtering and per-ref fallback.
+/// Buffered accepted commands of a non-atomic push committed together in quantum-bounded
+/// `push_sealed` DB transactions when uncontended, with `Admission`-bounded staging memory,
+/// synchronous intra-push D/F handling, and deterministic CAS/D/F pre-filtering + per-ref fallback.
 #[derive(Default)]
 struct NonAtomicBatch {
   entries: Vec<StagedNonAtomic>,
   names: BTreeSet<String>,
   greens: BTreeSet<DbVolumeId>,
   has_delete: bool,
-  /// Whether any staged create targets a newly-pushed object not yet indexed in `git.repository`,
-  /// which must commit before a subsequent newly-pushed create so A-850 base search finds it.
+  /// Whether any staged non-delete command (create or update) targets a newly-pushed object not
+  /// yet indexed in `git.repository`, which must commit before a subsequent create so A-850/A-753
+  /// base search finds it.
   has_uncommitted_new_commit: bool,
   df_revision: u64,
   staged_chain_bytes: usize,
+  /// Admission-charged byte footprint of staged `entries`, `names`, and `greens`.
+  staged_bytes: u64,
+  /// Admission-charged byte footprint of `late_declined`.
+  late_declined_bytes: u64,
+  /// Admission-charged byte footprint of `df_sync_refs`.
+  df_sync_bytes: u64,
+  /// Active [`slates_git::Hold`] covering `staged_bytes + late_declined_bytes + df_sync_bytes`.
+  hold: Option<slates_git::Hold>,
+  /// Adaptive per-flush ref ceiling (`0` means uninitialized -> [`initial_batch_limit`]).
+  batch_limit: usize,
+  /// Smoothed observed nanoseconds per flushed ref for the current [`Self::last_kind`].
+  ema_ns_per_ref: u64,
+  /// Kind of the latest staged/flushed batch for kind-transition recalibration.
+  last_kind: Option<BatchKind>,
+  /// Next shard timestamp at which staging probes `others_waiting()`.
+  next_wait_ask_ns: u64,
+  /// Set when `others_waiting()` fired during staging or immediately after a flush so
+  /// `answer_step_paced` hands the shard back immediately.
+  yield_requested: bool,
+  /// Ref names participating in any intra-push D/F ancestor/descendant pair, committed
+  /// synchronously in `ServerJudge::append` so `applied_refs` never records a phantom ref.
+  df_sync_refs: BTreeSet<Vec<u8>>,
+  /// Set when `Admission` lacks room to hold `df_sync_refs`, forcing synchronous commits without
+  /// unbounded metadata allocation.
+  force_sync_all: bool,
   late_declined: Vec<(Command, Declined)>,
 }
 
@@ -3989,15 +4170,275 @@ fn planned_meta(planned: &Planned) -> (Option<String>, Option<DbVolumeId>, bool,
   }
 }
 
+/// Classifies `planned` into its [`BatchKind`] for adaptive per-ref quantum pacing.
+fn batch_kind_of(planned: &Planned) -> BatchKind {
+  match &planned.0 {
+    BranchChange::CreateDeferred { .. } => BatchKind::CreateDeferred,
+    BranchChange::Delete { .. } => BatchKind::Delete,
+    BranchChange::Update { .. }
+    | BranchChange::UpdateDeferred { .. }
+    | BranchChange::Create { .. } => BatchKind::Update,
+  }
+}
+
+/// Heap + struct bytes held in [`NonAtomicBatch`] for one staged command, charged to `Admission`.
+fn staged_item_bytes(command: &Command, planned: &Planned, ns: &str, has_green: bool) -> u64 {
+  let change_heap = match &planned.0 {
+    BranchChange::Update { work, .. } => slates_merge::chain_entry::entry_bound(work),
+    BranchChange::UpdateDeferred { push, .. } => push.push().head.map_or(0, <[u8]>::len),
+    BranchChange::CreateDeferred { name, push, .. } => name
+      .len()
+      .saturating_add(push.push().head.map_or(0, <[u8]>::len)),
+    BranchChange::Create { name, work, .. } => name.len().saturating_add(
+      work
+        .as_ref()
+        .map_or(0, slates_merge::chain_entry::entry_bound),
+    ),
+    BranchChange::Delete { name, .. } => name.len(),
+  };
+  let target_heap = match &planned.1.0 {
+    Target::Created(name) => name.len(),
+    Target::Green(_) => 0,
+  };
+  let total = core::mem::size_of::<StagedNonAtomic>()
+    .saturating_add(command.name.len())
+    .saturating_add(change_heap)
+    .saturating_add(target_heap)
+    .saturating_add(core::mem::size_of::<String>())
+    .saturating_add(ns.len())
+    .saturating_add(if has_green {
+      core::mem::size_of::<DbVolumeId>()
+    } else {
+      0
+    });
+  u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// Heap + struct bytes held in [`NonAtomicBatch::late_declined`] for one refused command.
+fn late_declined_bytes(command: &Command, declined: &Declined) -> u64 {
+  let total = core::mem::size_of::<(Command, Declined)>()
+    .saturating_add(command.name.len())
+    .saturating_add(declined.reason.len())
+    .saturating_add(declined.hook.len())
+    .saturating_add(declined.message.as_ref().map_or(0, Vec::len));
+  u64::try_from(total).unwrap_or(u64::MAX)
+}
+
+/// Updates smoothed per-ref nanoseconds for [`NonAtomicBatch::record_commit_timing`].
+fn updated_ema_ns_per_ref(prev: u64, per_ref: u64, elapsed_ns: u64) -> u64 {
+  if prev == 0 || elapsed_ns > NON_ATOMIC_BATCH_TARGET_NS {
+    return per_ref;
+  }
+  prev
+    .saturating_add(per_ref)
+    .checked_div(NON_ATOMIC_EMA_DIVISOR)
+    .unwrap_or(per_ref)
+    .max(1)
+}
+
+/// Computes the next adaptive per-flush ref ceiling from the measured `elapsed_ns` of `flushed`
+/// refs against [`NON_ATOMIC_BATCH_TARGET_NS`] and [`crate::config::STEP_QUANTUM_CEILING_NS`].
+fn adapted_batch_limit(cur: usize, flushed: usize, elapsed_ns: u64, ema_ns_per_ref: u64) -> usize {
+  let derived_u64 = NON_ATOMIC_BATCH_TARGET_NS
+    .checked_div(ema_ns_per_ref.max(1))
+    .unwrap_or(1)
+    .max(1);
+  let derived = usize::try_from(derived_u64).unwrap_or(usize::MAX).max(1);
+  if elapsed_ns > crate::config::STEP_QUANTUM_CEILING_NS {
+    let halved = cur
+      .checked_div(NON_ATOMIC_GROWTH_FACTOR)
+      .unwrap_or(1)
+      .max(1);
+    return derived.min(halved).max(1);
+  }
+  if elapsed_ns > NON_ATOMIC_BATCH_TARGET_NS {
+    return derived.min(cur.saturating_sub(1).max(1)).max(1);
+  }
+  if flushed >= cur {
+    return derived
+      .min(cur.saturating_mul(NON_ATOMIC_GROWTH_FACTOR))
+      .max(1);
+  }
+  cur
+}
+
+/// Inserts `name` into `batch.df_sync_refs` if its admission charge fits within `budget`; returns
+/// `false` if `budget` is exceeded (caller flips `force_sync_all`).
+fn record_df_sync_ref(batch: &mut NonAtomicBatch, name: &[u8], budget: u64) -> bool {
+  if batch.df_sync_refs.contains(name) {
+    return true;
+  }
+  let cost =
+    u64::try_from(core::mem::size_of::<Vec<u8>>().saturating_add(name.len())).unwrap_or(u64::MAX);
+  let next = batch.df_sync_bytes.saturating_add(cost);
+  if next > budget {
+    return false;
+  }
+  batch.df_sync_bytes = next;
+  batch.df_sync_refs.insert(name.to_vec());
+  true
+}
+
+/// Scans sorted unique ref names for any `'/'`-delimited ancestor/descendant pair and marks both
+/// endpoints in `batch.df_sync_refs` (or falls back to `force_sync_all` if `budget` is exceeded).
+fn mark_intra_push_df_pairs(sorted: &[&[u8]], batch: &mut NonAtomicBatch, budget: u64) {
+  for &name in sorted {
+    for (pos, &byte) in name.iter().enumerate() {
+      if byte != b'/' {
+        continue;
+      }
+      let Some(prefix) = name.get(..pos) else {
+        continue;
+      };
+      if sorted.binary_search(&prefix).is_err() {
+        continue;
+      }
+      if !record_df_sync_ref(batch, name, budget) || !record_df_sync_ref(batch, prefix, budget) {
+        batch.df_sync_refs.clear();
+        batch.df_sync_bytes = 0;
+        batch.force_sync_all = true;
+        return;
+      }
+    }
+  }
+}
+
 impl NonAtomicBatch {
+  /// Pre-computes refs participating in any intra-push D/F ancestor/descendant pair and charges
+  /// the resulting set to `admission`, falling back to `force_sync_all` when admission is tight.
+  fn init_df_sync(&mut self, commands: &[Command], admission: &mut Admission) {
+    if commands.len() <= 1 {
+      return;
+    }
+    let scratch_bytes = u64::try_from(commands.len().saturating_mul(core::mem::size_of::<&[u8]>()))
+      .unwrap_or(u64::MAX);
+    let Ok(scratch_hold) = admission.hold(scratch_bytes) else {
+      self.force_sync_all = true;
+      return;
+    };
+    let mut sorted: Vec<&[u8]> = commands.iter().map(|cmd| cmd.name.as_slice()).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let budget = admission.left();
+    mark_intra_push_df_pairs(&sorted, self, budget);
+    drop(sorted);
+    admission.release(scratch_hold);
+    self.sync_admission(admission);
+  }
+
+  /// Whether `name` must commit synchronously in `ServerJudge::append` (participates in an
+  /// intra-push D/F conflict or `force_sync_all` active under tight admission).
+  fn must_commit_sync(&self, name: &[u8]) -> bool {
+    self.force_sync_all || self.df_sync_refs.contains(name)
+  }
+
   /// Whether no commands are staged.
   fn is_empty(&self) -> bool {
     self.entries.is_empty()
   }
 
+  /// Active adaptive per-flush ref ceiling (at least 1).
+  fn effective_limit(&self) -> usize {
+    if self.batch_limit == 0 {
+      initial_batch_limit()
+    } else {
+      self.batch_limit
+    }
+  }
+
+  /// Total bytes currently held for `staged_bytes + late_declined_bytes` (excluding `df_sync_bytes`,
+  /// which stays fixed for the push).
+  fn active_buffer_bytes(&self) -> u64 {
+    self.staged_bytes.saturating_add(self.late_declined_bytes)
+  }
+
+  /// Reconciles `self.hold` against `admission` to cover all live batch metadata bytes.
+  fn sync_admission(&mut self, admission: &mut Admission) {
+    if let Some(hold) = self.hold.take() {
+      admission.release(hold);
+    }
+    let needed = self
+      .active_buffer_bytes()
+      .saturating_add(self.df_sync_bytes);
+    if needed > 0 {
+      let to_hold = needed.min(admission.left());
+      if let Ok(hold) = admission.hold(to_hold) {
+        self.hold = Some(hold);
+      }
+    }
+  }
+
+  /// Releases `self.hold` back to `admission` and clears `df_sync_refs`.
+  fn release_admission(&mut self, admission: &mut Admission) {
+    if let Some(hold) = self.hold.take() {
+      admission.release(hold);
+    }
+    self.df_sync_refs.clear();
+    self.df_sync_bytes = 0;
+  }
+
+  /// Records a late refusal and accounts its byte footprint toward `Admission`.
+  fn push_late_declined(&mut self, command: Command, declined: Declined) {
+    let bytes = late_declined_bytes(&command, &declined);
+    self.late_declined_bytes = self.late_declined_bytes.saturating_add(bytes);
+    self.late_declined.push((command, declined));
+  }
+
+  /// Takes all accumulated late refusals and zeroes their tracked byte footprint.
+  fn take_late_declined(&mut self) -> Vec<(Command, Declined)> {
+    self.late_declined_bytes = 0;
+    core::mem::take(&mut self.late_declined)
+  }
+
+  /// Returns and clears whether a batch flush requested an immediate cooperative yield.
+  fn take_yield_requested(&mut self) -> bool {
+    core::mem::take(&mut self.yield_requested)
+  }
+
+  /// Resets EMA and clamps `batch_limit` back to [`initial_batch_limit`] when transitioning
+  /// between command kinds so fast creates or deletes never oversize a heavier update batch.
+  fn note_kind(&mut self, kind: BatchKind) {
+    if self.last_kind != Some(kind) {
+      self.ema_ns_per_ref = 0;
+      self.batch_limit = self.effective_limit().min(initial_batch_limit());
+      self.last_kind = Some(kind);
+    }
+  }
+
+  /// Adapts `batch_limit` from the measured `elapsed_ns` of a committed multi-ref batch (ignoring
+  /// forced 1-ref flushes such as the anchor commit that also commits one-time pack objects).
+  fn record_commit_timing(&mut self, flushed: usize, elapsed_ns: u64) {
+    if flushed <= 1 {
+      return;
+    }
+    let cur = self.effective_limit();
+    let flushed_u64 = u64::try_from(flushed).unwrap_or(u64::MAX).max(1);
+    let per_ref = elapsed_ns
+      .saturating_add(flushed_u64.saturating_sub(1))
+      .checked_div(flushed_u64)
+      .unwrap_or(1)
+      .max(1);
+    self.ema_ns_per_ref = updated_ema_ns_per_ref(self.ema_ns_per_ref, per_ref, elapsed_ns);
+    self.batch_limit = adapted_batch_limit(cur, flushed, elapsed_ns, self.ema_ns_per_ref);
+  }
+
+  /// Rate-limited `others_waiting()` check during batch staging so waiting requests trigger an
+  /// early flush + yield without polling `kevent` on every ref.
+  fn probe_others_waiting(&mut self, quantum_ns: u64) -> bool {
+    let now = slates_rt::futures::now_ns();
+    if now < self.next_wait_ask_ns {
+      return false;
+    }
+    let waiting = slates_rt::futures::others_waiting();
+    let after = slates_rt::futures::now_ns();
+    let ask_ns = quantum_ns.clamp(1, NON_ATOMIC_BATCH_TARGET_NS);
+    self.next_wait_ask_ns = after.saturating_add(ask_ns.max(after.saturating_sub(now)));
+    waiting
+  }
+
   /// Whether staged entries must flush before judging `command` (delete/non-delete boundary, same
   /// namespace name already staged, or a newly-pushed create following an uncommitted newly-pushed
-  /// create that A-850 base search must observe in `git.repository`).
+  /// update or create that A-850/A-753 base search must observe in `git.repository`).
   fn needs_flush_for_command(&self, command: &Command, target_indexed: bool) -> bool {
     if self.entries.is_empty() {
       return false;
@@ -4012,35 +4453,37 @@ impl NonAtomicBatch {
   }
 
   /// Whether staged entries must flush before appending another planned change (same name, same
-  /// green, delete/non-delete switch, or staged chain bytes past `chain_room`).
+  /// green, delete/non-delete switch, chain room cap, adaptive batch limit, or `Admission` room).
   fn needs_flush_for_planned(
     &self,
-    ns: &str,
-    green: Option<DbVolumeId>,
-    is_delete: bool,
-    chain_bound: usize,
-    chain_room: usize,
+    (ns, green, is_delete): (&str, Option<DbVolumeId>, bool),
+    (chain_bound, chain_room): (usize, usize),
+    (item_bytes, admission_cap): (u64, u64),
   ) -> bool {
     if self.entries.is_empty() {
       return false;
     }
     self.has_delete != is_delete
+      || self.entries.len() >= self.effective_limit()
       || self.names.contains(ns)
       || green.is_some_and(|id| self.greens.contains(&id))
       || (chain_bound > 0 && self.staged_chain_bytes.saturating_add(chain_bound) > chain_room)
+      || self.active_buffer_bytes().saturating_add(item_bytes) > admission_cap
   }
 
   /// Stages one accepted command in the pending batch.
   fn stage(
     &mut self,
     item: StagedNonAtomic,
-    ns: String,
-    green: Option<DbVolumeId>,
+    (ns, green): (String, Option<DbVolumeId>),
     (is_delete, uncommitted_new_commit, chain_bound, df_rev): (bool, bool, usize, u64),
+    (item_bytes, quantum_ns): (u64, u64),
   ) {
     if self.entries.is_empty() {
       self.df_revision = df_rev;
       self.has_delete = is_delete;
+      let ask_ns = quantum_ns.clamp(1, NON_ATOMIC_BATCH_TARGET_NS);
+      self.next_wait_ask_ns = slates_rt::futures::now_ns().saturating_add(ask_ns);
     }
     self.has_uncommitted_new_commit |= uncommitted_new_commit;
     self.names.insert(ns);
@@ -4048,16 +4491,19 @@ impl NonAtomicBatch {
       self.greens.insert(id);
     }
     self.staged_chain_bytes = self.staged_chain_bytes.saturating_add(chain_bound);
+    self.staged_bytes = self.staged_bytes.saturating_add(item_bytes);
     self.entries.push(item);
   }
 
-  /// Takes all staged entries and resets batch tracking while preserving `late_declined`.
+  /// Takes all staged entries and resets batch tracking while preserving `late_declined` and
+  /// adaptive rate pacing state.
   fn take_entries(&mut self) -> (Vec<StagedNonAtomic>, u64) {
     self.names.clear();
     self.greens.clear();
     self.has_delete = false;
     self.has_uncommitted_new_commit = false;
     self.staged_chain_bytes = 0;
+    self.staged_bytes = 0;
     (
       core::mem::take(&mut self.entries),
       core::mem::take(&mut self.df_revision),
@@ -4086,7 +4532,8 @@ fn apply_late_declined(received: &mut Received, late_declined: Vec<(Command, Dec
 }
 
 impl DecidingPush {
-  /// Runs one `Deciding::step` over `self` using a real [`ServerJudge`].
+  /// Runs one `Deciding::step` over `self` using a real [`ServerJudge`], keeping
+  /// `self.non_atomic_batch`'s `Admission` hold reconciled across the step.
   fn step_with(
     &mut self,
     state: &mut ShardState,
@@ -4112,6 +4559,9 @@ impl DecidingPush {
       create_prepared,
       ..
     } = self;
+    let batch_admission_cap = admission
+      .left()
+      .saturating_add(non_atomic_batch.active_buffer_bytes());
     let mut judge = ServerJudge {
       state,
       push: sealed,
@@ -4129,19 +4579,24 @@ impl DecidingPush {
       door,
       ahead,
       non_atomic_batch,
+      batch_admission_cap,
       policy_checked,
       create_prepared,
       last_df_clean: core::cell::RefCell::new(None),
       waits,
     };
-    deciding.step(None, &mut judge, admission)
+    let stepped = deciding.step(None, &mut judge, admission);
+    self.non_atomic_batch.sync_admission(admission);
+    stepped
   }
 
-  /// Flushes any staged non-atomic ref batch against `state` in one `push_sealed` transaction.
+  /// Flushes any staged non-atomic ref batch against `state` in one `push_sealed` transaction and
+  /// reconciles its `Admission` hold.
   fn flush_non_atomic(
     &mut self,
     state: &mut ShardState,
     (principal, hidden, waits): (&Principal, &PolicyHidden, &slates_git::away::Waits),
+    admission: &mut Admission,
   ) {
     let Self {
       record,
@@ -4161,6 +4616,9 @@ impl DecidingPush {
       create_prepared,
       ..
     } = self;
+    let batch_admission_cap = admission
+      .left()
+      .saturating_add(non_atomic_batch.active_buffer_bytes());
     let mut judge = ServerJudge {
       state,
       push: sealed,
@@ -4178,12 +4636,14 @@ impl DecidingPush {
       door,
       ahead,
       non_atomic_batch,
+      batch_admission_cap,
       policy_checked,
       create_prepared,
       last_df_clean: core::cell::RefCell::new(None),
       waits,
     };
     judge.flush_non_atomic();
+    self.non_atomic_batch.sync_admission(admission);
   }
 }
 
@@ -4221,6 +4681,9 @@ struct ServerJudge<'j> {
   ahead: &'j mut JudgedAhead,
   /// Staged accepted commands of a non-atomic push committed together in one `push_sealed` call.
   non_atomic_batch: &'j mut NonAtomicBatch,
+  /// Maximum combined `staged_bytes + late_declined_bytes` admitted for `non_atomic_batch` during
+  /// this step (`admission.left() + active_buffer_bytes()`).
+  batch_admission_cap: u64,
   /// Cached single-step policy verdict from `policy_ready` consumed by `admitted`.
   policy_checked: &'j mut Option<PolicyChecked>,
   /// Cached single-step create verdict from `build_turn` consumed by `verdict`.
@@ -4330,9 +4793,14 @@ impl Judge for ServerJudge<'_> {
     if let Some(declined) = self.hooks.declined(&command.name) {
       *self.policy_checked = None;
       *self.create_prepared = None;
+      *self.preparing = None;
       return Err(declined);
     }
-    self.admitted(command)?;
+    if let Err(declined) = self.admitted(command) {
+      *self.create_prepared = None;
+      *self.preparing = None;
+      return Err(declined);
+    }
     self.verdict(command, pushed)
   }
 
@@ -4341,35 +4809,35 @@ impl Judge for ServerJudge<'_> {
     self.check_append_df(command, receive::REFNAME_CONFLICT)?;
     let entry_head = self.entry_expected_head(&entry);
     let planned = self.planned(command, entry, 0).map_err(declined)?;
+    self.validate_staged_create(&planned).map_err(declined)?;
     let expected_head = entry_head.or_else(|| self.deferred_update_head(&planned));
     let (ns_opt, green, is_delete, chain_bound) = planned_meta(&planned);
     let ns = ns_opt
       .or_else(|| namespace_of(&command.name).map(str::to_owned))
       .unwrap_or_default();
-    if self.is_large_work_change(&planned, chain_bound) {
+    let kind = batch_kind_of(&planned);
+    let item_bytes = staged_item_bytes(command, &planned, &ns, green.is_some());
+    if self.must_commit_non_atomic_sync(command, &planned, chain_bound, item_bytes) {
       self.flush_non_atomic();
-      self.appended(vec![planned]).map_err(declined)?;
+      let began = self.state.clock.monotonic_ns();
+      let res = self.appended(vec![planned]);
+      let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
+      if res.is_err() {
+        self.push.restore_uncommitted_prepared();
+      } else {
+        self.non_atomic_batch.record_commit_timing(1, elapsed);
+      }
+      res.map_err(declined)?;
       return Ok(Vec::new());
     }
-    let chain_room = self.state.db.partition().green_chain_room();
-    if self
-      .non_atomic_batch
-      .needs_flush_for_planned(&ns, green, is_delete, chain_bound, chain_room)
-    {
-      self.flush_non_atomic();
-    }
-    let df_rev = self.namespace_revision();
-    let uncommitted_new_commit = command.is_create() && !self.target_is_indexed(command);
-    let staged = StagedNonAtomic {
-      command: command.clone(),
-      expected_head,
-      planned,
-    };
-    self.non_atomic_batch.stage(
-      staged,
-      ns,
-      green,
-      (is_delete, uncommitted_new_commit, chain_bound, df_rev),
+    self.stage_non_atomic_and_pace(
+      StagedNonAtomic {
+        command: command.clone(),
+        expected_head,
+        planned,
+      },
+      (ns, green, kind),
+      (is_delete, chain_bound, item_bytes),
     );
     Ok(Vec::new())
   }
@@ -4437,9 +4905,10 @@ impl Judge for ServerJudge<'_> {
 
 impl ServerJudge<'_> {
   /// Whether `command.new` is already held by a committed ref in the repository's Git store (O(1)
-  /// `holders` lookup used to preserve A-850 base-search visibility across distinct create commits).
+  /// `holders` lookup used to preserve A-850/A-753 base-search visibility across uncommitted
+  /// updates and creates).
   fn target_is_indexed(&self, command: &Command) -> bool {
-    if !command.is_create() {
+    if command.is_delete() {
       return true;
     }
     self
@@ -4447,6 +4916,116 @@ impl ServerJudge<'_> {
       .vcs_stores
       .git_ref(self.record.id)
       .is_some_and(|(content, git)| !git.holders(content, &command.new).is_empty())
+  }
+
+  /// Validates `repository::push::plan_create` preconditions before staging a non-atomic create
+  /// in [`NonAtomicBatch`] so invalid creates (`member_name` exceeding `verbs::longest_name()`,
+  /// unrecovered or fenced bases, already-bound names) fail immediately in [`ServerJudge::append`]
+  /// before `Deciding::non_atomic.applied_refs` records them.
+  fn validate_staged_create(&self, planned: &Planned) -> Result<(), Unappended> {
+    let (name, from, version) = match &planned.0 {
+      BranchChange::Create {
+        name,
+        from,
+        version,
+        ..
+      }
+      | BranchChange::CreateDeferred {
+        name,
+        from,
+        version,
+        ..
+      } => (name.as_str(), *from, *version),
+      _ => return Ok(()),
+    };
+    let map_refusal = |refusal: Refusal| {
+      change_unappended(&ChangeRefused {
+        index: 0,
+        why: ChangeRefusal::Refused(refusal),
+      })
+    };
+    self.state.recovered(from).map_err(map_refusal)?;
+    let hex_len = DbVolumeId::default()
+      .bytes
+      .len()
+      .saturating_mul(HEX_DIGITS_PER_BYTE);
+    let member_len = self
+      .record
+      .name
+      .len()
+      .saturating_add(name.len())
+      .saturating_add(MEMBER_NAME_SEPARATORS)
+      .saturating_add(hex_len);
+    if name.is_empty() || name.contains('\0') || member_len > crate::verbs::longest_name() {
+      return Err(map_refusal(Refusal::InvalidName));
+    }
+    let repositories = self.state.db.partition().repositories();
+    if repositories.branch(self.record.id, name).is_some()
+      || !repositories
+        .member(from)
+        .is_some_and(|member| member.repository == self.record.id)
+    {
+      return Err(Unappended::Moved { at: 0 });
+    }
+    crate::repository::branch_version(self.state, from, Some(version)).map_err(map_refusal)?;
+    Ok(())
+  }
+
+  /// Whether a non-atomic command must bypass batch staging and commit synchronously right away
+  /// (intra-push D/F participant, large `Increment`, or single item exceeding total `Admission`
+  /// room).
+  fn must_commit_non_atomic_sync(
+    &self,
+    command: &Command,
+    planned: &Planned,
+    chain_bound: usize,
+    item_bytes: u64,
+  ) -> bool {
+    let room_after_flush = self
+      .batch_admission_cap
+      .saturating_sub(self.non_atomic_batch.late_declined_bytes);
+    self.non_atomic_batch.must_commit_sync(&command.name)
+      || self.is_large_work_change(planned, chain_bound)
+      || item_bytes > room_after_flush
+  }
+
+  /// Stages one non-atomic command with `Admission`, kind-transition, adaptive quantum ceiling,
+  /// and `others_waiting()` pacing so each `push_sealed` transaction stays within R9.
+  fn stage_non_atomic_and_pace(
+    &mut self,
+    staged: StagedNonAtomic,
+    (ns, green, kind): (String, Option<DbVolumeId>, BatchKind),
+    (is_delete, chain_bound, item_bytes): (bool, usize, u64),
+  ) {
+    let chain_room = self.state.db.partition().green_chain_room();
+    if self.non_atomic_batch.needs_flush_for_planned(
+      (&ns, green, is_delete),
+      (chain_bound, chain_room),
+      (item_bytes, self.batch_admission_cap),
+    ) {
+      self.flush_non_atomic();
+    }
+    self.non_atomic_batch.note_kind(kind);
+    let df_rev = self.namespace_revision();
+    let uncommitted_new_commit = !is_delete && !self.target_is_indexed(&staged.command);
+    let quantum = self.state.config.step_quantum_ns();
+    self.non_atomic_batch.stage(
+      staged,
+      (ns, green),
+      (is_delete, uncommitted_new_commit, chain_bound, df_rev),
+      (item_bytes, quantum),
+    );
+    let at_limit = self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit();
+    if at_limit {
+      self.flush_non_atomic();
+      if slates_rt::futures::others_waiting() {
+        self.non_atomic_batch.yield_requested = true;
+      }
+    } else if self.non_atomic_batch.probe_others_waiting(quantum) {
+      // Hand the shard back immediately without running a synchronous `push_sealed` ahead of the
+      // waiting request; staged refs remain safely buffered for the next turn.
+      self.non_atomic_batch.yield_requested = true;
+    }
   }
 
   /// Prepares a delete command: waits at P2's door if the ref's green owes its push, otherwise
@@ -4460,8 +5039,9 @@ impl ServerJudge<'_> {
     }
   }
 
-  /// Prepares a non-delete command in cooperative turns, running [`Self::policy_ready`] last so
-  /// its cached policy verdict is consumed immediately by [`Self::admitted`] in the same step.
+  /// Prepares a non-delete command in cooperative turns, running [`Self::policy_ready`] before
+  /// [`Self::ahead_turn`] so policy-denied updates clear `self.preparing` and skip wasted
+  /// judge-ahead work while allowed creates still consume the cached policy verdict in one step.
   fn ready_non_delete(&mut self, command: &Command, pushed: &Pushed<'_>, ns: u64) -> bool {
     let repository = self.record.id;
     let green = {
@@ -4472,15 +5052,26 @@ impl ServerJudge<'_> {
       born(state, (repository, &command.name), store).unwrap_or_else(|| unheld_key(repository))
     };
     let began = slates_rt::futures::now_ns();
-    self.push.admission_turn(
+    if !(self.push.admission_turn(
       self.state,
       (green, command.new),
       (self.admitting, ns),
       self.waits,
     ) && self.build_turn(command, pushed, began)
       && self.room_turn()
-      && self.ahead_turn(command)
-      && self.policy_ready(command)
+      && self.policy_ready(command))
+    {
+      return false;
+    }
+    if self
+      .policy_checked
+      .as_ref()
+      .is_some_and(|checked| checked.matches(command) && checked.outcome.is_err())
+    {
+      *self.preparing = None;
+      return true;
+    }
+    self.ahead_turn(command)
   }
 
   /// Resolves `(green, expected_head)` for an [`Entry::Work`] or [`Entry::Retire`] so a staged
@@ -4554,8 +5145,7 @@ impl ServerJudge<'_> {
         Ok(()) => surviving.push(item),
         Err(declined) => self
           .non_atomic_batch
-          .late_declined
-          .push((item.command, declined)),
+          .push_late_declined(item.command, declined),
       }
     }
     surviving
@@ -4603,31 +5193,51 @@ impl ServerJudge<'_> {
     Ok(())
   }
 
-  /// Commits `surviving` staged non-atomic entries in one `push_sealed` transaction, falling back
-  /// to per-ref commit if a multi-ref transaction is refused.
+  /// Commits `surviving` staged non-atomic entries in one `push_sealed` transaction by move (zero
+  /// `Planned` cloning on the happy path), adapting per-ref quantum pacing from elapsed time and
+  /// falling back to per-ref commit using stack-only [`FallbackPlan`] descriptors on batch refusal.
   fn commit_staged_non_atomic(&mut self, mut surviving: Vec<StagedNonAtomic>) {
     if surviving.len() == 1 {
-      if let Some(item) = surviving.pop()
-        && let Err(unappended) = self.appended(vec![item.planned])
-      {
-        let declined = works::append_declined(&item.command.name, &unappended);
-        self
-          .non_atomic_batch
-          .late_declined
-          .push((item.command, declined));
+      if let Some(item) = surviving.pop() {
+        let began = self.state.clock.monotonic_ns();
+        let res = self.appended(vec![item.planned]);
+        let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
+        match res {
+          Ok(()) => self.non_atomic_batch.record_commit_timing(1, elapsed),
+          Err(unappended) => {
+            self.push.restore_uncommitted_prepared();
+            let declined = works::append_declined(&item.command.name, &unappended);
+            self
+              .non_atomic_batch
+              .push_late_declined(item.command, declined);
+          }
+        }
       }
       return;
     }
-    let count = u64::try_from(surviving.len()).unwrap_or(u64::MAX);
-    let batch: Vec<Planned> = surviving.iter().map(|item| item.planned.clone()).collect();
-    match self.appended(batch) {
+    let batch_len = surviving.len();
+    let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
+    let mut planned_batch = Vec::with_capacity(batch_len);
+    let mut fallbacks = Vec::with_capacity(batch_len);
+    for item in surviving {
+      fallbacks.push((item.command, FallbackPlan::from_planned(&item.planned)));
+      planned_batch.push(item.planned);
+    }
+    let began = self.state.clock.monotonic_ns();
+    let res = self.appended(planned_batch);
+    let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
+    match res {
       Ok(()) => {
+        self
+          .non_atomic_batch
+          .record_commit_timing(batch_len, elapsed);
         self.state.count(NON_ATOMIC_BATCH_COMMITS, 1);
         self.state.count(NON_ATOMIC_BATCH_REFS, count);
       }
       Err(_) => {
+        self.push.restore_uncommitted_prepared();
         self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
-        self.commit_non_atomic_fallback(surviving);
+        self.commit_non_atomic_fallback(fallbacks);
       }
     }
   }
@@ -4635,36 +5245,97 @@ impl ServerJudge<'_> {
   /// Commits each surviving non-atomic entry independently after a batched transaction refusal,
   /// running unborn-default deferred updates after deferred creates so creates still branch from
   /// version 0 of the empty default green.
-  fn commit_non_atomic_fallback(&mut self, surviving: Vec<StagedNonAtomic>) {
+  fn commit_non_atomic_fallback(&mut self, fallbacks: Vec<(Command, FallbackPlan)>) {
     let mut deferred_updates = Vec::new();
-    for item in surviving {
-      if matches!(item.planned.0, BranchChange::UpdateDeferred { .. }) {
-        deferred_updates.push(item);
+    for (command, plan) in fallbacks {
+      if matches!(plan, FallbackPlan::UpdateDeferred { .. }) {
+        deferred_updates.push((command, plan));
       } else {
-        self.commit_non_atomic_one(item);
+        self.commit_non_atomic_one(command, plan);
       }
     }
-    for item in deferred_updates {
-      self.commit_non_atomic_one(item);
+    for (command, plan) in deferred_updates {
+      self.commit_non_atomic_one(command, plan);
+    }
+  }
+
+  /// Reconstructs [`Planned`] for one fallback command after a refused multi-ref transaction.
+  fn rebuild_fallback_planned(
+    &mut self,
+    command: &Command,
+    plan: FallbackPlan,
+  ) -> Result<Planned, Declined> {
+    let declined = |unappended: Unappended| works::append_declined(&command.name, &unappended);
+    match plan {
+      FallbackPlan::CreateDeferred {
+        from,
+        version,
+        spec,
+      } => {
+        let name = namespace_of(&command.name)
+          .ok_or_else(|| declined(refused_at(0, NOT_A_NAME)))?
+          .to_owned();
+        let push = spec.into_deferred(self.name, &command.new);
+        Ok((
+          BranchChange::CreateDeferred {
+            name: name.clone(),
+            from,
+            version,
+            push,
+          },
+          (Target::Created(name), Some(command.new)),
+        ))
+      }
+      FallbackPlan::UpdateDeferred { green, spec } => {
+        let push = spec.into_deferred(self.name, &command.new);
+        Ok((
+          BranchChange::UpdateDeferred { green, push },
+          (Target::Green(green), Some(command.new)),
+        ))
+      }
+      FallbackPlan::Delete { green, version } => {
+        let name = self
+          .state
+          .db
+          .partition()
+          .repositories()
+          .binding_of(green)
+          .map(|(_, bound_name)| bound_name.to_owned())
+          .or_else(|| namespace_of(&command.name).map(str::to_owned))
+          .ok_or_else(|| declined(Unappended::Moved { at: 0 }))?;
+        Ok((
+          BranchChange::Delete { name, version },
+          (Target::Green(green), None),
+        ))
+      }
+      FallbackPlan::Rejudge => {
+        let mut zero = Admission::new(0);
+        let empty =
+          Pushed::new(&[], None, &mut zero).map_err(|_| declined(Unappended::Moved { at: 0 }))?;
+        let entry = self.verdict(command, &empty)?;
+        self.planned(command, entry, 0).map_err(declined)
+      }
     }
   }
 
   /// Re-checks live D/F and commits a single staged non-atomic entry, recording any refusal in
   /// `late_declined` without disturbing sibling commands.
-  fn commit_non_atomic_one(&mut self, item: StagedNonAtomic) {
-    if let Err(declined) = self.check_append_df(&item.command, receive::REFNAME_CONFLICT) {
-      self
-        .non_atomic_batch
-        .late_declined
-        .push((item.command, declined));
+  fn commit_non_atomic_one(&mut self, command: Command, plan: FallbackPlan) {
+    if let Err(declined) = self.check_append_df(&command, receive::REFNAME_CONFLICT) {
+      self.non_atomic_batch.push_late_declined(command, declined);
       return;
     }
-    if let Err(unappended) = self.appended(vec![item.planned]) {
-      let declined = works::append_declined(&item.command.name, &unappended);
-      self
-        .non_atomic_batch
-        .late_declined
-        .push((item.command, declined));
+    let planned = match self.rebuild_fallback_planned(&command, plan) {
+      Ok(planned) => planned,
+      Err(declined) => {
+        self.non_atomic_batch.push_late_declined(command, declined);
+        return;
+      }
+    };
+    if let Err(unappended) = self.appended(vec![planned]) {
+      self.push.restore_uncommitted_prepared();
+      let declined = works::append_declined(&command.name, &unappended);
+      self.non_atomic_batch.push_late_declined(command, declined);
     }
   }
 
@@ -4952,6 +5623,7 @@ impl ServerJudge<'_> {
     began: u64,
     was_built: bool,
   ) -> bool {
+    *self.preparing = None;
     let Self {
       state,
       push,
