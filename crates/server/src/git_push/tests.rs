@@ -13146,3 +13146,188 @@ fn w10_r5_recreate_deleted_default_branch_commits_sync_before_create() {
     },
   );
 }
+
+/// Builds a single-file commit naming `f.txt` with `blob` over optional `parent`: returns its id
+/// and objects (`commit`, `tree`, `blob`).
+fn single_blob_commit(
+  blob: &[u8],
+  word: &str,
+  parent: Option<ObjectId>,
+) -> (ObjectId, Vec<(slates_git::object_name::Kind, Vec<u8>)>) {
+  use slates_git::object_name::{Kind, name_of};
+  let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob).expect("blob id");
+  let mut tree = b"100644 f.txt\0".to_vec();
+  tree.extend_from_slice(blob_id.as_bytes());
+  let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).expect("tree id");
+  let parent_line = parent
+    .map(|id| format!("parent {id}\n"))
+    .unwrap_or_default();
+  let commit = format!(
+    "tree {tree_id}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+     committer A <a@example.com> 1700000000 +0000\n\n{word}\n"
+  )
+  .into_bytes();
+  let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).expect("commit id");
+  (
+    commit_id,
+    vec![
+      (Kind::Commit, commit),
+      (Kind::Tree, tree),
+      (Kind::Blob, blob.to_vec()),
+    ],
+  )
+}
+
+/// Counters captured across a multi-branch materialized update push.
+struct MaterializedUpdateCounts {
+  reasons: Vec<Vec<u8>>,
+  batch_commits: u64,
+  batch_refs: u64,
+  one_call_builds: u64,
+  landing_step_works: u64,
+  landing_step_ns: u64,
+  clone_cap: u64,
+}
+
+/// Seeds `branches` at a `payload_bytes`-sized `f.txt` commit, materializes every branch, and
+/// pushes a non-atomic update replacing `f.txt` across all `branches`.
+async fn push_materialized_large_file_updates(
+  repo: RepositoryId,
+  branches: &[&str],
+  payload_bytes: usize,
+) -> MaterializedUpdateCounts {
+  let before_blob = vec![b'a'; payload_bytes];
+  let after_blob = vec![b'b'; payload_bytes];
+  let (c1, objs1) = single_blob_commit(&before_blob, "c1", None);
+  let (c2, objs2) = single_blob_commit(&after_blob, "c2", Some(c1));
+  let c1_hex = c1.to_string();
+  let c2_hex = c2.to_string();
+  let ref_names: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
+  let seed_cmds: Vec<(&str, &str, &[u8])> = ref_names
+    .iter()
+    .map(|r| ("", c1_hex.as_str(), r.as_bytes()))
+    .collect();
+  let seed_rec = pushed_awaited(
+    repo,
+    &request(&seed_cmds, CAPABILITIES, &pack_of_objects(&objs1)),
+  )
+  .await;
+  assert_eq!(reasons(&seed_rec), vec![b"ok".to_vec(); branches.len()]);
+  for branch in branches {
+    materialize_branch(repo, branch);
+  }
+  let (before_commits, before_refs, before_one_call) = on_state(|state| {
+    let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    (
+      count(super::NON_ATOMIC_BATCH_COMMITS),
+      count(super::NON_ATOMIC_BATCH_REFS),
+      count(super::ONE_CALL_BUILDS),
+    )
+  });
+  let update_cmds: Vec<(&str, &str, &[u8])> = ref_names
+    .iter()
+    .map(|r| (c1_hex.as_str(), c2_hex.as_str(), r.as_bytes()))
+    .collect();
+  let rec = pushed_awaited(
+    repo,
+    &request(&update_cmds, CAPABILITIES, &pack_of_objects(&objs2)),
+  )
+  .await;
+  on_state(|state| {
+    for branch in branches {
+      assert_eq!(
+        files(state, repo, branch),
+        vec![("f.txt".to_owned(), after_blob.clone())],
+        "landed 64 KiB payload on {branch} must match byte for byte"
+      );
+    }
+    let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    MaterializedUpdateCounts {
+      reasons: reasons(&rec),
+      batch_commits: count(super::NON_ATOMIC_BATCH_COMMITS).saturating_sub(before_commits),
+      batch_refs: count(super::NON_ATOMIC_BATCH_REFS).saturating_sub(before_refs),
+      one_call_builds: count(super::ONE_CALL_BUILDS).saturating_sub(before_one_call),
+      landing_step_works: count(crate::repository::push::LANDING_STEP_WORKS),
+      landing_step_ns: count(crate::repository::push::LANDING_STEP_NS),
+      clone_cap: state
+        .config
+        .copy_slice_bytes_within(super::NON_ATOMIC_BATCH_TARGET_NS)
+        .max(1),
+    }
+  })
+}
+
+/// Asserts that 64 KiB materialized updates within the `NON_ATOMIC_BATCH_TARGET_NS` half-target
+/// copy slice batch through `NonAtomicBatch` without synchronous fallback or un-adopted works.
+fn assert_64k_updates_batch(payload_bytes: usize) {
+  const BATCH_BRANCHES: [&str; 6] = ["b1", "b2", "b3", "b4", "b5", "b6"];
+  let counts = on_stored_shard_awaited(["w10-r6-64k-batch"], move |[repo]| async move {
+    push_materialized_large_file_updates(repo, &BATCH_BRANCHES, payload_bytes).await
+  });
+  let payload_u64 = u64::try_from(payload_bytes).expect("payload fits u64");
+  assert_eq!(counts.reasons, vec![b"ok".to_vec(); BATCH_BRANCHES.len()]);
+  assert!(
+    counts.clone_cap > payload_u64,
+    "default profile half-target copy slice ({}) must exceed 64 KiB",
+    counts.clone_cap
+  );
+  assert!(
+    counts.batch_commits >= 1 && counts.batch_refs >= 2,
+    "64 KiB materialized Updates must batch through NonAtomicBatch (got commits={}, refs={})",
+    counts.batch_commits,
+    counts.batch_refs
+  );
+  assert_eq!((counts.one_call_builds, counts.landing_step_works), (0, 0));
+  assert!(counts.landing_step_ns > 0);
+}
+
+/// Asserts that materialized updates exceeding `copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)`
+/// still bypass `NonAtomicBatch` and commit solo to preserve the `500 µs` R9 step ceiling.
+fn assert_over_budget_updates_commit_solo(payload_bytes: usize) {
+  const SOLO_BRANCHES: [&str; 4] = ["s1", "s2", "s3", "s4"];
+  let payload_u64 = u64::try_from(payload_bytes).expect("payload fits u64");
+  let slow_memcpy = payload_u64.saturating_mul(1_000_000_000) / super::NON_ATOMIC_BATCH_TARGET_NS;
+  let solo = on_stored_shard_configured_awaited(
+    ["w10-r6-64k-solo-r9"],
+    move |config| {
+      config.memcpy_bytes_per_second = slow_memcpy;
+    },
+    move |[repo]| async move {
+      push_materialized_large_file_updates(repo, &SOLO_BRANCHES, payload_bytes).await
+    },
+  );
+  assert_eq!(solo.reasons, vec![b"ok".to_vec(); SOLO_BRANCHES.len()]);
+  assert!(
+    solo.clone_cap < payload_u64,
+    "over-budget profile half-target copy slice ({}) must stay below 64 KiB",
+    solo.clone_cap
+  );
+  assert_eq!(
+    (solo.batch_commits, solo.batch_refs),
+    (0, 0),
+    "increments exceeding copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS) must commit solo for R9"
+  );
+  assert_eq!((solo.one_call_builds, solo.landing_step_works), (0, 0));
+}
+
+/// Wave-10 R6 regression gate (`ServerJudge::is_large_work_change` uses
+/// `NON_ATOMIC_BATCH_TARGET_NS` instead of `step_quantum_ns()`):
+/// Do:
+///   (a) on a default shard, seed and materialize 6 branches at a 64 KiB `f.txt` commit, then
+///       push a non-atomic update rewriting `f.txt` across all 6 branches;
+///   (b) on a shard whose `memcpy_bytes_per_second` prices `copy_slice_bytes_within(
+///       NON_ATOMIC_BATCH_TARGET_NS)` at half the 64 KiB payload (over-budget for R9), repeat the
+///       same 4-branch non-atomic update.
+/// Expect:
+///   (a) all 6 refs commit `ok` with byte-identical 64 KiB contents, batch through
+///       `NonAtomicBatch` (`NON_ATOMIC_BATCH_COMMITS >= 1`, `NON_ATOMIC_BATCH_REFS >= 2`), keep
+///       `ONE_CALL_BUILDS == 0` and `LANDING_STEP_WORKS == 0`, and record landing step timing;
+///   (b) when an increment genuinely exceeds `copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)`,
+///       every ref still commits `ok` solo (`NON_ATOMIC_BATCH_COMMITS == 0`,
+///       `NON_ATOMIC_BATCH_REFS == 0`) to preserve the `500 µs` R9 step ceiling.
+#[test]
+fn w10_r6_materialized_64k_updates_batch_within_r9_target() {
+  const PAYLOAD_BYTES: usize = 64 * 1024;
+  assert_64k_updates_batch(PAYLOAD_BYTES);
+  assert_over_budget_updates_commit_solo(PAYLOAD_BYTES);
+}

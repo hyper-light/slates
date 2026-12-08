@@ -5030,8 +5030,10 @@ impl ServerJudge<'_> {
     }
   }
 
-  /// Whether `planned` carries a large materialized `Increment` above the shard's single-quantum
-  /// copy slice, so committing it solo keeps each `push_sealed` step within the shard's R9 budget.
+  /// Whether `planned` carries a large materialized `Increment` above the half-target copy slice
+  /// of [`NON_ATOMIC_BATCH_TARGET_NS`] (`125 µs` of copy time, half of `250 µs`), preserving 4x
+  /// headroom beneath the `500 µs` R9 step ceiling while still committing genuinely multi-MiB
+  /// increments solo.
   fn is_large_work_change(&self, planned: &Planned, chain_bound: usize) -> bool {
     if !matches!(
       planned.0,
@@ -5039,8 +5041,11 @@ impl ServerJudge<'_> {
     ) {
       return false;
     }
-    let quantum = self.state.config.step_quantum_ns();
-    let clone_cap = self.state.config.copy_slice_bytes_within(quantum).max(1);
+    let clone_cap = self
+      .state
+      .config
+      .copy_slice_bytes_within(NON_ATOMIC_BATCH_TARGET_NS)
+      .max(1);
     u64::try_from(chain_bound).unwrap_or(u64::MAX) > clone_cap
   }
 
