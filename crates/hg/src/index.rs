@@ -1513,6 +1513,42 @@ impl HgIndex {
     read_changeset(&row)
   }
 
+  /// Sequential cursor over changelog rows for revisions `start..end` (`[start, end)`), in
+  /// ascending revision order (`Index::iter_range`): opens each index table meeting the range
+  /// once rather than performing a point lookup per revision (`stream_cache::emit_rbc_batch`).
+  pub fn changesets_range<'s>(
+    &'s self,
+    store: &'s ContentStore,
+    start: u32,
+    end: u32,
+  ) -> impl Iterator<Item = Option<(u32, ChangesetRow<'s>)>> + use<'s> {
+    let [s0, s1, s2, s3] = start.to_be_bytes();
+    let start_key = [LOG_ROW, CHANGELOG_KEY, s0, s1, s2, s3];
+    let end_key = if start >= end {
+      start_key.to_vec()
+    } else if end == u32::MAX {
+      past_prefix(&[LOG_ROW, CHANGELOG_KEY])
+    } else {
+      let [e0, e1, e2, e3] = end.to_be_bytes();
+      vec![LOG_ROW, CHANGELOG_KEY, e0, e1, e2, e3]
+    };
+    let exclude_max = end == u32::MAX;
+    self
+      .rows
+      .iter_range(store, (&start_key, &end_key))
+      .filter_map(move |row| {
+        let rest = row.key().strip_prefix(&[LOG_ROW, CHANGELOG_KEY])?;
+        if rest.len() != REV_BYTES {
+          return None;
+        }
+        let rev = u32::from_be_bytes(*rest.first_chunk::<REV_BYTES>()?);
+        if exclude_max && rev == u32::MAX {
+          return None;
+        }
+        Some(read_changeset(&row).map(|changeset| (rev, changeset)))
+      })
+  }
+
   /// The manifest log's or a file log's row numbered `rev`.
   pub fn revision(&self, store: &ContentStore, log: Log<'_>, rev: u32) -> Option<RevisionRow> {
     if log == Log::Changelog {

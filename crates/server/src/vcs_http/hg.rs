@@ -151,6 +151,58 @@ fn to_u64(count: usize) -> u64 {
   u64::try_from(count).unwrap_or(u64::MAX)
 }
 
+/// Counter: 1-deep double-buffered async `Want::Chunks` prefetches overlapped with shard emission
+/// or TCP writes on Mercurial HTTP streams (non-vacuity). Format: a counter name in the status
+/// report.
+pub(crate) const HG_PREFETCH_OVERLAPS: &str = "vcs_http.hg_prefetch_overlaps";
+
+std::thread_local! {
+  /// Non-vacuity counter: 1-deep chunk prefetches consumed by [`HgExchange::reply_streamed`] on
+  /// this shard thread.
+  static PREFETCH_OVERLAPS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Non-vacuity counter: total 1-deep chunk prefetches overlapped on this thread.
+#[cfg(test)]
+pub(crate) fn prefetch_overlaps() -> u64 {
+  PREFETCH_OVERLAPS.with(core::cell::Cell::get)
+}
+
+/// Records one 1-deep chunk prefetch overlap hit on this thread and shard telemetry.
+fn record_prefetch_overlap() {
+  PREFETCH_OVERLAPS.with(|count| count.set(count.get().saturating_add(1)));
+  let _ = crate::state::with_state(|state| state.count(HG_PREFETCH_OVERLAPS, 1));
+}
+
+/// 1-deep in-flight flat chunk prefetch owned by [`HgExchange`], strictly bounded to `<= 1 x
+/// turn_room` and cancellation-safe on drop (`ClientGone`).
+pub(crate) enum ChunkPrefetch {
+  /// In-flight flat chunk batch submitted to the daemon's changeset store owner.
+  Store {
+    places: Vec<slates_hg::render::StoredPlace>,
+    pending: slates_store::owner::PendingPlacesFlat,
+    asked_at: u64,
+    step_bytes: u64,
+  },
+  /// Pre-resolved flat chunk batch (for in-process mock/test [`HgStores`] implementations).
+  #[cfg(test)]
+  Ready {
+    places: Vec<slates_hg::render::StoredPlace>,
+    chunks: slates_hg::render::FlatChunks,
+  },
+}
+
+impl ChunkPrefetch {
+  /// Places requested by this in-flight prefetch.
+  fn places(&self) -> &[slates_hg::render::StoredPlace] {
+    match self {
+      Self::Store { places, .. } => places.as_slice(),
+      #[cfg(test)]
+      Self::Ready { places, .. } => places.as_slice(),
+    }
+  }
+}
+
 /// Where Mercurial repositories' served views are lent on this shard (A-662: each repository's store, kept on its owner
 /// shard with its record; A-680: the view over it), afresh for each step, as git's site's `StoreLender` lends its stores
 /// (A-640 part 2: "so a shard's state is never held across a wait"). The daemon's is
@@ -243,6 +295,32 @@ pub(crate) trait HgStores {
       }
     }
     true
+  }
+
+  /// Starts a bounded 1-deep non-blocking flat chunk prefetch for `places` (total bytes <= `room`
+  /// and `u32::MAX`) so the store owner reads the next batch while this shard emits the current
+  /// batch and writes to TCP. Default returns `None` so non-prefetching lenders (`vcs_ssh::hg`
+  /// and mock test stores) stay backward-compatible.
+  fn begin_chunks_prefetch(
+    &mut self,
+    _hold: &Self::Hold,
+    _id: RepositoryId,
+    _places: Vec<slates_hg::render::StoredPlace>,
+    _room: u64,
+  ) -> Option<ChunkPrefetch> {
+    None
+  }
+
+  /// Finishes an in-flight [`ChunkPrefetch`], returning the flat chunks or `None` on refusal.
+  async fn finish_chunks_prefetch(
+    &mut self,
+    prefetch: ChunkPrefetch,
+  ) -> Option<slates_hg::render::FlatChunks> {
+    match prefetch {
+      #[cfg(test)]
+      ChunkPrefetch::Ready { chunks, .. } => Some(chunks),
+      ChunkPrefetch::Store { .. } => None,
+    }
   }
 }
 
@@ -1120,6 +1198,8 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// Bounded recorder teeing a bulk clone stream (`stream_out`, `stream2`, full `bundle2`) into
   /// the owner-shard bulk cache upon clean completion.
   bulk_recorder: Option<BulkRecorder>,
+  /// At most 1 in-flight flat chunk prefetch (`<= 1 x turn_room`), dropped cleanly on `ClientGone`.
+  prefetch: Option<ChunkPrefetch>,
   /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
   /// small cache hits promoted straight into `Decision::ServeFixed`).
   head_fields_sent: bool,
@@ -1152,6 +1232,7 @@ impl<S: HgStores> HgExchange<S> {
       pacing: crate::vcs_store::upload::Pacing::default(),
       streamed_since: None,
       bulk_recorder: None,
+      prefetch: None,
       head_fields_sent: true,
     }
   }
@@ -1205,6 +1286,7 @@ impl<S: HgStores> HgExchange<S> {
       pacing: crate::vcs_store::upload::Pacing::default(),
       streamed_since: None,
       bulk_recorder: None,
+      prefetch: None,
       head_fields_sent: false,
     })
   }
@@ -1583,8 +1665,80 @@ impl<S: HgStores> HgExchange<S> {
     Ok(())
   }
 
-  /// Advances a streamed store-backed reply by one reply run, teeing bytes into `bulk_recorder`
-  /// and committing completed cacheable payloads into the owner-shard bulk cache.
+  /// Fulfills `streamed`'s active store want, consuming a matching 1-deep in-flight
+  /// [`ChunkPrefetch`] when available and falling back to [`HgStores::answer_wants`] otherwise.
+  async fn fulfill_streamed_wants(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+  ) -> Result<(), Failed> {
+    if let Some(slates_hg::render::Want::Chunks { places }) =
+      slates_hg::render::StoreWants::wants(&*streamed)
+      && let Some(prefetch) = self.prefetch.take()
+      && prefetch.places().starts_with(places.as_slice())
+    {
+      let wanted_len = places.len();
+      let exact = prefetch.places().len() == wanted_len;
+      let Some(mut flat) = self.stores.finish_chunks_prefetch(prefetch).await else {
+        return Err(Failed(Status::SERVICE_UNAVAILABLE));
+      };
+      if !exact {
+        flat.ranges.truncate(wanted_len);
+      }
+      record_prefetch_overlap();
+      slates_hg::render::StoreWants::give_chunks_flat(&mut *streamed, flat);
+      return Ok(());
+    }
+    let answered = match self.generation.as_ref() {
+      Some(generation) => {
+        self
+          .stores
+          .answer_wants(
+            (generation, self.repository.id, self.request_room),
+            &mut *streamed,
+          )
+          .await
+      }
+      None => false,
+    };
+    if !answered {
+      return Err(Failed(Status::SERVICE_UNAVAILABLE));
+    }
+    Ok(())
+  }
+
+  /// Launches at most 1 bounded (`<= 1 x turn_room`) async flat chunk prefetch if none is already
+  /// in flight, overlapping store owner reads with shard emission and TCP writes.
+  fn maybe_start_prefetch(&mut self, streamed: &hg_http::Streamed) {
+    if self.prefetch.is_some() {
+      return;
+    }
+    let Some(generation) = self.generation.as_ref() else {
+      return;
+    };
+    let turn_room = self
+      .stores
+      .fetch_turn(self.repository.id)
+      .map_or(self.request_room, |(room, _)| room);
+    let places = match slates_hg::render::StoreWants::wants(streamed) {
+      Some(slates_hg::render::Want::Chunks { places }) => places.clone(),
+      None => match streamed.peek_next_chunks(turn_room) {
+        Some(places) => places,
+        None => return,
+      },
+      Some(_) => return,
+    };
+    if places.is_empty() {
+      return;
+    }
+    self.prefetch =
+      self
+        .stores
+        .begin_chunks_prefetch(generation, self.repository.id, places, turn_room);
+  }
+
+  /// Advances a streamed store-backed reply by one reply run with 1-deep double-buffered async
+  /// chunk prefetch, teeing bytes into `bulk_recorder` and committing completed cacheable payloads
+  /// into the owner-shard bulk cache.
   async fn reply_streamed(
     &mut self,
     mut streamed: Box<hg_http::Streamed>,
@@ -1598,25 +1752,24 @@ impl<S: HgStores> HgExchange<S> {
       .fetch_turn(self.repository.id)
       .map_or(0, |(_, quantum)| quantum);
     loop {
-      let answered = match self.generation.as_ref() {
-        Some(generation) => {
-          self
-            .stores
-            .answer_wants(
-              (generation, self.repository.id, self.request_room),
-              &mut *streamed,
-            )
-            .await
-        }
-        None => false,
-      };
-      if !answered {
+      if let Err(err) = self.fulfill_streamed_wants(&mut streamed).await {
+        self.prefetch = None;
         self.bulk_recorder = None;
-        return Err(Failed(Status::SERVICE_UNAVAILABLE));
+        return Err(err);
       }
-      let more = self.turn(&mut streamed, out)?;
+      self.maybe_start_prefetch(&streamed);
+      let more = match self.turn(&mut streamed, out) {
+        Ok(more) => more,
+        Err(err) => {
+          self.prefetch = None;
+          self.bulk_recorder = None;
+          return Err(err);
+        }
+      };
+      let byte_hint = streamed.stream_byte_hint();
       if !more {
-        self.record_streamed_slice(out.get(before_out..).unwrap_or_default(), true);
+        self.prefetch = None;
+        self.record_streamed_slice(byte_hint, out.get(before_out..).unwrap_or_default(), true);
         self.generation = None;
         if let Some(since) = self.streamed_since.take() {
           crate::vcs_store::hg_view::stream_spanned(
@@ -1630,19 +1783,26 @@ impl<S: HgStores> HgExchange<S> {
         || slates_hg::render::StoreWants::wants(&*streamed).is_none()
         || (quantum > 0 && elapsed >= quantum)
       {
-        self.record_streamed_slice(out.get(before_out..).unwrap_or_default(), false);
+        self.maybe_start_prefetch(&streamed);
+        self.record_streamed_slice(byte_hint, out.get(before_out..).unwrap_or_default(), false);
         self.answered = Some(Made::Streamed(streamed));
         return Ok(true);
       }
     }
   }
 
-  /// Tees emitted reply bytes into `bulk_recorder`, dropping it on overflow (releasing its budget
-  /// reservation and active-key claim) and committing to the owner-shard bulk cache on completion.
-  fn record_streamed_slice(&mut self, slice: &[u8], done: bool) {
+  /// Tees emitted reply bytes into `bulk_recorder` (pre-sizing once from `byte_hint` when known),
+  /// dropping it on overflow (releasing its budget reservation and active-key claim) and
+  /// committing to the owner-shard bulk cache on completion.
+  fn record_streamed_slice(&mut self, byte_hint: Option<u64>, slice: &[u8], done: bool) {
     let Some(mut recorder) = self.bulk_recorder.take() else {
       return;
     };
+    if let Some(hint) = byte_hint
+      && let Ok(hint_bytes) = usize::try_from(hint)
+    {
+      recorder.reserve_hint(hint_bytes);
+    }
     if !recorder.extend(slice) {
       return;
     }
@@ -2150,3 +2310,518 @@ fn heads_match_all(heads: &[u8], expected: &[slates_hg::Node]) -> bool {
 #[cfg(test)]
 #[path = "tests/hg.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w12_a2_tests {
+  use std::collections::BTreeMap;
+  use std::future::Future;
+  use std::pin::pin;
+  use std::task::{Context, Poll, Waker};
+
+  use slates_db::HostId;
+  use slates_db::catalog::{
+    ObjectFormat, Principal, RepositoryId, RepositoryPolicy, RepositoryRecord, VcsTool,
+  };
+  use slates_hg::index::{HgIndex, Log, NewChangeset, NewRevision, ToSize};
+  use slates_hg::render::{FlatChunks, StepCopy, StoredPlace, StoredRevision, Want};
+  use slates_hg::revlog_chunk::{self, Pass};
+  use slates_hg::serve::indexed::{Indexed, State as IndexedState};
+  use slates_hg::{Admission, NULL_NODE, Node};
+  use slates_http::head::{Head, HeadReader, Progress};
+  use slates_vcs::ContentStore;
+
+  use super::{ChunkPrefetch, HgExchange, HgStores, prefetch_overlaps};
+  use crate::repository::hg_push::Pushing;
+  use crate::vcs_http::{ClientGone, Exchange};
+
+  const REPO_ID: RepositoryId = RepositoryId { bytes: [0xA2; 16] };
+
+  fn poll_now<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => out,
+      Poll::Pending => panic!("w12_a2 mock future must resolve synchronously"),
+    }
+  }
+
+  fn parse_head<'a>(raw: &'a [u8]) -> Head<'a> {
+    let mut room = slates_http::Admission::new(1 << 20);
+    let mut reader = HeadReader::new();
+    match reader.read(raw, &mut room).unwrap() {
+      Progress::Complete { value, .. } => value,
+      Progress::Partial => panic!("incomplete test HTTP head"),
+    }
+  }
+
+  fn repo_record() -> RepositoryRecord {
+    RepositoryRecord {
+      index_bits: 0,
+      id: REPO_ID,
+      name: "w12-a2".to_owned(),
+      tool: VcsTool::Mercurial,
+      format: ObjectFormat::Sha1,
+      default_branch: None,
+      owner: Principal::Uid {
+        host: HostId(0),
+        uid: 1,
+      },
+      policy: RepositoryPolicy {
+        version: 1,
+        rules: Vec::new(),
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    }
+  }
+
+  fn node_for(kind: u8, idx: u32) -> Node {
+    let mut out = [0u8; 20];
+    out[0] = kind;
+    let bytes = idx.to_be_bytes();
+    out[16] = bytes[0];
+    out[17] = bytes[1];
+    out[18] = bytes[2];
+    out[19] = bytes[3].saturating_add(1);
+    out
+  }
+
+  fn encode_hex_node(node: &Node) -> String {
+    let mut out = Vec::new();
+    slates_hg::pushkey::encode_hex(node, &mut out);
+    String::from_utf8(out).unwrap()
+  }
+
+  struct Fixture {
+    index: HgIndex,
+    content: ContentStore,
+    rows: BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: BTreeMap<([u8; 32], u64), Vec<u8>>,
+    tip: Node,
+  }
+
+  impl Fixture {
+    fn build(revs: u32) -> Self {
+      let mut content = ContentStore::new(1 << 24, 1 << 20).unwrap();
+      let mut index = HgIndex::new();
+      let mut rows = BTreeMap::new();
+      let mut chunks = BTreeMap::new();
+      let mut cl_lens = Vec::new();
+      let mut mf_lens = Vec::new();
+      let mut file_lens: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+      let mut prev_cl = NULL_NODE;
+      let mut prev_mf = NULL_NODE;
+      let mut file_prev: BTreeMap<Vec<u8>, Node> = BTreeMap::new();
+      let mut payload_counter = 1u64;
+
+      let mut store_rev = |log_name: &[u8], node: Node, plain: &[u8]| -> StoredRevision {
+        let mut stored_chunk = Vec::new();
+        let len = revlog_chunk::chunk(plain, Pass::Send, &mut stored_chunk).unwrap();
+        let mut payload = [0u8; 32];
+        payload[..8].copy_from_slice(&payload_counter.to_le_bytes());
+        payload_counter = payload_counter.saturating_add(1);
+        let place = StoredPlace {
+          payload,
+          offset: 0,
+          len,
+          chunk: true,
+        };
+        let rev = StoredRevision {
+          text: *blake3::hash(plain).as_bytes(),
+          base: None,
+          place,
+        };
+        rows.insert((log_name.to_vec(), node), rev);
+        chunks.insert((payload, 0), stored_chunk);
+        rev
+      };
+
+      for rev in 0..revs {
+        let cnode = node_for(1, rev);
+        let mnode = node_for(2, rev);
+        let fpath = format!("dir/file-{}.txt", rev % 4).into_bytes();
+        let fnode = node_for(3, rev);
+        let fp1 = file_prev.get(&fpath).copied().unwrap_or(NULL_NODE);
+        let mut fbody = Vec::with_capacity(1024);
+        let mut seed = u64::from(rev)
+          .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+          .wrapping_add(1);
+        for _ in 0..1024 {
+          seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+          fbody.push(u8::try_from((seed >> 33) & 0xff).unwrap_or(0));
+        }
+        let f_stored = store_rev(&fpath, fnode, &fbody);
+        file_prev.insert(fpath.clone(), fnode);
+
+        let mut mbody = Vec::new();
+        for (path, node) in &file_prev {
+          mbody.extend_from_slice(path);
+          mbody.push(0);
+          mbody.extend_from_slice(encode_hex_node(node).as_bytes());
+          mbody.push(b'\n');
+        }
+        let m_stored = store_rev(b"\0manifest", mnode, &mbody);
+
+        let cbody = format!(
+          "{}\nauthor <a@example.com>\n0 0\n{}\n\ncommit {rev}\n",
+          encode_hex_node(&mnode),
+          String::from_utf8_lossy(&fpath)
+        )
+        .into_bytes();
+        let c_stored = store_rev(b"\0changelog", cnode, &cbody);
+        let c_cid = content.put(&cbody).unwrap();
+        let branch: &[u8] = if rev % 5 == 0 { b"stable" } else { b"default" };
+        let _ = index
+          .append_changesets(
+            &mut content,
+            &[NewChangeset {
+              node: cnode,
+              p1: prev_cl,
+              p2: NULL_NODE,
+              flags: 0,
+              len: cbody.len() as u64,
+              text: c_cid,
+              manifest: mnode,
+              closed: false,
+              branch,
+            }],
+          )
+          .unwrap();
+        prev_cl = cnode;
+        cl_lens.push(u32::try_from(c_stored.place.len).unwrap());
+
+        let m_cid = content.put(&mbody).unwrap();
+        let _ = index
+          .append_revisions(
+            &mut content,
+            Log::Manifest,
+            &[NewRevision {
+              node: mnode,
+              p1: prev_mf,
+              p2: NULL_NODE,
+              link: cnode,
+              flags: 0,
+              len: mbody.len() as u64,
+              bytes: m_cid,
+              block: None,
+            }],
+          )
+          .unwrap();
+        prev_mf = mnode;
+        mf_lens.push(u32::try_from(m_stored.place.len).unwrap());
+
+        let f_cid = content.put(&fbody).unwrap();
+        let _ = index
+          .append_revisions(
+            &mut content,
+            Log::File(&fpath),
+            &[NewRevision {
+              node: fnode,
+              p1: fp1,
+              p2: NULL_NODE,
+              link: cnode,
+              flags: 0,
+              len: fbody.len() as u64,
+              bytes: f_cid,
+              block: None,
+            }],
+          )
+          .unwrap();
+        file_lens
+          .entry(fpath)
+          .or_default()
+          .push(u32::try_from(f_stored.place.len).unwrap());
+      }
+
+      for (path, lens) in &file_lens {
+        index
+          .keep_sized(
+            &mut content,
+            Log::File(path),
+            ToSize {
+              from: 0,
+              lengths: lens,
+              streamable: true,
+            },
+          )
+          .unwrap();
+      }
+      index
+        .keep_sized(
+          &mut content,
+          Log::Manifest,
+          ToSize {
+            from: 0,
+            lengths: &mf_lens,
+            streamable: true,
+          },
+        )
+        .unwrap();
+      index
+        .keep_sized(
+          &mut content,
+          Log::Changelog,
+          ToSize {
+            from: 0,
+            lengths: &cl_lens,
+            streamable: true,
+          },
+        )
+        .unwrap();
+      Self {
+        index,
+        content,
+        rows,
+        chunks,
+        tip: prev_cl,
+      }
+    }
+
+    fn fetch_flat(&self, places: &[StoredPlace]) -> FlatChunks {
+      let mut data = Vec::new();
+      let mut ranges = Vec::with_capacity(places.len());
+      for place in places {
+        let bytes = self
+          .chunks
+          .get(&(place.payload, place.offset))
+          .expect("stored chunk");
+        let start = u32::try_from(data.len()).unwrap();
+        data.extend_from_slice(bytes);
+        let end = u32::try_from(data.len()).unwrap();
+        ranges.push(start..end);
+      }
+      FlatChunks { data, ranges }
+    }
+  }
+
+  struct MockHgStores<'f> {
+    fixture: &'f Fixture,
+    flat_and_prefetch: bool,
+    turn_room: u64,
+  }
+
+  impl HgStores for MockHgStores<'_> {
+    type Store<'s> = Indexed<'s>;
+    type Hold = RepositoryId;
+
+    fn holds(&self, id: RepositoryId) -> bool {
+      id == REPO_ID
+    }
+
+    fn lend<R>(
+      &mut self,
+      id: RepositoryId,
+      room: &mut Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+    ) -> Option<R> {
+      if id != REPO_ID {
+        return None;
+      }
+      let state = IndexedState {
+        roots: &[],
+        bookmarks: &[],
+        publishing: true,
+        markers: &[],
+      };
+      let view = Indexed::new(
+        &self.fixture.index,
+        &self.fixture.content,
+        state,
+        (StepCopy::unlearned(2048, 64), room),
+      )
+      .ok()?;
+      Some(step(&view, room))
+    }
+
+    async fn push(
+      &mut self,
+      _id: RepositoryId,
+      _pushing: Pushing<'_>,
+      _room: &mut Admission,
+    ) -> Option<slates_hg::push::Outcome> {
+      None
+    }
+
+    fn fetch_turn(&self, id: RepositoryId) -> Option<(u64, u64)> {
+      (id == REPO_ID).then_some((self.turn_room, 0))
+    }
+
+    fn hold(&mut self, id: RepositoryId, _room: &mut Admission) -> Option<RepositoryId> {
+      (id == REPO_ID).then_some(id)
+    }
+
+    fn lend_held<R>(
+      &mut self,
+      hold: &RepositoryId,
+      room: &mut Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+    ) -> Option<R> {
+      self.lend(*hold, room, step)
+    }
+
+    async fn answer_wants(
+      &mut self,
+      _ctx: (&RepositoryId, RepositoryId, u64),
+      wants: &mut dyn slates_hg::render::StoreWants,
+    ) -> bool {
+      while let Some(want) = wants.wants().cloned() {
+        match want {
+          Want::Rows { logs } => {
+            let found = logs
+              .iter()
+              .map(|(log, nodes)| {
+                nodes
+                  .iter()
+                  .map(|node| self.fixture.rows.get(&(log.clone(), *node)).copied())
+                  .collect()
+              })
+              .collect();
+            wants.give_rows(found);
+          }
+          Want::Chunks { places } => {
+            if self.flat_and_prefetch {
+              wants.give_chunks_flat(self.fixture.fetch_flat(&places));
+            } else {
+              wants.give_chunks(self.fixture.fetch_flat(&places).into_vecs());
+            }
+          }
+          Want::Texts { .. } => return false,
+        }
+      }
+      true
+    }
+
+    fn begin_chunks_prefetch(
+      &mut self,
+      _hold: &RepositoryId,
+      _id: RepositoryId,
+      places: Vec<StoredPlace>,
+      room: u64,
+    ) -> Option<ChunkPrefetch> {
+      if !self.flat_and_prefetch {
+        return None;
+      }
+      let cap = room.min(u64::from(u32::MAX));
+      let mut admission = Admission::new(cap);
+      for place in &places {
+        admission.charge(place.len).ok()?;
+      }
+      let chunks = self.fixture.fetch_flat(&places);
+      Some(ChunkPrefetch::Ready { places, chunks })
+    }
+  }
+
+  fn drive_exchange(fixture: &Fixture, raw_req: &[u8], flat_and_prefetch: bool) -> Vec<u8> {
+    let head = parse_head(raw_req);
+    let stores = MockHgStores {
+      fixture,
+      flat_and_prefetch,
+      turn_room: 16 * 1024,
+    };
+    let mut exchange =
+      HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+    let mut out = Vec::new();
+    poll_now(exchange.body_end(ClientGone::never())).unwrap();
+    let _ = poll_now(exchange.reply_fields()).unwrap();
+    while poll_now(exchange.reply(&mut out, ClientGone::never())).unwrap() {}
+    out
+  }
+
+  fn assert_client_gone_prefetch_drop(fixture: &Fixture, req: &[u8], baseline: &[u8]) {
+    let head = parse_head(req);
+    let stores = MockHgStores {
+      fixture,
+      flat_and_prefetch: true,
+      turn_room: 16 * 1024,
+    };
+    let mut cancelled =
+      HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+    poll_now(cancelled.body_end(ClientGone::never())).unwrap();
+    let mut partial = Vec::new();
+    let mut saw_live_prefetch = false;
+    for _ in 0..32 {
+      if !poll_now(cancelled.reply(&mut partial, ClientGone::never())).unwrap() {
+        break;
+      }
+      if cancelled.prefetch.is_some() {
+        saw_live_prefetch = true;
+        break;
+      }
+    }
+    assert!(
+      saw_live_prefetch,
+      "expected live 1-deep prefetch before ClientGone drop"
+    );
+    drop(cancelled);
+    assert_eq!(drive_exchange(fixture, req, true), baseline);
+  }
+
+  fn assert_w12_counters_advanced(before: (u64, u64, u64, u64)) {
+    let (flat_before, overlaps_before, direct_before, rbc_before) = before;
+    assert!(
+      slates_hg::render::flat_chunk_batches() > flat_before,
+      "flat_chunk_batches must advance"
+    );
+    assert!(
+      prefetch_overlaps() > overlaps_before,
+      "prefetch_overlaps must advance"
+    );
+    assert!(
+      slates_hg::serve::http::uncompressed_direct_writes() > direct_before,
+      "uncompressed_direct_writes must advance"
+    );
+    assert!(
+      slates_hg::render::rbc_sequential_scans() > rbc_before,
+      "rbc_sequential_scans must advance"
+    );
+  }
+
+  /// W12-A2 end-to-end oracle parity + non-vacuity + `ClientGone` cancellation drop test.
+  /// Do: stream both `stream2` (`stream=1`, `comp=none`) and `getbundle` (`cg=1`, `comp=none`)
+  /// over a 64-changeset fixture through (a) legacy `Vec<Vec<u8>>` non-prefetching `HgStores` and
+  /// (b) flat-chunk 1-deep double-buffered `HgStores`, then drop an in-flight `HgExchange` right
+  /// after prefetch begins (`ClientGone`) and run a fresh clone to completion.
+  /// Expect: byte-for-byte identical wire payloads across both `stream2` and `getbundle`,
+  /// non-vacuity counters `flat_chunk_batches > 0`, `prefetch_overlaps > 0`,
+  /// `uncompressed_direct_writes > 0`, `rbc_sequential_scans > 0`, and clean `ClientGone` drop
+  /// recovery with identical post-drop output.
+  #[test]
+  fn places_bytes_flat_and_double_buffer_byte_identical() {
+    let fixture = Fixture::build(64);
+    let head_hex = encode_hex_node(&fixture.tip);
+    let stream2_req = format!(
+      "GET /w12-a2?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=none,zstd\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&heads={head_hex}&stream=1\r\n\r\n"
+    );
+    let cg_req = format!(
+      "GET /w12-a2?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=none,zstd\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+    );
+
+    let baseline_stream2 = drive_exchange(&fixture, stream2_req.as_bytes(), false);
+    let baseline_cg = drive_exchange(&fixture, cg_req.as_bytes(), false);
+    assert!(baseline_stream2.len() > 8192);
+    assert!(baseline_cg.len() > 2048);
+
+    let before = (
+      slates_hg::render::flat_chunk_batches(),
+      prefetch_overlaps(),
+      slates_hg::serve::http::uncompressed_direct_writes(),
+      slates_hg::render::rbc_sequential_scans(),
+    );
+    let flat_stream2 = drive_exchange(&fixture, stream2_req.as_bytes(), true);
+    let flat_cg = drive_exchange(&fixture, cg_req.as_bytes(), true);
+
+    assert_eq!(flat_stream2, baseline_stream2);
+    assert_eq!(flat_cg, baseline_cg);
+    assert_w12_counters_advanced(before);
+    assert_client_gone_prefetch_drop(&fixture, stream2_req.as_bytes(), &baseline_stream2);
+  }
+}

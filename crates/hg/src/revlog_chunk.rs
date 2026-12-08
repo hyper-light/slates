@@ -136,6 +136,24 @@ struct State {
   frame: Vec<u8>,
 }
 
+/// A thread's revlog-chunk decompression state ([`decode_within`], [`decode_counted`]): one bare
+/// [`crate::compression::ZstdDecoder`] (`KEPT_ZSTD_PER_THREAD = 1`, auto-trimmed to zero streaming
+/// window buffers) and one bounded scratch buffer shrunk back to [`decode_window_bytes`] after
+/// large blobs.
+struct DecodeState {
+  zstd: crate::compression::ZstdDecoder,
+  scratch: Vec<u8>,
+}
+
+impl DecodeState {
+  fn new() -> Self {
+    Self {
+      zstd: crate::compression::ZstdDecoder::new(),
+      scratch: Vec::new(),
+    }
+  }
+}
+
 thread_local! {
   static STATE: RefCell<State> = const {
     RefCell::new(State {
@@ -143,6 +161,7 @@ thread_local! {
       frame: Vec::new(),
     })
   };
+  static DECODE_STATE: RefCell<DecodeState> = RefCell::new(DecodeState::new());
   static COUNTS: Cell<ChunkCounts> = const {
     Cell::new(ChunkCounts {
       count: PassCounts {
@@ -230,35 +249,106 @@ pub enum DecodeRefused {
   Corrupt,
 }
 
-/// Decodes `stored` into at most `most` plain bytes (charging decoder state separately),
-/// distinguishing admission exhaustion from corrupt chunk data.
-fn decode_within_typed(stored: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused> {
-  let engine = match stored.first() {
-    Some(&crate::revlog::ZLIB) => crate::compression::Engine::Zlib,
-    Some(&crate::revlog::ZSTD) => crate::compression::Engine::Zstd,
-    _ => crate::compression::Engine::Uncompressed,
-  };
-  let held =
-    crate::compression::decoder_held(engine, stored).map_err(|_| DecodeRefused::Corrupt)?;
-  let mut admission = crate::Admission::new(most.saturating_add(held));
-  let plain = match decode(stored, 0, &mut admission) {
-    Ok(plain) => plain,
-    Err(crate::revlog::Refused::PastAdmission(past)) => {
-      return Err(DecodeRefused::PastAdmission(crate::PastAdmission {
+/// Derived retained capacity ceiling for thread-local decode scratch: Mercurial's inline revlog
+/// window ([`MAX_INLINE_DATA`], 128 KiB), preventing RSS spikes after decompressing large blobs.
+pub(crate) fn decode_window_bytes() -> usize {
+  usize::try_from(MAX_INLINE_DATA).unwrap_or(usize::MAX)
+}
+
+/// Clears `scratch` and shrinks its capacity back within [`decode_window_bytes`] whenever a large
+/// blob grew it past the retained window.
+fn trim_decode_scratch(scratch: &mut Vec<u8>) {
+  scratch.clear();
+  let limit = decode_window_bytes();
+  if scratch.capacity() > limit {
+    scratch.shrink_to(limit);
+    if scratch.capacity() > limit {
+      *scratch = Vec::new();
+    }
+  }
+}
+
+/// Maps a [`crate::compression::StreamRefusal`] during one-shot chunk decoding into [`DecodeRefused`].
+fn map_stream_refusal(err: crate::compression::StreamRefusal, most: u64) -> DecodeRefused {
+  match err {
+    crate::compression::StreamRefusal::PastAdmission { past, .. } => {
+      DecodeRefused::PastAdmission(crate::PastAdmission {
         asked: past.asked.max(most.saturating_add(1)),
         left: most,
-      }));
+      })
     }
-    Err(_) => return Err(DecodeRefused::Corrupt),
-  };
-  let len = to_u64(plain.len());
+    _ => DecodeRefused::Corrupt,
+  }
+}
+
+/// Validates that `bytes.len() <= most` and copies `bytes` into an exact-sized `Vec<u8>`.
+fn copy_within(bytes: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused> {
+  let len = to_u64(bytes.len());
   if len > most {
     return Err(DecodeRefused::PastAdmission(crate::PastAdmission {
       asked: len,
       left: most,
     }));
   }
-  Ok(plain)
+  let mut out = Vec::new();
+  out
+    .try_reserve_exact(bytes.len())
+    .map_err(|_| DecodeRefused::Corrupt)?;
+  out.extend_from_slice(bytes);
+  Ok(out)
+}
+
+/// Decodes a zstd or zlib stored revlog chunk using `state`'s reusable bare decoder and bounded
+/// scratch buffer, always shrinking `state.scratch` back within [`decode_window_bytes`] on exit.
+fn decode_compressed_with(
+  state: &mut DecodeState,
+  engine: crate::compression::Engine,
+  stored: &[u8],
+  most: u64,
+) -> Result<Vec<u8>, DecodeRefused> {
+  let held =
+    crate::compression::decoder_held(engine, stored).map_err(|_| DecodeRefused::Corrupt)?;
+  let mut admission = crate::Admission::new(most.saturating_add(held));
+  state.scratch.clear();
+  let inflated = match engine {
+    crate::compression::Engine::Zstd => state
+      .zstd
+      .inflate_into(stored, &mut admission, &mut state.scratch)
+      .map(|_| ()),
+    crate::compression::Engine::Zlib => {
+      crate::compression::inflate_zlib_reused(stored, &mut admission, &mut state.scratch)
+        .map(|_| ())
+    }
+    _ => return Err(DecodeRefused::Corrupt),
+  };
+  let result = match inflated {
+    Ok(()) => copy_within(&state.scratch, most),
+    Err(err) => Err(map_stream_refusal(err, most)),
+  };
+  trim_decode_scratch(&mut state.scratch);
+  state.zstd.trim();
+  result
+}
+
+/// Decodes `stored` into at most `most` plain bytes (charging decoder state separately), reusing
+/// this thread's bare `ZstdDecoder` and bounded scratch buffer while distinguishing admission
+/// exhaustion from corrupt chunk data.
+fn decode_within_typed(stored: &[u8], most: u64) -> Result<Vec<u8>, DecodeRefused> {
+  let engine = match stored.first() {
+    None => return Ok(Vec::new()),
+    Some(&0) => return copy_within(stored, most),
+    Some(&UNCOMPRESSED) => return copy_within(stored.get(1..).unwrap_or_default(), most),
+    Some(&crate::revlog::ZLIB) => crate::compression::Engine::Zlib,
+    Some(&crate::revlog::ZSTD) => crate::compression::Engine::Zstd,
+    Some(_) => return Err(DecodeRefused::Corrupt),
+  };
+  DECODE_STATE.with(|cell| {
+    if let Ok(mut state) = cell.try_borrow_mut() {
+      return decode_compressed_with(&mut state, engine, stored, most);
+    }
+    let mut local = DecodeState::new();
+    decode_compressed_with(&mut local, engine, stored, most)
+  })
 }
 
 /// `stored`, a chunk as a revlog keeps it, decoded into at most `most` bytes: its decoder's own memory charged apart
@@ -388,14 +478,100 @@ pub fn take_counts() -> ChunkCounts {
   COUNTS.with(|counts| counts.replace(ChunkCounts::default()))
 }
 
-/// Drops this thread's zstd context and buffer (a shard gone idle): the bytes the buffer held.
+/// Drops this thread's zstd compression/decompression contexts and buffers (a shard gone idle):
+/// the bytes the buffers held.
 pub fn let_go() -> u64 {
-  STATE
+  let comp = STATE
     .try_with(|state| {
       state.try_borrow_mut().map_or(0, |mut state| {
         state.context = None;
         to_u64(core::mem::take(&mut state.frame).capacity())
       })
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+  let decomp = DECODE_STATE
+    .try_with(|state| {
+      state.try_borrow_mut().map_or(0, |mut state| {
+        state.zstd = crate::compression::ZstdDecoder::new();
+        to_u64(core::mem::take(&mut state.scratch).capacity())
+      })
+    })
+    .unwrap_or(0);
+  comp.saturating_add(decomp)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    DECODE_STATE, DecodeRefused, Pass, chunk, decode_counted, decode_window_bytes, decode_within,
+    decode_within_typed, let_go,
+  };
+
+  fn decode_scratch_capacity() -> usize {
+    DECODE_STATE.with(|state| state.borrow().scratch.capacity())
+  }
+
+  fn decode_zstd_reuses() -> u64 {
+    DECODE_STATE.with(|state| state.borrow().zstd.reuses())
+  }
+
+  /// W12-A2 TLS decode scratch shrink & forged-FCS guard. Do: decode two small zstd chunks, then
+  /// decode a large blob (`4 x window_bytes`), then attempt a forged-FCS 64 MiB zstd bomb frame
+  /// under a tight limit. Expect: TLS bare `ZstdDecoder` reuses across chunks (`reuses >= 1`),
+  /// exact decoded bytes for every valid chunk, scratch capacity shrunk back to `<= window_bytes`
+  /// after the large blob, and the forged-FCS frame refused with `PastAdmission` without leaving
+  /// oversized scratch behind.
+  #[test]
+  fn revlog_chunk_tls_scratch_shrinks_after_large_blob() {
+    let _ = let_go();
+    let window = decode_window_bytes();
+    let small_plain = vec![b'a'; 1024];
+    let mut small_stored = Vec::new();
+    chunk(&small_plain, Pass::Send, &mut small_stored).unwrap();
+    assert_eq!(
+      decode_within(&small_stored, 1 << 20).as_deref(),
+      Some(small_plain.as_slice())
+    );
+    assert_eq!(decode_counted(&small_stored, 1 << 20).unwrap(), small_plain);
+    assert!(
+      decode_zstd_reuses() >= 1,
+      "TLS bare ZstdDecoder must be reused across chunks"
+    );
+
+    let big_len = window.saturating_mul(4).saturating_add(4096);
+    let big_plain: Vec<u8> = (0..big_len)
+      .map(|i| u8::try_from((i.wrapping_mul(31)) & 0xff).unwrap_or(0))
+      .collect();
+    let mut big_stored = Vec::new();
+    chunk(&big_plain, Pass::Send, &mut big_stored).unwrap();
+    let decoded = decode_within(&big_stored, (big_len as u64).saturating_mul(2)).unwrap();
+    assert_eq!(decoded, big_plain);
+    assert!(
+      decode_scratch_capacity() <= window,
+      "TLS scratch cap {} exceeded window_bytes {window} after large blob",
+      decode_scratch_capacity()
+    );
+
+    // Forged Frame_Content_Size = 64 MiB with 1 KiB window descriptor and 1-byte raw last block.
+    let mut forged = Vec::with_capacity(14);
+    forged.extend_from_slice(&0xFD2F_B528_u32.to_le_bytes());
+    forged.push(0x80); // FCS_Flag = 2 (4-byte FCS), Single_Segment = 0
+    forged.push(0x00); // windowLog = 10 (1 KiB)
+    forged.extend_from_slice(&(64_u32 << 20).to_le_bytes());
+    forged.extend_from_slice(&[0x09, 0x00, 0x00, b'A']); // 1-byte last raw block
+    let err = decode_within_typed(&forged, 4096).unwrap_err();
+    assert!(
+      matches!(
+        err,
+        DecodeRefused::PastAdmission(_) | DecodeRefused::Corrupt
+      ),
+      "forged FCS frame must be refused, got {err:?}"
+    );
+    assert!(
+      decode_scratch_capacity() <= window,
+      "forged FCS frame left TLS scratch cap {} > {window}",
+      decode_scratch_capacity()
+    );
+    let _ = let_go();
+  }
 }

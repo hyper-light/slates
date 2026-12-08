@@ -64,7 +64,7 @@ use slates_rt::sync::{self, ChannelReceiver, Sender, SyncError};
 use crate::log::{Header, Located, Section, SectionKind, SyncPolicy};
 use crate::staging::{Identity, Staging};
 use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError};
-use crate::texts::{Place, TextCache, TextCacheFigures, TextRow};
+use crate::texts::{FlatChunks, Place, TextCache, TextCacheFigures, TextRow};
 
 /// A landed changeset's section as a replay reads it: its kind, where its bytes are in the log and their length, and
 /// the bytes themselves when they fit one read piece ([`PIECE_BYTES`]: a record, a small `Texts`); a longer section is
@@ -124,6 +124,7 @@ enum Reply {
   PathTexts(Vec<(u64, Identity)>),
   TextsByTool(TextsByToolRows),
   Places(Vec<Vec<u8>>),
+  PlacesFlat(FlatChunks),
 }
 
 /// Single-channel reply envelope carrying the optional [`Served`] breakdown inline alongside the
@@ -310,6 +311,10 @@ enum Request {
   Places {
     places: Vec<Place>,
   },
+  PlacesFlat {
+    places: Vec<Place>,
+    max_bytes: u64,
+  },
 }
 
 impl Request {
@@ -336,6 +341,7 @@ impl Request {
       Request::PathTexts { .. } => "path texts",
       Request::TextsByTool { .. } => "texts by tool",
       Request::Places { .. } => "places",
+      Request::PlacesFlat { .. } => "places flat",
     }
   }
 }
@@ -752,6 +758,11 @@ impl fmt::Debug for Request {
       Request::Places { places } => f
         .debug_struct("Places")
         .field("places", &places.len())
+        .finish_non_exhaustive(),
+      Request::PlacesFlat { places, max_bytes } => f
+        .debug_struct("PlacesFlat")
+        .field("places", &places.len())
+        .field("max_bytes", max_bytes)
         .finish_non_exhaustive(),
       Request::Read { offset, len } => f
         .debug_struct("Read")
@@ -1193,6 +1204,9 @@ fn dispatch_request(
       .collect::<Result<TextsByToolRows, StoreError>>()
       .map(Reply::TextsByTool),
     Request::Places { places } => store.places_bytes(staging, &places).map(Reply::Places),
+    Request::PlacesFlat { places, max_bytes } => store
+      .places_bytes_flat(staging, &places, max_bytes)
+      .map(Reply::PlacesFlat),
     Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
   }
 }
@@ -1424,6 +1438,7 @@ impl StoreHandle {
         | Request::Text { .. }
         | Request::TextsByTool { .. }
         | Request::Places { .. }
+        | Request::PlacesFlat { .. }
     ) {
       Timing::Read
     } else {
@@ -1759,6 +1774,53 @@ impl StoreHandle {
     }
   }
 
+  /// The bytes at each of `places` packed into one contiguous [`FlatChunks`] buffer
+  /// ([`Store::places_bytes_flat`]), validating `sum(place.len) <= max_bytes.min(u32::MAX)` before
+  /// allocating.
+  pub async fn places_flat(
+    &self,
+    places: Vec<Place>,
+    max_bytes: u64,
+  ) -> Result<FlatChunks, OwnerError> {
+    match self
+      .ask_read(Request::PlacesFlat { places, max_bytes })
+      .await?
+    {
+      Reply::PlacesFlat(chunks) => Ok(chunks),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
+  /// Non-blocking submission of a [`Store::places_bytes_flat`] read for 1-deep double-buffered
+  /// prefetch: returns `Some(PendingPlacesFlat)` when queued cleanly, or `None` if the owner
+  /// channel is full, closed, or off-shard (never stalling or failing a caller). Dropping the
+  /// returned [`PendingPlacesFlat`] before [`PendingPlacesFlat::finish`] cancels cleanly without
+  /// poisoning `REPLY_POOL` or leaking cells.
+  pub fn try_begin_places_flat(
+    &self,
+    places: Vec<Place>,
+    max_bytes: u64,
+  ) -> Option<PendingPlacesFlat> {
+    let (sender, answers) = take_reply_channel().ok()?;
+    let sent_ns = slates_machine::clock::monotonic_ns();
+    let asked = Asked {
+      sent_ns,
+      timing: Timing::Read,
+      answer: Some(ReplySlot::new(sender.clone())),
+      request: Request::PlacesFlat { places, max_bytes },
+    };
+    if self.requests.try_send(asked).is_err() {
+      return_reply_channel(self.reply_pool_cap, (sender, answers));
+      return None;
+    }
+    Some(PendingPlacesFlat {
+      sender,
+      answers,
+      sent_ns,
+      reply_pool_cap: self.reply_pool_cap,
+    })
+  }
+
   /// A path's history in `repository` from sequence `from` on, at most `limit` ([`Store::path_texts`]).
   pub async fn path_texts(
     &self,
@@ -1813,6 +1875,41 @@ impl StoreHandle {
     {
       Reply::Changesets(rows) => Ok(rows),
       _ => Err(OwnerError::Gone),
+    }
+  }
+}
+
+/// In-flight flat chunk read submitted to the store owner ([`StoreHandle::try_begin_places_flat`])
+/// so a shard can overlap disk/coalesced-span reads with current-batch emission and TCP writes
+/// without `Box::pin`, `Arc`, locks, or spawned tasks. Dropping this handle before
+/// [`PendingPlacesFlat::finish`] abandons its pooled reply channel cleanly without poisoning
+/// `REPLY_POOL` or leaking cells.
+pub struct PendingPlacesFlat {
+  sender: Sender<ReplyEnvelope>,
+  answers: ChannelReceiver<ReplyEnvelope>,
+  sent_ns: u64,
+  reply_pool_cap: usize,
+}
+
+impl PendingPlacesFlat {
+  /// Awaits the owner's reply, returns the drained channel to `REPLY_POOL`, tallies fetch read
+  /// waits into [`take_read_waits`], and yields the [`FlatChunks`] batch.
+  pub async fn finish(mut self) -> Result<FlatChunks, OwnerError> {
+    let envelope = match self.answers.recv().await {
+      Ok(envelope) => envelope,
+      Err(SyncError::NotOnShardThread(())) => return Err(OwnerError::NotOnShard),
+      Err(_) => return Err(OwnerError::Gone),
+    };
+    let Some(outcome) = envelope.outcome else {
+      return Err(OwnerError::Gone);
+    };
+    return_reply_channel(self.reply_pool_cap, (self.sender, self.answers));
+    record_read_wait(envelope.served, self.sent_ns);
+    match outcome {
+      Ok(Reply::PlacesFlat(chunks)) => Ok(chunks),
+      Ok(_) => Err(OwnerError::Gone),
+      Err(StoreError::Held) => Err(OwnerError::Busy),
+      Err(error) => Err(OwnerError::Store(error)),
     }
   }
 }

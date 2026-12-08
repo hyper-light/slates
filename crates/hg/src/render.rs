@@ -558,6 +558,91 @@ pub trait StoredSource {
   fn chunks(&mut self, places: &[StoredPlace]) -> Option<Vec<Vec<u8>>>;
 }
 
+/// Flat contiguous batch of stored chunks returned for a [`Want::Chunks`] request: one backing
+/// byte buffer plus `[start..end)` `u32` ranges, eliminating per-chunk `Vec<u8>` allocations
+/// across store reads and shard emission.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlatChunks {
+  /// Contiguous chunk bytes in requested order.
+  pub data: Vec<u8>,
+  /// Per-chunk `[start..end)` offsets into `data`.
+  pub ranges: Vec<core::ops::Range<u32>>,
+}
+
+impl FlatChunks {
+  /// Number of chunks in this batch.
+  pub fn len(&self) -> usize {
+    self.ranges.len()
+  }
+
+  /// Whether this batch holds zero chunks.
+  pub fn is_empty(&self) -> bool {
+    self.ranges.is_empty()
+  }
+
+  /// Borrows chunk `index` without allocating, or `None` if out of bounds.
+  pub fn get(&self, index: usize) -> Option<&[u8]> {
+    let range = self.ranges.get(index)?;
+    let start = usize::try_from(range.start).ok()?;
+    let end = usize::try_from(range.end).ok()?;
+    self.data.get(start..end)
+  }
+
+  /// Packs owned `chunks` into one flat contiguous buffer; returns `None` if total length exceeds
+  /// `u32::MAX`.
+  pub fn from_vecs(chunks: Vec<Vec<u8>>) -> Option<Self> {
+    let total = chunks
+      .iter()
+      .try_fold(0usize, |acc, chunk| acc.checked_add(chunk.len()))?;
+    let _ = u32::try_from(total).ok()?;
+    let mut data = Vec::with_capacity(total);
+    let mut ranges = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+      let start = u32::try_from(data.len()).ok()?;
+      data.extend_from_slice(&chunk);
+      let end = u32::try_from(data.len()).ok()?;
+      ranges.push(start..end);
+    }
+    Some(Self { data, ranges })
+  }
+
+  /// Converts this flat batch into individual `Vec<u8>` buffers (used by callers that only
+  /// implement [`StoreWants::give_chunks`]).
+  pub fn into_vecs(self) -> Vec<Vec<u8>> {
+    self
+      .ranges
+      .iter()
+      .map(|range| {
+        let start = usize::try_from(range.start).unwrap_or(self.data.len());
+        let end = usize::try_from(range.end).unwrap_or(self.data.len());
+        self.data.get(start..end).unwrap_or_default().to_vec()
+      })
+      .collect()
+  }
+}
+
+std::thread_local! {
+  /// Non-vacuity counter: flat contiguous chunk batches delivered via [`StoreWants::give_chunks_flat`]
+  /// on this thread.
+  static FLAT_CHUNK_BATCHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Non-vacuity counter: total flat chunk batches delivered on this thread.
+pub fn flat_chunk_batches() -> u64 {
+  FLAT_CHUNK_BATCHES.with(core::cell::Cell::get)
+}
+
+/// Non-vacuity counter: total sequential `rbc-revs-v2` changelog range scans executed on this
+/// thread (`stream_cache::emit_rbc_batch`).
+pub fn rbc_sequential_scans() -> u64 {
+  crate::stream_cache::rbc_sequential_scans()
+}
+
+/// Records one flat contiguous chunk batch delivered on this thread.
+pub(crate) fn record_flat_chunk_batch() {
+  FLAT_CHUNK_BATCHES.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// An answer that may ask the changeset store before its next step (a stream's, [`Streaming`]): what an edge answers
 /// between steps, over its own channel to the store, so one helper serves every edge.
 pub trait StoreWants {
@@ -567,6 +652,11 @@ pub trait StoreWants {
   fn give_rows(&mut self, rows: Vec<Vec<Option<StoredRevision>>>);
   /// The chunks a [`Want::Chunks`] asked for.
   fn give_chunks(&mut self, chunks: Vec<Vec<u8>>);
+  /// The chunks a [`Want::Chunks`] asked for in a flat contiguous [`FlatChunks`] buffer, avoiding
+  /// per-chunk `Vec<u8>` allocations. Default converts into `Vec<Vec<u8>>` for compatibility.
+  fn give_chunks_flat(&mut self, chunks: FlatChunks) {
+    self.give_chunks(chunks.into_vecs());
+  }
   /// The texts a [`Want::Texts`] asked for, in order; an answer that never asks for texts (a stream's) takes none.
   fn give_texts(&mut self, _texts: Vec<Vec<u8>>) {}
   /// The texts a [`Want::Texts`] asked for hold more than its `most` bytes: the store stopped reading them there, and
@@ -601,6 +691,10 @@ impl StoreWants for Streaming {
 
   fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
     Streaming::give_chunks(self, chunks);
+  }
+
+  fn give_chunks_flat(&mut self, chunks: FlatChunks) {
+    Streaming::give_chunks_flat(self, chunks);
   }
 }
 
@@ -742,6 +836,99 @@ struct StoredLog {
   next: Option<Walked>,
 }
 
+/// Backing storage for one [`ChunkBatch`] in [`Streaming`]: either one flat contiguous buffer
+/// ([`FlatChunks`], zero per-chunk allocations) or individual `Vec<u8>`s from legacy callers.
+#[derive(Debug)]
+enum ChunkStorage {
+  Flat(FlatChunks),
+  Vecs(Vec<Vec<u8>>),
+}
+
+impl Default for ChunkStorage {
+  fn default() -> Self {
+    Self::Flat(FlatChunks::default())
+  }
+}
+
+/// Cursor over a batch of stored chunks delivered to [`Streaming`], borrowing slices directly
+/// without per-chunk allocation or moves during emission.
+#[derive(Debug, Default)]
+struct ChunkBatch {
+  tags: Vec<(u64, u32)>,
+  storage: ChunkStorage,
+  next: usize,
+}
+
+impl ChunkBatch {
+  fn from_flat(mut tags: Vec<(u64, u32)>, flat: FlatChunks) -> Self {
+    let kept = tags.len().min(flat.len());
+    tags.truncate(kept);
+    Self {
+      tags,
+      storage: ChunkStorage::Flat(flat),
+      next: 0,
+    }
+  }
+
+  fn from_vecs(mut tags: Vec<(u64, u32)>, mut vecs: Vec<Vec<u8>>) -> Self {
+    let kept = tags.len().min(vecs.len());
+    tags.truncate(kept);
+    vecs.truncate(kept);
+    Self {
+      tags,
+      storage: ChunkStorage::Vecs(vecs),
+      next: 0,
+    }
+  }
+
+  fn clear(&mut self) {
+    self.tags.clear();
+    self.storage = ChunkStorage::default();
+    self.next = 0;
+  }
+
+  fn remaining(&self) -> usize {
+    self.tags.len().saturating_sub(self.next)
+  }
+
+  fn is_empty(&self) -> bool {
+    self.remaining() == 0
+  }
+
+  fn matches_front(&self, seq: u64, rev: u32) -> bool {
+    self.tags.get(self.next) == Some(&(seq, rev))
+  }
+
+  fn peek_at(&self, offset: usize) -> Option<(u64, u32, &[u8])> {
+    let idx = self.next.checked_add(offset)?;
+    let &(seq, rev) = self.tags.get(idx)?;
+    let bytes = match &self.storage {
+      ChunkStorage::Flat(flat) => flat.get(idx)?,
+      ChunkStorage::Vecs(vecs) => vecs.get(idx)?.as_slice(),
+    };
+    Some((seq, rev, bytes))
+  }
+
+  fn front_bytes(&self) -> Option<&[u8]> {
+    self.peek_at(0).map(|(_, _, bytes)| bytes)
+  }
+
+  fn advance(&mut self) {
+    if self.next < self.tags.len() {
+      self.next = self.next.saturating_add(1);
+    }
+    if self.next >= self.tags.len() {
+      self.clear();
+    }
+  }
+
+  fn last_tag(&self) -> Option<(u64, u32)> {
+    (!self.is_empty())
+      .then(|| self.tags.last().copied())
+      .flatten()
+  }
+}
+
 /// `stream_out`'s answer made a step at a time (A-745; §4.17.1 "A fetch's answer"), each revision sent as the changeset
 /// store keeps it (goal 93 perf; main's ruling of 2026-11-21 00:30): its stored edit against its stored base, read in
 /// place, or its whole where the store keeps one, never a text made whole (a stream of Mercurial's history was 4.3 GiB of
@@ -780,7 +967,7 @@ pub struct Streaming {
   /// The log number and revision each asked chunk is for, in order.
   wanted_chunks: Vec<(u64, u32)>,
   /// A batch of chunks given, each with its log's number and its revision.
-  chunks: VecDeque<(u64, u32, Vec<u8>)>,
+  chunks: ChunkBatch,
   /// Whether a revision the store does not keep was met: no stream is served.
   not_served: bool,
   /// The room the last step was given, which sizes the next batch of chunks.
@@ -959,6 +1146,12 @@ pub(crate) struct GatherTraced {
   pub(crate) ended: GatherEnd,
 }
 
+/// Planned batch of stored chunk places and their corresponding `(log_seq, rev)` tags.
+struct ChunkPlacesBatch {
+  places: Vec<StoredPlace>,
+  tags: Vec<(u64, u32)>,
+}
+
 /// What a gathering's step has walked and what it is held to ([`Streaming::rows_held`]).
 struct GatherStep {
   /// What it may move; none for a stream its caller does not size ([`rows_a_step`] rows).
@@ -1022,7 +1215,7 @@ impl Default for Streaming {
       held: VecDeque::new(),
       next_seq: 0,
       wanted_chunks: Vec::new(),
-      chunks: VecDeque::new(),
+      chunks: ChunkBatch::default(),
       not_served: false,
       room_hint: 0,
       gathering: None,
@@ -1118,12 +1311,54 @@ impl Streaming {
   pub fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
     if let Some(Want::Chunks { .. }) = self.want.take() {
       let tags = core::mem::take(&mut self.wanted_chunks);
-      self.chunks = tags
-        .into_iter()
-        .zip(chunks)
-        .map(|((seq, rev), chunk)| (seq, rev, chunk))
-        .collect();
+      self.chunks = ChunkBatch::from_vecs(tags, chunks);
     }
+  }
+
+  /// The chunks a [`Want::Chunks`] asked for in a flat contiguous [`FlatChunks`] buffer, avoiding
+  /// per-chunk `Vec<u8>` allocations.
+  pub fn give_chunks_flat(&mut self, chunks: FlatChunks) {
+    if let Some(Want::Chunks { .. }) = self.want.take() {
+      record_flat_chunk_batch();
+      let tags = core::mem::take(&mut self.wanted_chunks);
+      self.chunks = ChunkBatch::from_flat(tags, chunks);
+    }
+  }
+
+  /// Peeks the next contiguous batch of chunk places that will be needed after the currently
+  /// buffered chunk batch is consumed (or for a split log's upcoming `.d` section while its `.i`
+  /// index is being emitted), bounded to `room.min(u32::MAX)` bytes, without mutating stream state.
+  pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<StoredPlace>> {
+    if self.want.is_some() || self.stage == Stage::Done || self.held.is_empty() {
+      return None;
+    }
+    let (start_seq, start_rev, places_asked) =
+      if let Some((last_seq, last_rev)) = self.chunks.last_tag() {
+        let asked = if matches!(self.stage, Stage::Counting(_)) {
+          Places::Raw
+        } else {
+          Places::All
+        };
+        (last_seq, last_rev.checked_add(1)?, asked)
+      } else if matches!(self.stage, Stage::Index(_, _)) {
+        let front = self.held.front()?;
+        let inline = revlog_chunk::inline(may_inline(front.log.log()), front.data);
+        if inline || front.data == 0 {
+          return None;
+        }
+        (front.seq, 0, Places::All)
+      } else {
+        return None;
+      };
+    let cap = if self.room_hint > 0 {
+      self.room_hint.min(room)
+    } else {
+      room
+    };
+    let batch = self
+      .collect_chunk_places((start_seq, start_rev), places_asked, cap)
+      .ok()?;
+    (!batch.places.is_empty()).then_some(batch.places)
   }
 
   /// Whether the stream is currently emitting split-log data chunks (`Stage::Data`).
@@ -1339,10 +1574,13 @@ impl Streaming {
     let length = match self.chunk_place_len(seq, rev) {
       Some(len) => len,
       None => {
-        let Some(plain) = self.chunk_at(seq, rev, Places::Raw)? else {
+        if !self.ensure_chunk(seq, rev, Places::Raw)? {
           return Ok(CountOutcome::Stay(rev));
-        };
-        revlog_chunk::chunk_len(&plain, Pass::Count)?
+        }
+        let plain = self.chunks.front_bytes().ok_or(Refused::TooLong)?;
+        let len = revlog_chunk::chunk_len(plain, Pass::Count)?;
+        self.chunks.advance();
+        len
       }
     };
     if rev == 0 {
@@ -1411,24 +1649,15 @@ impl Streaming {
       .unwrap_or(self.held.len())
   }
 
-  /// Revision `rev`'s stored bytes in the log numbered `seq` (its delta or its whole, as the store keeps it), when the
-  /// batch given holds it next; else none, a batch from it on asked for, running into the logs held after this one: as
-  /// many places as fit the room the last step was given, at least one, of the kinds `places` names (the count pass
-  /// reads raw places alone, so its batch skips chunk places, which it never asks for).
-  fn chunk_at(
-    &mut self,
-    seq: u64,
-    rev: u32,
+  /// Collects a batch of stored places starting at `(seq, rev)` across held logs, bounded by
+  /// `room_cap.min(u32::MAX)` bytes (always admitting at least one place).
+  fn collect_chunk_places(
+    &self,
+    (seq, rev): (u64, u32),
     places_asked: Places,
-  ) -> Result<Option<Vec<u8>>, Refused> {
-    if self
-      .chunks
-      .front()
-      .is_some_and(|(at_seq, at_rev, _)| (*at_seq, *at_rev) == (seq, rev))
-    {
-      return Ok(self.chunks.pop_front().map(|(_, _, chunk)| chunk));
-    }
-    self.chunks.clear();
+    room_cap: u64,
+  ) -> Result<ChunkPlacesBatch, Refused> {
+    let cap = room_cap.min(u64::from(u32::MAX));
     let start = self.held_start(seq);
     let (mut places, mut tags, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
     'logs: for held in self.held.iter().skip(start) {
@@ -1438,7 +1667,7 @@ impl Streaming {
         .skip(usize::try_from(from).map_err(|_| Refused::TooLong)?)
         .filter(|(_, row)| places_asked == Places::All || !row.place.chunk)
       {
-        if !places.is_empty() && bytes.saturating_add(row.place.len) > self.room_hint {
+        if !places.is_empty() && bytes.saturating_add(row.place.len) > cap {
           break 'logs;
         }
         bytes = bytes.saturating_add(row.place.len);
@@ -1446,9 +1675,36 @@ impl Streaming {
         tags.push((held.seq, at));
       }
     }
-    self.want = Some(Want::Chunks { places });
-    self.wanted_chunks = tags;
-    Ok(None)
+    Ok(ChunkPlacesBatch { places, tags })
+  }
+
+  /// Ensures revision `rev`'s stored bytes in log `seq` sit at the front of `self.chunks`; when
+  /// missing, clears stale chunks, issues a [`Want::Chunks`] batch bounded by
+  /// `room_hint.min(u32::MAX)`, and returns `Ok(false)`.
+  fn ensure_chunk(&mut self, seq: u64, rev: u32, places_asked: Places) -> Result<bool, Refused> {
+    if self.chunks.matches_front(seq, rev) {
+      return Ok(true);
+    }
+    self.chunks.clear();
+    let batch = self.collect_chunk_places((seq, rev), places_asked, self.room_hint)?;
+    self.want = Some(Want::Chunks {
+      places: batch.places,
+    });
+    self.wanted_chunks = batch.tags;
+    Ok(false)
+  }
+
+  /// Writes the front chunk of `self.chunks` for `(seq, rev)` directly into `out` without
+  /// allocating and advances `self.chunks`.
+  fn write_front_chunk(
+    &mut self,
+    (seq, rev): (u64, u32),
+    out: &mut Vec<u8>,
+  ) -> Result<u64, Refused> {
+    let plain = self.chunks.front_bytes().ok_or(Refused::TooLong)?;
+    let wrote = self.stored_into((seq, rev), plain, out)?;
+    self.chunks.advance();
+    Ok(wrote)
   }
 
   /// The answer's head: in V1, `0` and the counts, or `1` where a revision the store does not keep
@@ -1595,7 +1851,7 @@ impl Streaming {
   /// [`Streaming::entry_of`] and [`Entry::fits`].
   fn inline_log_ready(&self, log: &Walked, held: &StoredLog) -> bool {
     let count = held.revisions.len();
-    if held.numbers.len() != count || held.spans.len() != count || self.chunks.len() < count {
+    if held.numbers.len() != count || held.spans.len() != count || self.chunks.remaining() < count {
       return false;
     }
     let mut offset = 0_u64;
@@ -1619,10 +1875,10 @@ impl Streaming {
     let row = held.revisions.get(idx)?;
     let numbers = held.numbers.get(idx).copied()?;
     let span = u64::from(*held.spans.get(idx)?);
-    let (at_seq, at_rev, bytes) = self.chunks.get(idx)?;
+    let (at_seq, at_rev, bytes) = self.chunks.peek_at(idx)?;
     let ok = row.place.chunk
       && numbers.rev == rev
-      && (*at_seq, *at_rev) == (held.seq, rev)
+      && (at_seq, at_rev) == (held.seq, rev)
       && to_u64(bytes.len()) == span;
     if !ok {
       return None;
@@ -1740,12 +1996,7 @@ impl Streaming {
       admission.charge(total_charge)?;
     }
     // An inline log's chunk is had before anything is written, so a step that must ask the store writes nothing.
-    let plain = if inline {
-      self.chunk_at(seq, rev, Places::All)?
-    } else {
-      None
-    };
-    if inline && plain.is_none() {
+    if inline && !self.ensure_chunk(seq, rev, Places::All)? {
       return Ok(None);
     }
     let entry = self.entry_of((log, rev, offset), length, numbers)?;
@@ -1759,9 +2010,7 @@ impl Streaming {
       put_header(out, at, header_of(log.log(), inline));
     }
     self.chain_base = entry.base;
-    if let Some(plain) = plain
-      && self.stored_into((seq, rev), &plain, out)? != length
-    {
+    if inline && self.write_front_chunk((seq, rev), out)? != length {
       return Err(Refused::StaleLength {
         log: unreadable_name(log),
         rev,
@@ -1967,11 +2216,11 @@ impl Streaming {
     if admission.left() < length {
       admission.charge(length)?;
     }
-    let Some(plain) = self.chunk_at(seq, rev, Places::All)? else {
+    if !self.ensure_chunk(seq, rev, Places::All)? {
       return Ok(None);
-    };
+    }
     admission.charge(length)?;
-    if self.stored_into((seq, rev), &plain, out)? != length {
+    if self.write_front_chunk((seq, rev), out)? != length {
       return Err(Refused::StaleLength {
         log: unreadable_name(log),
         rev,
@@ -2103,6 +2352,10 @@ impl StoreWants for Recount {
 
   fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
     self.walk.give_chunks(chunks);
+  }
+
+  fn give_chunks_flat(&mut self, chunks: FlatChunks) {
+    self.walk.give_chunks_flat(chunks);
   }
 }
 

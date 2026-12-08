@@ -68,6 +68,84 @@ pub struct Place {
   pub len: u64,
 }
 
+/// Contiguous flat storage for a batch of places read in order ([`Store::places_bytes_flat`]):
+/// one backing byte buffer plus `[start..end)` `u32` ranges, eliminating per-chunk `Vec<u8>`
+/// allocations and cross-thread frees across the owner channel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlatChunks {
+  /// Contiguous chunk bytes in requested order.
+  pub data: Vec<u8>,
+  /// Per-chunk `[start..end)` offsets into `data`, each validated via `u32::try_from`.
+  pub ranges: Vec<core::ops::Range<u32>>,
+}
+
+impl FlatChunks {
+  /// Number of chunks stored in this flat batch.
+  pub fn len(&self) -> usize {
+    self.ranges.len()
+  }
+
+  /// Whether this flat batch contains zero chunks.
+  pub fn is_empty(&self) -> bool {
+    self.ranges.is_empty()
+  }
+
+  /// Returns the byte slice of chunk `index`, or `None` if out of bounds.
+  pub fn get(&self, index: usize) -> Option<&[u8]> {
+    let range = self.ranges.get(index)?;
+    let start = usize::try_from(range.start).ok()?;
+    let end = usize::try_from(range.end).ok()?;
+    self.data.get(start..end)
+  }
+
+  /// Converts this flat batch into individual `Vec<u8>` buffers.
+  pub fn into_vecs(self) -> Vec<Vec<u8>> {
+    self
+      .ranges
+      .iter()
+      .map(|range| {
+        let start = usize::try_from(range.start).unwrap_or(self.data.len());
+        let end = usize::try_from(range.end).unwrap_or(self.data.len());
+        self.data.get(start..end).unwrap_or_default().to_vec()
+      })
+      .collect()
+  }
+}
+
+/// Splits `places` into maximal contiguous sub-ranges whose total `sum(place.len)` fits within
+/// `max_bytes.min(u64::from(u32::MAX))`, so callers can request flat `u32`-indexed batches cleanly
+/// without overflowing `u32` offsets or exceeding caller admission room.
+///
+/// # Errors
+/// [`StoreError::Sizing`] if any single place alone exceeds the effective byte ceiling.
+pub fn split_flat_places(
+  places: &[Place],
+  max_bytes: u64,
+) -> Result<Vec<core::ops::Range<usize>>, StoreError> {
+  let cap = max_bytes.min(u64::from(u32::MAX));
+  let mut batches = Vec::new();
+  let mut start = 0usize;
+  while start < places.len() {
+    let mut end = start;
+    let mut total = 0u64;
+    while let Some(place) = places.get(end) {
+      if place.len > cap {
+        return Err(StoreError::Sizing("a place past flat buffer bound"));
+      }
+      let next_total = total.checked_add(place.len);
+      let fits = next_total.is_some_and(|sum| sum <= cap);
+      if end > start && !fits {
+        break;
+      }
+      total = next_total.ok_or(StoreError::Sizing("places batch past flat buffer bound"))?;
+      end = end.saturating_add(1);
+    }
+    batches.push(start..end);
+    start = end;
+  }
+  Ok(batches)
+}
+
 /// How a place holds a text's whole or its edit (goal 93, main's ruling (b) of 2026-11-25: content kept once, on arrival,
 /// in the form a stream sends it). Named by the mark its entry and its row carry ([`ABSENT_CHUNK`]), never guessed from
 /// its bytes: a raw text may begin with any byte a chunk's type is (`u`, `x`, `(`).
@@ -5537,38 +5615,84 @@ impl Store {
     places: &[Place],
   ) -> Result<Vec<Vec<u8>>, StoreError> {
     let mut out = Vec::with_capacity(places.len());
+    self.visit_places_bytes(staging, places, |bytes| {
+      out.push(bytes.to_vec());
+      Ok(())
+    })?;
+    Ok(out)
+  }
+
+  /// Like [`Store::places_bytes`], packing every place into one contiguous [`FlatChunks`] buffer
+  /// (`data` + `u32` ranges) to eliminate per-chunk `Vec<u8>` allocations and cross-thread frees.
+  /// Validates total `sum(place.len)` against `max_bytes.min(u64::from(u32::MAX))` and reserves
+  /// exact backing capacity before reading a single byte.
+  ///
+  /// # Errors
+  /// [`StoreError::Sizing`] when `sum(place.len)` exceeds `max_bytes`, `u32::MAX`, or available
+  /// memory; [`StoreError::BadRow`] or [`crate::log::LogError::Corrupt`] as in
+  /// [`Store::places_bytes`].
+  pub fn places_bytes_flat(
+    &mut self,
+    staging: &Staging,
+    places: &[Place],
+    max_bytes: u64,
+  ) -> Result<FlatChunks, StoreError> {
+    let cap = max_bytes.min(u64::from(u32::MAX));
+    let mut total = 0u64;
+    for place in places {
+      total = total
+        .checked_add(place.len)
+        .filter(|sum| *sum <= cap)
+        .ok_or(StoreError::Sizing("places batch past flat buffer bound"))?;
+    }
+    let total_usize =
+      usize::try_from(total).map_err(|_| StoreError::Sizing("places batch past memory"))?;
+    let mut data = Vec::new();
+    data
+      .try_reserve_exact(total_usize)
+      .map_err(|_| StoreError::Sizing("places batch past memory"))?;
+    let mut ranges = Vec::new();
+    ranges
+      .try_reserve_exact(places.len())
+      .map_err(|_| StoreError::Sizing("places batch past memory"))?;
+    self.visit_places_bytes(staging, places, |bytes| {
+      let start =
+        u32::try_from(data.len()).map_err(|_| StoreError::Sizing("places batch past u32 range"))?;
+      let end_usize = data
+        .len()
+        .checked_add(bytes.len())
+        .ok_or(StoreError::Sizing("places batch past memory"))?;
+      let end =
+        u32::try_from(end_usize).map_err(|_| StoreError::Sizing("places batch past u32 range"))?;
+      data.extend_from_slice(bytes);
+      ranges.push(start..end);
+      Ok(())
+    })?;
+    self.flat_chunk_batch_read();
+    Ok(FlatChunks { data, ranges })
+  }
+
+  /// Shared coalesced verified-span visitor for [`Store::places_bytes`] and
+  /// [`Store::places_bytes_flat`]: borrows staging payloads directly without allocating and
+  /// verifies every on-disk span in coalesced runs within [`COALESCED_SPAN_TIMES`].
+  fn visit_places_bytes(
+    &mut self,
+    staging: &Staging,
+    places: &[Place],
+    mut on_place: impl FnMut(&[u8]) -> Result<(), StoreError>,
+  ) -> Result<(), StoreError> {
     let mut at = 0;
     while let Some(first) = places.get(at) {
-      if staging.get(&first.payload).is_some() {
-        let mut counted = TextCache::new(0);
-        out.push(self.read_place(staging, first, &mut counted)?);
+      if let Some(staged) = staging.get(&first.payload) {
+        let slice = slice_place_bytes(staged, 0, first)?;
+        on_place(slice)?;
         at = at.saturating_add(1);
         continue;
       }
       let (base, payload_len) = self
         .content_place(&first.payload)?
         .ok_or(StoreError::BadRow)?;
-      let span_start = first.offset;
-      let mut span_end = first
-        .offset
-        .checked_add(first.len)
-        .ok_or(StoreError::BadRow)?;
-      let mut asked = first.len;
-      let mut end = at.saturating_add(1);
-      while let Some(next) = places.get(end) {
-        let Some(next_end) = next.offset.checked_add(next.len) else {
-          break;
-        };
-        let grown = asked.saturating_add(next.len);
-        let within =
-          next_end.saturating_sub(span_start) <= grown.saturating_mul(COALESCED_SPAN_TIMES);
-        if next.payload != first.payload || next.offset < span_end || !within {
-          break;
-        }
-        span_end = next_end;
-        asked = grown;
-        end = end.saturating_add(1);
-      }
+      let (end, span_start, span_end) = coalesced_place_run(places, at, first)?;
       if span_end > payload_len {
         return Err(StoreError::BadRow);
       }
@@ -5579,13 +5703,7 @@ impl Store {
         (span_start, span_end.saturating_sub(span_start)),
         |span| {
           for place in slice_places {
-            let from = usize::try_from(place.offset.saturating_sub(span_start))
-              .map_err(|_| StoreError::BadRow)?;
-            let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
-            let bytes = span
-              .get(from..from.checked_add(len).ok_or(StoreError::BadRow)?)
-              .ok_or(StoreError::BadRow)?;
-            out.push(bytes.to_vec());
+            on_place(slice_place_bytes(span, span_start, place)?)?;
           }
           Ok(())
         },
@@ -5593,9 +5711,57 @@ impl Store {
       self.place_read();
       at = end;
     }
-    Ok(out)
+    Ok(())
   }
+}
 
+/// Computes the maximal coalesced run of ordered places in the same payload starting at `at`
+/// within [`COALESCED_SPAN_TIMES`] read amplification: returns `(end_index, span_start, span_end)`.
+fn coalesced_place_run(
+  places: &[Place],
+  at: usize,
+  first: &Place,
+) -> Result<(usize, u64, u64), StoreError> {
+  let span_start = first.offset;
+  let mut span_end = first
+    .offset
+    .checked_add(first.len)
+    .ok_or(StoreError::BadRow)?;
+  let mut asked = first.len;
+  let mut end = at.saturating_add(1);
+  while let Some(next) = places.get(end) {
+    let Some(next_end) = next.offset.checked_add(next.len) else {
+      break;
+    };
+    let grown = asked.saturating_add(next.len);
+    let within = next_end.saturating_sub(span_start) <= grown.saturating_mul(COALESCED_SPAN_TIMES);
+    if next.payload != first.payload || next.offset < span_end || !within {
+      break;
+    }
+    span_end = next_end;
+    asked = grown;
+    end = end.saturating_add(1);
+  }
+  Ok((end, span_start, span_end))
+}
+
+/// Extracts `place`'s slice from `span` (whose byte 0 corresponds to `span_start`).
+fn slice_place_bytes<'a>(
+  span: &'a [u8],
+  span_start: u64,
+  place: &Place,
+) -> Result<&'a [u8], StoreError> {
+  let rel = place
+    .offset
+    .checked_sub(span_start)
+    .ok_or(StoreError::BadRow)?;
+  let from = usize::try_from(rel).map_err(|_| StoreError::BadRow)?;
+  let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
+  let end = from.checked_add(len).ok_or(StoreError::BadRow)?;
+  span.get(from..end).ok_or(StoreError::BadRow)
+}
+
+impl Store {
   /// Makes `text` and every text of its chain the cache lacks, keeping each: whether a landed changeset kept it.
   fn make(
     &mut self,
@@ -5808,3 +5974,99 @@ fn apply_and_verify_chain_step(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod flat_tests {
+  use super::{FlatChunks, Place, split_flat_places};
+  use crate::store::StoreError;
+
+  fn assert_flat_chunks_roundtrip() {
+    let flat = FlatChunks {
+      data: b"alphaBetaGamma".to_vec(),
+      ranges: vec![0..5, 5..9, 9..14],
+    };
+    assert_eq!(flat.len(), 3);
+    assert!(!flat.is_empty());
+    assert_eq!(flat.get(0), Some(b"alpha".as_slice()));
+    assert_eq!(flat.get(1), Some(b"Beta".as_slice()));
+    assert_eq!(flat.get(2), Some(b"Gamma".as_slice()));
+    assert_eq!(flat.get(3), None);
+    assert_eq!(
+      flat.into_vecs(),
+      vec![b"alpha".to_vec(), b"Beta".to_vec(), b"Gamma".to_vec()]
+    );
+  }
+
+  /// W12-A2 `u32` offset split boundary & [`FlatChunks`] round-trip. Do: split synthetic
+  /// [`Place`] slices whose lengths sum across `u32::MAX` and across a tighter caller room cap,
+  /// feed a single place larger than `u32::MAX`, and verify [`FlatChunks::get`]/`into_vecs`
+  /// boundary checks. Expect: maximal sub-ranges never exceeding `cap.min(u32::MAX)`, exact
+  /// `StoreError::Sizing` refusal for oversized single places, and exact slice round-trip.
+  #[test]
+  fn places_flat_u32_split_boundary_and_roundtrip() {
+    let max_u32 = u64::from(u32::MAX);
+    let places = vec![
+      Place {
+        payload: [1; 32],
+        offset: 0,
+        len: max_u32 - 10,
+      },
+      Place {
+        payload: [1; 32],
+        offset: 0,
+        len: 10,
+      },
+      Place {
+        payload: [2; 32],
+        offset: 0,
+        len: 1,
+      },
+      Place {
+        payload: [2; 32],
+        offset: 1,
+        len: max_u32 - 1,
+      },
+      Place {
+        payload: [3; 32],
+        offset: 0,
+        len: 5,
+      },
+    ];
+    let batches = split_flat_places(&places, u64::MAX).unwrap();
+    assert_eq!(batches, vec![0..2, 2..4, 4..5]);
+
+    let tight = vec![
+      Place {
+        payload: [1; 32],
+        offset: 0,
+        len: 60,
+      },
+      Place {
+        payload: [1; 32],
+        offset: 60,
+        len: 40,
+      },
+      Place {
+        payload: [1; 32],
+        offset: 100,
+        len: 1,
+      },
+    ];
+    assert_eq!(split_flat_places(&tight, 100).unwrap(), vec![0..2, 2..3]);
+
+    let too_big = [Place {
+      payload: [9; 32],
+      offset: 0,
+      len: max_u32 + 1,
+    }];
+    assert!(matches!(
+      split_flat_places(&too_big, u64::MAX),
+      Err(StoreError::Sizing(_))
+    ));
+    assert!(matches!(
+      split_flat_places(&tight, 50),
+      Err(StoreError::Sizing(_))
+    ));
+    assert_flat_chunks_roundtrip();
+  }
+}

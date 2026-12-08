@@ -2080,6 +2080,21 @@ impl BulkRecorder {
     true
   }
 
+  /// Pre-sizes `self.body` once from a known stream payload lower bound (`Streaming::counted()`),
+  /// strictly bounded by `self.limit` and live `ShardBudget`, avoiding repeated doubling reallocs
+  /// and over-allocation on cold stream clones.
+  pub(crate) fn reserve_hint(&mut self, hint_bytes: usize) {
+    if !self.body.is_empty()
+      || hint_bytes == 0
+      || hint_bytes <= self.body.capacity()
+      || hint_bytes > self.limit
+      || current_epoch(self.key.repo_id) != self.key.epoch
+    {
+      return;
+    }
+    let _ = self.try_grow_to(hint_bytes);
+  }
+
   /// Appends `slice` while staying within `self.limit` and the shard's live budget; returns
   /// `false` (and counts [`HG_BULK_CACHE_REFUSED`]) if refused or if the repository epoch moved.
   pub(crate) fn extend(&mut self, slice: &[u8]) -> bool {
@@ -4759,6 +4774,40 @@ mod tests {
 
     invalidate_repo(repo_id);
     assert_eq!(small_used_bytes_for_test(), 0);
+    clear_local_for_test();
+  }
+
+  /// W12-A2 `BulkRecorder::reserve_hint`: Do: start a `BulkRecorder` bounded by `cap`, hint an
+  /// oversized value (`> cap`), then hint a valid stream size (`4096`), write the payload, finish,
+  /// and verify the leased payload and budget release on invalidation. Expect: oversized hint is
+  /// ignored, valid hint pre-sizes `body.capacity() >= 4096` once with exact `charged` accounting,
+  /// and invalidation returns `bulk_used_bytes_for_test()` to `0`.
+  #[test]
+  fn bulk_recorder_reserve_hint_presizes_within_limit_and_budget() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x62; 16] };
+    let key = super::BulkKey {
+      namespace: 0x6200,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"stream2-hint".to_vec(),
+    };
+    let cap = 8192usize;
+    let mut recorder =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    recorder.reserve_hint(cap.saturating_add(1024));
+    assert_eq!(recorder.body.capacity(), 0);
+    recorder.reserve_hint(4096);
+    assert!(recorder.body.capacity() >= 4096);
+    assert_eq!(recorder.charged, recorder.body.capacity());
+    let payload = vec![0x5a; 4096];
+    assert!(recorder.extend(&payload));
+    assert!(recorder.finish());
+    let lease = super::lease_bulk(&key, 1).unwrap();
+    assert_eq!(lease.total_len(), 4096);
+    drop(lease);
+    invalidate_repo(repo_id);
     clear_local_for_test();
   }
 }

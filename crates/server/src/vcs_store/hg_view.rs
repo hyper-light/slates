@@ -65,7 +65,6 @@ impl HgStores for ServedViews {
     room: &mut Admission,
     step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
   ) -> Option<R> {
-    let _foreground = super::foreground_turn();
     crate::state::with_state(|state| lend_held_in(state, hold, room, step)).flatten()
   }
 
@@ -83,7 +82,6 @@ impl HgStores for ServedViews {
     room: &mut Admission,
     step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
   ) -> Option<R> {
-    let _foreground = super::foreground_turn();
     crate::state::with_state(|state| lend_in(state, id, room, step)).flatten()
   }
 
@@ -134,6 +132,70 @@ impl HgStores for ServedViews {
   ) -> bool {
     let _foreground = super::foreground_turn();
     answer_store_wants(wants, id).await
+  }
+
+  fn begin_chunks_prefetch(
+    &mut self,
+    _hold: &Generation,
+    _id: RepositoryId,
+    places: Vec<slates_hg::render::StoredPlace>,
+    room: u64,
+  ) -> Option<crate::vcs_http::hg::ChunkPrefetch> {
+    let cap = room.min(u64::from(u32::MAX));
+    let mut admission = Admission::new(cap);
+    for place in &places {
+      admission.charge(place.len).ok()?;
+    }
+    let (disk, step_bytes) =
+      crate::state::with_state(|state| (state.vcs_disk.clone(), text_bytes_a_step(state)))?;
+    let disk = disk?;
+    let asked: Vec<slates_store::texts::Place> = places
+      .iter()
+      .map(|place| slates_store::texts::Place {
+        payload: place.payload,
+        offset: place.offset,
+        len: place.len,
+      })
+      .collect();
+    let asked_at = slates_rt::futures::now_ns();
+    let pending = disk.try_begin_places_flat(asked, cap)?;
+    Some(crate::vcs_http::hg::ChunkPrefetch::Store {
+      places,
+      pending,
+      asked_at,
+      step_bytes,
+    })
+  }
+
+  async fn finish_chunks_prefetch(
+    &mut self,
+    prefetch: crate::vcs_http::hg::ChunkPrefetch,
+  ) -> Option<slates_hg::render::FlatChunks> {
+    match prefetch {
+      #[cfg(test)]
+      crate::vcs_http::hg::ChunkPrefetch::Ready { chunks, .. } => Some(chunks),
+      crate::vcs_http::hg::ChunkPrefetch::Store {
+        pending,
+        asked_at,
+        step_bytes,
+        ..
+      } => {
+        let _foreground = super::foreground_turn();
+        let flat = pending.finish().await.ok()?;
+        let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
+        let owner = slates_store::owner::take_read_waits();
+        let _ = crate::state::with_state(|state| {
+          state.count(STORE_ASKS, 1);
+          state.count(STORE_ASK_STEP_BYTES, step_bytes);
+          state.count(STORE_WAIT_NS, waited);
+          count_owner_waits(state, &owner);
+        });
+        Some(slates_hg::render::FlatChunks {
+          data: flat.data,
+          ranges: flat.ranges,
+        })
+      }
+    }
   }
 
   fn fetch_turn(&self, id: RepositoryId) -> Option<(u64, u64)> {
@@ -616,7 +678,7 @@ async fn answer_one<W: slates_hg::render::StoreWants + ?Sized>(
       Ok((0, TextAsks::default()))
     }
     Want::Chunks { places } => {
-      let asked = places
+      let asked: Vec<slates_store::texts::Place> = places
         .iter()
         .map(|place| slates_store::texts::Place {
           payload: place.payload,
@@ -624,8 +686,30 @@ async fn answer_one<W: slates_hg::render::StoreWants + ?Sized>(
           len: place.len,
         })
         .collect();
-      let chunks = disk.places(asked).await.map_err(StoreUnanswered::Owner)?;
-      wants.give_chunks(chunks);
+      let flat_cap = u64::from(u32::MAX);
+      let batches = slates_store::texts::split_flat_places(&asked, flat_cap)
+        .map_err(|err| StoreUnanswered::Owner(slates_store::owner::OwnerError::Store(err)))?;
+      if batches.len() <= 1 {
+        let flat = disk
+          .places_flat(asked, flat_cap)
+          .await
+          .map_err(StoreUnanswered::Owner)?;
+        wants.give_chunks_flat(slates_hg::render::FlatChunks {
+          data: flat.data,
+          ranges: flat.ranges,
+        });
+      } else {
+        let mut all = Vec::with_capacity(asked.len());
+        for range in batches {
+          let sub = asked.get(range).unwrap_or_default().to_vec();
+          let flat = disk
+            .places_flat(sub, flat_cap)
+            .await
+            .map_err(StoreUnanswered::Owner)?;
+          all.extend(flat.into_vecs());
+        }
+        wants.give_chunks(all);
+      }
       Ok((0, TextAsks::default()))
     }
     Want::Texts { texts, most } => {

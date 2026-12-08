@@ -837,8 +837,11 @@ pub struct Store {
   piece_metrics: PieceMetrics,
   /// Corrupt changeset rows encountered and skipped during checkpoint indexing or row replacement.
   corrupt_rows_skipped: u64,
-  /// The log reads that answered places ([`Store::places_bytes`]): the counter its coalescing is held to.
+  /// The log reads that answered places ([`Store::places_bytes`], [`Store::places_bytes_flat`]):
+  /// the counter its coalescing is held to.
   place_reads: u64,
+  /// Non-vacuity counter: flat contiguous place batches answered by [`Store::places_bytes_flat`].
+  flat_chunk_batches: u64,
   /// The engine reads (a lookup, or a page of a scan) that answered versions by their tool ids
   /// ([`Store::texts_by_tools`]): the counter its scan is held to.
   tool_reads: u64,
@@ -1119,9 +1122,14 @@ impl Store {
     self.corrupt_rows_skipped
   }
 
-  /// The log reads that answered places so far ([`Store::places_bytes`]).
+  /// The log reads that answered places so far ([`Store::places_bytes`], [`Store::places_bytes_flat`]).
   pub fn place_reads(&self) -> u64 {
     self.place_reads
+  }
+
+  /// Non-vacuity counter: flat contiguous place batches answered by [`Store::places_bytes_flat`].
+  pub fn flat_chunk_batches(&self) -> u64 {
+    self.flat_chunk_batches
   }
 
   /// The engine reads that answered versions by their tool ids so far ([`Store::texts_by_tools`]).
@@ -1210,6 +1218,11 @@ impl Store {
   /// Counts one log read that answered places.
   pub(crate) fn place_read(&mut self) {
     self.place_reads = self.place_reads.saturating_add(1);
+  }
+
+  /// Counts one flat contiguous batch answered by [`Store::places_bytes_flat`].
+  pub(crate) fn flat_chunk_batch_read(&mut self) {
+    self.flat_chunk_batches = self.flat_chunk_batches.saturating_add(1);
   }
 
   /// Finds the `G` row of the grant the directory was opened under, or puts it and checkpoints the
@@ -3387,6 +3400,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     piece_metrics: PieceMetrics::default(),
     corrupt_rows_skipped: replayed.corrupt_rows_skipped,
     place_reads: 0,
+    flat_chunk_batches: 0,
     tool_reads: 0,
     tool_point_reads: 0,
     tool_scan_reads: 0,

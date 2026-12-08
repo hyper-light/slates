@@ -294,6 +294,48 @@ impl Producing {
     }
   }
 
+  /// Peeks the next contiguous batch of stored chunk places needed after the currently buffered
+  /// chunk batch is consumed, bounded to `room` bytes (and `u32::MAX`), without mutating state.
+  pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
+    match self {
+      Producing::Bundle(answering) => answering.peek_next_chunks(room),
+      Producing::Revlogs(streaming) => streaming.peek_next_chunks(room),
+      Producing::Lookup(_) => None,
+    }
+  }
+
+  /// Estimated total payload bytes once a stream clone's count stage completes (`Counted::Served`),
+  /// used to pre-size `BulkRecorder` cleanly within shard admission ceilings.
+  pub fn stream_byte_hint(&self) -> Option<u64> {
+    match self {
+      Producing::Bundle(answering) => answering.stream_byte_hint(),
+      Producing::Revlogs(streaming) => match streaming.counted() {
+        crate::render::Counted::Served { bytes, .. } => Some(bytes),
+        _ => None,
+      },
+      Producing::Lookup(_) => None,
+    }
+  }
+
+  /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
+  pub fn take_decode_batch(
+    &mut self,
+    max_bytes: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Option<super::getbundle::PendingDecodeBatch> {
+    match self {
+      Producing::Bundle(answering) => answering.take_decode_batch(max_bytes, step_copy),
+      Producing::Revlogs(_) | Producing::Lookup(_) => None,
+    }
+  }
+
+  /// Installs a [`super::getbundle::DecodedChunkBatch`] produced on the `decode_chunks_batch` seam.
+  pub fn give_decoded_batch(&mut self, batch: super::getbundle::DecodedChunkBatch) {
+    if let Producing::Bundle(answering) = self {
+      answering.give_decoded_batch(batch);
+    }
+  }
+
   /// Appends the answer's next slice to `out`, what it makes charged to `room`: whether more follow. A refused step
   /// leaves the answer where it was.
   pub fn step(
@@ -338,6 +380,16 @@ impl crate::render::StoreWants for Producing {
       Producing::Revlogs(streaming) => streaming.give_chunks(chunks),
       Producing::Bundle(answering) => answering.give(super::getbundle::Given::Chunks(chunks)),
       Producing::Lookup(looking) => looking.tags.give(super::getbundle::Given::Chunks(chunks)),
+    }
+  }
+
+  fn give_chunks_flat(&mut self, chunks: crate::render::FlatChunks) {
+    match self {
+      Producing::Revlogs(streaming) => streaming.give_chunks_flat(chunks),
+      Producing::Bundle(answering) => answering.give_chunks_flat(chunks),
+      Producing::Lookup(looking) => {
+        crate::render::StoreWants::give_chunks_flat(&mut looking.tags, chunks)
+      }
     }
   }
 

@@ -511,8 +511,19 @@ fn emit_sliced_body(
   Ok(BodyStep::More)
 }
 
-/// Emits one paced batch of `rbc-revs-v2` 8-byte records into `out`, capped by both `step_copy`
-/// and `body_cap`.
+std::thread_local! {
+  /// Non-vacuity counter: sequential `HgIndex::changesets_range` scans executed by
+  /// [`emit_rbc_batch`] on this thread.
+  static RBC_SEQUENTIAL_SCANS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Non-vacuity counter: total sequential `rbc-revs-v2` changelog range scans on this thread.
+pub(crate) fn rbc_sequential_scans() -> u64 {
+  RBC_SEQUENTIAL_SCANS.with(core::cell::Cell::get)
+}
+
+/// Emits one paced batch of `rbc-revs-v2` 8-byte records into `out` via one sequential
+/// [`HgIndex::changesets_range`] cursor scan, capped by both `step_copy` and `body_cap`.
 fn emit_rbc_batch(
   rbc: &mut RbcRevs,
   (index, content): (&HgIndex, &ContentStore),
@@ -532,11 +543,22 @@ fn emit_rbc_batch(
   let bytes = u64::from(batch).saturating_mul(RBC_RECORD_BYTES);
   room.charge(bytes)?;
   out.reserve(usize::try_from(bytes).unwrap_or(0));
-  for offset in 0..batch {
-    let rev = rbc.next_rev.saturating_add(offset);
-    write_rbc_record(rbc, (index, content), rev, out)?;
+  let start_rev = rbc.next_rev;
+  let end_rev = start_rev
+    .checked_add(batch)
+    .ok_or(CacheRefused::Unreadable)?;
+  let mut cursor = index.changesets_range(content, start_rev, end_rev);
+  for expected_rev in start_rev..end_rev {
+    let Some((rev, row)) = cursor.next().flatten() else {
+      return Err(CacheRefused::Unreadable);
+    };
+    if rev != expected_rev {
+      return Err(CacheRefused::Unreadable);
+    }
+    write_rbc_row(rbc, &row, out)?;
   }
-  rbc.next_rev = rbc.next_rev.saturating_add(batch);
+  RBC_SEQUENTIAL_SCANS.with(|count| count.set(count.get().saturating_add(1)));
+  rbc.next_rev = end_rev;
   Ok(if rbc.next_rev >= rbc.count {
     StepOutcome::Done
   } else {
@@ -561,16 +583,13 @@ fn rbc_batch_len(remaining: u32, step_copy: StepCopy, allowed_bytes: u64) -> u32
   u32::try_from(chosen).unwrap_or(remaining)
 }
 
-/// Encodes one 8-byte `rbc-revs-v2` record (`node[0..4]` + big-endian `(idx | closed_bit)`).
-fn write_rbc_record(
+/// Encodes one 8-byte `rbc-revs-v2` record (`node[0..4]` + big-endian `(idx | closed_bit)`) from
+/// an already-scanned [`crate::index::ChangesetRow`].
+fn write_rbc_row(
   rbc: &RbcRevs,
-  (index, content): (&HgIndex, &ContentStore),
-  rev: u32,
+  row: &crate::index::ChangesetRow<'_>,
   out: &mut Vec<u8>,
 ) -> Result<(), CacheRefused> {
-  let row = index
-    .changeset(content, rev)
-    .ok_or(CacheRefused::Unreadable)?;
   let prefix = row
     .node
     .get(..RBC_NODE_PREFIX_BYTES)

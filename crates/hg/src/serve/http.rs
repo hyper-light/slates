@@ -225,6 +225,18 @@ pub struct Streamed {
   answering: session::Producing,
 }
 
+std::thread_local! {
+  /// Non-vacuity counter: uncompressed [`Streamed::step`] calls written directly into `out`
+  /// without an intermediate `self.scratch` copy or double room charge.
+  static UNCOMPRESSED_DIRECT_WRITES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Non-vacuity counter: total `Engine::Uncompressed` direct writes executed by [`Streamed::step`]
+/// on this thread.
+pub fn uncompressed_direct_writes() -> u64 {
+  UNCOMPRESSED_DIRECT_WRITES.with(core::cell::Cell::get)
+}
+
 impl crate::render::StoreWants for Streamed {
   fn wants(&self) -> Option<&crate::render::Want> {
     self.answering.wants()
@@ -236,6 +248,10 @@ impl crate::render::StoreWants for Streamed {
 
   fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
     self.answering.give_chunks(chunks);
+  }
+
+  fn give_chunks_flat(&mut self, chunks: crate::render::FlatChunks) {
+    self.answering.give_chunks_flat(chunks);
   }
 
   fn give_texts(&mut self, texts: Vec<Vec<u8>>) {
@@ -259,6 +275,32 @@ impl Streamed {
   /// Its stream clone's steps and reads by stage since the last take ([`session::Producing::take_stream_tally`]).
   pub fn take_stream_tally(&mut self) -> Option<crate::render::StageTally> {
     self.answering.take_stream_tally()
+  }
+
+  /// Peeks the next contiguous batch of stored chunk places needed after the currently buffered
+  /// chunk batch is consumed, bounded to `room` bytes (and `u32::MAX`), without mutating state.
+  pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
+    self.answering.peek_next_chunks(room)
+  }
+
+  /// Estimated total payload bytes once a stream clone's count stage completes (`Counted::Served`),
+  /// used to pre-size `BulkRecorder` cleanly within shard admission ceilings.
+  pub fn stream_byte_hint(&self) -> Option<u64> {
+    self.answering.stream_byte_hint()
+  }
+
+  /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
+  pub fn take_decode_batch(
+    &mut self,
+    max_bytes: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Option<super::getbundle::PendingDecodeBatch> {
+    self.answering.take_decode_batch(max_bytes, step_copy)
+  }
+
+  /// Installs a [`super::getbundle::DecodedChunkBatch`] produced on the `decode_chunks_batch` seam.
+  pub fn give_decoded_batch(&mut self, batch: super::getbundle::DecodedChunkBatch) {
+    self.answering.give_decoded_batch(batch);
   }
 
   /// The answer's media type: the reply's `Content-Type`.
@@ -286,6 +328,19 @@ impl Streamed {
   ) -> Result<bool, Refused> {
     if let Some(head) = self.head.take() {
       out.extend_from_slice(&head);
+    }
+    if self.engine == Engine::Uncompressed && self.pending.is_none() {
+      let before_out = out.len();
+      let more = self
+        .answering
+        .step(store, room, out)
+        .map_err(Refused::Serve)?;
+      let written = to_u64(out.len().saturating_sub(before_out));
+      self.plain_bytes = self.plain_bytes.saturating_add(written);
+      if written > 0 {
+        UNCOMPRESSED_DIRECT_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+      }
+      return Ok(more);
     }
     let (mut plain, more) = match self.pending.take() {
       Some(pending) => pending,

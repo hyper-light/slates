@@ -834,6 +834,61 @@ impl Answering {
     }
   }
 
+  /// Delivers a flat contiguous [`crate::render::FlatChunks`] batch directly to the active stream
+  /// or changegroup walk without per-chunk `Vec<u8>` allocations.
+  pub fn give_chunks_flat(&mut self, chunks: crate::render::FlatChunks) {
+    if let Some(stream) = &mut self.stream {
+      stream.streaming.give_chunks_flat(chunks);
+      return;
+    }
+    if let Some(walk) = &mut self.walk {
+      walk.give_chunks_flat(chunks);
+    }
+  }
+
+  /// Peeks the next contiguous batch of stored chunk places that will be requested after the
+  /// currently buffered chunk batch is consumed, bounded to `room` bytes (and `u32::MAX`),
+  /// without mutating answer state.
+  pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
+    if let Some(stream) = &self.stream {
+      return stream.streaming.peek_next_chunks(room);
+    }
+    self.walk.as_ref()?.peek_next_chunks(room)
+  }
+
+  /// Estimated total payload bytes once a `stream2` clone's count stage completes (`Counted::Served`),
+  /// used by `BulkRecorder` to pre-size its buffer cleanly within the shard admission ceiling.
+  pub fn stream_byte_hint(&self) -> Option<u64> {
+    let stream = self.stream.as_ref()?;
+    let crate::render::Counted::Served { bytes, .. } = stream.streaming.counted() else {
+      return None;
+    };
+    let phaseroots = stream.phaseroots.as_ref().map_or(0, |r| r.byte_len());
+    Some(
+      bytes
+        .saturating_add(phaseroots)
+        .saturating_add(stream.caches.byte_count()),
+    )
+  }
+
+  /// Extracts one ready stored-chunk batch from the active changegroup walk (`hg_clone_u`) for
+  /// off-shard or parallel [`decode_chunks_batch`] decompression (`W12-A2b` `BulkPool` seam).
+  pub fn take_decode_batch(
+    &mut self,
+    max_bytes: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Option<PendingDecodeBatch> {
+    self.walk.as_mut()?.take_decode_batch(max_bytes, step_copy)
+  }
+
+  /// Installs a [`DecodedChunkBatch`] produced by [`decode_chunks_batch`] back into the walk and
+  /// folds its decompression telemetry into shard counters.
+  pub fn give_decoded_batch(&mut self, batch: DecodedChunkBatch) {
+    if let Some(walk) = &mut self.walk {
+      walk.give_decoded_batch(batch);
+    }
+  }
+
   /// Begins the answer to `asked` over `store` (the module docs' parts, in 7.2's order), what it holds charged to
   /// `admission`; refused before anything is written, as 7.2 refuses before its first part.
   pub fn begin(
@@ -1688,6 +1743,376 @@ impl ChunkDecoder {
     );
     Ok(self.scratch.as_slice())
   }
+
+  /// Decodes one stored chunk without touching shard TLS telemetry, returning `(plain_slice,
+  /// reused_dctx, reused_scratch)` for off-shard [`decode_chunks_slice`] workers.
+  fn decode_plain_local<'a>(
+    &'a mut self,
+    is_chunk: bool,
+    stored: &'a [u8],
+    most: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<(&'a [u8], bool, bool), crate::revlog_chunk::DecodeRefused> {
+    if !is_chunk {
+      return check_decoded_len_local(stored.len(), most).map(|()| (stored, false, false));
+    }
+    match stored.first() {
+      None => Ok((&[], false, false)),
+      Some(&0) => check_decoded_len_local(stored.len(), most).map(|()| (stored, false, false)),
+      Some(&b'u') => {
+        let plain = stored.get(1..).unwrap_or_default();
+        check_decoded_len_local(plain.len(), most).map(|()| (plain, false, false))
+      }
+      Some(&crate::revlog::ZLIB) => self.decode_zlib_local(stored, most, step_copy),
+      Some(&crate::revlog::ZSTD) => self.decode_zstd_local(stored, most, step_copy),
+      Some(_) => Err(crate::revlog_chunk::DecodeRefused::Corrupt),
+    }
+  }
+
+  fn decode_zlib_local(
+    &mut self,
+    stored: &[u8],
+    most: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<(&[u8], bool, bool), crate::revlog_chunk::DecodeRefused> {
+    self.prepare_scratch(scratch_retain_cap(step_copy));
+    let held = crate::compression::decoder_held(crate::compression::Engine::Zlib, stored)
+      .map_err(|_| crate::revlog_chunk::DecodeRefused::Corrupt)?;
+    let mut admission = Admission::new(most.saturating_add(held));
+    let reused_scratch =
+      crate::compression::inflate_zlib_reused(stored, &mut admission, &mut self.scratch)
+        .map_err(|err| map_decode_stream_refusal(err, most))?;
+    check_decoded_len_local(self.scratch.len(), most)?;
+    Ok((self.scratch.as_slice(), false, reused_scratch))
+  }
+
+  fn decode_zstd_local(
+    &mut self,
+    stored: &[u8],
+    most: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Result<(&[u8], bool, bool), crate::revlog_chunk::DecodeRefused> {
+    self.prepare_scratch(scratch_retain_cap(step_copy));
+    let reuses_before = self.zstd.reuses();
+    let held = crate::compression::decoder_held(crate::compression::Engine::Zstd, stored)
+      .map_err(|_| crate::revlog_chunk::DecodeRefused::Corrupt)?;
+    let mut admission = Admission::new(most.saturating_add(held));
+    let reused_scratch = self
+      .zstd
+      .inflate_into(stored, &mut admission, &mut self.scratch)
+      .map_err(|err| map_decode_stream_refusal(err, most))?;
+    check_decoded_len_local(self.scratch.len(), most)?;
+    Ok((
+      self.scratch.as_slice(),
+      self.zstd.reuses() > reuses_before,
+      reused_scratch,
+    ))
+  }
+}
+
+/// Checks `len <= most` returning [`crate::revlog_chunk::DecodeRefused::PastAdmission`].
+fn check_decoded_len_local(
+  len: usize,
+  most: u64,
+) -> Result<(), crate::revlog_chunk::DecodeRefused> {
+  let len_u64 = to_u64(len);
+  if len_u64 > most {
+    return Err(crate::revlog_chunk::DecodeRefused::PastAdmission(
+      PastAdmission {
+        asked: len_u64,
+        left: most,
+      },
+    ));
+  }
+  Ok(())
+}
+
+/// Maps a compression [`crate::compression::StreamRefusal`] into [`crate::revlog_chunk::DecodeRefused`].
+fn map_decode_stream_refusal(
+  err: crate::compression::StreamRefusal,
+  most: u64,
+) -> crate::revlog_chunk::DecodeRefused {
+  match err {
+    crate::compression::StreamRefusal::PastAdmission { past, .. } => {
+      crate::revlog_chunk::DecodeRefused::PastAdmission(PastAdmission {
+        asked: past.asked.max(most.saturating_add(1)),
+        left: most,
+      })
+    }
+    _ => crate::revlog_chunk::DecodeRefused::Corrupt,
+  }
+}
+
+/// Which [`Walk`] read-ahead queue owns an extracted [`PendingDecodeBatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeQueue {
+  Changesets,
+  Manifests,
+  Files,
+}
+
+/// Opaque correlation tag binding a [`PendingDecodeBatch`] to its owning queue and batch id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeBatchTag {
+  queue: DecodeQueue,
+  batch_id: u64,
+}
+
+/// One stored revlog chunk item inside a [`PendingDecodeBatch`] (`W12-A2b` `BulkPool` seam).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeChunkSpec {
+  /// Start byte offset inside [`PendingDecodeBatch::data`].
+  pub start: u32,
+  /// Exclusive end byte offset inside [`PendingDecodeBatch::data`].
+  pub end: u32,
+  /// Whether the stored bytes carry revlog chunk framing (`StoredPlace::chunk`).
+  pub is_chunk: bool,
+  /// Maximum plain bytes admitted for this chunk.
+  pub most: u64,
+}
+
+/// Aggregated decompression telemetry produced by [`decode_chunks_slice`] / [`decode_chunks_batch`]
+/// and folded into shard counters when installed via [`Answering::give_decoded_batch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedBatchStats {
+  /// Number of chunks decoded.
+  pub chunks: u64,
+  /// Total plain bytes produced.
+  pub plain_bytes: u64,
+  /// Total stored bytes consumed.
+  pub stored_bytes: u64,
+  /// Largest single decoded chunk in plain bytes.
+  pub most_bytes: u64,
+  /// Elapsed nanoseconds across decoded chunks.
+  pub ns: u64,
+  /// Number of reused zstd `DCtx` decodes.
+  pub dctx_reuses: u64,
+  /// Number of reused scratch buffer decodes.
+  pub scratch_reuses: u64,
+}
+
+impl DecodedBatchStats {
+  /// Merges `other` into `self` (used when combining parallel `BulkPool` sub-slices).
+  pub fn merge(&mut self, other: Self) {
+    self.chunks = self.chunks.saturating_add(other.chunks);
+    self.plain_bytes = self.plain_bytes.saturating_add(other.plain_bytes);
+    self.stored_bytes = self.stored_bytes.saturating_add(other.stored_bytes);
+    self.most_bytes = self.most_bytes.max(other.most_bytes);
+    self.ns = self.ns.saturating_add(other.ns);
+    self.dctx_reuses = self.dctx_reuses.saturating_add(other.dctx_reuses);
+    self.scratch_reuses = self.scratch_reuses.saturating_add(other.scratch_reuses);
+  }
+}
+
+/// Owned `Send + 'static` batch of stored revlog chunks extracted from [`Answering`] via
+/// [`Answering::take_decode_batch`] for inline or parallel `BulkPool` decompression (`W12-A2b`).
+#[derive(Clone, Debug)]
+pub struct PendingDecodeBatch {
+  tag: DecodeBatchTag,
+  /// Flat contiguous stored chunk bytes (moved without copying).
+  pub data: Vec<u8>,
+  /// Per-chunk offset, framing flag, and admission limit inside `data`.
+  pub specs: Vec<DecodeChunkSpec>,
+  /// Step copy budget bounding scratch retention inside worker decoders.
+  pub step_copy: crate::render::StepCopy,
+}
+
+impl PendingDecodeBatch {
+  /// Opaque correlation tag needed when constructing a merged [`DecodedChunkBatch`].
+  pub fn tag(&self) -> DecodeBatchTag {
+    self.tag
+  }
+}
+
+/// Flat contiguous decoded chunk bytes and per-item outcomes produced by [`decode_chunks_batch`]
+/// (or merged from parallel [`decode_chunks_slice`] calls) and delivered via
+/// [`Answering::give_decoded_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedChunkBatch {
+  tag: DecodeBatchTag,
+  /// Contiguous decoded plain bytes across all succeeded chunks.
+  pub data: Vec<u8>,
+  /// Per-chunk `[start..end)` range inside `data`, or its exact [`crate::revlog_chunk::DecodeRefused`].
+  pub results: Vec<Result<core::ops::Range<u32>, crate::revlog_chunk::DecodeRefused>>,
+  /// Aggregated decompression telemetry to fold into shard counters on delivery.
+  pub stats: DecodedBatchStats,
+}
+
+impl DecodedChunkBatch {
+  /// Builds a [`DecodedChunkBatch`] tagged for `tag` from merged parallel sub-batches.
+  pub fn from_parts(
+    tag: DecodeBatchTag,
+    data: Vec<u8>,
+    results: Vec<Result<core::ops::Range<u32>, crate::revlog_chunk::DecodeRefused>>,
+    stats: DecodedBatchStats,
+  ) -> Self {
+    Self {
+      tag,
+      data,
+      results,
+      stats,
+    }
+  }
+}
+
+/// Decoded output of [`decode_chunks_slice`]: one contiguous plain buffer, per-spec byte range
+/// (or typed refusal), and aggregated decode telemetry.
+#[derive(Debug)]
+pub struct DecodedChunksSlice {
+  /// Contiguous decoded plain bytes referenced by every `Ok` entry in `results`.
+  pub data: Vec<u8>,
+  /// Per-spec decoded byte range into `data`, or typed decode refusal.
+  pub results: Vec<Result<core::ops::Range<u32>, crate::revlog_chunk::DecodeRefused>>,
+  /// Aggregated decode telemetry for this slice.
+  pub stats: DecodedBatchStats,
+}
+
+/// Decodes `specs` referencing `data` into one contiguous [`DecodedChunksSlice`] using a local
+/// [`ChunkDecoder`] (zero shard TLS mutation, `Send`-clean for `BulkPool` workers).
+pub fn decode_chunks_slice(
+  data: &[u8],
+  specs: &[DecodeChunkSpec],
+  step_copy: crate::render::StepCopy,
+) -> DecodedChunksSlice {
+  let mut decoder = ChunkDecoder::default();
+  let mut out = Vec::new();
+  let mut results = Vec::with_capacity(specs.len());
+  let mut stats = DecodedBatchStats::default();
+  for spec in specs {
+    let outcome = decode_one_spec(&mut decoder, data, *spec, step_copy, (&mut out, &mut stats));
+    results.push(outcome);
+  }
+  DecodedChunksSlice {
+    data: out,
+    results,
+    stats,
+  }
+}
+
+/// Decodes one [`DecodeChunkSpec`] appending plain bytes to `out` and accumulating `stats`.
+fn decode_one_spec(
+  decoder: &mut ChunkDecoder,
+  data: &[u8],
+  spec: DecodeChunkSpec,
+  step_copy: crate::render::StepCopy,
+  (out, stats): (&mut Vec<u8>, &mut DecodedBatchStats),
+) -> Result<core::ops::Range<u32>, crate::revlog_chunk::DecodeRefused> {
+  let start_in =
+    usize::try_from(spec.start).map_err(|_| crate::revlog_chunk::DecodeRefused::Corrupt)?;
+  let end_in =
+    usize::try_from(spec.end).map_err(|_| crate::revlog_chunk::DecodeRefused::Corrupt)?;
+  let stored = data
+    .get(start_in..end_in)
+    .ok_or(crate::revlog_chunk::DecodeRefused::Corrupt)?;
+  let t0 = decode_clock_ns(step_copy);
+  let (plain, reused_dctx, reused_scratch) =
+    decoder.decode_plain_local(spec.is_chunk, stored, spec.most, step_copy)?;
+  let elapsed = decode_clock_ns(step_copy).saturating_sub(t0);
+  let out_start = u32::try_from(out.len()).map_err(|_| {
+    crate::revlog_chunk::DecodeRefused::PastAdmission(PastAdmission {
+      asked: to_u64(out.len()).saturating_add(to_u64(plain.len())),
+      left: u64::from(u32::MAX),
+    })
+  })?;
+  let out_end_usize =
+    out
+      .len()
+      .checked_add(plain.len())
+      .ok_or(crate::revlog_chunk::DecodeRefused::PastAdmission(
+        PastAdmission {
+          asked: u64::MAX,
+          left: u64::from(u32::MAX),
+        },
+      ))?;
+  let out_end = u32::try_from(out_end_usize).map_err(|_| {
+    crate::revlog_chunk::DecodeRefused::PastAdmission(PastAdmission {
+      asked: to_u64(out_end_usize),
+      left: u64::from(u32::MAX),
+    })
+  })?;
+  out.extend_from_slice(plain);
+  if spec.is_chunk {
+    let plain_u64 = to_u64(plain.len());
+    stats.chunks = stats.chunks.saturating_add(1);
+    stats.plain_bytes = stats.plain_bytes.saturating_add(plain_u64);
+    stats.stored_bytes = stats.stored_bytes.saturating_add(to_u64(stored.len()));
+    stats.most_bytes = stats.most_bytes.max(plain_u64);
+    stats.ns = stats.ns.saturating_add(elapsed);
+    if reused_dctx {
+      stats.dctx_reuses = stats.dctx_reuses.saturating_add(1);
+    }
+    if reused_scratch {
+      stats.scratch_reuses = stats.scratch_reuses.saturating_add(1);
+    }
+  }
+  Ok(out_start..out_end)
+}
+
+/// Decodes an entire [`PendingDecodeBatch`] serially on the calling thread (inline default of the
+/// `W12-A2b` `BulkPool` seam; R8 single unified path when `workers == 0`).
+pub fn decode_chunks_batch(batch: PendingDecodeBatch) -> DecodedChunkBatch {
+  let slice = decode_chunks_slice(&batch.data, &batch.specs, batch.step_copy);
+  DecodedChunkBatch {
+    tag: batch.tag,
+    data: slice.data,
+    results: slice.results,
+    stats: slice.stats,
+  }
+}
+
+/// Folds [`DecodedBatchStats`] from an off-shard or batch decode into shard TLS counters.
+fn fold_decoded_batch_stats(stats: DecodedBatchStats) {
+  if stats.chunks == 0 {
+    return;
+  }
+  if let (Ok(plain), Ok(stored)) = (
+    usize::try_from(stats.plain_bytes),
+    usize::try_from(stats.stored_bytes),
+  ) {
+    crate::revlog_chunk::record_decoded(plain, stored, stats.ns);
+  }
+  DECODE_COUNTS.with(|counts| {
+    let mut now = counts.get();
+    now.chunks = now.chunks.saturating_add(stats.chunks);
+    now.plain_bytes = now.plain_bytes.saturating_add(stats.plain_bytes);
+    now.ns = now.ns.saturating_add(stats.ns);
+    now.most_bytes = now.most_bytes.max(stats.most_bytes);
+    now.dctx_reuses = now.dctx_reuses.saturating_add(stats.dctx_reuses);
+    now.scratch_reuses = now.scratch_reuses.saturating_add(stats.scratch_reuses);
+    counts.set(now);
+  });
+}
+
+/// Borrowed front chunk of a [`Files`] read-ahead queue: either still stored/compressed or already
+/// decoded by [`decode_chunks_batch`].
+enum FrontChunk<'a> {
+  Stored(&'a [u8]),
+  Decoded(Result<&'a [u8], crate::revlog_chunk::DecodeRefused>),
+}
+
+/// Resolves a [`FrontChunk`] into decoded plain bytes within `most` (zero decompression when
+/// already decoded on the [`decode_chunks_batch`] seam; exact refusal parity in both cases).
+fn resolve_front_plain<'a>(
+  decoder: &'a mut ChunkDecoder,
+  place: &crate::render::StoredPlace,
+  chunk: FrontChunk<'a>,
+  most: u64,
+  step_copy: crate::render::StepCopy,
+) -> Result<&'a [u8], Refusal> {
+  match chunk {
+    FrontChunk::Stored(stored) => decoder.decode_plain(place, stored, most, step_copy),
+    FrontChunk::Decoded(Ok(plain)) => {
+      check_decoded_len(plain.len(), most)?;
+      Ok(plain)
+    }
+    FrontChunk::Decoded(Err(crate::revlog_chunk::DecodeRefused::PastAdmission(past))) => {
+      Err(Refusal::PastAdmission(PastAdmission {
+        asked: past.asked.max(most.saturating_add(1)),
+        left: most,
+      }))
+    }
+    FrontChunk::Decoded(Err(crate::revlog_chunk::DecodeRefused::Corrupt)) => Err(corrupt_chunk()),
+  }
 }
 
 /// How a fetch's walk sent a changeset: counted per thread and drained by [`take_changeset_paths`].
@@ -2398,6 +2823,94 @@ struct AskedItem {
 /// The revisions whose rows are asked: each log's path and its queued items in the walk's order.
 type AskedRows = Vec<(Vec<u8>, Vec<AskedItem>)>;
 
+/// Compact FIFO log path table owned by [`Files`] so [`Ahead`] stores a `u32` handle instead of
+/// cloning `Vec<u8>` per revision (~270k heap allocations eliminated across a full clone).
+#[derive(Debug, Default)]
+struct PathTable {
+  base: u32,
+  entries: std::collections::VecDeque<Box<[u8]>>,
+}
+
+impl PathTable {
+  fn intern_push(&mut self, path: Vec<u8>) -> Option<u32> {
+    if let Some(last) = self.entries.back()
+      && &**last == path.as_slice()
+    {
+      let offset = u32::try_from(self.entries.len().checked_sub(1)?).ok()?;
+      return self.base.checked_add(offset);
+    }
+    self.entries.push_back(path.into_boxed_slice());
+    let offset = u32::try_from(self.entries.len().checked_sub(1)?).ok()?;
+    self.base.checked_add(offset)
+  }
+
+  fn get(&self, id: u32) -> Option<&[u8]> {
+    let idx = usize::try_from(id.checked_sub(self.base)?).ok()?;
+    self.entries.get(idx).map(|entry| &**entry)
+  }
+
+  fn clear(&mut self) {
+    self.entries.clear();
+    self.base = 0;
+  }
+
+  fn retire_before(&mut self, live_min: Option<u32>) {
+    let Some(min_id) = live_min else {
+      self.clear();
+      return;
+    };
+    while self.base < min_id && !self.entries.is_empty() {
+      let _ = self.entries.pop_front();
+      self.base = self.base.saturating_add(1);
+    }
+  }
+}
+
+/// Chunk storage reference held on each [`Ahead`] revision without per-chunk `Vec<u8>` allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChunkRef {
+  #[default]
+  None,
+  Stored {
+    batch_id: u64,
+    index: usize,
+  },
+  Decoded {
+    batch_id: u64,
+    index: usize,
+  },
+}
+
+impl ChunkRef {
+  fn is_none(self) -> bool {
+    matches!(self, Self::None)
+  }
+
+  fn batch_id(self) -> Option<u64> {
+    match self {
+      Self::None => None,
+      Self::Stored { batch_id, .. } | Self::Decoded { batch_id, .. } => Some(batch_id),
+    }
+  }
+}
+
+/// Backing payload of one chunk batch held by [`Files`].
+#[derive(Debug)]
+enum ChunkBatchPayload {
+  Stored(crate::render::FlatChunks),
+  StoredVecs(Vec<Vec<u8>>),
+  Decoded(DecodedChunkBatch),
+  InFlight,
+}
+
+/// One live chunk batch referenced by one or more [`Ahead`] items in [`Files`].
+#[derive(Debug)]
+struct ChunkBatchBuf {
+  id: u64,
+  payload: ChunkBatchPayload,
+  live: usize,
+}
+
 /// Read-ahead state for stored revisions of one log family (changelog, manifest, or files): asks
 /// [`crate::render::Want::Rows`] in bounded batches, then [`crate::render::Want::Chunks`], and
 /// tracks previously emitted text identities in a bounded table (`sent`) so any later revision
@@ -2408,6 +2921,12 @@ struct Files<V = Node> {
   want: Option<crate::render::Want>,
   /// The revisions whose rows are asked, each log's path and its items in the walk's order.
   asked: AskedRows,
+  /// Indexed path table shared by `ahead` entries (eliminating per-revision `Vec<u8>` clones).
+  paths: PathTable,
+  /// Flat chunk batches referenced by `ahead` entries (retired as soon as `live == 0`).
+  chunk_batches: std::collections::VecDeque<ChunkBatchBuf>,
+  /// Next batch id for `chunk_batches`.
+  next_batch_id: u64,
   /// The revisions read ahead, in the walk's order.
   ahead: std::collections::VecDeque<Ahead>,
   /// How many `ahead` items with `row.is_some() && chunk.is_none()` currently have chunks in flight.
@@ -2430,6 +2949,9 @@ impl<V> Default for Files<V> {
     Files {
       want: None,
       asked: Vec::new(),
+      paths: PathTable::default(),
+      chunk_batches: std::collections::VecDeque::new(),
+      next_batch_id: 0,
       ahead: std::collections::VecDeque::new(),
       chunks_asked: 0,
       allow_missing_row: false,
@@ -2448,6 +2970,49 @@ impl<V> Files<V> {
       allow_missing_row,
       ..Files::default()
     }
+  }
+
+  /// Clears every queued `ahead` revision alongside its path table and chunk batch buffers.
+  fn clear_ahead(&mut self) {
+    self.ahead.clear();
+    self.paths.clear();
+    self.chunk_batches.clear();
+    self.chunks_asked = 0;
+  }
+
+  /// Pops the front `ahead` revision, releasing any exhausted chunk batch or retired path slot.
+  fn pop_front_ahead(&mut self) {
+    if let Some(popped) = self.ahead.pop_front()
+      && let Some(batch_id) = popped.chunk.batch_id()
+    {
+      if let Some(batch) = self
+        .chunk_batches
+        .iter_mut()
+        .find(|batch| batch.id == batch_id)
+      {
+        batch.live = batch.live.saturating_sub(1);
+      }
+      while self
+        .chunk_batches
+        .front()
+        .is_some_and(|batch| batch.live == 0)
+      {
+        let _ = self.chunk_batches.pop_front();
+      }
+    }
+    let live_min = self.ahead.front().map(|ahead| ahead.path);
+    self.paths.retire_before(live_min);
+  }
+
+  /// Borrows the log path of the front `ahead` entry without cloning.
+  fn front_path(&self) -> Option<&[u8]> {
+    let path_id = self.ahead.front()?.path;
+    self.paths.get(path_id)
+  }
+
+  /// Borrows the stored or pre-decoded chunk payload of the front `ahead` entry without allocating.
+  fn front_chunk(&self) -> Option<FrontChunk<'_>> {
+    front_chunk_in(&self.ahead, &self.chunk_batches)
   }
 
   /// The changeset store's answer to [`Files::want`]: rows immediately ask chunks within `room`;
@@ -2471,18 +3036,22 @@ impl<V> Files<V> {
       if log_rows.len() != items.len() {
         self.unkept = true;
       }
+      let Some(path_id) = self.paths.intern_push(path) else {
+        self.unkept = true;
+        continue;
+      };
       for (item, row) in items.into_iter().zip(log_rows) {
         if row.is_none() && !self.allow_missing_row {
           self.unkept = true;
           continue;
         }
         self.ahead.push_back(Ahead {
-          path: path.clone(),
+          path: path_id,
           position: item.position,
           node: item.node,
           meta: item.meta,
           row,
-          chunk: None,
+          chunk: ChunkRef::None,
         });
       }
     }
@@ -2494,48 +3063,218 @@ impl<V> Files<V> {
   /// Attaches a [`Given::Chunks`] batch to the front `ahead` entries waiting for chunks.
   fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
     let asked = core::mem::take(&mut self.chunks_asked);
-    if chunks.len() != asked {
+    let len = chunks.len();
+    self.attach_chunk_batch(asked, len, ChunkBatchPayload::StoredVecs(chunks));
+  }
+
+  /// Attaches a [`Given::ChunksFlat`] batch to the front `ahead` entries waiting for chunks with
+  /// zero per-chunk `Vec<u8>` allocations.
+  fn give_chunks_flat(&mut self, chunks: crate::render::FlatChunks) {
+    crate::render::record_flat_chunk_batch();
+    let asked = core::mem::take(&mut self.chunks_asked);
+    let len = chunks.len();
+    self.attach_chunk_batch(asked, len, ChunkBatchPayload::Stored(chunks));
+  }
+
+  /// Attaches one chunk batch payload to the first `asked` waiting `ahead` entries.
+  fn attach_chunk_batch(&mut self, asked: usize, len: usize, payload: ChunkBatchPayload) {
+    if len != asked {
       self.unkept = true;
     }
-    for (ahead, chunk) in self
+    let batch_id = self.next_batch_id;
+    self.next_batch_id = self.next_batch_id.saturating_add(1);
+    let mut live = 0usize;
+    for (index, ahead) in self
       .ahead
       .iter_mut()
       .filter(|ahead| ahead.row.is_some() && ahead.chunk.is_none())
-      .take(asked)
-      .zip(chunks)
+      .take(asked.min(len))
+      .enumerate()
     {
-      ahead.chunk = Some(chunk);
+      ahead.chunk = ChunkRef::Stored { batch_id, index };
+      live = live.saturating_add(1);
+    }
+    if live > 0 {
+      self.chunk_batches.push_back(ChunkBatchBuf {
+        id: batch_id,
+        payload,
+        live,
+      });
     }
   }
 
-  /// Asks the store for the chunks of read-ahead revisions lacking theirs, up to `room` bytes (one
-  /// at least).
+  /// Asks the store for the chunks of read-ahead revisions lacking theirs, up to
+  /// `room.min(u32::MAX)` bytes (one at least).
   fn ask_chunks(&mut self, room: u64) {
-    let mut places = Vec::new();
-    let mut bytes = 0_u64;
-    for ahead in &self.ahead {
-      let (Some(row), None) = (ahead.row, &ahead.chunk) else {
-        continue;
-      };
-      if !places.is_empty() && bytes.saturating_add(row.place.len) > room {
-        break;
-      }
-      bytes = bytes.saturating_add(row.place.len);
-      places.push(row.place);
-    }
+    let places = self.collect_unfetched_places(room);
     if !places.is_empty() {
       self.chunks_asked = places.len();
       self.want = Some(crate::render::Want::Chunks { places });
     }
   }
+
+  /// Peeks the next unfetched chunk batch while the current front chunk is already ready, bounded
+  /// by `room.min(u32::MAX)` bytes, without mutating queue state.
+  fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
+    if self.want.is_some() || self.unkept {
+      return None;
+    }
+    let front_ready = self
+      .ahead
+      .front()
+      .is_some_and(|ahead| ahead.row.is_some() && !ahead.chunk.is_none());
+    if !front_ready {
+      return None;
+    }
+    let cap = if self.room > 0 {
+      self.room.min(room)
+    } else {
+      room
+    };
+    let places = self.collect_unfetched_places(cap);
+    (!places.is_empty()).then_some(places)
+  }
+
+  /// Collects unfetched `ahead` chunk places bounded by `room.min(u32::MAX)` bytes.
+  fn collect_unfetched_places(&self, room: u64) -> Vec<crate::render::StoredPlace> {
+    let cap = room.min(u64::from(u32::MAX));
+    let mut places = Vec::new();
+    let mut bytes = 0_u64;
+    for ahead in &self.ahead {
+      let (Some(row), true) = (ahead.row, ahead.chunk.is_none()) else {
+        continue;
+      };
+      if !places.is_empty() && bytes.saturating_add(row.place.len) > cap {
+        break;
+      }
+      bytes = bytes.saturating_add(row.place.len);
+      places.push(row.place);
+    }
+    places
+  }
+
+  /// Extracts the front undecoded flat `ChunkBatchBuf` for off-shard or parallel
+  /// [`decode_chunks_batch`] decompression (`W12-A2b` `BulkPool` seam).
+  fn take_decode_batch(
+    &mut self,
+    queue: DecodeQueue,
+    max_bytes: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Option<PendingDecodeBatch> {
+    let pos = self
+      .chunk_batches
+      .iter()
+      .position(|batch| matches!(batch.payload, ChunkBatchPayload::Stored(_)))?;
+    let batch_id = self.chunk_batches.get(pos)?.id;
+    let mut specs_is_chunk = Vec::new();
+    for ahead in &self.ahead {
+      if let ChunkRef::Stored {
+        batch_id: id,
+        index,
+      } = ahead.chunk
+        && id == batch_id
+      {
+        let is_chunk = ahead.row.is_some_and(|row| row.place.chunk);
+        if specs_is_chunk.len() <= index {
+          specs_is_chunk.resize(index.saturating_add(1), false);
+        }
+        if let Some(slot) = specs_is_chunk.get_mut(index) {
+          *slot = is_chunk;
+        }
+      }
+    }
+    let batch = self.chunk_batches.get_mut(pos)?;
+    let ChunkBatchPayload::Stored(flat) =
+      core::mem::replace(&mut batch.payload, ChunkBatchPayload::InFlight)
+    else {
+      return None;
+    };
+    let mut specs = Vec::with_capacity(flat.ranges.len());
+    for (index, range) in flat.ranges.iter().enumerate() {
+      let is_chunk = specs_is_chunk.get(index).copied().unwrap_or(false);
+      specs.push(DecodeChunkSpec {
+        start: range.start,
+        end: range.end,
+        is_chunk,
+        most: max_bytes,
+      });
+    }
+    Some(PendingDecodeBatch {
+      tag: DecodeBatchTag { queue, batch_id },
+      data: flat.data,
+      specs,
+      step_copy,
+    })
+  }
+
+  /// Installs a completed [`DecodedChunkBatch`] into its matching `InFlight` batch buffer.
+  fn give_decoded_batch(&mut self, decoded: DecodedChunkBatch) {
+    let batch_id = decoded.tag.batch_id;
+    fold_decoded_batch_stats(decoded.stats);
+    let Some(batch) = self
+      .chunk_batches
+      .iter_mut()
+      .find(|batch| batch.id == batch_id)
+    else {
+      return;
+    };
+    batch.payload = ChunkBatchPayload::Decoded(decoded);
+    for ahead in &mut self.ahead {
+      if let ChunkRef::Stored {
+        batch_id: id,
+        index,
+      } = ahead.chunk
+        && id == batch_id
+      {
+        ahead.chunk = ChunkRef::Decoded { batch_id, index };
+      }
+    }
+  }
+}
+
+/// Borrows the stored or pre-decoded chunk payload of `ahead.front()` from `chunk_batches`,
+/// allowing callers to mutably borrow disjoint `Files` fields (such as `Files::sent`) at the same
+/// time with zero copies.
+fn front_chunk_in<'a>(
+  ahead: &std::collections::VecDeque<Ahead>,
+  chunk_batches: &'a std::collections::VecDeque<ChunkBatchBuf>,
+) -> Option<FrontChunk<'a>> {
+  let chunk = ahead.front()?.chunk;
+  match chunk {
+    ChunkRef::None => None,
+    ChunkRef::Stored { batch_id, index } => {
+      let batch = chunk_batches.iter().find(|b| b.id == batch_id)?;
+      match &batch.payload {
+        ChunkBatchPayload::Stored(flat) => Some(FrontChunk::Stored(flat.get(index)?)),
+        ChunkBatchPayload::StoredVecs(vecs) => {
+          Some(FrontChunk::Stored(vecs.get(index)?.as_slice()))
+        }
+        _ => None,
+      }
+    }
+    ChunkRef::Decoded { batch_id, index } => {
+      let batch = chunk_batches.iter().find(|b| b.id == batch_id)?;
+      let ChunkBatchPayload::Decoded(decoded) = &batch.payload else {
+        return None;
+      };
+      match decoded.results.get(index)? {
+        Ok(range) => {
+          let start = usize::try_from(range.start).ok()?;
+          let end = usize::try_from(range.end).ok()?;
+          Some(FrontChunk::Decoded(Ok(decoded.data.get(start..end)?)))
+        }
+        Err(err) => Some(FrontChunk::Decoded(Err(*err))),
+      }
+    }
+  }
 }
 
 /// A revision read ahead of its step: its location, pre-resolved header metadata (when indexed),
-/// its stored row (or `None` when not landed in the changeset store), and its chunk once given.
+/// its stored row (or `None` when not landed in the changeset store), and its chunk handle.
 #[derive(Debug)]
 struct Ahead {
-  /// Its log's path.
-  path: Vec<u8>,
+  /// Indexed handle into [`Files::paths`] (4 bytes, zero heap allocation).
+  path: u32,
   /// Its position in its log.
   position: u64,
   /// Its node.
@@ -2544,8 +3283,8 @@ struct Ahead {
   meta: Option<([Node; 2], Node, u16)>,
   /// How the store keeps it, or `None` if absent from the changeset store.
   row: Option<crate::render::StoredRevision>,
-  /// Its stored edit or whole, once given.
-  chunk: Option<Vec<u8>>,
+  /// Its stored or pre-decoded chunk reference in [`Files::chunk_batches`].
+  chunk: ChunkRef,
 }
 
 /// Derived row-scan batch cap bounded by both [`Store::rows_a_step`] and `room / size_of::<T>`.
@@ -3037,6 +3776,33 @@ impl Walk {
     }
   }
 
+  /// Delivers a flat contiguous [`crate::render::FlatChunks`] batch to whichever queue issued the
+  /// active [`crate::render::Want::Chunks`] request without per-chunk `Vec<u8>` allocations.
+  pub fn give_chunks_flat(&mut self, chunks: crate::render::FlatChunks) {
+    if self.logs.want.is_some() {
+      self.logs.give(Given::Chunks(chunks.into_vecs()));
+    } else if let Some(named) = &mut self.named
+      && named.want().is_some()
+    {
+      crate::render::record_flat_chunk_batch();
+      named.give_chunks_flat(chunks);
+    } else if let Some(pull) = &mut self.pull {
+      crate::render::record_flat_chunk_batch();
+      pull.give_chunks_flat(chunks);
+    } else if self.changesets.want.is_some() {
+      self.changesets.want = None;
+      self.changesets.give_chunks_flat(chunks);
+    } else if self.manifests.want.is_some() {
+      self.manifests.want = None;
+      self.manifests.give_chunks_flat(chunks);
+    } else if !matches!(self.file_whole, FileWhole::Asking { .. }) {
+      self.files.want = None;
+      self.files.give_chunks_flat(chunks);
+    } else {
+      self.give_files(Given::Chunks(chunks.into_vecs()));
+    }
+  }
+
   /// Applies the store's reply to `self.files.want`, routing `FileWhole` `Want::Texts` replies
   /// cleanly without poisoning `Files` row/chunk state.
   fn give_files(&mut self, given: Given) {
@@ -3061,6 +3827,58 @@ impl Walk {
         self.file_whole = FileWhole::Idle;
         self.files.unkept = true;
       }
+    }
+  }
+
+  /// Peeks the next contiguous chunk batch queued in the active read-ahead queue without mutating
+  /// walk state.
+  fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
+    if self.wants().is_some() || self.named.is_some() || self.pull.is_some() {
+      return None;
+    }
+    match &self.at {
+      Some(At::Changelog(_)) => self.changesets.peek_next_chunks(room),
+      Some(At::Manifests(_, _)) => self.manifests.peek_next_chunks(room),
+      Some(At::Files { .. }) => self.files.peek_next_chunks(room),
+      None => None,
+    }
+  }
+
+  /// Extracts one ready stored chunk batch from the active read-ahead queue (`W12-A2b` seam).
+  fn take_decode_batch(
+    &mut self,
+    max_bytes: u64,
+    step_copy: crate::render::StepCopy,
+  ) -> Option<PendingDecodeBatch> {
+    if self.named.is_some() || self.pull.is_some() {
+      return None;
+    }
+    match &self.at {
+      Some(At::Changelog(_)) => {
+        self
+          .changesets
+          .take_decode_batch(DecodeQueue::Changesets, max_bytes, step_copy)
+      }
+      Some(At::Manifests(_, _)) => {
+        self
+          .manifests
+          .take_decode_batch(DecodeQueue::Manifests, max_bytes, step_copy)
+      }
+      Some(At::Files { .. }) => {
+        self
+          .files
+          .take_decode_batch(DecodeQueue::Files, max_bytes, step_copy)
+      }
+      None => None,
+    }
+  }
+
+  /// Installs a completed [`DecodedChunkBatch`] into its owning read-ahead queue.
+  fn give_decoded_batch(&mut self, batch: DecodedChunkBatch) {
+    match batch.tag.queue {
+      DecodeQueue::Changesets => self.changesets.give_decoded_batch(batch),
+      DecodeQueue::Manifests => self.manifests.give_decoded_batch(batch),
+      DecodeQueue::Files => self.files.give_decoded_batch(batch),
     }
   }
 
@@ -3282,8 +4100,7 @@ impl Walk {
       .front()
       .is_none_or(|ahead| ahead.position != target_pos)
     {
-      self.changesets.ahead.clear();
-      self.changesets.chunks_asked = 0;
+      self.changesets.clear_ahead();
       self.ask_changelog_rows(store, entry.rev, room)?;
       return Ok(false);
     }
@@ -3294,7 +4111,7 @@ impl Walk {
       .is_some_and(|ahead| ahead.row.is_none())
     {
       if self.emit_resident_changeset(store, entry, parents, room, out)? {
-        let _ = self.changesets.ahead.pop_front();
+        self.changesets.pop_front_ahead();
         if self.changesets.ahead.is_empty() {
           self.changesets_resident = true;
         }
@@ -3331,13 +4148,20 @@ impl Walk {
     let Some(row) = ahead.row else {
       return Err(no_changeset_text());
     };
-    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let front_chunk = self
+      .changesets
+      .front_chunk()
+      .unwrap_or(FrontChunk::Stored(&[]));
     let step_copy = store.step_copy();
     let manifest = match row.base {
       None => {
-        let plain = self
-          .decoder
-          .decode_plain(&row.place, stored, room.left(), step_copy)?;
+        let plain = resolve_front_plain(
+          &mut self.decoder,
+          &row.place,
+          front_chunk,
+          room.left(),
+          step_copy,
+        )?;
         let (manifest, _) = read_changeset(plain)?;
         put_whole(
           (entry.node, parents, entry.node, entry.flags),
@@ -3360,7 +4184,7 @@ impl Walk {
             &mut self.decoder,
             (store, self.version, step_copy),
             entry,
-            (parents, row.place, stored),
+            (parents, row.place, front_chunk),
             (base_node, base_manifest),
             room,
             out,
@@ -3370,7 +4194,7 @@ impl Walk {
           manifest
         }
         None => {
-          let _ = self.changesets.ahead.pop_front();
+          self.changesets.pop_front_ahead();
           self.changeset_whole = Some((entry.rev, row.text));
           self.ask_single_log_text(store, WholeLog::Changelog, entry.node, room.left())?;
           return Ok(false);
@@ -3378,7 +4202,7 @@ impl Walk {
       },
     };
     self.record_needed_manifest(store, manifest, room)?;
-    let _ = self.changesets.ahead.pop_front();
+    self.changesets.pop_front_ahead();
     let budget = self.table_budget.as_mut().unwrap_or(room);
     self
       .changesets
@@ -3729,8 +4553,7 @@ impl Walk {
       .front()
       .is_none_or(|ahead| ahead.position != entry.position)
     {
-      self.manifests.ahead.clear();
-      self.manifests.chunks_asked = 0;
+      self.manifests.clear_ahead();
       self.ask_manifest_rows(store, entry.position, room)?;
       return Ok(false);
     }
@@ -3741,7 +4564,7 @@ impl Walk {
       .is_some_and(|ahead| ahead.row.is_none())
     {
       if self.emit_resident_manifest(store, entry, link, sent, room, out)? {
-        let _ = self.manifests.ahead.pop_front();
+        self.manifests.pop_front_ahead();
         if self.manifests.ahead.is_empty() {
           self.manifests_resident = true;
         }
@@ -3780,7 +4603,10 @@ impl Walk {
     let Some(row) = ahead.row else {
       return Err(no_manifest());
     };
-    let stored = ahead.chunk.as_deref().unwrap_or_default();
+    let front_chunk = self
+      .manifests
+      .front_chunk()
+      .unwrap_or(FrontChunk::Stored(&[]));
     let matched = row.base.and_then(|base| {
       self
         .manifest_last
@@ -3796,9 +4622,13 @@ impl Walk {
         })
     });
     if row.base.is_none() || matched.is_some() {
-      let plain = self
-        .decoder
-        .decode_plain(&row.place, stored, room.left(), store.step_copy())?;
+      let plain = resolve_front_plain(
+        &mut self.decoder,
+        &row.place,
+        front_chunk,
+        room.left(),
+        store.step_copy(),
+      )?;
       match matched {
         Some((base_node, path)) => {
           put_delta_version(
@@ -3822,7 +4652,7 @@ impl Walk {
           count_manifest_path(ManifestPath::StoredWhole);
         }
       }
-      let _ = self.manifests.ahead.pop_front();
+      self.manifests.pop_front_ahead();
       let budget = self.table_budget.as_mut().unwrap_or(room);
       self
         .manifests
@@ -3831,7 +4661,7 @@ impl Walk {
       self.manifest_last = Some((row.text, entry.node));
       return Ok(true);
     }
-    let _ = self.manifests.ahead.pop_front();
+    self.manifests.pop_front_ahead();
     let left = room.left();
     let budget = self.table_budget.as_mut().unwrap_or(room);
     self
@@ -4003,7 +4833,7 @@ impl Walk {
     room: &mut Admission,
     as_stored: bool,
   ) {
-    let _ = self.files.ahead.pop_front();
+    self.files.pop_front_ahead();
     let budget = self.table_budget.as_mut().unwrap_or(room);
     self.files.sent.insert_bounded(text_id, node, budget);
     self.file_last = Some((text_id, node));
@@ -4032,8 +4862,20 @@ impl Walk {
         let Some(ahead) = self.files.ahead.front() else {
           return Ok(Some(At::Files { open }));
         };
-        let (node, found) = (ahead.node, ahead.path.clone());
-        self.open_file_group(open.is_some(), opening_new, &found, room, out)?;
+        let node = ahead.node;
+        let next_open = if opening_new {
+          let found = self
+            .files
+            .front_path()
+            .ok_or(Refusal::Store {
+              what: "a file revision",
+            })?
+            .to_vec();
+          self.open_file_group(open.is_some(), true, &found, room, out)?;
+          Some(found)
+        } else {
+          open
+        };
         let FileWhole::Ready(text) = core::mem::take(&mut self.file_whole) else {
           return Err(Refusal::Store {
             what: "a file revision",
@@ -4042,7 +4884,7 @@ impl Walk {
         let (parents, link, flags) = header;
         self.put((node, parents, link, flags), &text, room, out)?;
         self.finish_file_revision(row.text, node, room, false);
-        Ok(Some(At::Files { open: Some(found) }))
+        Ok(Some(At::Files { open: next_open }))
       }
       FileWhole::Past { left } if room.left() <= *left => {
         Err(Refusal::PastAdmission(PastAdmission {
@@ -4085,18 +4927,21 @@ impl Walk {
         what: "a file revision the changeset store keeps no row of",
       });
     };
+    let path_slice = self.files.front_path().ok_or(Refusal::Store {
+      what: "a file revision",
+    })?;
     let header = match ahead.meta {
       Some(meta) => meta,
       None => {
         let entry = store
-          .file_entry(&ahead.path, &ahead.node)
+          .file_entry(path_slice, &ahead.node)
           .ok_or(Refusal::Store {
             what: "a file revision",
           })?;
         (entry.parents, entry.link, entry.flags)
       }
     };
-    let opening_new = open.as_deref() != Some(ahead.path.as_slice());
+    let opening_new = open.as_deref() != Some(path_slice);
     let base_node = row.base.and_then(|base| {
       if opening_new {
         return None;
@@ -4110,28 +4955,47 @@ impl Walk {
     if row.base.is_some() && base_node.is_none() {
       return self.emit_file_fallback(open, opening_new, (row, header), (room, coalescing), out);
     }
-    let stored = ahead.chunk.as_deref().unwrap_or_default();
-    let (node, found) = (ahead.node, ahead.path.clone());
-    let plain = self
-      .decoder
-      .decode_plain(&row.place, stored, room.left(), store.step_copy())?;
+    let node = ahead.node;
+    let front_chunk = front_chunk_in(&self.files.ahead, &self.files.chunk_batches)
+      .unwrap_or(FrontChunk::Stored(&[]));
+    let plain = resolve_front_plain(
+      &mut self.decoder,
+      &row.place,
+      front_chunk,
+      room.left(),
+      store.step_copy(),
+    )?;
     let hunk = if base_node.is_none() {
       delta::HUNK_HEADER_LEN
     } else {
       0
     };
     require_room(room, to_u64(plain.len().saturating_add(hunk)))?;
-    open_file_group_parts(
-      (open.is_some(), opening_new),
-      &found,
-      (
-        &mut self.files.sent,
-        &mut self.file_last,
-        self.table_budget.as_mut(),
-      ),
-      room,
-      out,
-    )?;
+    let next_open = if opening_new {
+      let found = self
+        .files
+        .ahead
+        .front()
+        .and_then(|entry| self.files.paths.get(entry.path))
+        .ok_or(Refusal::Store {
+          what: "a file revision",
+        })?
+        .to_vec();
+      open_file_group_parts(
+        (open.is_some(), true),
+        &found,
+        (
+          &mut self.files.sent,
+          &mut self.file_last,
+          self.table_budget.as_mut(),
+        ),
+        room,
+        out,
+      )?;
+      Some(found)
+    } else {
+      open
+    };
     let (parents, link, flags) = header;
     match base_node {
       None => put_whole((node, parents, link, flags), self.version, plain, room, out)?,
@@ -4144,7 +5008,7 @@ impl Walk {
       )?,
     }
     self.finish_file_revision(row.text, node, room, true);
-    Ok(Some(At::Files { open: Some(found) }))
+    Ok(Some(At::Files { open: next_open }))
   }
 
   /// Pops the next scanned `(path, LogRowEntry)` from `file_groups`, refilling from
@@ -4402,14 +5266,25 @@ impl Pull {
         self.past = self.texts_most.take();
       }
       Given::Chunks(data) | Given::Texts(data) => {
-        self.texts_most = None;
-        let asked = core::mem::take(&mut self.data_asked);
-        self.short |= data.len() != asked.len();
-        for (at, data) in asked.into_iter().zip(data) {
-          if let Some(batched) = self.batch.get_mut(at) {
-            batched.data = Some(data);
-          }
-        }
+        self.give_data(data);
+      }
+    }
+  }
+
+  /// Delivers a flat chunk batch to this pull walk.
+  fn give_chunks_flat(&mut self, flat: crate::render::FlatChunks) {
+    self.want = None;
+    self.give_data(flat.into_vecs());
+  }
+
+  /// Attaches fetched chunk or text buffers to the waiting `batch` slots.
+  fn give_data(&mut self, data: Vec<Vec<u8>>) {
+    self.texts_most = None;
+    let asked = core::mem::take(&mut self.data_asked);
+    self.short |= data.len() != asked.len();
+    for (at, data) in asked.into_iter().zip(data) {
+      if let Some(batched) = self.batch.get_mut(at) {
+        batched.data = Some(data);
       }
     }
   }
@@ -4798,6 +5673,15 @@ impl NamedManifestPending {
       Given::Texts(_) | Given::TextsPast => self.unkept = true,
     }
   }
+
+  /// Delivers a flat chunk batch for `self.node`.
+  fn give_chunks_flat(&mut self, flat: crate::render::FlatChunks) {
+    self.want = None;
+    match flat.get(0) {
+      Some(chunk) => self.chunk = Some(chunk.to_vec()),
+      None => self.unkept = true,
+    }
+  }
 }
 
 /// A fetch the links cannot walk (a pull, a clone of some heads; 7.2's `cgpacker` off its link-revision fast path),
@@ -4892,6 +5776,11 @@ impl Named {
   /// Delivers the store's answer to [`Named::want`].
   fn give(&mut self, given: Given) {
     self.manifest_pending.give(given);
+  }
+
+  /// Delivers a flat chunk batch to [`Named::want`].
+  fn give_chunks_flat(&mut self, flat: crate::render::FlatChunks) {
+    self.manifest_pending.give_chunks_flat(flat);
   }
 
   /// The walk's next unit (the type's docs), what it lends and keeps charged to `room`: whether the manifests' group is
@@ -5464,12 +6353,12 @@ fn put_stored_changeset_delta(
   decoder: &mut ChunkDecoder,
   (store, version, step_copy): (&impl Store, Version, crate::render::StepCopy),
   entry: ChangelogEntry,
-  (parents, place, stored): ([Node; 2], crate::render::StoredPlace, &[u8]),
+  (parents, place, chunk): ([Node; 2], crate::render::StoredPlace, FrontChunk<'_>),
   (base_node, base_manifest): (Node, Node),
   room: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<Node, Refusal> {
-  let plain = decoder.decode_plain(&place, stored, room.left(), step_copy)?;
+  let plain = resolve_front_plain(decoder, &place, chunk, room.left(), step_copy)?;
   let manifest = entry
     .manifest
     .or_else(|| manifest_from_delta(base_manifest, plain))
@@ -6253,5 +7142,95 @@ mod stream_slice_tests {
       oracle_counts.decode.stored_bytes
     );
     assert_eq!(chunk_counts.decode_most, oracle_counts.decode_most);
+  }
+
+  /// W12-A2 `decode_chunks_batch` seam parity & refusal check (`W12-A2b` `BulkPool` handoff).
+  /// Do: pack zstd, zlib, `u`-uncompressed, leading-NUL raw, empty, non-chunk, corrupt, and
+  /// over-admission items into one flat buffer, run [`super::decode_chunks_slice`], and compare
+  /// every valid item and refusal against inline [`super::ChunkDecoder::decode_plain`].
+  /// Expect: byte-for-byte identical decoded outputs, identical `PastAdmission`/`Corrupt` refusals,
+  /// and accurate `DecodedBatchStats` with zero shard TLS side effects during worker execution.
+  #[test]
+  fn decode_chunks_batch_parity_and_refusals() {
+    let _ = super::take_decode_counts();
+    let _ = revlog_chunk::take_counts();
+    let step = StepCopy::unlearned(16_384, 64);
+
+    let plain_zstd = b"mercurial-zstd-batch-payload-".repeat(20);
+    let mut zstd_chunk = Vec::new();
+    revlog_chunk::chunk(&plain_zstd, revlog_chunk::Pass::Send, &mut zstd_chunk).unwrap();
+
+    let plain_zlib = b"mercurial-zlib-batch-payload-".repeat(12);
+    let mut zlib_chunk = Vec::new();
+    crate::compression::compress(
+      crate::compression::Engine::Zlib,
+      6,
+      &plain_zlib,
+      &mut zlib_chunk,
+    )
+    .unwrap();
+
+    let marked_chunk = b"uplain-uncompressed".to_vec();
+    let raw_nul = b"\x00\x00\x00\x01raw-delta".to_vec();
+    let non_chunk = b"raw-unframed-text".to_vec();
+    let corrupt = b"?not-a-valid-revlog-header".to_vec();
+
+    let items: [(&[u8], bool, u64); 8] = [
+      (&zstd_chunk, true, 1 << 20),
+      (&zlib_chunk, true, 1 << 20),
+      (&marked_chunk, true, 1 << 20),
+      (&raw_nul, true, 1 << 20),
+      (&[], true, 1 << 20),
+      (&non_chunk, false, 1 << 20),
+      (&corrupt, true, 1 << 20),
+      (&zstd_chunk, true, 16),
+    ];
+
+    let mut data = Vec::new();
+    let mut specs = Vec::new();
+    for (bytes, is_chunk, most) in items {
+      let start = u32::try_from(data.len()).unwrap();
+      data.extend_from_slice(bytes);
+      let end = u32::try_from(data.len()).unwrap();
+      specs.push(super::DecodeChunkSpec {
+        start,
+        end,
+        is_chunk,
+        most,
+      });
+    }
+
+    let slice = super::decode_chunks_slice(&data, &specs, step);
+    // Off-shard batch decode must not mutate shard TLS telemetry until `fold_decoded_batch_stats`.
+    assert_eq!(super::take_decode_counts().chunks, 0);
+    assert_eq!(slice.stats.chunks, 5);
+
+    let mut inline = super::ChunkDecoder::default();
+    for (idx, (bytes, is_chunk, most)) in items.iter().enumerate() {
+      let place = crate::render::StoredPlace {
+        payload: [0; 32],
+        offset: 0,
+        len: bytes.len() as u64,
+        chunk: *is_chunk,
+      };
+      let expected = inline.decode_plain(&place, bytes, *most, step);
+      match (&slice.results[idx], expected) {
+        (Ok(range), Ok(want)) => {
+          let got = &slice.data[range.start as usize..range.end as usize];
+          assert_eq!(got, want, "item {idx} plain bytes mismatch");
+        }
+        (Err(revlog_chunk::DecodeRefused::Corrupt), Err(super::Refusal::Store { .. })) => {}
+        (
+          Err(revlog_chunk::DecodeRefused::PastAdmission(_)),
+          Err(super::Refusal::PastAdmission(_)),
+        ) => {}
+        (got, want) => panic!("item {idx} refusal mismatch: got {got:?}, want {want:?}"),
+      }
+    }
+    let _ = super::take_decode_counts();
+    super::fold_decoded_batch_stats(slice.stats);
+    let folded = super::take_decode_counts();
+    assert_eq!(folded.chunks, slice.stats.chunks);
+    assert_eq!(folded.plain_bytes, slice.stats.plain_bytes);
   }
 }
