@@ -689,12 +689,19 @@ impl BranchHeads {
     Ok(revs)
   }
 
-  /// Every branch's heads, by number, lowest first, as `branch_head_revs` lists them; counted as an answer.
-  pub fn answer(&self) -> Vec<u32> {
-    self.answered.set(self.answered.get().saturating_add(1));
+  /// Every branch's heads, by number, lowest first, without incrementing the view-answer counter
+  /// (used by internal maintenance such as tip-residency tracking so view non-vacuity checks stay
+  /// exact).
+  pub fn head_revs(&self) -> Vec<u32> {
     let mut revs: Vec<u32> = self.heads.values().flatten().copied().collect();
     revs.sort_unstable();
     revs
+  }
+
+  /// Every branch's heads, by number, lowest first, as `branch_head_revs` lists them; counted as an answer.
+  pub fn answer(&self) -> Vec<u32> {
+    self.answered.set(self.answered.get().saturating_add(1));
+    self.head_revs()
   }
 
   /// How many times they answered.

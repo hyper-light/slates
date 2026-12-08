@@ -660,6 +660,7 @@ fn apply_made(state: &mut ShardState, made: &Made, guarded: GuardedHg) {
   if released.is_err() {
     state.count(super::RELEASE_REFUSED, 1);
   }
+  crate::repository::hg_run::refresh_tip_residency_async(state, repository);
 }
 
 impl Unmade {

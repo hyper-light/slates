@@ -6479,20 +6479,40 @@ fn landed_changelog_and_manifest_texts_leave_the_content_store_and_a_clone_and_a
     crate::verbs::hex_of(&made[LET_GO_LINE - 2].node),
     crate::verbs::hex_of(&made[LET_GO_LINE - 1].node),
   );
+  let (rev0_hex, rev1_hex) = (
+    crate::verbs::hex_of(&made[0].node),
+    crate::verbs::hex_of(&made[1].node),
+  );
+  let (pushed_changelogs, tip_cap) = log_residency_detail(&daemon, ids[1]);
   let imported_clone = hg_getbundle_over(edge, &imported, (&null, &imported_heads));
+  let rev0_clone = hg_getbundle_over(edge, &pushed, (&null, &rev0_hex));
   let line_clone = hg_getbundle_over(edge, &pushed, (&null, &before));
   let clone_before = clone_reads(&daemon);
+  let at_hand_before = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::MANIFEST_AT_HAND_DELTA,
+  ) + counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::MANIFEST_AT_HAND_WHOLE,
+  );
   let whole_clone = hg_getbundle_over(edge, &pushed, (&null, &tip));
   let clone_read = clone_reads(&daemon);
+  let at_hand_manifests = (counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::MANIFEST_AT_HAND_DELTA,
+  ) + counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::MANIFEST_AT_HAND_WHOLE,
+  ))
+  .saturating_sub(at_hand_before);
   let whole_before = counted_on(
     &daemon,
     REPOSITORY,
     crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
-  );
-  let logs_before = counted_on(
-    &daemon,
-    REPOSITORY,
-    crate::vcs_store::hg_view::PULL_LOG_TEXTS,
   );
   let pull = hg_getbundle_over(edge, &pushed, (&before, &tip));
   let pulled_whole = counted_on(
@@ -6501,18 +6521,41 @@ fn landed_changelog_and_manifest_texts_leave_the_content_store_and_a_clone_and_a
     crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
   )
   .saturating_sub(whole_before);
-  let pulled_logs = counted_on(
+  let cold_logs_before = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_LOG_TEXTS,
+  );
+  let cold_whole_before = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
+  );
+  let cold_pull = hg_getbundle_over(edge, &pushed, (&rev0_hex, &rev1_hex));
+  let cold_pulled_logs = counted_on(
     &daemon,
     REPOSITORY,
     crate::vcs_store::hg_view::PULL_LOG_TEXTS,
   )
-  .saturating_sub(logs_before);
+  .saturating_sub(cold_logs_before);
+  let cold_pulled_whole = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::vcs_store::hg_view::PULL_WHOLE_TEXTS,
+  )
+  .saturating_sub(cold_whole_before);
   let held_after = ids.map(|id| log_windows_held(&daemon, id));
   let files_after = file_windows_held(&daemon, ids[1]);
+  let texts_pinned = counted_on(&daemon, REPOSITORY, crate::repository::hg_run::TEXTS_PINNED);
   let work_texts = counted_on(
     &daemon,
     REPOSITORY,
     crate::repository::hg_push::WORK_TEXTS_READ,
+  );
+  let tip_files_retained = counted_on(
+    &daemon,
+    REPOSITORY,
+    crate::repository::hg_push::HG_PUSH_TIP_FILES_RETAINED,
   );
   let asked = counted_on(
     &daemon,
@@ -6531,75 +6574,138 @@ fn landed_changelog_and_manifest_texts_leave_the_content_store_and_a_clone_and_a
   );
   assert_hg_answered(&line);
   assert_hg_answered(&last);
-  assert_log_rows_kept_and_no_text_held(&held_before, &held_after);
+  assert_log_rows_kept_and_tip_residency_bounded(&held_before, &held_after, tip_cap);
+  assert_eq!(
+    pushed_changelogs,
+    vec![u32::try_from(LET_GO_LINE - 1).unwrap()],
+    "non-tip changelogs 0..LET_GO_LINE-1 must all be evicted, leaving only active tip"
+  );
+  assert_eq!(texts_pinned, 0, "zero landed windows leaked pinned");
+  assert_eq!(
+    asked, 0,
+    "warm incremental push `last` on active tip must incur zero intake LOG_TEXTS_ASKED (W12-A1a)"
+  );
+  assert_clones_and_pulls_verified(
+    [&imported_clone, &whole_clone, &line_clone, &rev0_clone],
+    [&pull, &cold_pull],
+    (&made[1].node, &made[LET_GO_LINE - 1].node),
+    (pulled_whole, cold_pulled_whole, cold_pulled_logs),
+  );
+  assert_clone_reads_its_texts_in_batches(clone_before, clone_read, at_hand_manifests);
+  assert_the_pushes_file_texts_let_go(work_texts, tip_files_retained, files_after);
+}
+
+/// One HTTP wire reply tuple `(status, content_type, body)` from `hg_getbundle_over`.
+type HgHttpReply = (u16, String, Vec<u8>);
+
+/// Verifies the imported clone, full line clone, warm tip pull, and evicted non-tip pull, plus
+/// non-vacuity of cold-log readback (`cold_pulled_logs > 0`) with zero whole-file sends.
+fn assert_clones_and_pulls_verified(
+  [imported_clone, whole_clone, line_clone, rev0_clone]: [&HgHttpReply; 4],
+  [pull, cold_pull]: [&HgHttpReply; 2],
+  (rev1_node, tip_node): (&slates_hg::Node, &slates_hg::Node),
+  (pulled_whole, cold_pulled_whole, cold_pulled_logs): (u64, u64, u64),
+) {
   let nothing = NothingHeld;
-  let imported_verified = verified_clone(&imported_clone, &nothing);
+  let imported_verified = verified_clone(imported_clone, &nothing);
   assert!(
     !imported_verified.changesets.is_empty(),
     "the import's clone brings changesets"
   );
-  let whole = verified_clone(&whole_clone, &nothing);
+  let whole = verified_clone(whole_clone, &nothing);
   assert_eq!(
     whole.changesets.len(),
     LET_GO_LINE,
     "the line's clone brings every changeset"
   );
-  let line_verified = verified_clone(&line_clone, &nothing);
-  let pulled = verified_clone(&pull, &ClonedHeld(&line_verified));
+  let line_verified = verified_clone(line_clone, &nothing);
+  let pulled = verified_clone(pull, &ClonedHeld(&line_verified));
   assert_eq!(
     pulled
       .changesets
       .iter()
       .map(|arrived| arrived.node)
       .collect::<Vec<_>>(),
-    vec![made[LET_GO_LINE - 1].node],
+    vec![*tip_node],
     "the pull brings the last changeset"
   );
-  assert!(
-    asked > 0,
-    "the last push's intake asked its texts of the store"
+  let rev0_verified = verified_clone(rev0_clone, &nothing);
+  let cold_pulled = verified_clone(cold_pull, &ClonedHeld(&rev0_verified));
+  assert_eq!(
+    cold_pulled
+      .changesets
+      .iter()
+      .map(|arrived| arrived.node)
+      .collect::<Vec<_>>(),
+    vec![*rev1_node],
+    "evicted non-tip pull brings rev 1"
   );
   assert_eq!(pulled_whole, 0, "no file revision the pull sent whole");
-  assert!(
-    pulled_logs > 0,
-    "the pull read its changeset's and manifests' texts whole from the store"
+  assert_eq!(
+    cold_pulled_whole, 0,
+    "no file revision the evicted non-tip pull sent whole"
   );
-  assert_clone_reads_its_texts_in_batches(clone_before, clone_read);
-  assert_the_pushes_file_texts_let_go(work_texts, files_after);
+  assert!(
+    cold_pulled_logs > 0,
+    "evicted non-tip pull must read its cold changelog from the store (PULL_LOG_TEXTS > 0)"
+  );
 }
 
-/// Every repository keeps changelog and manifest rows, and holds none of their texts, before the clones and after
-/// (`log_windows_held`'s rows, windows held and bytes, one a repository).
-fn assert_log_rows_kept_and_no_text_held(
+/// Every repository keeps changelog and manifest rows, retains only its bounded active tip chain
+/// (`<= tip_cap`), and does not leak brought-back windows across clones and pulls (`before == after`).
+fn assert_log_rows_kept_and_tip_residency_bounded(
   before: &[(usize, usize, u64)],
   after: &[(usize, usize, u64)],
+  tip_cap: u64,
 ) {
-  for (rows, held, bytes) in before.iter().chain(after) {
+  assert_eq!(
+    before, after,
+    "clones and pulls must leave resident log windows unchanged"
+  );
+  for (rows, held, bytes) in before {
     assert!(
       *rows > 0,
       "the repository keeps changelog and manifest rows"
     );
-    assert_eq!(
-      (*held, *bytes),
-      (0, 0),
-      "no changelog or manifest text held"
+    assert!(
+      *held < *rows,
+      "non-tip logs must be evicted (held={held}, rows={rows})"
+    );
+    assert!(
+      *bytes <= tip_cap,
+      "resident tip chain bytes ({bytes}) must stay within segment_resident_bytes ({tip_cap})"
     );
   }
+  assert!(
+    before[1].1 > 0,
+    "pushed repository must retain its active tip chain in RAM (held={:?})",
+    before[1]
+  );
 }
 
-/// The last push's work read a let-go file text back (`work_texts`, `hg_push::WORK_TEXTS_READ`), and no landed file
-/// text is held once the pushes end (`file_windows_held`'s windows and bytes).
-fn assert_the_pushes_file_texts_let_go(work_texts: u64, files_after: (usize, usize, u64)) {
+/// With resident tip manifests (`W12-A1a`), `TipRetain` succeeds on both the initial push and the
+/// warm incremental push (`tip_files_retained >= LET_GO_LINE`), so `WorkBuild` incurs zero file
+/// readbacks (`work_texts == 0`), and `let_go_committed` evicts every landed file text once the
+/// pushes finish (`files_after == (LET_GO_LINE, 0, 0)`).
+fn assert_the_pushes_file_texts_let_go(
+  work_texts: u64,
+  tip_files_retained: u64,
+  files_after: (usize, usize, u64),
+) {
   println!(
-    "file objects held after the pushes {files_after:?}; the works read {work_texts} texts back"
+    "file objects held after the pushes {files_after:?}; tip files retained {tip_files_retained}; the works read {work_texts} texts back"
   );
   assert!(
-    work_texts > 0,
-    "the last push's work read a let-go file text back"
+    tip_files_retained >= u64::try_from(LET_GO_LINE).unwrap(),
+    "non-vacuity: TipRetain kept tip files resident across WorkBuild (retained={tip_files_retained})"
   );
   assert_eq!(
-    (files_after.1, files_after.2),
-    (0, 0),
+    work_texts, 0,
+    "warm incremental push with resident tip manifest must read zero file texts back from store"
+  );
+  assert_eq!(
+    files_after,
+    (LET_GO_LINE, 0, 0),
     "no landed file text held once the pushes end"
   );
 }
@@ -6638,15 +6744,20 @@ fn clone_reads(daemon: &crate::daemon::Daemon) -> (u64, u64, u64, u64) {
 fn assert_clone_reads_its_texts_in_batches(
   before: (u64, u64, u64, u64),
   after: (u64, u64, u64, u64),
+  at_hand_manifests: u64,
 ) {
   let texts = after.0.saturating_sub(before.0);
   let asks = after.1.saturating_sub(before.1);
   let requests = after.2.saturating_sub(before.2);
   let stored = after.3.saturating_sub(before.3);
+  assert!(
+    stored > 0,
+    "non-vacuity: clone must exercise MANIFEST_STORED_* batch path"
+  );
   assert_eq!(
-    stored,
+    stored.saturating_add(at_hand_manifests),
     u64::try_from(LET_GO_LINE).unwrap(),
-    "each manifest sent as the store keeps it"
+    "stored ({stored}) + at_hand_manifests ({at_hand_manifests}) must cover all {LET_GO_LINE} manifests"
   );
   println!(
     "a clone of {LET_GO_LINE} changesets read {texts} log texts in {asks} store asks, {requests} owner requests"
@@ -6760,6 +6871,36 @@ fn repository_named(daemon: &Daemon, name: String) -> slates_db::catalog::Reposi
       .map(|record| record.id)
   })
   .expect("the repository's record")
+}
+
+/// Detailed residency snapshot for `repository`: `(held_changelog_revs, tip_cap)` where
+/// `held_changelog_revs` lists every changelog revision with any resident non-empty window and
+/// `tip_cap` is the derived shard `segment_resident_bytes` cap (`W12-A1a`).
+fn log_residency_detail(
+  daemon: &Daemon,
+  repository: slates_db::catalog::RepositoryId,
+) -> (Vec<u32>, u64) {
+  crate::daemon::observe_at(daemon, REPOSITORY, move |state| {
+    let tip_cap = crate::repository::hg_run::segment_resident_bytes(state);
+    crate::vcs_store::lent_state(state, |state| {
+      let (content, store) = state.vcs_stores.mercurial_ref(repository)?;
+      let index = &store.index;
+      let mut held_changelogs = Vec::new();
+      for rev in 0..index.len(content, slates_hg::index::Log::Changelog) {
+        let row = index.changeset(content, rev)?;
+        let has_resident = content.len_of(&row.text).is_some_and(|len| len > 0)
+          && content
+            .object_layout(&row.text)
+            .iter()
+            .any(|(window, _)| !content.is_away(window));
+        if has_resident {
+          held_changelogs.push(rev);
+        }
+      }
+      Some((held_changelogs, tip_cap))
+    })
+  })
+  .expect("the repository's residency detail")
 }
 
 /// `repository`'s changelog and manifest rows on its shard: how many, how many of their objects with any bytes have any

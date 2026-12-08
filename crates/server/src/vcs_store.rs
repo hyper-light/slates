@@ -1594,6 +1594,7 @@ pub(crate) fn free(state: &mut ShardState, id: RepositoryId) {
     state.count(RELEASE_REFUSED, 1);
   }
   settle(state);
+  crate::repository::hg_run::release_repo_tip_residency(state, id);
 }
 
 /// The holds repository `id`'s git records keep of the names and the packs they name (version 5, A-767 C5; A-824):
@@ -6162,10 +6163,12 @@ fn replay_ended(state: &mut ShardState, id: RepositoryId) {
     _ => return,
   };
   if brought_back.is_empty() {
+    crate::repository::hg_run::refresh_tip_residency_async(state, id);
     return;
   }
   let letting = let_go_brought_back(id, brought_back);
   if slates_rt::futures::spawn_detached(letting).is_err() {
+    crate::repository::hg_run::refresh_tip_residency_async(state, id);
     state.count(HG_BROUGHT_BACK_UNLET, 1);
   }
 }

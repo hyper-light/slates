@@ -362,8 +362,9 @@ fn a_branch_from_a_name_follows_mercurials_lookup_bookmark_tag_then_branch() {
       ),
       "{marks:?}"
     );
-    // `default` and `v1` reach the tags, read from the changeset store before each runs (A-767 C1); `tip` never. `mark`'s
-    // read is its head's manifest, let go once its push landed, read back to learn it names no `.hgtags` yet.
+    // `default` and `v1` reach the tags, read from the changeset store before each runs (A-767 C1: `.hgtags` file text
+    // was evicted once landed); `tip` never reads tags. After W12-A1a, commit 0's active tip manifest stays resident so
+    // `mark` learns commit 0 names no `.hgtags` with zero store reads (`Some(false)`).
     let read = |name: &str| {
       reads
         .borrow()
@@ -378,8 +379,8 @@ fn a_branch_from_a_name_follows_mercurials_lookup_bookmark_tag_then_branch() {
         read("from-tip"),
         read("from-v1")
       ],
-      [Some(true), Some(true), Some(false), Some(true)],
-      "the tags read where a name reaches them, never for `tip`"
+      [Some(false), Some(true), Some(false), Some(true)],
+      "resident tip manifest answers `mark`'s empty-tags check with zero store reads; `default`/`v1` read evicted `.hgtags`, never `tip`"
     );
     let mid = branch("from-mid", "mid").await;
     assert!(

@@ -1794,7 +1794,6 @@ async fn unbundled(
   let fronted = {
     let _doing = slates_rt::futures::doing("hg_push::front");
     crate::state::with_state(|state| {
-      super::hg_run::prune_dead_tip_residency(state);
       vcs_store::lent_state(state, |state| {
         front(state, repository, (heads, bundle), room)
       })
@@ -3636,11 +3635,7 @@ pub(crate) fn changeset_landing(
 /// landed, the run grows; refused, the push is answered `UNLANDED`, and its run, never named, is abandoned with it.
 fn landed_segment(
   state: &mut ShardState,
-  (run, contents, whole_manifest_offset): (
-    &mut super::hg_run::Run,
-    &[slates_hg::filerev::FileContents],
-    Option<usize>,
-  ),
+  (run, contents): (&mut super::hg_run::Run, &[slates_hg::filerev::FileContents]),
   (entry, ok): (slates_hg::import::record::SegmentEntry, bool),
   counted: Option<&mut slates_hg::push::pins::Counted>,
 ) -> Result<u64, PushOutcome> {
@@ -3649,7 +3644,7 @@ fn landed_segment(
     return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
   }
   state.count(super::hg_run::SEGMENTS_LANDED, 1);
-  run.landed_with_manifest_root(entry, contents, whole_manifest_offset);
+  run.landed(entry, contents);
   // Durable on the node's changeset store, which serves them from here: its file texts leave the content store, their
   // entries kept, each brought back by the read that meets it (`hg_run`, "Let go"). What the push held just before,
   // its admission and its texts resident, is its high-water's sample.
@@ -4534,8 +4529,6 @@ const SEGMENT_PIPELINE_DEPTH: usize = 1;
 struct InFlightSegment {
   /// File revisions to unpin and let go from `ContentStore` once buffered landing settles.
   contents: Vec<slates_hg::filerev::FileContents>,
-  /// Offset within `contents` of the segment's last whole manifest (`row.base == NONE`), if any.
-  whole_manifest_offset: Option<usize>,
   /// Admission room charged for this segment's kept texts (refunded once settled).
   charged: u64,
   /// Admission room charged for this segment's in-flight `HeldSegment` sections (`Record`,
@@ -4707,7 +4700,7 @@ async fn settle_flight_result(
     landed_noted(
       state,
       (&mut held, ok),
-      (run, &pending.contents, pending.whole_manifest_offset),
+      (run, &pending.contents),
       &mut taking.counted,
     )
   })?;
@@ -6229,18 +6222,13 @@ async fn settle_segment_sync(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
   mut held: super::hg_run::HeldSegment,
-  (contents, whole_manifest_offset): (&[slates_hg::filerev::FileContents], Option<usize>),
+  contents: &[slates_hg::filerev::FileContents],
   charged: u64,
   (room, run, taking): (&mut Admission, &mut super::hg_run::Run, &mut Taking),
 ) -> Option<Result<(), PushOutcome>> {
   let ok = land_held_buffered(disk, repository, &held).await.is_ok();
   let kept = crate::state::with_state(|state| {
-    landed_noted(
-      state,
-      (&mut held, ok),
-      (run, contents, whole_manifest_offset),
-      &mut taking.counted,
-    )
+    landed_noted(state, (&mut held, ok), (run, contents), &mut taking.counted)
   })?;
   match kept {
     Ok(kept) => {
@@ -6283,7 +6271,6 @@ enum SegmentDispatch {
   Sync(
     Box<super::hg_run::HeldSegment>,
     Vec<slates_hg::filerev::FileContents>,
-    Option<usize>,
   ),
   /// Pipeline or store refused the segment.
   Refused(PushOutcome),
@@ -6294,11 +6281,7 @@ enum SegmentDispatch {
 async fn dispatch_segment_land(
   (disk, repository, must_sync): (&slates_store::owner::StoreHandle, RepositoryId, bool),
   mut held: super::hg_run::HeldSegment,
-  (contents, whole_manifest_offset, charged): (
-    Vec<slates_hg::filerev::FileContents>,
-    Option<usize>,
-    u64,
-  ),
+  (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
   (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
 ) -> Option<SegmentDispatch> {
@@ -6307,11 +6290,7 @@ async fn dispatch_segment_land(
       release_orphan_held(&mut held, false);
       return Some(SegmentDispatch::Refused(outcome));
     }
-    return Some(SegmentDispatch::Sync(
-      Box::new(held),
-      contents,
-      whole_manifest_offset,
-    ));
+    return Some(SegmentDispatch::Sync(Box::new(held), contents));
   }
   let section_bytes = held
     .section_bytes()
@@ -6324,15 +6303,10 @@ async fn dispatch_segment_land(
     return Some(SegmentDispatch::Refused(outcome));
   }
   if room.charge(section_bytes).is_err() {
-    return Some(SegmentDispatch::Sync(
-      Box::new(held),
-      contents,
-      whole_manifest_offset,
-    ));
+    return Some(SegmentDispatch::Sync(Box::new(held), contents));
   }
   let meta = InFlightSegment {
     contents,
-    whole_manifest_offset,
     charged,
     section_charged: section_bytes,
   };
@@ -6343,34 +6317,6 @@ async fn dispatch_segment_land(
       Some(SegmentDispatch::Refused(outcome))
     }
   }
-}
-
-/// Offset within `contents` of the segment's last whole manifest (`row.base == NONE`), identified
-/// by exact 256-bit BLAKE3 equality between `FileContents::bytes` and `KeptText::identity`.
-fn last_whole_manifest_offset(
-  texts: &[slates_hg::push::intake::KeptText],
-  contents: &[slates_hg::filerev::FileContents],
-) -> Option<usize> {
-  if !contents
-    .iter()
-    .any(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
-  {
-    return None;
-  }
-  let identities: std::collections::HashMap<Node, [u8; 32]> = texts
-    .iter()
-    .filter(|kept| kept.path == slates_hg::push::intake::MANIFEST_PATH)
-    .map(|kept| (kept.node, kept.identity))
-    .collect();
-  contents
-    .iter()
-    .enumerate()
-    .rev()
-    .find(|(_, entry)| {
-      entry.path == slates_hg::push::intake::MANIFEST_PATH
-        && identities.get(&entry.node) == Some(&entry.bytes.0)
-    })
-    .map(|(offset, _)| offset)
 }
 
 /// Prepares and homes `segment`, drops its consumed `ranges`/`texts` buffers, and enqueues its
@@ -6388,7 +6334,6 @@ async fn start_segment_land(
     Ok(held) => held,
     Err(outcome) => return Some(Err(outcome)),
   };
-  let whole_manifest_offset = last_whole_manifest_offset(&segment.texts, &segment.contents);
   let PushSegment {
     contents, charged, ..
   } = segment;
@@ -6405,10 +6350,10 @@ async fn start_segment_land(
   let must_sync = super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(core::cell::Cell::get) > 0;
   #[cfg(not(test))]
   let must_sync = false;
-  let (held, contents, whole_manifest_offset) = match dispatch_segment_land(
+  let (held, contents) = match dispatch_segment_land(
     (&disk, repository, must_sync),
     held,
-    (contents, whole_manifest_offset, charged),
+    (contents, charged),
     (taking, room, run),
     (pipeline, verify_pool),
   )
@@ -6418,14 +6363,14 @@ async fn start_segment_land(
       *unsynced = true;
       return Some(Ok(()));
     }
-    SegmentDispatch::Sync(held, contents, whole_offset) => (*held, contents, whole_offset),
+    SegmentDispatch::Sync(held, contents) => (*held, contents),
     SegmentDispatch::Refused(outcome) => return Some(Err(outcome)),
   };
   let res = settle_segment_sync(
     &disk,
     repository,
     held,
-    (&contents, whole_manifest_offset),
+    &contents,
     charged,
     (room, run, taking),
   )
@@ -6544,23 +6489,14 @@ fn sized_noted(
 fn landed_noted(
   state: &mut ShardState,
   (held, ok): (&mut super::hg_run::HeldSegment, bool),
-  (run, contents, whole_manifest_offset): (
-    &mut super::hg_run::Run,
-    &[slates_hg::filerev::FileContents],
-    Option<usize>,
-  ),
+  (run, contents): (&mut super::hg_run::Run, &[slates_hg::filerev::FileContents]),
   counted: &mut slates_hg::push::pins::Counted,
 ) -> Result<u64, PushOutcome> {
   held.given_back(state, ok);
   if ok {
     super::hg_run::count_landed(state, held.section_bytes());
   }
-  landed_segment(
-    state,
-    (run, contents, whole_manifest_offset),
-    (held.entry(), ok),
-    Some(counted),
-  )
+  landed_segment(state, (run, contents), (held.entry(), ok), Some(counted))
 }
 
 /// `writer`'s record of a segment written a turn's steps at a time, a yield between turns (the slice rule: a whole
@@ -6701,50 +6637,58 @@ fn filter_tip_retained(
   release
 }
 
-/// Selects landed older manifest entries from `run` to let go once `Stage::Manifests` ends,
-/// unconditionally protecting the active tip manifest's delta chain (from tip down to its
-/// `row.base == NONE` chain root, [`super::hg_run::ManifestChainRoot`]) plus trailing manifests up
-/// to `segment_resident_bytes` and every window they share so post-intake `WorkBuild` and
-/// subsequent incremental pushes read tip manifests with zero store readbacks while freeing older
-/// manifest texts before `Stage::Files` allocates (`W12-A1a`, R3).
+/// Selects trailing manifest windows from `contents` strictly within `keep_budget` when no active
+/// `Intake` fork is attached (used by direct `release_older_manifests_with_pool` tests).
+fn select_trailing_manifest_windows(
+  content: &slates_vcs::ContentStore,
+  contents: &[slates_hg::filerev::FileContents],
+  keep_budget: u64,
+) -> HashSet<slates_vcs::ContentId> {
+  let mut protected = HashSet::new();
+  let mut retained_bytes = 0_u64;
+  for entry in contents
+    .iter()
+    .rev()
+    .filter(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
+  {
+    let bytes = entry_content_bytes(content, entry);
+    if retained_bytes == 0 || retained_bytes.saturating_add(bytes) <= keep_budget {
+      retained_bytes = retained_bytes.saturating_add(bytes);
+      record_entry_windows(content, entry, &mut protected);
+    }
+  }
+  protected
+}
+
+/// Selects landed older manifest entries from `run` to let go once `Stage::Manifests` ends by
+/// walking `row.base` directly in `taking.intake`'s `HgIndex` fork from each active open head
+/// manifest (newest first), protecting every chain window strictly within
+/// `keep_budget = segment_resident_bytes` (never bypassing `keep_budget`) so multi-branch tip
+/// manifests stay resident across `Stage::Files` and post-intake `WorkBuild` while historical
+/// manifests leave RAM before `Stage::Files` allocates (`W12-A1a`, R3).
 fn select_older_manifests(
   state: &mut ShardState,
+  taking: &Taking,
   run: &super::hg_run::Run,
 ) -> Vec<slates_hg::filerev::FileContents> {
   let keep_budget = super::hg_run::segment_resident_bytes(state);
   let contents = run.contents();
-  let chain_root = run.manifest_chain_root();
   vcs_store::lent_state(state, |state| {
     let Some(content) = state.vcs_stores.content() else {
       return Vec::new();
     };
-    let mut retained_windows = HashSet::new();
-    let mut retained_bytes = 0u64;
-    let mut older = Vec::new();
-    for (idx, entry) in contents
+    let protected = match taking.intake.as_ref() {
+      Some(intake) => intake.tip_manifest_windows(content, keep_budget),
+      None => select_trailing_manifest_windows(content, contents, keep_budget),
+    };
+    contents
       .iter()
-      .enumerate()
-      .rev()
-      .filter(|(_, entry)| entry.path == slates_hg::push::intake::MANIFEST_PATH)
-    {
-      let in_active_chain = match chain_root {
-        super::hg_run::ManifestChainRoot::At(root) => idx >= root,
-        super::hg_run::ManifestChainRoot::CommittedBase => true,
-        super::hg_run::ManifestChainRoot::Unknown => false,
-      };
-      let bytes = entry_content_bytes(content, entry);
-      if in_active_chain
-        || retained_bytes == 0
-        || retained_bytes.saturating_add(bytes) <= keep_budget
-      {
-        retained_bytes = retained_bytes.saturating_add(bytes);
-        record_entry_windows(content, entry, &mut retained_windows);
-      } else if !entry_shares_retained_window(content, entry, &retained_windows) {
-        older.push(entry.clone());
-      }
-    }
-    older.reverse();
-    older
+      .filter(|entry| {
+        entry.path == slates_hg::push::intake::MANIFEST_PATH
+          && !entry_shares_retained_window(content, entry, &protected)
+      })
+      .cloned()
+      .collect()
   })
 }
 
@@ -6761,7 +6705,7 @@ async fn release_older_manifests_with_pool(
   if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
     return Some(Err(outcome));
   }
-  let older = crate::state::with_state(|state| select_older_manifests(state, run))?;
+  let older = crate::state::with_state(|state| select_older_manifests(state, taking, run))?;
   if older.is_empty() {
     return Some(Ok(()));
   }
@@ -10129,12 +10073,7 @@ mod tip_residency_tests {
 
   /// Builds a changegroup 03 for a single incremental commit whose manifest is encoded as a delta
   /// against `parent_manifest` (matching stock `hg push` wire traffic).
-  fn delta_commit_part(
-    commit: &Made,
-    parent_manifest: (Node, &[u8]),
-    extra_close: bool,
-  ) -> ChangegroupPart {
-    let _ = extra_close;
+  fn delta_commit_part(commit: &Made, parent_manifest: (Node, &[u8])) -> ChangegroupPart {
     let mut cs_delta = Vec::new();
     delta::encode_full_text(&commit.text, &mut cs_delta).expect("cs delta");
     let mut mf_delta = Vec::new();
@@ -10361,7 +10300,7 @@ mod tip_residency_tests {
         ("pkg/mod0/file00.txt", b"edited-payload\n", &[b'x'; 1024]),
         "inc-1-file",
       );
-      let inc_part = delta_commit_part(&inc, (parent_mf_node, &parent_mf_bytes), false);
+      let inc_part = delta_commit_part(&inc, (parent_mf_node, &parent_mf_bytes));
       made.push(inc);
 
       let log_asked_before = read_counter(LOG_TEXTS_ASKED);
@@ -10441,7 +10380,7 @@ mod tip_residency_tests {
           ("shared/a.txt", &next_bytes, &prev_bytes),
           "rollover-step",
         );
-        let part = delta_commit_part(&next, (parent_mf.0, &parent_mf.1), false);
+        let part = delta_commit_part(&next, (parent_mf.0, &parent_mf.1));
         pushed_changegroup(repo_a, part).await;
         prev_bytes = next_bytes;
         made.push(next);
@@ -10501,15 +10440,17 @@ mod tip_residency_tests {
         "zero leaked by: homes pins across 50 pushes"
       );
 
-      // Destroy repo A and push on a third repo to trigger pruning; repo B's shared window must
-      // remain resident (refcount > 0 -> NOT evicted!).
+      // Destroy repo A: `vcs_store::free` immediately removes repo A from `TIP_RESIDENCY`
+      // without needing any third-repo push, while repo B's shared window stays resident (refcount > 0).
       crate::state::with_state(|state| {
         let _ = crate::repository::destroy_repository(state, &test_owner(), "w12-a1a-repo-a");
       })
       .expect("destroy repo A");
-      let repo_c = create_hg_repo("w12-a1a-repo-c").await;
-      let c_hist = history_of(&[("c-only", "c.txt", b"c\n", None, "default")]);
-      pushed_changegroup(repo_c, changegroup(&c_hist, &[0])).await;
+      assert!(
+        !super::super::hg_run::tip_residency_holds_repo(repo_a),
+        "destroy_repository must immediately remove repo A from TIP_RESIDENCY"
+      );
+      slates_rt::futures::yield_now().await;
 
       let (_, away_after_delete, homes_after_delete) = inspect_windows(&shared_windows);
       assert_eq!(
@@ -10519,6 +10460,241 @@ mod tip_residency_tests {
       assert_eq!(
         homes_after_delete, 0,
         "shared protected window must have zero homes pins"
+      );
+    });
+  }
+
+  /// W12-A1a R1 P1 test: `destroy_repository(repo_a)` immediately removes `repo_a` from
+  /// `TIP_RESIDENCY` via `vcs_store::free` and cooperatively evicts refcount-0 windows (even
+  /// windows still referenced as non-tip history in another live repo) WITHOUT needing a third
+  /// repository push.
+  #[test]
+  fn destroy_repository_immediately_evicts_refcount_zero_windows_without_push() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repo_holder = create_hg_repo("w12-a1a-holder").await;
+      let repo_victim = create_hg_repo("w12-a1a-victim").await;
+      let base_commits: [Commit; 2] = [
+        ("c0", "shared/a.txt", b"initial-a\n", None, "default"),
+        ("c1", "shared/b.txt", b"initial-b\n", Some(0), "default"),
+      ];
+      let mut made = history_of(&base_commits);
+      let init_part = changegroup(&made, &[0, 1]);
+      pushed_changegroup(repo_holder, init_part.clone()).await;
+
+      // Roll over `repo_holder`'s manifest chain so `made[1]` is non-tip in `repo_holder`.
+      let mut prev_bytes = b"initial-a\n".to_vec();
+      for step in 0_u32..50 {
+        let parent_idx = made.len() - 1;
+        let parent_mf = (
+          made[parent_idx].manifest.0,
+          made[parent_idx].manifest.2.clone(),
+        );
+        let next_bytes = format!("holder-rollover-{step:03}-padding\n").into_bytes();
+        let next = edited(
+          &made,
+          parent_idx,
+          ("shared/a.txt", &next_bytes, &prev_bytes),
+          "holder-step",
+        );
+        let part = delta_commit_part(&next, (parent_mf.0, &parent_mf.1));
+        pushed_changegroup(repo_holder, part).await;
+        prev_bytes = next_bytes;
+        made.push(next);
+      }
+      let target_mf = made[1].manifest.0;
+      let target_windows = tip_manifest_windows(repo_holder, &target_mf);
+      assert!(
+        !target_windows.is_empty(),
+        "non-vacuity: target window exists"
+      );
+      assert_eq!(
+        inspect_windows(&target_windows).1,
+        target_windows.len(),
+        "non-vacuity: target window evicted from repo_holder before repo_victim pushes"
+      );
+
+      // Push `[c0, c1]` to `repo_victim`: brings `target_windows` back resident with refcount 1.
+      pushed_changegroup(repo_victim, init_part).await;
+      assert_eq!(
+        inspect_windows(&target_windows).1,
+        0,
+        "repo_victim tip must keep target_windows resident"
+      );
+      assert!(super::super::hg_run::tip_residency_holds_repo(repo_victim));
+
+      // Destroy `repo_victim`: must immediately clear `TIP_RESIDENCY` and cooperatively evict
+      // `target_windows` (still held in `repo_holder`'s HgIndex!) without any third push.
+      crate::state::with_state(|state| {
+        let _ = crate::repository::destroy_repository(state, &test_owner(), "w12-a1a-victim");
+      })
+      .expect("destroy repo_victim");
+      assert!(
+        !super::super::hg_run::tip_residency_holds_repo(repo_victim),
+        "vcs_store::free must immediately remove repo_victim from TIP_RESIDENCY"
+      );
+      for _ in 0..64 {
+        if inspect_windows(&target_windows).1 == target_windows.len() {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      assert_eq!(
+        inspect_windows(&target_windows).1,
+        target_windows.len(),
+        "refcount-0 window must be cooperatively evicted by vcs_store::free without any new push"
+      );
+    });
+  }
+
+  /// W12-A1a R1 P1 test: hosting `K` repositories on one shard stays strictly `<= shard_cap` via
+  /// cross-repository LRU eviction of the coldest repositories.
+  #[test]
+  fn tip_residency_shard_wide_lru_bounds_k_repos() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let shard_cap: u64 = 16 * 1024;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(shard_cap));
+      let mut repos = Vec::new();
+      let mut tip_windows = Vec::new();
+      for repo_idx in 0_usize..8 {
+        let name = format!("w12-a1a-lru-{repo_idx}");
+        let repo = create_hg_repo(&name).await;
+        // ~45 distinct files per repo -> ~3.2 KiB manifest + changelog (> 16 KiB across 8 repos).
+        let paths: Vec<&'static str> = (0..45)
+          .map(|file_idx| -> &'static str {
+            Box::leak(
+              format!("r{repo_idx}/dir{}/file_{file_idx:02}.txt", file_idx / 10).into_boxed_str(),
+            )
+          })
+          .collect();
+        let commits: Vec<Commit> = (0..45)
+          .map(|file_idx| {
+            (
+              "lru",
+              paths[file_idx],
+              b"v\n".as_slice(),
+              file_idx.checked_sub(1),
+              "default",
+            )
+          })
+          .collect();
+        let made = history_of(&commits);
+        let all: Vec<usize> = (0..made.len()).collect();
+        pushed_changegroup(repo, changegroup(&made, &all)).await;
+        let (_, total_bytes, _) = super::super::hg_run::tip_residency_stats();
+        assert!(
+          total_bytes <= shard_cap,
+          "shard-wide TIP_RESIDENCY bytes ({total_bytes}) must stay <= cap ({shard_cap}) after repo {repo_idx}"
+        );
+        tip_windows.push(tip_manifest_windows(repo, &made[made.len() - 1].manifest.0));
+        repos.push(repo);
+      }
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(0));
+
+      let (tracked_repos, total_bytes, _) = super::super::hg_run::tip_residency_stats();
+      assert!(
+        total_bytes <= shard_cap && tracked_repos < repos.len(),
+        "non-vacuity: LRU must evict cold repos (tracked={tracked_repos}/{}, bytes={total_bytes}/{shard_cap})",
+        repos.len()
+      );
+      assert!(
+        !super::super::hg_run::tip_residency_holds_repo(repos[0]),
+        "coldest repo 0 must have been evicted by shard-wide LRU"
+      );
+      assert_eq!(
+        inspect_windows(&tip_windows[0]).1,
+        tip_windows[0].len(),
+        "LRU-evicted repo 0's tip manifest windows must be evicted from ContentStore"
+      );
+      let newest = repos.len() - 1;
+      assert!(
+        super::super::hg_run::tip_residency_holds_repo(repos[newest]),
+        "hottest repo must remain protected in TIP_RESIDENCY"
+      );
+      assert_eq!(
+        inspect_windows(&tip_windows[newest]).1,
+        0,
+        "hottest repo's tip manifest windows must stay resident"
+      );
+    });
+  }
+
+  /// W12-A1a R1 P1 test: multi-branch bulk push preserves BOTH Branch A's and Branch B's tip
+  /// manifest delta chains across `select_older_manifests` and `let_go_committed` while keeping
+  /// total retained bytes strictly `<= keep_budget`.
+  #[test]
+  fn multi_branch_push_preserves_both_tip_chains_within_budget() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repo = create_hg_repo("w12-a1a-multi-branch").await;
+      let keep_budget: u64 = 32 * 1024;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(keep_budget));
+      let payload: &'static [u8] = Box::leak(vec![b'm'; 1024].into_boxed_slice());
+      let mut commits: Vec<Commit> = vec![("root", "root.txt", payload, None, "default")];
+      let mut branch_a_tip = 0_usize;
+      for idx in 0..20 {
+        let path: &'static str = Box::leak(format!("branch_a/f{idx:02}.txt").into_boxed_str());
+        commits.push(("a", path, payload, Some(branch_a_tip), "default"));
+        branch_a_tip = commits.len() - 1;
+      }
+      let mut branch_b_tip = 0_usize;
+      for idx in 0..20 {
+        let path: &'static str = Box::leak(format!("branch_b/f{idx:02}.txt").into_boxed_str());
+        commits.push(("b", path, payload, Some(branch_b_tip), "branch-b"));
+        branch_b_tip = commits.len() - 1;
+      }
+      let made = history_of(&commits);
+      let all: Vec<usize> = (0..made.len()).collect();
+      pushed_changegroup(repo, changegroup(&made, &all)).await;
+      assert!(
+        read_counter(super::super::hg_run::SEGMENTS_LANDED) >= 2,
+        "non-vacuity: multi-branch push must cut >= 2 segments"
+      );
+
+      let (_, total_bytes, _) = super::super::hg_run::tip_residency_stats();
+      assert!(
+        total_bytes <= keep_budget,
+        "multi-branch retained bytes ({total_bytes}) must stay <= keep_budget ({keep_budget})"
+      );
+      let a_windows = tip_manifest_windows(repo, &made[branch_a_tip].manifest.0);
+      let b_windows = tip_manifest_windows(repo, &made[branch_b_tip].manifest.0);
+      assert!(!a_windows.is_empty() && !b_windows.is_empty());
+      assert_eq!(
+        inspect_windows(&a_windows).1,
+        0,
+        "Branch A tip manifest must NOT be evicted by Branch B"
+      );
+      assert_eq!(
+        inspect_windows(&b_windows).1,
+        0,
+        "Branch B tip manifest must remain resident"
+      );
+
+      // Push an incremental 1-file edit onto Branch A and verify zero store readbacks!
+      let inc_a = edited(
+        &made,
+        branch_a_tip,
+        ("branch_a/f00.txt", b"branch-a-edited\n", payload),
+        "inc-branch-a",
+      );
+      let inc_part = delta_commit_part(
+        &inc_a,
+        (
+          made[branch_a_tip].manifest.0,
+          &made[branch_a_tip].manifest.2,
+        ),
+      );
+      let log_before = read_counter(LOG_TEXTS_ASKED);
+      let work_before = read_counter(WORK_LOG_TEXTS_READ);
+      pushed_changegroup(repo, inc_part).await;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(0));
+      assert_eq!(
+        read_counter(LOG_TEXTS_ASKED).saturating_sub(log_before),
+        0,
+        "incremental push on Branch A must incur zero intake log_texts_asked"
+      );
+      assert_eq!(
+        read_counter(WORK_LOG_TEXTS_READ).saturating_sub(work_before),
+        0,
+        "incremental push on Branch A must incur zero begun_work log reads"
       );
     });
   }

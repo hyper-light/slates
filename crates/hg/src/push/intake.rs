@@ -1427,6 +1427,44 @@ impl Intake {
     tip_nodes
   }
 
+  /// Collects unique resident `Form::Window` identities along the manifest delta chains
+  /// (`row.base` down to `NONE`) of this push's active open head manifests (newest manifest
+  /// revision first), strictly bounded by `cap` bytes (`W12-A1a`, R3).
+  pub fn tip_manifest_windows(&self, store: &ContentStore, cap: u64) -> HashSet<ContentId> {
+    let mut head_revs: Vec<u32> = self
+      .taker
+      .head_manifests
+      .iter()
+      .filter(|(_, mf_node)| **mf_node != NULL_NODE)
+      .filter(|(cs_node, _)| {
+        self
+          .taker
+          .fork
+          .rev(store, Log::Changelog, cs_node)
+          .and_then(|rev| self.taker.fork.changeset(store, rev))
+          .is_some_and(|cs| !cs.closed)
+      })
+      .filter_map(|(_, mf_node)| self.taker.fork.rev(store, Log::Manifest, mf_node))
+      .collect();
+    head_revs.sort_unstable();
+    head_revs.dedup();
+    let mut kept = HashSet::new();
+    let mut used_bytes = 0_u64;
+    for mrev in head_revs.into_iter().rev() {
+      if used_bytes >= cap {
+        break;
+      }
+      let remaining = cap.saturating_sub(used_bytes);
+      if let Some((chain_windows, chain_bytes)) =
+        stage_manifest_chain(&self.taker.fork, store, mrev, &kept, remaining)
+      {
+        used_bytes = used_bytes.saturating_add(chain_bytes);
+        kept.extend(chain_windows);
+      }
+    }
+    kept
+  }
+
   /// Decodes `manifest_node` from `self.taker.fork` and inserts every referenced file revision
   /// node into `tip_nodes`.
   fn collect_manifest_tip_nodes(
@@ -1565,6 +1603,94 @@ impl Intake {
     }
     self.taker.fork.release(store)
   }
+}
+
+/// Stages every resident `Form::Window` along `mrev`'s manifest delta chain (`row.base` down to
+/// `NONE`) within `remaining_cap` bytes; returns `None` if any link is missing, away, cyclic, or
+/// exceeds `remaining_cap`.
+fn stage_manifest_chain(
+  fork: &HgIndex,
+  store: &ContentStore,
+  mut mrev: u32,
+  kept: &HashSet<ContentId>,
+  remaining_cap: u64,
+) -> Option<(Vec<ContentId>, u64)> {
+  let mut chain_seen = HashSet::new();
+  let mut chain_windows = Vec::new();
+  let mut chain_bytes = 0_u64;
+  loop {
+    let row = fork.revision(store, Log::Manifest, mrev)?;
+    if !stage_resident_windows(
+      store,
+      &row.bytes,
+      (kept, &mut chain_seen),
+      (&mut chain_windows, &mut chain_bytes, remaining_cap),
+    ) {
+      return None;
+    }
+    if row.base == NONE {
+      break;
+    }
+    if row.base >= mrev {
+      return None;
+    }
+    mrev = row.base;
+  }
+  Some((chain_windows, chain_bytes))
+}
+
+/// Stages every resident `Form::Window` of `identity` into `(out, bytes)` within `remaining_cap`.
+fn stage_resident_windows(
+  store: &ContentStore,
+  identity: &ContentId,
+  (kept, chain_seen): (&HashSet<ContentId>, &mut HashSet<ContentId>),
+  (out, bytes, remaining_cap): (&mut Vec<ContentId>, &mut u64, u64),
+) -> bool {
+  match store.form(identity) {
+    Some(slates_vcs::Form::Window) => stage_one_resident_window(
+      store,
+      store.root_of(identity),
+      (kept, chain_seen),
+      (out, bytes, remaining_cap),
+    ),
+    Some(slates_vcs::Form::List) => {
+      for (window, _) in store.object_layout(identity) {
+        if !stage_one_resident_window(
+          store,
+          store.root_of(&window),
+          (kept, chain_seen),
+          (out, bytes, remaining_cap),
+        ) {
+          return false;
+        }
+      }
+      true
+    }
+    _ => *identity == ContentId::of(&[]),
+  }
+}
+
+/// Checks residency and byte budget for one resolved `Form::Window` `window`.
+fn stage_one_resident_window(
+  store: &ContentStore,
+  window: ContentId,
+  (kept, chain_seen): (&HashSet<ContentId>, &mut HashSet<ContentId>),
+  (out, bytes, remaining_cap): (&mut Vec<ContentId>, &mut u64, u64),
+) -> bool {
+  if store.is_away(&window) {
+    return false;
+  }
+  if kept.contains(&window) || !chain_seen.insert(window) {
+    return true;
+  }
+  let len = store.len_of(&window).unwrap_or(0);
+  let next = bytes.saturating_add(len);
+  if next > remaining_cap {
+    return false;
+  }
+  *bytes = next;
+  out.push(window);
+  true
 }
 
 impl Taker {

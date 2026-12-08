@@ -1949,7 +1949,7 @@ fn a_successors_rebuild_lets_go_the_texts_it_brought_back_once_it_lands() {
     )
   });
   let repository = record.0.id;
-  let (unknown, let_go, held) = crate::test_store::run_on_first(
+  let (unknown, let_go, bytes_let_go, pinned, held) = crate::test_store::run_on_first(
     &daemon,
     move || async move {
       use crate::repository::svn_commit::tests::on;
@@ -1970,6 +1970,8 @@ fn a_successors_rebuild_lets_go_the_texts_it_brought_back_once_it_lands() {
       (
         count(crate::vcs_store::HG_REPLAY_UNKNOWN_ASKED),
         count(crate::vcs_store::HG_BROUGHT_BACK_LET_GO),
+        count(crate::vcs_store::HG_BROUGHT_BACK_BYTES_LET_GO),
+        count(crate::vcs_store::HG_BROUGHT_BACK_PINNED),
         held,
       )
     },
@@ -1981,16 +1983,42 @@ fn a_successors_rebuild_lets_go_the_texts_it_brought_back_once_it_lands() {
     "the rebuild asked for texts its store never knew"
   );
   assert_eq!(let_go, unknown, "every revision it brought back let go");
-  assert_eq!(held, Vec::<(Vec<u8>, u32)>::new(), "nothing held whole");
+  assert!(
+    bytes_let_go > 0,
+    "non-tip changelog and file texts brought back must free bytes"
+  );
+  assert_eq!(pinned, 0, "zero brought-back windows leaked pinned");
+  assert!(
+    held.iter().all(|(path, _)| {
+      path.as_slice() == slates_hg::push::intake::CHANGELOG_PATH
+        || path.as_slice() == slates_hg::push::intake::MANIFEST_PATH
+    }),
+    "zero file texts may stay held whole: {held:?}"
+  );
+  assert!(
+    !held.contains(&(slates_hg::push::intake::CHANGELOG_PATH.to_vec(), 0)),
+    "non-tip changelog rev 0 must be evicted: {held:?}"
+  );
+  assert_eq!(
+    held,
+    vec![
+      (slates_hg::push::intake::CHANGELOG_PATH.to_vec(), 1),
+      (slates_hg::push::intake::MANIFEST_PATH.to_vec(), 0),
+      (slates_hg::push::intake::MANIFEST_PATH.to_vec(), 1),
+    ],
+    "only active open head changelog and manifest delta chain remain resident (W12-A1a)"
+  );
 }
 
 /// Every replay lets go what it brought back (main 01a20182's ruling of 2026-11-24 13:22): a restart's, which asks the
 /// node's changeset store for the texts its predecessor let go once landed (goal 93, C1 (1) P5), as a successor's asks
 /// for those it never knew. Do: on a daemon over a segment and a store whose landings let go, rebuild the fixtures'
-/// repository as one push and wait until its changelog's texts are let go, then publish the shard's image; stop the
-/// daemon and the store's owner, start both again over the same segment and store, and wait for the recovery's let-go
-/// to end. Expect: the replay asked for texts (`vcs_store.hg_replay_texts_asked` and `vcs_store.hg_replay_unknown_asked`), as many revisions let go again
-/// (`vcs_store.hg_brought_back_let_go`), and none of the index's changelog, manifest or file objects held whole after.
+/// repository as one push and wait until its non-tip changelog and file texts are let go, then publish the shard's
+/// image; stop the daemon and the store's owner, start both again over the same segment and store, and wait for the
+/// recovery's let-go to end. Expect: the replay asked for texts (`vcs_store.hg_replay_texts_asked` and
+/// `vcs_store.hg_replay_unknown_asked`), as many revisions let go again (`vcs_store.hg_brought_back_let_go`), bytes
+/// freed (`vcs_store.hg_brought_back_bytes_let_go > 0`), zero pinned (`vcs_store.hg_brought_back_pinned == 0`), and
+/// only the active open head changelog (`rev 1`) and manifest chain (`rev 0, 1`) remaining resident (`W12-A1a`).
 /// Failing first: every text the replay brought back held, nothing let go.
 #[test]
 fn a_restarts_replay_lets_go_the_texts_it_brought_back() {
@@ -2002,19 +2030,23 @@ fn a_restarts_replay_lets_go_the_texts_it_brought_back() {
   daemon.bootstrap(true).unwrap();
   let (hg, _) = rebuilt_on(&daemon, "let-go-restart", (&[1], 1));
   let repository = hg.repository;
-  let landed_held = |daemon: &crate::Daemon| {
+  let non_tip_or_file_held = |daemon: &crate::Daemon| {
     crate::daemon::observe_first(daemon, move |state| {
       held_whole(state, repository)
         .into_iter()
-        .filter(|(path, _)| path.as_slice() == slates_hg::push::intake::CHANGELOG_PATH)
+        .filter(|(path, rev)| {
+          (path.as_slice() == slates_hg::push::intake::CHANGELOG_PATH && *rev == 0)
+            || (path.as_slice() != slates_hg::push::intake::CHANGELOG_PATH
+              && path.as_slice() != slates_hg::push::intake::MANIFEST_PATH)
+        })
         .count()
     })
   };
   let began = std::time::Instant::now();
-  while landed_held(&daemon) > 0 {
+  while non_tip_or_file_held(&daemon) > 0 {
     assert!(
       began.elapsed() < NAMED_PATIENCE,
-      "the push's texts never let go"
+      "the push's non-tip changelog and file texts never let go"
     );
   }
   // The let-go carried by the shard's image, so the restart finds the texts away, as a period's publication leaves them.
@@ -2036,11 +2068,26 @@ fn a_restarts_replay_lets_go_the_texts_it_brought_back() {
   let asked = count(&daemon, crate::vcs_store::HG_REPLAY_TEXTS_ASKED)
     + count(&daemon, crate::vcs_store::HG_REPLAY_UNKNOWN_ASKED);
   let let_go = count(&daemon, crate::vcs_store::HG_BROUGHT_BACK_LET_GO);
+  let bytes_let_go = count(&daemon, crate::vcs_store::HG_BROUGHT_BACK_BYTES_LET_GO);
+  let pinned = count(&daemon, crate::vcs_store::HG_BROUGHT_BACK_PINNED);
   let held = crate::daemon::observe_first(&daemon, move |state| held_whole(state, repository));
   daemon.stop();
   assert!(asked > 0, "the replay asked for the texts let go");
   assert_eq!(let_go, asked, "every revision it brought back let go");
-  assert_eq!(held, Vec::<(Vec<u8>, u32)>::new(), "nothing held whole");
+  assert!(
+    bytes_let_go > 0,
+    "non-tip changelog and file texts brought back on restart must free bytes"
+  );
+  assert_eq!(pinned, 0, "zero brought-back windows leaked pinned");
+  assert_eq!(
+    held,
+    vec![
+      (slates_hg::push::intake::CHANGELOG_PATH.to_vec(), 1),
+      (slates_hg::push::intake::MANIFEST_PATH.to_vec(), 0),
+      (slates_hg::push::intake::MANIFEST_PATH.to_vec(), 1),
+    ],
+    "only active open head changelog and manifest delta chain remain resident after restart (W12-A1a)"
+  );
 }
 
 /// Repository `repository`'s changelog, manifest and file objects its content store holds whole, the empty window aside

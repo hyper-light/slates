@@ -154,6 +154,20 @@ enum DiffSide {
   HeadOnly,
 }
 
+/// Two-pointer byte-slice scan cursor for [`Trees::try_diff_manifests`].
+struct DiffCursor<'a> {
+  /// Remaining unconsumed suffix of the `base` flat manifest.
+  base_rest: &'a [u8],
+  /// Remaining unconsumed suffix of the `head` flat manifest.
+  head_rest: &'a [u8],
+  /// Last validated path seen in `base` (for strict ascending order checks).
+  prev_base_path: Option<&'a [u8]>,
+  /// Last validated path seen in `head` (for strict ascending order checks).
+  prev_head_path: Option<&'a [u8]>,
+  /// Parent directory of the last skipped identical line (exact ancestor witness in sorted order).
+  last_identical_dir: Option<&'a [u8]>,
+}
+
 impl<'v, H: Held + ?Sized> Trees<'v, H> {
   /// Nothing laid out yet, over the push's revisions and the repository's.
   pub fn new(verified: &'v Verified, held: &'v H) -> Self {
@@ -334,8 +348,13 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
   }
 
   /// Lays out synthetic `O(Delta)` trees for `base` and `head` via a directory-aware sorted
-  /// two-pointer byte-slice diff (`W12-A1a`), falling back cleanly to full layout if any line is
-  /// malformed or unsorted.
+  /// two-pointer byte-slice diff (`W12-A1a`), falling back cleanly to full layout without
+  /// double-charging `admission` if any touched or boundary line is malformed or out of order.
+  ///
+  /// Interior bytes of byte-identical unchanged spans rely on intake-time validation
+  /// (`manifest::decode`, `manifest::Checking`, `manifest::validate_delta`); every differing line
+  /// and both boundary lines (`first_line`, `last_line`) of each skipped identical span are parsed
+  /// and strictly order-checked before committing.
   fn lay_out_diff(
     &mut self,
     base: &Node,
@@ -356,14 +375,22 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
         fault: manifest::Refusal::Unterminated,
       });
     }
-    if base_manifest == head_manifest || base_bytes.as_ref() == head_bytes.as_ref() {
-      let empty = self.keep(Vec::new(), admission)?;
+    let mut diff_admission = *admission;
+    if (base_manifest == head_manifest || base_bytes.as_ref() == head_bytes.as_ref())
+      && (base_bytes.is_empty()
+        || parse_identical_block_bounds(&base_bytes, (None, None)).is_some())
+    {
+      let empty = self.keep(Vec::new(), &mut diff_admission)?;
+      *admission = diff_admission;
       return Ok((Some(empty), empty));
     }
-    if let Some((base_root, head_root)) =
-      self.try_diff_manifests(&base_bytes, &head_bytes, admission)?
-    {
-      return Ok((Some(base_root), head_root));
+    match self.try_diff_manifests(&base_bytes, &head_bytes, &mut diff_admission) {
+      Ok(Some((base_root, head_root))) => {
+        *admission = diff_admission;
+        return Ok((Some(base_root), head_root));
+      }
+      Ok(None) | Err(LayoutRefusal::PastAdmission(_)) => {}
+      Err(other) => return Err(other),
     }
     self.dirs.clear();
     self.paths.clear();
@@ -374,9 +401,10 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
   }
 
   /// Linear two-pointer byte-slice scan over sorted `base_text` and `head_text`, skipping
-  /// identical spans in cache-line strides and emitting synthetic ancestor directories using exact
-  /// `(seen_in_base, seen_in_head)` tracking. Returns `Ok(None)` if any encountered line is
-  /// malformed so the caller falls back to full `manifest::decode`.
+  /// identical spans in 64-byte strides and emitting synthetic ancestor directories using exact
+  /// `(seen_in_base, seen_in_head)` tracking. Returns `Ok(None)` if any encountered or boundary
+  /// line is malformed or violates strict ascending path order so the caller falls back to full
+  /// `manifest::decode`.
   fn try_diff_manifests(
     &mut self,
     base_text: &[u8],
@@ -390,29 +418,26 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
       base_entries: Vec::new(),
       head_entries: Vec::new(),
     }];
-    let mut base_rest = base_text;
-    let mut head_rest = head_text;
-    let mut last_identical_dir: Option<&[u8]> = None;
+    let mut cursor = DiffCursor {
+      base_rest: base_text,
+      head_rest: head_text,
+      prev_base_path: None,
+      prev_head_path: None,
+      last_identical_dir: None,
+    };
 
-    while !base_rest.is_empty() || !head_rest.is_empty() {
-      let prefix_end = identical_lines_prefix(base_rest, head_rest);
+    while !cursor.base_rest.is_empty() || !cursor.head_rest.is_empty() {
+      let prefix_end = identical_lines_prefix(cursor.base_rest, cursor.head_rest);
       if prefix_end > 0 {
-        let identical = base_rest.get(..prefix_end).unwrap_or_default();
-        let Some(next_last_dir) = self.skip_identical_block(&mut stack, identical, admission)?
-        else {
+        let identical = cursor.base_rest.get(..prefix_end).unwrap_or_default();
+        if !self.skip_identical_block(&mut stack, identical, &mut cursor, admission)? {
           return Ok(None);
-        };
-        last_identical_dir = Some(next_last_dir);
-        base_rest = base_rest.get(prefix_end..).unwrap_or_default();
-        head_rest = head_rest.get(prefix_end..).unwrap_or_default();
+        }
+        cursor.base_rest = cursor.base_rest.get(prefix_end..).unwrap_or_default();
+        cursor.head_rest = cursor.head_rest.get(prefix_end..).unwrap_or_default();
         continue;
       }
-      if !self.step_diff_lines(
-        &mut stack,
-        (&mut base_rest, &mut head_rest),
-        last_identical_dir,
-        admission,
-      )? {
+      if !self.step_diff_lines(&mut stack, &mut cursor, admission)? {
         return Ok(None);
       }
     }
@@ -432,48 +457,46 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
     Ok(Some((base_root, head_root)))
   }
 
-  /// Updates open dirty directories on `stack` across a contiguous newline-terminated block of
-  /// byte-identical manifest lines, returning the directory prefix of the block's final line.
+  /// Parses and strictly order-checks both boundary lines (`first_line`, `last_line`) of a
+  /// contiguous newline-terminated block of byte-identical manifest lines, updating open dirty
+  /// directories on `stack` and advancing `cursor`'s path order witnesses. Returns `Ok(false)` on
+  /// any malformed or out-of-order boundary line so the caller falls back to full validation.
   fn skip_identical_block<'a>(
     &mut self,
     stack: &mut Vec<DiffDir>,
     identical: &'a [u8],
-    admission: &mut Admission,
-  ) -> Result<Option<&'a [u8]>, LayoutRefusal> {
-    let first_line = first_manifest_line(identical);
-    let last_line = last_manifest_line(identical);
-    if stack.len() > 1 {
-      let Some(first_dir) = dir_of_line(first_line) else {
-        return Ok(None);
-      };
-      self.close_diff_not_holding(stack, first_dir, admission)?;
-      if let Some(top) = stack.last_mut() {
-        top.seen_in_base = true;
-        top.seen_in_head = true;
-      }
-    }
-    let Some(last_dir) = dir_of_line(last_line) else {
-      return Ok(None);
-    };
-    self.close_diff_not_holding(stack, last_dir, admission)?;
-    if let Some(top) = stack.last_mut() {
-      top.seen_in_base = true;
-      top.seen_in_head = true;
-    }
-    Ok(Some(last_dir))
-  }
-
-  /// Processes the next differing line(s) from `(base_rest, head_rest)`, returning `Ok(false)` on
-  /// malformed input so the caller falls back to full validation.
-  fn step_diff_lines(
-    &mut self,
-    stack: &mut Vec<DiffDir>,
-    (base_rest, head_rest): (&mut &[u8], &mut &[u8]),
-    last_identical_dir: Option<&[u8]>,
+    cursor: &mut DiffCursor<'a>,
     admission: &mut Admission,
   ) -> Result<bool, LayoutRefusal> {
-    let base_next = take_manifest_line(base_rest);
-    let head_next = take_manifest_line(head_rest);
+    let Some((first_path, last_path)) =
+      parse_identical_block_bounds(identical, (cursor.prev_base_path, cursor.prev_head_path))
+    else {
+      return Ok(false);
+    };
+    let first_dir = split_dir_name(first_path).0;
+    let last_dir = split_dir_name(last_path).0;
+    if stack.len() > 1 {
+      self.close_diff_not_holding(stack, first_dir, admission)?;
+      mark_top_seen_both(stack);
+    }
+    self.close_diff_not_holding(stack, last_dir, admission)?;
+    mark_top_seen_both(stack);
+    cursor.prev_base_path = Some(last_path);
+    cursor.prev_head_path = Some(last_path);
+    cursor.last_identical_dir = Some(last_dir);
+    Ok(true)
+  }
+
+  /// Processes the next differing line(s) from `cursor`, returning `Ok(false)` on malformed or
+  /// out-of-order input so the caller falls back to full validation.
+  fn step_diff_lines<'a>(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    cursor: &mut DiffCursor<'a>,
+    admission: &mut Admission,
+  ) -> Result<bool, LayoutRefusal> {
+    let base_next = take_manifest_line(cursor.base_rest);
+    let head_next = take_manifest_line(cursor.head_rest);
     match (base_next, head_next) {
       (Some((base_line, base_after)), Some((head_line, head_after))) => {
         let (Some(base_path), Some(head_path)) = (path_of_line(base_line), path_of_line(head_line))
@@ -482,71 +505,56 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
         };
         match base_path.cmp(head_path) {
           core::cmp::Ordering::Less => {
-            *base_rest = base_after;
-            self.emit_single_diff(
-              stack,
-              base_line,
-              DiffSide::BaseOnly,
-              last_identical_dir,
-              admission,
-            )
+            cursor.base_rest = base_after;
+            self.emit_single_diff(stack, base_line, DiffSide::BaseOnly, cursor, admission)
           }
           core::cmp::Ordering::Greater => {
-            *head_rest = head_after;
-            self.emit_single_diff(
-              stack,
-              head_line,
-              DiffSide::HeadOnly,
-              last_identical_dir,
-              admission,
-            )
+            cursor.head_rest = head_after;
+            self.emit_single_diff(stack, head_line, DiffSide::HeadOnly, cursor, admission)
           }
           core::cmp::Ordering::Equal => {
-            *base_rest = base_after;
-            *head_rest = head_after;
-            self.emit_modified_diff(stack, (base_line, head_line), last_identical_dir, admission)
+            cursor.base_rest = base_after;
+            cursor.head_rest = head_after;
+            self.emit_modified_diff(stack, (base_line, head_line), cursor, admission)
           }
         }
       }
       (Some((base_line, base_after)), None) => {
-        *base_rest = base_after;
-        self.emit_single_diff(
-          stack,
-          base_line,
-          DiffSide::BaseOnly,
-          last_identical_dir,
-          admission,
-        )
+        cursor.base_rest = base_after;
+        self.emit_single_diff(stack, base_line, DiffSide::BaseOnly, cursor, admission)
       }
       (None, Some((head_line, head_after))) => {
-        *head_rest = head_after;
-        self.emit_single_diff(
-          stack,
-          head_line,
-          DiffSide::HeadOnly,
-          last_identical_dir,
-          admission,
-        )
+        cursor.head_rest = head_after;
+        self.emit_single_diff(stack, head_line, DiffSide::HeadOnly, cursor, admission)
       }
-      (None, None) => Ok(true),
+      (None, None) => Ok(cursor.base_rest.is_empty() && cursor.head_rest.is_empty()),
     }
   }
 
-  /// Emits one added (`HeadOnly`) or deleted (`BaseOnly`) manifest line into `stack`.
-  fn emit_single_diff(
+  /// Emits one added (`HeadOnly`) or deleted (`BaseOnly`) manifest line into `stack`, verifying
+  /// strict ascending path order against `cursor`.
+  fn emit_single_diff<'a>(
     &mut self,
     stack: &mut Vec<DiffDir>,
-    line: &[u8],
+    line: &'a [u8],
     side: DiffSide,
-    last_identical_dir: Option<&[u8]>,
+    cursor: &mut DiffCursor<'a>,
     admission: &mut Admission,
   ) -> Result<bool, LayoutRefusal> {
     let Some(entry) = manifest::parse(line) else {
       return Ok(false);
     };
+    let prev = match side {
+      DiffSide::BaseOnly => &mut cursor.prev_base_path,
+      DiffSide::HeadOnly => &mut cursor.prev_head_path,
+    };
+    if prev.is_some_and(|before| before >= entry.path) {
+      return Ok(false);
+    }
+    *prev = Some(entry.path);
     let (dir, name) = split_dir_name(entry.path);
     self.close_diff_not_holding(stack, dir, admission)?;
-    open_diff_down_to(stack, dir, last_identical_dir, admission)?;
+    open_diff_down_to(stack, dir, cursor.last_identical_dir, admission)?;
     admission.charge_items::<TreeEntry>(1)?;
     admission.charge(to_u64(name.len()).saturating_add(to_u64(entry.path.len())))?;
     let Some(id) = ObjectKey::new(&entry.node) else {
@@ -574,12 +582,13 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
     Ok(true)
   }
 
-  /// Emits one path present in both `base` and `head` with differing node or flag.
-  fn emit_modified_diff(
+  /// Emits one path present in both `base` and `head` with differing node or flag, verifying
+  /// strict ascending path order on both sides against `cursor`.
+  fn emit_modified_diff<'a>(
     &mut self,
     stack: &mut Vec<DiffDir>,
-    (base_line, head_line): (&[u8], &[u8]),
-    last_identical_dir: Option<&[u8]>,
+    (base_line, head_line): (&'a [u8], &'a [u8]),
+    cursor: &mut DiffCursor<'a>,
     admission: &mut Admission,
   ) -> Result<bool, LayoutRefusal> {
     let (Some(base_entry), Some(head_entry)) =
@@ -587,9 +596,20 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
     else {
       return Ok(false);
     };
+    if cursor
+      .prev_base_path
+      .is_some_and(|before| before >= base_entry.path)
+      || cursor
+        .prev_head_path
+        .is_some_and(|before| before >= head_entry.path)
+    {
+      return Ok(false);
+    }
+    cursor.prev_base_path = Some(base_entry.path);
+    cursor.prev_head_path = Some(head_entry.path);
     let (dir, name) = split_dir_name(head_entry.path);
     self.close_diff_not_holding(stack, dir, admission)?;
-    open_diff_down_to(stack, dir, last_identical_dir, admission)?;
+    open_diff_down_to(stack, dir, cursor.last_identical_dir, admission)?;
     admission.charge_items::<TreeEntry>(2)?;
     admission.charge(
       to_u64(name.len())
@@ -867,7 +887,7 @@ fn manifest_terminated(text: &[u8]) -> bool {
 
 /// Length of the longest common byte prefix of `left` and `right`, scanning in 64-byte strides.
 fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
-  /// Shape: 64-byte cache-line comparison stride so unchanged manifest spans scan at memory speed.
+  /// Shape: 64-byte SIMD/chunk comparison stride so unchanged manifest spans scan at memory speed.
   const STRIDE: usize = 64;
   let mut matched = 0_usize;
   let (left_chunks, _) = left.as_chunks::<STRIDE>();
@@ -942,10 +962,37 @@ fn path_of_line(line: &[u8]) -> Option<&[u8]> {
   line.get(..nul).filter(|path| !path.is_empty())
 }
 
-/// Parent directory slice of one manifest line (`EMPTY` for root files), or `None` if malformed.
-fn dir_of_line(line: &[u8]) -> Option<&[u8]> {
-  let path = path_of_line(line)?;
-  Some(split_dir_name(path).0)
+/// Parses both boundary lines (`first_line`, `last_line`) of a non-empty newline-terminated
+/// identical manifest block and verifies strict ascending path order against `prev_base` and
+/// `prev_head` (and between `first_line` and `last_line` when the block holds more than one line).
+/// Interior lines of byte-identical spans rely on intake-time validation (`manifest::decode`,
+/// `manifest::Checking`, `manifest::validate_delta`).
+fn parse_identical_block_bounds<'a>(
+  identical: &'a [u8],
+  (prev_base, prev_head): (Option<&[u8]>, Option<&[u8]>),
+) -> Option<(&'a [u8], &'a [u8])> {
+  let first_line = first_manifest_line(identical);
+  let last_line = last_manifest_line(identical);
+  let first = manifest::parse(first_line)?;
+  let last = manifest::parse(last_line)?;
+  if prev_base.is_some_and(|before| before >= first.path)
+    || prev_head.is_some_and(|before| before >= first.path)
+  {
+    return None;
+  }
+  let multi_line = first_line.len().saturating_add(1) < identical.len();
+  if multi_line && first.path >= last.path {
+    return None;
+  }
+  Some((first.path, last.path))
+}
+
+/// Marks the innermost open directory on `stack` as present in both `base` and `head`.
+fn mark_top_seen_both(stack: &mut [DiffDir]) {
+  if let Some(top) = stack.last_mut() {
+    top.seen_in_base = true;
+    top.seen_in_head = true;
+  }
 }
 
 /// What a manifest entry's flag makes of it in a tree.
@@ -1266,10 +1313,10 @@ pub struct WorkBuild {
   diff_entries_touched: u64,
 }
 
-/// Begins building the work of `moved` (as [`work`] builds it whole): when both `base` and `head`
-/// manifests are resident and `head` is not a verified 2-parent merge commit, builds minimal
-/// directory-aware `O(Delta)` synthetic trees (`W12-A1a`), falling back cleanly to full layout
-/// otherwise; then constructs the paced builder within `room`.
+/// Begins building the work of `moved` (as [`work`] builds it whole): when `moved.base` is set
+/// (not `NULL_NODE`), builds minimal directory-aware `O(Delta)` synthetic trees (`W12-A1a`) over
+/// the two resident manifests (`base` vs `head`), falling back cleanly to full layout only on
+/// malformed/unsorted lines; then constructs the paced builder within `room`.
 pub fn begin_work(
   moved: &Move<'_>,
   revisions: (&Verified, &(impl Held + ?Sized)),
@@ -1278,28 +1325,16 @@ pub fn begin_work(
 ) -> Result<WorkBuild, WorkRefused> {
   let (verified, held) = revisions;
   let mut trees = Trees::new(verified, held);
-  let base_cs = moved.base.filter(|base| **base != NULL_NODE);
-  let is_two_parent_merge = verified
-    .changeset(moved.head)
-    .is_some_and(|arrived| arrived.p2 != NULL_NODE);
-  let (base_tree, tree) = match (base_cs, is_two_parent_merge) {
-    (Some(base), false) => trees
+  let (base_tree, tree) = match moved.base.filter(|base| **base != NULL_NODE) {
+    Some(base) => trees
       .lay_out_diff(base, moved.head, admission)
       .map_err(WorkRefused::Layout)?,
-    _ => {
-      let base_tree = match base_cs {
-        Some(base) => Some(
-          trees
-            .lay_out_changeset(base, admission)
-            .map_err(WorkRefused::Layout)?,
-        ),
-        None => None,
-      };
-      let tree = trees
+    None => (
+      None,
+      trees
         .lay_out_changeset(moved.head, admission)
-        .map_err(WorkRefused::Layout)?;
-      (base_tree, tree)
-    }
+        .map_err(WorkRefused::Layout)?,
+    ),
   };
   let pushed = Push {
     name: moved.name,
@@ -1504,6 +1539,45 @@ mod diff_tests {
       };
       (cs_node, arrived)
     }
+
+    /// Commits a snapshot with arbitrary byte paths (including non-UTF8) into `self`.
+    fn commit_bytes(
+      &mut self,
+      parents: (Node, Node),
+      files: &[(&[u8], &[u8], &[u8])],
+      desc: &str,
+    ) -> Node {
+      let mut entries: Vec<(&[u8], Node, &[u8])> = Vec::with_capacity(files.len());
+      for &(path, raw_text, flag) in files {
+        let fnode = node::compute(&NULL_NODE, &NULL_NODE, raw_text).expect("sha1 file");
+        self
+          .files
+          .entry((path.to_vec(), fnode))
+          .or_insert_with(|| raw_text.to_vec());
+        entries.push((path, fnode, flag));
+      }
+      entries.sort_by(|left, right| left.0.cmp(right.0));
+      let mut mf_text = Vec::new();
+      for (path, fnode, flag) in &entries {
+        mf_text.extend_from_slice(path);
+        mf_text.push(0);
+        mf_text.extend_from_slice(hex_of(fnode).as_bytes());
+        mf_text.extend_from_slice(flag);
+        mf_text.push(b'\n');
+      }
+      self.commit_raw_manifest(parents.0, mf_text, desc).0
+    }
+
+    /// Commits an arbitrary raw manifest payload (for unsorted/duplicate/malformed fallback tests),
+    /// returning `(changeset_node, manifest_node)`.
+    fn commit_raw_manifest(&mut self, parent: Node, mf_text: Vec<u8>, desc: &str) -> (Node, Node) {
+      let mf_node = node::compute(&NULL_NODE, &NULL_NODE, &mf_text).expect("sha1 raw manifest");
+      self.manifests.insert(mf_node, mf_text);
+      let cs_text = format!("{}\ntest\n0 0\n\n{desc}", hex_of(&mf_node)).into_bytes();
+      let cs_node = node::compute(&parent, &NULL_NODE, &cs_text).expect("sha1 raw cs");
+      self.changesets.insert(cs_node, cs_text);
+      (cs_node, mf_node)
+    }
   }
 
   /// Lower-case hex encoding of a 20-byte Mercurial node.
@@ -1696,7 +1770,7 @@ mod diff_tests {
       held,
       &verified_merge,
       (base, h_merge),
-      u64::MAX,
+      2,
     );
   }
 
@@ -1861,5 +1935,377 @@ mod diff_tests {
 
     check_flags_copy_and_merge(&mut held, base, &base_files, &partial_add);
     check_nested_and_kind_edges(&mut held, base, &base_files);
+  }
+
+  /// Builds one valid flat manifest line `<path>\0<40-hex><flag>\n`.
+  fn mf_line(path: &[u8], node_hex: &str, flag: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len() + 44);
+    out.extend_from_slice(path);
+    out.push(0);
+    out.extend_from_slice(node_hex.as_bytes());
+    out.extend_from_slice(flag.as_bytes());
+    out.push(b'\n');
+    out
+  }
+
+  /// W12-A1a R1 (i): unsorted, duplicate, and boundary-malformed manifests fall back cleanly to
+  /// full `manifest::decode` and emit exact `LayoutRefusal::Manifest` parity with `tree::work`.
+  #[test]
+  fn tree_diff_unsorted_and_duplicate_lines_fallback() {
+    use super::LayoutRefusal;
+    use crate::manifest;
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let h1 = "1".repeat(40);
+    let h2 = "2".repeat(40);
+    let (base, _) = held.commit(
+      (NULL_NODE, NULL_NODE),
+      &[
+        ("a.txt", b"a\n", ""),
+        ("b.txt", b"b\n", ""),
+        ("c.txt", b"c\n", ""),
+      ],
+      "sorted-base",
+    );
+    let mut unsorted = Vec::new();
+    unsorted.extend_from_slice(&mf_line(b"a.txt", &h1, ""));
+    unsorted.extend_from_slice(&mf_line(b"c.txt", &h1, ""));
+    unsorted.extend_from_slice(&mf_line(b"b.txt", &h2, ""));
+    let (cs_unsorted, mf_unsorted) = held.commit_raw_manifest(base, unsorted.clone(), "unsorted");
+    let moved_unsorted = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&base),
+      head: &cs_unsorted,
+    };
+    let (err_unsorted, _) = run_begin_work(&moved_unsorted, &Green::new(), &empty, &held);
+    assert_eq!(
+      err_unsorted,
+      Err(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_unsorted,
+        fault: manifest::Refusal::Order { line: 2 },
+      }))
+    );
+
+    let mut duplicate = Vec::new();
+    duplicate.extend_from_slice(&mf_line(b"a.txt", &h1, ""));
+    duplicate.extend_from_slice(&mf_line(b"b.txt", &h1, ""));
+    duplicate.extend_from_slice(&mf_line(b"b.txt", &h2, ""));
+    let (cs_dup, mf_dup) = held.commit_raw_manifest(base, duplicate, "dup");
+    let moved_dup = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&base),
+      head: &cs_dup,
+    };
+    let (err_dup, _) = run_begin_work(&moved_dup, &Green::new(), &empty, &held);
+    assert_eq!(
+      err_dup,
+      Err(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_dup,
+        fault: manifest::Refusal::Order { line: 2 },
+      }))
+    );
+
+    // Identical base == head carrying unsorted boundary lines must NOT silently return empty diff.
+    let mut same_unsorted = Vec::new();
+    same_unsorted.extend_from_slice(&mf_line(b"z.txt", &h1, ""));
+    same_unsorted.extend_from_slice(&mf_line(b"a.txt", &h2, ""));
+    let (cs_same_a, mf_same) = held.commit_raw_manifest(NULL_NODE, same_unsorted.clone(), "sa");
+    let (cs_same_b, _) = held.commit_raw_manifest(cs_same_a, same_unsorted, "sb");
+    let moved_same = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&cs_same_a),
+      head: &cs_same_b,
+    };
+    let (err_same, _) = run_begin_work(&moved_same, &Green::new(), &empty, &held);
+    assert_eq!(
+      err_same,
+      Err(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_same,
+        fault: manifest::Refusal::Order { line: 1 },
+      }))
+    );
+
+    // Malformed identical block boundary (invalid hex) must fall back to Refusal::Line.
+    let mut bad_ident = Vec::new();
+    bad_ident.extend_from_slice(&mf_line(b"a.txt", &"Z".repeat(40), ""));
+    let mut bad_head = bad_ident.clone();
+    bad_head.extend_from_slice(&mf_line(b"b.txt", &h1, ""));
+    let (cs_bad_b, mf_bad_b) = held.commit_raw_manifest(NULL_NODE, bad_ident, "bad-b");
+    let (cs_bad_h, _) = held.commit_raw_manifest(cs_bad_b, bad_head, "bad-h");
+    let moved_bad = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&cs_bad_b),
+      head: &cs_bad_h,
+    };
+    let (err_bad, _) = run_begin_work(&moved_bad, &Green::new(), &empty, &held);
+    assert_eq!(
+      err_bad,
+      Err(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_bad_b,
+        fault: manifest::Refusal::Line { line: 0 },
+      }))
+    );
+  }
+
+  /// W12-A1a R1 (ii): falling back from `try_diff_manifests` to full `self.lay_out` must NEVER
+  /// double-charge `Admission` (trial copy committed only on `Ok(Some(...))`).
+  #[test]
+  fn tree_diff_fallback_does_not_double_charge_admission() {
+    use super::LayoutRefusal;
+    use crate::manifest;
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let files: Vec<(String, Vec<u8>)> = (0..12)
+      .map(|idx| {
+        (
+          format!("dir/f{idx:02}.txt"),
+          format!("v{idx}\n").into_bytes(),
+        )
+      })
+      .collect();
+    let file_refs: Vec<(&str, &[u8], &str)> = files
+      .iter()
+      .map(|(p, b)| (p.as_str(), b.as_slice(), ""))
+      .collect();
+    let (base, _) = held.commit((NULL_NODE, NULL_NODE), &file_refs, "valid-base");
+    let h1 = "1".repeat(40);
+    let h2 = "2".repeat(40);
+    let mut head_unsorted = Vec::new();
+    // Early differing entries charge diff_admission before hitting the unsorted line well before
+    // exhausting diff_admission (`Ok(None)` fallback), AND a later unsorted tail also tests
+    // `PastAdmission` fallback.
+    head_unsorted.extend_from_slice(&mf_line(b"dir/a_early_diff.txt", &h1, ""));
+    head_unsorted.extend_from_slice(&mf_line(b"dir/b_early_diff.txt", &h1, ""));
+    head_unsorted.extend_from_slice(&mf_line(b"dir/a_unsorted.txt", &h2, ""));
+    let (head, mf_head) = held.commit_raw_manifest(base, head_unsorted, "unsorted-head");
+    let moved = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&base),
+      head: &head,
+    };
+    // Measure exact admission consumed by full `tree::work` (which lays out `base` then hits Order on `head`).
+    let initial = 1_u64 << 20;
+    let mut full_admission = Admission::new(initial);
+    let full_res = work(
+      &moved,
+      &Green::new(),
+      (&empty, &held),
+      TEST_WORK_ROOM,
+      &mut full_admission,
+    );
+    assert_eq!(
+      full_res,
+      Err(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_head,
+        fault: manifest::Refusal::Order { line: 2 },
+      }))
+    );
+    let exact_needed = initial.saturating_sub(full_admission.left());
+    assert!(exact_needed > 0, "non-vacuity: full layout charged base");
+
+    // Supplying exact `exact_needed` bytes must produce exact Manifest::Order (never PastAdmission!)
+    // and leave 0 bytes remaining — proving zero double-charging from aborted `try_diff_manifests`.
+    let mut tight = Admission::new(exact_needed);
+    let pace = slates_merge::pace::Pace::unbounded();
+    let diff_res = begin_work(&moved, (&empty, &held), (TEST_WORK_ROOM, pace), &mut tight);
+    assert_eq!(
+      diff_res.err(),
+      Some(WorkRefused::Layout(LayoutRefusal::Manifest {
+        node: mf_head,
+        fault: manifest::Refusal::Order { line: 2 },
+      }))
+    );
+    assert_eq!(
+      tight.left(),
+      0,
+      "fallback must charge identical bytes to full layout"
+    );
+  }
+
+  /// W12-A1a R1 (iii): empty <-> non-empty manifest transitions match full layout byte-for-byte.
+  #[test]
+  fn tree_diff_empty_and_non_empty_transitions() {
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let (c_empty_1, _) = held.commit((NULL_NODE, NULL_NODE), &[], "empty-1");
+    let (c_empty_2, _) = held.commit((c_empty_1, NULL_NODE), &[], "empty-2");
+    let non_empty: [(&str, &[u8], &str); 2] =
+      [("a/one.txt", b"one\n", ""), ("b/two.txt", b"two\n", "x")];
+    let (c_full, _) = held.commit((c_empty_1, NULL_NODE), &non_empty, "non-empty");
+    let (c_cleared, _) = held.commit((c_full, NULL_NODE), &[], "cleared");
+
+    assert_parity("empty -> empty", &held, &empty, (c_empty_1, c_empty_2), 0);
+    assert_parity("empty -> non-empty", &held, &empty, (c_empty_1, c_full), 2);
+    assert_parity("non-empty -> empty", &held, &empty, (c_full, c_cleared), 2);
+  }
+
+  /// W12-A1a R1 (iv): >64B mid-line shared prefix rewind, last-nibble hash diff, and flag-only
+  /// diff on >64B lines match full layout with O(Delta) entries touched.
+  #[test]
+  fn tree_diff_long_lines_over_stride_and_nibble_flag_edges() {
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let prefix =
+      "long_directory_segment_one/long_directory_segment_two/shared_prefix_past_64_bytes";
+    let p_a = format!("{prefix}/alpha_file_name.txt");
+    let p_b = format!("{prefix}/beta_file_name.txt");
+    let p_c = format!("{prefix}/gamma_file_name.txt");
+    let base_files: Vec<(&str, &[u8], &str)> = vec![
+      (p_a.as_str(), b"aaa\n", ""),
+      (p_b.as_str(), b"bbb\n", ""),
+      (p_c.as_str(), b"ccc\n", ""),
+    ];
+    let (base, _) = held.commit((NULL_NODE, NULL_NODE), &base_files, "long-base");
+
+    // 1. Mid-line >64B shared prefix rewind: modify middle file only.
+    let mod_b = vec![
+      (p_a.as_str(), b"aaa\n".as_slice(), ""),
+      (p_b.as_str(), b"bbb-changed\n".as_slice(), ""),
+      (p_c.as_str(), b"ccc\n".as_slice(), ""),
+    ];
+    let (h_mod_b, _) = held.commit((base, NULL_NODE), &mod_b, "long-mod-b");
+    assert_parity(
+      ">64B shared prefix mid-line diff",
+      &held,
+      &empty,
+      (base, h_mod_b),
+      2,
+    );
+
+    // 2. Flag-only diff on >64B line (`"" -> "x"` and `"" -> "l"`).
+    let flag_x = vec![
+      (p_a.as_str(), b"aaa\n".as_slice(), ""),
+      (p_b.as_str(), b"bbb\n".as_slice(), "x"),
+      (p_c.as_str(), b"ccc\n".as_slice(), ""),
+    ];
+    let (h_flag_x, _) = held.commit((base, NULL_NODE), &flag_x, "long-flag-x");
+    let g_x = assert_parity(">64B flag-only x diff", &held, &empty, (base, h_flag_x), 2);
+    assert_eq!(g_x.mode(&p_b), Some(0o755));
+
+    // 3. Last-nibble hash diff on >64B line (bytes identical through hex nibble 39, differ at nibble 40).
+    let base_hex = "a".repeat(40);
+    let diff_last_nibble_hex = format!("{}b", "a".repeat(39));
+    let mut raw_base = Vec::new();
+    raw_base.extend_from_slice(&mf_line(p_a.as_bytes(), &base_hex, ""));
+    raw_base.extend_from_slice(&mf_line(p_b.as_bytes(), &base_hex, ""));
+    let mut raw_head = Vec::new();
+    raw_head.extend_from_slice(&mf_line(p_a.as_bytes(), &base_hex, ""));
+    raw_head.extend_from_slice(&mf_line(p_b.as_bytes(), &diff_last_nibble_hex, ""));
+    let (cs_nb, _) = held.commit_raw_manifest(NULL_NODE, raw_base, "nibble-base");
+    let (cs_nh, _) = held.commit_raw_manifest(cs_nb, raw_head, "nibble-head");
+    let mut t_diff = super::Trees::new(&empty, &held);
+    let mut adm_d = Admission::new(u64::MAX);
+    let (b_root, h_root) = t_diff
+      .lay_out_diff(&cs_nb, &cs_nh, &mut adm_d)
+      .expect("last-nibble lay_out_diff");
+    assert_ne!(
+      b_root,
+      Some(h_root),
+      "last-nibble difference must produce distinct roots"
+    );
+    assert_eq!(
+      t_diff.entries_touched, 2,
+      "only the 1 modified entry touched"
+    );
+  }
+
+  /// W12-A1a R1 (v)+(vi): ASCII sandwich (`a/b-file` < `a/b.txt` < `a/b/c.txt` < `a/b0`) with
+  /// unchanged files before and after diff, plus non-UTF8 manifest paths.
+  #[test]
+  fn tree_diff_ascii_sandwich_and_non_utf8_paths() {
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let base_files: Vec<(&str, &[u8], &str)> = vec![
+      ("a/a_before.txt", b"before\n", ""),
+      ("a/b-file", b"dash\n", ""),
+      ("a/b.txt", b"dot\n", ""),
+      ("a/b/c.txt", b"inside-c\n", ""),
+      ("a/b/keep.txt", b"inside-keep\n", ""),
+      ("a/b0", b"zero\n", ""),
+      ("a/z_after.txt", b"after\n", ""),
+    ];
+    let (base, _) = held.commit((NULL_NODE, NULL_NODE), &base_files, "sandwich-base");
+
+    // Partial delete inside `a/b/` surrounded by `a/b-file`, `a/b.txt`, and `a/b0`.
+    let mut del_c = base_files.clone();
+    del_c.retain(|(p, ..)| *p != "a/b/c.txt");
+    let (h_del_c, _) = held.commit((base, NULL_NODE), &del_c, "sandwich-del-c");
+    assert_parity("sandwich partial-del", &held, &empty, (base, h_del_c), 1);
+
+    // Full removal of `a/b/` while `a/b-file`, `a/b.txt`, and `a/b0` stay untouched!
+    let mut del_dir = base_files.clone();
+    del_dir.retain(|(p, ..)| !p.starts_with("a/b/"));
+    let (h_del_dir, _) = held.commit((base, NULL_NODE), &del_dir, "sandwich-rmdir");
+    assert_parity("sandwich full-rmdir", &held, &empty, (base, h_del_dir), 2);
+
+    // Re-creation of `a/b/c.txt` while `a/b-file`, `a/b.txt`, and `a/b0` surround it.
+    assert_parity("sandwich mkdir", &held, &empty, (h_del_dir, h_del_c), 1);
+
+    // Edit `a/b-file` and `a/b0` while `a/b/*` stays unchanged between them.
+    let edit_flanks: Vec<(&str, &[u8], &str)> = base_files
+      .iter()
+      .map(|&(p, b, f)| match p {
+        "a/b-file" => (p, b"dash-2\n".as_slice(), f),
+        "a/b0" => (p, b"zero-2\n".as_slice(), f),
+        _ => (p, b, f),
+      })
+      .collect();
+    let (h_flanks, _) = held.commit((base, NULL_NODE), &edit_flanks, "sandwich-flanks");
+    assert_parity("sandwich edit flanks", &held, &empty, (base, h_flanks), 4);
+
+    // Non-UTF8 paths: `Trees::lay_out_diff` and `begin_work` match full `tree::work` refusal/output.
+    let non_utf8_base = held.commit_bytes(
+      (NULL_NODE, NULL_NODE),
+      &[
+        (b"dir/\xff/keep.bin", b"keep\n", b""),
+        (b"dir/\xff/old\xfe.bin", b"old\n", b""),
+      ],
+      "non-utf8-base",
+    );
+    let non_utf8_head = held.commit_bytes(
+      (non_utf8_base, NULL_NODE),
+      &[
+        (b"dir/\xff/keep.bin", b"keep\n", b""),
+        (b"dir/\xff/new\xfd.bin", b"new\n", b""),
+      ],
+      "non-utf8-head",
+    );
+    let mut t_diff = super::Trees::new(&empty, &held);
+    let mut adm = Admission::new(u64::MAX);
+    let (b_root, h_root) = t_diff
+      .lay_out_diff(&non_utf8_base, &non_utf8_head, &mut adm)
+      .expect("non-UTF8 lay_out_diff succeeds");
+    assert_ne!(b_root, Some(h_root));
+    assert_eq!(
+      t_diff.entries_touched, 2,
+      "only old+new non-UTF8 paths touched"
+    );
+    let moved_non_utf8 = Move {
+      name: TEST_NAME,
+      base_version: 1,
+      base: Some(&non_utf8_base),
+      head: &non_utf8_head,
+    };
+    let full_non_utf8 = work(
+      &moved_non_utf8,
+      &Green::new(),
+      (&empty, &held),
+      TEST_WORK_ROOM,
+      &mut Admission::new(u64::MAX),
+    );
+    let (diff_non_utf8, _) = run_begin_work(&moved_non_utf8, &Green::new(), &empty, &held);
+    assert_eq!(
+      diff_non_utf8.is_ok(),
+      full_non_utf8.is_ok(),
+      "non-UTF8 begin_work parity with full work"
+    );
+    if let (Err(fe), Err(de)) = (full_non_utf8, diff_non_utf8) {
+      assert_eq!(de, fe, "non-UTF8 refusal must match full layout");
+    }
   }
 }
