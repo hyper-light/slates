@@ -202,6 +202,23 @@ pub trait Store: Repository {
   /// Stores a completed `[c]` stream-clone cache snapshot for the current view generation.
   fn save_stream_caches(&self, _cached: CachedStreamCaches) {}
 
+  /// Records whether a [`Self::cached_stream_caches`] lookup actually succeeded through
+  /// [`crate::stream_cache::StreamCaches::from_cached`] (`true` = accepted hit; `false` = miss
+  /// or refused by tight admission). Default is a no-op.
+  fn note_stream_cache_result(&self, _hit: bool) {}
+
+  /// Claims exclusive in-flight capture rights on this shard for the current view's `[c]` cache
+  /// snapshot (`bytes` planned payload bytes). Returns `false` when another concurrent clone is
+  /// already capturing the same key or the shard's in-flight capture budget is full. Default
+  /// returns `true`.
+  fn try_claim_stream_cache_capture(&self, _bytes: u64) -> bool {
+    true
+  }
+
+  /// Releases an in-flight capture claim acquired via [`Self::try_claim_stream_cache_capture`]
+  /// when capture is aborted before completion. Default is a no-op.
+  fn abort_stream_cache_capture(&self) {}
+
   /// The manifest node and revision flags of served changeset `rev` when known directly from the
   /// index (`ChangesetRow`); `None` by default.
   fn changeset_meta(&self, _rev: Rev) -> Option<(Node, u16)> {
@@ -864,6 +881,12 @@ impl Answering {
       Some(streaming) => Some(Box::new(begin_streamed(store, streaming, admission)?)),
       None => None,
     };
+    let mut capture_guard = CaptureBeginGuard {
+      store,
+      armed: stream
+        .as_ref()
+        .is_some_and(|streamed| streamed.caches.is_capturing()),
+    };
     // A stream clone carries every changeset; 7.2's client asks it with `cg=0`, and none is sent beside it.
     let changegroup = match stream {
       Some(_) => None,
@@ -903,6 +926,7 @@ impl Answering {
       )?),
       None => None,
     };
+    capture_guard.armed = false;
     Ok(Answering {
       head: Some(head),
       stream,
@@ -1016,9 +1040,24 @@ impl Answering {
   }
 }
 
+/// RAII guard releasing a claimed stream-cache capture if [`Answering::begin`] exits with `Err`
+/// after [`begin_streamed`] acquired an in-flight capture slot.
+struct CaptureBeginGuard<'a, S: Store> {
+  store: &'a S,
+  armed: bool,
+}
+
+impl<S: Store> Drop for CaptureBeginGuard<'_, S> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.store.abort_stream_cache_capture();
+    }
+  }
+}
+
 /// Plans or restores `[c]` stream-clone caches (`branch2-*`, `rbc-*`), reusing a generation-keyed
 /// [`CachedStreamCaches`] snapshot when present and fitting `admission`, or planning live with
-/// bounded paced capture otherwise.
+/// admission-charged, deduplicated paced capture otherwise.
 fn plan_stream_caches(
   store: &impl Store,
   draft_roots: &[Node],
@@ -1027,13 +1066,20 @@ fn plan_stream_caches(
   let Some((index, content)) = store.revlogs() else {
     return Ok(crate::stream_cache::StreamCaches::empty());
   };
+  let mut had_cached = false;
   if let Some(cached) = store.cached_stream_caches() {
     match crate::stream_cache::StreamCaches::from_cached(&cached, admission) {
-      Ok(caches) => return Ok(caches),
-      Err(crate::stream_cache::CacheRefused::Past(_)) => {}
+      Ok(caches) => {
+        store.note_stream_cache_result(true);
+        return Ok(caches);
+      }
+      Err(crate::stream_cache::CacheRefused::Past(_)) => {
+        had_cached = true;
+      }
       Err(err) => return Err(cache_refused(err)),
     }
   }
+  store.note_stream_cache_result(false);
   let has_markers = store.markers().next().is_some() || index.markers_len(content) > 0;
   let mut caches = crate::stream_cache::StreamCaches::plan(
     (index, content),
@@ -1041,11 +1087,29 @@ fn plan_stream_caches(
     admission,
   )
   .map_err(cache_refused)?;
-  let cap = store.stream_cache_capture_cap();
-  if cap > 0 {
-    caches.enable_capture(cap);
+  if !had_cached {
+    maybe_enable_capture(store, &mut caches, admission);
   }
   Ok(caches)
+}
+
+/// Enables paced `[c]` cache capture when `caches` fits both the store's capture cap and
+/// `admission`, and this shard grants an exclusive in-flight capture claim.
+fn maybe_enable_capture(
+  store: &impl Store,
+  caches: &mut crate::stream_cache::StreamCaches,
+  admission: &mut Admission,
+) {
+  let cap = store.stream_cache_capture_cap();
+  if cap == 0 || !caches.can_capture(cap, admission) {
+    return;
+  }
+  if !store.try_claim_stream_cache_capture(caches.byte_count()) {
+    return;
+  }
+  if !caches.enable_capture(cap, admission) {
+    store.abort_stream_cache_capture();
+  }
 }
 
 /// Builds [`Streamed`] for a `stream2` clone: collects optional `phaseroots` and plans exact
@@ -1592,23 +1656,19 @@ impl core::fmt::Debug for ChunkDecoder {
 }
 
 impl ChunkDecoder {
-  /// Prepares `self.scratch` for the next compressed chunk, shedding excess capacity above
-  /// `retain_cap` so a single huge chunk never leaves a permanent capacity spike.
-  fn prepare_scratch(&mut self, retain_cap: usize) -> bool {
-    let had_cap = self.scratch.capacity() > 0;
+  /// Clears `self.scratch` and sheds excess capacity above `retain_cap` so a single huge chunk
+  /// never leaves a permanent capacity spike.
+  fn prepare_scratch(&mut self, retain_cap: usize) {
     self.scratch.clear();
     if self.scratch.capacity() > retain_cap {
       self.scratch = Vec::new();
-      return false;
     }
-    if had_cap {
-      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
-    }
-    had_cap
   }
 
-  /// Releases oversized scratch capacity above `scratch_retain_cap(step_copy)` between walk turns.
+  /// Releases oversized scratch capacity above `scratch_retain_cap(step_copy)` and drops any
+  /// oversized streaming `DCtx` between walk turns.
   fn trim(&mut self, step_copy: crate::render::StepCopy) {
+    self.zstd.trim();
     self.scratch.clear();
     if self.scratch.capacity() > scratch_retain_cap(step_copy) {
       self.scratch = Vec::new();
@@ -1662,13 +1722,17 @@ impl ChunkDecoder {
     start: u64,
     step_copy: crate::render::StepCopy,
   ) -> Result<&[u8], Refusal> {
-    let reused_scratch = self.prepare_scratch(scratch_retain_cap(step_copy));
+    self.prepare_scratch(scratch_retain_cap(step_copy));
     let held = crate::compression::decoder_held(crate::compression::Engine::Zlib, stored)
       .map_err(|_| corrupt_chunk())?;
     let mut admission = Admission::new(most.saturating_add(held));
-    crate::compression::inflate_zlib_reused(stored, &mut admission, &mut self.scratch)
-      .map_err(|err| map_chunk_stream_refusal(err, most))?;
+    let reused_scratch =
+      crate::compression::inflate_zlib_reused(stored, &mut admission, &mut self.scratch)
+        .map_err(|err| map_chunk_stream_refusal(err, most))?;
     check_decoded_len(self.scratch.len(), most)?;
+    if reused_scratch {
+      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
+    }
     let elapsed = step_copy
       .clock
       .map_or(0, |clock| clock().saturating_sub(start));
@@ -1684,16 +1748,19 @@ impl ChunkDecoder {
     start: u64,
     step_copy: crate::render::StepCopy,
   ) -> Result<&[u8], Refusal> {
-    let reused_scratch = self.prepare_scratch(scratch_retain_cap(step_copy));
+    self.prepare_scratch(scratch_retain_cap(step_copy));
     let reuses_before = self.zstd.reuses();
     let held = crate::compression::decoder_held(crate::compression::Engine::Zstd, stored)
       .map_err(|_| corrupt_chunk())?;
     let mut admission = Admission::new(most.saturating_add(held));
-    self
+    let reused_scratch = self
       .zstd
       .inflate_into(stored, &mut admission, &mut self.scratch)
       .map_err(|err| map_chunk_stream_refusal(err, most))?;
     check_decoded_len(self.scratch.len(), most)?;
+    if reused_scratch {
+      self.scratch_reuses = self.scratch_reuses.saturating_add(1);
+    }
     let elapsed = step_copy
       .clock
       .map_or(0, |clock| clock().saturating_sub(start));
@@ -6031,5 +6098,64 @@ mod stream_slice_tests {
       "expected scratch reuse: {counts:?}"
     );
     assert!(counts.plain_bytes >= u64::try_from(plain_huge.len()).unwrap_or(0));
+  }
+
+  /// Do: warm [`super::ChunkDecoder`]'s scratch to 4096 B, then decode a small zlib chunk under a
+  /// tight `most = 512` (so `run_into_reused` discards the oversized scratch), then decode a second
+  /// small zlib chunk under generous `most = 4096`. Expect: discarded scratch does NOT increment
+  /// `DecodeCounts::scratch_reuses`, while genuinely preserved scratch increments it by 1.
+  #[test]
+  fn chunk_decoder_does_not_count_discarded_scratch_as_reuse() {
+    let _ = super::take_decode_counts();
+    let mut decoder = super::ChunkDecoder::default();
+    let place = crate::render::StoredPlace {
+      payload: [0; 32],
+      offset: 0,
+      len: 0,
+      chunk: true,
+    };
+    let step = StepCopy::unlearned(8192, 64);
+    let large = b"warm-scratch-".repeat(320); // 4160 bytes
+    let small = b"small-zlib-chunk";
+    let (mut large_zlib, mut small_zlib) = (Vec::new(), Vec::new());
+    crate::compression::compress(crate::compression::Engine::Zlib, 6, &large, &mut large_zlib)
+      .expect("large zlib");
+    crate::compression::compress(crate::compression::Engine::Zlib, 6, small, &mut small_zlib)
+      .expect("small zlib");
+
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &large_zlib, 8192, step)
+        .unwrap(),
+      large.as_slice()
+    );
+    assert!(decoder.scratch.capacity() >= 4096);
+    let _ = super::take_decode_counts();
+    let before_reuses = decoder.scratch_reuses;
+
+    // Tight `most = 512 < scratch.capacity()` forces `run_into_reused` to discard `scratch`.
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &small_zlib, 512, step)
+        .unwrap(),
+      small.as_slice()
+    );
+    let after_discard = super::take_decode_counts();
+    assert_eq!(
+      after_discard.scratch_reuses, 0,
+      "discarded scratch must not increment DECODE_SCRATCH_REUSES"
+    );
+    assert_eq!(decoder.scratch_reuses, before_reuses);
+
+    // Generous `most = 4096 >= scratch.capacity()` genuinely reuses `scratch`.
+    assert_eq!(
+      decoder
+        .decode_plain(&place, &small_zlib, 4096, step)
+        .unwrap(),
+      small.as_slice()
+    );
+    let after_reuse = super::take_decode_counts();
+    assert_eq!(after_reuse.scratch_reuses, 1);
+    assert_eq!(decoder.scratch_reuses, before_reuses.saturating_add(1));
   }
 }

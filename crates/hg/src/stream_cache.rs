@@ -16,9 +16,10 @@
 //! Planning therefore discovers every branch name, renders `branch2-base` (and `branch2-served`
 //! when non-publishing with draft roots and zero obsolescence markers) and `rbc-names-v2`, and
 //! computes exact `filecount` and `bytecount` for `rbc-revs-v2` (`8 * changelog_len` bytes) in
-//! O(branch heads) before the `STREAM2` part header is written. `rbc-revs-v2` itself is never
-//! buffered whole: it streams in `StepCopy`-paced, `Admission`-charged batches directly from
-//! `HgIndex::changeset`.
+//! O(branch heads) before the `STREAM2` part header is written. `rbc-revs-v2` streams in
+//! `StepCopy`-paced, `Admission`-charged batches directly from `HgIndex::changeset`, and is
+//! captured into a generation-keyed [`CachedStreamCaches`] snapshot only when both the store's
+//! capture ceiling and the caller's `Admission` grant the full capture footprint up front.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -204,6 +205,28 @@ impl CachedStreamCaches {
   pub fn entries(&self) -> &[(&'static [u8], Vec<u8>)] {
     &self.entries
   }
+
+  /// Sheds excess vector capacity across all cached entries before long-lived memo storage.
+  pub fn shrink_to_fit(&mut self) {
+    for (_, body) in &mut self.entries {
+      body.shrink_to_fit();
+    }
+    self.entries.shrink_to_fit();
+  }
+
+  /// Exact heap capacity in bytes currently held by this snapshot's vectors.
+  pub fn heap_capacity_bytes(&self) -> usize {
+    let table = self
+      .entries
+      .capacity()
+      .saturating_mul(core::mem::size_of::<(&'static [u8], Vec<u8>)>());
+    let bodies = self
+      .entries
+      .iter()
+      .map(|(_, body)| body.capacity())
+      .fold(0_usize, usize::saturating_add);
+    table.saturating_add(bodies)
+  }
 }
 
 /// In-flight capture of synthesized `[c]` cache bytes during an uncached paced `stream2` clone,
@@ -291,13 +314,14 @@ impl StreamCaches {
   }
 
   /// Builds a ready [`StreamCaches`] from a generation-keyed [`CachedStreamCaches`] snapshot,
-  /// charging every copied byte to `admission` before allocating so tight-admission callers can
-  /// fall back cleanly to unbuffered streaming [`Self::plan`].
+  /// charging every copied byte and descriptor slot to `admission` before allocating so
+  /// tight-admission callers can fall back cleanly to unbuffered streaming [`Self::plan`].
   pub(crate) fn from_cached(
     cached: &CachedStreamCaches,
     admission: &mut Admission,
   ) -> Result<Self, CacheRefused> {
     admission.charge(cached.bytes)?;
+    admission.charge_items::<SlicedFile>(cached.entries.len())?;
     let mut small = VecDeque::with_capacity(cached.entries.len());
     for (name, bytes) in &cached.entries {
       small.push_back(SlicedFile::new(EntrySource::Cache, name, bytes.clone()));
@@ -311,24 +335,60 @@ impl StreamCaches {
     })
   }
 
+  /// Exact `Admission` charge required to capture this plan into a [`CachedStreamCaches`] snapshot
+  /// (`self.bytes` plus one `(&'static [u8], Vec<u8>)` descriptor per file).
+  fn capture_charge_bytes(&self) -> u64 {
+    let overhead = self
+      .files
+      .saturating_mul(to_u64(core::mem::size_of::<(&'static [u8], Vec<u8>)>()));
+    self.bytes.saturating_add(overhead)
+  }
+
+  /// Whether this plan is eligible for paced capture within both `max_bytes` and `admission`.
+  pub(crate) fn can_capture(&self, max_bytes: u64, admission: &Admission) -> bool {
+    self.files > 0
+      && self.bytes <= max_bytes
+      && self.capture.is_none()
+      && self.capture_charge_bytes() <= admission.left()
+  }
+
+  /// Whether paced capture is currently active on this plan.
+  pub(crate) fn is_capturing(&self) -> bool {
+    self.capture.is_some()
+  }
+
   /// Enables paced capture of this uncached plan into a [`CachedStreamCaches`] snapshot when the
-  /// plan is non-empty and its total bytes fit within `max_bytes`.
-  pub(crate) fn enable_capture(&mut self, max_bytes: u64) {
-    if self.files == 0 || self.bytes > max_bytes || self.capture.is_some() {
-      return;
+  /// plan is non-empty, its total bytes fit within `max_bytes`, and `admission` grants the full
+  /// capture footprint (`self.bytes` plus entry descriptors). Returns `true` when capture is
+  /// active, or `false` when declined cleanly without allocating uncharged bytes.
+  pub(crate) fn enable_capture(&mut self, max_bytes: u64, admission: &mut Admission) -> bool {
+    if !self.can_capture(max_bytes, admission) {
+      return false;
     }
-    let entries = self
-      .small
-      .iter()
-      .map(|file| (file.name, file.bytes.clone()))
-      .collect();
+    if admission.charge(self.capture_charge_bytes()).is_err() {
+      return false;
+    }
+    let mut entries = Vec::with_capacity(usize::try_from(self.files).unwrap_or(0));
+    for file in &self.small {
+      entries.push((file.name, file.bytes.clone()));
+    }
+    let rbc_cap = self
+      .rbc_revs
+      .as_ref()
+      .and_then(|rbc| {
+        u64::from(rbc.count)
+          .checked_mul(RBC_RECORD_BYTES)
+          .and_then(|bytes| usize::try_from(bytes).ok())
+      })
+      .unwrap_or(0);
     self.capture = Some(CacheCapture {
       files: self.files,
       bytes: self.bytes,
       entries,
-      rbc_bytes: Vec::new(),
+      rbc_bytes: Vec::with_capacity(rbc_cap),
       capturing_rbc: self.rbc_revs.is_some(),
     });
+    true
   }
 
   /// Takes the completed [`CachedStreamCaches`] snapshot once all planned `[c]` files have been
@@ -1671,7 +1731,7 @@ mod tests {
     let draft = [cs1.node];
     let mut room = Admission::new(1 << 20);
     let mut live = StreamCaches::plan((&index, &store), (&draft, false), &mut room).expect("plan");
-    live.enable_capture(1 << 20);
+    assert!(live.enable_capture(1 << 20, &mut room));
     assert!(live.take_completed_capture().is_none());
 
     let mut live_out = Vec::new();
@@ -1719,5 +1779,56 @@ mod tests {
       }
     }
     assert_eq!(replay_out, live_out);
+  }
+
+  /// Do: plan `[c]` caches for a multi-revision repo whose `rbc-revs-v2` exceeds the caller's
+  /// remaining `Admission`, then call `enable_capture` with a generous `max_bytes`. Expect:
+  /// `enable_capture` returns `false`, charges zero extra bytes to `admission`, streams all `[c]`
+  /// files cleanly to `Done`, and produces `None` from `take_completed_capture`.
+  #[test]
+  fn enable_capture_skips_cleanly_under_tight_admission_without_buffering() {
+    let mut store = ContentStore::new(4 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let mut prev = NULL_NODE;
+    for rev in 1..=255_u8 {
+      let cs = mk_cs(&mut store, rev, prev, NULL_NODE, b"default", false);
+      prev = cs.node;
+      index.append_changesets(&mut store, &[cs]).expect("append");
+    }
+    let mut probe_room = Admission::new(1 << 20);
+    let probe = StreamCaches::plan((&index, &store), (&[], false), &mut probe_room).expect("probe");
+    let plan_spent = (1_u64 << 20).saturating_sub(probe_room.left());
+    assert!(probe.byte_count() > 2000);
+
+    // Give enough room for StreamCaches::plan plus 64 B, far less than probe.byte_count().
+    let mut tight = Admission::new(plan_spent.saturating_add(64));
+    let mut live = StreamCaches::plan((&index, &store), (&[], false), &mut tight).expect("plan");
+    let before_capture = tight.left();
+    assert!(!live.enable_capture(1 << 20, &mut tight));
+    assert!(!live.is_capturing());
+    assert_eq!(
+      tight.left(),
+      before_capture,
+      "declined capture must not charge admission"
+    );
+
+    let mut out = Vec::new();
+    let mut step_room = Admission::new(1 << 20);
+    loop {
+      let outcome = live
+        .step(
+          (&index, &store),
+          (StepCopy::unlearned(256, 64), 256),
+          &mut step_room,
+          false,
+          &mut out,
+        )
+        .expect("step");
+      if outcome == StepOutcome::Done {
+        break;
+      }
+    }
+    assert!(live.take_completed_capture().is_none());
+    assert!(!out.is_empty());
   }
 }

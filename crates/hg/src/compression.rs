@@ -125,6 +125,18 @@ const ZSTD_SINGLE_SEGMENT: u8 = 1 << 5;
 /// Format: the Frame_Header_Descriptor's Reserved_bit, bit 3, which a decoder refuses set (RFC 8878 §3.1.1.1.1.4).
 const ZSTD_RESERVED: u8 = 1 << 3;
 
+/// Format: the Frame_Header_Descriptor's Content_Checksum_flag, bit 2 (RFC 8878 §3.1.1.1.1.5).
+const ZSTD_CONTENT_CHECKSUM: u8 = 1 << 2;
+
+/// Format: minimum encoded length of a non-empty zstd block: 3-byte Block_Header plus at least 1
+/// payload byte (RFC 8878 §3.1.1.2).
+const ZSTD_MIN_NONEMPTY_BLOCK_LEN: u64 = 4;
+
+/// Derived: one retained bare `DCtx` per shard thread (`slates-rt` is thread-per-core with one
+/// active decode per turn), capping per-thread retained state to a single bare context with zero
+/// streaming buffers.
+const KEPT_ZSTD_PER_THREAD: usize = 1;
+
 /// Format: the shift to the Frame_Header_Descriptor's Frame_Content_Size_flag, its top two bits (RFC 8878
 /// §3.1.1.1.1.1).
 const ZSTD_CONTENT_SIZE_SHIFT: u32 = 6;
@@ -829,8 +841,9 @@ thread_local! {
   /// Kept per-thread zlib deflate states (thread-per-core shard reuse, reset on return).
   static KEPT_ZLIB_COMPRESS: core::cell::RefCell<Vec<ZlibCompress>> =
     const { core::cell::RefCell::new(Vec::new()) };
-  /// Kept per-thread zstd decompression contexts (thread-per-core shard reuse, reset on return).
-  static KEPT_ZSTD_DECOMPRESS: core::cell::RefCell<Vec<DCtx<'static>>> =
+  /// Kept per-thread bare zstd decompression contexts (at most [`KEPT_ZSTD_PER_THREAD`], zero
+  /// streaming buffers, reset on return).
+  static KEPT_ZSTD_DECOMPRESS: core::cell::RefCell<Vec<BareZstd>> =
     const { core::cell::RefCell::new(Vec::new()) };
 }
 
@@ -967,6 +980,10 @@ struct ZstdFrame {
   content_size: Option<u64>,
   /// Whether the frame header names a preset dictionary id.
   has_dictionary: bool,
+  /// Whether the frame carries a trailing 4-byte content checksum.
+  has_checksum: bool,
+  /// Encoded length in bytes of the frame header (magic + descriptor + optional fields).
+  header_len: usize,
 }
 
 impl ZstdFrame {
@@ -986,6 +1003,7 @@ impl ZstdFrame {
       ));
     }
     let single_segment = descriptor & ZSTD_SINGLE_SEGMENT != 0;
+    let has_checksum = descriptor & ZSTD_CONTENT_CHECKSUM != 0;
     let window_descriptor = if single_segment {
       None
     } else {
@@ -1006,7 +1024,24 @@ impl ZstdFrame {
       window,
       content_size,
       has_dictionary: dictionary > 0,
+      has_checksum,
+      header_len: cursor.at(),
     })
+  }
+
+  /// RFC 8878 §3.1.1.2 structural upper bound on decompressed bytes a valid frame of `stream_len`
+  /// bytes can emit: each non-empty block occupies at least [`ZSTD_MIN_NONEMPTY_BLOCK_LEN`] bytes
+  /// and produces at most `min(Window_Size, ZSTD_BLOCK_MAX)` bytes.
+  fn max_valid_output(&self, stream_len: usize) -> u64 {
+    let checksum = if self.has_checksum {
+      ZSTD_CHECKSUM_LEN
+    } else {
+      0
+    };
+    let overhead = to_u64(self.header_len).saturating_add(checksum);
+    let block_bytes = to_u64(stream_len).saturating_sub(overhead);
+    let max_blocks = block_bytes / ZSTD_MIN_NONEMPTY_BLOCK_LEN;
+    max_blocks.saturating_mul(self.window.min(ZSTD_BLOCK_MAX))
   }
 
   /// The bytes libzstd 1.5.7's streaming decoder holds for the frame beside its own context: an input buffer of one
@@ -1099,41 +1134,81 @@ fn configure_zstd_context(
   Ok(())
 }
 
-/// Guard borrowing a per-thread zstd `DCtx` from [`KEPT_ZSTD_DECOMPRESS`] and returning it on drop.
-struct KeptZstd(Option<DCtx<'static>>);
+/// A libzstd `DCtx` paired with its fresh bare `ZSTD_sizeof_DCtx` footprint (`sizeof(ZSTD_DCtx)`,
+/// matching `ZSTD_estimateDCtxSize()` with zero streaming `inBuff`/`outBuff`). One-shot
+/// `ZSTD_decompressDCtx` keeps `sizeof() <= bare_bytes`, while streaming `ZSTD_decompressStream`
+/// allocates `inBuff + outBuff` that `ZSTD_DCtx_reset` never frees; dropping any non-bare context
+/// frees those streaming buffers immediately.
+struct BareZstd {
+  context: DCtx<'static>,
+  bare_bytes: usize,
+}
+
+impl BareZstd {
+  /// Creates a fresh bare `DCtx` and records its initial `ZSTD_sizeof_DCtx`.
+  fn create(held: u64) -> Result<Self, StreamRefusal> {
+    let context = DCtx::try_create().ok_or(StreamRefusal::OutOfMemory {
+      engine: Engine::Zstd,
+      asked: held,
+    })?;
+    let bare_bytes = context.sizeof();
+    Ok(Self {
+      context,
+      bare_bytes,
+    })
+  }
+
+  /// Whether `ZSTD_sizeof_DCtx` stayed at its initial bare size (zero streaming buffers).
+  fn is_bare(&self) -> bool {
+    self.context.sizeof() <= self.bare_bytes
+  }
+}
+
+/// Guard borrowing a per-thread bare zstd `DCtx` from [`KEPT_ZSTD_DECOMPRESS`] and returning it on
+/// drop only if it remained bare (zero streaming buffers) and within [`KEPT_ZSTD_PER_THREAD`].
+struct KeptZstd(Option<BareZstd>);
 
 impl KeptZstd {
-  /// Takes a kept `DCtx` or creates one, charging `held` if creation fails.
+  /// Takes a kept bare `DCtx` or creates one, charging `held` if creation fails.
   fn take(held: u64) -> Result<Self, StreamRefusal> {
-    let context = KEPT_ZSTD_DECOMPRESS
-      .with(|kept| kept.borrow_mut().pop())
-      .or_else(DCtx::try_create)
-      .ok_or(StreamRefusal::OutOfMemory {
-        engine: Engine::Zstd,
-        asked: held,
-      })?;
+    let kept = KEPT_ZSTD_DECOMPRESS.with(|kept| kept.borrow_mut().pop());
+    let context = match kept {
+      Some(existing) => existing,
+      None => BareZstd::create(held)?,
+    };
     Ok(Self(Some(context)))
   }
 }
 
 impl Drop for KeptZstd {
   fn drop(&mut self) {
-    if let Some(mut context) = self.0.take() {
-      let _ = context.reset(ResetDirective::SessionAndParameters);
-      let _ = KEPT_ZSTD_DECOMPRESS.try_with(|kept| {
-        if let Ok(mut kept) = kept.try_borrow_mut() {
-          kept.push(context);
-        }
-      });
+    let Some(mut kept_ctx) = self.0.take() else {
+      return;
+    };
+    if !kept_ctx.is_bare()
+      || kept_ctx
+        .context
+        .reset(ResetDirective::SessionAndParameters)
+        .is_err()
+    {
+      return;
     }
+    let _ = KEPT_ZSTD_DECOMPRESS.try_with(|kept| {
+      if let Ok(mut kept) = kept.try_borrow_mut()
+        && kept.len() < KEPT_ZSTD_PER_THREAD
+      {
+        kept.push(kept_ctx);
+      }
+    });
   }
 }
 
-/// Reusable zstd decoder owning one `DCtx` across chunks (R2: owned by its caller, zero
-/// `Arc`/`Mutex`, bounded by `Admission` and per-frame `WindowLogMax`).
+/// Reusable zstd decoder owning one bare `DCtx` across chunks (R2: owned by its caller, zero
+/// `Arc`/`Mutex`, bounded by `Admission`, per-frame `WindowLogMax`, and automatic drop of any
+/// context that allocates streaming `inBuff`/`outBuff`).
 pub(crate) struct ZstdDecoder {
-  /// Reused libzstd decompression context, created lazily on first frame.
-  context: Option<DCtx<'static>>,
+  /// Reused bare libzstd decompression context, created lazily on first frame.
+  context: Option<BareZstd>,
   /// Non-vacuity counter: frames decoded by reusing the existing `DCtx` without re-creating it.
   reuses: u64,
 }
@@ -1152,18 +1227,31 @@ impl ZstdDecoder {
     self.reuses
   }
 
-  /// Inflates one zstd frame from `stream` into `out` within `admission`, reusing `self.context`.
+  /// Drops `self.context` if a streaming decode grew libzstd's `inBuff`/`outBuff` past its initial
+  /// bare size, so multi-MiB streaming buffers are never retained across chunks or turns.
+  pub(crate) fn trim(&mut self) {
+    if self.context.as_ref().is_some_and(|ctx| !ctx.is_bare()) {
+      self.context = None;
+    }
+  }
+
+  /// Inflates one zstd frame from `stream` into `out` within `admission`, reusing `self.context`
+  /// and returning whether a pre-existing `out` buffer was reused without discarding it.
   pub(crate) fn inflate_into(
     &mut self,
     stream: &[u8],
     admission: &mut Admission,
     out: &mut Vec<u8>,
-  ) -> Result<(), StreamRefusal> {
+  ) -> Result<bool, StreamRefusal> {
     let frame = ZstdFrame::read(stream)?;
     let held = frame.held();
     charge(Engine::Zstd, held, admission)?;
-    let context = self.acquire_context(frame, held)?;
-    inflate_zstd_context(context, frame, stream, admission, out)
+    let result = {
+      let context = self.acquire_context(frame, held)?;
+      inflate_zstd_context(context, frame, stream, admission, out)
+    };
+    self.trim();
+    result
   }
 
   /// Returns `self.context` configured for `frame`, lazily creating it on the first call.
@@ -1175,18 +1263,14 @@ impl ZstdDecoder {
     if self.context.is_some() {
       self.reuses = self.reuses.saturating_add(1);
     } else {
-      let created = DCtx::try_create().ok_or(StreamRefusal::OutOfMemory {
-        engine: Engine::Zstd,
-        asked: held,
-      })?;
-      self.context = Some(created);
+      self.context = Some(BareZstd::create(held)?);
     }
     let context = self.context.as_mut().ok_or(StreamRefusal::OutOfMemory {
       engine: Engine::Zstd,
       asked: held,
     })?;
-    configure_zstd_context(context, frame)?;
-    Ok(context)
+    configure_zstd_context(&mut context.context, frame)?;
+    Ok(&mut context.context)
   }
 }
 
@@ -1196,8 +1280,9 @@ impl Default for ZstdDecoder {
   }
 }
 
-/// Inflates a zstd stream into `out` using a per-thread kept `DCtx` (avoiding per-call context
-/// creation and destruction across callers such as `revlog_chunk::decode_within`).
+/// Inflates a zstd stream into `out` using a per-thread kept bare `DCtx` (avoiding per-call
+/// context creation across one-shot callers such as `revlog_chunk::decode_within`, while dropping
+/// any context that grew streaming buffers immediately on return).
 fn inflate_zstd(
   stream: &[u8],
   admission: &mut Admission,
@@ -1207,60 +1292,111 @@ fn inflate_zstd(
   let held = frame.held();
   charge(Engine::Zstd, held, admission)?;
   let mut kept = KeptZstd::take(held)?;
-  let context = kept.0.as_mut().ok_or(StreamRefusal::OutOfMemory {
+  let kept_ctx = kept.0.as_mut().ok_or(StreamRefusal::OutOfMemory {
     engine: Engine::Zstd,
     asked: held,
   })?;
-  configure_zstd_context(context, frame)?;
-  inflate_zstd_context(context, frame, stream, admission, out)
+  configure_zstd_context(&mut kept_ctx.context, frame)?;
+  let _ = inflate_zstd_context(&mut kept_ctx.context, frame, stream, admission, out)?;
+  Ok(())
 }
 
 /// Inflates a zlib stream into a possibly reused `out` buffer within `admission`, ensuring any
-/// pre-existing spare capacity in `out` is strictly accounted against `admission`.
+/// pre-existing spare capacity in `out` is strictly accounted against `admission` and returning
+/// whether a pre-existing `out` buffer was reused without discarding it.
 pub(crate) fn inflate_zlib_reused(
   stream: &[u8],
   admission: &mut Admission,
   out: &mut Vec<u8>,
-) -> Result<(), StreamRefusal> {
+) -> Result<bool, StreamRefusal> {
   let mut decoder = Zlib::new(admission)?;
   run_into_reused(&mut decoder, stream, admission, out)
 }
 
 /// Inflates a single-frame zstd payload using one-shot `ZSTD_decompressDCtx` when `out` is empty,
-/// the frame declares an exact content size fitting `admission`, carries no dictionary id, and
-/// spans all of `stream`; falls back to streaming decompression on the same `DCtx` otherwise.
+/// the frame declares a structurally valid exact content size fitting `admission` and its
+/// pre-allocation bound, carries no dictionary id, and spans all of `stream`; falls back to
+/// streaming decompression on the same `DCtx` otherwise. Returns whether pre-existing `out`
+/// capacity was reused without discarding it.
 fn inflate_zstd_context(
   context: &mut DCtx<'static>,
   frame: ZstdFrame,
   stream: &[u8],
   admission: &mut Admission,
   out: &mut Vec<u8>,
-) -> Result<(), StreamRefusal> {
-  if try_inflate_zstd_oneshot(context, frame, stream, admission, out)? {
-    return Ok(());
+) -> Result<bool, StreamRefusal> {
+  if let Some(reused_buf) = try_inflate_zstd_oneshot(context, frame, stream, admission, out)? {
+    return Ok(reused_buf);
   }
   run_into_reused(&mut ZstdBorrowed(context), stream, admission, out)
 }
 
-/// Attempts one-shot `DCtx::decompress` directly into empty `out`; returns `Ok(true)` when handled,
-/// `Ok(false)` when caller should run the streaming fallback, or `Err` on verified corruption/OOM.
+/// Clears `out`, drops any newly grown capacity above `prior_cap`, and refunds `charged` to
+/// `admission` when one-shot `ZSTD_decompressDCtx` fails.
+fn restore_failed_oneshot(
+  out: &mut Vec<u8>,
+  prior_cap: usize,
+  admission: &mut Admission,
+  charged: u64,
+) {
+  out.clear();
+  if out.capacity() > prior_cap {
+    *out = Vec::new();
+  }
+  admission.give_back(charged);
+}
+
+/// Attempts one-shot `DCtx::decompress` directly into empty `out`; returns `Ok(Some(reused_buf))`
+/// when handled, `Ok(None)` when the caller should run the streaming fallback, or `Err` on
+/// verified corruption/OOM.
 fn try_inflate_zstd_oneshot(
   context: &mut DCtx<'static>,
   frame: ZstdFrame,
   stream: &[u8],
   admission: &mut Admission,
   out: &mut Vec<u8>,
-) -> Result<bool, StreamRefusal> {
-  let Some(expected) = oneshot_expected_len(frame, stream, admission, out) else {
-    return Ok(false);
+) -> Result<Option<bool>, StreamRefusal> {
+  let prior_cap = out.capacity();
+  let Some(expected) = oneshot_expected_len(frame, stream, admission, (out.is_empty(), prior_cap))
+  else {
+    return Ok(None);
   };
   let engine = Engine::Zstd;
+  let reused_buf = prior_cap > 0;
   if expected == 0 {
     context
       .decompress(&mut [][..], stream)
       .map_err(|code| corrupt(engine, 0, zstd_safe::get_error_name(code)))?;
-    return Ok(true);
+    return Ok(Some(reused_buf));
   }
+  reserve_oneshot_room(expected, prior_cap, admission, out)?;
+  let expected_u64 = to_u64(expected);
+  let written = match context.decompress(out, stream) {
+    Ok(written) => written,
+    Err(code) => {
+      restore_failed_oneshot(out, prior_cap, admission, expected_u64);
+      return Err(corrupt(engine, 0, zstd_safe::get_error_name(code)));
+    }
+  };
+  if written != expected {
+    restore_failed_oneshot(out, prior_cap, admission, expected_u64);
+    return Err(corrupt(
+      engine,
+      stream.len(),
+      "zstd decompressed length disagreed with frame content size",
+    ));
+  }
+  Ok(Some(reused_buf))
+}
+
+/// Charges `expected` to `admission` and reserves exact room in `out` when `prior_cap < expected`.
+fn reserve_oneshot_room(
+  expected: usize,
+  prior_cap: usize,
+  admission: &mut Admission,
+  out: &mut Vec<u8>,
+) -> Result<(), StreamRefusal> {
+  let engine = Engine::Zstd;
   let expected_u64 = to_u64(expected);
   admission
     .charge(expected_u64)
@@ -1269,40 +1405,34 @@ fn try_inflate_zstd_oneshot(
       inflated: 0,
       past,
     })?;
-  if out.capacity() < expected {
-    out
-      .try_reserve_exact(expected)
-      .map_err(|_| StreamRefusal::OutOfMemory {
-        engine,
-        asked: expected_u64,
-      })?;
-  }
-  let written = context
-    .decompress(out, stream)
-    .map_err(|code| corrupt(engine, 0, zstd_safe::get_error_name(code)))?;
-  if written != expected {
-    out.clear();
-    return Err(corrupt(
+  if prior_cap < expected && out.try_reserve_exact(expected).is_err() {
+    admission.give_back(expected_u64);
+    return Err(StreamRefusal::OutOfMemory {
       engine,
-      stream.len(),
-      "zstd decompressed length disagreed with frame content size",
-    ));
+      asked: expected_u64,
+    });
   }
-  Ok(true)
+  Ok(())
 }
 
 /// Exact output size when `stream` qualifies for one-shot `DCtx::decompress` directly into `out`.
+/// Rejects forged `Frame_Content_Size` values above RFC 8878's structural output ceiling or
+/// `frame.held()` (unless `out_cap` already covers it without allocating), routing them to
+/// streaming `grow()` so a tiny corrupt frame can never trigger a multi-MiB pre-allocation.
 fn oneshot_expected_len(
   frame: ZstdFrame,
   stream: &[u8],
   admission: &Admission,
-  out: &[u8],
+  (out_empty, out_cap): (bool, usize),
 ) -> Option<usize> {
-  if !out.is_empty() || frame.has_dictionary {
+  if !out_empty || frame.has_dictionary {
     return None;
   }
   let expected = frame.content_size?;
-  if expected > admission.left() {
+  let prealloc_cap = frame
+    .max_valid_output(stream.len())
+    .min(frame.held().max(to_u64(out_cap)));
+  if expected > admission.left() || expected > prealloc_cap {
     return None;
   }
   let expected_usize = usize::try_from(expected).ok()?;
@@ -1312,35 +1442,43 @@ fn oneshot_expected_len(
 
 /// Runs streaming `decoder` into `out`, charging any pre-existing spare capacity in `out` against
 /// `admission` (or resetting `out` when its spare exceeds `admission.left()`) so reused scratch
-/// buffers can never admit uncharged bytes.
+/// buffers can never admit uncharged bytes. Returns whether pre-existing `out` capacity was kept
+/// without discarding it.
 fn run_into_reused(
   decoder: &mut impl Decoder,
   stream: &[u8],
   admission: &mut Admission,
   out: &mut Vec<u8>,
-) -> Result<(), StreamRefusal> {
+) -> Result<bool, StreamRefusal> {
   let start = out.len();
   let spare = to_u64(out.capacity().saturating_sub(start));
   if spare == 0 {
-    return run(decoder, stream, admission, out);
+    run(decoder, stream, admission, out)?;
+    return Ok(false);
   }
   if spare > admission.left() {
     if start == 0 {
       *out = Vec::new();
-      return run(decoder, stream, admission, out);
+      run(decoder, stream, admission, out)?;
+      return Ok(false);
     }
     let mut fresh = Vec::new();
-    let result = run(decoder, stream, admission, &mut fresh);
+    run(decoder, stream, admission, &mut fresh)?;
     out.extend_from_slice(&fresh);
-    return result;
+    return Ok(false);
   }
-  if admission.charge(spare).is_err() {
-    return run(decoder, stream, admission, out);
-  }
+  admission
+    .charge(spare)
+    .map_err(|past| StreamRefusal::PastAdmission {
+      engine: decoder.engine(),
+      inflated: 0,
+      past,
+    })?;
   let result = run(decoder, stream, admission, out);
   let wrote = to_u64(out.len().saturating_sub(start));
   admission.give_back(spare.saturating_sub(wrote));
-  result
+  result?;
+  Ok(start == 0)
 }
 
 /// Fresh zstd streaming decoder used by [`tests::libzstd_holds_exactly_what_a_frame_is_charged`]
@@ -1985,8 +2123,34 @@ mod room_bound_tests {
 
 #[cfg(test)]
 mod zstd_decoder_tests {
-  use super::{Engine, StreamCompressor, StreamRefusal, ZstdDecoder, compress, decoder_held};
+  use super::{
+    Engine, KEPT_ZSTD_DECOMPRESS, KEPT_ZSTD_PER_THREAD, StreamCompressor, StreamRefusal,
+    ZstdDecoder, compress, decoder_held, inflate, inflate_zlib_reused,
+  };
   use crate::Admission;
+
+  /// Builds a valid 10-byte streaming zstd frame (unknown content size) with `window_descriptor`
+  /// and a 1-byte raw last block (`b"A"`).
+  fn streaming_frame_with_window(window_descriptor: u8) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0xFD2F_B528_u32.to_le_bytes());
+    frame.push(0x00);
+    frame.push(window_descriptor);
+    frame.extend_from_slice(&[0x09, 0x00, 0x00, b'A']);
+    frame
+  }
+
+  /// Builds a 14-byte hostile zstd frame with `window_descriptor`, forged 32-bit `claimed_size`,
+  /// and a 1-byte raw last block (`b"A"`).
+  fn forged_fcs_frame(window_descriptor: u8, claimed_size: u32) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&0xFD2F_B528_u32.to_le_bytes());
+    frame.push(0x80);
+    frame.push(window_descriptor);
+    frame.extend_from_slice(&claimed_size.to_le_bytes());
+    frame.extend_from_slice(&[0x09, 0x00, 0x00, b'A']);
+    frame
+  }
 
   /// Do: inflate a sequence of zstd frames (known content size and unknown streaming content size,
   /// plus empty) through one [`ZstdDecoder`] into one reused scratch `Vec`. Expect: bit-exact
@@ -2001,11 +2165,18 @@ mod zstd_decoder_tests {
       compress(Engine::Zstd, 3, payload, &mut frame).expect("compress frame");
       scratch.clear();
       let mut room = Admission::new(1 << 20);
-      decoder
+      let reused = decoder
         .inflate_into(&frame, &mut room, &mut scratch)
         .expect("inflate frame");
       assert_eq!(scratch.as_slice(), *payload);
       assert_eq!(decoder.reuses(), u64::try_from(idx).unwrap_or(0));
+      assert_eq!(reused, idx >= 2);
+      assert!(
+        decoder
+          .context
+          .as_ref()
+          .is_some_and(super::BareZstd::is_bare)
+      );
     }
     let mut streaming_frame = Vec::new();
     let mut comp = StreamCompressor::new(Engine::Zstd, 3).expect("stream compressor");
@@ -2021,6 +2192,10 @@ mod zstd_decoder_tests {
       .expect("inflate streaming frame");
     assert_eq!(scratch, streamed_plain);
     assert_eq!(decoder.reuses(), 4);
+    assert!(
+      decoder.context.is_none(),
+      "streaming DCtx with allocated inBuff/outBuff must be dropped after decode"
+    );
   }
 
   /// Do: feed hostile zstd frames (trailing bytes, truncated frame, corrupt body, and a frame
@@ -2057,5 +2232,131 @@ mod zstd_decoder_tests {
       decoder.inflate_into(&frame, &mut tight, &mut scratch),
       Err(StreamRefusal::PastAdmission { .. })
     ));
+  }
+
+  /// Do: inflate a level-3 streaming frame (unknown content size) and a `windowLog=26` (64 MiB)
+  /// streaming frame via `compression::inflate`, then inflate real one-shot revlog chunks (100 B
+  /// to 256 KiB). Expect: `KEPT_ZSTD_DECOMPRESS` drops every streaming `DCtx` immediately (len 0
+  /// right after streaming), retains at most `KEPT_ZSTD_PER_THREAD` bare `DCtx` after one-shot
+  /// frames, and keeps real revlog chunks on the one-shot path.
+  #[test]
+  fn kept_zstd_drops_streaming_dctx_and_retains_bare_oneshot_dctx() {
+    let mut normal_stream = Vec::new();
+    let mut comp = StreamCompressor::new(Engine::Zstd, 3).expect("stream compressor");
+    comp
+      .put(&vec![b'X'; 64 * 1024], &mut normal_stream)
+      .expect("put");
+    comp.finish(&mut normal_stream).expect("finish");
+
+    KEPT_ZSTD_DECOMPRESS.with(|kept| kept.borrow_mut().clear());
+    let mut out = Vec::new();
+    let mut room = Admission::new(32 << 20);
+    inflate(Engine::Zstd, &normal_stream, &mut room, &mut out).expect("inflate level-3 stream");
+    assert_eq!(out.len(), 64 * 1024);
+    KEPT_ZSTD_DECOMPRESS.with(|kept| {
+      assert!(
+        kept.borrow().is_empty(),
+        "level-3 streaming DCtx must not be kept"
+      );
+    });
+
+    let frame_64m = streaming_frame_with_window(16_u8 << 3);
+    out.clear();
+    let mut room64 = Admission::new(128 << 20);
+    inflate(Engine::Zstd, &frame_64m, &mut room64, &mut out).expect("inflate windowLog=26");
+    assert_eq!(out, b"A");
+    KEPT_ZSTD_DECOMPRESS.with(|kept| {
+      assert!(
+        kept.borrow().is_empty(),
+        "windowLog=26 streaming DCtx must not be kept"
+      );
+    });
+
+    let mut decoder = ZstdDecoder::new();
+    for size in [100_usize, 4096, 65_536, 262_144] {
+      let plain = vec![b'R'; size];
+      let mut frame = Vec::new();
+      compress(Engine::Zstd, 3, &plain, &mut frame).expect("compress chunk");
+      out.clear();
+      let mut chunk_room = Admission::new(16 << 20);
+      inflate(Engine::Zstd, &frame, &mut chunk_room, &mut out).expect("oneshot inflate");
+      assert_eq!(out, plain);
+      let mut scratch = Vec::new();
+      let mut dec_room = Admission::new(16 << 20);
+      decoder
+        .inflate_into(&frame, &mut dec_room, &mut scratch)
+        .expect("decoder oneshot");
+      assert!(
+        decoder
+          .context
+          .as_ref()
+          .is_some_and(super::BareZstd::is_bare)
+      );
+    }
+    assert_eq!(decoder.reuses(), 3);
+    KEPT_ZSTD_DECOMPRESS.with(|kept| {
+      let kept = kept.borrow();
+      assert_eq!(kept.len(), KEPT_ZSTD_PER_THREAD);
+      assert!(kept.iter().all(super::BareZstd::is_bare));
+    });
+  }
+
+  /// Do: feed 14-byte hostile zstd frames with forged `Frame_Content_Size` (64 MB at 1 KiB window,
+  /// 64 MB at 128 KiB window, and 128 KiB at 128 KiB window) into `compression::inflate`. Expect:
+  /// `StreamRefusal::Corrupt`, no multi-MiB pre-allocation (`out.capacity() < 1 KiB`), and no
+  /// multi-MiB `Admission` drain.
+  #[test]
+  fn forged_zstd_fcs_cannot_trigger_oneshot_preallocation_bomb() {
+    let budget = 64_u64 << 20;
+    for (window_desc, claimed) in [
+      (0x00_u8, 64_000_000_u32),
+      (7_u8 << 3, 64_000_000_u32),
+      (7_u8 << 3, 131_072_u32),
+    ] {
+      let forged = forged_fcs_frame(window_desc, claimed);
+      let held = decoder_held(Engine::Zstd, &forged).expect("held");
+      let max_charged = held.saturating_add(u64::try_from(forged.len()).unwrap_or(0));
+      let mut room = Admission::new(budget);
+      let mut out = Vec::new();
+      let res = inflate(Engine::Zstd, &forged, &mut room, &mut out);
+      let charged = budget.saturating_sub(room.left());
+      assert!(matches!(res, Err(StreamRefusal::Corrupt { .. })));
+      assert!(out.is_empty());
+      assert!(
+        out.capacity() <= forged.len(),
+        "forged FCS={claimed} window={window_desc:#x} left out.capacity()={} > {}",
+        out.capacity(),
+        forged.len()
+      );
+      assert!(
+        charged <= max_charged,
+        "forged FCS={claimed} window={window_desc:#x} charged {charged} > {max_charged}"
+      );
+    }
+  }
+
+  /// Do: pass a warm scratch `Vec` whose capacity exceeds `admission.left()` into
+  /// `inflate_zlib_reused` so `run_into_reused` discards the oversized scratch buffer. Expect:
+  /// bit-exact output and `Ok(false)` (scratch was discarded, not reused).
+  #[test]
+  fn inflate_zlib_reused_reports_false_when_scratch_exceeds_admission() {
+    let plain = b"small zlib chunk";
+    let mut compressed = Vec::new();
+    compress(Engine::Zlib, 6, plain, &mut compressed).expect("compress zlib");
+    let held = decoder_held(Engine::Zlib, &compressed).expect("held");
+    let mut scratch = Vec::with_capacity(8192);
+    let mut room = Admission::new(held.saturating_add(512));
+    let reused = inflate_zlib_reused(&compressed, &mut room, &mut scratch).expect("inflate");
+    assert_eq!(scratch, plain);
+    assert!(!reused, "discarded scratch must not report reuse");
+
+    scratch.clear();
+    let mut generous = Admission::new(held.saturating_add(8192));
+    let reused2 = inflate_zlib_reused(&compressed, &mut generous, &mut scratch).expect("inflate 2");
+    assert_eq!(scratch, plain);
+    assert!(
+      reused2,
+      "retained scratch fitting admission must report reuse"
+    );
   }
 }

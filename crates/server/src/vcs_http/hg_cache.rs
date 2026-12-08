@@ -222,9 +222,9 @@ pub(crate) fn current_epoch(id: RepositoryId) -> u64 {
     .map_or(1, |slot| slot.0.load(Ordering::Acquire))
 }
 
-/// Invalidates all cached wire and bulk entries for repository `id` across every shard by bumping
-/// its generation slot (`AcqRel`), immediately retiring owner-shard bulk buffers and purging local
-/// small entries so dead payloads drop from RSS right away.
+/// Invalidates all cached wire, bulk, stream2 `[c]`, and tip-log entries for repository `id`
+/// across every shard by bumping its generation slot (`AcqRel`), immediately retiring owner-shard
+/// bulk buffers and purging local entries so dead payloads drop from RSS right away.
 pub(crate) fn invalidate_repo(id: RepositoryId) {
   if let Some(slot) = REPO_EPOCHS.get(epoch_slot(id)) {
     slot.0.fetch_add(1, Ordering::AcqRel);
@@ -240,6 +240,7 @@ pub(crate) fn invalidate_repo(id: RepositoryId) {
       cache.flush_shard_releases();
     }
   });
+  crate::vcs_store::hg_view::invalidate_repo_caches(id);
 }
 
 /// Like [`invalidate_repo`] when the caller already holds `&mut ShardState`, immediately returning
@@ -259,6 +260,7 @@ pub(crate) fn invalidate_repo_in(state: &mut ShardState, id: RepositoryId) {
       cache.flush_shard_releases_in(state);
     }
   });
+  crate::vcs_store::hg_view::invalidate_repo_caches(id);
 }
 
 /// Returns the calling shard's slot in [`COUNTERS`] (0 when invoked off a runtime shard in tests).

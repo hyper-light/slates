@@ -1805,7 +1805,7 @@ async fn unbundled(
   };
   let name = named_push(repository, bundle).await;
   let Some(changegroup) = unbundle.take_changegroup() else {
-    return landed_after_builds(repository, (principal, name), &unbundle, None, None, room).await;
+    return land_without_changegroup(repository, (principal, name), &unbundle, room).await;
   };
   // Taken, its segments landed as they are cut, apart from the landing turn (`hg_run`); its entry committed in one step
   // under the turn, its fork re-based first where another landing replaced its index meanwhile (`Committing`).
@@ -1832,6 +1832,22 @@ async fn unbundled(
     }
   };
   settle_run(run, outcome.as_ref()).await;
+  outcome
+}
+
+/// Lands a push carrying no changegroup (bookmarks, phases, or obsmarkers only) and invalidates
+/// `repository`'s Mercurial caches once accepted.
+async fn land_without_changegroup(
+  repository: RepositoryId,
+  (principal, name): (&Principal, [u8; 32]),
+  unbundle: &Unbundle,
+  room: &mut Admission,
+) -> Option<PushOutcome> {
+  let outcome =
+    landed_after_builds(repository, (principal, name), unbundle, None, None, room).await;
+  if matches!(outcome, Some(PushOutcome::Accepted(_))) {
+    crate::vcs_http::hg_cache::invalidate_repo(repository);
+  }
   outcome
 }
 
@@ -1939,7 +1955,10 @@ fn warm_committed_tip_logs(repository: RepositoryId) {
   let _ = crate::state::with_state(|state| warm_committed_tip_logs_in(state, repository));
 }
 
-/// Shard-state body of [`warm_committed_tip_logs`].
+/// Shard-state body of [`warm_committed_tip_logs`]: collects up to `max_heads` committed head
+/// changelog and manifest texts within `STEP_QUANTUM_CEILING_NS`, invalidates stale HTTP/stream
+/// caches for `repository`, and replaces `repository`'s tip-log cache entries (clearing old tips
+/// even when `entries` is empty).
 fn warm_committed_tip_logs_in(state: &mut ShardState, repository: RepositoryId) {
   let cap = crate::vcs_http::hg_cache::small_cache_cap_bytes(state);
   let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
@@ -1951,12 +1970,13 @@ fn warm_committed_tip_logs_in(state: &mut ShardState, repository: RepositoryId) 
   let entries = vcs_store::lent_state(state, |state| {
     collect_committed_tip_logs(state, repository, max_heads.get(), cap_u64)
   });
-  if !entries.is_empty() {
-    hg_view::replace_repo_tip_logs(state, repository, entries);
-  }
+  crate::vcs_http::hg_cache::invalidate_repo_in(state, repository);
+  hg_view::replace_repo_tip_logs(state, repository, entries);
 }
 
-/// Collects up to `max_heads` committed head changelog and manifest texts fitting `cap_u64`.
+/// Collects up to `max_heads` committed head changelog and manifest texts fitting `cap_u64`
+/// within one `STEP_QUANTUM_CEILING_NS` shard poll budget (R9: best-effort warming never stalls
+/// the shard past its step ceiling).
 fn collect_committed_tip_logs(
   state: &ShardState,
   repository: RepositoryId,
@@ -1969,15 +1989,20 @@ fn collect_committed_tip_logs(
   let Some(heads) = store.index.topological_head_nodes(content) else {
     return Vec::new();
   };
+  let started = slates_rt::futures::now_ns();
+  let budget_ns = crate::config::STEP_QUANTUM_CEILING_NS;
   let mut entries = Vec::new();
   let mut seen_manifests = HashSet::new();
   for cs_node in heads.into_iter().take(max_heads) {
+    if slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns {
+      break;
+    }
     collect_head_log_entries(
       state,
       repository,
       (&store.index, content),
       cs_node,
-      cap_u64,
+      (cap_u64, started, budget_ns),
       (&mut seen_manifests, &mut entries),
     );
   }
@@ -1985,13 +2010,14 @@ fn collect_committed_tip_logs(
 }
 
 /// Collects the committed changelog and manifest full texts of head `cs_node` if resident (or
-/// reconstructible in memory from a cached ancestor manifest plus resident deltas).
+/// reconstructible in memory from a cached ancestor manifest plus resident deltas) within
+/// `(cap_u64, started, budget_ns)`.
 fn collect_head_log_entries(
   state: &ShardState,
   repository: RepositoryId,
   (index, content): (&HgIndex, &slates_vcs::ContentStore),
   cs_node: Node,
-  cap_u64: u64,
+  (cap_u64, started, budget_ns): (u64, u64, u64),
   (seen_manifests, entries): (&mut HashSet<Node>, &mut Vec<hg_view::TipLogEntry>),
 ) {
   let Some(cs_rev) = index.rev(content, slates_hg::index::Log::Changelog, &cs_node) else {
@@ -2011,7 +2037,10 @@ fn collect_head_log_entries(
       text: cs_text,
     });
   }
-  if cs_row.manifest == slates_hg::NULL_NODE || !seen_manifests.insert(cs_row.manifest) {
+  if cs_row.manifest == slates_hg::NULL_NODE
+    || !seen_manifests.insert(cs_row.manifest)
+    || slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns
+  {
     return;
   }
   if let Some(mf_text) = resolve_committed_manifest_text(
@@ -2019,7 +2048,7 @@ fn collect_head_log_entries(
     repository,
     (index, content),
     cs_row.manifest,
-    cap_u64,
+    (cap_u64, started, budget_ns),
   ) && u64::try_from(mf_text.len()).unwrap_or(u64::MAX) <= cap_u64
   {
     let identity = *blake3::hash(&mf_text).as_bytes();
@@ -2033,13 +2062,14 @@ fn collect_head_log_entries(
 
 /// Reconstructs committed manifest `manifest_node` in memory without calling `slates-store`:
 /// reads directly from `(index, content)` when its `ContentStore` chain is resident, or applies
-/// resident deltas above a previously cached ancestor manifest on incremental pushes.
+/// resident deltas above a previously cached ancestor manifest bounded by `cap_u64` and
+/// `(started, budget_ns)`.
 fn resolve_committed_manifest_text(
   state: &ShardState,
   repository: RepositoryId,
   (index, content): (&HgIndex, &slates_vcs::ContentStore),
   manifest_node: Node,
-  cap_u64: u64,
+  (cap_u64, started, budget_ns): (u64, u64, u64),
 ) -> Option<Vec<u8>> {
   let mf_rev = index.rev(content, slates_hg::index::Log::Manifest, &manifest_node)?;
   let mf_row = index.revision(content, slates_hg::index::Log::Manifest, mf_rev)?;
@@ -2050,8 +2080,16 @@ fn resolve_committed_manifest_text(
     return Some(text);
   }
   let needed = needed_manifest_chain(index, content, manifest_node)?;
+  if needed.away_len > cap_u64 || needed.max_len > cap_u64 {
+    return None;
+  }
   let away_text = hg_view::cached_manifest_text_by_node(state, repository, needed.away)?;
-  apply_needed_manifest(away_text, &needed.deltas)
+  apply_needed_manifest_within(
+    away_text,
+    &needed.deltas,
+    cap_u64,
+    Some((started, budget_ns)),
+  )
 }
 
 /// A push's run once its outcome stands. Committed, its file revisions are noted for a home and let go a turn at a time
@@ -3343,17 +3381,39 @@ pub(crate) struct NeededManifest {
   pub(crate) away: Node,
   /// Full-text length of `away`.
   pub(crate) away_len: u64,
+  /// Maximum full-text length across every link in this delta chain (exact `Admission` bound).
+  pub(crate) max_len: u64,
   /// Resident deltas above `away`, oldest first (empty when `away == target`).
   pub(crate) deltas: Vec<Vec<u8>>,
 }
 
-/// Applies `needed.deltas` on top of `away_text` (oldest first) to reconstruct `needed.target`.
-pub(crate) fn apply_needed_manifest(mut text: Vec<u8>, deltas: &[Vec<u8>]) -> Option<Vec<u8>> {
+/// Applies `deltas` on top of `text` (oldest first), bounding every intermediate patched text to
+/// `cap_bytes` via `Admission` and aborting early if `deadline` `(started, budget_ns)` expires.
+fn apply_needed_manifest_within(
+  mut text: Vec<u8>,
+  deltas: &[Vec<u8>],
+  cap_bytes: u64,
+  deadline: Option<(u64, u64)>,
+) -> Option<Vec<u8>> {
   for delta in deltas {
-    let mut room = slates_hg::Admission::new(u64::MAX);
+    if let Some((started, budget_ns)) = deadline
+      && slates_rt::futures::now_ns().saturating_sub(started) >= budget_ns
+    {
+      return None;
+    }
+    let mut room = slates_hg::Admission::new(cap_bytes);
     text = slates_hg::delta::apply(&text, delta, &mut room).ok()?;
   }
   Some(text)
+}
+
+/// Applies `needed.deltas` on top of `away_text` (oldest first) bounded by `cap_bytes`.
+pub(crate) fn apply_needed_manifest(
+  text: Vec<u8>,
+  deltas: &[Vec<u8>],
+  cap_bytes: u64,
+) -> Option<Vec<u8>> {
+  apply_needed_manifest_within(text, deltas, cap_bytes, None)
 }
 
 /// Which changesets among `endpoints` and their manifests lack resident full texts in `index`
@@ -3399,8 +3459,10 @@ fn needed_manifest_chain(
 ) -> Option<NeededManifest> {
   let mut rev = index.rev(content, slates_hg::index::Log::Manifest, &target)?;
   let mut deltas = Vec::new();
+  let mut max_len = 0_u64;
   loop {
     let row = index.revision(content, slates_hg::index::Log::Manifest, rev)?;
+    max_len = max_len.max(row.len);
     if row.base != slates_hg::index::NONE && row.stored == 0 {
       rev = row.base;
       continue;
@@ -3414,6 +3476,7 @@ fn needed_manifest_chain(
         target,
         away: row.node,
         away_len: row.len,
+        max_len,
         deltas,
       });
     }
@@ -3463,7 +3526,7 @@ pub(crate) async fn fetch_missing_endpoints(
     )
     .await
     .map_err(|_| ())?;
-    let text = apply_needed_manifest(away_text, &needed.deltas).ok_or(())?;
+    let text = apply_needed_manifest(away_text, &needed.deltas, needed.max_len).ok_or(())?;
     overlay.manifests.insert(needed.target, text);
   }
   Ok(overlay)

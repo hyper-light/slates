@@ -103,9 +103,6 @@ impl HgStores for ServedViews {
       return None;
     }
     let outcome = hg_push::unbundle(id, pushing, room).await;
-    if matches!(outcome, Some(Outcome::Accepted(_))) {
-      crate::vcs_http::hg_cache::invalidate_repo(id);
-    }
     if outcome.is_none() {
       crate::state::with_state(|state| {
         crate::fleet::count_refusal_in(state, UNMADE);
@@ -899,12 +896,19 @@ pub(crate) struct Generation {
   /// The bytes its answer has written so far, as its edge reports them (`HgStores::wrote`): learned as the repository's
   /// fetch demand once the answer ends.
   written: core::cell::Cell<u64>,
+  /// Lazily computed `stream2` `[c]` cache key cached once across every turn of this held fetch.
+  stream_cache_key: Cell<Option<StreamCacheKey>>,
+  /// Exclusive in-flight `stream2` `[c]` capture claim held by this fetch, released on save or drop.
+  stream_capture_claim: Cell<Option<StreamCacheKey>>,
 }
 
 impl Generation {
   /// Gives the fork back on `state`, for a caller that holds the shard's state (the tests), which its drop cannot reach.
   #[cfg(test)]
   pub(crate) fn give_back(mut self, state: &mut ShardState) {
+    if let Some(claim) = self.stream_capture_claim.take() {
+      release_stream_cache_claim(&claim);
+    }
     if let Some(stamp) = self.stamp.take() {
       release_fork(state, self.id, stamp);
     }
@@ -915,6 +919,9 @@ impl Drop for Generation {
   /// Gives the fork back and, where its answer wrote anything, answers the fetch on its repository's usage row with those
   /// bytes (A-724 piece 3d). A generation held for a batch's lookup writes nothing and teaches nothing.
   fn drop(&mut self) {
+    if let Some(claim) = self.stream_capture_claim.take() {
+      release_stream_cache_claim(&claim);
+    }
     let (id, written) = (self.id, self.written.get());
     let stamp = self.stamp.take();
     crate::state::with_state(|state| {
@@ -1019,6 +1026,8 @@ pub(crate) fn hold_in(
     register,
     _fetching: crate::vcs_share::Live::fetch(id),
     written: core::cell::Cell::new(0),
+    stream_cache_key: Cell::new(None),
+    stream_capture_claim: Cell::new(None),
   })
 }
 
@@ -1316,74 +1325,112 @@ fn hash_markers(markers: &[Vec<u8>], index_markers_len: u64) -> [u8; 32] {
   *hasher.finalize().as_bytes()
 }
 
-/// Builds the exact [`StreamCacheKey`] and derived byte budget for a lent view.
-fn stream_cache_context(
-  state: &ShardState,
-  (id, stamp): (RepositoryId, (u64, u64)),
-  register: &Register,
-  (index, content): (&HgIndex, &ContentStore),
-  view: &Indexed<'_>,
-) -> (StreamCacheKey, usize) {
-  let cl_len = u64::from(index.len(content, Log::Changelog));
-  let hidden_count = cl_len.saturating_sub(u64::from(view.count()));
-  let key = StreamCacheKey {
-    namespace: crate::vcs_http::hg_cache::daemon_namespace(state),
-    repository: id,
-    stamp,
-    publishing: register.publishing,
-    phases_digest: hash_phase_roots(&register.roots),
-    markers_digest: hash_markers(&register.markers, index.markers_len(content)),
-    hidden_count,
-  };
-  let cap = crate::vcs_http::hg_cache::small_cache_cap_bytes(state);
-  (key, cap)
+/// Stored record inside [`StreamCacheMemo`] with exact accounted struct + heap-capacity bytes.
+struct StreamCacheMemoEntry {
+  key: StreamCacheKey,
+  value: CachedStreamCaches,
+  accounted_bytes: usize,
 }
 
-/// Bounded per-shard LRU memo of synthesized `stream2` `[c]` cache snapshots (R2: thread-local,
-/// zero `Arc`/`Mutex`; R3: capped by `hg_cache::small_cache_cap_bytes`).
+/// Bounded per-shard LRU memo of synthesized `stream2` `[c]` cache snapshots and active in-flight
+/// capture claims (R2: thread-local, zero `Arc`/`Mutex`; R3: capped by
+/// `hg_cache::small_cache_cap_bytes`).
 #[derive(Default)]
 struct StreamCacheMemo {
-  entries: VecDeque<(StreamCacheKey, CachedStreamCaches)>,
+  entries: VecDeque<StreamCacheMemoEntry>,
   bytes: usize,
+  in_flight: Vec<(StreamCacheKey, usize)>,
+  in_flight_bytes: usize,
 }
 
 impl StreamCacheMemo {
+  /// Exact inline + heap-capacity byte footprint of one [`StreamCacheMemoEntry`].
+  fn entry_bytes(value: &CachedStreamCaches) -> usize {
+    size_of::<StreamCacheMemoEntry>().saturating_add(value.heap_capacity_bytes())
+  }
+
+  /// Byte footprint reserved for one active in-flight capture of `payload_bytes`.
+  fn claim_bytes(payload_bytes: u64) -> usize {
+    size_of::<(StreamCacheKey, usize)>()
+      .saturating_add(usize::try_from(payload_bytes).unwrap_or(usize::MAX))
+  }
+
   /// Returns the cached snapshot for `key` and promotes it to MRU, or `None` on miss.
   fn get(&mut self, key: &StreamCacheKey) -> Option<CachedStreamCaches> {
-    let pos = self.entries.iter().position(|(k, _)| k == key)?;
-    let (found_key, found_val) = self.entries.remove(pos)?;
-    let cloned = found_val.clone();
-    self.entries.push_back((found_key, found_val));
+    let pos = self.entries.iter().position(|entry| entry.key == *key)?;
+    let found = self.entries.remove(pos)?;
+    let cloned = found.value.clone();
+    self.entries.push_back(found);
     Some(cloned)
   }
 
-  /// Inserts `(key, value)` within `cap_bytes`, replacing any older entry for the same
-  /// `(namespace, repository)` and evicting LRU entries while above budget.
-  fn put(&mut self, key: StreamCacheKey, value: CachedStreamCaches, cap_bytes: usize) {
-    let len = usize::try_from(value.byte_len()).unwrap_or(usize::MAX);
+  /// Claims exclusive in-flight capture rights for `key` within `cap_bytes`; returns `false` if
+  /// `key` is already being captured on this shard or total in-flight capture bytes exceed `cap_bytes`.
+  fn try_claim(&mut self, key: StreamCacheKey, payload_bytes: u64, cap_bytes: usize) -> bool {
+    if self.in_flight.iter().any(|(active, _)| active == &key) {
+      return false;
+    }
+    let claim_len = Self::claim_bytes(payload_bytes);
+    if self.in_flight_bytes.saturating_add(claim_len) > cap_bytes {
+      return false;
+    }
+    self.in_flight_bytes = self.in_flight_bytes.saturating_add(claim_len);
+    self.in_flight.push((key, claim_len));
+    true
+  }
+
+  /// Releases the in-flight capture claim for `key`, if active.
+  fn release_claim(&mut self, key: &StreamCacheKey) {
+    if let Some(pos) = self.in_flight.iter().position(|(active, _)| active == key) {
+      let (_, claim_len) = self.in_flight.swap_remove(pos);
+      self.in_flight_bytes = self.in_flight_bytes.saturating_sub(claim_len);
+    }
+  }
+
+  /// Inserts `(key, value)` within `cap_bytes` after shrinking excess capacity, replacing any
+  /// older entry for `(namespace, repository)` and evicting LRU entries while above budget.
+  fn put(&mut self, key: StreamCacheKey, mut value: CachedStreamCaches, cap_bytes: usize) {
+    value.shrink_to_fit();
+    let len = Self::entry_bytes(&value);
     if len > cap_bytes {
       return;
     }
     self.remove_repo(key.namespace, key.repository);
     while self.bytes.saturating_add(len) > cap_bytes {
-      let Some((_, old)) = self.entries.pop_front() else {
+      let Some(old) = self.entries.pop_front() else {
         break;
       };
-      let old_len = usize::try_from(old.byte_len()).unwrap_or(usize::MAX);
-      self.bytes = self.bytes.saturating_sub(old_len);
+      self.bytes = self.bytes.saturating_sub(old.accounted_bytes);
     }
     self.bytes = self.bytes.saturating_add(len);
-    self.entries.push_back((key, value));
+    self.entries.push_back(StreamCacheMemoEntry {
+      key,
+      value,
+      accounted_bytes: len,
+    });
   }
 
   /// Evicts all entries belonging to `(namespace, repository)`.
   fn remove_repo(&mut self, namespace: u64, repository: RepositoryId) {
     let mut idx = 0usize;
-    while let Some((entry_key, _)) = self.entries.get(idx) {
-      if entry_key.namespace == namespace && entry_key.repository == repository {
-        if let Some((_, removed)) = self.entries.remove(idx) {
-          let len = usize::try_from(removed.byte_len()).unwrap_or(usize::MAX);
-          self.bytes = self.bytes.saturating_sub(len);
+    while let Some(entry) = self.entries.get(idx) {
+      if entry.key.namespace == namespace && entry.key.repository == repository {
+        if let Some(removed) = self.entries.remove(idx) {
+          self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
+        }
+      } else {
+        idx = idx.saturating_add(1);
+      }
+    }
+  }
+
+  /// Evicts all cached entries for `repository` across every namespace (delete/takeover/readmission).
+  fn remove_all_for_repo(&mut self, repository: RepositoryId) {
+    let mut idx = 0usize;
+    while let Some(entry) = self.entries.get(idx) {
+      if entry.key.repository == repository {
+        if let Some(removed) = self.entries.remove(idx) {
+          self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
         }
       } else {
         idx = idx.saturating_add(1);
@@ -1410,13 +1457,14 @@ pub(crate) struct TipLogEntry {
   pub(crate) text: Vec<u8>,
 }
 
-/// Stored record inside [`TipLogCache`].
+/// Stored record inside [`TipLogCache`] with exact accounted struct + text-capacity bytes.
 struct CachedTipLog {
   namespace: u64,
   repository: u128,
   manifest_node: Option<Node>,
   identity: [u8; 32],
   text: Vec<u8>,
+  accounted_bytes: usize,
 }
 
 /// Bounded per-shard LRU cache of committed tip changelog/manifest texts keyed by cryptographic
@@ -1431,13 +1479,18 @@ struct TipLogCache {
 }
 
 impl TipLogCache {
+  /// Exact inline + heap-capacity byte footprint of one [`CachedTipLog`].
+  fn entry_bytes(capacity: usize) -> usize {
+    size_of::<CachedTipLog>().saturating_add(capacity)
+  }
+
   /// Removes all cached tip logs for `(namespace, repository)`.
   fn remove_repo(&mut self, namespace: u64, repository: u128) {
     let mut idx = 0usize;
     while let Some(entry) = self.entries.get(idx) {
       if entry.namespace == namespace && entry.repository == repository {
         if let Some(removed) = self.entries.remove(idx) {
-          self.bytes = self.bytes.saturating_sub(removed.text.len());
+          self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
         }
       } else {
         idx = idx.saturating_add(1);
@@ -1445,7 +1498,23 @@ impl TipLogCache {
     }
   }
 
-  /// Replaces `(namespace, repository)`'s tip-log entries with `entries`, bounded by `cap_bytes`.
+  /// Removes all cached tip logs for `repository` across every namespace (delete/takeover/readmission).
+  fn remove_all_for_repo(&mut self, repository: u128) {
+    let mut idx = 0usize;
+    while let Some(entry) = self.entries.get(idx) {
+      if entry.repository == repository {
+        if let Some(removed) = self.entries.remove(idx) {
+          self.bytes = self.bytes.saturating_sub(removed.accounted_bytes);
+        }
+      } else {
+        idx = idx.saturating_add(1);
+      }
+    }
+  }
+
+  /// Replaces `(namespace, repository)`'s tip-log entries with `entries`, shrinking each text and
+  /// charging struct + capacity bytes strictly within `cap_bytes` (so 0-byte manifests remain
+  /// bounded by eviction).
   fn replace_repo(
     &mut self,
     (namespace, repository): (u64, u128),
@@ -1453,8 +1522,9 @@ impl TipLogCache {
     cap_bytes: usize,
   ) {
     self.remove_repo(namespace, repository);
-    for item in entries {
-      let len = item.text.len();
+    for mut item in entries {
+      item.text.shrink_to_fit();
+      let len = Self::entry_bytes(item.text.capacity());
       if len > cap_bytes {
         continue;
       }
@@ -1462,7 +1532,7 @@ impl TipLogCache {
         let Some(old) = self.entries.pop_front() else {
           break;
         };
-        self.bytes = self.bytes.saturating_sub(old.text.len());
+        self.bytes = self.bytes.saturating_sub(old.accounted_bytes);
       }
       self.bytes = self.bytes.saturating_add(len);
       self.entries.push_back(CachedTipLog {
@@ -1471,8 +1541,20 @@ impl TipLogCache {
         manifest_node: item.manifest_node,
         identity: item.identity,
         text: item.text,
+        accounted_bytes: len,
       });
     }
+  }
+
+  /// Whether every BLAKE3 identity in `texts` is currently cached for `(namespace, repository)`.
+  fn contains_all(&self, namespace: u64, repository: u128, texts: &[[u8; 32]]) -> bool {
+    texts.iter().all(|identity| {
+      self.entries.iter().any(|entry| {
+        entry.namespace == namespace
+          && entry.repository == repository
+          && entry.identity == *identity
+      })
+    })
   }
 
   /// Looks up `(namespace, repository, identity)` and promotes it to MRU.
@@ -1510,6 +1592,31 @@ thread_local! {
     Cell::new(StreamCacheDeltas { hits: 0, misses: 0 })
   };
   static TIP_LOG_CACHE: RefCell<TipLogCache> = RefCell::new(TipLogCache::default());
+}
+
+/// Evicts all shard-local [`STREAM_CACHE_MEMO`] and [`TIP_LOG_CACHE`] entries belonging to
+/// repository `id` (wired into `hg_cache::invalidate_repo` and `hg_cache::invalidate_repo_in`).
+pub(crate) fn invalidate_repo_caches(id: RepositoryId) {
+  STREAM_CACHE_MEMO.with(|cell| {
+    if let Ok(mut memo) = cell.try_borrow_mut() {
+      memo.remove_all_for_repo(id);
+    }
+  });
+  let repo = u128::from_be_bytes(id.bytes);
+  TIP_LOG_CACHE.with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.remove_all_for_repo(repo);
+    }
+  });
+}
+
+/// Releases an in-flight stream-cache capture claim on this shard.
+fn release_stream_cache_claim(key: &StreamCacheKey) {
+  STREAM_CACHE_MEMO.with(|cell| {
+    if let Ok(mut memo) = cell.try_borrow_mut() {
+      memo.release_claim(key);
+    }
+  });
 }
 
 /// Flushes accumulated thread-local `StreamCacheMemo` hit/miss deltas into `state`.
@@ -1570,7 +1677,7 @@ pub(crate) fn cached_manifest_text_by_node(
 }
 
 /// Serves `Want::Texts { texts, most }` directly from [`TIP_LOG_CACHE`] when every requested
-/// BLAKE3 identity is cached; returns `None` on any miss so the caller falls back to `slates-store`.
+/// BLAKE3 identity is cached; probes before allocating so misses perform zero heap allocations.
 fn try_answer_tip_log_cache<W: slates_hg::render::StoreWants + ?Sized>(
   (namespace, repository): (u64, u128),
   texts: &[[u8; 32]],
@@ -1582,6 +1689,9 @@ fn try_answer_tip_log_cache<W: slates_hg::render::StoreWants + ?Sized>(
   }
   let resolved = TIP_LOG_CACHE.with(|cell| {
     let mut cache = cell.try_borrow_mut().ok()?;
+    if !cache.contains_all(namespace, repository, texts) {
+      return None;
+    }
     let mut total = 0_u64;
     let mut out = Vec::with_capacity(texts.len());
     for identity in texts {
@@ -1608,19 +1718,65 @@ fn try_answer_tip_log_cache<W: slates_hg::render::StoreWants + ?Sized>(
   }
 }
 
-/// Served Mercurial view lent by [`ServedViews`], pairing [`Indexed<'s>`] with its generation-keyed
-/// `stream2` `[c]` cache memo context.
-pub(crate) struct ServedView<'s> {
-  inner: Indexed<'s>,
-  stream_cache: Option<(StreamCacheKey, usize)>,
+/// Lazy `stream2` `[c]` cache memo context attached to [`ServedView`]: avoids eager BLAKE3 hashing
+/// on non-`stream2` commands and caches the computed [`StreamCacheKey`] once per [`Generation`].
+struct LazyStreamCache<'s> {
+  namespace: u64,
+  repository: RepositoryId,
+  stamp: (u64, u64),
+  is_current_stamp: bool,
+  register: &'s Register,
+  index: &'s HgIndex,
+  content: &'s ContentStore,
+  cap: usize,
+  held_key: Option<&'s Cell<Option<StreamCacheKey>>>,
+  held_claim: Option<&'s Cell<Option<StreamCacheKey>>>,
+  local_key: Cell<Option<StreamCacheKey>>,
+  local_claim: Cell<Option<StreamCacheKey>>,
 }
 
-impl<'s> ServedView<'s> {
-  /// Wraps `inner` with an active generation-keyed stream-cache memo context.
-  fn with_stream_cache(inner: Indexed<'s>, context: (StreamCacheKey, usize)) -> Self {
-    Self {
-      inner,
-      stream_cache: Some(context),
+impl LazyStreamCache<'_> {
+  /// Returns the key slot (held across turns when lent via [`Generation`], else view-local).
+  fn key_slot(&self) -> &Cell<Option<StreamCacheKey>> {
+    self.held_key.unwrap_or(&self.local_key)
+  }
+
+  /// Returns the claim slot (owned by [`Generation`] when held, else released on view drop).
+  fn claim_slot(&self) -> &Cell<Option<StreamCacheKey>> {
+    self.held_claim.unwrap_or(&self.local_claim)
+  }
+
+  /// Computes [`StreamCacheKey`] once on first `stream2` demand and caches it in [`Self::key_slot`].
+  fn key(&self, served_count: Rev) -> StreamCacheKey {
+    if let Some(cached) = self.key_slot().get() {
+      return cached;
+    }
+    let cl_len = u64::from(self.index.len(self.content, Log::Changelog));
+    let key = StreamCacheKey {
+      namespace: self.namespace,
+      repository: self.repository,
+      stamp: self.stamp,
+      publishing: self.register.publishing,
+      phases_digest: hash_phase_roots(&self.register.roots),
+      markers_digest: hash_markers(&self.register.markers, self.index.markers_len(self.content)),
+      hidden_count: cl_len.saturating_sub(u64::from(served_count)),
+    };
+    self.key_slot().set(Some(key));
+    key
+  }
+}
+
+/// Served Mercurial view lent by [`ServedViews`], pairing [`Indexed<'s>`] with its lazy
+/// generation-keyed `stream2` `[c]` cache memo context.
+pub(crate) struct ServedView<'s> {
+  inner: Indexed<'s>,
+  stream_cache: LazyStreamCache<'s>,
+}
+
+impl Drop for ServedView<'_> {
+  fn drop(&mut self) {
+    if let Some(claim) = self.stream_cache.local_claim.take() {
+      release_stream_cache_claim(&claim);
     }
   }
 }
@@ -1769,27 +1925,56 @@ impl Store for ServedView<'_> {
   }
 
   fn cached_stream_caches(&self) -> Option<CachedStreamCaches> {
-    let (key, _) = self.stream_cache?;
-    let hit = STREAM_CACHE_MEMO.with(|cell| {
+    let key = self.stream_cache.key(self.inner.count());
+    STREAM_CACHE_MEMO.with(|cell| {
       cell
         .try_borrow_mut()
         .ok()
         .and_then(|mut memo| memo.get(&key))
-    });
-    note_stream_cache_lookup(hit.is_some());
-    hit
+    })
   }
 
   fn stream_cache_capture_cap(&self) -> u64 {
-    self
-      .stream_cache
-      .map_or(0, |(_, cap)| u64::try_from(cap).unwrap_or(u64::MAX))
+    u64::try_from(self.stream_cache.cap).unwrap_or(u64::MAX)
+  }
+
+  fn note_stream_cache_result(&self, hit: bool) {
+    note_stream_cache_lookup(hit);
+  }
+
+  fn try_claim_stream_cache_capture(&self, bytes: u64) -> bool {
+    let slot = self.stream_cache.claim_slot();
+    if slot.get().is_some() {
+      return false;
+    }
+    let key = self.stream_cache.key(self.inner.count());
+    let claimed = STREAM_CACHE_MEMO.with(|cell| {
+      cell
+        .try_borrow_mut()
+        .ok()
+        .is_some_and(|mut memo| memo.try_claim(key, bytes, self.stream_cache.cap))
+    });
+    if claimed {
+      slot.set(Some(key));
+    }
+    claimed
+  }
+
+  fn abort_stream_cache_capture(&self) {
+    if let Some(claim) = self.stream_cache.claim_slot().take() {
+      release_stream_cache_claim(&claim);
+    }
   }
 
   fn save_stream_caches(&self, cached: CachedStreamCaches) {
-    let Some((key, cap)) = self.stream_cache else {
+    if let Some(claim) = self.stream_cache.claim_slot().take() {
+      release_stream_cache_claim(&claim);
+    }
+    if !self.stream_cache.is_current_stamp {
       return;
-    };
+    }
+    let key = self.stream_cache.key(self.inner.count());
+    let cap = self.stream_cache.cap;
     STREAM_CACHE_MEMO.with(|cell| {
       if let Ok(mut memo) = cell.try_borrow_mut() {
         memo.put(key, cached, cap);
@@ -1838,7 +2023,8 @@ fn lend_served_held_in<R>(
 ) -> Option<R> {
   let stamp = generation.stamp?;
   let made = super::lent_state(state, |state| {
-    let (content, _) = state.vcs_stores.mercurial_ref(generation.id)?;
+    let (content, store) = state.vcs_stores.mercurial_ref(generation.id)?;
+    let is_current_stamp = (store.generation, store.index.stamp()) == stamp;
     let fork = state
       .vcs_stores
       .hg_forks
@@ -1847,14 +2033,23 @@ fn lend_served_held_in<R>(
       .find(|fork| fork.stamp == stamp)?;
     let read = generation.register.state();
     let inner = Indexed::new(&fork.index, content, read, (step_copy(state), room)).ok()?;
-    let context = stream_cache_context(
-      state,
-      (generation.id, stamp),
-      &generation.register,
-      (&fork.index, content),
-      &inner,
-    );
-    let view = ServedView::with_stream_cache(inner, context);
+    let view = ServedView {
+      inner,
+      stream_cache: LazyStreamCache {
+        namespace: crate::vcs_http::hg_cache::daemon_namespace(state),
+        repository: generation.id,
+        stamp,
+        is_current_stamp,
+        register: &generation.register,
+        index: &fork.index,
+        content,
+        cap: crate::vcs_http::hg_cache::small_cache_cap_bytes(state),
+        held_key: Some(&generation.stream_cache_key),
+        held_claim: Some(&generation.stream_capture_claim),
+        local_key: Cell::new(None),
+        local_claim: Cell::new(None),
+      },
+    };
     let stepped = step(&view, room);
     Some((stepped, view.inner.lends()))
   });
@@ -1886,14 +2081,23 @@ fn lend_served_in<R>(
     let read = register.state();
     let inner = Indexed::new(&store.index, content, read, (step_copy(state), room)).ok()?;
     let stamp = (store.generation, store.index.stamp());
-    let context = stream_cache_context(
-      state,
-      (id, stamp),
-      &register,
-      (&store.index, content),
-      &inner,
-    );
-    let view = ServedView::with_stream_cache(inner, context);
+    let view = ServedView {
+      inner,
+      stream_cache: LazyStreamCache {
+        namespace: crate::vcs_http::hg_cache::daemon_namespace(state),
+        repository: id,
+        stamp,
+        is_current_stamp: true,
+        register: &register,
+        index: &store.index,
+        content,
+        cap: crate::vcs_http::hg_cache::small_cache_cap_bytes(state),
+        held_key: None,
+        held_claim: None,
+        local_key: Cell::new(None),
+        local_claim: Cell::new(None),
+      },
+    };
     Some(step(&view, room))
   });
   flush_stream_cache_counts(state);
@@ -1916,8 +2120,9 @@ mod cache_memo_tests {
   use slates_ipc::protocol::{ObjectFormat as WireFormat, ReplyBody, RequestBody, VcsTool};
 
   use super::{
-    STREAM_CACHE_HITS, STREAM_CACHE_MEMO, STREAM_CACHE_MISSES, ServedViews, StreamCacheKey,
-    StreamCacheMemo, TipLogEntry, cached_manifest_text_by_node, replace_repo_tip_logs,
+    CachedTipLog, STREAM_CACHE_HITS, STREAM_CACHE_MEMO, STREAM_CACHE_MISSES, ServedViews,
+    StreamCacheKey, StreamCacheMemo, TIP_LOG_CACHE, TIP_LOG_CACHE_HITS, TipLogCache, TipLogEntry,
+    cached_manifest_text_by_node, replace_repo_tip_logs,
   };
   use crate::repository::svn_commit::tests::on;
   use crate::state::ShardState;
@@ -2170,17 +2375,20 @@ mod cache_memo_tests {
         Some(slates_hg::push::Outcome::Accepted(_))
       ));
       let _ = run_stream2(id).await;
-      let snapshot = STREAM_CACHE_MEMO.with(|cell| {
+      let mut snapshot = STREAM_CACHE_MEMO.with(|cell| {
         cell
           .borrow()
           .entries
           .iter()
-          .find(|(key, _)| key.repository == id)
-          .map(|(_, cached)| cached.clone())
+          .find(|entry| entry.key.repository == id)
+          .map(|entry| entry.value.clone())
           .expect("captured snapshot")
       });
+      snapshot.shrink_to_fit();
       let snap_bytes = usize::try_from(snapshot.byte_len()).expect("size");
+      let entry_bytes = StreamCacheMemo::entry_bytes(&snapshot);
       assert!(snap_bytes > 0);
+      assert!(entry_bytes > snap_bytes);
       let key_for = |byte: u8| StreamCacheKey {
         namespace: 1,
         repository: RepositoryId { bytes: [byte; 16] },
@@ -2192,22 +2400,319 @@ mod cache_memo_tests {
       };
       let (key_a, key_b) = (key_for(1), key_for(2));
       let mut memo = StreamCacheMemo::default();
-      memo.put(key_a, snapshot.clone(), snap_bytes.saturating_sub(1));
+      memo.put(key_a, snapshot.clone(), entry_bytes.saturating_sub(1));
       assert!(
         memo.get(&key_a).is_none(),
         "oversized entry must not be stored"
       );
       assert_eq!(memo.bytes, 0);
 
-      memo.put(key_a, snapshot.clone(), snap_bytes);
+      memo.put(key_a, snapshot.clone(), entry_bytes);
       assert!(memo.get(&key_a).is_some());
-      memo.put(key_b, snapshot, snap_bytes);
+      memo.put(key_b, snapshot, entry_bytes);
       assert!(
         memo.get(&key_a).is_none(),
         "LRU entry must be evicted at cap"
       );
       assert!(memo.get(&key_b).is_some());
-      assert_eq!(memo.bytes, snap_bytes);
+      assert_eq!(memo.bytes, entry_bytes);
+    });
+  }
+
+  /// Drives `stream2` with explicit `begin_budget` on `id`, returning wire bytes.
+  async fn run_stream2_with_budget(id: RepositoryId, begin_budget: u64) -> Vec<u8> {
+    let mut stores = ServedViews;
+    let mut hold_room = Admission::new(1 << 24);
+    let hold = stores.hold(id, &mut hold_room).expect("hold generation");
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+      cg: Some(b"0"),
+      stream: Some(b"1"),
+      ..Default::default()
+    };
+    let mut begin_room = Admission::new(begin_budget);
+    let mut answer = stores
+      .lend_held(&hold, &mut begin_room, |view, room| {
+        Answering::begin(view, &asked, room)
+      })
+      .expect("lent begin")
+      .expect("stream2 begin");
+    let mut wire = Vec::new();
+    loop {
+      while answer.wants().is_some() {
+        let mut wants = AnswerWants(&mut answer);
+        assert!(stores.answer_wants((&hold, id, 1 << 20), &mut wants).await);
+      }
+      let mut step_room = Admission::new(1 << 22);
+      let more = stores
+        .lend_held(&hold, &mut step_room, |view, room| {
+          answer.step(view, room, &mut wire)
+        })
+        .expect("lent step")
+        .expect("stream2 step");
+      if !more {
+        break;
+      }
+    }
+    wire
+  }
+
+  /// Distinct static file paths for linear test histories (each commit adds a fresh path).
+  const LINEAR_PATHS: [&str; 64] = [
+    "f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f08", "f09", "f10", "f11", "f12",
+    "f13", "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25",
+    "f26", "f27", "f28", "f29", "f30", "f31", "f32", "f33", "f34", "f35", "f36", "f37", "f38",
+    "f39", "f40", "f41", "f42", "f43", "f44", "f45", "f46", "f47", "f48", "f49", "f50", "f51",
+    "f52", "f53", "f54", "f55", "f56", "f57", "f58", "f59", "f60", "f61", "f62", "f63",
+  ];
+
+  /// Builds a bundle containing a linear chain of `count` commits (`<= 64`) for stream-cache tests.
+  fn linear_commits_bundle(count: usize) -> Vec<u8> {
+    let refs: Vec<_> = LINEAR_PATHS
+      .iter()
+      .take(count)
+      .enumerate()
+      .map(|(idx, &path)| (path, path, path.as_bytes(), idx.checked_sub(1), "default"))
+      .collect();
+    let made = crate::repository::hg_push::tests::history_of(&refs);
+    let indices: Vec<usize> = (0..refs.len()).collect();
+    crate::vcs_http::daemon_edge_tests::history_bundle(&made, &indices)
+  }
+
+  /// Creates a Mercurial repo with a linear chain of `count` commits for stream-cache tests.
+  async fn repo_with_commits(name: &str, count: usize) -> (Principal, RepositoryId) {
+    let push_bytes = linear_commits_bundle(count);
+    let owner = Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 1234,
+    };
+    let id = crate::test_store::created(
+      &owner,
+      (
+        name,
+        VcsTool::Mercurial,
+        WireFormat::Sha1,
+        "branch:default:0",
+      ),
+    )
+    .await
+    .0;
+    let force = slates_hg::push::check::HeadsArgument::Force;
+    let mut push_room = Admission::new(1 << 24);
+    let pushed =
+      crate::repository::hg_push::unbundle(id, (&owner, &force, &push_bytes), &mut push_room).await;
+    assert!(matches!(
+      pushed,
+      Some(slates_hg::push::Outcome::Accepted(_))
+    ));
+    (owner, id)
+  }
+
+  /// Verifies two concurrent cold `stream2` clones deduplicate capture to one in-flight claim,
+  /// dropping the first releases its claim on `Generation::drop`, and returns the exact uncached
+  /// `Answering::begin` admission spend (without capture).
+  fn verify_concurrent_dedup_and_plan_spend(
+    stores: &mut ServedViews,
+    id: RepositoryId,
+    asked: &Asked<'_>,
+  ) -> u64 {
+    let mut room_a = Admission::new(1 << 24);
+    let mut room_b = Admission::new(1 << 24);
+    let hold_a = stores.hold(id, &mut room_a).expect("hold a");
+    let hold_b = stores.hold(id, &mut room_b).expect("hold b");
+    let _ans_a = stores
+      .lend_held(&hold_a, &mut room_a, |view, r| {
+        Answering::begin(view, asked, r)
+      })
+      .expect("lent a")
+      .expect("begin a");
+    assert!(hold_a.stream_capture_claim.get().is_some());
+    let before_b = room_b.left();
+    let _ans_b = stores
+      .lend_held(&hold_b, &mut room_b, |view, r| {
+        Answering::begin(view, asked, r)
+      })
+      .expect("lent b")
+      .expect("begin b");
+    let plan_only_spent = before_b.saturating_sub(room_b.left());
+    assert!(
+      hold_b.stream_capture_claim.get().is_none(),
+      "second concurrent cold clone must be deduplicated"
+    );
+    drop(_ans_a);
+    drop(hold_a);
+    drop(_ans_b);
+    drop(hold_b);
+    STREAM_CACHE_MEMO.with(|cell| {
+      let memo = cell.borrow();
+      assert!(memo.in_flight.is_empty());
+      assert_eq!(memo.in_flight_bytes, 0);
+    });
+    plan_only_spent
+  }
+
+  /// Blocker #3 + P3 behavioral test: verifies (a) tight-admission `stream2` hitting an existing
+  /// `STREAM_CACHE_MEMO` snapshot refuses `from_cached` cleanly WITHOUT counting a false
+  /// `STREAM_CACHE_HITS` and WITHOUT re-capturing; (b) two concurrent cold `stream2` clones
+  /// deduplicate capture to 1 active in-flight claim and dropping the first clone releases its
+  /// claim on `Generation::drop`; (c) non-`stream2` lends never eagerly compute `StreamCacheKey`.
+  #[test]
+  fn hg_stream_cache_tight_admission_and_concurrent_capture_dedup_and_lazy_key() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (_, id) = repo_with_commits("hg-stream-dedup", 64).await;
+      let mut stores = ServedViews;
+
+      // Non-stream2 held lend must leave `stream_cache_key` lazily uncomputed.
+      let mut room = Admission::new(1 << 24);
+      let hold_lazy = stores.hold(id, &mut room).expect("hold");
+      let count = stores
+        .lend_held(&hold_lazy, &mut room, |view, _| {
+          slates_hg::serve::Repository::count(view)
+        })
+        .expect("lend count");
+      assert_eq!(count, 64);
+      assert!(hold_lazy.stream_cache_key.get().is_none());
+      drop(hold_lazy);
+
+      let asked = Asked {
+        bundlecaps: b"HG20,bundle2=HG20%0Abookmarks%0Astream%3Dv2%0A",
+        cg: Some(b"0"),
+        stream: Some(b"1"),
+        ..Default::default()
+      };
+      let plan_only_spent = verify_concurrent_dedup_and_plan_spend(&mut stores, id, &asked);
+
+      // Prime the cache with a generous-budget clone, then run with a tight begin budget where
+      // `from_cached` fails `PastAdmission` while `StreamCaches::plan` still fits.
+      let baseline = run_stream2(id).await;
+      let before = on(|state| {
+        (
+          counter(state, STREAM_CACHE_HITS),
+          counter(state, STREAM_CACHE_MISSES),
+        )
+      });
+      let tight = run_stream2_with_budget(id, plan_only_spent.saturating_add(64)).await;
+      assert_eq!(tight, baseline);
+      let after = on(|state| {
+        (
+          counter(state, STREAM_CACHE_HITS),
+          counter(state, STREAM_CACHE_MISSES),
+        )
+      });
+      assert_eq!(
+        after.0, before.0,
+        "from_cached PastAdmission refusal must NOT increment STREAM_CACHE_HITS"
+      );
+      assert_eq!(after.1, before.1.saturating_add(1));
+    });
+  }
+
+  /// P3 behavioral test: verifies (a) `TipLogCache` charges struct + capacity overhead so 0-byte
+  /// committed manifests cannot bypass eviction or grow unbounded (including at `cap = 0`);
+  /// (b) `hg_cache::invalidate_repo` evicts both `TIP_LOG_CACHE` and `STREAM_CACHE_MEMO`;
+  /// (c) live `ServedViews::push` preserves freshly warmed `TIP_LOG_CACHE` for incremental pushes
+  /// while invalidating `STREAM_CACHE_MEMO`.
+  #[test]
+  fn hg_tip_log_cache_bounds_zero_byte_manifests_and_invalidates_on_repo_eviction() {
+    let mut cache = TipLogCache::default();
+    let entry_size = core::mem::size_of::<CachedTipLog>();
+    let zero_entries = |count: usize| -> Vec<TipLogEntry> {
+      (0..count)
+        .map(|idx| {
+          let mut id = [0_u8; 32];
+          id[..8].copy_from_slice(&idx.to_le_bytes());
+          TipLogEntry {
+            manifest_node: None,
+            identity: id,
+            text: Vec::new(),
+          }
+        })
+        .collect()
+    };
+    cache.replace_repo((1, 1), zero_entries(8), 0);
+    assert!(
+      cache.entries.is_empty(),
+      "cap=0 must store zero 0-byte entries"
+    );
+    assert_eq!(cache.bytes, 0);
+
+    let two_cap = entry_size.saturating_mul(2);
+    cache.replace_repo((1, 1), zero_entries(10), two_cap);
+    assert_eq!(
+      cache.entries.len(),
+      2,
+      "0-byte entries must evict at struct cap"
+    );
+    assert_eq!(cache.bytes, two_cap);
+
+    // Replacing with an empty vec must clear old entries.
+    cache.replace_repo((1, 1), Vec::new(), two_cap);
+    assert!(cache.entries.is_empty());
+    assert_eq!(cache.bytes, 0);
+
+    // End-to-end invalidation & live ServedViews::push preservation test.
+    let commits = [
+      ("a.txt", "c0", b"base-0".as_slice(), None, "default"),
+      ("b.txt", "c1", b"inc-0".as_slice(), Some(0), "default"),
+    ];
+    let made = crate::repository::hg_push::tests::history_of(&commits);
+    let initial = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[0]);
+    let inc = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[1]);
+
+    crate::test_store::run_on_stored_shard(move || async move {
+      let owner = Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let id = crate::test_store::created(
+        &owner,
+        (
+          "hg-invalidation-test",
+          VcsTool::Mercurial,
+          WireFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+      let force = slates_hg::push::check::HeadsArgument::Force;
+      let mut push_room = Admission::new(1 << 24);
+      let mut stores = ServedViews;
+      let first = stores
+        .push(id, (&owner, &force, &initial), &mut push_room)
+        .await;
+      assert!(matches!(first, Some(slates_hg::push::Outcome::Accepted(_))));
+      let _ = run_stream2(id).await;
+      let hits_before = on(|state| counter(state, TIP_LOG_CACHE_HITS));
+      let second = stores
+        .push(id, (&owner, &force, &inc), &mut push_room)
+        .await;
+      assert!(matches!(
+        second,
+        Some(slates_hg::push::Outcome::Accepted(_))
+      ));
+      let hits_after = on(|state| counter(state, TIP_LOG_CACHE_HITS));
+      assert!(
+        hits_after > hits_before,
+        "ServedViews::push must preserve warmed TIP_LOG_CACHE for incremental push"
+      );
+
+      // Populating stream2 cache and then calling hg_cache::invalidate_repo must evict both caches.
+      let _ = run_stream2(id).await;
+      crate::vcs_http::hg_cache::invalidate_repo(id);
+      let repo_u128 = u128::from_be_bytes(id.bytes);
+      STREAM_CACHE_MEMO.with(|cell| {
+        assert!(!cell.borrow().entries.iter().any(|e| e.key.repository == id));
+      });
+      TIP_LOG_CACHE.with(|cell| {
+        assert!(
+          !cell
+            .borrow()
+            .entries
+            .iter()
+            .any(|e| e.repository == repo_u128)
+        );
+      });
     });
   }
 
