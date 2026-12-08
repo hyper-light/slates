@@ -517,6 +517,10 @@ fn admitted<P>(
     door: &mut None,
     // The policy's check alone judges nothing ahead.
     ahead: &mut super::JudgedAhead::new(),
+    non_atomic_batch: &mut super::NonAtomicBatch::default(),
+    policy_checked: &mut None,
+    create_prepared: &mut None,
+    last_df_clean: core::cell::RefCell::new(None),
     waits: &push.waits,
   };
   judge.admitted(command).is_ok()

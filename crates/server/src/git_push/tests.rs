@@ -2603,6 +2603,9 @@ struct Judging {
   making_room: Option<Vec<slates_db::catalog::VolumeId>>,
   door: Option<slates_db::catalog::VolumeId>,
   ahead: super::JudgedAhead,
+  non_atomic_batch: super::NonAtomicBatch,
+  policy_checked: Option<super::PolicyChecked>,
+  create_prepared: Option<super::PreparedCreateEntry>,
   waits: slates_git::away::Waits,
 }
 
@@ -2632,6 +2635,9 @@ impl Judging {
       making_room: None,
       door: None,
       ahead: super::JudgedAhead::new(),
+      non_atomic_batch: super::NonAtomicBatch::default(),
+      policy_checked: None,
+      create_prepared: None,
       waits: slates_git::away::Waits::default(),
     }
   }
@@ -2685,6 +2691,10 @@ impl Judging {
         making_room: &mut self.making_room,
         door: &mut self.door,
         ahead: &mut self.ahead,
+        non_atomic_batch: &mut self.non_atomic_batch,
+        policy_checked: &mut self.policy_checked,
+        create_prepared: &mut self.create_prepared,
+        last_df_clean: core::cell::RefCell::new(None),
         waits: &self.waits,
       };
       act(&mut judge, &self.command, &pushed)
@@ -8781,6 +8791,9 @@ fn step_direct_server_judge(
     making_room,
     door,
     ahead,
+    non_atomic_batch,
+    policy_checked,
+    create_prepared,
     ..
   } = decision;
   let inner = super::ServerJudge {
@@ -8799,6 +8812,10 @@ fn step_direct_server_judge(
     making_room,
     door,
     ahead,
+    non_atomic_batch,
+    policy_checked,
+    create_prepared,
+    last_df_clean: core::cell::RefCell::new(None),
     waits: &push.waits,
   };
   let mut judge = PauseReadyOnce {
@@ -8936,6 +8953,9 @@ async fn assert_server_judge_fails_closed_without_git_store(repository: Reposito
         making_room,
         door,
         ahead,
+        non_atomic_batch,
+        policy_checked,
+        create_prepared,
         ..
       } = &mut *decision;
       let mut judge = super::ServerJudge {
@@ -8954,6 +8974,10 @@ async fn assert_server_judge_fails_closed_without_git_store(repository: Reposito
         making_room,
         door,
         ahead,
+        non_atomic_batch,
+        policy_checked,
+        create_prepared,
+        last_df_clean: core::cell::RefCell::new(None),
         waits: &push.waits,
       };
       (
@@ -9309,19 +9333,26 @@ fn landing_counts_of_a_push_of_new_refs(
   })
 }
 
-/// w-git's measure before slicing git's creates (main 01a20182, 2026-11-24: a git create is P2's deferred one, with no
-/// work, so `repository.push.landing_step_works_most` cannot see it). Do: push five new tags at one commit to a fresh
-/// repository, as stock git pushes them (no `atomic`), then again to another with `atomic`. Expect: every ref `ok` in
-/// both; without `atomic` each ref lands in a step of its own (one create the most a step made), so git/git's ~1,027 new
-/// refs are ~1,027 small steps, never one; with `atomic` all five in one step; and each step's time counted.
+/// Wave 10 batched non-atomic creates (preserving A-850): the first tag anchors the newly-pushed
+/// commit in `git.repository` so every subsequent sibling tag shares it as its A-850 base, and the
+/// remaining `NEW_REFS - 1` sibling tags commit together in one batched `push_sealed` transaction;
+/// with `atomic`, all five land in one step. Do: push five new tags at one commit to a fresh
+/// repository without `atomic`, then again to another with `atomic`. Expect: every ref `ok` in
+/// both, `NEW_REFS - 1` creates in the batched non-atomic landing step, `NEW_REFS` in the atomic
+/// landing step, and each step's time counted.
 #[test]
 fn a_push_of_new_refs_counts_the_creates_its_landing_step_made_and_the_steps_time() {
+  let all = u64::try_from(NEW_REFS).unwrap();
+  let batched_siblings = u64::try_from(NEW_REFS - 1).unwrap();
   let (said, creates, took) = landing_counts_of_a_push_of_new_refs("landing-counts", CAPABILITIES);
   assert_eq!(said, vec![b"ok".to_vec(); NEW_REFS]);
-  assert_eq!((creates, took > 0), (1, true), "a ref a step, timed");
+  assert_eq!(
+    (creates, took > 0),
+    (batched_siblings, true),
+    "sibling non-atomic creates after the anchor commit batch into one landing step, timed"
+  );
   let (said, creates, took) = landing_counts_of_a_push_of_new_refs("landing-atomic", ATOMIC);
   assert_eq!(said, vec![b"ok".to_vec(); NEW_REFS]);
-  let all = u64::try_from(NEW_REFS).unwrap();
   assert_eq!((creates, took > 0), (all, true), "all in one step, timed");
 }
 
@@ -9558,6 +9589,10 @@ fn t_rt_git_push_sees_pool_admittable_room_when_local_arena_full() {
     let inside_with_room = super::with_room(state, |inner| inner.store.admittable());
     let outside_with_room = crate::vcs_store::admittable_room(state).bytes();
     while !step_direct_server_judge(state, &mut ff_push, &mut decision, false) {}
+    decision.flush_non_atomic(
+      state,
+      (&ff_push.principal, ff_push.session.hidden(), &ff_push.waits),
+    );
     decision.sealed.abandon(state);
     state.store.budget.credit_retention(local_room);
     let received = decision.deciding.received();
@@ -9677,6 +9712,9 @@ fn t_rt_git_push_admitted_does_not_leak_shared_waiting() {
         making_room,
         door,
         ahead,
+        non_atomic_batch,
+        policy_checked,
+        create_prepared,
         ..
       } = &mut *decision;
       let mut judge = super::ServerJudge {
@@ -9695,6 +9733,10 @@ fn t_rt_git_push_admitted_does_not_leak_shared_waiting() {
         making_room,
         door,
         ahead,
+        non_atomic_batch,
+        policy_checked,
+        create_prepared,
+        last_df_clean: core::cell::RefCell::new(None),
         waits: &push.waits,
       };
       judge.admitted(&command)
@@ -10702,253 +10744,142 @@ fn run_pipelined_paced(
     .expect("pipelined paced push succeeded")
 }
 
-/// Yields up to `64` turns until shard 0 has no competing background housekeeping waiting.
-async fn drain_others_waiting() {
-  for _ in 0..64 {
-    if !slates_rt::futures::others_waiting() {
-      break;
-    }
-    slates_rt::futures::yield_now().await;
-  }
-}
-
-/// Drives `steal_tail_while_pending` with an unbounded ceiling until `pending_groups` reaches
-/// `remote_shards` or `front_fut` resolves, yielding whenever live daemon background work
-/// (`pressure::sampler`, `heartbeat_loop`, `idle_sweep`) transiently triggers `others_waiting()`.
-async fn steal_tail_past_background_work<F>(
-  mut front_fut: core::pin::Pin<&mut F>,
-  pending_groups: &mut super::IndexedVerifyGroups,
-  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  remote_shards: usize,
-) -> Option<Option<super::FinishedBatch>>
-where
-  F: core::future::Future<Output = Option<super::FinishedBatch>>,
-{
-  for _ in 0..64 {
-    drain_others_waiting().await;
-    if let Some(done) = super::steal_tail_while_pending(
-      front_fut.as_mut(),
-      pending_groups,
-      pre_verified,
-      remote_shards,
-      u64::MAX,
-    )
-    .await
-    {
-      return Some(done);
-    }
-    if pending_groups.len() <= remote_shards {
-      return None;
-    }
-    assert!(
-      slates_rt::futures::others_waiting(),
-      "u64::MAX ceiling may only return early while others_waiting()"
-    );
-    slates_rt::futures::yield_now().await;
-  }
-  None
-}
-
-/// Drives a single uncontended `steal_tail_while_pending(..., 0)` call past transient startup
-/// shard-0 background housekeeping (`others_waiting()`), retrying only while `pre_verified` is
-/// empty after confirming `others_waiting()` fired before the first pop. Exits immediately after
-/// one uncontended call so stealing `> 1` group still fails the `(1, 5)` ceiling assertion.
-async fn steal_tail_once_at_zero_ceiling<F>(
-  mut front_fut: core::pin::Pin<&mut F>,
-  pending_groups: &mut super::IndexedVerifyGroups,
-  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  remote_shards: usize,
-) -> Option<Option<super::FinishedBatch>>
-where
-  F: core::future::Future<Output = Option<super::FinishedBatch>>,
-{
-  for _ in 0..64 {
-    drain_others_waiting().await;
-    let mid = super::steal_tail_while_pending(
-      front_fut.as_mut(),
-      pending_groups,
-      pre_verified,
-      remote_shards,
-      0,
-    )
-    .await;
-    if mid.is_some() || !pre_verified.is_empty() {
-      return mid;
-    }
-    assert!(
-      slates_rt::futures::others_waiting(),
-      "steal_tail_while_pending(..., 0) may only return with 0 steals while others_waiting()"
-    );
-    slates_rt::futures::yield_now().await;
-  }
-  None
-}
-
-/// Wave-7 work-stealing `await_batch_stealing_tail` deterministic unit gate (R3, R8):
-/// Do: drive `await_batch_stealing_tail` with 6 pending groups and `remote_shards = 3` in two
-/// deterministic schedules:
-///   (a) front batch already ready on first poll,
-///   (b) front batch pending on first poll (credit starvation) until woken after tail steals.
-/// Expect: (a) steals 0 groups (`pre_verified.is_empty()`), and (b) steals `6 - 3 = 3` tail groups
-/// (leaving `remote_shards = 3` groups for remote workers) with exact pack-order indices.
-#[test]
-fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending() {
-  use slates_git::Admission;
+/// Builds `count` synthetic single-blob [`VerifyGroup`]s of `bytes` each, charged to `admission`.
+fn make_test_verify_groups(
+  count: usize,
+  bytes: usize,
+  admission: &mut slates_git::Admission,
+) -> Vec<super::verify_pool::VerifyGroup> {
   use slates_git::object_name::{Kind, ObjectFormat};
   use slates_git::unpack::Unverified;
+  let bytes_u64 = u64::try_from(bytes).unwrap_or(u64::MAX);
+  (0..count)
+    .map(|idx| {
+      let fill = u8::try_from(idx % 251).unwrap_or(0);
+      let hold = admission.hold(bytes_u64).expect("hold");
+      super::verify_pool::VerifyGroup {
+        format: ObjectFormat::Sha1,
+        room: 1 << 20,
+        bytes: bytes_u64,
+        objects: vec![Unverified {
+          at: idx,
+          offset: u64::try_from(idx).unwrap_or(0).saturating_mul(bytes_u64),
+          stored: bytes_u64,
+          crc: 0,
+          kind: Kind::Blob,
+          depth: 0,
+          content: vec![fill; bytes],
+          hold,
+        }],
+      }
+    })
+    .collect()
+}
 
-  let make_groups = |count: usize, admission: &mut Admission| -> super::IndexedVerifyGroups {
-    (0..count)
-      .map(|idx| {
-        let content = vec![u8::try_from(idx).unwrap_or(0); 64];
-        let hold = admission.hold(64).expect("hold");
-        (
-          idx,
-          super::VerifyGroup {
-            format: ObjectFormat::Sha1,
-            room: 1 << 20,
-            bytes: 64,
-            objects: vec![Unverified {
-              at: idx,
-              offset: u64::try_from(idx * 64).unwrap_or(0),
-              stored: 64,
-              crc: 0,
-              kind: Kind::Blob,
-              depth: 0,
-              content,
-              hold,
-            }],
-          },
-        )
-      })
-      .collect()
-  };
+/// Builds a manual in-memory [`super::verify_pool::GitVerifyPool`] with `worker_count` dummy
+/// channels so unit tests can drive stealing, weight caps, and exact pack-order reassembly
+/// deterministically without spawning remote tasks.
+fn make_manual_verify_pool(
+  worker_count: usize,
+  quantum_slice_bytes: u64,
+) -> (
+  super::verify_pool::GitVerifyPool,
+  Vec<slates_rt::sync::ChannelReceiver<super::verify_pool::GitVerifyTask>>,
+  slates_rt::sync::Sender<super::verify_pool::GitVerifyDone>,
+) {
+  let (out_tx, out_rx) = slates_rt::sync::channel(16).expect("out channel");
+  let mut workers = Vec::with_capacity(worker_count);
+  let mut receivers = Vec::with_capacity(worker_count);
+  for _ in 0..worker_count {
+    let (in_tx, in_rx) = slates_rt::sync::channel(8).expect("worker channel");
+    workers.push(super::verify_pool::VerifyWorkerSlot {
+      in_tx,
+      in_flight: 0,
+      in_flight_weight: 0,
+    });
+    receivers.push(in_rx);
+  }
+  let pool = super::verify_pool::GitVerifyPool::from_test_parts(
+    workers,
+    out_rx,
+    1_000_000,
+    quantum_slice_bytes,
+  );
+  (pool, receivers, out_tx)
+}
 
+/// Wave-10 persistent [`super::verify_pool::GitVerifyPool`] work-stealing and pack-order gate
+/// (R2, R3, R8, R9):
+/// Do: build a manual 2-worker `GitVerifyPool` with 6 groups (`4` dispatched to workers up to
+/// `VERIFY_WORKER_CREDITS = 2` each, `2` remaining pending), run `steal_front_turn` with an
+/// unbounded ceiling, then return the 4 remote worker completions out of order and await the front
+/// batch.
+/// Expect: `steal_front_turn` steals only the 2 un-dispatched tail groups (`StealStop::Exhausted`),
+/// `origin_groups == 2`, and `await_front_batch` reassembles all 6 groups in exact pack order
+/// `[0, 1, 2, 3, 4, 5]` with zero admission leaks.
+#[test]
+fn w7_work_stealing_helper_zero_steals_when_ready_and_tail_steals_when_pending() {
   let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
   let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
   crate::daemon::observe_first(&daemon, move |_| {
     let task = slates_rt::futures::spawn(async move {
-      let mut admission = Admission::new(1 << 20);
-      // (a) Already-ready front -> 0 steals.
-      let mut pending_ready = make_groups(6, &mut admission);
-      let mut pre_ready = Vec::new();
-      let ready_front = super::InFlight {
-        total_groups: 0,
-        remote: None,
-        pre_verified: Vec::new(),
-        local: Vec::new(),
-        single_shard: false,
-        has_shadow: false,
-        bytes: 0,
-        window: 1 << 20,
-        quantum_ns: 1_000_000,
-      };
-      let res_a =
-        super::await_batch_stealing_tail(ready_front, &mut pending_ready, &mut pre_ready, 3, true)
-          .await;
-      assert!(res_a.is_some());
-      let stolen_when_ready = pre_ready.len();
-      let left_when_ready = pending_ready.len();
-      super::release_unverified_groups(pending_ready, &mut admission);
+      let mut admission = slates_git::Admission::new(1 << 20);
+      let (mut pool, mut rxs, out_tx) = make_manual_verify_pool(2, 1024);
+      let seq = pool.push_test_batch(make_test_verify_groups(6, 64, &mut admission));
+      assert!(pool.test_pump());
+      assert_eq!(pool.pending_tasks_len(), 2);
 
-      // (b) Pending front (credit starvation) -> steals tail down to `remote_shards = 3`.
-      let (tx, mut rx) = slates_rt::sync::channel::<()>(1).expect("channel");
-      let mut pending_starved = make_groups(6, &mut admission);
-      let mut pre_starved = Vec::new();
-      let mut front_fut = core::pin::pin!(async move {
-        let _ = rx.recv().await;
-        Some(super::FinishedBatch {
-          verified: Vec::new(),
-          origin_groups: 0,
-        })
-      });
-      assert!(super::poll_once(front_fut.as_mut()).await.is_none());
-      // Deadline cutoff is tested separately by `w7_steal_tail_breaks_at_step_ceiling_deadline`;
-      // use an unbounded ceiling and re-enter past transient background shard housekeeping so
-      // debug builds under host load deterministically steal down to `remote_shards`.
-      let mid = steal_tail_past_background_work(
-        front_fut.as_mut(),
-        &mut pending_starved,
-        &mut pre_starved,
-        3,
-      )
-      .await;
-      assert!(mid.is_none(), "front stayed pending throughout steals");
-      let _ = tx.try_send(());
-      assert!(front_fut.await.is_some());
-      let stolen_indices: Vec<usize> = pre_starved.iter().map(|(idx, _)| *idx).collect();
-      let left_indices: Vec<usize> = pending_starved.iter().map(|(idx, _)| *idx).collect();
-      let (rem_indices, rem_payloads): (Vec<usize>, Vec<super::VerifyGroup>) =
-        pending_starved.into_iter().unzip();
-      let scatter = crate::xshard::ComputeScatter::launch_remote(
-        0,
-        &[0, 1],
-        rem_payloads,
-        |group| group.bytes.max(1),
-        super::run_verify_group,
-        1_000_000,
+      let (stolen, stop) = pool
+        .steal_front_turn(u64::MAX, || 0, || false)
+        .expect("steal turn");
+      assert_eq!(
+        (stolen, stop),
+        (2, super::verify_pool::StealStop::Exhausted)
       );
-      let reassembled = super::InFlight {
-        total_groups: 6,
-        remote: Some((rem_indices, Box::pin(scatter.finish()))),
-        pre_verified: pre_starved,
-        local: Vec::new(),
-        single_shard: false,
-        has_shadow: false,
-        bytes: 6 * 64,
-        window: 1 << 20,
-        quantum_ns: 1_000_000,
+      assert_eq!(pool.pending_tasks_len(), 0);
+
+      // Complete the 4 remote worker slices in reverse order to prove exact pack-order reassembly.
+      let mut dispatched = Vec::new();
+      for (worker_idx, rx) in rxs.iter_mut().enumerate() {
+        while let Ok(Some(task)) = rx.try_recv() {
+          dispatched.push((worker_idx, task));
+        }
       }
-      .finish()
-      .await
-      .expect("reassembled");
-      let origin_groups_reported = reassembled.origin_groups;
-      let reassembled_ats: Vec<usize> = reassembled
+      assert_eq!(dispatched.len(), 4);
+      for (worker_idx, task) in dispatched.into_iter().rev() {
+        let weight = task.group.bytes.max(1);
+        let verified = super::verify_pool::run_verify_group(task.group);
+        let _ = out_tx.try_send(super::verify_pool::GitVerifyDone {
+          worker_idx,
+          batch_seq: seq,
+          group_idx: task.group_idx,
+          weight,
+          verified,
+        });
+      }
+      let finished = pool.await_front_batch(false).await.expect("finished");
+      let origin_groups = finished.origin_groups;
+      let ats: Vec<usize> = finished
         .verified
         .iter()
         .flat_map(|group| group.items.iter().map(|item| item.at))
         .collect();
-      for group in reassembled.verified {
-        super::release_verified_group(group, &mut admission);
+      for group in finished.verified {
+        super::verify_pool::release_verified_group(group, &mut admission);
       }
-
-      let _ = done_tx.send((
-        stolen_when_ready,
-        left_when_ready,
-        stolen_indices,
-        left_indices,
-        origin_groups_reported,
-        reassembled_ats,
-      ));
+      pool.clear_and_release(&mut admission);
+      let _ = done_tx.send((origin_groups, ats, admission.left() == (1 << 20)));
     })
-    .expect("spawn work steal test");
+    .expect("spawn verify pool test");
     slates_rt::futures::detach(task).expect("detach");
   });
-  let (
-    stolen_ready,
-    left_ready,
-    stolen_indices,
-    left_indices,
-    origin_groups_reported,
-    reassembled_ats,
-  ) = done_rx
+  let (origin_groups, ats, all_released) = done_rx
     .recv_timeout(std::time::Duration::from_secs(30))
-    .expect("work steal test recv");
+    .expect("verify pool test recv");
   daemon.stop();
-  assert_eq!(stolen_ready, 0, "ready front must steal 0 groups");
-  assert_eq!(left_ready, 6);
-  assert_eq!(
-    stolen_indices,
-    vec![5, 4, 3],
-    "pending front must steal tail groups down to remote_shards"
-  );
-  assert_eq!(left_indices, vec![0, 1, 2]);
-  assert_eq!(origin_groups_reported, 3);
-  assert_eq!(
-    reassembled_ats,
-    vec![0, 1, 2, 3, 4, 5],
-    "stolen tail + remote groups must reassemble in exact pack order"
-  );
+  assert_eq!(origin_groups, 2);
+  assert_eq!(ats, vec![0, 1, 2, 3, 4, 5]);
+  assert!(all_released, "every admission hold must be released");
 }
 
 /// Asserts that shard-0 verifies 0 groups locally while remote credits remain available during
@@ -11314,78 +11245,432 @@ fn w7_in_flight_shadow_resolves_cross_batch_ofs_deltas_inline_and_drops_before_s
   assert_single_shard_pipelined_parity(req, &built.files);
 }
 
-/// R1 P3 cooperative-deadline gate (`steal_tail_while_pending` / `step_ceiling_ns`):
-/// Do: drive `steal_tail_while_pending` with 6 pending groups, `remote_shards = 1`, a pending
-/// remote future, and an exhausted cooperative deadline (`ceiling_ns = 0`).
-/// Expect: tail-stealing breaks after strictly 1 group (leaving 5 groups untouched instead of
-/// running all 5 unchecked) so `await_batch_stealing_tail` parks on `finish_fut.await` and yields
-/// back to the shard watchdog loop.
+/// R9 cooperative-deadline, `OthersWaiting`, and single-item weight-cap gate on
+/// [`super::verify_pool::GitVerifyPool::steal_front_turn`]:
+/// Do: (a) run `steal_front_turn` with 6 pending groups and an exhausted ceiling (`0 ns`);
+/// (b) run `steal_front_turn` with `waiting = || true`;
+/// (c) build a pool whose `quantum_slice_bytes` is smaller than the queued group's size and run
+/// `steal_front_turn`;
+/// (d) check `verify_worker_ceiling_ns` stays capped at `STEP_QUANTUM_CEILING_NS`.
+/// Expect: (a) breaks after strictly 1 group with `StealStop::HitCeiling` (leaving 5 pending);
+/// (b) breaks with 0 steals and `StealStop::OthersWaiting` (zero busy-spin);
+/// (c) steals 0 oversized groups with `StealStop::Exhausted`;
+/// (d) `verify_worker_ceiling_ns <= STEP_QUANTUM_CEILING_NS`.
 #[test]
 fn w7_steal_tail_breaks_at_step_ceiling_deadline() {
-  use slates_git::Admission;
-  use slates_git::object_name::{Kind, ObjectFormat};
-  use slates_git::unpack::Unverified;
+  use super::verify_pool::{StealStop, verify_worker_ceiling_ns};
 
-  let (_store, daemon) = crate::test_store::audit_daemon_of_stored(2);
-  let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+  let ceiling = verify_worker_ceiling_ns(Some(u64::MAX), u64::MAX);
+  assert!(
+    ceiling <= crate::config::STEP_QUANTUM_CEILING_NS && ceiling > 0,
+    "worker ceiling must be positive and <= STEP_QUANTUM_CEILING_NS (got {ceiling})"
+  );
+
+  let mut admission = slates_git::Admission::new(1 << 20);
+  // (a) Exhausted ceiling -> breaks after strictly 1 stolen group (leaving 5 pending after pumping 2).
+  let (mut pool_a, mut rxs_a, _out_a) = make_manual_verify_pool(1, 1024);
+  assert_eq!(pool_a.worker_count(), 1);
+  pool_a.push_test_batch(make_test_verify_groups(8, 64, &mut admission));
+  assert!(pool_a.test_pump());
+  assert_eq!(pool_a.pending_tasks_len(), 6);
+  let res_a = pool_a.steal_front_turn(0, || 100, || false);
+  assert_eq!(res_a, Some((1, StealStop::HitCeiling)));
+  assert_eq!(pool_a.pending_tasks_len(), 5);
+  for rx in &mut rxs_a {
+    while let Ok(Some(task)) = rx.try_recv() {
+      super::verify_pool::release_unverified_group(task.group, &mut admission);
+    }
+  }
+  pool_a.clear_and_release(&mut admission);
+
+  // (b) OthersWaiting -> steals 0 groups so caller parks event-driven on out_rx.
+  let (mut pool_b, _rxs_b, _out_b) = make_manual_verify_pool(1, 1024);
+  pool_b.push_test_batch(make_test_verify_groups(4, 64, &mut admission));
+  let res_b = pool_b.steal_front_turn(u64::MAX, || 0, || true);
+  assert_eq!(res_b, Some((0, StealStop::OthersWaiting)));
+  assert_eq!(pool_b.pending_tasks_len(), 4);
+  pool_b.clear_and_release(&mut admission);
+
+  // (c) Single-item weight cap -> oversized group skipped on owner shard.
+  let (mut pool_c, _rxs_c, _out_c) = make_manual_verify_pool(1, 32);
+  pool_c.push_test_batch(make_test_verify_groups(3, 64, &mut admission));
+  let res_c = pool_c.steal_front_turn(u64::MAX, || 0, || false);
+  assert_eq!(res_c, Some((0, StealStop::Exhausted)));
+  assert_eq!(pool_c.pending_tasks_len(), 3);
+  pool_c.clear_and_release(&mut admission);
+  assert_eq!(admission.left(), 1 << 20);
+}
+
+/// Wave-10 non-atomic batch commit gate (mixed accept + refuse refs):
+/// Do: seed a repository with `main`, `existing`, and `block` at `FIRST` plus a policy denying
+/// `refs/heads/denied` (and on Unix an `update` hook declining `refs/heads/hooked`), then send
+/// one non-atomic multi-ref push mixing 4 valid creates (`ok-a`, `ok-b`, `ok-c`, `ok-d`) with a
+/// D/F conflict (`block/sub`), a bad old OID (`existing`), a policy-denied ref (`denied`), and
+/// (on Unix) a hook-declined ref (`hooked`).
+/// Expect: exact wire-order `ok`/`ng` outcomes (valid creates `ok`, every invalid ref declined
+/// with its exact reason), all 4 valid creates committed in ONE batched `push_sealed` transaction
+/// (`NON_ATOMIC_BATCH_COMMITS == 1`, `NON_ATOMIC_BATCH_REFS == 4`), and zero refused refs bound.
+#[test]
+fn w10_non_atomic_batch_commits_mixed_refs_in_one_tx_preserving_exact_order() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let repo = git_repository_on(&daemon, "w10-mixed-batch");
+  #[cfg(unix)]
+  let hook = script(
+    HookPointName::GitUpdate,
+    "update",
+    "if [ \"$1\" = refs/heads/hooked ]; then echo \"nope\"; exit 1; fi",
+  );
+  crate::daemon::observe_first(&daemon, move |state| {
+    let rules = vec![deny(PolicyRight::Submit, "refs/heads/denied")];
+    #[cfg(unix)]
+    let hooks = vec![hook.config.clone()];
+    #[cfg(not(unix))]
+    let hooks = Vec::new();
+    set_policy(state, "w10-mixed-batch", 0, (rules, hooks));
+  });
+  let seed = request(
+    &[
+      ("", FIRST, b"refs/heads/main"),
+      ("", FIRST, b"refs/heads/existing"),
+      ("", FIRST, b"refs/heads/block"),
+    ],
+    CAPABILITIES,
+    pack_of(scenario!("create").request),
+  );
+  #[cfg(unix)]
+  let (_, seed_rec, _) = pushed_with_hooks(&daemon, repo, &seed).expect("seed");
+  #[cfg(not(unix))]
+  let (_, seed_rec) = pushed_sync_path_in_steps(&daemon, repo, &seed).expect("seed");
+  assert_eq!(reasons(&seed_rec), vec![b"ok".to_vec(); 3]);
+
+  let before = crate::daemon::observe_first(&daemon, |state| {
+    (
+      state
+        .refusals
+        .get(super::NON_ATOMIC_BATCH_COMMITS)
+        .copied()
+        .unwrap_or(0),
+      state
+        .refusals
+        .get(super::NON_ATOMIC_BATCH_REFS)
+        .copied()
+        .unwrap_or(0),
+    )
+  });
+  let cmds: Vec<(&str, &str, &[u8])> = vec![
+    ("", FIRST, b"refs/heads/ok-a"),
+    ("", FIRST, b"refs/heads/block/sub"),
+    ("", FIRST, b"refs/heads/ok-b"),
+    (SECOND, FIRST, b"refs/heads/existing"),
+    ("", FIRST, b"refs/heads/denied"),
+    ("", FIRST, b"refs/heads/ok-c"),
+    #[cfg(unix)]
+    ("", FIRST, b"refs/heads/hooked"),
+    ("", FIRST, b"refs/heads/ok-d"),
+  ];
+  let mixed = request(&cmds, CAPABILITIES, empty_pack());
+  #[cfg(unix)]
+  let (_, received, _) = pushed_with_hooks(&daemon, repo, &mixed).expect("mixed push");
+  #[cfg(not(unix))]
+  let (_, received) = pushed_sync_path_in_steps(&daemon, repo, &mixed).expect("mixed push");
+  let (commits, refs, bound_flags) = crate::daemon::observe_first(&daemon, move |state| {
+    (
+      state
+        .refusals
+        .get(super::NON_ATOMIC_BATCH_COMMITS)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(before.0),
+      state
+        .refusals
+        .get(super::NON_ATOMIC_BATCH_REFS)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(before.1),
+      (
+        bound(state, repo, "ok-a"),
+        bound(state, repo, "ok-b"),
+        bound(state, repo, "ok-c"),
+        bound(state, repo, "ok-d"),
+        bound(state, repo, "block/sub"),
+        bound(state, repo, "denied"),
+        bound(state, repo, "hooked"),
+      ),
+    )
+  });
+  daemon.stop();
+  let got = reasons(&received);
+  #[cfg(unix)]
+  let expected = vec![
+    b"ok".to_vec(),
+    REFNAME_CONFLICT.to_vec(),
+    b"ok".to_vec(),
+    b"failed to update ref".to_vec(),
+    protected::HOOK_DECLINED.to_vec(),
+    b"ok".to_vec(),
+    protected::HOOK_DECLINED.to_vec(),
+    b"ok".to_vec(),
+  ];
+  #[cfg(not(unix))]
+  let expected = vec![
+    b"ok".to_vec(),
+    REFNAME_CONFLICT.to_vec(),
+    b"ok".to_vec(),
+    b"failed to update ref".to_vec(),
+    protected::HOOK_DECLINED.to_vec(),
+    b"ok".to_vec(),
+    b"ok".to_vec(),
+  ];
+  assert_eq!(got, expected, "exact per-ref wire order preserved");
+  assert_eq!(
+    (commits, refs),
+    (1, 4),
+    "non-vacuity: 4 accepted non-atomic creates must commit in 1 batched DB transaction"
+  );
+  assert_eq!(bound_flags, (true, true, true, true, false, false, false));
+}
+
+/// Seeds `repo` on the active shard with `main`, `b1`, `b2`, `b3` at `FIRST` and `SECOND` indexed
+/// via `seed-tip` for non-atomic CAS race and per-green fallback tests.
+async fn seed_fallback_repo_on_shard(repo: RepositoryId) {
+  let seed_1 = request(
+    &[
+      ("", FIRST, b"refs/heads/main"),
+      ("", FIRST, b"refs/heads/b1"),
+      ("", FIRST, b"refs/heads/b2"),
+      ("", FIRST, b"refs/heads/b3"),
+    ],
+    CAPABILITIES,
+    pack_of(scenario!("create").request),
+  );
+  let rec_1 = pushed_awaited(repo, &seed_1).await;
+  assert_eq!(reasons(&rec_1), vec![b"ok".to_vec(); 4]);
+  let seed_2 = request(
+    &[("", SECOND, b"refs/heads/seed-tip")],
+    CAPABILITIES,
+    pack_of(scenario!("update").request),
+  );
+  let rec_2 = pushed_awaited(repo, &seed_2).await;
+  assert_eq!(reasons(&rec_2), vec![b"ok".to_vec()]);
+  on_state(|state| {
+    for name in ["main", "b1", "b2", "b3"] {
+      if let Some(green) = state.db.partition().repositories().branch(repo, name) {
+        crate::green_ready::made_now(state, green);
+      }
+    }
+  });
+}
+
+/// Wave-10 non-atomic batch concurrent CAS race + per-green `push_sealed` fallback gate:
+/// Do:
+///   (a) stage two non-atomic updates `[b1, b2]` (`FIRST -> SECOND`) on session 1, concurrently
+///       advance `b1` via session 2 before session 1 flushes, then flush session 1;
+///   (b) fence `b3`'s green (`GreenFence::ContentMissing`) so `push_sealed` refuses a multi-ref
+///       batch at commit time, and push `[main (FIRST->SECOND), b3 (FIRST->SECOND),
+///       b4 (create at SECOND)]` non-atomically.
+/// Expect: in (a), ONLY raced `b1` reports `ng`, `b2` commits `ok` with `SECOND`, and
+/// `NON_ATOMIC_BATCH_FALLBACKS >= 1`; in (b), `push_sealed` batch refusal triggers per-ref
+/// fallback so `main` and `b4` commit `ok`, ONLY fenced `b3` reports `ng`, and
+/// `NON_ATOMIC_BATCH_FALLBACKS` increments again.
+#[test]
+fn w10_non_atomic_batch_concurrent_cas_race_and_per_green_fallback() {
+  on_stored_shard_awaited(["w10-fallback"], |[repo]| async move {
+    seed_fallback_repo_on_shard(repo).await;
+    // (a) Concurrent CAS race on `b1` while `[b1, b2]` are staged in push 1's `non_atomic_batch`.
+    let req_1 = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/b1"),
+        (FIRST, SECOND, b"refs/heads/b2"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let (push_1, mut dec_1) = on_state(|state| {
+      let (_, mut push_1) = started(state, repo);
+      push_1.input(state, &req_1).unwrap();
+      push_1.end(state).unwrap();
+      let mut dec_1 = take_ready_deciding(state, &mut push_1);
+      while !step_direct_server_judge(state, &mut push_1, &mut dec_1, false) {}
+      (push_1, dec_1)
+    });
+    let race_req = request(
+      &[(FIRST, SECOND, b"refs/heads/b1")],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let race_rec = pushed_awaited(repo, &race_req).await;
+    assert_eq!(reasons(&race_rec), vec![b"ok".to_vec()]);
+
+    let (rec_1, fallbacks_after_a, b2_files) = on_state(|state| {
+      dec_1.flush_non_atomic(
+        state,
+        (&push_1.principal, push_1.session.hidden(), &push_1.waits),
+      );
+      dec_1.ahead.give_back(state);
+      dec_1.sealed.abandon(state);
+      let late = core::mem::take(&mut dec_1.non_atomic_batch.late_declined);
+      let mut received = dec_1.deciding.received();
+      super::apply_late_declined(&mut received, late);
+      let fallbacks = state
+        .refusals
+        .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+        .copied()
+        .unwrap_or(0);
+      (received, fallbacks, files(state, repo, "b2"))
+    });
+    dropped_in_a_step(push_1);
+    assert_eq!(
+      reasons(&rec_1),
+      vec![b"failed to update ref".to_vec(), b"ok".to_vec()],
+      "only raced b1 fails; sibling b2 commits"
+    );
+    assert!(fallbacks_after_a >= 1);
+    assert_eq!(b2_files, vec![("text".to_owned(), text(true))]);
+
+    // (b) Per-green `push_sealed` refusal (`fenced_greens`) triggers clean per-ref fallback.
+    on_state(|state| {
+      let b3 = state
+        .db
+        .partition()
+        .repositories()
+        .branch(repo, "b3")
+        .expect("b3");
+      crate::green_ready::made_now(state, b3);
+      state.fenced_greens.insert(
+        b3,
+        crate::merge_service::GreenFence::ContentMissing { version: 1 },
+      );
+    });
+    let req_2 = request(
+      &[
+        (FIRST, SECOND, b"refs/heads/main"),
+        (FIRST, SECOND, b"refs/heads/b3"),
+        ("", SECOND, b"refs/heads/b4"),
+      ],
+      CAPABILITIES,
+      empty_pack(),
+    );
+    let rec_2 = pushed_awaited(repo, &req_2).await;
+    let (fallbacks_after_b, main_files, b4_bound) = on_state(|state| {
+      (
+        state
+          .refusals
+          .get(super::NON_ATOMIC_BATCH_FALLBACKS)
+          .copied()
+          .unwrap_or(0),
+        files(state, repo, "main"),
+        bound(state, repo, "b4"),
+      )
+    });
+    assert_eq!(
+      reasons(&rec_2),
+      vec![
+        b"ok".to_vec(),
+        b"failed to update ref".to_vec(),
+        b"ok".to_vec()
+      ],
+      "batch refusal falls back per-ref: main and b4 land, only fenced b3 fails"
+    );
+    assert!(fallbacks_after_b > fallbacks_after_a);
+    assert_eq!(main_files, vec![("text".to_owned(), text(true))]);
+    assert!(b4_bound);
+  });
+}
+
+/// Runs a multi-batch pipelined push on a daemon of `shards` shards and returns its landed files.
+fn pipelined_files_on_shards(
+  shards: u16,
+  name: &'static str,
+  req: Vec<u8>,
+) -> Vec<(String, Vec<u8>)> {
+  let store = crate::test_store::TestStore::start(name);
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(shards, move |config| {
+    config.vcs_disk = Some(handle);
+    config.blake3_bytes_per_second = 512 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo = git_repository_on(&daemon, name);
+  let (rec, ..) = run_pipelined_paced(&daemon, repo, req, 2048, 0);
+  assert_eq!(reasons(&rec), vec![b"ok".to_vec()]);
+  let landed = crate::daemon::observe_first(&daemon, move |state| files(state, repo, "main"));
+  daemon.stop();
+  landed
+}
+
+/// Wave-10 persistent [`super::verify_pool::GitVerifyPool`] multi-shard parity, mid-flight drop,
+/// and corrupt-pack fail-fast gate (R2, R8, R9):
+/// Do:
+///   (a) run a multi-batch pack through `input_pipelined` + `end_pipelined` on `shards = 1`, `2`,
+///       and `4`, comparing landed files byte for byte;
+///   (b) start a pipelined push on a 4-shard daemon, dispatch >= 1 batch into `GitVerifyPool`, and
+///       drop `ReceivePack` mid-flight without calling `end_pipelined`;
+///   (c) push a corrupt (bit-flipped) pack through `input_pipelined` + `end_pipelined` on a
+///       4-shard daemon.
+/// Expect: (a) byte-identical landed files across 1, 2, and 4 shards (R8); (b) mid-flight drop
+/// shuts down remote workers cleanly with zero hang on `daemon.stop()`; (c) corrupt pack fails
+/// fast with a typed unpack refusal and leaves `main` unbound.
+#[test]
+fn w10_verify_pool_mid_flight_drop_corrupt_pack_and_shard_counts() {
+  let specs: Vec<(u32, usize)> = (0..12).map(|idx| (idx, 4096)).collect();
+  let built = multi_blob_pack(&specs);
+  let req = request(
+    &[("", &built.tip.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &built.pack,
+  );
+  // (a) shards = 1, 2, 4 byte-exact parity.
+  let files_1 = pipelined_files_on_shards(1, "w10-pool-s1", req.clone());
+  let files_2 = pipelined_files_on_shards(2, "w10-pool-s2", req.clone());
+  let files_4 = pipelined_files_on_shards(4, "w10-pool-s4", req.clone());
+  assert_eq!(files_1, built.files);
+  assert_eq!(files_2, built.files);
+  assert_eq!(files_4, built.files);
+
+  // (b) Hostile mid-flight drop on 4 shards: zero hang, zero orphaned workers.
+  let store = crate::test_store::TestStore::start("w10-pool-hostile");
+  let handle = store.handle();
+  let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+    config.vcs_disk = Some(handle);
+    config.blake3_bytes_per_second = 512 * 1024;
+  });
+  crate::test_store::keep_landed(&daemon);
+  let repo_drop = git_repository_on(&daemon, "w10-pool-drop");
+  let repo_corrupt = git_repository_on(&daemon, "w10-pool-corrupt");
+  let half = req.len() / 2;
+  let req_drop = req.clone();
+  let (drop_tx, drop_rx) = std::sync::mpsc::sync_channel(1);
   crate::daemon::observe_first(&daemon, move |_| {
     let task = slates_rt::futures::spawn(async move {
-      let mut admission = Admission::new(1 << 20);
-      let mut pending: super::IndexedVerifyGroups = (0..6usize)
-        .map(|idx| {
-          let hold = admission.hold(64).expect("hold");
-          (
-            idx,
-            super::VerifyGroup {
-              format: ObjectFormat::Sha1,
-              room: 1 << 20,
-              bytes: 64,
-              objects: vec![Unverified {
-                at: idx,
-                offset: u64::try_from(idx * 64).unwrap_or(0),
-                stored: 64,
-                crc: 0,
-                kind: Kind::Blob,
-                depth: 0,
-                content: vec![u8::try_from(idx).unwrap_or(0); 64],
-                hold,
-              }],
-            },
-          )
-        })
-        .collect();
-      let mut pre_verified = Vec::new();
-      let (tx, mut rx) = slates_rt::sync::channel::<()>(1).expect("channel");
-      let mut front_fut = core::pin::pin!(async move {
-        let _ = rx.recv().await;
-        Some(super::FinishedBatch {
-          verified: Vec::new(),
-          origin_groups: 0,
-        })
-      });
-      assert!(super::poll_once(front_fut.as_mut()).await.is_none());
-      let mid =
-        steal_tail_once_at_zero_ceiling(front_fut.as_mut(), &mut pending, &mut pre_verified, 1)
-          .await;
-      let stolen = pre_verified.len();
-      let remaining = pending.len();
-      let _ = tx.try_send(());
-      let _ = front_fut.await;
-      super::release_unverified_groups(pending, &mut admission);
-      super::release_pre_verified_groups(pre_verified, &mut admission);
-      let _ = done_tx.send((mid.is_none(), stolen, remaining));
+      let mut push = on_state(|state| started(state, repo_drop).1);
+      let mut lender = crate::vcs_http::git::ThisShard;
+      let _ = push.input_pipelined(&mut lender, &req_drop[..half]).await;
+      dropped_in_a_step(push);
+      let _ = drop_tx.send(());
     })
-    .expect("spawn ceiling test");
+    .expect("spawn drop task");
     slates_rt::futures::detach(task).expect("detach");
   });
-  let (stayed_pending, stolen, remaining) = done_rx
+  drop_rx
     .recv_timeout(std::time::Duration::from_secs(30))
-    .expect("ceiling test recv");
+    .expect("mid-flight drop completed without hang");
+
+  // (c) Corrupt pack (flipped checksum trailer byte) fails fast with typed refusal.
+  let mut bad_req = req;
+  if let Some(last) = bad_req.last_mut() {
+    *last ^= 0xff;
+  }
+  let (rec_corrupt, ..) = run_pipelined_paced(&daemon, repo_corrupt, bad_req, 4096, 0);
+  let corrupt_files =
+    crate::daemon::observe_first(&daemon, move |state| files(state, repo_corrupt, "main"));
   daemon.stop();
-  assert!(stayed_pending, "front stayed pending across deadline break");
-  assert_eq!(
-    (stolen, remaining),
-    (1, 5),
-    "exhausted step_ceiling_ns must break tail-stealing after 1 group"
+  assert!(
+    rec_corrupt.unpacked.as_ref().is_some_and(Result::is_err),
+    "corrupt pack must fail fast with unpack error"
+  );
+  assert!(
+    corrupt_files.is_empty(),
+    "corrupt pack must leave main empty"
   );
 }

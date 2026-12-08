@@ -102,7 +102,7 @@
 
 use core::convert::Infallible;
 use slates_vfs::clock::Clock as _;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use slates_db::catalog::{
   HookConfig, Principal, RepositoryId, RepositoryRecord, VcsTool, VolumeId as DbVolumeId,
@@ -141,7 +141,10 @@ mod hooks;
 pub(crate) mod intake;
 #[cfg(test)]
 pub(crate) mod tests;
+mod verify_pool;
 pub(crate) mod words;
+
+use verify_pool::{FinishedBatch, GitVerifyPool, release_verified_group};
 
 #[cfg(unix)]
 pub(crate) use hooks::{HookAnswer, HookCall};
@@ -357,32 +360,6 @@ fn compute_credit_batch_target(
   base.min(remaining).max(floor.min(remaining.max(1)))
 }
 
-/// Releases every admission hold carried by `group` without admitting its objects.
-fn release_verified_group(group: slates_git::receive::VerifiedGroup, admission: &mut Admission) {
-  for item in group.items {
-    admission.release(item.hold);
-  }
-}
-
-/// Releases every admission hold carried by unverified `groups` on pipeline teardown.
-fn release_unverified_groups(groups: Vec<(usize, VerifyGroup)>, admission: &mut Admission) {
-  for (_, group) in groups {
-    for object in group.objects {
-      admission.release(object.hold);
-    }
-  }
-}
-
-/// Releases every admission hold carried by pre-verified groups on pipeline teardown.
-fn release_pre_verified_groups(
-  groups: Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  admission: &mut Admission,
-) {
-  for (_, group) in groups {
-    release_verified_group(group, admission);
-  }
-}
-
 /// Counter: pushed commits and tags judged in `Checking::turn` from pre-parsed `PushedMeta`
 /// without re-inflating pack bytes. Format: a counter name.
 pub(crate) const PUSH_CONNECT_META_JUDGED: &str = "git_push.connect_meta_judged";
@@ -455,23 +432,17 @@ pub(crate) const PUSH_PHASE_ANSWER_PACED_NS: &str = "git_push.phase.answer_paced
 /// Format: a counter name.
 pub(crate) const PUSH_PHASE_EAGER_SETTLES: &str = "git_push.phase.eager_settles";
 
-/// One quantum-sized group of unpacked Git pack objects moved to a worker shard for parallel
-/// SHA-1DC/SHA-256 naming, BLAKE3 content hashing, strict `fsck`, commit/tag parsing, and
-/// worker-local tree-target deduplication.
-struct VerifyGroup {
-  format: slates_git::object_name::ObjectFormat,
-  room: u64,
-  bytes: u64,
-  objects: Vec<slates_git::unpack::Unverified>,
-}
+/// Counter: batched DB transactions committed for accepted non-atomic Git push refs (non-vacuity:
+/// `1` commit for `N > 1` non-atomic accepted refs when uncontended). Format: a counter name.
+pub(crate) const NON_ATOMIC_BATCH_COMMITS: &str = "git_push.non_atomic_batch_commits";
 
-/// Stateless worker entry point passed to [`crate::xshard::ComputeScatter`].
-fn run_verify_group(group: VerifyGroup) -> slates_git::receive::VerifiedGroup {
-  slates_git::receive::verify_unpacked_group(group.format, group.room, group.objects)
-}
+/// Counter: accepted non-atomic Git push refs committed through the batched `push_sealed` path.
+/// Format: a counter name.
+pub(crate) const NON_ATOMIC_BATCH_REFS: &str = "git_push.non_atomic_batch_refs";
 
-/// Pack-order indexed [`VerifyGroup`] slice used to reassemble batches in exact pack order.
-type IndexedVerifyGroups = Vec<(usize, VerifyGroup)>;
+/// Counter: batched non-atomic commits that fell back to filtering or per-ref commits due to a
+/// concurrent CAS/D/F race or per-green refusal. Format: a counter name.
+pub(crate) const NON_ATOMIC_BATCH_FALLBACKS: &str = "git_push.non_atomic_batch_fallbacks";
 
 /// Counts remote worker shards (`!= origin`) in `meta`.
 fn remote_shard_count(meta: &DispatchMeta) -> usize {
@@ -482,115 +453,9 @@ fn remote_shard_count(meta: &DispatchMeta) -> usize {
     .count()
 }
 
-/// Polls `fut` once without parking; returns `Some(output)` if already ready or `None` if pending.
-async fn poll_once<F: core::future::Future + ?Sized>(
-  mut fut: core::pin::Pin<&mut F>,
-) -> Option<F::Output> {
-  core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
-    core::task::Poll::Ready(out) => core::task::Poll::Ready(Some(out)),
-    core::task::Poll::Pending => core::task::Poll::Ready(None),
-  })
-  .await
-}
-
-/// Runs `local` verification groups cooperatively on the owner shard (1-shard R8 degeneration or
-/// sub-window final batch), yielding at the shard's step ceiling or whenever another task waits.
-async fn run_local_groups_paced(
-  local: IndexedVerifyGroups,
-  quantum_ns: u64,
-) -> Vec<(usize, slates_git::receive::VerifiedGroup)> {
-  let mut out = Vec::with_capacity(local.len());
-  if local.is_empty() {
-    return out;
-  }
-  let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum_ns);
-  let ask_ns = slates_rt::futures::wake_cost_ns()
-    .unwrap_or(quantum_ns)
-    .max(quantum_ns);
-  let mut turn_began = slates_rt::futures::now_ns();
-  let mut next_ask = turn_began.saturating_add(ask_ns);
-  for (index, group) in local {
-    out.push((index, run_verify_group(group)));
-    if ceiling_ns == 0 {
-      continue;
-    }
-    let now = slates_rt::futures::now_ns();
-    if should_yield_origin(now, turn_began, ceiling_ns, &mut next_ask, ask_ns) {
-      slates_rt::futures::yield_now().await;
-      turn_began = slates_rt::futures::now_ns();
-      next_ask = turn_began.saturating_add(ask_ns);
-    }
-  }
-  out
-}
-
-/// Evaluates cooperative yield condition for [`run_local_groups_paced`].
-fn should_yield_origin(
-  now: u64,
-  turn_began: u64,
-  ceiling_ns: u64,
-  next_ask: &mut u64,
-  ask_ns: u64,
-) -> bool {
-  if now.saturating_sub(turn_began) >= ceiling_ns {
-    return true;
-  }
-  if now < *next_ask {
-    return false;
-  }
-  let waiting = slates_rt::futures::others_waiting();
-  let after_ask = slates_rt::futures::now_ns();
-  let ask_cost = after_ask.saturating_sub(now);
-  *next_ask = after_ask.saturating_add(ask_ns.max(ask_cost));
-  waiting
-}
-
-/// Groups consecutive unpacked objects into quantum-sized [`VerifyGroup`]s (at least one object
-/// per group, bounded by `meta.group_bytes` so each group completes within one shard step quantum
-/// and deduplicates adjacent tree revisions on the worker shard).
-fn group_unverified(
-  raw: Vec<slates_git::unpack::Unverified>,
-  meta: &DispatchMeta,
-) -> Vec<VerifyGroup> {
-  let mut groups = Vec::new();
-  let mut current = Vec::new();
-  let mut current_bytes = 0u64;
-  for object in raw {
-    let size = u64::try_from(object.content.len())
-      .unwrap_or(u64::MAX)
-      .max(1);
-    if !current.is_empty() && current_bytes.saturating_add(size) > meta.group_bytes {
-      groups.push(VerifyGroup {
-        format: meta.format,
-        room: meta.room,
-        bytes: current_bytes,
-        objects: core::mem::take(&mut current),
-      });
-      current_bytes = 0;
-    }
-    current_bytes = current_bytes.saturating_add(size);
-    current.push(object);
-  }
-  if !current.is_empty() {
-    groups.push(VerifyGroup {
-      format: meta.format,
-      room: meta.room,
-      bytes: current_bytes,
-      objects: current,
-    });
-  }
-  groups
-}
-
-/// Pinned completion future for an in-flight remote verification scatter, allowing non-blocking
-/// readiness polling (`try_poll_remote`) without consuming the owning [`InFlight`] slot.
-type RemoteScatterFuture = core::pin::Pin<
-  Box<dyn core::future::Future<Output = Option<Vec<slates_git::receive::VerifiedGroup>>> + Send>,
->;
-
 /// How a verification batch is launched onto worker shards.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LaunchMode {
+pub(super) enum LaunchMode {
   /// Verified locally on the owner shard (1-shard R8 or sub-window tail).
   Local,
   /// Scattered to remote shards and drained synchronously before more unpacking (`has_shadow = false`).
@@ -600,197 +465,17 @@ enum LaunchMode {
   RemoteAsync,
 }
 
-/// Active verification batch across remote worker shards (or locally on 1 shard, R8), reassembled
-/// in exact pack order on completion.
-struct InFlight {
-  /// Total [`VerifyGroup`] count across `pre_verified`, `local`, and `remote`.
-  total_groups: usize,
-  /// Remote scatter completion future and each remote group's original pack-order index.
-  remote: Option<(Vec<usize>, RemoteScatterFuture)>,
-  /// Tail groups already verified on the owner shard while blocked waiting on an earlier batch.
-  pre_verified: Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  /// Groups kept locally when no remote shards are used (1-shard R8 or sub-window tail).
-  local: IndexedVerifyGroups,
-  /// Whether this batch ran on a single-shard daemon (no remote shards available, R8).
-  single_shard: bool,
-  /// Whether `ReceivePack::pending_batch` holds a matching FIFO shadow slot for this batch.
-  has_shadow: bool,
-  /// Uncompressed bytes held by this batch across all groups.
-  bytes: u64,
-  /// Single-window byte budget snapshotted when this batch launched.
-  window: u64,
-  /// Step quantum active when this batch launched.
-  quantum_ns: u64,
-}
-
-/// Completed [`InFlight`] batch together with non-vacuity count of owner-verified groups.
-struct FinishedBatch {
-  verified: Vec<slates_git::receive::VerifiedGroup>,
-  origin_groups: u64,
-}
-
-impl InFlight {
-  /// Polls `self.remote` once without parking when `self.local` is empty; returns
-  /// `Some(remote_done)` if already finished on remote shards, or `None` if still running or
-  /// carrying local work.
-  async fn try_poll_remote(&mut self) -> Option<Option<Vec<slates_git::receive::VerifiedGroup>>> {
-    if !self.local.is_empty() {
-      return None;
-    }
-    let (_, fut) = self.remote.as_mut()?;
-    poll_once(fut.as_mut()).await
-  }
-
-  /// Reassembles `self` once `remote_done` has already been polled to completion.
-  fn reassemble_remote(
-    self,
-    remote_done: Option<Vec<slates_git::receive::VerifiedGroup>>,
-  ) -> Option<FinishedBatch> {
-    let remote_done = remote_done?;
-    let total = self.total_groups;
-    let origin_groups = u64::try_from(self.pre_verified.len()).unwrap_or(u64::MAX);
-    let mut slots: Vec<Option<slates_git::receive::VerifiedGroup>> = Vec::with_capacity(total);
-    slots.resize_with(total, || None);
-    for (index, group) in self.pre_verified {
-      if let Some(slot) = slots.get_mut(index) {
-        *slot = Some(group);
-      }
-    }
-    if let Some((indices, _)) = self.remote {
-      for (index, group) in indices.into_iter().zip(remote_done) {
-        if let Some(slot) = slots.get_mut(index) {
-          *slot = Some(group);
-        }
-      }
-    }
-    let verified: Vec<slates_git::receive::VerifiedGroup> =
-      slots.into_iter().collect::<Option<_>>()?;
-    Some(FinishedBatch {
-      verified,
-      origin_groups,
-    })
-  }
-}
-
-/// Places indexed verified groups into their pack-order `slots`.
-fn place_verified_groups(
-  slots: &mut [Option<slates_git::receive::VerifiedGroup>],
-  groups: impl IntoIterator<Item = (usize, slates_git::receive::VerifiedGroup)>,
-) {
-  for (index, group) in groups {
-    if let Some(slot) = slots.get_mut(index) {
-      *slot = Some(group);
-    }
-  }
-}
-
-impl InFlight {
-  /// Runs any local groups (1-shard R8 or sub-window tail), awaits `self.remote`, and reassembles
-  /// every [`VerifiedGroup`] in exact original pack order.
-  async fn finish(self) -> Option<FinishedBatch> {
-    let total = self.total_groups;
-    let counted_local = usize::from(self.single_shard).saturating_mul(self.local.len());
-    let origin_groups =
-      u64::try_from(self.pre_verified.len().saturating_add(counted_local)).unwrap_or(u64::MAX);
-    let mut slots: Vec<Option<slates_git::receive::VerifiedGroup>> = Vec::with_capacity(total);
-    slots.resize_with(total, || None);
-    place_verified_groups(&mut slots, self.pre_verified);
-    place_verified_groups(
-      &mut slots,
-      run_local_groups_paced(self.local, self.quantum_ns).await,
-    );
-    if let Some((indices, fut)) = self.remote {
-      let remote_done = fut.await?;
-      place_verified_groups(&mut slots, indices.into_iter().zip(remote_done));
-    }
-    let verified: Vec<slates_git::receive::VerifiedGroup> =
-      slots.into_iter().collect::<Option<_>>()?;
-    Some(FinishedBatch {
-      verified,
-      origin_groups,
-    })
-  }
-}
-
-/// Runs one work-stealing loop over `pending_groups` while `finish_fut` remains pending on remote
-/// shards, returning `Some(done)` immediately if `finish_fut` completes mid-steal, and breaking
-/// once the shard's cooperative `ceiling_ns` deadline elapses or another task waits so the shard
-/// yields back to its watchdog loop (`finish_fut.await`) without overrunning its window.
-async fn steal_tail_while_pending<F>(
-  mut finish_fut: core::pin::Pin<&mut F>,
-  pending_groups: &mut IndexedVerifyGroups,
-  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  remote_shards: usize,
-  ceiling_ns: u64,
-) -> Option<Option<FinishedBatch>>
-where
-  F: core::future::Future<Output = Option<FinishedBatch>>,
-{
-  let began = slates_rt::futures::now_ns();
-  while pending_groups.len() > remote_shards {
-    if slates_rt::futures::others_waiting() {
-      break;
-    }
-    let Some((index, group)) = pending_groups.pop() else {
-      break;
-    };
-    pre_verified.push((index, run_verify_group(group)));
-    if let Some(done) = poll_once(finish_fut.as_mut()).await {
-      return Some(done);
-    }
-    if slates_rt::futures::now_ns().saturating_sub(began) >= ceiling_ns {
-      break;
-    }
-  }
-  None
-}
-
-/// Awaits `active` to completion while work-stealing tail [`VerifyGroup`]s from `pending_groups`
-/// ONLY when BOTH hold:
-/// (a) no readable body bytes or sibling shard work are waiting (`allow_steal && !others_waiting`),
-/// and
-/// (b) `active` is still pending on remote shards so the owner shard would otherwise park waiting
-/// for a credit to free up.
-/// Leaves at least `remote_shards` groups in `pending_groups` so remote workers never starve, and
-/// stops stealing at the shard's derived `step_ceiling_ns()` cooperative deadline.
-async fn await_batch_stealing_tail(
-  active: InFlight,
-  pending_groups: &mut IndexedVerifyGroups,
-  pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
-  remote_shards: usize,
-  allow_steal: bool,
-) -> Option<FinishedBatch> {
-  let ceiling_ns = slates_rt::futures::step_ceiling_ns().unwrap_or(active.quantum_ns);
-  let mut finish_fut = core::pin::pin!(active.finish());
-  if let Some(done) = poll_once(finish_fut.as_mut()).await {
-    return done;
-  }
-  if allow_steal
-    && remote_shards > 0
-    && let Some(done) = steal_tail_while_pending(
-      finish_fut.as_mut(),
-      pending_groups,
-      pre_verified,
-      remote_shards,
-      ceiling_ns,
-    )
-    .await
-  {
-    return done;
-  }
-  finish_fut.await
-}
-
 /// Routing and pacing context snapshot read on the owner shard before launching a scatter batch.
-struct DispatchMeta {
-  origin: u16,
-  shards: Vec<u16>,
-  quantum_ns: u64,
-  window_bytes: u64,
-  window_budget: u64,
-  group_bytes: u64,
-  format: slates_git::object_name::ObjectFormat,
-  room: u64,
+pub(super) struct DispatchMeta {
+  pub(super) origin: u16,
+  pub(super) shards: Vec<u16>,
+  pub(super) quantum_ns: u64,
+  pub(super) quantum_slice_bytes: u64,
+  pub(super) window_bytes: u64,
+  pub(super) window_budget: u64,
+  pub(super) group_bytes: u64,
+  pub(super) format: slates_git::object_name::ObjectFormat,
+  pub(super) room: u64,
 }
 
 /// Result of one synchronous deferred-unpack step on the owner shard.
@@ -854,9 +539,9 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// Unpacked-but-unnamed objects buffered on the owner shard until the batch reaches the derived
   /// scatter target or the pack ends.
   pending_batch: slates_git::unpack::DeferredBatch,
-  /// Active verification batches in flight across remote shards (FIFO pack order, bounded by
-  /// derived credit limit and single-window budget).
-  in_flight: VecDeque<InFlight>,
+  /// Persistent per-push multi-shard verification pool holding in-flight batches in strict FIFO
+  /// pack order (bounded by derived credit limit and single-window budget).
+  verify_pool: GitVerifyPool,
   /// Maximum simultaneous `in_flight.bytes + pending_batch.bytes()` observed across pipelined
   /// intake and delta resolution (test non-vacuity and memory-bound assertion).
   #[cfg(test)]
@@ -977,6 +662,15 @@ struct DecidingPush {
   door: Option<DbVolumeId>,
   /// Its updates judged ahead of their landings ([`JudgedAhead`]).
   ahead: JudgedAhead,
+  /// Staged accepted commands of a non-atomic push committed together in one `push_sealed` DB
+  /// transaction when uncontended (with deterministic CAS/D/F fallback).
+  non_atomic_batch: NonAtomicBatch,
+  /// Cached single-step policy verdict from `ServerJudge::policy_ready`, consumed immediately by
+  /// `ServerJudge::admitted` in the same synchronous shard step.
+  policy_checked: Option<PolicyChecked>,
+  /// Cached single-step create verdict from `ServerJudge::build_turn`, consumed immediately by
+  /// `ServerJudge::verdict` in the same synchronous shard step.
+  create_prepared: Option<PreparedCreateEntry>,
   /// The push's names homed in the region before its record names them (A-724 piece 8c, [`Homing`]).
   homing: Homing,
   /// The push's hooks, `post-receive` due once it is decided; none where no hook runs.
@@ -1163,6 +857,47 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
   }
 }
 
+/// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
+/// store in one `with_state` borrow, updating [`LAND_BUFFER_MOST`] only when `buffer.capacity()`
+/// grows past `recorded_cap`.
+fn fill_landing_piece(
+  (identity, len): (slates_vcs::ContentId, u64),
+  at: &mut u64,
+  buffer: &mut Vec<u8>,
+  recorded_cap: &mut u64,
+) -> Result<(), slates_store::owner::OwnerError> {
+  use slates_store::store::PIECE_BYTES;
+  let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+  buffer.clear();
+  let mut cursor = *at;
+  let filled = crate::state::with_state(|state| {
+    while cursor < len && buffer.len() < PIECE_BYTES {
+      let want = PIECE_BYTES.saturating_sub(buffer.len());
+      let before = buffer.len();
+      if !crate::vcs_store::homes::held_piece_into(state, (identity, len, cursor), (want, buffer))
+        || buffer.len() == before
+      {
+        return false;
+      }
+      cursor = cursor.saturating_add(to_u64(buffer.len().saturating_sub(before)));
+    }
+    let cap = to_u64(buffer.capacity());
+    if cap > *recorded_cap {
+      state.count_max(LAND_BUFFER_MOST, cap);
+      *recorded_cap = cap;
+    }
+    true
+  })
+  .unwrap_or(false);
+  if !filled || buffer.is_empty() {
+    return Err(slates_store::owner::OwnerError::Store(
+      slates_store::store::StoreError::NotStaged,
+    ));
+  }
+  *at = cursor;
+  Ok(())
+}
+
 /// Lands `landing` through the store's sliced landing (b2b, main's order of 2026-11-26): its `Names` and then its
 /// `Payload` a piece at a time (`slates_store::store::PIECE_BYTES`), the pack's pieces read from the origin shard's
 /// content store, where it was put as it arrived, into one buffer each part hands back; then committed, answered once
@@ -1194,25 +929,9 @@ async fn landed_in_pieces(
   }
   open.section(SectionKind::Payload, len).await?;
   let mut at = 0u64;
+  let mut recorded_cap = 0u64;
   while at < len {
-    buffer.clear();
-    let filled = crate::state::with_state(|state| {
-      crate::vcs_store::homes::held_piece_into(
-        state,
-        (identity, len, at),
-        (PIECE_BYTES, &mut buffer),
-      )
-    })
-    .unwrap_or(false);
-    if !filled || buffer.is_empty() {
-      return Err(slates_store::owner::OwnerError::Store(
-        slates_store::store::StoreError::NotStaged,
-      ));
-    }
-    at = at.saturating_add(to_u64(buffer.len()));
-    let _ = crate::state::with_state(|state| {
-      state.count_max(LAND_BUFFER_MOST, to_u64(buffer.capacity()));
-    });
+    fill_landing_piece((identity, len), &mut at, &mut buffer, &mut recorded_cap)?;
     buffer = open.part(buffer).await?;
   }
   open.commit().await
@@ -1333,7 +1052,7 @@ impl<P> ReceivePack<P> {
       unadmitted: None,
       refusal_names: None,
       pending_batch: slates_git::unpack::DeferredBatch::default(),
-      in_flight: VecDeque::new(),
+      verify_pool: GitVerifyPool::default(),
       #[cfg(test)]
       peak_pipeline_bytes: 0,
       deferred_error: None,
@@ -1369,21 +1088,16 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// Drops every in-flight batch and releases all buffered admission holds on fatal error.
+  /// Drops every in-flight batch, shuts down persistent verify workers, and releases all buffered
+  /// admission holds on fatal error.
   fn clear_pipeline(&mut self) {
-    while let Some(active) = self.in_flight.pop_front() {
-      release_pre_verified_groups(active.pre_verified, &mut self.admission);
-      release_unverified_groups(active.local, &mut self.admission);
-    }
+    self.verify_pool.clear_and_release(&mut self.admission);
     self.pending_batch.release_all(&mut self.admission);
   }
 
   /// Total uncompressed bytes currently held across all in-flight pipeline batches (primary copies).
   fn in_flight_bytes(&self) -> u64 {
-    self
-      .in_flight
-      .iter()
-      .fold(0u64, |acc, active| acc.saturating_add(active.bytes))
+    self.verify_pool.in_flight_bytes()
   }
 
   /// Total live bytes committed to in-flight pipeline batches across both primary worker batches
@@ -1402,11 +1116,11 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
   ) -> Option<()> {
     if self
-      .in_flight
-      .front()
-      .is_some_and(|first| self.in_flight_total_bytes() >= first.window)
+      .verify_pool
+      .front_window()
+      .is_some_and(|window| self.in_flight_total_bytes() >= window)
     {
-      self.flush_all_in_flight(lender).await?;
+      self.flush_all_in_flight(lender, false).await?;
     }
     Some(())
   }
@@ -1457,20 +1171,6 @@ impl<P> ReceivePack<P> {
     self.queue_bytes.capacity()
   }
 
-  /// Takes `self.pending_batch` grouped into pack-order indexed [`VerifyGroup`]s alongside its
-  /// uncompressed byte total.
-  fn take_pending_groups(&mut self, meta: &DispatchMeta) -> (IndexedVerifyGroups, u64) {
-    #[cfg(test)]
-    self.record_pipeline_peak();
-    let batch_bytes = self.pending_batch.bytes();
-    let raw = self.pending_batch.take();
-    let indexed = group_unverified(raw, meta)
-      .into_iter()
-      .enumerate()
-      .collect();
-    (indexed, batch_bytes)
-  }
-
   /// Launches `self.pending_batch` (if non-empty) onto remote shards (or locally on 1 shard, R8)
   /// and drains the queue.
   async fn flush_pending_blocking<L: crate::vcs_http::git::ShardLender>(
@@ -1484,83 +1184,39 @@ impl<P> ReceivePack<P> {
       } else {
         LaunchMode::Local
       };
-      let (groups, batch_bytes) = self.take_pending_groups(meta);
-      self.launch_groups(meta, mode, (groups, Vec::new(), batch_bytes));
-      self.flush_all_in_flight(lender).await?;
+      self.launch_pending_raw(meta, mode)?;
+      self.flush_all_in_flight(lender, true).await?;
     }
     Some(())
   }
 
-  /// Drains the oldest in-flight batch while work-stealing tail groups from `pending_groups` ONLY
-  /// when `front` is still pending on remote shards and `allow_steal` holds; releases held groups
-  /// cleanly on remote shard shutdown.
-  async fn flush_front_stealing<L: crate::vcs_http::git::ShardLender>(
-    &mut self,
-    lender: &mut L,
-    pending_groups: &mut IndexedVerifyGroups,
-    pre_verified: &mut Vec<(usize, slates_git::receive::VerifiedGroup)>,
-    remote_shards: usize,
-    allow_steal: bool,
-  ) -> Option<()> {
-    #[cfg(test)]
-    if !self.in_flight.is_empty() {
-      self.record_pipeline_peak();
-    }
-    let Some(active) = self.in_flight.pop_front() else {
-      return Some(());
-    };
-    let has_shadow = active.has_shadow;
-    let window = active.window;
-    let finished = await_batch_stealing_tail(
-      active,
-      pending_groups,
-      pre_verified,
-      remote_shards,
-      allow_steal,
-    )
-    .await;
-    let Some(finished) = finished else {
-      release_unverified_groups(core::mem::take(pending_groups), &mut self.admission);
-      release_pre_verified_groups(core::mem::take(pre_verified), &mut self.admission);
-      self.pending_batch.clear_in_flight(&mut self.admission);
-      return None;
-    };
-    lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
-    self.release_settled_shadow(has_shadow, window);
-    Some(())
-  }
-
-  /// Eagerly settles every already-completed front batch from `self.in_flight` without blocking so
-  /// resolved objects become immediately visible in `Session`/`Quarantine` to subsequent
-  /// `OFS_DELTA` entries (minimizing deferred waiting deltas) while freeing pipeline memory early.
-  async fn drain_ready_in_flight<L: crate::vcs_http::git::ShardLender>(
+  /// Eagerly settles every already-completed front batch from `self.verify_pool` without blocking
+  /// so resolved objects become immediately visible in `Session`/`Quarantine` to subsequent
+  /// `OFS_DELTA` entries while freeing pipeline memory and refilling idle remote workers early.
+  fn drain_ready_in_flight<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
   ) -> Option<()> {
-    while let Some(front) = self.in_flight.front_mut() {
-      let Some(remote_done) = front.try_poll_remote().await else {
-        break;
+    loop {
+      let finished = match self.verify_pool.try_pop_ready_front() {
+        Ok(Some(finished)) => finished,
+        Ok(None) => return Some(()),
+        Err(()) => {
+          self.clear_pipeline();
+          return None;
+        }
       };
-      let Some(active) = self.in_flight.pop_front() else {
-        break;
-      };
-      let has_shadow = active.has_shadow;
-      let window = active.window;
-      let finished = active.reassemble_remote(remote_done)?;
+      let (has_shadow, window) = (finished.has_shadow, finished.window);
       lender.lend(|state| {
         state.count(PUSH_PHASE_EAGER_SETTLES, 1);
         self.settle_finished_on_shard(state, finished);
       })?;
       self.release_settled_shadow(has_shadow, window);
     }
-    Some(())
   }
 
-  /// Dispatches a full `pending_batch` using multi-credit remote pipelining with pure
-  /// work-stealing "help only when blocked" (R3, R8): launches 100% of groups to remote shards
-  /// whenever credits and window budget allow, and steals tail groups on the owner shard ONLY
-  /// when BOTH hold: `allow_steal` (no body bytes readable) AND all credits are taken while the
-  /// oldest in-flight batch is still pending on remote shards.
+  /// Dispatches a full `pending_batch` through the persistent [`GitVerifyPool`] with multi-credit
+  /// dynamic worker scheduling and bounded cooperative stealing (R3, R8, R9).
   async fn dispatch_more_batch<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1568,43 +1224,32 @@ impl<P> ReceivePack<P> {
     batch_counter: &'static str,
     allow_steal: bool,
   ) -> Option<()> {
+    self.drain_ready_in_flight(lender)?;
     let remote_shards = remote_shard_count(meta);
     if remote_shards == 0 {
-      self.flush_all_in_flight(lender).await?;
+      self.flush_all_in_flight(lender, false).await?;
       self.flush_pending_blocking(lender, meta).await?;
       return Some(());
     }
     let credits = pipeline_in_flight_credits(meta.shards.len());
-    let (mut groups, batch_bytes) = self.take_pending_groups(meta);
-    let mut pre_verified = Vec::new();
-    let count: usize = groups.iter().map(|(_, group)| group.objects.len()).sum();
+    let batch_bytes = self.pending_batch.bytes();
     let launch_cost = batch_bytes.saturating_add(
-      slates_git::unpack::DeferredBatch::shadow_footprint(count, batch_bytes),
+      slates_git::unpack::DeferredBatch::shadow_footprint(self.pending_batch.len(), batch_bytes),
     );
-    while !self.in_flight.is_empty()
-      && (self.in_flight.len() >= credits
+    while !self.verify_pool.is_empty()
+      && (self.verify_pool.in_flight_len() >= credits
         || self.in_flight_total_bytes().saturating_add(launch_cost) > meta.window_budget)
     {
-      self
-        .flush_front_stealing(
-          lender,
-          &mut groups,
-          &mut pre_verified,
-          remote_shards,
-          allow_steal,
-        )
-        .await?;
+      self.flush_front_in_flight(lender, allow_steal).await?;
     }
-    self.launch_groups(
-      meta,
-      LaunchMode::RemoteAsync,
-      (groups, pre_verified, batch_bytes),
-    );
+    self.launch_pending_raw(meta, LaunchMode::RemoteAsync)?;
     let _ = crate::state::with_state(|state| state.count(batch_counter, 1));
     Some(())
   }
 
   /// Flushes all in-flight and buffered batches at pack end and finishes deferred intake on shard.
+  /// Enqueues any final pending batch immediately before draining so remote shards start verifying
+  /// the tail concurrently with earlier in-flight batches.
   async fn finish_pipelined_pack<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1612,22 +1257,19 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
   ) -> Option<Result<bool, PushFailed>> {
     let began = slates_rt::futures::now_ns();
-    let remote_shards = remote_shard_count(meta);
-    let (mut groups, batch_bytes) = self.take_pending_groups(meta);
-    let mut pre_verified = Vec::new();
-    while !self.in_flight.is_empty() {
-      self
-        .flush_front_stealing(lender, &mut groups, &mut pre_verified, remote_shards, true)
-        .await?;
-    }
-    if !groups.is_empty() || !pre_verified.is_empty() {
-      let mode = if batch_bytes >= meta.window_bytes && remote_shards > 0 {
-        LaunchMode::RemoteSync
-      } else {
-        LaunchMode::Local
-      };
-      self.launch_groups(meta, mode, (groups, pre_verified, batch_bytes));
-      self.flush_all_in_flight(lender).await?;
+    if self.deferred_error.is_some() {
+      self.clear_pipeline();
+    } else {
+      if !self.pending_batch.is_empty() {
+        let mode =
+          if self.pending_batch.bytes() >= meta.window_bytes && remote_shard_count(meta) > 0 {
+            LaunchMode::RemoteSync
+          } else {
+            LaunchMode::Local
+          };
+        self.launch_pending_raw(meta, mode)?;
+      }
+      self.flush_all_in_flight(lender, true).await?;
     }
     let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
     let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_END_FLUSH_NS, elapsed));
@@ -1644,7 +1286,7 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
     bytes: &[u8],
   ) -> Option<Result<bool, PushFailed>> {
-    self.drain_ready_in_flight(lender).await?;
+    self.drain_ready_in_flight(lender)?;
     self.flush_oversized_in_flight(lender).await?;
     let step = match lender.lend(|state| self.input_deferred_on_shard(state, bytes))? {
       Ok(step) => step,
@@ -1677,7 +1319,7 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
     let began = slates_rt::futures::now_ns();
-    self.flush_all_in_flight(lender).await?;
+    self.flush_all_in_flight(lender, true).await?;
     if !self.pending_batch.is_empty() {
       let meta = lender.lend(|state| self.dispatch_meta(state))?;
       self.flush_pending_blocking(lender, &meta).await?;
@@ -1694,20 +1336,20 @@ impl<P> ReceivePack<P> {
   async fn flush_front_in_flight<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
+    allow_steal: bool,
   ) -> Option<()> {
     #[cfg(test)]
-    if !self.in_flight.is_empty() {
+    if !self.verify_pool.is_empty() {
       self.record_pipeline_peak();
     }
-    let Some(active) = self.in_flight.pop_front() else {
+    if self.verify_pool.is_empty() {
       return Some(());
-    };
-    let has_shadow = active.has_shadow;
-    let window = active.window;
-    let Some(finished) = active.finish().await else {
-      self.pending_batch.clear_in_flight(&mut self.admission);
+    }
+    let Some(finished) = self.verify_pool.await_front_batch(allow_steal).await else {
+      self.clear_pipeline();
       return None;
     };
+    let (has_shadow, window) = (finished.has_shadow, finished.window);
     lender.lend(|state| self.settle_finished_on_shard(state, finished))?;
     self.release_settled_shadow(has_shadow, window);
     Some(())
@@ -1717,118 +1359,76 @@ impl<P> ReceivePack<P> {
   async fn flush_all_in_flight<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
+    allow_steal: bool,
   ) -> Option<()> {
-    while !self.in_flight.is_empty() {
-      self.flush_front_in_flight(lender).await?;
+    while !self.verify_pool.is_empty() {
+      self.flush_front_in_flight(lender, allow_steal).await?;
     }
     Some(())
   }
 
-  /// Retains a bounded flat shadow copy of `(groups, pre_verified)` payloads inside
-  /// `self.pending_batch` so subsequent `OFS_DELTA` entries resolve inline while the batch
-  /// verifies remotely; returns `true` if a FIFO shadow slot was pushed.
+  /// Retains a bounded flat shadow copy of `raw` payloads inside `self.pending_batch` so
+  /// subsequent `OFS_DELTA` entries resolve inline while the batch verifies remotely; returns
+  /// `true` if a FIFO shadow slot was pushed.
   fn retain_batch_shadow(
     &mut self,
-    groups: &IndexedVerifyGroups,
-    pre_verified: &[(usize, slates_git::receive::VerifiedGroup)],
+    raw: &[slates_git::unpack::Unverified],
     batch_bytes: u64,
     budget: u64,
   ) -> bool {
-    let group_count: usize = groups.iter().map(|(_, group)| group.objects.len()).sum();
-    let pre_count: usize = pre_verified
+    let entries = raw
       .iter()
-      .map(|(_, group)| group.items.len())
-      .sum();
-    let count = group_count.saturating_add(pre_count);
-    let group_entries = groups.iter().flat_map(|(_, group)| {
-      group
-        .objects
-        .iter()
-        .map(|object| (object.at, object.content.as_slice()))
-    });
-    let pre_entries = pre_verified.iter().flat_map(|(_, group)| {
-      group.items.iter().filter_map(|item| {
-        item
-          .outcome
-          .as_ref()
-          .ok()
-          .map(|body| (item.at, body.content.as_slice()))
-      })
-    });
+      .map(|object| (object.at, object.content.as_slice()));
     self.pending_batch.retain_in_flight(
       &mut self.admission,
-      group_entries.chain(pre_entries),
-      count,
+      entries,
+      raw.len(),
       batch_bytes,
       budget,
     )
   }
 
-  /// Launches `groups` onto remote shards (when `mode != LaunchMode::Local && remote_shards > 0`)
-  /// or locally (1-shard R8 / sub-window tail), attaching any `pre_verified` groups already
-  /// completed while blocked and pushing the handle onto the FIFO `self.in_flight` queue.
-  fn launch_groups(
-    &mut self,
-    meta: &DispatchMeta,
-    mode: LaunchMode,
-    (groups, pre_verified, batch_bytes): (
-      IndexedVerifyGroups,
-      Vec<(usize, slates_git::receive::VerifiedGroup)>,
-      u64,
-    ),
-  ) {
-    let total_groups = groups.len().saturating_add(pre_verified.len());
-    if total_groups == 0 {
-      return;
+  /// Moves `self.pending_batch` directly into `self.verify_pool`, retaining a bounded shadow slot
+  /// only for asynchronous multi-shard dispatches (`LaunchMode::RemoteAsync`).
+  fn launch_pending_raw(&mut self, meta: &DispatchMeta, mode: LaunchMode) -> Option<()> {
+    #[cfg(test)]
+    self.record_pipeline_peak();
+    let batch_bytes = self.pending_batch.bytes();
+    let raw = self.pending_batch.take();
+    if raw.is_empty() {
+      return Some(());
     }
-    let remote_shards = remote_shard_count(meta);
-    let scatter_remote = mode != LaunchMode::Local && remote_shards > 0 && !groups.is_empty();
-    let has_shadow = if scatter_remote && mode == LaunchMode::RemoteAsync {
+    let has_shadow = if mode == LaunchMode::RemoteAsync && remote_shard_count(meta) > 0 {
       let shadow_budget = meta
         .window_budget
         .saturating_sub(self.in_flight_bytes().saturating_add(batch_bytes));
-      self.retain_batch_shadow(&groups, &pre_verified, batch_bytes, shadow_budget)
+      self.retain_batch_shadow(&raw, batch_bytes, shadow_budget)
     } else {
       false
     };
-    let (local, remote) = if !scatter_remote {
-      (groups, None)
-    } else {
-      let (indices, payloads): (Vec<usize>, Vec<VerifyGroup>) = groups.into_iter().unzip();
-      let weight = |group: &VerifyGroup| group.bytes.max(1);
-      let work: fn(VerifyGroup) -> slates_git::receive::VerifiedGroup = run_verify_group;
-      let scatter = crate::xshard::ComputeScatter::launch_remote(
-        meta.origin,
-        &meta.shards,
-        payloads,
-        weight,
-        work,
-        meta.quantum_ns,
-      );
-      if !self.in_flight.is_empty() {
-        let _ = crate::state::with_state(|state| {
-          state.count(PUSH_PIPELINE_CONCURRENT_BATCHES, 1);
-        });
+    match self
+      .verify_pool
+      .enqueue_batch(meta, mode, raw, batch_bytes, has_shadow)
+    {
+      Ok(concurrent) => {
+        if concurrent {
+          let _ = crate::state::with_state(|state| {
+            state.count(PUSH_PIPELINE_CONCURRENT_BATCHES, 1);
+          });
+        }
+        Some(())
       }
-      let fut: RemoteScatterFuture = Box::pin(scatter.finish());
-      (Vec::new(), Some((indices, fut)))
-    };
-    self.in_flight.push_back(InFlight {
-      total_groups,
-      remote,
-      pre_verified,
-      local,
-      single_shard: remote_shards == 0,
-      has_shadow,
-      bytes: batch_bytes,
-      window: meta.window_budget,
-      quantum_ns: meta.quantum_ns,
-    });
+      Err(()) => {
+        self.clear_pipeline();
+        None
+      }
+    }
   }
 
-  /// Snapshots routing and pacing metadata from `state` for [`Self::launch_groups`].
+  /// Snapshots routing and pacing metadata from `state` for [`Self::launch_pending_raw`].
   fn dispatch_meta(&self, state: &ShardState) -> DispatchMeta {
-    let (window_bytes, quantum_ns, window_budget, group_bytes) = self.pipeline_sizing(state);
+    let (window_bytes, quantum_ns, window_budget, group_bytes, quantum_slice_bytes) =
+      self.pipeline_sizing(state);
     let room = state
       .vcs_stores
       .content()
@@ -1838,6 +1438,7 @@ impl<P> ReceivePack<P> {
       origin: state.shard,
       shards: state.shards.clone(),
       quantum_ns,
+      quantum_slice_bytes,
       window_bytes,
       window_budget,
       group_bytes,
@@ -1846,9 +1447,9 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// Zero-allocation sizing snapshot `(window_bytes, quantum_ns, window_budget, group_bytes)`
-  /// computed on the owner shard without cloning `state.shards`.
-  fn pipeline_sizing(&self, state: &ShardState) -> (u64, u64, u64, u64) {
+  /// Zero-allocation sizing snapshot `(window_bytes, quantum_ns, window_budget, group_bytes,
+  /// quantum_slice_bytes)` computed on the owner shard without cloning `state.shards`.
+  fn pipeline_sizing(&self, state: &ShardState) -> (u64, u64, u64, u64, u64) {
     let window_bytes = state
       .vcs_stores
       .content()
@@ -1859,9 +1460,16 @@ impl<P> ReceivePack<P> {
     let window_budget = self.pipeline_window_budget(state, window_bytes, quantum_ns, shards);
     let quantum_group = state
       .config
-      .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS);
+      .archive_slice_bytes_within(crate::config::STEP_QUANTUM_CEILING_NS)
+      .max(1);
     let group_bytes = compute_group_bytes(quantum_group, window_budget, shards);
-    (window_bytes, quantum_ns, window_budget, group_bytes)
+    (
+      window_bytes,
+      quantum_ns,
+      window_budget,
+      group_bytes,
+      quantum_group,
+    )
   }
 
   /// Whether the pack's waiting deltas are still resolving (`State::Resolving`).
@@ -1886,7 +1494,7 @@ impl<P> ReceivePack<P> {
   /// Derived per-batch target bytes for `self.pending_batch` under multi-credit pipelining so all
   /// concurrent buffers (`in_flight` primary + shadow + `pending_batch`) stay within `single_window`.
   fn deferred_batch_target_on_shard(&self, state: &ShardState) -> u64 {
-    let (window_bytes, _, window_budget, group_bytes) = self.pipeline_sizing(state);
+    let (window_bytes, _, window_budget, group_bytes, _) = self.pipeline_sizing(state);
     let shards = u64::try_from(state.shards.len().max(1)).unwrap_or(1);
     compute_credit_batch_target(
       window_budget,
@@ -1930,14 +1538,14 @@ impl<P> ReceivePack<P> {
     &mut self,
     lender: &mut L,
   ) -> Option<Result<bool, PushFailed>> {
-    self.drain_ready_in_flight(lender).await?;
+    self.drain_ready_in_flight(lender)?;
     self.flush_oversized_in_flight(lender).await?;
     if let Some(err) = self.deferred_error.take() {
       self.clear_pipeline();
       lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
       return Some(Ok(true));
     }
-    let had_in_flight = !self.in_flight.is_empty();
+    let had_in_flight = !self.verify_pool.is_empty();
     let (outcome, meta) = match lender.lend(|state| self.resolve_deferred_on_shard(state))? {
       Ok(step) => step,
       Err(failed) => {
@@ -1970,22 +1578,22 @@ impl<P> ReceivePack<P> {
     if outcome == slates_git::unpack::DeferredResolve::Batch {
       let target = self.deferred_batch_target(meta);
       if self.pending_batch.bytes() < target {
-        self.drain_ready_in_flight(lender).await?;
+        self.drain_ready_in_flight(lender)?;
         return Some(false);
       }
       if meta.shards.len() > 1 && self.pending_batch.bytes() >= meta.window_bytes {
-        let before = self.in_flight.len();
+        let before = self.verify_pool.in_flight_len();
         self
           .dispatch_more_batch(lender, meta, PUSH_PHASE_RESOLVE_BATCHES, true)
           .await?;
-        return Some(self.in_flight.len() <= before);
+        return Some(self.verify_pool.in_flight_len() <= before);
       }
     }
-    let flushed = !self.in_flight.is_empty();
+    let flushed = !self.verify_pool.is_empty();
     if outcome == slates_git::unpack::DeferredResolve::NeedSettle && had_in_flight {
-      self.flush_front_in_flight(lender).await?;
+      self.flush_front_in_flight(lender, true).await?;
     } else {
-      self.flush_all_in_flight(lender).await?;
+      self.flush_all_in_flight(lender, true).await?;
     }
     Some(flushed)
   }
@@ -2006,7 +1614,7 @@ impl<P> ReceivePack<P> {
         Some(Ok(true))
       }
       DeferredResolve::Done => {
-        self.flush_all_in_flight(lender).await?;
+        self.flush_all_in_flight(lender, true).await?;
         let _ = self.flush_pending_sync(lender, meta).await?;
         self.pending_batch.clear_in_flight(&mut self.admission);
         Some(Ok(true))
@@ -2026,7 +1634,7 @@ impl<P> ReceivePack<P> {
     lender: &mut L,
     meta: &DispatchMeta,
   ) -> Option<Result<bool, PushFailed>> {
-    self.flush_all_in_flight(lender).await?;
+    self.flush_all_in_flight(lender, true).await?;
     if self.flush_pending_sync(lender, meta).await? {
       return Some(Ok(true));
     }
@@ -2180,6 +1788,7 @@ impl<P> ReceivePack<P> {
   ) {
     self.queue_bytes = Vec::new();
     self.pending_batch.clear_in_flight(&mut self.admission);
+    self.verify_pool.shutdown();
     let Self {
       repository,
       session,
@@ -2663,6 +2272,7 @@ impl<P> ReceivePack<P> {
     let checked = self.session.checked().ok_or(PushFailed::Unchecked)?;
     self.queue_bytes = Vec::new();
     self.pending_batch.clear_in_flight(&mut self.admission);
+    self.verify_pool.shutdown();
     if let Some(hook) = git_hook(&record).filter(|_| !can_present) {
       self.give_back(state);
       let answering = self.declined(&mut Declining::hook(hook, state.hook_views.shows()), out)?;
@@ -2767,6 +2377,9 @@ impl<P> ReceivePack<P> {
       making_room: None,
       door: None,
       ahead: JudgedAhead::new(),
+      non_atomic_batch: NonAtomicBatch::default(),
+      policy_checked: None,
+      create_prepared: None,
       homing: Homing::Due,
       #[cfg(unix)]
       then: None,
@@ -2809,43 +2422,11 @@ impl<P> ReceivePack<P> {
         return Err(failed);
       }
     }
-    let done = {
-      let DecidingPush {
-        record,
-        sealed,
-        name,
-        verdicts,
-        deciding,
-        admitting,
-        restaging,
-        preparing,
-        peel_away,
-        policy_away,
-        making_room,
-        door,
-        ahead,
-        ..
-      } = &mut decision;
-      let mut judge = ServerJudge {
-        state: &mut *state,
-        push: sealed,
-        record,
-        principal: &self.principal,
-        hidden: self.session.hidden(),
-        name: *name,
-        hooks: verdicts,
-        admitting,
-        restaging,
-        preparing,
-        peel_away,
-        policy_away,
-        making_room,
-        door,
-        ahead,
-        waits: &self.waits,
-      };
-      deciding.step(None, &mut judge, &mut self.admission)
-    };
+    let done = decision.step_with(
+      state,
+      (&self.principal, self.session.hidden(), &self.waits),
+      &mut self.admission,
+    );
     let done = match done {
       Ok(done) => done,
       Err(refused) => {
@@ -2858,13 +2439,37 @@ impl<P> ReceivePack<P> {
       self.answer = AnswerState::Deciding(Box::new(decision));
       return Ok(None);
     }
+    self.finish_decision(state, decision)
+  }
+
+  /// Cooperatively restages if needed, flushes any staged non-atomic ref batch in one `push_sealed`
+  /// transaction, applies any late CAS/D/F refusals to `received`, and releases decision state.
+  fn finish_decision(
+    &mut self,
+    state: &mut ShardState,
+    mut decision: DecidingPush,
+  ) -> Result<Option<(Received, Then)>, PushFailed> {
+    if !decision.non_atomic_batch.is_empty() {
+      let ns = state.config.step_quantum_ns();
+      if !decision
+        .sealed
+        .restage_turn(state, (&mut decision.restaging, ns), &self.waits)
+      {
+        self.answer = AnswerState::Deciding(Box::new(decision));
+        return Ok(None);
+      }
+      decision.flush_non_atomic(state, (&self.principal, self.session.hidden(), &self.waits));
+    }
     decision.ahead.give_back(state);
     decision.sealed.abandon(state);
+    let late_declined = core::mem::take(&mut decision.non_atomic_batch.late_declined);
     #[cfg(unix)]
     let then = decision.then;
     #[cfg(not(unix))]
     let then = ();
-    Ok(Some((decision.deciding.received(), then)))
+    let mut received = decision.deciding.received();
+    apply_late_declined(&mut received, late_declined);
+    Ok(Some((received, then)))
   }
 }
 
@@ -4292,6 +3897,296 @@ impl PushTurns {
   }
 }
 
+/// Cached single-step policy verdict computed in [`ServerJudge::policy_ready`] and consumed
+/// immediately by [`ServerJudge::admitted`] in the same synchronous shard step (eliminating
+/// redundant `policy_check` / `Compiled::of` / `git.repository.change` per ref).
+struct PolicyChecked {
+  name: Vec<u8>,
+  old: ObjectId,
+  new: ObjectId,
+  outcome: Result<(), Declined>,
+}
+
+impl PolicyChecked {
+  /// Whether this cached verdict belongs to `command`.
+  fn matches(&self, command: &Command) -> bool {
+    self.name == command.name && self.old == command.old && self.new == command.new
+  }
+}
+
+/// Cached single-step create verdict computed in [`ServerJudge::build_turn`] and consumed
+/// immediately by [`ServerJudge::verdict`] in the same synchronous shard step (eliminating
+/// duplicate `ShardGreens` lookups and tag/commit parsing per create ref).
+struct PreparedCreateEntry {
+  name: Vec<u8>,
+  old: ObjectId,
+  new: ObjectId,
+  result: Result<Entry, Declined>,
+  took_ns: u64,
+}
+
+impl PreparedCreateEntry {
+  /// Whether this cached create verdict belongs to `command`.
+  fn matches(&self, command: &Command) -> bool {
+    self.name == command.name && self.old == command.old && self.new == command.new
+  }
+}
+
+/// One accepted non-atomic command staged for a single batched `push_sealed` DB transaction.
+struct StagedNonAtomic {
+  command: Command,
+  /// Expected `(green, head_version)` read by `Verdicts` for CAS verification prior to commit.
+  expected_head: Option<(DbVolumeId, u64)>,
+  planned: Planned,
+}
+
+/// Buffered accepted commands of a non-atomic push committed together in one `push_sealed` DB
+/// transaction when uncontended, with deterministic CAS/D/F pre-filtering and per-ref fallback.
+#[derive(Default)]
+struct NonAtomicBatch {
+  entries: Vec<StagedNonAtomic>,
+  names: BTreeSet<String>,
+  greens: BTreeSet<DbVolumeId>,
+  has_delete: bool,
+  /// Whether any staged create targets a newly-pushed object not yet indexed in `git.repository`,
+  /// which must commit before a subsequent newly-pushed create so A-850 base search finds it.
+  has_uncommitted_new_commit: bool,
+  df_revision: u64,
+  staged_chain_bytes: usize,
+  late_declined: Vec<(Command, Declined)>,
+}
+
+/// Extracts `(namespace_name, target_green, is_delete, chain_bound)` from a planned change.
+fn planned_meta(planned: &Planned) -> (Option<String>, Option<DbVolumeId>, bool, usize) {
+  match &planned.0 {
+    BranchChange::Update { green, work } => (
+      None,
+      Some(*green),
+      false,
+      slates_merge::chain_entry::entry_bound(work),
+    ),
+    BranchChange::UpdateDeferred { green, push } => {
+      (None, Some(*green), false, push.encode().len())
+    }
+    BranchChange::CreateDeferred { name, push, .. } => {
+      (Some(name.clone()), None, false, push.encode().len())
+    }
+    BranchChange::Create { name, work, .. } => (
+      Some(name.clone()),
+      None,
+      false,
+      work
+        .as_ref()
+        .map_or(0, slates_merge::chain_entry::entry_bound),
+    ),
+    BranchChange::Delete { name, .. } => {
+      let green = match planned.1.0 {
+        Target::Green(green) => Some(green),
+        Target::Created(_) => None,
+      };
+      (Some(name.clone()), green, true, 0)
+    }
+  }
+}
+
+impl NonAtomicBatch {
+  /// Whether no commands are staged.
+  fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
+  /// Whether staged entries must flush before judging `command` (delete/non-delete boundary, same
+  /// namespace name already staged, or a newly-pushed create following an uncommitted newly-pushed
+  /// create that A-850 base search must observe in `git.repository`).
+  fn needs_flush_for_command(&self, command: &Command, target_indexed: bool) -> bool {
+    if self.entries.is_empty() {
+      return false;
+    }
+    if self.has_delete != command.is_delete() {
+      return true;
+    }
+    if self.has_uncommitted_new_commit && command.is_create() && !target_indexed {
+      return true;
+    }
+    namespace_of(&command.name).is_some_and(|ns| self.names.contains(ns))
+  }
+
+  /// Whether staged entries must flush before appending another planned change (same name, same
+  /// green, delete/non-delete switch, or staged chain bytes past `chain_room`).
+  fn needs_flush_for_planned(
+    &self,
+    ns: &str,
+    green: Option<DbVolumeId>,
+    is_delete: bool,
+    chain_bound: usize,
+    chain_room: usize,
+  ) -> bool {
+    if self.entries.is_empty() {
+      return false;
+    }
+    self.has_delete != is_delete
+      || self.names.contains(ns)
+      || green.is_some_and(|id| self.greens.contains(&id))
+      || (chain_bound > 0 && self.staged_chain_bytes.saturating_add(chain_bound) > chain_room)
+  }
+
+  /// Stages one accepted command in the pending batch.
+  fn stage(
+    &mut self,
+    item: StagedNonAtomic,
+    ns: String,
+    green: Option<DbVolumeId>,
+    (is_delete, uncommitted_new_commit, chain_bound, df_rev): (bool, bool, usize, u64),
+  ) {
+    if self.entries.is_empty() {
+      self.df_revision = df_rev;
+      self.has_delete = is_delete;
+    }
+    self.has_uncommitted_new_commit |= uncommitted_new_commit;
+    self.names.insert(ns);
+    if let Some(id) = green {
+      self.greens.insert(id);
+    }
+    self.staged_chain_bytes = self.staged_chain_bytes.saturating_add(chain_bound);
+    self.entries.push(item);
+  }
+
+  /// Takes all staged entries and resets batch tracking while preserving `late_declined`.
+  fn take_entries(&mut self) -> (Vec<StagedNonAtomic>, u64) {
+    self.names.clear();
+    self.greens.clear();
+    self.has_delete = false;
+    self.has_uncommitted_new_commit = false;
+    self.staged_chain_bytes = 0;
+    (
+      core::mem::take(&mut self.entries),
+      core::mem::take(&mut self.df_revision),
+    )
+  }
+}
+
+/// Overwrites wire-order `Outcome::Ok` slots in `received` for any staged non-atomic commands that
+/// failed a late CAS/D/F check or per-green append refusal on batch flush.
+fn apply_late_declined(received: &mut Received, late_declined: Vec<(Command, Declined)>) {
+  for (declined_cmd, declined) in late_declined {
+    if let Some((idx, _)) = received
+      .request
+      .commands
+      .iter()
+      .enumerate()
+      .find(|(idx, cmd)| {
+        **cmd == declined_cmd
+          && matches!(received.outcomes.get(*idx), Some(receive::Outcome::Ok(_)))
+      })
+      && let Some(slot) = received.outcomes.get_mut(idx)
+    {
+      *slot = receive::Outcome::Ng(declined);
+    }
+  }
+}
+
+impl DecidingPush {
+  /// Runs one `Deciding::step` over `self` using a real [`ServerJudge`].
+  fn step_with(
+    &mut self,
+    state: &mut ShardState,
+    (principal, hidden, waits): (&Principal, &PolicyHidden, &slates_git::away::Waits),
+    admission: &mut Admission,
+  ) -> Result<bool, receive::Refusal> {
+    let Self {
+      record,
+      sealed,
+      name,
+      verdicts,
+      deciding,
+      admitting,
+      restaging,
+      preparing,
+      peel_away,
+      policy_away,
+      making_room,
+      door,
+      ahead,
+      non_atomic_batch,
+      policy_checked,
+      create_prepared,
+      ..
+    } = self;
+    let mut judge = ServerJudge {
+      state,
+      push: sealed,
+      record,
+      principal,
+      hidden,
+      name: *name,
+      hooks: verdicts,
+      admitting,
+      restaging,
+      preparing,
+      peel_away,
+      policy_away,
+      making_room,
+      door,
+      ahead,
+      non_atomic_batch,
+      policy_checked,
+      create_prepared,
+      last_df_clean: core::cell::RefCell::new(None),
+      waits,
+    };
+    deciding.step(None, &mut judge, admission)
+  }
+
+  /// Flushes any staged non-atomic ref batch against `state` in one `push_sealed` transaction.
+  fn flush_non_atomic(
+    &mut self,
+    state: &mut ShardState,
+    (principal, hidden, waits): (&Principal, &PolicyHidden, &slates_git::away::Waits),
+  ) {
+    let Self {
+      record,
+      sealed,
+      name,
+      verdicts,
+      admitting,
+      restaging,
+      preparing,
+      peel_away,
+      policy_away,
+      making_room,
+      door,
+      ahead,
+      non_atomic_batch,
+      policy_checked,
+      create_prepared,
+      ..
+    } = self;
+    let mut judge = ServerJudge {
+      state,
+      push: sealed,
+      record,
+      principal,
+      hidden,
+      name: *name,
+      hooks: verdicts,
+      admitting,
+      restaging,
+      preparing,
+      peel_away,
+      policy_away,
+      making_room,
+      door,
+      ahead,
+      non_atomic_batch,
+      policy_checked,
+      create_prepared,
+      last_df_clean: core::cell::RefCell::new(None),
+      waits,
+    };
+    judge.flush_non_atomic();
+  }
+}
+
 /// receive-pack's judge on the owner shard (module docs, "Answering", items 3 to 5).
 struct ServerJudge<'j> {
   /// The shard's state: its greens, its records and the repository's store.
@@ -4324,6 +4219,14 @@ struct ServerJudge<'j> {
   door: &'j mut Option<DbVolumeId>,
   /// The push's updates judged ahead of their landings ([`JudgedAhead`]).
   ahead: &'j mut JudgedAhead,
+  /// Staged accepted commands of a non-atomic push committed together in one `push_sealed` call.
+  non_atomic_batch: &'j mut NonAtomicBatch,
+  /// Cached single-step policy verdict from `policy_ready` consumed by `admitted`.
+  policy_checked: &'j mut Option<PolicyChecked>,
+  /// Cached single-step create verdict from `build_turn` consumed by `verdict`.
+  create_prepared: &'j mut Option<PreparedCreateEntry>,
+  /// `(ref_name, namespace_revision)` from the latest clean `ref_conflict(..., &[])` in this step.
+  last_df_clean: core::cell::RefCell<Option<(Vec<u8>, u64)>>,
   /// The push's own slot for the let-go window its readers meet ([`ReceivePack::take_waited`]).
   waits: &'j slates_git::away::Waits,
 }
@@ -4383,7 +4286,22 @@ impl Judge for ServerJudge<'_> {
   /// A turn of the admission of `command`'s move (A-722 part 4c), for the shard's step quantum and a unit at least: the
   /// walk of what it brings, which its append then takes whole ([`SealedPush::admit`]). A delete needs none.
   fn ready(&mut self, command: &Command, pushed: &Pushed<'_>) -> bool {
+    *self.policy_checked = None;
+    *self.create_prepared = None;
     let ns = self.state.config.step_quantum_ns();
+    let target_indexed = self.target_is_indexed(command);
+    if self
+      .non_atomic_batch
+      .needs_flush_for_command(command, target_indexed)
+    {
+      if !self
+        .push
+        .restage_turn(self.state, (self.restaging, ns), self.waits)
+      {
+        return false;
+      }
+      self.flush_non_atomic();
+    }
     // A stage another push's landing overtook is made again first, a turn at a time, so the append's commit adopts it
     // rather than staging the push again whole in its step (A-722 part 4e).
     if !self
@@ -4393,33 +4311,10 @@ impl Judge for ServerJudge<'_> {
       return false;
     }
     if command.is_delete() {
-      // A delete builds nothing; it reads only its own green, made first if it owes its push (P2's door), then its
-      // version at the old value, which waits where that read meets a let-go window (B2, `Verdicts::prepare`).
-      return match bound(self.state, self.record.id, &command.name)
-        .filter(|green| self.state.greens.is_owing(green))
-      {
-        Some(green) => self.door(green),
-        None => self.build_turn(command, pushed, slates_rt::futures::now_ns()),
-      };
+      self.ready_delete(command, pushed)
+    } else {
+      self.ready_non_delete(command, pushed, ns)
     }
-    let repository = self.record.id;
-    let green = {
-      let state = &*self.state;
-      let Some(store) = state.vcs_stores.git_ref(repository) else {
-        return true;
-      };
-      born(state, (repository, &command.name), store).unwrap_or_else(|| unheld_key(repository))
-    };
-    let began = slates_rt::futures::now_ns();
-    self.push.admission_turn(
-      self.state,
-      (green, command.new),
-      (self.admitting, ns),
-      self.waits,
-    ) && self.build_turn(command, pushed, began)
-      && self.room_turn()
-      && self.policy_ready(command)
-      && self.ahead_turn(command)
   }
 
   fn ready_to_append(&mut self) -> bool {
@@ -4433,6 +4328,8 @@ impl Judge for ServerJudge<'_> {
 
   fn judge(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<Entry, Declined> {
     if let Some(declined) = self.hooks.declined(&command.name) {
+      *self.policy_checked = None;
+      *self.create_prepared = None;
       return Err(declined);
     }
     self.admitted(command)?;
@@ -4442,8 +4339,38 @@ impl Judge for ServerJudge<'_> {
   fn append(&mut self, command: &Command, entry: Entry) -> Result<Vec<Reported>, Declined> {
     let declined = |unappended: Unappended| works::append_declined(&command.name, &unappended);
     self.check_append_df(command, receive::REFNAME_CONFLICT)?;
+    let entry_head = self.entry_expected_head(&entry);
     let planned = self.planned(command, entry, 0).map_err(declined)?;
-    self.appended(vec![planned]).map_err(declined)?;
+    let expected_head = entry_head.or_else(|| self.deferred_update_head(&planned));
+    let (ns_opt, green, is_delete, chain_bound) = planned_meta(&planned);
+    let ns = ns_opt
+      .or_else(|| namespace_of(&command.name).map(str::to_owned))
+      .unwrap_or_default();
+    if self.is_large_work_change(&planned, chain_bound) {
+      self.flush_non_atomic();
+      self.appended(vec![planned]).map_err(declined)?;
+      return Ok(Vec::new());
+    }
+    let chain_room = self.state.db.partition().green_chain_room();
+    if self
+      .non_atomic_batch
+      .needs_flush_for_planned(&ns, green, is_delete, chain_bound, chain_room)
+    {
+      self.flush_non_atomic();
+    }
+    let df_rev = self.namespace_revision();
+    let uncommitted_new_commit = command.is_create() && !self.target_is_indexed(command);
+    let staged = StagedNonAtomic {
+      command: command.clone(),
+      expected_head,
+      planned,
+    };
+    self.non_atomic_batch.stage(
+      staged,
+      ns,
+      green,
+      (is_delete, uncommitted_new_commit, chain_bound, df_rev),
+    );
     Ok(Vec::new())
   }
 
@@ -4469,16 +4396,21 @@ impl Judge for ServerJudge<'_> {
   }
 
   fn ref_conflict(&self, name: &[u8], deleted: &[&[u8]]) -> Option<receive::RefConflict> {
+    let rev = self.namespace_revision();
     let (content, git) = self.state.vcs_stores.git_ref(self.record.id)?;
     let repositories = self.state.db.partition().repositories();
-    ref_conflict_in(
+    let conflict = ref_conflict_in(
       repositories,
       (content, &git.repository),
       self.record.id,
       self.hidden,
       name,
       deleted,
-    )
+    );
+    if deleted.is_empty() && conflict.is_none() && rev != 0 {
+      *self.last_df_clean.borrow_mut() = Some((name.to_vec(), rev));
+    }
+    conflict
   }
 
   fn namespace_revision(&self) -> u64 {
@@ -4504,11 +4436,253 @@ impl Judge for ServerJudge<'_> {
 }
 
 impl ServerJudge<'_> {
+  /// Whether `command.new` is already held by a committed ref in the repository's Git store (O(1)
+  /// `holders` lookup used to preserve A-850 base-search visibility across distinct create commits).
+  fn target_is_indexed(&self, command: &Command) -> bool {
+    if !command.is_create() {
+      return true;
+    }
+    self
+      .state
+      .vcs_stores
+      .git_ref(self.record.id)
+      .is_some_and(|(content, git)| !git.holders(content, &command.new).is_empty())
+  }
+
+  /// Prepares a delete command: waits at P2's door if the ref's green owes its push, otherwise
+  /// prepares its version read against any let-go window.
+  fn ready_delete(&mut self, command: &Command, pushed: &Pushed<'_>) -> bool {
+    match bound(self.state, self.record.id, &command.name)
+      .filter(|green| self.state.greens.is_owing(green))
+    {
+      Some(green) => self.door(green),
+      None => self.build_turn(command, pushed, slates_rt::futures::now_ns()),
+    }
+  }
+
+  /// Prepares a non-delete command in cooperative turns, running [`Self::policy_ready`] last so
+  /// its cached policy verdict is consumed immediately by [`Self::admitted`] in the same step.
+  fn ready_non_delete(&mut self, command: &Command, pushed: &Pushed<'_>, ns: u64) -> bool {
+    let repository = self.record.id;
+    let green = {
+      let state = &*self.state;
+      let Some(store) = state.vcs_stores.git_ref(repository) else {
+        return true;
+      };
+      born(state, (repository, &command.name), store).unwrap_or_else(|| unheld_key(repository))
+    };
+    let began = slates_rt::futures::now_ns();
+    self.push.admission_turn(
+      self.state,
+      (green, command.new),
+      (self.admitting, ns),
+      self.waits,
+    ) && self.build_turn(command, pushed, began)
+      && self.room_turn()
+      && self.ahead_turn(command)
+      && self.policy_ready(command)
+  }
+
+  /// Resolves `(green, expected_head)` for an [`Entry::Work`] or [`Entry::Retire`] so a staged
+  /// non-atomic batch can verify CAS preconditions before committing.
+  fn entry_expected_head(&self, entry: &Entry) -> Option<(DbVolumeId, u64)> {
+    match entry {
+      Entry::Work {
+        green, position, ..
+      }
+      | Entry::Retire { green, position } => {
+        keyed(self.state, self.record.id, *green).map(|id| (id, *position))
+      }
+      Entry::Create { .. } => None,
+    }
+  }
+
+  /// Resolves `(green, head)` for an unborn-default [`BranchChange::UpdateDeferred`] so a
+  /// concurrent race on the default green is caught prior to batched commit.
+  fn deferred_update_head(&self, planned: &Planned) -> Option<(DbVolumeId, u64)> {
+    let BranchChange::UpdateDeferred { green, .. } = &planned.0 else {
+      return None;
+    };
+    Some((*green, self.state.db.partition().green_head(*green)))
+  }
+
+  /// Whether `planned` carries a large materialized `Increment` above the shard's single-quantum
+  /// copy slice, so committing it solo avoids cloning large work payloads on the batch path.
+  fn is_large_work_change(&self, planned: &Planned, chain_bound: usize) -> bool {
+    if !matches!(
+      planned.0,
+      BranchChange::Update { .. } | BranchChange::Create { work: Some(_), .. }
+    ) {
+      return false;
+    }
+    let quantum = self.state.config.step_quantum_ns();
+    let clone_cap = self.state.config.copy_slice_bytes_within(quantum).max(1);
+    u64::try_from(chain_bound).unwrap_or(u64::MAX) > clone_cap
+  }
+
+  /// Flushes every staged command of a non-atomic push in one `push_sealed` transaction, evicting
+  /// any raced or D/F-conflicting entry before commit and falling back to per-ref commit if the
+  /// batched transaction is refused so valid sibling refs still land.
+  fn flush_non_atomic(&mut self) {
+    if self.non_atomic_batch.is_empty() {
+      return;
+    }
+    let (entries, df_rev) = self.non_atomic_batch.take_entries();
+    let total = entries.len();
+    let current_rev = self.namespace_revision();
+    let df_moved = current_rev == 0 || current_rev != df_rev;
+    let surviving = self.partition_staged_batch(entries, df_moved);
+    if surviving.len() < total && total > 1 {
+      self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
+    }
+    if surviving.is_empty() {
+      return;
+    }
+    self.commit_staged_non_atomic(surviving);
+  }
+
+  /// Filters staged non-atomic entries against live CAS heads and (when the namespace revision
+  /// moved) live D/F and name collisions, recording evicted commands in `late_declined`.
+  fn partition_staged_batch(
+    &mut self,
+    entries: Vec<StagedNonAtomic>,
+    df_moved: bool,
+  ) -> Vec<StagedNonAtomic> {
+    let mut surviving = Vec::with_capacity(entries.len());
+    for item in entries {
+      match self.check_staged_precondition(&item, df_moved) {
+        Ok(()) => surviving.push(item),
+        Err(declined) => self
+          .non_atomic_batch
+          .late_declined
+          .push((item.command, declined)),
+      }
+    }
+    surviving
+  }
+
+  /// Verifies live CAS and (when `df_moved`) live D/F and create-name preconditions for one staged
+  /// non-atomic entry.
+  fn check_staged_precondition(
+    &self,
+    item: &StagedNonAtomic,
+    df_moved: bool,
+  ) -> Result<(), Declined> {
+    if let Some((green, expected)) = item.expected_head
+      && self.state.db.partition().green_head(green) != expected
+    {
+      return Err(works::append_declined(
+        &item.command.name,
+        &Unappended::Moved { at: 0 },
+      ));
+    }
+    if !df_moved || item.command.is_delete() {
+      return Ok(());
+    }
+    self.check_append_df(&item.command, receive::REFNAME_CONFLICT)?;
+    let is_create = matches!(
+      item.planned.0,
+      BranchChange::Create { .. } | BranchChange::CreateDeferred { .. }
+    );
+    if is_create
+      && namespace_of(&item.command.name).is_some_and(|ns| {
+        self
+          .state
+          .db
+          .partition()
+          .repositories()
+          .branch(self.record.id, ns)
+          .is_some()
+      })
+    {
+      return Err(works::append_declined(
+        &item.command.name,
+        &Unappended::Moved { at: 0 },
+      ));
+    }
+    Ok(())
+  }
+
+  /// Commits `surviving` staged non-atomic entries in one `push_sealed` transaction, falling back
+  /// to per-ref commit if a multi-ref transaction is refused.
+  fn commit_staged_non_atomic(&mut self, mut surviving: Vec<StagedNonAtomic>) {
+    if surviving.len() == 1 {
+      if let Some(item) = surviving.pop()
+        && let Err(unappended) = self.appended(vec![item.planned])
+      {
+        let declined = works::append_declined(&item.command.name, &unappended);
+        self
+          .non_atomic_batch
+          .late_declined
+          .push((item.command, declined));
+      }
+      return;
+    }
+    let count = u64::try_from(surviving.len()).unwrap_or(u64::MAX);
+    let batch: Vec<Planned> = surviving.iter().map(|item| item.planned.clone()).collect();
+    match self.appended(batch) {
+      Ok(()) => {
+        self.state.count(NON_ATOMIC_BATCH_COMMITS, 1);
+        self.state.count(NON_ATOMIC_BATCH_REFS, count);
+      }
+      Err(_) => {
+        self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
+        self.commit_non_atomic_fallback(surviving);
+      }
+    }
+  }
+
+  /// Commits each surviving non-atomic entry independently after a batched transaction refusal,
+  /// running unborn-default deferred updates after deferred creates so creates still branch from
+  /// version 0 of the empty default green.
+  fn commit_non_atomic_fallback(&mut self, surviving: Vec<StagedNonAtomic>) {
+    let mut deferred_updates = Vec::new();
+    for item in surviving {
+      if matches!(item.planned.0, BranchChange::UpdateDeferred { .. }) {
+        deferred_updates.push(item);
+      } else {
+        self.commit_non_atomic_one(item);
+      }
+    }
+    for item in deferred_updates {
+      self.commit_non_atomic_one(item);
+    }
+  }
+
+  /// Re-checks live D/F and commits a single staged non-atomic entry, recording any refusal in
+  /// `late_declined` without disturbing sibling commands.
+  fn commit_non_atomic_one(&mut self, item: StagedNonAtomic) {
+    if let Err(declined) = self.check_append_df(&item.command, receive::REFNAME_CONFLICT) {
+      self
+        .non_atomic_batch
+        .late_declined
+        .push((item.command, declined));
+      return;
+    }
+    if let Err(unappended) = self.appended(vec![item.planned]) {
+      let declined = works::append_declined(&item.command.name, &unappended);
+      self
+        .non_atomic_batch
+        .late_declined
+        .push((item.command, declined));
+    }
+  }
+
   /// Re-checks live repository refs for a files-backend D/F conflict against `command` right
-  /// before calling `push_sealed` in the same synchronous owner-shard step (used by single-command
-  /// non-atomic [`Judge::append`]; fails closed if the Git store is unavailable/rebuilding).
+  /// before calling `push_sealed` in the same synchronous owner-shard step (reusing the clean
+  /// result of [`Judge::ref_conflict`] when the namespace revision did not move in the same step;
+  /// fails closed if the Git store is unavailable/rebuilding).
   fn check_append_df(&self, command: &Command, reason: &[u8]) -> Result<(), Declined> {
     if command.is_delete() {
+      return Ok(());
+    }
+    let current_rev = self.namespace_revision();
+    let clean = self.last_df_clean.borrow_mut().take();
+    if current_rev != 0
+      && clean
+        .as_ref()
+        .is_some_and(|(name, rev)| *rev == current_rev && name == &command.name)
+    {
       return Ok(());
     }
     let Some((content, git)) = self.state.vcs_stores.git_ref(self.record.id) else {
@@ -4596,11 +4770,17 @@ impl ServerJudge<'_> {
       .judge_update_ahead(self.state, repository, (green, work))
   }
 
-  /// The policy's verdict on `command` (module docs, "Answering", item 3): A-644's store answers how the change moves
-  /// its ref and so the right it needs, and A-622's check point judges that right and, where a rule imposes one, the
-  /// requirements on what the change brings (A-644 part 2's `StoreBrings`: a linear history, signed commits); a
-  /// refusal in git's words (`git_protect::declined`).
+  /// The policy's verdict on `command` (module docs, "Answering", item 3): consumes the cached
+  /// single-step check from [`ServerJudge::policy_ready`] when present, otherwise runs A-644's
+  /// store change + A-622's check point directly.
   fn admitted(&mut self, command: &Command) -> Result<(), Declined> {
+    if let Some(cached) = self
+      .policy_checked
+      .take()
+      .filter(|cached| cached.matches(command))
+    {
+      return cached.outcome;
+    }
     let Self {
       state,
       push,
@@ -4622,10 +4802,8 @@ impl ServerJudge<'_> {
   /// Whether the policy's check of `command` (its verdict's, [`ServerJudge::admitted`]) reads what it needs now: its
   /// reads made quiet (`Repository::reading_quietly`), a let-go window one meets is noted in the push's own slot for
   /// its driver to bring back and the command not ready, by the one rule keyed by its number (B4 of the landed let-go's
-  /// lift, main's order of 2026-11-26: a rule requiring signed commits or a linear history read a let-go commit or tag,
-  /// and the verdict declined the command `Unjudged`, its commits read as unreadable). Asked last, once the command is
-  /// otherwise ready, so the verdict that follows in the same step reads what this check read; any other answer leaves
-  /// the verdict's own check to answer it.
+  /// lift, main's order of 2026-11-26). Asked last, once the command is otherwise ready, caching its outcome in
+  /// `policy_checked` so [`ServerJudge::admitted`] consumes it in the same step without repeating the policy walk.
   fn policy_ready(&mut self, command: &Command) -> bool {
     let Self {
       state,
@@ -4633,37 +4811,62 @@ impl ServerJudge<'_> {
       record,
       principal,
       policy_away,
+      policy_checked,
       waits,
       ..
     } = self;
-    let met = with_room(state, |state| {
+    let evaluated = with_room(state, |state| {
       let (content, git) = state.vcs_stores.git_ref(record.id)?;
       let (checked, met) = git
         .repository
         .reading_quietly(|| policy_check(state, (record, principal), push, command));
-      let waited = met.filter(|_| checked.is_err())?;
-      Some((
-        waited,
-        content.away_number(&waited.pack, waited.len, waited.offset),
-      ))
+      let away = met.filter(|_| checked.is_err()).map(|waited| {
+        (
+          waited,
+          content.away_number(&waited.pack, waited.len, waited.offset),
+        )
+      });
+      Some((checked, away))
     });
     let seen = slates_git::away::WaitOnce::after(**policy_away);
-    let Some((waited, number)) = met else {
+    let Some((checked, met)) = evaluated else {
       seen.answered();
       **policy_away = seen.last();
       return true;
     };
-    let wait = seen.waits(number);
-    **policy_away = seen.last();
-    if wait {
-      waits.note(waited);
+    if let Some((waited, number)) = met {
+      let wait = seen.waits(number);
+      **policy_away = seen.last();
+      if wait {
+        waits.note(waited);
+        return false;
+      }
+    } else {
+      seen.answered();
+      **policy_away = seen.last();
     }
-    !wait
+    **policy_checked = Some(PolicyChecked {
+      name: command.name.clone(),
+      old: command.old,
+      new: command.new,
+      outcome: checked,
+    });
+    true
   }
 
-  /// `command`'s entry (module docs, "Answering", item 4): A-654 part 1's verdicts over the shard's greens, the
-  /// repository's index and the quarantine, each work built within the room the shard can admit now.
+  /// `command`'s entry (module docs, "Answering", item 4): consumes the cached single-step create
+  /// verdict from [`ServerJudge::built_create_turn`] when present, otherwise runs A-654 part 1's
+  /// verdicts over the shard's greens, the repository's index and the quarantine.
   fn verdict(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<Entry, Declined> {
+    if let Some(cached) = self
+      .create_prepared
+      .take()
+      .filter(|cached| cached.matches(command))
+    {
+      self.state.count(JUDGE_NS, cached.took_ns);
+      self.state.count_max(JUDGE_NS_MOST, cached.took_ns);
+      return cached.result;
+    }
     let Self {
       state,
       push,
@@ -4739,6 +4942,76 @@ impl ServerJudge<'_> {
     built && !ran
   }
 
+  /// Single-pass create preparation: peels `command.new` once, reaches any owing base green for
+  /// P2's door, and caches the resulting [`Entry`] in `create_prepared` for [`Self::verdict`] in
+  /// the same step so create refs never repeat `ShardGreens` lookups or tag/commit parsing.
+  fn built_create_turn(
+    &mut self,
+    command: &Command,
+    pushed: &Pushed<'_>,
+    began: u64,
+    was_built: bool,
+  ) -> bool {
+    let Self {
+      state,
+      push,
+      record,
+      name,
+      peel_away,
+      create_prepared,
+      waits,
+      ..
+    } = self;
+    let quantum = state.config.step_quantum_ns();
+    let room = crate::vcs_store::admittable_room(state).bytes();
+    let judge_began = state.clock.monotonic_ns();
+    let (prepared, owing, examined) = with_room(state, |state| {
+      let Some(store) = state.vcs_stores.git_ref(record.id) else {
+        return (None, None, 0);
+      };
+      let (content, git) = store;
+      let indexed = IndexedObjects::new(&git.repository, content, room).noting(waits);
+      let objects = PushedObjects::new(&git.repository, content, push.quarantine()).noting(waits);
+      let greens = ShardGreens {
+        state,
+        record,
+        store,
+        indexed: &indexed,
+        owing: std::cell::Cell::new(None),
+        examined: std::cell::Cell::new(0),
+      };
+      let verdicts = Verdicts::new(&greens, &indexed, &objects, *name, room).peeled(**peel_away);
+      let prepared = verdicts.prepare_create(command, pushed);
+      **peel_away = verdicts.away_seen();
+      (Some(prepared), greens.owing.get(), greens.examined.get())
+    });
+    let judge_took = state.clock.monotonic_ns().saturating_sub(judge_began);
+    state.count(HOLDING_EXAMINED, examined);
+    if let Some(green) = owing {
+      **create_prepared = None;
+      return self.door(green);
+    }
+    *self.door = None;
+    if !was_built {
+      let took = slates_rt::futures::now_ns().saturating_sub(began);
+      self.state.push_turns.counted(took, (quantum, (0, 0, took)));
+    }
+    match prepared {
+      None => true,
+      Some(None) => false,
+      Some(Some(result)) => {
+        *self.create_prepared = Some(PreparedCreateEntry {
+          name: command.name.clone(),
+          old: command.old,
+          new: command.new,
+          result,
+          took_ns: judge_took,
+        });
+        true
+      }
+    }
+  }
+
   /// [`Self::build_turn`]'s turn: whether the work is built, the turn counted unless it was built before it began
   /// (`was_built`: no unit ran).
   fn built_turn(
@@ -4748,6 +5021,9 @@ impl ServerJudge<'_> {
     began: u64,
     was_built: bool,
   ) -> bool {
+    if command.is_create() {
+      return self.built_create_turn(command, pushed, began, was_built);
+    }
     let Self {
       state,
       push,

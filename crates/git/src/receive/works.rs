@@ -562,12 +562,51 @@ where
     }
   }
 
+  /// Prepares a create command in one pass (peeling `command.new` once to its tree and first
+  /// parent, reaching its base green so any owing green surfaces, and building the deferred
+  /// [`Entry::Create`] without repeating `ShardGreens` lookups or tag/commit parsing in
+  /// [`Verdicts::judge`]). Returns `None` only when a let-go window was met and must be brought
+  /// back before retrying.
+  pub fn prepare_create(
+    &self,
+    command: &Command,
+    pushed: &Pushed<'_>,
+  ) -> Option<Result<Entry, Declined>> {
+    let peeled = self.peel_target(&command.new, pushed, &command.name);
+    if peeled.is_err() && self.away_seen.waits(self.repository.away()) {
+      return None;
+    }
+    if peeled.is_ok() {
+      self.away_seen.answered();
+    }
+    if self.greens.read(&command.name, |_| ()).is_some() {
+      return Some(Err(moved(&command.name)));
+    }
+    let (tree, parent) = match peeled {
+      Ok(peeled) => peeled,
+      Err(declined) => return Some(Err(declined)),
+    };
+    Some(self.create_with_peeled(command, tree, parent))
+  }
+
   /// A create's push, against the version it is made at, or over an empty green (module docs), owed and not built (P2).
   fn create(&self, command: &Command, pushed: &Pushed<'_>) -> Result<Entry, Declined> {
+    let (tree, parent) = self.peel_target(&command.new, pushed, &command.name)?;
+    self.create_with_peeled(command, tree, parent)
+  }
+
+  /// Builds [`Entry::Create`] from an already-peeled `(tree, first_parent)` pair so tag and commit
+  /// objects are parsed once per create command.
+  fn create_with_peeled(
+    &self,
+    command: &Command,
+    tree: ObjectId,
+    parent: Option<ObjectId>,
+  ) -> Result<Entry, Declined> {
     // The new green holds the version it is made at as its own version 0, so its owed push is based there, as the
     // eager create's work was (`repository::push`'s `plan_create`).
     let owed = |green: &Green, base: Option<Version>| {
-      self.push_of(command, pushed, green, base).map(|push| {
+      self.push_of_tree(command, tree, green, base).map(|push| {
         let rebased = Push {
           base_version: 0,
           ..push
@@ -587,10 +626,7 @@ where
     };
     let made = match self.greens.holding_head(&command.new, at) {
       Some(made) => Some(made),
-      None => {
-        let parent = self.first_parent(&command.new, pushed);
-        self.greens.base_of_create(parent.as_ref(), at)
-      }
+      None => self.greens.base_of_create(parent.as_ref(), at),
     };
     let (from, push) = match made {
       Some(made) => made?,
@@ -606,21 +642,7 @@ where
   /// The first parent of the commit `head` names, through an annotated tag: none for a root commit,
   /// a tree, or an object neither the push nor the repository holds.
   fn first_parent(&self, head: &ObjectId, pushed: &Pushed<'_>) -> Option<ObjectId> {
-    let format = head.format();
-    let mut scratch = Admission::new(u64::MAX);
-    let (kind, content) = self.object(head, pushed)?;
-    let target = match kind {
-      Kind::Tag => Tag::parse(&content, &mut scratch).ok()?.object(format)?,
-      _ => *head,
-    };
-    let (kind, content) = self.object(&target, pushed)?;
-    if kind != Kind::Commit {
-      return None;
-    }
-    Commit::parse(&content, &mut scratch)
-      .ok()?
-      .parents(format)
-      .next()
+    self.peel_target(head, pushed, &[]).ok()?.1
   }
 
   /// A delete: the green retired, its old value its head.
@@ -672,6 +694,17 @@ where
     base: Option<Version>,
   ) -> Result<Push<'c>, Declined> {
     let tree = self.tree_of(&command.new, pushed, &command.name)?;
+    self.push_of_tree(command, tree, green, base)
+  }
+
+  /// Builds [`Push`] from an already-peeled `tree` without re-reading or re-parsing `command.new`.
+  fn push_of_tree<'c>(
+    &self,
+    command: &'c Command,
+    tree: ObjectId,
+    green: &Green,
+    base: Option<Version>,
+  ) -> Result<Push<'c>, Declined> {
     let base_tree = match base {
       Some(version) => Some(key(&version.tree, &command.name)?),
       None => None,
@@ -724,6 +757,17 @@ where
     pushed: &Pushed<'_>,
     name: &[u8],
   ) -> Result<ObjectId, Declined> {
+    self.peel_target(head, pushed, name).map(|(tree, _)| tree)
+  }
+
+  /// Peels `head` through any chain of annotated tags once, returning its tree and (for a commit)
+  /// its first parent so callers never parse the same tag/commit chain twice.
+  fn peel_target(
+    &self,
+    head: &ObjectId,
+    pushed: &Pushed<'_>,
+    name: &[u8],
+  ) -> Result<(ObjectId, Option<ObjectId>), Declined> {
     let format = head.format();
     let mut scratch = Admission::new(u64::MAX);
     let mut target = *head;
@@ -736,11 +780,15 @@ where
     match kind {
       Kind::Commit => {
         let commit = Commit::parse(&content, &mut scratch).map_err(|_| missing(name))?;
-        commit.tree(format).ok_or_else(|| missing(name))
+        let tree = commit.tree(format).ok_or_else(|| missing(name))?;
+        Ok((tree, commit.parents(format).next()))
       }
-      Kind::Tree => Ok(target),
+      Kind::Tree => Ok((target, None)),
       // A blob, or (never, the chain followed) a tag: no tree, so no files.
-      Kind::Blob | Kind::Tag => crate::object_name::empty_tree(format).ok_or_else(|| missing(name)),
+      Kind::Blob | Kind::Tag => {
+        let empty = crate::object_name::empty_tree(format).ok_or_else(|| missing(name))?;
+        Ok((empty, None))
+      }
     }
   }
 
