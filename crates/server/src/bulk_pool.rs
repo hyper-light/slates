@@ -19,11 +19,13 @@
 //!   with no `.max(1)` floor. Per-worker inbox capacity is double-buffered (`INBOX_SLOTS = 2`)
 //!   with waiter capacity derived from the daemon's total task arena ceiling (`derived_waiters`),
 //!   so `>= 64` concurrent shard tasks never fail with `SyncError::Full`.
-//! - **R8 (one unified path):** When `workers == 0` (single-core or cgroup-capped hosts), when
-//!   no shard TLS pool is installed, or when polled with a non-`slates-rt` waker, the exact same
-//!   `run_batch` / `run_batch_with_state` / `run_closures` / `spawn_job` seam executes
-//!   cooperatively inline under A-783 quantum + step-ceiling pacing with deterministic
-//!   input-index ordering.
+//! - **R8 (one unified path):** When `workers == 0` (single-core or cgroup-capped hosts) or when
+//!   no shard TLS pool is installed, `run_batch` / `run_batch_with_state` / `run_closures` /
+//!   `spawn_job` execute cooperatively inline under A-783 quantum + step-ceiling pacing with
+//!   deterministic input-index ordering. When polled with a non-`slates-rt` waker, batch
+//!   entrypoints fall back inline while already-offloaded [`JobHandle::join`] and
+//!   [`DedicatedHandle::join`] preserve live or buffered replies via `try_recv` + `yield_now`
+//!   instead of discarding them.
 //! - **Dedicated-worker isolation:** Both non-blocking batch `try_send` and async `send().await`
 //!   hold a [`WaiterGuard`] (`waiters > 0`). [`try_reserve_dedicated`] atomically claims an
 //!   uncontended worker (`CAS(gen << 32 -> (gen << 32) | DEDICATED_BIT)` requiring `waiters == 0`),
@@ -58,8 +60,9 @@ pub(crate) const INBOX_SLOTS: usize = 2;
 
 /// Shape: upper bound on concurrent parked helper threads across all live [`BulkPool`] instances
 /// in one process, decoupled from 32-bit shard waker limits (`SlotToken::index` is `u16`;
-/// 1,024 slots x 128 B = 128 KiB static BSS, untouched pages unmapped).
-const MAX_POOL_SLOTS: usize = 1024;
+/// 4,096 slots x 128 B = 512 KiB static BSS, untouched pages unmapped; accommodates 64-core
+/// parallel `cargo test` runs: `64 * 63 = 4,032 < 4,096`).
+const MAX_POOL_SLOTS: usize = 4096;
 
 /// Format: bit shift placing a worker slot's 32-bit generation in the upper half of its packed
 /// `AtomicU64` coordination word (even = free, odd = claimed by a live helper thread).
@@ -1543,10 +1546,60 @@ impl<R> Drop for SingleJob<R> {
   }
 }
 
+/// Receives one reply from `rx`: checks `try_recv` first (zero-await fast path when already
+/// buffered), awaits event-driven wakeups on `slates-rt` shard tasks via `recv().await`, and
+/// degrades to cooperative `try_recv` + `yield_now` polling on `SyncError::NotOnShardThread` so
+/// live or already-buffered replies are never silently discarded under foreign wakers or off-shard
+/// polls.
+async fn recv_reply<T>(rx: &mut ChannelReceiver<T>) -> Result<T, SyncError<()>> {
+  if let Some(value) = rx.try_recv()? {
+    return Ok(value);
+  }
+  match rx.recv().await {
+    Ok(value) => Ok(value),
+    Err(SyncError::NotOnShardThread(())) => loop {
+      if let Some(value) = rx.try_recv()? {
+        return Ok(value);
+      }
+      slates_rt::futures::yield_now().await;
+    },
+    Err(error) => Err(error),
+  }
+}
+
+/// Typed refusal returned by [`JobHandle::try_recv`] when a job cannot yield a value (the helper
+/// unwound in a test build, its reply channel closed, or the result was already consumed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JobAborted;
+
+/// Executes a recovered or inline-fallback [`JobHandle`] closure and updates shard counters.
+fn run_job_inline<R>(job: Box<dyn FnOnce() -> R + Send>) -> R {
+  update_counts(|counts| {
+    counts.inline_items = counts.inline_items.saturating_add(1);
+  });
+  job()
+}
+
+/// Resolves one [`JobReply`] received by [`JobHandle`], running any `Unrun` closure inline and
+/// updating shard counters. Returns `None` if the helper closure unwound in a test build.
+fn resolve_job_reply<R>(reply: JobReply<R>) -> Option<R> {
+  match reply {
+    JobReply::Done(value) => {
+      update_counts(|counts| {
+        counts.offloaded_items = counts.offloaded_items.saturating_add(1);
+      });
+      Some(value)
+    }
+    JobReply::Unrun(job) => Some(run_job_inline(job)),
+    JobReply::Panicked => None,
+  }
+}
+
 /// Internal backing state of a [`JobHandle`].
 enum JobState<R> {
   Offloaded(ChannelReceiver<JobReply<R>>),
-  Inline(Option<Box<dyn FnOnce() -> R + Send>>),
+  Inline(Box<dyn FnOnce() -> R + Send>),
+  Done,
 }
 
 /// Non-blocking handle to one finite compute job returned by [`spawn_job`]. Dropping cancels
@@ -1561,59 +1614,37 @@ impl<R: Send + 'static> JobHandle<R> {
     matches!(self.state, JobState::Offloaded(_))
   }
 
-  /// Non-blocking poll for completion without awaiting; returns `Some(result)` once ready.
-  pub(crate) fn try_recv(&mut self) -> Option<R> {
-    match &mut self.state {
-      JobState::Offloaded(rx) => match rx.try_recv() {
-        Ok(Some(JobReply::Done(value))) => {
-          update_counts(|counts| {
-            counts.offloaded_items = counts.offloaded_items.saturating_add(1);
-          });
-          Some(value)
+  /// Non-blocking poll for completion without awaiting: returns `Ok(Some(result))` once ready,
+  /// `Ok(None)` while still running on a helper thread, or `Err(JobAborted)` on terminal failure
+  /// (helper panic, closed channel, or result already consumed).
+  pub(crate) fn try_recv(&mut self) -> Result<Option<R>, JobAborted> {
+    let state = std::mem::replace(&mut self.state, JobState::Done);
+    match state {
+      JobState::Done => Err(JobAborted),
+      JobState::Inline(job) => Ok(Some(run_job_inline(job))),
+      JobState::Offloaded(mut rx) => match rx.try_recv() {
+        Ok(None) => {
+          self.state = JobState::Offloaded(rx);
+          Ok(None)
         }
-        Ok(Some(JobReply::Unrun(job))) => {
-          update_counts(|counts| {
-            counts.inline_items = counts.inline_items.saturating_add(1);
-          });
-          Some(job())
-        }
-        Ok(Some(JobReply::Panicked) | None) | Err(_) => None,
+        Ok(Some(reply)) => resolve_job_reply(reply).map(Some).ok_or(JobAborted),
+        Err(_) => Err(JobAborted),
       },
-      JobState::Inline(job) => job.take().map(|run| {
-        update_counts(|counts| {
-          counts.inline_items = counts.inline_items.saturating_add(1);
-        });
-        run()
-      }),
     }
   }
 
   /// Cooperatively awaits completion of this job on the shard (or executes inline on fallback).
-  /// Returns `None` only if the helper closure unwound in a test build or was already taken via
-  /// [`Self::try_recv`].
+  /// Uses event-driven wakeups on `slates-rt` shard tasks and falls back to `try_recv` +
+  /// `yield_now` under non-`slates-rt` wakers so live or buffered replies are never discarded.
+  /// Returns `None` only if the helper closure unwound in a test build, its reply channel closed,
+  /// or the result was already taken via [`Self::try_recv`].
   pub(crate) async fn join(self) -> Option<R> {
     match self.state {
-      JobState::Inline(Some(job)) => {
-        update_counts(|counts| {
-          counts.inline_items = counts.inline_items.saturating_add(1);
-        });
-        Some(job())
-      }
-      JobState::Inline(None) => None,
-      JobState::Offloaded(mut rx) => match rx.recv().await {
-        Ok(JobReply::Done(value)) => {
-          update_counts(|counts| {
-            counts.offloaded_items = counts.offloaded_items.saturating_add(1);
-          });
-          Some(value)
-        }
-        Ok(JobReply::Unrun(job)) => {
-          update_counts(|counts| {
-            counts.inline_items = counts.inline_items.saturating_add(1);
-          });
-          Some(job())
-        }
-        Ok(JobReply::Panicked) | Err(_) => None,
+      JobState::Done => None,
+      JobState::Inline(job) => Some(run_job_inline(job)),
+      JobState::Offloaded(mut rx) => match recv_reply(&mut rx).await {
+        Ok(reply) => resolve_job_reply(reply),
+        Err(_) => None,
       },
     }
   }
@@ -1631,14 +1662,14 @@ where
   let boxed: Box<dyn FnOnce() -> R + Send> = Box::new(job);
   if active_shard_endpoints() == 0 {
     return JobHandle {
-      state: JobState::Inline(Some(boxed)),
+      state: JobState::Inline(boxed),
     };
   }
   let Ok((reply_tx, mut reply_rx)) =
     channel_with::<JobReply<R>>(SINGLE_JOB_REPLY_SLOTS, SINGLE_JOB_REPLY_SLOTS)
   else {
     return JobHandle {
-      state: JobState::Inline(Some(boxed)),
+      state: JobState::Inline(boxed),
     };
   };
   let msg = BulkMsg::Run(SingleJob::into_boxed(boxed, reply_tx));
@@ -1648,13 +1679,11 @@ where
     },
     Err(unsent) => {
       drop(unsent);
-      let recovered = match reply_rx.try_recv() {
-        Ok(Some(JobReply::Unrun(closure))) => Some(closure),
-        _ => None,
+      let state = match reply_rx.try_recv() {
+        Ok(Some(JobReply::Unrun(closure))) => JobState::Inline(closure),
+        _ => JobState::Done,
       };
-      JobHandle {
-        state: JobState::Inline(recovered),
-      }
+      JobHandle { state }
     }
   }
 }
@@ -1737,6 +1766,20 @@ impl<R, F> Drop for DedicatedJob<R, F> {
   }
 }
 
+/// Resolves one [`DedicatedReply`] received by [`DedicatedHandle`] and updates shard counters.
+fn resolve_dedicated_reply<R>(reply: DedicatedReply<R>) -> Result<R, DedicatedError> {
+  match reply {
+    DedicatedReply::Done(value) => {
+      update_counts(|counts| {
+        counts.offloaded_items = counts.offloaded_items.saturating_add(1);
+      });
+      Ok(value)
+    }
+    DedicatedReply::Stopped => Err(DedicatedError::Stopped),
+    DedicatedReply::Panicked => Err(DedicatedError::Aborted),
+  }
+}
+
 /// Non-blocking handle to a job guaranteed offloaded on an exclusively reserved parked helper OS
 /// thread (returned by [`DedicatedWorker::spawn`] and [`spawn_dedicated`]). Has no inline state
 /// and never executes an unrun closure on the shard thread.
@@ -1748,30 +1791,20 @@ impl<R: Send + 'static> DedicatedHandle<R> {
   /// Non-blocking poll for completion without awaiting.
   pub(crate) fn try_recv(&mut self) -> Result<Option<R>, DedicatedError> {
     match self.rx.try_recv() {
-      Ok(Some(DedicatedReply::Done(value))) => {
-        update_counts(|counts| {
-          counts.offloaded_items = counts.offloaded_items.saturating_add(1);
-        });
-        Ok(Some(value))
-      }
-      Ok(Some(DedicatedReply::Stopped)) => Err(DedicatedError::Stopped),
-      Ok(Some(DedicatedReply::Panicked)) | Err(_) => Err(DedicatedError::Aborted),
+      Ok(Some(reply)) => resolve_dedicated_reply(reply).map(Some),
       Ok(None) => Ok(None),
+      Err(_) => Err(DedicatedError::Aborted),
     }
   }
 
-  /// Cooperatively awaits completion of this dedicated job on the shard. Never runs an unrun
+  /// Cooperatively awaits completion of this dedicated job on the shard. Uses event-driven
+  /// wakeups on `slates-rt` shard tasks and falls back to `try_recv` + `yield_now` under
+  /// non-`slates-rt` wakers so live or buffered replies are never discarded. Never runs an unrun
   /// streaming closure inline on the shard thread.
   pub(crate) async fn join(mut self) -> Result<R, DedicatedError> {
-    match self.rx.recv().await {
-      Ok(DedicatedReply::Done(value)) => {
-        update_counts(|counts| {
-          counts.offloaded_items = counts.offloaded_items.saturating_add(1);
-        });
-        Ok(value)
-      }
-      Ok(DedicatedReply::Stopped) => Err(DedicatedError::Stopped),
-      Ok(DedicatedReply::Panicked) | Err(_) => Err(DedicatedError::Aborted),
+    match recv_reply(&mut self.rx).await {
+      Ok(reply) => resolve_dedicated_reply(reply),
+      Err(_) => Err(DedicatedError::Aborted),
     }
   }
 }
@@ -2222,7 +2255,8 @@ mod tests {
     batch_out: Vec<u64>,
     state_out: Vec<usize>,
     closure_out: Vec<u64>,
-    job_out: Option<u64>,
+    job_out: Result<Option<u64>, JobAborted>,
+    second_try_recv: Result<Option<u64>, JobAborted>,
     second_join: Option<u64>,
     dedicated_rejected: Option<u64>,
     observed: BulkCounts,
@@ -2244,6 +2278,7 @@ mod tests {
     let mut handle = spawn_job(|| 42u64);
     assert!(!handle.is_offloaded());
     let job_out = handle.try_recv();
+    let second_try_recv = handle.try_recv();
     let second_join = handle.join().await;
     let dedicated_rejected = match spawn_dedicated(|| 99u64).await {
       Ok(_) => None,
@@ -2255,6 +2290,7 @@ mod tests {
       state_out,
       closure_out,
       job_out,
+      second_try_recv,
       second_join,
       dedicated_rejected,
       observed: counts(),
@@ -2262,10 +2298,10 @@ mod tests {
   }
 
   /// Wave 12.1 (`W12-0`, R8): Do: derive a 0-worker pool (`cpus_at_once <= shards`), verify no
-  /// threads spawn, and execute `run_batch`, `run_batch_with_state`, `run_closures`, `spawn_job`,
-  /// and `spawn_dedicated` both with `workers == 0` installed and with TLS absent. Expect: exact
-  /// identical oracle results inline, `worker_count() == 0`, `spawn_dedicated` returns `Err(job)`
-  /// intact, and `inline_items > 0` with `offloaded_items == 0`.
+  /// threads spawn and `pool.end()` is `None` (leaving shard TLS uninstalled), then execute
+  /// `run_batch`, `run_batch_with_state`, `run_closures`, `spawn_job`, and `spawn_dedicated`.
+  /// Expect: exact identical oracle results inline, `worker_count() == 0`, `spawn_dedicated`
+  /// returns `Err(job)` intact, and `inline_items > 0` with `offloaded_items == 0`.
   #[test]
   fn bulk_pool_inline_fallback_zero_workers() {
     let workers = derived_workers(4, 4);
@@ -2289,7 +2325,8 @@ mod tests {
         batch_out: (0u64..12).map(|x| x * x + 1).collect(),
         state_out: vec![0, 1, 3, 6, 10, 15, 21, 28],
         closure_out: vec![100, 101, 102, 103, 104],
-        job_out: Some(42),
+        job_out: Ok(Some(42)),
+        second_try_recv: Err(JobAborted),
         second_join: None,
         dedicated_rejected: Some(99),
         observed: BulkCounts {
@@ -2560,6 +2597,21 @@ mod tests {
       drop(stream_tx);
       let sum = dedicated.join().await.expect("dedicated helper returned");
 
+      // Releasing the dedicated helper makes all 3 workers reservable again.
+      let r0 = try_reserve_dedicated().expect("worker 0 available after release");
+      let r1 = try_reserve_dedicated().expect("worker 1 available after release");
+      let r2 = loop {
+        if let Some(worker) = try_reserve_dedicated() {
+          break worker;
+        }
+        slates_rt::futures::yield_now().await;
+      };
+      assert!(
+        try_reserve_dedicated().is_none(),
+        "all 3 workers accounted for"
+      );
+      drop((r0, r1, r2));
+
       (batch, sum, counts())
     });
 
@@ -2573,12 +2625,14 @@ mod tests {
 
   /// Wave 12.1 (`W12-0`, `Daemon` wiring): Do: start a real `Daemon`, inspect `worker_count()` on
   /// its shard, run a batch through the daemon-installed `BulkPoolEnd`, and stop the daemon.
-  /// Expect: `worker_count()` matches `derived_workers(cpus_at_once, shards)`, batch returns exact
-  /// oracle results, and `daemon.stop()` joins cleanly.
+  /// Expect: `worker_count()` matches `derived_workers(cpus_at_once, shards).min(MAX_POOL_SLOTS)`,
+  /// batch returns exact oracle results, and `daemon.stop()` joins cleanly.
   #[test]
   fn daemon_installs_bulk_pool_and_stops_cleanly() {
     let profile = crate::daemon::test_profile();
-    let expected_workers = derived_workers(profile.facts.cpus_at_once(), 1).get();
+    let expected_workers = derived_workers(profile.facts.cpus_at_once(), 1)
+      .get()
+      .min(MAX_POOL_SLOTS);
     let daemon = crate::daemon::audit_daemon();
     let (batch_tx, batch_rx) = mpsc::sync_channel::<Vec<u64>>(1);
     let observed = crate::daemon::observe_first(&daemon, move |_state| {
@@ -2635,6 +2689,135 @@ mod tests {
     assert_eq!(got_batch, expected_batch);
     assert_eq!(got_state, expected_state);
     assert_eq!((observed.offloaded_items, observed.inline_items), (0, 20));
+    pool.stop();
+  }
+
+  /// Polls `fut` once using `Waker::noop()` without holding `Context` across an `.await`.
+  fn poll_once_noop<R, F: std::future::Future<Output = R>>(
+    fut: &mut std::pin::Pin<Box<F>>,
+  ) -> Poll<R> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.as_mut().poll(&mut cx)
+  }
+
+  /// Polls `fut` with `Waker::noop()` until `Poll::Ready`, yielding the shard task between polls.
+  async fn poll_with_noop_waker<R, F: std::future::Future<Output = R>>(
+    mut pinned: std::pin::Pin<Box<F>>,
+  ) -> R {
+    loop {
+      if let Poll::Ready(value) = poll_once_noop(&mut pinned) {
+        return value;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+  }
+
+  /// Exercises already-buffered and in-flight `JobHandle::join` under `Waker::noop()` on a
+  /// 1-worker pool.
+  async fn run_noop_job_join_cases() -> (Poll<Option<u64>>, bool, Option<u64>) {
+    let buffered = spawn_job(|| 42u64);
+    assert!(buffered.is_offloaded(), "job 1 offloaded");
+    let sentinel = spawn_job(|| 1u64);
+    assert!(sentinel.is_offloaded(), "FIFO sentinel offloaded");
+    assert_eq!(sentinel.join().await, Some(1));
+    let mut buffered_fut = Box::pin(buffered.join());
+    let buffered_poll = poll_once_noop(&mut buffered_fut);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let live = spawn_job(move || {
+      let _ = started_tx.send(());
+      let _ = gate_rx.recv();
+      42u64
+    });
+    assert!(live.is_offloaded(), "gated job offloaded");
+    while started_rx.try_recv().is_err() {
+      slates_rt::futures::yield_now().await;
+    }
+    let mut live_fut = Box::pin(live.join());
+    let first = poll_once_noop(&mut live_fut);
+    let _ = gate_tx.send(());
+    let (first_pending, live_val) = match first {
+      Poll::Pending => (true, poll_with_noop_waker(live_fut).await),
+      Poll::Ready(early) => (false, early),
+    };
+    (buffered_poll, first_pending, live_val)
+  }
+
+  /// Exercises already-buffered and in-flight `DedicatedHandle::join` under `Waker::noop()` on a
+  /// 1-worker pool.
+  async fn run_noop_dedicated_join_cases() -> (
+    Poll<Result<u64, DedicatedError>>,
+    bool,
+    Result<u64, DedicatedError>,
+  ) {
+    let buffered = spawn_dedicated(|| 77u64)
+      .await
+      .ok()
+      .expect("buffered dedicated claimed");
+    // Re-acquiring the sole worker proves `DedicatedGuard` dropped after `Done(77)` was sent.
+    loop {
+      if let Some(worker) = try_reserve_dedicated() {
+        drop(worker);
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+    let mut buffered_fut = Box::pin(buffered.join());
+    let buffered_poll = poll_once_noop(&mut buffered_fut);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+    let live = spawn_dedicated(move || {
+      let _ = started_tx.send(());
+      let _ = gate_rx.recv();
+      77u64
+    })
+    .await
+    .ok()
+    .expect("live dedicated claimed");
+    while started_rx.try_recv().is_err() {
+      slates_rt::futures::yield_now().await;
+    }
+    let mut live_fut = Box::pin(live.join());
+    let first = poll_once_noop(&mut live_fut);
+    let _ = gate_tx.send(());
+    let (first_pending, live_val) = match first {
+      Poll::Pending => (true, poll_with_noop_waker(live_fut).await),
+      Poll::Ready(early) => (false, early),
+    };
+    (buffered_poll, first_pending, live_val)
+  }
+
+  /// Wave 12.1 (`W12-0` R2 P2): Do: poll both already-buffered and in-flight offloaded
+  /// `JobHandle::join` and `DedicatedHandle::join` with `Waker::noop()`. Expect: already-buffered
+  /// replies return immediately on the first poll (`Poll::Ready(Some(42))` / `Poll::Ready(Ok(77))`)
+  /// and in-flight handles return `Poll::Pending` then converge to `Some(42)` / `Ok(77)` without
+  /// silently discarding results.
+  #[test]
+  fn bulk_pool_non_slates_waker_preserves_job_and_dedicated_join() {
+    let workers = derived!(
+      1,
+      "1 helper for FIFO buffered + live noop-waker test",
+      ["test"]
+    );
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (job_res, ded_res) = run_on_runtime(1, 16, &pool, async move {
+      let job_res = run_noop_job_join_cases().await;
+      let ded_res = run_noop_dedicated_join_cases().await;
+      (job_res, ded_res)
+    });
+
+    assert_eq!(
+      (job_res, ded_res),
+      (
+        (Poll::Ready(Some(42)), true, Some(42)),
+        (Poll::Ready(Ok(77)), true, Ok(77)),
+      ),
+      "JobHandle::join and DedicatedHandle::join under Waker::noop() must preserve buffered and live results"
+    );
     pool.stop();
   }
 
@@ -2978,5 +3161,130 @@ mod tests {
     assert_eq!((sum0, sum1), (11, 22));
     assert_eq!((observed.inline_items, observed.offloaded_items), (16, 0));
     pool.stop();
+  }
+
+  /// Polls `handle.try_recv()` cooperatively until it returns `Ok(Some(v))` or `Err(JobAborted)`.
+  async fn poll_job_try_recv<R: Send + 'static>(
+    handle: &mut JobHandle<R>,
+  ) -> Result<R, JobAborted> {
+    loop {
+      match handle.try_recv() {
+        Ok(Some(value)) => return Ok(value),
+        Ok(None) => slates_rt::futures::yield_now().await,
+        Err(aborted) => return Err(aborted),
+      }
+    }
+  }
+
+  /// Verifies offloaded `spawn_job` happy paths for both `try_recv()` and `join()`.
+  fn assert_spawn_job_offloaded_happy_path() {
+    let workers = derived!(2, "2 helpers for offloaded spawn_job happy path", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (try_val, second_try, after_join, joined_val, observed) =
+      run_on_runtime(1, 16, &pool, async move {
+        let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+        let (gate_tx, gate_rx) = mpsc::sync_channel::<()>(1);
+        let mut via_try = spawn_job(move || {
+          let _ = started_tx.send(());
+          let _ = gate_rx.recv();
+          101u64
+        });
+        assert!(via_try.is_offloaded(), "gated spawn_job must offload");
+        while started_rx.try_recv().is_err() {
+          slates_rt::futures::yield_now().await;
+        }
+        assert_eq!(via_try.try_recv(), Ok(None), "pending while helper gated");
+        gate_tx.send(()).expect("release gated spawn_job");
+        let try_val = poll_job_try_recv(&mut via_try).await;
+        let second_try = via_try.try_recv();
+        let after_join = via_try.join().await;
+
+        let via_join = spawn_job(|| 202u64);
+        assert!(via_join.is_offloaded(), "second spawn_job must offload");
+        let joined_val = via_join.join().await;
+        (try_val, second_try, after_join, joined_val, counts())
+      });
+
+    assert_eq!(try_val, Ok(101));
+    assert_eq!(second_try, Err(JobAborted));
+    assert_eq!(after_join, None);
+    assert_eq!(joined_val, Some(202));
+    assert_eq!((observed.offloaded_items, observed.inline_items), (2, 0));
+    pool.stop();
+  }
+
+  /// Verifies `JobHandle::try_recv` surfaces terminal `Err(JobAborted)` when a helper unwinds so
+  /// non-blocking callers never spin forever.
+  fn assert_spawn_job_try_recv_reports_panic() {
+    let workers = derived!(1, "1 helper for spawn_job try_recv panic test", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (first, second, after_join) = run_on_runtime(1, 16, &pool, async move {
+      let mut doomed = spawn_job(|| -> u64 { panic!("deliberate spawn_job panic") });
+      assert!(doomed.is_offloaded(), "panicking spawn_job must offload");
+      let first = poll_job_try_recv(&mut doomed).await;
+      let second = doomed.try_recv();
+      let after_join = doomed.join().await;
+      (first, second, after_join)
+    });
+
+    assert_eq!(first, Err(JobAborted));
+    assert_eq!(second, Err(JobAborted));
+    assert_eq!(after_join, None);
+    pool.stop();
+  }
+
+  /// Queues an offloaded `spawn_job` behind a panicking job on a 1-worker pool so the worker
+  /// drops the queued message unrun (`JobReply::Unrun`), verifying inline recovery through either
+  /// `try_recv()` or `join()`.
+  fn assert_spawn_job_unrun_recovers_inline(use_try_recv: bool) {
+    let workers = derived!(1, "1 helper for spawn_job Unrun recovery test", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (was_offloaded, recovered, observed) = run_on_runtime(1, 16, &pool, async move {
+      let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+      let (panic_gate_tx, panic_gate_rx) = mpsc::sync_channel::<()>(1);
+      let _doomed = spawn_job(move || -> u64 {
+        let _ = started_tx.send(());
+        let _ = panic_gate_rx.recv();
+        panic!("prior job unwinds worker before queued spawn_job runs");
+      });
+      while started_rx.try_recv().is_err() {
+        slates_rt::futures::yield_now().await;
+      }
+      let mut queued = spawn_job(|| 303u64);
+      let was_offloaded = queued.is_offloaded();
+      panic_gate_tx.send(()).expect("release panicking job");
+      let recovered = if use_try_recv {
+        let value = poll_job_try_recv(&mut queued).await.ok();
+        assert_eq!(queued.try_recv(), Err(JobAborted));
+        value
+      } else {
+        queued.join().await
+      };
+      (was_offloaded, recovered, counts())
+    });
+
+    assert!(was_offloaded, "queued spawn_job entered worker inbox");
+    assert_eq!(recovered, Some(303), "Unrun job recovered inline");
+    assert_eq!((observed.offloaded_items, observed.inline_items), (0, 1));
+    pool.stop();
+  }
+
+  /// Wave 12.1 (`W12-0` R2 P3 #2 + P4 #1): Do: exercise offloaded `spawn_job` happy paths
+  /// (`is_offloaded() == true`, `try_recv()`, `join()`), helper panic visibility through
+  /// `try_recv() -> Err(JobAborted)`, and `JobReply::Unrun` inline recovery when a helper stops
+  /// before executing a queued job. Expect: exact results, terminal abort reporting without
+  /// spinning, and inline recovery with accurate `offloaded_items`/`inline_items` counters.
+  #[test]
+  fn bulk_pool_spawn_job_offloaded_try_recv_join_and_unrun_recovery() {
+    assert_spawn_job_offloaded_happy_path();
+    assert_spawn_job_try_recv_reports_panic();
+    assert_spawn_job_unrun_recovers_inline(false);
+    assert_spawn_job_unrun_recovers_inline(true);
   }
 }
