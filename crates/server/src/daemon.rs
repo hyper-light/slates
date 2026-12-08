@@ -325,7 +325,7 @@ pub struct Daemon {
   doorbell: Option<DoorbellThread>,
   /// The reaper (A-920): drops what the shards' releases took on its own thread, stopped after the shards.
   reaper: Option<crate::reaper::Reaper>,
-  /// The parked bulk-compute helper pool (Wave 12.1): unlocks idle physical cores outside the
+  /// The parked bulk-compute helper pool (Wave 12.1): unlocks logical CPUs in budget outside the
   /// spinning shard count, stopped strictly after the shards.
   bulk_pool: Option<crate::bulk_pool::BulkPool>,
   /// The liveness watchdog (A-228): the beat's writer, stopped after the shards.

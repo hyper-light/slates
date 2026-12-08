@@ -1,6 +1,6 @@
 //! Unified parked non-spinning bulk-compute helper pool (Wave 12.1, R2, R3, R8, R9).
 //!
-//! Unlocks idle physical cores outside the daemon's spinning shard count
+//! Unlocks logical CPUs in budget outside the daemon's spinning shard count
 //! (`profile.facts.cpus_at_once().saturating_sub(runtime_config.shards)`) for parallel Git and
 //! Mercurial compute (pack inflate, delta application, SHA-1DC/BLAKE3 hashing, zstd/deflate
 //! codecs, and sorted-run encoding) without adding spinning shard threads that would regress R9's
@@ -19,28 +19,35 @@
 //!   with no `.max(1)` floor. Per-worker inbox capacity is double-buffered (`INBOX_SLOTS = 2`)
 //!   with waiter capacity derived from the daemon's total task arena ceiling (`derived_waiters`),
 //!   so `>= 64` concurrent shard tasks never fail with `SyncError::Full`.
-//! - **R8 (one unified path):** When `workers == 0` (single-core or cgroup-capped hosts) or when
-//!   no shard TLS pool is installed, the exact same `run_batch` / `run_batch_with_state` /
-//!   `run_closures` / `spawn_job` seam executes cooperatively inline under the shard's step
-//!   quantum ceiling with deterministic input-index ordering.
-//! - **Dedicated-worker isolation:** [`try_reserve_dedicated`] / [`spawn_dedicated`] atomically
-//!   claims an uncontended worker (`CAS(gen << 32 -> (gen << 32) | DEDICATED_BIT)`), preventing
-//!   [`run_batch_with_state`] from enqueueing behind a caller-dependent streaming helper (such as
-//!   raw pack inflate) and preventing deadlock by construction.
+//! - **R8 (one unified path):** When `workers == 0` (single-core or cgroup-capped hosts), when
+//!   no shard TLS pool is installed, or when polled with a non-`slates-rt` waker, the exact same
+//!   `run_batch` / `run_batch_with_state` / `run_closures` / `spawn_job` seam executes
+//!   cooperatively inline under A-783 quantum + step-ceiling pacing with deterministic
+//!   input-index ordering.
+//! - **Dedicated-worker isolation:** Both non-blocking batch `try_send` and async `send().await`
+//!   hold a [`WaiterGuard`] (`waiters > 0`). [`try_reserve_dedicated`] atomically claims an
+//!   uncontended worker (`CAS(gen << 32 -> (gen << 32) | DEDICATED_BIT)` requiring `waiters == 0`),
+//!   forming a linearizable fence: every prior batch `try_send` happened-before
+//!   [`BulkMsg::Dedicated`] in FIFO inbox order, and zero batch items can enqueue behind it while
+//!   reserved. [`DedicatedWorker::spawn`] / [`spawn_dedicated`] return
+//!   `Result<DedicatedHandle<R>, F>`: `Ok` is guaranteed offloaded on an exclusive helper OS
+//!   thread, failure returns `Err(job)` intact, and an unrun drop on shutdown/abort returns a
+//!   typed [`DedicatedError`] — never executing a blocking streaming closure inline on a shard.
 //! - **Unwind-safe shutdown & cancellation safety:** Helper threads are spawned via
-//!   `slates_rt::registry::spawn_waited` (`WaitedThread`). [`BulkPool`] is constructed before
-//!   `Runtime` in `Daemon::start_with_fleet`, sets `STOPPING_BIT`, sends an explicit
-//!   [`BulkMsg::Stop`] sentinel to every worker before dropping its own senders, and joins every
-//!   thread cleanly in `stop()` / `Drop` — never deadlocking even on early startup `?` unwind or
-//!   if a cloned [`BulkPoolEnd`] still exists. Dropping an awaiting batch future or [`JobHandle`]
-//!   mid-flight releases `Room` waiters and slot waiter counts immediately; in-flight workers see
-//!   a closed reply channel and drop results without panicking, leaking, or stalling later work.
+//!   `slates_rt::registry::spawn_waited` (`WaitedThread`) and hold an RAII [`WorkerExitGuard`]
+//!   that sets `STOPPING_BIT` on any exit or panic (and before sending panic replies or releasing
+//!   `DEDICATED_BIT`). [`BulkPool`] is constructed before `Runtime` in `Daemon::start_with_fleet`,
+//!   sets `STOPPING_BIT`, runs a non-blocking `try_send(BulkMsg::Stop)` pass across all workers
+//!   before blocking on full inboxes, and joins every thread cleanly in `stop()` / `Drop`.
+//!   Dropping an awaiting batch future, [`JobHandle`], or [`DedicatedHandle`] mid-flight releases
+//!   `Room` waiters and slot waiter counts immediately without leaking or stalling later work.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Poll, Waker};
 
 use slates_machine::{Derived, derived};
-use slates_rt::registry::{MAX_SHARDS, WaitedThread, current_shard, spawn_waited};
+use slates_rt::registry::{WaitedThread, current_shard, spawn_waited};
 use slates_rt::sync::cell::MAX_CELLS;
 use slates_rt::sync::{ChannelReceiver, Sender, SyncError, channel_with};
 use slates_rt::{RuntimeConfig, ShardCapacity};
@@ -50,9 +57,9 @@ use slates_rt::{RuntimeConfig, ShardCapacity};
 pub(crate) const INBOX_SLOTS: usize = 2;
 
 /// Shape: upper bound on concurrent parked helper threads across all live [`BulkPool`] instances
-/// in one process, matching `slates_rt::registry::MAX_SHARDS` (1,024 slots x 128 B = 128 KiB
-/// static BSS, untouched pages unmapped).
-const MAX_POOL_SLOTS: usize = MAX_SHARDS;
+/// in one process, decoupled from 32-bit shard waker limits (`SlotToken::index` is `u16`;
+/// 1,024 slots x 128 B = 128 KiB static BSS, untouched pages unmapped).
+const MAX_POOL_SLOTS: usize = 1024;
 
 /// Format: bit shift placing a worker slot's 32-bit generation in the upper half of its packed
 /// `AtomicU64` coordination word (even = free, odd = claimed by a live helper thread).
@@ -62,12 +69,14 @@ const GEN_SHIFT: u32 = 32;
 /// [`DedicatedWorker`] so batch dispatch skips it.
 const DEDICATED_BIT: u64 = 1_u64 << 31;
 
-/// Format: bit 30 of a worker slot's coordination word; set by [`BulkPool::stop`] before sending
-/// [`BulkMsg::Stop`] so shard senders stop enqueueing new jobs immediately.
+/// Format: bit 30 of a worker slot's coordination word; set by [`BulkPool::stop`] or helper exit
+/// before channel teardown so shard senders stop enqueueing new jobs immediately.
 const STOPPING_BIT: u64 = 1_u64 << 30;
 
-/// Format: low 30 bits of a worker slot's coordination word counting shard tasks currently parked
-/// in async `Sender::send().await` on that worker's inbox (untouched on the fast `try_send` path).
+/// Format: low 30 bits of a worker slot's coordination word counting shard tasks currently
+/// dispatching via `try_send` or parked in async `Sender::send().await` on that worker's inbox;
+/// [`SlotToken::try_claim_dedicated`] requires `waiters == 0` so no batch send can race past
+/// `DEDICATED_BIT`.
 const WAITERS_MASK: u64 = STOPPING_BIT - 1;
 
 /// Format: highest even generation claimable from a 32-bit generation field (leaves room for the
@@ -148,7 +157,6 @@ impl SlotToken {
   }
 
   /// Whether this worker is live and available for batch dispatch (not dedicated and not stopping).
-  /// Read-only `Acquire` load: zero atomic RMW on the per-item fast path.
   fn is_batch_available(self) -> bool {
     self.slot().is_some_and(|slot| {
       let word = slot.word.load(Ordering::Acquire);
@@ -156,8 +164,9 @@ impl SlotToken {
     })
   }
 
-  /// Increments the slow-path async-sender waiter count if this worker is live, non-dedicated,
-  /// and non-stopping. Returned [`WaiterGuard`] decrements atomically on drop (including cancel).
+  /// Increments the active batch-sender count (`waiters`) if this worker is live, non-dedicated,
+  /// and non-stopping. Held across both non-blocking `try_send` and async `send().await`; the
+  /// returned [`WaiterGuard`] decrements atomically on drop (including cancellation).
   fn try_enter_waiter(self) -> Option<WaiterGuard> {
     let slot = self.slot()?;
     slot
@@ -213,7 +222,7 @@ impl SlotToken {
   }
 }
 
-/// RAII guard decrementing a worker's slow-path async-sender waiter count on completion or drop.
+/// RAII guard decrementing a worker's active batch-sender count on completion or drop.
 struct WaiterGuard {
   token: SlotToken,
 }
@@ -254,12 +263,40 @@ impl Drop for DedicatedGuard {
   }
 }
 
-/// Derived worker count for the daemon's parked bulk-compute helper pool: physical cores outside
-/// the spinning shard count, naturally zero when `cpus_at_once <= shards` (R3, R8).
+/// RAII guard held for the entire lifetime of a helper OS thread so normal exit, channel close,
+/// or panic unwind always sets `STOPPING_BIT` on its slot.
+struct WorkerExitGuard(SlotToken);
+
+impl Drop for WorkerExitGuard {
+  fn drop(&mut self) {
+    self.0.mark_stopping();
+  }
+}
+
+/// Armed around a dedicated job body so an unwind sets `STOPPING_BIT` BEFORE [`DedicatedGuard`]
+/// drops and clears `DEDICATED_BIT`, preventing any shard from claiming the dying worker.
+struct WorkerPanicGuard(Option<SlotToken>);
+
+impl WorkerPanicGuard {
+  fn disarm(&mut self) {
+    self.0 = None;
+  }
+}
+
+impl Drop for WorkerPanicGuard {
+  fn drop(&mut self) {
+    if let Some(token) = self.0 {
+      token.mark_stopping();
+    }
+  }
+}
+
+/// Derived worker count for the daemon's parked bulk-compute helper pool: logical CPUs in budget
+/// outside the spinning shard count, naturally zero when `cpus_at_once <= shards` (R3, R8).
 pub(crate) fn derived_workers(cpus_at_once: usize, shards: u16) -> Derived<usize> {
   derived!(
     cpus_at_once.saturating_sub(usize::from(shards)),
-    "physical cores outside spinning shards",
+    "logical CPUs in budget outside spinning shards",
     ["cpus_at_once", "runtime_config.shards"]
   )
 }
@@ -288,9 +325,9 @@ pub(crate) fn derived_waiters(
   )
 }
 
-/// Type-erased unit of work passed to a parked helper thread (`Some(worker_idx)` when executed on
-/// helper `worker_idx`, `None` when executed inline on fallback).
-type BoxedJob = Box<dyn FnOnce(Option<usize>) + Send + 'static>;
+/// Type-erased unit of work passed to a parked helper thread (`Some((worker_idx, token))` when
+/// executed on helper `worker_idx`, `None` when executed inline on fallback).
+type BoxedJob = Box<dyn FnOnce(Option<(usize, SlotToken)>) + Send + 'static>;
 
 /// Message carried over one helper thread's bounded inbox channel.
 enum BulkMsg {
@@ -368,7 +405,7 @@ impl BulkPool {
   /// `workers.get() == 0`, spawns zero threads and returns an empty pool whose shard end is
   /// `None` (R8 inline path).
   pub(crate) fn start_with(workers: Derived<usize>, waiters: Derived<usize>) -> Self {
-    let count = workers.get();
+    let count = workers.get().min(MAX_POOL_SLOTS);
     let bounded_waiters = waiters.get().clamp(1, MAX_CELLS);
     let mut handles = Vec::with_capacity(count);
     for worker_idx in 0..count {
@@ -422,33 +459,59 @@ impl BulkPool {
   }
 
   /// Stops every helper thread cleanly and joins them all. Idempotent and deadlock-free even if
-  /// cloned shard senders still exist: marks every slot stopping, delivers [`BulkMsg::Stop`] to
-  /// every worker, drops this pool's senders, joins every [`WaitedThread`], and then releases
-  /// every generational slot.
+  /// cloned shard senders still exist: marks every slot stopping, wakes idle/non-full workers in
+  /// a non-blocking pass before blocking on full inboxes, joins every [`WaitedThread`], and then
+  /// releases every generational slot.
   pub(crate) fn stop(&mut self) {
     let mut handles = std::mem::take(&mut self.handles);
-    for handle in &handles {
-      handle.token.mark_stopping();
+    mark_all_stopping(&handles);
+    let deferred = try_send_stop_pass(&mut handles);
+    for tx in deferred {
+      send_stop(&tx);
     }
-    for handle in &mut handles {
-      if let Some(tx) = handle.tx.take() {
-        send_stop(&tx);
-      }
-    }
-    for handle in &mut handles {
-      if let Some(thread) = handle.thread.take()
-        && thread.join().is_err()
-      {
-        slates_machine::log_line!("slates-server: a bulk pool helper thread panicked");
-      }
-      handle.token.release();
-    }
+    join_and_release_all(handles);
   }
 }
 
 impl Drop for BulkPool {
   fn drop(&mut self) {
     self.stop();
+  }
+}
+
+/// Marks every worker slot stopping so shard senders refuse new work before shutdown messages.
+fn mark_all_stopping(handles: &[WorkerHandle]) {
+  for handle in handles {
+    handle.token.mark_stopping();
+  }
+}
+
+/// Non-blocking first pass of [`BulkPool::stop`]: delivers [`BulkMsg::Stop`] to every idle or
+/// non-full worker immediately so they exit in parallel, returning full senders for the blocking
+/// second pass.
+fn try_send_stop_pass(handles: &mut [WorkerHandle]) -> Vec<Sender<BulkMsg>> {
+  let mut deferred = Vec::new();
+  for handle in handles {
+    let Some(tx) = handle.tx.take() else {
+      continue;
+    };
+    match tx.try_send(BulkMsg::Stop) {
+      Ok(()) | Err(SyncError::Closed(_)) => {}
+      Err(SyncError::Full(_) | SyncError::NotOnShardThread(_)) => deferred.push(tx),
+    }
+  }
+  deferred
+}
+
+/// Joins every helper thread in `handles` and releases its generational slot afterward.
+fn join_and_release_all(handles: Vec<WorkerHandle>) {
+  for mut handle in handles {
+    if let Some(thread) = handle.thread.take()
+      && thread.join().is_err()
+    {
+      slates_machine::log_line!("slates-server: a bulk pool helper thread panicked");
+    }
+    handle.token.release();
   }
 }
 
@@ -472,7 +535,7 @@ fn spawn_one_worker(worker_idx: usize, waiters: usize) -> Option<WorkerHandle> {
     }
   };
   let builder = std::thread::Builder::new().name(format!("slates-bulk-{worker_idx}"));
-  match spawn_waited(builder, move || worker_loop(inbox, worker_idx)) {
+  match spawn_waited(builder, move || worker_loop(inbox, worker_idx, token)) {
     Ok(thread) => Some(WorkerHandle {
       token,
       tx: Some(tx),
@@ -508,40 +571,22 @@ fn send_stop(tx: &Sender<BulkMsg>) {
 }
 
 /// Parked OS-thread worker loop: blocks inside `blocking_recv()` with zero spinning until a job
-/// arrives, [`BulkMsg::Stop`] is received, or every sender drops.
-fn worker_loop(mut inbox: ChannelReceiver<BulkMsg>, worker_idx: usize) {
+/// arrives, [`BulkMsg::Stop`] is received, or every sender drops. [`WorkerExitGuard`] sets
+/// `STOPPING_BIT` on any exit or panic unwind.
+fn worker_loop(mut inbox: ChannelReceiver<BulkMsg>, worker_idx: usize, token: SlotToken) {
+  let _exit_guard = WorkerExitGuard(token);
   while let Ok(msg) = inbox.blocking_recv() {
     match msg {
-      BulkMsg::Run(job) => job(Some(worker_idx)),
+      BulkMsg::Run(job) => job(Some((worker_idx, token))),
       BulkMsg::Dedicated { job, guard } => {
-        if drain_before_dedicated(&mut inbox, worker_idx) {
-          drop(job);
-          drop(guard);
-          break;
-        }
-        job(Some(worker_idx));
-        drop(guard);
+        let _guard = guard;
+        let mut panic_stop = WorkerPanicGuard(Some(token));
+        job(Some((worker_idx, token)));
+        panic_stop.disarm();
       }
       BulkMsg::Stop => break,
     }
   }
-}
-
-/// Drains any already-queued fast-path batch jobs that raced into `inbox` right behind a
-/// [`BulkMsg::Dedicated`] message so unrelated batch items never stall behind a long-lived
-/// streaming helper. Returns `true` if [`BulkMsg::Stop`] was encountered.
-fn drain_before_dedicated(inbox: &mut ChannelReceiver<BulkMsg>, worker_idx: usize) -> bool {
-  while let Ok(Some(queued)) = inbox.try_recv() {
-    match queued {
-      BulkMsg::Run(batch_job) => batch_job(Some(worker_idx)),
-      BulkMsg::Dedicated { job, guard } => {
-        job(Some(worker_idx));
-        drop(guard);
-      }
-      BulkMsg::Stop => return true,
-    }
-  }
-  false
 }
 
 /// Per-shard observable counters for [`BulkPool`] execution (non-vacuity proofs in tests and
@@ -624,8 +669,9 @@ fn update_counts(update: impl FnOnce(&mut BulkCounts)) {
   });
 }
 
-/// Total endpoint slots installed on this shard thread when running inside a `slates-rt` shard;
-/// returns `0` off-shard or when no live endpoints are installed so callers take the inline path.
+/// Total endpoint slots installed on this shard thread when running inside a `slates-rt` shard
+/// with at least one batch-available worker; returns `0` off-shard or when all workers are
+/// stopping or exclusively dedicated so callers take the direct inline path without boxing.
 fn active_shard_endpoints() -> usize {
   if current_shard().is_none() {
     return 0;
@@ -633,11 +679,37 @@ fn active_shard_endpoints() -> usize {
   END.with(|slot| {
     slot.try_borrow().ok().map_or(0, |slot| {
       slot.as_ref().map_or(0, |end| {
-        if end.endpoints.iter().any(|ep| ep.token.is_live()) {
+        if end.endpoints.iter().any(|ep| ep.token.is_batch_available()) {
           end.endpoints.len()
         } else {
           0
         }
+      })
+    })
+  })
+}
+
+/// Whether at least one installed worker endpoint is currently live, non-dedicated, and
+/// non-stopping.
+fn has_batch_available_worker() -> bool {
+  END.with(|slot| {
+    slot.try_borrow().ok().is_some_and(|slot| {
+      slot
+        .as_ref()
+        .is_some_and(|end| end.endpoints.iter().any(|ep| ep.token.is_batch_available()))
+    })
+  })
+}
+
+/// Whether at least one installed worker endpoint is batch-available and not marked busy in
+/// `skip_busy`.
+fn has_eligible_worker(skip_busy: &[bool]) -> bool {
+  END.with(|slot| {
+    slot.try_borrow().ok().is_some_and(|slot| {
+      slot.as_ref().is_some_and(|end| {
+        end.endpoints.iter().enumerate().any(|(idx, ep)| {
+          !skip_busy.get(idx).copied().unwrap_or(false) && ep.token.is_batch_available()
+        })
       })
     })
   })
@@ -676,15 +748,49 @@ fn try_dispatch_msg(
   })
 }
 
-/// Returns whether worker `idx` is eligible for batch dispatch (live, not dedicated/stopping, and
-/// not already executing an in-flight item for this batch).
-fn endpoint_eligible(endpoints: &[WorkerEndpoint], skip_busy: &[bool], idx: usize) -> bool {
+/// Attempts a non-blocking send onto endpoint `idx` while holding a [`WaiterGuard`]. Holding
+/// `waiters > 0` across `ep.tx.try_send` prevents [`SlotToken::try_claim_dedicated`] from
+/// succeeding concurrently, establishing a happens-before edge so every prior batch item is
+/// enqueued strictly ahead of [`BulkMsg::Dedicated`] in FIFO inbox order.
+fn try_send_on_endpoint(
+  endpoints: &[WorkerEndpoint],
+  skip_busy: &[bool],
+  idx: usize,
+  msg: BulkMsg,
+) -> Result<(), BulkMsg> {
   if skip_busy.get(idx).copied().unwrap_or(false) {
-    return false;
+    return Err(msg);
   }
-  endpoints
-    .get(idx)
-    .is_some_and(|ep| ep.token.is_batch_available())
+  let Some(ep) = endpoints.get(idx) else {
+    return Err(msg);
+  };
+  let Some(_waiter) = ep.token.try_enter_waiter() else {
+    return Err(msg);
+  };
+  ep.tx.try_send(msg).map_err(unpack_sync_error)
+}
+
+/// Scans `endpoints` from this shard's rotating cursor, skipping `preferred` (already attempted)
+/// and any workers marked busy in `skip_busy`.
+fn scan_endpoints_from_cursor(
+  endpoints: &[WorkerEndpoint],
+  preferred: Option<usize>,
+  skip_busy: &[bool],
+  mut msg: BulkMsg,
+) -> Result<usize, BulkMsg> {
+  let len = endpoints.len();
+  let start = take_cursor(len);
+  for offset in 0..len {
+    let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
+    if preferred == Some(idx) {
+      continue;
+    }
+    match try_send_on_endpoint(endpoints, skip_busy, idx, msg) {
+      Ok(()) => return Ok(idx),
+      Err(unsent) => msg = unsent,
+    }
+  }
+  Err(msg)
 }
 
 /// Non-blocking dispatch scan over `endpoints`, trying `preferred` first and then scanning from
@@ -695,33 +801,16 @@ fn try_dispatch_in_endpoints(
   skip_busy: &[bool],
   mut msg: BulkMsg,
 ) -> Result<usize, BulkMsg> {
-  let len = endpoints.len();
-  if len == 0 {
+  if endpoints.is_empty() {
     return Err(msg);
   }
-  if let Some(pref) = preferred
-    && endpoint_eligible(endpoints, skip_busy, pref)
-    && let Some(ep) = endpoints.get(pref)
-  {
-    match ep.tx.try_send(msg) {
+  if let Some(pref) = preferred {
+    match try_send_on_endpoint(endpoints, skip_busy, pref, msg) {
       Ok(()) => return Ok(pref),
-      Err(err) => msg = unpack_sync_error(err),
+      Err(unsent) => msg = unsent,
     }
   }
-  let start = take_cursor(len);
-  for offset in 0..len {
-    let idx = start.saturating_add(offset).checked_rem(len).unwrap_or(0);
-    if preferred == Some(idx) || !endpoint_eligible(endpoints, skip_busy, idx) {
-      continue;
-    }
-    if let Some(ep) = endpoints.get(idx) {
-      match ep.tx.try_send(msg) {
-        Ok(()) => return Ok(idx),
-        Err(err) => msg = unpack_sync_error(err),
-      }
-    }
-  }
-  Err(msg)
+  scan_endpoints_from_cursor(endpoints, preferred, skip_busy, msg)
 }
 
 /// Picks one unreserved live worker, registers a [`WaiterGuard`] on its slot, and clones only
@@ -755,6 +844,29 @@ fn unpack_sync_error<T>(error: SyncError<T>) -> T {
   }
 }
 
+/// Pure predicate mirroring `slates_rt::waker::polling_task` via public APIs: `true` iff `waker`
+/// belongs to the shard's currently running `slates-rt` task (including 32-bit slot-only wakers).
+fn is_current_slates_waker(waker: &Waker) -> bool {
+  let Some(carried) = slates_rt::waker::word_of(waker) else {
+    return false;
+  };
+  let Some(current) = slates_rt::futures::current_task() else {
+    return false;
+  };
+  let current = current.0;
+  current.shard() == carried.shard()
+    && current.slot() == carried.slot()
+    && (carried.generation() == current.generation()
+      || carried.generation() == slates_mem::Encoded::ANY_GENERATION)
+}
+
+/// Zero-cost `poll_fn` probe returning `true` iff this future is currently polled by the active
+/// `slates-rt` shard task with its own waker. Returns `false` off-shard or under foreign wakers
+/// such as `Waker::noop()`.
+async fn polling_on_slates_task() -> bool {
+  std::future::poll_fn(|cx| Poll::Ready(is_current_slates_waker(cx.waker()))).await
+}
+
 /// Cooperative step ceiling for inline execution on a shard (`<= STEP_QUANTUM_CEILING_NS`, R9).
 fn inline_step_ceiling_ns() -> u64 {
   let cap = crate::config::STEP_QUANTUM_CEILING_NS;
@@ -764,20 +876,75 @@ fn inline_step_ceiling_ns() -> u64 {
   }
 }
 
+/// A-783 cooperative inline pacer shared by [`run_inline_paced`] and [`BatchRunner`] inline
+/// recovery: checks `others_waiting()` only once a shard quantum (`step_budget_ns`) has elapsed
+/// since the last check, and enforces `inline_step_ceiling_ns()` as a hard turn cap (R9).
+struct InlinePacer {
+  can_yield: bool,
+  quantum_ns: u64,
+  ceiling_ns: u64,
+  turn_began_ns: u64,
+  last_check_ns: u64,
+}
+
+impl InlinePacer {
+  fn new(can_yield: bool) -> Self {
+    let ceiling_ns = inline_step_ceiling_ns();
+    let quantum_ns = slates_rt::futures::step_budget_ns()
+      .filter(|&step| step > 0)
+      .map_or(ceiling_ns, |step| step.min(ceiling_ns));
+    let now = if can_yield {
+      slates_rt::futures::now_ns()
+    } else {
+      0
+    };
+    Self {
+      can_yield,
+      quantum_ns,
+      ceiling_ns,
+      turn_began_ns: now,
+      last_check_ns: now,
+    }
+  }
+
+  fn reset_turn(&mut self) {
+    if self.can_yield {
+      let now = slates_rt::futures::now_ns();
+      self.turn_began_ns = now;
+      self.last_check_ns = now;
+    }
+  }
+
+  async fn maybe_yield(&mut self) {
+    if !self.can_yield {
+      return;
+    }
+    let now = slates_rt::futures::now_ns();
+    let hit_ceiling = now.saturating_sub(self.turn_began_ns) >= self.ceiling_ns;
+    let should_yield = if hit_ceiling {
+      true
+    } else if now.saturating_sub(self.last_check_ns) >= self.quantum_ns {
+      self.last_check_ns = now;
+      slates_rt::futures::others_waiting()
+    } else {
+      false
+    };
+    if should_yield {
+      slates_rt::futures::yield_now().await;
+      self.reset_turn();
+    }
+  }
+}
+
 /// Runs `items` cooperatively inline with one reusable `S::default()` scratch value (R8 unified
-/// fallback for `workers == 0`, absent TLS, off-shard calls, or exhausted sync cells).
-async fn run_inline_paced<T, R, S, F>(items: Vec<T>, work: F) -> Vec<R>
+/// fallback for `workers == 0`, absent TLS, off-shard or foreign-waker calls, all workers
+/// dedicated, or exhausted sync cells).
+async fn run_inline_paced<T, R, S, F>(items: Vec<T>, work: F, can_yield: bool) -> Vec<R>
 where
   S: Default,
   F: Fn(&mut S, T) -> R,
 {
-  let on_shard = current_shard().is_some();
-  let ceiling_ns = inline_step_ceiling_ns();
-  let mut turn_began = if on_shard {
-    slates_rt::futures::now_ns()
-  } else {
-    0
-  };
+  let mut pacer = InlinePacer::new(can_yield);
   let mut scratch = S::default();
   let mut out = Vec::with_capacity(items.len());
   let mut iter = items.into_iter().peekable();
@@ -786,12 +953,8 @@ where
     update_counts(|counts| {
       counts.inline_items = counts.inline_items.saturating_add(1);
     });
-    if on_shard && iter.peek().is_some() {
-      let now = slates_rt::futures::now_ns();
-      if now.saturating_sub(turn_began) >= ceiling_ns || slates_rt::futures::others_waiting() {
-        slates_rt::futures::yield_now().await;
-        turn_began = slates_rt::futures::now_ns();
-      }
+    if iter.peek().is_some() {
+      pacer.maybe_yield().await;
     }
   }
   out
@@ -801,7 +964,8 @@ where
 enum BatchOutcome<T, R> {
   /// Completed normally with result `R`.
   Done(R),
-  /// Dropped unrun (carries `Some(item)` for inline recovery) or unwound in test (`None`).
+  /// Dropped unrun (carries `Some(item)` for paced inline recovery) or unwound inside the user
+  /// closure in a debug/test build (`None`, where release builds abort on panic).
   Aborted(Option<T>),
 }
 
@@ -819,6 +983,7 @@ struct DispatchedJob<T, R, S, F> {
   item_idx: usize,
   payload: Option<(T, S, F)>,
   reply_tx: Option<Sender<BatchReply<T, R, S>>>,
+  worker_token: Option<SlotToken>,
 }
 
 impl<T, R, S, F> DispatchedJob<T, R, S, F>
@@ -837,17 +1002,24 @@ where
       item_idx,
       payload: Some(payload),
       reply_tx: Some(reply_tx),
+      worker_token: None,
     };
-    BulkMsg::Run(Box::new(move |ran_on| job.run(ran_on)))
+    BulkMsg::Run(Box::new(move |ctx| job.run(ctx)))
   }
 
-  fn run(mut self, ran_on: Option<usize>) {
+  fn run(mut self, ctx: Option<(usize, SlotToken)>) {
     let Some((item, mut scratch, work)) = self.payload.take() else {
       return;
     };
+    let (ran_on, worker_token) = match ctx {
+      Some((idx, token)) => (Some(idx), Some(token)),
+      None => (None, None),
+    };
+    self.worker_token = worker_token;
     let result = work(&mut scratch, item);
+    self.worker_token = None;
     if let Some(tx) = self.reply_tx.take() {
-      // Reply channel capacity equals `max_in_flight`, so `try_send` succeeds unless the caller
+      // Reply channel capacity is `max_in_flight + 1`, so `try_send` succeeds unless the caller
       // cancelled the batch future and dropped `reply_rx`.
       let _ = tx.try_send(BatchReply {
         ran_on,
@@ -866,7 +1038,12 @@ impl<T, R, S, F> Drop for DispatchedJob<T, R, S, F> {
     };
     let (item, scratch) = match self.payload.take() {
       Some((item, scratch, _)) => (Some(item), Some(scratch)),
-      None => (None, None),
+      None => {
+        if let Some(token) = self.worker_token.take() {
+          token.mark_stopping();
+        }
+        (None, None)
+      }
     };
     let _ = tx.try_send(BatchReply {
       ran_on: None,
@@ -892,9 +1069,12 @@ struct BatchRunner<T, R, S, F> {
   reply_tx: Sender<BatchReply<T, R, S>>,
   reply_rx: ChannelReceiver<BatchReply<T, R, S>>,
   /// One already-boxed item that met saturated worker inboxes on `try_send`; retried first on the
-  /// next reply or passed directly into `Sender::send().await` without re-boxing or premature
-  /// inline execution. Declared after `reply_rx` so cancellation closes `reply_rx` first.
+  /// next reply or passed directly into `Sender::send().await` without re-boxing. Declared after
+  /// `reply_rx` so cancellation closes `reply_rx` first.
   staged_unsent: Option<BulkMsg>,
+  /// Unrun items recovered via `BatchOutcome::Aborted(Some(item))`, bounded by `max_in_flight`
+  /// and executed inline under `self.pacer`.
+  inline_queue: Vec<(usize, T)>,
   slots: Vec<Option<R>>,
   scratch_pool: Vec<S>,
   /// Per-worker busy flags for THIS batch: caps each batch to at most 1 in-flight item per worker
@@ -902,6 +1082,8 @@ struct BatchRunner<T, R, S, F> {
   /// while other workers dynamically steal the remaining work.
   worker_busy: Vec<bool>,
   workers_seen: Vec<bool>,
+  pacer: InlinePacer,
+  fallback_inline_only: bool,
   in_flight: usize,
   completed: usize,
   offloaded_items: u64,
@@ -937,10 +1119,13 @@ where
       reply_tx,
       reply_rx,
       staged_unsent: None,
+      inline_queue: Vec::new(),
       slots,
       scratch_pool: Vec::with_capacity(worker_slots),
       worker_busy,
       workers_seen,
+      pacer: InlinePacer::new(true),
+      fallback_inline_only: false,
       in_flight: 0,
       completed: 0,
       offloaded_items: 0,
@@ -962,22 +1147,26 @@ where
     ))
   }
 
+  /// Marks `worker_idx` busy for this batch and increments `in_flight`.
+  fn mark_dispatched(&mut self, worker_idx: usize) {
+    if let Some(busy) = self.worker_busy.get_mut(worker_idx) {
+      *busy = true;
+    }
+    self.in_flight = self.in_flight.saturating_add(1);
+  }
+
   /// Non-blockingly dispatches pending items up to `self.max_in_flight`, preferring `preferred`
-  /// first when a hot worker just replied and never queueing a second item of this batch behind a
-  /// worker already marked in `self.worker_busy`. Holds any unsent boxed message in
-  /// `self.staged_unsent` for the next reply or backpressure send.
+  /// first when a hot worker just replied and avoiding boxing when no eligible worker exists.
   fn fill_nonblocking(&mut self, mut preferred: Option<usize>) {
     while self.in_flight < self.max_in_flight {
+      if self.staged_unsent.is_none() && !has_eligible_worker(&self.worker_busy) {
+        break;
+      }
       let Some(msg) = self.next_message() else {
         break;
       };
       match try_dispatch_msg(preferred.take(), &self.worker_busy, msg) {
-        Ok(worker_idx) => {
-          if let Some(busy) = self.worker_busy.get_mut(worker_idx) {
-            *busy = true;
-          }
-          self.in_flight = self.in_flight.saturating_add(1);
-        }
+        Ok(worker_idx) => self.mark_dispatched(worker_idx),
         Err(unsent) => {
           self.staged_unsent = Some(unsent);
           break;
@@ -986,20 +1175,65 @@ where
     }
   }
 
-  /// Executes an unsent boxed message inline (`ran_on = None`) and immediately drains its
-  /// synchronous reply into `self.slots`.
+  /// Stores one finished item result into `self.slots[item_idx]` and updates batch counters.
+  fn store_result(&mut self, item_idx: usize, result: R, ran_on: Option<usize>) {
+    if let Some(slot) = self.slots.get_mut(item_idx) {
+      *slot = Some(result);
+    }
+    self.completed = self.completed.saturating_add(1);
+    if let Some(worker_idx) = ran_on {
+      self.offloaded_items = self.offloaded_items.saturating_add(1);
+      if let Some(seen) = self.workers_seen.get_mut(worker_idx) {
+        *seen = true;
+      }
+    } else {
+      self.inline_items = self.inline_items.saturating_add(1);
+    }
+  }
+
+  /// Runs one pending or recovered item directly inline without boxing or channel traffic.
+  fn run_item_inline(&mut self, item_idx: usize, item: T) {
+    let mut scratch = self.scratch_pool.pop().unwrap_or_default();
+    let result = (self.work)(&mut scratch, item);
+    self.scratch_pool.push(scratch);
+    self.store_result(item_idx, result, None);
+  }
+
+  /// Executes an unsent boxed message inline (`ctx = None`) and drains every buffered reply from
+  /// `self.reply_rx`. Reply capacity is `max_in_flight + 1`, so `job(None)` never hits `Full`
+  /// even when all `max_in_flight` worker replies are already queued in `self.reply_rx`.
   fn finish_unsent_inline(&mut self, unsent: BulkMsg) {
     if let BulkMsg::Run(job) = unsent {
-      job(None);
       self.in_flight = self.in_flight.saturating_add(1);
-      if let Ok(Some(reply)) = self.reply_rx.try_recv() {
+      job(None);
+      while let Ok(Some(reply)) = self.reply_rx.try_recv() {
         self.apply_reply(reply);
       }
     }
   }
 
+  /// Records the outcome of one completed or aborted reply without blocking or unpaced work.
+  fn record_outcome(
+    &mut self,
+    item_idx: usize,
+    ran_on: Option<usize>,
+    outcome: BatchOutcome<T, R>,
+  ) {
+    match outcome {
+      BatchOutcome::Done(result) => self.store_result(item_idx, result, ran_on),
+      BatchOutcome::Aborted(Some(item)) => {
+        self.worker_busy.fill(false);
+        self.inline_queue.push((item_idx, item));
+      }
+      BatchOutcome::Aborted(None) => {
+        self.worker_busy.fill(false);
+        self.completed = self.completed.saturating_add(1);
+      }
+    }
+  }
+
   /// Records one completed reply, recycles its scratch state, clears that worker's busy bit, and
-  /// recovers unrun items inline.
+  /// queues any unrun item onto `self.inline_queue` for paced recovery.
   fn apply_reply(&mut self, reply: BatchReply<T, R, S>) {
     self.in_flight = self.in_flight.saturating_sub(1);
     if let Some(worker_idx) = reply.ran_on
@@ -1010,39 +1244,34 @@ where
     if let Some(scratch) = reply.scratch {
       self.scratch_pool.push(scratch);
     }
-    match reply.outcome {
-      BatchOutcome::Done(result) => {
-        if let Some(slot) = self.slots.get_mut(reply.item_idx) {
-          *slot = Some(result);
-        }
-        self.completed = self.completed.saturating_add(1);
-        if let Some(worker_idx) = reply.ran_on {
-          self.offloaded_items = self.offloaded_items.saturating_add(1);
-          if let Some(seen) = self.workers_seen.get_mut(worker_idx) {
-            *seen = true;
-          }
-        } else {
-          self.inline_items = self.inline_items.saturating_add(1);
-        }
-      }
-      BatchOutcome::Aborted(Some(item)) => {
-        self.worker_busy.fill(false);
-        let mut scratch = self.scratch_pool.pop().unwrap_or_default();
-        let result = (self.work)(&mut scratch, item);
-        self.scratch_pool.push(scratch);
-        if let Some(slot) = self.slots.get_mut(reply.item_idx) {
-          *slot = Some(result);
-        }
-        self.completed = self.completed.saturating_add(1);
-        self.inline_items = self.inline_items.saturating_add(1);
-      }
-      BatchOutcome::Aborted(None) => {
-        self.worker_busy.fill(false);
-        self.completed = self.completed.saturating_add(1);
-      }
-    }
+    self.record_outcome(reply.item_idx, reply.ran_on, reply.outcome);
     if self.in_flight == 0 {
       self.worker_busy.fill(false);
+    }
+  }
+
+  /// Executes all recovered `Aborted(Some(item))` items inline, paced against A-783 quantum and
+  /// `inline_step_ceiling_ns()`.
+  async fn drain_inline_queue(&mut self) {
+    while let Some((item_idx, item)) = self.inline_queue.pop() {
+      self.run_item_inline(item_idx, item);
+      if self.completed < self.len {
+        self.pacer.maybe_yield().await;
+      }
+    }
+  }
+
+  /// Runs pending items directly inline without boxing or channel round-trips while no
+  /// batch-available worker exists (or `fallback_inline_only` is active).
+  async fn run_inline_while_unavailable(&mut self) {
+    while self.fallback_inline_only || !has_batch_available_worker() {
+      let Some((item_idx, item)) = self.pending.next() else {
+        break;
+      };
+      self.run_item_inline(item_idx, item);
+      if self.completed < self.len {
+        self.pacer.maybe_yield().await;
+      }
     }
   }
 
@@ -1050,7 +1279,9 @@ where
   async fn run(mut self) -> Vec<R> {
     self.fill_nonblocking(None);
     while self.completed < self.len {
-      if self.in_flight > 0 {
+      if !self.inline_queue.is_empty() {
+        self.drain_inline_queue().await;
+      } else if self.in_flight > 0 {
         if !self.step_await_reply().await {
           break;
         }
@@ -1062,73 +1293,119 @@ where
     self.finish()
   }
 
+  /// Non-blocking drain used only if a caller swapped to a non-slates waker mid-batch after items
+  /// were already in flight, ensuring zero in-flight items are silently lost.
+  async fn poll_in_flight_nonblocking(&mut self) -> bool {
+    let mut progressed = false;
+    while let Ok(Some(reply)) = self.reply_rx.try_recv() {
+      self.apply_reply(reply);
+      progressed = true;
+    }
+    if !progressed && self.in_flight > 0 {
+      slates_rt::futures::yield_now().await;
+    }
+    true
+  }
+
+  /// Receives the next buffered reply without resetting `pacer`, or suspends in `recv().await`
+  /// and resets `pacer` on resume.
+  async fn next_reply(&mut self) -> Result<BatchReply<T, R, S>, SyncError<()>> {
+    match self.reply_rx.try_recv() {
+      Ok(Some(reply)) => Ok(reply),
+      Ok(None) => {
+        let waited = self.reply_rx.recv().await;
+        self.pacer.reset_turn();
+        waited
+      }
+      Err(err) => Err(err),
+    }
+  }
+
   /// Awaits one completion from any worker and immediately feeds that hot worker next.
   async fn step_await_reply(&mut self) -> bool {
-    match self.reply_rx.recv().await {
+    if self.fallback_inline_only {
+      return self.poll_in_flight_nonblocking().await;
+    }
+    match self.next_reply().await {
       Ok(reply) => {
         let hot_worker = reply.ran_on;
         self.apply_reply(reply);
-        self.fill_nonblocking(hot_worker);
+        if self.inline_queue.is_empty() {
+          self.fill_nonblocking(hot_worker);
+        }
         true
+      }
+      Err(SyncError::NotOnShardThread(())) => {
+        self.fallback_inline_only = true;
+        self.poll_in_flight_nonblocking().await
       }
       Err(_) => false,
     }
   }
 
-  /// Backpressure step when `in_flight == 0` and all unreserved workers were full: awaits room on
-  /// one worker inbox via `Sender::send().await` (bounded by `derived_waiters`, zero
-  /// `SyncError::Full` at `N >= 64`), falling back to cooperative inline execution only if the
-  /// pool is closed or all workers are currently dedicated.
+  /// Sends one already-boxed message via async backpressure (`Sender::send().await`), falling
+  /// back inline on send failure or waker mismatch.
+  async fn send_backpressure_msg(&mut self, msg: BulkMsg) {
+    let Some((worker_idx, tx, _waiter)) = claim_async_sender() else {
+      self.finish_unsent_inline(msg);
+      if self.completed < self.len {
+        self.pacer.maybe_yield().await;
+      }
+      return;
+    };
+    let result = tx.send(msg).await;
+    self.pacer.reset_turn();
+    match result {
+      Ok(()) => self.mark_dispatched(worker_idx),
+      Err(SyncError::NotOnShardThread(unsent)) => {
+        self.fallback_inline_only = true;
+        self.finish_unsent_inline(unsent);
+      }
+      Err(err) => {
+        self.finish_unsent_inline(unpack_sync_error(err));
+        if self.completed < self.len {
+          self.pacer.maybe_yield().await;
+        }
+      }
+    }
+  }
+
+  /// Backpressure step when `in_flight == 0`: executes directly inline without boxing when no
+  /// batch-available worker exists, otherwise awaits room via `Sender::send().await` (bounded by
+  /// `derived_waiters`, zero `SyncError::Full` at `N >= 64`).
   async fn step_backpressure(&mut self) {
+    if self.fallback_inline_only || !has_batch_available_worker() {
+      if let Some(unsent) = self.staged_unsent.take() {
+        self.finish_unsent_inline(unsent);
+        if self.completed < self.len {
+          self.pacer.maybe_yield().await;
+        }
+        return;
+      }
+      self.run_inline_while_unavailable().await;
+      return;
+    }
     let Some(msg) = self.next_message() else {
       return;
     };
-    let msg = match try_dispatch_msg(None, &self.worker_busy, msg) {
-      Ok(worker_idx) => {
-        if let Some(busy) = self.worker_busy.get_mut(worker_idx) {
-          *busy = true;
-        }
-        self.in_flight = self.in_flight.saturating_add(1);
-        return;
-      }
-      Err(unsent) => unsent,
-    };
-    if let Some((worker_idx, tx, _waiter)) = claim_async_sender() {
-      match tx.send(msg).await {
-        Ok(()) => {
-          if let Some(busy) = self.worker_busy.get_mut(worker_idx) {
-            *busy = true;
-          }
-          self.in_flight = self.in_flight.saturating_add(1);
-          return;
-        }
-        Err(err) => {
-          self.finish_unsent_inline(unpack_sync_error(err));
-          slates_rt::futures::yield_now().await;
-          return;
-        }
-      }
+    match try_dispatch_msg(None, &self.worker_busy, msg) {
+      Ok(worker_idx) => self.mark_dispatched(worker_idx),
+      Err(unsent) => self.send_backpressure_msg(unsent).await,
     }
-    self.finish_unsent_inline(msg);
-    slates_rt::futures::yield_now().await;
   }
 
-  /// Finishes any staged or pending items inline if the reply channel failed off-shard.
+  /// Safety drain if the main loop ever exited on a closed reply channel.
   async fn drain_remaining_inline(&mut self) {
+    self.drain_inline_queue().await;
     if let Some(unsent) = self.staged_unsent.take() {
       self.finish_unsent_inline(unsent);
-      slates_rt::futures::yield_now().await;
+      self.drain_inline_queue().await;
     }
-    for (item_idx, item) in self.pending.by_ref() {
-      let mut scratch = self.scratch_pool.pop().unwrap_or_default();
-      let result = (self.work)(&mut scratch, item);
-      self.scratch_pool.push(scratch);
-      if let Some(slot) = self.slots.get_mut(item_idx) {
-        *slot = Some(result);
+    while let Some((item_idx, item)) = self.pending.next() {
+      self.run_item_inline(item_idx, item);
+      if self.completed < self.len {
+        self.pacer.maybe_yield().await;
       }
-      self.completed = self.completed.saturating_add(1);
-      self.inline_items = self.inline_items.saturating_add(1);
-      slates_rt::futures::yield_now().await;
     }
   }
 
@@ -1156,8 +1433,8 @@ where
 
 /// Runs `items` across the daemon's parked helper pool using dynamic work-stealing and returns
 /// results in exact input-index order. Reuses one `S::default()` scratch value per active worker
-/// across items in the batch (and one total on the `workers == 0` inline path), dropping all
-/// scratch values as soon as the batch finishes or cancels.
+/// across items in the batch (and one total on the inline path), dropping all scratch values as
+/// soon as the batch finishes or cancels.
 pub(crate) async fn run_batch_with_state<T, R, S, F>(items: Vec<T>, work: F) -> Vec<R>
 where
   T: Send + 'static,
@@ -1169,13 +1446,21 @@ where
   if len == 0 {
     return Vec::new();
   }
-  let worker_slots = active_shard_endpoints();
+  let on_slates_task = polling_on_slates_task().await;
+  let worker_slots = if on_slates_task {
+    active_shard_endpoints()
+  } else {
+    0
+  };
   if worker_slots == 0 {
-    return run_inline_paced(items, work).await;
+    return run_inline_paced(items, work, on_slates_task).await;
   }
   let max_in_flight = len.min(worker_slots).max(1);
-  let Ok(reply_pair) = channel_with::<BatchReply<T, R, S>>(max_in_flight, worker_slots) else {
-    return run_inline_paced(items, work).await;
+  // Reserve one extra reply slot beyond `max_in_flight` so `finish_unsent_inline` never meets
+  // `Full` even if every worker's reply is already buffered in `reply_rx`.
+  let reply_cap = max_in_flight.saturating_add(1);
+  let Ok(reply_pair) = channel_with::<BatchReply<T, R, S>>(reply_cap, worker_slots) else {
+    return run_inline_paced(items, work, true).await;
   };
   BatchRunner::new(items, work, worker_slots, max_in_flight, reply_pair)
     .run()
@@ -1210,10 +1495,11 @@ enum JobReply<R> {
   Panicked,
 }
 
-/// Self-reporting wrapper for a single offloaded job (`spawn_job` / `spawn_dedicated`).
+/// Self-reporting wrapper for a single finite offloaded job (`spawn_job`).
 struct SingleJob<R> {
   work: Option<Box<dyn FnOnce() -> R + Send>>,
   reply_tx: Option<Sender<JobReply<R>>>,
+  worker_token: Option<SlotToken>,
 }
 
 impl<R: Send + 'static> SingleJob<R> {
@@ -1221,15 +1507,18 @@ impl<R: Send + 'static> SingleJob<R> {
     let job = Self {
       work: Some(work),
       reply_tx: Some(reply_tx),
+      worker_token: None,
     };
-    Box::new(move |_ran_on| job.run())
+    Box::new(move |ctx| job.run(ctx))
   }
 
-  fn run(mut self) {
+  fn run(mut self, ctx: Option<(usize, SlotToken)>) {
     let Some(work) = self.work.take() else {
       return;
     };
+    self.worker_token = ctx.map(|(_, token)| token);
     let result = work();
+    self.worker_token = None;
     if let Some(tx) = self.reply_tx.take() {
       let _ = tx.try_send(JobReply::Done(result));
     }
@@ -1243,7 +1532,12 @@ impl<R> Drop for SingleJob<R> {
     };
     let reply = match self.work.take() {
       Some(unrun) => JobReply::Unrun(unrun),
-      None => JobReply::Panicked,
+      None => {
+        if let Some(token) = self.worker_token.take() {
+          token.mark_stopping();
+        }
+        JobReply::Panicked
+      }
     };
     let _ = tx.try_send(reply);
   }
@@ -1255,22 +1549,16 @@ enum JobState<R> {
   Inline(Option<Box<dyn FnOnce() -> R + Send>>),
 }
 
-/// Non-blocking handle to one offloaded helper job (returned by [`spawn_job`] or
-/// [`DedicatedWorker::spawn`]). Dropping cancels observation safely with zero leaks.
+/// Non-blocking handle to one finite compute job returned by [`spawn_job`]. Dropping cancels
+/// observation safely with zero leaks.
 pub(crate) struct JobHandle<R> {
   state: JobState<R>,
-  dedicated: bool,
 }
 
 impl<R: Send + 'static> JobHandle<R> {
   /// Whether this job was dispatched onto a parked helper OS thread (false when running inline).
   pub(crate) fn is_offloaded(&self) -> bool {
     matches!(self.state, JobState::Offloaded(_))
-  }
-
-  /// Whether this job holds an exclusively reserved helper worker.
-  pub(crate) fn is_dedicated(&self) -> bool {
-    self.dedicated
   }
 
   /// Non-blocking poll for completion without awaiting; returns `Some(result)` once ready.
@@ -1344,7 +1632,6 @@ where
   if active_shard_endpoints() == 0 {
     return JobHandle {
       state: JobState::Inline(Some(boxed)),
-      dedicated: false,
     };
   }
   let Ok((reply_tx, mut reply_rx)) =
@@ -1352,18 +1639,14 @@ where
   else {
     return JobHandle {
       state: JobState::Inline(Some(boxed)),
-      dedicated: false,
     };
   };
   let msg = BulkMsg::Run(SingleJob::into_boxed(boxed, reply_tx));
   match try_dispatch_msg(None, &[], msg) {
     Ok(_) => JobHandle {
       state: JobState::Offloaded(reply_rx),
-      dedicated: false,
     },
     Err(unsent) => {
-      // Dropping `unsent` triggers `SingleJob::drop`, returning `JobReply::Unrun(boxed)` into
-      // `reply_rx` without running the closure eagerly.
       drop(unsent);
       let recovered = match reply_rx.try_recv() {
         Ok(Some(JobReply::Unrun(closure))) => Some(closure),
@@ -1371,8 +1654,124 @@ where
       };
       JobHandle {
         state: JobState::Inline(recovered),
-        dedicated: false,
       }
+    }
+  }
+}
+
+/// Typed refusal returned by [`DedicatedHandle`] when an exclusively reserved helper did not
+/// complete with a value. Dedicated streaming closures are never executed inline on the shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DedicatedError {
+  /// The helper worker stopped before the dedicated job began executing.
+  Stopped,
+  /// The dedicated closure panicked on its helper thread or its reply channel closed.
+  Aborted,
+}
+
+/// Reply sent from a dedicated helper thread back to [`DedicatedHandle`].
+enum DedicatedReply<R> {
+  Done(R),
+  Stopped,
+  Panicked,
+}
+
+/// Self-reporting wrapper for an exclusive dedicated job. Receives `F` via a 1-slot handoff
+/// channel only after [`BulkMsg::Dedicated`] is accepted into the worker's inbox, allowing
+/// [`DedicatedWorker::spawn`] to return `Err(job)` of the exact generic type `F` on any send
+/// failure without boxing or `Any` downcasting.
+struct DedicatedJob<R, F> {
+  handoff_rx: std::sync::mpsc::Receiver<F>,
+  reply_tx: Option<Sender<DedicatedReply<R>>>,
+  started: bool,
+  worker_token: Option<SlotToken>,
+}
+
+impl<R, F> DedicatedJob<R, F>
+where
+  R: Send + 'static,
+  F: FnOnce() -> R + Send + 'static,
+{
+  fn into_boxed(
+    handoff_rx: std::sync::mpsc::Receiver<F>,
+    reply_tx: Sender<DedicatedReply<R>>,
+  ) -> BoxedJob {
+    let job = Self {
+      handoff_rx,
+      reply_tx: Some(reply_tx),
+      started: false,
+      worker_token: None,
+    };
+    Box::new(move |ctx| job.run(ctx))
+  }
+
+  fn run(mut self, ctx: Option<(usize, SlotToken)>) {
+    let Ok(work) = self.handoff_rx.recv() else {
+      self.reply_tx = None;
+      return;
+    };
+    self.started = true;
+    self.worker_token = ctx.map(|(_, token)| token);
+    let result = work();
+    self.worker_token = None;
+    if let Some(tx) = self.reply_tx.take() {
+      let _ = tx.try_send(DedicatedReply::Done(result));
+    }
+  }
+}
+
+impl<R, F> Drop for DedicatedJob<R, F> {
+  fn drop(&mut self) {
+    let Some(tx) = self.reply_tx.take() else {
+      return;
+    };
+    let reply = if self.started {
+      if let Some(token) = self.worker_token.take() {
+        token.mark_stopping();
+      }
+      DedicatedReply::Panicked
+    } else {
+      DedicatedReply::Stopped
+    };
+    let _ = tx.try_send(reply);
+  }
+}
+
+/// Non-blocking handle to a job guaranteed offloaded on an exclusively reserved parked helper OS
+/// thread (returned by [`DedicatedWorker::spawn`] and [`spawn_dedicated`]). Has no inline state
+/// and never executes an unrun closure on the shard thread.
+pub(crate) struct DedicatedHandle<R> {
+  rx: ChannelReceiver<DedicatedReply<R>>,
+}
+
+impl<R: Send + 'static> DedicatedHandle<R> {
+  /// Non-blocking poll for completion without awaiting.
+  pub(crate) fn try_recv(&mut self) -> Result<Option<R>, DedicatedError> {
+    match self.rx.try_recv() {
+      Ok(Some(DedicatedReply::Done(value))) => {
+        update_counts(|counts| {
+          counts.offloaded_items = counts.offloaded_items.saturating_add(1);
+        });
+        Ok(Some(value))
+      }
+      Ok(Some(DedicatedReply::Stopped)) => Err(DedicatedError::Stopped),
+      Ok(Some(DedicatedReply::Panicked)) | Err(_) => Err(DedicatedError::Aborted),
+      Ok(None) => Ok(None),
+    }
+  }
+
+  /// Cooperatively awaits completion of this dedicated job on the shard. Never runs an unrun
+  /// streaming closure inline on the shard thread.
+  pub(crate) async fn join(mut self) -> Result<R, DedicatedError> {
+    match self.rx.recv().await {
+      Ok(DedicatedReply::Done(value)) => {
+        update_counts(|counts| {
+          counts.offloaded_items = counts.offloaded_items.saturating_add(1);
+        });
+        Ok(value)
+      }
+      Ok(DedicatedReply::Stopped) => Err(DedicatedError::Stopped),
+      Ok(DedicatedReply::Panicked) | Err(_) => Err(DedicatedError::Aborted),
     }
   }
 }
@@ -1387,23 +1786,25 @@ pub(crate) struct DedicatedWorker {
 
 impl DedicatedWorker {
   /// Dispatches `job` onto this exclusively reserved worker thread, awaiting inbox room only if
-  /// up to `INBOX_SLOTS` prior fast-path batch items are still draining ahead of it.
-  pub(crate) async fn spawn<R, F>(self, job: F) -> JobHandle<R>
+  /// up to `INBOX_SLOTS` prior batch items are still draining ahead of it. Returns `Ok(handle)`
+  /// strictly when `job` is offloaded on the helper OS thread; any liveness, waker, sync-cell, or
+  /// send failure releases the reservation and returns `Err(job)` intact.
+  pub(crate) async fn spawn<R, F>(self, job: F) -> Result<DedicatedHandle<R>, F>
   where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
   {
-    let boxed: Box<dyn FnOnce() -> R + Send> = Box::new(job);
-    let Ok((reply_tx, mut reply_rx)) =
-      channel_with::<JobReply<R>>(SINGLE_JOB_REPLY_SLOTS, SINGLE_JOB_REPLY_SLOTS)
+    if !self.endpoint.token.is_live() || !polling_on_slates_task().await {
+      return Err(job);
+    }
+    let Ok((reply_tx, reply_rx)) =
+      channel_with::<DedicatedReply<R>>(SINGLE_JOB_REPLY_SLOTS, SINGLE_JOB_REPLY_SLOTS)
     else {
-      return JobHandle {
-        state: JobState::Inline(Some(boxed)),
-        dedicated: false,
-      };
+      return Err(job);
     };
+    let (handoff_tx, handoff_rx) = std::sync::mpsc::sync_channel::<F>(SINGLE_JOB_REPLY_SLOTS);
     let msg = BulkMsg::Dedicated {
-      job: SingleJob::into_boxed(boxed, reply_tx),
+      job: DedicatedJob::into_boxed(handoff_rx, reply_tx),
       guard: self.guard,
     };
     let sent = match self.endpoint.tx.try_send(msg) {
@@ -1411,34 +1812,26 @@ impl DedicatedWorker {
       Err(SyncError::Full(msg)) => self.endpoint.tx.send(msg).await,
       Err(err) => Err(err),
     };
-    match sent {
+    if sent.is_err() || !self.endpoint.token.is_live() {
+      return Err(job);
+    }
+    match handoff_tx.try_send(job) {
       Ok(()) => {
         update_counts(|counts| {
           counts.dedicated_spawned = counts.dedicated_spawned.saturating_add(1);
         });
-        JobHandle {
-          state: JobState::Offloaded(reply_rx),
-          dedicated: true,
-        }
+        Ok(DedicatedHandle { rx: reply_rx })
       }
-      Err(err) => {
-        drop(unpack_sync_error(err));
-        let recovered = match reply_rx.try_recv() {
-          Ok(Some(JobReply::Unrun(closure))) => Some(closure),
-          _ => None,
-        };
-        JobHandle {
-          state: JobState::Inline(recovered),
-          dedicated: false,
-        }
-      }
+      Err(
+        std::sync::mpsc::TrySendError::Disconnected(job) | std::sync::mpsc::TrySendError::Full(job),
+      ) => Err(job),
     }
   }
 }
 
 /// Non-blockingly reserves one idle, uncontended parked helper worker for exclusive streaming
 /// execution (e.g., `W12-B1`'s raw pack inflate). Returns `None` on `workers == 0`, absent TLS,
-/// off-shard calls, or when every worker is currently reserved or has parked batch waiters,
+/// off-shard calls, or when every worker is currently reserved or has active batch senders,
 /// allowing the caller to run inline without ever allocating streaming channels or deadlocking.
 pub(crate) fn try_reserve_dedicated() -> Option<DedicatedWorker> {
   current_shard()?;
@@ -1459,9 +1852,9 @@ pub(crate) fn try_reserve_dedicated() -> Option<DedicatedWorker> {
   })
 }
 
-/// Reserves one exclusive parked helper and spawns `job` on it, or returns `Err(job)` immediately
-/// (with zero boxing) if no uncontended helper worker is available (R8 inline fallback).
-pub(crate) async fn spawn_dedicated<R, F>(job: F) -> Result<JobHandle<R>, F>
+/// Reserves one exclusive parked helper and spawns `job` on it, or returns `Err(job)` cleanly if
+/// no uncontended helper worker is available or dispatch fails (R8 inline fallback).
+pub(crate) async fn spawn_dedicated<R, F>(job: F) -> Result<DedicatedHandle<R>, F>
 where
   R: Send + 'static,
   F: FnOnce() -> R + Send + 'static,
@@ -1469,7 +1862,7 @@ where
   let Some(worker) = try_reserve_dedicated() else {
     return Err(job);
   };
-  Ok(worker.spawn(job).await)
+  worker.spawn(job).await
 }
 
 #[cfg(test)]
@@ -1962,10 +2355,12 @@ mod tests {
     replacement.stop();
   }
 
-  /// Wave 12.1 (`W12-0`): Do: start a batch whose helper jobs block on a test gate, cancel
-  /// (drop) the awaiting batch future mid-flight while work is in-flight, release the gate, and
-  /// run a fresh batch. Expect: zero panic, zero leaked worker waiter bits, zero deadlock, and
-  /// subsequent batches complete cleanly with exact oracle results.
+  /// Wave 12.1 (`W12-0`): Do: start a gated batch occupying both helper threads, fill all 4 inbox
+  /// slots (`2 workers x INBOX_SLOTS = 2`) with two more batches, and spawn a 4th batch that MUST
+  /// park inside `step_backpressure()` -> `tx.send().await` holding `WaiterGuard`; assert
+  /// non-vacuity (`WAITERS_MASK > 0`) BEFORE cancelling all four tasks mid-flight, release the
+  /// gate, and run a fresh batch. Expect: zero panic, zero leaked waiter/dedicated bits, zero
+  /// deadlock, and subsequent batches complete cleanly with exact oracle results.
   #[test]
   fn bulk_pool_cancellation_drop_leaks_nothing() {
     let workers = derived!(2, "2 helpers for cancellation test", ["test"]);
@@ -1975,108 +2370,123 @@ mod tests {
 
     let config = test_runtime_config(1, 64);
     let runtime = Runtime::start(&config).expect("runtime starts");
+    install_pool_on_all_shards(&runtime, &pool);
     let shard = runtime.shard_ids()[0];
-    let end = pool.end();
-    let (installed_tx, installed_rx) = mpsc::sync_channel::<()>(1);
-    runtime
-      .spawn_on(shard, async move {
-        install(end);
-        reset_counts();
-        let _ = installed_tx.send(());
-      })
-      .expect("install spawns");
-    installed_rx.recv().expect("installed");
 
-    // Gate held by test driver so both helpers are busy and the cancelled task is suspended
-    // mid-flight at `reply_rx.recv().await` when dropped.
-    let (started_tx, started_rx) = mpsc::sync_channel::<()>(8);
-    let (release_tx, release_rx) = mpsc::sync_channel::<()>(2);
-    let (release_tx2, release_rx2) = mpsc::sync_channel::<()>(2);
-    let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(8);
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(4);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx2, release_rx2) = mpsc::sync_channel::<()>(1);
+    let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(4);
+    let recv_task_id = spawn_gated_batch_task(
+      &runtime,
+      shard,
+      started_tx,
+      [release_rx, release_rx2],
+      worker_done_tx,
+    );
+    started_rx.recv().expect("first helper entered gated job");
+    started_rx.recv().expect("second helper entered gated job");
 
-    let (cancel_handle_tx, cancel_handle_rx) = mpsc::sync_channel::<slates_rt::TaskId>(2);
-    runtime
-      .spawn_on(shard, async move {
-        let mut rxs = [Some(release_rx), Some(release_rx2)];
-        let started_a = started_tx.clone();
-        let done_a = worker_done_tx.clone();
-        // 6 items across 2 workers (INBOX_SLOTS = 2 -> 4 inbox slots): jobs 0 & 1 occupy the two
-        // helper threads behind gates, jobs 2 & 3 fill both remaining inbox slots, leaving the
-        // inbox 100% full so a second concurrent task parks inside `Sender::send().await`.
-        let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..6usize)
-          .map(|idx| {
-            let started = started_a.clone();
-            let done = done_a.clone();
-            let maybe_rx = if idx < rxs.len() {
-              rxs[idx].take()
-            } else {
-              None
-            };
-            Box::new(move || {
-              let _ = started.send(());
-              if let Some(rx) = maybe_rx {
-                let _ = rx.recv();
-              }
-              let _ = done.send(());
-              idx
-            }) as Box<dyn FnOnce() -> usize + Send>
-          })
-          .collect();
-        let recv_waiter = slates_rt::futures::spawn(async move {
-          let _ = run_closures(jobs).await;
-        })
-        .expect("cancellable recv-waiter batch task spawns");
-        let _ = cancel_handle_tx.send(recv_waiter);
-      })
-      .expect("launcher spawns");
+    // 2 gated jobs executing + 2 batches x 2 items fill all 4 inbox slots; 4th batch MUST enter
+    // `step_backpressure()` -> `tx.send().await` and hold a `WaiterGuard` (`WAITERS_MASK > 0`).
+    let extra_ids = spawn_fill_and_send_waiters(&runtime, shard);
+    assert!(
+      any_slot_has_waiters(&tokens),
+      "non-vacuity: 4th batch task must be parked in tx.send().await holding WaiterGuard"
+    );
 
-    let recv_task_id = cancel_handle_rx
-      .recv()
-      .expect("received recv-waiter task id");
-    // Wait until both helpers have started executing gated jobs (and the 2 remaining inbox slots
-    // are filled by the first task's prime pass).
-    started_rx.recv().expect("first helper entered job");
-    started_rx.recv().expect("second helper entered job");
+    for task_id in extra_ids.into_iter().rev() {
+      runtime.cancel(task_id).expect("cancel extra task");
+    }
+    runtime.cancel(recv_task_id).expect("cancel recv-waiter");
 
-    // Spawn a second batch occupying the remaining 2 inbox slots (2 workers x INBOX_SLOTS = 4
-    // total slots) and a third batch that parks inside `tx.send().await` holding a `WaiterGuard`
-    // + `Room` waiter place, then cancel ALL THREE mid-flight!
-    let (extra_tasks_tx, extra_tasks_rx) = mpsc::sync_channel::<slates_rt::TaskId>(2);
-    runtime
-      .spawn_on(shard, async move {
-        let fill_waiter = slates_rt::futures::spawn(async move {
-          let _ = run_batch((0u64..4).collect(), |x| x).await;
-        })
-        .expect("cancellable inbox-fill batch task spawns");
-        let send_waiter = slates_rt::futures::spawn(async move {
-          let _ = run_batch((0u64..4).collect(), |x| x + 1).await;
-        })
-        .expect("cancellable send-waiter batch task spawns");
-        let _ = extra_tasks_tx.send(fill_waiter);
-        let _ = extra_tasks_tx.send(send_waiter);
-      })
-      .expect("send-waiter launcher spawns");
-    let fill_task_id = extra_tasks_rx.recv().expect("received fill task id");
-    let send_task_id = extra_tasks_rx.recv().expect("received send-waiter task id");
-
-    // Cancel ALL awaiting batch futures mid-flight!
-    runtime
-      .cancel(send_task_id)
-      .expect("cancel send-waiter submitted");
-    runtime
-      .cancel(fill_task_id)
-      .expect("cancel fill-waiter submitted");
-    runtime
-      .cancel(recv_task_id)
-      .expect("cancel recv-waiter submitted");
-
-    // Unblock both gated helpers; their replies hit the closed reply channel and drop cleanly.
     let _ = release_tx.send(());
     let _ = release_tx2.send(());
     worker_done_rx.recv().expect("gated worker 1 finished");
     worker_done_rx.recv().expect("gated worker 2 finished");
 
-    // Subsequent batch must run cleanly and return exact oracle results.
+    let after = run_followup_batch(&runtime, shard);
+    assert_eq!(after, (0u64..16).map(|x| x + 10).collect::<Vec<_>>());
+    assert_zero_leaked_slot_bits(&tokens);
+
+    runtime.shutdown().expect("runtime shuts down");
+    pool.stop();
+  }
+
+  /// Spawns task 1 occupying both helper worker threads behind deterministic gates.
+  fn spawn_gated_batch_task(
+    runtime: &Runtime,
+    shard: slates_rt::ShardId,
+    started_tx: mpsc::SyncSender<()>,
+    gates: [mpsc::Receiver<()>; 2],
+    worker_done_tx: mpsc::SyncSender<()>,
+  ) -> slates_rt::TaskId {
+    let (id_tx, id_rx) = mpsc::sync_channel::<slates_rt::TaskId>(1);
+    runtime
+      .spawn_on(shard, async move {
+        let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = gates
+          .into_iter()
+          .enumerate()
+          .map(|(idx, rx)| {
+            let started = started_tx.clone();
+            let done = worker_done_tx.clone();
+            Box::new(move || {
+              let _ = started.send(());
+              let _ = rx.recv();
+              let _ = done.send(());
+              idx
+            }) as Box<dyn FnOnce() -> usize + Send>
+          })
+          .collect();
+        let id = slates_rt::futures::spawn(async move {
+          let _ = run_closures(jobs).await;
+        })
+        .expect("cancellable recv-waiter spawns");
+        let _ = id_tx.send(id);
+      })
+      .expect("gated launcher spawns");
+    id_rx.recv().expect("received gated task id")
+  }
+
+  /// Spawns two inbox-filling batches (4 queued items across 2 workers) plus a 4th batch that
+  /// parks in `tx.send().await`, waiting on a FIFO shard barrier so all three complete poll 1.
+  fn spawn_fill_and_send_waiters(
+    runtime: &Runtime,
+    shard: slates_rt::ShardId,
+  ) -> [slates_rt::TaskId; 3] {
+    let (ids_tx, ids_rx) = mpsc::sync_channel::<[slates_rt::TaskId; 3]>(1);
+    let (parked_tx, parked_rx) = mpsc::sync_channel::<()>(1);
+    runtime
+      .spawn_on(shard, async move {
+        let fill_1 = slates_rt::futures::spawn(async move {
+          let _ = run_batch((0u64..4).collect(), |x| x).await;
+        })
+        .expect("fill_1 spawns");
+        let fill_2 = slates_rt::futures::spawn(async move {
+          let _ = run_batch((0u64..4).collect(), |x| x + 1).await;
+        })
+        .expect("fill_2 spawns");
+        let send_waiter = slates_rt::futures::spawn(async move {
+          let _ = run_batch((0u64..4).collect(), |x| x + 2).await;
+        })
+        .expect("send_waiter spawns");
+        let barrier = slates_rt::futures::spawn(async move {
+          let _ = parked_tx.send(());
+        })
+        .expect("barrier spawns");
+        let _ = slates_rt::futures::detach(barrier);
+        let _ = ids_tx.send([fill_1, fill_2, send_waiter]);
+      })
+      .expect("fill/send launcher spawns");
+    let ids = ids_rx.recv().expect("received fill/send task ids");
+    parked_rx
+      .recv()
+      .expect("all three extra batches polled and parked");
+    ids
+  }
+
+  /// Runs a follow-up 16-item batch on `shard` and clears shard TLS afterward.
+  fn run_followup_batch(runtime: &Runtime, shard: slates_rt::ShardId) -> Vec<u64> {
     let (after_tx, after_rx) = mpsc::sync_channel::<Vec<u64>>(1);
     runtime
       .spawn_on(shard, async move {
@@ -2085,10 +2495,24 @@ mod tests {
         let _ = after_tx.send(out);
       })
       .expect("follow-up batch spawns");
-    let after = after_rx.recv().expect("follow-up batch completed");
-    assert_eq!(after, (0u64..16).map(|x| x + 10).collect::<Vec<_>>());
+    after_rx.recv().expect("follow-up batch completed")
+  }
 
-    // Every worker slot has 0 leaked waiter bits and 0 dedicated bits.
+  /// Returns `true` if any worker slot currently has a non-zero `WAITERS_MASK`.
+  fn any_slot_has_waiters(tokens: &[SlotToken]) -> bool {
+    tokens.iter().any(|token| {
+      (token
+        .slot()
+        .expect("valid slot")
+        .word
+        .load(Ordering::Acquire)
+        & WAITERS_MASK)
+        > 0
+    })
+  }
+
+  /// Asserts zero leaked waiter or dedicated bits remain on every worker slot in `tokens`.
+  fn assert_zero_leaked_slot_bits(tokens: &[SlotToken]) {
     for token in tokens {
       let word = token
         .slot()
@@ -2098,9 +2522,6 @@ mod tests {
       assert_eq!(word & WAITERS_MASK, 0, "zero leaked waiter count");
       assert_eq!(word & DEDICATED_BIT, 0, "zero leaked dedicated flag");
     }
-
-    runtime.shutdown().expect("runtime shuts down");
-    pool.stop();
   }
 
   /// Wave 12.1 (`W12-0`, `W12-B1` streaming helper invariant): Do: claim one exclusive dedicated
@@ -2118,7 +2539,7 @@ mod tests {
     let (stream_started_tx, stream_started_rx) = mpsc::sync_channel::<()>(1);
 
     let (batch_out, stream_sum, observed) = run_on_runtime(1, 64, &pool, async move {
-      let dedicated = spawn_dedicated(move || {
+      let mut dedicated = spawn_dedicated(move || {
         let _ = stream_started_tx.send(());
         let mut total = 0u64;
         while let Ok(chunk) = stream_rx.recv() {
@@ -2129,14 +2550,11 @@ mod tests {
       .await
       .ok()
       .expect("dedicated helper claimed");
-      assert!(dedicated.is_offloaded());
-      assert!(dedicated.is_dedicated());
+      assert_eq!(dedicated.try_recv(), Ok(None));
 
       // Run a full batch while the dedicated helper is blocked waiting for `stream_tx`.
-      // If `run_batch` ever sent an item to the dedicated worker, this `.await` would deadlock.
       let batch = run_batch((0u64..32).collect(), |v| v * 7).await;
 
-      // Now feed the streaming dedicated helper and close its input so it returns its sum.
       stream_tx.send(10).expect("chunk 1 sent");
       stream_tx.send(25).expect("chunk 2 sent");
       drop(stream_tx);
@@ -2182,5 +2600,383 @@ mod tests {
       .expect("batch completed on real daemon shard");
     assert_eq!(batch_out, (0u64..16).map(|v| v * 5 + 1).collect::<Vec<_>>());
     daemon.stop();
+  }
+
+  /// Wave 12.1 (`W12-0` R1 P2 #3): Do: poll `run_batch` and `run_batch_with_state` on a shard
+  /// thread using `Waker::noop()`. Expect: zero silent item loss or index shifting — every item
+  /// returns intact in exact input order on the first poll via the inline path.
+  #[test]
+  fn bulk_pool_non_slates_waker_preserves_all_items() {
+    let workers = derived!(2, "2 helpers for non-slates waker test", ["test"]);
+    let waiters = derived!(32, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+    let expected_batch: Vec<u64> = (0u64..12).map(|v| v * 11 + 3).collect();
+    let expected_state: Vec<usize> = vec![0, 1, 3, 6, 10, 15, 21, 28];
+
+    let (got_batch, got_state, observed) = run_on_runtime(1, 32, &pool, async move {
+      let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+      let mut batch_fut = Box::pin(run_batch((0u64..12).collect(), |v| v * 11 + 3));
+      let Poll::Ready(batch_out) = batch_fut.as_mut().poll(&mut cx) else {
+        panic!("non-slates waker must resolve inline on first poll");
+      };
+      let mut state_fut = Box::pin(run_batch_with_state(
+        (0usize..8).collect(),
+        |acc: &mut usize, x| {
+          *acc += x;
+          *acc
+        },
+      ));
+      let Poll::Ready(state_out) = state_fut.as_mut().poll(&mut cx) else {
+        panic!("non-slates waker stateful batch must resolve inline on first poll");
+      };
+      (batch_out, state_out, counts())
+    });
+
+    assert_eq!(got_batch, expected_batch);
+    assert_eq!(got_state, expected_state);
+    assert_eq!((observed.offloaded_items, observed.inline_items), (0, 20));
+    pool.stop();
+  }
+
+  /// Wave 12.1 (`W12-0` R1 P2 #4): Do: panic worker `W - 1` (the highest-index helper claimed
+  /// first by `spawn_dedicated`). Expect: `join()` returns `Err(DedicatedError::Aborted)`,
+  /// `worker_count()` drops deterministically from `W` to `W - 1`, and subsequent
+  /// `spawn_dedicated` and `run_batch` offload cleanly onto remaining live workers `0..W - 1`.
+  #[test]
+  fn bulk_pool_worker_panic_marks_stopping_and_keeps_live_workers() {
+    let workers = derived!(3, "3 helpers for worker panic test", ["test"]);
+    let waiters = derived!(32, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (before_count, after_count, dedicated_val, batch_out, observed) =
+      run_on_runtime(1, 32, &pool, async move {
+        let before = worker_count();
+        let doomed = spawn_dedicated(|| -> u64 { panic!("deliberate test panic on worker W-1") })
+          .await
+          .ok()
+          .expect("claimed worker W-1");
+        assert_eq!(doomed.join().await, Err(DedicatedError::Aborted));
+        let after = worker_count();
+        let live = spawn_dedicated(|| 77u64)
+          .await
+          .ok()
+          .expect("subsequent dedicated offload claims live worker");
+        let val = live.join().await;
+        let batch = run_batch((0u64..16).collect(), |v| v * 3 + 2).await;
+        (before, after, val, batch, counts())
+      });
+
+    assert_eq!(before_count, 3);
+    assert_eq!(after_count, 2, "panicked worker drops worker_count by 1");
+    assert_eq!(dedicated_val, Ok(77));
+    assert_eq!(batch_out, (0u64..16).map(|v| v * 3 + 2).collect::<Vec<_>>());
+    assert_eq!((observed.offloaded_items, observed.inline_items), (17, 0));
+    pool.stop();
+  }
+
+  /// Wave 12.1 (`W12-0` R1 P1 #2): Do: (a) reserve a dedicated worker, stop the pool, and call
+  /// `spawn`; (b) poll `DedicatedWorker::spawn` with `Waker::noop()`; (c) queue a blocking
+  /// streaming closure behind a panicking job on a 1-worker pool so the dedicated message drops
+  /// unrun. Expect: (a) and (b) return `Err(job)` intact (never `Ok(Inline)`), and (c) returns
+  /// `Err(DedicatedError::Stopped)` without running the blocking closure inline on the shard.
+  #[test]
+  fn bulk_pool_dedicated_spawn_failure_returns_err_and_unrun_never_inline() {
+    assert_dedicated_spawn_after_stop_returns_err();
+    assert_dedicated_spawn_foreign_waker_returns_err();
+    assert_dedicated_unrun_drop_never_executes_inline();
+  }
+
+  /// Subcase (a): `DedicatedWorker::spawn` after `BulkPool::stop()` returns `Err(job)` intact.
+  fn assert_dedicated_spawn_after_stop_returns_err() {
+    let workers = derived!(2, "2 helpers for dedicated stop refusal", ["test"]);
+    let waiters = derived!(32, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+    let config = test_runtime_config(1, 32);
+    let runtime = Runtime::start(&config).expect("runtime starts");
+    install_pool_on_all_shards(&runtime, &pool);
+    let shard = runtime.shard_ids()[0];
+
+    let (reserved_tx, reserved_rx) = mpsc::sync_channel::<()>(1);
+    let (stopped_tx, stopped_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Option<u64>>(1);
+    runtime
+      .spawn_on(shard, async move {
+        let reserved = try_reserve_dedicated().expect("worker reserved before stop");
+        let _ = reserved_tx.send(());
+        while stopped_rx.try_recv().is_err() {
+          slates_rt::futures::yield_now().await;
+        }
+        let recovered = match reserved.spawn(|| 123u64).await {
+          Ok(_) => None,
+          Err(job) => Some(job()),
+        };
+        let _ = done_tx.send(recovered);
+      })
+      .expect("spawn task");
+
+    reserved_rx.recv().expect("worker reserved");
+    pool.stop();
+    stopped_tx.send(()).expect("signal pool stopped");
+    assert_eq!(done_rx.recv().expect("spawn finished"), Some(123));
+
+    let _ = collect_and_clear_all_shards(&runtime);
+    runtime.shutdown().expect("runtime shuts down");
+  }
+
+  /// Subcase (b): polling `DedicatedWorker::spawn` with `Waker::noop()` returns `Err(job)` and
+  /// releases `DEDICATED_BIT`.
+  fn assert_dedicated_spawn_foreign_waker_returns_err() {
+    let workers = derived!(1, "1 helper for foreign waker dedicated test", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (recovered, follow_up) = run_on_runtime(1, 16, &pool, async move {
+      let job = {
+        let reserved = try_reserve_dedicated().expect("worker reserved");
+        let mut fut = Box::pin(reserved.spawn(|| 456u64));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let Poll::Ready(Err(job)) = fut.as_mut().poll(&mut cx) else {
+          panic!("foreign waker DedicatedWorker::spawn must refuse immediately with Err(job)");
+        };
+        job
+      };
+      // Guard dropped cleanly: follow-up dedicated spawn on a real slates task succeeds.
+      let ok = spawn_dedicated(|| 789u64)
+        .await
+        .ok()
+        .expect("slot released after Err(job)")
+        .join()
+        .await;
+      (job(), ok)
+    });
+
+    assert_eq!(recovered, 456);
+    assert_eq!(follow_up, Ok(789));
+    pool.stop();
+  }
+
+  /// Subcase (c): a blocking dedicated closure dropped unrun when its worker unwinds on a prior
+  /// job returns `Err(DedicatedError::Stopped)` instead of running inline and deadlocking the
+  /// shard.
+  fn assert_dedicated_unrun_drop_never_executes_inline() {
+    let workers = derived!(1, "1 helper for unrun dedicated drop test", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let (panic_gate_tx, panic_gate_rx) = mpsc::sync_channel::<()>(1);
+    let (_never_tx, never_rx) = mpsc::sync_channel::<u64>(1);
+
+    let outcome = run_on_runtime(1, 16, &pool, async move {
+      let _doomed = spawn_job(move || -> u64 {
+        let _ = started_tx.send(());
+        let _ = panic_gate_rx.recv();
+        panic!("prior job unwinds worker before queued dedicated job runs");
+      });
+      // Wait until the helper thread has dequeued the doomed job and its inbox has room.
+      while started_rx.try_recv().is_err() {
+        slates_rt::futures::yield_now().await;
+      }
+      // Queue a blocking streaming closure that would deadlock forever if executed inline.
+      let dedicated = spawn_dedicated(move || never_rx.recv().unwrap_or(0))
+        .await
+        .ok()
+        .expect("dedicated job queued behind active job");
+      panic_gate_tx.send(()).expect("release panicking job");
+      dedicated.join().await
+    });
+
+    assert_eq!(outcome, Err(DedicatedError::Stopped));
+    pool.stop();
+  }
+
+  /// Continuous batch worker task for `bulk_pool_multi_shard_dedicated_isolation_race`.
+  async fn run_racing_batches(
+    shard_tag: u64,
+    progress: &'static std::sync::atomic::AtomicU64,
+    stop: &'static std::sync::atomic::AtomicBool,
+  ) -> u64 {
+    let mut completed = 0u64;
+    while !stop.load(Ordering::Acquire) {
+      let base = shard_tag.saturating_mul(100_000).saturating_add(completed);
+      let inputs: Vec<u64> = (0u64..8).map(|i| base.saturating_add(i)).collect();
+      let got = run_batch(inputs, |v| v.wrapping_mul(17).wrapping_add(5)).await;
+      for (idx, value) in got.into_iter().enumerate() {
+        let expected = base
+          .saturating_add(idx as u64)
+          .wrapping_mul(17)
+          .wrapping_add(5);
+        assert_eq!(value, expected, "batch output corrupted during race");
+      }
+      completed = completed.saturating_add(1);
+      progress.store(completed, Ordering::Release);
+    }
+    completed
+  }
+
+  /// Runs one dedicated-streaming isolation round: claims an uncontended worker, starts a
+  /// blocking streaming helper, verifies both sibling batch shards complete 3+ batches while the
+  /// dedicated helper is actively blocked, then feeds chunks and joins.
+  async fn run_one_racing_dedicated_round(
+    round: u64,
+    progress: [&'static std::sync::atomic::AtomicU64; 2],
+  ) -> u64 {
+    let reserved = loop {
+      if let Some(worker) = try_reserve_dedicated() {
+        break worker;
+      }
+      slates_rt::futures::yield_now().await;
+    };
+    let (stream_tx, stream_rx) = mpsc::sync_channel::<u64>(2);
+    let (started_tx, started_rx) = mpsc::sync_channel::<()>(1);
+    let handle = reserved
+      .spawn(move || {
+        let _ = started_tx.send(());
+        let mut acc = 0u64;
+        while let Ok(chunk) = stream_rx.recv() {
+          acc = acc.saturating_add(chunk);
+        }
+        acc
+      })
+      .await
+      .ok()
+      .expect("dedicated worker spawn succeeds");
+    while started_rx.try_recv().is_err() {
+      slates_rt::futures::yield_now().await;
+    }
+    let snap0 = progress[0].load(Ordering::Acquire);
+    let snap1 = progress[1].load(Ordering::Acquire);
+    while progress[0].load(Ordering::Acquire) < snap0.saturating_add(3)
+      || progress[1].load(Ordering::Acquire) < snap1.saturating_add(3)
+    {
+      slates_rt::futures::yield_now().await;
+    }
+    stream_tx.send(round + 1).expect("send chunk 1");
+    stream_tx.send(100).expect("send chunk 2");
+    drop(stream_tx);
+    let sum = handle.join().await.expect("dedicated helper completed");
+    assert_eq!(sum, round + 101);
+    sum
+  }
+
+  /// Dedicated streaming racer task for `bulk_pool_multi_shard_dedicated_isolation_race`.
+  async fn run_racing_dedicated(
+    rounds: u64,
+    progress: [&'static std::sync::atomic::AtomicU64; 2],
+  ) -> u64 {
+    let mut total_sums = 0u64;
+    for round in 0..rounds {
+      total_sums = total_sums.saturating_add(run_one_racing_dedicated_round(round, progress).await);
+    }
+    total_sums
+  }
+
+  /// Wave 12.1 (`W12-0` R1 P1 #1): Do: race 2 shards continuously calling `run_batch` against a
+  /// 3rd shard repeatedly claiming `try_reserve_dedicated` and blocking its dedicated streaming
+  /// worker until both batch shards complete 3+ more batches while the dedicated worker is blocked.
+  /// Expect: zero deadlock across 50 rounds (proving `WaiterGuard` around `try_send` closes the
+  /// multi-shard TOCTOU race) and exact oracle results on every batch and dedicated helper.
+  #[test]
+  fn bulk_pool_multi_shard_dedicated_isolation_race() {
+    static PROGRESS_0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PROGRESS_1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STOP_BATCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    PROGRESS_0.store(0, Ordering::Release);
+    PROGRESS_1.store(0, Ordering::Release);
+    STOP_BATCHES.store(false, Ordering::Release);
+
+    let config = test_runtime_config(3, 32);
+    let control = ShardCapacity {
+      tasks: 32,
+      timers: 32,
+    };
+    let workers = derived!(3, "3 helpers for multi-shard isolation race", ["test"]);
+    let mut pool = BulkPool::start_with(workers, derived_waiters(&config, control));
+    let runtime = Runtime::start(&config).expect("3-shard runtime starts");
+    install_pool_on_all_shards(&runtime, &pool);
+    let shards = runtime.shard_ids().to_vec();
+
+    let (b0_tx, b0_rx) = mpsc::sync_channel::<u64>(1);
+    let (b1_tx, b1_rx) = mpsc::sync_channel::<u64>(1);
+    let (ded_tx, ded_rx) = mpsc::sync_channel::<u64>(1);
+    runtime
+      .spawn_on(shards[0], async move {
+        let _ = b0_tx.send(run_racing_batches(1, &PROGRESS_0, &STOP_BATCHES).await);
+      })
+      .expect("batch shard 0 spawns");
+    runtime
+      .spawn_on(shards[1], async move {
+        let _ = b1_tx.send(run_racing_batches(2, &PROGRESS_1, &STOP_BATCHES).await);
+      })
+      .expect("batch shard 1 spawns");
+    let rounds = 50u64;
+    runtime
+      .spawn_on(shards[2], async move {
+        let _ = ded_tx.send(run_racing_dedicated(rounds, [&PROGRESS_0, &PROGRESS_1]).await);
+      })
+      .expect("dedicated shard 2 spawns");
+
+    let guard = std::time::Duration::from_secs(20);
+    let total_sums = ded_rx
+      .recv_timeout(guard)
+      .expect("dedicated isolation race must not deadlock");
+    STOP_BATCHES.store(true, Ordering::Release);
+    let b0_done = b0_rx.recv_timeout(guard).expect("batch shard 0 exited");
+    let b1_done = b1_rx.recv_timeout(guard).expect("batch shard 1 exited");
+
+    let expected_sums: u64 = (0..rounds).map(|r| r + 101).sum();
+    assert_eq!(total_sums, expected_sums);
+    assert!(b0_done >= rounds * 3 && b1_done >= rounds * 3);
+
+    let _ = collect_and_clear_all_shards(&runtime);
+    runtime.shutdown().expect("runtime shuts down");
+    pool.stop();
+  }
+
+  /// Wave 12.1 (`W12-0` R1 P3/P4/P5): Do: reserve ALL workers with blocking dedicated streaming
+  /// helpers and run `run_batch` on the same shard before unblocking them; also check
+  /// `derived_workers` formula wording matches `Facts::cpus_at_once()`. Expect: `run_batch`
+  /// switches directly to inline execution without deadlocking or per-item channel round-trips,
+  /// returns exact oracle results, and `derived_workers` names logical CPUs in budget.
+  #[test]
+  fn bulk_pool_all_workers_dedicated_runs_inline_and_formula_matches_cpus_at_once() {
+    let derived = derived_workers(18, 4);
+    assert_eq!(derived.get(), 14);
+    assert_eq!(
+      derived.formula,
+      "logical CPUs in budget outside spinning shards"
+    );
+
+    let workers = derived!(2, "2 helpers both reserved dedicated", ["test"]);
+    let waiters = derived!(32, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (batch_out, sum0, sum1, observed) = run_on_runtime(1, 32, &pool, async move {
+      let (tx0, rx0) = mpsc::sync_channel::<u64>(1);
+      let (tx1, rx1) = mpsc::sync_channel::<u64>(1);
+      let d0 = spawn_dedicated(move || rx0.recv().unwrap_or(0))
+        .await
+        .ok()
+        .expect("dedicated 0");
+      let d1 = spawn_dedicated(move || rx1.recv().unwrap_or(0))
+        .await
+        .ok()
+        .expect("dedicated 1");
+
+      // All workers are dedicated: `run_batch` must run inline cleanly without deadlocking.
+      let batch = run_batch((0u64..16).collect(), |v| v * 9 + 1).await;
+      let after_batch = counts();
+
+      tx0.send(11).expect("feed d0");
+      tx1.send(22).expect("feed d1");
+      let s0 = d0.join().await.expect("d0 joined");
+      let s1 = d1.join().await.expect("d1 joined");
+      (batch, s0, s1, after_batch)
+    });
+
+    assert_eq!(batch_out, (0u64..16).map(|v| v * 9 + 1).collect::<Vec<_>>());
+    assert_eq!((sum0, sum1), (11, 22));
+    assert_eq!((observed.inline_items, observed.offloaded_items), (16, 0));
+    pool.stop();
   }
 }
