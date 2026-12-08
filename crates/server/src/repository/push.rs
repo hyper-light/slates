@@ -2051,14 +2051,17 @@ fn push_planned(
   landed
 }
 
+/// Outcome of committing the side-store payload in [`commit_stored`].
+struct CommittedStored {
+  committed: bool,
+  pending_slots: Option<crate::vcs_store::CommittedSlotsPending>,
+}
+
 /// Prepared commit payload returned by [`prepare_commit_entry`] before verdicts commit.
-enum CommitReady {
-  NoChange,
-  Ready {
-    entry: RepositoryEntry,
-    made: Vec<VolumeRecord>,
-    store_committed: bool,
-  },
+struct CommitReady {
+  entry: RepositoryEntry,
+  made: Vec<VolumeRecord>,
+  stored: CommittedStored,
 }
 
 /// Builds the register entry, runs the register guard (`admit`), and commits any side-store payload
@@ -2068,8 +2071,8 @@ fn prepare_commit_entry(
   record: &RepositoryRecord,
   (steps, verdicts): (&[Step], &[Option<Verdict>]),
   parts: EntryParts,
-  mut stored: Option<Stored<'_, '_>>,
-) -> Result<CommitReady, AppendRefused> {
+  mut stored: Option<&mut Stored<'_, '_>>,
+) -> Result<Option<CommitReady>, AppendRefused> {
   let made: Vec<VolumeRecord> = steps
     .iter()
     .filter_map(|step| match step {
@@ -2084,7 +2087,7 @@ fn prepare_commit_entry(
   let brings_a_record = steps.is_empty() && !entry.objects.is_empty();
   let imports = matches!(stored, Some(Stored::Imported(_) | Stored::Pushed(_)));
   let uploads = matches!(stored, Some(Stored::Lfs(_)));
-  match stored.as_mut() {
+  match stored.as_deref_mut() {
     Some(Stored::Git((sealed, moves))) => {
       entry.objects = sealed_record(state, (steps, &entry), (&mut **sealed, *moves))?;
     }
@@ -2110,37 +2113,46 @@ fn prepare_commit_entry(
       && entry.state.is_empty());
   admit(state, &made, &entry, steps)?;
   if !changes_anything {
-    return Ok(CommitReady::NoChange);
+    return Ok(None);
   }
   // The store commits the push's objects, takes the import's index, or keeps the upload's LFS object, between the
   // guard and the apply (A-662, A-687, A-629 part 3), so a refusal here applies nothing.
-  let store_committed = commit_stored(state, record.id, stored)?;
-  Ok(CommitReady::Ready {
+  let committed = commit_stored(state, record.id, stored)?;
+  Ok(Some(CommitReady {
     entry,
     made,
-    store_committed,
-  })
+    stored: committed,
+  }))
 }
 
 /// Commits the side-store payload of `stored` between the register's guard and the entry's apply.
 fn commit_stored(
   state: &mut ShardState,
   repository: RepositoryId,
-  stored: Option<Stored<'_, '_>>,
-) -> Result<bool, AppendRefused> {
+  stored: Option<&mut Stored<'_, '_>>,
+) -> Result<CommittedStored, AppendRefused> {
   match stored {
     Some(Stored::Git((sealed, _))) => {
-      crate::vcs_store::commit(state, sealed)
+      let pending = crate::vcs_store::commit(state, sealed)
         .map_err(|refused| AppendRefused::Entry(crate::vcs_store::refusal_of(state, &refused)))?;
-      Ok(true)
+      Ok(CommittedStored {
+        committed: true,
+        pending_slots: Some(pending),
+      })
     }
     Some(Stored::Imported((index, _))) => {
       crate::vcs_store::hg_import::place_imported(state, repository, index)
         .map_err(AppendRefused::Entry)?;
-      Ok(true)
+      Ok(CommittedStored {
+        committed: true,
+        pending_slots: None,
+      })
     }
     // The landing puts its fork in the index's place once the entry is appended (A-680 part 2c).
-    Some(Stored::Pushed(_)) | None => Ok(false),
+    Some(Stored::Pushed(_)) | None => Ok(CommittedStored {
+      committed: false,
+      pending_slots: None,
+    }),
     Some(Stored::Lfs(upload)) => {
       if let Err(refused) =
         crate::vcs_store::admit_lfs(state, repository, (&upload.oid, upload.bytes))
@@ -2149,8 +2161,42 @@ fn commit_stored(
         upload.refused = Some(refused);
         return Err(AppendRefused::Entry(refusal));
       }
-      Ok(true)
+      Ok(CommittedStored {
+        committed: true,
+        pending_slots: None,
+      })
     }
+  }
+}
+
+/// Reconciles side-store slot bindings and derived path maps strictly after [`apply_planned`]
+/// returns: promotes staged `committed_slots` and advances path maps on `Ok`, or triggers
+/// `vcs_store::rebuild` and discards rolled-back `SealedPush` slot state on `Err`.
+fn finish_stored_after_apply(
+  state: &mut ShardState,
+  (repository, applied): (RepositoryId, &Result<Appended, AppendRefused>),
+  mut stored: Option<Stored<'_, '_>>,
+  committed: CommittedStored,
+  moved: &[(DbVolumeId, u64)],
+) {
+  if applied.is_err() {
+    if committed.committed {
+      // The store is ahead of a log that refused the entry: made again from the log (A-662).
+      crate::vcs_store::rebuild(state, repository);
+      if let Some(Stored::Git((sealed, _))) = stored.as_mut() {
+        sealed.discard_rolled_back_commit();
+      }
+    }
+    return;
+  }
+  if let (Some(Stored::Git((sealed, _))), Some(pending)) =
+    (stored.as_mut(), committed.pending_slots)
+  {
+    sealed.apply_committed_slots(state, pending);
+  }
+  // Each green the entry moved keeps its version's map of paths to git's files (A-664 part 3, `vcs_store::paths`).
+  for &(green, version) in moved {
+    crate::vcs_store::paths::advance_after_push(state, green, version);
   }
 }
 
@@ -2164,7 +2210,7 @@ fn landed_planned(
     &[crate::held_ahead::HeldAhead],
     Option<&mut PreparedCreates>,
   ),
-  stored: Option<Stored<'_, '_>>,
+  mut stored: Option<Stored<'_, '_>>,
 ) -> Result<Appended, AppendRefused> {
   let mut prepared = prepared;
   let (mut adopted, mut created) =
@@ -2192,18 +2238,19 @@ fn landed_planned(
       *verdict = Some(made);
     }
   }
-  let ready = match prepare_commit_entry(state, record, (steps, &verdicts), parts, stored) {
+  let ready = match prepare_commit_entry(state, record, (steps, &verdicts), parts, stored.as_mut())
+  {
     Ok(ready) => ready,
     Err(refused) => {
       restore_verdicts(steps, verdicts);
       return Err(refused);
     }
   };
-  let CommitReady::Ready {
+  let Some(CommitReady {
     entry,
     made,
-    store_committed,
-  } = ready
+    stored: committed,
+  }) = ready
   else {
     // Every work was sent before and nothing else changes: nothing is recorded, and what was secured is given back.
     settle_secured(state, held);
@@ -2215,16 +2262,7 @@ fn landed_planned(
     .map(|version| (version.green, version.version))
     .collect();
   let applied = apply_planned(state, (steps, verdicts), (entry, made), (held, ahead));
-  if applied.is_err() && store_committed {
-    // The store is ahead of a log that refused the entry: made again from the log (A-662).
-    crate::vcs_store::rebuild(state, record.id);
-  }
-  if applied.is_ok() {
-    // Each green the entry moved keeps its version's map of paths to git's files (A-664 part 3, `vcs_store::paths`).
-    for (green, version) in moved {
-      crate::vcs_store::paths::advance_after_push(state, green, version);
-    }
-  }
+  finish_stored_after_apply(state, (record.id, &applied), stored, committed, &moved);
   applied
 }
 

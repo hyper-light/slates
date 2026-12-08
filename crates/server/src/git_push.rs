@@ -2481,6 +2481,9 @@ impl<P> ReceivePack<P> {
         &mut self.admission,
       );
     }
+    if let Some(slot) = decision.non_atomic_batch.take_active_slot() {
+      decision.sealed.discard_prepared_slot(slot);
+    }
     decision.ahead.give_back(state);
     decision.sealed.abandon(state);
     let late_declined = decision.non_atomic_batch.take_late_declined();
@@ -3824,6 +3827,11 @@ struct Every {
 
 impl HookVerdicts {
   /// The refusal of the command of ref `name`, where the hooks refused it.
+  /// Whether a hook verdict declines `name` (non-consuming peek for `ready()`).
+  fn is_declined(&self, name: &[u8]) -> bool {
+    self.every.is_some() || self.each.contains_key(name)
+  }
+
   fn declined(&mut self, name: &[u8]) -> Option<Declined> {
     if let Some(every) = &mut self.every {
       return Some(Declined {
@@ -4300,27 +4308,29 @@ impl NonAtomicBatch {
     self.staged_bytes.saturating_add(self.late_declined_bytes)
   }
 
-  /// Returns the monotonic `batch_slot` assigned to `command`, allocating a fresh one whenever
-  /// `command` differs from `active_slot`.
-  fn slot_for(&mut self, command: &Command) -> u64 {
+  /// Returns `(slot, replaced_slot)` for `command`, allocating a fresh monotonic `batch_slot`
+  /// whenever `command` differs from `active_slot` and returning any superseded active slot so
+  /// the caller discards it from `SealedPush::prepared_by_slot` immediately.
+  fn slot_for(&mut self, command: &Command) -> (u64, Option<u64>) {
     if let Some((name, new, slot)) = &self.active_slot
       && name == &command.name
       && *new == command.new
     {
-      return *slot;
+      return (*slot, None);
     }
+    let replaced = self.active_slot.take().map(|(_, _, old)| old);
     let slot = self.next_batch_slot;
     self.next_batch_slot = self.next_batch_slot.saturating_add(1);
     self.active_slot = Some((command.name.clone(), command.new, slot));
-    slot
+    (slot, replaced)
   }
 
-  /// Consumes the monotonic `batch_slot` for `command` once judged (allocating a fresh slot if
+  /// Consumes `(slot, replaced_slot)` for `command` once judged (allocating a fresh slot if
   /// `ready_non_delete` did not assign one, e.g., for deletes).
-  fn take_slot_for(&mut self, command: &Command) -> u64 {
-    let slot = self.slot_for(command);
+  fn take_slot_for(&mut self, command: &Command) -> (u64, Option<u64>) {
+    let (slot, replaced) = self.slot_for(command);
     self.active_slot = None;
-    slot
+    (slot, replaced)
   }
 
   /// Takes and clears any active slot after a command is declined so its pre-admitted move is
@@ -4415,11 +4425,18 @@ impl NonAtomicBatch {
     waiting
   }
 
+  /// Whether `command` crosses a `Delete` boundary or an `Update -> Create` boundary against the
+  /// currently staged batch (preserving staged `CreateDeferred` batches across declined updates,
+  /// while accepted large updates flush via [`ServerJudge::flush_before_large_work`]).
+  fn kind_switches(&self, command: &Command) -> bool {
+    (self.last_kind == Some(BatchKind::Delete)) != command.is_delete()
+      || (self.last_kind == Some(BatchKind::Update) && command.is_create())
+  }
+
   /// Whether staged entries must flush before judging `command`: adaptive batch ceiling already
-  /// reached, synchronous D/F or default-branch boundary, delete/non-delete boundary, staged
-  /// updates before a create (preserving A-850/A-753 base visibility on updated greens), or a
-  /// namespace name or bound green already staged. Distinct-commit creates batch together using
-  /// cooperative intra-batch `staged_peeled` visibility (Wave 12-C).
+  /// reached, synchronous D/F or default-branch boundary, kind boundary (delete/update/create),
+  /// or a namespace name or bound green already staged. Distinct-commit creates batch together
+  /// using cooperative intra-batch `staged_peeled` visibility (Wave 12-C).
   fn needs_flush_for_command(
     &self,
     command: &Command,
@@ -4431,8 +4448,7 @@ impl NonAtomicBatch {
     }
     if self.entries.len() >= self.effective_limit()
       || self.must_commit_sync(&command.name)
-      || (self.last_kind == Some(BatchKind::Delete)) != command.is_delete()
-      || (self.last_kind == Some(BatchKind::Update) && command.is_create())
+      || self.kind_switches(command)
     {
       return true;
     }
@@ -4730,6 +4746,16 @@ fn policy_check(
   admit(record, principal, &asked).map_err(|refusal| declined(&refusal, name, right))
 }
 
+/// Whether `receive-pack` accepts `name` as a ref name (matching `slates_git::receive::request::refname_ok`:
+/// begins `refs/`, passes `slates_git::refname::is_valid`, and names two components after `refs/`
+/// unless `delete` is true).
+fn receive_refname_ok(name: &[u8], delete: bool) -> bool {
+  let Some(rest) = name.strip_prefix(REFS.as_bytes()) else {
+    return false;
+  };
+  refname::is_valid(name) && (delete || rest.contains(&b'/'))
+}
+
 impl Judge for ServerJudge<'_> {
   type Accepted = AcceptedEntry;
 
@@ -4749,6 +4775,10 @@ impl Judge for ServerJudge<'_> {
   fn ready(&mut self, command: &Command, pushed: &Pushed<'_>) -> bool {
     *self.policy_checked = None;
     *self.create_prepared = None;
+    if !receive_refname_ok(&command.name, command.is_delete()) {
+      self.discard_active_slot();
+      return true;
+    }
     let ns = self.state.config.step_quantum_ns();
     let target_green = if self.non_atomic_batch.greens.is_empty() {
       None
@@ -4760,13 +4790,13 @@ impl Judge for ServerJudge<'_> {
       target_green,
       self.record.default_branch.as_deref(),
     ) {
-      if !self
+      if self
         .push
         .restage_turn(self.state, (self.restaging, ns), self.waits)
       {
-        return false;
+        self.flush_non_atomic();
       }
-      self.flush_non_atomic();
+      return false;
     }
     // A stage another push's landing overtook is made again first, a turn at a time, so the append's commit adopts it
     // rather than staging the push again whole in its step (A-722 part 4e).
@@ -4808,7 +4838,7 @@ impl Judge for ServerJudge<'_> {
     }
     match self.verdict(command, pushed) {
       Ok(entry) => {
-        let slot = self.non_atomic_batch.take_slot_for(command);
+        let slot = self.take_slot_for_command(command);
         Ok(AcceptedEntry { entry, slot })
       }
       Err(declined) => {
@@ -4837,7 +4867,7 @@ impl Judge for ServerJudge<'_> {
     if self.must_commit_non_atomic_sync(command, &planned, chain_bound, item_bytes) {
       self.flush_non_atomic();
       if let Err(unappended) = self.appended_with_slots(vec![planned], vec![Some(batch_slot)]) {
-        self.push.clear_uncommitted_prepared();
+        let _ = self.push.clear_uncommitted_prepared();
         self.push.discard_prepared_slot(batch_slot);
         return Err(works::append_declined(&command.name, &unappended));
       }
@@ -4881,9 +4911,9 @@ impl Judge for ServerJudge<'_> {
         }
       }
     }
-    if let Err(unappended) = self.appended_with_slots(planned, slots.clone()) {
-      self.push.clear_uncommitted_prepared();
-      self.discard_prepared_slots(&slots);
+    if let Err(unappended) = self.appended_with_slots(planned, slots) {
+      let failed_slots = self.push.clear_uncommitted_prepared();
+      self.discard_prepared_slots(&failed_slots);
       return Err(declined(unappended));
     }
     Ok((0..count).map(|_| Vec::new()).collect())
@@ -4930,6 +4960,27 @@ impl Judge for ServerJudge<'_> {
 }
 
 impl ServerJudge<'_> {
+  /// Returns the monotonic `batch_slot` for `command`, immediately discarding any superseded
+  /// active slot from `SealedPush::prepared_by_slot` so early-declined commands never orphan a
+  /// prepared entry.
+  fn slot_for_command(&mut self, command: &Command) -> u64 {
+    let (slot, replaced) = self.non_atomic_batch.slot_for(command);
+    if let Some(old_slot) = replaced {
+      self.push.discard_prepared_slot(old_slot);
+    }
+    slot
+  }
+
+  /// Consumes the monotonic `batch_slot` for `command`, immediately discarding any superseded
+  /// active slot from `SealedPush::prepared_by_slot`.
+  fn take_slot_for_command(&mut self, command: &Command) -> u64 {
+    let (slot, replaced) = self.non_atomic_batch.take_slot_for(command);
+    if let Some(old_slot) = replaced {
+      self.push.discard_prepared_slot(old_slot);
+    }
+    slot
+  }
+
   /// Discards any pre-admitted move stored under the current active slot when `judge` declines
   /// the command.
   fn discard_active_slot(&mut self) {
@@ -5130,7 +5181,7 @@ impl ServerJudge<'_> {
       };
       born(state, (repository, &command.name), store).unwrap_or_else(|| unheld_key(repository))
     };
-    let slot = self.non_atomic_batch.slot_for(command);
+    let slot = self.slot_for_command(command);
     let began = slates_rt::futures::now_ns();
     if !(self.push.admission_turn_staged(
       self.state,
@@ -5152,7 +5203,35 @@ impl ServerJudge<'_> {
       *self.preparing = None;
       return true;
     }
+    if self.flush_before_large_work(command, ns) {
+      return false;
+    }
     self.ahead_turn(command)
+  }
+
+  /// Flushes any staged non-atomic batch before a confirmed large materialized work update
+  /// (`entry_bound > non_atomic_work_byte_cap()`) reaches `must_commit_non_atomic_sync`, yielding
+  /// cleanly so at most one `push_sealed` commits per shard step without breaking staged
+  /// `CreateDeferred` batches on declined updates.
+  fn flush_before_large_work(&mut self, command: &Command, ns: u64) -> bool {
+    if self.non_atomic_batch.is_empty() || self.hooks.is_declined(&command.name) {
+      return false;
+    }
+    let large = self
+      .preparing
+      .as_ref()
+      .and_then(slates_git::receive::works::Preparing::entry_bound)
+      .is_some_and(|bound| bound > self.non_atomic_work_byte_cap());
+    if !large {
+      return false;
+    }
+    if self
+      .push
+      .restage_turn(self.state, (self.restaging, ns), self.waits)
+    {
+      self.flush_non_atomic();
+    }
+    true
   }
 
   /// Resolves `(green, expected_head)` for an [`Entry::Work`] or [`Entry::Retire`] so a staged
@@ -5205,6 +5284,7 @@ impl ServerJudge<'_> {
   /// any raced or D/F-conflicting entry before commit and falling back to per-ref commit if the
   /// batched transaction is refused so valid sibling refs still land.
   fn flush_non_atomic(&mut self) {
+    self.discard_active_slot();
     if self.non_atomic_batch.is_empty() {
       return;
     }
@@ -5319,7 +5399,7 @@ impl ServerJudge<'_> {
         match res {
           Ok(()) => self.non_atomic_batch.record_commit_timing(1, elapsed),
           Err(unappended) => {
-            self.push.clear_uncommitted_prepared();
+            let _ = self.push.clear_uncommitted_prepared();
             self.push.discard_prepared_slot(item.batch_slot);
             let declined = works::append_declined(&item.command.name, &unappended);
             self
@@ -5343,7 +5423,7 @@ impl ServerJudge<'_> {
       moves.push(item.planned.1);
     }
     let began = self.state.clock.monotonic_ns();
-    let res = self.appended_in_place_with_slots(&mut changes, &moves, slots.clone());
+    let res = self.appended_in_place_with_slots(&mut changes, &moves, slots);
     let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
     match res {
       Ok(()) => {
@@ -5354,13 +5434,13 @@ impl ServerJudge<'_> {
         self.state.count(NON_ATOMIC_BATCH_REFS, count);
       }
       Err(_) => {
-        self.push.restore_uncommitted_prepared();
+        let failed_slots = self.push.restore_uncommitted_prepared();
         self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
         let remaining: Vec<(Command, Option<u64>, Planned)> = commands
           .into_iter()
-          .zip(slots)
+          .enumerate()
           .zip(changes.into_iter().zip(moves))
-          .map(|((cmd, slot), planned)| (cmd, slot, planned))
+          .map(|((idx, cmd), planned)| (cmd, failed_slots.get(idx).copied().flatten(), planned))
           .collect();
         self.commit_non_atomic_fallback(remaining);
       }
@@ -5388,7 +5468,7 @@ impl ServerJudge<'_> {
       return;
     }
     if let Err(unappended) = self.appended_with_slots(vec![planned], vec![batch_slot]) {
-      self.push.clear_uncommitted_prepared();
+      let _ = self.push.clear_uncommitted_prepared();
       if let Some(slot) = batch_slot {
         self.push.discard_prepared_slot(slot);
       }
@@ -6733,61 +6813,116 @@ mod w12c_tests {
     }
   }
 
-  /// W10-C R8 P3: when `effective_limit() == 1` and `needs_flush_for_planned` flushes the
-  /// prior staged entry inside `stage_non_atomic_and_pace`, the post-stage check must NOT
-  /// immediately flush the newly staged entry in the same shard step (`!flushed &&`).
+  /// W12-C R2 P3 #1 (and W10-C R8 P3): when `ServerJudge::ready` flushes a prior staged batch
+  /// (at `effective_limit() == 1` or before a `must_commit_non_atomic_sync` default-branch
+  /// command), it must yield immediately (`return false`) so at most ONE `push_sealed` commits
+  /// per shard step.
   #[test]
   fn t_non_atomic_limit_one_single_flush_per_step() {
-    tests::on_stored_shard_awaited(["w12c-limit-one"], |[repo]| async move {
-      let (c1, objs) = make_commit("c1", None);
-      let c1_hex = c1.to_string();
-      let seed = build_request(
-        &[("", c1_hex.as_str(), b"refs/heads/main")],
-        &pack_of(&objs),
-      );
-      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+    tests::on_stored_shard_awaited(
+      ["w12c-limit-one", "w12c-sync-yield"],
+      |[repo, repo_sync]| async move {
+        let ChainFixture {
+          objects, commits, ..
+        } = build_chain_with_tags(2);
+        let c0_hex = commits[0].to_string();
+        let c1_hex = commits[1].to_string();
+        let seed = build_request(
+          &[("", c0_hex.as_str(), b"refs/heads/main")],
+          &pack_of(&objects),
+        );
+        assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
 
-      let req = build_request(
-        &[
-          ("", c1_hex.as_str(), b"refs/tags/t1"),
-          ("", c1_hex.as_str(), b"refs/tags/t2"),
-        ],
-        &empty_pack(),
-      );
-      let (mut push, mut dec) = enter_deciding(repo, &req).await;
-      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
-      dec.non_atomic_batch.batch_limit = 2;
-      stage_entries_awaited(&mut push, &mut dec, 1).await;
-      assert!(tests::on_state(
-        |state| bound(state, repo, b"refs/tags/t1").is_none()
-      ));
-      dec.non_atomic_batch.batch_limit = 1;
-      loop {
-        let bound_now = tests::on_state(|state| {
-          step_deciding_once(state, &mut push, &mut dec);
-          bound(state, repo, b"refs/tags/t1").is_some()
-        });
-        if bound_now {
-          break;
+        // (a) effective_limit() == 1: ready(t2) flushes t1 and yields cleanly before staging t2.
+        let req = build_request(
+          &[
+            ("", c0_hex.as_str(), b"refs/tags/t1"),
+            ("", c0_hex.as_str(), b"refs/tags/t2"),
+          ],
+          &empty_pack(),
+        );
+        let (mut push, mut dec) = enter_deciding(repo, &req).await;
+        dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+        dec.non_atomic_batch.batch_limit = 2;
+        stage_entries_awaited(&mut push, &mut dec, 1).await;
+        assert!(tests::on_state(
+          |state| bound(state, repo, b"refs/tags/t1").is_none()
+        ));
+        dec.non_atomic_batch.batch_limit = 1;
+        loop {
+          let bound_now = tests::on_state(|state| {
+            step_deciding_once(state, &mut push, &mut dec);
+            bound(state, repo, b"refs/tags/t1").is_some()
+          });
+          if bound_now {
+            break;
+          }
+          slates_rt::futures::yield_now().await;
         }
-        slates_rt::futures::yield_now().await;
-      }
-      let (after_flush_entries, t2_bound_immediately, rec) = tests::on_state(|state| {
-        let entries_after = dec.non_atomic_batch.entries.len();
-        let t2_now = bound(state, repo, b"refs/tags/t2").is_some();
-        let rec = finish_deciding(state, push, dec);
-        (entries_after, t2_now, rec)
-      });
-      assert!(all_ok(&rec), "both t1 and t2 must commit ok");
-      assert_eq!(
-        after_flush_entries, 1,
-        "t2 must remain staged for the next step after needs_flush_for_planned flushes t1"
-      );
-      assert!(
-        !t2_bound_immediately,
-        "t2 must NOT flush in the same step when effective_limit() == 1"
-      );
-    });
+        let (after_flush_entries, t2_bound_immediately, rec) = tests::on_state(|state| {
+          let entries_after = dec.non_atomic_batch.entries.len();
+          let t2_now = bound(state, repo, b"refs/tags/t2").is_some();
+          let rec = finish_deciding(state, push, dec);
+          (entries_after, t2_now, rec)
+        });
+        assert!(all_ok(&rec), "both t1 and t2 must commit ok");
+        assert_eq!(
+          after_flush_entries, 0,
+          "ready(t2) must yield immediately after flushing t1 without staging t2 in the same step"
+        );
+        assert!(
+          !t2_bound_immediately,
+          "t2 must NOT flush in the same step when effective_limit() == 1"
+        );
+
+        // (b) ready() -> must_commit_non_atomic_sync (default branch birth after staged tag):
+        // seed objects on a non-default tag so refs/heads/main is still unborn, then verify
+        // flushing s1 in ready(main) yields before committing refs/heads/main (no double push_sealed).
+        let seed_sync = build_request(
+          &[("", c0_hex.as_str(), b"refs/tags/seed")],
+          &pack_of(&objects),
+        );
+        assert!(all_ok(&tests::pushed_awaited(repo_sync, &seed_sync).await));
+        let sync_req = build_request(
+          &[
+            ("", c0_hex.as_str(), b"refs/tags/s1"),
+            ("", c1_hex.as_str(), b"refs/heads/main"),
+          ],
+          &empty_pack(),
+        );
+        let (mut push_s, mut dec_s) = enter_deciding(repo_sync, &sync_req).await;
+        dec_s.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+        dec_s.non_atomic_batch.batch_limit = 4;
+        stage_entries_awaited(&mut push_s, &mut dec_s, 1).await;
+        loop {
+          let stop = tests::on_state(|state| {
+            let done = step_deciding_once(state, &mut push_s, &mut dec_s);
+            done || bound(state, repo_sync, b"refs/tags/s1").is_some()
+          });
+          if stop {
+            break;
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        let (s1_bound_now, main_moved_in_same_step, rec_s) = tests::on_state(|state| {
+          let s1_now = bound(state, repo_sync, b"refs/tags/s1").is_some();
+          let main_head = bound(state, repo_sync, b"refs/heads/main").and_then(|g| {
+            git_head(
+              state.vcs_stores.git_ref(repo_sync).expect("git"),
+              green_key(g),
+            )
+          });
+          let rec = finish_deciding(state, push_s, dec_s);
+          (s1_now, main_head == Some(commits[1]), rec)
+        });
+        assert!(all_ok(&rec_s), "s1 and refs/heads/main must both commit ok");
+        assert!(s1_bound_now, "s1 must have flushed before yield");
+        assert!(
+          !main_moved_in_same_step,
+          "ready() flushing s1 before default-branch sync commit must yield (never double push_sealed)"
+        );
+      },
+    );
   }
 
   /// W12-C: (a) >= 100 distinct-commit tags + duplicate lightweight/annotated tags on an empty
@@ -7424,6 +7559,346 @@ mod w12c_tests {
         sr_delta, 0,
         "atomic push must resolve every pre-admitted move by slot with ZERO sync readmits"
       );
+    });
+  }
+
+  /// Wave 12-C R2 P1 Blocker #1: when `apply_planned` fails after `vcs_store::commit` (triggering
+  /// `vcs_store::rebuild`), `committed_slots` must NOT retain the rolled-back batch's slot
+  /// bindings, AND even if a concurrent create reuses the rolled-back green id for an unrelated
+  /// commit `c_unrelated`, subsequent `Pending(slot)` resolution must refuse to bind to
+  /// `c_unrelated` and warm-restart `rebuild_from_durable_log` must match live state byte-for-byte.
+  #[test]
+  fn t_p1_rolled_back_commit_never_populates_committed_slots_or_binds_unrelated_head() {
+    tests::on_stored_shard_awaited(["w12c-p1-rollback"], |[repo]| async move {
+      let ChainFixture {
+        mut objects,
+        commits,
+        ..
+      } = build_chain_with_tags(3);
+      let (unrelated, unrelated_objs) = make_commit("unrelated-root", None);
+      objects.extend(unrelated_objs);
+      let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+      let unrelated_hex = unrelated.to_string();
+
+      let seed = build_request(
+        &[("", hexes[0].as_str(), b"refs/heads/main")],
+        &pack_of(&objects),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+
+      // Push 1: stage t1 (commits[1]), tighten admission so stepping t2 pre-admits t2 with
+      // Pending(slot_t1) and triggers needs_flush_for_planned on [t1]. Inject BeforeAppend so
+      // vcs_store::commit succeeds then apply_planned fails and calls vcs_store::rebuild!
+      let req = build_request(
+        &[
+          ("", hexes[1].as_str(), b"refs/tags/rb-t1"),
+          ("", hexes[2].as_str(), b"refs/tags/rb-t2"),
+        ],
+        &empty_pack(),
+      );
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+      dec.non_atomic_batch.batch_limit = 10;
+      stage_entries_awaited(&mut push, &mut dec, 1).await;
+      let tight = push
+        .admission
+        .hold(push.admission.left())
+        .expect("hold remaining room");
+      let (rebuilt_before, committed_after_rollback, rebuilt_after) = tests::on_state(|state| {
+        let rb_before = shard_counter(state, crate::vcs_store::REBUILT);
+        state
+          .db
+          .inject_publication_fault(Some(slates_db::replay::PublicationFault::BeforeAppend));
+        let mut stepped = 0usize;
+        while shard_counter(state, crate::vcs_store::REBUILT) == rb_before && stepped < 32 {
+          step_deciding_once(state, &mut push, &mut dec);
+          stepped += 1;
+        }
+        let rb_after = shard_counter(state, crate::vcs_store::REBUILT);
+        let cs_len = dec.sealed.committed_slots_len();
+        crate::vcs_store::settle_rebuild(state, repo);
+        crate::vcs_store::paths::whole_build::settle(state);
+        (rb_before, cs_len, rb_after)
+      });
+      push.admission.release(tight);
+      assert!(
+        rebuilt_after > rebuilt_before,
+        "BeforeAppend after vcs_store::commit must trigger vcs_store::rebuild"
+      );
+      assert_eq!(
+        committed_after_rollback, 0,
+        "rolled-back commit must NOT populate SealedPush::committed_slots"
+      );
+
+      // Concurrent push creates refs/tags/unrelated pointing to unrelated root commit, reusing the
+      // rolled-back green id!
+      let conc = build_request(
+        &[("", unrelated_hex.as_str(), b"refs/tags/unrelated")],
+        &empty_pack(),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &conc).await));
+
+      // Finish Push 1 (flushes rb-t2) and assert rb-t2 never binds to `unrelated`, and
+      // rebuild_from_durable_log succeeds byte-for-byte.
+      let (rec, unrelated_green, t2_green, live, rebuilt) = tests::on_state(|state| {
+        let rec = finish_deciding(state, push, dec);
+        let un_g = green_key(bound(state, repo, b"refs/tags/unrelated").expect("unrelated bound"));
+        let t2_g = green_key(bound(state, repo, b"refs/tags/rb-t2").expect("rb-t2 bound"));
+        let live = snapshot_repo_store(state, repo);
+        assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo));
+        rebuild_from_durable_log(state, repo);
+        let rebuilt = snapshot_repo_store(state, repo);
+        (rec, un_g, t2_g, live, rebuilt)
+      });
+      assert!(
+        matches!(rec.outcomes[0], Outcome::Ng(_)),
+        "rb-t1 rolled back"
+      );
+      assert!(matches!(rec.outcomes[1], Outcome::Ok(_)), "rb-t2 committed");
+      let t2_base = live
+        .get(&t2_green)
+        .and_then(|snap| snap.2.first().copied().flatten());
+      assert_ne!(
+        t2_base.map(|(g, _)| g),
+        Some(unrelated_green),
+        "rb-t2 must never bind its base to unrelated commit green {unrelated_green}"
+      );
+      assert_eq!(
+        rebuilt, live,
+        "warm-restart rebuild after rollback + concurrent unrelated create must match live state"
+      );
+    });
+  }
+
+  /// Wave 12-C R2 P2 Blocker #2: `FUNNY_REFNAME` commands bypass `ServerJudge::judge()` in
+  /// `receive/mod.rs:verdict()`; `ready()` must reject funny refnames before allocating a slot and
+  /// `slot_for`/flush must discard any superseded or trailing active slot so neither
+  /// `prepared_by_slot` nor `committed_slots` can ever leak.
+  #[test]
+  fn t_p2_funny_refname_never_leaks_prepared_or_pins_committed_slots() {
+    tests::on_stored_shard_awaited(["w12c-p2-funny"], |[repo]| async move {
+      let ChainFixture {
+        objects, commits, ..
+      } = build_chain_with_tags(3);
+      let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+      let seed = build_request(
+        &[("", hexes[0].as_str(), b"refs/heads/main")],
+        &pack_of(&objects),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+
+      let req = build_request(
+        &[
+          ("", hexes[1].as_str(), b"refs/tags/ok0"),
+          ("", hexes[2].as_str(), b"refs/tags/..bad0"),
+          ("", hexes[2].as_str(), b"refs/tags/ok1"),
+        ],
+        &empty_pack(),
+      );
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+      dec.non_atomic_batch.batch_limit = 2;
+      loop {
+        let done = tests::on_state(|state| step_deciding_once(state, &mut push, &mut dec));
+        if done {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      let (prep_after, cs_after, rec) = tests::on_state(|state| {
+        let principal = push.principal.clone();
+        let hidden = push.session.hidden().clone();
+        dec.flush_non_atomic(
+          state,
+          (&principal, &hidden, &push.waits),
+          &mut push.admission,
+        );
+        let prep_len = dec.sealed.prepared_by_slot_len();
+        let cs_len = dec.sealed.committed_slots_len();
+        let late = dec.non_atomic_batch.take_late_declined();
+        dec.non_atomic_batch.release_admission(&mut push.admission);
+        let mut received = dec.deciding.received();
+        apply_late_declined(&mut received, late);
+        dec.ahead.give_back(state);
+        dec.sealed.abandon(state);
+        drop(push);
+        (prep_len, cs_len, received)
+      });
+      assert!(
+        matches!(rec.outcomes[0], Outcome::Ok(_)),
+        "ok0 must succeed"
+      );
+      assert!(
+        matches!(rec.outcomes[1], Outcome::Ng(_)),
+        "..bad0 must decline FUNNY_REFNAME"
+      );
+      assert!(
+        matches!(rec.outcomes[2], Outcome::Ok(_)),
+        "ok1 must succeed"
+      );
+      assert_eq!(
+        (prep_after, cs_after),
+        (0, 0),
+        "FUNNY_REFNAME must leak 0 prepared_by_slot and pin 0 committed_slots (got prepared={prep_after}, committed={cs_after})"
+      );
+    });
+  }
+
+  /// Wave 12-C R2 P1 Blocker #1 (Defense #1): when a `committed_slots` entry points to
+  /// `(base_green, 0, expected_head)` whose live `store.repository.head(content, base_green, 0)`
+  /// now holds an unrelated commit `c_unrelated`, `resolve_pending_prepared_move` must refuse to
+  /// reuse `(base_green, 0)` (falling back to clean sync readmit instead of binding to
+  /// `c_unrelated`), and `rebuild_from_durable_log` must match live state byte-for-byte.
+  #[test]
+  fn t_p1_stale_committed_slot_head_mismatch_refuses_reuse_and_replays_cleanly() {
+    tests::on_stored_shard_awaited(["w12c-p1-head-oid"], |[repo]| async move {
+      let ChainFixture {
+        mut objects,
+        commits,
+        ..
+      } = build_chain_with_tags(3);
+      let (unrelated, unrelated_objs) = make_commit("unrelated-head", None);
+      objects.extend(unrelated_objs);
+      let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+      let unrelated_hex = unrelated.to_string();
+
+      let seed = build_request(
+        &[
+          ("", hexes[0].as_str(), b"refs/heads/main"),
+          ("", unrelated_hex.as_str(), b"refs/tags/unrelated"),
+        ],
+        &pack_of(&objects),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+
+      // Stage [s1, s2] so s2's prepared move records StagedBase::Pending(slot_s1).
+      let req = build_request(
+        &[
+          ("", hexes[1].as_str(), b"refs/tags/hm-s1"),
+          ("", hexes[2].as_str(), b"refs/tags/hm-s2"),
+        ],
+        &empty_pack(),
+      );
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+      dec.non_atomic_batch.batch_limit = 10;
+      stage_entries_awaited(&mut push, &mut dec, 2).await;
+      let slot_s1 = dec.non_atomic_batch.entries[0].batch_slot;
+
+      // Concurrently bind hm-s1 so partition_staged_batch evicts s1 (forcing s2 to consult
+      // committed_slots for slot_s1).
+      let race = build_request(
+        &[("", hexes[0].as_str(), b"refs/tags/hm-s1")],
+        &empty_pack(),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &race).await));
+
+      let (rec, cs_hits, sr_hits, unrelated_green, s2_green, live, rebuilt) =
+        tests::on_state(|state| {
+          let un_g = green_key(bound(state, repo, b"refs/tags/unrelated").expect("unrelated"));
+          dec
+            .sealed
+            .seed_committed_slot_for_test(slot_s1, (un_g, 0, commits[1]));
+          let before_cs = shard_counter(state, crate::vcs_store::COMMITTED_SLOT_HITS);
+          let before_sr = shard_counter(state, crate::vcs_store::SYNC_READMITS);
+          let rec = finish_deciding(state, push, dec);
+          let cs =
+            shard_counter(state, crate::vcs_store::COMMITTED_SLOT_HITS).saturating_sub(before_cs);
+          let sr = shard_counter(state, crate::vcs_store::SYNC_READMITS).saturating_sub(before_sr);
+          let s2_g = green_key(bound(state, repo, b"refs/tags/hm-s2").expect("hm-s2"));
+          let live = snapshot_repo_store(state, repo);
+          assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo));
+          rebuild_from_durable_log(state, repo);
+          let rebuilt = snapshot_repo_store(state, repo);
+          (rec, cs, sr, un_g, s2_g, live, rebuilt)
+        });
+      assert!(matches!(rec.outcomes[0], Outcome::Ng(_)), "hm-s1 evicted");
+      assert!(matches!(rec.outcomes[1], Outcome::Ok(_)), "hm-s2 committed");
+      assert_eq!(
+        cs_hits, 0,
+        "head OID mismatch must refuse committed_slots reuse"
+      );
+      assert!(
+        sr_hits >= 1,
+        "head OID mismatch must fall back cleanly to sync readmit (got {sr_hits})"
+      );
+      let s2_base = live
+        .get(&s2_green)
+        .and_then(|snap| snap.2.first().copied().flatten());
+      assert_ne!(
+        s2_base.map(|(g, _)| g),
+        Some(unrelated_green),
+        "hm-s2 must never bind to unrelated commit green {unrelated_green}"
+      );
+      assert_eq!(
+        rebuilt, live,
+        "warm-restart rebuild must match live state byte-for-byte after head-mismatch fallback"
+      );
+    });
+  }
+
+  /// Wave 12-C R2 P3 #2: when `resolve_pending_prepared_move` falls back to `admit_with_staged`
+  /// (after an earlier slot was evicted) and the batch subsequently fails and rolls back via
+  /// `restore_uncommitted_prepared`, the restored move must retain its valid fresh committed base
+  /// (instead of clobbering back to dead `Pending(evicted_slot)`), so the per-ref fallback commits
+  /// with ZERO second sync readmit (`SYNC_READMITS == 1`).
+  #[test]
+  fn t_p3_sync_readmit_fallback_rollback_preserves_fresh_committed_base() {
+    tests::on_stored_shard_awaited(["w12c-p3-readmit-rb"], |[repo]| async move {
+      let ChainFixture {
+        objects, commits, ..
+      } = build_chain_with_tags(4);
+      let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+      let seed = build_request(
+        &[("", hexes[0].as_str(), b"refs/heads/main")],
+        &pack_of(&objects),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+
+      let req = build_request(
+        &[
+          ("", hexes[1].as_str(), b"refs/tags/rb1"),
+          ("", hexes[2].as_str(), b"refs/tags/rb2"),
+          ("", hexes[3].as_str(), b"refs/tags/rb3"),
+        ],
+        &empty_pack(),
+      );
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+      dec.non_atomic_batch.batch_limit = 10;
+      stage_entries_awaited(&mut push, &mut dec, 3).await;
+
+      // Evict rb1 via concurrent race; sabotage rb3 so batch [rb2, rb3] runs SealedPush::admit
+      // (rb2 falls back to sync readmit with a fresh committed base), then refuses and rolls back.
+      let race = build_request(&[("", hexes[0].as_str(), b"refs/tags/rb1")], &empty_pack());
+      assert!(all_ok(&tests::pushed_awaited(repo, &race).await));
+
+      let (rec, sr_delta, fb_delta, live, rebuilt) = tests::on_state(|state| {
+        let before_sr = shard_counter(state, crate::vcs_store::SYNC_READMITS);
+        let before_fb = shard_counter(state, NON_ATOMIC_BATCH_FALLBACKS);
+        if let Some(bad) = dec.non_atomic_batch.entries.get_mut(2) {
+          // Unknown object id passes creates_made/judge and fails inside SealedPush::admit AFTER
+          // rb2 runs resolve_pending_prepared_move -> admit_with_staged, exercising restore_prepared!
+          bad.planned.1.1 = ObjectId::from_bytes(ObjectFormat::Sha1, &[0xEE; 20]);
+        }
+        let rec = finish_deciding(state, push, dec);
+        let sr = shard_counter(state, crate::vcs_store::SYNC_READMITS).saturating_sub(before_sr);
+        let fb = shard_counter(state, NON_ATOMIC_BATCH_FALLBACKS).saturating_sub(before_fb);
+        let live = snapshot_repo_store(state, repo);
+        assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo));
+        rebuild_from_durable_log(state, repo);
+        let rebuilt = snapshot_repo_store(state, repo);
+        (rec, sr, fb, live, rebuilt)
+      });
+      assert!(matches!(rec.outcomes[0], Outcome::Ng(_)), "rb1 evicted");
+      assert!(matches!(rec.outcomes[1], Outcome::Ok(_)), "rb2 committed");
+      assert!(matches!(rec.outcomes[2], Outcome::Ng(_)), "rb3 sabotaged");
+      assert!(fb_delta >= 1, "batch fallback must run");
+      assert_eq!(
+        sr_delta, 0,
+        "rb2's fresh committed base from failed-batch sync readmit must survive restore_prepared (0 sync readmits on solo fallback)"
+      );
+      assert_eq!(rebuilt, live);
     });
   }
 }
