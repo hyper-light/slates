@@ -27,10 +27,10 @@ use slates_vcs::{ContentId, ContentStore};
 
 use crate::git_push::intake::Quarantined;
 
-use super::record::{Record, RecordWriter, RecordedMove};
+use super::record::{Record, RecordWriter, RecordedBase, RecordedMove};
 use super::{
-  GitRefused, GitStore, NO_INDEX, ReplayRefused, StoreBases, admit_object, commit_moves,
-  names_alike,
+  GitRefused, GitStore, NO_INDEX, ReplayRefused, StoreBases, admit_object, based_moves,
+  commit_moves, names_alike,
 };
 
 /// A clock read as no time at all: a staging turn under it takes one unit (`Repository::stage_turn` with a quantum of
@@ -57,6 +57,8 @@ pub(crate) struct GitReplay {
   named: Option<ContentId>,
   /// The record's moves.
   moves: Vec<RecordedMove>,
+  /// Each move's recorded A-850 base, one for each of `moves` in the same order (Wave 12-C).
+  bases: Vec<RecordedBase>,
   /// A version-4 record's pack: its identity and length in the content store, where it is read from.
   packed: Option<(ContentId, u64)>,
   /// Whether the record's hold on its pack is owed: the pack read from the node's store a piece at a time (C2, the
@@ -248,6 +250,7 @@ impl GitReplay {
       pack_hold_owed: false,
       queue_bytes: Vec::new(),
       moves: record.moves,
+      bases: record.bases,
       stage: Stage::Reading {
         reader: Box::new(Reader::new(format, &NO_INDEX)),
         admission: Admission::new(content.room()),
@@ -619,7 +622,7 @@ impl GitReplay {
     store: &mut GitStore,
     moves: Vec<Move>,
   ) -> Result<(), ReplayRefused> {
-    let ended = self.end(content, store, &moves);
+    let ended = self.end(content, store, moves);
     // A committed push holds nothing, so this gives back only what a refused end held.
     let given = self.abandon(content);
     ended?;
@@ -628,7 +631,8 @@ impl GitReplay {
   }
 
   /// One unit of the moves' admission: a unit of the admission under way, the move it admitted kept; or the next
-  /// recorded move's admission begun (a delete admitted at once). The admission under way after it.
+  /// recorded move's admission begun (a delete or base-skipped create admitted at once, since
+  /// [`GitReplay::end`] applies the recorded `self.bases` via [`based_moves`]).
   fn move_unit(
     &self,
     content: &ContentStore,
@@ -659,11 +663,17 @@ impl GitReplay {
       return Ok(None);
     };
     match head {
-      Some(to) => store
-        .repository
-        .admitting(content, &self.push, green, to)
-        .map(|begun| Some(Box::new(begun)))
-        .map_err(refused),
+      Some(to) => {
+        let mut begun = store
+          .repository
+          .admitting_for_replay(content, &self.push, green, to)
+          .map_err(refused)?;
+        if let Some(admission) = begun.admitted() {
+          admitted.push(admission);
+          return Ok(None);
+        }
+        Ok(Some(Box::new(begun)))
+      }
       None => {
         let deleted = store
           .repository
@@ -675,14 +685,17 @@ impl GitReplay {
     }
   }
 
-  /// [`GitReplay::finish`]'s steps: the moves admitted ([`Stage::Moving`]) committed.
+  /// [`GitReplay::finish`]'s steps: validates and installs recorded A-850 bases (including
+  /// intra-record prior moves via [`based_moves`]), then commits the admitted moves.
   fn end(
     &mut self,
     content: &mut ContentStore,
     store: &mut GitStore,
-    moves: &[Move],
+    moves: Vec<Move>,
   ) -> Result<(), ReplayRefused> {
-    commit_moves(content, store, &mut self.push, (moves, &self.moves)).map_err(ReplayRefused::Git)
+    let moves =
+      based_moves(content, store, &self.push, (moves, &self.bases)).map_err(ReplayRefused::Git)?;
+    commit_moves(content, store, &mut self.push, (&moves, &self.moves)).map_err(ReplayRefused::Git)
   }
 
   /// Gives back what the replay's push holds.

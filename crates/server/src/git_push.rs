@@ -120,6 +120,7 @@ use slates_git::refname;
 use slates_git::store::hook_view::Quantum;
 use slates_git::store::learn::Clock;
 use slates_git::store::views::{IndexedObjects, PushedObjects};
+use slates_git::store::{StagedBase, StagedPeeled};
 use slates_ipc::protocol::{DatabaseRefusal, Refusal};
 use slates_vcs::ContentStore;
 use slates_vcs::Work;
@@ -4013,6 +4014,10 @@ enum BatchKind {
 /// transaction.
 struct StagedNonAtomic {
   command: Command,
+  /// Monotonic per-push slot id correlating this staged entry with its pre-admitted `Move` in
+  /// `SealedPush::prepared` and any `StagedBase::Pending(batch_slot)` base references from later
+  /// entries in the same batch (Wave 12-C).
+  batch_slot: u64,
   /// Expected `(green, head_version)` read by `Verdicts` for CAS verification prior to commit.
   expected_head: Option<(DbVolumeId, u64)>,
   planned: Planned,
@@ -4020,16 +4025,24 @@ struct StagedNonAtomic {
 
 /// Buffered accepted commands of a non-atomic push committed together in quantum-bounded
 /// `push_sealed` DB transactions when uncontended, with `Admission`-bounded staging memory,
-/// synchronous intra-push D/F handling, and deterministic CAS/D/F pre-filtering + per-ref fallback.
+/// cooperative intra-batch A-850 base visibility, synchronous intra-push D/F handling, and
+/// deterministic CAS/D/F pre-filtering + per-ref fallback.
 #[derive(Default)]
 struct NonAtomicBatch {
   entries: Vec<StagedNonAtomic>,
   names: BTreeSet<String>,
   greens: BTreeSet<DbVolumeId>,
-  /// Whether any staged non-delete command (create or update) targets a newly-pushed object not
-  /// yet indexed in `git.repository`, which must commit before a subsequent create so A-850/A-753
-  /// base search finds it.
-  has_uncommitted_new_commit: bool,
+  /// Strictly monotonic per-push slot counter (never reset across `flush_non_atomic` so earlier
+  /// batch slots can never alias later batch slots in `SealedPush::prepared`).
+  next_batch_slot: u64,
+  /// Active monotonic slot assigned to the command currently being prepared in `ServerJudge::ready`
+  /// and consumed in `ServerJudge::append` (or cleared on decline).
+  active_slot: Option<(Vec<u8>, ObjectId, u64)>,
+  /// Peeled commit -> `StagedBase::Pending(batch_slot)` for moves staged in `entries` (cleared on
+  /// flush; first staged entry per commit wins, matching `Repository::peeled_ids`).
+  staged_peeled: StagedPeeled,
+  /// Admission-charged byte footprint of `staged_peeled`.
+  staged_peeled_bytes: u64,
   df_revision: u64,
   staged_chain_bytes: usize,
   /// Admission-charged byte footprint of staged `entries`, `names`, and `greens`.
@@ -4129,6 +4142,11 @@ fn staged_item_bytes(command: &Command, planned: &Planned, ns: &str, has_green: 
       core::mem::size_of::<DbVolumeId>()
     } else {
       0
+    })
+    .saturating_add(if command.is_delete() {
+      0
+    } else {
+      StagedPeeled::ENTRY_BYTES
     });
   u64::try_from(total).unwrap_or(u64::MAX)
 }
@@ -4265,10 +4283,42 @@ impl NonAtomicBatch {
     }
   }
 
-  /// Total bytes currently held for `staged_bytes + late_declined_bytes` (excluding `df_sync_bytes`,
-  /// which stays fixed for the push).
+  /// Total bytes currently held for `staged_bytes + staged_peeled_bytes + late_declined_bytes`
+  /// (excluding `df_sync_bytes`, which stays fixed for the push).
   fn active_buffer_bytes(&self) -> u64 {
-    self.staged_bytes.saturating_add(self.late_declined_bytes)
+    self
+      .staged_bytes
+      .saturating_add(self.staged_peeled_bytes)
+      .saturating_add(self.late_declined_bytes)
+  }
+
+  /// Returns the monotonic `batch_slot` assigned to `command`, allocating a fresh one whenever
+  /// `command` differs from `active_slot`.
+  fn slot_for(&mut self, command: &Command) -> u64 {
+    if let Some((name, new, slot)) = &self.active_slot
+      && name == &command.name
+      && *new == command.new
+    {
+      return *slot;
+    }
+    let slot = self.next_batch_slot;
+    self.next_batch_slot = self.next_batch_slot.saturating_add(1);
+    self.active_slot = Some((command.name.clone(), command.new, slot));
+    slot
+  }
+
+  /// Consumes the monotonic `batch_slot` for `command` at append time (allocating a fresh slot if
+  /// `ready_non_delete` did not assign one, e.g., for deletes).
+  fn take_slot_for(&mut self, command: &Command) -> u64 {
+    let slot = self.slot_for(command);
+    self.active_slot = None;
+    slot
+  }
+
+  /// Clears any active slot after a command is declined so a subsequent command always gets a
+  /// distinct monotonic slot.
+  fn clear_active_slot(&mut self) {
+    self.active_slot = None;
   }
 
   /// Reconciles `self.hold` against `admission` to cover all live batch metadata bytes.
@@ -4358,14 +4408,10 @@ impl NonAtomicBatch {
   }
 
   /// Whether staged entries must flush before judging `command`: delete/non-delete boundary,
-  /// staged updates before a create (preserving A-850/A-753 base visibility even when `command.new`
-  /// is already indexed on an owing ref), a newly-pushed create following an uncommitted
-  /// newly-pushed commit, or a namespace name or bound green already staged.
-  fn needs_flush_for_command(
-    &self,
-    command: &Command,
-    (target_indexed, target_green): (bool, Option<DbVolumeId>),
-  ) -> bool {
+  /// staged updates before a create (preserving A-850/A-753 base visibility on updated greens),
+  /// or a namespace name or bound green already staged. Distinct-commit creates batch together
+  /// using cooperative intra-batch `staged_peeled` visibility (Wave 12-C).
+  fn needs_flush_for_command(&self, command: &Command, target_green: Option<DbVolumeId>) -> bool {
     if self.entries.is_empty() {
       return false;
     }
@@ -4373,9 +4419,6 @@ impl NonAtomicBatch {
       return true;
     }
     if self.last_kind == Some(BatchKind::Update) && command.is_create() {
-      return true;
-    }
-    if self.has_uncommitted_new_commit && command.is_create() && !target_indexed {
       return true;
     }
     namespace_of(&command.name).is_some_and(|ns| self.names.contains(ns))
@@ -4403,12 +4446,13 @@ impl NonAtomicBatch {
       || self.active_buffer_bytes().saturating_add(item_bytes) > admission_cap
   }
 
-  /// Stages one accepted command in the pending batch.
+  /// Stages one accepted command in the pending batch and notes its peeled commit tip in
+  /// `staged_peeled` for subsequent intra-batch A-850 base visibility.
   fn stage(
     &mut self,
     item: StagedNonAtomic,
     (ns, green): (String, Option<DbVolumeId>),
-    (uncommitted_new_commit, chain_bound, df_rev): (bool, usize, u64),
+    (peeled, chain_bound, df_rev): (Option<ObjectId>, usize, u64),
     (item_bytes, quantum_ns): (u64, u64),
   ) {
     if self.entries.is_empty() {
@@ -4416,7 +4460,14 @@ impl NonAtomicBatch {
       let ask_ns = quantum_ns.clamp(1, NON_ATOMIC_BATCH_TARGET_NS);
       self.next_wait_ask_ns = slates_rt::futures::now_ns().saturating_add(ask_ns);
     }
-    self.has_uncommitted_new_commit |= uncommitted_new_commit;
+    if let Some(commit) = peeled
+      && self
+        .staged_peeled
+        .insert_if_absent(commit, StagedBase::Pending(item.batch_slot))
+    {
+      let entry_bytes = u64::try_from(StagedPeeled::ENTRY_BYTES).unwrap_or(u64::MAX);
+      self.staged_peeled_bytes = self.staged_peeled_bytes.saturating_add(entry_bytes);
+    }
     self.names.insert(ns);
     if let Some(id) = green {
       self.greens.insert(id);
@@ -4426,12 +4477,13 @@ impl NonAtomicBatch {
     self.entries.push(item);
   }
 
-  /// Takes all staged entries and resets batch tracking while preserving `late_declined` and
-  /// adaptive rate pacing state.
+  /// Takes all staged entries and resets per-batch tracking while preserving `next_batch_slot`,
+  /// `late_declined`, and adaptive rate pacing state.
   fn take_entries(&mut self) -> (Vec<StagedNonAtomic>, u64) {
     self.names.clear();
     self.greens.clear();
-    self.has_uncommitted_new_commit = false;
+    self.staged_peeled.clear();
+    self.staged_peeled_bytes = 0;
     self.staged_chain_bytes = 0;
     self.staged_bytes = 0;
     (
@@ -4682,7 +4734,6 @@ impl Judge for ServerJudge<'_> {
     *self.policy_checked = None;
     *self.create_prepared = None;
     let ns = self.state.config.step_quantum_ns();
-    let target_indexed = self.target_is_indexed(command);
     let target_green = if self.non_atomic_batch.greens.is_empty() {
       None
     } else {
@@ -4690,7 +4741,7 @@ impl Judge for ServerJudge<'_> {
     };
     if self
       .non_atomic_batch
-      .needs_flush_for_command(command, (target_indexed, target_green))
+      .needs_flush_for_command(command, target_green)
     {
       if !self
         .push
@@ -4729,18 +4780,25 @@ impl Judge for ServerJudge<'_> {
       *self.policy_checked = None;
       *self.create_prepared = None;
       *self.preparing = None;
+      self.non_atomic_batch.clear_active_slot();
       return Err(declined);
     }
     if let Err(declined) = self.admitted(command) {
       *self.create_prepared = None;
       *self.preparing = None;
+      self.non_atomic_batch.clear_active_slot();
       return Err(declined);
     }
-    self.verdict(command, pushed)
+    let verdict = self.verdict(command, pushed);
+    if verdict.is_err() {
+      self.non_atomic_batch.clear_active_slot();
+    }
+    verdict
   }
 
   fn append(&mut self, command: &Command, entry: Entry) -> Result<Vec<Reported>, Declined> {
     let declined = |unappended: Unappended| works::append_declined(&command.name, &unappended);
+    let batch_slot = self.non_atomic_batch.take_slot_for(command);
     self.check_append_df(command, receive::REFNAME_CONFLICT)?;
     let expected_head = self.entry_expected_head(&entry);
     let planned = self.planned(command, entry, 0).map_err(declined)?;
@@ -4753,7 +4811,7 @@ impl Judge for ServerJudge<'_> {
     let item_bytes = staged_item_bytes(command, &planned, &ns, green.is_some());
     if self.must_commit_non_atomic_sync(command, &planned, chain_bound, item_bytes) {
       self.flush_non_atomic();
-      let res = self.appended(vec![planned]);
+      let res = self.appended_with_slots(vec![planned], vec![Some(batch_slot)]);
       if res.is_err() {
         self.push.restore_uncommitted_prepared();
       }
@@ -4763,6 +4821,7 @@ impl Judge for ServerJudge<'_> {
     self.stage_non_atomic_and_pace(
       StagedNonAtomic {
         command: command.clone(),
+        batch_slot,
         expected_head,
         planned,
       },
@@ -4834,20 +4893,6 @@ impl Judge for ServerJudge<'_> {
 }
 
 impl ServerJudge<'_> {
-  /// Whether `command.new` is already held by a committed ref in the repository's Git store (O(1)
-  /// `holders` lookup used to preserve A-850/A-753 base-search visibility across uncommitted
-  /// updates and creates).
-  fn target_is_indexed(&self, command: &Command) -> bool {
-    if command.is_delete() {
-      return true;
-    }
-    self
-      .state
-      .vcs_stores
-      .git_ref(self.record.id)
-      .is_some_and(|(content, git)| !git.holders(content, &command.new).is_empty())
-  }
-
   /// Validates `repository::push::plan_create` preconditions before staging a non-atomic create
   /// in [`NonAtomicBatch`] so invalid creates (`member_name` exceeding `verbs::longest_name()`,
   /// unrecovered or fenced bases, already-bound names) fail immediately in [`ServerJudge::append`]
@@ -4953,16 +4998,17 @@ impl ServerJudge<'_> {
     }
     self.non_atomic_batch.note_kind(kind);
     let df_rev = self.namespace_revision();
-    let uncommitted_new_commit =
-      !matches!(kind, BatchKind::Delete) && !self.target_is_indexed(&staged.command);
+    let peeled = (!matches!(kind, BatchKind::Delete))
+      .then(|| self.push.prepared_peeled_for_slot(staged.batch_slot))
+      .flatten();
     let quantum = self.state.config.step_quantum_ns();
     self.non_atomic_batch.stage(
       staged,
       (ns, green),
-      (uncommitted_new_commit, chain_bound, df_rev),
+      (peeled, chain_bound, df_rev),
       (item_bytes, quantum),
     );
-    if self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit() {
+    if !flushed && self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit() {
       self.flush_non_atomic();
       flushed = true;
     }
@@ -5001,11 +5047,13 @@ impl ServerJudge<'_> {
       };
       born(state, (repository, &command.name), store).unwrap_or_else(|| unheld_key(repository))
     };
+    let slot = self.non_atomic_batch.slot_for(command);
     let began = slates_rt::futures::now_ns();
-    if !(self.push.admission_turn(
+    if !(self.push.admission_turn_staged(
       self.state,
-      (green, command.new),
+      (green, command.new, Some(slot)),
       (self.admitting, ns),
+      Some(&self.non_atomic_batch.staged_peeled),
       self.waits,
     ) && self.build_turn(command, pushed, began)
       && self.room_turn()
@@ -5178,7 +5226,7 @@ impl ServerJudge<'_> {
     if surviving.len() == 1 {
       if let Some(item) = surviving.pop() {
         let began = self.state.clock.monotonic_ns();
-        let res = self.appended(vec![item.planned]);
+        let res = self.appended_with_slots(vec![item.planned], vec![Some(item.batch_slot)]);
         let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
         match res {
           Ok(()) => self.non_atomic_batch.record_commit_timing(1, elapsed),
@@ -5196,15 +5244,17 @@ impl ServerJudge<'_> {
     let batch_len = surviving.len();
     let count = u64::try_from(batch_len).unwrap_or(u64::MAX);
     let mut commands = Vec::with_capacity(batch_len);
+    let mut slots = Vec::with_capacity(batch_len);
     let mut changes = Vec::with_capacity(batch_len);
     let mut moves = Vec::with_capacity(batch_len);
     for item in surviving {
       commands.push(item.command);
+      slots.push(Some(item.batch_slot));
       changes.push(item.planned.0);
       moves.push(item.planned.1);
     }
     let began = self.state.clock.monotonic_ns();
-    let res = self.appended_in_place(&mut changes, &moves);
+    let res = self.appended_in_place_with_slots(&mut changes, &moves, slots.clone());
     let elapsed = self.state.clock.monotonic_ns().saturating_sub(began);
     match res {
       Ok(()) => {
@@ -5217,9 +5267,11 @@ impl ServerJudge<'_> {
       Err(_) => {
         self.push.restore_uncommitted_prepared();
         self.state.count(NON_ATOMIC_BATCH_FALLBACKS, 1);
-        let remaining: Vec<(Command, Planned)> = commands
+        let remaining: Vec<(Command, Option<u64>, Planned)> = commands
           .into_iter()
+          .zip(slots)
           .zip(changes.into_iter().zip(moves))
+          .map(|((cmd, slot), planned)| (cmd, slot, planned))
           .collect();
         self.commit_non_atomic_fallback(remaining);
       }
@@ -5229,21 +5281,21 @@ impl ServerJudge<'_> {
   /// Commits each surviving non-atomic entry independently after a batched transaction refusal.
   /// Every flushed batch is homogeneous by [`BatchKind`] (`needs_flush_for_planned`), so
   /// `CreateDeferred` and `UpdateDeferred` never share a fallback slice.
-  fn commit_non_atomic_fallback(&mut self, surviving: Vec<(Command, Planned)>) {
-    for (command, planned) in surviving {
-      self.commit_non_atomic_one(command, planned);
+  fn commit_non_atomic_fallback(&mut self, surviving: Vec<(Command, Option<u64>, Planned)>) {
+    for (command, batch_slot, planned) in surviving {
+      self.commit_non_atomic_one(command, batch_slot, planned);
     }
   }
 
   /// Re-checks live D/F and commits a single staged non-atomic entry using its restored
   /// pre-built [`Planned`] payload, recording any refusal in `late_declined` without disturbing
   /// sibling commands.
-  fn commit_non_atomic_one(&mut self, command: Command, planned: Planned) {
+  fn commit_non_atomic_one(&mut self, command: Command, batch_slot: Option<u64>, planned: Planned) {
     if let Err(declined) = self.check_append_df(&command, receive::REFNAME_CONFLICT) {
       self.non_atomic_batch.push_late_declined(command, declined);
       return;
     }
-    if let Err(unappended) = self.appended(vec![planned]) {
+    if let Err(unappended) = self.appended_with_slots(vec![planned], vec![batch_slot]) {
       self.push.restore_uncommitted_prepared();
       let declined = works::append_declined(&command.name, &unappended);
       self.non_atomic_batch.push_late_declined(command, declined);
@@ -5727,17 +5779,27 @@ impl ServerJudge<'_> {
   /// Appends `planned` as one entry through A-635's append with the push's objects (A-662's `push_sealed`); why not, at
   /// the change refused.
   fn appended(&mut self, planned: Vec<Planned>) -> Result<(), Unappended> {
+    self.appended_with_slots(planned, Vec::new())
+  }
+
+  /// [`Self::appended`] carrying a 1-to-1 `batch_slot` correlation table for `SealedPush::admit`.
+  fn appended_with_slots(
+    &mut self,
+    planned: Vec<Planned>,
+    slots: Vec<Option<u64>>,
+  ) -> Result<(), Unappended> {
     let (mut changes, moves): (Vec<BranchChange>, Vec<StoreMove>) = planned.into_iter().unzip();
-    self.appended_in_place(&mut changes, &moves)
+    self.appended_in_place_with_slots(&mut changes, &moves, slots)
   }
 
   /// [`Self::appended`] preserving `changes` intact on `Err` so non-atomic batch fallback reuses
   /// pre-built [`BranchChange`] payloads directly without happy-path cloning or synchronous
   /// `verdict()` rebuilds.
-  fn appended_in_place(
+  fn appended_in_place_with_slots(
     &mut self,
     changes: &mut Vec<BranchChange>,
     moves: &[StoreMove],
+    slots: Vec<Option<u64>>,
   ) -> Result<(), Unappended> {
     let greens: Vec<Option<DbVolumeId>> = moves
       .iter()
@@ -5747,6 +5809,7 @@ impl ServerJudge<'_> {
       })
       .collect();
     let who = (self.principal, self.record.id);
+    self.push.set_pending_slots(slots);
     push_sealed_in_place(
       &mut *self.state,
       who,
@@ -6197,5 +6260,694 @@ impl ShardGreens<'_, '_> {
     let green = self.default_green()?;
     let (version, _) = self.newest(green)?;
     self.branchable(green, version)
+  }
+}
+
+#[cfg(test)]
+mod w12c_tests {
+  use super::*;
+  use slates_git::object_name::{Kind, ObjectFormat, name_of};
+  use slates_git::receive::Outcome;
+
+  const CAPS: &[u8] =
+    b" report-status-v2 side-band-64k quiet object-format=sha1 agent=git/2.50.1-Darwin";
+
+  fn empty_pack() -> Vec<u8> {
+    slates_git::pack::of_whole(ObjectFormat::Sha1, core::iter::empty::<(Kind, &[u8])>())
+      .expect("empty pack")
+  }
+
+  fn pack_of(objects: &[(Kind, Vec<u8>)]) -> Vec<u8> {
+    slates_git::pack::of_whole(
+      ObjectFormat::Sha1,
+      objects
+        .iter()
+        .map(|(kind, bytes)| (*kind, bytes.as_slice())),
+    )
+    .expect("pack")
+  }
+
+  fn make_commit(label: &str, parent: Option<ObjectId>) -> (ObjectId, Vec<(Kind, Vec<u8>)>) {
+    let blob = format!("{label}\n").into_bytes();
+    let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob).expect("blob id");
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 f.txt\0");
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).expect("tree id");
+    let parent_line = parent
+      .map(|id| format!("parent {id}\n"))
+      .unwrap_or_default();
+    let commit = format!(
+      "tree {tree_id}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\n{label}\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).expect("commit id");
+    (
+      commit_id,
+      vec![
+        (Kind::Commit, commit),
+        (Kind::Tree, tree),
+        (Kind::Blob, blob),
+      ],
+    )
+  }
+
+  fn make_tag(name: &str, target: ObjectId) -> (ObjectId, (Kind, Vec<u8>)) {
+    let body = format!(
+      "object {target}\ntype commit\ntag {name}\ntagger A <a@example.com> 1700000000 +0000\n\n{name}\n"
+    )
+    .into_bytes();
+    let id = name_of(ObjectFormat::Sha1, Kind::Tag, &body).expect("tag id");
+    (id, (Kind::Tag, body))
+  }
+
+  fn build_request(commands: &[(&str, &str, &[u8])], pack: &[u8]) -> Vec<u8> {
+    let zeros = "0".repeat(40);
+    let mut out = Vec::new();
+    for (at, &(old, new, name)) in commands.iter().enumerate() {
+      let old = if old.is_empty() { zeros.as_str() } else { old };
+      let new = if new.is_empty() { zeros.as_str() } else { new };
+      let mut line = Vec::new();
+      line.extend_from_slice(old.as_bytes());
+      line.push(b' ');
+      line.extend_from_slice(new.as_bytes());
+      line.push(b' ');
+      line.extend_from_slice(name);
+      if at == 0 {
+        line.push(0);
+        line.extend_from_slice(CAPS);
+      }
+      line.push(b'\n');
+      out.extend_from_slice(format!("{:04x}", line.len() + 4).as_bytes());
+      out.extend_from_slice(&line);
+    }
+    out.extend_from_slice(b"0000");
+    out.extend_from_slice(pack);
+    out
+  }
+
+  fn all_ok(received: &Received) -> bool {
+    received
+      .outcomes
+      .iter()
+      .all(|outcome| matches!(outcome, Outcome::Ok(_)))
+  }
+
+  /// Snapshot of one green's full store state (`(versions, heads, bases, brought, reached)`).
+  type GreenSnapshot = (
+    usize,
+    Vec<Option<ObjectId>>,
+    Vec<Option<(u64, usize)>>,
+    Vec<Vec<u64>>,
+    Vec<Vec<u64>>,
+  );
+
+  /// Derives every version in `repo`'s Git store and captures chains, heads, recorded bases,
+  /// `D(k)` (`brought`), and `reached` sets for byte-for-byte replay parity checks.
+  fn snapshot_repo_store(
+    state: &mut ShardState,
+    repo: RepositoryId,
+  ) -> BTreeMap<u64, GreenSnapshot> {
+    let mut clock = ShardClock;
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let (content, git) = stores.git(repo).expect("git store");
+      let greens: Vec<u64> = git.repository.greens().collect();
+      for &green in &greens {
+        let count = git.repository.versions(green);
+        for version in 0..count {
+          let mut deriving = git.repository.deriving(green, version).expect("deriving");
+          loop {
+            let quantum = Quantum {
+              clock: &mut clock,
+              ns: u64::MAX,
+            };
+            match git
+              .repository
+              .derive_turn(content, &mut deriving, quantum)
+              .expect("derive_turn")
+            {
+              slates_git::store::Derived::More => {}
+              slates_git::store::Derived::Sets {
+                green: g,
+                version: v,
+                sets,
+              } => {
+                git
+                  .repository
+                  .keep_derived(content, (g, v), &sets)
+                  .expect("keep_derived");
+              }
+              slates_git::store::Derived::Done => break,
+            }
+          }
+        }
+      }
+      let mut out = BTreeMap::new();
+      for green in greens {
+        let count = git.repository.versions(green);
+        let mut heads = Vec::with_capacity(count);
+        let mut bases = Vec::with_capacity(count);
+        let mut brought = Vec::with_capacity(count);
+        let mut reached = Vec::with_capacity(count);
+        for version in 0..count {
+          heads.push(git.repository.head(content, green, version));
+          bases.push(git.repository.version_base(green, version));
+          brought.push(
+            git
+              .repository
+              .brought(content, green, version)
+              .expect("brought")
+              .iter()
+              .collect(),
+          );
+          reached.push(
+            git
+              .repository
+              .reached(content, green, version)
+              .expect("reached")
+              .iter()
+              .collect(),
+          );
+        }
+        out.insert(green, (count, heads, bases, brought, reached));
+      }
+      out
+    })
+  }
+
+  /// Asserts that no version base in `snapshot` names `placeholder` or any non-existent green/version.
+  fn assert_no_dangling_or_placeholder_bases(
+    snapshot: &BTreeMap<u64, GreenSnapshot>,
+    placeholder: u64,
+  ) {
+    for (&green, (_, _, bases, _, _)) in snapshot {
+      for (ver, base) in bases.iter().enumerate() {
+        let Some((base_green, base_ver)) = *base else {
+          continue;
+        };
+        assert_ne!(
+          base_green, placeholder,
+          "green {green} v{ver} leaked unheld_key placeholder {placeholder}"
+        );
+        let target = snapshot.get(&base_green).unwrap_or_else(|| {
+          panic!("green {green} v{ver} references evicted/missing base green {base_green}")
+        });
+        assert!(
+          base_ver < target.0,
+          "green {green} v{ver} references out-of-range base ({base_green}, {base_ver}) >= {}",
+          target.0
+        );
+      }
+    }
+  }
+
+  /// Rebuilds `repo`'s Git store from its durable log via `GitReplay` (pack-bearing) and
+  /// `replay_push` (pack-less), asserting all records replay cleanly.
+  fn rebuild_from_durable_log(state: &mut ShardState, repo: RepositoryId) {
+    crate::vcs_store::rebuild(state, repo);
+    crate::vcs_store::settle_rebuild(state, repo);
+    crate::vcs_store::paths::whole_build::settle(state);
+  }
+
+  /// Counts `(pack_bearing_records, packless_records)` in `repo`'s durable log.
+  fn count_log_record_kinds(state: &ShardState, repo: RepositoryId) -> (usize, usize) {
+    let mut pack_bearing = 0usize;
+    let mut packless = 0usize;
+    for bytes in state.db.partition().repositories().objects(repo) {
+      if bytes.is_empty() {
+        continue;
+      }
+      if crate::vcs_store::git_replay::stepped(bytes, ObjectFormat::Sha1) {
+        pack_bearing += 1;
+      } else {
+        packless += 1;
+      }
+    }
+    (pack_bearing, packless)
+  }
+
+  /// Drives `ReceivePack` until `AnswerState::Deciding` is reached (awaiting landing off-shard),
+  /// returning `(push, dec)` ready for deterministic `dec.step_with` inspection.
+  async fn enter_deciding(
+    repo: RepositoryId,
+    req: &[u8],
+  ) -> (ReceivePack<Unpresented>, Box<DecidingPush>) {
+    let mut push = tests::on_state(|state| {
+      let principal = record_of(state, repo).expect("record").owner;
+      let mut adv = Vec::new();
+      let mut push =
+        ReceivePack::start(state, (&principal, repo), true, &mut adv, Unpresented).expect("start");
+      push.input(state, req).expect("input");
+      push.end(state).expect("end");
+      push
+    });
+    let mut answer = Vec::new();
+    loop {
+      let ready = tests::on_state(|state| {
+        if matches!(push.answer, AnswerState::Deciding(_)) {
+          return true;
+        }
+        match push.answer_step(state, &mut answer).expect("step") {
+          Answering::Turned => matches!(push.answer, AnswerState::Deciding(_)),
+          other => panic!("unexpected before deciding: {other:?}"),
+        }
+      });
+      if ready {
+        break;
+      }
+      slates_rt::futures::yield_now().await;
+      tests::carry_awaited(&mut push).await.expect("carry");
+    }
+    let dec = match core::mem::replace(&mut push.answer, AnswerState::Done) {
+      AnswerState::Deciding(dec) => dec,
+      _ => panic!("expected Deciding"),
+    };
+    (push, dec)
+  }
+
+  /// Runs a single `dec.step_with` turn on the shard state.
+  fn step_deciding_once(
+    state: &mut ShardState,
+    push: &mut ReceivePack<Unpresented>,
+    dec: &mut DecidingPush,
+  ) -> bool {
+    let principal = push.principal.clone();
+    let hidden = push.session.hidden().clone();
+    dec
+      .step_with(
+        state,
+        (&principal, &hidden, &push.waits),
+        &mut push.admission,
+      )
+      .expect("step_with")
+  }
+
+  /// Flushes `dec` and finishes the deciding push cleanly, returning `Received`.
+  fn finish_deciding(
+    state: &mut ShardState,
+    mut push: ReceivePack<Unpresented>,
+    mut dec: Box<DecidingPush>,
+  ) -> Received {
+    let principal = push.principal.clone();
+    let hidden = push.session.hidden().clone();
+    while !dec
+      .step_with(
+        state,
+        (&principal, &hidden, &push.waits),
+        &mut push.admission,
+      )
+      .expect("step_with")
+    {}
+    dec.flush_non_atomic(
+      state,
+      (&principal, &hidden, &push.waits),
+      &mut push.admission,
+    );
+    let late = dec.non_atomic_batch.take_late_declined();
+    dec.non_atomic_batch.release_admission(&mut push.admission);
+    let mut received = dec.deciding.received();
+    apply_late_declined(&mut received, late);
+    dec.ahead.give_back(state);
+    dec.sealed.abandon(state);
+    drop(push);
+    received
+  }
+
+  /// Generated commit chain and even-commit annotated tags for W12-C replay parity tests.
+  struct ChainFixture {
+    objects: Vec<(Kind, Vec<u8>)>,
+    commits: Vec<ObjectId>,
+    tags: Vec<(usize, ObjectId)>,
+  }
+
+  /// Builds a linear chain of `count` commits plus annotated tags on even commits.
+  fn build_chain_with_tags(count: usize) -> ChainFixture {
+    let mut objects = Vec::new();
+    let mut commits = Vec::with_capacity(count);
+    let mut tags = Vec::new();
+    let mut parent = None;
+    for idx in 0..count {
+      let (cid, objs) = make_commit(&format!("c-{idx}"), parent);
+      objects.extend(objs);
+      commits.push(cid);
+      if idx % 2 == 0 {
+        let (tid, tobj) = make_tag(&format!("ann-{idx}"), cid);
+        objects.push(tobj);
+        tags.push((idx, tid));
+      }
+      parent = Some(cid);
+    }
+    ChainFixture {
+      objects,
+      commits,
+      tags,
+    }
+  }
+
+  /// Drives `dec.step_with` asynchronously (yielding so spawned `green_ready` tasks run) until
+  /// `non_atomic_batch.entries.len() >= target` or `dec` finishes.
+  async fn stage_entries_awaited(
+    push: &mut ReceivePack<Unpresented>,
+    dec: &mut DecidingPush,
+    target: usize,
+  ) {
+    loop {
+      let done = tests::on_state(|state| {
+        dec.non_atomic_batch.entries.len() >= target || step_deciding_once(state, push, dec)
+      });
+      if done {
+        return;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+  }
+
+  /// W10-C R8 P3: when `effective_limit() == 1` and `needs_flush_for_planned` flushes the
+  /// prior staged entry inside `stage_non_atomic_and_pace`, the post-stage check must NOT
+  /// immediately flush the newly staged entry in the same shard step (`!flushed &&`).
+  #[test]
+  fn t_non_atomic_limit_one_single_flush_per_step() {
+    tests::on_stored_shard_awaited(["w12c-limit-one"], |[repo]| async move {
+      let (c1, objs) = make_commit("c1", None);
+      let c1_hex = c1.to_string();
+      let seed = build_request(
+        &[("", c1_hex.as_str(), b"refs/heads/main")],
+        &pack_of(&objs),
+      );
+      assert!(all_ok(&tests::pushed_awaited(repo, &seed).await));
+
+      let req = build_request(
+        &[
+          ("", c1_hex.as_str(), b"refs/tags/t1"),
+          ("", c1_hex.as_str(), b"refs/tags/t2"),
+        ],
+        &empty_pack(),
+      );
+      let (mut push, mut dec) = enter_deciding(repo, &req).await;
+      dec.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+      dec.non_atomic_batch.batch_limit = 2;
+      stage_entries_awaited(&mut push, &mut dec, 1).await;
+      assert!(tests::on_state(
+        |state| bound(state, repo, b"refs/tags/t1").is_none()
+      ));
+      dec.non_atomic_batch.batch_limit = 1;
+      loop {
+        let bound_now = tests::on_state(|state| {
+          step_deciding_once(state, &mut push, &mut dec);
+          bound(state, repo, b"refs/tags/t1").is_some()
+        });
+        if bound_now {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      let (after_flush_entries, t2_bound_immediately, rec) = tests::on_state(|state| {
+        let entries_after = dec.non_atomic_batch.entries.len();
+        let t2_now = bound(state, repo, b"refs/tags/t2").is_some();
+        let rec = finish_deciding(state, push, dec);
+        (entries_after, t2_now, rec)
+      });
+      assert!(all_ok(&rec), "both t1 and t2 must commit ok");
+      assert_eq!(
+        after_flush_entries, 1,
+        "t2 must remain staged for the next step after needs_flush_for_planned flushes t1"
+      );
+      assert!(
+        !t2_bound_immediately,
+        "t2 must NOT flush in the same step when effective_limit() == 1"
+      );
+    });
+  }
+
+  /// W12-C: (a) >= 100 distinct-commit tags + duplicate lightweight/annotated tags on an empty
+  /// repo (pack-bearing -> `GitReplay`) AND (b) >= 50 tags referencing existing commits
+  /// (pack-less -> `replay_push`) batch with `intra_batch_bases_hit > 0` and replay identically
+  /// across chains, heads, bases, and derived `D(k)` / `reached` sets.
+  #[test]
+  fn t_intra_batch_tag_bases_replay_identically_pack_and_packless() {
+    tests::on_stored_shard_awaited(["w12c-replay-parity"], |[repo]| async move {
+      let ChainFixture {
+        objects,
+        commits,
+        tags: ann_tags,
+      } = build_chain_with_tags(105);
+      let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+      let ann_hexes: Vec<(usize, String)> = ann_tags
+        .iter()
+        .map(|&(idx, id)| (idx, id.to_string()))
+        .collect();
+      let mut ref_names: Vec<Vec<u8>> = Vec::new();
+      let mut cmd_targets: Vec<usize> = Vec::new();
+      for idx in 0..105usize {
+        ref_names.push(format!("refs/tags/t-{idx:03}").into_bytes());
+        cmd_targets.push(idx);
+      }
+      for dup in 0..5usize {
+        ref_names.push(format!("refs/tags/dup-lw-{dup}").into_bytes());
+        cmd_targets.push(dup * 10);
+      }
+      let mut cmds: Vec<(&str, &str, &[u8])> = Vec::new();
+      cmds.push(("", hexes[0].as_str(), b"refs/heads/main"));
+      for (name, &cidx) in ref_names.iter().zip(&cmd_targets) {
+        cmds.push(("", hexes[cidx].as_str(), name.as_slice()));
+      }
+      let ann_names: Vec<Vec<u8>> = ann_hexes
+        .iter()
+        .take(5)
+        .map(|(idx, _)| format!("refs/tags/dup-ann-{idx}").into_bytes())
+        .collect();
+      for ((_, hex), name) in ann_hexes.iter().take(5).zip(&ann_names) {
+        cmds.push(("", hex.as_str(), name.as_slice()));
+      }
+      let before = tests::on_state(|state| {
+        (
+          state
+            .refusals
+            .get(NON_ATOMIC_BATCH_COMMITS)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(NON_ATOMIC_BATCH_REFS)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(crate::vcs_store::INTRA_BATCH_BASES_HIT)
+            .copied()
+            .unwrap_or(0),
+        )
+      });
+      let pack_req = build_request(&cmds, &pack_of(&objects));
+      assert!(all_ok(&tests::pushed_awaited(repo, &pack_req).await));
+
+      // Part (b): 55 pack-less tags referencing existing commits across distinct & duplicate targets.
+      let pl_names: Vec<Vec<u8>> = (0..55usize)
+        .map(|idx| format!("refs/tags/pl-{idx:03}").into_bytes())
+        .collect();
+      let pl_cmds: Vec<(&str, &str, &[u8])> = pl_names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| ("", hexes[idx % 50].as_str(), name.as_slice()))
+        .collect();
+      let packless_req = build_request(&pl_cmds, &empty_pack());
+      assert!(all_ok(&tests::pushed_awaited(repo, &packless_req).await));
+
+      let (
+        delta_commits,
+        delta_refs,
+        delta_intra,
+        repo_intra,
+        log_kinds,
+        live_snap,
+        rebuilt_snap,
+        replay_searched,
+      ) = tests::on_state(|state| {
+        let dc = state
+          .refusals
+          .get(NON_ATOMIC_BATCH_COMMITS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before.0);
+        let dr = state
+          .refusals
+          .get(NON_ATOMIC_BATCH_REFS)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before.1);
+        let di = state
+          .refusals
+          .get(crate::vcs_store::INTRA_BATCH_BASES_HIT)
+          .copied()
+          .unwrap_or(0)
+          .saturating_sub(before.2);
+        let ri = state
+          .vcs_stores
+          .git_ref(repo)
+          .expect("git")
+          .1
+          .repository
+          .counters()
+          .intra_batch_bases_hit;
+        let kinds = count_log_record_kinds(state, repo);
+        let live = snapshot_repo_store(state, repo);
+        assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo));
+        rebuild_from_durable_log(state, repo);
+        let searched = state
+          .vcs_stores
+          .git_ref(repo)
+          .expect("git")
+          .1
+          .repository
+          .counters()
+          .base_searched;
+        let rebuilt = snapshot_repo_store(state, repo);
+        assert_no_dangling_or_placeholder_bases(&rebuilt, unheld_key(repo));
+        (dc, dr, di, ri, kinds, live, rebuilt, searched)
+      });
+      assert!(
+        delta_commits > 0 && delta_refs >= 20,
+        "distinct-commit tags must batch in NonAtomicBatch (got commits={delta_commits}, refs={delta_refs})"
+      );
+      assert!(
+        delta_intra > 0 && repo_intra > 0,
+        "intra_batch_bases_hit must move (shard={delta_intra}, repo={repo_intra})"
+      );
+      assert!(
+        log_kinds.0 >= 1 && log_kinds.1 >= 1,
+        "durable log must exercise BOTH pack-bearing (GitReplay) and pack-less (replay_push) records: {log_kinds:?}"
+      );
+      assert_eq!(
+        replay_searched, 0,
+        "replay must skip redundant Phase::Base history walks via recorded bases"
+      );
+      assert_eq!(
+        rebuilt_snap, live_snap,
+        "warm-restart rebuild across GitReplay + replay_push must match live chains/bases/D(k)/reached byte-for-byte"
+      );
+    });
+  }
+
+  /// W12-C: (a) partial batch eviction in `partition_staged_batch` AND (b) batch refusal +
+  /// `restore_uncommitted_prepared` + `commit_non_atomic_fallback` split must commit all valid
+  /// surviving tags with zero `unheld_key` or evicted/retired base leaks, and replay identically.
+  #[test]
+  fn t_partial_batch_eviction_and_fallback_never_leak_unheld_key() {
+    tests::on_stored_shard_awaited(
+      ["w12c-evict", "w12c-fallback"],
+      |[repo_a, repo_b]| async move {
+        let ChainFixture {
+          objects, commits, ..
+        } = build_chain_with_tags(6);
+        let hexes: Vec<String> = commits.iter().map(ToString::to_string).collect();
+        let seed = build_request(
+          &[("", hexes[0].as_str(), b"refs/heads/main")],
+          &pack_of(&objects),
+        );
+        assert!(all_ok(&tests::pushed_awaited(repo_a, &seed).await));
+        assert!(all_ok(&tests::pushed_awaited(repo_b, &seed).await));
+
+        // (a) Partial batch eviction: stage 5 distinct-commit tags [e1..e5], then concurrently bind
+        // refs/tags/e1 and refs/tags/e3 via another push so partition_staged_batch evicts them!
+        let req_a = build_request(
+          &[
+            ("", hexes[1].as_str(), b"refs/tags/e1"),
+            ("", hexes[2].as_str(), b"refs/tags/e2"),
+            ("", hexes[3].as_str(), b"refs/tags/e3"),
+            ("", hexes[4].as_str(), b"refs/tags/e4"),
+            ("", hexes[5].as_str(), b"refs/tags/e5"),
+          ],
+          &empty_pack(),
+        );
+        let (mut push_a, mut dec_a) = enter_deciding(repo_a, &req_a).await;
+        dec_a.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+        dec_a.non_atomic_batch.batch_limit = 10;
+        stage_entries_awaited(&mut push_a, &mut dec_a, 5).await;
+        assert_eq!(
+          dec_a.non_atomic_batch.entries.len(),
+          5,
+          "all 5 tags staged before race"
+        );
+        let race_req = build_request(
+          &[
+            ("", hexes[0].as_str(), b"refs/tags/e1"),
+            ("", hexes[0].as_str(), b"refs/tags/e3"),
+          ],
+          &empty_pack(),
+        );
+        assert!(all_ok(&tests::pushed_awaited(repo_a, &race_req).await));
+        let (rec_a, live_a, rebuilt_a) = tests::on_state(|state| {
+          let rec = finish_deciding(state, push_a, dec_a);
+          let live = snapshot_repo_store(state, repo_a);
+          assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo_a));
+          rebuild_from_durable_log(state, repo_a);
+          let rebuilt = snapshot_repo_store(state, repo_a);
+          assert_no_dangling_or_placeholder_bases(&rebuilt, unheld_key(repo_a));
+          (rec, live, rebuilt)
+        });
+        assert!(matches!(rec_a.outcomes[0], Outcome::Ng(_)), "e1 evicted");
+        assert!(matches!(rec_a.outcomes[1], Outcome::Ok(_)), "e2 survived");
+        assert!(matches!(rec_a.outcomes[2], Outcome::Ng(_)), "e3 evicted");
+        assert!(matches!(rec_a.outcomes[3], Outcome::Ok(_)), "e4 survived");
+        assert!(matches!(rec_a.outcomes[4], Outcome::Ok(_)), "e5 survived");
+        assert_eq!(rebuilt_a, live_a, "evicted batch must replay identically");
+
+        // (b) Fallback split: stage 4 distinct-commit tags [f1..f4], sabotage f2's version so
+        // push_sealed_in_place refuses the batch, forcing restore_uncommitted_prepared + fallback!
+        let req_b = build_request(
+          &[
+            ("", hexes[1].as_str(), b"refs/tags/f1"),
+            ("", hexes[2].as_str(), b"refs/tags/f2"),
+            ("", hexes[3].as_str(), b"refs/tags/f3"),
+            ("", hexes[4].as_str(), b"refs/tags/f4"),
+          ],
+          &empty_pack(),
+        );
+        let (mut push_b, mut dec_b) = enter_deciding(repo_b, &req_b).await;
+        dec_b.non_atomic_batch.last_kind = Some(BatchKind::CreateDeferred);
+        dec_b.non_atomic_batch.batch_limit = 10;
+        stage_entries_awaited(&mut push_b, &mut dec_b, 4).await;
+        assert_eq!(
+          dec_b.non_atomic_batch.entries.len(),
+          4,
+          "all 4 tags staged before sabotage"
+        );
+        let (rec_b, live_b, rebuilt_b, fallbacks) = tests::on_state(|state| {
+          let before_fb = state
+            .refusals
+            .get(NON_ATOMIC_BATCH_FALLBACKS)
+            .copied()
+            .unwrap_or(0);
+          if let Some(bad) = dec_b.non_atomic_batch.entries.get_mut(1)
+            && let BranchChange::CreateDeferred { version, .. } = &mut bad.planned.0
+          {
+            *version = u64::MAX;
+          }
+          let rec = finish_deciding(state, push_b, dec_b);
+          let fb = state
+            .refusals
+            .get(NON_ATOMIC_BATCH_FALLBACKS)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(before_fb);
+          let live = snapshot_repo_store(state, repo_b);
+          assert_no_dangling_or_placeholder_bases(&live, unheld_key(repo_b));
+          rebuild_from_durable_log(state, repo_b);
+          let rebuilt = snapshot_repo_store(state, repo_b);
+          assert_no_dangling_or_placeholder_bases(&rebuilt, unheld_key(repo_b));
+          (rec, live, rebuilt, fb)
+        });
+        assert!(fallbacks >= 1, "fallback counter must move");
+        assert!(matches!(rec_b.outcomes[0], Outcome::Ok(_)), "f1 survived");
+        assert!(matches!(rec_b.outcomes[1], Outcome::Ng(_)), "f2 refused");
+        assert!(matches!(rec_b.outcomes[2], Outcome::Ok(_)), "f3 survived");
+        assert!(matches!(rec_b.outcomes[3], Outcome::Ok(_)), "f4 survived");
+        assert_eq!(
+          rebuilt_b, live_b,
+          "fallback-split batch must replay identically"
+        );
+      },
+    );
   }
 }

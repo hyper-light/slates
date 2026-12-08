@@ -16,7 +16,8 @@
 //! moved since (`check_moves`). Objects the walk found new that another landing indexed meanwhile are positioned by
 //! their rows, so a move admitted turns before its append lands as one admitted at it.
 
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 use slates_vcs::ContentStore;
 
@@ -24,8 +25,64 @@ use super::super::hook_view::Quantum;
 use super::super::learn::Clock;
 use super::super::positions::Positions;
 use super::super::push::Push;
-use super::{Chain, Members, Move, Place, Reach, Repository, StagedAt, StoreRefused};
+use super::{
+  Chain, Members, Move, ObjectIdBuildHasher, Place, Reach, Repository, StagedAt, StoreRefused,
+};
 use crate::object_name::{Kind, ObjectId};
+
+/// A base version visible to intra-batch A-850 admission searches before its commit lands
+/// (Wave 12-C): either a committed `(green, version)` in the repository or an earlier move staged
+/// in the same non-atomic batch identified by its monotonic per-push slot id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StagedBase {
+  /// A committed version `(green, version)` in the repository.
+  Committed(u64, usize),
+  /// An earlier move staged in the same non-atomic batch, identified by its monotonic per-push
+  /// slot id and resolved to `(resolved_green, version)` once surviving greens are assigned.
+  Pending(u64),
+}
+
+/// Peeled commit tips staged earlier in the current non-atomic batch (`commit -> StagedBase`),
+/// preserving A-850's first-entry-wins rule without SipHash overhead.
+#[derive(Clone, Debug, Default)]
+pub struct StagedPeeled(HashMap<ObjectId, StagedBase, ObjectIdBuildHasher>);
+
+impl StagedPeeled {
+  /// Shape: bytes of one staged peeled-commit entry for admission charging. Derived from the type.
+  pub const ENTRY_BYTES: usize = core::mem::size_of::<(ObjectId, StagedBase)>();
+
+  /// Whether no staged peeled tips are present.
+  pub fn is_empty(&self) -> bool {
+    self.0.is_empty()
+  }
+
+  /// Number of distinct staged peeled commits tracked.
+  pub fn len(&self) -> usize {
+    self.0.len()
+  }
+
+  /// Looks up the first staged base recorded for `commit`.
+  pub fn get(&self, commit: &ObjectId) -> Option<StagedBase> {
+    self.0.get(commit).copied()
+  }
+
+  /// Notes `base` under `commit` if no earlier entry already owns `commit`; returns whether a new
+  /// entry was inserted.
+  pub fn insert_if_absent(&mut self, commit: ObjectId, base: StagedBase) -> bool {
+    match self.0.entry(commit) {
+      Entry::Vacant(slot) => {
+        slot.insert(base);
+        true
+      }
+      Entry::Occupied(_) => false,
+    }
+  }
+
+  /// Clears every staged tip while retaining capacity for reuse across batches.
+  pub fn clear(&mut self) {
+    self.0.clear();
+  }
+}
 
 /// Derived: binary halving so adaptive clock pacing in [`Repository::admit_turn`] targets half the
 /// remaining turn quantum, converging in O(log N) clock reads without overshooting the deadline.
@@ -85,6 +142,9 @@ pub struct Admitting {
   from: Option<u64>,
   /// Where it moves to.
   to: ObjectId,
+  /// Whether replay already supplies the move's recorded base so unwalked creates/rewrites skip
+  /// `Phase::Base` history walks and let [`Repository::based_with_prior`] install the recorded base.
+  skip_base_search: bool,
   /// What comes next.
   phase: Phase,
 }
@@ -227,6 +287,45 @@ impl Repository {
     green: u64,
     to: ObjectId,
   ) -> Result<Admitting, StoreRefused> {
+    self.admitting_inner(store, push, (green, to), None, false)
+  }
+
+  /// [`Repository::admitting`] with intra-batch `staged_peeled` visibility (Wave 12-C) so a create
+  /// or rewrite can match an earlier move staged in the same non-atomic batch.
+  pub fn admitting_with_staged(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    green: u64,
+    to: ObjectId,
+    staged_peeled: &StagedPeeled,
+  ) -> Result<Admitting, StoreRefused> {
+    self.admitting_inner(store, push, (green, to), Some(staged_peeled), false)
+  }
+
+  /// [`Repository::admitting`] for warm-restart replay where the durable `Record` already carries
+  /// each move's base (Wave 12-C): checks reachability/fast-forward for existing greens and checks
+  /// object presence + peels creates/rewrites while skipping redundant `Phase::Base` history walks.
+  pub fn admitting_for_replay(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    green: u64,
+    to: ObjectId,
+  ) -> Result<Admitting, StoreRefused> {
+    self.admitting_inner(store, push, (green, to), None, true)
+  }
+
+  /// Shared initializer for [`Self::admitting`], [`Self::admitting_with_staged`], and
+  /// [`Self::admitting_for_replay`].
+  fn admitting_inner(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    (green, to): (u64, ObjectId),
+    staged_peeled: Option<&StagedPeeled>,
+    skip_base_search: bool,
+  ) -> Result<Admitting, StoreRefused> {
     self.same_format(push)?;
     if !push.is_sealed() {
       return Err(StoreRefused::Unsealed);
@@ -237,6 +336,7 @@ impl Repository {
       green,
       from,
       to,
+      skip_base_search,
       phase: Phase::Taken,
     };
     admitting.phase = match (from, chain) {
@@ -251,12 +351,12 @@ impl Repository {
           },
           // Sets never walked: whether it is a fast-forward is still asked, what it brings is not.
           Err(StoreRefused::Deferred { .. }) => {
-            self.descent_begun(store, push, (None, old), &admitting)?
+            self.descent_begun(store, push, (None, old), &admitting, staged_peeled)?
           }
           Err(refused) => return Err(refused),
         }
       }
-      _ => self.unwalked(store, push, &admitting)?,
+      _ => self.unwalked(store, push, &admitting, staged_peeled)?,
     };
     Ok(admitting)
   }
@@ -270,13 +370,37 @@ impl Repository {
     admitting: &mut Admitting,
     quantum: Quantum<'_>,
   ) -> Result<bool, StoreRefused> {
+    self.admit_turn_inner(store, push, admitting, None, quantum)
+  }
+
+  /// [`Repository::admit_turn`] with intra-batch `staged_peeled` visibility (Wave 12-C).
+  pub fn admit_turn_with_staged(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    admitting: &mut Admitting,
+    staged_peeled: &StagedPeeled,
+    quantum: Quantum<'_>,
+  ) -> Result<bool, StoreRefused> {
+    self.admit_turn_inner(store, push, admitting, Some(staged_peeled), quantum)
+  }
+
+  /// Shared paced turn driver for [`Self::admit_turn`] and [`Self::admit_turn_with_staged`].
+  fn admit_turn_inner(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    admitting: &mut Admitting,
+    staged_peeled: Option<&StagedPeeled>,
+    quantum: Quantum<'_>,
+  ) -> Result<bool, StoreRefused> {
     let start = quantum.clock.now_ns();
     let mut pace = AdmitPace::new(start, start.saturating_add(quantum.ns));
     loop {
       let mut ran = 0usize;
       while ran < pace.stride {
         let phase = core::mem::replace(&mut admitting.phase, Phase::Taken);
-        admitting.phase = self.admission_unit(store, push, admitting, phase)?;
+        admitting.phase = self.admission_unit(store, push, admitting, phase, staged_peeled)?;
         ran = ran.saturating_add(1);
         if matches!(admitting.phase, Phase::Done(_)) {
           return Ok(true);
@@ -295,6 +419,7 @@ impl Repository {
     push: &Push,
     admitting: &Admitting,
     phase: Phase,
+    staged_peeled: Option<&StagedPeeled>,
   ) -> Result<Phase, StoreRefused> {
     match phase {
       Phase::Brought { mut walk, old } => {
@@ -302,7 +427,7 @@ impl Repository {
           return Ok(Phase::Brought { walk, old });
         }
         let brought = walk.members();
-        self.descent_begun(store, push, (Some(brought), old), admitting)
+        self.descent_begun(store, push, (Some(brought), old), admitting, staged_peeled)
       }
       Phase::Descent {
         brought,
@@ -313,12 +438,12 @@ impl Repository {
           self.count(|counters| counters.fast_forwards = counters.fast_forwards.saturating_add(1));
           Ok(self.grown(admitting, brought))
         }
-        Some(false) => self.unwalked(store, push, admitting),
+        Some(false) => self.unwalked(store, push, admitting, staged_peeled),
       },
       Phase::Base {
         mut descent,
         peeled,
-      } => match self.base_search_unit(store, push, &mut descent)? {
+      } => match self.base_search_unit(store, push, &mut descent, staged_peeled)? {
         Some(from) => Ok(self.remade(admitting, from, Some(peeled))),
         None => Ok(Phase::Base { descent, peeled }),
       },
@@ -328,20 +453,28 @@ impl Repository {
 
   /// One commit of a create's or a rewrite's search back for its base (A-850): the base once found, none once the
   /// history is walked to its roots with none found (`Some(None)`), or none to go on. Any committed version is a base,
-  /// the moving green's own earlier ones too (a rewrite's base below its old head): each was made before the move.
+  /// the moving green's own earlier ones too (a rewrite's base below its old head): each was made before the move;
+  /// earlier moves staged in the same non-atomic batch (`staged_peeled`) are checked right after committed tips.
   fn base_search_unit(
     &self,
     store: &ContentStore,
     push: &Push,
     descent: &mut Descent,
-  ) -> Result<Option<Option<(u64, usize)>>, StoreRefused> {
-    if self.peeled_ids.is_empty() {
+    staged_peeled: Option<&StagedPeeled>,
+  ) -> Result<Option<Option<StagedBase>>, StoreRefused> {
+    if self.peeled_ids.is_empty() && staged_peeled.is_none_or(StagedPeeled::is_empty) {
       return Ok(Some(None));
     }
     let Some(id) = descent.next() else {
       return Ok(Some(None));
     };
     if let Some(&found) = self.peeled_ids.get(&id) {
+      return Ok(Some(Some(StagedBase::Committed(found.0, found.1))));
+    }
+    if let Some(found) = staged_peeled.and_then(|staged| staged.get(&id)) {
+      self.count(|counters| {
+        counters.intra_batch_bases_hit = counters.intra_batch_bases_hit.saturating_add(1);
+      });
       return Ok(Some(Some(found)));
     }
     self.count(|counters| counters.base_searched = counters.base_searched.saturating_add(1));
@@ -366,6 +499,44 @@ impl Repository {
     }
   }
 
+  /// First committed green other than `moving_green` currently heading `position`, if any.
+  fn heading_other_green(&self, position: u64, moving_green: u64) -> Option<StagedBase> {
+    let greens = self.heads.get(&position)?;
+    let green = greens
+      .iter()
+      .copied()
+      .find(|green| *green != moving_green)?;
+    let newest = self.chains.get(&green).and_then(Chain::newest)?;
+    Some(StagedBase::Committed(green, newest))
+  }
+
+  /// Direct O(1) A-850 base match for `peeled` across committed heads, committed `peeled_ids`, and
+  /// earlier moves staged in the same non-atomic batch (`staged_peeled`).
+  fn peeled_base(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    admitting: &Admitting,
+    peeled: Option<ObjectId>,
+    staged_peeled: Option<&StagedPeeled>,
+  ) -> Option<StagedBase> {
+    let commit = peeled?;
+    if commit != admitting.to
+      && let Some(Place::Indexed { row, .. }) = self.locate(store, push, &commit)
+      && let Some(base) = self.heading_other_green(row.position, admitting.green)
+    {
+      return Some(base);
+    }
+    if let Some(&found) = self.peeled_ids.get(&commit) {
+      return Some(StagedBase::Committed(found.0, found.1));
+    }
+    let found = staged_peeled.and_then(|staged| staged.get(&commit))?;
+    self.count(|counters| {
+      counters.intra_batch_bases_hit = counters.intra_batch_bases_hit.saturating_add(1);
+    });
+    Some(found)
+  }
+
   /// A create or a rewrite admitted with no walk (A-614 amended): its sets the closure of its head, derived on first
   /// read, from the green and version whose head is the move's own head where one is (found by its row, with no walk:
   /// a branch made at another's head), from the nearest derived ancestor otherwise.
@@ -374,39 +545,24 @@ impl Repository {
     store: &ContentStore,
     push: &Push,
     admitting: &Admitting,
+    staged_peeled: Option<&StagedPeeled>,
   ) -> Result<Phase, StoreRefused> {
     // A head neither pushed nor indexed is refused here, as the walk refused it, before the commit takes the push's
     // stage (a replayed record naming a commit nobody sent, `vcs_store`'s t_a662).
-    let heading = |position: u64| {
-      self.heads.get(&position).and_then(|greens| {
-        let green = greens
-          .iter()
-          .copied()
-          .find(|green| *green != admitting.green)?;
-        Some((green, self.chains.get(&green).and_then(Chain::newest)?))
-      })
-    };
-    let from = match self.locate(store, push, &admitting.to) {
-      Some(Place::Indexed { row, .. }) => heading(row.position),
+    let direct = match self.locate(store, push, &admitting.to) {
+      Some(Place::Indexed { row, .. }) => self.heading_other_green(row.position, admitting.green),
       Some(Place::Pushed { .. }) => None,
       None => return Err(StoreRefused::Missing { id: admitting.to }),
     };
     // A-850: the version the move is made at, its base, which its sets and the fragments they are encoded from are
     // relative to. A tag (or a chain of them) of a commit another green heads takes that green's version, as a branch
     // made at another's head does; otherwise the search back from the commit it peels to, by generation number, to the
-    // nearest commit a committed version peels to (a unit a commit, `Phase::Base`). A push's moves are decided oldest
-    // commit first (`receive::Judge::rank`), so git/git's tags pushed whole into an empty repository each meet the one
-    // below: about its history and its tags brought, not tags times history.
+    // nearest commit a committed or staged-in-batch version peels to (a unit a commit, `Phase::Base`).
     let peeled = self.peel(store, push, admitting.to)?;
-    let from = match from {
-      Some(from) => Some(from),
-      None => peeled
-        .filter(|commit| *commit != admitting.to)
-        .and_then(|commit| match self.locate(store, push, &commit) {
-          Some(Place::Indexed { row, .. }) => heading(row.position),
-          _ => None,
-        }),
-    };
+    if admitting.skip_base_search {
+      return Ok(self.remade(admitting, None, peeled));
+    }
+    let from = direct.or_else(|| self.peeled_base(store, push, admitting, peeled, staged_peeled));
     match (from, peeled) {
       (None, Some(commit)) => {
         let generation = self.generation(store, push, &commit)?;
@@ -423,7 +579,7 @@ impl Repository {
   fn remade(
     &self,
     admitting: &Admitting,
-    from: Option<(u64, usize)>,
+    from: Option<StagedBase>,
     peeled: Option<ObjectId>,
   ) -> Phase {
     self.count(|counters| {
@@ -517,6 +673,7 @@ impl Repository {
     push: &Push,
     (brought, old): (Option<Members>, ObjectId),
     admitting: &Admitting,
+    staged_peeled: Option<&StagedPeeled>,
   ) -> Result<Phase, StoreRefused> {
     let head = admitting.to;
     let commits = (
@@ -524,7 +681,7 @@ impl Repository {
       self.locate(store, push, &old).map(|place| place.kind()),
     );
     if commits != (Some(Kind::Commit), Some(Kind::Commit)) {
-      return self.unwalked(store, push, admitting);
+      return self.unwalked(store, push, admitting, staged_peeled);
     }
     let floor = self.generation(store, push, &old)?;
     let top = self.generation(store, push, &head)?;
@@ -536,7 +693,7 @@ impl Repository {
         self.count(|counters| counters.fast_forwards = counters.fast_forwards.saturating_add(1));
         return Ok(self.grown(admitting, brought));
       }
-      return self.unwalked(store, push, admitting);
+      return self.unwalked(store, push, admitting, staged_peeled);
     }
     self.count(|counters| counters.descent_walks = counters.descent_walks.saturating_add(1));
     Ok(Phase::Descent {
@@ -606,5 +763,199 @@ impl Descent {
   /// `id`, a parent of generation number `generation`, to walk back to.
   pub(super) fn push(&mut self, id: ObjectId, generation: u64) {
     self.heap.push((generation, id));
+  }
+}
+
+#[cfg(test)]
+mod w12c_tests {
+  use core::convert::Infallible;
+
+  use slates_vcs::ContentStore;
+
+  use super::{StagedBase, StagedPeeled};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  use crate::store::{Incoming, Push, Repository, StoreRefused};
+
+  fn content_store() -> ContentStore {
+    let window = 64 * 1024;
+    let budget = 64 * 1024 * 1024;
+    ContentStore::new(window, budget).expect("content store")
+  }
+
+  fn build_commit(label: &str, parent: Option<ObjectId>) -> (ObjectId, Vec<(Kind, Vec<u8>)>) {
+    let blob = format!("{label}\n").into_bytes();
+    let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob).expect("blob");
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 f.txt\0");
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).expect("tree");
+    let parent_line = parent.map(|p| format!("parent {p}\n")).unwrap_or_default();
+    let commit = format!(
+      "tree {tree_id}\n{parent_line}author A <a@example.com> 1700000000 +0000\n\
+       committer A <a@example.com> 1700000000 +0000\n\n{label}\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(ObjectFormat::Sha1, Kind::Commit, &commit).expect("commit");
+    (
+      commit_id,
+      vec![
+        (Kind::Blob, blob),
+        (Kind::Tree, tree),
+        (Kind::Commit, commit),
+      ],
+    )
+  }
+
+  fn build_tag(name: &str, target: ObjectId) -> (ObjectId, Vec<u8>) {
+    let bytes = format!(
+      "object {target}\ntype commit\ntag {name}\ntagger A <a@example.com> 1700000000 +0000\n\n{name}\n"
+    )
+    .into_bytes();
+    (
+      name_of(ObjectFormat::Sha1, Kind::Tag, &bytes).expect("tag"),
+      bytes,
+    )
+  }
+
+  fn sealed_push(repo: &Repository, store: &mut ContentStore, objects: &[(Kind, Vec<u8>)]) -> Push {
+    let mut push = Push::new(ObjectFormat::Sha1);
+    let naming = repo.naming();
+    for (kind, bytes) in objects {
+      push
+        .admit::<_, Infallible>(
+          store,
+          &naming,
+          Incoming {
+            kind: *kind,
+            claimed: None,
+            content: bytes,
+            depth: 0,
+          },
+        )
+        .expect("admit object");
+    }
+    repo.seal(store, &mut push).expect("seal");
+    push
+  }
+
+  fn assert_resolved_commit(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &mut Push,
+    moves: [crate::store::Move; 3],
+  ) {
+    let versions = repo.commit(store, push, &moves).expect("commit resolved");
+    assert_eq!(versions, vec![0, 0, 0]);
+    assert_eq!(repo.version_base(10, 0), None);
+    assert_eq!(repo.version_base(11, 0), Some((10, 0)));
+    assert_eq!(repo.version_base(12, 0), Some((10, 0)));
+  }
+
+  /// Wave 12-C: on an empty repository (`peeled_ids.is_empty()`), `unwalked` and `base_search_unit`
+  /// must match `staged_peeled` for both same-commit `Place::Pushed` commits/annotated tags and
+  /// descendant commits, while `Repository::commit` refuses unresolved `StagedBase::Pending`.
+  #[test]
+  fn t_empty_repo_staged_peeled_visibility_and_pending_commit_guard() {
+    let mut store = content_store();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let (c1, mut objs) = build_commit("c1", None);
+    let (c2, objs2) = build_commit("c2", Some(c1));
+    objs.extend(objs2);
+    let (tag_c1, tag_c1_bytes) = build_tag("t-c1", c1);
+    let (tag_c2, tag_c2_bytes) = build_tag("t-c2", c2);
+    objs.push((Kind::Tag, tag_c1_bytes));
+    objs.push((Kind::Tag, tag_c2_bytes));
+    let mut push = sealed_push(&repo, &mut store, &objs);
+
+    let mut staged = StagedPeeled::default();
+    let m1 = repo
+      .admit_with_staged(&store, &push, 10, Some(c1), &staged)
+      .expect("m1");
+    assert_eq!(m1.staged_base(), None);
+    assert!(staged.insert_if_absent(c1, StagedBase::Pending(0)));
+
+    let m_dup = repo
+      .admit_with_staged(&store, &push, 11, Some(tag_c1), &staged)
+      .expect("m_dup");
+    assert_eq!(m_dup.staged_base(), Some(StagedBase::Pending(0)));
+    assert_eq!(m_dup.base(), None);
+
+    let m2 = repo
+      .admit_with_staged(&store, &push, 12, Some(tag_c2), &staged)
+      .expect("m2");
+    assert_eq!(m2.staged_base(), Some(StagedBase::Pending(0)));
+    assert_eq!(repo.counters().intra_batch_bases_hit, 2);
+
+    let refused = repo.commit(&mut store, &mut push, &[m1.clone(), m2.clone()]);
+    assert_eq!(
+      refused,
+      Err(StoreRefused::Base {
+        green: 12,
+        version: 0
+      })
+    );
+    assert_resolved_commit(
+      &mut repo,
+      &mut store,
+      &mut push,
+      [
+        m1,
+        m_dup.resolve_pending_base((10, 0)),
+        m2.resolve_pending_base((10, 0)),
+      ],
+    );
+  }
+
+  /// Wave 12-C: `Repository::based_with_prior` accepts valid `j < i` prior moves (same commit or
+  /// strictly smaller generation) and refuses self-refs, forward refs, and non-monotonic gens.
+  #[test]
+  fn t_based_with_prior_validates_intra_record_bases_and_monotonicity() {
+    let mut store = content_store();
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let (c1, mut objs) = build_commit("c1", None);
+    let (c2, objs2) = build_commit("c2", Some(c1));
+    objs.extend(objs2);
+    let (tag_c1, tag_c1_bytes) = build_tag("t-c1", c1);
+    objs.push((Kind::Tag, tag_c1_bytes));
+    let push = sealed_push(&repo, &mut store, &objs);
+
+    let m1 = repo
+      .admit_for_replay(&store, &push, 100, Some(c1))
+      .expect("m1");
+    let m_dup = repo
+      .admit_for_replay(&store, &push, 101, Some(tag_c1))
+      .expect("m_dup");
+    let m2 = repo
+      .admit_for_replay(&store, &push, 102, Some(c2))
+      .expect("m2");
+
+    // Self-reference (empty prior) must refuse.
+    assert_eq!(
+      repo.based_with_prior(&store, &push, m1.clone(), Some((100, 0)), &[]),
+      Err(StoreRefused::Base {
+        green: 100,
+        version: 0
+      })
+    );
+    // Valid same-commit prior move accepted.
+    let prior = [(100, 0, c1)];
+    let ok_dup = repo
+      .based_with_prior(&store, &push, m_dup, Some((100, 0)), &prior)
+      .expect("dup ok");
+    assert_eq!(ok_dup.base(), Some((100, 0)));
+    // Valid lower-generation prior move accepted.
+    let ok_child = repo
+      .based_with_prior(&store, &push, m2, Some((100, 0)), &prior)
+      .expect("child ok");
+    assert_eq!(ok_child.base(), Some((100, 0)));
+    // Higher-generation prior move (`c2` as base for `c1`) must refuse!
+    let bad_order = [(102, 0, c2)];
+    assert_eq!(
+      repo.based_with_prior(&store, &push, m1, Some((102, 0)), &bad_order),
+      Err(StoreRefused::Base {
+        green: 102,
+        version: 0
+      })
+    );
   }
 }

@@ -104,7 +104,7 @@ pub use push::{
   stored_bytes,
 };
 pub use repository::abbrev::Abbrev;
-pub use repository::admitting::Admitting;
+pub use repository::admitting::{Admitting, StagedBase, StagedPeeled};
 pub use repository::deriving::{Derived, Deriving};
 pub use repository::graph::{GraphFault, NamedRef, PositionCache, PositionCounts, StoreGraph};
 pub use repository::protect::{Change, CommitSigners, Unsigned, UnsignedCommit};

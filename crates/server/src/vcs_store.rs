@@ -79,7 +79,7 @@
 //! recovery, off the answer's path as a live version's are (A-654); and the fleet half, holders replaying the same
 //! records (A-636).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 
 use slates_db::catalog::{
@@ -89,7 +89,9 @@ use slates_git::lfs::Oid;
 use slates_git::lfs::objects::{LfsObjects, ObjectRefused};
 use slates_git::object_name::{ObjectFormat, ObjectId};
 use slates_git::store::views::PushedObjects;
-use slates_git::store::{Incoming, Move, Push, PushRefused, Repository, StoreRefused};
+use slates_git::store::{
+  Incoming, Move, Push, PushRefused, Repository, StagedBase, StagedPeeled, StoreRefused,
+};
 use slates_hg::index::HgIndex;
 use slates_ipc::protocol::Refusal;
 use slates_svn::commit::record::{Record as SvnRecord, RecordRefused as SvnRecordRefused};
@@ -2301,6 +2303,38 @@ pub(crate) struct GitPush {
   record: RecordWriter,
 }
 
+/// A move pre-admitted cooperatively before its append (`SealedPush::admission_turn_staged`),
+/// tagged with the monotonic per-push `batch_slot` so duplicate-target tags keep distinct entries
+/// and intra-batch `StagedBase::Pending(slot)` bases correlate strictly by slot id.
+#[derive(Debug)]
+struct PreparedMove {
+  slot: Option<u64>,
+  movement: Move,
+}
+
+/// Origin metadata kept parallel to [`SealedPush::moves`] so [`SealedPush::restore_uncommitted_prepared`]
+/// restores pre-admitted moves with their original [`StagedBase`] without cloning on the happy path
+/// or leaking retired minted green ids from a failed batch.
+#[derive(Clone, Copy, Debug)]
+struct AdmittedOrigin {
+  slot: Option<u64>,
+  base: Option<StagedBase>,
+  from_prepared: bool,
+}
+
+/// Entries held in [`SealedPush::prepared`]: pre-admitted cooperative moves, the 1-to-1
+/// `batch_slot` table for the next `admit`, and rollback metadata for the currently admitted batch
+/// (cleared on `commit` or `restore_uncommitted_prepared`).
+#[derive(Debug)]
+enum PreparedEntry {
+  Ready(Box<PreparedMove>),
+  PendingSlots(Vec<Option<u64>>),
+  AdmittedMeta {
+    origins: Vec<AdmittedOrigin>,
+    intra_batch_hits: u64,
+  },
+}
+
 /// A git push sealed: what A-635's append commits beside its entry, with the moves that append admits
 /// (`repository::push::push_sealed`, [`SealedPush::admit`], [`commit`]). Its caller keeps it across appends: a push
 /// without `atomic` appends each ref on its own, and a refused append leaves it whole for the next. The first commit
@@ -2317,9 +2351,9 @@ pub(crate) struct SealedPush {
   keyed: Vec<RecordedMove>,
   /// The record's objects, until a commit takes them.
   objects: RecordWriter,
-  /// Moves admitted a turn at a time before their append (A-722 part 4c, `git_push`'s judge), each taken by its append
-  /// while its green's head is still the one it was admitted from.
-  prepared: Vec<Move>,
+  /// Moves admitted a turn at a time before their append (A-722 part 4c, `git_push`'s judge), plus
+  /// transient slot-correlation / rollback metadata cleared on commit.
+  prepared: Vec<PreparedEntry>,
   /// The let-go, by its number, an admission's turn last stopped at ([`SealedPush::admission_turn`],
   /// `slates_git::away`'s one rule): met again with nothing read between, the turn answers its refusal's way.
   admission_seen: slates_git::away::WaitOnce<u64>,
@@ -2539,12 +2573,33 @@ impl SealedPush {
     Err(GitRefused::Unlanded)
   }
 
+  /// Sets the 1-to-1 `batch_slot` correlation table for the next [`SealedPush::admit`] call
+  /// immediately before `push_sealed_in_place` (Wave 12-C).
+  pub(crate) fn set_pending_slots(&mut self, slots: Vec<Option<u64>>) {
+    let _ = take_pending_slots(&mut self.prepared);
+    if !slots.is_empty() {
+      self.prepared.push(PreparedEntry::PendingSlots(slots));
+    }
+  }
+
+  /// Peeled commit of the pre-admitted move stored under `slot`, if present (O(1) on the common
+  /// tail entry just inserted by `admission_turn_staged`).
+  pub(crate) fn prepared_peeled_for_slot(&self, slot: u64) -> Option<ObjectId> {
+    self.prepared.iter().rev().find_map(|entry| match entry {
+      PreparedEntry::Ready(prep) if prep.slot == Some(slot) => prep.movement.peeled(),
+      _ => None,
+    })
+  }
+
   /// Restores any uncommitted non-delete moves from a refused `push_sealed` attempt back into
-  /// `self.prepared` so per-ref fallback retains pre-admitted moves without synchronous re-walks.
+  /// `self.prepared` with their original [`StagedBase`] (erasing failed-batch minted green ids)
+  /// so per-ref fallback retains pre-admitted moves without synchronous re-walks or dangling bases.
   pub(crate) fn restore_uncommitted_prepared(&mut self) {
     let uncommitted = core::mem::take(&mut self.moves);
+    let (origins, _) = take_admitted_meta(&mut self.prepared);
+    let _ = take_pending_slots(&mut self.prepared);
     self.keyed.clear();
-    restore_prepared(&mut self.prepared, uncommitted);
+    restore_prepared(&mut self.prepared, uncommitted, origins);
   }
 
   /// Non-vacuity check: whether `self.prepared` currently retains a pre-admitted move targeting
@@ -2554,7 +2609,7 @@ impl SealedPush {
     self
       .prepared
       .iter()
-      .any(|admitted| admitted.to() == Some(to))
+      .any(|entry| matches!(entry, PreparedEntry::Ready(prep) if prep.movement.to() == Some(to)))
   }
 
   /// Admits `moves` (each a green's key, its version once the entry moves it, and its new head) in place of any
@@ -2565,14 +2620,23 @@ impl SealedPush {
     stores: (&mut Store, &mut VcsStores),
     moves: Vec<RecordedMove>,
   ) -> Result<(), GitRefused> {
-    let _foreground = foreground_turn();
+    let pending_slots = take_pending_slots(&mut self.prepared);
     self.restore_uncommitted_prepared();
+    let slots = if pending_slots.len() == moves.len() {
+      pending_slots
+    } else {
+      Vec::new()
+    };
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
-    let admitted = lent_to_read(stores, |stores| {
+    let (admitted, origins, intra_hits) = lent_to_read(stores, |stores| {
       let (content, store) = stores.git_ref(repository).ok_or(GitRefused::NoStore)?;
-      admit_moves_preserving_prepared((content, store, push), prepared, &moves)
+      admit_moves_preserving_prepared((content, store, push), prepared, &moves, &slots)
     })?;
     self.moves = admitted;
+    self.prepared.push(PreparedEntry::AdmittedMeta {
+      origins,
+      intra_batch_hits: intra_hits,
+    });
     self.keyed = moves;
     Ok(())
   }
@@ -2593,7 +2657,6 @@ impl SealedPush {
     (staging, ns): (&mut Option<slates_git::store::Staging>, u64),
     waits: &slates_git::away::Waits,
   ) -> bool {
-    let _foreground = foreground_turn();
     let repository = self.repository;
     let push = &mut self.push;
     // Nothing to stage again, and none under way: current at once, no room reckoned (each decision step asks).
@@ -2666,6 +2729,7 @@ impl SealedPush {
   /// One turn of the admission of the move of the green keyed `green` to `to` (A-722 part 4c), begun where `admitting`
   /// holds none, for `ns` of the shard's clock and a unit at least: whether it is done, its move kept for its append
   /// ([`SealedPush::admit`]). A refusal ends it, the append admitting the move again and answering the refusal there.
+  #[cfg(test)]
   pub(crate) fn admission_turn(
     &mut self,
     state: &mut ShardState,
@@ -2673,9 +2737,23 @@ impl SealedPush {
     (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
     waits: &slates_git::away::Waits,
   ) -> bool {
-    let _foreground = foreground_turn();
+    self.admission_turn_staged(state, (green, to, None), (admitting, ns), None, waits)
+  }
+
+  /// [`SealedPush::admission_turn`] keyed by monotonic per-push `slot` with cooperative
+  /// intra-batch `staged_peeled` visibility (Wave 12-C).
+  pub(crate) fn admission_turn_staged(
+    &mut self,
+    state: &mut ShardState,
+    (green, to, slot): (u64, ObjectId, Option<u64>),
+    (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
+    staged_peeled: Option<&StagedPeeled>,
+    waits: &slates_git::away::Waits,
+  ) -> bool {
     let (repository, push, prepared) = (self.repository, &self.push, &mut self.prepared);
-    if prepared.iter().any(|admitted| admitted.to() == Some(to)) {
+    if prepared.iter().rev().any(|entry| {
+      matches!(entry, PreparedEntry::Ready(prep) if prep.slot == slot && prep.movement.to() == Some(to))
+    }) {
       return true;
     }
     // B3 (main's ruling of 2026-11-26: a ready answered over a swallowed refusal is a lost error): the turn's reads are
@@ -2689,8 +2767,8 @@ impl SealedPush {
           content,
           store,
           (push, prepared),
-          (green, to),
-          (admitting, ns),
+          (green, to, slot),
+          (admitting, ns, staged_peeled),
         )
       });
       let number =
@@ -2713,48 +2791,214 @@ impl SealedPush {
   }
 }
 
-/// Restores uncommitted non-delete moves back into `prepared`, deduplicating by `(to, from_head)`
-/// so a refused `push_sealed` or partial [`SealedPush::admit`] never drops pre-admitted moves.
-fn restore_prepared(prepared: &mut Vec<Move>, moves: Vec<Move>) {
-  for admitted in moves {
-    if admitted.to().is_some()
-      && !prepared
-        .iter()
-        .any(|kept| kept.to() == admitted.to() && kept.from_head() == admitted.from_head())
-    {
-      prepared.push(admitted);
+/// Extracts and removes any [`PreparedEntry::PendingSlots`] entry from `prepared`.
+fn take_pending_slots(prepared: &mut Vec<PreparedEntry>) -> Vec<Option<u64>> {
+  let Some(at) = prepared
+    .iter()
+    .rposition(|entry| matches!(entry, PreparedEntry::PendingSlots(_)))
+  else {
+    return Vec::new();
+  };
+  match prepared.swap_remove(at) {
+    PreparedEntry::PendingSlots(slots) => slots,
+    other => {
+      prepared.push(other);
+      Vec::new()
     }
   }
 }
 
-/// Admits every move in `moves`, consuming matching pre-admitted entries from `prepared` and
-/// restoring all taken entries if any later move fails admission.
-fn admit_moves_preserving_prepared(
-  (content, store, push): (&ContentStore, &GitStore, &Push),
-  prepared: &mut Vec<Move>,
-  moves: &[RecordedMove],
-) -> Result<Vec<Move>, GitRefused> {
-  let mut admitted = Vec::with_capacity(moves.len());
-  for &(green, _, head) in moves {
-    let taken = head.and_then(|to| {
-      let current = store.repository.current_head(green);
-      let at = prepared
-        .iter()
-        .position(|entry| entry.to() == Some(to) && entry.from_head() == current)?;
-      Some(prepared.swap_remove(at).of_green(green))
-    });
-    match taken {
-      Some(entry) => admitted.push(entry),
-      None => match store.repository.admit(content, push, green, head) {
-        Ok(entry) => admitted.push(entry),
-        Err(err) => {
-          restore_prepared(prepared, admitted);
-          return Err(GitRefused::Store(err));
-        }
-      },
+/// Extracts and removes any [`PreparedEntry::AdmittedMeta`] entry from `prepared`.
+fn take_admitted_meta(prepared: &mut Vec<PreparedEntry>) -> (Vec<AdmittedOrigin>, u64) {
+  let Some(at) = prepared
+    .iter()
+    .rposition(|entry| matches!(entry, PreparedEntry::AdmittedMeta { .. }))
+  else {
+    return (Vec::new(), 0);
+  };
+  match prepared.swap_remove(at) {
+    PreparedEntry::AdmittedMeta {
+      origins,
+      intra_batch_hits,
+    } => (origins, intra_batch_hits),
+    other => {
+      prepared.push(other);
+      (Vec::new(), 0)
     }
   }
-  Ok(admitted)
+}
+
+/// Restores uncommitted non-delete moves back into `prepared`, reverting any resolved intra-batch
+/// base back to its original [`StagedBase`] and never retaining freshly-admitted moves that pointed
+/// at a retired green from the failed batch.
+fn restore_prepared(
+  prepared: &mut Vec<PreparedEntry>,
+  moves: Vec<Move>,
+  origins: Vec<AdmittedOrigin>,
+) {
+  let batch_greens: BTreeSet<u64> = moves.iter().map(Move::green).collect();
+  for (mut admitted, origin) in moves.into_iter().zip(origins) {
+    let Some(to) = admitted.to() else {
+      continue;
+    };
+    if origin.from_prepared {
+      admitted.restore_staged_base(origin.base);
+    } else if admitted
+      .base()
+      .is_some_and(|(base_green, _)| batch_greens.contains(&base_green))
+    {
+      continue;
+    }
+    let duplicate = prepared.iter().any(|entry| {
+      matches!(
+        entry,
+        PreparedEntry::Ready(kept)
+          if kept.slot == origin.slot
+            && kept.movement.to() == Some(to)
+            && kept.movement.from_head() == admitted.from_head()
+      )
+    });
+    if !duplicate {
+      prepared.push(PreparedEntry::Ready(Box::new(PreparedMove {
+        slot: origin.slot,
+        movement: admitted,
+      })));
+    }
+  }
+}
+
+/// Pops a matching pre-admitted [`PreparedMove`] for `(slot, to, current_head)` from `prepared`.
+fn take_prepared_move(
+  prepared: &mut Vec<PreparedEntry>,
+  slot: Option<u64>,
+  to: ObjectId,
+  current: Option<u64>,
+) -> Option<PreparedMove> {
+  let at = prepared.iter().position(|entry| {
+    let PreparedEntry::Ready(prep) = entry else {
+      return false;
+    };
+    let slot_ok = match slot {
+      Some(expected) => prep.slot == Some(expected),
+      None => !matches!(prep.movement.staged_base(), Some(StagedBase::Pending(_))),
+    };
+    slot_ok && prep.movement.to() == Some(to) && prep.movement.from_head() == current
+  })?;
+  match prepared.swap_remove(at) {
+    PreparedEntry::Ready(prep) => Some(*prep),
+    other => {
+      prepared.push(other);
+      None
+    }
+  }
+}
+
+/// Resolves a single move from `prepared` (remapping `StagedBase::Pending(slot)` only when `slot`
+/// survived earlier in the same batch, else re-admitting against `surviving_staged`) or admits fresh.
+fn resolve_or_admit_move(
+  (content, store, push): (&ContentStore, &GitStore, &Push),
+  (green, head, slot): (u64, Option<ObjectId>, Option<u64>),
+  prepared: &mut Vec<PreparedEntry>,
+  (resolved_slots, surviving_staged): (&HashMap<u64, (u64, usize)>, &StagedPeeled),
+) -> Result<(Move, AdmittedOrigin, bool), StoreRefused> {
+  let current = store.repository.current_head(green);
+  let Some(prep) = head.and_then(|to| take_prepared_move(prepared, slot, to, current)) else {
+    let entry = store
+      .repository
+      .admit_with_staged(content, push, green, head, surviving_staged)?;
+    let orig_base = entry.staged_base();
+    return Ok((
+      entry,
+      AdmittedOrigin {
+        slot,
+        base: orig_base,
+        from_prepared: false,
+      },
+      false,
+    ));
+  };
+  let orig_base = prep.movement.staged_base();
+  let origin = AdmittedOrigin {
+    slot: prep.slot,
+    base: orig_base,
+    from_prepared: true,
+  };
+  match orig_base {
+    Some(StagedBase::Pending(base_slot)) => {
+      if let Some(&(base_green, base_version)) = resolved_slots.get(&base_slot)
+        && base_green != green
+      {
+        let resolved = prep
+          .movement
+          .of_green(green)
+          .resolve_pending_base((base_green, base_version));
+        return Ok((resolved, origin, true));
+      }
+      // The pending base slot was evicted, flushed earlier, or split by fallback: re-admit
+      // against live committed state plus earlier surviving moves in this batch.
+      match store
+        .repository
+        .admit_with_staged(content, push, green, head, surviving_staged)
+      {
+        Ok(readmitted) => {
+          let hit_surviving = readmitted
+            .base()
+            .is_some_and(|(bg, _)| resolved_slots.values().any(|&(sg, _)| sg == bg));
+          Ok((readmitted, origin, hit_surviving))
+        }
+        Err(err) => {
+          prepared.push(PreparedEntry::Ready(Box::new(prep)));
+          Err(err)
+        }
+      }
+    }
+    _ => Ok((prep.movement.of_green(green), origin, false)),
+  }
+}
+
+/// Admits every move in `moves`, resolving intra-batch [`StagedBase::Pending`] references strictly
+/// against earlier surviving moves (`j < i`) and restoring all taken prepared entries on any error.
+fn admit_moves_preserving_prepared(
+  (content, store, push): (&ContentStore, &GitStore, &Push),
+  prepared: &mut Vec<PreparedEntry>,
+  moves: &[RecordedMove],
+  slots: &[Option<u64>],
+) -> Result<(Vec<Move>, Vec<AdmittedOrigin>, u64), GitRefused> {
+  let mut admitted = Vec::with_capacity(moves.len());
+  let mut origins = Vec::with_capacity(moves.len());
+  let mut resolved_slots: HashMap<u64, (u64, usize)> = HashMap::new();
+  let mut surviving_staged = StagedPeeled::default();
+  let mut intra_hits = 0u64;
+  for (idx, &(green, _, head)) in moves.iter().enumerate() {
+    let slot = slots.get(idx).copied().flatten();
+    let (entry, origin, hit) = match resolve_or_admit_move(
+      (content, store, push),
+      (green, head, slot),
+      prepared,
+      (&resolved_slots, &surviving_staged),
+    ) {
+      Ok(done) => done,
+      Err(err) => {
+        restore_prepared(prepared, admitted, origins);
+        return Err(GitRefused::Store(err));
+      }
+    };
+    if hit {
+      intra_hits = intra_hits.saturating_add(1);
+    }
+    if head.is_some() {
+      let repo_version = store.repository.versions(green);
+      if let Some(s) = slot {
+        resolved_slots.insert(s, (green, repo_version));
+      }
+      if let Some(peeled) = entry.peeled() {
+        surviving_staged.insert_if_absent(peeled, StagedBase::Committed(green, repo_version));
+      }
+    }
+    admitted.push(entry);
+    origins.push(origin);
+  }
+  Ok((admitted, origins, intra_hits))
 }
 
 /// One lent restage unit turn for [`SealedPush::restage_turn`]: starts or resumes `staging` for
@@ -2788,34 +3032,53 @@ fn restage_unit_turn(
 }
 
 /// One turn of the admission of the move of the green keyed `green` to `to` in `push`, begun where `admitting` holds
-/// none, for `ns` of the shard's clock ([`SealedPush::admission_turn`]): whether it is done, its move kept in
-/// `prepared`.
+/// none, for `ns` of the shard's clock ([`SealedPush::admission_turn_staged`]): whether it is done, its move kept in
+/// `prepared` under `slot`.
 fn admission_unit_turn(
   content: &ContentStore,
   store: &GitStore,
-  (push, prepared): (&Push, &mut Vec<Move>),
-  (green, to): (u64, ObjectId),
-  (admitting, ns): (&mut Option<slates_git::store::Admitting>, u64),
+  (push, prepared): (&Push, &mut Vec<PreparedEntry>),
+  (green, to, slot): (u64, ObjectId, Option<u64>),
+  (admitting, ns, staged_peeled): (
+    &mut Option<slates_git::store::Admitting>,
+    u64,
+    Option<&StagedPeeled>,
+  ),
 ) -> Result<bool, GitRefused> {
   let mut begun = match admitting.take() {
     Some(begun) => begun,
-    None => store
-      .repository
-      .admitting(content, push, green, to)
-      .map_err(GitRefused::Store)?,
+    None => match staged_peeled {
+      Some(staged) => store
+        .repository
+        .admitting_with_staged(content, push, green, to, staged)
+        .map_err(GitRefused::Store)?,
+      None => store
+        .repository
+        .admitting(content, push, green, to)
+        .map_err(GitRefused::Store)?,
+    },
   };
   let mut clock = crate::git_push::ShardClock;
   let quantum = slates_git::store::hook_view::Quantum {
     clock: &mut clock,
     ns,
   };
-  let done = store
-    .repository
-    .admit_turn(content, push, &mut begun, quantum)
-    .map_err(GitRefused::Store)?;
+  let done = match staged_peeled {
+    Some(staged) => store
+      .repository
+      .admit_turn_with_staged(content, push, &mut begun, staged, quantum)
+      .map_err(GitRefused::Store)?,
+    None => store
+      .repository
+      .admit_turn(content, push, &mut begun, quantum)
+      .map_err(GitRefused::Store)?,
+  };
   if done {
-    if let Some(admitted) = begun.admitted() {
-      prepared.push(admitted);
+    if let Some(movement) = begun.admitted() {
+      prepared.push(PreparedEntry::Ready(Box::new(PreparedMove {
+        slot,
+        movement,
+      })));
     }
   } else {
     *admitting = Some(begun);
@@ -2862,7 +3125,6 @@ impl GitPush {
     sent: u64,
     input: &[u8],
   ) -> Result<(), GitRefused> {
-    let _foreground = foreground_turn();
     let owed = usize::try_from(sent.saturating_sub(self.push.pack_len())).unwrap_or(usize::MAX);
     let from = input.len().saturating_sub(owed);
     let piece = input.get(from..).unwrap_or_default();
@@ -2910,7 +3172,6 @@ impl GitPush {
     settled: Vec<slates_git::receive::SettledObject>,
     admission: &mut slates_git::Admission,
   ) -> Result<(), GitRefused> {
-    let _foreground = foreground_turn();
     let mut iter = settled.into_iter();
     let admitted = within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
@@ -2954,7 +3215,6 @@ impl GitPush {
       &[u8],
     ),
   ) -> Result<(), GitRefused> {
-    let _foreground = foreground_turn();
     within_budget(state, 0, |stores| {
       let (content, store) = stores.git(self.repository).ok_or(GitRefused::NoStore)?;
       for (queued, _) in objects {
@@ -2997,7 +3257,6 @@ impl GitPush {
     state: &mut ShardState,
     objects: &[Incoming<'_>],
   ) -> Result<(), GitRefused> {
-    let _foreground = foreground_turn();
     let format = self.push.format();
     let (pack, offsets) = slates_git::pack::of_whole_placed(
       format,
@@ -3112,7 +3371,6 @@ impl SealingPush {
   /// One turn of the seal, held to `ns` of the shard's clock and a unit at least, its rows' room lent. Refused, the push
   /// and its staging are given back.
   pub(crate) fn turn(mut self, state: &mut ShardState, ns: u64) -> Result<SealTurn, GitRefused> {
-    let _foreground = foreground_turn();
     let repository = self.push.repository;
     let (push, staging) = (&mut self.push.push, &mut self.staging);
     let turned = within_budget(state, self.room, |stores| match stores.git(repository) {
@@ -3306,6 +3564,7 @@ fn lacks<'s>(content: &'s ContentStore, store: &'s GitStore) -> impl Fn(&ObjectI
 }
 
 /// Seals `push` and admits each of `moves` against the store, in order (A-614's `seal` and `admit`).
+#[cfg(test)]
 fn seal_moves(
   content: &mut ContentStore,
   store: &mut GitStore,
@@ -3321,6 +3580,7 @@ fn seal_moves(
 }
 
 /// Admits each of `moves` against the store and the sealed `push`, in order (A-614's `admit`).
+#[cfg(test)]
 fn admit_moves(
   content: &ContentStore,
   store: &GitStore,
@@ -3338,11 +3598,35 @@ fn admit_moves(
     .collect()
 }
 
+/// Seals `push` and admits each of `moves` for warm-restart replay, skipping redundant `Phase::Base`
+/// history walks because [`based_moves`] validates and installs the record's recorded bases next.
+fn seal_moves_for_replay(
+  content: &mut ContentStore,
+  store: &mut GitStore,
+  push: &mut Push,
+  moves: &[RecordedMove],
+) -> Result<Vec<Move>, GitRefused> {
+  store
+    .repository
+    .seal(content, push)
+    .and_then(|()| store.repository.stage(content, push))
+    .map_err(GitRefused::Store)?;
+  moves
+    .iter()
+    .map(|(green, _, head)| {
+      store
+        .repository
+        .admit_for_replay(content, push, *green, *head)
+        .map_err(GitRefused::Store)
+    })
+    .collect()
+}
+
 /// A replay's admitted `moves`, each made at the base its record names in place of the one the heads the replay met
-/// gave (A-850, `Repository::based`), so the store made again derives the sets and fragments the live one did. Refused
-/// [`GitRefused::Unaligned`] unless there is one base for each move, and as the store refuses a base it could not have
-/// been made at.
-fn based_moves(
+/// gave (A-850, `Repository::based_with_prior`), including intra-record bases from earlier moves `j < i` of the same
+/// batched `Record` (Wave 12-C). Refused [`GitRefused::Unaligned`] unless there is one base for each move, and as the
+/// store refuses any base it could not have been made at.
+pub(super) fn based_moves(
   content: &ContentStore,
   store: &GitStore,
   push: &Push,
@@ -3351,12 +3635,27 @@ fn based_moves(
   if moves.len() != bases.len() {
     return Err(GitRefused::Unaligned);
   }
-  moves
-    .into_iter()
-    .zip(bases)
-    .map(|(admitted, base)| store.repository.based(content, push, admitted, *base))
-    .collect::<Result<Vec<Move>, StoreRefused>>()
-    .map_err(GitRefused::Store)
+  let mut prior_by_key: HashMap<(u64, usize), ObjectId> = HashMap::with_capacity(moves.len());
+  let mut out = Vec::with_capacity(moves.len());
+  for (admitted, base) in moves.into_iter().zip(bases) {
+    let green = admitted.green();
+    let to = admitted.to();
+    let prior_entry = base.and_then(|(base_green, base_version)| {
+      let at = usize::try_from(base_version).ok()?;
+      let prior_to = *prior_by_key.get(&(base_green, at))?;
+      Some((base_green, at, prior_to))
+    });
+    let based = store
+      .repository
+      .based_with_prior(content, push, admitted, *base, prior_entry.as_slice())
+      .map_err(GitRefused::Store)?;
+    if let Some(head) = to {
+      let repo_version = store.repository.versions(green);
+      prior_by_key.entry((green, repo_version)).or_insert(head);
+    }
+    out.push(based);
+  }
+  Ok(out)
 }
 
 /// Commits `sealed` into its repository's store (module docs), once the entry that holds its record has passed the
@@ -3364,7 +3663,6 @@ fn based_moves(
 /// them, then each moved green's derived value kept. Committed, the store holds the push's objects and later records
 /// hold its moves alone. Refused, nothing of the store changed and the push still holds its objects.
 pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<(), GitRefused> {
-  let _foreground = foreground_turn();
   let repository = sealed.repository;
   // The pack the staging put in the content store, where its changeset landed on the node's store (A-767 C5).
   let landed_pack = (sealed.landed > 0)
@@ -3379,6 +3677,11 @@ pub(crate) fn commit(state: &mut ShardState, sealed: &mut SealedPush) -> Result<
       (&sealed.moves, &sealed.keyed),
     )
   })?;
+  let (_, intra_batch_hits) = take_admitted_meta(&mut sealed.prepared);
+  let _ = take_pending_slots(&mut sealed.prepared);
+  if intra_batch_hits > 0 {
+    state.count(INTRA_BATCH_BASES_HIT, intra_batch_hits);
+  }
   sealed.moves.clear();
   sealed.keyed.clear();
   sealed.objects = RecordWriter::default();
@@ -4253,7 +4556,7 @@ fn replay_push(
   if !recorded_alike(content, store, &remade, record) {
     return Err(ReplayRefused::Diverged);
   }
-  let moves = seal_moves(content, store, push, &record.moves)
+  let moves = seal_moves_for_replay(content, store, push, &record.moves)
     .and_then(|moves| based_moves(content, store, push, (moves, &record.bases)))
     .map_err(ReplayRefused::Git)?;
   commit_moves(content, store, push, (&moves, &record.moves)).map_err(ReplayRefused::Git)
@@ -5173,6 +5476,9 @@ pub(crate) const PUSH_READ_CACHE_BUDGET_MOST: &str = "git_push.read_cache_budget
 /// Counter: pack entries staged from unpack-captured `(raw_len, crc32, base)` metadata without
 /// re-reading pack headers or re-hashing raw entry bytes during sealing. Format: a counter name.
 pub(crate) const PUSH_PRECOMPUTED_ENTRY_CRCS: &str = "git_push.precomputed_entry_crcs";
+/// Counter: non-atomic batch moves whose A-850 base resolved to an earlier move staged in the same
+/// batch (Wave 12-C non-vacuity counter). Format: a counter name.
+pub(crate) const INTRA_BATCH_BASES_HIT: &str = "git_push.intra_batch_bases_hit";
 
 /// Counted most: the most bytes of its record's pack a git replay held at once while reading it from the node's store
 /// (C2 of w-git's close list, main's order of 2026-11-26: read whole, one buffer as long as the pack, a working set

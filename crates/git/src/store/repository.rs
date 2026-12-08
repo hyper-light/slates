@@ -22,6 +22,7 @@ use super::packed::{self, Base, Bases, InPack, Scratch};
 use super::positions::Positions;
 use super::push::{PackMeta, Push, PushReachability, Staged, StoredAt, stored_bytes};
 use super::rows::{self, ObjectRow};
+use admitting::{StagedBase, StagedPeeled};
 use reach::Sets;
 
 // Objects by an abbreviated name (A-640 part 4), a child of this module so it reads the index kept here.
@@ -288,6 +289,8 @@ pub struct StoreCounters {
   pub remade: u64,
   /// Of those, the ones that started from another green's set.
   pub bases_found: u64,
+  /// Of those, the ones that matched an earlier move staged in the same non-atomic batch (Wave 12-C).
+  pub intra_batch_bases_hit: u64,
   /// Commits a create's or a rewrite's search back for its base met at its admission and passed (A-850): the search's
   /// non-vacuity counter, which grows with a push's history, not with its tags times its history.
   pub base_searched: u64,
@@ -573,8 +576,8 @@ enum Reach {
   /// A create or a rewrite, admitted with no walk (A-614 amended, main's ruling (A) of 2026-11-21: a create walked
   /// everything its head reached that no green's head did, so git/git's whole history, its 1,027 refs mostly tags at old
   /// commits, was decided in time about refs times history): its set the closure of its head, derived on first read,
-  /// from `from` (a green and its version whose head is the move's own head, found with no walk) when one is.
-  Remade { from: Option<(u64, usize)> },
+  /// from `from` (a committed version or an intra-batch staged slot resolved before commit) when one is.
+  Remade { from: Option<StagedBase> },
   /// A delete: nothing reached.
   Emptied,
 }
@@ -614,14 +617,27 @@ impl Move {
     self.to
   }
 
+  /// The commit `to` peels to, where it peels to one (A-850).
+  pub fn peeled(&self) -> Option<ObjectId> {
+    self.peeled
+  }
+
+  /// The raw staged base recorded on this move when remade (`Committed` or unresolved `Pending`).
+  pub fn staged_base(&self) -> Option<StagedBase> {
+    match self.reach {
+      Reach::Remade { from } => from,
+      _ => None,
+    }
+  }
+
   /// The version it was made at (A-850): for a create or a rewrite admitted with no walk, the green and its version
   /// whose head is the move's own head or the commit its tags peel to, found at its admission, which its sets are
   /// relative to and which a push's record names so that a replay takes the same ([`Repository::based`]); none for any
-  /// other move.
+  /// other move or an unresolved intra-batch pending slot.
   pub fn base(&self) -> Option<(u64, u64)> {
     match self.reach {
       Reach::Remade {
-        from: Some((green, version)),
+        from: Some(StagedBase::Committed(green, version)),
       } => Some((green, to_u64(version))),
       _ => None,
     }
@@ -632,6 +648,26 @@ impl Move {
   pub fn of_green(mut self, green: u64) -> Move {
     self.green = green;
     self
+  }
+
+  /// Resolves an intra-batch [`StagedBase::Pending`] base to its real committed `(green, version)`
+  /// once the surviving batch's greens are assigned (Wave 12-C).
+  pub fn resolve_pending_base(mut self, (green, version): (u64, usize)) -> Move {
+    if let Reach::Remade {
+      from: from @ Some(StagedBase::Pending(_)),
+    } = &mut self.reach
+    {
+      *from = Some(StagedBase::Committed(green, version));
+    }
+    self
+  }
+
+  /// Restores the original [`StagedBase`] onto a remade move when rolling back an uncommitted
+  /// batch so failed-batch minted green ids never remain in prepared moves.
+  pub fn restore_staged_base(&mut self, base: Option<StagedBase>) {
+    if let Reach::Remade { from } = &mut self.reach {
+      *from = base;
+    }
   }
 }
 
@@ -2129,6 +2165,42 @@ impl Repository {
     green: u64,
     to: Option<ObjectId>,
   ) -> Result<Move, StoreRefused> {
+    self.admit_inner(store, push, (green, to), None, false)
+  }
+
+  /// [`Repository::admit`] with intra-batch `staged_peeled` visibility (Wave 12-C).
+  pub fn admit_with_staged(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    green: u64,
+    to: Option<ObjectId>,
+    staged_peeled: &StagedPeeled,
+  ) -> Result<Move, StoreRefused> {
+    self.admit_inner(store, push, (green, to), Some(staged_peeled), false)
+  }
+
+  /// [`Repository::admit`] for warm-restart replay where [`Self::based_with_prior`] supplies each
+  /// remade move's recorded base, skipping redundant `Phase::Base` history walks.
+  pub fn admit_for_replay(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    green: u64,
+    to: Option<ObjectId>,
+  ) -> Result<Move, StoreRefused> {
+    self.admit_inner(store, push, (green, to), None, true)
+  }
+
+  /// Shared synchronous admission helper over [`Self::admitting_with_staged`] / [`Self::admitting`].
+  fn admit_inner(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    (green, to): (u64, Option<ObjectId>),
+    staged_peeled: Option<&StagedPeeled>,
+    for_replay: bool,
+  ) -> Result<Move, StoreRefused> {
     self.same_format(push)?;
     if !push.is_sealed() {
       return Err(StoreRefused::Unsealed);
@@ -2145,17 +2217,30 @@ impl Repository {
         reach: Reach::Emptied,
       });
     };
-    let mut admitting = self.admitting(store, push, green, to)?;
+    let mut admitting = match (for_replay, staged_peeled) {
+      (true, _) => self.admitting_for_replay(store, push, green, to)?,
+      (false, Some(staged)) => self.admitting_with_staged(store, push, green, to, staged)?,
+      (false, None) => self.admitting(store, push, green, to)?,
+    };
+    if let Some(done) = admitting.admitted() {
+      return Ok(done);
+    }
     let mut clock = staging::Unbounded;
-    while !self.admit_turn(
-      store,
-      push,
-      &mut admitting,
-      Quantum {
+    loop {
+      let quantum = Quantum {
         clock: &mut clock,
         ns: u64::MAX,
-      },
-    )? {}
+      };
+      let finished = match staged_peeled {
+        Some(staged) => {
+          self.admit_turn_with_staged(store, push, &mut admitting, staged, quantum)?
+        }
+        None => self.admit_turn(store, push, &mut admitting, quantum)?,
+      };
+      if finished {
+        break;
+      }
+    }
     admitting.admitted().ok_or(StoreRefused::Unsealed)
   }
 
@@ -2178,8 +2263,23 @@ impl Repository {
     &self,
     store: &ContentStore,
     push: &Push,
+    movement: Move,
+    base: Option<(u64, u64)>,
+  ) -> Result<Move, StoreRefused> {
+    self.based_with_prior(store, push, movement, base, &[])
+  }
+
+  /// [`Repository::based`] accepting earlier moves `prior_moves` (`j < i` of the same durable
+  /// `Record`, each `(green, repo_version, head_id)`) so batched intra-record tag bases replay
+  /// identically with the same generation-monotonicity check (`base_commit == commit ||
+  /// gen(base_commit) < gen(commit)`).
+  pub fn based_with_prior(
+    &self,
+    store: &ContentStore,
+    push: &Push,
     mut movement: Move,
     base: Option<(u64, u64)>,
+    prior_moves: &[(u64, usize, ObjectId)],
   ) -> Result<Move, StoreRefused> {
     let to = movement.to;
     let Reach::Remade { from } = &mut movement.reach else {
@@ -2194,22 +2294,10 @@ impl Repository {
     };
     let refused = StoreRefused::Base { green, version };
     let at = usize::try_from(version).map_err(|_| refused)?;
-    // The moving green's own versions are all made before the move: any is a base its search back may meet.
-    let head = self
-      .chains
-      .get(&green)
-      .and_then(|chain| chain.versions.get(at))
-      .and_then(|made_at| made_at.head)
-      .ok_or(refused)?;
     let to = to.ok_or(refused)?;
-    let at_head = matches!(self.locate(store, push, &to), Some(Place::Indexed { row, .. }) if row.position == head);
-    if !at_head {
-      let base_commit = self
-        .id_at(store, head)
-        .map(|id| self.peel(store, push, id))
-        .transpose()?
-        .flatten()
-        .ok_or(refused)?;
+    let base_head = self.resolve_based_head(store, push, (green, at, to), prior_moves, refused)?;
+    if let Some(base_head_id) = base_head {
+      let base_commit = self.peel(store, push, base_head_id)?.ok_or(refused)?;
       let commit = self.peel(store, push, to)?.ok_or(refused)?;
       if base_commit != commit
         && self.generation(store, push, &base_commit)? >= self.generation(store, push, &commit)?
@@ -2217,8 +2305,46 @@ impl Repository {
         return Err(refused);
       }
     }
-    *from = Some((green, at));
+    *from = Some(StagedBase::Committed(green, at));
     Ok(movement)
+  }
+
+  /// Resolves the object id headed by `(green, at)` in committed chains or `prior_moves` (`j < i`);
+  /// returns `Ok(None)` when `to` already matches the exact head object/position so no peel is needed.
+  fn resolve_based_head(
+    &self,
+    store: &ContentStore,
+    push: &Push,
+    (green, at, to): (u64, usize, ObjectId),
+    prior_moves: &[(u64, usize, ObjectId)],
+    refused: StoreRefused,
+  ) -> Result<Option<ObjectId>, StoreRefused> {
+    // The moving green's own versions are all made before the move: any is a base its search back may meet.
+    if let Some(made_at) = self
+      .chains
+      .get(&green)
+      .and_then(|chain| chain.versions.get(at))
+    {
+      let head = made_at.head.ok_or(refused)?;
+      let at_head = matches!(
+        self.locate(store, push, &to),
+        Some(Place::Indexed { row, .. }) if row.position == head
+      );
+      if at_head {
+        return Ok(None);
+      }
+      return Ok(Some(self.id_at(store, head).ok_or(refused)?));
+    }
+    let (_, _, prior_to) = prior_moves
+      .iter()
+      .rev()
+      .copied()
+      .find(|&(prior_green, prior_version, _)| prior_green == green && prior_version == at)
+      .ok_or(refused)?;
+    if prior_to == to {
+      return Ok(None);
+    }
+    Ok(Some(prior_to))
   }
 
   /// Commits `push` and `moves` once the verdict accepts them: a position and rows for each object new to the
@@ -2565,7 +2691,8 @@ impl Repository {
     }
   }
 
-  /// Every move's green is where it was when the move was admitted, and no green is moved twice.
+  /// Every move's green is where it was when the move was admitted, no green is moved twice, and
+  /// no move still carries an unresolved intra-batch [`StagedBase::Pending`] base.
   fn check_moves(&self, moves: &[Move]) -> Result<(), StoreRefused> {
     let mut moved: BTreeSet<u64> = BTreeSet::new();
     for movement in moves {
@@ -2573,6 +2700,15 @@ impl Repository {
       if now != movement.from || !moved.insert(movement.green) {
         return Err(StoreRefused::Moved {
           green: movement.green,
+        });
+      }
+      if let Reach::Remade {
+        from: Some(StagedBase::Pending(slot)),
+      } = movement.reach
+      {
+        return Err(StoreRefused::Base {
+          green: movement.green,
+          version: slot,
         });
       }
     }
@@ -2895,7 +3031,7 @@ impl Repository {
         green: movement.green,
         from: movement.from,
         head,
-        followed: followed(&movement.reach),
+        followed: followed(&movement.reach, movement.green)?,
         sets,
       });
     }
@@ -2957,6 +3093,15 @@ impl Repository {
       .chains
       .get(&green)
       .map_or(0, |chain| chain.versions.len())
+  }
+
+  /// The recorded A-850 base `(green, version)` that `green`'s `version` follows from when remade,
+  /// or `None` for non-remade or unbased versions.
+  pub fn version_base(&self, green: u64, version: usize) -> Option<(u64, usize)> {
+    match self.chains.get(&green)?.versions.get(version)?.followed {
+      Followed::Remade { base } => base,
+      Followed::Grown | Followed::Emptied => None,
+    }
   }
 
   /// D(k): what `green`'s version `version` brought, as positions, read from the version's value (A-647 part 3).
@@ -3445,12 +3590,24 @@ fn give_back(store: &mut ContentStore, values: &[ContentId]) -> Result<(), Store
   first
 }
 
-/// What a version records of its move's [`Reach`].
-fn followed(reach: &Reach) -> Followed {
+/// What a version records of its move's [`Reach`]; refuses any unresolved intra-batch
+/// [`StagedBase::Pending`] base before it can enter `Version.followed`.
+fn followed(reach: &Reach, green: u64) -> Result<Followed, StoreRefused> {
   match reach {
-    Reach::Grown | Reach::GrownUnwalked => Followed::Grown,
-    Reach::Remade { from } => Followed::Remade { base: *from },
-    Reach::Emptied => Followed::Emptied,
+    Reach::Grown | Reach::GrownUnwalked => Ok(Followed::Grown),
+    Reach::Remade { from: None } => Ok(Followed::Remade { base: None }),
+    Reach::Remade {
+      from: Some(StagedBase::Committed(base_green, version)),
+    } => Ok(Followed::Remade {
+      base: Some((*base_green, *version)),
+    }),
+    Reach::Remade {
+      from: Some(StagedBase::Pending(slot)),
+    } => Err(StoreRefused::Base {
+      green,
+      version: *slot,
+    }),
+    Reach::Emptied => Ok(Followed::Emptied),
   }
 }
 
