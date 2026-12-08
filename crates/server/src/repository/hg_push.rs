@@ -8009,18 +8009,6 @@ impl Drop for SizingGuard {
   }
 }
 
-/// Upper-bound `ContentStore` room needed to size `landed` via [`slates_hg::index::HgIndex::sized_charge`].
-fn sized_room_for(landed: &[slates_hg::push::sized::Landed]) -> u64 {
-  let logs: BTreeSet<&[u8]> = landed.iter().map(|rev| rev.path.as_slice()).collect();
-  let path_bytes = logs
-    .iter()
-    .map(|path| u64::try_from(path.len()).unwrap_or(u64::MAX))
-    .fold(0_u64, u64::saturating_add);
-  let revisions = u64::try_from(landed.len()).unwrap_or(u64::MAX);
-  let log_count = u64::try_from(logs.len()).unwrap_or(u64::MAX);
-  slates_hg::index::HgIndex::sized_charge(revisions, (log_count, path_bytes))
-}
-
 /// Takes `forked`'s segment-noted and unsegmented revisions for cooperative sizing, counting
 /// `SIZED_REFUSED` once on raw compression failure so synchronous `hg_sized::size_fork` does not
 /// retry or double-count.
@@ -8081,11 +8069,11 @@ async fn size_fork_sliced(repository: RepositoryId, forked: &mut Forked) -> Opti
   if landed.is_empty() {
     return Some(());
   }
-  let room = sized_room_for(&landed);
   let costs = vcs_store::TurnCosts::default();
   let mut guard = SizingGuard(Some(slates_hg::push::sized::SizedStager::new()));
   loop {
     let stager = guard.0.as_mut()?;
+    let room = stager.room_needed();
     let stepped = size_fork_turn(stager, forked, &landed, room, &costs)?;
     match stepped {
       Some(Ok(slates_hg::push::sized::SizeStep::More)) => {

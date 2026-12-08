@@ -21,15 +21,15 @@
 use core::ops::Range;
 use std::collections::{BTreeMap, VecDeque};
 
-use slates_vcs::index::{SortedRunBuilder, held_bytes_per_row};
+use slates_vcs::index::{SortedRunBuilder, TAIL_SLOT_BYTES};
 use slates_vcs::table::{TABLE_FRAME_BYTES, body_len, row_len};
 use slates_vcs::{ContentRefused, ContentStore, IndexRefused, NewRow, TableRefused};
 
 use super::intake::{CHANGELOG_PATH, KeptText, MANIFEST_PATH};
 use crate::Node;
 use crate::index::{
-  ChunkSpan, HgIndex, KeptSnapshot, Log, Placed, PlannedSizedLog, REV_BYTES, Refused,
-  SIZED_BODY_BYTES, SIZED_KEY_BYTES, ToSize, chunk_len_of,
+  BeginSizedLog, ChunkSpan, ExistingSizedScan, HgIndex, KeptSnapshot, Log, Placed, PlannedSizedLog,
+  REV_BYTES, Refused, SIZED_BODY_BYTES, SIZED_KEY_BYTES, ToSize, chunk_len_of,
 };
 
 /// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
@@ -261,10 +261,16 @@ impl TurnPace {
   /// Samples `clock`, adapts `stride` / `flush_ns`, and returns `true` when this turn should yield.
   fn check(&mut self, clock: &mut dyn FnMut() -> u64, outcome: BatchOutcome) -> bool {
     self.worked = true;
-    if matches!(outcome, BatchOutcome::Transitioned | BatchOutcome::Ended) {
+    if matches!(
+      outcome,
+      BatchOutcome::Transitioned | BatchOutcome::GroupingDone | BatchOutcome::Ended
+    ) {
       self.stride = 1;
     }
-    if matches!(outcome, BatchOutcome::YieldForFlush) {
+    if matches!(
+      outcome,
+      BatchOutcome::YieldForFlush | BatchOutcome::GroupingDone
+    ) {
       return true;
     }
     let now = clock();
@@ -286,7 +292,9 @@ impl TurnPace {
       }
       BatchOutcome::FilterChunk => {}
       BatchOutcome::Transitioned => return now >= self.transition_cap,
-      BatchOutcome::YieldForFlush | BatchOutcome::Ended => return true,
+      BatchOutcome::YieldForFlush | BatchOutcome::GroupingDone | BatchOutcome::Ended => {
+        return true;
+      }
     }
     false
   }
@@ -323,6 +331,8 @@ enum BatchOutcome {
   YieldForFlush,
   /// Pre-warmed one bounded `store.window()` chunk of table 0's `KeyFilter` while more remain.
   FilterChunk,
+  /// Completed `Step::Grouping`; yields so callers can drop `landed` and lend `room_needed()`.
+  GroupingDone,
   /// Completed a phase transition or final filter-prep chunk.
   Transitioned,
   /// Reached [`Step::Done`] or [`Step::Ended`].
@@ -366,10 +376,20 @@ fn check_pre_flush(
   Ok(PreFlush::Push)
 }
 
+/// In-progress cooperative span scan for one already-numbered log (`!numbered`) during
+/// `Step::Planning` (R9).
+#[derive(Debug)]
+struct ActiveLogScan {
+  path: Vec<u8>,
+  lengths: Vec<u32>,
+  scan: ExistingSizedScan,
+}
+
 /// Accumulated state while validating logs in canonical path order (`Step::Planning`).
 #[derive(Debug)]
 struct PlanningState {
   remaining: VecDeque<(Vec<u8>, GroupedLog)>,
+  active_scan: Option<ActiveLogScan>,
   planned: Vec<PlannedLog>,
   x_rows: Vec<(Vec<u8>, u32)>,
   next_kept: KeptSnapshot,
@@ -378,19 +398,111 @@ struct PlanningState {
   fresh_s_rows: u64,
 }
 
+/// Exact `ContentStore` tail charge for a zero-content row, matching `Index::tail_cost`
+/// (`key_len + body_len(0, payload_len) + TAIL_SLOT_BYTES`).
+fn row_tail_charge(key_len: usize, payload_len: usize) -> Option<u64> {
+  let body = body_len(0, payload_len)?;
+  let bytes = key_len.checked_add(body)?.checked_add(TAIL_SLOT_BYTES)?;
+  u64::try_from(bytes).ok()
+}
+
+/// Staged single-window `b'S'` + `b'X'` rows buffered across cooperative turns and committed
+/// atomically via `HgIndex::insert_sized_tail_batch` in `Step::Sealing`.
+///
+/// Each staged row charges its exact `tail_cost` to `ContentStore` without mutating `HgIndex`,
+/// matching `SortedRunBuilder`'s `buffered_charged` discipline so `abort` or any mid-stream refusal
+/// discharges cleanly with zero index mutation.
+#[derive(Debug, Default)]
+struct TailBatch {
+  keys: Vec<u8>,
+  payloads: Vec<u8>,
+  spans: Vec<(usize, usize)>,
+  charged: u64,
+}
+
+impl TailBatch {
+  /// Reserves flat staging buffers for `expected_rows` staged tail rows.
+  fn with_capacity(expected_rows: u64) -> Self {
+    let rows = usize::try_from(expected_rows).unwrap_or(0);
+    Self {
+      keys: Vec::new(),
+      payloads: Vec::new(),
+      spans: Vec::with_capacity(rows),
+      charged: 0,
+    }
+  }
+
+  /// Stages one `(key, payload)` row and charges its exact `tail_cost` to `store`.
+  fn push(&mut self, store: &mut ContentStore, key: &[u8], payload: &[u8]) -> Result<(), Refused> {
+    let charge = row_tail_charge(key.len(), payload.len())
+      .ok_or(IndexRefused::Table(TableRefused::TooLarge))?;
+    store.charge(charge).map_err(IndexRefused::from)?;
+    self.keys.extend_from_slice(key);
+    self.payloads.extend_from_slice(payload);
+    self.spans.push((self.keys.len(), self.payloads.len()));
+    self.charged = self.charged.saturating_add(charge);
+    Ok(())
+  }
+
+  /// Discharges every staged byte from `store` and drops the buffered rows.
+  fn abort(mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
+    let charged = core::mem::take(&mut self.charged);
+    if charged > 0 {
+      store.discharge(charged)?;
+    }
+    Ok(())
+  }
+
+  /// Discharges staged reservation bytes and commits every staged row atomically into `index`.
+  fn commit_into(
+    &mut self,
+    index: &mut HgIndex,
+    store: &mut ContentStore,
+    kept: KeptSnapshot,
+    any_sized: bool,
+  ) -> Result<(), Refused> {
+    let mut rows = Vec::with_capacity(self.spans.len());
+    let mut key_start = 0_usize;
+    let mut payload_start = 0_usize;
+    for &(key_end, payload_end) in &self.spans {
+      let key = self
+        .keys
+        .get(key_start..key_end)
+        .ok_or(IndexRefused::Table(TableRefused::TooLarge))?;
+      let payload = self
+        .payloads
+        .get(payload_start..payload_end)
+        .ok_or(IndexRefused::Table(TableRefused::TooLarge))?;
+      rows.push(NewRow {
+        key,
+        contents: &[],
+        payload,
+      });
+      key_start = key_end;
+      payload_start = payload_end;
+    }
+    let charged = core::mem::take(&mut self.charged);
+    if charged > 0 {
+      store.discharge(charged).map_err(IndexRefused::from)?;
+    }
+    index.insert_sized_tail_batch(store, &rows, kept, any_sized)
+  }
+}
+
 /// Destination for validated fresh `b'S'` and `b'X'` rows, derived from `Index::seal_due`'s
 /// exact table-window boundary (`TABLE_FRAME_BYTES + encoded_batch_bytes > store.window()`).
 ///
 /// Multi-table batches (`> store.window()`) stream through one [`SortedRunBuilder`], avoiding
 /// dozens of unmerged single-table runs on bulk pushes. Single-window batches (`<= store.window()`,
-/// such as small imports or single-commit incremental pushes) write directly into `HgIndex`'s
-/// in-memory tail so hot rows stay in RAM with zero extra runs.
+/// such as small imports or single-commit incremental pushes) stage into [`TailBatch`] and commit
+/// atomically into `HgIndex`'s in-memory tail in `Step::Sealing` so hot rows stay in RAM with zero
+/// extra runs and zero partial-failure mutation.
 #[derive(Debug)]
 enum SizedTarget {
   /// Multi-table batch streamed into one sorted run with pre-warmed `KeyFilter`.
   Sorted(Box<SortedRunBuilder>),
-  /// Single-window batch written into `HgIndex`'s in-memory tail.
-  Tail,
+  /// Single-window batch staged in memory and committed atomically in `Step::Sealing`.
+  Tail(TailBatch),
 }
 
 impl SizedTarget {
@@ -399,15 +511,15 @@ impl SizedTarget {
   fn flushed_tables(&self) -> u64 {
     match self {
       Self::Sorted(builder) => builder.flushed_tables(),
-      Self::Tail => 0,
+      Self::Tail(_) => 0,
     }
   }
 
-  /// Releases any in-flight `SortedRunBuilder` tables and charges from `store`.
+  /// Releases any in-flight tables or staged tail charges from `store`.
   fn abort(self, store: &mut ContentStore) -> Result<(), IndexRefused> {
     match self {
       Self::Sorted(builder) => builder.abort(store),
-      Self::Tail => Ok(()),
+      Self::Tail(batch) => batch.abort(store),
     }
   }
 }
@@ -438,7 +550,7 @@ struct NumberRowsState {
   any_sized: bool,
 }
 
-/// Finalization state attaching the finished sorted run or committing the in-memory tail.
+/// Finalization state attaching the finished sorted run or committing the staged tail batch.
 #[derive(Debug)]
 struct SealingState {
   target: SizedTarget,
@@ -447,7 +559,8 @@ struct SealingState {
   any_sized: bool,
 }
 
-/// Explicit state machine for cooperative bulk sizing through one [`SortedRunBuilder`].
+/// Explicit state machine for cooperative bulk sizing through one [`SortedRunBuilder`] or atomic
+/// single-window [`TailBatch`].
 #[derive(Debug)]
 enum Step {
   /// Resolving revision numbers from `landed` and grouping by path with an active-log fast cursor.
@@ -455,32 +568,37 @@ enum Step {
     at: usize,
     logs: BTreeMap<Vec<u8>, GroupedLog>,
     active: Option<(Vec<u8>, GroupedLog)>,
+    unique_logs: u64,
+    path_bytes: u64,
   },
   /// Validating each grouped log in canonical path order and accumulating `KeptRendered` totals.
   Planning(PlanningState),
-  /// Pass 1: streaming fresh `b'S'` rows in ascending `(number, rev)` order into `builder`.
+  /// Pass 1: streaming fresh `b'S'` rows in ascending `(number, rev)` order into `target`.
   SizedRows(SizedRowsState),
-  /// Pass 2: streaming fresh `b'X'` log-number rows in ascending key order into `builder`.
+  /// Pass 2: streaming fresh `b'X'` log-number rows in ascending key order into `target`.
   NumberRows(NumberRowsState),
-  /// Pass 3: pre-warming table 0's `KeyFilter` if needed and calling `builder.finish_into`.
+  /// Pass 3: pre-warming table 0's `KeyFilter` if needed and committing `target` atomically.
   Sealing(SealingState),
   /// Finished successfully; holds the final [`Kept`] summary.
   Done(Kept),
-  /// Aborted or already consumed.
-  Ended,
+  /// Aborted or failed; retains the triggering refusal so re-polling never livelocks.
+  Ended(Option<Refused>),
 }
 
-/// Cooperative multi-turn bulk sizer backed by one [`SortedRunBuilder`] (module docs).
+/// Cooperative multi-turn bulk sizer backed by one [`SortedRunBuilder`] or atomic [`TailBatch`]
+/// (module docs).
 ///
 /// Streams all fresh `b'S'` and `b'X'` rows for a landing into one sorted run with pre-warmed
-/// `KeyFilter`s under cooperative R9 turn pacing. On any refusal inside [`Self::step_turn`], the
-/// in-flight builder is aborted automatically; callers dropping an unfinished stager mid-stream must
-/// call [`Self::abort`] to release any flushed tables and charges from `ContentStore`.
+/// `KeyFilter`s (or stages single-window batches for atomic tail insertion) under cooperative R9
+/// turn pacing. On any refusal inside [`Self::step_turn`], the in-flight target is aborted
+/// automatically; callers dropping an unfinished stager mid-stream must call [`Self::abort`] to
+/// release any flushed tables and charges from `ContentStore`.
 #[derive(Debug)]
 pub struct SizedStager {
   step: Step,
   stride: usize,
   flush_ns: u64,
+  room_needed: u64,
 }
 
 impl Default for SizedStager {
@@ -497,9 +615,12 @@ impl SizedStager {
         at: 0,
         logs: BTreeMap::new(),
         active: None,
+        unique_logs: 0,
+        path_bytes: 0,
       },
       stride: 1,
       flush_ns: 0,
+      room_needed: 0,
     }
   }
 
@@ -507,6 +628,12 @@ impl SizedStager {
   /// their `Vec<Landed>` immediately to free RAM before table flushes).
   pub fn is_past_grouping(&self) -> bool {
     !matches!(self.step, Step::Grouping { .. })
+  }
+
+  /// Upper-bound `ContentStore` room needed for the remaining sizing work (`0` during read-only
+  /// `Grouping`, `Done`, and `Ended`; exact [`HgIndex::sized_charge`] once `Grouping` completes).
+  pub fn room_needed(&self) -> u64 {
+    self.room_needed
   }
 
   /// Number of immutable tables already flushed by the in-flight [`SortedRunBuilder`].
@@ -522,12 +649,12 @@ impl SizedStager {
 
   /// Advances bulk sizing for one cooperatively paced turn up to `quantum_ns` on `clock`.
   ///
-  /// On any `Err`, aborts any in-flight [`SortedRunBuilder`] immediately so `store` and `index`
-  /// remain leak-free and consistent.
+  /// On any `Err`, aborts any in-flight target immediately so `store` and `index` remain leak-free
+  /// and unchanged; subsequent calls after an `Err` return the saved typed refusal immediately.
   ///
   /// # Errors
-  /// [`Refused::SizedOutOfOrder`], [`Refused::RenderedOverflow`], [`Refused::LogFull`], or the
-  /// shared index's refusal.
+  /// [`Refused::SizedOutOfOrder`], [`Refused::RenderedOverflow`], [`Refused::LogFull`],
+  /// [`Refused::Unsizable`], or the shared index's refusal.
   pub fn step_turn(
     &mut self,
     index: &mut HgIndex,
@@ -536,8 +663,12 @@ impl SizedStager {
     quantum_ns: u64,
     clock: &mut dyn FnMut() -> u64,
   ) -> Result<SizeStep, Refused> {
-    if let Step::Done(kept) = self.step {
-      return Ok(SizeStep::Done(kept));
+    match &self.step {
+      Step::Done(kept) => return Ok(SizeStep::Done(*kept)),
+      Step::Ended(refused) => {
+        return Err(refused.clone().unwrap_or(Refused::Unsizable { rev: 0 }));
+      }
+      _ => {}
     }
     let start = clock();
     let deadline = start.saturating_add(quantum_ns);
@@ -546,7 +677,7 @@ impl SizedStager {
       let outcome = match self.step_batch(index, store, landed, (pace.stride, pace.allow_flush())) {
         Ok(outcome) => outcome,
         Err(refused) => {
-          let _ = self.abort_builder(store);
+          let _ = self.abort_builder(store, Some(refused.clone()));
           return Err(refused);
         }
       };
@@ -564,17 +695,22 @@ impl SizedStager {
     }
   }
 
-  /// Releases any tables and budget charges held by an in-flight [`SortedRunBuilder`].
+  /// Releases any tables and budget charges held by an in-flight target.
   ///
   /// # Errors
   /// The first [`IndexRefused`] encountered while releasing holds or discharging budget.
   pub fn abort(mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
-    self.abort_builder(store)
+    self.abort_builder(store, None)
   }
 
-  /// Transitions `self.step` to [`Step::Ended`] and aborts any owned [`SortedRunBuilder`].
-  fn abort_builder(&mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
-    match core::mem::replace(&mut self.step, Step::Ended) {
+  /// Transitions `self.step` to [`Step::Ended`] and aborts any owned target.
+  fn abort_builder(
+    &mut self,
+    store: &mut ContentStore,
+    refused: Option<Refused>,
+  ) -> Result<(), IndexRefused> {
+    self.room_needed = 0;
+    match core::mem::replace(&mut self.step, Step::Ended(refused)) {
       Step::SizedRows(state) => state.target.abort(store),
       Step::NumberRows(state) => state.target.abort(store),
       Step::Sealing(state) => state.target.abort(store),
@@ -593,15 +729,16 @@ impl SizedStager {
     match &mut self.step {
       Step::Grouping { .. } => self.step_grouping(index, store, landed, stride),
       Step::Planning(_) => self.step_planning(index, store, stride),
-      Step::SizedRows(_) => self.step_sized_rows(index, store, (stride, allow_flush)),
-      Step::NumberRows(_) => self.step_number_rows(index, store, (stride, allow_flush)),
+      Step::SizedRows(_) => self.step_sized_rows(store, (stride, allow_flush)),
+      Step::NumberRows(_) => self.step_number_rows(store, (stride, allow_flush)),
       Step::Sealing(_) => self.step_sealing(index, store, allow_flush),
-      Step::Done(_) | Step::Ended => Ok(BatchOutcome::Ended),
+      Step::Done(_) | Step::Ended(_) => Ok(BatchOutcome::Ended),
     }
   }
 
   /// Resolves up to `stride` entries of `landed` into per-path buckets; transitions to `Planning`
-  /// once all entries are grouped.
+  /// and computes `self.room_needed` once all entries are grouped, yielding `GroupingDone` so
+  /// async callers can drop `landed` and lend `room_needed()` before mutating `store`.
   fn step_grouping(
     &mut self,
     index: &HgIndex,
@@ -609,7 +746,14 @@ impl SizedStager {
     landed: &[Landed],
     stride: usize,
   ) -> Result<BatchOutcome, Refused> {
-    let Step::Grouping { at, logs, active } = &mut self.step else {
+    let Step::Grouping {
+      at,
+      logs,
+      active,
+      unique_logs,
+      path_bytes,
+    } = &mut self.step
+    else {
       return Ok(BatchOutcome::Ended);
     };
     let end = at.saturating_add(stride).min(landed.len());
@@ -622,7 +766,7 @@ impl SizedStager {
       let rev = index
         .rev(store, log, &revision.node)
         .ok_or(Refused::SizedOutOfOrder { rev: 0 })?;
-      push_grouped(logs, active, rev, revision);
+      push_grouped(logs, active, (unique_logs, path_bytes), rev, revision);
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
     }
@@ -630,9 +774,12 @@ impl SizedStager {
       return Ok(BatchOutcome::Worked(ran));
     }
     flush_active_group(logs, active);
+    let revisions = u64::try_from(*at).unwrap_or(u64::MAX);
+    self.room_needed = HgIndex::sized_charge(revisions, (*unique_logs, *path_bytes));
     let remaining: VecDeque<(Vec<u8>, GroupedLog)> = core::mem::take(logs).into_iter().collect();
     self.step = Step::Planning(PlanningState {
       remaining,
+      active_scan: None,
       planned: Vec::new(),
       x_rows: Vec::new(),
       next_kept: index.kept_snapshot(),
@@ -640,11 +787,12 @@ impl SizedStager {
       any_sized: false,
       fresh_s_rows: 0,
     });
-    Ok(BatchOutcome::Transitioned)
+    Ok(BatchOutcome::GroupingDone)
   }
 
-  /// Validates up to `stride` grouped logs in canonical path order; transitions to `SizedRows`,
-  /// `NumberRows`, or `Done` once every log has been planned.
+  /// Validates grouped logs in canonical path order, slicing already-numbered log span scans
+  /// across `stride` units; transitions to `SizedRows`, `NumberRows`, or `Done` once every log
+  /// has been planned.
   fn step_planning(
     &mut self,
     index: &mut HgIndex,
@@ -656,31 +804,35 @@ impl SizedStager {
     };
     let mut ran = 0_usize;
     while ran < stride {
+      if state.active_scan.is_some() {
+        let budget = stride.saturating_sub(ran);
+        ran = ran.saturating_add(advance_active_scan(index, store, state, budget)?);
+        continue;
+      }
       let Some((path, grouped)) = state.remaining.pop_front() else {
         break;
       };
-      plan_one_log(index, store, state, &path, grouped)?;
+      start_plan_log(index, store, state, path, grouped)?;
       ran = ran.saturating_add(1);
     }
-    if !state.remaining.is_empty() {
+    if !state.remaining.is_empty() || state.active_scan.is_some() {
       return Ok(BatchOutcome::Worked(ran));
     }
-    let Step::Planning(done) = core::mem::replace(&mut self.step, Step::Ended) else {
+    let Step::Planning(done) = core::mem::replace(&mut self.step, Step::Ended(None)) else {
       return Ok(BatchOutcome::Ended);
     };
     self.step = finish_planning(index, store, done)?;
-    Ok(if matches!(self.step, Step::Done(_)) {
-      BatchOutcome::Ended
-    } else {
-      BatchOutcome::Transitioned
-    })
+    if matches!(self.step, Step::Done(_)) {
+      self.room_needed = 0;
+      return Ok(BatchOutcome::Ended);
+    }
+    Ok(BatchOutcome::Transitioned)
   }
 
   /// Streams up to `stride` fresh `b'S'` rows into the active target with pre-flush pacing and
   /// cooperative table-0 `KeyFilter` pre-warming.
   fn step_sized_rows(
     &mut self,
-    index: &mut HgIndex,
     store: &mut ContentStore,
     (stride, allow_flush): (usize, bool),
   ) -> Result<BatchOutcome, Refused> {
@@ -689,7 +841,7 @@ impl SizedStager {
     };
     let mut ran = 0_usize;
     while ran < stride {
-      let Some(outcome) = push_next_sized_row((index, store), state, (ran, allow_flush))? else {
+      let Some(outcome) = push_next_sized_row(store, state, (ran, allow_flush))? else {
         break;
       };
       match outcome {
@@ -701,7 +853,7 @@ impl SizedStager {
     if state.log_at < state.s_order.len() {
       return Ok(BatchOutcome::Worked(ran));
     }
-    let Step::SizedRows(done) = core::mem::replace(&mut self.step, Step::Ended) else {
+    let Step::SizedRows(done) = core::mem::replace(&mut self.step, Step::Ended(None)) else {
       return Ok(BatchOutcome::Ended);
     };
     self.step = if done.x_rows.is_empty() {
@@ -727,7 +879,6 @@ impl SizedStager {
   /// Streams up to `stride` fresh `b'X'` log-number rows into the active target with pre-flush pacing.
   fn step_number_rows(
     &mut self,
-    index: &mut HgIndex,
     store: &mut ContentStore,
     (stride, allow_flush): (usize, bool),
   ) -> Result<BatchOutcome, Refused> {
@@ -740,12 +891,7 @@ impl SizedStager {
         break;
       };
       let body = number.to_be_bytes();
-      match push_target_row(
-        &mut state.target,
-        (index, store),
-        (key, &body),
-        (ran, allow_flush),
-      )? {
+      match push_target_row(&mut state.target, store, (key, &body), (ran, allow_flush))? {
         RowStep::Pushed => {
           state.at = state.at.saturating_add(1);
           ran = ran.saturating_add(1);
@@ -760,7 +906,7 @@ impl SizedStager {
     if state.at < state.x_rows.len() {
       return Ok(BatchOutcome::Worked(ran));
     }
-    let Step::NumberRows(done) = core::mem::replace(&mut self.step, Step::Ended) else {
+    let Step::NumberRows(done) = core::mem::replace(&mut self.step, Step::Ended(None)) else {
       return Ok(BatchOutcome::Ended);
     };
     self.step = Step::Sealing(SealingState {
@@ -772,8 +918,8 @@ impl SizedStager {
     Ok(BatchOutcome::Transitioned)
   }
 
-  /// Pre-warms table 0's `KeyFilter` if needed and attaches the completed sorted run (or seals
-  /// and commits the single-window tail) onto `index`.
+  /// Pre-warms table 0's `KeyFilter` if needed and commits the completed sorted run or staged
+  /// single-window tail batch atomically onto `index`.
   fn step_sealing(
     &mut self,
     index: &mut HgIndex,
@@ -798,11 +944,12 @@ impl SizedStager {
         }
         index.finish_sorted_sized(store, builder, state.next_kept, state.any_sized)?;
       }
-      SizedTarget::Tail => {
-        index.finish_tail_sized(store, state.next_kept, state.any_sized);
+      SizedTarget::Tail(batch) => {
+        batch.commit_into(index, store, state.next_kept, state.any_sized)?;
       }
     }
     let kept = state.kept;
+    self.room_needed = 0;
     self.step = Step::Done(kept);
     Ok(BatchOutcome::Ended)
   }
@@ -816,10 +963,10 @@ enum RowStep {
 }
 
 /// Writes one `(key, payload)` row into `target`, enforcing pre-flush pacing for `Sorted` or
-/// inserting into `index`'s in-memory tail for `Tail`.
+/// staging into [`TailBatch`] without mutating `HgIndex` for `Tail`.
 fn push_target_row(
   target: &mut SizedTarget,
-  (index, store): (&mut HgIndex, &mut ContentStore),
+  store: &mut ContentStore,
   (key, payload): (&[u8], &[u8]),
   (ran, allow_flush): (usize, bool),
 ) -> Result<RowStep, Refused> {
@@ -848,8 +995,8 @@ fn push_target_row(
         RowStep::Pushed
       })
     }
-    SizedTarget::Tail => {
-      index.insert_sized_tail_row(store, key, payload)?;
+    SizedTarget::Tail(batch) => {
+      batch.push(store, key, payload)?;
       Ok(RowStep::Pushed)
     }
   }
@@ -858,7 +1005,7 @@ fn push_target_row(
 /// Pushes the next `b'S'` row in `state`, advancing `(log_at, rev_at, offset)` only after
 /// writing succeeds so pre-flush yields or refusals never skip or duplicate a row.
 fn push_next_sized_row(
-  (index, store): (&mut HgIndex, &mut ContentStore),
+  store: &mut ContentStore,
   state: &mut SizedRowsState,
   (ran, allow_flush): (usize, bool),
 ) -> Result<Option<RowStep>, Refused> {
@@ -871,7 +1018,7 @@ fn push_next_sized_row(
   let Some(&len) = log.fresh_lengths.get(state.rev_at) else {
     state.log_at = state.log_at.saturating_add(1);
     state.rev_at = 0;
-    return push_next_sized_row((index, store), state, (ran, allow_flush));
+    return push_next_sized_row(store, state, (ran, allow_flush));
   };
   if state.rev_at == 0 {
     state.offset = log.fresh_start_offset;
@@ -886,12 +1033,7 @@ fn push_next_sized_row(
       len,
     },
   );
-  let step = push_target_row(
-    &mut state.target,
-    (index, store),
-    (&key, &body),
-    (ran, allow_flush),
-  )?;
+  let step = push_target_row(&mut state.target, store, (&key, &body), (ran, allow_flush))?;
   if matches!(step, RowStep::Stop(_)) {
     return Ok(Some(step));
   }
@@ -904,10 +1046,12 @@ fn push_next_sized_row(
   Ok(Some(step))
 }
 
-/// Inserts `(rev, revision)` into the active same-path bucket, flushing to `logs` only on path change.
+/// Inserts `(rev, revision)` into the active same-path bucket, tracking `(unique_logs, path_bytes)`
+/// in O(1) and flushing to `logs` only on path change.
 fn push_grouped(
   logs: &mut BTreeMap<Vec<u8>, GroupedLog>,
   active: &mut Option<(Vec<u8>, GroupedLog)>,
+  (unique_logs, path_bytes): (&mut u64, &mut u64),
   rev: u32,
   revision: &Landed,
 ) {
@@ -918,9 +1062,15 @@ fn push_grouped(
     return;
   }
   flush_active_group(logs, active);
-  let mut group = logs
-    .remove(&revision.path)
-    .unwrap_or_else(|| GroupedLog::for_path(&revision.path));
+  let mut group = match logs.remove(&revision.path) {
+    Some(existing) => existing,
+    None => {
+      *unique_logs = unique_logs.saturating_add(1);
+      *path_bytes =
+        path_bytes.saturating_add(u64::try_from(revision.path.len()).unwrap_or(u64::MAX));
+      GroupedLog::for_path(&revision.path)
+    }
+  };
   group.push(rev, revision);
   *active = Some((revision.path.clone(), group));
 }
@@ -941,15 +1091,39 @@ fn flush_active_group(
   }
 }
 
-/// Validates and plans one grouped log in canonical path order, accumulating fresh `b'S'` and `b'X'` work.
-fn plan_one_log(
+/// Records one finalized [`PlannedSizedLog`] into `state`.
+fn record_planned_log(state: &mut PlanningState, planned: PlannedSizedLog, lengths: &[u32]) {
+  state.any_sized = true;
+  state.kept.sized = state.kept.sized.saturating_add(planned.new);
+  if let Some(key) = planned.number_key {
+    state.x_rows.push((key, planned.number));
+  }
+  let fresh_lengths = lengths
+    .get(planned.fresh_skip..)
+    .unwrap_or_default()
+    .to_vec();
+  if !fresh_lengths.is_empty() {
+    let count = u64::try_from(fresh_lengths.len()).unwrap_or(u64::MAX);
+    state.fresh_s_rows = state.fresh_s_rows.saturating_add(count);
+    state.planned.push(PlannedLog {
+      number: planned.number,
+      fresh_from: planned.fresh_from,
+      fresh_start_offset: planned.fresh_start_offset,
+      fresh_lengths,
+    });
+  }
+}
+
+/// Begins planning one grouped log in canonical path order, committing brand-new logs immediately
+/// or installing an [`ActiveLogScan`] for cooperative span scanning of already-numbered logs.
+fn start_plan_log(
   index: &HgIndex,
   store: &ContentStore,
   state: &mut PlanningState,
-  path: &[u8],
+  path: Vec<u8>,
   grouped: GroupedLog,
 ) -> Result<(), Refused> {
-  let log = log_of(path);
+  let log = log_of(&path);
   let (from, lengths, streamable) = match grouped {
     GroupedLog::Changelog(mut items) => {
       let Some((from, lengths)) = sort_and_check_changelog(&mut items)? else {
@@ -965,7 +1139,7 @@ fn plan_one_log(
       (from, lengths, true)
     }
   };
-  let planned = index.plan_sized_log(
+  match index.begin_sized_log(
     store,
     &mut state.next_kept,
     log,
@@ -974,38 +1148,44 @@ fn plan_one_log(
       lengths: &lengths,
       streamable,
     },
-  )?;
-  match planned {
-    PlannedSizedLog::Unsized => {
+  )? {
+    BeginSizedLog::Unsized => {
       state.kept.unsized_logs = state.kept.unsized_logs.saturating_add(1);
     }
-    PlannedSizedLog::Sized {
-      number,
-      number_key,
-      fresh_from,
-      fresh_start_offset,
-      fresh_skip,
-      new,
-    } => {
-      state.any_sized = true;
-      state.kept.sized = state.kept.sized.saturating_add(new);
-      if let Some(key) = number_key {
-        state.x_rows.push((key, number));
-      }
-      let fresh_lengths = lengths.get(fresh_skip..).unwrap_or_default().to_vec();
-      if !fresh_lengths.is_empty() {
-        let count = u64::try_from(fresh_lengths.len()).unwrap_or(u64::MAX);
-        state.fresh_s_rows = state.fresh_s_rows.saturating_add(count);
-        state.planned.push(PlannedLog {
-          number,
-          fresh_from,
-          fresh_start_offset,
-          fresh_lengths,
-        });
-      }
+    BeginSizedLog::Fresh(planned) => record_planned_log(state, planned, &lengths),
+    BeginSizedLog::Existing(scan) => {
+      state.active_scan = Some(ActiveLogScan {
+        path,
+        lengths,
+        scan,
+      });
     }
   }
   Ok(())
+}
+
+/// Advances the active already-numbered log's span scan by up to `budget` revisions, finalizing
+/// its plan once all revisions have been checked.
+fn advance_active_scan(
+  index: &HgIndex,
+  store: &ContentStore,
+  state: &mut PlanningState,
+  budget: usize,
+) -> Result<usize, Refused> {
+  let Some(active) = state.active_scan.as_mut() else {
+    return Ok(0);
+  };
+  let scanned = index.scan_sized_spans_chunk(store, &mut active.scan, &active.lengths, budget)?;
+  if !active.scan.is_done(active.lengths.len()) {
+    return Ok(scanned.max(1));
+  }
+  let Some(done) = state.active_scan.take() else {
+    return Ok(scanned.max(1));
+  };
+  let log = log_of(&done.path);
+  let planned = HgIndex::finish_existing_sized_log(&mut state.next_kept, log, done.scan)?;
+  record_planned_log(state, planned, &done.lengths);
+  Ok(scanned.max(1))
 }
 
 /// Exact encoded table byte length of `fresh_s_rows` `b'S'` rows plus `x_rows` `b'X'` rows and
@@ -1026,12 +1206,12 @@ fn batch_table_bytes(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> usize {
 }
 
 /// Exact total in-memory tail budget charge for `fresh_s_rows` `b'S'` rows and `x_rows` `b'X'`
-/// rows, validated atomically before entering [`SizedTarget::Tail`].
+/// rows, matching `Index::tail_cost` byte-for-byte before entering [`SizedTarget::Tail`].
 fn batch_tail_charge(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> Option<u64> {
-  let s_charge = held_bytes_per_row(SIZED_KEY_BYTES, 0, SIZED_BODY_BYTES)?;
+  let s_charge = row_tail_charge(SIZED_KEY_BYTES, SIZED_BODY_BYTES)?;
   let mut need = fresh_s_rows.checked_mul(s_charge)?;
   for (key, _) in x_rows {
-    let x_charge = held_bytes_per_row(key.len(), 0, REV_BYTES)?;
+    let x_charge = row_tail_charge(key.len(), REV_BYTES)?;
     need = need.checked_add(x_charge)?;
   }
   Some(need)
@@ -1056,7 +1236,7 @@ fn choose_target(
   if need > room {
     return Err(IndexRefused::Content(ContentRefused::OverBudget { need, room }).into());
   }
-  Ok(SizedTarget::Tail)
+  Ok(SizedTarget::Tail(TailBatch::with_capacity(expected_rows)))
 }
 
 /// Transitions out of `Step::Planning`: orders `b'S'` logs by `number` ascending and `b'X'` rows
@@ -1070,7 +1250,7 @@ fn finish_planning(
   let x_count = u64::try_from(state.x_rows.len()).unwrap_or(u64::MAX);
   let expected_rows = state.fresh_s_rows.saturating_add(x_count);
   if expected_rows == 0 {
-    index.finish_tail_sized(store, state.next_kept, state.any_sized);
+    index.insert_sized_tail_batch(store, &[], state.next_kept, state.any_sized)?;
     return Ok(Step::Done(state.kept));
   }
   let target = choose_target(store, state.fresh_s_rows, &state.x_rows, expected_rows)?;

@@ -750,3 +750,358 @@ fn sized_stager_256k_pre_flush_yields_and_chunked_filter_prep() {
   assert_eq!(store.used(), 0);
   assert_eq!(oracle_store.used(), 0);
 }
+
+/// Counts `b'S'` sized rows and `b'X'` log-number rows currently present in `index`.
+fn count_sx_rows(index: &mut HgIndex, store: &ContentStore) -> (usize, usize) {
+  let mut sized = 0_usize;
+  let mut numbered = 0_usize;
+  for row in index.rows().iter(store) {
+    match row.key().first() {
+      Some(&b'S') => sized = sized.saturating_add(1),
+      Some(&b'X') => numbered = numbered.saturating_add(1),
+      _ => {}
+    }
+  }
+  (sized, numbered)
+}
+
+/// Drives `stager` with `quantum = 0` until `predicate(&stager, store)` holds, asserting every
+/// intermediate step returns `Ok(SizeStep::More)`.
+fn step_until(
+  stager: &mut SizedStager,
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  landed: &[Landed],
+  predicate: impl Fn(&SizedStager, &ContentStore) -> bool,
+) {
+  let mut clock = || 0_u64;
+  for _ in 0..100_000 {
+    if predicate(stager, store) {
+      return;
+    }
+    let step = stager
+      .step_turn(index, store, landed, 0, &mut clock)
+      .unwrap();
+    assert_eq!(step, SizeStep::More);
+  }
+  panic!("stager did not reach expected state");
+}
+
+/// Builds a long-path multi-table fixture (`files` files with `path_len`-byte paths) on `window`.
+fn build_long_path_fixture(
+  store: &mut ContentStore,
+  files: u32,
+  path_len: usize,
+) -> (HgIndex, Vec<Landed>, u64) {
+  let (mut index, mut landed) = build_history(store, 1, 0, 0);
+  let cs0 = synthetic_node(b'c', 0);
+  let mut path_bytes = u64::try_from(CHANGELOG_PATH.len() + MANIFEST_PATH.len()).unwrap();
+  for file_idx in 0..files {
+    let mut path = format!("f{file_idx:04}/").into_bytes();
+    path.resize(path_len, b'a');
+    path_bytes = path_bytes.saturating_add(u64::try_from(path.len()).unwrap());
+    let entry = append_one_file_rev(
+      &mut index,
+      store,
+      &path,
+      (synthetic_node(b'p', file_idx), NULL_NODE, cs0),
+      16,
+    );
+    landed.push(entry);
+  }
+  index.rows().seal_all(store).unwrap();
+  (index, landed, path_bytes)
+}
+
+/// Asserts `res` is an `OverBudget` refusal leaving `store.used() == baseline` and zero `S`/`X` rows.
+fn assert_over_budget_clean<T: core::fmt::Debug>(
+  res: Result<T, Refused>,
+  index: &mut HgIndex,
+  store: &ContentStore,
+  baseline: u64,
+) {
+  assert!(matches!(
+    res,
+    Err(Refused::Index(IndexRefused::Content(
+      ContentRefused::OverBudget { .. }
+    )))
+  ));
+  assert_eq!(store.used(), baseline);
+  assert_eq!(count_sx_rows(index, store), (0, 0));
+  assert!(index.rendered().is_none());
+}
+
+/// P1, R5. Do: run `sized::keep` on a single-window `Tail` batch under a tight budget that sits
+/// between sealed table cost (`36 B/row`) and exact `Index::tail_cost` (`54 B/row`), then restore
+/// budget, retry `keep`, and size a brand-new file log. Expect: atomic `OverBudget` refusal with
+/// zero `ContentStore` leak, zero orphaned `b'S'`/`b'X'` rows, clean retry producing complete
+/// `rendered()`, and zero corruption of subsequent new-file pushes.
+#[test]
+fn tail_overbudget_leaves_zero_leaks_zero_orphaned_rows_and_clean_retry() {
+  let budget = 64 * 1024 * 1024;
+  let mut store = ContentStore::new(budget, 256 * 1024).unwrap();
+  let (mut index, landed) = build_history(&mut store, 1, 2, 50);
+  index.rows().seal_all(&mut store).unwrap();
+  let baseline = store.used();
+
+  // 102 S rows + 4 X rows: sealed charge ~3,816 B < 4,500 B < exact tail_cost ~5,700 B.
+  store.set_budget(baseline + 4_500);
+  let refused = keep(&mut index, &mut store, &landed);
+  assert_over_budget_clean(refused, &mut index, &store, baseline);
+
+  store.set_budget(budget);
+  let kept = keep(&mut index, &mut store, &landed).unwrap();
+  assert_eq!(kept.sized, u64::try_from(landed.len()).unwrap());
+  assert!(index.rendered().is_some());
+
+  let extra = append_one_file_rev(
+    &mut index,
+    &mut store,
+    b"000.txt",
+    (synthetic_node(b'n', 0), NULL_NODE, synthetic_node(b'c', 0)),
+    99,
+  );
+  assert_eq!(keep(&mut index, &mut store, &[extra]).unwrap().sized, 1);
+  assert!(index.rendered().is_some());
+
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// Verifies dropping budget mid-`Tail` (`SizedRows`) and right before `Step::Sealing` both fail
+/// atomically with zero store leaks and zero orphaned `b'S'`/`b'X'` rows.
+fn assert_tail_inter_turn_budget_drops_atomic(
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  landed: &[Landed],
+  baseline: u64,
+  full_budget: u64,
+) {
+  let mut stager = SizedStager::new();
+  step_until(&mut stager, index, store, landed, |_, s| {
+    s.used() > baseline
+  });
+  assert_eq!(count_sx_rows(index, store), (0, 0));
+  store.set_budget(store.used());
+  let mut clock = || 0_u64;
+  let mid_err = stager.step_turn(index, store, &[], 0, &mut clock);
+  assert_over_budget_clean(mid_err, index, store, baseline);
+
+  store.set_budget(full_budget);
+  let mut seal_stager = SizedStager::new();
+  step_until(&mut seal_stager, index, store, landed, |st, _| {
+    matches!(st.step, super::Step::Sealing(_))
+  });
+  assert_eq!(count_sx_rows(index, store), (0, 0));
+  store.set_budget(baseline + 1);
+  let seal_err = seal_stager.step_turn(index, store, &[], 0, &mut clock);
+  assert_over_budget_clean(seal_err, index, store, baseline);
+}
+
+/// P1, R5. Do: drive a single-window `Tail` `SizedStager` across turns and test (1) mid-`Tail`
+/// `abort()`, (2) inter-turn budget shrink during `SizedRows`, and (3) budget shrink right before
+/// `Step::Sealing`, then restore budget and run `keep`. Expect: zero `index` mutation before
+/// `Sealing`, exact `store.used() == baseline` rollback on every failure/abort, and clean retry.
+#[test]
+fn tail_mid_stream_abort_and_budget_shrink_are_atomic() {
+  let budget = 64 * 1024 * 1024;
+  let mut store = ContentStore::new(budget, 256 * 1024).unwrap();
+  let (mut index, landed) = build_history(&mut store, 1, 2, 50);
+  index.rows().seal_all(&mut store).unwrap();
+  let baseline = store.used();
+
+  let mut abort_stager = SizedStager::new();
+  step_until(
+    &mut abort_stager,
+    &mut index,
+    &mut store,
+    &landed,
+    |_, s| s.used() > baseline,
+  );
+  assert_eq!(count_sx_rows(&mut index, &store), (0, 0));
+  abort_stager.abort(&mut store).unwrap();
+  assert_eq!(store.used(), baseline);
+  assert_eq!(count_sx_rows(&mut index, &store), (0, 0));
+
+  assert_tail_inter_turn_budget_drops_atomic(&mut index, &mut store, &landed, baseline, budget);
+
+  store.set_budget(budget);
+  let kept = keep(&mut index, &mut store, &landed).unwrap();
+  assert_eq!(kept.sized, u64::try_from(landed.len()).unwrap());
+  assert!(index.rendered().is_some());
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// P2 + P3 #1, R5. Do: run `SizedStager` `Grouping` under zero budget room (`budget == baseline`)
+/// on long-path multi-table histories (`4 KiB` and `256 KiB` windows), verify `room_needed()`
+/// transitions from `0` to exact `HgIndex::sized_charge`, then lend exact `room_needed()` and
+/// finish sizing. Expect: `Grouping` yields `More` before touching budget, `room_needed()` matches
+/// `HgIndex::sized_charge` (even on interleaved paths), and `SortedRunBuilder` succeeds with zero
+/// `OverBudget` shortfall on multi-table fence keys.
+#[test]
+fn sized_stager_room_needed_tracks_grouping_and_covers_long_path_multi_table_fences() {
+  for (window, files, path_len) in [
+    (4 * 1024, 4_u32, 2_000_usize),
+    (256 * 1024, 30_u32, 10_000_usize),
+  ] {
+    let mut store = ContentStore::new(64 * 1024 * 1024, window).unwrap();
+    let (mut index, landed, path_bytes) = build_long_path_fixture(&mut store, files, path_len);
+    let baseline = store.used();
+
+    // Zero budget room during Grouping: read-only phase must succeed and yield before Planning.
+    store.set_budget(baseline);
+    let mut stager = SizedStager::new();
+    assert_eq!(stager.room_needed(), 0);
+    let mut clock = || 0_u64;
+    let grouped = stager
+      .step_turn(&mut index, &mut store, &landed, u64::MAX, &mut clock)
+      .unwrap();
+    assert_eq!(grouped, SizeStep::More);
+    assert!(stager.is_past_grouping());
+
+    let expected_charge = HgIndex::sized_charge(
+      u64::try_from(landed.len()).unwrap(),
+      (u64::from(files) + 2, path_bytes),
+    );
+    assert_eq!(stager.room_needed(), expected_charge);
+
+    store.set_budget(baseline + stager.room_needed());
+    let done = stager
+      .step_turn(&mut index, &mut store, &[], u64::MAX, &mut clock)
+      .unwrap();
+    assert_eq!(
+      done,
+      SizeStep::Done(Kept {
+        sized: u64::try_from(landed.len()).unwrap(),
+        unsized_logs: 0,
+      })
+    );
+    assert_eq!(stager.room_needed(), 0);
+    assert!(index.rendered().is_some());
+
+    index.release(&mut store).unwrap();
+    assert_eq!(store.used(), 0);
+  }
+  assert_interleaved_room_needed_deduplicates_paths();
+}
+
+/// Verifies non-contiguous interleaved paths deduplicate `unique_logs` and `path_bytes` in
+/// `SizedStager::room_needed()`.
+fn assert_interleaved_room_needed_deduplicates_paths() {
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let (mut index, landed) = build_history(&mut store, 1, 2, 4);
+  let mut interleaved: Vec<Landed> = landed
+    .iter()
+    .filter(|entry| entry.path == CHANGELOG_PATH || entry.path == MANIFEST_PATH)
+    .cloned()
+    .collect();
+  let file_a: Vec<Landed> = landed
+    .iter()
+    .filter(|entry| entry.path == b"dir/0000/entry.rs")
+    .cloned()
+    .collect();
+  let file_b: Vec<Landed> = landed
+    .iter()
+    .filter(|entry| entry.path == b"dir/0001/entry.rs")
+    .cloned()
+    .collect();
+  for (entry_a, entry_b) in file_a.into_iter().zip(file_b) {
+    interleaved.push(entry_a);
+    interleaved.push(entry_b);
+  }
+  let mut stager = SizedStager::new();
+  let mut clock = || 0_u64;
+  let step = stager
+    .step_turn(&mut index, &mut store, &interleaved, u64::MAX, &mut clock)
+    .unwrap();
+  assert_eq!(step, SizeStep::More);
+  assert!(stager.is_past_grouping());
+  let unique_path_bytes = u64::try_from(
+    CHANGELOG_PATH.len()
+      + MANIFEST_PATH.len()
+      + b"dir/0000/entry.rs".len()
+      + b"dir/0001/entry.rs".len(),
+  )
+  .unwrap();
+  assert_eq!(
+    stager.room_needed(),
+    HgIndex::sized_charge(
+      u64::try_from(interleaved.len()).unwrap(),
+      (4, unique_path_bytes)
+    )
+  );
+  stager.abort(&mut store).unwrap();
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// P3 #2, R5. Do: fail `SizedStager::step_turn` with an unknown node so it transitions to
+/// `Step::Ended`, then poll `step_turn` repeatedly. Expect: every post-error call returns the
+/// typed refusal immediately and never livelocks returning `Ok(SizeStep::More)`.
+#[test]
+fn sized_stager_refuses_repolling_after_error_without_livelock() {
+  let mut store = ContentStore::new(64 * 1024 * 1024, 4096).unwrap();
+  let mut index = HgIndex::new();
+  let bad = [Landed {
+    path: CHANGELOG_PATH.to_vec(),
+    node: synthetic_node(b'?', 1),
+    len: 10,
+    identity: [0; 32],
+    base: None,
+  }];
+  let mut stager = SizedStager::new();
+  let mut clock = || 0_u64;
+  let first = stager.step_turn(&mut index, &mut store, &bad, u64::MAX, &mut clock);
+  assert_eq!(first, Err(Refused::SizedOutOfOrder { rev: 0 }));
+  assert_eq!(stager.room_needed(), 0);
+
+  for _ in 0..5 {
+    let again = stager.step_turn(&mut index, &mut store, &bad, u64::MAX, &mut clock);
+    assert_eq!(again, Err(Refused::SizedOutOfOrder { rev: 0 }));
+  }
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// P3 #3, R5, R9. Do: size a 200-revision changelog, then drive a second `SizedStager` re-sizing
+/// the same 200 revisions with `quantum = 0` (`stride = 1`). Expect: `Step::Planning` slices the
+/// already-sized `span_of` scans cooperatively across `>= 200` turns (one span probe per turn)
+/// before finishing with `Kept { sized: 0, unsized_logs: 0 }`.
+#[test]
+fn sized_stager_slices_already_sized_log_span_scans_cooperatively() {
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let (mut index, landed) = build_history(&mut store, 200, 0, 0);
+  let cs_only: Vec<Landed> = landed
+    .into_iter()
+    .filter(|entry| entry.path == CHANGELOG_PATH)
+    .collect();
+  assert_eq!(cs_only.len(), 200);
+  keep(&mut index, &mut store, &cs_only).unwrap();
+
+  let mut stager = SizedStager::new();
+  let mut clock = || 0_u64;
+  step_until(&mut stager, &mut index, &mut store, &cs_only, |st, _| {
+    st.is_past_grouping()
+  });
+
+  let mut planning_turns = 0_u32;
+  let kept = loop {
+    planning_turns = planning_turns.saturating_add(1);
+    match stager
+      .step_turn(&mut index, &mut store, &[], 0, &mut clock)
+      .unwrap()
+    {
+      SizeStep::More => assert!(planning_turns <= 250),
+      SizeStep::Done(kept) => break kept,
+    }
+  };
+  assert!(
+    planning_turns >= 200,
+    "expected >= 200 cooperative planning turns for 200 already-sized revs, got {planning_turns}"
+  );
+  assert_eq!(kept, Kept::default());
+
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}

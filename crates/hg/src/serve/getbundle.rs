@@ -1600,7 +1600,7 @@ impl ChunkDecoder {
     }
     let start = decode_clock_ns(step_copy);
     match stored.first() {
-      None => Ok(&[]),
+      None => self.borrow_raw(&[], 0, most, start, step_copy),
       Some(&0) => self.borrow_raw(stored, stored.len(), most, start, step_copy),
       Some(&b'u') => self.borrow_raw(
         stored.get(1..).unwrap_or_default(),
@@ -1615,7 +1615,7 @@ impl ChunkDecoder {
     }
   }
 
-  /// Validates and counts an uncompressed stored revlog chunk (`0x00` or `u`-prefixed) in place.
+  /// Validates and counts an empty or uncompressed stored revlog chunk (`""`, `0x00`, or `u`-prefixed) in place.
   fn borrow_raw<'a>(
     &self,
     plain: &'a [u8],
@@ -6088,5 +6088,44 @@ mod stream_slice_tests {
     let after_reuse = super::take_decode_counts();
     assert_eq!(after_reuse.scratch_reuses, 1);
     assert_eq!(decoder.scratch_reuses, before_reuses.saturating_add(1));
+  }
+
+  /// R5 (P5 parity). Do: decode an empty stored revlog chunk (`b""`, `place.chunk == true`)
+  /// through [`super::ChunkDecoder::decode_plain`] and through `revlog_chunk::decode_counted`.
+  /// Expect: both return empty bytes and increment `COUNTS.decode.chunks` by 1 with identical
+  /// `plain_bytes`, `stored_bytes`, and `decode_most` counters.
+  #[test]
+  fn chunk_decoder_counts_empty_stored_revlog_chunk_identically_to_decode_counted() {
+    let _ = super::take_decode_counts();
+    let _ = revlog_chunk::take_counts();
+    let oracle_plain = revlog_chunk::decode_counted(&[], 1 << 20).unwrap();
+    let oracle_counts = revlog_chunk::take_counts();
+
+    let mut decoder = super::ChunkDecoder::default();
+    let place = crate::render::StoredPlace {
+      payload: [0; 32],
+      offset: 0,
+      len: 0,
+      chunk: true,
+    };
+    let step = StepCopy::unlearned(4096, 64);
+    let decoded = decoder.decode_plain(&place, &[], 1 << 20, step).unwrap();
+    let decode_counts = super::take_decode_counts();
+    let chunk_counts = revlog_chunk::take_counts();
+
+    assert!(oracle_plain.is_empty());
+    assert!(decoded.is_empty());
+    assert_eq!(oracle_counts.decode.chunks, 1);
+    assert_eq!(chunk_counts.decode.chunks, oracle_counts.decode.chunks);
+    assert_eq!(decode_counts.chunks, oracle_counts.decode.chunks);
+    assert_eq!(
+      chunk_counts.decode.plain_bytes,
+      oracle_counts.decode.plain_bytes
+    );
+    assert_eq!(
+      chunk_counts.decode.stored_bytes,
+      oracle_counts.decode.stored_bytes
+    );
+    assert_eq!(chunk_counts.decode_most, oracle_counts.decode_most);
   }
 }
