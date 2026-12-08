@@ -57,12 +57,15 @@
 //! crash a recovery applies only the sequences the register names, and the next landing takes the last named plus one,
 //! its row the newest landing there.
 
+use std::collections::{HashMap, HashSet};
+
 use slates_db::catalog::RepositoryId;
 use slates_hg::filerev::FileContents;
 use slates_hg::import::record;
 use slates_hg::push::intake::{KeptText, PushSegment};
 use slates_store::log::{Header, SectionKind, Tool};
 use slates_store::owner::{Part, StoreHandle};
+use slates_vcs::{ContentId, ContentStore, Form, LetGoRefused};
 
 use crate::repository::svn_commit::landing::{self, Turn};
 use crate::state::ShardState;
@@ -277,6 +280,19 @@ pub(crate) fn segment_resident_bytes(state: &ShardState) -> u64 {
   segment_bytes(state).saturating_mul(fanout.get())
 }
 
+/// Where the active tip manifest's delta chain root lies inside [`Run::contents`] (`W12-A1a`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ManifestChainRoot {
+  /// No real segment manifest-root classification recorded (e.g. synthetic unit-test runs).
+  #[default]
+  Unknown,
+  /// Every manifest revision pushed in this run is a delta resting on the committed index's tip
+  /// chain (`<= 1 * text_len` total deltas).
+  CommittedBase,
+  /// The most recent whole manifest (`row.base == NONE`) lies at this index in [`Run::contents`].
+  At(usize),
+}
+
 /// A push's run of segment changesets (module docs): its repository, the store it lands on, and the sequences its
 /// segments landed at, as ranges. Settled committed where an entry named it, else forgotten, and a run dropped
 /// unsettled forgets itself.
@@ -290,6 +306,9 @@ pub(crate) struct Run {
   /// Its landed segments' file revisions, let go again and noted once its entry is committed (module docs, "Let go": a
   /// push's works bring back the texts they read between its segments and its entry).
   contents: Vec<FileContents>,
+  /// Location of the active tip manifest's delta chain root inside `contents`, protecting it from
+  /// `select_older_manifests` eviction during multi-segment pushes (`W12-A1a`).
+  manifest_chain_root: ManifestChainRoot,
   /// The bytes of its landed segments' file texts still in the content store (kept, less what their let-go freed): what
   /// `hg_push::PUSH_HELD_HIGH_BYTES` adds to the push's admission held.
   texts_resident: u64,
@@ -315,6 +334,7 @@ impl Run {
       repository,
       ranges: Vec::new(),
       contents: Vec::new(),
+      manifest_chain_root: ManifestChainRoot::Unknown,
       texts_resident: 0,
       admission_held: 0,
       entries: Vec::new(),
@@ -329,6 +349,33 @@ impl Run {
     self.contents.extend_from_slice(contents);
     self.landed_at(entry.sequence);
     self.entries.push(entry);
+  }
+
+  /// [`Run::landed`] with the active tip manifest chain root classification from `segment.texts`
+  /// (`whole_manifest_offset`: index within `contents` of the segment's last whole manifest, or
+  /// `None` if all manifest entries in this segment were deltas).
+  pub(crate) fn landed_with_manifest_root(
+    &mut self,
+    entry: record::SegmentEntry,
+    contents: &[FileContents],
+    whole_manifest_offset: Option<usize>,
+  ) {
+    let start = self.contents.len();
+    self.landed(entry, contents);
+    if let Some(offset) = whole_manifest_offset {
+      self.manifest_chain_root = ManifestChainRoot::At(start.saturating_add(offset));
+    } else if self.manifest_chain_root == ManifestChainRoot::Unknown
+      && contents
+        .iter()
+        .any(|rev| rev.path == slates_hg::push::intake::MANIFEST_PATH)
+    {
+      self.manifest_chain_root = ManifestChainRoot::CommittedBase;
+    }
+  }
+
+  /// Where the active tip manifest's delta chain root lies inside [`Run::contents`].
+  pub(crate) fn manifest_chain_root(&self) -> ManifestChainRoot {
+    self.manifest_chain_root
   }
 
   /// Notes changeset `sequence` of the run landed (a segment's, or its list's): forgotten with the run if no entry names
@@ -600,6 +647,344 @@ pub(crate) fn let_go_landed_slice(
   let_go_landed_slice_paced(state, contents, &mut costs)
 }
 
+/// Shard-local table of active open branch-head changelog and manifest-chain `Form::Window`
+/// identities retained across [`let_go_committed`] (`W12-A1a`, R2: thread-local, zero `Arc`/locks).
+///
+/// Invariants:
+/// - Each repository's `Vec<ContentId>` holds strictly unique window identities whose combined
+///   byte length is bounded by [`segment_resident_bytes`].
+/// - `refcounts[window]` equals the exact count of live repositories on this shard protecting
+///   `window`, preventing cross-repo eviction of shared content-addressed windows.
+/// - Every protected window still runs [`note_windows`] and [`ContentStore::mark_landed`] during
+///   [`let_go_committed`], so no window is ever permanently pinned `by: "homes"`.
+#[derive(Default)]
+struct TipResidency {
+  /// Unique protected window identities per live repository on this shard.
+  by_repo: HashMap<RepositoryId, Vec<ContentId>>,
+  /// Cross-repository reference count per protected window identity.
+  refcounts: HashMap<ContentId, usize>,
+}
+
+impl TipResidency {
+  /// Replaces `repository`'s protected window list with `new_windows` (unique identities),
+  /// updating cross-repo refcounts and appending any window whose refcount reaches `0` to `evict`.
+  fn replace_repo(
+    &mut self,
+    repository: RepositoryId,
+    new_windows: Vec<ContentId>,
+    evict: &mut Vec<ContentId>,
+  ) {
+    let prior = self.by_repo.remove(&repository).unwrap_or_default();
+    if new_windows.is_empty() {
+      self.decrement_windows(prior, evict);
+      return;
+    }
+    let prior_set: HashSet<ContentId> = prior.iter().copied().collect();
+    let new_set: HashSet<ContentId> = new_windows.iter().copied().collect();
+    for &window in &new_windows {
+      if !prior_set.contains(&window) {
+        let count = self.refcounts.entry(window).or_insert(0);
+        *count = count.saturating_add(1);
+      }
+    }
+    for window in prior {
+      if !new_set.contains(&window) {
+        self.decrement_one(window, evict);
+      }
+    }
+    self.by_repo.insert(repository, new_windows);
+  }
+
+  /// Removes every tracked repository no longer held in `state.vcs_stores`, appending windows
+  /// whose shard refcount reaches `0` to `evict`.
+  fn prune_dead(&mut self, is_live: impl Fn(RepositoryId) -> bool, evict: &mut Vec<ContentId>) {
+    let dead: Vec<RepositoryId> = self
+      .by_repo
+      .keys()
+      .copied()
+      .filter(|repo_id| !is_live(*repo_id))
+      .collect();
+    for repo_id in dead {
+      if let Some(prior) = self.by_repo.remove(&repo_id) {
+        self.decrement_windows(prior, evict);
+      }
+    }
+  }
+
+  /// Decrements refcounts for all `windows`, appending those reaching `0` to `evict`.
+  fn decrement_windows(&mut self, windows: Vec<ContentId>, evict: &mut Vec<ContentId>) {
+    for window in windows {
+      self.decrement_one(window, evict);
+    }
+  }
+
+  /// Decrements refcount for one `window`, removing it and recording eviction on `0`.
+  fn decrement_one(&mut self, window: ContentId, evict: &mut Vec<ContentId>) {
+    let remove = match self.refcounts.get_mut(&window) {
+      Some(count) if *count > 1 => {
+        *count = count.saturating_sub(1);
+        false
+      }
+      Some(_) => true,
+      None => false,
+    };
+    if remove {
+      self.refcounts.remove(&window);
+      evict.push(window);
+    }
+  }
+}
+
+std::thread_local! {
+  /// Shard-local protected tip-chain window residency table (`W12-A1a`).
+  static TIP_RESIDENCY: core::cell::RefCell<TipResidency> =
+    core::cell::RefCell::new(TipResidency::default());
+}
+
+/// Stages every resident window of `identity` into `(head_windows, head_bytes)` within
+/// `remaining_cap`. Returns `false` if any window is already `Away`, missing, or exceeds
+/// `remaining_cap`.
+fn stage_object_windows(
+  content: &ContentStore,
+  identity: &ContentId,
+  (seen, head_seen): (&HashSet<ContentId>, &mut HashSet<ContentId>),
+  (head_windows, head_bytes, remaining_cap): (&mut Vec<ContentId>, &mut u64, u64),
+) -> bool {
+  match content.form(identity) {
+    Some(Form::Window) => stage_one_window(
+      content,
+      content.root_of(identity),
+      (seen, head_seen),
+      (head_windows, head_bytes, remaining_cap),
+    ),
+    Some(Form::List) => {
+      for (window, _) in content.object_layout(identity) {
+        if !stage_one_window(
+          content,
+          content.root_of(&window),
+          (seen, head_seen),
+          (head_windows, head_bytes, remaining_cap),
+        ) {
+          return false;
+        }
+      }
+      true
+    }
+    _ => *identity == ContentId::of(&[]),
+  }
+}
+
+/// Checks residency and byte budget for one resolved `Form::Window` `window`.
+fn stage_one_window(
+  content: &ContentStore,
+  window: ContentId,
+  (seen, head_seen): (&HashSet<ContentId>, &mut HashSet<ContentId>),
+  (head_windows, head_bytes, remaining_cap): (&mut Vec<ContentId>, &mut u64, u64),
+) -> bool {
+  if content.is_away(&window) {
+    return false;
+  }
+  if seen.contains(&window) || !head_seen.insert(window) {
+    return true;
+  }
+  let len = content.len_of(&window).unwrap_or(0);
+  let next = head_bytes.saturating_add(len);
+  if next > remaining_cap {
+    return false;
+  }
+  *head_bytes = next;
+  head_windows.push(window);
+  true
+}
+
+/// Stages all resident windows of one open branch head (its changelog object plus its manifest
+/// delta chain walking `row.base` down to `NONE`). Returns `false` if any link is missing, away,
+/// cyclic, or exceeds `remaining_cap`.
+fn stage_branch_head(
+  content: &ContentStore,
+  index: &slates_hg::index::HgIndex,
+  rev: u32,
+  seen: &HashSet<ContentId>,
+  remaining_cap: u64,
+) -> Option<(Vec<ContentId>, u64)> {
+  let cs = index.changeset(content, rev)?;
+  if cs.closed {
+    return None;
+  }
+  let mut head_seen = HashSet::new();
+  let mut head_windows = Vec::new();
+  let mut head_bytes = 0_u64;
+  if !stage_object_windows(
+    content,
+    &cs.text,
+    (seen, &mut head_seen),
+    (&mut head_windows, &mut head_bytes, remaining_cap),
+  ) {
+    return None;
+  }
+  if cs.manifest == slates_hg::NULL_NODE {
+    return Some((head_windows, head_bytes));
+  }
+  let mut mrev = index.rev(content, slates_hg::index::Log::Manifest, &cs.manifest)?;
+  loop {
+    let row = index.revision(content, slates_hg::index::Log::Manifest, mrev)?;
+    if !stage_object_windows(
+      content,
+      &row.bytes,
+      (seen, &mut head_seen),
+      (&mut head_windows, &mut head_bytes, remaining_cap),
+    ) {
+      return None;
+    }
+    if row.base == slates_hg::index::NONE || row.base >= mrev {
+      break;
+    }
+    mrev = row.base;
+  }
+  Some((head_windows, head_bytes))
+}
+
+/// Collects unique resident window identities for `repository`'s active open branch heads
+/// (newest heads first), strictly bounded by derived `tip_residency_cap = segment_resident_bytes`.
+fn collect_repo_tip_windows(state: &ShardState, repository: RepositoryId) -> Vec<ContentId> {
+  let cap = segment_resident_bytes(state);
+  let Some((content, store)) = state.vcs_stores.mercurial_ref(repository) else {
+    return Vec::new();
+  };
+  let mut heads = store.index.branch_heads().answer();
+  heads.reverse();
+  let mut seen = HashSet::new();
+  let mut kept = Vec::new();
+  let mut used_bytes = 0_u64;
+  for rev in heads {
+    let remaining = cap.saturating_sub(used_bytes);
+    if let Some((head_windows, head_bytes)) =
+      stage_branch_head(content, &store.index, rev, &seen, remaining)
+    {
+      used_bytes = used_bytes.saturating_add(head_bytes);
+      for window in head_windows {
+        if seen.insert(window) {
+          kept.push(window);
+        }
+      }
+    }
+  }
+  kept
+}
+
+/// Lets go of `evict` windows whose shard tip-residency refcount dropped to `0`.
+fn evict_unprotected_windows(state: &mut ShardState, evict: &[ContentId]) -> (u64, u64) {
+  #[cfg(test)]
+  if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
+    return (0, 0);
+  }
+  if evict.is_empty() {
+    return (0, 0);
+  }
+  let (freed, pinned) = crate::vcs_store::lent_state(state, |state| {
+    crate::vcs_store::within_budget(state, 0, |stores| {
+      let Some(content) = stores.content_mut() else {
+        return (0, 0);
+      };
+      let (mut freed, mut pinned) = (0_u64, 0_u64);
+      for window in evict {
+        match content.let_go_landed(window, crate::vcs_store::landed_pin(window)) {
+          Ok(bytes) => freed = freed.saturating_add(bytes),
+          Err(LetGoRefused::Pinned { .. } | LetGoRefused::Unlanded) => {
+            pinned = pinned.saturating_add(1);
+          }
+          Err(_) => {}
+        }
+      }
+      (freed, pinned)
+    })
+  });
+  if freed > 0 {
+    settle_deferred_if_due(state);
+  }
+  (freed, pinned)
+}
+
+/// Prunes any deleted repositories (`!state.vcs_stores.holds(repo_id)`) from the shard-local
+/// [`TIP_RESIDENCY`] table and evicts windows whose refcount dropped to `0` (`W12-A1a`).
+/// Must be called outside `vcs_store::lent_state`.
+pub(crate) fn prune_dead_tip_residency(state: &mut ShardState) {
+  let mut evict = Vec::new();
+  TIP_RESIDENCY.with(|cell| {
+    let mut table = cell.borrow_mut();
+    table.prune_dead(|repo_id| state.vcs_stores.holds(repo_id), &mut evict);
+    evict.retain(|window| !table.refcounts.contains_key(window));
+  });
+  let (freed, pinned) = evict_unprotected_windows(state, &evict);
+  if freed > 0 {
+    state.count(TEXT_BYTES_LET_GO, freed);
+  }
+  if pinned > 0 {
+    state.count(TEXTS_PINNED, pinned);
+  }
+}
+
+/// Refreshes `repository`'s active open branch-head tip-residency windows, prunes dead
+/// repositories on this shard, and evicts windows whose refcount reached `0` (`W12-A1a`).
+fn refresh_tip_residency(state: &mut ShardState, repository: RepositoryId) -> (u64, u64) {
+  let new_windows = collect_repo_tip_windows(state, repository);
+  let mut evict = Vec::new();
+  TIP_RESIDENCY.with(|cell| {
+    let mut table = cell.borrow_mut();
+    table.replace_repo(repository, new_windows, &mut evict);
+    table.prune_dead(|repo_id| state.vcs_stores.holds(repo_id), &mut evict);
+    evict.retain(|window| !table.refcounts.contains_key(window));
+  });
+  evict_unprotected_windows(state, &evict)
+}
+
+/// Marks every window of `identity` landed in `content` and lets go only windows NOT protected in
+/// `protected`, preserving `mark_landed` on every window so protected tip windows never leak
+/// `NotLanded` or `by: "homes"` pins (`W12-A1a`).
+fn let_go_object_respecting_tip(
+  content: &mut ContentStore,
+  identity: &ContentId,
+  protected: &HashMap<ContentId, usize>,
+) -> (u64, u64) {
+  match content.form(identity) {
+    Some(Form::Window) => {
+      let window = content.root_of(identity);
+      let_go_window_respecting_tip(content, &window, protected)
+    }
+    Some(Form::List) => {
+      let (mut freed, mut pinned) = (0_u64, 0_u64);
+      for (window, _) in content.object_layout(identity) {
+        let resolved = content.root_of(&window);
+        let (more, kept) = let_go_window_respecting_tip(content, &resolved, protected);
+        freed = freed.saturating_add(more);
+        pinned = pinned.saturating_add(kept);
+      }
+      (freed, pinned)
+    }
+    _ => (0, 0),
+  }
+}
+
+/// Always calls `mark_landed` on `window`, skipping ONLY `let_go_landed` when `window` is
+/// protected in `protected`.
+fn let_go_window_respecting_tip(
+  content: &mut ContentStore,
+  window: &ContentId,
+  protected: &HashMap<ContentId, usize>,
+) -> (u64, u64) {
+  if !content.mark_landed(window) {
+    return (0, 0);
+  }
+  if protected.contains_key(window) {
+    return (0, 0);
+  }
+  match content.let_go_landed(window, crate::vcs_store::landed_pin(window)) {
+    Ok(bytes) => (bytes, 0),
+    Err(LetGoRefused::Pinned { .. } | LetGoRefused::Unlanded) => (0, 1),
+    Err(_) => (0, 0),
+  }
+}
+
 /// [`let_go_windows`] over `contents` a revision at a time until `pace` ends or `budget` bytes are
 /// let go, one revision at least: the bytes freed, the windows kept pinned, and how many revisions were taken. The
 /// budget bounds what one borrow frees into the frees held for the committed image, which the clock alone did not (a
@@ -621,31 +1006,37 @@ fn let_go_windows_until(
         return (0, 0, contents.len());
       };
       let (mut freed, mut pinned, mut taken) = (0_u64, 0_u64, 0_usize);
-      for revision in contents {
-        // The changelog's and the manifests' texts go only once their changeset is named (a push's entry committed, an
-        // import landed), or for older non-tail manifests once `Stage::Manifests` finishes: until then intake reads
-        // them (goal 93, C1 (1) P5, main's ruling of 2026-11-23 20:53).
-        if matches!(logs, LetGoLogs::Skip) && is_log_path(&revision.path) {
-          taken = taken.saturating_add(1);
-          continue;
-        }
-        for identity in revision.identities() {
-          if let Some(repository) = noting {
-            note_windows(content, repository, revision, identity);
+      TIP_RESIDENCY.with(|cell| {
+        let residency = cell.borrow();
+        for revision in contents {
+          // The changelog's and the manifests' texts go only once their changeset is named (a push's entry committed, an
+          // import landed), or for older non-tail manifests once `Stage::Manifests` finishes: until then intake reads
+          // them (goal 93, C1 (1) P5, main's ruling of 2026-11-23 20:53).
+          if matches!(logs, LetGoLogs::Skip) && is_log_path(&revision.path) {
+            taken = taken.saturating_add(1);
+            continue;
           }
-          let (more, kept) = content.let_go_object_landed(identity, &crate::vcs_store::landed_pin);
-          freed = freed.saturating_add(more);
-          pinned = pinned.saturating_add(kept);
+          for identity in revision.identities() {
+            if let Some(repository) = noting {
+              note_windows(content, repository, revision, identity);
+            }
+            let (more, kept) =
+              let_go_object_respecting_tip(content, identity, &residency.refcounts);
+            freed = freed.saturating_add(more);
+            pinned = pinned.saturating_add(kept);
+          }
+          taken = taken.saturating_add(1);
+          let over_time = match &mut pace {
+            LetGoPace::Deadline(deadline_ns) => slates_rt::futures::now_ns() >= *deadline_ns,
+            LetGoPace::Adaptive { paced, costs } => {
+              !paced.more(crate::vcs_store::ANSWER_STEP, costs)
+            }
+          };
+          if over_time || freed >= budget {
+            break;
+          }
         }
-        taken = taken.saturating_add(1);
-        let over_time = match &mut pace {
-          LetGoPace::Deadline(deadline_ns) => slates_rt::futures::now_ns() >= *deadline_ns,
-          LetGoPace::Adaptive { paced, costs } => !paced.more(crate::vcs_store::ANSWER_STEP, costs),
-        };
-        if over_time || freed >= budget {
-          break;
-        }
-      }
+      });
       (freed, pinned, taken)
     })
   });
@@ -701,6 +1092,18 @@ pub(crate) async fn let_go_committed(
   contents: Vec<FileContents>,
   freed_pinned: (&'static str, &'static str),
 ) {
+  let refreshed = crate::state::with_state(|state| {
+    let (freed, pinned) = refresh_tip_residency(state, repository);
+    if freed > 0 {
+      state.count(freed_pinned.0, freed);
+    }
+    if pinned > 0 {
+      state.count(freed_pinned.1, pinned);
+    }
+  });
+  if refreshed.is_none() {
+    return;
+  }
   let mut at = 0_usize;
   let mut costs = crate::vcs_store::TurnCosts::ZERO;
   while let Some(rest) = contents.get(at..).filter(|rest| !rest.is_empty()) {

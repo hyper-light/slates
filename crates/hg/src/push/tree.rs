@@ -118,6 +118,9 @@ pub struct Trees<'v, H: ?Sized> {
   /// A line's owed push's trees, named by their changesets ([`changeset_tree`]), each with its root directory's name:
   /// what [`Layout::lay_out_owed`] resolved. Empty for a push's own works, which name their roots.
   roots: BTreeMap<ObjectKey, ObjectKey>,
+  /// Count of manifest entries decoded/emitted while laying out trees (non-vacuity counter for
+  /// [`begin_work`]'s `O(Delta)` manifest diff fast path).
+  entries_touched: u64,
 }
 
 /// One directory being laid out: its path and its entries so far.
@@ -126,6 +129,29 @@ struct Open {
   path: Vec<u8>,
   /// The entries, in the manifest's order.
   entries: Vec<TreeEntry>,
+}
+
+/// One open ancestor directory during the sorted two-pointer manifest diff (`W12-A1a`).
+struct DiffDir {
+  /// The directory path without trailing slash, empty for the root.
+  path: Vec<u8>,
+  /// Whether at least one entry inside this directory existed in `base`.
+  seen_in_base: bool,
+  /// Whether at least one entry inside this directory exists in `head`.
+  seen_in_head: bool,
+  /// Synthetic `base` tree entries for changed/deleted files and dirty child directories.
+  base_entries: Vec<TreeEntry>,
+  /// Synthetic `head` tree entries for changed/added files and dirty child directories.
+  head_entries: Vec<TreeEntry>,
+}
+
+/// Which side of the sorted two-pointer manifest diff a differing line came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffSide {
+  /// Present only in `base` (deleted in `head`).
+  BaseOnly,
+  /// Present only in `head` (added in `head`).
+  HeadOnly,
 }
 
 impl<'v, H: Held + ?Sized> Trees<'v, H> {
@@ -137,6 +163,7 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
       dirs: BTreeMap::new(),
       paths: BTreeMap::new(),
       roots: BTreeMap::new(),
+      entries_touched: 0,
     }
   }
 
@@ -213,6 +240,7 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
           id,
         });
       }
+      self.entries_touched = self.entries_touched.saturating_add(1);
       self
         .paths
         .entry(entry.node)
@@ -261,6 +289,397 @@ impl<'v, H: Held + ?Sized> Trees<'v, H> {
     let id = directory_id(&entries).ok_or(LayoutRefusal::Unnamed)?;
     self.dirs.entry(id).or_insert(entries);
     Ok(id)
+  }
+
+  /// Resolves `changeset`'s manifest node and resident manifest bytes, returning the exact
+  /// [`LayoutRefusal`] (`NotAtHand`, `MissingChangeset`, `MissingManifest`, `Changeset`) on miss.
+  fn resolve_changeset_manifest(
+    &self,
+    changeset: &Node,
+  ) -> Result<(Node, Cow<'v, [u8]>), LayoutRefusal> {
+    let text = match self.verified.changeset(changeset) {
+      Some(arrived) => Cow::Borrowed(arrived.text.as_slice()),
+      None => match self.held.changeset_text(changeset) {
+        Some(text) => text,
+        None if self.held.holds_changeset(changeset) => {
+          return Err(LayoutRefusal::NotAtHand {
+            log: crate::index::Log::Changelog,
+            node: *changeset,
+          });
+        }
+        None => return Err(LayoutRefusal::MissingChangeset { node: *changeset }),
+      },
+    };
+    let manifest_node = changeset::decode(&text)
+      .and_then(|read| read.manifest_node())
+      .map_err(|fault| LayoutRefusal::Changeset {
+        node: *changeset,
+        fault,
+      })?;
+    let manifest_bytes = match manifest_text(self.verified, self.held, &manifest_node) {
+      Some(bytes) => bytes,
+      None if self.held.holds_manifest(&manifest_node) => {
+        return Err(LayoutRefusal::NotAtHand {
+          log: crate::index::Log::Manifest,
+          node: manifest_node,
+        });
+      }
+      None => {
+        return Err(LayoutRefusal::MissingManifest {
+          node: manifest_node,
+        });
+      }
+    };
+    Ok((manifest_node, manifest_bytes))
+  }
+
+  /// Lays out synthetic `O(Delta)` trees for `base` and `head` via a directory-aware sorted
+  /// two-pointer byte-slice diff (`W12-A1a`), falling back cleanly to full layout if any line is
+  /// malformed or unsorted.
+  fn lay_out_diff(
+    &mut self,
+    base: &Node,
+    head: &Node,
+    admission: &mut Admission,
+  ) -> Result<(Option<ObjectKey>, ObjectKey), LayoutRefusal> {
+    let (base_manifest, base_bytes) = self.resolve_changeset_manifest(base)?;
+    let (head_manifest, head_bytes) = self.resolve_changeset_manifest(head)?;
+    if !manifest_terminated(&base_bytes) {
+      return Err(LayoutRefusal::Manifest {
+        node: base_manifest,
+        fault: manifest::Refusal::Unterminated,
+      });
+    }
+    if !manifest_terminated(&head_bytes) {
+      return Err(LayoutRefusal::Manifest {
+        node: head_manifest,
+        fault: manifest::Refusal::Unterminated,
+      });
+    }
+    if base_manifest == head_manifest || base_bytes.as_ref() == head_bytes.as_ref() {
+      let empty = self.keep(Vec::new(), admission)?;
+      return Ok((Some(empty), empty));
+    }
+    if let Some((base_root, head_root)) =
+      self.try_diff_manifests(&base_bytes, &head_bytes, admission)?
+    {
+      return Ok((Some(base_root), head_root));
+    }
+    self.dirs.clear();
+    self.paths.clear();
+    self.entries_touched = 0;
+    let base_root = self.lay_out(&base_manifest, admission)?;
+    let head_root = self.lay_out(&head_manifest, admission)?;
+    Ok((Some(base_root), head_root))
+  }
+
+  /// Linear two-pointer byte-slice scan over sorted `base_text` and `head_text`, skipping
+  /// identical spans in cache-line strides and emitting synthetic ancestor directories using exact
+  /// `(seen_in_base, seen_in_head)` tracking. Returns `Ok(None)` if any encountered line is
+  /// malformed so the caller falls back to full `manifest::decode`.
+  fn try_diff_manifests(
+    &mut self,
+    base_text: &[u8],
+    head_text: &[u8],
+    admission: &mut Admission,
+  ) -> Result<Option<(ObjectKey, ObjectKey)>, LayoutRefusal> {
+    let mut stack = vec![DiffDir {
+      path: Vec::new(),
+      seen_in_base: false,
+      seen_in_head: false,
+      base_entries: Vec::new(),
+      head_entries: Vec::new(),
+    }];
+    let mut base_rest = base_text;
+    let mut head_rest = head_text;
+    let mut last_identical_dir: Option<&[u8]> = None;
+
+    while !base_rest.is_empty() || !head_rest.is_empty() {
+      let prefix_end = identical_lines_prefix(base_rest, head_rest);
+      if prefix_end > 0 {
+        let identical = base_rest.get(..prefix_end).unwrap_or_default();
+        let Some(next_last_dir) = self.skip_identical_block(&mut stack, identical, admission)?
+        else {
+          return Ok(None);
+        };
+        last_identical_dir = Some(next_last_dir);
+        base_rest = base_rest.get(prefix_end..).unwrap_or_default();
+        head_rest = head_rest.get(prefix_end..).unwrap_or_default();
+        continue;
+      }
+      if !self.step_diff_lines(
+        &mut stack,
+        (&mut base_rest, &mut head_rest),
+        last_identical_dir,
+        admission,
+      )? {
+        return Ok(None);
+      }
+    }
+
+    while stack.len() > 1 {
+      self.close_diff(&mut stack, admission)?;
+    }
+    let root = stack.pop().unwrap_or(DiffDir {
+      path: Vec::new(),
+      seen_in_base: false,
+      seen_in_head: false,
+      base_entries: Vec::new(),
+      head_entries: Vec::new(),
+    });
+    let base_root = self.keep(root.base_entries, admission)?;
+    let head_root = self.keep(root.head_entries, admission)?;
+    Ok(Some((base_root, head_root)))
+  }
+
+  /// Updates open dirty directories on `stack` across a contiguous newline-terminated block of
+  /// byte-identical manifest lines, returning the directory prefix of the block's final line.
+  fn skip_identical_block<'a>(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    identical: &'a [u8],
+    admission: &mut Admission,
+  ) -> Result<Option<&'a [u8]>, LayoutRefusal> {
+    let first_line = first_manifest_line(identical);
+    let last_line = last_manifest_line(identical);
+    if stack.len() > 1 {
+      let Some(first_dir) = dir_of_line(first_line) else {
+        return Ok(None);
+      };
+      self.close_diff_not_holding(stack, first_dir, admission)?;
+      if let Some(top) = stack.last_mut() {
+        top.seen_in_base = true;
+        top.seen_in_head = true;
+      }
+    }
+    let Some(last_dir) = dir_of_line(last_line) else {
+      return Ok(None);
+    };
+    self.close_diff_not_holding(stack, last_dir, admission)?;
+    if let Some(top) = stack.last_mut() {
+      top.seen_in_base = true;
+      top.seen_in_head = true;
+    }
+    Ok(Some(last_dir))
+  }
+
+  /// Processes the next differing line(s) from `(base_rest, head_rest)`, returning `Ok(false)` on
+  /// malformed input so the caller falls back to full validation.
+  fn step_diff_lines(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    (base_rest, head_rest): (&mut &[u8], &mut &[u8]),
+    last_identical_dir: Option<&[u8]>,
+    admission: &mut Admission,
+  ) -> Result<bool, LayoutRefusal> {
+    let base_next = take_manifest_line(base_rest);
+    let head_next = take_manifest_line(head_rest);
+    match (base_next, head_next) {
+      (Some((base_line, base_after)), Some((head_line, head_after))) => {
+        let (Some(base_path), Some(head_path)) = (path_of_line(base_line), path_of_line(head_line))
+        else {
+          return Ok(false);
+        };
+        match base_path.cmp(head_path) {
+          core::cmp::Ordering::Less => {
+            *base_rest = base_after;
+            self.emit_single_diff(
+              stack,
+              base_line,
+              DiffSide::BaseOnly,
+              last_identical_dir,
+              admission,
+            )
+          }
+          core::cmp::Ordering::Greater => {
+            *head_rest = head_after;
+            self.emit_single_diff(
+              stack,
+              head_line,
+              DiffSide::HeadOnly,
+              last_identical_dir,
+              admission,
+            )
+          }
+          core::cmp::Ordering::Equal => {
+            *base_rest = base_after;
+            *head_rest = head_after;
+            self.emit_modified_diff(stack, (base_line, head_line), last_identical_dir, admission)
+          }
+        }
+      }
+      (Some((base_line, base_after)), None) => {
+        *base_rest = base_after;
+        self.emit_single_diff(
+          stack,
+          base_line,
+          DiffSide::BaseOnly,
+          last_identical_dir,
+          admission,
+        )
+      }
+      (None, Some((head_line, head_after))) => {
+        *head_rest = head_after;
+        self.emit_single_diff(
+          stack,
+          head_line,
+          DiffSide::HeadOnly,
+          last_identical_dir,
+          admission,
+        )
+      }
+      (None, None) => Ok(true),
+    }
+  }
+
+  /// Emits one added (`HeadOnly`) or deleted (`BaseOnly`) manifest line into `stack`.
+  fn emit_single_diff(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    line: &[u8],
+    side: DiffSide,
+    last_identical_dir: Option<&[u8]>,
+    admission: &mut Admission,
+  ) -> Result<bool, LayoutRefusal> {
+    let Some(entry) = manifest::parse(line) else {
+      return Ok(false);
+    };
+    let (dir, name) = split_dir_name(entry.path);
+    self.close_diff_not_holding(stack, dir, admission)?;
+    open_diff_down_to(stack, dir, last_identical_dir, admission)?;
+    admission.charge_items::<TreeEntry>(1)?;
+    admission.charge(to_u64(name.len()).saturating_add(to_u64(entry.path.len())))?;
+    let Some(id) = ObjectKey::new(&entry.node) else {
+      return Err(LayoutRefusal::Unnamed);
+    };
+    let tree_entry = TreeEntry {
+      name: name.to_vec(),
+      kind: kind_of(entry.flag),
+      id,
+    };
+    if let Some(open) = stack.last_mut() {
+      match side {
+        DiffSide::BaseOnly => {
+          open.seen_in_base = true;
+          open.base_entries.push(tree_entry);
+        }
+        DiffSide::HeadOnly => {
+          open.seen_in_head = true;
+          open.head_entries.push(tree_entry);
+          self.paths.insert(entry.node, entry.path.to_vec());
+        }
+      }
+    }
+    self.entries_touched = self.entries_touched.saturating_add(1);
+    Ok(true)
+  }
+
+  /// Emits one path present in both `base` and `head` with differing node or flag.
+  fn emit_modified_diff(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    (base_line, head_line): (&[u8], &[u8]),
+    last_identical_dir: Option<&[u8]>,
+    admission: &mut Admission,
+  ) -> Result<bool, LayoutRefusal> {
+    let (Some(base_entry), Some(head_entry)) =
+      (manifest::parse(base_line), manifest::parse(head_line))
+    else {
+      return Ok(false);
+    };
+    let (dir, name) = split_dir_name(head_entry.path);
+    self.close_diff_not_holding(stack, dir, admission)?;
+    open_diff_down_to(stack, dir, last_identical_dir, admission)?;
+    admission.charge_items::<TreeEntry>(2)?;
+    admission.charge(
+      to_u64(name.len())
+        .saturating_mul(2)
+        .saturating_add(to_u64(head_entry.path.len())),
+    )?;
+    let (Some(base_id), Some(head_id)) = (
+      ObjectKey::new(&base_entry.node),
+      ObjectKey::new(&head_entry.node),
+    ) else {
+      return Err(LayoutRefusal::Unnamed);
+    };
+    if let Some(open) = stack.last_mut() {
+      open.seen_in_base = true;
+      open.seen_in_head = true;
+      open.base_entries.push(TreeEntry {
+        name: name.to_vec(),
+        kind: kind_of(base_entry.flag),
+        id: base_id,
+      });
+      open.head_entries.push(TreeEntry {
+        name: name.to_vec(),
+        kind: kind_of(head_entry.flag),
+        id: head_id,
+      });
+      self.paths.insert(head_entry.node, head_entry.path.to_vec());
+    }
+    self.entries_touched = self.entries_touched.saturating_add(2);
+    Ok(true)
+  }
+
+  /// Closes every open non-root directory on `stack` that does not hold `dir`.
+  fn close_diff_not_holding(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    dir: &[u8],
+    admission: &mut Admission,
+  ) -> Result<(), LayoutRefusal> {
+    while stack.len() > 1 && stack.last().is_some_and(|open| !holds(&open.path, dir)) {
+      self.close_diff(stack, admission)?;
+    }
+    Ok(())
+  }
+
+  /// Closes the innermost open [`DiffDir`], emitting synthetic `Directory` entries into its parent
+  /// according to `(seen_in_base, seen_in_head)` so `slates_merge::push::Walker` emits exact
+  /// `Mkdir`/`Rmdir`/descent operations.
+  fn close_diff(
+    &mut self,
+    stack: &mut Vec<DiffDir>,
+    admission: &mut Admission,
+  ) -> Result<(), LayoutRefusal> {
+    let Some(open) = stack.pop() else {
+      return Ok(());
+    };
+    let name = open
+      .path
+      .rsplit(|byte| *byte == SLASH)
+      .next()
+      .unwrap_or_default()
+      .to_vec();
+    let base_id = if open.seen_in_base {
+      Some(self.keep(open.base_entries, admission)?)
+    } else {
+      None
+    };
+    let head_id = if open.seen_in_head {
+      Some(self.keep(open.head_entries, admission)?)
+    } else {
+      None
+    };
+    if let Some(parent) = stack.last_mut() {
+      parent.seen_in_base |= open.seen_in_base;
+      parent.seen_in_head |= open.seen_in_head;
+      if let Some(id) = base_id {
+        parent.base_entries.push(TreeEntry {
+          name: name.clone(),
+          kind: EntryKind::Directory,
+          id,
+        });
+      }
+      if let Some(id) = head_id {
+        parent.head_entries.push(TreeEntry {
+          name,
+          kind: EntryKind::Directory,
+          id,
+        });
+      }
+    }
+    Ok(())
   }
 
   /// The text of the file revision `node`: the push's or the repository's, by the path a laid-out manifest named it at.
@@ -389,6 +808,146 @@ fn open_down_to(
   Ok(())
 }
 
+/// Opens the directories between the innermost open [`DiffDir`] and `dir`, seeding each newly
+/// opened directory's `(seen_in_base, seen_in_head)` from `last_identical_dir` (exact witness in
+/// sorted path order because all entries inside a directory form a single contiguous interval).
+fn open_diff_down_to(
+  stack: &mut Vec<DiffDir>,
+  dir: &[u8],
+  last_identical_dir: Option<&[u8]>,
+  admission: &mut Admission,
+) -> Result<(), PastAdmission> {
+  let top = stack
+    .last()
+    .map(|open| open.path.clone())
+    .unwrap_or_default();
+  if top.as_slice() == dir {
+    return Ok(());
+  }
+  let rest = if top.is_empty() {
+    dir
+  } else {
+    dir.get(top.len().saturating_add(1)..).unwrap_or_default()
+  };
+  let mut path = top;
+  for component in rest.split(|byte| *byte == SLASH) {
+    if !path.is_empty() {
+      path.push(SLASH);
+    }
+    path.extend_from_slice(component);
+    let witnessed = last_identical_dir.is_some_and(|prev| holds(&path, prev));
+    admission.charge_items::<DiffDir>(1)?;
+    admission.charge(to_u64(path.len()))?;
+    stack.push(DiffDir {
+      path: path.clone(),
+      seen_in_base: witnessed,
+      seen_in_head: witnessed,
+      base_entries: Vec::new(),
+      head_entries: Vec::new(),
+    });
+  }
+  Ok(())
+}
+
+/// Splits a manifest file path into `(parent_dir, basename)`.
+fn split_dir_name(path: &[u8]) -> (&[u8], &[u8]) {
+  match path.iter().rposition(|byte| *byte == SLASH) {
+    Some(at) => (
+      path.get(..at).unwrap_or_default(),
+      path.get(at.saturating_add(1)..).unwrap_or_default(),
+    ),
+    None => (EMPTY, path),
+  }
+}
+
+/// Whether `text` is empty or terminates with `\n` (valid flat manifest termination).
+fn manifest_terminated(text: &[u8]) -> bool {
+  text.is_empty() || text.ends_with(b"\n")
+}
+
+/// Length of the longest common byte prefix of `left` and `right`, scanning in 64-byte strides.
+fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+  /// Shape: 64-byte cache-line comparison stride so unchanged manifest spans scan at memory speed.
+  const STRIDE: usize = 64;
+  let mut matched = 0_usize;
+  let (left_chunks, _) = left.as_chunks::<STRIDE>();
+  let (right_chunks, _) = right.as_chunks::<STRIDE>();
+  for (left_chunk, right_chunk) in left_chunks.iter().zip(right_chunks.iter()) {
+    if left_chunk != right_chunk {
+      let diff = left_chunk
+        .iter()
+        .zip(right_chunk.iter())
+        .position(|(left_byte, right_byte)| left_byte != right_byte)
+        .unwrap_or(0);
+      return matched.saturating_add(diff);
+    }
+    matched = matched.saturating_add(STRIDE);
+  }
+  let tail_left = left.get(matched..).unwrap_or_default();
+  let tail_right = right.get(matched..).unwrap_or_default();
+  let tail_diff = tail_left
+    .iter()
+    .zip(tail_right.iter())
+    .position(|(left_byte, right_byte)| left_byte != right_byte)
+    .unwrap_or_else(|| tail_left.len().min(tail_right.len()));
+  matched.saturating_add(tail_diff)
+}
+
+/// Byte length of the leading complete newline-terminated identical lines shared by `left` and
+/// `right`.
+fn identical_lines_prefix(left: &[u8], right: &[u8]) -> usize {
+  let matched = common_prefix_len(left, right);
+  if matched == 0 {
+    return 0;
+  }
+  left
+    .get(..matched)
+    .and_then(|prefix| prefix.iter().rposition(|byte| *byte == b'\n'))
+    .map_or(0, |newline| newline.saturating_add(1))
+}
+
+/// First line (without `\n`) of a non-empty newline-terminated manifest slice.
+fn first_manifest_line(block: &[u8]) -> &[u8] {
+  block
+    .iter()
+    .position(|byte| *byte == b'\n')
+    .and_then(|end| block.get(..end))
+    .unwrap_or(block)
+}
+
+/// Last line (without `\n`) of a non-empty newline-terminated manifest slice.
+fn last_manifest_line(block: &[u8]) -> &[u8] {
+  let trimmed = block.strip_suffix(b"\n").unwrap_or(block);
+  trimmed
+    .iter()
+    .rposition(|byte| *byte == b'\n')
+    .and_then(|prev| trimmed.get(prev.saturating_add(1)..))
+    .unwrap_or(trimmed)
+}
+
+/// Splits the first `\n`-terminated line (without `\n`) from `rest`.
+fn take_manifest_line(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+  if rest.is_empty() {
+    return None;
+  }
+  let end = rest.iter().position(|byte| *byte == b'\n')?;
+  let line = rest.get(..end)?;
+  let after = rest.get(end.saturating_add(1)..).unwrap_or_default();
+  Some((line, after))
+}
+
+/// Path slice (before `\0`) of one manifest line, returning `None` if empty or missing `\0`.
+fn path_of_line(line: &[u8]) -> Option<&[u8]> {
+  let nul = line.iter().position(|byte| *byte == 0)?;
+  line.get(..nul).filter(|path| !path.is_empty())
+}
+
+/// Parent directory slice of one manifest line (`EMPTY` for root files), or `None` if malformed.
+fn dir_of_line(line: &[u8]) -> Option<&[u8]> {
+  let path = path_of_line(line)?;
+  Some(split_dir_name(path).0)
+}
+
 /// What a manifest entry's flag makes of it in a tree.
 fn kind_of(flag: Flag) -> EntryKind {
   match flag {
@@ -511,6 +1070,7 @@ impl Layout {
       dirs: core::mem::take(&mut self.dirs),
       paths: core::mem::take(&mut self.paths),
       roots: core::mem::take(&mut self.roots),
+      entries_touched: 0,
     };
     let root = trees.lay_out_changeset(changeset, admission);
     self.dirs = trees.dirs;
@@ -540,6 +1100,7 @@ impl Layout {
       dirs: core::mem::take(&mut self.dirs),
       paths: core::mem::take(&mut self.paths),
       roots: core::mem::take(&mut self.roots),
+      entries_touched: 0,
     };
     read(&trees);
     self.dirs = trees.dirs;
@@ -701,10 +1262,14 @@ pub struct WorkBuild {
   /// The repository's file revision the build waits for, read from the node's changeset store between turns
   /// ([`WorkBuild::ask_waited`]).
   asked: Option<super::held::TextAsk>,
+  /// Count of manifest entries decoded/emitted during [`begin_work`] (non-vacuity counter).
+  diff_entries_touched: u64,
 }
 
-/// Begins building the work of `moved` (as [`work`] builds it whole): its base's and its head's trees laid out within
-/// `admission`, and the builder made within `room`, its turns under `pace`.
+/// Begins building the work of `moved` (as [`work`] builds it whole): when both `base` and `head`
+/// manifests are resident and `head` is not a verified 2-parent merge commit, builds minimal
+/// directory-aware `O(Delta)` synthetic trees (`W12-A1a`), falling back cleanly to full layout
+/// otherwise; then constructs the paced builder within `room`.
 pub fn begin_work(
   moved: &Move<'_>,
   revisions: (&Verified, &(impl Held + ?Sized)),
@@ -713,17 +1278,29 @@ pub fn begin_work(
 ) -> Result<WorkBuild, WorkRefused> {
   let (verified, held) = revisions;
   let mut trees = Trees::new(verified, held);
-  let base_tree = match moved.base.filter(|base| **base != NULL_NODE) {
-    Some(base) => Some(
-      trees
-        .lay_out_changeset(base, admission)
-        .map_err(WorkRefused::Layout)?,
-    ),
-    None => None,
+  let base_cs = moved.base.filter(|base| **base != NULL_NODE);
+  let is_two_parent_merge = verified
+    .changeset(moved.head)
+    .is_some_and(|arrived| arrived.p2 != NULL_NODE);
+  let (base_tree, tree) = match (base_cs, is_two_parent_merge) {
+    (Some(base), false) => trees
+      .lay_out_diff(base, moved.head, admission)
+      .map_err(WorkRefused::Layout)?,
+    _ => {
+      let base_tree = match base_cs {
+        Some(base) => Some(
+          trees
+            .lay_out_changeset(base, admission)
+            .map_err(WorkRefused::Layout)?,
+        ),
+        None => None,
+      };
+      let tree = trees
+        .lay_out_changeset(moved.head, admission)
+        .map_err(WorkRefused::Layout)?;
+      (base_tree, tree)
+    }
   };
-  let tree = trees
-    .lay_out_changeset(moved.head, admission)
-    .map_err(WorkRefused::Layout)?;
   let pushed = Push {
     name: moved.name,
     base_version: moved.base_version,
@@ -741,10 +1318,16 @@ pub fn begin_work(
     },
     building,
     asked: None,
+    diff_entries_touched: trees.entries_touched,
   })
 }
 
 impl WorkBuild {
+  /// Number of manifest entries decoded/emitted while constructing this work's trees
+  /// (non-vacuity counter: `<= 2` for a single-file incremental edit on a resident manifest).
+  pub fn diff_entries_touched(&self) -> u64 {
+    self.diff_entries_touched
+  }
   /// Begins asking the node's changeset store for the file revision the last turn waited for ([`push::Building::waiting`],
   /// A-767 C1), its text within `most` bytes: whether one was waited for. Its owner answers the ask
   /// ([`crate::render::StoreWants`]), then takes the text ([`WorkBuild::take_given`]) into its content store before the next
@@ -788,6 +1371,7 @@ impl WorkBuild {
       dirs: core::mem::take(&mut self.layout.dirs),
       paths: core::mem::take(&mut self.layout.paths),
       roots: core::mem::take(&mut self.layout.roots),
+      entries_touched: 0,
     };
     let advanced = self.building.advance(green, &trees);
     self.layout = Layout {
@@ -825,5 +1409,457 @@ impl crate::render::StoreWants for WorkBuild {
 
   fn reads_bases(&self) -> bool {
     true
+  }
+}
+
+#[cfg(test)]
+mod diff_tests {
+  use std::borrow::Cow;
+  use std::collections::BTreeMap;
+
+  use slates_merge::{Green, Outcome};
+
+  use super::{Move, WorkRefused, begin_work, work};
+  use crate::push::verify::{Arrived, Held, Verified};
+  use crate::{Admission, NULL_NODE, Node, node};
+
+  /// Shape: generous work room for diff parity tests.
+  const TEST_WORK_ROOM: u64 = 1 << 28;
+  /// Shape: deterministic push name for diff parity tests.
+  const TEST_NAME: [u8; 32] = [0x42; 32];
+
+  /// In-memory repository fixture storing changesets, manifests, and raw filerev texts by node.
+  #[derive(Default)]
+  struct MemHeld {
+    changesets: BTreeMap<Node, Vec<u8>>,
+    manifests: BTreeMap<Node, Vec<u8>>,
+    files: BTreeMap<(Vec<u8>, Node), Vec<u8>>,
+  }
+
+  impl Held for MemHeld {
+    fn changeset_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
+      self
+        .changesets
+        .get(node)
+        .map(|text| Cow::Borrowed(text.as_slice()))
+    }
+
+    fn manifest_text(&self, node: &Node) -> Option<Cow<'_, [u8]>> {
+      self
+        .manifests
+        .get(node)
+        .map(|text| Cow::Borrowed(text.as_slice()))
+    }
+
+    fn file_text(&self, path: &[u8], node: &Node) -> Option<Cow<'_, [u8]>> {
+      self
+        .files
+        .get(&(path.to_vec(), *node))
+        .map(|text| Cow::Borrowed(text.as_slice()))
+    }
+
+    fn stores_bytes(&self) -> bool {
+      false
+    }
+  }
+
+  impl MemHeld {
+    /// Commits a snapshot of `(path, filerev_text, flag)` with parents `(p1, p2)` into `self`,
+    /// returning `(changeset_node, Arrived)`.
+    fn commit(
+      &mut self,
+      parents: (Node, Node),
+      files: &[(&str, &[u8], &str)],
+      desc: &str,
+    ) -> (Node, Arrived) {
+      let mut entries: Vec<(&str, Node, &str)> = Vec::with_capacity(files.len());
+      for &(path, raw_text, flag) in files {
+        let fnode = node::compute(&NULL_NODE, &NULL_NODE, raw_text).expect("sha1 file");
+        self
+          .files
+          .entry((path.as_bytes().to_vec(), fnode))
+          .or_insert_with(|| raw_text.to_vec());
+        entries.push((path, fnode, flag));
+      }
+      entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+      let mut mf_text = Vec::new();
+      for (path, fnode, flag) in &entries {
+        mf_text.extend_from_slice(path.as_bytes());
+        mf_text.push(0);
+        mf_text.extend_from_slice(hex_of(fnode).as_bytes());
+        mf_text.extend_from_slice(flag.as_bytes());
+        mf_text.push(b'\n');
+      }
+      let mf_node = node::compute(&NULL_NODE, &NULL_NODE, &mf_text).expect("sha1 manifest");
+      self.manifests.insert(mf_node, mf_text);
+      let cs_text = format!("{}\ntest\n0 0\n\n{desc}", hex_of(&mf_node)).into_bytes();
+      let cs_node = node::compute(&parents.0, &parents.1, &cs_text).expect("sha1 cs");
+      self.changesets.insert(cs_node, cs_text.clone());
+      let arrived = Arrived {
+        node: cs_node,
+        p1: parents.0,
+        p2: parents.1,
+        link: cs_node,
+        text: cs_text,
+      };
+      (cs_node, arrived)
+    }
+  }
+
+  /// Lower-case hex encoding of a 20-byte Mercurial node.
+  fn hex_of(node: &Node) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(40);
+    for &byte in node {
+      out.push(char::from(HEX[usize::from(byte >> 4)]));
+      out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+  }
+
+  /// Builds a work via `begin_work` + `advance` and returns `(Result<Built, WorkRefused>, touched)`.
+  fn run_begin_work(
+    moved: &Move<'_>,
+    green: &Green,
+    verified: &Verified,
+    held: &MemHeld,
+  ) -> (Result<slates_merge::push::Built, WorkRefused>, u64) {
+    let mut room = Admission::new(u64::MAX);
+    let pace = slates_merge::pace::Pace::unbounded();
+    let mut building = match begin_work(moved, (verified, held), (TEST_WORK_ROOM, pace), &mut room)
+    {
+      Ok(building) => building,
+      Err(err) => return (Err(err), 0),
+    };
+    let touched = building.diff_entries_touched();
+    loop {
+      if let Some(built) = building.advance(green, (verified, held)) {
+        return (built, touched);
+      }
+    }
+  }
+
+  /// Builds a fresh `Green` seeded at `base_node`.
+  fn green_at(held: &MemHeld, base_node: &Node) -> Green {
+    let empty = Verified::default();
+    let mut green = Green::new();
+    let init = Move {
+      name: TEST_NAME,
+      base_version: 0,
+      base: None,
+      head: base_node,
+    };
+    let init_built = work(
+      &init,
+      &green,
+      (&empty, held),
+      TEST_WORK_ROOM,
+      &mut Admission::new(u64::MAX),
+    )
+    .expect("init work");
+    assert!(matches!(
+      green.submit(&init_built.increment),
+      Outcome::Accepted { .. }
+    ));
+    green
+  }
+
+  /// Submits both `full` and `diff` built increments onto independent greens and asserts
+  /// byte-identical `Increment`, `named`, resulting file maps, and `touched <= max_touched`.
+  fn assert_ok_parity(
+    label: &str,
+    (mut green_full, mut green_diff): (Green, Green),
+    (full, diff): (slates_merge::push::Built, slates_merge::push::Built),
+    (touched, max_touched): (u64, u64),
+  ) -> Green {
+    assert_eq!(
+      diff.increment, full.increment,
+      "{label}: increment must match full layout byte-for-byte"
+    );
+    assert_eq!(diff.named, full.named, "{label}: named objects must match");
+    assert!(
+      touched <= max_touched,
+      "{label}: touched {touched} entries, expected <= {max_touched}"
+    );
+    assert!(matches!(
+      green_full.submit(&full.increment),
+      Outcome::Accepted { .. }
+    ));
+    assert!(matches!(
+      green_diff.submit(&diff.increment),
+      Outcome::Accepted { .. }
+    ));
+    let full_files: BTreeMap<String, Vec<u8>> = green_full
+      .files_bytes()
+      .map(|(path, bytes)| (path, bytes.to_vec()))
+      .collect();
+    let diff_files: BTreeMap<String, Vec<u8>> = green_diff
+      .files_bytes()
+      .map(|(path, bytes)| (path, bytes.to_vec()))
+      .collect();
+    assert_eq!(diff_files, full_files, "{label}: green files must match");
+    green_diff
+  }
+
+  /// Lands `base_node` onto a fresh `Green`, then compares `begin_work` against full-layout
+  /// `tree::work` moving `base_node -> head_node`.
+  fn assert_parity(
+    label: &str,
+    held: &MemHeld,
+    verified: &Verified,
+    (base_node, head_node): (Node, Node),
+    max_touched: u64,
+  ) -> Green {
+    let green_full = green_at(held, &base_node);
+    let green_diff = green_at(held, &base_node);
+    let moved = Move {
+      name: TEST_NAME,
+      base_version: green_full.head(),
+      base: Some(&base_node),
+      head: &head_node,
+    };
+    let full = work(
+      &moved,
+      &green_full,
+      (verified, held),
+      TEST_WORK_ROOM,
+      &mut Admission::new(u64::MAX),
+    );
+    let (diff, touched) = run_begin_work(&moved, &green_diff, verified, held);
+    match (full, diff) {
+      (Ok(full), Ok(diff)) => assert_ok_parity(
+        label,
+        (green_full, green_diff),
+        (full, diff),
+        (touched, max_touched),
+      ),
+      (Err(full_err), Err(diff_err)) => {
+        assert_eq!(
+          diff_err, full_err,
+          "{label}: refusal must match full layout"
+        );
+        green_diff
+      }
+      (full, diff) => panic!("{label}: parity mismatch full={full:?} diff={diff:?}"),
+    }
+  }
+
+  /// Checks flag flips, copy metadata, and 2-parent merge commits against full layout.
+  fn check_flags_copy_and_merge(
+    held: &mut MemHeld,
+    base: Node,
+    base_files: &[(&str, &[u8], &str)],
+    partial_add: &[(&str, &[u8], &str)],
+  ) {
+    let empty = Verified::default();
+    let flag_flip: Vec<(&str, &[u8], &str)> = base_files
+      .iter()
+      .map(|&(path, bytes, flag)| match path {
+        "flags/run.sh" => (path, bytes, "x"),
+        "flags/link" => (path, b"dir/b.txt".as_slice(), flag),
+        _ => (path, bytes, flag),
+      })
+      .collect();
+    let (h_flag, _) = held.commit((base, NULL_NODE), &flag_flip, "flag-flip");
+    let g_e = assert_parity("(e) x/l flag flip", held, &empty, (base, h_flag), 4);
+    assert_eq!(g_e.mode("flags/run.sh"), Some(0o755));
+    assert_eq!(g_e.symlink("flags/link"), Some("dir/b.txt"));
+
+    let copy_raw =
+      b"\x01\ncopy: dir/a.txt\ncopyrev: 0000000000000000000000000000000000000000\n\x01\nalpha\n";
+    let mut with_copy = base_files.to_vec();
+    with_copy.push(("dir/a_copy.txt", copy_raw.as_slice(), ""));
+    let (h_copy, _) = held.commit((base, NULL_NODE), &with_copy, "copy-meta");
+    let g_f = assert_parity("(f) copy metadata", held, &empty, (base, h_copy), 1);
+    assert_eq!(
+      g_f
+        .files_bytes()
+        .find(|(p, _)| p == "dir/a_copy.txt")
+        .map(|(_, b)| b),
+      Some(b"alpha\n".as_slice())
+    );
+
+    let (branch_p2, _) = held.commit((base, NULL_NODE), partial_add, "branch-p2");
+    let mut merged_files = partial_add.to_vec();
+    merged_files.retain(|(p, ..)| *p != "solo/only.txt");
+    let (h_merge, merge_arrived) = held.commit((base, branch_p2), &merged_files, "merge-2p");
+    let verified_merge = Verified::of(vec![merge_arrived], Vec::new(), Vec::new());
+    assert_parity(
+      "(g) 2-parent merge via Held",
+      held,
+      &empty,
+      (base, h_merge),
+      2,
+    );
+    assert_parity(
+      "(g) 2-parent merge via Verified",
+      held,
+      &verified_merge,
+      (base, h_merge),
+      u64::MAX,
+    );
+  }
+
+  /// Checks nested dirs `a/b/c/d.txt`, kind conflicts, identical-node rename, and zero-diff.
+  fn check_nested_and_kind_edges(
+    held: &mut MemHeld,
+    base: Node,
+    base_files: &[(&str, &[u8], &str)],
+  ) {
+    let empty = Verified::default();
+    let nested_edit: Vec<(&str, &[u8], &str)> = base_files
+      .iter()
+      .map(|&(path, bytes, flag)| {
+        if path == "a/b/c/d.txt" {
+          (path, b"deep2\n".as_slice(), flag)
+        } else {
+          (path, bytes, flag)
+        }
+      })
+      .collect();
+    let (h_nested_edit, _) = held.commit((base, NULL_NODE), &nested_edit, "nested-edit");
+    assert_parity(
+      "(h1) nested 1-file edit",
+      held,
+      &empty,
+      (base, h_nested_edit),
+      2,
+    );
+
+    let mut nested_partial = base_files.to_vec();
+    nested_partial.retain(|(p, ..)| *p != "a/b/c/d.txt");
+    let (h_nested_partial, _) = held.commit((base, NULL_NODE), &nested_partial, "nested-partial");
+    assert_parity(
+      "(h2) nested partial-dir delete",
+      held,
+      &empty,
+      (base, h_nested_partial),
+      1,
+    );
+
+    let mut nested_empty = base_files.to_vec();
+    nested_empty.retain(|(p, ..)| *p != "a/b/c/d.txt" && *p != "a/b/c/stay.txt");
+    let (h_nested_empty, _) = held.commit((base, NULL_NODE), &nested_empty, "nested-empty");
+    assert_parity(
+      "(h3) nested full-dir unwind",
+      held,
+      &empty,
+      (base, h_nested_empty),
+      2,
+    );
+
+    let file_to_link: Vec<(&str, &[u8], &str)> = base_files
+      .iter()
+      .map(|&(path, bytes, flag)| (path, bytes, if path == "dir/a.txt" { "l" } else { flag }))
+      .collect();
+    let (h_kind_link, _) = held.commit((base, NULL_NODE), &file_to_link, "file-to-link");
+    assert_parity(
+      "(i1) file-to-symlink KindChanged",
+      held,
+      &empty,
+      (base, h_kind_link),
+      2,
+    );
+
+    let mut file_to_dir = base_files.to_vec();
+    file_to_dir.retain(|(p, ..)| *p != "dir/a.txt");
+    file_to_dir.push(("dir/a.txt/child.txt", b"child\n", ""));
+    let (h_kind_dir, _) = held.commit((base, NULL_NODE), &file_to_dir, "file-to-dir");
+    assert_parity(
+      "(i2) file-to-dir KindChanged",
+      held,
+      &empty,
+      (base, h_kind_dir),
+      2,
+    );
+
+    let mut rename_same = base_files.to_vec();
+    rename_same.retain(|(p, ..)| *p != "dir/b.txt");
+    rename_same.push(("dir/b_renamed.txt", b"beta\n", ""));
+    let (h_rename, _) = held.commit((base, NULL_NODE), &rename_same, "rename-same-node");
+    assert_parity(
+      "(i3) identical-node rename",
+      held,
+      &empty,
+      (base, h_rename),
+      2,
+    );
+
+    let (h_same, _) = held.commit((base, NULL_NODE), base_files, "no-change");
+    assert_parity("(i4) identical manifest", held, &empty, (base, h_same), 0);
+  }
+
+  /// W12-A1a oracle parity test: compares `begin_work`'s directory-aware `O(Delta)` manifest diff
+  /// against full `tree::work` layout across:
+  /// (a) partial-dir delete (NO `Rmdir`), (b) partial-dir add (NO `Mkdir`),
+  /// (c) last-file delete (`Rmdir`), (d) first-file add (`Mkdir`),
+  /// (e) `x`/`l` flag flips + symlink update + kind conflict,
+  /// (f) copy metadata (`filerev` header),
+  /// (g) 2-parent merge commit,
+  /// (h) nested dirs `a/b/c/d.txt` + ASCII ordering (`a/b-file` vs `a/b/c.txt`) + non-vacuity
+  ///     `diff_entries_touched <= 2`.
+  #[test]
+  fn tree_diff_partial_dir_edges() {
+    let mut held = MemHeld::default();
+    let empty = Verified::default();
+    let mut bg_paths: Vec<String> = (0..60).map(|idx| format!("bg/f{idx:03}.txt")).collect();
+    bg_paths.push("a/b-file".to_owned());
+    let mut base_files: Vec<(&str, &[u8], &str)> = bg_paths
+      .iter()
+      .map(|path| (path.as_str(), b"keep\n".as_slice(), ""))
+      .collect();
+    base_files.extend_from_slice(&[
+      ("dir/a.txt", b"alpha\n", ""),
+      ("dir/b.txt", b"beta\n", ""),
+      ("solo/only.txt", b"only\n", ""),
+      ("flags/run.sh", b"#!/bin/sh\n", ""),
+      ("flags/link", b"dir/a.txt", "l"),
+      ("a/b/c/d.txt", b"deep1\n", ""),
+      ("a/b/c/stay.txt", b"stay\n", ""),
+    ]);
+    let (base, _) = held.commit((NULL_NODE, NULL_NODE), &base_files, "base");
+
+    let mut partial_del = base_files.clone();
+    partial_del.retain(|(p, ..)| *p != "dir/b.txt");
+    let (h_partial_del, _) = held.commit((base, NULL_NODE), &partial_del, "partial-del");
+    let g_a = assert_parity(
+      "(a) partial-dir delete",
+      &held,
+      &empty,
+      (base, h_partial_del),
+      1,
+    );
+    assert_eq!(
+      g_a
+        .files_bytes()
+        .find(|(p, _)| p == "dir/a.txt")
+        .map(|(_, b)| b),
+      Some(b"alpha\n".as_slice())
+    );
+    assert!(g_a.files_bytes().find(|(p, _)| p == "dir/b.txt").is_none());
+
+    let mut partial_add = base_files.clone();
+    partial_add.push(("dir/c.txt", b"gamma\n", ""));
+    let (h_partial_add, _) = held.commit((base, NULL_NODE), &partial_add, "partial-add");
+    assert_parity(
+      "(b) partial-dir add",
+      &held,
+      &empty,
+      (base, h_partial_add),
+      1,
+    );
+
+    let mut last_del = base_files.clone();
+    last_del.retain(|(p, ..)| *p != "solo/only.txt");
+    let (h_last_del, _) = held.commit((base, NULL_NODE), &last_del, "last-del");
+    assert_parity("(c) last-file delete", &held, &empty, (base, h_last_del), 1);
+
+    let mut first_add = base_files.clone();
+    first_add.push(("fresh/new/file.txt", b"fresh\n", ""));
+    let (h_first_add, _) = held.commit((base, NULL_NODE), &first_add, "first-add");
+    assert_parity("(d) first-file add", &held, &empty, (base, h_first_add), 1);
+
+    check_flags_copy_and_merge(&mut held, base, &base_files, &partial_add);
+    check_nested_and_kind_edges(&mut held, base, &base_files);
   }
 }

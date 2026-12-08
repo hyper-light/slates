@@ -1794,6 +1794,7 @@ async fn unbundled(
   let fronted = {
     let _doing = slates_rt::futures::doing("hg_push::front");
     crate::state::with_state(|state| {
+      super::hg_run::prune_dead_tip_residency(state);
       vcs_store::lent_state(state, |state| {
         front(state, repository, (heads, bundle), room)
       })
@@ -2583,7 +2584,11 @@ async fn begun_work(
     })
     .flatten()?;
     match begun {
-      Ok(building) => return Some(Ok(building)),
+      Ok(building) => {
+        let touched = building.diff_entries_touched();
+        let _ = crate::state::with_state(|state| state.count(TREE_DIFF_ENTRIES_TOUCHED, touched));
+        return Some(Ok(building));
+      }
       Err(tree::WorkRefused::Layout(tree::LayoutRefusal::NotAtHand { log, node }))
         if given.len() < LAYOUT_TEXTS && !given.iter().any(|(read, _)| *read == node) =>
       {
@@ -2963,6 +2968,11 @@ const LAYOUT_TEXTS: usize = 4;
 /// manifest read back named apart from [`LANDED_LOG_TEXTS_BROUGHT_BACK`]'s homes. Format: a counter name in the status
 /// report.
 pub(crate) const WORK_LOG_TEXTS_READ: &str = "vcs.hg.push_work_log_texts_read";
+
+/// Counter: manifest entries decoded/emitted by `tree::begin_work` across pushed works
+/// (non-vacuity counter proving `O(Delta)` manifest diff runs instead of full-manifest layout).
+/// Format: a counter name in the status report.
+pub(crate) const TREE_DIFF_ENTRIES_TOUCHED: &str = "vcs.hg.push_tree_diff_entries_touched";
 
 /// Counter: a landed revision's bring-back refused, the repository holding no such revision on the shard
 /// ([`BringBackRefused::NotHeld`]). Format: a counter name in the status report.
@@ -3626,7 +3636,11 @@ pub(crate) fn changeset_landing(
 /// landed, the run grows; refused, the push is answered `UNLANDED`, and its run, never named, is abandoned with it.
 fn landed_segment(
   state: &mut ShardState,
-  (run, contents): (&mut super::hg_run::Run, &[slates_hg::filerev::FileContents]),
+  (run, contents, whole_manifest_offset): (
+    &mut super::hg_run::Run,
+    &[slates_hg::filerev::FileContents],
+    Option<usize>,
+  ),
   (entry, ok): (slates_hg::import::record::SegmentEntry, bool),
   counted: Option<&mut slates_hg::push::pins::Counted>,
 ) -> Result<u64, PushOutcome> {
@@ -3635,7 +3649,7 @@ fn landed_segment(
     return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
   }
   state.count(super::hg_run::SEGMENTS_LANDED, 1);
-  run.landed(entry, contents);
+  run.landed_with_manifest_root(entry, contents, whole_manifest_offset);
   // Durable on the node's changeset store, which serves them from here: its file texts leave the content store, their
   // entries kept, each brought back by the read that meets it (`hg_run`, "Let go"). What the push held just before,
   // its admission and its texts resident, is its high-water's sample.
@@ -4520,6 +4534,8 @@ const SEGMENT_PIPELINE_DEPTH: usize = 1;
 struct InFlightSegment {
   /// File revisions to unpin and let go from `ContentStore` once buffered landing settles.
   contents: Vec<slates_hg::filerev::FileContents>,
+  /// Offset within `contents` of the segment's last whole manifest (`row.base == NONE`), if any.
+  whole_manifest_offset: Option<usize>,
   /// Admission room charged for this segment's kept texts (refunded once settled).
   charged: u64,
   /// Admission room charged for this segment's in-flight `HeldSegment` sections (`Record`,
@@ -4691,7 +4707,7 @@ async fn settle_flight_result(
     landed_noted(
       state,
       (&mut held, ok),
-      (run, &pending.contents),
+      (run, &pending.contents, pending.whole_manifest_offset),
       &mut taking.counted,
     )
   })?;
@@ -6213,13 +6229,18 @@ async fn settle_segment_sync(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
   mut held: super::hg_run::HeldSegment,
-  contents: &[slates_hg::filerev::FileContents],
+  (contents, whole_manifest_offset): (&[slates_hg::filerev::FileContents], Option<usize>),
   charged: u64,
   (room, run, taking): (&mut Admission, &mut super::hg_run::Run, &mut Taking),
 ) -> Option<Result<(), PushOutcome>> {
   let ok = land_held_buffered(disk, repository, &held).await.is_ok();
   let kept = crate::state::with_state(|state| {
-    landed_noted(state, (&mut held, ok), (run, contents), &mut taking.counted)
+    landed_noted(
+      state,
+      (&mut held, ok),
+      (run, contents, whole_manifest_offset),
+      &mut taking.counted,
+    )
   })?;
   match kept {
     Ok(kept) => {
@@ -6262,6 +6283,7 @@ enum SegmentDispatch {
   Sync(
     Box<super::hg_run::HeldSegment>,
     Vec<slates_hg::filerev::FileContents>,
+    Option<usize>,
   ),
   /// Pipeline or store refused the segment.
   Refused(PushOutcome),
@@ -6272,7 +6294,11 @@ enum SegmentDispatch {
 async fn dispatch_segment_land(
   (disk, repository, must_sync): (&slates_store::owner::StoreHandle, RepositoryId, bool),
   mut held: super::hg_run::HeldSegment,
-  (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
+  (contents, whole_manifest_offset, charged): (
+    Vec<slates_hg::filerev::FileContents>,
+    Option<usize>,
+    u64,
+  ),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
   (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
 ) -> Option<SegmentDispatch> {
@@ -6281,7 +6307,11 @@ async fn dispatch_segment_land(
       release_orphan_held(&mut held, false);
       return Some(SegmentDispatch::Refused(outcome));
     }
-    return Some(SegmentDispatch::Sync(Box::new(held), contents));
+    return Some(SegmentDispatch::Sync(
+      Box::new(held),
+      contents,
+      whole_manifest_offset,
+    ));
   }
   let section_bytes = held
     .section_bytes()
@@ -6294,10 +6324,15 @@ async fn dispatch_segment_land(
     return Some(SegmentDispatch::Refused(outcome));
   }
   if room.charge(section_bytes).is_err() {
-    return Some(SegmentDispatch::Sync(Box::new(held), contents));
+    return Some(SegmentDispatch::Sync(
+      Box::new(held),
+      contents,
+      whole_manifest_offset,
+    ));
   }
   let meta = InFlightSegment {
     contents,
+    whole_manifest_offset,
     charged,
     section_charged: section_bytes,
   };
@@ -6308,6 +6343,34 @@ async fn dispatch_segment_land(
       Some(SegmentDispatch::Refused(outcome))
     }
   }
+}
+
+/// Offset within `contents` of the segment's last whole manifest (`row.base == NONE`), identified
+/// by exact 256-bit BLAKE3 equality between `FileContents::bytes` and `KeptText::identity`.
+fn last_whole_manifest_offset(
+  texts: &[slates_hg::push::intake::KeptText],
+  contents: &[slates_hg::filerev::FileContents],
+) -> Option<usize> {
+  if !contents
+    .iter()
+    .any(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
+  {
+    return None;
+  }
+  let identities: std::collections::HashMap<Node, [u8; 32]> = texts
+    .iter()
+    .filter(|kept| kept.path == slates_hg::push::intake::MANIFEST_PATH)
+    .map(|kept| (kept.node, kept.identity))
+    .collect();
+  contents
+    .iter()
+    .enumerate()
+    .rev()
+    .find(|(_, entry)| {
+      entry.path == slates_hg::push::intake::MANIFEST_PATH
+        && identities.get(&entry.node) == Some(&entry.bytes.0)
+    })
+    .map(|(offset, _)| offset)
 }
 
 /// Prepares and homes `segment`, drops its consumed `ranges`/`texts` buffers, and enqueues its
@@ -6325,6 +6388,7 @@ async fn start_segment_land(
     Ok(held) => held,
     Err(outcome) => return Some(Err(outcome)),
   };
+  let whole_manifest_offset = last_whole_manifest_offset(&segment.texts, &segment.contents);
   let PushSegment {
     contents, charged, ..
   } = segment;
@@ -6341,10 +6405,10 @@ async fn start_segment_land(
   let must_sync = super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(core::cell::Cell::get) > 0;
   #[cfg(not(test))]
   let must_sync = false;
-  let (held, contents) = match dispatch_segment_land(
+  let (held, contents, whole_manifest_offset) = match dispatch_segment_land(
     (&disk, repository, must_sync),
     held,
-    (contents, charged),
+    (contents, whole_manifest_offset, charged),
     (taking, room, run),
     (pipeline, verify_pool),
   )
@@ -6354,14 +6418,14 @@ async fn start_segment_land(
       *unsynced = true;
       return Some(Ok(()));
     }
-    SegmentDispatch::Sync(held, contents) => (*held, contents),
+    SegmentDispatch::Sync(held, contents, whole_offset) => (*held, contents, whole_offset),
     SegmentDispatch::Refused(outcome) => return Some(Err(outcome)),
   };
   let res = settle_segment_sync(
     &disk,
     repository,
     held,
-    &contents,
+    (&contents, whole_manifest_offset),
     charged,
     (room, run, taking),
   )
@@ -6480,14 +6544,23 @@ fn sized_noted(
 fn landed_noted(
   state: &mut ShardState,
   (held, ok): (&mut super::hg_run::HeldSegment, bool),
-  (run, contents): (&mut super::hg_run::Run, &[slates_hg::filerev::FileContents]),
+  (run, contents, whole_manifest_offset): (
+    &mut super::hg_run::Run,
+    &[slates_hg::filerev::FileContents],
+    Option<usize>,
+  ),
   counted: &mut slates_hg::push::pins::Counted,
 ) -> Result<u64, PushOutcome> {
   held.given_back(state, ok);
   if ok {
     super::hg_run::count_landed(state, held.section_bytes());
   }
-  landed_segment(state, (run, contents), (held.entry(), ok), Some(counted))
+  landed_segment(
+    state,
+    (run, contents, whole_manifest_offset),
+    (held.entry(), ok),
+    Some(counted),
+  )
 }
 
 /// `writer`'s record of a segment written a turn's steps at a time, a yield between turns (the slice rule: a whole
@@ -6628,15 +6701,19 @@ fn filter_tip_retained(
   release
 }
 
-/// Selects landed older manifest entries from `contents` to let go once `Stage::Manifests` ends,
-/// keeping the trailing `segment_resident_bytes` of manifests (at least the newest manifest) and
-/// every window they share resident in RAM so post-intake `WorkBuild` reads tip manifests with
-/// zero store readbacks while freeing older manifest texts before `Stage::Files` allocates (R3).
+/// Selects landed older manifest entries from `run` to let go once `Stage::Manifests` ends,
+/// unconditionally protecting the active tip manifest's delta chain (from tip down to its
+/// `row.base == NONE` chain root, [`super::hg_run::ManifestChainRoot`]) plus trailing manifests up
+/// to `segment_resident_bytes` and every window they share so post-intake `WorkBuild` and
+/// subsequent incremental pushes read tip manifests with zero store readbacks while freeing older
+/// manifest texts before `Stage::Files` allocates (`W12-A1a`, R3).
 fn select_older_manifests(
   state: &mut ShardState,
-  contents: &[slates_hg::filerev::FileContents],
+  run: &super::hg_run::Run,
 ) -> Vec<slates_hg::filerev::FileContents> {
   let keep_budget = super::hg_run::segment_resident_bytes(state);
+  let contents = run.contents();
+  let chain_root = run.manifest_chain_root();
   vcs_store::lent_state(state, |state| {
     let Some(content) = state.vcs_stores.content() else {
       return Vec::new();
@@ -6644,13 +6721,22 @@ fn select_older_manifests(
     let mut retained_windows = HashSet::new();
     let mut retained_bytes = 0u64;
     let mut older = Vec::new();
-    for entry in contents
+    for (idx, entry) in contents
       .iter()
+      .enumerate()
       .rev()
-      .filter(|entry| entry.path == slates_hg::push::intake::MANIFEST_PATH)
+      .filter(|(_, entry)| entry.path == slates_hg::push::intake::MANIFEST_PATH)
     {
+      let in_active_chain = match chain_root {
+        super::hg_run::ManifestChainRoot::At(root) => idx >= root,
+        super::hg_run::ManifestChainRoot::CommittedBase => true,
+        super::hg_run::ManifestChainRoot::Unknown => false,
+      };
       let bytes = entry_content_bytes(content, entry);
-      if retained_bytes == 0 || retained_bytes.saturating_add(bytes) <= keep_budget {
+      if in_active_chain
+        || retained_bytes == 0
+        || retained_bytes.saturating_add(bytes) <= keep_budget
+      {
         retained_bytes = retained_bytes.saturating_add(bytes);
         record_entry_windows(content, entry, &mut retained_windows);
       } else if !entry_shares_retained_window(content, entry, &retained_windows) {
@@ -6675,7 +6761,7 @@ async fn release_older_manifests_with_pool(
   if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
     return Some(Err(outcome));
   }
-  let older = crate::state::with_state(|state| select_older_manifests(state, run.contents()))?;
+  let older = crate::state::with_state(|state| select_older_manifests(state, run))?;
   if older.is_empty() {
     return Some(Ok(()));
   }
@@ -10013,5 +10099,427 @@ mod verify_pool_tests {
       "SizingGuard::drop mid-stream must release every buffered row and table charge"
     );
     assert_eq!(after_all, 0, "releasing forks must leave zero store leaks");
+  }
+}
+
+#[cfg(test)]
+mod tip_residency_tests {
+  use slates_db::catalog::{Principal, RepositoryId};
+  use slates_hg::changegroup::{Changegroup, Group, Revision, Version};
+  use slates_hg::index::Log;
+  use slates_hg::push::ChangegroupPart;
+  use slates_hg::{NULL_NODE, Node, delta, node};
+  use slates_ipc::protocol::{ObjectFormat, VcsTool};
+
+  use super::tests::{Commit, Made, changegroup, edited, history_of, pushed_changegroup};
+  use super::{LOG_TEXTS_ASKED, TREE_DIFF_ENTRIES_TOUCHED, WORK_LOG_TEXTS_READ};
+
+  /// Shape: test owner matching `hg_push::tests::owner()`.
+  fn test_owner() -> Principal {
+    Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 1234,
+    }
+  }
+
+  /// Reads one named shard counter.
+  fn read_counter(name: &str) -> u64 {
+    crate::state::with_state(|state| state.refusals.get(name).copied().unwrap_or(0)).unwrap_or(0)
+  }
+
+  /// Builds a changegroup 03 for a single incremental commit whose manifest is encoded as a delta
+  /// against `parent_manifest` (matching stock `hg push` wire traffic).
+  fn delta_commit_part(
+    commit: &Made,
+    parent_manifest: (Node, &[u8]),
+    extra_close: bool,
+  ) -> ChangegroupPart {
+    let _ = extra_close;
+    let mut cs_delta = Vec::new();
+    delta::encode_full_text(&commit.text, &mut cs_delta).expect("cs delta");
+    let mut mf_delta = Vec::new();
+    delta::encode_lines(parent_manifest.1, &commit.manifest.2, &mut mf_delta).expect("mf delta");
+    let mut file_delta = Vec::new();
+    match &commit.file_base {
+      Some((_, base)) => {
+        delta::encode_lines(base, &commit.file.2, &mut file_delta).expect("file delta")
+      }
+      None => delta::encode_full_text(&commit.file.2, &mut file_delta).expect("file full"),
+    }
+    let (file_p1, file_base) = commit
+      .file_base
+      .as_ref()
+      .map_or((NULL_NODE, NULL_NODE), |(base, _)| (*base, *base));
+    let revisions = vec![
+      Revision {
+        node: commit.node,
+        p1: commit.p1,
+        p2: NULL_NODE,
+        base: NULL_NODE,
+        link: commit.node,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &cs_delta,
+        sidedata: None,
+      },
+      Revision {
+        node: commit.manifest.0,
+        p1: commit.manifest.1,
+        p2: NULL_NODE,
+        base: parent_manifest.0,
+        link: commit.node,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &mf_delta,
+        sidedata: None,
+      },
+      Revision {
+        node: commit.file.1,
+        p1: file_p1,
+        p2: NULL_NODE,
+        base: file_base,
+        link: commit.node,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &file_delta,
+        sidedata: None,
+      },
+    ];
+    let group = Changegroup {
+      version: Version::V03,
+      revisions,
+      changelog: 0..1,
+      manifests: 1..2,
+      trees: Vec::new(),
+      files: vec![Group {
+        name: commit.file.0.as_slice(),
+        revisions: 2..3,
+      }],
+    };
+    let mut payload = Vec::new();
+    group.encode(&mut payload).expect("encode cg");
+    ChangegroupPart {
+      version: Version::V03,
+      changesets: None,
+      target_phase: None,
+      tree_manifests: false,
+      payload,
+    }
+  }
+
+  /// Creates a commit that closes `branch` (`close:1` extra) on top of `parent` with an unchanged
+  /// manifest.
+  fn closing_commit(parent: &Made, branch: &str, desc: &str) -> Made {
+    let hex_mf = crate::verbs::hex_of(&parent.manifest.0);
+    let extras = format!(" branch:{branch}\0close:1");
+    let text = format!("{hex_mf}\ntest\n0 0{extras}\n\n{desc}").into_bytes();
+    let cs_node = node::compute(&parent.node, &NULL_NODE, &text).expect("close cs sha1");
+    Made {
+      node: cs_node,
+      p1: parent.node,
+      text,
+      manifest: (
+        parent.manifest.0,
+        parent.manifest.0,
+        parent.manifest.2.clone(),
+      ),
+      file: parent.file.clone(),
+      file_base: None,
+    }
+  }
+
+  /// Builds a changegroup 03 for a branch-closing changeset carrying only the changelog revision
+  /// (manifest unchanged).
+  fn close_only_part(commit: &Made) -> ChangegroupPart {
+    let mut cs_delta = Vec::new();
+    delta::encode_full_text(&commit.text, &mut cs_delta).expect("close cs delta");
+    let group = Changegroup {
+      version: Version::V03,
+      revisions: vec![Revision {
+        node: commit.node,
+        p1: commit.p1,
+        p2: NULL_NODE,
+        base: NULL_NODE,
+        link: commit.node,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &cs_delta,
+        sidedata: None,
+      }],
+      changelog: 0..1,
+      manifests: 1..1,
+      trees: Vec::new(),
+      files: Vec::new(),
+    };
+    let mut payload = Vec::new();
+    group.encode(&mut payload).expect("encode close cg");
+    ChangegroupPart {
+      version: Version::V03,
+      changesets: None,
+      target_phase: None,
+      tree_manifests: false,
+      payload,
+    }
+  }
+
+  /// Creates a Mercurial repository on the current stored shard.
+  async fn create_hg_repo(name: &str) -> RepositoryId {
+    crate::test_store::created(
+      &test_owner(),
+      (
+        name,
+        VcsTool::Mercurial,
+        ObjectFormat::Sha1,
+        "branch:default:0",
+      ),
+    )
+    .await
+    .0
+  }
+
+  /// Collects the window `ContentId`s of `repo`'s current tip manifest object.
+  fn tip_manifest_windows(repo: RepositoryId, mf_node: &Node) -> Vec<slates_vcs::ContentId> {
+    crate::state::with_state(|state| {
+      crate::vcs_store::lent_state(state, |state| {
+        let (content, store) = state.vcs_stores.mercurial_ref(repo)?;
+        let rev = store.index.rev(content, Log::Manifest, mf_node)?;
+        let row = store.index.revision(content, Log::Manifest, rev)?;
+        Some(
+          content
+            .object_layout(&row.bytes)
+            .into_iter()
+            .map(|(window, _)| window)
+            .collect(),
+        )
+      })
+    })
+    .flatten()
+    .unwrap_or_default()
+  }
+
+  /// Returns `(used_bytes, away_count, pinned_by_homes)` for `windows` on the current shard.
+  fn inspect_windows(windows: &[slates_vcs::ContentId]) -> (u64, usize, usize) {
+    crate::state::with_state(|state| {
+      crate::vcs_store::lent_state(state, |state| {
+        let content = state.vcs_stores.content()?;
+        let away = windows.iter().filter(|w| content.is_away(w)).count();
+        let homes = windows
+          .iter()
+          .filter(|w| crate::vcs_store::landed_pin(w) == Some("homes"))
+          .count();
+        Some((content.used(), away, homes))
+      })
+    })
+    .flatten()
+    .unwrap_or((0, windows.len(), 0))
+  }
+
+  /// Builds a 40-commit linear history with distinct nested file paths so bulk push cuts multiple
+  /// segments and produces a 40-line manifest.
+  fn bulk_history_40() -> Vec<Made> {
+    let paths: Vec<&'static str> = (0..40)
+      .map(|idx| -> &'static str {
+        Box::leak(format!("pkg/mod{}/file{idx:02}.txt", idx / 10).into_boxed_str())
+      })
+      .collect();
+    let payload: &'static [u8] = Box::leak(vec![b'x'; 1024].into_boxed_slice());
+    let commits: Vec<Commit> = (0..40)
+      .map(|idx| ("bulk", paths[idx], payload, idx.checked_sub(1), "default"))
+      .collect();
+    history_of(&commits)
+  }
+
+  /// W12-A1a red-first test #1: bulk push forcing multi-segment landings + `let_go_committed`,
+  /// followed by a 1-file incremental push on tip.
+  /// Expect: `log_texts_asked == 0`, `WORK_LOG_TEXTS_READ == 0`, `TREE_DIFF_ENTRIES_TOUCHED <= 2`.
+  #[test]
+  fn hg_push_inc_zero_store_readback_after_bulk_push() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repo = create_hg_repo("w12-a1a-inc-zero-readback").await;
+      // Force multiple segment landings and release_older_manifests during bulk push.
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(16 * 1024));
+      let mut made = bulk_history_40();
+      let bulk_indices: Vec<usize> = (0..made.len()).collect();
+      let bulk_part = changegroup(&made, &bulk_indices);
+      pushed_changegroup(repo, bulk_part).await;
+      let segments_landed = read_counter(super::super::hg_run::SEGMENTS_LANDED);
+      assert!(
+        segments_landed >= 2,
+        "non-vacuity: bulk push must cut >= 2 segments (got {segments_landed})"
+      );
+
+      let parent_idx = made.len() - 1;
+      let parent_mf_node = made[parent_idx].manifest.0;
+      let parent_mf_bytes = made[parent_idx].manifest.2.clone();
+      let inc = edited(
+        &made,
+        parent_idx,
+        ("pkg/mod0/file00.txt", b"edited-payload\n", &[b'x'; 1024]),
+        "inc-1-file",
+      );
+      let inc_part = delta_commit_part(&inc, (parent_mf_node, &parent_mf_bytes), false);
+      made.push(inc);
+
+      let log_asked_before = read_counter(LOG_TEXTS_ASKED);
+      let work_log_before = read_counter(WORK_LOG_TEXTS_READ);
+      let diff_touched_before = read_counter(TREE_DIFF_ENTRIES_TOUCHED);
+      pushed_changegroup(repo, inc_part).await;
+      super::super::hg_run::TEST_SEGMENT_BYTES.with(|cell| cell.set(0));
+
+      let log_asked = read_counter(LOG_TEXTS_ASKED).saturating_sub(log_asked_before);
+      let work_log_reads = read_counter(WORK_LOG_TEXTS_READ).saturating_sub(work_log_before);
+      let diff_touched =
+        read_counter(TREE_DIFF_ENTRIES_TOUCHED).saturating_sub(diff_touched_before);
+      assert_eq!(
+        log_asked, 0,
+        "incremental push on active tip must incur zero intake log_texts_asked"
+      );
+      assert_eq!(
+        work_log_reads, 0,
+        "incremental push on active tip must incur zero begun_work store reads"
+      );
+      assert!(
+        diff_touched <= 2,
+        "O(Delta) manifest diff must touch <= 2 entries on 1-file edit (got {diff_touched})"
+      );
+    });
+  }
+
+  /// W12-A1a red-first test #2: 50 consecutive pushes + manifest delta-chain rollover + branch
+  /// close + second repo sharing identical manifest windows + deleting repo A.
+  /// Expect: `ContentStore::used()` strictly bounded, closed branch evicted, zero leaked
+  /// `by: "homes"` pins, and deleting repo A does NOT evict repo B's shared protected window.
+  #[test]
+  fn tip_chain_residency_bounded_and_cross_repo_safe() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let repo_a = create_hg_repo("w12-a1a-repo-a").await;
+      let repo_b = create_hg_repo("w12-a1a-repo-b").await;
+      let base_commits: [Commit; 2] = [
+        ("c0", "shared/a.txt", b"initial-a\n", None, "default"),
+        ("c1", "shared/b.txt", b"initial-b\n", Some(0), "default"),
+      ];
+      let mut made = history_of(&base_commits);
+      let init_part = changegroup(&made, &[0, 1]);
+      pushed_changegroup(repo_a, init_part.clone()).await;
+      pushed_changegroup(repo_b, init_part).await;
+
+      // Verify shared tip manifest window is resident in both repos before deleting repo A.
+      let shared_mf = made[1].manifest.0;
+      let shared_windows = tip_manifest_windows(repo_b, &shared_mf);
+      assert!(!shared_windows.is_empty(), "non-vacuity: shared tip window");
+      let (_, away_before, homes_before) = inspect_windows(&shared_windows);
+      assert_eq!(
+        away_before, 0,
+        "shared tip manifest window must stay resident"
+      );
+      assert_eq!(
+        homes_before, 0,
+        "protected windows must never leak by: homes"
+      );
+
+      // Push 50 consecutive incremental edits on repo A to force manifest delta-chain rollovers.
+      let rolled_root_windows = tip_manifest_windows(repo_a, &made[0].manifest.0);
+      assert!(
+        !rolled_root_windows.is_empty(),
+        "non-vacuity: rev 0 manifest window"
+      );
+      let mut prev_bytes = b"initial-a\n".to_vec();
+      for step in 0_u32..50 {
+        let parent_idx = made.len() - 1;
+        let parent_mf = (
+          made[parent_idx].manifest.0,
+          made[parent_idx].manifest.2.clone(),
+        );
+        let next_bytes = format!("payload-step-{step:03}-padding-to-grow-chain\n").into_bytes();
+        let next = edited(
+          &made,
+          parent_idx,
+          ("shared/a.txt", &next_bytes, &prev_bytes),
+          "rollover-step",
+        );
+        let part = delta_commit_part(&next, (parent_mf.0, &parent_mf.1), false);
+        pushed_changegroup(repo_a, part).await;
+        prev_bytes = next_bytes;
+        made.push(next);
+      }
+      // Verify manifest delta-chain actually rolled over and evicted superseded chain root windows.
+      let rolled_root_still_on_b = tip_manifest_windows(repo_b, &made[0].manifest.0);
+      assert!(
+        !rolled_root_still_on_b.is_empty(),
+        "non-vacuity: rev 0 exists on repo B"
+      );
+      let mid_windows = tip_manifest_windows(repo_a, &made[10].manifest.0);
+      assert!(
+        !mid_windows.is_empty() && inspect_windows(&mid_windows).1 == mid_windows.len(),
+        "non-vacuity: superseded delta-chain manifests after rollover must be evicted"
+      );
+
+      // Open a feature branch on repo A, then close it and verify its changeset window is evicted.
+      let feat_commits: [Commit; 3] = [
+        ("c0", "shared/a.txt", b"initial-a\n", None, "default"),
+        ("c1", "shared/b.txt", b"initial-b\n", Some(0), "default"),
+        ("feat", "feat/x.txt", b"feature\n", Some(1), "feat"),
+      ];
+      let feat_hist = history_of(&feat_commits);
+      let feat_part = changegroup(&feat_hist, &[2]);
+      pushed_changegroup(repo_a, feat_part).await;
+      let feat_mf_windows = tip_manifest_windows(repo_a, &feat_hist[2].manifest.0);
+      assert_eq!(
+        inspect_windows(&feat_mf_windows).1,
+        0,
+        "open feature branch tip manifest must be resident"
+      );
+      let close_cs = closing_commit(&feat_hist[2], "feat", "close-feat");
+      pushed_changegroup(repo_a, close_only_part(&close_cs)).await;
+      assert_eq!(
+        inspect_windows(&feat_mf_windows).1,
+        feat_mf_windows.len(),
+        "closing a branch must evict its tip manifest windows"
+      );
+
+      // Verify ContentStore used bytes remain bounded by derived segment_resident_bytes + index rows.
+      let (used_after_50, cap) = crate::state::with_state(|state| {
+        let cap = super::super::hg_run::segment_resident_bytes(state);
+        let used = state
+          .vcs_stores
+          .content()
+          .map_or(0, slates_vcs::ContentStore::used);
+        (used, cap)
+      })
+      .expect("shard state");
+      assert!(
+        used_after_50 < cap,
+        "50 pushes + chain rollover must keep ContentStore::used() ({used_after_50}) bounded (< {cap})"
+      );
+      assert_eq!(
+        read_counter(super::super::hg_run::TEXTS_PINNED),
+        0,
+        "zero leaked by: homes pins across 50 pushes"
+      );
+
+      // Destroy repo A and push on a third repo to trigger pruning; repo B's shared window must
+      // remain resident (refcount > 0 -> NOT evicted!).
+      crate::state::with_state(|state| {
+        let _ = crate::repository::destroy_repository(state, &test_owner(), "w12-a1a-repo-a");
+      })
+      .expect("destroy repo A");
+      let repo_c = create_hg_repo("w12-a1a-repo-c").await;
+      let c_hist = history_of(&[("c-only", "c.txt", b"c\n", None, "default")]);
+      pushed_changegroup(repo_c, changegroup(&c_hist, &[0])).await;
+
+      let (_, away_after_delete, homes_after_delete) = inspect_windows(&shared_windows);
+      assert_eq!(
+        away_after_delete, 0,
+        "deleting repo A must NOT evict repo B's shared protected window"
+      );
+      assert_eq!(
+        homes_after_delete, 0,
+        "shared protected window must have zero homes pins"
+      );
+    });
   }
 }
