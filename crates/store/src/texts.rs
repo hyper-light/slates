@@ -633,13 +633,13 @@ fn fill_matching_slots(
 }
 
 /// Writes each version a page's `rows` (keys under `start`, in key order) holds for an asked id into `found` at the
-/// id's place, the asks from `at` on matched as the rows pass them; the last id the page read in `last`. Returns
+/// id's place, advancing `at` strictly past every asked id `<=` the final scanned row. Returns
 /// [`PageStats`] counting inspected rows, distinct matched asks, and distinct absent asks passed.
 fn found_in_page(
   rows: &mantle_engine::rows::Rows,
   start: &[u8],
   (asked, at): (&Asked<'_>, &mut usize),
-  (found, last): (&mut [AskedVersion], &mut Vec<u8>),
+  found: &mut [AskedVersion],
 ) -> Result<PageStats, StoreError> {
   let mut stats = PageStats::default();
   for (key, value) in rows.iter() {
@@ -653,8 +653,6 @@ fn found_in_page(
       stats.matched_unique = stats.matched_unique.saturating_add(1);
       fill_matching_slots(asked, at, tool_id, version, found);
     }
-    last.clear();
-    last.extend_from_slice(tool_id);
     stats.scanned = stats.scanned.saturating_add(1);
   }
   Ok(stats)
@@ -1218,7 +1216,8 @@ struct PutKeyBuffers<'e> {
 }
 
 impl<'e> PutKeyBuffers<'e> {
-  /// Initializes fixed `K`, `H`, `T`, and `I` key prefixes for `(repository, sequence)`.
+  /// Initializes fixed `K`, `H`, `T`, and (when `max_tool_id_len > 0`) `I` key prefixes for
+  /// `(repository, sequence)`.
   fn new(repository: u128, sequence: u64, max_tool_id_len: usize) -> Self {
     let repo_bytes = repository.to_be_bytes();
     let seq_bytes = sequence.to_be_bytes();
@@ -1233,10 +1232,15 @@ impl<'e> PutKeyBuffers<'e> {
     let mut text = [0u8; TEXT_KEY_BYTES];
     stamp_bytes(&mut text, 0, &[TEXTS]);
     stamp_bytes(&mut text, 1, &repo_bytes);
-    let mut tool = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(max_tool_id_len));
-    tool.push(TOOLS);
-    tool.extend_from_slice(&repo_bytes);
-    tool.resize(TOOL_KEY_FIXED, 0);
+    let tool = if max_tool_id_len > 0 {
+      let mut buf = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(max_tool_id_len));
+      buf.push(TOOLS);
+      buf.extend_from_slice(&repo_bytes);
+      buf.resize(TOOL_KEY_FIXED, 0);
+      buf
+    } else {
+      Vec::new()
+    };
     Self {
       keeper,
       history,
@@ -1246,14 +1250,17 @@ impl<'e> PutKeyBuffers<'e> {
     }
   }
 
-  /// Updates the cached `path_hash` in `history` and `tool` only when `path` changed.
+  /// Updates the cached `path_hash` in `history` (and `tool` when allocated) only when `path`
+  /// changed.
   fn set_path(&mut self, path: &'e [u8]) {
     if self.last_path == Some(path) {
       return;
     }
     let hash = *blake3::hash(path).as_bytes();
     stamp_bytes(&mut self.history, REPO_PREFIX_BYTES, &hash);
-    stamp_bytes(&mut self.tool, REPO_PREFIX_BYTES, &hash);
+    if !self.tool.is_empty() {
+      stamp_bytes(&mut self.tool, REPO_PREFIX_BYTES, &hash);
+    }
     self.last_path = Some(path);
   }
 
@@ -1279,6 +1286,7 @@ impl<'e> PutKeyBuffers<'e> {
   }
 
   /// Formats `I[repo, last_path_hash, tool_id]` into the reused `tool` buffer.
+  /// Precondition: constructed with `max_tool_id_len > 0` and [`Self::set_path`] already called.
   fn tool_for(&mut self, tool_id: &[u8]) -> &[u8] {
     self.tool.truncate(TOOL_KEY_FIXED);
     self.tool.extend_from_slice(tool_id);
@@ -1293,7 +1301,9 @@ impl<'e> PutKeyBuffers<'e> {
 }
 
 /// Per-operation cache of landed payload lengths (`P` rows), holding the most recently queried
-/// identity inline so single-payload landings avoid hashing and map allocation entirely.
+/// identity inline so single-payload landings avoid hashing and map allocation entirely. Once a
+/// second distinct identity is resolved, `rest` holds every resolved identity (including `last`)
+/// so alternating multi-payload hits update `last` without evicting or re-inserting into `rest`.
 #[derive(Default)]
 struct PayloadLenCache {
   last: Option<(Identity, Option<u64>)>,
@@ -1326,7 +1336,10 @@ impl PayloadLenCache {
       None
     };
     if let Some((prev_id, prev_len)) = self.last.replace((*payload, resolved)) {
-      self.rest.insert(prev_id, prev_len);
+      if self.rest.is_empty() {
+        self.rest.insert(prev_id, prev_len);
+      }
+      self.rest.insert(*payload, resolved);
     }
     Ok(resolved)
   }
@@ -4730,24 +4743,37 @@ fn tool_prefix(repository: u128, path: &Identity) -> [u8; TOOL_KEY_FIXED] {
   prefix
 }
 
-/// Formats `prefix || tool_id` into reusable scratch buffer `key` without reallocating when `key`
-/// already holds `prefix` and enough capacity.
-fn write_tool_key(key: &mut Vec<u8>, prefix: &[u8; TOOL_KEY_FIXED], tool_id: &[u8]) {
-  if key.len() < TOOL_KEY_FIXED {
-    key.clear();
-    key.extend_from_slice(prefix);
-  } else {
-    key.truncate(TOOL_KEY_FIXED);
+/// Reusable `I`-table key buffer bound to one fixed `(repository, path_hash)` prefix so repeated
+/// formatting overwrites only the trailing `tool_id` without rewriting or re-checking the prefix.
+struct ToolKeyBuf {
+  buf: Vec<u8>,
+}
+
+impl ToolKeyBuf {
+  /// Allocates a buffer pre-stamped with `prefix` and capacity for `max_id_len` suffix bytes.
+  fn new(prefix: &[u8; TOOL_KEY_FIXED], max_id_len: usize) -> Self {
+    let mut buf = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(max_id_len));
+    buf.extend_from_slice(prefix);
+    Self { buf }
   }
-  key.extend_from_slice(tool_id);
+
+  /// Formats `prefix || tool_id` in place and borrows the full key.
+  fn format(&mut self, tool_id: &[u8]) -> &[u8] {
+    self.buf.truncate(TOOL_KEY_FIXED);
+    self.buf.extend_from_slice(tool_id);
+    &self.buf
+  }
+
+  /// Appends `tool_id` once and returns the owned key bytes.
+  fn into_key(mut self, tool_id: &[u8]) -> Vec<u8> {
+    self.buf.extend_from_slice(tool_id);
+    self.buf
+  }
 }
 
 /// A tool id row's key: the tag, the repository, the path's BLAKE3, the id's bytes.
 fn tool_key(repository: u128, path: &Identity, tool_id: &[u8]) -> Vec<u8> {
-  let prefix = tool_prefix(repository, path);
-  let mut key = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(tool_id.len()));
-  write_tool_key(&mut key, &prefix, tool_id);
-  key
+  ToolKeyBuf::new(&tool_prefix(repository, path), tool_id.len()).into_key(tool_id)
 }
 
 /// The first key past every key that begins with `prefix`: its last byte below 0xFF raised by one, the bytes after it
@@ -5322,10 +5348,9 @@ impl Store {
   /// slots in `found`.
   fn point_fill_remaining(
     &mut self,
-    prefix: &[u8; TOOL_KEY_FIXED],
     asked: &Asked<'_>,
     start_at: usize,
-    (key, value): (&mut Vec<u8>, &mut Vec<u8>),
+    (key, value): (&mut ToolKeyBuf, &mut Vec<u8>),
     found: &mut [AskedVersion],
   ) -> Result<(), StoreError> {
     if value.capacity() < TOOL_VALUE_BYTES {
@@ -5333,8 +5358,7 @@ impl Store {
     }
     let mut at = start_at;
     while let Some(id) = asked.id(at) {
-      write_tool_key(key, prefix, id);
-      if let Some(version) = self.tool_get_key(key, value)? {
+      if let Some(version) = self.tool_get_key(key.format(id), value)? {
         fill_matching_slots(asked, &mut at, id, version, found);
       } else {
         skip_asked_while(asked, &mut at, |next| next == id);
@@ -5350,12 +5374,12 @@ impl Store {
     (key, prefix, end): (&[u8], &[u8; TOOL_KEY_FIXED], Option<&[u8]>),
     limit: usize,
     (asked, at): (&Asked<'_>, &mut usize),
-    (found, last): (&mut [AskedVersion], &mut Vec<u8>),
+    found: &mut [AskedVersion],
   ) -> Result<(PageStats, bool, u64), StoreError> {
     let opened_before = self.rows_scan_opened();
     self.tool_scan_read();
     let (read, more) = self.scan_rows((key, end, limit), |rows, _| {
-      found_in_page(rows, prefix, (asked, at), (found, last))
+      found_in_page(rows, prefix, (asked, at), found)
     })?;
     let stats = read?;
     self.add_tool_rows_scanned(stats.scanned);
@@ -5383,34 +5407,29 @@ impl Store {
       order: &order,
     };
     let shape = batch_key_shape(&asked);
-    let mut key = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(shape.max_id_len));
-    key.extend_from_slice(&prefix);
+    let mut key = ToolKeyBuf::new(&prefix, shape.max_id_len);
     let mut value = Vec::new();
-    let mut last: Vec<u8> = Vec::new();
     let mut at = 0usize;
     let mut unique_left = shape.unique;
     while let Some(first) = asked.id(at) {
       if unique_left <= 1 {
-        self.point_fill_remaining(&prefix, &asked, at, (&mut key, &mut value), &mut found)?;
+        self.point_fill_remaining(&asked, at, (&mut key, &mut value), &mut found)?;
         break;
       }
-      write_tool_key(&mut key, &prefix, first);
       let (stats, more, opened) = self.scan_tool_page(
-        (&key, &prefix, end.as_deref()),
+        (key.format(first), &prefix, end.as_deref()),
         unique_left,
         (&asked, &mut at),
-        (&mut found, &mut last),
+        &mut found,
       )?;
-      if !more || stats.scanned == 0 {
-        break;
-      }
-      let tail_skipped = skip_asked_while(&asked, &mut at, |id| id <= last.as_slice());
       unique_left = unique_left
         .saturating_sub(stats.matched_unique)
-        .saturating_sub(stats.skipped_unique)
-        .saturating_sub(tail_skipped);
+        .saturating_sub(stats.skipped_unique);
+      if !more || stats.scanned == 0 || unique_left == 0 {
+        break;
+      }
       if is_sparse_scan(stats, self.page_size(), shape.avg_id_len, opened) {
-        self.point_fill_remaining(&prefix, &asked, at, (&mut key, &mut value), &mut found)?;
+        self.point_fill_remaining(&asked, at, (&mut key, &mut value), &mut found)?;
         break;
       }
     }
