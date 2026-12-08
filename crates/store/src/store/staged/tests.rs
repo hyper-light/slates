@@ -365,3 +365,65 @@ fn staged_rows_flush_refused_leaves_an_overwritten_key_as_it_was() {
   assert_eq!(value, b"old");
   assert_eq!(paged(&mut base, (b"", None), 64), before);
 }
+
+/// Asserts deleting a staged key at exact budget frees its value bytes, re-deleting succeeds,
+/// growing a deleted key past budget refuses without mutating, and shrinking frees room to regrow.
+fn assert_budget_delete_and_regrow(staged: &mut StagedRows<'_, SimFile>) {
+  let mut val = Vec::new();
+  staged.delete(b"k1").unwrap();
+  assert!(!staged.get(b"k1", &mut val).unwrap());
+  staged.put(b"k2", b"123456").unwrap();
+  staged.delete(b"k1").unwrap();
+  let err = staged.put(b"k1", b"z").unwrap_err();
+  assert!(matches!(err, Error::LimitExceeded { limit: 10, .. }));
+  assert!(!staged.get(b"k1", &mut val).unwrap());
+  staged.put(b"k2", b"123").unwrap();
+  staged.put(b"k1", b"xyz").unwrap();
+  staged.put(b"", b"").unwrap();
+}
+
+/// Asserts a zero-byte staged budget allows only `(b"", b"")` and refuses non-empty puts/deletes.
+fn assert_zero_budget_refusals(base: &mut ShardDb<SimFile>) {
+  let mut zero = StagedRows::new(base, BOUNDS, 0);
+  zero.put(b"", b"").unwrap();
+  assert!(matches!(
+    zero.put(b"a", b""),
+    Err(Error::LimitExceeded { limit: 0, .. })
+  ));
+  assert!(matches!(
+    zero.delete(b"k1"),
+    Err(Error::LimitExceeded { limit: 0, .. })
+  ));
+}
+
+/// W10-A R1 P4 (`StagedRows::stage_at_budget` boundary semantics): Do: fill a 10-byte buffer with
+/// `k1` (2+8 = 10 B), attempt a larger overwrite (`2+9 = 11 B`), apply an equal-size overwrite
+/// (`2+8 = 10 B`), exercise delete/re-delete/regrow at exact budget, and exercise a `budget == 0`
+/// buffer.
+///
+/// Expect: larger overwrites at exact budget refuse `LimitExceeded { limit: 10, .. }` without
+/// mutating `k1`; equal-size overwrites and re-deletes succeed in place; deletes free replaced
+/// value bytes; `budget == 0` accepts only `(b"", b"")` and refuses non-empty puts or deletes.
+#[test]
+fn staged_rows_stage_at_budget_handles_overwrites_deletes_and_zero_budget() {
+  let mut base = sim_rows_db(13);
+  base.put(b"k1", b"base1").unwrap();
+  base.put(b"k2", b"base2").unwrap();
+  let mut val = Vec::new();
+
+  let mut staged = StagedRows::new(&mut base, BOUNDS, 10);
+  staged.put(b"k1", b"12345678").unwrap();
+  let err = staged.put(b"k1", b"123456789").unwrap_err();
+  assert!(matches!(err, Error::LimitExceeded { limit: 10, .. }));
+  assert!(staged.get(b"k1", &mut val).unwrap());
+  assert_eq!(val, b"12345678", "refused larger overwrite must not mutate");
+
+  staged.put(b"k1", b"abcdefgh").unwrap();
+  val.clear();
+  assert!(staged.get(b"k1", &mut val).unwrap());
+  assert_eq!(val, b"abcdefgh", "equal-size overwrite at exact budget");
+
+  assert_budget_delete_and_regrow(&mut staged);
+  drop(staged);
+  assert_zero_budget_refusals(&mut base);
+}

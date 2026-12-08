@@ -12,10 +12,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use hyper_block::buf::Alignment;
+use hyper_block::file::{CachingRequest, DeviceFile};
+use mantle_engine::shard_db::ShardDb;
+use mantle_engine::store::Config as EngineConfig;
+use mantle_engine::trunk::TrunkConfig;
 use slates_land::store_root::{StoreGrant, StoreRoot};
 use slates_store::log::{Header, SectionKind, Tool};
 use slates_store::staging::Staging;
-use slates_store::store::{Contents, Sizing, Store};
+use slates_store::store::{Contents, Sizing, Store, StoreError};
 use slates_store::texts::{self, Place, TextCache, TextEntry};
 
 fn scratch(name: &str) -> PathBuf {
@@ -781,6 +786,13 @@ fn sparse_tool_id_lookups_do_not_scan_the_whole_log() {
   let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One tool-indexed text version: `(text_identity, TextRow)`.
+type ToolVersion = ([u8; 32], texts::TextRow);
+/// Serial oracle mapping each landed `tool_id` to its expected [`ToolVersion`].
+type ToolOracle = BTreeMap<Vec<u8>, ToolVersion>;
+/// Landed revlog fixture: tool ids in landing order plus their [`ToolOracle`].
+type HashedRevlog = (Vec<Vec<u8>>, ToolOracle);
+
 /// Shape: total revisions landed under one revlog path for sparse-vs-dense oracle testing.
 const SPARSE_ORACLE_TOTAL: u32 = 12_000;
 /// Shape: batch size modeled on Mercurial's ~1,000-revision clone/stream batches.
@@ -808,10 +820,7 @@ fn hashed_tool_id(domain: u8, rev: u32) -> Vec<u8> {
 /// Lands `total` revisions of `b"\0changelog"` with uniformly distributed 20-byte tool ids (plus a
 /// sibling `b"\0manifest"` row), returning the revisions in landing order and the independent oracle
 /// map of `tool_id -> expected (text_id, TextRow)`.
-fn land_hashed_revlog(
-  store: &mut Store,
-  total: u32,
-) -> (Vec<Vec<u8>>, BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>) {
+fn land_hashed_revlog(store: &mut Store, total: u32) -> HashedRevlog {
   let staging = Staging::new(0);
   let mut payload = Vec::new();
   let mut entries = Vec::with_capacity(total as usize + 1);
@@ -854,7 +863,7 @@ fn land_hashed_revlog(
     },
   });
   let payload_id = *blake3::hash(&payload).as_bytes();
-  let mut oracle = BTreeMap::new();
+  let mut oracle = ToolOracle::new();
   for entry in &mut entries {
     entry.place.payload = payload_id;
     if entry.path == b"\0changelog" {
@@ -891,12 +900,13 @@ fn land_hashed_revlog(
   (ordered_ids, oracle)
 }
 
-/// Calls `Store::texts_by_tools`, asserts byte-identical equality against `oracle` and counter
-/// conservation (`total == point + scan`), and returns the counter deltas.
-fn check_tools_against_oracle(
+/// Calls `Store::texts_by_tools` on `path`, asserts byte-identical equality against `oracle` and
+/// counter conservation (`total == point + scan`), and returns the counter deltas.
+fn check_path_tools_against_oracle(
   store: &mut Store,
+  path: &[u8],
   asked: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
+  oracle: &ToolOracle,
 ) -> ToolReadDelta {
   let before = (
     store.tool_reads(),
@@ -904,15 +914,14 @@ fn check_tools_against_oracle(
     store.tool_scan_reads(),
     store.tool_rows_scanned(),
   );
-  let got = store.texts_by_tools(1, b"\0changelog", asked).unwrap();
+  let got = store.texts_by_tools(1, path, asked).unwrap();
   let delta = ToolReadDelta {
     total: store.tool_reads() - before.0,
     point: store.tool_point_reads() - before.1,
     scan: store.tool_scan_reads() - before.2,
     rows_scanned: store.tool_rows_scanned() - before.3,
   };
-  let expected: Vec<Option<([u8; 32], texts::TextRow)>> =
-    asked.iter().map(|id| oracle.get(id).copied()).collect();
+  let expected: Vec<Option<ToolVersion>> = asked.iter().map(|id| oracle.get(id).copied()).collect();
   assert_eq!(got, expected, "texts_by_tools must match serial oracle");
   assert_eq!(
     delta.total,
@@ -922,12 +931,17 @@ fn check_tools_against_oracle(
   delta
 }
 
-/// Asserts sparse random 20-byte SHA-1 lookups switch to O(K) point gets instead of O(N) scans.
-fn assert_sparse_random_regime(
+/// Calls `Store::texts_by_tools` on `b"\0changelog"`, checking against `oracle`.
+fn check_tools_against_oracle(
   store: &mut Store,
-  ordered_ids: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
-) {
+  asked: &[Vec<u8>],
+  oracle: &ToolOracle,
+) -> ToolReadDelta {
+  check_path_tools_against_oracle(store, b"\0changelog", asked, oracle)
+}
+
+/// Asserts sparse random 20-byte SHA-1 lookups switch to O(K) point gets instead of O(N) scans.
+fn assert_sparse_random_regime(store: &mut Store, ordered_ids: &[Vec<u8>], oracle: &ToolOracle) {
   let sparse: Vec<Vec<u8>> = ordered_ids[..SPARSE_ORACLE_BATCH].to_vec();
   let delta = check_tools_against_oracle(store, &sparse, oracle);
   assert!(
@@ -947,10 +961,7 @@ fn assert_sparse_random_regime(
 }
 
 /// Asserts dense contiguous key spans remain strictly on the single-scan path.
-fn assert_dense_contiguous_regime(
-  store: &mut Store,
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
-) {
+fn assert_dense_contiguous_regime(store: &mut Store, oracle: &ToolOracle) {
   let dense: Vec<Vec<u8>> = oracle
     .keys()
     .skip(SPARSE_ORACLE_BATCH)
@@ -976,7 +987,7 @@ fn assert_dense_contiguous_regime(
 fn assert_duplicated_sparse_regime(
   store: &mut Store,
   ordered_ids: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
+  oracle: &ToolOracle,
 ) {
   // Shape: 200 distinct random keys repeated 5 times (1,000 slots total).
   let distinct = 200usize;
@@ -1001,11 +1012,12 @@ fn assert_duplicated_sparse_regime(
   );
 }
 
-/// Asserts mixed present/absent and all-absent sparse batches stay within O(K) reads and rows.
+/// Asserts mixed present/absent, all-absent sparse, and all-absent-before-first-key batches stay
+/// within O(K) reads and rows (finishing on page 1 when `unique_left == 0` without point gets).
 fn assert_mixed_and_absent_regimes(
   store: &mut Store,
   ordered_ids: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
+  oracle: &ToolOracle,
 ) {
   let distinct = 200usize;
   let mut mixed = Vec::with_capacity(distinct * 2);
@@ -1041,13 +1053,21 @@ fn assert_mixed_and_absent_regimes(
     absent_delta.rows_scanned <= absent.len() as u64,
     "all-absent batch must scan <= K rows: {absent_delta:?}"
   );
+
+  let before_all = vec![vec![0x00, 0x00], vec![0x00, 0x01]];
+  let early_done = check_tools_against_oracle(store, &before_all, oracle);
+  assert_eq!(
+    (early_done.scan, early_done.point),
+    (1, 0),
+    "asks exhausted on page 1 must break before point_fill_remaining: {early_done:?}"
+  );
 }
 
 /// Asserts single-key, repeated single-unique-key, and empty asks execute 1, 1, and 0 point gets.
 fn assert_single_and_empty_regimes(
   store: &mut Store,
   ordered_ids: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
+  oracle: &ToolOracle,
 ) {
   let single = check_tools_against_oracle(store, &ordered_ids[42..43], oracle);
   assert_eq!(
@@ -1068,11 +1088,7 @@ fn assert_single_and_empty_regimes(
 
 /// Asserts sparse random 20-byte SHA-1 lookups on a checkpointed on-disk trunk switch to O(K)
 /// point gets instead of scanning the full prefix.
-fn assert_on_disk_sparse_regime(
-  store: &mut Store,
-  ordered_ids: &[Vec<u8>],
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
-) {
+fn assert_on_disk_sparse_regime(store: &mut Store, ordered_ids: &[Vec<u8>], oracle: &ToolOracle) {
   // Shape: 250 random 20-byte hashes out of 12,000 on-disk rows (~48 rows/hit > 1 leaf page).
   let sparse_count = 250usize;
   let sparse: Vec<Vec<u8>> = ordered_ids[..sparse_count].to_vec();
@@ -1094,10 +1110,7 @@ fn assert_on_disk_sparse_regime(
 
 /// Asserts semi-dense on-disk asks (gap smaller than one leaf page of `I` rows) stay on the prefix
 /// scan path until the final tail where branch-open + scan cost exceeds point lookup cost.
-fn assert_on_disk_semi_dense_regime(
-  store: &mut Store,
-  oracle: &BTreeMap<Vec<u8>, ([u8; 32], texts::TextRow)>,
-) {
+fn assert_on_disk_semi_dense_regime(store: &mut Store, oracle: &ToolOracle) {
   let step = 4usize;
   let semi_dense: Vec<Vec<u8>> = oracle
     .keys()
@@ -1136,5 +1149,340 @@ fn texts_by_tools_adapts_between_sparse_point_gets_and_dense_prefix_scans() {
   assert_on_disk_sparse_regime(&mut store, &ordered_ids, &oracle);
   assert_on_disk_semi_dense_regime(&mut store, &oracle);
   assert_dense_contiguous_regime(&mut store, &oracle);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Deterministic xorshift PRNG for seeded variable-length key oracle tests.
+fn next_seeded(state: &mut u64) -> u64 {
+  *state ^= *state << 13;
+  *state ^= *state >> 7;
+  *state ^= *state << 17;
+  *state
+}
+
+/// Lands one batch of arbitrary `tool_ids` under `path` at `seq` and updates `oracle`.
+fn land_tool_batch(
+  store: &mut Store,
+  seq: u64,
+  path: &[u8],
+  tool_ids: &[Vec<u8>],
+  oracle: &mut ToolOracle,
+) {
+  let staging = Staging::new(0);
+  let mut payload = Vec::new();
+  let mut entries = Vec::with_capacity(tool_ids.len());
+  for (idx, tid) in tool_ids.iter().enumerate() {
+    let text = format!("seq={seq}:idx={idx}:len={}\n", tid.len()).into_bytes();
+    let offset = payload.len() as u64;
+    payload.extend_from_slice(&text);
+    entries.push(TextEntry {
+      path: path.to_vec(),
+      tool_id: tid.clone(),
+      text: *blake3::hash(&text).as_bytes(),
+      len: text.len() as u64,
+      base: None,
+      form: texts::Form::Raw,
+      place: Place {
+        payload: [0; 32],
+        offset,
+        len: text.len() as u64,
+      },
+    });
+  }
+  let payload_id = *blake3::hash(&payload).as_bytes();
+  for entry in &mut entries {
+    entry.place.payload = payload_id;
+    if !entry.tool_id.is_empty() {
+      oracle.entry(entry.tool_id.clone()).or_insert((
+        entry.text,
+        texts::TextRow {
+          sequence: seq,
+          len: entry.len,
+          base: entry.base,
+          place: entry.place,
+          form: entry.form,
+        },
+      ));
+    }
+  }
+  let section = texts::encode(&entries);
+  store
+    .land(
+      Header {
+        tool: Tool::Mercurial,
+        repository: 1,
+        sequence: seq,
+        judged_over: seq - 1,
+        grant: 1,
+        work: seq,
+        time_ns: seq,
+        sections: 0,
+      },
+      &[
+        (SectionKind::Payload, Contents::Bytes(&payload)),
+        (SectionKind::Texts, Contents::Bytes(&section)),
+      ],
+      &staging,
+    )
+    .unwrap();
+}
+
+/// Builds `count` deterministic variable-length (1..=25 B) keys from `rng`.
+fn random_varlen_keys(rng: &mut u64, count: usize) -> Vec<Vec<u8>> {
+  (0..count)
+    .map(|_| {
+      let len = (next_seeded(rng) % 25) as usize + 1;
+      (0..len).map(|_| (next_seeded(rng) & 0xFF) as u8).collect()
+    })
+    .collect()
+}
+
+/// Returns adversarial variable-length tool ids covering NUL padding, 7/8/9-byte prefix edges,
+/// shared 8-byte prefixes, non-ASCII, and `0xFF` sequences.
+fn adversarial_edge_tool_ids() -> Vec<Vec<u8>> {
+  vec![
+    b"\x00".to_vec(),
+    b"\x00\x00".to_vec(),
+    b"\x00\x01".to_vec(),
+    b"a".to_vec(),
+    b"a\x00".to_vec(),
+    b"a\x00\x00".to_vec(),
+    b"a\x00\x01".to_vec(),
+    b"a\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+    b"a\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+    b"a\x00\x00\x00\x00\x00\x00\x00\x01".to_vec(),
+    b"ab".to_vec(),
+    b"abcdefg".to_vec(),
+    b"abcdefgh".to_vec(),
+    b"abcdefgh\x00".to_vec(),
+    b"abcdefgh\x01".to_vec(),
+    b"abcdefgh1234567890".to_vec(),
+    vec![0x80],
+    vec![0x80, 0x00],
+    vec![0x80, 0xFF],
+    vec![0xFE; 8],
+    vec![0xFF],
+    vec![0xFF; 7],
+    vec![0xFF; 8],
+    vec![0xFF; 9],
+    vec![0xFF; 24],
+  ]
+}
+
+/// Verifies reversed/duplicated edge keys, empty tool ids, dense contiguous slices, sparse
+/// boundary-duplicate asks, and seeded random batches against `oracle`.
+fn assert_varlen_oracle_regime(
+  store: &mut Store,
+  path: &[u8],
+  edge_probes: &[Vec<u8>],
+  oracle: &ToolOracle,
+  rng: &mut u64,
+) {
+  let mut rev_dup: Vec<Vec<u8>> = edge_probes.iter().rev().cloned().collect();
+  rev_dup.extend(edge_probes.iter().cloned());
+  check_path_tools_against_oracle(store, path, &rev_dup, oracle);
+  check_path_tools_against_oracle(store, path, &[vec![], vec![]], oracle);
+  check_path_tools_against_oracle(
+    store,
+    path,
+    &[vec![], b"a".to_vec(), vec![], b"a\x00".to_vec()],
+    oracle,
+  );
+
+  let sorted: Vec<Vec<u8>> = oracle.keys().cloned().collect();
+  let dense_slice = &sorted[10..110];
+  let dense_delta = check_path_tools_against_oracle(store, path, dense_slice, oracle);
+  assert_eq!(
+    (dense_delta.scan, dense_delta.point),
+    (1, 0),
+    "dense variable-length contiguous slice must complete in one scan: {dense_delta:?}"
+  );
+
+  let boundary_sparse = vec![
+    sorted[0].clone(),
+    sorted[2].clone(),
+    sorted[2].clone(),
+    sorted[sorted.len() - 1].clone(),
+    sorted[sorted.len() - 1].clone(),
+    sorted[0].clone(),
+  ];
+  let sparse_delta = check_path_tools_against_oracle(store, path, &boundary_sparse, oracle);
+  assert!(
+    sparse_delta.point > 0,
+    "sparse variable-length ask spanning keyspace must fire point gets: {sparse_delta:?}"
+  );
+
+  for _ in 0..24 {
+    let ask_len = (next_seeded(rng) % 48) as usize;
+    let mut asked = Vec::with_capacity(ask_len);
+    for _ in 0..ask_len {
+      if next_seeded(rng).is_multiple_of(4) {
+        let len = (next_seeded(rng) % 12) as usize;
+        asked.push((0..len).map(|_| (next_seeded(rng) & 0xFF) as u8).collect());
+      } else {
+        asked.push(sorted[(next_seeded(rng) as usize) % sorted.len()].clone());
+      }
+    }
+    check_path_tools_against_oracle(store, path, &asked, oracle);
+  }
+}
+
+/// W10-A R1 P4 (variable-length / prefix / empty / non-ASCII / `0xFF` oracle): Do: land
+/// adversarial variable-length keys (NUL-padded prefixes, 7/8/9-byte shared-prefix edges,
+/// non-ASCII, `0xFF`, plus seeded variable-length fillers) across memtable, single-checkpoint
+/// trunk, and multi-branch checkpointed trunk + memtable delta; query dense, sparse, empty,
+/// duplicated, and randomized batches.
+///
+/// Expect: every answer equals the independent `ToolOracle` byte-for-byte, with dense slices
+/// completing in one scan and sparse spans firing point gets.
+#[test]
+fn texts_by_tools_matches_oracle_on_variable_length_prefix_and_edge_ids() {
+  let dir = scratch("varlen-edge-tools");
+  let mut store = open(&dir);
+  let mut oracle = ToolOracle::new();
+  let path = b"varlen-revlog";
+  let mut rng = 0xDEAD_BEEF_CAFE_1234_u64;
+
+  let mut edge_probes = adversarial_edge_tool_ids();
+  let mut batch1 = edge_probes.clone();
+  batch1.extend(random_varlen_keys(&mut rng, 200));
+  land_tool_batch(&mut store, 1, path, &batch1, &mut oracle);
+  let batch2 = random_varlen_keys(&mut rng, 200);
+  land_tool_batch(&mut store, 2, path, &batch2, &mut oracle);
+  edge_probes.extend([vec![], b"a\x00\x02".to_vec(), vec![0xFF; 25]]);
+
+  assert_varlen_oracle_regime(&mut store, path, &edge_probes, &oracle, &mut rng);
+  store.checkpoint().unwrap();
+  assert_varlen_oracle_regime(&mut store, path, &edge_probes, &oracle, &mut rng);
+
+  let batch3 = random_varlen_keys(&mut rng, 200);
+  land_tool_batch(&mut store, 3, path, &batch3, &mut oracle);
+  store.checkpoint().unwrap();
+  let batch4 = vec![b"a\x00\x00\x01".to_vec(), b"zzz-mem".to_vec()];
+  land_tool_batch(&mut store, 4, path, &batch4, &mut oracle);
+  assert_varlen_oracle_regime(&mut store, path, &edge_probes, &oracle, &mut rng);
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Overwrites the `I` rows for `tool_ids` in `dir/rows` with malformed short values while
+/// preserving the checkpointed `applied` offset so `Store::open` succeeds and `texts_by_tools`
+/// encounters the damaged rows directly.
+fn corrupt_tool_rows_on_disk(dir: &Path, path: &[u8], tool_ids: &[&[u8]]) {
+  let grant = StoreGrant {
+    repository: 1,
+    target: StoreRoot::identify(dir).unwrap(),
+    issued_ns: 0,
+  };
+  let root = StoreRoot::open(dir, &grant).unwrap();
+  let raw = root.open_file("rows").unwrap();
+  let file = DeviceFile::adopt(
+    raw,
+    &root.path_of("rows"),
+    CachingRequest::Buffered,
+    Alignment::BYTE,
+  )
+  .unwrap();
+  let page_size = file.layout_block().get();
+  let extent_pages = ((128 << 10) / page_size) as u32;
+  let max_extents = (1u64 << 30) / (u64::try_from(page_size).unwrap() * u64::from(extent_pages));
+  let (mut db, applied) = ShardDb::open(
+    file,
+    EngineConfig {
+      page_size,
+      extent_pages,
+      max_extents,
+    },
+    8 << 20,
+    TrunkConfig {
+      fanout: 8,
+      leaf_entries: (8 << 20) / 85,
+    },
+  )
+  .unwrap();
+  let hash = *blake3::hash(path).as_bytes();
+  for tool_id in tool_ids {
+    let mut key = Vec::with_capacity(49 + tool_id.len());
+    key.push(b'I');
+    key.extend_from_slice(&1u128.to_be_bytes());
+    key.extend_from_slice(&hash);
+    key.extend_from_slice(tool_id);
+    db.put(&key, b"corrupt-short-value").unwrap();
+  }
+  db.checkpoint(applied).unwrap();
+}
+
+/// W10-A R1 P4 (`StoreError::BadRow` propagation across scan-to-point-get transition): Do: land
+/// 500 sorted `I` rows, checkpoint, corrupt `I` values at key 0 (page-1 head), key 2 (page-1
+/// boundary), and key 450 (sparse tail reached after switching to `point_fill_remaining`), then
+/// reopen `Store` and query clean neighbors plus each corrupt position.
+///
+/// Expect: clean sparse neighbors succeed and prove the scan-to-point-get transition fires
+/// (`scan == 1`, `point > 0`); every ask hitting a corrupt row (scan head, page-1 boundary with
+/// duplicates, sparse point-get tail, or single-key fast path) propagates `Err(StoreError::BadRow)`.
+#[test]
+fn texts_by_tools_propagates_bad_row_across_scan_and_point_get_transition() {
+  let dir = scratch("corrupt-tool-transition");
+  let path = b"corrupt-transition";
+  let keys: Vec<Vec<u8>> = (0..500u32)
+    .map(|idx| format!("k{idx:04}").into_bytes())
+    .collect();
+  let mut oracle = ToolOracle::new();
+  {
+    let mut store = open(&dir);
+    land_tool_batch(&mut store, 1, path, &keys, &mut oracle);
+    store.checkpoint().unwrap();
+  }
+
+  corrupt_tool_rows_on_disk(&dir, path, &[&keys[450]]);
+  let mut store = open(&dir);
+  let clean_sparse = vec![
+    keys[0].clone(),
+    keys[200].clone(),
+    keys[449].clone(),
+    keys[451].clone(),
+  ];
+  let clean_delta = check_path_tools_against_oracle(&mut store, path, &clean_sparse, &oracle);
+  assert!(
+    clean_delta.scan == 1 && clean_delta.point > 0,
+    "clean sparse ask must exercise scan->point transition: {clean_delta:?}"
+  );
+  let tail_err = store.texts_by_tools(
+    1,
+    path,
+    &[keys[0].clone(), keys[200].clone(), keys[450].clone()],
+  );
+  assert!(
+    matches!(tail_err, Err(StoreError::BadRow)),
+    "corrupt sparse tail row must return BadRow, got {tail_err:?}"
+  );
+  let single_err = store.texts_by_tools(1, path, &keys[450..451]);
+  assert!(
+    matches!(single_err, Err(StoreError::BadRow)),
+    "corrupt single-key lookup must return BadRow, got {single_err:?}"
+  );
+  drop(store);
+
+  corrupt_tool_rows_on_disk(&dir, path, &[&keys[2]]);
+  let mut store = open(&dir);
+  let boundary_ask = vec![
+    keys[0].clone(),
+    keys[2].clone(),
+    keys[2].clone(),
+    keys[400].clone(),
+  ];
+  let boundary_err = store.texts_by_tools(1, path, &boundary_ask);
+  assert!(
+    matches!(boundary_err, Err(StoreError::BadRow)),
+    "corrupt page-1 boundary row must return BadRow, got {boundary_err:?}"
+  );
+  drop(store);
+
+  corrupt_tool_rows_on_disk(&dir, path, &[&keys[0]]);
+  let mut store = open(&dir);
+  let head_err = store.texts_by_tools(1, path, &[keys[0].clone(), keys[100].clone()]);
+  assert!(
+    matches!(head_err, Err(StoreError::BadRow)),
+    "corrupt page-1 head row must return BadRow, got {head_err:?}"
+  );
   let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1488,3 +1488,228 @@ fn r11_state_s1_shared_text_tool_promotion_scales_linearly() {
   }
   assert_r11_s1_tool_promotion_early_exits_on_first_live_keeper();
 }
+
+/// Wraps a real `ShardDb` as a [`crate::store::RowStore`] while counting `P`-row `get` lookups per
+/// payload identity so cache tests prove O(1)-per-distinct-payload engine work without relying on
+/// wall-clock timing.
+struct CountingRows {
+  db: mantle_engine::shard_db::ShardDb<hyper_block::sim::SimFile>,
+  p_gets: std::collections::HashMap<[u8; 32], usize>,
+  total_gets: usize,
+}
+
+impl CountingRows {
+  fn new(db: mantle_engine::shard_db::ShardDb<hyper_block::sim::SimFile>) -> Self {
+    Self {
+      db,
+      p_gets: std::collections::HashMap::new(),
+      total_gets: 0,
+    }
+  }
+
+  fn gets_for(&self, payload: &[u8; 32]) -> usize {
+    self.p_gets.get(payload).copied().unwrap_or(0)
+  }
+}
+
+impl crate::store::RowStore for CountingRows {
+  fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, mantle_engine::error::Error> {
+    self.total_gets = self.total_gets.saturating_add(1);
+    if key.first() == Some(&b'P')
+      && let Some(id_bytes) = key.get(1..)
+      && let Ok(id) = <[u8; 32]>::try_from(id_bytes)
+    {
+      *self.p_gets.entry(id).or_insert(0) += 1;
+    }
+    self.db.get(key, value)
+  }
+
+  fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), mantle_engine::error::Error> {
+    self.db.put(key, value)
+  }
+
+  fn delete(&mut self, key: &[u8]) -> Result<(), mantle_engine::error::Error> {
+    self.db.delete(key)
+  }
+
+  fn scan(
+    &mut self,
+    from: &[u8],
+    end: Option<&[u8]>,
+    limit: usize,
+    out: &mut mantle_engine::rows::Rows,
+    next: &mut Vec<u8>,
+  ) -> Result<bool, mantle_engine::error::Error> {
+    self.db.scan(from, end, limit, out, next)
+  }
+
+  fn payload_bounds_for(&self, _key: &[u8]) -> Option<(u64, u64)> {
+    None
+  }
+}
+
+/// Builds a `ShardDb<SimFile>` with a 64 KiB memtable for multi-hundred-entry `put_entries` tests.
+fn sim_rows_db_medium(seed: u64) -> mantle_engine::shard_db::ShardDb<hyper_block::sim::SimFile> {
+  let sim = hyper_block::sim::SimFile::new(
+    hyper_block::buf::Alignment::BYTE,
+    hyper_block::buf::Alignment::BYTE,
+    seed,
+  )
+  .unwrap();
+  mantle_engine::shard_db::ShardDb::create(
+    sim,
+    mantle_engine::store::Config {
+      page_size: 4096,
+      extent_pages: 32,
+      max_extents: 256,
+    },
+    64 * 1024,
+    mantle_engine::trunk::TrunkConfig {
+      fanout: 4,
+      leaf_entries: 64,
+    },
+  )
+  .unwrap()
+}
+
+/// Runs `put_entries` with `count` fresh delta entries in `delta_payload` whose bases live across
+/// `base_payloads` (cycled round-robin), returning the `CountingRows` lookup counts for landing 2.
+fn run_alternating_delta_put_entries(
+  seed: u64,
+  base_payloads: &[[u8; 32]],
+  delta_payload: [u8; 32],
+  count: usize,
+) -> CountingRows {
+  let mut db = sim_rows_db_medium(seed);
+  for payload in base_payloads {
+    seed_payload_row(&mut db, payload, 1024);
+  }
+  seed_payload_row(&mut db, &delta_payload, 1024);
+  let mut base_ids = Vec::with_capacity(count);
+  let mut landing1 = Vec::with_capacity(count);
+  for idx in 0..count {
+    let text_id = *blake3::hash(format!("base-{idx}").as_bytes()).as_bytes();
+    let path = format!("file-{idx}.txt").into_bytes();
+    let tid = format!("node-old-{idx:04}").into_bytes();
+    let payload = base_payloads[idx % base_payloads.len()];
+    base_ids.push(text_id);
+    landing1.push(make_synth_entry(&path, &tid, text_id, None, payload));
+  }
+  super::put_entries(&mut db, &test_header(1), landing1, (&[], None)).unwrap();
+
+  let mut landing2 = Vec::with_capacity(count);
+  for (idx, &base_id) in base_ids.iter().enumerate() {
+    let text_id = *blake3::hash(format!("delta-{idx}").as_bytes()).as_bytes();
+    let path = format!("file-{idx}.txt").into_bytes();
+    let tid = format!("node-new-{idx:04}").into_bytes();
+    landing2.push(make_synth_entry(
+      &path,
+      &tid,
+      text_id,
+      Some(base_id),
+      delta_payload,
+    ));
+  }
+  let mut counting = CountingRows::new(db);
+  let outcome = super::put_entries(&mut counting, &test_header(2), landing2, (&[], None)).unwrap();
+  assert!(outcome.watch.texts.is_empty());
+  assert!(outcome.watch.text_payloads.is_empty());
+  assert!(outcome.watch.tool_payloads.is_empty());
+  counting
+}
+
+/// W10-A R1 Blocker #1 (`PayloadLenCache::landed_len` multi-payload caching): Do:
+/// (1) land 1,000 fresh deltas in `P_new` referencing bases in `P_old` (2-payload alternation),
+/// (2) land 60 fresh deltas in `P_c` referencing bases alternating between `P_a` and `P_b`
+/// (3-payload alternation), and (3) query `PayloadLenCache::landed_len` directly across
+/// alternating live and absent payloads.
+///
+/// Expect: every distinct payload identity is queried from `RowStore::get` at most once (`<= 1`),
+/// never evicted on `rest` hits, and every live/absent length matches the seeded `P` rows.
+#[test]
+fn payload_len_cache_queries_each_distinct_payload_at_most_once_on_alternating_batches() {
+  let (p_old, p_new) = ([0x11u8; 32], [0x22u8; 32]);
+  let two_payload = run_alternating_delta_put_entries(777, &[p_old], p_new, 1_000);
+  assert_eq!(
+    two_payload.gets_for(&p_old),
+    1,
+    "2-payload batch must query P_old at most once (got {})",
+    two_payload.gets_for(&p_old)
+  );
+  assert_eq!(
+    two_payload.gets_for(&p_new),
+    1,
+    "2-payload batch must query P_new at most once (got {})",
+    two_payload.gets_for(&p_new)
+  );
+
+  let (p_a, p_b, p_c) = ([0x31u8; 32], [0x32u8; 32], [0x33u8; 32]);
+  let three_payload = run_alternating_delta_put_entries(778, &[p_a, p_b], p_c, 60);
+  for (label, payload) in [("P_a", p_a), ("P_b", p_b), ("P_c", p_c)] {
+    assert_eq!(
+      three_payload.gets_for(&payload),
+      1,
+      "3-payload batch must query {label} once (got {})",
+      three_payload.gets_for(&payload)
+    );
+  }
+
+  let mut db = sim_rows_db(779);
+  let p_absent = [0x99u8; 32];
+  seed_payload_row(&mut db, &p_a, 111);
+  seed_payload_row(&mut db, &p_b, 222);
+  seed_payload_row(&mut db, &p_c, 333);
+  let mut counting = CountingRows::new(db);
+  let mut cache = super::PayloadLenCache::default();
+  let mut scratch = Vec::new();
+  let probes = [
+    (p_a, Some(111)),
+    (p_b, Some(222)),
+    (p_a, Some(111)),
+    (p_b, Some(222)),
+    (p_c, Some(333)),
+    (p_absent, None),
+    (p_a, Some(111)),
+    (p_absent, None),
+    (p_c, Some(333)),
+    (p_b, Some(222)),
+  ];
+  for (payload, expected) in probes {
+    let got = cache
+      .landed_len(&mut counting, &payload, &mut scratch)
+      .unwrap();
+    assert_eq!(got, expected);
+  }
+  for payload in [p_a, p_b, p_c, p_absent] {
+    assert_eq!(counting.gets_for(&payload), 1);
+  }
+}
+
+/// W10-A R1 P4 (`PutKeyBuffers` with `max_tool_id_len == 0`): Do: run `put_entries` on a Git/SVN
+/// style batch where every entry has an empty `tool_id` across repeated and empty paths.
+///
+/// Expect: `T`, `H`, and `K` rows are written cleanly for every entry with zero `I` rows created.
+#[test]
+fn put_entries_with_empty_tool_ids_writes_t_h_k_rows_without_tool_index() {
+  let mut rows = sim_rows_db(780);
+  let payload = [0x55u8; 32];
+  seed_payload_row(&mut rows, &payload, 1024);
+  let (t1, t2, t3) = ([0x61u8; 32], [0x62u8; 32], [0x63u8; 32]);
+  let entries = vec![
+    make_synth_entry(b"src/lib.rs", b"", t1, None, payload),
+    make_synth_entry(b"src/lib.rs", b"", t2, Some(t1), payload),
+    make_synth_entry(b"", b"", t3, None, payload),
+  ];
+  let outcome = super::put_entries(&mut rows, &test_header(1), entries, (&[], None)).unwrap();
+  assert!(outcome.watch.texts.is_empty());
+  assert_eq!(get_text_row(&mut rows, &t1).unwrap().sequence, 1);
+  assert_eq!(get_text_row(&mut rows, &t2).unwrap().base, Some(t1));
+  assert_eq!(get_text_row(&mut rows, &t3).unwrap().sequence, 1);
+
+  let mut page = mantle_engine::rows::Rows::new();
+  let mut next = Vec::new();
+  let _ = rows
+    .scan(b"I", Some(b"J"), 16, &mut page, &mut next)
+    .unwrap();
+  assert!(page.is_empty(), "empty tool_ids must create zero I rows");
+}
