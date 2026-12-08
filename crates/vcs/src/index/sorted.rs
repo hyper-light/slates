@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::mem::{size_of, take};
 
 use crate::content::{ContentId, ContentRefused, ContentStore, Stored};
-use crate::filter::{KeyFilter, KeyHash};
+use crate::filter::{FilterPlan, KeyFilter, KeyHash};
 use crate::table::{TABLE_FRAME_BYTES, TABLE_MAGIC, TableRefused, body_len, compare_keys, row_len};
 
 use super::{
@@ -131,6 +131,11 @@ impl SortedRunBuilder {
     }
   }
 
+  /// Number of immutable tables already flushed into [`ContentStore`] for the in-progress run.
+  pub fn flushed_tables(&self) -> u64 {
+    u64::try_from(self.run_fences.len()).unwrap_or(u64::MAX)
+  }
+
   /// Appends one fresh row whose key strictly follows every previous key pushed to this builder,
   /// flushing the active table first when adding this row would pass `store.window()`.
   ///
@@ -165,9 +170,12 @@ impl SortedRunBuilder {
   /// Flushes any remaining buffered table and appends the completed run to `index`, returning
   /// the number of rows written (`0` when no rows were pushed).
   ///
-  /// If `index` still holds an unsealed tail, it is sealed first so the new run sits cleanly on
-  /// top. Refused (for example `OverBudget` on the final table), `index` is unchanged and `self`
-  /// retains ownership of its flushed tables and buffered rows for retry or [`SortedRunBuilder::abort`].
+  /// Flushes `self`'s final partial table before sealing any unsealed tail on `index`, so a
+  /// refusal while flushing `self` (for example `OverBudget` on the final table) leaves `index`
+  /// completely unchanged and `self` retaining its flushed tables and buffered rows for retry or
+  /// [`SortedRunBuilder::abort`]. If sealing a pre-existing tail on `index` subsequently refuses,
+  /// `self` retains all of its flushed tables for retry or [`SortedRunBuilder::abort`] while
+  /// `index`'s existing rows remain intact.
   pub fn finish_into(
     &mut self,
     index: &mut Index,
@@ -176,11 +184,11 @@ impl SortedRunBuilder {
     if self.rows == 0 && self.run_fences.is_empty() {
       return Ok(0);
     }
-    if !index.tail.is_empty() || index.sealing.is_some() {
-      index.seal_all(store)?;
-    }
     if self.rows > 0 {
       self.flush_table(store)?;
+    }
+    if !index.tail.is_empty() || index.sealing.is_some() {
+      index.seal_all(store)?;
     }
     let tables = u64::try_from(self.run_fences.len()).unwrap_or(u64::MAX);
     let deduplicated = take(&mut self.run_deduplicated);
@@ -310,20 +318,48 @@ impl SortedRunBuilder {
     Ok(())
   }
 
+  /// Plans the first-table [`KeyFilter`] (if not yet allocated) and enforces `store`'s budget
+  /// before any filter heap allocation occurs.
+  fn plan_flush_filter(
+    &self,
+    store: &ContentStore,
+    fence: u64,
+  ) -> Result<(Option<FilterPlan>, u64), IndexRefused> {
+    if self.run_filter.is_some() {
+      return Ok((None, fence));
+    }
+    let plan = KeyFilter::plan(self.expected_rows.max(self.rows), store.budget())
+      .ok_or(TableRefused::TooLarge)?;
+    let filter_bytes = plan.bytes().ok_or(TableRefused::TooLarge)?;
+    let charge = fence
+      .checked_add(filter_bytes)
+      .ok_or(TableRefused::TooLarge)?;
+    let room_after = store
+      .budget()
+      .saturating_sub(store.used().saturating_sub(self.buffered_charged));
+    if charge > room_after {
+      return Err(
+        ContentRefused::OverBudget {
+          need: charge,
+          room: room_after,
+        }
+        .into(),
+      );
+    }
+    Ok((Some(plan), charge))
+  }
+
   /// Flushes the non-empty active table to `store` and records its fence and key-filter bits.
   fn flush_table(&mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
     let last_span = self.last_key_span.ok_or(IndexRefused::LayerMissing)?;
     let last_len = last_span.1.saturating_sub(last_span.0);
     let fence = fence_charge_of(self.first_key.len(), last_len)?;
-    let new_filter = self
-      .run_filter
-      .is_none()
-      .then(|| KeyFilter::sized(self.expected_rows.max(self.rows), store.budget()));
-    let filter_bytes = new_filter.as_ref().map_or(0, KeyFilter::bytes);
-    let charge = fence
-      .checked_add(filter_bytes)
-      .ok_or(TableRefused::TooLarge)?;
+    let (filter_plan, charge) = self.plan_flush_filter(store, fence)?;
     self.encode_table_buf()?;
+    let new_filter = match filter_plan {
+      Some(plan) => Some(plan.allocate().ok_or(TableRefused::TooLarge)?),
+      None => None,
+    };
     let stored = store.put_tables(&[self.table_buf.as_slice()], self.buffered_charged, charge)?;
     let put = *stored.first().ok_or(IndexRefused::LayerMissing)?;
     self.record_flushed(store, put, new_filter, charge, last_span)

@@ -12,7 +12,7 @@
 //!
 //! **Pacing.** Within one turn, units of a step run in place in adaptive batches sized from the measured clock rate so
 //! the shard clock is sampled O(log N) times per turn rather than once per object, while `quantum.ns == 0` still runs
-//! strictly one unit per turn and every phase transition resets the batch stride to one.
+//! strictly one unit per turn and every phase or kind transition resets the batch stride to one.
 //!
 //! **One layout.** Because every object in `fresh` is absent from the fork, every assigned position is at least `base`,
 //! and `b'o' < b'p'`, streaming object rows then position rows directly through [`SortedRunBuilder`] flushes full tables
@@ -101,6 +101,7 @@ impl KindSlots {
 /// unit, and scales batch sizes from measured elapsed time while resetting on phase transitions.
 struct TurnPace {
   deadline: u64,
+  transition_cap: u64,
   last_sample: u64,
   stride: usize,
 }
@@ -109,8 +110,15 @@ impl TurnPace {
   /// Starts pacing a turn from `start` until `deadline`, seeded with `initial_stride` (`1` when
   /// `deadline == start` so zero-quantum turns execute strictly one unit).
   fn new(start: u64, deadline: u64, initial_stride: usize) -> TurnPace {
+    let half = u64::try_from(
+      u128::from(deadline.saturating_sub(start))
+        .checked_div(QUANTUM_HALF_DIVISOR)
+        .unwrap_or(0),
+    )
+    .unwrap_or(u64::MAX);
     TurnPace {
       deadline,
+      transition_cap: start.saturating_add(half),
       last_sample: start,
       stride: if deadline <= start {
         1
@@ -120,7 +128,9 @@ impl TurnPace {
     }
   }
 
-  /// Samples `clock`, updates `stride`, and returns `true` once the turn's deadline has been met.
+  /// Samples `clock`, updates `stride`, and returns `true` once the turn's deadline has been met
+  /// (or a phase/kind transition arrives once at least half the quantum is already spent, keeping
+  /// a new phase's startup work from stacking onto an almost-exhausted turn).
   fn check(&mut self, clock: &mut dyn Clock, outcome: BatchOutcome) -> bool {
     if matches!(outcome, BatchOutcome::Transitioned | BatchOutcome::Ended) {
       self.stride = 1;
@@ -133,7 +143,7 @@ impl TurnPace {
     self.last_sample = now;
     match outcome {
       BatchOutcome::Worked(ran) => self.adapt(ran, elapsed, self.deadline.saturating_sub(now)),
-      BatchOutcome::Transitioned => {}
+      BatchOutcome::Transitioned => return now >= self.transition_cap,
       BatchOutcome::Ended => return true,
     }
     false
@@ -195,33 +205,40 @@ impl PositionCursor {
     self.emitted = 0;
   }
 
-  /// Finds the next item in strictly ascending position order and returns it alongside the
-  /// updated cursor (leaving `self` untouched until the caller commits the row).
-  fn peek_next(
-    &self,
+  /// Inspects the single slot at `self.scan_at` for `target_kind`, emitting its `b'p'` row before
+  /// advancing `self` so an `OverBudget` refusal leaves `self` untouched with zero skipped or
+  /// duplicated rows. Returns `true` when this kind run is complete (`emitted >= need` or
+  /// `scan_at >= fresh.len()`).
+  fn step_slot(
+    &mut self,
+    store: &mut ContentStore,
+    builder: &mut SortedRunBuilder,
     fresh: &[FreshItem],
-    kinds: &[(u64, u64, Kind)],
-  ) -> Option<(FreshItem, PositionCursor)> {
-    let mut cursor = *self;
-    while let Some(&(start, end, target_kind)) = kinds.get(cursor.kind_at) {
-      let need = end.saturating_sub(start);
-      let Some(offset) = fresh
-        .get(cursor.scan_at..)
-        .and_then(|rest| rest.iter().position(|item| item.kind == target_kind))
-      else {
-        cursor.next_kind();
-        continue;
-      };
-      let at = cursor.scan_at.saturating_add(offset);
-      let item = *fresh.get(at)?;
-      cursor.scan_at = at.saturating_add(1);
-      cursor.emitted = cursor.emitted.saturating_add(1);
-      if cursor.emitted >= need {
-        cursor.next_kind();
-      }
-      return Some((item, cursor));
+    (target_kind, need): (Kind, u64),
+  ) -> Result<bool, StoreRefused> {
+    if self.emitted >= need {
+      return Ok(true);
     }
-    None
+    let Some(&item) = fresh.get(self.scan_at) else {
+      return Ok(true);
+    };
+    let next_emitted = if item.kind == target_kind {
+      let key = rows::position_key(item.position);
+      builder.push(
+        store,
+        NewRow {
+          key: &key,
+          contents: &[],
+          payload: item.id.as_bytes(),
+        },
+      )?;
+      self.emitted.saturating_add(1)
+    } else {
+      self.emitted
+    };
+    self.scan_at = self.scan_at.saturating_add(1);
+    self.emitted = next_emitted;
+    Ok(self.emitted >= need || self.scan_at >= fresh.len())
   }
 }
 
@@ -817,6 +834,7 @@ impl Repository {
       .map(|item| item.id);
     let mut ran = 0usize;
     let mut has_external = false;
+    let flushed_before = builder.flushed_tables();
     {
       let mut placed_iter = push.placed_after(cursor.as_ref());
       while ran < stride {
@@ -840,6 +858,9 @@ impl Repository {
         )?;
         *at = at.saturating_add(1);
         ran = ran.saturating_add(1);
+        if builder.flushed_tables() > flushed_before {
+          break;
+        }
       }
     }
     if has_external {
@@ -864,6 +885,7 @@ impl Repository {
     stride: usize,
   ) -> Result<usize, StoreRefused> {
     let mut ran = 0usize;
+    let flushed_before = builder.flushed_tables();
     while ran < stride {
       let Some(item) = fresh.get(*at).copied() else {
         break;
@@ -881,6 +903,9 @@ impl Repository {
       )?;
       *at = at.saturating_add(1);
       ran = ran.saturating_add(1);
+      if builder.flushed_tables() > flushed_before {
+        break;
+      }
     }
     Ok(ran)
   }
@@ -968,8 +993,33 @@ fn transition_after_object_rows(step: &mut Step) -> Result<BatchOutcome, StoreRe
   Ok(BatchOutcome::Transitioned)
 }
 
-/// Executes up to `stride` `b'p'` position-row streaming units in ascending position order, then
-/// eagerly drops `fresh` and transitions to [`Step::Sealing`].
+/// Eagerly drops `fresh` and transitions [`Step::PositionRows`] to [`Step::Sealing`].
+fn transition_to_sealing(step: &mut Step) -> BatchOutcome {
+  let Step::PositionRows {
+    base,
+    kinds,
+    positions,
+    fork,
+    builder,
+    ..
+  } = core::mem::replace(step, Step::Ended)
+  else {
+    return BatchOutcome::Ended;
+  };
+  *step = Step::Sealing {
+    base,
+    kinds,
+    positions,
+    fork,
+    builder,
+  };
+  BatchOutcome::Transitioned
+}
+
+/// Inspects up to `stride` bounded `FreshItem` slots in `Step::PositionRows`, emitting `b'p'` rows
+/// in ascending position order for the active kind and returning [`BatchOutcome::Transitioned`]
+/// whenever a kind finishes (so `TurnPace` resets `stride = 1` across kind density transitions) or
+/// when the final kind transitions to [`Step::Sealing`].
 fn position_rows_batch(
   store: &mut ContentStore,
   step: &mut Step,
@@ -985,44 +1035,30 @@ fn position_rows_batch(
   else {
     return Ok(BatchOutcome::Ended);
   };
+  let Some(&(start, end, target_kind)) = kinds.get(cursor.kind_at) else {
+    return Ok(transition_to_sealing(step));
+  };
+  let need = end.saturating_sub(start);
   let mut ran = 0usize;
+  let mut kind_done = false;
+  let flushed_before = builder.flushed_tables();
   while ran < stride {
-    let Some((item, next_cursor)) = cursor.peek_next(fresh, kinds) else {
-      break;
-    };
-    let key = rows::position_key(item.position);
-    builder.push(
-      store,
-      NewRow {
-        key: &key,
-        contents: &[],
-        payload: item.id.as_bytes(),
-      },
-    )?;
-    *cursor = next_cursor;
+    kind_done = cursor.step_slot(store, builder, fresh, (target_kind, need))?;
     ran = ran.saturating_add(1);
+    if kind_done {
+      cursor.next_kind();
+      break;
+    }
+    if builder.flushed_tables() > flushed_before {
+      break;
+    }
   }
-  if ran > 0 {
+  if !kind_done {
     return Ok(BatchOutcome::Worked(ran));
   }
-  let Step::PositionRows {
-    base,
-    kinds,
-    positions,
-    fork,
-    builder,
-    ..
-  } = core::mem::replace(step, Step::Ended)
-  else {
-    return Ok(BatchOutcome::Ended);
-  };
-  *step = Step::Sealing {
-    base,
-    kinds,
-    positions,
-    fork,
-    builder,
-  };
+  if cursor.kind_at >= kinds.len() {
+    return Ok(transition_to_sealing(step));
+  }
   Ok(BatchOutcome::Transitioned)
 }
 
@@ -1696,10 +1732,404 @@ mod tests {
       &objects,
       |step| matches!(step, super::Step::Rows { at, .. } if *at == 6),
     );
-    assert_over_budget_at_phase(
-      &objects,
-      |step| matches!(step, super::Step::PositionRows { cursor, .. } if cursor.kind_at > 0),
-    );
+    assert_over_budget_at_phase(&objects, |step| {
+      matches!(
+        step,
+        super::Step::PositionRows {
+          kinds,
+          fresh,
+          cursor,
+          ..
+        } if cursor.kind_at > 0
+          && kinds
+            .get(cursor.kind_at)
+            .zip(fresh.get(cursor.scan_at))
+            .is_some_and(|(&(_, _, kind), item)| item.kind == kind)
+      )
+    });
     assert_over_budget_at_phase(&objects, |step| matches!(step, super::Step::Sealing { .. }));
+  }
+
+  /// Deterministic test clock returning `0` for `zero_reads` samples, then `deadline`.
+  struct DeadlineClock {
+    zero_reads: usize,
+    deadline: u64,
+  }
+
+  impl Clock for DeadlineClock {
+    fn now_ns(&mut self) -> u64 {
+      if self.zero_reads == 0 {
+        return self.deadline;
+      }
+      self.zero_reads -= 1;
+      0
+    }
+  }
+
+  /// Mines one SHA-1 annotated tag targeting `target` whose object id satisfies `accept`.
+  fn mine_tag(target: ObjectId, prefix: &str, accept: impl Fn(&ObjectId) -> bool) -> FixtureObject {
+    let mut nonce = 0u64;
+    loop {
+      let bytes = format!(
+        "object {target}\ntype blob\ntag {prefix}-{nonce:08}\ntagger A <a@e> 1 +0000\n\nt\n"
+      )
+      .into_bytes();
+      let obj = make_object(Kind::Tag, bytes);
+      if accept(&obj.id) {
+        return obj;
+      }
+      nonce += 1;
+    }
+  }
+
+  /// Admits `blobs` and `tags` as a lightweight SHA-1 pack-placed push for pacing tests.
+  fn admit_blobs_and_tags_placed(
+    store: &mut ContentStore,
+    blobs: &[FixtureObject],
+    tags: &[FixtureObject],
+  ) -> Push {
+    let mut push = Push::new(ObjectFormat::Sha1);
+    push.extend_pack(store, &[0u8; 64]).unwrap();
+    for (idx, object) in blobs.iter().chain(tags.iter()).enumerate() {
+      let offset = 12u64 + u64::try_from(idx).unwrap() * 16;
+      let incoming = Incoming {
+        kind: object.kind,
+        claimed: Some(object.id),
+        content: &object.bytes,
+        depth: 0,
+      };
+      push
+        .admit_placed_named_with_entry::<Infallible>(
+          store,
+          (incoming, offset),
+          object.id,
+          (16, u32::try_from(idx).unwrap(), None),
+        )
+        .unwrap();
+    }
+    push
+  }
+
+  /// Builds `count` SHA-1 blobs with prefix `prefix`.
+  fn make_sha1_blobs(prefix: &str, count: usize) -> Vec<FixtureObject> {
+    (0..count)
+      .map(|idx| make_object(Kind::Blob, format!("{prefix}-{idx:06}\n").into_bytes()))
+      .collect()
+  }
+
+  /// Advances `staging` unit-by-unit (`quantum.ns == 0`) until `stop(&staging.step)` holds.
+  fn step_until(
+    repo: &mut Repository,
+    store: &mut ContentStore,
+    push: &mut Push,
+    staging: &mut super::Staging,
+    stop: impl Fn(&super::Step) -> bool,
+  ) -> usize {
+    let mut clock = StepClock(0);
+    let mut turns = 0usize;
+    while !stop(&staging.step) {
+      assert!(
+        !repo
+          .stage_turn(
+            store,
+            push,
+            staging,
+            Quantum {
+              clock: &mut clock,
+              ns: 0,
+            },
+          )
+          .unwrap()
+      );
+      turns += 1;
+    }
+    turns
+  }
+
+  /// A-722, A-928, R9. Do: stage 1,800 Blobs + 200 Tags (with one Tag mined to sort at `fresh[0]`),
+  /// ramp `TurnPace::stride` across `Step::PositionRows` on `Kind::Blob` so the `Blob -> Tag`
+  /// transition occurs on the exact batch where the deadline expires, then execute one `quantum.ns = 1`
+  /// turn. Expect: `TurnPace::stride` resets to `1` on the kind transition so the next 1-ns turn
+  /// writes strictly 1 Tag row (42 B, never 200 rows), and final staging matches the oracle.
+  #[test]
+  fn staging_position_rows_resets_stride_on_kind_transition_at_deadline() {
+    let pos_row_bytes: u64 = 42;
+    let blobs = make_sha1_blobs("stride-blob", 1800);
+    let min_blob = blobs.iter().map(|o| o.id).min().unwrap();
+    let mut tags = vec![mine_tag(blobs[0].id, "first-tag", |id| *id < min_blob)];
+    for idx in 0..199usize {
+      let bytes = format!(
+        "object {}\ntype blob\ntag pad-tag-{idx:04}\ntagger A <a@e> 1 +0000\n\nt\n",
+        blobs[0].id
+      )
+      .into_bytes();
+      tags.push(make_object(Kind::Tag, bytes));
+    }
+    let mut store = ContentStore::new(64 << 20, 4 << 20).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, &blobs, &tags);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      matches!(step, super::Step::PositionRows { .. })
+    });
+
+    // 11 zero reads = start + 10 doubling batches (1+2+...+512 = 1023 slots); batch 11 (stride
+    // 1024) finishes all 1800 Blobs within slots 1023..2000 and transitions Blob -> Tag at t=100.
+    let before_blobs = store.used();
+    let mut blob_clock = DeadlineClock {
+      zero_reads: 11,
+      deadline: 100,
+    };
+    let done = repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut blob_clock,
+          ns: 100,
+        },
+      )
+      .unwrap();
+    assert!(!done);
+    assert_eq!(
+      store.used().saturating_sub(before_blobs),
+      u64::try_from(blobs.len()).unwrap() * pos_row_bytes,
+      "non-vacuity: all 1800 Blob position rows must be emitted on the transition turn"
+    );
+
+    // Next 1-ns turn starts Kind::Tag with stride reset to 1; fresh[0] is our mined Tag -> 1 row.
+    let before_tag = store.used();
+    let mut tag_clock = StepClock(0);
+    let done = repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut tag_clock,
+          ns: 1,
+        },
+      )
+      .unwrap();
+    assert!(!done);
+    assert_eq!(
+      store.used().saturating_sub(before_tag),
+      pos_row_bytes,
+      "Tag turn after Blob -> Tag transition must write strictly 1 Tag row (42 B)"
+    );
+
+    // Finish staging and verify exact parity with the reference oracle.
+    let mut finish_clock = StepClock(0);
+    while !repo
+      .stage_turn(
+        &mut store,
+        &mut push,
+        &mut staging,
+        Quantum {
+          clock: &mut finish_clock,
+          ns: u64::MAX,
+        },
+      )
+      .unwrap()
+    {}
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    let expected_rows = u64::try_from((blobs.len() + tags.len()) * 2).unwrap();
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 1);
+    push.set_staged(staged);
+    cleanup_oracle_run(repo, store, push, ref_fork);
+  }
+
+  /// A-722, A-928, R9. Do: stage 200 Blobs + 1 Tag mined to sort strictly after every Blob
+  /// (`fresh[200]`) under `quantum.ns == 0`. Expect: `Step::PositionRows` inspects strictly one
+  /// slot per unit turn (200 zero-write turns skipping Blobs + 1 turn emitting the tail Tag and
+  /// transitioning to `Step::Sealing`), and the resulting fork matches the reference oracle.
+  #[test]
+  fn staging_position_rows_unit_stepping_inspects_one_slot_per_turn() {
+    let pos_row_bytes: u64 = 42;
+    let blobs = make_sha1_blobs("unit-blob", 200);
+    let max_blob = blobs.iter().map(|o| o.id).max().unwrap();
+    let tail_tag = mine_tag(blobs[0].id, "tail-tag", |id| *id > max_blob);
+    let mut store = ContentStore::new(64 << 20, 4 << 20).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_blobs_and_tags_placed(&mut store, &blobs, &[tail_tag]);
+    let mut staging = repo.sealing(&mut store, &mut push).unwrap();
+
+    step_until(
+      &mut repo,
+      &mut store,
+      &mut push,
+      &mut staging,
+      |step| matches!(step, super::Step::PositionRows { cursor, .. } if cursor.kind_at == 1),
+    );
+
+    let mut clock = StepClock(0);
+    let mut skip_turns = 0usize;
+    let mut emit_delta = 0u64;
+    while matches!(staging.step, super::Step::PositionRows { .. }) {
+      let before = store.used();
+      assert!(
+        !repo
+          .stage_turn(
+            &mut store,
+            &mut push,
+            &mut staging,
+            Quantum {
+              clock: &mut clock,
+              ns: 0,
+            },
+          )
+          .unwrap()
+      );
+      let delta = store.used().saturating_sub(before);
+      if delta == 0 {
+        skip_turns += 1;
+      } else {
+        emit_delta = delta;
+      }
+    }
+    assert_eq!((skip_turns, emit_delta), (blobs.len(), pos_row_bytes));
+    assert!(staging.is_sealing());
+    assert_eq!(staging.transient_bytes(), 0);
+    assert!(
+      repo
+        .stage_turn(
+          &mut store,
+          &mut push,
+          &mut staging,
+          Quantum {
+            clock: &mut clock,
+            ns: 0,
+          },
+        )
+        .unwrap()
+    );
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    let expected_rows = u64::try_from((blobs.len() + 1) * 2).unwrap();
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 1);
+    push.set_staged(staged);
+    cleanup_oracle_run(repo, store, push, ref_fork);
+  }
+
+  /// Creates one raw SHA-256 git object of `kind` with `bytes`.
+  fn make_sha256_object(kind: Kind, bytes: Vec<u8>) -> FixtureObject {
+    let id = name_of(ObjectFormat::Sha256, kind, &bytes).unwrap();
+    FixtureObject { kind, id, bytes }
+  }
+
+  /// Builds a SHA-256 multi-kind fixture: 16 blobs, 1 tree, 2 commits, and 1 annotated tag.
+  fn sha256_multi_kind_fixture() -> (Vec<FixtureObject>, Vec<FixtureObject>, ObjectId) {
+    let mut blobs = Vec::new();
+    let mut tree_bytes = Vec::new();
+    for idx in 0..16usize {
+      let blob = make_sha256_object(Kind::Blob, format!("sha256-blob-{idx:04}\n").into_bytes());
+      tree_bytes.extend_from_slice(format!("100644 s{idx:04}.txt\0").as_bytes());
+      tree_bytes.extend_from_slice(blob.id.as_bytes());
+      blobs.push(blob);
+    }
+    let tree = make_sha256_object(Kind::Tree, tree_bytes);
+    let c0 = make_sha256_object(
+      Kind::Commit,
+      format!(
+        "tree {}\nauthor A <a@e> 100 +0000\ncommitter A <a@e> 100 +0000\n\nsha256-c0\n",
+        tree.id
+      )
+      .into_bytes(),
+    );
+    let c1 = make_sha256_object(
+      Kind::Commit,
+      format!(
+        "tree {}\nparent {}\nauthor A <a@e> 101 +0000\ncommitter A <a@e> 101 +0000\n\nsha256-c1\n",
+        tree.id, c0.id
+      )
+      .into_bytes(),
+    );
+    let tag = make_sha256_object(
+      Kind::Tag,
+      format!(
+        "object {}\ntype commit\ntag sha256-v1\ntagger A <a@e> 102 +0000\n\nt\n",
+        c1.id
+      )
+      .into_bytes(),
+    );
+    let tip = c1.id;
+    let packed = blobs[..8].to_vec();
+    let mut loose = blobs[8..].to_vec();
+    loose.extend([tree, c0, c1, tag]);
+    (packed, loose, tip)
+  }
+
+  /// A-722, §4.17.2. Do: stage and commit a mixed pack-placed + loose `ObjectFormat::Sha256` push
+  /// spanning all four kinds under unit stepping (`quantum.ns == 0`), comparing the staged fork
+  /// against the reference oracle before committing. Expect: byte-for-byte oracle parity, every
+  /// packed and loose SHA-256 object readable after `commit`, and zero store leaks on release.
+  #[test]
+  fn staging_sha256_mixed_loose_and_pack_placed_matches_oracle_and_commits() {
+    let (packed, loose, tip) = sha256_multi_kind_fixture();
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha256);
+    let naming = repo.naming();
+    let mut push = Push::new(ObjectFormat::Sha256);
+    let pack = crate::pack::of_whole(
+      ObjectFormat::Sha256,
+      packed.iter().map(|o| (o.kind, o.bytes.as_slice())),
+    )
+    .unwrap();
+    push.extend_pack(&mut store, &pack).unwrap();
+    for (idx, object) in packed.iter().enumerate() {
+      let incoming = Incoming {
+        kind: object.kind,
+        claimed: Some(object.id),
+        content: &object.bytes,
+        depth: 0,
+      };
+      push
+        .admit_placed_named_with_entry::<Infallible>(
+          &store,
+          (incoming, 12u64 + u64::try_from(idx).unwrap() * 32),
+          object.id,
+          (24, 100 + u32::try_from(idx).unwrap(), None),
+        )
+        .unwrap();
+    }
+    for object in &loose {
+      push
+        .admit::<_, Infallible>(
+          &mut store,
+          &naming,
+          Incoming {
+            kind: object.kind,
+            claimed: Some(object.id),
+            content: &object.bytes,
+            depth: 0,
+          },
+        )
+        .unwrap();
+    }
+
+    drive_to_end(&mut repo, &mut store, &mut push, 0);
+    let staged = push.take_staged().unwrap();
+    let ref_fork = build_reference_fork(&mut repo, &mut store, &push, &staged);
+    let expected_rows = u64::try_from((packed.len() + loose.len()) * 2).unwrap();
+    assert_staged_matches_oracle(&store, &staged, &ref_fork, expected_rows, 8);
+    ref_fork.release(&mut store).unwrap();
+    push.set_staged(staged);
+
+    let mv = repo.admit(&store, &push, 1, Some(tip)).unwrap();
+    repo.commit(&mut store, &mut push, &[mv]).unwrap();
+    for object in packed.iter().chain(loose.iter()) {
+      assert!(
+        repo.object(&store, &object.id).is_some(),
+        "missing SHA-256 object {}",
+        object.id
+      );
+    }
+    repo.release(&mut store).unwrap();
+    assert_eq!(
+      (store.is_empty(), store.used(), store.charged()),
+      (true, 0, 0)
+    );
   }
 }

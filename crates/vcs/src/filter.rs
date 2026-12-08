@@ -127,6 +127,35 @@ pub(crate) fn bytes_per_key_most() -> u64 {
   })
 }
 
+/// Planned word count and probe count for a [`KeyFilter`] before allocating heap storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FilterPlan {
+  words: u64,
+  probes: u32,
+}
+
+impl FilterPlan {
+  /// Bytes this filter will charge [`ContentStore`] (`words * WORD_BYTES`), or `None` on overflow.
+  pub(crate) fn bytes(self) -> Option<u64> {
+    self.words.checked_mul(WORD_BYTES)
+  }
+
+  /// Allocates the planned zeroed filter without aborting on OOM or silently dropping the filter
+  /// on 32-bit targets. Uses sequential zero-fill so large filters fault pages sequentially rather
+  /// than causing random page faults during `note_all`. Returns `None` if `words` exceeds
+  /// `usize::MAX` or the allocator refuses the reservation.
+  pub(crate) fn allocate(self) -> Option<KeyFilter> {
+    let count = usize::try_from(self.words).ok()?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(count).ok()?;
+    words.resize(count, 0);
+    Some(KeyFilter {
+      words: words.into_boxed_slice(),
+      probes: self.probes,
+    })
+  }
+}
+
 /// A run's key filter (module docs): its words and how many bits a key sets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyFilter {
@@ -135,6 +164,15 @@ pub(crate) struct KeyFilter {
 }
 
 impl KeyFilter {
+  /// Derived: plans a filter for `rows` keys in a store of `budget` bytes without allocating.
+  /// Computes word and byte counts in `u64` before checking `usize` fit so callers enforce budget
+  /// limits identically on 32-bit and 64-bit targets without allocating first.
+  pub(crate) fn plan(rows: u64, budget: u64) -> Option<FilterPlan> {
+    let probes = probes_for(budget)?;
+    let words = bits_for(rows, probes).div_ceil(WORD_BITS).max(1);
+    Some(FilterPlan { words, probes })
+  }
+
   /// Derived: a filter for `rows` keys in a store of `budget` bytes. Each row takes a byte of the budget at least, so
   /// an index's tables hold at most `budget` bytes and its own runs number at most ⌊log₃ budget⌋ + 1 (the size-tiered
   /// bound, base [`TIER_BASE`], with a seal of one byte at fewest); a lookup walks [`OWN_AND_SHARED`] times that, `R`. A key sets `k = ⌈log₂(2R)⌉`
@@ -143,17 +181,9 @@ impl KeyFilter {
   /// For the 64 GiB budget of the intake harness: `R` = 46, `k` = 7, 10.1 bits a key. A size past the machine's
   /// words is no filter: it says yes to every key.
   pub(crate) fn sized(rows: u64, budget: u64) -> KeyFilter {
-    let Some(probes) = probes_for(budget) else {
-      return KeyFilter::default();
-    };
-    let bits = bits_for(rows, probes);
-    let Ok(words) = usize::try_from(bits.div_ceil(WORD_BITS).max(1)) else {
-      return KeyFilter::default();
-    };
-    KeyFilter {
-      words: vec![0; words].into_boxed_slice(),
-      probes,
-    }
+    KeyFilter::plan(rows, budget)
+      .and_then(FilterPlan::allocate)
+      .unwrap_or_default()
   }
 
   /// Whether this filter is empty (says yes to every key without probing).
