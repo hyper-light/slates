@@ -644,3 +644,85 @@ fn every_captured_session_is_taken_a_few_bytes_at_a_time() {
     assert_eq!(stdio.stdout_moved(), 0, "no byte moved to make room");
   }
 }
+
+/// Verifies [`Stdio::next_command_is_streamable`] returns `false` on empty, incomplete,
+/// leading-space, prefix-colliding, and non-streaming command inputs.
+fn assert_non_streamable_inputs() {
+  let empty = Stdio::new(128);
+  assert!(!empty.next_command_is_streamable());
+  for non_streamable in [
+    b"\n".as_slice(),
+    b"getbundle".as_slice(),
+    b"stream_out".as_slice(),
+    b" getbundle\n".as_slice(),
+    b"getbundle2\n".as_slice(),
+    b"stream_out2\n".as_slice(),
+    b"hello\n".as_slice(),
+    b"between\n".as_slice(),
+    b"heads\n".as_slice(),
+    b"capabilities\n".as_slice(),
+    b"known\n".as_slice(),
+    b"batch\n".as_slice(),
+    b"unbundle\n".as_slice(),
+    b"pushkey\n".as_slice(),
+    b"lookup\nkey 1\n0".as_slice(),
+  ] {
+    let mut stdio = Stdio::new(128);
+    stdio.receive(non_streamable).unwrap();
+    assert!(
+      !stdio.next_command_is_streamable(),
+      "expected false for {:?}",
+      String::from_utf8_lossy(non_streamable)
+    );
+  }
+}
+
+/// Verifies [`Stdio::next_command_is_streamable`] across pipelined `hello` + `getbundle` and
+/// pending stdout drain without consuming buffered bytes.
+fn assert_pipelined_peek(served: &Served) {
+  let mut pipelined = Stdio::new(128);
+  pipelined.receive(b"hello\ngetbundle\n* 0\n").unwrap();
+  assert!(!pipelined.next_command_is_streamable());
+  assert!(matches!(
+    pipelined.step(served, ROOM),
+    Progress::Stepped { consumed: 6, .. }
+  ));
+  assert!(!pipelined.stdout().is_empty());
+  assert!(!pipelined.next_command_is_streamable());
+  pipelined.sent_stdout(pipelined.stdout().len());
+  assert!(pipelined.next_command_is_streamable());
+  assert!(pipelined.next_command_is_streamable());
+  assert!(matches!(
+    pipelined.step(served, ROOM),
+    Progress::Stepped { consumed: 14, .. }
+  ));
+}
+
+/// Verifies [`Stdio::next_command_is_streamable`] on `stream_out` and on an ended session.
+fn assert_stream_out_and_ended_peek(served: &Served) {
+  let mut stream_out = Stdio::new(128);
+  stream_out.receive(b"stream_out\n").unwrap();
+  assert!(stream_out.next_command_is_streamable());
+  assert!(stream_out.next_command_is_streamable());
+  assert!(matches!(
+    stream_out.step(served, ROOM),
+    Progress::Stepped { consumed: 11, .. }
+  ));
+
+  let mut ended = Stdio::new(128);
+  ended.receive(b"\ngetbundle\n* 0\n").unwrap();
+  let _ = ended.step(served, ROOM);
+  assert!(ended.ended());
+  assert!(!ended.next_command_is_streamable());
+}
+
+/// R3 P2 #1/#2: [`Stdio::next_command_is_streamable`] returns `true` ONLY when the next
+/// `Stdio::step` will dispatch `getbundle\n` or `stream_out\n`, consumes zero bytes, and handles
+/// empty/incomplete/leading-space/non-streaming/pipelined/pending-stdout/ended states cleanly.
+#[test]
+fn next_command_is_streamable_peeks_without_consuming_and_handles_edges() {
+  let served = cloned();
+  assert_non_streamable_inputs();
+  assert_pipelined_peek(&served);
+  assert_stream_out_and_ended_peek(&served);
+}

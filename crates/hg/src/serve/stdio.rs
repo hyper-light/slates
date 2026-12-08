@@ -75,6 +75,10 @@ const HEADS: &[u8] = b"heads";
 const UNBUNDLE_LINE: &[u8] = b"unbundle\n";
 /// Format: the command line a `pushkey` begins with (A-758).
 const PUSHKEY_LINE: &[u8] = b"pushkey\n";
+/// Format: the command line a `getbundle` begins with: its name, then the newline that ends a command line.
+const GETBUNDLE_LINE: &[u8] = b"getbundle\n";
+/// Format: the command line a `stream_out` begins with: its name, then the newline that ends a command line.
+const STREAM_OUT_LINE: &[u8] = b"stream_out\n";
 /// Format: the command a batch is sent as, its command line, and the argument its spec names (`batch`, `cmds`).
 const BATCH: &[u8] = b"batch";
 /// Format: see [`BATCH`].
@@ -309,6 +313,21 @@ impl Stdio {
   /// the heads' `.hgtags`, or a `batch` waiting on them; [`Stdio::stream`] makes its next slice.
   pub fn streaming(&self) -> bool {
     self.answering.is_some() || self.batch_waits_on_the_store()
+  }
+
+  /// Whether the next [`Stdio::step`] call will dispatch a streamable command (`getbundle` or
+  /// `stream_out`) at the front of the buffered input. Read-only: consumes no bytes.
+  pub fn next_command_is_streamable(&self) -> bool {
+    if self.ended
+      || !self.stdout.is_empty()
+      || !self.stderr.is_empty()
+      || !matches!(self.push, Pushing::None)
+      || self.batching.is_some()
+      || self.answering.is_some()
+    {
+      return false;
+    }
+    self.input.starts_with(GETBUNDLE_LINE) || self.input.starts_with(STREAM_OUT_LINE)
   }
 
   /// Whether a `batch` waits for the heads' `.hgtags` from the changeset store ([`session::BatchStep::Store`]).

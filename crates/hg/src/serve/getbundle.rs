@@ -76,7 +76,7 @@ use crate::marker_tuple::Tuple;
 use crate::obsmarkers::{self, Format};
 use crate::out::{Measure, Out};
 use crate::read::to_u64;
-pub use crate::stream_cache::CachedStreamCaches;
+pub use crate::stream_cache::{CachedStreamCaches, CachedStreamLookup};
 use crate::{
   Admission, NODE_LEN, NULL_NODE, Node, PastAdmission, bookmarks, changeset, delta, manifest,
   phases, pushkey, quote,
@@ -187,10 +187,11 @@ pub trait Store: Repository {
     None
   }
 
-  /// Generation-keyed memoized `[c]` stream-clone caches (`branch2-base`, optional
-  /// `branch2-served`, `rbc-names-v2`, `rbc-revs-v2`) for the current served view, if present.
-  fn cached_stream_caches(&self) -> Option<CachedStreamCaches> {
-    None
+  /// Probes generation-keyed memoized `[c]` stream-clone caches (`branch2-base`, optional
+  /// `branch2-served`, `rbc-names-v2`, `rbc-revs-v2`) for the current served view, declining
+  /// without cloning when the cached snapshot's admission footprint exceeds `max_bytes`.
+  fn cached_stream_caches(&self, _max_bytes: u64) -> CachedStreamLookup {
+    CachedStreamLookup::Miss
   }
 
   /// Maximum `[c]` cache snapshot bytes this store is willing to memoize on a cache miss (`0`
@@ -1067,17 +1068,23 @@ fn plan_stream_caches(
     return Ok(crate::stream_cache::StreamCaches::empty());
   };
   let mut had_cached = false;
-  if let Some(cached) = store.cached_stream_caches() {
-    match crate::stream_cache::StreamCaches::from_cached(&cached, admission) {
-      Ok(caches) => {
-        store.note_stream_cache_result(true);
-        return Ok(caches);
+  match store.cached_stream_caches(admission.left()) {
+    CachedStreamLookup::Hit(cached) => {
+      match crate::stream_cache::StreamCaches::from_cached(cached, admission) {
+        Ok(caches) => {
+          store.note_stream_cache_result(true);
+          return Ok(caches);
+        }
+        Err(crate::stream_cache::CacheRefused::Past(_)) => {
+          had_cached = true;
+        }
+        Err(err) => return Err(cache_refused(err)),
       }
-      Err(crate::stream_cache::CacheRefused::Past(_)) => {
-        had_cached = true;
-      }
-      Err(err) => return Err(cache_refused(err)),
     }
+    CachedStreamLookup::TooLarge => {
+      had_cached = true;
+    }
+    CachedStreamLookup::Miss => {}
   }
   store.note_stream_cache_result(false);
   let has_markers = store.markers().next().is_some() || index.markers_len(content) > 0;

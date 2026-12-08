@@ -506,8 +506,9 @@ enum CommandKind {
   Wire(Permission),
 }
 
-/// Format: Mercurial 7.2 wire commands whose `hg_http::begin` call can return `Begun::Streamed`.
-const STREAMABLE_COMMANDS: [&[u8]; 3] = [b"getbundle", b"stream_out", b"lookup"];
+/// Format: Mercurial 7.2 wire commands whose `hg_http::begin` call can start a `stream2` or
+/// `stream_out` stream and therefore pre-hold a [`HgStores::Hold`] before `hg_http::begin`.
+const STREAMABLE_COMMANDS: [&[u8]; 2] = [b"getbundle", b"stream_out"];
 
 /// What a routed head names: its repository, and the wire command its query names, if any.
 struct Routed {
@@ -521,7 +522,7 @@ struct Routed {
   pushkey: bool,
   /// Whether the command is `batch`, whose `pushkey` calls are landed between its others (A-758).
   batch: bool,
-  /// Whether the command can return `Begun::Streamed` (`getbundle`, `stream_out`, `lookup`).
+  /// Whether the command pre-holds a generation for streaming (`getbundle`, `stream_out`).
   streamable: bool,
 }
 
@@ -1132,8 +1133,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
   /// small cache hits promoted straight into `Decision::ServeFixed`).
   head_fields_sent: bool,
-  /// Whether the routed wire command can return `Begun::Streamed` (`getbundle`, `stream_out`,
-  /// `lookup`), so `finish_read` holds a [`HgStores::Hold`] before invoking `hg_http::begin`.
+  /// Whether the routed wire command pre-holds a [`HgStores::Hold`] before `hg_http::begin`
+  /// (`getbundle`, `stream_out`) so `stream2` `[c]` capture claims attach directly to the held
+  /// generation.
   streamable: bool,
 }
 
@@ -1448,6 +1450,7 @@ impl<S: HgStores> HgExchange<S> {
     if self.answered.is_some() {
       return Ok(());
     }
+    let hold_room = answering.left();
     let (made, held_generation) = self.begin_read(request, answering)?;
     match made {
       Made::Whole(media_type, body) => {
@@ -1460,7 +1463,7 @@ impl<S: HgStores> HgExchange<S> {
         let generation = match held_generation {
           Some(generation) => generation,
           None => {
-            let mut held = Admission::new(self.request_room);
+            let mut held = Admission::new(hold_room);
             self
               .stores
               .hold(id, &mut held)
@@ -1475,9 +1478,11 @@ impl<S: HgStores> HgExchange<S> {
     }
   }
 
-  /// Begins a read wire exchange through `hg_http::begin`, pre-holding a [`HgStores::Hold`] when
-  /// the command can stream (`getbundle`, `stream_out`, `lookup`) so `stream2` `[c]` capture
-  /// claims attach directly to the held generation rather than an ephemeral view.
+  /// Begins a read wire exchange through `hg_http::begin`, pre-holding a [`HgStores::Hold`]
+  /// within `answering` (`fetch_turn` room, A-745 rule 2) when the command is `getbundle` or
+  /// `stream_out` so `stream2` `[c]` capture claims attach directly to the held generation rather
+  /// than an ephemeral view. All other commands (`heads`, `lookup`, etc.) run through
+  /// `stores.lend` so `index_upkeep::looked_up` runs without forking `HgIndex`.
   fn begin_read(
     &mut self,
     request: &hg_wire::Request<'_>,
@@ -1485,10 +1490,9 @@ impl<S: HgStores> HgExchange<S> {
   ) -> Result<(Made, Option<S::Hold>), Failed> {
     let id = self.repository.id;
     if self.streamable {
-      let mut held = Admission::new(self.request_room);
       let generation = self
         .stores
-        .hold(id, &mut held)
+        .hold(id, answering)
         .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
       let made = self
         .stores
@@ -1658,9 +1662,13 @@ impl<S: HgStores> HgExchange<S> {
       };
       if !answered {
         self.bulk_recorder = None;
+        self.generation = None;
         return Err(Failed(Status::SERVICE_UNAVAILABLE));
       }
-      let more = self.turn(&mut streamed, out)?;
+      let more = self.turn(&mut streamed, out).inspect_err(|_| {
+        self.bulk_recorder = None;
+        self.generation = None;
+      })?;
       if !more {
         self.record_streamed_slice(out.get(before_out..).unwrap_or_default(), true);
         self.generation = None;
@@ -2216,7 +2224,8 @@ mod stream_dedup_tests {
   use crate::vcs_http::git::Proven;
   use crate::vcs_http::{Answer, ClientGone, Exchange as _, Site as _};
   use crate::vcs_store::hg_view::{
-    DecodedBundle2Part, STREAM_CACHE_HITS, ServedViews, cache_memo_tests::repo_with_commits,
+    DecodedBundle2Part, STREAM_CACHE_HITS, ServedViews,
+    cache_memo_tests::{push_many_bookmarks, repo_with_commits},
     decode_bundle2_parts, held_forks_count, stream_cache_memo_snapshot,
   };
 
@@ -2415,6 +2424,204 @@ mod stream_dedup_tests {
         "warm HTTP stream2 clone must hit STREAM_CACHE_MEMO"
       );
       assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
+  }
+
+  /// R3 P2 #1 regression test: when a repository's bookmark `Register` exceeds the HTTP site's
+  /// `request_room` while fitting `fetch_turn` (A-745 rule 2), direct `lookup&key=0` (with zero
+  /// `HgIndex::fork`), tag-streaming `lookup&key=missingtag` (fallback `hold` in `finish_read`),
+  /// and streamable `getbundle` `stream2` (pre-hold in `begin_read`) must all succeed with zero
+  /// leaked `hg_forks`.
+  #[test]
+  fn hg_http_lookup_and_getbundle_succeed_when_register_exceeds_request_room() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let name = "hg-http-manybm";
+      let (owner, id) = repo_with_commits(name, 2).await;
+      let tip = on(|state| {
+        let mut room = slates_hg::Admission::new(1 << 20);
+        crate::vcs_store::hg_view::lend_in(state, id, &mut room, |view, _| {
+          slates_hg::serve::Repository::node(view, 1)
+        })
+      })
+      .flatten()
+      .expect("tip node");
+      push_many_bookmarks(id, &owner, tip, 96).await;
+
+      // request_room (4 KiB) is strictly smaller than the 96-bookmark register (~16 KiB),
+      // while fetch_turn is multi-MiB.
+      let mut site = HgSite::new(
+        "slates",
+        4096,
+        RecordedCredentials,
+        ShardRepositories,
+        ServedViews,
+      );
+
+      let fences_before = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::FORK_FENCES_COPIED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let direct_lookup =
+        format!("GET /{name}?cmd=lookup&key=0 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      let mut ex_direct = start_http_exchange(&mut site, &owner, direct_lookup.as_bytes()).await;
+      assert!(!drain_http_exchange(&mut ex_direct).await.is_empty());
+      let fences_after_direct = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::FORK_FENCES_COPIED)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(
+        fences_after_direct.saturating_sub(fences_before),
+        0,
+        "direct HTTP lookup must run via stores.lend without forking HgIndex"
+      );
+
+      let tag_lookup =
+        format!("GET /{name}?cmd=lookup&key=missingtag HTTP/1.1\r\nHost: localhost\r\n\r\n");
+      let mut ex_tag = start_http_exchange(&mut site, &owner, tag_lookup.as_bytes()).await;
+      assert!(!drain_http_exchange(&mut ex_tag).await.is_empty());
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      let stream2_req = format!(
+        "GET /{name}?cmd=getbundle&cg=0&stream=1&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      );
+      let mut ex_stream = start_http_exchange(&mut site, &owner, stream2_req.as_bytes()).await;
+      let body = drain_http_exchange(&mut ex_stream).await;
+      assert!(!decode_http_bundle2(&body).is_empty());
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
+  }
+
+  /// Wrapper over [`ServedViews`] allowing targeted failure injection in `answer_wants` or
+  /// `lend_held` during `reply_streamed` while holding a real [`crate::vcs_store::hg_view::Generation`].
+  #[derive(Clone, Default)]
+  struct FaultyServedViews {
+    fail_wants: bool,
+    fail_turn: bool,
+  }
+
+  impl super::HgStores for FaultyServedViews {
+    type Store<'s> = crate::vcs_store::hg_view::ServedView<'s>;
+    type Hold = crate::vcs_store::hg_view::Generation;
+
+    fn holds(&self, id: slates_db::catalog::RepositoryId) -> bool {
+      ServedViews.holds(id)
+    }
+
+    fn lend<R>(
+      &mut self,
+      id: slates_db::catalog::RepositoryId,
+      room: &mut slates_hg::Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut slates_hg::Admission) -> R,
+    ) -> Option<R> {
+      ServedViews.lend(id, room, step)
+    }
+
+    fn hold(
+      &mut self,
+      id: slates_db::catalog::RepositoryId,
+      room: &mut slates_hg::Admission,
+    ) -> Option<Self::Hold> {
+      ServedViews.hold(id, room)
+    }
+
+    fn lend_held<R>(
+      &mut self,
+      hold: &Self::Hold,
+      room: &mut slates_hg::Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut slates_hg::Admission) -> R,
+    ) -> Option<R> {
+      if self.fail_turn {
+        return None;
+      }
+      ServedViews.lend_held(hold, room, step)
+    }
+
+    async fn answer_wants(
+      &mut self,
+      args: (&Self::Hold, slates_db::catalog::RepositoryId, u64),
+      wants: &mut dyn slates_hg::render::StoreWants,
+    ) -> bool {
+      if self.fail_wants {
+        return false;
+      }
+      ServedViews.answer_wants(args, wants).await
+    }
+
+    fn fetch_turn(&self, id: slates_db::catalog::RepositoryId) -> Option<(u64, u64)> {
+      ServedViews.fetch_turn(id)
+    }
+
+    async fn push(
+      &mut self,
+      id: slates_db::catalog::RepositoryId,
+      pushing: super::Pushing<'_>,
+      room: &mut slates_hg::Admission,
+    ) -> Option<slates_hg::push::Outcome> {
+      ServedViews.push(id, pushing, room).await
+    }
+  }
+
+  /// R3 P4 #2 regression test: both error paths in `reply_streamed` (`!answered` from
+  /// `answer_wants` and `Err` from `turn`) must immediately clear `self.generation = None`,
+  /// releasing the `HgFork` and `STREAM_CACHE_MEMO` in-flight capture claim BEFORE the caller
+  /// drops `HgExchange`.
+  #[test]
+  fn hg_http_reply_streamed_error_releases_generation_before_exchange_drop() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let name = "hg-http-err-release";
+      let (owner, id) = repo_with_commits(name, 32).await;
+      let stream2_req = format!(
+        "GET /{name}?cmd=getbundle&cg=0&stream=1&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      );
+      let proven = Proven {
+        principal: owner,
+        bearer_expires_ns: None,
+      };
+      for (fail_wants, fail_turn) in [(true, false), (false, true)] {
+        let mut site = HgSite::new(
+          "slates",
+          1 << 20,
+          RecordedCredentials,
+          ShardRepositories,
+          FaultyServedViews::default(),
+        );
+        let head = parse_http_head(stream2_req.as_bytes());
+        let Answer::Serve { mut exchange, .. } =
+          site.decide_proven(&head, false, &proven).await.answer
+        else {
+          panic!("expected Answer::Serve");
+        };
+        exchange
+          .body_end(ClientGone::never())
+          .await
+          .expect("body_end");
+        assert_eq!(on(|state| held_forks_count(state, id)), 1);
+        assert_eq!(stream_cache_memo_snapshot().2, 1);
+
+        exchange.stores.fail_wants = fail_wants;
+        exchange.stores.fail_turn = fail_turn;
+        let mut out = Vec::new();
+        let res = exchange.reply(&mut out, ClientGone::never()).await;
+        assert!(
+          res.is_err(),
+          "injected reply_streamed failure must return Err"
+        );
+        // Assert release happened BEFORE dropping `exchange`.
+        assert!(
+          exchange.generation.is_none(),
+          "reply_streamed error path must clear generation immediately"
+        );
+        assert_eq!(on(|state| held_forks_count(state, id)), 0);
+        assert_eq!(stream_cache_memo_snapshot().2, 0);
+        assert_eq!(stream_cache_memo_snapshot().3, 0);
+        drop(exchange);
+      }
     });
   }
 }

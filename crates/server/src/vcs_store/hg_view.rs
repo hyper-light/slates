@@ -38,8 +38,8 @@ use slates_hg::phases::{Phase, PhaseHead};
 use slates_hg::push::Outcome;
 use slates_hg::push::held::IndexHeld;
 use slates_hg::serve::getbundle::{
-  CachedStreamCaches, ChangelogEntry, FileEntry, Given, Linked, LogRowEntry, Logged, Store,
-  StoredDelta, WholeLog,
+  CachedStreamCaches, CachedStreamLookup, ChangelogEntry, FileEntry, Given, Linked, LogRowEntry,
+  Logged, Store, StoredDelta, WholeLog,
 };
 use slates_hg::serve::indexed::{Indexed, State};
 use slates_hg::serve::{Refusal as ServeRefusal, Repository as HgRepository, Rev};
@@ -1349,6 +1349,8 @@ struct StreamCacheMemo {
   in_flight_bytes: usize,
   claims_granted: u64,
   completed_saves: u64,
+  #[cfg(test)]
+  clones: u64,
 }
 
 impl StreamCacheMemo {
@@ -1363,13 +1365,31 @@ impl StreamCacheMemo {
       .saturating_add(usize::try_from(payload_bytes).unwrap_or(usize::MAX))
   }
 
-  /// Returns the cached snapshot for `key` and promotes it to MRU, or `None` on miss.
-  fn get(&mut self, key: &StreamCacheKey) -> Option<CachedStreamCaches> {
-    let pos = self.entries.iter().position(|entry| entry.key == *key)?;
-    let found = self.entries.remove(pos)?;
+  /// Returns the cached snapshot for `key` and promotes it to MRU when its admission footprint
+  /// fits within `max_bytes`; returns [`CachedStreamLookup::TooLarge`] without cloning when an
+  /// entry exists but exceeds `max_bytes`, or [`CachedStreamLookup::Miss`] when absent.
+  fn get(&mut self, key: &StreamCacheKey, max_bytes: u64) -> CachedStreamLookup {
+    let Some(pos) = self.entries.iter().position(|entry| entry.key == *key) else {
+      return CachedStreamLookup::Miss;
+    };
+    let fits = self
+      .entries
+      .get(pos)
+      .and_then(|entry| entry.value.admission_bytes())
+      .is_some_and(|needed| needed <= max_bytes);
+    if !fits {
+      return CachedStreamLookup::TooLarge;
+    }
+    let Some(found) = self.entries.remove(pos) else {
+      return CachedStreamLookup::Miss;
+    };
     let cloned = found.value.clone();
+    #[cfg(test)]
+    {
+      self.clones = self.clones.saturating_add(1);
+    }
     self.entries.push_back(found);
-    Some(cloned)
+    CachedStreamLookup::Hit(cloned)
   }
 
   /// Claims exclusive in-flight capture rights for `key` within `cap_bytes`; returns `false` if
@@ -1942,13 +1962,14 @@ impl Store for ServedView<'_> {
     self.inner.revlogs()
   }
 
-  fn cached_stream_caches(&self) -> Option<CachedStreamCaches> {
+  fn cached_stream_caches(&self, max_bytes: u64) -> CachedStreamLookup {
     let key = self.stream_cache.key(self.inner.count());
     STREAM_CACHE_MEMO.with(|cell| {
       cell
         .try_borrow_mut()
-        .ok()
-        .and_then(|mut memo| memo.get(&key))
+        .map_or(CachedStreamLookup::Miss, |mut memo| {
+          memo.get(&key, max_bytes)
+        })
     })
   }
 
@@ -2485,22 +2506,38 @@ pub(crate) mod cache_memo_tests {
         hidden_count: 0,
       };
       let (key_a, key_b) = (key_for(1), key_for(2));
+      let needed = snapshot.admission_bytes().expect("admission_bytes");
       let mut memo = StreamCacheMemo::default();
       memo.put(key_a, snapshot.clone(), entry_bytes.saturating_sub(1));
-      assert!(
-        memo.get(&key_a).is_none(),
+      assert_eq!(
+        memo.get(&key_a, u64::MAX),
+        super::CachedStreamLookup::Miss,
         "oversized entry must not be stored"
       );
       assert_eq!(memo.bytes, 0);
 
       memo.put(key_a, snapshot.clone(), entry_bytes);
-      assert!(memo.get(&key_a).is_some());
+      assert_eq!(
+        memo.get(&key_a, needed.saturating_sub(1)),
+        super::CachedStreamLookup::TooLarge,
+        "get below admission_bytes must decline without cloning"
+      );
+      assert_eq!(memo.clones, 0, "TooLarge must perform zero clones");
+      assert!(matches!(
+        memo.get(&key_a, needed),
+        super::CachedStreamLookup::Hit(_)
+      ));
+      assert_eq!(memo.clones, 1, "exact-fit Hit must clone once");
       memo.put(key_b, snapshot, entry_bytes);
-      assert!(
-        memo.get(&key_a).is_none(),
+      assert_eq!(
+        memo.get(&key_a, u64::MAX),
+        super::CachedStreamLookup::Miss,
         "LRU entry must be evicted at cap"
       );
-      assert!(memo.get(&key_b).is_some());
+      assert!(matches!(
+        memo.get(&key_b, u64::MAX),
+        super::CachedStreamLookup::Hit(_)
+      ));
       assert_eq!(memo.bytes, entry_bytes);
     });
   }
@@ -2592,6 +2629,54 @@ pub(crate) mod cache_memo_tests {
       Some(slates_hg::push::Outcome::Accepted(_))
     ));
     (owner, id)
+  }
+
+  /// Pushes `count` bookmarks pointing at `node` in one bundle2 `bookmarks` part so the repo's
+  /// `Register` exceeds a small edge `room` / `request_room` while easily fitting `fetch_turn`.
+  pub(crate) async fn push_many_bookmarks(
+    id: RepositoryId,
+    owner: &Principal,
+    node: slates_hg::Node,
+    count: usize,
+  ) {
+    let names: Vec<Vec<u8>> = (0..count)
+      .map(|idx| format!("bm-{idx:04}-{}", "x".repeat(110)).into_bytes())
+      .collect();
+    let entries: Vec<slates_hg::bookmarks::Bookmark<'_>> = names
+      .iter()
+      .map(|name| slates_hg::bookmarks::Bookmark {
+        name: name.as_slice(),
+        node: Some(node),
+      })
+      .collect();
+    let mut payload = Vec::new();
+    slates_hg::bookmarks::encode(&entries, &mut payload).expect("encode bookmarks");
+    let part = slates_hg::bundle2::Part {
+      kind: b"bookmarks",
+      id: 0,
+      params: Vec::new(),
+      mandatory_params: 0,
+      depth: 0,
+    };
+    let stream = slates_hg::bundle2::Bundle2 {
+      params: Vec::new(),
+      parts: vec![part],
+      events: vec![
+        slates_hg::bundle2::Event::Open(0),
+        slates_hg::bundle2::Event::Chunk(&payload),
+        slates_hg::bundle2::Event::Close,
+      ],
+    };
+    let mut bundle = Vec::new();
+    stream.encode(&mut bundle).expect("encode bundle2");
+    let force = slates_hg::push::check::HeadsArgument::Force;
+    let mut push_room = Admission::new(1 << 24);
+    let outcome =
+      crate::repository::hg_push::unbundle(id, (owner, &force, &bundle), &mut push_room).await;
+    assert!(matches!(
+      outcome,
+      Some(slates_hg::push::Outcome::Accepted(_))
+    ));
   }
 
   /// Verifies two concurrent cold `stream2` clones deduplicate capture to one in-flight claim,
@@ -2687,7 +2772,13 @@ pub(crate) mod cache_memo_tests {
           counter(state, STREAM_CACHE_MISSES),
         )
       });
+      let clones_before = STREAM_CACHE_MEMO.with(|cell| cell.borrow().clones);
       let tight = run_stream2_with_budget(id, plan_only_spent.saturating_add(64)).await;
+      let clones_after = STREAM_CACHE_MEMO.with(|cell| cell.borrow().clones);
+      assert_eq!(
+        clones_after, clones_before,
+        "tight-admission lookup must decline before cloning CachedStreamCaches"
+      );
       assert_eq!(
         super::decode_bundle2_parts(&tight),
         super::decode_bundle2_parts(&baseline)

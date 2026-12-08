@@ -206,6 +206,14 @@ impl CachedStreamCaches {
     &self.entries
   }
 
+  /// Exact [`Admission`] bytes required by [`StreamCaches::from_cached`] (`bytes + entries.len() *
+  /// size_of::<SlicedFile>()`), or `None` on `u64` overflow.
+  pub fn admission_bytes(&self) -> Option<u64> {
+    let overhead =
+      to_u64(self.entries.len()).checked_mul(to_u64(core::mem::size_of::<SlicedFile>()))?;
+    self.bytes.checked_add(overhead)
+  }
+
   /// Sheds excess vector capacity across all cached entries before long-lived memo storage.
   pub fn shrink_to_fit(&mut self) {
     for (_, body) in &mut self.entries {
@@ -227,6 +235,19 @@ impl CachedStreamCaches {
       .fold(0_usize, usize::saturating_add);
     table.saturating_add(bodies)
   }
+}
+
+/// Result of probing a store's generation-keyed `stream2` `[c]` cache memo within `max_bytes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedStreamLookup {
+  /// No snapshot exists for the current generation.
+  Miss,
+  /// A snapshot exists for the current generation, but its admission footprint exceeds
+  /// `max_bytes`; declined without cloning so callers fall back to unbuffered streaming without
+  /// re-capturing.
+  TooLarge,
+  /// A snapshot exists and fits within `max_bytes`, ready to move into [`StreamCaches`].
+  Hit(CachedStreamCaches),
 }
 
 /// In-flight capture of synthesized `[c]` cache bytes during an uncached paced `stream2` clone,
@@ -313,22 +334,15 @@ impl StreamCaches {
     Ok(plan)
   }
 
-  /// Builds a ready [`StreamCaches`] from a generation-keyed [`CachedStreamCaches`] snapshot,
-  /// charging every copied byte and descriptor slot atomically to `admission` before allocating so
-  /// tight-admission callers can fall back cleanly to unbuffered streaming [`Self::plan`].
+  /// Builds a ready [`StreamCaches`] from a generation-keyed [`CachedStreamCaches`] snapshot by
+  /// value, charging every entry's byte payload and descriptor slot atomically to `admission`
+  /// before allocating and moving each owned `Vec<u8>` directly into [`SlicedFile`] (zero second
+  /// clone) so tight-admission callers can fall back cleanly to unbuffered streaming [`Self::plan`].
   pub(crate) fn from_cached(
-    cached: &CachedStreamCaches,
+    cached: CachedStreamCaches,
     admission: &mut Admission,
   ) -> Result<Self, CacheRefused> {
-    let overhead = to_u64(cached.entries.len())
-      .checked_mul(to_u64(core::mem::size_of::<SlicedFile>()))
-      .ok_or_else(|| {
-        CacheRefused::Past(PastAdmission {
-          asked: u64::MAX,
-          left: admission.left(),
-        })
-      })?;
-    let needed = cached.bytes.checked_add(overhead).ok_or_else(|| {
+    let needed = cached.admission_bytes().ok_or_else(|| {
       CacheRefused::Past(PastAdmission {
         asked: u64::MAX,
         left: admission.left(),
@@ -336,8 +350,8 @@ impl StreamCaches {
     })?;
     admission.charge(needed)?;
     let mut small = VecDeque::with_capacity(cached.entries.len());
-    for (name, bytes) in &cached.entries {
-      small.push_back(SlicedFile::new(EntrySource::Cache, name, bytes.clone()));
+    for (name, bytes) in cached.entries {
+      small.push_back(SlicedFile::new(EntrySource::Cache, name, bytes));
     }
     Ok(Self {
       files: cached.files,
@@ -1772,12 +1786,12 @@ mod tests {
 
     let mut tight = Admission::new(snapshot.byte_len().saturating_sub(1));
     assert!(matches!(
-      StreamCaches::from_cached(&snapshot, &mut tight),
+      StreamCaches::from_cached(snapshot.clone(), &mut tight),
       Err(CacheRefused::Past(_))
     ));
 
     let mut replay_room = Admission::new(1 << 20);
-    let mut replayed = StreamCaches::from_cached(&snapshot, &mut replay_room).expect("from_cached");
+    let mut replayed = StreamCaches::from_cached(snapshot, &mut replay_room).expect("from_cached");
     let mut replay_out = Vec::new();
     loop {
       let outcome = replayed
@@ -1856,7 +1870,7 @@ mod tests {
     cold_entries: &[(u8, Vec<u8>, Vec<u8>)],
   ) {
     let mut room = Admission::new(boundary);
-    let refused = StreamCaches::from_cached(snapshot, &mut room);
+    let refused = StreamCaches::from_cached(snapshot.clone(), &mut room);
     assert!(matches!(refused, Err(CacheRefused::Past(_))));
     assert_eq!(room.left(), boundary);
     let mut fallback =
@@ -1905,14 +1919,59 @@ mod tests {
       assert_boundary_fallback(&snapshot, (&index, &store), boundary, &cold_bytes);
     }
 
-    let exact = snapshot.byte_len() + overhead;
+    let exact = snapshot.admission_bytes().expect("admission_bytes");
+    assert_eq!(exact, snapshot.byte_len() + overhead);
     let mut exact_room = Admission::new(exact);
     let mut replayed =
-      StreamCaches::from_cached(&snapshot, &mut exact_room).expect("exact budget succeeds");
+      StreamCaches::from_cached(snapshot, &mut exact_room).expect("exact budget succeeds");
     assert_eq!(exact_room.left(), 0);
     assert_eq!(
       drain_caches(&mut replayed, &index, &store, step, 1 << 20),
       cold_bytes
+    );
+  }
+
+  /// R3 P4 #1 regression test: [`StreamCaches::from_cached`] takes [`CachedStreamCaches`] by value
+  /// and moves each entry's `Vec<u8>` buffer directly into [`SlicedFile`] without a second clone
+  /// (verified by identical heap buffer pointers before and after move).
+  #[test]
+  fn from_cached_moves_buffers_without_second_clone() {
+    let mut store = ContentStore::new(1 << 20, 1 << 12).expect("store");
+    let mut index = HgIndex::new();
+    let cs0 = mk_cs(&mut store, 1, NULL_NODE, NULL_NODE, b"default", false);
+    let cs1 = mk_cs(&mut store, 2, cs0.node, NULL_NODE, b"topic", false);
+    index
+      .append_changesets(&mut store, &[cs0, cs1])
+      .expect("append");
+    let mut room = Admission::new(1 << 20);
+    let mut live = StreamCaches::plan((&index, &store), (&[], false), &mut room).expect("plan");
+    assert!(live.enable_capture(1 << 20, &mut room));
+    let _ = drain_caches(
+      &mut live,
+      &index,
+      &store,
+      StepCopy::unlearned(64, 64),
+      1 << 20,
+    );
+    let snapshot = live.take_completed_capture().expect("completed snapshot");
+    let expected_ptrs: Vec<(*const u8, usize)> = snapshot
+      .entries()
+      .iter()
+      .map(|(_, body)| (body.as_ptr(), body.len()))
+      .collect();
+    assert!(!expected_ptrs.is_empty());
+    assert!(expected_ptrs.iter().all(|(_, len)| *len > 0));
+
+    let mut replay_room = Admission::new(snapshot.admission_bytes().expect("admission_bytes"));
+    let replayed = StreamCaches::from_cached(snapshot, &mut replay_room).expect("from_cached");
+    let moved_ptrs: Vec<(*const u8, usize)> = replayed
+      .small
+      .iter()
+      .map(|file| (file.bytes.as_ptr(), file.bytes.len()))
+      .collect();
+    assert_eq!(
+      moved_ptrs, expected_ptrs,
+      "from_cached must move Vec<u8> buffers directly with zero second clone"
     );
   }
 }

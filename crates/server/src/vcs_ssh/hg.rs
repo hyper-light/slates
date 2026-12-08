@@ -155,13 +155,20 @@ impl<S: HgStores> HgCommand<S> {
     let progress = if self.stdio.taking_push() {
       self.stdio.step_push()
     } else if let (true, Some(generation)) = (self.stdio.streaming(), self.generation.as_ref()) {
-      streamed_turn(
+      match streamed_turn(
         &mut self.stores,
         (generation, self.repository, self.room),
         &mut self.stdio,
         &mut self.costs,
       )
-      .await?
+      .await
+      {
+        Ok(progress) => progress,
+        Err(refused) => {
+          self.generation = None;
+          return Err(refused);
+        }
+      }
     } else {
       answered_step(
         &mut self.stores,
@@ -251,10 +258,15 @@ fn hidden_refused(principal: &Principal) -> Vec<u8> {
   words
 }
 
-/// A request's step: its answer admitted the room a fetch's turn is (A-745 rule 2), as over HTTP (a `lookup` reads each
-/// head's manifest for its `.hgtags`, past the edge's room in hg's own history; the input stays bounded by the
-/// channel's window). The generation is held before `stdio.step` so `stream2` `[c]` capture claims attach directly to
-/// the held generation, and dropped immediately if the command does not enter streaming mode.
+/// A request's step: its answer admitted the room a fetch's turn is (A-745 rule 2), as over HTTP
+/// (a `lookup` reads each head's manifest for its `.hgtags`, past the edge's room in hg's own
+/// history; the input stays bounded by the channel's window). Commands that can start a `stream2`
+/// or `stream_out` stream (`getbundle`, `stream_out`) pre-hold the generation within `answer_room`
+/// before `stdio.step` so `stream2` `[c]` capture claims attach directly to the held generation
+/// (and drop it immediately if the command does not stream). All other steps run through
+/// `stores.lend` so `index_upkeep::looked_up` runs without forking `HgIndex`, holding a generation
+/// within `answer_room` afterward only if a non-streamable command (such as tag `lookup` or
+/// `batch`) enters streaming mode.
 fn answered_step<S: HgStores>(
   stores: &mut S,
   (repository, room): (RepositoryId, u64),
@@ -267,17 +279,30 @@ fn answered_step<S: HgStores>(
   let answer_room = stores
     .fetch_turn(repository)
     .map_or(room, |(turn_room, _)| turn_room);
-  let mut held_room = Admission::new(room);
-  let held = stores.hold(repository, &mut held_room).ok_or_else(unheld)?;
   let mut admission = Admission::new(answer_room);
-  let progress = stores
-    .lend_held(&held, &mut admission, |store, left| {
-      stdio.step(store, left.left())
-    })
-    .ok_or_else(unheld)?;
-  if stdio.streaming() {
-    *generation = Some(held);
-  }
+  let progress = if stdio.next_command_is_streamable() {
+    let held = stores.hold(repository, &mut admission).ok_or_else(unheld)?;
+    let progress = stores
+      .lend_held(&held, &mut admission, |store, left| {
+        stdio.step(store, left.left())
+      })
+      .ok_or_else(unheld)?;
+    if stdio.streaming() {
+      *generation = Some(held);
+    }
+    progress
+  } else {
+    let progress = stores
+      .lend(repository, &mut admission, |store, left| {
+        stdio.step(store, left.left())
+      })
+      .ok_or_else(unheld)?;
+    if stdio.streaming() {
+      let mut held_room = Admission::new(answer_room);
+      *generation = Some(stores.hold(repository, &mut held_room).ok_or_else(unheld)?);
+    }
+    progress
+  };
   step_ran(began);
   Ok(progress)
 }
@@ -469,8 +494,9 @@ mod stream_dedup_tests {
   use super::site::{ClientGone, Command as _, Next};
   use crate::repository::svn_commit::tests::on;
   use crate::vcs_store::hg_view::{
-    STREAM_CACHE_HITS, ServedViews, cache_memo_tests::repo_with_commits, decode_bundle2_parts,
-    held_forks_count, stream_cache_memo_snapshot,
+    STREAM_CACHE_HITS, ServedViews,
+    cache_memo_tests::{push_many_bookmarks, repo_with_commits},
+    decode_bundle2_parts, held_forks_count, stream_cache_memo_snapshot,
   };
 
   /// Formats an SSH wire `getbundle` `stream2` command frame.
@@ -606,6 +632,158 @@ mod stream_dedup_tests {
         hits_before.saturating_add(1),
         "warm SSH stream2 clone must hit STREAM_CACHE_MEMO"
       );
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
+  }
+
+  /// R3 P2 #2 regression test: non-streaming SSH commands (`hello`, `capabilities`, `heads`,
+  /// direct `lookup`, partial-packet `Waiting`, and EOF) must run through `stores.lend` (feeding
+  /// `index_upkeep::looked_up` so uncompacted runs merge) with ZERO `HgIndex::fork`
+  /// (`vcs.hg.fork_fences_copied` delta == 0).
+  #[test]
+  fn hg_ssh_non_streaming_commands_trigger_index_upkeep_and_zero_forks() {
+    let commits = [
+      ("a.txt", "c0", b"c0".as_slice(), None, "default"),
+      ("b.txt", "c1", b"c1".as_slice(), Some(0), "default"),
+      ("c.txt", "c2", b"c2".as_slice(), Some(1), "default"),
+    ];
+    let made = crate::repository::hg_push::tests::history_of(&commits);
+    let bundles: Vec<Vec<u8>> = (0..commits.len())
+      .map(|idx| crate::vcs_http::daemon_edge_tests::history_bundle(&made, &[idx]))
+      .collect();
+
+    crate::test_store::run_on_stored_shard(move || async move {
+      let owner = slates_db::catalog::Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1234,
+      };
+      let id = crate::test_store::created(
+        &owner,
+        (
+          "hg-ssh-upkeep",
+          slates_ipc::protocol::VcsTool::Mercurial,
+          slates_ipc::protocol::ObjectFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+      let force = slates_hg::push::check::HeadsArgument::Force;
+      let mut push_room = slates_hg::Admission::new(1 << 24);
+      for bundle in &bundles {
+        let pushed =
+          crate::repository::hg_push::unbundle(id, (&owner, &force, bundle), &mut push_room).await;
+        assert!(matches!(
+          pushed,
+          Some(slates_hg::push::Outcome::Accepted(_))
+        ));
+      }
+
+      let fences_before = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::FORK_FENCES_COPIED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let merged_before = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::index_upkeep::MERGED)
+          .copied()
+          .unwrap_or(0)
+      });
+
+      let mut cmd = HgCommand::new(ServedViews, (id, owner), 1 << 20, false);
+      cmd.input(b"hello\ncapabilities\n").expect("input");
+      assert!(!drain_ssh_command(&mut cmd).await.is_empty());
+      cmd.input(b"hea").expect("partial heads");
+      assert!(drain_ssh_command(&mut cmd).await.is_empty());
+      cmd.input(b"ds\nlookup\nkey 1\n0").expect("rest + lookup");
+      assert!(!drain_ssh_command(&mut cmd).await.is_empty());
+      cmd.input_end();
+      let _ = drain_ssh_command(&mut cmd).await;
+
+      for _ in 0..32 {
+        slates_rt::futures::yield_now().await;
+      }
+
+      let fences_after = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::hg_view::FORK_FENCES_COPIED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let merged_after = on(|state| {
+        state
+          .refusals
+          .get(crate::vcs_store::index_upkeep::MERGED)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(
+        fences_after.saturating_sub(fences_before),
+        0,
+        "non-streaming SSH commands must perform zero HgIndex forks"
+      );
+      assert!(
+        merged_after > merged_before,
+        "non-streaming SSH commands must drive index_upkeep::looked_up (before={merged_before}, after={merged_after})"
+      );
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+    });
+  }
+
+  /// R3 P2 #1 regression test: when a repository's bookmark `Register` exceeds the SSH edge
+  /// `room` while fitting `fetch_turn` (`answer_room`, A-745 rule 2), non-streaming commands
+  /// (`hello`, `heads`, direct `lookup`), tag-streaming `lookup`, `getbundle` `stream2`, and
+  /// pipelined `hello` + `getbundle` must all succeed with zero leaked `hg_forks`.
+  #[test]
+  fn hg_ssh_succeeds_when_register_exceeds_edge_room_but_fits_fetch_turn() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let (owner, id) = repo_with_commits("hg-ssh-manybm", 2).await;
+      let tip = on(|state| {
+        let mut room = slates_hg::Admission::new(1 << 20);
+        crate::vcs_store::hg_view::lend_in(state, id, &mut room, |view, _| {
+          slates_hg::serve::Repository::node(view, 1)
+        })
+      })
+      .flatten()
+      .expect("tip node");
+      push_many_bookmarks(id, &owner, tip, 96).await;
+
+      // Edge room (4 KiB) is strictly smaller than the 96-bookmark register (~16 KiB),
+      // while fetch_turn is multi-MiB.
+      let small_edge_room = 4096_u64;
+      let mut cmd = HgCommand::new(ServedViews, (id, owner.clone()), small_edge_room, false);
+      cmd.input(b"hello\nheads\nlookup\nkey 1\n0").expect("input");
+      let out = drain_ssh_command(&mut cmd).await;
+      assert!(!out.is_empty());
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      // Tag lookup (enters streaming mode after `lend` and holds with `answer_room`).
+      let mut tag_cmd = HgCommand::new(ServedViews, (id, owner.clone()), small_edge_room, false);
+      tag_cmd.input(b"lookup\nkey 10\nmissingtag").expect("tag");
+      let tag_out = drain_ssh_command(&mut tag_cmd).await;
+      assert!(!tag_out.is_empty());
+      assert_eq!(on(|state| held_forks_count(state, id)), 0);
+
+      // Pipelined non-streaming `hello` followed by streamable `getbundle` `stream2` in one buffer.
+      let mut pipelined = b"hello\n".to_vec();
+      pipelined.extend_from_slice(&ssh_stream2_command());
+      let (_, saves_before, _, _) = stream_cache_memo_snapshot();
+      let mut pipe_cmd = HgCommand::new(ServedViews, (id, owner), small_edge_room, false);
+      pipe_cmd.input(&pipelined).expect("pipelined input");
+      let pipe_out = drain_ssh_command(&mut pipe_cmd).await;
+      assert!(!pipe_out.is_empty());
+      let (_, saves_after, in_flight_len, _) = stream_cache_memo_snapshot();
+      assert_eq!(
+        saves_after,
+        saves_before.saturating_add(1),
+        "pipelined hello + stream2 must pre-hold generation and capture STREAM_CACHE_MEMO"
+      );
+      assert_eq!(in_flight_len, 0);
       assert_eq!(on(|state| held_forks_count(state, id)), 0);
     });
   }
