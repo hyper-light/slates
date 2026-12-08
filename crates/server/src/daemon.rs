@@ -325,6 +325,9 @@ pub struct Daemon {
   doorbell: Option<DoorbellThread>,
   /// The reaper (A-920): drops what the shards' releases took on its own thread, stopped after the shards.
   reaper: Option<crate::reaper::Reaper>,
+  /// The parked bulk-compute helper pool (Wave 12.1): unlocks idle physical cores outside the
+  /// spinning shard count, stopped strictly after the shards.
+  bulk_pool: Option<crate::bulk_pool::BulkPool>,
   /// The liveness watchdog (A-228): the beat's writer, stopped after the shards.
   watchdog: Option<crate::watchdog::Watchdog>,
   /// The writer of the shards' log lines (A-305), stopped after the shards, so it writes every line they queued.
@@ -1144,6 +1147,22 @@ impl Daemon {
     // (`DaemonConfig::effective_runtime`). The start beats after each unit of the runtime's work, its pair rings above
     // all, N(N-1) of them (`slates_rt::runtime`).
     let (runtime_config, control_capacity) = config.effective_runtime();
+    // The parked bulk-compute helper pool (Wave 12.1), constructed BEFORE `runtime` so any early
+    // `?` unwind during startup drops `runtime` (joining shards and their TLS senders) before
+    // dropping `bulk_pool`; its explicit `Stop` sentinel also guarantees deadlock-free join.
+    let bulk_pool = crate::bulk_pool::BulkPool::start(
+      profile.facts.cpus_at_once(),
+      &runtime_config,
+      control_capacity,
+    );
+    slates_machine::log_line!(
+      "slates-server: bulk pool derived {} workers ({}) with {} inbox waiters ({}); active {}",
+      bulk_pool.workers().get(),
+      bulk_pool.workers().formula,
+      bulk_pool.waiters().get(),
+      bulk_pool.waiters().formula,
+      bulk_pool.active_workers(),
+    );
     let runtime = Runtime::start_sized(&runtime_config, &[control_capacity], &mut || {
       start_beat.beat(&beat_block)
     })?;
@@ -1270,6 +1289,7 @@ impl Daemon {
           None
         },
         reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
+        bulk_pool: bulk_pool.end(),
         devices: inherited_devices.next().unwrap_or_default(),
         #[cfg(target_os = "linux")]
         copies: inherited_copies.next().unwrap_or_default(),
@@ -1279,6 +1299,7 @@ impl Daemon {
       let holds = ShardHolds {
         stop_watch,
         reaper: reaper.as_ref().map(crate::reaper::Reaper::end),
+        bulk_pool: bulk_pool.end(),
         winfsp: inherited_winfsp.next().unwrap_or_default(),
         channel: if index == 0 {
           windows_channel.take()
@@ -1437,6 +1458,7 @@ impl Daemon {
       segment,
       doorbell,
       reaper,
+      bulk_pool: Some(bulk_pool),
       watchdog: Some(watchdog),
       log_writer: Some(log_writer),
       config,
@@ -5099,6 +5121,11 @@ impl Daemon {
     while let Ok(spawner) = self.spawner_join.try_recv() {
       crate::spawning::join_spawner(spawner);
     }
+    // The parked bulk-compute helper pool strictly after `runtime.shutdown()`, once every shard
+    // thread and its TLS `BulkPoolEnd` have exited (Wave 12.1).
+    if let Some(mut bulk_pool) = self.bulk_pool.take() {
+      bulk_pool.stop();
+    }
     // The reaper after the shards, whose ends went with their threads: every batch they handed it is dropped first
     // (A-920).
     if let Some(mut reaper) = self.reaper.take() {
@@ -5402,6 +5429,8 @@ struct ShardHolds {
   spawner_owner: Option<SpawnerOwner>,
   /// This shard's end of the daemon's reaper (A-920).
   reaper: Option<crate::reaper::ReaperEnd>,
+  /// This shard's end of the daemon's parked bulk-compute helper pool (Wave 12.1).
+  bulk_pool: Option<crate::bulk_pool::BulkPoolEnd>,
   /// The held devices.
   devices: Vec<crate::fuse_hold::HeldDevice>,
   /// The held writable copies.
@@ -5419,6 +5448,8 @@ struct ShardHolds {
   stop_watch: Option<std::sync::mpsc::Receiver<StopWatch>>,
   /// This shard's end of the daemon's reaper (A-920).
   reaper: Option<crate::reaper::ReaperEnd>,
+  /// This shard's end of the daemon's parked bulk-compute helper pool (Wave 12.1).
+  bulk_pool: Option<crate::bulk_pool::BulkPoolEnd>,
   /// The held WinFsp mounts.
   winfsp: Vec<crate::winfsp::InheritedMount>,
   /// The hold channel's daemon end: the control shard installs it.
@@ -5731,6 +5762,7 @@ async fn init_shard(
   let ShardHolds {
     stop_watch: stop_watch_install,
     reaper,
+    bulk_pool,
     winfsp: inherited_winfsp,
     channel: windows_channel,
     resync: inherited_resync,
@@ -5738,8 +5770,12 @@ async fn init_shard(
   } = holds;
   #[cfg(unix)]
   let reaper = holds.reaper;
+  #[cfg(unix)]
+  let bulk_pool = holds.bulk_pool;
   // This shard's end of the daemon's reaper (A-920), before anything on the shard can release a green.
   crate::reaper::install(reaper);
+  // This shard's end of the daemon's parked bulk-compute helper pool (Wave 12.1).
+  crate::bulk_pool::install(bulk_pool);
   #[cfg(unix)]
   let inherited_dax = holds.dax;
   #[cfg(unix)]

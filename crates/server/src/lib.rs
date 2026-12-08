@@ -205,6 +205,10 @@ mod reap;
 // The daemon's reaper (A-920): drops on a thread of its own what the shards' releases took, so the allocator's return
 // of freed pages costs no shard a step.
 mod reaper;
+// The daemon's parked non-spinning bulk-compute helper pool (Wave 12.1, R2/R3/R8/R9): unlocks
+// idle physical cores outside the spinning shard count; batch/job callers plug in during Wave 12.2.
+#[cfg_attr(not(test), allow(dead_code))]
+mod bulk_pool;
 // The repository verbs (§4.17.1; A-575). What a client's create names by default is public (A-685, `slates repository
 // create`): each tool's object formats and the namespace name a new repository's root is bound to.
 mod repository;
