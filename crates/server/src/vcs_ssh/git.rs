@@ -934,10 +934,11 @@ impl<L: StoreLender> Command for UploadCommand<L> {
     self.out.drain(..stdout.min(self.out.len()));
   }
 
-  /// A write of the connection while an answer is written (A-859 part A / W12-D on SSH, sharing
-  /// the unified [`crate::vcs_http::git::upload::pace_git_write`] path with HTTP upload-pack).
+  /// A write of the connection while a request's answer is written (A-859 part A / W12-D on SSH,
+  /// sharing the unified [`crate::vcs_http::git::upload::pace_git_write`] path with HTTP
+  /// upload-pack); an advertisement's write (`self.generation.is_none()`) teaches nothing.
   fn paced(&mut self, sent: crate::vcs_store::upload::Sent) {
-    if self.answer.is_none() {
+    if self.answer.is_none() || self.generation.is_none() {
       return;
     }
     crate::vcs_http::git::upload::pace_git_write(&mut self.pacing, &mut self.lender, sent);
@@ -1065,6 +1066,409 @@ mod w12d_ssh_tests {
     assert_eq!(
       after, before,
       "SSH mid-flight drop leaks 0 ShardBudget bytes"
+    );
+  }
+
+  /// Helper: drives SSH `UploadCommand` past the initial protocol-v2 advertisement to `Next::Input`.
+  async fn drive_ssh_advertise(cmd: &mut UploadCommand<ShardStores>, gone: ClientGone<'_>) {
+    loop {
+      let stepped = cmd.step(gone).await.unwrap();
+      let len = cmd.output().1.len();
+      if len > 0 {
+        cmd.sent(0, len);
+      }
+      if matches!(stepped.next, Next::Input) {
+        break;
+      }
+    }
+  }
+
+  /// Helper: runs one SSH `UploadCommand::step` and drains stdout into `wire`.
+  async fn step_ssh_collect(
+    cmd: &mut UploadCommand<ShardStores>,
+    gone: ClientGone<'_>,
+    wire: &mut Vec<u8>,
+  ) -> Next {
+    let stepped = cmd.step(gone).await.unwrap();
+    let out = cmd.output().1.to_vec();
+    if !out.is_empty() {
+      cmd.sent(0, out.len());
+      wire.extend_from_slice(&out);
+    }
+    stepped.next
+  }
+
+  /// W12-D R2 P2 Blocker #1: mixed resident window 1 + `Away` window 0 and windows 2..N on SSH.
+  /// Turn 1 consumes window 0 into `Streamed::written` (`cursor_idx = 1`); Turn 2 runs
+  /// `prepare_direct_pack_turn` (queuing window 2 ahead of unpinned resident window 1) while
+  /// serving 65,520 B from `Streamed::written`; evicting unpinned window 1 via `let_go_read`
+  /// before Turn 3 must NOT abort the clone with `FragmentUnreadable` — the stream must fetch
+  /// window 1 ahead of window 2 and emit a byte-exact pack with exit status 0.
+  #[test]
+  fn r2_blocker1_ssh_evicted_unpinned_resident_cursor_completes_byte_exact() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-r2-b1", 24, 100_000);
+    let win0 = win_ids[0];
+    let win1 = win_ids[1];
+    let win2 = win_ids[2];
+    let pack_len = u64::try_from(expected_pack.len()).unwrap();
+    let req = v2_fetch_req(commit_id, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let window_bytes = state.vcs_stores.content().unwrap().window();
+      let win_u64 = u64::try_from(window_bytes).unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        // Bring back ONLY window 1, then drop its pin so window 1 is resident & unpinned.
+        let brought1 = read_through::bring_back_window(slates_git::store::packed::Waited {
+          pack: pack_root,
+          len: pack_len,
+          offset: win_u64,
+        })
+        .await
+        .expect("bring back win1")
+        .expect("win1 was away");
+        drop(brought1);
+        let initial_state = crate::state::with_state(|s| {
+          let c = s.vcs_stores.content().unwrap();
+          (c.is_away(&win0), !c.is_away(&win1), c.is_away(&win2))
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let mut cmd = UploadCommand::new(ShardStores, (repo_id, owner), Version::V2, 5_000_000_000);
+        let gone = ClientGone::never();
+        drive_ssh_advertise(&mut cmd, gone).await;
+        cmd.input(&req).unwrap();
+        cmd.input(b"0000").unwrap();
+        cmd.input_end();
+        let mut wire = Vec::new();
+        // Step until Turn 1 consumes Window 0 into `pack.written` (`cursor.offset == win_u64`).
+        loop {
+          let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+          assert!(!matches!(next, Next::Exited(_)), "unexpected early exit");
+          let cursor_off = cmd
+            .answer
+            .as_ref()
+            .and_then(|a| a.pack_source())
+            .and_then(|p| p.direct_pack_cursor())
+            .map(|c| c.offset);
+          if cursor_off == Some(win_u64) {
+            break;
+          }
+        }
+        // Turn 2: runs `prepare_direct_pack_turn` at `cursor_idx == 1` (queuing Window 2 ahead of
+        // unpinned resident Window 1) while serving 65,520 B from `pack.written`.
+        let next2 = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+        assert!(!matches!(next2, Next::Exited(_)), "turn 2 must continue");
+        // Evict unpinned resident Window 1 between Turn 2 and Turn 3 (simulating `let_go_landed`).
+        let evicted_ok = crate::state::with_state(|s| {
+          let _ = crate::vcs_store::let_go_read(s, &win1);
+          s.vcs_stores.content().unwrap().is_away(&win1)
+        })
+        .unwrap();
+        let exit_code = loop {
+          if let Next::Exited(code) = step_ssh_collect(&mut cmd, gone, &mut wire).await {
+            break code;
+          }
+        };
+        let _ = tx.send((initial_state, evicted_ok, exit_code, wire));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let ((w0_away, w1_res, w2_away), evicted_ok, exit_code, wire) =
+      rx.recv().expect("r2 blocker1 finished");
+    daemon.stop();
+    assert!(
+      w0_away && w1_res && w2_away,
+      "initial mixed state: w0_away={w0_away} w1_res={w1_res} w2_away={w2_away}"
+    );
+    assert!(evicted_ok, "window 1 must be evicted before turn 3");
+    assert_eq!(exit_code, 0, "SSH clone must complete cleanly with exit 0");
+    assert_eq!(
+      extract_v2_pack(&wire),
+      expected_pack,
+      "SSH pack output must be byte-exact after evicted resident cursor"
+    );
+  }
+
+  /// W12-D R2 P2 Blocker #2 & P3 #2: on SSH when Window 1 fails while `Streamed::written` still
+  /// holds remaining bytes from Window 0, `reject_direct_window()` must immediately transition
+  /// the upload to refused, clear speculative prefetch slots, short-circuit waiting on Window 2,
+  /// and prevent `kick_pack_prefetch` / `prepare_pack_turn` from falling through to Path B.
+  #[test]
+  fn r2_blocker2_ssh_rejected_direct_window_does_not_fall_through_to_path_b() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_daemon("w12d-r2-b2", 24, 100_000);
+    let pack_len = u64::try_from(expected_pack.len()).unwrap();
+    let req = v2_fetch_req(commit_id, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let window_bytes = state.vcs_stores.content().unwrap().window();
+      let win_u64 = u64::try_from(window_bytes).unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        // Keep Window 0 resident while Windows 1..N are Away so Turn 1 buffers Window 0 in
+        // `pack.written` (`cursor_idx = 1`) and Window 1 hits `TEST_UNANSWERED` immediately.
+        let brought0 = read_through::bring_back_window(slates_git::store::packed::Waited {
+          pack: pack_root,
+          len: pack_len,
+          offset: 0,
+        })
+        .await
+        .expect("bring back win0")
+        .expect("win0 was away");
+        let owner = crate::git_push::tests::owner();
+        let mut cmd = UploadCommand::new(ShardStores, (repo_id, owner), Version::V2, 5_000_000_000);
+        let gone = ClientGone::never();
+        drive_ssh_advertise(&mut cmd, gone).await;
+        cmd.input(&req).unwrap();
+        cmd.input(b"0000").unwrap();
+        cmd.input_end();
+        let mut wire = Vec::new();
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(15_000_000));
+        read_through::TEST_UNANSWERED.with(|c| c.set(true));
+        // Step until Turn 1 consumes resident Window 0 (`cursor_idx = 1`, `pack.written` holds
+        // ~196 KiB remaining) and Turn 2 rejects Window 1 while `pack.written` still drains.
+        loop {
+          let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+          assert!(!matches!(next, Next::Exited(_)), "turn 1 must continue");
+          let cursor_off = cmd
+            .answer
+            .as_ref()
+            .and_then(|a| a.pack_source())
+            .and_then(|p| p.direct_pack_cursor())
+            .map(|c| c.offset);
+          if cursor_off == Some(win_u64) {
+            break;
+          }
+        }
+        // Turn 2 rejects Window 1 while `pack.written` still holds bytes; check no Path B
+        // upcoming windows remain and no speculative prefetch budget is re-charged.
+        let _ = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+        let (upcoming_after_reject, reads_after_reject) = cmd
+          .answer
+          .as_ref()
+          .and_then(|a| a.pack_source())
+          .map(|p| {
+            let upcoming = crate::state::with_state(|s| {
+              p.upcoming_pack_windows(s.vcs_stores.content().unwrap(), 4)
+                .len()
+            })
+            .unwrap_or(0);
+            let reads = p.pack_reads();
+            (upcoming, reads.0.is_some() || reads.1.is_some())
+          })
+          .unwrap_or((0, false));
+        let exit_code = loop {
+          if let Next::Exited(code) = step_ssh_collect(&mut cmd, gone, &mut wire).await {
+            break code;
+          }
+        };
+        drop(brought0);
+        read_through::TEST_UNANSWERED.with(|c| c.set(false));
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(0));
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(read_through::UNANSWERED),
+            c(crate::vcs_store::upload::RESIDENT_REFUSED),
+          )
+        })
+        .unwrap();
+        let _ = tx.send((upcoming_after_reject, reads_after_reject, exit_code, stats));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (upcoming, has_reads, exit_code, (unanswered, resident_refused)) =
+      rx.recv().expect("r2 blocker2 finished");
+    daemon.stop();
+    assert_eq!(
+      upcoming, 0,
+      "rejected DirectPack must return 0 upcoming_pack_windows (no Path B fallthrough)"
+    );
+    assert!(
+      !has_reads,
+      "rejected DirectPack must return (None, None) from pack_reads"
+    );
+    assert!(
+      unanswered <= 1,
+      "rejected DirectPack must stop at <= 1 UNANSWERED attempt (no Path B re-launch or Window 2 wait), got {unanswered}"
+    );
+    assert_eq!(
+      resident_refused, 1,
+      "rejected DirectPack must record exactly 1 RESIDENT_REFUSED, got {resident_refused}"
+    );
+    assert_ne!(exit_code, 0, "failed window must abort SSH session");
+  }
+
+  /// W12-D R2 P2 Blocker #3: Turn 1–2 run with full budget so `kick_direct_pack_prefetch`
+  /// completes Windows 2 & 3 (`256 KiB + ~32 KiB < 512 KiB per_slot`) to `Ready` in `PackPrefetch`,
+  /// then a sibling drains `state.store.budget.admittable()` to `0` (`depth == 0`). Fixed
+  /// `prepare_direct_pack_turn` must drain `Ready` Window 2 and release speculative Window 3 and
+  /// `layout` back to `ShardBudget` before falling back to `read_ahead` for Window 3 so the whole
+  /// pack finishes byte-exact with zero self-inflicted `OverBudget` / `FragmentUnreadable`.
+  #[test]
+  fn r2_blocker3_depth_zero_drains_ready_slot_and_releases_speculative_budget() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-r2-b3", 8, 100_000);
+    assert_eq!(win_ids.len(), 4, "expect 4-window pack: {}", win_ids.len());
+    let req = v2_fetch_req(commit_id, true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let window_bytes = state.vcs_stores.content().unwrap().window();
+      let win_u64 = u64::try_from(window_bytes).unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        let owner = crate::git_push::tests::owner();
+        let mut cmd = UploadCommand::new(ShardStores, (repo_id, owner), Version::V2, 5_000_000_000);
+        let gone = ClientGone::never();
+        drive_ssh_advertise(&mut cmd, gone).await;
+        cmd.input(&req).unwrap();
+        cmd.input(b"0000").unwrap();
+        cmd.input_end();
+        let mut wire = Vec::new();
+        // Drive past Turn 1 (consumes Window 0, supplies Window 1, kicks Windows 2 & 3).
+        for _ in 0..3 {
+          let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+          assert!(!matches!(next, Next::Exited(_)));
+        }
+        // Let StoreOwner complete Windows 2 & 3, then run one more SSH turn so
+        // `kick_direct_pack_prefetch`'s `poll_once()` transitions Windows 2 & 3 to `Ready`.
+        let _ = slates_rt::futures::sleep(30_000_000).await;
+        let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+        assert!(!matches!(next, Next::Exited(_)));
+        // Sibling drains ALL remaining `state.store.admittable()` (including pool claimable) to
+        // `0` (`depth == 0` when Window 2 is reached because Ready Windows 2+3 hold ~288 KiB < 512 KiB!).
+        let drain_hold = crate::state::with_state(|s| {
+          let avail = s.store.admittable();
+          assert!(avail > 0);
+          assert!(s.store.grow(avail).is_ok());
+          avail
+        })
+        .unwrap();
+        let mut extra_drain = 0_u64;
+        let mut drained_after_w1 = false;
+        let exit_code = loop {
+          let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
+          let cursor_off = cmd
+            .answer
+            .as_ref()
+            .and_then(|a| a.pack_source())
+            .and_then(|p| p.direct_pack_cursor())
+            .map(|c| c.offset);
+          if !drained_after_w1 && cursor_off == Some(win_u64.saturating_mul(2)) {
+            // Window 1 just consumed (`reconcile_handed` freed 256 KiB); drain it too so Window 2
+            // starts with EXACTLY `admittable == 0` while `Ready` Windows 2 & 3 sit in `prefetch`!
+            drained_after_w1 = true;
+            let more_avail = crate::state::with_state(|s| {
+              let avail = s.store.admittable();
+              if avail > 0 && s.store.grow(avail).is_ok() {
+                avail
+              } else {
+                0
+              }
+            })
+            .unwrap();
+            extra_drain = extra_drain.saturating_add(more_avail);
+          }
+          if let Next::Exited(code) = next {
+            break code;
+          }
+        };
+        let resident_refused = crate::state::with_state(|s| {
+          s.refusals
+            .get(crate::vcs_store::upload::RESIDENT_REFUSED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .unwrap();
+        let _ = crate::state::with_state(|s| {
+          s.store.budget.release(slates_mem::budget::Reservation {
+            bytes: drain_hold.saturating_add(extra_drain),
+          });
+        });
+        let _ = tx.send((exit_code, wire, resident_refused));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (exit_code, wire, resident_refused) = rx.recv().expect("r2 blocker3 finished");
+    daemon.stop();
+    assert_eq!(
+      exit_code, 0,
+      "depth==0 fallback must finish cleanly with exit 0 (not OverBudget/FragmentUnreadable)"
+    );
+    assert_eq!(
+      resident_refused, 0,
+      "depth==0 fallback must not fail with self-inflicted OverBudget/RESIDENT_REFUSED"
+    );
+    assert_eq!(
+      extract_v2_pack(&wire),
+      expected_pack,
+      "depth==0 fallback must stream byte-exact pack"
+    );
+  }
+
+  /// W12-D R2 P4 #1: `UploadCommand::paced` during the initial protocol-v2 advertisement
+  /// (`self.generation.is_none()`) must teach nothing to `LinkPrice` (symmetry with HTTP
+  /// `Upload::sent`'s `!self.advertise` guard).
+  #[test]
+  fn r2_p4_ssh_paced_ignores_advertisement_writes() {
+    let (_dir, daemon, repo_id, _commit_id, _expected_pack, _win_ids) =
+      setup_away_pack_daemon("w12d-r2-p4", 2, 4_096);
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |_state| {
+      let task = slates_rt::futures::spawn(async move {
+        let owner = crate::git_push::tests::owner();
+        let mut cmd = UploadCommand::new(ShardStores, (repo_id, owner), Version::V2, 5_000_000_000);
+        let gone = ClientGone::never();
+        // Step 1 creates the advertisement `Answer` with `self.generation == None`.
+        let _ = cmd.step(gone).await.unwrap();
+        assert!(cmd.answer.is_some() && cmd.generation.is_none());
+        let before = crate::state::with_state(|s| {
+          (
+            s.vcs_stores.git_link.exchange(s.config.git_rates),
+            s.refusals
+              .get(crate::vcs_store::upload::LINK_LEARNED)
+              .copied()
+              .unwrap_or(0),
+          )
+        })
+        .unwrap();
+        cmd.paced(crate::vcs_store::upload::Sent {
+          bytes: 64 << 10,
+          ns: 500_000_000,
+          waited: true,
+        });
+        let after = crate::state::with_state(|s| {
+          (
+            s.vcs_stores.git_link.exchange(s.config.git_rates),
+            s.refusals
+              .get(crate::vcs_store::upload::LINK_LEARNED)
+              .copied()
+              .unwrap_or(0),
+          )
+        })
+        .unwrap();
+        let _ = tx.send((before, after));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (before, after) = rx.recv().expect("r2 p4 finished");
+    daemon.stop();
+    assert_eq!(
+      after, before,
+      "SSH advertisement write must never teach LinkPrice"
     );
   }
 }

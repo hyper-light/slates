@@ -654,6 +654,38 @@ impl PackPrefetch {
     self.release_all_charged();
   }
 
+  /// Drops all remaining speculative `slots` and cached `layout`, returning their `ShardBudget`
+  /// bytes while preserving `handed_bytes` for windows still queued in `Streamed`.
+  fn release_speculative(&mut self) {
+    let mut freed = 0_u64;
+    for slot in self.slots.drain(..) {
+      freed = freed.saturating_add(slot.charged);
+    }
+    if let Some(layout) = self.layout.take() {
+      freed = freed.saturating_add(layout.charged);
+    }
+    if freed > 0 {
+      self.release(freed);
+    }
+  }
+
+  /// Live `ShardBudget` bytes currently held by speculative `self.slots` (excluding `handed_bytes`
+  /// owned by `Streamed` and cached `layout` bytes that `enqueue_direct_windows` does not prune).
+  fn slots_charged_bytes(&self) -> u64 {
+    self
+      .slots
+      .iter()
+      .fold(0_u64, |sum, slot| sum.saturating_add(slot.charged))
+  }
+
+  /// Whether slot `(pack, index)` is already a `Failed` tombstone.
+  fn is_slot_failed(&self, pack: slates_vcs::ContentId, index: u64) -> bool {
+    self
+      .find_slot(pack, index)
+      .and_then(|pos| self.slots.get(pos))
+      .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::Failed(_)))
+  }
+
   fn release_all_charged(&mut self) {
     let bytes = core::mem::take(&mut self.charged_bytes);
     release_prefetch_budget(bytes);
@@ -955,11 +987,13 @@ impl PackPrefetch {
     true
   }
 
-  /// Launches up to `depth` upcoming `Away` windows starting at `start_index` for `DirectPack`.
+  /// Launches up to `depth` upcoming `Away` windows starting at `start_index` for `DirectPack`,
+  /// skipping any index where `already_queued(index)` is true.
   fn enqueue_direct_windows(
     &mut self,
     (pack, total_len, window_bytes): (slates_vcs::ContentId, u64, usize),
     (start_index, depth): (u64, usize),
+    already_queued: impl Fn(u64) -> bool,
     overlapped: bool,
   ) {
     if depth == 0 {
@@ -968,13 +1002,17 @@ impl PackPrefetch {
     let step = to_u64(window_bytes).max(1);
     let total_windows = total_len.div_ceil(step);
     let end_index = start_index.saturating_add(to_u64(depth)).min(total_windows);
-    self
-      .prune_where(|slot| slot.pack == pack && slot.index >= start_index && slot.index < end_index);
+    self.prune_where(|slot| {
+      slot.pack == pack
+        && slot.index >= start_index
+        && slot.index < end_index
+        && !already_queued(slot.index)
+    });
     for idx in start_index..end_index {
       if self.slots.len() >= depth {
         break;
       }
-      if self.find_slot(pack, idx).is_some() {
+      if already_queued(idx) || self.find_slot(pack, idx).is_some() {
         continue;
       }
       if let Some(spec) = self.direct_spec(pack, total_len, idx)
@@ -1019,23 +1057,25 @@ impl PackPrefetch {
     }
   }
 
-  /// Awaits until every `(pack, index)` in `targets` is no longer `InFlight`, polling once
-  /// non-blockingly first and arming `read_patience_ns()` strictly around the active wait so slow
-  /// peer TCP drainage never expires `StoreOwner` read patience.
+  /// Awaits until every `(pack, index)` in `targets` is no longer `InFlight` (short-circuiting
+  /// immediately if `cursor_idx` is already `Failed`), polling once non-blockingly first and
+  /// arming `read_patience_ns()` strictly around the active wait so slow peer TCP drainage never
+  /// expires `StoreOwner` read patience.
   async fn await_indices(
     &mut self,
     pack: slates_vcs::ContentId,
     targets: &[u64],
+    cursor_idx: u64,
     window_bytes: usize,
   ) {
     self.poll_once().await;
-    if !self.targets_in_flight(pack, targets) {
+    if self.is_slot_failed(pack, cursor_idx) || !self.targets_in_flight(pack, targets) {
       return;
     }
     let step = to_u64(window_bytes).max(1);
     let wait = core::future::poll_fn(|cx| {
       self.poll_nonblocking(cx);
-      if self.targets_in_flight(pack, targets) {
+      if !self.is_slot_failed(pack, cursor_idx) && self.targets_in_flight(pack, targets) {
         core::task::Poll::Pending
       } else {
         core::task::Poll::Ready(())
@@ -1059,6 +1099,50 @@ impl PackPrefetch {
   }
 }
 
+/// Whether `cursor_idx` is already covered for the upcoming `DirectPack` turn without needing
+/// prefetch work: either queued directly in `pack.direct_windows` or resident in `ContentStore`
+/// while `!pack.is_waiting()` and a subsequent bypass window is already queued.
+fn direct_cursor_covered(
+  pack: &Streamed,
+  prefetch: &PackPrefetch,
+  (pack_id, total_len, window_bytes, cursor_idx): (slates_vcs::ContentId, u64, usize, u64),
+) -> bool {
+  pack.has_direct_window(cursor_idx)
+    || (!pack.is_waiting()
+      && prefetch.is_direct_window_resident(pack_id, total_len, window_bytes, cursor_idx)
+      && pack
+        .direct_window_next_index(window_bytes)
+        .is_some_and(|next_idx| next_idx > cursor_idx))
+}
+
+/// Handles `depth == 0` in [`prepare_direct_pack_turn`]: drains any already-`Ready` (or `Failed`)
+/// slot at `cursor_idx`, releases all remaining speculative `slots` and `layout` back to
+/// `ShardBudget`, and falls back to `read_ahead` only if `cursor_idx` was neither supplied nor
+/// rejected.
+async fn prepare_direct_pack_depth_zero(
+  pack: &mut Streamed,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+  cursor: slates_git::store::packed::Waited,
+  (window_bytes, cursor_idx): (usize, u64),
+) {
+  drain_ready_direct_windows(
+    pack,
+    prefetch,
+    (cursor.pack, cursor.len, window_bytes, cursor_idx),
+    1,
+  );
+  prefetch.release_speculative();
+  if pack.has_direct_window(cursor_idx) || pack.direct_pack_cursor().is_none() {
+    return;
+  }
+  let mut reads = ShardStores::pack_reads(pack);
+  if reads.next.is_none() && reads.stopped.is_none() {
+    reads.next = Some(cursor);
+  }
+  read_ahead(reads, resident).await;
+}
+
 /// Prepares verified `Away` windows for Path A (`Stage::DirectPack`) without inserting into
 /// `ContentStore`, reusing windows prefetched before the previous TCP write and verifying every
 /// BLAKE3 digest via `HashedWindowBuilder`.
@@ -1068,7 +1152,8 @@ async fn prepare_direct_pack_turn(
   prefetch: &mut PackPrefetch,
   cursor: slates_git::store::packed::Waited,
 ) {
-  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+  prefetch.poll_once().await;
+  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.slots_charged_bytes()) else {
     return;
   };
   if depth > 0 && !resident.is_empty() {
@@ -1078,24 +1163,32 @@ async fn prepare_direct_pack_turn(
   }
   let step = to_u64(window_bytes).max(1);
   let cursor_idx = cursor.offset.checked_div(step).unwrap_or(0);
-  if pack
-    .direct_window_next_index(window_bytes)
-    .is_some_and(|next_idx| next_idx > cursor_idx)
-  {
+  if direct_cursor_covered(
+    pack,
+    prefetch,
+    (cursor.pack, cursor.len, window_bytes, cursor_idx),
+  ) {
     return;
   }
-  prefetch.poll_once().await;
-  prefetch.ensure_layout(cursor.pack, cursor.len);
   if depth == 0 {
-    let reads = ShardStores::pack_reads(pack);
-    if reads.next.is_some() || reads.stopped.is_some() {
-      read_ahead(reads, resident).await;
-    }
+    prepare_direct_pack_depth_zero(pack, resident, prefetch, cursor, (window_bytes, cursor_idx))
+      .await;
     return;
   }
+  if prefetch.is_slot_failed(cursor.pack, cursor_idx) {
+    drain_ready_direct_windows(
+      pack,
+      prefetch,
+      (cursor.pack, cursor.len, window_bytes, cursor_idx),
+      1,
+    );
+    return;
+  }
+  prefetch.ensure_layout(cursor.pack, cursor.len);
   prefetch.enqueue_direct_windows(
     (cursor.pack, cursor.len, window_bytes),
     (cursor_idx, depth),
+    |idx| pack.has_direct_window(idx),
     false,
   );
   let want = usize::try_from(LOOK_AHEAD_WINDOWS)
@@ -1107,7 +1200,7 @@ async fn prepare_direct_pack_turn(
     .collect();
   if !targets.is_empty() {
     prefetch
-      .await_indices(cursor.pack, &targets, window_bytes)
+      .await_indices(cursor.pack, &targets, cursor_idx, window_bytes)
       .await;
   }
   drain_ready_direct_windows(
@@ -1160,6 +1253,7 @@ fn drain_direct_slot(
       prefetch.release(slot.charged);
       let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
       pack.reject_direct_window();
+      prefetch.clear();
       DirectDrain::Stop
     }
     PrefetchSlotState::InFlight(_) => {
@@ -1170,8 +1264,9 @@ fn drain_direct_slot(
 }
 
 /// Pops up to `max_supply` completed `DirectPack` bypass windows starting at `start_idx`,
-/// skipping indices already resident in `ContentStore`, rejecting any failure immediately once
-/// reached (`offset == 0`), and leaving future failures (`offset > 0`) as 0-byte tombstones.
+/// skipping indices already queued in `pack` or resident in `ContentStore`, rejecting any failure
+/// immediately once reached (`offset == 0`), and leaving future failures (`offset > 0`) as 0-byte
+/// tombstones.
 fn drain_ready_direct_windows(
   pack: &mut Streamed,
   prefetch: &mut PackPrefetch,
@@ -1181,6 +1276,9 @@ fn drain_ready_direct_windows(
   let mut overlap_hits = 0_u64;
   for offset in 0..max_supply {
     let idx = start_idx.saturating_add(to_u64(offset));
+    if pack.has_direct_window(idx) {
+      continue;
+    }
     let Some(pos) = prefetch.find_slot(pack_id, idx) else {
       if prefetch.is_direct_window_resident(pack_id, total_len, window_bytes, idx) {
         continue;
@@ -1207,16 +1305,29 @@ async fn kick_direct_pack_prefetch(
   prefetch: &mut PackPrefetch,
   cursor: slates_git::store::packed::Waited,
 ) {
-  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.slots_charged_bytes()) else {
     return;
   };
-  let Some(next_idx) = pack.direct_window_next_index(window_bytes) else {
+  if depth == 0 {
     return;
+  }
+  let step = to_u64(window_bytes).max(1);
+  let cursor_idx = cursor.offset.checked_div(step).unwrap_or(0);
+  let start_idx = if !pack.has_direct_window(cursor_idx)
+    && !prefetch.is_direct_window_resident(cursor.pack, cursor.len, window_bytes, cursor_idx)
+  {
+    cursor_idx
+  } else {
+    let Some(next_idx) = pack.direct_window_next_index(window_bytes) else {
+      return;
+    };
+    next_idx
   };
   prefetch.ensure_layout(cursor.pack, cursor.len);
   prefetch.enqueue_direct_windows(
     (cursor.pack, cursor.len, window_bytes),
-    (next_idx, depth),
+    (start_idx, depth),
+    |idx| pack.has_direct_window(idx),
     true,
   );
   prefetch.poll_once().await;
@@ -1548,7 +1659,7 @@ async fn kick_path_b_prefetch(
   resident: &crate::vcs_http::git::upload::Resident,
   prefetch: &mut PackPrefetch,
 ) {
-  let Some((_, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+  let Some((_, depth)) = shard_prefetch_params(prefetch.slots_charged_bytes()) else {
     return;
   };
   if depth == 0 {
@@ -1674,8 +1785,17 @@ fn collect_ahead_needed(
     let content = state.vcs_stores.content()?;
     let window = to_u64(content.window()).max(1);
     let first = next.offset.checked_div(window).unwrap_or(0);
+    // Bound look-ahead to the number of windows the shard can currently admit (at least 1 for
+    // `first`) so a second speculative window never races and steals the last free window of
+    // budget from `first` under tight `depth == 0` fallback.
+    let count = state
+      .store
+      .admittable()
+      .checked_div(window)
+      .unwrap_or(1)
+      .clamp(1, LOOK_AHEAD_WINDOWS);
     Some(
-      (first..first.saturating_add(LOOK_AHEAD_WINDOWS))
+      (first..first.saturating_add(count))
         .map(|index| index.saturating_mul(window).max(next.offset))
         .filter(|offset| *offset < next.len)
         .filter_map(|offset| {
@@ -4125,7 +4245,7 @@ pub(crate) mod w12d_tests {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::daemon::observe_first(&daemon, move |_state| {
       let task = slates_rt::futures::spawn(async move {
-        read_through::TEST_PATIENCE_NS.with(|c| c.set(20_000_000));
+        read_through::TEST_PATIENCE_NS.with(|c| c.set(250_000_000));
         let spec = read_through::AwayWindowSpec {
           disk,
           pack: expected,
@@ -4141,9 +4261,9 @@ pub(crate) mod w12d_tests {
         assert!(prefetch.enqueue_spec(spec, true));
         // Simulates `kick_pack_prefetch` before TCP write: launches wave 1 (16 pieces = 1 MiB).
         prefetch.poll_once().await;
-        // Simulates a slow WAN TCP write taking 3x TEST_PATIENCE_NS before turn 2 polls again.
-        let _ = slates_rt::futures::sleep(60_000_000).await;
-        prefetch.await_indices(expected, &[0], big_len).await;
+        // Simulates a slow WAN TCP write taking 2x TEST_PATIENCE_NS before turn 2 polls again.
+        let _ = slates_rt::futures::sleep(500_000_000).await;
+        prefetch.await_indices(expected, &[0], 0, big_len).await;
         let ok = matches!(
           prefetch.slots.first().map(|s| &s.state),
           Some(PrefetchSlotState::Ready(_))
@@ -4221,7 +4341,9 @@ pub(crate) mod w12d_tests {
         assert!(prefetch.enqueue_spec(spec.clone(), true));
         let charged_in_flight = prefetch.charged_bytes;
         // 4) After completion -> `Ready`, piece-pipeline half is released so charged == layout + spec.len.
-        prefetch.await_indices(pack_root, &[0], window_bytes).await;
+        prefetch
+          .await_indices(pack_root, &[0], 0, window_bytes)
+          .await;
         let charged_ready = prefetch.charged_bytes;
         let expected_ready = layout_charged + spec.len;
         // 5) Drop/clear returns 100% of charged bytes to ShardBudget.
@@ -4352,7 +4474,7 @@ pub(crate) mod w12d_tests {
         state: PrefetchSlotState::Failed(read_through::ReadThroughRefused::Missing { at: step }),
       });
       // Kick at start_index = 1 must keep the existing 0-byte Failed tombstone without replacing it.
-      prefetch.enqueue_direct_windows((pack_root, step * 4, window_bytes), (1, 2), true);
+      prefetch.enqueue_direct_windows((pack_root, step * 4, window_bytes), (1, 2), |_| false, true);
       let still_tombstone = prefetch
         .find_slot(pack_root, 1)
         .and_then(|pos| prefetch.slots.get(pos))

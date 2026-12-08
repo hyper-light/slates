@@ -943,8 +943,9 @@ impl<A: Answered> Upload<A> {
     })
   }
 
-  /// Queues a BLAKE3-verified `Away` pack window for Path A `DirectPack` bypass, clearing any
-  /// pending stop on that same window.
+  /// Queues a BLAKE3-verified `Away` pack window for Path A `DirectPack` bypass in sorted
+  /// ascending `index` order (deduplicating repeated supplies of the same index), clearing any
+  /// pending stop on that same pack.
   pub fn supply_direct_window(&mut self, window: crate::upload::DirectWindow) {
     if let Some(waiting) = self.waiting.take() {
       let cleared = waiting.pack == window.pack && waiting.len == window.len;
@@ -952,15 +953,53 @@ impl<A: Answered> Upload<A> {
         self.waiting.set(Some(waiting));
       }
     }
-    self.direct_windows.push_back(window);
+    if self
+      .direct_windows
+      .front()
+      .is_some_and(|w| w.pack != window.pack || w.len != window.len)
+    {
+      self.direct_windows.clear();
+    }
+    match self
+      .direct_windows
+      .iter()
+      .position(|w| w.index >= window.index)
+    {
+      Some(at)
+        if self
+          .direct_windows
+          .get(at)
+          .is_some_and(|w| w.index == window.index) =>
+      {
+        if let Some(slot) = self.direct_windows.get_mut(at) {
+          *slot = window;
+        }
+      }
+      Some(at) => self.direct_windows.insert(at, window),
+      None => self.direct_windows.push_back(window),
+    }
   }
 
-  /// Records a verified read-through integrity failure for `Stage::DirectPack`, clearing any
-  /// queued bypass windows so the next turn refuses with `StoreRefused::FragmentUnreadable`.
+  /// Whether a verified bypass [`crate::upload::DirectWindow`] for `index` of the active
+  /// `Stage::DirectPack` stream is already queued.
+  pub fn has_direct_window(&self, index: u64) -> bool {
+    let Stage::DirectPack { content, len, .. } = self.stage else {
+      return false;
+    };
+    self
+      .direct_windows
+      .iter()
+      .any(|w| w.pack == content && w.len == len && w.index == index)
+  }
+
+  /// Records a verified read-through integrity failure for `Stage::DirectPack`, transitioning
+  /// immediately to `Stage::Refused(StoreRefused::FragmentUnreadable)` and clearing any queued
+  /// bypass windows so neither Path A nor Path B can re-fetch the rejected window.
   pub fn reject_direct_window(&mut self) {
     self.direct_rejected = true;
     self.direct_windows.clear();
     self.waiting.set(None);
+    self.stage = Stage::Refused(StoreRefused::FragmentUnreadable);
   }
 
   /// Total bytes currently held by queued [`crate::upload::DirectWindow`] buffers.
@@ -997,7 +1036,7 @@ impl<A: Answered> Upload<A> {
     store: &ContentStore,
     max_windows: usize,
   ) -> Vec<packed::Waited> {
-    if max_windows == 0 {
+    if max_windows == 0 || self.direct_rejected {
       return Vec::new();
     }
     let window = to_u64(store.window()).max(1);
@@ -1860,9 +1899,13 @@ impl<A: Answered> Upload<A> {
     };
     let stepped = self
       .encoder
-      .step(&mut putting, &mut learning, unit)
+      .step(&mut putting, &mut learning, (unit, window))
       .map_err(StoreRefused::Encoding)?;
-    let _ = self.try_admit_sampler(cx.admission);
+    if !self.try_admit_sampler(cx.admission) && putting.sampling() {
+      putting
+        .abort_sampling(cx.exchange)
+        .map_err(StoreRefused::Encoding)?;
+    }
     if !had_level && self.levels.has_kind(kind) {
       cx.repository.note_levels(&self.levels);
     }
@@ -2233,7 +2276,7 @@ impl<A: Answered> Upload<A> {
   /// the stage reads each pack front to back from there. None where it reads no pack next.
   pub fn reading_next(&self) -> Option<packed::Waited> {
     // Only once the stream has met a let-go window: a pack held whole has nothing to bring back.
-    if !self.stopped_any {
+    if !self.stopped_any || self.direct_rejected {
       return None;
     }
     // A pushed entry's check under way reads on from where it stopped.
@@ -2452,12 +2495,17 @@ impl<A: Answered> Upload<A> {
 
   /// The object [`Self::loose`] takes this turn, its cached [`OrderedEntry`] (if taken from
   /// `self.order` rather than popped from `self.ahead`), and the next `from` index.
-  fn loose_next(&mut self, from: u64) -> Result<(u64, Option<OrderedEntry>, u64), Stage> {
+  fn loose_next(
+    &mut self,
+    admission: &mut Admission,
+    from: u64,
+  ) -> Result<(u64, Option<OrderedEntry>, u64), Stage> {
     if let Some(position) = self.ahead.pop() {
       return Ok((position, None, from));
     }
     let Some(&entry) = usize::try_from(from).ok().and_then(|at| self.order.get(at)) else {
       self.encoder.clear_recent();
+      self.release_sampler(admission);
       return Err(Stage::Trailer);
     };
     let next_from = from.saturating_add(1);
@@ -2552,7 +2600,7 @@ impl<A: Answered> Upload<A> {
     from: u64,
     out: &mut impl Out,
   ) -> Result<Stage, StoreRefused> {
-    let (position, entry, next_from) = match self.loose_next(from) {
+    let (position, entry, next_from) = match self.loose_next(cx.admission, from) {
       Ok(taken) => taken,
       Err(stage) => return Ok(stage),
     };
@@ -4304,5 +4352,171 @@ mod w12d_direct_pack_tests {
     let (max_sample_trials, _) = measure_max_trials_per_turn(&large_repo, &small_store, pos2);
     assert!(large_repo.learned_levels().has_kind(Kind::Blob));
     assert_eq!(max_sample_trials, 1, "Pending::Sample runs <= 1 trial/step");
+  }
+
+  /// Dry-runs `Upload::advance` until `LevelSampler` holds at least `target_bytes`, returning
+  /// `(sampler_bytes, admission_used)` right before the next object appends to the sampler.
+  fn measure_admission_at_sampler_bytes(
+    repo: &Repository,
+    store: &ContentStore,
+    positions: Positions,
+    exchange: Exchange,
+    target_bytes: u64,
+  ) -> (u64, u64) {
+    let mut upload = Upload::new(LooseAnswer { objects: positions }, repo);
+    let mut admission = Admission::new(u64::MAX);
+    let mut clock = TickingClock(0);
+    let mut out = Vec::new();
+    loop {
+      let progress = upload
+        .advance(
+          repo,
+          store,
+          Turn {
+            clock: &mut clock,
+            exchange,
+            quantum_ns: 1,
+          },
+          &mut admission,
+          &mut out,
+        )
+        .expect("dry run");
+      let held = upload.encoder.sampler_bytes();
+      if held >= target_bytes {
+        return (held, u64::MAX.saturating_sub(admission.left()));
+      }
+      assert_ne!(
+        progress,
+        Progress::Done,
+        "must reach {target_bytes} B sampler"
+      );
+    }
+  }
+
+  /// W12-D R2 P2 Blocker #4: when `LevelSampler` fills to 32 KiB on a trailing 1-byte blob
+  /// while tight `Admission` rejects the 32 KiB hold (`try_admit_sampler() == false`),
+  /// `Upload::put_unit` must abort `PutStage::Sample` cleanly to `provisional_level` instead of
+  /// sampling the 1-byte fallback object and permanently poisoning `Repository::levels` to level 0.
+  #[test]
+  fn r2_blocker4_put_unit_unadmitted_sampler_aborts_sampling_without_poisoning_levels() {
+    let mut big_text = Vec::with_capacity(32_767);
+    let mut line = 0u32;
+    while big_text.len() < 32_767 {
+      big_text.extend_from_slice(
+        format!("line {line}: compressible source code repeated for level sampling\n").as_bytes(),
+      );
+      line = line.saturating_add(1);
+    }
+    big_text.truncate(32_767);
+    let big_id = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &big_text).unwrap();
+    let tiny_byte = (0u8..=255)
+      .find(|&b| {
+        crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &[b]).unwrap() > big_id
+      })
+      .expect("1-byte blob sorting after big_id");
+    let (store, repo, positions) = seed_loose_blobs_repo(
+      64 << 10,
+      vec![
+        ("a.txt".to_owned(), big_text),
+        ("b.txt".to_owned(), vec![tiny_byte]),
+      ],
+    );
+    let slow_wan = Exchange {
+      ns: 1_000,
+      bytes: 1,
+      rates: Rates {
+        deflate_ns_per_kib: [
+          2_000, 8_000, 9_000, 11_000, 14_000, 17_000, 20_000, 26_000, 40_000, 60_000,
+        ],
+        deflate_saved_per_mille: [0, 520, 540, 560, 580, 590, 600, 605, 608, 610],
+        search_ns_per_kib: 4_000,
+      },
+    };
+    let (peak_sampler, used_at_32767) =
+      measure_admission_at_sampler_bytes(&repo, &store, positions.clone(), slow_wan, 32_767);
+    assert!(!repo.learned_levels().has_kind(Kind::Blob));
+    let tight_budget =
+      used_at_32767.saturating_add(u64::try_from(core::mem::size_of::<(u64, u64)>()).unwrap());
+    let mut upload = Upload::new(LooseAnswer { objects: positions }, &repo);
+    let mut admission = Admission::new(tight_budget);
+    let mut clock = TickingClock(0);
+    let mut out = Vec::new();
+    let mut saw_peak = false;
+    loop {
+      let progress = upload
+        .advance(
+          &repo,
+          &store,
+          Turn {
+            clock: &mut clock,
+            exchange: slow_wan,
+            quantum_ns: 1,
+          },
+          &mut admission,
+          &mut out,
+        )
+        .expect("tight admission must still finish cleanly via provisional level");
+      let held = upload.sampler_hold.as_ref().map_or(0, Hold::bytes);
+      saw_peak |= held == peak_sampler;
+      assert_eq!(
+        held,
+        upload.encoder.sampler_bytes(),
+        "sampler_hold must match encoder.sampler_bytes on every turn (including Stage::Trailer)"
+      );
+      if progress == Progress::Done {
+        break;
+      }
+    }
+    assert!(
+      saw_peak,
+      "tight run must admit {peak_sampler} B before refusing +1 B"
+    );
+    let learned = repo.learned_levels();
+    assert!(
+      !learned.has_kind(Kind::Blob),
+      "unadmitted sampler must NOT poison Repository::levels from 1-byte fallback: {:?}",
+      learned.recorded(Kind::Blob, 0)
+    );
+    let unpacked = crate::unpack::read_whole(
+      &out,
+      ObjectFormat::Sha1,
+      &crate::unpack::NoIndex,
+      &mut Admission::new(u64::MAX),
+    )
+    .expect("valid pack");
+    assert_eq!(unpacked.objects.len(), 4);
+  }
+
+  /// W12-D R2 Blocker #1 unit check: out-of-order and duplicate `supply_direct_window` calls
+  /// keep `direct_windows` strictly sorted and deduplicated so `advance_into_vec` streams
+  /// byte-exact output when window `cursor_idx` arrives after `cursor_idx + 1`.
+  #[test]
+  fn r2_blocker1_supply_direct_window_sorts_and_deduplicates_by_index() {
+    let window = 4096usize;
+    let (store, pack_root, raw_pack) = away_pack_fixture(window);
+    let len = u64::try_from(raw_pack.len()).unwrap();
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let mut upload = Upload::new(
+      DirectAnswer {
+        pack: pack_root,
+        len,
+        empty: Positions::new(),
+      },
+      &repo,
+    );
+    let chunks: Vec<&[u8]> = raw_pack.chunks(window).collect();
+    // Supply out-of-order: [2, 0, 3, 1, duplicate 1].
+    for &idx in &[2usize, 0, 3, 1, 1] {
+      upload.supply_direct_window(DirectWindow {
+        pack: pack_root,
+        len,
+        index: u64::try_from(idx).unwrap(),
+        hashed: slates_vcs::Hashed::of(chunks[idx].to_vec()),
+      });
+    }
+    assert_eq!(upload.direct_windows.len(), 4, "duplicate index deduped");
+    assert!(upload.has_direct_window(0) && upload.has_direct_window(1));
+    assert_eq!(drain_direct_upload(&mut upload, &repo, &store), raw_pack);
+    assert_eq!(upload.counters().direct_pack_bypass_windows, 4);
   }
 }

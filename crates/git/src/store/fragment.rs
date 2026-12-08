@@ -266,6 +266,15 @@ impl Putting {
     matches!(self.stage, PutStage::Sample { .. })
   }
 
+  /// Aborts pending level sampling when request `Admission` cannot hold the sampler buffer,
+  /// transitioning `PutStage::Sample` straight to `PutStage::Deflate` at the provisional level.
+  pub(crate) fn abort_sampling(&mut self, exchange: Exchange) -> Result<(), FragmentRefused> {
+    if self.sampling() {
+      self.stage = self.deflating(provisional_level(exchange))?;
+    }
+    Ok(())
+  }
+
   /// Object kind being encoded by this [`Putting`].
   pub(crate) fn kind(&self) -> Kind {
     self.object.kind
@@ -502,43 +511,48 @@ impl Encoder {
     }
   }
 
-  /// One step of `putting`, at most `window` bytes of work (A-718): a step of one candidate's delta
-  /// search, one level sampled on the data's first window, or a window of the data deflated; the
-  /// entry's bytes made so far, and once done its record. The object is then kept as a candidate.
+  /// One step of `putting`, at most `unit` bytes of search/deflate work and level sampling
+  /// bounded by `store_window.min(DEFLATE_WINDOW_BYTES)` (A-718; `learn.rs`): a step of one
+  /// candidate's delta search, one level sampled on the kind's accumulated sample, or a slice of
+  /// the data deflated; the entry's bytes made so far, and once done its record. The object is
+  /// then kept as a candidate.
   pub(crate) fn step(
     &mut self,
     putting: &mut Putting,
     learning: &mut Learning<'_>,
-    window: usize,
+    (unit, store_window): (usize, usize),
   ) -> Result<Put, FragmentRefused> {
-    let window = window.max(1);
+    let unit = unit.max(1);
+    let store_window = store_window.max(1);
     match putting.stage {
       PutStage::Trials => {
-        self.trial_step(putting, learning, window)?;
+        self.trial_step(putting, learning, unit)?;
         Ok(Put::More(Vec::new()))
       }
       PutStage::Sample { level } => {
         let kind = putting.object.kind;
-        putting.stage = match self.sample_step(kind, putting.data(), level, window, learning)? {
-          LevelChoice::Sample { level: next } => PutStage::Sample { level: next },
-          LevelChoice::Ready(chosen) => putting.deflating(chosen)?,
-        };
+        putting.stage =
+          match self.sample_step(kind, putting.data(), level, store_window, learning)? {
+            LevelChoice::Sample { level: next } => PutStage::Sample { level: next },
+            LevelChoice::Ready(chosen) => putting.deflating(chosen)?,
+          };
         Ok(Put::More(Vec::new()))
       }
-      PutStage::Deflate { .. } => self.deflate_step(putting, learning, window),
+      PutStage::Deflate { .. } => self.deflate_step(putting, learning, unit),
     }
   }
 
-  /// A step of the trials: a step of the current candidate's search, or, with none left, the level
-  /// chosen: the one its kind's levels learned, or, once [`LevelSampler`] has aggregated
-  /// [`DEFLATE_WINDOW_BYTES`] of representative bytes for that kind, sampled into `Levels`; before
-  /// the window fills, uses [`provisional_level`] so one tiny or incompressible object cannot lock
-  /// in a biased level.
+  /// A step of the trials: a step of the current candidate's search (bounded by `unit`), or, with
+  /// none left, the level chosen: the one its kind's levels learned, or, once [`LevelSampler`] has
+  /// aggregated [`DEFLATE_WINDOW_BYTES`] of representative bytes for that kind, sampled into
+  /// `Levels` (clamped to `store_window.min(DEFLATE_WINDOW_BYTES)` in [`Self::sample_step`]);
+  /// before the window fills, uses [`provisional_level`] so one tiny or incompressible object
+  /// cannot lock in a biased level.
   fn trial_step(
     &mut self,
     putting: &mut Putting,
     learning: &mut Learning<'_>,
-    window: usize,
+    unit: usize,
   ) -> Result<(), FragmentRefused> {
     let Some(candidate) = putting.tries.get(putting.trying).copied() else {
       let kind = putting.object.kind;
@@ -558,7 +572,7 @@ impl Encoder {
           .map_or(&[][..], |named| &named.bytes);
         let step = putting
           .search
-          .step_bounded(base, &putting.object.bytes, window, putting.best);
+          .step_bounded(base, &putting.object.bytes, unit, putting.best);
         (base.len(), step)
       }
       Candidate::Recent(index) => match self
@@ -572,7 +586,7 @@ impl Encoder {
             &recent.bytes,
             &mut block_index,
             &putting.object.bytes,
-            window,
+            unit,
             putting.best,
           );
           (recent.bytes.len(), step)
@@ -580,7 +594,7 @@ impl Encoder {
         None => {
           let step = putting
             .search
-            .step_bounded(&[], &putting.object.bytes, window, putting.best);
+            .step_bounded(&[], &putting.object.bytes, unit, putting.best);
           (0, step)
         }
       },
@@ -1018,16 +1032,18 @@ mod w12d_sampling_tests {
     };
     let mut putting = encoder.begin(obj, PACK_HEADER_LEN, &learning);
     while !matches!(
-      encoder.step(&mut putting, &mut learning, 4096).unwrap(),
+      encoder
+        .step(&mut putting, &mut learning, (DEFLATE_PIECE, 4096))
+        .unwrap(),
       Put::Done(_, _)
     ) {}
     let (input, _, _) = learning
       .levels
       .recorded(Kind::Blob, 0)
       .expect("level 0 recorded");
-    assert!(
-      input <= 4096,
-      "Encoder::step with window=4096 must record input <= 4096, got {input}"
+    assert_eq!(
+      input, 4096,
+      "Encoder::step with store_window=4096 must sample exactly 4096 B, got {input}"
     );
   }
 }

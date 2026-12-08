@@ -949,7 +949,7 @@ impl Encoding {
         }
         let put = part
           .encoder
-          .step(putting, &mut learning, bytes)
+          .step(putting, &mut learning, (bytes, window))
           .map_err(StoreRefused::Encoding)?;
         self.counters.most_bytes_a_unit = self.counters.most_bytes_a_unit.max(to_u64(bytes));
         match put {

@@ -182,6 +182,12 @@ impl Streamed {
     self.upload.supply_direct_window(window);
   }
 
+  /// Whether a verified bypass [`DirectWindow`] for `index` of the active `Stage::DirectPack`
+  /// stream is already queued.
+  pub fn has_direct_window(&self, index: u64) -> bool {
+    self.upload.has_direct_window(index)
+  }
+
   /// Marks an unrecoverable `DirectPack` bypass integrity failure so the next turn refuses with
   /// `StoreRefused::FragmentUnreadable`.
   pub fn reject_direct_window(&mut self) {
