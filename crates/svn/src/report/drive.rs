@@ -64,8 +64,8 @@ pub(crate) mod tests;
 use super::{Depth, PathInfo, Report, join_fspath, join_relpath};
 use crate::authz::{PrincipalRules, may_read};
 use crate::index::{
-  ContentIdentity, Index, IndexRefusal, Node, NodeId, NodeKind, NodeRevisionId, PropertyList,
-  Revision, Text,
+  ContentIdentity, DIR_MAP_FANOUT, DirDiff, Index, IndexRefusal, Node, NodeId, NodeKind,
+  NodeRevisionId, PropertyList, Revision, Text,
 };
 use crate::lock::{AprTime, LockTable};
 use crate::reads::{Repository, Wanted};
@@ -73,7 +73,7 @@ use crate::svndiff::{
   Compression, Encoder, Instruction, Made, Version, WINDOW_LIMIT, Window, WindowMaking,
 };
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 /// The facts of the node an [`Call::OpenRoot`], [`Call::Open`] or [`Call::Add`] names, as the
@@ -585,6 +585,13 @@ struct DirectoryFrame {
   s_entries: BTreeMap<String, Dirent>,
   /// Its target entries not yet updated, by name.
   t_entries: BTreeMap<String, Dirent>,
+  /// Source directory node-revision when `!start_empty` and present as a directory.
+  s_dir_id: Option<NodeRevisionId>,
+  /// Target directory node-revision when present as a directory.
+  t_dir_id: Option<NodeRevisionId>,
+  /// Whether `Listing` uses persistent B-tree structural diff ([`Index::dir_diff_after`]) to skip
+  /// unchanged child subtrees instead of materializing all source and target children.
+  diff_listing: bool,
   /// The last source entry the deletions looked at.
   deleted_after: Option<String>,
   /// Whether the listing reads the target's entries (else the source's, first).
@@ -596,6 +603,18 @@ struct DirectoryFrame {
 impl DirectoryFrame {
   /// A directory about to be compared from its properties.
   fn new(entry: &EntryUpdate, start_empty: bool) -> Self {
+    let s_dir_id = (!start_empty && entry.s_path.is_some())
+      .then(|| {
+        entry
+          .s_entry
+          .filter(|dir| dir.kind == NodeKind::Directory)
+          .map(|dir| dir.id)
+      })
+      .flatten();
+    let t_dir_id = entry
+      .t_entry
+      .filter(|dir| dir.kind == NodeKind::Directory)
+      .map(|dir| dir.id);
     Self {
       s_rev: entry.s_rev,
       s_path: entry.s_path.clone(),
@@ -607,6 +626,9 @@ impl DirectoryFrame {
       phase: DirectoryPhase::EntryProperties,
       s_entries: BTreeMap::new(),
       t_entries: BTreeMap::new(),
+      s_dir_id,
+      t_dir_id,
+      diff_listing: false,
       deleted_after: None,
       listing_target: false,
       listed_after: None,
@@ -779,6 +801,12 @@ pub struct Drive {
   /// Non-vacuity counter: uncompressed `svndiff0` fulltext simple-insertion windows streamed
   /// directly by this drive without intermediate `WindowWork` / `piece_of` copies.
   direct_svndiff0_windows: u64,
+  /// Non-vacuity counter: unchanged persistent B-tree subtrees skipped in O(1) by structural
+  /// directory diffs ([`Index::dir_diff_after`]).
+  dir_diff_skips: u64,
+  /// Non-vacuity counter: changed/added/removed directory entries materialized by structural
+  /// directory diffs.
+  dir_diff_entries: u64,
 }
 
 /// Direct zero-allocation call available at the top frame of [`Drive::frames`].
@@ -822,6 +850,8 @@ impl Drive {
       copy_step: STEP_WORK,
       direct_scratch: Vec::new(),
       direct_svndiff0_windows: 0,
+      dir_diff_skips: 0,
+      dir_diff_entries: 0,
     }
   }
 
@@ -829,6 +859,18 @@ impl Drive {
   /// directly by this drive without intermediate `WindowWork` / `piece_of` copies.
   pub fn direct_svndiff0_windows(&self) -> u64 {
     self.direct_svndiff0_windows
+  }
+
+  /// Non-vacuity counter: unchanged persistent B-tree subtrees skipped in O(1) by structural
+  /// directory diffs.
+  pub fn dir_diff_skips(&self) -> u64 {
+    self.dir_diff_skips
+  }
+
+  /// Non-vacuity counter: changed/added/removed directory entries materialized by structural
+  /// directory diffs.
+  pub fn dir_diff_entries(&self) -> u64 {
+    self.dir_diff_entries
   }
 
   /// The drive with its deltas encoded in `version` with `compression`, as its consumer negotiated
@@ -861,7 +903,9 @@ impl Drive {
   /// Inspects at most `min(max_items * TEXTS_PER_FILE, UPCOMING_SCAN_CEILING)` directory entries
   /// across open frames so sparse updates in large directories stay bounded per shard turn.
   pub fn upcoming_texts(&self, max_items: usize, max_bytes: u64) -> Vec<ContentIdentity> {
-    self.collect_upcoming(None, max_items, max_bytes)
+    self.collect_upcoming(None, (max_items, max_bytes), UPCOMING_SCAN_CEILING, |_| {
+      false
+    })
   }
 
   /// Peeks at upcoming file text identities in exact DFS traversal order across open and child
@@ -874,7 +918,28 @@ impl Drive {
     max_items: usize,
     max_bytes: u64,
   ) -> Vec<ContentIdentity> {
-    self.collect_upcoming(Some(index), max_items, max_bytes)
+    self.collect_upcoming(
+      Some(index),
+      (max_items, max_bytes),
+      UPCOMING_SCAN_CEILING,
+      |_| false,
+    )
+  }
+
+  /// Peeks at upcoming non-resident file text identities in exact DFS traversal order across open
+  /// and child directories via `index`, skipping any identity for which `skip` returns `true`
+  /// without charging it to `(max_items, max_bytes)`. Used by 1-deep double-buffered prefetch to
+  /// collect batch `K + 1` past an already-resident batch `K` within a bounded
+  /// `UPCOMING_SCAN_CEILING × TEXTS_PER_FILE` entry scan ceiling.
+  pub fn upcoming_texts_filtered(
+    &self,
+    index: &Index,
+    max_items: usize,
+    max_bytes: u64,
+    skip: impl Fn(&ContentIdentity) -> bool,
+  ) -> Vec<ContentIdentity> {
+    let double_ceiling = UPCOMING_SCAN_CEILING.saturating_mul(TEXTS_PER_FILE);
+    self.collect_upcoming(Some(index), (max_items, max_bytes), double_ceiling, skip)
   }
 
   /// Whether this drive emits modified files directly via [`DirectStep::SimpleInsertion`] without
@@ -883,21 +948,21 @@ impl Drive {
     self.direct_updates && self.encoding == (Version::Zero, Compression::Stored)
   }
 
-  /// Unified DFS collector for [`Self::upcoming_texts`] and [`Self::upcoming_texts_with_index`].
-  fn collect_upcoming(
+  /// Unified DFS collector for [`Self::upcoming_texts`], [`Self::upcoming_texts_with_index`], and
+  /// [`Self::upcoming_texts_filtered`].
+  fn collect_upcoming<F: Fn(&ContentIdentity) -> bool>(
     &self,
     index: Option<&Index>,
-    max_items: usize,
-    max_bytes: u64,
+    (max_items, max_bytes): (usize, u64),
+    scan_ceiling: usize,
+    skip: F,
   ) -> Vec<ContentIdentity> {
     if max_items == 0 || max_bytes == 0 {
       note_upcoming_scanned(0);
       note_upcoming_listed(0);
       return Vec::new();
     }
-    let scan_cap = max_items
-      .saturating_mul(TEXTS_PER_FILE)
-      .min(UPCOMING_SCAN_CEILING);
+    let scan_cap = max_items.saturating_mul(TEXTS_PER_FILE).min(scan_ceiling);
     let mut collector = UpcomingCollector {
       index,
       direct_updates: self.uses_direct_updates(),
@@ -905,8 +970,10 @@ impl Drive {
       max_bytes,
       scan_left: scan_cap,
       listed_entries: 0,
+      seen: BTreeSet::new(),
       out: Vec::new(),
       bytes: 0,
+      skip,
     };
     for frame in self.frames.iter().rev() {
       if let Frame::Directory(dir) = frame
@@ -1072,7 +1139,11 @@ impl Drive {
     };
     let (committed_date, last_author) = (revprops.committed_date, revprops.last_author);
     if !has_source && target.properties == PropertyList::Empty {
-      advance_directory_past_properties(directory);
+      let has_reported = self
+        .lookahead
+        .front()
+        .is_some_and(|next| beneath(&next.path, &directory.e_path).is_some());
+      advance_directory_past_properties(directory, has_reported);
     } else {
       directory.phase = DirectoryPhase::UserProperties;
     }
@@ -1347,34 +1418,28 @@ impl Drive {
       .then_some(directory.s_path.as_deref())
       .flatten();
     self.user_properties(sources, directory.s_rev, source, &directory.t_path, None)?;
-    advance_directory_past_properties(&mut directory);
+    let has_reported = self.any_path_info(&directory.e_path);
+    advance_directory_past_properties(&mut directory, has_reported);
     self.frames.push(Frame::Directory(directory));
     Ok(())
   }
 
-  /// `delta_dirs`' entries, both revisions' as the depth asked reaches them: [`LIST_STEP`] of one side's a step through
-  /// the index's cursor (A-759), the source's first where the working copy holds its entries, then the target's; the
-  /// report's paths next.
+  /// `delta_dirs`' entries, both revisions' as the depth asked reaches them: uses persistent
+  /// B-tree structural diff ([`Index::dir_diff_after`]) when comparing two directory node-revisions
+  /// with no nested reported paths or depth upgrades, otherwise reads [`LIST_STEP`] entries per
+  /// step via [`Index::dir_entries_after`] without repeating path resolution (A-759).
   fn list_entries<R: Repository + ?Sized>(
     &mut self,
     mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
+    if directory.diff_listing {
+      self.diff_directory_entries(&mut directory, sources)?;
+      self.frames.push(Frame::Directory(directory));
+      return Ok(());
+    }
     let target = directory.listing_target;
-    let (path, revision) = if target {
-      (directory.t_path.as_str(), self.target_revision)
-    } else {
-      let s_path = directory
-        .s_path
-        .as_deref()
-        .ok_or_else(DriveFailure::corrupt)?;
-      (s_path, directory.s_rev)
-    };
-    let (part, more) = sources
-      .index
-      .listing_after(path, revision, directory.listed_after.as_deref(), LIST_STEP)
-      .map_err(|_| DriveFailure::corrupt())?
-      .ok_or_else(DriveFailure::corrupt)?;
+    let (part, more) = self.read_directory_page(&directory, target, sources)?;
     note_listed(part.len());
     for (name, id) in part {
       let node = sources
@@ -1398,6 +1463,78 @@ impl Drive {
       }
     }
     self.frames.push(Frame::Directory(directory));
+    Ok(())
+  }
+
+  /// Reads one [`LIST_STEP`] page of a directory's children by cached [`NodeRevisionId`] when
+  /// known, avoiding per-chunk path resolution from `/`.
+  fn read_directory_page<R: Repository + ?Sized>(
+    &self,
+    directory: &DirectoryFrame,
+    target: bool,
+    sources: &Sources<'_, R>,
+  ) -> Result<crate::index::Listing, DriveFailure> {
+    let dir_id = if target {
+      directory.t_dir_id
+    } else {
+      directory.s_dir_id
+    };
+    if let Some(id) = dir_id {
+      return sources
+        .index
+        .dir_entries_after(id, directory.listed_after.as_deref(), LIST_STEP)
+        .map_err(|_| DriveFailure::corrupt())?
+        .ok_or_else(DriveFailure::corrupt);
+    }
+    let (path, revision) = if target {
+      (directory.t_path.as_str(), self.target_revision)
+    } else {
+      let s_path = directory
+        .s_path
+        .as_deref()
+        .ok_or_else(DriveFailure::corrupt)?;
+      (s_path, directory.s_rev)
+    };
+    sources
+      .index
+      .listing_after(path, revision, directory.listed_after.as_deref(), LIST_STEP)
+      .map_err(|_| DriveFailure::corrupt())?
+      .ok_or_else(DriveFailure::corrupt)
+  }
+
+  /// Advances a directory's structural persistent B-tree diff by at most [`LIST_STEP`] diffs and
+  /// [`DIFF_STEP_BUDGET`] units, skipping unchanged child subtrees in O(1).
+  fn diff_directory_entries<R: Repository + ?Sized>(
+    &mut self,
+    directory: &mut DirectoryFrame,
+    sources: &Sources<'_, R>,
+  ) -> Result<(), DriveFailure> {
+    let (Some(s_id), Some(t_id)) = (directory.s_dir_id, directory.t_dir_id) else {
+      return Err(DriveFailure::corrupt());
+    };
+    let step = sources
+      .index
+      .dir_diff_after(
+        (s_id, t_id),
+        directory.listed_after.as_deref(),
+        (LIST_STEP, DIFF_STEP_BUDGET),
+      )
+      .map_err(|_| DriveFailure::corrupt())?
+      .ok_or_else(DriveFailure::corrupt)?;
+    note_listed(step.diffs.len());
+    self.dir_diff_skips = self.dir_diff_skips.saturating_add(step.skipped_subtrees);
+    self.dir_diff_entries = self
+      .dir_diff_entries
+      .saturating_add(u64::try_from(step.diffs.len()).unwrap_or(u64::MAX));
+    for diff in step.diffs {
+      apply_dir_diff(directory, sources.index, diff)?;
+    }
+    if step.more {
+      directory.listed_after = step.resume_after;
+    } else {
+      directory.listed_after = None;
+      directory.phase = DirectoryPhase::Report;
+    }
     Ok(())
   }
 
@@ -1889,11 +2026,57 @@ impl Drive {
   }
 }
 
+/// Materializes one [`DirDiff`] entry into `directory`'s `s_entries` / `t_entries` maps.
+fn apply_dir_diff(
+  directory: &mut DirectoryFrame,
+  index: &Index,
+  diff: DirDiff,
+) -> Result<(), DriveFailure> {
+  match diff {
+    DirDiff::Removed { name, source } => {
+      let node = index
+        .node_revision(source)
+        .map_err(|_| DriveFailure::corrupt())?;
+      directory.s_entries.insert(name, Dirent::of(&node));
+    }
+    DirDiff::Added { name, target } => {
+      let node = index
+        .node_revision(target)
+        .map_err(|_| DriveFailure::corrupt())?;
+      directory.t_entries.insert(name, Dirent::of(&node));
+    }
+    DirDiff::Changed {
+      name,
+      source,
+      target,
+    } => {
+      let s_node = index
+        .node_revision(source)
+        .map_err(|_| DriveFailure::corrupt())?;
+      let t_node = index
+        .node_revision(target)
+        .map_err(|_| DriveFailure::corrupt())?;
+      directory
+        .s_entries
+        .insert(name.clone(), Dirent::of(&s_node));
+      directory.t_entries.insert(name, Dirent::of(&t_node));
+    }
+  }
+  Ok(())
+}
+
 /// Advances `directory` past its properties into [`DirectoryPhase::Listing`] or
-/// [`DirectoryPhase::Close`] according to its requested depth.
-fn advance_directory_past_properties(directory: &mut DirectoryFrame) {
+/// [`DirectoryPhase::Close`] according to its requested depth, enabling structural persistent
+/// B-tree diff when both sides are known directories with no nested report paths or depth upgrade.
+fn advance_directory_past_properties(directory: &mut DirectoryFrame, has_reported: bool) {
   let deeper = directory.requested_depth > Depth::Empty;
   if deeper || directory.requested_depth == Depth::Unknown {
+    directory.diff_listing = !directory.start_empty
+      && !has_reported
+      && directory.s_dir_id.is_some()
+      && directory.t_dir_id.is_some()
+      && directory.requested_depth <= directory.wc_depth
+      && below(directory.requested_depth) <= below(directory.wc_depth);
     directory.listing_target = directory.s_path.is_none() || directory.start_empty;
     directory.listed_after = None;
     directory.phase = DirectoryPhase::Listing;
@@ -1906,6 +2089,13 @@ fn advance_directory_past_properties(directory: &mut DirectoryFrame) {
 /// Shape: `[s_entry.text, t_entry.text]` — two text slots per file.
 const TEXTS_PER_FILE: usize = 2;
 
+/// Maximum structural B-tree diff units (O(1) shared subtree skips or leaf comparisons) spent per
+/// directory listing step: two persistent B-tree leaves (`DIR_MAP_FANOUT × TEXTS_PER_FILE` = 64),
+/// keeping worst-case work under 1 µs (< 1/3 of the ~3.7 µs shard quantum) while completing a
+/// single-file update on a ~600-entry directory in one step.
+/// Derived: `DIR_MAP_FANOUT × TEXTS_PER_FILE` from [`DIR_MAP_FANOUT`] and [`TEXTS_PER_FILE`].
+const DIFF_STEP_BUDGET: usize = DIR_MAP_FANOUT * TEXTS_PER_FILE;
+
 /// Maximum directory entries scanned in one [`Drive::upcoming_texts`] call: `LIST_STEP * LIST_STEP`
 /// (256 in-memory `BTreeMap::get` lookups), bounding sparse-directory prefetch scans to one shard
 /// turn regardless of directory size or `max_items`.
@@ -1914,7 +2104,7 @@ const UPCOMING_SCAN_CEILING: usize = LIST_STEP * LIST_STEP;
 
 /// Bounded DFS state for collecting upcoming changed-file text identities in exact [`Drive`]
 /// visit order without prefetching past unexpanded subdirectories.
-struct UpcomingCollector<'a> {
+struct UpcomingCollector<'a, F> {
   /// Optional index for descending into upcoming child directories.
   index: Option<&'a Index>,
   /// Whether loopback direct updates skip reading historical `s_entry` base texts.
@@ -1927,10 +2117,14 @@ struct UpcomingCollector<'a> {
   scan_left: usize,
   /// Total directory entries materialized from `Index::dir_entries_after` during this collection.
   listed_entries: usize,
+  /// Deduplication set for collected identities.
+  seen: BTreeSet<ContentIdentity>,
   /// Collected identities in traversal order.
   out: Vec<ContentIdentity>,
   /// Combined byte size of collected identities.
   bytes: u64,
+  /// Predicate returning `true` for identities already resident in RAM (skipped without charging).
+  skip: F,
 }
 
 /// One pending subdirectory cursor on the DFS prefetch stack.
@@ -1961,19 +2155,27 @@ enum PendingStep {
   Stop,
 }
 
-impl UpcomingCollector<'_> {
+impl<F: Fn(&ContentIdentity) -> bool> UpcomingCollector<'_, F> {
   /// Whether any collection bound (item count, byte cap, or scan ceiling) is reached.
   fn full(&self) -> bool {
     self.out.len() >= self.max_items || self.bytes >= self.max_bytes || self.scan_left == 0
   }
 
-  /// Appends `candidate` if non-empty, unique, and within `(max_items, max_bytes)`.
+  /// Appends `candidate` if non-empty, not skipped, unique, and within `(max_items, max_bytes)`.
+  /// Stops collecting (preserving a contiguous DFS prefix with zero holes) the moment a
+  /// batch-fitting candidate would overflow `max_bytes`, skipping only a single oversized file
+  /// (`candidate.size > max_bytes`) when the batch is still empty.
   fn push(&mut self, candidate: Text) {
-    if candidate.size == 0
-      || self.out.len() >= self.max_items
-      || self.bytes.saturating_add(candidate.size) > self.max_bytes
-      || self.out.contains(&candidate.identity)
-    {
+    if candidate.size == 0 || (self.skip)(&candidate.identity) || self.out.len() >= self.max_items {
+      return;
+    }
+    if self.bytes.saturating_add(candidate.size) > self.max_bytes {
+      if candidate.size <= self.max_bytes || !self.out.is_empty() {
+        self.scan_left = 0;
+      }
+      return;
+    }
+    if !self.seen.insert(candidate.identity) {
       return;
     }
     self.out.push(candidate.identity);

@@ -86,6 +86,51 @@ use std::collections::BTreeMap;
 /// A directory's listing page: its entries (each name with its node-revision), and whether more follow.
 pub type Listing = (Vec<(String, NodeRevisionId)>, bool);
 
+/// Maximum entries per persistent directory child B-tree node (`children::MOST_ENTRIES`).
+/// Derived: 32 entries × 8 bytes = 256 bytes (four cache lines).
+pub const DIR_MAP_FANOUT: usize = children::MOST_ENTRIES;
+
+/// One child entry difference between two directory node-revisions, in byte order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirDiff {
+  /// Child present only in the source directory.
+  Removed {
+    /// Child name.
+    name: String,
+    /// Source node-revision.
+    source: NodeRevisionId,
+  },
+  /// Child present only in the target directory.
+  Added {
+    /// Child name.
+    name: String,
+    /// Target node-revision.
+    target: NodeRevisionId,
+  },
+  /// Child present in both directories with distinct node-revisions.
+  Changed {
+    /// Child name.
+    name: String,
+    /// Source node-revision.
+    source: NodeRevisionId,
+    /// Target node-revision.
+    target: NodeRevisionId,
+  },
+}
+
+/// One bounded structural diff page between two directory node-revisions ([`Index::dir_diff_after`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirDiffStep {
+  /// Child differences discovered in byte order.
+  pub diffs: Vec<DirDiff>,
+  /// Cursor name for the next call when `more` is true.
+  pub resume_after: Option<String>,
+  /// Whether entries remain past `resume_after`.
+  pub more: bool,
+  /// Non-vacuity count of unchanged persistent B-tree subtrees skipped in O(1).
+  pub skipped_subtrees: u64,
+}
+
 /// A revision number. Revision 0 is the empty root every repository starts with (`svn_fs.h` 1021-1104; notes §5).
 pub type Revision = u64;
 
@@ -1688,6 +1733,87 @@ impl Index {
       listed.push((name.to_owned(), child));
     }
     Ok(Some((listed, more)))
+  }
+
+  /// Structurally diffs two directory node-revisions `(source, target)` strictly after `after` in
+  /// byte order, skipping unchanged persistent child subtrees in O(1) by handle equality. Stops
+  /// once `most` differences are collected or `step_budget` diff units are spent. Returns
+  /// `Ok(None)` if either node-revision is not a directory.
+  ///
+  /// # Errors
+  /// [`IndexRefusal::UnknownNodeRevision`] or [`IndexRefusal::Corrupt`] on an invalid map.
+  pub fn dir_diff_after(
+    &self,
+    (source, target): (NodeRevisionId, NodeRevisionId),
+    after: Option<&str>,
+    (most, step_budget): (usize, usize),
+  ) -> Result<Option<DirDiffStep>, IndexRefusal> {
+    let s_row = source
+      .index()
+      .and_then(|at| self.rows.get(at))
+      .ok_or(IndexRefusal::UnknownNodeRevision)?;
+    let t_row = target
+      .index()
+      .and_then(|at| self.rows.get(at))
+      .ok_or(IndexRefusal::UnknownNodeRevision)?;
+    if s_row.kind != NodeKind::Directory || t_row.kind != NodeKind::Directory {
+      return Ok(None);
+    }
+    let step = children::diff_after(
+      self,
+      (s_row.children, t_row.children),
+      after,
+      (most, step_budget),
+    )
+    .ok_or(IndexRefusal::Corrupt)?;
+    let mut diffs = Vec::with_capacity(step.diffs.len());
+    for raw in step.diffs {
+      diffs.push(self.materialize_dir_diff(raw)?);
+    }
+    let resume_after = if step.more {
+      let key = step.resume_key.ok_or(IndexRefusal::Corrupt)?;
+      Some(
+        children::MapRead::key_name(self, key)
+          .ok_or(IndexRefusal::Corrupt)?
+          .to_owned(),
+      )
+    } else {
+      None
+    };
+    Ok(Some(DirDiffStep {
+      diffs,
+      resume_after,
+      more: step.more,
+      skipped_subtrees: step.skipped_subtrees,
+    }))
+  }
+
+  /// Resolves a [`children::RawDiff`]'s interned path key into a child name [`DirDiff`].
+  fn materialize_dir_diff(&self, raw: children::RawDiff) -> Result<DirDiff, IndexRefusal> {
+    let name_of = |key| {
+      children::MapRead::key_name(self, key)
+        .ok_or(IndexRefusal::Corrupt)
+        .map(str::to_owned)
+    };
+    Ok(match raw {
+      children::RawDiff::Removed { key, source } => DirDiff::Removed {
+        name: name_of(key)?,
+        source,
+      },
+      children::RawDiff::Added { key, target } => DirDiff::Added {
+        name: name_of(key)?,
+        target,
+      },
+      children::RawDiff::Changed {
+        key,
+        source,
+        target,
+      } => DirDiff::Changed {
+        name: name_of(key)?,
+        source,
+        target,
+      },
+    })
   }
 
   /// Looks up child `name` directly in directory node-revision `id` without path resolution.

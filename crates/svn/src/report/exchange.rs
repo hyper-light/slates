@@ -376,6 +376,37 @@ impl Exchange {
     }
   }
 
+  /// Peeks at upcoming non-resident file text identities in exact DFS traversal order via `index`,
+  /// skipping identities matching `skip` for 1-deep double-buffered prefetch.
+  pub fn upcoming_texts_filtered(
+    &self,
+    index: &crate::index::Index,
+    max_items: usize,
+    max_bytes: u64,
+    skip: impl Fn(&crate::index::ContentIdentity) -> bool,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Driving(drive, _) => drive.upcoming_texts_filtered(index, max_items, max_bytes, skip),
+      _ => Vec::new(),
+    }
+  }
+
+  /// Non-vacuity counter: unchanged persistent B-tree subtrees skipped in O(1) by the active drive.
+  pub fn dir_diff_skips(&self) -> u64 {
+    match &self.phase {
+      Phase::Driving(drive, _) => drive.dir_diff_skips(),
+      _ => 0,
+    }
+  }
+
+  /// Non-vacuity counter: changed/added/removed directory entries materialized by structural diff.
+  pub fn dir_diff_entries(&self) -> u64 {
+    match &self.phase {
+      Phase::Driving(drive, _) => drive.dir_diff_entries(),
+      _ => 0,
+    }
+  }
+
   /// What the exchange waits on its client for now.
   pub fn awaiting(&self) -> Awaiting {
     if !self.held.is_empty() {

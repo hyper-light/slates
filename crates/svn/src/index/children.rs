@@ -30,7 +30,7 @@ pub(super) const EMPTY: u32 = u32::MAX;
 /// The most entries a node holds; a node past it splits in two.
 /// Derived: 32 entries of 8 bytes are 256 bytes, four cache lines, so a node's search stays within a few lines; a
 /// change to a 10,000-entry map (three levels) copies about 768 bytes.
-const MOST_ENTRIES: usize = 32;
+pub(super) const MOST_ENTRIES: usize = 32;
 
 /// The bytes one flat node header costs in the committed arena.
 /// Derived: `size_of::<FlatNode>()` (8 bytes: start offset `u32`, length `u16`, inner flag `bool`, 1 byte padding).
@@ -259,6 +259,351 @@ pub(super) fn entries_after(
   let more = out.len() > most;
   out.truncate(most);
   Some((out, more))
+}
+
+/// One difference between two persistent directory child maps (`source` vs `target`), in name order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawDiff {
+  /// Entry present in `source` and absent in `target`.
+  Removed {
+    /// Interned path key in `source`.
+    key: u32,
+    /// Node-revision in `source`.
+    source: NodeRevisionId,
+  },
+  /// Entry absent in `source` and present in `target`.
+  Added {
+    /// Interned path key in `target`.
+    key: u32,
+    /// Node-revision in `target`.
+    target: NodeRevisionId,
+  },
+  /// Entry present in both maps with distinct node-revisions.
+  Changed {
+    /// Interned path key in `target`.
+    key: u32,
+    /// Node-revision in `source`.
+    source: NodeRevisionId,
+    /// Node-revision in `target`.
+    target: NodeRevisionId,
+  },
+}
+
+/// Output of one bounded structural diff step over two persistent directory child maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiffStep {
+  /// Differences discovered in byte order (at most `most`).
+  pub(super) diffs: Vec<RawDiff>,
+  /// Path key of the last entry or skipped subtree inspected, used to resume when `more` is true.
+  pub(super) resume_key: Option<u32>,
+  /// Whether entries remain past `resume_key` in either map.
+  pub(super) more: bool,
+  /// Non-vacuity count of identical committed subtrees skipped in O(1) by handle equality.
+  pub(super) skipped_subtrees: u64,
+}
+
+/// One unexpanded or partially scanned node on a [`DiffCursor`] stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorFrame {
+  /// Committed map node handle.
+  handle: u32,
+  /// Next entry or child index within `handle` (`next_idx < len`).
+  next_idx: usize,
+}
+
+/// Lazy in-order cursor over a persistent child B-tree positioned strictly after an optional name.
+struct DiffCursor {
+  /// Remaining node segments in ascending key order; smallest remaining key is at `stack.last()`.
+  stack: Vec<CursorFrame>,
+}
+
+impl DiffCursor {
+  /// Positions a cursor over `root` strictly after `after` (or at the first entry when `None`).
+  fn after(store: &impl MapRead, root: u32, after: Option<&str>) -> Option<Self> {
+    if root == EMPTY {
+      return Some(Self { stack: Vec::new() });
+    }
+    let Some(bound) = after else {
+      return Some(Self {
+        stack: vec![CursorFrame {
+          handle: root,
+          next_idx: 0,
+        }],
+      });
+    };
+    let mut stack = Vec::new();
+    let mut handle = root;
+    loop {
+      match store.map_node(handle)? {
+        NodeRef::Inner(children) => {
+          let idx = child_for(store, children, bound)?;
+          let next = idx.saturating_add(1);
+          if next < children.len() {
+            stack.push(CursorFrame {
+              handle,
+              next_idx: next,
+            });
+          }
+          handle = children.get(idx)?.1;
+        }
+        NodeRef::Leaf(entries) => {
+          let (place, found) = place_of(store, entries, bound)?;
+          let start = if found {
+            place.saturating_add(1)
+          } else {
+            place
+          };
+          if start < entries.len() {
+            stack.push(CursorFrame {
+              handle,
+              next_idx: start,
+            });
+          }
+          return Some(Self { stack });
+        }
+      }
+    }
+  }
+
+  /// Whether no entries remain in this cursor.
+  fn is_empty(&self) -> bool {
+    self.stack.is_empty()
+  }
+
+  /// Advances the top frame past its current entry/child, popping it when exhausted.
+  fn advance_top(&mut self, len: usize) {
+    if let Some(top) = self.stack.last_mut() {
+      top.next_idx = top.next_idx.saturating_add(1);
+      if top.next_idx >= len {
+        self.stack.pop();
+      }
+    }
+  }
+
+  /// If the top frame is an inner node, replaces its next child slot with that child at index 0.
+  fn descend_if_inner(&mut self, store: &impl MapRead) -> Option<bool> {
+    let Some(&top) = self.stack.last() else {
+      return Some(false);
+    };
+    let NodeRef::Inner(children) = store.map_node(top.handle)? else {
+      return Some(false);
+    };
+    let child = children.get(top.next_idx)?.1;
+    self.advance_top(children.len());
+    self.stack.push(CursorFrame {
+      handle: child,
+      next_idx: 0,
+    });
+    Some(true)
+  }
+
+  /// Pops the next `(key, node_revision)` leaf entry from this cursor, descending inner nodes first.
+  fn next_leaf_entry(&mut self, store: &impl MapRead) -> Option<Option<(u32, NodeRevisionId)>> {
+    while self.descend_if_inner(store)? {}
+    let Some(&top) = self.stack.last() else {
+      return Some(None);
+    };
+    let NodeRef::Leaf(entries) = store.map_node(top.handle)? else {
+      return None;
+    };
+    let &(key, value) = entries.get(top.next_idx)?;
+    self.advance_top(entries.len());
+    Some(Some((key, NodeRevisionId(value))))
+  }
+}
+
+/// Returns the rightmost path key held anywhere under committed node `handle`.
+fn last_key_of(store: &impl MapRead, mut handle: u32) -> Option<u32> {
+  loop {
+    match store.map_node(handle)? {
+      NodeRef::Inner(children) => handle = children.last()?.1,
+      NodeRef::Leaf(entries) => return entries.last().map(|&(key, _)| key),
+    }
+  }
+}
+
+/// Skips one shared committed subtree or shared node suffix when both cursors point to the exact
+/// same handle at their next position, returning the rightmost skipped key.
+fn try_skip_shared(
+  store: &impl MapRead,
+  source: &mut DiffCursor,
+  target: &mut DiffCursor,
+) -> Option<Option<u32>> {
+  let (Some(&sf), Some(&tf)) = (source.stack.last(), target.stack.last()) else {
+    return Some(None);
+  };
+  if sf == tf {
+    let end = last_key_of(store, sf.handle)?;
+    source.stack.pop();
+    target.stack.pop();
+    return Some(Some(end));
+  }
+  try_skip_child_handles(store, (source, sf), (target, tf))
+}
+
+/// Checks whether either cursor's next inner-node child handle matches the other cursor's next
+/// child or whole top node, popping both sides in O(1) when identical.
+fn try_skip_child_handles(
+  store: &impl MapRead,
+  (source, sf): (&mut DiffCursor, CursorFrame),
+  (target, tf): (&mut DiffCursor, CursorFrame),
+) -> Option<Option<u32>> {
+  let s_node = store.map_node(sf.handle)?;
+  let t_node = store.map_node(tf.handle)?;
+  let s_child = match s_node {
+    NodeRef::Inner(sc) => Some((sc.len(), sc.get(sf.next_idx)?.1)),
+    NodeRef::Leaf(_) => None,
+  };
+  let t_child = match t_node {
+    NodeRef::Inner(tc) => Some((tc.len(), tc.get(tf.next_idx)?.1)),
+    NodeRef::Leaf(_) => None,
+  };
+  if let (Some((slen, sh)), Some((tlen, th))) = (s_child, t_child)
+    && sh == th
+  {
+    let end = last_key_of(store, sh)?;
+    source.advance_top(slen);
+    target.advance_top(tlen);
+    return Some(Some(end));
+  }
+  if let Some((slen, sh)) = s_child
+    && tf.next_idx == 0
+    && sh == tf.handle
+  {
+    let end = last_key_of(store, tf.handle)?;
+    source.advance_top(slen);
+    target.stack.pop();
+    return Some(Some(end));
+  }
+  if let Some((tlen, th)) = t_child
+    && sf.next_idx == 0
+    && th == sf.handle
+  {
+    let end = last_key_of(store, sf.handle)?;
+    target.advance_top(tlen);
+    source.stack.pop();
+    return Some(Some(end));
+  }
+  Some(None)
+}
+
+/// Compares the next leaf entry at the top of `source` and `target`, emitting any diff and
+/// returning the key of the advanced entry.
+fn step_leaf_pair(
+  store: &impl MapRead,
+  source: &mut DiffCursor,
+  target: &mut DiffCursor,
+  diffs: &mut Vec<RawDiff>,
+) -> Option<u32> {
+  let (sf, tf) = (*source.stack.last()?, *target.stack.last()?);
+  let (NodeRef::Leaf(se), NodeRef::Leaf(te)) =
+    (store.map_node(sf.handle)?, store.map_node(tf.handle)?)
+  else {
+    return None;
+  };
+  let (sk, sv) = *se.get(sf.next_idx)?;
+  let (tk, tv) = *te.get(tf.next_idx)?;
+  match store.key_name(sk)?.cmp(store.key_name(tk)?) {
+    std::cmp::Ordering::Equal => {
+      source.advance_top(se.len());
+      target.advance_top(te.len());
+      if sv != tv {
+        diffs.push(RawDiff::Changed {
+          key: tk,
+          source: NodeRevisionId(sv),
+          target: NodeRevisionId(tv),
+        });
+      }
+      Some(tk)
+    }
+    std::cmp::Ordering::Less => {
+      source.advance_top(se.len());
+      diffs.push(RawDiff::Removed {
+        key: sk,
+        source: NodeRevisionId(sv),
+      });
+      Some(sk)
+    }
+    std::cmp::Ordering::Greater => {
+      target.advance_top(te.len());
+      diffs.push(RawDiff::Added {
+        key: tk,
+        target: NodeRevisionId(tv),
+      });
+      Some(tk)
+    }
+  }
+}
+
+/// Advances a dual-cursor structural diff by one unit (shared subtree skip, single-side drain, or
+/// leaf pair comparison), returning the key advanced and whether a shared subtree was skipped.
+fn advance_diff_unit(
+  store: &impl MapRead,
+  source: &mut DiffCursor,
+  target: &mut DiffCursor,
+  diffs: &mut Vec<RawDiff>,
+) -> Option<(u32, bool)> {
+  if source.is_empty() {
+    let (key, id) = target.next_leaf_entry(store)??;
+    diffs.push(RawDiff::Added { key, target: id });
+    return Some((key, false));
+  }
+  if target.is_empty() {
+    let (key, id) = source.next_leaf_entry(store)??;
+    diffs.push(RawDiff::Removed { key, source: id });
+    return Some((key, false));
+  }
+  loop {
+    if let Some(skipped) = try_skip_shared(store, source, target)? {
+      return Some((skipped, true));
+    }
+    if source.descend_if_inner(store)? || target.descend_if_inner(store)? {
+      continue;
+    }
+    let key = step_leaf_pair(store, source, target, diffs)?;
+    return Some((key, false));
+  }
+}
+
+/// Structurally diffs two persistent child maps `source_root` and `target_root` strictly after
+/// `after` in name order, skipping shared committed subtrees in O(1) by handle equality. Stops
+/// once `most` differences are collected or `step_budget` units (shared skips or leaf comparisons)
+/// are spent, keeping work cooperatively bounded per shard turn.
+pub(super) fn diff_after(
+  store: &impl MapRead,
+  (source_root, target_root): (u32, u32),
+  after: Option<&str>,
+  (most, step_budget): (usize, usize),
+) -> Option<DiffStep> {
+  if source_root == target_root {
+    return Some(DiffStep {
+      diffs: Vec::new(),
+      resume_key: None,
+      more: false,
+      skipped_subtrees: u64::from(source_root != EMPTY),
+    });
+  }
+  let mut source = DiffCursor::after(store, source_root, after)?;
+  let mut target = DiffCursor::after(store, target_root, after)?;
+  let mut diffs = Vec::new();
+  let mut resume_key = None;
+  let mut skipped_subtrees = 0u64;
+  let mut steps = 0usize;
+  let max_diffs = most.max(1);
+  let max_steps = step_budget.max(1);
+  while (!source.is_empty() || !target.is_empty()) && diffs.len() < max_diffs && steps < max_steps {
+    let (key, skipped) = advance_diff_unit(store, &mut source, &mut target, &mut diffs)?;
+    resume_key = Some(key);
+    skipped_subtrees = skipped_subtrees.saturating_add(u64::from(skipped));
+    steps = steps.saturating_add(1);
+  }
+  let more = !source.is_empty() || !target.is_empty();
+  Some(DiffStep {
+    diffs,
+    resume_key,
+    more,
+    skipped_subtrees,
+  })
 }
 
 /// The entries of the node of `handle` after `after` into `out`, until it holds `most`.

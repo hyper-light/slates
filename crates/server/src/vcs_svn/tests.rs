@@ -1503,3 +1503,406 @@ fn a_replay_fetches_each_piece_of_a_stored_text_once() {
   );
   assert_eq!(held, 0, "a fetched piece was kept");
 }
+
+/// Builds a two-revision SVN v2 dump: r1 creates `/trunk` with `count` distinct files of
+/// `file_bytes` deterministic noise bytes each; r2 adds one single file `/trunk/clamber-svn.txt`.
+fn many_files_dump(count: usize, file_bytes: usize, added_payload: &[u8]) -> Vec<u8> {
+  let props = |entries: &[(&str, &str)]| {
+    let mut section = String::new();
+    for (name, value) in entries {
+      section.push_str(&format!(
+        "K {}\n{name}\nV {}\n{value}\n",
+        name.len(),
+        value.len()
+      ));
+    }
+    section.push_str("PROPS-END\n");
+    section
+  };
+  let mut dump =
+    b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-000000000877\n\n".to_vec();
+  let zero = props(&[("svn:date", "2026-12-08T00:00:00.000000Z")]);
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{zero}\n",
+      zero.len()
+    )
+    .as_bytes(),
+  );
+  let r1 = props(&[
+    ("svn:author", "alice"),
+    ("svn:date", "2026-12-08T00:00:01.000000Z"),
+    ("svn:log", "r1"),
+  ]);
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 1\nProp-content-length: {0}\nContent-length: {0}\n\n{r1}\n",
+      r1.len()
+    )
+    .as_bytes(),
+  );
+  let empty = "PROPS-END\n";
+  dump.extend_from_slice(
+    format!(
+      "Node-path: trunk\nNode-kind: dir\nNode-action: add\nProp-content-length: {0}\nContent-length: {0}\n\n{empty}\n\n",
+      empty.len()
+    )
+    .as_bytes(),
+  );
+  for idx in 0..count {
+    let mut body = vec![0u8; file_bytes];
+    let tag = format!("W12E-FILE-{idx:04}:");
+    let prefix_len = tag.len().min(body.len());
+    body[..prefix_len].copy_from_slice(&tag.as_bytes()[..prefix_len]);
+    for (pos, byte) in body.iter_mut().enumerate().skip(prefix_len) {
+      *byte = u8::try_from((idx.wrapping_mul(31).wrapping_add(pos)) % 251).unwrap_or(0);
+    }
+    let header = format!(
+      "Node-path: trunk/f{idx:04}.txt\nNode-kind: file\nNode-action: add\nProp-content-length: {}\nText-content-length: {}\nContent-length: {}\n\n{empty}",
+      empty.len(),
+      body.len(),
+      empty.len() + body.len()
+    );
+    dump.extend_from_slice(header.as_bytes());
+    dump.extend_from_slice(&body);
+    dump.extend_from_slice(b"\n\n");
+  }
+  let r2 = props(&[
+    ("svn:author", "alice"),
+    ("svn:date", "2026-12-08T00:00:02.000000Z"),
+    ("svn:log", "r2"),
+  ]);
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n{r2}\n",
+      r2.len()
+    )
+    .as_bytes(),
+  );
+  let added = format!(
+    "Node-path: trunk/clamber-svn.txt\nNode-kind: file\nNode-action: add\nProp-content-length: {}\nText-content-length: {}\nContent-length: {}\n\n{empty}",
+    empty.len(),
+    added_payload.len(),
+    empty.len() + added_payload.len()
+  );
+  dump.extend_from_slice(added.as_bytes());
+  dump.extend_from_slice(added_payload);
+  dump.extend_from_slice(b"\n\n");
+  dump
+}
+
+/// Reads `(pinned_count, cached_bytes, inflight_bytes, retained_bytes)` across both test shards.
+fn svn_piece_memory_totals(daemon: &crate::daemon::Daemon) -> (usize, u64, u64, u64) {
+  [LISTENER, OTHER]
+    .into_iter()
+    .map(|partition| {
+      crate::daemon::observe_at(daemon, partition, |state| {
+        (
+          state.vcs_stores.svn_pieces.len(),
+          state.vcs_stores.svn_pieces.cached_bytes(),
+          state.vcs_stores.svn_pieces.inflight_bytes(),
+          state.store.budget.retained(),
+        )
+      })
+    })
+    .fold((0, 0, 0, 0), |(p, c, i, r), (dp, dc, di, dr)| {
+      (p + dp, c + dc, i + di, r + dr)
+    })
+}
+
+/// Reads a single counter summed across both test shards.
+fn svn_counter_total(daemon: &crate::daemon::Daemon, name: &'static str) -> u64 {
+  [LISTENER, OTHER]
+    .into_iter()
+    .map(|partition| {
+      crate::daemon::observe_at(daemon, partition, |state| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      })
+    })
+    .sum()
+}
+
+/// W12-E double-buffered checkout prefetch non-vacuity and payload parity. Do: import a 320-file
+/// repository (exceeding `UPCOMING_SCAN_CEILING` = 256 so checkout spans multiple batches) on a
+/// `StoredDaemon`, drive a full `svn://` checkout (`start_empty = true`), and verify the streamed
+/// edit. Expect: first, middle, and final file payloads arrive intact,
+/// `vcs_store.svn_texts.prefetch_overlap_hits > 0`, and zero cache/inflight/budget bytes remain
+/// after completion.
+#[test]
+fn double_buffered_checkout_overlaps_prefetch_and_preserves_exact_payloads() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-dblbuf-", LISTENER);
+  let dump = many_files_dump(320, 1024, b"single-file-r2\n");
+  let made = name.clone();
+  let loaded = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      imported(id, dump).await.0.map(|loaded| loaded.youngest)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let mut signed = sign_in(
+    port,
+    &greeting,
+    &format!("svn://127.0.0.1:{port}/{name}/trunk"),
+  );
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write checkout report");
+  let (answer, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "checkout must reach close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let (_done, finished) = read_answer(
+    &mut signed.stream,
+    (b"( success ( ) ) ", 1),
+    b"( success ( ) ) ",
+  );
+  assert!(finished, "checkout must finish cleanly");
+  drop(signed);
+
+  for tag in [
+    b"W12E-FILE-0000:".as_slice(),
+    b"W12E-FILE-0160:",
+    b"W12E-FILE-0319:",
+  ] {
+    assert!(
+      answer.windows(tag.len()).any(|window| window == tag),
+      "missing expected file payload {:?}",
+      String::from_utf8_lossy(tag)
+    );
+  }
+  let overlap_hits = svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS);
+  assert!(
+    overlap_hits > 0,
+    "non-vacuity: expected svn_prefetch_overlap_hits > 0 across 320-file checkout, got {overlap_hits}"
+  );
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
+  assert_eq!(
+    (pinned, cached, inflight),
+    (0, 0, 0),
+    "completed checkout must release all pinned, cached, and inflight prefetch bytes"
+  );
+}
+
+/// W12-E cancellation safety: dropping an active prefetch future directly AND abruptly closing a
+/// live `svn://` checkout mid-prefetch must leak zero pinned pieces, zero cached bytes, zero
+/// `inflight_bytes`, and zero `ShardBudget` retention room.
+#[test]
+fn mid_prefetch_cancellation_drop_leaks_zero_cache_or_admission_room() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-cancel-", LISTENER);
+  let dump = many_files_dump(320, 4096, b"single-file-r2\n");
+  let made = name.clone();
+  let (repo_id, loaded) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      let res = imported(id, dump).await.0.map(|loaded| loaded.youngest);
+      (id, res)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+  let baseline_retained = svn_piece_memory_totals(&daemon).3;
+
+  // Leg A: launch a real `SvnPrefetch` on the owner shard, verify it charges `inflight_bytes`,
+  // then drop it without finishing and prove 100% of reserved room is immediately returned.
+  let (reserved_during, after_drop) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let upcoming: Vec<slates_svn::index::ContentIdentity> = crate::state::with_state(|state| {
+        let records = state.vcs_stores.subversion_records(repo_id).unwrap();
+        (0..64usize)
+          .map(|idx| {
+            records
+              .index()
+              .node(&format!("/trunk/f{idx:04}.txt"), 1)
+              .unwrap()
+              .unwrap()
+              .text()
+              .unwrap()
+              .identity
+          })
+          .collect()
+      })
+      .unwrap();
+      let slot = crate::vcs_store::svn_texts::SvnPrefetch::launch(repo_id, upcoming)
+        .await
+        .expect("prefetch must launch for 64 non-resident texts");
+      let during = crate::state::with_state(|state| {
+        (
+          state.vcs_stores.svn_pieces.inflight_bytes(),
+          state.store.budget.retained(),
+        )
+      })
+      .unwrap();
+      drop(slot);
+      let after = crate::state::with_state(|state| {
+        (
+          state.vcs_stores.svn_pieces.len(),
+          state.vcs_stores.svn_pieces.cached_bytes(),
+          state.vcs_stores.svn_pieces.inflight_bytes(),
+          state.store.budget.retained(),
+        )
+      })
+      .unwrap();
+      (during, after)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    reserved_during.0 > 0 && reserved_during.1 >= baseline_retained + reserved_during.0,
+    "non-vacuity: launched prefetch must charge inflight_bytes and ShardBudget (got {reserved_during:?})"
+  );
+  assert_eq!(
+    after_drop,
+    (0, 0, 0, baseline_retained),
+    "dropping SvnPrefetch mid-flight must leak zero cache or ShardBudget retention"
+  );
+
+  // Leg B: live TCP checkout client disconnects abruptly mid-stream; server task teardown must
+  // release all pinned, cached, inflight, and ShardBudget retention back to baseline.
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let mut signed = sign_in(
+    port,
+    &greeting,
+    &format!("svn://127.0.0.1:{port}/{name}/trunk"),
+  );
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write checkout report");
+  let mut head = [0u8; 512];
+  let read = signed
+    .stream
+    .read(&mut head)
+    .expect("read initial response");
+  assert!(
+    read > 0,
+    "must receive initial edit bytes before disconnect"
+  );
+  drop(signed);
+
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  loop {
+    let totals = svn_piece_memory_totals(&daemon);
+    if totals == (0, 0, 0, baseline_retained) {
+      break;
+    }
+    assert!(
+      std::time::Instant::now() < deadline,
+      "timed out waiting for cancelled checkout cleanup; remaining totals={totals:?}, baseline_retained={baseline_retained}"
+    );
+    std::thread::yield_now();
+  }
+}
+
+/// W12-E single-revision 1-file update (`svn_update_1` equivalent) over `svn://`. Do: import a
+/// 320-file r1 + 1-added-file r2 repository and drive an incremental `r1 -> r2` update over
+/// `svn://`. Expect: exact added file payload delivered, zero batch/overlap prefetch overhead
+/// (`base_prefetched == 0`, `prefetch_overlap_hits == 0`), and zero leaked piece memory.
+#[test]
+fn single_revision_update_over_svn_protocol_delivers_exact_delta_without_prefetch_overhead() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-upd1-", LISTENER);
+  let payload = b"clamber-svn-single-update-payload\n";
+  let dump = many_files_dump(320, 512, payload);
+  let made = name.clone();
+  let loaded = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      imported(id, dump).await.0.map(|loaded| loaded.youngest)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(2));
+
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let mut signed = sign_in(
+    port,
+    &greeting,
+    &format!("svn://127.0.0.1:{port}/{name}/trunk"),
+  );
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 2 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 false ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write update report");
+  let (answer, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "update must reach close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let (_done, finished) = read_answer(
+    &mut signed.stream,
+    (b"( success ( ) ) ", 1),
+    b"( success ( ) ) ",
+  );
+  assert!(finished, "update must finish cleanly");
+  drop(signed);
+
+  assert!(
+    answer
+      .windows(payload.len())
+      .any(|window| window == payload),
+    "1-file update must deliver exact added file bytes"
+  );
+  assert_eq!(
+    svn_counter_total(&daemon, crate::vcs_store::svn_texts::BASE_PREFETCHED),
+    0,
+    "1-file update must not launch unnecessary sibling batch prefetch"
+  );
+  assert_eq!(
+    svn_counter_total(&daemon, crate::vcs_store::svn_texts::PREFETCH_OVERLAP_HITS),
+    0,
+    "1-file update must not launch speculative overlap prefetch"
+  );
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
+  assert_eq!((pinned, cached, inflight), (0, 0, 0));
+}

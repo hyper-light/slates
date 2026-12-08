@@ -1267,8 +1267,26 @@ fn upcoming_texts_bounds_directory_scan_on_sparse_large_directories() {
     "non-vacuity: directory must exceed 2 * UPCOMING_SCAN_CEILING (got {total_entries})"
   );
 
-  // Sparse update: youngest - 1 -> youngest (only a handful of files changed in ~900-entry dir).
-  let mut sparse = Drive::new(trunk_report(youngest - 1, youngest, false), b"u");
+  // Sparse update with a reported live child path beneath `/trunk/big` (full-listing path where
+  // `t_entries` holds all ~900 entries so `UpcomingCollector`'s `UPCOMING_SCAN_CEILING` cap is
+  // exercised directly even with structural diff active for unreported directories).
+  let live_child = index
+    .children("/trunk/big", youngest - 1)
+    .unwrap()
+    .unwrap()
+    .into_iter()
+    .next()
+    .expect("live child in /trunk/big");
+  let mut sparse_report = trunk_report(youngest - 1, youngest, false);
+  sparse_report.paths.push(PathInfo {
+    path: format!("big/{live_child}"),
+    link_path: None,
+    revision: Some(youngest - 1),
+    depth: Depth::Infinity,
+    start_empty: false,
+    lock_token: None,
+  });
+  let mut sparse = Drive::new(sparse_report, b"u");
   assert!(
     drive_to_big_targets(&mut sparse, &sources, UPCOMING_SCAN_CEILING * 2),
     "must reach populated Targets phase for /trunk/big"
@@ -1896,4 +1914,137 @@ put trunk/sub/deep/leaf_c.txt r2-leaf-c
     failures.len(),
     failures.join("\n")
   );
+}
+
+/// W12-E single-revision update (`svn_update_1` equivalent) correctness and non-vacuity. Do: build
+/// a 600-file `/trunk` in r1, add 1 file `/trunk/clamber-svn.txt` in r2, and drive an incremental
+/// update `r1 -> r2` with text withholding so `Waiting` pauses at the single new file. Expect:
+/// exact single-file addition, `dir_diff_skips >= 10`, `dir_diff_entries == 1`, and zero wasted
+/// prefetch/scan overhead (`upcoming_texts_filtered` returns empty with 0 entries scanned).
+#[test]
+fn single_revision_one_file_update_skips_unchanged_subtrees_with_zero_wasted_scan() {
+  use std::fmt::Write as _;
+  let mut hist = String::from("\nrevision alice 2026-01-01T00:00:01.000000Z\nmkdir trunk\n");
+  for idx in 0..600usize {
+    let _ = writeln!(hist, "put trunk/f{idx:04}.txt payload-{idx}");
+  }
+  hist.push_str(
+    "\nrevision alice 2026-01-01T00:00:02.000000Z\nput trunk/clamber-svn.txt single-file-update\n",
+  );
+  let (index, green) = green::repository_from(&hist);
+  let withheld = Withholding {
+    green: &green,
+    given: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+  };
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &withheld,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let report = trunk_report(1, 2, false);
+  let mut drive = Drive::new(report, b"u").with_direct_updates(true);
+  let mut added_files = Vec::new();
+  let mut waits = 0usize;
+  let mut scanned_at_wait = usize::MAX;
+  let mut upcoming_at_wait = usize::MAX;
+  loop {
+    match drive.next(&sources, 1) {
+      Next::Call(Call::Add {
+        kind: NodeKind::File,
+        path,
+        ..
+      }) => added_files.push(path.to_owned()),
+      Next::Call(Call::CloseEdit) | Next::Ended => break,
+      Next::Call(_) | Next::Paused => {}
+      Next::Waiting(wanted) => {
+        waits += 1;
+        let upcoming = drive.upcoming_texts_filtered(&index, 64, 1 << 20, |_| false);
+        scanned_at_wait = take_last_upcoming_scanned();
+        upcoming_at_wait = upcoming.len();
+        withheld
+          .given
+          .borrow_mut()
+          .insert((wanted.text, wanted.offset));
+      }
+    }
+  }
+  assert_eq!(added_files, vec!["clamber-svn.txt".to_owned()]);
+  assert_eq!(waits, 1, "only the 1 added file should wait for text");
+  assert!(
+    drive.dir_diff_skips() >= 10,
+    "expected structural B-tree subtree skips on 600-entry dir, got {}",
+    drive.dir_diff_skips()
+  );
+  assert_eq!(
+    drive.dir_diff_entries(),
+    1,
+    "only the 1 changed entry should be materialized"
+  );
+  assert_eq!(
+    (upcoming_at_wait, scanned_at_wait),
+    (0, 0),
+    "1-file update must incur zero wasted prefetch scan overhead"
+  );
+}
+
+/// W12-E double-buffer lookahead filter. Do: on a 40-file checkout paused at file 0, pass a
+/// `skip` predicate marking the first 20 files already resident in RAM. Expect:
+/// `upcoming_texts_filtered` skips the 20 resident files without charging them and returns the
+/// next 20 uncached files in exact DFS order.
+#[test]
+fn upcoming_texts_filtered_skips_resident_batch_to_collect_next_batch() {
+  use std::fmt::Write as _;
+  let mut hist = String::from("\nrevision alice 2026-01-01T00:00:01.000000Z\nmkdir trunk\n");
+  for idx in 0..40usize {
+    let _ = writeln!(hist, "put trunk/file-{idx:02}.txt content-{idx:02}");
+  }
+  let (index, green) = green::repository_from(&hist);
+  let withheld = Withholding {
+    green: &green,
+    given: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+  };
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &index,
+    repository: &withheld,
+    locks: &locks,
+    now: NOW,
+    rules: None,
+  };
+  let mut report = trunk_report(1, 1, false);
+  report.target_info.start_empty = true;
+  let mut drive = Drive::new(report, b"u");
+  let first_wanted = loop {
+    match drive.next(&sources, 1) {
+      Next::Waiting(wanted) => break wanted,
+      Next::Call(Call::CloseEdit) | Next::Ended => panic!("expected text wait"),
+      Next::Call(_) | Next::Paused => {}
+    }
+  };
+  let batch0 = drive.upcoming_texts_filtered(&index, 19, 1 << 20, |_| false);
+  assert_eq!(batch0.len(), 19);
+  let mut resident: std::collections::BTreeSet<ContentIdentity> = batch0.iter().copied().collect();
+  resident.insert(first_wanted.text);
+  let batch1 = drive.upcoming_texts_filtered(&index, 20, 1 << 20, |id| resident.contains(id));
+  assert_eq!(batch1.len(), 20);
+  assert!(
+    batch1.iter().all(|id| !resident.contains(id)),
+    "batch 1 must be strictly disjoint from resident batch 0"
+  );
+  // Verify exact DFS order matches files 20..40.
+  let expected: Vec<ContentIdentity> = (20..40usize)
+    .map(|idx| {
+      index
+        .node(&format!("/trunk/file-{idx:02}.txt"), 1)
+        .unwrap()
+        .unwrap()
+        .text()
+        .unwrap()
+        .identity
+    })
+    .collect();
+  assert_eq!(batch1, expected);
 }

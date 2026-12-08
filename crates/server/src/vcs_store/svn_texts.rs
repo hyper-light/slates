@@ -67,8 +67,10 @@ pub(crate) struct Pieces {
   cached: BTreeMap<(ContentIdentity, u64), CachedPiece>,
   /// Eviction order `(tick, identity, offset)` matching `cached`.
   lru: BTreeSet<(u64, ContentIdentity, u64)>,
-  /// Total payload bytes currently retained in `cached` (equals net bytes charged to `ShardBudget`).
+  /// Total payload bytes currently retained in `cached` (charged to `ShardBudget`).
   cached_bytes: u64,
+  /// Bytes currently reserved in `ShardBudget` for in-flight or ready double-buffered prefetches.
+  inflight_bytes: u64,
   /// Monotonic tick counter for LRU ordering.
   tick: u64,
 }
@@ -78,6 +80,18 @@ impl Pieces {
   #[cfg(test)]
   pub(crate) fn len(&self) -> usize {
     self.pinned.len()
+  }
+
+  /// Payload bytes currently retained in `cached`.
+  #[cfg(test)]
+  pub(crate) fn cached_bytes(&self) -> u64 {
+    self.cached_bytes
+  }
+
+  /// Bytes currently reserved for in-flight or ready double-buffered prefetches.
+  #[cfg(test)]
+  pub(crate) fn inflight_bytes(&self) -> u64 {
+    self.inflight_bytes
   }
 
   /// Whether no waiting reader currently holds a pinned piece on this shard.
@@ -141,7 +155,8 @@ impl Pieces {
       self.lru.remove(&(old.tick, key.0, key.1));
       self.credit_bytes(budget, u64::try_from(old.bytes.len()).unwrap_or(u64::MAX));
     }
-    let cap = budget.admittable().min(region_cap);
+    let available_region = region_cap.saturating_sub(self.inflight_bytes);
+    let cap = budget.admittable().min(available_region);
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if size == 0 || size > cap {
       self.evict_to(budget, cap);
@@ -157,6 +172,36 @@ impl Pieces {
     self.lru.insert((tick, key.0, key.1));
     self.cached_bytes = self.cached_bytes.saturating_add(size);
     true
+  }
+
+  /// Reserves `bytes` in `budget` for a 1-deep double-buffered prefetch within `region_cap`,
+  /// evicting oldest consumed entries from `cached` first when needed so `cached_bytes +
+  /// inflight_bytes <= region_cap` holds strictly.
+  fn reserve_inflight(
+    &mut self,
+    budget: &mut slates_mem::budget::ShardBudget,
+    bytes: u64,
+    region_cap: u64,
+  ) -> bool {
+    let ceiling = region_cap.saturating_sub(self.inflight_bytes);
+    if bytes == 0 || bytes > ceiling {
+      return false;
+    }
+    self.evict_to(budget, ceiling.saturating_sub(bytes));
+    if bytes > budget.admittable() || budget.charge_retention(bytes).is_err() {
+      return false;
+    }
+    self.inflight_bytes = self.inflight_bytes.saturating_add(bytes);
+    true
+  }
+
+  /// Releases `bytes` of in-flight double-buffered prefetch reservation back to `budget`.
+  fn release_inflight(&mut self, budget: &mut slates_mem::budget::ShardBudget, bytes: u64) {
+    let released = bytes.min(self.inflight_bytes);
+    self.inflight_bytes = self.inflight_bytes.saturating_sub(released);
+    if released > 0 {
+      budget.credit_retention(released);
+    }
   }
 
   /// Evicts oldest cached entries until `cached_bytes <= target`, crediting every evicted byte
@@ -283,6 +328,15 @@ pub(crate) const PIECE_CACHE_HITS: &str = "vcs_store.svn_texts.piece_cache_hits"
 /// Counter: non-HEAD historical base texts loaded in a single directory batch prefetch. Format: a
 /// counter name in the status report.
 pub(crate) const BASE_PREFETCHED: &str = "vcs_store.svn_texts.base_prefetched";
+/// Counter: double-buffered async prefetch batches harvested into [`Pieces::cached`] after
+/// overlapping `StoreOwner` I/O concurrently with current-batch `receive_paced` and TCP writes.
+/// Format: a counter name in the status report.
+pub(crate) const PREFETCH_OVERLAP_HITS: &str = "vcs_store.svn_texts.prefetch_overlap_hits";
+
+/// Shape: 1-deep double-buffered prefetch holds at most two half-ceiling batches concurrently
+/// (one active batch in [`Pieces::cached`] plus one in-flight next batch reserved from
+/// `StoreOwner`), so active plus in-flight memory never exceeds [`piece_cache_ceiling`].
+pub(crate) const PREFETCH_BUFFERS: u64 = 2;
 
 /// Reads the text piece `wanted` of repository `repository` through the node's changeset store (or
 /// promotes it from the bounded base-text cache) and pins it for the waiting reader; whether it did.
@@ -338,11 +392,290 @@ pub(crate) async fn fetch_piece(
   .unwrap_or(false)
 }
 
+/// Boxed shard-local future for a 1-deep in-flight `StoreHandle::texts` prefetch batch.
+type PrefetchFuture = core::pin::Pin<
+  Box<
+    dyn core::future::Future<
+        Output = Result<slates_store::owner::MadeTexts, slates_store::owner::OwnerError>,
+      >,
+  >,
+>;
+
+/// Cancellation-safe budget reservation for one in-flight or ready double-buffered prefetch batch.
+/// Dropping before explicit release credits every reserved byte back to `ShardBudget` and
+/// decrements [`Pieces::inflight_bytes`], guaranteeing zero leaked cache or admission room.
+struct PrefetchLease {
+  /// Bytes currently charged to `ShardBudget` and `Pieces::inflight_bytes`.
+  reserved: u64,
+}
+
+impl PrefetchLease {
+  /// Credits all reserved bytes back to `state.store.budget` and [`Pieces::inflight_bytes`].
+  fn release(&mut self, state: &mut ShardState) {
+    let bytes = core::mem::take(&mut self.reserved);
+    if bytes > 0 {
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      vcs_stores
+        .svn_pieces
+        .release_inflight(&mut store.budget, bytes);
+    }
+  }
+
+  /// Credits any excess reserved bytes above `actual` back to `state.store.budget`.
+  fn shrink_to(&mut self, state: &mut ShardState, actual: u64) {
+    if actual < self.reserved {
+      let excess = self.reserved.saturating_sub(actual);
+      self.reserved = actual;
+      let ShardState {
+        store, vcs_stores, ..
+      } = state;
+      vcs_stores
+        .svn_pieces
+        .release_inflight(&mut store.budget, excess);
+    }
+  }
+}
+
+impl Drop for PrefetchLease {
+  fn drop(&mut self) {
+    if self.reserved > 0 {
+      let _ = crate::state::with_state(|state| self.release(state));
+    }
+  }
+}
+
+/// Lifecycle state of one 1-deep double-buffered async `StoreHandle::texts` prefetch.
+enum PrefetchState {
+  /// Request is currently executing on `StoreOwner` concurrently with current-batch streaming.
+  InFlight {
+    /// Text identities requested in exact DFS traversal order.
+    identities: Vec<ContentIdentity>,
+    /// In-flight `StoreHandle::texts` future polled during TCP writes and on cache miss.
+    future: PrefetchFuture,
+  },
+  /// Request completed during current-batch streaming; ready for zero-wait installation.
+  Ready {
+    /// Completed non-empty `(identity, bytes)` entries in DFS traversal order.
+    entries: Vec<(ContentIdentity, Vec<u8>)>,
+  },
+  /// Consumed or aborted cleanly.
+  Empty,
+}
+
+/// 1-deep double-buffered async prefetch handle owned by one active `svn://` report stream.
+/// Strictly bounded to one half of [`piece_cache_ceiling`] (`<= piece_cache_cap / PREFETCH_BUFFERS`)
+/// and 100% cancellation-safe on drop via [`PrefetchLease`].
+pub(crate) struct SvnPrefetch {
+  /// Repository the batch belongs to.
+  repository: RepositoryId,
+  /// In-flight future or ready payload.
+  state: PrefetchState,
+  /// RAII `ShardBudget` reservation guard.
+  lease: PrefetchLease,
+}
+
+impl SvnPrefetch {
+  /// Plans, reserves budget for, and launches a 1-deep async `StoreHandle::texts` prefetch for
+  /// `upcoming`, polling the future once on the shard task context so the request is immediately
+  /// enqueued to `StoreOwner`. Returns `None` if nothing non-resident fits within the half-ceiling
+  /// budget or the request fails immediately.
+  pub(crate) async fn launch(
+    repository: RepositoryId,
+    upcoming: Vec<ContentIdentity>,
+  ) -> Option<Self> {
+    if upcoming.is_empty() {
+      return None;
+    }
+    let (disk, identities, total) =
+      crate::state::with_state(|state| plan_next_prefetch(state, repository, upcoming))
+        .flatten()?;
+    let from = u128::from_be_bytes(repository.bytes);
+    let ids_for_req = identities.clone();
+    let future: PrefetchFuture =
+      Box::pin(async move { disk.texts(from, ids_for_req, total).await });
+    let mut slot = Self {
+      repository,
+      state: PrefetchState::InFlight { identities, future },
+      lease: PrefetchLease { reserved: total },
+    };
+    let alive = core::future::poll_fn(|cx| core::task::Poll::Ready(slot.poll_progress(cx))).await;
+    alive.then_some(slot)
+  }
+
+  /// Advances an in-flight prefetch non-blockingly using the owning shard task context `cx`,
+  /// harvesting completed texts into `Ready` so the `StoreOwner` reply channel returns to the pool
+  /// immediately during TCP write backpressure. Returns `false` if the slot ended empty/errored.
+  pub(crate) fn poll_progress(&mut self, cx: &mut core::task::Context<'_>) -> bool {
+    let outcome = match &mut self.state {
+      PrefetchState::InFlight { future, .. } => match future.as_mut().poll(cx) {
+        core::task::Poll::Pending => return true,
+        core::task::Poll::Ready(outcome) => outcome,
+      },
+      PrefetchState::Ready { .. } => return true,
+      PrefetchState::Empty => return false,
+    };
+    let PrefetchState::InFlight { identities, .. } =
+      core::mem::replace(&mut self.state, PrefetchState::Empty)
+    else {
+      return false;
+    };
+    self.adopt_outcome(identities, outcome)
+  }
+
+  /// Whether this slot targets `repository` and includes `identity` in its batch.
+  pub(crate) fn contains(&self, repository: RepositoryId, identity: &ContentIdentity) -> bool {
+    if self.repository != repository {
+      return false;
+    }
+    match &self.state {
+      PrefetchState::InFlight { identities, .. } => identities.contains(identity),
+      PrefetchState::Ready { entries } => entries.iter().any(|(id, _)| id == identity),
+      PrefetchState::Empty => false,
+    }
+  }
+
+  /// Awaits any remaining tail of an in-flight batch (or consumes an already-`Ready` batch with
+  /// zero wait), releases its [`PrefetchLease`], installs the texts into [`Pieces::cached`], and
+  /// increments [`PREFETCH_OVERLAP_HITS`].
+  pub(crate) async fn finish_into_cache(mut self) -> bool {
+    let entries = match core::mem::replace(&mut self.state, PrefetchState::Empty) {
+      PrefetchState::Ready { entries } => entries,
+      PrefetchState::InFlight { identities, future } => {
+        let Ok(slates_store::owner::MadeTexts::Made(texts)) = future.await else {
+          return false;
+        };
+        collect_non_empty(identities, texts)
+      }
+      PrefetchState::Empty => return false,
+    };
+    crate::state::with_state(|state| {
+      self.lease.release(state);
+      let added = install_prefetched(state, entries);
+      if added > 0 {
+        state.count(PREFETCH_OVERLAP_HITS, 1);
+      }
+      added > 0
+    })
+    .unwrap_or(false)
+  }
+
+  /// Adopts a completed `StoreHandle::texts` outcome into `Ready` (shrinking `lease` to exact
+  /// received bytes) or releases `lease` and empties the slot on refusal/empty result.
+  fn adopt_outcome(
+    &mut self,
+    identities: Vec<ContentIdentity>,
+    outcome: Result<slates_store::owner::MadeTexts, slates_store::owner::OwnerError>,
+  ) -> bool {
+    let Ok(slates_store::owner::MadeTexts::Made(texts)) = outcome else {
+      let _ = crate::state::with_state(|state| self.lease.release(state));
+      return false;
+    };
+    let entries = collect_non_empty(identities, texts);
+    if entries.is_empty() {
+      let _ = crate::state::with_state(|state| self.lease.release(state));
+      return false;
+    }
+    let actual: u64 = entries.iter().fold(0u64, |acc, (_, bytes)| {
+      acc.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    });
+    let _ = crate::state::with_state(|state| self.lease.shrink_to(state, actual));
+    self.state = PrefetchState::Ready { entries };
+    true
+  }
+}
+
+/// Pairs `identities` with non-empty payload buffers returned by `StoreHandle::texts`.
+fn collect_non_empty(
+  identities: Vec<ContentIdentity>,
+  texts: Vec<Vec<u8>>,
+) -> Vec<(ContentIdentity, Vec<u8>)> {
+  identities
+    .into_iter()
+    .zip(texts)
+    .filter(|(_, bytes)| !bytes.is_empty())
+    .collect()
+}
+
+/// Installs `entries` into [`Pieces::cached`] in reverse order so the earliest upcoming texts
+/// receive the newest LRU ticks, returning how many entries were retained.
+fn install_prefetched(state: &mut ShardState, entries: Vec<(ContentIdentity, Vec<u8>)>) -> u64 {
+  crate::content_holder::charge_held(state);
+  let ceiling = piece_cache_ceiling(state);
+  let mut added = 0u64;
+  for (identity, bytes) in entries.into_iter().rev() {
+    if bytes.is_empty() {
+      continue;
+    }
+    let ShardState {
+      store, vcs_stores, ..
+    } = state;
+    if vcs_stores
+      .svn_pieces
+      .insert_cached(&mut store.budget, (identity, 0), bytes, ceiling)
+    {
+      added = added.saturating_add(1);
+    }
+  }
+  if added > 0 {
+    state.count(PIECE_FETCHED, 1);
+    state.count(BASE_PREFETCHED, added);
+  }
+  added
+}
+
+/// Derived single-half prefetch byte budget (`piece_cache_cap / PREFETCH_BUFFERS`) so active
+/// cached batch `K` and double-buffered next batch `K + 1` fit strictly inside
+/// [`piece_cache_ceiling`] without evicting unconsumed entries of batch `K`.
+fn half_batch_cap(state: &mut ShardState) -> u64 {
+  let cap = piece_cache_cap(state);
+  cap.checked_div(PREFETCH_BUFFERS).unwrap_or(0)
+}
+
+/// Derived `(max_items, max_bytes)` limits for one half of the 1-deep double-buffered prefetch
+/// pipeline on `state` (R3).
+pub(crate) fn prefetch_half_limits_in(state: &mut ShardState) -> (usize, u64) {
+  let slots = state.config.region.slots.max(1);
+  let max_bytes = half_batch_cap(state);
+  let page = state.config.region.page.max(1);
+  let pages = max_bytes.checked_div(page).unwrap_or(0);
+  let max_items = usize::try_from(pages)
+    .unwrap_or(usize::MAX)
+    .max(usize::try_from(slots).unwrap_or(usize::MAX));
+  (max_items, max_bytes)
+}
+
+/// Returns whether `identity` of `repository` is already resident in RAM (in the green, content
+/// store, or `Pieces` cache/pinned table) and therefore needs no `StoreOwner` prefetch.
+pub(crate) fn is_resident_in(
+  state: &ShardState,
+  repository: RepositoryId,
+  identity: &ContentIdentity,
+) -> bool {
+  let green = crate::repository::svn_commit::green_of(state, repository)
+    .ok()
+    .and_then(|id| state.greens.get(&id));
+  let content = state.vcs_stores.content();
+  is_text_resident(state, (green.as_deref(), content), identity)
+}
+
+/// Checks RAM residency of `identity` against pre-fetched `(green, content)` and `svn_pieces`.
+fn is_text_resident(
+  state: &ShardState,
+  (green, content): (Option<&Green>, Option<&slates_vcs::ContentStore>),
+  identity: &ContentIdentity,
+) -> bool {
+  green.is_some_and(|g| held_bytes(g, identity).is_some())
+    || content.is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(*identity)))
+    || state.vcs_stores.svn_pieces.holds_start(identity)
+}
+
 /// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts in one `StoreHandle::texts`
 /// round-trip when `wanted` is at offset 0 and not already resident, populating [`Pieces::cached`]
-/// within the derived cache cap so subsequent sibling files avoid serial store round-trips. Because
-/// prefetching is speculative, returns immediately on `OwnerError::Busy` or any store refusal
-/// without retrying, so the wanted fetch is never delayed.
+/// within one half of the derived cache ceiling so the subsequent double-buffered batch fits
+/// alongside it without evicting unread siblings. Because prefetching is speculative, returns
+/// immediately on `OwnerError::Busy` or any store refusal without retrying.
 pub(crate) async fn prefetch_batch(
   repository: slates_db::catalog::RepositoryId,
   wanted: slates_svn::reads::Wanted,
@@ -362,35 +695,12 @@ pub(crate) async fn prefetch_batch(
   else {
     return;
   };
-  let _ = crate::state::with_state(|state| {
-    crate::content_holder::charge_held(state);
-    let ceiling = piece_cache_ceiling(state);
-    let mut added = 0u64;
-    // Insert in reverse order so `wanted` (index 0) and the nearest upcoming siblings receive the
-    // newest LRU ticks and survive eviction before farther-ahead prefetched entries.
-    for (identity, bytes) in identities.into_iter().zip(texts).rev() {
-      if bytes.is_empty() {
-        continue;
-      }
-      let ShardState {
-        store, vcs_stores, ..
-      } = state;
-      if vcs_stores
-        .svn_pieces
-        .insert_cached(&mut store.budget, (identity, 0), bytes, ceiling)
-      {
-        added = added.saturating_add(1);
-      }
-    }
-    if added > 0 {
-      state.count(PIECE_FETCHED, 1);
-      state.count(BASE_PREFETCHED, added);
-    }
-  });
+  let entries = collect_non_empty(identities, texts);
+  let _ = crate::state::with_state(|state| install_prefetched(state, entries));
 }
 
-/// Plans a bounded batch prefetch on the owner shard, filtering out texts already resident in the
-/// green, content store, or piece cache.
+/// Plans a bounded initial batch prefetch on the owner shard within [`half_batch_cap`], filtering
+/// out texts already resident in the green, content store, or piece cache.
 fn plan_prefetch(
   state: &mut ShardState,
   repository: slates_db::catalog::RepositoryId,
@@ -401,13 +711,7 @@ fn plan_prefetch(
     return None;
   }
   let disk = state.vcs_disk.clone()?;
-  let cap = piece_cache_cap(state);
-  let batch_cap = cap.min(
-    state
-      .config
-      .copy_slice_bytes()
-      .saturating_mul(u64::from(state.config.region.slots.max(1))),
-  );
+  let batch_cap = half_batch_cap(state);
   if batch_cap == 0 {
     return None;
   }
@@ -420,29 +724,104 @@ fn plan_prefetch(
     .ok()
     .and_then(|id| state.greens.get(&id));
   let content = state.vcs_stores.content();
+  let mut seen = BTreeSet::new();
+  seen.insert(wanted.text);
   let mut identities = vec![wanted.text];
   let mut total = wanted_len;
   for candidate in upcoming {
-    if candidate == wanted.text || identities.contains(&candidate) {
+    if !seen.insert(candidate) {
       continue;
     }
-    if !is_prefetch_candidate(
+    match check_prefetch_candidate(
       state,
       (records, green.as_deref(), content),
       &candidate,
       &mut total,
       batch_cap,
     ) {
-      continue;
+      CandidateFit::Add => identities.push(candidate),
+      CandidateFit::Skip => {}
+      CandidateFit::Stop => break,
     }
-    identities.push(candidate);
   }
   (identities.len() > 1).then_some((disk, identities, batch_cap))
 }
 
-/// Returns true and charges `total` when `candidate` is a stored non-resident text fitting within
-/// `batch_cap`.
-fn is_prefetch_candidate(
+/// Plans and reserves `ShardBudget` room for a 1-deep double-buffered next batch from `upcoming`
+/// within [`half_batch_cap`].
+fn plan_next_prefetch(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  upcoming: Vec<ContentIdentity>,
+) -> Option<(slates_store::owner::StoreHandle, Vec<ContentIdentity>, u64)> {
+  let disk = state.vcs_disk.clone()?;
+  let ceiling = piece_cache_ceiling(state);
+  let batch_cap = half_batch_cap(state);
+  if batch_cap == 0 {
+    return None;
+  }
+  let (identities, total) = collect_next_candidates(state, repository, upcoming, batch_cap)?;
+  let ShardState {
+    store, vcs_stores, ..
+  } = state;
+  if !vcs_stores
+    .svn_pieces
+    .reserve_inflight(&mut store.budget, total, ceiling)
+  {
+    return None;
+  }
+  Some((disk, identities, total))
+}
+
+/// Filters `upcoming` to a contiguous prefix of unique, stored, non-resident texts fitting within
+/// `batch_cap` (stopping rather than leapfrogging past a file that belongs at index 0 of the next
+/// batch).
+fn collect_next_candidates(
+  state: &ShardState,
+  repository: RepositoryId,
+  upcoming: Vec<ContentIdentity>,
+  batch_cap: u64,
+) -> Option<(Vec<ContentIdentity>, u64)> {
+  let records = state.vcs_stores.subversion_records(repository)?;
+  let green = crate::repository::svn_commit::green_of(state, repository)
+    .ok()
+    .and_then(|id| state.greens.get(&id));
+  let content = state.vcs_stores.content();
+  let mut seen = BTreeSet::new();
+  let mut identities = Vec::new();
+  let mut total = 0u64;
+  for candidate in upcoming {
+    if !seen.insert(candidate) {
+      continue;
+    }
+    match check_prefetch_candidate(
+      state,
+      (records, green.as_deref(), content),
+      &candidate,
+      &mut total,
+      batch_cap,
+    ) {
+      CandidateFit::Add => identities.push(candidate),
+      CandidateFit::Skip => {}
+      CandidateFit::Stop => break,
+    }
+  }
+  (!identities.is_empty() && total > 0).then_some((identities, total))
+}
+
+/// Disposition of one candidate text when packing a contiguous DFS prefetch batch.
+enum CandidateFit {
+  /// Candidate is non-resident and fits; added to the batch.
+  Add,
+  /// Candidate is empty, resident, or individually larger than `batch_cap` while batch is empty.
+  Skip,
+  /// Candidate fits in a fresh batch (`len <= batch_cap`) but overflows the current batch: stop
+  /// here so the next batch starts cleanly at this candidate with zero holes.
+  Stop,
+}
+
+/// Judges whether `candidate` joins the current contiguous prefetch batch or closes it.
+fn check_prefetch_candidate(
   state: &ShardState,
   (records, green, content): (
     &SvnRecords,
@@ -452,21 +831,22 @@ fn is_prefetch_candidate(
   candidate: &ContentIdentity,
   total: &mut u64,
   batch_cap: u64,
-) -> bool {
+) -> CandidateFit {
   let Some(len) = records.stored_len(candidate) else {
-    return false;
+    return CandidateFit::Skip;
   };
-  if len == 0 || total.saturating_add(len) > batch_cap {
-    return false;
+  if len == 0 || is_text_resident(state, (green, content), candidate) {
+    return CandidateFit::Skip;
   }
-  let in_ram = green.is_some_and(|g| held_bytes(g, candidate).is_some())
-    || content.is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(*candidate)))
-    || state.vcs_stores.svn_pieces.holds_start(candidate);
-  if in_ram {
-    return false;
+  if total.saturating_add(len) > batch_cap {
+    return if len <= batch_cap || *total > 0 {
+      CandidateFit::Stop
+    } else {
+      CandidateFit::Skip
+    };
   }
   *total = total.saturating_add(len);
-  true
+  CandidateFit::Add
 }
 
 /// Reads text `identity` of `len` bytes of repository `repository` whole through the node's changeset store into the
@@ -1460,5 +1840,59 @@ mod tests {
       (pieces.at(&id_c, 0).is_none(), pieces.at(&id_a, 0)),
       (true, Some(&[3u8; 300][..]))
     );
+  }
+
+  /// W12-E double-buffer budget bound & cancellation hygiene: Do fill active `Pieces::cached` with
+  /// one half-ceiling batch (500 B of 1,024 B ceiling), reserve a second half-ceiling in-flight
+  /// batch (500 B), verify active entries survive untouched and `cached + inflight <= ceiling`,
+  /// verify inserting additional bytes respects `ceiling - inflight`, and drop/release the
+  /// in-flight reservation. Expect: zero leaked `inflight_bytes` and exact `budget.retained()`
+  /// parity throughout.
+  #[test]
+  fn pieces_inflight_reservation_bounds_cache_and_releases_cleanly_on_cancel() {
+    let mut budget = slates_mem::budget::ShardBudget::new(2_048, 0);
+    let mut pieces = Pieces::default();
+    let ceiling = 1_024u64;
+    let id_a = *blake3::hash(b"batch0-a").as_bytes();
+    let id_b = *blake3::hash(b"batch0-b").as_bytes();
+    let id_c = *blake3::hash(b"batch1-c").as_bytes();
+
+    let seeded = (
+      pieces.insert_cached(&mut budget, (id_a, 0), vec![1u8; 250], ceiling),
+      pieces.insert_cached(&mut budget, (id_b, 0), vec![2u8; 250], ceiling),
+      pieces.reserve_inflight(&mut budget, 500, ceiling),
+    );
+    let during = (
+      pieces.cached_bytes(),
+      pieces.inflight_bytes(),
+      budget.retained(),
+      pieces.at(&id_a, 0).is_some(),
+      pieces.at(&id_b, 0).is_some(),
+    );
+    let over_cap = pieces.reserve_inflight(&mut budget, 600, ceiling);
+    let inserted_c = pieces.insert_cached(&mut budget, (id_c, 0), vec![3u8; 300], ceiling);
+    let total_during = pieces.cached_bytes() + pieces.inflight_bytes();
+    let retained_during = budget.retained();
+
+    pieces.release_inflight(&mut budget, 500);
+    let after_cancel = (
+      pieces.inflight_bytes(),
+      budget.retained(),
+      pieces.cached_bytes(),
+    );
+    pieces.evict_to(&mut budget, 0);
+    let after_evict = (
+      pieces.cached_bytes(),
+      pieces.inflight_bytes(),
+      budget.retained(),
+    );
+
+    assert_eq!(seeded, (true, true, true));
+    assert_eq!(during, (500, 500, 1_000, true, true));
+    assert_eq!((over_cap, inserted_c), (false, true));
+    assert!(total_during <= ceiling);
+    assert_eq!(retained_during, total_during);
+    assert_eq!((after_cancel.0, after_cancel.1), (0, after_cancel.2));
+    assert_eq!(after_evict, (0, 0, 0));
   }
 }

@@ -857,6 +857,39 @@ impl Connection {
     }
   }
 
+  /// Peeks at upcoming non-resident file text identities from an active report exchange via
+  /// `index`, skipping identities matching `skip` for 1-deep double-buffered prefetch.
+  pub fn upcoming_texts_filtered(
+    &self,
+    index: &crate::index::Index,
+    max_items: usize,
+    max_bytes: u64,
+    skip: impl Fn(&crate::index::ContentIdentity) -> bool,
+  ) -> Vec<crate::index::ContentIdentity> {
+    match &self.phase {
+      Phase::Reporting(_, exchange) => {
+        exchange.upcoming_texts_filtered(index, max_items, max_bytes, skip)
+      }
+      _ => Vec::new(),
+    }
+  }
+
+  /// Non-vacuity counter: unchanged persistent B-tree subtrees skipped by the active report drive.
+  pub fn dir_diff_skips(&self) -> u64 {
+    match &self.phase {
+      Phase::Reporting(_, exchange) => exchange.dir_diff_skips(),
+      _ => 0,
+    }
+  }
+
+  /// Non-vacuity counter: directory diff entries materialized by the active report drive.
+  pub fn dir_diff_entries(&self) -> u64 {
+    match &self.phase {
+      Phase::Reporting(_, exchange) => exchange.dir_diff_entries(),
+      _ => 0,
+    }
+  }
+
   /// Sets or clears caller-supplied per-path commit rules for this session (live `SvnPolicy`
   /// compiled into [`commit_drive::CommitRules`]), also updating any in-flight commit drive so
   /// mid-edit policy revocations take effect on the very next editor command.

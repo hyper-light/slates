@@ -207,6 +207,207 @@ fn a_map_splits_and_empties() {
   }
 }
 
+/// Oracle diff row: `(child_name, source_node_rev_id, target_node_rev_id)`.
+type ModelDiffRow = (String, Option<usize>, Option<usize>);
+
+/// Oracle diff of two ordered maps in byte order: `(name, source_id, target_id)`.
+fn model_diff(
+  source: &BTreeMap<String, usize>,
+  target: &BTreeMap<String, usize>,
+) -> Vec<ModelDiffRow> {
+  let mut out = Vec::new();
+  for (name, &s_id) in source {
+    match target.get(name) {
+      None => out.push((name.clone(), Some(s_id), None)),
+      Some(&t_id) if t_id != s_id => out.push((name.clone(), Some(s_id), Some(t_id))),
+      Some(_) => {}
+    }
+  }
+  for (name, &t_id) in target {
+    if !source.contains_key(name) {
+      out.push((name.clone(), None, Some(t_id)));
+    }
+  }
+  out.sort_by(|left, right| left.0.cmp(&right.0));
+  out
+}
+
+/// Drives [`diff_after`] across pages `(most, step_budget)` until completion, returning all diffs
+/// and total skipped subtrees.
+fn diff_by_cursor(
+  store: &Store,
+  source_root: u32,
+  target_root: u32,
+  most: usize,
+  step_budget: usize,
+) -> (Vec<ModelDiffRow>, u64) {
+  let mut out = Vec::new();
+  let mut after: Option<String> = None;
+  let mut skips = 0u64;
+  loop {
+    let step = diff_after(
+      store,
+      (source_root, target_root),
+      after.as_deref(),
+      (most, step_budget),
+    )
+    .unwrap();
+    assert!(step.diffs.len() <= most.max(1));
+    skips = skips.saturating_add(step.skipped_subtrees);
+    for raw in step.diffs {
+      let item = match raw {
+        RawDiff::Removed { key, source } => (
+          store.key_name(key).unwrap().to_owned(),
+          Some(usize::try_from(source.0).unwrap()),
+          None,
+        ),
+        RawDiff::Added { key, target } => (
+          store.key_name(key).unwrap().to_owned(),
+          None,
+          Some(usize::try_from(target.0).unwrap()),
+        ),
+        RawDiff::Changed {
+          key,
+          source,
+          target,
+        } => (
+          store.key_name(key).unwrap().to_owned(),
+          Some(usize::try_from(source.0).unwrap()),
+          Some(usize::try_from(target.0).unwrap()),
+        ),
+      };
+      out.push(item);
+    }
+    if !step.more {
+      return (out, skips);
+    }
+    let next = store
+      .key_name(step.resume_key.expect("resume key when more"))
+      .unwrap()
+      .to_owned();
+    if let Some(prev) = &after {
+      assert!(
+        next > *prev,
+        "cursor must advance strictly: {prev} -> {next}"
+      );
+    }
+    after = Some(next);
+  }
+}
+
+/// W12-E structural B-tree diff. Do: build a 600-entry committed map, commit a 1-entry addition,
+/// and diff source vs target with `diff_after`. Expect: exact 1-entry diff matching the oracle AND
+/// non-vacuous shared subtree skips (`skipped_subtrees >= 10`) in a single step.
+#[test]
+fn diff_after_skips_unchanged_subtrees_on_single_entry_update() {
+  let mut store = Store::default();
+  let mut root = EMPTY;
+  let mut source_model = BTreeMap::new();
+  for number in 0..600u16 {
+    let key = store.key("trunk", &name(number));
+    root = set(&mut store, root, key, NodeRevisionId(u32::from(number) + 1)).unwrap();
+    source_model.insert(name(number), usize::from(number) + 1);
+  }
+  store.committed = store.nodes.len();
+  let source_root = root;
+
+  let added_name = "clamber-svn.txt";
+  let added_key = store.key("trunk", added_name);
+  let target_root = set(&mut store, source_root, added_key, NodeRevisionId(9_999)).unwrap();
+  store.committed = store.nodes.len();
+  let mut target_model = source_model.clone();
+  target_model.insert(added_name.to_owned(), 9_999);
+
+  let step = diff_after(&store, (source_root, target_root), None, (16, 64)).unwrap();
+  assert!(
+    !step.more,
+    "600-entry single-file diff must complete in one bounded step"
+  );
+  assert!(
+    step.skipped_subtrees >= 10,
+    "expected shared subtree skips, got {}",
+    step.skipped_subtrees
+  );
+  let (got, _) = diff_by_cursor(&store, source_root, target_root, 16, 64);
+  assert_eq!(got, model_diff(&source_model, &target_model));
+
+  // Verify tight step budgets and page=1 still reproduce the exact oracle.
+  for (most, budget) in [(1, 1), (1, 3), (4, 7), (16, 64)] {
+    let (paged, _) = diff_by_cursor(&store, source_root, target_root, most, budget);
+    assert_eq!(paged, model_diff(&source_model, &target_model));
+  }
+}
+
+proptest! {
+  #![proptest_config(slates_test_seeds::unseeded(ProptestConfig::default()))]
+
+  /// W12-E structural diff oracle. Do: apply two random sequences of sets/removals producing
+  /// committed maps of arbitrary height and split boundaries, then diff them across varied page
+  /// sizes and step budgets. Expect: exact equality with the `BTreeMap` oracle in both directions.
+  #[test]
+  fn diff_after_matches_model_across_splits_and_step_budgets(
+    base_changes in proptest::collection::vec(
+      proptest::strategy::Union::new([
+        (0u16..180, any::<bool>(), 1usize..500)
+          .prop_map(|(n, c, id)| Change::Set(n, c, id))
+          .boxed(),
+        (0u16..180).prop_map(Change::Remove).boxed(),
+      ]),
+      0..260,
+    ),
+    delta_changes in proptest::collection::vec(
+      proptest::strategy::Union::new([
+        (0u16..180, any::<bool>(), 501usize..1_000)
+          .prop_map(|(n, c, id)| Change::Set(n, c, id))
+          .boxed(),
+        (0u16..180).prop_map(Change::Remove).boxed(),
+      ]),
+      0..120,
+    ),
+    most in 1usize..17,
+    step_budget in 1usize..40,
+  ) {
+    let mut store = Store::default();
+    let mut root = EMPTY;
+    let mut base_model = BTreeMap::new();
+    for change in &base_changes {
+      match *change {
+        Change::Set(number, copy, id) => {
+          let key = store.key(if copy { "source" } else { "own" }, &name(number));
+          root = set(&mut store, root, key, NodeRevisionId(u32::try_from(id).unwrap())).unwrap();
+          base_model.insert(name(number), id);
+        }
+        Change::Remove(number) => {
+          root = remove(&mut store, root, &name(number)).unwrap();
+          base_model.remove(&name(number));
+        }
+      }
+    }
+    store.committed = store.nodes.len();
+    let base_root = root;
+    let mut head_model = base_model.clone();
+    for change in &delta_changes {
+      match *change {
+        Change::Set(number, copy, id) => {
+          let key = store.key(if copy { "source" } else { "own" }, &name(number));
+          root = set(&mut store, root, key, NodeRevisionId(u32::try_from(id).unwrap())).unwrap();
+          head_model.insert(name(number), id);
+        }
+        Change::Remove(number) => {
+          root = remove(&mut store, root, &name(number)).unwrap();
+          head_model.remove(&name(number));
+        }
+      }
+    }
+    store.committed = store.nodes.len();
+    let head_root = root;
+    let (forward, _) = diff_by_cursor(&store, base_root, head_root, most, step_budget);
+    prop_assert_eq!(forward, model_diff(&base_model, &head_model));
+    let (reverse, _) = diff_by_cursor(&store, head_root, base_root, most, step_budget);
+    prop_assert_eq!(reverse, model_diff(&head_model, &base_model));
+  }
+}
+
 proptest! {
   #![proptest_config(slates_test_seeds::unseeded(ProptestConfig::default()))]
 
