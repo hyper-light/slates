@@ -295,12 +295,92 @@ struct Recent {
   depth: u64,
 }
 
+/// Aggregates representative bytes per object [`Kind`] up to [`DEFLATE_WINDOW_BYTES`] (32 KiB)
+/// before sampling zlib levels `0..LEVELS` into [`Levels`], preventing one tiny or incompressible
+/// initial object from locking in a distorted compression level for the repository.
+#[derive(Default)]
+pub(crate) struct LevelSampler {
+  buffers: BTreeMap<Kind, Vec<u8>>,
+}
+
+impl LevelSampler {
+  /// Appends up to the remaining capacity toward [`DEFLATE_WINDOW_BYTES`] from `sample` for
+  /// `kind`; returns `true` once the accumulated sample has reached [`DEFLATE_WINDOW_BYTES`].
+  pub(crate) fn feed(&mut self, kind: Kind, sample: &[u8]) -> bool {
+    let buf = self.buffers.entry(kind).or_default();
+    let room = DEFLATE_WINDOW_BYTES.saturating_sub(buf.len());
+    if room > 0 && !sample.is_empty() {
+      let take = sample.len().min(room);
+      if let Some(prefix) = sample.get(..take) {
+        buf.extend_from_slice(prefix);
+      }
+    }
+    buf.len() >= DEFLATE_WINDOW_BYTES
+  }
+
+  /// Borrows the accumulated sample bytes for `kind`, if any.
+  fn bytes(&self, kind: Kind) -> Option<&[u8]> {
+    self.buffers.get(&kind).map(Vec::as_slice)
+  }
+
+  /// Removes and returns the accumulated sample buffer for `kind`.
+  fn take(&mut self, kind: Kind) -> Vec<u8> {
+    self.buffers.remove(&kind).unwrap_or_default()
+  }
+
+  /// Drops any buffered sample bytes for `kind`.
+  fn clear_kind(&mut self, kind: Kind) {
+    self.buffers.remove(&kind);
+  }
+
+  /// Drops all buffered sample bytes across every kind.
+  pub(crate) fn clear(&mut self) {
+    self.buffers.clear();
+  }
+}
+
+/// Format: thousandths, matching [`crate::store::learn::Rates::deflate_saved_per_mille`].
+const PER_MILLE: u64 = 1000;
+
+/// Provisional zlib level derived purely from the machine's measured reference corpus (`Rates`) at
+/// the live `exchange` while [`LevelSampler`] aggregates representative bytes up to
+/// [`DEFLATE_WINDOW_BYTES`] (zero hardcoded level literals, R3).
+fn provisional_level(exchange: Exchange) -> u32 {
+  let mut best: Option<(i128, u32)> = None;
+  for trial in 0..LEVELS {
+    let idx = usize::try_from(trial).unwrap_or(0);
+    let ns_per_kib = exchange
+      .rates
+      .deflate_ns_per_kib
+      .get(idx)
+      .copied()
+      .unwrap_or(0);
+    let saved_pm = exchange
+      .rates
+      .deflate_saved_per_mille
+      .get(idx)
+      .copied()
+      .unwrap_or(0);
+    let saved = saved_pm.saturating_mul(super::learn::KIB);
+    let ns = ns_per_kib.saturating_mul(PER_MILLE);
+    let worth = i128::from(saved).saturating_mul(i128::from(exchange.ns));
+    let cost = i128::from(ns).saturating_mul(i128::from(exchange.bytes));
+    let net = worth.saturating_sub(cost);
+    if best.is_none_or(|(value, _)| net > value) {
+      best = Some((net, trial));
+    }
+  }
+  best.map_or(0, |(_, trial)| trial)
+}
+
 /// The incremental encoder (module docs): the earlier entries a delta may name, kept per kind.
 pub(crate) struct Encoder {
   /// Whether a delta names an earlier entry by its offset back, as `ofs-delta` allows, or by id.
   by_offset: bool,
   /// For each kind, the entries a delta may name, the nearest last.
   recent: BTreeMap<Kind, VecDeque<Recent>>,
+  /// Per-kind sample accumulator aggregating up to [`DEFLATE_WINDOW_BYTES`] before sampling levels.
+  sampler: LevelSampler,
 }
 
 impl Encoder {
@@ -309,7 +389,19 @@ impl Encoder {
     Encoder {
       by_offset,
       recent: BTreeMap::new(),
+      sampler: LevelSampler::default(),
     }
+  }
+
+  /// Selects the zlib level for `kind` using this encoder's [`LevelSampler`] to aggregate up to
+  /// [`DEFLATE_WINDOW_BYTES`] before committing `Levels`.
+  pub(crate) fn level_for(
+    &mut self,
+    kind: Kind,
+    sample: &[u8],
+    learning: &mut Learning<'_>,
+  ) -> Result<u32, FragmentRefused> {
+    level(kind, sample, &mut self.sampler, learning)
   }
 
   /// Encodes `object` as the entry beginning `at` bytes into its pack: the entry's bytes, and its
@@ -384,18 +476,19 @@ impl Encoder {
         Ok(Put::More(Vec::new()))
       }
       PutStage::Sample { level } => {
-        let data = putting.data();
-        let cap = window.min(DEFLATE_WINDOW_BYTES).min(data.len());
-        let sample = data.get(..cap).unwrap_or_default();
-        sample_level(putting.object.kind, sample, level, learning)?;
+        let kind = putting.object.kind;
+        let sample = self.sampler.bytes(kind).unwrap_or_else(|| {
+          let data = putting.data();
+          let cap = window.min(DEFLATE_WINDOW_BYTES).min(data.len());
+          data.get(..cap).unwrap_or_default()
+        });
+        sample_level(kind, sample, level, learning)?;
         let next = level.saturating_add(1);
         putting.stage = if next < LEVELS {
           PutStage::Sample { level: next }
         } else {
-          let chosen = learning
-            .levels
-            .level(putting.object.kind, learning.exchange)
-            .unwrap_or(0);
+          self.sampler.clear_kind(kind);
+          let chosen = learning.levels.level(kind, learning.exchange).unwrap_or(0);
           putting.deflating(chosen)?
         };
         Ok(Put::More(Vec::new()))
@@ -405,22 +498,27 @@ impl Encoder {
   }
 
   /// A step of the trials: a step of the current candidate's search, or, with none left, the level
-  /// chosen: the one its kind's levels learned, or, where none is yet (the first object of its kind
-  /// the repository encodes), sampled first. A kind is sampled once (main's ruling, 2026-11-20: an
-  /// object compressed one way, and one input one output), its samples' times the measured rates.
+  /// chosen: the one its kind's levels learned, or, once [`LevelSampler`] has aggregated
+  /// [`DEFLATE_WINDOW_BYTES`] of representative bytes for that kind, sampled into `Levels`; before
+  /// the window fills, uses [`provisional_level`] so one tiny or incompressible object cannot lock
+  /// in a biased level.
   fn trial_step(
-    &self,
+    &mut self,
     putting: &mut Putting,
     learning: &mut Learning<'_>,
     window: usize,
   ) -> Result<(), FragmentRefused> {
     let Some(candidate) = putting.tries.get(putting.trying).copied() else {
-      let learned = learning
-        .levels
-        .level(putting.object.kind, learning.exchange);
-      putting.stage = match learned {
-        Some(level) => putting.deflating(level)?,
-        None => PutStage::Sample { level: 0 },
+      let kind = putting.object.kind;
+      if let Some(level) = learning.levels.level(kind, learning.exchange) {
+        self.sampler.clear_kind(kind);
+        putting.stage = putting.deflating(level)?;
+        return Ok(());
+      }
+      putting.stage = if self.sampler.feed(kind, putting.data()) {
+        PutStage::Sample { level: 0 }
+      } else {
+        putting.deflating(provisional_level(learning.exchange))?
       };
       return Ok(());
     };
@@ -605,9 +703,11 @@ impl Encoder {
     }
   }
 
-  /// Drops every kept window candidate and its block index once no further object will be encoded.
+  /// Drops every kept window candidate, its block index, and buffered level samples once no
+  /// further object will be encoded.
   pub(crate) fn clear_recent(&mut self) {
     self.recent.clear();
+    self.sampler.clear();
   }
 }
 
@@ -649,22 +749,27 @@ fn sample_level(
 }
 
 /// The level to deflate an object of `kind` at whose first bytes are `sample` (A-639: a stream
-/// deflating an object a window at a time): the learned one; with none learned yet, the one its
-/// levels choose once `sample` (capped to one RFC 1951 deflate window) is deflated at every level,
-/// each timed and taught.
+/// deflating an object a window at a time): the learned one; with none learned yet, aggregates
+/// representative bytes into `sampler` up to one RFC 1951 deflate window
+/// ([`DEFLATE_WINDOW_BYTES`], 32 KiB) before sampling all `0..LEVELS` into `learning.levels`,
+/// returning [`provisional_level`] until the representative window fills so one tiny or
+/// incompressible blob cannot bias the repository's level choice.
 pub(crate) fn level(
   kind: Kind,
   sample: &[u8],
+  sampler: &mut LevelSampler,
   learning: &mut Learning<'_>,
 ) -> Result<u32, FragmentRefused> {
   if let Some(level) = learning.levels.level(kind, learning.exchange) {
+    sampler.clear_kind(kind);
     return Ok(level);
   }
-  let bounded = sample
-    .get(..sample.len().min(DEFLATE_WINDOW_BYTES))
-    .unwrap_or(sample);
+  if !sampler.feed(kind, sample) {
+    return Ok(provisional_level(learning.exchange));
+  }
+  let aggregated = sampler.take(kind);
   for trial in 0..LEVELS {
-    sample_level(kind, bounded, trial, learning)?;
+    sample_level(kind, &aggregated, trial, learning)?;
   }
   Ok(learning.levels.level(kind, learning.exchange).unwrap_or(0))
 }
@@ -778,5 +883,88 @@ mod w_perf_probe {
       }
       eprintln!("{line}");
     }
+  }
+}
+
+#[cfg(test)]
+mod w12d_sampling_tests {
+  use super::*;
+  use crate::store::learn::{Exchange, Levels, Rates, Window};
+
+  const TEST_RATES: Rates = Rates {
+    deflate_ns_per_kib: [
+      2_000, 8_000, 9_000, 11_000, 14_000, 17_000, 20_000, 26_000, 40_000, 60_000,
+    ],
+    deflate_saved_per_mille: [0, 520, 540, 560, 580, 590, 600, 605, 608, 610],
+    search_ns_per_kib: 4_000,
+  };
+
+  fn pseudo_random_bytes(count: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(count);
+    let mut state: u64 = 0x517c_c1b7_2722_0a95;
+    for _ in 0..count {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      out.push((state & 0xFF) as u8);
+    }
+    out
+  }
+
+  fn sample_source_bytes() -> Vec<u8> {
+    let mut source = Vec::new();
+    for line in 0..1000u32 {
+      source.extend_from_slice(
+        format!(
+          "fn handler_{line}(input: &[u8]) -> usize {{ input.len() + {} }}\n",
+          line % 17
+        )
+        .as_bytes(),
+      );
+    }
+    source
+  }
+
+  /// W12-D first-blob sampling bias: a tiny 5-byte blob and a 300-byte incompressible blob must
+  /// not prematurely lock `Levels` to zero compression; once aggregated samples reach
+  /// `DEFLATE_WINDOW_BYTES` (32 KiB) of representative source text, a slow WAN exchange selects
+  /// compression (`level > 0`) while a fast loopback exchange selects level `0`.
+  #[test]
+  fn tiny_and_incompressible_initial_blobs_do_not_bias_learned_levels() {
+    let slow_wan = Exchange {
+      ns: 1_000,
+      bytes: 1,
+      rates: TEST_RATES,
+    };
+    let fast_loopback = Exchange {
+      ns: 1,
+      bytes: 10,
+      rates: TEST_RATES,
+    };
+    let mut window = Window::default();
+    let mut levels = Levels::default();
+    let mut sampler = LevelSampler::default();
+    let random_blob = pseudo_random_bytes(300);
+    let source = sample_source_bytes();
+    assert!(source.len() > DEFLATE_WINDOW_BYTES);
+
+    let mut learning = Learning {
+      window: &mut window,
+      levels: &mut levels,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let l1 = level(Kind::Blob, b"v1.0\n", &mut sampler, &mut learning).expect("tiny blob");
+    assert!(!learning.levels.has_kind(Kind::Blob));
+    assert!(l1 > 0, "slow WAN provisional level compresses: {l1}");
+
+    let l2 = level(Kind::Blob, &random_blob, &mut sampler, &mut learning).expect("random blob");
+    assert!(!learning.levels.has_kind(Kind::Blob));
+    assert!(l2 > 0, "slow WAN provisional level compresses: {l2}");
+
+    let l3 = level(Kind::Blob, &source, &mut sampler, &mut learning).expect("source blob");
+    assert!(learning.levels.has_kind(Kind::Blob));
+    assert!(l3 > 0, "slow WAN learned level must compress source: {l3}");
+    assert_eq!(learning.levels.level(Kind::Blob, fast_loopback), Some(0));
   }
 }

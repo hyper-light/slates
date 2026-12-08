@@ -169,6 +169,40 @@ pub(crate) trait StoreLender {
     false
   }
 
+  /// Prepares pack windows ahead of the next live turn (A-864 / W12-D): defaults to the
+  /// backward-compatible [`Self::pack_reads`] + [`Self::read_ahead`] sequence so non-shard test
+  /// lenders and SSH callers keep identical behavior, while [`crate::vcs_store::upload::ShardStores`]
+  /// uses a bounded pipelined prefetch queue (`DirectPack` bypass on Path A, overlapped read-ahead
+  /// on Path B).
+  async fn prepare_pack_turn(
+    &mut self,
+    pack: &mut <Self::Packs as PackSource>::Pack,
+    resident: &mut Resident,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+  ) {
+    let reads = Self::pack_reads(pack);
+    if reads.next.is_none() && reads.stopped.is_none() {
+      return;
+    }
+    self.read_ahead(reads, resident).await;
+  }
+
+  /// Reconciles consumed Path A bypass buffers and kicks off the next bounded batch of
+  /// `StoreHandle::piece` prefetch reads BEFORE returning framed wire bytes for TCP write, so disk
+  /// reads overlap with network transmission. No-op by default.
+  async fn kick_pack_prefetch(
+    &mut self,
+    _pack: &<Self::Packs as PackSource>::Pack,
+    _resident: &Resident,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+    _more: bool,
+  ) {
+  }
+
+  /// Drops all in-flight prefetch futures and returns charged shard admission room when a live
+  /// reply completes or the connection drops mid-flight. No-op by default.
+  fn release_pack_prefetch(&mut self, _prefetch: &mut crate::vcs_store::upload::PackPrefetch) {}
+
   /// Brings back, before an answer's next turn, the let-go window its last turn stopped at and those its next turn
   /// reads first (A-864 piece 2). Nothing by default.
   async fn read_ahead(&mut self, _reads: PackReads, _resident: &mut Resident) {}
@@ -658,6 +692,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       room_patience_ns: self.room_patience_ns,
       pacing: crate::vcs_store::upload::Pacing::default(),
       resident: Resident::new(),
+      prefetch: crate::vcs_store::upload::PackPrefetch::default(),
       reading: crate::vcs_store::read_through::Reading::default(),
       last_away: None,
       fetch_turn: None,
@@ -737,6 +772,9 @@ pub(crate) struct Upload<L: StoreLender> {
   pacing: crate::vcs_store::upload::Pacing,
   /// The windows its answer brought back and has not let go (A-864 piece 3).
   resident: Resident,
+  /// Bounded pipelined `Away`-window prefetch queue overlapping `StoreHandle` piece reads with TCP
+  /// writes across Path A (`DirectPack` bypass) and Path B (`Order`/`Loose` read-ahead).
+  prefetch: crate::vcs_store::upload::PackPrefetch,
   /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
   /// `reply` turn reads it (`vcs_store::read_through::Reading`).
   reading: crate::vcs_store::read_through::Reading,
@@ -762,13 +800,14 @@ impl<L: StoreLender> Exchange for Upload<L> {
     self.fetch_turn = None;
   }
 
-  /// A write of the answer (A-859 part A): learned into the shard's link price once a write of it has waited for the
-  /// peer; an advertisement's teaches nothing, its bytes too few to fill a socket.
+  /// A write of the answer (A-859 part A / W12-D): preserves A-859's `Sent::waited` guard for
+  /// initial socket-buffer fills (`<= 1 MiB`) and allows unblocked writes past `1 MiB` drained to
+  /// warm the shard's link price on fast loopback links; an advertisement's teaches nothing.
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
     if self.advertise || self.answer.is_none() {
       return;
     }
-    if let Some(taught) = self.pacing.sent(sent) {
+    if let Some(taught) = self.pacing.sent_or_drained(sent) {
       self.lender.paced(taught);
     }
   }
@@ -1191,19 +1230,19 @@ impl<L: StoreLender> Upload<L> {
       repository,
       admission,
       answer,
-      pack_capture,
       generation,
       keepalive_ns,
-      last_written_ns,
       resident,
+      prefetch,
       reading,
-      last_away,
       ..
     } = self;
     let Some(made) = answer.as_mut() else {
       return Err(Failed(Status::INTERNAL_SERVER_ERROR));
     };
-    read_ahead_of(lender, made, resident).await;
+    if let Some(pack) = made.pack_source_mut() {
+      lender.prepare_pack_turn(pack, resident, prefetch).await;
+    }
     let before = out.len();
     let streaming_pack = made.pack_source().is_some();
     let start = slates_rt::futures::now_ns();
@@ -1226,33 +1265,20 @@ impl<L: StoreLender> Upload<L> {
     }
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     reading.read();
-    let now = slates_rt::futures::now_ns();
-    // Tee only raw framed wire bytes written by `step_within_quantum` before any keepalive probe.
-    if let Some(capture) = pack_capture.as_mut()
-      && let Some(fresh) = out.get(before..)
-    {
-      capture.append(fresh);
+    if let Some(pack) = made.pack_source() {
+      lender
+        .kick_pack_prefetch(pack, resident, prefetch, written == Written::More)
+        .await;
     }
-    if let Some(held) = generation.as_ref() {
-      lender.wrote(
-        held,
-        u64::try_from(out.len().saturating_sub(before)).unwrap_or(u64::MAX),
-      );
-    }
-    if out.len() > before {
-      *last_away = None;
-    }
-    if out.len() > before
-      || (now.saturating_sub(*last_written_ns) >= *keepalive_ns && made.write_keepalive(out))
-    {
-      *last_written_ns = now;
-    }
-    if made.held().is_some() {
+    let held_room = made.held().is_some();
+    let held_away = made.held_away();
+    self.record_live_turn_output(out, before);
+    if held_room {
       drop(foreground);
       self.wait_for_room().await?;
       return Ok(true);
     }
-    if let Some(waited) = made.held_away() {
+    if let Some(waited) = held_away {
       self.read_through_held(waited).await?;
       return Ok(true);
     }
@@ -1260,6 +1286,36 @@ impl<L: StoreLender> Upload<L> {
       self.finish_live_reply();
     }
     Ok(written == Written::More)
+  }
+
+  /// Tees raw framed wire bytes from one live turn into `pack_capture`, accounts written bytes on
+  /// `generation`, clears stale `last_away` state, and emits a keepalive packet when idle past
+  /// `keepalive_ns`.
+  fn record_live_turn_output(&mut self, out: &mut Vec<u8>, before: usize) {
+    let now = slates_rt::futures::now_ns();
+    // Tee only raw framed wire bytes written by `step_within_quantum` before any keepalive probe.
+    if let Some(capture) = self.pack_capture.as_mut()
+      && let Some(fresh) = out.get(before..)
+    {
+      capture.append(fresh);
+    }
+    if let Some(held) = self.generation.as_ref() {
+      self.lender.wrote(
+        held,
+        u64::try_from(out.len().saturating_sub(before)).unwrap_or(u64::MAX),
+      );
+    }
+    if out.len() > before {
+      self.last_away = None;
+    }
+    let wrote_keepalive = now.saturating_sub(self.last_written_ns) >= self.keepalive_ns
+      && self
+        .answer
+        .as_mut()
+        .is_some_and(|made| made.write_keepalive(out));
+    if out.len() > before || wrote_keepalive {
+      self.last_written_ns = now;
+    }
   }
 
   /// Releases buffers, settles pack cache capture, drops generation/fetch holds, and logs any
@@ -1272,6 +1328,7 @@ impl<L: StoreLender> Upload<L> {
       &mut self.request,
       &mut self.charged_request,
     );
+    self.lender.release_pack_prefetch(&mut self.prefetch);
     self.lender.let_go_finished(
       self.repository,
       &mut self.resident,
@@ -1334,22 +1391,6 @@ fn step_within_quantum<L: StoreLender>(
     if elapsed >= quantum && (slates_rt::futures::others_waiting() || elapsed >= ceiling) {
       return written;
     }
-  }
-}
-
-/// Before an answer's next turn (A-864 pieces 2 and 3): the windows its pack reads next brought back first, off the
-/// turn, so the turn never meets one let go; those its cursor has passed let go again inside `lender.read_ahead`.
-async fn read_ahead_of<L: StoreLender>(
-  lender: &mut L,
-  made: &Answer<<L::Packs as PackSource>::Pack>,
-  resident: &mut Resident,
-) {
-  if let Some(pack) = made.pack_source() {
-    let reads = L::pack_reads(pack);
-    if reads.next.is_none() && reads.stopped.is_none() {
-      return;
-    }
-    lender.read_ahead(reads, resident).await;
   }
 }
 
@@ -1468,6 +1509,7 @@ pub(crate) fn release_request_buffer<L: StoreLender>(
 impl<L: StoreLender> Drop for Upload<L> {
   fn drop(&mut self) {
     self.reading.read();
+    self.lender.release_pack_prefetch(&mut self.prefetch);
     release_request_buffer(
       &mut self.lender,
       &mut self.request,

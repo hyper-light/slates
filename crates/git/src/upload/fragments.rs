@@ -119,6 +119,21 @@ impl Answered for Planned {
   }
 }
 
+/// A plain-BLAKE3-verified raw window of an `Away` packfile supplied by the streaming driver for
+/// `Stage::DirectPack` (Path A bypass), skipping `ContentStore` insert/evict churn while
+/// preserving cryptographic verification against `ContentStore::window_holding`.
+#[derive(Debug)]
+pub struct DirectWindow {
+  /// The pack root content id (`PackPlan::direct_pack`).
+  pub pack: slates_vcs::ContentId,
+  /// Total byte length of the packfile.
+  pub len: u64,
+  /// Zero-based window index (`offset / store.window()`).
+  pub index: u64,
+  /// Non-forgeable plain-BLAKE3 verified window bytes (`HashedWindowBuilder::finish`).
+  pub hashed: slates_vcs::Hashed<Vec<u8>>,
+}
+
 /// A pack A-639's stream is writing: the stream, and what its last turn wrote that the answer has not taken.
 pub struct Streamed {
   /// The stream.
@@ -153,6 +168,44 @@ impl Streamed {
     Option<crate::store::packed::Waited>,
   ) {
     (self.upload.reading_next(), self.upload.waiting())
+  }
+
+  /// Returns the current `Stage::DirectPack` cursor `(pack, len, offset)` while verbatim pack
+  /// bytes remain, even before any `Away` stop has occurred.
+  pub fn direct_pack_cursor(&self) -> Option<crate::store::packed::Waited> {
+    self.upload.direct_pack_cursor()
+  }
+
+  /// Queues a BLAKE3-verified `Away` pack window for Path A `DirectPack` bypass without inserting
+  /// it into `ContentStore`.
+  pub fn supply_direct_window(&mut self, window: DirectWindow) {
+    self.upload.supply_direct_window(window);
+  }
+
+  /// Marks an unrecoverable `DirectPack` bypass integrity failure so the next turn refuses with
+  /// `StoreRefused::FragmentUnreadable`.
+  pub fn reject_direct_window(&mut self) {
+    self.upload.reject_direct_window();
+  }
+
+  /// Total bytes currently held by queued [`DirectWindow`] buffers awaiting consumption.
+  pub fn direct_window_queued_bytes(&self) -> u64 {
+    self.upload.direct_window_queued_bytes()
+  }
+
+  /// Returns the next `DirectPack` window index after any already-queued [`DirectWindow`]s.
+  pub fn direct_window_next_index(&self, store_window: usize) -> Option<u64> {
+    self.upload.direct_window_next_index(store_window)
+  }
+
+  /// Returns up to `max_windows` distinct upcoming pack windows in exact read order for pipelined
+  /// prefetch across Path A (`DirectPack`) and Path B (`Loose`/`Copy`/`Checking`).
+  pub fn upcoming_pack_windows(
+    &self,
+    store: &slates_vcs::ContentStore,
+    max_windows: usize,
+  ) -> Vec<crate::store::packed::Waited> {
+    self.upload.upcoming_pack_windows(store, max_windows)
   }
 }
 
@@ -202,7 +255,7 @@ impl PackSource for Fragments<'_> {
       };
       let progress = pack
         .upload
-        .advance(
+        .advance_into_vec(
           served.repository,
           served.store,
           turn,

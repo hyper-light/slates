@@ -492,35 +492,94 @@ async fn read_window_bytes(
   ))
 }
 
-/// [`bring_back`], naming the window it brought back, its bytes and its reader's pin; none where it is back already. A
-/// window brought back is cached by the repository whose git store holds its pack, within its grant
-/// (`vcs_share::read_backs`), pinned first so no let-go there takes it before its reader reads it (module docs, "Held
-/// until read").
-pub(crate) async fn bring_back_window(
+/// Metadata required to read one `Away` pack window directly from `slates-store` off the shard's
+/// step and verify its `HashedWindowBuilder` BLAKE3 digest against `expected_window`.
+#[derive(Clone)]
+pub(crate) struct AwayWindowSpec {
+  /// Node store handle (`ShardState::vcs_disk`).
+  pub(crate) disk: slates_store::owner::StoreHandle,
+  /// Pack root `ContentId` (`Waited::pack`).
+  pub(crate) pack: slates_vcs::ContentId,
+  /// Pack plain-BLAKE3 object identity in `slates-store` (`ContentStore::object_identity`).
+  pub(crate) identity: slates_vcs::ContentId,
+  /// Total pack length in bytes (`Waited::len`).
+  pub(crate) total_len: u64,
+  /// Zero-based window index (`start / window_bytes`).
+  pub(crate) index: u64,
+  /// Expected plain-BLAKE3 window identity (`ContentStore::window_holding` / `object_layout`).
+  pub(crate) expected_window: slates_vcs::ContentId,
+  /// Byte offset of this window within the pack.
+  pub(crate) start: u64,
+  /// Byte length of this window (`<= window_bytes`).
+  pub(crate) len: u64,
+  /// Content store window size in bytes.
+  pub(crate) window_bytes: usize,
+}
+
+/// Resolves [`AwayWindowSpec`] for `waited` on `state`'s shard when the window is currently `Away`.
+pub(crate) fn away_window_spec(
+  state: &crate::state::ShardState,
   waited: Waited,
-) -> Result<Option<BroughtWindow>, ReadThroughRefused> {
-  let pack = waited.pack;
-  let found = with_state(|state| {
-    let disk = state.vcs_disk.clone().ok_or(ReadThroughRefused::NoDisk)?;
-    let content = state
-      .vcs_stores
-      .content()
-      .ok_or(ReadThroughRefused::NoStore)?;
-    let away = content.away_window(&waited.pack, waited.len, waited.offset);
-    Ok(away.map(|window| {
-      (
-        disk,
-        content.object_identity(&waited.pack),
-        content.window(),
-        window,
-      )
-    }))
-  })
-  .ok_or(ReadThroughRefused::NoStore)??;
-  let Some((disk, identity, window_bytes, (window, start, len))) = found else {
+) -> Result<Option<AwayWindowSpec>, ReadThroughRefused> {
+  let disk = state.vcs_disk.clone().ok_or(ReadThroughRefused::NoDisk)?;
+  let content = state
+    .vcs_stores
+    .content()
+    .ok_or(ReadThroughRefused::NoStore)?;
+  let Some((expected_window, start, len)) =
+    content.away_window(&waited.pack, waited.len, waited.offset)
+  else {
     return Ok(None);
   };
-  let bytes = read_window_bytes(&disk, (identity, waited.len), (start, len), window_bytes).await?;
+  let window_bytes = content.window();
+  let step = u64::try_from(window_bytes).unwrap_or(1).max(1);
+  let index = start.checked_div(step).unwrap_or(0);
+  Ok(Some(AwayWindowSpec {
+    disk,
+    pack: waited.pack,
+    identity: content.object_identity(&waited.pack),
+    total_len: waited.len,
+    index,
+    expected_window,
+    start,
+    len,
+    window_bytes,
+  }))
+}
+
+/// Reads `[spec.start, spec.start + spec.len)` from `spec.disk`, streaming `PIECE_BYTES` chunks
+/// directly into [`slates_vcs::content::HashedWindowBuilder`], and verifies that the finalized
+/// plain BLAKE3 digest and length equal `spec.expected_window` and `spec.len`.
+pub(crate) async fn read_verified_window(
+  spec: AwayWindowSpec,
+) -> Result<slates_vcs::Hashed<Vec<u8>>, ReadThroughRefused> {
+  let hashed = read_window_bytes(
+    &spec.disk,
+    (spec.identity, spec.total_len),
+    (spec.start, spec.len),
+    spec.window_bytes,
+  )
+  .await?;
+  let expected_len = usize::try_from(spec.len)
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::NotHeld))?;
+  if hashed.bytes().len() != expected_len || hashed.identity() != spec.expected_window {
+    return Err(ReadThroughRefused::Refused(
+      slates_vcs::ContentRefused::NotHeld,
+    ));
+  }
+  Ok(hashed)
+}
+
+/// Installs an already-BLAKE3-verified [`slates_vcs::Hashed<Vec<u8>>`] window into the shard's
+/// [`slates_vcs::ContentStore`] with zero disk or IPC wait, pinning it before accounting against
+/// `vcs_share::read_backs` (module docs, "Held until read").
+pub(crate) fn install_brought_window(
+  pack: slates_vcs::ContentId,
+  window: slates_vcs::ContentId,
+  bytes: &slates_vcs::Hashed<Vec<u8>>,
+) -> Result<Option<BroughtWindow>, ReadThroughRefused> {
+  let len = u64::try_from(bytes.bytes().len())
+    .map_err(|_| ReadThroughRefused::Refused(slates_vcs::ContentRefused::CountExhausted))?;
   with_state(|state| {
     let put = crate::vcs_store::within_budget(state, len, |stores| {
       let content = stores.content_mut().ok_or(ReadThroughRefused::NoStore)?;
@@ -555,6 +614,24 @@ pub(crate) async fn bring_back_window(
     }))
   })
   .ok_or(ReadThroughRefused::NoStore)?
+}
+
+/// [`bring_back`], naming the window it brought back, its bytes and its reader's pin; none where it is back already. A
+/// window brought back is cached by the repository whose git store holds its pack, within its grant
+/// (`vcs_share::read_backs`), pinned first so no let-go there takes it before its reader reads it (module docs, "Held
+/// until read").
+pub(crate) async fn bring_back_window(
+  waited: Waited,
+) -> Result<Option<BroughtWindow>, ReadThroughRefused> {
+  let Some(spec) =
+    with_state(|state| away_window_spec(state, waited)).ok_or(ReadThroughRefused::NoStore)??
+  else {
+    return Ok(None);
+  };
+  let pack = spec.pack;
+  let window = spec.expected_window;
+  let bytes = read_verified_window(spec).await?;
+  install_brought_window(pack, window, &bytes)
 }
 
 #[cfg(test)]
@@ -1297,5 +1374,78 @@ mod tests {
     assert_eq!(super::piece_pipeline_bound(step), 1);
     assert_eq!(super::piece_pipeline_bound(step * 4), 4);
     assert_eq!(super::piece_pipeline_bound(step * (cap + 8)), cap);
+  }
+
+  /// W12-D hostile-input integrity test: `read_verified_window` assembles 4 x 64 KiB pieces into
+  /// `HashedWindowBuilder` and rejects a 1-byte digest mismatch against `expected_window` with
+  /// exact `ReadThroughRefused::Refused(ContentRefused::NotHeld)`.
+  #[test]
+  fn read_verified_window_rejects_one_byte_digest_mismatch() {
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::git_push::tests::git_repository_on(&daemon, "verify-window");
+    let (sent, got) = std::sync::mpsc::channel();
+    let (disk, header, parts, (window, bytes, len, root)) =
+      crate::daemon::observe_first(&daemon, |state| {
+        let window = state
+          .vcs_stores
+          .content()
+          .map_or(1 << 18, slates_vcs::ContentStore::window);
+        let bytes: Vec<u8> = (0..2 * window + 123)
+          .map(|at| u8::try_from((at * 19 + 7) % 251).unwrap())
+          .collect();
+        let len = u64::try_from(bytes.len()).unwrap();
+        let root = crate::vcs_store::within_budget(state, len, |stores| {
+          stores.content_mut().unwrap().put_object(&bytes).unwrap()
+        });
+        let (header, parts) = payload_changeset(9, bytes.clone());
+        (
+          state.vcs_disk.clone().unwrap(),
+          header,
+          parts,
+          (window, bytes, len, root),
+        )
+      });
+    assert!(crate::test_store::land_blocking(disk, header, parts));
+    crate::daemon::observe_first(&daemon, move |state| {
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let content = stores.content_mut().unwrap();
+        for id in bytes.chunks(window).map(ContentId::of) {
+          assert!(content.mark_landed(&id) && content.let_go(&id).is_ok());
+        }
+      });
+      let waited = Waited {
+        pack: root,
+        len,
+        offset: u64::try_from(window).unwrap(),
+      };
+      let spec = super::away_window_spec(state, waited)
+        .expect("spec ok")
+        .expect("window is away");
+      let mut corrupt_bytes = bytes[window..2 * window].to_vec();
+      corrupt_bytes[77] ^= 0x01;
+      let mut corrupt_spec = spec.clone();
+      corrupt_spec.expected_window = ContentId::of(&corrupt_bytes);
+      let expected_bytes = bytes[window..2 * window].to_vec();
+      let task = slates_rt::futures::spawn(async move {
+        let good = super::read_verified_window(spec).await;
+        let bad = super::read_verified_window(corrupt_spec).await;
+        let _ = sent.send((
+          good.map(|h| h.into_bytes() == expected_bytes),
+          bad.map(|_| ()),
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (good, bad) = got.recv().expect("verified window answered");
+    daemon.stop();
+    assert_eq!(good, Ok(true), "clean Away window verifies byte-for-byte");
+    assert_eq!(
+      bad,
+      Err(super::ReadThroughRefused::Refused(
+        slates_vcs::ContentRefused::NotHeld
+      )),
+      "1-byte mismatch must reject with ContentRefused::NotHeld"
+    );
   }
 }

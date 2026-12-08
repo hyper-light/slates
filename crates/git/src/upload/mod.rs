@@ -76,7 +76,7 @@ mod v0;
 mod visibility;
 
 pub use answer::{Answer, Written};
-pub use fragments::{Fragments, Planned, Streamed};
+pub use fragments::{DirectWindow, Fragments, Planned, Streamed};
 
 /// Format: the name this server gives itself in `agent`, under every protocol version, its crate's version after it;
 /// receive-pack advertises the same (A-654).

@@ -984,6 +984,12 @@ impl<K> Answer<K> {
     self.pack.as_ref().map(|pack| &pack.source)
   }
 
+  /// Mutable access to the pack's source for an answer that carries a pack, allowing drivers to
+  /// supply BLAKE3-verified read-through bypass windows before stepping [`Self::write_within`].
+  pub fn pack_source_mut(&mut self) -> Option<&mut K> {
+    self.pack.as_mut().map(|pack| &mut pack.source)
+  }
+
   /// Why the exchange was refused, if it was: the answer then carries the words the client is told.
   pub fn refusal(&self) -> Option<&Refusal> {
     self.refusal.as_ref()

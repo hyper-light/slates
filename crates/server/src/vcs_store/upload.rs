@@ -172,6 +172,47 @@ impl StoreLender for ShardStores {
     pack.is_waiting()
   }
 
+  async fn prepare_pack_turn(
+    &mut self,
+    pack: &mut Streamed,
+    resident: &mut crate::vcs_http::git::upload::Resident,
+    prefetch: &mut PackPrefetch,
+  ) {
+    let _foreground = super::foreground_turn();
+    if let Some(cursor) = pack.direct_pack_cursor() {
+      prepare_direct_pack_turn(pack, resident, prefetch, cursor).await;
+      return;
+    }
+    let reads = Self::pack_reads(pack);
+    if reads.next.is_none() && reads.stopped.is_none() {
+      return;
+    }
+    prepare_path_b_turn(reads, resident, prefetch).await;
+  }
+
+  async fn kick_pack_prefetch(
+    &mut self,
+    pack: &Streamed,
+    resident: &crate::vcs_http::git::upload::Resident,
+    prefetch: &mut PackPrefetch,
+    more: bool,
+  ) {
+    prefetch.reconcile_handed(pack.direct_window_queued_bytes());
+    if !more {
+      return;
+    }
+    let _foreground = super::foreground_turn();
+    if let Some(cursor) = pack.direct_pack_cursor() {
+      kick_direct_pack_prefetch(pack, prefetch, cursor).await;
+      return;
+    }
+    kick_path_b_prefetch(pack, resident, prefetch).await;
+  }
+
+  fn release_pack_prefetch(&mut self, prefetch: &mut PackPrefetch) {
+    prefetch.clear();
+  }
+
   async fn read_ahead(
     &mut self,
     reads: crate::vcs_http::git::upload::PackReads,
@@ -428,6 +469,802 @@ pub(crate) const AHEAD_BROUGHT: &str = "vcs_store.git_resident.ahead_brought";
 /// Counter: windows a fetch's turn stopped at, let go, and brought back before its next (A-864 piece 2). Format: a
 /// counter name.
 pub(crate) const STOPPED_BROUGHT: &str = "vcs_store.git_resident.stopped_brought";
+
+/// Counter: pack windows whose `StoreHandle::piece` read-through was already launched asynchronously
+/// in [`PackPrefetch`] before a prior turn's TCP write (Path A & Path B overlap non-vacuity).
+/// Format: a counter name.
+pub(crate) const PREFETCH_OVERLAP_HITS: &str = "vcs_store.git_resident.prefetch_overlap_hits";
+
+/// Derived: maximum number of `Away` content windows kept in flight in [`PackPrefetch`]: one
+/// cooperative copy slice's windows (`copy_slice_bytes / window`), floored at two look-ahead
+/// batches (`2 * LOOK_AHEAD_WINDOWS = 4`), capped by [`slates_archive::format::CHUNK_PAGES`], and
+/// bounded by the shard's remaining admission room (`room_bytes / window`, R3).
+pub(crate) fn prefetch_pipeline_depth(
+  copy_slice_bytes: u64,
+  window_bytes: usize,
+  room_bytes: u64,
+) -> usize {
+  let window = to_u64(window_bytes).max(1);
+  let slice_windows =
+    usize::try_from(copy_slice_bytes.checked_div(window).unwrap_or(0)).unwrap_or(usize::MAX);
+  let floor = usize::try_from(LOOK_AHEAD_WINDOWS.saturating_mul(2))
+    .unwrap_or(1)
+    .max(1);
+  let cap = usize::try_from(slates_archive::format::CHUNK_PAGES)
+    .unwrap_or(floor)
+    .max(floor);
+  let target = slates_machine::derived!(
+    slice_windows.max(floor).min(cap),
+    "min(max(copy_slice_bytes / window, 2 * LOOK_AHEAD_WINDOWS), CHUNK_PAGES)",
+    [
+      "DaemonConfig::copy_slice_bytes",
+      "ContentStore::window",
+      "LOOK_AHEAD_WINDOWS",
+      "slates_archive::format::CHUNK_PAGES"
+    ]
+  )
+  .get();
+  let admitted = usize::try_from(room_bytes.checked_div(window).unwrap_or(0)).unwrap_or(usize::MAX);
+  target.min(admitted)
+}
+
+/// Reads the shard's live `(window_bytes, pipeline_depth)` for [`PackPrefetch`].
+fn shard_prefetch_params(already_held: u64) -> Option<(usize, usize)> {
+  crate::state::with_state(|state| {
+    let content = state.vcs_stores.content()?;
+    let window_bytes = content.window();
+    let room = state.store.budget.admittable().saturating_add(already_held);
+    let depth = prefetch_pipeline_depth(state.config.copy_slice_bytes(), window_bytes, room);
+    Some((window_bytes, depth))
+  })
+  .flatten()
+}
+
+/// Charges `bytes` for a speculative prefetch buffer against the shard's live `ShardBudget`.
+fn charge_prefetch_budget(bytes: u64) -> bool {
+  if bytes == 0 {
+    return true;
+  }
+  matches!(
+    crate::state::with_state_counted(|state| state.store.grow(bytes)),
+    Some(Ok(_))
+  )
+}
+
+/// Releases `bytes` previously charged by [`charge_prefetch_budget`] back to `ShardBudget`.
+fn release_prefetch_budget(bytes: u64) {
+  if bytes == 0 {
+    return;
+  }
+  let _ = crate::state::with_state_counted(|state| {
+    state
+      .store
+      .budget
+      .release(slates_mem::budget::Reservation { bytes });
+  });
+}
+
+/// Type alias for an in-flight BLAKE3-verified window read-through future.
+type VerifiedWindowFuture = core::pin::Pin<
+  Box<
+    dyn core::future::Future<
+        Output = Result<slates_vcs::Hashed<Vec<u8>>, super::read_through::ReadThroughRefused>,
+      > + Send,
+  >,
+>;
+
+/// Lifecycle state of one slot inside [`PackPrefetch`].
+enum PrefetchSlotState {
+  /// `StoreHandle::piece` futures are in flight assembling and BLAKE3-verifying this window.
+  InFlight(VerifiedWindowFuture),
+  /// Window bytes arrived and passed `HashedWindowBuilder` BLAKE3 digest verification.
+  Ready(slates_vcs::Hashed<Vec<u8>>),
+  /// Read-through or BLAKE3 digest verification failed.
+  Failed(super::read_through::ReadThroughRefused),
+}
+
+/// One in-flight or completed `Away` window tracked by [`PackPrefetch`].
+struct PrefetchSlot {
+  pack: slates_vcs::ContentId,
+  total_len: u64,
+  index: u64,
+  charged: u64,
+  /// `true` when launched during a prior turn's post-step kick before TCP write.
+  overlapped: bool,
+  state: PrefetchSlotState,
+}
+
+/// Cached `ContentStore::object_layout` for a single `DirectPack` packfile so expected window
+/// identities are resolved in O(1) per window without re-walking the window list tree.
+struct CachedPackLayout {
+  pack: slates_vcs::ContentId,
+  identity: slates_vcs::ContentId,
+  total_len: u64,
+  window_bytes: usize,
+  windows: Vec<(slates_vcs::ContentId, u64)>,
+  charged: u64,
+}
+
+/// Bounded pipelined `Away`-window prefetch queue shared by Path A (`DirectPack` bypass) and
+/// Path B (`Order`/`Loose` read-ahead), overlapping `StoreHandle::piece` reads with TCP writes
+/// while charging every speculative buffer to `ShardBudget` and releasing 100% on completion or
+/// client disconnect (`Drop`).
+#[derive(Default)]
+pub(crate) struct PackPrefetch {
+  slots: Vec<PrefetchSlot>,
+  layout: Option<CachedPackLayout>,
+  handed_bytes: u64,
+  charged_bytes: u64,
+}
+
+impl Drop for PackPrefetch {
+  fn drop(&mut self) {
+    self.slots.clear();
+    self.layout = None;
+    self.handed_bytes = 0;
+    self.release_all_charged();
+  }
+}
+
+impl PackPrefetch {
+  /// Drops all in-flight futures and cached layout, returning 100% of `charged_bytes` to
+  /// `ShardBudget`.
+  pub(crate) fn clear(&mut self) {
+    self.slots.clear();
+    self.layout = None;
+    self.handed_bytes = 0;
+    self.release_all_charged();
+  }
+
+  fn release_all_charged(&mut self) {
+    let bytes = core::mem::take(&mut self.charged_bytes);
+    release_prefetch_budget(bytes);
+  }
+
+  fn charge(&mut self, bytes: u64) -> bool {
+    if !charge_prefetch_budget(bytes) {
+      return false;
+    }
+    self.charged_bytes = self.charged_bytes.saturating_add(bytes);
+    true
+  }
+
+  fn release(&mut self, bytes: u64) {
+    let release = bytes.min(self.charged_bytes);
+    self.charged_bytes = self.charged_bytes.saturating_sub(release);
+    release_prefetch_budget(release);
+  }
+
+  /// Releases the budget for any `DirectWindow`s consumed during `step_within_quantum`.
+  fn reconcile_handed(&mut self, still_queued: u64) {
+    let consumed = self.handed_bytes.saturating_sub(still_queued);
+    if consumed > 0 {
+      self.handed_bytes = still_queued;
+      self.release(consumed);
+    }
+  }
+
+  /// Polls every `InFlight` slot once with `cx` without blocking, transitioning completed slots to
+  /// `Ready` or `Failed`.
+  fn poll_nonblocking(&mut self, cx: &mut core::task::Context<'_>) {
+    for slot in &mut self.slots {
+      let PrefetchSlotState::InFlight(fut) = &mut slot.state else {
+        continue;
+      };
+      if let core::task::Poll::Ready(res) = fut.as_mut().poll(cx) {
+        slot.state = match res {
+          Ok(hashed) => PrefetchSlotState::Ready(hashed),
+          Err(err) => PrefetchSlotState::Failed(err),
+        };
+      }
+    }
+  }
+
+  /// Runs a single non-blocking poll pass using the calling shard task's real waker so every
+  /// newly queued `StoreHandle::piece` request enters the store owner's inbox immediately.
+  async fn poll_once(&mut self) {
+    if !self
+      .slots
+      .iter()
+      .any(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)))
+    {
+      return;
+    }
+    core::future::poll_fn(|cx| {
+      self.poll_nonblocking(cx);
+      core::task::Poll::Ready(())
+    })
+    .await;
+  }
+
+  fn find_slot(&self, pack: slates_vcs::ContentId, index: u64) -> Option<usize> {
+    self
+      .slots
+      .iter()
+      .position(|slot| slot.pack == pack && slot.index == index)
+  }
+
+  fn take_slot(&mut self, idx: usize) -> PrefetchSlot {
+    self.slots.swap_remove(idx)
+  }
+
+  /// Drops any slot whose `(pack, index)` is absent from `keep` and releases its `ShardBudget`.
+  fn prune_outside(&mut self, keep: &[(slates_vcs::ContentId, u64)]) {
+    let mut freed = 0_u64;
+    self.slots.retain(|slot| {
+      let kept = keep
+        .iter()
+        .any(|&(pack, index)| pack == slot.pack && index == slot.index);
+      if !kept {
+        freed = freed.saturating_add(slot.charged);
+      }
+      kept
+    });
+    if freed > 0 {
+      self.release(freed);
+    }
+  }
+
+  /// Caches `ContentStore::object_layout(&pack)` once per `DirectPack` stream when budget allows.
+  fn ensure_layout(&mut self, pack: slates_vcs::ContentId, total_len: u64) {
+    if self
+      .layout
+      .as_ref()
+      .is_some_and(|l| l.pack == pack && l.total_len == total_len)
+    {
+      return;
+    }
+    if let Some(old) = self.layout.take() {
+      self.release(old.charged);
+    }
+    let resolved = crate::state::with_state(|state| {
+      let content = state.vcs_stores.content()?;
+      let windows = content.object_layout(&pack);
+      let identity = content.object_identity(&pack);
+      Some((identity, content.window(), windows))
+    })
+    .flatten();
+    let Some((identity, window_bytes, windows)) = resolved else {
+      return;
+    };
+    let charged = to_u64(
+      windows
+        .len()
+        .saturating_mul(core::mem::size_of::<(slates_vcs::ContentId, u64)>()),
+    );
+    if !self.charge(charged) {
+      return;
+    }
+    self.layout = Some(CachedPackLayout {
+      pack,
+      identity,
+      total_len,
+      window_bytes,
+      windows,
+      charged,
+    });
+  }
+
+  /// Resolves an `AwayWindowSpec` for `(pack, total_len, index)` using cached `object_layout`
+  /// when available, returning `None` if the window is currently resident in `ContentStore`.
+  fn direct_spec(
+    &self,
+    pack: slates_vcs::ContentId,
+    total_len: u64,
+    index: u64,
+  ) -> Option<super::read_through::AwayWindowSpec> {
+    if let Some(layout) = self
+      .layout
+      .as_ref()
+      .filter(|l| l.pack == pack && l.total_len == total_len)
+    {
+      let idx = usize::try_from(index).ok()?;
+      let &(expected_window, start) = layout.windows.get(idx)?;
+      let disk = crate::state::with_state(|state| {
+        let content = state.vcs_stores.content()?;
+        content
+          .is_away(&expected_window)
+          .then(|| state.vcs_disk.clone())
+          .flatten()
+      })
+      .flatten()?;
+      let win = to_u64(layout.window_bytes).max(1);
+      let len = total_len.saturating_sub(start).min(win);
+      return Some(super::read_through::AwayWindowSpec {
+        disk,
+        pack,
+        identity: layout.identity,
+        total_len,
+        index,
+        expected_window,
+        start,
+        len,
+        window_bytes: layout.window_bytes,
+      });
+    }
+    crate::state::with_state(|state| {
+      let win = to_u64(state.vcs_stores.content()?.window()).max(1);
+      let offset = index.saturating_mul(win);
+      (offset < total_len)
+        .then(|| {
+          super::read_through::away_window_spec(
+            state,
+            slates_git::store::packed::Waited {
+              pack,
+              len: total_len,
+              offset,
+            },
+          )
+          .ok()
+          .flatten()
+        })
+        .flatten()
+    })
+    .flatten()
+  }
+
+  /// Charges `spec.len` against live `ShardBudget` and spawns a verified window read-through slot.
+  fn enqueue_spec(&mut self, spec: super::read_through::AwayWindowSpec, overlapped: bool) -> bool {
+    if self.find_slot(spec.pack, spec.index).is_some() {
+      return true;
+    }
+    if !self.charge(spec.len) {
+      return false;
+    }
+    let (pack, total_len, index, charged) = (spec.pack, spec.total_len, spec.index, spec.len);
+    let fut = Box::pin(super::read_through::read_verified_window(spec)) as VerifiedWindowFuture;
+    self.slots.push(PrefetchSlot {
+      pack,
+      total_len,
+      index,
+      charged,
+      overlapped,
+      state: PrefetchSlotState::InFlight(fut),
+    });
+    true
+  }
+
+  /// Launches up to `depth` upcoming `Away` windows starting at `start_index` for `DirectPack`.
+  fn enqueue_direct_windows(
+    &mut self,
+    (pack, total_len, window_bytes): (slates_vcs::ContentId, u64, usize),
+    (start_index, depth): (u64, usize),
+    overlapped: bool,
+  ) {
+    if depth == 0 {
+      return;
+    }
+    let step = to_u64(window_bytes).max(1);
+    let total_windows = total_len.div_ceil(step);
+    let end_index = start_index.saturating_add(to_u64(depth)).min(total_windows);
+    let keep: Vec<(slates_vcs::ContentId, u64)> =
+      (start_index..end_index).map(|idx| (pack, idx)).collect();
+    self.prune_outside(&keep);
+    for idx in start_index..end_index {
+      if self.slots.len() >= depth {
+        break;
+      }
+      if self.find_slot(pack, idx).is_some() {
+        continue;
+      }
+      if let Some(spec) = self.direct_spec(pack, total_len, idx)
+        && !self.enqueue_spec(spec, overlapped)
+      {
+        break;
+      }
+    }
+  }
+
+  /// Awaits until every `(pack, index)` in `targets` that exists in `self.slots` is no longer
+  /// `InFlight`, polling all active slots concurrently on every wake.
+  async fn await_indices(&mut self, pack: slates_vcs::ContentId, targets: &[u64]) {
+    core::future::poll_fn(|cx| {
+      self.poll_nonblocking(cx);
+      let still_running = targets.iter().any(|&idx| {
+        self
+          .find_slot(pack, idx)
+          .and_then(|pos| self.slots.get(pos))
+          .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)))
+      });
+      if still_running {
+        core::task::Poll::Pending
+      } else {
+        core::task::Poll::Ready(())
+      }
+    })
+    .await;
+  }
+}
+
+/// Prepares verified `Away` windows for Path A (`Stage::DirectPack`) without inserting into
+/// `ContentStore`, reusing windows prefetched before the previous TCP write and verifying every
+/// BLAKE3 digest via `HashedWindowBuilder`.
+async fn prepare_direct_pack_turn(
+  pack: &mut Streamed,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+  cursor: slates_git::store::packed::Waited,
+) {
+  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+    return;
+  };
+  let step = to_u64(window_bytes).max(1);
+  let cursor_idx = cursor.offset.checked_div(step).unwrap_or(0);
+  if pack
+    .direct_window_next_index(window_bytes)
+    .is_some_and(|next_idx| next_idx > cursor_idx)
+  {
+    return;
+  }
+  prefetch.poll_once().await;
+  prefetch.ensure_layout(cursor.pack, cursor.len);
+  if depth == 0 {
+    let reads = ShardStores::pack_reads(pack);
+    if reads.next.is_some() || reads.stopped.is_some() {
+      read_ahead(reads, resident).await;
+    }
+    return;
+  }
+  prefetch.enqueue_direct_windows(
+    (cursor.pack, cursor.len, window_bytes),
+    (cursor_idx, depth),
+    false,
+  );
+  let want = usize::try_from(LOOK_AHEAD_WINDOWS)
+    .unwrap_or(1)
+    .max(1)
+    .min(depth);
+  let targets: Vec<u64> = (cursor_idx..cursor_idx.saturating_add(to_u64(want)))
+    .filter(|&idx| prefetch.find_slot(cursor.pack, idx).is_some())
+    .collect();
+  if !targets.is_empty() {
+    prefetch.await_indices(cursor.pack, &targets).await;
+  }
+  drain_ready_direct_windows(pack, prefetch, (cursor.pack, cursor_idx), want);
+}
+
+/// Pops up to `max_supply` consecutive completed `DirectPack` bypass windows starting at
+/// `start_idx`, rejecting immediately on BLAKE3 integrity mismatch (`ContentRefused::NotHeld`) and
+/// handing verified buffers to `pack`.
+fn drain_ready_direct_windows(
+  pack: &mut Streamed,
+  prefetch: &mut PackPrefetch,
+  (pack_id, start_idx): (slates_vcs::ContentId, u64),
+  max_supply: usize,
+) {
+  let mut overlap_hits = 0_u64;
+  for offset in 0..max_supply {
+    let idx = start_idx.saturating_add(to_u64(offset));
+    let Some(pos) = prefetch.find_slot(pack_id, idx) else {
+      break;
+    };
+    if matches!(
+      prefetch.slots.get(pos).map(|s| &s.state),
+      Some(PrefetchSlotState::InFlight(_))
+    ) {
+      break;
+    }
+    let slot = prefetch.take_slot(pos);
+    match slot.state {
+      PrefetchSlotState::Ready(hashed) => {
+        if slot.overlapped {
+          overlap_hits = overlap_hits.saturating_add(1);
+        }
+        prefetch.handed_bytes = prefetch.handed_bytes.saturating_add(slot.charged);
+        pack.supply_direct_window(slates_git::upload::DirectWindow {
+          pack: slot.pack,
+          len: slot.total_len,
+          index: slot.index,
+          hashed,
+        });
+      }
+      PrefetchSlotState::Failed(err) => {
+        prefetch.release(slot.charged);
+        let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+        if matches!(
+          err,
+          super::read_through::ReadThroughRefused::Refused(slates_vcs::ContentRefused::NotHeld)
+        ) {
+          pack.reject_direct_window();
+        }
+        break;
+      }
+      PrefetchSlotState::InFlight(_) => {
+        prefetch.release(slot.charged);
+        break;
+      }
+    }
+  }
+  if overlap_hits > 0 {
+    let _ =
+      crate::state::with_state_counted(|state| state.count(PREFETCH_OVERLAP_HITS, overlap_hits));
+  }
+}
+
+/// Launches the next bounded batch of Path A `DirectPack` `Away` windows into `prefetch` and
+/// polls once non-blockingly so `StoreHandle::piece` requests overlap the upcoming TCP write.
+async fn kick_direct_pack_prefetch(
+  pack: &Streamed,
+  prefetch: &mut PackPrefetch,
+  cursor: slates_git::store::packed::Waited,
+) {
+  let Some((window_bytes, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+    return;
+  };
+  let Some(next_idx) = pack.direct_window_next_index(window_bytes) else {
+    return;
+  };
+  prefetch.ensure_layout(cursor.pack, cursor.len);
+  prefetch.enqueue_direct_windows(
+    (cursor.pack, cursor.len, window_bytes),
+    (next_idx, depth),
+    true,
+  );
+  prefetch.poll_once().await;
+}
+
+/// Source satisfying one planned Path B look-ahead window in [`await_path_b_batch`].
+enum PathBSource {
+  Resident,
+  Prefetch(slates_vcs::ContentId, u64),
+  Fallback(Option<BringBackFuture>),
+}
+
+/// Prepares Path B (`Order`/`Loose`/`Copy`/`Checking`) windows ahead of the next turn: releases
+/// windows behind the cursor first (keeping `Resident` bounded to `<= LOOK_AHEAD_WINDOWS + 1`),
+/// then consumes any already-prefetched verified windows instantaneously via
+/// [`super::read_through::install_brought_window`].
+async fn prepare_path_b_turn(
+  reads: crate::vcs_http::git::upload::PackReads,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+) {
+  if reads.next.is_some() {
+    let _ = crate::state::with_state_counted(|state| let_go_behind(state, resident, reads.next));
+  }
+  prefetch.poll_once().await;
+  let needed = collect_ahead_needed(reads.next, resident);
+  let mut all = Vec::with_capacity(needed.len().saturating_add(1));
+  if let Some(stopped) = reads.stopped {
+    all.push(stopped);
+  }
+  all.extend(needed);
+  let plans = plan_ahead_batch(all, resident);
+  if plans.is_empty() {
+    note_peak(resident);
+    return;
+  }
+  let (stopped_n, ahead_n) =
+    await_path_b_batch(plans, reads.stopped, reads.next, resident, prefetch).await;
+  if stopped_n > 0 {
+    let _ = crate::state::with_state_counted(|state| state.count(STOPPED_BROUGHT, stopped_n));
+  }
+  if ahead_n > 0 {
+    let _ = crate::state::with_state_counted(|state| state.count(AHEAD_BROUGHT, ahead_n));
+  }
+  note_peak(resident);
+}
+
+/// Result of bringing back one `Away` window via `read_through::bring_back_window`.
+type BroughtResult =
+  Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused>;
+
+/// Awaits all planned Path B windows (reusing in-flight/ready [`PackPrefetch`] slots while driving
+/// background prefetch slots concurrently) and installs them into `ContentStore` and `resident`.
+async fn await_path_b_batch(
+  plans: Vec<AheadPlan>,
+  stopped: Option<slates_git::store::packed::Waited>,
+  next: Option<slates_git::store::packed::Waited>,
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+) -> (u64, u64) {
+  let step = crate::state::with_state(|state| {
+    state
+      .vcs_stores
+      .content()
+      .map(|content| to_u64(content.window()).max(1))
+  })
+  .flatten()
+  .unwrap_or(1);
+  let mut sources: Vec<PathBSource> = plans
+    .iter()
+    .map(|plan| {
+      if !plan.away {
+        return PathBSource::Resident;
+      }
+      let idx = plan.waited.offset.checked_div(step).unwrap_or(0);
+      if prefetch.find_slot(plan.waited.pack, idx).is_some() {
+        PathBSource::Prefetch(plan.waited.pack, idx)
+      } else {
+        PathBSource::Fallback(Some(
+          Box::pin(bring_back_window_within(plan.waited)) as BringBackFuture
+        ))
+      }
+    })
+    .collect();
+  let mut fallback_results: Vec<Option<BroughtResult>> = (0..sources.len()).map(|_| None).collect();
+  poll_path_b_sources(&mut sources, &mut fallback_results, prefetch).await;
+  install_path_b_results(
+    plans,
+    (sources, fallback_results),
+    (stopped, next),
+    resident,
+    prefetch,
+  )
+}
+
+/// Polls all active Path B fallback futures and [`PackPrefetch`] slots concurrently until every
+/// window needed by the current turn has completed.
+async fn poll_path_b_sources(
+  sources: &mut [PathBSource],
+  fallback_results: &mut [Option<BroughtResult>],
+  prefetch: &mut PackPrefetch,
+) {
+  core::future::poll_fn(|cx| {
+    prefetch.poll_nonblocking(cx);
+    let mut pending = false;
+    for (idx, source) in sources.iter_mut().enumerate() {
+      match source {
+        PathBSource::Resident => {}
+        PathBSource::Prefetch(pack, win_idx) => {
+          let running = prefetch
+            .find_slot(*pack, *win_idx)
+            .and_then(|pos| prefetch.slots.get(pos))
+            .is_some_and(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)));
+          if running {
+            pending = true;
+          }
+        }
+        PathBSource::Fallback(slot) => {
+          if let Some(fut) = slot.as_mut() {
+            match fut.as_mut().poll(cx) {
+              core::task::Poll::Ready(out) => {
+                *slot = None;
+                if let Some(dst) = fallback_results.get_mut(idx) {
+                  *dst = Some(out);
+                }
+              }
+              core::task::Poll::Pending => pending = true,
+            }
+          }
+        }
+      }
+    }
+    if pending {
+      core::task::Poll::Pending
+    } else {
+      core::task::Poll::Ready(())
+    }
+  })
+  .await;
+}
+
+/// Installs completed Path B windows into `ContentStore` and `resident`, counting overlap hits,
+/// stopped bring-backs, ahead bring-backs, and repeated bring-backs.
+fn install_path_b_results(
+  plans: Vec<AheadPlan>,
+  (sources, fallback_results): (Vec<PathBSource>, Vec<Option<BroughtResult>>),
+  (stopped, next): (
+    Option<slates_git::store::packed::Waited>,
+    Option<slates_git::store::packed::Waited>,
+  ),
+  resident: &mut crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+) -> (u64, u64) {
+  let (mut stopped_n, mut ahead_n, mut overlap_hits) = (0_u64, 0_u64, 0_u64);
+  for (idx, ((plan, source), fallback)) in plans
+    .into_iter()
+    .zip(sources)
+    .zip(fallback_results)
+    .enumerate()
+  {
+    let res = match source {
+      PathBSource::Resident => None,
+      PathBSource::Fallback(_) => fallback,
+      PathBSource::Prefetch(pack, win_idx) => {
+        let Some(pos) = prefetch.find_slot(pack, win_idx) else {
+          continue;
+        };
+        let slot = prefetch.take_slot(pos);
+        prefetch.release(slot.charged);
+        match slot.state {
+          PrefetchSlotState::Ready(hashed) => {
+            if slot.overlapped {
+              overlap_hits = overlap_hits.saturating_add(1);
+            }
+            Some(super::read_through::install_brought_window(
+              plan.waited.pack,
+              plan.window,
+              &hashed,
+            ))
+          }
+          PrefetchSlotState::Failed(err) => Some(Err(err)),
+          PrefetchSlotState::InFlight(_) => continue,
+        }
+      }
+    };
+    let AheadFetched::Ready(bytes, pin) = finish_ahead_result(plan.window, plan.pre_pin, res)
+    else {
+      continue;
+    };
+    let is_stopped = idx == 0 && stopped == Some(plan.waited);
+    let again = resident.push(
+      crate::vcs_http::git::upload::Brought {
+        pack: plan.waited.pack,
+        end: plan.end,
+        window: plan.window,
+        pinned: is_stopped.then_some(next).flatten(),
+      },
+      pin,
+    );
+    if bytes > 0 {
+      if is_stopped {
+        stopped_n = stopped_n.saturating_add(1);
+      } else {
+        ahead_n = ahead_n.saturating_add(1);
+      }
+      if again {
+        let _ = crate::state::with_state_counted(|state| state.count(BROUGHT_AGAIN, 1));
+      }
+    }
+  }
+  if overlap_hits > 0 {
+    let _ =
+      crate::state::with_state_counted(|state| state.count(PREFETCH_OVERLAP_HITS, overlap_hits));
+  }
+  (stopped_n, ahead_n)
+}
+
+/// Launches the next bounded batch of Path B upcoming `Away` windows into `prefetch` and polls
+/// once non-blockingly so `StoreHandle::piece` reads overlap the upcoming TCP write.
+async fn kick_path_b_prefetch(
+  pack: &Streamed,
+  resident: &crate::vcs_http::git::upload::Resident,
+  prefetch: &mut PackPrefetch,
+) {
+  let Some((_, depth)) = shard_prefetch_params(prefetch.charged_bytes) else {
+    return;
+  };
+  if depth == 0 {
+    return;
+  }
+  let ask = depth.saturating_add(usize::try_from(LOOK_AHEAD_WINDOWS).unwrap_or(2));
+  let specs = crate::state::with_state(|state| {
+    let content = state.vcs_stores.content()?;
+    let upcoming = pack.upcoming_pack_windows(content, ask);
+    let mut specs = Vec::with_capacity(depth);
+    for waited in upcoming {
+      if specs.len() >= depth {
+        break;
+      }
+      let Ok(Some(spec)) = super::read_through::away_window_spec(state, waited) else {
+        continue;
+      };
+      if resident
+        .iter()
+        .any(|held| held.window == spec.expected_window)
+      {
+        continue;
+      }
+      specs.push(spec);
+    }
+    Some(specs)
+  })
+  .flatten()
+  .unwrap_or_default();
+  let keep: Vec<(slates_vcs::ContentId, u64)> =
+    specs.iter().map(|spec| (spec.pack, spec.index)).collect();
+  prefetch.prune_outside(&keep);
+  for spec in specs {
+    if prefetch.slots.len() >= depth {
+      break;
+    }
+    if !prefetch.enqueue_spec(spec, true) {
+      break;
+    }
+  }
+  prefetch.poll_once().await;
+}
 
 /// A fetch's look-ahead (A-864 piece 2; main 01a20182's ruling of 2026-11-22): before its next turn, off the turn, the
 /// windows its cursor has passed let go ([`let_go_behind`]), then the let-go window its last turn stopped at, and those
@@ -1847,6 +2684,9 @@ pub(crate) struct Sent {
 pub(crate) struct Pacing {
   /// Whether a write has waited.
   waited: bool,
+  /// Cumulative connection bytes written through [`Self::sent_or_drained`] so unblocked writes may
+  /// contribute only strictly after the peer has actively drained past [`LINK_LEARNED_FROM`].
+  written: u64,
 }
 
 impl Pacing {
@@ -1854,6 +2694,22 @@ impl Pacing {
   pub(crate) fn sent(&mut self, sent: Sent) -> Option<(u64, u64)> {
     self.waited |= sent.waited;
     self.waited.then_some((sent.ns, sent.bytes))
+  }
+
+  /// What `sent` teaches Git upload-pack's shard [`LinkPrice`]: preserves A-859's `Sent::waited`
+  /// guard for all initial socket-buffer fills (`<= LINK_LEARNED_FROM`, 1 MiB) so slow WAN links
+  /// are never mispriced as memory speed, and allows subsequent unblocked writes to contribute
+  /// only after cumulative connection bytes written exceed [`LINK_LEARNED_FROM`], proving the peer
+  /// actively drained > 1 MiB without stalling.
+  pub(crate) fn sent_or_drained(&mut self, sent: Sent) -> Option<(u64, u64)> {
+    self.waited |= sent.waited;
+    let prior = self.written;
+    self.written = self.written.saturating_add(sent.bytes);
+    if self.waited || prior >= LINK_LEARNED_FROM {
+      Some((sent.ns, sent.bytes))
+    } else {
+      None
+    }
   }
 }
 
@@ -1922,11 +2778,15 @@ pub(crate) const WHOLE_REPO_FILTERED_CLONES: &str =
 /// Counter: packed entries reused in one step directly from a cached `ContentStore` window.
 /// Format: a counter name.
 pub(crate) const SINGLE_WINDOW_REUSED: &str = "vcs_store.git_upload.single_window_reused";
+/// Counter: cold-clone `Away` pack windows streamed via BLAKE3-verified `DirectPack` bypass
+/// without `ContentStore` insert/evict churn (Path A non-vacuity). Format: a counter name.
+pub(crate) const DIRECT_PACK_BYPASS_WINDOWS: &str =
+  "vcs_store.git_upload.direct_pack_bypass_windows";
 
 /// Counters: the paths a fetch's stream sent its objects by (`slates_git::store::UploadCounters`, A-859; main 01a20182's
 /// order of 2026-11-22 04:53), counted on its shard as each step of its answer writes, so the daemon's status says which
 /// path a clone's objects took, a clone cut short too. Format: each a counter name and the stream's count it adds.
-pub(crate) const STREAM_COUNTED: [StreamCount; 21] = [
+pub(crate) const STREAM_COUNTED: [StreamCount; 22] = [
   ("vcs_store.git_upload.parts_copied", |c| c.parts_copied),
   ("vcs_store.git_upload.parts_by_entry", |c| c.parts_by_entry),
   ("vcs_store.git_upload.entries_judged", |c| c.entries_judged),
@@ -1954,6 +2814,7 @@ pub(crate) const STREAM_COUNTED: [StreamCount; 21] = [
   (DIRECT_PACK_STREAMS, |c| c.direct_pack_streams),
   (WHOLE_REPO_FILTERED_CLONES, |c| c.whole_repo_filtered_clones),
   (SINGLE_WINDOW_REUSED, |c| c.single_window_reused),
+  (DIRECT_PACK_BYPASS_WINDOWS, |c| c.direct_pack_bypass_windows),
 ];
 
 /// Counter: deflate states the shard's thread made, none kept to take (A-868, `slates_git::store::deflaters`): O(the
@@ -2182,5 +3043,535 @@ pub(super) struct ShardClock;
 impl Clock for ShardClock {
   fn now_ns(&mut self) -> u64 {
     slates_rt::futures::now_ns()
+  }
+}
+
+#[cfg(test)]
+mod w12d_tests {
+  use super::*;
+  use crate::vcs_http::git::{GitServices, Start, UploadServices};
+  use crate::vcs_store::read_through;
+  use slates_db::catalog::RepositoryId;
+  use slates_git::http::{Service, Version};
+  use slates_git::object_name::{Kind, ObjectFormat, ObjectId};
+  use slates_git::pktline::{self, Packet};
+  use slates_git::store::learn::{Exchange, Levels, Rates};
+
+  const TEST_RATES: Rates = Rates {
+    deflate_ns_per_kib: [
+      2_000, 8_000, 9_000, 11_000, 14_000, 17_000, 20_000, 26_000, 40_000, 60_000,
+    ],
+    deflate_saved_per_mille: [0, 520, 540, 560, 580, 590, 600, 605, 608, 610],
+    search_ns_per_kib: 4_000,
+  };
+
+  fn trained_blob_levels() -> Levels {
+    let mut levels = Levels::default();
+    for lvl in 0..10u32 {
+      let idx = usize::try_from(lvl).unwrap();
+      let saved_pm = TEST_RATES.deflate_saved_per_mille[idx];
+      let input = 32_768u64;
+      let output = input - (input * saved_pm / 1_000);
+      let ns = TEST_RATES.deflate_ns(lvl, input);
+      levels.record(Kind::Blob, lvl, (input, output, ns));
+    }
+    levels
+  }
+
+  fn assert_wan_link_price_safety(levels: &Levels) {
+    let mut wan_pacing = Pacing::default();
+    let mut wan_price = LinkPrice::default();
+    for _ in 0..16 {
+      let taught = wan_pacing.sent_or_drained(Sent {
+        bytes: 64 << 10,
+        ns: 1_000,
+        waited: false,
+      });
+      assert_eq!(taught, None, "initial <= 1 MiB fill must not price WAN");
+    }
+    assert_eq!(wan_price.exchange(TEST_RATES), None);
+    for _ in 0..16 {
+      let taught = wan_pacing
+        .sent_or_drained(Sent {
+          bytes: 64 << 10,
+          ns: (64 << 10) * 1_000,
+          waited: true,
+        })
+        .expect("waited WAN write teaches");
+      wan_price.learn(taught);
+    }
+    let wan_exchange = wan_price.exchange(TEST_RATES).expect("WAN learned");
+    let wan_level = levels.level(Kind::Blob, wan_exchange).expect("WAN level");
+    assert!(
+      wan_level > 0,
+      "slow WAN must select compression: {wan_level}"
+    );
+  }
+
+  fn assert_loopback_link_price_warms_past_1mib(levels: &Levels) {
+    let mut lo_pacing = Pacing::default();
+    let mut lo_price = LinkPrice::default();
+    for _ in 0..16 {
+      assert_eq!(
+        lo_pacing.sent_or_drained(Sent {
+          bytes: 64 << 10,
+          ns: 2_000,
+          waited: false,
+        }),
+        None
+      );
+    }
+    for _ in 0..32 {
+      let taught = lo_pacing
+        .sent_or_drained(Sent {
+          bytes: 64 << 10,
+          ns: 2_000,
+          waited: false,
+        })
+        .expect("past 1 MiB drained teaches fast loopback");
+      lo_price.learn(taught);
+    }
+    let lo_exchange = lo_price.exchange(TEST_RATES).expect("loopback learned");
+    let cold_level = levels
+      .level(Kind::Blob, Exchange::cold(TEST_RATES))
+      .expect("cold level");
+    let lo_level = levels
+      .level(Kind::Blob, lo_exchange)
+      .expect("loopback level");
+    assert!(cold_level > 0, "cold default compresses");
+    assert_eq!(lo_level, 0, "loopback past 1 MiB drained picks level 0");
+  }
+
+  /// W12-D WAN-safety + loopback-consistency `LinkPrice` test:
+  /// (a) Initial unblocked writes `<= LINK_LEARNED_FROM` (1 MiB, filling an empty socket send
+  ///     buffer on a slow WAN link) NEVER teach `LinkPrice`, and once the WAN socket blocks
+  ///     (`waited: true`) `LinkPrice` learns true slow WAN speed and picks compressed output.
+  /// (b) Sustained unblocked writes strictly past `LINK_LEARNED_FROM` (proving a fast loopback peer
+  ///     actively drained > 1 MiB without stalling) warm a cold shard's `LinkPrice` so
+  ///     `Levels::level` transitions off `Exchange::cold` to level `0`, eliminating the cold cliff.
+  #[test]
+  fn w12d_link_price_wan_safe_and_loopback_consistent() {
+    let levels = trained_blob_levels();
+    assert_wan_link_price_safety(&levels);
+    assert_loopback_link_price_warms_past_1mib(&levels);
+  }
+
+  /// Builds a protocol v2 `fetch` request for `want`, optionally advertising `ofs-delta`.
+  fn v2_fetch_req(want: ObjectId, ofs_delta: bool) -> Vec<u8> {
+    let mut req = Vec::new();
+    pktline::write(Packet::Data(b"command=fetch\n"), &mut req).unwrap();
+    pktline::write(Packet::Delim, &mut req).unwrap();
+    pktline::write(Packet::Data(format!("want {want}\n").as_bytes()), &mut req).unwrap();
+    if ofs_delta {
+      pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).unwrap();
+    }
+    pktline::write(Packet::Data(b"no-progress\n"), &mut req).unwrap();
+    pktline::write(Packet::Data(b"done\n"), &mut req).unwrap();
+    pktline::write(Packet::Flush, &mut req).unwrap();
+    req
+  }
+
+  /// Extracts raw packfile bytes from a protocol v2 sideband `packfile` response.
+  fn extract_v2_pack(wire: &[u8]) -> Vec<u8> {
+    let marker = b"000dpackfile\n";
+    let start = wire
+      .windows(marker.len())
+      .position(|w| w == marker)
+      .expect("packfile section")
+      + marker.len();
+    let mut rest = &wire[start..];
+    let mut pack = Vec::new();
+    let mut offset = 0_u64;
+    while !rest.is_empty() {
+      let (packet, used) = pktline::read(rest, offset).expect("pkt").expect("some");
+      rest = &rest[used..];
+      offset = offset.saturating_add(u64::try_from(used).unwrap());
+      match packet {
+        Packet::Data(line) if line.first() == Some(&1) => pack.extend_from_slice(&line[1..]),
+        Packet::Flush => break,
+        _ => {}
+      }
+    }
+    pack
+  }
+
+  /// Minimal RFC 1950 + RFC 1951 stored-block zlib stream for deterministic multi-window packs.
+  fn stored_zlib(bytes: &[u8]) -> Vec<u8> {
+    const ADLER_MOD: u32 = 65_521;
+    const BLOCK_MAX: usize = 65_535;
+    let mut out = vec![0x78, 0x01];
+    let mut offset = 0usize;
+    loop {
+      let take = bytes.len().saturating_sub(offset).min(BLOCK_MAX);
+      let final_bit = u8::from(offset + take == bytes.len());
+      let len = u16::try_from(take).unwrap();
+      out.push(final_bit);
+      out.extend_from_slice(&len.to_le_bytes());
+      out.extend_from_slice(&(!len).to_le_bytes());
+      out.extend_from_slice(&bytes[offset..offset + take]);
+      offset += take;
+      if final_bit == 1 {
+        break;
+      }
+    }
+    let (mut low, mut high) = (1_u32, 0_u32);
+    for &b in bytes {
+      low = (low + u32::from(b)) % ADLER_MOD;
+      high = (high + low) % ADLER_MOD;
+    }
+    out.extend_from_slice(&((high << 16) | low).to_be_bytes());
+    out
+  }
+
+  /// Encodes a valid SHA-1 Git packfile containing `objects` as whole entries.
+  fn build_raw_pack(objects: &[(Kind, &[u8])]) -> Vec<u8> {
+    use slates_git::entry::{self, Header, Representation};
+    let mut pack = Vec::new();
+    let mut writer = slates_git::pack::Writer::new(
+      ObjectFormat::Sha1,
+      u32::try_from(objects.len()).unwrap(),
+      &mut pack,
+    );
+    let mut at = entry::PACK_HEADER_LEN;
+    for &(kind, content) in objects {
+      let header = Header {
+        representation: Representation::Whole(kind),
+        size: u64::try_from(content.len()).unwrap(),
+      };
+      let zlib = stored_zlib(content);
+      entry::write(header, at, &mut writer).unwrap();
+      slates_git::out::Out::put(&mut writer, &zlib);
+      at += entry::written_len(header, at).unwrap() + u64::try_from(zlib.len()).unwrap();
+    }
+    writer.finish().unwrap();
+    pack
+  }
+
+  /// Seeds a real store-backed daemon with a single multi-window (`>= 8` windows) Git packfile
+  /// landed in `slates-store` with EVERY pack window let go (`Away`).
+  fn setup_away_pack_daemon(
+    name: &str,
+    blob_count: usize,
+    blob_size: usize,
+  ) -> (
+    crate::test_store::TestStore,
+    crate::Daemon,
+    RepositoryId,
+    ObjectId,
+    Vec<u8>,
+    Vec<slates_vcs::ContentId>,
+  ) {
+    let (store_dir, daemon) = crate::test_store::audit_daemon_stored();
+    let repo_id = crate::git_push::tests::git_repository_on(&daemon, name);
+    let mut blobs = Vec::with_capacity(blob_count);
+    for idx in 0..blob_count {
+      let mut bytes = Vec::with_capacity(blob_size);
+      let mut s = 0x9e37_79b9_7f4a_7c15_u64.wrapping_add(u64::try_from(idx).unwrap() * 0x10001);
+      for _ in 0..blob_size {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        bytes.push((s & 0xFF) as u8);
+      }
+      let id = slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &bytes).unwrap();
+      blobs.push((format!("f{idx:03}.bin"), id, bytes));
+    }
+    let mut entries: Vec<(Vec<u8>, ObjectId)> = blobs
+      .iter()
+      .map(|(n, id, _)| (n.as_bytes().to_vec(), *id))
+      .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut tree_bytes = Vec::new();
+    for (name_b, id) in &entries {
+      tree_bytes.extend_from_slice(b"100644 ");
+      tree_bytes.extend_from_slice(name_b);
+      tree_bytes.push(0);
+      tree_bytes.extend_from_slice(id.as_bytes());
+    }
+    let tree_id =
+      slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Tree, &tree_bytes).unwrap();
+    let commit_bytes = format!(
+      "tree {tree_id}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nw12d\n"
+    )
+    .into_bytes();
+    let commit_id =
+      slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Commit, &commit_bytes).unwrap();
+    let mut pack_objs: Vec<(Kind, &[u8])> = Vec::with_capacity(blob_count + 2);
+    pack_objs.push((Kind::Commit, &commit_bytes));
+    pack_objs.push((Kind::Tree, &tree_bytes));
+    for (_, _, b) in &blobs {
+      pack_objs.push((Kind::Blob, b.as_slice()));
+    }
+    let pack = build_raw_pack(&pack_objs);
+    let mut cmd_req = Vec::new();
+    let zero = "0".repeat(40);
+    let line = format!("{zero} {commit_id} refs/heads/main\0report-status ofs-delta\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut cmd_req).unwrap();
+    pktline::write(Packet::Flush, &mut cmd_req).unwrap();
+    cmd_req.extend_from_slice(&pack);
+    let _received = crate::git_push::tests::pushed_on(&daemon, repo_id, &cmd_req);
+    let pack_for_let_go = pack.clone();
+    let win_ids = crate::daemon::observe_first(&daemon, move |state| {
+      let content = state.vcs_stores.content().unwrap();
+      let window = content.window();
+      let ids: Vec<slates_vcs::ContentId> = pack_for_let_go
+        .chunks(window)
+        .map(slates_vcs::ContentId::of)
+        .collect();
+      let pack_id = slates_vcs::ContentId::of(&pack_for_let_go);
+      crate::vcs_store::homes::landed_pack_here(state, pack_id);
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let content = stores.content_mut().unwrap();
+        for id in &ids {
+          content.mark_landed(id);
+        }
+      });
+      for id in &ids {
+        let _ = crate::vcs_store::let_go_read(state, id);
+      }
+      ids
+    });
+    (store_dir, daemon, repo_id, commit_id, pack, win_ids)
+  }
+
+  fn assert_path_a_direct_pack_bypass(
+    daemon: &crate::daemon::Daemon,
+    repo_id: RepositoryId,
+    commit_id: ObjectId,
+    expected_pack: &[u8],
+    win_ids: &[slates_vcs::ContentId],
+  ) {
+    let (tx_a, rx_a) = std::sync::mpsc::channel();
+    let req_a = v2_fetch_req(commit_id, true);
+    let win_ids_a = win_ids.to_vec();
+    crate::daemon::observe_first(daemon, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let brought_before = state
+        .refusals
+        .get(read_through::BROUGHT_BACK)
+        .copied()
+        .unwrap_or(0);
+      let task = slates_rt::futures::spawn(async move {
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let mut ex = services.start(&start).unwrap();
+        ex.run_body_bytes(&req_a).await.unwrap();
+        ex.run_body_end().await.unwrap();
+        let mut wire = Vec::new();
+        while ex.run_reply(&mut wire).await.unwrap() {
+          slates_rt::futures::yield_now().await;
+        }
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          let still_away = win_ids_a
+            .iter()
+            .filter(|id| s.vcs_stores.content().unwrap().is_away(id))
+            .count();
+          (
+            c(DIRECT_PACK_STREAMS),
+            c(DIRECT_PACK_BYPASS_WINDOWS),
+            c(PREFETCH_OVERLAP_HITS),
+            c(read_through::BROUGHT_BACK) - brought_before,
+            still_away,
+          )
+        })
+        .unwrap();
+        let _ = tx_a.send((wire, stats));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (wire_a, (dp_streams, dp_bypass, overlap_a, brought_a, still_away_a)) =
+      rx_a.recv().expect("Path A finished");
+    assert_eq!(extract_v2_pack(&wire_a), expected_pack, "Path A byte-exact");
+    assert_eq!(dp_streams, 1, "Path A fired");
+    assert!(
+      dp_bypass >= u64::try_from(win_ids.len()).unwrap(),
+      "all Away windows bypassed ContentStore: {dp_bypass} vs {}",
+      win_ids.len()
+    );
+    assert!(
+      overlap_a > 0,
+      "Path A prefetch overlap non-vacuous: {overlap_a}"
+    );
+    assert_eq!(
+      brought_a, 0,
+      "Path A bypass must not call bring_back_hashed (zero ChunkStore churn)"
+    );
+    assert_eq!(
+      still_away_a,
+      win_ids.len(),
+      "all windows stay Away after DirectPack bypass"
+    );
+  }
+
+  fn assert_path_b_prefetch_overlap(
+    daemon: &crate::daemon::Daemon,
+    repo_id: RepositoryId,
+    commit_id: ObjectId,
+  ) {
+    let (tx_b, rx_b) = std::sync::mpsc::channel();
+    let req_b = v2_fetch_req(commit_id, false);
+    crate::daemon::observe_first(daemon, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let overlap_before = state
+        .refusals
+        .get(PREFETCH_OVERLAP_HITS)
+        .copied()
+        .unwrap_or(0);
+      let task = slates_rt::futures::spawn(async move {
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let mut ex = services.start(&start).unwrap();
+        ex.run_body_bytes(&req_b).await.unwrap();
+        ex.run_body_end().await.unwrap();
+        let mut wire = Vec::new();
+        while ex.run_reply(&mut wire).await.unwrap() {
+          slates_rt::futures::yield_now().await;
+        }
+        let stats = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(PREFETCH_OVERLAP_HITS) - overlap_before,
+            c(SINGLE_WINDOW_REUSED),
+            c(PEAK_WINDOWS),
+          )
+        })
+        .unwrap();
+        let _ = tx_b.send((wire, stats));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (wire_b, (overlap_b, reused_b, peak_b)) = rx_b.recv().expect("Path B finished");
+    let pack_b = extract_v2_pack(&wire_b);
+    let unpacked_b = slates_git::unpack::read_whole(
+      &pack_b,
+      ObjectFormat::Sha1,
+      &slates_git::unpack::NoIndex,
+      &mut Admission::new(u64::MAX),
+    )
+    .expect("Path B pack valid");
+    assert_eq!(unpacked_b.objects.len(), 26, "24 blobs + tree + commit");
+    assert!(
+      overlap_b > 0,
+      "Path B prefetch overlap non-vacuous: {overlap_b}"
+    );
+    assert!(
+      reused_b > 0,
+      "Path B crc32fast single-window reuse intact: {reused_b}"
+    );
+    assert!(
+      peak_b <= LOOK_AHEAD_WINDOWS + 1,
+      "Path B Resident peak bounded: {peak_b}"
+    );
+  }
+
+  fn assert_disconnect_cancellation_releases_budget(
+    daemon: &crate::daemon::Daemon,
+    repo_id: RepositoryId,
+    commit_id: ObjectId,
+  ) {
+    let (tx_c, rx_c) = std::sync::mpsc::channel();
+    let req_c = v2_fetch_req(commit_id, true);
+    crate::daemon::observe_first(daemon, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let task = slates_rt::futures::spawn(async move {
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let committed_before = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let (mid_committed, more_after_one) = {
+          let mut ex = services.start(&start).unwrap();
+          ex.run_body_bytes(&req_c).await.unwrap();
+          ex.run_body_end().await.unwrap();
+          let mut out = Vec::new();
+          let more = ex.run_reply(&mut out).await.unwrap();
+          let mid = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+          (mid, more)
+          // `ex` (with in-flight PackPrefetch futures) is dropped right here!
+        };
+        let committed_after = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let _ = tx_c.send((
+          committed_before,
+          mid_committed,
+          committed_after,
+          more_after_one,
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (before_c, mid_c, after_c, more_c) = rx_c.recv().expect("cancellation test finished");
+    assert!(more_c, "fetch was mid-flight when dropped");
+    assert!(
+      mid_c > before_c,
+      "prefetch actively held live ShardBudget mid-flight: {mid_c} vs {before_c}"
+    );
+    assert_eq!(
+      after_c, before_c,
+      "dropping Upload mid-prefetch must leak ZERO ShardBudget bytes"
+    );
+  }
+
+  /// W12-D non-vacuity + cancellation-drop test:
+  /// 1) Path A (`DirectPack`, `ofs-delta`) over an 8+ window `Away` pack streams byte-identical
+  ///    pack bytes with `direct_pack_bypass_windows >= 8`, `prefetch_overlap_hits > 0`, and
+  ///    `BROUGHT_BACK == 0` (zero `ContentStore` insert/evict churn).
+  /// 2) Path B (`Stage::Loose`, no `ofs-delta`) over the same `Away` pack streams cleanly with
+  ///    `prefetch_overlap_hits > 0`, `single_window_reused > 0`, and `peak_windows <= 3`.
+  /// 3) Dropping an active `Upload<ShardStores>` mid-flight after kicking off prefetch leaks `0`
+  ///    bytes of `ShardBudget`.
+  #[test]
+  fn w12d_direct_pack_bypass_path_b_prefetch_overlap_and_cancellation_drop() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-pipeline", 24, 100_000);
+    assert!(
+      win_ids.len() >= 8,
+      "need >= 8 windows to exercise pipelined prefetch: {}",
+      win_ids.len()
+    );
+    assert_path_a_direct_pack_bypass(&daemon, repo_id, commit_id, &expected_pack, &win_ids);
+    assert_path_b_prefetch_overlap(&daemon, repo_id, commit_id);
+    assert_disconnect_cancellation_releases_budget(&daemon, repo_id, commit_id);
+    daemon.stop();
   }
 }

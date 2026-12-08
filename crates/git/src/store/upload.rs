@@ -240,6 +240,9 @@ pub struct UploadCounters {
   /// Packed entries reused in a single turn step directly from a cached `ContentStore` window
   /// without heap allocation or a follow-up `Pending::Copy` step.
   pub single_window_reused: u64,
+  /// Cold-clone `Away` packfile windows streamed via BLAKE3-verified `DirectPack` bypass without
+  /// inserting into `ContentStore` (Path A non-vacuity).
+  pub direct_pack_bypass_windows: u64,
 }
 
 /// What the loose stage does with an object's pushed entry (A-859).
@@ -715,6 +718,12 @@ pub struct Upload<A> {
   last_read: Option<(ContentId, u64)>,
   by_entry: Option<ByEntry>,
   pending: Option<Pending>,
+  /// BLAKE3-verified `Away` packfile windows supplied by the driver for `Stage::DirectPack`
+  /// bypass, consumed in window order without inserting into `ContentStore`.
+  direct_windows: VecDeque<crate::upload::DirectWindow>,
+  /// Sticky integrity refusal set when driver read-through of a `DirectPack` `Away` window fails
+  /// BLAKE3 verification; forces immediate `StoreRefused::FragmentUnreadable`.
+  direct_rejected: bool,
   counters: UploadCounters,
 }
 
@@ -724,6 +733,7 @@ pub struct Upload<A> {
 #[derive(Debug)]
 struct PendingCrc {
   place: InPack,
+  raw_len: u64,
   header: Header,
   data: u64,
   check: packed::RawCrc,
@@ -887,6 +897,8 @@ impl<A: Answered> Upload<A> {
       last_read: None,
       by_entry: None,
       pending: None,
+      direct_windows: VecDeque::new(),
+      direct_rejected: false,
       counters: UploadCounters::default(),
     }
   }
@@ -894,6 +906,257 @@ impl<A: Answered> Upload<A> {
   /// What the stream did.
   pub fn counters(&self) -> UploadCounters {
     self.counters
+  }
+
+  /// Returns the current `Stage::DirectPack` cursor while pack bytes remain, allowing the driver
+  /// to prefetch and supply BLAKE3-verified `Away` windows without an initial stop turn.
+  pub fn direct_pack_cursor(&self) -> Option<packed::Waited> {
+    if self.direct_rejected {
+      return None;
+    }
+    let Stage::DirectPack { content, len, from } = self.stage else {
+      return None;
+    };
+    (from < len).then_some(packed::Waited {
+      pack: content,
+      len,
+      offset: from,
+    })
+  }
+
+  /// Queues a BLAKE3-verified `Away` pack window for Path A `DirectPack` bypass, clearing any
+  /// pending stop on that same window.
+  pub fn supply_direct_window(&mut self, window: crate::upload::DirectWindow) {
+    if let Some(waiting) = self.waiting.take() {
+      let cleared = waiting.pack == window.pack && waiting.len == window.len;
+      if !cleared {
+        self.waiting.set(Some(waiting));
+      }
+    }
+    self.direct_windows.push_back(window);
+  }
+
+  /// Records a verified read-through integrity failure for `Stage::DirectPack`, clearing any
+  /// queued bypass windows so the next turn refuses with `StoreRefused::FragmentUnreadable`.
+  pub fn reject_direct_window(&mut self) {
+    self.direct_rejected = true;
+    self.direct_windows.clear();
+    self.waiting.set(None);
+  }
+
+  /// Total bytes currently held by queued [`crate::upload::DirectWindow`] buffers.
+  pub fn direct_window_queued_bytes(&self) -> u64 {
+    self.direct_windows.iter().fold(0_u64, |sum, w| {
+      sum.saturating_add(to_u64(w.hashed.bytes().len()))
+    })
+  }
+
+  /// Returns the next `DirectPack` window index after any queued [`crate::upload::DirectWindow`]s.
+  pub fn direct_window_next_index(&self, store_window: usize) -> Option<u64> {
+    let Stage::DirectPack { content, len, from } = self.stage else {
+      return None;
+    };
+    if from >= len || self.direct_rejected {
+      return None;
+    }
+    let win = to_u64(store_window).max(1);
+    let cursor_idx = from.checked_div(win).unwrap_or(0);
+    if let Some(back) = self.direct_windows.back()
+      && back.pack == content
+      && back.len == len
+      && back.index >= cursor_idx
+    {
+      return Some(back.index.saturating_add(1));
+    }
+    Some(cursor_idx)
+  }
+
+  /// Returns up to `max_windows` distinct upcoming pack windows in exact read order for pipelined
+  /// prefetch across Path A (`DirectPack`) and Path B (`Checking`/`Copy`/`Loose`).
+  pub fn upcoming_pack_windows(
+    &self,
+    store: &ContentStore,
+    max_windows: usize,
+  ) -> Vec<packed::Waited> {
+    if max_windows == 0 {
+      return Vec::new();
+    }
+    let window = to_u64(store.window()).max(1);
+    if let Stage::DirectPack { content, len, from } = self.stage {
+      return collect_span_windows((content, len), (from, len), window, max_windows);
+    }
+    if !self.stopped_any {
+      return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_windows);
+    let mut seen: Vec<(ContentId, u64)> = Vec::with_capacity(max_windows);
+    if let Some(checking) = &self.checking {
+      let start = checking.place.offset.saturating_add(checking.check.at());
+      let end = checking
+        .place
+        .offset
+        .saturating_add(checking.raw_len)
+        .min(checking.place.len);
+      push_span_windows(
+        (checking.place.pack, checking.place.len),
+        (start, end),
+        (window, max_windows),
+        (&mut seen, &mut out),
+      );
+    }
+    if let Some(Pending::Copy {
+      content,
+      len,
+      from,
+      to,
+    }) = &self.pending
+    {
+      push_span_windows(
+        (*content, *len),
+        (*from, *to),
+        (window, max_windows),
+        (&mut seen, &mut out),
+      );
+    }
+    if out.len() < max_windows
+      && let Stage::Loose { from } = self.stage
+    {
+      self.collect_loose_upcoming(store, from, (window, max_windows), (&mut seen, &mut out));
+    }
+    out
+  }
+
+  /// Scans up to one window of `self.order` entries starting at `from` to gather upcoming distinct
+  /// pack windows for Path B pipelined prefetch without touching non-selected blob windows.
+  fn collect_loose_upcoming(
+    &self,
+    store: &ContentStore,
+    from: u64,
+    (window, max_windows): (u64, usize),
+    (seen, out): (&mut Vec<(ContentId, u64)>, &mut Vec<packed::Waited>),
+  ) {
+    let Ok(start_idx) = usize::try_from(from) else {
+      return;
+    };
+    let scan_cap = order_entries(store);
+    let Some(slice) = self.order.get(start_idx..) else {
+      return;
+    };
+    for entry in slice.iter().take(scan_cap) {
+      if out.len() >= max_windows {
+        break;
+      }
+      if entry.pack == WHOLE_PACK_ORDINAL || self.loose_at.contains(entry.position) {
+        continue;
+      }
+      let Some(&(pack, len)) = usize::try_from(entry.pack)
+        .ok()
+        .and_then(|idx| self.pack_lens.get(idx))
+      else {
+        continue;
+      };
+      let end = entry.offset.saturating_add(entry.raw_len.max(1)).min(len);
+      push_span_windows(
+        (pack, len),
+        (entry.offset, end),
+        (window, max_windows),
+        (seen, out),
+      );
+    }
+  }
+
+  /// [`Self::advance`] with zero-copy buffer swap into `out` when a verified [`DirectWindow`]
+  /// satisfies an aligned `Stage::DirectPack` `Away` window.
+  pub(crate) fn advance_into_vec(
+    &mut self,
+    repository: &Repository,
+    store: &ContentStore,
+    turn: Turn<'_>,
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<Progress, StoreRefused> {
+    if self.pending.is_none()
+      && self.by_entry.is_none()
+      && out.is_empty()
+      && let Stage::DirectPack { content, len, from } = self.stage
+      && from < len
+      && let Some(res) = self.try_direct_bypass_into_vec(store, (content, len, from), out)
+    {
+      return res;
+    }
+    self.advance(repository, store, turn, admission, out)
+  }
+
+  /// Attempts zero-copy emission of an aligned `Away` `Stage::DirectPack` window from
+  /// `self.direct_windows`, returning `None` when the window is resident or no bypass buffer is
+  /// queued so [`Self::advance`] handles it normally.
+  fn try_direct_bypass_into_vec(
+    &mut self,
+    store: &ContentStore,
+    (content, len, from): (ContentId, u64, u64),
+    out: &mut Vec<u8>,
+  ) -> Option<Result<Progress, StoreRefused>> {
+    if self.direct_rejected {
+      self.stage = Stage::Refused(StoreRefused::FragmentUnreadable);
+      return Some(Err(StoreRefused::FragmentUnreadable));
+    }
+    let window = to_u64(store.window()).max(1);
+    let index = from.checked_div(window).unwrap_or(0);
+    let start = index.saturating_mul(window);
+    if from != start || store.window_at(&content, len, index).is_some() {
+      return None;
+    }
+    let bypass = self.take_matching_direct_window(content, len, index)?;
+    self.counters.turns = self.counters.turns.saturating_add(1);
+    if from == 0 && !self.direct_counted {
+      self.direct_counted = true;
+      self.counters.direct_pack_streams = self.counters.direct_pack_streams.saturating_add(1);
+    }
+    if let Err(refused) = verify_direct_bypass(store, (content, len, from, index, start), &bypass) {
+      self.stage = Stage::Refused(refused);
+      return Some(Err(refused));
+    }
+    let bytes = bypass.hashed.into_bytes();
+    let piece_len = to_u64(bytes.len());
+    let upto = from.saturating_add(piece_len);
+    self.counters.direct_pack_bypass_windows =
+      self.counters.direct_pack_bypass_windows.saturating_add(1);
+    *out = bytes;
+    self.at = self.at.saturating_add(piece_len);
+    self.last_stop = None;
+    if upto >= len {
+      self.stage = Stage::Done;
+      Some(Ok(Progress::Done))
+    } else {
+      self.stage = Stage::DirectPack {
+        content,
+        len,
+        from: upto,
+      };
+      Some(Ok(Progress::More))
+    }
+  }
+
+  /// Drops any stale queued [`crate::upload::DirectWindow`] preceding `index` and pops the window
+  /// matching `(content, len, index)`, if present.
+  fn take_matching_direct_window(
+    &mut self,
+    content: ContentId,
+    len: u64,
+    index: u64,
+  ) -> Option<crate::upload::DirectWindow> {
+    while let Some(front) = self.direct_windows.front() {
+      if front.pack == content && front.len == len && front.index < index {
+        self.direct_windows.pop_front();
+        continue;
+      }
+      break;
+    }
+    let matches = self
+      .direct_windows
+      .front()
+      .is_some_and(|front| front.pack == content && front.len == len && front.index == index);
+    matches.then(|| self.direct_windows.pop_front()).flatten()
   }
 
   /// One turn: units of work until the turn's quantum is spent, at least one, the bytes put to `out` (module docs),
@@ -1403,7 +1666,10 @@ impl<A: Answered> Upload<A> {
       depth: self.depth,
       exchange: cx.exchange,
     };
-    let level = fragment::level(row.kind, &first, &mut learning).map_err(StoreRefused::Encoding)?;
+    let level = self
+      .encoder
+      .level_for(row.kind, &first, &mut learning)
+      .map_err(StoreRefused::Encoding)?;
     if !had_level && self.levels.has_kind(row.kind) {
       cx.repository.note_levels(&self.levels);
     }
@@ -1525,14 +1791,17 @@ impl<A: Answered> Upload<A> {
   }
 
   /// Streams one `ContentStore` window of a verified self-contained packfile verbatim without
-  /// re-hashing or re-packing (Path A), stopping cleanly on any evicted (`Away`) window for
-  /// `read_ahead` bring-back.
+  /// re-hashing or re-packing (Path A), using a BLAKE3-verified [`crate::upload::DirectWindow`]
+  /// bypass when the window is `Away` and stopping cleanly otherwise for `read_ahead` bring-back.
   fn copy_direct_pack_window(
     &mut self,
     store: &ContentStore,
     (content, len, from): (ContentId, u64, u64),
     out: &mut impl Out,
   ) -> Result<Stage, StoreRefused> {
+    if self.direct_rejected {
+      return Err(StoreRefused::FragmentUnreadable);
+    }
     if from == 0 && !self.direct_counted {
       self.direct_counted = true;
       self.counters.direct_pack_streams = self.counters.direct_pack_streams.saturating_add(1);
@@ -1540,23 +1809,40 @@ impl<A: Answered> Upload<A> {
     if from >= len {
       return Ok(Stage::Done);
     }
-    let window = to_u64(store.window());
+    let window = to_u64(store.window()).max(1);
     let index = from.checked_div(window).unwrap_or(0);
     let start = index.saturating_mul(window);
-    let Some(bytes) = store.window_at(&content, len, index) else {
-      let waited = packed::Waited {
-        pack: content,
-        len,
-        offset: from,
-      };
-      if store.away_window(&content, len, from).is_some() && self.stop_at(store, waited) {
-        return Ok(Stage::DirectPack { content, len, from });
-      }
-      return Err(StoreRefused::FragmentUnreadable);
+    if let Some(bytes) = store.window_at(&content, len, index) {
+      let _ = self.take_matching_direct_window(content, len, index);
+      return self.emit_direct_pack_slice((content, len, from, start), &bytes, out);
+    }
+    if let Some(bypass) = self.take_matching_direct_window(content, len, index) {
+      verify_direct_bypass(store, (content, len, from, index, start), &bypass)?;
+      self.counters.direct_pack_bypass_windows =
+        self.counters.direct_pack_bypass_windows.saturating_add(1);
+      return self.emit_direct_pack_slice((content, len, from, start), bypass.hashed.bytes(), out);
+    }
+    let waited = packed::Waited {
+      pack: content,
+      len,
+      offset: from,
     };
+    if store.away_window(&content, len, from).is_some() && self.stop_at(store, waited) {
+      return Ok(Stage::DirectPack { content, len, from });
+    }
+    Err(StoreRefused::FragmentUnreadable)
+  }
+
+  /// Emits the requested byte range of one `Stage::DirectPack` window and returns the next stage.
+  fn emit_direct_pack_slice(
+    &mut self,
+    (content, len, from, start): (ContentId, u64, u64, u64),
+    bytes: &[u8],
+    out: &mut impl Out,
+  ) -> Result<Stage, StoreRefused> {
     let upto = len.min(start.saturating_add(to_u64(bytes.len())));
     let piece = within(
-      &bytes,
+      bytes,
       from.saturating_sub(start),
       upto.saturating_sub(start),
     )?;
@@ -2391,7 +2677,7 @@ impl<A: Answered> Upload<A> {
   fn take_checking_or_header(
     &mut self,
     cx: &Context<'_>,
-    obj_len: u64,
+    (obj_len, raw_len): (u64, u64),
     place: InPack,
   ) -> ReuseHeader {
     if let Some(pending) = self.checking.take()
@@ -2403,6 +2689,7 @@ impl<A: Answered> Upload<A> {
     match packed::entry_header(cx.store, (place, self.format), room) {
       Ok((header, data)) => ReuseHeader::Ready(PendingCrc {
         place,
+        raw_len,
         header,
         data,
         check: packed::RawCrc::default(),
@@ -2419,7 +2706,7 @@ impl<A: Answered> Upload<A> {
     cx: &Context<'_>,
     (obj_len, place, packed): (u64, InPack, rows::PackedRow),
   ) -> CrcChecked {
-    let mut pending = match self.take_checking_or_header(cx, obj_len, place) {
+    let mut pending = match self.take_checking_or_header(cx, (obj_len, packed.len), place) {
       ReuseHeader::Ready(pending) => pending,
       ReuseHeader::Stopped => return CrcChecked::Stopped,
       ReuseHeader::Unreadable => return CrcChecked::Missed,
@@ -2895,7 +3182,10 @@ impl<A: Answered> Upload<A> {
       depth: self.depth,
       exchange: cx.exchange,
     };
-    let level = fragment::level(row.kind, first, &mut learning).map_err(StoreRefused::Encoding)?;
+    let level = self
+      .encoder
+      .level_for(row.kind, first, &mut learning)
+      .map_err(StoreRefused::Encoding)?;
     if !had_level && self.levels.has_kind(row.kind) {
       cx.repository.note_levels(&self.levels);
     }
@@ -3392,6 +3682,78 @@ impl Repository {
   }
 }
 
+/// Verifies a driver-supplied [`crate::upload::DirectWindow`] against `ContentStore::window_holding`
+/// (pack id, pack length, window index, byte length, and non-forgeable plain BLAKE3 identity)
+/// before emitting any bypass bytes on Path A.
+fn verify_direct_bypass(
+  store: &ContentStore,
+  (content, len, from, index, start): (ContentId, u64, u64, u64, u64),
+  bypass: &crate::upload::DirectWindow,
+) -> Result<(), StoreRefused> {
+  if bypass.pack != content || bypass.len != len || bypass.index != index {
+    return Err(StoreRefused::FragmentUnreadable);
+  }
+  let Some((expected_id, expected_start, expected_len)) = store.window_holding(&content, len, from)
+  else {
+    return Err(StoreRefused::FragmentUnreadable);
+  };
+  if expected_start != start
+    || to_u64(bypass.hashed.bytes().len()) != expected_len
+    || bypass.hashed.identity() != expected_id
+  {
+    return Err(StoreRefused::FragmentUnreadable);
+  }
+  Ok(())
+}
+
+/// Collects up to `max_windows` sequential window starts covering `[from, to)` within `(pack, len)`.
+fn collect_span_windows(
+  (pack, len): (ContentId, u64),
+  (from, to): (u64, u64),
+  window: u64,
+  max_windows: usize,
+) -> Vec<packed::Waited> {
+  let mut seen = Vec::with_capacity(max_windows);
+  let mut out = Vec::with_capacity(max_windows);
+  push_span_windows(
+    (pack, len),
+    (from, to),
+    (window, max_windows),
+    (&mut seen, &mut out),
+  );
+  out
+}
+
+/// Appends distinct window starts covering `[from, to)` within `(pack, len)` into `out` up to
+/// `max_windows`.
+fn push_span_windows(
+  (pack, len): (ContentId, u64),
+  (from, to): (u64, u64),
+  (window, max_windows): (u64, usize),
+  (seen, out): (&mut Vec<(ContentId, u64)>, &mut Vec<packed::Waited>),
+) {
+  if from >= to || from >= len || out.len() >= max_windows {
+    return;
+  }
+  let end = to.min(len);
+  let first_idx = from.checked_div(window).unwrap_or(0);
+  let last_idx = end.saturating_sub(1).checked_div(window).unwrap_or(0);
+  for index in first_idx..=last_idx {
+    if out.len() >= max_windows {
+      break;
+    }
+    if seen.iter().any(|&(p, i)| p == pack && i == index) {
+      continue;
+    }
+    let offset = index.saturating_mul(window);
+    if offset >= len {
+      break;
+    }
+    seen.push((pack, index));
+    out.push(packed::Waited { pack, len, offset });
+  }
+}
+
 fn to_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
@@ -3405,4 +3767,199 @@ thread_local! {
   /// Whether no pushed entry is sent on by its kept CRC32 (true: each rebuilt to be checked, its raw entry, base and
   /// object read): a test's way to stand a stream at the check's reads (r165's reds).
   pub(crate) static KEPT_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod w12d_direct_pack_tests {
+  use super::*;
+  use crate::store::learn::{Clock, Exchange, Rates};
+  use crate::upload::DirectWindow;
+
+  struct StillClock;
+  impl Clock for StillClock {
+    fn now_ns(&mut self) -> u64 {
+      0
+    }
+  }
+
+  struct DirectAnswer {
+    pack: ContentId,
+    len: u64,
+    empty: Positions,
+  }
+
+  impl Answered for DirectAnswer {
+    fn runs(&self) -> &[Versions] {
+      &[]
+    }
+    fn objects(&self) -> &Positions {
+      &self.empty
+    }
+    fn thin(&self) -> bool {
+      false
+    }
+    fn ofs_delta(&self) -> bool {
+      true
+    }
+    fn direct_pack(&self) -> Option<(ContentId, u64)> {
+      Some((self.pack, self.len))
+    }
+    fn admits(&self, _kind: Kind, _size: u64) -> bool {
+      true
+    }
+  }
+
+  fn test_exchange() -> Exchange {
+    Exchange {
+      ns: 1,
+      bytes: 1,
+      rates: Rates {
+        deflate_ns_per_kib: [1; 10],
+        deflate_saved_per_mille: [500; 10],
+        search_ns_per_kib: 1,
+      },
+    }
+  }
+
+  fn away_pack_fixture(window: usize) -> (ContentStore, slates_vcs::ContentId, Vec<u8>) {
+    let mut store = ContentStore::new(u64::MAX, window).expect("store");
+    let raw_pack: Vec<u8> = (0..(window * 3 + 777))
+      .map(|i| u8::try_from((i.wrapping_mul(31) ^ (i >> 3)) % 251).unwrap())
+      .collect();
+    let pack_root = store.put_object(&raw_pack).expect("put pack");
+    let layout = store.object_layout(&pack_root);
+    assert_eq!(layout.len(), 4);
+    for (win_id, _) in &layout {
+      assert!(store.mark_landed(win_id));
+      store.let_go(win_id).expect("let go window");
+      assert!(store.is_away(win_id));
+    }
+    (store, pack_root, raw_pack)
+  }
+
+  fn drain_direct_upload(
+    upload: &mut Upload<DirectAnswer>,
+    repo: &Repository,
+    store: &ContentStore,
+  ) -> Vec<u8> {
+    let mut emitted = Vec::new();
+    let mut admission = Admission::new(u64::MAX);
+    let mut clock = StillClock;
+    loop {
+      let mut scratch = Vec::new();
+      let progress = upload
+        .advance_into_vec(
+          repo,
+          store,
+          Turn {
+            clock: &mut clock,
+            exchange: test_exchange(),
+            quantum_ns: u64::MAX,
+          },
+          &mut admission,
+          &mut scratch,
+        )
+        .expect("verified bypass succeeds");
+      emitted.extend_from_slice(&scratch);
+      if progress == Progress::Done {
+        return emitted;
+      }
+    }
+  }
+
+  /// W12-D Path A DirectPack bypass positive + hostile-input 1-byte corruption tests:
+  /// 1) Supplying verified `DirectWindow`s for every `Away` window emits byte-identical pack bytes
+  ///    with `direct_pack_bypass_windows == windows.len()` while keeping all windows `Away` in
+  ///    `ContentStore` (zero `bring_back` churn).
+  /// 2) Flipping 1 byte inside an `Away` `DirectWindow` is rejected immediately with exact
+  ///    `StoreRefused::FragmentUnreadable` and emits zero corrupt bytes.
+  #[test]
+  fn direct_pack_bypass_streams_verified_away_windows_and_rejects_one_byte_corruption() {
+    let window = 4096usize;
+    let (store, pack_root, raw_pack) = away_pack_fixture(window);
+    let len = u64::try_from(raw_pack.len()).unwrap();
+    let layout = store.object_layout(&pack_root);
+    let repo = Repository::new(ObjectFormat::Sha1);
+
+    let mut upload = Upload::new(
+      DirectAnswer {
+        pack: pack_root,
+        len,
+        empty: Positions::new(),
+      },
+      &repo,
+    );
+    for (idx, chunk) in raw_pack.chunks(window).enumerate() {
+      upload.supply_direct_window(DirectWindow {
+        pack: pack_root,
+        len,
+        index: u64::try_from(idx).unwrap(),
+        hashed: slates_vcs::Hashed::of(chunk.to_vec()),
+      });
+    }
+    let emitted = drain_direct_upload(&mut upload, &repo, &store);
+    assert_eq!(emitted, raw_pack, "byte-identical DirectPack output");
+    assert_eq!(upload.counters().direct_pack_streams, 1);
+    assert_eq!(upload.counters().direct_pack_bypass_windows, 4);
+    assert!(
+      layout.iter().all(|(win_id, _)| store.is_away(win_id)),
+      "ContentStore windows must remain Away with zero bring_back churn"
+    );
+
+    let mut hostile = Upload::new(
+      DirectAnswer {
+        pack: pack_root,
+        len,
+        empty: Positions::new(),
+      },
+      &repo,
+    );
+    hostile.supply_direct_window(DirectWindow {
+      pack: pack_root,
+      len,
+      index: 0,
+      hashed: slates_vcs::Hashed::of(raw_pack[..window].to_vec()),
+    });
+    let mut corrupted = raw_pack[window..2 * window].to_vec();
+    corrupted[123] ^= 0x01;
+    hostile.supply_direct_window(DirectWindow {
+      pack: pack_root,
+      len,
+      index: 1,
+      hashed: slates_vcs::Hashed::of(corrupted),
+    });
+    let mut admission = Admission::new(u64::MAX);
+    let mut clock = StillClock;
+    let mut first = Vec::new();
+    let p0 = hostile
+      .advance_into_vec(
+        &repo,
+        &store,
+        Turn {
+          clock: &mut clock,
+          exchange: test_exchange(),
+          quantum_ns: u64::MAX,
+        },
+        &mut admission,
+        &mut first,
+      )
+      .expect("window 0 clean");
+    assert_eq!(p0, Progress::More);
+    let mut second = Vec::new();
+    let err = hostile
+      .advance_into_vec(
+        &repo,
+        &store,
+        Turn {
+          clock: &mut clock,
+          exchange: test_exchange(),
+          quantum_ns: u64::MAX,
+        },
+        &mut admission,
+        &mut second,
+      )
+      .expect_err("corrupted window 1 must be rejected");
+    assert_eq!(err, StoreRefused::FragmentUnreadable);
+    assert!(second.is_empty(), "corrupt bytes must never be emitted");
+  }
 }
