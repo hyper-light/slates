@@ -12782,3 +12782,182 @@ fn w10_r3_sync_bypass_does_not_contaminate_non_atomic_batch_timing() {
     );
   });
 }
+
+/// Builds a two-commit chain `(c1, c2)` and a single pack carrying both commits and their trees.
+fn two_commit_pack() -> (String, String, Vec<u8>) {
+  let (c1, mut objs) = flat_commit(1, "c1", None);
+  let (c2, objs2) = flat_commit(1, "c2", Some(c1));
+  objs.extend(objs2);
+  (c1.to_string(), c2.to_string(), pack_of_objects(&objs))
+}
+
+/// Returns `(main_green, member_origin_of_branch)` for `branch` in `repo`.
+fn main_and_origin(
+  repo: RepositoryId,
+  branch: &str,
+) -> (
+  slates_db::catalog::VolumeId,
+  Option<slates_db::catalog::MemberOrigin>,
+) {
+  on_state(|state| {
+    let repos = state.db.partition().repositories();
+    let main_green = repos.branch(repo, "main").expect("main");
+    let green = repos.branch(repo, branch).expect("branch");
+    (main_green, repos.member(green).map(|m| m.origin))
+  })
+}
+
+/// Festival #7 regression (a1): exact `git-git.git` unborn-default shape (`alias` + unborn default
+/// `main` at the same commit `c1`, followed by `next` at `c2` in one non-atomic push).
+async fn assert_unborn_default_same_commit_then_create(repo: RepositoryId) {
+  let (c1, c2, pack) = two_commit_pack();
+  let req = request(
+    &[
+      ("", c1.as_str(), b"refs/heads/alias"),
+      ("", c1.as_str(), b"refs/heads/main"),
+      ("", c2.as_str(), b"refs/heads/next"),
+    ],
+    CAPABILITIES,
+    &pack,
+  );
+  let rec = pushed_awaited(repo, &req).await;
+  assert_eq!(
+    reasons(&rec),
+    vec![b"ok".to_vec(); 3],
+    "alias, unborn default main, and subsequent create next must all commit ok"
+  );
+  let (main_green, next_origin) = main_and_origin(repo, "next");
+  assert_eq!(
+    next_origin,
+    Some(slates_db::catalog::MemberOrigin::Branch {
+      from: main_green,
+      version: 1,
+    }),
+    "next must branch from materialized (main, version 1), never stale unborn version 0"
+  );
+  let next_files = on_state(|state| {
+    let green = state
+      .db
+      .partition()
+      .repositories()
+      .branch(repo, "next")
+      .expect("next");
+    crate::green_ready::made_now(state, green);
+    files(state, repo, "next")
+  });
+  assert_eq!(next_files, vec![("f00000".to_owned(), b"c2 0\n".to_vec())]);
+}
+
+/// Festival #7 sibling (a2): unborn default `main` bringing unindexed `c1` followed by `copy`
+/// creating at `c2` which is already indexed on an owing non-default branch `seed`.
+async fn assert_unborn_default_then_indexed_owing_create(repo: RepositoryId) {
+  let (c1, c2, pack) = two_commit_pack();
+  let seed = request(
+    &[("", c2.as_str(), b"refs/heads/seed")],
+    CAPABILITIES,
+    &pack,
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"]);
+  let req = request(
+    &[
+      ("", c1.as_str(), b"refs/heads/main"),
+      ("", c2.as_str(), b"refs/heads/copy"),
+    ],
+    CAPABILITIES,
+    empty_pack(),
+  );
+  let rec = pushed_awaited(repo, &req).await;
+  assert_eq!(
+    reasons(&rec),
+    vec![b"ok".to_vec(); 2],
+    "unborn default main and subsequent create copy at indexed-owing c2 must both commit ok"
+  );
+  let (main_green, copy_origin) = main_and_origin(repo, "copy");
+  assert_eq!(
+    copy_origin,
+    Some(slates_db::catalog::MemberOrigin::Branch {
+      from: main_green,
+      version: 1,
+    }),
+    "copy must branch from materialized (main, version 1)"
+  );
+}
+
+/// Festival #7 sibling (b): `Update main (c1 -> c2)` where `c2` is already indexed on an owing
+/// branch `owing_side`, followed by `Create refs/tags/v2` at `c2` in the same non-atomic push.
+async fn assert_update_to_indexed_owing_commit_flushes_before_create(repo: RepositoryId) {
+  let (c1, c2, pack) = two_commit_pack();
+  let seed = request(
+    &[
+      ("", c1.as_str(), b"refs/heads/main"),
+      ("", c2.as_str(), b"refs/heads/owing_side"),
+    ],
+    CAPABILITIES,
+    &pack,
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"; 2]);
+  on_state(|state| {
+    let main_green = state
+      .db
+      .partition()
+      .repositories()
+      .branch(repo, "main")
+      .expect("main");
+    crate::green_ready::made_now(state, main_green);
+  });
+  let req = request(
+    &[
+      (c1.as_str(), c2.as_str(), b"refs/heads/main"),
+      ("", c2.as_str(), b"refs/tags/v2"),
+    ],
+    CAPABILITIES,
+    empty_pack(),
+  );
+  let rec = pushed_awaited(repo, &req).await;
+  assert_eq!(reasons(&rec), vec![b"ok".to_vec(); 2]);
+  let (main_green, v2_origin) = main_and_origin(repo, "refs/tags/v2");
+  assert_eq!(
+    v2_origin,
+    Some(slates_db::catalog::MemberOrigin::Branch {
+      from: main_green,
+      version: 2,
+    }),
+    "v2 must branch from (main, version 2) even when c2 was already indexed on owing_side"
+  );
+}
+
+/// Wave-10 Festival #7 regression gate (unborn-default `UpdateDeferred` sync commit and
+/// `BatchKind` pre-judge flush):
+/// Do: run three non-atomic pushes covering (a1) `alias` + unborn default `main` at same `c1` +
+/// `next` at `c2` (exact `git-git.git` shape), (a2) unborn default `main` at `c1` + `copy` at
+/// already-indexed-owing `c2`, and (b) `Update main (c1 -> c2)` (with `c2` indexed on owing
+/// `owing_side`) + `Create refs/tags/v2` at `c2`.
+/// Expect: every ref commits `ok`, `next` and `copy` branch from `(main, version 1)` (never failing
+/// with `failed to update ref` against stale unborn version 0), `v2` branches from `(main, version 2)`,
+/// and `ONE_CALL_BUILDS == 0`.
+#[test]
+fn w10_festival7_unborn_default_and_kind_transition_flush_before_create() {
+  on_stored_shard_awaited(
+    ["w10-f7-same", "w10-f7-owing", "w10-f7-upd"],
+    |[repo_a1, repo_a2, repo_b]| async move {
+      let one_call_before = on_state(|state| {
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_unborn_default_same_commit_then_create(repo_a1).await;
+      assert_unborn_default_then_indexed_owing_create(repo_a2).await;
+      assert_update_to_indexed_owing_commit_flushes_before_create(repo_b).await;
+      let one_call_after = on_state(|state| {
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(one_call_after, one_call_before);
+    },
+  );
+}

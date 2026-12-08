@@ -4026,7 +4026,6 @@ struct NonAtomicBatch {
   entries: Vec<StagedNonAtomic>,
   names: BTreeSet<String>,
   greens: BTreeSet<DbVolumeId>,
-  has_delete: bool,
   /// Whether any staged non-delete command (create or update) targets a newly-pushed object not
   /// yet indexed in `git.repository`, which must commit before a subsequent create so A-850/A-753
   /// base search finds it.
@@ -4362,35 +4361,43 @@ impl NonAtomicBatch {
     waiting
   }
 
-  /// Whether staged entries must flush before judging `command` (delete/non-delete boundary, same
-  /// namespace name already staged, or a newly-pushed create following an uncommitted newly-pushed
-  /// update or create that A-850/A-753 base search must observe in `git.repository`).
-  fn needs_flush_for_command(&self, command: &Command, target_indexed: bool) -> bool {
+  /// Whether staged entries must flush before judging `command`: delete/non-delete boundary,
+  /// staged updates before a create (preserving A-850/A-753 base visibility even when `command.new`
+  /// is already indexed on an owing ref), a newly-pushed create following an uncommitted
+  /// newly-pushed commit, or a namespace name or bound green already staged.
+  fn needs_flush_for_command(
+    &self,
+    command: &Command,
+    (target_indexed, target_green): (bool, Option<DbVolumeId>),
+  ) -> bool {
     if self.entries.is_empty() {
       return false;
     }
-    if self.has_delete != command.is_delete() {
+    if (self.last_kind == Some(BatchKind::Delete)) != command.is_delete() {
+      return true;
+    }
+    if self.last_kind == Some(BatchKind::Update) && command.is_create() {
       return true;
     }
     if self.has_uncommitted_new_commit && command.is_create() && !target_indexed {
       return true;
     }
     namespace_of(&command.name).is_some_and(|ns| self.names.contains(ns))
+      || target_green.is_some_and(|id| self.greens.contains(&id))
   }
 
-  /// Whether staged entries must flush before appending another planned change (same name, same
-  /// green, kind/delete switch, chain room cap, adaptive batch limit, or `Admission` room).
+  /// Whether staged entries must flush before appending another planned change (kind switch,
+  /// adaptive batch limit, same name, same green, chain room cap, or `Admission` room).
   fn needs_flush_for_planned(
     &self,
-    (ns, green, kind, is_delete): (&str, Option<DbVolumeId>, BatchKind, bool),
+    (ns, green, kind): (&str, Option<DbVolumeId>, BatchKind),
     (chain_bound, chain_room): (usize, usize),
     (item_bytes, admission_cap): (u64, u64),
   ) -> bool {
     if self.entries.is_empty() {
       return false;
     }
-    self.has_delete != is_delete
-      || self.last_kind.is_some_and(|prev| prev != kind)
+    self.last_kind != Some(kind)
       || self.entries.len() >= self.effective_limit()
       || self.names.contains(ns)
       || green.is_some_and(|id| self.greens.contains(&id))
@@ -4403,12 +4410,11 @@ impl NonAtomicBatch {
     &mut self,
     item: StagedNonAtomic,
     (ns, green): (String, Option<DbVolumeId>),
-    (is_delete, uncommitted_new_commit, chain_bound, df_rev): (bool, bool, usize, u64),
+    (uncommitted_new_commit, chain_bound, df_rev): (bool, usize, u64),
     (item_bytes, quantum_ns): (u64, u64),
   ) {
     if self.entries.is_empty() {
       self.df_revision = df_rev;
-      self.has_delete = is_delete;
       let ask_ns = quantum_ns.clamp(1, NON_ATOMIC_BATCH_TARGET_NS);
       self.next_wait_ask_ns = slates_rt::futures::now_ns().saturating_add(ask_ns);
     }
@@ -4427,7 +4433,6 @@ impl NonAtomicBatch {
   fn take_entries(&mut self) -> (Vec<StagedNonAtomic>, u64) {
     self.names.clear();
     self.greens.clear();
-    self.has_delete = false;
     self.has_uncommitted_new_commit = false;
     self.staged_chain_bytes = 0;
     self.staged_bytes = 0;
@@ -4680,9 +4685,14 @@ impl Judge for ServerJudge<'_> {
     *self.create_prepared = None;
     let ns = self.state.config.step_quantum_ns();
     let target_indexed = self.target_is_indexed(command);
+    let target_green = if self.non_atomic_batch.greens.is_empty() {
+      None
+    } else {
+      bound(self.state, self.record.id, &command.name)
+    };
     if self
       .non_atomic_batch
-      .needs_flush_for_command(command, target_indexed)
+      .needs_flush_for_command(command, (target_indexed, target_green))
     {
       if !self
         .push
@@ -4734,10 +4744,9 @@ impl Judge for ServerJudge<'_> {
   fn append(&mut self, command: &Command, entry: Entry) -> Result<Vec<Reported>, Declined> {
     let declined = |unappended: Unappended| works::append_declined(&command.name, &unappended);
     self.check_append_df(command, receive::REFNAME_CONFLICT)?;
-    let entry_head = self.entry_expected_head(&entry);
+    let expected_head = self.entry_expected_head(&entry);
     let planned = self.planned(command, entry, 0).map_err(declined)?;
     self.validate_staged_create(&planned).map_err(declined)?;
-    let expected_head = entry_head.or_else(|| self.deferred_update_head(&planned));
     let (ns_opt, green, is_delete, chain_bound) = planned_meta(&planned);
     let ns = ns_opt
       .or_else(|| namespace_of(&command.name).map(str::to_owned))
@@ -4895,8 +4904,8 @@ impl ServerJudge<'_> {
   }
 
   /// Whether a non-atomic command must bypass batch staging and commit synchronously right away
-  /// (intra-push D/F participant, large `Increment`, or single item exceeding total `Admission`
-  /// room).
+  /// (unborn default branch transitioning to born/owing via `UpdateDeferred`, intra-push D/F
+  /// participant, large `Increment`, or single item exceeding total `Admission` room).
   fn must_commit_non_atomic_sync(
     &self,
     command: &Command,
@@ -4907,7 +4916,8 @@ impl ServerJudge<'_> {
     let room_after_flush = self
       .batch_admission_cap
       .saturating_sub(self.non_atomic_batch.late_declined_bytes);
-    self.non_atomic_batch.must_commit_sync(&command.name)
+    matches!(planned.0, BranchChange::UpdateDeferred { .. })
+      || self.non_atomic_batch.must_commit_sync(&command.name)
       || self.is_large_work_change(planned, chain_bound)
       || item_bytes > room_after_flush
   }
@@ -4922,7 +4932,7 @@ impl ServerJudge<'_> {
   ) {
     let chain_room = self.state.db.partition().green_chain_room();
     if self.non_atomic_batch.needs_flush_for_planned(
-      (&ns, green, kind, is_delete),
+      (&ns, green, kind),
       (chain_bound, chain_room),
       (item_bytes, self.batch_admission_cap),
     ) {
@@ -4935,7 +4945,7 @@ impl ServerJudge<'_> {
     self.non_atomic_batch.stage(
       staged,
       (ns, green),
-      (is_delete, uncommitted_new_commit, chain_bound, df_rev),
+      (uncommitted_new_commit, chain_bound, df_rev),
       (item_bytes, quantum),
     );
     let at_limit = self.non_atomic_batch.entries.len() >= self.non_atomic_batch.effective_limit();
@@ -5009,15 +5019,6 @@ impl ServerJudge<'_> {
       }
       Entry::Create { .. } => None,
     }
-  }
-
-  /// Resolves `(green, head)` for an unborn-default [`BranchChange::UpdateDeferred`] so a
-  /// concurrent race on the default green is caught prior to batched commit.
-  fn deferred_update_head(&self, planned: &Planned) -> Option<(DbVolumeId, u64)> {
-    let BranchChange::UpdateDeferred { green, .. } = &planned.0 else {
-      return None;
-    };
-    Some((*green, self.state.db.partition().green_head(*green)))
   }
 
   /// Whether `planned` carries a large materialized `Increment` above the shard's single-quantum
