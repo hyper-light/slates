@@ -1742,7 +1742,9 @@ impl ShardBulkCache {
   }
 
   /// Charges `delta` bytes against the live `ShardBudget` when running on a shard thread (netting
-  /// against queued releases first); returns `Ok(charged_to_shard)` (`0` in off-shard unit tests).
+  /// against queued releases first); returns `Ok(charged_to_shard)` (`Ok(0)` only on
+  /// [`crate::state::StateAccess::Absent`] in off-shard unit tests; refuses on `Borrowed`,
+  /// `Fenced`, or `Retention(_)` so uncharged memory never slips through).
   fn charge_shard(&mut self, delta: u64) -> Result<u64, ()> {
     if delta == 0 {
       return Ok(0);
@@ -1752,13 +1754,18 @@ impl ShardBulkCache {
       self.pending_shard_release = self.pending_shard_release.saturating_sub(delta);
       return Ok(delta);
     }
-    match crate::state::with_state(|state| state.store.grow(delta)) {
-      Some(Ok(_)) => {
+    match crate::state::try_with_state(|state| state.store.grow(delta)) {
+      Ok(Ok(_)) => {
         self.shard_charged_bytes = self.shard_charged_bytes.saturating_add(delta);
         Ok(delta)
       }
-      Some(Err(_)) => Err(()),
-      None => Ok(0),
+      Ok(Err(_))
+      | Err(
+        crate::state::StateAccess::Borrowed
+        | crate::state::StateAccess::Fenced
+        | crate::state::StateAccess::Retention(_),
+      ) => Err(()),
+      Err(crate::state::StateAccess::Absent) => Ok(0),
     }
   }
 
@@ -2031,7 +2038,8 @@ impl ShardBulkCache {
 enum RecorderState {
   /// Actively accepting `reserve_hint`, `extend`, and `finish`.
   Recording,
-  /// Aborted after an unshrinkable allocation rollback; no further writes or commit allowed.
+  /// Aborted after an extend refusal or unshrinkable allocation rollback; no further writes or
+  /// commit allowed.
   Aborted,
   /// Completed via `finish()` or `Drop`; active key and charges already released.
   Finished,
@@ -2147,7 +2155,29 @@ impl BulkRecorder {
       self.shard_charged = 0;
       self.state = RecorderState::Aborted;
       Self::release_delta(all_charged, all_shard);
+    } else {
+      let freed = self.charged.saturating_sub(shrunk_cap);
+      let freed_shard = if self.shard_charged > 0 {
+        let want_shard = u64::try_from(shrunk_cap).unwrap_or(self.shard_charged);
+        self.shard_charged.saturating_sub(want_shard)
+      } else {
+        0
+      };
+      self.charged = shrunk_cap;
+      self.shard_charged = self.shard_charged.saturating_sub(freed_shard);
+      Self::release_delta(freed, freed_shard);
     }
+  }
+
+  /// Transitions an active recorder to [`RecorderState::Aborted`], counts a bulk-cache refusal,
+  /// and returns `false` so a caller ignoring `extend`'s return value can never commit a
+  /// truncated or gap-corrupted cache entry.
+  fn abort_extend(&mut self) -> bool {
+    if self.state == RecorderState::Recording {
+      self.state = RecorderState::Aborted;
+    }
+    record_bulk_refused();
+    false
   }
 
   /// Pre-sizes `self.body` once from a known stream payload lower bound (`Streaming::counted()`),
@@ -2166,27 +2196,24 @@ impl BulkRecorder {
     let _ = self.try_grow_to(hint_bytes);
   }
 
-  /// Appends `slice` while staying within `self.limit` and the shard's live budget; returns
-  /// `false` (and counts [`HG_BULK_CACHE_REFUSED`]) if refused or if the repository epoch moved.
+  /// Appends `slice` while staying within `self.limit` and the shard's live budget; transitions
+  /// to [`RecorderState::Aborted`], counts [`HG_BULK_CACHE_REFUSED`], and returns `false` if
+  /// refused or if the repository epoch moved.
   pub(crate) fn extend(&mut self, slice: &[u8]) -> bool {
     if self.state != RecorderState::Recording {
-      record_bulk_refused();
-      return false;
+      return self.abort_extend();
     }
     if slice.is_empty() {
       return true;
     }
     if current_epoch(self.key.repo_id) != self.key.epoch {
-      record_bulk_refused();
-      return false;
+      return self.abort_extend();
     }
     let Some(needed) = self.body.len().checked_add(slice.len()) else {
-      record_bulk_refused();
-      return false;
+      return self.abort_extend();
     };
     if needed > self.limit {
-      record_bulk_refused();
-      return false;
+      return self.abort_extend();
     }
     if needed > self.body.capacity() {
       let target = self
@@ -2197,8 +2224,7 @@ impl BulkRecorder {
         .min(self.limit);
       let grown = self.try_grow_to(target) || (target > needed && self.try_grow_to(needed));
       if !grown {
-        record_bulk_refused();
-        return false;
+        return self.abort_extend();
       }
     }
     self.body.extend_from_slice(slice);
@@ -2206,9 +2232,9 @@ impl BulkRecorder {
   }
 
   /// Commits the recorded bulk payload into [`HG_BULK_CACHE`] (releasing its active-recorder slot
-  /// and reconciling its budget charge); returns whether the payload was cached. Leaves
-  /// `self.state` un-finished and logs explicitly if `HG_BULK_CACHE` is already borrowed so
-  /// failures are never silently swallowed.
+  /// and reconciling its budget charge); returns whether the payload was cached. Marks
+  /// `self.state = RecorderState::Finished` and logs once if `HG_BULK_CACHE` is already borrowed
+  /// so failures are counted exactly once without a duplicate `Drop` log/counter increment.
   pub(crate) fn finish(mut self) -> bool {
     let was_aborted = self.state == RecorderState::Aborted;
     let committed = HG_BULK_CACHE.with(|cell| {
@@ -2233,6 +2259,7 @@ impl BulkRecorder {
     match committed {
       Some(ok) => ok,
       None => {
+        self.state = RecorderState::Finished;
         record_bulk_refused();
         slates_machine::log_line!(
           "slates-server: hg bulk recorder finish skipped because HG_BULK_CACHE is borrowed"
@@ -4698,9 +4725,10 @@ mod tests {
       rec3.finish()
     });
     assert!(!finish_ok);
-    assert!(
-      super::hg_bulk_cache_refused() > refused_before,
-      "busy borrow on BulkRecorder::finish must be counted, never silently swallowed"
+    assert_eq!(
+      super::hg_bulk_cache_refused(),
+      refused_before.saturating_add(1),
+      "busy borrow on BulkRecorder::finish must be counted exactly once (no Drop double-count)"
     );
     clear_local_for_test();
   }
@@ -4994,5 +5022,116 @@ mod tests {
     assert_empty_rounding_rollback(repo_id, 4097);
     assert_nonempty_rounding_rollback(repo_id, 4097);
     clear_local_for_test();
+  }
+
+  /// W12-A2 R2 P3 #1 (`BulkRecorder::extend` abort state): Do: append a valid prefix, then call
+  /// `extend` with an oversized slice (`> limit`), ignore `false`, call `extend` again with a
+  /// small tail, and call `finish()`.
+  /// Expect: the oversized `extend` transitions `state` to `Aborted`, subsequent `extend` and
+  /// `finish()` both return `false`, zero entries are cached (`lease_bulk` is `None`), and all
+  /// `recording_bytes` are released cleanly.
+  #[test]
+  fn bulk_recorder_extend_failure_aborts_and_blocks_truncated_commit() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x65; 16] };
+    let key = super::BulkKey {
+      namespace: 0x6500,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"abort-on-oversized-extend".to_vec(),
+    };
+    let cap = 256usize;
+    let mut rec =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    assert!(rec.extend(b"valid-prefix"));
+    assert!(!rec.extend(&vec![0xfe; cap.saturating_add(1)]));
+    assert_eq!(rec.state, super::RecorderState::Aborted);
+    assert!(!rec.extend(b"tail-after-gap"));
+    assert!(!rec.finish());
+    assert!(super::lease_bulk(&key, 1).is_none());
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+    assert_eq!(super::bulk_used_bytes_for_test(), 0);
+    clear_local_for_test();
+  }
+
+  /// W12-A2 R2 P4 #1 (`rollback_uncharged_growth` partial-shrink trim): Do: create a recorder with
+  /// `charged = 4096`, `body.len() = 2048` (`capacity = 2048`), and invoke
+  /// `rollback_uncharged_growth(delta = 3072, shard_delta = 0)` so `prior_charged (1024) <
+  /// shrunk_cap (2048) <= charged (4096)`.
+  /// Expect: the `else` arm trims `rec.charged` and `bulk_recording_bytes_for_test()` down to
+  /// `shrunk_cap` (2048) while keeping `RecorderState::Recording` and preserving `body`.
+  #[test]
+  fn bulk_recorder_rollback_trims_partial_shrink_within_charged() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x66; 16] };
+    let key = super::BulkKey {
+      namespace: 0x6600,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"rollback-partial-trim".to_vec(),
+    };
+    let cap = 8192usize;
+    let mut rec =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
+    assert!(rec.extend(&vec![0x33; 4096]));
+    assert!(rec.charged >= 4096);
+    rec.body.truncate(2048);
+    let delta = rec.charged.saturating_sub(1024);
+    rec.rollback_uncharged_growth(delta, 0);
+    let shrunk_cap = rec.body.capacity();
+    assert!(shrunk_cap >= 2048 && shrunk_cap < 4096);
+    assert_eq!(rec.state, super::RecorderState::Recording);
+    assert_eq!(rec.charged, shrunk_cap);
+    assert_eq!(super::bulk_recording_bytes_for_test(), shrunk_cap);
+    assert_recorder_commits_and_releases(rec, &key, repo_id, 2048);
+    clear_local_for_test();
+  }
+
+  /// W12-A2 R2 P3 #3 (`ShardBulkCache::charge_shard` distinguishes `StateAccess::Absent` from
+  /// `Borrowed`/`Fenced`): Do: call `charge_shard(1024)` off-shard (`Absent`), on a live shard
+  /// inside `observe_at` (`Borrowed`), and on a live shard with `consensus_failure` set (`Fenced`).
+  /// Expect: `Ok(0)` ONLY on `Absent`, and `Err(())` on `Borrowed` and `Fenced` so uncharged
+  /// memory can never slip past `ShardBudget`.
+  #[test]
+  fn shard_bulk_cache_charge_shard_refuses_borrowed_and_fenced_state() {
+    let mut off_shard = super::ShardBulkCache::default();
+    assert_eq!(off_shard.charge_shard(1024), Ok(0));
+
+    let (daemon, _port, _name) = start_daemon();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_at(&daemon, 0, move |_state| {
+      let mut nested = super::ShardBulkCache::default();
+      let borrowed_res = nested.charge_shard(1024);
+      let task = slates_rt::futures::spawn(async move {
+        let mut live = super::ShardBulkCache::default();
+        let live_res = live.charge_shard(1024);
+        if let Ok(charged) = live_res {
+          live.queue_shard_release(charged);
+          live.flush_shard_releases();
+        }
+        let prev = crate::state::with_state(|state| {
+          state
+            .consensus_failure
+            .replace(slates_anchor::AnchorError::PublicationInProgress)
+        })
+        .flatten();
+        let fenced_res = live.charge_shard(1024);
+        let _ = crate::state::with_state_at_shutdown(|state| {
+          state.consensus_failure = prev;
+        });
+        let _ = tx.send((borrowed_res, live_res, fenced_res));
+      })
+      .expect("spawn charge_shard probe");
+      let _ = slates_rt::futures::detach(task);
+    });
+    let (borrowed_res, live_res, fenced_res) = rx
+      .recv_timeout(IO_TIMEOUT)
+      .expect("charge_shard probe result");
+    daemon.stop();
+    assert_eq!(borrowed_res, Err(()));
+    assert_eq!(live_res, Ok(1024));
+    assert_eq!(fenced_res, Err(()));
   }
 }

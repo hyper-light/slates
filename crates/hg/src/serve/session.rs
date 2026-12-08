@@ -318,11 +318,11 @@ impl Producing {
   /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
   pub fn take_decode_batch(
     &mut self,
-    max_bytes: u64,
+    budget: super::getbundle::DecodeBudget,
     step_copy: crate::render::StepCopy,
   ) -> Option<super::getbundle::PendingDecodeBatch> {
     match self {
-      Producing::Bundle(answering) => answering.take_decode_batch(max_bytes, step_copy),
+      Producing::Bundle(answering) => answering.take_decode_batch(budget, step_copy),
       Producing::Revlogs(_) | Producing::Lookup(_) => None,
     }
   }

@@ -85,16 +85,19 @@ const UVARINT_LOW: u64 = 0x7f;
 const UVARINT_SHIFT: u32 = 7;
 /// Format: the bit of a varint's byte that says another follows.
 const UVARINT_MORE: u8 = 0x80;
-/// Format: Mercurial 7.2's longest unhashed fncache/dotencode store path (`store._maxstorepathlen`).
+/// Derived: pre-sizing heuristic for per-file stream path bytes anchored to Mercurial 7.2's
+/// `store._maxstorepathlen` (120 bytes, the unhashed fncache/dotencode threshold; not a hard wire
+/// upper bound since dotencoded or long paths may exceed it).
 const STREAM_HINT_PATH_BYTES: u64 = 120;
 /// Derived: worst-case `stream_out` (V1) head bytes (`0\n<files> <bytes>\n`): two decimal `u64`
 /// counts plus four status/separator bytes (matching `Streaming::head`).
 const STREAM_V1_HEAD_BYTES: u64 = DECIMAL_BYTES * 2 + 4;
-/// Derived: per-file `stream_out` (V1) entry header allowance (`<path>\0<decimal>\n`):
+/// Derived: per-file `stream_out` (V1) pre-sizing entry header heuristic (`<path>\0<decimal>\n`):
 /// `STREAM_HINT_PATH_BYTES` + `DECIMAL_BYTES` + NUL + newline.
 const STREAM_V1_ENTRY_ALLOWANCE: u64 = STREAM_HINT_PATH_BYTES + DECIMAL_BYTES + 2;
-/// Derived: per-file `stream2` (V2) entry header allowance (`<source><uvarint><uvarint><path>`):
-/// 1 source byte + two `UVARINT_BYTES` varints + `STREAM_HINT_PATH_BYTES`.
+/// Derived: per-file `stream2` (V2) pre-sizing entry header heuristic
+/// (`<source><uvarint><uvarint><path>`): 1 source byte + two `UVARINT_BYTES` varints +
+/// `STREAM_HINT_PATH_BYTES`.
 const STREAM_V2_ENTRY_ALLOWANCE: u64 = STREAM_HINT_PATH_BYTES + UVARINT_BYTES * 2 + 1;
 
 /// One rendered file: its path from the repository's root, and its bytes.
@@ -1474,6 +1477,11 @@ impl Streaming {
   /// does, whichever first ([`gather_spent`]); a split log's data a run of chunks within it.
   pub fn set_step_copy(&mut self, copy: StepCopy) {
     self.step_copy = Some(copy);
+  }
+
+  /// Active step copy budget in bytes, if configured via [`Streaming::set_step_copy`].
+  pub(crate) fn step_copy_bytes(&self) -> Option<u64> {
+    self.step_copy.map(|copy| copy.bytes)
   }
 
   /// Each gathering step since the last take ([`GatherTraced`]), for the tests' rule.

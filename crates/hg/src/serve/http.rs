@@ -283,19 +283,27 @@ impl Streamed {
     self.answering.peek_next_chunks(room)
   }
 
-  /// Estimated total payload bytes once a stream clone's count stage completes (`Counted::Served`),
-  /// used to pre-size `BulkRecorder` cleanly within shard admission ceilings.
+  /// Estimated total HTTP response body bytes once a stream clone's count stage completes
+  /// (`Counted::Served`), including any `application/mercurial-0.2` engine header
+  /// (`1 + engine.wire_name().len()`) and outer compression bound, used to pre-size
+  /// `BulkRecorder` cleanly within shard admission ceilings.
   pub fn stream_byte_hint(&self) -> Option<u64> {
-    self.answering.stream_byte_hint()
+    let payload = self.answering.stream_byte_hint()?;
+    let v2_head = if self.media_type == MEDIA_TYPE_V2 {
+      V2_LENGTH_BYTE.saturating_add(to_u64(self.engine.wire_name().len()))
+    } else {
+      0
+    };
+    Some(v2_head.saturating_add(compression::bound(self.engine, payload)))
   }
 
   /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
   pub fn take_decode_batch(
     &mut self,
-    max_bytes: u64,
+    budget: super::getbundle::DecodeBudget,
     step_copy: crate::render::StepCopy,
   ) -> Option<super::getbundle::PendingDecodeBatch> {
-    self.answering.take_decode_batch(max_bytes, step_copy)
+    self.answering.take_decode_batch(budget, step_copy)
   }
 
   /// Installs a [`super::getbundle::DecodedChunkBatch`] produced on the `decode_chunks_batch` seam.
