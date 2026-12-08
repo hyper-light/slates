@@ -1143,7 +1143,7 @@ fn put_tool_row(
 ) -> Result<ToolPutResult, StoreError> {
   state.held.clear();
   if !rows.get(key, &mut state.held)? {
-    write_tool_row_entry(rows, key, sequence, entry, &mut state.value)?;
+    write_tool_row_entry(rows, key, sequence, entry)?;
     return if cached_payload_live(
       rows,
       &entry.place,
@@ -1171,7 +1171,7 @@ fn put_tool_row(
     &mut state.payload_lens,
     &mut state.scratch,
   )? {
-    write_tool_row_entry(rows, key, sequence, entry, &mut state.value)?;
+    write_tool_row_entry(rows, key, sequence, entry)?;
     Ok(ToolPutResult::HealedDead)
   } else {
     Ok(ToolPutResult::DeadWatch(
@@ -1181,20 +1181,49 @@ fn put_tool_row(
   }
 }
 
-/// Encodes and writes one `I` row value (`text_id || TextRow`) at `key`.
+/// Encodes one `T` row value (`sequence || len || mark || base || place`) on the stack with zero
+/// heap allocation.
+fn encode_text_row(sequence: u64, entry: &TextEntry) -> [u8; TEXT_VALUE_BYTES] {
+  let mut buf = [0u8; TEXT_VALUE_BYTES];
+  stamp_bytes(&mut buf, 0, &sequence.to_le_bytes());
+  stamp_bytes(&mut buf, LONG, &entry.len.to_le_bytes());
+  let mark_at = LONG.saturating_mul(2);
+  stamp_bytes(
+    &mut buf,
+    mark_at,
+    &[mark_of(entry.base.is_some(), entry.form)],
+  );
+  let base_at = mark_at.saturating_add(1);
+  stamp_bytes(&mut buf, base_at, &entry.base.unwrap_or([0; IDENTITY]));
+  let payload_at = base_at.saturating_add(IDENTITY);
+  stamp_bytes(&mut buf, payload_at, &entry.place.payload);
+  let offset_at = payload_at.saturating_add(IDENTITY);
+  stamp_bytes(&mut buf, offset_at, &entry.place.offset.to_le_bytes());
+  let len_at = offset_at.saturating_add(LONG);
+  stamp_bytes(&mut buf, len_at, &entry.place.len.to_le_bytes());
+  buf
+}
+
+/// Encodes and writes one `I` row value (`text_id || TextRow`) at `key` on the stack with zero
+/// heap allocation.
 fn write_tool_row_entry(
   rows: &mut dyn crate::store::RowStore,
   key: &[u8],
   sequence: u64,
   entry: &TextEntry,
-  value: &mut Vec<u8>,
 ) -> Result<(), StoreError> {
-  value.clear();
-  value.extend_from_slice(&entry.text);
-  put_row_value(value, sequence, entry);
-  rows.put(key, value)?;
+  let mut buf = [0u8; TOOL_VALUE_BYTES];
+  stamp_bytes(&mut buf, 0, &entry.text);
+  let text_row = encode_text_row(sequence, entry);
+  stamp_bytes(&mut buf, IDENTITY, &text_row);
+  rows.put(key, &buf)?;
   Ok(())
 }
+
+/// Format: inline capacity of an `I`-row key buffer (`TOOL_KEY_FIXED + IDENTITY`), holding every
+/// 20-byte SHA-1 Mercurial node and 32-byte BLAKE3/SHA-256 tool id on the stack without heap
+/// allocation; longer tool ids spill into an overflow buffer.
+const TOOL_KEY_INLINE: usize = TOOL_KEY_FIXED + IDENTITY;
 
 /// Copies `src` into `buf` starting at `at` without panicking on out-of-bounds slices.
 fn stamp_bytes(buf: &mut [u8], at: usize, src: &[u8]) {
@@ -1205,20 +1234,22 @@ fn stamp_bytes(buf: &mut [u8], at: usize, src: &[u8]) {
 
 /// Reusable pre-prefixed key buffers for one [`put_entries`] call: stamps the fixed tag,
 /// big-endian repository id, and changeset sequence once up front, caches the last hashed path so
-/// consecutive revlog entries of the same path skip BLAKE3 re-hashing, and reuses one `Vec<u8>`
-/// for variable-length `I` keys with zero per-entry heap allocations.
+/// consecutive revlog entries of the same path skip BLAKE3 re-hashing, and formats standard
+/// (`<= IDENTITY`) `I` keys inline on the stack with zero heap allocations.
 struct PutKeyBuffers<'e> {
   keeper: [u8; KEEPER_KEY_BYTES],
   history: [u8; HISTORY_KEY_BYTES],
   text: [u8; TEXT_KEY_BYTES],
-  tool: Vec<u8>,
+  tool_inline: [u8; TOOL_KEY_INLINE],
+  tool_overflow: Vec<u8>,
+  path_hash: Identity,
+  tool_path_synced: bool,
   last_path: Option<&'e [u8]>,
 }
 
 impl<'e> PutKeyBuffers<'e> {
-  /// Initializes fixed `K`, `H`, `T`, and (when `max_tool_id_len > 0`) `I` key prefixes for
-  /// `(repository, sequence)`.
-  fn new(repository: u128, sequence: u64, max_tool_id_len: usize) -> Self {
+  /// Initializes fixed `K`, `H`, `T`, and inline `I` key prefixes for `(repository, sequence)`.
+  fn new(repository: u128, sequence: u64) -> Self {
     let repo_bytes = repository.to_be_bytes();
     let seq_bytes = sequence.to_be_bytes();
     let mut keeper = [0u8; KEEPER_KEY_BYTES];
@@ -1232,35 +1263,31 @@ impl<'e> PutKeyBuffers<'e> {
     let mut text = [0u8; TEXT_KEY_BYTES];
     stamp_bytes(&mut text, 0, &[TEXTS]);
     stamp_bytes(&mut text, 1, &repo_bytes);
-    let tool = if max_tool_id_len > 0 {
-      let mut buf = Vec::with_capacity(TOOL_KEY_FIXED.saturating_add(max_tool_id_len));
-      buf.push(TOOLS);
-      buf.extend_from_slice(&repo_bytes);
-      buf.resize(TOOL_KEY_FIXED, 0);
-      buf
-    } else {
-      Vec::new()
-    };
+    let mut tool_inline = [0u8; TOOL_KEY_INLINE];
+    stamp_bytes(&mut tool_inline, 0, &[TOOLS]);
+    stamp_bytes(&mut tool_inline, 1, &repo_bytes);
     Self {
       keeper,
       history,
       text,
-      tool,
+      tool_inline,
+      tool_overflow: Vec::new(),
+      path_hash: [0u8; IDENTITY],
+      tool_path_synced: false,
       last_path: None,
     }
   }
 
-  /// Updates the cached `path_hash` in `history` (and `tool` when allocated) only when `path`
-  /// changed.
+  /// Updates the cached `path_hash` in `history` only when `path` changed, deferring `tool_inline`
+  /// prefix updates until an entry actually carries a non-empty `tool_id`.
   fn set_path(&mut self, path: &'e [u8]) {
     if self.last_path == Some(path) {
       return;
     }
     let hash = *blake3::hash(path).as_bytes();
+    self.path_hash = hash;
     stamp_bytes(&mut self.history, REPO_PREFIX_BYTES, &hash);
-    if !self.tool.is_empty() {
-      stamp_bytes(&mut self.tool, REPO_PREFIX_BYTES, &hash);
-    }
+    self.tool_path_synced = false;
     self.last_path = Some(path);
   }
 
@@ -1285,12 +1312,25 @@ impl<'e> PutKeyBuffers<'e> {
     &self.history
   }
 
-  /// Formats `I[repo, last_path_hash, tool_id]` into the reused `tool` buffer.
-  /// Precondition: constructed with `max_tool_id_len > 0` and [`Self::set_path`] already called.
+  /// Formats `I[repo, last_path_hash, tool_id]` on the stack for standard (`<= IDENTITY`) ids or
+  /// into `tool_overflow` for longer ids. Precondition: [`Self::set_path`] already called.
   fn tool_for(&mut self, tool_id: &[u8]) -> &[u8] {
-    self.tool.truncate(TOOL_KEY_FIXED);
-    self.tool.extend_from_slice(tool_id);
-    &self.tool
+    if !self.tool_path_synced {
+      stamp_bytes(&mut self.tool_inline, REPO_PREFIX_BYTES, &self.path_hash);
+      self.tool_path_synced = true;
+    }
+    let total = TOOL_KEY_FIXED.saturating_add(tool_id.len());
+    if total <= TOOL_KEY_INLINE {
+      stamp_bytes(&mut self.tool_inline, TOOL_KEY_FIXED, tool_id);
+      return self.tool_inline.get(..total).unwrap_or(&self.tool_inline);
+    }
+    self.tool_overflow.clear();
+    self.tool_overflow.reserve(total);
+    if let Some(prefix) = self.tool_inline.get(..TOOL_KEY_FIXED) {
+      self.tool_overflow.extend_from_slice(prefix);
+    }
+    self.tool_overflow.extend_from_slice(tool_id);
+    &self.tool_overflow
   }
 
   /// Formats `T[repo, text]` in place.
@@ -1365,8 +1405,8 @@ impl<'a> PutIndexState<'a> {
       deleted_payload_existing: std::collections::HashSet::new(),
       tool_watch_payloads: std::collections::HashSet::new(),
       healed_dead_tool: false,
-      value: Vec::with_capacity(TOOL_VALUE_BYTES),
-      held: Vec::with_capacity(TOOL_VALUE_BYTES),
+      value: Vec::new(),
+      held: Vec::new(),
       scratch: Vec::new(),
     }
   }
@@ -1430,10 +1470,14 @@ fn next_live_row_base(
 }
 
 /// Unified text-id set and duplicate-multiplicity table for one [`put_entries`] batch, avoiding a
-/// second hash table allocation and second pass over `entries`.
+/// second hash table allocation, second pass over `entries`, and per-entry duplicate lookups when
+/// no duplicate text id exists in the batch.
 enum WrittenTexts {
   Single(Identity),
-  Many(std::collections::HashMap<Identity, bool>),
+  Many {
+    seen: std::collections::HashMap<Identity, bool>,
+    has_duplicates: bool,
+  },
 }
 
 impl WrittenTexts {
@@ -1442,26 +1486,37 @@ impl WrittenTexts {
       return Self::Single(only.text);
     }
     let mut seen = std::collections::HashMap::with_capacity(entries.len());
+    let mut has_duplicates = false;
     for entry in entries {
       seen
         .entry(entry.text)
-        .and_modify(|dup| *dup = true)
+        .and_modify(|dup| {
+          *dup = true;
+          has_duplicates = true;
+        })
         .or_insert(false);
     }
-    Self::Many(seen)
+    Self::Many {
+      seen,
+      has_duplicates,
+    }
   }
 
   fn is_duplicate(&self, text: &Identity) -> bool {
     match self {
       Self::Single(_) => false,
-      Self::Many(seen) => seen.get(text).copied().unwrap_or(false),
+      Self::Many {
+        has_duplicates: false,
+        ..
+      } => false,
+      Self::Many { seen, .. } => seen.get(text).copied().unwrap_or(false),
     }
   }
 
   fn contains(&self, text: &Identity) -> bool {
     match self {
       Self::Single(only) => *only == *text,
-      Self::Many(seen) => seen.contains_key(text),
+      Self::Many { seen, .. } => seen.contains_key(text),
     }
   }
 }
@@ -1633,9 +1688,8 @@ fn put_entry_indexes<'e>(
   if is_duplicate {
     return Ok(Some(DeferredPut::DupAbsent(index)));
   }
-  state.value.clear();
-  put_row_value(&mut state.value, sequence, entry);
-  rows.put(t_key, &state.value)?;
+  let encoded = encode_text_row(sequence, entry);
+  rows.put(t_key, &encoded)?;
   Ok(None)
 }
 
@@ -2668,9 +2722,9 @@ fn collect_unpromoted_put_watch(
 /// Watches each `T` row Phase B wrote fresh that a cold rebuild would find unhealthy (a dead
 /// payload, or a base chain not reaching a live whole text), as [`collect_unpromoted_put_watch`]
 /// watches deferred entries, so live, reopened, and rebuilt `W` rows agree. Runs after promotion,
-/// which can heal a base a fresh row names. Reuses `payload_lens`/`scratch` and memoizes each
-/// verified fresh entry into `health`, so consecutive revlog deltas resolve their base in O(1)
-/// without re-reading staged `T` rows; each base walk is bounded by `bound` (A-946 R18 B1).
+/// which can heal a base a fresh row names. Tracks the most recent healthy entry inline so linear
+/// revlog chains resolve in O(1) without inserting every leaf into a `HashSet`, falling back to
+/// memoized [`StaticHealthCache::is_healthy_within`] only for non-adjacent bases (A-946 R18 B1).
 fn collect_fresh_put_watch(
   rows: &mut dyn crate::store::RowStore,
   repository: u128,
@@ -2686,17 +2740,19 @@ fn collect_fresh_put_watch(
     healthy: known_healthy,
     unhealthy: std::collections::HashSet::new(),
   };
+  let mut last_healthy: Option<Identity> = None;
   let mut unhealthy = Vec::new();
   for entry in fresh.iter().filter_map(|&index| entries.get(index)) {
     let healthy = cached_payload_live(rows, &entry.place, payload_lens, scratch)?
       && match entry.base {
+        None => true,
+        Some(base) if last_healthy == Some(base) => true,
         Some(base) => {
           health.is_healthy_within(rows, (repository, base), bound, (payload_lens, scratch))?
         }
-        None => true,
       };
     if healthy {
-      health.healthy.insert(entry.text);
+      last_healthy = Some(entry.text);
     } else {
       health.unhealthy.insert(entry.text);
       unhealthy.push(entry);
@@ -2845,12 +2901,7 @@ pub(crate) fn put_entries(
     written: &written,
     watched,
   };
-  let max_tool_id_len = entries
-    .iter()
-    .map(|entry| entry.tool_id.len())
-    .max()
-    .unwrap_or(0);
-  let mut keys = PutKeyBuffers::new(header.repository, header.sequence, max_tool_id_len);
+  let mut keys = PutKeyBuffers::new(header.repository, header.sequence);
   let mut state = PutIndexState::new(deleted_set.as_ref());
   let mut deferred = Vec::new();
   let mut fresh = Vec::new();
@@ -3947,12 +3998,12 @@ fn apply_one_tool_match(
   tool: &RetiredTool,
   matched: Option<&ToolMatch>,
   unmatched: UnmatchedToolPolicy,
-  (keeper_cache, held, outcome): (&KeeperTextsCache, &mut Vec<u8>, &mut ToolPromotionOutcome),
+  (keeper_cache, outcome): (&KeeperTextsCache, &mut ToolPromotionOutcome),
 ) -> Result<(), StoreError> {
   match matched {
     Some(ToolMatch::LivePayload(keeper, ordinal)) => {
       if let Some(kept) = keeper_cache.cached_entry(repo, *keeper, *ordinal) {
-        write_tool_row_entry(rows, &tool.key, *keeper, kept, held)?;
+        write_tool_row_entry(rows, &tool.key, *keeper, kept)?;
         outcome.promoted_payloads.insert(kept.place.payload);
       }
     }
@@ -3963,7 +4014,7 @@ fn apply_one_tool_match(
       if unmatched == UnmatchedToolPolicy::Delete
         && let Some(kept) = keeper_cache.cached_entry(repo, *keeper, *ordinal)
       {
-        write_tool_row_entry(rows, &tool.key, *keeper, kept, held)?;
+        write_tool_row_entry(rows, &tool.key, *keeper, kept)?;
         outcome.promoted_payloads.insert(kept.place.payload);
       }
       let watched = outcome.dead_payloads.entry(repo).or_default();
@@ -3994,7 +4045,7 @@ fn apply_group_tool_matches(
   group: &[RetiredTool],
   matches: &GroupToolMatches<'_>,
   unmatched: UnmatchedToolPolicy,
-  (keeper_cache, held, outcome): (&KeeperTextsCache, &mut Vec<u8>, &mut ToolPromotionOutcome),
+  (keeper_cache, outcome): (&KeeperTextsCache, &mut ToolPromotionOutcome),
 ) -> Result<(), StoreError> {
   for tool in group {
     let matched = matches
@@ -4006,7 +4057,7 @@ fn apply_group_tool_matches(
       tool,
       matched,
       unmatched,
-      (keeper_cache, held, outcome),
+      (keeper_cache, outcome),
     )?;
   }
   Ok(())
@@ -4036,7 +4087,6 @@ fn promote_retired_tool_rows(
   }
   let mut payload_lens = PayloadLenCache::default();
   let mut scratch = Vec::new();
-  let mut held = Vec::with_capacity(IDENTITY.saturating_add(TEXT_VALUE_BYTES));
   for ((repo, text_id), group) in grouped {
     let keepers = keepers_of(rows, (repo, &text_id), exclude)?;
     if keepers.is_empty() {
@@ -4059,7 +4109,7 @@ fn promote_retired_tool_rows(
       &group,
       &matches,
       unmatched,
-      (keeper_cache, &mut held, &mut outcome),
+      (keeper_cache, &mut outcome),
     )?;
   }
   Ok(outcome)
@@ -5522,21 +5572,25 @@ impl Store {
       if span_end > payload_len {
         return Err(StoreError::BadRow);
       }
-      let span = self.read_verified_span(
+      let slice_places = places.get(at..end).unwrap_or_default();
+      self.with_verified_span(
         &first.payload,
         (base, payload_len),
         (span_start, span_end.saturating_sub(span_start)),
+        |span| {
+          for place in slice_places {
+            let from = usize::try_from(place.offset.saturating_sub(span_start))
+              .map_err(|_| StoreError::BadRow)?;
+            let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
+            let bytes = span
+              .get(from..from.checked_add(len).ok_or(StoreError::BadRow)?)
+              .ok_or(StoreError::BadRow)?;
+            out.push(bytes.to_vec());
+          }
+          Ok(())
+        },
       )?;
       self.place_read();
-      for place in places.get(at..end).unwrap_or_default() {
-        let from = usize::try_from(place.offset.saturating_sub(span_start))
-          .map_err(|_| StoreError::BadRow)?;
-        let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
-        let bytes = span
-          .get(from..from.checked_add(len).ok_or(StoreError::BadRow)?)
-          .ok_or(StoreError::BadRow)?;
-        out.push(bytes.to_vec());
-      }
       at = end;
     }
     Ok(out)

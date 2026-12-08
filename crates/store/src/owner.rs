@@ -82,41 +82,173 @@ pub type Part = (SectionKind, Vec<u8>);
 
 /// The rows a texts-by-tool ask answers: for each log asked, each tool id's text identity and row, none where it has
 /// none.
-type TextsAnswer = Result<Vec<Vec<Option<(Identity, TextRow)>>>, StoreError>;
+type TextsByToolRows = Vec<Vec<Option<(Identity, TextRow)>>>;
 
-/// A request to the owner, with the channel its answer goes back on.
+/// Format: `slates_rt::sync` cells claimed by one reply channel (1 receiver cell + 3 `Room` cells:
+/// control, queue, sentinel; `crates/rt/src/sync/room.rs`).
+const REPLY_CHANNEL_CELLS: usize = 4;
+
+/// Derived: maximum idle reply channels pooled per shard thread — one cell-table segment's worth
+/// (`slates_rt::sync::cell::SEGMENT / REPLY_CHANNEL_CELLS`), further bounded by the owner's
+/// `waiting` capacity on each [`StoreHandle`].
+const REPLY_POOL_MAX: usize = slates_rt::sync::cell::SEGMENT / REPLY_CHANNEL_CELLS;
+
+/// Whether a request carries a caller send timestamp and whether its caller consumes [`Served`]
+/// wait breakdowns (`Timing::Read`: fetch read operations tallied in [`take_read_waits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+  /// Internal control wake (`Stop`, `Dropped`) with no caller waiting on a reply.
+  Untimed,
+  /// Timed request whose caller does not consume [`Served`] (skips `texts.figures()` and post-recv
+  /// clock read while keeping owner `Gaps`/`Wake` and `log_if_longest` intact).
+  Quiet,
+  /// Fetch read request whose wait breakdown is tallied into [`take_read_waits`] and
+  /// [`text_cache_seen`].
+  Read,
+}
+
+/// Unified reply payload returned from the store owner over a pooled reply channel, replacing 18
+/// separate per-variant channel monomorphizations with one shared envelope.
+enum Reply {
+  Unit,
+  Landing(u64),
+  Count(u64),
+  Located(Located),
+  Landed(Landed),
+  Bytes(Vec<u8>),
+  MaybeBytes(Option<Vec<u8>>),
+  Sections(Vec<SectionAt>),
+  Changesets(Vec<Changeset>),
+  MadeTexts(MadeTexts),
+  TextRow(Option<TextRow>),
+  PathTexts(Vec<(u64, Identity)>),
+  TextsByTool(TextsByToolRows),
+  Places(Vec<Vec<u8>>),
+}
+
+/// Single-channel reply envelope carrying the optional [`Served`] breakdown inline alongside the
+/// request outcome (`None` when the owner dropped the request without answering, e.g. on stop).
+/// Holds no [`Sender`], so cancelling a waiting future while a reply sits buffered can never form
+/// a reference cycle.
+struct ReplyEnvelope {
+  served: Option<Served>,
+  outcome: Option<Result<Reply, StoreError>>,
+}
+
+/// One reusable reply channel pair kept idle on its owning shard thread.
+type ReplyChannel = (Sender<ReplyEnvelope>, ChannelReceiver<ReplyEnvelope>);
+
+/// The owner's one-shot handle to answer a request: delivers the reply once on [`ReplySlot::reply`]
+/// or, if dropped unanswered (for instance when the owner stops while requests remain queued),
+/// delivers a `Gone` sentinel so the asking task wakes even though the shard retains its own
+/// [`Sender`] for channel reuse.
+struct ReplySlot {
+  sender: Sender<ReplyEnvelope>,
+  sent: bool,
+}
+
+impl ReplySlot {
+  /// Wraps a cloned reply sender for one in-flight request.
+  fn new(sender: Sender<ReplyEnvelope>) -> Self {
+    Self {
+      sender,
+      sent: false,
+    }
+  }
+
+  /// Sends `(served, outcome)` once; subsequent drops emit nothing.
+  fn reply(mut self, served: Option<Served>, outcome: Result<Reply, StoreError>) {
+    self.sent = true;
+    let _ = self.sender.try_send(ReplyEnvelope {
+      served,
+      outcome: Some(outcome),
+    });
+  }
+}
+
+impl Drop for ReplySlot {
+  fn drop(&mut self) {
+    if !self.sent {
+      let _ = self.sender.try_send(ReplyEnvelope {
+        served: None,
+        outcome: None,
+      });
+    }
+  }
+}
+
+std::thread_local! {
+  /// Bounded per-shard pool of empty reply channels (at most `reply_pool_cap` idle pairs): popped
+  /// before sending and returned only after `recv().await` drains the single reply, so cancelling
+  /// a future mid-flight drops both ends cleanly with zero leaked cells and never poisons the pool.
+  static REPLY_POOL: core::cell::RefCell<Vec<ReplyChannel>> = const {
+    core::cell::RefCell::new(Vec::new())
+  };
+  /// Non-vacuity counter of pooled reply-channel reuses on this shard thread.
+  static REPLY_POOL_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Takes a pooled empty reply channel on this shard thread, creating a fresh one only when none
+/// are idle.
+fn take_reply_channel() -> Result<ReplyChannel, OwnerError> {
+  if let Some(pair) = REPLY_POOL.with(|pool| pool.borrow_mut().pop()) {
+    REPLY_POOL_HITS.with(|hits| hits.set(hits.get().saturating_add(1)));
+    return Ok(pair);
+  }
+  sync::channel(1).map_err(|_| OwnerError::Busy)
+}
+
+/// Returns an empty reply channel to this shard thread's pool when below `cap`; drops cleanly
+/// otherwise.
+fn return_reply_channel(cap: usize, pair: ReplyChannel) {
+  if cap == 0 {
+    return;
+  }
+  REPLY_POOL.with(|pool| {
+    let mut pool = pool.borrow_mut();
+    if pool.len() < cap {
+      pool.push(pair);
+    }
+  });
+}
+
+#[cfg(test)]
+/// Non-vacuity counter of pooled reply-channel reuses on this shard thread.
+pub(crate) fn reply_pool_hits() -> u64 {
+  REPLY_POOL_HITS.with(core::cell::Cell::get)
+}
+
+#[cfg(test)]
+/// Number of idle reply channels currently pooled on this shard thread.
+pub(crate) fn reply_pool_len() -> usize {
+  REPLY_POOL.with(|pool| pool.borrow().len())
+}
+
+/// A request to the owner (its reply channel travels beside it in [`Asked`]).
 enum Request {
   Begin {
     header: Header,
     alive: ChannelReceiver<()>,
-    answer: Sender<Result<u64, StoreError>>,
   },
   Section {
     landing: u64,
     kind: SectionKind,
     len: u64,
-    answer: Sender<Result<(), StoreError>>,
   },
   /// A part's bytes, answered with the same buffer emptied once written, for the landing's next part
   /// ([`SlicedLanding::part`]).
   Part {
     landing: u64,
     bytes: Vec<u8>,
-    answer: Sender<Result<Vec<u8>, StoreError>>,
   },
   Commit {
     landing: u64,
     sync: SyncPolicy,
-    answer: Sender<Result<Located, StoreError>>,
   },
   /// Explicit durability barrier covering all buffered landings since the last sync (S4 / A-904).
-  Sync {
-    answer: Sender<Result<u64, StoreError>>,
-  },
+  Sync,
   /// Non-vacuity counter of buffered landings synced through the store's sync barrier (S4 / A-904).
-  BufferedSynced {
-    answer: Sender<Result<u64, StoreError>>,
-  },
+  BufferedSynced,
   /// The daemon stops the owner ([`StoreOwner::stop`]): it ends now, whatever handles are still held.
   Stop,
   /// A sliced landing was let go: wakes the owner to look at its liveness channel.
@@ -125,28 +257,23 @@ enum Request {
     header: Header,
     parts: Vec<Part>,
     sync: SyncPolicy,
-    answer: Sender<Result<Landed, StoreError>>,
   },
   Piece {
     identity: Identity,
     len: u64,
     offset: u64,
-    answer: Sender<Result<Option<Vec<u8>>, StoreError>>,
   },
   Sections {
     row: Changeset,
-    answer: Sender<Result<Vec<SectionAt>, StoreError>>,
   },
   Read {
     offset: u64,
     len: u64,
-    answer: Sender<Result<Vec<u8>, StoreError>>,
   },
   Changesets {
     repository: u128,
     from: u64,
     limit: usize,
-    answer: Sender<Result<Vec<Changeset>, StoreError>>,
   },
   Text {
     repository: u128,
@@ -156,39 +283,32 @@ enum Request {
     most: u64,
     /// The asker's buffer, the slice appended to it and the buffer answered ([`StoreHandle::text_slice_into`]).
     into: Vec<u8>,
-    answer: Sender<Result<Option<Vec<u8>>, StoreError>>,
   },
   Texts {
     repository: u128,
     identities: Vec<Identity>,
     most: u64,
-    answer: Sender<Result<MadeTexts, StoreError>>,
   },
   TextRow {
     repository: u128,
     identity: Identity,
-    answer: Sender<Result<Option<TextRow>, StoreError>>,
   },
   Forget {
     repository: u128,
     sequence: u64,
-    answer: Sender<Result<u64, StoreError>>,
   },
   PathTexts {
     repository: u128,
     path: Vec<u8>,
     from: u64,
     limit: usize,
-    answer: Sender<Result<Vec<(u64, Identity)>, StoreError>>,
   },
   TextsByTool {
     repository: u128,
     logs: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
-    answer: Sender<TextsAnswer>,
   },
   Places {
     places: Vec<Place>,
-    answer: Sender<Result<Vec<Vec<u8>>, StoreError>>,
   },
 }
 
@@ -200,8 +320,8 @@ impl Request {
       Request::Section { .. } => "section",
       Request::Part { .. } => "part",
       Request::Commit { .. } => "commit",
-      Request::Sync { .. } => "sync",
-      Request::BufferedSynced { .. } => "buffered synced",
+      Request::Sync => "sync",
+      Request::BufferedSynced => "buffered synced",
       Request::Stop => "stop",
       Request::Dropped => "dropped",
       Request::Land { .. } => "land",
@@ -221,10 +341,11 @@ impl Request {
 }
 
 /// A request as the owner receives it: when its asker sent it ([`slates_machine::clock::monotonic_ns`], one clock for
-/// every thread of the host) and where its service's timing goes back ([`Served`]), none for the daemon's own stop.
+/// every thread of the host), whether its caller consumes [`Served`], and its single pooled reply channel.
 struct Asked {
   sent_ns: u64,
-  timed: Option<Sender<Served>>,
+  timing: Timing,
+  answer: Option<ReplySlot>,
   request: Request,
 }
 
@@ -232,17 +353,19 @@ impl fmt::Debug for Asked {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Asked")
       .field("sent_ns", &self.sent_ns)
+      .field("timing", &self.timing)
       .field("request", &self.request)
       .finish_non_exhaustive()
   }
 }
 
 impl Asked {
-  /// `request` with no asker waiting on its timing (the daemon's stop, a dropped landing's wake).
+  /// `request` with no asker waiting on its reply or timing (the daemon's stop, a dropped landing's wake).
   fn untimed(request: Request) -> Self {
     Asked {
       sent_ns: 0,
-      timed: None,
+      timing: Timing::Untimed,
+      answer: None,
       request,
     }
   }
@@ -399,9 +522,9 @@ fn landed_flush(located: &Located) {
   LANDED_FLUSH_NS.with(|flush| flush.set(Some(located.flush_ns)));
 }
 
-/// The owner's timing of the request it serves ([`Served`]), sent before its answer.
+/// The owner's timing of the request it serves ([`Served`]), sent inline with its reply.
 struct Timer {
-  timed: Option<Sender<Served>>,
+  timing: Timing,
   behind_ns: u64,
   wake_ns: u64,
   dequeued_ns: u64,
@@ -417,11 +540,10 @@ impl Timer {
   /// The timing of a request sent at `sent_ns`, taken at `dequeued_ns` by an owner that began waiting for work at
   /// `idle_ns`: sent after it, its wait was the owner's wake; before, it queued behind the owner's other work.
   fn of(
-    (asked, kind): ((u64, Option<Sender<Served>>), &'static str),
+    (sent_ns, timing, kind): (u64, Timing, &'static str),
     (idle_ns, dequeued_ns, met): (u64, u64, Met),
     store: &Store,
   ) -> Self {
-    let (sent_ns, timed) = asked;
     let waited = dequeued_ns.saturating_sub(sent_ns);
     let (behind_ns, wake_ns, met) = if sent_ns >= idle_ns {
       (0, waited, met)
@@ -429,7 +551,7 @@ impl Timer {
       (waited, 0, Met::Queued)
     };
     Timer {
-      timed,
+      timing,
       behind_ns,
       wake_ns,
       dequeued_ns,
@@ -440,28 +562,34 @@ impl Timer {
     }
   }
 
-  /// Answers `value` on `answer`, its timing sent first so the asker finds it with the answer: with the text cache as
-  /// the request left it, served (a figure taken as the owner took the request missed what that request made, so a
-  /// clone's last reads left the status a request behind).
-  fn reply<T>(&mut self, (store, texts): (&Store, &TextCache), answer: &Sender<T>, value: T) {
+  /// Answers `outcome` on `answer` in a single envelope, embedding [`Served`] (with the text cache
+  /// figures as the request left it) only for [`Timing::Read`] asks and skipping `texts.figures()`
+  /// on quiet requests.
+  fn reply(
+    &mut self,
+    (store, texts): (&Store, &TextCache),
+    answer: Option<ReplySlot>,
+    outcome: Result<Reply, StoreError>,
+  ) {
     let done_ns = slates_machine::clock::monotonic_ns();
     let (serve_ns, disk_ns) = (
       done_ns.saturating_sub(self.dequeued_ns),
       store.log().read_ns().saturating_sub(self.disk_before),
     );
     self.served = Some((serve_ns, disk_ns));
-    if let Some(timed) = self.timed.take() {
-      let _ = timed.try_send(Served {
-        behind_ns: self.behind_ns,
-        wake_ns: self.wake_ns,
-        serve_ns,
-        disk_ns,
-        done_ns,
-        met: self.met,
-        texts: texts.figures(),
-      });
-    }
-    let _ = answer.try_send(value);
+    let Some(answer) = answer else {
+      return;
+    };
+    let served = (self.timing == Timing::Read).then(|| Served {
+      behind_ns: self.behind_ns,
+      wake_ns: self.wake_ns,
+      serve_ns,
+      disk_ns,
+      done_ns,
+      met: self.met,
+      texts: texts.figures(),
+    });
+    answer.reply(served, outcome);
   }
 
   /// Logs this request where its service was the owner's longest yet (`longest_ns`, raised to it): its kind and parts,
@@ -528,6 +656,8 @@ pub struct StoreHandle {
   /// The id of the standing grant the store's directory was opened under ([`crate::store::grant_id`]): what a
   /// landing's header names.
   grant: u64,
+  /// Derived ceiling on idle reply channels pooled per shard thread (`waiting.min(REPLY_POOL_MAX)`).
+  reply_pool_cap: usize,
 }
 
 impl fmt::Debug for Request {
@@ -545,25 +675,24 @@ impl fmt::Debug for Request {
         .field("kind", kind)
         .field("len", len)
         .finish_non_exhaustive(),
-      Request::Part { landing, bytes, .. } => f
+      Request::Part { landing, bytes } => f
         .debug_struct("Part")
         .field("landing", landing)
         .field("len", &bytes.len())
         .finish_non_exhaustive(),
-      Request::Commit { landing, sync, .. } => f
+      Request::Commit { landing, sync } => f
         .debug_struct("Commit")
         .field("landing", landing)
         .field("sync", sync)
         .finish_non_exhaustive(),
-      Request::Sync { .. } => f.write_str("Sync"),
-      Request::BufferedSynced { .. } => f.write_str("BufferedSynced"),
+      Request::Sync => f.write_str("Sync"),
+      Request::BufferedSynced => f.write_str("BufferedSynced"),
       Request::Stop => f.write_str("Stop"),
       Request::Dropped => f.write_str("Dropped"),
       Request::Land {
         header,
         parts,
         sync,
-        ..
       } => f
         .debug_struct("Land")
         .field("header", header)
@@ -575,7 +704,7 @@ impl fmt::Debug for Request {
         .field("len", len)
         .field("offset", offset)
         .finish_non_exhaustive(),
-      Request::Sections { row, .. } => f
+      Request::Sections { row } => f
         .debug_struct("Sections")
         .field("row", row)
         .finish_non_exhaustive(),
@@ -589,7 +718,6 @@ impl fmt::Debug for Request {
       Request::Forget {
         repository,
         sequence,
-        ..
       } => f
         .debug_struct("Forget")
         .field("repository", repository)
@@ -599,7 +727,6 @@ impl fmt::Debug for Request {
         repository,
         identities,
         most,
-        ..
       } => f
         .debug_struct("Texts")
         .field("repository", repository)
@@ -617,18 +744,16 @@ impl fmt::Debug for Request {
         .field("repository", repository)
         .field("from", from)
         .finish_non_exhaustive(),
-      Request::TextsByTool {
-        repository, logs, ..
-      } => f
+      Request::TextsByTool { repository, logs } => f
         .debug_struct("TextsByTool")
         .field("repository", repository)
         .field("logs", &logs.len())
         .finish_non_exhaustive(),
-      Request::Places { places, .. } => f
+      Request::Places { places } => f
         .debug_struct("Places")
         .field("places", &places.len())
         .finish_non_exhaustive(),
-      Request::Read { offset, len, .. } => f
+      Request::Read { offset, len } => f
         .debug_struct("Read")
         .field("offset", offset)
         .field("len", len)
@@ -676,7 +801,11 @@ impl StoreOwner {
     .map_err(|_| OwnerError::Gone)?;
     Ok(Self {
       thread,
-      handle: StoreHandle { requests, grant },
+      handle: StoreHandle {
+        requests,
+        grant,
+        reply_pool_cap: waiting.min(REPLY_POOL_MAX),
+      },
     })
   }
 
@@ -819,38 +948,18 @@ fn waited_for(incoming: &mut ChannelReceiver<Asked>, window_ns: u64) -> Option<(
     .map(|asked| (asked, Met::Parked(spun)))
 }
 
-/// The refusal an unopened store answers a request with.
-fn unopened<T>(reason: &str) -> Result<T, StoreError> {
-  Err(StoreError::Unopened(reason.into()))
-}
-
 /// Answers every request with [`StoreError::Unopened`] naming `reason`, until every handle is gone: the owner of a store
 /// that could not be opened.
 fn refuse_all(incoming: &mut ChannelReceiver<Asked>, reason: &str) {
   while let Ok(asked) = incoming.blocking_recv() {
     match asked.request {
-      Request::Begin { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Section { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Part { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Commit { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Sync { answer } | Request::BufferedSynced { answer } => {
-        drop(answer.try_send(unopened(reason)))
-      }
-      Request::Land { answer, .. } => drop(answer.try_send(unopened(reason))),
       Request::Stop => return,
       Request::Dropped => {}
-      Request::Piece { answer, .. } | Request::Text { answer, .. } => {
-        drop(answer.try_send(unopened(reason)))
+      _ => {
+        if let Some(answer) = asked.answer {
+          answer.reply(None, Err(StoreError::Unopened(reason.into())));
+        }
       }
-      Request::Sections { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Read { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Changesets { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Texts { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::TextRow { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Forget { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::PathTexts { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::TextsByTool { answer, .. } => drop(answer.try_send(unopened(reason))),
-      Request::Places { answer, .. } => drop(answer.try_send(unopened(reason))),
     }
   }
 }
@@ -917,222 +1026,69 @@ fn serve(
       },
     };
     let dequeued_ns = slates_machine::clock::monotonic_ns();
-    // The gap is the asker's: from the wait's start to the request's send, where it carries one sent after it, never to
-    // its taking, which for one met parked adds the wake itself (a gap and a wake learned so, the next gap always
-    // predicted past the wake, and one park kept the owner parked for good).
-    if met != Met::Queued && served_once {
-      let arrived_ns = match asked.timed {
-        Some(_) if asked.sent_ns >= idle_ns => asked.sent_ns.min(dequeued_ns),
-        _ => dequeued_ns,
-      };
-      gaps.learn(arrived_ns.saturating_sub(idle_ns));
-    }
-    served_once = true;
-    // A timed request met parked carries what the park's wake cost: from the later of its send and the park.
-    if let (Met::Parked(spun), true) = (met, asked.timed.is_some()) {
-      let parked_ns = idle_ns.saturating_add(spun).max(asked.sent_ns);
-      wake.learn(dequeued_ns.saturating_sub(parked_ns));
-    }
+    learn_wait(
+      (&mut gaps, &mut wake, &mut served_once),
+      met,
+      &asked,
+      (idle_ns, dequeued_ns),
+    );
     landings.let_go_if_dropped(&mut store);
     let Some(Asked {
       sent_ns,
-      timed,
+      timing,
+      answer,
       request,
     }) = landings.hold_while_open(asked)
     else {
       continue;
     };
-    let mut timer = Timer::of(
-      ((sent_ns, timed), request.kind()),
-      (idle_ns, dequeued_ns, met),
-      &store,
-    );
     match request {
-      Request::Begin {
-        header,
-        alive,
-        answer,
-      } => {
-        let answered = landings.begin(&mut store, header, alive);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Section {
-        landing,
-        kind,
-        len,
-        answer,
-      } => {
-        let step = landings
-          .check(landing)
-          .and_then(|()| store.landing_section(kind, len));
-        let answered = landings.failed_lets_go(&mut store, step);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Part {
-        landing,
-        mut bytes,
-        answer,
-      } => {
-        let step = landings.check(landing).and_then(|()| {
-          if bytes.len() > PIECE_BYTES {
-            return Err(StoreError::Sizing("a landing's part past one piece"));
-          }
-          store.landing_part(&bytes)
-        });
-        // Written, the buffer goes back emptied for the landing's next part: one buffer a landing, not one a part.
-        let given = landings.failed_lets_go(&mut store, step).map(|()| {
-          bytes.clear();
-          bytes
-        });
-        let answered = given;
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Commit {
-        landing,
-        sync,
-        answer,
-      } => {
-        // A commit that fails lets the record go (`commit_open` took it); a stranger's commit touches nothing.
-        let committed = landings.check(landing).and_then(|()| {
-          landings.open = None;
-          commit_open_with(&mut store, sync)
-        });
-        let answered = committed;
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Sync { answer } => {
-        let answered = store.sync();
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::BufferedSynced { answer } => {
-        let answered = Ok(store.buffered_landings_synced());
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      // The daemon's stop: the loop ends here, and the open landing is let go and the checkpoint written below.
       Request::Stop => break,
-      Request::Dropped => {}
-      Request::Land {
-        header,
-        parts,
-        sync,
-        answer,
-      } => {
-        let answered = land_parts_with(&mut store, header, &parts, &staging, sync);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Piece {
-        identity,
-        len,
-        offset,
-        answer,
-      } => {
-        let read = store
-          .piece(&staging, &identity, len, offset)
-          .map(|piece| piece.map(std::borrow::Cow::into_owned));
-        let answered = read;
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Changesets {
-        repository,
-        from,
-        limit,
-        answer,
-      } => {
-        let answered = store.changesets(repository, from, limit);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Sections { row, answer } => {
-        let answered = sections_of(&store, &row);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Text {
-        repository,
-        identity,
-        offset,
-        most,
-        into,
-        answer,
-      } => {
-        // As far as `most` reaches from `offset` (a piece, as `piece` answers, or a caller's step), appended to the
-        // asker's buffer: a caller walks slices of any length into one buffer, no slice a buffer of its own.
-        let read = store
-          .text_slice(&staging, repository, (&identity, offset, most), &mut texts)
-          .map(|text| {
-            text.map(|slice| {
-              let mut into = into;
-              into.extend_from_slice(slice);
-              into
-            })
-          });
-        let answered = read;
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Texts {
-        repository,
-        identities,
-        most,
-        answer,
-      } => {
-        let answered = texts_made(
-          (&mut store, &staging, &mut texts),
-          repository,
-          (&identities, most),
+      Request::Dropped => continue,
+      request => {
+        let mut timer = Timer::of(
+          (sent_ns, timing, request.kind()),
+          (idle_ns, dequeued_ns, met),
+          &store,
         );
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::TextRow {
-        repository,
-        identity,
-        answer,
-      } => {
-        let answered = store.text_row(repository, &identity);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Forget {
-        repository,
-        sequence,
-        answer,
-      } => {
-        let answered = store.forget(repository, sequence);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::PathTexts {
-        repository,
-        path,
-        from,
-        limit,
-        answer,
-      } => {
-        let answered = store.path_texts(repository, &path, from, limit);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::TextsByTool {
-        repository,
-        logs,
-        answer,
-      } => {
-        let found: Result<Vec<Vec<_>>, StoreError> = logs
-          .iter()
-          .map(|(path, tool_ids)| store.texts_by_tools(repository, path, tool_ids))
-          .collect();
-        let answered = found;
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Places { places, answer } => {
-        let answered = store.places_bytes(&staging, &places);
-        timer.reply((&store, &texts), &answer, answered);
-      }
-      Request::Read {
-        offset,
-        len,
-        answer,
-      } => {
-        let answered = store.read(offset, len);
-        timer.reply((&store, &texts), &answer, answered);
+        let answered = dispatch_request(&mut store, &staging, &mut texts, &mut landings, request);
+        timer.reply((&store, &texts), answer, answered);
+        timer.log_if_longest(&mut longest_ns);
       }
     }
-    timer.log_if_longest(&mut longest_ns);
   }
+  finish_store(&mut store, &at)
+}
+
+/// Updates the owner's adaptive spin/park estimators (`gaps` and `wake`) from one dequeued request.
+fn learn_wait(
+  (gaps, wake, served_once): (&mut Gaps, &mut Wake, &mut bool),
+  met: Met,
+  asked: &Asked,
+  (idle_ns, dequeued_ns): (u64, u64),
+) {
+  let timed = asked.timing != Timing::Untimed;
+  // The gap is the asker's: from the wait's start to the request's send, where it carries one sent after it, never to
+  // its taking, which for one met parked adds the wake itself (a gap and a wake learned so, the next gap always
+  // predicted past the wake, and one park kept the owner parked for good).
+  if met != Met::Queued && *served_once {
+    let arrived_ns = if timed && asked.sent_ns >= idle_ns {
+      asked.sent_ns.min(dequeued_ns)
+    } else {
+      dequeued_ns
+    };
+    gaps.learn(arrived_ns.saturating_sub(idle_ns));
+  }
+  *served_once = true;
+  // A timed request met parked carries what the park's wake cost: from the later of its send and the park.
+  if let (Met::Parked(spun), true) = (met, timed) {
+    let parked_ns = idle_ns.saturating_add(spun).max(asked.sent_ns);
+    wake.learn(dequeued_ns.saturating_sub(parked_ns));
+  }
+}
+
+/// Abandons any uncommitted landing, syncs buffered landings, and writes a closing checkpoint.
+fn finish_store(store: &mut Store, at: &str) -> Result<(), StoreError> {
   store.abandon_landing();
   let synced = store.sync();
   if let Err(error) = &synced {
@@ -1147,6 +1103,137 @@ fn serve(
     );
   }
   synced.map(|_| ()).and(checkpointed)
+}
+
+/// Serves one non-control [`Request`] against `store`, returning the unified [`Reply`] payload.
+fn dispatch_request(
+  store: &mut Store,
+  staging: &Staging,
+  texts: &mut TextCache,
+  landings: &mut Landings,
+  request: Request,
+) -> Result<Reply, StoreError> {
+  match request {
+    Request::Begin { header, alive } => landings.begin(store, header, alive).map(Reply::Landing),
+    Request::Section { landing, kind, len } => {
+      let step = landings
+        .check(landing)
+        .and_then(|()| store.landing_section(kind, len));
+      landings.failed_lets_go(store, step).map(|()| Reply::Unit)
+    }
+    Request::Part { landing, bytes } => dispatch_part(store, landings, landing, bytes),
+    Request::Commit { landing, sync } => landings
+      .check(landing)
+      .and_then(|()| {
+        landings.open = None;
+        commit_open_with(store, sync)
+      })
+      .map(Reply::Located),
+    Request::Sync => store.sync().map(Reply::Count),
+    Request::BufferedSynced => Ok(Reply::Count(store.buffered_landings_synced())),
+    Request::Stop | Request::Dropped => Ok(Reply::Unit),
+    Request::Land {
+      header,
+      parts,
+      sync,
+    } => land_parts_with(store, header, &parts, staging, sync).map(Reply::Landed),
+    Request::Piece {
+      identity,
+      len,
+      offset,
+    } => store
+      .piece(staging, &identity, len, offset)
+      .map(|piece| Reply::MaybeBytes(piece.map(std::borrow::Cow::into_owned))),
+    Request::Changesets {
+      repository,
+      from,
+      limit,
+    } => store
+      .changesets(repository, from, limit)
+      .map(Reply::Changesets),
+    Request::Sections { row } => sections_of(store, &row).map(Reply::Sections),
+    Request::Text {
+      repository,
+      identity,
+      offset,
+      most,
+      into,
+    } => dispatch_text_slice(
+      store,
+      staging,
+      texts,
+      repository,
+      (identity, offset, most),
+      into,
+    ),
+    Request::Texts {
+      repository,
+      identities,
+      most,
+    } => texts_made((store, staging, texts), repository, (&identities, most)).map(Reply::MadeTexts),
+    Request::TextRow {
+      repository,
+      identity,
+    } => store.text_row(repository, &identity).map(Reply::TextRow),
+    Request::Forget {
+      repository,
+      sequence,
+    } => store.forget(repository, sequence).map(Reply::Count),
+    Request::PathTexts {
+      repository,
+      path,
+      from,
+      limit,
+    } => store
+      .path_texts(repository, &path, from, limit)
+      .map(Reply::PathTexts),
+    Request::TextsByTool { repository, logs } => logs
+      .iter()
+      .map(|(path, tool_ids)| store.texts_by_tools(repository, path, tool_ids))
+      .collect::<Result<TextsByToolRows, StoreError>>()
+      .map(Reply::TextsByTool),
+    Request::Places { places } => store.places_bytes(staging, &places).map(Reply::Places),
+    Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
+  }
+}
+
+/// Writes one part of a sliced landing and returns the emptied caller buffer for reuse.
+fn dispatch_part(
+  store: &mut Store,
+  landings: &mut Landings,
+  landing: u64,
+  mut bytes: Vec<u8>,
+) -> Result<Reply, StoreError> {
+  let step = landings.check(landing).and_then(|()| {
+    if bytes.len() > PIECE_BYTES {
+      return Err(StoreError::Sizing("a landing's part past one piece"));
+    }
+    store.landing_part(&bytes)
+  });
+  // Written, the buffer goes back emptied for the landing's next part: one buffer a landing, not one a part.
+  landings.failed_lets_go(store, step).map(|()| {
+    bytes.clear();
+    Reply::Bytes(bytes)
+  })
+}
+
+/// Appends one slice of a text to the caller's reusable buffer `into` (`Request::Text`).
+fn dispatch_text_slice(
+  store: &mut Store,
+  staging: &Staging,
+  texts: &mut TextCache,
+  repository: u128,
+  (identity, offset, most): (Identity, u64, u64),
+  mut into: Vec<u8>,
+) -> Result<Reply, StoreError> {
+  store
+    .text_slice(staging, repository, (&identity, offset, most), texts)
+    .map(|text| {
+      Reply::MaybeBytes(text.map(|slice| {
+        into.extend_from_slice(slice);
+        into
+      }))
+    })
 }
 
 /// Commits the store's open landing using `sync` policy.
@@ -1219,7 +1306,7 @@ impl Landings {
     if self.open.is_none()
       || !matches!(
         asked.request,
-        Request::Land { .. } | Request::Begin { .. } | Request::Sync { .. }
+        Request::Land { .. } | Request::Begin { .. } | Request::Sync
       )
     {
       return Some(asked);
@@ -1228,17 +1315,8 @@ impl Landings {
       self.held.push_back(asked);
       return None;
     }
-    match asked.request {
-      Request::Land { answer, .. } => {
-        let _ = answer.try_send(Err(StoreError::Held));
-      }
-      Request::Begin { answer, .. } => {
-        let _ = answer.try_send(Err(StoreError::Held));
-      }
-      Request::Sync { answer } => {
-        let _ = answer.try_send(Err(StoreError::Held));
-      }
-      _ => {}
+    if let Some(answer) = asked.answer {
+      answer.reply(None, Err(StoreError::Held));
     }
     None
   }
@@ -1302,53 +1380,61 @@ fn sections_of(store: &Store, row: &Changeset) -> Result<Vec<SectionAt>, StoreEr
     .collect()
 }
 
+/// Records a fetch read's split wait into this shard thread's [`READ_WAITS`] and
+/// [`TEXT_CACHE_SEEN`] accumulators when the owner supplied a [`Served`] stamp.
+fn record_read_wait(served: Option<Served>, sent_ns: u64) {
+  let Some(served) = served else {
+    return;
+  };
+  let taken_ns = slates_machine::clock::monotonic_ns();
+  READ_WAITS.with(|waits| {
+    let mut sum = waits.get();
+    sum.add(&served, (sent_ns, taken_ns));
+    waits.set(sum);
+  });
+  TEXT_CACHE_SEEN.with(|seen| seen.set(served.texts));
+}
+
 impl StoreHandle {
   /// The id of the standing grant the store writes under: the `grant` every landing's header names (its `G` row).
   pub fn grant(&self) -> u64 {
     self.grant
   }
 
-  /// Sends `request` without waiting (`try_send`, for landings where full = `Busy`) and waits for its answer on
-  /// `answers`, as a task.
-  async fn ask<T>(
-    &self,
-    request: Request,
-    answers: ChannelReceiver<Result<T, StoreError>>,
-  ) -> Result<T, OwnerError> {
-    self.ask_inner(request, answers, false).await
+  /// Sends `request` without waiting (`try_send`, for landings where full = `Busy`) and waits for
+  /// its answer over a pooled reply channel, as a task.
+  async fn ask(&self, request: Request) -> Result<Reply, OwnerError> {
+    self.ask_inner(request, false).await
   }
 
   /// Sends a read `request`, waiting asynchronously for a channel slot up to the owner's waiter bound instead of
   /// failing `Busy` mid-stream under bursty concurrent fetches; a fetch's read's wait is split into its parts and added
   /// to this thread's ([`take_read_waits`]).
-  async fn ask_read<T>(
-    &self,
-    request: Request,
-    answers: ChannelReceiver<Result<T, StoreError>>,
-  ) -> Result<T, OwnerError> {
-    self.ask_inner(request, answers, true).await
+  async fn ask_read(&self, request: Request) -> Result<Reply, OwnerError> {
+    self.ask_inner(request, true).await
   }
 
-  /// Sends `request` (waiting asynchronously for a channel slot when `wait_for_room` is true) and waits for its answer
-  /// on `answers`, recording a fetch read's wait parts in [`take_read_waits`].
-  async fn ask_inner<T>(
-    &self,
-    request: Request,
-    mut answers: ChannelReceiver<Result<T, StoreError>>,
-    wait_for_room: bool,
-  ) -> Result<T, OwnerError> {
-    let read = matches!(
+  /// Sends `request` (waiting asynchronously for a channel slot when `wait_for_room` is true) and
+  /// waits for its answer over a pooled reply channel, returning the drained channel to this shard
+  /// thread's pool on completion and recording fetch read waits in [`take_read_waits`].
+  async fn ask_inner(&self, request: Request, wait_for_room: bool) -> Result<Reply, OwnerError> {
+    let timing = if matches!(
       request,
       Request::Texts { .. }
         | Request::Text { .. }
         | Request::TextsByTool { .. }
         | Request::Places { .. }
-    );
-    let (timed, mut timings) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
+    ) {
+      Timing::Read
+    } else {
+      Timing::Quiet
+    };
+    let (sender, mut answers) = take_reply_channel()?;
     let sent_ns = slates_machine::clock::monotonic_ns();
     let asked = Asked {
       sent_ns,
-      timed: Some(timed),
+      timing,
+      answer: Some(ReplySlot::new(sender.clone())),
       request,
     };
     let sent = if wait_for_room {
@@ -1362,40 +1448,38 @@ impl StoreHandle {
       Err(SyncError::Closed(_)) => return Err(OwnerError::Gone),
       Err(SyncError::NotOnShardThread(_)) => return Err(OwnerError::NotOnShard),
     }
-    let answer = answers.recv().await;
-    let taken_ns = slates_machine::clock::monotonic_ns();
-    // Sent before the answer, so it is here whenever the answer is.
-    if read && let Ok(Some(served)) = timings.try_recv() {
-      READ_WAITS.with(|waits| {
-        let mut sum = waits.get();
-        sum.add(&served, (sent_ns, taken_ns));
-        waits.set(sum);
-      });
-      TEXT_CACHE_SEEN.with(|seen| seen.set(served.texts));
+    let envelope = match answers.recv().await {
+      Ok(envelope) => envelope,
+      Err(SyncError::NotOnShardThread(())) => return Err(OwnerError::NotOnShard),
+      Err(_) => return Err(OwnerError::Gone),
+    };
+    let Some(outcome) = envelope.outcome else {
+      return Err(OwnerError::Gone);
+    };
+    return_reply_channel(self.reply_pool_cap, (sender, answers));
+    if timing == Timing::Read {
+      record_read_wait(envelope.served, sent_ns);
     }
-    match answer {
-      Ok(Err(StoreError::Held)) => Err(OwnerError::Busy),
-      Ok(answer) => answer.map_err(OwnerError::Store),
-      Err(SyncError::NotOnShardThread(())) => Err(OwnerError::NotOnShard),
-      Err(_) => Err(OwnerError::Gone),
+    match outcome {
+      Ok(reply) => Ok(reply),
+      Err(StoreError::Held) => Err(OwnerError::Busy),
+      Err(error) => Err(OwnerError::Store(error)),
     }
   }
 
   /// Opens a sliced landing of `header` (whose section count names the sections to come); answered once its header is
   /// written. Its sections and parts follow through the [`SlicedLanding`]; nothing is visible until its commit.
   pub async fn begin(&self, header: Header) -> Result<SlicedLanding, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let (alive, watched) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    let number = self
-      .ask(
-        Request::Begin {
-          header,
-          alive: watched,
-          answer,
-        },
-        answers,
-      )
-      .await?;
+    let Reply::Landing(number) = self
+      .ask(Request::Begin {
+        header,
+        alive: watched,
+      })
+      .await?
+    else {
+      return Err(OwnerError::Gone);
+    };
     Ok(SlicedLanding {
       handle: self.clone(),
       number,
@@ -1449,41 +1533,39 @@ impl StoreHandle {
     parts: Vec<Part>,
     sync: SyncPolicy,
   ) -> Result<Landed, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    let landed = self
-      .ask(
-        Request::Land {
-          header,
-          parts,
-          sync,
-          answer,
-        },
-        answers,
-      )
-      .await;
-    if sync == SyncPolicy::Sync
-      && let Ok(landed) = &landed
-    {
+    let Reply::Landed(landed) = self
+      .ask(Request::Land {
+        header,
+        parts,
+        sync,
+      })
+      .await?
+    else {
+      return Err(OwnerError::Gone);
+    };
+    if sync == SyncPolicy::Sync {
       landed_flush(&landed.located);
     }
-    landed
+    Ok(landed)
   }
 
   /// Executes one durable flush barrier (`Store::sync`) covering every buffered landing queued on
   /// the store, indexing their rows in exact log order and returning the new durable end offset
   /// (S4 / A-904).
   pub async fn sync(&self) -> Result<u64, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self.ask(Request::Sync { answer }, answers).await
+    match self.ask(Request::Sync).await? {
+      Reply::Count(end) => Ok(end),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// Non-vacuity counter of buffered landings synced through the store's sync barrier so far
   /// ([`Store::buffered_landings_synced`], S4 / A-904).
   pub async fn buffered_landings_synced(&self) -> Result<u64, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(Request::BufferedSynced { answer }, answers)
-      .await
+    match self.ask_read(Request::BufferedSynced).await? {
+      Reply::Count(count) => Ok(count),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// The landed content `identity` (of `len` bytes) from `offset`, as far as one piece reaches ([`Store::piece`]).
@@ -1493,43 +1575,35 @@ impl StoreHandle {
     len: u64,
     offset: u64,
   ) -> Result<Option<Vec<u8>>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::Piece {
-          identity,
-          len,
-          offset,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::Piece {
+        identity,
+        len,
+        offset,
+      })
+      .await?
+    {
+      Reply::MaybeBytes(bytes) => Ok(bytes),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// The sections of the landed changeset `row`, in order, each small one with its bytes ([`SectionAt`]): what a
   /// replay reads a changeset back by.
   pub async fn sections(&self, row: Changeset) -> Result<Vec<SectionAt>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(Request::Sections { row, answer }, answers)
-      .await
+    match self.ask_read(Request::Sections { row }).await? {
+      Reply::Sections(sections) => Ok(sections),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// At most [`PIECE_BYTES`] of a section from `offset` (its place, as [`SectionAt`] gives it), as far as `len` reaches:
   /// a long section read back a piece at a time.
   pub async fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::Read {
-          offset,
-          len,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self.ask_read(Request::Read { offset, len }).await? {
+      Reply::Bytes(bytes) => Ok(bytes),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// Reads an entire [`SectionAt`] (verifying inline bytes against `section.crc` when present, or
@@ -1575,18 +1649,17 @@ impl StoreHandle {
     identities: Vec<Identity>,
     most: u64,
   ) -> Result<MadeTexts, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::Texts {
-          repository,
-          identities,
-          most,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::Texts {
+        repository,
+        identities,
+        most,
+      })
+      .await?
+    {
+      Reply::MadeTexts(made) => Ok(made),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// The text `identity` of `repository` from `offset`, as far as one piece reaches, made from its chain on the owner
@@ -1626,20 +1699,19 @@ impl StoreHandle {
     (offset, most): (u64, u64),
     into: Vec<u8>,
   ) -> Result<Option<Vec<u8>>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::Text {
-          repository,
-          identity,
-          offset,
-          most,
-          into,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::Text {
+        repository,
+        identity,
+        offset,
+        most,
+        into,
+      })
+      .await?
+    {
+      Reply::MaybeBytes(bytes) => Ok(bytes),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// How the text `identity` of `repository` is made ([`Store::text_row`]): its changeset, length, base and place, so a
@@ -1649,17 +1721,16 @@ impl StoreHandle {
     repository: u128,
     identity: Identity,
   ) -> Result<Option<TextRow>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::TextRow {
-          repository,
-          identity,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::TextRow {
+        repository,
+        identity,
+      })
+      .await?
+    {
+      Reply::TextRow(row) => Ok(row),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// For each log of `logs` (a path and the versions its tool names, Mercurial's nodes), each version in `repository`
@@ -1671,25 +1742,21 @@ impl StoreHandle {
     repository: u128,
     logs: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
   ) -> Result<Vec<Vec<Option<(Identity, TextRow)>>>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::TextsByTool {
-          repository,
-          logs,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::TextsByTool { repository, logs })
+      .await?
+    {
+      Reply::TextsByTool(rows) => Ok(rows),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// The bytes at each of `places` ([`Store::place_bytes`]), in order: a stream's chunks, read in place.
   pub async fn places(&self, places: Vec<Place>) -> Result<Vec<Vec<u8>>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(Request::Places { places, answer }, answers)
-      .await
+    match self.ask_read(Request::Places { places }).await? {
+      Reply::Places(chunks) => Ok(chunks),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// A path's history in `repository` from sequence `from` on, at most `limit` ([`Store::path_texts`]).
@@ -1700,35 +1767,33 @@ impl StoreHandle {
     from: u64,
     limit: usize,
   ) -> Result<Vec<(u64, Identity)>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::PathTexts {
-          repository,
-          path,
-          from,
-          limit,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::PathTexts {
+        repository,
+        path,
+        from,
+        limit,
+      })
+      .await?
+    {
+      Reply::PathTexts(rows) => Ok(rows),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// Forgets repository `repository`'s changeset `sequence`, one no register named ([`Store::forget`]): the rows forgotten
   /// or moved, none where no such changeset landed.
   pub async fn forget(&self, repository: u128, sequence: u64) -> Result<u64, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask(
-        Request::Forget {
-          repository,
-          sequence,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask(Request::Forget {
+        repository,
+        sequence,
+      })
+      .await?
+    {
+      Reply::Count(count) => Ok(count),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// The repository's landed changesets from `from` on, at most `limit` ([`Store::changesets`]).
@@ -1738,18 +1803,17 @@ impl StoreHandle {
     from: u64,
     limit: usize,
   ) -> Result<Vec<Changeset>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
-    self
-      .ask_read(
-        Request::Changesets {
-          repository,
-          from,
-          limit,
-          answer,
-        },
-        answers,
-      )
-      .await
+    match self
+      .ask_read(Request::Changesets {
+        repository,
+        from,
+        limit,
+      })
+      .await?
+    {
+      Reply::Changesets(rows) => Ok(rows),
+      _ => Err(OwnerError::Gone),
+    }
   }
 }
 
@@ -1766,14 +1830,15 @@ pub struct SlicedLanding {
 impl SlicedLanding {
   /// Begins the next section, `len` bytes of `kind`.
   pub async fn section(&mut self, kind: SectionKind, len: u64) -> Result<(), OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let request = Request::Section {
       landing: self.number,
       kind,
       len,
-      answer,
     };
-    self.handle.ask(request, answers).await
+    match self.handle.ask(request).await? {
+      Reply::Unit => Ok(()),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// Writes the next `bytes` of the open section, at most one piece ([`PIECE_BYTES`]: the read's unit, so a landing in
@@ -1781,13 +1846,14 @@ impl SlicedLanding {
   /// the caller to fill with the next part (P7's finding (2): a fresh buffer a part was one of an import's copies of its
   /// every text, churn the system allocator keeps). Refused, the buffer is let go.
   pub async fn part(&mut self, bytes: Vec<u8>) -> Result<Vec<u8>, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let request = Request::Part {
       landing: self.number,
       bytes,
-      answer,
     };
-    self.handle.ask(request, answers).await
+    match self.handle.ask(request).await? {
+      Reply::Bytes(buffer) => Ok(buffer),
+      _ => Err(OwnerError::Gone),
+    }
   }
 
   /// Commits the landing (one flush) and applies its rows; answered once it is durable.
@@ -1804,21 +1870,20 @@ impl SlicedLanding {
   /// Unified commit implementation for [`SlicedLanding::commit`] and
   /// [`SlicedLanding::commit_buffered`].
   async fn commit_with(mut self, sync: SyncPolicy) -> Result<Located, OwnerError> {
-    let (answer, answers) = sync::channel(1).map_err(|_| OwnerError::Busy)?;
     let request = Request::Commit {
       landing: self.number,
       sync,
-      answer,
     };
-    let committed = self.handle.ask(request, answers).await;
+    let committed = self.handle.ask(request).await;
     // Committed or refused, the owner let the record go: the drop has nothing to wake it for.
     self.alive = None;
-    if sync == SyncPolicy::Sync
-      && let Ok(located) = &committed
-    {
-      landed_flush(located);
+    let Reply::Located(located) = committed? else {
+      return Err(OwnerError::Gone);
+    };
+    if sync == SyncPolicy::Sync {
+      landed_flush(&located);
     }
-    committed
+    Ok(located)
   }
 }
 

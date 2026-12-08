@@ -36,7 +36,62 @@ use crate::util::reuse;
 use hyper_block::block::BlockFile;
 use std::collections::{BTreeMap, VecDeque};
 
-/// A batch [`ShardDb::prepare_batch`] made ready to take effect, to commit or give back.
+/// Filter and memtable hash of `key`: callers that stage rows in a hash-indexed overlay can
+/// compute this once and pass it through [`ShardDb::get_hashed`] and [`SortedBatch::visit`]
+/// without hashing the key a second time.
+#[inline]
+pub fn key_hash(key: &[u8]) -> u64 {
+    crate::branch::filter::hash(key)
+}
+
+/// A strictly ascending, duplicate-free batch of writes (`Some(value)` = put, `None` = delete),
+/// visited without per-entry allocation by [`ShardDb::prepare_sorted_batch`] and
+/// [`ShardDb::commit_sorted_batch`].
+pub trait SortedBatch {
+    /// Number of distinct keys in the batch.
+    fn len(&self) -> usize;
+
+    /// Whether the batch holds no entries.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// First and last keys in ascending order (`None` when empty).
+    fn bounds(&self) -> Option<(&[u8], &[u8])>;
+
+    /// Visits every `(key, value, hash)` in strictly ascending key order, stopping on error.
+    /// `hash` must equal [`key_hash(key)`].
+    fn visit<'a>(
+        &'a self,
+        f: impl FnMut(&'a [u8], Option<&'a [u8]>, u64) -> Result<(), Error>,
+    ) -> Result<(), Error>;
+}
+
+impl SortedBatch for BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+    fn len(&self) -> usize {
+        BTreeMap::len(self)
+    }
+
+    fn bounds(&self) -> Option<(&[u8], &[u8])> {
+        let (first, _) = self.first_key_value()?;
+        let (last, _) = self.last_key_value()?;
+        Some((first.as_slice(), last.as_slice()))
+    }
+
+    fn visit<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a [u8], Option<&'a [u8]>, u64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for (key, value) in self {
+            let k = key.as_slice();
+            f(k, value.as_deref(), key_hash(k))?;
+        }
+        Ok(())
+    }
+}
+
+/// A batch [`ShardDb::prepare_batch`] or [`ShardDb::prepare_sorted_batch`] made ready to take
+/// effect, to commit or give back.
 #[must_use]
 #[derive(Debug)]
 pub struct PreparedBatch(Prepared);
@@ -46,7 +101,7 @@ pub struct PreparedBatch(Prepared);
 #[derive(Debug)]
 enum Prepared {
     Empty,
-    Memtable,
+    Memtable { bytes: usize, len: usize },
     Branch(Branch),
 }
 
@@ -55,17 +110,46 @@ enum Prepared {
 struct BatchShape {
     bytes: usize,
     keys: u64,
+    len: usize,
     puts: bool,
 }
 
 impl BatchShape {
-    /// `writes`' shape, refused as a memtable refuses an entry: a key past 64 KiB, a value past
-    /// 4 GiB, or bytes past the address space.
-    fn of(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<Self, Error> {
+    /// `writes`' shape, validated for key/value bounds, strictly ascending key order, count, and
+    /// `(first, last)` bounds before any mutation.
+    fn of<B: SortedBatch>(writes: &B) -> Result<Self, Error> {
+        let Some((expected_first, expected_last)) = writes.bounds() else {
+            return if writes.is_empty() {
+                Ok(Self {
+                    bytes: 0,
+                    keys: 0,
+                    len: 0,
+                    puts: false,
+                })
+            } else {
+                Err(Error::InvalidArgument {
+                    what: "a batch whose bounds do not match its length",
+                })
+            };
+        };
         let mut bytes = 0usize;
         let mut puts = false;
-        for (key, value) in writes {
-            let value_len = value.as_ref().map_or(0, Vec::len);
+        let mut count = 0usize;
+        let mut prev: Option<&[u8]> = None;
+        writes.visit(|key, value, _| {
+            if count == 0 && key != expected_first {
+                return Err(Error::InvalidArgument {
+                    what: "a batch whose first key does not match its bounds",
+                });
+            }
+            if let Some(prev_key) = prev
+                && prev_key >= key
+            {
+                return Err(Error::InvalidArgument {
+                    what: "a batch not in strictly ascending key order",
+                });
+            }
+            let value_len = value.map_or(0, <[u8]>::len);
             u16::try_from(key.len()).map_err(|_| Error::InvalidArgument {
                 what: "a key past 64 KiB",
             })?;
@@ -78,29 +162,38 @@ impl BatchShape {
                     what: "an entry past the address space",
                 })?;
             puts |= value.is_some();
+            count = count.saturating_add(1);
+            prev = Some(key);
+            Ok(())
+        })?;
+        if count != writes.len() || prev != Some(expected_last) {
+            return Err(Error::InvalidArgument {
+                what: "a batch whose count or last key does not match its bounds",
+            });
         }
         Ok(Self {
             bytes,
-            keys: u64::try_from(writes.len()).unwrap_or(u64::MAX),
+            keys: u64::try_from(count).unwrap_or(u64::MAX),
+            len: count,
             puts,
         })
     }
 }
 
-/// `writes` added to `builder` in key order (a map's), then its tree sealed and its filter
-/// written whole.
-fn fill_batch<F: BlockFile>(
+/// `writes` added to `builder` in strictly ascending key order, using each entry's precomputed
+/// filter hash, then its tree sealed and its filter written whole.
+fn fill_batch<F: BlockFile, B: SortedBatch>(
     builder: &mut Builder,
     store: &mut Store<F>,
-    writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    writes: &B,
 ) -> Result<(), Error> {
-    for (key, value) in writes {
+    writes.visit(|key, value, h| {
         let (op, bytes) = match value {
-            Some(value) => (Op::Put, value.as_slice()),
+            Some(value) => (Op::Put, value),
             None => (Op::Delete, &[][..]),
         };
-        builder.add(store, key, op, bytes)?;
-    }
+        builder.add_hashed(store, key, op, bytes, crate::branch::filter::hash32(h))
+    })?;
     builder.seal(store)?;
     if builder.write_filter(store, u64::MAX)? {
         Ok(())
@@ -2666,6 +2759,15 @@ impl<F: BlockFile> ShardDb<F> {
         &mut self,
         writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> Result<PreparedBatch, Error> {
+        self.prepare_sorted_batch(writes)
+    }
+
+    /// Unified zero-copy preparation of any strictly ascending [`SortedBatch`], sharing every
+    /// rotation, flush, metadata-limit, and branch-packing guarantee with [`Self::prepare_batch`].
+    pub fn prepare_sorted_batch<B: SortedBatch>(
+        &mut self,
+        writes: &B,
+    ) -> Result<PreparedBatch, Error> {
         self.no_worker_failure()?;
         self.no_checkpoint_mutation()?;
         if self.store.has_issuer() {
@@ -2685,13 +2787,19 @@ impl<F: BlockFile> ShardDb<F> {
         let shape = BatchShape::of(writes)?;
         self.trim();
         if self.batch_fits_now(shape.bytes)? {
-            return Ok(PreparedBatch(Prepared::Memtable));
+            return Ok(PreparedBatch(Prepared::Memtable {
+                bytes: shape.bytes,
+                len: shape.len,
+            }));
         }
         if shape.puts && self.metadata_full() {
             return Err(self.metadata_refusal());
         }
         if self.batch_fits_rotated(shape.bytes)? {
-            return Ok(PreparedBatch(Prepared::Memtable));
+            return Ok(PreparedBatch(Prepared::Memtable {
+                bytes: shape.bytes,
+                len: shape.len,
+            }));
         }
         self.pack_batch(writes, &shape)
             .map(|branch| PreparedBatch(Prepared::Branch(branch)))
@@ -2723,9 +2831,9 @@ impl<F: BlockFile> ShardDb<F> {
     /// `writes` packed into a branch no trunk holds yet, after every memtable before them went
     /// into the trunk and its root has room for one more branch. A refusal mid-pack releases the
     /// extents the branch took.
-    fn pack_batch(
+    fn pack_batch<B: SortedBatch>(
         &mut self,
-        writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        writes: &B,
         shape: &BatchShape,
     ) -> Result<Branch, Error> {
         self.flush()?;
@@ -2761,12 +2869,24 @@ impl<F: BlockFile> ShardDb<F> {
         prepared: PreparedBatch,
         writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> Result<(), Error> {
+        self.commit_sorted_batch(prepared, writes)
+    }
+
+    /// Unified zero-copy commit of a [`SortedBatch`] prepared by [`Self::prepare_sorted_batch`].
+    pub fn commit_sorted_batch<B: SortedBatch>(
+        &mut self,
+        prepared: PreparedBatch,
+        writes: &B,
+    ) -> Result<(), Error> {
         match prepared.0 {
             Prepared::Empty => Ok(()),
-            Prepared::Memtable => self.insert_batch(writes),
+            Prepared::Memtable { bytes, len } => self.insert_batch(writes, (len, bytes)),
             Prepared::Branch(branch) => {
-                for key in writes.keys() {
-                    self.forget_record(key);
+                if let Some(records) = self.records.as_mut() {
+                    writes.visit(|key, _, h| {
+                        records.invalidate(key, h);
+                        Ok(())
+                    })?;
                 }
                 self.give_back_kept();
                 self.kept_whole = false;
@@ -2781,46 +2901,56 @@ impl<F: BlockFile> ShardDb<F> {
         }
     }
 
-    /// `writes` into the active memtable, which [`Self::prepare_batch`] found room for with each
-    /// put's share of work already paid: what is left of a put's pacing is its own order work.
-    fn insert_batch(&mut self, writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<(), Error> {
-        let t = self.timed.then(std::time::Instant::now);
-        for (key, value) in writes {
-            let (op, bytes) = match value {
-                Some(value) => (Op::Put, value.as_slice()),
-                None => (Op::Delete, &[][..]),
-            };
-            let h = crate::branch::filter::hash(key);
-            if let Some(r) = self.records.as_mut() {
-                r.invalidate(key, h);
-            }
-            self.mem.insert_hashed(key, h, op, bytes)?;
-            self.ops = self.ops.wrapping_add(1);
-            if self.order_paced || !self.mem.mirrored() {
-                let room = self.mem.room();
-                let moved = self.mem.order_put(1, self.order_bound, room);
-                let f = &mut self.flush_stats;
-                f.order_moves = f
-                    .order_moves
-                    .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
-            }
+    /// `writes` into the active memtable, which [`Self::prepare_sorted_batch`] found room for
+    /// with each put's share of work already paid: installs a multi-entry sorted batch directly as
+    /// a completed sorted run without re-running the tail's radix sort.
+    fn insert_batch<B: SortedBatch>(
+        &mut self,
+        writes: &B,
+        (len, bytes): (usize, usize),
+    ) -> Result<(), Error> {
+        if writes.len() != len {
+            return Err(Error::InvalidArgument {
+                what: "a batch whose length differs from what was prepared",
+            });
         }
+        let Some((first_key, last_key)) = writes.bounds() else {
+            return Ok(());
+        };
+        let t = self.timed.then(std::time::Instant::now);
+        let ordered = self.order_paced || !self.mem.mirrored();
+        let records = &mut self.records;
+        let moved = self.mem.insert_sorted_batch(
+            (len, bytes),
+            (first_key, last_key),
+            (ordered, self.order_bound),
+            |emit| {
+                writes.visit(|key, value, h| {
+                    let (op, val) = match value {
+                        Some(val) => (Op::Put, val),
+                        None => (Op::Delete, &[][..]),
+                    };
+                    if let Some(r) = records.as_mut() {
+                        r.invalidate(key, h);
+                    }
+                    emit(key, op, val, h)
+                })
+            },
+        )?;
+        self.ops = self.ops.wrapping_add(u64::try_from(len).unwrap_or(u64::MAX));
+        let f = &mut self.flush_stats;
+        f.order_moves = f
+            .order_moves
+            .saturating_add(u64::try_from(moved).unwrap_or(u64::MAX));
         let ns = ns_since(t);
         self.flush_stats.insert_ns = self.flush_stats.insert_ns.saturating_add(ns);
         Ok(())
     }
 
-    /// Drops `key`'s cached record: a write makes it stale.
-    fn forget_record(&mut self, key: &[u8]) {
-        if let Some(r) = self.records.as_mut() {
-            r.invalidate(key, crate::branch::filter::hash(key));
-        }
-    }
-
     /// Gives back a preparation not committed: a packed branch's extents released.
     pub fn abort_batch(&mut self, prepared: PreparedBatch) -> Result<(), Error> {
         match prepared.0 {
-            Prepared::Empty | Prepared::Memtable => Ok(()),
+            Prepared::Empty | Prepared::Memtable { .. } => Ok(()),
             Prepared::Branch(branch) => branch.release_extents(&mut self.store),
         }
     }
@@ -2829,6 +2959,18 @@ impl<F: BlockFile> ShardDb<F> {
     pub fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
         self.count_get();
         self.lookup(key, value)
+    }
+
+    /// [`Self::get`] using a precomputed `hash` ([`key_hash`]) so callers that already hashed
+    /// `key` for an overlay probe avoid hashing the key twice.
+    pub fn get_hashed(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        value: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        self.count_get();
+        self.lookup_hashed(key, hash, value)
     }
 
     /// [`Self::get`] made only if it can finish without waiting for the device or for a write
@@ -2953,8 +3095,15 @@ impl<F: BlockFile> ShardDb<F> {
     }
 
     fn lookup(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool, Error> {
-        // The key's filter hash, once for the memtables and every branch on its path.
-        let hash = crate::branch::filter::hash(key);
+        self.lookup_hashed(key, crate::branch::filter::hash(key), value)
+    }
+
+    fn lookup_hashed(
+        &mut self,
+        key: &[u8],
+        hash: u64,
+        value: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
         // An empty memtable holds no key: its index is not probed.
         let mut found = if self.mem.is_empty() {
             None
@@ -9497,5 +9646,169 @@ mod batch_tests {
         assert!(matches!(db_b.idle_step(1), Err(Error::Io { .. })));
         assert!(matches!(db_b.flush_paced(1), Err(Error::Io { .. })));
         assert!(matches!(db_b.checkpoint_paced(1, 1), Err(Error::Io { .. })));
+    }
+
+    /// Flat slice-backed [`SortedBatch`] test implementation exercising borrowed-slice commits and
+    /// precomputed `key_hash` without going through `BTreeMap`.
+    struct SliceBatch {
+        entries: Vec<(Vec<u8>, Option<Vec<u8>>, u64)>,
+        declared_bounds: Option<(Vec<u8>, Vec<u8>)>,
+    }
+
+    impl SliceBatch {
+        fn from_map(map: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Self {
+            let entries = map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone(), key_hash(k)))
+                .collect();
+            Self {
+                entries,
+                declared_bounds: None,
+            }
+        }
+    }
+
+    impl SortedBatch for SliceBatch {
+        fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        fn bounds(&self) -> Option<(&[u8], &[u8])> {
+            if let Some((first, last)) = &self.declared_bounds {
+                return Some((first.as_slice(), last.as_slice()));
+            }
+            let (first, _, _) = self.entries.first()?;
+            let (last, _, _) = self.entries.last()?;
+            Some((first.as_slice(), last.as_slice()))
+        }
+
+        fn visit<'a>(
+            &'a self,
+            mut emit: impl FnMut(&'a [u8], Option<&'a [u8]>, u64) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            for (k, v, h) in &self.entries {
+                emit(k.as_slice(), v.as_deref(), *h)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Do: commit flat [`SliceBatch`]es covering (a) memtable direct-run, (b) rotated memtable,
+    /// (c) packed branch, and (d) abort + `check_references`, comparing `rows()` and `get_hashed()`
+    /// against `get()` and a serial `BTreeMap` oracle at every step.
+    /// Expect: every path produces identical visible rows and `get_hashed` parity with zero extent
+    /// leaks.
+    #[test]
+    fn sorted_batch_commits_memtable_rotation_branch_and_abort_with_get_hashed_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        // (a) Small batch directly into the memtable as a sorted run.
+        let small_map = puts("a", 12, 20);
+        let small = SliceBatch::from_map(&small_map);
+        let prepared = db.prepare_sorted_batch(&small).unwrap();
+        db.commit_sorted_batch(prepared, &small).unwrap();
+        model = applied(model, &small_map);
+        assert_eq!(rows(&mut db), model);
+
+        // (b) Second batch that rotates the memtable and deletes half of the first batch.
+        let mut rot_map = puts("b", 60, 40);
+        for i in (0..12u64).step_by(2) {
+            rot_map.insert(format!("a-{i:06}").into_bytes(), None);
+        }
+        let rot = SliceBatch::from_map(&rot_map);
+        let prepared = db.prepare_sorted_batch(&rot).unwrap();
+        db.commit_sorted_batch(prepared, &rot).unwrap();
+        model = applied(model, &rot_map);
+        assert_eq!(rows(&mut db), model);
+
+        // (c) Large batch past MEM packed directly as its own branch.
+        let large_map = puts("c", 350, 40);
+        let large = SliceBatch::from_map(&large_map);
+        let prepared = db.prepare_sorted_batch(&large).unwrap();
+        db.commit_sorted_batch(prepared, &large).unwrap();
+        model = applied(model, &large_map);
+        assert_eq!(rows(&mut db), model);
+
+        // (d) Aborted large sorted batch leaves rows and extent refs unchanged.
+        let aborted_map = puts("d", 350, 40);
+        let aborted = SliceBatch::from_map(&aborted_map);
+        let prepared = db.prepare_sorted_batch(&aborted).unwrap();
+        db.abort_batch(prepared).unwrap();
+        assert_eq!(rows(&mut db), model);
+
+        // Verify `get_hashed` parity against `get` and the model for live and deleted keys.
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for (k, expected) in &model {
+            assert!(db.get(k, &mut v1).unwrap());
+            assert!(db.get_hashed(k, key_hash(k), &mut v2).unwrap());
+            assert_eq!(&v1, expected);
+            assert_eq!(&v2, expected);
+        }
+        for i in (0..12u64).step_by(2) {
+            let deleted = format!("a-{i:06}").into_bytes();
+            assert!(!db.get(&deleted, &mut v1).unwrap());
+            assert!(!db.get_hashed(&deleted, key_hash(&deleted), &mut v2).unwrap());
+        }
+        db.flush().unwrap();
+        db.check_references().unwrap();
+    }
+
+    /// Do: pass an unsorted `SliceBatch`, a duplicate-key `SliceBatch`, a `SliceBatch` with false
+    /// `bounds()`, and a mismatched batch length between `prepare_sorted_batch` and
+    /// `commit_sorted_batch`.
+    /// Expect: every malformed batch is refused `Error::InvalidArgument` with zero mutation.
+    #[test]
+    fn sorted_batch_refuses_unsorted_duplicate_bad_bounds_and_mismatched_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = engine(dir.path());
+        db.put(b"seed", b"1").unwrap();
+        let before = rows(&mut db);
+
+        let unsorted = SliceBatch {
+            entries: vec![
+                (b"k2".to_vec(), Some(b"v2".to_vec()), key_hash(b"k2")),
+                (b"k1".to_vec(), Some(b"v1".to_vec()), key_hash(b"k1")),
+            ],
+            declared_bounds: Some((b"k1".to_vec(), b"k2".to_vec())),
+        };
+        assert!(matches!(
+            db.prepare_sorted_batch(&unsorted),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        let duplicate = SliceBatch {
+            entries: vec![
+                (b"k1".to_vec(), Some(b"v1".to_vec()), key_hash(b"k1")),
+                (b"k1".to_vec(), Some(b"v2".to_vec()), key_hash(b"k1")),
+            ],
+            declared_bounds: None,
+        };
+        assert!(matches!(
+            db.prepare_sorted_batch(&duplicate),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        let bad_bounds = SliceBatch {
+            entries: vec![
+                (b"k1".to_vec(), Some(b"v1".to_vec()), key_hash(b"k1")),
+                (b"k2".to_vec(), Some(b"v2".to_vec()), key_hash(b"k2")),
+            ],
+            declared_bounds: Some((b"k0".to_vec(), b"k2".to_vec())),
+        };
+        assert!(matches!(
+            db.prepare_sorted_batch(&bad_bounds),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        let valid = SliceBatch::from_map(&puts("m", 3, 10));
+        let other = SliceBatch::from_map(&puts("m", 4, 10));
+        let prepared = db.prepare_sorted_batch(&valid).unwrap();
+        assert!(matches!(
+            db.commit_sorted_batch(prepared, &other),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert_eq!(rows(&mut db), before);
     }
 }

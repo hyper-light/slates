@@ -427,3 +427,75 @@ fn staged_rows_stage_at_budget_handles_overwrites_deletes_and_zero_budget() {
   drop(staged);
   assert_zero_budget_refusals(&mut base);
 }
+
+/// W11-C (`StagedBuffer` dead-byte compaction): Do: over a tight 128-byte budget, repeatedly
+/// overwrite the same key with growing and shrinking payloads across 200 iterations, then read,
+/// scan, and commit to base.
+///
+/// Expect: dead-byte compaction keeps the backing arena bounded (never growing unboundedly with
+/// overwrite count), every intermediate `get` matches the latest value, and the committed engine
+/// holds the exact final row.
+#[test]
+fn staged_buffer_compacts_dead_arena_bytes_under_repeated_overwrites() {
+  let mut base = sim_rows_db(19);
+  let mut staged = StagedRows::new(&mut base, BOUNDS, 128);
+  let mut val = Vec::new();
+  for round in 0..200u32 {
+    let payload_len = usize::try_from((round % 40) + 1).unwrap();
+    let byte = u8::try_from((round % 251) + 1).unwrap();
+    let expected = vec![byte; payload_len];
+    staged.put(b"hot-key", &expected).unwrap();
+    assert!(staged.get(b"hot-key", &mut val).unwrap());
+    assert_eq!(val, expected);
+  }
+  assert!(
+    staged.writes.arena.len() <= 256,
+    "compaction must bound dead arena bytes (got {} B)",
+    staged.writes.arena.len()
+  );
+  let final_val = val.clone();
+  staged.commit_to_base().unwrap();
+  assert_eq!(
+    paged(&mut base, (b"", None), 8),
+    vec![(b"hot-key".to_vec(), final_val)]
+  );
+}
+
+/// W11-C (`StagedBuffer` reuse across commits): Do: commit three consecutive landings using one
+/// recycled [`super::StagedBuffer`] through `StagedRows::with_buffer` and
+/// `commit_to_base_with_fold_reuse`, mixing puts, overwrites, and deletes.
+///
+/// Expect: the recycled buffer retains nonzero capacity across commits (non-vacuity), leaks zero
+/// stale entries from earlier batches, and produces the exact oracle state in the engine.
+#[test]
+fn staged_buffer_reuses_capacity_across_sequential_commits_without_stale_rows() {
+  let mut base = sim_rows_db(23);
+  let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+  let mut buffer = super::StagedBuffer::default();
+  for round in 0..3u64 {
+    let mut staged = StagedRows::with_buffer(&mut base, buffer, BOUNDS, usize::MAX);
+    for idx in 0..30u64 {
+      let key = key_of(round * 20 + idx);
+      let val = format!("r{round}-v{idx}").into_bytes();
+      staged.put(&key, &val).unwrap();
+      model.insert(key, val);
+    }
+    if round > 0 {
+      let del_key = key_of((round - 1) * 20);
+      staged.delete(&del_key).unwrap();
+      model.remove(&del_key);
+    }
+    let (returned, committed) = staged.commit_to_base_with_fold_reuse(|_| Ok(true));
+    committed.unwrap();
+    buffer = returned;
+    assert!(
+      buffer.arena.capacity() > 0 && buffer.entries.capacity() > 0,
+      "reused StagedBuffer should keep sub-floor capacity across rounds"
+    );
+    assert!(buffer.entries.is_empty() && buffer.arena.is_empty());
+  }
+  assert_eq!(
+    paged(&mut base, (b"", None), 32),
+    model_range(&model, (b"", None))
+  );
+}

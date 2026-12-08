@@ -853,6 +853,10 @@ pub struct Store {
   tool_rows_scanned: u64,
   /// The buffers every scan of the rows reads into ([`Store::scan_rows`]), kept across scans.
   scan: ScanScratch,
+  /// Reusable aligned-span read buffer for [`Store::with_verified_span`] (used by
+  /// [`Store::places_bytes`] to avoid per-coalesced-span allocations and intermediate copies),
+  /// released whenever its capacity reaches the mapped-allocation floor (`slates_mem::large::floor`).
+  span_scratch: Vec<u8>,
   /// The open landing's keyed sections hashed (both whole-section BLAKE3 identity and per-block
   /// keyed BLAKE3 `B`-row digests for sections past [`PIECE_BYTES`]) as their pieces stream
   /// through [`Store::landing_part`], so [`Store::commit_landing`] writes every `P` and `B` row
@@ -1507,21 +1511,55 @@ impl Store {
 
   /// Reads `[span_start, span_start + span_len)` from a landed payload at `(at, landed_len)`,
   /// authenticating every touched [`PIECE_BYTES`] block against `identity` (for single-piece
-  /// payloads) or durable keyed `B` rows (for multi-piece payloads) in one log read.
+  /// payloads) or durable keyed `B` rows (for multi-piece payloads) in one log read, reusing
+  /// `self.value` for `B`-row lookups.
   pub(crate) fn read_verified_span(
     &mut self,
     identity: &Identity,
     place: (u64, u64),
     span: (u64, u64),
   ) -> Result<Vec<u8>, StoreError> {
-    read_verified_span_with(
+    read_verified_span_with_expected(
       &self.log,
       &mut self.rows,
       &mut self.piece_metrics,
       identity,
       place,
       span,
+      &mut self.value,
     )
+  }
+
+  /// Reads and authenticates `[span_start, span_start + span_len)` into `self.span_scratch`
+  /// (reusing `self.value` for `B`-row lookups), passing the exact verified slice to `consume`
+  /// with zero intermediate `Vec<u8>` copy, and releasing `self.span_scratch` if it crossed the
+  /// mapped-allocation floor.
+  pub(crate) fn with_verified_span<T>(
+    &mut self,
+    identity: &Identity,
+    place: (u64, u64),
+    span: (u64, u64),
+    consume: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+  ) -> Result<T, StoreError> {
+    let range = read_verified_span_into(
+      &self.log,
+      &mut self.rows,
+      &mut self.piece_metrics,
+      identity,
+      place,
+      span,
+      (&mut self.span_scratch, &mut self.value),
+    );
+    let result = range.and_then(|range| {
+      let slice = self.span_scratch.get(range).ok_or(StoreError::BadRow)?;
+      consume(slice)
+    });
+    if self.span_scratch.capacity() >= slates_mem::large::floor() {
+      self.span_scratch = Vec::new();
+    } else {
+      self.span_scratch.clear();
+    }
+    result
   }
 
   /// Where the landed content `identity` lies in the log: its offset and length; none where no `P`
@@ -3354,6 +3392,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     tool_scan_reads: 0,
     tool_rows_scanned: 0,
     scan: ScanScratch::default(),
+    span_scratch: Vec::new(),
     open_payloads: OpenPayloads::default(),
     pending_buffered: PendingBuffered::default(),
     applied_spans: AppliedSpans::new(applied_through),
@@ -4331,57 +4370,59 @@ fn write_known_keyed_section(
 
 /// Verifies a zero-length span request (checking the empty-bytes BLAKE3 identity when the whole
 /// payload is empty).
-fn verify_empty_span(identity: &Identity, landed_len: u64) -> Result<Vec<u8>, StoreError> {
+fn verify_empty_span(identity: &Identity, landed_len: u64) -> Result<(), StoreError> {
   if landed_len == 0 && *blake3::hash(&[]).as_bytes() != *identity {
     return Err(StoreError::Log(LogError::Corrupt("a payload's bytes")));
   }
-  Ok(Vec::new())
+  Ok(())
 }
 
-/// Reads a single-piece (`<= PIECE_BYTES`) payload in one log read, verifies its whole-payload
-/// BLAKE3 against `identity`, and returns `[span_start..span_end)`.
-fn read_verified_single_piece<F: BlockFile>(
+/// Reads a single-piece (`<= PIECE_BYTES`) payload into `buf` in one log read, verifies its
+/// whole-payload BLAKE3 against `identity`, and returns the byte range `[span_start..span_end)`
+/// inside `buf`.
+fn read_verified_single_piece_into<F: BlockFile>(
   log: &ChangesetLog<F>,
   metrics: &mut PieceMetrics,
   identity: &Identity,
   (at, landed_len): (u64, u64),
   (span_start, span_end): (u64, u64),
-) -> Result<Vec<u8>, StoreError> {
+  buf: &mut Vec<u8>,
+) -> Result<std::ops::Range<usize>, StoreError> {
   let total = usize::try_from(landed_len).map_err(|_| StoreError::BadRow)?;
-  let mut bytes = vec![0u8; total];
-  log.read_at(&mut bytes, at)?;
+  buf.clear();
+  buf
+    .try_reserve(total)
+    .map_err(|_| StoreError::Sizing("a payload span past memory"))?;
+  buf.resize(total, 0);
+  log.read_at(buf, at)?;
   metrics.bytes_hashed = metrics.bytes_hashed.saturating_add(landed_len);
-  if *blake3::hash(&bytes).as_bytes() != *identity {
+  if *blake3::hash(buf).as_bytes() != *identity {
     return Err(StoreError::Log(LogError::Corrupt("a payload's bytes")));
   }
   metrics.verifications = metrics.verifications.saturating_add(1);
-  if span_start == 0 && span_end == landed_len {
-    return Ok(bytes);
-  }
   let from = usize::try_from(span_start).map_err(|_| StoreError::BadRow)?;
   let to = usize::try_from(span_end).map_err(|_| StoreError::BadRow)?;
-  bytes
-    .get(from..to)
-    .map(<[u8]>::to_vec)
-    .ok_or(StoreError::BadRow)
+  if buf.get(from..to).is_none() {
+    return Err(StoreError::BadRow);
+  }
+  Ok(from..to)
 }
 
 /// Authenticates every [`PIECE_BYTES`] block in `aligned` (starting at `first_block`) against its
-/// durable keyed BLAKE3 `B` row in `rows`.
+/// durable keyed BLAKE3 `B` row in `rows`, reusing `expected` across blocks and calls.
 fn verify_aligned_blocks(
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
   seal: &[u8; SEAL_BYTES],
   (at, landed_len): (u64, u64),
   first_block: u64,
-  aligned: &[u8],
+  (aligned, expected): (&[u8], &mut Vec<u8>),
 ) -> Result<(), StoreError> {
-  let mut expected = Vec::with_capacity(IDENTITY);
   for (rel_idx, block_bytes) in aligned.chunks(PIECE_BYTES).enumerate() {
     let rel_u64 = u64::try_from(rel_idx).map_err(|_| StoreError::BadRow)?;
     let block_idx = first_block.checked_add(rel_u64).ok_or(StoreError::BadRow)?;
     expected.clear();
-    if !rows.get(&block_key(at, block_idx), &mut expected)? || expected.len() != IDENTITY {
+    if !rows.get(&block_key(at, block_idx), expected)? || expected.len() != IDENTITY {
       return Err(StoreError::Log(LogError::Corrupt(
         "a payload's block digest",
       )));
@@ -4396,16 +4437,17 @@ fn verify_aligned_blocks(
   Ok(())
 }
 
-/// Reads the block-aligned span covering `[span_start, span_end)` of a multi-piece payload in one
-/// [`ChangesetLog::read_at`] call, verifies every touched block against its `B` row, and returns
-/// the exact requested slice.
-fn read_verified_multi_piece<F: BlockFile>(
+/// Reads the block-aligned span covering `[span_start, span_end)` of a multi-piece payload into
+/// `aligned` in one [`ChangesetLog::read_at`] call, verifies every touched block against its `B`
+/// row (reusing `expected`), and returns the exact requested byte range inside `aligned`.
+fn read_verified_multi_piece_into<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
   (at, landed_len): (u64, u64),
   (span_start, span_end): (u64, u64),
-) -> Result<Vec<u8>, StoreError> {
+  (aligned, expected): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<std::ops::Range<usize>, StoreError> {
   let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
   let last_byte = span_end.checked_sub(1).ok_or(StoreError::BadRow)?;
   let first_block = span_start
@@ -4425,13 +4467,13 @@ fn read_verified_multi_piece<F: BlockFile>(
       .ok_or(StoreError::BadRow)?,
   )
   .map_err(|_| StoreError::BadRow)?;
-  let mut aligned = Vec::new();
+  aligned.clear();
   aligned
-    .try_reserve_exact(aligned_len)
+    .try_reserve(aligned_len)
     .map_err(|_| StoreError::Sizing("a payload span past memory"))?;
   aligned.resize(aligned_len, 0);
   log.read_at(
-    &mut aligned,
+    aligned,
     at.checked_add(aligned_start).ok_or(StoreError::BadRow)?,
   )?;
   let seal = log.seal();
@@ -4441,12 +4483,9 @@ fn read_verified_multi_piece<F: BlockFile>(
     &seal,
     (at, landed_len),
     first_block,
-    &aligned,
+    (aligned, expected),
   )?;
   metrics.verifications = metrics.verifications.saturating_add(1);
-  if span_start == aligned_start && span_end == aligned_end {
-    return Ok(aligned);
-  }
   let from = usize::try_from(
     span_start
       .checked_sub(aligned_start)
@@ -4459,26 +4498,23 @@ fn read_verified_multi_piece<F: BlockFile>(
       .ok_or(StoreError::BadRow)?,
   )
   .map_err(|_| StoreError::BadRow)?;
-  aligned
-    .get(from..to)
-    .map(<[u8]>::to_vec)
-    .ok_or(StoreError::BadRow)
+  if aligned.get(from..to).is_none() {
+    return Err(StoreError::BadRow);
+  }
+  Ok(from..to)
 }
 
-/// Shared verified span reader for [`Store::piece`], [`Store::places_bytes`], and
-/// [`Store::text_at`]'s error fallback (`verify_place_if_on_disk`; on the happy path `read_place`
-/// reads exact `place.len` spans and verifies each reconstructed text's 256-bit BLAKE3 identity
-/// before caching in `TextCache`): checks the committed log boundary, verifies every touched
-/// [`PIECE_BYTES`] block against `identity` (`<= PIECE_BYTES`) or `B` rows (`> PIECE_BYTES`) in
-/// one log read, and updates `metrics`.
-fn read_verified_span_with<F: BlockFile>(
+/// Core verified span reader writing into caller-owned `buf` (and reusing `expected` for `B`
+/// lookups), returning the verified byte range inside `buf`.
+fn read_verified_span_into<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
   identity: &Identity,
   (at, landed_len): (u64, u64),
   (span_start, span_len): (u64, u64),
-) -> Result<Vec<u8>, StoreError> {
+  (buf, expected): (&mut Vec<u8>, &mut Vec<u8>),
+) -> Result<std::ops::Range<usize>, StoreError> {
   let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| StoreError::BadRow)?;
   if at < preamble_len {
     return Err(StoreError::Log(LogError::Corrupt(
@@ -4496,19 +4532,84 @@ fn read_verified_span_with<F: BlockFile>(
     return Err(StoreError::BadRow);
   }
   if span_len == 0 {
-    return verify_empty_span(identity, landed_len);
+    verify_empty_span(identity, landed_len)?;
+    buf.clear();
+    return Ok(0..0);
   }
   let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
   if landed_len <= piece_cap {
-    return read_verified_single_piece(
+    return read_verified_single_piece_into(
       log,
       metrics,
       identity,
       (at, landed_len),
       (span_start, span_end),
+      buf,
     );
   }
-  read_verified_multi_piece(log, rows, metrics, (at, landed_len), (span_start, span_end))
+  read_verified_multi_piece_into(
+    log,
+    rows,
+    metrics,
+    (at, landed_len),
+    (span_start, span_end),
+    (buf, expected),
+  )
+}
+
+/// Extracts `range` from owned `buf`, returning `buf` in place (with zero extra copy) when
+/// `range` covers all of `buf` or a prefix filling at least half of `buf`'s capacity.
+fn take_verified_range(
+  mut buf: Vec<u8>,
+  range: std::ops::Range<usize>,
+) -> Result<Vec<u8>, StoreError> {
+  if range.start == 0 && (range.end == buf.len() || range.end.saturating_mul(2) >= buf.capacity()) {
+    buf.truncate(range.end);
+    return Ok(buf);
+  }
+  buf.get(range).map(<[u8]>::to_vec).ok_or(StoreError::BadRow)
+}
+
+/// Shared verified span reader reusing `expected` for `B`-row lookups.
+fn read_verified_span_with_expected<F: BlockFile>(
+  log: &ChangesetLog<F>,
+  rows: &mut dyn RowStore,
+  metrics: &mut PieceMetrics,
+  identity: &Identity,
+  place: (u64, u64),
+  span: (u64, u64),
+  expected: &mut Vec<u8>,
+) -> Result<Vec<u8>, StoreError> {
+  let mut buf = Vec::new();
+  let range = read_verified_span_into(
+    log,
+    rows,
+    metrics,
+    identity,
+    place,
+    span,
+    (&mut buf, expected),
+  )?;
+  take_verified_range(buf, range)
+}
+
+/// Shared verified span reader for [`Store::piece`], [`Store::places_bytes`], and
+/// [`Store::text_at`]'s error fallback (`verify_place_if_on_disk`; on the happy path `read_place`
+/// reads exact `place.len` spans and verifies each reconstructed text's 256-bit BLAKE3 identity
+/// before caching in `TextCache`): checks the committed log boundary, verifies every touched
+/// [`PIECE_BYTES`] block against `identity` (`<= PIECE_BYTES`) or `B` rows (`> PIECE_BYTES`) in
+/// one log read, and updates `metrics`.
+#[cfg(test)]
+fn read_verified_span_with<F: BlockFile>(
+  log: &ChangesetLog<F>,
+  rows: &mut dyn RowStore,
+  metrics: &mut PieceMetrics,
+  identity: &Identity,
+  place: (u64, u64),
+  span: (u64, u64),
+) -> Result<Vec<u8>, StoreError> {
+  let mut expected = Vec::with_capacity(IDENTITY);
+  read_verified_span_with_expected(log, rows, metrics, identity, place, span, &mut expected)
 }
 
 /// Validated index entries extracted from one committed record before any mutation of `rows`.
@@ -5477,8 +5578,9 @@ fn commit_open_landing_in<F: BlockFile>(
 }
 
 /// Applies one already-durable buffered landing `entry` onto `rows` inside a [`StagedRows`]
-/// transaction bounded by `(preamble_len, prev_end, entry.located.end())`, folding the memtable
-/// once on `wants_extents` and rolling back `index_state` and `corrupt_rows_skipped` on error.
+/// transaction bounded by `(preamble_len, prev_end, entry.located.end())`, reusing `staged_buf`
+/// across entries, folding the memtable once on `wants_extents`, and rolling back `index_state`
+/// and `corrupt_rows_skipped` on error.
 fn apply_one_pending_entry<F: BlockFile>(
   file: &F,
   rows: &mut ShardDb<F>,
@@ -5490,14 +5592,20 @@ fn apply_one_pending_entry<F: BlockFile>(
     usize,
     usize,
   ),
-  (value, corrupt_rows_skipped, index_state): (&mut Vec<u8>, &mut u64, &mut StoreIndexState),
+  (staged_buf, value, corrupt_rows_skipped, index_state): (
+    &mut staged::StagedBuffer,
+    &mut Vec<u8>,
+    &mut u64,
+    &mut StoreIndexState,
+  ),
 ) -> Result<Located, StoreError> {
   let located = entry.located;
   let entry_end = located.end();
   let skipped_before = *corrupt_rows_skipped;
   index_state.settle(Ok(()))?;
-  let mut staged = StagedRows::new(
+  let mut staged = StagedRows::with_buffer(
     rows,
+    core::mem::take(staged_buf),
     LogBounds {
       preamble_len,
       pre_end: prev_end,
@@ -5514,16 +5622,16 @@ fn apply_one_pending_entry<F: BlockFile>(
     (value, corrupt_rows_skipped, index_state),
   )
   .and_then(|()| {
-    staged
-      .commit_to_base_with_fold(|base| {
-        base.flush()?;
-        match base.maintain(u64::MAX) {
-          Ok(_) => Ok(true),
-          Err(error) if error.wants_extents() => Ok(false),
-          Err(error) => Err(error),
-        }
-      })
-      .map_err(StoreError::from)
+    let (returned, committed) = staged.commit_to_base_with_fold_reuse(|base| {
+      base.flush()?;
+      match base.maintain(u64::MAX) {
+        Ok(_) => Ok(true),
+        Err(error) if error.wants_extents() => Ok(false),
+        Err(error) => Err(error),
+      }
+    });
+    *staged_buf = returned;
+    committed.map_err(StoreError::from)
   });
   if ran.is_err() {
     *corrupt_rows_skipped = skipped_before;
@@ -5533,8 +5641,9 @@ fn apply_one_pending_entry<F: BlockFile>(
 }
 
 /// Drains every queued entry in `pending_buffered` onto `rows` in exact log order using
-/// [`apply_one_pending_entry`], advancing the checkpoint fence and incrementing
-/// `buffered_landings_synced` for buffered entries as each commits.
+/// [`apply_one_pending_entry`], reusing one [`staged::StagedBuffer`] across the whole drain,
+/// advancing the checkpoint fence and incrementing `buffered_landings_synced` for buffered entries
+/// as each commits.
 fn drain_pending_entries<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut ShardDb<F>,
@@ -5548,6 +5657,7 @@ fn drain_pending_entries<F: BlockFile>(
   ),
 ) -> Result<(), StoreError> {
   let seal = log.seal();
+  let mut staged_buf = staged::StagedBuffer::default();
   while let Some(entry) = pending_buffered.pop_front_for_apply() {
     let located = entry.located;
     let was_buffered = entry.was_buffered;
@@ -5557,7 +5667,7 @@ fn drain_pending_entries<F: BlockFile>(
       rows,
       entry,
       (preamble_len, prev_end, &seal, page_size, memory_budget),
-      (value, corrupt_rows_skipped, index_state),
+      (&mut staged_buf, value, corrupt_rows_skipped, index_state),
     ) {
       Ok(applied) => {
         pending_buffered.note_applied(&applied);

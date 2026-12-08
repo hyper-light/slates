@@ -1104,6 +1104,255 @@ impl HashMem {
         Ok(())
     }
 
+    /// Appends one entry into `self.arena` and `self.index` (invalidating any covering hot
+    /// segment) without touching `self.mirror` or `self.tail`, returning its arena offset.
+    fn append_entry(
+        &mut self,
+        key: &[u8],
+        h: u64,
+        op: Op,
+        value: &[u8],
+    ) -> Result<u32, Error> {
+        let klen = u16::try_from(key.len()).map_err(|_| Error::InvalidArgument {
+            what: "a key past 64 KiB",
+        })?;
+        let vlen = u32::try_from(value.len()).map_err(|_| Error::InvalidArgument {
+            what: "a value past 4 GiB",
+        })?;
+        let size = ENTRY_HEAD_MAX
+            .checked_add(key.len())
+            .and_then(|s| s.checked_add(value.len()))
+            .ok_or(Error::InvalidArgument {
+                what: "an entry past the address space",
+            })?;
+        if self
+            .arena
+            .len()
+            .checked_add(size)
+            .is_none_or(|end| end > self.limit)
+        {
+            return Err(Error::LimitExceeded {
+                what: "a memtable's bytes",
+                limit: u64::try_from(self.limit).unwrap_or(u64::MAX),
+            });
+        }
+        let entry = u32::try_from(self.arena.len()).map_err(|_| corrupt())?;
+        if self.hot_root != NIL {
+            self.unmerge(key);
+        }
+        let code = match op {
+            Op::Put => 1,
+            Op::Delete => 2,
+        };
+        put_varint32s(&mut self.arena, &[code, u32::from(klen), vlen]);
+        self.arena.extend_from_slice(key);
+        self.arena.extend_from_slice(value);
+        let arena = &self.arena;
+        let replaced = self.index.put(
+            h,
+            entry,
+            |e| self::key(arena, e) == key,
+            |e| hash(self::key(arena, e)),
+        );
+        if replaced.is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+        Ok(entry)
+    }
+
+    /// Mirrors the newly appended arena suffix starting at `arena_before` in one copy.
+    fn mirror_since(&mut self, arena_before: usize) {
+        if !self.mirrored {
+            return;
+        }
+        let bytes = self.arena.get(arena_before..).unwrap_or(&[]);
+        if self.mirror.len().saturating_add(bytes.len()) <= self.mirror.capacity() {
+            self.mirror.extend_from_slice(bytes);
+        } else {
+            self.mirrored = false;
+        }
+    }
+
+    /// Updates `self.first` and `self.skip` once for an entire sorted batch bounded by
+    /// `(first_key, last_key)` (since every intermediate key shares at least their common prefix).
+    fn widen_prefix_for_sorted(&mut self, first_key: &[u8], last_key: &[u8]) {
+        if self.arena.is_empty() {
+            self.first.clear();
+            self.first.extend_from_slice(first_key);
+            self.skip = crate::util::keys::common_prefix(first_key, last_key);
+            return;
+        }
+        let prefix_slice = self.first.get(..self.skip).unwrap_or(&self.first);
+        let shared = crate::util::keys::common_prefix(prefix_slice, first_key)
+            .min(crate::util::keys::common_prefix(prefix_slice, last_key));
+        if shared < self.skip {
+            self.skip = shared;
+            self.tail_stale = self.tail.len();
+        }
+    }
+
+    /// Finishes any open merge at `target` (cascading through finished merge outputs) so pushing
+    /// a run at `target` keeps at most two runs and one merge per level (`MAX_RUNS`).
+    fn ensure_level_room(&mut self, mut target: u32) -> usize {
+        let mut moved = 0usize;
+        while let Some(idx) = self.merges.iter().position(|m| m.level == target) {
+            let has_run = self.runs.iter().any(|r| level(r.keys.len()) == target);
+            if !has_run {
+                break;
+            }
+            let Some(m) = self.merges.get_mut(idx) else {
+                break;
+            };
+            let (finished, done) = merge_step(&self.arena, m, usize::MAX);
+            moved = moved.saturating_add(done);
+            if !finished {
+                break;
+            }
+            let out_level = level(m.out.keys.len());
+            self.end_merge(idx);
+            target = out_level;
+        }
+        moved
+    }
+
+    /// Pays `entries` worth of open sort and merge debt, returning the work moved.
+    fn pay_batch_debt(&mut self, entries: usize, bound: usize, room: usize) -> usize {
+        let mut moved = 0usize;
+        let due = !self.tail.is_empty()
+            && (self.tail.len() >= bound.max(1) || self.tail_bytes() >= room);
+        if due && self.sort.is_some() {
+            moved = moved.saturating_add(self.finish_sort_counted());
+        }
+        if due && self.sort.is_none() {
+            self.start_sort();
+        }
+        if let Some(s) = self.sort.as_mut() {
+            let budget = s.rate.saturating_mul(entries);
+            let (finished, done) = sort_step(&self.arena, s, budget);
+            moved = moved.saturating_add(done);
+            if finished {
+                self.end_sort();
+            }
+        }
+        let mut i = 0;
+        while let Some(m) = self.merges.get_mut(i) {
+            let (finished, done) = merge_step(&self.arena, m, entries.saturating_mul(2));
+            moved = moved.saturating_add(done);
+            if finished {
+                self.end_merge(i);
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        self.schedule();
+        moved
+    }
+
+    /// Inserts a strictly ascending, duplicate-free batch of `count` entries (bounded by
+    /// `(first_key, last_key)` and worst-case `bytes` arena bytes) visited by `visit`.
+    ///
+    /// When `ordered` is true and `count >= 2`, constructs a completed sorted [`Run`] directly in
+    /// one linear pass (skipping the tail's radix sort and tie-group merge sort), folds it into
+    /// `self.runs` while preserving `MAX_RUNS`, and returns the order-work units moved.
+    pub fn insert_sorted_batch(
+        &mut self,
+        (count, bytes): (usize, usize),
+        (first_key, last_key): (&[u8], &[u8]),
+        (ordered, order_bound): (bool, usize),
+        visit: impl FnOnce(
+            &mut dyn FnMut(&[u8], Op, &[u8], u64) -> Result<(), Error>,
+        ) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if count == 0 {
+            return Ok(0);
+        }
+        if first_key > last_key {
+            return Err(Error::InvalidArgument {
+                what: "a batch whose first key is past its last key",
+            });
+        }
+        if self
+            .arena
+            .len()
+            .checked_add(bytes)
+            .is_none_or(|end| end > self.limit)
+        {
+            return Err(Error::LimitExceeded {
+                what: "a memtable's bytes",
+                limit: u64::try_from(self.limit).unwrap_or(u64::MAX),
+            });
+        }
+        let direct_run = ordered && count >= 2;
+        let arena_before = self.arena.len();
+        self.widen_prefix_for_sorted(first_key, last_key);
+        let run_skip = self.skip;
+        let mut keys = if direct_run {
+            self.take_buf(count)
+        } else {
+            Vec::new()
+        };
+        let mut prev_entry: Option<u32> = None;
+        let mut inserted = 0usize;
+        let mut step = |key: &[u8], op: Op, value: &[u8], h: u64| -> Result<(), Error> {
+            if key < first_key || key > last_key {
+                return Err(Error::InvalidArgument {
+                    what: "a batch entry outside its declared key bounds",
+                });
+            }
+            if let Some(prev) = prev_entry
+                && self.key(prev) >= key
+            {
+                return Err(Error::InvalidArgument {
+                    what: "a batch not in strictly ascending key order",
+                });
+            }
+            let entry = self.append_entry(key, h, op, value)?;
+            prev_entry = Some(entry);
+            inserted = inserted.saturating_add(1);
+            let keyed = Keyed {
+                prefix: prefix(key, run_skip),
+                entry,
+                hash32: crate::branch::filter::hash32(h),
+            };
+            if direct_run {
+                keys.push(keyed);
+            } else {
+                self.tail.push(keyed);
+            }
+            Ok(())
+        };
+        let res = visit(&mut step);
+        self.mirror_since(arena_before);
+        if let Err(error) = res {
+            if direct_run {
+                self.give_buf(keys);
+            }
+            return Err(error);
+        }
+        if inserted == 0 {
+            if direct_run {
+                self.give_buf(keys);
+            }
+            return Ok(0);
+        }
+        if !ordered {
+            return Ok(0);
+        }
+        let room = self.room();
+        if !direct_run {
+            return Ok(self.order_put(inserted, order_bound, room));
+        }
+        let target = level(keys.len());
+        let mut moved = self.ensure_level_room(target);
+        self.runs.push(Run {
+            skip: run_skip,
+            keys,
+        });
+        self.schedule();
+        moved = moved.saturating_add(self.pay_batch_debt(inserted, order_bound, room));
+        Ok(moved)
+    }
+
     /// Sorts the tail into a run, so a walk sees every entry: what a scan of this memtable asks
     /// first. The tail is what arrived since the last seal; while the memtable is written and
     /// scanned that is a few entries, and a memtable written alone is sorted by
@@ -2859,5 +3108,160 @@ mod tests {
         })
         .unwrap();
         assert_eq!(walked, sorted);
+    }
+
+    proptest::proptest! {
+        /// Do: apply a randomized sequence of single `insert`s and `insert_sorted_batch` calls
+        /// (sizes 0, 1, 2..64, shrinking common prefixes, deletes, overwrites, ordered on/off,
+        /// intermittent `seal` and `tidy`) to a mirrored `HashMem` and a serial `BTreeMap`.
+        /// Expect: every `get`, `walk_some_hashed`, and mirror-sorted `Sorter` output matches the
+        /// serial `BTreeMap` byte-for-byte, and `collapse_moves().is_some()` holds at every step
+        /// (proving `MAX_RUNS` never overflows under direct-run batch insertions).
+        #[test]
+        fn sorted_batches_mixed_with_inserts_match_btree_mirror_and_bound_runs(
+            ordered in proptest::prelude::any::<bool>(),
+            steps in proptest::collection::vec(
+                proptest::collection::vec(
+                    (0u8..4, proptest::collection::vec(0u8..8, 0..6), proptest::prelude::any::<bool>(), proptest::collection::vec(proptest::prelude::any::<u8>(), 0..12)),
+                    0..40,
+                ),
+                1..32,
+            ),
+        ) {
+            let mut m = HashMem::new(1 << 24).unwrap();
+            m.mirror_into(Vec::new()).unwrap();
+            let mut oracle: BTreeMap<Vec<u8>, (Op, Vec<u8>)> = BTreeMap::new();
+            for (step_idx, raw_batch) in steps.iter().enumerate() {
+                let mut sorted: BTreeMap<Vec<u8>, (Op, Vec<u8>)> = BTreeMap::new();
+                for (prefix_len, suffix, is_put, val) in raw_batch {
+                    let mut k = vec![7u8; usize::from(*prefix_len)];
+                    k.extend_from_slice(suffix);
+                    let op = if *is_put { Op::Put } else { Op::Delete };
+                    let v = if *is_put { val.clone() } else { Vec::new() };
+                    sorted.insert(k, (op, v));
+                }
+                if step_idx % 4 == 0 {
+                    for (k, (op, v)) in &sorted {
+                        m.insert(k, *op, v).unwrap();
+                        oracle.insert(k.clone(), (*op, v.clone()));
+                    }
+                    if ordered {
+                        let room = m.room();
+                        m.order_put(sorted.len(), 8, room);
+                    }
+                } else if let (Some((first_k, _)), Some((last_k, _))) =
+                    (sorted.first_key_value(), sorted.last_key_value())
+                {
+                    let bytes: usize = sorted
+                        .iter()
+                        .map(|(k, (_, v))| entry_bytes(k.len(), v.len()).unwrap())
+                        .sum();
+                    m.insert_sorted_batch(
+                        (sorted.len(), bytes),
+                        (first_k.as_slice(), last_k.as_slice()),
+                        (ordered, 8),
+                        |emit| {
+                            for (k, (op, v)) in &sorted {
+                                emit(k, *op, v, hash(k))?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    for (k, pair) in sorted {
+                        oracle.insert(k, pair);
+                    }
+                }
+                proptest::prop_assert!(m.collapse_moves().is_some(), "run count exceeded MAX_RUNS");
+                if step_idx % 7 == 3 {
+                    m.seal();
+                } else if step_idx % 5 == 2 {
+                    m.tidy(16);
+                }
+            }
+            let mut val = Vec::new();
+            for (k, (op, v)) in &oracle {
+                proptest::prop_assert_eq!(m.get(k, &mut val).unwrap(), Some(*op));
+                proptest::prop_assert_eq!(&val, v);
+            }
+            let skip = m.skip();
+            let arena = m.take_mirror().unwrap();
+            proptest::prop_assert_eq!(&arena, &m.arena);
+            let mut sorter = Sorter::default();
+            proptest::prop_assert_eq!(sorter.sort(&arena, skip).unwrap(), oracle.len());
+            let mut mirror_rows = Vec::new();
+            sorter
+                .each(&arena, |k, op, v, _| {
+                    mirror_rows.push((k.to_vec(), (op, v.to_vec())));
+                    Ok(())
+                })
+                .unwrap();
+            m.seal();
+            let mut walked = Vec::new();
+            let mut walked_hashes = Vec::new();
+            let mut w = m.walk_start();
+            m.walk_some_hashed(&mut w, usize::MAX, |k, op, v, h| {
+                walked_hashes.push((k.to_vec(), h));
+                walked.push((k.to_vec(), (op, v.to_vec())));
+                Ok(())
+            })
+            .unwrap();
+            for (k, h) in &walked_hashes {
+                proptest::prop_assert_eq!(*h, crate::branch::filter::hash32(hash(k)));
+            }
+            let expected: Vec<_> = oracle.into_iter().collect();
+            proptest::prop_assert_eq!(&walked, &expected);
+            proptest::prop_assert_eq!(&mirror_rows, &expected);
+        }
+    }
+
+    /// Do: call `insert_sorted_batch` with inverted bounds (`first > last`), unsorted keys,
+    /// duplicate keys, and keys outside `[first_key, last_key]`.
+    /// Expect: every malformed input returns `Error::InvalidArgument`.
+    #[test]
+    fn insert_sorted_batch_refuses_unsorted_duplicate_and_out_of_bounds_keys() {
+        let mut m = HashMem::new(1 << 16).unwrap();
+        let inverted = m.insert_sorted_batch(
+            (2, 64),
+            (b"z", b"a"),
+            (true, 8),
+            |_| Ok(()),
+        );
+        assert!(matches!(inverted, Err(Error::InvalidArgument { .. })));
+
+        let out_of_bounds = m.insert_sorted_batch(
+            (2, 64),
+            (b"b", b"d"),
+            (true, 8),
+            |emit| {
+                emit(b"a", Op::Put, b"1", hash(b"a"))?;
+                emit(b"d", Op::Put, b"2", hash(b"d"))
+            },
+        );
+        assert!(matches!(out_of_bounds, Err(Error::InvalidArgument { .. })));
+
+        let mut m2 = HashMem::new(1 << 16).unwrap();
+        let unsorted = m2.insert_sorted_batch(
+            (2, 64),
+            (b"a", b"c"),
+            (true, 8),
+            |emit| {
+                emit(b"c", Op::Put, b"1", hash(b"c"))?;
+                emit(b"a", Op::Put, b"2", hash(b"a"))
+            },
+        );
+        assert!(matches!(unsorted, Err(Error::InvalidArgument { .. })));
+
+        let mut m3 = HashMem::new(1 << 16).unwrap();
+        let dup = m3.insert_sorted_batch(
+            (2, 64),
+            (b"a", b"a"),
+            (true, 8),
+            |emit| {
+                emit(b"a", Op::Put, b"1", hash(b"a"))?;
+                emit(b"a", Op::Put, b"2", hash(b"a"))
+            },
+        );
+        assert!(matches!(dup, Err(Error::InvalidArgument { .. })));
     }
 }

@@ -1713,3 +1713,68 @@ fn put_entries_with_empty_tool_ids_writes_t_h_k_rows_without_tool_index() {
     .unwrap();
   assert!(page.is_empty(), "empty tool_ids must create zero I rows");
 }
+
+/// W11-C (`PutKeyBuffers` inline + overflow tool ids & `collect_fresh_put_watch` delta chains):
+/// Do: run `put_entries` with (a) inline 20 B and 32 B tool ids and an overflow 48 B tool id,
+/// (b) a linear delta chain `w -> d1 -> d2` plus a branching delta `w -> d3` (all healthy), and
+/// (c) a delta whose base is missing (unhealthy), propagating to a child delta.
+///
+/// Expect: all three tool-id lengths round-trip via `I` rows (`texts_by_tools`), healthy linear
+/// and branching deltas produce zero watch entries, and an unhealthy base plus its child both
+/// appear in `outcome.watch.texts`.
+#[test]
+fn put_entries_handles_inline_and_overflow_tool_ids_and_tracks_delta_chain_health() {
+  let mut rows = sim_rows_db(781);
+  let payload = [0x77u8; 32];
+  seed_payload_row(&mut rows, &payload, 4096);
+  let (w, d1, d2, d3, missing_base, bad1, bad2) = (
+    [0x11u8; 32],
+    [0x12u8; 32],
+    [0x13u8; 32],
+    [0x14u8; 32],
+    [0xEEu8; 32],
+    [0x15u8; 32],
+    [0x16u8; 32],
+  );
+  let short_tool = vec![0xAAu8; 20];
+  let exact_tool = vec![0xBBu8; 32];
+  let long_tool = vec![0xCCu8; 48];
+  let entries = vec![
+    make_synth_entry(b"a.py", &short_tool, w, None, payload),
+    make_synth_entry(b"a.py", &exact_tool, d1, Some(w), payload),
+    make_synth_entry(b"a.py", &long_tool, d2, Some(d1), payload),
+    make_synth_entry(b"a.py", b"branch", d3, Some(w), payload),
+    make_synth_entry(b"b.py", b"bad1", bad1, Some(missing_base), payload),
+    make_synth_entry(b"b.py", b"bad2", bad2, Some(bad1), payload),
+  ];
+  let outcome = super::put_entries(&mut rows, &test_header(1), entries, (&[], None)).unwrap();
+  assert!(
+    !outcome.watch.texts.contains(&w)
+      && !outcome.watch.texts.contains(&d1)
+      && !outcome.watch.texts.contains(&d2)
+      && !outcome.watch.texts.contains(&d3),
+    "healthy linear and branching deltas must not enter watch"
+  );
+  assert!(
+    outcome.watch.texts.contains(&bad1) && outcome.watch.texts.contains(&bad2),
+    "unhealthy base and its child delta must both enter watch"
+  );
+
+  let mut scratch = Vec::new();
+  let path_hash = *blake3::hash(b"a.py").as_bytes();
+  for (tool_id, expected_text) in [
+    (short_tool.as_slice(), w),
+    (exact_tool.as_slice(), d1),
+    (long_tool.as_slice(), d2),
+    (b"branch".as_slice(), d3),
+  ] {
+    let key = super::tool_key(1, &path_hash, tool_id);
+    assert!(
+      rows.get(&key, &mut scratch).unwrap(),
+      "I row missing for tool_id len {}",
+      tool_id.len()
+    );
+    let (got_text, _) = super::decode_tool_value(&scratch).unwrap();
+    assert_eq!(got_text, expected_text);
+  }
+}
