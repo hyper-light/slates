@@ -12835,16 +12835,7 @@ async fn assert_unborn_default_same_commit_then_create(repo: RepositoryId) {
     }),
     "next must branch from materialized (main, version 1), never stale unborn version 0"
   );
-  let next_files = on_state(|state| {
-    let green = state
-      .db
-      .partition()
-      .repositories()
-      .branch(repo, "next")
-      .expect("next");
-    crate::green_ready::made_now(state, green);
-    files(state, repo, "next")
-  });
+  let next_files = on_state(|state| files(state, repo, "next"));
   assert_eq!(next_files, vec![("f00000".to_owned(), b"c2 0\n".to_vec())]);
 }
 
@@ -12950,6 +12941,200 @@ fn w10_festival7_unborn_default_and_kind_transition_flush_before_create() {
       assert_unborn_default_same_commit_then_create(repo_a1).await;
       assert_unborn_default_then_indexed_owing_create(repo_a2).await;
       assert_update_to_indexed_owing_commit_flushes_before_create(repo_b).await;
+      let one_call_after = on_state(|state| {
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(one_call_after, one_call_before);
+    },
+  );
+}
+
+/// Materializes `branch` in `repo` synchronously on the test shard.
+fn materialize_branch(repo: RepositoryId, branch: &str) {
+  on_state(|state| {
+    let green = state
+      .db
+      .partition()
+      .repositories()
+      .branch(repo, branch)
+      .expect("branch");
+    crate::green_ready::made_now(state, green);
+  });
+}
+
+/// Commits and packs for the R5 deleted-default-branch Cases 9A and 9B.
+struct DeletedDefaultFixture {
+  c1: String,
+  c2: String,
+  o1: String,
+  o3: String,
+  c1_pack: Vec<u8>,
+  seed_9b_pack: Vec<u8>,
+  c2_pack: Vec<u8>,
+  o1_pack: Vec<u8>,
+}
+
+/// Builds commits (`c1 -> c2`, unrelated `o1 -> o2 -> o3`) and packs for Cases 9A and 9B.
+fn deleted_default_fixture() -> DeletedDefaultFixture {
+  let (c1, objs_c1) = flat_commit(1, "c1", None);
+  let (c2, objs_c2) = flat_commit(1, "c2", Some(c1));
+  let (o1, objs_o1) = flat_commit(1, "o1", None);
+  let (o2, objs_o2) = flat_commit(1, "o2", Some(o1));
+  let (o3, objs_o3) = flat_commit(1, "o3", Some(o2));
+  let c1_pack = pack_of_objects(&objs_c1);
+  let mut seed_9b_objs = objs_c1;
+  seed_9b_objs.extend(objs_o1.clone());
+  seed_9b_objs.extend(objs_o2);
+  seed_9b_objs.extend(objs_o3);
+  DeletedDefaultFixture {
+    c1: c1.to_string(),
+    c2: c2.to_string(),
+    o1: o1.to_string(),
+    o3: o3.to_string(),
+    c1_pack,
+    seed_9b_pack: pack_of_objects(&seed_9b_objs),
+    c2_pack: pack_of_objects(&objs_c2),
+    o1_pack: pack_of_objects(&objs_o1),
+  }
+}
+
+/// R5 Case 9A: deleted default branch `main` re-created at already-indexed `c1` (from materialized
+/// `side`, so `has_uncommitted_new_commit == false`) followed by creating `orphan` at unrelated `o1`
+/// in one non-atomic push.
+async fn assert_recreate_deleted_default_from_side_then_orphan(repo: RepositoryId) {
+  let fix = deleted_default_fixture();
+  let seed = request(
+    &[
+      ("", fix.c1.as_str(), b"refs/heads/main"),
+      ("", fix.c1.as_str(), b"refs/heads/side"),
+    ],
+    CAPABILITIES,
+    &fix.c1_pack,
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"; 2]);
+  materialize_branch(repo, "side");
+  let retire = request(
+    &[(fix.c1.as_str(), "", b"refs/heads/main")],
+    CAPABILITIES,
+    empty_pack(),
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &retire).await), vec![b"ok"]);
+  assert!(!on_state(|state| bound(state, repo, "main")));
+  let req = request(
+    &[
+      ("", fix.c1.as_str(), b"refs/heads/main"),
+      ("", fix.o1.as_str(), b"refs/heads/orphan"),
+    ],
+    CAPABILITIES,
+    &fix.o1_pack,
+  );
+  let rec = pushed_awaited(repo, &req).await;
+  assert_eq!(
+    reasons(&rec),
+    vec![b"ok".to_vec(); 2],
+    "Case 9A: re-creating deleted default main and creating orphan must both commit ok"
+  );
+  let (main_green, orphan_origin) = main_and_origin(repo, "orphan");
+  assert_eq!(
+    orphan_origin,
+    Some(slates_db::catalog::MemberOrigin::Branch {
+      from: main_green,
+      version: 1,
+    }),
+    "Case 9A: orphan must branch from re-created (main, version 1)"
+  );
+  let orphan_files = on_state(|state| files(state, repo, "orphan"));
+  assert_eq!(
+    orphan_files,
+    vec![("f00000".to_owned(), b"o1 0\n".to_vec())]
+  );
+}
+
+/// R5 Case 9B: deleted default branch `main` re-created at new commit `c2` (gen 2, so
+/// `has_uncommitted_new_commit == true`) followed by creating `copy` at already-indexed-owing `o3`
+/// (gen 3, so `target_indexed == true`) in one non-atomic push.
+async fn assert_recreate_deleted_default_new_commit_then_indexed_owing_create(repo: RepositoryId) {
+  let fix = deleted_default_fixture();
+  let seed = request(
+    &[
+      ("", fix.c1.as_str(), b"refs/heads/main"),
+      ("", fix.c1.as_str(), b"refs/heads/side"),
+      ("", fix.o3.as_str(), b"refs/heads/owing_seed"),
+    ],
+    CAPABILITIES,
+    &fix.seed_9b_pack,
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &seed).await), vec![b"ok"; 3]);
+  materialize_branch(repo, "side");
+  let retire = request(
+    &[(fix.c1.as_str(), "", b"refs/heads/main")],
+    CAPABILITIES,
+    empty_pack(),
+  );
+  assert_eq!(reasons(&pushed_awaited(repo, &retire).await), vec![b"ok"]);
+  assert!(on_state(|state| {
+    let owing_seed = state
+      .db
+      .partition()
+      .repositories()
+      .branch(repo, "owing_seed")
+      .expect("owing_seed");
+    !bound(state, repo, "main") && state.greens.is_owing(&owing_seed)
+  }));
+  let req = request(
+    &[
+      ("", fix.c2.as_str(), b"refs/heads/main"),
+      ("", fix.o3.as_str(), b"refs/heads/copy"),
+    ],
+    CAPABILITIES,
+    &fix.c2_pack,
+  );
+  let rec = pushed_awaited(repo, &req).await;
+  assert_eq!(
+    reasons(&rec),
+    vec![b"ok".to_vec(); 2],
+    "Case 9B: re-creating deleted default main at new c2 and creating copy at owing o3 must both commit ok"
+  );
+  let (main_green, copy_origin) = main_and_origin(repo, "copy");
+  assert_eq!(
+    copy_origin,
+    Some(slates_db::catalog::MemberOrigin::Branch {
+      from: main_green,
+      version: 1,
+    }),
+    "Case 9B: copy must branch from re-created (main, version 1)"
+  );
+  let copy_files = on_state(|state| files(state, repo, "copy"));
+  assert_eq!(copy_files, vec![("f00000".to_owned(), b"o3 0\n".to_vec())]);
+}
+
+/// Wave-10 R5 regression gate (re-creating a previously deleted default branch via
+/// `BranchChange::CreateDeferred` must commit synchronously in
+/// `ServerJudge::must_commit_non_atomic_sync`):
+/// Do: run Case 9A (deleted default `main` re-created at indexed `c1` from materialized `side`
+/// with `Create orphan`) and Case 9B (deleted default `main` re-created at new `c2` with
+/// `Create copy` at indexed-owing `o3`) in single non-atomic pushes.
+/// Expect: every ref commits `ok`, both `orphan` and `copy` branch from re-created
+/// `MemberOrigin::Branch { from: main_green, version: 1 }`, files match, and
+/// `ONE_CALL_BUILDS == 0`.
+#[test]
+fn w10_r5_recreate_deleted_default_branch_commits_sync_before_create() {
+  on_stored_shard_awaited(
+    ["w10-r5-case9a", "w10-r5-case9b"],
+    |[repo_9a, repo_9b]| async move {
+      let one_call_before = on_state(|state| {
+        state
+          .refusals
+          .get(super::ONE_CALL_BUILDS)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_recreate_deleted_default_from_side_then_orphan(repo_9a).await;
+      assert_recreate_deleted_default_new_commit_then_indexed_owing_create(repo_9b).await;
       let one_call_after = on_state(|state| {
         state
           .refusals

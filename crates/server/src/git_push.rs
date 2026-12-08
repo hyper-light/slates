@@ -4060,25 +4060,21 @@ struct NonAtomicBatch {
   late_declined: Vec<(Command, Declined)>,
 }
 
-/// Extracts `(namespace_name, target_green, is_delete, chain_bound)` from a planned change.
-fn planned_meta(planned: &Planned) -> (Option<String>, Option<DbVolumeId>, bool, usize) {
+/// Extracts `(namespace_name, target_green, chain_bound)` from a planned change.
+fn planned_meta(planned: &Planned) -> (Option<String>, Option<DbVolumeId>, usize) {
   match &planned.0 {
     BranchChange::Update { green, work } => (
       None,
       Some(*green),
-      false,
       slates_merge::chain_entry::entry_bound(work),
     ),
-    BranchChange::UpdateDeferred { green, push } => {
-      (None, Some(*green), false, push.encode().len())
-    }
+    BranchChange::UpdateDeferred { green, push } => (None, Some(*green), push.encode().len()),
     BranchChange::CreateDeferred { name, push, .. } => {
-      (Some(name.clone()), None, false, push.encode().len())
+      (Some(name.clone()), None, push.encode().len())
     }
     BranchChange::Create { name, work, .. } => (
       Some(name.clone()),
       None,
-      false,
       work
         .as_ref()
         .map_or(0, slates_merge::chain_entry::entry_bound),
@@ -4088,7 +4084,7 @@ fn planned_meta(planned: &Planned) -> (Option<String>, Option<DbVolumeId>, bool,
         Target::Green(green) => Some(green),
         Target::Created(_) => None,
       };
-      (Some(name.clone()), green, true, 0)
+      (Some(name.clone()), green, 0)
     }
   }
 }
@@ -4747,7 +4743,7 @@ impl Judge for ServerJudge<'_> {
     let expected_head = self.entry_expected_head(&entry);
     let planned = self.planned(command, entry, 0).map_err(declined)?;
     self.validate_staged_create(&planned).map_err(declined)?;
-    let (ns_opt, green, is_delete, chain_bound) = planned_meta(&planned);
+    let (ns_opt, green, chain_bound) = planned_meta(&planned);
     let ns = ns_opt
       .or_else(|| namespace_of(&command.name).map(str::to_owned))
       .unwrap_or_default();
@@ -4769,7 +4765,7 @@ impl Judge for ServerJudge<'_> {
         planned,
       },
       (ns, green, kind),
-      (is_delete, chain_bound, item_bytes),
+      (chain_bound, item_bytes),
     );
     Ok(Vec::new())
   }
@@ -4903,9 +4899,21 @@ impl ServerJudge<'_> {
     Ok(())
   }
 
+  /// Whether `planned` births or binds `self.record.default_branch`, which subsequent creates in
+  /// the same push read through `ShardGreens::default_green` / `default_head` / `holding`.
+  fn binds_default_branch(&self, planned: &Planned) -> bool {
+    match &planned.0 {
+      BranchChange::UpdateDeferred { .. } => true,
+      BranchChange::CreateDeferred { name, .. } | BranchChange::Create { name, .. } => {
+        self.record.default_branch.as_deref() == Some(name.as_str())
+      }
+      BranchChange::Update { .. } | BranchChange::Delete { .. } => false,
+    }
+  }
+
   /// Whether a non-atomic command must bypass batch staging and commit synchronously right away
-  /// (unborn default branch transitioning to born/owing via `UpdateDeferred`, intra-push D/F
-  /// participant, large `Increment`, or single item exceeding total `Admission` room).
+  /// (default branch birth or re-creation, intra-push D/F participant, large `Increment`, or
+  /// single item exceeding total `Admission` room).
   fn must_commit_non_atomic_sync(
     &self,
     command: &Command,
@@ -4916,7 +4924,7 @@ impl ServerJudge<'_> {
     let room_after_flush = self
       .batch_admission_cap
       .saturating_sub(self.non_atomic_batch.late_declined_bytes);
-    matches!(planned.0, BranchChange::UpdateDeferred { .. })
+    self.binds_default_branch(planned)
       || self.non_atomic_batch.must_commit_sync(&command.name)
       || self.is_large_work_change(planned, chain_bound)
       || item_bytes > room_after_flush
@@ -4928,7 +4936,7 @@ impl ServerJudge<'_> {
     &mut self,
     staged: StagedNonAtomic,
     (ns, green, kind): (String, Option<DbVolumeId>, BatchKind),
-    (is_delete, chain_bound, item_bytes): (bool, usize, u64),
+    (chain_bound, item_bytes): (usize, u64),
   ) {
     let chain_room = self.state.db.partition().green_chain_room();
     if self.non_atomic_batch.needs_flush_for_planned(
@@ -4940,7 +4948,8 @@ impl ServerJudge<'_> {
     }
     self.non_atomic_batch.note_kind(kind);
     let df_rev = self.namespace_revision();
-    let uncommitted_new_commit = !is_delete && !self.target_is_indexed(&staged.command);
+    let uncommitted_new_commit =
+      !matches!(kind, BatchKind::Delete) && !self.target_is_indexed(&staged.command);
     let quantum = self.state.config.step_quantum_ns();
     self.non_atomic_batch.stage(
       staged,
