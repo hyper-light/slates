@@ -9,7 +9,7 @@
 //! anywhere else. The objects' bytes are content a push's quarantine admitted by [`HgNaming`], whose object rows (the
 //! node, its content, its kind and length) [`HgIndex::commit_objects`] writes into the same index.
 //!
-//! **Rows.** Three kinds, each key beginning with its kind's tag, so a key of one kind never equals a key of another,
+//! **Rows.** Seven kinds, each key beginning with its kind's tag, so a key of one kind never equals a key of another,
 //! whatever a path's length (A-649; git's rows keep the same rule, `o` and `p`). A raw node is never a key here: a file
 //! log row of a 13-byte path is 20 bytes long, as a node is, so the quarantine's own `commit`, which keys an object's row
 //! by its raw id, is never run on these rows.
@@ -31,12 +31,16 @@
 //!   the register's, not the index's.
 //! - a log number row: `X`, then the log's key: the log's number (big-endian), given in the order logs were first
 //!   sized ([`HgIndex::keep_sized`]), so a sized row names its log in four bytes, not its path.
+//! - a payload-table row: `P`, then a monotonic payload index (`u32` big-endian): the 32-byte BLAKE3 identity of a
+//!   landed changeset-store payload section, interned once per landed segment/changegroup so `S` rows reference it in
+//!   four bytes.
 //! - a sized row: `S`, the log's number and the revision's (each big-endian, so a log's rows are one range in order):
 //!   the revision's chunk as a stream sends it, its length (`u32`) and where it begins among the log's chunks (`u64`),
-//!   each little-endian: its index entry's two numbers (goal 93, cut 2, the kept rendered length; main 01a20182's
-//!   rulings of 2026-11-27 18:56 and 18:58). A revision's chunk length is known where it lands, so the row is inserted
-//!   in the same fork as its log row, and a stream names its head and writes its entries with no count walk. Measured
-//!   on the red's history: see [`SIZED_ROW_BYTES`].
+//!   each little-endian (12 bytes on legacy span-only rows), optionally followed by its stored payload locator (29 bytes
+//!   for a chunked revlog slice, `form = SIZED_FORM_CHUNK`; 33 bytes for a raw slice carrying `place_len: u32`,
+//!   `form = SIZED_FORM_RAW`). A revision's chunk length and locator are known where it lands, so the row is inserted in
+//!   the same fork as its log row, and a stream names its head and writes its entries with no count walk. Measured on
+//!   the red's history: see [`SIZED_ROW_BYTES`].
 //!
 //! **Appending** ([`HgIndex::append_changesets`], [`HgIndex::append_revisions`]). A group is taken in the order it
 //! arrives, as 7.2's `revlog.addgroup` takes a changegroup's \[C\]: a node the log holds already is passed over ("this
@@ -481,12 +485,13 @@ pub struct SizedLocator {
 }
 
 /// Decoded sized (`b'S'`) row: always holds [`ChunkSpan`], plus an optional [`SizedLocator`] on
-/// 29-byte rows (`None` on legacy 12-byte span-only rows).
+/// 29-byte (chunk) or 33-byte (raw) locator rows (`None` on legacy 12-byte span-only rows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SizedEntry {
   /// The revision's revlog chunk offset and length.
   pub span: ChunkSpan,
-  /// Direct stored-chunk locator when persisted (29-byte `S` row); `None` on legacy 12-byte rows.
+  /// Direct stored payload locator when persisted (29-byte chunk or 33-byte raw `S` row); `None`
+  /// on legacy 12-byte span-only rows.
   pub locator: Option<SizedLocator>,
 }
 
@@ -1175,9 +1180,16 @@ impl KeptSnapshot {
     self.0.last_manifest_text
   }
 
-  /// Records the latest sized manifest revision and its full-text BLAKE3 identity.
+  /// Records the latest sized manifest revision and its full-text BLAKE3 identity, preserving
+  /// monotonicity so an idempotent prefix re-sizing never regresses the cached tip.
   pub(crate) fn set_last_manifest_text(&mut self, rev: u32, identity: PayloadId) {
-    self.0.last_manifest_text = Some((rev, identity));
+    if self
+      .0
+      .last_manifest_text
+      .is_none_or(|(prev, _)| rev >= prev)
+    {
+      self.0.last_manifest_text = Some((rev, identity));
+    }
   }
 }
 
@@ -2033,7 +2045,8 @@ impl HgIndex {
     Some(u32::from_be_bytes(row.payload().try_into().ok()?))
   }
 
-  /// Decoded sized row of log `number`'s revision `rev` (12-byte span-only or 29-byte locator).
+  /// Decoded sized row of log `number`'s revision `rev` (12-byte span-only, 29-byte chunk
+  /// locator, or 33-byte raw locator).
   pub(crate) fn sized_entry_of(
     &self,
     store: &ContentStore,
@@ -2622,8 +2635,8 @@ fn totals_after_kept(
   before: (u32, u64),
   grown: (u32, u64),
 ) -> Result<RenderedExact, Refused> {
-  let prev = crate::render::rendered_totals(log, before);
-  let next = crate::render::rendered_totals(log, grown);
+  let prev = crate::render::rendered_totals(log, before).ok_or(Refused::RenderedOverflow)?;
+  let next = crate::render::rendered_totals(log, grown).ok_or(Refused::RenderedOverflow)?;
   let files = kept
     .files
     .checked_sub(prev.files)
@@ -3494,5 +3507,99 @@ mod topo_heads_tests {
       index.changesets_range(&store, u32::MAX, u32::MAX).count(),
       0
     );
+  }
+
+  /// R1 V1 Blocker #4(d) (hostile `read_sized_entry` decode boundaries):
+  /// Do: feed `read_sized_entry` every rejected length (`0, 11, 13, 28, 30, 32, 34`), bad `form`
+  /// tag `2` on 29B and 33B bodies, and mismatched `(SIZED_FORM_CHUNK, 4B tail)` &
+  /// `(SIZED_FORM_RAW, 0B tail)`, alongside valid 12B, 29B chunk-locator, and 33B raw-locator
+  /// encodings.
+  /// Expect: every valid form round-trips losslessly and every malformed length/tag/mismatch
+  /// returns `None` cleanly.
+  #[test]
+  fn r1_blocker4_read_sized_entry_rejects_hostile_lengths_and_mismatched_forms() {
+    use super::{
+      ChunkSpan, NONE, SIZED_LOCATOR_BODY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES, SizedEntry,
+      SizedLocator, read_sized_entry, sized_body, sized_locator_body,
+    };
+    let span = ChunkSpan {
+      offset: 4096,
+      len: 123,
+    };
+    let legacy = sized_body(span);
+    assert_eq!(
+      read_sized_entry(&legacy),
+      Some(SizedEntry {
+        span,
+        locator: None,
+      })
+    );
+
+    let chunk_loc = SizedLocator {
+      payload_idx: 7,
+      place_offset: 8192,
+      place_len: span.len,
+      base_rev: 3,
+      chunk: true,
+    };
+    let (chunk_buf, chunk_len) = sized_locator_body(span, chunk_loc);
+    assert_eq!(chunk_len, SIZED_LOCATOR_BODY_BYTES);
+    assert_eq!(
+      read_sized_entry(&chunk_buf[..chunk_len]),
+      Some(SizedEntry {
+        span,
+        locator: Some(chunk_loc),
+      })
+    );
+
+    let raw_loc = SizedLocator {
+      payload_idx: 9,
+      place_offset: 16_384,
+      place_len: 999,
+      base_rev: NONE,
+      chunk: false,
+    };
+    let (raw_buf, raw_len) = sized_locator_body(span, raw_loc);
+    assert_eq!(raw_len, SIZED_RAW_LOCATOR_BODY_BYTES);
+    assert_eq!(
+      read_sized_entry(&raw_buf[..raw_len]),
+      Some(SizedEntry {
+        span,
+        locator: Some(raw_loc),
+      })
+    );
+
+    assert_hostile_sized_tags(&chunk_buf[..SIZED_LOCATOR_BODY_BYTES], &raw_buf);
+  }
+
+  fn assert_hostile_sized_tags(chunk_bytes: &[u8], raw_bytes: &[u8]) {
+    use super::{SIZED_FORM_CHUNK, SIZED_FORM_RAW, SIZED_LOCATOR_BODY_BYTES, read_sized_entry};
+    for bad_len in [0_usize, 11, 13, 28, 30, 32, 34] {
+      let buf = vec![0u8; bad_len];
+      assert_eq!(
+        read_sized_entry(&buf),
+        None,
+        "hostile length {bad_len} must be rejected"
+      );
+    }
+
+    // Bad form tag `2` on both 29B and 33B payloads.
+    let mut bad_tag_29 = chunk_bytes.to_vec();
+    bad_tag_29[SIZED_LOCATOR_BODY_BYTES - 1] = 2;
+    assert_eq!(read_sized_entry(&bad_tag_29), None);
+
+    let mut bad_tag_33 = raw_bytes.to_vec();
+    bad_tag_33[SIZED_LOCATOR_BODY_BYTES - 1] = 2;
+    assert_eq!(read_sized_entry(&bad_tag_33), None);
+
+    // Mismatched (SIZED_FORM_CHUNK, 4B tail) on 33B payload.
+    let mut chunk_with_tail = raw_bytes.to_vec();
+    chunk_with_tail[SIZED_LOCATOR_BODY_BYTES - 1] = SIZED_FORM_CHUNK;
+    assert_eq!(read_sized_entry(&chunk_with_tail), None);
+
+    // Mismatched (SIZED_FORM_RAW, 0B tail) on 29B payload.
+    let mut raw_without_tail = chunk_bytes.to_vec();
+    raw_without_tail[SIZED_LOCATOR_BODY_BYTES - 1] = SIZED_FORM_RAW;
+    assert_eq!(read_sized_entry(&raw_without_tail), None);
   }
 }

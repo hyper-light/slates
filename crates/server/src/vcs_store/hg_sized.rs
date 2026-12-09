@@ -65,17 +65,40 @@ impl Recounts {
   }
 }
 
+/// Combines segment-noted `sized` entries with unsegmented `texts` from `payload`, attaching
+/// 33-byte raw payload locators (`sized::raw_located`) when `texts` and `payload` are non-empty.
+pub(crate) fn collect_landed(
+  mut landed: Vec<Landed>,
+  texts: &[slates_hg::push::intake::KeptText],
+  payload: &[u8],
+) -> Result<Vec<Landed>, slates_hg::index::Refused> {
+  if !texts.is_empty() {
+    let rest = if payload.is_empty() {
+      sized::raw(texts, payload)?
+    } else {
+      let payload_id = *blake3::hash(payload).as_bytes();
+      sized::raw_located(texts, payload, payload_id)?
+    };
+    landed.extend(rest);
+  }
+  Ok(landed)
+}
+
 /// Sizes `forked`'s kept revisions in its fork where they land (module docs): its segments' lengths noted as they
-/// landed, the rest compressed once from its changegroup (a push the size of one segment at most: one step's work).
+/// landed, the rest compressed once from its changegroup with 33-byte raw payload locators (a push the size of one
+/// segment at most: one step's work).
 pub(crate) fn size_fork(state: &mut ShardState, forked: &mut Forked) {
-  let mut landed = core::mem::take(&mut forked.sized);
-  match sized::raw(&forked.intaken.texts, &forked.changegroup.1) {
-    Ok(rest) => landed.extend(rest),
+  let landed = match collect_landed(
+    core::mem::take(&mut forked.sized),
+    &forked.intaken.texts,
+    &forked.changegroup.1,
+  ) {
+    Ok(landed) => landed,
     Err(_) => {
       state.count(SIZED_REFUSED, 1);
       return;
     }
-  }
+  };
   keep_in(state, &mut forked.fork, &landed);
 }
 

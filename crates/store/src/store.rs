@@ -141,15 +141,6 @@ const CONTENT_VALUE_BYTES: usize = U64 + U64;
 /// Format: the most bytes one [`Store::piece`] reads from the log: the read's unit (a caller walks pieces of any length
 /// until what it needs is whole), not a tuning of the reader.
 pub const PIECE_BYTES: usize = 1 << 16;
-/// Derived: fraction denominator of `memory_budget` that [`Store::span_scratch`] may retain across
-/// [`Store::with_verified_span`] calls (`memory_budget / 16`, capped by [`SPAN_SCRATCH_CAP_PIECES`]
-/// pieces), avoiding repeated `mmap`/`munmap` + kernel page faults on multi-piece coalesced reads
-/// while promptly releasing oversized one-off spans.
-const SPAN_SCRATCH_BUDGET_DIVISOR: usize = 16;
-/// Derived: maximum reusable [`Store::span_scratch`] retention in [`PIECE_BYTES`] units (`64 *
-/// 64 KiB = 4 MiB`), matching one coalesced stream-clone span batch without pinning multi-ten-MiB
-/// buffers across idle periods.
-const SPAN_SCRATCH_CAP_PIECES: usize = 64;
 /// Derived: minimum touched block count that switches [`verify_aligned_blocks`] from a single
 /// point `ShardDb::get` to a bounded sequential `ShardDb::scan` over contiguous `B` rows.
 const BLOCK_SCAN_MIN_BLOCKS: usize = 2;
@@ -362,6 +353,10 @@ struct StoreIndexState {
   /// rows are staged ([`StagedRows`]) and refused leaves memory as its rows: as it was. Cleared
   /// when an operation settles ([`Self::settle`]), so it holds one operation's changes at most.
   undo: Vec<IndexUndo>,
+  /// Sticky flag set whenever [`apply_prepared_record_rows`] retired a replaced changeset via
+  /// [`forget_replaced_changeset`], drained by `Store::{commit_landing_with,sync,applied}` to
+  /// invalidate `verified_block`.
+  replaced_changeset: bool,
 }
 
 /// One change to [`StoreIndexState`] and what undoes it.
@@ -405,6 +400,16 @@ impl StoreIndexState {
 
   fn shared_payloads(&self) -> &std::collections::HashSet<Identity> {
     &self.shared_payloads
+  }
+
+  /// Notes that a replaced changeset was retired via [`forget_replaced_changeset`].
+  fn note_replaced_changeset(&mut self) {
+    self.replaced_changeset = true;
+  }
+
+  /// Consumes whether any changeset was replaced since the previous check.
+  fn take_replaced_changeset(&mut self) -> bool {
+    core::mem::take(&mut self.replaced_changeset)
   }
 
   /// Advances the persisted `A` (`ANCHOR_ROW`) boundary record when `anchor.end()` exceeds the
@@ -910,6 +915,10 @@ pub struct Store {
   /// before refusing with `LimitExceeded`, bounded strictly by the caller's `Sizing::memory` loan
   /// (never `Sizing::disk`; S4 / A-904).
   pending_memory_budget: usize,
+  /// Engine extent size (`Sizing::extent_bytes`), hardware transfer unit anchoring span-scratch retention.
+  extent_bytes: usize,
+  /// Engine trunk fanout (`Sizing::fanout`), hardware-measured fanout anchoring span-scratch retention.
+  fanout: usize,
 }
 
 /// Verified metadata and precomputed per-block keyed digests for one keyed section (`Payload`,
@@ -1380,7 +1389,7 @@ impl Store {
   /// Unified implementation of [`Store::commit_landing`] and [`Store::commit_landing_buffered`].
   fn commit_landing_with(&mut self, policy: SyncPolicy) -> Result<Located, StoreError> {
     self.index_state.settle(Ok(()))?;
-    commit_open_landing_in(
+    let result = commit_open_landing_in(
       &mut self.log,
       &mut self.rows,
       (
@@ -1400,7 +1409,11 @@ impl Store {
         &mut self.index_state,
         &mut self.buffered_landings_synced,
       ),
-    )
+    );
+    if self.index_state.take_replaced_changeset() {
+      self.verified_block.clear();
+    }
+    result
   }
 
   /// Executes one durable flush barrier (`sync_data`) on [`LOG_FILE`], advances
@@ -1408,7 +1421,7 @@ impl Store {
   /// rows into `rows` in exact log order with zero log read-back, and returns the new durable end
   /// offset (S4 / A-904).
   pub fn sync(&mut self) -> Result<u64, StoreError> {
-    sync_pending_in(
+    let result = sync_pending_in(
       &mut self.log,
       &mut self.rows,
       (&mut self.pending_buffered, &mut self.applied_spans),
@@ -1419,7 +1432,11 @@ impl Store {
         &mut self.index_state,
         &mut self.buffered_landings_synced,
       ),
-    )
+    );
+    if self.index_state.take_replaced_changeset() {
+      self.verified_block.clear();
+    }
+    result
   }
 
   /// Lets the open landing go: the log's end stays where it was, and the next record is written over its bytes.
@@ -1474,7 +1491,11 @@ impl Store {
     if ran.is_err() {
       self.corrupt_rows_skipped = skipped_before;
     }
-    self.index_state.settle(ran)?;
+    let settled = self.index_state.settle(ran);
+    if self.index_state.take_replaced_changeset() {
+      self.verified_block.clear();
+    }
+    settled?;
     self
       .applied_spans
       .note_applied(located.offset, located.end());
@@ -1605,16 +1626,30 @@ impl Store {
     )
   }
 
-  /// Derived retention ceiling for [`Store::span_scratch`]: retains coalesced multi-piece buffers
-  /// up to `min(memory_budget / 16, 64 * PIECE_BYTES)` (floored at `slates_mem::large::floor()`),
-  /// eliminating per-batch `mmap`/`munmap` churn while releasing oversized one-off spans promptly.
+  /// Derived retention ceiling for [`Store::span_scratch`]: retains coalesced multi-piece read
+  /// buffers up to one engine trunk transfer (`extent_bytes * fanout`, floored at the allocator's
+  /// large-mapping floor plus leading and trailing [`PIECE_BYTES`] alignment blocks) while
+  /// strictly clamped to `self.pending_memory_budget` (`Sizing::memory`, never `Sizing::disk`) so
+  /// oversized one-off spans return to the OS promptly.
   fn span_scratch_retain_cap(&self) -> usize {
-    let budget_share = self
-      .memory_budget
-      .checked_div(SPAN_SCRATCH_BUDGET_DIVISOR)
-      .unwrap_or(0);
-    let piece_cap = PIECE_BYTES.saturating_mul(SPAN_SCRATCH_CAP_PIECES);
-    budget_share.min(piece_cap).max(slates_mem::large::floor())
+    let cap: slates_machine::Derived<usize> = slates_machine::derived!(
+      {
+        let trunk_transfer = self.extent_bytes.saturating_mul(self.fanout);
+        let mapped_slab = slates_mem::large::floor().saturating_add(PIECE_BYTES.saturating_mul(2));
+        self
+          .pending_memory_budget
+          .min(trunk_transfer.max(mapped_slab))
+      },
+      "min(Sizing::memory, max(extent_bytes * fanout, large::floor + 2 * PIECE_BYTES))",
+      [
+        "store.sizing.memory",
+        "store.sizing.extent_bytes",
+        "store.sizing.fanout",
+        "mem.large.floor",
+        "store.piece_bytes",
+      ]
+    );
+    cap.get()
   }
 
   /// Reads and authenticates `[span_start, span_start + span_len)` into `self.span_scratch`
@@ -2763,6 +2798,7 @@ fn open_populated_checkpoint_state<F: BlockFile>(
     watches,
     shared_payloads,
     undo: Vec::new(),
+    replaced_changeset: false,
   })
 }
 
@@ -3179,6 +3215,8 @@ struct ReplayedStore {
   index_state: StoreIndexState,
   memory_budget: usize,
   pending_memory_budget: usize,
+  extent_bytes: usize,
+  fanout: usize,
   repair_preamble: bool,
   preamble_sync_barriers: u64,
   index_needs_checkpoint: bool,
@@ -3461,6 +3499,8 @@ fn open_and_replay(
     index_state,
     memory_budget,
     pending_memory_budget,
+    extent_bytes: usize::try_from(sizing.extent_bytes).unwrap_or(usize::MAX),
+    fanout: sizing.fanout,
     repair_preamble,
     preamble_sync_barriers,
     index_needs_checkpoint,
@@ -3498,6 +3538,8 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     index_state: replayed.index_state,
     memory_budget: replayed.memory_budget,
     pending_memory_budget: replayed.pending_memory_budget,
+    extent_bytes: replayed.extent_bytes,
+    fanout: replayed.fanout,
     grant: GrantRow {
       id: 0,
       issued_ns: 0,
@@ -4599,8 +4641,30 @@ fn verify_scanned_block_page<'a>(
 }
 
 /// Authenticates `aligned` (`>= 2` contiguous [`PIECE_BYTES`] blocks starting at `first_block`)
-/// using bounded sequential `B`-row range scan pages, reusing `scan` buffers across calls.
+/// using bounded sequential `B`-row range scan pages, unconditionally clearing `scan.rows` on
+/// return (normal or error) while reusing its allocation across calls.
 fn verify_aligned_blocks_scan(
+  rows: &mut dyn RowStore,
+  metrics: &mut PieceMetrics,
+  seal: &[u8; SEAL_BYTES],
+  (at, landed_len): (u64, u64),
+  first_block: u64,
+  (aligned, scan): (&[u8], &mut ScanScratch),
+) -> Result<(), StoreError> {
+  let result = verify_aligned_blocks_scan_inner(
+    rows,
+    metrics,
+    seal,
+    (at, landed_len),
+    first_block,
+    (aligned, scan),
+  );
+  scan.rows.clear();
+  result
+}
+
+/// Inner scan loop for [`verify_aligned_blocks_scan`].
+fn verify_aligned_blocks_scan_inner(
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
   seal: &[u8; SEAL_BYTES],
@@ -5459,6 +5523,9 @@ fn apply_prepared_record_rows<F: BlockFile>(
   )?;
   if !outcome.applied {
     return Ok(());
+  }
+  if outcome.replaced {
+    index_state.note_replaced_changeset();
   }
   let shared_deleted = deleted_payloads_to_heal(
     &deleted_payloads,

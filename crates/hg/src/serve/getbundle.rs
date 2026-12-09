@@ -186,7 +186,8 @@ pub trait Store: Repository {
     None
   }
 
-  /// Resolves manifest `positions` directly from 29-byte `HgIndex` `b'S'` rows into
+  /// Resolves manifest `positions` directly from 29-byte (chunk) or 33-byte (raw) `HgIndex`
+  /// `b'S'` rows into
   /// `(StoredPlace, base_rev)` pairs when every requested position carries a locator (LR-1),
   /// allowing [`Walk`] to skip `Want::Rows` on `hg_clone_u`. `None` by default.
   fn manifest_sized_locators(
@@ -1273,36 +1274,57 @@ fn plan_stream2_exact_wire_len(
 ) -> Option<u64> {
   let (index, _) = store.revlogs()?;
   let exact = index.rendered_exact()?;
+  let (files, bytes, payload_len) = stream2_exact_payload(exact, stream)?;
+  let built = stream_part(files, bytes);
+  let mut part_head = Vec::new();
+  crate::bundle2::put_part_header(&built_part(&built, 0), &mut part_head).ok()?;
+  let total = stream2_framed_wire_len(payload_len, head_len, part_head.len(), tail_len)?;
+  stream.fixed_chunk = Some(FixedBundle2Chunker::new(payload_len));
+  Some(total)
+}
+
+/// Computes `(files, bytes, payload_len)` across revlogs, optional `phaseroots`, and `[c]` caches
+/// using checked arithmetic so overflow fails closed to chunked encoding.
+fn stream2_exact_payload(
+  exact: crate::index::RenderedExact,
+  stream: &Streamed,
+) -> Option<(u64, u64, u64)> {
   let (files, bytes, phaseroots_framed) = match stream.phaseroots.as_ref() {
     Some(roots) => (
       exact.files.checked_add(1)?,
       exact.bytes.checked_add(roots.byte_len())?,
-      roots.exact_framed_bytes(),
+      roots.exact_framed_bytes()?,
     ),
     None => (exact.files, exact.bytes, 0),
   };
   let files = files.checked_add(stream.caches.file_count())?;
   let bytes = bytes.checked_add(stream.caches.byte_count())?;
-  let built = stream_part(files, bytes);
-  let mut part_head = Vec::new();
-  crate::bundle2::put_part_header(&built_part(&built, 0), &mut part_head).ok()?;
   let payload_len = exact
     .v2_head_bytes
     .checked_add(exact.bytes)?
     .checked_add(phaseroots_framed)?
-    .checked_add(stream.caches.exact_framed_bytes())?;
+    .checked_add(stream.caches.exact_framed_bytes()?)?;
+  Some((files, bytes, payload_len))
+}
+
+/// Computes total uncompressed bundle2 wire length for a `payload_len` framed at
+/// [`STREAM2_FIXED_CHUNK_BYTES`], failing closed (`None`) on overflow.
+fn stream2_framed_wire_len(
+  payload_len: u64,
+  head_len: usize,
+  part_head_len: usize,
+  tail_len: usize,
+) -> Option<u64> {
   let chunk_headers = payload_len
     .div_ceil(STREAM2_FIXED_CHUNK_BYTES)
     .checked_mul(BUNDLE2_CHUNK_LEN_BYTES)?;
   let framed_payload = payload_len
     .checked_add(chunk_headers)?
     .checked_add(BUNDLE2_CHUNK_LEN_BYTES)?;
-  let total = to_u64(head_len)
-    .checked_add(to_u64(part_head.len()))?
+  to_u64(head_len)
+    .checked_add(to_u64(part_head_len))?
     .checked_add(framed_payload)?
-    .checked_add(to_u64(tail_len))?;
-  stream.fixed_chunk = Some(FixedBundle2Chunker::new(payload_len));
-  Some(total)
+    .checked_add(to_u64(tail_len))
 }
 
 /// Converts a `[c]` stream-cache refusal into a `getbundle` [`Refusal`].
@@ -3385,7 +3407,7 @@ impl<V> Files<V> {
     }
   }
 
-  /// Records a [`Given::Rows`] batch and immediately issues [`Files::ask_chunks`] when valid.
+  /// Records a [`Given::Rows`] batch and immediately issues [`Files::ask_chunks_capped`] when valid.
   fn give_rows(&mut self, rows: Vec<Vec<Option<crate::render::StoredRevision>>>) {
     let asked = core::mem::take(&mut self.asked);
     if rows.len() != asked.len() {
@@ -3462,15 +3484,10 @@ impl<V> Files<V> {
     }
   }
 
-  /// Asks the store for the chunks of read-ahead revisions lacking theirs, up to
-  /// `room.min(u32::MAX)` bytes (one at least).
-  fn ask_chunks(&mut self, room: u64) {
-    self.ask_chunks_capped(room, 0);
-  }
-
-  /// Like [`Files::ask_chunks`], applying `raw_room` (when non-zero) only to raw uncompressed
-  /// text places (`place.chunk == false`) while allowing compressed revlog chunk batches
-  /// (`place.chunk == true`) to fill up to `room.min(u32::MAX)` (LR-4).
+  /// Asks the store for the chunks of read-ahead revisions lacking theirs, applying `raw_room`
+  /// (when non-zero) only to raw uncompressed text places (`place.chunk == false`) while allowing
+  /// compressed revlog chunk batches (`place.chunk == true`) to fill up to `room.min(u32::MAX)`
+  /// (LR-4).
   fn ask_chunks_capped(&mut self, room: u64, raw_room: u64) {
     let places = self.collect_unfetched_places(room, raw_room);
     if !places.is_empty() {
@@ -3947,7 +3964,7 @@ fn manifest_from_delta(base_manifest: Node, delta_bytes: &[u8]) -> Option<Node> 
 }
 
 /// Deterministic in-walk manifest delta-base key for `position` when `Walk::manifests` resolves
-/// 29-byte `HgIndex` `b'S'` locators directly (never sent to `Want::Texts`, since missing bases
+/// 29-byte (chunk) or 33-byte (raw) `HgIndex` `b'S'` locators directly (never sent to `Want::Texts`, since missing bases
 /// fall back through `LogTexts` by manifest node).
 fn manifest_locator_key(position: u64) -> [u8; 32] {
   /// Format: length of a `u64` position encoded at the tail of the 32-byte key.
@@ -5332,7 +5349,7 @@ impl Walk {
     Ok(())
   }
 
-  /// Resolves `items` straight from 29-byte `HgIndex` `b'S'` locators via
+  /// Resolves `items` straight from 29-byte (chunk) or 33-byte (raw) `HgIndex` `b'S'` locators via
   /// [`Store::manifest_sized_locators`] when `manifests` is not carrying resident BLAKE3 base keys,
   /// immediately queueing `Want::Chunks` with zero `Want::Rows` (LR-1).
   fn try_fill_manifest_locators(
@@ -5407,7 +5424,9 @@ impl Walk {
       .front()
       .is_some_and(|ahead| ahead.chunk.is_none())
     {
-      self.files.ask_chunks(room.left());
+      self
+        .files
+        .ask_chunks_capped(room.left(), store.text_bytes_a_step());
       return Ok(Some(At::Files { open }));
     }
     self.emit_file_ahead(store, open, (room, coalescing), out)
@@ -5742,6 +5761,7 @@ impl Walk {
       .collect();
     self.files.asked = asked;
     self.files.room = left;
+    self.files.raw_room = left.min(store.text_bytes_a_step());
     self.files.want = Some(crate::render::Want::Rows { logs });
     Ok(true)
   }
@@ -8826,5 +8846,247 @@ mod stream_slice_tests {
       "Answering::stream_byte_hint ({hint}) must cover full bundle2 wire payload ({wire_len})"
     );
     assert_http_streamed_byte_hint(&view, &fx, hint);
+  }
+
+  /// R1 V2 Blocker #6 (`Walk::ask_file_rows` `raw_room` + `Walk::file` `ask_chunks_capped`):
+  /// Do: build a let-go repository with 4 raw-stored (`place.chunk == false`) revisions of one
+  /// file (500 bytes each) and drive `Answering` with a large admission room (`1 MiB`) but a small
+  /// `text_bytes_a_step()` (`700` bytes).
+  /// Expect: BOTH the `Want::Chunks` issued right after `Given::Rows` for files,
+  /// `peek_next_chunks` while the front file chunk is ready, AND the subsequent `Want::Chunks`
+  /// issued by `Walk::file` cap each raw file batch to `<= text_bytes_a_step()` (`1` revision =
+  /// `500` bytes, never all `4` revisions = `2000` bytes).
+  struct RawFileFixture {
+    index: HgIndex,
+    store: ContentStore,
+    head: Node,
+    rows: std::collections::BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: std::collections::BTreeMap<([u8; 32], u64, u64), Vec<u8>>,
+    file_places: Vec<StoredPlace>,
+  }
+
+  fn build_raw_file_fixture() -> RawFileFixture {
+    use crate::index::NewRevision;
+
+    let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows = std::collections::BTreeMap::new();
+    let mut chunks = std::collections::BTreeMap::new();
+    let mut cs_prev = NULL_NODE;
+    let mut mf_prev = NULL_NODE;
+    let mut file_prev = NULL_NODE;
+    let mut file_places = Vec::new();
+    for rev in 0..4_u32 {
+      let file_text = vec![b'a' + u8::try_from(rev).unwrap(); 500];
+      let file_node = crate::node::compute(&file_prev, &NULL_NODE, &file_text).unwrap();
+      let file_id = *blake3::hash(&file_text).as_bytes();
+      let file_content = store.put(&file_text).unwrap();
+      let file_place = StoredPlace {
+        payload: file_id,
+        offset: 0,
+        len: u64::try_from(file_text.len()).unwrap(),
+        chunk: false,
+      };
+      file_places.push(file_place);
+      chunks.insert((file_id, 0, file_place.len), file_text.clone());
+      rows.insert(
+        (b"raw.txt".to_vec(), file_node),
+        StoredRevision {
+          text: file_id,
+          base: None,
+          place: file_place,
+        },
+      );
+
+      let mut hex = Vec::new();
+      crate::pushkey::encode_hex(&file_node, &mut hex);
+      let mut mf_text = b"raw.txt\0".to_vec();
+      mf_text.extend_from_slice(&hex);
+      mf_text.push(b'\n');
+      let mf_node = crate::node::compute(&mf_prev, &NULL_NODE, &mf_text).unwrap();
+      let mf_content = store.put(&mf_text).unwrap();
+
+      let mut mf_hex = Vec::new();
+      crate::pushkey::encode_hex(&mf_node, &mut mf_hex);
+      let mut cs_text = mf_hex;
+      cs_text.extend_from_slice(format!("\nauthor\n{rev} 0\nraw.txt\n\nmsg {rev}").as_bytes());
+      let cs_node = crate::node::compute(&cs_prev, &NULL_NODE, &cs_text).unwrap();
+      let cs_content = store.put(&cs_text).unwrap();
+
+      index
+        .append_changesets(
+          &mut store,
+          &[NewChangeset {
+            node: cs_node,
+            p1: cs_prev,
+            p2: NULL_NODE,
+            flags: 0,
+            len: u64::try_from(cs_text.len()).unwrap(),
+            text: cs_content,
+            manifest: mf_node,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      index
+        .append_revisions(
+          &mut store,
+          Log::Manifest,
+          &[NewRevision {
+            node: mf_node,
+            p1: mf_prev,
+            p2: NULL_NODE,
+            link: cs_node,
+            flags: 0,
+            len: u64::try_from(mf_text.len()).unwrap(),
+            bytes: mf_content,
+            block: None,
+          }],
+        )
+        .unwrap();
+      index
+        .append_revisions(
+          &mut store,
+          Log::File(b"raw.txt"),
+          &[NewRevision {
+            node: file_node,
+            p1: file_prev,
+            p2: NULL_NODE,
+            link: cs_node,
+            flags: 0,
+            len: u64::try_from(file_text.len()).unwrap(),
+            bytes: file_content,
+            block: None,
+          }],
+        )
+        .unwrap();
+      // Drop file text so `Walk` must fetch raw stored slices via `Want::Rows` + `Want::Chunks`.
+      let _ = store.let_go_object_landed(&file_content, &|_| None);
+      cs_prev = cs_node;
+      mf_prev = mf_node;
+      file_prev = file_node;
+    }
+    RawFileFixture {
+      index,
+      store,
+      head: cs_prev,
+      rows,
+      chunks,
+      file_places,
+    }
+  }
+
+  fn feed_raw_file_want(
+    answer: &mut Answering,
+    fixture: &RawFileFixture,
+    saw_batches: &mut u32,
+    saw_peek: &mut u32,
+  ) {
+    let Some(want) = answer.wants().cloned() else {
+      return;
+    };
+    match want {
+      crate::render::Want::Rows { logs } => {
+        let given: Vec<Vec<Option<StoredRevision>>> = logs
+          .iter()
+          .map(|(path, nodes)| {
+            nodes
+              .iter()
+              .map(|node| fixture.rows.get(&(path.clone(), *node)).copied())
+              .collect()
+          })
+          .collect();
+        answer.give(Given::Rows(given));
+      }
+      crate::render::Want::Chunks { places } => {
+        let raw_bytes: u64 = places.iter().filter(|p| !p.chunk).map(|p| p.len).sum();
+        assert!(
+          raw_bytes <= 700,
+          "raw file Want::Chunks batch ({raw_bytes} B across {} places) exceeded text_bytes_a_step (700 B)",
+          places.len()
+        );
+        if places.iter().any(|p| fixture.file_places.contains(p)) {
+          *saw_batches += 1;
+        }
+        let fetched: Vec<Vec<u8>> = places
+          .iter()
+          .map(|p| {
+            fixture
+              .chunks
+              .get(&(p.payload, p.offset, p.len))
+              .unwrap()
+              .clone()
+          })
+          .collect();
+        answer.give(Given::Chunks(fetched));
+        if let Some(peeked) = answer.peek_next_chunks(1 << 20) {
+          let peek_raw: u64 = peeked.iter().filter(|p| !p.chunk).map(|p| p.len).sum();
+          assert!(
+            peek_raw <= 700,
+            "raw file peek_next_chunks ({peek_raw} B across {} places) exceeded text_bytes_a_step (700 B)",
+            peeked.len()
+          );
+          if peeked.iter().any(|p| fixture.file_places.contains(p)) {
+            *saw_peek += 1;
+          }
+        }
+      }
+      crate::render::Want::Texts { .. } => panic!("unexpected Want::Texts"),
+    }
+  }
+
+  #[test]
+  fn r1_blocker6_raw_file_batches_and_peek_respect_text_bytes_a_step() {
+    use super::Store as _;
+
+    let fixture = build_raw_file_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut begin_room = Admission::new(1 << 20);
+    let view = Indexed::new(
+      &fixture.index,
+      &fixture.store,
+      state,
+      (StepCopy::unlearned(700, 64), &mut begin_room),
+    )
+    .unwrap();
+    assert_eq!(view.text_bytes_a_step(), 700);
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&fixture.head, &mut heads_hex);
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &heads_hex,
+      ..Default::default()
+    };
+    let mut answer = Answering::begin(&view, &asked, &mut begin_room).unwrap();
+    let mut wire = Vec::new();
+    let mut saw_file_chunk_batches = 0_u32;
+    let mut saw_file_peek = 0_u32;
+    for _ in 0..128 {
+      feed_raw_file_want(
+        &mut answer,
+        &fixture,
+        &mut saw_file_chunk_batches,
+        &mut saw_file_peek,
+      );
+      let mut turn_room = Admission::new(1 << 20);
+      if !answer.step(&view, &mut turn_room, &mut wire).unwrap() {
+        break;
+      }
+    }
+    assert!(
+      saw_file_chunk_batches >= 4,
+      "expected >= 4 capped raw file chunk batches, got {saw_file_chunk_batches}"
+    );
+    assert!(
+      saw_file_peek >= 3,
+      "expected >= 3 capped raw file peek_next_chunks batches, got {saw_file_peek}"
+    );
   }
 }

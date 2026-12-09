@@ -691,11 +691,12 @@ impl Indexed<'_> {
       .ok_or(missing)
   }
 
-  /// Resolves `Want::Rows` for changelog and metadata-free file logs directly from 29-byte
-  /// `HgIndex` `b'S'` locators so `Walk` skips `Store::texts_by_tools` on `hg_clone_u` (LR-1).
-  /// Returns `None` for manifests (handled via [`Store::manifest_sized_locators`] in `Walk` so
-  /// `LogTexts` fallback always gets real BLAKE3 identities) or when any requested revision lacks
-  /// a 29-byte locator or carries a file metadata block.
+  /// Resolves `Want::Rows` for changelog and metadata-free file logs directly from 29-byte (chunk)
+  /// or 33-byte (raw) `HgIndex` `b'S'` locators so `Walk` skips `Store::texts_by_tools` on
+  /// `hg_clone_u` (LR-1). Returns `None` for manifests (handled via
+  /// [`Store::manifest_sized_locators`] in `Walk` so `LogTexts` fallback always gets real BLAKE3
+  /// identities) or when any requested revision lacks a locator, carries revlog flags, or carries
+  /// a file metadata block.
   fn stored_rows_from_sized_index(
     &self,
     want: &crate::render::Want,
@@ -721,7 +722,8 @@ impl Indexed<'_> {
     Some(super::getbundle::Given::Rows(resolved))
   }
 
-  /// Resolves one batch of changelog nodes directly from 29-byte `S` rows and `ChangesetRow.text`.
+  /// Resolves one batch of changelog nodes directly from 29-byte (chunk) or 33-byte (raw) `S` rows
+  /// and `ChangesetRow.text`.
   fn changelog_sized_rows(
     &self,
     nodes: &[Node],
@@ -732,7 +734,7 @@ impl Indexed<'_> {
     for node in nodes {
       let rev = self.index.rev(self.store, Log::Changelog, node)?;
       let row = self.index.changeset(self.store, rev)?;
-      if row.node != *node {
+      if row.node != *node || row.flags != 0 {
         return None;
       }
       let entry = self.index.sized_entry_of(self.store, number, rev)?;
@@ -741,7 +743,11 @@ impl Indexed<'_> {
       let base = if locator.base_rev == NONE {
         None
       } else {
-        Some(self.index.changeset(self.store, locator.base_rev)?.text.0)
+        let base_row = self.index.changeset(self.store, locator.base_rev)?;
+        if base_row.flags != 0 {
+          return None;
+        }
+        Some(base_row.text.0)
       };
       out.push(Some(crate::render::StoredRevision {
         text: row.text.0,
@@ -757,8 +763,9 @@ impl Indexed<'_> {
     Some(out)
   }
 
-  /// Resolves one batch of file-log nodes directly from 29-byte `S` rows when neither the revision
-  /// nor its delta base carries a copy/rename metadata block (`row.bytes.0 == blake3(full_text)`).
+  /// Resolves one batch of file-log nodes directly from 29-byte (chunk) or 33-byte (raw) `S` rows
+  /// when neither the revision nor its delta base carries revlog flags or a copy/rename metadata
+  /// block (`row.bytes.0 == blake3(full_text)`).
   fn file_sized_rows(
     &self,
     path: &[u8],
@@ -771,7 +778,7 @@ impl Indexed<'_> {
     for node in nodes {
       let rev = self.index.rev(self.store, log, node)?;
       let row = self.index.revision(self.store, log, rev)?;
-      if row.node != *node || row.block.is_some() || row.base != NONE {
+      if row.node != *node || row.flags != 0 || row.block.is_some() || row.base != NONE {
         return None;
       }
       let entry = self.index.sized_entry_of(self.store, number, rev)?;
@@ -781,7 +788,7 @@ impl Indexed<'_> {
         None
       } else {
         let base_row = self.index.revision(self.store, log, locator.base_rev)?;
-        if base_row.block.is_some() || base_row.base != NONE {
+        if base_row.flags != 0 || base_row.block.is_some() || base_row.base != NONE {
           return None;
         }
         Some(base_row.bytes.0)

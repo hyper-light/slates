@@ -1219,6 +1219,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
   /// small cache hits promoted straight into `Decision::ServeFixed`).
   head_fields_sent: bool,
+  /// Whether the HTTP request method is `HEAD` (never opens a [`BulkRecorder`] since no body is
+  /// streamed).
+  head_only: bool,
 }
 
 impl<S: HgStores> HgExchange<S> {
@@ -1250,6 +1253,7 @@ impl<S: HgStores> HgExchange<S> {
       bulk_recorder: None,
       prefetch: None,
       head_fields_sent: true,
+      head_only: false,
     }
   }
 
@@ -1304,6 +1308,7 @@ impl<S: HgStores> HgExchange<S> {
       bulk_recorder: None,
       prefetch: None,
       head_fields_sent: false,
+      head_only: head.method == super::HEAD,
     })
   }
 }
@@ -1673,7 +1678,9 @@ impl<S: HgStores> HgExchange<S> {
     {
       return Err(Failed(Status::SERVICE_UNAVAILABLE));
     }
-    if let (Some(key), Some((_, _, bulk_cap))) = (bulk_key, cache_ctx) {
+    if !self.head_only
+      && let (Some(key), Some((_, _, bulk_cap))) = (bulk_key, cache_ctx)
+    {
       self.bulk_recorder =
         hg_cache::begin_bulk_recorder(key, policy_ver, streamed.media_type(), bulk_cap);
     }
@@ -1845,9 +1852,7 @@ impl<S: HgStores> HgExchange<S> {
     let id = self.repository.id;
     let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
-    let cooperative_yield = (quantum > 0 && ceiling > 0)
-      .then_some((slates_rt::futures::others_waiting as fn() -> bool, ceiling));
-    streamed.set_stream_pacing(cooperative_yield, Some(stream_chunk_batch_bytes()));
+    let batch_cap = Some(stream_chunk_batch_bytes());
     let write_window = reply_write_window(self.request_room);
     let mut admission = Admission::new(room);
     let start = slates_rt::futures::now_ns();
@@ -1865,6 +1870,13 @@ impl<S: HgStores> HgExchange<S> {
       .lend_held(generation, &mut admission, |store, room| {
         let mut taken = false;
         loop {
+          let remaining_ceiling =
+            ceiling.saturating_sub(slates_rt::futures::now_ns().saturating_sub(start));
+          let cooperative_yield = (quantum > 0 && remaining_ceiling > 0).then_some((
+            slates_rt::futures::others_waiting as fn() -> bool,
+            remaining_ceiling,
+          ));
+          streamed.set_stream_pacing(cooperative_yield, batch_cap);
           units = units.saturating_add(1);
           match streamed.step(store, room, out) {
             // A step that asks the changeset store ends the turn: the store answers before the next one.

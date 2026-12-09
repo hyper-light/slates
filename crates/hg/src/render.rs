@@ -261,21 +261,22 @@ pub(crate) fn uvarint_len(mut value: u64) -> u64 {
 }
 
 /// Exact V2 `stream2` entry header byte length matching [`write_entry_head`]
-/// (`1B source + uvarint(name.len()) + uvarint(size) + name.len()`).
-pub(crate) fn v2_entry_head_len(name: &[u8], size: u64) -> u64 {
-  let name_len = to_u64(name.len());
+/// (`1B source + uvarint(name.len()) + uvarint(size) + name.len()`), failing closed on overflow.
+pub(crate) fn v2_entry_head_len(name: &[u8], size: u64) -> Option<u64> {
+  let name_len = u64::try_from(name.len()).ok()?;
   1_u64
-    .saturating_add(uvarint_len(name_len))
-    .saturating_add(uvarint_len(size))
-    .saturating_add(name_len)
+    .checked_add(uvarint_len(name_len))?
+    .checked_add(uvarint_len(size))?
+    .checked_add(name_len)
 }
 
 /// Exact V1 `stream_out` file header line length matching [`write_file_line`]
-/// (`encode_dir(name).len() + 1B NUL + decimal(size).len() + 1B '\n'`).
-fn v1_file_head_len(name: &[u8], size: u64) -> u64 {
-  let encoded_len = to_u64(encode_dir(name).len());
-  let size_len = to_u64(crate::decimal::Decimal::unsigned(size).as_bytes().len());
-  encoded_len.saturating_add(size_len).saturating_add(2)
+/// (`encode_dir(name).len() + 1B NUL + decimal(size).len() + 1B '\n'`), failing closed on overflow.
+fn v1_file_head_len(name: &[u8], size: u64) -> Option<u64> {
+  let encoded_len = u64::try_from(encode_dir(name).len()).ok()?;
+  let size_len = u64::try_from(crate::decimal::Decimal::unsigned(size).as_bytes().len()).ok()?;
+  // Format: 1-byte NUL separator + 1-byte `\n` line terminator.
+  encoded_len.checked_add(size_len)?.checked_add(2)
 }
 
 /// Store path (before `encodedir`) of `log` with `suffix` (`b".i"` or `b".d"`).
@@ -288,11 +289,15 @@ fn log_store_path(log: Log<'_>, suffix: &[u8]) -> Vec<u8> {
 }
 
 /// Exact stream totals for `log` holding `revisions` whose chunks hold `data` bytes: files, raw
-/// file bytes, exact V1 `stream_out` header bytes, and exact V2 `stream2` entry header bytes.
-pub(crate) fn rendered_totals(log: Log<'_>, (revisions, data): (u32, u64)) -> RenderedExact {
-  let entries = u64::from(revisions).saturating_mul(to_u64(ENTRY_BYTES));
+/// file bytes, exact V1 `stream_out` header bytes, and exact V2 `stream2` entry header bytes,
+/// failing closed (`None`) on `u64` overflow.
+pub(crate) fn rendered_totals(
+  log: Log<'_>,
+  (revisions, data): (u32, u64),
+) -> Option<RenderedExact> {
+  let entries = u64::from(revisions).checked_mul(u64::try_from(ENTRY_BYTES).ok()?)?;
   let (i_bytes, d_bytes) = if revlog_chunk::inline(may_inline(log), data) {
-    (entries.saturating_add(data), 0)
+    (entries.checked_add(data)?, 0)
   } else {
     (entries, data)
   };
@@ -302,41 +307,41 @@ pub(crate) fn rendered_totals(log: Log<'_>, (revisions, data): (u32, u64)) -> Re
       continue;
     }
     let name = log_store_path(log, suffix);
-    totals.files = totals.files.saturating_add(1);
-    totals.bytes = totals.bytes.saturating_add(size);
+    totals.files = totals.files.checked_add(1)?;
+    totals.bytes = totals.bytes.checked_add(size)?;
     totals.v1_head_bytes = totals
       .v1_head_bytes
-      .saturating_add(v1_file_head_len(&name, size));
+      .checked_add(v1_file_head_len(&name, size)?)?;
     totals.v2_head_bytes = totals
       .v2_head_bytes
-      .saturating_add(v2_entry_head_len(&name, size));
+      .checked_add(v2_entry_head_len(&name, size)?)?;
   }
-  totals
+  Some(totals)
 }
 
 /// Exact V1 `stream_out` wire body byte length for `index` (`0\n<files> <bytes>\n` + all file
-/// header lines + all raw file bytes when sized and streamable, or `None` otherwise so HTTP falls
-/// back safely to chunked encoding).
+/// header lines + all raw file bytes when sized and streamable, or `None` on unsized/overflow so
+/// HTTP falls back safely to chunked encoding).
 pub(crate) fn exact_v1_wire_len(index: &HgIndex) -> Option<u64> {
   let exact = index.rendered_exact()?;
-  let files_digits = to_u64(
+  let files_digits = u64::try_from(
     crate::decimal::Decimal::unsigned(exact.files)
       .as_bytes()
       .len(),
-  );
-  let bytes_digits = to_u64(
+  )
+  .ok()?;
+  let bytes_digits = u64::try_from(
     crate::decimal::Decimal::unsigned(exact.bytes)
       .as_bytes()
       .len(),
-  );
-  // Format: `0\n` (2 bytes) + `<files>` + ` ` (1 byte) + `<bytes>` + `\n` (1 byte).
-  Some(
-    4_u64
-      .saturating_add(files_digits)
-      .saturating_add(bytes_digits)
-      .saturating_add(exact.v1_head_bytes)
-      .saturating_add(exact.bytes),
   )
+  .ok()?;
+  // Format: `0\n` (2 bytes) + `<files>` + ` ` (1 byte) + `<bytes>` + `\n` (1 byte).
+  4_u64
+    .checked_add(files_digits)?
+    .checked_add(bytes_digits)?
+    .checked_add(exact.v1_head_bytes)?
+    .checked_add(exact.bytes)
 }
 
 /// One log rendered as a revlog (module docs): its index file, and its data file where it is split.
@@ -705,8 +710,8 @@ std::thread_local! {
   /// Non-vacuity counter: flat contiguous chunk batches delivered via [`StoreWants::give_chunks_flat`]
   /// on this thread.
   static FLAT_CHUNK_BATCHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-  /// Non-vacuity counter: stream revisions resolved directly from 29-byte `HgIndex` `b'S'` rows
-  /// without emitting `Want::Rows` or building `FirstBase` hash tables (LR-1).
+  /// Non-vacuity counter: stream revisions resolved directly from 29-byte (chunk) or 33-byte (raw)
+  /// `HgIndex` `b'S'` rows without emitting `Want::Rows` or building `FirstBase` hash tables (LR-1).
   static SIZED_LOCATOR_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
@@ -911,18 +916,19 @@ impl FirstBase {
   }
 }
 
-/// Direct stored chunk location and resolved delta base read from an `HgIndex` 29-byte `b'S'`
-/// row without querying `Store` `I` rows or building a `FirstBase` hash table (LR-1).
+/// Direct stored payload location and resolved delta base read from an `HgIndex` 29-byte (chunk)
+/// or 33-byte (raw) `b'S'` row without querying `Store` `I` rows or building `FirstBase` (LR-1).
 #[derive(Clone, Copy, Debug)]
 struct DirectRev {
-  /// Where the revision's chunk lies in the changeset store.
+  /// Where the revision's stored slice lies in the changeset store.
   place: StoredPlace,
   /// Revision number in the same log whose text is this delta's base, or [`NONE`] for whole.
   base_rev: u32,
 }
 
 /// Per-revision storage metadata held for a [`StoredLog`]: either resolved directly from `HgIndex`
-/// 29-byte `b'S'` rows (zero `Want::Rows`, zero `FirstBase`) or fetched via legacy `Want::Rows`.
+/// 29-byte (chunk) or 33-byte (raw) `b'S'` rows (zero `Want::Rows`, zero `FirstBase`) or fetched
+/// via legacy `Want::Rows`.
 #[derive(Debug)]
 enum LogRevisions {
   /// Direct `HgIndex` `b'S'`-row locators.
@@ -1240,7 +1246,8 @@ pub enum Counted {
   },
 }
 
-/// One completed log gathered directly from `HgIndex` 29-byte `b'S'` rows (zero `Want::Rows`).
+/// One completed log gathered directly from `HgIndex` 29-byte (chunk) or 33-byte (raw) `b'S'`
+/// rows (zero `Want::Rows`).
 #[derive(Debug)]
 struct GatheredDirect {
   log: Walked,
@@ -1251,7 +1258,8 @@ struct GatheredDirect {
 }
 
 /// Explicit mode of the current [`Gathering`] batch: either every completed log resolved directly
-/// from `HgIndex` 29-byte `b'S'` rows or it collects `(path, nodes)` for legacy `Want::Rows`.
+/// from `HgIndex` 29-byte (chunk) or 33-byte (raw) `b'S'` rows or it collects `(path, nodes)` for
+/// legacy `Want::Rows`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GatherMode {
   /// No log has completed yet.
@@ -1287,7 +1295,8 @@ struct Gathering {
   at: (Walked, u32, Vec<Node>),
   /// Direct revision locators for the log being gathered while `at_direct_ok` holds.
   at_direct: Vec<DirectRev>,
-  /// Whether every revision seen so far in `at` resolved via a 29-byte `S` row locator.
+  /// Whether every revision seen so far in `at` resolved via a 29-byte (chunk) or 33-byte (raw)
+  /// `S` row locator.
   at_direct_ok: bool,
   /// The index entries of the log being gathered, so far.
   at_numbers: Vec<EntryNumbers>,
@@ -1348,7 +1357,7 @@ impl Gathering {
     let numbers = core::mem::take(&mut self.at_numbers);
     let spans = core::mem::take(&mut self.at_spans);
     let direct = core::mem::take(&mut self.at_direct);
-    if self.at_direct_ok && !direct.is_empty() && direct.len() == numbers.len() {
+    if self.at_direct_ok && direct.len() == numbers.len() {
       self.mode = GatherMode::Direct;
       self.direct_logs.push(GatheredDirect {
         log,
@@ -1517,10 +1526,11 @@ impl GatherStep {
       }
   }
 
-  /// Whether this step must stop now: yields at the first slice budget when no cooperative gate is
-  /// configured, when another task waits on the shard (`others_waiting()`), or when the hard turn
-  /// ceiling (`ceiling_ns`) elapses; otherwise keeps the open range iterators alive and starts a
-  /// fresh slice checkpoint so uncontended walks never thrash `ContentStore` opens.
+  /// Whether this step must stop now: yields at the first slice budget when no cooperative gate or
+  /// clock is configured (fail-closed), when another task waits on the shard (`others_waiting()`),
+  /// or when the hard turn ceiling (`ceiling_ns`) elapses; otherwise keeps the open range
+  /// iterators alive and starts a fresh slice checkpoint so uncontended walks never thrash
+  /// `ContentStore` opens.
   fn spent(&mut self, store: &ContentStore) -> bool {
     if !self.slice_spent(store) {
       return false;
@@ -1531,9 +1541,10 @@ impl GatherStep {
     if ceiling_ns == 0 || others_waiting() {
       return true;
     }
-    if let (Some(began), Some(now)) = (self.began_ns, self.copy.and_then(|copy| copy.clock))
-      && now().saturating_sub(began) >= ceiling_ns
-    {
+    let (Some(began), Some(now)) = (self.began_ns, self.copy.and_then(|copy| copy.clock)) else {
+      return true;
+    };
+    if now().saturating_sub(began) >= ceiling_ns {
       return true;
     }
     self.slice_rows = 0;
@@ -1709,25 +1720,7 @@ impl Streaming {
     if self.want.is_some() || self.stage == Stage::Done || self.held.is_empty() {
       return None;
     }
-    let (start_seq, start_rev, places_asked) =
-      if let Some((last_seq, last_rev)) = self.chunks.last_tag() {
-        let asked = if matches!(self.stage, Stage::Counting(_)) {
-          Places::Raw
-        } else {
-          Places::All
-        };
-        (last_seq, last_rev.checked_add(1)?, asked)
-      } else if let Stage::Index(rev, _) = self.stage {
-        let front = self.held.front()?;
-        let inline = revlog_chunk::inline(may_inline(front.log.log()), front.data);
-        let start_rev = if inline { rev } else { 0 };
-        (front.seq, start_rev, Places::All)
-      } else if let Stage::Data(rev) = self.stage {
-        let front = self.held.front()?;
-        (front.seq, rev, Places::All)
-      } else {
-        return None;
-      };
+    let (start_seq, start_rev, places_asked) = self.peek_next_start()?;
     let hint = if self.room_hint > 0 {
       self.room_hint.min(room)
     } else {
@@ -1738,6 +1731,32 @@ impl Streaming {
       .collect_chunk_places((start_seq, start_rev), places_asked, cap)
       .ok()?;
     (!batch.places.is_empty()).then_some(batch.places)
+  }
+
+  /// Resolves the `(seq, rev, places)` cursor where the next prefetched chunk batch starts.
+  fn peek_next_start(&self) -> Option<(u64, u32, Places)> {
+    if let Some((last_seq, last_rev)) = self.chunks.last_tag() {
+      let asked = if matches!(self.stage, Stage::Counting(_)) {
+        Places::Raw
+      } else {
+        Places::All
+      };
+      return Some((last_seq, last_rev.checked_add(1)?, asked));
+    }
+    let current = self.current.as_ref()?;
+    let held = self.held.iter().find(|held| held.log == *current)?;
+    match self.stage {
+      Stage::Index(rev, _) => {
+        let start_rev = if revlog_chunk::inline(may_inline(held.log.log()), held.data) {
+          rev
+        } else {
+          0
+        };
+        Some((held.seq, start_rev, Places::All))
+      }
+      Stage::Data(rev) => Some((held.seq, rev, Places::All)),
+      _ => None,
+    }
   }
 
   /// Configures cooperative gathering continuation and pipelined chunk-batch sizing for live
@@ -1875,7 +1894,8 @@ impl Streaming {
     core::mem::take(&mut self.tally)
   }
 
-  /// Whether the rows of `log` are held; gathers directly from `HgIndex` 29-byte `b'S'` rows when
+  /// Whether the rows of `log` are held; gathers directly from `HgIndex` 29-byte (chunk) or
+  /// 33-byte (raw) `b'S'` rows when
   /// available (returning `Ok(true)` immediately with zero `Want::Rows`) or emits `Want::Rows` for
   /// unsized / legacy 12-byte logs.
   fn rows_held(
@@ -2587,11 +2607,9 @@ impl Streaming {
         None => return Ok(IndexOutcome::Stay(Stage::Data(rev))),
       }
     }
-    // The next log's rows let go of this one's ([`Streaming::rows_held`]); chunks asked for after it are kept.
-    Ok(IndexOutcome::NextLog {
-      next: self.next_sized(),
-      emitted: 0,
-    })
+    let next = self.next_sized();
+    let _ = self.held.pop_front();
+    Ok(IndexOutcome::NextLog { next, emitted: 0 })
   }
 
   /// Revision `rev`'s chunk of `log` (numbered `seq`) written to `out`, its stored bytes as a stream sends them: its

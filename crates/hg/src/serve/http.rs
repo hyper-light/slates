@@ -585,7 +585,7 @@ fn streaming(
   let exact_wire_len = if choice.engine == Engine::Uncompressed {
     answering
       .exact_wire_len()
-      .map(|len| to_u64(head.len()).saturating_add(len))
+      .and_then(|len| u64::try_from(head.len()).ok()?.checked_add(len))
   } else {
     None
   };

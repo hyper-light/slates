@@ -132,10 +132,11 @@ impl SlicedFile {
     to_u64(self.bytes.len())
   }
 
-  /// Exact total `stream2` framed byte length of this entry (entry header + body bytes).
-  pub(crate) fn exact_framed_bytes(&self) -> u64 {
+  /// Exact total `stream2` framed byte length of this entry (entry header + body bytes), failing
+  /// closed (`None`) on `u64` overflow.
+  pub(crate) fn exact_framed_bytes(&self) -> Option<u64> {
     let body = self.byte_len();
-    crate::render::v2_entry_head_len(self.name, body).saturating_add(body)
+    crate::render::v2_entry_head_len(self.name, body)?.checked_add(body)
   }
 
   /// Emits one bounded slice of this entry: its header once, then body slices capped by
@@ -257,18 +258,19 @@ impl StreamCaches {
   }
 
   /// Exact total `stream2` framed byte count across all planned `[c]` cache files (every entry
-  /// header plus its body bytes, including `rbc-revs-v2` when planned).
-  pub(crate) fn exact_framed_bytes(&self) -> u64 {
-    let mut total = self.small.iter().fold(0_u64, |acc, file| {
-      acc.saturating_add(file.exact_framed_bytes())
-    });
-    if let Some(rbc) = &self.rbc_revs {
-      let body = u64::from(rbc.count).saturating_mul(RBC_RECORD_BYTES);
-      total = total
-        .saturating_add(crate::render::v2_entry_head_len(RBC_REVS_V2, body))
-        .saturating_add(body);
+  /// header plus its body bytes, including `rbc-revs-v2` when planned), failing closed (`None`) on
+  /// `u64` overflow.
+  pub(crate) fn exact_framed_bytes(&self) -> Option<u64> {
+    let mut total = 0_u64;
+    for file in &self.small {
+      total = total.checked_add(file.exact_framed_bytes()?)?;
     }
-    total
+    if let Some(rbc) = &self.rbc_revs {
+      let body = u64::from(rbc.count).checked_mul(RBC_RECORD_BYTES)?;
+      let head = crate::render::v2_entry_head_len(RBC_REVS_V2, body)?;
+      total = total.checked_add(head)?.checked_add(body)?;
+    }
+    Some(total)
   }
 
   /// Whether no `[c]` cache bytes remain to emit.

@@ -1082,6 +1082,11 @@ fn always_waiting() -> bool {
   true
 }
 
+/// Deterministic zero-elapsed fake clock for uncontended cooperative-gather tests.
+fn zero_clock() -> u64 {
+  0
+}
+
 /// W12-A2 live diagnosis (cooperative gather pacing + pipelined chunk batching):
 /// Do: build a multi-run sized repository (simulating `push_full` + `push_inc` unmerged runs) and
 /// stream it with a tiny `StepCopy::bytes` smaller than one table-open read charge under three
@@ -1122,7 +1127,8 @@ fn w12_a2_cooperative_gather_and_pipelined_chunk_batches() {
     .unwrap();
 
   // Tiny byte slice (< 1 read_charge) reproduces the exact live 1-row gather death spiral.
-  let tight_copy = crate::render::StepCopy::unlearned(1_024, 128);
+  let mut tight_copy = crate::render::StepCopy::unlearned(1_024, 128);
+  tight_copy.clock = Some(zero_clock);
 
   let mut contended = crate::render::Streaming::default();
   contended.set_stream_pacing(Some((always_waiting, 100_000_000)), None);
@@ -1161,4 +1167,183 @@ fn w12_a2_cooperative_gather_and_pipelined_chunk_batches() {
   );
   assert_eq!(out_contended, out_uncontended);
   assert_eq!(out_contended, out_pipelined);
+}
+
+/// R1 V2 P3 #1 (`GatherStep::spent` fail-closed without clock + fake-clock `ceiling_ns` yield):
+/// Do: drive cooperative gathering on a multi-run history with `!others_waiting()` under:
+/// (a) `copy.clock = None`, and (b) a deterministic advancing fake clock (`+500 ns` per tick) with
+/// `ceiling_ns = 1_500`.
+/// Expect: (a) fails closed and yields at every slice (`gathers_no_clock > 10`), and (b) keeps
+/// open iterators across slices under `ceiling_ns` and yields once `ceiling_ns` elapses even when
+/// `!others_waiting()` (`1 < gathers_ceiling < gathers_no_clock`), producing byte-identical output.
+#[test]
+fn r1_v2_p3_gather_step_fails_closed_without_clock_and_yields_on_fake_clock_ceiling() {
+  use core::sync::atomic::{AtomicU64, Ordering};
+
+  static FAKE_NS: AtomicU64 = AtomicU64::new(0);
+  fn tick_clock() -> u64 {
+    FAKE_NS.fetch_add(500, Ordering::Relaxed)
+  }
+
+  let mut history = History::new();
+  for rev in 0..8 {
+    history.append(&Change {
+      files: vec![
+        (0, 2_000 + rev * 50, true),
+        (1, 2_000 + rev * 40, true),
+        (2, 2_000 + rev * 30, true),
+      ],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    });
+    history
+      .built
+      .index
+      .rows()
+      .seal_all(&mut history.built.store)
+      .unwrap();
+  }
+  let batch = landed_with_locators(&history, &[]);
+  crate::push::sized::keep(&mut history.built.index, &mut history.built.store, &batch).unwrap();
+  history
+    .built
+    .index
+    .rows()
+    .seal_all(&mut history.built.store)
+    .unwrap();
+
+  let no_clock_copy = crate::render::StepCopy::unlearned(1_024, 128);
+  let mut no_clock = crate::render::Streaming::default();
+  no_clock.set_stream_pacing(Some((never_waiting, 100_000_000)), None);
+  let (out_no_clock, _, _, gathers_no_clock, _) =
+    drive_stream_with_prefetch(&history, no_clock, no_clock_copy);
+  assert!(
+    gathers_no_clock > 10,
+    "GatherStep::spent must fail closed when clock is None, got {gathers_no_clock}"
+  );
+
+  FAKE_NS.store(0, Ordering::Relaxed);
+  let mut ticked_copy = crate::render::StepCopy::unlearned(1_024, 128);
+  ticked_copy.clock = Some(tick_clock);
+  let mut ticked = crate::render::Streaming::default();
+  ticked.set_stream_pacing(Some((never_waiting, 1_500)), None);
+  let (out_ticked, _, _, gathers_ticked, _) =
+    drive_stream_with_prefetch(&history, ticked, ticked_copy);
+  assert!(
+    gathers_ticked > 1 && gathers_ticked < gathers_no_clock,
+    "fake clock ceiling_ns=1500 must yield mid-walk while coalescing slices: {gathers_ticked} vs {gathers_no_clock}"
+  );
+  assert_eq!(out_no_clock, out_ticked);
+}
+
+/// R1 V2 P3 #2 (split-log `.d` finish pops `self.held.front()` and `peek_next_chunks` resolves
+/// `self.current` so split-log boundaries never prefetch stale chunks):
+/// Do: build a sized repository whose first file log (`a`) exceeds `MAX_INLINE_DATA` (split `.i`
+/// and `.d`), followed by a second file log (`b/c`), and stream through `Streaming::v2()` checking
+/// `peek_next_chunks` after every step.
+/// Expect: once the split log's `.d` finishes, `peek_next_chunks` NEVER returns any chunk place
+/// belonging to the already-completed split log `a`, and the stream matches the unprefetched
+/// baseline byte-for-byte.
+fn split_log_chunk_keys(
+  history: &History,
+  path: &[u8],
+  count: u32,
+) -> BTreeSet<([u8; 32], u64, u64)> {
+  (0..count)
+    .map(|rev| {
+      let entry = history
+        .built
+        .index
+        .sized_entry(&history.built.store, Log::File(path), rev)
+        .unwrap();
+      let loc = entry.locator.unwrap();
+      let pid = history
+        .built
+        .index
+        .payload_id(&history.built.store, loc.payload_idx)
+        .unwrap();
+      (pid, loc.place_offset, u64::from(loc.place_len))
+    })
+    .collect()
+}
+
+fn assert_peek_excludes(
+  streaming: &crate::render::Streaming,
+  forbidden: &BTreeSet<([u8; 32], u64, u64)>,
+) {
+  let Some(peeked) = streaming.peek_next_chunks(256 * 1024) else {
+    return;
+  };
+  for p in &peeked {
+    assert!(
+      !forbidden.contains(&(p.payload, p.offset, p.len)),
+      "peek_next_chunks prefetched stale chunk from already-finished split log: {p:?}"
+    );
+  }
+}
+
+fn feed_streaming_want(
+  streaming: &mut crate::render::Streaming,
+  source: &mut impl crate::render::StoredSource,
+  fetched_places: &mut BTreeSet<([u8; 32], u64, u64)>,
+) {
+  let Some(want) = streaming.wants().cloned() else {
+    return;
+  };
+  match want {
+    crate::render::Want::Rows { logs } => streaming.give_rows(source.rows(&logs).unwrap()),
+    crate::render::Want::Chunks { places } => {
+      fetched_places.extend(places.iter().map(|p| (p.payload, p.offset, p.len)));
+      streaming.give_chunks(source.chunks(&places).unwrap());
+    }
+    crate::render::Want::Texts { .. } => panic!("unexpected texts"),
+  }
+}
+
+#[test]
+fn r1_v2_p3_split_log_boundary_never_prefetches_stale_chunks() {
+  let mut history = History::new();
+  for rev in 0..3 {
+    history.append(&Change {
+      files: vec![(0, 60_000 + rev * 100, true), (1, 1_500 + rev * 50, true)],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    });
+  }
+  let batch = landed_with_locators(&history, &[]);
+  crate::push::sized::keep(&mut history.built.index, &mut history.built.store, &batch).unwrap();
+
+  let mut source = warm_mixed_source(&history);
+  let mut streaming = crate::render::Streaming::v2();
+  let mut out = Vec::new();
+  let mut fetched_places: BTreeSet<([u8; 32], u64, u64)> = BTreeSet::new();
+  let mut split_a_finished = false;
+  let split_a_chunks = split_log_chunk_keys(&history, PATHS[0], 3);
+  assert_eq!(split_a_chunks.len(), 3);
+
+  streaming.set_stream_pacing(None, Some(80_000));
+  loop {
+    feed_streaming_want(&mut streaming, &mut source, &mut fetched_places);
+    let more = streaming
+      .step(
+        &history.built.index,
+        &history.built.store,
+        &mut Admission::new(256 * 1024),
+        &mut out,
+      )
+      .unwrap();
+    if split_a_chunks.is_subset(&fetched_places) {
+      if split_a_finished {
+        assert_peek_excludes(&streaming, &split_a_chunks);
+      }
+      if out.windows(b"data/b/c.i".len()).any(|w| w == b"data/b/c.i") {
+        split_a_finished = true;
+      }
+    }
+    if !more {
+      break;
+    }
+  }
+  assert!(split_a_finished);
+  assert!(!out.is_empty());
 }

@@ -8080,19 +8080,15 @@ impl Drop for SizingGuard {
 fn collect_landed_for_sizing(
   forked: &mut Forked,
 ) -> Option<Result<Vec<slates_hg::push::sized::Landed>, ()>> {
-  let mut landed = core::mem::take(&mut forked.sized);
+  let sized = core::mem::take(&mut forked.sized);
   let texts = core::mem::take(&mut forked.intaken.texts);
-  if !texts.is_empty() {
-    let payload_id = *blake3::hash(&forked.changegroup.1).as_bytes();
-    match slates_hg::push::sized::raw_located(&texts, &forked.changegroup.1, payload_id) {
-      Ok(rest) => landed.extend(rest),
-      Err(_) => {
-        crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
-        return Some(Err(()));
-      }
+  match vcs_store::hg_sized::collect_landed(sized, &texts, &forked.changegroup.1) {
+    Ok(landed) => Some(Ok(landed)),
+    Err(_) => {
+      crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
+      Some(Err(()))
     }
   }
-  Some(Ok(landed))
 }
 
 /// Runs one cooperatively paced turn of `stager` against `forked.fork` within `room`.

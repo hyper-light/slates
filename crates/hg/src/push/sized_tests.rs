@@ -1112,3 +1112,785 @@ fn sized_stager_slices_already_sized_log_span_scans_cooperatively() {
   index.release(&mut store).unwrap();
   assert_eq!(store.used(), 0);
 }
+
+/// R1 V1 Blocker #1 (`resolve_pending_locators` repeated-text `Log::Changelog`):
+/// Do: append 4 changesets where rev 0 has text `T0`, rev 1 has `T1`, rev 2 repeats `T0`, and
+/// rev 3 is a delta against `T0`, land all 4 as stored revlog chunks in one payload, size them
+/// with `sized::keep`, and stream the repository via `Streaming::v2`.
+/// Expect: rev 3's persisted `b'S'` locator records `base_rev == 2` (`rev - 1`, NEVER `0`),
+/// `Streaming::v2` streams cleanly through Direct locators with zero `Want::Rows` and zero
+/// `Refused::Unreadable`, and the emitted changelog stream parses back byte-identically.
+#[test]
+fn r1_blocker1_repeated_text_changelog_streams_via_direct_locators() {
+  use crate::render::{Streaming, Want};
+  use crate::revlog_chunk;
+
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let mut index = HgIndex::new();
+  let t0 = b"0000000000000000000000000000000000000000\nauthor\n0 0\n\nrepeated text zero\n";
+  let t1 = b"1111111111111111111111111111111111111111\nauthor\n1 0\n\ndistinct text one\n";
+  let t3 = b"0000000000000000000000000000000000000000\nauthor\n3 0\n\nrepeated text three\n";
+  let id0 = *blake3::hash(t0).as_bytes();
+  let id1 = *blake3::hash(t1).as_bytes();
+  let id3 = *blake3::hash(t3).as_bytes();
+
+  let n0 = synthetic_node(b'c', 0);
+  let n1 = synthetic_node(b'c', 1);
+  let n2 = synthetic_node(b'c', 2);
+  let n3 = synthetic_node(b'c', 3);
+  let c0 = store.put(t0).unwrap();
+  let c1 = store.put(t1).unwrap();
+  let c2 = store.put(t0).unwrap();
+  let c3 = store.put(t3).unwrap();
+  let mk = |node, p1, text, len| NewChangeset {
+    node,
+    p1,
+    p2: NULL_NODE,
+    flags: 0,
+    len,
+    text,
+    manifest: NULL_NODE,
+    closed: false,
+    branch: b"default",
+  };
+  index
+    .append_changesets(
+      &mut store,
+      &[
+        mk(n0, NULL_NODE, c0, u64::try_from(t0.len()).unwrap()),
+        mk(n1, n0, c1, u64::try_from(t1.len()).unwrap()),
+        mk(n2, n1, c2, u64::try_from(t0.len()).unwrap()),
+        mk(n3, n2, c3, u64::try_from(t3.len()).unwrap()),
+      ],
+    )
+    .unwrap();
+  for id in [c0, c1, c2, c3] {
+    store.release(&id).unwrap();
+  }
+
+  let mut payload = Vec::new();
+  let mut push_chunk = |bytes: &[u8]| -> (u64, u32) {
+    let start = u64::try_from(payload.len()).unwrap();
+    revlog_chunk::chunk(bytes, revlog_chunk::Pass::Send, &mut payload).unwrap();
+    let len = u32::try_from(payload.len() - usize::try_from(start).unwrap()).unwrap();
+    (start, len)
+  };
+  let mut delta_3 = Vec::new();
+  crate::delta::encode_lines(t0, t3, &mut delta_3).unwrap();
+  let (o0, l0) = push_chunk(t0);
+  let (o1, l1) = push_chunk(t1);
+  let (o2, l2) = push_chunk(t0);
+  let (o3, l3) = push_chunk(&delta_3);
+  let payload_id = *blake3::hash(&payload).as_bytes();
+  let mk_landed = |node, len, identity, base, offset| Landed {
+    path: CHANGELOG_PATH.to_vec(),
+    node,
+    len,
+    identity,
+    base,
+    place: Some(super::LandedPlace {
+      payload_id,
+      place_offset: offset,
+      place_len: len,
+      chunk: true,
+    }),
+  };
+  let landed = [
+    mk_landed(n0, l0, id0, None, o0),
+    mk_landed(n1, l1, id1, None, o1),
+    mk_landed(n2, l2, id0, None, o2),
+    mk_landed(n3, l3, id3, Some(id0), o3),
+  ];
+  keep(&mut index, &mut store, &landed).unwrap();
+  assert!(index.rendered().is_some());
+  let entry3 = index
+    .sized_entry(&store, Log::Changelog, 3)
+    .expect("rev 3 sized");
+  let loc3 = entry3.locator.expect("rev 3 locator");
+  assert_eq!(
+    loc3.base_rev, 2,
+    "Log::Changelog repeated-text delta must bind rev - 1 (2), never first_by_id (0)"
+  );
+
+  // Stream the repository via Streaming::v2 and verify Direct resolution succeeds end-to-end.
+  let hits_before = crate::render::sized_locator_hits();
+  let mut streaming = Streaming::v2();
+  let mut out = Vec::new();
+  let mut room = crate::Admission::new(1 << 20);
+  loop {
+    if let Some(want) = streaming.wants().cloned() {
+      match want {
+        Want::Rows { .. } => panic!("Direct locator stream must not fall back to Want::Rows"),
+        Want::Chunks { places } => {
+          let chunks: Vec<Vec<u8>> = places
+            .iter()
+            .map(|place| {
+              assert_eq!(place.payload, payload_id);
+              let start = usize::try_from(place.offset).unwrap();
+              let end = start + usize::try_from(place.len).unwrap();
+              payload[start..end].to_vec()
+            })
+            .collect();
+          streaming.give_chunks(chunks);
+        }
+        Want::Texts { .. } => panic!("unexpected Want::Texts"),
+      }
+    }
+    if !streaming.step(&index, &store, &mut room, &mut out).unwrap() {
+      break;
+    }
+  }
+  assert!(
+    crate::render::sized_locator_hits() >= hits_before + 4,
+    "all 4 changelog revisions must stream via Direct locators"
+  );
+  assert!(!out.is_empty());
+
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// R1 V1 Blocker #3 (`KeptSnapshot::set_last_manifest_text` monotonic non-regression):
+/// Do: append and size manifest revisions `0..5` with locators, `let_go` their texts from
+/// `ContentStore`, idempotently re-size prefix `0..2`, then append and size incremental manifest
+/// rev `5` as a delta against rev `4`.
+/// Expect: prefix re-sizing `0..2` does NOT regress `last_manifest_text` from `(4, id_4)` to
+/// `(1, id_1)`, so incremental rev `5` resolves `base_rev == 4` without disk reads and persists a
+/// full `SizedLocator` after `let_go`.
+#[test]
+fn r1_blocker3_prefix_resizing_does_not_regress_last_manifest_text() {
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let mut index = HgIndex::new();
+  let cs0 = synthetic_node(b'C', 0);
+  let cs_c = store.put(b"cs0").unwrap();
+  index
+    .append_changesets(
+      &mut store,
+      &[NewChangeset {
+        node: cs0,
+        p1: NULL_NODE,
+        p2: NULL_NODE,
+        flags: 0,
+        len: 3,
+        text: cs_c,
+        manifest: NULL_NODE,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+
+  let payload_id = [0xAAu8; 32];
+  let shared_prefix: Vec<u8> = (0..16_u32)
+    .flat_map(|line| format!("shared_{line:02}.txt\0{:040x}\n", line + 100).into_bytes())
+    .collect();
+  let mut mf_nodes = Vec::new();
+  let mut mf_ids = Vec::new();
+  let mut mf_revs = Vec::new();
+  let mut mf_landed = Vec::new();
+  for rev in 0..5_u32 {
+    let mut text = shared_prefix.clone();
+    text.extend_from_slice(format!("file{rev}\0{:040x}\n", rev + 1).as_bytes());
+    let id = *blake3::hash(&text).as_bytes();
+    let content = store.put(&text).unwrap();
+    let node = synthetic_node(b'M', rev);
+    let p1 = if rev == 0 {
+      NULL_NODE
+    } else {
+      mf_nodes[usize::try_from(rev - 1).unwrap()]
+    };
+    mf_nodes.push(node);
+    mf_ids.push(id);
+    mf_revs.push(NewRevision {
+      node,
+      p1,
+      p2: NULL_NODE,
+      link: cs0,
+      flags: 0,
+      len: u64::try_from(text.len()).unwrap(),
+      bytes: content,
+      block: None,
+    });
+    mf_landed.push(Landed {
+      path: MANIFEST_PATH.to_vec(),
+      node,
+      len: 32,
+      identity: id,
+      base: rev
+        .checked_sub(1)
+        .map(|p| mf_ids[usize::try_from(p).unwrap()]),
+      place: Some(super::LandedPlace {
+        payload_id,
+        place_offset: u64::from(rev) * 32,
+        place_len: 32,
+        chunk: true,
+      }),
+    });
+  }
+  index
+    .append_revisions(&mut store, Log::Manifest, &mf_revs)
+    .unwrap();
+  // Confirm rev 4 is delta-stored in `HgIndex` (`row.base != NONE`) so after `let_go`,
+  // `existing_text_identity` MUST consult `last_manifest_text`.
+  let row4 = index.revision(&store, Log::Manifest, 4).unwrap();
+  assert_ne!(
+    row4.base,
+    crate::index::NONE,
+    "rev 4 must be delta-stored in HgIndex to exercise last_manifest_text"
+  );
+  // Append rev 5 before dropping resident texts of 0..5 (matching a real incremental push where
+  // rev 5's text is appended while 0..5 were previously sized and let_go).
+  let mut t5 = shared_prefix;
+  t5.extend_from_slice(b"file5\x00000000000000000000000000000000000000006\n");
+  let id5 = *blake3::hash(&t5).as_bytes();
+  let c5 = store.put(&t5).unwrap();
+  let n5 = synthetic_node(b'M', 5);
+  index
+    .append_revisions(
+      &mut store,
+      Log::Manifest,
+      &[NewRevision {
+        node: n5,
+        p1: mf_nodes[4],
+        p2: NULL_NODE,
+        link: cs0,
+        flags: 0,
+        len: u64::try_from(t5.len()).unwrap(),
+        bytes: c5,
+        block: None,
+      }],
+    )
+    .unwrap();
+  keep(&mut index, &mut store, &mf_landed).unwrap();
+
+  // Drop resident manifest texts 0..5 so rev 5 can only resolve rev 4 via `last_manifest_text`.
+  for rev in 0..5_u32 {
+    let row = index.revision(&store, Log::Manifest, rev).unwrap();
+    let _ = store.let_go_object_landed(&row.bytes, &|_| None);
+  }
+  assert!(index.revision_text(&store, Log::Manifest, 4).is_none());
+
+  // Idempotently re-size prefix 0..2: must NOT regress `last_manifest_text` from rev 4 to rev 1.
+  let re_kept = keep(&mut index, &mut store, &mf_landed[..2]).unwrap();
+  assert_eq!(re_kept, Kept::default());
+
+  // Size incremental manifest rev 5 as a delta against rev 4.
+  let inc_landed = [Landed {
+    path: MANIFEST_PATH.to_vec(),
+    node: n5,
+    len: 40,
+    identity: id5,
+    base: Some(mf_ids[4]),
+    place: Some(super::LandedPlace {
+      payload_id: [0xBBu8; 32],
+      place_offset: 0,
+      place_len: 40,
+      chunk: true,
+    }),
+  }];
+  let inc_kept = keep(&mut index, &mut store, &inc_landed).unwrap();
+  assert_eq!(inc_kept.sized, 1);
+
+  let entry5 = index
+    .sized_entry(&store, Log::Manifest, 5)
+    .expect("rev 5 sized");
+  let loc5 = entry5
+    .locator
+    .expect("rev 5 must resolve base_rev = 4 via unregressed last_manifest_text after let_go");
+  assert_eq!(loc5.base_rev, 4);
+
+  index.release(&mut store).unwrap();
+}
+
+/// R1 V1 Blocker #4(a) (`chunked` 29B & `raw_located` 33B round-trips across initial, incremental,
+/// multi-segment, and `SortedRunBuilder` multi-table pushes):
+/// Do: build a multi-log history sized in two batches: (1) an initial multi-segment push mixing
+/// `sized::chunked` (29B) across two distinct segment `payload_id`s over a small table window
+/// (`1024` bytes) forcing `SortedRunBuilder` multi-table emission, and (2) an incremental push
+/// sized with `sized::raw_located` (33B) carrying a third distinct `payload_id`.
+/// Expect: every `P`, `S`, and `X` row commits cleanly in ascending `P < S < X` key order,
+/// distinct `payload_idx` values map back to their exact 32-byte `payload_id`s, and every 29B
+/// chunked and 33B raw locator round-trips with exact `(payload_idx, place_offset, place_len,
+/// base_rev, chunk)`.
+fn seed_multi_segment_changesets(
+  index: &mut HgIndex,
+  store: &mut ContentStore,
+  seg_a: [u8; 32],
+  seg_b: [u8; 32],
+) -> (Node, Vec<Landed>) {
+  use super::super::intake::KeptText;
+  use super::chunked;
+
+  let mut cs_nodes = Vec::new();
+  let mut kept_a = Vec::new();
+  let mut places_a = Vec::new();
+  let mut kept_b = Vec::new();
+  let mut places_b = Vec::new();
+  for rev in 0..40_u32 {
+    let text = format!("cs-{rev:04}-payload-text-for-sorted-run-builder\n").into_bytes();
+    let id = *blake3::hash(&text).as_bytes();
+    let content = store.put(&text).unwrap();
+    let node = synthetic_node(b'R', rev);
+    let p1 = rev
+      .checked_sub(1)
+      .map_or(NULL_NODE, |p| cs_nodes[usize::try_from(p).unwrap()]);
+    cs_nodes.push(node);
+    index
+      .append_changesets(
+        store,
+        &[NewChangeset {
+          node,
+          p1,
+          p2: NULL_NODE,
+          flags: 0,
+          len: u64::try_from(text.len()).unwrap(),
+          text: content,
+          manifest: NULL_NODE,
+          closed: false,
+          branch: b"default",
+        }],
+      )
+      .unwrap();
+    store.release(&content).unwrap();
+    let kt = KeptText {
+      path: CHANGELOG_PATH.to_vec(),
+      node,
+      identity: id,
+      len: u64::try_from(text.len()).unwrap(),
+      base: None,
+      place: 0..u64::try_from(text.len()).unwrap(),
+    };
+    let span_start = u64::from(rev) * 64;
+    if rev < 20 {
+      kept_a.push(kt);
+      places_a.push(span_start..span_start + 50);
+    } else {
+      kept_b.push(kt);
+      places_b.push(span_start..span_start + 55);
+    }
+  }
+  let mut initial = chunked(&kept_a, &places_a, seg_a).unwrap();
+  initial.extend(chunked(&kept_b, &places_b, seg_b).unwrap());
+  (cs_nodes[39], initial)
+}
+
+fn assert_p_s_x_row_order(
+  index: &mut HgIndex,
+  store: &ContentStore,
+  expected: (usize, usize, usize),
+) {
+  let mut prev_key: Option<Vec<u8>> = None;
+  let (mut seen_p, mut seen_s, mut seen_x) = (0_usize, 0_usize, 0_usize);
+  for row in index
+    .rows()
+    .iter_range(store, (b"P".as_slice(), b"Y".as_slice()))
+  {
+    let key = row.key().to_vec();
+    if let Some(prev) = &prev_key {
+      assert!(
+        prev.as_slice() < key.as_slice(),
+        "rows must be strictly sorted P < S < X"
+      );
+    }
+    match key.first().copied() {
+      Some(b'P') => seen_p += 1,
+      Some(b'S') => seen_s += 1,
+      Some(b'X') => seen_x += 1,
+      _ => {}
+    }
+    prev_key = Some(key);
+  }
+  assert_eq!((seen_p, seen_s, seen_x), expected);
+}
+
+fn assert_multi_segment_locators(
+  index: &HgIndex,
+  store: &ContentStore,
+  segs: ([u8; 32], [u8; 32], [u8; 32]),
+  raw_len: usize,
+) {
+  let loc = |rev| {
+    index
+      .sized_entry(store, Log::Changelog, rev)
+      .unwrap()
+      .locator
+      .unwrap()
+  };
+  let (l0, l20, l40) = (loc(0), loc(20), loc(40));
+  assert_eq!(
+    (
+      (l0.chunk, l0.place_offset, l0.place_len, l0.base_rev),
+      (l20.chunk, l20.place_offset, l20.place_len),
+      (l40.chunk, l40.place_offset, l40.place_len, l40.base_rev),
+      index.payload_id(store, l0.payload_idx),
+      index.payload_id(store, l20.payload_idx),
+      index.payload_id(store, l40.payload_idx),
+    ),
+    (
+      (true, 0, 50, crate::index::NONE),
+      (true, 20 * 64, 55),
+      (
+        false,
+        0,
+        u32::try_from(raw_len).unwrap(),
+        crate::index::NONE
+      ),
+      Some(segs.0),
+      Some(segs.1),
+      Some(segs.2),
+    )
+  );
+  assert!(
+    l0.payload_idx != l20.payload_idx
+      && l40.payload_idx != l0.payload_idx
+      && l40.payload_idx != l20.payload_idx
+  );
+}
+
+#[test]
+fn r1_blocker4_chunked_and_raw_located_roundtrip_multi_segment_and_sorted_run() {
+  use super::super::intake::KeptText;
+  use super::raw_located;
+
+  let mut store = ContentStore::new(64 * 1024 * 1024, 1_024).unwrap();
+  let mut index = HgIndex::new();
+  let seg_a = [0x11u8; 32];
+  let seg_b = [0x22u8; 32];
+  let seg_raw = [0x33u8; 32];
+
+  let (last_node, initial) = seed_multi_segment_changesets(&mut index, &mut store, seg_a, seg_b);
+  assert_eq!(keep(&mut index, &mut store, &initial).unwrap().sized, 40);
+
+  let raw_text = b"incremental raw changeset text compressed at sizing time\n";
+  let raw_c = store.put(raw_text).unwrap();
+  let raw_node = synthetic_node(b'R', 40);
+  index
+    .append_changesets(
+      &mut store,
+      &[NewChangeset {
+        node: raw_node,
+        p1: last_node,
+        p2: NULL_NODE,
+        flags: 0,
+        len: u64::try_from(raw_text.len()).unwrap(),
+        text: raw_c,
+        manifest: NULL_NODE,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+  store.release(&raw_c).unwrap();
+  let raw_kt = [KeptText {
+    path: CHANGELOG_PATH.to_vec(),
+    node: raw_node,
+    identity: *blake3::hash(raw_text).as_bytes(),
+    len: u64::try_from(raw_text.len()).unwrap(),
+    base: None,
+    place: 0..u64::try_from(raw_text.len()).unwrap(),
+  }];
+  let inc = raw_located(&raw_kt, raw_text, seg_raw).unwrap();
+  assert_eq!(keep(&mut index, &mut store, &inc).unwrap().sized, 1);
+
+  assert_multi_segment_locators(&index, &store, (seg_a, seg_b, seg_raw), raw_text.len());
+  assert_p_s_x_row_order(&mut index, &store, (3, 41, 1));
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// R1 V1 Blocker #4(d) (out-of-range `payload_idx` falls back cleanly to `Want::Rows`):
+/// Do: build a sized repository with a 29B `S` row whose `payload_idx` (`999`) has no matching
+/// `b'P'` row, then drive `Streaming::v2`.
+/// Expect: `Streaming::v2` cleanly demotes to `Want::Rows` instead of failing or panicking, and
+/// completes the stream once rows and chunks are supplied.
+#[test]
+fn r1_blocker4_out_of_range_payload_idx_falls_back_cleanly_to_want_rows() {
+  use crate::index::{ChunkSpan, SizedLocator};
+  use crate::render::{StoredPlace, StoredRevision, Streaming, Want};
+  use crate::revlog_chunk;
+
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let mut index = HgIndex::new();
+  let t0 = b"0000000000000000000000000000000000000000\nauthor\n0 0\n\nout of range payload idx\n";
+  let id0 = *blake3::hash(t0).as_bytes();
+  let c0 = store.put(t0).unwrap();
+  let n0 = synthetic_node(b'O', 0);
+  index
+    .append_changesets(
+      &mut store,
+      &[NewChangeset {
+        node: n0,
+        p1: NULL_NODE,
+        p2: NULL_NODE,
+        flags: 0,
+        len: u64::try_from(t0.len()).unwrap(),
+        text: c0,
+        manifest: NULL_NODE,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+  store.release(&c0).unwrap();
+  let mut chunk_bytes = Vec::new();
+  revlog_chunk::chunk(t0, revlog_chunk::Pass::Send, &mut chunk_bytes).unwrap();
+  let chunk_len = u32::try_from(chunk_bytes.len()).unwrap();
+  let chunk_id = *blake3::hash(&chunk_bytes).as_bytes();
+
+  // Plan fresh changelog sizing directly so we can insert one S row carrying an out-of-range
+  // `payload_idx = 999` (no matching `b'P'` row).
+  let mut kept = index.kept_snapshot();
+  let crate::index::BeginSizedLog::Fresh(planned) = index
+    .begin_sized_log(
+      &store,
+      &mut kept,
+      Log::Changelog,
+      ToSize {
+        from: 0,
+        lengths: &[chunk_len],
+        streamable: true,
+      },
+    )
+    .unwrap()
+  else {
+    panic!("expected Fresh planned log");
+  };
+  let (s_key, s_body, s_body_len) = HgIndex::sized_row_bytes_with_locator(
+    planned.number,
+    0,
+    ChunkSpan {
+      offset: 0,
+      len: chunk_len,
+    },
+    SizedLocator {
+      payload_idx: 999,
+      place_offset: 0,
+      place_len: chunk_len,
+      base_rev: crate::index::NONE,
+      chunk: true,
+    },
+  );
+  let x_key = planned.number_key.expect("fresh log gets number key");
+  let x_body = planned.number.to_be_bytes();
+  let rows = [
+    slates_vcs::NewRow {
+      key: &s_key,
+      contents: &[],
+      payload: &s_body[..s_body_len],
+    },
+    slates_vcs::NewRow {
+      key: &x_key,
+      contents: &[],
+      payload: &x_body,
+    },
+  ];
+  index
+    .insert_sized_tail_batch(&mut store, &rows, kept, true)
+    .unwrap();
+
+  let mut streaming = Streaming::v2();
+  let mut out = Vec::new();
+  let mut room = crate::Admission::new(1 << 20);
+  let mut saw_want_rows = false;
+  loop {
+    if let Some(want) = streaming.wants().cloned() {
+      match want {
+        Want::Rows { logs } => {
+          saw_want_rows = true;
+          assert_eq!(logs.len(), 1);
+          streaming.give_rows(vec![vec![Some(StoredRevision {
+            text: id0,
+            base: None,
+            place: StoredPlace {
+              payload: chunk_id,
+              offset: 0,
+              len: u64::from(chunk_len),
+              chunk: true,
+            },
+          })]]);
+        }
+        Want::Chunks { places } => {
+          assert_eq!(places.len(), 1);
+          streaming.give_chunks(vec![chunk_bytes.clone()]);
+        }
+        Want::Texts { .. } => panic!("unexpected Want::Texts"),
+      }
+    }
+    if !streaming.step(&index, &store, &mut room, &mut out).unwrap() {
+      break;
+    }
+  }
+  assert!(
+    saw_want_rows,
+    "out-of-range payload_idx must cleanly fall back to Want::Rows"
+  );
+  assert!(!out.is_empty());
+
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}
+
+/// R1 V1 Blocker #4(e) (`v1_head_bytes`/`v2_head_bytes` oracle match against `Streaming::v1` and
+/// `Streaming::v2` emitted bytes):
+/// Do: build a sized repository containing an inline plain file (`a.txt`), an inline uppercase
+/// path exercising `encode_dir` (`Upper/File_Name.rs`), and a split file (`big.bin` >
+/// `MAX_INLINE_DATA`), then render it through both `Streaming::v1` and `Streaming::v2`.
+/// Expect: `exact_v1_wire_len(&index)` equals `v1_out.len()` to the exact byte, and
+/// `exact.v2_head_bytes + exact.bytes` equals `v2_out.len()` to the exact byte.
+#[test]
+fn r1_blocker4_v1_and_v2_head_bytes_match_streaming_oracle() {
+  use crate::render::{Streaming, Want};
+  use crate::revlog_chunk;
+
+  let mut store = ContentStore::new(64 * 1024 * 1024, 256 * 1024).unwrap();
+  let mut index = HgIndex::new();
+  let cs_text = b"0000000000000000000000000000000000000000\nauthor\n0 0\n\nhead oracle\n";
+  let cs_id = *blake3::hash(cs_text).as_bytes();
+  let cs_c = store.put(cs_text).unwrap();
+  let cs_node = synthetic_node(b'H', 0);
+  index
+    .append_changesets(
+      &mut store,
+      &[NewChangeset {
+        node: cs_node,
+        p1: NULL_NODE,
+        p2: NULL_NODE,
+        flags: 0,
+        len: u64::try_from(cs_text.len()).unwrap(),
+        text: cs_c,
+        manifest: NULL_NODE,
+        closed: false,
+        branch: b"default",
+      }],
+    )
+    .unwrap();
+  store.release(&cs_c).unwrap();
+
+  let inline_a = b"inline file a content".to_vec();
+  let inline_upper = b"uppercase path encoded by encode_dir".to_vec();
+  // Incompressible bytes past `MAX_INLINE_DATA` (128 KiB) to force a split `.i` + `.d` file log.
+  let mut state = 0x517c_c1b7_2722_0a95_u64;
+  let split_big: Vec<u8> = (0..150_000_usize)
+    .map(|_| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state.to_le_bytes()[0]
+    })
+    .collect();
+
+  let mut payload = Vec::new();
+  let mut push_chunk = |bytes: &[u8]| -> (u64, u32) {
+    let start = u64::try_from(payload.len()).unwrap();
+    revlog_chunk::chunk(bytes, revlog_chunk::Pass::Send, &mut payload).unwrap();
+    let len = u32::try_from(payload.len() - usize::try_from(start).unwrap()).unwrap();
+    (start, len)
+  };
+  let (o_cs, l_cs) = push_chunk(cs_text);
+  let (o_a, l_a) = push_chunk(&inline_a);
+  let (o_u, l_u) = push_chunk(&inline_upper);
+  let (o_big, l_big) = push_chunk(&split_big);
+  let payload_id = *blake3::hash(&payload).as_bytes();
+
+  let files = [
+    (b"a.txt".as_slice(), inline_a, o_a, l_a, 1_u32),
+    (b"Upper/File_Name.rs".as_slice(), inline_upper, o_u, l_u, 2),
+    (b"big.bin".as_slice(), split_big, o_big, l_big, 3),
+  ];
+  let mut landed = vec![Landed {
+    path: CHANGELOG_PATH.to_vec(),
+    node: cs_node,
+    len: l_cs,
+    identity: cs_id,
+    base: None,
+    place: Some(super::LandedPlace {
+      payload_id,
+      place_offset: o_cs,
+      place_len: l_cs,
+      chunk: true,
+    }),
+  }];
+  for (path, bytes, off, len, seq) in files {
+    let id = *blake3::hash(&bytes).as_bytes();
+    let content = store.put(&bytes).unwrap();
+    let node = synthetic_node(b'F', seq);
+    index
+      .append_revisions(
+        &mut store,
+        Log::File(path),
+        &[NewRevision {
+          node,
+          p1: NULL_NODE,
+          p2: NULL_NODE,
+          link: cs_node,
+          flags: 0,
+          len: u64::try_from(bytes.len()).unwrap(),
+          bytes: content,
+          block: None,
+        }],
+      )
+      .unwrap();
+    store.release(&content).unwrap();
+    landed.push(Landed {
+      path: path.to_vec(),
+      node,
+      len,
+      identity: id,
+      base: None,
+      place: Some(super::LandedPlace {
+        payload_id,
+        place_offset: off,
+        place_len: len,
+        chunk: true,
+      }),
+    });
+  }
+  keep(&mut index, &mut store, &landed).unwrap();
+
+  let exact = index.rendered_exact().expect("rendered_exact available");
+  // 4 logs: changelog (split .i + .d) + 2 inline files (.i only) + 1 split file (.i + .d) = 6 files.
+  assert_eq!(exact.files, 6);
+
+  let run_stream = |mut streaming: Streaming| -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut room = crate::Admission::new(4 * 1024 * 1024);
+    loop {
+      if let Some(want) = streaming.wants().cloned() {
+        match want {
+          Want::Chunks { places } => {
+            let chunks: Vec<Vec<u8>> = places
+              .iter()
+              .map(|p| {
+                let s = usize::try_from(p.offset).unwrap();
+                let e = s + usize::try_from(p.len).unwrap();
+                payload[s..e].to_vec()
+              })
+              .collect();
+            streaming.give_chunks(chunks);
+          }
+          other => panic!("unexpected want in Direct oracle stream: {other:?}"),
+        }
+      }
+      if !streaming.step(&index, &store, &mut room, &mut out).unwrap() {
+        break;
+      }
+    }
+    out
+  };
+
+  let v1_out = run_stream(Streaming::default());
+  let v2_out = run_stream(Streaming::v2());
+  assert_eq!(
+    crate::render::exact_v1_wire_len(&index),
+    Some(u64::try_from(v1_out.len()).unwrap()),
+    "v1_head_bytes + exact.bytes + status line must match Streaming::v1 emitted bytes"
+  );
+  assert_eq!(
+    exact.v2_head_bytes.checked_add(exact.bytes),
+    Some(u64::try_from(v2_out.len()).unwrap()),
+    "v2_head_bytes + exact.bytes must match Streaming::v2 emitted bytes"
+  );
+
+  index.release(&mut store).unwrap();
+  assert_eq!(store.used(), 0);
+}

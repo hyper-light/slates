@@ -3505,12 +3505,15 @@ async fn write_fixed_vectored(
   (waited, pended)
 }
 
-/// Yields cooperatively between large fixed-reply chunks only when sibling tasks wait on this
-/// shard and a step quantum has elapsed, avoiding gratuitous yields on an idle shard.
+/// Yields cooperatively between large fixed-reply chunks when a step quantum has elapsed with
+/// sibling tasks waiting on this shard (`others_waiting()`), or unconditionally once the hard
+/// shard step ceiling (`step_ceiling_ns()`) elapses so long uncontended streams keep
+/// `ShardPulse::steps` advancing and never trigger a watchdog stuck-shard kill.
 async fn pace_fixed_chunks(burst_start_ns: &mut u64) {
-  if slates_rt::futures::others_waiting()
-    && step_budget_ns().is_some_and(|budget| now_ns().saturating_sub(*burst_start_ns) >= budget)
-  {
+  let elapsed = now_ns().saturating_sub(*burst_start_ns);
+  let ceiling_hit = slates_rt::futures::step_ceiling_ns().is_some_and(|ceiling| elapsed >= ceiling);
+  let budget_hit = step_budget_ns().is_some_and(|budget| elapsed >= budget);
+  if ceiling_hit || (budget_hit && slates_rt::futures::others_waiting()) {
     yield_reply_run().await;
     *burst_start_ns = now_ns();
   }
@@ -3834,3 +3837,257 @@ fn count_end(state: Kept<EdgeState>, why: Why, (ended, written): (Option<Ended>,
 #[cfg(test)]
 #[path = "vcs_http/tests/serve.rs"]
 mod tests;
+
+#[cfg(test)]
+mod pace_fixed_tests {
+  use std::io::{Read as _, Write as _};
+  use std::net::{Ipv4Addr, SocketAddrV4};
+  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+  use slates_http::head::Head;
+  use slates_http_edge::connection::{Fields, StatusMode};
+  use slates_rt::tcp::TcpListener;
+
+  use super::{
+    Answer, Bounds, ClientGone, Decided, EdgeState, Exchange, Failed, REPLY_YIELDS, Site,
+    keep_here, serve,
+  };
+
+  /// Test exchange emitting `CHUNK_COUNT` fixed-length chunks where each `reply` call spins for
+  /// `CHUNK_WORK_NS` without awaiting or contending with any sibling task, recording `ShardPulse`
+  /// steps and `others_waiting()` on each chunk to verify `pace_fixed_chunks` yields at
+  /// `step_ceiling_ns()` even on an uncontended shard.
+  struct UncontendedBurstExchange {
+    remaining: usize,
+    chunk_bytes: usize,
+    chunk_work_ns: u64,
+    shard: u16,
+  }
+
+  static BURST_FIRST_STEPS: AtomicU64 = AtomicU64::new(0);
+  static BURST_LAST_STEPS: AtomicU64 = AtomicU64::new(0);
+  static BURST_SAW_OTHERS_WAITING: AtomicBool = AtomicBool::new(false);
+
+  impl Exchange for UncontendedBurstExchange {
+    fn fixed_reply_len(&self) -> Option<u64> {
+      u64::try_from(self.remaining.saturating_mul(self.chunk_bytes)).ok()
+    }
+
+    async fn body(&mut self, _run: &[u8]) -> Result<(), Failed> {
+      Ok(())
+    }
+
+    async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+      Ok(())
+    }
+
+    async fn reply_fields(&mut self) -> Result<Fields, Failed> {
+      Ok(vec![(
+        b"Content-Type".to_vec(),
+        b"application/octet-stream".to_vec(),
+      )])
+    }
+
+    async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+      if slates_rt::futures::others_waiting() {
+        BURST_SAW_OTHERS_WAITING.store(true, Ordering::Relaxed);
+      }
+      let steps =
+        slates_rt::registry::with_entry(self.shard, |entry| entry.pulse.steps()).unwrap_or(0);
+      let _ =
+        BURST_FIRST_STEPS.compare_exchange(0, steps.max(1), Ordering::Relaxed, Ordering::Relaxed);
+      BURST_LAST_STEPS.store(steps, Ordering::Relaxed);
+      let start = slates_rt::futures::now_ns();
+      while slates_rt::futures::now_ns().saturating_sub(start) < self.chunk_work_ns {
+        core::hint::spin_loop();
+      }
+      out.resize(self.chunk_bytes, b'x');
+      self.remaining = self.remaining.saturating_sub(1);
+      Ok(self.remaining > 0)
+    }
+  }
+
+  #[derive(Clone)]
+  struct UncontendedBurstSite {
+    shard: u16,
+    chunks: usize,
+    chunk_bytes: usize,
+    chunk_work_ns: u64,
+  }
+
+  impl Site for UncontendedBurstSite {
+    type Exchange = UncontendedBurstExchange;
+
+    async fn decide(
+      &mut self,
+      _head: &Head<'_>,
+      _secure: bool,
+    ) -> Decided<UncontendedBurstExchange> {
+      Decided {
+        answer: Answer::Serve {
+          fields: Vec::new(),
+          head_only: false,
+          status: StatusMode::Streamed,
+          exchange: UncontendedBurstExchange {
+            remaining: self.chunks,
+            chunk_bytes: self.chunk_bytes,
+            chunk_work_ns: self.chunk_work_ns,
+            shard: self.shard,
+          },
+        },
+        proven: true,
+      }
+    }
+  }
+
+  /// R1 V2 Blocker #1 (`pace_fixed_chunks` missing `step_ceiling_ns()` yield):
+  /// Do: start a 1-shard daemon, lower shard 0's `step_ceiling_ns` to `2 ms` (above its `1 ms`
+  /// step budget), serve an uncontended multi-chunk cleartext fixed-length reply (`16` chunks ×
+  /// `1 ms` work = `~16 ms` > `8 × step_ceiling_ns`, with `!others_waiting()`), and read the full
+  /// HTTP response.
+  /// Expect: `ShardPulse::steps` advances multiple times during the fixed-chunk stream and
+  /// `REPLY_YIELDS` increments (`>= 3`), proving watchdog liveness on long uncontended streams.
+  #[test]
+  fn r1_blocker5_pace_fixed_chunks_yields_at_step_ceiling_on_uncontended_shard() {
+    BURST_FIRST_STEPS.store(0, Ordering::Relaxed);
+    BURST_LAST_STEPS.store(0, Ordering::Relaxed);
+    BURST_SAW_OTHERS_WAITING.store(false, Ordering::Relaxed);
+
+    let profile = crate::daemon::test_profile();
+    let instance = format!("pace-fixed-{}", std::process::id());
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(2));
+    // Hold step_budget_ns (100 ms) well above the ~16 ms burst so `others_waiting() && elapsed >=
+    // budget` CANNOT fire; ONLY `step_ceiling_ns` (2 ms) can trigger yields during the stream.
+    config.runtime.step_budget_ns = 100_000_000;
+    let daemon = crate::Daemon::start(
+      &profile,
+      config,
+      crate::SegmentSource::Create {
+        name: instance.clone(),
+      },
+    )
+    .expect("start 2-shard daemon");
+    let shard = daemon.shard_pulses()[1].shard;
+    let bounds = Bounds::of_shard(4, 65_536, 1_000_000);
+    let (address, yields_before) = crate::daemon::observe_at(&daemon, 1, move |state| {
+      let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog())
+        .expect("bind loopback");
+      let address = listener.local_addr().expect("listener addr");
+      slates_rt::futures::set_step_ceiling_ns(2_000_000);
+      let edge_state = keep_here(EdgeState::new(bounds, None)).expect("keep edge state");
+      let site = UncontendedBurstSite {
+        shard,
+        chunks: 16,
+        chunk_bytes: 1_024,
+        chunk_work_ns: 1_000_000,
+      };
+      let handle = slates_rt::futures::spawn(async move {
+        let _ = serve(listener, edge_state, move || site.clone()).await;
+      })
+      .expect("spawn serve");
+      let _ = slates_rt::futures::detach(handle);
+      (
+        address,
+        state.refusals.get(REPLY_YIELDS).copied().unwrap_or(0),
+      )
+    });
+
+    let mut stream = std::net::TcpStream::connect(address).expect("connect");
+    stream
+      .write_all(b"GET /burst HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+      .expect("write request");
+    let mut wire = Vec::new();
+    stream.read_to_end(&mut wire).expect("read reply");
+
+    let yields_after = crate::daemon::observe_at(&daemon, 1, |state| {
+      state.refusals.get(REPLY_YIELDS).copied().unwrap_or(0)
+    });
+    daemon.stop();
+
+    let expected_head = format!(
+      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+      16 * 1_024
+    );
+    assert!(
+      wire.starts_with(expected_head.as_bytes()),
+      "unexpected head: {:?}",
+      String::from_utf8_lossy(&wire[..wire.len().min(128)])
+    );
+    assert_eq!(wire.len(), expected_head.len() + 16 * 1_024);
+
+    let first_steps = BURST_FIRST_STEPS.load(Ordering::Relaxed);
+    let last_steps = BURST_LAST_STEPS.load(Ordering::Relaxed);
+    let yields_delta = yields_after.saturating_sub(yields_before);
+    assert!(
+      yields_delta >= 3,
+      "pace_fixed_chunks must yield at step_ceiling_ns on an uncontended shard: yields_delta={yields_delta}"
+    );
+    assert!(
+      last_steps >= first_steps.saturating_add(3),
+      "ShardPulse::steps must advance during uncontended fixed-chunk stream: first={first_steps}, last={last_steps}"
+    );
+
+    // Also prove strict `!others_waiting()` (zero background daemon timers) on a standalone
+    // 1-shard LocalRuntime: `ShardPulse::steps` must still advance within `step_ceiling_ns`.
+    BURST_FIRST_STEPS.store(0, Ordering::Relaxed);
+    BURST_LAST_STEPS.store(0, Ordering::Relaxed);
+    BURST_SAW_OTHERS_WAITING.store(false, Ordering::Relaxed);
+    let rt = slates_rt::runtime::LocalRuntime::new(&slates_rt::runtime::RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 16,
+      timers_per_shard: 16,
+      ring_entries: 8,
+      step_budget_ns: 1_000_000,
+      timer_tick_ns: 1_000_000,
+      batch: 8,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: 0,
+      wake_tracking: None,
+    })
+    .expect("local runtime");
+    let local_shard = rt.shard_id().0;
+    rt.context().set_step_ceiling_ns(2_000_000);
+    let local_listener =
+      TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog())
+        .expect("bind local");
+    let local_addr = local_listener.local_addr().expect("local addr");
+    let local_edge = rt
+      .context()
+      .keep(EdgeState::new(bounds, None))
+      .expect("keep local edge");
+    let local_site = UncontendedBurstSite {
+      shard: local_shard,
+      chunks: 16,
+      chunk_bytes: 1_024,
+      chunk_work_ns: 1_000_000,
+    };
+    rt.spawn(async move {
+      let _ = serve(local_listener, local_edge, move || local_site.clone()).await;
+    })
+    .expect("spawn local serve");
+    let client = std::thread::spawn(move || {
+      let mut s = std::net::TcpStream::connect(local_addr).expect("connect local");
+      s.write_all(b"GET /burst HTTP/1.1\r\nHost: edge\r\nConnection: close\r\n\r\n")
+        .expect("write local");
+      let mut out = Vec::new();
+      s.read_to_end(&mut out).expect("read local");
+      let _ = slates_rt::registry::send_control(local_shard, slates_rt::control::Control::Shutdown);
+      out
+    });
+    rt.context().run();
+    let local_wire = client.join().expect("join local client");
+    assert_eq!(local_wire.len(), expected_head.len() + 16 * 1_024);
+    assert!(
+      !BURST_SAW_OTHERS_WAITING.load(Ordering::Relaxed),
+      "standalone LocalRuntime burst must see !others_waiting()"
+    );
+    let local_first = BURST_FIRST_STEPS.load(Ordering::Relaxed);
+    let local_last = BURST_LAST_STEPS.load(Ordering::Relaxed);
+    assert!(
+      local_last >= local_first.saturating_add(3),
+      "ShardPulse::steps must advance with !others_waiting(): first={local_first}, last={local_last}"
+    );
+  }
+}

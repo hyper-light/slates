@@ -16910,3 +16910,154 @@ fn s4_r6_store_reopen_after_cleared_stale_tail_is_clean_and_readonly() {
   s4_r6_assert_partial_tail_clears_before_write(dir.path(), &expected, 8, &staging);
   s4_r6_assert_store_cleared_stale_fence(&staging);
 }
+
+/// R1 V1 Blocker #2 + P3 #1 + P4 #1 (`span_scratch_retain_cap` vs `Sizing::memory`, `scan.rows`
+/// cleanup, `verified_block` invalidation on changeset replacement):
+/// Do: open a `Store` with small `sizing.memory` (`256 KiB`, below `slates_mem::large::floor()`)
+/// and large `sizing.disk` (`1 GiB`), land a multi-piece payload (`6 * PIECE_BYTES + 123`), read a
+/// `512 KiB` span via `places_bytes_flat`, read adjacent spans across a `PIECE_BYTES` boundary,
+/// replace the changeset (retiring its old payload), and also delete a middle `B` row on a fresh
+/// store.
+/// Expect: `span_scratch.capacity() <= sizing.memory` after the large span read, `block_scan_batches`
+/// and `boundary_block_hits` both advance, `scan.rows` is empty after both healthy and corrupt
+/// scans, replacing a changeset clears `verified_block`, and missing middle `B` row refuses
+/// `LogError::Corrupt`.
+#[test]
+fn r1_blocker2_span_scratch_respects_sizing_memory_not_disk_and_clears_scan_scratch() {
+  let dir = ScratchDir::new("r1-blocker2-span-scratch");
+  let small_memory = 256 << 10;
+  let grant = StoreGrant {
+    repository: 1,
+    target: StoreRoot::identify(dir.path()).unwrap(),
+    issued_ns: 0,
+  };
+  let root = StoreRoot::open(dir.path(), &grant).unwrap();
+  let mut store = Store::open(
+    root,
+    Sizing {
+      memory: small_memory,
+      disk: 1 << 30,
+      extent_bytes: 64 << 10,
+      fanout: 4,
+    },
+  )
+  .unwrap();
+
+  let payload_len = PIECE_BYTES * 6 + 123;
+  let payload = pattern_bytes(payload_len, 29, 5);
+  let id = *blake3::hash(&payload).as_bytes();
+  let _r1 = land_for(&mut store, Tool::Mercurial, 1, 1, &payload);
+  let staging = Staging::new(0);
+
+  // Large span read (> small_memory = 256 KiB): excess capacity must be released <= small_memory.
+  let big_len = u64::try_from(PIECE_BYTES * 5).unwrap();
+  let big = store
+    .places_bytes_flat(
+      &staging,
+      &[Place {
+        payload: id,
+        offset: 0,
+        len: big_len,
+      }],
+      big_len,
+    )
+    .unwrap();
+  assert_eq!(big.data.as_slice(), &payload[..PIECE_BYTES * 5]);
+  assert!(
+    store.span_scratch.capacity() <= small_memory,
+    "span_scratch retained {} bytes past sizing.memory ({small_memory})",
+    store.span_scratch.capacity()
+  );
+  assert!(store.block_scan_batches() >= 1);
+  assert!(
+    store.scan.rows.is_empty(),
+    "scan.rows must be cleared after verify_aligned_blocks_scan"
+  );
+  assert_r1_blocker2_boundary_and_corrupt_scan(&mut store, &staging, id, &payload, small_memory);
+}
+
+fn assert_r1_blocker2_boundary_and_corrupt_scan(
+  store: &mut Store,
+  staging: &Staging,
+  id: [u8; 32],
+  payload: &[u8],
+  small_memory: usize,
+) {
+  // Adjacent span reads sharing boundary block 1 must hit verified_block and stay <= small_memory.
+  let b0 = store
+    .places_bytes_flat(
+      staging,
+      &[Place {
+        payload: id,
+        offset: 100,
+        len: u64::try_from(PIECE_BYTES + 200).unwrap(),
+      }],
+      u64::try_from(PIECE_BYTES * 2).unwrap(),
+    )
+    .unwrap();
+  assert_eq!(b0.data.as_slice(), &payload[100..100 + PIECE_BYTES + 200]);
+  let hits_before = store.boundary_block_hits();
+  let b1 = store
+    .places_bytes_flat(
+      staging,
+      &[Place {
+        payload: id,
+        offset: u64::try_from(PIECE_BYTES + 500).unwrap(),
+        len: u64::try_from(PIECE_BYTES + 100).unwrap(),
+      }],
+      u64::try_from(PIECE_BYTES * 2).unwrap(),
+    )
+    .unwrap();
+  assert_eq!(
+    b1.data.as_slice(),
+    &payload[PIECE_BYTES + 500..PIECE_BYTES * 2 + 600]
+  );
+  assert!(
+    store.boundary_block_hits() > hits_before,
+    "adjacent spans sharing boundary block must hit verified_block"
+  );
+  assert!(store.span_scratch.capacity() <= small_memory);
+  assert!(store.scan.rows.is_empty());
+  assert_r1_blocker2_replace_and_corrupt_scan(store, staging);
+}
+
+fn assert_r1_blocker2_replace_and_corrupt_scan(store: &mut Store, staging: &Staging) {
+  // P3 #1: replacing sequence 1 must clear verified_block.
+  assert!(store.verified_block.key.is_some());
+  let replacement = pattern_bytes(PIECE_BYTES * 2 + 17, 17, 3);
+  let _r1_replaced = land_for(store, Tool::Mercurial, 1, 1, &replacement);
+  assert!(
+    store.verified_block.key.is_none(),
+    "replacing a changeset must invalidate verified_block"
+  );
+
+  // Corrupt/missing middle B row on a live multi-piece payload must refuse LogError::Corrupt and
+  // still clear scan.rows on the error return path (P4 #1).
+  let rep_id = *blake3::hash(&replacement).as_bytes();
+  let mut raw_place = Vec::new();
+  assert!(
+    store
+      .rows
+      .get(&super::content_key(&rep_id), &mut raw_place)
+      .unwrap()
+  );
+  let (rep_at, rep_len) = super::decode_content(&raw_place).unwrap();
+  store.rows.delete(&block_key(rep_at, 1)).unwrap();
+  let err = store.places_bytes_flat(
+    staging,
+    &[Place {
+      payload: rep_id,
+      offset: 0,
+      len: rep_len,
+    }],
+    rep_len,
+  );
+  assert!(
+    matches!(err, Err(StoreError::Log(LogError::Corrupt(_)))),
+    "missing middle B row must refuse LogError::Corrupt, got {err:?}"
+  );
+  assert!(
+    store.scan.rows.is_empty(),
+    "scan.rows must be cleared even when verify_aligned_blocks_scan errors"
+  );
+}

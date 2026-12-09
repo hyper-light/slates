@@ -30,8 +30,8 @@ use crate::Node;
 use crate::index::{
   BeginSizedLog, ChunkSpan, ExistingSizedScan, HgIndex, KeptSnapshot, Log, NONE,
   PAYLOAD_BODY_BYTES, PAYLOAD_KEY_BYTES, PayloadId, Placed, PlannedSizedLog, REV_BYTES, Refused,
-  SIZED_BODY_BYTES, SIZED_KEY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES, SizedLocator, ToSize,
-  chunk_len_of,
+  SIZED_BODY_BYTES, SIZED_KEY_BYTES, SIZED_LOCATOR_BODY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES,
+  SizedLocator, ToSize, chunk_len_of,
 };
 
 /// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
@@ -66,7 +66,8 @@ pub struct Landed {
   pub identity: [u8; 32],
   /// The identity of the text its delta rests on; none for a whole.
   pub base: Option<[u8; 32]>,
-  /// Stored chunk locator when landed in a chunked segment (`None` for raw/unsegmented sizing).
+  /// Stored payload locator (29-byte chunked or 33-byte raw) when landed with a payload id
+  /// (`None` when sizing without a payload locator).
   pub place: Option<LandedPlace>,
 }
 
@@ -457,7 +458,8 @@ struct PlanningState {
   kept: Kept,
   any_sized: bool,
   fresh_s_plain: u64,
-  fresh_s_locator: u64,
+  fresh_s_chunk_locator: u64,
+  fresh_s_raw_locator: u64,
 }
 
 /// Exact `ContentStore` tail charge for a zero-content row, matching `Index::tail_cost`
@@ -869,7 +871,8 @@ impl SizedStager {
       kept: Kept::default(),
       any_sized: false,
       fresh_s_plain: 0,
-      fresh_s_locator: 0,
+      fresh_s_chunk_locator: 0,
+      fresh_s_raw_locator: 0,
     });
     Ok(BatchOutcome::GroupingDone)
   }
@@ -1292,7 +1295,11 @@ fn record_planned_log(
     let locator = match pending {
       Some(pending) => {
         let payload_idx = intern_payload(state, pending.place.payload_id)?;
-        state.fresh_s_locator = state.fresh_s_locator.saturating_add(1);
+        if pending.place.chunk {
+          state.fresh_s_chunk_locator = state.fresh_s_chunk_locator.saturating_add(1);
+        } else {
+          state.fresh_s_raw_locator = state.fresh_s_raw_locator.saturating_add(1);
+        }
         Some(SizedLocator {
           payload_idx,
           place_offset: pending.place.place_offset,
@@ -1398,36 +1405,52 @@ fn advance_active_scan(
   Ok(scanned.max(1))
 }
 
-/// Exact encoded table byte length of `p_rows`, `b'S'` rows (12B plain + 29B locator), and `x_rows`
-/// plus one table frame, matching `Index::seal_due`'s window check (`slates_vcs::table`).
-fn batch_table_bytes(
-  (p_count, fresh_plain, fresh_locator): (u64, u64, u64),
-  x_rows: &[(Vec<u8>, u32)],
-) -> usize {
+/// Exact row counts of one sized batch split by `b'S'` payload variant (12B plain, 29B chunk
+/// locator, 33B raw locator) so table-window and tail-budget accounting are byte-exact.
+#[derive(Clone, Copy, Debug)]
+struct SizedBatchCounts {
+  p_rows: u64,
+  s_plain: u64,
+  s_chunk_locator: u64,
+  s_raw_locator: u64,
+}
+
+/// Exact encoded table byte length of `p_rows`, `b'S'` rows (12B plain + 29B chunk locator + 33B
+/// raw locator), and `x_rows` plus one table frame, matching `Index::seal_due`'s window check
+/// (`slates_vcs::table`).
+fn batch_table_bytes(counts: SizedBatchCounts, x_rows: &[(Vec<u8>, u32)]) -> usize {
   let p_row = body_len(0, PAYLOAD_BODY_BYTES)
     .and_then(|body| row_len(PAYLOAD_KEY_BYTES, body))
     .unwrap_or(usize::MAX);
   let s_plain = body_len(0, SIZED_BODY_BYTES)
     .and_then(|body| row_len(SIZED_KEY_BYTES, body))
     .unwrap_or(usize::MAX);
-  let s_loc = body_len(0, SIZED_RAW_LOCATOR_BODY_BYTES)
+  let s_chunk_loc = body_len(0, SIZED_LOCATOR_BODY_BYTES)
+    .and_then(|body| row_len(SIZED_KEY_BYTES, body))
+    .unwrap_or(usize::MAX);
+  let s_raw_loc = body_len(0, SIZED_RAW_LOCATOR_BODY_BYTES)
     .and_then(|body| row_len(SIZED_KEY_BYTES, body))
     .unwrap_or(usize::MAX);
   let mut total = TABLE_FRAME_BYTES
     .saturating_add(
-      usize::try_from(p_count)
+      usize::try_from(counts.p_rows)
         .unwrap_or(usize::MAX)
         .saturating_mul(p_row),
     )
     .saturating_add(
-      usize::try_from(fresh_plain)
+      usize::try_from(counts.s_plain)
         .unwrap_or(usize::MAX)
         .saturating_mul(s_plain),
     )
     .saturating_add(
-      usize::try_from(fresh_locator)
+      usize::try_from(counts.s_chunk_locator)
         .unwrap_or(usize::MAX)
-        .saturating_mul(s_loc),
+        .saturating_mul(s_chunk_loc),
+    )
+    .saturating_add(
+      usize::try_from(counts.s_raw_locator)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(s_raw_loc),
     );
   for (key, _) in x_rows {
     let x_row = body_len(0, REV_BYTES)
@@ -1438,19 +1461,20 @@ fn batch_table_bytes(
   total
 }
 
-/// Exact total in-memory tail budget charge for `p_rows`, `b'S'` rows, and `x_rows`, matching
-/// `Index::tail_cost` byte-for-byte before entering [`SizedTarget::Tail`].
-fn batch_tail_charge(
-  (p_count, fresh_plain, fresh_locator): (u64, u64, u64),
-  x_rows: &[(Vec<u8>, u32)],
-) -> Option<u64> {
+/// Exact total in-memory tail budget charge for `p_rows`, `b'S'` rows (12B plain, 29B chunk
+/// locator, 33B raw locator), and `x_rows`, matching `Index::tail_cost` byte-for-byte before
+/// entering [`SizedTarget::Tail`].
+fn batch_tail_charge(counts: SizedBatchCounts, x_rows: &[(Vec<u8>, u32)]) -> Option<u64> {
   let p_charge = row_tail_charge(PAYLOAD_KEY_BYTES, PAYLOAD_BODY_BYTES)?;
   let s_plain = row_tail_charge(SIZED_KEY_BYTES, SIZED_BODY_BYTES)?;
-  let s_loc = row_tail_charge(SIZED_KEY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES)?;
-  let mut need = p_count
+  let s_chunk_loc = row_tail_charge(SIZED_KEY_BYTES, SIZED_LOCATOR_BODY_BYTES)?;
+  let s_raw_loc = row_tail_charge(SIZED_KEY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES)?;
+  let mut need = counts
+    .p_rows
     .checked_mul(p_charge)?
-    .checked_add(fresh_plain.checked_mul(s_plain)?)?
-    .checked_add(fresh_locator.checked_mul(s_loc)?)?;
+    .checked_add(counts.s_plain.checked_mul(s_plain)?)?
+    .checked_add(counts.s_chunk_locator.checked_mul(s_chunk_loc)?)?
+    .checked_add(counts.s_raw_locator.checked_mul(s_raw_loc)?)?;
   for (key, _) in x_rows {
     let x_charge = row_tail_charge(key.len(), REV_BYTES)?;
     need = need.checked_add(x_charge)?;
@@ -1462,7 +1486,7 @@ fn batch_tail_charge(
 /// runs), or validates tail budget atomically and chooses [`SizedTarget::Tail`] otherwise.
 fn choose_target(
   store: &ContentStore,
-  row_counts: (u64, u64, u64),
+  row_counts: SizedBatchCounts,
   x_rows: &[(Vec<u8>, u32)],
   expected_rows: u64,
 ) -> Result<SizedTarget, Refused> {
@@ -1489,13 +1513,21 @@ fn finish_planning(
 ) -> Result<Step, Refused> {
   let p_count = u64::try_from(state.p_rows.len()).unwrap_or(u64::MAX);
   let x_count = u64::try_from(state.x_rows.len()).unwrap_or(u64::MAX);
-  let s_count = state.fresh_s_plain.saturating_add(state.fresh_s_locator);
+  let s_count = state
+    .fresh_s_plain
+    .saturating_add(state.fresh_s_chunk_locator)
+    .saturating_add(state.fresh_s_raw_locator);
   let expected_rows = p_count.saturating_add(s_count).saturating_add(x_count);
   if expected_rows == 0 {
     index.insert_sized_tail_batch(store, &[], state.next_kept, state.any_sized)?;
     return Ok(Step::Done(state.kept));
   }
-  let counts = (p_count, state.fresh_s_plain, state.fresh_s_locator);
+  let counts = SizedBatchCounts {
+    p_rows: p_count,
+    s_plain: state.fresh_s_plain,
+    s_chunk_locator: state.fresh_s_chunk_locator,
+    s_raw_locator: state.fresh_s_raw_locator,
+  };
   let target = choose_target(store, counts, &state.x_rows, expected_rows)?;
   let mut s_order: Vec<usize> = (0..state.planned.len()).collect();
   s_order.sort_unstable_by_key(|&idx| state.planned.get(idx).map_or(u32::MAX, |log| log.number));
@@ -1612,9 +1644,39 @@ fn resolve_existing_base_rev(
   None
 }
 
-/// Resolves optional [`PendingLocator`] entries for contiguous `items` starting at `from`, matching
-/// `FirstBase` first-revision semantics on `from == 0` and checking `[rev - 1, p1, p2]` +
-/// `last_manifest_text` on incremental pushes (`from > 0`).
+/// Resolves [`PendingLocator`] entries for `Log::Changelog`, where non-generaldelta revlog framing
+/// requires every delta to reference strictly `rev - 1` (never an earlier revision that happened
+/// to hold identical text).
+fn resolve_changelog_locators(
+  index: &HgIndex,
+  store: &ContentStore,
+  from: u32,
+  items: &[GroupedRev],
+) -> Vec<Option<PendingLocator>> {
+  let mut prev_id = from
+    .checked_sub(1)
+    .and_then(|rev| index.changeset(store, rev).map(|row| row.text.0));
+  let mut out = Vec::with_capacity(items.len());
+  for item in items {
+    let base_rev = match item.base {
+      None => Some(NONE),
+      Some(base_id) if prev_id == Some(base_id) => item.rev.checked_sub(1),
+      Some(_) => None,
+    };
+    prev_id = Some(item.identity);
+    let pending = item
+      .place
+      .zip(base_rev)
+      .map(|(place, base_rev)| PendingLocator { place, base_rev });
+    out.push(pending);
+  }
+  out
+}
+
+/// Resolves optional [`PendingLocator`] entries for contiguous `items` starting at `from`:
+/// `Log::Changelog` checks strictly `rev - 1`; manifest and file logs match `FirstBase`
+/// first-revision semantics on `from == 0` and probe `[rev - 1, p1, p2]` + `last_manifest_text` on
+/// incremental pushes (`from > 0`).
 fn resolve_pending_locators(
   index: &HgIndex,
   store: &ContentStore,
@@ -1623,6 +1685,9 @@ fn resolve_pending_locators(
 ) -> Vec<Option<PendingLocator>> {
   if !items.iter().any(|item| item.place.is_some()) {
     return vec![None; items.len()];
+  }
+  if log == Log::Changelog {
+    return resolve_changelog_locators(index, store, from, items);
   }
   let mut first_by_id: BTreeMap<[u8; 32], u32> = BTreeMap::new();
   let mut out = Vec::with_capacity(items.len());
