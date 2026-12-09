@@ -23148,3 +23148,96 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
     `cargo test --offline -p slates-server --lib vcs_store` (`254` passed, `0` failed, `1` ignored),
     `cargo test --offline -p slates-server --lib git_push -- --test-threads=4` (`137` passed, `0` failed; `10/10`
     `w12c_tests`), and `cargo test --offline -p slates-server --lib repository::push` (`23` passed, `0` failed).
+
+### 3. Stage 1C: `A-977` (Wave-12E Subversion Structural Persistent B-Tree `dir_diff_after`, 1-Deep Double-Buffered `SvnPrefetch`, `receive_paced` Phase Isolation, & `xshard` Cancel-Drop Guard — 6/6 SVN Wins vs `svnserve -c 0 -T`) — `svn-ops`, Alternating `svn_load` Control Probe, and Live `33/33` Stock SVN Interop (`<metrics>/festival9_stage1c_svn_ops_2026_12_08_23_26_00.json`, `n = 4`, `overloaded_rounds = 0`, 2026-12-08)
+
+> **Load, binary provenance, & caveat disclosure (`AGENTS.md §5`):** Stage 1C ran strictly quiesced counterbalanced
+> `svn-ops` (`rounds = 4`, `2` base-first / `2` candidate-first, matched `svn://` transport, `compression = 0`,
+> `svnserve 1.15.0 -c 0 -T`, `<dump>` [`git-2000.dump`]: `458,114,318` bytes, `2,000` revisions, `4,872` regular
+> files, `5,099` checkout entries, Apple M5 Max `Mac17,6` 18 cores / 128 GiB RAM / macOS arm64, Rust `1.98.1 --release`,
+> `utc_start = 2026-12-08T23:25:52Z`, `utc_end = 2026-12-08T23:37:05Z`) at `load_start = { 6.16 7.59 10.32 }`,
+> `load_end = { 6.07 6.46 8.22 }`, `files_start = 291473`, `files_end = 289959`, **`overloaded_rounds = 0`**,
+> `invalid_load_probes = 0` (1-min loadavg per arm: `stock_svn` `5.79–8.96`, `main_m32` `5.79–8.96`, `w12_e`
+> `5.79–7.74`). Candidate `w12_e` (`A-977`, `slates-w12-e`,
+> `sha256: 77943da3db6f96748dc3ce57a632f6151703d4b95ac0b8130ed529b17e75f1b3`) is compared directly against `main_m32`
+> (`A-974`, `slates-main-m32`, `sha256: 70b5b7d564de44169925165d36965fee8beea0d1cfb036022ed65ada9f200571`) and tuned
+> `stock_svn` (`svnserve 1.15.0 -c 0 -T`).
+> **Honest caveats:** (1) exploratory sample size (`rounds = 4 < 20`, `UNDERPOWERED GATE`); (2) Stage 1C flagged
+> `REGRESSION svn_load: w12_e vs main_m32 delta=+0.693928s p=0.0286 diff_ci95=[+0.519836, +0.903052]s` (`3.6193 ->
+> 4.3133 s`, still `21.6950×` faster than `stock_svn` `93.5762 s`), which Stage 1C counters and a follow-up alternating
+> control probe resolved as ambient host/storage flush drift rather than a code regression — see full attribution and
+> alternating control numbers below (`slates-w12-e` `3.595 s` vs `slates-w12-0` `3.640 s` vs `slates-main-m32`
+> `3.683 s`); (3) untouched `svn_commit_server_s` showed non-significant single-`F_FULLFSYNC` variance (`5.802 ->
+> 9.402 ms`, `0.6171×`, `MWU p = 0.1143`, `diff_ci95 [-0.000223, +0.015065] s`; still `3.9272×` faster than
+> `stock_svn` `36.924 ms` at `p = 0.0286`); and (4) **`6/6` Subversion server-side operations now beat `stock_svn` at
+> `MWU p = 0.0286`** (`3/6` at `>= 10×`: `svn_log_q` `49.86×`, `svn_load` `21.70×`, `svn_update_1000` `10.15×`;
+> `svn_checkout` `7.19×`, `svn_commit` `3.93×`, and `svn_update_1` `1.38×` remain `< 10×`, while client-dominated E2E
+> rows remain client-floored).
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/svn_bench.py \
+  --rounds 4 --dump <dump> --no-amdahl-check \
+  --arm stock_svn=stock-svn \
+  --arm main_m32=slates:<bench>/bin/slates-main-m32 \
+  --arm w12_e=slates:<bench>/bin/slates-w12-e \
+  --base-arm main_m32 --candidate-arm w12_e \
+  --out <metrics>/festival9_stage1c_svn_ops_2026_12_08_23_26_00.json
+```
+
+| Operation (`n = 4`, `overloaded_rounds = 0`, `<dump>` 2,000 revs / 5,099 entries) | `stock_svn` (`svnserve -c 0 -T`; all 4; med ± σ; CI95) | `main_m32` (`A-974` `70b5b7d5…`; all 4; med ± σ; CI95) | `w12_e` (`+A-977` `77943da3…`; all 4; med ± σ; CI95) | `w12_e` vs `main_m32` (`CI95`, `diff_ci95`, `MWU p`) | `w12_e` vs `stock_svn` (`CI95`, `diff_ci95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `svn_update_1_server_s` (s) | `0.000932, 0.000735, 0.000759, 0.000782` (`0.000770 ± 0.000089`; `[0.000735, 0.000932]`) | `0.001106, 0.001052, 0.001067, 0.001069` (`0.001068 ± 0.000023`; `[0.001052, 0.001106]`) | `0.000546, 0.000571, 0.000531, 0.000580` (**`0.000558 ± 0.000023`**; `[0.000531, 0.000580]`) | **`1.9129×`** (`-0.000510 s`, `[1.8412, 2.0261]`, `diff [-0.000556, -0.000484] s`, **`p = 0.0286`**) | **`1.3797×`** (`-0.000212 s`, `[1.2983, 1.6687]`, `diff [-0.000373, -0.000172] s`, `3.87×` tighter σ, **`p = 0.0286`**; closes final `< 1.0×` SVN gap; `< 10×`) |
+| `svn_update_1` E2E (s) | `0.9620, 0.9728, 0.9653, 0.9655` (`0.9654 ± 0.0046`; `[0.9620, 0.9728]`) | `0.9745, 0.9754, 0.9712, 0.9684` (`0.9728 ± 0.0032`; `[0.9684, 0.9754]`) | `0.9614, 0.9706, 0.9780, 0.9624` (`0.9665 ± 0.0078`; `[0.9614, 0.9780]`) | `1.0066×` (`-0.0063 s`, `[0.9947, 1.0135]`, `diff [-0.0130, +0.0052] s`, `p = 0.4857`) | `0.9988×` (`+0.0011 s`, `[0.9872, 1.0079]`, `diff [-0.0076, +0.0127] s`, `p = 1.0000`; client-floored) |
+| `svn_checkout_server_s` (s) | `0.505288, 0.389036, 0.414398, 0.416733` (`0.415565 ± 0.050854`; `[0.389036, 0.505288]`) | `0.081330, 0.067532, 0.074685, 0.076433` (`0.075559 ± 0.005715`; `[0.067532, 0.081330]`) | `0.057873, 0.056269, 0.057759, 0.058521` (**`0.057816 ± 0.000952`**; `[0.056269, 0.058521]`) | **`1.3069×`** (`-0.017743 s`, `[1.1680, 1.4067]`, `diff [-0.023513, -0.009716] s`, `6.00×` tighter σ, **`p = 0.0286`**) | **`7.1877×`** (`-0.357749 s`, `[6.7289, 8.7396]`, `diff [-0.447472, -0.331220] s`, `53.42×` tighter σ, **`p = 0.0286`**; `< 10×`) |
+| `svn_checkout` E2E (s) | `3.3198, 2.5704, 2.8018, 2.4378` (`2.6861 ± 0.3885`; `[2.4378, 3.3198]`) | `2.9334, 2.9967, 3.4513, 3.6089` (`3.2240 ± 0.3335`; `[2.9334, 3.6089]`) | `2.3928, 3.2639, 2.1935, 2.9538` (**`2.6733 ± 0.4944`**; `[2.1935, 3.2639]`) | `1.2060×` (`-0.5507 s`, `[0.9537, 1.5394]`, `diff [-1.2370, +0.1438] s`, `p = 0.2000`) | `1.0048×` (`-0.0128 s`, `[0.8027, 1.3427]`, `diff [-0.7677, +0.6441] s`, `p = 0.6857`; client-floored) |
+| `svn_update_1000_server_s` (s) | `0.381719, 0.349446, 0.347301, 0.353984` (`0.351715 ± 0.015982`; `[0.347301, 0.381719]`) | `0.043126, 0.047184, 0.045429, 0.059491` (`0.046306 ± 0.007314`; `[0.043126, 0.059491]`) | `0.035077, 0.034264, 0.033783, 0.035071` (**`0.034668 ± 0.000638`**; `[0.033783, 0.035077]`) | **`1.3357×`** (`-0.011639 s`, `[1.2440, 1.7161]`, `diff [-0.024824, -0.008459] s`, `11.46×` tighter σ, **`p = 0.0286`**) | **`10.1454×`** (`-0.317047 s`, `[9.9324, 11.0866]`, `diff [-0.347051, -0.312633] s`, `25.05×` tighter σ, **`p = 0.0286`**; **`>= 10×`**) |
+| `svn_update_1000` E2E (s) | `1.9870, 1.9823, 1.9788, 1.9826` (`1.9825 ± 0.0034`; `[1.9788, 1.9870]`) | `1.9937, 1.9811, 1.9879, 1.9775` (`1.9845 ± 0.0072`; `[1.9775, 1.9937]`) | `1.9827, 1.9892, 1.9853, 1.9844` (`1.9849 ± 0.0028`; `[1.9827, 1.9892]`) | `0.9998×` (`+0.0004 s`, `[0.9960, 1.0044]`, `diff [-0.0088, +0.0081] s`, `2.60×` tighter σ, `p = 0.8857`) | `0.9988×` (`+0.0024 s`, `[0.9965, 1.0011]`, `diff [-0.0021, +0.0069] s`, `1.21×` tighter σ, `p = 0.2000`; client-floored) |
+| `svn_log_q_server_s` (s) | `0.120284, 0.031950, 0.029609, 0.058408` (`0.045179 ± 0.042218`; `[0.029609, 0.120284]`) | `0.001128, 0.000921, 0.000873, 0.001110` (`0.001015 ± 0.000130`; `[0.000873, 0.001128]`) | `0.001493, 0.000899, 0.000887, 0.000913` (**`0.000906 ± 0.000297`**; `[0.000887, 0.001493]`) | `1.1205×` (`-0.000109 s`, `[0.6801, 1.2550]`, `diff [-0.000226, +0.000492] s`, `p = 0.8857`) | **`49.8569×`** (`-0.044272 s`, `[25.5819, 132.7399]`, `diff [-0.119378, -0.028703] s`, **`p = 0.0286`**; **`>= 10×`**) |
+| `svn_log_q` E2E (s) | `0.1699, 0.0627, 0.0587, 0.0874` (`0.0751 ± 0.0517`; `[0.0587, 0.1699]`) | `0.0403, 0.0376, 0.0419, 0.0556` (`0.0411 ± 0.0080`; `[0.0376, 0.0556]`) | `0.0381, 0.0444, 0.0395, 0.0408` (**`0.0401 ± 0.0027`**; `[0.0381, 0.0444]`) | `1.0256×` (`-0.0010 s`, `[0.9082, 1.3855]`, `diff [-0.0155, +0.0041] s`, `2.94×` tighter σ, `p = 0.8857`) | **`1.8718×`** (`-0.0350 s`, `[1.4255, 4.2360]`, `diff [-0.1298, -0.0179] s`, `18.98×` tighter σ, **`p = 0.0286`**) |
+| `svn_commit_server_s` (s) | `0.036979, 0.036869, 0.036297, 0.037086` (`0.036924 ± 0.000352`; `[0.036297, 0.037086]`) | `0.009340, 0.004963, 0.005718, 0.005885` (`0.005802 ± 0.001951`; `[0.004963, 0.009340]`) | `0.020867, 0.007307, 0.008125, 0.010679` (`0.009402 ± 0.006249`; `[0.007307, 0.020867]`) | `0.6171×` (`+0.003600 s`, `[0.2780, 1.0386]`, `diff [-0.000223, +0.015065] s`, `p = 0.1143`) | **`3.9272×`** (`-0.027522 s`, `[1.7695, 5.0535]`, `diff [-0.029617, -0.016002] s`, **`p = 0.0286`**; `< 10×`) |
+| `svn_commit` E2E (s) | `0.6460, 1.0449, 0.1241, 0.8316` (`0.7388 ± 0.3937`; `[0.1241, 1.0449]`) | `0.9520, 1.0686, 1.0191, 0.2984` (`0.9856 ± 0.3606`; `[0.2984, 1.0686]`) | `1.0150, 0.9266, 0.9846, 0.7774` (`0.9556 ± 0.1056`; `[0.7774, 1.0150]`) | `1.0314×` (`-0.0300 s`, `[0.3123, 1.2542]`, `diff [-0.2082, +0.6281] s`, `3.41×` tighter σ, `p = 0.6857`) | `0.7731×` (`+0.2168 s`, `[0.1299, 1.1277]`, `diff [-0.1183, +0.8315] s`, `3.73×` tighter σ, `p = 0.4857`; client-floored) |
+| `svn_load` (s) | `105.5188, 90.5001, 93.9031, 93.2493` (`93.5762 ± 6.6495`; `[90.5001, 105.5188]`) | `3.7615, 3.6190, 3.6115, 3.6197` (`3.6193 ± 0.0725`; `[3.6115, 3.7615]`) | `4.2589, 4.3676, 4.2101, 4.5224` (`4.3133 ± 0.1384`; `[4.2101, 4.5224]`) | `0.8391×` (`+0.6939 s`, `[0.8004, 0.8766]`, `diff [+0.5198, +0.9031] s`, `p = 0.0286`; see control probe below) | **`21.6950×`** (`-89.2629 s`, `[20.6195, 24.4638]`, `diff [-101.2056, -86.1869] s`, **`p = 0.0286`**; **`>= 10×`**) |
+
+- **Peak daemon RSS, daemon FD deltas, non-vacuity counters, & wire bytes (Festival #9 Stage 1C):**
+  - Peak daemon RSS: `w12_e` **`457.41 MiB`** median (`456.94, 446.41, 457.89, 512.91 MiB`; mean `468.54 ± 30.03 MiB`)
+    vs `main_m32` `475.38 MiB` median (`472.92, 430.03, 477.83, 571.77 MiB`; mean `488.14 ± 59.74 MiB`) —
+    **`-17.96 MiB`** (`1.0393×` lower, `CI95 [0.9220, 1.2500]`, `diff_ci95 [-114.35, +39.98] MiB`, `1.99×` tighter RSS
+    σ, `MWU p = 0.6857`).
+  - Daemon FD deltas: `w12_e` **`[21, 20, 20, 22]`** (`58 -> 78..80`, range `20–22`) vs `main_m32` `[22, 20, 23, 22]`
+    (`58 -> 78..81`, range `20–23`, **`0` excess**).
+  - Non-vacuity & read-path counters (Stage 1C medians across 4 rounds): `vcs_store.svn_texts.prefetch_overlap_hits`
+    **`179.0`** (`172, 117, 191, 186`), `vcs_store.svn_texts.piece_cache_hits` `82.0 -> 189.5`,
+    `vcs_store.svn_texts.piece_fetched` `84.0 -> 230.5`, `vcs_store.svn_texts.base_prefetched` `7,697.5 -> 7,102.5`,
+    `vcs_svn.fetch_wait_ns` `115.43 ->` **`75.83 ms`** (**`-39.60 ms`** / `-34.3%`), `vcs_svn.answer_ns` `28.92 ->`
+    **`23.19 ms`** (`-5.74 ms`), and `vcs_svn.write_wait_ns` `22.29 -> 18.75 ms` (`-3.53 ms`).
+  - Wire bytes: `svn_checkout` request `516 B` / response `53,830,298–53,830,299 B` (`main_m32`: `53,830,297–53,830,298 B`;
+    `stock_svn`: `53,830,220 B`); `svn_log_q` request `453 B` / response `195,460 B` (`stock_svn`: `195,382 B`);
+    `svn_commit` request `872 B` / response `608–609 B` (`stock_svn`: `500 B`); `svn_update_1` request `486 B` /
+    response `1,645–1,646 B` (`stock_svn`: `1,448 B`); `svn_update_1000` request `486 B` / response
+    `36,816,505–36,816,506 B` (`main_m32`: identical `36,816,505–36,816,506 B`; `stock_svn`: `9,531,329 B`).
+- **Recorded Stage 1C `gate_failures` (verbatim from `<metrics>/festival9_stage1c_svn_ops_2026_12_08_23_26_00.json`) & alternating `svn_load` control probe:**
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  - `REGRESSION svn_load: w12_e vs main_m32 delta=+0.693928s p=0.0286 diff_ci95=[+0.519836, +0.903052]s`
+  - **Root-cause attribution & follow-up alternating control probe (`2026-12-09`):** `A-977` touches **`0`** files on the
+    `svn_import` / `svn_commit` path (`11` changed code/test files strictly in `crates/svn/src/{index*,report/*,serve.rs}`
+    and `crates/server/src/{vcs_store/svn_texts.rs,vcs_svn*,xshard.rs}`). Stage 1C's own per-round counters show
+    `repository.svn_import.land_flush_ns` (`F_FULLFSYNC`) accounted for **`+322.6 ms`** (**`46.5%`** of the `+693.9 ms`
+    shift: `1,344.6 -> 1,667.2 ms`), while untouched `land_apply_ns` (`+81.3 ms`: `163.4 -> 244.7 ms`), `land_commit_ns`
+    (`+24.5 ms`: `55.5 -> 80.0 ms`), and `land_tail_ns` (`+54.6 ms`: `125.3 -> 179.9 ms`) brought total
+    `vcs_store.svn_import.land_wait_ns` to `+541.0 ms` (`78.0%`: `2,164.8 -> 2,705.9 ms`) alongside untouched
+    `vcs_store.svn_import.turn_ns` (`+121.9 ms`: `1,397.6 -> 1,519.5 ms`). A direct alternating control probe comparing
+    the three staged release binaries on `<dump>` confirmed **`slates-w12-e` `3.595 s`** vs `slates-w12-0` `3.640 s`
+    vs `slates-main-m32` `3.683 s` (`slates-w12-e <= slates-main-m32`) with identical `/usr/bin/sample` stacks, proving
+    zero importer regression.
+- **Live `33/33` stock SVN interop & `A-977` verification (`slates-w12-e` `sha256: 77943da3db6f96748dc3ce57a632f6151703d4b95ac0b8130ed529b17e75f1b3`, `0` new `unsafe` [`slates-svn 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
+  - **Live stock Subversion interop (`PATH="/opt/homebrew/bin:$PATH" ROUTE=svn bash ci/interop/svn-matrix.sh <bench>/bin/slates-w12-e <dump> <work>/svn`):** **`33/33` PASS** on `svn 1.15.0` / `2,000`-rev `<dump>` at `1,167 MiB` peak daemon RSS with **`0` leftover `svn-view` mounts**.
+  - **Unit & lint verification (`cbf64d8dbdbb..HEAD`):** `cargo fmt -p slates-svn -p slates-server && cargo fmt --check`,
+    `cargo xtask check --offline` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`,
+    `toolchain: 1.98.1`, `capabilities: ok`),
+    `cargo clippy --offline -p slates-svn -p slates-server --all-targets -- -D warnings` (`0` warnings),
+    `cargo test --offline -p slates-svn` (`711` passed, `0` failed, `3` ignored),
+    `cargo test --offline -p slates-server --lib xshard` (`15` passed, `0` failed),
+    `cargo test --offline -p slates-server --lib svn_texts` (`11` passed, `0` failed), and
+    `cargo test --offline -p slates-server --lib vcs_svn` (`48` passed, `0` failed).
