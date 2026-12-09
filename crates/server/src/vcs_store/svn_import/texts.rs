@@ -187,10 +187,15 @@ pub(crate) fn hash_whole_text(
 
 /// Abort reason inside [`run_svndiff`].
 enum SvndiffRunAbort {
-  /// Hard stream or delta error propagated to replay.
-  Outcome(TextOutcome),
+  /// Hard stream or delta error propagated to replay (boxed to keep `Result` error size small).
+  Outcome(Box<TextOutcome>),
   /// Expanded target would exceed the derived wave byte ceiling; drop target and stream on-shard.
   TargetOverCap,
+}
+
+/// Boxes a terminal [`TextOutcome`] inside [`SvndiffRunAbort::Outcome`].
+fn abort_outcome(outcome: TextOutcome) -> SvndiffRunAbort {
+  SvndiffRunAbort::Outcome(Box::new(outcome))
 }
 
 /// Decodes raw `svndiff` bytes, applies windows against `base` (unless `skipped`) within
@@ -209,7 +214,7 @@ pub(crate) fn apply_and_hash_delta(
     match run_svndiff(&raw_delta, base, (admission, max_target_bytes), skipped) {
       Ok(result) => result,
       Err(SvndiffRunAbort::TargetOverCap) => return TextOutcome::Fallback(raw_delta),
-      Err(SvndiffRunAbort::Outcome(outcome)) => return outcome,
+      Err(SvndiffRunAbort::Outcome(outcome)) => return *outcome,
     };
   if skipped {
     return TextOutcome::SkippedOk;
@@ -247,8 +252,7 @@ fn run_svndiff(
   skipped: bool,
 ) -> Result<(Vec<u8>, Digests), SvndiffRunAbort> {
   let mut decoder = Decoder::new();
-  let mut digests =
-    Digests::new().map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?;
+  let mut digests = Digests::new().map_err(|err| abort_outcome(TextOutcome::StreamError(err)))?;
   let mut target = Vec::new();
   let mut win_buf = Vec::new();
   let mut offset = 0usize;
@@ -265,7 +269,7 @@ fn run_svndiff(
   }
   decoder
     .finish(&[])
-    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(DumpError::Svndiff(err))))?;
+    .map_err(|err| abort_outcome(TextOutcome::StreamError(DumpError::Svndiff(err))))?;
   Ok((target, digests))
 }
 
@@ -279,7 +283,7 @@ fn decode_one_svndiff(
 ) -> Result<usize, SvndiffRunAbort> {
   let remaining = u64::try_from(rest.len()).unwrap_or(u64::MAX);
   match decode_svndiff_step(decoder, rest, remaining, admission)
-    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?
+    .map_err(|err| abort_outcome(TextOutcome::StreamError(err)))?
   {
     SvndiffStep::Header { consumed, .. } => Ok(consumed),
     SvndiffStep::Window { window, consumed } => {
@@ -288,9 +292,9 @@ fn decode_one_svndiff(
       }
       Ok(consumed)
     }
-    SvndiffStep::NeedMore => Err(SvndiffRunAbort::Outcome(TextOutcome::StreamError(
-      DumpError::Svndiff(SvndiffError::UnexpectedEnd),
-    ))),
+    SvndiffStep::NeedMore => Err(abort_outcome(TextOutcome::StreamError(DumpError::Svndiff(
+      SvndiffError::UnexpectedEnd,
+    )))),
   }
 }
 
@@ -305,15 +309,14 @@ fn apply_checked_window(
   if target.len().saturating_add(win_len) > max_target_bytes {
     return Err(SvndiffRunAbort::TargetOverCap);
   }
-  let view = source_slice(base, window.source_offset, window.source_len).ok_or(
-    SvndiffRunAbort::Outcome(TextOutcome::DeltaError(SvndiffError::SourceShort)),
-  )?;
+  let view = source_slice(base, window.source_offset, window.source_len)
+    .ok_or_else(|| abort_outcome(TextOutcome::DeltaError(SvndiffError::SourceShort)))?;
   win_buf.clear();
   apply_svndiff(window, view, win_buf)
-    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::DeltaError(err)))?;
+    .map_err(|err| abort_outcome(TextOutcome::DeltaError(err)))?;
   digests
     .update(win_buf)
-    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?;
+    .map_err(|err| abort_outcome(TextOutcome::StreamError(err)))?;
   target.extend_from_slice(win_buf);
   Ok(())
 }

@@ -139,8 +139,11 @@ pub(crate) struct Importing {
   /// Paths touched earlier in the currently open revision across prior waves; cleared when a new
   /// revision begins so multi-wave revisions never mis-resolve an intra-revision base.
   open_rev_touched: BTreeSet<String>,
-  /// Directory prefixes copied or cleared earlier in the currently open revision across prior waves.
-  open_rev_dir_dirty: Vec<String>,
+  /// Deduplicated directory prefixes added, copied, deleted, or replaced earlier in the currently
+  /// open revision across prior waves (checked in `O(path_depth)` via ancestor walk).
+  open_rev_dir_dirty: BTreeSet<String>,
+  /// Retained heap bytes of `open_rev_touched` and `open_rev_dir_dirty`, charged in [`Self::holding`].
+  open_rev_bytes: u64,
 }
 
 impl std::fmt::Debug for Importing {
@@ -341,7 +344,8 @@ pub(crate) fn begin(
     wave: None,
     pushed_node: None,
     open_rev_touched: BTreeSet::new(),
-    open_rev_dir_dirty: Vec::new(),
+    open_rev_dir_dirty: BTreeSet::new(),
+    open_rev_bytes: 0,
   };
   state.vcs_stores.svn_imports.insert(id, importing);
   state.count(STARTED, 1);
@@ -1083,8 +1087,15 @@ impl VirtualTree {
   }
 
   /// Resolves `path`'s current [`PathText`] against `self`, earlier in-wave revision `snapshots`,
-  /// and committed `youngest`. Bounded by `snapshots.len() + 1` steps (strictly acyclic).
-  fn resolve(&self, path: &str, snapshots: &BTreeMap<u64, VirtualTree>, youngest: u64) -> PathText {
+  /// committed `youngest`, and `open_dir_dirty` (checked in `O(path_depth)`). Bounded by
+  /// `snapshots.len() + 1` steps (strictly acyclic).
+  fn resolve(
+    &self,
+    path: &str,
+    snapshots: &BTreeMap<u64, VirtualTree>,
+    youngest: u64,
+    open_dir_dirty: &BTreeSet<String>,
+  ) -> PathText {
     let mut current_tree = self;
     let mut current_path = path.to_owned();
     let max_hops = snapshots.len().saturating_add(1);
@@ -1094,10 +1105,7 @@ impl VirtualTree {
       }
       match match_dir_op(&current_tree.dir_ops, &current_path) {
         None => {
-          return PathText::Committed {
-            rev: youngest,
-            path: current_path,
-          };
+          return resolve_unmatched_dir(open_dir_dirty, youngest, current_path);
         }
         Some(DirMatch::Cleared) => return PathText::Deferred,
         Some(DirMatch::Committed { rev, mapped }) => {
@@ -1114,6 +1122,39 @@ impl VirtualTree {
     }
     PathText::Deferred
   }
+}
+
+/// Resolves a path unmatched by in-wave `dir_ops`: `Deferred` if any ancestor was structurally
+/// mutated earlier in the open revision (`O(path_depth)`), else `Committed` at `youngest`.
+fn resolve_unmatched_dir(dirty: &BTreeSet<String>, youngest: u64, path: String) -> PathText {
+  if has_dirty_ancestor(dirty, &path) {
+    PathText::Deferred
+  } else {
+    PathText::Committed {
+      rev: youngest,
+      path,
+    }
+  }
+}
+
+/// Checks in `O(path_depth)` whether `path` or any ancestor directory of `path` is in `dirty`.
+fn has_dirty_ancestor(dirty: &BTreeSet<String>, path: &str) -> bool {
+  if dirty.is_empty() {
+    return false;
+  }
+  if dirty.contains("/") || dirty.contains(path) {
+    return true;
+  }
+  let mut cursor = path;
+  while let Some((parent, _)) = cursor.rsplit_once('/')
+    && !parent.is_empty()
+  {
+    if dirty.contains(parent) {
+      return true;
+    }
+    cursor = parent;
+  }
+  false
 }
 
 /// Result of matching `path` against a tree's chronological [`DirOp`]s.
@@ -1191,33 +1232,35 @@ enum SlotPlan {
   Incomplete(DumpError),
 }
 
-/// Topological wave schedule for a [`FramedBatch`].
+/// Topological wave schedule for a [`FramedBatch`], with cumulative committed-base fetch and
+/// per-slot base-clone bytes bounded by `wave_budget_bytes`.
 struct WavePlan {
   plans: Vec<SlotPlan>,
   waves: Vec<Vec<usize>>,
-  committed_bases: Vec<(ContentIdentity, u64)>,
+  /// Unique Wave-0 committed bases admitted within budget: `(identity, len, slot_uses)`.
+  committed_bases: Vec<(ContentIdentity, u64, usize)>,
+  /// Remaining base-clone byte budget for `DeltaInBatch` slots in Wave 1..K.
+  remaining_base_budget: u64,
 }
 
 /// Builds the topological wave plan for `batch` against `records` and any paths already touched in
-/// the currently open revision before this wave.
+/// the currently open revision before this wave, enforcing `wave_budget` on committed base fetches
+/// plus per-slot committed base clones.
 ///
-/// Seeds `VirtualTree` with `open_dir_dirty` and `open_touched` before iterating `batch.events` so
-/// dirty paths/prefixes from the uncommitted open revision resolve to `PathText::Deferred`
-/// (`SlotPlan::Fallback`) across `open_rev`, `open_rev + 1`, ..., and inside `snapshots[open_rev]`
-/// until overwritten by a later event in this wave.
+/// Seeds `VirtualTree` with `open_touched` and checks `open_dir_dirty` in `O(path_depth)` during
+/// resolution so dirty paths/prefixes from the uncommitted open revision resolve to
+/// `PathText::Deferred` (`SlotPlan::Fallback`) across `open_rev`, `open_rev + 1`, ..., and inside
+/// `snapshots[open_rev]` until overwritten by a later event in this wave.
 fn plan_waves(
   records: &slates_svn::migration::Repository,
   batch: &FramedBatch,
   open_rev: Option<u64>,
-  open_touched: &BTreeSet<String>,
-  open_dir_dirty: &[String],
+  (open_touched, open_dir_dirty): (&BTreeSet<String>, &BTreeSet<String>),
+  wave_budget: u64,
 ) -> WavePlan {
   let youngest = records.youngest();
   let mut snapshots: BTreeMap<u64, VirtualTree> = BTreeMap::new();
   let mut tree = VirtualTree::default();
-  for prefix in open_dir_dirty {
-    tree.clear_prefix(prefix);
-  }
   for path in open_touched {
     tree.files.insert(path.clone(), None);
   }
@@ -1239,7 +1282,7 @@ fn plan_waves(
         plan_node_event(
           records,
           (youngest, rev, skipped),
-          (&mut tree, &snapshots),
+          (&mut tree, &snapshots, open_dir_dirty),
           (header, *text_slot),
           (&batch.texts, &mut plans),
         );
@@ -1247,14 +1290,18 @@ fn plan_waves(
       _ => {}
     }
   }
-  finalize_wave_plan(plans)
+  finalize_wave_plan(plans, wave_budget)
 }
 
 /// Updates `tree` for one node event and assigns its [`SlotPlan`] when `text_slot` is `Some`.
 fn plan_node_event(
   records: &slates_svn::migration::Repository,
   (youngest, rev, skipped): (u64, u64, bool),
-  (tree, snapshots): (&mut VirtualTree, &BTreeMap<u64, VirtualTree>),
+  (tree, snapshots, open_dir_dirty): (
+    &mut VirtualTree,
+    &BTreeMap<u64, VirtualTree>,
+    &BTreeSet<String>,
+  ),
   (header, text_slot): (&NodeHeader, Option<usize>),
   (texts, plans): (&[RawText], &mut [Option<SlotPlan>]),
 ) {
@@ -1266,7 +1313,12 @@ fn plan_node_event(
     assign_fallback_or_incomplete(text_slot, texts, plans);
     return;
   };
-  let base_before = apply_virtual_node(tree, snapshots, (youngest, rev), (&path, header));
+  let base_before = apply_virtual_node(
+    tree,
+    (snapshots, open_dir_dirty),
+    (youngest, rev),
+    (&path, header),
+  );
   let Some(slot) = text_slot else {
     return;
   };
@@ -1321,7 +1373,7 @@ fn assign_fallback_or_incomplete(
 /// Applies `header`'s structural tree mutation to `tree` and returns the node's pre-text base.
 fn apply_virtual_node(
   tree: &mut VirtualTree,
-  snapshots: &BTreeMap<u64, VirtualTree>,
+  (snapshots, open_dir_dirty): (&BTreeMap<u64, VirtualTree>, &BTreeSet<String>),
   (youngest, rev): (u64, u64),
   (path, header): (&str, &NodeHeader),
 ) -> PathText {
@@ -1330,12 +1382,17 @@ fn apply_virtual_node(
       tree.clear_prefix(path);
       PathText::Deferred
     }
-    NodeAction::Change => tree.resolve(path, snapshots, youngest),
+    NodeAction::Change => tree.resolve(path, snapshots, youngest, open_dir_dirty),
     NodeAction::Add | NodeAction::Replace => {
       if header.action == NodeAction::Replace {
         tree.clear_prefix(path);
       }
-      apply_virtual_add(tree, snapshots, (youngest, rev), (path, header))
+      apply_virtual_add(
+        tree,
+        (snapshots, open_dir_dirty),
+        (youngest, rev),
+        (path, header),
+      )
     }
   }
 }
@@ -1343,7 +1400,7 @@ fn apply_virtual_node(
 /// Applies an `Add` or `Replace` node (with optional `copy_from`) to `tree`.
 fn apply_virtual_add(
   tree: &mut VirtualTree,
-  snapshots: &BTreeMap<u64, VirtualTree>,
+  (snapshots, open_dir_dirty): (&BTreeMap<u64, VirtualTree>, &BTreeSet<String>),
   (youngest, rev): (u64, u64),
   (path, header): (&str, &NodeHeader),
 ) -> PathText {
@@ -1365,7 +1422,12 @@ fn apply_virtual_add(
     apply_virtual_dir_copy(tree, (youngest, copy.revision), (path, src_path));
     return PathText::Deferred;
   }
-  apply_virtual_file_copy(tree, snapshots, (youngest, copy.revision), (path, src_path))
+  apply_virtual_file_copy(
+    tree,
+    (snapshots, open_dir_dirty),
+    (youngest, copy.revision),
+    (path, src_path),
+  )
 }
 
 /// Applies a directory copy into `tree`, replacing any earlier entries under `dst`.
@@ -1394,7 +1456,7 @@ fn apply_virtual_dir_copy(
 /// Resolves a file copy source at `copy_rev` and records it at `dst` in `tree`.
 fn apply_virtual_file_copy(
   tree: &mut VirtualTree,
-  snapshots: &BTreeMap<u64, VirtualTree>,
+  (snapshots, open_dir_dirty): (&BTreeMap<u64, VirtualTree>, &BTreeSet<String>),
   (youngest, copy_rev): (u64, u64),
   (dst, src): (&str, String),
 ) -> PathText {
@@ -1405,7 +1467,7 @@ fn apply_virtual_file_copy(
     }
   } else {
     snapshots.get(&copy_rev).map_or(PathText::Deferred, |snap| {
-      snap.resolve(&src, snapshots, youngest)
+      snap.resolve(&src, snapshots, youngest, open_dir_dirty)
     })
   };
   tree.files.insert(dst.to_owned(), Some(base.clone()));
@@ -1441,77 +1503,144 @@ fn resolve_slot_plan(
   }
 }
 
-/// Computes topological wave depths and deduplicated Wave-0 committed bases from per-slot plans.
-fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>) -> WavePlan {
+/// Computes topological wave depths and budget-bounded Wave-0 committed bases from per-slot plans.
+/// Every admitted `DeltaCommitted` slot charges its base length (1 fetch + 1 clone per extra slot,
+/// with the last slot moving the fetched base without cloning) against `wave_budget`; slots that
+/// would exceed `wave_budget` (and their `DeltaInBatch` dependents) degrade cleanly to `Fallback`.
+fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>, wave_budget: u64) -> WavePlan {
   let count = raw_plans.len();
-  let plans: Vec<SlotPlan> = raw_plans
-    .into_iter()
-    .map(|plan| plan.unwrap_or(SlotPlan::Fallback))
-    .collect();
+  let mut plans: Vec<SlotPlan> = Vec::with_capacity(count);
   let mut depths = vec![0usize; count];
-  let mut committed_set = BTreeMap::new();
+  let mut committed_uses: BTreeMap<ContentIdentity, (u64, usize)> = BTreeMap::new();
+  let mut committed_base_bytes = 0u64;
   let mut waves: Vec<Vec<usize>> = Vec::new();
-  for (slot, plan) in plans.iter().enumerate() {
-    let depth = match *plan {
+  for (slot, raw_plan) in raw_plans.into_iter().enumerate() {
+    let plan = admit_slot_plan(
+      raw_plan.unwrap_or(SlotPlan::Fallback),
+      &plans,
+      &mut committed_uses,
+      (&mut committed_base_bytes, wave_budget),
+    );
+    let depth = match plan {
       SlotPlan::DeltaInBatch { pred } => depths.get(pred).copied().unwrap_or(0).saturating_add(1),
-      SlotPlan::DeltaCommitted { identity, len } => {
-        committed_set.entry(identity).or_insert(len);
-        0
-      }
       _ => 0,
     };
-    if let Some(entry) = depths.get_mut(slot) {
-      *entry = depth;
-    }
-    if waves.len() <= depth {
-      waves.resize_with(depth.saturating_add(1), Vec::new);
-    }
-    if let Some(wave) = waves.get_mut(depth) {
-      wave.push(slot);
-    }
+    plans.push(plan);
+    push_wave_slot(&mut depths, &mut waves, slot, depth);
   }
   WavePlan {
     plans,
     waves,
-    committed_bases: committed_set.into_iter().collect(),
+    committed_bases: committed_uses
+      .into_iter()
+      .map(|(identity, (len, uses))| (identity, len, uses))
+      .collect(),
+    remaining_base_budget: wave_budget.saturating_sub(committed_base_bytes),
   }
+}
+
+/// Records `slot`'s topological `depth` and appends `slot` to `waves[depth]`.
+fn push_wave_slot(depths: &mut [usize], waves: &mut Vec<Vec<usize>>, slot: usize, depth: usize) {
+  if let Some(entry) = depths.get_mut(slot) {
+    *entry = depth;
+  }
+  if waves.len() <= depth {
+    waves.resize_with(depth.saturating_add(1), Vec::new);
+  }
+  if let Some(wave) = waves.get_mut(depth) {
+    wave.push(slot);
+  }
+}
+
+/// Admits one slot plan within `wave_budget` for committed-base fetch/clone fan-out, degrading any
+/// over-budget committed delta (or any `DeltaInBatch` whose predecessor degraded) to `Fallback`.
+fn admit_slot_plan(
+  plan: SlotPlan,
+  admitted: &[SlotPlan],
+  committed_uses: &mut BTreeMap<ContentIdentity, (u64, usize)>,
+  (committed_base_bytes, wave_budget): (&mut u64, u64),
+) -> SlotPlan {
+  match plan {
+    SlotPlan::DeltaCommitted { identity, len } => {
+      let Some(next) = committed_base_bytes.checked_add(len) else {
+        return SlotPlan::Fallback;
+      };
+      if next > wave_budget {
+        return SlotPlan::Fallback;
+      }
+      *committed_base_bytes = next;
+      committed_uses
+        .entry(identity)
+        .and_modify(|(_, uses)| *uses = uses.saturating_add(1))
+        .or_insert((len, 1));
+      SlotPlan::DeltaCommitted { identity, len }
+    }
+    SlotPlan::DeltaInBatch { pred } => {
+      if matches!(admitted.get(pred), Some(SlotPlan::Fallback)) {
+        SlotPlan::Fallback
+      } else {
+        SlotPlan::DeltaInBatch { pred }
+      }
+    }
+    other => other,
+  }
+}
+
+/// Takes a `PendingPrepare` wave from repository `id` after confirming `subversion_records` is
+/// live, returning the framed batch, its budget-bounded topological plan, and execution bounds.
+fn take_pending_wave(
+  state: &mut ShardState,
+  id: RepositoryId,
+) -> Option<(FramedBatch, WavePlan, (usize, usize, u64))> {
+  if state.vcs_stores.subversion_records(id).is_none() {
+    return None;
+  }
+  let has_pending = state
+    .vcs_stores
+    .svn_imports
+    .get(&id)
+    .is_some_and(|importing| matches!(importing.wave, Some(WaveState::PendingPrepare(_))));
+  if !has_pending {
+    return None;
+  }
+  let wave_budget = wave_budget_bytes(state, id);
+  let window = state.vcs_stores.content().map_or(
+    usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX),
+    |store| store.window(),
+  );
+  let (batch, admission) = {
+    let importing = state.vcs_stores.svn_imports.get_mut(&id)?;
+    let Some(WaveState::PendingPrepare(batch)) = importing.wave.take() else {
+      return None;
+    };
+    (batch, importing.admission_bytes)
+  };
+  let importing = state.vcs_stores.svn_imports.get(&id)?;
+  let records = state.vcs_stores.subversion_records(id)?;
+  let plan = plan_waves(
+    records,
+    &batch,
+    importing.importer.loading(),
+    (&importing.open_rev_touched, &importing.open_rev_dir_dirty),
+    wave_budget,
+  );
+  Some((batch, plan, (window, admission, wave_budget)))
 }
 
 /// Prepares a pending [`FramedBatch`] across topological `BulkPool` waves (W13.2-D1).
 async fn prepare_owed_wave(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
-  let taken = crate::state::with_state(|state| {
-    let (batch, admission) = {
-      let importing = state.vcs_stores.svn_imports.get_mut(&id)?;
-      if !matches!(importing.wave, Some(WaveState::PendingPrepare(_))) {
-        return None;
-      }
-      let Some(WaveState::PendingPrepare(batch)) = importing.wave.take() else {
-        return None;
-      };
-      (batch, importing.admission_bytes)
-    };
-    let max_target_bytes = usize::try_from(wave_budget_bytes(state, id)).unwrap_or(usize::MAX);
-    let importing = state.vcs_stores.svn_imports.get(&id)?;
-    let records = state.vcs_stores.subversion_records(id)?;
-    let plan = plan_waves(
-      records,
-      &batch,
-      importing.importer.loading(),
-      &importing.open_rev_touched,
-      &importing.open_rev_dir_dirty,
-    );
-    let window = state.vcs_stores.content().map_or(
-      usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX),
-      |store| store.window(),
-    );
-    Some((batch, plan, (window, admission, max_target_bytes)))
-  })?;
-  let Some((batch, plan, bounds)) = taken else {
+  let taken = crate::state::with_state(|state| take_pending_wave(state, id))?;
+  let Some((batch, plan, (window, admission, wave_budget))) = taken else {
     return Some(Ok(()));
   };
-  let committed = fetch_committed_bases(id, &plan.committed_bases).await?;
-  let (outcomes, parallel_bytes) =
-    execute_topological_waves(batch.texts, &plan, &committed, bounds).await;
+  let committed = fetch_committed_bases(id, &plan.committed_bases, wave_budget).await?;
+  let (outcomes, parallel_bytes) = execute_topological_waves(
+    batch.texts,
+    &plan,
+    committed,
+    (window, admission, wave_budget),
+  )
+  .await;
   let retained_events = batch
     .events
     .iter()
@@ -1540,34 +1669,83 @@ async fn prepare_owed_wave(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
   })
 }
 
-/// Fetches all unique Wave-0 committed bases (from RAM first, else through the node's store).
+/// Fetches all budget-admitted unique Wave-0 committed bases (from RAM first, else through the
+/// node's store), re-verifying actual byte footprints (`bytes.len() * uses`) against `budget` as a
+/// boundary check so fetched + cloned base bytes never exceed `wave_budget_bytes`.
 async fn fetch_committed_bases(
   id: RepositoryId,
-  bases: &[(ContentIdentity, u64)],
-) -> Option<BTreeMap<ContentIdentity, Vec<u8>>> {
+  bases: &[(ContentIdentity, u64, usize)],
+  budget: u64,
+) -> Option<BTreeMap<ContentIdentity, (Vec<u8>, usize)>> {
   let mut found = BTreeMap::new();
+  let mut used_bytes = 0u64;
   let mut missing = Vec::new();
   crate::state::with_state(|state| {
-    for &(identity, len) in bases {
+    for &(identity, len, uses) in bases {
       if let Some(bytes) = base_in_ram(state, id, &identity) {
-        found.insert(identity, bytes);
+        admit_fetched_base(
+          &mut found,
+          (&mut used_bytes, budget),
+          (identity, uses),
+          bytes,
+        );
       } else {
-        missing.push((identity, len));
+        missing.push((identity, len, uses));
       }
     }
   })?;
-  for (identity, len) in missing {
+  for (identity, len, uses) in missing {
     let brought = super::svn_texts::bring_whole(id, identity, len).await;
     crate::state::with_state(|state| {
-      if brought {
-        if let Some(bytes) = base_in_ram(state, id, &identity) {
-          found.insert(identity, bytes);
-        }
-        crate::vcs_store::name_holds::give_back_brought(state, &[identity]);
-      }
+      admit_brought_base(
+        state,
+        id,
+        &mut found,
+        (&mut used_bytes, budget),
+        (identity, uses, brought),
+      );
     })?;
   }
   Some(found)
+}
+
+/// Admits a brought committed base into `found` within `budget` and returns its temporary bring hold.
+fn admit_brought_base(
+  state: &mut ShardState,
+  id: RepositoryId,
+  found: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  (used_bytes, budget): (&mut u64, u64),
+  (identity, uses, brought): (ContentIdentity, usize, bool),
+) {
+  if !brought {
+    return;
+  }
+  if let Some(bytes) = base_in_ram(state, id, &identity) {
+    admit_fetched_base(found, (used_bytes, budget), (identity, uses), bytes);
+  }
+  crate::vcs_store::name_holds::give_back_brought(state, &[identity]);
+}
+
+/// Inserts a fetched committed base into `found` only if its actual fetch + clone footprint fits
+/// inside `budget`; otherwise drops it so dependent slots degrade cleanly to `Fallback`.
+fn admit_fetched_base(
+  found: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  (used_bytes, budget): (&mut u64, u64),
+  (identity, uses): (ContentIdentity, usize),
+  bytes: Vec<u8>,
+) {
+  let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+  let fanout = u64::try_from(uses.max(1)).unwrap_or(u64::MAX);
+  let Some(next) = actual
+    .checked_mul(fanout)
+    .and_then(|footprint| used_bytes.checked_add(footprint))
+  else {
+    return;
+  };
+  if next <= budget {
+    *used_bytes = next;
+    found.insert(identity, (bytes, uses));
+  }
 }
 
 /// One self-contained job dispatched to `BulkPool` inside a topological wave.
@@ -1593,147 +1771,335 @@ enum WaveJob {
   },
 }
 
+/// Mutable state threaded across bounded sub-waves of [`execute_topological_waves`], enforcing ONE
+/// cumulative `wave_budget_bytes` ceiling over base clones and expanded delta targets.
+struct WaveExecState {
+  raw_slots: Vec<Option<RawText>>,
+  outcomes: Vec<Option<texts::TextOutcome>>,
+  committed: BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  parallel_bytes: u64,
+  remaining_target_budget: usize,
+  remaining_base_budget: u64,
+}
+
+/// Whether `plan` is a non-skipped delta that expands into a target buffer.
+fn is_expanding_delta(plan: Option<&SlotPlan>) -> bool {
+  matches!(
+    plan,
+    Some(SlotPlan::DeltaEmpty | SlotPlan::DeltaCommitted { .. } | SlotPlan::DeltaInBatch { .. })
+  )
+}
+
+/// Sums raw bytes of non-skipped `Whole` texts already bounded by framing.
+fn sum_whole_text_bytes(texts: &[RawText], plans: &[SlotPlan]) -> usize {
+  texts
+    .iter()
+    .zip(plans.iter())
+    .filter(|(_, plan)| matches!(plan, SlotPlan::Whole { skipped: false }))
+    .fold(0usize, |acc, (raw, _)| acc.saturating_add(raw.raw.len()))
+}
+
 /// Executes all topological waves in `plan` in wave order (`Wave 0`, `Wave 1`, ..., `Wave K`) via
-/// `crate::bulk_pool::run_batch`, returning per-slot [`texts::TextOutcome`]s and verified byte
-/// count for [`SVN_IMPORT_PARALLEL_BYTES`].
+/// bounded `O(workers)` sub-waves on `crate::bulk_pool::run_batch`, keeping cumulative base clones
+/// and cumulative expanded target bytes strictly within `wave_budget`.
 async fn execute_topological_waves(
   texts: Vec<RawText>,
   plan: &WavePlan,
-  committed: &BTreeMap<ContentIdentity, Vec<u8>>,
-  (window, admission, max_target_bytes): (usize, usize, usize),
+  committed: BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  (window, admission, wave_budget): (usize, usize, u64),
 ) -> (Vec<Option<texts::TextOutcome>>, u64) {
   let count = texts.len();
-  let mut raw_slots: Vec<Option<RawText>> = texts.into_iter().map(Some).collect();
-  let mut outcomes: Vec<Option<texts::TextOutcome>> = (0..count).map(|_| None).collect();
-  let mut parallel_bytes = 0u64;
-  for wave in &plan.waves {
-    let mut jobs = Vec::with_capacity(wave.len());
-    for &slot in wave {
-      build_wave_job(
-        slot,
-        &mut raw_slots,
-        &plan.plans,
-        committed,
-        &mut outcomes,
-        &mut jobs,
-      );
-    }
-    if jobs.is_empty() {
-      continue;
-    }
-    let results = crate::bulk_pool::run_batch(jobs, move |job| match job {
-      WaveJob::Whole {
-        slot,
-        raw,
-        expected,
-        skipped,
-      } => (slot, texts::hash_whole_text(raw, expected, window, skipped)),
-      WaveJob::Delta {
-        slot,
-        raw,
-        base,
-        expected,
-        skipped,
-      } => (
-        slot,
-        texts::apply_and_hash_delta(
-          raw,
-          &base,
-          expected,
-          (window, admission, max_target_bytes),
-          skipped,
-        ),
-      ),
-    })
+  let whole_bytes = sum_whole_text_bytes(&texts, &plan.plans);
+  let wave_budget_usize = usize::try_from(wave_budget).unwrap_or(usize::MAX);
+  let mut exec = WaveExecState {
+    raw_slots: texts.into_iter().map(Some).collect(),
+    outcomes: (0..count).map(|_| None).collect(),
+    committed,
+    parallel_bytes: 0,
+    remaining_target_budget: wave_budget_usize.saturating_sub(whole_bytes),
+    remaining_base_budget: plan.remaining_base_budget,
+  };
+  let subwave_width = crate::bulk_pool::worker_count().max(1);
+  for (depth, wave) in plan.waves.iter().enumerate() {
+    run_topological_depth(
+      &mut exec,
+      wave,
+      &plan.plans,
+      (window, admission, subwave_width),
+    )
     .await;
-    for (slot, outcome) in results {
-      if let texts::TextOutcome::Ready { size, .. } = &outcome {
-        parallel_bytes = parallel_bytes.saturating_add(*size);
-      }
-      if let Some(entry) = outcomes.get_mut(slot) {
-        *entry = Some(outcome);
-      }
+    if depth == 0 {
+      exec.committed.clear();
     }
   }
-  (outcomes, parallel_bytes)
+  (exec.outcomes, exec.parallel_bytes)
+}
+
+/// Runs one topological depth layer, chunking expanding delta slots into `O(workers)` sub-waves so
+/// every delta receives an exact cumulative share `remaining_target_budget / delta_slots` without
+/// adding extra `run_batch` round-trips for whole-text or small-delta waves.
+async fn run_topological_depth(
+  exec: &mut WaveExecState,
+  wave: &[usize],
+  plans: &[SlotPlan],
+  (window, admission, subwave_width): (usize, usize, usize),
+) {
+  let mut non_expanding = Vec::new();
+  let mut expanding = Vec::new();
+  for &slot in wave {
+    if is_expanding_delta(plans.get(slot)) {
+      expanding.push(slot);
+    } else {
+      non_expanding.push(slot);
+    }
+  }
+  if expanding.len() <= subwave_width {
+    run_subwave(exec, wave, plans, (window, admission)).await;
+    return;
+  }
+  if !non_expanding.is_empty() {
+    run_subwave(exec, &non_expanding, plans, (window, admission)).await;
+  }
+  for chunk in expanding.chunks(subwave_width) {
+    run_subwave(exec, chunk, plans, (window, admission)).await;
+  }
+}
+
+/// Builds and dispatches one bounded sub-wave to `BulkPool`, capping each active delta slot at
+/// `remaining_target_budget / delta_jobs` and deducting actual expanded bytes on return.
+async fn run_subwave(
+  exec: &mut WaveExecState,
+  slots: &[usize],
+  plans: &[SlotPlan],
+  (window, admission): (usize, usize),
+) {
+  let mut jobs = Vec::with_capacity(slots.len());
+  for &slot in slots {
+    build_wave_job(slot, exec, plans, &mut jobs);
+  }
+  if jobs.is_empty() {
+    return;
+  }
+  let delta_jobs = jobs
+    .iter()
+    .filter(|job| matches!(job, WaveJob::Delta { skipped: false, .. }))
+    .count();
+  let per_slot_cap = exec
+    .remaining_target_budget
+    .checked_div(delta_jobs)
+    .unwrap_or(0);
+  let results = crate::bulk_pool::run_batch(jobs, move |job| {
+    run_wave_job(job, window, admission, per_slot_cap)
+  })
+  .await;
+  settle_subwave_results(exec, plans, results);
+}
+
+/// Runs one [`WaveJob`] on a `BulkPool` worker under `per_slot_cap`.
+fn run_wave_job(
+  job: WaveJob,
+  window: usize,
+  admission: usize,
+  per_slot_cap: usize,
+) -> (usize, texts::TextOutcome) {
+  match job {
+    WaveJob::Whole {
+      slot,
+      raw,
+      expected,
+      skipped,
+    } => (slot, texts::hash_whole_text(raw, expected, window, skipped)),
+    WaveJob::Delta {
+      slot,
+      raw,
+      base,
+      expected,
+      skipped,
+    } => (
+      slot,
+      texts::apply_and_hash_delta(
+        raw,
+        &base,
+        expected,
+        (window, admission, per_slot_cap),
+        skipped,
+      ),
+    ),
+  }
+}
+
+/// Stores sub-wave outcomes, updates `parallel_bytes`, and deducts actual expanded delta target
+/// bytes from `exec.remaining_target_budget`.
+fn settle_subwave_results(
+  exec: &mut WaveExecState,
+  plans: &[SlotPlan],
+  results: Vec<(usize, texts::TextOutcome)>,
+) {
+  for (slot, outcome) in results {
+    if let texts::TextOutcome::Ready { size, .. } = &outcome {
+      exec.parallel_bytes = exec.parallel_bytes.saturating_add(*size);
+      if is_expanding_delta(plans.get(slot)) {
+        let spent = usize::try_from(*size).unwrap_or(usize::MAX);
+        exec.remaining_target_budget = exec.remaining_target_budget.saturating_sub(spent);
+      }
+    }
+    if let Some(entry) = exec.outcomes.get_mut(slot) {
+      *entry = Some(outcome);
+    }
+  }
 }
 
 /// Builds one [`WaveJob`] for `slot` or fills its immediate outcome (`Incomplete`, `Fallback`, or
 /// `SkippedAfterError`).
 fn build_wave_job(
   slot: usize,
-  raw_slots: &mut [Option<RawText>],
+  exec: &mut WaveExecState,
   plans: &[SlotPlan],
-  committed: &BTreeMap<ContentIdentity, Vec<u8>>,
-  outcomes: &mut [Option<texts::TextOutcome>],
   jobs: &mut Vec<WaveJob>,
 ) {
-  let Some(raw) = raw_slots.get_mut(slot).and_then(Option::take) else {
+  let Some(raw) = exec.raw_slots.get_mut(slot).and_then(Option::take) else {
     return;
   };
   let expected = (raw.section.md5, raw.section.sha1);
-  let immediate = match plans.get(slot) {
-    Some(SlotPlan::Whole { skipped }) => {
-      jobs.push(WaveJob::Whole {
-        slot,
-        raw: raw.raw,
-        expected,
-        skipped: *skipped,
-      });
-      return;
-    }
-    Some(SlotPlan::SkippedDelta) => {
-      jobs.push(WaveJob::Delta {
-        slot,
-        raw: raw.raw,
-        base: Vec::new(),
-        expected,
-        skipped: true,
-      });
-      return;
-    }
+  let built = match plans.get(slot) {
+    Some(SlotPlan::Whole { skipped }) => Ok(WaveJob::Whole {
+      slot,
+      raw: raw.raw,
+      expected,
+      skipped: *skipped,
+    }),
+    Some(SlotPlan::SkippedDelta) => Ok(WaveJob::Delta {
+      slot,
+      raw: raw.raw,
+      base: Vec::new(),
+      expected,
+      skipped: true,
+    }),
     Some(SlotPlan::DeltaEmpty) => {
-      jobs.push(WaveJob::Delta {
+      build_empty_delta_job((slot, raw.raw, expected), exec.remaining_target_budget)
+    }
+    Some(SlotPlan::DeltaCommitted { identity, .. }) => build_committed_delta_job(
+      (slot, raw.raw, expected),
+      identity,
+      &mut exec.committed,
+      exec.remaining_target_budget,
+    ),
+    Some(SlotPlan::DeltaInBatch { pred }) => build_in_batch_delta_job(
+      (slot, raw.raw, expected),
+      *pred,
+      &exec.outcomes,
+      (
+        &mut exec.remaining_base_budget,
+        exec.remaining_target_budget,
+      ),
+    ),
+    Some(SlotPlan::Incomplete(err)) => Err(texts::TextOutcome::StreamError(*err)),
+    Some(SlotPlan::Fallback) | None => Err(texts::TextOutcome::Fallback(raw.raw)),
+  };
+  match built {
+    Ok(job) => jobs.push(job),
+    Err(immediate) => {
+      if let Some(entry) = exec.outcomes.get_mut(slot) {
+        *entry = Some(immediate);
+      }
+    }
+  }
+}
+
+/// Builds an empty-base delta job if cumulative target budget remains, else degrades to `Fallback`.
+fn build_empty_delta_job(
+  (slot, raw, expected): (usize, Vec<u8>, (Option<Md5>, Option<Sha1>)),
+  remaining_target_budget: usize,
+) -> Result<WaveJob, texts::TextOutcome> {
+  if remaining_target_budget == 0 {
+    return Err(texts::TextOutcome::Fallback(raw));
+  }
+  Ok(WaveJob::Delta {
+    slot,
+    raw,
+    base: Vec::new(),
+    expected,
+    skipped: false,
+  })
+}
+
+/// Takes or clones a pre-fetched Wave-0 committed base (moving on the last use to avoid copying),
+/// degrading cleanly to `Fallback` if absent or when `remaining_target_budget == 0`.
+fn build_committed_delta_job(
+  (slot, raw, expected): (usize, Vec<u8>, (Option<Md5>, Option<Sha1>)),
+  identity: &ContentIdentity,
+  committed: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  remaining_target_budget: usize,
+) -> Result<WaveJob, texts::TextOutcome> {
+  if remaining_target_budget == 0 {
+    drop_committed_use(committed, identity);
+    return Err(texts::TextOutcome::Fallback(raw));
+  }
+  let Some(base) = take_or_clone_committed(committed, identity) else {
+    return Err(texts::TextOutcome::Fallback(raw));
+  };
+  Ok(WaveJob::Delta {
+    slot,
+    raw,
+    base,
+    expected,
+    skipped: false,
+  })
+}
+
+/// Decrements a committed base's remaining use count, freeing its buffer when the last use drops.
+fn drop_committed_use(
+  committed: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  identity: &ContentIdentity,
+) {
+  let remove = committed.get_mut(identity).is_some_and(|entry| {
+    entry.1 = entry.1.saturating_sub(1);
+    entry.1 == 0
+  });
+  if remove {
+    committed.remove(identity);
+  }
+}
+
+/// Moves `identity`'s buffer out of `committed` on its final use, or clones it while later Wave-0
+/// slots still reference it.
+fn take_or_clone_committed(
+  committed: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
+  identity: &ContentIdentity,
+) -> Option<Vec<u8>> {
+  let entry = committed.get_mut(identity)?;
+  if entry.1 <= 1 {
+    return committed.remove(identity).map(|(bytes, _)| bytes);
+  }
+  entry.1 = entry.1.saturating_sub(1);
+  Some(entry.0.clone())
+}
+
+/// Clones a Wave `< k` predecessor's verified bytes if both base-clone and target budgets allow,
+/// else degrades cleanly to `Fallback` or `SkippedAfterError`.
+fn build_in_batch_delta_job(
+  (slot, raw, expected): (usize, Vec<u8>, (Option<Md5>, Option<Sha1>)),
+  pred: usize,
+  outcomes: &[Option<texts::TextOutcome>],
+  (remaining_base_budget, remaining_target_budget): (&mut u64, usize),
+) -> Result<WaveJob, texts::TextOutcome> {
+  match outcomes.get(pred).and_then(Option::as_ref) {
+    Some(texts::TextOutcome::Ready { data, .. }) => {
+      let base_len = data.len();
+      if remaining_target_budget == 0 || base_len > *remaining_base_budget {
+        return Err(texts::TextOutcome::Fallback(raw));
+      }
+      *remaining_base_budget = remaining_base_budget.saturating_sub(base_len);
+      Ok(WaveJob::Delta {
         slot,
-        raw: raw.raw,
-        base: Vec::new(),
+        raw,
+        base: data.clone_bytes(),
         expected,
         skipped: false,
-      });
-      return;
+      })
     }
-    Some(SlotPlan::DeltaCommitted { identity, .. }) => match committed.get(identity) {
-      Some(base) => {
-        jobs.push(WaveJob::Delta {
-          slot,
-          raw: raw.raw,
-          base: base.clone(),
-          expected,
-          skipped: false,
-        });
-        return;
-      }
-      None => texts::TextOutcome::Fallback(raw.raw),
-    },
-    Some(SlotPlan::DeltaInBatch { pred }) => match outcomes.get(*pred).and_then(Option::as_ref) {
-      Some(texts::TextOutcome::Ready { data, .. }) => {
-        jobs.push(WaveJob::Delta {
-          slot,
-          raw: raw.raw,
-          base: data.clone_bytes(),
-          expected,
-          skipped: false,
-        });
-        return;
-      }
-      Some(texts::TextOutcome::Fallback(_)) => texts::TextOutcome::Fallback(raw.raw),
-      _ => texts::TextOutcome::SkippedAfterError,
-    },
-    Some(SlotPlan::Incomplete(err)) => texts::TextOutcome::StreamError(*err),
-    Some(SlotPlan::Fallback) | None => texts::TextOutcome::Fallback(raw.raw),
-  };
-  if let Some(entry) = outcomes.get_mut(slot) {
-    *entry = Some(immediate);
+    Some(texts::TextOutcome::Fallback(_)) => Err(texts::TextOutcome::Fallback(raw)),
+    _ => Err(texts::TextOutcome::SkippedAfterError),
   }
 }
 
@@ -1853,8 +2219,7 @@ fn apply_replayed_event(
       apply_simple_replayed((records, store), importing, Event::Uuid(uuid), spent)
     }
     FramedEvent::Revision(header) => {
-      importing.open_rev_touched.clear();
-      importing.open_rev_dir_dirty.clear();
+      importing.clear_open_rev_tracking();
       apply_simple_replayed((records, store), importing, Event::Revision(header), spent)
     }
     FramedEvent::Node { header, text_slot } => apply_replayed_node(
@@ -1949,7 +2314,7 @@ fn apply_replayed_node(
   spent: &mut dyn FnMut() -> bool,
 ) -> Result<Option<ReplayStep>, MigrationRefusal> {
   if !importing.importer.is_skipping() {
-    track_open_rev_mutation(importing, &header);
+    track_open_rev_mutation(records, importing, &header);
   }
   let has_props = header.properties.is_some();
   let path_for_err = Importer::canonicalize_path(&header.path).unwrap_or_default();
@@ -1971,7 +2336,6 @@ fn apply_replayed_node(
       spent,
     )?;
   }
-  drop(sink);
   if is_fallback {
     let raw = text_slot
       .and_then(|slot| replaying.outcomes.get_mut(slot).and_then(Option::take))
@@ -2010,20 +2374,52 @@ fn apply_replayed_node(
 /// Records paths/dirs structurally mutated in the currently open revision so subsequent waves of
 /// the same or later revisions never mis-resolve an intra-revision delta base. Property-only
 /// `NodeAction::Change` on a directory (e.g. root `svn:mergeinfo`) leaves child texts untouched and
-/// is excluded from `open_rev_dir_dirty`.
-fn track_open_rev_mutation(importing: &mut Importing, header: &NodeHeader) {
+/// is excluded from `open_rev_dir_dirty`. For `Delete`/`Replace` without a `Directory` kind,
+/// consults `records.index().node(&path, records.youngest())` so committed file deletes stay out of
+/// `open_rev_dir_dirty`.
+fn track_open_rev_mutation(
+  records: &slates_svn::migration::Repository,
+  importing: &mut Importing,
+  header: &NodeHeader,
+) {
   let Some(path) = Importer::canonicalize_path(&header.path) else {
     return;
   };
   if header.action == NodeAction::Change && header.kind == Some(NodeKind::Directory) {
     return;
   }
-  if matches!(header.action, NodeAction::Delete | NodeAction::Replace)
-    || (header.action == NodeAction::Add && header.kind == Some(NodeKind::Directory))
-  {
-    importing.open_rev_dir_dirty.push(path.clone());
+  if is_dir_structural_mutation(records, &path, header) {
+    importing.record_open_rev_dir_dirty(path.clone());
   }
-  importing.open_rev_touched.insert(path);
+  importing.record_open_rev_touched(path);
+}
+
+/// Whether `header` at `path` may structurally affect descendants beneath `path`.
+fn is_dir_structural_mutation(
+  records: &slates_svn::migration::Repository,
+  path: &str,
+  header: &NodeHeader,
+) -> bool {
+  if header.kind == Some(NodeKind::Directory) {
+    return matches!(
+      header.action,
+      NodeAction::Add | NodeAction::Replace | NodeAction::Delete
+    );
+  }
+  if !matches!(header.action, NodeAction::Delete | NodeAction::Replace) {
+    return false;
+  }
+  match records.index().node(path, records.youngest()) {
+    Ok(Some(node)) => node.kind() == NodeKind::Directory,
+    Ok(None) => false,
+    Err(_) => true,
+  }
+}
+
+/// Retained heap bytes for one tracked intra-revision path string (`size_of::<String>() + len`).
+fn string_retained_bytes(path: &str) -> u64 {
+  let total = core::mem::size_of::<String>().saturating_add(path.len());
+  u64::try_from(total).unwrap_or(u64::MAX)
 }
 
 /// Admits one pre-verified [`texts::TextOutcome`] into `ContentStore` via
@@ -2426,7 +2822,7 @@ fn open_huge_header(
     })?);
   }
   if !importing.importer.is_skipping() {
-    track_open_rev_mutation(importing, &header);
+    track_open_rev_mutation(records, importing, &header);
   }
   let sink = texts::InStore::new(&mut importing.texts, store);
   let _ = importing
@@ -2480,7 +2876,6 @@ fn read_huge_event(
       return Err(importer.record_refusal(MigrationRefusal::Stream(DumpError::Truncated)));
     }
   };
-  drop(sink);
   importing.consume(consumed);
   Ok(outcome)
 }
@@ -2658,14 +3053,38 @@ impl Importing {
     self.buffer.drain(..consumed);
   }
 
-  /// The bytes the import holds outside the records: its buffer, its framed/replaying wave, and
-  /// the open revision's properties, texts and new contents.
+  /// Records `path` in `open_rev_touched` and accounts its retained bytes if newly inserted.
+  fn record_open_rev_touched(&mut self, path: String) {
+    let bytes = string_retained_bytes(&path);
+    if self.open_rev_touched.insert(path) {
+      self.open_rev_bytes = self.open_rev_bytes.saturating_add(bytes);
+    }
+  }
+
+  /// Records `path` in `open_rev_dir_dirty` and accounts its retained bytes if newly inserted.
+  fn record_open_rev_dir_dirty(&mut self, path: String) {
+    let bytes = string_retained_bytes(&path);
+    if self.open_rev_dir_dirty.insert(path) {
+      self.open_rev_bytes = self.open_rev_bytes.saturating_add(bytes);
+    }
+  }
+
+  /// Clears intra-revision mutation tracking when a new revision starts replaying.
+  fn clear_open_rev_tracking(&mut self) {
+    self.open_rev_touched.clear();
+    self.open_rev_dir_dirty.clear();
+    self.open_rev_bytes = 0;
+  }
+
+  /// The bytes the import holds outside the records: its buffer, its framed/replaying wave,
+  /// tracked open-revision dirty paths, and the open revision's properties, texts and new contents.
   fn holding(&self) -> u64 {
     u64::try_from(self.buffer.len())
       .unwrap_or(u64::MAX)
       .saturating_add(self.importer.holding())
       .saturating_add(self.staging.as_ref().map_or(0, Staging::held))
       .saturating_add(self.wave.as_ref().map_or(0, WaveState::retained_bytes))
+      .saturating_add(self.open_rev_bytes)
   }
 }
 
@@ -4347,6 +4766,576 @@ mod w13_2_d1_tests {
         Ok(1),
         "tight-budget (< 2 * window) import must succeed via StreamingHuge"
       );
+    });
+  }
+
+  /// Appends a minimal empty-revprop revision header (`Content-length: 0`) so many revisions pack
+  /// into a single framed wave for cumulative wave-budget stress tests.
+  fn push_bare_rev(dump: &mut Vec<u8>, rev: u64) {
+    dump.extend_from_slice(format!("Revision-number: {rev}\nContent-length: 0\n\n\n").as_bytes());
+  }
+
+  /// Builds a tiny (~18 B) RLE svndiff v0 delta expanding from empty base to `target_len` copies of
+  /// `fill`.
+  fn rle_single_window_delta(target_len: u64, fill: u8) -> Vec<u8> {
+    let mut enc = Encoder::new(Version::Zero);
+    let mut delta = enc.header().to_vec();
+    let win = Window {
+      source_offset: 0,
+      source_len: 0,
+      target_len,
+      instructions: vec![
+        Instruction::New { length: 1 },
+        Instruction::Target {
+          offset: 0,
+          length: target_len - 1,
+        },
+      ],
+      new_data: vec![fill],
+    };
+    enc
+      .window(&win, Compression::Stored, &mut delta)
+      .expect("encode single rle window");
+    delta
+  }
+
+  /// Builds a format-3 dump with `slots` revisions, each adding a file via an ~18 B RLE svndiff
+  /// delta expanding to `slot_bytes` (so `slots * slot_bytes` vastly exceeds `wave_budget_bytes`
+  /// while raw framed bytes fit inside 1-2 waves).
+  fn multi_slot_rle_bomb_dump(slots: usize, slot_bytes: u64) -> Vec<u8> {
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d401\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    let target_len = usize::try_from(slot_bytes).expect("slot bytes");
+    for idx in 0..slots {
+      let rev = u64::try_from(idx + 1).expect("rev");
+      let fill = b'A' + u8::try_from(idx % 26).expect("byte");
+      let delta = rle_single_window_delta(slot_bytes, fill);
+      let expanded = vec![fill; target_len];
+      let (md5, sha1) = checksum_hex(&expanded);
+      push_bare_rev(&mut dump, rev);
+      push_text_node(
+        &mut dump,
+        (&format!("b{idx:03}.bin"), "add", None),
+        (true, None),
+        (&md5, &sha1, &delta),
+      );
+    }
+    dump
+  }
+
+  /// Builds a single-revision format-3 dump with `slots` files, each an ~18 B RLE svndiff delta
+  /// expanding to `slot_bytes` (uniform `'A'` when `distinct == 1` so `ContentStore` deduplicates
+  /// to one 32 KiB object while un-capped wave expansion would retain `slots * slot_bytes`, or
+  /// cycling `distinct` byte fills so unique content exceeds `256 KiB`).
+  fn single_rev_multi_slot_rle_bomb_dump(
+    slots: usize,
+    slot_bytes: u64,
+    distinct: usize,
+  ) -> Vec<u8> {
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d404\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    push_bare_rev(&mut dump, 1);
+    let target_len = usize::try_from(slot_bytes).expect("slot bytes");
+    for idx in 0..slots {
+      let fill = b'A' + u8::try_from(idx % distinct.max(1)).expect("byte");
+      let delta = rle_single_window_delta(slot_bytes, fill);
+      let expanded = vec![fill; target_len];
+      let (md5, sha1) = checksum_hex(&expanded);
+      push_text_node(
+        &mut dump,
+        (&format!("s{idx:03}.bin"), "add", None),
+        (true, None),
+        (&md5, &sha1, &delta),
+      );
+    }
+    dump
+  }
+
+  /// Runs a 70-slot RLE bomb import under `TEXTS_BOUND = 64 KiB` (`wave_budget = 32 KiB`),
+  /// asserting full import, strictly bounded cumulative `SVN_IMPORT_PARALLEL_BYTES`, and exact
+  /// `Standalone` oracle parity.
+  async fn assert_multi_slot_rle_bomb(
+    name: &str,
+    dump: &[u8],
+    expected_youngest: u64,
+    max_parallel_bytes: u64,
+    oracle: &(u64, Vec<u8>),
+  ) {
+    let _bound = TextsBoundGuard::set(64 << 10);
+    let before = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    });
+    let (repo, _) = subversion(name).await;
+    let (loaded, _) = imported(repo, dump).await;
+    assert_eq!(
+      loaded.map(|l| l.youngest),
+      Ok(expected_youngest),
+      "70-slot RLE expansion bomb must import cleanly under 64 KiB TEXTS_BOUND ({name})"
+    );
+    let delta = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    })
+    .saturating_sub(before);
+    assert!(
+      delta <= max_parallel_bytes,
+      "cumulative parallel expanded bytes must stay <= {max_parallel_bytes}, got {delta} ({name})"
+    );
+    let exported = history(repo).await.expect("rle bomb export");
+    assert_eq!(
+      &exported, oracle,
+      "RLE bomb export must match oracle ({name})"
+    );
+  }
+
+  /// Asserts a 70-slot uniform RLE bomb (`2.24 MiB` total expanded bytes, deduplicating to 32 KiB
+  /// in `ContentStore`) under pinched `TEXTS_BOUND = 64 KiB` (`wave_budget = 32 KiB`) AND
+  /// `admittable = 256 KiB` bounds off-shard expansion strictly `<= 32 KiB`, imports cleanly
+  /// (`youngest == 1`), and matches the `Standalone` oracle byte-for-byte.
+  async fn assert_pinched_uniform_rle_bomb_imports_bounded(
+    name: &str,
+    dump: &[u8],
+    oracle: &(u64, Vec<u8>),
+  ) {
+    let _bound = TextsBoundGuard::set(64 << 10);
+    let _pinch = RetentionPinchGuard::leave_room(256 << 10);
+    let before = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    });
+    let (repo, _) = subversion(name).await;
+    let (loaded, _) = imported(repo, dump).await;
+    assert_eq!(
+      loaded.map(|l| l.youngest),
+      Ok(1),
+      "70-slot uniform RLE bomb must stream cleanly under pinched 256 KiB budget ({name})"
+    );
+    let delta = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    })
+    .saturating_sub(before);
+    assert!(
+      delta <= (32 << 10),
+      "pinched 70-slot RLE bomb must keep off-shard expansion <= 32 KiB, got {delta} ({name})"
+    );
+    let exported = history(repo).await.expect("pinched rle bomb export");
+    assert_eq!(
+      &exported, oracle,
+      "pinched RLE bomb export must match oracle ({name})"
+    );
+  }
+
+  /// Asserts a 70-slot distinct RLE bomb (`832 KiB` unique content > `256 KiB` pinched budget)
+  /// refuses cleanly with `LoadFailed::Budget` while keeping off-shard expansion `<= 32 KiB`.
+  async fn assert_pinched_distinct_rle_bomb_refuses_bounded(name: &str, dump: &[u8]) {
+    let _bound = TextsBoundGuard::set(64 << 10);
+    let _pinch = RetentionPinchGuard::leave_room(256 << 10);
+    let before = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    });
+    let (repo, _) = subversion(name).await;
+    let err = imported(repo, dump).await.0.unwrap_err();
+    assert!(
+      matches!(err, LoadFailed::Budget { .. }),
+      "832 KiB unique single-rev RLE bomb under 256 KiB must refuse Budget, got {err:?} ({name})"
+    );
+    let delta = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    })
+    .saturating_sub(before);
+    assert!(
+      delta <= (32 << 10),
+      "pinched distinct RLE bomb must keep off-shard expansion <= 32 KiB, got {delta} ({name})"
+    );
+  }
+
+  /// W13.2-D1 R2 P1: Do: import 70 RLE delta slots each expanding ~18 B -> 32 KiB (`2.24 MiB` total
+  /// expanded bytes) under pinched `TEXTS_BOUND = 64 KiB` (`wave_budget = 32 KiB`) and
+  /// `admittable = 256 KiB` (both uniform-content 1-rev bomb that deduplicates cleanly under
+  /// `256 KiB` only when wave expansion stays `<= 32 KiB`, and distinct-content 1-rev bomb that
+  /// refuses `LoadFailed::Budget` while capping off-shard expansion `<= 32 KiB`), plus 70 distinct
+  /// RLE slots across 70 revisions, on both live `BulkPool` and 0-worker inline fallback. Expect:
+  /// cumulative wave ceiling holds strictly `<= wave_budget` per wave (never `2.24 MiB`) and every
+  /// valid import matches the independent `Standalone` oracle byte-for-byte.
+  #[test]
+  fn w13_2_d1_r2_p1_multi_slot_rle_expansion_bomb_stays_within_wave_ceiling() {
+    let uniform_dump = single_rev_multi_slot_rle_bomb_dump(70, 32 << 10, 1);
+    let uniform_oracle = serial_oracle_export(&uniform_dump);
+    let distinct_dump = single_rev_multi_slot_rle_bomb_dump(70, 32 << 10, 26);
+    let multi_rev_dump = multi_slot_rle_bomb_dump(70, 32 << 10);
+    let multi_rev_oracle = serial_oracle_export(&multi_rev_dump);
+
+    // Run pinched distinct refusal on isolated shards first (zero deferred-free noise).
+    let distinct_par = distinct_dump.clone();
+    stored(move || async move {
+      assert_pinched_distinct_rle_bomb_refuses_bounded("w13-r2-rle-distinct-par", &distinct_par)
+        .await;
+    });
+    stored(move || async move {
+      let _inline = crate::bulk_pool::TestInlineGuard::disable();
+      assert_pinched_distinct_rle_bomb_refuses_bounded(
+        "w13-r2-rle-distinct-inline",
+        &distinct_dump,
+      )
+      .await;
+    });
+
+    stored(move || async move {
+      assert_pinched_uniform_rle_bomb_imports_bounded(
+        "w13-r2-rle-70-uniform-par",
+        &uniform_dump,
+        &uniform_oracle,
+      )
+      .await;
+      assert_multi_slot_rle_bomb(
+        "w13-r2-rle-70-par",
+        &multi_rev_dump,
+        70,
+        64 << 10,
+        &multi_rev_oracle,
+      )
+      .await;
+      {
+        let _inline = crate::bulk_pool::TestInlineGuard::disable();
+        assert_pinched_uniform_rle_bomb_imports_bounded(
+          "w13-r2-rle-70-uniform-inline",
+          &uniform_dump,
+          &uniform_oracle,
+        )
+        .await;
+        assert_multi_slot_rle_bomb(
+          "w13-r2-rle-70-inline",
+          &multi_rev_dump,
+          70,
+          64 << 10,
+          &multi_rev_oracle,
+        )
+        .await;
+      }
+    });
+  }
+
+  /// Builds `(prefix_rev1, full_dump)` where Rev 1 adds `base.bin` of `base_len` bytes and
+  /// Revs `2..=fanout+1` each `add` with `copyfrom-rev: 1, copyfrom-path: base.bin` plus a tiny
+  /// svndiff v0 delta copying `copy_len` bytes from `base.bin` and appending a 16-byte unique tag.
+  fn fanout_delta_dumps(base_len: usize, copy_len: usize, fanout: usize) -> (Vec<u8>, Vec<u8>) {
+    let base: Vec<u8> = (0..base_len)
+      .map(|i| u8::try_from((i * 31 + 7) & 0xFF).expect("byte"))
+      .collect();
+    let (base_m, base_s) = checksum_hex(&base);
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d402\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    push_rev(&mut dump, 1);
+    push_text_node(
+      &mut dump,
+      ("base.bin", "add", None),
+      (false, None),
+      (&base_m, &base_s, &base),
+    );
+    let prefix = dump.clone();
+
+    let copy_u64 = u64::try_from(copy_len).expect("copy len");
+    for idx in 0..fanout {
+      let rev = u64::try_from(idx + 2).expect("rev");
+      let suffix = format!("_fanout_tag_{idx:04}");
+      let mut target = base[..copy_len].to_vec();
+      target.extend_from_slice(suffix.as_bytes());
+      let mut enc = Encoder::new(Version::Zero);
+      let mut delta = enc.header().to_vec();
+      let win = Window {
+        source_offset: 0,
+        source_len: copy_u64,
+        target_len: copy_u64 + u64::try_from(suffix.len()).expect("suffix len"),
+        instructions: vec![
+          Instruction::Source {
+            offset: 0,
+            length: copy_u64,
+          },
+          Instruction::New {
+            length: u64::try_from(suffix.len()).expect("suffix len"),
+          },
+        ],
+        new_data: suffix.into_bytes(),
+      };
+      enc
+        .window(&win, Compression::Stored, &mut delta)
+        .expect("encode fanout window");
+      let (tm, ts) = checksum_hex(&target);
+      push_bare_rev(&mut dump, rev);
+      push_text_node(
+        &mut dump,
+        (&format!("c{idx:03}.bin"), "add", Some((1, "base.bin"))),
+        (true, Some(&base_m)),
+        (&tm, &ts, &delta),
+      );
+    }
+    (prefix, dump)
+  }
+
+  /// Verifies `finalize_wave_plan` bounds 1,000-slot committed-base fan-out (both an oversized
+  /// 10 MiB base -> 0 fetched and a 4 KiB base -> 8 slots admitted / 992 degraded under 32 KiB).
+  fn assert_finalize_wave_plan_bounds_fanout() {
+    let huge_id = [0xAB; 32];
+    let huge_plan = super::finalize_wave_plan(
+      (0..1_000)
+        .map(|_| {
+          Some(super::SlotPlan::DeltaCommitted {
+            identity: huge_id,
+            len: 10 << 20,
+          })
+        })
+        .collect(),
+      32 << 10,
+    );
+    assert!(huge_plan.committed_bases.is_empty());
+    assert!(
+      huge_plan
+        .plans
+        .iter()
+        .all(|p| matches!(p, super::SlotPlan::Fallback))
+    );
+
+    let small_id = [0xCD; 32];
+    let fanout_plan = super::finalize_wave_plan(
+      (0..1_000)
+        .map(|_| {
+          Some(super::SlotPlan::DeltaCommitted {
+            identity: small_id,
+            len: 4 << 10,
+          })
+        })
+        .collect(),
+      32 << 10,
+    );
+    assert_eq!(fanout_plan.committed_bases, vec![(small_id, 4 << 10, 8)]);
+    assert_eq!(fanout_plan.remaining_base_budget, 0);
+    let fallback_count = fanout_plan
+      .plans
+      .iter()
+      .filter(|p| matches!(p, super::SlotPlan::Fallback))
+      .count();
+    assert_eq!(fallback_count, 992);
+  }
+
+  /// Imports `prefix` (committing `base.bin`), then resumes `full` (Revs `2..=expected_last`)
+  /// under `TEXTS_BOUND = 64 KiB` (`wave_budget = 32 KiB`), asserting `SVN_IMPORT_PARALLEL_BYTES`
+  /// stays inside `[min_parallel, max_parallel]` and export matches `oracle`.
+  async fn assert_committed_fanout_regime(
+    name: &str,
+    (prefix, full): (&[u8], &[u8]),
+    expected_last: u64,
+    (min_parallel, max_parallel): (u64, u64),
+    oracle: &(u64, Vec<u8>),
+  ) {
+    let (repo, _) = subversion(name).await;
+    assert_eq!(imported(repo, prefix).await.0.map(|l| l.youngest), Ok(1));
+
+    let _bound = TextsBoundGuard::set(64 << 10);
+    let before = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    });
+    let (loaded, _) = imported(repo, full).await;
+    assert_eq!(
+      loaded.map(|l| l.youngest),
+      Ok(expected_last),
+      "committed-base fan-out must import every revision cleanly ({name})"
+    );
+    let delta = on(|state| {
+      state
+        .refusals
+        .get(SVN_IMPORT_PARALLEL_BYTES)
+        .copied()
+        .unwrap_or(0)
+    })
+    .saturating_sub(before);
+    assert!(
+      (min_parallel..=max_parallel).contains(&delta),
+      "parallel bytes {delta} outside [{min_parallel}, {max_parallel}] ({name})"
+    );
+    let exported = history(repo).await.expect("fanout export");
+    assert_eq!(
+      &exported, oracle,
+      "fanout export must match oracle ({name})"
+    );
+  }
+
+  /// W13.2-D1 R2 P1: Do: verify `finalize_wave_plan` bounds 1,000-slot committed-base fan-out, then
+  /// run three end-to-end base fan-out regimes under `TEXTS_BOUND = 64 KiB` (`wave_budget = 32 KiB`):
+  /// (a) 40 `copyfrom`+delta slots targeting a committed 48 KiB base (`> wave_budget`); (b) 40
+  /// `copyfrom`+delta slots targeting a committed 6 KiB base in one wave; (c) 30 intra-batch
+  /// `DeltaInBatch` `copyfrom`+delta slots targeting a 4 KiB Wave-0 base in one wave. Expect:
+  /// (a) 0 parallel bytes, (b) `(0, 32 KiB]` parallel bytes, (c) `(4 KiB, 32 KiB]` parallel bytes,
+  /// and exact byte-for-byte `Standalone` oracle parity across every revision.
+  #[test]
+  fn w13_2_d1_r2_p1_committed_base_fanout_stays_within_wave_ceiling() {
+    assert_finalize_wave_plan_bounds_fanout();
+    let (oversized_prefix, oversized_full) = fanout_delta_dumps(48 << 10, 48 << 10, 40);
+    let oversized_oracle = serial_oracle_export(&oversized_full);
+    let (within_prefix, within_full) = fanout_delta_dumps(6 << 10, 6 << 10, 30);
+    let within_oracle = serial_oracle_export(&within_full);
+    let (_, in_batch_full) = fanout_delta_dumps(4 << 10, 2000, 30);
+    let in_batch_oracle = serial_oracle_export(&in_batch_full);
+
+    stored(move || async move {
+      assert_committed_fanout_regime(
+        "w13-r2-fanout-oversized",
+        (&oversized_prefix, &oversized_full),
+        41,
+        (0, 0),
+        &oversized_oracle,
+      )
+      .await;
+      assert_committed_fanout_regime(
+        "w13-r2-fanout-within",
+        (&within_prefix, &within_full),
+        31,
+        (1, 32 << 10),
+        &within_oracle,
+      )
+      .await;
+
+      let _bound = TextsBoundGuard::set(64 << 10);
+      let before = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (repo, _) = subversion("w13-r2-fanout-inbatch").await;
+      let (loaded, _) = imported(repo, &in_batch_full).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(31));
+      let delta = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      })
+      .saturating_sub(before);
+      assert!(
+        delta > (4 << 10) && delta <= (32 << 10),
+        "DeltaInBatch fan-out parallel bytes {delta} must stay within (4 KiB, 32 KiB]"
+      );
+      let exported = history(repo).await.expect("in-batch fanout export");
+      assert_eq!(exported, in_batch_oracle);
+    });
+  }
+
+  /// W13.2-D1 R2 P3: Do: verify `has_dirty_ancestor` `O(depth)` boundary matching AND import a
+  /// multi-wave open revision that deletes 25 committed files (no `Node-kind` header) alongside
+  /// untouched sibling deltas under a 4 KiB `TEXTS_BOUND`. Expect: file deletes stay out of
+  /// `open_rev_dir_dirty`, untouched siblings still parallel-hash (`SVN_IMPORT_PARALLEL_BYTES > 0`),
+  /// and export matches the `Standalone` oracle byte-for-byte.
+  #[test]
+  fn w13_2_d1_r2_p3_file_deletes_stay_out_of_dir_dirty_and_preserve_oracle() {
+    let dirty = std::collections::BTreeSet::from(["/trunk/dir".to_owned()]);
+    assert!(super::has_dirty_ancestor(&dirty, "/trunk/dir"));
+    assert!(super::has_dirty_ancestor(&dirty, "/trunk/dir/sub/f.txt"));
+    assert!(!super::has_dirty_ancestor(&dirty, "/trunk/dir2/f.txt"));
+    assert!(!super::has_dirty_ancestor(&dirty, "/trunk/other.txt"));
+
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d403\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    push_rev(&mut dump, 1);
+    dump.extend_from_slice(
+      b"Node-path: trunk\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n",
+    );
+    let body = b"file-body-payload-0123456789abcdef\n".repeat(4);
+    let (bm, bs) = checksum_hex(&body);
+    for idx in 0..25usize {
+      push_text_node(
+        &mut dump,
+        (&format!("trunk/del_{idx:02}.txt"), "add", None),
+        (false, None),
+        (&bm, &bs, &body),
+      );
+    }
+    let keep1 = b"keep-sibling-rev1-content-bytes____\n".repeat(20);
+    let keep2 = b"keep-sibling-rev2-delta-content____\n".repeat(20);
+    let pad = b"pad-cross-wave-splitter-payload____\n".repeat(60);
+    let (k1m, k1s) = checksum_hex(&keep1);
+    let (k2m, k2s) = checksum_hex(&keep2);
+    let (pm, ps) = checksum_hex(&pad);
+    push_text_node(
+      &mut dump,
+      ("trunk/keep.txt", "add", None),
+      (false, None),
+      (&k1m, &k1s, &keep1),
+    );
+
+    // Rev 2: delete all 25 files (no Node-kind), emit pad to cross wave boundary, then delta keep.
+    push_rev(&mut dump, 2);
+    for idx in 0..25usize {
+      dump.extend_from_slice(
+        format!("Node-path: trunk/del_{idx:02}.txt\nNode-action: delete\n\n").as_bytes(),
+      );
+    }
+    push_text_node(
+      &mut dump,
+      ("trunk/pad.txt", "add", None),
+      (false, None),
+      (&pm, &ps, &pad),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/keep.txt", "change", None),
+      (true, Some(&k1m)),
+      (&k2m, &k2s, &svndiff_v2(&keep1, &keep2)),
+    );
+
+    let oracle = serial_oracle_export(&dump);
+    stored(move || async move {
+      let _bound = TextsBoundGuard::set(4096);
+      let before = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (repo, _) = subversion("w13-r2-p3-file-deletes").await;
+      let (loaded, _) = imported(repo, &dump).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(2));
+      let after = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert!(after > before);
+      assert_eq!(history(repo).await.expect("p3 export"), oracle);
     });
   }
 }

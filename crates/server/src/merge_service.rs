@@ -3317,8 +3317,9 @@ pub(crate) fn hold_increment(
 /// (A-920 7c: a chunk a unit, up to 1 MiB, was 10.4 ms of one step, debug), then its
 /// stage opened in the content store under the green's object, the chunks copied in a chunk a unit
 /// (`stage_lent_piece`, `hold_lent`'s piece at a time), and the stage completed. The same identity, charges and
-/// refusals as [`hold_increment`]; dropped part-way, it leaves only its stage, which the next hold of the green's object
-/// gives way to.
+/// refusals as [`hold_increment`]; a mid-hold refusal releases its open stage via [`abandon_increment_stage`], and
+/// callers that drop an in-progress hold on cancellation must call [`abandon_increment_stage`] so an open stage neither
+/// leaks `charged_bytes` nor rejects a lower-sequence retry with `StaleStage`.
 ///
 pub(crate) struct IncrementHold {
   /// The green.
@@ -3425,7 +3426,10 @@ impl IncrementHold {
       return Some(
         completed
           .map(|_| held_increment(state, (manifest, increment.len()), fresh))
-          .map_err(held_refusal),
+          .map_err(|refused| {
+            abandon_increment_stage(state, self.green);
+            held_refusal(refused)
+          }),
       );
     };
     let start = usize::try_from(extent.offset).unwrap_or(usize::MAX);
@@ -3445,9 +3449,22 @@ impl IncrementHold {
         self.staged = self.staged.saturating_add(1);
         None
       }
-      Err(refused) => Some(Err(held_refusal(refused))),
+      Err(refused) => {
+        abandon_increment_stage(state, self.green);
+        Some(Err(held_refusal(refused)))
+      }
     }
   }
+}
+
+/// Drops any open increment stage for `green` in `state.held_content`, releasing its manifest
+/// block, unreferenced staged chunks, and budget/index charges so a cancelled or failed mid-hold
+/// never leaks `charged_bytes` or wedges a lower-sequence retry with `StaleStage`.
+pub(crate) fn abandon_increment_stage(state: &mut ShardState, green: DbVolumeId) {
+  let _ = state.held_content.abandon_stage(
+    &mut crate::content_holder::hold_space(&mut state.store),
+    ObjectId(green.bytes),
+  );
 }
 
 /// A held increment of `identity` and `len` bytes, counted: what its chain entry names.

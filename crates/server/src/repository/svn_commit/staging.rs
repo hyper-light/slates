@@ -1076,8 +1076,31 @@ fn admission_charge(revision: &Revision) -> u64 {
 /// sliced. Format: a counter name in the daemon's status report.
 pub(crate) const TAIL_SLICES: &str = "repository.svn_commit.landing_tail_slices";
 
+#[cfg(test)]
+thread_local! {
+  /// Test-only switch forcing `slice_deadline_ns()` and `StagingPace::maybe_yield()` to yield
+  /// after every single prepare/hold unit so cancellation tests stop deterministically at exact
+  /// intermediate phases without wall-clock races.
+  static SLICE_STEP_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the test-only single-step yield switch is active.
+fn force_test_yield() -> bool {
+  #[cfg(test)]
+  {
+    SLICE_STEP_ONE.with(std::cell::Cell::get)
+  }
+  #[cfg(not(test))]
+  {
+    false
+  }
+}
+
 /// Where a slice of the shard's step budget begun now ends, on its clock.
 fn slice_deadline_ns() -> u64 {
+  if force_test_yield() {
+    return 0;
+  }
   slates_rt::futures::now_ns().saturating_add(slates_rt::futures::step_budget_ns().unwrap_or(0))
 }
 
@@ -1168,9 +1191,10 @@ impl StagingPace {
   /// A-783, D-7/D-8), otherwise closes the turn, yields cooperatively to any waiting sibling task,
   /// and starts a fresh turn.
   async fn maybe_yield(&mut self) -> Option<()> {
-    if self
-      .step
-      .more(crate::vcs_store::ANSWER_STEP, &mut self.costs)
+    if !force_test_yield()
+      && self
+        .step
+        .more(crate::vcs_store::ANSWER_STEP, &mut self.costs)
     {
       crate::state::with_state(|state| state.count(SVN_STAGING_IDLE_YIELDS_SKIPPED, 1))?;
       return Some(());
@@ -2490,7 +2514,11 @@ impl Staging {
     })
     .await?;
     if let Some(refusal) = refused {
+      #[cfg(test)]
+      let large = crate::counting::large_frees();
       guard.release_now();
+      #[cfg(test)]
+      returned::prepared(crate::counting::large_frees().saturating_sub(large));
       return Some(Err(refusal));
     }
     guard.armed = false;
@@ -2805,21 +2833,52 @@ struct SerialPrepareGuard {
 impl SerialPrepareGuard {
   fn release_now(&mut self) {
     self.armed = false;
-    let ready = core::mem::take(&mut self.preparing.ready);
-    if !ready.is_empty() {
-      let green = self.green;
-      let _ = crate::state::with_state_counted(|state| {
-        crate::repository::push::release_prepared(state, green, ready);
-      });
+    let mut reaped = ReapOnDrop::default();
+    let mut to_release = core::mem::take(&mut self.preparing.ready);
+    match core::mem::replace(&mut self.preparing.phase, PreparePhase::Begin) {
+      PreparePhase::Begin => {}
+      PreparePhase::Encoding(encoding, _) => reaped.0.whole(Box::new(encoding)),
+      PreparePhase::Holding(encoded, hold) => {
+        push_reaped(&mut reaped.0, encoded);
+        reaped.0.whole(Box::new(hold));
+      }
+      PreparePhase::Entry(held, encoding, _) => {
+        let version = self
+          .preparing
+          .head
+          .saturating_add(u64::try_from(to_release.len()).unwrap_or(u64::MAX))
+          .saturating_add(1);
+        to_release.push(crate::repository::push::Prepared {
+          version,
+          held,
+          entry: Vec::new(),
+        });
+        reaped.0.whole(Box::new(encoding));
+      }
     }
+    for item in &mut to_release {
+      push_reaped(&mut reaped.0, core::mem::take(&mut item.entry));
+    }
+    let green = self.green;
+    let _ = crate::state::with_state_counted(|state| {
+      crate::merge_service::abandon_increment_stage(state, green);
+      if !to_release.is_empty() {
+        crate::repository::push::release_prepared(state, green, to_release);
+      }
+    });
   }
 }
 
 impl Drop for SerialPrepareGuard {
   fn drop(&mut self) {
-    if self.armed {
-      self.release_now();
+    if !self.armed {
+      return;
     }
+    #[cfg(test)]
+    let large = crate::counting::large_frees();
+    self.release_now();
+    #[cfg(test)]
+    returned::prepared(crate::counting::large_frees().saturating_sub(large));
   }
 }
 
@@ -2860,7 +2919,7 @@ impl<'a> ParallelPrepareGuard<'a> {
   /// unheld wave buffers into `reaped`.
   fn restore_into_batch(&mut self, reaped: &mut slates_merge::reaped::Reaped) {
     let mut restored = core::mem::take(&mut self.done_staged);
-    restored.extend(self.wave_staged.drain(..));
+    restored.append(&mut self.wave_staged);
     for (staged, mut buf) in self.wave_encoded.drain(..) {
       push_reaped(reaped, buf.take());
       restored.push(staged);
@@ -2871,8 +2930,9 @@ impl<'a> ParallelPrepareGuard<'a> {
     }
   }
 
-  /// Releases all held increments across completed waves and the active wave, reaps remaining
-  /// buffers in one batch, restores staged works, and disarms the guard.
+  /// Releases all held increments across completed waves and the active wave, abandons any open
+  /// increment stage on `self.green`, reaps remaining buffers in one batch, restores staged works,
+  /// and disarms the guard.
   fn unwind_now(&mut self) {
     self.armed = false;
     let mut reaped = ReapOnDrop::default();
@@ -2885,12 +2945,16 @@ impl<'a> ParallelPrepareGuard<'a> {
         entry: Vec::new(),
       });
     }
-    if !to_release.is_empty() {
-      let green = self.green;
-      let _ = crate::state::with_state_counted(|state| {
-        crate::repository::push::release_prepared(state, green, to_release);
-      });
+    for item in &mut to_release {
+      push_reaped(&mut reaped.0, core::mem::take(&mut item.entry));
     }
+    let green = self.green;
+    let _ = crate::state::with_state_counted(|state| {
+      crate::merge_service::abandon_increment_stage(state, green);
+      if !to_release.is_empty() {
+        crate::repository::push::release_prepared(state, green, to_release);
+      }
+    });
   }
 
   /// Restores all staged works in exact original order and hands the already-prepared prefix to
@@ -3955,6 +4019,301 @@ mod w13_2_d1_staging_tests {
       assert_eq!(returned::taken().prepare_large_frees, 0);
 
       on(|state| staging.abandon(state));
+    });
+  }
+
+  /// RAII guard enabling `SLICE_STEP_ONE` so prepare/hold futures yield after every unit.
+  struct SliceStepOneGuard(bool);
+
+  impl SliceStepOneGuard {
+    fn enable() -> Self {
+      Self(super::SLICE_STEP_ONE.with(|cell| cell.replace(true)))
+    }
+  }
+
+  impl Drop for SliceStepOneGuard {
+    fn drop(&mut self) {
+      super::SLICE_STEP_ONE.with(|cell| cell.set(self.0));
+    }
+  }
+
+  /// Snapshot of shard `held_content` counts and increment hold/release counters.
+  #[derive(Clone, Copy, Debug)]
+  struct HeldSnapshot {
+    manifests: usize,
+    charged: u64,
+    stages: usize,
+    held: u64,
+    released: u64,
+  }
+
+  fn held_snapshot() -> HeldSnapshot {
+    on(|state| HeldSnapshot {
+      manifests: state.held_content.manifest_count(),
+      charged: state.held_content.charged_bytes(),
+      stages: state.held_content.stage_count(),
+      held: state
+        .refusals
+        .get(crate::merge_service::INPUTS_HELD_BY_OWNER)
+        .copied()
+        .unwrap_or(0),
+      released: state
+        .refusals
+        .get(crate::merge_service::CHAIN_INPUTS_RELEASED)
+        .copied()
+        .unwrap_or(0),
+    })
+  }
+
+  /// Builds a valid single `Revision` adding `files` distinct files so `DeclaredIndex` and entry
+  /// buffers exceed `64 KiB` (`LARGE_BYTES`).
+  fn wide_synthetic_revision(head: u64, files: usize) -> Revision {
+    let body = format!("serial-cancel-wide-body-{head}").into_bytes();
+    let id: ContentIdentity = *blake3::hash(&body).as_bytes();
+    let mut dig = slates_svn::dump::Digests::new().expect("digests");
+    dig.update(&body).expect("update");
+    let (md5, sha1) = dig.finish().expect("finish");
+    let size = u64::try_from(body.len()).unwrap();
+    let changes = (0..files)
+      .map(|idx| ChangedPath {
+        path: format!("/wide_{head}_f{idx:05}.txt"),
+        action: Action::Add,
+        kind: NodeKind::File,
+        copy_from: None,
+        text: Some(Text {
+          identity: id,
+          md5,
+          sha1,
+          size,
+        }),
+        properties: None,
+        mergeinfo_modified: false,
+      })
+      .collect();
+    Revision {
+      head,
+      record: RevisionRecord {
+        transaction: format!("{head}-wide"),
+        changes,
+      },
+      properties: BTreeMap::from([(
+        b"svn:date".to_vec(),
+        format!("2026-12-09T00:00:{head:02}.000000Z").into_bytes(),
+      )]),
+      contents: BTreeMap::from([(id, body)]),
+      stored: BTreeMap::new(),
+      lock_entries: Vec::new(),
+    }
+  }
+
+  /// W13.2-D1 R2 P1: Do: stage 1 wide revision (forcing `prepared_serial_from`), enable
+  /// single-unit slicing, poll `staging.prepared()` until `INPUTS_HELD_BY_OWNER` advances while
+  /// `Poll::Pending` (deterministically inside `PreparePhase::Entry` with `ready.is_empty()`), and
+  /// drop the future. Expect: `SerialPrepareGuard::release_now` releases the held increment even
+  /// when `ready` is empty (`manifest_count` and `charged_bytes` return strictly to baseline,
+  /// `CHAIN_INPUTS_RELEASED` advances by 1) and reaps owned encoding buffers with zero Shard-0
+  /// large frees.
+  #[test]
+  fn w13_2_d1_r2_p1_prepared_serial_entry_phase_cancel_zero_leak_and_zero_large_frees() {
+    stored(|| async {
+      let (repo, _) = subversion("w13-r2-serial-entry-cancel").await;
+      let mut staging = super::Staging::begin(repo)
+        .await
+        .expect("shard alive")
+        .expect("begin staging");
+      let deferred = staging
+        .stage(wide_synthetic_revision(0, 2_500), Vec::new())
+        .await
+        .expect("shard alive")
+        .expect("stage wide revision");
+      assert!(deferred.is_none());
+
+      let before = held_snapshot();
+      let _ = returned::taken();
+      let _step = SliceStepOneGuard::enable();
+
+      let mut cancelled_in_entry = false;
+      {
+        let mut fut = core::pin::pin!(staging.prepared());
+        core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+          core::task::Poll::Pending => {
+            if held_snapshot().held > before.held {
+              cancelled_in_entry = true;
+              return core::task::Poll::Ready(());
+            }
+            core::task::Poll::Pending
+          }
+          core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
+        })
+        .await;
+      }
+
+      let after = held_snapshot();
+      assert!(
+        cancelled_in_entry,
+        "must cancel prepared_serial_from inside PreparePhase::Entry while ready is empty"
+      );
+      assert_eq!(after.held.saturating_sub(before.held), 1);
+      assert_eq!(after.released.saturating_sub(before.released), 1);
+      assert_eq!(after.manifests, before.manifests);
+      assert_eq!(after.charged, before.charged);
+      assert_eq!(after.stages, before.stages);
+      assert_eq!(returned::taken().prepare_large_frees, 0);
+
+      on(|state| staging.abandon(state));
+    });
+  }
+
+  /// Cancels `staging.prepared()` on a 2-revision batch right after version 2 opens a stage
+  /// (`stage_fetched` at `placed.sequence = 2`), abandons `staging`, asserts zero stage/manifest/
+  /// `charged_bytes` leaks, and verifies a fresh version-1 prepare on the same repo succeeds.
+  async fn assert_mid_hold_cancel_clears_stage(name: &str) {
+    let (repo, green) = subversion(name).await;
+    let mut staging = super::Staging::begin(repo)
+      .await
+      .expect("shard alive")
+      .expect("begin staging");
+    for head in 0..2u64 {
+      let deferred = staging
+        .stage(synthetic_revision(head), Vec::new())
+        .await
+        .expect("shard alive")
+        .expect("stage revision");
+      assert!(deferred.is_none());
+    }
+
+    let before = held_snapshot();
+    let step_guard = SliceStepOneGuard::enable();
+    let mut cancelled_mid_v2_stage = false;
+    {
+      let mut fut = core::pin::pin!(staging.prepared());
+      core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        core::task::Poll::Pending => {
+          let now = held_snapshot();
+          if now.held == before.held.saturating_add(1) && now.stages > before.stages {
+            cancelled_mid_v2_stage = true;
+            return core::task::Poll::Ready(());
+          }
+          core::task::Poll::Pending
+        }
+        core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
+      })
+      .await;
+    }
+    drop(step_guard);
+    on(|state| staging.abandon(state));
+    crate::vcs_store::rebuilt(repo).await;
+
+    let after = held_snapshot();
+    assert!(
+      cancelled_mid_v2_stage,
+      "must cancel mid-hold on version 2 after stage_fetched opened stage ({name})"
+    );
+    assert_eq!(after.stages, before.stages);
+    assert_eq!(after.manifests, before.manifests);
+    assert_eq!(after.charged, before.charged);
+
+    let mut fresh = super::Staging::begin(repo)
+      .await
+      .expect("shard alive")
+      .expect("begin fresh staging");
+    let deferred = fresh
+      .stage(synthetic_revision(0), Vec::new())
+      .await
+      .expect("shard alive")
+      .expect("stage fresh rev 1");
+    assert!(deferred.is_none());
+    let prepared = fresh
+      .prepared()
+      .await
+      .expect("shard alive")
+      .expect("subsequent version-1 prepare must not wedge on StaleStage");
+    assert_eq!(prepared.len(), 1);
+    on(|state| {
+      crate::repository::push::release_prepared(state, green, prepared);
+      fresh.abandon(state);
+    });
+    let final_snap = held_snapshot();
+    assert_eq!(final_snap.stages, before.stages);
+    assert_eq!(final_snap.manifests, before.manifests);
+    assert_eq!(final_snap.charged, before.charged);
+  }
+
+  /// Refuses `IncrementHold::unit` mid-hold on version 2 via pinched shard budget after
+  /// `stage_fetched` opens a stage at `placed.sequence = 2`, asserting stage cleanup and a clean
+  /// subsequent version-1 hold on the same green.
+  async fn assert_mid_hold_refusal_clears_stage(name: &str) {
+    let (_, green) = subversion(name).await;
+    let before = held_snapshot();
+    let v2_payload = vec![b'V'; 4096];
+    let v1_payload = vec![b'O'; 4096];
+
+    let refusal = on(|state| {
+      let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+      let mut hold = crate::merge_service::IncrementHold::begin(green, 2);
+      while state.held_content.stage_count() == before.stages {
+        assert!(hold.unit(state, (&v2_payload, chunk)).is_none());
+      }
+      let pinch = state.store.admittable();
+      if pinch > 0 {
+        state.store.make_room(pinch);
+        state
+          .store
+          .budget
+          .charge_retention(pinch)
+          .expect("pinch budget");
+      }
+      let result = hold.unit(state, (&v2_payload, chunk));
+      if pinch > 0 {
+        state.store.budget.credit_retention(pinch);
+      }
+      result
+    });
+    assert!(
+      matches!(
+        refusal,
+        Some(Err(slates_ipc::protocol::Refusal::BudgetExceeded { .. }))
+      ),
+      "mid-hold stage_lent_piece under pinched budget must refuse BudgetExceeded, got {refusal:?}"
+    );
+    let after_err = held_snapshot();
+    assert_eq!(after_err.stages, before.stages);
+    assert_eq!(after_err.charged, before.charged);
+
+    let v1_held = on(|state| {
+      let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+      let mut hold = crate::merge_service::IncrementHold::begin(green, 1);
+      loop {
+        if let Some(done) = hold.unit(state, (&v1_payload, chunk)) {
+          return done;
+        }
+      }
+    })
+    .expect("version-1 hold after refused version-2 stage must succeed without StaleStage");
+    on(|state| crate::merge_service::release_refused_increment(state, green, v1_held));
+    let final_snap = held_snapshot();
+    assert_eq!(final_snap.stages, before.stages);
+    assert_eq!(final_snap.manifests, before.manifests);
+    assert_eq!(final_snap.charged, before.charged);
+  }
+
+  /// W13.2-D1 R2 P2: Do: cancel `prepared()` mid-hold on version 2 (both parallel
+  /// `hold_one_encoded` and 0-worker serial `PreparePhase::Holding`) AND refuse
+  /// `IncrementHold::unit` mid-hold on version 2 after `stage_fetched` opens a stage at
+  /// `placed.sequence = 2`. Expect: open stages are abandoned cleanly (`stage_count` and
+  /// `charged_bytes` return strictly to baseline) and a subsequent version-1 hold/prepare on the
+  /// same green succeeds with zero `StaleStage` / `ContentUnavailable` wedge.
+  #[test]
+  fn w13_2_d1_r2_p2_mid_hold_cancel_and_refusal_clears_stage_no_stale_wedge() {
+    stored(|| async {
+      if crate::bulk_pool::has_batch_available_worker() {
+        assert_mid_hold_cancel_clears_stage("w13-r2-mid-hold-cancel-par").await;
+      }
+      {
+        let _inline = crate::bulk_pool::TestInlineGuard::disable();
+        assert_mid_hold_cancel_clears_stage("w13-r2-mid-hold-cancel-serial").await;
+      }
+      assert_mid_hold_refusal_clears_stage("w13-r2-mid-hold-refusal").await;
     });
   }
 }
