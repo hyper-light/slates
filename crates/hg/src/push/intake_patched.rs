@@ -214,6 +214,12 @@ pub(super) struct Patched {
   /// The times its base was asked of the store: once where its windows were let go, once more at most where they
   /// went again after it was brought back (main's once rule of 2026-11-27); a third is refused.
   asks: u32,
+  /// Whether a later revision past the next one in this file group rests on this revision.
+  based_later: bool,
+  /// Whether this revision is the final consumer of `self.base` in this file group.
+  last_on_base: bool,
+  /// Whether this revision is the last in its file group.
+  is_last_in_group: bool,
 }
 
 impl Taker {
@@ -224,6 +230,7 @@ impl Taker {
     &mut self,
     (path, revision, place): (&[u8], &crate::changegroup::Revision<'_>, Range<u64>),
     (revisions, at, after): (&Range<usize>, usize, Stage),
+    (based_later, last_on_base, is_last_in_group): (bool, bool, bool),
     (store, admission): (&ContentStore, &mut Admission),
   ) -> Result<bool, Refused> {
     let log = Log::File(path);
@@ -282,6 +289,9 @@ impl Taker {
       after,
       brought: Vec::new(),
       asks: 0,
+      based_later,
+      last_on_base,
+      is_last_in_group,
     });
     Ok(false)
   }
@@ -316,13 +326,16 @@ impl Taker {
     if let Some(stepped) = self.base_brought_back(store)? {
       return Ok(stepped);
     }
-    // A base whose windows were let go before any of it is read: asked first, never read framed short.
+    // A base whose windows were let go before any of it is read: restore directly from in-RAM
+    // `last`/`cache` if resident (zero `Stepped::Store` readback), else ask the store first.
     if let Some(FileBase::Stored {
       node, whole: false, ..
     }) = self.patched.as_ref().map(|patched| &patched.base)
     {
       let node = *node;
-      return self.ask_base(node, admission);
+      if !self.restore_base_from_ram_cache(node, store)? {
+        return self.ask_base(node, admission);
+      }
     }
     let window = store.window();
     let mut made = self.spares.take();
@@ -471,6 +484,44 @@ impl Taker {
     }
   }
 
+  /// Restores a let-go file base directly into `store` from in-RAM `last`/`cache` when resident,
+  /// avoiding `Stepped::Store` and `slates-store` `TextCache` population.
+  fn restore_base_from_ram_cache(
+    &mut self,
+    base: Node,
+    store: &mut ContentStore,
+  ) -> Result<bool, Refused> {
+    let Some(cached_len) = self.cached_base_text(&base).map(<[u8]>::len) else {
+      return Ok(false);
+    };
+    let Some(path) = self.patched.as_ref().map(|patched| patched.path.clone()) else {
+      return Ok(false);
+    };
+    let mut text = Vec::new();
+    let _ = text.try_reserve_exact(cached_len);
+    if let Some(bytes) = self.cached_base_text(&base) {
+      text.extend_from_slice(bytes);
+    } else {
+      return Ok(false);
+    }
+    crate::push::held::bring_back_file((&self.fork, store), (&path, &base), &text)
+      .map_err(|refused| Refused::Unindexed(super::Unindexed::from(refused)))?;
+    let log = Log::File(&path);
+    let row = self
+      .fork
+      .rev(store, log, &base)
+      .and_then(|rev| self.fork.revision(store, log, rev));
+    if let (Some(row), Some(patched)) = (row, self.patched.as_mut()) {
+      patched.brought.push(row.bytes);
+      patched.brought.extend(row.block);
+    }
+    let rebuilt = FileBase::stored(self, store, &path, base);
+    if let (Some(rebuilt), Some(patched)) = (rebuilt, self.patched.as_mut()) {
+      patched.base = rebuilt;
+    }
+    Ok(true)
+  }
+
   /// Where the base was asked of the store and given: its text brought back into the content store, so its windows read
   /// again, and the answer let go; the step that asked otherwise waits (none where nothing was asked).
   fn base_brought_back(&mut self, store: &mut ContentStore) -> Result<Option<Stepped>, Refused> {
@@ -573,6 +624,7 @@ impl Taker {
       path,
       meta: (node, p1, p2, link),
       place,
+      base,
       base_identity,
       patching,
       checking,
@@ -581,8 +633,12 @@ impl Taker {
       writing,
       after,
       brought,
+      based_later,
+      last_on_base,
+      is_last_in_group,
       ..
     } = patched;
+    let base_node = base.node();
     let kept = self.patched_kept(
       (path, (node, p1, p2, link), place),
       (
@@ -597,6 +653,14 @@ impl Taker {
     );
     let_go_brought(store, &brought);
     kept?;
+    self.note_active_file_base(
+      base_node,
+      node,
+      (based_later, last_on_base, is_last_in_group),
+    );
+    if last_on_base {
+      self.cache.release(&base_node, &mut self.spares);
+    }
     self.stage = after;
     Ok(Stepped::More)
   }

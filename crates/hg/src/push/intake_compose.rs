@@ -18,7 +18,6 @@ use std::ops::Range;
 
 use slates_vcs::ContentStore;
 
-use super::super::super::commit::PrehashedBytes;
 use super::super::super::compose;
 use super::super::super::verify::{LogOf, Unverified};
 use super::super::{Intake, Refused, audit};
@@ -166,19 +165,11 @@ pub struct FileRevChainDone {
   pub(super) fault: Option<Refused>,
 }
 
-/// Locally held base reference inside [`verify_filerev_chain`]: borrows the previous single-window
-/// [`PrehashedBytes::Single`] buffer with zero cloning when metadata-free.
-enum RevChainPrev {
-  Item(usize),
-  Owned(Vec<u8>),
-}
-
-/// Resolves `base` against `first_base` or `prev` inside [`verify_filerev_chain`].
-fn resolve_filerev_base<'a>(
+/// Resolves the opening sub-chain base slice (`idx == 0`) against `first_base` or `anchor`.
+fn resolve_opening_base<'a>(
   base: Node,
   first_base: Option<&'a (Node, Vec<u8>)>,
-  prev: Option<&'a (Node, RevChainPrev)>,
-  items: &'a [FileRevDone],
+  anchor: Option<&'a (Node, Vec<u8>)>,
 ) -> Option<&'a [u8]> {
   if base == NULL_NODE {
     return Some(&[]);
@@ -188,80 +179,111 @@ fn resolve_filerev_base<'a>(
   {
     return Some(bytes.as_slice());
   }
-  let (node, held) = prev?;
-  if *node != base {
-    return None;
-  }
-  match held {
-    RevChainPrev::Owned(bytes) => Some(bytes.as_slice()),
-    RevChainPrev::Item(idx) => match &items.get(*idx)?.hashed_bytes {
-      PrehashedBytes::Single(hashed) => Some(hashed.bytes()),
-      PrehashedBytes::Windows(_) => None,
-    },
-  }
+  anchor
+    .filter(|(node, _)| *node == base)
+    .map(|(_, bytes)| bytes.as_slice())
 }
 
-/// Verifies one [`FileRevChainWork`] sub-chain in exact revision order on a worker thread.
+/// Reconstructs the next revision's text inside [`verify_filerev_chain`], consuming any lookahead
+/// prefetched result from the preceding step or applying against the sub-chain opening anchor
+/// (which is dropped immediately after `delta::apply` finishes).
+fn next_filerev_chain_text(
+  spec: &FileRevChainSpec,
+  prefetched: &mut Option<(Node, Result<Vec<u8>, delta::Refusal>)>,
+  opening_first_base: &mut Option<(Node, Vec<u8>)>,
+  opening_anchor: &mut Option<(Node, Vec<u8>)>,
+  path: &[u8],
+) -> Result<Vec<u8>, Refused> {
+  let applied = if let Some((expected_base, res)) = prefetched.take() {
+    if spec.meta.base == expected_base {
+      Some(res)
+    } else if spec.meta.base == NULL_NODE {
+      let mut room = Admission::new(spec.room_left);
+      Some(delta::apply(&[], &spec.delta, &mut room))
+    } else {
+      None
+    }
+  } else {
+    let base_owned = opening_first_base.take();
+    let anchor_owned = opening_anchor.take();
+    resolve_opening_base(spec.meta.base, base_owned.as_ref(), anchor_owned.as_ref()).map(|slice| {
+      let mut room = Admission::new(spec.room_left);
+      delta::apply(slice, &spec.delta, &mut room)
+    })
+  };
+  let Some(applied) = applied else {
+    return Err(
+      Unverified::UnknownDeltaBase {
+        log: LogOf::File(path.to_vec()),
+        node: spec.meta.node,
+        base: spec.meta.base,
+      }
+      .into(),
+    );
+  };
+  applied.map_err(|fault| {
+    Unverified::Delta {
+      log: LogOf::File(path.to_vec()),
+      node: spec.meta.node,
+      fault,
+    }
+    .into()
+  })
+}
+
+/// Verifies one [`FileRevChainWork`] sub-chain in exact revision order on a worker thread with
+/// zero intermediate text clones: validates `node::check` and `filerev::split`, applies the next
+/// linear delta while borrowing `&text`, then moves `text` directly into `split_and_hash_file`
+/// (metadata-free revisions store `kept_text = None` because `stage_file_rev` recovers owned
+/// bytes from `hashed_bytes.into_bytes()` with zero copy).
 pub(super) fn verify_filerev_chain(work: FileRevChainWork) -> FileRevChainDone {
   let mut items = Vec::with_capacity(work.specs.len());
-  let mut prev: Option<(Node, RevChainPrev)> = work
-    .anchor
-    .map(|(node, bytes)| (node, RevChainPrev::Owned(bytes)));
-  let mut first_base = work.first_base;
-  let total_specs = work.specs.len();
-  for (idx, spec) in work.specs.into_iter().enumerate() {
-    let base_owned = if idx == 0 { first_base.take() } else { None };
-    let Some(base_slice) =
-      resolve_filerev_base(spec.meta.base, base_owned.as_ref(), prev.as_ref(), &items)
-    else {
-      return FileRevChainDone {
-        items,
-        fault: Some(
-          Unverified::UnknownDeltaBase {
-            log: LogOf::File(work.path),
-            node: spec.meta.node,
-            base: spec.meta.base,
-          }
-          .into(),
-        ),
-      };
-    };
-    let mut room = Admission::new(spec.room_left);
-    let text = match delta::apply(base_slice, &spec.delta, &mut room) {
+  let mut opening_anchor = work.anchor;
+  let mut opening_first_base = work.first_base;
+  let mut prefetched: Option<(Node, Result<Vec<u8>, delta::Refusal>)> = None;
+  let mut specs = work.specs.into_iter().peekable();
+  while let Some(mut spec) = specs.next() {
+    let text = match next_filerev_chain_text(
+      &spec,
+      &mut prefetched,
+      &mut opening_first_base,
+      &mut opening_anchor,
+      &work.path,
+    ) {
       Ok(text) => text,
       Err(fault) => {
         return FileRevChainDone {
           items,
-          fault: Some(
-            Unverified::Delta {
-              log: LogOf::File(work.path),
-              node: spec.meta.node,
-              fault,
-            }
-            .into(),
-          ),
+          fault: Some(fault),
         };
       }
     };
-    let need_next = idx.saturating_add(1) < total_specs;
-    match verify_filerev_chain_item(
+    drop(core::mem::take(&mut spec.delta));
+    let has_metadata = match validate_filerev_text(&work.path, spec.meta, &text) {
+      Ok(has_metadata) => has_metadata,
+      Err(fault) => {
+        return FileRevChainDone {
+          items,
+          fault: Some(fault),
+        };
+      }
+    };
+    if let Some(next_spec) = specs.peek()
+      && next_spec.meta.base == spec.meta.node
+    {
+      let mut next_room = Admission::new(next_spec.room_left);
+      prefetched = Some((
+        spec.meta.node,
+        delta::apply(&text, &next_spec.delta, &mut next_room),
+      ));
+    }
+    match finish_filerev_chain_item(
       (work.file_idx, &work.path, work.window),
       spec,
       text,
-      need_next,
+      has_metadata,
     ) {
-      Ok((done, next_owned)) => {
-        let rev_node = done.meta.node;
-        let item_idx = items.len();
-        items.push(done);
-        prev = if let Some(bytes) = next_owned {
-          Some((rev_node, RevChainPrev::Owned(bytes)))
-        } else if need_next {
-          Some((rev_node, RevChainPrev::Item(item_idx)))
-        } else {
-          None
-        };
-      }
+      Ok(done) => items.push(done),
       Err(fault) => {
         return FileRevChainDone {
           items,
@@ -273,38 +295,40 @@ pub(super) fn verify_filerev_chain(work: FileRevChainWork) -> FileRevChainDone {
   FileRevChainDone { items, fault: None }
 }
 
-/// Verifies one reconstructed file revision text inside [`verify_filerev_chain`], returning the
-/// completed [`FileRevDone`] plus an owned next-base copy only when the next step cannot borrow
-/// `PrehashedBytes::Single` directly (metadata-bearing or multi-window revisions).
-fn verify_filerev_chain_item(
+/// Runs SHA-1DC node validation and `filerev::split` header validation on `text`, returning
+/// whether a `\x01\n` metadata block is present.
+fn validate_filerev_text(path: &[u8], meta: RevMeta, text: &[u8]) -> Result<bool, Refused> {
+  node::check(&meta.node, &meta.p1, &meta.p2, text).map_err(|fault| Unverified::Node {
+    log: LogOf::File(path.to_vec()),
+    node: meta.node,
+    fault,
+  })?;
+  let split = crate::filerev::split(text).map_err(|fault| Unverified::FileRevision {
+    path: path.to_vec(),
+    node: meta.node,
+    fault,
+  })?;
+  Ok(split.metadata.is_some())
+}
+
+/// Splits and hashes one already-validated file revision text inside [`verify_filerev_chain`] with
+/// zero `text.clone()` (metadata-free revisions move `text` straight into `PrehashedBytes` and
+/// leave `kept_text = None` for zero-copy recovery via `hashed_bytes.into_bytes()` in
+/// `stage_file_rev`).
+fn finish_filerev_chain_item(
   (file_idx, path, window): (usize, &[u8], usize),
   spec: FileRevChainSpec,
   text: Vec<u8>,
-  need_next: bool,
-) -> Result<(FileRevDone, Option<Vec<u8>>), Refused> {
-  node::check(&spec.meta.node, &spec.meta.p1, &spec.meta.p2, &text).map_err(|fault| {
-    Unverified::Node {
-      log: LogOf::File(path.to_vec()),
-      node: spec.meta.node,
-      fault,
-    }
-  })?;
+  has_metadata: bool,
+) -> Result<FileRevDone, Refused> {
   let text_len = text.len();
-  let need_owned_next =
-    need_next && (PrehashedBytes::uses_windows(text_len, window) || text.starts_with(b"\x01\n"));
   let split = split_and_hash_file(
     path,
     spec.meta,
     text,
-    (spec.keep_text || need_owned_next, need_owned_next, window),
+    (spec.keep_text && has_metadata, false, window),
   )?;
-  let (kept_text, next_owned) = if need_owned_next {
-    let next = split.kept_text.clone();
-    (spec.keep_text.then_some(split.kept_text).flatten(), next)
-  } else {
-    (split.kept_text, None)
-  };
-  let done = FileRevDone {
+  Ok(FileRevDone {
     file_idx,
     at: spec.at,
     is_last_in_group: spec.is_last_in_group,
@@ -314,7 +338,7 @@ fn verify_filerev_chain_item(
     text_len,
     text_identity: split.text_identity,
     keep_text: spec.keep_text,
-    kept_text,
+    kept_text: split.kept_text,
     base_identity: spec.base_identity,
     stored_p1: split.stored_p1,
     stored_p2: split.stored_p2,
@@ -323,8 +347,7 @@ fn verify_filerev_chain_item(
     based_later: spec.based_later,
     last_on_base: spec.last_on_base,
     base_rebuilt: spec.base_rebuilt,
-  };
-  Ok((done, next_owned))
+  })
 }
 
 // =================================================================================================
@@ -521,6 +544,9 @@ impl ManifestComposePlan {
     let mut seen_map = BTreeMap::new();
     for (i, node) in applied_seen.into_iter().enumerate() {
       seen_map.insert(node, i);
+    }
+    if let Some((last_node, _)) = &state.prev {
+      state.cursor_bases.remove(last_node);
     }
     let next_cursor = make_linear_cursor(
       next_at,
@@ -1402,6 +1428,9 @@ impl FileRevComposePlan {
     for (i, node) in applied_seen.into_iter().enumerate() {
       seen_map.insert(node, i);
     }
+    if let Some((last_node, _)) = &state.prev {
+      state.cursor_bases.remove(last_node);
+    }
     let next_cursor = if more_in_file {
       make_linear_cursor(
         next_at,
@@ -1471,11 +1500,14 @@ impl FileRevMatState {
   }
 }
 
+/// One materialized revision base `(node, text)` carried into sub-chain anchor application.
+type OwnedBase = (Node, Vec<u8>);
+
 /// Applies `sub`'s composite anchor delta into `state` when `sub.end_needed` is true.
 fn apply_filerev_subchain_end(
   sub: &RawFileRevSubchain,
   composed: Option<Result<Vec<u8>, delta::Refusal>>,
-  first_base_owned: Option<&(Node, Vec<u8>)>,
+  (prev_before, first_base_owned): (Option<&OwnedBase>, Option<&OwnedBase>),
   state: &mut FileRevMatState,
   (external_bases, intra_bases, max_bytes): (&HashMap<Node, ExternalBase>, &HashSet<Node>, u64),
 ) -> Option<()> {
@@ -1484,7 +1516,7 @@ fn apply_filerev_subchain_end(
     Some((_, bytes)) => bytes.as_slice(),
     None => resolve_plan_base(
       first.spec.meta.base,
-      state.prev.as_ref(),
+      prev_before,
       &state.batch_anchors,
       external_bases,
     )?,
@@ -1507,7 +1539,7 @@ fn apply_filerev_subchain_end(
   let last = sub.specs.last()?;
   state.record_end(
     last.spec.meta.node,
-    last.spec.based_later,
+    last.spec.keep_text,
     end_bytes,
     intra_bases,
     max_bytes,
@@ -1515,7 +1547,8 @@ fn apply_filerev_subchain_end(
   Some(())
 }
 
-/// Applies one composite anchor delta to build one self-contained [`FileRevChainWork`].
+/// Applies one composite anchor delta to build one self-contained [`FileRevChainWork`], moving
+/// `state.prev` into `anchor` with zero cloning once `apply_filerev_subchain_end` reads it.
 fn materialize_one_filerev_subchain(
   (file_idx, path, window, max_bytes): (usize, &[u8], usize, u64),
   sub: RawFileRevSubchain,
@@ -1525,31 +1558,45 @@ fn materialize_one_filerev_subchain(
 ) -> Option<FileRevChainWork> {
   let first = sub.specs.first()?;
   let first_base_node = first.spec.meta.base;
-  let anchor = if sub.is_branch_switch || first_base_node == NULL_NODE {
-    None
-  } else {
-    state.prev.clone()
-  };
+  let prev_before = state.prev.take();
   let first_base_owned = if sub.is_branch_switch {
     let base_bytes = resolve_plan_base(
       first_base_node,
-      state.prev.as_ref(),
+      prev_before.as_ref(),
       &state.batch_anchors,
       external_bases,
-    )?;
+    );
+    let Some(base_bytes) = base_bytes else {
+      state.prev = prev_before;
+      return None;
+    };
     Some((first_base_node, base_bytes.to_vec()))
   } else {
     None
   };
-  if sub.end_needed {
-    apply_filerev_subchain_end(
+  if sub.end_needed
+    && apply_filerev_subchain_end(
       &sub,
       composed,
-      first_base_owned.as_ref(),
+      (prev_before.as_ref(), first_base_owned.as_ref()),
       state,
       (external_bases, intra_bases, max_bytes),
-    )?;
+    )
+    .is_none()
+  {
+    state.prev = prev_before;
+    return None;
   }
+  for item in &sub.specs {
+    if item.spec.last_on_base {
+      state.batch_anchors.remove(&item.spec.meta.base);
+    }
+  }
+  let anchor = if sub.is_branch_switch || first_base_node == NULL_NODE {
+    None
+  } else {
+    prev_before
+  };
   let weight = sub.specs.iter().fold(0u64, |acc, s| {
     acc
       .saturating_add(s.text_len)
@@ -1567,13 +1614,43 @@ fn materialize_one_filerev_subchain(
   })
 }
 
+/// Target file-revision sub-chain count balancing worker saturation against per-subchain working
+/// overhead over `output_mem` (`max_text_len + box_overhead`: one opening anchor before dispatch,
+/// replaced during execution by at most one transient scratch buffer while splitting; R3).
+fn filerev_target_subchains(
+  rev_count: usize,
+  workers: usize,
+  max_text_len: u64,
+  max_bytes: u64,
+) -> usize {
+  let desired = workers
+    .max(1)
+    .saturating_mul(SUBCHAINS_PER_WORKER)
+    .min(rev_count)
+    .max(1);
+  if max_text_len == 0 {
+    return desired;
+  }
+  let per_subchain = max_text_len.saturating_add(filerev_chain_box_overhead());
+  let anchor_budget = max_bytes
+    .checked_div(ANCHOR_BUDGET_DIVISOR)
+    .unwrap_or(max_bytes)
+    .max(per_subchain);
+  let by_budget = usize::try_from(anchor_budget.checked_div(per_subchain).unwrap_or(1))
+    .unwrap_or(desired)
+    .max(1);
+  desired.min(by_budget).max(1)
+}
+
 /// Running scan state while scanning single-file revisions without calling `delta::apply`.
 struct FileRevScanAcc {
   prev_node: Option<Node>,
   cur_len: u64,
   max_text_len: u64,
   output_mem: u64,
-  external_bases_mem: u64,
+  live_later_bases: HashMap<Node, (usize, u64)>,
+  live_later_mem: u64,
+  peak_live_later_mem: u64,
   branch_splits: usize,
   batch_idx: BTreeMap<Node, usize>,
   batch_lens: HashMap<Node, u64>,
@@ -1593,7 +1670,9 @@ impl FileRevScanAcc {
       cur_len,
       max_text_len: cur_len,
       output_mem: 0,
-      external_bases_mem: 0,
+      live_later_bases: HashMap::new(),
+      live_later_mem: 0,
+      peak_live_later_mem: 0,
       branch_splits: 0,
       batch_idx: BTreeMap::new(),
       batch_lens: HashMap::new(),
@@ -1603,17 +1682,48 @@ impl FileRevScanAcc {
     }
   }
 
-  /// Working-set memory estimate (bytes): `output_mem` already accounts for each branch switch's
-  /// `first_base` (while `anchor` is `None` on branch switches), so only distinct external bases
-  /// and sub-chain box overhead are added here (no `branch_splits * max_text_len` double-charge).
-  fn projected_memory(&self, added: u64, added_ext: u64) -> u64 {
+  /// True working-set memory estimate (bytes) across reconstructed `FileRevDone` outputs (which
+  /// already include branch-switch `first_base` copies), peak simultaneously live `based_later`
+  /// anchors/cursor bases, and per-subchain overhead (`max_text_len + box_overhead`: opening
+  /// anchor before dispatch, traded for at most one transient split scratch copy on a worker) so
+  /// 2 pipelined `VerifyPool` batches stay within `segment_resident_bytes` (R3).
+  fn projected_memory(
+    &self,
+    (added, next_peak_live): (u64, u64),
+    next_max_text: u64,
+    (workers, max_bytes): (usize, u64),
+  ) -> u64 {
+    let next_count = self.scanned.len().saturating_add(1);
+    let chunks = filerev_target_subchains(next_count, workers, next_max_text, max_bytes);
+    let per_subchain = next_max_text.saturating_add(filerev_chain_box_overhead());
+    let first_has_own_base = self
+      .scanned
+      .first()
+      .is_some_and(|first| first.is_branch_switch || first.spec.meta.base == NULL_NODE);
+    let anchor_chunks = if first_has_own_base {
+      chunks.saturating_sub(1)
+    } else {
+      chunks
+    };
+    let subchain_mem = to_u64(anchor_chunks)
+      .saturating_mul(per_subchain)
+      .saturating_add(if first_has_own_base {
+        filerev_chain_box_overhead()
+      } else {
+        0
+      });
     let box_mem = to_u64(self.branch_splits).saturating_mul(filerev_chain_box_overhead());
     self
       .output_mem
       .saturating_add(added)
-      .saturating_add(self.external_bases_mem)
-      .saturating_add(added_ext)
+      .saturating_add(next_peak_live)
+      .saturating_add(subchain_mem)
       .saturating_add(box_mem)
+  }
+
+  /// Fixed non-subchain working-set bytes already accounted for in `self`.
+  fn fixed_mem(&self) -> u64 {
+    self.output_mem.saturating_add(self.peak_live_later_mem)
   }
 
   fn rollback_new_external(&mut self, base: Node, inserted: bool) {
@@ -1664,7 +1774,7 @@ impl Intake {
         (path, revisions, extra),
         &mut acc,
         at,
-        (max_bytes, max_item_bytes),
+        (max_bytes, max_item_bytes, workers),
       );
       if !ok {
         break;
@@ -1675,7 +1785,7 @@ impl Intake {
       return None;
     }
     let has_more = at < revisions.len();
-    let anchor_headroom = max_bytes.saturating_sub(acc.output_mem);
+    let anchor_headroom = max_bytes.saturating_sub(acc.fixed_mem());
     let subchains = partition_filerev_subchains(
       acc.scanned,
       &acc.intra_bases,
@@ -1703,7 +1813,7 @@ impl Intake {
     (path, revisions, extra): (&[u8], &Range<usize>, Option<&LinearBatchCursor>),
     acc: &mut FileRevScanAcc,
     at: usize,
-    (max_bytes, max_item_bytes): (u64, u64),
+    (max_bytes, max_item_bytes, workers): (u64, u64, usize),
   ) -> bool {
     let Ok(Some((revision, place))) = self.frame.placed(payload, revisions, at) else {
       return false;
@@ -1728,7 +1838,9 @@ impl Intake {
       return false;
     };
     let based_later = self.frame.based_later(revisions, at);
+    let last_on_base = self.frame.last_on_base(revisions, at);
     let is_last_in_group = at.saturating_add(1) >= revisions.len();
+    let keep_later = based_later && !is_last_in_group;
     let added = text_len
       .saturating_add(to_u64(revision.data.len()))
       .saturating_add(to_u64(path.len()))
@@ -1738,13 +1850,43 @@ impl Intake {
       } else {
         0
       });
+    let freed_later = if last_on_base {
+      acc
+        .live_later_bases
+        .get(&revision.base)
+        .map_or(0, |&(_, len)| len)
+    } else {
+      0
+    };
+    let next_live_mem = acc
+      .live_later_mem
+      .saturating_sub(freed_later)
+      .saturating_add(if keep_later { text_len } else { 0 });
+    let next_peak_live = acc.peak_live_later_mem.max(next_live_mem);
     let next_max_text = acc.max_text_len.max(text_len);
-    if !acc.scanned.is_empty() && acc.projected_memory(added, resolved.added_ext) > max_bytes {
+    if !acc.scanned.is_empty()
+      && acc.projected_memory((added, next_peak_live), next_max_text, (workers, max_bytes))
+        > max_bytes
+    {
       acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     }
     if let Some(node) = resolved.intra_base {
       acc.intra_bases.insert(node);
+    }
+    if last_on_base
+      && let Some((earlier_idx, earlier_len)) = acc.live_later_bases.remove(&revision.base)
+    {
+      if let Some(earlier) = acc.scanned.get_mut(earlier_idx) {
+        earlier.spec.keep_text = false;
+      }
+      acc.live_later_mem = acc.live_later_mem.saturating_sub(earlier_len);
+    }
+    if keep_later {
+      let idx = acc.scanned.len();
+      acc.live_later_bases.insert(revision.node, (idx, text_len));
+      acc.live_later_mem = acc.live_later_mem.saturating_add(text_len);
+      acc.peak_live_later_mem = acc.peak_live_later_mem.max(acc.live_later_mem);
     }
     if !acc.scanned.is_empty() && (resolved.is_branch_switch || revision.base == NULL_NODE) {
       acc.branch_splits = acc.branch_splits.saturating_add(1);
@@ -1753,7 +1895,6 @@ impl Intake {
     acc.batch_idx.insert(revision.node, idx_in_batch);
     acc.batch_lens.insert(revision.node, text_len);
     acc.output_mem = acc.output_mem.saturating_add(added);
-    acc.external_bases_mem = acc.external_bases_mem.saturating_add(resolved.added_ext);
     acc.max_text_len = next_max_text;
     acc.cur_len = text_len;
     acc.prev_node = Some(revision.node);
@@ -1766,8 +1907,8 @@ impl Intake {
         delta: revision.data.to_vec(),
         base_identity: resolved.base_identity,
         based_later,
-        last_on_base: self.frame.last_on_base(revisions, at),
-        keep_text: based_later && !is_last_in_group,
+        last_on_base,
+        keep_text: keep_later,
         base_rebuilt: resolved.base_rebuilt,
         room_left: admission.left(),
       },
@@ -1855,13 +1996,15 @@ impl Intake {
   }
 }
 
-/// Partitions scanned single-file revisions into strictly linear sub-chains.
+/// Partitions scanned single-file revisions into strictly linear sub-chains, closing after both
+/// intra-batch bases and cross-batch `based_later` (`keep_text`) bases so `cursor_bases` retains
+/// every active branch-back base across batch boundaries.
 fn partition_filerev_subchains(
   scanned: Vec<ScannedFileRev>,
   intra_bases: &HashSet<Node>,
   (workers, max_text_len, max_bytes, has_more): (usize, u64, u64, bool),
 ) -> Vec<RawFileRevSubchain> {
-  let target_chains = target_subchain_count(scanned.len(), workers, max_text_len, max_bytes);
+  let target_chains = filerev_target_subchains(scanned.len(), workers, max_text_len, max_bytes);
   let max_per_chain = scanned.len().div_ceil(target_chains).max(1);
   let mut subchains: Vec<RawFileRevSubchain> = Vec::with_capacity(target_chains);
   let mut cur: Vec<ScannedFileRev> = Vec::new();
@@ -1871,7 +2014,8 @@ fn partition_filerev_subchains(
     if force_new {
       push_filerev_subchain(&mut subchains, core::mem::take(&mut cur));
     }
-    let close_after = intra_bases.contains(&item.spec.meta.node);
+    let close_after =
+      intra_bases.contains(&item.spec.meta.node) || (has_more && item.spec.keep_text);
     cur.push(item);
     if close_after {
       push_filerev_subchain(&mut subchains, core::mem::take(&mut cur));
@@ -1886,7 +2030,7 @@ fn partition_filerev_subchains(
     let last_needed = sub
       .specs
       .last()
-      .is_some_and(|s| intra_bases.contains(&s.spec.meta.node) || (has_more && s.spec.based_later));
+      .is_some_and(|s| intra_bases.contains(&s.spec.meta.node) || (has_more && s.spec.keep_text));
     sub.end_needed = !is_last_chain || has_more || last_needed;
   }
   subchains

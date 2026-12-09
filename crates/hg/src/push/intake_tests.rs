@@ -5350,3 +5350,197 @@ fn w12_a1b_compose_plan_metadata_files_and_multibranch_manifests_match_serial_or
   assert_compose_metadata_file_parity();
   assert_compose_multibranch_manifests_parity();
 }
+
+/// Builds a multi-window single-file changegroup matching `i18n/ja.po`'s overlapping branch-back
+/// topology (`rev 8` used by `rev 9` & `rev 11`; `rev 9` used by `rev 10` & `rev 12`; `rev 10`
+/// used by `rev 13`), returning `(payload, rev_nodes_and_texts)`.
+fn branch_back_multi_window_file_part() -> (ChangegroupPart, Vec<(Node, Vec<u8>)>) {
+  let mut texts: Vec<Vec<u8>> = Vec::with_capacity(18);
+  for rev in 0..18_usize {
+    let size = if matches!(rev, 9 | 10 | 12 | 13..=17) {
+      20 * 1024
+    } else {
+      18 * 1024
+    };
+    let mut body = Vec::with_capacity(size);
+    let mut line = 0_usize;
+    while body.len() < size {
+      let tag = if line == rev % 16 { rev } else { 0 };
+      body.extend_from_slice(format!("po_entry_{line:04}_rev_{tag:02}_padding_line\n").as_bytes());
+      line += 1;
+    }
+    body.truncate(size);
+    texts.push(body);
+  }
+  let specs: Vec<(&[u8], Option<usize>)> = texts
+    .iter()
+    .enumerate()
+    .map(|(rev, bytes)| {
+      let base = match rev {
+        0 => None,
+        11 => Some(8),
+        12 => Some(9),
+        13 => Some(10),
+        _ => Some(rev - 1),
+      };
+      (bytes.as_slice(), base)
+    })
+    .collect();
+  let (payload, pushed) = file_push(&specs, ([0; 20], [0; 20], &[]));
+  let pairs: Vec<(Node, Vec<u8>)> = pushed.2;
+  let part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload,
+    ..stock()
+  };
+  (part, pairs)
+}
+
+/// Drives pipelined `FileRevComposePlan` (`prepare_batch_plan` + `prepare_batch_plan_from_cursor`)
+/// with tight segment cuts and `let_go_object` on landed segments, returning
+/// `(fork, intaken, store_reads, cursor_hits)`.
+fn drive_segmented_branch_back_compose(
+  part: &ChangegroupPart,
+  texts_by_node: &std::collections::BTreeMap<Node, Vec<u8>>,
+  index: &mut HgIndex,
+  st: &mut ContentStore,
+) -> (HgIndex, Intaken, usize, usize) {
+  let mut r = room();
+  let slice_bound = 24 * 1024;
+  let resident_bound = 64 * 1024;
+  let mut taking = Intake::begin((part.version, part.payload.as_slice()), index, st, &mut r)
+    .unwrap()
+    .cutting_with_resident(slice_bound, resident_bound);
+  taking.set_cache_bound(resident_bound / 2);
+  let caps = (64 * 1024, 256, 4);
+  let mut store_reads = 0_usize;
+  let mut cursor_hits = 0_usize;
+  let mut pipelined: Option<(
+    super::NextBatchCursor,
+    Vec<super::BatchDone>,
+    Option<super::NextBatchCursor>,
+  )> = None;
+  let run_prepared = |prepared: super::PreparedBatch| match prepared {
+    super::PreparedBatch::Ready(batch, cursor) => (batch, cursor),
+    super::PreparedBatch::Compose(plan) => plan.finish_inline().expect("compose plan"),
+  };
+  let mut deferred: Vec<crate::filerev::FileContents> = Vec::new();
+  let mut evict_segments = |taking: &mut Intake, st: &mut ContentStore| {
+    while let Some(seg) = taking.take_segment() {
+      let mut next_deferred = Vec::new();
+      for entry in core::mem::take(&mut deferred)
+        .into_iter()
+        .chain(seg.contents)
+      {
+        if taking.active_file_base_needed(&entry.path, &entry.node) {
+          next_deferred.push(entry);
+        } else {
+          st.let_go_object(&entry.bytes);
+          if let Some(block) = &entry.block {
+            st.let_go_object(block);
+          }
+        }
+      }
+      deferred = next_deferred;
+    }
+  };
+  loop {
+    while taking.step_merge(st).unwrap() {}
+    evict_segments(&mut taking, st);
+    if let Some((expected, done, next_cursor)) = pipelined.take()
+      && taking.matches_cursor(&expected)
+    {
+      cursor_hits += 1;
+      taking.apply_batch(st, &mut r, done).unwrap();
+      evict_segments(&mut taking, st);
+      if let Some(cursor) = next_cursor
+        && let Some(prepared) =
+          taking.prepare_batch_plan_from_cursor(&part.payload, st, &r, &cursor, caps)
+      {
+        let (work, after) = run_prepared(prepared);
+        let verified: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+        pipelined = Some((cursor, verified, after));
+      }
+      continue;
+    }
+    if let Some(prepared) = taking.prepare_batch_plan(&part.payload, st, &r, caps) {
+      let (work, next_cursor) = run_prepared(prepared);
+      let verified: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      if let Some(cursor) = next_cursor
+        && let Some(next_prep) =
+          taking.prepare_batch_plan_from_cursor(&part.payload, st, &r, &cursor, caps)
+      {
+        let (next_work, after) = run_prepared(next_prep);
+        let next_done: Vec<_> = next_work
+          .into_iter()
+          .map(super::verify_batch_item)
+          .collect();
+        pipelined = Some((cursor, next_done, after));
+      }
+      taking.apply_batch(st, &mut r, verified).unwrap();
+      evict_segments(&mut taking, st);
+      continue;
+    }
+    match taking.step(&part.payload, st, &mut r).unwrap() {
+      Stepped::More => {}
+      Stepped::Store => {
+        store_reads += 1;
+        let (_, node) = taking.asked_text().expect("asked base node");
+        taking.answer_text(texts_by_node.get(&node).cloned());
+      }
+      Stepped::Done => {
+        taking.cut_rest();
+        evict_segments(&mut taking, st);
+        assert!(
+          deferred.is_empty(),
+          "all active based_later bases must be released by Stepped::Done"
+        );
+        break;
+      }
+      Stepped::Wanted(range) => panic!("unexpected want {range:?}"),
+    }
+  }
+  let (fork, intaken) = finished(taking);
+  (fork, intaken, store_reads, cursor_hits)
+}
+
+/// W12-A1b Root Cause 1 regression (`i18n/ja.po` rev 98 -> 99 -> 100 -> 101 -> 102 branch-back
+/// across batch and segment boundaries):
+///
+/// Do: push an 18-revision multi-window (`18–20 KiB > 4 KiB` window) single-file changegroup
+/// whose `rev 8`, `rev 9`, and `rev 10` are overlapping `based_later` delta bases consumed by
+/// `rev 11`, `rev 12`, and `rev 13`, driving pipelined `FileRevComposePlan` with segment cuts and
+/// immediate `let_go_object` on landed segments.
+///
+/// Expect: ZERO `Stepped::Store` base reads (`store_reads == 0`, `intaken.base_store_reads == 0`),
+/// non-vacuous pipelined `cursor_hits > 0`, and exact `HgIndex` row parity with serial `Intake::step`.
+#[test]
+fn w12_a1b_branch_back_based_later_file_bases_survive_batch_and_segment_cuts() {
+  let (part, pairs) = branch_back_multi_window_file_part();
+  let texts_by_node: std::collections::BTreeMap<Node, Vec<u8>> = pairs.into_iter().collect();
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut pipe_idx = HgIndex::new();
+  let mut pipe_st = store();
+  let (mut pipe_fork, pipe_intaken, store_reads, cursor_hits) =
+    drive_segmented_branch_back_compose(&part, &texts_by_node, &mut pipe_idx, &mut pipe_st);
+
+  assert!(
+    cursor_hits > 0,
+    "non-vacuity: pipelined FileRevComposePlan must hit NextBatchCursor across batches"
+  );
+  assert_eq!(
+    store_reads, 0,
+    "overlapping branch-back based_later file bases must never fall back to Stepped::Store"
+  );
+  assert_eq!(pipe_intaken.base_store_reads, 0);
+  assert_eq!(pipe_intaken.kept, serial_intaken.kept);
+  assert_eq!(pipe_intaken.bytes, serial_intaken.bytes);
+  assert_hg_index_rows_match((&mut pipe_fork, &pipe_st), (&mut serial_fork, &serial_st));
+  serial_fork.release(&mut serial_st).unwrap();
+  pipe_fork.release(&mut pipe_st).unwrap();
+}

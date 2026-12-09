@@ -453,6 +453,13 @@ impl Intake {
     self.taker.cache.set_bound(bound, &mut self.taker.spares);
   }
 
+  /// Whether `(path, node)` is an active `based_later` file delta base in the currently open file
+  /// group whose final consumer (`last_on_base`) has not yet committed, so `segment_let_go` keeps
+  /// its `ContentStore` windows resident until its last consumer resolves.
+  pub fn active_file_base_needed(&self, path: &[u8], node: &Node) -> bool {
+    self.taker.path.as_deref() == Some(path) && self.taker.active_file_bases.contains(node)
+  }
+
   /// Whether the target index held zero rows when this intake began (`S7c1`).
   pub fn repo_empty_at_start(&self) -> bool {
     self.taker.repo_empty_at_start
@@ -674,6 +681,9 @@ struct Taker {
   last_later: bool,
   /// Bounded cache of earlier bases referenced by later deltas during batched intake (`intake_batch`).
   cache: BaseCache,
+  /// Active `based_later` file-revision nodes in the currently open file group whose final
+  /// consumer (`last_on_base`) has not yet been committed (cleared on log transitions).
+  active_file_bases: HashSet<Node>,
   /// Stream positions of file revisions taken in the active file group (for batched intake).
   positions: BTreeMap<Node, usize>,
   /// Next revision number for the active log, initialized once per log to avoid repeated
@@ -1040,6 +1050,10 @@ struct Spares {
   bytes: u64,
   /// The most bytes they may hold.
   bound: u64,
+  /// Largest single buffer capacity retained (`store.window()`, the streaming unit of
+  /// `Patched`/`Manifesting`/`Pending`), so multi-window `LargeMapped` slabs unmap immediately
+  /// upon release instead of lingering idle in `Spares`.
+  max_entry: u64,
   /// Chains' rooms let go.
   rooms: Vec<crate::push::chain_read::ChainRoom>,
   /// Chain readers let go.
@@ -1047,10 +1061,11 @@ struct Spares {
 }
 
 impl Spares {
-  /// The spares of a push admitted `room` bytes.
-  fn within(room: u64) -> Spares {
+  /// The spares of a push admitted `room` bytes with streaming window ceiling `max_entry`.
+  fn within(room: u64, max_entry: u64) -> Spares {
     Spares {
       bound: room,
+      max_entry: max_entry.max(1),
       ..Spares::default()
     }
   }
@@ -1103,7 +1118,7 @@ impl Spares {
   /// and the count is full; else lets it go.
   fn give(&mut self, mut buffer: Vec<u8>) {
     let capacity = to_u64(buffer.capacity());
-    if capacity == 0 {
+    if capacity == 0 || capacity > self.max_entry {
       return;
     }
     if self.held.len() >= SPARES {
@@ -1382,9 +1397,10 @@ impl Intake {
         last: None,
         last_later: false,
         cache: BaseCache::within(room),
+        active_file_bases: HashSet::new(),
         positions: BTreeMap::new(),
         next_rev: None,
-        spares: Spares::within(room),
+        spares: Spares::within(room, to_u64(store.window())),
         last_identity: None,
         last_batch_identities: BTreeMap::new(),
         logged: false,
@@ -1999,6 +2015,11 @@ impl Taker {
     let begun = self.begin_patched(
       (&path, &revision, place),
       (&revisions, at, after),
+      (
+        frame.based_later(&revisions, at),
+        frame.last_on_base(&revisions, at),
+        at.saturating_add(1) >= revisions.len(),
+      ),
       (store, admission),
     );
     self.path = Some(path);
@@ -2023,12 +2044,39 @@ impl Taker {
     }
     self.last_later = false;
     self.cache.clear(&mut self.spares);
+    self.active_file_bases.clear();
     self.positions.clear();
     self.last_identity = None;
     self.last_batch_identities.clear();
     self.next_rev = None;
     self.logged = false;
     self.stage = stage;
+  }
+
+  /// Updates `self.active_file_bases` after committing one file revision: releases `base` when
+  /// `last_on_base` fires and registers `node` when `based_later && !is_last_in_group`.
+  pub(super) fn note_active_file_base(
+    &mut self,
+    base: Node,
+    node: Node,
+    (based_later, last_on_base, is_last_in_group): (bool, bool, bool),
+  ) {
+    if last_on_base {
+      self.active_file_bases.remove(&base);
+    }
+    if based_later && !is_last_in_group {
+      self.active_file_bases.insert(node);
+    }
+  }
+
+  /// Borrows an in-RAM cached base text from `self.last` or `self.cache` when present.
+  pub(super) fn cached_base_text(&self, node: &Node) -> Option<&[u8]> {
+    if let Some((last_node, text)) = &self.last
+      && last_node == node
+    {
+      return Some(text.as_slice());
+    }
+    self.cache.held.get(node).map(Vec::as_slice)
   }
 
   /// Whether `log` held zero rows in `fork` before the current log group began (`S7c1`).

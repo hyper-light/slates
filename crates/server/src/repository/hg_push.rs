@@ -3810,6 +3810,35 @@ struct TipRetain {
   budget: u64,
 }
 
+/// Bounded deferral state keeping active intra-push `based_later` file delta bases resident in
+/// `ContentStore` across `segment_let_go` until their final consumer (`last_on_base`) commits,
+/// preventing `Stepped::Store` readbacks and permanent `slates-store` `TextCache` allocations.
+#[derive(Default)]
+struct DeferredFileBases {
+  /// Deferred `(entry, tree_bytes)` pairs still protecting active `based_later` windows.
+  entries: Vec<(slates_hg::filerev::FileContents, u64)>,
+  /// Combined retained byte footprint of `entries`.
+  bytes: u64,
+  /// Derived retention cap (`segment_resident_bytes / 2`, R3).
+  budget: u64,
+}
+
+impl Drop for DeferredFileBases {
+  fn drop(&mut self) {
+    if !self.entries.is_empty() {
+      let entries: Vec<_> = core::mem::take(&mut self.entries)
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect();
+      self.bytes = 0;
+      let _ = crate::state::with_state(|state| {
+        let _ = super::hg_run::let_go_landed(state, None, &entries);
+        super::hg_run::settle_deferred_if_due(state);
+      });
+    }
+  }
+}
+
 /// A push's intake while it is taken (A-720), given back by its drop if it is not finished: a push whose connection
 /// ends mid-intake leaves the store as it was.
 pub(crate) struct Taking {
@@ -4049,14 +4078,6 @@ impl Taking {
       budget,
     });
     true
-  }
-
-  /// Mutable views of `self.tip_retain` and `self.let_go_costs` for [`segment_let_go`].
-  fn tip_retain_and_let_go_mut(&mut self) -> (Option<&mut TipRetain>, &mut vcs_store::TurnCosts) {
-    let retain = self.tip_retain.as_mut().filter(|retain| {
-      (!retain.nodes.is_empty() && retain.budget > 0) || !retain.windows.is_empty()
-    });
-    (retain, &mut self.let_go_costs)
   }
 
   /// Bounds the intake's batched base-cache once segment sizing and admission are settled.
@@ -4400,10 +4421,15 @@ async fn taking_begun(
     admitted_its_need(state, (&mut taking, step), (room, admitted))
   })?;
   if sized.is_ok() {
-    // Bound the base cache to one disk segment (`slice_bound`, 2 MiB on 16 KiB pages) clamped by
-    // remaining admission rather than the whole resident window, keeping intra-push merge bases
-    // hot without inflating peak RSS.
-    taking.set_cache_bound(room.left().min(slice_bound));
+    // Derived: half of one resident segment (`segment_resident_bytes / 2`, matching one pipelined
+    // batch's share, floored at `slice_bound`) clamped by remaining admission so overlapping
+    // multi-window branch-back `based_later` bases (e.g. `i18n/ja.po` rev 98 + rev 100 = 2.86 MiB)
+    // stay hot until `last_on_base` without evicting each other or inflating peak RSS (R3).
+    let cache_bound = resident_bound
+      .checked_div(2)
+      .unwrap_or(slice_bound)
+      .max(slice_bound);
+    taking.set_cache_bound(room.left().min(cache_bound));
   }
   Some(sized.map(|()| taking))
 }
@@ -4602,6 +4628,16 @@ struct SegmentPipeline {
   in_flight_bytes: u64,
 }
 
+/// Active push segment pipeline paired with its bounded active `based_later` file-base deferral
+/// buffer (`DeferredFileBases`, cancel-safe on drop).
+#[derive(Default)]
+struct LandingPipe {
+  /// Ordered FIFO async segment landing pipeline.
+  queue: SegmentPipeline,
+  /// Active `based_later` file bases deferred past `segment_let_go` until `last_on_base` commits.
+  deferred: DeferredFileBases,
+}
+
 impl SegmentPipeline {
   /// Whether no segments are currently in flight.
   fn is_empty(&self) -> bool {
@@ -4744,6 +4780,7 @@ async fn run_segment_pipeline_worker(
 async fn settle_flight_result(
   pending: InFlightSegment,
   (mut held, ok): (super::hg_run::HeldSegment, bool),
+  deferred: &mut DeferredFileBases,
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
@@ -4759,8 +4796,7 @@ async fn settle_flight_result(
   room.give_back(pending.section_charged);
   match kept {
     Ok(kept) => {
-      let (retain, let_go_costs) = taking.tip_retain_and_let_go_mut();
-      segment_let_go(run, pending.contents, kept, retain, let_go_costs).await?;
+      segment_let_go(run, pending.contents, kept, taking, deferred).await?;
       room.give_back(pending.charged);
       #[cfg(test)]
       super::hg_run::parked_for_a_crash(run).await;
@@ -4773,15 +4809,15 @@ async fn settle_flight_result(
 /// Awaits and settles the oldest in-flight segment in `pipeline`, keeping remote verify workers
 /// fed and cooperatively stealing verify tail items while `slates-store` writes to disk.
 async fn flush_oldest_segment(
-  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
+  (pipeline, verify_pool): (&mut LandingPipe, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  let Some(pending) = pipeline.pop_front() else {
+  let Some(pending) = pipeline.queue.pop_front() else {
     return Some(Ok(()));
   };
-  let Some(out_rx) = pipeline.out_rx.as_mut() else {
+  let Some(out_rx) = pipeline.queue.out_rx.as_mut() else {
     room.give_back(pending.section_charged);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
@@ -4793,18 +4829,48 @@ async fn flush_oldest_segment(
     room.give_back(pending.section_charged);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
-  settle_flight_result(pending, result, taking, room, run).await
+  settle_flight_result(pending, result, &mut pipeline.deferred, taking, room, run).await
 }
 
 /// Awaits and settles every in-flight segment in `pipeline` in strict FIFO order.
 async fn flush_all_segments(
-  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
+  (pipeline, verify_pool): (&mut LandingPipe, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  while !pipeline.is_empty() {
+  while !pipeline.queue.is_empty() {
     if let Err(outcome) = flush_oldest_segment((pipeline, verify_pool), taking, room, run).await? {
+      return Some(Err(outcome));
+    }
+  }
+  Some(Ok(()))
+}
+
+/// Awaits and settles every in-flight manifest/non-deferred segment directly on `SegmentPipeline`.
+async fn flush_all_segments_queue(
+  (queue, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<(), PushOutcome>> {
+  let mut empty_deferred = DeferredFileBases::default();
+  while let Some(pending) = queue.pop_front() {
+    let Some(out_rx) = queue.out_rx.as_mut() else {
+      room.give_back(pending.section_charged);
+      return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
+    };
+    let recv_fut = core::pin::pin!(out_rx.recv());
+    let Ok(result) = verify_pool
+      .await_while_pumping_and_stealing(recv_fut, true)
+      .await
+    else {
+      room.give_back(pending.section_charged);
+      return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
+    };
+    if let Err(outcome) =
+      settle_flight_result(pending, result, &mut empty_deferred, taking, room, run).await?
+    {
       return Some(Err(outcome));
     }
   }
@@ -4814,14 +4880,14 @@ async fn flush_all_segments(
 /// Non-blockingly settles every completed segment at the head of `pipeline` (`try_recv`), releasing
 /// `ContentStore` texts, `HeldSegment` sections, and admission room without parking shard 0.
 async fn flush_ready_segments(
-  pipeline: &mut SegmentPipeline,
+  pipeline: &mut LandingPipe,
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  while !pipeline.is_empty() {
+  while !pipeline.queue.is_empty() {
     let ready = {
-      let Some(out_rx) = pipeline.out_rx.as_mut() else {
+      let Some(out_rx) = pipeline.queue.out_rx.as_mut() else {
         return Some(Ok(()));
       };
       match out_rx.try_recv() {
@@ -4830,14 +4896,16 @@ async fn flush_ready_segments(
         Err(_) => Err(()),
       }
     };
-    let Some(pending) = pipeline.pop_front() else {
+    let Some(pending) = pipeline.queue.pop_front() else {
       return Some(Ok(()));
     };
     let Ok(result) = ready else {
       room.give_back(pending.section_charged);
       return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
     };
-    if let Err(outcome) = settle_flight_result(pending, result, taking, room, run).await? {
+    if let Err(outcome) =
+      settle_flight_result(pending, result, &mut pipeline.deferred, taking, room, run).await?
+    {
       return Some(Err(outcome));
     }
   }
@@ -4851,13 +4919,9 @@ async fn handle_step_refusal(
   repository: RepositoryId,
   (taking, refused): (&mut Taking, IntakeRefused),
   (room, admitted): (&mut Admission, &mut u64),
-  (run, pipeline, verify_pool): (
-    &mut super::hg_run::Run,
-    &mut SegmentPipeline,
-    &mut VerifyPool,
-  ),
+  (run, pipeline, verify_pool): (&mut super::hg_run::Run, &mut LandingPipe, &mut VerifyPool),
 ) -> Option<Result<(), PushOutcome>> {
-  if !pipeline.is_empty() && refused.past_admission().is_some() {
+  if !pipeline.queue.is_empty() && refused.past_admission().is_some() {
     return flush_all_segments((pipeline, verify_pool), taking, room, run).await;
   }
   retaken(repository, (taking, refused), (room, admitted)).await
@@ -6276,7 +6340,7 @@ async fn apply_and_pipeline_batch(
   (room, admitted): (&mut Admission, &mut u64),
   (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
-    &mut SegmentPipeline,
+    &mut LandingPipe,
     &mut VerifyPool,
     &mut bool,
   ),
@@ -6298,7 +6362,7 @@ async fn apply_and_pipeline_batch(
     applied.is_ok(),
     entered_files,
     taking,
-    (room, pipeline.in_flight_bytes()),
+    (room, pipeline.queue.in_flight_bytes()),
     verify_pool,
   )
   .await;
@@ -6315,7 +6379,8 @@ async fn apply_and_pipeline_batch(
   }
   if entered_files
     && let Err(outcome) =
-      release_older_manifests_with_pool((pipeline, verify_pool), taking, room, run).await?
+      release_older_manifests_with_pool((&mut pipeline.queue, verify_pool), taking, room, run)
+        .await?
   {
     verify_pool.discard_all_and_count();
     return Some(Err(outcome));
@@ -6343,7 +6408,7 @@ async fn try_batch_step(
   (room, admitted): (&mut Admission, &mut u64),
   (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
-    &mut SegmentPipeline,
+    &mut LandingPipe,
     &mut VerifyPool,
     &mut bool,
   ),
@@ -6361,7 +6426,7 @@ async fn try_batch_step(
       .map(|()| true),
     );
   }
-  let in_flight_bytes = pipeline.in_flight_bytes();
+  let in_flight_bytes = pipeline.queue.in_flight_bytes();
   let Some(done) = next_verified_batch(taking, room, in_flight_bytes, verify_pool).await? else {
     return Some(Ok(false));
   };
@@ -6389,7 +6454,7 @@ async fn step_serial_slice(
   (room, admitted): (&mut Admission, &mut u64),
   (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
-    &mut SegmentPipeline,
+    &mut LandingPipe,
     &mut VerifyPool,
     &mut bool,
   ),
@@ -6415,7 +6480,8 @@ async fn step_serial_slice(
   }
   if entered_files
     && let Err(outcome) =
-      release_older_manifests_with_pool((pipeline, verify_pool), taking, room, run).await?
+      release_older_manifests_with_pool((&mut pipeline.queue, verify_pool), taking, room, run)
+        .await?
   {
     return Some(Err(outcome));
   }
@@ -6428,6 +6494,20 @@ async fn step_serial_slice(
   .await
 }
 
+/// Flushes remaining in-flight segments and releases deferred active file bases on `Stepped::Done`.
+async fn finish_stepped_done(
+  (pipeline, verify_pool): (&mut LandingPipe, &mut VerifyPool),
+  taking: &mut Taking,
+  room: &mut Admission,
+  run: &mut super::hg_run::Run,
+) -> Option<Result<bool, PushOutcome>> {
+  if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
+    return Some(Err(outcome));
+  }
+  release_deferred_file_bases(run, &mut pipeline.deferred, &mut taking.let_go_costs).await?;
+  Some(Ok(true))
+}
+
 /// Completes the outcome of one serial slice after any cut segments have been pipelined.
 async fn settle_serial_outcome(
   repository: RepositoryId,
@@ -6435,7 +6515,7 @@ async fn settle_serial_outcome(
   (room, admitted): (&mut Admission, &mut u64),
   (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
-    &mut SegmentPipeline,
+    &mut LandingPipe,
     &mut VerifyPool,
     &mut bool,
   ),
@@ -6445,11 +6525,7 @@ async fn settle_serial_outcome(
       slates_rt::futures::yield_now().await;
       Some(Ok(false))
     }
-    Ok(Stepped::Done) => Some(
-      flush_all_segments((pipeline, verify_pool), taking, room, run)
-        .await?
-        .map(|()| true),
-    ),
+    Ok(Stepped::Done) => finish_stepped_done((pipeline, verify_pool), taking, room, run).await,
     Ok(Stepped::Store) => {
       if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
         return Some(Err(outcome));
@@ -6481,7 +6557,8 @@ async fn stepped_to_end(
   (room, admitted): (&mut Admission, &mut u64),
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  let mut pipeline = SegmentPipeline::default();
+  let mut pipeline = LandingPipe::default();
+  pipeline.deferred.budget = active_base_defer_budget(room.left());
   let mut verify_pool = VerifyPool::default();
   let mut unsynced_buffered = false;
   loop {
@@ -6532,7 +6609,7 @@ async fn segments_pipelined(
   (room, admitted): (&mut Admission, u64),
   (run, pipeline, verify_pool, unsynced): (
     &mut super::hg_run::Run,
-    &mut SegmentPipeline,
+    &mut LandingPipe,
     &mut VerifyPool,
     &mut bool,
   ),
@@ -6582,8 +6659,8 @@ async fn settle_segment_sync(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
   QueuedSegment { mut held, parts }: QueuedSegment,
-  contents: Vec<slates_hg::filerev::FileContents>,
-  charged: u64,
+  (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
+  deferred: &mut DeferredFileBases,
   (room, run, taking): (&mut Admission, &mut super::hg_run::Run, &mut Taking),
 ) -> Option<Result<(), PushOutcome>> {
   let ok = land_held_buffered_with_parts(disk, repository, &held, parts)
@@ -6599,8 +6676,7 @@ async fn settle_segment_sync(
   })?;
   match kept {
     Ok(kept) => {
-      let (retain, let_go_costs) = taking.tip_retain_and_let_go_mut();
-      segment_let_go(run, contents, kept, retain, let_go_costs).await?;
+      segment_let_go(run, contents, kept, taking, deferred).await?;
       room.give_back(charged);
       #[cfg(test)]
       super::hg_run::parked_for_a_crash(run).await;
@@ -6613,7 +6689,7 @@ async fn settle_segment_sync(
 /// Ensures `pipeline` has a free FIFO slot and `room` can absorb `section_bytes` by draining
 /// completed segments non-blockingly and awaiting oldest in-flight segments only when needed.
 async fn make_pipeline_room(
-  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
+  (pipeline, verify_pool): (&mut LandingPipe, &mut VerifyPool),
   taking: &mut Taking,
   room: &mut Admission,
   run: &mut super::hg_run::Run,
@@ -6622,7 +6698,7 @@ async fn make_pipeline_room(
   if let Err(outcome) = flush_ready_segments(pipeline, taking, room, run).await? {
     return Some(Err(outcome));
   }
-  while pipeline.is_full() || (room.left() < section_bytes && !pipeline.is_empty()) {
+  while pipeline.queue.is_full() || (room.left() < section_bytes && !pipeline.queue.is_empty()) {
     if let Err(outcome) = flush_oldest_segment((pipeline, verify_pool), taking, room, run).await? {
       return Some(Err(outcome));
     }
@@ -6664,7 +6740,7 @@ async fn dispatch_segment_land(
   mut queued: QueuedSegment,
   (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
-  (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
+  (pipeline, verify_pool): (&mut LandingPipe, &mut VerifyPool),
 ) -> Option<SegmentDispatch> {
   if must_sync {
     if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
@@ -6703,7 +6779,7 @@ async fn dispatch_segment_land(
     charged,
     section_charged,
   };
-  match pipeline.push(disk.clone(), repository, queued, meta) {
+  match pipeline.queue.push(disk.clone(), repository, queued, meta) {
     Ok(()) => Some(SegmentDispatch::Queued),
     Err(outcome) => {
       room.give_back(section_charged);
@@ -6720,7 +6796,7 @@ async fn start_segment_land(
   taking: &mut Taking,
   mut segment: PushSegment,
   (room, run): (&mut Admission, &mut super::hg_run::Run),
-  (pipeline, verify_pool, unsynced): (&mut SegmentPipeline, &mut VerifyPool, &mut bool),
+  (pipeline, verify_pool, unsynced): (&mut LandingPipe, &mut VerifyPool, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
   let mut queued = match prepare_held_segment(repository, taking, &mut segment, verify_pool).await?
@@ -6764,8 +6840,8 @@ async fn start_segment_land(
     &disk,
     repository,
     queued,
-    contents,
-    charged,
+    (contents, charged),
+    &mut pipeline.deferred,
     (room, run, taking),
   )
   .await?;
@@ -7268,7 +7344,8 @@ async fn release_older_manifests_with_pool(
   room: &mut Admission,
   run: &mut super::hg_run::Run,
 ) -> Option<Result<(), PushOutcome>> {
-  if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
+  if let Err(outcome) = flush_all_segments_queue((pipeline, verify_pool), taking, room, run).await?
+  {
     return Some(Err(outcome));
   }
   let older = crate::state::with_state(|state| select_older_manifests(state, taking, run))?;
@@ -7295,21 +7372,117 @@ async fn release_older_manifests_with_pool(
   Some(Ok(()))
 }
 
-/// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
-/// slice of bytes, a revision at least, under A-783 adaptive pacing), optionally retaining bounded tip files resident
-/// until `let_go_committed` to eliminate `Store::text_slice` readback during `WorkBuild`, and
-/// settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees reach one disk segment.
-async fn segment_let_go(
-  run: &mut super::hg_run::Run,
+/// Marks still-needed deferred and incoming entries within `budget`, collecting all protected
+/// `ContentStore` window identities into `active_windows`.
+fn select_active_base_windows(
+  content: &slates_vcs::ContentStore,
+  prev: &[(slates_hg::filerev::FileContents, u64)],
+  contents: &[slates_hg::filerev::FileContents],
+  intake: Option<&Intake>,
+  budget: u64,
+) -> (HashSet<slates_vcs::ContentId>, u64, Vec<Option<u64>>) {
+  let is_needed = |entry: &slates_hg::filerev::FileContents| {
+    intake.is_some_and(|taking| taking.active_file_base_needed(&entry.path, &entry.node))
+  };
+  let mut active_windows = HashSet::new();
+  let mut retained_bytes = 0_u64;
+  for (entry, bytes) in prev {
+    if is_needed(entry) {
+      retained_bytes = retained_bytes.saturating_add(*bytes);
+      record_entry_windows(content, entry, &mut active_windows);
+    }
+  }
+  let mut keep_incoming = Vec::with_capacity(contents.len());
+  for entry in contents {
+    let bytes = is_needed(entry).then(|| entry_content_bytes(content, entry));
+    let keep = bytes.is_some_and(|len| retained_bytes.saturating_add(len) <= budget);
+    if let (true, Some(len)) = (keep, bytes) {
+      retained_bytes = retained_bytes.saturating_add(len);
+      record_entry_windows(content, entry, &mut active_windows);
+    }
+    keep_incoming.push(if keep { bytes } else { None });
+  }
+  (active_windows, retained_bytes, keep_incoming)
+}
+
+/// Splits existing `prev` deferred entries and incoming `contents` into `(next_deferred,
+/// next_bytes, ready_to_release)` against `active_windows`, keeping every still-needed base
+/// within `budget` plus any entry sharing its `ContentStore` windows.
+fn partition_active_base_entries(
+  content: &slates_vcs::ContentStore,
+  prev: Vec<(slates_hg::filerev::FileContents, u64)>,
   contents: Vec<slates_hg::filerev::FileContents>,
+  intake: Option<&Intake>,
+  budget: u64,
+) -> (
+  Vec<(slates_hg::filerev::FileContents, u64)>,
+  u64,
+  Vec<slates_hg::filerev::FileContents>,
+) {
+  let (active_windows, retained_bytes, keep_incoming) =
+    select_active_base_windows(content, &prev, &contents, intake, budget);
+  let is_needed = |entry: &slates_hg::filerev::FileContents| {
+    intake.is_some_and(|taking| taking.active_file_base_needed(&entry.path, &entry.node))
+  };
+  let mut next_deferred = Vec::new();
+  let mut ready = Vec::new();
+  for (entry, bytes) in prev {
+    if is_needed(&entry) || entry_shares_retained_window(content, &entry, &active_windows) {
+      next_deferred.push((entry, bytes));
+    } else {
+      ready.push(entry);
+    }
+  }
+  for (entry, kept_bytes) in contents.into_iter().zip(keep_incoming) {
+    if let Some(bytes) = kept_bytes {
+      next_deferred.push((entry, bytes));
+    } else if entry_shares_retained_window(content, &entry, &active_windows) {
+      next_deferred.push((entry, 0));
+    } else {
+      ready.push(entry);
+    }
+  }
+  (next_deferred, retained_bytes, ready)
+}
+
+/// Partitions `deferred.entries` and incoming `contents` against currently needed `based_later`
+/// file bases: releases every deferred entry no longer needed and not sharing windows with any
+/// still-needed base, and defers incoming entries that are needed (within `deferred.budget`) or
+/// share windows with active deferred bases.
+fn filter_active_file_bases(
+  state: &mut ShardState,
+  contents: Vec<slates_hg::filerev::FileContents>,
+  intake: Option<&Intake>,
+  deferred: &mut DeferredFileBases,
+) -> Vec<slates_hg::filerev::FileContents> {
+  if deferred.budget == 0 && deferred.entries.is_empty() {
+    return contents;
+  }
+  vcs_store::lent_state(state, |state| {
+    let prev = core::mem::take(&mut deferred.entries);
+    let Some(content) = state.vcs_stores.content() else {
+      let mut out: Vec<_> = prev.into_iter().map(|(entry, _)| entry).collect();
+      deferred.bytes = 0;
+      out.extend(contents);
+      return out;
+    };
+    let (next_deferred, next_bytes, ready) =
+      partition_active_base_entries(content, prev, contents, intake, deferred.budget);
+    deferred.entries = next_deferred;
+    deferred.bytes = next_bytes;
+    ready
+  })
+}
+
+/// Lets go of `to_release` from `ContentStore` in A-783 paced slices, updates `run.texts_landed`,
+/// records `PUSH_HELD_HIGH_BYTES` / `PUSH_TEXTS_HIGH_BYTES`, and settles deferred arena frees when
+/// due.
+async fn let_go_entries_paced(
+  run: &mut super::hg_run::Run,
+  to_release: Vec<slates_hg::filerev::FileContents>,
   kept: u64,
-  retain: Option<&mut TipRetain>,
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
-  let to_release = match retain {
-    Some(retain) => crate::state::with_state(|state| filter_tip_retained(state, contents, retain))?,
-    None => contents,
-  };
   let mut freed = 0u64;
   let mut at = 0usize;
   while let Some(rest) = to_release.get(at..).filter(|rest| !rest.is_empty()) {
@@ -7332,6 +7505,59 @@ async fn segment_let_go(
     state.count_max(PUSH_TEXTS_HIGH_BYTES, texts);
     super::hg_run::settle_deferred_if_due(state);
   })
+}
+
+/// Derived retention budget for active `based_later` file bases across `segment_let_go`
+/// (`segment_resident_bytes / 2`, floored at `segment_bytes`, clamped by remaining admission; R3).
+fn active_base_defer_budget(room_left: u64) -> u64 {
+  crate::state::with_state(|state| {
+    let slice = super::hg_run::segment_bytes(state);
+    let resident = super::hg_run::segment_resident_bytes(state);
+    let bound = resident.checked_div(2).unwrap_or(slice).max(slice);
+    room_left.min(bound)
+  })
+  .unwrap_or(0)
+}
+
+/// Drains any remaining deferred active-base file entries unconditionally once intake reaches
+/// `Stepped::Done` so zero non-tip file windows survive past `take_sliced`.
+async fn release_deferred_file_bases(
+  run: &mut super::hg_run::Run,
+  deferred: &mut DeferredFileBases,
+  costs: &mut vcs_store::TurnCosts,
+) -> Option<()> {
+  if deferred.entries.is_empty() {
+    return Some(());
+  }
+  let entries: Vec<_> = core::mem::take(&mut deferred.entries)
+    .into_iter()
+    .map(|(entry, _)| entry)
+    .collect();
+  deferred.bytes = 0;
+  let_go_entries_paced(run, entries, 0, costs).await
+}
+
+/// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
+/// slice of bytes, a revision at least, under A-783 adaptive pacing), optionally retaining bounded tip files resident
+/// until `let_go_committed` and deferring active `based_later` file bases until `last_on_base` commits, and
+/// settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees reach one disk segment.
+async fn segment_let_go(
+  run: &mut super::hg_run::Run,
+  contents: Vec<slates_hg::filerev::FileContents>,
+  kept: u64,
+  taking: &mut Taking,
+  deferred: &mut DeferredFileBases,
+) -> Option<()> {
+  let to_release = crate::state::with_state(|state| {
+    let tip_filtered = match taking.tip_retain.as_mut().filter(|retain| {
+      (!retain.nodes.is_empty() && retain.budget > 0) || !retain.windows.is_empty()
+    }) {
+      Some(retain) => filter_tip_retained(state, contents, retain),
+      None => contents,
+    };
+    filter_active_file_bases(state, tip_filtered, taking.intake.as_ref(), deferred)
+  })?;
+  let_go_entries_paced(run, to_release, kept, &mut taking.let_go_costs).await
 }
 
 /// Counter: the turns a push's or an import's segment payloads were made into stock's revlog chunks in ([`chunk_turn`];
@@ -7517,6 +7743,40 @@ async fn pack_chunk_wave(
   Some((slices, at))
 }
 
+/// Pre-computes exact `(rev_range, plain_bytes, step_budget)` slices for [`pack_bulk_chunk_wave`]
+/// so each [`ChunkSlice::bytes`] allocates exact capacity once with zero exponential `Vec` growth.
+fn plan_bulk_chunk_slices(
+  texts: &[slates_hg::push::intake::KeptText],
+  start: usize,
+  max_slices: usize,
+  target: u64,
+) -> Vec<(core::ops::Range<usize>, usize, u64)> {
+  let mut plan = Vec::with_capacity(max_slices);
+  let mut from = start;
+  let mut cur_cost = 0u64;
+  let mut cur_plain = 0usize;
+  for (offset, kept) in texts.get(start..).unwrap_or(&[]).iter().enumerate() {
+    let at = start.saturating_add(offset);
+    let cost = delta_step_cost(kept);
+    let plain = usize::try_from(delta_plain_bytes(kept)).unwrap_or(usize::MAX);
+    if at > from
+      && plan.len().saturating_add(1) < max_slices
+      && cur_cost.saturating_add(cost) > target
+    {
+      plan.push((from..at, cur_plain, cur_cost.max(target)));
+      from = at;
+      cur_cost = 0;
+      cur_plain = 0;
+    }
+    cur_cost = cur_cost.saturating_add(cost);
+    cur_plain = cur_plain.saturating_add(plain);
+  }
+  if from < texts.len() {
+    plan.push((from..texts.len(), cur_plain, cur_cost.max(target)));
+  }
+  plan
+}
+
 /// Packs an entire segment's deltas from `texts[start..]` into at most `bulk_workers` coarse
 /// [`ChunkSlice`] items for one single `BulkPool` wave (R3: target per slice
 /// `max(budget, total_cost / bulk_workers)`). Each slice's worker step budget is set to its packed
@@ -7540,42 +7800,26 @@ async fn pack_bulk_chunk_wave(
     .div_ceil(u64::try_from(max_slices).unwrap_or(1))
     .max(budget)
     .max(1);
-  let mut slices = Vec::with_capacity(max_slices);
-  let mut current = ChunkSlice {
-    texts: Vec::new(),
-    bytes: Vec::new(),
-    budget: target,
-  };
-  let mut current_cost = 0u64;
+  let plan = plan_bulk_chunk_slices(texts, start, max_slices, target);
+  let mut slices = Vec::with_capacity(plan.len());
   let mut copied_turn = 0u64;
   let mut at = start;
-  while let Some(kept) = texts.get(at) {
-    let cost = delta_step_cost(kept);
-    if !current.texts.is_empty()
-      && slices.len().saturating_add(1) < max_slices
-      && current_cost.saturating_add(cost) > target
-    {
-      current.budget = current_cost.max(target);
-      slices.push(current);
-      current = ChunkSlice {
-        texts: Vec::new(),
-        bytes: Vec::new(),
-        budget: target,
-      };
-      current_cost = 0;
+  for (range, plain_cap, slice_budget) in plan {
+    let mut part = ChunkSlice {
+      texts: Vec::with_capacity(range.len()),
+      bytes: Vec::with_capacity(plain_cap),
+      budget: slice_budget,
+    };
+    for kept in texts.get(range.clone())? {
+      push_chunk_entry(&mut part, kept, slice)?;
+      copied_turn = copied_turn.saturating_add(delta_plain_bytes(kept));
+      at = at.saturating_add(1);
+      if copied_turn >= budget {
+        copied_turn = 0;
+        slates_rt::futures::yield_now().await;
+      }
     }
-    push_chunk_entry(&mut current, kept, slice)?;
-    current_cost = current_cost.saturating_add(cost);
-    copied_turn = copied_turn.saturating_add(delta_plain_bytes(kept));
-    at = at.saturating_add(1);
-    if copied_turn >= budget {
-      copied_turn = 0;
-      slates_rt::futures::yield_now().await;
-    }
-  }
-  if !current.texts.is_empty() {
-    current.budget = current_cost.max(target);
-    slices.push(current);
+    slices.push(part);
   }
   Some((slices, at))
 }
@@ -7642,8 +7886,8 @@ async fn merge_chunk_wave(
       (bytes, places)
     }
   });
-  out.0.reserve(extra_bytes);
-  out.1.reserve(extra_places);
+  out.0.reserve_exact(extra_bytes);
+  out.1.reserve_exact(extra_places);
   let mut copied_turn = 0u64;
   for item in done {
     let part = item.ok()?;
@@ -11290,6 +11534,246 @@ mod verify_pool_tests {
     assert_eq!(followup_actual.changesets, expected.changesets);
     assert_eq!(followup_actual.kept, expected.kept);
     assert_eq!(followup_actual.texts, expected.texts);
+  }
+
+  /// Builds a CG03 `ChangegroupPart` for a single multi-window (`> 256 KiB` window) file
+  /// Generates `rev_count` synthetic multi-window `i18n/ja.po` bodies (`1.125–1.25 MiB` each).
+  fn branch_back_ja_po_texts(rev_count: usize) -> Vec<Vec<u8>> {
+    let mut texts: Vec<Vec<u8>> = Vec::with_capacity(rev_count);
+    for rev in 0..rev_count {
+      let size = if matches!(rev, 12 | 13 | 15 | 16..=17) {
+        1280 << 10
+      } else {
+        1152 << 10
+      };
+      let mut body = Vec::with_capacity(size);
+      let mut line = 0_usize;
+      while body.len() < size {
+        let tag = if line == rev % 32 { rev } else { 0 };
+        body.extend_from_slice(
+          format!("msgid \"ja_po_entry_{line:05}_rev_{tag:02}_padding_line\"\n").as_bytes(),
+        );
+        line += 1;
+      }
+      body.truncate(size);
+      texts.push(body);
+    }
+    texts
+  }
+
+  /// replicating `i18n/ja.po`'s overlapping `based_later` branch-backs (`rev 11 -> 12 & 14`,
+  /// `rev 12 -> 13 & 15`, `rev 13 -> 16`).
+  fn branch_back_ja_po_part() -> ChangegroupPart {
+    use slates_hg::changegroup::{Changegroup, Group, Revision, Version};
+    use slates_hg::{NULL_NODE, Node, delta, node};
+
+    let rev_count = 18_usize;
+    let texts = branch_back_ja_po_texts(rev_count);
+    let hex = |n: &Node| -> Vec<u8> {
+      let mut out = Vec::new();
+      slates_hg::pushkey::encode_hex(n, &mut out);
+      out
+    };
+    let mut cs_node = NULL_NODE;
+    let mut mf_node = NULL_NODE;
+    let mut file_nodes: Vec<Node> = Vec::with_capacity(rev_count);
+    let mut cs_meta = Vec::with_capacity(rev_count);
+    let mut mf_meta = Vec::with_capacity(rev_count);
+    let mut file_meta = Vec::with_capacity(rev_count);
+    let mut datas: Vec<Vec<u8>> = Vec::with_capacity(rev_count * 3);
+    for (rev, text) in texts.iter().enumerate() {
+      let file_p1 = file_nodes.last().copied().unwrap_or(NULL_NODE);
+      let f_node = node::compute(&file_p1, &NULL_NODE, text).expect("file node");
+      let mf_text = [&b"i18n/ja.po\0"[..], &hex(&f_node), b"\n"].concat();
+      let next_mf = node::compute(&mf_node, &NULL_NODE, &mf_text).expect("mf node");
+      let cs_text = [
+        &hex(&next_mf)[..],
+        b"\ntest\n0 0\ni18n/ja.po\n\nrev ",
+        rev.to_string().as_bytes(),
+      ]
+      .concat();
+      let next_cs = node::compute(&cs_node, &NULL_NODE, &cs_text).expect("cs node");
+      let mut cs_full = Vec::new();
+      delta::encode_full_text(&cs_text, &mut cs_full).expect("encode cs");
+      cs_meta.push((next_cs, cs_node, datas.len()));
+      datas.push(cs_full);
+      let mut mf_full = Vec::new();
+      delta::encode_full_text(&mf_text, &mut mf_full).expect("encode mf");
+      mf_meta.push((next_mf, mf_node, next_cs, datas.len()));
+      datas.push(mf_full);
+      let base_idx = match rev {
+        0 => None,
+        14 => Some(11_usize),
+        15 => Some(12_usize),
+        16 => Some(13_usize),
+        _ => Some(rev - 1),
+      };
+      let mut file_delta = Vec::new();
+      let base_node = match base_idx {
+        None => {
+          delta::encode_full_text(text, &mut file_delta).expect("encode whole");
+          NULL_NODE
+        }
+        Some(base_rev) => {
+          delta::encode_lines(&texts[base_rev], text, &mut file_delta).expect("encode delta");
+          file_nodes[base_rev]
+        }
+      };
+      file_meta.push((f_node, file_p1, base_node, next_cs, datas.len()));
+      datas.push(file_delta);
+      file_nodes.push(f_node);
+      cs_node = next_cs;
+      mf_node = next_mf;
+    }
+    let mut revisions = Vec::with_capacity(rev_count * 3);
+    for (n, p1, data_idx) in &cs_meta {
+      revisions.push(Revision {
+        node: *n,
+        p1: *p1,
+        p2: NULL_NODE,
+        base: NULL_NODE,
+        link: *n,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &datas[*data_idx],
+        sidedata: None,
+      });
+    }
+    for (n, p1, link, data_idx) in &mf_meta {
+      revisions.push(Revision {
+        node: *n,
+        p1: *p1,
+        p2: NULL_NODE,
+        base: NULL_NODE,
+        link: *link,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &datas[*data_idx],
+        sidedata: None,
+      });
+    }
+    for (n, p1, base, link, data_idx) in &file_meta {
+      revisions.push(Revision {
+        node: *n,
+        p1: *p1,
+        p2: NULL_NODE,
+        base: *base,
+        link: *link,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &datas[*data_idx],
+        sidedata: None,
+      });
+    }
+    let cg = Changegroup {
+      version: Version::V03,
+      revisions,
+      changelog: 0..rev_count,
+      manifests: rev_count..2 * rev_count,
+      trees: Vec::new(),
+      files: vec![Group {
+        name: b"i18n/ja.po",
+        revisions: 2 * rev_count..3 * rev_count,
+      }],
+    };
+    let mut payload = Vec::new();
+    cg.encode(&mut payload).expect("encode cg03");
+    ChangegroupPart {
+      version: Version::V03,
+      payload,
+      ..changegroup(&history_of(&[("a", "f", b"x", None, "default")]), &[0])
+    }
+  }
+
+  /// W12-A1b Root Cause 1 end-to-end server regression (`i18n/ja.po` overlapping branch-back
+  /// `based_later` bases across batch + `SegmentPipeline`/`segment_let_go` cuts):
+  ///
+  /// Do: push an 18-revision multi-window (`1.125–1.25 MiB > 256 KiB` window, `~21 MiB` total)
+  /// `i18n/ja.po` changegroup with overlapping `based_later` bases (`rev 11 -> 12 & 14`,
+  /// `rev 12 -> 13 & 15`, `rev 13 -> 16`) onto a live 4-shard `StoredDaemon` under real production
+  /// `segment_bytes` (`2 MiB`) and `segment_resident_bytes` (`16 MiB`), so a real segment cuts
+  /// between `rev 11..13` (`3.625 MiB > 2 MiB`) and their consumers `rev 14..16`.
+  ///
+  /// Expect: `BASE_STORE_READS == 0` (zero `Stepped::Store` readbacks and zero `TextCache` pins),
+  /// non-vacuous `HG_PUSH_BULK_POOL_BATCHES > 0`, and byte-identical committed `HgIndex` vs a
+  /// 1-shard inline daemon.
+  #[test]
+  fn w12_a1b_branch_back_based_later_file_bases_zero_store_reads() {
+    let part = branch_back_ja_po_part();
+    let run = |name: &'static str, shards: u16, p: ChangegroupPart| {
+      let daemon = verify_test_daemon(name, shards);
+      let res = crate::test_store::run_on_first(
+        &daemon,
+        move || {
+          let p = p.clone();
+          async move {
+            let owner = slates_db::catalog::Principal::Uid {
+              host: slates_db::HostId(0),
+              uid: 1234,
+            };
+            let repo = crate::test_store::created(
+              &owner,
+              (
+                name,
+                slates_ipc::protocol::VcsTool::Mercurial,
+                slates_ipc::protocol::ObjectFormat::Sha1,
+                "branch:default:0",
+              ),
+            )
+            .await
+            .0;
+            let before_reads = read_counter(super::BASE_STORE_READS);
+            let before_bulk = read_counter(super::HG_PUSH_BULK_POOL_BATCHES);
+            super::tests::pushed_changegroup(repo, p).await;
+            let reads = read_counter(super::BASE_STORE_READS).saturating_sub(before_reads);
+            let bulk = read_counter(super::HG_PUSH_BULK_POOL_BATCHES).saturating_sub(before_bulk);
+            let snap = crate::state::with_state(|state| snapshot_committed_hg(state, repo))
+              .expect("snapshot committed hg");
+            (snap, reads, bulk)
+          }
+        },
+        std::time::Duration::from_secs(60),
+      );
+      daemon.stop();
+      res
+    };
+    let (inline_snap, inline_reads, _) = run("w12-a1b-japo-inline", 1, part.clone());
+    let (bulk_snap, bulk_reads, bulk_batches) = run("w12-a1b-japo-bulk", 4, part);
+    assert_eq!(bulk_snap.rendered, inline_snap.rendered);
+    assert_eq!(bulk_snap.topo_heads, inline_snap.topo_heads);
+    assert_eq!(bulk_snap.branch_head_revs, inline_snap.branch_head_revs);
+    assert_eq!(bulk_snap.cs_contents, inline_snap.cs_contents);
+    assert_eq!(bulk_snap.mf_contents, inline_snap.mf_contents);
+    let strip_file_sized = |snap: &CommittedHgSnapshot| {
+      snap
+        .file_contents
+        .iter()
+        .map(|(path, node, bytes, block, sized)| {
+          assert!(sized.is_some_and(|len| len > 0), "file rev must be sized");
+          (path.clone(), *node, *bytes, *block)
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+      strip_file_sized(&bulk_snap),
+      strip_file_sized(&inline_snap),
+      "branch-back multi-window push must match 1-shard inline oracle content byte-for-byte"
+    );
+    assert!(
+      bulk_batches > 0,
+      "non-vacuity: 4-shard push must run BulkPool batches"
+    );
+    assert_eq!(
+      inline_reads, 0,
+      "1-shard inline push must incur zero Stepped::Store base reads on branch-back based_later bases"
+    );
+    assert_eq!(
+      bulk_reads, 0,
+      "4-shard BulkPool push must incur zero Stepped::Store base reads on branch-back based_later bases"
+    );
   }
 }
 

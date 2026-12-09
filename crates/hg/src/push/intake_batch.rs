@@ -1414,7 +1414,11 @@ impl Taker {
       self.spares.give(old);
     }
     self.cache.clear(&mut self.spares);
+    self.active_file_bases.clear();
     if let Some((node, text, id)) = resume.last {
+      if resume.last_later {
+        self.active_file_bases.insert(node);
+      }
       self.last = Some((node, text));
       self.last_identity = Some((node, id));
     } else {
@@ -1422,6 +1426,7 @@ impl Taker {
     }
     self.last_later = resume.last_later;
     for (node, text, id) in resume.cached {
+      self.active_file_bases.insert(node);
       self
         .cache
         .put_with_identity(node, text, Some(id), room_left, &mut self.spares);

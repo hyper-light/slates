@@ -525,7 +525,7 @@ fn framed_at_level(
   let context = context.as_mut().ok_or(ChunkRefused::NoState)?;
   frame.clear();
   frame
-    .try_reserve(zstd_safe::compress_bound(plain.len()))
+    .try_reserve_exact(zstd_safe::compress_bound(plain.len()))
     .map_err(|_| ChunkRefused::NoState)?;
   // `compress2` writes from the buffer's start and sets its length; a one-shot frame names its content's size, as
   // python-zstandard's `ZstdCompressor.compress` writes it.

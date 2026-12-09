@@ -1068,6 +1068,7 @@ impl Taker {
             at: 0,
           });
         } else {
+          self.note_active_file_base(meta.base, meta.node, (based_later, last_on_base, false));
           self.advance_file_base_cache(
             meta,
             text_identity,
