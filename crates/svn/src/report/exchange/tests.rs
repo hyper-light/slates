@@ -688,3 +688,176 @@ fn a_turn_of_a_drive_ends_at_the_first_step_past_its_quantum() {
     assert!(sliced == whole, "{name}: other bytes");
   }
 }
+
+/// Parses every `ra_svn` item in `wire` from byte 0 to `wire.len()`, returning all top-level
+/// command/response names and the maximum `textdelta-chunk` string length seen.
+fn parse_exchange_wire(wire: &[u8]) -> (Vec<String>, usize) {
+  let bounds = crate::ra_svn::Bounds {
+    item_bytes: 256 * 1024,
+    word_bytes: 64,
+    depth: 16,
+    nodes: 4096,
+  };
+  let mut at = 0usize;
+  let mut names = Vec::new();
+  let mut max_chunk = 0usize;
+  while at < wire.len() {
+    let Ok(Parsed::Item { value, consumed }) = Parser::new(bounds).parse(&wire[at..]) else {
+      panic!(
+        "corrupt or truncated ra_svn framing at byte {at}/{}",
+        wire.len()
+      );
+    };
+    if let Value::List(parts) = &value
+      && let Some(Value::Word(name)) = parts.first()
+    {
+      names.push((*name).to_owned());
+      if *name == "textdelta-chunk"
+        && let [_, Value::List(params)] = parts.as_slice()
+        && let [Value::String(_), Value::String(chunk)] = params.as_slice()
+      {
+        max_chunk = max_chunk.max(chunk.len());
+      }
+    }
+    at += consumed;
+  }
+  (names, max_chunk)
+}
+
+/// Drives one non-loopback `Exchange` checkout of a 12 KiB incompressible file with `copy_step = 1024`
+/// and `room = 1024`, injecting `early_failure` after `early_after` write turns (if `Some`).
+fn run_multi_piece_exchange(
+  fixture: &Fixture,
+  early_after: Option<usize>,
+  early_failure: &[u8],
+) -> (Vec<u8>, Ending, usize) {
+  let established = session();
+  let ctx = Context {
+    session: &established,
+    session_path: "/trunk",
+    youngest: 1,
+    readable: true,
+    authenticated_now: false,
+    room: 1 << 20,
+    item_bytes: 1 << 20,
+    most_open: 64,
+  };
+  let request = Request {
+    kind: RequestKind::Update,
+    revision: Some(1),
+    target: String::new(),
+    depth: crate::report::Depth::Infinity,
+    send_copyfrom_args: false,
+    ignore_ancestry: false,
+    url: None,
+    text_deltas: true,
+  };
+  let mut out = Vec::new();
+  let Opened::Reporting(mut exchange) = Exchange::begin(&ctx, request, &mut out).unwrap() else {
+    panic!("exchange refused at begin");
+  };
+  exchange.set_loopback(false);
+  exchange.set_copy_step(Some(1024));
+  let report_bytes = b"( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ";
+  let mut held = report_bytes.to_vec();
+  let mut pending_answer = if early_after.is_none() {
+    SUCCESS_ANSWER.to_vec()
+  } else {
+    Vec::new()
+  };
+  let anonymous = rules_of(None);
+  let locks = LockTable::new();
+  let sources = Sources {
+    index: &fixture.index,
+    repository: &fixture.green,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&anonymous),
+  };
+  let budget = Budget {
+    room: 1024,
+    steps: 64,
+    quantum: None,
+  };
+  let mut wrote = 0usize;
+  loop {
+    match exchange.receive(&sources, &held, &mut out, budget) {
+      Ok(Turn::NeedMore { .. }) if !pending_answer.is_empty() => held.append(&mut pending_answer),
+      Ok(Turn::NeedMore { .. }) => return (out, Ending::Waiting, wrote),
+      Ok(Turn::Took { consumed }) => drop(held.drain(..consumed)),
+      Ok(Turn::Waiting(w)) => panic!("unexpected waiting {w:?}"),
+      Ok(Turn::Wrote) => {
+        wrote += 1;
+        if early_after == Some(wrote) {
+          held.extend_from_slice(early_failure);
+        }
+      }
+      Ok(Turn::Answered { consumed }) => {
+        held.drain(..consumed);
+        return (out, Ending::Answered, wrote);
+      }
+      Err(err) => return (out, Ending::Refused(err), wrote),
+    }
+  }
+}
+
+/// Builds a 1-revision fixture containing a 12 KiB incompressible ASCII file so LZ4 emits a
+/// multi-piece `svndiff2` `textdelta-chunk` (> `copy_step = 1024`).
+fn multi_piece_incompressible_fixture() -> Fixture {
+  const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let mut state = 0x517c_c1b7_2722_0a95u64;
+  let mut body = String::with_capacity(12 * 1024);
+  for _ in 0..(12 * 1024) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    body.push(char::from(ALPHABET[usize::try_from(state % 62).unwrap()]));
+  }
+  let hist = format!(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n\
+     put trunk/incomp.bin {body}\n"
+  );
+  let (index, green) = crate::report::drive::green::repository_from(&hist);
+  Fixture { index, green }
+}
+
+/// R4 Blocker 1 sibling red-first test (`Exchange::drive` + `looks_for_answer`): Do run a
+/// non-loopback `svndiff2+LZ4` `Exchange` (`copy_step = 1024`, `room = 1024`) over a 12 KiB
+/// incompressible file and inject an early client failure after every single write turn (including
+/// mid-`DeltaPiece` turns where `at > 0`). Expect: EVERY aborted wire stream parses completely via
+/// `ra_svn::Parser` from byte 0 to EOF and terminates cleanly in `abort-edit` + `failure` (never
+/// injecting `( abort-edit ( ) ) ` inside literal `textdelta-chunk` string bytes).
+#[test]
+fn r4_p1_early_client_abort_mid_delta_piece_preserves_ra_svn_framing() {
+  let fixture = multi_piece_incompressible_fixture();
+  let failure = b"( failure ( ( 155000 4:mine 0: 0 ) ) ) ";
+  let (full_wire, full_end, total_turns) = run_multi_piece_exchange(&fixture, None, failure);
+  assert_eq!(full_end, Ending::Answered);
+  let (_, max_full_chunk) = parse_exchange_wire(&full_wire);
+  assert!(
+    max_full_chunk > 1024,
+    "non-vacuity: full exchange must emit multi-piece textdelta-chunk > 1024 B (got {max_full_chunk})"
+  );
+  assert!(
+    total_turns >= 12,
+    "non-vacuity: multi-piece exchange must span >= 12 turns (got {total_turns})"
+  );
+
+  let mut saw_large_chunk_before_abort = false;
+  for after in 1..total_turns {
+    let (wire, ending, _) = run_multi_piece_exchange(&fixture, Some(after), failure);
+    assert_eq!(ending, Ending::Answered, "early abort after turn {after}");
+    let (names, max_chunk) = parse_exchange_wire(&wire);
+    saw_large_chunk_before_abort |= max_chunk > 1024;
+    assert_eq!(
+      names[names.len() - 2..],
+      ["abort-edit", "failure"],
+      "turn {after}: aborted exchange must end cleanly in abort-edit + failure"
+    );
+  }
+  assert!(
+    saw_large_chunk_before_abort,
+    "non-vacuity: early abort must have completed at least one multi-piece textdelta-chunk (> 1024 B) cleanly before abort-edit"
+  );
+}

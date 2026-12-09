@@ -386,6 +386,9 @@ pub struct EditorWriter {
   open: Vec<OpenNode>,
   /// The text delta being written, if any: its svndiff stream's writes.
   delta: Option<DeltaWrites>,
+  /// Active multi-piece `textdelta-chunk` string `(total_write, next_at)`, guarding against
+  /// injecting another command (including `abort-edit` or `textdelta-end`) mid-string.
+  open_delta_piece: Option<(usize, usize)>,
   /// Where the edit stands.
   phase: Phase,
   /// One window's encoding, kept between windows.
@@ -413,9 +416,16 @@ impl EditorWriter {
       next_token: 0,
       open: Vec::new(),
       delta: None,
+      open_delta_piece: None,
       phase: Phase::Begun,
       window_bytes: Vec::new(),
     }
+  }
+
+  /// Whether a multi-piece `Call::DeltaPiece` `textdelta-chunk` string is currently open and
+  /// awaiting its remaining bytes before the closing `) ) `.
+  pub fn in_delta_piece(&self) -> bool {
+    self.open_delta_piece.is_some()
   }
 
   /// Appends `call`'s commands to `out`: none, one, or for a window up to four.
@@ -647,15 +657,19 @@ impl EditorWriter {
     out.extend_from_slice(END_LIST);
     out.extend_from_slice(END_COMMAND);
     self.delta = Some(DeltaWrites::new(self.version));
+    self.open_delta_piece = None;
     Ok(())
   }
 
   /// One window of the open delta, a chunk for each of its stream's writes (`DeltaWrites`, module
   /// documentation). The delta moves past the window only once every chunk is written.
   fn window(&mut self, window: &Window, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    let (Phase::Rooted, Some(file), Some(delta)) =
-      (self.phase, self.open.last(), self.delta.as_mut())
-    else {
+    let (Phase::Rooted, Some(file), Some(delta), None) = (
+      self.phase,
+      self.open.last(),
+      self.delta.as_mut(),
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if file.kind != NodeKind::File {
@@ -681,9 +695,12 @@ impl EditorWriter {
     bytes: &[u8],
     out: &mut Vec<u8>,
   ) -> Result<(), EditorRefused> {
-    let (Phase::Rooted, Some(file), Some(delta)) =
-      (self.phase, self.open.last(), self.delta.as_mut())
-    else {
+    let (Phase::Rooted, Some(file), Some(delta), None) = (
+      self.phase,
+      self.open.last(),
+      self.delta.as_mut(),
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if file.kind != NodeKind::File {
@@ -715,29 +732,34 @@ impl EditorWriter {
     else {
       return Err(EditorRefused::OutOfOrder);
     };
-    let end = at.checked_add(bytes.len()).filter(|end| *end <= write);
-    if file.kind != NodeKind::File || end.is_none() {
+    if file.kind != NodeKind::File {
       return Err(EditorRefused::OutOfOrder);
     }
-    if at == 0 {
+    let end = validate_delta_piece(self.open_delta_piece, write, at, bytes.len())?;
+    if self.open_delta_piece.is_none() {
       out.extend_from_slice(TEXTDELTA_CHUNK);
       string(file.token.as_bytes(), out)?;
       let length = u64::try_from(write).map_err(|_| EditorRefused::OutOfOrder)?;
       ra_svn::write_string_head(length, out);
     }
     out.extend_from_slice(bytes);
-    if end == Some(write) {
+    if end == write {
       out.push(ra_svn::ITEM_END);
       out.extend_from_slice(END_COMMAND);
     }
+    self.open_delta_piece = (end < write).then_some((write, end));
     delta.header_written = true;
     Ok(())
   }
 
   /// The end of the open delta: the stream's header if no window brought it, then `textdelta-end`.
   fn text_delta_end(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    let (Phase::Rooted, Some(file), Some(delta)) = (self.phase, self.open.last(), &self.delta)
-    else {
+    let (Phase::Rooted, Some(file), Some(delta), None) = (
+      self.phase,
+      self.open.last(),
+      &self.delta,
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if file.kind != NodeKind::File {
@@ -750,6 +772,7 @@ impl EditorWriter {
     string(file.token.as_bytes(), out)?;
     out.extend_from_slice(END_COMMAND);
     self.delta = None;
+    self.open_delta_piece = None;
     Ok(())
   }
 
@@ -787,14 +810,17 @@ impl EditorWriter {
     Ok(())
   }
 
-  /// `abort-edit`: anywhere before the edit ended, a written `close-edit` included.
+  /// `abort-edit`: anywhere before the edit ended, a written `close-edit` included, refusing if a
+  /// multi-piece `textdelta-chunk` string is still open so `( abort-edit ( ) ) ` can never be
+  /// injected inside literal string bytes.
   fn abort_edit(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    if self.phase == Phase::Ended {
+    if self.phase == Phase::Ended || self.open_delta_piece.is_some() {
       return Err(EditorRefused::OutOfOrder);
     }
     out.extend_from_slice(ABORT_EDIT);
     self.open.clear();
     self.delta = None;
+    self.open_delta_piece = None;
     self.phase = Phase::Ended;
     Ok(())
   }
@@ -845,6 +871,26 @@ impl EditorWriter {
       NodeKind::File => Ok(node.token),
       NodeKind::Directory => Err(EditorRefused::OutOfOrder),
     }
+  }
+}
+
+/// Validates a `(write, at, bytes_len)` `Call::DeltaPiece` step against the currently open
+/// `textdelta-chunk` string (`None` at string start, `Some((expected_write, expected_at))` while
+/// open), returning the piece's end offset (`<= write`) or [`EditorRefused::OutOfOrder`].
+pub(super) fn validate_delta_piece(
+  open: Option<(usize, usize)>,
+  write: usize,
+  at: usize,
+  bytes_len: usize,
+) -> Result<usize, EditorRefused> {
+  let continuous = match open {
+    None => at == 0 && (write == 0 || bytes_len > 0),
+    Some((open_write, open_at)) => open_write == write && open_at == at && bytes_len > 0,
+  };
+  let end = at.checked_add(bytes_len).filter(|&end| end <= write);
+  match end {
+    Some(end) if continuous => Ok(end),
+    _ => Err(EditorRefused::OutOfOrder),
   }
 }
 

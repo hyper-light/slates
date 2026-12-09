@@ -1074,7 +1074,7 @@ fn collect_resident_batch_in(
 
 /// Lends `SvnView` through `held` when present or live `lend_in` (enforcing `served` +
 /// `!importing`).
-fn lend_held_or_live<T>(
+pub(crate) fn lend_held_or_live<T>(
   state: &mut ShardState,
   repository: RepositoryId,
   held: Option<&crate::vcs_store::svn_view::SvnHold>,

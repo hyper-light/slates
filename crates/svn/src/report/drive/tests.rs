@@ -3088,3 +3088,294 @@ fn r3_b2_delete_raw_target_paths_respects_predenied_and_link_path_canonical() {
     "case (b) must NOT mis-attribute deleted link-path to /trunk/linked: {paths_b:?}"
   );
 }
+
+/// Deterministic incompressible ASCII payload (`0-9A-Za-z`, ~5.95 bits/byte) so LZ4 cannot shrink
+/// a 12 KiB window below `copy_step = 1024`.
+fn incompressible_ascii(seed: u64, len: usize) -> String {
+  const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let mut state = seed;
+  let mut out = String::with_capacity(len);
+  for _ in 0..len {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let idx = usize::try_from(state % u64::try_from(ALPHABET.len()).unwrap()).unwrap();
+    out.push(char::from(ALPHABET[idx]));
+  }
+  out
+}
+
+/// Parses every `ra_svn` command in `raw` completely from byte 0 to `raw.len()`, returning the
+/// maximum `textdelta-chunk` payload length observed (or panicking on truncated/corrupt framing).
+fn assert_complete_ra_svn_commands(label: &str, raw: &[u8]) -> usize {
+  let bounds = crate::ra_svn::Bounds {
+    item_bytes: 256 * 1024,
+    word_bytes: 64,
+    depth: 16,
+    nodes: 4096,
+  };
+  let mut at = 0usize;
+  let mut max_chunk = 0usize;
+  while at < raw.len() {
+    match crate::ra_svn::Parser::new(bounds).parse(&raw[at..]) {
+      Ok(crate::ra_svn::Parsed::Item { value, consumed }) => {
+        if let Value::List(parts) = &value
+          && let [Value::Word("textdelta-chunk"), Value::List(params)] = parts.as_slice()
+          && let [Value::String(_), Value::String(chunk)] = params.as_slice()
+        {
+          max_chunk = max_chunk.max(chunk.len());
+        }
+        at += consumed;
+      }
+      other => panic!(
+        "{label}: incomplete or corrupt ra_svn framing at byte {at}/{}: {other:?}",
+        raw.len()
+      ),
+    }
+  }
+  max_chunk
+}
+
+/// R4 Blocker 1 red-first test (`Drive::collect_wire_batch` mid-`DeltaPiece` framing +
+/// `exchange::looks_for_answer`): Do drive a non-loopback `svndiff2+LZ4` checkout and a
+/// non-loopback `svndiff0` xdelta update (`direct_updates = false`, `copy_step = 1024`) over a
+/// 12 KiB incompressible file with `should_stop = || true` and low `max_bytes = 512`. Expect:
+/// (a) EVERY `BatchOp::Raw` parses completely via `ra_svn::Parser` on command boundaries (zero
+/// unterminated strings), (b) non-vacuously at least one `textdelta-chunk` exceeds `copy_step`,
+/// (c) concatenated batches equal serial `Drive::next` + `EditorWriter` byte-for-byte, and
+/// (d) `looks_for_answer` returns `true` for `DeltaPiece { at: 0 }` and `false` for `at > 0`.
+#[test]
+fn r4_p1_collect_wire_batch_and_looks_for_answer_preserve_delta_piece_framing() {
+  let caps = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let body_r1 = incompressible_ascii(0x9e37_79b9_7f4a_7c15, 12 * 1024);
+  let body_r2 = incompressible_ascii(0xbf58_476d_1ce4_e5b9, 12 * 1024);
+  let hist = format!(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n\
+     put trunk/incomp.bin {body_r1}\n\
+     \nrevision alice 2026-01-01T00:00:02.000000Z\n\
+     put trunk/incomp.bin {body_r2}\n"
+  );
+  let (index, green) = green::repository_from(&hist);
+  let whole = WholeGreen(&green);
+  let locks = LockTable::new();
+  let anonymous = rules_of(None);
+  let sources = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&anonymous),
+  };
+
+  let mut checkout = trunk_report(1, 1, false);
+  checkout.target_info.start_empty = true;
+  let update = trunk_report(1, 2, false);
+  let copy_step = 1024usize;
+  let cases = [
+    (
+      "svndiff2_lz4_checkout",
+      checkout,
+      (Version::Two, Compression::Lz4),
+    ),
+    (
+      "svndiff0_xdelta_update",
+      update,
+      (Version::Zero, Compression::Stored),
+    ),
+  ];
+
+  for (label, report, encoding) in cases {
+    let mut serial_drive = Drive::new(report.clone(), b"uuid-r4-p1")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(false)
+      .with_copy_step(copy_step);
+    let serial_wire = run_serial_wire(&mut serial_drive, &sources, &caps, encoding);
+
+    let mut batch_drive = Drive::new(report, b"uuid-r4-p1")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(false)
+      .with_copy_step(copy_step);
+    let mut encoder = RaSvnDriveEncoder::new(&caps, MOST_OPEN, encoding);
+    let mut wire = Vec::new();
+    let mut max_chunk = 0usize;
+    let mut turns = 0usize;
+    loop {
+      let batch = batch_drive
+        .collect_wire_batch(&mut encoder, &sources, (4, 512), || true)
+        .unwrap();
+      turns += 1;
+      for op in &batch.ops {
+        if let BatchOp::Raw(bytes) = op {
+          max_chunk = max_chunk.max(assert_complete_ra_svn_commands(label, bytes));
+          wire.extend_from_slice(bytes);
+        }
+      }
+      if batch.closed_edit || batch.aborted.is_some() {
+        break;
+      }
+      assert!(turns < 2000, "{label}: failed to terminate");
+    }
+    assert!(
+      max_chunk > copy_step,
+      "{label}: non-vacuity failed: expected multi-piece textdelta-chunk > {copy_step} B, got {max_chunk} B"
+    );
+    assert_eq!(wire, serial_wire, "{label}: wire parity mismatch");
+  }
+
+  let start_piece = Call::DeltaPiece {
+    write: 10_240,
+    at: 0,
+    bytes: &[1, 2],
+  };
+  let cont_piece = Call::DeltaPiece {
+    write: 10_240,
+    at: 1024,
+    bytes: &[3, 4],
+  };
+  assert!(
+    crate::report::exchange::looks_for_answer(&start_piece, true),
+    "first DeltaPiece (at == 0) starts a command and must check for early client answer"
+  );
+  assert!(
+    !crate::report::exchange::looks_for_answer(&cont_piece, true),
+    "continuation DeltaPiece (at > 0) continues an open ra_svn string and must NOT check for early abort"
+  );
+}
+
+/// Helper: asserts `EditorWriter` and `RaSvnDriveEncoder` refuse every call in `bad_calls` with
+/// `EditorRefused::OutOfOrder` without appending bytes.
+fn assert_both_refuse_mid_piece(
+  editor: &mut EditorWriter,
+  batch_enc: &mut RaSvnDriveEncoder,
+  (ed_out, batch_out): (&mut Vec<u8>, &mut Vec<u8>),
+  bad_calls: &[Call<'_>],
+) {
+  use crate::report::editor::EditorRefused;
+
+  for bad in bad_calls {
+    let ed_len = ed_out.len();
+    let batch_len = batch_out.len();
+    assert_eq!(editor.write(bad, ed_out), Err(EditorRefused::OutOfOrder));
+    assert_eq!(
+      batch_enc.write_call(bad, batch_out),
+      Err(EditorRefused::OutOfOrder)
+    );
+    assert_eq!(ed_out.len(), ed_len);
+    assert_eq!(batch_out.len(), batch_len);
+  }
+}
+
+/// R4 Blocker 1 invariant test (`EditorWriter` + `RaSvnDriveEncoder`): Do open a multi-piece
+/// `Call::DeltaPiece` string (`write = 8, at = 0, len = 4`). Expect: `in_delta_piece() == true`,
+/// `AbortEdit`, `TextDeltaEnd`, `SimpleInsertion`, and out-of-order/gap/mismatched-write
+/// continuations are ALL refused with `Err(EditorRefused::OutOfOrder)` leaving zero partial bytes;
+/// finishing the piece (`at = 4, len = 4`) clears `in_delta_piece()` so `AbortEdit` then succeeds
+/// cleanly at a valid `ra_svn` command boundary.
+#[test]
+fn r4_p1_delta_piece_abort_and_order_invariants() {
+  let caps = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Two, Compression::Lz4);
+  let facts = Facts {
+    repository_path: "/trunk",
+    created_revision: 1,
+    sha1: None,
+  };
+  let file_facts = Facts {
+    repository_path: "/trunk/a.bin",
+    created_revision: 1,
+    sha1: None,
+  };
+  let setup = [
+    Call::TargetRevision(1),
+    Call::OpenRoot {
+      base: None,
+      node: facts,
+    },
+    Call::Add {
+      kind: NodeKind::File,
+      path: "a.bin",
+      copy_from: None,
+      node: file_facts,
+    },
+    Call::ApplyTextDelta { base_md5: None },
+    Call::DeltaPiece {
+      write: 8,
+      at: 0,
+      bytes: b"SVN\x02",
+    },
+  ];
+  let bad_mid_piece = [
+    Call::AbortEdit,
+    Call::TextDeltaEnd,
+    Call::SimpleInsertion {
+      header: false,
+      bytes: b"x",
+    },
+    Call::DeltaPiece {
+      write: 8,
+      at: 0,
+      bytes: b"1234",
+    },
+    Call::DeltaPiece {
+      write: 8,
+      at: 5,
+      bytes: b"123",
+    },
+    Call::DeltaPiece {
+      write: 9,
+      at: 4,
+      bytes: b"1234",
+    },
+    Call::DeltaPiece {
+      write: 8,
+      at: 4,
+      bytes: b"",
+    },
+  ];
+  let tail = Call::DeltaPiece {
+    write: 8,
+    at: 4,
+    bytes: b"ABCD",
+  };
+
+  let mut editor = EditorWriter::with_encoding(&caps, MOST_OPEN, encoding);
+  let mut batch_enc = RaSvnDriveEncoder::new(&caps, MOST_OPEN, encoding);
+  let (mut ed_out, mut batch_out) = (Vec::new(), Vec::new());
+  for call in &setup {
+    editor.write(call, &mut ed_out).unwrap();
+    batch_enc.write_call(call, &mut batch_out).unwrap();
+  }
+  assert!(editor.in_delta_piece());
+  assert!(batch_enc.in_delta_piece());
+  assert_both_refuse_mid_piece(
+    &mut editor,
+    &mut batch_enc,
+    (&mut ed_out, &mut batch_out),
+    &bad_mid_piece,
+  );
+  editor.write(&tail, &mut ed_out).unwrap();
+  batch_enc.write_call(&tail, &mut batch_out).unwrap();
+  assert!(!editor.in_delta_piece());
+  assert!(!batch_enc.in_delta_piece());
+  editor.write(&Call::AbortEdit, &mut ed_out).unwrap();
+  batch_enc
+    .write_call(&Call::AbortEdit, &mut batch_out)
+    .unwrap();
+  assert_eq!(ed_out, batch_out);
+  assert_complete_ra_svn_commands("delta_piece_abort_invariants", &batch_out);
+}

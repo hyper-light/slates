@@ -5933,33 +5933,163 @@ fn r3_b3_piecewise_parity_store_loss_and_fail_closed_none_rules() {
         "missing vcs_disk during piecewise fetch must return StoreFailed"
       );
 
-      // (d) P4 fail-closed on `None` `read_rules()` (`refresh_live_authz` + piecewise).
-      let mut no_rules_conv = make_shard_conversation(
+      // (d) P4 fail-closed on absent session state (`opened = None`) AND non-vacuous `None`
+      // `read_rules()` with `opened = Some(...)` across `BatchAuthzPaths::all_readable`,
+      // `open_frames_still_readable`, `PiecewiseState::check_file_readable`, `refresh_live_authz`,
+      // `authorize_update`, and `stream_batch_ops_piecewise`.
+      let mut absent_conv = make_shard_conversation(
         repo_id,
         &name_run,
         b"00000000-0000-4000-8000-000000003003",
         limits,
       );
-      no_rules_conv.opened = None;
-      no_rules_conv.connection.set_read_rules(None);
+      absent_conv.opened = None;
+      absent_conv.connection.set_read_rules(None);
       let mut no_pf = None;
       assert!(
-        !super::batch_update::refresh_live_authz(&mut no_rules_conv, "/trunk", &mut no_pf),
-        "refresh_live_authz must fail closed when rules/opened are absent"
+        !super::batch_update::refresh_live_authz(&mut absent_conv, "/trunk", &mut no_pf),
+        "refresh_live_authz must fail closed when opened session state is absent"
       );
-      let (denied_none, _) = run_piecewise_loopback(
-        &mut no_rules_conv,
+      let (denied_absent, _) = run_piecewise_loopback(
+        &mut absent_conv,
         (repo_id, None, &enc_r1, &authz_r1),
-        ops_r1,
+        ops_r1.clone(),
       )
       .await;
       assert_eq!(
-        denied_none,
+        denied_absent,
         super::batch_update::ProcessOutcome::PolicyDenied,
-        "stream_batch_ops_piecewise must fail closed when read_rules() is None"
+        "stream_batch_ops_piecewise must fail closed when opened session state is absent"
       );
+      assert_r4_p4_fail_closed_none_rules(
+        repo_id,
+        &name_run,
+        limits,
+        (rules.as_ref(), &authz_r1, ops_r1),
+      )
+      .await;
     },
     IMPORT_PATIENCE,
+  );
+}
+
+/// Builds a `RaSvnDriveEncoder` with `/trunk` open via `OpenRoot` for open-frame authz tests.
+fn make_open_root_encoder(most_open: usize) -> slates_svn::report::drive::batch::RaSvnDriveEncoder {
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::drive::{Call, Facts};
+  use slates_svn::svndiff::{Compression, Version};
+
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let mut enc = RaSvnDriveEncoder::new(&caps, most_open, (Version::Zero, Compression::Stored));
+  let mut scratch = Vec::new();
+  enc
+    .write_call(
+      &Call::OpenRoot {
+        base: Some(1),
+        node: Facts {
+          repository_path: "/trunk",
+          created_revision: 1,
+          sha1: None,
+        },
+      },
+      &mut scratch,
+    )
+    .expect("open root");
+  enc
+}
+
+/// Non-vacuous R4 P4-1 verification: proves `BatchAuthzPaths::all_readable(None)`,
+/// `open_frames_still_readable` with `opened = Some(...)` and `read_rules() == None`,
+/// `PiecewiseState::check_file_readable`, `refresh_live_authz`, `authorize_update`, and
+/// `stream_batch_ops_piecewise` all fail closed when `read_rules()` is `None` alongside positive
+/// controls when rules are present.
+async fn assert_r4_p4_fail_closed_none_rules(
+  repo_id: slates_db::catalog::RepositoryId,
+  name: &str,
+  limits: slates_svn::serve::Limits,
+  (rules, authz_r1, ops_r1): (
+    Option<&slates_svn::authz::PrincipalRules>,
+    &super::batch_update::BatchAuthzPaths,
+    Vec<slates_svn::report::drive::batch::BatchOp>,
+  ),
+) {
+  use slates_svn::report::{Depth, Request, RequestKind};
+
+  let uuid = b"00000000-0000-4000-8000-000000003003";
+  let open_enc = make_open_root_encoder(limits.most_open);
+  let mut est_conv = make_shard_conversation(repo_id, name, uuid, limits);
+  let mut ok_conv = make_shard_conversation(repo_id, name, uuid, limits);
+  let mut unest_conv = make_shard_conversation(repo_id, name, uuid, limits);
+  let mut hello = Vec::new();
+  unest_conv.connection = slates_svn::serve::Connection::new(limits, &mut hello).expect("conn");
+  let req = Request {
+    kind: RequestKind::Update,
+    revision: Some(2),
+    target: String::new(),
+    depth: Depth::Infinity,
+    send_copyfrom_args: false,
+    ignore_ancestry: false,
+    url: None,
+    text_deltas: true,
+  };
+
+  let est_allowed = super::batch_update::open_frames_still_readable(&est_conv, &open_enc);
+  est_conv.connection.set_read_rules(None);
+  let est_none_denied = !super::batch_update::open_frames_still_readable(&est_conv, &open_enc);
+  let mut no_pf = None;
+  let refresh_none_denied =
+    !super::batch_update::refresh_live_authz(&mut unest_conv, "/trunk", &mut no_pf);
+  let mut pw = super::batch_update::PiecewiseState {
+    repo_id,
+    target_path: "/trunk",
+    encoder: &open_enc,
+    checked_version: None,
+    turn_began_ns: slates_rt::futures::now_ns(),
+  };
+  let file_none_denied = !pw.check_file_readable(&mut unest_conv, "/trunk/sub/small_ram.txt");
+  let (denied_unest, _) = run_piecewise_loopback(
+    &mut unest_conv,
+    (repo_id, None, &open_enc, authz_r1),
+    ops_r1,
+  )
+  .await;
+
+  assert_eq!(
+    (
+      authz_r1.all_readable(rules),
+      authz_r1.all_readable(None),
+      est_allowed,
+      est_conv.opened.is_some() && est_conv.connection.read_rules().is_none(),
+      est_none_denied,
+      super::batch_update::authorize_update(&mut ok_conv, &req),
+      unest_conv.opened.is_some() && unest_conv.connection.read_rules().is_none(),
+      refresh_none_denied,
+      file_none_denied,
+      super::batch_update::authorize_update(&mut unest_conv, &req),
+      denied_unest,
+    ),
+    (
+      true,
+      false,
+      true,
+      true,
+      true,
+      Some(2),
+      true,
+      true,
+      true,
+      None,
+      super::batch_update::ProcessOutcome::PolicyDenied,
+    ),
+    "fail-closed None read_rules() matrix must refuse every boundary with opened=Some"
   );
 }
 
@@ -6162,5 +6292,590 @@ fn r3_b3_piecewise_mid_file_ram_revocation_and_pacing() {
   assert!(
     yield_after > yield_before,
     "piecewise loopback streaming under contention must yield cooperatively under A-783 (yield_wait_ns before={yield_before}, after={yield_after})"
+  );
+}
+
+/// Generates deterministic incompressible printable ASCII (`0-9A-Za-z`, ~5.95 bits/byte) so LZ4
+/// stores `svndiff2` sections uncompressed (`>= WINDOW_LIMIT` bytes per full window).
+fn r4_incompressible_bytes(seed: u64, len: usize) -> Vec<u8> {
+  const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let mut state = seed;
+  let mut out = Vec::with_capacity(len);
+  for _ in 0..len {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    let idx = usize::try_from(state % u64::try_from(ALPHABET.len()).expect("len")).expect("idx");
+    out.push(ALPHABET[idx]);
+  }
+  out
+}
+
+/// Builds a 1-revision dump containing `/trunk/incomp.bin` (a 12 KiB custom property + 160 KiB
+/// incompressible body spanning 2 `WINDOW_LIMIT` windows) so non-loopback `svndiff2+LZ4` under
+/// `set_hold(true)` crosses `raw_cap == WINDOW_LIMIT` mid-`DeltaPiece` deterministically.
+fn r4_p1_multi_piece_dump() -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0 = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let pad = "P".repeat(12 * 1024);
+  let file_props = format!("{}PROPS-END\n", prop("custom:pad", &pad));
+  let body = r4_incompressible_bytes(0x9e37_79b9_7f4a_7c15, 160 * 1024);
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000004001\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/incomp.bin\nNode-kind: file\nNode-action: add\n\
+     Prop-content-length: {2}\nText-content-length: {3}\nContent-length: {4}\n\n{file_props}",
+    r0.len(),
+    r1.len(),
+    file_props.len(),
+    body.len(),
+    file_props.len() + body.len(),
+  )
+  .into_bytes();
+  dump.extend_from_slice(&body);
+  dump.extend_from_slice(b"\n\n");
+  dump
+}
+
+/// Parses every `ra_svn` command in `wire` completely from byte 0 to `wire.len()`, returning
+/// `(command_names, max_textdelta_chunk_len)` or panicking on truncated/corrupt framing.
+fn parse_server_ra_svn_stream(label: &str, wire: &[u8]) -> (Vec<String>, usize) {
+  use slates_svn::ra_svn::{Bounds, Parsed, Parser, Value};
+
+  let bounds = Bounds {
+    item_bytes: 256 * 1024,
+    word_bytes: 64,
+    depth: 16,
+    nodes: 4096,
+  };
+  let mut at = 0usize;
+  let mut names = Vec::new();
+  let mut max_chunk = 0usize;
+  while at < wire.len() {
+    match Parser::new(bounds).parse(&wire[at..]) {
+      Ok(Parsed::Item { value, consumed }) => {
+        if let Value::List(parts) = &value
+          && let Some(Value::Word(name)) = parts.first()
+        {
+          names.push((*name).to_owned());
+          if *name == "textdelta-chunk"
+            && let [_, Value::List(params)] = parts.as_slice()
+            && let [Value::String(_), Value::String(chunk)] = params.as_slice()
+          {
+            max_chunk = max_chunk.max(chunk.len());
+          }
+        }
+        at += consumed;
+      }
+      other => panic!(
+        "{label}: corrupt/truncated ra_svn framing at byte {at}/{}: {other:?}",
+        wire.len()
+      ),
+    }
+  }
+  (names, max_chunk)
+}
+
+/// Runs one non-loopback `svndiff2+LZ4` `stream_batches` scenario with `copy_step = 1024` under
+/// `set_hold(true)` (`raw_cap == WINDOW_LIMIT`), triggering either mid-stream policy revocation or
+/// an early client failure after the client receives the first bytes of the stream.
+async fn run_r4_p1_server_abort_case(
+  repo_id: slates_db::catalog::RepositoryId,
+  name: &str,
+  revoke_policy: bool,
+) -> (super::batch_update::DriveOutcome, Vec<u8>) {
+  use slates_ipc::protocol::PolicyEffect;
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::Drive;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
+  use slates_svn::serve::Limits;
+  use slates_svn::svndiff::{Compression, Version};
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let mut conv = make_shard_conversation(
+    repo_id,
+    name,
+    b"00000000-0000-4000-8000-000000004001",
+    limits,
+  );
+  conv.is_loopback = false;
+  conv.held =
+    crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id)).flatten();
+  let prev_hold = crate::state::with_state(|state| {
+    let prev = state.store.budget.hold();
+    let room = state.store.budget.admittable();
+    state
+      .store
+      .budget
+      .set_hold(prev.saturating_add(room.saturating_sub(32 * 1024)));
+    prev
+  })
+  .unwrap_or(0);
+
+  let caps = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Two, Compression::Lz4);
+  let report = Report {
+    kind: RequestKind::Update,
+    anchor: "/trunk".to_owned(),
+    operand: String::new(),
+    target_path: "/trunk".to_owned(),
+    target_revision: 1,
+    source_revision: 1,
+    requested_depth: Depth::Infinity,
+    text_deltas: true,
+    send_copyfrom_args: false,
+    ignore_ancestry: false,
+    is_switch: false,
+    target_info: PathInfo {
+      path: String::new(),
+      revision: Some(1),
+      depth: Depth::Infinity,
+      start_empty: true,
+      lock_token: None,
+      link_path: None,
+    },
+    paths: Vec::new(),
+  };
+  let mut drive = Drive::new(report, b"00000000-0000-4000-8000-000000004001")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(false)
+    .with_copy_step(1024);
+  let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+  let (server, client) = open_shard_loopback_pair().await;
+  let _ = server.reserve_buffers(32 * 1024);
+  let _ = client.reserve_buffers(32 * 1024);
+  let (tx, rx) = std::sync::mpsc::sync_channel(1);
+  let repo_mut = name.to_owned();
+  let reader = slates_rt::futures::spawn(async move {
+    let mut received = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut triggered = false;
+    loop {
+      match client.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => {
+          received.extend_from_slice(&buf[..n]);
+          if !triggered && received.len() >= 16 * 1024 {
+            triggered = true;
+            if revoke_policy {
+              dispatch_policy_on_shard(
+                &repo_mut,
+                0,
+                vec![
+                  path_read_rule("/", PolicyEffect::Allow),
+                  path_read_rule("/trunk/incomp.bin", PolicyEffect::Deny),
+                ],
+              );
+            } else {
+              let _ = client
+                .write_all(b"( failure ( ( 155000 5:abort 0: 0 ) ) ) ")
+                .await;
+            }
+          }
+        }
+      }
+    }
+    let _ = tx.send(received);
+  })
+  .expect("spawn reader");
+
+  let mut out = Vec::new();
+  let mut prefetch = None;
+  let outcome = super::batch_update::stream_batches(
+    &server,
+    &mut conv,
+    (repo_id, "/trunk", &mut drive, &mut encoder),
+    &mut out,
+    &mut prefetch,
+  )
+  .await;
+  drop(server);
+  let _ = slates_rt::futures::join(reader).await;
+  let _ = crate::state::with_state(|state| state.store.budget.set_hold(prev_hold));
+  (outcome, rx.recv().expect("wire bytes"))
+}
+
+/// R4 Blocker 1 server red-first test (mid-stream revocation & early client abort on multi-piece
+/// `DeltaPiece` update): Do stream a non-loopback `svndiff2+LZ4` multi-piece (`copy_step = 1024`,
+/// 160 KiB incompressible file + 12 KiB prop) update through `stream_batches` under
+/// `set_hold(true)` (`raw_cap == WINDOW_LIMIT`) and trigger (a) mid-stream policy revocation and
+/// (b) early client abort after receiving 16 KiB. Expect: (a) returns `Aborted(Some(E170001))`,
+/// (b) returns `Aborted(None)`, AND BOTH wire streams parse cleanly via `ra_svn::Parser` from byte
+/// 0 to EOF ending in `abort-edit` with at least one complete multi-piece `textdelta-chunk` (> 1024 B).
+#[test]
+fn r4_p1_mid_stream_revocation_and_early_abort_on_multi_piece_delta_preserves_framing() {
+  use super::batch_update::DriveOutcome;
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name_rev = name_on("svn-r4-p1-revoke-", LISTENER);
+  let (repo_rev, _) = import_dump_on(&daemon, LISTENER, &name_rev, r4_p1_multi_piece_dump());
+  let name_abort = name_on("svn-r4-p1-early-", LISTENER);
+  let (repo_abort, _) = import_dump_on(&daemon, LISTENER, &name_abort, r4_p1_multi_piece_dump());
+
+  let (rev_res, rev_wire, early_res, early_wire) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let (rev_res, rev_wire) = run_r4_p1_server_abort_case(repo_rev, &name_rev, true).await;
+      let (early_res, early_wire) =
+        run_r4_p1_server_abort_case(repo_abort, &name_abort, false).await;
+      (rev_res, rev_wire, early_res, early_wire)
+    },
+    IMPORT_PATIENCE,
+  );
+
+  assert!(
+    matches!(
+      rev_res,
+      DriveOutcome::Aborted(Some(ref failure)) if failure.code == super::NOT_AUTHORIZED
+    ),
+    "mid-stream revocation must return Aborted(Some(E170001)), got {rev_res:?}"
+  );
+  let (rev_cmds, rev_max_chunk) = parse_server_ra_svn_stream("revocation", &rev_wire);
+  assert_eq!(
+    rev_cmds.last().map(String::as_str),
+    Some("abort-edit"),
+    "revocation wire must end cleanly on abort-edit command boundary: {rev_cmds:?}"
+  );
+  assert!(
+    rev_max_chunk > 1024,
+    "non-vacuity: revocation stream must emit complete multi-piece textdelta-chunk > 1024 B (got {rev_max_chunk})"
+  );
+
+  assert_eq!(
+    early_res,
+    DriveOutcome::Aborted(None),
+    "early client abort must return Aborted(None)"
+  );
+  let (early_cmds, early_max_chunk) = parse_server_ra_svn_stream("early_abort", &early_wire);
+  assert_eq!(
+    early_cmds.last().map(String::as_str),
+    Some("abort-edit"),
+    "early-abort wire must end cleanly on abort-edit command boundary: {early_cmds:?}"
+  );
+  assert!(
+    early_max_chunk > 1024,
+    "non-vacuity: early-abort stream must emit complete multi-piece textdelta-chunk > 1024 B (got {early_max_chunk})"
+  );
+}
+
+/// Reads the current shard's `SVN_PIECEWISE_FLUSHES` counter value.
+fn shard_piecewise_flushes() -> u64 {
+  crate::state::with_state(|state| {
+    state
+      .refusals
+      .get(super::batch_update::SVN_PIECEWISE_FLUSHES)
+      .copied()
+      .unwrap_or(0)
+  })
+  .unwrap_or(0)
+}
+
+/// Builds a 1-revision dump exercising all four P3 small-file coalescing boundaries:
+/// - `a_small.txt`: 4 KiB text (`wire_size_bound() < WINDOW_LIMIT` -> 1 flush),
+/// - `b_exact.bin`: sized so `wire_size_bound() == WINDOW_LIMIT` exact (`102_400` B -> 1 flush),
+/// - `c_big_props_empty.txt`: zero text + 104 KiB user prop (`out_len + ENVELOPE > WINDOW_LIMIT` -> 2 flushes),
+/// - `d_full_window.bin`: `WINDOW_LIMIT` text (`wire_size_bound() > WINDOW_LIMIT` and window+envelope > `WINDOW_LIMIT` -> 3 flushes).
+fn r4_p4_coalesce_dump(exact_text_len: usize) -> Vec<u8> {
+  use slates_svn::svndiff::WINDOW_LIMIT;
+
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0 = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000004002\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n",
+    r0.len(),
+    r1.len()
+  )
+  .into_bytes();
+  let push_file = |dump: &mut Vec<u8>, path: &str, props: &str, body: &[u8]| {
+    let hdr = if props.is_empty() {
+      format!(
+        "Node-path: {path}\nNode-kind: file\nNode-action: add\n\
+         Text-content-length: {0}\nContent-length: {0}\n\n",
+        body.len()
+      )
+    } else {
+      format!(
+        "Node-path: {path}\nNode-kind: file\nNode-action: add\n\
+         Prop-content-length: {0}\nText-content-length: {1}\nContent-length: {2}\n\n{props}",
+        props.len(),
+        body.len(),
+        props.len() + body.len()
+      )
+    };
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  let big_prop_val = "X".repeat(104 * 1024);
+  let big_props = format!("{}PROPS-END\n", prop("custom:oversized", &big_prop_val));
+  let window_len = usize::try_from(WINDOW_LIMIT).expect("window");
+  push_file(&mut dump, "trunk/a_small.txt", "", &vec![b'A'; 4 * 1024]);
+  push_file(
+    &mut dump,
+    "trunk/b_exact.bin",
+    "",
+    &vec![b'B'; exact_text_len],
+  );
+  push_file(&mut dump, "trunk/c_big_props_empty.txt", &big_props, &[]);
+  push_file(
+    &mut dump,
+    "trunk/d_full_window.bin",
+    "",
+    &vec![b'D'; window_len],
+  );
+  dump
+}
+
+/// Computes the exact payload length for `trunk/b_exact.bin` (token `c2` under parent `d0`) such
+/// that `BatchFileSpec::wire_size_bound() == WINDOW_LIMIT` holds identically.
+fn exact_window_limit_text_len() -> usize {
+  use slates_svn::report::drive::batch::{BatchFileKind, BatchFileSpec};
+  use slates_svn::svndiff::WINDOW_LIMIT;
+
+  let probe_text = 90_000u64;
+  let probe = BatchFileSpec {
+    parent_token_id: 0,
+    file_token_id: 2,
+    editor_path: "b_exact.bin".to_owned(),
+    target_path: "/trunk/b_exact.bin".to_owned(),
+    kind: BatchFileKind::Add,
+    committed_rev: 1,
+    committed_date: Some(Some(b"2026-12-09T00:00:01.000000Z".to_vec())),
+    last_author: Some(Some(b"alice".to_vec())),
+    uuid: b"00000000-0000-4000-8000-000000004002".to_vec(),
+    user_props: Vec::new(),
+    text_identity: Some([0u8; 32]),
+    text_size: probe_text,
+    md5: [0u8; 16],
+    text_deltas: true,
+  };
+  let overhead = probe.wire_size_bound().saturating_sub(probe_text);
+  usize::try_from(WINDOW_LIMIT.saturating_sub(overhead)).expect("exact len")
+}
+
+/// Streams a single `BatchOp::File` through `stream_batch_ops_piecewise` on loopback and asserts
+/// exact flush count, exact oracle wire parity, and (when `expect_single_flush_cap` is true)
+/// `wire.len() <= WINDOW_LIMIT`.
+async fn assert_piecewise_file_flushes(
+  conv: &mut super::Conversation,
+  (repo_id, hold, enc): (
+    slates_db::catalog::RepositoryId,
+    &crate::vcs_store::svn_view::SvnHold,
+    &slates_svn::report::drive::batch::RaSvnDriveEncoder,
+  ),
+  op: slates_svn::report::drive::batch::BatchOp,
+  (label, expected_flushes, check_window_cap): (&str, u64, bool),
+) {
+  use slates_svn::report::drive::batch::{BatchOp, CollectedWireBatch};
+  use slates_svn::svndiff::WINDOW_LIMIT;
+
+  let oracle = encode_oracle_batch_wire(repo_id, hold, std::slice::from_ref(&op)).await;
+  let BatchOp::File(ref spec) = op else {
+    panic!("{label}: expected BatchOp::File");
+  };
+  let mut single = CollectedWireBatch {
+    ops: vec![op.clone()],
+    file_count: 1,
+    text_bytes: spec.text_size,
+    raw_bytes: 0,
+    prop_bytes: 0,
+    raw_target_paths: Vec::new(),
+    waiting: None,
+    closed_edit: false,
+    aborted: None,
+    has_answer_checked_call: true,
+  };
+  let authz = super::batch_update::BatchAuthzPaths::take_from(&mut single);
+  let ops = core::mem::take(&mut single.ops);
+  let before = shard_piecewise_flushes();
+  let (outcome, wire) = run_piecewise_loopback(conv, (repo_id, Some(0), enc, &authz), ops).await;
+  let flushes = shard_piecewise_flushes().saturating_sub(before);
+  assert_eq!(
+    outcome,
+    super::batch_update::ProcessOutcome::Sent,
+    "{label}: piecewise outcome"
+  );
+  assert_eq!(wire, oracle, "{label}: piecewise wire must match oracle");
+  assert_eq!(
+    flushes, expected_flushes,
+    "{label}: expected {expected_flushes} flush(es), observed {flushes}"
+  );
+  if check_window_cap {
+    assert!(
+      wire.len() <= usize::try_from(WINDOW_LIMIT).expect("window"),
+      "{label}: single coalesced flush {} B exceeded WINDOW_LIMIT ({WINDOW_LIMIT})",
+      wire.len()
+    );
+  }
+}
+
+/// R4 P4-2 test (P3 small-file coalescing boundaries + non-vacuity flush counts): Do (a) test
+/// `can_coalesce_with_trailer` at exact `WINDOW_LIMIT` and `FILE_WIRE_ENVELOPE_BYTES` boundaries,
+/// and (b) stream four real repository files (`a_small.txt`, exact `wire_size_bound() == WINDOW_LIMIT`
+/// `b_exact.bin`, 104 KiB `user_props` zero-text `c_big_props_empty.txt`, and full-window
+/// `d_full_window.bin`) through `stream_batch_ops_piecewise` on loopback. Expect: exact flush
+/// counts `1`, `1` (both `<= WINDOW_LIMIT`), `2`, and `3`, all byte-identical to
+/// `encode_batch_ops_wire`.
+#[test]
+fn r4_p4_piecewise_small_file_coalescing_boundaries_and_flush_counts() {
+  use slates_svn::report::drive::batch::{BatchOp, FILE_WIRE_ENVELOPE_BYTES};
+  use slates_svn::serve::Limits;
+  use slates_svn::svndiff::WINDOW_LIMIT;
+
+  let window_cap = usize::try_from(WINDOW_LIMIT).expect("window_cap");
+  let max_tail_out = window_cap.saturating_sub(FILE_WIRE_ENVELOPE_BYTES);
+  assert!(!super::batch_update::can_coalesce_with_trailer(true, 0, 1));
+  assert!(super::batch_update::can_coalesce_with_trailer(
+    true, window_cap, 0
+  ));
+  assert!(super::batch_update::can_coalesce_with_trailer(
+    false,
+    max_tail_out,
+    0
+  ));
+  assert!(!super::batch_update::can_coalesce_with_trailer(
+    false,
+    max_tail_out + 1,
+    0
+  ));
+  assert!(!super::batch_update::can_coalesce_with_trailer(
+    false,
+    usize::MAX,
+    0
+  ));
+
+  let exact_len = exact_window_limit_text_len();
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r4-p4-coalesce-", LISTENER);
+  let (repo_id, youngest) =
+    import_dump_on(&daemon, LISTENER, &name, r4_p4_coalesce_dump(exact_len));
+  assert_eq!(youngest, 1);
+
+  let limits = Limits {
+    item_bytes: 256 * 1024,
+    report_room: 256 * 1024,
+    most_open: 256,
+  };
+  let name_run = name.clone();
+  crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let mut conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000004002",
+        limits,
+      );
+      let hold =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten()
+          .expect("hold");
+      let rules = conv.connection.read_rules().cloned();
+      let (batch, enc) = collect_r3_b3_batch(&hold, rules.as_ref(), 1, limits);
+      conv.held = Some(hold);
+      let hold_ref =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten()
+          .expect("oracle hold");
+      let find_op = |path: &str| -> BatchOp {
+        batch
+          .ops
+          .iter()
+          .find(|op| matches!(op, BatchOp::File(s) if s.target_path == path))
+          .unwrap_or_else(|| panic!("missing batched file {path}"))
+          .clone()
+      };
+      let small_op = find_op("/trunk/a_small.txt");
+      let exact_op = find_op("/trunk/b_exact.bin");
+      let big_props_op = find_op("/trunk/c_big_props_empty.txt");
+      let full_win_op = find_op("/trunk/d_full_window.bin");
+      let BatchOp::File(ref exact_spec) = exact_op else {
+        panic!("expected File");
+      };
+      assert_eq!(
+        exact_spec.wire_size_bound(),
+        WINDOW_LIMIT,
+        "non-vacuity: b_exact.bin must hit exact wire_size_bound() == WINDOW_LIMIT"
+      );
+
+      assert_piecewise_file_flushes(
+        &mut conv,
+        (repo_id, &hold_ref, &enc),
+        small_op,
+        ("a_small.txt", 1, true),
+      )
+      .await;
+      assert_piecewise_file_flushes(
+        &mut conv,
+        (repo_id, &hold_ref, &enc),
+        exact_op,
+        ("b_exact.bin (wire_size_bound == WINDOW_LIMIT)", 1, true),
+      )
+      .await;
+      assert_piecewise_file_flushes(
+        &mut conv,
+        (repo_id, &hold_ref, &enc),
+        big_props_op,
+        (
+          "c_big_props_empty.txt (oversized props zero-text)",
+          2,
+          false,
+        ),
+      )
+      .await;
+      assert_piecewise_file_flushes(
+        &mut conv,
+        (repo_id, &hold_ref, &enc),
+        full_win_op,
+        (
+          "d_full_window.bin (out_len + ENVELOPE > WINDOW_LIMIT)",
+          3,
+          false,
+        ),
+      )
+      .await;
+    },
+    IMPORT_PATIENCE,
   );
 }

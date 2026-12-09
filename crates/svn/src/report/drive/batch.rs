@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::editor::{
   DECIMAL_DIGITS, DeltaWrites, EditorRefused, SIMPLE_PREFIX_LIMIT, encoding_of, format_decimal,
-  simple_insertion_prefix,
+  simple_insertion_prefix, validate_delta_piece,
 };
 use super::{
   COMMITTED_DATE, COMMITTED_REV, Call, DirectoryPhase, Drive, DriveFailure, ENTRY_UUID, Frame,
@@ -553,6 +553,7 @@ pub struct RaSvnDriveEncoder {
   open: Vec<OpenWireNode>,
   delta: Option<DeltaWrites>,
   delta_header_written: bool,
+  open_delta_piece: Option<(usize, usize)>,
   phase: WirePhase,
   window_bytes: Vec<u8>,
 }
@@ -573,9 +574,16 @@ impl RaSvnDriveEncoder {
       open: Vec::new(),
       delta: None,
       delta_header_written: false,
+      open_delta_piece: None,
       phase: WirePhase::Begun,
       window_bytes: Vec::new(),
     }
+  }
+
+  /// Whether a multi-piece `Call::DeltaPiece` `textdelta-chunk` string is currently open and
+  /// awaiting its remaining bytes before the closing `) ) `.
+  pub fn in_delta_piece(&self) -> bool {
+    self.open_delta_piece.is_some()
   }
 
   /// Whether one more open node (a batched file) can be opened and closed within `most_open` and
@@ -862,13 +870,17 @@ impl RaSvnDriveEncoder {
     write_apply_textdelta(token.as_bytes(), base_md5, out)?;
     self.delta = Some(DeltaWrites::new(self.version));
     self.delta_header_written = false;
+    self.open_delta_piece = None;
     Ok(())
   }
 
   fn window(&mut self, window: &Window, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    let (WirePhase::Rooted, Some(node), Some(delta)) =
-      (self.phase, self.open.last(), self.delta.as_mut())
-    else {
+    let (WirePhase::Rooted, Some(node), Some(delta), None) = (
+      self.phase,
+      self.open.last(),
+      self.delta.as_mut(),
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if node.kind != NodeKind::File {
@@ -893,8 +905,12 @@ impl RaSvnDriveEncoder {
     bytes: &[u8],
     out: &mut Vec<u8>,
   ) -> Result<(), EditorRefused> {
-    let (WirePhase::Rooted, Some(node), Some(_)) = (self.phase, self.open.last(), &self.delta)
-    else {
+    let (WirePhase::Rooted, Some(node), Some(_), None) = (
+      self.phase,
+      self.open.last(),
+      &self.delta,
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if node.kind != NodeKind::File {
@@ -920,29 +936,34 @@ impl RaSvnDriveEncoder {
     else {
       return Err(EditorRefused::OutOfOrder);
     };
-    let end = at.checked_add(bytes.len()).filter(|end| *end <= write);
-    if node.kind != NodeKind::File || end.is_none() {
+    if node.kind != NodeKind::File {
       return Err(EditorRefused::OutOfOrder);
     }
+    let end = validate_delta_piece(self.open_delta_piece, write, at, bytes.len())?;
     let token = WireToken::new(FILE_TOKEN, node.token_id);
-    if at == 0 {
+    if self.open_delta_piece.is_none() {
       out.extend_from_slice(TEXTDELTA_CHUNK);
       write_string(token.as_bytes(), out)?;
       let length = u64::try_from(write).map_err(|_| EditorRefused::OutOfOrder)?;
       ra_svn::write_string_head(length, out);
     }
     out.extend_from_slice(bytes);
-    if end == Some(write) {
+    if end == write {
       out.push(ra_svn::ITEM_END);
       out.extend_from_slice(END_COMMAND);
     }
+    self.open_delta_piece = (end < write).then_some((write, end));
     self.delta_header_written = true;
     Ok(())
   }
 
   fn text_delta_end(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    let (WirePhase::Rooted, Some(node), Some(delta)) = (self.phase, self.open.last(), &self.delta)
-    else {
+    let (WirePhase::Rooted, Some(node), Some(delta), None) = (
+      self.phase,
+      self.open.last(),
+      &self.delta,
+      self.open_delta_piece,
+    ) else {
       return Err(EditorRefused::OutOfOrder);
     };
     if node.kind != NodeKind::File {
@@ -957,6 +978,7 @@ impl RaSvnDriveEncoder {
     write_textdelta_end(token.as_bytes(), out)?;
     self.delta = None;
     self.delta_header_written = false;
+    self.open_delta_piece = None;
     Ok(())
   }
 
@@ -990,13 +1012,14 @@ impl RaSvnDriveEncoder {
   }
 
   fn abort_edit(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
-    if self.phase == WirePhase::Ended {
+    if self.phase == WirePhase::Ended || self.open_delta_piece.is_some() {
       return Err(EditorRefused::OutOfOrder);
     }
     out.extend_from_slice(ABORT_EDIT);
     self.open.clear();
     self.delta = None;
     self.delta_header_written = false;
+    self.open_delta_piece = None;
     self.phase = WirePhase::Ended;
     Ok(())
   }
@@ -1290,7 +1313,9 @@ impl Drive {
       WINDOW_LIMIT
     };
     let mut skipped_since_check = 0usize;
-    while !batch_limit_reached(&batch, raw.len(), (max_files, raw_cap), &should_stop) {
+    while encoder.in_delta_piece()
+      || !batch_limit_reached(&batch, raw.len(), (max_files, raw_cap), &should_stop)
+    {
       let step = self.step_wire_batch_once(
         encoder,
         sources,

@@ -40,7 +40,7 @@ use slates_svn::svndiff::WINDOW_LIMIT;
 
 use crate::vcs_http::svn::Lent;
 use crate::vcs_store::svn_texts::{self, LoadBatchError, PrefetchLease, SvnPrefetch, SvnView};
-use crate::vcs_store::svn_view::{FetchedPiece, SvnHold, hold_in, lend_held_in, lend_in};
+use crate::vcs_store::svn_view::{FetchedPiece, SvnHold, hold_in, lend_in};
 
 use super::{
   ANSWER_NS, ANSWERS, Conversation, FETCH_WAIT_NS, NOT_AUTHORIZED, NOT_REFUSED, RulesStamp,
@@ -52,6 +52,10 @@ use super::{
 /// `close-file`) were encoded in parallel across `crate::bulk_pool` helper threads. Format:
 /// counter name.
 pub(crate) const SVN_PARALLEL_WIRE_FILES: &str = "vcs_svn.parallel_wire_files";
+/// Counter: non-empty wire flushes issued by the bounded `WINDOW_LIMIT` piecewise file streamer
+/// (non-vacuity counter verifying small-file header+window+trailer coalescing). Format: counter
+/// name.
+pub(crate) const SVN_PIECEWISE_FLUSHES: &str = "vcs_svn.piecewise_flushes";
 
 /// Format: `ra_svn` command name for `update`.
 const UPDATE_CMD: &str = "update";
@@ -207,7 +211,7 @@ impl BatchAuthzPaths {
   /// Whether every path covered by this batch is readable under `rules`, failing closed whenever
   /// policy rules are missing, any `BatchOp::Raw` lacks a verified canonical path, or any `File`
   /// path is empty/denied.
-  fn all_readable(&self, rules: Option<&PrincipalRules>) -> bool {
+  pub(super) fn all_readable(&self, rules: Option<&PrincipalRules>) -> bool {
     let Some(rules) = rules else {
       return false;
     };
@@ -250,7 +254,10 @@ pub(super) fn verify_batch_still_readable(
 /// Verifies that every currently open directory or file frame on `encoder` remains readable under
 /// live policy rules whenever `policy.version` changed between turns, failing closed if rules are
 /// absent.
-fn open_frames_still_readable(conversation: &Conversation, encoder: &RaSvnDriveEncoder) -> bool {
+pub(super) fn open_frames_still_readable(
+  conversation: &Conversation,
+  encoder: &RaSvnDriveEncoder,
+) -> bool {
   let Some(rules) = conversation.connection.read_rules() else {
     return false;
   };
@@ -731,11 +738,7 @@ fn collect_one_batch(
         })
         .ok()
     };
-    match conversation.held.as_ref() {
-      Some(hold) => lend_held_in(state, hold, step),
-      None => lend_in(state, repo_id, step),
-    }
-    .flatten()
+    svn_texts::lend_held_or_live(state, repo_id, conversation.held.as_ref(), step).flatten()
   })
   .flatten();
   count_since(ANSWER_NS, began);
@@ -858,12 +861,12 @@ fn estimate_wire_bytes(ops: &[BatchOp]) -> u64 {
 }
 
 /// Shared authz, open-frame encoder, and A-783 pacing state across one piecewise streaming pass.
-struct PiecewiseState<'a> {
-  repo_id: RepositoryId,
-  target_path: &'a str,
-  encoder: &'a RaSvnDriveEncoder,
-  checked_version: Option<u64>,
-  turn_began_ns: u64,
+pub(super) struct PiecewiseState<'a> {
+  pub(super) repo_id: RepositoryId,
+  pub(super) target_path: &'a str,
+  pub(super) encoder: &'a RaSvnDriveEncoder,
+  pub(super) checked_version: Option<u64>,
+  pub(super) turn_began_ns: u64,
 }
 
 impl PiecewiseState<'_> {
@@ -886,7 +889,11 @@ impl PiecewiseState<'_> {
 
   /// Verifies live repository, target, open-frame, and canonical file readability, failing closed
   /// explicitly if `read_rules()` is `None` or `canonical_path` is empty.
-  fn check_file_readable(&mut self, conversation: &mut Conversation, canonical_path: &str) -> bool {
+  pub(super) fn check_file_readable(
+    &mut self,
+    conversation: &mut Conversation,
+    canonical_path: &str,
+  ) -> bool {
     if !self.check_live_authz(conversation) {
       return false;
     }
@@ -972,8 +979,9 @@ pub(super) async fn stream_batch_ops_piecewise(
   ProcessOutcome::Sent
 }
 
-/// Flushes `out` to `stream`, enforces A-783 cooperative pacing, and re-verifies live authz
-/// (target, open encoder frames, and `canonical_path`) before encoding the next window or trailer.
+/// Flushes `out` to `stream` (counting non-empty piecewise flushes), enforces A-783 cooperative
+/// pacing, and re-verifies live authz (target, open encoder frames, and `canonical_path`) before
+/// encoding the next window or trailer.
 async fn flush_file_and_recheck(
   stream: &TcpStream,
   conversation: &mut Conversation,
@@ -982,7 +990,7 @@ async fn flush_file_and_recheck(
   out: &mut Vec<u8>,
 ) -> Result<(), ProcessOutcome> {
   let poll_before = polls_so_far();
-  if !flush_raw_out(stream, out).await {
+  if !flush_piecewise_out(stream, out).await {
     return Err(ProcessOutcome::IoFailed);
   }
   pw.pace_after_flush(poll_before).await;
@@ -990,6 +998,16 @@ async fn flush_file_and_recheck(
     return Err(ProcessOutcome::PolicyDenied);
   }
   Ok(())
+}
+
+/// Flushes a non-empty piecewise file wire buffer to `stream` and increments
+/// [`SVN_PIECEWISE_FLUSHES`].
+async fn flush_piecewise_out(stream: &TcpStream, out: &mut Vec<u8>) -> bool {
+  if out.is_empty() {
+    return true;
+  }
+  let _ = crate::state::with_state(|state| state.count(SVN_PIECEWISE_FLUSHES, 1));
+  flush_raw_out(stream, out).await
 }
 
 /// Fetches one non-resident `WINDOW_LIMIT` piece from `vcs_disk`, refreshing A-783 turn timing and
@@ -1018,7 +1036,11 @@ async fn fetch_piecewise_window(
 
 /// Whether the already-buffered final window in `out` can coalesce with the file trailer while
 /// keeping `out` bounded within `WINDOW_LIMIT`.
-fn can_coalesce_with_trailer(coalesce_whole_file: bool, out_len: usize, remaining: u64) -> bool {
+pub(super) fn can_coalesce_with_trailer(
+  coalesce_whole_file: bool,
+  out_len: usize,
+  remaining: u64,
+) -> bool {
   if remaining > 0 {
     return false;
   }
@@ -1052,7 +1074,7 @@ async fn stream_one_file_piecewise(
     return ProcessOutcome::StoreFailed;
   }
   let poll_before = polls_so_far();
-  if !flush_raw_out(stream, out).await {
+  if !flush_piecewise_out(stream, out).await {
     return ProcessOutcome::IoFailed;
   }
   pw.pace_after_flush(poll_before).await;
@@ -1160,9 +1182,8 @@ fn encode_resident_window_step(
     }
     PiecewiseWindow::Encoded(u64::try_from(take).unwrap_or(u64::MAX))
   };
-  crate::state::with_state(|state| match conversation.held.as_ref() {
-    Some(hold) => lend_held_in(state, hold, step),
-    None => lend_in(state, repo_id, step),
+  crate::state::with_state(|state| {
+    svn_texts::lend_held_or_live(state, repo_id, conversation.held.as_ref(), step)
   })
   .flatten()
   .unwrap_or(PiecewiseWindow::StoreFailed)
@@ -1250,11 +1271,7 @@ fn collect_next_upcoming(
         svn_texts::is_resident_in_view(lent.repository.texts, id)
       })
     };
-    match held {
-      Some(hold) => lend_held_in(state, hold, step),
-      None => lend_in(state, repo_id, step),
-    }
-    .unwrap_or_default()
+    svn_texts::lend_held_or_live(state, repo_id, held, step).unwrap_or_default()
   })
   .unwrap_or_default()
 }

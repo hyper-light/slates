@@ -96,9 +96,7 @@ use crate::vcs_http::seats::{SeatTable, Seating};
 use crate::vcs_http::svn::Lent;
 use crate::vcs_http::waits::first_rto_ns;
 use crate::vcs_http::{Bounds, awaited};
-use crate::vcs_store::svn_view::{
-  BroughtBases, FetchedPiece, SvnHold, hold_in, lend_held_in, lend_in,
-};
+use crate::vcs_store::svn_view::{BroughtBases, FetchedPiece, SvnHold, hold_in, lend_in};
 
 /// Counter: a listener the control shard could not keep the state of, or whose task its arena refused.
 const NOT_STARTED: &str = "vcs_svn.not_started";
@@ -1387,10 +1385,12 @@ fn collect_upcoming_non_resident(
         },
       )
     };
-    match conversation.held.as_ref() {
-      Some(hold) => lend_held_in(state, hold, step),
-      None => lend_in(state, repository, step),
-    }
+    crate::vcs_store::svn_texts::lend_held_or_live(
+      state,
+      repository,
+      conversation.held.as_ref(),
+      step,
+    )
     .unwrap_or_default()
   })
   .unwrap_or_default()
@@ -1803,10 +1803,7 @@ fn lend_sources_in<T>(
       texts: &opened.texts,
     })
   };
-  match held {
-    Some(hold) => lend_held_in(state, hold, sources_of),
-    None => lend_in(state, opened.id, sources_of),
-  }
+  crate::vcs_store::svn_texts::lend_held_or_live(state, opened.id, held, sources_of)
 }
 
 /// Evaluates `principal`'s `svn://` session access on `record` (`svnserve`'s `auth-access`)

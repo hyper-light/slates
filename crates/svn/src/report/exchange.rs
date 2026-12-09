@@ -639,10 +639,13 @@ impl Exchange {
 }
 
 /// Whether `editorp.c` checks for an early client edit answer before emitting `call`.
+/// Continuation `Call::DeltaPiece` slices (`at > 0`) belong to an already-opened `ra_svn`
+/// `textdelta-chunk` string and must finish the string before checking for an early abort.
 pub fn looks_for_answer(call: &Call<'_>, absent_entries: bool) -> bool {
   match call {
     Call::CloseEdit | Call::AbortEdit => false,
     Call::Absent { .. } => absent_entries,
+    Call::DeltaPiece { at, .. } => *at == 0,
     _ => true,
   }
 }
