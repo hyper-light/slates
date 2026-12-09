@@ -23519,3 +23519,67 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
     `cargo test --offline -p slates-server --lib vcs_store` (`264` passed, `0` failed, `1` ignored), and R9 `< 50 µs`
     cooperative-slicing bounds preserved (`0` edits to `slates-rt`/`BulkPool`/`provision_bench`; `LevelSampler` and
     `PackPrefetch` bound every shard step to `quantum_ns`).
+
+---
+
+## Festival #11 — Wave-13.1 Parallel Verified Store Extent Reader (`BulkPool` + `VerifiedReadPlan`) Certification (2026-12-09)
+
+### 1. Stage 11-A: `A-981` (Wave-13.1 `W13-1` Parallel `BulkPool` Verified Store Extent Reader & Fused Plain BLAKE3) — `153 MiB` `bench_153mib_parallel_vs_serial` (`<metrics>/festival11_stage1_w13_1_2026_12_09_13_44_00.log`, `3` consecutive release invocations × `5` interleaved rounds = `15` rounds, 2026-12-09)
+
+> **Load, provenance, & caveat disclosure (`AGENTS.md §5`):** Stage 11-A ran `3` consecutive release-mode invocations
+> of `vcs_store::parallel_read::tests::bench_153mib_parallel_vs_serial` (`5` interleaved rounds per invocation = `15`
+> total rounds per path; Apple M5 Max `Mac17,6`, `18` cores, `128 GiB` RAM, macOS arm64, Rust `1.98.1 --release`,
+> `utc_start = 2026-12-09T13:44:23Z`) on a real `153 MiB` (`160,432,128 B`) payload landed into an on-disk `TestStore`
+> (`LOG_FILE`, `Sizing { memory: 64 MiB, disk: 4 GiB, extent_bytes: 128 KiB, fanout: 8 }`), queried as `612` × `256 KiB`
+> (`PIECE_BYTES * 4`) `Place` spans after one page-cache warm-up pass so serial `StoreHandle::places_flat` and
+> `13`-helper `BulkPool` paths compare identical residency (`workers = 13`, `extent_cap = 2,097,152` B [`2 MiB`],
+> `rounds = 5`, `ParallelReadBudget::Cap(4 * 153 MiB)`). Host state remained quiet across all `3` invocations:
+> `vm.loadavg = { 9.08 12.24 14.81 }` before Run 1 -> `{ 8.83 12.13 14.76 }` after Run 3 (`< 18` cores), and host
+> `kern.num_files = 293166 -> 293212`. Each invocation asserted byte-for-byte `FlatChunks` parity against serial
+> `places_flat`, exact `612/612` fused `256 KiB` plain BLAKE3 window digest parity against the independent landing
+> oracle, `helpers_max >= 2`, `speedup >= 5.0×` on both keyed-only and fused slabs, and `fd_after == fd_before`,
+> finishing in `1.71 s` / `1.72 s` / `1.72 s` (`2040 filtered out`).
+> **Honest caveats:** (1) `bench_153mib_parallel_vs_serial` certifies the standalone `slates-store` + `BulkPool`
+> parallel verified extent reader under warm page cache rather than end-to-end network clone latency; (2) `A-981`
+> (`W13-1`) wires `vcs_store::keyed_bytes` (`read_keyed_payload`) onto this engine, while integrating upstream Git
+> (`read_through.rs` / `PackPrefetch`), Mercurial (`hg_view.rs` / `streamclone`), and Subversion (`svn_texts`)
+> clone/fetch hot paths onto `parallel_read::{read_verified_spans, read_places_flat}` is the next **Wave 13.2** step,
+> which will be certified with full counterbalanced `git-ops` / `hg-ops` / `svn-ops` and R9 `< 50 µs` sweeps once
+> wired.
+
+**Recorded command (run `3×` consecutively):**
+
+```bash
+cargo test --release -p slates-server --lib \
+  vcs_store::parallel_read::tests::bench_153mib_parallel_vs_serial \
+  -- --ignored --nocapture --test-threads=1
+```
+
+| Path (`153 MiB` landed `LOG_FILE`, `workers = 13`, `extent_cap = 2,097,152`, `rounds = 5` / run) | Run 1/3 (`med`; `best`; all `5` rounds; speedup) | Run 2/3 (`med`; `best`; all `5` rounds; speedup) | Run 3/3 (`med`; `best`; all `5` rounds; speedup) | 3-Run Summary (`med` range; overall `best`; speedup range) |
+|---|---|---|---|---|
+| `plan_verified_spans` (µs) | `229.6` (`best 222.2`; `[268.7, 238.5, 224.2, 229.6, 222.2]`) | `247.2` (`best 225.6`; `[233.0, 247.2, 255.7, 249.5, 225.6]`) | `236.7` (`best 210.8`; `[340.0, 236.7, 210.8, 217.2, 251.0]`) | **`229.6 / 247.2 / 236.7 µs`** (best **`210.8 µs`**; `< 0.25 ms` on `3/3` runs) |
+| `serial places_flat(keyed)` (ms) | `90.22` (`best 89.81`; `[91.97, 89.81, 89.96, 90.22, 92.77]`) | `93.02` (`best 86.87`; `[90.94, 94.09, 86.87, 93.02, 95.50]`) | `93.43` (`best 87.82`; `[95.45, 87.82, 93.82, 93.43, 90.86]`) | `90.22 / 93.02 / 93.43 ms` (`best 86.87 ms`; keyed baseline) |
+| `serial keyed+plain(256K)` (ms) | `163.20` (`best 156.60`; `[164.37, 160.23, 156.60, 163.20, 164.83]`) | `164.59` (`best 158.82`; `[165.46, 168.58, 158.82, 164.59, 162.19]`) | `160.64` (`best 156.22`; `[168.06, 156.22, 168.56, 160.64, 159.10]`) | `163.20 / 164.59 / 160.64 ms` (`best 156.22 ms`; Git-model baseline) |
+| `parallel slabs(keyed)` (ms) | **`13.54`** (`best 13.36`; `[13.36, 13.44, 15.50, 13.54, 14.83]`; **`6.66×`**) | **`12.05`** (`best 10.76`; `[12.38, 13.61, 10.76, 12.05, 11.68]`; **`7.72×`**) | **`16.57`** (`best 10.76`; `[16.57, 14.73, 10.76, 17.79, 16.94]`; **`5.64×`**) | **`13.54 / 12.05 / 16.57 ms`** (best **`10.76 ms`**; **`5.64×–7.72×`** vs serial keyed) |
+| `parallel slabs(fused)` (ms) | **`22.57`** (`best 18.13`; `[18.13, 23.42, 20.89, 24.30, 22.57]`; **`7.23×`**) | **`19.15`** (`best 17.09`; `[21.06, 26.12, 18.69, 19.15, 17.09]`; **`8.60×`**) | **`23.98`** (`best 18.44`; `[27.15, 23.98, 18.44, 26.53, 20.68]`; **`6.70×`**) | **`22.57 / 19.15 / 23.98 ms`** (best **`17.09 ms`**; **`6.70×–8.60×`** vs serial keyed+plain) |
+| `parallel flat(keyed)` (ms) | **`15.22`** (`best 13.34`; `[13.34, 13.66, 16.33, 15.78, 15.22]`; **`5.93×`**) | **`14.07`** (`best 12.96`; `[14.66, 24.66, 12.96, 14.07, 13.13]`; **`6.61×`**) | **`14.83`** (`best 13.56`; `[13.56, 14.83, 14.61, 19.40, 18.54]`; **`6.30×`**) | **`15.22 / 14.07 / 14.83 ms`** (best **`12.96 ms`** [Run 2]; **`5.93×–6.61×`** vs serial keyed) |
+
+- **Serial warm-up profile & resource discipline (`<metrics>/festival11_stage1_w13_1_2026_12_09_13_44_00.log`):**
+  - Warm-up `StoreOwner` `places flat` longest-service logs across Runs 1/2/3: `109,538,000 ns` (`9,804,000 ns` log
+    reads) / `106,047,000 ns` (`9,748,000 ns` log reads) / `111,237,000 ns` (`9,903,000 ns` log reads), confirming
+    `~91%` of serial `places_flat` wall time was single-core keyed BLAKE3 hashing rather than page-cache `pread` I/O.
+  - Helper utilization & process FD delta: **`helpers_max = 13`**, **`fd_before = 9, fd_after = 9`** (`0` FD delta) on
+    all `3/3` release invocations; host `kern.num_files`: `293166 -> 293212`.
+- **`A-981` verification (`79dea28a860b..HEAD`, `0` new `unsafe` [`slates-store 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
+  - `cargo fmt --check`, `cargo clippy --offline --workspace --all-targets -- -D warnings` (`0` warnings),
+    `cargo xtask check --offline` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`,
+    `toolchain: 1.98.1`, `capabilities: ok`), `cargo test --offline -p xtask` (doc-truth tests PASS),
+    `cargo test --offline -p slates-store -- --test-threads=1` (`335` passed [`6` in `verify::tests`], `0` failed,
+    `1` ignored), `cargo test --offline -p slates-server --lib state::tests` (`4` passed, `0` failed),
+    `5/5` `cargo test --offline -p slates-server --lib vcs_store::parallel_read` (`18` passed, `0` failed, `1` ignored),
+    and `3/3` `cargo test --offline -p slates-server --lib -- --test-threads=8 vcs_store::parallel_read repository::hg_push`
+    (`103` passed, `0` failed, `1` ignored).
+  - **Next step (Wave 13.2):** Integrate upstream Git (`read_through.rs` / `PackPrefetch`), Mercurial
+    (`hg_view.rs` / `streamclone`), and Subversion (`svn_texts`) clone/fetch paths onto
+    `parallel_read::{read_verified_spans, read_places_flat}` and certify end-to-end `git-ops` / `hg-ops` / `svn-ops`
+    and R9 `< 50 µs` on the integrated daemon.
