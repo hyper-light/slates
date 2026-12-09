@@ -14,17 +14,20 @@
 //!    parallel across `crate::bulk_pool`, and streams wire slabs straight to the socket via
 //!    `written_timed`, delegating client edit answers to canonical `slates_svn::report::exchange`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use slates_db::catalog::RepositoryId;
 use slates_rt::futures::{now_ns, others_waiting, polls_so_far, yield_now};
 use slates_rt::tcp::TcpStream;
 use slates_svn::authz::{Access, PrincipalRules, may_read};
+use slates_svn::handshake::{SVN_ERR_FS_CORRUPT, store_unrecovered_message};
 use slates_svn::index::ContentIdentity;
+use slates_svn::migration::TextSource;
 use slates_svn::ra_svn::{Parsed, Parser, Value};
+use slates_svn::reads::Wanted;
 use slates_svn::report::drive::batch::{
-  BatchFileWireInput, BatchOp, CollectedWireBatch, FILE_WIRE_ENVELOPE_BYTES, PreparedBatchOp,
-  RaSvnDriveEncoder, encode_batch_ops_wire, report_encoding,
+  BatchFileSpec, BatchOp, CollectedWireBatch, RaSvnDriveEncoder, encode_batch_chunk_wire,
+  encode_batch_file_header, encode_batch_file_trailer, encode_batch_file_window, report_encoding,
 };
 use slates_svn::report::drive::{Drive, DriveFailure, Sources as DriveSources};
 use slates_svn::report::exchange::{
@@ -32,15 +35,16 @@ use slates_svn::report::exchange::{
 };
 use slates_svn::report::{Begun, Context, LONGEST_WORD, Progress, Reporter, Request, RequestKind};
 use slates_svn::serve::{Limits, command_bounds};
+use slates_svn::svndiff::WINDOW_LIMIT;
 
 use crate::vcs_http::svn::Lent;
-use crate::vcs_store::svn_texts::{self, SvnPrefetch, SvnView};
+use crate::vcs_store::svn_texts::{self, LoadBatchError, PrefetchLease, SvnPrefetch, SvnView};
 use crate::vcs_store::svn_view::{FetchedPiece, SvnHold, hold_in, lend_held_in, lend_in};
 
 use super::{
-  ANSWER_NS, ANSWERS, Conversation, FETCH_WAIT_NS, NOT_AUTHORIZED, RulesStamp,
-  SVN_IDLE_YIELDS_SKIPPED, Seat, Stepped, WRITE_WAIT_NS, YIELD_WAIT_NS, consume, count_since,
-  fail_store_missing, read_step, sync_session_rules, turn_yield_bounds, written_timed,
+  ANSWER_NS, ANSWERS, Conversation, FETCH_WAIT_NS, NOT_AUTHORIZED, NOT_REFUSED, RulesStamp,
+  STORE_MISSING, SVN_IDLE_YIELDS_SKIPPED, Seat, Stepped, WRITE_WAIT_NS, YIELD_WAIT_NS, consume,
+  count_since, read_step, sync_session_rules, turn_yield_bounds, written_timed,
 };
 
 /// Counter: `ra_svn` files whose wire commands (`add-file`/`open-file` + props + `svndiff0` +
@@ -72,7 +76,7 @@ pub(crate) fn peek_update_command(input: &[u8], limits: Limits) -> Option<(Reque
   let Value::List(parts) = &value else {
     return None;
   };
-  let [Value::Word(name), Value::List(params)] = parts.as_slice() else {
+  let [Value::Word(name), Value::List(params), ..] = parts.as_slice() else {
     return None;
   };
   if *name != UPDATE_CMD {
@@ -164,12 +168,66 @@ fn refresh_live_authz(
   access >= Access::Read && may_read(conversation.connection.read_rules(), target_path)
 }
 
-/// Verifies after an async `.await` that live policy still allows sending `batch` (fast O(1)
-/// `policy.version` check when unchanged; checks every batched file path if policy bumped).
-fn verify_batch_still_readable(
+/// Canonical repository target fspaths extracted from a [`CollectedWireBatch`] before its `ops`
+/// are moved into encoding, covering both every `BatchOp::Raw` call and every `BatchOp::File`
+/// (`BatchFileSpec::target_path`, honoring `link-path` targets).
+pub(super) struct BatchAuthzPaths {
+  /// Whether the batch contained at least one `BatchOp::Raw`.
+  has_raw: bool,
+  /// Canonical repository `t_path`s for all `BatchOp::Raw` calls (empty when `has_raw` -> fail closed).
+  raw_paths: Vec<String>,
+  /// Canonical repository `t_path`s for each `BatchOp::File` in `ops` order.
+  file_paths: Vec<String>,
+}
+
+impl BatchAuthzPaths {
+  /// Extracts canonical `t_path` lists from `batch` by moving `raw_target_paths` and each
+  /// `BatchFileSpec::target_path` (zero clones).
+  pub(super) fn take_from(batch: &mut CollectedWireBatch) -> Self {
+    let mut has_raw = false;
+    let mut file_paths = Vec::with_capacity(batch.file_count);
+    for op in &mut batch.ops {
+      match op {
+        BatchOp::Raw(_) => has_raw = true,
+        BatchOp::File(spec) => file_paths.push(core::mem::take(&mut spec.target_path)),
+      }
+    }
+    Self {
+      has_raw,
+      raw_paths: core::mem::take(&mut batch.raw_target_paths),
+      file_paths,
+    }
+  }
+
+  /// Whether every path covered by this batch is readable under `rules`, failing closed whenever
+  /// policy rules are missing, any `BatchOp::Raw` lacks a verified canonical path, or any `File`
+  /// path is empty/denied.
+  fn all_readable(&self, rules: Option<&PrincipalRules>) -> bool {
+    let Some(rules) = rules else {
+      return false;
+    };
+    if self.has_raw && self.raw_paths.is_empty() {
+      return false;
+    }
+    self
+      .raw_paths
+      .iter()
+      .all(|path| !path.is_empty() && may_read(Some(rules), path))
+      && self
+        .file_paths
+        .iter()
+        .all(|path| !path.is_empty() && may_read(Some(rules), path))
+  }
+}
+
+/// Verifies after an async `.await` that live policy still allows sending the collected batch
+/// (fast O(1) `policy.version` check when unchanged; checks EVERY `BatchOp::Raw` canonical path
+/// and EVERY `BatchFileSpec::target_path` when policy bumped, failing closed if any `Raw` lacks a
+/// canonical path).
+pub(super) fn verify_batch_still_readable(
   conversation: &mut Conversation,
-  (target_path, base_path, expected_version): (&str, &str, Option<u64>),
-  batch: &CollectedWireBatch,
+  (target_path, expected_version): (&str, Option<u64>),
+  authz_paths: &BatchAuthzPaths,
   prefetch: &mut Option<SvnPrefetch>,
 ) -> bool {
   if !refresh_live_authz(conversation, target_path, prefetch) {
@@ -178,11 +236,19 @@ fn verify_batch_still_readable(
   if live_policy_version(conversation.rules_stamp.as_ref()) == expected_version {
     return true;
   }
-  let rules = conversation.connection.read_rules();
-  batch.ops.iter().all(|op| match op {
-    BatchOp::Raw(_) => true,
-    BatchOp::File(spec) => may_read(rules, &join_fspath(base_path, &spec.editor_path)),
-  })
+  authz_paths.all_readable(conversation.connection.read_rules())
+}
+
+/// Verifies that every currently open directory or file frame on `encoder` remains readable under
+/// live policy rules whenever `policy.version` changed between turns, failing closed if rules are
+/// absent.
+fn open_frames_still_readable(conversation: &Conversation, encoder: &RaSvnDriveEncoder) -> bool {
+  let Some(rules) = conversation.connection.read_rules() else {
+    return false;
+  };
+  encoder
+    .open_paths()
+    .all(|path| !path.is_empty() && may_read(Some(rules), path))
 }
 
 /// Runs one authenticated `update` command end-to-end on the unified parallel batch path:
@@ -368,8 +434,8 @@ enum DriveOutcome {
 
 /// Re-validates live authz after `finish-report`, acquires the repository hold (`SvnHold`), runs
 /// the overlapped collect -> load -> parallel `BulkPool` encode -> socket write loop, releases all
-/// holds/caches, and completes the canonical `close-edit` or `abort-edit` handshake (or emits
-/// typed `E160004` on store loss).
+/// holds/caches, and completes the canonical `close-edit` or `abort-edit` handshake (or aborts
+/// and handshakes typed `E160004` + `close_write()` on store loss).
 async fn drive_batched_report(
   stream: &TcpStream,
   conversation: &mut Conversation,
@@ -381,7 +447,6 @@ async fn drive_batched_report(
     return Stepped::End;
   };
   let target_path = report.target_path.clone();
-  let anchor_path = report.anchor.clone();
   if !refresh_live_authz(conversation, &target_path, prefetch) {
     let outcome = send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await;
     cleanup_drive_holds(conversation, prefetch);
@@ -390,7 +455,7 @@ async fn drive_batched_report(
   conversation.held = crate::state::with_state(|state| hold_in(state, repo_id)).flatten();
   if conversation.held.is_none() {
     cleanup_drive_holds(conversation, prefetch);
-    return end_batch_store_missing(stream, conversation, out).await;
+    return finish_edit_handshake(stream, conversation, DriveOutcome::StoreFailed, out, seat).await;
   }
   let encoding = report_encoding(&capabilities, is_loopback);
   let copy_step = shard_copy_slice_bytes();
@@ -402,13 +467,7 @@ async fn drive_batched_report(
   let outcome = stream_batches(
     stream,
     conversation,
-    (
-      repo_id,
-      &target_path,
-      &anchor_path,
-      &mut drive,
-      &mut encoder,
-    ),
+    (repo_id, &target_path, &mut drive, &mut encoder),
     out,
     prefetch,
   )
@@ -472,29 +531,24 @@ fn cleanup_drive_holds(conversation: &mut Conversation, prefetch: &mut Option<Sv
   let _ = crate::state::with_state(svn_texts::reclaim_if_idle);
 }
 
-/// Core batch loop: re-validates live authz, collects wire operations, loads target texts under
-/// `ShardBudget`, encodes multi-file wire slabs across `BulkPool`, launches overlapped
-/// `SvnPrefetch`, and streams wire slabs to `stream`.
+/// Core batch loop: re-validates live authz (including open frames on policy change), collects
+/// wire operations, loads target texts under `ShardBudget`, encodes multi-file wire slabs across
+/// `BulkPool`, launches overlapped `SvnPrefetch`, and streams wire slabs to `stream`.
 async fn stream_batches(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, target_path, anchor_path, drive, encoder): (
-    RepositoryId,
-    &str,
-    &str,
-    &mut Drive,
-    &mut RaSvnDriveEncoder,
-  ),
+  (repo_id, target_path, drive, encoder): (RepositoryId, &str, &mut Drive, &mut RaSvnDriveEncoder),
   out: &mut Vec<u8>,
   prefetch: &mut Option<SvnPrefetch>,
 ) -> DriveOutcome {
   let mut turn_began_ns = now_ns();
+  let mut verified_version = live_policy_version(conversation.rules_stamp.as_ref());
   loop {
     if let Some(outcome) = stream_one_batch_turn(
       stream,
       conversation,
-      (repo_id, target_path, anchor_path, drive, encoder),
-      (out, prefetch, &mut turn_began_ns),
+      (repo_id, target_path, drive, encoder),
+      (out, prefetch, &mut turn_began_ns, &mut verified_version),
     )
     .await
     {
@@ -503,50 +557,72 @@ async fn stream_batches(
   }
 }
 
+/// Refreshes live authz and verifies open encoder frames whenever `policy.version` changed,
+/// returning `Some(batch_version)` if streaming may continue or `None` if policy revoked access.
+fn refresh_turn_authz(
+  conversation: &mut Conversation,
+  (target_path, encoder): (&str, &RaSvnDriveEncoder),
+  prefetch: &mut Option<SvnPrefetch>,
+  verified_version: &mut Option<u64>,
+) -> Option<Option<u64>> {
+  if !refresh_live_authz(conversation, target_path, prefetch) {
+    return None;
+  }
+  let batch_version = live_policy_version(conversation.rules_stamp.as_ref());
+  if batch_version != *verified_version {
+    if !open_frames_still_readable(conversation, encoder) {
+      return None;
+    }
+    *verified_version = batch_version;
+  }
+  Some(batch_version)
+}
+
 /// Runs one iteration of [`stream_batches`], returning `Some(DriveOutcome)` when the drive
 /// finishes, aborts, or fails, or `None` to continue to the next batch.
 async fn stream_one_batch_turn(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, target_path, anchor_path, drive, encoder): (
-    RepositoryId,
-    &str,
-    &str,
-    &mut Drive,
-    &mut RaSvnDriveEncoder,
+  (repo_id, target_path, drive, encoder): (RepositoryId, &str, &mut Drive, &mut RaSvnDriveEncoder),
+  (out, prefetch, turn_began_ns, verified_version): (
+    &mut Vec<u8>,
+    &mut Option<SvnPrefetch>,
+    &mut u64,
+    &mut Option<u64>,
   ),
-  (out, prefetch, turn_began_ns): (&mut Vec<u8>, &mut Option<SvnPrefetch>, &mut u64),
 ) -> Option<DriveOutcome> {
-  if !refresh_live_authz(conversation, target_path, prefetch) {
+  let Some(batch_version) = refresh_turn_authz(
+    conversation,
+    (target_path, encoder),
+    prefetch,
+    verified_version,
+  ) else {
     return Some(send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await);
-  }
+  };
   let early = check_early_client_bytes(stream, conversation);
   if matches!(early, EarlyClient::Closed) {
     return Some(DriveOutcome::IoFailed);
   }
-  let batch_version = live_policy_version(conversation.rules_stamp.as_ref());
   let poll_at_start = polls_so_far();
-  let Some(batch) = collect_one_batch(conversation, (repo_id, drive, encoder)) else {
+  let Some(mut batch) = collect_one_batch(conversation, (repo_id, drive, encoder)) else {
     return Some(DriveOutcome::StoreFailed);
   };
   if matches!(early, EarlyClient::Bytes) && batch.has_answer_checked_call {
     return Some(send_abort_edit(stream, out, prefetch, None).await);
   }
+  let batch_was_empty = batch.ops.is_empty();
   match process_batch_ops(
     stream,
     conversation,
-    (
-      repo_id,
-      (target_path, anchor_path, batch_version),
-      drive,
-      &batch,
-    ),
+    (repo_id, (target_path, batch_version), drive, &mut batch),
     out,
     prefetch,
   )
   .await
   {
-    ProcessOutcome::Sent => {}
+    ProcessOutcome::Sent => {
+      *verified_version = live_policy_version(conversation.rules_stamp.as_ref());
+    }
     ProcessOutcome::PolicyDenied => {
       return Some(send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await);
     }
@@ -555,7 +631,7 @@ async fn stream_one_batch_turn(
   }
   advance_after_batch(
     conversation,
-    (repo_id, drive, &batch),
+    (repo_id, drive, &batch, batch_was_empty),
     prefetch,
     (turn_began_ns, poll_at_start),
   )
@@ -566,7 +642,7 @@ async fn stream_one_batch_turn(
 /// cooperative yield on empty paced slices and normal batches).
 async fn advance_after_batch(
   conversation: &mut Conversation,
-  (repo_id, drive, batch): (RepositoryId, &Drive, &CollectedWireBatch),
+  (repo_id, drive, batch, batch_was_empty): (RepositoryId, &Drive, &CollectedWireBatch, bool),
   prefetch: &mut Option<SvnPrefetch>,
   (turn_began_ns, poll_at_start): (&mut u64, Option<u64>),
 ) -> Option<DriveOutcome> {
@@ -585,7 +661,7 @@ async fn advance_after_batch(
   if drive.is_ended() {
     return Some(DriveOutcome::Closed);
   }
-  if batch.ops.is_empty() {
+  if batch_was_empty {
     let yielded = now_ns();
     yield_now().await;
     count_since(YIELD_WAIT_NS, yielded);
@@ -661,18 +737,19 @@ fn batch_limits_in(state: &mut crate::state::ShardState) -> (usize, u64) {
   (max_items.max(1), max_bytes)
 }
 
-/// Loads texts for `batch` under a `ShardBudget` `PrefetchLease`, encodes wire slabs across
-/// `crate::bulk_pool` (dropping `prepared` and shrinking the lease before launching the next
-/// overlapped `SvnPrefetch`), re-verifies live policy after async awaits, and streams wire slabs
-/// directly to `stream`.
+/// Loads texts for `batch` under a strict `ShardBudget` `PrefetchLease`, encodes wire slabs across
+/// `crate::bulk_pool` by moving `batch.ops` zero-copy with shared deduplicated texts (or degrades
+/// cleanly to bounded `WINDOW_LIMIT` piecewise streaming under transient `ShardBudget` pressure,
+/// NEVER emitting false `E160004`), re-verifies live policy across all `Raw` and `File` canonical
+/// paths after async awaits, and streams wire slabs directly to `stream`.
 async fn process_batch_ops(
   stream: &TcpStream,
   conversation: &mut Conversation,
   (repo_id, authz_ctx, drive, batch): (
     RepositoryId,
-    (&str, &str, Option<u64>),
+    (&str, Option<u64>),
     &Drive,
-    &CollectedWireBatch,
+    &mut CollectedWireBatch,
   ),
   out: &mut Vec<u8>,
   prefetch: &mut Option<SvnPrefetch>,
@@ -680,29 +757,50 @@ async fn process_batch_ops(
   if batch.ops.is_empty() {
     return ProcessOutcome::Sent;
   }
-  let needed: Vec<(ContentIdentity, u64)> = batch
-    .ops
-    .iter()
-    .filter_map(|op| match op {
-      BatchOp::File(spec) => spec.text_identity.map(|id| (id, spec.text_size)),
-      BatchOp::Raw(_) => None,
-    })
-    .collect();
+  let authz_paths = BatchAuthzPaths::take_from(batch);
+  let ops = core::mem::take(&mut batch.ops);
+  let file_count = batch.file_count;
+  let needed = needed_batch_texts(&ops);
   let fetch_started = now_ns();
-  let Some((mut loaded, mut batch_lease)) =
-    svn_texts::load_batch_texts(repo_id, conversation.held.as_ref(), &needed, prefetch).await
-  else {
-    count_since(FETCH_WAIT_NS, fetch_started);
-    return ProcessOutcome::StoreFailed;
-  };
+  let loaded_res =
+    svn_texts::load_batch_texts(repo_id, conversation.held.as_ref(), &needed, prefetch).await;
   if !needed.is_empty() {
     count_since(FETCH_WAIT_NS, fetch_started);
   }
-  let prepared = attach_texts(&batch.ops, &mut loaded);
-  let wire_est = estimate_wire_bytes(&prepared);
-  let _ = crate::state::with_state(|state| batch_lease.reserve_more_in(state, wire_est));
+  let (loaded, mut batch_lease) = match loaded_res {
+    Ok(pair) => pair,
+    Err(LoadBatchError::StoreMissing) => return ProcessOutcome::StoreFailed,
+    Err(LoadBatchError::Budget) => {
+      *prefetch = None;
+      return stream_batch_ops_piecewise(
+        stream,
+        conversation,
+        (repo_id, authz_ctx.0, &authz_paths),
+        ops,
+        out,
+      )
+      .await;
+    }
+  };
+  let wire_est = estimate_wire_bytes(&ops);
+  let reserved =
+    crate::state::with_state(|state| batch_lease.reserve_more_in(state, wire_est)).unwrap_or(false);
+  if !reserved {
+    drop(loaded);
+    drop(batch_lease);
+    *prefetch = None;
+    return stream_batch_ops_piecewise(
+      stream,
+      conversation,
+      (repo_id, authz_ctx.0, &authz_paths),
+      ops,
+      out,
+    )
+    .await;
+  }
   let encoded_began = now_ns();
-  let Some(wire_slabs) = encode_prepared_batch(prepared, batch.file_count).await else {
+  let Some(wire_slabs) = encode_batch_chunks(ops, loaded, &mut batch_lease, file_count).await
+  else {
     return ProcessOutcome::StoreFailed;
   };
   count_since(ANSWER_NS, encoded_began);
@@ -714,7 +812,7 @@ async fn process_batch_ops(
   };
   let wire_bytes = u64::try_from(total_len).unwrap_or(u64::MAX);
   let _ = crate::state::with_state(|state| batch_lease.shrink_to(state, wire_bytes));
-  if !verify_batch_still_readable(conversation, authz_ctx, batch, prefetch) {
+  if !verify_batch_still_readable(conversation, authz_ctx, &authz_paths, prefetch) {
     return ProcessOutcome::PolicyDenied;
   }
   maybe_launch_next_prefetch(conversation, (repo_id, drive, batch), prefetch).await;
@@ -725,17 +823,211 @@ async fn process_batch_ops(
   }
 }
 
-/// Estimates encoded wire bytes for `prepared` to reserve `ShardBudget` room prior to encoding.
-fn estimate_wire_bytes(prepared: &[PreparedBatchOp]) -> u64 {
-  prepared.iter().fold(0u64, |acc, op| match op {
-    PreparedBatchOp::Raw(bytes) => {
-      acc.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-    }
-    PreparedBatchOp::File(input) => acc
-      .saturating_add(u64::try_from(input.text.len()).unwrap_or(u64::MAX))
-      .saturating_add(u64::try_from(input.spec.editor_path.len()).unwrap_or(u64::MAX))
-      .saturating_add(u64::try_from(FILE_WIRE_ENVELOPE_BYTES).unwrap_or(u64::MAX)),
+/// Collects `(identity, size)` text requirements from `ops`.
+fn needed_batch_texts(ops: &[BatchOp]) -> Vec<(ContentIdentity, u64)> {
+  ops
+    .iter()
+    .filter_map(|op| match op {
+      BatchOp::File(spec) => spec.text_identity.map(|id| (id, spec.text_size)),
+      BatchOp::Raw(_) => None,
+    })
+    .collect()
+}
+
+/// Exact upper-bound encoded wire bytes for `ops` using [`BatchFileSpec::wire_size_bound`].
+fn estimate_wire_bytes(ops: &[BatchOp]) -> u64 {
+  ops.iter().fold(0u64, |acc, op| match op {
+    BatchOp::Raw(bytes) => acc.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+    BatchOp::File(spec) => acc.saturating_add(spec.wire_size_bound()),
   })
+}
+
+/// Bounded `WINDOW_LIMIT` piecewise fallback used when transient `ShardBudget` exhaustion or a
+/// pressure hold prevents whole-batch buffering after `collect_one_batch`: streams each op directly
+/// to `stream` reusing `out` with zero uncharged heap allocations and live per-op authz checks,
+/// never emitting false `E160004`.
+async fn stream_batch_ops_piecewise(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  (repo_id, target_path, authz_paths): (RepositoryId, &str, &BatchAuthzPaths),
+  ops: Vec<BatchOp>,
+  out: &mut Vec<u8>,
+) -> ProcessOutcome {
+  let mut no_prefetch = None;
+  let mut file_index = 0usize;
+  for op in ops {
+    if !refresh_live_authz(conversation, target_path, &mut no_prefetch) {
+      return ProcessOutcome::PolicyDenied;
+    }
+    match op {
+      BatchOp::Raw(bytes) => {
+        if !authz_paths.all_readable(conversation.connection.read_rules()) {
+          return ProcessOutcome::PolicyDenied;
+        }
+        if !bytes.is_empty() && !written_timed(stream, &bytes, &mut no_prefetch).await {
+          return ProcessOutcome::IoFailed;
+        }
+      }
+      BatchOp::File(spec) => {
+        let canonical = authz_paths
+          .file_paths
+          .get(file_index)
+          .map(String::as_str)
+          .unwrap_or("");
+        file_index = file_index.saturating_add(1);
+        let outcome = stream_one_file_piecewise(
+          stream,
+          conversation,
+          (repo_id, target_path, canonical),
+          &spec,
+          out,
+        )
+        .await;
+        if !matches!(outcome, ProcessOutcome::Sent) {
+          return outcome;
+        }
+      }
+    }
+  }
+  ProcessOutcome::Sent
+}
+
+/// Streams one [`BatchFileSpec`] using at most one `WINDOW_LIMIT` text slice at a time.
+async fn stream_one_file_piecewise(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  (repo_id, target_path, canonical_path): (RepositoryId, &str, &str),
+  spec: &BatchFileSpec,
+  out: &mut Vec<u8>,
+) -> ProcessOutcome {
+  if canonical_path.is_empty() || !may_read(conversation.connection.read_rules(), canonical_path) {
+    return ProcessOutcome::PolicyDenied;
+  }
+  out.clear();
+  if encode_batch_file_header(spec, out).is_err() {
+    return ProcessOutcome::StoreFailed;
+  }
+  if !flush_raw_out(stream, out).await {
+    return ProcessOutcome::IoFailed;
+  }
+  let wrote_window = if spec.sends_text() && spec.text_deltas && spec.text_size > 0 {
+    match stream_file_windows_piecewise(
+      stream,
+      conversation,
+      (repo_id, target_path, canonical_path),
+      spec,
+      out,
+    )
+    .await
+    {
+      Ok(wrote) => wrote,
+      Err(outcome) => return outcome,
+    }
+  } else {
+    false
+  };
+  out.clear();
+  if encode_batch_file_trailer(spec, wrote_window, out).is_err() {
+    return ProcessOutcome::StoreFailed;
+  }
+  if flush_raw_out(stream, out).await {
+    ProcessOutcome::Sent
+  } else {
+    ProcessOutcome::IoFailed
+  }
+}
+
+/// Outcome of reading and encoding one `WINDOW_LIMIT` slice synchronously from the lent view.
+enum PiecewiseWindow {
+  /// Encoded `taken` bytes into `out`.
+  Encoded(u64),
+  /// Not resident in RAM; caller must fetch `Wanted` asynchronously via `FetchedPiece::fetch`.
+  Fetch(Wanted),
+  /// Backing repository or text missing/corrupt (`E160004`).
+  StoreFailed,
+}
+
+/// Streams all `WINDOW_LIMIT` simple-insertion windows for `spec`, re-validating live authz across
+/// every async `FetchedPiece::fetch`.
+async fn stream_file_windows_piecewise(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  (repo_id, target_path, canonical_path): (RepositoryId, &str, &str),
+  spec: &BatchFileSpec,
+  out: &mut Vec<u8>,
+) -> Result<bool, ProcessOutcome> {
+  let Some(identity) = spec.text_identity else {
+    return Err(ProcessOutcome::StoreFailed);
+  };
+  let mut offset = 0u64;
+  let mut wrote_window = false;
+  let mut no_prefetch = None;
+  while offset < spec.text_size {
+    out.clear();
+    match encode_resident_window_step(conversation, repo_id, (spec, identity, offset), out) {
+      PiecewiseWindow::Encoded(taken) => {
+        conversation.fetched = None;
+        if !flush_raw_out(stream, out).await {
+          return Err(ProcessOutcome::IoFailed);
+        }
+        offset = offset.saturating_add(taken);
+        wrote_window = true;
+      }
+      PiecewiseWindow::Fetch(wanted) => {
+        conversation.fetched = None;
+        let fetched = FetchedPiece::fetch(repo_id, wanted).await;
+        if !refresh_live_authz(conversation, target_path, &mut no_prefetch)
+          || !may_read(conversation.connection.read_rules(), canonical_path)
+        {
+          return Err(ProcessOutcome::PolicyDenied);
+        }
+        let Some(piece) = fetched else {
+          return Err(ProcessOutcome::StoreFailed);
+        };
+        conversation.fetched = Some(piece);
+      }
+      PiecewiseWindow::StoreFailed => return Err(ProcessOutcome::StoreFailed),
+    }
+  }
+  Ok(wrote_window)
+}
+
+/// Encodes one resident slice (`<= WINDOW_LIMIT`) of `identity` at `offset` directly into `out`.
+fn encode_resident_window_step(
+  conversation: &Conversation,
+  repo_id: RepositoryId,
+  (spec, identity, offset): (&BatchFileSpec, ContentIdentity, u64),
+  out: &mut Vec<u8>,
+) -> PiecewiseWindow {
+  let step = |lent: &Lent<'_, SvnView<'_>>| {
+    let texts = lent.repository.texts;
+    let Some(run) = texts.text_at(&identity, offset).filter(|r| !r.is_empty()) else {
+      return if texts.fetchable(&identity, offset) {
+        PiecewiseWindow::Fetch(Wanted {
+          text: identity,
+          offset,
+        })
+      } else {
+        PiecewiseWindow::StoreFailed
+      };
+    };
+    let remaining = usize::try_from(spec.text_size.saturating_sub(offset)).unwrap_or(usize::MAX);
+    let cap = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+    let take = run.len().min(remaining).min(cap);
+    let Some(slice) = run.get(..take).filter(|s| !s.is_empty()) else {
+      return PiecewiseWindow::StoreFailed;
+    };
+    if encode_batch_file_window(spec.file_token_id, offset == 0, slice, out).is_err() {
+      return PiecewiseWindow::StoreFailed;
+    }
+    PiecewiseWindow::Encoded(u64::try_from(take).unwrap_or(u64::MAX))
+  };
+  crate::state::with_state(|state| match conversation.held.as_ref() {
+    Some(hold) => lend_held_in(state, hold, step),
+    None => lend_in(state, repo_id, step),
+  })
+  .flatten()
+  .unwrap_or(PiecewiseWindow::StoreFailed)
 }
 
 /// Launches 1-deep overlapped `SvnPrefetch` for the next batch if more editor work remains and no
@@ -829,101 +1121,141 @@ fn collect_next_upcoming(
   .unwrap_or_default()
 }
 
-/// Pairs each `BatchOp` with its loaded target bytes, moving buffers zero-copy on single-use
-/// identities and cloning only when duplicate content identities appear inside the same batch.
-fn attach_texts(
-  ops: &[BatchOp],
-  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
-) -> Vec<PreparedBatchOp> {
-  let mut remaining_refs: BTreeMap<ContentIdentity, usize> = BTreeMap::new();
-  for op in ops {
-    if let BatchOp::File(spec) = op
-      && let Some(id) = spec.text_identity
-    {
-      let count = remaining_refs.entry(id).or_insert(0);
-      *count = count.saturating_add(1);
-    }
-  }
-  let mut prepared = Vec::with_capacity(ops.len());
-  for op in ops {
-    match op {
-      BatchOp::Raw(bytes) => prepared.push(PreparedBatchOp::Raw(bytes.clone())),
-      BatchOp::File(spec) => {
-        let text = take_text_for_spec(spec.text_identity, &mut remaining_refs, loaded);
-        prepared.push(PreparedBatchOp::File(Box::new(BatchFileWireInput {
-          spec: (**spec).clone(),
-          text,
-        })));
-      }
-    }
-  }
-  prepared
-}
-
-/// Takes (zero-copy on final reference) or clones the target bytes for one `BatchFileSpec`.
-fn take_text_for_spec(
-  identity: Option<ContentIdentity>,
-  remaining_refs: &mut BTreeMap<ContentIdentity, usize>,
-  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
-) -> Vec<u8> {
-  let Some(id) = identity else {
-    return Vec::new();
-  };
-  let left = remaining_refs.get_mut(&id).map_or(0, |count| {
-    *count = count.saturating_sub(1);
-    *count
-  });
-  if left == 0 {
-    loaded.remove(&id).unwrap_or_default()
-  } else {
-    loaded.get(&id).cloned().unwrap_or_default()
-  }
-}
-
-/// Encodes `prepared` wire operations across `crate::bulk_pool` when multiple files and parked
-/// helpers are available, or inline for single-file batches and 0-worker hosts (R8).
-async fn encode_prepared_batch(
-  prepared: Vec<PreparedBatchOp>,
+/// Encodes `ops` with shared deduplicated `loaded` texts across `crate::bulk_pool` when multiple
+/// files and parked helpers are available (reserving exact cross-chunk duplicate bytes on
+/// `batch_lease` before cloning, or falling back to zero-clone inline encoding if tight), or
+/// inline for single-file batches and 0-worker hosts (R8).
+async fn encode_batch_chunks(
+  ops: Vec<BatchOp>,
+  loaded: BTreeMap<ContentIdentity, Vec<u8>>,
+  batch_lease: &mut PrefetchLease,
   file_count: usize,
 ) -> Option<Vec<Vec<u8>>> {
   let workers = crate::bulk_pool::worker_count();
   if file_count <= 1 || workers == 0 {
-    let encoded = encode_batch_ops_wire(&prepared).ok()?;
+    let encoded = encode_batch_chunk_wire(&ops, &loaded).ok()?;
     return Some(vec![encoded]);
   }
   let target_chunks = workers.min(file_count).max(1);
-  let chunks = partition_balanced_chunks(prepared, target_chunks);
+  let chunks = partition_balanced_chunks(ops, target_chunks);
   if chunks.len() <= 1 {
     let only = chunks.into_iter().next().unwrap_or_default();
-    let encoded = encode_batch_ops_wire(&only).ok()?;
+    let encoded = encode_batch_chunk_wire(&only, &loaded).ok()?;
     return Some(vec![encoded]);
   }
-  let parallel_files = u64::try_from(file_count).unwrap_or(u64::MAX);
-  let _ = crate::state::with_state(|state| state.count(SVN_PARALLEL_WIRE_FILES, parallel_files));
-  let results = crate::bulk_pool::run_batch(chunks, |chunk| encode_batch_ops_wire(&chunk)).await;
-  let mut slabs = Vec::with_capacity(results.len());
-  for result in results {
-    slabs.push(result.ok()?);
+  let work = distribute_chunk_texts(chunks, loaded, batch_lease)?;
+  match work {
+    ChunkWork::Inline(all_ops, texts) => {
+      let encoded = encode_batch_chunk_wire(&all_ops, &texts).ok()?;
+      Some(vec![encoded])
+    }
+    ChunkWork::Parallel(items) => {
+      let parallel_files = u64::try_from(file_count).unwrap_or(u64::MAX);
+      let _ =
+        crate::state::with_state(|state| state.count(SVN_PARALLEL_WIRE_FILES, parallel_files));
+      let results = crate::bulk_pool::run_batch(items, |(c_ops, c_texts)| {
+        encode_batch_chunk_wire(&c_ops, &c_texts)
+      })
+      .await;
+      let mut slabs = Vec::with_capacity(results.len());
+      for result in results {
+        slabs.push(result.ok()?);
+      }
+      Some(slabs)
+    }
   }
-  Some(slabs)
+}
+
+/// One balanced parallel worker chunk pairing its ops with the texts referenced by those ops.
+type ChunkInput = (Vec<BatchOp>, BTreeMap<ContentIdentity, Vec<u8>>);
+
+/// Disposition of chunk text distribution (`Parallel` across workers or zero-clone `Inline` when
+/// cross-chunk duplicate bytes exceed live `ShardBudget`).
+enum ChunkWork {
+  Inline(Vec<BatchOp>, BTreeMap<ContentIdentity, Vec<u8>>),
+  Parallel(Vec<ChunkInput>),
+}
+
+/// Assigns deduplicated `loaded` text buffers to partitioned chunks: moves unique-chunk identities
+/// zero-copy, and charges any cross-chunk duplicate identity clones onto `batch_lease` BEFORE
+/// cloning (falling back to zero-clone `ChunkWork::Inline` if budget refuses the extra clones).
+fn distribute_chunk_texts(
+  chunks: Vec<Vec<BatchOp>>,
+  mut loaded: BTreeMap<ContentIdentity, Vec<u8>>,
+  batch_lease: &mut PrefetchLease,
+) -> Option<ChunkWork> {
+  let per_chunk_ids: Vec<BTreeSet<ContentIdentity>> = chunks
+    .iter()
+    .map(|chunk| {
+      chunk
+        .iter()
+        .filter_map(|op| match op {
+          BatchOp::File(spec) => spec.text_identity,
+          BatchOp::Raw(_) => None,
+        })
+        .collect()
+    })
+    .collect();
+  let mut chunk_refs: BTreeMap<ContentIdentity, usize> = BTreeMap::new();
+  for ids in &per_chunk_ids {
+    for &id in ids {
+      let count = chunk_refs.entry(id).or_insert(0);
+      *count = count.saturating_add(1);
+    }
+  }
+  let extra_dup_bytes = chunk_refs.iter().fold(0u64, |acc, (id, &count)| {
+    if count <= 1 {
+      return acc;
+    }
+    let len = loaded
+      .get(id)
+      .map_or(0, |b| u64::try_from(b.len()).unwrap_or(u64::MAX));
+    let copies = u64::try_from(count.saturating_sub(1)).unwrap_or(u64::MAX);
+    acc.saturating_add(len.saturating_mul(copies))
+  });
+  if extra_dup_bytes > 0 {
+    let reserved =
+      crate::state::with_state(|state| batch_lease.reserve_more_in(state, extra_dup_bytes))
+        .unwrap_or(false);
+    if !reserved {
+      let all_ops = chunks.into_iter().flatten().collect();
+      return Some(ChunkWork::Inline(all_ops, loaded));
+    }
+  }
+  let mut items = Vec::with_capacity(chunks.len());
+  for (chunk, ids) in chunks.into_iter().zip(per_chunk_ids) {
+    let mut texts = BTreeMap::new();
+    for id in ids {
+      let left = chunk_refs.get_mut(&id).map_or(0, |count| {
+        *count = count.saturating_sub(1);
+        *count
+      });
+      let bytes = if left == 0 {
+        loaded.remove(&id)?
+      } else {
+        loaded.get(&id)?.clone()
+      };
+      texts.insert(id, bytes);
+    }
+    items.push((chunk, texts));
+  }
+  Some(ChunkWork::Parallel(items))
 }
 
 /// Partitions `ops` into `<= target_chunks` contiguous byte-weighted slices preserving exact DFS
 /// order (using saturating addition for `i686` overflow safety).
-fn partition_balanced_chunks(
-  ops: Vec<PreparedBatchOp>,
-  target_chunks: usize,
-) -> Vec<Vec<PreparedBatchOp>> {
-  let total_weight: usize = ops
+fn partition_balanced_chunks(ops: Vec<BatchOp>, target_chunks: usize) -> Vec<Vec<BatchOp>> {
+  let total_weight: u64 = ops
     .iter()
-    .fold(0usize, |acc, op| acc.saturating_add(op_weight(op)));
+    .fold(0u64, |acc, op| acc.saturating_add(op_weight(op)));
+  let target_u64 = u64::try_from(target_chunks.max(1)).unwrap_or(u64::MAX);
   let goal = total_weight
-    .checked_div(target_chunks.max(1))
+    .checked_div(target_u64)
     .unwrap_or(total_weight)
     .max(1);
   let mut chunks = Vec::with_capacity(target_chunks);
   let mut current = Vec::new();
-  let mut current_weight = 0usize;
+  let mut current_weight = 0u64;
   for op in ops {
     let weight = op_weight(&op);
     if !current.is_empty()
@@ -942,22 +1274,20 @@ fn partition_balanced_chunks(
   chunks
 }
 
-/// Byte weight estimate for balancing [`PreparedBatchOp`] across `BulkPool` workers.
-fn op_weight(op: &PreparedBatchOp) -> usize {
+/// Byte weight estimate for balancing [`BatchOp`] across `BulkPool` workers.
+fn op_weight(op: &BatchOp) -> u64 {
   match op {
-    PreparedBatchOp::Raw(bytes) => bytes.len().max(1),
-    PreparedBatchOp::File(input) => input
-      .text
-      .len()
-      .saturating_add(input.spec.editor_path.len())
-      .saturating_add(FILE_WIRE_ENVELOPE_BYTES),
+    BatchOp::Raw(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX).max(1),
+    BatchOp::File(spec) => spec.wire_size_bound().max(1),
   }
 }
 
-/// Fetches a single non-batchable piece (`Drive::next` fallback wait) with overlapped prefetch.
+/// Fetches a single non-batchable piece (`Drive::next` fallback wait) with overlapped prefetch,
+/// dropping any diverged `SvnPrefetch` slot that neither contains `wanted.text` nor intentionally
+/// skipped it as oversized (`> slot.batch_cap`).
 async fn fetch_fallback_piece(
   conversation: &mut Conversation,
-  (repo_id, wanted, drive): (RepositoryId, slates_svn::reads::Wanted, &Drive),
+  (repo_id, wanted, drive): (RepositoryId, Wanted, &Drive),
   prefetch: &mut Option<SvnPrefetch>,
 ) -> bool {
   conversation.fetched = None;
@@ -968,14 +1298,22 @@ async fn fetch_fallback_piece(
     && let Some(slot) = prefetch.take()
   {
     let _ = slot.finish_into_cache().await;
-  } else if prefetch.is_none() && wanted.offset == 0 {
-    let upcoming = collect_next_upcoming(
-      repo_id,
-      conversation.held.as_ref(),
-      drive,
-      conversation.connection.read_rules(),
-    );
-    svn_texts::prefetch_batch(repo_id, wanted, upcoming).await;
+  } else {
+    let keep_oversized = prefetch
+      .as_ref()
+      .is_some_and(|slot| slot.is_oversized(repo_id, conversation.held.as_ref(), &wanted.text));
+    if !keep_oversized {
+      *prefetch = None;
+    }
+    if prefetch.is_none() && wanted.offset == 0 {
+      let upcoming = collect_next_upcoming(
+        repo_id,
+        conversation.held.as_ref(),
+        drive,
+        conversation.connection.read_rules(),
+      );
+      svn_texts::prefetch_batch(repo_id, conversation.held.as_ref(), wanted, upcoming).await;
+    }
   }
   let fetched = FetchedPiece::fetch(repo_id, wanted).await;
   count_since(FETCH_WAIT_NS, began);
@@ -1003,25 +1341,39 @@ async fn maybe_yield_batch_turn(turn_began_ns: &mut u64, poll_at_start: Option<u
   }
 }
 
-/// Sends `( abort-edit ( ) ) ` followed by a typed `E160004` (`SVN_ERR_FS_CORRUPT`) command
-/// failure matching `vcs_svn::end_store_missing`, then closes TCP cleanly.
-async fn end_batch_store_missing(
+/// Aborts an active report edit cleanly on missing/unrecovered backing store: counts
+/// `STORE_MISSING`, writes `( abort-edit ( ) ) `, awaits the client's edit reply via canonical
+/// `read_client_edit_answer`, writes `( failure ( ( 160004 ... ) ) ) ` via `write_edit_outcome`,
+/// flushes, half-closes via `stream.close_write()` (eliminating TCP RST races), and ends the
+/// connection. Shared by both batched `update` and non-batched report edits (`switch`/`status`/
+/// `diff`).
+pub(super) async fn abort_store_missing_edit(
   stream: &TcpStream,
   conversation: &mut Conversation,
+  name: &str,
   out: &mut Vec<u8>,
+  seat: &Seat,
 ) -> Stepped {
-  let name = conversation
-    .opened
-    .as_ref()
-    .map(|opened| opened.name.clone())
-    .unwrap_or_default();
+  crate::fleet::count_refusal(STORE_MISSING);
+  let failure = DriveFailure {
+    code: SVN_ERR_FS_CORRUPT,
+    message: store_unrecovered_message(name),
+  };
+  let mut no_prefetch = None;
+  let aborted = send_abort_edit(stream, out, &mut no_prefetch, Some(failure)).await;
+  let DriveOutcome::Aborted(Some(failure)) = aborted else {
+    return Stepped::End;
+  };
+  let Some(client_answer) = read_client_edit_answer(stream, conversation, seat).await else {
+    return Stepped::End;
+  };
   out.clear();
-  out.extend_from_slice(ABORT_EDIT_WIRE);
-  fail_store_missing(&mut conversation.connection, &name, out);
-  if !out.is_empty() {
-    let mut no_prefetch = None;
-    let _ = written_timed(stream, out, &mut no_prefetch).await;
-    out.clear();
+  if write_edit_outcome(Some(Some(&failure)), client_answer, out).is_err() {
+    crate::fleet::count_refusal(NOT_REFUSED);
+    return Stepped::End;
+  }
+  if flush_raw_out(stream, out).await {
+    let _ = stream.close_write();
   }
   Stepped::End
 }
@@ -1038,7 +1390,14 @@ async fn finish_edit_handshake(
   let abort_reason = match outcome {
     DriveOutcome::Closed => None,
     DriveOutcome::Aborted(failure) => Some(failure),
-    DriveOutcome::StoreFailed => return end_batch_store_missing(stream, conversation, out).await,
+    DriveOutcome::StoreFailed => {
+      let name = conversation
+        .opened
+        .as_ref()
+        .map(|opened| opened.name.clone())
+        .unwrap_or_default();
+      return abort_store_missing_edit(stream, conversation, &name, out, seat).await;
+    }
     DriveOutcome::IoFailed => return Stepped::End,
   };
   let Some(client_answer) = read_client_edit_answer(stream, conversation, seat).await else {

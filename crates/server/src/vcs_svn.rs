@@ -182,6 +182,7 @@ pub(crate) const TURNS_UNYIELDED: &str = "vcs_svn.turns_unyielded";
 pub(crate) const SVN_IDLE_YIELDS_SKIPPED: &str = "vcs_svn.idle_yields_skipped";
 /// Counter: authenticated loopback `svn://` connections whose kernel socket buffers were reserved
 /// post-auth. Format: counter name.
+#[cfg(not(target_os = "linux"))]
 pub(crate) const SVN_LOOPBACK_BUFFERS_RESERVED: &str = "vcs_svn.loopback_buffers_reserved";
 /// Counter: loopback socket send/receive buffer reservations refused at the minimum floor.
 #[cfg(not(target_os = "linux"))]
@@ -519,24 +520,21 @@ fn reserve_loopback_buffers(stream: &TcpStream) {
     LOOPBACK_BUF_BYTES.with(|cell| cell.set(0));
   }
   let mut size = target;
-  while size >= floor {
+  loop {
     if stream.reserve_buffers(size).is_ok() {
       LOOPBACK_BUF_BYTES.with(|cell| cell.set(size));
       let _ = crate::state::with_state(|state| state.count(SVN_LOOPBACK_BUFFERS_RESERVED, 1));
       return;
     }
-    let next = size.checked_div(BUFFER_PROBE_HALVING).unwrap_or(0);
-    if next < floor || next >= size {
+    if size <= floor {
       break;
     }
-    size = next;
+    size = size
+      .checked_div(BUFFER_PROBE_HALVING)
+      .unwrap_or(floor)
+      .max(floor);
   }
-  if stream.reserve_buffers(floor).is_ok() {
-    LOOPBACK_BUF_BYTES.with(|cell| cell.set(floor));
-    let _ = crate::state::with_state(|state| state.count(SVN_LOOPBACK_BUFFERS_RESERVED, 1));
-  } else {
-    crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
-  }
+  crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
 }
 
 /// Linux arm of [`reserve_loopback_buffers`]: Linux autotunes `SO_SNDBUF`/`SO_RCVBUF` without
@@ -867,6 +865,10 @@ struct Conversation {
   is_loopback: bool,
   /// Whether post-authentication loopback socket buffers have been reserved for this stream.
   buffers_reserved: bool,
+  /// Whether `connection` entered a report phase (`Waiting::Report`) and is driving a report edit
+  /// (`switch`/`status`/`diff`/non-batched `update`) that must abort via `( abort-edit ( ) ) ` +
+  /// client edit reply before failing on mid-edit store loss.
+  report_edit_active: bool,
   /// The repository opened, once it is, on its owner shard.
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
@@ -947,6 +949,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     bound_ns,
     is_loopback,
     buffers_reserved: false,
+    report_edit_active: false,
     opened: None,
     principal: None,
     rules_stamp: None,
@@ -1110,6 +1113,7 @@ fn release_completed_turn_holds(
   prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
 ) {
   if !conversation.connection.fetching() {
+    conversation.report_edit_active = false;
     let had_prefetch = prefetch.take().is_some();
     let had_piece = conversation.fetched.take().is_some();
     if had_prefetch || had_piece {
@@ -1178,7 +1182,9 @@ async fn follow(
       Stepped::Go
     }
     Next::Again => return Stepped::Go,
-    Next::Fetch(wanted) => return fetch_piece(stream, conversation, wanted, out, prefetch).await,
+    Next::Fetch(wanted) => {
+      return fetch_piece(stream, conversation, wanted, out, (seat, prefetch)).await;
+    }
     Next::End => return Stepped::End,
     Next::Challenge(consumed) => {
       consume(conversation, consumed);
@@ -1245,19 +1251,29 @@ async fn follow_write(
   written(stream, went, out).await
 }
 
-/// Encodes a typed `E160004` (`SVN_ERR_FS_CORRUPT`) failure for the open repository, flushes it
-/// to `stream`, and ends the session.
+/// Encodes a typed `E160004` (`SVN_ERR_FS_CORRUPT`) failure for the open repository, aborting and
+/// handshaking any active report edit first so the client reads `( abort-edit ( ) ) `, replies
+/// `( success ( ) ) `, receives `E160004`, and observes a clean half-close (`close_write()`) with
+/// zero TCP RST race.
 async fn end_store_missing(
   stream: &TcpStream,
   conversation: &mut Conversation,
   name: &str,
   out: &mut Vec<u8>,
+  seat: &Seat,
 ) -> Stepped {
+  if conversation.report_edit_active
+    && conversation.connection.waiting() == slates_svn::serve::Waiting::Writing
+  {
+    conversation.report_edit_active = false;
+    return batch_update::abort_store_missing_edit(stream, conversation, name, out, seat).await;
+  }
   out.clear();
   fail_store_missing(&mut conversation.connection, name, out);
   if !out.is_empty() {
     let mut no_prefetch = None;
     let _ = written_timed(stream, out, &mut no_prefetch).await;
+    let _ = stream.close_write();
   }
   Stepped::End
 }
@@ -1272,7 +1288,7 @@ async fn fetch_piece(
   conversation: &mut Conversation,
   wanted: slates_svn::reads::Wanted,
   out: &mut Vec<u8>,
-  prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
+  (seat, prefetch): (&Seat, &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>),
 ) -> Stepped {
   let Some((repository, name)) = conversation
     .opened
@@ -1293,7 +1309,9 @@ async fn fetch_piece(
   count_since(FETCH_WAIT_NS, fetching);
   let Some(piece) = fetched else {
     *prefetch = None;
-    return end_store_missing(stream, conversation, &name, out).await;
+    conversation.held = None;
+    let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+    return end_store_missing(stream, conversation, &name, out, seat).await;
   };
   conversation.fetched = Some(piece);
   Stepped::Go
@@ -1321,14 +1339,20 @@ async fn satisfy_offset_zero_prefetch(
   }
   if prefetch
     .as_ref()
-    .is_some_and(|slot| slot.is_oversized(repository, &wanted.text))
+    .is_some_and(|slot| slot.is_oversized(repository, conversation.held.as_ref(), &wanted.text))
   {
     return;
   }
   *prefetch = None;
   let upcoming = collect_upcoming_non_resident(repository, conversation);
   if !upcoming.is_empty() {
-    crate::vcs_store::svn_texts::prefetch_batch(repository, wanted, upcoming).await;
+    crate::vcs_store::svn_texts::prefetch_batch(
+      repository,
+      conversation.held.as_ref(),
+      wanted,
+      upcoming,
+    )
+    .await;
   }
 }
 
@@ -1470,22 +1494,23 @@ pub(super) fn turn_yield_bounds() -> (u64, u64) {
 }
 
 /// Computes the loopback coalescing flush threshold from a kernel-verified `probed` socket buffer
-/// size (`0` when unprobed), `slab` (`large_class_bytes`), and `copy_slice` (`copy_slice_bytes`),
-/// never overriding a smaller verified kernel buffer cap with `slab`.
+/// size (`0` when unprobed or refused at floor) and `copy_slice` (`copy_slice_bytes`), never
+/// overriding a smaller verified kernel buffer cap or jumping up when kernel reservation failed.
 #[cfg(any(test, not(target_os = "linux")))]
-fn loopback_flush_bytes(probed: usize, slab: usize, copy_slice: usize) -> usize {
+fn loopback_flush_bytes(probed: usize, copy_slice: usize) -> usize {
   if probed > 0 {
     probed.max(copy_slice)
   } else {
-    slab.max(copy_slice)
+    copy_slice
   }
 }
 
 /// Derived A-783 adaptive pacing parameters `(flush_bytes, quantum_ns, ceiling_ns)` for a single
 /// `vcs_svn::answer` turn on the live shard (R3): coalesces streaming `Next::Again` output until
 /// `out.len() >= flush_bytes` (kernel-verified loopback buffer cap on macOS/BSD/Windows,
-/// `copy_slice_bytes` on Linux and non-loopback) while yielding at `quantum_ns` whenever another
-/// task waits on the shard (`others_waiting()`) and never exceeding `step_ceiling_ns()`.
+/// `copy_slice_bytes` on Linux, non-loopback, or when buffer reserve failed) while yielding at
+/// `quantum_ns` whenever another task waits on the shard (`others_waiting()`) and never exceeding
+/// `step_ceiling_ns()`.
 fn answer_pacing(fallback_room: usize, is_loopback: bool) -> (usize, u64, u64) {
   crate::state::with_state(|state| {
     let copy_slice = usize::try_from(state.config.copy_slice_bytes())
@@ -1499,8 +1524,7 @@ fn answer_pacing(fallback_room: usize, is_loopback: bool) -> (usize, u64, u64) {
       #[cfg(not(target_os = "linux"))]
       {
         let probed = LOOPBACK_BUF_BYTES.with(Cell::get);
-        let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
-        loopback_flush_bytes(probed, slab, copy_slice)
+        loopback_flush_bytes(probed, copy_slice)
       }
     } else {
       copy_slice
@@ -1535,6 +1559,18 @@ fn exited_held_phase(connection: &Connection, was_fetching: bool, was_editing: b
     || (was_editing && !matches!(connection.waiting(), slates_svn::serve::Waiting::Edit))
 }
 
+/// Tracks whether `connection` has entered a report phase (`Waiting::Report`) so mid-edit store
+/// failures during `Waiting::Writing` know to send `( abort-edit ( ) ) ` and handshake first.
+fn update_report_edit_active(connection: &Connection, report_edit_active: &mut bool) {
+  match connection.waiting() {
+    slates_svn::serve::Waiting::Report => *report_edit_active = true,
+    slates_svn::serve::Waiting::Command
+    | slates_svn::serve::Waiting::Ended
+    | slates_svn::serve::Waiting::EditAnswer => *report_edit_active = false,
+    _ => {}
+  }
+}
+
 /// Runs `connection.receive` over `sources` under A-783 adaptive pacing, coalescing pipelined
 /// `Turn::Took` commands (e.g. `set-path` + `finish-report` entering a report drive) and
 /// consecutive streaming `Next::Again` slices into `out` until a held phase exits, `flush_bytes`
@@ -1542,9 +1578,9 @@ fn exited_held_phase(connection: &Connection, was_fetching: bool, was_editing: b
 /// `(consumed_prefix, next, turns_answered)`.
 fn receive_paced(
   connection: &mut Connection,
+  report_edit_active: &mut bool,
   sources: &Sources<'_, SvnView<'_>>,
-  input: &[u8],
-  out: &mut Vec<u8>,
+  (input, out): (&[u8], &mut Vec<u8>),
   budget: Budget,
   pacing: (usize, u64, u64),
 ) -> (usize, Next, u64) {
@@ -1556,6 +1592,7 @@ fn receive_paced(
     let was_editing = matches!(connection.waiting(), slates_svn::serve::Waiting::Edit);
     let remaining = input.get(consumed_prefix..).unwrap_or_default();
     let turn = connection.receive(Some(sources), remaining, out, budget);
+    update_report_edit_active(connection, report_edit_active);
     turns = turns.saturating_add(1);
     let exited = exited_held_phase(connection, was_fetching, was_editing);
     if let Ok(Turn::Took { consumed }) = turn {
@@ -1597,6 +1634,7 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> (Next, u64) {
   let Conversation {
     connection,
     input,
+    report_edit_active,
     opened,
     principal,
     rules_stamp,
@@ -1609,7 +1647,14 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> (Next, u64) {
   };
   let authenticated = sync_session_rules(connection, opened, principal, rules_stamp);
   let lent = held_sources_with_access(opened, authenticated, held.as_ref(), |sources| {
-    receive_paced(connection, sources, input, out, budget, pacing)
+    receive_paced(
+      connection,
+      report_edit_active,
+      sources,
+      (input, out),
+      budget,
+      pacing,
+    )
   });
   // A read whose answer goes on past this call holds the records this call read, in the same step (A-749 rule 4).
   if !connection.fetching() {

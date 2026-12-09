@@ -619,11 +619,17 @@ impl SvnPrefetch {
 
   /// Whether `identity` in `repository` is individually larger than this slot's launch-time
   /// `batch_cap` (and therefore intentionally skipped by `collect_next_candidates` so this
-  /// in-flight batch for following files should be kept rather than discarded). Returns `false`
-  /// when `repository` differs or `state.store.budget` is under a pressure hold with zero
-  /// `admittable()` room so active reservations release promptly under admission pressure.
-  pub(crate) fn is_oversized(&self, repository: RepositoryId, identity: &ContentIdentity) -> bool {
-    crate::state::with_state(|state| self.is_oversized_in(state, repository, identity))
+  /// in-flight batch for following files should be kept rather than discarded). Resolves record
+  /// lengths exclusively through `lend_held_in` (when `held` is `Some`) or `lend_in` (enforcing
+  /// `served` + `!importing`), and returns `false` when `repository` differs or `state.store.budget`
+  /// is under a pressure hold with zero `admittable()` room.
+  pub(crate) fn is_oversized(
+    &self,
+    repository: RepositoryId,
+    held: Option<&crate::vcs_store::svn_view::SvnHold>,
+    identity: &ContentIdentity,
+  ) -> bool {
+    crate::state::with_state(|state| self.is_oversized_in(state, repository, held, identity))
       .unwrap_or(false)
   }
 
@@ -632,6 +638,7 @@ impl SvnPrefetch {
     &self,
     state: &mut ShardState,
     repository: RepositoryId,
+    held: Option<&crate::vcs_store::svn_view::SvnHold>,
     identity: &ContentIdentity,
   ) -> bool {
     if self.repository != repository || self.batch_cap == 0 {
@@ -642,11 +649,14 @@ impl SvnPrefetch {
     if budget.hold() > 0 && budget.admittable() == 0 {
       return false;
     }
-    state
-      .vcs_stores
-      .subversion_records(repository)
-      .and_then(|records| records.stored_len(identity))
-      .is_some_and(|len| len > self.batch_cap)
+    let step = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
+      lent.repository.texts.records.stored_len(identity)
+    };
+    let stored_len = match held {
+      Some(hold) => crate::vcs_store::svn_view::lend_held_in(state, hold, step).flatten(),
+      None => crate::vcs_store::svn_view::lend_in(state, repository, step).flatten(),
+    };
+    stored_len.is_some_and(|len| len > self.batch_cap)
   }
 
   /// Advances an in-flight prefetch non-blockingly using the owning shard task context `cx`,
@@ -891,24 +901,26 @@ pub(crate) fn is_resident_in_view(texts: &HeadTexts<'_>, identity: &ContentIdent
     || texts.pieces.is_some_and(|p| p.holds_start(identity))
 }
 
-/// Checks RAM residency of `identity` against pre-fetched `(green, content)` and `svn_pieces`.
-fn is_text_resident(
-  state: &ShardState,
-  (green, content): (Option<&Green>, Option<&slates_vcs::ContentStore>),
-  identity: &ContentIdentity,
-) -> bool {
-  green.is_some_and(|g| held_bytes(g, identity).is_some())
-    || content.is_some_and(|c| c.holds_whole(&slates_vcs::ContentId(*identity)))
-    || state.vcs_stores.svn_pieces.holds_start(identity)
+/// Typed refusal returned by [`load_batch_texts`], distinguishing transient `ShardBudget`
+/// admission pressure (degrade cleanly to bounded piecewise streaming) from missing/corrupt
+/// backing stores (`E160004`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadBatchError {
+  /// Transient `ShardBudget` exhaustion or pressure hold: caller must stream boundedly without
+  /// claiming repository corruption (`E160004`).
+  Budget,
+  /// Backing repository generation or changeset store could not supply a required text (`E160004`).
+  StoreMissing,
 }
 
 /// Batch-prefetches `wanted` together with upcoming sibling non-HEAD texts in one `StoreHandle::texts`
-/// round-trip when `wanted` is at offset 0 and not already resident, populating [`Pieces::cached`]
-/// within one half of the derived cache ceiling so the subsequent double-buffered batch fits
-/// alongside it without evicting unread siblings. Because prefetching is speculative, returns
-/// immediately on `OwnerError::Busy` or any store refusal without retrying.
+/// round-trip when `wanted` is at offset 0 and not already resident, reading record lengths through
+/// `held` (when present) or `lend_in` (enforcing `served` + `!importing`) and populating
+/// [`Pieces::cached`] within one half of the derived cache ceiling. Because prefetching is
+/// speculative, returns immediately on `OwnerError::Busy` or any store refusal without retrying.
 pub(crate) async fn prefetch_batch(
   repository: slates_db::catalog::RepositoryId,
+  held: Option<&crate::vcs_store::svn_view::SvnHold>,
   wanted: slates_svn::reads::Wanted,
   upcoming: Vec<ContentIdentity>,
 ) {
@@ -916,7 +928,8 @@ pub(crate) async fn prefetch_batch(
     return;
   }
   let plan =
-    crate::state::with_state(|state| plan_prefetch(state, repository, wanted, upcoming)).flatten();
+    crate::state::with_state(|state| plan_prefetch(state, repository, held, wanted, upcoming))
+      .flatten();
   let Some((disk, identities, batch_cap)) = plan else {
     return;
   };
@@ -930,40 +943,61 @@ pub(crate) async fn prefetch_batch(
   let _ = crate::state::with_state(|state| install_prefetched(state, entries));
 }
 
-/// Loads every non-empty target text in `needed` for a parallel `ra_svn` wire batch: reads
-/// RAM-resident texts first through `held` (when present, preserving `SvnHold` generation
-/// isolation), harvests any overlapping 1-deep [`SvnPrefetch`] zero-copy while transferring its
-/// `ShardBudget` reservation onto the returned [`PrefetchLease`], and fetches remaining
-/// non-resident texts from `StoreOwner` within live `half_batch_cap` (never bypassing pressure
-/// holds). Returns `None` if any text cannot be loaded or budget rejects the batch.
+/// Loads every non-empty target text in `needed` for a parallel `ra_svn` wire batch: reserves
+/// `ShardBudget` room BEFORE copying RAM-resident texts through `held` (when present, preserving
+/// `SvnHold` generation isolation), harvests any overlapping 1-deep [`SvnPrefetch`] zero-copy
+/// (dropping a diverged slot immediately to release its budget reservation), and fetches remaining
+/// non-resident texts from `StoreOwner` within live `half_batch_cap`.
+///
+/// # Errors
+/// [`LoadBatchError::Budget`] on transient `ShardBudget` pressure or exhaustion (never false
+/// `E160004`); [`LoadBatchError::StoreMissing`] if the held/live store or changeset disk cannot
+/// supply a required text.
 pub(crate) async fn load_batch_texts(
   repository: RepositoryId,
   held: Option<&crate::vcs_store::svn_view::SvnHold>,
   needed: &[(ContentIdentity, u64)],
   prefetch: &mut Option<SvnPrefetch>,
-) -> Option<(BTreeMap<ContentIdentity, Vec<u8>>, PrefetchLease)> {
+) -> Result<(BTreeMap<ContentIdentity, Vec<u8>>, PrefetchLease), LoadBatchError> {
   let unique = dedup_batch_requests(needed);
   if unique.is_empty() {
-    return Some((BTreeMap::new(), PrefetchLease::empty()));
+    return Ok((BTreeMap::new(), PrefetchLease::empty()));
   }
   let (mut loaded, mut missing, mut lease) =
-    crate::state::with_state(|state| collect_resident_batch_in(state, repository, held, &unique))??;
-  if !missing.is_empty()
-    && prefetch
-      .as_ref()
-      .is_some_and(|slot| slot.contains_any(repository, &missing))
-    && let Some(slot) = prefetch.take()
-  {
-    let (_, taken_lease) = slot.take_for_batch(&missing, &mut loaded).await;
+    crate::state::with_state(|state| collect_resident_batch_in(state, repository, held, &unique))
+      .ok_or(LoadBatchError::StoreMissing)??;
+  harvest_or_drop_prefetch(repository, &mut missing, &mut loaded, &mut lease, prefetch).await;
+  if missing.is_empty() {
+    return Ok((loaded, lease));
+  }
+  fetch_missing_batch_texts(repository, missing, &mut loaded, &mut lease).await?;
+  Ok((loaded, lease))
+}
+
+/// Harvests an overlapping 1-deep [`SvnPrefetch`] slot into `loaded` + `lease`, or drops a
+/// diverged slot immediately so its `ShardBudget` reservation is freed before fetching `missing`.
+async fn harvest_or_drop_prefetch(
+  repository: RepositoryId,
+  missing: &mut Vec<(ContentIdentity, u64)>,
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+  lease: &mut PrefetchLease,
+  prefetch: &mut Option<SvnPrefetch>,
+) {
+  if missing.is_empty() {
+    return;
+  }
+  let overlaps = prefetch
+    .as_ref()
+    .is_some_and(|slot| slot.contains_any(repository, missing));
+  if !overlaps {
+    *prefetch = None;
+    return;
+  }
+  if let Some(slot) = prefetch.take() {
+    let (_, taken_lease) = slot.take_for_batch(missing, loaded).await;
     lease.absorb(taken_lease);
     missing.retain(|(id, _)| !loaded.contains_key(id));
   }
-  if missing.is_empty() {
-    return Some((loaded, lease));
-  }
-  fetch_missing_batch_texts(repository, missing, &mut loaded, &mut lease)
-    .await
-    .then_some((loaded, lease))
 }
 
 /// Deduplicates non-empty `(identity, size)` text requests while preserving first-seen order.
@@ -987,13 +1021,30 @@ type ResidentBatch = (
 );
 
 /// Reads already-resident texts for `unique` synchronously through `held` (when present) or live
-/// `lend_in`, charging resident copied bytes onto a [`PrefetchLease`] in `ShardBudget`.
+/// `lend_in`, reserving `ShardBudget` room BEFORE copying any resident text bytes and shrinking
+/// `lease` to exact copied bytes if reservation evicted cached pieces.
 fn collect_resident_batch_in(
   state: &mut ShardState,
   repository: RepositoryId,
   held: Option<&crate::vcs_store::svn_view::SvnHold>,
   unique: &[(ContentIdentity, u64)],
-) -> Option<ResidentBatch> {
+) -> Result<ResidentBatch, LoadBatchError> {
+  let estimate = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
+    let texts = lent.repository.texts;
+    unique.iter().fold(0u64, |acc, &(identity, size)| {
+      if is_resident_exact_in_view(texts, &identity, size) {
+        acc.saturating_add(size)
+      } else {
+        acc
+      }
+    })
+  };
+  let estimated_resident =
+    lend_held_or_live(state, repository, held, estimate).ok_or(LoadBatchError::StoreMissing)?;
+  let mut lease = PrefetchLease::empty();
+  if !lease.reserve_more_in(state, estimated_resident) {
+    return Err(LoadBatchError::Budget);
+  }
   let scan = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
     let texts = lent.repository.texts;
     let mut loaded = BTreeMap::new();
@@ -1015,16 +1066,56 @@ fn collect_resident_batch_in(
     }
     (loaded, missing, cache_hits, resident_bytes)
   };
-  let (loaded, missing, cache_hits, resident_bytes) = match held {
-    Some(hold) => crate::vcs_store::svn_view::lend_held_in(state, hold, scan)?,
-    None => crate::vcs_store::svn_view::lend_in(state, repository, scan)?,
-  };
+  let (loaded, missing, cache_hits, resident_bytes) =
+    lend_held_or_live(state, repository, held, scan).ok_or(LoadBatchError::StoreMissing)?;
+  lease.shrink_to(state, resident_bytes);
   if cache_hits > 0 {
     state.count(PIECE_CACHE_HITS, cache_hits);
   }
-  let mut lease = PrefetchLease::empty();
-  let _ = lease.reserve_more_in(state, resident_bytes);
-  Some((loaded, missing, lease))
+  Ok((loaded, missing, lease))
+}
+
+/// Lends `SvnView` through `held` when present or live `lend_in` (enforcing `served` +
+/// `!importing`).
+fn lend_held_or_live<T>(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  held: Option<&crate::vcs_store::svn_view::SvnHold>,
+  step: impl FnOnce(&crate::vcs_http::svn::Lent<'_, SvnView<'_>>) -> T,
+) -> Option<T> {
+  match held {
+    Some(hold) => crate::vcs_store::svn_view::lend_held_in(state, hold, step),
+    None => crate::vcs_store::svn_view::lend_in(state, repository, step),
+  }
+}
+
+/// Zero-copy check of whether `identity` of exact byte length `size` is resident in `texts`.
+fn is_resident_exact_in_view(texts: &HeadTexts<'_>, identity: &ContentIdentity, size: u64) -> bool {
+  if texts
+    .green
+    .and_then(|g| held_bytes(g, identity))
+    .is_some_and(|bytes| u64::try_from(bytes.len()).ok() == Some(size))
+  {
+    return true;
+  }
+  if texts
+    .store
+    .is_some_and(|store| store.holds_whole(&slates_vcs::ContentId(*identity)))
+  {
+    return true;
+  }
+  if texts
+    .pieces
+    .and_then(|pieces| pieces.at(identity, 0))
+    .is_some_and(|bytes| u64::try_from(bytes.len()).ok() == Some(size))
+  {
+    return true;
+  }
+  texts.records.stored_len(identity).is_none()
+    && texts
+      .records
+      .text(identity)
+      .is_some_and(|bytes| u64::try_from(bytes.len()).ok() == Some(size))
 }
 
 /// Reads one complete text of exact length `size` if already resident in an already-lent
@@ -1068,28 +1159,29 @@ async fn fetch_missing_batch_texts(
   missing: Vec<(ContentIdentity, u64)>,
   loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
   lease: &mut PrefetchLease,
-) -> bool {
+) -> Result<(), LoadBatchError> {
   let missing_bytes: u64 = missing
     .iter()
     .fold(0u64, |acc, &(_, size)| acc.saturating_add(size));
-  let Some(Some((disk, batch_cap))) = crate::state::with_state(|state| {
-    let disk = state.vcs_disk.clone()?;
+  let (disk, batch_cap) = crate::state::with_state(|state| {
+    let Some(disk) = state.vcs_disk.clone() else {
+      return Err(LoadBatchError::StoreMissing);
+    };
     let batch_cap = half_batch_cap(state);
     if batch_cap == 0 || !lease.reserve_more_in(state, missing_bytes) {
-      return None;
+      return Err(LoadBatchError::Budget);
     }
-    Some((disk, batch_cap))
-  }) else {
-    return false;
-  };
+    Ok((disk, batch_cap))
+  })
+  .ok_or(LoadBatchError::StoreMissing)??;
   let from = u128::from_be_bytes(repository.bytes);
   for (chunk, total) in partition_fetch_chunks(missing, batch_cap) {
     if !fetch_one_chunk(&disk, from, &chunk, (total, batch_cap), loaded).await {
       let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
-      return false;
+      return Err(LoadBatchError::StoreMissing);
     }
   }
-  true
+  Ok(())
 }
 
 /// Groups `(identity, size)` entries into bounded chunks whose total stays within `batch_cap`
@@ -1213,11 +1305,13 @@ async fn fetch_single_whole(
   (out.len() == capacity).then_some(out)
 }
 
-/// Plans a bounded initial batch prefetch on the owner shard within [`half_batch_cap`], filtering
-/// out texts already resident in the green, content store, or piece cache.
+/// Plans a bounded initial batch prefetch on the owner shard within [`half_batch_cap`], resolving
+/// records exclusively through `lend_held_in` (when `held` is `Some`) or `lend_in` (enforcing
+/// `served` + `!importing`) and filtering out texts already resident in RAM.
 fn plan_prefetch(
   state: &mut ShardState,
   repository: slates_db::catalog::RepositoryId,
+  held: Option<&crate::vcs_store::svn_view::SvnHold>,
   wanted: slates_svn::reads::Wanted,
   upcoming: Vec<ContentIdentity>,
 ) -> Option<(slates_store::owner::StoreHandle, Vec<ContentIdentity>, u64)> {
@@ -1229,36 +1323,30 @@ fn plan_prefetch(
   if batch_cap == 0 {
     return None;
   }
-  let records = state.vcs_stores.subversion_records(repository)?;
-  let wanted_len = records.stored_len(&wanted.text)?;
-  if wanted_len == 0 || wanted_len > batch_cap {
-    return None;
-  }
-  let green = crate::repository::svn_commit::green_of(state, repository)
-    .ok()
-    .and_then(|id| state.greens.get(&id));
-  let content = state.vcs_stores.content();
-  let mut seen = BTreeSet::new();
-  seen.insert(wanted.text);
-  let mut identities = vec![wanted.text];
-  let mut total = wanted_len;
-  for candidate in upcoming {
-    if !seen.insert(candidate) {
-      continue;
+  let plan = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
+    let texts = lent.repository.texts;
+    let wanted_len = texts.records.stored_len(&wanted.text)?;
+    if wanted_len == 0 || wanted_len > batch_cap {
+      return None;
     }
-    match check_prefetch_candidate(
-      state,
-      (records, green.as_deref(), content),
-      &candidate,
-      &mut total,
-      batch_cap,
-    ) {
-      CandidateFit::Add => identities.push(candidate),
-      CandidateFit::Skip => {}
-      CandidateFit::Stop => break,
+    let mut seen = BTreeSet::new();
+    seen.insert(wanted.text);
+    let mut identities = vec![wanted.text];
+    let mut total = wanted_len;
+    for candidate in upcoming {
+      if !seen.insert(candidate) {
+        continue;
+      }
+      match check_prefetch_candidate_view(texts, &candidate, &mut total, batch_cap) {
+        CandidateFit::Add => identities.push(candidate),
+        CandidateFit::Skip => {}
+        CandidateFit::Stop => break,
+      }
     }
-  }
-  (identities.len() > 1).then_some((disk, identities, batch_cap))
+    (identities.len() > 1).then_some(identities)
+  };
+  let identities = lend_held_or_live(state, repository, held, plan).flatten()?;
+  Some((disk, identities, batch_cap))
 }
 
 /// Planned and budget-reserved 1-deep double-buffered prefetch batch returned by
@@ -1373,35 +1461,6 @@ enum CandidateFit {
   /// Candidate fits in a fresh batch (`len <= batch_cap`) but overflows the current batch: stop
   /// here so the next batch starts cleanly at this candidate with zero holes.
   Stop,
-}
-
-/// Judges whether `candidate` joins the current contiguous prefetch batch or closes it.
-fn check_prefetch_candidate(
-  state: &ShardState,
-  (records, green, content): (
-    &SvnRecords,
-    Option<&Green>,
-    Option<&slates_vcs::ContentStore>,
-  ),
-  candidate: &ContentIdentity,
-  total: &mut u64,
-  batch_cap: u64,
-) -> CandidateFit {
-  let Some(len) = records.stored_len(candidate) else {
-    return CandidateFit::Skip;
-  };
-  if len == 0 || is_text_resident(state, (green, content), candidate) {
-    return CandidateFit::Skip;
-  }
-  if total.saturating_add(len) > batch_cap {
-    return if len <= batch_cap || *total > 0 {
-      CandidateFit::Stop
-    } else {
-      CandidateFit::Skip
-    };
-  }
-  *total = total.saturating_add(len);
-  CandidateFit::Add
 }
 
 /// Reads text `identity` of `len` bytes of repository `repository` whole through the node's changeset store into the
@@ -2723,13 +2782,13 @@ mod tests {
           })
           .unwrap();
 
-        let oversized_400k = slot.is_oversized(repo_id, &id_400k);
-        let oversized_huge = slot.is_oversized(repo_id, &id_huge);
+        let oversized_400k = slot.is_oversized(repo_id, None, &id_400k);
+        let oversized_huge = slot.is_oversized(repo_id, None, &id_huge);
         let _ = crate::state::with_state(|state| {
           let hold = state.store.budget.admittable().max(1);
           state.store.budget.set_hold(hold);
         });
-        let oversized_under_hold = slot.is_oversized(repo_id, &id_huge);
+        let oversized_under_hold = slot.is_oversized(repo_id, None, &id_huge);
         drop(slot);
         let remaining_inflight = crate::state::with_state(|state| {
           let inflight = state.vcs_stores.svn_pieces.inflight_bytes();
@@ -2830,5 +2889,175 @@ mod tests {
         "batch {idx} half_batch_cap collapsed to {cap} B (< {floor} B); caps={caps:?}"
       );
     }
+  }
+
+  /// R2 P1-3 red-first test (`SvnPrefetch::is_oversized` and `plan_prefetch` must route through
+  /// `lend_held_in` / `lend_in`, never raw `subversion_records`): Do (a) mark a served repository
+  /// as actively importing via `svn_import::begin` and verify both `is_oversized` and
+  /// `plan_prefetch` refuse (`false` / `None`) when `held == None`; and (b) acquire an `SvnHold`,
+  /// free the live repository store via `vcs_store::free`, and verify both `is_oversized` and
+  /// `plan_prefetch` still succeed via the held generation.
+  #[test]
+  fn r2_p1_3_is_oversized_and_plan_prefetch_honor_svnhold_and_refuse_importing() {
+    let store = crate::test_store::TestStore::start("r2-p1-3");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_configured(move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    let repo_id = RepositoryId { bytes: [0x33; 16] };
+    let id_small_a = *blake3::hash(b"r2-p1-3-small-a").as_bytes();
+    let id_small_b = *blake3::hash(b"r2-p1-3-small-b").as_bytes();
+    let id_huge = *blake3::hash(b"r2-p1-3-huge").as_bytes();
+    let len_small = 1_024u64;
+
+    let (
+      disk_some,
+      raw_cap,
+      live_oversized,
+      live_planned,
+      imp_oversized,
+      imp_planned,
+      held_oversized,
+      held_planned,
+      after_free_cap,
+    ) = crate::daemon::observe_first(&daemon, move |state| {
+      let saved_slots = state.config.region.slots;
+      let min_slots =
+        u32::try_from((4 * 1_024 * 1_024u64).div_ceil(state.config.copy_slice_bytes().max(1)))
+          .unwrap_or(u32::MAX);
+      state.config.region.slots = saved_slots.max(min_slots);
+      let saved_budget = core::mem::replace(
+        &mut state.store.budget,
+        slates_mem::budget::ShardBudget::new(4 * 1_024 * 1_024, 0),
+      );
+      let disk_some = state.vcs_disk.is_some();
+      let raw_cap = half_batch_cap(state);
+      let batch_cap = raw_cap.max(4096);
+      let len_huge = batch_cap.saturating_add(4096);
+      let records = records_with_stored_lengths(&[
+        (id_small_a, len_small),
+        (id_small_b, len_small),
+        (id_huge, len_huge),
+      ]);
+      state.vcs_stores.entries.insert(
+        repo_id,
+        super::super::RepositoryStore::Subversion(Box::new(super::super::SvnStore {
+          records: Some(records),
+          ..super::super::SvnStore::default()
+        })),
+      );
+      let slot = SvnPrefetch {
+        repository: repo_id,
+        batch_cap,
+        state: PrefetchState::Ready {
+          entries: Vec::new(),
+        },
+        lease: PrefetchLease::empty(),
+      };
+      let live_oversized = slot.is_oversized_in(state, repo_id, None, &id_huge);
+      let live_planned = plan_prefetch(
+        state,
+        repo_id,
+        None,
+        slates_svn::reads::Wanted {
+          text: id_small_a,
+          offset: 0,
+        },
+        vec![id_small_b],
+      )
+      .is_some();
+
+      // Case (a): start a real in-progress SVN import on `repo_id` via `SimHost`; with
+      // `held == None`, both `is_oversized_in` and `plan_prefetch` must route through `lend_in`
+      // and refuse while `importing(repo_id)` is true.
+      let (host, root) =
+        super::super::svn_import::tests::host_holding(b"SVN-fs-dump-format-version: 2\n\n");
+      let principal = slates_db::catalog::Principal::Uid {
+        host: slates_db::HostId(0),
+        uid: 1,
+      };
+      super::super::svn_import::begin(
+        state,
+        (&principal, repo_id),
+        (Box::new(host), root, super::super::svn_import::tests::DUMP),
+      )
+      .expect("begin import");
+      assert!(
+        state.vcs_stores.importing(repo_id),
+        "non-vacuity: repo must be marked importing"
+      );
+      let imp_oversized = slot.is_oversized_in(state, repo_id, None, &id_huge);
+      let imp_planned = plan_prefetch(
+        state,
+        repo_id,
+        None,
+        slates_svn::reads::Wanted {
+          text: id_small_a,
+          offset: 0,
+        },
+        vec![id_small_b],
+      )
+      .is_some();
+      state.vcs_stores.svn_imports.remove(&repo_id);
+
+      // Case (b): acquire an `SvnHold`, then free the live repository store via
+      // `vcs_store::free`; with `Some(&hold)`, both `is_oversized_in` and `plan_prefetch` must
+      // read from the held generation via `lend_held_in` even after the live store is gone.
+      let hold = super::super::svn_view::hold_in(state, repo_id).expect("hold served repo");
+      crate::vcs_store::free(state, repo_id);
+      assert!(
+        state.vcs_stores.subversion_records(repo_id).is_none(),
+        "non-vacuity: live store must be freed while hold stays active"
+      );
+      let after_free_cap = half_batch_cap(state);
+      let held_oversized = slot.is_oversized_in(state, repo_id, Some(&hold), &id_huge);
+      let held_planned = plan_prefetch(
+        state,
+        repo_id,
+        Some(&hold),
+        slates_svn::reads::Wanted {
+          text: id_small_a,
+          offset: 0,
+        },
+        vec![id_small_b],
+      )
+      .is_some();
+      hold.give_back(state);
+      state.store.budget = saved_budget;
+      state.config.region.slots = saved_slots;
+      (
+        disk_some,
+        raw_cap,
+        live_oversized,
+        live_planned,
+        imp_oversized,
+        imp_planned,
+        held_oversized,
+        held_planned,
+        after_free_cap,
+      )
+    });
+    daemon.stop();
+    drop(store);
+    assert!(
+      disk_some && live_oversized && live_planned,
+      "non-vacuity: served repo must allow oversized+plan_prefetch before import (disk={disk_some}, raw_cap={raw_cap}, live_oversized={live_oversized}, live_planned={live_planned}, after_free_cap={after_free_cap})"
+    );
+    assert!(
+      !imp_oversized,
+      "is_oversized_in must refuse importing repository (lend_in enforces !importing)"
+    );
+    assert!(
+      !imp_planned,
+      "plan_prefetch must refuse importing repository (lend_in enforces !importing)"
+    );
+    assert!(
+      held_oversized,
+      "is_oversized_in must honor active SvnHold generation after live store is freed"
+    );
+    assert!(
+      held_planned,
+      "plan_prefetch must honor active SvnHold generation after live store is freed (after_free_cap={after_free_cap})"
+    );
   }
 }

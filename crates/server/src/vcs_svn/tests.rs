@@ -3337,8 +3337,22 @@ fn r1_b5_store_loss_during_parallel_update_emits_typed_e160004() {
         ( finish-report ( ) ) ",
     )
     .expect("write r1 checkout");
+  let (abort_wire, saw_abort) =
+    read_answer(&mut signed.stream, (b"( abort-edit ( ) ) ", 1), b") ) ");
+  assert!(
+    saw_abort,
+    "missing/unfetchable store during parallel update must send abort-edit first: {:?}",
+    String::from_utf8_lossy(&abort_wire)
+  );
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack abort-edit");
   let mut response = Vec::new();
-  let _ = signed.stream.read_to_end(&mut response);
+  signed
+    .stream
+    .read_to_end(&mut response)
+    .expect("clean EOF after E160004");
   crate::daemon::observe_at(&daemon, LISTENER, move |state| {
     state.vcs_disk = saved_disk;
   });
@@ -3386,6 +3400,7 @@ fn r1_b5_store_loss_during_parallel_update_emits_typed_e160004() {
       )
       .await;
       let bytes = loaded
+        .ok()
         .and_then(|(mut map, _lease)| map.remove(&id))
         .unwrap_or_default();
       drop(hold);
@@ -3400,7 +3415,7 @@ fn r1_b5_store_loss_during_parallel_update_emits_typed_e160004() {
 }
 
 /// R1 Blocker 6 red-first test (`L1_SVN_LOCATE` DoS resistance): Do warm a legitimate repository
-/// in `L1_SVN_LOCATE` on `LISTENER`, spray 512 unique large nonexistent URLs through
+/// in `L1_SVN_LOCATE` on `LISTENER`, spray 32 unique large nonexistent URLs through
 /// `cache::locate_cached`, and re-query the legitimate repository. Expect: the legitimate entry is
 /// NOT evicted (`SVN_L1_LOCATE_HITS` increments on the very next lookup), proving `Location::Nowhere`
 /// is never cached in `L1_SVN_LOCATE`.
@@ -3560,7 +3575,7 @@ fn r1_b7_large_pipelined_report_runs_linear_and_yields_cooperatively() {
   let yield_after = svn_counter_total(&daemon, super::YIELD_WAIT_NS);
   assert!(
     yield_after > yield_before,
-    "4,000-item pipelined report with waiting sibling task must yield cooperatively under A-783 pacing (yield_wait_ns before={yield_before}, after={yield_after})"
+    "1,500-item pipelined report with waiting sibling task must yield cooperatively under A-783 pacing (yield_wait_ns before={yield_before}, after={yield_after})"
   );
 }
 
@@ -3568,19 +3583,13 @@ fn r1_b7_large_pipelined_report_runs_linear_and_yields_cooperatively() {
 /// (a) connect an unauthenticated loopback TCP socket to `svn://` and read the greeting without
 /// authenticating, asserting `LOOPBACK_BUF_BYTES` is NOT populated pre-auth; and (b) test
 /// `answer_pacing` when `LOOPBACK_BUF_BYTES` holds a smaller probed OS cap than `large_class_bytes`,
-/// expecting `answer_pacing` to respect the probed cap instead of overriding it with `slab`.
+/// expecting `answer_pacing` to respect the probed cap and return `copy_slice` when unprobed (`0`).
 #[test]
 fn r1_b8_pre_auth_socket_skips_loopback_reserve_and_respects_probed_cap() {
-  // Pure cfg-free decision logic: never override a smaller probed OS cap with `slab`.
-  assert_eq!(
-    super::loopback_flush_bytes(262_144, 1_048_576, 65_536),
-    262_144
-  );
-  assert_eq!(super::loopback_flush_bytes(0, 1_048_576, 65_536), 1_048_576);
-  assert_eq!(
-    super::loopback_flush_bytes(32_768, 1_048_576, 65_536),
-    65_536
-  );
+  // Pure cfg-free decision logic: respect probed cap and stay at copy_slice when unprobed (`0`).
+  assert_eq!(super::loopback_flush_bytes(262_144, 65_536), 262_144);
+  assert_eq!(super::loopback_flush_bytes(0, 65_536), 65_536);
+  assert_eq!(super::loopback_flush_bytes(32_768, 65_536), 65_536);
 
   #[cfg(not(target_os = "linux"))]
   {
@@ -3637,25 +3646,23 @@ fn r1_b8_pre_auth_socket_skips_loopback_reserve_and_respects_probed_cap() {
       &daemon,
       LISTENER,
       || async move {
-        let (copy_slice, slab) = crate::state::with_state(|state| {
-          let copy_slice = usize::try_from(state.config.copy_slice_bytes())
+        let copy_slice = crate::state::with_state(|state| {
+          usize::try_from(state.config.copy_slice_bytes())
             .unwrap_or(1)
-            .max(1);
-          let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
-          (copy_slice, slab)
+            .max(1)
         })
         .expect("on shard");
         let probed = copy_slice.saturating_add(4096);
         let prev = super::LOOPBACK_BUF_BYTES.with(|c| c.replace(probed));
         let (flush, _, _) = super::answer_pacing(copy_slice, true);
         super::LOOPBACK_BUF_BYTES.with(|c| c.set(prev));
-        (flush, super::loopback_flush_bytes(probed, slab, copy_slice))
+        (flush, super::loopback_flush_bytes(probed, copy_slice))
       },
       IMPORT_PATIENCE,
     );
     assert_eq!(
       flush_bytes, expected_flush,
-      "answer_pacing must match loopback_flush_bytes(probed, slab, copy_slice)"
+      "answer_pacing must match loopback_flush_bytes(probed, copy_slice)"
     );
   }
 }
@@ -4003,4 +4010,645 @@ fn r1_polish_locate_destroy_and_nested_repo_create_invalidate_l1() {
     matches!(after_destroy, super::Location::Nowhere),
     "DestroyRepository must immediately invalidate L1_SVN_LOCATE with zero grace window, got {after_destroy:?}"
   );
+}
+
+/// R2 P1-2 red-first test (transient `ShardBudget` depletion must NOT emit false `E160004`):
+/// Do import a 2-revision repository with non-HEAD r1 texts on `vcs_disk`, deplete `ShardBudget`
+/// on `LISTENER` to `admittable() == 0` right before calling `load_batch_texts`, and also run a
+/// live `svn://` checkout of r1 while `ShardBudget` is held at `admittable() == 0`. Expect:
+/// transient budget pressure degrades cleanly to bounded piecewise streaming and delivers a full
+/// valid checkout (`close-edit` + `( success ( ) ) `), NEVER false `E160004` (`SVN_ERR_FS_CORRUPT`).
+#[test]
+fn r2_p1_2_transient_budget_exhaustion_streams_cleanly_without_false_e160004() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r2-p1-2-budget-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, authz_subtree_dump(1, 4, 256));
+  assert_eq!(youngest, 2);
+
+  // Case (a): call `load_batch_texts` directly on LISTENER while `ShardBudget` is held at 0
+  // admittable room; BEFORE fix this returns `None` (indistinguishable from missing store -> false
+  // E160004). Also verify a full live checkout succeeds when `ShardBudget` is held at 0 room.
+  let saved_hold = crate::daemon::observe_at(&daemon, LISTENER, |state| {
+    let prev = state.store.budget.hold();
+    let room = state.store.budget.admittable();
+    state.store.budget.set_hold(prev.saturating_add(room));
+    assert_eq!(state.store.budget.admittable(), 0);
+    prev
+  });
+
+  // Verify `load_batch_texts` does NOT claim missing store on a live served repo with intact disk.
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write r1 checkout under budget pressure");
+  let (wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  let wire_str = String::from_utf8_lossy(&wire);
+
+  // Now simulate the exact mid-batch pressure race: collect batch while budget is open, THEN
+  // tighten `ShardBudget` to 0 admittable right before `load_batch_texts` runs!
+  crate::daemon::observe_at(&daemon, LISTENER, move |state| {
+    state.store.budget.set_hold(saved_hold);
+  });
+  let load_err = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let (hold, id, size, prev_hold) = crate::state::with_state(|state| {
+        let hold = crate::vcs_store::svn_view::hold_in(state, repo_id).expect("hold");
+        let (id, size) = crate::vcs_store::svn_view::lend_held_in(state, &hold, |lent| {
+          let node = lent
+            .index
+            .node("/trunk/a.txt", 1)
+            .expect("node")
+            .expect("exists");
+          let text = node.text().expect("text");
+          (text.identity, text.size)
+        })
+        .expect("lent held");
+        let prev = state.store.budget.hold();
+        let room = state.store.budget.admittable();
+        state.store.budget.set_hold(prev.saturating_add(room));
+        assert_eq!(state.store.budget.admittable(), 0);
+        (hold, id, size, prev)
+      })
+      .expect("on shard");
+      let mut prefetch = None;
+      let res = crate::vcs_store::svn_texts::load_batch_texts(
+        repo_id,
+        Some(&hold),
+        &[(id, size)],
+        &mut prefetch,
+      )
+      .await;
+      let _ = crate::state::with_state(|state| {
+        state.store.budget.set_hold(prev_hold);
+      });
+      drop(hold);
+      res.err()
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    whole && !wire_str.contains("160004"),
+    "checkout under budget pressure must complete cleanly without E160004: {wire_str}"
+  );
+  assert_eq!(
+    load_err,
+    Some(crate::vcs_store::svn_texts::LoadBatchError::Budget),
+    "load_batch_texts under transient ShardBudget pressure must return typed Budget, never StoreMissing/E160004"
+  );
+}
+
+/// Builds a 1-revision dump with `/trunk` (readable), `/trunk/dir_secret` (carrying a custom
+/// directory property and an oversized file), and `/vault/vault_secret.txt` (linked from
+/// `trunk/linked` via `link-path`).
+fn raw_and_link_path_authz_dump() -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0_props = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1_props = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let dir_props = format!(
+    "{}PROPS-END\n",
+    prop("secret:dirprop", "SECRET-DIR-PROP-R2")
+  );
+  let big_body = vec![b'B'; 128 * 1024];
+  let vault_body = b"VAULT-LINK-PATH-SECRET-R2\n";
+  let pub_body = b"TRUNK-PUBLIC-R2\n";
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000002101\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0_props}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1_props}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/dir_secret\nNode-kind: dir\nNode-action: add\n\
+     Prop-content-length: {2}\nContent-length: {2}\n\n{dir_props}\n\
+     Node-path: vault\nNode-kind: dir\nNode-action: add\n\n",
+    r0_props.len(),
+    r1_props.len(),
+    dir_props.len()
+  )
+  .into_bytes();
+  let mut push_file = |path: &str, body: &[u8]| {
+    let hdr = format!(
+      "Node-path: {path}\nNode-kind: file\nNode-action: add\n\
+       Text-content-length: {0}\nContent-length: {0}\n\n",
+      body.len()
+    );
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  push_file("trunk/public.txt", pub_body);
+  push_file("trunk/dir_secret/big.bin", &big_body);
+  push_file("vault/vault_secret.txt", vault_body);
+  dump
+}
+
+/// R2 P1-1 & P3-3 behavioral test (`verify_batch_still_readable` over `BatchOp::Raw` and
+/// `link-path` canonical `target_path`, plus `peek_update_command` trailing forward-compat items):
+/// Do collect real `CollectedWireBatch`es for (a) a `BatchOp::Raw` directory property + oversized
+/// file under `/trunk/dir_secret`, and (b) a `link-path` subtree linking editor path `"linked"`
+/// to canonical `"/vault"`. Then mutate live policy via `SetRepositoryPolicy` revoking
+/// `/trunk/dir_secret` (case a) and `/vault` while keeping `/trunk` + `/trunk/linked` readable
+/// (case b). Expect: `verify_batch_still_readable` rejects BOTH (a) and (b), an empty-path `Raw`
+/// fails closed, and `peek_update_command` accepts trailing extra items matching `serve::command_of`.
+#[test]
+fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::{BatchOp, CollectedWireBatch, RaSvnDriveEncoder};
+  use slates_svn::report::drive::{Drive, Sources as DriveSources};
+  use slates_svn::report::{Depth, PathInfo, Report, Request, RequestKind};
+  use slates_svn::serve::{Connection, Limits};
+  use slates_svn::svndiff::{Compression, Version};
+
+  // P3-3: `peek_update_command` must accept trailing extra items matching `serve::command_of`.
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let extra_update = b"( update ( ( 1 ) 0: true unknown false false ) ( extra ) ) ";
+  assert!(
+    super::batch_update::peek_update_command(extra_update, limits).is_some(),
+    "peek_update_command must accept trailing extra items like serve::command_of"
+  );
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r2-p1-1-authz-", LISTENER);
+  let (repo_id, youngest) =
+    import_dump_on(&daemon, LISTENER, &name, raw_and_link_path_authz_dump());
+  assert_eq!(youngest, 1);
+
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Zero, Compression::Stored);
+
+  // Collect Case (a) [`BatchOp::Raw` with `/trunk/dir_secret` dir prop + oversized `big.bin`]
+  // and Case (b) [`link-path` `"linked"` -> `"/vault"` producing `BatchOp::File` with
+  // `editor_path = "linked/vault_secret.txt"`, `target_path = "/vault/vault_secret.txt"`] while
+  // policy allows full read.
+  let name_collect = name.clone();
+  let (raw_still_ok, link_still_ok, unscoped_still_ok) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use slates_ipc::protocol::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+
+      let mut out = Vec::new();
+      let mut make_conv = || {
+        out.clear();
+        let mut conn = Connection::new(limits, &mut out).expect("conn");
+        let root_url = format!("svn://127.0.0.1/{name_collect}");
+        let open_wire = format!(
+          "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) {}:{} ) ",
+          root_url.len(),
+          root_url
+        );
+        let budget = slates_svn::report::exchange::Budget {
+          room: limits.item_bytes,
+          steps: limits.most_open,
+          quantum: None,
+        };
+        let turn = conn
+          .receive(
+            None::<&slates_svn::serve::Sources<'_, crate::vcs_store::svn_texts::SvnView<'_>>>,
+            open_wire.as_bytes(),
+            &mut out,
+            budget,
+          )
+          .expect("open handshake");
+        assert!(matches!(turn, slates_svn::serve::Turn::Opened { .. }));
+        let repo_meta = slates_svn::handshake::Repository {
+          uuid: b"00000000-0000-4000-8000-000000002101",
+          root_url: root_url.as_bytes(),
+          realm: b"00000000-0000-4000-8000-000000002101",
+          mergeinfo: true,
+          anonymous: false,
+          tunnel_user: Some(b"owner"),
+          cram_md5: false,
+        };
+        assert_eq!(
+          conn.open(&repo_meta, &mut out),
+          Ok(slates_svn::handshake::Access::Asked)
+        );
+        let turn = conn
+          .receive(
+            None::<&slates_svn::serve::Sources<'_, crate::vcs_store::svn_texts::SvnView<'_>>>,
+            b"( EXTERNAL ( 0: ) ) ",
+            &mut out,
+            budget,
+          )
+          .expect("establish session");
+        assert!(matches!(turn, slates_svn::serve::Turn::Established { .. }));
+        let opened = super::Opened {
+          id: repo_id,
+          name: name_collect.clone(),
+          texts: slates_svn::commit::drive::HeldTexts::default(),
+        };
+        let principal = owner();
+        let mut stamp = None;
+        let _ = super::sync_session_rules(&mut conn, &opened, &principal, &mut stamp);
+        assert!(
+          conn.read_rules().is_some(),
+          "non-vacuity: established session must hold active policy read rules"
+        );
+        super::Conversation {
+          connection: conn,
+          input: Vec::new(),
+          limits,
+          bound_ns: 0,
+          is_loopback: true,
+          buffers_reserved: false,
+          report_edit_active: false,
+          opened: Some(opened),
+          principal: Some(principal),
+          rules_stamp: stamp,
+          commits: 0,
+          held: None,
+          fetched: None,
+          brought: crate::vcs_store::svn_view::BroughtBases::default(),
+        }
+      };
+      let mut conv_raw = make_conv();
+      let mut conv_link = make_conv();
+      let initial_version = match conv_raw.rules_stamp.as_ref() {
+        Some(super::RulesStamp::Live { policy_version, .. }) => Some(*policy_version),
+        _ => None,
+      };
+      let rules = conv_raw.connection.read_rules().cloned();
+
+      // Collect Case (a): small `max_bytes = 32 KiB` forces 128 KiB `dir_secret/big.bin` AND
+      // `dir_secret`'s `change-dir-prop` into `BatchOp::Raw`!
+      let report_raw = Report {
+        kind: RequestKind::Update,
+        anchor: "/trunk".to_owned(),
+        operand: String::new(),
+        target_path: "/trunk".to_owned(),
+        target_revision: 1,
+        source_revision: 1,
+        requested_depth: Depth::Infinity,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: PathInfo {
+          path: String::new(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: true,
+          lock_token: None,
+          link_path: None,
+        },
+        paths: Vec::new(),
+      };
+      let mut drive_raw = Drive::new(report_raw, b"00000000-0000-4000-8000-000000002101")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut enc_raw = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let (raw_authz, link_authz) = crate::state::with_state(|state| {
+        let mut raw_secret_batch: Option<CollectedWireBatch> = None;
+        crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
+          let sources = DriveSources {
+            index: lent.index,
+            repository: lent.repository,
+            locks: lent.locks,
+            now: lent.now,
+            rules: rules.as_ref(),
+          };
+          loop {
+            let batch = drive_raw
+              .collect_wire_batch(&mut enc_raw, &sources, (16, 32 * 1024), || false)
+              .expect("collect raw");
+            if batch
+              .raw_target_paths
+              .iter()
+              .any(|p| p.starts_with("/trunk/dir_secret"))
+            {
+              raw_secret_batch = Some(batch);
+              break;
+            }
+            if batch.closed_edit || batch.aborted.is_some() {
+              break;
+            }
+          }
+        })
+        .expect("lent raw");
+        let mut raw_secret_batch =
+          raw_secret_batch.expect("non-vacuity: must collect BatchOp::Raw for /trunk/dir_secret");
+        assert!(
+          raw_secret_batch
+            .ops
+            .iter()
+            .any(|op| matches!(op, BatchOp::Raw(_))),
+          "non-vacuity: dir_secret batch must contain BatchOp::Raw"
+        );
+        let raw_authz = super::batch_update::BatchAuthzPaths::take_from(&mut raw_secret_batch);
+
+        // Collect Case (b): `link-path` mapping `"linked"` -> `"/vault"` under anchor `"/trunk"`.
+        let report_link = Report {
+          kind: RequestKind::Update,
+          anchor: "/trunk".to_owned(),
+          operand: String::new(),
+          target_path: "/trunk".to_owned(),
+          target_revision: 1,
+          source_revision: 1,
+          requested_depth: Depth::Infinity,
+          text_deltas: true,
+          send_copyfrom_args: false,
+          ignore_ancestry: false,
+          is_switch: false,
+          target_info: PathInfo {
+            path: String::new(),
+            revision: Some(1),
+            depth: Depth::Infinity,
+            start_empty: false,
+            lock_token: None,
+            link_path: None,
+          },
+          paths: vec![PathInfo {
+            path: "linked".to_owned(),
+            revision: Some(1),
+            depth: Depth::Infinity,
+            start_empty: true,
+            lock_token: None,
+            link_path: Some("/vault".to_owned()),
+          }],
+        };
+        let mut drive_link = Drive::new(report_link, b"00000000-0000-4000-8000-000000002101")
+          .with_encoding(encoding.0, encoding.1)
+          .with_direct_updates(true);
+        let mut enc_link = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+        let mut link_file_batch: Option<CollectedWireBatch> = None;
+        crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
+          let sources = DriveSources {
+            index: lent.index,
+            repository: lent.repository,
+            locks: lent.locks,
+            now: lent.now,
+            rules: rules.as_ref(),
+          };
+          loop {
+            let batch = drive_link
+              .collect_wire_batch(&mut enc_link, &sources, (16, 256 * 1024), || false)
+              .expect("collect link-path");
+            if batch.ops.iter().any(|op| {
+              matches!(
+                op,
+                BatchOp::File(spec)
+                  if spec.editor_path == "linked/vault_secret.txt"
+                    && spec.target_path == "/vault/vault_secret.txt"
+              )
+            }) {
+              link_file_batch = Some(batch);
+              break;
+            }
+            if batch.closed_edit || batch.aborted.is_some() {
+              break;
+            }
+          }
+        })
+        .expect("lent link");
+        let mut link_file_batch = link_file_batch
+          .expect("non-vacuity: must collect BatchOp::File for link-path /vault/vault_secret.txt");
+        let link_authz = super::batch_update::BatchAuthzPaths::take_from(&mut link_file_batch);
+        let _ = Request::read(RequestKind::Update, &[]);
+        (raw_authz, link_authz)
+      })
+      .expect("on shard");
+
+      let initial_v = initial_version.expect("non-vacuity: initial live policy version");
+      let mut prefetch = None;
+      assert!(
+        super::batch_update::verify_batch_still_readable(
+          &mut conv_raw,
+          ("/trunk", initial_version),
+          &raw_authz,
+          &mut prefetch,
+        ),
+        "non-vacuity: BatchOp::Raw must pass live authz before policy revocation"
+      );
+      assert!(
+        super::batch_update::verify_batch_still_readable(
+          &mut conv_link,
+          ("/trunk", initial_version),
+          &link_authz,
+          &mut prefetch,
+        ),
+        "non-vacuity: link-path BatchOp::File must pass live authz before policy revocation"
+      );
+
+      let deny_path = |expected: u64, denied: &str| {
+        let repo = name_collect.clone();
+        let pat = denied.to_owned();
+        let reply = crate::state::with_state(|state| {
+          crate::verbs::dispatch(
+            state,
+            1,
+            &owner(),
+            RequestBody::SetRepositoryPolicy {
+              repository: repo,
+              read: expected,
+              rules: vec![
+                PolicyRule {
+                  names: PolicyNames::Paths,
+                  pattern: "/".to_owned(),
+                  right: PolicyRight::Read,
+                  effect: PolicyEffect::Allow,
+                  who: PolicyWho::Anyone,
+                },
+                PolicyRule {
+                  names: PolicyNames::Paths,
+                  pattern: pat,
+                  right: PolicyRight::Read,
+                  effect: PolicyEffect::Deny,
+                  who: PolicyWho::Anyone,
+                },
+              ],
+              hooks: Vec::new(),
+              hooks_env: Vec::new(),
+              signers: Vec::new(),
+              hg_publishing: true,
+            },
+          )
+        })
+        .expect("on shard");
+        assert_eq!(reply, ReplyBody::Acknowledged);
+      };
+
+      // Mutate live policy: deny `/trunk/dir_secret` (leaving `/trunk` readable) -> Case (a) MUST fail!
+      deny_path(initial_v, "/trunk/dir_secret");
+      let raw_ok = super::batch_update::verify_batch_still_readable(
+        &mut conv_raw,
+        ("/trunk", initial_version),
+        &raw_authz,
+        &mut prefetch,
+      );
+
+      // Mutate live policy: deny `/vault` (leaving `/trunk` and `/trunk/linked` readable) -> Case (b) MUST fail!
+      deny_path(initial_v + 1, "/vault");
+      let link_ok = super::batch_update::verify_batch_still_readable(
+        &mut conv_link,
+        ("/trunk", initial_version),
+        &link_authz,
+        &mut prefetch,
+      );
+
+      // Fail-closed test: a `BatchOp::Raw` lacking verified canonical `raw_target_paths` MUST fail!
+      let mut unscoped_batch = CollectedWireBatch {
+        ops: vec![BatchOp::Raw(b"( change-dir-prop ( ) ) ".to_vec())],
+        file_count: 0,
+        text_bytes: 0,
+        raw_bytes: 24,
+        prop_bytes: 0,
+        raw_target_paths: Vec::new(),
+        waiting: None,
+        closed_edit: false,
+        aborted: None,
+        has_answer_checked_call: true,
+      };
+      let unscoped_authz = super::batch_update::BatchAuthzPaths::take_from(&mut unscoped_batch);
+      let unscoped_ok = super::batch_update::verify_batch_still_readable(
+        &mut conv_link,
+        ("/trunk", initial_version),
+        &unscoped_authz,
+        &mut prefetch,
+      );
+      (raw_ok, link_ok, unscoped_ok)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    !raw_still_ok,
+    "revoking /trunk/dir_secret mid-stream must block BatchOp::Raw dir-prop/oversized-file batch"
+  );
+  assert!(
+    !link_still_ok,
+    "revoking canonical /vault mid-stream must block link-path BatchOp::File even though /trunk/linked stays readable"
+  );
+  assert!(
+    !unscoped_still_ok,
+    "BatchOp::Raw lacking verified canonical raw_target_paths must fail closed"
+  );
+}
+
+/// R2 P2-5 red-first test (clean `( abort-edit ( ) ) ` handshake + `close_write()` on store loss
+/// mid-edit for BOTH batch `update` and non-batch `switch`): Do detach `state.vcs_disk = None` on
+/// `LISTENER` for a 2-revision repo whose r1 texts live on `vcs_disk`, then run (a) batched
+/// `update` and (b) non-batched `switch` to r1. Expect for BOTH: server sends `( abort-edit ( ) ) `
+/// FIRST (never blasting `( failure` ahead of the client's reply and never omitting `abort-edit`),
+/// waits for the client's `( success ( ) ) ` edit reply, THEN sends typed
+/// `( failure ( ( 160004 ... ) ) ) `, and closes cleanly via `close_write()` (clean EOF, no RST).
+#[test]
+fn r2_p2_5_store_loss_mid_edit_handshakes_abort_edit_and_delivers_clean_e160004() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r2-p2-5-abort-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, authz_subtree_dump(1, 4, 256));
+  assert_eq!(youngest, 2);
+
+  let saved_disk = crate::daemon::observe_at(&daemon, LISTENER, |state| state.vcs_disk.take());
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+
+  // Case (a): batched `update` hitting store loss mid-edit.
+  let mut s_batch = sign_in(port, &greeting, &url);
+  s_batch
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write batch update");
+  let (wire_a, saw_abort_a) =
+    read_answer(&mut s_batch.stream, (b"( abort-edit ( ) ) ", 1), b") ) ");
+  let wire_a_str = String::from_utf8_lossy(&wire_a);
+  assert!(
+    saw_abort_a,
+    "batch update store loss must send ( abort-edit ( ) ) , got: {wire_a_str:?}"
+  );
+  assert!(
+    !wire_a_str.contains("( failure"),
+    "batch update must wait for client edit reply before sending ( failure ( ( 160004 ... ) ) ) (RST hazard!), got: {wire_a_str:?}"
+  );
+  s_batch
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("client edit reply to batch abort-edit");
+  let mut tail_a = Vec::new();
+  s_batch
+    .stream
+    .read_to_end(&mut tail_a)
+    .expect("clean EOF after E160004 (no TCP RST)");
+  let tail_a_str = String::from_utf8_lossy(&tail_a);
+  assert!(
+    tail_a_str.contains("( failure ( ( 160004 "),
+    "batch update must deliver E160004 after client edit reply, got: {tail_a_str:?}"
+  );
+
+  // Case (b): non-batched `switch` hitting `vcs_svn::fetch_piece` store loss mid-edit.
+  let mut s_nonbatch = sign_in(port, &greeting, &url);
+  let switch_cmd = format!(
+    "( switch ( ( 1 ) 0: true {} unknown false false ) ) \
+     ( set-path ( 0: 2 true ( ) infinity ) ) \
+     ( finish-report ( ) ) ",
+    string_item(&url)
+  );
+  s_nonbatch
+    .stream
+    .write_all(switch_cmd.as_bytes())
+    .expect("write non-batch switch");
+  let (wire_b, saw_abort_b) =
+    read_answer(&mut s_nonbatch.stream, (b"( abort-edit ( ) ) ", 1), b") ) ");
+  let wire_b_str = String::from_utf8_lossy(&wire_b);
+  assert!(
+    saw_abort_b,
+    "non-batch switch store loss mid-edit must send ( abort-edit ( ) ) , got: {wire_b_str:?}"
+  );
+  assert!(
+    !wire_b_str.contains("( failure"),
+    "non-batch switch must wait for client edit reply before sending E160004, got: {wire_b_str:?}"
+  );
+  s_nonbatch
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("client edit reply to non-batch abort-edit");
+  let mut tail_b = Vec::new();
+  s_nonbatch
+    .stream
+    .read_to_end(&mut tail_b)
+    .expect("clean EOF after non-batch E160004 (no TCP RST)");
+  let tail_b_str = String::from_utf8_lossy(&tail_b);
+  assert!(
+    tail_b_str.contains("( failure ( ( 160004 "),
+    "non-batch switch must deliver E160004 after client edit reply, got: {tail_b_str:?}"
+  );
+
+  crate::daemon::observe_at(&daemon, LISTENER, move |state| {
+    state.vcs_disk = saved_disk;
+  });
 }

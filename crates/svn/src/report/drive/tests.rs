@@ -2712,3 +2712,227 @@ fn r1_b2_oversized_file_and_zero_budget_fall_back_to_bounded_piece_streaming() {
   );
   assert_eq!(hold_wire, serial_wire, "case (b) wire mismatch");
 }
+
+/// R2 P1-2 red-first test (interleaved `BatchOp::Raw` + 0-byte `File` + large `user_props` cap):
+/// Do run `collect_wire_batch` with `max_bytes = 64 KiB` on a repository containing 12 subdirs
+/// each holding a 16 KiB directory property (`BatchOp::Raw`) and a 0-byte file carrying a 16 KiB
+/// user property (`BatchOp::File`). Expect: EVERY collected batch stays strictly bounded within
+/// `max_bytes` (plus at most one single atomic `Drive::next` call), never letting `flush_raw`
+/// reset `raw_len` or letting large `user_props` accumulate unboundedly in a single batch, while
+/// matching serial wire output byte-for-byte.
+#[test]
+fn r2_p1_2_batch_bounds_interleaved_raw_and_large_user_props() {
+  let capabilities = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let big_prop = "P".repeat(16 * 1024);
+  let mut hist = String::from(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n",
+  );
+  for idx in 0..12usize {
+    hist.push_str(&format!(
+      "mkdir trunk/d{idx:02}\n\
+       propset dir:blob {big_prop} trunk/d{idx:02}\n\
+       put trunk/d{idx:02}/empty.txt \n\
+       propset file:blob {big_prop} trunk/d{idx:02}/empty.txt\n"
+    ));
+  }
+  let (index, green) = green::repository_from(&hist);
+  let whole = WholeGreen(&green);
+  let locks = LockTable::new();
+  let anonymous = rules_of(None);
+  let sources = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&anonymous),
+  };
+  let mut report = trunk_report(1, 1, false);
+  report.target_info.start_empty = true;
+  let encoding = (Version::Zero, Compression::Stored);
+
+  let mut serial_drive = Drive::new(report.clone(), b"uuid-r2-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let serial_wire = run_serial_wire(&mut serial_drive, &sources, &capabilities, encoding);
+
+  let max_bytes = 64 * 1024u64;
+  // One atomic `change-dir-prop` is ~16 KiB + small framing; total batch wire must stay strictly
+  // below `max_bytes + 24 KiB` (never accumulating 12 * 32 KiB = 384 KiB in a single batch).
+  let max_allowed_batch_wire = usize::try_from(max_bytes).unwrap() + 24 * 1024;
+  let mut drive = Drive::new(report, b"uuid-r2-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let mut encoder = RaSvnDriveEncoder::new(&capabilities, MOST_OPEN, encoding);
+  let mut wire = Vec::new();
+  let mut max_seen_wire = 0usize;
+  let mut batch_count = 0usize;
+  loop {
+    let batch = drive
+      .collect_wire_batch(&mut encoder, &sources, (64, max_bytes), || false)
+      .unwrap();
+    batch_count += 1;
+    let prepared: Vec<PreparedBatchOp> = batch
+      .ops
+      .into_iter()
+      .map(|op| match op {
+        BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+        BatchOp::File(spec) => {
+          let text = spec
+            .text_identity
+            .as_ref()
+            .map(|id| green.texts[id].clone())
+            .unwrap_or_default();
+          PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+        }
+      })
+      .collect();
+    let encoded = encode_batch_ops_wire(&prepared).unwrap();
+    max_seen_wire = max_seen_wire.max(encoded.len());
+    assert!(
+      encoded.len() <= max_allowed_batch_wire,
+      "batch {batch_count} encoded {} B exceeding bound {} B (max_bytes={max_bytes})",
+      encoded.len(),
+      max_allowed_batch_wire
+    );
+    wire.extend_from_slice(&encoded);
+    if batch.closed_edit || batch.aborted.is_some() {
+      break;
+    }
+    assert!(batch_count < 1000, "collect_wire_batch failed to terminate");
+  }
+  assert!(
+    batch_count >= 5,
+    "expected >= 5 bounded batches across ~384 KiB of interleaved Raw + user_props, got {batch_count} (max_seen={max_seen_wire})"
+  );
+  assert_eq!(
+    wire, serial_wire,
+    "interleaved Raw + user_props wire parity"
+  );
+}
+
+/// R2 P1-2 test (`BatchFileSpec::wire_size_bound` exact upper bound & zero reallocation): Do
+/// encode multi-window (> 256 KiB) + large `user_props` (64 KiB) + long `committed_date` /
+/// `last_author` + `BatchFileKind::Open { base_md5: Some(..) }` files via both
+/// `encode_batch_ops_wire` and `encode_batch_chunk_wire`. Expect: `wire_size_bound() >= encoded.len()`
+/// for every file, `encode_batch_ops_wire` and `encode_batch_chunk_wire` produce identical bytes,
+/// and `out.capacity()` stays within `wire_size_bound()` (zero hidden reallocation past `try_reserve`).
+#[test]
+fn r2_p1_2_wire_size_bound_never_underestimates_multi_window_and_user_props() {
+  let multi_window_text = vec![b'Z'; 260_000];
+  let id_multi = *blake3::hash(&multi_window_text).as_bytes();
+  let big_prop_val = vec![b'V'; 64 * 1024];
+  let cases = [
+    (
+      "add_multi_window_and_large_user_props",
+      BatchFileSpec {
+        parent_token_id: 9_999,
+        file_token_id: 123_456,
+        editor_path: "deep/nested/path/multi.bin".to_owned(),
+        target_path: "/trunk/deep/nested/path/multi.bin".to_owned(),
+        kind: BatchFileKind::Add,
+        committed_rev: 987_654,
+        committed_date: Some(Some(b"2026-12-09T10:30:00.123456Z".to_vec())),
+        last_author: Some(Some(
+          b"a-very-long-author-name-exceeding-normal-assumptions".to_vec(),
+        )),
+        uuid: b"00000000-0000-4000-8000-000000001234".to_vec(),
+        user_props: vec![
+          ("custom:big".to_owned(), Some(big_prop_val.clone())),
+          ("custom:del".to_owned(), None),
+          ("svn:executable".to_owned(), Some(b"*".to_vec())),
+        ],
+        text_identity: Some(id_multi),
+        text_size: u64::try_from(multi_window_text.len()).unwrap(),
+        md5: [0xABu8; 16],
+        text_deltas: true,
+      },
+      multi_window_text.clone(),
+    ),
+    (
+      "open_base_md5_no_text_deltas",
+      BatchFileSpec {
+        parent_token_id: 0,
+        file_token_id: 1,
+        editor_path: "open.txt".to_owned(),
+        target_path: "/vault/open.txt".to_owned(),
+        kind: BatchFileKind::Open {
+          base_rev: 42,
+          base_md5: Some([0x11u8; 16]),
+          send_text: true,
+        },
+        committed_rev: 43,
+        committed_date: Some(None),
+        last_author: Some(None),
+        uuid: b"00000000-0000-4000-8000-000000001234".to_vec(),
+        user_props: vec![("k".to_owned(), Some(big_prop_val))],
+        text_identity: None,
+        text_size: 0,
+        md5: [0x22u8; 16],
+        text_deltas: false,
+      },
+      Vec::new(),
+    ),
+    (
+      "open_props_only_send_text_false",
+      BatchFileSpec {
+        parent_token_id: 3,
+        file_token_id: 4,
+        editor_path: "props.txt".to_owned(),
+        target_path: "/trunk/props.txt".to_owned(),
+        kind: BatchFileKind::Open {
+          base_rev: 1,
+          base_md5: None,
+          send_text: false,
+        },
+        committed_rev: 2,
+        committed_date: None,
+        last_author: None,
+        uuid: b"00000000-0000-4000-8000-000000001234".to_vec(),
+        user_props: vec![("p".to_owned(), Some(b"val".to_vec()))],
+        text_identity: None,
+        text_size: 0,
+        md5: [0x33u8; 16],
+        text_deltas: true,
+      },
+      Vec::new(),
+    ),
+  ];
+
+  let mut texts = BTreeMap::new();
+  texts.insert(id_multi, multi_window_text);
+  for (label, spec, text) in cases {
+    let bound = usize::try_from(spec.wire_size_bound()).unwrap();
+    let mut single_out = Vec::with_capacity(bound);
+    let ptr_before = single_out.as_ptr();
+    batch::encode_batch_file_with_text(&spec, &text, &mut single_out).unwrap();
+    assert!(
+      bound >= single_out.len(),
+      "{label}: wire_size_bound ({bound}) underestimated actual encoded bytes ({})",
+      single_out.len()
+    );
+    assert_eq!(
+      single_out.as_ptr(),
+      ptr_before,
+      "{label}: encode_batch_file_with_text reallocated past wire_size_bound ({bound})"
+    );
+
+    let from_prepared =
+      encode_batch_ops_wire(&[PreparedBatchOp::File(Box::new(BatchFileWireInput {
+        spec: spec.clone(),
+        text,
+      }))])
+      .unwrap();
+    let from_chunk =
+      batch::encode_batch_chunk_wire(&[BatchOp::File(Box::new(spec))], &texts).unwrap();
+    assert_eq!(from_prepared, single_out, "{label}: PreparedBatchOp parity");
+    assert_eq!(from_chunk, single_out, "{label}: BatchOp chunk parity");
+  }
+}
