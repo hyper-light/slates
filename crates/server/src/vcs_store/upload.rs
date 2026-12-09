@@ -264,6 +264,23 @@ impl StoreLender for ShardStores {
     let _ = crate::state::with_state_counted(|state| learn_link(state, taught));
   }
 
+  fn paced_remote(&mut self, owner_shard: u16, taught: (u64, u64)) -> bool {
+    if taught.1 == 0 {
+      return true;
+    }
+    let task = slates_rt::task::SpawnRequest::new(
+      Box::pin(async move {
+        let _ = crate::state::with_state_counted(|state| learn_link(state, taught));
+      }),
+      None,
+    );
+    slates_rt::registry::send_control(
+      owner_shard,
+      slates_rt::control::Control::Spawn(Box::new(task)),
+    )
+    .is_ok()
+  }
+
   fn cold_exchange(&self) -> Option<Exchange> {
     crate::state::with_state(|state| Exchange::cold(state.config.git_rates))
   }
@@ -753,6 +770,25 @@ impl PackPrefetch {
     .await;
   }
 
+  /// Event-driven test helper awaiting until every `InFlight` prefetch slot transitions to `Ready`
+  /// or `Failed` (zero sleeps).
+  #[cfg(test)]
+  pub(crate) async fn wait_in_flight_for_test(&mut self) {
+    core::future::poll_fn(|cx| {
+      self.poll_nonblocking(cx);
+      if self
+        .slots
+        .iter()
+        .any(|slot| matches!(slot.state, PrefetchSlotState::InFlight(_)))
+      {
+        core::task::Poll::Pending
+      } else {
+        core::task::Poll::Ready(())
+      }
+    })
+    .await;
+  }
+
   fn find_slot(&self, pack: slates_vcs::ContentId, index: u64) -> Option<usize> {
     self
       .slots
@@ -1115,6 +1151,18 @@ fn direct_cursor_covered(
         .is_some_and(|next_idx| next_idx > cursor_idx))
 }
 
+/// Whether `cursor_idx` is already queued in `pack`, resident in `ContentStore`, or scheduled in
+/// `prefetch` after `ensure_layout` + `enqueue_direct_windows`.
+fn direct_cursor_ready_or_scheduled(
+  pack: &Streamed,
+  prefetch: &PackPrefetch,
+  (pack_id, total_len, window_bytes, cursor_idx): (slates_vcs::ContentId, u64, usize, u64),
+) -> bool {
+  pack.has_direct_window(cursor_idx)
+    || prefetch.is_direct_window_resident(pack_id, total_len, window_bytes, cursor_idx)
+    || prefetch.find_slot(pack_id, cursor_idx).is_some()
+}
+
 /// Handles `depth == 0` in [`prepare_direct_pack_turn`]: drains any already-`Ready` (or `Failed`)
 /// slot at `cursor_idx`, releases all remaining speculative `slots` and `layout` back to
 /// `ShardBudget`, and falls back to `read_ahead` only if `cursor_idx` was neither supplied nor
@@ -1191,6 +1239,15 @@ async fn prepare_direct_pack_turn(
     |idx| pack.has_direct_window(idx),
     false,
   );
+  if !direct_cursor_ready_or_scheduled(
+    pack,
+    prefetch,
+    (cursor.pack, cursor.len, window_bytes, cursor_idx),
+  ) {
+    prepare_direct_pack_depth_zero(pack, resident, prefetch, cursor, (window_bytes, cursor_idx))
+      .await;
+    return;
+  }
   let want = usize::try_from(LOOK_AHEAD_WINDOWS)
     .unwrap_or(1)
     .max(1)
@@ -1361,6 +1418,9 @@ async fn prepare_path_b_turn(
   all.extend(needed);
   let plans = plan_ahead_batch(all, resident);
   if plans.is_empty() {
+    if shard_prefetch_params(prefetch.slots_charged_bytes()).is_some_and(|(_, depth)| depth == 0) {
+      prefetch.release_speculative();
+    }
     note_peak(resident);
     return;
   }
@@ -1379,6 +1439,22 @@ async fn prepare_path_b_turn(
 type BroughtResult =
   Result<Option<super::read_through::BroughtWindow>, super::read_through::ReadThroughRefused>;
 
+/// Prunes speculative `prefetch.slots` (and any cached `layout`) not needed by any `away` plan in
+/// `plans`, releasing their `ShardBudget` before launching `PathBSource::Fallback` or when
+/// `depth == 0` so Path B matches Path A's `depth == 0` budget hygiene.
+fn prune_unused_path_b_prefetch(prefetch: &mut PackPrefetch, plans: &[AheadPlan], step: u64) {
+  if let Some(layout) = prefetch.layout.take() {
+    prefetch.release(layout.charged);
+  }
+  prefetch.prune_where(|slot| {
+    plans.iter().any(|plan| {
+      plan.away
+        && plan.waited.pack == slot.pack
+        && plan.waited.offset.checked_div(step).unwrap_or(0) == slot.index
+    })
+  });
+}
+
 /// Awaits all planned Path B windows (reusing in-flight/ready [`PackPrefetch`] slots while driving
 /// background prefetch slots concurrently) and installs them into `ContentStore` and `resident`.
 async fn await_path_b_batch(
@@ -1396,6 +1472,20 @@ async fn await_path_b_batch(
   })
   .flatten()
   .unwrap_or(1);
+  let needs_fallback = plans.iter().any(|plan| {
+    plan.away
+      && prefetch
+        .find_slot(
+          plan.waited.pack,
+          plan.waited.offset.checked_div(step).unwrap_or(0),
+        )
+        .is_none()
+  });
+  let depth_zero =
+    shard_prefetch_params(prefetch.slots_charged_bytes()).is_some_and(|(_, depth)| depth == 0);
+  if needs_fallback || depth_zero {
+    prune_unused_path_b_prefetch(prefetch, &plans, step);
+  }
   let mut sources: Vec<PathBSource> = plans
     .iter()
     .map(|plan| {
@@ -1663,6 +1753,7 @@ async fn kick_path_b_prefetch(
     return;
   };
   if depth == 0 {
+    prefetch.release_speculative();
     return;
   }
   let ask = depth.saturating_add(usize::try_from(LOOK_AHEAD_WINDOWS).unwrap_or(2));
@@ -3065,7 +3156,7 @@ pub(super) fn exchange(state: &ShardState) -> Exchange {
 /// Format: the bytes sent past a link's first wait before its price is learned (A-859 part A): a MiB, past a socket
 /// send buffer's few hundred KiB (macOS's 128 KiB default, Linux's autotuned up to 4 MiB), so the price rests on
 /// writes the peer paced rather than on a few that happened to meet a full buffer.
-const LINK_LEARNED_FROM: u64 = 1 << 20;
+pub(crate) const LINK_LEARNED_FROM: u64 = 1 << 20;
 
 /// Derived: Linux TCP send-buffer autotuning ceiling (`net.ipv4.tcp_wmem` default max = 4 MiB,
 /// matching the OS send-buffer bound cited on [`LINK_LEARNED_FROM`], R3). Unblocked socket writes
@@ -4638,5 +4729,404 @@ pub(crate) mod w12d_tests {
       mid_fetch_released,
       "transient depth==0 resident pins must be released mid-fetch once depth>0 resumes"
     );
+  }
+
+  /// W12-D R3 P3 #1 (red-first): when `ShardBudget::admittable()` is in
+  /// `[per_slot, per_slot + layout_bytes)`, `shard_prefetch_params` yields `depth == 1`, then
+  /// `ensure_layout` charges `layout_bytes` leaving `< per_slot` so `enqueue_direct_windows`
+  /// cannot enqueue `cursor_idx`. `prepare_direct_pack_turn` must immediately fall back to
+  /// `prepare_direct_pack_depth_zero` (releasing `layout` and bringing back `cursor_idx` via
+  /// `read_ahead`) instead of leaving `cursor_idx` starved `Away`.
+  #[test]
+  fn r3_p3_1_ensure_layout_budget_edge_falls_back_to_depth_zero_without_starving_cursor() {
+    let (_dir, daemon, repo_id, _commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-r3-p3-1", 24, 100_000);
+    let win0 = win_ids[0];
+    let pack_len = u64::try_from(expected_pack.len()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let task = slates_rt::futures::spawn(async move {
+        // Construct a fresh DirectPack `Streamed` at offset 0 and tighten `admittable` to EXACTLY
+        // `per_slot` so `depth == 1` yet `ensure_layout` drops room below `per_slot`!
+        let mut streamed = ShardStores
+          .lend_objects(repo_id, |served, packs| {
+            let empty = slates_git::positions::Positions::new();
+            let plan = PackPlan {
+              runs: &[],
+              objects: &empty,
+              held: None,
+              filter: None,
+              thin: false,
+              ofs_delta: true,
+              shallow_snapshot: false,
+              direct_pack: Some((pack_root, pack_len)),
+              whole_repo_filtered: false,
+            };
+            let mut admission = Admission::new(u64::MAX);
+            packs.begin(served, &plan, &mut admission).expect("begin")
+          })
+          .expect("streamed");
+        let drain_hold = crate::state::with_state(|s| {
+          let wb = s.vcs_stores.content().unwrap().window();
+          let win_u64 = to_u64(wb);
+          let per_slot = win_u64.saturating_add(read_through::piece_pipeline_bytes(win_u64, wb));
+          let avail = s.store.admittable();
+          let take = avail.saturating_sub(per_slot);
+          assert!(s.store.grow(take).is_ok());
+          take
+        })
+        .unwrap();
+        let _ = crate::state::with_state(|s| crate::vcs_store::let_go_read(s, &win0));
+        let ahead_before =
+          crate::state::with_state(|s| s.refusals.get(AHEAD_BROUGHT).copied().unwrap_or(0))
+            .unwrap();
+        let mut resident = crate::vcs_http::git::upload::Resident::new();
+        let mut prefetch = PackPrefetch::default();
+        let cursor = streamed.direct_pack_cursor().expect("direct pack cursor");
+        prepare_direct_pack_turn(&mut streamed, &mut resident, &mut prefetch, cursor).await;
+        let win0_resident =
+          crate::state::with_state(|s| !s.vcs_stores.content().unwrap().is_away(&win0)).unwrap();
+        let ahead_after =
+          crate::state::with_state(|s| s.refusals.get(AHEAD_BROUGHT).copied().unwrap_or(0))
+            .unwrap();
+        let layout_held = prefetch.layout.is_some();
+        let prefetch_charged = prefetch.charged_bytes;
+        let has_direct = streamed.has_direct_window(0);
+        drop(prefetch);
+        let _ = crate::state::with_state(|s| {
+          let_go_behind(s, &mut resident, None);
+          s.store
+            .budget
+            .release(slates_mem::budget::Reservation { bytes: drain_hold });
+        });
+        let _ = tx.send((
+          win0_resident,
+          has_direct,
+          ahead_after.saturating_sub(ahead_before),
+          layout_held,
+          prefetch_charged,
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (win0_resident, has_direct, ahead_delta, layout_held, prefetch_charged) =
+      rx.recv().expect("p3 #1 finished");
+    daemon.stop();
+    assert!(
+      win0_resident || has_direct,
+      "cursor_idx 0 must be satisfied immediately on [per_slot, per_slot + layout_bytes) edge"
+    );
+    assert!(
+      ahead_delta > 0,
+      "depth==0 fallback must run read_ahead (AHEAD_BROUGHT delta > 0), got {ahead_delta}"
+    );
+    assert!(
+      !layout_held && prefetch_charged == 0,
+      "depth==0 fallback must release layout and prefetch budget: layout={layout_held}, charged={prefetch_charged}"
+    );
+  }
+
+  /// W12-D R3 P3 #2 (red-first): Path B `prepare_path_b_turn` / `await_path_b_batch` must prune
+  /// unused speculative `prefetch.slots` BEFORE launching `PathBSource::Fallback` (and when
+  /// `depth == 0`) so speculative prefetch buffers never cause self-inflicted `OverBudget` /
+  /// `RESIDENT_REFUSED` on fallback `bring_back_window_within`.
+  #[test]
+  fn r3_p3_2_path_b_releases_unused_speculative_slots_before_fallback() {
+    let (_dir, daemon, repo_id, _commit_id, expected_pack, win_ids) =
+      setup_away_pack_daemon("w12d-r3-p3-2", 24, 100_000);
+    assert!(win_ids.len() >= 4);
+    let win0 = win_ids[0];
+    let pack_len = u64::try_from(expected_pack.len()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let pack_root = state
+        .vcs_stores
+        .git_ref(repo_id)
+        .and_then(|(_, g)| g.repository.single_pack().map(|(id, _)| id))
+        .expect("single pack");
+      let task = slates_rt::futures::spawn(async move {
+        let window_bytes =
+          crate::state::with_state(|s| s.vcs_stores.content().unwrap().window()).unwrap();
+        let win_u64 = to_u64(window_bytes);
+        let mut prefetch = PackPrefetch::default();
+        // Enqueue speculative Path B slots for Windows 2 & 3 and wait for them to become Ready
+        // (holding 2 * window_bytes of ShardBudget).
+        for idx in [2_u64, 3_u64] {
+          let spec = crate::state::with_state(|s| {
+            read_through::away_window_spec(
+              s,
+              slates_git::store::packed::Waited {
+                pack: pack_root,
+                len: pack_len,
+                offset: idx.saturating_mul(win_u64),
+              },
+            )
+            .ok()
+            .flatten()
+          })
+          .flatten()
+          .expect("away spec");
+          assert!(prefetch.enqueue_spec(spec, true));
+        }
+        // Wait for speculative slots 2 & 3 to finish to Ready (~512 KiB held in prefetch).
+        prefetch.wait_in_flight_for_test().await;
+        assert_eq!(prefetch.slots.len(), 2);
+        // Drain remaining ShardBudget to 0 so `bring_back_window_within` for Window 0 can ONLY
+        // fit in ContentStore if Path B prunes unused speculative slots 2 & 3 BEFORE fallback!
+        let drain_hold = crate::state::with_state(|s| {
+          let avail = s.store.admittable();
+          assert!(avail > 0);
+          assert!(s.store.grow(avail).is_ok());
+          avail
+        })
+        .unwrap();
+        let refused_before =
+          crate::state::with_state(|s| s.refusals.get(RESIDENT_REFUSED).copied().unwrap_or(0))
+            .unwrap();
+        let ahead_before =
+          crate::state::with_state(|s| s.refusals.get(AHEAD_BROUGHT).copied().unwrap_or(0))
+            .unwrap();
+        let mut resident = crate::vcs_http::git::upload::Resident::new();
+        let reads = crate::vcs_http::git::upload::PackReads {
+          next: Some(slates_git::store::packed::Waited {
+            pack: pack_root,
+            len: pack_len,
+            offset: 0,
+          }),
+          stopped: None,
+        };
+        prepare_path_b_turn(reads, &mut resident, &mut prefetch).await;
+        let win0_resident =
+          crate::state::with_state(|s| !s.vcs_stores.content().unwrap().is_away(&win0)).unwrap();
+        let refused_delta = crate::state::with_state(|s| {
+          s.refusals
+            .get(RESIDENT_REFUSED)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(refused_before)
+        })
+        .unwrap();
+        let ahead_delta = crate::state::with_state(|s| {
+          s.refusals
+            .get(AHEAD_BROUGHT)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(ahead_before)
+        })
+        .unwrap();
+        let slots_left = prefetch.slots.len();
+        let charged_left = prefetch.charged_bytes;
+        drop(prefetch);
+        let _ = crate::state::with_state(|s| {
+          let_go_behind(s, &mut resident, None);
+          s.store
+            .budget
+            .release(slates_mem::budget::Reservation { bytes: drain_hold });
+        });
+        let _ = tx.send((
+          win0_resident,
+          refused_delta,
+          ahead_delta,
+          slots_left,
+          charged_left,
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (win0_resident, refused_delta, ahead_delta, slots_left, charged_left) =
+      rx.recv().expect("p3 #2 finished");
+    daemon.stop();
+    assert_eq!(
+      slots_left, 0,
+      "unused speculative slots must be pruned before Path B fallback"
+    );
+    assert_eq!(
+      charged_left, 0,
+      "unused speculative budget must be released before Path B fallback"
+    );
+    assert_eq!(
+      refused_delta, 0,
+      "Path B fallback must not fail with self-inflicted OverBudget/RESIDENT_REFUSED"
+    );
+    assert!(
+      win0_resident && ahead_delta > 0,
+      "Path B fallback must bring back Window 0 cleanly: resident={win0_resident}, ahead={ahead_delta}"
+    );
+  }
+
+  fn shard_link_learned() -> u64 {
+    crate::state::with_state(|s| s.refusals.get(LINK_LEARNED).copied().unwrap_or(0)).unwrap_or(0)
+  }
+
+  async fn wait_link_learned_at_least(target: u64) -> u64 {
+    for _ in 0..8 {
+      let now = shard_link_learned();
+      if now >= target {
+        return now;
+      }
+      slates_rt::futures::yield_now().await;
+    }
+    shard_link_learned()
+  }
+
+  async fn run_remote_upload_with_writes(
+    services: &mut UploadServices<ShardStores>,
+    owner_shard: u16,
+    start: &Start<'_>,
+    req: &[u8],
+    writes: &[(usize, Sent)],
+  ) -> Vec<u8> {
+    use crate::vcs_http::Exchange as HttpExchange;
+    let mut ex = services.start_remote(owner_shard, start).unwrap();
+    ex.run_body_bytes(req).await.unwrap();
+    ex.run_body_end().await.unwrap();
+    let mut wire = Vec::new();
+    while ex.run_reply(&mut wire).await.unwrap() {}
+    for &(count, sent) in writes {
+      for _ in 0..count {
+        HttpExchange::sent(&mut ex, sent);
+      }
+    }
+    drop(ex);
+    wire
+  }
+
+  /// W12-D shallow regression fix (red-first): non-owner `start_remote` (`CachedReply::Remote`)
+  /// and `EdgeCache` pack hits (`CachedReply::Pack`) must propagate link-price observations to
+  /// `owner_shard`'s `git_link` (preserving A-859 WAN safety and ignoring `advertise` / `ls-refs`),
+  /// so a subsequent `git_clone_shallow` on loopback never runs against `Exchange::cold`.
+  #[test]
+  fn remote_and_cached_pack_uploads_teach_owner_link_price_wan_safely() {
+    let (_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_daemon("w12d-remote-link", 6, 4_096);
+    let req = v2_fetch_req(commit_id, true);
+    let mut ls_refs_req = Vec::new();
+    pktline::write(Packet::Data(b"command=ls-refs\n"), &mut ls_refs_req).unwrap();
+    pktline::write(Packet::Delim, &mut ls_refs_req).unwrap();
+    pktline::write(Packet::Flush, &mut ls_refs_req).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let owner_shard = state.shard;
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .unwrap();
+      let _ = ShardStores.publish_ref_snapshot(repo_id);
+      let task = slates_rt::futures::spawn(async move {
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let owner = crate::git_push::tests::owner();
+        let start_post = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+        };
+        let waited_fast = Sent {
+          bytes: 64 << 10,
+          ns: 65_000,
+          waited: true,
+        };
+        let unblocked_fast = Sent {
+          bytes: 64 << 10,
+          ns: 2_000,
+          waited: false,
+        };
+        let _ = run_remote_upload_with_writes(
+          &mut services,
+          owner_shard,
+          &start_post,
+          &ls_refs_req,
+          &[(
+            1,
+            Sent {
+              bytes: 2 << 20,
+              ns: 500_000_000,
+              waited: true,
+            },
+          )],
+        )
+        .await;
+        slates_rt::futures::yield_now().await;
+        let after_ls_refs = shard_link_learned();
+        let rem_wire = run_remote_upload_with_writes(
+          &mut services,
+          owner_shard,
+          &start_post,
+          &req,
+          &[(32, waited_fast)],
+        )
+        .await;
+        let after_remote = wait_link_learned_at_least(2 << 20).await;
+        let exchange =
+          crate::state::with_state(|s| s.vcs_stores.git_link.exchange(s.config.git_rates)).unwrap();
+        let _ = run_remote_upload_with_writes(
+          &mut services,
+          owner_shard,
+          &start_post,
+          &req,
+          &[(32, unblocked_fast)],
+        )
+        .await;
+        slates_rt::futures::yield_now().await;
+        let after_unblocked = shard_link_learned();
+        let hit_wire = run_remote_upload_with_writes(
+          &mut services,
+          owner_shard,
+          &start_post,
+          &req,
+          &[(32, waited_fast)],
+        )
+        .await;
+        let after_pack = wait_link_learned_at_least(after_remote.saturating_add(2 << 20)).await;
+        let _ = tx.send((
+          after_ls_refs,
+          after_remote,
+          exchange,
+          after_unblocked,
+          after_pack,
+          extract_v2_pack(&rem_wire),
+          extract_v2_pack(&hit_wire),
+        ));
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let (after_ls_refs, after_remote, exchange, after_unblocked, after_pack, rem_pack, hit_pack) =
+      rx.recv().expect("remote link test finished");
+    daemon.stop();
+    assert_eq!((rem_pack, hit_pack), (expected_pack.clone(), expected_pack));
+    assert_eq!(after_ls_refs, 0, "ls-refs must never teach LinkPrice");
+    assert!(
+      after_remote >= (2 << 20),
+      "remote fetch taught {after_remote}"
+    );
+    let exch = exchange.expect("owner_shard LinkPrice warmed past LINK_LEARNED_FROM");
+    assert_eq!(
+      trained_blob_levels().level(
+        Kind::Blob,
+        Exchange {
+          ns: exch.ns,
+          bytes: exch.bytes,
+          rates: TEST_RATES,
+        }
+      ),
+      Some(0)
+    );
+    assert_eq!(
+      after_unblocked, after_remote,
+      "unblocked <= 4 MiB teaches 0"
+    );
+    assert!(after_pack >= after_remote.saturating_add(2 << 20));
   }
 }

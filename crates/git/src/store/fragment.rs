@@ -309,47 +309,77 @@ struct Recent {
   depth: u64,
 }
 
-/// Aggregates representative bytes per object [`Kind`] up to [`DEFLATE_WINDOW_BYTES`] (32 KiB)
+/// Buffered individual object samples for one [`Kind`], keeping object boundaries intact so zlib
+/// sampling deflates each object in its own independent stream without cross-object LZ77 bias.
+#[derive(Default)]
+struct KindSample {
+  bytes: Vec<u8>,
+  lens: Vec<u16>,
+}
+
+impl KindSample {
+  fn held_bytes(&self) -> u64 {
+    let data = to_u64(self.bytes.capacity());
+    let meta = to_u64(self.lens.capacity()).saturating_mul(to_u64(core::mem::size_of::<u16>()));
+    data.saturating_add(meta)
+  }
+}
+
+/// Aggregates individual object samples per [`Kind`] up to [`DEFLATE_WINDOW_BYTES`] (32 KiB)
 /// before sampling zlib levels `0..LEVELS` into [`Levels`], preventing one tiny or incompressible
-/// initial object from locking in a distorted compression level for the repository.
+/// initial object from locking in a distorted compression level while matching real per-object
+/// packfile deflate framing 1:1.
 #[derive(Default)]
 pub(crate) struct LevelSampler {
-  buffers: BTreeMap<Kind, Vec<u8>>,
+  buffers: BTreeMap<Kind, KindSample>,
 }
 
 impl LevelSampler {
-  /// Appends up to the remaining capacity toward `cap.min(DEFLATE_WINDOW_BYTES)` from `sample`
-  /// for `kind`; returns `true` once the accumulated sample reaches that cap.
+  /// Records up to the remaining capacity toward `cap.min(DEFLATE_WINDOW_BYTES)` from `sample`
+  /// as an independent object slice for `kind`; returns `true` once accumulated bytes reach `cap`.
   pub(crate) fn feed_up_to(&mut self, kind: Kind, sample: &[u8], cap: usize) -> bool {
     let cap = cap.clamp(1, DEFLATE_WINDOW_BYTES);
-    let buf = self.buffers.entry(kind).or_default();
-    let room = cap.saturating_sub(buf.len());
+    let entry = self.buffers.entry(kind).or_default();
+    let room = cap.saturating_sub(entry.bytes.len());
     if room > 0 && !sample.is_empty() {
       let take = sample.len().min(room);
-      let needed = buf.len().saturating_add(take);
-      if needed > buf.capacity() {
-        let target = buf.capacity().saturating_mul(2).max(needed).min(cap);
-        buf.reserve_exact(target.saturating_sub(buf.len()));
+      let needed = entry.bytes.len().saturating_add(take);
+      if needed > entry.bytes.capacity() {
+        let target = entry
+          .bytes
+          .capacity()
+          .saturating_mul(2)
+          .max(needed)
+          .min(cap);
+        entry
+          .bytes
+          .reserve_exact(target.saturating_sub(entry.bytes.len()));
       }
       if let Some(prefix) = sample.get(..take) {
-        buf.extend_from_slice(prefix);
+        entry.bytes.extend_from_slice(prefix);
+        if let Ok(len) = u16::try_from(take) {
+          entry.lens.push(len);
+        }
       }
     }
-    buf.len() >= cap
+    entry.bytes.len() >= cap
   }
 
-  /// Borrows the accumulated sample bytes for `kind`, if any.
-  fn bytes(&self, kind: Kind) -> Option<&[u8]> {
-    self.buffers.get(&kind).map(Vec::as_slice)
+  /// Borrows the accumulated per-object sample buffer for `kind`, if non-empty.
+  fn sample_of(&self, kind: Kind) -> Option<&KindSample> {
+    self
+      .buffers
+      .get(&kind)
+      .filter(|entry| !entry.bytes.is_empty())
   }
 
-  /// Total heap capacity currently held by buffered per-kind samples (for A-856 / `Admission`
-  /// accounting).
+  /// Total heap capacity currently held by buffered per-kind samples and object lengths (for
+  /// A-856 / `Admission` accounting).
   pub(crate) fn held_bytes(&self) -> u64 {
     self
       .buffers
       .values()
-      .fold(0_u64, |sum, buf| sum.saturating_add(to_u64(buf.capacity())))
+      .fold(0_u64, |sum, entry| sum.saturating_add(entry.held_bytes()))
   }
 
   /// Drops any buffered sample bytes for `kind`.
@@ -454,9 +484,9 @@ impl Encoder {
     }
   }
 
-  /// Runs exactly ONE zlib trial (`level`) on `kind`'s accumulated sample (clamped to
-  /// `window.min(DEFLATE_WINDOW_BYTES)`), returning either the next trial level or the chosen
-  /// learned level once `level + 1 == LEVELS` (A-718).
+  /// Runs exactly ONE zlib trial (`level`) independently across `kind`'s recorded object slices
+  /// (clamped to `window.min(DEFLATE_WINDOW_BYTES)` total input bytes), returning either the next
+  /// trial level or the chosen learned level once `level + 1 == LEVELS` (A-718).
   pub(crate) fn sample_step(
     &mut self,
     kind: Kind,
@@ -466,9 +496,12 @@ impl Encoder {
     learning: &mut Learning<'_>,
   ) -> Result<LevelChoice, FragmentRefused> {
     let cap = window.clamp(1, DEFLATE_WINDOW_BYTES);
-    let raw = self.sampler.bytes(kind).unwrap_or(fallback);
-    let slice = raw.get(..cap.min(raw.len())).unwrap_or_default();
-    sample_level(kind, slice, level, learning)?;
+    if let Some(entry) = self.sampler.sample_of(kind) {
+      sample_level_objects(kind, entry, (level, cap), learning)?;
+    } else {
+      let slice = fallback.get(..cap.min(fallback.len())).unwrap_or_default();
+      sample_level(kind, slice, level, learning)?;
+    }
     let next = level.saturating_add(1);
     if next < LEVELS {
       return Ok(LevelChoice::Sample { level: next });
@@ -789,6 +822,42 @@ fn sample_level(
   Ok(())
 }
 
+/// Samples `level` independently over each recorded object slice in `entry` up to `cap` total
+/// input bytes, accumulating `(total_in, total_out, deflate_ns)` into `learning.levels` so
+/// cross-object LZ77 matches never inflate modeled compression ratios.
+fn sample_level_objects(
+  kind: Kind,
+  entry: &KindSample,
+  (level, cap): (u32, usize),
+  learning: &mut Learning<'_>,
+) -> Result<(), FragmentRefused> {
+  let mut remaining = cap;
+  let mut offset = 0usize;
+  let mut total_in = 0u64;
+  let mut total_out = 0u64;
+  for &obj_len in &entry.lens {
+    if remaining == 0 {
+      break;
+    }
+    let full = usize::from(obj_len);
+    let take = full.min(remaining);
+    let end = offset.saturating_add(take);
+    let Some(piece) = entry.bytes.get(offset..end) else {
+      break;
+    };
+    let output = deflate(piece, level)?;
+    total_in = total_in.saturating_add(to_u64(piece.len()));
+    total_out = total_out.saturating_add(to_u64(output.len()));
+    offset = offset.saturating_add(full);
+    remaining = remaining.saturating_sub(take);
+  }
+  let ns = learning.exchange.rates.deflate_ns(level, total_in);
+  learning
+    .levels
+    .record(kind, level, (total_in, total_out, ns));
+  Ok(())
+}
+
 fn to_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
@@ -1045,5 +1114,100 @@ mod w12d_sampling_tests {
       input, 4096,
       "Encoder::step with store_window=4096 must sample exactly 4096 B, got {input}"
     );
+  }
+
+  fn assert_identical_incompressible_blobs_no_lz77(slow_wan: Exchange) {
+    let chunk = pseudo_random_bytes(512);
+    let exact_l0 = u64::try_from(deflate(&chunk, 0).unwrap().len()).unwrap() * 64;
+    let exact_l1 = u64::try_from(deflate(&chunk, 1).unwrap().len()).unwrap() * 64;
+    let mut encoder = Encoder::new(true);
+    let mut window = Window::default();
+    let mut levels = Levels::default();
+    let mut learning = Learning {
+      window: &mut window,
+      levels: &mut levels,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let mut sampled_steps = 0u32;
+    for _ in 0..64 {
+      let (_, steps) = run_cooperative_sample(&mut encoder, Kind::Blob, &chunk, &mut learning);
+      sampled_steps = sampled_steps.saturating_add(steps);
+    }
+    assert_eq!(sampled_steps, LEVELS, "exact 1 level trial per step");
+    assert_eq!(encoder.sampler_bytes(), 0, "sampler cleared after sampling");
+    let rec0 = learning.levels.recorded(Kind::Blob, 0).unwrap();
+    let rec1 = learning.levels.recorded(Kind::Blob, 1).unwrap();
+    assert_eq!(
+      (rec0.0, rec0.1),
+      (32_768, exact_l0),
+      "level 0 output must equal 64 independent per-object streams"
+    );
+    assert_eq!(
+      rec1.1, exact_l1,
+      "level 1 output must NOT hallucinate cross-object LZ77 matches across identical blobs"
+    );
+    assert_eq!(
+      learning.levels.level(Kind::Blob, slow_wan),
+      Some(0),
+      "incompressible individual 512 B blobs must pick level 0 even on slow WAN"
+    );
+  }
+
+  fn assert_compressible_blobs_window_clamped(slow_wan: Exchange, fast_loopback: Exchange) {
+    let text_blob: Vec<u8> = sample_source_bytes().into_iter().take(512).collect();
+    let expected_clamped_l1 = deflate(&text_blob, 1).unwrap().len()
+      + deflate(&text_blob, 1).unwrap().len()
+      + deflate(&text_blob[..176], 1).unwrap().len();
+    let mut enc = Encoder::new(true);
+    let mut win = Window::default();
+    let mut lvls = Levels::default();
+    let mut learn = Learning {
+      window: &mut win,
+      levels: &mut lvls,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let mut last_choice = LevelChoice::Ready(0);
+    for _ in 0..64 {
+      last_choice = enc.prepare_level(Kind::Blob, &text_blob, DEFLATE_WINDOW_BYTES, &learn);
+    }
+    assert_eq!(last_choice, LevelChoice::Sample { level: 0 });
+    let mut lvl = 0u32;
+    while let LevelChoice::Sample { level } = enc
+      .sample_step(Kind::Blob, &text_blob, lvl, 1_200, &mut learn)
+      .unwrap()
+    {
+      lvl = level;
+    }
+    let (in_b, out_b, _) = learn.levels.recorded(Kind::Blob, 1).unwrap();
+    assert_eq!(
+      (in_b, out_b),
+      (1_200, u64::try_from(expected_clamped_l1).unwrap()),
+      "window-clamped per-object output must match independent 512+512+176 streams"
+    );
+    assert!(learn.levels.level(Kind::Blob, slow_wan).unwrap() > 0);
+    assert_eq!(learn.levels.level(Kind::Blob, fast_loopback), Some(0));
+  }
+
+  /// Per-object `LevelSampler` oracle (W12-D shallow regression fix): feeding 64 identical
+  /// 512-byte high-entropy blobs (`32 KiB` total) must deflate each object in its own independent
+  /// zlib stream (zero cross-object LZ77 matches), matching `64 * deflate(blob, lvl).len()`
+  /// byte-for-byte and keeping level `0` even on slow WAN. Also verifies per-object exactness on
+  /// compressible blobs and partial-object window clamping (`window = 1200`).
+  #[test]
+  fn per_object_level_sampler_does_not_hallucinate_cross_object_lz77_matches() {
+    let slow_wan = Exchange {
+      ns: 1_000,
+      bytes: 1,
+      rates: TEST_RATES,
+    };
+    let fast_loopback = Exchange {
+      ns: 1,
+      bytes: 10,
+      rates: TEST_RATES,
+    };
+    assert_identical_incompressible_blobs_no_lz77(slow_wan);
+    assert_compressible_blobs_window_clamped(slow_wan, fast_loopback);
   }
 }

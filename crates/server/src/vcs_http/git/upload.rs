@@ -159,6 +159,14 @@ pub(crate) trait StoreLender {
   /// `crate::vcs_store::upload::Pacing`). A lender that learns nothing does nothing.
   fn paced(&mut self, _taught: (u64, u64)) {}
 
+  /// Delivers coalesced link-price observations `(ns, bytes)` learned on a non-owner shard
+  /// (`CachedReply::Remote` or `CachedReply::Pack`) to `owner_shard`'s `LinkPrice` (A-859 /
+  /// W12-D). Returns `false` if the target shard's control channel is transiently full so the
+  /// caller retains the batch for retry.
+  fn paced_remote(&mut self, _owner_shard: u16, _taught: (u64, u64)) -> bool {
+    true
+  }
+
   /// The shard's cold exchange (`Exchange::cold(rates)`) used by [`pace_git_write`] to gate
   /// unblocked wall-clock link-price learning; `None` for non-shard test lenders.
   fn cold_exchange(&self) -> Option<slates_git::store::learn::Exchange> {
@@ -698,6 +706,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       held_since: None,
       room_patience_ns: self.room_patience_ns,
       pacing: crate::vcs_store::upload::Pacing::default(),
+      remote_link: RemoteLinkBatch::default(),
       resident: Resident::new(),
       prefetch: crate::vcs_store::upload::PackPrefetch::default(),
       reading: crate::vcs_store::read_through::Reading::default(),
@@ -708,6 +717,58 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       let _ = upload.try_cached_advertise();
     }
     upload
+  }
+}
+
+/// Coalescing phase for forwarding non-owner shard link-price observations to `owner_shard`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RemoteLinkState {
+  /// First batch not yet flushed; flush once `bytes >= LINK_LEARNED_FROM` so a cold owner shard
+  /// warms immediately after the first 1 MiB crosses the link.
+  #[default]
+  Initial,
+  /// At least one batch delivered; coalesce further updates up to `SO_SNDBUF_CEILING` (4 MiB).
+  Warmed,
+}
+
+/// Coalesced `(ns, bytes)` link-price observations awaiting delivery from a non-owner shard to a
+/// repository's `owner_shard` (`CachedReply::Remote` / `CachedReply::Pack`, A-859 / W12-D).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RemoteLinkBatch {
+  state: RemoteLinkState,
+  ns: u64,
+  bytes: u64,
+}
+
+impl RemoteLinkBatch {
+  fn threshold(self) -> u64 {
+    match self.state {
+      RemoteLinkState::Initial => crate::vcs_store::upload::LINK_LEARNED_FROM,
+      RemoteLinkState::Warmed => crate::vcs_store::upload::SO_SNDBUF_CEILING,
+    }
+  }
+
+  fn record(&mut self, (ns, bytes): (u64, u64)) {
+    self.ns = self.ns.saturating_add(ns);
+    self.bytes = self.bytes.saturating_add(bytes);
+  }
+
+  fn flush_if_ready<L: StoreLender>(&mut self, lender: &mut L, owner_shard: u16) {
+    if self.bytes < self.threshold() {
+      return;
+    }
+    self.flush_final(lender, owner_shard);
+  }
+
+  fn flush_final<L: StoreLender>(&mut self, lender: &mut L, owner_shard: u16) {
+    if self.bytes == 0 {
+      return;
+    }
+    if lender.paced_remote(owner_shard, (self.ns, self.bytes)) {
+      self.ns = 0;
+      self.bytes = 0;
+      self.state = RemoteLinkState::Warmed;
+    }
   }
 }
 
@@ -724,7 +785,10 @@ enum CachedReply {
     chunk_bytes: usize,
   },
   /// Cache-miss request forwarded to the repository's owner shard over a bounded channel.
-  Remote(slates_rt::sync::ChannelReceiver<RemoteReply>),
+  Remote {
+    receiver: slates_rt::sync::ChannelReceiver<RemoteReply>,
+    is_fetch: bool,
+  },
 }
 
 /// One upload-pack exchange: the advertisement, or one request held whole, answered once the body has ended and its
@@ -777,6 +841,8 @@ pub(crate) struct Upload<L: StoreLender> {
   room_patience_ns: u64,
   /// What its answer's writes have taught of its link (A-859 part A).
   pacing: crate::vcs_store::upload::Pacing,
+  /// Coalesced link-price observations forwarded to `remote_owner` when streaming off-owner.
+  remote_link: RemoteLinkBatch,
   /// The windows its answer brought back and has not let go (A-864 piece 3).
   resident: Resident,
   /// Bounded pipelined `Away`-window prefetch queue overlapping `StoreHandle` piece reads with TCP
@@ -807,13 +873,25 @@ impl<L: StoreLender> Exchange for Upload<L> {
     self.fetch_turn = None;
   }
 
-  /// A write of the answer (A-859 part A / W12-D): feeds the unified Git pacing path
-  /// ([`pace_git_write`]); an advertisement's teaches nothing.
+  /// A write of the answer (A-859 part A / W12-D): feeds the unified Git pacing path on live
+  /// owner replies, `EdgeCache` pack streams, and remote forwarded fetches; advertisements and
+  /// metadata (`ls-refs` / `CachedReply::Bytes`) teach nothing.
   fn sent(&mut self, sent: crate::vcs_store::upload::Sent) {
-    if self.advertise || self.answer.is_none() {
+    if !self.teaches_link() {
       return;
     }
-    pace_git_write(&mut self.pacing, &mut self.lender, sent);
+    let Some(taught) = compute_git_paced(&mut self.pacing, &self.lender, sent) else {
+      return;
+    };
+    match self.remote_owner {
+      Some(owner_shard) => {
+        self.remote_link.record(taught);
+        self
+          .remote_link
+          .flush_if_ready(&mut self.lender, owner_shard);
+      }
+      None => self.lender.paced(taught),
+    }
   }
 
   async fn body(&mut self, run: &[u8]) -> Result<(), Failed> {
@@ -1110,9 +1188,24 @@ impl<L: StoreLender> Upload<L> {
     };
   }
 
+  /// Whether completed socket writes on this exchange represent a real Git pack upload whose
+  /// delivery speed should inform the repository owner shard's `LinkPrice`.
+  fn teaches_link(&self) -> bool {
+    if self.advertise {
+      return false;
+    }
+    match &self.cached {
+      CachedReply::None => self.answer.is_some(),
+      CachedReply::Pack { .. } => true,
+      CachedReply::Remote { is_fetch, .. } => *is_fetch,
+      CachedReply::Bytes { .. } => false,
+    }
+  }
+
   /// Forwards a cache-miss request received on a non-owner shard to `owner_shard` over a bounded
   /// cross-shard chunk channel.
   fn forward_to_owner(&mut self, owner_shard: u16) -> Result<(), Failed> {
+    let is_fetch = !self.advertise && fetches(self.version, &self.request);
     let request = std::mem::take(&mut self.request);
     release_request_buffer(
       &mut self.lender,
@@ -1132,7 +1225,7 @@ impl<L: StoreLender> Upload<L> {
       .lender
       .spawn_remote_post(owner_shard, spec)
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-    self.cached = CachedReply::Remote(receiver);
+    self.cached = CachedReply::Remote { receiver, is_fetch };
     Ok(())
   }
 
@@ -1165,7 +1258,7 @@ impl<L: StoreLender> Upload<L> {
         *cursor = cursor.saturating_add(taken);
         Ok(*cursor < guard.len())
       }
-      CachedReply::Remote(receiver) => match receiver.recv().await {
+      CachedReply::Remote { receiver, .. } => match receiver.recv().await {
         Ok(RemoteReply::Chunk(mut bytes, more)) => {
           if out.is_empty() {
             *out = bytes;
@@ -1210,7 +1303,7 @@ impl<L: StoreLender> Upload<L> {
         *cursor = cursor.saturating_add(taken);
         Ok(*cursor < guard.len())
       }
-      CachedReply::Remote(receiver) => match receiver.recv().await {
+      CachedReply::Remote { receiver, .. } => match receiver.recv().await {
         Ok(RemoteReply::Chunk(bytes, more)) => {
           if !bytes.is_empty() {
             emit(&bytes);
@@ -1497,19 +1590,28 @@ pub(crate) fn trim_request_buffer<L: StoreLender>(
   }
 }
 
-/// Unified Git upload-pack link-price pacing path shared by HTTP (`Upload::sent`) and SSH
-/// (`UploadCommand::paced`): uses wall-clock excess pacing against the shard's `Exchange::cold`
-/// when available, falling back to strict `Sent::waited` pacing on non-shard test lenders (A-859).
+/// Computes the link-price `(ns, bytes)` increment taught by one Git upload-pack socket write:
+/// uses wall-clock excess pacing against the shard's `Exchange::cold` when available, falling back
+/// to strict `Sent::waited` pacing on non-shard test lenders (A-859 / W12-D).
+fn compute_git_paced<L: StoreLender>(
+  pacing: &mut crate::vcs_store::upload::Pacing,
+  lender: &L,
+  sent: crate::vcs_store::upload::Sent,
+) -> Option<(u64, u64)> {
+  match lender.cold_exchange() {
+    Some(cold) => pacing.sent_git(sent, slates_rt::futures::now_ns(), cold),
+    None => pacing.sent(sent),
+  }
+}
+
+/// Unified Git upload-pack link-price pacing path shared by local HTTP (`Upload::sent`) and SSH
+/// (`UploadCommand::paced`).
 pub(crate) fn pace_git_write<L: StoreLender>(
   pacing: &mut crate::vcs_store::upload::Pacing,
   lender: &mut L,
   sent: crate::vcs_store::upload::Sent,
 ) {
-  let taught = match lender.cold_exchange() {
-    Some(cold) => pacing.sent_git(sent, slates_rt::futures::now_ns(), cold),
-    None => pacing.sent(sent),
-  };
-  if let Some(taught) = taught {
+  if let Some(taught) = compute_git_paced(pacing, lender, sent) {
     lender.paced(taught);
   }
 }
@@ -1529,6 +1631,9 @@ pub(crate) fn release_request_buffer<L: StoreLender>(
 
 impl<L: StoreLender> Drop for Upload<L> {
   fn drop(&mut self) {
+    if let Some(owner_shard) = self.remote_owner {
+      self.remote_link.flush_final(&mut self.lender, owner_shard);
+    }
     self.reading.read();
     self.lender.release_pack_prefetch(&mut self.prefetch);
     release_request_buffer(

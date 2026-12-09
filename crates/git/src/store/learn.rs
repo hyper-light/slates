@@ -13,8 +13,8 @@
 //! - **The level** ([`Levels`]): for each kind of object and each level zlib defines, the bytes
 //!   in, the bytes out and the time, summed over sampled objects; the level is the one whose
 //!   saved bytes most outweigh its time at the exchange (§4.11's cost model). A kind's levels are
-//!   sampled once, after [`LevelSampler`](super::fragment::LevelSampler) aggregates representative
-//!   bytes of that kind up to one deflate window (and each trial is clamped to the content store's
+//!   sampled once, after [`LevelSampler`](super::fragment::LevelSampler) aggregates per-object
+//!   samples of that kind up to one deflate window (and each trial is clamped to the content store's
 //!   window) — deflating provisionally from [`Rates`] beforehand so a single tiny or incompressible
 //!   object cannot lock in a biased level — and each sample's time is the owner's measured rate
 //!   ([`Rates`]), never a clock's, so the level is one function of the bytes and the machine's

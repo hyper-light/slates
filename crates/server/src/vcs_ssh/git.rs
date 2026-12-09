@@ -1336,14 +1336,31 @@ mod w12d_ssh_tests {
         cmd.input(b"0000").unwrap();
         cmd.input_end();
         let mut wire = Vec::new();
+        let (ahead_before, brought_before) = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(crate::vcs_store::upload::AHEAD_BROUGHT),
+            c(read_through::BROUGHT_BACK),
+          )
+        })
+        .unwrap();
         // Drive past Turn 1 (consumes Window 0, supplies Window 1, kicks Windows 2 & 3).
         for _ in 0..3 {
           let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
           assert!(!matches!(next, Next::Exited(_)));
         }
-        // Let StoreOwner complete Windows 2 & 3, then run one more SSH turn so
-        // `kick_direct_pack_prefetch`'s `poll_once()` transitions Windows 2 & 3 to `Ready`.
-        let _ = slates_rt::futures::sleep(30_000_000).await;
+        // Deterministically await completion of in-flight prefetch Windows 2 & 3 (zero sleeps),
+        // then run one more SSH turn before draining budget to `0`.
+        let awaited = slates_rt::futures::within(5_000_000_000, async {
+          if let Some(prefetch) = cmd.prefetch.as_mut() {
+            prefetch.wait_in_flight_for_test().await;
+          }
+        })
+        .await;
+        assert!(
+          matches!(awaited, Ok(Some(()))),
+          "prefetch slots 2 & 3 must finish deterministically"
+        );
         let next = step_ssh_collect(&mut cmd, gone, &mut wire).await;
         assert!(!matches!(next, Next::Exited(_)));
         // Sibling drains ALL remaining `state.store.admittable()` (including pool claimable) to
@@ -1384,11 +1401,13 @@ mod w12d_ssh_tests {
             break code;
           }
         };
-        let resident_refused = crate::state::with_state(|s| {
-          s.refusals
-            .get(crate::vcs_store::upload::RESIDENT_REFUSED)
-            .copied()
-            .unwrap_or(0)
+        let (resident_refused, ahead_delta, brought_delta) = crate::state::with_state(|s| {
+          let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
+          (
+            c(crate::vcs_store::upload::RESIDENT_REFUSED),
+            c(crate::vcs_store::upload::AHEAD_BROUGHT).saturating_sub(ahead_before),
+            c(read_through::BROUGHT_BACK).saturating_sub(brought_before),
+          )
         })
         .unwrap();
         let _ = crate::state::with_state(|s| {
@@ -1396,12 +1415,19 @@ mod w12d_ssh_tests {
             bytes: drain_hold.saturating_add(extra_drain),
           });
         });
-        let _ = tx.send((exit_code, wire, resident_refused));
+        let _ = tx.send((
+          exit_code,
+          wire,
+          resident_refused,
+          ahead_delta,
+          brought_delta,
+        ));
       })
       .unwrap();
       slates_rt::futures::detach(task).unwrap();
     });
-    let (exit_code, wire, resident_refused) = rx.recv().expect("r2 blocker3 finished");
+    let (exit_code, wire, resident_refused, ahead_delta, brought_delta) =
+      rx.recv().expect("r2 blocker3 finished");
     daemon.stop();
     assert_eq!(
       exit_code, 0,
@@ -1410,6 +1436,10 @@ mod w12d_ssh_tests {
     assert_eq!(
       resident_refused, 0,
       "depth==0 fallback must not fail with self-inflicted OverBudget/RESIDENT_REFUSED"
+    );
+    assert!(
+      ahead_delta > 0 && brought_delta > 0,
+      "depth==0 fallback non-vacuity: expected AHEAD_BROUGHT > 0 and BROUGHT_BACK > 0, got ({ahead_delta}, {brought_delta})"
     );
     assert_eq!(
       extract_v2_pack(&wire),
