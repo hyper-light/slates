@@ -3576,22 +3576,47 @@ mod w12_a2_tests {
 
   /// W13-6 hostile-input test on parallel revlog chunk decoding (R4).
   /// Do: build a multi-chunk `PendingDecodeBatch` (> 64 KiB across valid zstd chunks) containing
-  /// (a) a corrupt zstd payload, (b) a real high-expansion 512 KiB zstd zip-bomb, and (c) a
-  /// forged-FCS zstd frame header declaring an impossible 8-byte Frame Content Size > `most`, then
-  /// run `decode_batch_with_workers` on a live 4-worker `BulkPool` AND inline (`workers = 0`).
-  /// Expect: corrupt chunk returns `DecodeRefused::Corrupt`, both zip-bomb and forged-FCS return
-  /// `DecodeRefused::PastAdmission`, total decoded output never exceeds `max_total_bytes`, and
-  /// valid chunks decode identically with zero panic.
-  #[test]
-  fn hostile_corrupt_and_forged_fcs_zip_bomb_refused_in_parallel_decode() {
+  fn feed_seed_want(
+    seed_fixture: &Fixture,
+    producing: &mut slates_hg::serve::session::Producing,
+    want: Want,
+    step: StepCopy,
+  ) -> Option<slates_hg::serve::getbundle::PendingDecodeBatch> {
     use slates_hg::render::StoreWants;
-    use slates_hg::revlog_chunk::{DecodeRefused, chunk};
-    use slates_hg::serve::getbundle::{
-      Answering, Asked, DecodeBudget, DecodeChunkSpec, DecodedOutcome,
-    };
+    use slates_hg::serve::getbundle::DecodeBudget;
+    match want {
+      Want::Rows { logs } => {
+        let found = logs
+          .iter()
+          .map(|(log, nodes)| {
+            nodes
+              .iter()
+              .map(|node| seed_fixture.rows.get(&(log.clone(), *node)).copied())
+              .collect()
+          })
+          .collect();
+        producing.give_rows(found);
+        None
+      }
+      Want::Chunks { places } => {
+        producing.give_chunks_flat(seed_fixture.fetch_flat(&places));
+        producing.take_decode_batch(
+          DecodeBudget {
+            per_chunk_max_bytes: 64 * 1024,
+            batch_total_max_bytes: 1_048_576,
+          },
+          step,
+        )
+      }
+      Want::Texts { .. } => panic!("unexpected Want::Texts"),
+    }
+  }
+
+  fn seed_pending_decode_batch() -> (slates_hg::serve::getbundle::PendingDecodeBatch, StepCopy) {
+    use slates_hg::render::StoreWants;
+    use slates_hg::serve::getbundle::{Answering, Asked};
     use slates_hg::serve::session::Producing;
 
-    // Obtain a real opaque `PendingDecodeBatch` tag from a minimal `Answering` fixture.
     let seed_fixture = Fixture::build(4);
     let mut seed_room = Admission::new(4 << 20);
     let head_hex = encode_hex_node(&seed_fixture.tip).into_bytes();
@@ -3618,37 +3643,11 @@ mod w12_a2_tests {
     let answering = Answering::begin(&view, &asked, &mut seed_room).expect("answering");
     let mut producing = Producing::Bundle(Box::new(answering));
     let mut scratch_out = Vec::new();
-    let mut pending = None;
     for _ in 0..32 {
-      if let Some(want) = StoreWants::wants(&producing).cloned() {
-        match want {
-          Want::Rows { logs } => {
-            let found = logs
-              .iter()
-              .map(|(log, nodes)| {
-                nodes
-                  .iter()
-                  .map(|node| seed_fixture.rows.get(&(log.clone(), *node)).copied())
-                  .collect()
-              })
-              .collect();
-            producing.give_rows(found);
-          }
-          Want::Chunks { places } => {
-            producing.give_chunks_flat(seed_fixture.fetch_flat(&places));
-            if let Some(batch) = producing.take_decode_batch(
-              DecodeBudget {
-                per_chunk_max_bytes: 64 * 1024,
-                batch_total_max_bytes: 1_048_576,
-              },
-              step,
-            ) {
-              pending = Some(batch);
-              break;
-            }
-          }
-          Want::Texts { .. } => panic!("unexpected Want::Texts"),
-        }
+      if let Some(want) = StoreWants::wants(&producing).cloned()
+        && let Some(batch) = feed_seed_want(&seed_fixture, &mut producing, want, step)
+      {
+        return (batch, step);
       }
       if !producing
         .step(&view, &mut seed_room, &mut scratch_out)
@@ -3657,7 +3656,16 @@ mod w12_a2_tests {
         break;
       }
     }
-    let mut batch = pending.expect("seed PendingDecodeBatch");
+    panic!("seed PendingDecodeBatch");
+  }
+
+  fn build_hostile_decode_vectors() -> (
+    Vec<u8>,
+    Vec<u8>,
+    Vec<slates_hg::serve::getbundle::DecodeChunkSpec>,
+  ) {
+    use slates_hg::revlog_chunk::chunk;
+    use slates_hg::serve::getbundle::DecodeChunkSpec;
 
     // Build > 64 KiB of valid stored zstd revlog chunks so `choose_decode_slices` splits across
     // multiple `BulkPool` helpers.
@@ -3706,14 +3714,11 @@ mod w12_a2_tests {
     let mut specs = Vec::new();
     for idx in 0..48_usize {
       let start = u32::try_from(data.len()).unwrap();
-      let payload = if idx == 10 {
-        &corrupt_stored
-      } else if idx == 20 {
-        &bomb_stored
-      } else if idx == 30 {
-        &forged_fcs
-      } else {
-        &valid_stored
+      let payload = match idx {
+        10 => &corrupt_stored,
+        20 => &bomb_stored,
+        30 => &forged_fcs,
+        _ => &valid_stored,
       };
       data.extend_from_slice(payload);
       let end = u32::try_from(data.len()).unwrap();
@@ -3724,6 +3729,22 @@ mod w12_a2_tests {
         most: 64 * 1024,
       });
     }
+    (rng_plain, data, specs)
+  }
+
+  /// (a) a corrupt zstd payload, (b) a real high-expansion 512 KiB zstd zip-bomb, and (c) a
+  /// forged-FCS zstd frame header declaring an impossible 8-byte Frame Content Size > `most`, then
+  /// run `decode_batch_with_workers` on a live 4-worker `BulkPool` AND inline (`workers = 0`).
+  /// Expect: corrupt chunk returns `DecodeRefused::Corrupt`, both zip-bomb and forged-FCS return
+  /// `DecodeRefused::PastAdmission`, total decoded output never exceeds `max_total_bytes`, and
+  /// valid chunks decode identically with zero panic.
+  #[test]
+  fn hostile_corrupt_and_forged_fcs_zip_bomb_refused_in_parallel_decode() {
+    use slates_hg::revlog_chunk::DecodeRefused;
+    use slates_hg::serve::getbundle::DecodedOutcome;
+
+    let (mut batch, step) = seed_pending_decode_batch();
+    let (rng_plain, data, specs) = build_hostile_decode_vectors();
     let max_total = 1_048_576_u64;
     batch.data = data;
     batch.specs = specs;

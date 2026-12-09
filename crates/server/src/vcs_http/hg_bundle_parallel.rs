@@ -74,8 +74,7 @@ const MIN_PARALLEL_ZLIB_SLICE_BYTES: usize = RFC1950_ZLIB_WINDOW_BYTES * ZLIB_WI
 
 /// Derived: minimum compressed bytes per parallel chunk-decode slice (half of Mercurial's 128 KiB
 /// inline revlog window = 64 KiB, avoiding channel dispatch overhead on tiny incremental pulls; R3).
-const MIN_PARALLEL_DECODE_SLICE_BYTES: usize =
-  (slates_hg::revlog_chunk::MAX_INLINE_DATA as usize) / 2;
+const MIN_PARALLEL_DECODE_SLICE_BYTES: u64 = slates_hg::revlog_chunk::MAX_INLINE_DATA / 2;
 
 std::thread_local! {
   /// Thread-local non-vacuity count of revlog chunks decoded across parallel `BulkPool` slices.
@@ -184,13 +183,11 @@ fn choose_decode_slices(
   live_bytes: usize,
   max_total_bytes: u64,
 ) -> usize {
-  if workers <= 1 || live_chunks < 2 || live_bytes < MIN_PARALLEL_DECODE_SLICE_BYTES {
+  let min_slice = usize::try_from(MIN_PARALLEL_DECODE_SLICE_BYTES).unwrap_or(usize::MAX);
+  if workers <= 1 || live_chunks < 2 || live_bytes < min_slice {
     return 1;
   }
-  let by_bytes = live_bytes
-    .checked_div(MIN_PARALLEL_DECODE_SLICE_BYTES)
-    .unwrap_or(1)
-    .max(1);
+  let by_bytes = live_bytes.checked_div(min_slice).unwrap_or(1).max(1);
   let target = workers.min(live_chunks).min(by_bytes);
   let min_slice_cap = max_total_bytes
     .checked_div(u64::try_from(target).unwrap_or(u64::MAX).max(1))

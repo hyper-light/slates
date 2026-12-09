@@ -168,7 +168,7 @@ fn build_calibration_corpus() -> Vec<u8> {
   let mut state = MIX_STEP;
   let mut line_no = 0_usize;
   while buf.len() < CALIBRATION_SAMPLE_BYTES {
-    let slot = line_no % LINES.len();
+    let slot = line_no.checked_rem(LINES.len()).unwrap_or(0);
     if let Some(line) = LINES.get(slot) {
       buf.extend_from_slice(line);
     }
@@ -285,9 +285,14 @@ pub fn adler32(data: &[u8]) -> u32 {
 pub fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
   /// Format: low 16-bit mask isolating Adler-32 `s1`.
   const LOW16: u32 = 0xFFFF;
-  let rem = u32::try_from(len2 % usize::try_from(ADLER32_MOD).unwrap_or(1)).unwrap_or(0);
+  let mod_usize = usize::try_from(ADLER32_MOD).unwrap_or(1);
+  let mod_u64 = u64::from(ADLER32_MOD);
+  let rem = u32::try_from(len2.checked_rem(mod_usize).unwrap_or(0)).unwrap_or(0);
   let mut sum1 = adler1 & LOW16;
-  let mut sum2 = (u64::from(rem) * u64::from(sum1)) % u64::from(ADLER32_MOD);
+  let mut sum2 = u64::from(rem)
+    .saturating_mul(u64::from(sum1))
+    .checked_rem(mod_u64)
+    .unwrap_or(0);
   sum1 = sum1
     .wrapping_add(adler2 & LOW16)
     .wrapping_add(ADLER32_MOD.saturating_sub(1));
@@ -300,7 +305,6 @@ pub fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
   while sum1 >= ADLER32_MOD {
     sum1 = sum1.saturating_sub(ADLER32_MOD);
   }
-  let mod_u64 = u64::from(ADLER32_MOD);
   while sum2 >= mod_u64 {
     sum2 = sum2.saturating_sub(mod_u64);
   }
@@ -310,14 +314,9 @@ pub fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
 
 /// Reusable per-worker raw-DEFLATE state (`Send + Default`) for parallel single-stream RFC 1950
 /// zlib compression across `BulkPool` helpers.
+#[derive(Default)]
 pub struct ZlibSliceCompressor {
   encoder: Option<(i32, flate2::Compress)>,
-}
-
-impl Default for ZlibSliceCompressor {
-  fn default() -> Self {
-    Self { encoder: None }
-  }
 }
 
 impl ZlibSliceCompressor {

@@ -3241,6 +3241,15 @@ struct AskedItem {
 /// The revisions whose rows are asked: each log's path and its queued items in the walk's order.
 type AskedRows = Vec<(Vec<u8>, Vec<AskedItem>)>;
 
+/// One queued file revision paired with its pre-resolved `b'S'` sized-locator row.
+type AskedStoredRevision = (AskedItem, crate::render::StoredRevision);
+
+/// One file log's path paired with its pre-resolved `b'S'` locator rows.
+type LocatorFileGroup = (Vec<u8>, Vec<AskedStoredRevision>);
+
+/// Pre-resolved `b'S'` locators for the front `file_groups` slice: `(log_number, consumed_rows, locators)`.
+type PeekedFileLocators = (u32, usize, Vec<(crate::render::StoredPlace, u32)>);
+
 /// Compact FIFO log path table owned by [`Files`] so [`Ahead`] stores a `u32` handle instead of
 /// cloning `Vec<u8>` per revision (~270k heap allocations eliminated across a full clone).
 #[derive(Debug, Default)]
@@ -3509,11 +3518,7 @@ impl<V> Files<V> {
   /// Appends sequential `b'S'` sized-locator rows directly into `ahead` (marking `locator_key =
   /// true`), issuing `Want::Chunks` immediately when `ask_now` holds or leaving `want = None` for
   /// async `ChunkPrefetch` overlap on proactive top-ups.
-  fn append_locator_rows(
-    &mut self,
-    groups: Vec<(Vec<u8>, Vec<(AskedItem, crate::render::StoredRevision)>)>,
-    ask_now: bool,
-  ) {
+  fn append_locator_rows(&mut self, groups: Vec<LocatorFileGroup>, ask_now: bool) {
     for (path, entries) in groups {
       let Some(path_id) = self.paths.intern_push(path) else {
         self.unkept = true;
@@ -6300,7 +6305,7 @@ impl Walk {
     &mut self,
     (index, content): (&crate::index::HgIndex, &slates_vcs::ContentStore),
     max_rows: usize,
-  ) -> Option<(u32, usize, Vec<(crate::render::StoredPlace, u32)>)> {
+  ) -> Option<PeekedFileLocators> {
     let (path, positions, take_count) = {
       let (path, entries) = self.file_groups.front()?;
       let mut positions = Vec::new();
@@ -6337,21 +6342,14 @@ impl Walk {
   fn consume_front_file_group(
     &mut self,
     store: &impl Store,
-    (log_number, take_count, locators): (u32, usize, Vec<(crate::render::StoredPlace, u32)>),
+    (log_number, take_count, locators): PeekedFileLocators,
     room: &mut Admission,
-  ) -> Result<
-    (
-      Vec<u8>,
-      Vec<(AskedItem, crate::render::StoredRevision)>,
-      u64,
-    ),
-    Refusal,
-  > {
+  ) -> Result<(LocatorFileGroup, u64), Refusal> {
     let mut loc_iter = locators.into_iter();
     let mut paired = Vec::new();
     let mut group_bytes = 0_u64;
     let Some((path, entries)) = self.file_groups.front_mut() else {
-      return Ok((Vec::new(), paired, 0));
+      return Ok(((Vec::new(), paired), 0));
     };
     let path_owned = path.clone();
     let mut drained = Vec::with_capacity(take_count);
@@ -6391,7 +6389,7 @@ impl Walk {
         self.file_log_nodes.note(entry.position, entry.node, budget);
       }
     }
-    Ok((path_owned, paired, group_bytes))
+    Ok(((path_owned, paired), group_bytes))
   }
 
   /// Fills `self.files.ahead` via sequential `HgIndex` `b'S'` locator scans up to `target_bytes`
@@ -6407,8 +6405,7 @@ impl Walk {
     let Some((index, content)) = eligible.then(|| sized_locator_index(store)).flatten() else {
       return Ok(false);
     };
-    let mut paired_groups: Vec<(Vec<u8>, Vec<(AskedItem, crate::render::StoredRevision)>)> =
-      Vec::new();
+    let mut paired_groups: Vec<LocatorFileGroup> = Vec::new();
     let mut queued_rows = 0_usize;
     let mut queued_bytes = 0_u64;
     let mut hits = 0_u64;
@@ -6423,7 +6420,7 @@ impl Walk {
         break;
       };
       let consumed = peeked.1;
-      let (path, paired, group_bytes) = self.consume_front_file_group(store, peeked, room)?;
+      let ((path, paired), group_bytes) = self.consume_front_file_group(store, peeked, room)?;
       queued_rows = queued_rows.saturating_add(consumed);
       queued_bytes = queued_bytes.saturating_add(group_bytes);
       if !paired.is_empty() {
