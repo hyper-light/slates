@@ -362,20 +362,22 @@ impl VerifiedDeltaTree {
     delta_tree_requirements_for_root_charge(nodes, root_charge).0
   }
 
-  /// Total uncompressed work bytes across the root base and every delta target in `nodes`
-  /// (`root_bytes.uncompressed_len() + sum(delta::sizes(node).target)`), bounding synchronous
-  /// single-tree inline execution on Shard 0 under the per-turn quantum (R9).
+  /// Total uncompressed work bytes across the root base and every delta target in `nodes`,
+  /// enforcing a per-node structural floor (`size_of::<VerifiedDeltaItem>()`) so large stars of
+  /// tiny or zero-byte delta targets offload to `DeltaForestPool` instead of stalling Shard 0 (R9).
   pub fn total_work_bytes(
     nodes: &[unpack::DeltaNode],
     root_bytes: &unpack::DeltaTreeRootBytes,
   ) -> u64 {
+    let per_node_floor = crate::to_u64(core::mem::size_of::<VerifiedDeltaItem>());
     nodes
       .iter()
       .fold(root_bytes.uncompressed_len(), |acc, node| {
-        let target = crate::delta::sizes(&node.delta).map_or_else(
-          |_| crate::to_u64(node.delta.len()),
-          |(sizes, _)| sizes.target,
-        );
+        let delta_len = crate::to_u64(node.delta.len());
+        let target = crate::delta::sizes(&node.delta)
+          .map_or(delta_len, |(sizes, _)| sizes.target)
+          .max(delta_len)
+          .max(per_node_floor);
         acc.saturating_add(target)
       })
   }
@@ -1062,6 +1064,8 @@ pub struct Session<'s, H> {
   /// Bounded deduplicated tree targets accumulated during deferred worker verification, handed to
   /// [`Checking`] when entering connectivity checks.
   tree_edges: TreeEdgeSet,
+  /// Exact live admission bytes currently held by `self.tree_edges` (O(1) reclamation query).
+  tree_edges_held: u64,
   /// Non-vacuity counters captured when connectivity checks finish.
   walk_counters: WalkCounters,
   /// How many of the client's bytes were the pack's, each charged to the admission as it arrived: what the caller keeps
@@ -1083,6 +1087,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       special: Vec::new(),
       special_deferred: Vec::new(),
       tree_edges: TreeEdgeSet::default(),
+      tree_edges_held: 0,
       walk_counters: WalkCounters::default(),
       pack_len: 0,
     }
@@ -1154,7 +1159,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   ) -> Result<RequestInput, Refusal> {
     let outcome = self.take_request_only(bytes, site, admission);
     if outcome.is_err() {
-      self.tree_edges.release(admission);
+      self.release_tree_edges(admission);
       self.state = State::Done;
     }
     outcome
@@ -1191,11 +1196,16 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     Ok(RequestInput::PackBegun { pack_start: took })
   }
 
-  /// Charges and counts `len` incoming pack bytes arriving after the request flush.
+  /// Charges and counts `len` incoming pack bytes arriving after the request flush, invalidating
+  /// optional `TreeEdgeSet` holds first whenever `admission.left() < len` so tight admission never
+  /// aborts valid pushes spuriously.
   pub fn note_pack_bytes(&mut self, len: usize, admission: &mut Admission) -> Result<(), Refusal> {
     let bytes = crate::to_u64(len);
+    if admission.left() < bytes {
+      self.invalidate_tree_edges(admission);
+    }
     if let Err(past) = admission.charge(bytes) {
-      self.tree_edges.release(admission);
+      self.release_tree_edges(admission);
       self.state = State::Done;
       return Err(Refusal::PastAdmission(past));
     }
@@ -1254,6 +1264,16 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     match &self.state {
       State::Pack { reader, .. } | State::Resolving { reader, .. } => {
         reader.first_unresolved_refusal()
+      }
+      _ => None,
+    }
+  }
+
+  /// Pack byte offset of the earliest remaining waiting external `REF_DELTA` (`Base::Id`) entry.
+  pub fn first_waiting_ref_delta_offset(&self) -> Option<u64> {
+    match &self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => {
+        reader.first_waiting_ref_delta_offset()
       }
       _ => None,
     }
@@ -1344,7 +1364,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     if let Err(refusal) = reserve_worker_vec(&mut settled, tree.items.len()) {
       let err_at = tree.items.first().map_or(0, |item| item.offset);
       let err = unpack::pick_earlier_refusal(tree.first_error, (err_at, refusal));
-      self.tree_edges.invalidate(admission);
+      self.invalidate_tree_edges(admission);
       return (Vec::new(), Some(err));
     }
     let mut first_error = tree.first_error;
@@ -1360,11 +1380,43 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       }
     }
     if first_error.is_none() && self.refused.is_none() {
-      self.tree_edges.merge_chunk(tree.trees, admission);
+      self.merge_tree_edges(tree.trees, admission);
     } else {
-      self.tree_edges.invalidate(admission);
+      self.invalidate_tree_edges(admission);
     }
     (settled, first_error)
+  }
+
+  /// Whether the optional `TreeEdgeSet` currently holds live admission bytes.
+  pub fn has_tree_edges(&self) -> bool {
+    self.tree_edges_held > 0
+  }
+
+  /// Live admission bytes currently held by the optional `TreeEdgeSet`.
+  pub fn tree_edges_held_bytes(&self) -> u64 {
+    self.tree_edges_held
+  }
+
+  /// Merges `chunk` into `self.tree_edges` while keeping `self.tree_edges_held` exact.
+  fn merge_tree_edges(&mut self, chunk: ChunkTreeTargets, admission: &mut Admission) {
+    let before = admission.left();
+    self.tree_edges.merge_chunk(chunk, admission);
+    let after = admission.left();
+    if after < before {
+      self.tree_edges_held = self
+        .tree_edges_held
+        .saturating_add(before.saturating_sub(after));
+    } else if after > before {
+      self.tree_edges_held = self
+        .tree_edges_held
+        .saturating_sub(after.saturating_sub(before));
+    }
+  }
+
+  /// Releases `self.tree_edges` holds and clears `self.tree_edges_held`.
+  fn release_tree_edges(&mut self, admission: &mut Admission) {
+    self.tree_edges.release(admission);
+    self.tree_edges_held = 0;
   }
 
   /// Drops the optional deduplicated `TreeEdgeSet` cache and returns all of its holds to
@@ -1373,6 +1425,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   /// verification (`connect.rs`).
   pub fn invalidate_tree_edges(&mut self, admission: &mut Admission) {
     self.tree_edges.invalidate(admission);
+    self.tree_edges_held = 0;
   }
 
   /// [`Session::input_into`] in deferred-naming mode: unpacks entries into `batch` without running
@@ -1387,7 +1440,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   ) -> Result<DeferredInput, Refusal> {
     let taken = self.take_deferred(bytes, site, admission, batch);
     if taken.is_err() {
-      self.tree_edges.release(admission);
+      self.release_tree_edges(admission);
       self.state = State::Done;
     }
     taken
@@ -1420,13 +1473,18 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       let reader = unpack::Reader::new(self.advertised.format, &NO_INDEX);
       self.state = State::Pack { request, reader };
     }
+    if !matches!(self.state, State::Pack { .. }) {
+      return Ok(DeferredInput::More);
+    }
+    let bytes = crate::to_u64(rest.len());
+    if admission.left() < bytes {
+      self.invalidate_tree_edges(admission);
+    }
     let State::Pack { reader, .. } = &mut self.state else {
       return Ok(DeferredInput::More);
     };
-    admission
-      .charge(crate::to_u64(rest.len()))
-      .map_err(Refusal::PastAdmission)?;
-    self.pack_len = self.pack_len.saturating_add(crate::to_u64(rest.len()));
+    admission.charge(bytes).map_err(Refusal::PastAdmission)?;
+    self.pack_len = self.pack_len.saturating_add(bytes);
     let mut fscking = Fscking {
       site: &mut *site,
       format: self.advertised.format,
@@ -1456,7 +1514,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       .iter()
       .any(|item| item.kind == crate::object_name::Kind::Tree)
     {
-      self.tree_edges.invalidate(admission);
+      self.invalidate_tree_edges(admission);
     }
     self.settle_verified_items(verified, repository, admission)
   }
@@ -1472,9 +1530,9 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     let active = matches!(self.state, State::Pack { .. } | State::Resolving { .. });
     let (settled, first_error) = self.settle_verified_items(group.items, repository, admission);
     if active && first_error.is_none() && self.refused.is_none() {
-      self.tree_edges.merge_chunk(group.trees, admission);
+      self.merge_tree_edges(group.trees, admission);
     } else {
-      self.tree_edges.invalidate(admission);
+      self.invalidate_tree_edges(admission);
     }
     (settled, first_error)
   }
@@ -1789,6 +1847,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       special.extend(special_deferred.into_iter().map(|(_, blob)| blob));
     }
     let mut tree_edges = core::mem::take(&mut self.tree_edges);
+    self.tree_edges_held = 0;
     if unpacked.is_err() {
       tree_edges.release(admission);
     }

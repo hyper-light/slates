@@ -3865,6 +3865,17 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     Some(self.unresolved(first))
   }
 
+  /// Returns the pack byte offset of the earliest remaining [`State::Waiting`] external
+  /// `REF_DELTA` (`Base::Id`) entry, or `None` when none wait.
+  pub fn first_waiting_ref_delta_offset(&self) -> Option<u64> {
+    self.entries.iter().find_map(|record| match record.state {
+      State::Waiting(Waiting {
+        base: Base::Id(_), ..
+      }) => Some(record.offset),
+      _ => None,
+    })
+  }
+
   /// Returns `(kind, id, depth, offset)` for resolved entry `at`, if settled.
   pub fn entry_resolved(&self, at: usize) -> Option<(Kind, ObjectId, u64, u64)> {
     let record = self.entries.get(at)?;

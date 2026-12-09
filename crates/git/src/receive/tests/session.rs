@@ -5108,3 +5108,124 @@ fn w12_b1_r4_b3_session_invalidate_tree_edges_releases_admission_and_falls_back_
   finish_group_resolve_and_check(&mut session, &mut site, &repo, &mut admission, &mut batch);
   assert!(session.checked().is_some());
 }
+
+/// Populates `TreeEdgeSet` on a fresh `Session` by feeding `req` in two pieces and settling all
+/// deferred entries, returning `(session, admission, te_total)`.
+fn seed_session_with_tree_edges(
+  req: &[u8],
+) -> (
+  Session<'static, &'static super::HideRefs>,
+  crate::Admission,
+  u64,
+) {
+  use crate::object_name::ObjectFormat;
+
+  let advertised = crate::receive::Advertised {
+    format: ObjectFormat::Sha1,
+    atomic: false,
+    ofs_delta: true,
+    push_options: false,
+    session_id: None,
+    agent: b"slates/test",
+  };
+  let mut admission = crate::Admission::new(1 << 20);
+  let repo = Repo::default();
+  let mut site = MetaCountingSite::new(&repo);
+  let mut session = Session::new(&advertised, &HIDDEN);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let req_end = req.windows(4).position(|w| w == b"PACK").unwrap();
+  let split = req_end + 12;
+  let step1 = session
+    .input_deferred(&req[..split], &mut site, &mut admission, &mut batch)
+    .expect("input_deferred header");
+  assert!(matches!(step1, crate::receive::DeferredInput::More));
+  let step2 = session
+    .input_deferred(&req[split..], &mut site, &mut admission, &mut batch)
+    .expect("input_deferred pack");
+  assert!(matches!(
+    step2,
+    crate::receive::DeferredInput::PackEnded(Ok(()))
+  ));
+  let mut deferred_error = None;
+  flush_group_batch(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    &mut deferred_error,
+  );
+  assert!(deferred_error.is_none());
+  let (te_total, _) = session.tree_edges_retained_bytes();
+  (session, admission, te_total)
+}
+
+/// R5 Blocker 2 (`slates-git` red-first): `Session::note_pack_bytes` must invalidate optional
+/// `TreeEdgeSet` holds BEFORE `admission.charge(bytes)` fails so arriving pack chunks never abort
+/// valid pushes with spurious `PastAdmission` while `TreeEdgeSet` holds reclaimable credit.
+#[test]
+fn w12_b1_r5_b2_note_pack_bytes_invalidates_tree_edges_before_past_admission() {
+  use crate::object_name::ObjectFormat;
+
+  let req = build_tree_edge_invalidation_request(ObjectFormat::Sha1);
+  let (mut session, mut admission, te_total) = seed_session_with_tree_edges(&req);
+  assert!(te_total > 0 && session.has_tree_edges());
+  let chunk_len = usize::try_from(te_total).unwrap();
+  let pin = admission
+    .hold(admission.left().saturating_sub(te_total / 2))
+    .expect("pin admission");
+  assert!(admission.left() < te_total);
+  let res = session.note_pack_bytes(chunk_len, &mut admission);
+  admission.release(pin);
+  assert!(
+    res.is_ok(),
+    "note_pack_bytes must invalidate TreeEdgeSet before failing PastAdmission, got {res:?}"
+  );
+  assert_eq!(session.tree_edges_retained_bytes(), (0, 0));
+  assert!(!session.has_tree_edges() && !session.is_done());
+}
+
+/// R5 Polish P3 (`slates-git` red-first): `VerifiedDeltaTree::total_work_bytes` must enforce a
+/// per-node structural floor (`size_of::<VerifiedDeltaItem>()`) so 2,700 zero-byte-target delta
+/// stars report non-trivial work and offload to `DeltaForestPool` instead of running inline.
+#[test]
+fn w12_b1_r5_p3_total_work_bytes_enforces_per_node_structural_floor() {
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes};
+
+  let mut zero_delta = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: 16_384,
+      target: 0,
+    },
+    &mut zero_delta,
+  );
+  assert_eq!(
+    crate::delta::sizes(&zero_delta)
+      .expect("valid 4-byte zero-target delta")
+      .0,
+    crate::delta::Sizes {
+      source: 16_384,
+      target: 0,
+    }
+  );
+  let node_count = 2_700usize;
+  let nodes: Vec<DeltaNode> = (0..node_count)
+    .map(|idx| DeltaNode {
+      at: idx + 1,
+      offset: u64::try_from((idx + 1) * 16).unwrap(),
+      stored: u64::try_from(zero_delta.len()).unwrap(),
+      crc: 0,
+      delta: zero_delta.clone(),
+      parent_in_tree: None,
+    })
+    .collect();
+  let root = DeltaTreeRootBytes::Raw(vec![0u8; 16_384]);
+  let work = crate::receive::VerifiedDeltaTree::total_work_bytes(&nodes, &root);
+  let floor = u64::try_from(node_count).unwrap().saturating_mul(
+    u64::try_from(core::mem::size_of::<crate::receive::VerifiedDeltaItem>()).unwrap(),
+  );
+  assert!(
+    work >= floor,
+    "2,700 zero-byte-target delta star must report >= structural floor {floor}, got {work}"
+  );
+}

@@ -7199,4 +7199,900 @@ mod w12_b1_tests {
       "Pass 2A must not initialize DeltaForestPool when zero OFS_DELTA entries exist"
     );
   }
+
+  /// Independent serial oracle helper: verifies whether serial `ReceivePack::input` + `end`
+  /// accepts `req` under `admission_bytes` on a fresh repository.
+  async fn serial_push_accepts_under_admission(
+    repo: RepositoryId,
+    req: &[u8],
+    admission_bytes: u64,
+    chunk_size: usize,
+  ) -> bool {
+    let mut push = crate::state::with_state(|state| {
+      let mut push =
+        ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+          .expect("start serial oracle");
+      push.admission = slates_git::Admission::new(admission_bytes);
+      push
+    })
+    .expect("state");
+    for piece in req.chunks(chunk_size) {
+      let step = crate::state::with_state(|state| push.input(state, piece)).expect("state");
+      if step.is_err() {
+        return false;
+      }
+    }
+    let ended = crate::state::with_state(|state| push.end(state)).expect("state");
+    if ended.is_err() {
+      return false;
+    }
+    let rec = answer_push(&mut push).await;
+    matches!(rec.outcomes.first(), Some(Outcome::Ok(_)))
+  }
+
+  /// Builds a compressible pack for R5 Blocker 1: Entry 0 = `entry0_len` Whole blob,
+  /// optional Entry 1 = `ofs_len` OFS_DELTA on Entry 0, followed by `big_len` Whole blob,
+  /// plus valid Tree and Commit.
+  fn build_r5_b1_pack(
+    entry0_len: usize,
+    ofs_len: Option<usize>,
+    big_len: usize,
+  ) -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let b0 = vec![b'A'; entry0_len];
+    let b0_id = name_of(format, Kind::Blob, &b0).unwrap();
+    let b1 = vec![b'B'; big_len];
+    let b1_id = name_of(format, Kind::Blob, &b1).unwrap();
+    let mut tree_entries = vec![("a0.bin", b0_id), ("z1.bin", b1_id)];
+    let ofs_delta = ofs_len.map(|len| {
+      let target = vec![b'D'; len];
+      let target_id = name_of(format, Kind::Blob, &target).unwrap();
+      let mut delta = Vec::new();
+      slates_git::delta::write_sizes(
+        slates_git::delta::Sizes {
+          source: u64::try_from(b0.len()).unwrap(),
+          target: u64::try_from(target.len()).unwrap(),
+        },
+        &mut delta,
+      );
+      slates_git::delta::write_insert(&target, &mut delta);
+      tree_entries.push(("d1.bin", target_id));
+      delta
+    });
+    tree_entries.sort_by_key(|(name, _)| *name);
+    let mut tree = Vec::new();
+    for (name, id) in &tree_entries {
+      tree.extend_from_slice(b"100644 ");
+      tree.extend_from_slice(name.as_bytes());
+      tree.push(0);
+      tree.extend_from_slice(id.as_bytes());
+    }
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nr5 b1\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+    let total = 4 + u32::from(ofs_delta.is_some());
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (b0_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(b0.len()).unwrap(),
+        },
+        &b0,
+      );
+      next = after;
+      if let Some(delta) = &ofs_delta {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::OfsDelta { base: b0_off },
+            size: u64::try_from(delta.len()).unwrap(),
+          },
+          delta,
+        );
+        next = after;
+      }
+      for (kind, bytes) in [
+        (Kind::Blob, &b1),
+        (Kind::Tree, &tree),
+        (Kind::Commit, &commit),
+      ] {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(kind),
+            size: u64::try_from(bytes.len()).unwrap(),
+          },
+          bytes,
+        );
+        next = after;
+      }
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// Drives one full pipelined push under explicit `admission_bytes` and returns `Ok(Received)` or
+  /// `Err(PushFailed)`.
+  async fn drive_pipelined_under_admission(
+    repo: RepositoryId,
+    req: &[u8],
+    admission_bytes: u64,
+    chunk_size: usize,
+  ) -> Result<Received, crate::git_push::PushFailed> {
+    let mut lender = crate::vcs_http::git::ThisShard;
+    let mut push = crate::state::with_state(|state| {
+      let mut push =
+        ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+          .expect("start pipelined");
+      push.admission = slates_git::Admission::new(admission_bytes);
+      push
+    })
+    .expect("state");
+    for piece in req.chunks(chunk_size) {
+      push
+        .input_pipelined(&mut lender, piece)
+        .await
+        .expect("lend")?;
+    }
+    push.end_pipelined(&mut lender).await.expect("lend")?;
+    while push.is_resolving() {
+      push
+        .resolve_step_pipelined(&mut lender)
+        .await
+        .expect("lend")?;
+    }
+    Ok(answer_push(&mut push).await)
+  }
+
+  /// Builds a pack with an unresolvable `REF_DELTA -> OFS_DELTA (80 KiB)` pair followed by a
+  /// `480 KiB` `Whole` blob (`< 520 KiB` so `RawPackReader` emits it into `ingest_raw_batch`,
+  /// exercising `ReclaimForEntry` with unresolvable `waiting_ofs_bytes` -> `PastAdmission` without
+  /// looping).
+  fn build_unresolvable_ofs_plus_oversize_pack() -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let missing_base = ObjectId::from_bytes(format, &[0xAB; 20]).unwrap();
+    let ref_delta = build_patch_delta(32, b"missing-base-00!");
+    let ofs_insert = vec![b'O'; 80 * 1024];
+    let mut ofs_delta = Vec::new();
+    slates_git::delta::write_sizes(
+      slates_git::delta::Sizes {
+        source: 32,
+        target: u64::try_from(ofs_insert.len()).unwrap(),
+      },
+      &mut ofs_delta,
+    );
+    slates_git::delta::write_insert(&ofs_insert, &mut ofs_delta);
+    let huge = vec![b'H'; 480 * 1024];
+    let huge_id = name_of(format, Kind::Blob, &huge).unwrap();
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 3, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (ref_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::RefDelta { base: missing_base },
+          size: u64::try_from(ref_delta.len()).unwrap(),
+        },
+        &ref_delta,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::OfsDelta { base: ref_off },
+          size: u64::try_from(ofs_delta.len()).unwrap(),
+        },
+        &ofs_delta,
+      );
+      next = after;
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(huge.len()).unwrap(),
+        },
+        &huge,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, huge_id)
+  }
+
+  /// Verifies Blocker 1 cases on a daemon of `shards` shards (both 1-shard and multi-core).
+  fn run_r5_b1_on_shard_count(shards: u16, tag: &str) {
+    let store = crate::test_store::TestStore::start(tag);
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(shards, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_serial = make_repo(&daemon, &format!("{tag}-serial"));
+    let repo_whole = make_repo(&daemon, &format!("{tag}-whole"));
+    let repo_ofs = make_repo(&daemon, &format!("{tag}-ofs"));
+    let repo_huge = make_repo(&daemon, &format!("{tag}-huge"));
+
+    // Choose admission = 520 KiB (`Recent` cap = 520 / 8 = 65 KiB) with Entry 0 = 75 KiB
+    // (> 65 KiB so serial `Recent` does NOT retain it, < 86 KiB 4-shard slot_cap so pipelined
+    // `pending_batch` holds it deterministically on both 1-shard and 4-shard) and big Entry = 450 KiB.
+    let admission_budget = 520 * 1024u64;
+    let (pack_w, tip_w) = build_r5_b1_pack(75 * 1024, None, 450 * 1024);
+    let req_w = build_request("", &tip_w.to_string(), b"refs/heads/main", &pack_w);
+    let (pack_o, tip_o) = build_r5_b1_pack(75 * 1024, Some(80 * 1024), 450 * 1024);
+    let req_o = build_request("", &tip_o.to_string(), b"refs/heads/main", &pack_o);
+    let (pack_h, tip_h) = build_unresolvable_ofs_plus_oversize_pack();
+    let req_h = build_request("", &tip_h.to_string(), b"refs/heads/main", &pack_h);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, bool, bool, bool)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let serial_ok =
+          serial_push_accepts_under_admission(repo_serial, &req_w, admission_budget, 1).await;
+        let whole_res =
+          drive_pipelined_under_admission(repo_whole, &req_w, admission_budget, 16 * 1024).await;
+        let whole_ok = matches!(
+          whole_res.as_ref().ok().and_then(|r| r.outcomes.first()),
+          Some(Outcome::Ok(_))
+        );
+        let ofs_res =
+          drive_pipelined_under_admission(repo_ofs, &req_o, admission_budget, 16 * 1024).await;
+        let ofs_ok = matches!(
+          ofs_res.as_ref().ok().and_then(|r| r.outcomes.first()),
+          Some(Outcome::Ok(_))
+        );
+        let huge_res =
+          drive_pipelined_under_admission(repo_huge, &req_h, admission_budget, 16 * 1024).await;
+        let huge_past = matches!(
+          huge_res.as_ref().ok().and_then(|r| r.unpacked.as_ref()),
+          Some(Err(slates_git::receive::PackRefused {
+            why: slates_git::receive::PackRefusal::Unpack(
+              slates_git::unpack::Refusal::PastAdmission(_)
+            ),
+            ..
+          }))
+        );
+        let _ = tx.send((serial_ok, whole_ok, ofs_ok, huge_past));
+      })
+      .expect("spawn r5 b1");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (serial_ok, whole_ok, ofs_ok, huge_past) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("r5 b1 recv");
+    daemon.stop();
+    assert!(
+      serial_ok,
+      "shards={shards}: serial oracle must accept 60 KiB + 440 KiB pack under 500 KiB admission"
+    );
+    assert!(
+      whole_ok,
+      "shards={shards}: streaming ingest must flush pending_batch/verify_pool before PastAdmission"
+    );
+    assert!(
+      ofs_ok,
+      "shards={shards}: streaming ingest must flush pending_batch + waiting_ofs_bytes before PastAdmission"
+    );
+    assert!(
+      huge_past,
+      "shards={shards}: unresolvable waiting_ofs_bytes + genuinely oversized entry must return PastAdmission without looping"
+    );
+  }
+
+  /// R5 Blocker 1 (red-first): streaming Pass 1 `ingest_raw_slice_on_shard` must flush live
+  /// `verify_pool`, `pending_batch`, `delta_pool`, and `waiting_ofs_bytes` holds before failing
+  /// `PastAdmission` on both 1-shard and multi-core daemons, and never infinite-loop when waiting
+  /// `OFS_DELTA`s depend on an unresolved `REF_DELTA`.
+  #[test]
+  fn w12_b1_r5_b1_streaming_ingest_flushes_pipeline_and_ofs_holds_before_past_admission() {
+    run_r5_b1_on_shard_count(1, "w12-b1-r5-b1-1shard");
+    run_r5_b1_on_shard_count(4, "w12-b1-r5-b1-4shard");
+  }
+
+  /// Generates a deterministic pseudo-random incompressible byte buffer of `len` bytes seeded by
+  /// `seed` so DEFLATE-packed size stays close to `len`.
+  fn make_incompressible_blob(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      out.push(u8::try_from(state & 0xff).unwrap());
+    }
+    out
+  }
+
+  /// Builds a ~600 KiB multi-chunk pack for R5 Blocker 2 where Chunk 1 (300 KiB) contains
+  /// incompressible Whole blobs + a Tree populating `TreeEdgeSet` + `whole_compressed` +
+  /// `pending_batch` while every individual object stays <= 112 KiB so serial intake easily fits.
+  fn build_r5_b2_two_chunk_pack() -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let blob_lens: [usize; 6] = [
+      110 * 1024,
+      110 * 1024,
+      80 * 1024,
+      100 * 1024,
+      100 * 1024,
+      100 * 1024,
+    ];
+    let mut blobs = Vec::new();
+    let mut tree_entries = Vec::new();
+    for (idx, &len) in blob_lens.iter().enumerate() {
+      let bytes = make_incompressible_blob(u64::try_from(idx + 1).unwrap(), len);
+      let id = name_of(format, Kind::Blob, &bytes).unwrap();
+      tree_entries.push((format!("big-{idx:02}.bin"), id));
+      blobs.push(bytes);
+    }
+    tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut tree = Vec::new();
+    for (name, id) in &tree_entries {
+      tree.extend_from_slice(b"100644 ");
+      tree.extend_from_slice(name.as_bytes());
+      tree.push(0);
+      tree.extend_from_slice(id.as_bytes());
+    }
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nr5 b2\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+    let mut pack = Vec::new();
+    {
+      let total = u32::try_from(blobs.len() + 2).unwrap();
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      for blob in &blobs {
+        let (_, after) = write_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(Kind::Blob),
+            size: u64::try_from(blob.len()).unwrap(),
+          },
+          blob,
+        );
+        next = after;
+      }
+      for (kind, bytes) in [(Kind::Tree, &tree), (Kind::Commit, &commit)] {
+        let (_, after) = write_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(kind),
+            size: u64::try_from(bytes.len()).unwrap(),
+          },
+          bytes,
+        );
+        next = after;
+      }
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// Feeds `chunk2`, ends the pipelined push, resolves remaining deltas, and answers the push.
+  async fn finish_chunk2_push(
+    push: &mut ReceivePack,
+    lender: &mut crate::vcs_http::git::ThisShard,
+    chunk2: &[u8],
+  ) -> Result<Received, crate::git_push::PushFailed> {
+    push.input_pipelined(lender, chunk2).await.expect("lend")?;
+    push.end_pipelined(lender).await.expect("lend")?;
+    while push.is_resolving() {
+      push.resolve_step_pipelined(lender).await.expect("lend")?;
+    }
+    Ok(answer_push(push).await)
+  }
+
+  /// Drives the two-chunk R5 Blocker 2 push on `repo` under `admission_limit`, returning
+  /// `(left_before_chunk2, outcome)`.
+  async fn drive_two_chunk_b2_push(
+    repo: RepositoryId,
+    req: &[u8],
+    chunk1_len: usize,
+    admission_limit: u64,
+  ) -> (u64, Result<Received, crate::git_push::PushFailed>) {
+    let mut lender = crate::vcs_http::git::ThisShard;
+    let mut push = crate::state::with_state(|state| {
+      let mut push =
+        ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+          .expect("start b2");
+      push.admission = slates_git::Admission::new(admission_limit);
+      push
+    })
+    .expect("state");
+    let (chunk1, chunk2) = req.split_at(chunk1_len);
+    let chunk2_u64 = u64::try_from(chunk2.len()).unwrap();
+    for piece in chunk1.chunks(32 * 1024) {
+      if let Err(err) = push
+        .input_pipelined(&mut lender, piece)
+        .await
+        .expect("lend")
+      {
+        return (push.admission.left(), Err(err));
+      }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while push.admission.left() >= chunk2_u64 && std::time::Instant::now() < deadline {
+      if let Err(err) = push.input_pipelined(&mut lender, &[]).await.expect("lend") {
+        return (push.admission.left(), Err(err));
+      }
+      slates_rt::futures::yield_now().await;
+    }
+    let left_before_chunk2 = push.admission.left();
+    let outcome = finish_chunk2_push(&mut push, &mut lender, chunk2).await;
+    (left_before_chunk2, outcome)
+  }
+
+  /// R5 Blocker 2 (red-first): multi-chunk `input_pipelined` must reclaim live pipeline/cache
+  /// holds BEFORE `input_request_step_on_shard` -> `Session::note_pack_bytes` whenever
+  /// `admission.left() < arriving_chunk.len()`, matching serial `Session::input_into`.
+  #[test]
+  fn w12_b1_r5_b2_multi_chunk_input_pipelined_reclaims_holds_before_note_pack_bytes() {
+    let store = crate::test_store::TestStore::start("w12-b1-r5-b2-chunks");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_serial = make_repo(&daemon, "w12-b1-r5-b2-serial");
+    let repo_pipe = make_repo(&daemon, "w12-b1-r5-b2-pipe");
+
+    let (pack, tip) = build_r5_b2_two_chunk_pack();
+    let req = build_request("", &tip.to_string(), b"refs/heads/main", &pack);
+    let admission_limit = 820_000u64;
+    let chunk1_len = 300 * 1024usize;
+    let chunk2_u64 = u64::try_from(req.len() - chunk1_len).unwrap();
+    assert!(req.len() > chunk1_len + 280 * 1024);
+
+    let (tx, rx) =
+      std::sync::mpsc::sync_channel::<(bool, u64, Result<Received, crate::git_push::PushFailed>)>(
+        1,
+      );
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let serial_ok =
+          serial_push_accepts_under_admission(repo_serial, &req, admission_limit, 16 * 1024).await;
+        let (left_before_chunk2, outcome) =
+          drive_two_chunk_b2_push(repo_pipe, &req, chunk1_len, admission_limit).await;
+        let _ = tx.send((serial_ok, left_before_chunk2, outcome));
+      })
+      .expect("spawn r5 b2");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (serial_ok, left_before_chunk2, outcome) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("r5 b2 recv");
+    daemon.stop();
+    assert!(
+      serial_ok,
+      "serial oracle must accept 600 KiB pack under {admission_limit} B admission"
+    );
+    assert!(
+      left_before_chunk2 < chunk2_u64,
+      "precondition: Chunk 1 live holds must drop left ({left_before_chunk2}) below Chunk 2 ({chunk2_u64})"
+    );
+    let rec = outcome
+      .expect("Chunk 2 must reclaim live holds instead of PushFailed::Exchange(PastAdmission)");
+    assert!(
+      matches!(rec.outcomes.first(), Some(Outcome::Ok(_))),
+      "multi-chunk push must succeed, got {rec:?}"
+    );
+  }
+
+  /// Builds a thin pack for R5 Blocker 3: `blob_count` small `Whole` blobs + 1 `Whole` Tree
+  /// referencing all of them plus `ext_child` (populating `TreeEdgeSet`), 1 external `REF_DELTA`
+  /// against `ext_base_id`, and 1 `Whole` Commit with parent `seed_commit_id`.
+  fn build_r5_b3_thin_pack(
+    blob_count: u32,
+    ext_base: &[u8],
+    ext_base_id: ObjectId,
+    seed_commit_id: ObjectId,
+  ) -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let patch = b"r5-b3-thin-patch";
+    let target_len = (32 * 1024usize).min(ext_base.len());
+    let mut ext_child = ext_base[..target_len].to_vec();
+    ext_child[..patch.len()].copy_from_slice(patch);
+    let ext_child_id = name_of(format, Kind::Blob, &ext_child).unwrap();
+    let mut delta = Vec::new();
+    slates_git::delta::write_sizes(
+      slates_git::delta::Sizes {
+        source: u64::try_from(ext_base.len()).unwrap(),
+        target: u64::try_from(ext_child.len()).unwrap(),
+      },
+      &mut delta,
+    );
+    slates_git::delta::write_insert(patch, &mut delta);
+    let copy_len = u64::try_from(ext_child.len() - patch.len()).unwrap();
+    let copy_off = u64::try_from(patch.len()).unwrap();
+    slates_git::delta::write_copy(copy_off, copy_len, &mut delta).unwrap();
+
+    let mut tree_entries = vec![("z-ext.bin".to_string(), ext_child_id)];
+    let mut blobs = Vec::with_capacity(usize::try_from(blob_count).unwrap());
+    for idx in 0..blob_count {
+      let body = format!("r5-b3-leaf-{idx:05}\n").into_bytes();
+      let id = name_of(format, Kind::Blob, &body).unwrap();
+      tree_entries.push((format!("f-{idx:05}.txt"), id));
+      blobs.push(body);
+    }
+    tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut tree = Vec::new();
+    for (name, id) in &tree_entries {
+      tree.extend_from_slice(b"100644 ");
+      tree.extend_from_slice(name.as_bytes());
+      tree.push(0);
+      tree.extend_from_slice(id.as_bytes());
+    }
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nparent {seed_commit_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nr5 b3 thin\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+
+    let total = blob_count + 3;
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      for body in &blobs {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(Kind::Blob),
+            size: u64::try_from(body.len()).unwrap(),
+          },
+          body,
+        );
+        next = after;
+      }
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree.len()).unwrap(),
+        },
+        &tree,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit.len()).unwrap(),
+        },
+        &commit,
+      );
+      next = after;
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::RefDelta { base: ext_base_id },
+          size: u64::try_from(delta.len()).unwrap(),
+        },
+        &delta,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// Seeds `repo` with a commit holding one `base_len`-byte blob and returns `(base_bytes,
+  /// base_id, commit_id)`.
+  async fn seed_external_base_repo(
+    repo: RepositoryId,
+    base_len: usize,
+  ) -> (Vec<u8>, ObjectId, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let mut base = vec![b'E'; base_len];
+    base[..16].copy_from_slice(b"r5-b3-ext-base0!");
+    let base_id = name_of(format, Kind::Blob, &base).unwrap();
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 z-ext.bin\0");
+    tree.extend_from_slice(base_id.as_bytes());
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nseed ext\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 3, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      for (kind, bytes) in [
+        (Kind::Blob, &base),
+        (Kind::Tree, &tree),
+        (Kind::Commit, &commit),
+      ] {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(kind),
+            size: u64::try_from(bytes.len()).unwrap(),
+          },
+          bytes,
+        );
+        next = after;
+      }
+      writer.finish().unwrap();
+    }
+    let req = build_request("", &commit_id.to_string(), b"refs/heads/main", &pack);
+    let rec = drive_full_push(repo, req).await;
+    assert!(matches!(rec.outcomes.first(), Some(Outcome::Ok(_))));
+    (base, base_id, commit_id)
+  }
+
+  /// Seeds `repo` with an external `base_len` blob, feeds a `blob_count`-leaf thin pack that
+  /// populates `TreeEdgeSet`, pins `admission.left()` to `pinned_left` before Pass 2B, and runs
+  /// resolve + answer.
+  async fn drive_thin_pinned_outside_push(
+    repo: RepositoryId,
+    blob_count: u32,
+    base_len: usize,
+    pinned_left: u64,
+  ) -> Received {
+    let mut lender = crate::vcs_http::git::ThisShard;
+    let (base, base_id, seed) = seed_external_base_repo(repo, base_len).await;
+    let (thin, tip) = build_r5_b3_thin_pack(blob_count, &base, base_id, seed);
+    let req = build_request(
+      &seed.to_string(),
+      &tip.to_string(),
+      b"refs/heads/main",
+      &thin,
+    );
+    let mut push = crate::state::with_state(|state| {
+      ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+        .expect("start b3")
+    })
+    .expect("state");
+    for piece in req.chunks(16 * 1024) {
+      push
+        .input_pipelined(&mut lender, piece)
+        .await
+        .expect("lend")
+        .expect("input b3");
+    }
+    push
+      .end_pipelined(&mut lender)
+      .await
+      .expect("lend")
+      .expect("end b3");
+    assert!(push.is_resolving() && push.session.has_tree_edges());
+    let pin = push
+      .admission
+      .hold(push.admission.left().saturating_sub(pinned_left))
+      .expect("pin b3");
+    while push.is_resolving() {
+      push
+        .resolve_step_pipelined(&mut lender)
+        .await
+        .expect("lend")
+        .expect("resolve b3");
+    }
+    let rec = answer_push(&mut push).await;
+    push.admission.release(pin);
+    rec
+  }
+
+  /// R5 Blocker 3 (red-first): Pass 2B thin-pack `extract_outside_on_shard` must invalidate
+  /// optional `TreeEdgeSet` holds on `PastAdmission` or `IndexedObjects::refused()`, retrying once
+  /// so recoverable thin pushes succeed, and reporting `Refusal::PastAdmission` (NEVER
+  /// `DeltaBaseMissing`) when genuinely over admission after invalidation.
+  #[test]
+  fn w12_b1_r5_b3_extract_outside_invalidates_tree_edges_and_reports_past_admission() {
+    let store = crate::test_store::TestStore::start("w12-b1-r5-b3-outside");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_ok = make_repo(&daemon, "w12-b1-r5-b3-ok");
+    let repo_past = make_repo(&daemon, "w12-b1-r5-b3-past");
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Received, Received)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        // (a) Recoverable: 2,500-blob TreeEdgeSet (~92 KiB) + 450 KiB base pinned at 430 KiB.
+        let rec_a = drive_thin_pinned_outside_push(repo_ok, 2500, 450 * 1024, 430 * 1024).await;
+        // (b) Over admission even after invalidating TreeEdgeSet: 192 KiB base pinned at 24 KiB.
+        let rec_b = drive_thin_pinned_outside_push(repo_past, 1600, 192 * 1024, 24 * 1024).await;
+        let _ = tx.send((rec_a, rec_b));
+      })
+      .expect("spawn r5 b3");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (rec_a, rec_b) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("r5 b3 recv");
+    daemon.stop();
+    assert!(
+      matches!(rec_a.outcomes.first(), Some(Outcome::Ok(_))),
+      "Blocker 3a: thin pack must invalidate TreeEdgeSet and succeed, got {rec_a:?}"
+    );
+    assert!(
+      matches!(
+        rec_b.unpacked,
+        Some(Err(slates_git::receive::PackRefused {
+          why: slates_git::receive::PackRefusal::Unpack(
+            slates_git::unpack::Refusal::PastAdmission(_)
+          ),
+          ..
+        }))
+      ),
+      "Blocker 3b: over-admission thin pack must report PastAdmission (NEVER DeltaBaseMissing), got {:?}",
+      rec_b.unpacked
+    );
+  }
+
+  /// Builds a pack containing one 16 KiB `Whole` base blob plus `star_count` valid 4-byte
+  /// zero-byte-target `OFS_DELTA` children (tiny `delta_bytes`, `target == 0`, root `16 KiB` below
+  /// the inline digest cap, exercising the per-node structural floor in `total_work_bytes`).
+  fn build_zero_target_ofs_star_pack(star_count: u32) -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let base = vec![b'0'; 16_384];
+    let empty_id = name_of(format, Kind::Blob, b"").unwrap();
+    let mut zero_delta = Vec::new();
+    slates_git::delta::write_sizes(
+      slates_git::delta::Sizes {
+        source: u64::try_from(base.len()).unwrap(),
+        target: 0,
+      },
+      &mut zero_delta,
+    );
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 empty.txt\0");
+    tree.extend_from_slice(empty_id.as_bytes());
+    let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nzero star\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, star_count + 3, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (base_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(base.len()).unwrap(),
+        },
+        &base,
+      );
+      next = after;
+      for _ in 0..star_count {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::OfsDelta { base: base_off },
+            size: u64::try_from(zero_delta.len()).unwrap(),
+          },
+          &zero_delta,
+        );
+        next = after;
+      }
+      for (kind, bytes) in [(Kind::Tree, &tree), (Kind::Commit, &commit)] {
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(kind),
+            size: u64::try_from(bytes.len()).unwrap(),
+          },
+          bytes,
+        );
+        next = after;
+      }
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// R5 Polish P3 (red-first): single-tree inline delta cap must use SHA-1/digest throughput over
+  /// `PROVISION_FLOOR_NS` (not raw BLAKE3 `group_bytes`) AND enforce the per-node structural floor
+  /// so both a 256 KiB single-child delta tree and a 2,700 zero-byte-target delta star offload to
+  /// `DeltaForestPool` instead of stalling Shard 0 inline.
+  #[test]
+  fn w12_b1_r5_p3_inline_delta_cap_uses_digest_rate_and_offloads_zero_target_star() {
+    let store = crate::test_store::TestStore::start("w12-b1-r5-p3-inline");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+      // Pin release-scale BLAKE3 (~4 GB/s -> group_bytes ~1 MiB) vs SHA-1/MD5 (~400 MB/s ->
+      // inline_delta_bytes ~20 KiB) so the test is hardware- and build-profile-independent.
+      config.blake3_bytes_per_second = 4_000_000_000;
+      config.svn_digest_bytes_per_second = 400_000_000;
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_blob = make_repo(&daemon, "w12-b1-r5-p3-blob");
+    let repo_star = make_repo(&daemon, "w12-b1-r5-p3-star");
+
+    // (a) Single OFS_DELTA tree: 256 KiB base + 1 child (total_work = 512 KiB < BLAKE3 group_bytes
+    // ~1 MiB, but >> SHA-1/digest PROVISION_FLOOR_NS slice).
+    let (pack_a, tip_a, _) = build_single_ofs_chain_pack(256 * 1024, 1);
+    let req_a = build_request("", &tip_a.to_string(), b"refs/heads/main", &pack_a);
+    // (b) 2,700 zero-byte-target OFS_DELTA star on an empty base.
+    let (pack_b, tip_b) = build_zero_target_ofs_star_pack(2_700);
+    let req_b = build_request("", &tip_b.to_string(), b"refs/heads/main", &pack_b);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, bool, Received, Received)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let mut results = Vec::new();
+        for (repo, req) in [(repo_blob, req_a), (repo_star, req_b)] {
+          let mut push = crate::state::with_state(|state| {
+            ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+              .expect("start p3")
+          })
+          .expect("state");
+          for piece in req.chunks(16 * 1024) {
+            push
+              .input_pipelined(&mut lender, piece)
+              .await
+              .expect("lend")
+              .expect("input");
+          }
+          push
+            .end_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("end");
+          while push.is_resolving() {
+            push
+              .resolve_step_pipelined(&mut lender)
+              .await
+              .expect("lend")
+              .expect("resolve");
+          }
+          let offloaded = push.delta_pool.ever_initialized();
+          let rec = answer_push(&mut push).await;
+          results.push((offloaded, rec));
+        }
+        let (off_b, rec_b) = results.pop().unwrap();
+        let (off_a, rec_a) = results.pop().unwrap();
+        let _ = tx.send((off_a, off_b, rec_a, rec_b));
+      })
+      .expect("spawn r5 p3");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (off_a, off_b, rec_a, rec_b) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("r5 p3 recv");
+    daemon.stop();
+    assert!(matches!(rec_a.outcomes.first(), Some(Outcome::Ok(_))));
+    assert!(matches!(rec_b.outcomes.first(), Some(Outcome::Ok(_))));
+    assert!(
+      off_a,
+      "256 KiB base + 1 child (512 KiB work) must offload to DeltaForestPool under digest-rate inline cap"
+    );
+    assert!(
+      off_b,
+      "2,700 zero-byte-target delta star must offload to DeltaForestPool under structural floor"
+    );
+  }
 }
