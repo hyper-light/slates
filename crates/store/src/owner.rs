@@ -61,9 +61,10 @@ use std::fmt;
 use slates_land::store_root::StoreRoot;
 use slates_rt::sync::{self, ChannelReceiver, Sender, SyncError};
 
+use crate::digest::{PreDigestContext, PreDigestedSlab, predigest_slab_cap};
 use crate::log::{Header, Located, Section, SectionKind, SyncPolicy};
 use crate::staging::{Identity, Staging};
-use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError};
+use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError, TextReadPlan};
 use crate::texts::{FlatChunks, Place, TextCache, TextCacheFigures, TextRow};
 use crate::verify::VerifiedReadPlan;
 
@@ -128,6 +129,8 @@ enum Reply {
   PlacesFlat(FlatChunks),
   ReadPlan(VerifiedReadPlan),
   MaybeReadPlan(Option<VerifiedReadPlan>),
+  PreDigestContext(PreDigestContext),
+  TextReadPlan(TextReadPlan),
 }
 
 /// Single-channel reply envelope carrying the optional [`Served`] breakdown inline alongside the
@@ -239,11 +242,25 @@ enum Request {
     kind: SectionKind,
     len: u64,
   },
+  /// Begins a keyed non-`Texts` section and returns its sealed [`PreDigestContext`]
+  /// ([`SlicedLanding::section_predigest`]).
+  SectionPreDigest {
+    landing: u64,
+    kind: SectionKind,
+    len: u64,
+  },
   /// A part's bytes, answered with the same buffer emptied once written, for the landing's next part
   /// ([`SlicedLanding::part`]).
   Part {
     landing: u64,
     bytes: Vec<u8>,
+  },
+  /// One sealed multi-MiB [`PreDigestedSlab`] whose plain BLAKE3 CV, per-block keyed digests, and
+  /// CRC-32C were computed off-owner, answered with the emptied buffer for reuse
+  /// ([`SlicedLanding::part_predigested`]).
+  PartPreDigested {
+    landing: u64,
+    slab: PreDigestedSlab,
   },
   Commit {
     landing: u64,
@@ -334,6 +351,12 @@ enum Request {
     len: u64,
     max_extent_bytes: usize,
   },
+  /// Plans a batch of text reads in `repository`, splitting base-free raw rows onto a
+  /// [`VerifiedReadPlan`] and returning explicit fallback/missing ID lists (`W13.2-C1`).
+  PlanTexts {
+    repository: u128,
+    identities: Vec<Identity>,
+  },
   /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`].
   FlatChunkBatches,
 }
@@ -344,7 +367,9 @@ impl Request {
     match self {
       Request::Begin { .. } => "begin",
       Request::Section { .. } => "section",
+      Request::SectionPreDigest { .. } => "section predigest",
       Request::Part { .. } => "part",
+      Request::PartPreDigested { .. } => "part predigested",
       Request::Commit { .. } => "commit",
       Request::Sync => "sync",
       Request::BufferedSynced => "buffered synced",
@@ -365,6 +390,7 @@ impl Request {
       Request::PlacesFlat { .. } => "places flat",
       Request::PlanSpans { .. } => "plan spans",
       Request::PlanPayloadSpan { .. } => "plan payload span",
+      Request::PlanTexts { .. } => "plan texts",
       Request::FlatChunkBatches => "flat chunk batches",
     }
   }
@@ -705,10 +731,22 @@ impl fmt::Debug for Request {
         .field("kind", kind)
         .field("len", len)
         .finish_non_exhaustive(),
+      Request::SectionPreDigest { landing, kind, len } => f
+        .debug_struct("SectionPreDigest")
+        .field("landing", landing)
+        .field("kind", kind)
+        .field("len", len)
+        .finish(),
       Request::Part { landing, bytes } => f
         .debug_struct("Part")
         .field("landing", landing)
         .field("len", &bytes.len())
+        .finish_non_exhaustive(),
+      Request::PartPreDigested { landing, slab } => f
+        .debug_struct("PartPreDigested")
+        .field("landing", landing)
+        .field("slab_offset", &slab.slab_offset())
+        .field("len", &slab.len())
         .finish_non_exhaustive(),
       Request::Commit { landing, sync } => f
         .debug_struct("Commit")
@@ -811,6 +849,14 @@ impl fmt::Debug for Request {
         .field("len", len)
         .field("max_extent_bytes", max_extent_bytes)
         .finish_non_exhaustive(),
+      Request::PlanTexts {
+        repository,
+        identities,
+      } => f
+        .debug_struct("PlanTexts")
+        .field("repository", repository)
+        .field("identities", &identities.len())
+        .finish(),
       Request::FlatChunkBatches => f.write_str("FlatChunkBatches"),
       Request::Read { offset, len } => f
         .debug_struct("Read")
@@ -1180,7 +1226,13 @@ fn dispatch_request(
         .and_then(|()| store.landing_section(kind, len));
       landings.failed_lets_go(store, step).map(|()| Reply::Unit)
     }
+    Request::SectionPreDigest { landing, kind, len } => {
+      dispatch_section_predigest(store, landings, landing, kind, len)
+    }
     Request::Part { landing, bytes } => dispatch_part(store, landings, landing, bytes),
+    Request::PartPreDigested { landing, slab } => {
+      dispatch_part_predigested(store, landings, landing, slab)
+    }
     Request::Commit { landing, sync } => landings
       .check(landing)
       .and_then(|()| {
@@ -1277,9 +1329,32 @@ fn dispatch_request(
         max_extent_bytes,
       )
       .map(Reply::MaybeReadPlan),
+    Request::PlanTexts {
+      repository,
+      identities,
+    } => store
+      .plan_texts(staging, repository, &identities)
+      .map(Reply::TextReadPlan),
     Request::FlatChunkBatches => Ok(Reply::Count(store.flat_chunk_batches())),
     Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
   }
+}
+
+/// Begins a keyed non-`Texts` section on a sliced landing and returns its sealed
+/// [`PreDigestContext`].
+fn dispatch_section_predigest(
+  store: &mut Store,
+  landings: &mut Landings,
+  landing: u64,
+  kind: SectionKind,
+  len: u64,
+) -> Result<Reply, StoreError> {
+  let step = landings
+    .check(landing)
+    .and_then(|()| store.landing_section_predigest(kind, len));
+  landings
+    .failed_lets_go(store, step)
+    .map(Reply::PreDigestContext)
 }
 
 /// Writes one part of a sliced landing and returns the emptied caller buffer for reuse.
@@ -1300,6 +1375,24 @@ fn dispatch_part(
     bytes.clear();
     Reply::Bytes(bytes)
   })
+}
+
+/// Writes one sealed multi-MiB [`PreDigestedSlab`] (bounded by [`predigest_slab_cap`]) of a sliced
+/// landing and returns the emptied slab buffer for reuse.
+fn dispatch_part_predigested(
+  store: &mut Store,
+  landings: &mut Landings,
+  landing: u64,
+  slab: PreDigestedSlab,
+) -> Result<Reply, StoreError> {
+  let cap = predigest_slab_cap().get();
+  let step = landings.check(landing).and_then(|()| {
+    if slab.len() > cap {
+      return Err(StoreError::Sizing("a pre-digested slab past the slab cap"));
+    }
+    store.landing_part_predigested(slab)
+  });
+  landings.failed_lets_go(store, step).map(Reply::Bytes)
 }
 
 /// Appends one slice of a text to the caller's reusable buffer `into` (`Request::Text`).
@@ -1430,11 +1523,11 @@ impl Landings {
 
   /// `step`, letting the open landing go when it failed on it (a section's bytes out of order, a write refused), so a
   /// landing is committed whole or not at all.
-  fn failed_lets_go(
+  fn failed_lets_go<T>(
     &mut self,
     store: &mut Store,
-    step: Result<(), StoreError>,
-  ) -> Result<(), StoreError> {
+    step: Result<T, StoreError>,
+  ) -> Result<T, StoreError> {
     if let Err(error) = &step
       && !matches!(error, StoreError::NoLanding)
     {
@@ -1512,6 +1605,7 @@ impl StoreHandle {
         | Request::PlacesFlat { .. }
         | Request::PlanSpans { .. }
         | Request::PlanPayloadSpan { .. }
+        | Request::PlanTexts { .. }
     ) {
       Timing::Read
     } else {
@@ -1912,6 +2006,27 @@ impl StoreHandle {
     }
   }
 
+  /// Plans a batch of text reads in `repository` on the store owner ([`Store::plan_texts`]),
+  /// returning a parallel [`VerifiedReadPlan`] for base-free [`crate::texts::Form::Raw`] rows plus
+  /// explicit fallback (deltified / non-`Raw`) and missing ID lists (Wave 13.2 `W13.2-C1`,
+  /// unblocking `W13.2-D2`).
+  pub async fn plan_texts(
+    &self,
+    repository: u128,
+    identities: Vec<Identity>,
+  ) -> Result<TextReadPlan, OwnerError> {
+    match self
+      .ask_read(Request::PlanTexts {
+        repository,
+        identities,
+      })
+      .await?
+    {
+      Reply::TextReadPlan(plan) => Ok(plan),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
   /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`] so far
   /// ([`Store::flat_chunk_batches`]).
   pub async fn flat_chunk_batches(&self) -> Result<u64, OwnerError> {
@@ -2069,6 +2184,26 @@ impl SlicedLanding {
     }
   }
 
+  /// Begins the next keyed non-`Texts` section (`Payload` or `Record`) and returns a sealed
+  /// [`PreDigestContext`] authorizing off-owner parallel slab pre-digesting (Wave 13.2
+  /// `W13.2-C1`). Refuses non-keyed sections and [`SectionKind::Texts`] with a typed
+  /// [`OwnerError::Store`] refusal.
+  pub async fn section_predigest(
+    &mut self,
+    kind: SectionKind,
+    len: u64,
+  ) -> Result<PreDigestContext, OwnerError> {
+    let request = Request::SectionPreDigest {
+      landing: self.number,
+      kind,
+      len,
+    };
+    match self.handle.ask(request).await? {
+      Reply::PreDigestContext(context) => Ok(context),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
   /// Writes the next `bytes` of the open section, at most one piece ([`PIECE_BYTES`]: the read's unit, so a landing in
   /// flight holds no more than a piece a request); moved in, and answered with the same buffer emptied once written, for
   /// the caller to fill with the next part (P7's finding (2): a fresh buffer a part was one of an import's copies of its
@@ -2077,6 +2212,20 @@ impl SlicedLanding {
     let request = Request::Part {
       landing: self.number,
       bytes,
+    };
+    match self.handle.ask(request).await? {
+      Reply::Bytes(buffer) => Ok(buffer),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
+  /// Writes one sealed off-owner [`PreDigestedSlab`] (at most [`predigest_slab_cap`] bytes) into
+  /// the open keyed section and returns the emptied slab buffer for reuse. Refused, the landing is
+  /// abandoned and the buffer is dropped.
+  pub async fn part_predigested(&mut self, slab: PreDigestedSlab) -> Result<Vec<u8>, OwnerError> {
+    let request = Request::PartPreDigested {
+      landing: self.number,
+      slab,
     };
     match self.handle.ask(request).await? {
       Reply::Bytes(buffer) => Ok(buffer),

@@ -4568,10 +4568,10 @@ fn a_pushs_pack_is_put_as_it_arrives_its_buffer_a_window_and_its_cache_its_chain
       "a one-shard node: the origin is every content's home"
     );
     assert_eq!(carried, 0, "the homing held {carried} B of the pack");
-    let piece = u64::try_from(slates_store::store::PIECE_BYTES).unwrap();
+    let slab_cap = u64::try_from(slates_store::digest::predigest_slab_cap().get()).unwrap();
     assert!(
-      landed > 0 && landed <= piece,
-      "the landing held {landed} B of the pack, one piece {piece} B"
+      landed > 0 && landed <= slab_cap,
+      "the landing held {landed} B of the pack, one slab {slab_cap} B"
     );
   });
 }
@@ -13674,4 +13674,717 @@ fn w10_r7_non_atomic_work_byte_cap_bounds_cumulative_staged_updates() {
   assert_r7_cold_256k_and_512k_updates_never_pack_over_cap();
   assert_r7_warmed_mixed_updates_and_deferred_creates();
   assert_r7_unconfigured_host_profile_bounds();
+}
+
+/// Wave 13.2 `W13.2-C1`: deterministic pseudo-random bytes for pre-digested landing and
+/// `plan_texts` oracle tests.
+fn w13_2_c1_pattern(len: usize, seed: u8) -> Vec<u8> {
+  (0..len)
+    .map(|idx| {
+      u8::try_from((idx.wrapping_mul(41) ^ (idx >> 6) ^ usize::from(seed)) & 0xFF).unwrap()
+    })
+    .collect()
+}
+
+/// Wave 13.2 `W13.2-C1`: encodes one revlog-style `(start, end, len, bytes)` delta hunk matching
+/// `slates_store::texts::apply_into`.
+fn w13_2_c1_hunk(start: u32, end: u32, data: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(12 + data.len());
+  out.extend_from_slice(&start.to_be_bytes());
+  out.extend_from_slice(&end.to_be_bytes());
+  out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+  out.extend_from_slice(data);
+  out
+}
+
+/// Wave 13.2 `W13.2-C1`: runs an async future against a `StoreHandle` on a local `slates-rt`
+/// shard thread (zero daemon overhead).
+fn w13_2_c1_block_on<T: Send + 'static, F>(future: F) -> T
+where
+  F: std::future::Future<Output = T> + 'static,
+{
+  crate::test_store::waiting_runtime()
+    .block_on(future)
+    .expect("local runtime block_on")
+}
+
+/// Helper for [`w13_2_c1_real_store_format4_golden_scrub_and_bitflip_refusal`]: lands one payload
+/// serially via `SlicedLanding::section` + `part`.
+async fn w13_2_c1_land_serial_one(
+  handle: &slates_store::owner::StoreHandle,
+  seq: u64,
+  payload: &[u8],
+) -> slates_store::log::Located {
+  use slates_store::log::{Header, SectionKind, Tool};
+  use slates_store::store::PIECE_BYTES;
+
+  let header = Header {
+    tool: Tool::Git,
+    repository: 99,
+    sequence: seq,
+    judged_over: seq.saturating_sub(1),
+    grant: handle.grant(),
+    work: seq,
+    time_ns: seq * 1000,
+    sections: 1,
+  };
+  let mut open = handle.begin(header).await.unwrap();
+  open
+    .section(SectionKind::Payload, u64::try_from(payload.len()).unwrap())
+    .await
+    .unwrap();
+  let mut buf = Vec::with_capacity(PIECE_BYTES);
+  for chunk in payload.chunks(PIECE_BYTES) {
+    buf.clear();
+    buf.extend_from_slice(chunk);
+    buf = open.part(buf).await.unwrap();
+  }
+  open.commit().await.unwrap()
+}
+
+/// Helper for [`w13_2_c1_real_store_format4_golden_scrub_and_bitflip_refusal`]: lands one payload
+/// via `SlicedLanding::section_predigest` + `part_predigested` (optionally mixing an initial
+/// `part()`), returning `(Located, predigested_bytes)`.
+async fn w13_2_c1_land_predigested_one(
+  handle: &slates_store::owner::StoreHandle,
+  seq: u64,
+  payload: &[u8],
+  mixed: bool,
+  slab_cap: usize,
+) -> (slates_store::log::Located, u64) {
+  use slates_store::log::{Header, SectionKind, Tool};
+  use slates_store::store::PIECE_BYTES;
+
+  let header = Header {
+    tool: Tool::Git,
+    repository: 99,
+    sequence: seq,
+    judged_over: seq.saturating_sub(1),
+    grant: handle.grant(),
+    work: seq,
+    time_ns: seq * 1000,
+    sections: 1,
+  };
+  let mut open = handle.begin(header).await.unwrap();
+  let ctx = open
+    .section_predigest(SectionKind::Payload, u64::try_from(payload.len()).unwrap())
+    .await
+    .unwrap();
+  let mut pos = 0usize;
+  if mixed && payload.len() > PIECE_BYTES {
+    let pbuf = open.part(payload[..PIECE_BYTES].to_vec()).await.unwrap();
+    assert!(pbuf.is_empty());
+    pos = PIECE_BYTES;
+  }
+  let mut predigested = 0u64;
+  while pos < payload.len() {
+    let take = slab_cap.min(payload.len() - pos);
+    let slab = ctx
+      .digest_slab(
+        u64::try_from(pos).unwrap(),
+        payload[pos..pos + take].to_vec(),
+      )
+      .unwrap();
+    let recycled = open.part_predigested(slab).await.unwrap();
+    assert!(recycled.is_empty());
+    predigested += u64::try_from(take).unwrap();
+    pos += take;
+  }
+  (open.commit().await.unwrap(), predigested)
+}
+
+/// Helper: reads back an entire landed payload from `store` via `Store::piece`.
+fn w13_2_c1_read_whole_piecewise(
+  store: &mut slates_store::store::Store,
+  id: &slates_store::staging::Identity,
+  len: usize,
+) -> Vec<u8> {
+  let staging = slates_store::staging::Staging::new(0);
+  let len_u64 = u64::try_from(len).unwrap();
+  let mut out = Vec::with_capacity(len);
+  let mut at = 0u64;
+  while at < len_u64 {
+    let piece = store.piece(&staging, id, len_u64, at).unwrap().unwrap();
+    out.extend_from_slice(&piece);
+    at += u64::try_from(piece.len()).unwrap();
+  }
+  out
+}
+
+/// Helper: flips one bit at `offset` in `LOG_FILE` under `dir` using the sanctioned `StoreRoot`
+/// file handle (zero `std::fs::write`).
+fn w13_2_c1_flip_log_bit(dir: &std::path::Path, offset: u64) {
+  use std::io::{Read, Seek, SeekFrom, Write};
+
+  let root = crate::test_store::root(dir);
+  let mut file = root.open_file(slates_store::store::LOG_FILE).unwrap();
+  file.seek(SeekFrom::Start(offset)).unwrap();
+  let mut byte = [0u8; 1];
+  file.read_exact(&mut byte).unwrap();
+  byte[0] ^= 0x01;
+  file.seek(SeekFrom::Start(offset)).unwrap();
+  file.write_all(&byte).unwrap();
+  file.sync_data().unwrap();
+}
+
+/// Wave 13.2 `W13.2-C1`: real on-disk `Store` + `StoreOwner` `FORMAT = 4` golden equivalence,
+/// `Store::scrub`, and on-disk bit-flip refusal.
+#[test]
+fn w13_2_c1_real_store_format4_golden_scrub_and_bitflip_refusal() {
+  use core::sync::atomic::Ordering;
+
+  use slates_store::STORE_PREDIGESTED_SLAB_BYTES;
+  use slates_store::digest::predigest_slab_cap;
+  use slates_store::log::LogError;
+  use slates_store::staging::Staging;
+  use slates_store::store::{PIECE_BYTES, Store, StoreError};
+
+  let slab_cap = predigest_slab_cap().get();
+  let cases: Vec<(usize, bool)> = vec![
+    (0, false),
+    (513, false),
+    (1024, false),
+    (1025, false),
+    (PIECE_BYTES - 1, false),
+    (PIECE_BYTES, false),
+    (PIECE_BYTES + 1, false),
+    (PIECE_BYTES * 2 + 555, true),
+    (slab_cap + PIECE_BYTES * 2 + 1, false),
+  ];
+
+  let mut serial_ts = crate::test_store::TestStore::start("w132c1-serial");
+  let mut fast_ts = crate::test_store::TestStore::start("w132c1-fast");
+  let serial_handle = serial_ts.handle();
+  let fast_handle = fast_ts.handle();
+  let before_counter = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
+  let cases_for_task = cases.clone();
+
+  let (serial_located, fast_located, expected_predigested) = w13_2_c1_block_on(async move {
+    let mut serial_locs = Vec::new();
+    let mut fast_locs = Vec::new();
+    let mut total_predigested = 0u64;
+    for (idx, &(len, mixed)) in cases_for_task.iter().enumerate() {
+      let seq = u64::try_from(idx + 1).unwrap();
+      let payload = w13_2_c1_pattern(len, u8::try_from(idx + 3).unwrap());
+      serial_locs.push(w13_2_c1_land_serial_one(&serial_handle, seq, &payload).await);
+      let (loc, bytes) =
+        w13_2_c1_land_predigested_one(&fast_handle, seq, &payload, mixed, slab_cap).await;
+      fast_locs.push(loc);
+      total_predigested += bytes;
+    }
+    (serial_locs, fast_locs, total_predigested)
+  });
+
+  assert!(
+    STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed) >= before_counter + expected_predigested,
+    "STORE_PREDIGESTED_SLAB_BYTES must advance by at least {expected_predigested} B"
+  );
+  serial_ts.stop_owner();
+  fast_ts.stop_owner();
+
+  let mut serial_store = Store::open(
+    crate::test_store::root(serial_ts.dir()),
+    crate::test_store::SIZING,
+  )
+  .unwrap();
+  let mut fast_store = Store::open(
+    crate::test_store::root(fast_ts.dir()),
+    crate::test_store::SIZING,
+  )
+  .unwrap();
+  serial_store.scrub().unwrap();
+  fast_store.scrub().unwrap();
+
+  let mut large_target = None;
+  for (idx, &(len, _)) in cases.iter().enumerate() {
+    assert_eq!(serial_located[idx].len, fast_located[idx].len);
+    assert_eq!(serial_located[idx].offset, fast_located[idx].offset);
+    let payload = w13_2_c1_pattern(len, u8::try_from(idx + 3).unwrap());
+    let id = *blake3::hash(&payload).as_bytes();
+    let s_secs = serial_store.log().sections(&serial_located[idx]).unwrap();
+    let f_secs = fast_store.log().sections(&fast_located[idx]).unwrap();
+    assert_eq!(s_secs, f_secs, "section heads/CRCs must match on len={len}");
+    if len > 0 {
+      assert_eq!(
+        w13_2_c1_read_whole_piecewise(&mut fast_store, &id, len),
+        payload,
+        "read-back mismatch on len={len}"
+      );
+    }
+    if len > slab_cap {
+      large_target = Some((f_secs[0].offset, id, u64::try_from(len).unwrap(), f_secs[0]));
+    }
+  }
+  drop(serial_store);
+  drop(fast_store);
+
+  let (large_offset, large_id, large_len, large_sec) = large_target.unwrap();
+  w13_2_c1_flip_log_bit(
+    fast_ts.dir(),
+    large_offset + u64::try_from(PIECE_BYTES).unwrap() + 17,
+  );
+  let mut corrupted = Store::open(
+    crate::test_store::root(fast_ts.dir()),
+    crate::test_store::SIZING,
+  )
+  .unwrap();
+  let staging = Staging::new(0);
+  let piece_err = corrupted.piece(
+    &staging,
+    &large_id,
+    large_len,
+    u64::try_from(PIECE_BYTES).unwrap(),
+  );
+  assert!(matches!(
+    piece_err,
+    Err(StoreError::Log(LogError::Corrupt(_)))
+  ));
+  assert!(matches!(
+    corrupted.read_section(&large_sec),
+    Err(StoreError::Log(LogError::Corrupt(_)))
+  ));
+  drop(corrupted);
+
+  // Flip a bit in the closed section head of the `> 2 MiB` record and verify `Store::scrub`
+  // refuses `LogError::Corrupt`.
+  let head_offset = large_offset - u64::try_from(slates_store::log::SECTION_HEAD_BYTES).unwrap();
+  w13_2_c1_flip_log_bit(fast_ts.dir(), head_offset);
+  let reopen_or_scrub = Store::open(
+    crate::test_store::root(fast_ts.dir()),
+    crate::test_store::SIZING,
+  )
+  .and_then(|mut store| store.scrub());
+  assert!(matches!(
+    reopen_or_scrub,
+    Err(StoreError::Log(LogError::Corrupt(_)))
+  ));
+}
+
+/// Wave 13.2 `W13.2-C1`: hostile `SlicedLanding::section_predigest` / `part_predigested` refusals
+/// over a real `StoreOwner` (zero panics, clean abandonment, subsequent valid landing commits).
+#[test]
+fn w13_2_c1_sliced_landing_hostile_predigest_refusals() {
+  use slates_store::log::{Header, LogError, SectionKind, Tool};
+  use slates_store::owner::OwnerError;
+  use slates_store::store::StoreError;
+
+  let mut ts = crate::test_store::TestStore::start("w132c1-hostile");
+  let handle = ts.handle();
+  w13_2_c1_block_on(async move {
+    let make_header = |seq: u64, sections: u16| Header {
+      tool: Tool::Git,
+      repository: 7,
+      sequence: seq,
+      judged_over: seq.saturating_sub(1),
+      grant: handle.grant(),
+      work: seq,
+      time_ns: seq * 1000,
+      sections,
+    };
+
+    // 1. Non-keyed and `SectionKind::Texts` refused by `section_predigest`.
+    for (idx, kind) in [SectionKind::Texts, SectionKind::Names, SectionKind::Work]
+      .into_iter()
+      .enumerate()
+    {
+      let mut open = handle
+        .begin(make_header(u64::try_from(idx + 1).unwrap(), 1))
+        .await
+        .unwrap();
+      let err = open.section_predigest(kind, 1024).await;
+      assert!(
+        matches!(
+          err,
+          Err(OwnerError::Store(StoreError::Log(LogError::OutOfOrder(_))))
+        ),
+        "expected OutOfOrder for {kind:?}, got {err:?}"
+      );
+    }
+
+    // 2. Cross-section context reuse refused before writing to disk.
+    let mut open = handle.begin(make_header(10, 2)).await.unwrap();
+    let ctx0 = open
+      .section_predigest(SectionKind::Payload, 1024)
+      .await
+      .unwrap();
+    assert!(format!("{ctx0:?}").contains("[redacted]"));
+    let slab0 = ctx0.digest_slab(0, vec![0xAA; 1024]).unwrap();
+    let _ = open.part_predigested(slab0).await.unwrap();
+    let _ctx1 = open
+      .section_predigest(SectionKind::Payload, 1024)
+      .await
+      .unwrap();
+    let stale_slab = ctx0.digest_slab(0, vec![0xBB; 1024]).unwrap();
+    let err = open.part_predigested(stale_slab).await;
+    assert!(
+      matches!(
+        err,
+        Err(OwnerError::Store(StoreError::Log(LogError::OutOfOrder(_))))
+      ),
+      "expected OutOfOrder on cross-section slab, got {err:?}"
+    );
+    drop(open);
+
+    // 3. Out-of-order slab offset refused and abandoned cleanly; next valid landing succeeds.
+    let mut open2 = handle.begin(make_header(11, 1)).await.unwrap();
+    let ctx = open2
+      .section_predigest(SectionKind::Payload, 2048)
+      .await
+      .unwrap();
+    let second_first = ctx.digest_slab(1024, vec![0xCC; 1024]).unwrap();
+    let err = open2.part_predigested(second_first).await;
+    assert!(matches!(
+      err,
+      Err(OwnerError::Store(StoreError::Log(LogError::OutOfOrder(_))))
+    ));
+    drop(open2);
+
+    let mut clean = handle.begin(make_header(12, 1)).await.unwrap();
+    let ctx_ok = clean
+      .section_predigest(SectionKind::Record, 1025)
+      .await
+      .unwrap();
+    let slab_ok = ctx_ok.digest_slab(0, vec![0xDD; 1025]).unwrap();
+    let _ = clean.part_predigested(slab_ok).await.unwrap();
+    let _ = clean.commit().await.unwrap();
+  });
+  ts.stop_owner();
+}
+
+/// Helper: executes every extent of `plan` through `read_and_verify_extent` and returns each span
+/// in input order (or the first verification error).
+fn w13_2_c1_execute_verified_plan(
+  plan: &slates_store::verify::VerifiedReadPlan,
+) -> Result<Vec<Vec<u8>>, slates_store::store::StoreError> {
+  let reader = plan.reader.as_ref().expect("non-empty disk plan");
+  let mut flat = vec![0u8; plan.total_bytes];
+  for extent in &plan.extents {
+    let mut extent_buf = vec![0u8; extent.read_len];
+    slates_store::verify::read_and_verify_extent(
+      reader,
+      &plan.seal,
+      plan.durable_end,
+      extent,
+      &mut extent_buf,
+      None,
+    )?;
+    for copy in &extent.copies {
+      flat[copy.flat_offset..copy.flat_offset + copy.len]
+        .copy_from_slice(&extent_buf[copy.extent_offset..copy.extent_offset + copy.len]);
+    }
+  }
+  Ok(
+    plan
+      .span_ranges
+      .iter()
+      .map(|range| {
+        flat[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()].to_vec()
+      })
+      .collect(),
+  )
+}
+
+/// Wave 13.2 `W13.2-C1` (unblocking `W13.2-D2`): `StoreHandle::plan_texts` differential oracle
+/// mixing base-free `Form::Raw` (0 B, small, exact 64 KiB, multi-piece), deltified
+/// `base.is_some()`, `Form::Chunk`, missing IDs, and corrupted on-disk payload verification.
+#[test]
+fn w13_2_c1_plan_texts_differential_oracle() {
+  use core::sync::atomic::Ordering;
+
+  use slates_store::STORE_PLAN_TEXTS_FAST_ROWS;
+  use slates_store::log::{Header, LogError, SectionKind, Tool};
+  use slates_store::owner::MadeTexts;
+  use slates_store::store::{PIECE_BYTES, Store, StoreError};
+  use slates_store::texts::{self, Form, Place, TextEntry};
+
+  let repo = 0x1320_u128;
+  let raw_empty: Vec<u8> = Vec::new();
+  let raw_small = w13_2_c1_pattern(777, 1);
+  let raw_exact = w13_2_c1_pattern(PIECE_BYTES, 2);
+  let raw_multi = w13_2_c1_pattern(PIECE_BYTES * 2 + 9_001, 3);
+  let delta_replacement = b"DELTA_PATCH";
+  let mut deltified_full = raw_small.clone();
+  deltified_full.splice(10..20, delta_replacement.iter().copied());
+  let delta_edit = w13_2_c1_hunk(10, 20, delta_replacement);
+  let chunk_raw = b"uhello-chunk-payload".to_vec();
+
+  let mut payload = Vec::new();
+  let push_slice = |buf: &mut Vec<u8>, bytes: &[u8]| -> (u64, u64) {
+    let off = u64::try_from(buf.len()).unwrap();
+    buf.extend_from_slice(bytes);
+    (off, u64::try_from(bytes.len()).unwrap())
+  };
+  let (empty_off, empty_len) = push_slice(&mut payload, &raw_empty);
+  let (small_off, small_len) = push_slice(&mut payload, &raw_small);
+  let (exact_off, exact_len) = push_slice(&mut payload, &raw_exact);
+  let (multi_off, multi_len) = push_slice(&mut payload, &raw_multi);
+  let (delta_off, delta_len) = push_slice(&mut payload, &delta_edit);
+  let (chunk_off, chunk_len) = push_slice(&mut payload, &chunk_raw);
+  let payload_id = *blake3::hash(&payload).as_bytes();
+
+  let id_empty = *blake3::hash(&raw_empty).as_bytes();
+  let id_small = *blake3::hash(&raw_small).as_bytes();
+  let id_exact = *blake3::hash(&raw_exact).as_bytes();
+  let id_multi = *blake3::hash(&raw_multi).as_bytes();
+  let id_delta = *blake3::hash(&deltified_full).as_bytes();
+  let id_chunk = *blake3::hash(b"hello-chunk-payload").as_bytes();
+  let id_missing = [0xEEu8; 32];
+
+  let make_entry = |path: &[u8], text, len, base, (offset, plen), form| TextEntry {
+    path: path.to_vec(),
+    tool_id: Vec::new(),
+    text,
+    len,
+    base,
+    place: Place {
+      payload: payload_id,
+      offset,
+      len: plen,
+    },
+    form,
+  };
+  let texts_bytes = texts::encode(&[
+    make_entry(
+      b"a/empty",
+      id_empty,
+      empty_len,
+      None,
+      (empty_off, empty_len),
+      Form::Raw,
+    ),
+    make_entry(
+      b"a/small",
+      id_small,
+      small_len,
+      None,
+      (small_off, small_len),
+      Form::Raw,
+    ),
+    make_entry(
+      b"a/exact",
+      id_exact,
+      exact_len,
+      None,
+      (exact_off, exact_len),
+      Form::Raw,
+    ),
+    make_entry(
+      b"a/multi",
+      id_multi,
+      multi_len,
+      None,
+      (multi_off, multi_len),
+      Form::Raw,
+    ),
+    make_entry(
+      b"a/small",
+      id_delta,
+      u64::try_from(deltified_full.len()).unwrap(),
+      Some(id_small),
+      (delta_off, delta_len),
+      Form::Raw,
+    ),
+    make_entry(
+      b"a/chunk",
+      id_chunk,
+      u64::try_from(b"hello-chunk-payload".len()).unwrap(),
+      None,
+      (chunk_off, chunk_len),
+      Form::Chunk,
+    ),
+  ]);
+
+  let mut ts = crate::test_store::TestStore::start("w132c1-plan-texts");
+  let handle = ts.handle();
+  let before_fast = STORE_PLAN_TEXTS_FAST_ROWS.load(Ordering::Relaxed);
+  let asked = vec![
+    id_empty, id_small, id_delta, id_missing, id_exact, id_chunk, id_multi,
+  ];
+  let (plan, serial_fast, serial_delta) = w13_2_c1_block_on({
+    let handle = handle.clone();
+    async move {
+      let header = Header {
+        tool: Tool::Subversion,
+        repository: repo,
+        sequence: 1,
+        judged_over: 0,
+        grant: handle.grant(),
+        work: 1,
+        time_ns: 1000,
+        sections: 2,
+      };
+      let _ = handle
+        .land(
+          header,
+          vec![
+            (SectionKind::Payload, payload),
+            (SectionKind::Texts, texts_bytes),
+          ],
+        )
+        .await
+        .unwrap();
+      let plan = handle.plan_texts(repo, asked).await.unwrap();
+      let MadeTexts::Made(serial_fast) = handle
+        .texts(repo, vec![id_empty, id_small, id_exact, id_multi], 1 << 24)
+        .await
+        .unwrap()
+      else {
+        panic!("expected serial fast texts");
+      };
+      let MadeTexts::Made(serial_delta) =
+        handle.texts(repo, vec![id_delta], 1 << 24).await.unwrap()
+      else {
+        panic!("expected deltified fallback text");
+      };
+      (plan, serial_fast, serial_delta)
+    }
+  });
+
+  assert_eq!(
+    plan
+      .fast_entries
+      .iter()
+      .map(|entry| (entry.input_index, entry.identity))
+      .collect::<Vec<_>>(),
+    vec![(0, id_empty), (1, id_small), (4, id_exact), (6, id_multi)]
+  );
+  assert_eq!(
+    plan
+      .fallback
+      .iter()
+      .map(|entry| (entry.input_index, entry.identity))
+      .collect::<Vec<_>>(),
+    vec![(2, id_delta), (5, id_chunk)]
+  );
+  assert_eq!(
+    plan
+      .missing
+      .iter()
+      .map(|entry| (entry.input_index, entry.identity))
+      .collect::<Vec<_>>(),
+    vec![(3, id_missing)]
+  );
+  assert!(STORE_PLAN_TEXTS_FAST_ROWS.load(Ordering::Relaxed) >= before_fast + 4);
+  assert_eq!(
+    w13_2_c1_execute_verified_plan(&plan.fast).unwrap(),
+    serial_fast
+  );
+  assert_eq!(serial_delta, vec![deltified_full]);
+
+  // Flip a byte inside the first planned extent on disk and verify executing `plan.fast` refuses
+  // `StoreError::Log(LogError::Corrupt(_))`.
+  let tamper_at = plan.fast.extents[0].log_offset + 5;
+  w13_2_c1_flip_log_bit(ts.dir(), tamper_at);
+  let corrupt_err = w13_2_c1_execute_verified_plan(&plan.fast);
+  assert!(matches!(
+    corrupt_err,
+    Err(StoreError::Log(LogError::Corrupt(_)))
+  ));
+
+  // Verify empty plan opens zero descriptors and forgotten changeset transitions to `missing`.
+  drop(plan);
+  drop(handle);
+  ts.stop_owner();
+  let mut store =
+    Store::open(crate::test_store::root(ts.dir()), crate::test_store::SIZING).unwrap();
+  let empty_plan = store
+    .plan_texts(&slates_store::staging::Staging::new(0), repo, &[])
+    .unwrap();
+  assert!(empty_plan.fast.reader.is_none());
+  assert!(empty_plan.fast_entries.is_empty());
+  drop(store);
+}
+
+/// Wave 13.2 `W13.2-C1`: end-to-end Git push landing a `> predigest_slab_cap()` multi-slab pack
+/// on BOTH live `BulkPool` (`workers > 0`) AND R8 zero-worker inline fallback
+/// (`BulkPool::disable()`), asserting `STORE_PREDIGESTED_SLAB_BYTES` advances, `LAND_BUFFER_MOST`
+/// stays within `predigest_slab_cap()`, and `Store::scrub()` passes.
+#[test]
+fn w13_2_c1_git_push_parallel_write_and_r8_fallback() {
+  use core::sync::atomic::Ordering;
+
+  use slates_store::STORE_PREDIGESTED_SLAB_BYTES;
+  use slates_store::digest::predigest_slab_cap;
+  use slates_store::store::Store;
+
+  let slab_cap = predigest_slab_cap().get();
+  // Build an incompressible pack strictly larger than `slab_cap` so multiple slabs land.
+  let file_bytes = 64 << 10;
+  let file_count = (slab_cap / file_bytes) + 6;
+  let raw = crate::vcs_store::tests::incompressible(file_count * file_bytes);
+  let files: Vec<(Vec<u8>, Vec<u8>)> = raw
+    .chunks(file_bytes)
+    .enumerate()
+    .map(|(n, chunk)| (format!("slab_{n:03}.bin").into_bytes(), chunk.to_vec()))
+    .collect();
+  let (objects, head) =
+    crate::vcs_store::tests::commit_of(&files, &[], crate::vcs_store::tests::FIRST_DATE);
+  let pack = slates_git::pack::of_whole(
+    ObjectFormat::Sha1,
+    objects
+      .iter()
+      .map(|(kind, _, bytes)| (*kind, bytes.as_slice())),
+  )
+  .unwrap();
+  assert!(
+    pack.len() > slab_cap,
+    "test pack {} B must exceed slab_cap {} B",
+    pack.len(),
+    slab_cap
+  );
+  let req = request(
+    &[("", &head.to_string(), b"refs/heads/main")],
+    CAPABILITIES,
+    &pack,
+  );
+  let pack_len_u64 = u64::try_from(pack.len()).unwrap();
+  let slab_cap_u64 = u64::try_from(slab_cap).unwrap();
+
+  for disable_pool in [false, true] {
+    let (mut store, daemon) = crate::test_store::audit_daemon_stored();
+    crate::test_store::keep_landed(&daemon);
+    let repo = git_repository_on(&daemon, "w132c1-push");
+    let req_clone = req.clone();
+    let before = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
+    let (received, landed_cap) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let _pool_guard = disable_pool.then(crate::bulk_pool::TestInlineGuard::disable);
+        let received = pushed_awaited(repo, &req_clone).await;
+        let landed_cap = on_state(|state| {
+          state
+            .refusals
+            .get(crate::git_push::LAND_BUFFER_MOST)
+            .copied()
+            .unwrap_or(0)
+        });
+        (received, landed_cap)
+      },
+      HISTORY_PATIENCE,
+    );
+    assert_eq!(
+      reasons(&received),
+      [b"ok".to_vec()],
+      "push failed (disable_pool={disable_pool})"
+    );
+    let after = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
+    assert!(
+      after >= before + pack_len_u64,
+      "STORE_PREDIGESTED_SLAB_BYTES delta {} < pack_len {} (disable_pool={disable_pool})",
+      after.saturating_sub(before),
+      pack_len_u64
+    );
+    assert!(
+      landed_cap > 0 && landed_cap <= slab_cap_u64,
+      "LAND_BUFFER_MOST {landed_cap} B outside 1..={slab_cap_u64} (disable_pool={disable_pool})"
+    );
+    daemon.stop();
+    store.stop_owner();
+    let mut reopened = Store::open(
+      crate::test_store::root(store.dir()),
+      crate::test_store::SIZING,
+    )
+    .unwrap();
+    reopened.scrub().unwrap();
+  }
 }

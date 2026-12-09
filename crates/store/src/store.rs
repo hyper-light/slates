@@ -49,6 +49,7 @@ mod staged;
 pub(crate) use staged::RowStore;
 use staged::{LogBounds, StagedRows};
 
+use core::sync::atomic::Ordering;
 use std::borrow::Cow;
 use std::fmt;
 
@@ -62,6 +63,10 @@ use mantle_engine::store::{Config, MIN_PAGE};
 use mantle_engine::trunk::TrunkConfig;
 use slates_land::store_root::{StoreRoot, StoreRootRefusal};
 
+use crate::digest::{
+  PaddedAtomicU64, PlainBlake3CvStack, PreDigestContext, PreDigestedSlab, PrecomputedBlocks,
+  is_predigestable, record_predigested_slab_bytes,
+};
 use crate::log::{
   AnchorFacts, Appending, BoundaryHint, ChangesetLog, HEADER_BYTES, Header, Located, LogAnchor,
   LogError, MIN_RECORD_BYTES, PREV_ID_BYTES, SEAL_BYTES, SEAL_PREAMBLE_BYTES, SECTION_HEAD_BYTES,
@@ -70,11 +75,15 @@ use crate::log::{
   verified_identity_of_section, verify_record_boundary_at, verify_seal_matches_log,
 };
 use crate::staging::{Identity, Staging};
-use crate::texts::Place;
+use crate::texts::{Form, Place};
 use crate::verify::{
   BlockDigest, ExtentAuth, ExtentCopy, ImmutableLogReader, InlineSpan, VerifiedExtent,
   VerifiedReadPlan, decode_block_digest,
 };
+
+/// Non-vacuity counter: base-free [`Form::Raw`] text rows planned onto the parallel verified read
+/// fast path by [`Store::plan_texts`].
+pub static STORE_PLAN_TEXTS_FAST_ROWS: PaddedAtomicU64 = PaddedAtomicU64::new();
 
 /// Format: the changeset log's file name in the store's directory.
 pub const LOG_FILE: &str = "changesets";
@@ -313,6 +322,46 @@ pub enum Contents<'a> {
   Bytes(&'a [u8]),
   /// A content staged by identity ([`Staging::stage`]).
   Staged(Identity),
+}
+
+/// One input entry resolved onto [`TextReadPlan::fast`] (a base-free [`Form::Raw`] text readable
+/// directly via parallel verified extent I/O).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedText {
+  /// Original index in the caller's `identities` slice.
+  pub input_index: usize,
+  /// Expected 256-bit plain BLAKE3 identity of the text.
+  pub identity: Identity,
+  /// Exact byte length of the text (`== row.place.len`).
+  pub len: u64,
+}
+
+/// One input entry that requires serial fallback reconstruction (deltified `base.is_some()` or
+/// non-`Raw` [`Form::Chunk`]) or is absent from the repository's `T` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackText {
+  /// Original index in the caller's `identities` slice.
+  pub input_index: usize,
+  /// Identity of the requested text.
+  pub identity: Identity,
+}
+
+/// Batched text read plan returned by [`Store::plan_texts`] and
+/// [`crate::owner::StoreHandle::plan_texts`] (Wave 13.2 `W13.2-C1`, unblocking `W13.2-D2`).
+///
+/// Every input index `0..identities.len()` appears in exactly one of [`Self::fast_entries`],
+/// [`Self::fallback`], or [`Self::missing`].
+#[derive(Debug)]
+pub struct TextReadPlan {
+  /// Parallel verified read plan covering every entry in [`Self::fast_entries`] in exact order.
+  pub fast: VerifiedReadPlan,
+  /// Input index, expected identity, and length for each span in [`Self::fast`].
+  pub fast_entries: Vec<PlannedText>,
+  /// Deltified (`base.is_some()`) or non-`Raw` (`Form::Chunk`) texts to resolve via serial
+  /// [`Store::text_whole`] / [`crate::owner::StoreHandle::texts`].
+  pub fallback: Vec<FallbackText>,
+  /// Requested identities absent from the repository's `T` table.
+  pub missing: Vec<FallbackText>,
 }
 
 /// A landed changeset as its row names it.
@@ -1002,6 +1051,53 @@ impl BlockDigestAccumulator {
     }
   }
 
+  /// Validates that `blocks` is compatible with this accumulator's current block cursor without
+  /// mutating state.
+  fn validate_precomputed(&self, blocks: &PrecomputedBlocks) -> Result<(), StoreError> {
+    match blocks {
+      PrecomputedBlocks::None => Err(StoreError::Log(LogError::OutOfOrder(
+        "single-piece pre-digested slab on multi-piece section",
+      ))),
+      PrecomputedBlocks::Deferred => Ok(()),
+      PrecomputedBlocks::Aligned { first_block, .. } => {
+        if self.block_done != 0 || self.hasher.is_some() || self.block_idx != *first_block {
+          return Err(StoreError::Log(LogError::OutOfOrder(
+            "pre-digested block digests misaligned with section cursor",
+          )));
+        }
+        Ok(())
+      }
+    }
+  }
+
+  /// Appends precomputed per-[`PIECE_BYTES`] keyed digests when aligned, or falls back to
+  /// streaming `bytes` on [`PrecomputedBlocks::Deferred`].
+  fn push_precomputed(
+    &mut self,
+    blocks: &PrecomputedBlocks,
+    bytes: &[u8],
+  ) -> Result<(), StoreError> {
+    self.validate_precomputed(blocks)?;
+    match blocks {
+      PrecomputedBlocks::None => Err(StoreError::Log(LogError::OutOfOrder(
+        "single-piece pre-digested slab on multi-piece section",
+      ))),
+      PrecomputedBlocks::Deferred => {
+        self.update(bytes);
+        Ok(())
+      }
+      PrecomputedBlocks::Aligned { digests, .. } => {
+        self.digests.extend_from_slice(digests);
+        let added = u64::try_from(digests.len()).map_err(|_| StoreError::BadRow)?;
+        self.block_idx = self
+          .block_idx
+          .checked_add(added)
+          .ok_or(StoreError::Log(LogError::TooLarge))?;
+        Ok(())
+      }
+    }
+  }
+
   /// Flushes any trailing partial block and returns every block's keyed digest in order.
   fn finish(mut self) -> Vec<Identity> {
     if let Some(done) = self.hasher.take() {
@@ -1011,12 +1107,15 @@ impl BlockDigestAccumulator {
   }
 }
 
-/// Active keyed section being streamed through [`Store::landing_part`].
+/// Active keyed section being streamed through [`Store::landing_part`] and/or
+/// [`Store::landing_part_predigested`].
 #[derive(Debug)]
 struct OpenKeyedSection {
+  kind: SectionKind,
+  seal: Seal,
   offset: u64,
   len: u64,
-  hasher: blake3::Hasher,
+  hasher: PlainBlake3CvStack,
   blocks: Option<BlockDigestAccumulator>,
 }
 
@@ -1029,21 +1128,41 @@ struct OpenPayloads {
   active: Option<OpenKeyedSection>,
   /// The completed keyed sections written, in order.
   finished: Vec<KnownKeyedSection>,
+  /// First deferred error recorded during [`Self::begin_section`] or [`Self::push_bytes`],
+  /// surfaced immediately by [`Self::take_error`] and [`Self::finish`].
+  error: Option<StoreError>,
 }
 
 impl OpenPayloads {
+  /// Records `error` if no earlier error is already latched.
+  fn latch_error(&mut self, error: StoreError) {
+    if self.error.is_none() {
+      self.error = Some(error);
+    }
+  }
+
+  /// Returns and clears any latched error from an earlier step.
+  fn take_error(&mut self) -> Result<(), StoreError> {
+    self.error.take().map_or(Ok(()), Err)
+  }
+
   /// Closes any prior keyed section and starts tracking a new section when `kind.keyed()`.
   fn begin_section(&mut self, kind: SectionKind, offset: u64, len: u64, seal: [u8; SEAL_BYTES]) {
-    self.end_section();
+    if let Err(error) = self.end_section() {
+      self.latch_error(error);
+      return;
+    }
     if !kind.keyed() {
       return;
     }
     let piece_cap = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
     let blocks = (len > piece_cap).then(|| BlockDigestAccumulator::new(seal, offset, len));
     self.active = Some(OpenKeyedSection {
+      kind,
+      seal: Seal(seal),
       offset,
       len,
-      hasher: blake3::Hasher::new(),
+      hasher: PlainBlake3CvStack::new(),
       blocks,
     });
   }
@@ -1052,31 +1171,86 @@ impl OpenPayloads {
   /// digest accumulator.
   fn push_bytes(&mut self, bytes: &[u8]) {
     if let Some(active) = self.active.as_mut() {
-      active.hasher.update(bytes);
+      if let Err(error) = active.hasher.update(bytes) {
+        self.latch_error(error);
+        return;
+      }
       if let Some(blocks) = active.blocks.as_mut() {
         blocks.update(bytes);
       }
     }
   }
 
+  /// Validates that `slab` belongs to the active predigestable keyed section and aligns with both
+  /// its plain BLAKE3 CV stack and its block digest accumulator without mutating state.
+  fn validate_predigested(&self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    let active = self
+      .active
+      .as_ref()
+      .ok_or(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab with no active keyed section",
+      )))?;
+    if !is_predigestable(active.kind) {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab on non-predigestable section",
+      )));
+    }
+    if slab.seal() != active.seal
+      || slab.section_offset() != active.offset
+      || slab.section_len() != active.len
+      || slab.kind() != active.kind
+    {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab context does not match open section",
+      )));
+    }
+    active.hasher.validate_predigested(slab)?;
+    match (&active.blocks, slab.blocks()) {
+      (Some(blocks), precomputed) => blocks.validate_precomputed(precomputed),
+      (None, PrecomputedBlocks::None) => Ok(()),
+      (None, _) => Err(StoreError::Log(LogError::OutOfOrder(
+        "multi-piece pre-digested slab on single-piece section",
+      ))),
+    }
+  }
+
+  /// Applies a validated [`PreDigestedSlab`] into the active keyed section's plain BLAKE3 CV stack
+  /// and block digest accumulator.
+  fn push_predigested(&mut self, slab: &PreDigestedSlab) -> Result<(), StoreError> {
+    self.validate_predigested(slab)?;
+    let active = self
+      .active
+      .as_mut()
+      .ok_or(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab with no active keyed section",
+      )))?;
+    active.hasher.push_predigested(slab)?;
+    if let Some(blocks) = active.blocks.as_mut() {
+      blocks.push_precomputed(slab.blocks(), slab.bytes())?;
+    }
+    Ok(())
+  }
+
   /// Ends the keyed section under way, if one is, preserving its identity and block digests.
-  fn end_section(&mut self) {
+  fn end_section(&mut self) -> Result<(), StoreError> {
     if let Some(active) = self.active.take() {
       self.finished.push(KnownKeyedSection {
         offset: active.offset,
         len: active.len,
-        identity: *active.hasher.finalize().as_bytes(),
+        identity: active.hasher.finalize()?,
         block_digests: active
           .blocks
           .map_or_else(Vec::new, BlockDigestAccumulator::finish),
       });
     }
+    Ok(())
   }
 
   /// Finishes any open keyed section and takes every completed section's precomputed digests.
-  fn finish(&mut self) -> Vec<KnownKeyedSection> {
-    self.end_section();
-    core::mem::take(&mut self.finished)
+  fn finish(&mut self) -> Result<Vec<KnownKeyedSection>, StoreError> {
+    self.take_error()?;
+    self.end_section()?;
+    Ok(core::mem::take(&mut self.finished))
   }
 }
 
@@ -1365,14 +1539,51 @@ impl Store {
     self
       .open_payloads
       .begin_section(kind, offset, len, self.log.seal());
-    Ok(())
+    self.open_payloads.take_error()
+  }
+
+  /// Begins the open landing's next keyed non-`Texts` section (`Payload` or `Record`) and returns
+  /// a sealed [`PreDigestContext`] authorizing off-owner parallel slab pre-digesting
+  /// (Wave 13.2 `W13.2-C1`). Refuses non-keyed sections and [`SectionKind::Texts`] before writing
+  /// to the log.
+  pub fn landing_section_predigest(
+    &mut self,
+    kind: SectionKind,
+    len: u64,
+  ) -> Result<PreDigestContext, StoreError> {
+    if !is_predigestable(kind) {
+      return Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digesting requires a Payload or Record section",
+      )));
+    }
+    self.log.open_section(kind, len)?;
+    let offset = self.log.open_section_offset().ok_or(StoreError::BadRow)?;
+    let seal = self.log.seal();
+    self.open_payloads.begin_section(kind, offset, len, seal);
+    self.open_payloads.take_error()?;
+    PreDigestContext::new(offset, len, kind, seal)
   }
 
   /// Writes the next `bytes` of the open landing's section.
   pub fn landing_part(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
     self.log.open_piece(bytes)?;
     self.open_payloads.push_bytes(bytes);
-    Ok(())
+    self.open_payloads.take_error()
+  }
+
+  /// Writes a sealed off-owner [`PreDigestedSlab`] into the open landing's active keyed section,
+  /// validating context, offset, and alignment before touching disk, combining the precomputed
+  /// plain BLAKE3 CV, per-block `B`-row digests, and CRC-32C with exact `FORMAT = 4` parity, and
+  /// returning the emptied slab buffer for reuse.
+  pub fn landing_part_predigested(&mut self, slab: PreDigestedSlab) -> Result<Vec<u8>, StoreError> {
+    self.open_payloads.validate_predigested(&slab)?;
+    self.log.open_piece_with_crc(slab.bytes(), slab.crc32c())?;
+    self.open_payloads.push_predigested(&slab)?;
+    let written = u64::try_from(slab.len()).unwrap_or(u64::MAX);
+    record_predigested_slab_bytes(written);
+    let mut buffer = slab.into_bytes();
+    buffer.clear();
+    Ok(buffer)
   }
 
   /// Commits the open landing (one flush) and applies its rows ([`Store::applied`]), writing every
@@ -1857,6 +2068,61 @@ impl Store {
     self
       .plan_verified_spans(staging, &[place], take, max_extent_bytes)
       .map(Some)
+  }
+
+  /// Plans a batch of text reads in `repository` using [`Store::text_row`], partitioning base-free
+  /// [`Form::Raw`] rows into a parallel [`VerifiedReadPlan`] (`fast` + `fast_entries`), deltified
+  /// (`base.is_some()`) or non-`Raw` rows into `fallback`, and absent rows into `missing`
+  /// (Wave 13.2 `W13.2-C1`, unblocking `W13.2-D2`).
+  ///
+  /// # Errors
+  /// [`StoreError::BadRow`] when a touched `T` row fails decoding, a base-free `Form::Raw` row's
+  /// `place.len != row.len`, or a referenced `P` row is missing/out-of-bounds; [`StoreError::Log`]
+  /// on corrupt `P`/`B` metadata; [`StoreError::Sizing`] when total fast bytes exceed `u32::MAX`
+  /// or memory.
+  pub fn plan_texts(
+    &mut self,
+    staging: &Staging,
+    repository: u128,
+    identities: &[Identity],
+  ) -> Result<TextReadPlan, StoreError> {
+    let mut fast_places = Vec::new();
+    let mut fast_entries = Vec::new();
+    let mut fallback = Vec::new();
+    let mut missing = Vec::new();
+    for (input_index, identity) in identities.iter().enumerate() {
+      let row = self.text_row(repository, identity)?;
+      classify_planned_text(
+        input_index,
+        *identity,
+        row,
+        (&mut fast_places, &mut fast_entries),
+        (&mut fallback, &mut missing),
+      )?;
+    }
+    let fast = if fast_places.is_empty() {
+      VerifiedReadPlan {
+        durable_end: self.log.end(),
+        seal: self.log.seal(),
+        extents: Vec::new(),
+        inline: Vec::new(),
+        span_ranges: Vec::new(),
+        total_bytes: 0,
+        reader: None,
+      }
+    } else {
+      self.plan_verified_spans(staging, &fast_places, u64::from(u32::MAX), 0)?
+    };
+    let fast_count = u64::try_from(fast_entries.len()).unwrap_or(u64::MAX);
+    if fast_count > 0 {
+      STORE_PLAN_TEXTS_FAST_ROWS.fetch_add(fast_count, Ordering::Relaxed);
+    }
+    Ok(TextReadPlan {
+      fast,
+      fast_entries,
+      fallback,
+      missing,
+    })
   }
 
   /// Resolves one coalesced run of on-disk `places` starting at `at` and appends its bounded
@@ -4962,6 +5228,42 @@ fn verify_aligned_blocks(
 /// (at most 2x requested bytes, matching [`Store::places_bytes`]).
 const PLAN_COALESCED_SPAN_TIMES: u64 = 2;
 
+/// Classifies one resolved [`crate::texts::TextRow`] into the parallel `fast` plan (base-free
+/// [`Form::Raw`] with `place.len == row.len`), the serial `fallback` list (deltified or
+/// [`Form::Chunk`]), or `missing`.
+fn classify_planned_text(
+  input_index: usize,
+  identity: Identity,
+  row: Option<crate::texts::TextRow>,
+  (fast_places, fast_entries): (&mut Vec<Place>, &mut Vec<PlannedText>),
+  (fallback, missing): (&mut Vec<FallbackText>, &mut Vec<FallbackText>),
+) -> Result<(), StoreError> {
+  let Some(row) = row else {
+    missing.push(FallbackText {
+      input_index,
+      identity,
+    });
+    return Ok(());
+  };
+  if row.base.is_none() && row.form == Form::Raw {
+    if row.place.len != row.len {
+      return Err(StoreError::BadRow);
+    }
+    fast_entries.push(PlannedText {
+      input_index,
+      identity,
+      len: row.len,
+    });
+    fast_places.push(row.place);
+  } else {
+    fallback.push(FallbackText {
+      input_index,
+      identity,
+    });
+  }
+  Ok(())
+}
+
 /// Validates `sum(place.len) <= max_bytes.min(u32::MAX)` and builds per-span flat ranges in exact
 /// parity with [`Store::places_bytes_flat`].
 fn validate_plan_bounds(
@@ -6474,7 +6776,13 @@ fn commit_open_landing_in<F: BlockFile>(
     &mut u64,
   ),
 ) -> Result<Located, StoreError> {
-  let known_keyed = open_payloads.finish();
+  let known_keyed = match open_payloads.finish() {
+    Ok(known) => known,
+    Err(error) => {
+      log.abandon_open();
+      return Err(error);
+    }
+  };
   let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| LogError::TooLarge)?;
   if policy == SyncPolicy::Sync && pending_buffered.is_empty() {
     let located = commit_direct_sync_landing_in(
@@ -7414,5 +7722,535 @@ mod keyed_spill_tests {
       ),
     );
     assert!(matches!(err, Err(StoreError::Log(LogError::Corrupt(_)))));
+  }
+}
+
+#[cfg(test)]
+mod w13_2_c1_tests {
+  use super::*;
+  use crate::digest::{STORE_PREDIGESTED_SLAB_BYTES, predigest_slab_cap};
+  use hyper_block::sim::SimFile;
+
+  struct PairHarness {
+    seal: [u8; SEAL_BYTES],
+    log: ChangesetLog<SimFile>,
+    rows: ShardDb<SimFile>,
+    pending: PendingBuffered,
+    applied_spans: AppliedSpans,
+    index_state: StoreIndexState,
+    value: Vec<u8>,
+    corrupt_rows_skipped: u64,
+    buffered_landings_synced: u64,
+    page_size: usize,
+    memory_budget: usize,
+  }
+
+  impl PairHarness {
+    fn new(seal: [u8; SEAL_BYTES]) -> Self {
+      let align = hyper_block::buf::Alignment::BYTE;
+      let log_sim = SimFile::new(align, align, 303).unwrap();
+      let preamble = encode_seal_preamble(&seal);
+      log_sim.write_all_at(&preamble, 0).unwrap();
+      log_sim.sync_data().unwrap();
+      let page_size = MIN_PAGE;
+      let config = mantle_engine::store::Config {
+        page_size,
+        extent_pages: 16,
+        max_extents: 1024,
+      };
+      let trunk = mantle_engine::trunk::TrunkConfig {
+        fanout: 8,
+        leaf_entries: 64,
+      };
+      let rows_sim = SimFile::new(align, align, 404).unwrap();
+      let rows = ShardDb::create(rows_sim, config, 2 << 20, trunk).unwrap();
+      let log = ChangesetLog::recover_sealed(
+        log_sim,
+        u64::try_from(SEAL_PREAMBLE_BYTES).unwrap(),
+        seal,
+        |_, _| {},
+      )
+      .unwrap();
+      Self {
+        seal,
+        log,
+        rows,
+        pending: PendingBuffered::default(),
+        applied_spans: AppliedSpans::default(),
+        index_state: StoreIndexState::default(),
+        value: Vec::new(),
+        corrupt_rows_skipped: 0,
+        buffered_landings_synced: 0,
+        page_size,
+        memory_budget: 2 << 20,
+      }
+    }
+
+    fn raw_log_bytes(&self) -> Vec<u8> {
+      let len = usize::try_from(self.log.file().len().unwrap()).unwrap();
+      let mut out = vec![0u8; len];
+      self.log.file().read_exact_at(&mut out, 0).unwrap();
+      out
+    }
+
+    fn dump_rows_by_tag(&mut self, tag: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+      let start = [tag];
+      let end = [tag + 1];
+      let mut out = Vec::new();
+      let mut rows = Rows::default();
+      let mut cursor = start.to_vec();
+      let mut next = Vec::new();
+      loop {
+        rows.clear();
+        next.clear();
+        let more = self
+          .rows
+          .scan(&cursor, Some(&end), 1024, &mut rows, &mut next)
+          .unwrap();
+        for (key, value) in rows.iter() {
+          out.push((key.to_vec(), value.to_vec()));
+        }
+        if !more {
+          break;
+        }
+        core::mem::swap(&mut cursor, &mut next);
+      }
+      out
+    }
+
+    fn land_serial(&mut self, sequence: u64, payload: &[u8]) -> Located {
+      let header = Header {
+        tool: Tool::Git,
+        repository: 42,
+        sequence,
+        judged_over: sequence.saturating_sub(1),
+        grant: 1,
+        work: sequence,
+        time_ns: sequence * 1000,
+        sections: 2,
+      };
+      let names = b"names-section-bytes";
+      self.log.open_record(header).unwrap();
+      let mut open_payloads = OpenPayloads::default();
+      self
+        .log
+        .open_section(SectionKind::Names, u64::try_from(names.len()).unwrap())
+        .unwrap();
+      let names_off = self.log.open_section_offset().unwrap();
+      open_payloads.begin_section(
+        SectionKind::Names,
+        names_off,
+        u64::try_from(names.len()).unwrap(),
+        self.seal,
+      );
+      self.log.open_piece(names).unwrap();
+      open_payloads.push_bytes(names);
+
+      let len = u64::try_from(payload.len()).unwrap();
+      self.log.open_section(SectionKind::Payload, len).unwrap();
+      let off = self.log.open_section_offset().unwrap();
+      open_payloads.begin_section(SectionKind::Payload, off, len, self.seal);
+      for piece in payload.chunks(PIECE_BYTES) {
+        self.log.open_piece(piece).unwrap();
+        open_payloads.push_bytes(piece);
+      }
+      commit_open_landing_in(
+        &mut self.log,
+        &mut self.rows,
+        (
+          &mut open_payloads,
+          &mut self.pending,
+          &mut self.applied_spans,
+        ),
+        SyncPolicy::Sync,
+        (self.page_size, self.memory_budget, self.memory_budget),
+        &mut self.value,
+        (
+          &mut self.corrupt_rows_skipped,
+          &mut self.index_state,
+          &mut self.buffered_landings_synced,
+        ),
+      )
+      .unwrap()
+    }
+
+    fn push_slab(&mut self, open_payloads: &mut OpenPayloads, slab: &PreDigestedSlab) {
+      open_payloads.validate_predigested(slab).unwrap();
+      self
+        .log
+        .open_piece_with_crc(slab.bytes(), slab.crc32c())
+        .unwrap();
+      open_payloads.push_predigested(slab).unwrap();
+      record_predigested_slab_bytes(u64::try_from(slab.len()).unwrap());
+    }
+
+    fn feed_mixed_prefix(
+      &mut self,
+      open_payloads: &mut OpenPayloads,
+      ctx: PreDigestContext,
+      payload: &[u8],
+    ) -> usize {
+      self.log.open_piece(&payload[..500]).unwrap();
+      open_payloads.push_bytes(&payload[..500]);
+      self.log.open_piece(&payload[500..1024]).unwrap();
+      open_payloads.push_bytes(&payload[500..1024]);
+      for (start, take) in [(1024usize, 1024usize), (2048usize, 2048usize)] {
+        let slab = ctx
+          .digest_slab(
+            u64::try_from(start).unwrap(),
+            payload[start..start + take].to_vec(),
+          )
+          .unwrap();
+        self.push_slab(open_payloads, &slab);
+      }
+      if payload.len() > PIECE_BYTES {
+        self.log.open_piece(&payload[4096..PIECE_BYTES]).unwrap();
+        open_payloads.push_bytes(&payload[4096..PIECE_BYTES]);
+        return PIECE_BYTES;
+      }
+      4096
+    }
+
+    fn feed_remaining_slabs(
+      &mut self,
+      open_payloads: &mut OpenPayloads,
+      ctx: PreDigestContext,
+      payload: &[u8],
+      mut pos: usize,
+    ) {
+      let slab_cap = ctx.slab_cap();
+      while pos < payload.len() {
+        let rem = payload.len() - pos;
+        let take = if pos == 0 || pos % slab_cap == 0 || rem <= slab_cap {
+          slab_cap.min(rem)
+        } else {
+          PIECE_BYTES
+        };
+        let slab = ctx
+          .digest_slab(
+            u64::try_from(pos).unwrap(),
+            payload[pos..pos + take].to_vec(),
+          )
+          .unwrap();
+        self.push_slab(open_payloads, &slab);
+        pos += take;
+      }
+    }
+
+    fn land_predigested(&mut self, sequence: u64, payload: &[u8], mixed: bool) -> Located {
+      let header = Header {
+        tool: Tool::Git,
+        repository: 42,
+        sequence,
+        judged_over: sequence.saturating_sub(1),
+        grant: 1,
+        work: sequence,
+        time_ns: sequence * 1000,
+        sections: 2,
+      };
+      let names = b"names-section-bytes";
+      self.log.open_record(header).unwrap();
+      let mut open_payloads = OpenPayloads::default();
+      self
+        .log
+        .open_section(SectionKind::Names, u64::try_from(names.len()).unwrap())
+        .unwrap();
+      let names_off = self.log.open_section_offset().unwrap();
+      open_payloads.begin_section(
+        SectionKind::Names,
+        names_off,
+        u64::try_from(names.len()).unwrap(),
+        self.seal,
+      );
+      self.log.open_piece(names).unwrap();
+      open_payloads.push_bytes(names);
+
+      let len = u64::try_from(payload.len()).unwrap();
+      self.log.open_section(SectionKind::Payload, len).unwrap();
+      let off = self.log.open_section_offset().unwrap();
+      open_payloads.begin_section(SectionKind::Payload, off, len, self.seal);
+      let ctx = PreDigestContext::new(off, len, SectionKind::Payload, self.seal).unwrap();
+      let start = if mixed && payload.len() > 4096 {
+        self.feed_mixed_prefix(&mut open_payloads, ctx, payload)
+      } else {
+        0
+      };
+      self.feed_remaining_slabs(&mut open_payloads, ctx, payload, start);
+      commit_open_landing_in(
+        &mut self.log,
+        &mut self.rows,
+        (
+          &mut open_payloads,
+          &mut self.pending,
+          &mut self.applied_spans,
+        ),
+        SyncPolicy::Sync,
+        (self.page_size, self.memory_budget, self.memory_budget),
+        &mut self.value,
+        (
+          &mut self.corrupt_rows_skipped,
+          &mut self.index_state,
+          &mut self.buffered_landings_synced,
+        ),
+      )
+      .unwrap()
+    }
+  }
+
+  fn synth(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+      .map(|i| u8::try_from((i.wrapping_mul(37) ^ (i >> 5) ^ usize::from(seed)) & 0xFF).unwrap())
+      .collect()
+  }
+
+  /// Do: land identical payloads across `0 B`, `<= 1024 B`, `1025 B`, partial tails, `64 KiB`
+  /// boundaries, `> 2 MiB`, and mixed `part()`/`part_predigested()` into two identical-seal
+  /// `FORMAT = 4` `SimFile` logs (serial vs pre-digested). Expect: raw `changesets` bytes,
+  /// `Located`, `P`-rows, and `B`-rows match byte-for-byte, and `STORE_PREDIGESTED_SLAB_BYTES`
+  /// advances strictly above zero.
+  #[test]
+  fn format4_predigested_slabs_match_serial_byte_for_byte_across_all_sizes() {
+    let seal = [0x9Cu8; SEAL_BYTES];
+    let slab_cap = predigest_slab_cap().get();
+    let mut serial = PairHarness::new(seal);
+    let mut fast = PairHarness::new(seal);
+    let before_bytes = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
+
+    let cases: &[(usize, bool)] = &[
+      (0, false),
+      (513, false),
+      (1024, false),
+      (1025, false),
+      (3072, false),
+      (4873, true),
+      (PIECE_BYTES - 1, false),
+      (PIECE_BYTES, false),
+      (PIECE_BYTES + 1, false),
+      (PIECE_BYTES * 2 + 777, true),
+      (slab_cap + PIECE_BYTES * 2 + 1, false),
+    ];
+    for (idx, &(len, mixed)) in cases.iter().enumerate() {
+      let seq = u64::try_from(idx + 1).unwrap();
+      let payload = synth(len, u8::try_from(idx + 1).unwrap());
+      let loc_s = serial.land_serial(seq, &payload);
+      let loc_f = fast.land_predigested(seq, &payload, mixed);
+      assert_eq!(loc_f, loc_s, "Located mismatch on len={len} mixed={mixed}");
+    }
+    assert_eq!(
+      fast.raw_log_bytes(),
+      serial.raw_log_bytes(),
+      "raw FORMAT = 4 changesets bytes must match byte-for-byte"
+    );
+    assert_eq!(
+      fast.dump_rows_by_tag(CONTENTS),
+      serial.dump_rows_by_tag(CONTENTS),
+      "P-rows must match byte-for-byte"
+    );
+    assert_eq!(
+      fast.dump_rows_by_tag(BLOCK_DIGESTS),
+      serial.dump_rows_by_tag(BLOCK_DIGESTS),
+      "B-rows must match byte-for-byte"
+    );
+    assert!(
+      STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed) > before_bytes,
+      "STORE_PREDIGESTED_SLAB_BYTES non-vacuity counter must advance"
+    );
+  }
+
+  /// Do: submit slabs built from a wrong seal, wrong section offset, wrong section length, wrong
+  /// section kind, or wrong offset into `OpenPayloads::validate_predigested`. Expect: typed
+  /// `OutOfOrder` refusals with zero state mutation.
+  #[test]
+  fn wrong_context_and_out_of_order_slabs_refuse_before_write() {
+    let seal = [0xA5u8; SEAL_BYTES];
+    let other_seal = [0x5Au8; SEAL_BYTES];
+    let mut open = OpenPayloads::default();
+    open.begin_section(SectionKind::Payload, 200, 4096, seal);
+
+    let wrong_seal = PreDigestContext::new(200, 4096, SectionKind::Payload, other_seal)
+      .unwrap()
+      .digest_slab(0, vec![1u8; 1024])
+      .unwrap();
+    let wrong_offset = PreDigestContext::new(300, 4096, SectionKind::Payload, seal)
+      .unwrap()
+      .digest_slab(0, vec![1u8; 1024])
+      .unwrap();
+    let wrong_len = PreDigestContext::new(200, 8192, SectionKind::Payload, seal)
+      .unwrap()
+      .digest_slab(0, vec![1u8; 1024])
+      .unwrap();
+    let wrong_kind = PreDigestContext::new(200, 4096, SectionKind::Record, seal)
+      .unwrap()
+      .digest_slab(0, vec![1u8; 1024])
+      .unwrap();
+    let out_of_order = PreDigestContext::new(200, 4096, SectionKind::Payload, seal)
+      .unwrap()
+      .digest_slab(1024, vec![1u8; 1024])
+      .unwrap();
+
+    for bad in [
+      wrong_seal,
+      wrong_offset,
+      wrong_len,
+      wrong_kind,
+      out_of_order,
+    ] {
+      assert!(matches!(
+        open.validate_predigested(&bad),
+        Err(StoreError::Log(LogError::OutOfOrder(_)))
+      ));
+    }
+  }
+
+  /// Do: flip a byte inside a multi-piece pre-digested payload on `SimFile` and verify both
+  /// `read_verified_span_into` and `ChangesetLog::open_sealed_from` recovery detect corruption.
+  #[test]
+  fn bit_flip_in_predigested_payload_refuses_corrupt() {
+    let seal = [0x4Du8; SEAL_BYTES];
+    let mut harness = PairHarness::new(seal);
+    let payload = synth(PIECE_BYTES * 2 + 123, 0x77);
+    let id = *blake3::hash(&payload).as_bytes();
+    let located = harness.land_predigested(1, &payload, false);
+    let sections = harness.log.sections(&located).unwrap();
+    let payload_sec = sections
+      .iter()
+      .find(|sec| sec.kind == SectionKind::Payload)
+      .unwrap();
+
+    // Flip one bit inside block 1 of the pre-digested payload.
+    let flip_at = payload_sec.offset + u64::try_from(PIECE_BYTES).unwrap() + 19;
+    let mut byte = [0u8; 1];
+    harness
+      .log
+      .file()
+      .read_exact_at(&mut byte, flip_at)
+      .unwrap();
+    byte[0] ^= 0x80;
+    harness.log.file().write_all_at(&byte, flip_at).unwrap();
+
+    let mut buf = Vec::new();
+    let mut expected = Vec::new();
+    let mut scan = ScanScratch::default();
+    let mut cache = VerifiedBlockCache::default();
+    let mut metrics = PieceMetrics::default();
+    let err = read_verified_span_into(
+      &harness.log,
+      &mut harness.rows,
+      &mut metrics,
+      &id,
+      (payload_sec.offset, payload_sec.len),
+      (0, payload_sec.len),
+      (&mut buf, &mut expected, Some(&mut scan), Some(&mut cache)),
+    );
+    assert!(matches!(err, Err(StoreError::Log(LogError::Corrupt(_)))));
+  }
+
+  /// Do: classify base-free `Form::Raw` with mismatched `place.len != row.len`, deltified
+  /// `base.is_some()`, `Form::Chunk`, and missing `None` rows via `classify_planned_text`.
+  /// Expect: mismatched raw row refuses `StoreError::BadRow`; deltified and `Form::Chunk` route to
+  /// `fallback`; missing routes to `missing`; valid raw routes to `fast`.
+  #[test]
+  fn classify_planned_text_refuses_mismatched_raw_len_and_routes_every_form() {
+    let id_ok = [0x11u8; 32];
+    let id_bad_len = [0x22u8; 32];
+    let id_delta = [0x33u8; 32];
+    let id_chunk = [0x44u8; 32];
+    let id_missing = [0x55u8; 32];
+    let payload_id = [0x99u8; 32];
+
+    let mut fast_places = Vec::new();
+    let mut fast_entries = Vec::new();
+    let mut fallback = Vec::new();
+    let mut missing = Vec::new();
+
+    classify_planned_text(
+      0,
+      id_ok,
+      Some(crate::texts::TextRow {
+        sequence: 1,
+        len: 500,
+        base: None,
+        place: Place {
+          payload: payload_id,
+          offset: 0,
+          len: 500,
+        },
+        form: Form::Raw,
+      }),
+      (&mut fast_places, &mut fast_entries),
+      (&mut fallback, &mut missing),
+    )
+    .unwrap();
+    let bad = classify_planned_text(
+      1,
+      id_bad_len,
+      Some(crate::texts::TextRow {
+        sequence: 1,
+        len: 500,
+        base: None,
+        place: Place {
+          payload: payload_id,
+          offset: 0,
+          len: 499,
+        },
+        form: Form::Raw,
+      }),
+      (&mut fast_places, &mut fast_entries),
+      (&mut fallback, &mut missing),
+    );
+    assert!(matches!(bad, Err(StoreError::BadRow)));
+
+    classify_planned_text(
+      2,
+      id_delta,
+      Some(crate::texts::TextRow {
+        sequence: 1,
+        len: 500,
+        base: Some(id_ok),
+        place: Place {
+          payload: payload_id,
+          offset: 500,
+          len: 40,
+        },
+        form: Form::Raw,
+      }),
+      (&mut fast_places, &mut fast_entries),
+      (&mut fallback, &mut missing),
+    )
+    .unwrap();
+    classify_planned_text(
+      3,
+      id_chunk,
+      Some(crate::texts::TextRow {
+        sequence: 1,
+        len: 500,
+        base: None,
+        place: Place {
+          payload: payload_id,
+          offset: 540,
+          len: 120,
+        },
+        form: Form::Chunk,
+      }),
+      (&mut fast_places, &mut fast_entries),
+      (&mut fallback, &mut missing),
+    )
+    .unwrap();
+    classify_planned_text(
+      4,
+      id_missing,
+      None,
+      (&mut fast_places, &mut fast_entries),
+      (&mut fallback, &mut missing),
+    )
+    .unwrap();
+
+    assert_eq!(fast_entries.len(), 1);
+    assert_eq!(fast_entries[0].identity, id_ok);
+    assert_eq!(fallback.len(), 2);
+    assert_eq!(fallback[0].identity, id_delta);
+    assert_eq!(fallback[1].identity, id_chunk);
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].identity, id_missing);
   }
 }

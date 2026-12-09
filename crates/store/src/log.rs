@@ -1077,6 +1077,26 @@ impl<F: BlockFile> ChangesetLog<F> {
 
   /// Writes the next `bytes` of the open record's open section.
   pub fn open_piece(&mut self, bytes: &[u8]) -> Result<(), LogError> {
+    self.write_open_piece(bytes, None)
+  }
+
+  /// Writes the next `bytes` of an open non-`Texts` section whose raw body CRC-32C (`body_crc`)
+  /// was precomputed inside [`crate::digest::PreDigestedSlab`], combining it via
+  /// `mantle_crc::crc32c_combine` while keeping `record.identity` exact for `FORMAT = 4`.
+  pub(crate) fn open_piece_with_crc(
+    &mut self,
+    bytes: &[u8],
+    body_crc: u32,
+  ) -> Result<(), LogError> {
+    self.write_open_piece(bytes, Some(body_crc))
+  }
+
+  /// Shared implementation of [`Self::open_piece`] and [`Self::open_piece_with_crc`].
+  fn write_open_piece(
+    &mut self,
+    bytes: &[u8],
+    precomputed_crc: Option<u32>,
+  ) -> Result<(), LogError> {
     let record = self
       .open
       .as_mut()
@@ -1084,6 +1104,11 @@ impl<F: BlockFile> ChangesetLog<F> {
     let Some(mut section) = record.section else {
       return Err(LogError::OutOfOrder("bytes with no section begun"));
     };
+    if precomputed_crc.is_some() && section.kind == SectionKind::Texts {
+      return Err(LogError::OutOfOrder(
+        "pre-digested piece on a Texts section",
+      ));
+    }
     let count = u64::try_from(bytes.len()).map_err(|_| LogError::TooLarge)?;
     let done = section.done.checked_add(count).ok_or(LogError::TooLarge)?;
     if done > section.len {
@@ -1098,7 +1123,10 @@ impl<F: BlockFile> ChangesetLog<F> {
     }
     record.at = next_at;
     record.identity.update(bytes);
-    section.crc = mantle_crc::crc32c_extend(section.crc, bytes);
+    section.crc = match precomputed_crc {
+      Some(body_crc) => mantle_crc::crc32c_combine(section.crc, body_crc, count),
+      None => mantle_crc::crc32c_extend(section.crc, bytes),
+    };
     section.done = done;
     record.section = Some(section);
     Ok(())

@@ -140,6 +140,7 @@ use crate::verbs::to_wire_volume;
 #[cfg(unix)]
 mod hooks;
 pub(crate) mod intake;
+mod parallel_write;
 #[cfg(test)]
 pub(crate) mod tests;
 mod verify_pool;
@@ -1121,12 +1122,14 @@ fn fill_landing_piece(
   Ok(())
 }
 
-/// Lands `landing` through the store's sliced landing (b2b, main's order of 2026-11-26): its `Names` and then its
-/// `Payload` a piece at a time (`slates_store::store::PIECE_BYTES`), the pack's pieces read from the origin shard's
-/// content store, where it was put as it arrived, into one buffer each part hands back; then committed, answered once
-/// durable. The landing holds one piece of the pack, never the pack (counted [`LAND_BUFFER_MOST`]). Cut off between
-/// two pieces (dropped, or refused), the store abandons it: nothing of it is visible. A piece the content store no
-/// longer holds refuses it (`StoreError::NotStaged`).
+/// Lands `landing` through the store's sliced landing (b2b, Wave 13.2 `W13.2-C1`): `Names` in
+/// `PIECE_BYTES` pieces, then `Payload` via [`parallel_write::land_payload_parallel`] in derived
+/// multi-MiB [`slates_store::digest::PreDigestedSlab`]s pre-digested in parallel on `BulkPool`
+/// helpers (with R8 inline fallback when `BulkPool` has 0 idle helpers or payload fits in one
+/// slab), bounded by `ShardBudget` admission (counted [`LAND_BUFFER_MOST`]); then committed and
+/// answered once durable. Cut off between two parts (dropped, or refused), the store abandons it:
+/// nothing of it is visible. A piece the content store no longer holds refuses it
+/// (`StoreError::NotStaged`).
 async fn landed_in_pieces(
   landing: Landing,
 ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
@@ -1150,13 +1153,8 @@ async fn landed_in_pieces(
     buffer.extend_from_slice(piece);
     buffer = open.part(buffer).await?;
   }
-  open.section(SectionKind::Payload, len).await?;
-  let mut at = 0u64;
-  let mut recorded_cap = 0u64;
-  while at < len {
-    fill_landing_piece((identity, len), &mut at, &mut buffer, &mut recorded_cap)?;
-    buffer = open.part(buffer).await?;
-  }
+  drop(buffer);
+  parallel_write::land_payload_parallel(&mut open, (identity, len)).await?;
   open.commit().await
 }
 
@@ -4295,8 +4293,9 @@ pub(crate) const PUSH_LANDED: &str = "git_push.landed";
 /// Format: a counter name.
 pub(crate) const PUSH_UNLANDED: &str = "git_push.unlanded";
 
-/// Counted most: the most bytes of a pack one landing held in a buffer of its own: its `Payload`'s one reused piece
-/// buffer ([`landed_in_pieces`], b2b), at most `slates_store::store::PIECE_BYTES`. Format: a counter name.
+/// Counted most: the largest pack slab buffer one landing allocated ([`landed_in_pieces`],
+/// [`parallel_write::land_payload_parallel`]), at most
+/// `slates_store::digest::predigest_slab_cap()`. Format: a counter name.
 pub(crate) const LAND_BUFFER_MOST: &str = "git_push.land_buffer_most";
 
 /// Repository `repository`'s push's changeset as the edge lands it (A-767 C5): `Names` the names' rows their homing
