@@ -146,11 +146,11 @@ const REPORT_DEPTH: usize = 3;
 
 /// The longest word read.
 /// Format: `marshal.c`'s `MAX_WORD_LENGTH` is 25 with the terminating byte (the handshake's bound).
-const LONGEST_WORD: usize = 24;
+pub const LONGEST_WORD: usize = 24;
 
 /// What one parsed item costs in memory, a [`Value`] whatever its kind.
 /// Derived: `size_of::<Value>()`, measured by the compiler for the target (the handshake's rule).
-const PARSED_ITEM_BYTES: usize = size_of::<Value<'static>>();
+pub const PARSED_ITEM_BYTES: usize = size_of::<Value<'static>>();
 
 /// What one kept path costs the report beyond its strings' bytes.
 /// Derived: `size_of::<PathInfo>()`, measured by the compiler for the target.

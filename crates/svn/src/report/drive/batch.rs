@@ -79,9 +79,80 @@ const NIBBLE_BITS: u32 = 4;
 const NIBBLE_MASK: u8 = 0x0f;
 /// Shape: stack token buffer length (`'d'`/`'c'` + up to `DECIMAL_DIGITS`).
 const TOKEN_BYTES: usize = 1 + DECIMAL_DIGITS;
-/// Shape: estimated per-file `ra_svn` metadata envelope bytes (command headers + entry props +
-/// `close-file`) used to pre-size per-chunk output buffers without repeated reallocations.
-const FILE_WIRE_ENVELOPE_BYTES: usize = 512;
+/// Format: MD5 digest rendered as two lowercase hex digits per byte (RFC 1321).
+const MD5_HEX_BYTES: usize = 2 * size_of::<[u8; 16]>();
+/// Format: RFC 3339 microsecond timestamp (`YYYY-MM-DDTHH:MM:SS.ffffffZ`, `svn_time_to_cstring`).
+const ENTRY_DATE_BYTES: usize = b"0000-00-00T00:00:00.000000Z".len();
+/// Format: canonical RFC 4122 hyphenated UUID string (`svn_uuid_generate`).
+const ENTRY_UUID_STR_BYTES: usize = b"00000000-0000-4000-8000-000000000000".len();
+/// Format: count of `svn:entry:*` properties emitted on a file (`committed-rev`, `committed-date`,
+/// `last-author`, `uuid`).
+const ENTRY_PROP_COUNT: usize = 4;
+/// Derived: fixed per-file `ra_svn` wire envelope bytes (`open-file`/`add-file`, four
+/// `change-file-prop` entry properties, `apply-textdelta`, `textdelta-end`, and `close-file`
+/// command frames, tokens, and fixed-length digest/date/UUID fields) used to pre-size wire chunk
+/// allocations and balance `BulkPool` byte weights without arbitrary tuning constants (R3).
+pub const FILE_WIRE_ENVELOPE_BYTES: usize = (OPEN_FILE.len()
+  + 2 * TOKEN_BYTES
+  + START_LIST.len()
+  + DECIMAL_DIGITS
+  + END_LIST.len()
+  + END_COMMAND.len())
+  + ENTRY_PROP_COUNT
+    * (CHANGE_FILE_PROP.len()
+      + TOKEN_BYTES
+      + START_LIST.len()
+      + END_LIST.len()
+      + END_COMMAND.len())
+  + (COMMITTED_REV.len()
+    + DECIMAL_DIGITS
+    + COMMITTED_DATE.len()
+    + ENTRY_DATE_BYTES
+    + LAST_AUTHOR.len()
+    + ENTRY_UUID.len()
+    + ENTRY_UUID_STR_BYTES)
+  + (APPLY_TEXTDELTA.len()
+    + TOKEN_BYTES
+    + START_LIST.len()
+    + MD5_HEX_BYTES
+    + END_LIST.len()
+    + END_COMMAND.len())
+  + (TEXTDELTA_END.len() + TOKEN_BYTES + END_COMMAND.len())
+  + (CLOSE_FILE.len()
+    + TOKEN_BYTES
+    + START_LIST.len()
+    + MD5_HEX_BYTES
+    + END_LIST.len()
+    + END_COMMAND.len());
+
+/// Typed refusal returned by [`encode_batch_ops_wire`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchEncodeError {
+  /// Underlying editor or svndiff encoding refused an operation.
+  Editor(EditorRefused),
+  /// Output buffer reservation failed (`try_reserve` OOM guard).
+  Capacity,
+}
+
+impl From<EditorRefused> for BatchEncodeError {
+  fn from(error: EditorRefused) -> Self {
+    Self::Editor(error)
+  }
+}
+
+impl std::fmt::Display for BatchEncodeError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Editor(err) => write!(f, "batch wire editor refused: {err:?}"),
+      Self::Capacity => write!(
+        f,
+        "batch wire buffer reservation exceeded available capacity"
+      ),
+    }
+  }
+}
+
+impl std::error::Error for BatchEncodeError {}
 
 /// Stack-allocated editor node token matching `EditorWriter`'s exact `d<N>` / `c<N>` format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,6 +310,9 @@ pub struct CollectedWireBatch {
   pub closed_edit: bool,
   /// Drive failure if `abort-edit` was emitted at the end of `ops`.
   pub aborted: Option<DriveFailure>,
+  /// Whether `ops` contains any editor call before which `editorp.c` checks for an early client
+  /// answer (`exchange::looks_for_answer`).
+  pub has_answer_checked_call: bool,
 }
 
 /// Edit lifecycle phase tracked by [`RaSvnDriveEncoder`], matching `EditorWriter`.
@@ -756,15 +830,19 @@ pub fn encode_batch_file_wire(
 /// per-chunk ordering.
 ///
 /// # Errors
-/// [`EditorRefused`] if any batched file fails to encode.
-pub fn encode_batch_ops_wire(ops: &[PreparedBatchOp]) -> Result<Vec<u8>, EditorRefused> {
+/// [`BatchEncodeError`] if buffer reservation fails or any batched file fails to encode.
+pub fn encode_batch_ops_wire(ops: &[PreparedBatchOp]) -> Result<Vec<u8>, BatchEncodeError> {
   let reserve: usize = ops.iter().fold(0usize, |acc, op| match op {
     PreparedBatchOp::Raw(bytes) => acc.saturating_add(bytes.len()),
     PreparedBatchOp::File(input) => acc
       .saturating_add(input.text.len())
+      .saturating_add(input.spec.editor_path.len())
       .saturating_add(FILE_WIRE_ENVELOPE_BYTES),
   });
-  let mut out = Vec::with_capacity(reserve);
+  let mut out = Vec::new();
+  out
+    .try_reserve(reserve)
+    .map_err(|_| BatchEncodeError::Capacity)?;
   for op in ops {
     match op {
       PreparedBatchOp::Raw(bytes) => out.extend_from_slice(bytes),
@@ -780,15 +858,30 @@ enum BatchProbe {
   File(Box<BatchFileSpec>),
   /// Unchanged or out-of-depth file popped cleanly with zero wire output.
   Skipped,
-  /// Entry is not batch-eligible; fall through to one normal `Drive::next` step.
+  /// Eligible file fits in a fresh batch (`<= max_bytes`) but would overflow the current batch;
+  /// left unpopped so the next collection turn picks it up cleanly.
+  Full,
+  /// Entry is not batch-eligible (or exceeds `max_bytes` / pressure hold); fall through to one
+  /// bounded `Drive::next` step.
   Fallback,
+}
+
+/// Disposition of advancing one fallback `Drive::next` step into `raw`.
+enum RawStep {
+  /// More editor work remains and output was appended.
+  Continue,
+  /// Drive paused without emitting a call (e.g. directory listing or diff slice).
+  Paused,
+  /// Batch must stop (`Waiting`, `CloseEdit`, `AbortEdit`, or `Ended`).
+  Stop,
 }
 
 impl Drive {
   /// Collects one bounded batch of `ra_svn` wire operations (mixing pre-encoded directory/control
   /// calls with deferred [`BatchFileSpec`] file entries whose text bytes will be fetched and
-  /// encoded in parallel across `BulkPool`). Stops once `max_files` files or `max_bytes` of target
-  /// text have been collected, `should_stop()` fires, a non-batchable file needs an async fetch,
+  /// encoded in parallel across `BulkPool`). Stops once `max_files` files or `max_bytes` of
+  /// collected text + raw wire bytes have been gathered, `should_stop()` fires (including during
+  /// fallback raw encoding and skipped-entry walks), a non-batchable file needs an async fetch,
   /// or `close-edit`/`abort-edit` is reached.
   ///
   /// # Errors
@@ -807,31 +900,25 @@ impl Drive {
       waiting: None,
       closed_edit: false,
       aborted: None,
+      has_answer_checked_call: false,
     };
     let mut raw = Vec::new();
     let max_files = max_files.max(1);
-    loop {
-      if !batch.ops.is_empty() && should_stop() {
-        break;
-      }
-      if batch.file_count >= max_files || (batch.file_count > 0 && batch.text_bytes >= max_bytes) {
-        break;
-      }
-      match self.try_collect_batch_file(encoder, sources) {
-        Ok(BatchProbe::File(spec)) => {
-          flush_raw(&mut raw, &mut batch.ops);
-          batch.text_bytes = batch.text_bytes.saturating_add(spec.text_size);
-          batch.file_count = batch.file_count.saturating_add(1);
-          batch.ops.push(BatchOp::File(spec));
-          continue;
-        }
-        Ok(BatchProbe::Skipped) => continue,
-        Ok(BatchProbe::Fallback) => {}
-        Err(failure) => {
-          self.fail(failure);
-        }
-      }
-      if !self.step_raw_into(encoder, sources, &mut raw, &mut batch)? {
+    let raw_cap = if max_bytes > 0 {
+      max_bytes
+    } else {
+      WINDOW_LIMIT
+    };
+    let mut skipped_since_check = 0usize;
+    while !batch_limit_reached(&batch, raw.len(), (max_files, raw_cap), &should_stop) {
+      let step = self.step_wire_batch_once(
+        encoder,
+        sources,
+        max_bytes,
+        (&mut raw, &mut batch, &mut skipped_since_check),
+        &should_stop,
+      )?;
+      if !step {
         break;
       }
     }
@@ -839,67 +926,89 @@ impl Drive {
     Ok(batch)
   }
 
-  /// Advances one non-batched [`Drive::next`] step into `raw`, returning `false` when the batch
-  /// must stop (`Waiting`, `CloseEdit`, `AbortEdit`, or `Ended`).
+  /// Executes one iteration of [`Self::collect_wire_batch`], returning `false` when the batch
+  /// should stop.
+  fn step_wire_batch_once<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    max_bytes: u64,
+    (raw, batch, skipped_since_check): (&mut Vec<u8>, &mut CollectedWireBatch, &mut usize),
+    should_stop: &impl Fn() -> bool,
+  ) -> Result<bool, EditorRefused> {
+    match self.try_collect_batch_file(
+      encoder,
+      sources,
+      (max_bytes, batch.text_bytes, batch.file_count > 0),
+    ) {
+      Ok(BatchProbe::File(spec)) => {
+        record_batched_file(raw, batch, spec);
+        *skipped_since_check = 0;
+        return Ok(true);
+      }
+      Ok(BatchProbe::Full) => return Ok(false),
+      Ok(BatchProbe::Skipped) => return Ok(!skipped_should_stop(skipped_since_check, should_stop)),
+      Ok(BatchProbe::Fallback) => {}
+      Err(failure) => self.fail(failure),
+    }
+    Ok(match self.step_raw_into(encoder, sources, raw, batch)? {
+      RawStep::Continue => true,
+      RawStep::Paused => !should_stop(),
+      RawStep::Stop => false,
+    })
+  }
+
+  /// Advances one non-batched [`Drive::next`] step into `raw`.
   fn step_raw_into<R: Repository + ?Sized>(
     &mut self,
     encoder: &mut RaSvnDriveEncoder,
     sources: &Sources<'_, R>,
     raw: &mut Vec<u8>,
     batch: &mut CollectedWireBatch,
-  ) -> Result<bool, EditorRefused> {
+  ) -> Result<RawStep, EditorRefused> {
     match self.next(sources, 1) {
-      Next::Paused => Ok(true),
+      Next::Paused => Ok(RawStep::Paused),
       Next::Waiting(wanted) => {
         batch.waiting = Some(wanted);
-        Ok(false)
+        Ok(RawStep::Stop)
       }
-      Next::Ended => Ok(false),
+      Next::Ended => Ok(RawStep::Stop),
       Next::Call(call) => {
+        if super::super::exchange::looks_for_answer(&call, encoder.absent_entries) {
+          batch.has_answer_checked_call = true;
+        }
         let is_close = matches!(call, Call::CloseEdit);
         let is_abort = matches!(call, Call::AbortEdit);
         encoder.write_call(&call, raw)?;
         if is_close {
           batch.closed_edit = true;
-          return Ok(false);
+          return Ok(RawStep::Stop);
         }
         if is_abort {
           batch.aborted = self.failure().cloned();
-          return Ok(false);
+          return Ok(RawStep::Stop);
         }
-        Ok(true)
+        Ok(RawStep::Continue)
       }
     }
   }
 
   /// Attempts to pop and classify the front target entry of the top open directory frame as a
-  /// batch-eligible `SimpleInsertion` file (`Add` or loopback direct-update `Open`).
+  /// batch-eligible `SimpleInsertion` file (`Add` or loopback direct-update `Open`) within
+  /// `max_bytes`.
   fn try_collect_batch_file<R: Repository + ?Sized>(
     &mut self,
     encoder: &mut RaSvnDriveEncoder,
     sources: &Sources<'_, R>,
+    (max_bytes, collected_bytes, has_files): (u64, u64, bool),
   ) -> Result<BatchProbe, DriveFailure> {
-    if !self.pending.is_empty()
-      || self.ended
-      || self.encoding != (Version::Zero, Compression::Stored)
-      || self.send_copyfrom_args
-      || !encoder.can_reserve_file()
-    {
+    if max_bytes == 0 || !self.can_probe_batch_file(encoder) {
       return Ok(BatchProbe::Fallback);
     }
-    let Some(Frame::Directory(dir)) = self.frames.last() else {
+    let Some((entry, t_entry)) = self.probe_front_file_entry() else {
       return Ok(BatchProbe::Fallback);
     };
-    if dir.phase != DirectoryPhase::Targets {
-      return Ok(BatchProbe::Fallback);
-    }
-    let Some((name, &t_entry)) = dir.t_entries.first_key_value() else {
-      return Ok(BatchProbe::Fallback);
-    };
-    if t_entry.kind != NodeKind::File {
-      return Ok(BatchProbe::Fallback);
-    }
-    let Some(entry) = target_update(dir, name, t_entry) else {
+    let Some(entry) = entry else {
       pop_front_target(&mut self.frames);
       return Ok(BatchProbe::Skipped);
     };
@@ -907,11 +1016,73 @@ impl Drive {
       pop_front_target(&mut self.frames);
       return Ok(BatchProbe::Skipped);
     };
+    if let Some(probe) = self.batch_file_fit(
+      sources,
+      &entry,
+      t_entry,
+      related,
+      (max_bytes, collected_bytes, has_files),
+    ) {
+      return Ok(probe);
+    }
+    self.reserve_and_build_batch_file(encoder, sources, &entry, t_entry, related)
+  }
+
+  /// Inspects the front target entry of the top directory frame, returning `None` if fallback is
+  /// needed, `Some((None, _))` if the entry should be skipped, or `Some((Some(entry), t_entry))`.
+  fn probe_front_file_entry(&self) -> Option<(Option<super::EntryUpdate>, super::Dirent)> {
+    let Frame::Directory(dir) = self.frames.last()? else {
+      return None;
+    };
+    if dir.phase != DirectoryPhase::Targets {
+      return None;
+    }
+    let (name, &t_entry) = dir.t_entries.first_key_value()?;
+    if t_entry.kind != NodeKind::File {
+      return None;
+    }
+    Some((target_update(dir, name, t_entry), t_entry))
+  }
+
+  /// Checks eligibility and byte-cap fit for a candidate batched file, returning `Some(probe)` if
+  /// it must fall back or end the current batch, or `None` when it fits cleanly.
+  fn batch_file_fit<R: Repository + ?Sized>(
+    &self,
+    sources: &Sources<'_, R>,
+    entry: &super::EntryUpdate,
+    t_entry: super::Dirent,
+    related: bool,
+    (max_bytes, collected_bytes, has_files): (u64, u64, bool),
+  ) -> Option<BatchProbe> {
     if !is_batchable_file(related, entry.s_entry.is_some(), self.uses_direct_updates())
       || !may_read(sources.rules, &entry.t_path)
     {
-      return Ok(BatchProbe::Fallback);
+      return Some(BatchProbe::Fallback);
     }
+    let (_, send_text) = batch_file_kind(related, entry.s_rev, entry.s_entry, t_entry);
+    let text_size = if send_text && self.text_deltas {
+      t_entry.text.map_or(0, |t| t.size)
+    } else {
+      0
+    };
+    if text_size > max_bytes {
+      return Some(BatchProbe::Fallback);
+    }
+    if has_files && collected_bytes.saturating_add(text_size) > max_bytes {
+      return Some(BatchProbe::Full);
+    }
+    None
+  }
+
+  /// Reserves editor tokens, pops the front target entry, and builds its [`BatchFileSpec`].
+  fn reserve_and_build_batch_file<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    entry: &super::EntryUpdate,
+    t_entry: super::Dirent,
+    related: bool,
+  ) -> Result<BatchProbe, DriveFailure> {
     let Ok(parent_token_id) = encoder.current_dir_token() else {
       return Ok(BatchProbe::Fallback);
     };
@@ -921,7 +1092,7 @@ impl Drive {
     pop_front_target(&mut self.frames);
     let spec = self.build_batch_file_spec(
       sources,
-      &entry,
+      entry,
       t_entry,
       related,
       (parent_token_id, file_token_id),
@@ -931,6 +1102,16 @@ impl Drive {
       self.direct_svndiff0_windows = self.direct_svndiff0_windows.saturating_add(windows);
     }
     Ok(BatchProbe::File(Box::new(spec)))
+  }
+
+  /// Whether the drive and encoder are in the clean `svndiff0` state eligible for whole-file
+  /// parallel batching.
+  fn can_probe_batch_file(&self, encoder: &RaSvnDriveEncoder) -> bool {
+    self.pending.is_empty()
+      && !self.ended
+      && self.encoding == (Version::Zero, Compression::Stored)
+      && !self.send_copyfrom_args
+      && encoder.can_reserve_file()
   }
 
   /// Builds [`BatchFileSpec`] from an already-validated file update without redundant `dirent()`
@@ -971,6 +1152,47 @@ impl Drive {
       text_deltas: self.text_deltas,
     })
   }
+}
+
+/// Whether `batch` + buffered `raw_len` bytes has reached its file count, byte cap, or cooperative
+/// stop condition.
+fn batch_limit_reached(
+  batch: &CollectedWireBatch,
+  raw_len: usize,
+  (max_files, raw_cap): (usize, u64),
+  should_stop: &impl Fn() -> bool,
+) -> bool {
+  let has_output = !batch.ops.is_empty() || raw_len > 0;
+  if has_output && should_stop() {
+    return true;
+  }
+  let raw_bytes = u64::try_from(raw_len).unwrap_or(u64::MAX);
+  batch.file_count >= max_files
+    || (has_output && batch.text_bytes.saturating_add(raw_bytes) >= raw_cap)
+}
+
+/// Flushes preceding `raw` wire bytes and appends a newly collected [`BatchFileSpec`].
+fn record_batched_file(
+  raw: &mut Vec<u8>,
+  batch: &mut CollectedWireBatch,
+  spec: Box<BatchFileSpec>,
+) {
+  flush_raw(raw, &mut batch.ops);
+  batch.text_bytes = batch.text_bytes.saturating_add(spec.text_size);
+  batch.file_count = batch.file_count.saturating_add(1);
+  batch.has_answer_checked_call = true;
+  batch.ops.push(BatchOp::File(spec));
+}
+
+/// Tracks consecutive skipped file entries and checks `should_stop()` every [`super::LIST_STEP`]
+/// skips so unchanged-WC walks yield cooperatively.
+fn skipped_should_stop(skipped_since_check: &mut usize, should_stop: &impl Fn() -> bool) -> bool {
+  *skipped_since_check = skipped_since_check.saturating_add(1);
+  if *skipped_since_check < super::LIST_STEP {
+    return false;
+  }
+  *skipped_since_check = 0;
+  should_stop()
 }
 
 /// Whether a file update with `(related, has_source_entry, uses_direct_updates)` can be emitted

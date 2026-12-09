@@ -1451,7 +1451,8 @@ impl Daemon {
     let vcs_ssh = crate::vcs_ssh::start(&runtime, control, &shards, &config, &segment)?;
     // The svn:// listener, when the operator asked for one (§4.17.4 piece 7, A-689, A-695): on the control shard too,
     // every shard keeping its seats for the connections that move to their repository's owner.
-    let vcs_svn_port = crate::vcs_svn::start(&runtime, control, &shards, &config)?;
+    let vcs_svn_port =
+      crate::vcs_svn::start(&runtime, control, &shards, &config, vcs_http_port.is_some())?;
     let daemon = Daemon {
       stop_watch_send,
       runtime: Some(runtime),

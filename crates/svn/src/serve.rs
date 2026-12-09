@@ -127,6 +127,16 @@ const LONGEST_WORD: usize = 24;
 /// Derived: the size of the item codec's own value, `size_of::<Value>()`.
 const PARSED_ITEM_BYTES: usize = size_of::<Value<'static>>();
 
+/// Builds the canonical `ra_svn::Bounds` for one client command tuple of at most `item_bytes`.
+pub fn command_bounds(item_bytes: usize) -> Bounds {
+  Bounds {
+    item_bytes,
+    word_bytes: LONGEST_WORD,
+    depth: COMMAND_DEPTH,
+    nodes: item_bytes.checked_div(PARSED_ITEM_BYTES).unwrap_or(0),
+  }
+}
+
 /// The command that moves a session to another of its repository's paths.
 /// Format: `serve.c`'s `main_commands`.
 const REPARENT: &str = "reparent";
@@ -978,8 +988,8 @@ impl Connection {
     )
   }
 
-  /// The established session, once the client has authenticated.
-  pub fn session(&self) -> Option<&Session> {
+  /// The established session state, once the client has authenticated and before the connection ends.
+  fn established_ref(&self) -> Option<&Established> {
     match &self.phase {
       Phase::Commands(established)
       | Phase::Streaming(established, _)
@@ -996,9 +1006,27 @@ impl Connection {
       | Phase::LockHooking(established, _)
       | Phase::Locking(established, _)
       | Phase::LockFinishing(established, _)
-      | Phase::RevisionProperty(established, _) => Some(&established.session),
+      | Phase::RevisionProperty(established, _) => Some(established),
       Phase::Handshake(_) | Phase::Ended => None,
     }
+  }
+
+  /// The established session, once the client has authenticated.
+  pub fn session(&self) -> Option<&Session> {
+    self.established_ref().map(|e| &e.session)
+  }
+
+  /// The repository path the session's URL currently names (`"/"` or `"/trunk/..."`), updated
+  /// canonically by `reparent`.
+  pub fn base_path(&self) -> Option<&str> {
+    self.established_ref().map(|e| e.base.as_str())
+  }
+
+  /// The session's currently active compiled per-path read rules, if any.
+  pub fn read_rules(&self) -> Option<&authz::PrincipalRules> {
+    self
+      .established_ref()
+      .and_then(Established::active_read_rules)
   }
 
   /// Goes on with `input`, the client's bytes not yet taken, appending to `out` within `budget`;
@@ -2216,17 +2244,9 @@ impl Connection {
 
   /// The client's next item within the connection's bounds.
   fn parse<'a>(&self, input: &'a [u8]) -> Result<Parsed<'a>, Refused> {
-    let bounds = Bounds {
-      item_bytes: self.limits.item_bytes,
-      word_bytes: LONGEST_WORD,
-      depth: COMMAND_DEPTH,
-      nodes: self
-        .limits
-        .item_bytes
-        .checked_div(PARSED_ITEM_BYTES)
-        .unwrap_or(0),
-    };
-    Parser::new(bounds).parse(input).map_err(Refused::Item)
+    Parser::new(command_bounds(self.limits.item_bytes))
+      .parse(input)
+      .map_err(Refused::Item)
   }
 
   /// A command's item kept whole, read again within the connection's bounds.

@@ -174,19 +174,25 @@ const NANOS_PER_MICRO: i64 = 1_000;
 
 /// Counter: a lock verb's entries the owner's step refused, answered in each judged path's place.
 const LOCKS_REFUSED: &str = "vcs_svn.locks_refused";
-/// Counter: a conversation's turn begun in the same poll of its shard as the turn before it, no other task run between
-/// them ([`go_on`]): a bug signal, a long answer or pipelined commands holding the shard (the git/git `svnrdump` spin).
+/// Counter: a conversation's turn begun in the same poll of its shard as the turn before it after
+/// exceeding the shard's A-783 step ceiling without yielding ([`go_on`]): a bug signal.
 pub(crate) const TURNS_UNYIELDED: &str = "vcs_svn.turns_unyielded";
 /// Counter: cooperative `yield_now()` calls skipped on an idle shard (`!others_waiting()` and
 /// within `step_ceiling_ns()`, A-783 / Wave-13 Card 8). Format: counter name.
 pub(crate) const SVN_IDLE_YIELDS_SKIPPED: &str = "vcs_svn.idle_yields_skipped";
+/// Counter: authenticated loopback `svn://` connections whose kernel socket buffers were reserved
+/// post-auth. Format: counter name.
+pub(crate) const SVN_LOOPBACK_BUFFERS_RESERVED: &str = "vcs_svn.loopback_buffers_reserved";
 /// Counter: loopback socket send/receive buffer reservations refused at the minimum floor.
+#[cfg(not(target_os = "linux"))]
 const BUFFER_RESERVE_REFUSED: &str = "vcs_svn.buffer_reserve_refused";
 /// Derived: target loopback socket buffer multiple over one large-class slab (`2 *
 /// large_class_bytes`, matching double-buffered checkout wire slabs; adaptively halved if the OS
 /// `SO_SNDBUF` cap is lower).
+#[cfg(not(target_os = "linux"))]
 const LOOPBACK_BUF_SLABS: u64 = 2;
 /// Shape: halving divisor used when probing the largest kernel-accepted `SO_SNDBUF`/`SO_RCVBUF`.
+#[cfg(not(target_os = "linux"))]
 const BUFFER_PROBE_HALVING: usize = 2;
 
 /// Counter: a conversation's answers on its shard ([`step`]): each the connection's turn over its repository's sources,
@@ -472,12 +478,16 @@ impl Drop for SeatWaitGuard {
 thread_local! {
   /// This shard's listener state, once kept here ([`keep_here`]): where a connection that moves here is seated.
   static HERE: Cell<Option<Kept<ListenerState>>> = const { Cell::new(None) };
-  /// Largest loopback `SO_SNDBUF`/`SO_RCVBUF` size accepted by the kernel on this shard (`0` = unprobed).
+  /// Largest loopback `SO_SNDBUF`/`SO_RCVBUF` size verified by the kernel on this shard (`0` =
+  /// unprobed). Only populated on platforms where `TcpStream::reserve_buffers` sets and reads back
+  /// `SO_SNDBUF`/`SO_RCVBUF` (macOS, BSDs, Windows).
+  #[cfg(not(target_os = "linux"))]
   static LOOPBACK_BUF_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Derives the target loopback socket buffer size (`2 * large_class_bytes`, floored by
 /// `region.total_bytes()`).
+#[cfg(not(target_os = "linux"))]
 fn derived_loopback_target(state: &crate::state::ShardState) -> (usize, usize) {
   let floor = state.config.region.total_bytes().max(READ_BYTES);
   let target = usize::try_from(
@@ -491,9 +501,10 @@ fn derived_loopback_target(state: &crate::state::ShardState) -> (usize, usize) {
   (target, floor)
 }
 
-/// Reserves derived multi-MiB send/receive buffers on a loopback `svn://` socket, probing down by
-/// halving on the first connection and caching the kernel-accepted size per shard so subsequent
-/// connections succeed in one `setsockopt` call with zero retries.
+/// Reserves derived multi-MiB send/receive buffers on an authenticated loopback `svn://` socket,
+/// probing down by halving on the first authenticated connection and caching the kernel-verified
+/// size per shard so subsequent connections succeed in one `setsockopt` call with zero retries.
+#[cfg(not(target_os = "linux"))]
 fn reserve_loopback_buffers(stream: &TcpStream) {
   let Some((target, floor)) = crate::state::with_state(|state| derived_loopback_target(state))
   else {
@@ -502,6 +513,7 @@ fn reserve_loopback_buffers(stream: &TcpStream) {
   let cached = LOOPBACK_BUF_BYTES.with(Cell::get);
   if cached > 0 {
     if stream.reserve_buffers(cached).is_ok() {
+      let _ = crate::state::with_state(|state| state.count(SVN_LOOPBACK_BUFFERS_RESERVED, 1));
       return;
     }
     LOOPBACK_BUF_BYTES.with(|cell| cell.set(0));
@@ -510,6 +522,7 @@ fn reserve_loopback_buffers(stream: &TcpStream) {
   while size >= floor {
     if stream.reserve_buffers(size).is_ok() {
       LOOPBACK_BUF_BYTES.with(|cell| cell.set(size));
+      let _ = crate::state::with_state(|state| state.count(SVN_LOOPBACK_BUFFERS_RESERVED, 1));
       return;
     }
     let next = size.checked_div(BUFFER_PROBE_HALVING).unwrap_or(0);
@@ -520,10 +533,17 @@ fn reserve_loopback_buffers(stream: &TcpStream) {
   }
   if stream.reserve_buffers(floor).is_ok() {
     LOOPBACK_BUF_BYTES.with(|cell| cell.set(floor));
+    let _ = crate::state::with_state(|state| state.count(SVN_LOOPBACK_BUFFERS_RESERVED, 1));
   } else {
     crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
   }
 }
+
+/// Linux arm of [`reserve_loopback_buffers`]: Linux autotunes `SO_SNDBUF`/`SO_RCVBUF` without
+/// privilege and `TcpStream::reserve_buffers` only adjusts `SO_RCVLOWAT` (never verifying
+/// `SO_SNDBUF`), so we leave kernel autotuning intact and never cache an unchecked target.
+#[cfg(target_os = "linux")]
+fn reserve_loopback_buffers(_stream: &TcpStream) {}
 
 /// Keeps `state` on this shard for the daemon's life as the shard's listener state (the module doc): called once a
 /// shard, at the daemon's start; refused off a shard's thread.
@@ -547,6 +567,7 @@ pub(crate) fn start(
   control: ShardId,
   shards: &[ShardId],
   config: &DaemonConfig,
+  vcs_http_started: bool,
 ) -> Result<Option<u16>, RtError> {
   let Some(address) = config.vcs_svn else {
     return Ok(None);
@@ -579,8 +600,8 @@ pub(crate) fn start(
   };
   // Distribute independent listener handles (`TcpListener::try_clone`) across every shard so all shards accept
   // `svn://` connections in parallel instead of bottlenecking on the control shard, and install a minimal
-  // generation-validation `EdgeCache` when `vcs_http` is disabled.
-  let mut edge_caches = cache::create_minimal_edge_caches(shards.len(), config);
+  // generation-validation `EdgeCache` whenever `vcs_http` did not start and install one.
+  let mut edge_caches = cache::create_minimal_edge_caches(shards.len(), config, vcs_http_started);
   let mut per_shard = Vec::with_capacity(shards.len());
   for (partition, shard) in shards.iter().copied().enumerate() {
     if shard == control {
@@ -844,6 +865,8 @@ struct Conversation {
   bound_ns: u64,
   /// Whether this connection's socket is on loopback (derived at accept).
   is_loopback: bool,
+  /// Whether post-authentication loopback socket buffers have been reserved for this stream.
+  buffers_reserved: bool,
   /// The repository opened, once it is, on its owner shard.
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
@@ -880,10 +903,6 @@ struct Opened {
   id: RepositoryId,
   /// Its name, which its green goes by in FSFS's messages.
   name: String,
-  /// Repository root URL (`Found::root_url(depth)`) used to track `reparent` session paths.
-  root_url: String,
-  /// Current session repository path (`"/"` or `"/trunk/..."`), kept in sync across `reparent`.
-  base_path: Option<String>,
   /// Where its commits' new texts go (`slates_svn::commit::drive::TextSink`): kept in memory per connection until the
   /// green's staged blocks take them (w-perf's wiring of A-716's `Green::stage`); given back at each commit's start and
   /// after its landing.
@@ -910,9 +929,6 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
   let is_loopback = stream
     .local_addr()
     .is_ok_and(|addr| addr.ip().is_loopback());
-  if is_loopback {
-    reserve_loopback_buffers(&stream);
-  }
   connection.set_loopback(is_loopback);
   if let Some(copy_step) = crate::state::with_state(|state| {
     usize::try_from(state.config.copy_slice_bytes())
@@ -930,6 +946,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     limits,
     bound_ns,
     is_loopback,
+    buffers_reserved: false,
     opened: None,
     principal: None,
     rules_stamp: None,
@@ -941,6 +958,18 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
   go_on(stream, conversation, seat).await;
 }
 
+/// Reserves loopback kernel socket buffers once after authentication establishes a session (never
+/// on pre-auth idle sockets).
+fn maybe_reserve_loopback_buffers(stream: &TcpStream, conversation: &mut Conversation) {
+  if conversation.is_loopback
+    && !conversation.buffers_reserved
+    && conversation.connection.session().is_some()
+  {
+    reserve_loopback_buffers(stream);
+    conversation.buffers_reserved = true;
+  }
+}
+
 /// Goes on with `conversation` over `stream` until it ends here or moves to the shard its repository's name lives on
 /// ([`migrate`]), its seat here given back as it leaves.
 async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
@@ -949,6 +978,7 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
   let mut last_poll = None;
   let mut turn_began_ns = now_ns();
   loop {
+    maybe_reserve_loopback_buffers(&stream, &mut conversation);
     // When no buffered client bytes are waiting and no streamed fetch is in flight, wait directly
     // for the socket instead of invoking `answer` + `held_sources` on an empty buffer.
     if conversation.input.is_empty() && !conversation.connection.fetching() {
@@ -990,13 +1020,13 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
   }
 }
 
-/// Records `TURNS_UNYIELDED` only if a subsequent turn in the same shard poll exceeded A-783
-/// yield bounds without yielding, and resets `turn_began_ns` whenever a new shard poll begins.
+/// Records `TURNS_UNYIELDED` only if a subsequent turn in the same shard poll exceeded the shard's
+/// A-783 step ceiling without yielding (contended quantum checks happen once in
+/// [`yield_or_skip_idle`]), and resets `turn_began_ns` whenever a new shard poll begins.
 fn check_unyielded_turn(poll: Option<u64>, last_poll: Option<u64>, turn_began_ns: &mut u64) {
   if poll.is_some() && poll == last_poll {
-    let (quantum_ns, ceiling_ns) = turn_yield_bounds();
-    let elapsed = now_ns().saturating_sub(*turn_began_ns);
-    if elapsed >= ceiling_ns || (elapsed >= quantum_ns && futures::others_waiting()) {
+    let (_, ceiling_ns) = turn_yield_bounds();
+    if now_ns().saturating_sub(*turn_began_ns) >= ceiling_ns {
       let _ = crate::state::with_state(|state| state.count(TURNS_UNYIELDED, 1));
     }
   } else {
@@ -1029,32 +1059,20 @@ async fn step(
   seat: &Seat,
   prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
 ) -> Stepped {
-  let pending_reparent = match peek_authenticated_command(conversation) {
-    batch_update::PeekedCommand::Update { request, consumed } => {
-      if let Some((youngest, rules)) = batch_update::authorize_update(conversation, &request) {
-        let went = batch_update::run_parallel_update(
-          stream,
-          conversation,
-          (request, consumed, youngest, rules),
-          out,
-          (seat, prefetch),
-        )
-        .await;
-        return read_if_idle(stream, conversation, out, seat, went).await;
-      }
-      None
-    }
-    batch_update::PeekedCommand::Reparent(next_base) => Some(next_base),
-    batch_update::PeekedCommand::Other => None,
-  };
-  step_connection_answer(
-    stream,
-    conversation,
-    pending_reparent,
-    out,
-    (seat, prefetch),
-  )
-  .await
+  if let Some((request, consumed)) = peek_authenticated_update(conversation)
+    && let Some(youngest) = batch_update::authorize_update(conversation, &request)
+  {
+    let went = batch_update::run_parallel_update(
+      stream,
+      conversation,
+      (request, consumed, youngest),
+      out,
+      (seat, prefetch),
+    )
+    .await;
+    return read_if_idle(stream, conversation, out, seat, went).await;
+  }
+  step_connection_answer(stream, conversation, out, (seat, prefetch)).await
 }
 
 /// Runs one standard [`answer`] turn on `conversation.connection`, releases completed fetch/commit
@@ -1062,7 +1080,6 @@ async fn step(
 async fn step_connection_answer(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  pending_reparent: Option<Option<String>>,
   out: &mut Vec<u8>,
   (seat, prefetch): (&Seat, &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>),
 ) -> Stepped {
@@ -1074,9 +1091,6 @@ async fn step_connection_answer(
   };
   count_since(ANSWER_NS, answering);
   let _ = crate::state::with_state(|state| state.count(ANSWERS, turns));
-  if let (Some(next_base), Some(opened)) = (pending_reparent, conversation.opened.as_mut()) {
-    batch_update::apply_reparent_if_succeeded(opened, next_base, out);
-  }
   release_completed_turn_holds(conversation, prefetch);
   if !out.is_empty() && !written_timed(stream, out, prefetch).await {
     return Stepped::End;
@@ -1110,18 +1124,18 @@ fn release_completed_turn_holds(
   }
 }
 
-/// Peeks the next command on an authenticated conversation sitting between commands.
-fn peek_authenticated_command(conversation: &Conversation) -> batch_update::PeekedCommand {
+/// Peeks an `update` command on an authenticated conversation sitting between commands.
+fn peek_authenticated_update(
+  conversation: &Conversation,
+) -> Option<(slates_svn::report::Request, usize)> {
   if conversation.connection.waiting() != slates_svn::serve::Waiting::Command
     || conversation.principal.is_none()
+    || conversation.opened.is_none()
     || conversation.input.is_empty()
   {
-    return batch_update::PeekedCommand::Other;
+    return None;
   }
-  let Some(opened) = conversation.opened.as_ref() else {
-    return batch_update::PeekedCommand::Other;
-  };
-  batch_update::peek_command(&conversation.input, conversation.limits, &opened.root_url)
+  batch_update::peek_update_command(&conversation.input, conversation.limits)
 }
 
 /// Writes an answer's bytes `out` to `stream` while concurrently polling any 1-deep in-flight
@@ -1327,13 +1341,18 @@ async fn launch_double_buffer_prefetch(
 ) {
   let upcoming = collect_upcoming_non_resident(repository, conversation);
   if !upcoming.is_empty() {
-    *prefetch = crate::vcs_store::svn_texts::SvnPrefetch::launch(repository, upcoming).await;
+    *prefetch = crate::vcs_store::svn_texts::SvnPrefetch::launch_held(
+      repository,
+      conversation.held.as_ref(),
+      upcoming,
+    )
+    .await;
   }
 }
 
 /// Collects upcoming non-resident text identities in DFS drive order within one half-ceiling
-/// double-buffer batch, skipping texts already resident in RAM (green, content store, or piece
-/// cache).
+/// double-buffer batch, reading through `conversation.held` when present and skipping texts
+/// already resident in RAM (green, content store, or piece cache).
 fn collect_upcoming_non_resident(
   repository: RepositoryId,
   conversation: &Conversation,
@@ -1343,15 +1362,21 @@ fn collect_upcoming_non_resident(
     if max_items == 0 || max_bytes == 0 {
       return Vec::new();
     }
-    let Some(records) = state.vcs_stores.subversion_records(repository) else {
-      return Vec::new();
+    let step = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
+      conversation.connection.upcoming_texts_filtered(
+        lent.index,
+        max_items,
+        max_bytes,
+        |identity| {
+          crate::vcs_store::svn_texts::is_resident_in_view(lent.repository.texts, identity)
+        },
+      )
     };
-    conversation.connection.upcoming_texts_filtered(
-      records.index(),
-      max_items,
-      max_bytes,
-      |identity| crate::vcs_store::svn_texts::is_resident_in(state, repository, identity),
-    )
+    match conversation.held.as_ref() {
+      Some(hold) => lend_held_in(state, hold, step),
+      None => lend_in(state, repository, step),
+    }
+    .unwrap_or_default()
   })
   .unwrap_or_default()
 }
@@ -1444,20 +1469,39 @@ pub(super) fn turn_yield_bounds() -> (u64, u64) {
   .unwrap_or((0, 0))
 }
 
+/// Computes the loopback coalescing flush threshold from a kernel-verified `probed` socket buffer
+/// size (`0` when unprobed), `slab` (`large_class_bytes`), and `copy_slice` (`copy_slice_bytes`),
+/// never overriding a smaller verified kernel buffer cap with `slab`.
+#[cfg(any(test, not(target_os = "linux")))]
+fn loopback_flush_bytes(probed: usize, slab: usize, copy_slice: usize) -> usize {
+  if probed > 0 {
+    probed.max(copy_slice)
+  } else {
+    slab.max(copy_slice)
+  }
+}
+
 /// Derived A-783 adaptive pacing parameters `(flush_bytes, quantum_ns, ceiling_ns)` for a single
 /// `vcs_svn::answer` turn on the live shard (R3): coalesces streaming `Next::Again` output until
-/// `out.len() >= flush_bytes` (`LOOPBACK_BUF_BYTES` / `large_class_bytes` on loopback,
-/// `copy_slice_bytes` off loopback) while yielding at `quantum_ns` whenever another task waits on
-/// the shard (`others_waiting()`) and never exceeding `step_ceiling_ns()`.
+/// `out.len() >= flush_bytes` (kernel-verified loopback buffer cap on macOS/BSD/Windows,
+/// `copy_slice_bytes` on Linux and non-loopback) while yielding at `quantum_ns` whenever another
+/// task waits on the shard (`others_waiting()`) and never exceeding `step_ceiling_ns()`.
 fn answer_pacing(fallback_room: usize, is_loopback: bool) -> (usize, u64, u64) {
   crate::state::with_state(|state| {
     let copy_slice = usize::try_from(state.config.copy_slice_bytes())
       .unwrap_or(fallback_room)
       .max(1);
     let flush_bytes = if is_loopback {
-      let probed = LOOPBACK_BUF_BYTES.with(Cell::get);
-      let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
-      probed.max(slab).max(copy_slice)
+      #[cfg(target_os = "linux")]
+      {
+        copy_slice
+      }
+      #[cfg(not(target_os = "linux"))]
+      {
+        let probed = LOOPBACK_BUF_BYTES.with(Cell::get);
+        let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
+        loopback_flush_bytes(probed, slab, copy_slice)
+      }
     } else {
       copy_slice
     };
@@ -3472,13 +3516,9 @@ async fn opened(
     Some((located, Held::Repository(id, uuid))) => {
       let asked = open(connection, found, located.depth, uuid, out);
       if asked {
-        let root_url = String::from_utf8(found.root_url(located.depth)).unwrap_or_default();
-        let base_path = batch_update::initial_base_path(found, located.depth);
         conversation.opened = Some(Opened {
           id,
           name: located.name.clone(),
-          root_url,
-          base_path,
           texts: slates_svn::commit::drive::HeldTexts::new(),
         });
       }

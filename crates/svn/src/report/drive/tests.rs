@@ -2453,3 +2453,262 @@ fn batched_wire_encoding_matches_serial_editor_writer_byte_for_byte() {
     );
   }
 }
+
+/// R1 Blocker 1 red-first test (`A-783`, R9): Do run `collect_wire_batch` with `should_stop = || true`
+/// on (a) a non-loopback `svndiff2+Lz4` multi-file checkout, (b) a `send_copyfrom_args = true`
+/// checkout, and (c) an unchanged-WC update over 64 skipped files. Expect: the very first batch
+/// stops boundedly with `closed_edit == false` instead of encoding the entire repository synchronously,
+/// and looping `collect_wire_batch` to completion produces byte-for-byte identical wire bytes to
+/// serial `Drive::next` + `EditorWriter`.
+#[test]
+fn r1_b1_collect_wire_batch_bounds_raw_and_skipped_work_under_should_stop() {
+  let capabilities = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let mut hist = String::from(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n",
+  );
+  for idx in 0..64usize {
+    hist.push_str(&format!(
+      "put trunk/f{idx:03}.txt file-body-for-r1-b1-pacing-check-{idx:03}\n"
+    ));
+  }
+  hist.push_str(
+    "revision bob 2026-01-01T00:00:02.000000Z\n\
+     put trunk/f063.txt updated-tail-file\n",
+  );
+  let (index, green) = green::repository_from(&hist);
+  let whole = WholeGreen(&green);
+  let locks = LockTable::new();
+  let anonymous = rules_of(None);
+  let sources = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&anonymous),
+  };
+
+  let mut checkout = trunk_report(1, 1, false);
+  checkout.target_info.start_empty = true;
+  let mut copyfrom_checkout = checkout.clone();
+  copyfrom_checkout.send_copyfrom_args = true;
+  let mut unchanged_update = trunk_report(1, 2, false);
+  unchanged_update.target_info.start_empty = false;
+
+  let cases = [
+    (
+      "svndiff2_lz4",
+      checkout,
+      (Version::Two, Compression::Lz4),
+      false,
+    ),
+    (
+      "send_copyfrom_args",
+      copyfrom_checkout,
+      (Version::Zero, Compression::Stored),
+      true,
+    ),
+    (
+      "unchanged_skipped_files",
+      unchanged_update,
+      (Version::Zero, Compression::Stored),
+      true,
+    ),
+  ];
+
+  for (label, report, encoding, direct) in cases {
+    let mut serial_drive = Drive::new(report.clone(), b"uuid-b1")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(direct);
+    let serial_wire = run_serial_wire(&mut serial_drive, &sources, &capabilities, encoding);
+
+    let mut batch_drive = Drive::new(report, b"uuid-b1")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(direct);
+    let mut encoder = RaSvnDriveEncoder::new(&capabilities, MOST_OPEN, encoding);
+    let mut wire = Vec::new();
+    let mut turns = 0usize;
+    loop {
+      let batch = batch_drive
+        .collect_wire_batch(&mut encoder, &sources, (64, 1024 * 1024), || true)
+        .unwrap();
+      assert!(batch.waiting.is_none(), "{label}: unexpected waiting");
+      turns += 1;
+      if turns == 1 {
+        assert!(
+          !batch.closed_edit,
+          "{label}: first batch with should_stop=true must yield before close-edit (unbounded stall)"
+        );
+      }
+      let prepared: Vec<PreparedBatchOp> = batch
+        .ops
+        .into_iter()
+        .map(|op| match op {
+          BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+          BatchOp::File(spec) => {
+            let text = spec
+              .text_identity
+              .as_ref()
+              .map(|id| green.texts[id].clone())
+              .unwrap_or_default();
+            PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+          }
+        })
+        .collect();
+      wire.extend_from_slice(&encode_batch_ops_wire(&prepared).unwrap());
+      if batch.closed_edit || batch.aborted.is_some() {
+        break;
+      }
+      assert!(
+        turns < 20_000,
+        "{label}: collect_wire_batch failed to terminate"
+      );
+    }
+    assert!(
+      turns >= 3,
+      "{label}: expected multi-turn cooperative pacing under should_stop=true, got {turns} turn(s)"
+    );
+    assert_eq!(
+      wire, serial_wire,
+      "{label}: paced batch wire must equal serial wire byte-for-byte"
+    );
+  }
+}
+
+/// R1 Blocker 2 red-first test (part 1, `drive/batch`): Do run `collect_wire_batch` on (a) a single
+/// 250 KiB file with `max_bytes = 64 KiB`, (b) a 3-file repo with `max_bytes = 0` (pressure hold),
+/// and (c) 3 × 40 KiB files with `max_bytes = 64 KiB`. Expect: (a) and (b) emit zero `BatchOp::File`
+/// entries (falling back to piece streaming via `Drive::next`) with bounded per-batch raw bytes,
+/// (c) never exceeds `batch.text_bytes <= max_bytes`, and all three match serial wire byte-for-byte.
+#[test]
+fn r1_b2_oversized_file_and_zero_budget_fall_back_to_bounded_piece_streaming() {
+  let capabilities = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let big_body = "0123456789abcdef".repeat(16_000); // 256_000 B
+  let med_body = "abcdefgh".repeat(5_000); // 40_000 B
+  let hist = format!(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n\
+     put trunk/big.bin {big_body}\n\
+     put trunk/m1.bin {med_body}\n\
+     put trunk/m2.bin {med_body}\n\
+     put trunk/m3.bin {med_body}\n"
+  );
+  let (index, green) = green::repository_from(&hist);
+  let whole = WholeGreen(&green);
+  let locks = LockTable::new();
+  let anonymous = rules_of(None);
+  let sources = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&anonymous),
+  };
+  let mut report = trunk_report(1, 1, false);
+  report.target_info.start_empty = true;
+  let encoding = (Version::Zero, Compression::Stored);
+
+  let mut serial_drive = Drive::new(report.clone(), b"uuid-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let serial_wire = run_serial_wire(&mut serial_drive, &sources, &capabilities, encoding);
+
+  // Case (a) + (c): max_bytes = 64 KiB -> big.bin (256 KiB) must fall back (not BatchOp::File),
+  // while m1/m2/m3 (40 KiB each) batch one per turn with batch.text_bytes <= 64 KiB strictly!
+  let max_bytes = 64 * 1024u64;
+  let mut drive = Drive::new(report.clone(), b"uuid-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let mut encoder = RaSvnDriveEncoder::new(&capabilities, MOST_OPEN, encoding);
+  let mut wire = Vec::new();
+  let mut batched_names = Vec::new();
+  loop {
+    let batch = drive
+      .collect_wire_batch(&mut encoder, &sources, (16, max_bytes), || false)
+      .unwrap();
+    assert!(
+      batch.text_bytes <= max_bytes,
+      "collected batch text_bytes {} exceeded max_bytes {}",
+      batch.text_bytes,
+      max_bytes
+    );
+    let prepared: Vec<PreparedBatchOp> = batch
+      .ops
+      .into_iter()
+      .map(|op| match op {
+        BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+        BatchOp::File(spec) => {
+          batched_names.push(spec.editor_path.clone());
+          let text = spec
+            .text_identity
+            .as_ref()
+            .map(|id| green.texts[id].clone())
+            .unwrap_or_default();
+          PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+        }
+      })
+      .collect();
+    wire.extend_from_slice(&encode_batch_ops_wire(&prepared).unwrap());
+    if batch.closed_edit || batch.aborted.is_some() {
+      break;
+    }
+  }
+  assert!(
+    !batched_names.iter().any(|p| p == "big.bin"),
+    "oversized single file (> max_bytes) must stream via fallback instead of BatchOp::File: {batched_names:?}"
+  );
+  assert_eq!(batched_names, vec!["m1.bin", "m2.bin", "m3.bin"]);
+  assert_eq!(wire, serial_wire, "case (a)/(c) wire mismatch");
+
+  // Case (b): max_bytes = 0 (pressure hold) -> zero BatchOp::File entries, byte-identical output.
+  let mut hold_drive = Drive::new(report, b"uuid-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let mut hold_encoder = RaSvnDriveEncoder::new(&capabilities, MOST_OPEN, encoding);
+  let mut hold_wire = Vec::new();
+  let mut hold_files = 0usize;
+  loop {
+    let batch = hold_drive
+      .collect_wire_batch(&mut hold_encoder, &sources, (16, 0), || false)
+      .unwrap();
+    hold_files += batch.file_count;
+    let prepared: Vec<PreparedBatchOp> = batch
+      .ops
+      .into_iter()
+      .map(|op| match op {
+        BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+        BatchOp::File(spec) => {
+          let text = spec
+            .text_identity
+            .as_ref()
+            .map(|id| green.texts[id].clone())
+            .unwrap_or_default();
+          PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+        }
+      })
+      .collect();
+    hold_wire.extend_from_slice(&encode_batch_ops_wire(&prepared).unwrap());
+    if batch.closed_edit || batch.aborted.is_some() {
+      break;
+    }
+  }
+  assert_eq!(
+    hold_files, 0,
+    "pressure hold (max_bytes == 0) must emit zero BatchOp::File whole-file buffers"
+  );
+  assert_eq!(hold_wire, serial_wire, "case (b) wire mismatch");
+}

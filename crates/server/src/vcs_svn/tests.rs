@@ -2912,3 +2912,1095 @@ fn assert_parallel_checkout_counters(daemon: &crate::test_store::StoredDaemon) {
     "completed checkout must release all pinned, cached, and inflight bytes"
   );
 }
+
+/// Returns the daemon's `svn://` greeting bytes (without `svndiff1`, matching slates' handshake).
+fn slates_greeting() -> Vec<u8> {
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "")
+}
+
+/// Imports `dump` into a newly created Subversion repository `name` on `partition`, returning its
+/// `RepositoryId` and youngest revision.
+fn import_dump_on(
+  daemon: &crate::test_store::StoredDaemon,
+  partition: usize,
+  name: &str,
+  dump: Vec<u8>,
+) -> (slates_db::catalog::RepositoryId, u64) {
+  let made = name.to_owned();
+  let (repo_id, loaded) = crate::test_store::run_at(
+    daemon,
+    partition,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      let res = imported(id, dump).await.0.map(|loaded| loaded.youngest);
+      (id, res)
+    },
+    IMPORT_PATIENCE,
+  );
+  (repo_id, loaded.expect("dump imports cleanly"))
+}
+
+/// R1 Blocker 2 red-first test (part 2, server pressure hold): Do set a shard admission pressure
+/// hold (`admittable == 0`) on `LISTENER` before running a live `svn://` checkout of a multi-file
+/// repository. Expect: `SVN_PARALLEL_WIRE_FILES == 0` (pressure hold falls back to bounded piece
+/// streaming instead of overriding `max_bytes == 0` with uncharged multi-MiB whole-file buffers),
+/// and the checkout still delivers the exact serial oracle wire stream with zero leaked cache bytes.
+#[test]
+fn r1_b2_pressure_hold_avoids_parallel_whole_file_batching_and_streams_cleanly() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b2-hold-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, rich_parity_dump(16));
+  assert_eq!(youngest, 1);
+
+  let prev_hold = crate::daemon::observe_at(&daemon, LISTENER, |state| {
+    let hold = state.store.budget.hold();
+    let room = state.store.budget.admittable();
+    state.store.budget.set_hold(hold.saturating_add(room));
+    assert_eq!(state.store.budget.admittable(), 0);
+    hold
+  });
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write checkout report");
+  let (live_wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "pressure-held checkout must reach close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let ack = read_items(&mut signed.stream, 1);
+  assert_eq!(ack, "( success ( ) ) ");
+
+  let parallel_files = svn_counter_total(&daemon, super::SVN_PARALLEL_WIRE_FILES);
+  crate::daemon::observe_at(&daemon, LISTENER, move |state| {
+    state.store.budget.set_hold(prev_hold);
+  });
+
+  assert_eq!(
+    parallel_files, 0,
+    "under pressure hold (admittable == 0), batch_limits_in must not bypass max_bytes == 0 with whole-file batching"
+  );
+  let trivial_auth = b"( success ( ( ) 0: ) ) ( success ( ( ) 0: ) ) ";
+  assert!(live_wire.starts_with(trivial_auth));
+  let serial_wire = serial_checkout_wire_oracle(&daemon, repo_id);
+  assert_eq!(
+    &live_wire[trivial_auth.len()..],
+    serial_wire.as_slice(),
+    "pressure-held checkout wire must equal serial oracle byte-for-byte"
+  );
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(&daemon);
+  assert_eq!((pinned, cached, inflight), (0, 0, 0));
+}
+
+/// Builds a 1-revision dump containing `/trunk/public.txt` and `/trunk/secret/vault.txt`.
+fn secret_policy_dump() -> Vec<u8> {
+  let r0_props = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:00.000000Z\nPROPS-END\n";
+  let r1_props =
+    b"K 10\nsvn:author\nV 5\nalice\nK 8\nsvn:date\nV 27\n2026-12-09T00:00:01.000000Z\nPROPS-END\n";
+  let pub_body = b"PUBLIC-PAYLOAD-R1-B3\n";
+  let sec_body = b"TOP-SECRET-BYTES-R1-B3\n";
+  let mut dump = Vec::new();
+  let _ = write!(
+    &mut dump,
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000001303\n\n\
+     Revision-number: 0\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r0_props.len(),
+    r0_props.len()
+  );
+  dump.extend_from_slice(r0_props);
+  let _ = write!(
+    &mut dump,
+    "\nRevision-number: 1\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r1_props.len(),
+    r1_props.len()
+  );
+  dump.extend_from_slice(r1_props);
+  let _ = write!(
+    &mut dump,
+    "\nNode-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/secret\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/public.txt\nNode-kind: file\nNode-action: add\n\
+     Text-content-length: {}\nContent-length: {}\n\n",
+    pub_body.len(),
+    pub_body.len()
+  );
+  dump.extend_from_slice(pub_body);
+  let _ = write!(
+    &mut dump,
+    "\n\nNode-path: trunk/secret/vault.txt\nNode-kind: file\nNode-action: add\n\
+     Text-content-length: {}\nContent-length: {}\n\n",
+    sec_body.len(),
+    sec_body.len()
+  );
+  dump.extend_from_slice(sec_body);
+  dump.extend_from_slice(b"\n\n");
+  dump
+}
+
+/// Applies a policy denying Read on `/` for `repository` on `partition`.
+fn set_full_deny_policy(daemon: &crate::daemon::Daemon, partition: usize, repository: &str) {
+  use slates_ipc::protocol::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+
+  let repo_name = repository.to_owned();
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: repo_name,
+        read: 0,
+        rules: vec![PolicyRule {
+          names: PolicyNames::Paths,
+          pattern: "/".to_owned(),
+          right: PolicyRight::Read,
+          effect: PolicyEffect::Deny,
+          who: PolicyWho::Anyone,
+        }],
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// R1 Blocker 3 red-first test (`A-947` live policy re-validation): Do open an authenticated
+/// `svn://` session, send `update` + `set-path`, then mutate policy via `SetRepositoryPolicy`
+/// BEFORE sending `finish-report`: (a) deny `/trunk/secret`, and (b) revoke `/` entirely. Expect:
+/// (a) never streams `TOP-SECRET-BYTES-R1-B3` (emits `absent-dir` for `secret`), and (b) aborts
+/// cleanly with `abort-edit` + `170001` (`SVN_ERR_RA_NOT_AUTHORIZED`) and streams zero file bytes.
+/// Helper for `r1_b3`: sends `update` + `set-path`, awaits trivial auth, invokes `mutate_policy`,
+/// then sends `finish-report`.
+fn send_report_across_policy_change(
+  port: u16,
+  greeting: &[u8],
+  url: &str,
+  mutate_policy: impl FnOnce(),
+) -> SignedIn {
+  let mut signed = sign_in(port, greeting, url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) ",
+    )
+    .expect("send update + set-path");
+  let update_auth = read_items(&mut signed.stream, 1);
+  assert_eq!(update_auth, "( success ( ( ) 0: ) ) ");
+  mutate_policy();
+  signed
+    .stream
+    .write_all(b"( finish-report ( ) ) ")
+    .expect("send finish-report");
+  signed
+}
+
+#[test]
+fn r1_b3_mid_report_policy_revocation_enforced_before_streaming() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b3-authz-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, secret_policy_dump());
+  assert_eq!(youngest, 1);
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+
+  // Case (a): deny `/trunk/secret` between `set-path` and `finish-report`.
+  let mut signed_a = send_report_across_policy_change(port, &greeting, &url, || {
+    set_read_deny_policy(&daemon, LISTENER, &name, "/trunk/secret");
+  });
+  let (wire_a, whole_a) = read_answer(&mut signed_a.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole_a, "case (a) must reach close-edit");
+  let wire_a_str = String::from_utf8_lossy(&wire_a);
+  assert!(
+    !wire_a_str.contains("TOP-SECRET-BYTES-R1-B3"),
+    "mid-report policy deny on /trunk/secret must not leak secret file bytes: {wire_a_str}"
+  );
+  assert!(
+    wire_a_str.contains("absent-dir") && wire_a_str.contains("PUBLIC-PAYLOAD-R1-B3"),
+    "case (a) must emit absent-dir for secret and still send public.txt: {wire_a_str}"
+  );
+
+  // Case (b): revoke `/` completely between `set-path` and `finish-report`.
+  let name_b = name_on("svn-r1-b3-full-", LISTENER);
+  let (_, youngest_b) = import_dump_on(&daemon, LISTENER, &name_b, secret_policy_dump());
+  assert_eq!(youngest_b, 1);
+  let url_b = format!("svn://127.0.0.1:{port}/{name_b}/trunk");
+  let mut signed_b = send_report_across_policy_change(port, &greeting, &url_b, || {
+    set_full_deny_policy(&daemon, LISTENER, &name_b);
+  });
+  let (wire_b, saw_abort) = read_answer(&mut signed_b.stream, (b"( abort-edit ( ) ) ", 1), b") ) ");
+  let wire_b_str = String::from_utf8_lossy(&wire_b);
+  assert!(
+    saw_abort,
+    "revoking / mid-report must emit abort-edit instead of streaming: {wire_b_str}"
+  );
+  assert!(
+    !wire_b_str.contains("PUBLIC-PAYLOAD-R1-B3") && !wire_b_str.contains("TOP-SECRET-BYTES-R1-B3"),
+    "revoking / mid-report must never stream file contents: {wire_b_str}"
+  );
+  signed_b
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack abort-edit");
+  let failure = read_items(&mut signed_b.stream, 1);
+  assert!(
+    failure.contains("( failure ( ( 170001 "),
+    "revoking / mid-report must fail with E170001 SVN_ERR_RA_NOT_AUTHORIZED, got: {failure}"
+  );
+}
+
+/// Builds a 1-revision dump with `/branchA/only_a.txt` and `/branchB/only_b.txt`.
+fn two_branch_dump() -> Vec<u8> {
+  let r0_props = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:00.000000Z\nPROPS-END\n";
+  let r1_props =
+    b"K 10\nsvn:author\nV 5\nalice\nK 8\nsvn:date\nV 27\n2026-12-09T00:00:01.000000Z\nPROPS-END\n";
+  let body_a = b"FROM-BRANCH-A-R1-B4\n";
+  let body_b = b"FROM-BRANCH-B-R1-B4\n";
+  let mut dump = Vec::new();
+  let _ = write!(
+    &mut dump,
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000001304\n\n\
+     Revision-number: 0\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r0_props.len(),
+    r0_props.len()
+  );
+  dump.extend_from_slice(r0_props);
+  let _ = write!(
+    &mut dump,
+    "\nRevision-number: 1\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r1_props.len(),
+    r1_props.len()
+  );
+  dump.extend_from_slice(r1_props);
+  let _ = write!(
+    &mut dump,
+    "\nNode-path: branchA\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: branchB\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: branchA/only_a.txt\nNode-kind: file\nNode-action: add\n\
+     Text-content-length: {}\nContent-length: {}\n\n",
+    body_a.len(),
+    body_a.len()
+  );
+  dump.extend_from_slice(body_a);
+  let _ = write!(
+    &mut dump,
+    "\n\nNode-path: branchB/only_b.txt\nNode-kind: file\nNode-action: add\n\
+     Text-content-length: {}\nContent-length: {}\n\n",
+    body_b.len(),
+    body_b.len()
+  );
+  dump.extend_from_slice(body_b);
+  dump.extend_from_slice(b"\n\n");
+  dump
+}
+
+/// Runs a checkout update on `stream`, acks `close-edit`, and returns the captured wire string.
+fn checkout_and_ack(stream: &mut ClientStream) -> String {
+  stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write update report");
+  let (wire, whole) = read_answer(stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "update must reach close-edit");
+  stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let ack = read_items(stream, 1);
+  assert_eq!(ack, "( success ( ) ) ");
+  String::from_utf8_lossy(&wire).into_owned()
+}
+
+/// R1 Blocker 4 red-first test (canonical `Connection::base_path` across pipelined `reparent`):
+/// Do open an authenticated `svn://` session on `/branchA`, pipeline
+/// (a) `get-latest-rev` + `reparent(/branchB)` in one TCP write,
+/// (b) `reparent(/branchB)` + `get-latest-rev` in one TCP write, and
+/// (c) `reparent(/branchB)` + `reparent(/branchA)` in one TCP write,
+/// followed by `update` after each. Expect: every `update` serves the exact canonical reparented
+/// branch (`FROM-BRANCH-B-R1-B4` or `FROM-BRANCH-A-R1-B4`), never a stale shadow path.
+#[test]
+fn r1_b4_pipelined_reparent_updates_canonical_base_path() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b4-reparent-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, two_branch_dump());
+  assert_eq!(youngest, 1);
+
+  let greeting = slates_greeting();
+  let url_a = format!("svn://127.0.0.1:{port}/{name}/branchA");
+  let url_b = format!("svn://127.0.0.1:{port}/{name}/branchB");
+  let reparent_a = format!("( reparent ( {} ) ) ", string_item(&url_a));
+  let reparent_b = format!("( reparent ( {} ) ) ", string_item(&url_b));
+
+  // Case (a): `( get-latest-rev ( ) ) ( reparent ( <branchB> ) ) ` in one TCP write.
+  let mut s_a = sign_in(port, &greeting, &url_a);
+  let cmd_a = format!("( get-latest-rev ( ) ) {reparent_b}");
+  let replies_a = asked(&mut s_a.stream, cmd_a.as_bytes(), 4);
+  assert!(
+    replies_a.ends_with("( success ( ) ) "),
+    "case (a) replies: {replies_a}"
+  );
+  let wire_a = checkout_and_ack(&mut s_a.stream);
+  assert!(
+    wire_a.contains("FROM-BRANCH-B-R1-B4") && !wire_a.contains("FROM-BRANCH-A-R1-B4"),
+    "pipelined get-latest-rev + reparent(branchB) must serve branchB: {wire_a}"
+  );
+
+  // Case (b): `( reparent ( <branchB> ) ) ( get-latest-rev ( ) ) ` in one TCP write.
+  let mut s_b = sign_in(port, &greeting, &url_a);
+  let cmd_b = format!("{reparent_b}( get-latest-rev ( ) ) ");
+  let replies_b = asked(&mut s_b.stream, cmd_b.as_bytes(), 4);
+  assert!(
+    replies_b.contains("( success ( 1 ) ) "),
+    "case (b) replies: {replies_b}"
+  );
+  let wire_b = checkout_and_ack(&mut s_b.stream);
+  assert!(
+    wire_b.contains("FROM-BRANCH-B-R1-B4") && !wire_b.contains("FROM-BRANCH-A-R1-B4"),
+    "pipelined reparent(branchB) + get-latest-rev must serve branchB: {wire_b}"
+  );
+
+  // Case (c): `( reparent ( <branchB> ) ) ( reparent ( <branchA> ) ) ` in one TCP write.
+  let cmd_c = format!("{reparent_b}{reparent_a}");
+  let replies_c = asked(&mut s_b.stream, cmd_c.as_bytes(), 4);
+  assert!(
+    replies_c.ends_with("( success ( ) ) "),
+    "case (c) replies: {replies_c}"
+  );
+  let wire_c = checkout_and_ack(&mut s_b.stream);
+  assert!(
+    wire_c.contains("FROM-BRANCH-A-R1-B4") && !wire_c.contains("FROM-BRANCH-B-R1-B4"),
+    "pipelined reparent(branchB) + reparent(branchA) must serve branchA: {wire_c}"
+  );
+}
+
+/// R1 Blocker 5 red-first test (typed `E160004` on store loss during parallel `update`): Do import
+/// a 2-revision repository where r1's file text is non-HEAD (stored on `vcs_disk`), detach
+/// `state.vcs_disk = None` on the owner shard so fetching r1 fails, and check out r1 over `svn://`.
+/// Expect: server sends typed `( failure ( ( 160004 ` (`SVN_ERR_FS_CORRUPT`) before closing TCP,
+/// NEVER a silent TCP drop.
+#[test]
+fn r1_b5_store_loss_during_parallel_update_emits_typed_e160004() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b5-corrupt-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, authz_subtree_dump(1, 4, 256));
+  assert_eq!(youngest, 2);
+
+  // Detach the changeset store handle on LISTENER so r1 non-HEAD text fetch fails deterministically.
+  let saved_disk = crate::daemon::observe_at(&daemon, LISTENER, |state| state.vcs_disk.take());
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write r1 checkout");
+  let mut response = Vec::new();
+  let _ = signed.stream.read_to_end(&mut response);
+  crate::daemon::observe_at(&daemon, LISTENER, move |state| {
+    state.vcs_disk = saved_disk;
+  });
+  let text_resp = String::from_utf8_lossy(&response);
+  assert!(
+    text_resp.contains("( failure ( ( 160004 "),
+    "missing/unfetchable store during parallel update must emit typed E160004 instead of silent drop: {text_resp:?}"
+  );
+
+  // Also verify SvnHold generation isolation: freeing the live store while `SvnHold` is active
+  // still allows `load_batch_texts` to read resident texts from the held generation cleanly.
+  let hold_name = name_on("svn-r1-b5-hold-", LISTENER);
+  let (hold_repo_id, _) = import_dump_on(&daemon, LISTENER, &hold_name, secret_policy_dump());
+  let held_bytes = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let (hold, id, size) = crate::state::with_state(|state| {
+        let hold = crate::vcs_store::svn_view::hold_in(state, hold_repo_id).expect("hold");
+        let (id, size) = crate::vcs_store::svn_view::lend_held_in(state, &hold, |lent| {
+          let node = lent
+            .index
+            .node("/trunk/public.txt", 1)
+            .expect("node")
+            .expect("exists");
+          let text = node.text().expect("file text");
+          (text.identity, text.size)
+        })
+        .expect("lent held");
+        // Free the repository's live store while `hold` keeps the old generation alive.
+        crate::vcs_store::free(state, hold_repo_id);
+        assert!(
+          state.vcs_stores.subversion_records(hold_repo_id).is_none(),
+          "live store must be freed while hold stays active"
+        );
+        (hold, id, size)
+      })
+      .expect("on shard");
+      let mut prefetch = None;
+      let loaded = crate::vcs_store::svn_texts::load_batch_texts(
+        hold_repo_id,
+        Some(&hold),
+        &[(id, size)],
+        &mut prefetch,
+      )
+      .await;
+      let bytes = loaded
+        .and_then(|(mut map, _lease)| map.remove(&id))
+        .unwrap_or_default();
+      drop(hold);
+      bytes
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(
+    held_bytes, b"PUBLIC-PAYLOAD-R1-B3\n",
+    "load_batch_texts must read through SvnHold generation even after live store is freed"
+  );
+}
+
+/// R1 Blocker 6 red-first test (`L1_SVN_LOCATE` DoS resistance): Do warm a legitimate repository
+/// in `L1_SVN_LOCATE` on `LISTENER`, spray 512 unique large nonexistent URLs through
+/// `cache::locate_cached`, and re-query the legitimate repository. Expect: the legitimate entry is
+/// NOT evicted (`SVN_L1_LOCATE_HITS` increments on the very next lookup), proving `Location::Nowhere`
+/// is never cached in `L1_SVN_LOCATE`.
+#[test]
+fn r1_b6_locate_cache_rejects_nowhere_and_preserves_warm_legitimate_entry() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b6-legit-", OTHER);
+  create_svn(&daemon, OTHER, &name);
+
+  let legit_url = format!("svn://127.0.0.1:{port}/{name}");
+  let legit_found =
+    slates_svn::find::find_repository(legit_url.as_bytes()).expect("valid legit url");
+
+  let (hits_before_spray, hits_after_spray, hits_after_recheck) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let first = super::cache::locate_cached(&legit_found).await;
+      assert!(matches!(first, super::Location::Found(_)));
+      let warm = super::cache::locate_cached(&legit_found).await;
+      assert!(matches!(warm, super::Location::Found(_)));
+      let before = crate::state::with_state(|s| {
+        s.refusals
+          .get(super::SVN_L1_LOCATE_HITS)
+          .copied()
+          .unwrap_or(0)
+      })
+      .unwrap_or(0);
+      assert!(before >= 1, "legit entry must be warm in L1_SVN_LOCATE");
+
+      let padding = "x".repeat(2048);
+      for idx in 0..32usize {
+        let fake_url = format!("svn://127.0.0.1:{port}/nonexistent-{idx:04}/{padding}");
+        let fake_found = slates_svn::find::find_repository(fake_url.as_bytes()).expect("fake url");
+        // Query each nonexistent URL twice: caching Location::Nowhere would hit L1 on the 2nd call.
+        let loc1 = super::cache::locate_cached(&fake_found).await;
+        let loc2 = super::cache::locate_cached(&fake_found).await;
+        assert!(matches!(loc1, super::Location::Nowhere));
+        assert!(matches!(loc2, super::Location::Nowhere));
+      }
+      let after_spray = crate::state::with_state(|s| {
+        s.refusals
+          .get(super::SVN_L1_LOCATE_HITS)
+          .copied()
+          .unwrap_or(0)
+      })
+      .unwrap_or(0);
+
+      let recheck = super::cache::locate_cached(&legit_found).await;
+      assert!(matches!(recheck, super::Location::Found(_)));
+      let after_recheck = crate::state::with_state(|s| {
+        s.refusals
+          .get(super::SVN_L1_LOCATE_HITS)
+          .copied()
+          .unwrap_or(0)
+      })
+      .unwrap_or(0);
+      (before, after_spray, after_recheck)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(
+    hits_after_spray, hits_before_spray,
+    "nonexistent URL spray must never produce L1_SVN_LOCATE hits"
+  );
+  assert_eq!(
+    hits_after_recheck,
+    hits_before_spray + 1,
+    "nonexistent URL spray must not evict warm legitimate entry from L1_SVN_LOCATE"
+  );
+
+  // Spray 128 unique 16 KiB subpaths under the existing repository and assert L1_SVN_LOCATE heap
+  // bytes remain strictly within the shard's derived byte cap (zero 250 KiB Vec<u8> key bloat).
+  let subpath_url_prefix = format!("svn://127.0.0.1:{port}/{name}");
+  let (entries_after, bytes_after, byte_cap) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let big_tail = "a".repeat(16 * 1024);
+      for idx in 0..128usize {
+        let url = format!("{subpath_url_prefix}/sub-{idx:04}/{big_tail}");
+        let found = slates_svn::find::find_repository(url.as_bytes()).expect("subpath url");
+        let loc = super::cache::locate_cached(&found).await;
+        assert!(matches!(loc, super::Location::Found(_)));
+      }
+      let (entries, bytes) = super::cache::locate_cache_stats();
+      let cap = crate::state::with_state(|s| s.config.region.total_bytes()).unwrap_or(0);
+      (entries, bytes, cap)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    bytes_after <= byte_cap && bytes_after < 128 * 1024,
+    "fixed 32-byte digest keys must prevent subpath key amplification: entries={entries_after}, bytes={bytes_after}, cap={byte_cap}"
+  );
+}
+
+/// R1 Blocker 7 red-first test (paced linear `drive_client_reporter`): Do send a single pipelined
+/// `update` report containing 1,500 `delete-path` items in one TCP buffer to a live `svn://`
+/// listener. Expect: the report succeeds and `drive_client_reporter` yields cooperatively under
+/// A-783 pacing (`YIELD_WAIT_NS > 0`) instead of holding the shard continuously in an unyielded
+/// `Vec::drain` loop.
+#[test]
+fn r1_b7_large_pipelined_report_runs_linear_and_yields_cooperatively() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b7-report-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, secret_policy_dump());
+  assert_eq!(youngest, 1);
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+
+  let yield_before = svn_counter_total(&daemon, super::YIELD_WAIT_NS);
+  let mut report = String::from(
+    "( update ( ( 1 ) 0: true unknown false false ) ) \
+     ( set-path ( 0: 1 false ( ) infinity ) ) ",
+  );
+  for idx in 0..1_500usize {
+    let path = format!("p{idx:04}.txt");
+    report.push_str(&format!("( delete-path ( {} ) ) ", string_item(&path)));
+  }
+  report.push_str("( finish-report ( ) ) ");
+
+  // Spawn a detached cooperative task on LISTENER so `others_waiting()` is true while the large
+  // pipelined report drains, exercising A-783 quantum yielding deterministically (zero `Arc`).
+  static STOP_SPINNER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+  STOP_SPINNER.store(false, Ordering::SeqCst);
+  crate::daemon::observe_at(&daemon, LISTENER, |_| {
+    if let Ok(task) = slates_rt::futures::spawn(async {
+      while !STOP_SPINNER.load(Ordering::Relaxed) {
+        slates_rt::futures::yield_now().await;
+      }
+    }) {
+      let _ = slates_rt::futures::detach(task);
+    }
+  });
+
+  signed
+    .stream
+    .write_all(report.as_bytes())
+    .expect("write large pipelined report");
+  let (_wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  STOP_SPINNER.store(true, Ordering::SeqCst);
+  assert!(whole, "large pipelined report must complete to close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ")
+    .expect("ack close-edit");
+  let ack = read_items(&mut signed.stream, 1);
+  assert_eq!(ack, "( success ( ) ) ");
+
+  let yield_after = svn_counter_total(&daemon, super::YIELD_WAIT_NS);
+  assert!(
+    yield_after > yield_before,
+    "4,000-item pipelined report with waiting sibling task must yield cooperatively under A-783 pacing (yield_wait_ns before={yield_before}, after={yield_after})"
+  );
+}
+
+/// R1 Blocker 8 red-first test (deferred loopback buffer reservation & probed cap respect): Do
+/// (a) connect an unauthenticated loopback TCP socket to `svn://` and read the greeting without
+/// authenticating, asserting `LOOPBACK_BUF_BYTES` is NOT populated pre-auth; and (b) test
+/// `answer_pacing` when `LOOPBACK_BUF_BYTES` holds a smaller probed OS cap than `large_class_bytes`,
+/// expecting `answer_pacing` to respect the probed cap instead of overriding it with `slab`.
+#[test]
+fn r1_b8_pre_auth_socket_skips_loopback_reserve_and_respects_probed_cap() {
+  // Pure cfg-free decision logic: never override a smaller probed OS cap with `slab`.
+  assert_eq!(
+    super::loopback_flush_bytes(262_144, 1_048_576, 65_536),
+    262_144
+  );
+  assert_eq!(super::loopback_flush_bytes(0, 1_048_576, 65_536), 1_048_576);
+  assert_eq!(
+    super::loopback_flush_bytes(32_768, 1_048_576, 65_536),
+    65_536
+  );
+
+  #[cfg(not(target_os = "linux"))]
+  {
+    let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    let port = daemon.vcs_svn_port().expect("the listener started");
+    enrolled(&daemon);
+    let name = name_on("svn-r1-b8-auth-", LISTENER);
+    create_svn(&daemon, LISTENER, &name);
+    let greeting = slates_greeting();
+
+    // Clear shard thread-local probe cache before connecting so this test is isolated.
+    for shard in 0..usize::from(SHARDS) {
+      crate::daemon::observe_at(&daemon, shard, |_| {
+        super::LOOPBACK_BUF_BYTES.with(|c| c.set(0));
+      });
+    }
+
+    // Open an unauthenticated idle socket and read only the server greeting.
+    let mut pre_auth = ClientStream::connect(("127.0.0.1", port)).expect("connect pre-auth");
+    pre_auth
+      .set_read_timeout(Some(Duration::from_nanos(PATIENCE_NS)))
+      .expect("timeout");
+    let greeted = read_up_to(&mut pre_auth, greeting.len());
+    assert_eq!(text(&greeted), text(&greeting));
+
+    let max_pre_auth_probed = (0..usize::from(SHARDS))
+      .map(|shard| {
+        crate::daemon::observe_at(&daemon, shard, |_| {
+          super::LOOPBACK_BUF_BYTES.with(|c| c.get())
+        })
+      })
+      .max()
+      .unwrap_or(0);
+    let pre_auth_reserved = svn_counter_total(&daemon, super::SVN_LOOPBACK_BUFFERS_RESERVED);
+    drop(pre_auth);
+    assert_eq!(
+      max_pre_auth_probed, 0,
+      "pre-auth idle loopback socket must not call reserve_loopback_buffers before authentication"
+    );
+    assert_eq!(pre_auth_reserved, 0);
+
+    // Authenticating over loopback must reserve buffers post-auth (non-vacuity).
+    let url = format!("svn://127.0.0.1:{port}/{name}");
+    let mut authed = sign_in(port, &greeting, &url);
+    let _ = asked(&mut authed.stream, b"( get-latest-rev ( ) ) ", 2);
+    let post_auth_reserved = svn_counter_total(&daemon, super::SVN_LOOPBACK_BUFFERS_RESERVED);
+    assert!(
+      post_auth_reserved >= 1,
+      "authenticated loopback connection must reserve buffers post-auth"
+    );
+
+    // Verify answer_pacing delegates to `loopback_flush_bytes` using the probed cap.
+    let (flush_bytes, expected_flush) = crate::test_store::run_at(
+      &daemon,
+      LISTENER,
+      || async move {
+        let (copy_slice, slab) = crate::state::with_state(|state| {
+          let copy_slice = usize::try_from(state.config.copy_slice_bytes())
+            .unwrap_or(1)
+            .max(1);
+          let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
+          (copy_slice, slab)
+        })
+        .expect("on shard");
+        let probed = copy_slice.saturating_add(4096);
+        let prev = super::LOOPBACK_BUF_BYTES.with(|c| c.replace(probed));
+        let (flush, _, _) = super::answer_pacing(copy_slice, true);
+        super::LOOPBACK_BUF_BYTES.with(|c| c.set(prev));
+        (flush, super::loopback_flush_bytes(probed, slab, copy_slice))
+      },
+      IMPORT_PATIENCE,
+    );
+    assert_eq!(
+      flush_bytes, expected_flush,
+      "answer_pacing must match loopback_flush_bytes(probed, slab, copy_slice)"
+    );
+  }
+}
+
+/// R1 Blocker 9 red-first test (canonical `exchange.rs` client-answer decoding): Do send
+/// `( failure ( ( 4294967295 8:msg\0tail 3:f.c 1 5:extra ) ) ) ` as the client's response to
+/// `close-edit` on a live parallel `update`. Expect: server echoes `abort-edit` + canonical
+/// `exchange.rs` failure with 32-bit sign-extended `apr_status_t` (`18446744073709551615`),
+/// NUL-truncated `"msg"`, and trailing `5:extra` accepted (NOT `"Malformed network data"`).
+#[test]
+fn r1_b9_client_answer_decoding_matches_canonical_exchange() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r1-b9-answer-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, secret_policy_dump());
+  assert_eq!(youngest, 1);
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write update");
+  let (_wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "update must reach close-edit");
+
+  // Client responds with 32-bit -1 (4294967295), embedded NUL in msg, and forward-compat extra item.
+  signed
+    .stream
+    .write_all(b"( failure ( ( 4294967295 8:msg\0tail 3:f.c 1 5:extra ) ) ) ")
+    .expect("write client failure answer");
+  let reply = read_items(&mut signed.stream, 2);
+  assert!(
+    reply.contains("( abort-edit ( ) ) ")
+      && reply.contains("( failure ( ( 18446744073709551615 3:msg 3:f.c 1 ) ) ) "),
+    "parallel update must decode client failure identically to exchange.rs (sign-extended -1, NUL-truncated, trailing extra accepted), got: {reply}"
+  );
+
+  // Verify canonical bounds match `serve::COMMAND_DEPTH` (5), `report::LONGEST_WORD` (24),
+  // and `report::PARSED_ITEM_BYTES` (`size_of::<Value<'static>>()`).
+  let item_bytes = 64 * 1024usize;
+  let cmd = slates_svn::serve::command_bounds(item_bytes);
+  let ans = slates_svn::report::exchange::answer_bounds(item_bytes);
+  assert_eq!(cmd.depth, slates_svn::serve::COMMAND_DEPTH);
+  assert_eq!(cmd.word_bytes, slates_svn::report::LONGEST_WORD);
+  assert_eq!(
+    cmd.nodes,
+    item_bytes / slates_svn::report::PARSED_ITEM_BYTES
+  );
+  assert_eq!(ans.depth, slates_svn::report::exchange::ANSWER_DEPTH);
+  assert_eq!(ans.word_bytes, slates_svn::report::LONGEST_WORD);
+  assert_eq!(
+    ans.nodes,
+    item_bytes / slates_svn::report::PARSED_ITEM_BYTES
+  );
+}
+
+/// R1 Polish behavioral test: Do warm `L1_SVN_CRAM` with (a) a consumer-bound token, then revoke
+/// that consumer via `Op::ConsumerRevoked`, and (b) a token with a finite `expires_ns` boundary,
+/// then verify `expires_ns` boundary eviction (`now >= expires_ns`). Expect: both revocations and
+/// expiry boundaries immediately reject on the very next CRAM-MD5 resolution with zero grace window.
+#[test]
+fn r1_polish_cram_revoke_consumer_and_expiry_boundary_evict_l1() {
+  use slates_db::Op;
+  use slates_db::catalog::ConsumerRecord;
+  use slates_vfs::clock::Clock;
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let consumer_id: u64 = 777;
+  let consumer_part = usize::from(crate::verbs::owner_of_consumer(consumer_id));
+  let consumer_token: &[u8] = b"slates-r1-polish-consumer-token";
+  let consumer_tok_id = crate::credentials::token_id(consumer_token);
+  let consumer_tok_part = usize::from(crate::credentials::owner_of(
+    &consumer_tok_id,
+    usize::from(SHARDS),
+  ));
+
+  // Enroll active consumer on its owner partition.
+  crate::daemon::observe_at(&daemon, consumer_part, move |state| {
+    let now = state.clock.monotonic_ns();
+    state
+      .db
+      .mutate(
+        &mut state.segment,
+        &Op::ConsumerEnrolled {
+          record: ConsumerRecord {
+            consumer: consumer_id,
+            account: OWNER,
+            secret: [0x5Au8; 32],
+            revoked: false,
+            write: None,
+            write_version: 0,
+          },
+        },
+        now,
+      )
+      .expect("enroll consumer");
+  });
+  // Enroll token bound to `Principal::Consumer`.
+  let consumer_principal = slates_ipc::protocol::Principal::Consumer {
+    host: 0,
+    consumer: consumer_id,
+    account: OWNER,
+  };
+  let consumer_material = CredentialMaterial::HttpToken {
+    id: consumer_tok_id,
+    cram_md5_contexts: crate::credentials::cram_md5_contexts(consumer_token),
+  };
+  let enrolled_reply = crate::daemon::observe_at(&daemon, consumer_tok_part, move |state| {
+    let proof = crate::credentials::enroll_proof(
+      &state.issuer_secret,
+      &consumer_principal,
+      &consumer_material,
+      None,
+    );
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::EnrollCredential {
+        principal: consumer_principal,
+        material: consumer_material,
+        expires_ns: None,
+        proof,
+      },
+    )
+  });
+  assert_eq!(
+    enrolled_reply,
+    ReplyBody::CredentialEnrolled {
+      id: consumer_tok_id
+    }
+  );
+
+  let user_hex: Vec<u8> = consumer_tok_id
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect::<String>()
+    .into_bytes();
+
+  // Warm `L1_SVN_CRAM` on LISTENER (2nd call must hit L1).
+  let hits_before = svn_counter_total(&daemon, super::SVN_L1_CRAM_HITS);
+  let user_warm = user_hex.clone();
+  crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      assert!(super::cache::resolve_cram_md5_key(&user_warm).await.is_ok());
+      assert!(super::cache::resolve_cram_md5_key(&user_warm).await.is_ok());
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    svn_counter_total(&daemon, super::SVN_L1_CRAM_HITS) > hits_before,
+    "non-vacuity: consumer token must hit L1_SVN_CRAM before revocation"
+  );
+
+  // Revoke consumer on its owner partition -> immediate 0-ns invalidation on LISTENER!
+  crate::daemon::observe_at(&daemon, consumer_part, move |state| {
+    let now = state.clock.monotonic_ns();
+    state
+      .db
+      .mutate(
+        &mut state.segment,
+        &Op::ConsumerRevoked {
+          consumer: consumer_id,
+        },
+        now,
+      )
+      .expect("revoke consumer");
+  });
+  let after_revoke = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move { super::cache::resolve_cram_md5_key(&user_hex).await.err() },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(
+    after_revoke,
+    Some(crate::credentials::Unkeyed::Revoked),
+    "RevokeConsumer must invalidate L1_SVN_CRAM immediately with zero grace window"
+  );
+
+  // Expiry boundary check: enroll a token expiring at `now_ns + 40ms`, warm L1, then wait past
+  // `expires_ns` and assert immediate eviction with `Unkeyed::Expired`.
+  let exp_token: &[u8] = b"slates-r1-polish-expiring-token";
+  let exp_id = crate::credentials::token_id(exp_token);
+  let exp_part = usize::from(crate::credentials::owner_of(&exp_id, usize::from(SHARDS)));
+  let now_ns = crate::daemon::observe_at(&daemon, LISTENER, |state| {
+    u64::try_from(state.clock.wall_ns()).unwrap_or(0)
+  });
+  let expires_ns = now_ns.saturating_add(40_000_000);
+  let exp_material = CredentialMaterial::HttpToken {
+    id: exp_id,
+    cram_md5_contexts: crate::credentials::cram_md5_contexts(exp_token),
+  };
+  let exp_reply = crate::daemon::observe_at(&daemon, exp_part, move |state| {
+    let p = slates_ipc::protocol::Principal::Uid {
+      host: 0,
+      uid: OWNER,
+    };
+    let proof =
+      crate::credentials::enroll_proof(&state.issuer_secret, &p, &exp_material, Some(expires_ns));
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::EnrollCredential {
+        principal: p,
+        material: exp_material,
+        expires_ns: Some(expires_ns),
+        proof,
+      },
+    )
+  });
+  assert_eq!(exp_reply, ReplyBody::CredentialEnrolled { id: exp_id });
+  let exp_user: Vec<u8> = exp_id
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect::<String>()
+    .into_bytes();
+  let exp_user_warm = exp_user.clone();
+  crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      assert!(
+        super::cache::resolve_cram_md5_key(&exp_user_warm)
+          .await
+          .is_ok()
+      );
+      assert!(
+        super::cache::resolve_cram_md5_key(&exp_user_warm)
+          .await
+          .is_ok()
+      );
+    },
+    IMPORT_PATIENCE,
+  );
+  // Wait cooperatively on the shard until wall clock passes `expires_ns`, then assert L1 evicts.
+  let after_expiry = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      loop {
+        let cur =
+          crate::state::with_state(|state| u64::try_from(state.clock.wall_ns()).unwrap_or(0))
+            .unwrap_or(0);
+        if cur >= expires_ns {
+          break;
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      super::cache::resolve_cram_md5_key(&exp_user).await.err()
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(
+    after_expiry,
+    Some(crate::credentials::Unkeyed::Expired),
+    "reaching expires_ns boundary must evict cached L1_SVN_CRAM entry immediately"
+  );
+}
+
+/// Asserts `location` is `Location::Found` matching `(expected_name, expected_depth)`.
+fn assert_located_as(location: super::Location, expected_name: &str, expected_depth: usize) {
+  match location {
+    super::Location::Found(loc) => {
+      assert_eq!(loc.name, expected_name);
+      assert_eq!(loc.depth, expected_depth);
+    }
+    other => {
+      panic!("expected Location::Found({expected_name:?}, depth={expected_depth}), got {other:?}")
+    }
+  }
+}
+
+/// Dispatches `DestroyRepository` on `partition` and asserts `ReplyBody::Destroyed`.
+fn destroy_svn(daemon: &crate::daemon::Daemon, partition: usize, repository: &str) {
+  let name = repository.to_owned();
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::DestroyRepository { repository: name },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Destroyed);
+}
+
+/// R1 Polish behavioral test: Do warm `L1_SVN_LOCATE` for (a) `parent/child` (initially matching
+/// `parent` at depth 1) and then create nested repo `parent/child`, and (b) `ephemeral` and then
+/// destroy it via `DestroyRepository`. Expect: both mutations immediately invalidate `L1_SVN_LOCATE`
+/// with zero grace window (`parent/child` resolves to depth 2; `ephemeral` resolves to `Nowhere`).
+#[test]
+fn r1_polish_locate_destroy_and_nested_repo_create_invalidate_l1() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  let parent = name_on("svn-r1-parent-", OTHER);
+  create_svn(&daemon, OTHER, &parent);
+  let nested = format!("{parent}/child");
+  let nested_part = usize::from(crate::verbs::owner_of_name(&nested, usize::from(SHARDS)));
+
+  let nested_url = format!("svn://127.0.0.1:{port}/{nested}");
+  let nested_found = slates_svn::find::find_repository(nested_url.as_bytes()).expect("nested url");
+
+  let nf1 = nested_found.clone();
+  let before_nested = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let _ = super::cache::locate_cached(&nf1).await;
+      super::cache::locate_cached(&nf1).await
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_located_as(before_nested, &parent, 1);
+
+  create_svn(&daemon, nested_part, &nested);
+  let nf2 = nested_found.clone();
+  let after_nested = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move { super::cache::locate_cached(&nf2).await },
+    IMPORT_PATIENCE,
+  );
+  assert_located_as(after_nested, &nested, 2);
+
+  destroy_svn(&daemon, nested_part, &nested);
+  destroy_svn(&daemon, OTHER, &parent);
+  let after_destroy = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move { super::cache::locate_cached(&nested_found).await },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    matches!(after_destroy, super::Location::Nowhere),
+    "DestroyRepository must immediately invalidate L1_SVN_LOCATE with zero grace window, got {after_destroy:?}"
+  );
+}

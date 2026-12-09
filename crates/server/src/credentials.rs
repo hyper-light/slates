@@ -756,7 +756,7 @@ pub async fn cram_md5_key(user: &[u8]) -> Result<CramUser, Unkeyed> {
 
 /// The id CRAM-MD5 user `user` names: 64 lowercase hex digits, the CLI's form of a token's id, read as its 32 bytes;
 /// none for any other user.
-fn id_of_user(user: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn id_of_user(user: &[u8]) -> Option<[u8; 32]> {
   let (pairs, rest) = user.as_chunks::<HEX_DIGITS_PER_BYTE>();
   if !rest.is_empty() {
     return None;

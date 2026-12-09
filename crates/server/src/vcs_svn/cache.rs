@@ -39,17 +39,12 @@ pub(crate) const SVN_L1_CRAM_HITS: &str = "vcs_svn.l1_cram_hits";
 /// generation-validated L1 locate cache without cross-shard RPCs. Format: counter name.
 pub(crate) const SVN_L1_LOCATE_HITS: &str = "vcs_svn.l1_locate_hits";
 
-/// Format: hex digits per byte in a 64-character lowercase SHA-256 token id.
-const HEX_DIGITS_PER_BYTE: usize = 2;
-/// Format: bit shift for the high nibble of one byte.
-const HEX_DIGIT_BITS: u32 = 4;
-/// Format: numeric base for lowercase hex digit `'a'`.
-const HEX_LETTER_BASE: u8 = 10;
 /// Format: minimal 1-slot ref/pack spec when `vcs_svn` bootstraps a header-only [`EdgeCache`]
-/// without `vcs_http` enabled.
+/// without `vcs_http` running.
 const MINIMAL_CACHE_SLOTS: usize = 1;
-/// Format: path segment separator when keying `Found::segments`.
-const SEGMENT_SEP: u8 = b'/';
+/// Format: BLAKE3 domain tag separating `L1_SVN_LOCATE` length-framed segment digests from all
+/// other hashes in the daemon.
+const LOCATE_KEY_DOMAIN: &[u8] = b"slates.svn-locate-v1";
 
 /// Positive CRAM-MD5 resolution returned by [`resolve_cram_md5_key`].
 pub(crate) struct ResolvedCramKey {
@@ -81,26 +76,23 @@ struct L1CramTable {
   entries: BTreeMap<[u8; 32], L1CramEntry>,
 }
 
-/// Cached repository-discovery result for one canonical URL segment path.
-#[derive(Clone)]
-enum CachedLocateOutcome {
-  Found(Located),
-  Nowhere,
-}
-
-/// One generation-validated shard-local L1 repository-location entry.
+/// One generation-validated shard-local L1 repository-location entry (positive `Found` hits only;
+/// `Location::Nowhere` is never cached so unauthenticated nonexistent URL sprays cannot pollute or
+/// evict legitimate entries).
 struct L1LocateEntry {
   edge_id: u64,
   partitions: Vec<(usize, u64)>,
-  outcome: CachedLocateOutcome,
+  located: Located,
+  bytes: usize,
   last_use: u64,
 }
 
-/// Bounded shard-local L1 cache of `Found` URL path -> repository owner location.
+/// Bounded shard-local L1 cache of `Found` URL path digest -> repository owner location.
 #[derive(Default)]
 struct L1LocateTable {
   clock: u64,
-  entries: BTreeMap<Vec<u8>, L1LocateEntry>,
+  total_bytes: usize,
+  entries: BTreeMap<[u8; 32], L1LocateEntry>,
 }
 
 thread_local! {
@@ -111,13 +103,14 @@ thread_local! {
 }
 
 /// Creates a minimal 1-page-per-slot [`edge_cache::EdgeCache`] across `shards` partitions when
-/// `config.vcs_http` is disabled so `vcs_svn` still has synchronous cross-shard partition
-/// generation invalidation.
+/// `vcs_http` did not start (and therefore did not install shard [`edge_cache::EdgeCache`]s), so
+/// `vcs_svn` still has synchronous cross-shard partition generation invalidation.
 pub(crate) fn create_minimal_edge_caches(
   shards: usize,
   config: &DaemonConfig,
+  vcs_http_started: bool,
 ) -> Option<Vec<Option<edge_cache::EdgeCache>>> {
-  if config.vcs_http.is_some() {
+  if vcs_http_started {
     return None;
   }
   edge_cache::EdgeCache::create_sized(
@@ -154,6 +147,7 @@ fn clear_local_tables() {
   L1_SVN_LOCATE.with(|table| {
     if let Ok(mut guard) = table.try_borrow_mut() {
       guard.entries.clear();
+      guard.total_bytes = 0;
       guard.clock = 0;
     }
   });
@@ -169,6 +163,22 @@ fn l1_entry_cap() -> usize {
   crate::state::with_state(|state| state.config.clients_per_shard.max(1)).unwrap_or(1)
 }
 
+/// Current shard's derived L1 locate heap byte bound (`region.total_bytes()`, R3).
+fn l1_locate_byte_cap() -> usize {
+  crate::state::with_state(|state| state.config.region.total_bytes()).unwrap_or(0)
+}
+
+/// Returns `(entry_count, total_bytes)` of this shard's `L1_SVN_LOCATE` table for tests.
+#[cfg(test)]
+pub(crate) fn locate_cache_stats() -> (usize, usize) {
+  L1_SVN_LOCATE.with(|table| {
+    table
+      .try_borrow()
+      .map(|guard| (guard.entries.len(), guard.total_bytes))
+      .unwrap_or((0, 0))
+  })
+}
+
 /// Reads the live partition generation for `partition` from this shard's installed [`EdgeCache`],
 /// returning `0` if no edge cache is installed on this shard.
 fn owner_partition_gen_here(partition: usize) -> u64 {
@@ -182,7 +192,7 @@ fn owner_partition_gen_here(partition: usize) -> u64 {
 /// owner-shard lookup on miss. Guarantees a 0 ns invalidation window on credential revocation,
 /// consumer revocation, or wall-clock expiry.
 pub(crate) async fn resolve_cram_md5_key(user: &[u8]) -> Result<ResolvedCramKey, Unkeyed> {
-  let id = parse_token_id(user).ok_or(Unkeyed::NotAnId)?;
+  let id = crate::credentials::id_of_user(user).ok_or(Unkeyed::NotAnId)?;
   if let Some(hit) = lookup_l1_cram(&id) {
     let _ = crate::state::with_state(|state| state.count(SVN_L1_CRAM_HITS, 1));
     return Ok(hit);
@@ -370,33 +380,6 @@ fn evict_oldest_cram(table: &mut L1CramTable) {
   }
 }
 
-/// Parses a 64-byte lowercase hex token id matching `crate::credentials::id_of_user`.
-fn parse_token_id(user: &[u8]) -> Option<[u8; 32]> {
-  let (pairs, rest) = user.as_chunks::<HEX_DIGITS_PER_BYTE>();
-  if !rest.is_empty() {
-    return None;
-  }
-  let mut id = [0u8; 32];
-  if pairs.len() != id.len() {
-    return None;
-  }
-  for (byte, [high, low]) in id.iter_mut().zip(pairs) {
-    *byte = (lower_hex_digit(*high)? << HEX_DIGIT_BITS) | lower_hex_digit(*low)?;
-  }
-  Some(id)
-}
-
-/// Decodes one lowercase ASCII hex digit.
-fn lower_hex_digit(digit: u8) -> Option<u8> {
-  match digit {
-    b'0'..=b'9' => digit.checked_sub(b'0'),
-    b'a'..=b'f' => digit
-      .checked_sub(b'a')
-      .and_then(|value| value.checked_add(HEX_LETTER_BASE)),
-    _ => None,
-  }
-}
-
 /// Boxed future answering one remote shard's repository candidate lookup plus its live partition
 /// generation captured atomically on the owner shard.
 pub(super) type LocateGenFuture = std::pin::Pin<
@@ -421,58 +404,58 @@ pub(crate) async fn locate_cached(found: &Found) -> Location {
   locate_miss(found, path_key).await
 }
 
-/// Canonical byte key for `found.segments`.
-fn locate_key(found: &Found) -> Vec<u8> {
-  let total: usize = found
-    .segments
-    .iter()
-    .map(|seg| seg.len().saturating_add(1))
-    .sum();
-  let mut key = Vec::with_capacity(total);
-  for (idx, seg) in found.segments.iter().enumerate() {
-    if idx > 0 {
-      key.push(SEGMENT_SEP);
-    }
-    key.extend_from_slice(seg);
+/// Domain-separated, length-framed 32-byte BLAKE3 digest of `found.segments` (zero heap
+/// allocation, collision-resistant across arbitrary segment boundaries and sizes).
+fn locate_key(found: &Found) -> [u8; 32] {
+  let mut hasher = blake3::Hasher::new();
+  hasher.update(LOCATE_KEY_DOMAIN);
+  let count = u64::try_from(found.segments.len()).unwrap_or(u64::MAX);
+  hasher.update(&count.to_le_bytes());
+  for seg in &found.segments {
+    let len = u64::try_from(seg.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(seg);
   }
-  key
+  *hasher.finalize().as_bytes()
 }
 
 /// Looks up `path_key` in `L1_SVN_LOCATE`, verifying `edge_id` and every recorded candidate
 /// partition generation (`Acquire`).
-fn lookup_l1_locate(path_key: &[u8]) -> Option<Location> {
+fn lookup_l1_locate(path_key: &[u8; 32]) -> Option<Location> {
   let edge_id = edge_cache::edge_id_here()?;
   let kept = edge_cache::cache_here()?;
   L1_SVN_LOCATE.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
     guard.clock = guard.clock.saturating_add(1);
     let tick = guard.clock;
-    let entry = guard.entries.get_mut(path_key)?;
-    let fresh = entry.edge_id == edge_id
-      && !entry.partitions.is_empty()
-      && kept
-        .with(|cache| {
-          entry
-            .partitions
-            .iter()
-            .all(|&(p, g)| g > 0 && cache.partition_gen(p) == g)
-        })
-        .unwrap_or(false);
+    let fresh = {
+      let entry = guard.entries.get(path_key)?;
+      entry.edge_id == edge_id
+        && !entry.partitions.is_empty()
+        && kept
+          .with(|cache| {
+            entry
+              .partitions
+              .iter()
+              .all(|&(p, g)| g > 0 && cache.partition_gen(p) == g)
+          })
+          .unwrap_or(false)
+    };
     if !fresh {
-      guard.entries.remove(path_key);
+      if let Some(removed) = guard.entries.remove(path_key) {
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
+      }
       return None;
     }
+    let entry = guard.entries.get_mut(path_key)?;
     entry.last_use = tick;
-    Some(match &entry.outcome {
-      CachedLocateOutcome::Found(located) => Location::Found(located.clone()),
-      CachedLocateOutcome::Nowhere => Location::Nowhere,
-    })
+    Some(Location::Found(entry.located.clone()))
   })
 }
 
 /// Plans candidate partitions for `found`, checks the local shard synchronously, and queries any
 /// remaining deeper candidate shards concurrently while capturing owner partition generations.
-async fn locate_miss(found: &Found, path_key: Vec<u8>) -> Location {
+async fn locate_miss(found: &Found, path_key: [u8; 32]) -> Location {
   let Some(plan) = crate::state::with_state(|state| plan_locate_in(state, found)) else {
     return Location::Unanswered;
   };
@@ -658,50 +641,88 @@ pub(super) async fn join_locate_remotes_gen(
   (deepest.map_or(Location::Nowhere, Location::Found), gens)
 }
 
-/// Inserts a validated locate result into `L1_SVN_LOCATE` when all recorded partition generations
-/// are positive (`> 0`).
-fn store_l1_locate(path_key: Vec<u8>, partitions: Vec<(usize, u64)>, location: &Location) {
+/// Byte footprint of one `L1LocateEntry` (fixed struct + `Located::name` + `partitions` slice).
+fn locate_entry_bytes(located: &Located, partitions: &[(usize, u64)]) -> usize {
+  size_of::<([u8; 32], L1LocateEntry)>()
+    .saturating_add(located.name.len())
+    .saturating_add(partitions.len().saturating_mul(size_of::<(usize, u64)>()))
+}
+
+/// Inserts a validated positive `Location::Found` result into `L1_SVN_LOCATE` when all recorded
+/// partition generations are positive (`> 0`) and the entry fits within the shard's derived entry
+/// and byte caps. Never caches `Location::Nowhere` or `Location::Unanswered`.
+fn store_l1_locate(path_key: [u8; 32], partitions: Vec<(usize, u64)>, location: &Location) {
+  let Location::Found(located) = location else {
+    return;
+  };
   let Some(edge_id) = edge_cache::edge_id_here() else {
     return;
   };
   if partitions.is_empty() || partitions.iter().any(|&(_, g)| g == 0) {
     return;
   }
-  let outcome = match location {
-    Location::Found(located) => CachedLocateOutcome::Found(located.clone()),
-    Location::Nowhere => CachedLocateOutcome::Nowhere,
-    Location::Unanswered => return,
-  };
+  let entry_bytes = locate_entry_bytes(located, &partitions);
   let cap = l1_entry_cap();
+  let byte_cap = l1_locate_byte_cap();
+  if entry_bytes > byte_cap {
+    return;
+  }
+  let located = located.clone();
   L1_SVN_LOCATE.with(|table| {
     let Ok(mut guard) = table.try_borrow_mut() else {
       return;
     };
-    if guard.entries.len() >= cap && !guard.entries.contains_key(&path_key) {
-      evict_oldest_locate(&mut guard);
-    }
-    guard.clock = guard.clock.saturating_add(1);
-    let tick = guard.clock;
-    guard.entries.insert(
+    insert_l1_locate_entry(
+      &mut guard,
+      (cap, byte_cap),
       path_key,
       L1LocateEntry {
         edge_id,
         partitions,
-        outcome,
-        last_use: tick,
+        located,
+        bytes: entry_bytes,
+        last_use: 0,
       },
     );
   });
 }
 
-/// Evicts the least-recently-used entry from `L1_SVN_LOCATE`.
-fn evict_oldest_locate(table: &mut L1LocateTable) {
-  if let Some(oldest) = table
+/// Inserts `entry` at `path_key` in `guard`, evicting oldest entries until both `cap` and
+/// `byte_cap` hold.
+fn insert_l1_locate_entry(
+  guard: &mut L1LocateTable,
+  (cap, byte_cap): (usize, usize),
+  path_key: [u8; 32],
+  mut entry: L1LocateEntry,
+) {
+  if let Some(prev) = guard.entries.remove(&path_key) {
+    guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes);
+  }
+  while guard.entries.len() >= cap || guard.total_bytes.saturating_add(entry.bytes) > byte_cap {
+    if !evict_oldest_locate(guard) {
+      break;
+    }
+  }
+  guard.clock = guard.clock.saturating_add(1);
+  entry.last_use = guard.clock;
+  guard.total_bytes = guard.total_bytes.saturating_add(entry.bytes);
+  guard.entries.insert(path_key, entry);
+}
+
+/// Evicts the least-recently-used entry from `L1_SVN_LOCATE`, returning whether an entry was
+/// removed.
+fn evict_oldest_locate(table: &mut L1LocateTable) -> bool {
+  let Some(oldest) = table
     .entries
     .iter()
     .min_by_key(|(_, entry)| entry.last_use)
-    .map(|(k, _)| k.clone())
-  {
-    table.entries.remove(&oldest);
+    .map(|(&key, _)| key)
+  else {
+    return false;
+  };
+  if let Some(removed) = table.entries.remove(&oldest) {
+    table.total_bytes = table.total_bytes.saturating_sub(removed.bytes);
+    return true;
   }
+  false
 }

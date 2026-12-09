@@ -63,8 +63,9 @@ pub mod replay;
 pub(crate) mod tests;
 
 pub use batch::{
-  BatchFileKind, BatchFileSpec, BatchFileWireInput, BatchOp, CollectedWireBatch, PreparedBatchOp,
-  RaSvnDriveEncoder, encode_batch_file_wire, encode_batch_ops_wire, report_encoding,
+  BatchEncodeError, BatchFileKind, BatchFileSpec, BatchFileWireInput, BatchOp, CollectedWireBatch,
+  FILE_WIRE_ENVELOPE_BYTES, PreparedBatchOp, RaSvnDriveEncoder, encode_batch_file_wire,
+  encode_batch_ops_wire, report_encoding,
 };
 
 use super::{Depth, PathInfo, Report, join_fspath, join_relpath};
@@ -1282,6 +1283,12 @@ impl Drive {
   /// The refusal the drive met, once it has made its [`Call::AbortEdit`].
   pub fn failure(&self) -> Option<&DriveFailure> {
     self.failure.as_ref()
+  }
+
+  /// Whether the drive has emitted its terminal call (`CloseEdit` or `AbortEdit`) and has no
+  /// further work queued.
+  pub fn is_ended(&self) -> bool {
+    self.ended && self.pending.is_empty()
   }
 
   /// Ends the walk with a refusal: the calls already made, then the abort.

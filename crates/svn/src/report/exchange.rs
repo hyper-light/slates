@@ -55,7 +55,11 @@ use crate::reads::Repository;
 
 /// The deepest list a client's answer holds: `( failure ( ( apr-err message file line ) ) )`.
 /// Format: `marshal.c` `svn_ra_svn__handle_failure_status`, three lists deep.
-const ANSWER_DEPTH: usize = 3;
+pub const ANSWER_DEPTH: usize = 3;
+
+/// Complete `abort-edit` command written when a client answers `close-edit` with a failure.
+/// Format: `editorp.c` `ra_svn_close_edit`.
+const ABORT_EDIT_WIRE: &[u8] = b"( abort-edit ( ) ) ";
 
 /// The shape a command's answer is read in: its status word and its parameters.
 /// Format: `marshal.c` `svn_ra_svn__read_cmd_response`, `"wl"`.
@@ -213,20 +217,20 @@ pub enum Turn {
 
 /// One error of a failure, as it is written: its number, message, file and line.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Error {
+pub struct ClientError {
   /// The number, as written back.
-  code: u64,
+  pub code: u64,
   /// The message.
-  message: Vec<u8>,
+  pub message: Vec<u8>,
   /// The source file, empty from a release build.
-  file: Vec<u8>,
+  pub file: Vec<u8>,
   /// The source line, 0 from a release build.
-  line: u64,
+  pub line: u64,
 }
 
-impl Error {
+impl ClientError {
   /// An error of slates' own, as a release build of `svnserve` writes one.
-  fn own(code: u32, message: &str) -> Self {
+  pub fn own(code: u32, message: &str) -> Self {
     Self {
       code: u64::from(code),
       message: message.as_bytes().to_vec(),
@@ -238,11 +242,11 @@ impl Error {
 
 /// What the client answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Answer {
+pub enum ClientAnswer {
   /// `( success ( ... ) )`.
   Success,
   /// A failure, or an answer read as one: its errors in order.
-  Failure(Vec<Error>),
+  Failure(Vec<ClientError>),
 }
 
 /// Why `abort-edit` was written.
@@ -260,7 +264,7 @@ enum Read {
   /// The item is not whole: at least `needed` bytes from the input's start.
   NeedMore(usize),
   /// The answer, and the bytes it took.
-  Answered(Answer, usize),
+  Answered(ClientAnswer, usize),
 }
 
 /// Where the exchange stands.
@@ -561,11 +565,7 @@ impl Exchange {
   /// Whether `editorp.c` looks for the client's answer before `call`: before every command but
   /// `close-edit` and `abort-edit`, and an absent entry the client is not sent.
   fn looks_for_answer(&self, call: &Call<'_>) -> bool {
-    match call {
-      Call::CloseEdit | Call::AbortEdit => false,
-      Call::Absent { .. } => self.capabilities.absent_entries,
-      _ => true,
-    }
+    looks_for_answer(call, self.capabilities.absent_entries)
   }
 
   /// The client's answer to `close-edit`: a success ends the command; anything else is answered
@@ -584,8 +584,8 @@ impl Exchange {
       }
     };
     match answer {
-      Answer::Success => write_empty_success(out)?,
-      Answer::Failure(errors) => {
+      ClientAnswer::Success => write_empty_success(out)?,
+      ClientAnswer::Failure(errors) => {
         write_call(&mut writer, &Call::AbortEdit, out)?;
         write_failure(&errors, out)?;
       }
@@ -604,13 +604,13 @@ impl Exchange {
       }
     };
     let errors = match (abort, answer) {
-      (Abort::Early, Answer::Success) => {
-        vec![Error::own(SVN_ERR_RA_SVN_MALFORMED_DATA, TOO_SOON)]
+      (Abort::Early, ClientAnswer::Success) => {
+        vec![ClientError::own(SVN_ERR_RA_SVN_MALFORMED_DATA, TOO_SOON)]
       }
-      (Abort::Early, Answer::Failure(errors)) => errors,
+      (Abort::Early, ClientAnswer::Failure(errors)) => errors,
       (Abort::Refused(failure), answer) => {
-        let mut errors = vec![Error::own(failure.code, &failure.message)];
-        if let Answer::Failure(theirs) = answer {
+        let mut errors = vec![ClientError::own(failure.code, &failure.message)];
+        if let ClientAnswer::Failure(theirs) = answer {
           errors.extend(theirs);
         }
         errors
@@ -622,15 +622,64 @@ impl Exchange {
 
   /// The client's next item read as a command's answer, with the bytes it took.
   fn read_answer(&self, input: &[u8]) -> Result<Read, Refused> {
-    let bounds = Bounds {
-      item_bytes: self.item_bytes,
-      word_bytes: LONGEST_WORD,
-      depth: ANSWER_DEPTH,
-      nodes: self.item_bytes.checked_div(PARSED_ITEM_BYTES).unwrap_or(0),
-    };
-    match Parser::new(bounds).parse(input).map_err(Refused::Item)? {
+    match Parser::new(answer_bounds(self.item_bytes))
+      .parse(input)
+      .map_err(Refused::Item)?
+    {
       Parsed::NeedMore { needed } => Ok(Read::NeedMore(needed)),
-      Parsed::Item { value, consumed } => Ok(Read::Answered(answer_of(&value), consumed)),
+      Parsed::Item { value, consumed } => Ok(Read::Answered(decode_answer(&value), consumed)),
+    }
+  }
+}
+
+/// Whether `editorp.c` checks for an early client edit answer before emitting `call`.
+pub fn looks_for_answer(call: &Call<'_>, absent_entries: bool) -> bool {
+  match call {
+    Call::CloseEdit | Call::AbortEdit => false,
+    Call::Absent { .. } => absent_entries,
+    _ => true,
+  }
+}
+
+/// Builds the canonical `ra_svn::Bounds` for one client edit-answer tuple of at most `item_bytes`.
+pub fn answer_bounds(item_bytes: usize) -> Bounds {
+  Bounds {
+    item_bytes,
+    word_bytes: LONGEST_WORD,
+    depth: ANSWER_DEPTH,
+    nodes: item_bytes.checked_div(PARSED_ITEM_BYTES).unwrap_or(0),
+  }
+}
+
+/// Writes the canonical server reply after reading the client's `close-edit` or `abort-edit`
+/// answer (`abort_reason == None` after `close-edit`, `Some(None)` after an early client abort,
+/// `Some(Some(failure))` after a drive refusal).
+///
+/// # Errors
+/// [`Refused::Item`] if writing any reply item fails.
+pub fn write_edit_outcome(
+  abort_reason: Option<Option<&DriveFailure>>,
+  answer: ClientAnswer,
+  out: &mut Vec<u8>,
+) -> Result<(), Refused> {
+  match (abort_reason, answer) {
+    (None, ClientAnswer::Success) => write_empty_success(out),
+    (None, ClientAnswer::Failure(errors)) => {
+      out.extend_from_slice(ABORT_EDIT_WIRE);
+      write_failure(&errors, out)
+    }
+    (Some(None), ClientAnswer::Success) => write_failure(
+      &[ClientError::own(SVN_ERR_RA_SVN_MALFORMED_DATA, TOO_SOON)],
+      out,
+    ),
+    (Some(None), ClientAnswer::Failure(errors)) => write_failure(&errors, out),
+    (Some(Some(drive_err)), ClientAnswer::Success) => {
+      write_failure(&[ClientError::own(drive_err.code, &drive_err.message)], out)
+    }
+    (Some(Some(drive_err)), ClientAnswer::Failure(mut errors)) => {
+      let mut combined = vec![ClientError::own(drive_err.code, &drive_err.message)];
+      combined.append(&mut errors);
+      write_failure(&combined, out)
     }
   }
 }
@@ -645,9 +694,9 @@ fn write_call(
 }
 
 /// An item read as `svn_ra_svn__read_cmd_response` reads it.
-fn answer_of(value: &Value<'_>) -> Answer {
+pub fn decode_answer(value: &Value<'_>) -> ClientAnswer {
   let malformed = || {
-    Answer::Failure(vec![Error::own(
+    ClientAnswer::Failure(vec![ClientError::own(
       SVN_ERR_RA_SVN_MALFORMED_DATA,
       MALFORMED_DATA,
     )])
@@ -659,21 +708,28 @@ fn answer_of(value: &Value<'_>) -> Answer {
     return malformed();
   };
   match fields.as_slice() {
-    [Field::Word(Some(SUCCESS)), Field::List(Some(_))] => Answer::Success,
-    [Field::Word(Some(FAILURE)), Field::List(Some(errors))] => Answer::Failure(errors_of(errors)),
-    [Field::Word(Some(status)), Field::List(Some(_))] => Answer::Failure(vec![Error::own(
-      SVN_ERR_RA_SVN_MALFORMED_DATA,
-      &format!("Unknown status '{status}' in command response"),
-    )]),
+    [Field::Word(Some(SUCCESS)), Field::List(Some(_))] => ClientAnswer::Success,
+    [Field::Word(Some(FAILURE)), Field::List(Some(errors))] => {
+      ClientAnswer::Failure(errors_of(errors))
+    }
+    [Field::Word(Some(status)), Field::List(Some(_))] => {
+      ClientAnswer::Failure(vec![ClientError::own(
+        SVN_ERR_RA_SVN_MALFORMED_DATA,
+        &format!("Unknown status '{status}' in command response"),
+      )])
+    }
     _ => malformed(),
   }
 }
 
 /// A failure's errors as `svn_ra_svn__handle_failure_status` reads them: from the last back, the
 /// first one it cannot read deciding the refusal, wrappers dropped.
-fn errors_of(items: &[Value<'_>]) -> Vec<Error> {
+fn errors_of(items: &[Value<'_>]) -> Vec<ClientError> {
   if items.is_empty() {
-    return vec![Error::own(SVN_ERR_RA_SVN_MALFORMED_DATA, EMPTY_ERROR_LIST)];
+    return vec![ClientError::own(
+      SVN_ERR_RA_SVN_MALFORMED_DATA,
+      EMPTY_ERROR_LIST,
+    )];
   }
   let mut errors = Vec::new();
   for item in items.iter().rev() {
@@ -684,7 +740,7 @@ fn errors_of(items: &[Value<'_>]) -> Vec<Error> {
     }
   }
   if errors.is_empty() {
-    return vec![Error::own(
+    return vec![ClientError::own(
       SVN_ERR_RA_SVN_MALFORMED_DATA,
       MALFORMED_ERROR_LIST,
     )];
@@ -694,14 +750,14 @@ fn errors_of(items: &[Value<'_>]) -> Vec<Error> {
 }
 
 /// One error of a failure; none for a wrapper; the refusal of one of another shape.
-fn error_of(item: &Value<'_>) -> Result<Option<Error>, Error> {
+fn error_of(item: &Value<'_>) -> Result<Option<ClientError>, ClientError> {
   let Value::List(fields) = item else {
-    return Err(Error::own(
+    return Err(ClientError::own(
       SVN_ERR_RA_SVN_MALFORMED_DATA,
       MALFORMED_ERROR_LIST,
     ));
   };
-  let malformed = || Error::own(SVN_ERR_RA_SVN_MALFORMED_DATA, MALFORMED_DATA);
+  let malformed = || ClientError::own(SVN_ERR_RA_SVN_MALFORMED_DATA, MALFORMED_DATA);
   let fields = tuple::read(fields, ERROR_FORMAT).map_err(|_| malformed())?;
   let [
     Field::Number(Some(code)),
@@ -716,7 +772,7 @@ fn error_of(item: &Value<'_>) -> Result<Option<Error>, Error> {
   if status == u64::from(SVN_ERR_RA_SVN_CMD_ERR) {
     return Ok(None);
   }
-  Ok(Some(Error {
+  Ok(Some(ClientError {
     code: status,
     message: c_string(message).to_vec(),
     file: c_string(file).to_vec(),
@@ -738,7 +794,10 @@ fn c_string(bytes: &[u8]) -> &[u8] {
 }
 
 /// A command's failure, `( failure ( ( apr-err message file line ) ... ) )`.
-fn write_failure(errors: &[Error], out: &mut Vec<u8>) -> Result<(), Refused> {
+///
+/// # Errors
+/// [`Refused::Item`] if writing any error item fails.
+pub fn write_failure(errors: &[ClientError], out: &mut Vec<u8>) -> Result<(), Refused> {
   out.extend_from_slice(FAILURE_START);
   for error in errors {
     out.extend_from_slice(ERROR_START);
