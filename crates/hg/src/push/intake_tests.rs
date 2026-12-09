@@ -6171,12 +6171,18 @@ fn p1_3_apply_batch_row_past_window_is_atomic_on_taker_admission_and_cutting() {
   );
 }
 
+/// Test-only changegroup revision tuple `(node, p1, base, link, delta)`.
+type CgRevTuple = (Node, Node, Node, Node, Vec<u8>);
+
+/// Test-only changegroup file group `(path, revisions)`.
+type CgFileGroup<'a> = (&'a [u8], Vec<CgRevTuple>);
+
 /// Builds a valid V03 changegroup payload for a 5-file repository where `a..=d` stay constant
 /// across revisions and `e` evolves across `edits` (`M0` whole, `M1..` real compact deltas).
 fn encode_five_file_cg(
   commits: &[(Node, Node, Vec<u8>)],
-  manifests: &[(Node, Node, Node, Node, Vec<u8>)],
-  file_groups: &[(&[u8], Vec<(Node, Node, Node, Node, Vec<u8>)>)],
+  manifests: &[CgRevTuple],
+  file_groups: &[CgFileGroup<'_>],
 ) -> Vec<u8> {
   use crate::NULL_NODE;
   use crate::changegroup::{Changegroup, Revision, Version};
@@ -6239,7 +6245,7 @@ fn encode_five_file_cg(
       });
     }
     files.push(crate::changegroup::Group {
-      name: *path,
+      name: path,
       revisions: start..revisions.len(),
     });
   }
@@ -6256,12 +6262,11 @@ fn encode_five_file_cg(
   out
 }
 
-/// R2 Hg-P3-2 RED->GREEN: Seeding 2 manifests (`M0` whole, `M1` delta with `base != NONE`) and
-/// pushing an incremental manifest chain (first delta on `M1`, final manifest branching back to
-/// `M0`) must record `KeptText.base == Some(blake3(M1))` on `M2`, `Some(blake3(M0))` on the
-/// branch-back manifest, AND exact `Intaken::rebuilt` parity with serial `Intake::step` (`0`).
-#[test]
-fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
+/// Builds the 2-manifest seed changegroup (`M0` whole, `M1` delta against `M0`) and the 5-revision
+/// incremental changegroup (`M2..M5` linear deltas from `M1`, `M6` branching back to `M0`),
+/// returning `(seed_part, inc_part, blake3(M0), blake3(M1))`.
+fn build_two_manifest_seed_and_inc_parts() -> (ChangegroupPart, ChangegroupPart, [u8; 32], [u8; 32])
+{
   use crate::{NULL_NODE, delta, node};
   let hex = |n: &Node| {
     let mut out = Vec::new();
@@ -6322,7 +6327,6 @@ fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
     (prev_cs, prev_mf, prev_e) = (cs_node, mf_node, e_node);
   }
 
-  // Seed payload (revs 0..2): M0 whole, M1 delta against M0.
   let mut m0_delta = Vec::new();
   delta::encode_full_text(&mf_texts[0], &mut m0_delta).unwrap();
   let mut m1_delta = Vec::new();
@@ -6343,7 +6347,7 @@ fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
       m1_delta,
     ),
   ];
-  let mut seed_files: Vec<(&[u8], Vec<(Node, Node, Node, Node, Vec<u8>)>)> = static_nodes
+  let mut seed_files: Vec<CgFileGroup<'_>> = static_nodes
     .iter()
     .map(|(path, fn_node, text)| {
       let mut d = Vec::new();
@@ -6361,22 +6365,6 @@ fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
     ..stock()
   };
 
-  let mut serial_idx = HgIndex::new();
-  let mut serial_st = store();
-  let (mut serial_seed, _, _) =
-    intake(&seed_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
-  let mut comp_idx = HgIndex::new();
-  let mut comp_st = store();
-  let (mut comp_seed, _, _) = intake(&seed_part, &mut comp_idx, &mut comp_st, &mut room()).unwrap();
-
-  let m0_row = serial_seed.revision(&serial_st, Log::Manifest, 0).unwrap();
-  let m1_row = serial_seed.revision(&serial_st, Log::Manifest, 1).unwrap();
-  assert_eq!(m0_row.base, crate::index::NONE, "M0 must be seeded whole");
-  assert_ne!(m1_row.base, crate::index::NONE, "M1 must be seeded delta");
-  let m0_id = *blake3::hash(&mf_texts[0]).as_bytes();
-  let m1_id = *blake3::hash(&mf_texts[1]).as_bytes();
-
-  // Incremental payload (revs 2..7): M2..M5 delta linearly from M1, M6 branch-backs to M0.
   let mut inc_mfs = Vec::new();
   for rev in 2..7usize {
     let base_idx = if rev == 6 { 0 } else { rev - 1 };
@@ -6396,6 +6384,32 @@ fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
     payload: encode_five_file_cg(&cs_list[2..7], &inc_mfs, &inc_files),
     ..stock()
   };
+
+  let m0_id = *blake3::hash(&mf_texts[0]).as_bytes();
+  let m1_id = *blake3::hash(&mf_texts[1]).as_bytes();
+  (seed_part, inc_part, m0_id, m1_id)
+}
+
+/// R2 Hg-P3-2 RED->GREEN: Seeding 2 manifests (`M0` whole, `M1` delta with `base != NONE`) and
+/// pushing an incremental manifest chain (first delta on `M1`, final manifest branching back to
+/// `M0`) must record `KeptText.base == Some(blake3(M1))` on `M2`, `Some(blake3(M0))` on the
+/// branch-back manifest, AND exact `Intaken::rebuilt` parity with serial `Intake::step` (`0`).
+#[test]
+fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
+  let (seed_part, inc_part, m0_id, m1_id) = build_two_manifest_seed_and_inc_parts();
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_seed, _, _) =
+    intake(&seed_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+  let mut comp_idx = HgIndex::new();
+  let mut comp_st = store();
+  let (mut comp_seed, _, _) = intake(&seed_part, &mut comp_idx, &mut comp_st, &mut room()).unwrap();
+
+  let m0_row = serial_seed.revision(&serial_st, Log::Manifest, 0).unwrap();
+  let m1_row = serial_seed.revision(&serial_st, Log::Manifest, 1).unwrap();
+  assert_eq!(m0_row.base, crate::index::NONE, "M0 must be seeded whole");
+  assert_ne!(m1_row.base, crate::index::NONE, "M1 must be seeded delta");
 
   let (mut serial_fork, serial_intaken, _) =
     intake(&inc_part, &mut serial_seed, &mut serial_st, &mut room()).unwrap();
