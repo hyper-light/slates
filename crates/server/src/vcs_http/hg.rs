@@ -164,8 +164,8 @@ fn to_u64(count: usize) -> u64 {
 pub(crate) const HG_PREFETCH_OVERLAPS: &str = "vcs_http.hg_prefetch_overlaps";
 
 std::thread_local! {
-  /// Non-vacuity counter: 1-deep chunk prefetches consumed by [`HgExchange::reply_streamed`] on
-  /// this shard thread.
+  /// Non-vacuity counter: 1-deep chunk prefetches consumed by
+  /// [`HgExchange::fulfill_streamed_wants`] on this shard thread.
   static PREFETCH_OVERLAPS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
@@ -1705,6 +1705,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   /// When a streamed answer began, until it ends: its span counted then
   /// ([`crate::vcs_store::hg_view::STREAM_SPAN_NS`]).
   streamed_since: Option<u64>,
+  /// Total wire bytes already emitted on the active streamed reply (used to clamp owned turn slab
+  /// reservations to remaining `exact_wire_len` when known; W13.2-B).
+  streamed_emitted: u64,
   /// Bounded recorder teeing a bulk clone stream (`stream_out`, `stream2`, full `bundle2`) into
   /// the owner-shard bulk cache upon clean completion.
   bulk_recorder: Option<BulkRecorder>,
@@ -1749,6 +1752,7 @@ impl<S: HgStores> HgExchange<S> {
       unblocked: UnblockedTracker::default(),
       locality: PeerLocality::Loopback,
       streamed_since: None,
+      streamed_emitted: 0,
       bulk_recorder: None,
       prefetch: None,
       parallel_zlib: None,
@@ -1807,6 +1811,7 @@ impl<S: HgStores> HgExchange<S> {
       unblocked: UnblockedTracker::default(),
       locality: PeerLocality::Loopback,
       streamed_since: None,
+      streamed_emitted: 0,
       bulk_recorder: None,
       prefetch: None,
       parallel_zlib: None,
@@ -2267,6 +2272,7 @@ impl<S: HgStores> HgExchange<S> {
       hg_cache::record_bulk_miss();
     }
     self.streamed_since = Some(slates_rt::futures::now_ns());
+    self.streamed_emitted = 0;
     // Taken in the turn the answer began, with no wait between, so every later turn reads what this one read.
     let mut held = Admission::new(self.request_room);
     let generation = self
@@ -2311,6 +2317,45 @@ impl<S: HgStores> HgExchange<S> {
     raw.checked_div(concurrent).unwrap_or(raw).max(1)
   }
 
+  /// Takes `self.prefetch` if `want` is `Want::Chunks` and the active prefetch covers its prefix,
+  /// returning `(prefetch, wanted_len)` (dropping any mismatched prefetch so stale work cancels).
+  fn take_matching_prefetch(
+    &mut self,
+    want: &slates_hg::render::Want,
+  ) -> Option<(ChunkPrefetch, usize)> {
+    let slates_hg::render::Want::Chunks { places } = want else {
+      return None;
+    };
+    let prefetch = self.prefetch.take()?;
+    prefetch
+      .places()
+      .starts_with(places.as_slice())
+      .then_some((prefetch, places.len()))
+  }
+
+  /// Finishes a matched 1-deep [`ChunkPrefetch`], truncating any prefix overshoot and delivering
+  /// the flat chunk batch to `streamed` while racing against `gone`.
+  async fn consume_matching_prefetch(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+    wanted_len: usize,
+    prefetch: ChunkPrefetch,
+    gone: ClientGone<'_>,
+  ) -> Result<(), Failed> {
+    let exact = prefetch.places().len() == wanted_len;
+    let Some(mut flat) =
+      race_client_gone(self.stores.finish_chunks_prefetch(prefetch), gone).await?
+    else {
+      return Err(Failed(Status::SERVICE_UNAVAILABLE));
+    };
+    if !exact {
+      flat.ranges.truncate(wanted_len);
+    }
+    record_prefetch_overlap();
+    slates_hg::render::StoreWants::give_chunks_flat(&mut *streamed, flat);
+    Ok(())
+  }
+
   /// Fulfills `streamed`'s active store want, short-circuiting immediately when no want is pending
   /// (avoiding an extra `answer_wants` / `foreground_turn()` cycle), consuming a matching 1-deep
   /// in-flight [`ChunkPrefetch`] when available, and falling back to [`HgStores::answer_wants`]
@@ -2326,23 +2371,10 @@ impl<S: HgStores> HgExchange<S> {
     let Some(want) = slates_hg::render::StoreWants::wants(&*streamed) else {
       return Ok(());
     };
-    if let slates_hg::render::Want::Chunks { places } = want
-      && let Some(prefetch) = self.prefetch.take()
-      && prefetch.places().starts_with(places.as_slice())
-    {
-      let wanted_len = places.len();
-      let exact = prefetch.places().len() == wanted_len;
-      let Some(mut flat) =
-        race_client_gone(self.stores.finish_chunks_prefetch(prefetch), gone).await?
-      else {
-        return Err(Failed(Status::SERVICE_UNAVAILABLE));
-      };
-      if !exact {
-        flat.ranges.truncate(wanted_len);
-      }
-      record_prefetch_overlap();
-      slates_hg::render::StoreWants::give_chunks_flat(&mut *streamed, flat);
-      return Ok(());
+    if let Some((prefetch, wanted_len)) = self.take_matching_prefetch(want) {
+      return self
+        .consume_matching_prefetch(streamed, wanted_len, prefetch, gone)
+        .await;
     }
     let Some(generation) = self.generation.as_ref() else {
       return Err(Failed(Status::SERVICE_UNAVAILABLE));
@@ -2406,11 +2438,15 @@ impl<S: HgStores> HgExchange<S> {
     }
   }
 
-  /// Releases in-flight prefetch, cache recorder, and parallel compressor state on error or end.
+  /// Releases in-flight prefetch, cache recorder, parallel compressor, generation hold, and
+  /// stream tracking state on error or end.
   fn clear_stream_state(&mut self) {
     self.prefetch = None;
     self.bulk_recorder = None;
     self.parallel_zlib = None;
+    self.generation = None;
+    self.streamed_since = None;
+    self.streamed_emitted = 0;
     let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
   }
 
@@ -2451,6 +2487,23 @@ impl<S: HgStores> HgExchange<S> {
     Ok(())
   }
 
+  /// Derived binary target capacity for one owned streaming reply slab on recording streams: `0`
+  /// when `parallel_zlib` is active (since `run_zlib_work_on_pool` reserves exact compressed bytes
+  /// directly), otherwise `reply_write_window(self.request_room)` clamped to remaining
+  /// `exact_wire_len` when known so typical turns perform zero reallocations at ~1.0x capacity
+  /// (R3, W13.2-B).
+  fn stream_slab_target(&self, streamed: &hg_http::Streamed) -> usize {
+    if self.parallel_zlib.is_some() {
+      return 0;
+    }
+    let window = reply_write_window(self.request_room);
+    let Some(exact_total) = streamed.exact_wire_len() else {
+      return window;
+    };
+    let remaining = exact_total.saturating_sub(self.streamed_emitted);
+    usize::try_from(remaining).map_or(window, |left| window.min(left))
+  }
+
   /// Advances a streamed store-backed reply by one reply run with 1-deep double-buffered async
   /// chunk prefetch, parallel `BulkPool` chunk decoding (`W12-A2b`), and optional parallel
   /// single-stream RFC 1950 zlib compression (`W13-6`), recording into `bulk_recorder` via slice
@@ -2463,7 +2516,9 @@ impl<S: HgStores> HgExchange<S> {
   ) -> Result<bool, Failed> {
     let before_out = out.len();
     let (more, byte_hint) = self.produce_streamed_run(streamed, out, gone).await?;
-    self.record_streamed_slice(byte_hint, out.get(before_out..).unwrap_or_default(), !more);
+    let slice = out.get(before_out..).unwrap_or_default();
+    self.streamed_emitted = self.streamed_emitted.saturating_add(to_u64(slice.len()));
+    self.record_streamed_slice(byte_hint, slice, !more);
     Ok(more)
   }
 
@@ -2477,8 +2532,12 @@ impl<S: HgStores> HgExchange<S> {
     gone: ClientGone<'_>,
     emit: impl FnOnce(&[u8]),
   ) -> Result<bool, Failed> {
-    let mut slab = hg_stream_parallel::take_stream_slab(scratch, self.bulk_recorder.is_some());
-    let (more, byte_hint) = match self.produce_streamed_run(streamed, &mut slab, gone).await {
+    let recording_target = self
+      .bulk_recorder
+      .is_some()
+      .then(|| self.stream_slab_target(&streamed));
+    let mut slab = hg_stream_parallel::take_stream_slab(scratch, recording_target);
+    let (more, _byte_hint) = match self.produce_streamed_run(streamed, &mut slab, gone).await {
       Ok(done) => done,
       Err(err) => {
         hg_stream_parallel::restore_stream_slab(scratch, slab);
@@ -2487,10 +2546,14 @@ impl<S: HgStores> HgExchange<S> {
     };
     if !slab.is_empty() {
       emit(&slab);
+      self.streamed_emitted = self.streamed_emitted.saturating_add(to_u64(slab.len()));
     }
-    if let Some(leftover) =
-      hg_stream_parallel::record_owned_slab(&mut self.bulk_recorder, byte_hint, slab, !more)
-    {
+    if let Some(leftover) = hg_stream_parallel::record_owned_slab(
+      &mut self.bulk_recorder,
+      recording_target.unwrap_or(0),
+      slab,
+      !more,
+    ) {
       hg_stream_parallel::restore_stream_slab(scratch, leftover);
     }
     Ok(more)
@@ -2561,6 +2624,7 @@ impl<S: HgStores> HgExchange<S> {
     self.prefetch = None;
     self.parallel_zlib = None;
     self.generation = None;
+    self.streamed_emitted = 0;
     if let Some(since) = self.streamed_since.take() {
       crate::vcs_store::hg_view::stream_spanned(slates_rt::futures::now_ns().saturating_sub(since));
     }
@@ -7686,12 +7750,122 @@ mod w12_a2_tests {
     });
   }
 
+  /// Drives `exchange` until at least one zero-copy slab is recorded before EOF (`more == true`).
+  async fn w13_2_b_drive_until_zero_copy_slab(
+    exchange: &mut HgExchange<crate::vcs_store::hg_view::ServedViews>,
+    server: &slates_rt::tcp::TcpStream,
+    scratch: &mut Vec<u8>,
+    zc_before: u64,
+  ) {
+    let mut partial_emitted = 0usize;
+    loop {
+      let more = exchange
+        .reply_into(scratch, ClientGone::watching(server), |chunk| {
+          partial_emitted += chunk.len();
+        })
+        .await
+        .expect("pre-disconnect turn");
+      let recorded = super::hg_cache::bulk_recording_bytes_for_test() > 0
+        && super::hg_cache::hg_bulk_zero_copy_slabs() > zc_before;
+      if more && recorded {
+        return;
+      }
+      assert!(
+        more,
+        "non-vacuity: stream must record at least one zero-copy slab before EOF (emitted={partial_emitted})"
+      );
+    }
+  }
+
+  /// Drives `exchange` after peer close until `ClientGone` aborts with `Err(Failed(503))`.
+  async fn w13_2_b_drive_until_client_gone(
+    exchange: &mut HgExchange<crate::vcs_store::hg_view::ServedViews>,
+    server: &slates_rt::tcp::TcpStream,
+    scratch: &mut Vec<u8>,
+  ) -> Result<bool, super::Failed> {
+    loop {
+      match exchange
+        .reply_into(scratch, ClientGone::watching(server), |_| {})
+        .await
+      {
+        Err(err) => return Err(err),
+        Ok(true) => slates_rt::futures::yield_now().await,
+        Ok(false) => return Ok(false),
+      }
+    }
+  }
+
+  /// Waits non-blockingly on the D-9 timing wheel for cancelled `BulkPool` helpers to reclaim
+  /// `ShardBudget::committed()` down to `target`.
+  async fn w13_2_b_wait_for_budget_settle(target: u64) {
+    for _ in 0..200_u32 {
+      let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
+      let current = crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      if current == target {
+        return;
+      }
+      slates_rt::futures::sleep(1_000_000)
+        .await
+        .expect("timing-wheel sleep");
+    }
+  }
+
+  /// Executes one mid-stream `ClientGone` abort cycle over loopback TCP and returns
+  /// `(committed_baseline, committed_after_abort)`.
+  async fn w13_2_b_run_client_gone_cycle(
+    listener: &slates_rt::tcp::TcpListener,
+    record: &RepositoryRecord,
+    raw_req: &[u8],
+    request_room: u64,
+  ) -> (u64, u64) {
+    let addr = listener.local_addr().expect("listener addr");
+    let client = std::net::TcpStream::connect(addr).expect("client connect");
+    let server = listener.accept().await.expect("server accept");
+    let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
+    let baseline = crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+    let zc_before = super::hg_cache::hg_bulk_zero_copy_slabs();
+    let head = parse_head(raw_req);
+    let epoch = super::hg_cache::current_epoch(record.id);
+    let mut exchange = HgExchange::new(
+      crate::vcs_store::hg_view::ServedViews,
+      (record.clone(), epoch, None, false),
+      &head,
+      request_room,
+    )
+    .expect("HgExchange::new");
+    exchange
+      .body_end(ClientGone::watching(&server))
+      .await
+      .expect("body_end");
+    let mut scratch = Vec::new();
+    w13_2_b_drive_until_zero_copy_slab(&mut exchange, &server, &mut scratch, zc_before).await;
+    let committed_mid =
+      crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+    assert!(
+      committed_mid > baseline,
+      "non-vacuity: ShardBudget committed must rise while BulkRecorder holds slabs ({baseline} -> {committed_mid})"
+    );
+    drop(client);
+    let abort_result = w13_2_b_drive_until_client_gone(&mut exchange, &server, &mut scratch).await;
+    assert!(
+      matches!(
+        abort_result,
+        Err(super::Failed(super::Status::SERVICE_UNAVAILABLE))
+      ),
+      "mid-stream ClientGone must abort with Failed(503), got {abort_result:?}"
+    );
+    drop(exchange);
+    w13_2_b_wait_for_budget_settle(baseline).await;
+    let after = crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+    (baseline, after)
+  }
+
   /// W13.2-B test (e): mid-stream `ClientGone` abort discards partial `BulkRecorder` slabs without
   /// poisoning `HG_BULK_CACHE` or leaking `ShardBudget`.
-  /// Do: seed a multi-turn 16-commit (~256 KiB) repository, start a cold `stream2` `HgExchange`
-  /// watching a live loopback TCP socket, run turns until at least one zero-copy slab is recorded
-  /// in `BulkRecorder` while `more == true`, then drop the client TCP peer and drive the next
-  /// `reply_into` turn.
+  /// Do: seed a multi-turn 16-commit (~290 KiB) repository, start a cold `stream2` `HgExchange`
+  /// watching a live loopback TCP socket with `request_room = PIECE_BYTES`, run turns until at
+  /// least one zero-copy slab is recorded in `BulkRecorder` while `more == true`, then drop the
+  /// client TCP peer and drive the next `reply_into` turn.
   /// Expect: `reply_into` aborts cleanly with `Err(Failed(503))`, `HG_BULK_CACHE` has no partial
   /// entry (`bulk_used_bytes_for_test() == 0`, `bulk_recording_bytes_for_test() == 0`),
   /// `ShardBudget::committed()` returns strictly to its pre-request baseline after cancelled
@@ -7703,7 +7877,6 @@ mod w12_a2_tests {
       super::hg_cache::clear_local_for_test();
       HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
       let (record, tip_hex) = w13_2_b_seed_store_repo("hg-w13-2-b-gone", 16).await;
-      // Settle any background post-push let-go tasks and clear caches before snapshotting baseline.
       for _ in 0..32_u32 {
         slates_rt::futures::yield_now().await;
       }
@@ -7714,97 +7887,15 @@ mod w12_a2_tests {
          X-HgProto-1: 0.1 0.2 comp=none\r\n\
          X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&heads={tip_hex}&stream=1\r\n\r\n"
       );
-
       let listener = slates_rt::tcp::TcpListener::bind(
         std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
         8,
       )
       .expect("bind loopback");
-      let addr = listener.local_addr().expect("listener addr");
-      let client = std::net::TcpStream::connect(addr).expect("client connect");
-      let server = listener.accept().await.expect("server accept");
+      let room = u64::try_from(slates_store::store::PIECE_BYTES).unwrap();
 
-      let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
-      let committed_baseline =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-      let zc_before = super::hg_cache::hg_bulk_zero_copy_slabs();
-
-      let head = parse_head(stream2_raw.as_bytes());
-      let epoch = super::hg_cache::current_epoch(record.id);
-      let mut exchange = HgExchange::new(
-        crate::vcs_store::hg_view::ServedViews,
-        (record.clone(), epoch, None, false),
-        &head,
-        16 * 1024,
-      )
-      .expect("HgExchange::new");
-      exchange
-        .body_end(ClientGone::watching(&server))
-        .await
-        .expect("body_end");
-
-      let mut scratch = Vec::new();
-      let mut partial_emitted = 0usize;
-      loop {
-        let more = exchange
-          .reply_into(&mut scratch, ClientGone::watching(&server), |chunk| {
-            partial_emitted += chunk.len();
-          })
-          .await
-          .expect("pre-disconnect turn");
-        if more
-          && super::hg_cache::bulk_recording_bytes_for_test() > 0
-          && super::hg_cache::hg_bulk_zero_copy_slabs() > zc_before
-        {
-          break;
-        }
-        assert!(
-          more,
-          "non-vacuity: stream must record at least one zero-copy slab before EOF (emitted={partial_emitted})"
-        );
-      }
-      let committed_mid =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-      assert!(
-        committed_mid > committed_baseline,
-        "non-vacuity: ShardBudget committed must rise while BulkRecorder holds slabs ({committed_baseline} -> {committed_mid})"
-      );
-
-      // Disconnect the peer mid-stream and wait briefly for loopback FIN visibility on the server fd.
-      drop(client);
-      let abort_result = loop {
-        match exchange
-          .reply_into(&mut scratch, ClientGone::watching(&server), |_| {})
-          .await
-        {
-          Err(err) => break Err(err),
-          Ok(true) => {
-            slates_rt::futures::yield_now().await;
-          }
-          Ok(false) => break Ok(false),
-        }
-      };
-      assert!(
-        matches!(
-          abort_result,
-          Err(super::Failed(super::Status::SERVICE_UNAVAILABLE))
-        ),
-        "mid-stream ClientGone must abort with Failed(503), got {abort_result:?}"
-      );
-      drop(exchange);
-
-      // Allow any cancelled in-flight BulkPool prefetch helper OS thread to settle and reclaim.
-      for _ in 0..200_u32 {
-        let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
-        let current =
-          crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-        if current == committed_baseline {
-          break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        slates_rt::futures::yield_now().await;
-      }
-
+      let (baseline1, after1) =
+        w13_2_b_run_client_gone_cycle(&listener, &record, stream2_raw.as_bytes(), room).await;
       assert_eq!(
         super::hg_cache::bulk_recording_bytes_for_test(),
         0,
@@ -7815,89 +7906,18 @@ mod w12_a2_tests {
         0,
         "aborted stream must never poison HG_BULK_CACHE with a partial entry"
       );
-      let committed_after_abort =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
       assert!(
-        committed_after_abort <= committed_baseline,
-        "ShardBudget::committed must never leak after ClientGone abort (baseline={committed_baseline}, after={committed_after_abort})"
+        after1 <= baseline1,
+        "ShardBudget::committed must never leak after ClientGone abort (baseline={baseline1}, after={after1})"
       );
 
-      // Run a second mid-stream ClientGone cycle on the now-settled repository and assert strict
-      // byte-exact ShardBudget equality (`committed_after_cycle2 == committed_before_cycle2`),
-      // proving neither a leak nor an over-release in BulkRecorder::push_slab / parallel_read.
-      let client2 = std::net::TcpStream::connect(addr).expect("client2 connect");
-      let server2 = listener.accept().await.expect("server2 accept");
-      let committed_before_cycle2 =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-      let zc_before_cycle2 = super::hg_cache::hg_bulk_zero_copy_slabs();
-      let mut exchange2 = HgExchange::new(
-        crate::vcs_store::hg_view::ServedViews,
-        (record.clone(), epoch, None, false),
-        &head,
-        16 * 1024,
-      )
-      .expect("HgExchange::new cycle2");
-      exchange2
-        .body_end(ClientGone::watching(&server2))
-        .await
-        .expect("body_end cycle2");
-      let mut scratch2 = Vec::new();
-      loop {
-        let more = exchange2
-          .reply_into(&mut scratch2, ClientGone::watching(&server2), |_| {})
-          .await
-          .expect("cycle2 pre-disconnect turn");
-        if more
-          && super::hg_cache::bulk_recording_bytes_for_test() > 0
-          && super::hg_cache::hg_bulk_zero_copy_slabs() > zc_before_cycle2
-        {
-          break;
-        }
-        assert!(more, "non-vacuity cycle2: record zero-copy slab before EOF");
-      }
-      let committed_mid_cycle2 =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-      assert!(
-        committed_mid_cycle2 > committed_before_cycle2,
-        "non-vacuity cycle2: committed rose while BulkRecorder held slabs"
-      );
-      drop(client2);
-      let abort2 = loop {
-        match exchange2
-          .reply_into(&mut scratch2, ClientGone::watching(&server2), |_| {})
-          .await
-        {
-          Err(err) => break Err(err),
-          Ok(true) => slates_rt::futures::yield_now().await,
-          Ok(false) => break Ok(false),
-        }
-      };
-      assert!(
-        matches!(
-          abort2,
-          Err(super::Failed(super::Status::SERVICE_UNAVAILABLE))
-        ),
-        "cycle2 ClientGone must abort with Failed(503), got {abort2:?}"
-      );
-      drop(exchange2);
-      for _ in 0..200_u32 {
-        let _ = crate::vcs_store::parallel_read::reclaim_settled_cancellations();
-        let current =
-          crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
-        if current == committed_before_cycle2 {
-          break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        slates_rt::futures::yield_now().await;
-      }
-      let committed_after_cycle2 =
-        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      let (baseline2, after2) =
+        w13_2_b_run_client_gone_cycle(&listener, &record, stream2_raw.as_bytes(), room).await;
       assert_eq!(
-        committed_after_cycle2, committed_before_cycle2,
+        after2, baseline2,
         "settled ClientGone cycle2 must restore exact ShardBudget::committed (zero leak, zero over-release)"
       );
 
-      // Follow-up clean clone must miss (not poisoned), complete cleanly, and populate a warm hit.
       let (fresh_bytes, fresh_was_cached) =
         w13_2_b_drive_reply_into(&record, stream2_raw.as_bytes(), 1 << 20).await;
       assert!(
@@ -7916,6 +7936,137 @@ mod w12_a2_tests {
         "warm replay after recovery must match clean cold stream byte-for-byte"
       );
       super::hg_cache::clear_local_for_test();
+    });
+  }
+
+  /// Helper asserting cold streaming via `reply_into` caches tight RSS (no `1 MiB` stranded
+  /// `slabs[0]` and no `1.95x` decimal-growth bloat) and admits cleanly under a tight cap just
+  /// above payload size.
+  async fn assert_tight_cached_rss_and_cap_admission(
+    label: &str,
+    record: &RepositoryRecord,
+    raw_req: &[u8],
+    request_room: u64,
+  ) {
+    super::hg_cache::clear_local_for_test();
+    super::hg_cache::set_bulk_cap_for_test(None);
+    let zc_before = super::hg_cache::hg_bulk_zero_copy_slabs();
+    let (cold, was_cached) = w13_2_b_drive_reply_into(record, raw_req, request_room).await;
+    assert!(!was_cached, "{label}: first clone must be a cold miss");
+    assert!(
+      cold.len() > 160_000,
+      "{label}: non-vacuity payload length ({})",
+      cold.len()
+    );
+    assert!(
+      super::hg_cache::hg_bulk_zero_copy_slabs() > zc_before,
+      "{label}: cold reply_into must move at least one dense slab zero-copy"
+    );
+    let used = super::hg_cache::bulk_used_bytes_for_test();
+    let max_slack = super::hg_cache::slab_slack_bytes(cold.len()).saturating_mul(2);
+    assert!(
+      used >= cold.len() && used <= cold.len().saturating_add(max_slack),
+      "{label}: cached bulk_used_bytes ({used}) must stay tight around payload len ({}) + slack ({max_slack}) (no 1 MiB slabs[0] stranding or 1.95x bloat)",
+      cold.len()
+    );
+
+    // Tight bulk cache cap just above payload length (~108%–112%, far below 1.95x and payload+1MiB).
+    let tight_cap = cold.len().saturating_add(max_slack);
+    super::hg_cache::clear_local_for_test();
+    super::hg_cache::set_bulk_cap_for_test(Some(tight_cap));
+    let (tight_cold, tight_was_cached) =
+      w13_2_b_drive_reply_into(record, raw_req, request_room).await;
+    assert!(!tight_was_cached, "{label}: tight-cap first clone is cold");
+    assert_eq!(tight_cold, cold);
+    let tight_used = super::hg_cache::bulk_used_bytes_for_test();
+    assert!(
+      tight_used >= cold.len() && tight_used <= tight_cap,
+      "{label}: repo near bulk_cache_cap_bytes must admit cleanly (used={tight_used}, cap={tight_cap})"
+    );
+    let (tight_warm, tight_warm_cached) =
+      w13_2_b_drive_reply_into(record, raw_req, request_room).await;
+    assert!(
+      tight_warm_cached,
+      "{label}: follow-up clone under tight cap must hit HG_BULK_CACHE"
+    );
+    assert_eq!(tight_warm, cold);
+    super::hg_cache::set_bulk_cap_for_test(None);
+    super::hg_cache::clear_local_for_test();
+  }
+
+  /// W13.2-B R1 (`record_owned_slab` / `take_stream_slab` tight cached RSS & tight-cap admission):
+  /// Do: (1) verify `take_stream_slab` drops oversized keep-alive `scratch` on recording streams,
+  /// reuses right-sized `scratch` with zero allocation, and reserves `0` when `target == 0`
+  /// (`ParallelZlibStream`); (2) seed a 12-commit (~200 KiB) store-backed repo and drive cold
+  /// `stream2`, `stream_out`, and `changegroup2` via `HgExchange::reply_into` with both multi-turn
+  /// (`128 KiB`) and single-window (`1 MiB`) request rooms.
+  /// Expect: `bulk_used_bytes_for_test()` stays tight (`<= payload + 2 * slab_slack_bytes`, zero
+  /// `1 MiB` stranded `slabs[0]` and zero `1.95x` decimal-growth bloat), and all three endpoints
+  /// admit cleanly and serve byte-exact warm hits under a tight cap just above payload size.
+  #[test]
+  fn w13_2_b_r1_cold_stream2_stream_out_and_changegroup2_cached_rss_stays_tight_under_tight_cap() {
+    // Verify oversized keep-alive `scratch` drop, exact reuse, and `target == 0` zlib sizing.
+    let mut oversized = Vec::with_capacity(2 << 20);
+    let exact_slab = super::hg_stream_parallel::take_stream_slab(&mut oversized, Some(128 * 1024));
+    assert_eq!(
+      oversized.capacity(),
+      0,
+      "oversized keep-alive scratch must be dropped on recording streams"
+    );
+    assert!(
+      exact_slab.capacity() >= 128 * 1024 && exact_slab.capacity() <= 144 * 1024,
+      "exact binary target reservation must avoid 2x bloat (cap={})",
+      exact_slab.capacity()
+    );
+    let mut reusable = exact_slab;
+    let reusable_ptr = reusable.as_ptr();
+    let reused = super::hg_stream_parallel::take_stream_slab(&mut reusable, Some(128 * 1024));
+    assert_eq!(
+      reused.as_ptr(),
+      reusable_ptr,
+      "right-sized scratch within [target, target + slack] must be reused zero-alloc"
+    );
+    let mut zlib_scratch = reused;
+    let zlib_slab = super::hg_stream_parallel::take_stream_slab(&mut zlib_scratch, Some(0));
+    assert_eq!(zlib_scratch.capacity(), 0);
+    assert_eq!(
+      zlib_slab.capacity(),
+      0,
+      "ParallelZlibStream target=0 must start with 0 capacity"
+    );
+
+    crate::test_store::run_on_stored_shard(|| async move {
+      super::hg_cache::clear_local_for_test();
+      HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+      let (record, tip_hex) = w13_2_b_seed_store_repo("hg-w13-2-b-tight-rss", 12).await;
+      let zero_hex = "0".repeat(40);
+      let stream2_raw = format!(
+        "GET /hg-w13-2-b-tight-rss?cmd=getbundle HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         X-HgProto-1: 0.1 0.2 comp=none\r\n\
+         X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&heads={tip_hex}&stream=1\r\n\r\n"
+      );
+      let stream_out_raw = "GET /hg-w13-2-b-tight-rss?cmd=stream_out HTTP/1.1\r\n\
+         Host: localhost\r\n\r\n";
+      let cg2_raw = format!(
+        "GET /hg-w13-2-b-tight-rss?cmd=getbundle HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         X-HgProto-1: 0.1 0.2 comp=none\r\n\
+         X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&common={zero_hex}&heads={tip_hex}\r\n\r\n"
+      );
+
+      for room in [128 * 1024_u64, 1 << 20] {
+        assert_tight_cached_rss_and_cap_admission("stream2", &record, stream2_raw.as_bytes(), room)
+          .await;
+        assert_tight_cached_rss_and_cap_admission(
+          "stream_out",
+          &record,
+          stream_out_raw.as_bytes(),
+          room,
+        )
+        .await;
+        assert_tight_cached_rss_and_cap_admission("cg2", &record, cg2_raw.as_bytes(), room).await;
+      }
     });
   }
 }

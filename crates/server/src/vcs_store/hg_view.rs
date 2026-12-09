@@ -128,11 +128,18 @@ fn precharged_flat_bytes(plan: &slates_store::verify::VerifiedReadPlan) -> usize
 /// Plans `places` on `StoreOwner` (`< 0.25 ms`, zero payload disk I/O), builds a boxed
 /// `execute_verified_plan` future, and polls it ONCE immediately on the shard task so
 /// `ShardBudgetGuard` reserves, `BatchCancelHandle` arms, and `BulkPool` dispatches all extent
-/// buckets concurrently before returning.
+/// buckets concurrently before returning. Returns `None` immediately when `BulkPool` has zero
+/// helper workers (`worker_count() == 0`) so single-core shards never stall synchronously inside
+/// the initial `poll_fn`, and preserves poll-1 `Err(_)` outcomes in
+/// [`ParallelPrefetchState::Ready`] to avoid redundant planning/reads (R8, R9).
 async fn launch_parallel_chunks_prefetch(
   places: Vec<slates_hg::render::StoredPlace>,
   room: u64,
 ) -> Option<crate::vcs_http::hg::ChunkPrefetch> {
+  let workers = crate::bulk_pool::worker_count();
+  if workers == 0 {
+    return None;
+  }
   let cap = room.min(u64::from(u32::MAX));
   let mut admission = Admission::new(cap);
   for place in &places {
@@ -145,13 +152,9 @@ async fn launch_parallel_chunks_prefetch(
   let requested_total: u64 = asked
     .iter()
     .fold(0u64, |acc, place| acc.saturating_add(place.len));
-  let max_extent = super::parallel_read::derived_extent_bytes(
-    requested_total,
-    crate::bulk_pool::worker_count(),
-    None,
-  )
-  .ok()?
-  .get();
+  let max_extent = super::parallel_read::derived_extent_bytes(requested_total, workers, None)
+    .ok()?
+    .get();
   let asked_at = slates_rt::futures::now_ns();
   let plan = disk
     .plan_verified_spans(asked, cap, max_extent)
@@ -177,8 +180,7 @@ async fn launch_parallel_chunks_prefetch(
   .await;
   let state = match first_poll {
     None => crate::vcs_http::hg::ParallelPrefetchState::InFlight(future),
-    Some(Ok(batch)) => crate::vcs_http::hg::ParallelPrefetchState::Ready(Ok(batch)),
-    Some(Err(_)) => return None,
+    Some(outcome) => crate::vcs_http::hg::ParallelPrefetchState::Ready(outcome),
   };
   Some(crate::vcs_http::hg::ChunkPrefetch::Parallel {
     places,
@@ -858,14 +860,19 @@ pub(crate) async fn answer_wants_over(
 }
 
 /// Cancels a same-shard child task on drop if the `Send` awaiting future is cancelled mid-flight
-/// (zero `unsafe`, zero `Arc`/`Mutex`; `TaskId` is a copyable generational handle).
+/// on the originating shard (zero `unsafe`, zero `Arc`/`Mutex`; `TaskId` and `ShardId` are
+/// copyable handles).
 struct LocalTaskGuard {
+  owner_shard: slates_rt::ShardId,
   task: Option<slates_rt::TaskId>,
 }
 
 impl LocalTaskGuard {
-  fn new(task: slates_rt::TaskId) -> Self {
-    Self { task: Some(task) }
+  fn new(owner_shard: slates_rt::ShardId, task: slates_rt::TaskId) -> Self {
+    Self {
+      owner_shard,
+      task: Some(task),
+    }
   }
 
   fn disarm(&mut self) {
@@ -875,7 +882,9 @@ impl LocalTaskGuard {
 
 impl Drop for LocalTaskGuard {
   fn drop(&mut self) {
-    if let Some(task) = self.task.take() {
+    if let Some(task) = self.task.take()
+      && slates_rt::futures::shard_id() == Some(self.owner_shard)
+    {
       let _ = slates_rt::futures::cancel(task);
     }
   }
@@ -942,13 +951,17 @@ async fn read_places_flat_send(
   fallback_places: &[slates_hg::render::StoredPlace],
   flat_cap: u64,
 ) -> Result<(slates_store::texts::FlatChunks, u64), StoreUnanswered> {
-  if !crate::state::has_state() || slates_rt::futures::current_task().is_none() {
+  let (true, Some(owner_shard), Some(_)) = (
+    crate::state::has_state(),
+    slates_rt::futures::shard_id(),
+    slates_rt::futures::current_task(),
+  ) else {
     let flat = disk
       .places_flat(asked, flat_cap)
       .await
       .map_err(StoreUnanswered::Owner)?;
     return Ok((flat, 0));
-  }
+  };
   let Ok((tx, mut rx)) = slates_rt::sync::channel(1) else {
     let flat = disk
       .places_flat(asked, flat_cap)
@@ -975,7 +988,7 @@ async fn read_places_flat_send(
     return Ok((flat, 0));
   };
   let _ = slates_rt::futures::detach(task);
-  let mut guard = LocalTaskGuard::new(task);
+  let mut guard = LocalTaskGuard::new(owner_shard, task);
   let outcome = rx
     .recv()
     .await
@@ -1983,10 +1996,82 @@ mod w13_2_b_tests {
     (out, chunk_wants)
   }
 
+  /// Reads this shard's `ShardState` counter for [`HG_VIEW_PARALLEL_READ_BYTES`].
+  fn shard_parallel_read_bytes() -> u64 {
+    on(|state| {
+      state
+        .refusals
+        .get(HG_VIEW_PARALLEL_READ_BYTES)
+        .copied()
+        .unwrap_or(0)
+    })
+  }
+
+  /// Drives `request` through `drive_served_views_parallel`, returning
+  /// `(bytes, prefetch_hits, atomic_parallel_delta, shard_parallel_delta)`.
+  async fn run_parallel_and_measure(
+    hg: RepositoryId,
+    request: &slates_hg::http::Request<'_>,
+  ) -> (Vec<u8>, usize, u64, u64) {
+    let atomic_before = hg_view_parallel_read_bytes();
+    let shard_before = shard_parallel_read_bytes();
+    let (bytes, prefetch_hits) = drive_served_views_parallel(hg, request).await;
+    let atomic_delta = hg_view_parallel_read_bytes().saturating_sub(atomic_before);
+    let shard_delta = shard_parallel_read_bytes().saturating_sub(shard_before);
+    (bytes, prefetch_hits, atomic_delta, shard_delta)
+  }
+
+  /// Consumes a matching in-flight prefetch if `streamed` wants a prefix of it, returning whether
+  /// the prefetch satisfied the want.
+  async fn consume_test_prefetch(
+    views: &mut ServedViews,
+    streamed: &mut hg_http::Streamed,
+    prefetch: &mut Option<crate::vcs_http::hg::ChunkPrefetch>,
+  ) -> bool {
+    let Some(Want::Chunks { places }) = StoreWants::wants(&*streamed) else {
+      return false;
+    };
+    let Some(active) = prefetch.take() else {
+      return false;
+    };
+    if !active.places().starts_with(places.as_slice()) {
+      return false;
+    }
+    let wanted_len = places.len();
+    let exact = active.places().len() == wanted_len;
+    let mut flat = views
+      .finish_chunks_prefetch(active)
+      .await
+      .expect("finish_chunks_prefetch");
+    if !exact {
+      flat.ranges.truncate(wanted_len);
+    }
+    StoreWants::give_chunks_flat(&mut *streamed, flat);
+    true
+  }
+
+  /// Launches a 1-deep test prefetch when none is active and `peek_next_chunks` yields places.
+  async fn maybe_launch_test_prefetch(
+    views: &mut ServedViews,
+    hold: &Generation,
+    hg: RepositoryId,
+    streamed: &hg_http::Streamed,
+    batch_cap: u64,
+  ) -> Option<crate::vcs_http::hg::ChunkPrefetch> {
+    let next_places = streamed.peek_next_chunks(batch_cap)?;
+    if next_places.is_empty() {
+      return None;
+    }
+    views
+      .begin_chunks_prefetch(hold, hg, next_places, TEST_TURN_ROOM)
+      .await
+  }
+
   /// Drives a `getbundle` request (`stream2` or `changegroup2`) through `ServedViews`, exercising
   /// both `ServedViews::answer_wants` (`parallel_read::read_places_flat`) and active overlapped
   /// `ServedViews::begin_chunks_prefetch` + `ChunkPrefetch::poll_progress` +
-  /// `ServedViews::finish_chunks_prefetch`.
+  /// `ServedViews::finish_chunks_prefetch` with bounded `PIECE_BYTES` batch pacing so multi-batch
+  /// prefetch triggers on both `stream2` and `changegroup2`.
   async fn drive_served_views_parallel(
     hg: RepositoryId,
     request: &slates_hg::http::Request<'_>,
@@ -2002,6 +2087,8 @@ mod w13_2_b_tests {
       };
       streamed
     });
+    let batch_cap = u64::try_from(PIECE_BYTES).unwrap();
+    streamed.set_stream_pacing(None, Some(batch_cap));
     let hold = views
       .hold(hg, &mut Admission::new(TEST_ROOM))
       .expect("ServedViews::hold");
@@ -2009,21 +2096,8 @@ mod w13_2_b_tests {
     let mut prefetch: Option<crate::vcs_http::hg::ChunkPrefetch> = None;
     let mut prefetch_hits = 0usize;
     loop {
-      if let Some(Want::Chunks { places }) = StoreWants::wants(&*streamed)
-        && let Some(active) = prefetch.take()
-        && active.places().starts_with(places.as_slice())
-      {
-        let wanted_len = places.len();
-        let exact = active.places().len() == wanted_len;
-        let mut flat = views
-          .finish_chunks_prefetch(active)
-          .await
-          .expect("finish_chunks_prefetch");
-        if !exact {
-          flat.ranges.truncate(wanted_len);
-        }
+      if consume_test_prefetch(&mut views, &mut streamed, &mut prefetch).await {
         prefetch_hits += 1;
-        StoreWants::give_chunks_flat(&mut *streamed, flat);
       }
       if StoreWants::wants(&*streamed).is_some() {
         assert!(
@@ -2033,13 +2107,8 @@ mod w13_2_b_tests {
           "ServedViews::answer_wants"
         );
       }
-      if prefetch.is_none()
-        && let Some(next_places) = streamed.peek_next_chunks(TEST_TURN_ROOM)
-        && !next_places.is_empty()
-      {
-        prefetch = views
-          .begin_chunks_prefetch(&hold, hg, next_places, TEST_TURN_ROOM)
-          .await;
+      if prefetch.is_none() {
+        prefetch = maybe_launch_test_prefetch(&mut views, &hold, hg, &streamed, batch_cap).await;
       }
       let more = views
         .lend_held(&hold, &mut Admission::new(TEST_TURN_ROOM), |view, left| {
@@ -2150,28 +2219,10 @@ mod w13_2_b_tests {
         "non-vacuity: changegroup2 body size"
       );
 
-      let atomic_before = hg_view_parallel_read_bytes();
-      let shard_before = on(|state| {
-        state
-          .refusals
-          .get(HG_VIEW_PARALLEL_READ_BYTES)
-          .copied()
-          .unwrap_or(0)
-      });
-
-      let (parallel_stream2, stream2_prefetch_hits) =
-        drive_served_views_parallel(hg, &stream2_req).await;
-      let (parallel_cg2, cg2_prefetch_hits) = drive_served_views_parallel(hg, &cg2_req).await;
-
-      let atomic_delta = hg_view_parallel_read_bytes().saturating_sub(atomic_before);
-      let shard_delta = on(|state| {
-        state
-          .refusals
-          .get(HG_VIEW_PARALLEL_READ_BYTES)
-          .copied()
-          .unwrap_or(0)
-      })
-      .saturating_sub(shard_before);
+      let (parallel_stream2, stream2_prefetch_hits, s2_atomic, s2_shard) =
+        run_parallel_and_measure(hg, &stream2_req).await;
+      let (parallel_cg2, cg2_prefetch_hits, cg2_atomic, cg2_shard) =
+        run_parallel_and_measure(hg, &cg2_req).await;
 
       assert_eq!(
         parallel_stream2, serial_stream2,
@@ -2186,17 +2237,198 @@ mod w13_2_b_tests {
         "non-vacuity: stream2 active parallel prefetch must hit ({stream2_prefetch_hits})"
       );
       assert!(
-        cg2_prefetch_hits > 0 || cg2_wants > 0,
-        "non-vacuity: changegroup2 parallel chunks served"
+        cg2_prefetch_hits > 0,
+        "non-vacuity: paced changegroup2 active parallel prefetch must hit ({cg2_prefetch_hits})"
       );
       assert!(
-        atomic_delta >= 380_000,
-        "non-vacuity: HG_VIEW_PARALLEL_READ_BYTES must cover both stream2 and cg2 payloads (delta={atomic_delta})"
+        s2_atomic >= 190_000,
+        "non-vacuity: stream2 HG_VIEW_PARALLEL_READ_BYTES must cover payload (delta={s2_atomic})"
       );
       assert_eq!(
-        shard_delta, atomic_delta,
-        "ShardState HG_VIEW_PARALLEL_READ_BYTES must match atomic accumulator"
+        s2_shard, s2_atomic,
+        "stream2 ShardState HG_VIEW_PARALLEL_READ_BYTES must match atomic accumulator"
       );
+      assert!(
+        cg2_atomic >= 190_000,
+        "non-vacuity: changegroup2 HG_VIEW_PARALLEL_READ_BYTES must cover payload (delta={cg2_atomic})"
+      );
+      assert_eq!(
+        cg2_shard, cg2_atomic,
+        "changegroup2 ShardState HG_VIEW_PARALLEL_READ_BYTES must match atomic accumulator"
+      );
+    });
+  }
+
+  /// W13.2-B R1 (`workers == 0` prefetch guard + R8 parity):
+  /// Do: seed a 10-commit (~160 KiB) Mercurial repository on a stored shard, capture serial
+  /// reference outputs for `stream2` and `changegroup2`, then activate `TestInlineGuard::disable()`
+  /// (`worker_count() == 0`) and invoke both `ServedViews::begin_chunks_prefetch` directly and
+  /// full `drive_served_views_parallel` for `stream2` and `changegroup2`.
+  /// Expect: `begin_chunks_prefetch` returns `None` immediately without blocking or advancing
+  /// `hg_view_parallel_read_bytes()`, `prefetch_hits == 0` for both streams under `workers == 0`,
+  /// and both outputs still match the serial oracle byte-for-byte on the unified `answer_wants`
+  /// path.
+  #[test]
+  fn w13_2_b_r1_zero_workers_skips_synchronous_prefetch_and_preserves_oracle_parity() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let hg = crate::test_store::created(
+        &test_owner(),
+        (
+          "hg-w13-2-b-zero-workers",
+          VcsTool::Mercurial,
+          WireFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+
+      let commit_count = 10usize;
+      let spec: Vec<(
+        &'static str,
+        &'static str,
+        &'static [u8],
+        Option<usize>,
+        &'static str,
+      )> = (0..commit_count)
+        .map(|idx| {
+          let message: &'static str = Box::leak(format!("zw-commit-{idx:02}").into_boxed_str());
+          let path: &'static str = Box::leak(format!("zw_blob_{idx:02}.bin").into_boxed_str());
+          let payload: &'static [u8] = Box::leak(
+            deterministic_payload(16 * 1024 + idx * 101, 200 + idx as u64).into_boxed_slice(),
+          );
+          (message, path, payload, idx.checked_sub(1), "default")
+        })
+        .collect();
+      let made = crate::repository::hg_push::tests::history_of(&spec);
+      let indices: Vec<usize> = (0..commit_count).collect();
+      let part = crate::repository::hg_push::tests::changegroup(&made, &indices);
+      crate::repository::hg_push::tests::pushed_changegroup(hg, part).await;
+
+      let tip_hex = crate::verbs::hex_of(&made[commit_count - 1].node);
+      let zero_hex = "0".repeat(40);
+      let stream2_args = format!(
+        "bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&heads={tip_hex}&stream=1"
+      );
+      let cg2_args = format!(
+        "bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&common={zero_hex}&heads={tip_hex}"
+      );
+      let stream2_headers: [(&[u8], &[u8]); 2] = [
+        (b"X-HgArg-1", stream2_args.as_bytes()),
+        (b"X-HgProto-1", b"0.1 0.2 comp=none"),
+      ];
+      let cg2_headers: [(&[u8], &[u8]); 2] = [
+        (b"X-HgArg-1", cg2_args.as_bytes()),
+        (b"X-HgProto-1", b"0.1 0.2 comp=none"),
+      ];
+      let stream2_req = slates_hg::http::Request {
+        query: b"cmd=getbundle",
+        headers: &stream2_headers,
+        body: &[],
+      };
+      let cg2_req = slates_hg::http::Request {
+        query: b"cmd=getbundle",
+        headers: &cg2_headers,
+        body: &[],
+      };
+
+      let (serial_stream2, _) = drive_serial_oracle(hg, &stream2_req).await;
+      let (serial_cg2, _) = drive_serial_oracle(hg, &cg2_req).await;
+
+      let _inline = crate::bulk_pool::TestInlineGuard::disable();
+      assert_eq!(crate::bulk_pool::worker_count(), 0);
+
+      let mut views = ServedViews;
+      let hold = views
+        .hold(hg, &mut Admission::new(TEST_ROOM))
+        .expect("hold under zero workers");
+      let probe_places = vec![StoredPlace {
+        payload: [0x11; 32],
+        offset: 0,
+        len: 4096,
+        chunk: true,
+      }];
+      let par_before_probe = hg_view_parallel_read_bytes();
+      let launched = views
+        .begin_chunks_prefetch(&hold, hg, probe_places, TEST_TURN_ROOM)
+        .await;
+      assert!(
+        launched.is_none(),
+        "workers == 0 must skip launch_parallel_chunks_prefetch immediately"
+      );
+      assert_eq!(
+        hg_view_parallel_read_bytes(),
+        par_before_probe,
+        "skipped prefetch must perform zero synchronous reads"
+      );
+      drop(hold);
+
+      let (zw_stream2, s2_hits) = drive_served_views_parallel(hg, &stream2_req).await;
+      let (zw_cg2, cg2_hits) = drive_served_views_parallel(hg, &cg2_req).await;
+      assert_eq!(s2_hits, 0, "workers == 0 must never hit parallel prefetch");
+      assert_eq!(cg2_hits, 0, "workers == 0 must never hit parallel prefetch");
+      assert_eq!(
+        zw_stream2, serial_stream2,
+        "workers == 0 stream2 must match serial oracle"
+      );
+      assert_eq!(
+        zw_cg2, serial_cg2,
+        "workers == 0 changegroup2 must match serial oracle"
+      );
+    });
+  }
+
+  /// W13.2-B R1 (`launch_parallel_chunks_prefetch` preserves poll-1 `Err(_)`):
+  /// Do: land a multi-piece payload on a stored shard with `workers > 0`, drain `ShardBudget`
+  /// below `peak_bytes` so `execute_verified_plan` returns `Poll::Ready(Err(OverBudget))` on poll
+  /// 1, invoke `launch_parallel_chunks_prefetch`, release the drain, and finish the prefetch.
+  /// Expect: `launch_parallel_chunks_prefetch` returns `Some(ChunkPrefetch::Parallel { state:
+  /// Ready(Err(OverBudget)), .. })` (not `None`) and `finish_chunks_prefetch` falls back cleanly
+  /// to `disk.places_flat` returning exact payload bytes.
+  #[test]
+  fn w13_2_b_r1_launch_prefetch_preserves_poll1_error_state() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      assert!(
+        crate::bulk_pool::worker_count() > 0,
+        "precondition: BulkPool must have live helpers"
+      );
+      let disk = on(|state| state.vcs_disk.clone()).expect("vcs_disk");
+      let payload = deterministic_payload(PIECE_BYTES * 2 + 257, 404);
+      let id = land_payload(&disk, 1, payload.clone()).await;
+      let places = vec![StoredPlace {
+        payload: id,
+        offset: 0,
+        len: u64::try_from(payload.len()).unwrap(),
+        chunk: true,
+      }];
+      let drain = on(|state| {
+        let leave = 1024_u64;
+        let take = state.store.admittable().saturating_sub(leave);
+        state.store.grow(take).expect("drain shard budget")
+      });
+      let launched = launch_parallel_chunks_prefetch(places, u64::from(u32::MAX)).await;
+      on(|state| state.store.budget.release(drain));
+      let prefetch =
+        launched.expect("poll-1 OverBudget must preserve ParallelPrefetchState::Ready");
+      let is_ready_overbudget = matches!(
+        &prefetch,
+        crate::vcs_http::hg::ChunkPrefetch::Parallel {
+          state: crate::vcs_http::hg::ParallelPrefetchState::Ready(Err(
+            super::super::parallel_read::ParallelReadError::OverBudget { .. }
+          )),
+          ..
+        }
+      );
+      assert!(
+        is_ready_overbudget,
+        "poll-1 error must be stored in ParallelPrefetchState::Ready(Err(OverBudget))"
+      );
+      let mut views = ServedViews;
+      let flat = views
+        .finish_chunks_prefetch(prefetch)
+        .await
+        .expect("OverBudget prefetch falls back cleanly to places_flat");
+      assert_eq!(flat.data, payload);
     });
   }
 

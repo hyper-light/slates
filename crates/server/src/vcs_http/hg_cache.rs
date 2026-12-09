@@ -338,6 +338,7 @@ pub(crate) fn invalidate_repo_data(id: RepositoryId) {
   });
   HG_BULK_CACHE.with(|cell| {
     if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.reconcile_owner(crate::state::current_owner());
       cache.retire_repo(id);
       cache.flush_shard_releases();
     }
@@ -361,6 +362,7 @@ pub(crate) fn invalidate_repo_policy(id: RepositoryId) {
   });
   HG_BULK_CACHE.with(|cell| {
     if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.reconcile_owner(crate::state::current_owner());
       cache.retire_repo(id);
       cache.flush_shard_releases();
     }
@@ -400,6 +402,7 @@ pub(crate) fn invalidate_repo_in(state: &mut ShardState, id: RepositoryId) {
   });
   HG_BULK_CACHE.with(|cell| {
     if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.reconcile_owner(crate::state::current_owner());
       cache.retire_repo(id);
       cache.flush_shard_releases_in(state);
     }
@@ -681,10 +684,18 @@ pub(crate) fn small_cache_cap_bytes(state: &ShardState) -> usize {
 /// (`Store::admittable()`, which already excludes operation headroom and pressure holds) plus the
 /// bytes this shard's bulk cache has already charged to `ShardBudget`.
 pub(crate) fn bulk_cache_cap_bytes(state: &ShardState) -> usize {
+  let active_owner = crate::state::current_owner();
   let held = HG_BULK_CACHE.with(|cell| {
-    cell
-      .try_borrow()
-      .map_or(0, |cache| cache.shard_charged_bytes)
+    cell.try_borrow().map_or(0, |cache| {
+      if active_owner.is_some()
+        && cache.owner == active_owner
+        && active_owner.is_some_and(|(shard, _)| shard == state.shard)
+      {
+        cache.shard_charged_bytes
+      } else {
+        0
+      }
+    })
   });
   let available = state.store.admittable().saturating_add(held);
   let bound = state.config.reserve_per_shard.min(available);
@@ -1966,6 +1977,31 @@ pub(crate) enum BulkLeaseError {
   OutOfBounds,
 }
 
+/// Derived: inverse fractional slack ceiling (`FLOOR_PAGES / 4` = `16`, i.e. `<= 6.25%` slack,
+/// floored at one OS page) on zero-copy bulk slabs so cached RSS stays `~1.00x–1.06x` (R3).
+const DENSE_SLACK_DIVISOR: usize = slates_mem::large::FLOOR_PAGES / 4;
+
+/// Derived: host OS page size recovered from `slates_mem::large::floor() / FLOOR_PAGES`
+/// (`16 KiB` on Apple silicon, `4 KiB` on 4 KiB-page hosts; R3).
+fn page_bytes() -> usize {
+  slates_mem::large::floor()
+    .checked_div(slates_mem::large::FLOOR_PAGES)
+    .unwrap_or(1)
+    .max(1)
+}
+
+/// Derived: maximum allocation slack permitted on a zero-copy bulk slab (`max(page_bytes(),
+/// bytes / DENSE_SLACK_DIVISOR)` = at most `6.25%` or one OS page; `0` for `bytes == 0`; R3).
+pub(crate) fn slab_slack_bytes(bytes: usize) -> usize {
+  if bytes == 0 {
+    return 0;
+  }
+  bytes
+    .checked_div(DENSE_SLACK_DIVISOR)
+    .unwrap_or(0)
+    .max(page_bytes())
+}
+
 /// Derived: fixed per-slab cap for owner-shard bulk cache payloads, derived from
 /// `slates_mem::large::floor()` (`1 MiB` on 16 KiB pages, `256 KiB` on 4 KiB pages): eliminates
 /// geometric `0 -> 256 MiB` full-buffer reallocations and `shrink_to_fit()` full-payload copies
@@ -2190,6 +2226,17 @@ struct BulkSlot {
   retired: bool,
 }
 
+/// Eviction policy for [`ShardBulkCache::reserve_recording`] (R4, `no-implicit-states`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrowthMode {
+  /// Speculative headroom growth (`reserve_hint`, geometric doubling, full-slab pre-allocation):
+  /// reclaims stale-epoch dead slots only and NEVER evicts live warm entries.
+  Speculative,
+  /// Mandatory growth for incoming payload bytes: evicts stale then unpinned LRU slots only after
+  /// confirming `pinned + recording + delta <= cap`.
+  Mandatory,
+}
+
 /// Bounded owner-shard cache of immutable bulk clone payloads pinned by [`BulkLease`] handles,
 /// tracking both cached slots and in-flight [`BulkRecorder`] buffers against the shard budget and
 /// enforcing at most one active recorder per [`BulkKey`].
@@ -2200,6 +2247,10 @@ struct ShardBulkCache {
   active_recorders: BTreeSet<BulkKey>,
   used_bytes: usize,
   recording_bytes: usize,
+  /// Active `(shard, generation)` incarnation owning `shard_charged_bytes`,
+  /// `pending_shard_release`, and every live `BulkSlot::shard_charged` (matching
+  /// `hg_bundle_parallel.rs`; R4).
+  owner: Option<(u16, u64)>,
   shard_charged_bytes: u64,
   pending_shard_release: u64,
   next_slot: u64,
@@ -2219,13 +2270,47 @@ impl ShardBulkCache {
     self.used_bytes.saturating_add(self.recording_bytes)
   }
 
-  /// Queues `bytes` previously charged to `ShardBudget` for release.
+  /// Bytes currently held by pinned slots (`readers > 0`) that `make_room` cannot evict.
+  fn pinned_bytes(&self) -> usize {
+    self
+      .slots
+      .values()
+      .filter(|slot| slot.readers > 0)
+      .fold(0_usize, |acc, slot| acc.saturating_add(slot.charged))
+  }
+
+  /// Reconciles shard-budget ownership against the active thread-local [`crate::state`]
+  /// incarnation (`current_owner()`): when the incarnation changed (e.g. across `state::take()` /
+  /// `state::install()`), drops stale `shard_charged_bytes`, `pending_shard_release`, and per-slot
+  /// `shard_charged` counters so a dead shard's credits never release into a newly installed shard.
+  fn reconcile_owner(&mut self, active: Option<(u16, u64)>) {
+    if self.owner == active {
+      return;
+    }
+    self.owner = active;
+    self.shard_charged_bytes = 0;
+    self.pending_shard_release = 0;
+    for slot in self.slots.values_mut() {
+      slot.shard_charged = 0;
+    }
+  }
+
+  /// Queues `bytes` previously charged to the current owner's `ShardBudget` for release.
   fn queue_shard_release(&mut self, bytes: u64) {
+    if self.owner.is_none() || bytes == 0 {
+      return;
+    }
     self.pending_shard_release = self.pending_shard_release.saturating_add(bytes);
   }
 
-  /// Releases any queued `ShardBudget` bytes directly into `state.store.budget`.
+  /// Releases any queued `ShardBudget` bytes directly into `state.store.budget` only when the
+  /// active thread-local owner matches both `self.owner` and `state.shard`.
   fn flush_shard_releases_in(&mut self, state: &mut ShardState) {
+    let active = crate::state::current_owner();
+    self.reconcile_owner(active);
+    if active.is_none_or(|(shard, _)| shard != state.shard) {
+      return;
+    }
     let to_release = self.pending_shard_release;
     if to_release == 0 {
       return;
@@ -2240,8 +2325,10 @@ impl ShardBulkCache {
 
   /// Releases any queued `ShardBudget` bytes when shard state is not already borrowed on this thread.
   fn flush_shard_releases(&mut self) {
+    let active = crate::state::current_owner();
+    self.reconcile_owner(active);
     let to_release = self.pending_shard_release;
-    if to_release == 0 {
+    if to_release == 0 || active.is_none() {
       return;
     }
     if crate::state::with_state(|state| {
@@ -2257,16 +2344,19 @@ impl ShardBulkCache {
     }
   }
 
-  /// Charges `delta` bytes against the live `ShardBudget` when running on a shard thread (netting
-  /// against queued releases first); returns `Ok(charged_to_shard)` (`Ok(0)` only on
-  /// [`crate::state::StateAccess::Absent`] in off-shard unit tests; refuses on `Borrowed`,
-  /// `Fenced`, or `Retention(_)` so uncharged memory never slips through).
+  /// Charges `delta` bytes against the live `ShardBudget` when running on a shard thread (binding
+  /// charges to `current_owner()` and flushing queued releases first); returns
+  /// `Ok(charged_to_shard)` (`Ok(0)` only on [`crate::state::StateAccess::Absent`] in off-shard
+  /// unit tests; refuses on `Borrowed`, `Fenced`, or `Retention(_)` so uncharged memory never
+  /// slips through).
   fn charge_shard(&mut self, delta: u64) -> Result<u64, ()> {
     if delta == 0 {
       return Ok(0);
     }
+    let active = crate::state::current_owner();
+    self.reconcile_owner(active);
     self.flush_shard_releases();
-    if delta <= self.pending_shard_release {
+    if active.is_some() && crate::state::has_state() && delta <= self.pending_shard_release {
       self.pending_shard_release = self.pending_shard_release.saturating_sub(delta);
       return Ok(delta);
     }
@@ -2288,6 +2378,7 @@ impl ShardBulkCache {
   /// Drops `slot_id` when it has zero active readers; otherwise marks it retired so the final
   /// [`BulkLease::drop`] frees it.
   fn retire_slot(&mut self, slot_id: u64) {
+    self.reconcile_owner(crate::state::current_owner());
     let drop_now = self.slots.get_mut(&slot_id).is_some_and(|slot| {
       slot.retired = true;
       slot.readers == 0
@@ -2312,11 +2403,8 @@ impl ShardBulkCache {
     }
   }
 
-  /// Evicts stale then unpinned LRU slots ONLY when `total_used + needed > cap`.
-  fn make_room(&mut self, needed: usize, cap: usize) {
-    if self.total_used().saturating_add(needed) <= cap {
-      return;
-    }
+  /// Evicts stale-epoch slots whose repository epoch has moved past the cached entry.
+  fn evict_stale_slots(&mut self) {
     let stale: Vec<(BulkKey, u64)> = self
       .live_index
       .iter()
@@ -2332,6 +2420,14 @@ impl ShardBulkCache {
       self.live_index.remove(&key);
       self.retire_slot(slot_id);
     }
+  }
+
+  /// Evicts stale then unpinned LRU slots ONLY when `total_used + needed > cap`.
+  fn make_room(&mut self, needed: usize, cap: usize) {
+    if self.total_used().saturating_add(needed) <= cap {
+      return;
+    }
+    self.evict_stale_slots();
     while self.total_used().saturating_add(needed) > cap {
       let Some((key, slot_id)) = self
         .live_index
@@ -2361,13 +2457,22 @@ impl ShardBulkCache {
   }
 
   /// Reserves `delta` additional bytes for an active [`BulkRecorder`] within `cap` and
-  /// `ShardBudget`, evicting stale/unpinned slots if needed.
-  fn reserve_recording(&mut self, delta: usize, cap: usize) -> Option<u64> {
+  /// `ShardBudget`. Fails fast BEFORE eviction whenever `recording_bytes + pinned + delta > cap`
+  /// so impossible growths never evict warm entries; under [`GrowthMode::Speculative`], reclaims
+  /// stale slots only and refuses without evicting live warm entries.
+  fn reserve_recording(&mut self, delta: usize, cap: usize, mode: GrowthMode) -> Option<u64> {
     if delta == 0 {
       return Some(0);
     }
     let cap = self.effective_cap(cap);
-    self.make_room(delta, cap);
+    let unreclaimable = self.recording_bytes.saturating_add(self.pinned_bytes());
+    if unreclaimable.saturating_add(delta) > cap {
+      return None;
+    }
+    match mode {
+      GrowthMode::Speculative => self.evict_stale_slots(),
+      GrowthMode::Mandatory => self.make_room(delta, cap),
+    }
     if self.total_used().saturating_add(delta) > cap {
       return None;
     }
@@ -2377,10 +2482,14 @@ impl ShardBulkCache {
     Some(shard_charged)
   }
 
-  /// Releases `bytes` / `shard_bytes` previously reserved for an active [`BulkRecorder`].
-  fn release_recording(&mut self, bytes: usize, shard_bytes: u64) {
+  /// Releases `bytes` / `shard_bytes` previously reserved for an active [`BulkRecorder`], releasing
+  /// `shard_bytes` back to `ShardBudget` only when `shard_owner` matches this cache's live owner.
+  fn release_recording(&mut self, bytes: usize, shard_owner: Option<(u16, u64)>, shard_bytes: u64) {
+    self.reconcile_owner(crate::state::current_owner());
     self.recording_bytes = self.recording_bytes.saturating_sub(bytes);
-    self.queue_shard_release(shard_bytes);
+    if shard_owner.is_some() && shard_owner == self.owner {
+      self.queue_shard_release(shard_bytes);
+    }
     self.flush_shard_releases();
   }
 
@@ -2436,6 +2545,14 @@ impl ShardBulkCache {
     if let Some(old_slot) = self.live_index.remove(&key) {
       self.retire_slot(old_slot);
     }
+    if self
+      .recording_bytes
+      .saturating_add(self.pinned_bytes())
+      .saturating_add(charged)
+      > cap
+    {
+      return false;
+    }
     self.make_room(charged, cap);
     if self.total_used().saturating_add(charged) > cap {
       return false;
@@ -2455,6 +2572,37 @@ impl ShardBulkCache {
     true
   }
 
+  /// Reconciles `shard_charged` against `self.owner` and `final_cap`, queueing any shrunk tail
+  /// excess for release and returning the remaining live shard charge.
+  fn settle_commit_shard(
+    &mut self,
+    shard_owner: Option<(u16, u64)>,
+    shard_charged: u64,
+    final_cap: usize,
+  ) -> u64 {
+    if shard_charged == 0 || shard_owner.is_none() || shard_owner != self.owner {
+      return 0;
+    }
+    let want = u64::try_from(final_cap).unwrap_or(shard_charged);
+    let excess = shard_charged.saturating_sub(want);
+    self.queue_shard_release(excess);
+    shard_charged.saturating_sub(excess)
+  }
+
+  /// Makes room for a committing payload of `final_cap` bytes within `cap` without evicting live
+  /// entries if `pinned + recording + final_cap > cap`.
+  fn admit_commit_room(&mut self, key: &BulkKey, final_cap: usize, cap: usize) -> bool {
+    let unreclaimable = self.recording_bytes.saturating_add(self.pinned_bytes());
+    if unreclaimable.saturating_add(final_cap) > cap {
+      return false;
+    }
+    if let Some(old_slot) = self.live_index.remove(key) {
+      self.retire_slot(old_slot);
+    }
+    self.make_room(final_cap, cap);
+    self.total_used().saturating_add(final_cap) <= cap
+  }
+
   /// Commits a completed [`BulkRecorder`], shrinking ONLY the trailing slab and transferring its
   /// already-charged capacity seamlessly to a cached [`BulkSlot`] while releasing excess tail
   /// capacity back to `ShardBudget`.
@@ -2463,12 +2611,18 @@ impl ShardBulkCache {
     key: BulkKey,
     (policy_version, media_type, limit): (u64, &'static [u8], usize),
     mut body: SlabBody,
-    (charged, shard_charged): (usize, u64),
+    (charged, shard_owner, shard_charged): (usize, Option<(u16, u64)>, u64),
   ) -> bool {
+    self.reconcile_owner(crate::state::current_owner());
     self.active_recorders.remove(&key);
     self.recording_bytes = self.recording_bytes.saturating_sub(charged);
+    let live_shard = if shard_owner.is_some() && shard_owner == self.owner {
+      shard_charged
+    } else {
+      0
+    };
     if key.kind == BulkKind::StreamOut && body.equals_bytes(b"1\n") {
-      self.queue_shard_release(shard_charged);
+      self.queue_shard_release(live_shard);
       self.flush_shard_releases();
       return false;
     }
@@ -2476,30 +2630,16 @@ impl ShardBulkCache {
     body.shrink_tail();
     let final_cap = body.capacity();
     if final_cap > charged {
-      self.queue_shard_release(shard_charged);
+      self.queue_shard_release(live_shard);
       self.flush_shard_releases();
       record_bulk_refused();
       return false;
     }
-    let final_shard = if shard_charged > 0 {
-      let want = u64::try_from(final_cap).unwrap_or(shard_charged);
-      let excess = shard_charged.saturating_sub(want);
-      self.queue_shard_release(excess);
-      shard_charged.saturating_sub(excess)
-    } else {
-      0
-    };
-    if final_cap > cap || current_epoch(key.repo_id) != key.epoch {
-      self.queue_shard_release(final_shard);
-      self.flush_shard_releases();
-      record_bulk_refused();
-      return false;
-    }
-    if let Some(old_slot) = self.live_index.remove(&key) {
-      self.retire_slot(old_slot);
-    }
-    self.make_room(final_cap, cap);
-    if self.total_used().saturating_add(final_cap) > cap {
+    let final_shard = self.settle_commit_shard(shard_owner, live_shard, final_cap);
+    if final_cap > cap
+      || current_epoch(key.repo_id) != key.epoch
+      || !self.admit_commit_room(&key, final_cap, cap)
+    {
       self.queue_shard_release(final_shard);
       self.flush_shard_releases();
       record_bulk_refused();
@@ -2539,6 +2679,7 @@ impl ShardBulkCache {
 
   /// Releases one reader lease on `slot_id`, freeing retired buffers when the last reader ends.
   fn release(&mut self, slot_id: u64) {
+    self.reconcile_owner(crate::state::current_owner());
     let drop_now = self.slots.get_mut(&slot_id).is_some_and(|slot| {
       slot.readers = slot.readers.saturating_sub(1);
       slot.retired && slot.readers == 0
@@ -2554,7 +2695,7 @@ impl ShardBulkCache {
 /// Explicit lifecycle state of an owner-shard [`BulkRecorder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecorderState {
-  /// Actively accepting `reserve_hint`, `extend`, and `finish`.
+  /// Actively accepting `reserve_hint`, `push_slab`, `extend`, and `finish`.
   Recording,
   /// Aborted after an extend refusal or unshrinkable allocation rollback; no further writes or
   /// commit allowed.
@@ -2573,31 +2714,32 @@ pub(crate) struct BulkRecorder {
   body: SlabBody,
   limit: usize,
   charged: usize,
+  shard_owner: Option<(u16, u64)>,
   shard_charged: u64,
+  /// Whether the current trailing slab received bytes via [`Self::extend`] and should be shrunk
+  /// before a subsequent zero-copy [`Self::push_slab`] seals it as an interior slab.
+  tail_from_extend: bool,
   state: RecorderState,
   _not_send: PhantomData<*const ()>,
 }
 
 impl BulkRecorder {
   /// Releases `(delta, shard_delta)` back to [`HG_BULK_CACHE`] and `ShardBudget`.
-  fn release_delta(delta: usize, shard_delta: u64) {
+  fn release_delta(delta: usize, shard_owner: Option<(u16, u64)>, shard_delta: u64) {
     if delta == 0 && shard_delta == 0 {
       return;
     }
     HG_BULK_CACHE.with(|cell| {
       if let Ok(mut cache) = cell.try_borrow_mut() {
-        cache.release_recording(delta, shard_delta);
+        cache.release_recording(delta, shard_owner, shard_delta);
       }
     });
   }
 
-  /// Drops an empty pre-allocated trailing slab (e.g. from `reserve_hint`) and returns its unused
-  /// reservation back to [`HG_BULK_CACHE`] and `ShardBudget` so zero empty slabs precede a
-  /// zero-copy [`Self::push_slab`] and zero budget is wasted.
-  fn drop_empty_tail(&mut self) {
-    if !self.body.pop_empty_tail() {
-      return;
-    }
+  /// Reconciles `self.charged` and `self.shard_charged` down to `self.body.capacity()` after
+  /// popping empty slabs or shrinking a trailing slab, releasing the freed delta cleanly without
+  /// underflow.
+  fn reconcile_shrunk_capacity(&mut self) {
     let actual = self.body.capacity();
     let freed = self.charged.saturating_sub(actual);
     if freed == 0 {
@@ -2611,26 +2753,51 @@ impl BulkRecorder {
     };
     self.charged = actual;
     self.shard_charged = self.shard_charged.saturating_sub(freed_shard);
-    Self::release_delta(freed, freed_shard);
+    Self::release_delta(freed, self.shard_owner, freed_shard);
+  }
+
+  /// Drops empty trailing slabs and shrinks excess slack on any trailing slab (unconditionally
+  /// when populated by [`Self::extend`], or whenever slack exceeds `slab_slack_bytes` on a prior
+  /// pushed slab) before [`Self::push_slab`] seals it behind a new slab so zero interior slabs
+  /// ever strand unused capacity.
+  fn seal_tail_before_push(&mut self) {
+    while self.body.pop_empty_tail() {}
+    if let Some(last) = self.body.slabs.last_mut() {
+      let max_dense = last.len().saturating_add(slab_slack_bytes(last.len()));
+      if (self.tail_from_extend && last.capacity() > last.len()) || last.capacity() > max_dense {
+        last.shrink_to_fit();
+      }
+    }
+    self.tail_from_extend = false;
+    self.reconcile_shrunk_capacity();
   }
 
   /// Reserves `delta` recording bytes from [`HG_BULK_CACHE`] and live `ShardBudget`.
-  fn reserve_delta(&self, delta: usize) -> Option<u64> {
+  fn reserve_delta(&mut self, delta: usize, mode: GrowthMode) -> Option<u64> {
+    let active = crate::state::current_owner();
+    if self.shard_owner != active {
+      self.shard_owner = active;
+      self.shard_charged = 0;
+    }
     HG_BULK_CACHE.with(|cell| {
       cell
         .try_borrow_mut()
         .ok()?
-        .reserve_recording(delta, self.limit)
+        .reserve_recording(delta, self.limit, mode)
     })
   }
 
-  /// Grows the trailing slab (opening a new slab when none is open or the current trailing slab is
-  /// full) to at least `tail_target` bytes while charging exact capacity deltas against
-  /// [`ShardBulkCache`] and live `ShardBudget`, rolling back cleanly on any refusal so
-  /// `self.body.capacity() <= self.charged` always holds.
+  /// Grows the trailing slab to at least `tail_target` bytes under [`GrowthMode::Mandatory`].
+  #[cfg(test)]
   fn try_grow_tail(&mut self, tail_target: usize) -> bool {
+    self.try_grow_tail_with(tail_target, GrowthMode::Mandatory)
+  }
+
+  /// Plans whether a tail growth opens a new slab and computes its capacity delta, returning
+  /// `None` if `self` is not recording or `desired_total > self.limit`.
+  fn plan_tail_growth(&self, tail_target: usize) -> Option<(bool, usize)> {
     if self.state != RecorderState::Recording {
-      return false;
+      return None;
     }
     let opened = self
       .body
@@ -2644,12 +2811,23 @@ impl BulkRecorder {
     };
     let sealed_cap = self.body.capacity().saturating_sub(prior_tail_cap);
     let desired_total = sealed_cap.saturating_add(tail_target);
-    let delta = desired_total.saturating_sub(self.charged);
-    let Some(shard_delta) = self.reserve_delta(delta) else {
+    (desired_total <= self.limit).then_some((opened, desired_total.saturating_sub(self.charged)))
+  }
+
+  /// Grows the trailing slab (opening a new slab when none is open or the current trailing slab is
+  /// full) to at least `tail_target` bytes while charging exact capacity deltas against
+  /// [`ShardBulkCache`] and live `ShardBudget`, failing fast on `desired_total > self.limit`
+  /// BEFORE reserving or evicting and rolling back cleanly on any refusal so
+  /// `self.body.capacity() <= self.charged` always holds.
+  fn try_grow_tail_with(&mut self, tail_target: usize, mode: GrowthMode) -> bool {
+    let Some((opened, delta)) = self.plan_tail_growth(tail_target) else {
+      return false;
+    };
+    let Some(shard_delta) = self.reserve_delta(delta, mode) else {
       return false;
     };
     if opened && !self.body.open_empty_slab() {
-      Self::release_delta(delta, shard_delta);
+      Self::release_delta(delta, self.shard_owner, shard_delta);
       return false;
     }
     let reserved = self.body.slabs.last_mut().is_some_and(|slab| {
@@ -2661,24 +2839,31 @@ impl BulkRecorder {
       if opened {
         let _ = self.body.pop_empty_tail();
       }
-      Self::release_delta(delta, shard_delta);
+      Self::release_delta(delta, self.shard_owner, shard_delta);
       return false;
     }
     self.charged = self.charged.saturating_add(delta);
     self.shard_charged = self.shard_charged.saturating_add(shard_delta);
-    self.reconcile_allocator_rounding(delta, shard_delta)
+    self.reconcile_allocator_rounding(delta, shard_delta, mode)
   }
 
   /// Charges any excess `Vec::capacity()` added by allocator rounding on the trailing slab past
   /// `self.charged`; if refused by `self.limit` or `ShardBudget`, frees or shrinks the uncharged
   /// capacity and rolls back the reservation before returning `false`.
-  fn reconcile_allocator_rounding(&mut self, delta: usize, shard_delta: u64) -> bool {
+  fn reconcile_allocator_rounding(
+    &mut self,
+    delta: usize,
+    shard_delta: u64,
+    mode: GrowthMode,
+  ) -> bool {
     let actual = self.body.capacity();
     if actual <= self.charged {
       return true;
     }
     let extra = actual.saturating_sub(self.charged);
-    if let Some(extra_shard) = self.reserve_delta(extra) {
+    if actual <= self.limit
+      && let Some(extra_shard) = self.reserve_delta(extra, mode)
+    {
       self.charged = actual;
       self.shard_charged = self.shard_charged.saturating_add(extra_shard);
       return true;
@@ -2696,7 +2881,7 @@ impl BulkRecorder {
       self.body = SlabBody::new(self.body.slab_cap);
       self.charged = 0;
       self.shard_charged = 0;
-      Self::release_delta(all_charged, all_shard);
+      Self::release_delta(all_charged, self.shard_owner, all_shard);
       return;
     }
     let prior_charged = self.charged.saturating_sub(delta);
@@ -2716,7 +2901,7 @@ impl BulkRecorder {
     if shrunk_cap <= prior_charged {
       self.charged = prior_charged;
       self.shard_charged = self.shard_charged.saturating_sub(shard_delta);
-      Self::release_delta(delta, shard_delta);
+      Self::release_delta(delta, self.shard_owner, shard_delta);
     } else if shrunk_cap > self.charged {
       let all_charged = self.charged;
       let all_shard = self.shard_charged;
@@ -2724,18 +2909,9 @@ impl BulkRecorder {
       self.charged = 0;
       self.shard_charged = 0;
       self.state = RecorderState::Aborted;
-      Self::release_delta(all_charged, all_shard);
+      Self::release_delta(all_charged, self.shard_owner, all_shard);
     } else {
-      let freed = self.charged.saturating_sub(shrunk_cap);
-      let freed_shard = if self.shard_charged > 0 {
-        let want_shard = u64::try_from(shrunk_cap).unwrap_or(self.shard_charged);
-        self.shard_charged.saturating_sub(want_shard)
-      } else {
-        0
-      };
-      self.charged = shrunk_cap;
-      self.shard_charged = self.shard_charged.saturating_sub(freed_shard);
-      Self::release_delta(freed, freed_shard);
+      self.reconcile_shrunk_capacity();
     }
   }
 
@@ -2752,7 +2928,7 @@ impl BulkRecorder {
 
   /// Pre-sizes the first slab (capped at `slab_cap`) and slab directory once from a known stream
   /// payload hint (`Streaming::counted()` / `exact_wire_len()`), strictly bounded by `self.limit`
-  /// and live `ShardBudget`, never pre-allocating a giant contiguous buffer (LR-3).
+  /// and live `ShardBudget` without evicting live warm entries (LR-3).
   pub(crate) fn reserve_hint(&mut self, hint_bytes: usize) {
     if self.state != RecorderState::Recording
       || !self.body.is_empty()
@@ -2769,14 +2945,14 @@ impl BulkRecorder {
     }
     let first_target = hint_bytes.min(self.body.slab_cap);
     if first_target > self.body.capacity() {
-      let _ = self.try_grow_tail(first_target);
+      let _ = self.try_grow_tail_with(first_target, GrowthMode::Speculative);
     }
   }
 
   /// Moves an owned `Vec<u8>` slab directly into this recorder with zero byte copies (W13.2-B),
-  /// charging full `slab.capacity()` against `self.limit` and live `ShardBudget` (matching
-  /// [`BulkSlot::charged`]). Empty slabs are accepted as a no-op; over-limit, over-budget, or
-  /// epoch-stale slabs abort the recorder cleanly and return `false`.
+  /// shrinking any unsealed trailing slab first and charging full `slab.capacity()` against
+  /// `self.limit` and live `ShardBudget` (matching [`BulkSlot::charged`]). Empty slabs are
+  /// accepted as a no-op; over-limit, over-budget, or epoch-stale slabs abort cleanly.
   pub(crate) fn push_slab(&mut self, slab: Vec<u8>) -> bool {
     if self.state != RecorderState::Recording {
       return self.abort_extend();
@@ -2787,15 +2963,15 @@ impl BulkRecorder {
     if current_epoch(self.key.repo_id) != self.key.epoch {
       return self.abort_extend();
     }
-    self.drop_empty_tail();
+    self.seal_tail_before_push();
     let Some((next_len, delta)) = self.plan_push_slab_delta(&slab) else {
       return self.abort_extend();
     };
-    let Some(shard_delta) = self.reserve_delta(delta) else {
+    let Some(shard_delta) = self.reserve_delta(delta, GrowthMode::Mandatory) else {
       return self.abort_extend();
     };
     if !self.body.push_non_empty_slab(slab, next_len) {
-      Self::release_delta(delta, shard_delta);
+      Self::release_delta(delta, self.shard_owner, shard_delta);
       return self.abort_extend();
     }
     self.charged = self.charged.saturating_add(delta);
@@ -2815,24 +2991,29 @@ impl BulkRecorder {
     Some((next_len, next_cap.saturating_sub(self.charged)))
   }
 
-  /// Ensures the trailing slab can accept at least `take` more bytes within `self.limit` and
-  /// `self.body.slab_cap`, allocating subsequent slabs directly at full slab size (`slab_cap`) so
-  /// multi-slab payloads perform zero full-payload copies (LR-3).
-  fn ensure_tail_room(&mut self, take: usize) -> bool {
-    let need_new = self
-      .body
-      .slabs
-      .last()
-      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
-    if need_new {
-      let remaining = self.limit.saturating_sub(self.body.total_len);
-      let target = if self.body.slabs.is_empty() {
-        take.min(self.body.slab_cap).min(remaining)
-      } else {
-        self.body.slab_cap.min(remaining)
-      };
-      return self.try_grow_tail(target) || (target > take && self.try_grow_tail(take));
+  /// Allocates a new trailing slab accepting at least `take` bytes within `self.limit`, trying
+  /// speculative full-slab sizing without evicting live warm entries before falling back to exact
+  /// mandatory `take` bytes.
+  fn ensure_new_slab_room(&mut self, body_cap: usize, take: usize) -> bool {
+    let remaining = self.limit.saturating_sub(body_cap);
+    if remaining < take {
+      return false;
     }
+    let target = if self.body.slabs.is_empty() {
+      take.min(self.body.slab_cap).min(remaining)
+    } else {
+      self.body.slab_cap.min(remaining)
+    };
+    if target > take && self.try_grow_tail_with(target, GrowthMode::Speculative) {
+      return true;
+    }
+    self.try_grow_tail_with(take, GrowthMode::Mandatory)
+  }
+
+  /// Grows the existing trailing slab to accept `take` more bytes within `self.limit` and
+  /// `self.body.slab_cap`, using actual `sealed_cap` (never `total_len`) and trying speculative
+  /// geometric doubling without evicting live warm entries before mandatory exact growth.
+  fn ensure_existing_slab_room(&mut self, body_cap: usize, take: usize) -> bool {
     let Some(slab) = self.body.slabs.last() else {
       return false;
     };
@@ -2840,16 +3021,40 @@ impl BulkRecorder {
     if need_cap <= slab.capacity() {
       return true;
     }
+    let sealed_cap = body_cap.saturating_sub(slab.capacity());
     let slab_max = self
       .limit
-      .saturating_sub(self.body.total_len.saturating_sub(slab.len()))
+      .saturating_sub(sealed_cap)
       .min(self.body.slab_cap);
+    if need_cap > slab_max {
+      return false;
+    }
     let target = slab
       .capacity()
       .saturating_mul(BULK_GROWTH_FACTOR)
       .max(need_cap)
       .min(slab_max);
-    self.try_grow_tail(target) || (target > need_cap && self.try_grow_tail(need_cap))
+    if target > need_cap && self.try_grow_tail_with(target, GrowthMode::Speculative) {
+      return true;
+    }
+    self.try_grow_tail_with(need_cap, GrowthMode::Mandatory)
+  }
+
+  /// Ensures the trailing slab can accept at least `take` more bytes within `self.limit` and
+  /// `self.body.slab_cap`, allocating subsequent slabs directly at full slab size (`slab_cap`) so
+  /// multi-slab payloads perform zero full-payload copies (LR-3).
+  fn ensure_tail_room(&mut self, take: usize) -> bool {
+    let body_cap = self.body.capacity();
+    let need_new = self
+      .body
+      .slabs
+      .last()
+      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
+    if need_new {
+      self.ensure_new_slab_room(body_cap, take)
+    } else {
+      self.ensure_existing_slab_room(body_cap, take)
+    }
   }
 
   /// Appends `slice` across slabs while staying within `self.limit` and the shard's live
@@ -2891,6 +3096,7 @@ impl BulkRecorder {
       if !self.body.append_to_tail(head) {
         return self.abort_extend();
       }
+      self.tail_from_extend = true;
       slice = rest;
     }
     true
@@ -2908,12 +3114,12 @@ impl BulkRecorder {
       };
       self.state = RecorderState::Finished;
       let key = self.key.clone();
-      let charges = (self.charged, self.shard_charged);
+      let charges = (self.charged, self.shard_owner, self.shard_charged);
       self.charged = 0;
       self.shard_charged = 0;
       if was_aborted {
         cache.active_recorders.remove(&key);
-        cache.release_recording(charges.0, charges.1);
+        cache.release_recording(charges.0, charges.1, charges.2);
         record_bulk_refused();
         return Some(false);
       }
@@ -2946,11 +3152,12 @@ impl Drop for BulkRecorder {
       };
       self.state = RecorderState::Finished;
       let charged = self.charged;
+      let shard_owner = self.shard_owner;
       let shard_charged = self.shard_charged;
       self.charged = 0;
       self.shard_charged = 0;
       cache.active_recorders.remove(&self.key);
-      cache.release_recording(charged, shard_charged);
+      cache.release_recording(charged, shard_owner, shard_charged);
       true
     });
     if !released {
@@ -3338,7 +3545,9 @@ pub(crate) fn begin_bulk_recorder(
     body: SlabBody::new(bulk_slab_bytes()),
     limit: cap_bytes,
     charged: 0,
+    shard_owner: crate::state::current_owner(),
     shard_charged: 0,
+    tail_from_extend: false,
     state: RecorderState::Recording,
     _not_send: PhantomData,
   })
@@ -3428,6 +3637,7 @@ pub(crate) fn clear_local_for_test() {
     c.active_recorders.clear();
     c.used_bytes = 0;
     c.recording_bytes = 0;
+    c.owner = None;
     c.pending_shard_release = 0;
     c.shard_charged_bytes = 0;
   });
@@ -6062,6 +6272,23 @@ mod tests {
     );
   }
 
+  /// Probes `with_chunk_slice` across arbitrary `(start, max_len)` pairs near slab `boundary`.
+  fn assert_boundary_slices(lease: &super::BulkLease, expected: &[u8], boundary: usize) {
+    let total_len = expected.len();
+    for delta in [0usize, 1] {
+      let start = boundary.saturating_sub(delta).min(total_len);
+      for max_len in [0usize, 1, 2, 7, 64, 1024, 4096, usize::MAX] {
+        let (next, slice_copy) = lease
+          .with_chunk_slice(start, max_len, <[u8]>::to_vec)
+          .expect("boundary slice read");
+        assert_eq!(next, start + slice_copy.len());
+        assert!(slice_copy.len() <= max_len);
+        assert_eq!(slice_copy.is_empty(), start == total_len || max_len == 0);
+        assert_eq!(slice_copy.as_slice(), &expected[start..next]);
+      }
+    }
+  }
+
   /// Helper asserting every byte, boundary, arbitrary `max_len`, single-byte read, and OOB refusal
   /// on `lease` against `expected` across variable-length slabs.
   fn assert_variable_slab_offset_oracle(
@@ -6071,7 +6298,6 @@ mod tests {
   ) {
     let total_len = expected.len();
     assert_eq!(lease.total_len(), total_len);
-    // 1. Single-byte reads across EVERY byte in the payload.
     let mut single_buf = Vec::with_capacity(total_len);
     let mut pos = 0_usize;
     while pos < total_len {
@@ -6087,25 +6313,10 @@ mod tests {
     }
     assert_eq!(single_buf, expected);
 
-    // 2. Arbitrary (offset, max_len) probes at every slab boundary +/- 1.
     for &boundary in boundaries {
-      for delta in [0usize, 1] {
-        let start = boundary.saturating_sub(delta).min(total_len);
-        for max_len in [0usize, 1, 2, 7, 64, 1024, 4096, usize::MAX] {
-          let (next, slice_copy) = lease
-            .with_chunk_slice(start, max_len, <[u8]>::to_vec)
-            .expect("boundary slice read");
-          assert_eq!(next, start + slice_copy.len());
-          assert!(slice_copy.len() <= max_len);
-          if start < total_len && max_len > 0 {
-            assert!(!slice_copy.is_empty());
-          }
-          assert_eq!(slice_copy.as_slice(), &expected[start..next]);
-        }
-      }
+      assert_boundary_slices(lease, expected, boundary);
     }
 
-    // 3. Full-payload `copy_chunk` across strides spanning multiple slab boundaries.
     for stride in [1usize, 3, 17, 1023, 1024, 1025, 4096, 16384] {
       let mut out = Vec::with_capacity(total_len);
       let mut cursor = 0_usize;
@@ -6119,7 +6330,6 @@ mod tests {
       assert_eq!(out, expected, "copy_chunk stride {stride}");
     }
 
-    // 4. Exact EOF and past-EOF bounds.
     assert_eq!(
       lease.with_chunk_slice(total_len, 64, <[u8]>::to_vec),
       Ok((total_len, Vec::new()))
@@ -6233,5 +6443,240 @@ mod tests {
     assert!(super::lease_bulk(&key_over, 1).is_none());
     assert_eq!(super::bulk_recording_bytes_for_test(), 0);
     clear_local_for_test();
+  }
+
+  /// Helper building a deterministic `BulkKey` for R1 cache accounting tests.
+  fn r1_bulk_key(repo_byte: u8, variant: &[u8]) -> (RepositoryId, super::BulkKey) {
+    let repo_id = RepositoryId {
+      bytes: [repo_byte; 16],
+    };
+    let key = super::BulkKey {
+      namespace: u64::from(repo_byte) << 8,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: variant.to_vec(),
+    };
+    (repo_id, key)
+  }
+
+  /// W13.2-B R1 (`BulkRecorder::push_slab` seals & shrinks preceding `extend` trailing slab):
+  /// Do: on a live stored shard, start a `BulkRecorder`, pre-reserve a `1 MiB` (`bulk_slab_bytes`)
+  /// hint, append a tiny 110-byte Turn-1 header via `extend`, then push a dense `64 KiB` slab via
+  /// `push_slab`, finish, and invalidate.
+  /// Expect: `push_slab` shrinks `slabs[0]` from `1 MiB` down to `~110 B` BEFORE appending,
+  /// releases the freed `~1 MiB` immediately from both `recording_bytes` and live `ShardBudget`
+  /// without underflow, commits tight total RSS (`<= payload + 4 KiB`), and invalidation restores
+  /// exact `ShardBudget::committed()`.
+  #[test]
+  fn w13_2_b_r1_push_slab_shrinks_preceding_extend_tail_and_releases_budget() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      clear_local_for_test();
+      let baseline = crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      let slab_cap = super::bulk_slab_bytes();
+      let (repo_id, key) = r1_bulk_key(0x82, b"r1-shrink-slabs0");
+      let mut rec = super::begin_bulk_recorder(
+        key.clone(),
+        1,
+        slates_hg::http::MEDIA_TYPE_V2,
+        slab_cap.saturating_mul(4),
+      )
+      .expect("recorder");
+      rec.reserve_hint(slab_cap);
+      let header = vec![0x48; 110];
+      assert!(rec.extend(&header));
+      assert!(
+        rec.body.slabs[0].capacity() >= slab_cap,
+        "precondition: reserve_hint pre-sized slabs[0] to slab_cap ({slab_cap})"
+      );
+      let before_push_rec = super::bulk_recording_bytes_for_test();
+      let payload = vec![0x5a; slates_store::store::PIECE_BYTES];
+      assert!(rec.push_slab(payload.clone()));
+      assert!(
+        rec.body.slabs[0].capacity() < 4096,
+        "push_slab must shrink slabs[0] before sealing (cap={})",
+        rec.body.slabs[0].capacity()
+      );
+      let after_push_rec = super::bulk_recording_bytes_for_test();
+      assert!(
+        after_push_rec < before_push_rec,
+        "push_slab must release freed slabs[0] slack immediately ({before_push_rec} -> {after_push_rec})"
+      );
+      let expected_len = header.len().saturating_add(payload.len());
+      assert!(rec.finish());
+      let used = bulk_used_bytes_for_test();
+      assert!(
+        used >= expected_len && used <= expected_len.saturating_add(4096),
+        "committed bulk RSS must stay tight without stranded slabs[0] (used={used}, len={expected_len})"
+      );
+      let lease = lease_bulk(&key, 1).expect("committed lease");
+      assert_eq!(lease.total_len(), expected_len);
+      drop(lease);
+      invalidate_repo(repo_id);
+      assert_eq!(bulk_used_bytes_for_test(), 0);
+      assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+      let after_inv =
+        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      assert_eq!(
+        after_inv, baseline,
+        "ShardBudget::committed must match exact baseline after shrink + commit + invalidate"
+      );
+      clear_local_for_test();
+    });
+  }
+
+  /// Asserts that recording `slab_cap` / `pushed` + `tail` under `cap` does not evict `warm_key`.
+  fn assert_mixed_push_and_extend_keeps_warm(
+    cap: usize,
+    slab_cap: usize,
+    warm_key: &super::BulkKey,
+    rec_key: super::BulkKey,
+    (push_len, push_cap, tail_len): (usize, usize, usize),
+  ) {
+    let mut rec =
+      super::begin_bulk_recorder(rec_key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
+        .expect("recorder");
+    rec.body = super::SlabBody::new(slab_cap);
+    let mut slab = Vec::with_capacity(push_cap);
+    slab.resize(push_len, 0x33);
+    assert!(rec.push_slab(slab));
+    assert!(
+      rec.extend(&vec![0xAB; tail_len]),
+      "small tail extend fitting alongside warm repo must succeed"
+    );
+    assert!(
+      lease_bulk(warm_key, 1).is_some(),
+      "warm cached repo fitting alongside mixed push_slab + extend must NOT be evicted"
+    );
+    assert!(
+      rec.finish(),
+      "recorder must commit cleanly alongside warm repo"
+    );
+    assert!(
+      lease_bulk(warm_key, 1).is_some(),
+      "warm cached repo must remain live after recorder commits"
+    );
+    let rec_lease = lease_bulk(&rec_key, 1).expect("committed mixed recorder lease");
+    assert_eq!(rec_lease.total_len(), push_len.saturating_add(tail_len));
+  }
+
+  /// W13.2-B R1 (`ensure_tail_room` capacity accounting & no spurious warm eviction):
+  /// Do: (a) seed a warm unpinned repo (56 KiB) under `cap = 128 KiB`, push a sparse slab
+  /// (`cap = 60 KiB > len = 32 KiB`, `need_new == true`) plus a 4 KiB tail `extend` (total
+  /// `120 KiB <= 128 KiB`); (b) repeat with `need_new == false` (`slab_cap = 96 KiB`, `len = 30
+  /// KiB, cap = 60 KiB`, `extend = 34 KiB`); (c) attempt an impossible `extend` exceeding
+  /// `pinned + recording + delta > cap` alongside a warm unpinned repo.
+  /// Expect: warm repo stays cached in all three cases (zero spurious LRU eviction).
+  #[test]
+  fn w13_2_b_r1_mixed_push_slab_and_small_tail_extend_preserves_warm_repo() {
+    clear_local_for_test();
+    let cap = 128 * 1024;
+    let (_, key_a) = r1_bulk_key(0x83, b"warm-a");
+    let (_, key_b) = r1_bulk_key(0x84, b"mixed-new-slab");
+    assert!(insert_bulk(
+      key_a.clone(),
+      1,
+      slates_hg::http::MEDIA_TYPE_V2,
+      vec![0x11; 56 * 1024],
+      cap,
+    ));
+    assert_mixed_push_and_extend_keeps_warm(
+      cap,
+      32 * 1024,
+      &key_a,
+      key_b,
+      (32 * 1024, 60 * 1024, 4 * 1024),
+    );
+
+    clear_local_for_test();
+    let (_, key_c) = r1_bulk_key(0x85, b"mixed-grow-existing");
+    assert!(insert_bulk(
+      key_a.clone(),
+      1,
+      slates_hg::http::MEDIA_TYPE_V2,
+      vec![0x11; 56 * 1024],
+      cap,
+    ));
+    assert_mixed_push_and_extend_keeps_warm(
+      cap,
+      96 * 1024,
+      &key_a,
+      key_c,
+      (30 * 1024, 60 * 1024, 34 * 1024),
+    );
+
+    // Impossible growth past `pinned + recording + delta > cap` must fail fast before eviction.
+    clear_local_for_test();
+    let (_, key_pinned) = r1_bulk_key(0x86, b"pinned-p");
+    let (_, key_d) = r1_bulk_key(0x87, b"impossible-d");
+    assert!(insert_bulk(
+      key_a.clone(),
+      1,
+      slates_hg::http::MEDIA_TYPE_V2,
+      vec![0x11; 32 * 1024],
+      cap,
+    ));
+    assert!(insert_bulk(
+      key_pinned.clone(),
+      1,
+      slates_hg::http::MEDIA_TYPE_V2,
+      vec![0x22; 64 * 1024],
+      cap,
+    ));
+    let pinned_lease = lease_bulk(&key_pinned, 1).expect("pinned lease");
+    let mut rec_d =
+      super::begin_bulk_recorder(key_d, 1, slates_hg::http::MEDIA_TYPE_V2, cap).expect("rec_d");
+    assert!(!rec_d.extend(&vec![0xEE; 70 * 1024]));
+    assert!(
+      lease_bulk(&key_a, 1).is_some(),
+      "impossible growth past pinned + delta > cap must NOT evict warm unpinned repo"
+    );
+    drop(rec_d);
+    drop(pinned_lease);
+    clear_local_for_test();
+  }
+
+  /// W13.2-B R1 (`ShardBulkCache` owner-incarnation binding):
+  /// Do: on a live stored shard, inject a stale `ShardBulkCache` owner `(u16::MAX, 999)` holding
+  /// `pending_shard_release = 4096` and `shard_charged_bytes = 4096`, probe `bulk_cache_cap_bytes`
+  /// and `flush_shard_releases`.
+  /// Expect: `bulk_cache_cap_bytes` ignores the dead incarnation's `shard_charged_bytes`,
+  /// `flush_shard_releases` clears stale pending bytes without releasing into the active shard's
+  /// `ShardBudget`, and `owner` reconciles to `crate::state::current_owner()`.
+  #[test]
+  fn w13_2_b_r1_shard_bulk_cache_owner_binding_ignores_stale_incarnation_releases() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      clear_local_for_test();
+      let active_owner = crate::state::current_owner().expect("active shard owner");
+      let committed_before =
+        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      let cap_clean = crate::state::with_state(|s| super::bulk_cache_cap_bytes(s)).expect("cap");
+      super::HG_BULK_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.owner = Some((u16::MAX, active_owner.1.wrapping_add(99)));
+        c.shard_charged_bytes = 4096;
+        c.pending_shard_release = 4096;
+      });
+      let cap_with_stale =
+        crate::state::with_state(|s| super::bulk_cache_cap_bytes(s)).expect("cap");
+      assert_eq!(
+        cap_with_stale, cap_clean,
+        "stale incarnation shard_charged_bytes must not inflate active shard bulk_cache_cap_bytes"
+      );
+      super::HG_BULK_CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.flush_shard_releases();
+        assert_eq!(c.owner, Some(active_owner));
+        assert_eq!(c.shard_charged_bytes, 0);
+        assert_eq!(c.pending_shard_release, 0);
+      });
+      let committed_after =
+        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      assert_eq!(
+        committed_after, committed_before,
+        "stale pending_shard_release must never release into newly installed shard budget"
+      );
+      clear_local_for_test();
+    });
   }
 }
