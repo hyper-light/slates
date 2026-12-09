@@ -2010,6 +2010,11 @@ impl StoreHandle {
   /// returning a parallel [`VerifiedReadPlan`] for base-free [`crate::texts::Form::Raw`] rows plus
   /// explicit fallback (deltified / non-`Raw`) and missing ID lists (Wave 13.2 `W13.2-C1`,
   /// unblocking `W13.2-D2`).
+  ///
+  /// **Caller authentication contract (`never-trade-functionality`):** [`TextReadPlan::fast`]
+  /// verifies the underlying section's keyed `B`-row / section integrity, NOT individual text-level
+  /// plain BLAKE3 identities. Callers MUST verify `*blake3::hash(span).as_bytes() == entry.identity`
+  /// for every extracted span (matching [`Store::text_whole`]).
   pub async fn plan_texts(
     &self,
     repository: u128,

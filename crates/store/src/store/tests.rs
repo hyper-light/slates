@@ -5338,23 +5338,25 @@ mod sim_tests {
       .open_section(SectionKind::Payload, to_u64(payload_bytes.len()))
       .unwrap();
     let sec_offset = log.open_section_offset().unwrap();
-    open_payloads.begin_section(
-      SectionKind::Payload,
-      sec_offset,
-      to_u64(payload_bytes.len()),
-      seal,
-    );
+    open_payloads
+      .begin_section(
+        SectionKind::Payload,
+        sec_offset,
+        to_u64(payload_bytes.len()),
+        seal,
+      )
+      .unwrap();
     let mut pos = 0usize;
     for step in [0usize, 10_000, 50_000, 65_536, 5_500] {
       let end = (pos + step).min(payload_bytes.len());
       let slice = &payload_bytes[pos..end];
       log.open_piece(slice).unwrap();
-      open_payloads.push_bytes(slice);
+      open_payloads.push_bytes(slice).unwrap();
       pos = end;
     }
     let tail = &payload_bytes[pos..];
     log.open_piece(tail).unwrap();
-    open_payloads.push_bytes(tail);
+    open_payloads.push_bytes(tail).unwrap();
     sec_offset
   }
 
@@ -14847,9 +14849,11 @@ impl S4SimStore {
       let len = u64::try_from(bytes.len()).unwrap();
       self.log.open_section(kind, len).unwrap();
       let off = self.log.open_section_offset().unwrap();
-      open_payloads.begin_section(kind, off, len, self.seal);
+      open_payloads
+        .begin_section(kind, off, len, self.seal)
+        .unwrap();
       self.log.open_piece(bytes).unwrap();
-      open_payloads.push_bytes(bytes);
+      open_payloads.push_bytes(bytes).unwrap();
     }
     let synced_before = self.buffered_landings_synced;
     let located = super::commit_open_landing_in(

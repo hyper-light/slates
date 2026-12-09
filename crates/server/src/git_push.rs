@@ -1125,8 +1125,9 @@ fn fill_landing_piece(
 /// Lands `landing` through the store's sliced landing (b2b, Wave 13.2 `W13.2-C1`): `Names` in
 /// `PIECE_BYTES` pieces, then `Payload` via [`parallel_write::land_payload_parallel`] in derived
 /// multi-MiB [`slates_store::digest::PreDigestedSlab`]s pre-digested in parallel on `BulkPool`
-/// helpers (with R8 inline fallback when `BulkPool` has 0 idle helpers or payload fits in one
-/// slab), bounded by `ShardBudget` admission (counted [`LAND_BUFFER_MOST`]); then committed and
+/// helpers (falling back to R9-paced `PIECE_BYTES` inline slabs when `BulkPool` has 0 live helpers,
+/// all helpers are transiently busy, or payload fits within one `PIECE_BYTES` quantum slice),
+/// bounded by fair `ShardBudget` admission (counted [`LAND_BUFFER_MOST`]); then committed and
 /// answered once durable. Cut off between two parts (dropped, or refused), the store abandons it:
 /// nothing of it is visible. A piece the content store no longer holds refuses it
 /// (`StoreError::NotStaged`).

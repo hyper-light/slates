@@ -7,79 +7,118 @@
 //! thousands of IPC round-trips.
 //!
 //! **How it works.**
-//! 1. Opens `SectionKind::Payload` with [`SlicedLanding::section_predigest`], obtaining a sealed
-//!    [`PreDigestContext`] carrying the store's R3 derived multi-MiB [`predigest_slab_cap`].
-//! 2. Queries live `BulkPool` worker availability (`batch_worker_slots`) and active `ShardBudget`
-//!    headroom (`state.store.admittable()`) to derive both `slab_bytes` (largest power-of-two
-//!    [`PIECE_BYTES`]-aligned size `<= ctx.slab_cap()` that fits budget) and `max_in_flight`
-//!    (`1..=workers`, bounded by `ShardBudget`), acquiring an RAII [`WriteBudgetGuard`] before
-//!    allocating any slab buffer (`fail-safely`).
-//! 3. When `max_in_flight <= 1` (`BulkPool` has 0 idle helpers or payload fits in one slab), runs
-//!    the unified inline [`PreDigestContext::digest_slab`] + [`SlicedLanding::part_predigested`]
-//!    loop with one recycled buffer (R8). When `max_in_flight >= 2`, pipelines up to
-//!    `max_in_flight` slabs across `BulkPool` via [`crate::bulk_pool::spawn_job`] while
-//!    overlapping `StoreOwner` disk writes and recycling returned buffers with zero `mmap` churn.
+//! 1. Before opening `SectionKind::Payload`, derives a fair per-landing budget share
+//!    ([`derived_landing_budget`]) from live `state.store.admittable()`, queries live `BulkPool`
+//!    worker availability (`batch_worker_slots`), and reserves exact worst-case slab RAM under the
+//!    shared `state.rs`-hooked [`ShardBudgetGuard`] (`parallel_read`). If `ShardBudget` cannot
+//!    admit even one [`PIECE_BYTES`] slab, falls back cleanly to plain `open.section` +
+//!    [`stream_piecewise_fallback`] without minting an unused [`PreDigestContext`].
+//! 2. When `workers >= 1` and `len > PIECE_BYTES`, pipelines `1..=workers + 1` slabs across
+//!    `BulkPool` via [`crate::bulk_pool::spawn_job`] (overlapping 1 `StoreOwner` write with all
+//!    live `BulkPool` workers, including `workers == 1` 2-core hosts and `<= slab_cap` single-slab
+//!    pushes), recycling returned buffers and yielding cooperatively via
+//!    `slates_rt::futures::others_waiting()` / `STEP_QUANTUM_CEILING_NS` so Shard 0 never faults
+//!    multiple multi-MiB slabs synchronously in one poll (R9).
+//! 3. Arms [`InFlightBatchGuard`] across all offloaded jobs with [`HelperCancelGuard`] as the LAST
+//!    field of both [`SlabTask`] and [`SlabTaskOutput`] so `Vec<u8>` and `PreDigestedSlab` always
+//!    drop strictly before `in_flight` reaches `0`; on mid-flight cancellation or error, helpers
+//!    stop between `64 KiB` chunks (`digest_slab_cancellable`) and `ShardBudget` release is
+//!    deferred until helpers settle. When `workers == 0`, `len <= PIECE_BYTES`, or all helpers are
+//!    transiently busy (`!job.is_offloaded()`), runs R9-paced [`PIECE_BYTES`] inline slabs (R8).
 
-use core::marker::PhantomData;
 use std::collections::VecDeque;
 
-use slates_mem::budget::Reservation;
-use slates_store::digest::{PreDigestContext, PreDigestedSlab};
+use slates_machine::{Derived, derived};
+use slates_store::digest::{PreDigestContext, PreDigestedSlab, predigest_slab_cap};
 use slates_store::log::SectionKind;
 use slates_store::owner::{OwnerError, SlicedLanding};
 use slates_store::staging::Identity;
 use slates_store::store::{PIECE_BYTES, StoreError};
 
 use crate::bulk_pool::JobHandle;
+use crate::vcs_store::parallel_read::{
+  BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ShardBudgetGuard,
+};
 
-/// Cancellation-safe RAII guard releasing a `ShardBudget` reservation back to its exact owning
-/// `(shard, state_generation)` once all slab buffers and in-flight handles have dropped.
-struct WriteBudgetGuard {
-  reservation: Option<Reservation>,
-  owner: Option<(u16, u64)>,
-  _local: PhantomData<*const ()>,
+/// Execution strategy selected by [`plan_slab_geometry`]: offloaded onto `BulkPool` helpers
+/// whenever `workers >= 1` and `len > PIECE_BYTES`, or R9-paced [`PIECE_BYTES`] inline slabs when
+/// `workers == 0` or `len <= PIECE_BYTES` (R8, R9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteMode {
+  Inline,
+  Offload,
 }
 
-impl Drop for WriteBudgetGuard {
-  fn drop(&mut self) {
-    let Some(reservation) = self.reservation.take() else {
-      return;
-    };
-    let Some((shard, generation)) = self.owner.take() else {
-      return;
-    };
-    if crate::state::current_generation() != Some(generation) {
-      return;
-    }
-    let mut held = Some(reservation);
-    let _ = crate::state::try_with_state(|state| {
-      if crate::state::current_generation() == Some(generation)
-        && state.shard == shard
-        && let Some(credit) = held.take()
-      {
-        state.store.budget.release(credit);
-      }
-    });
-  }
-}
-
-/// Admitted slab sizing and pipeline depth backed by a live [`WriteBudgetGuard`].
-struct SlabWritePlan {
-  guard: WriteBudgetGuard,
+/// Pure R3/R8 sizing output returned by [`plan_slab_geometry`], upholding the strict invariant
+/// `slab_memory_charge(slab_bytes) * max_in_flight == total_charge`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlabGeometry {
+  mode: WriteMode,
   slab_bytes: usize,
   max_in_flight: usize,
+  total_charge: u64,
 }
 
-impl SlabWritePlan {
-  fn into_parts(self) -> (WriteBudgetGuard, usize, usize) {
-    (self.guard, self.slab_bytes, self.max_in_flight)
+/// Admitted slab sizing and pipeline depth backed by a live `state.rs`-hooked [`ShardBudgetGuard`].
+struct SlabWritePlan {
+  guard: ShardBudgetGuard,
+  geometry: SlabGeometry,
+}
+
+/// Owned slab payload and cancel token moved into a `BulkPool` pre-digest job.
+///
+/// Field declaration order is load-bearing for `Drop`: `buffer` frees its heap memory strictly
+/// before `cancel` decrements `in_flight`.
+struct SlabTask {
+  ctx: PreDigestContext,
+  slab_offset: u64,
+  buffer: Vec<u8>,
+  cancel: HelperCancelGuard,
+}
+
+/// Output of one `BulkPool` pre-digest job returned to the coordinator shard.
+///
+/// Field declaration order is load-bearing for `Drop`: `result` (holding `PreDigestedSlab` and its
+/// `Vec<u8>`) frees its heap memory strictly before `_cancel` decrements `in_flight`.
+struct SlabTaskOutput {
+  result: Result<Option<PreDigestedSlab>, StoreError>,
+  _cancel: HelperCancelGuard,
+}
+
+impl SlabTask {
+  fn run(self) -> SlabTaskOutput {
+    let Self {
+      ctx,
+      slab_offset,
+      buffer,
+      cancel,
+    } = self;
+    let result = ctx.digest_slab_cancellable(slab_offset, buffer, || cancel.is_cancelled());
+    SlabTaskOutput {
+      result,
+      _cancel: cancel,
+    }
   }
+}
+
+/// Result of attempting to refill the offloaded pre-digest pipeline in [`enqueue_predigest_jobs`].
+enum EnqueueOutcome {
+  /// Pipeline reached `max_in_flight` or end-of-payload (`*at == len`).
+  Ready,
+  /// All `BulkPool` helpers are transiently busy while earlier slabs are already in flight: drain
+  /// the front offloaded slab before retrying offload.
+  DrainInFlight,
+  /// All `BulkPool` helpers are transiently busy/dedicated with zero slabs in flight: stream
+  /// `[start..end)` inline in R9-paced [`PIECE_BYTES`] sub-slabs to restore slab alignment.
+  RunPacedInline { start: u64, end: u64 },
 }
 
 /// Streams a Git push's `SectionKind::Payload` (`(identity, len)` in the origin shard's content
 /// store) into `open` via multi-MiB [`PreDigestedSlab`]s pre-digested across `BulkPool` helpers
-/// (falling back inline when `BulkPool` has 0 helpers or `len <= slab_bytes`, R8; falling back to
-/// single-piece `open.part` only when `ShardBudget` cannot admit even one [`PIECE_BYTES`] slab).
+/// (falling back to R9-paced [`PIECE_BYTES`] inline slabs when `BulkPool` has 0 live helpers,
+/// `len <= PIECE_BYTES`, or all helpers are busy; falling back to plain `open.section` +
+/// [`stream_piecewise_fallback`] only when `ShardBudget` cannot admit even one [`PIECE_BYTES`]
+/// slab).
 pub(super) async fn land_payload_parallel(
   open: &mut SlicedLanding,
   pack: (slates_vcs::ContentId, u64),
@@ -89,10 +128,12 @@ pub(super) async fn land_payload_parallel(
     open.section(SectionKind::Payload, 0).await?;
     return Ok(());
   }
-  let ctx = open.section_predigest(SectionKind::Payload, len).await?;
-  let Some(plan) = acquire_write_plan(&ctx, len) else {
+  let slab_cap = predigest_slab_cap().get();
+  let Some(plan) = acquire_write_plan(slab_cap, len) else {
+    open.section(SectionKind::Payload, len).await?;
     return stream_piecewise_fallback(open, (identity, len)).await;
   };
+  let ctx = open.section_predigest(SectionKind::Payload, len).await?;
   stream_predigested_slabs(open, ctx, (identity, len), plan).await
 }
 
@@ -106,13 +147,52 @@ fn slab_memory_charge(slab_bytes: usize) -> Option<u64> {
   payload.checked_add(digests)
 }
 
+/// Derived fair per-landing byte share of `admittable` `ShardBudget`: claims at most
+/// `admittable / bulk_pool::INBOX_SLOTS` (half of free headroom) so concurrent pushes never starve
+/// peers into uncharged piecewise fallback, falling back to `admittable` only when free headroom is
+/// below two [`PIECE_BYTES`] slabs so a lone push can still admit one slab (R3).
+fn derived_landing_budget(admittable: u64) -> Derived<u64> {
+  derived!(
+    {
+      let divisor = u64::try_from(crate::bulk_pool::INBOX_SLOTS)
+        .unwrap_or(1)
+        .max(1);
+      let share = admittable.checked_div(divisor).unwrap_or(0);
+      let min_slab = slab_memory_charge(PIECE_BYTES).unwrap_or(u64::MAX);
+      if share >= min_slab { share } else { admittable }
+    },
+    "admittable / bulk_pool::INBOX_SLOTS when >= slab_memory_charge(PIECE_BYTES), else admittable",
+    [
+      "state.store.admittable",
+      "bulk_pool::INBOX_SLOTS",
+      "slates_store::store::PIECE_BYTES",
+    ]
+  )
+}
+
+/// Derived maximum concurrent in-flight pre-digested slabs for `workers` live `BulkPool` helpers:
+/// `1` when `workers == 0` (inline), else `workers + 1` (one slab writing on `StoreOwner`
+/// overlapped with `workers` slabs digesting on `BulkPool`, strictly `<= workers * INBOX_SLOTS`
+/// for all `workers >= 1`; R3).
+fn derived_pipeline_depth(workers: usize) -> Derived<usize> {
+  derived!(
+    if workers == 0 {
+      1
+    } else {
+      workers.saturating_add(1)
+    },
+    "1 when workers == 0 (inline), else workers + 1 (StoreOwner + BulkPool overlap <= workers * INBOX_SLOTS)",
+    ["bulk_pool::batch_worker_slots", "bulk_pool::INBOX_SLOTS"]
+  )
+}
+
 /// Largest power-of-two [`PIECE_BYTES`]-aligned slab length `<= cap` whose [`slab_memory_charge`]
-/// fits within `admittable`, or `None` if not even one [`PIECE_BYTES`] slab fits.
-fn fit_slab_bytes(cap: usize, admittable: u64) -> Option<usize> {
+/// fits within `budget`, or `None` if not even one [`PIECE_BYTES`] slab fits.
+fn fit_slab_bytes(cap: usize, budget: u64) -> Option<usize> {
   let mut size = cap;
   while size >= PIECE_BYTES {
     if let Some(charge) = slab_memory_charge(size)
-      && charge <= admittable
+      && charge <= budget
     {
       return Some(size);
     }
@@ -121,68 +201,108 @@ fn fit_slab_bytes(cap: usize, admittable: u64) -> Option<usize> {
   None
 }
 
-/// Reserves `ShardBudget` room for a derived `(slab_bytes, max_in_flight)` plan bounded by
-/// `ctx.slab_cap()`, live `BulkPool` workers, and `state.store.admittable()`.
-fn acquire_write_plan(ctx: &PreDigestContext, len: u64) -> Option<SlabWritePlan> {
+/// Reserves `ShardBudget` room under a shared `state.rs`-hooked [`ShardBudgetGuard`] for a derived
+/// [`SlabGeometry`] bounded by `slab_cap`, live `BulkPool` workers, and fair `admittable` headroom.
+fn acquire_write_plan(slab_cap: usize, len: u64) -> Option<SlabWritePlan> {
   let workers = crate::bulk_pool::batch_worker_slots();
   crate::state::with_state(|state| {
-    let generation = crate::state::current_generation()?;
+    let owner = crate::state::current_owner()?;
     let admittable = state.store.admittable();
-    let (slab_bytes, max_in_flight, total_charge) =
-      plan_slab_geometry(ctx.slab_cap(), len, workers, admittable)?;
-    let reservation = state.store.reserve(total_charge).ok()?;
+    let geometry = plan_slab_geometry(slab_cap, len, workers, admittable)?;
+    let reservation = state.store.reserve(geometry.total_charge).ok()?;
     Some(SlabWritePlan {
-      guard: WriteBudgetGuard {
-        reservation: Some(reservation),
-        owner: Some((state.shard, generation)),
-        _local: PhantomData,
-      },
-      slab_bytes,
-      max_in_flight,
+      guard: ShardBudgetGuard::from_reservation(owner, reservation),
+      geometry,
     })
   })
   .flatten()
 }
 
-/// Pure R3/R8 slab-size and concurrency sizing: shrinks `slab_bytes` to fit `admittable`, uses a
-/// single inline slab when `workers == 0` or `len <= slab_bytes`, and otherwise caps
-/// `max_in_flight` by `min(workers, total_slabs, admittable / slab_charge)`.
+/// Pure R3/R8/R9 slab-size, concurrency, and execution-mode sizing bounded by a fair share of
+/// `admittable`:
+/// - Uses R9-paced [`WriteMode::Inline`] capped at [`PIECE_BYTES`] when `workers == 0` or
+///   `len <= PIECE_BYTES`.
+/// - Uses [`WriteMode::Offload`] whenever `workers >= 1` and `len > PIECE_BYTES`, offloading
+///   `<= cap` single-slab payloads with exact `slab_bytes == len` and allowing pipeline depth
+///   `<= workers + 1` (so `workers == 1` overlaps 1 helper with `StoreOwner` on `total_slabs >= 2`).
 fn plan_slab_geometry(
   cap: usize,
   len: u64,
   workers: usize,
   admittable: u64,
-) -> Option<(usize, usize, u64)> {
+) -> Option<SlabGeometry> {
   if len == 0 {
     return None;
   }
+  let fair_budget = derived_landing_budget(admittable).get();
+  let piece_u64 = u64::try_from(PIECE_BYTES).ok()?;
+  if workers == 0 || len <= piece_u64 {
+    let slab_bytes = usize::try_from(len.min(piece_u64)).ok()?.min(cap);
+    let total_charge = slab_memory_charge(slab_bytes)?;
+    return (total_charge <= fair_budget).then_some(SlabGeometry {
+      mode: WriteMode::Inline,
+      slab_bytes,
+      max_in_flight: 1,
+      total_charge,
+    });
+  }
+  plan_offload_geometry(cap, len, workers, fair_budget)
+}
+
+/// Sizes an offloaded (`workers >= 1 && len > PIECE_BYTES`) multi-slab or single-slab plan against
+/// `fair_budget`, upholding `slab_memory_charge(slab_bytes) * max_in_flight == total_charge`.
+fn plan_offload_geometry(
+  cap: usize,
+  len: u64,
+  workers: usize,
+  fair_budget: u64,
+) -> Option<SlabGeometry> {
   let cap_u64 = u64::try_from(cap).ok()?;
   if len <= cap_u64 {
     let single = usize::try_from(len).ok()?;
     let charge = slab_memory_charge(single)?;
-    if charge <= admittable {
-      return Some((cap, 1, charge));
+    if charge <= fair_budget {
+      return Some(SlabGeometry {
+        mode: WriteMode::Offload,
+        slab_bytes: single,
+        max_in_flight: 1,
+        total_charge: charge,
+      });
     }
   }
-  let slab_bytes = fit_slab_bytes(cap, admittable)?;
+  let slab_bytes = fit_slab_bytes(cap, fair_budget)?;
   let slab_u64 = u64::try_from(slab_bytes).ok()?;
   let one_charge = slab_memory_charge(slab_bytes)?;
   let total_slabs = usize::try_from(len.div_ceil(slab_u64)).unwrap_or(usize::MAX);
-  let desired = if workers == 0 || total_slabs <= 1 {
-    1
-  } else {
-    workers.min(total_slabs)
-  };
-  let by_budget = usize::try_from(admittable.checked_div(one_charge)?).unwrap_or(usize::MAX);
+  let desired = derived_pipeline_depth(workers)
+    .get()
+    .min(total_slabs)
+    .max(1);
+  let by_budget = usize::try_from(fair_budget.checked_div(one_charge)?).unwrap_or(usize::MAX);
   let max_in_flight = desired.min(by_budget).max(1);
   let total_charge = one_charge.checked_mul(u64::try_from(max_in_flight).ok()?)?;
-  Some((slab_bytes, max_in_flight, total_charge))
+  Some(SlabGeometry {
+    mode: WriteMode::Offload,
+    slab_bytes,
+    max_in_flight,
+    total_charge,
+  })
 }
 
 /// Computes the byte length of the next slab starting at `at` (strictly `1..=slab_bytes_u64`).
 fn next_slab_len(len: u64, at: u64, slab_bytes_u64: u64) -> Result<usize, OwnerError> {
   let remaining = len.saturating_sub(at);
   usize::try_from(remaining.min(slab_bytes_u64)).map_err(|_| OwnerError::Store(StoreError::BadRow))
+}
+
+/// Yields cooperatively on the shard when a sibling task is waiting or elapsed work reached
+/// `STEP_QUANTUM_CEILING_NS`, then resets `*step_start` (R9).
+async fn yield_if_quantum_spent(step_start: &mut u64) {
+  let elapsed = slates_rt::futures::now_ns().saturating_sub(*step_start);
+  if slates_rt::futures::others_waiting() || elapsed >= crate::config::STEP_QUANTUM_CEILING_NS {
+    slates_rt::futures::yield_now().await;
+    *step_start = slates_rt::futures::now_ns();
+  }
 }
 
 /// Fills `buffer` with exact `take` bytes starting at `*at` from the origin shard's content store
@@ -228,98 +348,201 @@ fn fill_landing_slab(
   Ok(())
 }
 
-/// Streams slabs inline (`max_in_flight == 1`, R8 fallback) reusing one buffer across slabs.
-async fn stream_inline_slabs(
+/// Streams `[start..end)` inline in R9-paced [`PIECE_BYTES`] (`64 KiB`) slabs, yielding between
+/// slabs whenever `others_waiting()` or elapsed time reaches `STEP_QUANTUM_CEILING_NS`, reusing
+/// `*buffer` across every sub-slab.
+async fn stream_inline_range(
   open: &mut SlicedLanding,
   ctx: PreDigestContext,
   pack: (slates_vcs::ContentId, u64),
-  slab_bytes_u64: u64,
-  recorded_cap: &mut u64,
+  (start, end): (u64, u64),
+  (buffer, recorded_cap): (&mut Vec<u8>, &mut u64),
 ) -> Result<(), OwnerError> {
-  let len = pack.1;
-  let mut at = 0u64;
-  let mut buffer = Vec::new();
-  while at < len {
+  let piece_u64 = u64::try_from(PIECE_BYTES).unwrap_or(u64::MAX);
+  let mut at = start;
+  let mut step_start = slates_rt::futures::now_ns();
+  while at < end {
+    if at > start {
+      yield_if_quantum_spent(&mut step_start).await;
+    }
     let slab_offset = at;
-    let take = next_slab_len(len, at, slab_bytes_u64)?;
-    fill_landing_slab(pack, &mut at, take, &mut buffer, recorded_cap)?;
+    let take = next_slab_len(end, at, piece_u64)?;
+    fill_landing_slab(pack, &mut at, take, buffer, recorded_cap)?;
+    let owned = core::mem::take(buffer);
     let slab = ctx
-      .digest_slab(slab_offset, buffer)
+      .digest_slab(slab_offset, owned)
       .map_err(OwnerError::Store)?;
-    buffer = open.part_predigested(slab).await?;
+    *buffer = open.part_predigested(slab).await?;
   }
   Ok(())
 }
 
-/// Fills `in_flight` up to `max_in_flight` by reading slabs from the origin shard's content store
-/// and dispatching [`PreDigestContext::digest_slab`] onto `BulkPool` helpers.
-fn enqueue_predigest_jobs(
+/// Fills and attempts to offload the next slab onto `BulkPool`, returning `Ok(None)` when
+/// offloaded into `in_flight` or `Ok(Some(outcome))` when helpers are transiently busy/dedicated.
+fn try_dispatch_next_slab(
+  ctx: PreDigestContext,
+  pack: (slates_vcs::ContentId, u64),
+  slab_bytes_u64: u64,
+  (at, recorded_cap): (&mut u64, &mut u64),
+  in_flight_guard: &InFlightBatchGuard,
+  (recycled, in_flight): (&mut Vec<Vec<u8>>, &mut VecDeque<JobHandle<SlabTaskOutput>>),
+) -> Result<Option<EnqueueOutcome>, OwnerError> {
+  let slab_offset = *at;
+  let take = next_slab_len(pack.1, slab_offset, slab_bytes_u64)?;
+  let mut buffer = recycled.pop().unwrap_or_default();
+  fill_landing_slab(pack, at, take, &mut buffer, recorded_cap)?;
+  let cancel = in_flight_guard
+    .spawn_guard()
+    .ok_or(OwnerError::Store(StoreError::BadRow))?;
+  let task = SlabTask {
+    ctx,
+    slab_offset,
+    buffer,
+    cancel,
+  };
+  let job = crate::bulk_pool::spawn_job(move || task.run());
+  if job.is_offloaded() {
+    in_flight.push_back(job);
+    return Ok(None);
+  }
+  // Helpers are transiently saturated/dedicated: drop the unrun inline closure (freeing its
+  // buffer and cancel token) and rewind the cursor instead of running an unpaced multi-MiB hash.
+  drop(job);
+  *at = slab_offset;
+  if !in_flight.is_empty() {
+    return Ok(Some(EnqueueOutcome::DrainInFlight));
+  }
+  let take_u64 = u64::try_from(take).unwrap_or(u64::MAX);
+  Ok(Some(EnqueueOutcome::RunPacedInline {
+    start: slab_offset,
+    end: slab_offset.saturating_add(take_u64),
+  }))
+}
+
+/// Refills `in_flight` up to `max_in_flight` by reading slabs from the origin shard's content
+/// store and dispatching [`SlabTask`] onto `BulkPool` helpers, yielding cooperatively on
+/// `others_waiting()` / `STEP_QUANTUM_CEILING_NS` so Shard 0 never faults multiple multi-MiB slabs
+/// synchronously in a single poll (R9).
+async fn enqueue_predigest_jobs(
   ctx: PreDigestContext,
   pack: (slates_vcs::ContentId, u64),
   (slab_bytes_u64, max_in_flight): (u64, usize),
   (at, recorded_cap): (&mut u64, &mut u64),
-  (recycled, in_flight): (
-    &mut Vec<Vec<u8>>,
-    &mut VecDeque<JobHandle<Result<PreDigestedSlab, StoreError>>>,
-  ),
-) -> Result<(), OwnerError> {
+  in_flight_guard: &InFlightBatchGuard,
+  (recycled, in_flight): (&mut Vec<Vec<u8>>, &mut VecDeque<JobHandle<SlabTaskOutput>>),
+) -> Result<EnqueueOutcome, OwnerError> {
   let len = pack.1;
+  let mut step_start = slates_rt::futures::now_ns();
   while *at < len && in_flight.len() < max_in_flight {
-    let slab_offset = *at;
-    let take = next_slab_len(len, slab_offset, slab_bytes_u64)?;
-    let mut buffer = recycled.pop().unwrap_or_default();
-    fill_landing_slab(pack, at, take, &mut buffer, recorded_cap)?;
-    in_flight.push_back(crate::bulk_pool::spawn_job(move || {
-      ctx.digest_slab(slab_offset, buffer)
-    }));
+    if !in_flight.is_empty() {
+      yield_if_quantum_spent(&mut step_start).await;
+    }
+    if let Some(outcome) = try_dispatch_next_slab(
+      ctx,
+      pack,
+      slab_bytes_u64,
+      (at, recorded_cap),
+      in_flight_guard,
+      (recycled, in_flight),
+    )? {
+      return Ok(outcome);
+    }
+    if slates_rt::futures::others_waiting() {
+      slates_rt::futures::yield_now().await;
+      step_start = slates_rt::futures::now_ns();
+    }
+  }
+  Ok(EnqueueOutcome::Ready)
+}
+
+/// Joins the oldest offloaded slab job, writes it through `open.part_predigested`, and returns its
+/// cleared buffer into `recycled`.
+async fn drain_one_in_flight(
+  open: &mut SlicedLanding,
+  in_flight: &mut VecDeque<JobHandle<SlabTaskOutput>>,
+  recycled: &mut Vec<Vec<u8>>,
+  max_in_flight: usize,
+) -> Result<(), OwnerError> {
+  let Some(job) = in_flight.pop_front() else {
+    return Ok(());
+  };
+  let SlabTaskOutput { result, _cancel } = job.join().await.ok_or(OwnerError::Gone)?;
+  drop(_cancel);
+  let slab = result.map_err(OwnerError::Store)?.ok_or(OwnerError::Gone)?;
+  let returned = open.part_predigested(slab).await?;
+  if recycled.len() < max_in_flight {
+    recycled.push(returned);
   }
   Ok(())
 }
 
-/// Pipelines up to `max_in_flight` slabs across `BulkPool` helpers while overlapping `StoreOwner`
-/// writes and recycling returned buffers. `_budget_guard` is bound first so buffers and handles
-/// always drop before releasing `ShardBudget` credit.
+/// Pipelines slabs across `BulkPool` helpers (or runs R9-paced inline slabs when `WriteMode::Inline`),
+/// overlapping `StoreOwner` disk writes and recycling returned buffers. The budget/cancellation
+/// guard is declared strictly BEFORE `recycled` and `in_flight` so buffers and job handles always
+/// drop first and cancellation defers `ShardBudget` release until all `BulkPool` helpers settle.
 async fn stream_predigested_slabs(
   open: &mut SlicedLanding,
   ctx: PreDigestContext,
   pack: (slates_vcs::ContentId, u64),
   plan: SlabWritePlan,
 ) -> Result<(), OwnerError> {
-  let (_budget_guard, slab_bytes, max_in_flight) = plan.into_parts();
-  let slab_bytes_u64 = u64::try_from(slab_bytes).unwrap_or(u64::MAX);
+  let SlabWritePlan { guard, geometry } = plan;
   let mut recorded_cap = 0u64;
-  if max_in_flight <= 1 {
-    return stream_inline_slabs(open, ctx, pack, slab_bytes_u64, &mut recorded_cap).await;
+  if geometry.mode == WriteMode::Inline {
+    let _budget_guard = guard;
+    let mut buffer = Vec::new();
+    return stream_inline_range(
+      open,
+      ctx,
+      pack,
+      (0, pack.1),
+      (&mut buffer, &mut recorded_cap),
+    )
+    .await;
   }
+  let cancel_handle = BatchCancelHandle::new()
+    .map_err(|_| OwnerError::Store(StoreError::Sizing("parallel write cancel slots exhausted")))?;
+  let in_flight_guard = InFlightBatchGuard::new(guard, cancel_handle);
+  let slab_bytes_u64 = u64::try_from(geometry.slab_bytes).unwrap_or(u64::MAX);
+  let max_in_flight = geometry.max_in_flight;
   let len = pack.1;
   let mut at = 0u64;
   let mut recycled: Vec<Vec<u8>> = Vec::new();
-  let mut in_flight: VecDeque<JobHandle<Result<PreDigestedSlab, StoreError>>> = VecDeque::new();
+  let mut in_flight: VecDeque<JobHandle<SlabTaskOutput>> = VecDeque::new();
   while at < len || !in_flight.is_empty() {
-    enqueue_predigest_jobs(
+    match enqueue_predigest_jobs(
       ctx,
       pack,
       (slab_bytes_u64, max_in_flight),
       (&mut at, &mut recorded_cap),
+      &in_flight_guard,
       (&mut recycled, &mut in_flight),
-    )?;
-    if let Some(job) = in_flight.pop_front() {
-      let slab = job
-        .join()
-        .await
-        .ok_or(OwnerError::Gone)?
-        .map_err(OwnerError::Store)?;
-      let returned = open.part_predigested(slab).await?;
-      if recycled.len() < max_in_flight {
-        recycled.push(returned);
+    )
+    .await?
+    {
+      EnqueueOutcome::Ready | EnqueueOutcome::DrainInFlight => {
+        drain_one_in_flight(open, &mut in_flight, &mut recycled, max_in_flight).await?;
+      }
+      EnqueueOutcome::RunPacedInline { start, end } => {
+        let mut buf = recycled.pop().unwrap_or_default();
+        stream_inline_range(open, ctx, pack, (start, end), (&mut buf, &mut recorded_cap)).await?;
+        at = end;
+        if recycled.len() < max_in_flight {
+          recycled.push(buf);
+        }
       }
     }
   }
+  drop(in_flight);
+  drop(recycled);
+  let _budget_guard = in_flight_guard
+    .disarm()
+    .map_err(|_| OwnerError::Store(StoreError::BadRow))?;
   Ok(())
 }
 
 /// Tight-budget fallback when `ShardBudget` cannot admit even one [`PIECE_BYTES`] reservation:
-/// streams one reused [`PIECE_BYTES`] buffer via [`SlicedLanding::part`] on the open section.
+/// streams one reused [`PIECE_BYTES`] buffer via [`SlicedLanding::part`] on a plain section.
 async fn stream_piecewise_fallback(
   open: &mut SlicedLanding,
   pack: (slates_vcs::ContentId, u64),
@@ -340,43 +563,80 @@ mod tests {
   use super::*;
   use slates_store::digest::predigest_slab_cap;
 
-  /// Do: size slab geometry across zero-worker, single-slab, multi-slab, and tight-budget inputs.
-  /// Expect: R8 inline (`max_in_flight == 1`) when `workers == 0` or `len <= cap`, bounded
-  /// parallel `max_in_flight <= min(workers, total_slabs, admittable / charge)`, shrinking
-  /// `slab_bytes` cleanly to power-of-two `PIECE_BYTES` multiples under tight budget, and `None`
-  /// when not even one `PIECE_BYTES` slab fits.
+  fn assert_charge_invariant(geom: SlabGeometry) {
+    let one = slab_memory_charge(geom.slab_bytes).unwrap();
+    let expected = one * u64::try_from(geom.max_in_flight).unwrap();
+    assert_eq!(
+      geom.total_charge, expected,
+      "charge invariant failed for {geom:?}"
+    );
+  }
+
+  /// Do: size slab geometry across quantum-sized payloads, single-slab `<= cap` payloads, 2-core
+  /// (`workers == 1`), multi-worker, zero-worker (R8), fair-share concurrency, and tight budgets.
+  /// Expect: exact `slab_memory_charge(slab_bytes) * max_in_flight == total_charge`, `BulkPool`
+  /// offload for `workers >= 1 && len > PIECE_BYTES`, `max_in_flight == 2` when `workers == 1` and
+  /// `total_slabs >= 2`, R9 `PIECE_BYTES`-capped inline on `workers == 0`, fair budget share
+  /// leaving room for concurrent peers, and `None` below one `PIECE_BYTES` slab.
   #[test]
   fn slab_geometry_obeys_workers_payload_size_and_budget() {
     let cap = predigest_slab_cap().get();
     let cap_u64 = u64::try_from(cap).unwrap();
     let plenty = cap_u64 * 64;
 
-    // Single-slab payload uses 1 inline slab regardless of worker count.
-    let (slab, inflight, charge) = plan_slab_geometry(cap, 12_345, 16, plenty).unwrap();
-    assert_eq!(slab, cap);
-    assert_eq!(inflight, 1);
-    assert!(charge >= 12_345 && charge < cap_u64);
+    // <= PIECE_BYTES payload runs inline without BulkPool hop, exact charge.
+    let small = plan_slab_geometry(cap, 12_345, 16, plenty).unwrap();
+    assert_eq!(small.mode, WriteMode::Inline);
+    assert_eq!(small.slab_bytes, 12_345);
+    assert_eq!(small.max_in_flight, 1);
+    assert_charge_invariant(small);
 
-    // Zero workers (R8 fallback) keeps max_in_flight == 1 even on multi-slab payloads.
-    let (slab, inflight, _) = plan_slab_geometry(cap, cap_u64 * 5, 0, plenty).unwrap();
-    assert_eq!(slab, cap);
-    assert_eq!(inflight, 1);
+    // PIECE_BYTES < len <= cap offloads to BulkPool with exact `slab_bytes == len` (not `cap`).
+    let single_len = PIECE_BYTES * 3 + 777;
+    let single = plan_slab_geometry(cap, u64::try_from(single_len).unwrap(), 1, plenty).unwrap();
+    assert_eq!(single.mode, WriteMode::Offload);
+    assert_eq!(single.slab_bytes, single_len);
+    assert_eq!(single.max_in_flight, 1);
+    assert_charge_invariant(single);
 
-    // Parallel workers cap at min(workers, total_slabs).
-    let (slab, inflight, _) = plan_slab_geometry(cap, cap_u64 * 3 + 17, 13, plenty).unwrap();
-    assert_eq!(slab, cap);
-    assert_eq!(inflight, 4);
+    // 2-core (`workers == 1`) with >= 2 slabs gets `max_in_flight == 2` (overlapping 1 helper + StoreOwner).
+    let two_core = plan_slab_geometry(cap, cap_u64 * 3, 1, plenty).unwrap();
+    assert_eq!(two_core.mode, WriteMode::Offload);
+    assert_eq!(two_core.slab_bytes, cap);
+    assert_eq!(two_core.max_in_flight, 2);
+    assert_charge_invariant(two_core);
 
-    let (slab, inflight, _) = plan_slab_geometry(cap, cap_u64 * 20, 8, plenty).unwrap();
-    assert_eq!(slab, cap);
-    assert_eq!(inflight, 8);
+    // Zero workers (R8 inline) caps inline slab to PIECE_BYTES (R9 quantum slice).
+    let r8 = plan_slab_geometry(cap, cap_u64 * 5, 0, plenty).unwrap();
+    assert_eq!(r8.mode, WriteMode::Inline);
+    assert_eq!(r8.slab_bytes, PIECE_BYTES);
+    assert_eq!(r8.max_in_flight, 1);
+    assert_charge_invariant(r8);
+
+    // Multi-worker caps at min(workers + 1, total_slabs) and fair share of admittable.
+    let multi = plan_slab_geometry(cap, cap_u64 * 3 + 17, 13, plenty).unwrap();
+    assert_eq!(multi.mode, WriteMode::Offload);
+    assert_eq!(multi.slab_bytes, cap);
+    assert_eq!(multi.max_in_flight, 4);
+    assert_charge_invariant(multi);
+
+    // Fair share: one push claims <= admittable / 2 when half fits >= 1 PIECE_BYTES slab.
+    let shared_room = cap_u64 * 8;
+    let peer_a = plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room).unwrap();
+    assert!(peer_a.total_charge <= shared_room / 2);
+    assert_charge_invariant(peer_a);
+    let peer_b =
+      plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room - peer_a.total_charge).unwrap();
+    assert_eq!(peer_b.mode, WriteMode::Offload);
+    assert_charge_invariant(peer_b);
 
     // Tight budget shrinks slab_bytes down to a power-of-two PIECE_BYTES multiple.
-    let tight = u64::try_from(PIECE_BYTES * 3).unwrap();
-    let (slab, inflight, charge) = plan_slab_geometry(cap, cap_u64 * 4, 8, tight).unwrap();
-    assert!(slab >= PIECE_BYTES && slab.is_power_of_two());
-    assert!(charge <= tight);
-    assert!(inflight >= 1);
+    let tight = u64::try_from(PIECE_BYTES * 5).unwrap();
+    let shrunk = plan_slab_geometry(cap, cap_u64 * 4, 8, tight).unwrap();
+    assert_eq!(shrunk.mode, WriteMode::Offload);
+    assert!(shrunk.slab_bytes >= PIECE_BYTES && shrunk.slab_bytes.is_power_of_two());
+    assert!(shrunk.total_charge <= tight);
+    assert_charge_invariant(shrunk);
 
     // Below one PIECE_BYTES slab returns None so caller falls back cleanly to piecewise `part`.
     assert!(plan_slab_geometry(cap, cap_u64 * 2, 8, 1024).is_none());

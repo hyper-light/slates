@@ -40,8 +40,9 @@ use crate::store::{PIECE_BYTES, StoreError, keyed_block_tag};
 const CHUNK_LEN_U64: u64 = 1024;
 
 /// Format: maximum BLAKE3 chaining-value stack depth for any input `< 2^64` bytes
-/// (`64 - log2(1024) = 54`, BLAKE3 paper §2.1).
-const MAX_CV_STACK_DEPTH: usize = 54;
+/// (`64 - log2(1024) + 1 = 55`, matching `blake3` `MAX_DEPTH + 1` with lazy equal-pair collapsing;
+/// BLAKE3 paper §2.1).
+const MAX_CV_STACK_DEPTH: usize = 55;
 
 /// Derived: double-buffer handoff factor matching `BulkPool` / `StoreOwner` overlap (one slab
 /// writing to disk on `StoreOwner` while its successor pre-digests off-owner; R3).
@@ -114,11 +115,14 @@ pub(crate) const fn is_predigestable(kind: SectionKind) -> bool {
 /// for one active keyed section opened through [`crate::store::Store::landing_section_predigest`]
 /// or [`crate::owner::SlicedLanding::section_predigest`].
 ///
-/// `Debug` redacts the store's per-store `seal` key (`no-leaked-secrets`).
+/// Carries a monotonic per-section token (never reset on landing abandonment) so a slab digested
+/// for an abandoned landing can never match a subsequent landing opened at the exact same log
+/// offset, and `Debug` redacts the store's per-store `seal` key (`no-leaked-secrets`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PreDigestContext {
   section_offset: u64,
   section_len: u64,
+  section_token: u64,
   kind: SectionKind,
   seal: Seal,
   slab_cap: usize,
@@ -138,6 +142,7 @@ impl fmt::Debug for PreDigestContext {
     f.debug_struct("PreDigestContext")
       .field("section_offset", &self.section_offset)
       .field("section_len", &self.section_len)
+      .field("section_token", &self.section_token)
       .field("kind", &self.kind)
       .field("slab_cap", &self.slab_cap)
       .field("seal", &RedactedSeal)
@@ -152,6 +157,7 @@ impl PreDigestContext {
     section_len: u64,
     kind: SectionKind,
     seal: [u8; SEAL_BYTES],
+    section_token: u64,
   ) -> Result<Self, StoreError> {
     if !is_predigestable(kind) {
       return Err(StoreError::Log(LogError::OutOfOrder(
@@ -162,6 +168,7 @@ impl PreDigestContext {
     Ok(Self {
       section_offset,
       section_len,
+      section_token,
       kind,
       seal: Seal(seal),
       slab_cap,
@@ -193,9 +200,8 @@ impl PreDigestContext {
   }
 
   /// Pre-digests `bytes` covering `[slab_offset, slab_offset + bytes.len())` of this section off
-  /// `StoreOwner` (safe to run concurrently across `BulkPool` helpers): computes the plain BLAKE3
-  /// subtree chaining value(s) (or whole root hash), aligned per-[`PIECE_BYTES`] keyed BLAKE3
-  /// `B`-row digests, and payload CRC-32C, returning an immutable [`PreDigestedSlab`].
+  /// `StoreOwner` in ONE L1D-hot [`PIECE_BYTES`] chunk pass (fusing plain BLAKE3, per-[`PIECE_BYTES`]
+  /// keyed BLAKE3 `B`-row digests, and CRC-32C), returning an immutable [`PreDigestedSlab`].
   ///
   /// # Errors
   /// - [`StoreError::Sizing`] when `bytes.len() > self.slab_cap()` or memory reservation fails.
@@ -207,21 +213,54 @@ impl PreDigestContext {
     slab_offset: u64,
     bytes: Vec<u8>,
   ) -> Result<PreDigestedSlab, StoreError> {
+    match self.digest_slab_cancellable(slab_offset, bytes, || false)? {
+      Some(slab) => Ok(slab),
+      None => Err(StoreError::Log(LogError::OutOfOrder(
+        "pre-digested slab cancelled",
+      ))),
+    }
+  }
+
+  /// Cooperatively cancellable single-pass L1D-hot variant of [`Self::digest_slab`]: polls
+  /// `is_cancelled` before starting and before every [`PIECE_BYTES`] (`64 KiB`) chunk, dropping
+  /// `bytes` immediately and returning `Ok(None)` when cancelled so off-owner helpers stop work
+  /// promptly on coordinator cancellation.
+  ///
+  /// # Errors
+  /// Same validation and sizing refusals as [`Self::digest_slab`].
+  pub fn digest_slab_cancellable(
+    self,
+    slab_offset: u64,
+    bytes: Vec<u8>,
+    mut is_cancelled: impl FnMut() -> bool,
+  ) -> Result<Option<PreDigestedSlab>, StoreError> {
     let (_, is_final) = validate_slab_geometry(&self, slab_offset, bytes.len())?;
-    let plain = compute_plain_digest(slab_offset, &bytes, is_final)?;
-    let blocks = compute_block_digests(&self, slab_offset, &bytes, is_final)?;
-    let crc32c = mantle_crc::crc32c(&bytes);
-    Ok(PreDigestedSlab {
+    if is_cancelled() {
+      return Ok(None);
+    }
+    let mut plain_state = FusedPlainState::new(slab_offset, bytes.len(), is_final)?;
+    let mut block_state = FusedBlockState::new(&self, slab_offset, bytes.len(), is_final)?;
+    let mut crc32c = 0u32;
+    for (chunk_idx, chunk) in bytes.chunks(PIECE_BYTES).enumerate() {
+      if is_cancelled() {
+        return Ok(None);
+      }
+      plain_state.update_chunk(chunk)?;
+      block_state.update_chunk(&self, chunk_idx, chunk)?;
+      crc32c = mantle_crc::crc32c_extend(crc32c, chunk);
+    }
+    Ok(Some(PreDigestedSlab {
       section_offset: self.section_offset,
       section_len: self.section_len,
+      section_token: self.section_token,
       kind: self.kind,
       seal: self.seal,
       slab_offset,
       bytes,
-      plain,
-      blocks,
+      plain: plain_state.finish(),
+      blocks: block_state.finish(),
       crc32c,
-    })
+    }))
   }
 }
 
@@ -258,11 +297,13 @@ pub(crate) enum PrecomputedBlocks {
 
 /// Immutable section slab pre-digested off-owner against a [`PreDigestContext`].
 ///
-/// Constructible exclusively via [`PreDigestContext::digest_slab`] so callers cannot forge
-/// mismatched `(bytes, plain, blocks, crc32c)` metadata (`check-your-boundaries`).
+/// Constructible exclusively via [`PreDigestContext::digest_slab`] or
+/// [`PreDigestContext::digest_slab_cancellable`] so callers cannot forge mismatched
+/// `(bytes, plain, blocks, crc32c)` metadata (`check-your-boundaries`).
 pub struct PreDigestedSlab {
   section_offset: u64,
   section_len: u64,
+  section_token: u64,
   kind: SectionKind,
   seal: Seal,
   slab_offset: u64,
@@ -277,6 +318,7 @@ impl fmt::Debug for PreDigestedSlab {
     f.debug_struct("PreDigestedSlab")
       .field("section_offset", &self.section_offset)
       .field("section_len", &self.section_len)
+      .field("section_token", &self.section_token)
       .field("kind", &self.kind)
       .field("slab_offset", &self.slab_offset)
       .field("len", &self.bytes.len())
@@ -317,6 +359,10 @@ impl PreDigestedSlab {
 
   pub(crate) const fn section_len(&self) -> u64 {
     self.section_len
+  }
+
+  pub(crate) const fn section_token(&self) -> u64 {
+    self.section_token
   }
 
   pub(crate) const fn kind(&self) -> SectionKind {
@@ -396,53 +442,127 @@ fn validate_interior_slab(slab_offset: u64, len: usize, len_u64: u64) -> Result<
   Ok(())
 }
 
-/// Computes the plain BLAKE3 contribution for a validated slab.
-fn compute_plain_digest(
-  slab_offset: u64,
-  bytes: &[u8],
-  is_final: bool,
-) -> Result<PlainDigest, StoreError> {
-  if slab_offset == 0 && is_final {
-    return Ok(PlainDigest::WholeRoot(*blake3::hash(bytes).as_bytes()));
-  }
-  if !is_final {
-    let level = subtree_level(bytes.len())?;
-    let cv = hash_aligned_subtree_cv(slab_offset, bytes)?;
-    return Ok(PlainDigest::Subtrees {
-      complete: vec![(cv, level)],
-      tail_cv: None,
-    });
-  }
-  decompose_final_tail(slab_offset, bytes)
+/// Streaming plain-BLAKE3 accumulator driven in L1D-hot [`PIECE_BYTES`] chunks alongside
+/// `keyed_block_tag` and `mantle_crc::crc32c_extend` inside
+/// [`PreDigestContext::digest_slab_cancellable`] (`relentless-ceiling`).
+enum FusedPlainState {
+  /// Whole section `[0..section_len]` (`slab_offset == 0 && is_final`).
+  Whole(blake3::Hasher),
+  /// Aligned power-of-two interior slab (`!is_final`): streams `PIECE_BYTES` chunks into one
+  /// offset-pinned `blake3::Hasher` and emits a single `(cv, level)` entry.
+  Interior { hasher: blake3::Hasher, level: u8 },
+  /// Non-offset-0 final tail slab (`slab_offset > 0 && is_final`): decomposes each L1D-hot chunk
+  /// in place into complete power-of-two subtree CVs plus an optional `< 1024 B` trailing CV.
+  FinalTail {
+    pos: u64,
+    complete: Vec<(ChainingValue, u8)>,
+    tail_cv: Option<ChainingValue>,
+  },
 }
 
-/// Computes aligned per-[`PIECE_BYTES`] keyed BLAKE3 `B`-row digests for a multi-piece section
-/// slab when aligned on [`PIECE_BYTES`] boundaries, or defers to `StoreOwner` otherwise.
-fn compute_block_digests(
-  ctx: &PreDigestContext,
-  slab_offset: u64,
-  bytes: &[u8],
-  is_final: bool,
-) -> Result<PrecomputedBlocks, StoreError> {
-  let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
-  if ctx.section_len <= piece_cap {
-    return Ok(PrecomputedBlocks::None);
+impl FusedPlainState {
+  fn new(slab_offset: u64, len: usize, is_final: bool) -> Result<Self, StoreError> {
+    if slab_offset == 0 && is_final {
+      return Ok(Self::Whole(blake3::Hasher::new()));
+    }
+    if !is_final {
+      let level = subtree_level(len)?;
+      let mut hasher = blake3::Hasher::new();
+      if slab_offset != 0 {
+        hasher.set_input_offset(slab_offset);
+      }
+      return Ok(Self::Interior { hasher, level });
+    }
+    Ok(Self::FinalTail {
+      pos: slab_offset,
+      complete: Vec::new(),
+      tail_cv: None,
+    })
   }
-  let aligned_start = slab_offset.checked_rem(piece_cap) == Some(0);
-  let aligned_len = is_final || bytes.len().checked_rem(PIECE_BYTES) == Some(0);
-  if !aligned_start || !aligned_len {
-    return Ok(PrecomputedBlocks::Deferred);
+
+  fn update_chunk(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
+    match self {
+      Self::Whole(hasher) | Self::Interior { hasher, .. } => {
+        hasher.update(chunk);
+        Ok(())
+      }
+      Self::FinalTail {
+        pos,
+        complete,
+        tail_cv,
+      } => decompose_tail_chunk(pos, chunk, complete, tail_cv),
+    }
   }
-  let first_block = slab_offset
-    .checked_div(piece_cap)
-    .ok_or(StoreError::BadRow)?;
-  let block_count = bytes.len().div_ceil(PIECE_BYTES);
-  let mut digests = Vec::new();
-  digests
-    .try_reserve_exact(block_count)
-    .map_err(|_| StoreError::Sizing("pre-digested block digests past memory"))?;
-  for (index, chunk) in bytes.chunks(PIECE_BYTES).enumerate() {
-    let idx_u64 = u64::try_from(index).map_err(|_| StoreError::BadRow)?;
+
+  fn finish(self) -> PlainDigest {
+    match self {
+      Self::Whole(hasher) => PlainDigest::WholeRoot(*hasher.finalize().as_bytes()),
+      Self::Interior { hasher, level } => PlainDigest::Subtrees {
+        complete: vec![(hasher.finalize_non_root(), level)],
+        tail_cv: None,
+      },
+      Self::FinalTail {
+        complete, tail_cv, ..
+      } => PlainDigest::Subtrees { complete, tail_cv },
+    }
+  }
+}
+
+/// Streaming per-[`PIECE_BYTES`] keyed BLAKE3 `B`-row accumulator driven in the same L1D-hot chunk
+/// pass as [`FusedPlainState`] and `mantle_crc::crc32c_extend`.
+enum FusedBlockState {
+  None,
+  Deferred,
+  Aligned {
+    first_block: u64,
+    digests: Vec<Identity>,
+  },
+}
+
+impl FusedBlockState {
+  fn new(
+    ctx: &PreDigestContext,
+    slab_offset: u64,
+    bytes_len: usize,
+    is_final: bool,
+  ) -> Result<Self, StoreError> {
+    let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
+    if ctx.section_len <= piece_cap {
+      return Ok(Self::None);
+    }
+    let aligned_start = slab_offset.checked_rem(piece_cap) == Some(0);
+    let aligned_len = is_final || bytes_len.checked_rem(PIECE_BYTES) == Some(0);
+    if !aligned_start || !aligned_len {
+      return Ok(Self::Deferred);
+    }
+    let first_block = slab_offset
+      .checked_div(piece_cap)
+      .ok_or(StoreError::BadRow)?;
+    let block_count = bytes_len.div_ceil(PIECE_BYTES);
+    let mut digests = Vec::new();
+    digests
+      .try_reserve_exact(block_count)
+      .map_err(|_| StoreError::Sizing("pre-digested block digests past memory"))?;
+    Ok(Self::Aligned {
+      first_block,
+      digests,
+    })
+  }
+
+  fn update_chunk(
+    &mut self,
+    ctx: &PreDigestContext,
+    chunk_index: usize,
+    chunk: &[u8],
+  ) -> Result<(), StoreError> {
+    let Self::Aligned {
+      first_block,
+      digests,
+    } = self
+    else {
+      return Ok(());
+    };
+    let idx_u64 = u64::try_from(chunk_index).map_err(|_| StoreError::BadRow)?;
     let block_idx = first_block.checked_add(idx_u64).ok_or(StoreError::BadRow)?;
     digests.push(keyed_block_tag(
       &ctx.seal.0,
@@ -451,11 +571,22 @@ fn compute_block_digests(
       block_idx,
       chunk,
     ));
+    Ok(())
   }
-  Ok(PrecomputedBlocks::Aligned {
-    first_block,
-    digests,
-  })
+
+  fn finish(self) -> PrecomputedBlocks {
+    match self {
+      Self::None => PrecomputedBlocks::None,
+      Self::Deferred => PrecomputedBlocks::Deferred,
+      Self::Aligned {
+        first_block,
+        digests,
+      } => PrecomputedBlocks::Aligned {
+        first_block,
+        digests,
+      },
+    }
+  }
 }
 
 /// Returns the largest power of two `<= value`, or `0` when `value == 0`.
@@ -530,30 +661,40 @@ fn hash_aligned_subtree_cv(offset: u64, bytes: &[u8]) -> Result<ChainingValue, S
   Ok(hasher.finalize_non_root())
 }
 
-/// Decomposes a non-empty `1024`-byte aligned final tail slab at `pos > 0` into complete
-/// power-of-two subtree CVs plus an optional `< 1024 B` trailing chunk CV.
-fn decompose_final_tail(mut pos: u64, mut rest: &[u8]) -> Result<PlainDigest, StoreError> {
-  let mut complete = Vec::new();
-  let mut tail_cv = None;
+/// Decomposes one L1D-hot `1024`-byte aligned chunk of a final tail slab at `*pos > 0` into
+/// complete power-of-two subtree CVs plus an optional `< 1024 B` trailing chunk CV.
+fn decompose_tail_chunk(
+  pos: &mut u64,
+  mut rest: &[u8],
+  complete: &mut Vec<(ChainingValue, u8)>,
+  tail_cv: &mut Option<ChainingValue>,
+) -> Result<(), StoreError> {
   while !rest.is_empty() {
     if rest.len() < blake3::CHUNK_LEN {
-      tail_cv = Some(hash_aligned_subtree_cv(pos, rest)?);
+      *tail_cv = Some(hash_aligned_subtree_cv(*pos, rest)?);
+      let step_u64 = u64::try_from(rest.len()).map_err(|_| StoreError::Log(LogError::TooLarge))?;
+      *pos = pos
+        .checked_add(step_u64)
+        .ok_or(StoreError::Log(LogError::TooLarge))?;
       break;
     }
-    let take = next_aligned_subtree_take(pos, rest.len())?;
+    let take = next_aligned_subtree_take(*pos, rest.len())?;
     let level = subtree_level(take)?;
     let (head, next_rest) = rest
       .split_at_checked(take)
       .ok_or(StoreError::Log(LogError::TooLarge))?;
-    let cv = hash_aligned_subtree_cv(pos, head)?;
+    let cv = hash_aligned_subtree_cv(*pos, head)?;
+    complete
+      .try_reserve(1)
+      .map_err(|_| StoreError::Sizing("pre-digested plain CVs past memory"))?;
     complete.push((cv, level));
     let step_u64 = u64::try_from(take).map_err(|_| StoreError::Log(LogError::TooLarge))?;
-    pos = pos
+    *pos = pos
       .checked_add(step_u64)
       .ok_or(StoreError::Log(LogError::TooLarge))?;
     rest = next_rest;
   }
-  Ok(PlainDigest::Subtrees { complete, tail_cv })
+  Ok(())
 }
 
 /// Largest power-of-two `CHUNK_LEN`-aligned byte length `<= available` that fits inside
@@ -570,7 +711,7 @@ fn next_aligned_subtree_take(pos: u64, available: usize) -> Result<usize, StoreE
 /// ([`Self::update`]) and pre-digested [`PreDigestedSlab`] chaining values
 /// ([`Self::push_predigested`]), bit-for-bit equivalent to `blake3::Hasher` with zero panics.
 ///
-/// Maintains a stack of complete power-of-two subtree `(cv, level)` entries (`<= 54` entries)
+/// Maintains a stack of complete power-of-two subtree `(cv, level)` entries (`<= 55` entries)
 /// using lazy equal-pair collapsing: equal-level sibling pairs at the top of the stack are merged
 /// strictly *before* any subsequent subtree, byte, or partial tail arrives, so the top-most root
 /// parent merge is never prematurely folded as a non-root node.
@@ -891,18 +1032,18 @@ mod tests {
         u64::try_from(data.len()).unwrap(),
         SectionKind::Payload,
         seal,
+        1,
       )
       .unwrap();
       let mut stack = PlainBlake3CvStack::new();
       let mut offset = 0usize;
       while offset < data.len() {
         let take = step.min(data.len() - offset);
+        let slice = &data[offset..offset + take];
         let slab = ctx
-          .digest_slab(
-            u64::try_from(offset).unwrap(),
-            data[offset..offset + take].to_vec(),
-          )
+          .digest_slab(u64::try_from(offset).unwrap(), slice.to_vec())
           .unwrap();
+        assert_eq!(slab.crc32c(), mantle_crc::crc32c(slice));
         stack.push_predigested(&slab).unwrap();
         offset += take;
       }
@@ -970,7 +1111,7 @@ mod tests {
     let seal = [0x33u8; SEAL_BYTES];
     // Case 1: offset 1024 + 2000-byte final tail (`len > max_subtree_len(1024) = 1024`).
     let data = pattern_bytes(3024, 0x22);
-    let ctx = PreDigestContext::new(256, 3024, SectionKind::Payload, seal).unwrap();
+    let ctx = PreDigestContext::new(256, 3024, SectionKind::Payload, seal, 1).unwrap();
     let mut stack = PlainBlake3CvStack::new();
     let slab0 = ctx.digest_slab(0, data[..1024].to_vec()).unwrap();
     let slab1 = ctx.digest_slab(1024, data[1024..].to_vec()).unwrap();
@@ -980,7 +1121,7 @@ mod tests {
 
     // Case 2: raw 500 + raw 524 (= 1024) -> predigested(1024, 1024) -> predigested(2048, 2048) -> raw 777.
     let mixed = pattern_bytes(4873, 0x44);
-    let ctx2 = PreDigestContext::new(512, 4873, SectionKind::Record, seal).unwrap();
+    let ctx2 = PreDigestContext::new(512, 4873, SectionKind::Record, seal, 2).unwrap();
     let mut stack2 = PlainBlake3CvStack::new();
     stack2.update(&mixed[..500]).unwrap();
     stack2.update(&mixed[500..1024]).unwrap();
@@ -993,7 +1134,7 @@ mod tests {
 
     // Case 3: predigested(0, 2048) -> raw 1 B (exercises lazy equal-pair collapse before tail).
     let edge = pattern_bytes(2049, 0x55);
-    let ctx3 = PreDigestContext::new(512, 2049, SectionKind::Payload, seal).unwrap();
+    let ctx3 = PreDigestContext::new(512, 2049, SectionKind::Payload, seal, 3).unwrap();
     let mut stack3 = PlainBlake3CvStack::new();
     stack3
       .push_predigested(&ctx3.digest_slab(0, edge[..1024].to_vec()).unwrap())
@@ -1014,7 +1155,7 @@ mod tests {
       0xD4, 0xE5, 0xF6, 0x77, 0x88, 0x9A, 0xAB, 0xBC, 0xCD, 0xDE, 0xEF, 0xF0, 0x19, 0x28, 0x37,
       0x46, 0x55,
     ];
-    let ctx = PreDigestContext::new(4096, 2048, SectionKind::Payload, seal).unwrap();
+    let ctx = PreDigestContext::new(4096, 2048, SectionKind::Payload, seal, 9).unwrap();
     let slab = ctx.digest_slab(0, vec![0x11; 2048]).unwrap();
     for rendered in [
       format!("{ctx:?}"),
@@ -1035,57 +1176,46 @@ mod tests {
     }
   }
 
-  /// Do: submit hostile inputs (non-keyed/`Texts` kind, empty slab, past-cap slab, misaligned
-  /// offset, non-power-of-two interior slab, unaligned power-of-two interior slab, `u64` overflow,
-  /// past-length, out-of-order offset, post-finalized bytes). Expect: typed [`StoreError`]
-  /// refusals with zero panics.
-  #[test]
-  fn hostile_predigest_inputs_refuse_without_panicking() {
-    let seal = [0x77u8; SEAL_BYTES];
+  fn assert_hostile_kinds_and_sizes(
+    seal: [u8; SEAL_BYTES],
+    ctx: PreDigestContext,
+    slab_cap: usize,
+  ) {
     for kind in [SectionKind::Texts, SectionKind::Work, SectionKind::Names] {
       assert!(matches!(
-        PreDigestContext::new(128, 4096, kind, seal),
+        PreDigestContext::new(128, 4096, kind, seal, 1),
         Err(StoreError::Log(LogError::OutOfOrder(_)))
       ));
     }
-    let slab_cap = predigest_slab_cap().get();
-    let total = u64::try_from(slab_cap * 4).unwrap();
-    let ctx = PreDigestContext::new(128, total, SectionKind::Payload, seal).unwrap();
-
-    // Empty slab.
     assert!(matches!(
       ctx.digest_slab(0, Vec::new()),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
-    // Past slab_cap.
     assert!(matches!(
       ctx.digest_slab(0, vec![0u8; slab_cap + 1]),
       Err(StoreError::Sizing(_))
     ));
-    // Misaligned offsets.
+  }
+
+  fn assert_hostile_offsets_and_interior_lens(ctx: PreDigestContext, total: u64) {
     for bad_offset in [1u64, 512, 1023, 1025] {
       assert!(matches!(
         ctx.digest_slab(bad_offset, vec![0u8; 1024]),
         Err(StoreError::Log(LogError::OutOfOrder(_)))
       ));
     }
-    // Non-power-of-two / too-small interior slabs.
     for bad_len in [512usize, 1023, 1536, 3072, PIECE_BYTES + 1024] {
       assert!(matches!(
         ctx.digest_slab(0, vec![0u8; bad_len]),
         Err(StoreError::Log(LogError::OutOfOrder(_)))
       ));
     }
-    // Power-of-two interior slab not aligned to its own length (`offset % len != 0`).
-    assert!(matches!(
-      ctx.digest_slab(1024, vec![0u8; 2048]),
-      Err(StoreError::Log(LogError::OutOfOrder(_)))
-    ));
-    assert!(matches!(
-      ctx.digest_slab(2048, vec![0u8; 4096]),
-      Err(StoreError::Log(LogError::OutOfOrder(_)))
-    ));
-    // Overflow & past section_len.
+    for (offset, len) in [(1024u64, 2048usize), (2048, 4096)] {
+      assert!(matches!(
+        ctx.digest_slab(offset, vec![0u8; len]),
+        Err(StoreError::Log(LogError::OutOfOrder(_)))
+      ));
+    }
     assert!(matches!(
       ctx.digest_slab(u64::MAX - 512, vec![0u8; 1024]),
       Err(StoreError::Log(LogError::TooLarge))
@@ -1094,7 +1224,9 @@ mod tests {
       ctx.digest_slab(total, vec![0u8; 1024]),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
-    // Out-of-order offset and unaligned partial chunk on PlainBlake3CvStack.
+  }
+
+  fn assert_hostile_cv_stack_transitions(seal: [u8; SEAL_BYTES], ctx: PreDigestContext) {
     let mut stack = PlainBlake3CvStack::new();
     let slab_at_1024 = ctx.digest_slab(1024, vec![0u8; 1024]).unwrap();
     assert!(matches!(
@@ -1106,8 +1238,7 @@ mod tests {
       stack.push_predigested(&slab_at_1024),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
-    // Bytes past WholeRoot refused.
-    let small_ctx = PreDigestContext::new(128, 1000, SectionKind::Payload, seal).unwrap();
+    let small_ctx = PreDigestContext::new(128, 1000, SectionKind::Payload, seal, 2).unwrap();
     let whole = small_ctx.digest_slab(0, vec![9u8; 1000]).unwrap();
     let mut done_stack = PlainBlake3CvStack::new();
     done_stack.push_predigested(&whole).unwrap();
@@ -1115,5 +1246,72 @@ mod tests {
       done_stack.update(b"extra"),
       Err(StoreError::Log(LogError::OutOfOrder(_)))
     ));
+  }
+
+  /// Do: submit hostile inputs (non-keyed/`Texts` kind, empty slab, past-cap slab, misaligned
+  /// offset, non-power-of-two interior slab, unaligned power-of-two interior slab, `u64` overflow,
+  /// past-length, out-of-order offset, post-finalized bytes). Expect: typed [`StoreError`]
+  /// refusals with zero panics.
+  #[test]
+  fn hostile_predigest_inputs_refuse_without_panicking() {
+    let seal = [0x77u8; SEAL_BYTES];
+    let slab_cap = predigest_slab_cap().get();
+    let total = u64::try_from(slab_cap * 4).unwrap();
+    let ctx = PreDigestContext::new(128, total, SectionKind::Payload, seal, 1).unwrap();
+    assert_hostile_kinds_and_sizes(seal, ctx, slab_cap);
+    assert_hostile_offsets_and_interior_lens(ctx, total);
+    assert_hostile_cv_stack_transitions(seal, ctx);
+  }
+
+  /// Do: invoke [`PreDigestContext::digest_slab_cancellable`] with immediate cancellation,
+  /// mid-slab cancellation after 2 [`PIECE_BYTES`] chunks, and uncancelled execution. Expect:
+  /// immediate/mid-slab cancellations stop promptly returning `Ok(None)` without hashing trailing
+  /// chunks, while uncancelled execution matches `digest_slab` bit-for-bit.
+  #[test]
+  fn digest_slab_cancellable_stops_between_chunks_and_matches_uncancelled() {
+    let seal = [0x61u8; SEAL_BYTES];
+    let slab_len = (PIECE_BYTES * 8).min(predigest_slab_cap().get());
+    let data = pattern_bytes(slab_len, 0x3A);
+    let ctx = PreDigestContext::new(
+      512,
+      u64::try_from(slab_len * 2).unwrap(),
+      SectionKind::Payload,
+      seal,
+      42,
+    )
+    .unwrap();
+
+    // Immediate cancel before first chunk.
+    let mut immediate_polls = 0usize;
+    let immediate = ctx
+      .digest_slab_cancellable(0, data.clone(), || {
+        immediate_polls += 1;
+        true
+      })
+      .unwrap();
+    assert!(immediate.is_none());
+    assert_eq!(immediate_polls, 1);
+
+    // Mid-slab cancel after 2 chunks (1 pre-loop + 2 chunk checks + 1 cancelling check = 4).
+    let mut polls = 0usize;
+    let mid = ctx
+      .digest_slab_cancellable(0, data.clone(), || {
+        polls += 1;
+        polls > 3
+      })
+      .unwrap();
+    assert!(mid.is_none());
+    assert_eq!(polls, 4);
+
+    // Uncancelled matches `digest_slab` bit-for-bit.
+    let expected = ctx.digest_slab(0, data.clone()).unwrap();
+    let actual = ctx
+      .digest_slab_cancellable(0, data, || false)
+      .unwrap()
+      .unwrap();
+    assert_eq!(actual.plain(), expected.plain());
+    assert_eq!(actual.blocks(), expected.blocks());
+    assert_eq!(actual.crc32c(), expected.crc32c());
+    assert_eq!(actual.section_token(), 42);
   }
 }

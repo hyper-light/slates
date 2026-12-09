@@ -204,7 +204,7 @@ pub(crate) fn derived_parallel_fd_budget(workers: usize) -> Derived<usize> {
 
 /// RAII permit for one transient cloned `LOG_FILE` descriptor; releases its permit strictly after
 /// the sibling `ImmutableLogReader` closes its OS descriptor on drop.
-struct FdPermit {
+pub(crate) struct FdPermit {
   counter: &'static PaddedAtomicUsize,
 }
 
@@ -216,14 +216,14 @@ impl Drop for FdPermit {
 
 /// RAII reservation of `0..=desired` transient cloned-FD permits claimed atomically against
 /// [`derived_parallel_fd_budget`]; any unconsumed permits are returned immediately on drop.
-struct FdPermitBatch {
+pub(crate) struct FdPermitBatch {
   counter: &'static PaddedAtomicUsize,
   remaining: usize,
 }
 
 impl FdPermitBatch {
   /// Atomically reserves up to `desired` cloned-FD permits without exceeding `ceiling`.
-  fn try_acquire_up_to(desired: usize, ceiling: usize) -> Self {
+  pub(crate) fn try_acquire_up_to(desired: usize, ceiling: usize) -> Self {
     Self::try_acquire_on(active_cloned_fds_counter(), desired, ceiling)
   }
 
@@ -262,12 +262,12 @@ impl FdPermitBatch {
   }
 
   /// Number of cloned-FD permits currently held in this batch.
-  fn count(&self) -> usize {
+  pub(crate) fn count(&self) -> usize {
     self.remaining
   }
 
   /// Transfers ownership of one cloned-FD permit into an [`ExtentTask`].
-  fn take_one(&mut self) -> Option<FdPermit> {
+  pub(crate) fn take_one(&mut self) -> Option<FdPermit> {
     let next = self.remaining.checked_sub(1)?;
     self.remaining = next;
     Some(FdPermit {
@@ -285,20 +285,21 @@ impl Drop for FdPermitBatch {
   }
 }
 
-/// Helper-owned generational cancel token moved into one [`ExtentTask`].
+/// Helper-owned generational cancel token moved into one offloaded `BulkPool` task.
 ///
-/// Checking [`Self::is_cancelled`] before every allocation and `pread` lets helpers abort
-/// immediately when the awaiting shard task cancels. Dropping decrements `in_flight` (`AcqRel`)
-/// strictly after the helper's buffer, `ImmutableLogReader`, and `FdPermit` have dropped, freeing
-/// the slot directly when `ORPHANED_BIT` is set.
-struct HelperCancelGuard {
+/// Checking [`Self::is_cancelled`] before every allocation, `pread`, or digest chunk lets helpers
+/// abort immediately when the awaiting shard task cancels. Dropping decrements `in_flight`
+/// (`AcqRel`) strictly after the helper's buffers and descriptors have dropped (keep this field
+/// LAST in both task input and output structs), freeing the slot directly when `ORPHANED_BIT` is
+/// set.
+pub(crate) struct HelperCancelGuard {
   index: u16,
   generation: u64,
 }
 
 impl HelperCancelGuard {
   /// Returns `true` if the coordinator cancelled this batch.
-  fn is_cancelled(&self) -> bool {
+  pub(crate) fn is_cancelled(&self) -> bool {
     CANCEL_SLOTS
       .get(usize::from(self.index))
       .is_none_or(|slot| {
@@ -335,16 +336,29 @@ impl Drop for HelperCancelGuard {
 /// Tracks whether the slot is still `armed` and implements RAII `Drop` calling
 /// [`Self::cancel_and_orphan`] so no early `?` error path can ever permanently strand a slot in
 /// `(odd_live_gen << 32) | 0`.
-struct BatchCancelHandle {
+pub(crate) struct BatchCancelHandle {
   index: u16,
   generation: u64,
   armed: bool,
 }
 
 impl BatchCancelHandle {
+  /// Claims one free cancel slot initialized with `in_flight == 0` for streaming pipelines that
+  /// mint [`HelperCancelGuard`] tokens dynamically via [`Self::spawn_guard`].
+  pub(crate) fn new() -> Result<Self, ParallelReadError> {
+    if let Some(handle) = Self::try_claim_raw(0) {
+      return Ok(handle);
+    }
+    reclaim_settled_cancellations();
+    Self::try_claim_raw(0)
+      .ok_or_else(|| StoreError::Sizing("parallel read cancel slots exhausted").into())
+  }
+
   /// Claims one free cancel slot initialized with `in_flight == task_count` and returns exact
   /// matching [`HelperCancelGuard`] tokens so every guard drop balances the count by construction.
-  fn claim(task_count: usize) -> Result<(Self, Vec<HelperCancelGuard>), ParallelReadError> {
+  pub(crate) fn claim(
+    task_count: usize,
+  ) -> Result<(Self, Vec<HelperCancelGuard>), ParallelReadError> {
     let count_u64 = u64::try_from(task_count).map_err(|_| StoreError::BadRow)?;
     if count_u64 == 0 || count_u64 > IN_FLIGHT_MASK {
       return Err(StoreError::BadRow.into());
@@ -357,6 +371,34 @@ impl BatchCancelHandle {
       return Self::build_guards(retried, task_count);
     };
     Self::build_guards(handle, task_count)
+  }
+
+  /// Dynamically mints one [`HelperCancelGuard`] bound to this live, uncancelled batch slot,
+  /// returning `None` if already cancelled, orphaned, disarmed, or at the in-flight count ceiling.
+  pub(crate) fn spawn_guard(&self) -> Option<HelperCancelGuard> {
+    if !self.armed {
+      return None;
+    }
+    let slot = CANCEL_SLOTS.get(usize::from(self.index))?;
+    slot
+      .word
+      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        if (word >> CANCEL_GEN_SHIFT) != self.generation
+          || (word & (CANCELLED_BIT | ORPHANED_BIT)) != 0
+        {
+          return None;
+        }
+        let next_count = (word & IN_FLIGHT_MASK).checked_add(1)?;
+        if next_count > IN_FLIGHT_MASK {
+          return None;
+        }
+        Some((word & !IN_FLIGHT_MASK) | next_count)
+      })
+      .ok()?;
+    Some(HelperCancelGuard {
+      index: self.index,
+      generation: self.generation,
+    })
   }
 
   /// Attempts one lock-free sweep over [`CANCEL_SLOTS`] starting at [`NEXT_CANCEL_SLOT`].
@@ -431,8 +473,8 @@ impl BatchCancelHandle {
     }
   }
 
-  /// Marks this batch cancelled so helpers abort before their next allocation or `pread`.
-  fn mark_cancelled(&self) {
+  /// Marks this batch cancelled so helpers abort before their next allocation, `pread`, or chunk.
+  pub(crate) fn mark_cancelled(&self) {
     if !self.armed {
       return;
     }
@@ -451,7 +493,7 @@ impl BatchCancelHandle {
 
   /// Transitions the slot back to free (`live_gen + 1`) iff all helpers have dropped
   /// (`in_flight == 0`), synchronizing-with every helper's drop before returning `true`.
-  fn try_release_if_settled(&mut self) -> bool {
+  pub(crate) fn try_release_if_settled(&mut self) -> bool {
     if !self.armed {
       return true;
     }
@@ -477,7 +519,7 @@ impl BatchCancelHandle {
 
   /// Marks cancelled + orphaned; frees the slot immediately if `in_flight == 0`, otherwise hands
   /// slot reclamation to the last exiting helper.
-  fn cancel_and_orphan(&mut self) {
+  pub(crate) fn cancel_and_orphan(&mut self) {
     if !self.armed {
       return;
     }
@@ -711,7 +753,7 @@ pub(crate) fn reclaim_settled_cancellations() -> usize {
 /// shard's thread-local queue is unavailable (re-entrantly borrowed or already torn down), marks
 /// the cancel slot orphaned so the last exiting helper frees it cleanly and discards the
 /// reservation without borrowing `ShardState`.
-fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) {
+pub(crate) fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) {
   let mut entry = Some((cancel, budget));
   let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
     if let Ok(mut pending) = cell.try_borrow_mut()
@@ -729,7 +771,7 @@ fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) 
 /// Coalesces a `ShardBudget` reservation whose guard dropped synchronously while TLS `STATE` was
 /// mutably borrowed into the O(1) zero-allocation thread-local cell, to be credited immediately
 /// when `state::try_with_state` exits.
-fn defer_dropped_credit(owner: (u16, u64), reservation: Reservation) {
+pub(crate) fn defer_dropped_credit(owner: (u16, u64), reservation: Reservation) {
   let _ = PENDING_DROPPED_CREDITS.try_with(|cell| {
     let merged = match cell.get() {
       Some(prev) if prev.owner == owner => PendingDroppedCredit {
@@ -1151,26 +1193,33 @@ fn validate_plan_plain_window(
 /// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit back to its exact
 /// owning `(shard, state_generation)` once no `BulkPool` helpers remain active (`AGENTS.md` §3).
 ///
-/// `!Send + !Sync`: pinned to the shard thread that acquired the reservation, and requires an
-/// exact `(state.shard, state::current_generation())` match before crediting `state.store.budget`
-/// so a stale guard across `state::take()` / `state::install()` can never underflow a new
-/// `ShardState`.
-struct ShardBudgetGuard {
+/// Safely `Send` without `unsafe`: `slates-rt` pins shard tasks to their owning shard thread, and
+/// both `Drop` and [`Self::can_defer_on_current_state`] require an exact
+/// `crate::state::current_owner() == Some(owner)` match before borrowing or crediting
+/// `state.store.budget` (so a cross-shard drop or stale guard across `state::take()` /
+/// `state::install()` can never borrow or credit the wrong shard's `ShardState`).
+pub(crate) struct ShardBudgetGuard {
   reservation: Option<Reservation>,
   owner: Option<(u16, u64)>,
-  _local: core::marker::PhantomData<*const ()>,
 }
 
 impl ShardBudgetGuard {
+  /// Wraps an already-acquired `ShardBudget` `reservation` bound to `owner = (shard, generation)`.
+  pub(crate) fn from_reservation(owner: (u16, u64), reservation: Reservation) -> Self {
+    Self {
+      reservation: Some(reservation),
+      owner: Some(owner),
+    }
+  }
+
   /// Reclaims any settled cancelled reservations first, then acquires `bytes` against `budget`
   /// before any buffer allocation occurs.
-  fn acquire(budget: ParallelReadBudget, bytes: u64) -> Result<Self, ParallelReadError> {
+  pub(crate) fn acquire(budget: ParallelReadBudget, bytes: u64) -> Result<Self, ParallelReadError> {
     reclaim_settled_cancellations();
     if bytes == 0 {
       return Ok(Self {
         reservation: None,
         owner: None,
-        _local: core::marker::PhantomData,
       });
     }
     match budget {
@@ -1184,7 +1233,6 @@ impl ShardBudgetGuard {
         Ok(Self {
           reservation: None,
           owner: None,
-          _local: core::marker::PhantomData,
         })
       }
       ParallelReadBudget::Shard => {
@@ -1207,7 +1255,6 @@ impl ShardBudgetGuard {
           Some(Ok((owner, reservation))) => Ok(Self {
             reservation: Some(reservation),
             owner: Some(owner),
-            _local: core::marker::PhantomData,
           }),
           Some(Err(over)) => Err(over),
           None => Err(ParallelReadError::OverBudget {
@@ -1223,9 +1270,9 @@ impl ShardBudgetGuard {
   /// is still the live, unfenced `ShardState` installed on this thread.
   fn can_defer_on_current_state(&self) -> bool {
     self.reservation.is_some()
-      && self
-        .owner
-        .is_some_and(|(_, generation)| crate::state::is_generation_live(generation))
+      && self.owner.is_some_and(|owner| {
+        crate::state::current_owner() == Some(owner) && crate::state::is_generation_live(owner.1)
+      })
   }
 
   /// Releases any held reservation directly into `state` iff `(state.shard, state_generation)`
@@ -1263,12 +1310,12 @@ impl Drop for ShardBudgetGuard {
     let Some(owner) = self.owner.take() else {
       return;
     };
-    if crate::state::current_generation() != Some(owner.1) {
+    if crate::state::current_owner() != Some(owner) {
       return;
     }
     let mut held = Some(reservation);
     let access = crate::state::try_with_state(|state| {
-      if crate::state::current_generation() == Some(owner.1)
+      if crate::state::current_owner() == Some(owner)
         && owner.0 == state.shard
         && let Some(credit) = held.take()
       {
@@ -1283,26 +1330,34 @@ impl Drop for ShardBudgetGuard {
   }
 }
 
-/// Guard armed across `BulkPool::run_batch(...).await`: on mid-await future drop, broadcasts
-/// cancellation to helpers immediately and defers releasing `ShardBudget` on the owning shard
-/// until every helper drops its buffer and descriptor (`in_flight == 0`).
-struct InFlightBatchGuard {
+/// Guard armed across offloaded `BulkPool` work: on mid-await future drop or early error,
+/// broadcasts cancellation to helpers immediately and defers releasing `ShardBudget` on the owning
+/// shard until every helper drops its buffers and descriptors (`in_flight == 0`).
+pub(crate) struct InFlightBatchGuard {
   budget: Option<ShardBudgetGuard>,
   cancel: Option<BatchCancelHandle>,
 }
 
 impl InFlightBatchGuard {
-  fn new(budget: ShardBudgetGuard, cancel: BatchCancelHandle) -> Self {
+  pub(crate) fn new(budget: ShardBudgetGuard, cancel: BatchCancelHandle) -> Self {
     Self {
       budget: Some(budget),
       cancel: Some(cancel),
     }
   }
 
-  /// Disarms the guard after `run_batch` completes and all [`ExtentTaskResult`] cancel guards have
+  /// Dynamically mints one [`HelperCancelGuard`] bound to this live batch slot.
+  pub(crate) fn spawn_guard(&self) -> Option<HelperCancelGuard> {
+    self
+      .cancel
+      .as_ref()
+      .and_then(BatchCancelHandle::spawn_guard)
+  }
+
+  /// Disarms the guard after all offloaded helpers and their [`HelperCancelGuard`] tokens have
   /// dropped, failing closed with [`StoreError::BadRow`] if `in_flight` did not settle to `0` so
-  /// an unguarded [`VerifiedBatch`] can never be returned.
-  fn disarm(mut self) -> Result<Option<ShardBudgetGuard>, ParallelReadError> {
+  /// an unguarded batch or prematurely freed budget can never be observed.
+  pub(crate) fn disarm(mut self) -> Result<Option<ShardBudgetGuard>, ParallelReadError> {
     let budget = self.budget.take();
     if let Some(mut cancel) = self.cancel.take()
       && !cancel.try_release_if_settled()
