@@ -652,10 +652,7 @@ impl SvnPrefetch {
     let step = |lent: &crate::vcs_http::svn::Lent<'_, SvnView<'_>>| {
       lent.repository.texts.records.stored_len(identity)
     };
-    let stored_len = match held {
-      Some(hold) => crate::vcs_store::svn_view::lend_held_in(state, hold, step).flatten(),
-      None => crate::vcs_store::svn_view::lend_in(state, repository, step).flatten(),
-    };
+    let stored_len = lend_held_or_live(state, repository, held, step).flatten();
     stored_len.is_some_and(|len| len > self.batch_cap)
   }
 
@@ -1421,10 +1418,7 @@ fn collect_next_candidates(
     }
     (!identities.is_empty() && total > 0).then_some((identities, total))
   };
-  match held {
-    Some(hold) => crate::vcs_store::svn_view::lend_held_in(state, hold, collect).flatten(),
-    None => crate::vcs_store::svn_view::lend_in(state, repository, collect).flatten(),
-  }
+  lend_held_or_live(state, repository, held, collect).flatten()
 }
 
 /// Judges whether `candidate` joins the current contiguous prefetch batch using an already-lent

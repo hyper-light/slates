@@ -865,10 +865,6 @@ struct Conversation {
   is_loopback: bool,
   /// Whether post-authentication loopback socket buffers have been reserved for this stream.
   buffers_reserved: bool,
-  /// Whether `connection` entered a report phase (`Waiting::Report`) and is driving a report edit
-  /// (`switch`/`status`/`diff`/non-batched `update`) that must abort via `( abort-edit ( ) ) ` +
-  /// client edit reply before failing on mid-edit store loss.
-  report_edit_active: bool,
   /// The repository opened, once it is, on its owner shard.
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
@@ -949,7 +945,6 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     bound_ns,
     is_loopback,
     buffers_reserved: false,
-    report_edit_active: false,
     opened: None,
     principal: None,
     rules_stamp: None,
@@ -1113,7 +1108,6 @@ fn release_completed_turn_holds(
   prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
 ) {
   if !conversation.connection.fetching() {
-    conversation.report_edit_active = false;
     let had_prefetch = prefetch.take().is_some();
     let had_piece = conversation.fetched.take().is_some();
     if had_prefetch || had_piece {
@@ -1262,10 +1256,7 @@ async fn end_store_missing(
   out: &mut Vec<u8>,
   seat: &Seat,
 ) -> Stepped {
-  if conversation.report_edit_active
-    && conversation.connection.waiting() == slates_svn::serve::Waiting::Writing
-  {
-    conversation.report_edit_active = false;
+  if conversation.connection.in_report_drive() {
     return batch_update::abort_store_missing_edit(stream, conversation, name, out, seat).await;
   }
   out.clear();
@@ -1559,18 +1550,6 @@ fn exited_held_phase(connection: &Connection, was_fetching: bool, was_editing: b
     || (was_editing && !matches!(connection.waiting(), slates_svn::serve::Waiting::Edit))
 }
 
-/// Tracks whether `connection` has entered a report phase (`Waiting::Report`) so mid-edit store
-/// failures during `Waiting::Writing` know to send `( abort-edit ( ) ) ` and handshake first.
-fn update_report_edit_active(connection: &Connection, report_edit_active: &mut bool) {
-  match connection.waiting() {
-    slates_svn::serve::Waiting::Report => *report_edit_active = true,
-    slates_svn::serve::Waiting::Command
-    | slates_svn::serve::Waiting::Ended
-    | slates_svn::serve::Waiting::EditAnswer => *report_edit_active = false,
-    _ => {}
-  }
-}
-
 /// Runs `connection.receive` over `sources` under A-783 adaptive pacing, coalescing pipelined
 /// `Turn::Took` commands (e.g. `set-path` + `finish-report` entering a report drive) and
 /// consecutive streaming `Next::Again` slices into `out` until a held phase exits, `flush_bytes`
@@ -1578,7 +1557,6 @@ fn update_report_edit_active(connection: &Connection, report_edit_active: &mut b
 /// `(consumed_prefix, next, turns_answered)`.
 fn receive_paced(
   connection: &mut Connection,
-  report_edit_active: &mut bool,
   sources: &Sources<'_, SvnView<'_>>,
   (input, out): (&[u8], &mut Vec<u8>),
   budget: Budget,
@@ -1592,7 +1570,6 @@ fn receive_paced(
     let was_editing = matches!(connection.waiting(), slates_svn::serve::Waiting::Edit);
     let remaining = input.get(consumed_prefix..).unwrap_or_default();
     let turn = connection.receive(Some(sources), remaining, out, budget);
-    update_report_edit_active(connection, report_edit_active);
     turns = turns.saturating_add(1);
     let exited = exited_held_phase(connection, was_fetching, was_editing);
     if let Ok(Turn::Took { consumed }) = turn {
@@ -1634,7 +1611,6 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> (Next, u64) {
   let Conversation {
     connection,
     input,
-    report_edit_active,
     opened,
     principal,
     rules_stamp,
@@ -1647,14 +1623,7 @@ fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> (Next, u64) {
   };
   let authenticated = sync_session_rules(connection, opened, principal, rules_stamp);
   let lent = held_sources_with_access(opened, authenticated, held.as_ref(), |sources| {
-    receive_paced(
-      connection,
-      report_edit_active,
-      sources,
-      (input, out),
-      budget,
-      pacing,
-    )
+    receive_paced(connection, sources, (input, out), budget, pacing)
   });
   // A read whose answer goes on past this call holds the records this call read, in the same step (A-749 rule 4).
   if !connection.fetching() {

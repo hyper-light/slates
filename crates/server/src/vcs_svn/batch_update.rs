@@ -26,8 +26,9 @@ use slates_svn::migration::TextSource;
 use slates_svn::ra_svn::{Parsed, Parser, Value};
 use slates_svn::reads::Wanted;
 use slates_svn::report::drive::batch::{
-  BatchFileSpec, BatchOp, CollectedWireBatch, RaSvnDriveEncoder, encode_batch_chunk_wire,
-  encode_batch_file_header, encode_batch_file_trailer, encode_batch_file_window, report_encoding,
+  BatchFileSpec, BatchOp, CollectedWireBatch, FILE_WIRE_ENVELOPE_BYTES, RaSvnDriveEncoder,
+  encode_batch_chunk_wire, encode_batch_file_header, encode_batch_file_trailer,
+  encode_batch_file_window, report_encoding,
 };
 use slates_svn::report::drive::{Drive, DriveFailure, Sources as DriveSources};
 use slates_svn::report::exchange::{
@@ -132,7 +133,8 @@ pub(crate) fn authorize_update(conversation: &mut Conversation, request: &Reques
     principal,
     &mut conversation.rules_stamp,
   );
-  if access < Access::Read || !may_read(conversation.connection.read_rules(), &target) {
+  let rules = conversation.connection.read_rules()?;
+  if access < Access::Read || !may_read(Some(rules), &target) {
     return None;
   }
   let repo_id = opened.id;
@@ -142,7 +144,7 @@ pub(crate) fn authorize_update(conversation: &mut Conversation, request: &Reques
 /// Re-validates live repository access and `target_path` readability against the shard's current
 /// catalog record (`A-947`), dropping any stale `prefetch`/`fetched` buffers whenever
 /// `policy.version` changed. Returns `true` if the session remains authorized to read `target_path`.
-fn refresh_live_authz(
+pub(super) fn refresh_live_authz(
   conversation: &mut Conversation,
   target_path: &str,
   prefetch: &mut Option<SvnPrefetch>,
@@ -165,7 +167,10 @@ fn refresh_live_authz(
     *prefetch = None;
     conversation.fetched = None;
   }
-  access >= Access::Read && may_read(conversation.connection.read_rules(), target_path)
+  let Some(rules) = conversation.connection.read_rules() else {
+    return false;
+  };
+  access >= Access::Read && may_read(Some(rules), target_path)
 }
 
 /// Canonical repository target fspaths extracted from a [`CollectedWireBatch`] before its `ops`
@@ -221,22 +226,25 @@ impl BatchAuthzPaths {
 }
 
 /// Verifies after an async `.await` that live policy still allows sending the collected batch
-/// (fast O(1) `policy.version` check when unchanged; checks EVERY `BatchOp::Raw` canonical path
-/// and EVERY `BatchFileSpec::target_path` when policy bumped, failing closed if any `Raw` lacks a
-/// canonical path).
+/// (fast O(1) `policy.version` check when unchanged; checks BOTH `open_frames_still_readable`
+/// AND EVERY `BatchOp::Raw` / `BatchFileSpec::target_path` when policy bumped, failing closed if
+/// rules are missing or any `Raw` lacks a canonical path).
 pub(super) fn verify_batch_still_readable(
   conversation: &mut Conversation,
   (target_path, expected_version): (&str, Option<u64>),
+  encoder: &RaSvnDriveEncoder,
   authz_paths: &BatchAuthzPaths,
   prefetch: &mut Option<SvnPrefetch>,
 ) -> bool {
   if !refresh_live_authz(conversation, target_path, prefetch) {
     return false;
   }
-  if live_policy_version(conversation.rules_stamp.as_ref()) == expected_version {
+  let current_version = live_policy_version(conversation.rules_stamp.as_ref());
+  if current_version.is_some() && current_version == expected_version {
     return true;
   }
-  authz_paths.all_readable(conversation.connection.read_rules())
+  open_frames_still_readable(conversation, encoder)
+    && authz_paths.all_readable(conversation.connection.read_rules())
 }
 
 /// Verifies that every currently open directory or file frame on `encoder` remains readable under
@@ -413,7 +421,8 @@ enum EarlyClient {
 }
 
 /// Outcome of processing one collected wire batch.
-enum ProcessOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProcessOutcome {
   /// Batch encoded and written to socket cleanly.
   Sent,
   /// Live policy revoked access or target/file readability during async I/O.
@@ -425,7 +434,8 @@ enum ProcessOutcome {
 }
 
 /// Terminal disposition of the batched drive loop before finishing the edit handshake.
-enum DriveOutcome {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DriveOutcome {
   Closed,
   Aborted(Option<DriveFailure>),
   StoreFailed,
@@ -534,7 +544,7 @@ fn cleanup_drive_holds(conversation: &mut Conversation, prefetch: &mut Option<Sv
 /// Core batch loop: re-validates live authz (including open frames on policy change), collects
 /// wire operations, loads target texts under `ShardBudget`, encodes multi-file wire slabs across
 /// `BulkPool`, launches overlapped `SvnPrefetch`, and streams wire slabs to `stream`.
-async fn stream_batches(
+pub(super) async fn stream_batches(
   stream: &TcpStream,
   conversation: &mut Conversation,
   (repo_id, target_path, drive, encoder): (RepositoryId, &str, &mut Drive, &mut RaSvnDriveEncoder),
@@ -614,15 +624,19 @@ async fn stream_one_batch_turn(
   match process_batch_ops(
     stream,
     conversation,
-    (repo_id, (target_path, batch_version), drive, &mut batch),
+    (
+      repo_id,
+      (target_path, batch_version),
+      drive,
+      encoder,
+      &mut batch,
+    ),
     out,
     prefetch,
   )
   .await
   {
-    ProcessOutcome::Sent => {
-      *verified_version = live_policy_version(conversation.rules_stamp.as_ref());
-    }
+    ProcessOutcome::Sent => {}
     ProcessOutcome::PolicyDenied => {
       return Some(send_abort_edit(stream, out, prefetch, Some(not_authorized_failure())).await);
     }
@@ -745,10 +759,11 @@ fn batch_limits_in(state: &mut crate::state::ShardState) -> (usize, u64) {
 async fn process_batch_ops(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, authz_ctx, drive, batch): (
+  (repo_id, authz_ctx, drive, encoder, batch): (
     RepositoryId,
     (&str, Option<u64>),
     &Drive,
+    &RaSvnDriveEncoder,
     &mut CollectedWireBatch,
   ),
   out: &mut Vec<u8>,
@@ -775,7 +790,7 @@ async fn process_batch_ops(
       return stream_batch_ops_piecewise(
         stream,
         conversation,
-        (repo_id, authz_ctx.0, &authz_paths),
+        (repo_id, authz_ctx, encoder, &authz_paths),
         ops,
         out,
       )
@@ -792,7 +807,7 @@ async fn process_batch_ops(
     return stream_batch_ops_piecewise(
       stream,
       conversation,
-      (repo_id, authz_ctx.0, &authz_paths),
+      (repo_id, authz_ctx, encoder, &authz_paths),
       ops,
       out,
     )
@@ -812,7 +827,7 @@ async fn process_batch_ops(
   };
   let wire_bytes = u64::try_from(total_len).unwrap_or(u64::MAX);
   let _ = crate::state::with_state(|state| batch_lease.shrink_to(state, wire_bytes));
-  if !verify_batch_still_readable(conversation, authz_ctx, &authz_paths, prefetch) {
+  if !verify_batch_still_readable(conversation, authz_ctx, encoder, &authz_paths, prefetch) {
     return ProcessOutcome::PolicyDenied;
   }
   maybe_launch_next_prefetch(conversation, (repo_id, drive, batch), prefetch).await;
@@ -842,31 +857,102 @@ fn estimate_wire_bytes(ops: &[BatchOp]) -> u64 {
   })
 }
 
+/// Shared authz, open-frame encoder, and A-783 pacing state across one piecewise streaming pass.
+struct PiecewiseState<'a> {
+  repo_id: RepositoryId,
+  target_path: &'a str,
+  encoder: &'a RaSvnDriveEncoder,
+  checked_version: Option<u64>,
+  turn_began_ns: u64,
+}
+
+impl PiecewiseState<'_> {
+  /// Refreshes live repository/target authz and verifies `open_frames_still_readable` whenever
+  /// `policy.version` changed (or is absent), failing closed if rules are missing.
+  fn check_live_authz(&mut self, conversation: &mut Conversation) -> bool {
+    let mut no_prefetch = None;
+    if !refresh_live_authz(conversation, self.target_path, &mut no_prefetch) {
+      return false;
+    }
+    let current = live_policy_version(conversation.rules_stamp.as_ref());
+    if current.is_none() || current != self.checked_version {
+      if !open_frames_still_readable(conversation, self.encoder) {
+        return false;
+      }
+      self.checked_version = current;
+    }
+    true
+  }
+
+  /// Verifies live repository, target, open-frame, and canonical file readability, failing closed
+  /// explicitly if `read_rules()` is `None` or `canonical_path` is empty.
+  fn check_file_readable(&mut self, conversation: &mut Conversation, canonical_path: &str) -> bool {
+    if !self.check_live_authz(conversation) {
+      return false;
+    }
+    let Some(rules) = conversation.connection.read_rules() else {
+      return false;
+    };
+    !canonical_path.is_empty() && may_read(Some(rules), canonical_path)
+  }
+
+  /// Enforces A-783 cooperative pacing after a socket write: resets `turn_began_ns` if the write
+  /// yielded (`polls_so_far() != poll_before`), otherwise yields once `ceiling_ns` elapses or
+  /// `quantum_ns` elapses with `others_waiting()`.
+  async fn pace_after_flush(&mut self, poll_before: Option<u64>) {
+    if polls_so_far() != poll_before {
+      self.turn_began_ns = now_ns();
+      return;
+    }
+    let (quantum_ns, ceiling_ns) = turn_yield_bounds();
+    let elapsed = now_ns().saturating_sub(self.turn_began_ns);
+    if elapsed >= ceiling_ns || (elapsed >= quantum_ns && others_waiting()) {
+      let yielded = now_ns();
+      yield_now().await;
+      count_since(YIELD_WAIT_NS, yielded);
+      self.turn_began_ns = now_ns();
+    }
+  }
+}
+
 /// Bounded `WINDOW_LIMIT` piecewise fallback used when transient `ShardBudget` exhaustion or a
 /// pressure hold prevents whole-batch buffering after `collect_one_batch`: streams each op directly
-/// to `stream` reusing `out` with zero uncharged heap allocations and live per-op authz checks,
-/// never emitting false `E160004`.
-async fn stream_batch_ops_piecewise(
+/// to `stream` reusing `out` with zero uncharged heap allocations, A-783 cooperative pacing, and
+/// live per-op/per-window/open-frame authz checks, never emitting false `E160004`.
+pub(super) async fn stream_batch_ops_piecewise(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, target_path, authz_paths): (RepositoryId, &str, &BatchAuthzPaths),
+  (repo_id, (target_path, expected_version), encoder, authz_paths): (
+    RepositoryId,
+    (&str, Option<u64>),
+    &RaSvnDriveEncoder,
+    &BatchAuthzPaths,
+  ),
   ops: Vec<BatchOp>,
   out: &mut Vec<u8>,
 ) -> ProcessOutcome {
+  let mut pw = PiecewiseState {
+    repo_id,
+    target_path,
+    encoder,
+    checked_version: expected_version,
+    turn_began_ns: now_ns(),
+  };
   let mut no_prefetch = None;
   let mut file_index = 0usize;
   for op in ops {
-    if !refresh_live_authz(conversation, target_path, &mut no_prefetch) {
-      return ProcessOutcome::PolicyDenied;
-    }
     match op {
       BatchOp::Raw(bytes) => {
-        if !authz_paths.all_readable(conversation.connection.read_rules()) {
+        if !pw.check_live_authz(conversation)
+          || !authz_paths.all_readable(conversation.connection.read_rules())
+        {
           return ProcessOutcome::PolicyDenied;
         }
+        let poll_before = polls_so_far();
         if !bytes.is_empty() && !written_timed(stream, &bytes, &mut no_prefetch).await {
           return ProcessOutcome::IoFailed;
         }
+        pw.pace_after_flush(poll_before).await;
       }
       BatchOp::File(spec) => {
         let canonical = authz_paths
@@ -875,14 +961,8 @@ async fn stream_batch_ops_piecewise(
           .map(String::as_str)
           .unwrap_or("");
         file_index = file_index.saturating_add(1);
-        let outcome = stream_one_file_piecewise(
-          stream,
-          conversation,
-          (repo_id, target_path, canonical),
-          &spec,
-          out,
-        )
-        .await;
+        let outcome =
+          stream_one_file_piecewise(stream, conversation, &mut pw, canonical, &spec, out).await;
         if !matches!(outcome, ProcessOutcome::Sent) {
           return outcome;
         }
@@ -892,49 +972,112 @@ async fn stream_batch_ops_piecewise(
   ProcessOutcome::Sent
 }
 
-/// Streams one [`BatchFileSpec`] using at most one `WINDOW_LIMIT` text slice at a time.
+/// Flushes `out` to `stream`, enforces A-783 cooperative pacing, and re-verifies live authz
+/// (target, open encoder frames, and `canonical_path`) before encoding the next window or trailer.
+async fn flush_file_and_recheck(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  pw: &mut PiecewiseState<'_>,
+  canonical_path: &str,
+  out: &mut Vec<u8>,
+) -> Result<(), ProcessOutcome> {
+  let poll_before = polls_so_far();
+  if !flush_raw_out(stream, out).await {
+    return Err(ProcessOutcome::IoFailed);
+  }
+  pw.pace_after_flush(poll_before).await;
+  if !pw.check_file_readable(conversation, canonical_path) {
+    return Err(ProcessOutcome::PolicyDenied);
+  }
+  Ok(())
+}
+
+/// Fetches one non-resident `WINDOW_LIMIT` piece from `vcs_disk`, refreshing A-783 turn timing and
+/// re-verifying live authz (target, open frames, and `canonical_path`) upon return.
+async fn fetch_piecewise_window(
+  conversation: &mut Conversation,
+  pw: &mut PiecewiseState<'_>,
+  canonical_path: &str,
+  wanted: Wanted,
+) -> Result<(), ProcessOutcome> {
+  conversation.fetched = None;
+  let poll_before = polls_so_far();
+  let fetched = FetchedPiece::fetch(pw.repo_id, wanted).await;
+  if polls_so_far() != poll_before {
+    pw.turn_began_ns = now_ns();
+  }
+  if !pw.check_file_readable(conversation, canonical_path) {
+    return Err(ProcessOutcome::PolicyDenied);
+  }
+  let Some(piece) = fetched else {
+    return Err(ProcessOutcome::StoreFailed);
+  };
+  conversation.fetched = Some(piece);
+  Ok(())
+}
+
+/// Whether the already-buffered final window in `out` can coalesce with the file trailer while
+/// keeping `out` bounded within `WINDOW_LIMIT`.
+fn can_coalesce_with_trailer(coalesce_whole_file: bool, out_len: usize, remaining: u64) -> bool {
+  if remaining > 0 {
+    return false;
+  }
+  let window_cap = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+  coalesce_whole_file || out_len.saturating_add(FILE_WIRE_ENVELOPE_BYTES) <= window_cap
+}
+
+/// Streams one [`BatchFileSpec`] using at most one `WINDOW_LIMIT` text slice at a time, coalescing
+/// header + first window + trailer into a single write whenever the file fits within `WINDOW_LIMIT`.
 async fn stream_one_file_piecewise(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, target_path, canonical_path): (RepositoryId, &str, &str),
+  pw: &mut PiecewiseState<'_>,
+  canonical_path: &str,
   spec: &BatchFileSpec,
   out: &mut Vec<u8>,
 ) -> ProcessOutcome {
-  if canonical_path.is_empty() || !may_read(conversation.connection.read_rules(), canonical_path) {
+  if !pw.check_file_readable(conversation, canonical_path) {
     return ProcessOutcome::PolicyDenied;
   }
   out.clear();
   if encode_batch_file_header(spec, out).is_err() {
     return ProcessOutcome::StoreFailed;
   }
-  if !flush_raw_out(stream, out).await {
-    return ProcessOutcome::IoFailed;
-  }
-  let wrote_window = if spec.sends_text() && spec.text_deltas && spec.text_size > 0 {
-    match stream_file_windows_piecewise(
-      stream,
-      conversation,
-      (repo_id, target_path, canonical_path),
-      spec,
-      out,
-    )
-    .await
-    {
+  let wrote_window =
+    match stream_piecewise_body(stream, conversation, pw, canonical_path, spec, out).await {
       Ok(wrote) => wrote,
       Err(outcome) => return outcome,
-    }
-  } else {
-    false
-  };
-  out.clear();
+    };
   if encode_batch_file_trailer(spec, wrote_window, out).is_err() {
     return ProcessOutcome::StoreFailed;
   }
-  if flush_raw_out(stream, out).await {
-    ProcessOutcome::Sent
-  } else {
-    ProcessOutcome::IoFailed
+  let poll_before = polls_so_far();
+  if !flush_raw_out(stream, out).await {
+    return ProcessOutcome::IoFailed;
   }
+  pw.pace_after_flush(poll_before).await;
+  ProcessOutcome::Sent
+}
+
+/// Streams the window body of `spec` (if any), flushing an oversized header before the trailer
+/// when no windows are sent so `out` stays within `WINDOW_LIMIT`.
+async fn stream_piecewise_body(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  pw: &mut PiecewiseState<'_>,
+  canonical_path: &str,
+  spec: &BatchFileSpec,
+  out: &mut Vec<u8>,
+) -> Result<bool, ProcessOutcome> {
+  if spec.sends_text() && spec.text_deltas && spec.text_size > 0 {
+    return stream_file_windows_piecewise(stream, conversation, pw, canonical_path, spec, out)
+      .await;
+  }
+  let window_cap = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+  if out.len().saturating_add(FILE_WIRE_ENVELOPE_BYTES) > window_cap {
+    flush_file_and_recheck(stream, conversation, pw, canonical_path, out).await?;
+  }
+  Ok(false)
 }
 
 /// Outcome of reading and encoding one `WINDOW_LIMIT` slice synchronously from the lent view.
@@ -947,44 +1090,39 @@ enum PiecewiseWindow {
   StoreFailed,
 }
 
-/// Streams all `WINDOW_LIMIT` simple-insertion windows for `spec`, re-validating live authz across
-/// every async `FetchedPiece::fetch`.
+/// Streams all `WINDOW_LIMIT` simple-insertion windows for `spec`, coalescing header + window +
+/// trailer within `WINDOW_LIMIT` on small files and enforcing A-783 pacing + live authz re-checks
+/// across every flush and `FetchedPiece::fetch` on multi-window files.
 async fn stream_file_windows_piecewise(
   stream: &TcpStream,
   conversation: &mut Conversation,
-  (repo_id, target_path, canonical_path): (RepositoryId, &str, &str),
+  pw: &mut PiecewiseState<'_>,
+  canonical_path: &str,
   spec: &BatchFileSpec,
   out: &mut Vec<u8>,
 ) -> Result<bool, ProcessOutcome> {
   let Some(identity) = spec.text_identity else {
     return Err(ProcessOutcome::StoreFailed);
   };
+  let coalesce_whole_file = spec.wire_size_bound() <= WINDOW_LIMIT;
+  if !coalesce_whole_file && !out.is_empty() {
+    flush_file_and_recheck(stream, conversation, pw, canonical_path, out).await?;
+  }
   let mut offset = 0u64;
   let mut wrote_window = false;
-  let mut no_prefetch = None;
   while offset < spec.text_size {
-    out.clear();
-    match encode_resident_window_step(conversation, repo_id, (spec, identity, offset), out) {
+    match encode_resident_window_step(conversation, pw.repo_id, (spec, identity, offset), out) {
       PiecewiseWindow::Encoded(taken) => {
         conversation.fetched = None;
-        if !flush_raw_out(stream, out).await {
-          return Err(ProcessOutcome::IoFailed);
-        }
         offset = offset.saturating_add(taken);
         wrote_window = true;
+        let remaining = spec.text_size.saturating_sub(offset);
+        if !can_coalesce_with_trailer(coalesce_whole_file, out.len(), remaining) {
+          flush_file_and_recheck(stream, conversation, pw, canonical_path, out).await?;
+        }
       }
       PiecewiseWindow::Fetch(wanted) => {
-        conversation.fetched = None;
-        let fetched = FetchedPiece::fetch(repo_id, wanted).await;
-        if !refresh_live_authz(conversation, target_path, &mut no_prefetch)
-          || !may_read(conversation.connection.read_rules(), canonical_path)
-        {
-          return Err(ProcessOutcome::PolicyDenied);
-        }
-        let Some(piece) = fetched else {
-          return Err(ProcessOutcome::StoreFailed);
-        };
-        conversation.fetched = Some(piece);
+        fetch_piecewise_window(conversation, pw, canonical_path, wanted).await?;
       }
       PiecewiseWindow::StoreFailed => return Err(ProcessOutcome::StoreFailed),
     }

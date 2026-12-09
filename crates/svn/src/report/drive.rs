@@ -379,8 +379,8 @@ enum Owned {
   Open(NodeKind, String, Option<Revision>, OwnedFacts),
   /// [`Call::Add`].
   Add(NodeKind, String, Option<(String, Revision)>, OwnedFacts),
-  /// [`Call::Delete`].
-  Delete(String, Option<Revision>),
+  /// [`Call::Delete`]: editor-relative path, canonical repository target path, and revision.
+  Delete(String, String, Option<Revision>),
   /// [`Call::Absent`].
   Absent(NodeKind, String),
   /// [`Call::ChangeProperty`].
@@ -424,7 +424,7 @@ impl Owned {
           .map(|(source, revision)| (source.as_str(), *revision)),
         node: node.lent(),
       },
-      Self::Delete(path, revision) => Call::Delete {
+      Self::Delete(path, _, revision) => Call::Delete {
         path,
         revision: *revision,
       },
@@ -1653,7 +1653,9 @@ impl Drive {
     if let Some((e_path, t_path, s_rev)) = deleted {
       let revision =
         history::deleted_revision(sources.index, &t_path, s_rev, self.target_revision)?;
-      self.pending.push_back(Owned::Delete(e_path, revision));
+      self
+        .pending
+        .push_back(Owned::Delete(e_path, t_path, revision));
     }
     Ok(())
   }
@@ -1817,9 +1819,11 @@ impl Drive {
       None => dirent(sources, &entry.t_path, self.target_revision)?
         .and_then(|_| self.target_revision.checked_sub(1)),
     };
-    self
-      .pending
-      .push_back(Owned::Delete(entry.e_path.clone(), revision));
+    self.pending.push_back(Owned::Delete(
+      entry.e_path.clone(),
+      entry.t_path.clone(),
+      revision,
+    ));
     Ok(())
   }
 

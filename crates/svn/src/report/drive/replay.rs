@@ -389,8 +389,11 @@ impl Replay {
       Action::Replace => (true, true),
       Action::Modify => (false, false),
     };
-    if delete && may_read(rules, &fspath(path)) {
-      self.pending.push_back(Owned::Delete(path.to_owned(), None));
+    let repo_path = fspath(path);
+    if delete && may_read(rules, &repo_path) {
+      self
+        .pending
+        .push_back(Owned::Delete(path.to_owned(), repo_path, None));
     }
     if delete && !add {
       return Ok(false);

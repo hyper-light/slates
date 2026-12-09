@@ -17,7 +17,7 @@ use super::super::editor::{
 };
 use super::{
   COMMITTED_DATE, COMMITTED_REV, Call, DirectoryPhase, Drive, DriveFailure, ENTRY_UUID, Frame,
-  LAST_AUTHOR, Next, Owned, Sources, entry_revprops, join_fspath, property_changes, property_list,
+  LAST_AUTHOR, Next, Owned, Sources, entry_revprops, property_changes, property_list,
   target_update,
 };
 use crate::authz::may_read;
@@ -531,14 +531,13 @@ enum WirePhase {
 }
 
 /// One open node on [`RaSvnDriveEncoder`]'s stack, carrying its canonical repository target path
-/// (`t_path`) and editor-relative path (`e_path`) so live authz checks resolve canonical paths
-/// even across `link-path` subtrees and multi-batch `Raw` operations.
+/// (`t_path`) so live authz checks resolve canonical paths even across `link-path` subtrees and
+/// multi-batch `Raw` operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenWireNode {
   kind: NodeKind,
   token_id: u64,
   t_path: String,
-  e_path: String,
 }
 
 /// Stateful `ra_svn` editor wire encoder matching [`crate::report::editor::EditorWriter`] byte for
@@ -721,7 +720,7 @@ impl RaSvnDriveEncoder {
     if !matches!(self.phase, WirePhase::Begun | WirePhase::Targeted) {
       return Err(EditorRefused::OutOfOrder);
     }
-    let root = self.next_node(NodeKind::Directory, t_path, "")?;
+    let root = self.next_node(NodeKind::Directory, t_path)?;
     let token = token_of(&root);
     out.extend_from_slice(OPEN_ROOT);
     write_optional_revision(base, out)?;
@@ -741,7 +740,7 @@ impl RaSvnDriveEncoder {
     out: &mut Vec<u8>,
   ) -> Result<(), EditorRefused> {
     let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
-    let child = self.next_node(kind, t_path, path)?;
+    let child = self.next_node(kind, t_path)?;
     let child_tok = token_of(&child);
     out.extend_from_slice(match kind {
       NodeKind::Directory => OPEN_DIR,
@@ -765,7 +764,7 @@ impl RaSvnDriveEncoder {
     out: &mut Vec<u8>,
   ) -> Result<(), EditorRefused> {
     let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
-    let child = self.next_node(kind, t_path, path)?;
+    let child = self.next_node(kind, t_path)?;
     let child_tok = token_of(&child);
     out.extend_from_slice(match kind {
       NodeKind::Directory => ADD_DIR,
@@ -1002,12 +1001,7 @@ impl RaSvnDriveEncoder {
     Ok(())
   }
 
-  fn next_node(
-    &self,
-    kind: NodeKind,
-    t_path: &str,
-    e_path: &str,
-  ) -> Result<OpenWireNode, EditorRefused> {
+  fn next_node(&self, kind: NodeKind, t_path: &str) -> Result<OpenWireNode, EditorRefused> {
     if self.open.len() >= self.most_open || self.next_token.checked_add(1).is_none() {
       return Err(EditorRefused::TooDeep);
     }
@@ -1015,7 +1009,6 @@ impl RaSvnDriveEncoder {
       kind,
       token_id: self.next_token,
       t_path: t_path.to_owned(),
-      e_path: e_path.to_owned(),
     })
   }
 
@@ -1375,10 +1368,7 @@ impl Drive {
         if super::super::exchange::looks_for_answer(&call, encoder.absent_entries) {
           batch.has_answer_checked_call = true;
         }
-        let deleted_editor_path = match call {
-          Call::Delete { path, .. } => Some(path.to_owned()),
-          _ => None,
-        };
+        let is_delete = matches!(call, Call::Delete { .. });
         record_raw_call_paths(
           &call,
           encoder,
@@ -1388,10 +1378,12 @@ impl Drive {
         let is_close = matches!(call, Call::CloseEdit);
         let is_abort = matches!(call, Call::AbortEdit);
         encoder.write_call(&call, raw)?;
-        if let Some(editor_path) = deleted_editor_path {
-          let parent = encoder.current_dir_node()?;
-          let child = delete_child_target_path(parent, &editor_path, self.pending.front());
-          push_unique_raw_path(&child, &mut batch.raw_target_paths, seen_raw_paths);
+        if is_delete {
+          record_deleted_raw_path(
+            self.current.as_ref(),
+            sources.rules,
+            (&mut batch.raw_target_paths, seen_raw_paths),
+          );
         }
         if is_close {
           batch.closed_edit = true;
@@ -1595,27 +1587,20 @@ fn push_unique_raw_path(path: &str, out: &mut Vec<String>, seen: &mut BTreeSet<S
   out.push(owned);
 }
 
-/// Resolves the canonical repository target fspath for a deleted child entry under `parent`.
-fn delete_child_target_path(
-  parent: &OpenWireNode,
-  editor_path: &str,
-  next_pending: Option<&Owned>,
-) -> String {
-  match next_pending {
-    Some(Owned::Open(_, path, _, facts) | Owned::Add(_, path, _, facts)) if path == editor_path => {
-      return facts.repository_path.clone();
-    }
-    _ => {}
+/// Records the canonical repository target fspath carried on `Owned::Delete` into
+/// `raw_target_paths` ONLY when that path was readable at collection time: mid-stream revocation
+/// of a previously readable deleted/linked path still aborts, while already-denied WC entries
+/// deleted or replaced in the target revision never trigger false `E170001`.
+fn record_deleted_raw_path(
+  current: Option<&Owned>,
+  rules: Option<&crate::authz::PrincipalRules>,
+  (out, seen): (&mut Vec<String>, &mut BTreeSet<String>),
+) {
+  if let Some(Owned::Delete(_, canonical_t_path, _)) = current
+    && may_read(rules, canonical_t_path)
+  {
+    push_unique_raw_path(canonical_t_path, out, seen);
   }
-  let rel = if parent.e_path.is_empty() {
-    editor_path
-  } else {
-    editor_path
-      .strip_prefix(&parent.e_path)
-      .and_then(|rest| rest.strip_prefix('/'))
-      .unwrap_or(editor_path)
-  };
-  join_fspath(&parent.t_path, rel)
 }
 
 /// Records the canonical repository `t_path`(s) governing `call` into `batch.raw_target_paths`,

@@ -2936,3 +2936,155 @@ fn r2_p1_2_wire_size_bound_never_underestimates_multi_window_and_user_props() {
     assert_eq!(from_chunk, single_out, "{label}: BatchOp chunk parity");
   }
 }
+
+/// Helper: parses inline authz bytes for anonymous principal in test repository `"repo"`.
+fn parse_test_rules(authz_bytes: &[u8]) -> PrincipalRules {
+  let authz = crate::authz::Authz::parse(
+    authz_bytes,
+    None,
+    crate::authz::Bounds::of(authz_bytes, None),
+  )
+  .unwrap();
+  authz.rules(b"repo", crate::authz::Principal::named(None))
+}
+
+/// Helper: collects all `raw_target_paths` and concatenated wire bytes from `collect_wire_batch`.
+fn collect_all_batch_raw_paths(
+  report: Report,
+  sources: &Sources<'_, WholeGreen<'_>>,
+  green: &Green,
+  caps: &ClientCapabilities,
+) -> (Vec<String>, Vec<u8>) {
+  let encoding = (Version::Zero, Compression::Stored);
+  let mut drive = Drive::new(report, b"uuid-r3-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let mut encoder = RaSvnDriveEncoder::new(caps, MOST_OPEN, encoding);
+  let mut all_paths = Vec::new();
+  let mut wire = Vec::new();
+  loop {
+    let batch = drive
+      .collect_wire_batch(&mut encoder, sources, (16, 128 * 1024), || false)
+      .unwrap();
+    all_paths.extend(batch.raw_target_paths);
+    let prepared: Vec<PreparedBatchOp> = batch
+      .ops
+      .into_iter()
+      .map(|op| match op {
+        BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+        BatchOp::File(spec) => {
+          let text = spec
+            .text_identity
+            .as_ref()
+            .map(|id| green.texts[id].clone())
+            .unwrap_or_default();
+          PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+        }
+      })
+      .collect();
+    wire.extend_from_slice(&encode_batch_ops_wire(&prepared).unwrap());
+    if batch.closed_edit || batch.aborted.is_some() {
+      break;
+    }
+  }
+  (all_paths, wire)
+}
+
+/// R3 Blocker 2 red-first test (`step_raw_into` + `Owned::Delete` canonical `t_path`): Do (a)
+/// update r1->r2 where `/trunk/secret_del.txt` (deleted) and `/trunk/secret_rep.txt` (replaced by
+/// dir) were ALREADY denied at start of update, and (b) update r1->r2 with a `link-path` `"linked"`
+/// -> `"/vault/secret.txt"` deleted in r2 (`t_entry == None`) while `/vault/secret.txt` IS
+/// readable. Expect: (a) `raw_target_paths` contains `"/trunk"` and NEVER contains pre-denied
+/// `"/trunk/secret_del.txt"` or `"/trunk/secret_rep.txt"`, matching serial wire byte-for-byte;
+/// (b) `raw_target_paths` contains canonical `"/vault/secret.txt"` (never mis-attributing to
+/// `"/trunk/linked"`).
+#[test]
+fn r3_b2_delete_raw_target_paths_respects_predenied_and_link_path_canonical() {
+  let caps = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let hist = "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+    mkdir trunk\n\
+    put trunk/pub.txt v1\n\
+    put trunk/secret_del.txt secret1\n\
+    put trunk/secret_rep.txt secret2\n\
+    mkdir vault\n\
+    put vault/secret.txt vault1\n\
+    \nrevision alice 2026-01-01T00:00:02.000000Z\n\
+    put trunk/pub.txt v2\n\
+    rm trunk/secret_del.txt\n\
+    rm trunk/secret_rep.txt\n\
+    mkdir trunk/secret_rep.txt\n\
+    rm vault/secret.txt\n";
+  let (index, green) = green::repository_from(hist);
+  let whole = WholeGreen(&green);
+  let locks = LockTable::new();
+  let encoding = (Version::Zero, Compression::Stored);
+
+  // Case (a): pre-denied deleted & replaced paths must NOT land in `raw_target_paths`.
+  let deny_rules =
+    parse_test_rules(b"[/]\n* = r\n[/trunk/secret_del.txt]\n* =\n[/trunk/secret_rep.txt]\n* =\n");
+  let sources_a = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&deny_rules),
+  };
+  let report_a = trunk_report(1, 2, false);
+  let mut serial_a = Drive::new(report_a.clone(), b"uuid-r3-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let serial_wire_a = run_serial_wire(&mut serial_a, &sources_a, &caps, encoding);
+  let (paths_a, batch_wire_a) = collect_all_batch_raw_paths(report_a, &sources_a, &green, &caps);
+  assert_eq!(batch_wire_a, serial_wire_a, "case (a) wire parity");
+  assert!(
+    paths_a.iter().any(|p| p == "/trunk"),
+    "case (a) must still record readable parent /trunk: {paths_a:?}"
+  );
+  assert!(
+    !paths_a
+      .iter()
+      .any(|p| p == "/trunk/secret_del.txt" || p == "/trunk/secret_rep.txt"),
+    "case (a) must NOT record already-denied deleted/replaced paths: {paths_a:?}"
+  );
+
+  // Case (b): deleted-only `link-path` `"linked"` -> `"/vault/secret.txt"` must record canonical
+  // `"/vault/secret.txt"` when readable at collection time.
+  let allow_rules = parse_test_rules(b"[/]\n* = r\n");
+  let sources_b = Sources {
+    index: &index,
+    repository: &whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&allow_rules),
+  };
+  let mut report_b = trunk_report(1, 2, false);
+  report_b.paths.push(PathInfo {
+    path: "linked".to_owned(),
+    revision: Some(1),
+    depth: Depth::Infinity,
+    start_empty: false,
+    lock_token: None,
+    link_path: Some("/vault/secret.txt".to_owned()),
+  });
+  let mut serial_b = Drive::new(report_b.clone(), b"uuid-r3-b2")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let serial_wire_b = run_serial_wire(&mut serial_b, &sources_b, &caps, encoding);
+  let (paths_b, batch_wire_b) = collect_all_batch_raw_paths(report_b, &sources_b, &green, &caps);
+  assert_eq!(batch_wire_b, serial_wire_b, "case (b) wire parity");
+  assert!(
+    paths_b.iter().any(|p| p == "/vault/secret.txt"),
+    "case (b) must record canonical link-path target /vault/secret.txt, got: {paths_b:?}"
+  );
+  assert!(
+    !paths_b.iter().any(|p| p == "/trunk/linked"),
+    "case (b) must NOT mis-attribute deleted link-path to /trunk/linked: {paths_b:?}"
+  );
+}

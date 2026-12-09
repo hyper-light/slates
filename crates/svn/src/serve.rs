@@ -988,6 +988,13 @@ impl Connection {
     )
   }
 
+  /// Whether this connection is actively driving a report edit (`Phase::Reporting(_, exchange)`
+  /// with `exchange.is_driving()`), meaning any mid-edit abort must send `( abort-edit ( ) ) ` and
+  /// complete the client edit reply handshake before emitting a terminal failure.
+  pub fn in_report_drive(&self) -> bool {
+    matches!(&self.phase, Phase::Reporting(_, exchange) if exchange.is_driving())
+  }
+
   /// The established session state, once the client has authenticated and before the connection ends.
   fn established_ref(&self) -> Option<&Established> {
     match &self.phase {

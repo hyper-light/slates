@@ -3088,11 +3088,6 @@ fn set_full_deny_policy(daemon: &crate::daemon::Daemon, partition: usize, reposi
   assert_eq!(reply, ReplyBody::Acknowledged);
 }
 
-/// R1 Blocker 3 red-first test (`A-947` live policy re-validation): Do open an authenticated
-/// `svn://` session, send `update` + `set-path`, then mutate policy via `SetRepositoryPolicy`
-/// BEFORE sending `finish-report`: (a) deny `/trunk/secret`, and (b) revoke `/` entirely. Expect:
-/// (a) never streams `TOP-SECRET-BYTES-R1-B3` (emits `absent-dir` for `secret`), and (b) aborts
-/// cleanly with `abort-edit` + `170001` (`SVN_ERR_RA_NOT_AUTHORIZED`) and streams zero file bytes.
 /// Helper for `r1_b3`: sends `update` + `set-path`, awaits trivial auth, invokes `mutate_policy`,
 /// then sends `finish-report`.
 fn send_report_across_policy_change(
@@ -3119,6 +3114,11 @@ fn send_report_across_policy_change(
   signed
 }
 
+/// R1 Blocker 3 red-first test (`A-947` live policy re-validation): Do open an authenticated
+/// `svn://` session, send `update` + `set-path`, then mutate policy via `SetRepositoryPolicy`
+/// BEFORE sending `finish-report`: (a) deny `/trunk/secret`, and (b) revoke `/` entirely. Expect:
+/// (a) never streams `TOP-SECRET-BYTES-R1-B3` (emits `absent-dir` for `secret`), and (b) aborts
+/// cleanly with `abort-edit` + `170001` (`SVN_ERR_RA_NOT_AUTHORIZED`) and streams zero file bytes.
 #[test]
 fn r1_b3_mid_report_policy_revocation_enforced_before_streaming() {
   let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
@@ -4027,9 +4027,8 @@ fn r2_p1_2_transient_budget_exhaustion_streams_cleanly_without_false_e160004() {
   let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, authz_subtree_dump(1, 4, 256));
   assert_eq!(youngest, 2);
 
-  // Case (a): call `load_batch_texts` directly on LISTENER while `ShardBudget` is held at 0
-  // admittable room; BEFORE fix this returns `None` (indistinguishable from missing store -> false
-  // E160004). Also verify a full live checkout succeeds when `ShardBudget` is held at 0 room.
+  // Case (a): run a full live checkout of non-HEAD r1 while `ShardBudget` is held at 0 admittable
+  // room, verifying transient pressure degrades cleanly to piecewise streaming without E160004.
   let saved_hold = crate::daemon::observe_at(&daemon, LISTENER, |state| {
     let prev = state.store.budget.hold();
     let room = state.store.budget.admittable();
@@ -4038,7 +4037,6 @@ fn r2_p1_2_transient_budget_exhaustion_streams_cleanly_without_false_e160004() {
     prev
   });
 
-  // Verify `load_batch_texts` does NOT claim missing store on a live served repo with intact disk.
   let greeting = slates_greeting();
   let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
   let mut signed = sign_in(port, &greeting, &url);
@@ -4053,8 +4051,9 @@ fn r2_p1_2_transient_budget_exhaustion_streams_cleanly_without_false_e160004() {
   let (wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
   let wire_str = String::from_utf8_lossy(&wire);
 
-  // Now simulate the exact mid-batch pressure race: collect batch while budget is open, THEN
-  // tighten `ShardBudget` to 0 admittable right before `load_batch_texts` runs!
+  // Case (b): simulate the exact mid-batch pressure race by tightening `ShardBudget` to 0
+  // admittable room right before calling `load_batch_texts` directly on LISTENER, verifying it
+  // returns typed `LoadBatchError::Budget` rather than `StoreMissing` (false E160004).
   crate::daemon::observe_at(&daemon, LISTENER, move |state| {
     state.store.budget.set_hold(saved_hold);
   });
@@ -4173,7 +4172,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
   use slates_svn::handshake::ClientCapabilities;
   use slates_svn::report::drive::batch::{BatchOp, CollectedWireBatch, RaSvnDriveEncoder};
   use slates_svn::report::drive::{Drive, Sources as DriveSources};
-  use slates_svn::report::{Depth, PathInfo, Report, Request, RequestKind};
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
   use slates_svn::serve::{Connection, Limits};
   use slates_svn::svndiff::{Compression, Version};
 
@@ -4282,7 +4281,6 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
           bound_ns: 0,
           is_loopback: true,
           buffers_reserved: false,
-          report_edit_active: false,
           opened: Some(opened),
           principal: Some(principal),
           rules_stamp: stamp,
@@ -4328,7 +4326,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
         .with_encoding(encoding.0, encoding.1)
         .with_direct_updates(true);
       let mut enc_raw = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
-      let (raw_authz, link_authz) = crate::state::with_state(|state| {
+      let (raw_authz, link_authz, enc_raw, enc_link) = crate::state::with_state(|state| {
         let mut raw_secret_batch: Option<CollectedWireBatch> = None;
         crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
           let sources = DriveSources {
@@ -4434,8 +4432,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
         let mut link_file_batch = link_file_batch
           .expect("non-vacuity: must collect BatchOp::File for link-path /vault/vault_secret.txt");
         let link_authz = super::batch_update::BatchAuthzPaths::take_from(&mut link_file_batch);
-        let _ = Request::read(RequestKind::Update, &[]);
-        (raw_authz, link_authz)
+        (raw_authz, link_authz, enc_raw, enc_link)
       })
       .expect("on shard");
 
@@ -4445,6 +4442,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
         super::batch_update::verify_batch_still_readable(
           &mut conv_raw,
           ("/trunk", initial_version),
+          &enc_raw,
           &raw_authz,
           &mut prefetch,
         ),
@@ -4454,6 +4452,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
         super::batch_update::verify_batch_still_readable(
           &mut conv_link,
           ("/trunk", initial_version),
+          &enc_link,
           &link_authz,
           &mut prefetch,
         ),
@@ -4503,6 +4502,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
       let raw_ok = super::batch_update::verify_batch_still_readable(
         &mut conv_raw,
         ("/trunk", initial_version),
+        &enc_raw,
         &raw_authz,
         &mut prefetch,
       );
@@ -4512,6 +4512,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
       let link_ok = super::batch_update::verify_batch_still_readable(
         &mut conv_link,
         ("/trunk", initial_version),
+        &enc_link,
         &link_authz,
         &mut prefetch,
       );
@@ -4533,6 +4534,7 @@ fn r2_p1_1_live_policy_revocation_blocks_raw_and_link_path_mid_stream() {
       let unscoped_ok = super::batch_update::verify_batch_still_readable(
         &mut conv_link,
         ("/trunk", initial_version),
+        &enc_link,
         &unscoped_authz,
         &mut prefetch,
       );
@@ -4651,4 +4653,1514 @@ fn r2_p2_5_store_loss_mid_edit_handshakes_abort_edit_and_delivers_clean_e160004(
   crate::daemon::observe_at(&daemon, LISTENER, move |state| {
     state.vcs_disk = saved_disk;
   });
+}
+
+/// Builds a 2-revision dump for R3 Blocker 2: r1 adds `/trunk/{pub.txt,secret_del.txt,secret_rep.txt}`
+/// and `/vault/secret.txt`; r2 modifies `/trunk/pub.txt`, deletes `/trunk/secret_del.txt`, replaces
+/// `/trunk/secret_rep.txt` with a directory, and deletes `/vault/secret.txt`.
+fn r3_b2_delete_authz_dump() -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0 = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let r2 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:02.000000Z")
+  );
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000003002\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: vault\nNode-kind: dir\nNode-action: add\n\n",
+    r0.len(),
+    r1.len()
+  )
+  .into_bytes();
+  let push_file = |dump: &mut Vec<u8>, path: &str, action: &str, body: &[u8]| {
+    let hdr = format!(
+      "Node-path: {path}\nNode-kind: file\nNode-action: {action}\n\
+       Text-content-length: {0}\nContent-length: {0}\n\n",
+      body.len()
+    );
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  push_file(&mut dump, "trunk/pub.txt", "add", b"PUB-V1\n");
+  push_file(&mut dump, "trunk/secret_del.txt", "add", b"SECRET-DEL-V1\n");
+  push_file(&mut dump, "trunk/secret_rep.txt", "add", b"SECRET-REP-V1\n");
+  push_file(&mut dump, "vault/secret.txt", "add", b"VAULT-SECRET-V1\n");
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n{r2}\n\
+       Node-path: trunk/secret_del.txt\nNode-action: delete\n\n\
+       Node-path: trunk/secret_rep.txt\nNode-action: delete\n\n\
+       Node-path: trunk/secret_rep.txt\nNode-kind: dir\nNode-action: add\n\n\
+       Node-path: vault/secret.txt\nNode-action: delete\n\n",
+      r2.len()
+    )
+    .as_bytes(),
+  );
+  push_file(&mut dump, "trunk/pub.txt", "change", b"PUB-V2\n");
+  dump
+}
+
+/// Applies explicit path-policy rules at `expected_version` on `partition`.
+fn set_path_policy_rules(
+  daemon: &crate::daemon::Daemon,
+  partition: usize,
+  repository: &str,
+  expected_version: u64,
+  rules: Vec<slates_ipc::protocol::PolicyRule>,
+) {
+  let repo = repository.to_owned();
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: repo,
+        read: expected_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// R3 Blocker 2 red-first live server test: Do deny `/trunk/secret_del.txt` and
+/// `/trunk/secret_rep.txt` BEFORE starting an `svn://` r1->r2 update while `ShardBudget` is held
+/// at `admittable() == 0` (pressure hold -> piecewise fallback). Expect: update completes cleanly
+/// with `( close-edit ( ) ) ` and ZERO spurious `E170001`.
+#[test]
+fn r3_b2_live_predenied_delete_succeeds_under_pressure_hold() {
+  use slates_ipc::protocol::{PolicyEffect, PolicyNames, PolicyRight, PolicyRule, PolicyWho};
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b2-predenied-", LISTENER);
+  let (_, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b2_delete_authz_dump());
+  assert_eq!(youngest, 2);
+  let rule = |pattern: &str, effect| PolicyRule {
+    names: PolicyNames::Paths,
+    pattern: pattern.to_owned(),
+    right: PolicyRight::Read,
+    effect,
+    who: PolicyWho::Anyone,
+  };
+  set_path_policy_rules(
+    &daemon,
+    LISTENER,
+    &name,
+    0,
+    vec![
+      rule("/", PolicyEffect::Allow),
+      rule("/trunk/secret_del.txt", PolicyEffect::Deny),
+      rule("/trunk/secret_rep.txt", PolicyEffect::Deny),
+    ],
+  );
+  let saved_hold = crate::daemon::observe_at(&daemon, LISTENER, |state| {
+    let prev = state.store.budget.hold();
+    let room = state.store.budget.admittable();
+    state.store.budget.set_hold(prev.saturating_add(room));
+    assert_eq!(state.store.budget.admittable(), 0);
+    prev
+  });
+
+  let greeting = slates_greeting();
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let mut signed = sign_in(port, &greeting, &url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 2 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 false ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write r1->r2 update");
+  let (wire, saw_close) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  crate::daemon::observe_at(&daemon, LISTENER, move |state| {
+    state.store.budget.set_hold(saved_hold);
+  });
+  let wire_str = String::from_utf8_lossy(&wire);
+  assert!(
+    saw_close && !wire_str.contains("abort-edit") && !wire_str.contains("170001"),
+    "pre-denied deleted/replaced paths under pressure hold must NOT emit spurious E170001: {wire_str}"
+  );
+  assert!(
+    wire_str.contains("PUB-V2"),
+    "readable /trunk/pub.txt update must still stream: {wire_str}"
+  );
+}
+
+/// Builds an established on-shard [`super::Conversation`] with active live policy rules.
+fn make_shard_conversation(
+  repo_id: slates_db::catalog::RepositoryId,
+  name: &str,
+  uuid: &[u8],
+  limits: slates_svn::serve::Limits,
+) -> super::Conversation {
+  let mut out = Vec::new();
+  let mut conn = slates_svn::serve::Connection::new(limits, &mut out).expect("conn");
+  let root_url = format!("svn://127.0.0.1/{name}");
+  let open_wire = format!(
+    "( 2 ( edit-pipeline svndiff1 absent-entries depth mergeinfo log-revprops ) {}:{} ) ",
+    root_url.len(),
+    root_url
+  );
+  let budget = slates_svn::report::exchange::Budget {
+    room: limits.item_bytes,
+    steps: limits.most_open,
+    quantum: None,
+  };
+  let turn = conn
+    .receive(
+      None::<&slates_svn::serve::Sources<'_, crate::vcs_store::svn_texts::SvnView<'_>>>,
+      open_wire.as_bytes(),
+      &mut out,
+      budget,
+    )
+    .expect("open handshake");
+  assert!(matches!(turn, slates_svn::serve::Turn::Opened { .. }));
+  let repo_meta = slates_svn::handshake::Repository {
+    uuid,
+    root_url: root_url.as_bytes(),
+    realm: uuid,
+    mergeinfo: true,
+    anonymous: false,
+    tunnel_user: Some(b"owner"),
+    cram_md5: false,
+  };
+  assert_eq!(
+    conn.open(&repo_meta, &mut out),
+    Ok(slates_svn::handshake::Access::Asked)
+  );
+  let turn = conn
+    .receive(
+      None::<&slates_svn::serve::Sources<'_, crate::vcs_store::svn_texts::SvnView<'_>>>,
+      b"( EXTERNAL ( 0: ) ) ",
+      &mut out,
+      budget,
+    )
+    .expect("establish session");
+  assert!(matches!(turn, slates_svn::serve::Turn::Established { .. }));
+  let opened = super::Opened {
+    id: repo_id,
+    name: name.to_owned(),
+    texts: slates_svn::commit::drive::HeldTexts::default(),
+  };
+  let principal = owner();
+  let mut stamp = None;
+  let _ = super::sync_session_rules(&mut conn, &opened, &principal, &mut stamp);
+  super::Conversation {
+    connection: conn,
+    input: Vec::new(),
+    limits,
+    bound_ns: 0,
+    is_loopback: true,
+    buffers_reserved: false,
+    opened: Some(opened),
+    principal: Some(principal),
+    rules_stamp: stamp,
+    commits: 0,
+    held: None,
+    fetched: None,
+    brought: crate::vcs_store::svn_view::BroughtBases::default(),
+  }
+}
+
+/// Opens a connected `(server, client)` loopback `slates_rt::tcp::TcpStream` pair on the current
+/// shard.
+async fn open_shard_loopback_pair() -> (slates_rt::tcp::TcpStream, slates_rt::tcp::TcpStream) {
+  let listener =
+    slates_rt::tcp::TcpListener::bind_shared(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), 8)
+      .expect("bind loopback");
+  let port = listener.local_addr().expect("addr").port();
+  let client_fut = slates_rt::tcp::TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+  let client = client_fut.await.expect("connect loopback");
+  let server = listener.accept().await.expect("accept loopback");
+  (server, client)
+}
+
+/// Applies `rules` on the current shard at `expected_version`.
+fn dispatch_policy_on_shard(
+  repo: &str,
+  expected_version: u64,
+  rules: Vec<slates_ipc::protocol::PolicyRule>,
+) {
+  let reply = crate::state::with_state(|state| {
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: repo.to_owned(),
+        read: expected_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  })
+  .expect("on shard");
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// Helper: constructs a `PolicyRule` for path reads.
+fn path_read_rule(
+  pattern: &str,
+  effect: slates_ipc::protocol::PolicyEffect,
+) -> slates_ipc::protocol::PolicyRule {
+  slates_ipc::protocol::PolicyRule {
+    names: slates_ipc::protocol::PolicyNames::Paths,
+    pattern: pattern.to_owned(),
+    right: slates_ipc::protocol::PolicyRight::Read,
+    effect,
+    who: slates_ipc::protocol::PolicyWho::Anyone,
+  }
+}
+
+/// Builds a 2-revision dump for R3 Blocker 1: `/trunk/secret/aaa_first.bin` (40 KiB, unchanged
+/// in r2 -> RAM), `/trunk/secret/bbb_sub/b.bin` (40 KiB, modified in r2 -> r1 on `vcs_disk`), and
+/// `/trunk/secret/zzz_leaked_child.txt` (40 KiB, r1).
+fn r3_b1_open_parent_dump() -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0 = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let r2 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:02.000000Z")
+  );
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000003001\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/secret\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/secret/bbb_sub\nNode-kind: dir\nNode-action: add\n\n",
+    r0.len(),
+    r1.len()
+  )
+  .into_bytes();
+  let push_file = |dump: &mut Vec<u8>, path: &str, action: &str, body: &[u8]| {
+    let hdr = format!(
+      "Node-path: {path}\nNode-kind: file\nNode-action: {action}\n\
+       Text-content-length: {0}\nContent-length: {0}\n\n",
+      body.len()
+    );
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  let body_a = vec![b'A'; 40 * 1024];
+  let body_b1 = vec![b'B'; 40 * 1024];
+  let body_b2 = vec![b'C'; 40 * 1024];
+  let body_z = vec![b'Z'; 40 * 1024];
+  push_file(&mut dump, "trunk/secret/aaa_first.bin", "add", &body_a);
+  push_file(&mut dump, "trunk/secret/bbb_sub/b.bin", "add", &body_b1);
+  push_file(
+    &mut dump,
+    "trunk/secret/zzz_leaked_child.txt",
+    "add",
+    &body_z,
+  );
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n{r2}\n",
+      r2.len()
+    )
+    .as_bytes(),
+  );
+  push_file(&mut dump, "trunk/secret/bbb_sub/b.bin", "change", &body_b2);
+  dump
+}
+
+/// R3 Blocker 1 red-first test (mid-batch open-parent revocation during `process_batch_ops`):
+/// Do open `/trunk/secret` on `Drive` + `RaSvnDriveEncoder` (Batch 1), then run `stream_batches`
+/// so Batch 2 collects `/trunk/secret/bbb_sub/b.bin` (on `vcs_disk`) while `/trunk/secret` stays
+/// open and `/trunk/secret/zzz_leaked_child.txt` remains queued. While Batch 2 awaits
+/// `load_batch_texts`, mutate policy to v2 denying `/trunk/secret` while keeping `/trunk` and
+/// `/trunk/secret/bbb_sub` readable. Expect: `stream_batches` aborts with `E170001` and leaks
+/// ZERO `zzz_leaked_child.txt` filenames.
+#[test]
+fn r3_b1_mid_batch_open_parent_revocation_aborts_without_leaking_children() {
+  use slates_ipc::protocol::PolicyEffect;
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::drive::{Drive, Sources as DriveSources};
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
+  use slates_svn::serve::Limits;
+  use slates_svn::svndiff::{Compression, Version};
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b1-open-parent-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b1_open_parent_dump());
+  assert_eq!(youngest, 2);
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Zero, Compression::Stored);
+  let name_run = name.clone();
+  let (outcome, wire_bytes) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let mut conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003001",
+        limits,
+      );
+      conv.held =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten();
+      let report = Report {
+        kind: RequestKind::Update,
+        anchor: "/trunk".to_owned(),
+        operand: String::new(),
+        target_path: "/trunk".to_owned(),
+        target_revision: 1,
+        source_revision: 1,
+        requested_depth: Depth::Infinity,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: PathInfo {
+          path: String::new(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: true,
+          lock_token: None,
+          link_path: None,
+        },
+        paths: Vec::new(),
+      };
+      let mut drive = Drive::new(report, b"00000000-0000-4000-8000-000000003001")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let rules = conv.connection.read_rules().cloned();
+
+      // Advance Batch 1 (`open-root` + `add-dir(secret)` + `aaa_first.bin`) so `encoder` holds
+      // `["/trunk", "/trunk/secret"]` open before Batch 2 begins.
+      crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_held_in(
+          state,
+          conv.held.as_ref().expect("hold"),
+          |lent| {
+            let sources = DriveSources {
+              index: lent.index,
+              repository: lent.repository,
+              locks: lent.locks,
+              now: lent.now,
+              rules: rules.as_ref(),
+            };
+            let b1 = drive
+              .collect_wire_batch(&mut encoder, &sources, (16, 64 * 1024), || false)
+              .expect("collect batch 1");
+            assert_eq!(
+              b1.file_count, 1,
+              "non-vacuity: batch 1 collects aaa_first.bin"
+            );
+          },
+        )
+        .expect("lent held");
+      })
+      .expect("on shard");
+      let open_now: Vec<&str> = encoder.open_paths().collect();
+      assert_eq!(
+        open_now,
+        vec!["/trunk", "/trunk/secret", "/trunk/secret/bbb_sub"],
+        "non-vacuity: /trunk/secret must be an open parent frame on encoder before batch 2"
+      );
+
+      // Tighten `ShardBudget` so `half_batch_cap == 64 KiB` (Batch 2 takes `bbb_sub/b.bin`,
+      // Batch 3 would take `zzz_leaked_child.txt`), keeping 128 KiB admittable for normal path.
+      let prev_hold = crate::state::with_state(|state| {
+        let prev = state.store.budget.hold();
+        let room = state.store.budget.admittable();
+        let keep = 128 * 1024u64;
+        state
+          .store
+          .budget
+          .set_hold(prev.saturating_add(room.saturating_sub(keep)));
+        prev
+      })
+      .expect("on shard");
+
+      let (server, client) = open_shard_loopback_pair().await;
+      let (wire_tx, wire_rx) = std::sync::mpsc::sync_channel(1);
+      let drain_task = slates_rt::futures::spawn(async move {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+          match client.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+          }
+        }
+        let _ = wire_tx.send(received);
+      })
+      .expect("spawn drain");
+
+      // Spawn a same-shard task that mutates policy on Batch 2's VERY FIRST yield (`load_batch_texts`
+      // awaiting `b.bin` from `StoreOwner`): revokes `/trunk/secret` while keeping `/trunk` and
+      // `/trunk/secret/bbb_sub` readable!
+      let repo_mut = name_run.clone();
+      let mutator = slates_rt::futures::spawn(async move {
+        dispatch_policy_on_shard(
+          &repo_mut,
+          0,
+          vec![
+            path_read_rule("/", PolicyEffect::Allow),
+            path_read_rule("/trunk/secret", PolicyEffect::Deny),
+            path_read_rule("/trunk/secret/bbb_sub", PolicyEffect::Allow),
+          ],
+        );
+      })
+      .expect("spawn mutator");
+
+      let mut out = Vec::new();
+      let mut prefetch = None;
+      let outcome = super::batch_update::stream_batches(
+        &server,
+        &mut conv,
+        (repo_id, "/trunk", &mut drive, &mut encoder),
+        &mut out,
+        &mut prefetch,
+      )
+      .await;
+      drop(server);
+      let _ = slates_rt::futures::join(mutator).await;
+      let _ = slates_rt::futures::join(drain_task).await;
+      let wire = wire_rx.recv().expect("received wire bytes");
+      let _ = crate::state::with_state(|state| state.store.budget.set_hold(prev_hold));
+      (outcome, wire)
+    },
+    IMPORT_PATIENCE,
+  );
+  let wire_str = String::from_utf8_lossy(&wire_bytes);
+  assert!(
+    matches!(
+      outcome,
+      super::batch_update::DriveOutcome::Aborted(Some(ref failure))
+        if failure.code == super::NOT_AUTHORIZED
+    ),
+    "mid-batch open-parent revocation must abort with E170001, got {outcome:?}; wire={wire_str}"
+  );
+  assert!(
+    !wire_str.contains("zzz_leaked_child"),
+    "mid-batch open-parent revocation must leak zero remaining child names: {wire_str}"
+  );
+}
+
+/// R3 Blocker 1 (piecewise fallback path): Do open `/trunk/secret` on `encoder`, collect Batch 2
+/// containing `/trunk/secret/bbb_sub/b.bin` (whose own paths stay readable), mutate policy to v2
+/// denying `/trunk/secret` while keeping `/trunk` and `/trunk/secret/bbb_sub` readable, and call
+/// `stream_batch_ops_piecewise`. Expect: `ProcessOutcome::PolicyDenied` and ZERO wire bytes sent.
+#[test]
+fn r3_b1_mid_batch_open_parent_revocation_aborts_on_piecewise_fallback() {
+  use slates_ipc::protocol::PolicyEffect;
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::drive::{Drive, Sources as DriveSources};
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
+  use slates_svn::serve::Limits;
+  use slates_svn::svndiff::{Compression, Version};
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b1-pw-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b1_open_parent_dump());
+  assert_eq!(youngest, 2);
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Zero, Compression::Stored);
+  let name_run = name.clone();
+  let (outcome, wire_len) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let mut conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003001",
+        limits,
+      );
+      conv.held =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten();
+      let initial_v = match conv.rules_stamp.as_ref() {
+        Some(super::RulesStamp::Live { policy_version, .. }) => Some(*policy_version),
+        _ => None,
+      };
+      let report = Report {
+        kind: RequestKind::Update,
+        anchor: "/trunk".to_owned(),
+        operand: String::new(),
+        target_path: "/trunk".to_owned(),
+        target_revision: 1,
+        source_revision: 1,
+        requested_depth: Depth::Infinity,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: PathInfo {
+          path: String::new(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: true,
+          lock_token: None,
+          link_path: None,
+        },
+        paths: Vec::new(),
+      };
+      let mut drive = Drive::new(report, b"00000000-0000-4000-8000-000000003001")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let rules = conv.connection.read_rules().cloned();
+      let mut batch2 = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_held_in(state, conv.held.as_ref().expect("hold"), |lent| {
+          let sources = DriveSources {
+            index: lent.index,
+            repository: lent.repository,
+            locks: lent.locks,
+            now: lent.now,
+            rules: rules.as_ref(),
+          };
+          let _b1 = drive
+            .collect_wire_batch(&mut encoder, &sources, (16, 64 * 1024), || false)
+            .expect("collect batch 1");
+          drive
+            .collect_wire_batch(&mut encoder, &sources, (16, 64 * 1024), || false)
+            .expect("collect batch 2")
+        })
+        .expect("lent held")
+      })
+      .expect("on shard");
+      assert!(
+        encoder.open_paths().any(|p| p == "/trunk/secret"),
+        "non-vacuity: /trunk/secret must remain open on encoder"
+      );
+      dispatch_policy_on_shard(
+        &name_run,
+        initial_v.expect("initial version"),
+        vec![
+          path_read_rule("/", PolicyEffect::Allow),
+          path_read_rule("/trunk/secret", PolicyEffect::Deny),
+          path_read_rule("/trunk/secret/bbb_sub", PolicyEffect::Allow),
+        ],
+      );
+      let authz_paths = super::batch_update::BatchAuthzPaths::take_from(&mut batch2);
+      let ops = core::mem::take(&mut batch2.ops);
+      let (server, client) = open_shard_loopback_pair().await;
+      let (drain_task, wire_rx) = spawn_client_drain(client);
+      let mut out = Vec::new();
+      let outcome = super::batch_update::stream_batch_ops_piecewise(
+        &server,
+        &mut conv,
+        (repo_id, ("/trunk", initial_v), &encoder, &authz_paths),
+        ops,
+        &mut out,
+      )
+      .await;
+      drop(server);
+      let _ = slates_rt::futures::join(drain_task).await;
+      let wire = wire_rx.recv().expect("wire bytes");
+      (outcome, wire.len())
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(
+    outcome,
+    super::batch_update::ProcessOutcome::PolicyDenied,
+    "piecewise fallback must reject mid-batch open-parent revocation"
+  );
+  assert_eq!(
+    wire_len, 0,
+    "piecewise fallback must write zero bytes when open parent was revoked mid-batch"
+  );
+}
+
+/// R3 Blocker 2 (unrelated policy bump + deleted `link-path` canonical revocation): Do (a) collect
+/// an r1->r2 batch with pre-denied `/trunk/secret_del.txt` + `/trunk/secret_rep.txt`, bump policy
+/// version on an unrelated path `/unrelated`, and verify `verify_batch_still_readable` succeeds;
+/// and (b) collect a deleted-only `link-path` `"linked"` -> `"/vault/secret.txt"` batch while
+/// readable, then revoke `/vault/secret.txt` (keeping `/trunk` and `/trunk/linked` readable) and
+/// verify `verify_batch_still_readable` aborts (`false`).
+#[test]
+fn r3_b2_unrelated_bump_passes_and_deleted_link_path_revocation_aborts() {
+  use slates_ipc::protocol::PolicyEffect;
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::drive::{Drive, Sources as DriveSources};
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
+  use slates_svn::serve::Limits;
+  use slates_svn::svndiff::{Compression, Version};
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b2-bump-link-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b2_delete_authz_dump());
+  assert_eq!(youngest, 2);
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Zero, Compression::Stored);
+  let name_run = name.clone();
+  let (unrelated_bump_ok, link_revoke_ok) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      // Part (a): pre-denied deleted/replaced paths survive an unrelated policy version bump.
+      dispatch_policy_on_shard(
+        &name_run,
+        0,
+        vec![
+          path_read_rule("/", PolicyEffect::Allow),
+          path_read_rule("/trunk/secret_del.txt", PolicyEffect::Deny),
+          path_read_rule("/trunk/secret_rep.txt", PolicyEffect::Deny),
+        ],
+      );
+      let mut conv_a = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003002",
+        limits,
+      );
+      let report_a = Report {
+        kind: RequestKind::Update,
+        anchor: "/trunk".to_owned(),
+        operand: String::new(),
+        target_path: "/trunk".to_owned(),
+        target_revision: 2,
+        source_revision: 1,
+        requested_depth: Depth::Infinity,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: PathInfo {
+          path: String::new(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: false,
+          lock_token: None,
+          link_path: None,
+        },
+        paths: Vec::new(),
+      };
+      let mut drive_a = Drive::new(report_a, b"00000000-0000-4000-8000-000000003002")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut enc_a = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let rules_a = conv_a.connection.read_rules().cloned();
+      let mut batch_a = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
+          let sources = DriveSources {
+            index: lent.index,
+            repository: lent.repository,
+            locks: lent.locks,
+            now: lent.now,
+            rules: rules_a.as_ref(),
+          };
+          drive_a
+            .collect_wire_batch(&mut enc_a, &sources, (16, 128 * 1024), || false)
+            .expect("collect pre-denied delete batch")
+        })
+        .expect("lent")
+      })
+      .expect("on shard");
+      let authz_a = super::batch_update::BatchAuthzPaths::take_from(&mut batch_a);
+      dispatch_policy_on_shard(
+        &name_run,
+        1,
+        vec![
+          path_read_rule("/", PolicyEffect::Allow),
+          path_read_rule("/trunk/secret_del.txt", PolicyEffect::Deny),
+          path_read_rule("/trunk/secret_rep.txt", PolicyEffect::Deny),
+          path_read_rule("/unrelated", PolicyEffect::Deny),
+        ],
+      );
+      let mut prefetch = None;
+      let unrelated_ok = super::batch_update::verify_batch_still_readable(
+        &mut conv_a,
+        ("/trunk", Some(1)),
+        &enc_a,
+        &authz_a,
+        &mut prefetch,
+      );
+
+      // Part (b): deleted-only `link-path` `"linked"` -> `"/vault/secret.txt"` aborts when
+      // canonical `/vault/secret.txt` is revoked mid-stream (while `/trunk` + `/trunk/linked`
+      // stay readable).
+      dispatch_policy_on_shard(&name_run, 2, vec![path_read_rule("/", PolicyEffect::Allow)]);
+      let mut conv_b = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003002",
+        limits,
+      );
+      let report_b = Report {
+        kind: RequestKind::Update,
+        anchor: "/trunk".to_owned(),
+        operand: String::new(),
+        target_path: "/trunk".to_owned(),
+        target_revision: 2,
+        source_revision: 1,
+        requested_depth: Depth::Infinity,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: PathInfo {
+          path: String::new(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: false,
+          lock_token: None,
+          link_path: None,
+        },
+        paths: vec![PathInfo {
+          path: "linked".to_owned(),
+          revision: Some(1),
+          depth: Depth::Infinity,
+          start_empty: false,
+          lock_token: None,
+          link_path: Some("/vault/secret.txt".to_owned()),
+        }],
+      };
+      let mut drive_b = Drive::new(report_b, b"00000000-0000-4000-8000-000000003002")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut enc_b = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+      let rules_b = conv_b.connection.read_rules().cloned();
+      let mut batch_b = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
+          let sources = DriveSources {
+            index: lent.index,
+            repository: lent.repository,
+            locks: lent.locks,
+            now: lent.now,
+            rules: rules_b.as_ref(),
+          };
+          drive_b
+            .collect_wire_batch(&mut enc_b, &sources, (16, 128 * 1024), || false)
+            .expect("collect deleted link-path batch")
+        })
+        .expect("lent")
+      })
+      .expect("on shard");
+      let authz_b = super::batch_update::BatchAuthzPaths::take_from(&mut batch_b);
+      dispatch_policy_on_shard(
+        &name_run,
+        3,
+        vec![
+          path_read_rule("/", PolicyEffect::Allow),
+          path_read_rule("/vault/secret.txt", PolicyEffect::Deny),
+        ],
+      );
+      let link_ok = super::batch_update::verify_batch_still_readable(
+        &mut conv_b,
+        ("/trunk", Some(3)),
+        &enc_b,
+        &authz_b,
+        &mut prefetch,
+      );
+      (unrelated_ok, link_ok)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert!(
+    unrelated_bump_ok,
+    "pre-denied deleted/replaced paths must survive an unrelated policy version bump"
+  );
+  assert!(
+    !link_revoke_ok,
+    "revoking canonical /vault/secret.txt mid-stream must block deleted-only link-path batch"
+  );
+}
+
+/// Spawns a same-shard task draining `client` until EOF, returning `(task_id, rx)`.
+fn spawn_client_drain(
+  client: slates_rt::tcp::TcpStream,
+) -> (slates_rt::TaskId, std::sync::mpsc::Receiver<Vec<u8>>) {
+  let (tx, rx) = std::sync::mpsc::sync_channel(1);
+  let task = slates_rt::futures::spawn(async move {
+    let mut received = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+      match client.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => received.extend_from_slice(&buf[..n]),
+      }
+    }
+    let _ = tx.send(received);
+  })
+  .expect("spawn drain");
+  (task, rx)
+}
+
+/// Builds a 2-revision dump for R3 Blocker 3 piecewise tests: `/trunk/sub` (custom dir prop ->
+/// `BatchOp::Raw`), `/trunk/sub/small_ram.txt` (4 KiB RAM), `/trunk/sub/multi_ram.bin` (300 KiB =
+/// 3 full `WINDOW_LIMIT` windows, RAM-resident in green), and `/trunk/sub/multi_disk.bin` (260 KiB
+/// = 3 windows, modified in r2 so r1 lives on `vcs_disk`).
+fn r3_b3_piecewise_dump() -> Vec<u8> {
+  let prop =
+    |name: &str, value: &str| format!("K {}\n{name}\nV {}\n{value}\n", name.len(), value.len());
+  let r0 = format!(
+    "{}PROPS-END\n",
+    prop("svn:date", "2026-12-09T00:00:00.000000Z")
+  );
+  let r1 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:01.000000Z")
+  );
+  let r2 = format!(
+    "{}{}PROPS-END\n",
+    prop("svn:author", "alice"),
+    prop("svn:date", "2026-12-09T00:00:02.000000Z")
+  );
+  let dir_props = format!("{}PROPS-END\n", prop("custom:dir", "PIECEWISE-RAW-PROP"));
+  let mut dump = format!(
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000003003\n\n\
+     Revision-number: 0\nProp-content-length: {0}\nContent-length: {0}\n\n{r0}\n\
+     Revision-number: 1\nProp-content-length: {1}\nContent-length: {1}\n\n{r1}\n\
+     Node-path: trunk\nNode-kind: dir\nNode-action: add\n\n\
+     Node-path: trunk/sub\nNode-kind: dir\nNode-action: add\n\
+     Prop-content-length: {2}\nContent-length: {2}\n\n{dir_props}\n",
+    r0.len(),
+    r1.len(),
+    dir_props.len()
+  )
+  .into_bytes();
+  let push_file = |dump: &mut Vec<u8>, path: &str, action: &str, body: &[u8]| {
+    let hdr = format!(
+      "Node-path: {path}\nNode-kind: file\nNode-action: {action}\n\
+       Text-content-length: {0}\nContent-length: {0}\n\n",
+      body.len()
+    );
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(body);
+    dump.extend_from_slice(b"\n\n");
+  };
+  let small_ram = vec![b'S'; 4 * 1024];
+  let multi_ram = vec![b'M'; 307_200];
+  let multi_disk_r1 = vec![b'D'; 260 * 1024];
+  let multi_disk_r2 = vec![b'E'; 128];
+  push_file(&mut dump, "trunk/sub/small_ram.txt", "add", &small_ram);
+  push_file(&mut dump, "trunk/sub/multi_ram.bin", "add", &multi_ram);
+  push_file(&mut dump, "trunk/sub/multi_disk.bin", "add", &multi_disk_r1);
+  dump.extend_from_slice(
+    format!(
+      "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n{r2}\n",
+      r2.len()
+    )
+    .as_bytes(),
+  );
+  push_file(
+    &mut dump,
+    "trunk/sub/multi_disk.bin",
+    "change",
+    &multi_disk_r2,
+  );
+  dump
+}
+
+/// Collects a real `CollectedWireBatch` and `RaSvnDriveEncoder` at `revision` on the current shard.
+fn collect_r3_b3_batch(
+  hold: &crate::vcs_store::svn_view::SvnHold,
+  rules: Option<&slates_svn::authz::PrincipalRules>,
+  revision: u64,
+  limits: slates_svn::serve::Limits,
+) -> (
+  slates_svn::report::drive::batch::CollectedWireBatch,
+  slates_svn::report::drive::batch::RaSvnDriveEncoder,
+) {
+  use slates_svn::handshake::ClientCapabilities;
+  use slates_svn::report::drive::batch::RaSvnDriveEncoder;
+  use slates_svn::report::drive::{Drive, Sources as DriveSources};
+  use slates_svn::report::{Depth, PathInfo, Report, RequestKind};
+  use slates_svn::svndiff::{Compression, Version};
+
+  let caps = ClientCapabilities {
+    svndiff1: false,
+    accepts_svndiff2: false,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let encoding = (Version::Zero, Compression::Stored);
+  let report = Report {
+    kind: RequestKind::Update,
+    anchor: "/trunk".to_owned(),
+    operand: String::new(),
+    target_path: "/trunk".to_owned(),
+    target_revision: revision,
+    source_revision: revision,
+    requested_depth: Depth::Infinity,
+    text_deltas: true,
+    send_copyfrom_args: false,
+    ignore_ancestry: false,
+    is_switch: false,
+    target_info: PathInfo {
+      path: String::new(),
+      revision: Some(revision),
+      depth: Depth::Infinity,
+      start_empty: true,
+      lock_token: None,
+      link_path: None,
+    },
+    paths: Vec::new(),
+  };
+  let mut drive = Drive::new(report, b"00000000-0000-4000-8000-000000003003")
+    .with_encoding(encoding.0, encoding.1)
+    .with_direct_updates(true);
+  let mut encoder = RaSvnDriveEncoder::new(&caps, limits.most_open, encoding);
+  let batch = crate::state::with_state(|state| {
+    crate::vcs_store::svn_view::lend_held_in(state, hold, |lent| {
+      let sources = DriveSources {
+        index: lent.index,
+        repository: lent.repository,
+        locks: lent.locks,
+        now: lent.now,
+        rules,
+      };
+      drive
+        .collect_wire_batch(&mut encoder, &sources, (16, 4 * 1024 * 1024), || false)
+        .expect("collect r3_b3 batch")
+    })
+    .expect("lent held")
+  })
+  .expect("on shard");
+  (batch, encoder)
+}
+
+/// Independent oracle: loads all `BatchOp::File` texts and encodes via `encode_batch_ops_wire`.
+async fn encode_oracle_batch_wire(
+  repo_id: slates_db::catalog::RepositoryId,
+  hold: &crate::vcs_store::svn_view::SvnHold,
+  ops: &[slates_svn::report::drive::batch::BatchOp],
+) -> Vec<u8> {
+  use slates_svn::report::drive::batch::{
+    BatchFileWireInput, BatchOp, PreparedBatchOp, encode_batch_ops_wire,
+  };
+
+  let needed: Vec<_> = ops
+    .iter()
+    .filter_map(|op| match op {
+      BatchOp::File(spec) => spec.text_identity.map(|id| (id, spec.text_size)),
+      BatchOp::Raw(_) => None,
+    })
+    .collect();
+  let mut prefetch = None;
+  let (loaded, _lease) =
+    crate::vcs_store::svn_texts::load_batch_texts(repo_id, Some(hold), &needed, &mut prefetch)
+      .await
+      .expect("oracle load_batch_texts");
+  let prepared: Vec<PreparedBatchOp> = ops
+    .iter()
+    .map(|op| match op {
+      BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes.clone()),
+      BatchOp::File(spec) => {
+        let text = spec
+          .text_identity
+          .as_ref()
+          .and_then(|id| loaded.get(id).cloned())
+          .unwrap_or_default();
+        PreparedBatchOp::File(Box::new(BatchFileWireInput {
+          spec: (**spec).clone(),
+          text,
+        }))
+      }
+    })
+    .collect();
+  encode_batch_ops_wire(&prepared).expect("oracle encode_batch_ops_wire")
+}
+
+/// Reads the current shard's `PIECE_FETCHED` counter value.
+fn shard_piece_fetched() -> u64 {
+  crate::state::with_state(|state| {
+    state
+      .refusals
+      .get(crate::vcs_store::svn_texts::PIECE_FETCHED)
+      .copied()
+      .unwrap_or(0)
+  })
+  .unwrap_or(0)
+}
+
+/// Runs `stream_batch_ops_piecewise` over a fresh loopback socket pair and returns
+/// `(outcome, received_bytes)`.
+async fn run_piecewise_loopback(
+  conv: &mut super::Conversation,
+  (repo_id, version, encoder, authz): (
+    slates_db::catalog::RepositoryId,
+    Option<u64>,
+    &slates_svn::report::drive::batch::RaSvnDriveEncoder,
+    &super::batch_update::BatchAuthzPaths,
+  ),
+  ops: Vec<slates_svn::report::drive::batch::BatchOp>,
+) -> (super::batch_update::ProcessOutcome, Vec<u8>) {
+  let (server, client) = open_shard_loopback_pair().await;
+  let (drain, rx) = spawn_client_drain(client);
+  let mut out = Vec::new();
+  let outcome = super::batch_update::stream_batch_ops_piecewise(
+    &server,
+    conv,
+    (repo_id, ("/trunk", version), encoder, authz),
+    ops,
+    &mut out,
+  )
+  .await;
+  drop(server);
+  let _ = slates_rt::futures::join(drain).await;
+  (outcome, rx.recv().expect("loopback bytes"))
+}
+
+/// R3 Blocker 3 + P3/P4 behavioral test (parity, missing disk, fail-closed `None` rules):
+/// Do drive `stream_batch_ops_piecewise` directly over real `CollectedWireBatch`es containing BOTH
+/// `BatchOp::Raw` and multi-window (`> WINDOW_LIMIT`) `BatchOp::File` entries (both RAM-resident
+/// HEAD and non-HEAD `vcs_disk`-backed). Expect:
+/// - exact byte-for-byte parity with `encode_batch_ops_wire` on both RAM and `vcs_disk` batches,
+/// - zero `PIECE_FETCHED` disk reads for RAM-resident `multi_ram.bin`,
+/// - `ProcessOutcome::StoreFailed` when `state.vcs_disk = None` on non-HEAD `multi_disk.bin`,
+/// - fail-closed refusal (`PolicyDenied` / `false`) when `connection.read_rules()` is `None`.
+#[test]
+fn r3_b3_piecewise_parity_store_loss_and_fail_closed_none_rules() {
+  use slates_svn::report::drive::batch::BatchOp;
+  use slates_svn::serve::Limits;
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b3-parity-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b3_piecewise_dump());
+  assert_eq!(youngest, 2);
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let name_run = name.clone();
+  crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let mut conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003003",
+        limits,
+      );
+      let hold =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten()
+          .expect("hold");
+      let rules = conv.connection.read_rules().cloned();
+
+      // (a) Mixed Raw + small RAM + multi-window RAM-resident batch at r2 HEAD.
+      let (mut batch_r2, enc_r2) = collect_r3_b3_batch(&hold, rules.as_ref(), 2, limits);
+      assert!(
+        batch_r2.ops.iter().any(|op| matches!(op, BatchOp::Raw(_))),
+        "non-vacuity: r2 batch must contain BatchOp::Raw"
+      );
+      let r2_ids: Vec<_> = batch_r2
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+          BatchOp::File(s) => s.text_identity,
+          BatchOp::Raw(_) => None,
+        })
+        .collect();
+      assert!(
+        crate::vcs_store::svn_texts::SvnPrefetch::launch_held(repo_id, Some(&hold), r2_ids.clone())
+          .await
+          .expect("launch RAM cache prefetch")
+          .finish_into_cache()
+          .await,
+        "non-vacuity: r2 texts must load into RAM piece cache"
+      );
+      let multi_ram_id = batch_r2
+        .ops
+        .iter()
+        .find_map(|op| match op {
+          BatchOp::File(s) if s.target_path == "/trunk/sub/multi_ram.bin" => s.text_identity,
+          _ => None,
+        })
+        .expect("non-vacuity: multi_ram.bin");
+      let is_ram = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_held_in(state, &hold, |lent| {
+          crate::vcs_store::svn_texts::is_resident_in_view(lent.repository.texts, &multi_ram_id)
+        })
+      })
+      .flatten()
+      .unwrap_or(false);
+      assert!(is_ram, "non-vacuity: multi_ram.bin must be RAM-resident");
+      let oracle_r2 = encode_oracle_batch_wire(repo_id, &hold, &batch_r2.ops).await;
+      let authz_r2 = super::batch_update::BatchAuthzPaths::take_from(&mut batch_r2);
+      let ops_r2 = core::mem::take(&mut batch_r2.ops);
+      conv.held = Some(hold);
+      let fetched_before = shard_piece_fetched();
+      let (res_r2, wire_r2) =
+        run_piecewise_loopback(&mut conv, (repo_id, Some(0), &enc_r2, &authz_r2), ops_r2).await;
+      let fetched_after = shard_piece_fetched();
+      assert_eq!(res_r2, super::batch_update::ProcessOutcome::Sent);
+      assert_eq!(
+        wire_r2, oracle_r2,
+        "r2 RAM piecewise wire must match encode_batch_ops_wire byte-for-byte"
+      );
+      assert_eq!(
+        fetched_after, fetched_before,
+        "non-vacuity: RAM-resident r2 piecewise stream must execute zero disk fetches"
+      );
+
+      // (b) Mixed Raw + multi-window non-HEAD vcs_disk-backed batch at r1 (evict RAM cache first
+      // so `stream_file_windows_piecewise` exercises async `FetchedPiece::fetch` from `vcs_disk`).
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+      let hold_ref = conv.held.as_ref().expect("hold");
+      let (mut batch_r1, enc_r1) = collect_r3_b3_batch(hold_ref, rules.as_ref(), 1, limits);
+      let oracle_r1 = encode_oracle_batch_wire(repo_id, hold_ref, &batch_r1.ops).await;
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+      let authz_r1 = super::batch_update::BatchAuthzPaths::take_from(&mut batch_r1);
+      let ops_r1 = core::mem::take(&mut batch_r1.ops);
+      let disk_fetched_before = shard_piece_fetched();
+      let (res_r1, wire_r1) = run_piecewise_loopback(
+        &mut conv,
+        (repo_id, Some(0), &enc_r1, &authz_r1),
+        ops_r1.clone(),
+      )
+      .await;
+      let disk_fetched_after = shard_piece_fetched();
+      assert_eq!(res_r1, super::batch_update::ProcessOutcome::Sent);
+      assert!(
+        disk_fetched_after > disk_fetched_before,
+        "non-vacuity: non-HEAD r1 piecewise stream must fetch pieces from vcs_disk"
+      );
+      assert_eq!(
+        wire_r1, oracle_r1,
+        "r1 vcs_disk piecewise wire must match encode_batch_ops_wire byte-for-byte"
+      );
+
+      // (c) Missing disk -> `ProcessOutcome::StoreFailed`.
+      conv.fetched = None;
+      let saved_disk = crate::state::with_state(|state| {
+        crate::vcs_store::svn_texts::reclaim_if_idle(state);
+        state.vcs_disk.take()
+      })
+      .flatten();
+      let (missing_res, _) = run_piecewise_loopback(
+        &mut conv,
+        (repo_id, Some(0), &enc_r1, &authz_r1),
+        ops_r1.clone(),
+      )
+      .await;
+      let _ = crate::state::with_state(|state| {
+        state.vcs_disk = saved_disk;
+      });
+      assert_eq!(
+        missing_res,
+        super::batch_update::ProcessOutcome::StoreFailed,
+        "missing vcs_disk during piecewise fetch must return StoreFailed"
+      );
+
+      // (d) P4 fail-closed on `None` `read_rules()` (`refresh_live_authz` + piecewise).
+      let mut no_rules_conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003003",
+        limits,
+      );
+      no_rules_conv.opened = None;
+      no_rules_conv.connection.set_read_rules(None);
+      let mut no_pf = None;
+      assert!(
+        !super::batch_update::refresh_live_authz(&mut no_rules_conv, "/trunk", &mut no_pf),
+        "refresh_live_authz must fail closed when rules/opened are absent"
+      );
+      let (denied_none, _) = run_piecewise_loopback(
+        &mut no_rules_conv,
+        (repo_id, None, &enc_r1, &authz_r1),
+        ops_r1,
+      )
+      .await;
+      assert_eq!(
+        denied_none,
+        super::batch_update::ProcessOutcome::PolicyDenied,
+        "stream_batch_ops_piecewise must fail closed when read_rules() is None"
+      );
+    },
+    IMPORT_PATIENCE,
+  );
+}
+
+/// R3 Blocker 3 test (mid-file RAM-resident revocation + A-783 cooperative yielding under
+/// contention): Do (a) stream a single 3-window RAM-resident `multi_ram.bin` (`is_resident_in_view`
+/// verified, zero `PIECE_FETCHED`) over a bounded 32 KiB loopback socket while a same-shard reader
+/// revokes `/trunk/sub/multi_ram.bin` mid-file, and (b) stream repeated RAM-resident multi-window
+/// ops over loopback with a detached waiting sibling task. Expect: (a) returns
+/// `ProcessOutcome::PolicyDenied` before streaming the full file, and (b) `YIELD_WAIT_NS` increases
+/// proving A-783 cooperative yielding.
+#[test]
+fn r3_b3_piecewise_mid_file_ram_revocation_and_pacing() {
+  use slates_ipc::protocol::PolicyEffect;
+  use slates_svn::report::drive::batch::BatchOp;
+  use slates_svn::serve::Limits;
+
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  enrolled(&daemon);
+  let name = name_on("svn-r3-b3-revoke-pace-", LISTENER);
+  let (repo_id, youngest) = import_dump_on(&daemon, LISTENER, &name, r3_b3_piecewise_dump());
+  assert_eq!(youngest, 2);
+
+  let limits = Limits {
+    item_bytes: 64 * 1024,
+    report_room: 64 * 1024,
+    most_open: 256,
+  };
+  let yield_before = svn_counter_total(&daemon, super::YIELD_WAIT_NS);
+  let name_run = name.clone();
+  let (revoke_outcome, received_len, multi_ram_size, fetch_delta) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      let mut conv = make_shard_conversation(
+        repo_id,
+        &name_run,
+        b"00000000-0000-4000-8000-000000003003",
+        limits,
+      );
+      let hold =
+        crate::state::with_state(|state| crate::vcs_store::svn_view::hold_in(state, repo_id))
+          .flatten()
+          .expect("hold");
+      let rules = conv.connection.read_rules().cloned();
+      let (batch, encoder) = collect_r3_b3_batch(&hold, rules.as_ref(), 2, limits);
+      let multi_op = batch
+        .ops
+        .into_iter()
+        .find(|op| matches!(op, BatchOp::File(s) if s.target_path == "/trunk/sub/multi_ram.bin"))
+        .expect("non-vacuity: multi_ram.bin");
+      let BatchOp::File(ref multi_spec) = multi_op else {
+        panic!("expected File op");
+      };
+      let multi_id = multi_spec.text_identity.expect("identity");
+      let multi_ram_size = usize::try_from(multi_spec.text_size).expect("size");
+      assert!(
+        crate::vcs_store::svn_texts::SvnPrefetch::launch_held(repo_id, Some(&hold), vec![multi_id])
+          .await
+          .expect("launch RAM cache prefetch")
+          .finish_into_cache()
+          .await,
+        "non-vacuity: multi_ram.bin must load into RAM piece cache"
+      );
+      let is_ram = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_held_in(state, &hold, |lent| {
+          crate::vcs_store::svn_texts::is_resident_in_view(lent.repository.texts, &multi_id)
+        })
+      })
+      .flatten()
+      .unwrap_or(false);
+      assert!(is_ram, "non-vacuity: multi_ram.bin must be RAM-resident");
+      conv.held = Some(hold);
+
+      // (b) First verify A-783 cooperative pacing under contention on loopback (before revoking).
+      let pacing_count = 48usize;
+      let pacing_ops: Vec<BatchOp> = (0..pacing_count).map(|_| multi_op.clone()).collect();
+      let mut pacing_batch = slates_svn::report::drive::batch::CollectedWireBatch {
+        ops: pacing_ops,
+        file_count: pacing_count,
+        text_bytes: u64::try_from(multi_ram_size).expect("u64")
+          * u64::try_from(pacing_count).expect("u64"),
+        raw_bytes: 0,
+        prop_bytes: 0,
+        raw_target_paths: Vec::new(),
+        waiting: None,
+        closed_edit: false,
+        aborted: None,
+        has_answer_checked_call: true,
+      };
+      let pacing_authz = super::batch_update::BatchAuthzPaths::take_from(&mut pacing_batch);
+      let pacing_ops = core::mem::take(&mut pacing_batch.ops);
+      static STOP_PW_SPINNER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+      STOP_PW_SPINNER.store(false, Ordering::SeqCst);
+      let spinner = slates_rt::futures::spawn(async {
+        while !STOP_PW_SPINNER.load(Ordering::Relaxed) {
+          slates_rt::futures::yield_now().await;
+        }
+      })
+      .expect("spawn spinner");
+      let (p_srv, p_cli) = open_shard_loopback_pair().await;
+      let (p_drain, _p_rx) = spawn_client_drain(p_cli);
+      let mut out = Vec::new();
+      let p_outcome = super::batch_update::stream_batch_ops_piecewise(
+        &p_srv,
+        &mut conv,
+        (repo_id, ("/trunk", Some(0)), &encoder, &pacing_authz),
+        pacing_ops,
+        &mut out,
+      )
+      .await;
+      STOP_PW_SPINNER.store(true, Ordering::SeqCst);
+      drop(p_srv);
+      let _ = slates_rt::futures::join(spinner).await;
+      let _ = slates_rt::futures::join(p_drain).await;
+      assert_eq!(p_outcome, super::batch_update::ProcessOutcome::Sent);
+
+      // (a) Now verify mid-file live revocation on a SINGLE multi-window RAM-resident file.
+      let mut single_batch = slates_svn::report::drive::batch::CollectedWireBatch {
+        ops: vec![multi_op],
+        file_count: 1,
+        text_bytes: u64::try_from(multi_ram_size).expect("u64"),
+        raw_bytes: 0,
+        prop_bytes: 0,
+        raw_target_paths: Vec::new(),
+        waiting: None,
+        closed_edit: false,
+        aborted: None,
+        has_answer_checked_call: true,
+      };
+      let authz_paths = super::batch_update::BatchAuthzPaths::take_from(&mut single_batch);
+      let ops = core::mem::take(&mut single_batch.ops);
+      let fetched_before = shard_piece_fetched();
+      let (server, client) = open_shard_loopback_pair().await;
+      let _ = server.reserve_buffers(32 * 1024);
+      let _ = client.reserve_buffers(32 * 1024);
+      let (wire_tx, wire_rx) = std::sync::mpsc::sync_channel(1);
+      let repo_mut = name_run.clone();
+      let reader_task = slates_rt::futures::spawn(async move {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut revoked = false;
+        loop {
+          match client.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+              received.extend_from_slice(&buf[..n]);
+              if !revoked && received.len() >= 16 * 1024 {
+                revoked = true;
+                dispatch_policy_on_shard(
+                  &repo_mut,
+                  0,
+                  vec![
+                    path_read_rule("/", PolicyEffect::Allow),
+                    path_read_rule("/trunk/sub/multi_ram.bin", PolicyEffect::Deny),
+                  ],
+                );
+              }
+            }
+          }
+        }
+        let _ = wire_tx.send(received);
+      })
+      .expect("spawn reader");
+      let outcome = super::batch_update::stream_batch_ops_piecewise(
+        &server,
+        &mut conv,
+        (repo_id, ("/trunk", Some(0)), &encoder, &authz_paths),
+        ops,
+        &mut out,
+      )
+      .await;
+      drop(server);
+      let _ = slates_rt::futures::join(reader_task).await;
+      let received = wire_rx.recv().expect("received bytes");
+      let fetched_after = shard_piece_fetched();
+      (
+        outcome,
+        received.len(),
+        multi_ram_size,
+        fetched_after.saturating_sub(fetched_before),
+      )
+    },
+    IMPORT_PATIENCE,
+  );
+  let yield_after = svn_counter_total(&daemon, super::YIELD_WAIT_NS);
+  assert_eq!(
+    fetch_delta, 0,
+    "non-vacuity: multi_ram.bin revocation test must hit zero disk fetches (RAM-resident)"
+  );
+  assert_eq!(
+    revoke_outcome,
+    super::batch_update::ProcessOutcome::PolicyDenied,
+    "mid-file revocation on multi-window RAM-resident BatchOp::File must return PolicyDenied (received {received_len} of {multi_ram_size} B)"
+  );
+  assert!(
+    received_len < multi_ram_size,
+    "mid-file revocation must stop before streaming full RAM-resident payload ({received_len} vs {multi_ram_size})"
+  );
+  assert!(
+    yield_after > yield_before,
+    "piecewise loopback streaming under contention must yield cooperatively under A-783 (yield_wait_ns before={yield_before}, after={yield_after})"
+  );
 }

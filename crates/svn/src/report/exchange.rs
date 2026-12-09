@@ -412,6 +412,12 @@ impl Exchange {
     }
   }
 
+  /// Whether this exchange is actively driving an editor (`Phase::Driving`), i.e. after
+  /// `finish-report` and before `close-edit` or `abort-edit`.
+  pub fn is_driving(&self) -> bool {
+    matches!(self.phase, Phase::Driving(..))
+  }
+
   /// What the exchange waits on its client for now.
   pub fn awaiting(&self) -> Awaiting {
     if !self.held.is_empty() {

@@ -2063,3 +2063,55 @@ fn round25_r24_w3_connection_commit_with_meta_room_preserves_bound_across_cram_m
   );
   assert_eq!(authed.waiting(), Waiting::Edit);
 }
+
+/// Advances `connection` through its report drive until `Waiting::EditAnswer`.
+fn drain_report_drive(fixture: &Fixture, connection: &mut Connection) {
+  for _ in 0..256 {
+    if connection.waiting() == Waiting::EditAnswer {
+      break;
+    }
+    let (_, _) = send(fixture, connection, b"");
+  }
+}
+
+/// R3 P4 test (`Connection::in_report_drive`): Do step an established connection through
+/// `Command` -> `update` (`Waiting::Report`) -> `finish-report` (`Phase::Driving`) -> `close-edit`
+/// (`Waiting::EditAnswer`) -> `( success ( ) ) ` (`Waiting::Command`). Expect: `in_report_drive()`
+/// is `true` ONLY while actively driving the report editor, never during command/report/closing
+/// phases.
+#[test]
+fn r3_p4_connection_in_report_drive_tracks_exact_driving_phase() {
+  let fixture = fixture();
+  let mut connection = established();
+  assert!(!connection.in_report_drive());
+
+  let (_, _) = send(
+    &fixture,
+    &mut connection,
+    b"( update ( ( 1 ) 0: true unknown false false ) ) ",
+  );
+  assert_eq!(connection.waiting(), Waiting::Report);
+  assert!(!connection.in_report_drive());
+
+  let (_, _) = send(
+    &fixture,
+    &mut connection,
+    b"( set-path ( 0: 1 true ( ) infinity ) ) ( finish-report ( ) ) ",
+  );
+  let (_, _) = send(&fixture, &mut connection, b"( finish-report ( ) ) ");
+  assert!(
+    connection.in_report_drive(),
+    "must be true immediately after finish-report enters Phase::Driving"
+  );
+
+  drain_report_drive(&fixture, &mut connection);
+  assert_eq!(connection.waiting(), Waiting::EditAnswer);
+  assert!(
+    !connection.in_report_drive(),
+    "must be false once close-edit enters Phase::Closing (Waiting::EditAnswer)"
+  );
+
+  let (_, _) = send(&fixture, &mut connection, b"( success ( ) ) ");
+  assert_eq!(connection.waiting(), Waiting::Command);
+  assert!(!connection.in_report_drive());
+}
