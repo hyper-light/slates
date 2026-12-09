@@ -464,15 +464,16 @@ fn verify_keyed_blocks_extent(
 }
 
 /// Validates that fused plain BLAKE3 window hashing (`window_bytes`) is sound for `extent`:
-/// `window_bytes > 0`, `extent` covers requested bytes tightly with zero alignment slack or gaps
-/// (`extent.is_tight_contiguous()`), `extent.log_offset - extent.payload_offset` is aligned to
-/// `window_bytes`, and either `extent.read_len` is a multiple of `window_bytes` or the extent
-/// reaches `payload_end` (partial tail window).
+/// `window_bytes > 0`, `extent.read_len > 0`, `extent` covers requested bytes tightly with zero
+/// alignment slack or gaps (`extent.is_tight_contiguous()`), `extent.log_offset + extent.read_len
+/// <= extent.payload_offset + extent.payload_len`, `extent.log_offset - extent.payload_offset` is
+/// aligned to `window_bytes`, and either `extent.read_len` is a multiple of `window_bytes` or the
+/// extent reaches `payload_end` (partial tail window).
 pub fn validate_plain_window(
   extent: &VerifiedExtent,
   window_bytes: usize,
 ) -> Result<(), StoreError> {
-  if window_bytes == 0 || !extent.is_tight_contiguous() {
+  if window_bytes == 0 || extent.read_len == 0 || !extent.is_tight_contiguous() {
     return Err(StoreError::BadRow);
   }
   let rel_offset = extent
@@ -492,6 +493,9 @@ pub fn validate_plain_window(
     .payload_offset
     .checked_add(extent.payload_len)
     .ok_or(StoreError::BadRow)?;
+  if extent_end > payload_end {
+    return Err(StoreError::BadRow);
+  }
   if extent_end < payload_end && extent.read_len.checked_rem(window_bytes).unwrap_or(1) != 0 {
     return Err(StoreError::BadRow);
   }
@@ -971,6 +975,54 @@ mod tests {
     assert!(
       !formatted.contains(&format!("{seal:?}")),
       "VerifiedReadPlan Debug leaked full raw seal array: {formatted}"
+    );
+  }
+
+  /// W13-1 R2 P3 boundary validator: Do: pass `read_len == 0` and `extent_end > payload_end`
+  /// extents to `validate_plain_window`.
+  /// Expect: both return `Err(StoreError::BadRow)`.
+  #[test]
+  fn r2_p3_validate_plain_window_rejects_empty_and_overrunning_extents() {
+    let payload_offset = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap() + 64;
+    let empty_extent = VerifiedExtent {
+      payload_offset,
+      payload_len: 1_000,
+      log_offset: payload_offset,
+      read_len: 0,
+      auth: ExtentAuth::SinglePiece {
+        identity: *blake3::hash(&[]).as_bytes(),
+      },
+      copies: Vec::new(),
+    };
+    assert!(
+      matches!(
+        validate_plain_window(&empty_extent, 512),
+        Err(StoreError::BadRow)
+      ),
+      "zero-length extent must be rejected by validate_plain_window"
+    );
+
+    let overrunning = VerifiedExtent {
+      payload_offset,
+      payload_len: 512,
+      log_offset: payload_offset,
+      read_len: 1_024,
+      auth: ExtentAuth::SinglePiece {
+        identity: *blake3::hash(&[]).as_bytes(),
+      },
+      copies: vec![ExtentCopy {
+        span_index: 0,
+        extent_offset: 0,
+        flat_offset: 0,
+        len: 1_024,
+      }],
+    };
+    assert!(
+      matches!(
+        validate_plain_window(&overrunning, 512),
+        Err(StoreError::BadRow)
+      ),
+      "extent past payload_end must be rejected by validate_plain_window"
     );
   }
 }

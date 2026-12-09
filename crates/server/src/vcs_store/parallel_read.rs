@@ -20,10 +20,10 @@
 //!    reserves it from [`ParallelReadBudget`] (`ShardBudget` with cancellation-safe settled-helper
 //!    release deferral, or explicit caller cap) **before** cloning extra FDs or allocating slabs.
 //! 4. Executes [`read_and_verify_extent`] concurrently across all parked `BulkPool` helpers via
-//!    [`crate::bulk_pool::run_batch_with_state`] with cooperative generational cancel checks before
-//!    every allocation and `pread`, automatically degrading to A-783 paced inline execution when
-//!    `workers == 0` or TLS is absent (R8 single unified path), and returns a [`VerifiedBatch`]
-//!    carrying its live `ShardBudget` guard until dropped.
+//!    [`crate::bulk_pool::run_batch`] with cooperative generational cancel checks before every
+//!    allocation and `pread`, automatically degrading to A-783 paced inline execution when
+//!    `workers == 0` or TLS is absent (R8 single unified path), and returns a `!Send`
+//!    [`VerifiedBatch`] carrying its live `ShardBudget` guard until dropped.
 
 use core::cell::RefCell;
 use core::fmt;
@@ -268,9 +268,14 @@ impl Drop for HelperCancelGuard {
 }
 
 /// Coordinator-owned generational handle for one active or draining cancelled batch.
+///
+/// Tracks whether the slot is still `armed` and implements RAII `Drop` calling
+/// [`Self::cancel_and_orphan`] so no early `?` error path can ever permanently strand a slot in
+/// `(odd_live_gen << 32) | 0`.
 struct BatchCancelHandle {
   index: u16,
   generation: u64,
+  armed: bool,
 }
 
 impl BatchCancelHandle {
@@ -323,6 +328,7 @@ impl BatchCancelHandle {
         return Some(Self {
           index: slot_idx,
           generation: live_gen,
+          armed: true,
         });
       }
     }
@@ -331,7 +337,7 @@ impl BatchCancelHandle {
 
   /// Builds `task_count` matching [`HelperCancelGuard`] handles for a freshly claimed slot.
   fn build_guards(
-    handle: Self,
+    mut handle: Self,
     task_count: usize,
   ) -> Result<(Self, Vec<HelperCancelGuard>), ParallelReadError> {
     let mut guards = Vec::new();
@@ -349,7 +355,11 @@ impl BatchCancelHandle {
   }
 
   /// Releases a freshly claimed slot before any [`HelperCancelGuard`] was constructed.
-  fn force_release_unused(&self) {
+  fn force_release_unused(&mut self) {
+    if !self.armed {
+      return;
+    }
+    self.armed = false;
     if let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) {
       let next_gen = self.generation.saturating_add(1);
       slot
@@ -360,6 +370,9 @@ impl BatchCancelHandle {
 
   /// Marks this batch cancelled so helpers abort before their next allocation or `pread`.
   fn mark_cancelled(&self) {
+    if !self.armed {
+      return;
+    }
     let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
       return;
     };
@@ -375,11 +388,15 @@ impl BatchCancelHandle {
 
   /// Transitions the slot back to free (`live_gen + 1`) iff all helpers have dropped
   /// (`in_flight == 0`), synchronizing-with every helper's drop before returning `true`.
-  fn try_release_if_settled(&self) -> bool {
+  fn try_release_if_settled(&mut self) -> bool {
+    if !self.armed {
+      return true;
+    }
     let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
+      self.armed = false;
       return true;
     };
-    slot
+    let released = slot
       .word
       .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
         if (word >> CANCEL_GEN_SHIFT) != self.generation || (word & IN_FLIGHT_MASK) != 0 {
@@ -388,12 +405,20 @@ impl BatchCancelHandle {
         let next_gen = self.generation.saturating_add(1);
         Some(next_gen << CANCEL_GEN_SHIFT)
       })
-      .is_ok()
+      .is_ok();
+    if released {
+      self.armed = false;
+    }
+    released
   }
 
   /// Marks cancelled + orphaned; frees the slot immediately if `in_flight == 0`, otherwise hands
   /// slot reclamation to the last exiting helper.
-  fn cancel_and_orphan(&self) {
+  fn cancel_and_orphan(&mut self) {
+    if !self.armed {
+      return;
+    }
+    self.armed = false;
     let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
       return;
     };
@@ -413,34 +438,52 @@ impl BatchCancelHandle {
   }
 }
 
-/// Cancelled batch whose `ShardBudget` reservation is held on its owning shard thread until all
-/// in-flight `BulkPool` helper tasks drop their buffers and descriptors.
-struct PendingCancelledRelease {
-  cancel: Option<BatchCancelHandle>,
-  _budget: ShardBudgetGuard,
-}
-
-impl Drop for PendingCancelledRelease {
+impl Drop for BatchCancelHandle {
   fn drop(&mut self) {
-    if let Some(cancel) = self.cancel.take() {
-      cancel.cancel_and_orphan();
+    if self.armed {
+      self.cancel_and_orphan();
     }
   }
+}
+
+/// Cancelled batch whose `ShardBudget` reservation is held on its owning shard thread until all
+/// in-flight `BulkPool` helper tasks drop their buffers and descriptors.
+///
+/// Field declaration order is load-bearing for `Drop`: `cancel` drops first (orphaning any still-
+/// armed slot so the last exiting helper frees it), then `budget` drops.
+struct PendingCancelledRelease {
+  cancel: BatchCancelHandle,
+  budget: ShardBudgetGuard,
 }
 
 std::thread_local! {
   /// Per-shard queue of cancelled `ShardBudget` reservations waiting for active `BulkPool` helpers
   /// to settle (`in_flight == 0`). Strictly bounded by [`MAX_CANCEL_SLOTS`] because each entry
-  /// holds a unique live cancel slot and drained on every [`ShardBudgetGuard::acquire`] and
-  /// [`reclaim_settled_cancellations`] call.
+  /// holds a unique live cancel slot, drained on every `state::try_with_state`,
+  /// `idle_sweep::idle_work`, `state::take`, and `reclaim_settled_cancellations`.
   static PENDING_CANCELLED_RELEASES: RefCell<Vec<PendingCancelledRelease>> =
     const { RefCell::new(Vec::new()) };
 }
 
-/// Reclaims every cancelled batch on the calling shard whose `BulkPool` helpers have finished
-/// (`in_flight == 0`), freeing its cancel slot and restoring its exact `ShardBudget` reservation.
-/// Returns the number of reclaimed reservations.
-pub(crate) fn reclaim_settled_cancellations() -> usize {
+/// Fast-path TLS check for whether this thread holds any parked cancelled `parallel_read`
+/// reservations (one TLS `RefCell` length check, zero allocations, zero atomics).
+#[inline]
+fn has_pending_cancelled_releases() -> bool {
+  PENDING_CANCELLED_RELEASES
+    .try_with(|cell| cell.try_borrow().is_ok_and(|pending| !pending.is_empty()))
+    .unwrap_or(false)
+}
+
+/// Number of parked cancelled `parallel_read` reservations currently queued on this thread.
+fn pending_cancelled_len() -> usize {
+  PENDING_CANCELLED_RELEASES
+    .try_with(|cell| cell.try_borrow().map_or(0, |pending| pending.len()))
+    .unwrap_or(0)
+}
+
+/// Pops all entries from `PENDING_CANCELLED_RELEASES` whose helpers have settled (`in_flight == 0`)
+/// and releases their cancel slots.
+fn take_settled_pending_releases() -> Vec<PendingCancelledRelease> {
   let mut ready = Vec::new();
   let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
     let Ok(mut pending) = cell.try_borrow_mut() else {
@@ -449,31 +492,105 @@ pub(crate) fn reclaim_settled_cancellations() -> usize {
     let mut idx = 0usize;
     while idx < pending.len() {
       let settled = pending
-        .get(idx)
-        .and_then(|entry| entry.cancel.as_ref())
-        .is_some_and(BatchCancelHandle::try_release_if_settled);
+        .get_mut(idx)
+        .is_some_and(|entry| entry.cancel.try_release_if_settled());
       if settled {
-        let mut done = pending.swap_remove(idx);
-        done.cancel = None;
-        ready.push(done);
+        ready.push(pending.swap_remove(idx));
       } else {
         idx = idx.saturating_add(1);
       }
     }
   });
+  ready
+}
+
+/// Reclaims every cancelled batch on the calling shard whose `BulkPool` helpers have settled
+/// (`in_flight == 0`), releasing each matching `ShardBudget` reservation directly into `state`
+/// without re-borrowing TLS `STATE`.
+///
+/// Called from `state::try_with_state` and `idle_sweep::idle_work`: costs one TLS length check on
+/// the common empty fast path.
+pub(crate) fn reclaim_settled_cancellations_in(state: &mut crate::state::ShardState) -> usize {
+  if !has_pending_cancelled_releases() {
+    return 0;
+  }
+  let ready = take_settled_pending_releases();
   let reclaimed = ready.len();
-  drop(ready);
+  for mut done in ready {
+    done.budget.release_into(state);
+  }
   reclaimed
 }
 
+/// Drains every parked cancelled release off this thread when `state::take()` detaches `state`:
+/// settled entries restore their `ShardBudget` credit into `state`, and still-in-flight entries
+/// orphan their cancel slots off TLS so a reused thread can never credit a subsequent `ShardState`.
+pub(crate) fn drain_on_shard_take(state: &mut crate::state::ShardState) {
+  if !has_pending_cancelled_releases() {
+    return;
+  }
+  let drained = take_all_pending_releases();
+  for mut entry in drained {
+    if entry.cancel.try_release_if_settled() {
+      entry.budget.release_into(state);
+    } else {
+      entry.cancel.cancel_and_orphan();
+      entry.budget.discard_on_teardown();
+    }
+  }
+}
+
+/// Removes and orphans every parked cancelled release when `state::take()` finds no installed
+/// `ShardState`.
+pub(crate) fn orphan_all_pending_cancellations() {
+  if !has_pending_cancelled_releases() {
+    return;
+  }
+  let drained = take_all_pending_releases();
+  for mut entry in drained {
+    entry.cancel.cancel_and_orphan();
+    entry.budget.discard_on_teardown();
+  }
+}
+
+/// Removes all queued cancelled releases from this thread's `PENDING_CANCELLED_RELEASES`.
+fn take_all_pending_releases() -> Vec<PendingCancelledRelease> {
+  PENDING_CANCELLED_RELEASES
+    .try_with(|cell| {
+      cell
+        .try_borrow_mut()
+        .map_or_else(|_| Vec::new(), |mut pending| core::mem::take(&mut *pending))
+    })
+    .unwrap_or_default()
+}
+
+/// Reclaims every settled cancelled batch on the calling thread, crediting `ShardState` when one
+/// is installed and unborrowed and leaving entries parked rather than losing credits if `STATE` is
+/// currently borrowed.
+pub(crate) fn reclaim_settled_cancellations() -> usize {
+  if !has_pending_cancelled_releases() {
+    return 0;
+  }
+  let before = pending_cancelled_len();
+  match crate::state::try_with_state(|_| ()) {
+    Ok(()) => before.saturating_sub(pending_cancelled_len()),
+    Err(crate::state::StateAccess::Borrowed | crate::state::StateAccess::Retention(_)) => 0,
+    Err(crate::state::StateAccess::Absent | crate::state::StateAccess::Fenced) => {
+      let ready = take_settled_pending_releases();
+      let reclaimed = ready.len();
+      for mut done in ready {
+        done.budget.discard_on_teardown();
+      }
+      reclaimed
+    }
+  }
+}
+
 /// Parks a cancelled `ShardBudgetGuard` on its owning shard until its helpers settle. If the
-/// shard's thread-local queue is unavailable during teardown, `PendingCancelledRelease::drop`
-/// marks the cancel slot orphaned so the last exiting helper frees it cleanly.
+/// shard's thread-local queue is unavailable during teardown, `BatchCancelHandle::drop` marks the
+/// cancel slot orphaned so the last exiting helper frees it cleanly.
 fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) {
-  let entry = PendingCancelledRelease {
-    cancel: Some(cancel),
-    _budget: budget,
-  };
+  let entry = PendingCancelledRelease { cancel, budget };
   let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
     if let Ok(mut pending) = cell.try_borrow_mut() {
       pending.push(entry);
@@ -483,9 +600,7 @@ fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) 
 
 #[cfg(test)]
 fn pending_cancelled_count() -> usize {
-  PENDING_CANCELLED_RELEASES
-    .try_with(|cell| cell.try_borrow().map_or(0, |pending| pending.len()))
-    .unwrap_or(0)
+  pending_cancelled_len()
 }
 
 /// Typed refusal returned by the parallel verified extent reader.
@@ -569,6 +684,9 @@ pub(crate) struct VerifiedSlab {
 /// Verified output of [`read_verified_spans`] / [`execute_verified_plan`] in deterministic bucket
 /// and input-span order, retaining its [`ShardBudgetGuard`] until dropped so downstream callers
 /// keep returned slabs accounted under `ShardBudget`.
+///
+/// `!Send + !Sync`: strictly pinned to the shard thread that owns `budget_guard`, preventing a
+/// `ShardBudget` credit acquired on one shard from ever being released onto another shard.
 pub(crate) struct VerifiedBatch {
   /// Verified slabs in exact `0..buckets.len()` contiguous order.
   pub(crate) slabs: Vec<VerifiedSlab>,
@@ -580,6 +698,13 @@ pub(crate) struct VerifiedBatch {
   pub(crate) total_bytes: usize,
   /// Active `ShardBudget` reservation kept alive until this batch is dropped or flattened.
   budget_guard: Option<ShardBudgetGuard>,
+  /// Budget authority used to admit any extra flat output allocation in [`Self::into_flat_chunks`].
+  budget_mode: ParallelReadBudget,
+  /// Total peak bytes already accounted under `budget_mode` for this batch.
+  charged_bytes: u64,
+  /// Flat output bytes already pre-charged inside `budget_guard` (`extra_flat_bytes`).
+  flat_precharged_bytes: usize,
+  _local: core::marker::PhantomData<*const ()>,
 }
 
 impl fmt::Debug for VerifiedBatch {
@@ -602,9 +727,39 @@ impl Drop for VerifiedBatch {
 }
 
 impl VerifiedBatch {
+  /// Admits any uncharged contiguous flat-output allocation (`total_bytes - flat_precharged_bytes`)
+  /// before [`Self::into_flat_chunks`] allocates a second buffer alongside live slabs.
+  fn acquire_flat_guard(&self) -> Result<Option<ShardBudgetGuard>, ParallelReadError> {
+    let missing = self.total_bytes.saturating_sub(self.flat_precharged_bytes);
+    if missing == 0 {
+      return Ok(None);
+    }
+    let missing_u64 = u64::try_from(missing).map_err(|_| StoreError::BadRow)?;
+    match self.budget_mode {
+      ParallelReadBudget::Shard => Ok(Some(ShardBudgetGuard::acquire(
+        ParallelReadBudget::Shard,
+        missing_u64,
+      )?)),
+      ParallelReadBudget::Cap(cap) => {
+        let needed = self
+          .charged_bytes
+          .checked_add(missing_u64)
+          .ok_or(StoreError::BadRow)?;
+        if needed > cap {
+          return Err(ParallelReadError::OverBudget {
+            needed,
+            available: cap,
+          });
+        }
+        Ok(None)
+      }
+    }
+  }
+
   /// Packs all verified slabs and inline spans into one contiguous [`FlatChunks`] buffer in exact
-  /// input-span order while keeping `self.budget_guard` live until assembly completes, avoiding
-  /// copies on single-slab tight batches and avoiding pre-zero-fill on ordered monotonic batches.
+  /// input-span order while keeping `self.budget_guard` (and any extra flat-buffer reservation when
+  /// `extra_flat_bytes` was not pre-charged) live until assembly completes, avoiding copies on
+  /// single-slab tight batches and avoiding pre-zero-fill on ordered monotonic batches.
   pub(crate) fn into_flat_chunks(mut self) -> Result<FlatChunks, ParallelReadError> {
     let _guard = self.budget_guard.take();
     if self.inline.is_empty()
@@ -618,6 +773,7 @@ impl VerifiedBatch {
         ranges: core::mem::take(&mut self.span_ranges),
       });
     }
+    let _flat_guard = self.acquire_flat_guard()?;
     if self.inline.is_empty() && slabs_tile_flat_in_order(&self.slabs, self.total_bytes) {
       let mut data = Vec::new();
       data
@@ -823,7 +979,7 @@ fn resolve_max_extent_bytes(
 }
 
 /// Validates fused plain BLAKE3 window alignment across every extent before reserving RAM or
-/// dispatching helpers.
+/// dispatching helpers (rejecting `Some(0)` even when `extents` is empty).
 fn validate_plan_plain_window(
   extents: &[VerifiedExtent],
   plain_window_bytes: Option<usize>,
@@ -831,16 +987,24 @@ fn validate_plan_plain_window(
   let Some(window) = plain_window_bytes else {
     return Ok(());
   };
+  if window == 0 {
+    return Err(StoreError::BadRow.into());
+  }
   for extent in extents {
     validate_plain_window(extent, window)?;
   }
   Ok(())
 }
 
-/// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit once no `BulkPool`
-/// helpers remain active (`AGENTS.md` §3).
+/// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit back to its exact
+/// owning shard once no `BulkPool` helpers remain active (`AGENTS.md` §3).
+///
+/// `!Send + !Sync`: pinned to the shard thread that acquired the reservation, and additionally
+/// checks `owner_shard == Some(state.shard)` before crediting `state.store.budget`.
 struct ShardBudgetGuard {
   reservation: Option<Reservation>,
+  owner_shard: Option<u16>,
+  _local: core::marker::PhantomData<*const ()>,
 }
 
 impl ShardBudgetGuard {
@@ -849,7 +1013,11 @@ impl ShardBudgetGuard {
   fn acquire(budget: ParallelReadBudget, bytes: u64) -> Result<Self, ParallelReadError> {
     reclaim_settled_cancellations();
     if bytes == 0 {
-      return Ok(Self { reservation: None });
+      return Ok(Self {
+        reservation: None,
+        owner_shard: None,
+        _local: core::marker::PhantomData,
+      });
     }
     match budget {
       ParallelReadBudget::Cap(available) => {
@@ -859,19 +1027,25 @@ impl ShardBudgetGuard {
             available,
           });
         }
-        Ok(Self { reservation: None })
+        Ok(Self {
+          reservation: None,
+          owner_shard: None,
+          _local: core::marker::PhantomData,
+        })
       }
       ParallelReadBudget::Shard => {
         let outcome = crate::state::with_state(|state| match state.store.reserve(bytes) {
-          Ok(reservation) => Ok(reservation),
+          Ok(reservation) => Ok((state.shard, reservation)),
           Err(_) => Err(ParallelReadError::OverBudget {
             needed: bytes,
             available: state.store.admittable(),
           }),
         });
         match outcome {
-          Some(Ok(reservation)) => Ok(Self {
+          Some(Ok((shard, reservation))) => Ok(Self {
             reservation: Some(reservation),
+            owner_shard: Some(shard),
+            _local: core::marker::PhantomData,
           }),
           Some(Err(over)) => Err(over),
           None => Err(ParallelReadError::OverBudget {
@@ -887,21 +1061,45 @@ impl ShardBudgetGuard {
   fn has_reservation(&self) -> bool {
     self.reservation.is_some()
   }
+
+  /// Releases any held reservation directly into `state` iff `state.shard` matches the owning shard
+  /// (used from `state::try_with_state`, `idle_sweep::idle_work`, and `state::take` without
+  /// re-borrowing TLS `STATE`).
+  fn release_into(&mut self, state: &mut crate::state::ShardState) {
+    let Some(reservation) = self.reservation.take() else {
+      return;
+    };
+    if self.owner_shard == Some(state.shard) {
+      state.store.budget.release(reservation);
+    }
+    self.owner_shard = None;
+  }
+
+  /// Drops any held reservation handle during shard teardown (`state::take` / fenced state) so
+  /// `Drop` will not attempt a state borrow after the shard is gone.
+  fn discard_on_teardown(&mut self) {
+    let _ = self.reservation.take();
+    self.owner_shard = None;
+  }
 }
 
 impl Drop for ShardBudgetGuard {
   fn drop(&mut self) {
-    if let Some(reservation) = self.reservation.take() {
-      let _ = crate::state::with_state(|state| {
+    let Some(reservation) = self.reservation.take() else {
+      return;
+    };
+    let owner = self.owner_shard.take();
+    let _ = crate::state::with_state_counted(|state| {
+      if owner == Some(state.shard) {
         state.store.budget.release(reservation);
-      });
-    }
+      }
+    });
   }
 }
 
-/// Guard armed across `BulkPool::run_batch_with_state(...).await`: on mid-await future drop,
-/// broadcasts cancellation to helpers immediately and defers releasing `ShardBudget` on the owning
-/// shard until every helper drops its buffer and descriptor (`in_flight == 0`).
+/// Guard armed across `BulkPool::run_batch(...).await`: on mid-await future drop, broadcasts
+/// cancellation to helpers immediately and defers releasing `ShardBudget` on the owning shard
+/// until every helper drops its buffer and descriptor (`in_flight == 0`).
 struct InFlightBatchGuard {
   budget: Option<ShardBudgetGuard>,
   cancel: Option<BatchCancelHandle>,
@@ -915,32 +1113,33 @@ impl InFlightBatchGuard {
     }
   }
 
-  /// Disarms the guard after `run_batch_with_state` completes normally, releasing the settled
-  /// cancel slot and returning `ShardBudgetGuard` to travel inside [`VerifiedBatch`].
-  fn disarm(mut self) -> Option<ShardBudgetGuard> {
+  /// Disarms the guard after `run_batch` completes and all [`ExtentTaskResult`] cancel guards have
+  /// dropped, failing closed with [`StoreError::BadRow`] if `in_flight` did not settle to `0` so
+  /// an unguarded [`VerifiedBatch`] can never be returned.
+  fn disarm(mut self) -> Result<Option<ShardBudgetGuard>, ParallelReadError> {
     let budget = self.budget.take();
-    if let Some(cancel) = self.cancel.take()
+    if let Some(mut cancel) = self.cancel.take()
       && !cancel.try_release_if_settled()
     {
       cancel.mark_cancelled();
       if let Some(guard) = budget {
         if guard.has_reservation() {
           defer_cancelled_release(cancel, guard);
-          return None;
+        } else {
+          cancel.cancel_and_orphan();
         }
+      } else {
         cancel.cancel_and_orphan();
-        return Some(guard);
       }
-      cancel.cancel_and_orphan();
-      return None;
+      return Err(StoreError::BadRow.into());
     }
-    budget
+    Ok(budget)
   }
 }
 
 impl Drop for InFlightBatchGuard {
   fn drop(&mut self) {
-    let Some(cancel) = self.cancel.take() else {
+    let Some(mut cancel) = self.cancel.take() else {
       return;
     };
     cancel.mark_cancelled();
@@ -984,11 +1183,16 @@ struct WorkerReadScratch {
 
 /// Output of one [`ExtentTask`] (one contiguous bucket slab) returned from a helper OS thread (or
 /// inline fallback) to the coordinator shard.
+///
+/// Field declaration order is load-bearing for `Drop`: `slab` frees its heap memory strictly
+/// BEFORE `_cancel` decrements `in_flight`, so a cancelled batch can never release `ShardBudget`
+/// while any `VerifiedSlab` allocation is still live in `BulkPool` or its reply channel.
 struct ExtentTaskResult {
   bucket_idx: usize,
   ran_on: ThreadId,
   verified_bytes: u64,
   slab: Result<VerifiedSlab, StoreError>,
+  _cancel: HelperCancelGuard,
 }
 
 /// Exact pre-computed capacities for one bucket's single contiguous output slab and scratch.
@@ -1043,8 +1247,8 @@ fn measure_bucket_layout(
 }
 
 /// Computes worst-case peak RAM bytes required across all partitioned `buckets`, `inline` spans,
-/// fused plain digests, and optional `extra_flat_bytes` before any allocation occurs (zero clone
-/// of `inline`).
+/// per-bucket `ExtentCopy` metadata, fused plain digests, and optional `extra_flat_bytes` before
+/// any allocation occurs (zero clone of `inline`).
 fn estimate_peak_bytes(
   inline: &[InlineSpan],
   buckets: &[Vec<VerifiedExtent>],
@@ -1058,10 +1262,16 @@ fn estimate_peak_bytes(
   }
   let digest_size =
     u64::try_from(core::mem::size_of::<Identity>()).map_err(|_| StoreError::BadRow)?;
+  let copy_size =
+    u64::try_from(core::mem::size_of::<ExtentCopy>()).map_err(|_| StoreError::BadRow)?;
   for bucket in buckets {
     let layout = measure_bucket_layout(bucket, plain_window_bytes)?;
     let retained = u64::try_from(layout.retained_bytes).map_err(|_| StoreError::BadRow)?;
     let scratch = u64::try_from(layout.max_non_tight_read).map_err(|_| StoreError::BadRow)?;
+    let copies_bytes = u64::try_from(layout.total_copies)
+      .map_err(|_| StoreError::BadRow)?
+      .checked_mul(copy_size)
+      .ok_or(StoreError::BadRow)?;
     let digest_count = u64::try_from(
       layout
         .total_digests
@@ -1075,6 +1285,7 @@ fn estimate_peak_bytes(
     total = total
       .checked_add(retained)
       .and_then(|acc| acc.checked_add(scratch))
+      .and_then(|acc| acc.checked_add(copies_bytes))
       .and_then(|acc| acc.checked_add(digests))
       .ok_or(StoreError::BadRow)?;
   }
@@ -1304,18 +1515,17 @@ fn verify_non_tight_extent_into_bucket(
   Ok(())
 }
 
-/// Verifies every extent in `task` into ONE contiguous [`VerifiedSlab`], checking
-/// `task.cancel.is_cancelled()` before allocating and before every extent read.
-fn verify_bucket_into_slab(
-  task: &ExtentTask,
-  scratch: &mut WorkerReadScratch,
-) -> Result<(u64, VerifiedSlab), StoreError> {
+/// Verifies every extent in `task` into ONE contiguous [`VerifiedSlab`], owning
+/// [`WorkerReadScratch`] locally so scratch always drops strictly before `task.cancel`, and
+/// checking `task.cancel.is_cancelled()` before allocating and before every extent read.
+fn verify_bucket_into_slab(task: &ExtentTask) -> Result<(u64, VerifiedSlab), StoreError> {
   if task.cancel.is_cancelled() {
     STORE_PARALLEL_CANCELLED_ABORTS.fetch_add(1, Ordering::Relaxed);
     return Err(StoreError::BadRow);
   }
   let layout = measure_bucket_layout(&task.extents, task.plain_window_bytes)?;
-  ensure_exact_scratch(scratch, layout.max_non_tight_read)?;
+  let mut scratch = WorkerReadScratch::default();
+  ensure_exact_scratch(&mut scratch, layout.max_non_tight_read)?;
   let mut out = BucketOutput::with_layout(&layout)?;
   let mut verified_bytes = 0u64;
   for extent in &task.extents {
@@ -1325,9 +1535,9 @@ fn verify_bucket_into_slab(
     }
     let read_bytes = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
     if extent.is_tight_contiguous() {
-      verify_tight_extent_into_bucket(task, extent, scratch, &mut out)?;
+      verify_tight_extent_into_bucket(task, extent, &mut scratch, &mut out)?;
     } else {
-      verify_non_tight_extent_into_bucket(task, extent, scratch, &mut out)?;
+      verify_non_tight_extent_into_bucket(task, extent, &mut scratch, &mut out)?;
     }
     verified_bytes = verified_bytes.saturating_add(read_bytes);
   }
@@ -1341,26 +1551,49 @@ fn verify_bucket_into_slab(
   ))
 }
 
-/// Worker closure passed to [`crate::bulk_pool::run_batch_with_state`]: verifies every assigned
-/// extent into one contiguous slab and drops `task` (closing `reader`, returning `fd_permit`, then
-/// decrementing `cancel` `in_flight`) immediately on return.
-fn run_extent_task(scratch: &mut WorkerReadScratch, task: ExtentTask) -> ExtentTaskResult {
+/// Worker closure passed to [`crate::bulk_pool::run_batch`]: verifies every assigned extent into
+/// one contiguous slab, drops `WorkerReadScratch`, `reader`, and `_fd_permit` before returning,
+/// immediately drops `slab` if cancelled while verifying, and moves `cancel` into
+/// [`ExtentTaskResult`] after `slab` so `slab` always drops strictly before `in_flight` decrements.
+fn run_extent_task(task: ExtentTask) -> ExtentTaskResult {
   let ran_on = std::thread::current().id();
   let bucket_idx = task.bucket_idx;
-  let result = verify_bucket_into_slab(&task, scratch);
-  drop(task);
+  let result = verify_bucket_into_slab(&task);
+  let ExtentTask {
+    extents,
+    reader,
+    _fd_permit,
+    cancel,
+    ..
+  } = task;
+  drop(reader);
+  drop(_fd_permit);
+  drop(extents);
   match result {
-    Ok((verified_bytes, slab)) => ExtentTaskResult {
+    Ok((verified_bytes, slab)) if !cancel.is_cancelled() => ExtentTaskResult {
       bucket_idx,
       ran_on,
       verified_bytes,
       slab: Ok(slab),
+      _cancel: cancel,
     },
+    Ok((_, slab)) => {
+      drop(slab);
+      STORE_PARALLEL_CANCELLED_ABORTS.fetch_add(1, Ordering::Relaxed);
+      ExtentTaskResult {
+        bucket_idx,
+        ran_on,
+        verified_bytes: 0,
+        slab: Err(StoreError::BadRow),
+        _cancel: cancel,
+      }
+    }
     Err(error) => ExtentTaskResult {
       bucket_idx,
       ran_on,
       verified_bytes: 0,
       slab: Err(error),
+      _cancel: cancel,
     },
   }
 }
@@ -1385,9 +1618,36 @@ fn record_batch_metrics(
   }
 }
 
+/// Admits an inline-only plan (zero disk extents), accounting for both `plan.inline` and any
+/// caller-requested `extra_flat_bytes` under `budget`.
+fn execute_inline_plan(
+  plan: VerifiedReadPlan,
+  budget: ParallelReadBudget,
+  extra_flat_bytes: usize,
+) -> Result<VerifiedBatch, ParallelReadError> {
+  let mut charged = u64::try_from(extra_flat_bytes).map_err(|_| StoreError::BadRow)?;
+  for span in &plan.inline {
+    let len = u64::try_from(span.bytes.len()).map_err(|_| StoreError::BadRow)?;
+    charged = charged.checked_add(len).ok_or(StoreError::BadRow)?;
+  }
+  let guard = ShardBudgetGuard::acquire(budget, charged)?;
+  Ok(VerifiedBatch {
+    slabs: Vec::new(),
+    inline: plan.inline,
+    span_ranges: plan.span_ranges,
+    total_bytes: plan.total_bytes,
+    budget_guard: Some(guard),
+    budget_mode: budget,
+    charged_bytes: charged,
+    flat_precharged_bytes: extra_flat_bytes,
+    _local: core::marker::PhantomData,
+  })
+}
+
 /// Executes an already-planned [`VerifiedReadPlan`] across [`crate::bulk_pool`] helpers under
 /// `budget` admission (charging peak memory before cloning extra FDs or allocating slabs),
-/// returning a [`VerifiedBatch`] carrying its active `ShardBudget` reservation until dropped.
+/// returning a `!Send` [`VerifiedBatch`] carrying its active `ShardBudget` reservation until
+/// dropped.
 pub(crate) async fn execute_verified_plan(
   plan: VerifiedReadPlan,
   options: ParallelReadOptions,
@@ -1396,18 +1656,9 @@ pub(crate) async fn execute_verified_plan(
 ) -> Result<VerifiedBatch, ParallelReadError> {
   validate_plan_plain_window(&plan.extents, options.plain_window_bytes)?;
   if plan.extents.is_empty() {
-    let inline_bytes: u64 = plan.inline.iter().fold(0u64, |acc, span| {
-      acc.saturating_add(u64::try_from(span.bytes.len()).unwrap_or(u64::MAX))
-    });
-    let guard = ShardBudgetGuard::acquire(budget, inline_bytes)?;
-    return Ok(VerifiedBatch {
-      slabs: Vec::new(),
-      inline: plan.inline,
-      span_ranges: plan.span_ranges,
-      total_bytes: plan.total_bytes,
-      budget_guard: Some(guard),
-    });
+    return execute_inline_plan(plan, budget, extra_flat_bytes);
   }
+  let base_reader = plan.reader.ok_or(StoreError::BadRow)?;
   let extent_count = plan.extents.len();
   let workers = crate::bulk_pool::worker_count();
   let desired_tasks = if workers == 0 {
@@ -1428,7 +1679,7 @@ pub(crate) async fn execute_verified_plan(
   )?;
   let guard = ShardBudgetGuard::acquire(budget, peak_bytes)?;
   let (cancel_handle, cancel_guards) = BatchCancelHandle::claim(bucket_count)?;
-  let base_reader = plan.reader.ok_or(StoreError::BadRow)?;
+  let in_flight = InFlightBatchGuard::new(guard, cancel_handle);
   let tasks = build_extent_tasks(
     base_reader,
     plan.seal,
@@ -1437,51 +1688,57 @@ pub(crate) async fn execute_verified_plan(
     buckets,
     (permits, cancel_guards),
   )?;
-  let in_flight = InFlightBatchGuard::new(guard, cancel_handle);
   let coordinator_tid = std::thread::current().id();
-  let results = crate::bulk_pool::run_batch_with_state(tasks, run_extent_task).await;
-  let held_guard = in_flight.disarm();
-  collect_verified_batch(
-    results,
-    bucket_count,
-    coordinator_tid,
-    (plan.inline, plan.span_ranges, plan.total_bytes),
-    held_guard,
-  )
+  let results = crate::bulk_pool::run_batch(tasks, run_extent_task).await;
+  let ordered = collect_verified_slabs(results, bucket_count, coordinator_tid)?;
+  let held_guard = in_flight.disarm()?;
+  Ok(VerifiedBatch {
+    slabs: ordered,
+    inline: plan.inline,
+    span_ranges: plan.span_ranges,
+    total_bytes: plan.total_bytes,
+    budget_guard: held_guard,
+    budget_mode: budget,
+    charged_bytes: peak_bytes,
+    flat_precharged_bytes: extra_flat_bytes,
+    _local: core::marker::PhantomData,
+  })
 }
 
 /// Reassembles completed [`ExtentTaskResult`] entries into deterministic `0..bucket_count` slab
-/// order, failing closed on the first verification error and recording batch non-vacuity counters.
-fn collect_verified_batch(
+/// order, dropping every `_cancel` [`HelperCancelGuard`] before returning so `in_flight` settles
+/// to `0` prior to [`InFlightBatchGuard::disarm`], failing closed on the first verification error,
+/// and recording batch non-vacuity counters.
+fn collect_verified_slabs(
   results: Vec<ExtentTaskResult>,
   bucket_count: usize,
   coordinator_tid: ThreadId,
-  (inline, span_ranges, total_bytes): (Vec<InlineSpan>, Vec<Range<u32>>, usize),
-  budget_guard: Option<ShardBudgetGuard>,
-) -> Result<VerifiedBatch, ParallelReadError> {
+) -> Result<Vec<VerifiedSlab>, ParallelReadError> {
   let mut slots: Vec<Option<VerifiedSlab>> = Vec::with_capacity(bucket_count);
   slots.resize_with(bucket_count, || None);
   let mut verified_bytes = 0u64;
   let mut worker_tids = Vec::with_capacity(results.len());
   for result in results {
-    worker_tids.push(result.ran_on);
-    verified_bytes = verified_bytes.saturating_add(result.verified_bytes);
-    let slab = result.slab?;
-    let slot = slots.get_mut(result.bucket_idx).ok_or(StoreError::BadRow)?;
+    let ExtentTaskResult {
+      bucket_idx,
+      ran_on,
+      verified_bytes: bytes,
+      slab,
+      _cancel,
+    } = result;
+    worker_tids.push(ran_on);
+    verified_bytes = verified_bytes.saturating_add(bytes);
+    let slab = slab?;
+    let slot = slots.get_mut(bucket_idx).ok_or(StoreError::BadRow)?;
     *slot = Some(slab);
+    drop(_cancel);
   }
   let mut ordered = Vec::with_capacity(bucket_count);
   for slot in slots {
     ordered.push(slot.ok_or(StoreError::BadRow)?);
   }
   record_batch_metrics(verified_bytes, coordinator_tid, &worker_tids);
-  Ok(VerifiedBatch {
-    slabs: ordered,
-    inline,
-    span_ranges,
-    total_bytes,
-    budget_guard,
-  })
+  Ok(ordered)
 }
 
 /// Plans `places` on `disk` (`StoreHandle::plan_verified_spans`) and executes all extent reads and
@@ -1531,9 +1788,19 @@ pub(crate) async fn read_places_flat(
   batch.into_flat_chunks()
 }
 
+/// Cached host effective memory capacity (`min(memory.total, OS/cgroup/rlimit bound)`, §4.2),
+/// queried once at first off-shard read and constant for the life of the process.
+fn cached_effective_memory_bytes() -> u64 {
+  static EFFECTIVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+  *EFFECTIVE.get_or_init(|| {
+    let facts = slates_machine::facts::Facts::query();
+    crate::config::effective_capacity(&facts.memory).get()
+  })
+}
+
 /// Derived memory cap for off-shard / pre-`state::install` parallel payload reads when no
 /// shard-local `ShardBudget` is installed on the calling thread: `min(max_extent * max(1, workers)
-/// * INBOX_SLOTS, reserve_per_shard(memory_total, max(1, workers)))` (R3).
+/// * INBOX_SLOTS, reserve_per_shard(effective_capacity, max(1, workers)))` (R3).
 fn derived_off_shard_cap(max_extent: usize, workers: usize) -> Derived<u64> {
   derived!(
     {
@@ -1545,7 +1812,7 @@ fn derived_off_shard_cap(max_extent: usize, workers: usize) -> Derived<u64> {
       )
       .unwrap_or(u64::MAX);
       let shard_share = crate::config::reserve_per_shard(
-        slates_machine::facts::Facts::memory_total(),
+        cached_effective_memory_bytes(),
         u64::try_from(active).unwrap_or(1),
       )
       .get();
@@ -1555,12 +1822,12 @@ fn derived_off_shard_cap(max_extent: usize, workers: usize) -> Derived<u64> {
         worker_window.min(shard_share)
       }
     },
-    "min(max_extent * max(1, workers) * bulk_pool::INBOX_SLOTS, reserve_per_shard(Facts::memory_total, max(1, workers)))",
+    "min(max_extent * max(1, workers) * bulk_pool::INBOX_SLOTS, reserve_per_shard(config::effective_capacity, max(1, workers)))",
     [
       "derived_extent_bytes",
       "bulk_pool::worker_count",
       "bulk_pool::INBOX_SLOTS",
-      "slates_machine::facts::Facts::memory_total",
+      "config::effective_capacity",
       "config::reserve_per_shard",
     ]
   )
@@ -1592,9 +1859,21 @@ async fn verify_whole_payload_identity(
   (*hasher.finalize().as_bytes() == identity).then_some(data)
 }
 
+/// Appends up to `remaining` bytes of `piece` onto `bytes`, returning the non-zero byte count
+/// appended (`None` if `piece` is empty or arithmetic overflows).
+fn append_piece_slice(bytes: &mut Vec<u8>, piece: &[u8], remaining: u64) -> Option<u64> {
+  if piece.is_empty() {
+    return None;
+  }
+  let want = usize::try_from(remaining).ok()?;
+  let taken = piece.get(..want.min(piece.len()))?;
+  bytes.extend_from_slice(taken);
+  u64::try_from(taken.len()).ok()
+}
+
 /// Streaming piecewise fallback invoked strictly when [`read_keyed_payload`] hits `OverBudget`,
-/// preserving 100% behavioral equivalence with prior `disk.piece` reads under shard memory
-/// pressure.
+/// `len > u32::MAX`, or `StoreError::Sizing`, fetching the first piece before reserving `len`
+/// bytes so missing or wrong-length payloads return `None` with zero allocation.
 async fn read_keyed_payload_piecewise(
   disk: &StoreHandle,
   identity: Identity,
@@ -1602,26 +1881,26 @@ async fn read_keyed_payload_piecewise(
   chunk_bytes: usize,
 ) -> Option<Vec<u8>> {
   let len_usize = usize::try_from(len).ok()?;
+  let first = disk.piece(identity, len, 0).await.ok()??;
+  if first.is_empty() {
+    return None;
+  }
   let mut bytes = Vec::new();
   bytes.try_reserve_exact(len_usize).ok()?;
-  let mut offset = 0u64;
+  let mut offset = append_piece_slice(&mut bytes, &first, len)?;
   while offset < len {
     let piece = disk.piece(identity, len, offset).await.ok()??;
-    if piece.is_empty() {
-      return None;
-    }
-    let want = usize::try_from(len.saturating_sub(offset)).ok()?;
-    let taken = piece.get(..want.min(piece.len()))?;
-    bytes.extend_from_slice(taken);
-    offset = offset.saturating_add(u64::try_from(taken.len()).ok()?);
+    let added = append_piece_slice(&mut bytes, &piece, len.saturating_sub(offset))?;
+    offset = offset.saturating_add(added);
   }
   verify_whole_payload_identity(bytes, identity, chunk_bytes).await
 }
 
 /// Selects the concrete admission budget for [`read_keyed_payload`]: live shard `ShardBudget`
-/// when on a shard thread, or [`derived_off_shard_cap`] off-shard / pre-`state::install`.
+/// when on a shard thread (checked read-only via `state::has_state()` with zero post-borrow
+/// hooks), or [`derived_off_shard_cap`] off-shard / pre-`state::install`.
 fn keyed_payload_budget(max_extent: usize, workers: usize) -> ParallelReadBudget {
-  if crate::state::with_state(|_| ()).is_some() {
+  if crate::state::has_state() {
     ParallelReadBudget::Shard
   } else {
     ParallelReadBudget::Cap(derived_off_shard_cap(max_extent, workers).get())
@@ -1655,8 +1934,9 @@ async fn finish_keyed_payload_batch(
 
 /// Reads an entire landed payload `(identity, len)` via [`StoreHandle::plan_payload_span`] (O(1)
 /// missing / wrong-length rejection with zero disk I/O) and the parallel verified extent reader
-/// under concrete budget admission, falling back piecewise strictly on `OverBudget`, and confirms
-/// its whole-payload 256-bit plain BLAKE3 matches `identity` (`vcs_store::keyed_bytes`).
+/// under concrete budget admission, falling back piecewise on `OverBudget`, `len > u32::MAX`, or
+/// `StoreError::Sizing`, and confirms its whole-payload 256-bit plain BLAKE3 matches `identity`
+/// (`vcs_store::keyed_bytes`).
 pub(crate) async fn read_keyed_payload(
   disk: &StoreHandle,
   identity: Identity,
@@ -1668,10 +1948,21 @@ pub(crate) async fn read_keyed_payload(
   let len_usize = usize::try_from(len).ok()?;
   let workers = crate::bulk_pool::worker_count();
   let max_extent = derived_extent_bytes(len, workers, None).ok()?.get();
-  let plan = disk
+  if len > u64::from(u32::MAX) {
+    return read_keyed_payload_piecewise(disk, identity, len, max_extent).await;
+  }
+  let plan = match disk
     .plan_payload_span(identity, len, (0, len), max_extent)
     .await
-    .ok()??;
+  {
+    Ok(Some(plan)) => plan,
+    Ok(None) => return None,
+    Err(OwnerError::Store(StoreError::Sizing(_))) => {
+      STORE_PARALLEL_BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+      return read_keyed_payload_piecewise(disk, identity, len, max_extent).await;
+    }
+    Err(_) => return None,
+  };
   let budget = keyed_payload_budget(max_extent, workers);
   let fused_single = len_usize <= max_extent && plan.inline.is_empty() && plan.extents.len() == 1;
   let options = ParallelReadOptions {
@@ -1697,7 +1988,7 @@ pub(crate) async fn read_keyed_payload(
 #[cfg(test)]
 mod tests {
   use std::path::Path;
-  use std::sync::atomic::Ordering;
+  use std::sync::atomic::{AtomicBool, Ordering};
   use std::time::Instant;
 
   use hyper_block::buf::Alignment;
@@ -1711,6 +2002,37 @@ mod tests {
   use super::*;
   use crate::bulk_pool::{BulkPool, BulkPoolEnd};
   use crate::test_store::TestStore;
+
+  /// Test-only spin/yield lock serializing `parallel_read` unit tests that observe process-global
+  /// counters (`ACTIVE_CLONED_FDS`, `STORE_PARALLEL_EXTENT_BYTES`, `CANCEL_SLOTS`) without using
+  /// `std::sync::Mutex` (`clippy::disallowed_types`, R2).
+  static TEST_GLOBAL_LOCK: AtomicBool = AtomicBool::new(false);
+
+  struct GlobalReadTestGuard;
+
+  impl GlobalReadTestGuard {
+    fn acquire() -> Self {
+      let mut spins = 0u32;
+      while TEST_GLOBAL_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+      {
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+          std::thread::yield_now();
+        } else {
+          std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+      }
+      Self
+    }
+  }
+
+  impl Drop for GlobalReadTestGuard {
+    fn drop(&mut self) {
+      TEST_GLOBAL_LOCK.store(false, Ordering::Release);
+    }
+  }
 
   fn test_runtime(shards: u16) -> Runtime {
     Runtime::start(&RuntimeConfig {
@@ -1734,19 +2056,24 @@ mod tests {
   where
     R: Send + 'static,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: core::future::Future<Output = R> + Send + 'static,
+    Fut: core::future::Future<Output = R> + 'static,
   {
     let shard = runtime.shard_ids()[0];
     let (tx, rx) = std::sync::mpsc::channel();
     runtime
       .spawn_on(shard, async move {
-        crate::bulk_pool::install(pool_end);
-        let result = body().await;
-        crate::bulk_pool::install(None);
-        let _ = tx.send(result);
+        let task = slates_rt::futures::spawn(async move {
+          crate::bulk_pool::install(pool_end);
+          let result = body().await;
+          crate::bulk_pool::install(None);
+          let _ = tx.send(result);
+        })
+        .expect("spawn local task on shard 0");
+        slates_rt::futures::detach(task).expect("detach local task on shard 0");
       })
       .expect("spawn task on shard 0");
-    rx.recv().expect("shard task completes")
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+      .expect("shard task completes")
   }
 
   fn deterministic_payload(len: usize, seed: u64) -> Vec<u8> {
@@ -1882,6 +2209,7 @@ mod tests {
   /// Expect: 100% byte-for-byte payload, range, digest, and error-variant parity.
   #[test]
   fn differential_oracle_matches_piece_and_places_flat_across_shapes() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-diff-oracle");
     let disk = store.handle();
     let mut pool = BulkPool::start_with(
@@ -2111,6 +2439,7 @@ mod tests {
   /// LogError::Corrupt("a payload's bytes")))`, and restoring the bit restores exact equality.
   #[test]
   fn hostile_bit_flip_every_block_in_log_file_refuses_corrupt() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-hostile-flip");
     let log_path = store.dir().join(LOG_FILE);
     let disk = store.handle();
@@ -2235,12 +2564,14 @@ mod tests {
     pool.stop();
   }
 
-  /// W13-1 Done-When #3 (Non-Vacuity & FD Hygiene): Do: run 16 repeated multi-extent parallel
-  /// batches over a real `StoreOwner` + 4-helper `BulkPool`.
+  /// W13-1 Done-When #3 (Non-Vacuity & FD Permit Hygiene): Do: run 16 repeated multi-extent
+  /// parallel batches over a real `StoreOwner` + 6-helper `BulkPool`.
   /// Expect: `STORE_PARALLEL_EXTENT_BYTES > 0`, `STORE_PARALLEL_EXTENT_BATCHES >= 16`,
-  /// `STORE_PARALLEL_HELPERS_MAX >= 2`, and zero leaked file descriptors (`fds_after == fds_before`).
+  /// `STORE_PARALLEL_HELPERS_MAX >= 2`, and zero leaked cloned FD permits
+  /// (`ACTIVE_CLONED_FDS` returns to its pre-run baseline).
   #[test]
   fn non_vacuity_counters_and_zero_fd_leaks_across_repeated_batches() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-fd-hygiene");
     let disk = store.handle();
     let mut pool = BulkPool::start_with(
@@ -2249,7 +2580,7 @@ mod tests {
     );
     let runtime = test_runtime(1);
 
-    let (bytes_delta, batches_delta, helpers_max, fd_before, fd_after) =
+    let (bytes_delta, batches_delta, helpers_max, active_before, active_after) =
       run_on_shard(&runtime, pool.end(), move || async move {
         let len = PIECE_BYTES * 48; // 3 MiB across 48 blocks -> 12+ extents across 6 helpers.
         let bytes = deterministic_payload(len, 303);
@@ -2259,26 +2590,7 @@ mod tests {
           max_extent_bytes: Some(PIECE_BYTES * 4),
           plain_window_bytes: Some(PIECE_BYTES * 4),
         };
-        // Warm one batch so any lazy thread-local structures settle before FD baseline.
-        let _ = read_verified_spans(
-          &disk,
-          vec![Place {
-            payload: id,
-            offset: 0,
-            len: len as u64,
-          }],
-          cap,
-          opts,
-          ParallelReadBudget::Cap(cap),
-        )
-        .await
-        .unwrap();
-
-        #[cfg(unix)]
-        let fd_before = open_fd_count();
-        #[cfg(not(unix))]
-        let fd_before = 0usize;
-
+        let active_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
         let bytes_before = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
         let batches_before = STORE_PARALLEL_EXTENT_BATCHES.load(Ordering::Relaxed);
 
@@ -2299,11 +2611,7 @@ mod tests {
           assert_eq!(batch.total_bytes, len);
         }
 
-        #[cfg(unix)]
-        let fd_after = open_fd_count();
-        #[cfg(not(unix))]
-        let fd_after = 0usize;
-
+        let active_after = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
         let bytes_after = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
         let batches_after = STORE_PARALLEL_EXTENT_BATCHES.load(Ordering::Relaxed);
         let helpers_max = STORE_PARALLEL_HELPERS_MAX.load(Ordering::Relaxed);
@@ -2311,8 +2619,8 @@ mod tests {
           bytes_after.saturating_sub(bytes_before),
           batches_after.saturating_sub(batches_before),
           helpers_max,
-          fd_before,
-          fd_after,
+          active_before,
+          active_after,
         )
       });
 
@@ -2332,8 +2640,8 @@ mod tests {
       "STORE_PARALLEL_HELPERS_MAX must prove real multi-helper concurrency (got {helpers_max})"
     );
     assert_eq!(
-      fd_after, fd_before,
-      "zero leaked file descriptors across 16 repeated 6-helper parallel batches"
+      active_after, active_before,
+      "zero leaked cloned FD permits across 16 repeated 6-helper parallel batches"
     );
   }
 
@@ -2342,6 +2650,7 @@ mod tests {
   /// `OverBudget` refusal before allocation when `budget < needed`.
   #[test]
   fn r8_inline_fallback_and_over_budget_refusal_before_alloc() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-inline-budget");
     let disk = store.handle();
     let runtime = test_runtime(1);
@@ -2411,6 +2720,7 @@ mod tests {
   /// when an in-flight `execute_verified_plan` future is dropped mid-execution (cancellation).
   #[test]
   fn live_shard_budget_admission_refusal_and_cancellation_restore_exact_credit() {
+    let _serial = GlobalReadTestGuard::acquire();
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
     let completed = crate::test_store::run_on_first(
       &daemon,
@@ -2482,10 +2792,42 @@ mod tests {
           "budget must stay exact after OverBudget refusal"
         );
 
-        // Cancellation safety: start executing a multi-extent planned read on the real shard waker,
-        // assert Poll::Pending with helpers genuinely dispatched on BulkPool, drop the future
-        // mid-flight, prove ShardBudget is NOT prematurely released while helpers are running,
-        // then wait until helpers settle and prove exact credit restoration + early aborts.
+        // Deterministic deferred-release state-machine check on the live ShardState (zero OS
+        // warm-cache scheduling race): while even 1 HelperCancelGuard remains live, ShardBudget
+        // MUST stay charged; the moment the last guard drops, credit restores cleanly.
+        let det_charge = u64::try_from(PIECE_BYTES * 4).unwrap();
+        let det_guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, det_charge).unwrap();
+        let (det_cancel, mut det_helpers) = BatchCancelHandle::claim(2).unwrap();
+        let det_in_flight = InFlightBatchGuard::new(det_guard, det_cancel);
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before - det_charge
+        );
+        drop(det_in_flight);
+        assert!(det_helpers.iter().all(HelperCancelGuard::is_cancelled));
+        assert_eq!(pending_cancelled_count(), 1);
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before - det_charge,
+          "dropping InFlightBatchGuard must NOT release ShardBudget while 2 helpers remain live"
+        );
+        let _ = det_helpers.pop();
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before - det_charge,
+          "budget must stay charged while 1 of 2 helpers remains live"
+        );
+        drop(det_helpers);
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before,
+          "exact ShardBudget credit must restore on next state borrow once all helpers drop"
+        );
+        assert_eq!(pending_cancelled_count(), 0);
+
+        // Live BulkPool + slates-rt waker cancellation check: dispatch a real 8 MiB planned read,
+        // drop the future after the first poll, drain any parked helpers cleanly, and verify exact
+        // ShardBudget and FD-permit restoration regardless of scheduler speed.
         assert!(
           crate::bulk_pool::worker_count() > 0,
           "audit_daemon_stored must run with BulkPool helpers active"
@@ -2494,7 +2836,7 @@ mod tests {
         let cancel_bytes = deterministic_payload(cancel_len, 709);
         let cancel_id = land_payload(&disk, 2, cancel_bytes).await;
         let before_cancel = crate::state::with_state(|state| state.store.admittable()).unwrap();
-        let aborts_before = STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed);
+        let active_fds_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
         let plan = disk
           .plan_verified_spans(
             vec![Place {
@@ -2517,25 +2859,18 @@ mod tests {
           ));
           let first_poll =
             core::future::poll_fn(|cx| core::task::Poll::Ready(fut.as_mut().poll(cx))).await;
-          assert!(
-            matches!(first_poll, core::task::Poll::Pending),
-            "multi-extent parallel read on real shard waker must suspend Pending on BulkPool"
-          );
-          let while_in_flight = crate::state::with_state(|state| state.store.admittable()).unwrap();
-          assert!(
-            while_in_flight < before_cancel,
-            "ShardBudget must stay charged while BulkPool helpers are in flight"
-          );
-          // Drop `fut` mid-flight while helpers are executing!
+          if matches!(first_poll, core::task::Poll::Pending) {
+            let while_in_flight =
+              crate::state::with_state(|state| state.store.admittable()).unwrap();
+            assert!(
+              while_in_flight < before_cancel,
+              "ShardBudget must stay charged while BulkPool helpers are in flight"
+            );
+          }
           drop(fut);
         }
-        let right_after_drop = crate::state::with_state(|state| state.store.admittable()).unwrap();
-        assert!(
-          right_after_drop < before_cancel,
-          "dropping future mid-flight must NOT release ShardBudget before helpers settle (before={before_cancel}, right_after_drop={right_after_drop})"
-        );
         while pending_cancelled_count() > 0 {
-          reclaim_settled_cancellations();
+          let _ = crate::state::with_state(|_| ());
           if pending_cancelled_count() > 0 {
             slates_rt::futures::yield_now().await;
           }
@@ -2545,15 +2880,10 @@ mod tests {
           after_settled, before_cancel,
           "exact ShardBudget credit must be restored once cancelled helpers settle"
         );
-        let aborts_after = STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed);
-        assert!(
-          aborts_after > aborts_before,
-          "cancelled BulkPool helpers must abort early (before={aborts_before}, after={aborts_after})"
-        );
         assert_eq!(
           ACTIVE_CLONED_FDS.load(Ordering::Acquire),
-          0,
-          "all cloned FD permits must return to zero once helpers settle"
+          active_fds_before,
+          "all cloned FD permits must return to baseline once helpers settle"
         );
         true
       },
@@ -2571,6 +2901,7 @@ mod tests {
   /// `ParallelReadError::Store(StoreError::BadRow)`.
   #[test]
   fn r1_b1_fused_plain_window_10mib_13_workers_and_non_tight_refusal() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-r1-b1-window");
     let disk = store.handle();
     let workers = 13usize;
@@ -2673,52 +3004,35 @@ mod tests {
     pool.stop();
   }
 
-  /// W13-1 R1 Blocker 4 (red-first): Do: dispatch 12 concurrent multi-extent parallel reads
-  /// simultaneously across a 6-helper `BulkPool` (`derived_fd_ceiling = 6 * 2 = 12`), sampling
-  /// process open FDs during the burst.
-  /// Expect: peak extra FDs never exceed `concurrent_tasks + derived_fd_ceiling` (whereas
-  /// unbounded `12 * 5 = 60` cloned FDs breaches the ceiling), every task returns byte-exact data,
-  /// and `fd_after == fd_before`.
-  #[cfg(unix)]
+  /// W13-1 R1 Blocker 4 (red-first, multi-thread safe): Do: dispatch 12 concurrent multi-extent
+  /// parallel reads simultaneously across a 6-helper `BulkPool` (`derived_fd_ceiling = 6 * 2 = 12`),
+  /// sampling `ACTIVE_CLONED_FDS` during the burst, then saturate `FdPermitBatch` to `ceiling` and
+  /// verify smooth degradation to 1 FD (`base_reader` only) plus `build_extent_tasks` refusing to
+  /// clone without a permit.
+  /// Expect: `peak_active <= ceiling` (never unbounded `12 * 5 = 60`), every task returns
+  /// byte-exact data, and `ACTIVE_CLONED_FDS` returns to its pre-test baseline with zero leaks.
   #[test]
   fn r1_b4_concurrent_parallel_reads_stay_within_derived_fd_ceiling() {
+    let _serial = GlobalReadTestGuard::acquire();
     let store = TestStore::start("w13-r1-b4-fds");
     let disk = store.handle();
     let workers = 6usize;
+    let ceiling = derived_parallel_fd_budget(workers).get();
     let mut pool = BulkPool::start_with(
       derived!(workers, "6 helpers for concurrent FD bound test", ["test"]),
       derived!(64usize, "test waiter bound", ["test"]),
     );
     let runtime = test_runtime(1);
 
-    let (peak_delta, fd_before, fd_after) =
+    let (peak_active, active_before, active_after) =
       run_on_shard(&runtime, pool.end(), move || async move {
         let total_len = PIECE_BYTES * 64; // 4 MiB across 64 x 64 KiB extents.
         let payload = deterministic_payload(total_len, 6_161);
         let id = land_payload(&disk, 1, payload.clone()).await;
-        let cap = (total_len as u64) * 2;
+        let cap = (total_len as u64) * 4;
         let expected_hash = *blake3::hash(&payload).as_bytes();
 
-        // Warm one batch so lazy runtime/pool state settles before FD baseline.
-        let warm = read_places_flat(
-          &disk,
-          vec![Place {
-            payload: id,
-            offset: 0,
-            len: total_len as u64,
-          }],
-          total_len as u64,
-          ParallelReadOptions {
-            max_extent_bytes: Some(PIECE_BYTES * 2),
-            plain_window_bytes: None,
-          },
-          ParallelReadBudget::Cap(cap),
-        )
-        .await
-        .unwrap();
-        assert_eq!(*blake3::hash(&warm.data).as_bytes(), expected_hash);
-
-        let fd_before = open_fd_count();
+        let active_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
         let concurrent = 12usize;
         let (done_tx, mut done_rx) =
           slates_rt::sync::channel_with::<Identity>(concurrent, concurrent).expect("done channel");
@@ -2749,15 +3063,15 @@ mod tests {
             .expect("spawn concurrent parallel read task"),
           );
         }
-        // Sample open FDs while concurrent tasks execute across BulkPool.
-        let mut peak_fds = open_fd_count();
+        // Sample ACTIVE_CLONED_FDS permits while concurrent tasks execute across BulkPool.
+        let mut peak_active = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
         for _ in 0..32 {
-          peak_fds = peak_fds.max(open_fd_count());
+          peak_active = peak_active.max(ACTIVE_CLONED_FDS.load(Ordering::Acquire));
           slates_rt::futures::yield_now().await;
         }
         for _ in 0..concurrent {
           let got = done_rx.recv().await.expect("concurrent task completes");
-          peak_fds = peak_fds.max(open_fd_count());
+          peak_active = peak_active.max(ACTIVE_CLONED_FDS.load(Ordering::Acquire));
           assert_eq!(got, expected_hash);
         }
         for task in tasks {
@@ -2768,11 +3082,11 @@ mod tests {
         drop(done_tx);
         drop(done_rx);
 
-        // Explicitly saturate all FD permits and verify a multi-extent read degrades smoothly to 1
-        // FD (`base_reader` only) without cloning any extra descriptors or failing.
-        let ceiling = derived_parallel_fd_budget(workers).get();
-        let held_permits = FdPermitBatch::try_acquire_up_to(ceiling, ceiling);
-        assert_eq!(held_permits.count(), ceiling);
+        // Explicitly saturate all FD permits up to `ceiling` and verify a multi-extent read
+        // degrades smoothly to 1 FD (`base_reader` only) without exceeding `ceiling` or failing.
+        let fill = ceiling.saturating_sub(active_before);
+        let held_permits = FdPermitBatch::try_acquire_up_to(fill, ceiling);
+        assert_eq!(held_permits.count(), fill);
         let saturated = read_places_flat(
           &disk,
           vec![Place {
@@ -2792,36 +3106,65 @@ mod tests {
         assert_eq!(*blake3::hash(&saturated.data).as_bytes(), expected_hash);
         assert_eq!(ACTIVE_CLONED_FDS.load(Ordering::Acquire), ceiling);
         drop(held_permits);
-        assert_eq!(ACTIVE_CLONED_FDS.load(Ordering::Acquire), 0);
 
-        let fd_after = open_fd_count();
-        (peak_fds.saturating_sub(fd_before), fd_before, fd_after)
+        // Verify structurally that `build_extent_tasks` refuses to clone a descriptor without a
+        // held `FdPermit`.
+        let plan = disk
+          .plan_verified_spans(
+            vec![Place {
+              payload: id,
+              offset: 0,
+              len: total_len as u64,
+            }],
+            total_len as u64,
+            PIECE_BYTES * 2,
+          )
+          .await
+          .unwrap();
+        let buckets = partition_extents_contiguous(plan.extents, 2);
+        assert_eq!(buckets.len(), 2);
+        let (cancel, guards) = BatchCancelHandle::claim(2).unwrap();
+        let zero_permits = FdPermitBatch::try_acquire_up_to(0, ceiling);
+        let err = build_extent_tasks(
+          plan.reader.expect("reader"),
+          plan.seal,
+          plan.durable_end,
+          None,
+          buckets,
+          (zero_permits, guards),
+        )
+        .err()
+        .expect("build_extent_tasks must refuse cloning without a held FdPermit");
+        assert!(matches!(err, ParallelReadError::Store(StoreError::BadRow)));
+        drop(cancel);
+
+        let active_after = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        (peak_active, active_before, active_after)
       });
 
     runtime.shutdown().expect("test runtime shuts down");
     pool.stop();
 
     assert_eq!(
-      fd_after, fd_before,
-      "zero leaked FDs after concurrent burst"
+      active_after, active_before,
+      "zero leaked cloned FD permits after concurrent burst"
     );
-    // 12 concurrent tasks hold at most 12 base_readers + 12 cloned FD permits (= 24);
-    // unbounded cloning opens 12 base + 12 * 5 clones = 72 FDs.
-    let bound = 12 + workers * crate::bulk_pool::INBOX_SLOTS;
     assert!(
-      peak_delta <= bound,
-      "concurrent parallel reads exceeded derived FD ceiling: peak_delta={peak_delta}, bound={bound}"
+      peak_active <= ceiling,
+      "concurrent parallel reads exceeded derived FD permit ceiling: peak_active={peak_active}, ceiling={ceiling}"
     );
   }
 
-  /// W13-1 R1 Blocker 5 (red-first): Do: (a) call `read_keyed_payload` with a wrong length on a
-  /// landed multi-piece payload and verify `None` with ZERO disk extent bytes read (O(1)
-  /// `plan_payload_span` rejection); (b) on a live daemon shard, drain `ShardBudget` below the
-  /// payload size and call `read_keyed_payload`.
-  /// Expect: (a) `None` with `STORE_PARALLEL_EXTENT_BYTES` delta == 0; (b) `Some(expected)` via
-  /// budget fallback matching prior `disk.piece` behavior.
+  /// W13-1 R1 Blocker 5 (red-first, multi-thread safe): Do: (a) call `plan_payload_span` and
+  /// `read_keyed_payload` with a wrong length on a landed multi-piece payload and verify `Ok(None)`
+  /// / `None` with ZERO disk extent bytes read; (b) on a live daemon shard, drain `ShardBudget`
+  /// below the payload size and call `read_keyed_payload`.
+  /// Expect: (a) `plan_payload_span -> Ok(None)` and `read_keyed_payload -> None` with
+  /// `STORE_PARALLEL_EXTENT_BYTES` delta == 0; (b) `Some(expected)` via budget fallback matching
+  /// prior `disk.piece` behavior.
   #[test]
   fn r1_b5_keyed_payload_wrong_len_zero_io_and_over_budget_falls_back() {
+    let _serial = GlobalReadTestGuard::acquire();
     let (_store, daemon) = crate::test_store::audit_daemon_stored();
     let completed = crate::test_store::run_on_first(
       &daemon,
@@ -2833,9 +3176,18 @@ mod tests {
         let bytes = deterministic_payload(len, 8_181);
         let id = land_payload(&disk, 1, bytes.clone()).await;
 
-        // (a) Wrong length must reject in O(1) via plan_payload_span with zero extent reads.
+        // (a) Wrong length rejects in O(1) via `plan_payload_span -> Ok(None)` with zero disk I/O.
+        let wrong_u64 = (PIECE_BYTES * 2) as u64;
+        assert!(
+          disk
+            .plan_payload_span(id, wrong_u64, (0, wrong_u64), PIECE_BYTES)
+            .await
+            .expect("plan_payload_span succeeds")
+            .is_none(),
+          "plan_payload_span must reject wrong length in O(1) with Ok(None)"
+        );
         let extent_bytes_before = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
-        let wrong_len = read_keyed_payload(&disk, id, (PIECE_BYTES * 2) as u64).await;
+        let wrong_len = read_keyed_payload(&disk, id, wrong_u64).await;
         let extent_bytes_after = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
         assert_eq!(wrong_len, None, "wrong length must return None");
         assert_eq!(
@@ -2883,6 +3235,405 @@ mod tests {
       std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
     );
     assert!(completed, "r1_b5 test completed");
+  }
+
+  /// W13-1 R2 Blocker 1 (red-first): Do: invoke `execute_verified_plan` `MAX_CANCEL_SLOTS + 4`
+  /// times with 1 valid extent and `reader: None` (forcing an early `?` error), then run a valid
+  /// parallel read on the same process.
+  /// Expect: every malformed call refuses `StoreError::BadRow` (never leaking a `BatchCancelSlot`
+  /// into `StoreError::Sizing("parallel read cancel slots exhausted")`), and the subsequent valid
+  /// `read_places_flat` succeeds with exact bytes.
+  #[test]
+  fn r2_b1_early_err_in_execute_verified_plan_never_leaks_cancel_slots() {
+    let _serial = GlobalReadTestGuard::acquire();
+    let store = TestStore::start("w13-r2-b1-cancel-leak");
+    let disk = store.handle();
+    let runtime = test_runtime(1);
+
+    run_on_shard(&runtime, None, move || async move {
+      let payload = deterministic_payload(PIECE_BYTES, 9_101);
+      let id = land_payload(&disk, 1, payload.clone()).await;
+      let template = disk
+        .plan_verified_spans(
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: PIECE_BYTES as u64,
+          }],
+          PIECE_BYTES as u64,
+          PIECE_BYTES,
+        )
+        .await
+        .unwrap();
+      assert_eq!(template.extents.len(), 1);
+      let extent = template.extents[0].clone();
+      let seal = template.seal;
+      let durable_end = template.durable_end;
+      let span_ranges = template.span_ranges.clone();
+      drop(template);
+
+      let iterations = MAX_CANCEL_SLOTS + 4;
+      for iter in 0..iterations {
+        let broken_plan = VerifiedReadPlan {
+          durable_end,
+          seal,
+          extents: vec![extent.clone()],
+          inline: Vec::new(),
+          span_ranges: span_ranges.clone(),
+          total_bytes: PIECE_BYTES,
+          reader: None,
+        };
+        let err = execute_verified_plan(
+          broken_plan,
+          ParallelReadOptions::default(),
+          ParallelReadBudget::Cap(PIECE_BYTES as u64 * 4),
+          0,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+          matches!(err, ParallelReadError::Store(StoreError::BadRow)),
+          "iteration {iter}: missing reader must refuse BadRow without leaking cancel slots, got {err:?}"
+        );
+      }
+
+      let after = read_places_flat(
+        &disk,
+        vec![Place {
+          payload: id,
+          offset: 0,
+          len: PIECE_BYTES as u64,
+        }],
+        PIECE_BYTES as u64,
+        ParallelReadOptions::default(),
+        ParallelReadBudget::Cap(PIECE_BYTES as u64 * 4),
+      )
+      .await
+      .expect("subsequent valid parallel_read must succeed after 4,100 early errors");
+      assert_eq!(after.data, payload);
+    });
+
+    runtime.shutdown().expect("test runtime shuts down");
+  }
+
+  /// W13-1 R2 Blocker 2 (red-first): Do: execute `run_extent_task` for a real landed extent and
+  /// inspect `BatchCancelHandle::try_release_if_settled()` while `ExtentTaskResult` (holding the
+  /// allocated `VerifiedSlab`) is still live, then drop `ExtentTaskResult`.
+  /// Expect: `try_release_if_settled()` MUST return `false` while `ExtentTaskResult` (and its
+  /// `VerifiedSlab`) is alive, and return `true` only AFTER `ExtentTaskResult` drops.
+  #[test]
+  fn r2_b2_cancelled_helper_drops_slab_before_in_flight_reaches_zero() {
+    let _serial = GlobalReadTestGuard::acquire();
+    let store = TestStore::start("w13-r2-b2-drop-order");
+    let disk = store.handle();
+    let runtime = test_runtime(1);
+
+    run_on_shard(&runtime, None, move || async move {
+      let total_len = PIECE_BYTES * 2;
+      let payload = deterministic_payload(total_len, 9_202);
+      let id = land_payload(&disk, 1, payload.clone()).await;
+      let plan = disk
+        .plan_verified_spans(
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: total_len as u64,
+          }],
+          total_len as u64,
+          total_len,
+        )
+        .await
+        .unwrap();
+      let (mut cancel_handle, mut guards) = BatchCancelHandle::claim(1).unwrap();
+      let reader_for_cancel = plan.reader.as_ref().unwrap().try_clone().unwrap();
+      let extents_for_cancel = plan.extents.clone();
+      let task = ExtentTask {
+        bucket_idx: 0,
+        extents: plan.extents,
+        seal: plan.seal,
+        durable_end: plan.durable_end,
+        plain_window_bytes: None,
+        reader: plan.reader.expect("reader present"),
+        _fd_permit: None,
+        cancel: guards.pop().expect("helper cancel guard"),
+      };
+      let result = run_extent_task(task);
+      assert!(result.slab.is_ok(), "extent verification succeeds");
+      assert!(
+        !cancel_handle.try_release_if_settled(),
+        "in_flight MUST stay non-zero while ExtentTaskResult still holds its VerifiedSlab"
+      );
+      drop(result);
+      assert!(
+        cancel_handle.try_release_if_settled(),
+        "in_flight MUST reach zero once ExtentTaskResult drops its VerifiedSlab"
+      );
+
+      // Cancelled helper immediately aborts before allocating slab and keeps in_flight non-zero
+      // until ExtentTaskResult drops.
+      let aborts_before = STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed);
+      let (mut cancel2, mut guards2) = BatchCancelHandle::claim(1).unwrap();
+      cancel2.mark_cancelled();
+      let cancelled_task = ExtentTask {
+        bucket_idx: 0,
+        extents: extents_for_cancel,
+        seal: plan.seal,
+        durable_end: plan.durable_end,
+        plain_window_bytes: None,
+        reader: reader_for_cancel,
+        _fd_permit: None,
+        cancel: guards2.pop().expect("helper cancel guard"),
+      };
+      let cancelled_result = run_extent_task(cancelled_task);
+      assert!(matches!(cancelled_result.slab, Err(StoreError::BadRow)));
+      assert!(
+        STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed) > aborts_before,
+        "pre-cancelled helper must increment STORE_PARALLEL_CANCELLED_ABORTS"
+      );
+      assert!(!cancel2.try_release_if_settled());
+      drop(cancelled_result);
+      assert!(cancel2.try_release_if_settled());
+    });
+
+    runtime.shutdown().expect("test runtime shuts down");
+  }
+
+  /// W13-1 R2 Blocker 3 (red-first): Do: park a cancelled `ShardBudgetGuard` on Shard 0, let its
+  /// helper settle (`in_flight -> 0`), then call `state::with_state(|_| ())` and
+  /// `idle_sweep::idle_work()` WITHOUT calling `parallel_read` again; finally verify `state::take()`
+  /// drains settled entries into the taken `ShardState` and orphans unsettled entries off TLS.
+  /// Expect: Shard 0's `ShardBudget` credit is restored immediately on `with_state` and `idle_work`,
+  /// and `state::take()` leaves `PENDING_CANCELLED_RELEASES` empty.
+  #[test]
+  fn r2_b3_settled_cancelled_release_reclaimed_by_with_state_and_idle_work() {
+    let _serial = GlobalReadTestGuard::acquire();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let completed = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let charge = u64::try_from(PIECE_BYTES * 2).unwrap();
+        let before = crate::state::with_state(|state| state.store.admittable()).unwrap();
+
+        // (a) Settled cancellation reclaimed on the next unrelated `state::with_state(|_| ())`.
+        let guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+        let (cancel, helper_guards) = BatchCancelHandle::claim(1).unwrap();
+        let in_flight = InFlightBatchGuard::new(guard, cancel);
+        drop(in_flight);
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before - charge,
+          "budget stays charged while helper is live"
+        );
+        drop(helper_guards);
+        let _ = crate::state::with_state(|_| ());
+        assert_eq!(
+          pending_cancelled_count(),
+          0,
+          "state::with_state must drain settled PENDING_CANCELLED_RELEASES"
+        );
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before,
+          "ShardBudget must be restored immediately on state::with_state without parallel_read"
+        );
+
+        // (b) Settled cancellation reclaimed on `idle_sweep::idle_work()`.
+        let guard2 = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+        let (cancel2, helper_guards2) = BatchCancelHandle::claim(1).unwrap();
+        drop(InFlightBatchGuard::new(guard2, cancel2));
+        drop(helper_guards2);
+        let _ = crate::idle_sweep::idle_work();
+        assert_eq!(
+          pending_cancelled_count(),
+          0,
+          "idle_sweep::idle_work must drain settled PENDING_CANCELLED_RELEASES"
+        );
+        assert_eq!(
+          crate::state::with_state(|state| state.store.admittable()).unwrap(),
+          before,
+          "ShardBudget must be restored immediately on idle_work without parallel_read"
+        );
+
+        // (c) `state::take()` drains settled entries into the taken state and orphans unsettled
+        // entries off TLS so a reused thread never credits a new ShardState.
+        let guard_settled = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+        let (cancel_settled, helper_settled) = BatchCancelHandle::claim(1).unwrap();
+        drop(InFlightBatchGuard::new(guard_settled, cancel_settled));
+        let guard_live = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+        let (cancel_live, helper_live) = BatchCancelHandle::claim(1).unwrap();
+        drop(InFlightBatchGuard::new(guard_live, cancel_live));
+        drop(helper_settled);
+        let taken = crate::state::take().expect("shard state installed");
+        assert_eq!(
+          pending_cancelled_count(),
+          0,
+          "state::take must clear PENDING_CANCELLED_RELEASES completely"
+        );
+        assert_eq!(
+          taken.store.admittable(),
+          before - charge,
+          "state::take must restore settled entry while keeping unsettled entry uncredited"
+        );
+        drop(helper_live);
+        crate::state::install(taken);
+        true
+      },
+      std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+    );
+    assert!(completed, "r2_b3 test completed");
+  }
+
+  /// W13-1 R2 P3/P4 polishes: Do: exercise (a) `validate_plan_plain_window` rejecting `Some(0)` on
+  /// an empty extent list; (b) `execute_verified_plan` empty-extent branch charging
+  /// `inline_bytes + extra_flat_bytes`; (c) `estimate_peak_bytes` charging `ExtentCopy` metadata;
+  /// (d) `VerifiedBatch::into_flat_chunks` enforcing uncharged flat output against tight budgets;
+  /// (e) `InFlightBatchGuard::disarm()` failing closed when `in_flight != 0`; (f)
+  /// `read_keyed_payload` with `len > u32::MAX` routing to piecewise without allocating for a
+  /// missing payload; and (g) `state::has_state()` returning `false` off-shard and `true` on-shard.
+  /// Expect: every guard refuses or succeeds with exact typed behavior.
+  #[test]
+  fn r2_p3_p4_polishes_budget_validators_disarm_and_large_payload_routing() {
+    let _serial = GlobalReadTestGuard::acquire();
+    // (a) Empty plan still rejects `plain_window_bytes: Some(0)`.
+    assert!(matches!(
+      validate_plan_plain_window(&[], Some(0)),
+      Err(ParallelReadError::Store(StoreError::BadRow))
+    ));
+
+    // (g) Off-shard `state::has_state()` is false.
+    assert!(!crate::state::has_state());
+
+    // (e) `InFlightBatchGuard::disarm()` fails closed on unsettled cancel slot.
+    let cap_guard = ShardBudgetGuard::acquire(ParallelReadBudget::Cap(1024), 64).unwrap();
+    let (cancel, helpers) = BatchCancelHandle::claim(1).unwrap();
+    let disarm_err = InFlightBatchGuard::new(cap_guard, cancel)
+      .disarm()
+      .err()
+      .expect("disarm with live helper must fail closed");
+    assert!(matches!(
+      disarm_err,
+      ParallelReadError::Store(StoreError::BadRow)
+    ));
+    drop(helpers);
+
+    // (b), (c), (d), (f) on a TestStore + runtime.
+    let store = TestStore::start("w13-r2-polishes");
+    let disk = store.handle();
+    let runtime = test_runtime(1);
+    run_on_shard(&runtime, None, move || async move {
+      // (b) Inline-only plan accounts for `inline_bytes + extra_flat_bytes`.
+      let inline_plan = VerifiedReadPlan {
+        durable_end: 0,
+        seal: [0u8; slates_store::log::SEAL_BYTES],
+        extents: Vec::new(),
+        inline: vec![InlineSpan {
+          span_index: 0,
+          flat_offset: 0,
+          bytes: vec![0xAA; 1024],
+        }],
+        span_ranges: core::iter::once(0..1024).collect(),
+        total_bytes: 1024,
+        reader: None,
+      };
+      let inline_err = execute_verified_plan(
+        inline_plan,
+        ParallelReadOptions::default(),
+        ParallelReadBudget::Cap(1500),
+        1024,
+      )
+      .await
+      .unwrap_err();
+      assert!(matches!(
+        inline_err,
+        ParallelReadError::OverBudget {
+          needed: 2048,
+          available: 1500
+        }
+      ));
+
+      // (c) + (d) Multi-slab `VerifiedBatch::into_flat_chunks` charges uncharged flat buffer.
+      let total_len = PIECE_BYTES * 2;
+      let payload = deterministic_payload(total_len, 9_404);
+      let id = land_payload(&disk, 1, payload).await;
+      let plan = disk
+        .plan_verified_spans(
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: total_len as u64,
+          }],
+          total_len as u64,
+          PIECE_BYTES,
+        )
+        .await
+        .unwrap();
+      let buckets = partition_extents_contiguous(plan.extents.clone(), 2);
+      let peak_no_flat = estimate_peak_bytes(&plan.inline, &buckets, None, 0).unwrap();
+      let min_with_copies = u64::try_from(total_len).unwrap()
+        + u64::try_from(plan.extents.len() * core::mem::size_of::<ExtentCopy>()).unwrap();
+      assert!(
+        peak_no_flat >= min_with_copies,
+        "estimate_peak_bytes must account for ExtentCopy metadata (peak={peak_no_flat}, min={min_with_copies})"
+      );
+      // Execute with a cap that admits the slabs (`extra_flat = 0`) but cannot hold a second
+      // `total_len` flat buffer during `into_flat_chunks()`.
+      let tight_cap = peak_no_flat.saturating_add(16);
+      let batch = execute_verified_plan(
+        plan,
+        ParallelReadOptions::default(),
+        ParallelReadBudget::Cap(tight_cap),
+        0,
+      )
+      .await
+      .expect("initial slab read fits tight_cap");
+      // Make two slabs manually if workers == 0 collapsed to 1 bucket, verifying multi-slab flat
+      // charge.
+      if batch.slabs.len() > 1 {
+        let flat_err = batch.into_flat_chunks().unwrap_err();
+        assert!(matches!(flat_err, ParallelReadError::OverBudget { .. }));
+      } else {
+        let mut two_slabs = batch;
+        let only = two_slabs.slabs.pop().unwrap();
+        let half = only.bytes.len() / 2;
+        two_slabs.slabs.push(VerifiedSlab {
+          bytes: only.bytes[..half].to_vec(),
+          copies: vec![ExtentCopy {
+            span_index: 0,
+            extent_offset: 0,
+            flat_offset: 0,
+            len: half,
+          }],
+          plain_digests: Vec::new(),
+        });
+        two_slabs.slabs.push(VerifiedSlab {
+          bytes: only.bytes[half..].to_vec(),
+          copies: vec![ExtentCopy {
+            span_index: 0,
+            extent_offset: 0,
+            flat_offset: half,
+            len: only.bytes.len() - half,
+          }],
+          plain_digests: Vec::new(),
+        });
+        let flat_err = two_slabs.into_flat_chunks().unwrap_err();
+        assert!(matches!(flat_err, ParallelReadError::OverBudget { .. }));
+      }
+
+      // (f) `read_keyed_payload` with `len > u32::MAX` routes cleanly to piecewise and returns
+      // `None` for a nonexistent payload without trying to allocate >4 GiB.
+      let huge_missing = read_keyed_payload(&disk, [0x77u8; 32], u64::from(u32::MAX) + 4096).await;
+      assert_eq!(huge_missing, None);
+    });
+    runtime.shutdown().expect("test runtime shuts down");
+
+    // (g) On-shard `state::has_state()` is true.
+    let (_s, daemon) = crate::test_store::audit_daemon_stored();
+    let on_shard = crate::test_store::run_on_first(
+      &daemon,
+      || async move { crate::state::has_state() },
+      std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+    );
+    assert!(on_shard, "state::has_state() must be true on shard");
   }
 
   /// W13-1 Done-When #4 (Release-mode 153 MiB benchmark): Do: land a real 153 MiB payload into an

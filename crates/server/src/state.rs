@@ -1750,9 +1750,30 @@ pub fn install(state: ShardState) {
   STATE.with(|cell| *cell.borrow_mut() = Some(state));
 }
 
-/// Takes the state off the calling shard thread (shutdown).
+/// Takes the state off the calling shard thread (shutdown), restoring any settled cancelled
+/// `parallel_read` budget reservations into the taken state and orphaning unsettled entries off
+/// thread-local storage so a reused thread can never credit a subsequent `ShardState`.
 pub fn take() -> Option<ShardState> {
-  STATE.with(|cell| cell.borrow_mut().take())
+  let mut taken = STATE.with(|cell| cell.borrow_mut().take());
+  match taken.as_mut() {
+    Some(state) => crate::vcs_store::parallel_read::drain_on_shard_take(state),
+    None => crate::vcs_store::parallel_read::orphan_all_pending_cancellations(),
+  }
+  taken
+}
+
+/// Read-only check for whether this thread holds an installed, unfenced, unborrowed shard state
+/// (zero post-borrow hooks, zero mutable borrow).
+pub fn has_state() -> bool {
+  STATE
+    .try_with(|cell| {
+      cell.try_borrow().is_ok_and(|guard| {
+        guard
+          .as_ref()
+          .is_some_and(|state| state.consensus_failure.is_none())
+      })
+    })
+    .unwrap_or(false)
 }
 
 /// Why a borrow of the shard's state was refused ([`try_with_state`]): the four ways the state can be
@@ -1804,6 +1825,10 @@ pub fn try_with_state<R>(f: impl FnOnce(&mut ShardState) -> R) -> Result<R, Stat
     if state.consensus_failure.is_some() {
       return Err(StateAccess::Fenced);
     }
+    // Reclaim any cancelled `parallel_read` batch whose `BulkPool` helpers have settled before
+    // running `f(state)` so any subsystem reserving `ShardBudget` sees restored credit immediately
+    // (one TLS check on the common empty fast path).
+    crate::vcs_store::parallel_read::reclaim_settled_cancellations_in(state);
     let held_before = crate::content_holder::BorrowArena::read(state);
     let result = f(state);
     crate::content_holder::note_borrow_held(state, held_before, site);

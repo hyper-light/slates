@@ -126,6 +126,7 @@ thread_local! {
 /// beside ready work (A-226's rule is unchanged), and under sustained load there is no idle point, so it waits.
 pub(crate) fn idle_work() -> bool {
   let resumed = state::with_state(|s| {
+    crate::vcs_store::parallel_read::reclaim_settled_cancellations_in(s);
     if !std::mem::take(&mut s.give_back_waits_idle) {
       return false;
     }
