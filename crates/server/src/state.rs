@@ -1734,6 +1734,12 @@ impl std::fmt::Debug for ShardState {
 
 thread_local! {
   static STATE: RefCell<Option<ShardState>> = const { RefCell::new(None) };
+  /// Monotonic counter issuing a fresh non-zero generation on every [`install`] on this thread.
+  static NEXT_STATE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+  /// Generation of the [`ShardState`] currently installed in `STATE` (`None` whenever `STATE`
+  /// is absent). Kept in its own `Cell` so callbacks running inside a mutable `STATE` borrow
+  /// (`try_with_state`, `take`) read it in O(1) without touching `STATE`'s `RefCell`.
+  static ACTIVE_STATE_GENERATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
   /// The control shard's set of live client ids (handed out and not yet reclaimed), so a
   /// wanted id that is live is not given twice; bounded by the daemon's client capacity.
   static HANDED: RefCell<std::collections::BTreeSet<u32>> =
@@ -1745,21 +1751,62 @@ pub fn with_handed<R>(f: impl FnOnce(&mut std::collections::BTreeSet<u32>) -> R)
   HANDED.with(|cell| f(&mut cell.borrow_mut()))
 }
 
-/// Installs the state on the calling shard thread.
+/// Installs the state on the calling shard thread, draining or orphaning any prior state's
+/// deferred `parallel_read` budget releases and bumping the thread-local generation so stale
+/// guards from an earlier instance can never credit the new `ShardState`.
 pub fn install(state: ShardState) {
+  let previous = take();
+  drop(previous);
+  let generation = NEXT_STATE_GENERATION.with(|cell| {
+    let next = cell.get().saturating_add(1);
+    cell.set(next);
+    next
+  });
   STATE.with(|cell| *cell.borrow_mut() = Some(state));
+  ACTIVE_STATE_GENERATION.with(|cell| cell.set(Some(generation)));
 }
 
 /// Takes the state off the calling shard thread (shutdown), restoring any settled cancelled
-/// `parallel_read` budget reservations into the taken state and orphaning unsettled entries off
-/// thread-local storage so a reused thread can never credit a subsequent `ShardState`.
+/// `parallel_read` budget reservations and dropped-during-borrow credits into the taken state
+/// and orphaning unsettled entries off thread-local storage so a reused thread can never credit
+/// a subsequent `ShardState`.
 pub fn take() -> Option<ShardState> {
   let mut taken = STATE.with(|cell| cell.borrow_mut().take());
-  match taken.as_mut() {
-    Some(state) => crate::vcs_store::parallel_read::drain_on_shard_take(state),
-    None => crate::vcs_store::parallel_read::orphan_all_pending_cancellations(),
+  let taken_generation = ACTIVE_STATE_GENERATION.with(std::cell::Cell::take);
+  match (taken.as_mut(), taken_generation) {
+    (Some(state), Some(generation)) => {
+      crate::vcs_store::parallel_read::drain_on_shard_take(state, generation);
+    }
+    _ => crate::vcs_store::parallel_read::orphan_all_pending_cancellations(),
   }
   taken
+}
+
+/// Generation of the [`ShardState`] currently installed on this thread (`None` when absent).
+/// Reads only `ACTIVE_STATE_GENERATION`, so it succeeds in O(1) even while `STATE` is mutably
+/// borrowed inside [`try_with_state`].
+pub(crate) fn current_generation() -> Option<u64> {
+  ACTIVE_STATE_GENERATION
+    .try_with(std::cell::Cell::get)
+    .ok()
+    .flatten()
+}
+
+/// Whether `generation` matches the [`ShardState`] currently installed on this thread and that
+/// state is not fenced (returns `true` while `STATE` is mutably borrowed on this generation,
+/// because [`try_with_state`] already refused fenced states before borrowing).
+pub(crate) fn is_generation_live(generation: u64) -> bool {
+  if current_generation() != Some(generation) {
+    return false;
+  }
+  STATE
+    .try_with(|cell| match cell.try_borrow() {
+      Ok(guard) => guard
+        .as_ref()
+        .is_some_and(|state| state.consensus_failure.is_none()),
+      Err(_) => true,
+    })
+    .unwrap_or(false)
 }
 
 /// Read-only check for whether this thread holds an installed, unfenced, unborrowed shard state
@@ -1831,6 +1878,9 @@ pub fn try_with_state<R>(f: impl FnOnce(&mut ShardState) -> R) -> Result<R, Stat
     crate::vcs_store::parallel_read::reclaim_settled_cancellations_in(state);
     let held_before = crate::content_holder::BorrowArena::read(state);
     let result = f(state);
+    // Drain any `VerifiedBatch` / `ShardBudgetGuard` credits dropped synchronously inside `f(state)`
+    // (or settled cancellations) immediately at borrow exit before retention and post-borrow hooks.
+    crate::vcs_store::parallel_read::reclaim_settled_cancellations_in(state);
     crate::content_holder::note_borrow_held(state, held_before, site);
     // A cut whose held frees passed what it has left is paid for by the borrow that freed past it (item 2's bound).
     crate::content_holder::borrow_closed(state);

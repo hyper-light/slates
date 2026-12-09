@@ -91,7 +91,7 @@ pub(crate) static STORE_PARALLEL_HELPERS_MAX: PaddedAtomicU64 = PaddedAtomicU64:
 /// reading remaining extents.
 pub(crate) static STORE_PARALLEL_CANCELLED_ABORTS: PaddedAtomicU64 = PaddedAtomicU64::new();
 /// Non-vacuity counter: `read_keyed_payload` calls that fell back piecewise via `StoreHandle::piece`
-/// after meeting `OverBudget` admission refusal.
+/// after meeting `OverBudget` admission refusal or `StoreError::Sizing`.
 pub(crate) static STORE_PARALLEL_BUDGET_FALLBACKS: PaddedAtomicU64 = PaddedAtomicU64::new();
 /// Non-vacuity counter: peak simultaneously held transient cloned `LOG_FILE` FD permits.
 pub(crate) static STORE_PARALLEL_CLONED_FDS_PEAK: PaddedAtomicUsize = PaddedAtomicUsize::new();
@@ -99,6 +99,50 @@ pub(crate) static STORE_PARALLEL_CLONED_FDS_PEAK: PaddedAtomicUsize = PaddedAtom
 /// Daemon-wide count of active transient cloned `LOG_FILE` descriptors held across all concurrent
 /// `parallel_read` batches (strictly bounded by [`derived_parallel_fd_budget`]).
 static ACTIVE_CLONED_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
+#[cfg(test)]
+std::thread_local! {
+  /// Test-only per-thread mirror of verified extent bytes updated beside
+  /// [`STORE_PARALLEL_EXTENT_BYTES`] so wrong-length zero-IO tests are immune to concurrent
+  /// `keyed_bytes` reads on other test threads.
+  static THREAD_EXTENT_BYTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+  /// Test-only per-thread mirror of piecewise budget fallbacks updated beside
+  /// [`STORE_PARALLEL_BUDGET_FALLBACKS`].
+  static THREAD_BUDGET_FALLBACKS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+  /// Test-only per-thread override for the FD permit counter consulted by [`FdPermitBatch`],
+  /// isolating ceiling and zero-leak tests from concurrent `keyed_bytes` traffic on other threads
+  /// while leaving production builds zero-overhead (`&ACTIVE_CLONED_FDS`).
+  static TEST_ACTIVE_CLONED_FDS: core::cell::Cell<Option<&'static PaddedAtomicUsize>> =
+    const { core::cell::Cell::new(None) };
+}
+
+/// Returns the active transient cloned-FD permit counter: always the process-global
+/// [`ACTIVE_CLONED_FDS`] in production (zero overhead), or a per-test isolated counter when
+/// installed on a test shard thread.
+#[inline]
+fn active_cloned_fds_counter() -> &'static PaddedAtomicUsize {
+  #[cfg(test)]
+  {
+    TEST_ACTIVE_CLONED_FDS
+      .try_with(core::cell::Cell::get)
+      .ok()
+      .flatten()
+      .unwrap_or(&ACTIVE_CLONED_FDS)
+  }
+  #[cfg(not(test))]
+  {
+    &ACTIVE_CLONED_FDS
+  }
+}
+
+/// Records one piecewise fallback from `read_keyed_payload` into the global (and test-local)
+/// non-vacuity counter.
+#[inline]
+fn record_budget_fallback() {
+  STORE_PARALLEL_BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+  #[cfg(test)]
+  let _ = THREAD_BUDGET_FALLBACKS.try_with(|cell| cell.set(cell.get().saturating_add(1)));
+}
 
 /// Shape: upper bound on concurrent live or draining cancelled `parallel_read` batches in one
 /// process (4,096 slots x 128 B = 512 KiB static BSS, untouched pages unmapped; matching
@@ -160,28 +204,39 @@ pub(crate) fn derived_parallel_fd_budget(workers: usize) -> Derived<usize> {
 
 /// RAII permit for one transient cloned `LOG_FILE` descriptor; releases its permit strictly after
 /// the sibling `ImmutableLogReader` closes its OS descriptor on drop.
-struct FdPermit;
+struct FdPermit {
+  counter: &'static PaddedAtomicUsize,
+}
 
 impl Drop for FdPermit {
   fn drop(&mut self) {
-    ACTIVE_CLONED_FDS.fetch_sub(1, Ordering::Release);
+    self.counter.fetch_sub(1, Ordering::Release);
   }
 }
 
 /// RAII reservation of `0..=desired` transient cloned-FD permits claimed atomically against
 /// [`derived_parallel_fd_budget`]; any unconsumed permits are returned immediately on drop.
 struct FdPermitBatch {
+  counter: &'static PaddedAtomicUsize,
   remaining: usize,
 }
 
 impl FdPermitBatch {
   /// Atomically reserves up to `desired` cloned-FD permits without exceeding `ceiling`.
   fn try_acquire_up_to(desired: usize, ceiling: usize) -> Self {
+    Self::try_acquire_on(active_cloned_fds_counter(), desired, ceiling)
+  }
+
+  /// Atomically reserves up to `desired` cloned-FD permits on `counter` without exceeding `ceiling`.
+  fn try_acquire_on(counter: &'static PaddedAtomicUsize, desired: usize, ceiling: usize) -> Self {
     if desired == 0 || ceiling == 0 {
-      return Self { remaining: 0 };
+      return Self {
+        counter,
+        remaining: 0,
+      };
     }
     let mut granted = 0usize;
-    let outcome = ACTIVE_CLONED_FDS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+    let outcome = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
       let avail = ceiling.saturating_sub(current);
       let take = desired.min(avail);
       if take == 0 {
@@ -194,9 +249,15 @@ impl FdPermitBatch {
       Ok(prev) => {
         let now = prev.saturating_add(granted);
         STORE_PARALLEL_CLONED_FDS_PEAK.fetch_max(now, Ordering::Relaxed);
-        Self { remaining: granted }
+        Self {
+          counter,
+          remaining: granted,
+        }
       }
-      Err(_) => Self { remaining: 0 },
+      Err(_) => Self {
+        counter,
+        remaining: 0,
+      },
     }
   }
 
@@ -209,14 +270,16 @@ impl FdPermitBatch {
   fn take_one(&mut self) -> Option<FdPermit> {
     let next = self.remaining.checked_sub(1)?;
     self.remaining = next;
-    Some(FdPermit)
+    Some(FdPermit {
+      counter: self.counter,
+    })
   }
 }
 
 impl Drop for FdPermitBatch {
   fn drop(&mut self) {
     if self.remaining > 0 {
-      ACTIVE_CLONED_FDS.fetch_sub(self.remaining, Ordering::Release);
+      self.counter.fetch_sub(self.remaining, Ordering::Release);
       self.remaining = 0;
     }
   }
@@ -456,20 +519,40 @@ struct PendingCancelledRelease {
   budget: ShardBudgetGuard,
 }
 
+/// `ShardBudget` reservation whose guard dropped synchronously while TLS `STATE` was mutably
+/// borrowed on its owning `(shard, generation)`, drained immediately when `state::try_with_state`
+/// exits (zero `LOST_STEPS.borrowed`, zero leak).
+struct PendingDroppedCredit {
+  owner: (u16, u64),
+  reservation: Reservation,
+}
+
 std::thread_local! {
   /// Per-shard queue of cancelled `ShardBudget` reservations waiting for active `BulkPool` helpers
   /// to settle (`in_flight == 0`). Strictly bounded by [`MAX_CANCEL_SLOTS`] because each entry
-  /// holds a unique live cancel slot, drained on every `state::try_with_state`,
-  /// `idle_sweep::idle_work`, `state::take`, and `reclaim_settled_cancellations`.
+  /// holds a unique live cancel slot, drained on every `state::try_with_state` (pre- and
+  /// post-borrow, including `idle_sweep::idle_work`), `state::take`, `state::install`, and
+  /// `reclaim_settled_cancellations`.
   static PENDING_CANCELLED_RELEASES: RefCell<Vec<PendingCancelledRelease>> =
+    const { RefCell::new(Vec::new()) };
+  /// Per-shard queue of `ShardBudget` credits whose guard dropped synchronously inside a mutable
+  /// `STATE` borrow; unconditionally emptied at borrow exit in `state::try_with_state` (and on
+  /// `state::take` / `state::install`).
+  static PENDING_DROPPED_CREDITS: RefCell<Vec<PendingDroppedCredit>> =
     const { RefCell::new(Vec::new()) };
 }
 
 /// Fast-path TLS check for whether this thread holds any parked cancelled `parallel_read`
-/// reservations (one TLS `RefCell` length check, zero allocations, zero atomics).
+/// reservations or dropped-during-borrow credits (zero allocations, zero atomics).
 #[inline]
-fn has_pending_cancelled_releases() -> bool {
-  PENDING_CANCELLED_RELEASES
+fn has_pending_releases() -> bool {
+  let has_cancelled = PENDING_CANCELLED_RELEASES
+    .try_with(|cell| cell.try_borrow().is_ok_and(|pending| !pending.is_empty()))
+    .unwrap_or(false);
+  if has_cancelled {
+    return true;
+  }
+  PENDING_DROPPED_CREDITS
     .try_with(|cell| cell.try_borrow().is_ok_and(|pending| !pending.is_empty()))
     .unwrap_or(false)
 }
@@ -504,35 +587,62 @@ fn take_settled_pending_releases() -> Vec<PendingCancelledRelease> {
   ready
 }
 
-/// Reclaims every cancelled batch on the calling shard whose `BulkPool` helpers have settled
-/// (`in_flight == 0`), releasing each matching `ShardBudget` reservation directly into `state`
-/// without re-borrowing TLS `STATE`.
+/// Removes all queued dropped-during-borrow credits from this thread's `PENDING_DROPPED_CREDITS`.
+fn take_all_pending_dropped_credits() -> Vec<PendingDroppedCredit> {
+  PENDING_DROPPED_CREDITS
+    .try_with(|cell| {
+      cell
+        .try_borrow_mut()
+        .map_or_else(|_| Vec::new(), |mut pending| core::mem::take(&mut *pending))
+    })
+    .unwrap_or_default()
+}
+
+/// Reclaims every settled cancelled batch and every dropped-during-borrow `ShardBudget` credit on
+/// the calling shard, releasing only reservations matching `(state.shard, current_generation)`
+/// directly into `state` without re-borrowing TLS `STATE`.
 ///
-/// Called from `state::try_with_state` and `idle_sweep::idle_work`: costs one TLS length check on
-/// the common empty fast path.
+/// Called from `state::try_with_state` (pre- and post-borrow, including `idle_sweep::idle_work`):
+/// costs one TLS check on the common empty fast path.
 pub(crate) fn reclaim_settled_cancellations_in(state: &mut crate::state::ShardState) -> usize {
-  if !has_pending_cancelled_releases() {
+  if !has_pending_releases() {
     return 0;
   }
-  let ready = take_settled_pending_releases();
-  let reclaimed = ready.len();
-  for mut done in ready {
-    done.budget.release_into(state);
+  let Some(state_generation) = crate::state::current_generation() else {
+    return 0;
+  };
+  let mut reclaimed = 0usize;
+  for credit in take_all_pending_dropped_credits() {
+    if credit.owner == (state.shard, state_generation) {
+      state.store.budget.release(credit.reservation);
+      reclaimed = reclaimed.saturating_add(1);
+    }
+  }
+  for mut done in take_settled_pending_releases() {
+    if done.budget.release_into(state, state_generation) {
+      reclaimed = reclaimed.saturating_add(1);
+    }
   }
   reclaimed
 }
 
-/// Drains every parked cancelled release off this thread when `state::take()` detaches `state`:
-/// settled entries restore their `ShardBudget` credit into `state`, and still-in-flight entries
-/// orphan their cancel slots off TLS so a reused thread can never credit a subsequent `ShardState`.
-pub(crate) fn drain_on_shard_take(state: &mut crate::state::ShardState) {
-  if !has_pending_cancelled_releases() {
+/// Drains every parked cancelled release and dropped-during-borrow credit off this thread when
+/// `state::take()` (or `state::install()` overwriting an existing state) detaches `state` of
+/// `state_generation`: settled entries matching `(state.shard, state_generation)` restore their
+/// `ShardBudget` credit into `state`, and still-in-flight entries orphan their cancel slots off
+/// TLS so a reused thread can never credit a subsequent `ShardState`.
+pub(crate) fn drain_on_shard_take(state: &mut crate::state::ShardState, state_generation: u64) {
+  if !has_pending_releases() {
     return;
   }
-  let drained = take_all_pending_releases();
-  for mut entry in drained {
+  for credit in take_all_pending_dropped_credits() {
+    if credit.owner == (state.shard, state_generation) {
+      state.store.budget.release(credit.reservation);
+    }
+  }
+  for mut entry in take_all_pending_releases() {
     if entry.cancel.try_release_if_settled() {
-      entry.budget.release_into(state);
+      let _ = entry.budget.release_into(state, state_generation);
     } else {
       entry.cancel.cancel_and_orphan();
       entry.budget.discard_on_teardown();
@@ -540,14 +650,14 @@ pub(crate) fn drain_on_shard_take(state: &mut crate::state::ShardState) {
   }
 }
 
-/// Removes and orphans every parked cancelled release when `state::take()` finds no installed
-/// `ShardState`.
+/// Removes and orphans every parked cancelled release and dropped-during-borrow credit when
+/// `state::take()` or `state::install()` finds no installed `ShardState`.
 pub(crate) fn orphan_all_pending_cancellations() {
-  if !has_pending_cancelled_releases() {
+  if !has_pending_releases() {
     return;
   }
-  let drained = take_all_pending_releases();
-  for mut entry in drained {
+  let _ = take_all_pending_dropped_credits();
+  for mut entry in take_all_pending_releases() {
     entry.cancel.cancel_and_orphan();
     entry.budget.discard_on_teardown();
   }
@@ -564,18 +674,21 @@ fn take_all_pending_releases() -> Vec<PendingCancelledRelease> {
     .unwrap_or_default()
 }
 
-/// Reclaims every settled cancelled batch on the calling thread, crediting `ShardState` when one
-/// is installed and unborrowed and leaving entries parked rather than losing credits if `STATE` is
-/// currently borrowed.
+/// Reclaims every settled cancelled batch (and dropped-during-borrow credit) on the calling
+/// thread, crediting `ShardState` when one is installed and unborrowed and leaving entries parked
+/// rather than losing credits if `STATE` is currently borrowed.
 pub(crate) fn reclaim_settled_cancellations() -> usize {
-  if !has_pending_cancelled_releases() {
+  if !has_pending_releases() {
     return 0;
   }
   let before = pending_cancelled_len();
   match crate::state::try_with_state(|_| ()) {
-    Ok(()) => before.saturating_sub(pending_cancelled_len()),
-    Err(crate::state::StateAccess::Borrowed | crate::state::StateAccess::Retention(_)) => 0,
+    Ok(()) | Err(crate::state::StateAccess::Retention(_)) => {
+      before.saturating_sub(pending_cancelled_len())
+    }
+    Err(crate::state::StateAccess::Borrowed) => 0,
     Err(crate::state::StateAccess::Absent | crate::state::StateAccess::Fenced) => {
+      let _ = take_all_pending_dropped_credits();
       let ready = take_settled_pending_releases();
       let reclaimed = ready.len();
       for mut done in ready {
@@ -587,13 +700,25 @@ pub(crate) fn reclaim_settled_cancellations() -> usize {
 }
 
 /// Parks a cancelled `ShardBudgetGuard` on its owning shard until its helpers settle. If the
-/// shard's thread-local queue is unavailable during teardown, `BatchCancelHandle::drop` marks the
-/// cancel slot orphaned so the last exiting helper frees it cleanly.
-fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) {
-  let entry = PendingCancelledRelease { cancel, budget };
+/// shard's thread-local queue is unavailable during teardown, marks the cancel slot orphaned so
+/// the last exiting helper frees it cleanly and discards the reservation.
+fn defer_cancelled_release(mut cancel: BatchCancelHandle, mut budget: ShardBudgetGuard) {
   let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
     if let Ok(mut pending) = cell.try_borrow_mut() {
-      pending.push(entry);
+      pending.push(PendingCancelledRelease { cancel, budget });
+    } else {
+      cancel.cancel_and_orphan();
+      budget.discard_on_teardown();
+    }
+  });
+}
+
+/// Parks a `ShardBudget` reservation whose guard dropped synchronously while TLS `STATE` was
+/// mutably borrowed, to be credited immediately when `state::try_with_state` exits.
+fn defer_dropped_credit(owner: (u16, u64), reservation: Reservation) {
+  let _ = PENDING_DROPPED_CREDITS.try_with(|cell| {
+    if let Ok(mut pending) = cell.try_borrow_mut() {
+      pending.push(PendingDroppedCredit { owner, reservation });
     }
   });
 }
@@ -687,6 +812,10 @@ pub(crate) struct VerifiedSlab {
 ///
 /// `!Send + !Sync`: strictly pinned to the shard thread that owns `budget_guard`, preventing a
 /// `ShardBudget` credit acquired on one shard from ever being released onto another shard.
+///
+/// Field declaration order is load-bearing for `Drop`: `slabs` and `inline` precede
+/// `budget_guard` (and `Drop::drop` explicitly frees both before releasing `budget_guard`) so
+/// heap allocations are always reclaimed before `ShardBudget` credit is returned.
 pub(crate) struct VerifiedBatch {
   /// Verified slabs in exact `0..buckets.len()` contiguous order.
   pub(crate) slabs: Vec<VerifiedSlab>,
@@ -696,7 +825,7 @@ pub(crate) struct VerifiedBatch {
   pub(crate) span_ranges: Vec<Range<u32>>,
   /// Total requested output bytes across all input spans (`sum(place.len)`).
   pub(crate) total_bytes: usize,
-  /// Active `ShardBudget` reservation kept alive until this batch is dropped or flattened.
+  /// Active `ShardBudget` reservation kept alive until `slabs` and `inline` are freed.
   budget_guard: Option<ShardBudgetGuard>,
   /// Budget authority used to admit any extra flat output allocation in [`Self::into_flat_chunks`].
   budget_mode: ParallelReadBudget,
@@ -721,6 +850,8 @@ impl fmt::Debug for VerifiedBatch {
 
 impl Drop for VerifiedBatch {
   fn drop(&mut self) {
+    drop(core::mem::take(&mut self.slabs));
+    drop(core::mem::take(&mut self.inline));
     let _ = self.budget_guard.take();
     reclaim_settled_cancellations();
   }
@@ -758,10 +889,10 @@ impl VerifiedBatch {
 
   /// Packs all verified slabs and inline spans into one contiguous [`FlatChunks`] buffer in exact
   /// input-span order while keeping `self.budget_guard` (and any extra flat-buffer reservation when
-  /// `extra_flat_bytes` was not pre-charged) live until assembly completes, avoiding copies on
-  /// single-slab tight batches and avoiding pre-zero-fill on ordered monotonic batches.
+  /// `extra_flat_bytes` was not pre-charged) live until `self.slabs` and `self.inline` are freed
+  /// on both success and error paths, avoiding copies on single-slab tight batches and avoiding
+  /// pre-zero-fill on ordered monotonic batches.
   pub(crate) fn into_flat_chunks(mut self) -> Result<FlatChunks, ParallelReadError> {
-    let _guard = self.budget_guard.take();
     if self.inline.is_empty()
       && self.slabs.len() == 1
       && let Some(slab) = self.slabs.first()
@@ -997,13 +1128,15 @@ fn validate_plan_plain_window(
 }
 
 /// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit back to its exact
-/// owning shard once no `BulkPool` helpers remain active (`AGENTS.md` §3).
+/// owning `(shard, state_generation)` once no `BulkPool` helpers remain active (`AGENTS.md` §3).
 ///
-/// `!Send + !Sync`: pinned to the shard thread that acquired the reservation, and additionally
-/// checks `owner_shard == Some(state.shard)` before crediting `state.store.budget`.
+/// `!Send + !Sync`: pinned to the shard thread that acquired the reservation, and requires an
+/// exact `(state.shard, state::current_generation())` match before crediting `state.store.budget`
+/// so a stale guard across `state::take()` / `state::install()` can never underflow a new
+/// `ShardState`.
 struct ShardBudgetGuard {
   reservation: Option<Reservation>,
-  owner_shard: Option<u16>,
+  owner: Option<(u16, u64)>,
   _local: core::marker::PhantomData<*const ()>,
 }
 
@@ -1015,7 +1148,7 @@ impl ShardBudgetGuard {
     if bytes == 0 {
       return Ok(Self {
         reservation: None,
-        owner_shard: None,
+        owner: None,
         _local: core::marker::PhantomData,
       });
     }
@@ -1029,22 +1162,30 @@ impl ShardBudgetGuard {
         }
         Ok(Self {
           reservation: None,
-          owner_shard: None,
+          owner: None,
           _local: core::marker::PhantomData,
         })
       }
       ParallelReadBudget::Shard => {
-        let outcome = crate::state::with_state(|state| match state.store.reserve(bytes) {
-          Ok(reservation) => Ok((state.shard, reservation)),
-          Err(_) => Err(ParallelReadError::OverBudget {
-            needed: bytes,
-            available: state.store.admittable(),
-          }),
+        let outcome = crate::state::with_state(|state| {
+          let Some(generation) = crate::state::current_generation() else {
+            return Err(ParallelReadError::OverBudget {
+              needed: bytes,
+              available: 0,
+            });
+          };
+          match state.store.reserve(bytes) {
+            Ok(reservation) => Ok(((state.shard, generation), reservation)),
+            Err(_) => Err(ParallelReadError::OverBudget {
+              needed: bytes,
+              available: state.store.admittable(),
+            }),
+          }
         });
         match outcome {
-          Some(Ok((shard, reservation))) => Ok(Self {
+          Some(Ok((owner, reservation))) => Ok(Self {
             reservation: Some(reservation),
-            owner_shard: Some(shard),
+            owner: Some(owner),
             _local: core::marker::PhantomData,
           }),
           Some(Err(over)) => Err(over),
@@ -1057,43 +1198,67 @@ impl ShardBudgetGuard {
     }
   }
 
-  /// Whether this guard holds a live `ShardBudget` reservation (vs an explicit `Cap`).
-  fn has_reservation(&self) -> bool {
+  /// Whether this guard holds a live `ShardBudget` reservation whose owning `(shard, generation)`
+  /// is still the live, unfenced `ShardState` installed on this thread.
+  fn can_defer_on_current_state(&self) -> bool {
     self.reservation.is_some()
+      && self
+        .owner
+        .is_some_and(|(_, generation)| crate::state::is_generation_live(generation))
   }
 
-  /// Releases any held reservation directly into `state` iff `state.shard` matches the owning shard
-  /// (used from `state::try_with_state`, `idle_sweep::idle_work`, and `state::take` without
-  /// re-borrowing TLS `STATE`).
-  fn release_into(&mut self, state: &mut crate::state::ShardState) {
+  /// Releases any held reservation directly into `state` iff `(state.shard, state_generation)`
+  /// matches the owning `(shard, generation)` (used from `state::try_with_state` and
+  /// `state::take` without re-borrowing TLS `STATE`).
+  fn release_into(&mut self, state: &mut crate::state::ShardState, state_generation: u64) -> bool {
     let Some(reservation) = self.reservation.take() else {
-      return;
+      self.owner = None;
+      return false;
     };
-    if self.owner_shard == Some(state.shard) {
+    let released = if self.owner == Some((state.shard, state_generation)) {
       state.store.budget.release(reservation);
-    }
-    self.owner_shard = None;
+      true
+    } else {
+      false
+    };
+    self.owner = None;
+    released
   }
 
-  /// Drops any held reservation handle during shard teardown (`state::take` / fenced state) so
-  /// `Drop` will not attempt a state borrow after the shard is gone.
+  /// Drops any held reservation handle during shard teardown (`state::take` / fenced state / stale
+  /// generation) so `Drop` will not attempt a state borrow after the shard is gone.
   fn discard_on_teardown(&mut self) {
     let _ = self.reservation.take();
-    self.owner_shard = None;
+    self.owner = None;
   }
 }
 
 impl Drop for ShardBudgetGuard {
   fn drop(&mut self) {
     let Some(reservation) = self.reservation.take() else {
+      self.owner = None;
       return;
     };
-    let owner = self.owner_shard.take();
-    let _ = crate::state::with_state_counted(|state| {
-      if owner == Some(state.shard) {
-        state.store.budget.release(reservation);
+    let Some(owner) = self.owner.take() else {
+      return;
+    };
+    if crate::state::current_generation() != Some(owner.1) {
+      return;
+    }
+    let mut held = Some(reservation);
+    let access = crate::state::try_with_state(|state| {
+      if crate::state::current_generation() == Some(owner.1)
+        && owner.0 == state.shard
+        && let Some(credit) = held.take()
+      {
+        state.store.budget.release(credit);
       }
     });
+    if matches!(access, Err(crate::state::StateAccess::Borrowed))
+      && let Some(credit) = held.take()
+    {
+      defer_dropped_credit(owner, credit);
+    }
   }
 }
 
@@ -1122,11 +1287,12 @@ impl InFlightBatchGuard {
       && !cancel.try_release_if_settled()
     {
       cancel.mark_cancelled();
-      if let Some(guard) = budget {
-        if guard.has_reservation() {
+      if let Some(mut guard) = budget {
+        if guard.can_defer_on_current_state() {
           defer_cancelled_release(cancel, guard);
         } else {
           cancel.cancel_and_orphan();
+          guard.discard_on_teardown();
         }
       } else {
         cancel.cancel_and_orphan();
@@ -1146,10 +1312,13 @@ impl Drop for InFlightBatchGuard {
     if cancel.try_release_if_settled() {
       return;
     }
-    if let Some(budget) = self.budget.take()
-      && budget.has_reservation()
-    {
-      defer_cancelled_release(cancel, budget);
+    if let Some(mut budget) = self.budget.take() {
+      if budget.can_defer_on_current_state() {
+        defer_cancelled_release(cancel, budget);
+        return;
+      }
+      cancel.cancel_and_orphan();
+      budget.discard_on_teardown();
       return;
     }
     cancel.cancel_and_orphan();
@@ -1606,6 +1775,8 @@ fn record_batch_metrics(
 ) {
   STORE_PARALLEL_EXTENT_BYTES.fetch_add(verified_bytes, Ordering::Relaxed);
   STORE_PARALLEL_EXTENT_BATCHES.fetch_add(1, Ordering::Relaxed);
+  #[cfg(test)]
+  let _ = THREAD_EXTENT_BYTES.try_with(|cell| cell.set(cell.get().saturating_add(verified_bytes)));
   let mut distinct: Vec<ThreadId> = Vec::with_capacity(worker_threads.len());
   for &tid in worker_threads {
     if tid != coordinator_thread && !distinct.contains(&tid) {
@@ -1958,7 +2129,7 @@ pub(crate) async fn read_keyed_payload(
     Ok(Some(plan)) => plan,
     Ok(None) => return None,
     Err(OwnerError::Store(StoreError::Sizing(_))) => {
-      STORE_PARALLEL_BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+      record_budget_fallback();
       return read_keyed_payload_piecewise(disk, identity, len, max_extent).await;
     }
     Err(_) => return None,
@@ -1976,8 +2147,8 @@ pub(crate) async fn read_keyed_payload(
   };
   let batch = match execute_verified_plan(plan, options, budget, extra_flat).await {
     Ok(batch) => batch,
-    Err(ParallelReadError::OverBudget { .. }) => {
-      STORE_PARALLEL_BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+    Err(ParallelReadError::OverBudget { .. } | ParallelReadError::Store(StoreError::Sizing(_))) => {
+      record_budget_fallback();
       return read_keyed_payload_piecewise(disk, identity, len, max_extent).await;
     }
     Err(_) => return None,
@@ -2031,6 +2202,36 @@ mod tests {
   impl Drop for GlobalReadTestGuard {
     fn drop(&mut self) {
       TEST_GLOBAL_LOCK.store(false, Ordering::Release);
+    }
+  }
+
+  /// Thread-local extent bytes verified by `parallel_read` on the calling coordinator thread.
+  fn thread_extent_bytes() -> u64 {
+    THREAD_EXTENT_BYTES.with(core::cell::Cell::get)
+  }
+
+  /// Thread-local piecewise fallbacks triggered by `read_keyed_payload` on the calling thread.
+  fn thread_budget_fallbacks() -> u64 {
+    THREAD_BUDGET_FALLBACKS.with(core::cell::Cell::get)
+  }
+
+  /// RAII guard binding `TEST_ACTIVE_CLONED_FDS` on the calling shard thread to a dedicated
+  /// `&'static PaddedAtomicUsize` counter for the duration of a test, isolating FD permit ceiling
+  /// and zero-leak checks from unrelated concurrent test threads (e.g. `repository::hg_push`).
+  struct ScopedTestFdCounter {
+    previous: Option<&'static PaddedAtomicUsize>,
+  }
+
+  impl ScopedTestFdCounter {
+    fn install(counter: &'static PaddedAtomicUsize) -> Self {
+      let previous = TEST_ACTIVE_CLONED_FDS.with(|cell| cell.replace(Some(counter)));
+      Self { previous }
+    }
+  }
+
+  impl Drop for ScopedTestFdCounter {
+    fn drop(&mut self) {
+      let _ = TEST_ACTIVE_CLONED_FDS.try_with(|cell| cell.set(self.previous));
     }
   }
 
@@ -2572,6 +2773,7 @@ mod tests {
   #[test]
   fn non_vacuity_counters_and_zero_fd_leaks_across_repeated_batches() {
     let _serial = GlobalReadTestGuard::acquire();
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
     let store = TestStore::start("w13-fd-hygiene");
     let disk = store.handle();
     let mut pool = BulkPool::start_with(
@@ -2580,8 +2782,9 @@ mod tests {
     );
     let runtime = test_runtime(1);
 
-    let (bytes_delta, batches_delta, helpers_max, active_before, active_after) =
+    let (thread_bytes_delta, bytes_delta, batches_delta, helpers_max, active_before, active_after) =
       run_on_shard(&runtime, pool.end(), move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&TEST_FDS);
         let len = PIECE_BYTES * 48; // 3 MiB across 48 blocks -> 12+ extents across 6 helpers.
         let bytes = deterministic_payload(len, 303);
         let id = land_payload(&disk, 1, bytes).await;
@@ -2590,7 +2793,8 @@ mod tests {
           max_extent_bytes: Some(PIECE_BYTES * 4),
           plain_window_bytes: Some(PIECE_BYTES * 4),
         };
-        let active_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        let active_before = TEST_FDS.load(Ordering::Acquire);
+        let thread_before = thread_extent_bytes();
         let bytes_before = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
         let batches_before = STORE_PARALLEL_EXTENT_BATCHES.load(Ordering::Relaxed);
 
@@ -2611,11 +2815,13 @@ mod tests {
           assert_eq!(batch.total_bytes, len);
         }
 
-        let active_after = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        let active_after = TEST_FDS.load(Ordering::Acquire);
+        let thread_after = thread_extent_bytes();
         let bytes_after = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
         let batches_after = STORE_PARALLEL_EXTENT_BATCHES.load(Ordering::Relaxed);
         let helpers_max = STORE_PARALLEL_HELPERS_MAX.load(Ordering::Relaxed);
         (
+          thread_after.saturating_sub(thread_before),
           bytes_after.saturating_sub(bytes_before),
           batches_after.saturating_sub(batches_before),
           helpers_max,
@@ -2627,6 +2833,11 @@ mod tests {
     runtime.shutdown().expect("test runtime shuts down");
     pool.stop();
 
+    assert_eq!(
+      thread_bytes_delta,
+      (PIECE_BYTES * 48 * 16) as u64,
+      "thread-local verified extent bytes must equal exact 16 * 3 MiB"
+    );
     assert!(
       bytes_delta >= (PIECE_BYTES * 48 * 16) as u64,
       "STORE_PARALLEL_EXTENT_BYTES must advance across all 16 batches (delta={bytes_delta})"
@@ -2828,6 +3039,8 @@ mod tests {
         // Live BulkPool + slates-rt waker cancellation check: dispatch a real 8 MiB planned read,
         // drop the future after the first poll, drain any parked helpers cleanly, and verify exact
         // ShardBudget and FD-permit restoration regardless of scheduler speed.
+        static LIVE_BUDGET_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+        let _fd_scope = ScopedTestFdCounter::install(&LIVE_BUDGET_FDS);
         assert!(
           crate::bulk_pool::worker_count() > 0,
           "audit_daemon_stored must run with BulkPool helpers active"
@@ -2836,7 +3049,7 @@ mod tests {
         let cancel_bytes = deterministic_payload(cancel_len, 709);
         let cancel_id = land_payload(&disk, 2, cancel_bytes).await;
         let before_cancel = crate::state::with_state(|state| state.store.admittable()).unwrap();
-        let active_fds_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        let active_fds_before = LIVE_BUDGET_FDS.load(Ordering::Acquire);
         let plan = disk
           .plan_verified_spans(
             vec![Place {
@@ -2881,7 +3094,7 @@ mod tests {
           "exact ShardBudget credit must be restored once cancelled helpers settle"
         );
         assert_eq!(
-          ACTIVE_CLONED_FDS.load(Ordering::Acquire),
+          LIVE_BUDGET_FDS.load(Ordering::Acquire),
           active_fds_before,
           "all cloned FD permits must return to baseline once helpers settle"
         );
@@ -3014,6 +3227,7 @@ mod tests {
   #[test]
   fn r1_b4_concurrent_parallel_reads_stay_within_derived_fd_ceiling() {
     let _serial = GlobalReadTestGuard::acquire();
+    static R1_B4_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
     let store = TestStore::start("w13-r1-b4-fds");
     let disk = store.handle();
     let workers = 6usize;
@@ -3026,13 +3240,14 @@ mod tests {
 
     let (peak_active, active_before, active_after) =
       run_on_shard(&runtime, pool.end(), move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&R1_B4_FDS);
         let total_len = PIECE_BYTES * 64; // 4 MiB across 64 x 64 KiB extents.
         let payload = deterministic_payload(total_len, 6_161);
         let id = land_payload(&disk, 1, payload.clone()).await;
         let cap = (total_len as u64) * 4;
         let expected_hash = *blake3::hash(&payload).as_bytes();
 
-        let active_before = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        let active_before = R1_B4_FDS.load(Ordering::Acquire);
         let concurrent = 12usize;
         let (done_tx, mut done_rx) =
           slates_rt::sync::channel_with::<Identity>(concurrent, concurrent).expect("done channel");
@@ -3063,15 +3278,15 @@ mod tests {
             .expect("spawn concurrent parallel read task"),
           );
         }
-        // Sample ACTIVE_CLONED_FDS permits while concurrent tasks execute across BulkPool.
-        let mut peak_active = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        // Sample isolated R1_B4_FDS permits while concurrent tasks execute across BulkPool.
+        let mut peak_active = R1_B4_FDS.load(Ordering::Acquire);
         for _ in 0..32 {
-          peak_active = peak_active.max(ACTIVE_CLONED_FDS.load(Ordering::Acquire));
+          peak_active = peak_active.max(R1_B4_FDS.load(Ordering::Acquire));
           slates_rt::futures::yield_now().await;
         }
         for _ in 0..concurrent {
           let got = done_rx.recv().await.expect("concurrent task completes");
-          peak_active = peak_active.max(ACTIVE_CLONED_FDS.load(Ordering::Acquire));
+          peak_active = peak_active.max(R1_B4_FDS.load(Ordering::Acquire));
           assert_eq!(got, expected_hash);
         }
         for task in tasks {
@@ -3104,7 +3319,7 @@ mod tests {
         .await
         .expect("saturated FD permits must degrade cleanly to 1 FD");
         assert_eq!(*blake3::hash(&saturated.data).as_bytes(), expected_hash);
-        assert_eq!(ACTIVE_CLONED_FDS.load(Ordering::Acquire), ceiling);
+        assert_eq!(R1_B4_FDS.load(Ordering::Acquire), ceiling);
         drop(held_permits);
 
         // Verify structurally that `build_extent_tasks` refuses to clone a descriptor without a
@@ -3138,7 +3353,7 @@ mod tests {
         assert!(matches!(err, ParallelReadError::Store(StoreError::BadRow)));
         drop(cancel);
 
-        let active_after = ACTIVE_CLONED_FDS.load(Ordering::Acquire);
+        let active_after = R1_B4_FDS.load(Ordering::Acquire);
         (peak_active, active_before, active_after)
       });
 
@@ -3186,19 +3401,26 @@ mod tests {
             .is_none(),
           "plan_payload_span must reject wrong length in O(1) with Ok(None)"
         );
-        let extent_bytes_before = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
+        let _ = slates_store::owner::take_read_waits();
+        let extent_bytes_before = thread_extent_bytes();
         let wrong_len = read_keyed_payload(&disk, id, wrong_u64).await;
-        let extent_bytes_after = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
+        let extent_bytes_after = thread_extent_bytes();
+        let waits = slates_store::owner::take_read_waits();
         assert_eq!(wrong_len, None, "wrong length must return None");
         assert_eq!(
           extent_bytes_after, extent_bytes_before,
-          "wrong-length read_keyed_payload must do zero disk I/O via plan_payload_span"
+          "wrong-length read_keyed_payload must verify zero extent bytes on this thread"
+        );
+        assert_eq!(
+          waits.disk_ns, 0,
+          "wrong-length read_keyed_payload must perform zero owner disk reads (waits={waits:?})"
         );
 
         // (b) Under ShardBudget pressure, read_keyed_payload must still return Some(bytes) and
         // count the piecewise budget fallback.
         let before = crate::state::with_state(|state| state.store.admittable()).unwrap();
         let fallbacks_before = STORE_PARALLEL_BUDGET_FALLBACKS.load(Ordering::Relaxed);
+        let thread_fallbacks_before = thread_budget_fallbacks();
         let drain = before.saturating_sub((PIECE_BYTES / 2) as u64);
         let held = crate::state::with_state(|state| state.store.reserve(drain))
           .unwrap()
@@ -3214,6 +3436,11 @@ mod tests {
         assert!(
           fallbacks_after > fallbacks_before,
           "OverBudget fallback must advance STORE_PARALLEL_BUDGET_FALLBACKS"
+        );
+        assert_eq!(
+          thread_budget_fallbacks(),
+          thread_fallbacks_before.saturating_add(1),
+          "OverBudget fallback must advance this thread's fallback counter by 1"
         );
         let after = crate::state::with_state(|state| state.store.admittable()).unwrap();
         assert_eq!(after, before, "shard budget restored cleanly");
@@ -3295,6 +3522,25 @@ mod tests {
           matches!(err, ParallelReadError::Store(StoreError::BadRow)),
           "iteration {iter}: missing reader must refuse BadRow without leaking cancel slots, got {err:?}"
         );
+      }
+
+      // Post-`claim` RAII `BatchCancelHandle::drop` loop covering the entire 4,096-slot table
+      // (both `in_flight == 0` direct release and `in_flight > 0` orphaned handoff to helpers).
+      for iter in 0..iterations {
+        let (handle, guards) = BatchCancelHandle::claim(2).unwrap_or_else(|err| {
+          panic!("post-claim RAII iteration {iter} exhausted cancel slots: {err:?}")
+        });
+        if iter % 2 == 0 {
+          drop(guards);
+          drop(handle);
+        } else {
+          drop(handle);
+          assert!(
+            guards.iter().all(HelperCancelGuard::is_cancelled),
+            "iteration {iter}: RAII BatchCancelHandle::drop must broadcast cancellation"
+          );
+          drop(guards);
+        }
       }
 
       let after = read_places_flat(
@@ -3634,6 +3880,355 @@ mod tests {
       std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
     );
     assert!(on_shard, "state::has_state() must be true on shard");
+  }
+
+  /// W13-1 R3 Blocker 1 (RED-first): Do: run a concurrent background thread hammering
+  /// `read_keyed_payload` + holding `ACTIVE_CLONED_FDS` permits (mirroring concurrent
+  /// `repository::hg_push::tests` running alongside `parallel_read::tests`) while verifying
+  /// wrong-length zero-IO and FD-permit ceiling/zero-leak restoration.
+  /// Expect: zero interference from concurrent global traffic.
+  #[test]
+  fn r3_b1_concurrent_global_traffic_does_not_perturb_isolated_metrics_or_fd_permits() {
+    let _serial = GlobalReadTestGuard::acquire();
+    static BG_STOP: AtomicBool = AtomicBool::new(false);
+    static BG_READY: AtomicBool = AtomicBool::new(false);
+    BG_STOP.store(false, Ordering::Release);
+    BG_READY.store(false, Ordering::Release);
+    let bg = std::thread::spawn(move || {
+      let bg_store = TestStore::start("w13-r3-b1-bg");
+      let bg_disk = bg_store.handle();
+      let bg_rt = test_runtime(1);
+      // Hold 15 global permits (> 6-worker ceiling 12) and continuously read keyed payloads to
+      // advance process-global `STORE_PARALLEL_EXTENT_BYTES` and perturb `ACTIVE_CLONED_FDS`.
+      let held_global = FdPermitBatch::try_acquire_up_to(15, 64);
+      let payload = deterministic_payload(PIECE_BYTES * 2, 13_001);
+      let id = run_on_shard(&bg_rt, None, {
+        let d = bg_disk.clone();
+        let p = payload.clone();
+        move || async move { land_payload(&d, 1, p).await }
+      });
+      BG_READY.store(true, Ordering::Release);
+      while !BG_STOP.load(Ordering::Acquire) {
+        let _extra = FdPermitBatch::try_acquire_up_to(2, 64);
+        let got = run_on_shard(&bg_rt, None, {
+          let d = bg_disk.clone();
+          let len = payload.len() as u64;
+          move || async move { read_keyed_payload(&d, id, len).await }
+        });
+        assert_eq!(got.as_deref(), Some(payload.as_slice()));
+      }
+      drop(held_global);
+      bg_rt.shutdown().expect("bg runtime shuts down");
+    });
+
+    while !BG_READY.load(Ordering::Acquire) {
+      std::thread::yield_now();
+    }
+
+    let result = std::panic::catch_unwind(|| {
+      static R3_B1_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+      let store = TestStore::start("w13-r3-b1-fg");
+      let disk = store.handle();
+      let workers = 6usize;
+      let ceiling = derived_parallel_fd_budget(workers).get();
+      let mut pool = BulkPool::start_with(
+        derived!(workers, "6 helpers for R3-B1 isolation test", ["test"]),
+        derived!(32usize, "test waiter bound", ["test"]),
+      );
+      let runtime = test_runtime(1);
+      run_on_shard(&runtime, pool.end(), move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&R3_B1_FDS);
+        let len = PIECE_BYTES * 4 + 321;
+        let bytes = deterministic_payload(len, 13_002);
+        let id = land_payload(&disk, 1, bytes.clone()).await;
+        // (a) Wrong-length zero-IO check under active concurrent global `read_keyed_payload`
+        // traffic: prove global `STORE_PARALLEL_EXTENT_BYTES` advances concurrently (non-vacuity)
+        // while this thread observes zero verified extent bytes and zero owner disk reads.
+        let _ = slates_store::owner::take_read_waits();
+        let before_global = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
+        let before_thread = thread_extent_bytes();
+        for _ in 0..8 {
+          assert_eq!(
+            read_keyed_payload(&disk, id, (PIECE_BYTES * 2) as u64).await,
+            None
+          );
+          slates_rt::futures::yield_now().await;
+        }
+        let after_thread = thread_extent_bytes();
+        let waits = slates_store::owner::take_read_waits();
+        assert_eq!(
+          after_thread, before_thread,
+          "wrong-length read_keyed_payload must verify zero extent bytes on this thread under concurrent traffic"
+        );
+        assert_eq!(
+          waits.disk_ns, 0,
+          "wrong-length read_keyed_payload must perform zero owner disk reads under concurrent traffic"
+        );
+        // Confirm background traffic actually hammered global counters (`ACTIVE_CLONED_FDS >= 15`
+        // and `STORE_PARALLEL_EXTENT_BYTES` advancing).
+        assert!(
+          ACTIVE_CLONED_FDS.load(Ordering::Acquire) >= 15,
+          "background thread must actively hold >= 15 global FD permits (> ceiling {ceiling})"
+        );
+        while STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed) == before_global {
+          std::thread::yield_now();
+        }
+        // (b) Scoped FD ceiling and zero-leak check under concurrent global `ACTIVE_CLONED_FDS`
+        // traffic (> ceiling 12).
+        let active_before = R3_B1_FDS.load(Ordering::Acquire);
+        let flat = read_places_flat(
+          &disk,
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: len as u64,
+          }],
+          len as u64,
+          ParallelReadOptions {
+            max_extent_bytes: Some(PIECE_BYTES * 2),
+            plain_window_bytes: None,
+          },
+          ParallelReadBudget::Cap((len as u64) * 4),
+        )
+        .await
+        .expect("parallel read succeeds under concurrent global FD pressure");
+        assert_eq!(flat.data, bytes);
+        let held = FdPermitBatch::try_acquire_up_to(ceiling, ceiling);
+        assert_eq!(held.count(), ceiling);
+        assert_eq!(R3_B1_FDS.load(Ordering::Acquire), ceiling);
+        drop(held);
+        assert_eq!(
+          R3_B1_FDS.load(Ordering::Acquire),
+          active_before,
+          "scoped FD permit counter must return to exact baseline under concurrent global traffic"
+        );
+      });
+      runtime.shutdown().expect("fg runtime shuts down");
+      pool.stop();
+    });
+
+    BG_STOP.store(true, Ordering::Release);
+    bg.join().expect("background traffic thread joins cleanly");
+    if let Err(payload) = result {
+      std::panic::resume_unwind(payload);
+    }
+  }
+
+  /// W13-1 R3 Blocker 2 (RED-first): Do: (a) arm `InFlightBatchGuard` on `state_a (shard 0)`
+  /// reserving `X`, call `state::take()`, drop the guard while helper is in-flight, install
+  /// `state_b (shard 0)` reserving `Y`, let helper settle, and run `state::with_state`; (b) drop a
+  /// stale `ShardBudgetGuard` from `state_a` after `state_b` is installed; (c) park a cancelled
+  /// release while `STATE` is absent and call `state::install(state_c)`.
+  /// Expect: `state_b`/`state_c`'s `committed` remains exact (`== Y`, never underflowing to
+  /// `Y - X`), `PENDING_CANCELLED_RELEASES` stays empty, and every orphaned cancel slot is freed
+  /// immediately on helper drop rather than stranded.
+  #[test]
+  fn r3_b2_stale_budget_guard_across_take_install_and_post_take_drop_never_corrupts_or_strands() {
+    let _serial = GlobalReadTestGuard::acquire();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let completed = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let charge_x = u64::try_from(PIECE_BYTES * 4).unwrap();
+        let charge_y = u64::try_from(PIECE_BYTES * 8).unwrap();
+
+        // (a) Post-`state::take()` drop of `InFlightBatchGuard` + reinstall `state_b (shard 0)`.
+        let guard_a = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge_x).unwrap();
+        let (cancel_a, helpers_a) = BatchCancelHandle::claim(1).unwrap();
+        let slot_idx_a = usize::from(cancel_a.index);
+        let live_gen_a = cancel_a.generation;
+        let in_flight_a = InFlightBatchGuard::new(guard_a, cancel_a);
+
+        let mut taken_a = crate::state::take().expect("take state_a");
+        // Dropping `in_flight_a` AFTER `state::take()` must NOT park into TLS and MUST orphan slot.
+        drop(in_flight_a);
+        assert_eq!(
+          pending_cancelled_count(),
+          0,
+          "dropping InFlightBatchGuard after state::take() must not park into PENDING_CANCELLED_RELEASES"
+        );
+
+        let orig_budget = taken_a.store.budget.clone();
+        taken_a.store.budget =
+          slates_mem::budget::ShardBudget::new(orig_budget.capacity(), orig_budget.headroom());
+        crate::state::install(taken_a);
+
+        let res_y = crate::state::with_state(|state| state.store.reserve(charge_y))
+          .unwrap()
+          .expect("reserve Y on state_b");
+        assert_eq!(
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap(),
+          charge_y
+        );
+
+        // Helper settles: cancel slot MUST immediately advance to even free generation (not stranded).
+        drop(helpers_a);
+        let slot_gen_after =
+          CANCEL_SLOTS[slot_idx_a].word.load(Ordering::Acquire) >> CANCEL_GEN_SHIFT;
+        assert!(
+          slot_gen_after > live_gen_a && (slot_gen_after & 1) == 0,
+          "post-take cancelled slot must be orphaned and freed on helper drop (live={live_gen_a}, after={slot_gen_after})"
+        );
+        let committed_after_a =
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        assert_eq!(
+          committed_after_a, charge_y,
+          "state_b committed must stay exact Y={charge_y}, never underflow to Y-X (got {committed_after_a})"
+        );
+        let _ = crate::state::with_state(|state| state.store.budget.release(res_y));
+
+        // (b) Stale `ShardBudgetGuard` dropped directly after `state::take()` + `state::install`.
+        let stale_guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge_x).unwrap();
+        let mut taken_b = crate::state::take().expect("take state_b");
+        taken_b.store.budget =
+          slates_mem::budget::ShardBudget::new(orig_budget.capacity(), orig_budget.headroom());
+        crate::state::install(taken_b);
+        let res_y2 = crate::state::with_state(|state| state.store.reserve(charge_y))
+          .unwrap()
+          .expect("reserve Y on state_c");
+        drop(stale_guard);
+        let committed_after_b =
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        assert_eq!(
+          committed_after_b, charge_y,
+          "stale ShardBudgetGuard from prior generation must not credit new state (expected {charge_y}, got {committed_after_b})"
+        );
+        let _ = crate::state::with_state(|state| state.store.budget.release(res_y2));
+
+        // (c) `state::install` with a stale entry parked in TLS drains/orphans it before installing
+        // the replacement state and bumping generation.
+        let guard_over = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge_x).unwrap();
+        let (cancel_over, helpers_over) = BatchCancelHandle::claim(1).unwrap();
+        let slot_idx_over = usize::from(cancel_over.index);
+        let live_gen_over = cancel_over.generation;
+        let mut taken_c = crate::state::take().expect("take state_c");
+        defer_cancelled_release(cancel_over, guard_over);
+        assert_eq!(pending_cancelled_count(), 1);
+
+        taken_c.store.budget =
+          slates_mem::budget::ShardBudget::new(orig_budget.capacity(), orig_budget.headroom());
+        crate::state::install(taken_c);
+        assert_eq!(
+          pending_cancelled_count(),
+          0,
+          "state::install must drain/orphan any pending cancellations before installing replacement state"
+        );
+        let res_y3 = crate::state::with_state(|state| state.store.reserve(charge_y))
+          .unwrap()
+          .expect("reserve Y on state_d");
+        drop(helpers_over);
+        let over_gen_after =
+          CANCEL_SLOTS[slot_idx_over].word.load(Ordering::Acquire) >> CANCEL_GEN_SHIFT;
+        assert!(
+          over_gen_after > live_gen_over && (over_gen_after & 1) == 0,
+          "stale parked cancel slot must be orphaned by state::install and freed on helper drop"
+        );
+        let after_over = crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        assert_eq!(
+          after_over, charge_y,
+          "stale parked release must never corrupt replacement state's ShardBudget"
+        );
+        let _ = crate::state::with_state(|state| state.store.budget.release(res_y3));
+        // Restore original budget before daemon shutdown.
+        let _ = crate::state::with_state(|state| state.store.budget = orig_budget);
+        true
+      },
+      std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+    );
+    assert!(completed, "r3_b2 completed");
+  }
+
+  /// W13-1 R3 Blocker 3 (RED-first): Do: acquire a live `VerifiedBatch` (and a raw
+  /// `ShardBudgetGuard`) under `ParallelReadBudget::Shard`, then drop each INSIDE
+  /// `state::with_state(|state| ...)`.
+  /// Expect: `ShardBudget::committed()` returns to its exact baseline immediately when
+  /// `with_state` exits, with ZERO `state::lost_steps().borrowed` increment and ZERO permanent
+  /// budget leak.
+  #[test]
+  fn r3_b3_verified_batch_and_budget_guard_dropped_inside_with_state_restores_credit_without_lost_steps()
+   {
+    let _serial = GlobalReadTestGuard::acquire();
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let completed = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let disk = crate::state::with_state(|state| state.vcs_disk.clone())
+          .flatten()
+          .expect("daemon has vcs_disk");
+        let len = PIECE_BYTES * 4 + 257;
+        let bytes = deterministic_payload(len, 13_303);
+        let id = land_payload(&disk, 1, bytes).await;
+
+        let baseline = crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        let lost_before = crate::state::lost_steps().borrowed;
+
+        // (a) Live `VerifiedBatch` dropped inside `state::with_state`.
+        let batch = read_verified_spans(
+          &disk,
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: len as u64,
+          }],
+          len as u64,
+          ParallelReadOptions {
+            max_extent_bytes: Some(PIECE_BYTES * 2),
+            plain_window_bytes: None,
+          },
+          ParallelReadBudget::Shard,
+        )
+        .await
+        .expect("read_verified_spans succeeds on live shard");
+        assert!(
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap() > baseline,
+          "VerifiedBatch must hold ShardBudget while alive"
+        );
+        crate::state::with_state(move |state| {
+          assert!(!batch.slabs.is_empty());
+          let _ = state.shard;
+          drop(batch);
+        })
+        .expect("with_state ran");
+
+        let lost_after_batch = crate::state::lost_steps().borrowed;
+        let committed_after_batch =
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        assert_eq!(
+          lost_after_batch, lost_before,
+          "dropping VerifiedBatch inside with_state must NOT increment LOST_STEPS.borrowed"
+        );
+        assert_eq!(
+          committed_after_batch, baseline,
+          "dropping VerifiedBatch inside with_state must restore exact ShardBudget immediately"
+        );
+
+        // (b) Raw `ShardBudgetGuard` dropped inside `state::with_state`.
+        let charge = u64::try_from(PIECE_BYTES * 3).unwrap();
+        let guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+        assert_eq!(
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap(),
+          baseline + charge
+        );
+        crate::state::with_state(move |_state| {
+          drop(guard);
+        })
+        .expect("with_state ran");
+        let lost_after_guard = crate::state::lost_steps().borrowed;
+        let committed_after_guard =
+          crate::state::with_state(|state| state.store.budget.committed()).unwrap();
+        assert_eq!(
+          lost_after_guard, lost_before,
+          "dropping ShardBudgetGuard inside with_state must NOT increment LOST_STEPS.borrowed"
+        );
+        assert_eq!(
+          committed_after_guard, baseline,
+          "dropping ShardBudgetGuard inside with_state must restore exact ShardBudget immediately"
+        );
+        true
+      },
+      std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+    );
+    assert!(completed, "r3_b3 test completed");
   }
 
   /// W13-1 Done-When #4 (Release-mode 153 MiB benchmark): Do: land a real 153 MiB payload into an

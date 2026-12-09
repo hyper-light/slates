@@ -6564,10 +6564,10 @@ async fn landed_verbatim(
 /// The `len` bytes the node's store `disk` keeps under `identity` (a keyed section:
 /// `SectionKind::keyed`), resolved via [`slates_store::owner::StoreHandle::plan_payload_span`],
 /// verified across `BulkPool` helpers under budget admission (falling back piecewise via
-/// [`slates_store::owner::StoreHandle::piece`] only on `OverBudget`), and held to their
-/// whole-payload 256-bit BLAKE3 `identity` before anyone decodes them; `None` where the store
-/// refuses or reports a different length/absence, the heap refuses room for them, or they hash to
-/// another identity.
+/// [`slates_store::owner::StoreHandle::piece`] on `OverBudget`, `len > u32::MAX`, or
+/// `StoreError::Sizing`), and held to their whole-payload 256-bit BLAKE3 `identity` before anyone
+/// decodes them; `None` where the store refuses or reports a different length/absence, the heap
+/// refuses room for them, or they hash to another identity.
 pub(crate) async fn keyed_bytes(
   disk: &slates_store::owner::StoreHandle,
   identity: [u8; 32],
