@@ -297,6 +297,7 @@ pub(crate) mod lfs_record;
 pub(crate) mod name_holds;
 pub(crate) mod named_objects;
 pub(crate) mod owed;
+pub(crate) mod parallel_read;
 pub(crate) mod paths;
 pub(crate) mod read_through;
 pub(crate) mod record;
@@ -6568,20 +6569,7 @@ pub(crate) async fn keyed_bytes(
   identity: [u8; 32],
   len: u64,
 ) -> Option<Vec<u8>> {
-  let mut bytes = Vec::new();
-  bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
-  let mut offset = 0u64;
-  while offset < len {
-    let piece = disk.piece(identity, len, offset).await.ok()??;
-    if piece.is_empty() {
-      return None;
-    }
-    let want = usize::try_from(len.saturating_sub(offset)).ok()?;
-    let taken = piece.get(..want.min(piece.len()))?;
-    bytes.extend_from_slice(taken);
-    offset = offset.saturating_add(u64::try_from(taken.len()).ok()?);
-  }
-  (blake3::hash(&bytes).as_bytes() == &identity).then_some(bytes)
+  parallel_read::read_keyed_payload(disk, identity, len).await
 }
 
 /// The `Record` section of repository `repository`'s changeset `sequence`, read back from the node's changeset log

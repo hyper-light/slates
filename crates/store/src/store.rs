@@ -70,6 +70,11 @@ use crate::log::{
   verified_identity_of_section, verify_record_boundary_at, verify_seal_matches_log,
 };
 use crate::staging::{Identity, Staging};
+use crate::texts::Place;
+use crate::verify::{
+  BlockDigest, ExtentAuth, ExtentCopy, ImmutableLogReader, InlineSpan, VerifiedExtent,
+  VerifiedReadPlan, decode_block_digest,
+};
 
 /// Format: the changeset log's file name in the store's directory.
 pub const LOG_FILE: &str = "changesets";
@@ -1715,6 +1720,197 @@ impl Store {
       )));
     }
     Ok(Some((offset, len)))
+  }
+
+  /// Returns a duplicated strictly read-only positional handle to [`LOG_FILE`] for parallel
+  /// verified extent reads (`crate::verify::read_and_verify_extent`). Bytes below
+  /// [`Store::durable_end`] are immutable while this `Store` remains open.
+  pub fn log_reader(&self) -> Result<ImmutableLogReader, StoreError> {
+    ImmutableLogReader::from_device(self.log.file())
+  }
+
+  /// Derived default per-extent cap for [`Store::plan_verified_spans`]: rounds the store's trunk
+  /// transfer unit (`extent_bytes * fanout`, floored at the allocator's large-mapping floor) to a
+  /// non-zero multiple of [`PIECE_BYTES`] (R3).
+  pub fn default_parallel_extent_bytes(&self) -> usize {
+    let cap: slates_machine::Derived<usize> = slates_machine::derived!(
+      {
+        let trunk = self.extent_bytes.saturating_mul(self.fanout);
+        let mapped = slates_mem::large::floor();
+        let raw = trunk.max(mapped).max(PIECE_BYTES);
+        raw.div_ceil(PIECE_BYTES).saturating_mul(PIECE_BYTES)
+      },
+      "ceil_to(max(extent_bytes * fanout, large::floor, PIECE_BYTES), PIECE_BYTES)",
+      [
+        "store.sizing.extent_bytes",
+        "store.sizing.fanout",
+        "mem.large.floor",
+        "store.piece_bytes",
+      ]
+    );
+    cap.get()
+  }
+
+  /// Resolves `places` into a self-contained [`VerifiedReadPlan`] in one metadata pass over `rows`
+  /// without reading or hashing payload bytes from [`LOG_FILE`], so `BulkPool` helpers can execute
+  /// coalesced `pread`s and keyed BLAKE3 verification in parallel (Wave-13 Card 1).
+  ///
+  /// Validates `sum(place.len) <= max_bytes.min(u32::MAX)`, checks every touched `P` row against
+  /// `[SEAL_PREAMBLE_BYTES, durable_end]`, coalesces ordered same-payload runs within
+  /// [`PLAN_COALESCED_SPAN_TIMES`] read amplification, splits multi-piece aligned windows into
+  /// bounded [`PIECE_BYTES`]-aligned extents (`<= max_extent_bytes`, or
+  /// [`Store::default_parallel_extent_bytes`] when `0`), and attaches exact `B`-row keyed BLAKE3
+  /// block digests (or `SinglePiece` identities for `<= PIECE_BYTES` payloads).
+  ///
+  /// # Errors
+  /// Exact parity with [`Store::places_bytes_flat`]: [`StoreError::Sizing`] when `sum(place.len)`
+  /// exceeds `max_bytes`, `u32::MAX`, or memory; [`StoreError::BadRow`] for a missing or
+  /// out-of-bounds payload; [`StoreError::Log`] with [`LogError::Corrupt`] for corrupt `P`/`B`
+  /// metadata or empty-payload identity mismatch.
+  pub fn plan_verified_spans(
+    &mut self,
+    staging: &Staging,
+    places: &[Place],
+    max_bytes: u64,
+    max_extent_bytes: usize,
+  ) -> Result<VerifiedReadPlan, StoreError> {
+    let (span_ranges, total_bytes) = validate_plan_bounds(places, max_bytes)?;
+    let max_blocks = plan_extent_block_cap(max_extent_bytes, self.default_parallel_extent_bytes());
+    let mut extents = Vec::new();
+    let mut inline = Vec::new();
+    let mut at = 0usize;
+    while let Some(first) = places.get(at) {
+      if let Some(staged) = staging.get(&first.payload) {
+        let bytes = slice_staged_place(staged, first)?;
+        let flat_offset = span_flat_start(&span_ranges, at)?;
+        if !bytes.is_empty() {
+          inline.push(InlineSpan {
+            span_index: at,
+            flat_offset,
+            bytes: bytes.to_vec(),
+          });
+        }
+        at = at.saturating_add(1);
+        continue;
+      }
+      at = self.plan_disk_place_run(places, &span_ranges, (at, first), max_blocks, &mut extents)?;
+    }
+    let reader = if extents.is_empty() {
+      None
+    } else {
+      Some(self.log_reader()?)
+    };
+    Ok(VerifiedReadPlan {
+      durable_end: self.log.end(),
+      seal: self.log.seal(),
+      extents,
+      inline,
+      span_ranges,
+      total_bytes,
+      reader,
+    })
+  }
+
+  /// Resolves one `(identity, expected_len, offset..offset + len)` payload span into an optional
+  /// [`VerifiedReadPlan`] with exact [`Store::piece`] missing/length-mismatch semantics: returns
+  /// `Ok(None)` when `identity` is absent, `landed_len != expected_len`, or `offset >= landed_len`.
+  pub fn plan_payload_span(
+    &mut self,
+    staging: &Staging,
+    identity: &Identity,
+    expected_len: u64,
+    (offset, len): (u64, u64),
+    max_extent_bytes: usize,
+  ) -> Result<Option<VerifiedReadPlan>, StoreError> {
+    if let Some(bytes) = staging.get(identity) {
+      let staged_len = u64::try_from(bytes.len()).map_err(|_| StoreError::BadRow)?;
+      if staged_len != expected_len || offset >= staged_len {
+        return Ok(None);
+      }
+      let take = staged_len.saturating_sub(offset).min(len);
+      let place = Place {
+        payload: *identity,
+        offset,
+        len: take,
+      };
+      return self
+        .plan_verified_spans(staging, &[place], take, max_extent_bytes)
+        .map(Some);
+    }
+    let Some((_, landed_len)) = self.content_place(identity)? else {
+      return Ok(None);
+    };
+    if landed_len != expected_len || offset >= landed_len {
+      return Ok(None);
+    }
+    let take = landed_len.saturating_sub(offset).min(len);
+    let place = Place {
+      payload: *identity,
+      offset,
+      len: take,
+    };
+    self
+      .plan_verified_spans(staging, &[place], take, max_extent_bytes)
+      .map(Some)
+  }
+
+  /// Resolves one coalesced run of on-disk `places` starting at `at` and appends its bounded
+  /// [`VerifiedExtent`]s to `extents`, returning the next unprocessed place index.
+  fn plan_disk_place_run(
+    &mut self,
+    places: &[Place],
+    span_ranges: &[core::ops::Range<u32>],
+    (at, first): (usize, &Place),
+    max_blocks: usize,
+    extents: &mut Vec<VerifiedExtent>,
+  ) -> Result<usize, StoreError> {
+    let (base, payload_len) = self
+      .content_place(&first.payload)?
+      .ok_or(StoreError::BadRow)?;
+    let (end, span_start, span_end) = coalesce_plan_run(places, at, first)?;
+    if span_end > payload_len {
+      return Err(StoreError::BadRow);
+    }
+    if span_start == span_end {
+      verify_empty_span(&first.payload, payload_len)?;
+      return Ok(end);
+    }
+    let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
+    if payload_len <= piece_cap {
+      let copies = clip_run_copies(places, span_ranges, at..end, 0..payload_len)?;
+      if !copies.is_empty() {
+        let read_len = usize::try_from(payload_len).map_err(|_| StoreError::BadRow)?;
+        extents.push(VerifiedExtent {
+          payload_offset: base,
+          payload_len,
+          log_offset: base,
+          read_len,
+          auth: ExtentAuth::SinglePiece {
+            identity: first.payload,
+          },
+          copies,
+        });
+      }
+      return Ok(end);
+    }
+    let window = compute_aligned_window(payload_len, (span_start, span_end))?;
+    let block_count = window.aligned_len.div_ceil(PIECE_BYTES);
+    let digests = collect_aligned_block_digests(
+      &mut self.rows,
+      base,
+      window.first_block,
+      block_count,
+      (&mut self.value, &mut self.scan),
+    )?;
+    emit_multi_piece_extents(
+      (base, payload_len),
+      &window,
+      digests,
+      max_blocks,
+      (places, span_ranges, at..end),
+      extents,
+    )?;
+    Ok(end)
   }
 
   /// The engine's rows, for the derived tables beside the store's own (`crate::texts`).
@@ -4368,7 +4564,7 @@ fn start_block_hasher(
 
 /// Computes the 32-byte keyed BLAKE3 block digest for block `block_idx` of the payload section at
 /// `(section_offset, section_len)`.
-fn keyed_block_tag(
+pub(crate) fn keyed_block_tag(
   seal: &[u8; SEAL_BYTES],
   section_offset: u64,
   section_len: u64,
@@ -4755,6 +4951,327 @@ fn verify_aligned_blocks(
     first_block,
     (aligned, expected),
   )
+}
+
+/// Shape: read-amplification bound for coalesced place runs in [`Store::plan_verified_spans`]
+/// (at most 2x requested bytes, matching [`Store::places_bytes`]).
+const PLAN_COALESCED_SPAN_TIMES: u64 = 2;
+
+/// Validates `sum(place.len) <= max_bytes.min(u32::MAX)` and builds per-span flat ranges in exact
+/// parity with [`Store::places_bytes_flat`].
+fn validate_plan_bounds(
+  places: &[Place],
+  max_bytes: u64,
+) -> Result<(Vec<core::ops::Range<u32>>, usize), StoreError> {
+  let cap = max_bytes.min(u64::from(u32::MAX));
+  let mut ranges = Vec::new();
+  ranges
+    .try_reserve_exact(places.len())
+    .map_err(|_| StoreError::Sizing("places batch past memory"))?;
+  let mut total = 0u64;
+  for place in places {
+    let start =
+      u32::try_from(total).map_err(|_| StoreError::Sizing("places batch past u32 range"))?;
+    total = total
+      .checked_add(place.len)
+      .filter(|sum| *sum <= cap)
+      .ok_or(StoreError::Sizing("places batch past flat buffer bound"))?;
+    let end =
+      u32::try_from(total).map_err(|_| StoreError::Sizing("places batch past u32 range"))?;
+    ranges.push(start..end);
+  }
+  let total_usize =
+    usize::try_from(total).map_err(|_| StoreError::Sizing("places batch past memory"))?;
+  Ok((ranges, total_usize))
+}
+
+/// Computes the per-extent block count (`>= 1` [`PIECE_BYTES`] blocks) for
+/// [`Store::plan_verified_spans`].
+fn plan_extent_block_cap(max_extent_bytes: usize, default_extent_bytes: usize) -> usize {
+  let raw = if max_extent_bytes == 0 {
+    default_extent_bytes
+  } else {
+    max_extent_bytes
+  };
+  raw.max(PIECE_BYTES).div_ceil(PIECE_BYTES).max(1)
+}
+
+/// Returns the flat output start byte offset for `span_index`.
+fn span_flat_start(
+  span_ranges: &[core::ops::Range<u32>],
+  span_index: usize,
+) -> Result<usize, StoreError> {
+  let range = span_ranges.get(span_index).ok_or(StoreError::BadRow)?;
+  usize::try_from(range.start).map_err(|_| StoreError::BadRow)
+}
+
+/// Extracts `place`'s slice from in-flight staged payload bytes `staged`.
+fn slice_staged_place<'a>(staged: &'a [u8], place: &Place) -> Result<&'a [u8], StoreError> {
+  let from = usize::try_from(place.offset).map_err(|_| StoreError::BadRow)?;
+  let len = usize::try_from(place.len).map_err(|_| StoreError::BadRow)?;
+  let end = from.checked_add(len).ok_or(StoreError::BadRow)?;
+  staged.get(from..end).ok_or(StoreError::BadRow)
+}
+
+/// Coalesces an ordered run of places within the same payload starting at `at` up to
+/// [`PLAN_COALESCED_SPAN_TIMES`] read amplification, returning `(end_index, span_start, span_end)`.
+fn coalesce_plan_run(
+  places: &[Place],
+  at: usize,
+  first: &Place,
+) -> Result<(usize, u64, u64), StoreError> {
+  let span_start = first.offset;
+  let mut span_end = first
+    .offset
+    .checked_add(first.len)
+    .ok_or(StoreError::BadRow)?;
+  let mut asked = first.len;
+  let mut end = at.saturating_add(1);
+  while let Some(next) = places.get(end) {
+    let Some(next_end) = next.offset.checked_add(next.len) else {
+      break;
+    };
+    let grown = asked.saturating_add(next.len);
+    let within =
+      next_end.saturating_sub(span_start) <= grown.saturating_mul(PLAN_COALESCED_SPAN_TIMES);
+    if next.payload != first.payload || next.offset < span_end || !within {
+      break;
+    }
+    span_end = next_end;
+    asked = grown;
+    end = end.saturating_add(1);
+  }
+  Ok((end, span_start, span_end))
+}
+
+/// Fetches `block_count` expected `B`-row keyed BLAKE3 digests starting at `(at, first_block)`
+/// via one point lookup for a single block or one bounded range scan for `>= 2` blocks,
+/// unconditionally clearing `scan.rows` on return or error.
+fn collect_aligned_block_digests(
+  rows: &mut dyn RowStore,
+  at: u64,
+  first_block: u64,
+  block_count: usize,
+  (expected, scan): (&mut Vec<u8>, &mut ScanScratch),
+) -> Result<Vec<BlockDigest>, StoreError> {
+  if block_count >= BLOCK_SCAN_MIN_BLOCKS {
+    let result = collect_block_digests_scan_inner(rows, at, first_block, block_count, scan);
+    scan.rows.clear();
+    return result;
+  }
+  collect_block_digests_point(rows, at, first_block, block_count, expected)
+}
+
+/// Collects `block_count` (`<= 1`) `B`-row digests via point lookup.
+fn collect_block_digests_point(
+  rows: &mut dyn RowStore,
+  at: u64,
+  first_block: u64,
+  block_count: usize,
+  expected: &mut Vec<u8>,
+) -> Result<Vec<BlockDigest>, StoreError> {
+  let mut digests = Vec::new();
+  digests
+    .try_reserve_exact(block_count)
+    .map_err(|_| StoreError::Sizing("block digest plan past memory"))?;
+  for rel in 0..block_count {
+    let rel_u64 = u64::try_from(rel).map_err(|_| StoreError::BadRow)?;
+    let block_idx = first_block.checked_add(rel_u64).ok_or(StoreError::BadRow)?;
+    expected.clear();
+    if !rows.get(&block_key(at, block_idx), expected)? {
+      return Err(StoreError::Log(LogError::Corrupt(
+        "a payload's block digest",
+      )));
+    }
+    digests.push(decode_block_digest(expected)?);
+  }
+  Ok(digests)
+}
+
+/// Appends one scanned page of contiguous `B` rows into `digests`, verifying key order and width.
+fn collect_scanned_digest_page(
+  page: &Rows,
+  at: u64,
+  block_count: usize,
+  next_block: &mut u64,
+  digests: &mut Vec<BlockDigest>,
+) -> Result<(), StoreError> {
+  for (key, value) in page.iter() {
+    if digests.len() >= block_count {
+      break;
+    }
+    if key != block_key(at, *next_block).as_slice() {
+      return Err(StoreError::Log(LogError::Corrupt(
+        "a payload's block digest",
+      )));
+    }
+    digests.push(decode_block_digest(value)?);
+    *next_block = next_block.checked_add(1).ok_or(StoreError::BadRow)?;
+  }
+  Ok(())
+}
+
+/// Inner scan loop collecting `block_count >= 2` contiguous `B` rows for `(at, first_block..)`.
+fn collect_block_digests_scan_inner(
+  rows: &mut dyn RowStore,
+  at: u64,
+  first_block: u64,
+  block_count: usize,
+  scan: &mut ScanScratch,
+) -> Result<Vec<BlockDigest>, StoreError> {
+  let last_rel = u64::try_from(block_count.saturating_sub(1)).map_err(|_| StoreError::BadRow)?;
+  let last_block = first_block
+    .checked_add(last_rel)
+    .ok_or(StoreError::BadRow)?;
+  let end = block_scan_end(at, last_block);
+  let mut start = block_key(at, first_block).to_vec();
+  let mut next_block = first_block;
+  let mut digests = Vec::new();
+  digests
+    .try_reserve_exact(block_count)
+    .map_err(|_| StoreError::Sizing("block digest plan past memory"))?;
+  while digests.len() < block_count {
+    scan.rows.clear();
+    let remaining = block_count.saturating_sub(digests.len());
+    let more = rows.scan(
+      &start,
+      Some(&end),
+      remaining,
+      &mut scan.rows,
+      &mut scan.next,
+    )?;
+    collect_scanned_digest_page(&scan.rows, at, block_count, &mut next_block, &mut digests)?;
+    if digests.len() < block_count {
+      if !more || scan.next.is_empty() || scan.next == start {
+        return Err(StoreError::Log(LogError::Corrupt(
+          "a payload's block digest",
+        )));
+      }
+      start.clear();
+      start.extend_from_slice(&scan.next);
+    }
+  }
+  Ok(digests)
+}
+
+/// Computes exact [`ExtentCopy`] mappings for every place in `places[run_range]` intersecting the
+/// payload-relative byte interval `chunk_range`.
+fn clip_run_copies(
+  places: &[Place],
+  span_ranges: &[core::ops::Range<u32>],
+  run_range: core::ops::Range<usize>,
+  chunk_range: core::ops::Range<u64>,
+) -> Result<Vec<ExtentCopy>, StoreError> {
+  let run_start = run_range.start;
+  let slice = places.get(run_range).ok_or(StoreError::BadRow)?;
+  let mut copies = Vec::new();
+  for (rel_idx, place) in slice.iter().enumerate() {
+    let place_end = place
+      .offset
+      .checked_add(place.len)
+      .ok_or(StoreError::BadRow)?;
+    let copy_start = place.offset.max(chunk_range.start);
+    let copy_end = place_end.min(chunk_range.end);
+    if copy_start >= copy_end {
+      continue;
+    }
+    let span_index = run_start.checked_add(rel_idx).ok_or(StoreError::BadRow)?;
+    let extent_offset = usize::try_from(
+      copy_start
+        .checked_sub(chunk_range.start)
+        .ok_or(StoreError::BadRow)?,
+    )
+    .map_err(|_| StoreError::BadRow)?;
+    let rel_in_place = usize::try_from(
+      copy_start
+        .checked_sub(place.offset)
+        .ok_or(StoreError::BadRow)?,
+    )
+    .map_err(|_| StoreError::BadRow)?;
+    let flat_offset = span_flat_start(span_ranges, span_index)?
+      .checked_add(rel_in_place)
+      .ok_or(StoreError::BadRow)?;
+    let len = usize::try_from(copy_end.checked_sub(copy_start).ok_or(StoreError::BadRow)?)
+      .map_err(|_| StoreError::BadRow)?;
+    copies.push(ExtentCopy {
+      span_index,
+      extent_offset,
+      flat_offset,
+      len,
+    });
+  }
+  Ok(copies)
+}
+
+/// Splits a multi-piece payload's aligned block window into bounded `<= max_blocks`
+/// [`VerifiedExtent`] chunks so `BulkPool` helpers can verify and copy them in parallel with zero
+/// duplicate block reads.
+fn emit_multi_piece_extents(
+  (base, payload_len): (u64, u64),
+  window: &AlignedWindow,
+  digests: Vec<BlockDigest>,
+  max_blocks: usize,
+  (places, span_ranges, run_range): (&[Place], &[core::ops::Range<u32>], core::ops::Range<usize>),
+  extents: &mut Vec<VerifiedExtent>,
+) -> Result<(), StoreError> {
+  let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
+  let step = max_blocks.max(1);
+  let mut cursor = 0usize;
+  let mut iter = digests.into_iter();
+  while let Some(first_digest) = iter.next() {
+    let mut chunk_digests = Vec::new();
+    let take = step.min(iter.len().saturating_add(1));
+    chunk_digests
+      .try_reserve_exact(take)
+      .map_err(|_| StoreError::Sizing("extent digest chunk past memory"))?;
+    chunk_digests.push(first_digest);
+    for _ in 1..take {
+      if let Some(next_digest) = iter.next() {
+        chunk_digests.push(next_digest);
+      }
+    }
+    let chunk_blocks = chunk_digests.len();
+    let chunk_first_block = window
+      .first_block
+      .checked_add(u64::try_from(cursor).map_err(|_| StoreError::BadRow)?)
+      .ok_or(StoreError::BadRow)?;
+    let chunk_start = chunk_first_block
+      .checked_mul(piece_cap)
+      .ok_or(StoreError::BadRow)?;
+    let chunk_end = chunk_first_block
+      .checked_add(u64::try_from(chunk_blocks).map_err(|_| StoreError::BadRow)?)
+      .and_then(|next| next.checked_mul(piece_cap))
+      .map_or(payload_len, |end| end.min(payload_len));
+    cursor = cursor.saturating_add(chunk_blocks);
+    let copies = clip_run_copies(
+      places,
+      span_ranges,
+      run_range.clone(),
+      chunk_start..chunk_end,
+    )?;
+    if copies.is_empty() {
+      continue;
+    }
+    let log_offset = base.checked_add(chunk_start).ok_or(StoreError::BadRow)?;
+    let read_len = usize::try_from(
+      chunk_end
+        .checked_sub(chunk_start)
+        .ok_or(StoreError::BadRow)?,
+    )
+    .map_err(|_| StoreError::BadRow)?;
+    extents.push(VerifiedExtent {
+      payload_offset: base,
+      payload_len,
+      log_offset,
+      read_len,
+      auth: ExtentAuth::KeyedBlocks {
+        first_block: chunk_first_block,
+        digests: chunk_digests,
+      },
+      copies,
+    });
+  }
+  Ok(())
 }
 
 /// Block-aligned read window covering `[span_start, span_end)` inside a multi-piece payload.

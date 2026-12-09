@@ -65,6 +65,7 @@ use crate::log::{Header, Located, Section, SectionKind, SyncPolicy};
 use crate::staging::{Identity, Staging};
 use crate::store::{Changeset, Contents, PIECE_BYTES, Sizing, Store, StoreError};
 use crate::texts::{FlatChunks, Place, TextCache, TextCacheFigures, TextRow};
+use crate::verify::VerifiedReadPlan;
 
 /// A landed changeset's section as a replay reads it: its kind, where its bytes are in the log and their length, and
 /// the bytes themselves when they fit one read piece ([`PIECE_BYTES`]: a record, a small `Texts`); a longer section is
@@ -125,6 +126,8 @@ enum Reply {
   TextsByTool(TextsByToolRows),
   Places(Vec<Vec<u8>>),
   PlacesFlat(FlatChunks),
+  ReadPlan(VerifiedReadPlan),
+  MaybeReadPlan(Option<VerifiedReadPlan>),
 }
 
 /// Single-channel reply envelope carrying the optional [`Served`] breakdown inline alongside the
@@ -315,6 +318,22 @@ enum Request {
     places: Vec<Place>,
     max_bytes: u64,
   },
+  /// Resolves `places` into a [`VerifiedReadPlan`] for parallel off-owner verified reads
+  /// (Wave-13 Card 1).
+  PlanSpans {
+    places: Vec<Place>,
+    max_bytes: u64,
+    max_extent_bytes: usize,
+  },
+  /// Resolves one `(identity, expected_len, offset, len)` payload span with [`Store::piece`]
+  /// missing/length-mismatch semantics into an optional [`VerifiedReadPlan`] (Wave-13 Card 1).
+  PlanPayloadSpan {
+    identity: Identity,
+    expected_len: u64,
+    offset: u64,
+    len: u64,
+    max_extent_bytes: usize,
+  },
   /// Non-vacuity counter of flat chunk batches served through [`Store::places_bytes_flat`].
   FlatChunkBatches,
 }
@@ -344,6 +363,8 @@ impl Request {
       Request::TextsByTool { .. } => "texts by tool",
       Request::Places { .. } => "places",
       Request::PlacesFlat { .. } => "places flat",
+      Request::PlanSpans { .. } => "plan spans",
+      Request::PlanPayloadSpan { .. } => "plan payload span",
       Request::FlatChunkBatches => "flat chunk batches",
     }
   }
@@ -766,6 +787,29 @@ impl fmt::Debug for Request {
         .debug_struct("PlacesFlat")
         .field("places", &places.len())
         .field("max_bytes", max_bytes)
+        .finish_non_exhaustive(),
+      Request::PlanSpans {
+        places,
+        max_bytes,
+        max_extent_bytes,
+      } => f
+        .debug_struct("PlanSpans")
+        .field("places", &places.len())
+        .field("max_bytes", max_bytes)
+        .field("max_extent_bytes", max_extent_bytes)
+        .finish_non_exhaustive(),
+      Request::PlanPayloadSpan {
+        expected_len,
+        offset,
+        len,
+        max_extent_bytes,
+        ..
+      } => f
+        .debug_struct("PlanPayloadSpan")
+        .field("expected_len", expected_len)
+        .field("offset", offset)
+        .field("len", len)
+        .field("max_extent_bytes", max_extent_bytes)
         .finish_non_exhaustive(),
       Request::FlatChunkBatches => f.write_str("FlatChunkBatches"),
       Request::Read { offset, len } => f
@@ -1211,6 +1255,28 @@ fn dispatch_request(
     Request::PlacesFlat { places, max_bytes } => store
       .places_bytes_flat(staging, &places, max_bytes)
       .map(Reply::PlacesFlat),
+    Request::PlanSpans {
+      places,
+      max_bytes,
+      max_extent_bytes,
+    } => store
+      .plan_verified_spans(staging, &places, max_bytes, max_extent_bytes)
+      .map(Reply::ReadPlan),
+    Request::PlanPayloadSpan {
+      identity,
+      expected_len,
+      offset,
+      len,
+      max_extent_bytes,
+    } => store
+      .plan_payload_span(
+        staging,
+        &identity,
+        expected_len,
+        (offset, len),
+        max_extent_bytes,
+      )
+      .map(Reply::MaybeReadPlan),
     Request::FlatChunkBatches => Ok(Reply::Count(store.flat_chunk_batches())),
     Request::Read { offset, len } => store.read(offset, len).map(Reply::Bytes),
   }
@@ -1444,6 +1510,8 @@ impl StoreHandle {
         | Request::TextsByTool { .. }
         | Request::Places { .. }
         | Request::PlacesFlat { .. }
+        | Request::PlanSpans { .. }
+        | Request::PlanPayloadSpan { .. }
     ) {
       Timing::Read
     } else {
@@ -1792,6 +1860,54 @@ impl StoreHandle {
       .await?
     {
       Reply::PlacesFlat(chunks) => Ok(chunks),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
+  /// Resolves `places` into a self-contained [`VerifiedReadPlan`] on the store owner without
+  /// reading or hashing payload bytes (`Store::plan_verified_spans`), so callers can execute
+  /// coalesced `pread`s and keyed BLAKE3 verification in parallel across `BulkPool` helpers
+  /// (Wave-13 Card 1). Passing `max_extent_bytes == 0` selects the store's derived extent size.
+  pub async fn plan_verified_spans(
+    &self,
+    places: Vec<Place>,
+    max_bytes: u64,
+    max_extent_bytes: usize,
+  ) -> Result<VerifiedReadPlan, OwnerError> {
+    match self
+      .ask_read(Request::PlanSpans {
+        places,
+        max_bytes,
+        max_extent_bytes,
+      })
+      .await?
+    {
+      Reply::ReadPlan(plan) => Ok(plan),
+      _ => Err(OwnerError::Gone),
+    }
+  }
+
+  /// Resolves one `(identity, expected_len, offset..offset + len)` payload span into an optional
+  /// [`VerifiedReadPlan`] with exact [`StoreHandle::piece`] missing/length-mismatch semantics
+  /// (`Ok(None)` when absent, wrong length, or `offset >= expected_len`).
+  pub async fn plan_payload_span(
+    &self,
+    identity: Identity,
+    expected_len: u64,
+    (offset, len): (u64, u64),
+    max_extent_bytes: usize,
+  ) -> Result<Option<VerifiedReadPlan>, OwnerError> {
+    match self
+      .ask_read(Request::PlanPayloadSpan {
+        identity,
+        expected_len,
+        offset,
+        len,
+        max_extent_bytes,
+      })
+      .await?
+    {
+      Reply::MaybeReadPlan(plan) => Ok(plan),
       _ => Err(OwnerError::Gone),
     }
   }
