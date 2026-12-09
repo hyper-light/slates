@@ -613,6 +613,38 @@ mod tests {
     );
   }
 
+  fn assert_planned_geometry(
+    geom: SlabGeometry,
+    mode: WriteMode,
+    slab_bytes: usize,
+    max_in_flight: usize,
+  ) {
+    assert_eq!(geom.mode, mode);
+    assert_eq!(geom.slab_bytes, slab_bytes);
+    assert_eq!(geom.max_in_flight, max_in_flight);
+    assert_charge_invariant(geom);
+  }
+
+  fn assert_fair_share_geometry(cap: usize, cap_u64: u64) {
+    let shared_room = cap_u64 * 8;
+    let peer_a = plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room).unwrap();
+    assert!(peer_a.total_charge <= shared_room / 2);
+    assert_charge_invariant(peer_a);
+    let peer_b =
+      plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room - peer_a.total_charge).unwrap();
+    assert_eq!(peer_b.mode, WriteMode::Offload);
+    assert_charge_invariant(peer_b);
+  }
+
+  fn assert_tight_budget_geometry(cap: usize, cap_u64: u64) {
+    let tight = u64::try_from(PIECE_BYTES * 5).unwrap();
+    let shrunk = plan_slab_geometry(cap, cap_u64 * 4, 8, tight).unwrap();
+    assert_eq!(shrunk.mode, WriteMode::Offload);
+    assert!(shrunk.slab_bytes >= PIECE_BYTES && shrunk.slab_bytes.is_power_of_two());
+    assert!(shrunk.total_charge <= tight);
+    assert_charge_invariant(shrunk);
+  }
+
   /// Do: size slab geometry across quantum-sized payloads, single-slab `<= cap` payloads, 2-core
   /// (`workers == 1`), multi-worker, zero-worker (R8), fair-share concurrency, and tight budgets.
   /// Expect: exact `slab_memory_charge(slab_bytes) * max_in_flight == total_charge`, `BulkPool`
@@ -626,58 +658,48 @@ mod tests {
     let plenty = cap_u64 * 64;
 
     // <= PIECE_BYTES payload runs inline without BulkPool hop, exact charge.
-    let small = plan_slab_geometry(cap, 12_345, 16, plenty).unwrap();
-    assert_eq!(small.mode, WriteMode::Inline);
-    assert_eq!(small.slab_bytes, 12_345);
-    assert_eq!(small.max_in_flight, 1);
-    assert_charge_invariant(small);
+    assert_planned_geometry(
+      plan_slab_geometry(cap, 12_345, 16, plenty).unwrap(),
+      WriteMode::Inline,
+      12_345,
+      1,
+    );
 
     // PIECE_BYTES < len <= cap offloads to BulkPool with exact `slab_bytes == len` (not `cap`).
     let single_len = PIECE_BYTES * 3 + 777;
-    let single = plan_slab_geometry(cap, u64::try_from(single_len).unwrap(), 1, plenty).unwrap();
-    assert_eq!(single.mode, WriteMode::Offload);
-    assert_eq!(single.slab_bytes, single_len);
-    assert_eq!(single.max_in_flight, 1);
-    assert_charge_invariant(single);
+    assert_planned_geometry(
+      plan_slab_geometry(cap, u64::try_from(single_len).unwrap(), 1, plenty).unwrap(),
+      WriteMode::Offload,
+      single_len,
+      1,
+    );
 
     // 2-core (`workers == 1`) with >= 2 slabs gets `max_in_flight == 2` (overlapping 1 helper + StoreOwner).
-    let two_core = plan_slab_geometry(cap, cap_u64 * 3, 1, plenty).unwrap();
-    assert_eq!(two_core.mode, WriteMode::Offload);
-    assert_eq!(two_core.slab_bytes, cap);
-    assert_eq!(two_core.max_in_flight, 2);
-    assert_charge_invariant(two_core);
+    assert_planned_geometry(
+      plan_slab_geometry(cap, cap_u64 * 3, 1, plenty).unwrap(),
+      WriteMode::Offload,
+      cap,
+      2,
+    );
 
     // Zero workers (R8 inline) caps inline slab to PIECE_BYTES (R9 quantum slice).
-    let r8 = plan_slab_geometry(cap, cap_u64 * 5, 0, plenty).unwrap();
-    assert_eq!(r8.mode, WriteMode::Inline);
-    assert_eq!(r8.slab_bytes, PIECE_BYTES);
-    assert_eq!(r8.max_in_flight, 1);
-    assert_charge_invariant(r8);
+    assert_planned_geometry(
+      plan_slab_geometry(cap, cap_u64 * 5, 0, plenty).unwrap(),
+      WriteMode::Inline,
+      PIECE_BYTES,
+      1,
+    );
 
     // Multi-worker caps at min(workers + 1, total_slabs) and fair share of admittable.
-    let multi = plan_slab_geometry(cap, cap_u64 * 3 + 17, 13, plenty).unwrap();
-    assert_eq!(multi.mode, WriteMode::Offload);
-    assert_eq!(multi.slab_bytes, cap);
-    assert_eq!(multi.max_in_flight, 4);
-    assert_charge_invariant(multi);
+    assert_planned_geometry(
+      plan_slab_geometry(cap, cap_u64 * 3 + 17, 13, plenty).unwrap(),
+      WriteMode::Offload,
+      cap,
+      4,
+    );
 
-    // Fair share: one push claims <= admittable / 2 when half fits >= 1 PIECE_BYTES slab.
-    let shared_room = cap_u64 * 8;
-    let peer_a = plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room).unwrap();
-    assert!(peer_a.total_charge <= shared_room / 2);
-    assert_charge_invariant(peer_a);
-    let peer_b =
-      plan_slab_geometry(cap, cap_u64 * 20, 13, shared_room - peer_a.total_charge).unwrap();
-    assert_eq!(peer_b.mode, WriteMode::Offload);
-    assert_charge_invariant(peer_b);
-
-    // Tight budget shrinks slab_bytes down to a power-of-two PIECE_BYTES multiple.
-    let tight = u64::try_from(PIECE_BYTES * 5).unwrap();
-    let shrunk = plan_slab_geometry(cap, cap_u64 * 4, 8, tight).unwrap();
-    assert_eq!(shrunk.mode, WriteMode::Offload);
-    assert!(shrunk.slab_bytes >= PIECE_BYTES && shrunk.slab_bytes.is_power_of_two());
-    assert!(shrunk.total_charge <= tight);
-    assert_charge_invariant(shrunk);
+    assert_fair_share_geometry(cap, cap_u64);
+    assert_tight_budget_geometry(cap, cap_u64);
 
     // Below one PIECE_BYTES slab returns None so caller falls back cleanly to piecewise `part`.
     assert!(plan_slab_geometry(cap, cap_u64 * 2, 8, 1024).is_none());
