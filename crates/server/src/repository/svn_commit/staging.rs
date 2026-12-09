@@ -4233,16 +4233,21 @@ mod w13_2_d1_staging_tests {
     });
   }
 
-  /// Cancels `staging.prepared()` on a 2-revision batch right after version 2 opens a stage
-  /// (`stage_fetched` at `placed.sequence = 2`), abandons `staging`, asserts zero stage/manifest/
-  /// `charged_bytes` leaks, and verifies a fresh version-1 prepare on the same repo succeeds.
-  async fn assert_mid_hold_cancel_clears_stage(name: &str) {
-    let (repo, green) = subversion(name).await;
+  /// Asserts `held_content`'s `stage_count`, `manifest_count`, and `charged_bytes` equal `before`.
+  fn assert_held_baseline(before: HeldSnapshot) {
+    let now = held_snapshot();
+    assert_eq!(now.stages, before.stages);
+    assert_eq!(now.manifests, before.manifests);
+    assert_eq!(now.charged, before.charged);
+  }
+
+  /// Begins a [`super::Staging`] session on `repo` and stages `revisions` synthetic revisions.
+  async fn begin_synthetic_staging(repo: super::RepositoryId, revisions: u64) -> super::Staging {
     let mut staging = super::Staging::begin(repo)
       .await
       .expect("shard alive")
       .expect("begin staging");
-    for head in 0..2u64 {
+    for head in 0..revisions {
       let deferred = staging
         .stage(synthetic_revision(head), Vec::new())
         .await
@@ -4250,17 +4255,24 @@ mod w13_2_d1_staging_tests {
         .expect("stage revision");
       assert!(deferred.is_none());
     }
+    staging
+  }
 
-    let before = held_snapshot();
-    let step_guard = SliceStepOneGuard::enable();
-    let mut cancelled_mid_v2_stage = false;
-    {
+  /// Polls `staging.prepared()` under single-unit slicing until version 2 opens a stage, drops the
+  /// future mid-await, and returns `(cancelled, drop_large_frees)`.
+  async fn cancel_mid_v2_stage_measuring_drop(
+    staging: &mut super::Staging,
+    before: HeldSnapshot,
+  ) -> (bool, u64) {
+    let _step = SliceStepOneGuard::enable();
+    let mut cancelled = false;
+    let drop_start = {
       let mut fut = core::pin::pin!(staging.prepared());
       core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
         core::task::Poll::Pending => {
           let now = held_snapshot();
           if now.held == before.held.saturating_add(1) && now.stages > before.stages {
-            cancelled_mid_v2_stage = true;
+            cancelled = true;
             return core::task::Poll::Ready(());
           }
           core::task::Poll::Pending
@@ -4268,30 +4280,38 @@ mod w13_2_d1_staging_tests {
         core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
       })
       .await;
-    }
-    drop(step_guard);
+      crate::counting::large_frees()
+    };
+    let drop_frees = crate::counting::large_frees().saturating_sub(drop_start);
+    (cancelled, drop_frees)
+  }
+
+  /// Cancels a 2-revision batch mid-hold on version 2, abandons `staging`, waits for rebuild, and
+  /// asserts zero stage/manifest/`charged_bytes` leaks against the returned pre-cancel snapshot.
+  async fn cancel_mid_v2_and_assert_cleared(repo: super::RepositoryId, name: &str) -> HeldSnapshot {
+    let mut staging = begin_synthetic_staging(repo, 2).await;
+    let before = held_snapshot();
+    let (cancelled_mid_v2_stage, _) =
+      cancel_mid_v2_stage_measuring_drop(&mut staging, before).await;
     on(|state| staging.abandon(state));
     crate::vcs_store::rebuilt(repo).await;
 
-    let after = held_snapshot();
     assert!(
       cancelled_mid_v2_stage,
       "must cancel mid-hold on version 2 after stage_fetched opened stage ({name})"
     );
-    assert_eq!(after.stages, before.stages);
-    assert_eq!(after.manifests, before.manifests);
-    assert_eq!(after.charged, before.charged);
+    assert_held_baseline(before);
+    before
+  }
 
-    let mut fresh = super::Staging::begin(repo)
-      .await
-      .expect("shard alive")
-      .expect("begin fresh staging");
-    let deferred = fresh
-      .stage(synthetic_revision(0), Vec::new())
-      .await
-      .expect("shard alive")
-      .expect("stage fresh rev 1");
-    assert!(deferred.is_none());
+  /// Verifies a fresh version-1 prepare on `repo` succeeds without `StaleStage` and releases back
+  /// to `before`.
+  async fn assert_fresh_v1_prepare_succeeds(
+    repo: super::RepositoryId,
+    green: super::DbVolumeId,
+    before: HeldSnapshot,
+  ) {
+    let mut fresh = begin_synthetic_staging(repo, 1).await;
     let prepared = fresh
       .prepared()
       .await
@@ -4302,10 +4322,16 @@ mod w13_2_d1_staging_tests {
       crate::repository::push::release_prepared(state, green, prepared);
       fresh.abandon(state);
     });
-    let final_snap = held_snapshot();
-    assert_eq!(final_snap.stages, before.stages);
-    assert_eq!(final_snap.manifests, before.manifests);
-    assert_eq!(final_snap.charged, before.charged);
+    assert_held_baseline(before);
+  }
+
+  /// Cancels `staging.prepared()` on a 2-revision batch right after version 2 opens a stage
+  /// (`stage_fetched` at `placed.sequence = 2`), abandons `staging`, asserts zero stage/manifest/
+  /// `charged_bytes` leaks, and verifies a fresh version-1 prepare on the same repo succeeds.
+  async fn assert_mid_hold_cancel_clears_stage(name: &str) {
+    let (repo, green) = subversion(name).await;
+    let before = cancel_mid_v2_and_assert_cleared(repo, name).await;
+    assert_fresh_v1_prepare_succeeds(repo, green, before).await;
   }
 
   /// Refuses `IncrementHold::unit` mid-hold on version 2 via pinched shard budget after
@@ -4360,10 +4386,7 @@ mod w13_2_d1_staging_tests {
     })
     .expect("version-1 hold after refused version-2 stage must succeed without StaleStage");
     on(|state| crate::merge_service::release_refused_increment(state, green, v1_held));
-    let final_snap = held_snapshot();
-    assert_eq!(final_snap.stages, before.stages);
-    assert_eq!(final_snap.manifests, before.manifests);
-    assert_eq!(final_snap.charged, before.charged);
+    assert_held_baseline(before);
   }
 
   /// W13.2-D1 R2 P2: Do: cancel `prepared()` mid-hold on version 2 (both parallel
@@ -4386,14 +4409,6 @@ mod w13_2_d1_staging_tests {
     });
   }
 
-  /// Asserts `held_content`'s `stage_count`, `manifest_count`, and `charged_bytes` equal `before`.
-  fn assert_held_baseline(before: HeldSnapshot) {
-    let now = held_snapshot();
-    assert_eq!(now.stages, before.stages);
-    assert_eq!(now.manifests, before.manifests);
-    assert_eq!(now.charged, before.charged);
-  }
-
   /// Stages `count` wide synthetic revisions (`files` entries each) into `staging`.
   async fn stage_wide_revisions(staging: &mut super::Staging, count: u64, files: usize) {
     for head in 0..count {
@@ -4404,34 +4419,6 @@ mod w13_2_d1_staging_tests {
         .expect("stage wide revision");
       assert!(deferred.is_none());
     }
-  }
-
-  /// Polls `staging.prepared()` under single-unit slicing until version 2 opens a stage inside
-  /// `hold_one_encoded`, drops the future mid-await, and returns `(cancelled, drop_large_frees)`.
-  async fn cancel_mid_v2_stage_measuring_drop(
-    staging: &mut super::Staging,
-    before: HeldSnapshot,
-  ) -> (bool, u64) {
-    let _step = SliceStepOneGuard::enable();
-    let mut cancelled = false;
-    let drop_start = {
-      let mut fut = core::pin::pin!(staging.prepared());
-      core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
-        core::task::Poll::Pending => {
-          let now = held_snapshot();
-          if now.held == before.held.saturating_add(1) && now.stages > before.stages {
-            cancelled = true;
-            return core::task::Poll::Ready(());
-          }
-          core::task::Poll::Pending
-        }
-        core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
-      })
-      .await;
-      crate::counting::large_frees()
-    };
-    let drop_frees = crate::counting::large_frees().saturating_sub(drop_start);
-    (cancelled, drop_frees)
   }
 
   /// W13.2-D1 R3 P3 #1: Do: stage 2 wide revisions (`2_500` files each) and cancel
@@ -4509,18 +4496,7 @@ mod w13_2_d1_staging_tests {
     revisions: u64,
     expected_stages: usize,
   ) {
-    let mut staging = super::Staging::begin(repo)
-      .await
-      .expect("shard alive")
-      .expect("begin staging");
-    for head in 0..revisions {
-      let deferred = staging
-        .stage(synthetic_revision(head), Vec::new())
-        .await
-        .expect("shard alive")
-        .expect("stage revision");
-      assert!(deferred.is_none());
-    }
+    let mut staging = begin_synthetic_staging(repo, revisions).await;
     let result = staging.prepared().await.expect("shard alive");
     assert_eq!(
       result.err(),
