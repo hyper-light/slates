@@ -4123,27 +4123,36 @@ mod w13_7_stress_tests {
   }
 
   fn assert_hostile_wire_trailer_cases() {
-    assert!(decode_canonical_wire_trailer(&[]).is_empty());
-    assert!(decode_canonical_wire_trailer(b"BAD!").is_empty());
-    // Zero entries or count > 4 rejected fail-closed.
-    assert!(decode_canonical_wire_trailer(b"SLWR\x00").is_empty());
-    assert!(decode_canonical_wire_trailer(b"SLWR\x05").is_empty());
-    // Claim 1 entry of length u32::MAX with zero trailing bytes.
-    assert!(decode_canonical_wire_trailer(b"SLWR\x01\x00\xff\xff\xff\xff").is_empty());
-    // Unknown kind byte 0xFE fails closed even when paired with a valid entry.
-    assert!(decode_canonical_wire_trailer(b"SLWR\x01\xfe\x02\x00\x00\x00ok").is_empty());
-    assert!(
-      decode_canonical_wire_trailer(b"SLWR\x02\x00\x02\x00\x00\x00ok\xfe\x02\x00\x00\x00no")
-        .is_empty()
-    );
-    // Duplicate kind byte fails closed.
-    assert!(
-      decode_canonical_wire_trailer(b"SLWR\x02\x00\x02\x00\x00\x00ok\x00\x02\x00\x00\x00ok")
-        .is_empty()
-    );
-    // Trailing garbage byte past final entry fails closed.
-    assert!(decode_canonical_wire_trailer(b"SLWR\x01\x00\x02\x00\x00\x00ok\xff").is_empty());
-    // Clean single canonical entry decodes.
+    /// Hostile canonical wire trailer frames that must fail closed to an empty table.
+    const REJECTED_CASES: &[(&str, &[u8])] = &[
+      ("empty input", &[]),
+      ("invalid magic", b"BAD!"),
+      ("zero entry count", b"SLWR\x00"),
+      ("entry count exceeding max", b"SLWR\x05"),
+      (
+        "u32::MAX entry length without body",
+        b"SLWR\x01\x00\xff\xff\xff\xff",
+      ),
+      ("unknown kind byte 0xFE", b"SLWR\x01\xfe\x02\x00\x00\x00ok"),
+      (
+        "unknown kind byte paired with valid entry",
+        b"SLWR\x02\x00\x02\x00\x00\x00ok\xfe\x02\x00\x00\x00no",
+      ),
+      (
+        "duplicate kind byte",
+        b"SLWR\x02\x00\x02\x00\x00\x00ok\x00\x02\x00\x00\x00ok",
+      ),
+      (
+        "trailing garbage byte",
+        b"SLWR\x01\x00\x02\x00\x00\x00ok\xff",
+      ),
+    ];
+    for &(label, raw) in REJECTED_CASES {
+      assert!(
+        decode_canonical_wire_trailer(raw).is_empty(),
+        "hostile wire trailer ({label}) must fail closed"
+      );
+    }
     assert_eq!(
       decode_canonical_wire_trailer(b"SLWR\x01\x00\x02\x00\x00\x00ok").len(),
       1
