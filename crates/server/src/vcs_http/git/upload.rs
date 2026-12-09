@@ -2166,9 +2166,36 @@ mod tests {
     req
   }
 
-  /// W12-D R4 P4 #1: `Upload::teaches_link()` on the owner shard (`CachedReply::None`) must
-  /// return `false` for non-fetch v2 commands (`ls-refs`, `object-info`) and `true` for `fetch`,
-  /// even after `release_request_buffer` clears `self.request` at end-of-reply.
+  fn ready<F: std::future::Future>(future: F) -> F::Output {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut context) {
+      std::task::Poll::Ready(value) => value,
+      std::task::Poll::Pending => panic!("MockLender upload steps answer synchronously"),
+    }
+  }
+
+  /// Drives `ex` through real `Exchange::body` + `Exchange::body_end` request intake/latching and
+  /// drains `Exchange::reply` so `finish_live_reply` releases `ex.request`, returning
+  /// `(teaches_before_reply, teaches_after_reply)`.
+  fn drive_owner_post_and_reply(ex: &mut Upload<MockLender>, req: &[u8]) -> (bool, bool) {
+    ready(Exchange::body(ex, req)).unwrap();
+    ready(Exchange::body_end(ex, ClientGone::never())).unwrap();
+    assert!(ex.answer.is_some(), "body_end must produce a live answer");
+    assert!(!ex.request.is_empty(), "request retained until reply ends");
+    let before = ex.teaches_link();
+    let mut out = Vec::new();
+    while ready(Exchange::reply(ex, &mut out, ClientGone::never())).unwrap() {}
+    assert!(
+      ex.request.is_empty(),
+      "finish_live_reply must release request buffer at end of reply"
+    );
+    (before, ex.teaches_link())
+  }
+
+  /// W12-D R4 P4 #1 + R5 P4 #2: driving `Upload` through real `Exchange::body`,
+  /// `Exchange::body_end`, and `Exchange::reply` on the owner shard (`CachedReply::None`) must
+  /// latch `teaches_link() == false` for non-fetch v2 commands (`ls-refs`, `object-info`) and
+  /// `true` for `fetch`, both before and after `finish_live_reply` clears `self.request`.
   #[test]
   fn teaches_link_gates_owner_cached_none_on_fetch_even_after_request_cleared() {
     let repo = dummy_repo();
@@ -2188,15 +2215,6 @@ mod tests {
       ns: 100_000,
       waited: true,
     };
-    let make_answer = |req: &[u8]| {
-      let mut lender = MockLender::new(true);
-      lender
-        .lend((repo.id, &owner), |served, packs| {
-          let mut adm = Admission::new(1 << 20);
-          upload::serve_in_turns(served, Version::V2, Asked::Request(req), packs, &mut adm)
-        })
-        .unwrap()
-    };
 
     for non_fetch in [
       b"command=ls-refs\n".as_slice(),
@@ -2205,13 +2223,11 @@ mod tests {
       let req = pkt_command(non_fetch);
       let mut services = UploadServices::new(MockLender::new(true), 256 << 10, 5_000_000_000);
       let mut ex = services.start(&start).unwrap();
-      ex.request = req.clone();
-      ex.is_fetch = fetches(ex.version, &ex.request);
-      ex.answer = Some(make_answer(&req));
-      assert!(!ex.teaches_link(), "owner non-fetch must not teach link");
-      // Simulate end-of-reply clearing `self.request` before final TCP write completion.
-      release_request_buffer(&mut ex.lender, &mut ex.request, &mut ex.charged_request);
-      assert!(!ex.teaches_link(), "cleared request must remain non-fetch");
+      assert_eq!(
+        drive_owner_post_and_reply(&mut ex, &req),
+        (false, false),
+        "owner non-fetch must not teach link before or after finish_live_reply"
+      );
       Exchange::sent(&mut ex, waited);
       assert!(ex.lender.local_taught.is_empty());
     }
@@ -2219,14 +2235,10 @@ mod tests {
     let fetch_req = pkt_command(b"command=fetch\n");
     let mut services = UploadServices::new(MockLender::new(true), 256 << 10, 5_000_000_000);
     let mut ex = services.start(&start).unwrap();
-    ex.request = fetch_req.clone();
-    ex.is_fetch = fetches(ex.version, &ex.request);
-    ex.answer = Some(make_answer(&fetch_req));
-    assert!(ex.teaches_link(), "owner fetch must teach link");
-    release_request_buffer(&mut ex.lender, &mut ex.request, &mut ex.charged_request);
-    assert!(
-      ex.teaches_link(),
-      "owner fetch stays fetch after request cleared"
+    assert_eq!(
+      drive_owner_post_and_reply(&mut ex, &fetch_req),
+      (true, true),
+      "owner fetch must teach link before and after finish_live_reply"
     );
     Exchange::sent(&mut ex, waited);
     assert_eq!(ex.lender.local_taught, vec![(100_000, 2 << 20)]);

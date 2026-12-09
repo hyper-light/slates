@@ -940,7 +940,7 @@ fn deflate_object_into(
   out.clear();
   let want = piece.len().saturating_add(1);
   if out.capacity() < want {
-    out.reserve(want.saturating_sub(out.capacity()));
+    out.reserve(want);
   }
   deflate_more_into(compress, piece, true, out)?;
   Ok(out.len())
@@ -1615,5 +1615,168 @@ mod w12d_sampling_tests {
     assert_eq!(encoder.sampler_bytes(), 0, "sampler cleared on completion");
     assert_sixteen_k_matches_full_reference(slow_wan, chosen, learning.levels);
     assert_sixteen_k_mid_trial_abort_cleans_up(slow_wan);
+  }
+
+  /// Drives `Encoder::step` to completion on one blob and counts how many steps entered
+  /// `PutStage::Sample`.
+  fn step_blob_and_count_sample_steps(
+    encoder: &mut Encoder,
+    learning: &mut Learning<'_>,
+    bytes: Vec<u8>,
+  ) -> u32 {
+    let obj = ToEncode {
+      id: crate::object_name::name_of(crate::object_name::ObjectFormat::Sha1, Kind::Blob, &bytes)
+        .unwrap(),
+      position: 0,
+      kind: Kind::Blob,
+      bytes,
+      named: None,
+    };
+    let mut putting = encoder.begin(obj, PACK_HEADER_LEN, learning);
+    let mut clock = StillClock;
+    let mut sample_steps = 0u32;
+    loop {
+      if putting.sampling() {
+        sample_steps = sample_steps.saturating_add(1);
+      }
+      let mut budget = SampleBudget::start(&mut clock, u64::MAX);
+      let put = encoder
+        .step(
+          &mut putting,
+          learning,
+          (DEFLATE_PIECE, DEFLATE_WINDOW_BYTES),
+          &mut budget,
+        )
+        .expect("step");
+      if matches!(put, Put::Done(_, _)) {
+        return sample_steps;
+      }
+    }
+  }
+
+  /// W12-D shallow-clone lazy-level skip: on `fast_loopback` where stored level `0` algebraically
+  /// dominates every compressed level `1..LEVELS`, `run_cooperative_sample` and `Encoder::step`
+  /// return level `0` with zero sampling (`steps == 0`, `sampler_bytes == 0`,
+  /// `sampled_count == 0`, `has_kind == false`), leaving `Levels` unsampled so a later `slow_wan`
+  /// client on the exact same `Levels` still aggregates 32 KiB, runs all `LEVELS` trials, and
+  /// picks a compressed level `> 0`, while re-querying `fast_loopback` still returns `Some(0)`.
+  #[test]
+  fn fast_loopback_skips_level_sampling_and_later_slow_wan_still_samples_all_levels() {
+    let fast_loopback = Exchange {
+      ns: 1,
+      bytes: 10,
+      rates: TEST_RATES,
+    };
+    let slow_wan = Exchange {
+      ns: 1_000,
+      bytes: 1,
+      rates: TEST_RATES,
+    };
+    let source = sample_source_bytes();
+    assert!(source.len() > DEFLATE_WINDOW_BYTES);
+
+    let mut window = Window::default();
+    let mut levels = Levels::default();
+    let mut encoder = Encoder::new(true);
+    let mut learning = Learning {
+      window: &mut window,
+      levels: &mut levels,
+      depth: 0,
+      exchange: fast_loopback,
+    };
+    let (chosen_fast, fast_steps) =
+      run_cooperative_sample(&mut encoder, Kind::Blob, &source, &mut learning);
+    assert_eq!(
+      (
+        chosen_fast,
+        fast_steps,
+        encoder.sampler_bytes(),
+        learning.levels.sampled_count(Kind::Blob),
+        learning.levels.has_kind(Kind::Blob),
+      ),
+      (0, 0, 0, 0, false),
+      "fast_loopback must return level 0 with zero sampling"
+    );
+    let step_samples =
+      step_blob_and_count_sample_steps(&mut encoder, &mut learning, source.clone());
+    assert_eq!(
+      (
+        step_samples,
+        encoder.sampler_bytes(),
+        learning.levels.sampled_count(Kind::Blob),
+        learning.levels.has_kind(Kind::Blob),
+      ),
+      (0, 0, 0, false),
+      "Encoder::step on fast_loopback must never enter PutStage::Sample"
+    );
+
+    learning.exchange = slow_wan;
+    let (chosen_wan, wan_steps) =
+      run_cooperative_sample(&mut encoder, Kind::Blob, &source, &mut learning);
+    assert_eq!(
+      (
+        wan_steps,
+        encoder.sampler_bytes(),
+        learning.levels.sampled_count(Kind::Blob),
+        learning.levels.has_kind(Kind::Blob),
+      ),
+      (LEVELS, 0, LEVELS, true),
+      "later slow_wan on the same Levels must sample all {LEVELS} levels"
+    );
+    assert!(
+      chosen_wan > 0,
+      "slow_wan on compressible source must select compressed level > 0 (got {chosen_wan})"
+    );
+    assert_eq!(
+      learning.levels.level(Kind::Blob, fast_loopback),
+      Some(0),
+      "fast_loopback still selects level 0 after slow_wan populates Levels"
+    );
+  }
+
+  /// W12-D R5 P4 #1: `deflate_object_into` must reserve `want = piece.len() + 1` after
+  /// `out.clear()` when pre-existing `out.capacity()` is smaller than `want` (including when
+  /// `want - capacity <= capacity`, where subtracting `capacity` made `Vec::reserve` a no-op),
+  /// and emit valid zlib streams that inflate back to the exact input bytes.
+  #[test]
+  fn deflate_object_into_grows_preexisting_smaller_capacity_to_want() {
+    use std::io::Read as _;
+
+    let inflate = |bytes: &[u8]| {
+      let mut out = Vec::new();
+      flate2::read::ZlibDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .expect("inflate");
+      out
+    };
+    let mut deflater = super::super::deflaters::deflater(6);
+    let compress = deflater.state().expect("deflater");
+    let mut out = Vec::with_capacity(64);
+    assert_eq!(out.capacity(), 64);
+
+    let first = vec![b'a'; 100];
+    let want_first = first.len().saturating_add(1);
+    let len_first = deflate_object_into(compress, &first, &mut out).expect("deflate first");
+    assert_eq!(len_first, out.len());
+    assert!(
+      out.capacity() >= want_first,
+      "out.capacity() {} must be >= want {want_first}",
+      out.capacity()
+    );
+    assert_eq!(inflate(&out), first);
+
+    compress.reset();
+    let prior_cap = out.capacity();
+    let second_len = prior_cap.saturating_add(prior_cap / 2).max(180);
+    let second = vec![b'b'; second_len];
+    let want_second = second.len().saturating_add(1);
+    let len_second = deflate_object_into(compress, &second, &mut out).expect("deflate second");
+    assert_eq!(len_second, out.len());
+    assert!(
+      out.capacity() >= want_second,
+      "out.capacity() {} must grow to >= want {want_second} from prior_cap {prior_cap}",
+      out.capacity()
+    );
+    assert_eq!(inflate(&out), second);
   }
 }

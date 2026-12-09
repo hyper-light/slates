@@ -12,13 +12,17 @@
 //!   cost a delta search for every pair of its objects.
 //! - **The level** ([`Levels`]): for each kind of object and each level zlib defines, the bytes
 //!   in, the bytes out and the time, summed over sampled objects; the level is the one whose
-//!   saved bytes most outweigh its time at the exchange (§4.11's cost model). A kind's levels are
-//!   sampled once, after [`LevelSampler`](super::fragment::LevelSampler) aggregates per-object
-//!   samples of that kind up to one deflate window (and each trial is clamped to the content store's
-//!   window) — deflating provisionally from [`Rates`] beforehand so a single tiny or incompressible
-//!   object cannot lock in a biased level — and each sample's time is the owner's measured rate
-//!   ([`Rates`]), never a clock's, so the level is one function of the bytes and the machine's
-//!   rates (main's ruling, 2026-11-20).
+//!   saved bytes most outweigh its time at the exchange (§4.11's cost model). When stored level `0`
+//!   already dominates every compressed level `1..LEVELS` algebraically even at 100% compression
+//!   ([`Exchange::any_compressed_level_can_beat_stored`] is `false`), [`Levels::level`] returns
+//!   `Some(0)` directly without sampling, leaving `Levels` untouched for any slower link later.
+//!   Otherwise a kind's levels are sampled once, after
+//!   [`LevelSampler`](super::fragment::LevelSampler) aggregates per-object samples of that kind up
+//!   to one deflate window (and each trial is clamped to the content store's window) — deflating
+//!   provisionally from [`Rates`] beforehand so a single tiny or incompressible object cannot lock
+//!   in a biased level — and each sample's time is the owner's measured rate ([`Rates`]), never a
+//!   clock's, so the level is one function of the bytes and the machine's rates (main's ruling,
+//!   2026-11-20).
 //! - **The depth** ([`Depth`]): the deepest delta chain a push's pack carried, as the
 //!   deployment's own git clients chose it (their `pack.depth`), at most git's own limit; before
 //!   any push carried a delta, the encoder makes none.
@@ -225,6 +229,32 @@ impl Exchange {
     let worth = i128::from(saved).saturating_mul(i128::from(self.ns));
     worth.saturating_sub(i128::from(ns).saturating_mul(i128::from(self.bytes)))
   }
+
+  /// Whether zlib `level` could ever beat stored level `0` at this exchange even under ideal 100%
+  /// compression (`output == 0`, saving all [`KIB`] bytes):
+  /// `self.net(KIB, deflate_ns_per_kib[level]) > self.net(0, deflate_ns_per_kib[0])`.
+  /// Level `0` always returns `true`; levels outside `0..LEVELS` return `false`.
+  pub fn level_can_beat_stored(&self, level: u32) -> bool {
+    if level == 0 {
+      return true;
+    }
+    let Some(level_ns) = usize::try_from(level)
+      .ok()
+      .and_then(|idx| self.rates.deflate_ns_per_kib.get(idx))
+      .copied()
+    else {
+      return false;
+    };
+    let stored_ns = self.rates.deflate_ns_per_kib.first().copied().unwrap_or(0);
+    self.net(KIB, level_ns) > self.net(0, stored_ns)
+  }
+
+  /// Whether any compressed zlib level in `1..LEVELS` can algebraically beat stored level `0` at
+  /// this exchange. When `false`, level `0` strictly dominates every compressed level for all
+  /// possible inputs, so [`Levels::level`] returns `Some(0)` without running sampler trials.
+  pub fn any_compressed_level_can_beat_stored(&self) -> bool {
+    (1..LEVELS).any(|level| self.level_can_beat_stored(level))
+  }
 }
 
 /// The delta window (module docs).
@@ -276,11 +306,17 @@ pub struct Levels {
 }
 
 impl Levels {
-  /// The level for `kind` at the exchange, or `None` while one of its levels is unmeasured.
+  /// The level for `kind` at the exchange, or `None` while one of its levels is unmeasured and at
+  /// least one compressed level could algebraically beat stored level `0`. When every compressed
+  /// level `1..LEVELS` is already dominated by stored level `0`
+  /// (`!exchange.any_compressed_level_can_beat_stored()`), returns `Some(0)` without sampling and
+  /// without mutating `self`, so a later slower link still samples all `0..LEVELS`.
   pub fn level(&self, kind: Kind, exchange: Exchange) -> Option<u32> {
     let mut best: Option<(i128, u32)> = None;
     for level in 0..LEVELS {
-      let (input, output, ns) = *self.samples.get(&(kind.pack_number(), level))?;
+      let Some(&(input, output, ns)) = self.samples.get(&(kind.pack_number(), level)) else {
+        return (!exchange.any_compressed_level_can_beat_stored()).then_some(0);
+      };
       let net = exchange.net(input.saturating_sub(output), ns);
       if best.is_none_or(|(value, _)| net > value) {
         best = Some((net, level));
@@ -298,6 +334,9 @@ impl Levels {
   /// Copies sampled level statistics from `from` for any object kind not yet sampled in `self`,
   /// keeping the repository's once-per-kind learning rule intact across concurrent fetches.
   pub fn merge_missing(&mut self, from: &Levels) {
+    if from.samples.is_empty() {
+      return;
+    }
     for kind in [Kind::Commit, Kind::Tree, Kind::Blob, Kind::Tag] {
       if self.has_kind(kind) || !from.has_kind(kind) {
         continue;
@@ -388,5 +427,87 @@ impl Rebuild {
   /// The rent paid since the last rebuild.
   pub fn rent_ns(&self) -> u64 {
     self.rent_ns
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const SAMPLE_RATES: Rates = Rates {
+    deflate_ns_per_kib: [
+      2_000, 8_000, 9_000, 11_000, 14_000, 17_000, 20_000, 26_000, 40_000, 60_000,
+    ],
+    deflate_saved_per_mille: [0, 520, 540, 560, 580, 590, 600, 605, 608, 610],
+    search_ns_per_kib: 4_000,
+  };
+
+  fn assert_stored_dominance_zero_and_cold_cases() {
+    let zero_rates = Exchange {
+      ns: 1,
+      bytes: 10,
+      rates: Rates {
+        deflate_ns_per_kib: [0; LEVELS_USIZE],
+        deflate_saved_per_mille: [0; LEVELS_USIZE],
+        search_ns_per_kib: 0,
+      },
+    };
+    let zero_ns = Exchange {
+      ns: 0,
+      bytes: 1,
+      rates: SAMPLE_RATES,
+    };
+    let cold = Exchange::cold(SAMPLE_RATES);
+    assert_eq!(
+      (
+        zero_rates.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, zero_rates),
+        zero_ns.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, zero_ns),
+        cold.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, cold),
+      ),
+      (true, None, false, Some(0), true, None)
+    );
+  }
+
+  /// W12-D algebraic stored-dominance edge cases: level 0 always beats itself, out-of-range
+  /// levels are false, zero-cost rates with `ns > 0` sample all levels, `ns == 0` skips sampling,
+  /// `Exchange::cold` samples, fast loopback skips, and exact break-even ties keep stored level 0.
+  #[test]
+  fn stored_dominance_algebra_handles_boundaries_and_zero_cases() {
+    let fast_loopback = Exchange {
+      ns: 1,
+      bytes: 10,
+      rates: SAMPLE_RATES,
+    };
+    // Exact break-even for level 1: (8_000 - 2_000) * 1024 == 1024 * 6_000 -> tie stays stored.
+    let tie = Exchange {
+      ns: 6_000,
+      bytes: KIB,
+      rates: SAMPLE_RATES,
+    };
+    let strictly_above = Exchange { ns: 6_001, ..tie };
+    assert_eq!(
+      (
+        fast_loopback.level_can_beat_stored(0),
+        fast_loopback.level_can_beat_stored(LEVELS),
+        fast_loopback.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, fast_loopback),
+      ),
+      (true, false, false, Some(0))
+    );
+    assert_eq!(
+      (
+        tie.level_can_beat_stored(1),
+        tie.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, tie),
+        strictly_above.level_can_beat_stored(1),
+        strictly_above.any_compressed_level_can_beat_stored(),
+        Levels::default().level(Kind::Blob, strictly_above),
+      ),
+      (false, false, Some(0), true, true, None)
+    );
+    assert_stored_dominance_zero_and_cold_cases();
   }
 }
