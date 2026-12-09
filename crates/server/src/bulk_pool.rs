@@ -328,14 +328,45 @@ pub(crate) fn derived_waiters(
   )
 }
 
+/// Derived: number of disjoint `BulkPool` roles concurrently needed by pipelined VCS intake (`1`
+/// dedicated streaming inflate helper + `1` parallel batch compute pool for SHA-1DC and delta-forest
+/// callbacks), capping concurrent dedicated reservations at `live_workers / BULK_POOL_ROLES` when
+/// `live_workers >= 2` so at least half of live helpers always stay available for batch callbacks
+/// under concurrent pushes (R3).
+const BULK_POOL_ROLES: usize = 2;
+
+/// Pure derivation of the maximum concurrent dedicated helpers reservable from `live_workers`:
+/// `live_workers` when `<= 1` (single-helper degenerate pool, R8) and
+/// `live_workers / BULK_POOL_ROLES` when `live_workers >= 2`, reserving at least
+/// `live_workers - cap >= 1` live helpers strictly for batch callbacks.
+pub(crate) fn max_dedicated_workers(live_workers: usize) -> usize {
+  if live_workers <= 1 {
+    live_workers
+  } else {
+    live_workers.checked_div(BULK_POOL_ROLES).unwrap_or(0)
+  }
+}
+
+/// Opaque handle allowing a [`BulkCallback`] RAII guard to mark its helper worker stopping on
+/// panic unwind BEFORE emitting its `Aborted` reply (matching `DispatchedJob::drop`).
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerStopToken(SlotToken);
+
+impl WorkerStopToken {
+  /// Marks the executing helper worker stopping so shards immediately stop dispatching to it.
+  pub(crate) fn mark_stopping(self) {
+    self.0.mark_stopping();
+  }
+}
+
 /// Type-erased unit of work passed to a parked helper thread (`Some((worker_idx, token))` when
 /// executed on helper `worker_idx`, `None` when executed inline on fallback).
 type BoxedJob = Box<dyn FnOnce(Option<(usize, SlotToken)>) + Send + 'static>;
 
-/// Type-erased callback dispatched to a parked helper thread with its `worker_idx` (used by
-/// streaming multi-worker schedulers like `GitVerifyPool` that bring their own shared completion
-/// channel without `Arc` or locks; R2).
-pub(crate) type BulkCallback = Box<dyn FnOnce(usize) + Send + 'static>;
+/// Type-erased callback dispatched to a parked helper thread with its `worker_idx` and
+/// [`WorkerStopToken`] (used by streaming multi-worker schedulers like `GitVerifyPool` and
+/// `DeltaForestPool` that bring their own shared completion channel without `Arc` or locks; R2).
+pub(crate) type BulkCallback = Box<dyn FnOnce(usize, WorkerStopToken) + Send + 'static>;
 
 /// Message carried over one helper thread's bounded inbox channel.
 enum BulkMsg {
@@ -588,7 +619,11 @@ fn worker_loop(mut inbox: ChannelReceiver<BulkMsg>, worker_idx: usize, token: Sl
   while let Ok(msg) = inbox.blocking_recv() {
     match msg {
       BulkMsg::Run(job) => job(Some((worker_idx, token))),
-      BulkMsg::Callback(job) => job(worker_idx),
+      BulkMsg::Callback(job) => {
+        let mut panic_stop = WorkerPanicGuard(Some(token));
+        job(worker_idx, WorkerStopToken(token));
+        panic_stop.disarm();
+      }
       BulkMsg::Dedicated { job, guard } => {
         let _guard = guard;
         let mut panic_stop = WorkerPanicGuard(Some(token));
@@ -1871,17 +1906,19 @@ impl DedicatedWorker {
 }
 
 /// Non-blockingly reserves one idle, uncontended parked helper worker for exclusive streaming
-/// execution (e.g., `W12-B1`'s raw pack inflate). Returns `None` on `workers == 0`, absent TLS,
-/// off-shard calls, or when every worker is currently reserved or has active batch senders,
-/// allowing the caller to run inline without ever allocating streaming channels or deadlocking.
+/// execution (e.g., `W12-B1`'s raw pack inflate), enforcing [`max_dedicated_workers`] by reserving
+/// the lowest `live - cap` live helper slots strictly for batch callbacks so concurrent pushes
+/// never starve batch verification or delta workers. Returns `None` on `workers == 0`, absent TLS,
+/// off-shard calls, or when every eligible dedicated slot is reserved or has active batch senders.
 pub(crate) fn try_reserve_dedicated() -> Option<DedicatedWorker> {
   current_shard()?;
   END.with(|slot| {
     let slot = slot.try_borrow().ok()?;
     let end = slot.as_ref()?;
+    let eligible = dedicated_eligible_tail(&end.endpoints);
     // Prefer claiming from the highest index downward so dedicated helpers sit opposite
     // round-robin batch startup at index 0.
-    for ep in end.endpoints.iter().rev() {
+    for ep in eligible.iter().rev() {
       if let Some(guard) = ep.token.try_claim_dedicated() {
         return Some(DedicatedWorker {
           endpoint: ep.clone(),
@@ -1891,6 +1928,27 @@ pub(crate) fn try_reserve_dedicated() -> Option<DedicatedWorker> {
     }
     None
   })
+}
+
+/// Returns the suffix of `endpoints` eligible for dedicated reservation after reserving the lowest
+/// `live - max_dedicated_workers(live)` live workers strictly for batch callbacks.
+fn dedicated_eligible_tail(endpoints: &[WorkerEndpoint]) -> &[WorkerEndpoint] {
+  let live = endpoints.iter().filter(|ep| ep.token.is_live()).count();
+  let cap = max_dedicated_workers(live);
+  if cap == 0 {
+    return &[];
+  }
+  let batch_reserve = live.saturating_sub(cap);
+  let mut seen_live = 0usize;
+  for (idx, ep) in endpoints.iter().enumerate() {
+    if ep.token.is_live() {
+      if seen_live >= batch_reserve {
+        return endpoints.get(idx..).unwrap_or_default();
+      }
+      seen_live = seen_live.saturating_add(1);
+    }
+  }
+  &[]
 }
 
 /// Reserves one exclusive parked helper and spawns `job` on it, or returns `Err(job)` cleanly if
@@ -1906,30 +1964,41 @@ where
   worker.spawn(job).await
 }
 
-/// Number of helper worker slots installed on this shard when running inside `slates-rt` with at
-/// least one batch-available worker (`0` off-shard, when `workers == 0`, or when all helpers are
-/// exclusively dedicated).
+/// Total helper worker slots installed on this shard when running inside `slates-rt` with at least
+/// one live (non-stopping) worker (`0` off-shard or when `workers == 0` / all stopped). Sized from
+/// installed live endpoints rather than transient `is_batch_available()`, because
+/// [`has_eligible_worker`] and [`try_dispatch_callback`] re-check `is_batch_available()`
+/// dynamically per dispatch as dedicated helpers release.
 pub(crate) fn batch_worker_slots() -> usize {
-  active_shard_endpoints()
+  if current_shard().is_none() {
+    return 0;
+  }
+  END.with(|slot| {
+    slot.try_borrow().ok().map_or(0, |slot| {
+      slot.as_ref().map_or(0, |end| {
+        if end.endpoints.iter().any(|ep| ep.token.is_live()) {
+          end.endpoints.len()
+        } else {
+          0
+        }
+      })
+    })
+  })
 }
 
 /// Non-blockingly dispatches `job` onto an idle, unreserved parked helper worker (preferring
-/// `preferred`, skipping indices marked busy in `skip_busy`). Returns `Ok(worker_idx)` when
-/// enqueued onto that worker's bounded inbox, or `Err(job)` returning the exact closure intact if
-/// no eligible helper is available or every eligible inbox is full (R2, R8).
+/// `preferred`, skipping indices marked busy in `skip_busy`). Returns `Some(worker_idx)` when
+/// enqueued onto that worker's bounded inbox, or `None` (dropping `job` so any RAII callback guard
+/// reports `Aborted`) if no eligible helper is available or every eligible inbox is full (R2, R8).
 pub(crate) fn try_dispatch_callback(
   preferred: Option<usize>,
   skip_busy: &[bool],
   job: BulkCallback,
-) -> Result<usize, BulkCallback> {
+) -> Option<usize> {
   if current_shard().is_none() || !has_eligible_worker(skip_busy) {
-    return Err(job);
+    return None;
   }
-  match try_dispatch_msg(preferred, skip_busy, BulkMsg::Callback(job)) {
-    Ok(worker_idx) => Ok(worker_idx),
-    Err(BulkMsg::Callback(job)) => Err(job),
-    Err(BulkMsg::Run(_) | BulkMsg::Dedicated { .. } | BulkMsg::Stop) => Err(Box::new(|_| {})),
-  }
+  try_dispatch_msg(preferred, skip_busy, BulkMsg::Callback(job)).ok()
 }
 
 /// Records shard-local non-vacuity counters for a completed external streaming batch dispatched
@@ -2647,10 +2716,9 @@ mod tests {
       drop(stream_tx);
       let sum = dedicated.join().await.expect("dedicated helper returned");
 
-      // Releasing the dedicated helper makes all 3 workers reservable again.
-      let r0 = try_reserve_dedicated().expect("worker 0 available after release");
-      let r1 = try_reserve_dedicated().expect("worker 1 available after release");
-      let r2 = loop {
+      // Releasing the dedicated helper allows reclaiming up to `max_dedicated_workers(3) == 1`
+      // dedicated slot while keeping the remaining 2 workers strictly available for batch work.
+      let r0 = loop {
         if let Some(worker) = try_reserve_dedicated() {
           break worker;
         }
@@ -2658,9 +2726,11 @@ mod tests {
       };
       assert!(
         try_reserve_dedicated().is_none(),
-        "all 3 workers accounted for"
+        "dedicated cap must reserve batch workers against concurrent dedicated starvation"
       );
-      drop((r0, r1, r2));
+      let while_capped = run_batch((0u64..8).collect(), |v| v * 3).await;
+      assert_eq!(while_capped, (0u64..8).map(|v| v * 3).collect::<Vec<_>>());
+      drop(r0);
 
       (batch, sum, counts())
     });
@@ -3180,37 +3250,57 @@ mod tests {
       "logical CPUs in budget outside spinning shards"
     );
 
-    let workers = derived!(2, "2 helpers both reserved dedicated", ["test"]);
+    // (a) Single-worker pool: dedicating the sole worker triggers clean direct inline fallback
+    // (`inline_items == 16, offloaded_items == 0`).
+    let single_workers = derived!(1, "1 helper reserved dedicated", ["test"]);
     let waiters = derived!(32, "test waiters", ["test"]);
-    let mut pool = BulkPool::start_with(workers, waiters);
-
-    let (batch_out, sum0, sum1, observed) = run_on_runtime(1, 32, &pool, async move {
+    let mut single_pool = BulkPool::start_with(single_workers, waiters);
+    let (batch_out, sum0, observed) = run_on_runtime(1, 32, &single_pool, async move {
       let (tx0, rx0) = mpsc::sync_channel::<u64>(1);
-      let (tx1, rx1) = mpsc::sync_channel::<u64>(1);
       let d0 = spawn_dedicated(move || rx0.recv().unwrap_or(0))
         .await
         .ok()
-        .expect("dedicated 0");
-      let d1 = spawn_dedicated(move || rx1.recv().unwrap_or(0))
-        .await
-        .ok()
-        .expect("dedicated 1");
+        .expect("dedicated 0 on 1-worker pool");
 
-      // All workers are dedicated: `run_batch` must run inline cleanly without deadlocking.
+      // Sole worker is dedicated: `run_batch` must run inline cleanly without deadlocking.
       let batch = run_batch((0u64..16).collect(), |v| v * 9 + 1).await;
       let after_batch = counts();
 
       tx0.send(11).expect("feed d0");
-      tx1.send(22).expect("feed d1");
       let s0 = d0.join().await.expect("d0 joined");
-      let s1 = d1.join().await.expect("d1 joined");
-      (batch, s0, s1, after_batch)
+      (batch, s0, after_batch)
     });
-
     assert_eq!(batch_out, (0u64..16).map(|v| v * 9 + 1).collect::<Vec<_>>());
-    assert_eq!((sum0, sum1), (11, 22));
+    assert_eq!(sum0, 11);
     assert_eq!((observed.inline_items, observed.offloaded_items), (16, 0));
-    pool.stop();
+    single_pool.stop();
+
+    // (b) Multi-worker pool (2 helpers): dedicated cap (`max_dedicated_workers(2) == 1`) reserves
+    // worker 0 strictly for batch callbacks so a 2nd dedicated reservation is refused and
+    // `run_batch` still offloads cleanly without starvation.
+    let two_workers = derived!(2, "2 helpers with dedicated cap 1", ["test"]);
+    let mut two_pool = BulkPool::start_with(two_workers, waiters);
+    let (batch2, sum1, second_refused, obs2) = run_on_runtime(1, 32, &two_pool, async move {
+      let (tx0, rx0) = mpsc::sync_channel::<u64>(1);
+      let d0 = spawn_dedicated(move || rx0.recv().unwrap_or(0))
+        .await
+        .ok()
+        .expect("dedicated 0 on 2-worker pool");
+      let refused = spawn_dedicated(|| 0u64).await.is_err();
+      let batch = run_batch((0u64..16).collect(), |v| v * 9 + 1).await;
+      let after_batch = counts();
+      tx0.send(22).expect("feed d0");
+      let s0 = d0.join().await.expect("d0 joined");
+      (batch, s0, refused, after_batch)
+    });
+    assert!(
+      second_refused,
+      "2nd dedicated reservation on 2-worker pool must be capped"
+    );
+    assert_eq!(batch2, (0u64..16).map(|v| v * 9 + 1).collect::<Vec<_>>());
+    assert_eq!(sum1, 22);
+    assert_eq!((obs2.inline_items, obs2.offloaded_items), (0, 16));
+    two_pool.stop();
   }
 
   /// Polls `handle.try_recv()` cooperatively until it returns `Ok(Some(v))` or `Err(JobAborted)`.

@@ -976,10 +976,13 @@ impl DeferredBatch {
     self.objects.is_empty()
   }
 
-  /// Pushes one unpacked entry into the batch.
+  /// Pushes one unpacked entry into the batch, charging both payload bytes and its structural
+  /// `size_of::<Unverified>()` footprint so 0-byte blobs still batch and yield cooperatively.
   pub fn push(&mut self, object: Unverified) {
     let pos = self.objects.len();
-    self.bytes = self.bytes.saturating_add(to_u64(object.content.len()));
+    let footprint =
+      to_u64(object.content.len()).saturating_add(to_u64(core::mem::size_of::<Unverified>()));
+    self.bytes = self.bytes.saturating_add(footprint);
     self.index.insert(object.at, pos);
     self.objects.push(object);
   }
@@ -3131,6 +3134,14 @@ pub struct RawReadStep {
   pub status: RawStatus,
 }
 
+/// Parsed entry header awaiting batch-cap check and payload allocation in [`RawPackReader`].
+struct RawEntryReady {
+  header: entry::Header,
+  began: u64,
+  size: usize,
+  crc: crc32fast::Hasher,
+}
+
 /// Active entry being inflated inside [`RawPackReader`].
 struct RawData {
   header: entry::Header,
@@ -3146,9 +3157,24 @@ struct RawData {
 enum RawStage {
   PackHeader,
   EntryHeader,
+  EntryReady(RawEntryReady),
   Data(RawData),
   Trailer,
   Done(ObjectId),
+}
+
+/// Result of inspecting [`RawStage::EntryReady`] inside [`RawPackReader::read_raw_bounded`].
+enum ReadyStep {
+  NotReady,
+  BatchFull,
+  NeedMore,
+  Prepared,
+}
+
+/// Structural + payload byte footprint charged for one [`RawEntry`] inside [`RawBatch`], ensuring
+/// 0-byte empty blobs still trigger cooperative batch flushes.
+fn raw_entry_footprint(payload_len: usize) -> u64 {
+  to_u64(payload_len).saturating_add(to_u64(core::mem::size_of::<RawEntry>()))
 }
 
 /// Pure streaming pack scanner that parses headers, computes entry CRC32s and pack SHA-1/SHA-256
@@ -3211,17 +3237,32 @@ impl RawPackReader {
     }
   }
 
-  /// Scans `bytes` into `out` until `bytes` ends, `out.payload_bytes >= batch_byte_cap` (with at
-  /// least one entry emitted), or the trailer verifies. Any refusal is paired with its exact pack
-  /// byte offset for deterministic minimum-offset refusal precedence.
+  /// Scans `bytes` into `out` until `bytes` ends, `out.payload_bytes` would exceed
+  /// `batch_byte_cap.min(self.admission.left())` (flushing before allocating the next entry), or
+  /// the trailer verifies. Any refusal is paired with its exact pack byte offset for deterministic
+  /// minimum-offset refusal precedence.
   pub fn read_raw(
     &mut self,
     bytes: &[u8],
     out: &mut RawBatch,
     batch_byte_cap: u64,
   ) -> Result<RawReadStep, (u64, Refusal)> {
+    self.read_raw_bounded(bytes, out, batch_byte_cap, true)
+  }
+
+  /// Like [`Self::read_raw`], with `allow_over_cap_first` controlling whether an empty `out` may
+  /// allocate a single entry larger than `batch_byte_cap` (but still `<= self.admission.left()`).
+  /// Streaming pumps pass `false` while earlier batches remain un-ingested so a large entry blocks
+  /// for byte credits before allocating its payload buffer.
+  pub fn read_raw_bounded(
+    &mut self,
+    bytes: &[u8],
+    out: &mut RawBatch,
+    batch_byte_cap: u64,
+    allow_over_cap_first: bool,
+  ) -> Result<RawReadStep, (u64, Refusal)> {
     let mut used = 0usize;
-    let cap = batch_byte_cap.max(1);
+    let cap = batch_byte_cap.max(1).min(self.admission.left().max(1));
     loop {
       if let RawStage::Done(checksum) = self.stage {
         return Ok(RawReadStep {
@@ -3239,6 +3280,22 @@ impl RawPackReader {
         });
       }
       let rest = bytes.get(used..).unwrap_or_default();
+      match self.prepare_ready_entry(out, cap, allow_over_cap_first, rest.is_empty())? {
+        ReadyStep::BatchFull => {
+          return Ok(RawReadStep {
+            consumed: used,
+            status: RawStatus::BatchFull,
+          });
+        }
+        ReadyStep::NeedMore => {
+          return Ok(RawReadStep {
+            consumed: used,
+            status: RawStatus::NeedMore,
+          });
+        }
+        ReadyStep::Prepared => continue,
+        ReadyStep::NotReady => {}
+      }
       if rest.is_empty() {
         return Ok(RawReadStep {
           consumed: used,
@@ -3255,11 +3312,60 @@ impl RawPackReader {
     }
   }
 
+  /// Handles [`RawStage::EntryReady`]: returns [`ReadyStep::BatchFull`] before allocating payload
+  /// bytes when adding the entry would exceed `cap`, waits for data on empty `rest`, or reserves
+  /// and transitions into [`RawStage::Data`].
+  fn prepare_ready_entry(
+    &mut self,
+    out: &RawBatch,
+    cap: u64,
+    allow_over_cap_first: bool,
+    rest_empty: bool,
+  ) -> Result<ReadyStep, (u64, Refusal)> {
+    let RawStage::EntryReady(ready) = &self.stage else {
+      return Ok(ReadyStep::NotReady);
+    };
+    let entry_bytes = raw_entry_footprint(ready.size);
+    let over_cap = out.payload_bytes.saturating_add(entry_bytes) > cap;
+    if over_cap && (!out.entries.is_empty() || !allow_over_cap_first) {
+      return Ok(ReadyStep::BatchFull);
+    }
+    if rest_empty {
+      return Ok(ReadyStep::NeedMore);
+    }
+    let RawStage::EntryReady(ready) = core::mem::replace(&mut self.stage, RawStage::EntryHeader)
+    else {
+      return Ok(ReadyStep::NotReady);
+    };
+    let mut content = Vec::new();
+    reserve(&mut content, ready.size).map_err(|r| (ready.began, r))?;
+    self
+      .inflater
+      .state()
+      .ok_or((ready.began, Refusal::Inflate { at: ready.began }))?
+      .reset(true);
+    let mut compressed = core::mem::take(&mut self.compressed_scratch);
+    compressed.clear();
+    let capture_compressed = matches!(ready.header.representation, Representation::Whole(_))
+      && self.compressed_retained < self.compressed_budget;
+    self.stage = RawStage::Data(RawData {
+      header: ready.header,
+      began: ready.began,
+      content,
+      size: ready.size,
+      crc: ready.crc,
+      compressed,
+      capture_compressed,
+    });
+    Ok(ReadyStep::Prepared)
+  }
+
   /// Advances one stage of [`RawPackReader`].
   fn step_raw(&mut self, rest: &[u8], out: &mut RawBatch) -> Result<Option<usize>, (u64, Refusal)> {
     match self.stage {
       RawStage::PackHeader => self.raw_pack_header(rest, out).map(Some),
       RawStage::EntryHeader => self.raw_entry_header(rest).map(Some),
+      RawStage::EntryReady(_) => Ok(Some(0)),
       RawStage::Data(_) => self.raw_data(rest, out),
       RawStage::Trailer => self.raw_trailer(rest).map(Some),
       RawStage::Done(_) => Ok(None),
@@ -3297,7 +3403,9 @@ impl RawPackReader {
     }
   }
 
-  /// Reads the 12-byte pack header and checks record admission.
+  /// Reads the 12-byte pack header and checks record admission, recording `out.objects_declared`
+  /// BEFORE `charge_items::<Record>` so a header `PastAdmission` preserves Git's object-count wire
+  /// wording identically to [`Reader::pack_header`].
   fn raw_pack_header(&mut self, rest: &[u8], out: &mut RawBatch) -> Result<usize, (u64, Refusal)> {
     let header_len = usize::try_from(PACK_HEADER_LEN).unwrap_or(usize::MAX);
     let take = self.gather(rest, header_len.saturating_sub(self.partial.len()))?;
@@ -3308,15 +3416,16 @@ impl RawPackReader {
     };
     self.partial.clear();
     self.objects = Some(header.objects);
+    out.objects_declared = Some(header.objects);
     let count = usize::try_from(header.objects).unwrap_or(usize::MAX);
     charge_items::<Record>(&mut self.admission, count).map_err(|r| (self.at, r))?;
-    out.objects_declared = Some(header.objects);
     self.remaining = header.objects;
     self.stage = self.after_entry();
     Ok(take)
   }
 
-  /// Reads one entry header, verifies its admission size, and prepares zlib inflate.
+  /// Reads one entry header, verifies `header.size <= self.admission.left()`, and transitions to
+  /// [`RawStage::EntryReady`] without allocating payload bytes until batch-cap checks pass.
   fn raw_entry_header(&mut self, rest: &[u8]) -> Result<usize, (u64, Refusal)> {
     let begun = self.partial.len();
     let longest = entry::longest_header(self.format);
@@ -3336,25 +3445,11 @@ impl RawPackReader {
     self.partial.clear();
     let size = usize::try_from(header.size)
       .map_err(|_| (began, Refusal::AllocationRefused { bytes: header.size }))?;
-    let mut content = Vec::new();
-    reserve(&mut content, size).map_err(|r| (began, r))?;
-    self
-      .inflater
-      .state()
-      .ok_or((began, Refusal::Inflate { at: began }))?
-      .reset(true);
-    let mut compressed = core::mem::take(&mut self.compressed_scratch);
-    compressed.clear();
-    let capture_compressed = matches!(header.representation, Representation::Whole(_))
-      && self.compressed_retained < self.compressed_budget;
-    self.stage = RawStage::Data(RawData {
+    self.stage = RawStage::EntryReady(RawEntryReady {
       header,
       began,
-      content,
       size,
       crc,
-      compressed,
-      capture_compressed,
     });
     Ok(mine)
   }
@@ -3405,7 +3500,9 @@ impl RawPackReader {
     self.compressed_scratch = data.compressed;
     let at = self.entries_emitted;
     self.entries_emitted = self.entries_emitted.saturating_add(1);
-    out.payload_bytes = out.payload_bytes.saturating_add(to_u64(data.content.len()));
+    out.payload_bytes = out
+      .payload_bytes
+      .saturating_add(raw_entry_footprint(data.content.len()));
     out.entries.push(RawEntry {
       at,
       offset: data.began,
@@ -3465,7 +3562,9 @@ impl RawPackReader {
 }
 
 /// Inflates one captured compressed zlib stream back to its exact `expected_size` bytes on a
-/// worker thread using the thread's reusable [`crate::store::deflaters::Inflater`].
+/// worker thread using the thread's reusable [`crate::store::deflaters::Inflater`], looping across
+/// zlib steps until `StreamEnd`, refusing overlong output with [`Refusal::LongerThanSize`], and
+/// rejecting trailing garbage past `StreamEnd`.
 pub fn inflate_compressed_entry(
   zlib: &[u8],
   expected_size: usize,
@@ -3476,16 +3575,30 @@ pub fn inflate_compressed_entry(
   inflater.reset(true);
   let mut content = Vec::new();
   reserve(&mut content, expected_size)?;
-  let inflated = inflate_into_vec(
-    inflater,
-    &mut content,
-    (at, to_u64(expected_size), expected_size),
-    zlib,
-  )?;
-  if !inflated.ended {
-    return Err(Refusal::Truncated { at });
+  let mut pos = 0usize;
+  loop {
+    let slice = zlib.get(pos..).unwrap_or_default();
+    let before_len = content.len();
+    let inflated = inflate_into_vec(
+      inflater,
+      &mut content,
+      (at, to_u64(expected_size), expected_size),
+      slice,
+    )?;
+    let took = usize::try_from(inflated.took).unwrap_or(usize::MAX);
+    pos = pos.saturating_add(took);
+    if inflated.ended {
+      if pos < zlib.len() {
+        return Err(Refusal::TrailingBytes {
+          at: at.saturating_add(to_u64(pos)),
+        });
+      }
+      return Ok(content);
+    }
+    if inflated.took == 0 && content.len() == before_len {
+      return Err(Refusal::Truncated { at });
+    }
   }
-  Ok(content)
 }
 
 /// One delta node inside a self-contained [`DeltaTreeTask`] resolved in topological order on a
@@ -3769,10 +3882,18 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     self.entries.len()
   }
 
-  /// Advances `self.first_waiting_ofs` past any leading non-[`State::Waiting`] entries.
+  /// Advances `self.first_waiting_ofs` past any leading entries that are not waiting `OFS_DELTA`
+  /// (`Base::Entry`) entries so leading `REF_DELTA` (`Base::Id` / `Base::Offset`) entries never
+  /// pin the Pass 2A streaming cursor at `0` (`O(N^2)` scan prevention).
   fn advance_first_waiting_ofs(&mut self) {
     while let Some(record) = self.entries.get(self.first_waiting_ofs) {
-      if matches!(record.state, State::Waiting(_)) {
+      if matches!(
+        record.state,
+        State::Waiting(Waiting {
+          base: Base::Entry(_),
+          ..
+        })
+      ) {
         break;
       }
       self.first_waiting_ofs = self.first_waiting_ofs.saturating_add(1);
@@ -3789,6 +3910,8 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   /// Streaming Pass 2A: extracts [`State::Waiting`] `OFS_DELTA` dependency trees whose nodes lie
   /// strictly before `limit_at` and are rooted at currently [`State::Resolved`] entries, using
   /// `first_waiting_ofs` so repeated streaming waves stay O(new_entries) instead of O(N^2).
+  /// Plans read-only before mutating `self.entries`, so validation or allocation errors leave zero
+  /// entries mutated and zero holds leaked.
   pub fn extract_ofs_delta_forest_up_to(
     &mut self,
     limit_at: usize,
@@ -3799,24 +3922,27 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     if start >= end {
       return Ok(Vec::new());
     }
-    let mut forest = InPackForest::new(start, end);
+    let mut forest = InPackForest::try_new(start, end).map_err(|r| (0, r))?;
     for at in start..end {
       let Some((parent_idx, expected, offset)) = self.waiting_entry_base(at) else {
         continue;
       };
       if let Some(parent) = self.locate_ofs_parent(parent_idx, expected, offset, &mut forest)? {
-        let node_idx =
-          self.move_waiting_into_tree(at, parent.node_in_tree, &mut forest.trees, parent.tree_idx);
-        forest.record_node(at, parent.tree_idx, node_idx);
+        forest
+          .plan_node(at, parent.tree_idx, parent.node_in_tree)
+          .map_err(|r| (offset, r))?;
       }
     }
+    let trees = self.commit_in_pack_forest(forest).map_err(|r| (0, r))?;
     self.advance_first_waiting_ofs();
-    Ok(forest.trees)
+    Ok(trees)
   }
 
   /// Pass 2B (in-pack): extracts all [`State::Waiting`] `REF_DELTA` entries whose `Base::Id`
   /// matches a currently [`State::Resolved`] in-pack entry, together with every waiting `OFS_DELTA`
   /// descendant in their subtrees (handling mixed `REF_DELTA -> OFS_DELTA` chains in one pass).
+  /// Plans read-only before mutating `self.entries` so errors leave zero entries mutated or holds
+  /// leaked.
   pub fn extract_ref_delta_forest(&mut self) -> Result<Vec<ExtractedDeltaTree>, (u64, Refusal)> {
     let len = self.entries.len();
     let mut resolved_by_id: HashMap<ObjectId, usize> = HashMap::new();
@@ -3825,22 +3951,39 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         resolved_by_id.entry(resolved.id).or_insert(at);
       }
     }
-    let mut forest = InPackForest::new(0, len);
+    let mut forest = InPackForest::try_new(0, len).map_err(|r| (0, r))?;
     for at in 0..len {
       let Some(parent) = self.match_ref_or_descendant(at, &resolved_by_id, &mut forest)? else {
         continue;
       };
-      let node_idx =
-        self.move_waiting_into_tree(at, parent.node_in_tree, &mut forest.trees, parent.tree_idx);
-      forest.record_node(at, parent.tree_idx, node_idx);
+      let offset = self.entries.get(at).map_or(0, |r| r.offset);
+      forest
+        .plan_node(at, parent.tree_idx, parent.node_in_tree)
+        .map_err(|r| (offset, r))?;
+    }
+    self.commit_in_pack_forest(forest).map_err(|r| (0, r))
+  }
+
+  /// Reserves destination buffers fallibly and commits all planned waiting entries into `forest`.
+  fn commit_in_pack_forest(
+    &mut self,
+    mut forest: InPackForest,
+  ) -> Result<Vec<ExtractedDeltaTree>, Refusal> {
+    for (tree, &count) in forest.trees.iter_mut().zip(&forest.tree_counts) {
+      reserve(&mut tree.nodes, count)?;
+      reserve(&mut tree.holds, count)?;
+    }
+    for (at, tree_idx, parent_in_tree) in forest.planned {
+      let _ = self.move_waiting_into_tree(at, parent_in_tree, &mut forest.trees, tree_idx);
     }
     Ok(forest.trees)
   }
 
   /// Pass 2B (thin pack external bases): probes `outside` for waiting `Base::Id` entries,
   /// extracting each matched external base together with its `REF_DELTA` children and all waiting
-  /// `OFS_DELTA` descendants. Stops with [`OutsideExtract::Away`] if `outside` reports a let-go
-  /// pack window so the caller can bring it back and resume cleanly.
+  /// `OFS_DELTA` descendants. Stops cleanly as a partial wave on `Away` or `PastAdmission` once at
+  /// least one tree matched (without calling `stopped.waits`), releases all acquired base holds on
+  /// any error, and leaves `self.entries` untouched until commit succeeds.
   pub fn extract_outside_delta_forest<O: Outside + ?Sized>(
     &mut self,
     outside: &O,
@@ -3848,34 +3991,67 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     stopped: &mut WaitOnce<(usize, u64)>,
   ) -> Result<OutsideExtract, (u64, Refusal)> {
     let len = self.entries.len();
-    let mut forest = OutsideForest::new(len);
+    let mut forest = OutsideForest::try_new(len).map_err(|r| (0, r))?;
     let mut saw_away = false;
     for at in 0..len {
-      match self.match_outside_or_descendant(at, outside, (admission, stopped), &mut forest)? {
-        OutsideStep::Matched(parent) => {
+      match self.match_outside_or_descendant(at, outside, (admission, stopped), &mut forest) {
+        Ok(OutsideStep::Matched(parent)) => {
           stopped.answered();
-          self.used_outside = true;
-          if let Some((tree, _, _)) = forest.trees.get_mut(parent.tree_idx) {
-            let node_idx = self.move_waiting_into_single_tree(at, parent.node_in_tree, tree);
-            forest.record_node(at, parent.tree_idx, node_idx);
+          let offset = self.entries.get(at).map_or(0, |r| r.offset);
+          if let Err(refusal) = forest.plan_node(at, parent.tree_idx, parent.node_in_tree) {
+            forest.release_base_holds(admission);
+            return Err((offset, refusal));
           }
         }
-        OutsideStep::Away => {
+        Ok(OutsideStep::Away) => {
           saw_away = true;
-          if forest.trees.is_empty() {
-            return Ok(OutsideExtract::Away);
-          }
+          break;
         }
-        OutsideStep::Skip => {}
+        Ok(OutsideStep::StopWave) => break,
+        Ok(OutsideStep::Skip) => {}
+        Err(err) => {
+          forest.release_base_holds(admission);
+          return Err(err);
+        }
       }
     }
-    if !forest.trees.is_empty() {
-      Ok(OutsideExtract::Trees(forest.trees))
-    } else if saw_away {
-      Ok(OutsideExtract::Away)
-    } else {
-      Ok(OutsideExtract::None)
+    if forest.trees.is_empty() {
+      return Ok(if saw_away {
+        OutsideExtract::Away
+      } else {
+        OutsideExtract::None
+      });
     }
+    match self.commit_outside_forest(forest, admission) {
+      Ok(trees) => {
+        self.used_outside = true;
+        Ok(OutsideExtract::Trees(trees))
+      }
+      Err(refusal) => Err((0, refusal)),
+    }
+  }
+
+  /// Reserves destination buffers fallibly and commits all planned thin-pack entries into `forest`,
+  /// releasing every acquired `base_hold` if reservation fails.
+  fn commit_outside_forest(
+    &mut self,
+    mut forest: OutsideForest,
+    admission: &mut Admission,
+  ) -> Result<Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>, Refusal> {
+    for ((tree, _, _), &count) in forest.trees.iter_mut().zip(&forest.tree_counts) {
+      if let Err(refusal) =
+        reserve(&mut tree.nodes, count).and_then(|()| reserve(&mut tree.holds, count))
+      {
+        forest.release_base_holds(admission);
+        return Err(refusal);
+      }
+    }
+    for (at, tree_idx, parent_in_tree) in forest.planned {
+      if let Some((tree, _, _)) = forest.trees.get_mut(tree_idx) {
+        let _ = self.move_waiting_into_single_tree(at, parent_in_tree, tree);
+      }
+    }
+    Ok(forest.trees)
   }
 
   /// Returns `(base_idx, expected, offset)` if entry `at` is `State::Waiting` with `Base::Entry`.
@@ -4020,14 +4196,14 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           }));
         }
         let Some((kind, content)) = outside.object(&base_id) else {
-          if let Some(away) = outside.away()
-            && stopped.waits(Some((at, away)))
-          {
-            return Ok(OutsideStep::Away);
-          }
-          return Ok(OutsideStep::Skip);
+          return Ok(classify_missing_outside(
+            at,
+            outside.away(),
+            !forest.trees.is_empty(),
+            stopped,
+          ));
         };
-        let (owned, hold) = held_while(admission, |admission| {
+        let (owned, hold) = match held_while(admission, |admission| {
           admission
             .charge(to_u64(content.len()))
             .map_err(Refusal::PastAdmission)?;
@@ -4035,8 +4211,13 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
           reserve(&mut buf, content.len())?;
           buf.extend_from_slice(content);
           Ok(buf)
-        })
-        .map_err(|r| (record.offset, r))?;
+        }) {
+          Ok(pair) => pair,
+          Err(Refusal::PastAdmission(_)) if !forest.trees.is_empty() => {
+            return Ok(OutsideStep::StopWave);
+          }
+          Err(refusal) => return Err((record.offset, refusal)),
+        };
         let tree_idx = forest.insert_root(base_id, kind, owned, hold);
         Ok(OutsideStep::Matched(TreeParent {
           tree_idx,
@@ -4092,6 +4273,28 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
   }
 }
 
+/// Classifies a missing external base in [`Reader::match_outside_or_descendant`]: returns
+/// [`OutsideStep::StopWave`] without consuming `stopped` when earlier trees are already queued,
+/// otherwise registers `(at, away)` in `stopped` to request a single window bring-back.
+fn classify_missing_outside(
+  at: usize,
+  away: Option<u64>,
+  has_trees: bool,
+  stopped: &mut WaitOnce<(usize, u64)>,
+) -> OutsideStep {
+  let Some(away) = away else {
+    return OutsideStep::Skip;
+  };
+  if has_trees {
+    return OutsideStep::StopWave;
+  }
+  if stopped.waits(Some((at, away))) {
+    OutsideStep::Away
+  } else {
+    OutsideStep::Skip
+  }
+}
+
 /// Resolved parent position inside an extracted delta forest.
 #[derive(Clone, Copy)]
 struct TreeParent {
@@ -4105,16 +4308,24 @@ struct InPackForest {
   root_of: Vec<Option<(usize, usize)>>,
   root_to_tree: HashMap<usize, usize, EntryIndexBuildHasher>,
   trees: Vec<ExtractedDeltaTree>,
+  tree_counts: Vec<usize>,
+  planned: Vec<(usize, usize, Option<usize>)>,
 }
 
 impl InPackForest {
-  fn new(start: usize, end: usize) -> Self {
-    Self {
+  fn try_new(start: usize, end: usize) -> Result<Self, Refusal> {
+    let span = end.saturating_sub(start);
+    let mut root_of = Vec::new();
+    reserve(&mut root_of, span)?;
+    root_of.resize(span, None);
+    Ok(Self {
       base: start,
-      root_of: vec![None; end.saturating_sub(start)],
+      root_of,
       root_to_tree: HashMap::default(),
       trees: Vec::new(),
-    }
+      tree_counts: Vec::new(),
+      planned: Vec::new(),
+    })
   }
 
   fn get_node(&self, at: usize) -> Option<(usize, usize)> {
@@ -4122,12 +4333,29 @@ impl InPackForest {
     self.root_of.get(rel).copied().flatten()
   }
 
-  fn record_node(&mut self, at: usize, tree_idx: usize, node_idx: usize) {
+  fn plan_node(
+    &mut self,
+    at: usize,
+    tree_idx: usize,
+    parent_in_tree: Option<usize>,
+  ) -> Result<(), Refusal> {
+    let node_idx = self.tree_counts.get(tree_idx).copied().unwrap_or(0);
+    if let Some(count) = self.tree_counts.get_mut(tree_idx) {
+      *count = count.saturating_add(1);
+    }
+    self
+      .planned
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(usize, usize, Option<usize>)>()),
+      })?;
+    self.planned.push((at, tree_idx, parent_in_tree));
     if let Some(rel) = at.checked_sub(self.base)
       && let Some(slot) = self.root_of.get_mut(rel)
     {
       *slot = Some((tree_idx, node_idx));
     }
+    Ok(())
   }
 
   fn ensure_root(&mut self, root_idx: usize, root_offset: u64, resolved: Resolved) -> usize {
@@ -4136,6 +4364,7 @@ impl InPackForest {
     }
     let idx = self.trees.len();
     self.root_to_tree.insert(root_idx, idx);
+    self.tree_counts.push(0);
     self.trees.push(ExtractedDeltaTree {
       root_at: Some(root_idx),
       root_offset: Some(root_offset),
@@ -4155,26 +4384,51 @@ struct OutsideForest {
   root_of: Vec<Option<(usize, usize)>>,
   id_to_tree: HashMap<ObjectId, usize>,
   trees: Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>,
+  tree_counts: Vec<usize>,
+  planned: Vec<(usize, usize, Option<usize>)>,
 }
 
 impl OutsideForest {
-  fn new(entry_count: usize) -> Self {
-    Self {
-      root_of: vec![None; entry_count],
+  fn try_new(entry_count: usize) -> Result<Self, Refusal> {
+    let mut root_of = Vec::new();
+    reserve(&mut root_of, entry_count)?;
+    root_of.resize(entry_count, None);
+    Ok(Self {
+      root_of,
       id_to_tree: HashMap::new(),
       trees: Vec::new(),
-    }
+      tree_counts: Vec::new(),
+      planned: Vec::new(),
+    })
   }
 
-  fn record_node(&mut self, at: usize, tree_idx: usize, node_idx: usize) {
+  fn plan_node(
+    &mut self,
+    at: usize,
+    tree_idx: usize,
+    parent_in_tree: Option<usize>,
+  ) -> Result<(), Refusal> {
+    let node_idx = self.tree_counts.get(tree_idx).copied().unwrap_or(0);
+    if let Some(count) = self.tree_counts.get_mut(tree_idx) {
+      *count = count.saturating_add(1);
+    }
+    self
+      .planned
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(usize, usize, Option<usize>)>()),
+      })?;
+    self.planned.push((at, tree_idx, parent_in_tree));
     if let Some(slot) = self.root_of.get_mut(at) {
       *slot = Some((tree_idx, node_idx));
     }
+    Ok(())
   }
 
   fn insert_root(&mut self, base_id: ObjectId, kind: Kind, owned: Vec<u8>, hold: Hold) -> usize {
     let idx = self.trees.len();
     self.id_to_tree.insert(base_id, idx);
+    self.tree_counts.push(0);
     self.trees.push((
       ExtractedDeltaTree {
         root_at: None,
@@ -4191,12 +4445,22 @@ impl OutsideForest {
     ));
     idx
   }
+
+  fn release_base_holds(self, admission: &mut Admission) {
+    for (tree, _, base_hold) in self.trees {
+      admission.release(base_hold);
+      for hold in tree.holds {
+        admission.release(hold);
+      }
+    }
+  }
 }
 
 /// Per-entry classification during [`Reader::extract_outside_delta_forest`].
 enum OutsideStep {
   Matched(TreeParent),
   Away,
+  StopWave,
   Skip,
 }
 

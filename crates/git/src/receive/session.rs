@@ -282,6 +282,12 @@ fn verify_unpacked_group_mode(
 /// tables (`usize::MAX` is never a valid node index).
 const NO_TREE_CHILD: usize = usize::MAX;
 
+/// Derived: fraction of `worker_admission` (`1/2`) budgeted for retaining reconstructed non-`Blob`
+/// payloads inside [`VerifiedDeltaTree::items`] to prime `Recent`, reserving the other half for
+/// active DFS ancestor buffers, child links, and delta reconstruction so deep non-`Blob` chains
+/// stay strictly bounded under `worker_admission` (R3, Banned #8).
+const DELTA_RETAIN_DIVISOR: u64 = 2;
+
 /// One verified delta object produced by [`verify_delta_tree`] on a parallel worker.
 #[derive(Debug)]
 pub struct VerifiedDeltaItem {
@@ -334,13 +340,26 @@ struct DeltaChildLinks {
 }
 
 impl DeltaChildLinks {
-  /// Builds child adjacency lists in reverse node order so linked lists iterate children in
-  /// ascending pack order.
-  fn build(nodes: &[unpack::DeltaNode]) -> Self {
+  /// Charges and builds child adjacency lists in reverse node order so linked lists iterate
+  /// children in ascending pack order, refusing fallibly without panicking on admission or OOM.
+  fn try_build(
+    nodes: &[unpack::DeltaNode],
+    admission: &mut Admission,
+  ) -> Result<Self, unpack::Refusal> {
     let len = nodes.len();
+    let total_links = len
+      .checked_mul(2)
+      .ok_or(unpack::Refusal::AllocationRefused { bytes: u64::MAX })?;
+    admission
+      .charge_items::<usize>(total_links)
+      .map_err(unpack::Refusal::PastAdmission)?;
+    let mut first_child = Vec::new();
+    let mut next_sibling = Vec::new();
+    reserve_worker_vec(&mut first_child, len)?;
+    reserve_worker_vec(&mut next_sibling, len)?;
+    first_child.resize(len, NO_TREE_CHILD);
+    next_sibling.resize(len, NO_TREE_CHILD);
     let mut root_first = NO_TREE_CHILD;
-    let mut first_child = vec![NO_TREE_CHILD; len];
-    let mut next_sibling = vec![NO_TREE_CHILD; len];
     for (idx, node) in nodes.iter().enumerate().rev() {
       match node.parent_in_tree {
         None => {
@@ -360,12 +379,28 @@ impl DeltaChildLinks {
         }
       }
     }
-    Self {
+    Ok(Self {
       root_first,
       first_child,
       next_sibling,
-    }
+    })
   }
+}
+
+/// Fallibly reserves exact capacity for `count` items of `T` on a worker thread.
+fn reserve_worker_vec<T>(vec: &mut Vec<T>, count: usize) -> Result<(), unpack::Refusal> {
+  vec
+    .try_reserve_exact(count)
+    .map_err(|_| unpack::Refusal::AllocationRefused {
+      bytes: crate::to_u64(core::mem::size_of::<T>()).saturating_mul(crate::to_u64(count)),
+    })
+}
+
+/// Mutable retention budget bounding non-`Blob` cache payloads kept inside
+/// [`VerifiedDeltaTree::items`].
+struct RetainBudget {
+  retained: u64,
+  cap: u64,
 }
 
 /// Runs iterative explicit-stack Admission-bounded DFS over one self-contained
@@ -374,29 +409,40 @@ impl DeltaChildLinks {
 ///
 /// Linear chains hold at most 1 active ancestor buffer at a time (dropping parent bytes and
 /// releasing their hold immediately before descending into the last child); `Kind::Blob` payloads
-/// are dropped on the worker thread right after SHA-1DC + BLAKE3 hashing while preserving exact
-/// `content_len`.
+/// are dropped on the worker thread right after SHA-1DC + BLAKE3 hashing while non-`Blob` payloads
+/// are retained only up to `worker_admission / DELTA_RETAIN_DIVISOR` (preserving exact
+/// `content_len` even when cache bytes are dropped).
 pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
   let mut admission = Admission::new(task.worker_admission);
   let mut dedup = LocalTargetDedup::new(task.format, task.room);
-  let mut items = Vec::with_capacity(task.nodes.len());
-  let mut first_error: Option<(u64, unpack::Refusal)> = None;
   let root_at = task.root_offset.unwrap_or(0);
-  let root_bytes = match materialize_delta_root(task.root_bytes, root_at, &mut admission) {
-    Ok(pair) => pair,
+  let err_at = task.nodes.first().map_or(root_at, |n| n.offset);
+  let PreparedDeltaWorker {
+    links,
+    mut items,
+    root_bytes,
+    root_hold,
+  } = match prepare_delta_worker(&task.nodes, task.root_bytes, root_at, &mut admission) {
+    Ok(ready) => ready,
     Err(refusal) => {
-      let err_at = task.nodes.first().map_or(root_at, |n| n.offset);
       return VerifiedDeltaTree {
-        items,
+        items: Vec::new(),
         trees: dedup.finish(),
         first_error: Some((err_at, refusal)),
       };
     }
   };
-  let links = DeltaChildLinks::build(&task.nodes);
+  let mut first_error: Option<(u64, unpack::Refusal)> = None;
+  let mut retain = RetainBudget {
+    retained: 0,
+    cap: task
+      .worker_admission
+      .checked_div(DELTA_RETAIN_DIVISOR)
+      .unwrap_or(0),
+  };
   let mut stack = vec![DeltaDfsFrame {
-    base_bytes: root_bytes.0,
-    base_hold: root_bytes.1,
+    base_bytes: root_bytes,
+    base_hold: root_hold,
     base_id: task.root_id,
     base_depth: task.root_depth,
     base_offset: task.root_offset,
@@ -440,7 +486,7 @@ pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
       ctx,
       (node, parent_meta, child_first),
       applied,
-      (&mut admission, &mut dedup, &mut stack),
+      (&mut admission, &mut retain, &mut dedup, &mut stack),
       (&mut items, &mut first_error),
     );
   }
@@ -449,6 +495,36 @@ pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
     trees: dedup.finish(),
     first_error,
   }
+}
+
+/// Pre-charged worker state built before starting [`verify_delta_tree`]'s DFS loop.
+struct PreparedDeltaWorker {
+  links: DeltaChildLinks,
+  items: Vec<VerifiedDeltaItem>,
+  root_bytes: Vec<u8>,
+  root_hold: crate::Hold,
+}
+
+/// Charges and reserves CSR child links, output item buffer, and root bytes before running DFS.
+fn prepare_delta_worker(
+  nodes: &[unpack::DeltaNode],
+  root_bytes: unpack::DeltaTreeRootBytes,
+  root_at: u64,
+  admission: &mut Admission,
+) -> Result<PreparedDeltaWorker, unpack::Refusal> {
+  admission
+    .charge_items::<VerifiedDeltaItem>(nodes.len())
+    .map_err(unpack::Refusal::PastAdmission)?;
+  let mut items = Vec::new();
+  reserve_worker_vec(&mut items, nodes.len())?;
+  let links = DeltaChildLinks::try_build(nodes, admission)?;
+  let (root_bytes, root_hold) = materialize_delta_root(root_bytes, root_at, admission)?;
+  Ok(PreparedDeltaWorker {
+    links,
+    items,
+    root_bytes,
+    root_hold,
+  })
 }
 
 /// Immutable per-tree verification settings passed into [`step_verified_delta_child`].
@@ -508,8 +584,8 @@ fn apply_delta_checked(
 }
 
 /// Verifies one reconstructed delta child (SHA-1DC, BLAKE3, strict `fsck`, fused tree dedup,
-/// `parse_meta`), pushes a child DFS frame when it has descendants, and drops blob bytes
-/// immediately when no children remain.
+/// `parse_meta`), pushes a child DFS frame when it has descendants, and retains non-`Blob` bytes
+/// strictly within `retain` + `admission`.
 fn step_verified_delta_child(
   ctx: DeltaWorkerCtx,
   (node, (base_id, base_depth, base_offset), child_first): (
@@ -518,8 +594,9 @@ fn step_verified_delta_child(
     usize,
   ),
   applied: Result<(Vec<u8>, crate::Hold), unpack::Refusal>,
-  (admission, dedup, stack): (
+  (admission, retain, dedup, stack): (
     &mut Admission,
+    &mut RetainBudget,
     &mut LocalTargetDedup,
     &mut Vec<DeltaDfsFrame>,
   ),
@@ -593,36 +670,12 @@ fn step_verified_delta_child(
     Some(dedup),
   );
   let meta = crate::store::parse_meta(ctx.format, ctx.kind, &target_bytes, ctx.room);
-  let has_children = child_first != NO_TREE_CHILD;
-  let returned_content = if ctx.kind == crate::object_name::Kind::Blob {
-    if has_children {
-      stack.push(DeltaDfsFrame {
-        base_bytes: target_bytes,
-        base_hold: target_hold,
-        base_id: id,
-        base_depth: depth,
-        base_offset: Some(node.offset),
-        next_child: child_first,
-      });
-    } else {
-      admission.release(target_hold);
-    }
-    Vec::new()
-  } else if has_children {
-    let cloned = target_bytes.clone();
-    stack.push(DeltaDfsFrame {
-      base_bytes: target_bytes,
-      base_hold: target_hold,
-      base_id: id,
-      base_depth: depth,
-      base_offset: Some(node.offset),
-      next_child: child_first,
-    });
-    cloned
-  } else {
-    admission.release(target_hold);
-    target_bytes
-  };
+  let returned_content = take_delta_returned_content(
+    ctx.kind,
+    (target_bytes, target_hold, content_len),
+    (id, depth, node.offset, child_first),
+    (admission, retain, stack),
+  );
   items.push(VerifiedDeltaItem {
     at: node.at,
     offset: node.offset,
@@ -642,6 +695,74 @@ fn step_verified_delta_child(
       meta,
     }),
   });
+}
+
+/// Decides whether `target_bytes` is retained for `Recent` cache priming within `retain` and
+/// `admission` (always dropping `Kind::Blob` and dropping excess non-`Blob` bytes via fallible
+/// allocation) and pushes a child DFS frame when `child_first != NO_TREE_CHILD`.
+fn take_delta_returned_content(
+  kind: crate::object_name::Kind,
+  (target_bytes, target_hold, content_len): (Vec<u8>, crate::Hold, u64),
+  (id, depth, offset, child_first): (ObjectId, u64, u64, usize),
+  (admission, retain, stack): (&mut Admission, &mut RetainBudget, &mut Vec<DeltaDfsFrame>),
+) -> Vec<u8> {
+  let has_children = child_first != NO_TREE_CHILD;
+  if kind == crate::object_name::Kind::Blob {
+    if has_children {
+      stack.push(DeltaDfsFrame {
+        base_bytes: target_bytes,
+        base_hold: target_hold,
+        base_id: id,
+        base_depth: depth,
+        base_offset: Some(offset),
+        next_child: child_first,
+      });
+    } else {
+      admission.release(target_hold);
+    }
+    return Vec::new();
+  }
+  let can_retain = retain.retained.saturating_add(content_len) <= retain.cap;
+  if has_children {
+    let returned = if can_retain {
+      try_retain_copy(&target_bytes, content_len, admission, retain)
+    } else {
+      Vec::new()
+    };
+    stack.push(DeltaDfsFrame {
+      base_bytes: target_bytes,
+      base_hold: target_hold,
+      base_id: id,
+      base_depth: depth,
+      base_offset: Some(offset),
+      next_child: child_first,
+    });
+    return returned;
+  }
+  admission.release(target_hold);
+  if can_retain && admission.charge(content_len).is_ok() {
+    retain.retained = retain.retained.saturating_add(content_len);
+    target_bytes
+  } else {
+    Vec::new()
+  }
+}
+
+/// Fallibly copies `bytes` for `Recent` cache priming while charging `content_len` against
+/// `admission` and `retain`; returns `Vec::new()` without failing verification when tight.
+fn try_retain_copy(
+  bytes: &[u8],
+  content_len: u64,
+  admission: &mut Admission,
+  retain: &mut RetainBudget,
+) -> Vec<u8> {
+  let mut copy = Vec::new();
+  if copy.try_reserve_exact(bytes.len()).is_err() || admission.charge(content_len).is_err() {
+    return Vec::new();
+  }
+  copy.extend_from_slice(bytes);
+  retain.retained = retain.retained.saturating_add(content_len);
+  copy
 }
 
 /// What a session reads or does next.
@@ -976,7 +1097,13 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       State::Pack { reader, .. } | State::Resolving { reader, .. } => reader,
       _ => return (Vec::new(), tree.first_error),
     };
-    let mut settled = Vec::with_capacity(tree.items.len());
+    let mut settled = Vec::new();
+    if let Err(refusal) = reserve_worker_vec(&mut settled, tree.items.len()) {
+      let err_at = tree.items.first().map_or(0, |item| item.offset);
+      let err = unpack::pick_earlier_refusal(tree.first_error, (err_at, refusal));
+      self.tree_edges.invalidate(admission);
+      return (Vec::new(), Some(err));
+    }
     let mut first_error = tree.first_error;
     for item in tree.items {
       let mut fsck = DeferredFsck {
@@ -1053,6 +1180,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
+      refused_at: &mut self.refused_at,
       special: &mut self.special,
     };
     let read = reader
@@ -1116,7 +1244,13 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
         return (Vec::new(), None);
       }
     };
-    let mut settled = Vec::with_capacity(verified.len());
+    let mut settled = Vec::new();
+    if let Err(refusal) = reserve_worker_vec(&mut settled, verified.len()) {
+      for item in verified {
+        admission.release(item.hold);
+      }
+      return (Vec::new(), Some(refusal));
+    }
     let mut first_error = None;
     for item in verified {
       if first_error.is_some() {
@@ -1203,6 +1337,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
+      refused_at: &mut self.refused_at,
       special: &mut self.special,
     };
     let read = reader.read_into(rest, admission, &mut fscking).map(|_| ());
@@ -1385,6 +1520,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       site,
       format: self.advertised.format,
       refused: &mut self.refused,
+      refused_at: &mut self.refused_at,
       special: &mut self.special,
     };
     let unpacked = finished_pack(reader, read, &mut fscking, admission);
@@ -1458,6 +1594,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
+      refused_at: &mut self.refused_at,
       special: &mut self.special,
     };
     let turned = reader.resolve_turn(admission, &mut super::Thin(&mut fscking), quantum);
@@ -1492,6 +1629,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       site: &mut *site,
       format: self.advertised.format,
       refused: &mut self.refused,
+      refused_at: &mut self.refused_at,
       special: &mut self.special,
     };
     let turned = reader.resolve_turn_deferred(
@@ -1748,6 +1886,9 @@ struct Fscking<'f, S: ?Sized> {
   format: crate::object_name::ObjectFormat,
   /// The first object refused, if any.
   refused: &'f mut Option<(ObjectId, crate::objects::FsckId)>,
+  /// Pack byte offset of `refused` so mixed serial and parallel settlement preserve deterministic
+  /// minimum-offset `fsck` refusal precedence.
+  refused_at: &'f mut Option<u64>,
   /// Any `.gitmodules` and `.gitattributes` entries referenced by pushed trees.
   special: &'f mut Vec<super::fsck::SpecialBlob>,
 }
@@ -1792,13 +1933,19 @@ impl<S: Keep + Repository + ?Sized> Keep for Fscking<'_, S> {
     hold: crate::Hold,
     admission: &mut Admission,
   ) -> Result<(), unpack::Refusal> {
-    if self.refused.is_none()
+    if self.refused_at.is_none_or(|prev| object.offset < prev)
       && object.kind != crate::object_name::Kind::Blob
       && !self.site.holds(&object.id)
       && let Some(finding) =
         super::fsck::check_object(object.kind, object.content, self.format, self.special)
     {
-      *self.refused = Some((object.id, finding));
+      record_fsck_at(
+        self.refused,
+        self.refused_at,
+        object.offset,
+        object.id,
+        finding,
+      );
     }
     self.site.keep(at, object, hold, admission)
   }

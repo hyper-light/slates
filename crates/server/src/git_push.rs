@@ -147,7 +147,7 @@ pub(crate) mod words;
 
 use verify_pool::{
   DeltaForestPool, FinishedBatch, GitVerifyPool, InflateEvent, PumpWait, RawInflatePump,
-  release_verified_group,
+  TryInflateRecv, release_verified_group,
 };
 
 #[cfg(unix)]
@@ -268,11 +268,6 @@ const PIPELINE_IN_FLIGHT_CREDITS: usize = 2;
 /// remaining admission (`admission.left() / 2`), leaving the other half for delta-application and
 /// staging headroom.
 const PIPELINE_ROOM_DIVISOR: u64 = 2;
-
-/// Derived: fraction of remaining push admission (`admission.left() / 4`) budgeted for capturing
-/// compressed `Whole` pack entry streams during streaming raw inflate so Pass 2A `OFS_DELTA`
-/// workers inflate their own roots in parallel instead of inflating on Shard 0 (R3, Banned #8).
-const COMPRESSED_ROOT_DIVISOR: u64 = 4;
 
 /// Pure derivation of the concurrent in-flight credit limit from shard count: `1` on a single
 /// shard (R8 degeneration) and [`PIPELINE_IN_FLIGHT_CREDITS`] when remote shards exist so remote
@@ -500,15 +495,6 @@ pub(crate) const PUSH_PARALLEL_DELTA_TREES: &str = "git_push.parallel_delta_tree
 /// Counter: delta objects resolved across [`DeltaForestPool`] workers. Format: a counter name.
 pub(crate) const PUSH_PARALLEL_DELTA_OBJECTS: &str = "git_push.parallel_delta_objects";
 
-/// Counts remote worker shards (`!= origin`) in `meta`.
-fn remote_shard_count(meta: &DispatchMeta) -> usize {
-  meta
-    .shards
-    .iter()
-    .filter(|&&shard| shard != meta.origin)
-    .count()
-}
-
 /// How a verification batch is launched onto worker shards.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LaunchMode {
@@ -536,19 +522,20 @@ pub(super) struct DispatchMeta {
 
 /// Flat Admission-bounded arena retaining raw compressed zlib spans for `Whole` entries captured
 /// during streaming raw inflate so Pass 2A `OFS_DELTA` workers inflate their own root bases in
-/// parallel instead of inflating on Shard 0. Automatically yields on tight admission and drops
-/// immediately after Pass 2A root attachment (R2, R3, Banned #8).
+/// parallel instead of inflating on Shard 0. Keyed by immutable pack byte offset (`u64`), yields
+/// automatically on tight admission, and drops immediately after Pass 2A root attachment (R2, R3,
+/// Banned #8).
 #[derive(Default)]
 struct WholeCompressedArena {
   /// Contiguous compressed zlib buffers moved verbatim from `RawBatch::compressed_wholes`.
   chunks: Vec<Vec<u8>>,
-  /// `entry_at -> (chunk_idx, byte_start, byte_len, uncompressed_len)`.
-  index: std::collections::HashMap<usize, (usize, usize, usize, usize)>,
+  /// Immutable `entry.offset -> (chunk_idx, byte_start, byte_len, uncompressed_len)`.
+  index: std::collections::HashMap<u64, (usize, usize, usize, usize)>,
   /// Live `Admission` holds covering `self.chunks`.
   holds: Vec<slates_git::Hold>,
   /// Total compressed bytes currently retained.
   retained: u64,
-  /// Derived ceiling (`initial_admission / COMPRESSED_ROOT_DIVISOR`).
+  /// Derived ceiling (`initial_admission / (PIPELINE_ROOM_DIVISOR * PIPELINE_BUFFERS)`).
   budget: u64,
 }
 
@@ -593,22 +580,36 @@ impl WholeCompressedArena {
       if span > 0 {
         self
           .index
-          .insert(entry.at, (chunk_idx, start, span, entry.payload.len()));
+          .insert(entry.offset, (chunk_idx, start, span, entry.payload.len()));
       }
     }
   }
 
-  /// Returns an owned compressed zlib payload for Pass 2A worker root inflation, if captured.
-  fn get_root(&self, at: usize) -> Option<slates_git::unpack::DeltaTreeRootBytes> {
-    let &(chunk_idx, start, span, size) = self.index.get(&at)?;
+  /// Returns an admission-charged owned compressed zlib payload for Pass 2A worker root inflation
+  /// keyed by immutable `root_offset`, or `None` if not captured (or if charging/reservation fails
+  /// so caller can fall back or drain active delta holds).
+  fn take_charged_root(
+    &self,
+    root_offset: u64,
+    admission: &mut Admission,
+  ) -> Option<(slates_git::unpack::DeltaTreeRootBytes, slates_git::Hold)> {
+    let &(chunk_idx, start, span, size) = self.index.get(&root_offset)?;
     let slice = self
       .chunks
       .get(chunk_idx)?
       .get(start..start.saturating_add(span))?;
-    Some(slates_git::unpack::DeltaTreeRootBytes::Compressed {
-      zlib: slice.to_vec(),
-      size,
-    })
+    let charged = u64::try_from(span).unwrap_or(u64::MAX);
+    let hold = admission.hold(charged).ok()?;
+    let mut zlib = Vec::new();
+    if zlib.try_reserve_exact(span).is_err() {
+      admission.release(hold);
+      return None;
+    }
+    zlib.extend_from_slice(slice);
+    Some((
+      slates_git::unpack::DeltaTreeRootBytes::Compressed { zlib, size },
+      hold,
+    ))
   }
 
   /// Releases all retained compressed root buffers and returns their holds to `admission`.
@@ -620,6 +621,14 @@ impl WholeCompressedArena {
       admission.release(hold);
     }
   }
+}
+
+/// Outcome of one owner-shard raw-entry ingestion slice inside [`ReceivePack::ingest_raw_batch`].
+enum RawSliceStop {
+  Done,
+  DispatchWhole,
+  TightOfs,
+  Failed,
 }
 
 /// Result of the synchronous request-parsing and pack-bytes-keeping step on the owner shard.
@@ -1442,15 +1451,15 @@ impl<P> ReceivePack<P> {
     }
     let meta = lender.lend(|state| self.dispatch_meta(state))?;
     let admission_left = self.admission.left();
-    let compressed_budget = admission_left
-      .checked_div(COMPRESSED_ROOT_DIVISOR)
-      .unwrap_or(0);
+    let compressed_divisor = PIPELINE_ROOM_DIVISOR.saturating_mul(PIPELINE_BUFFERS);
+    let compressed_budget = admission_left.checked_div(compressed_divisor).unwrap_or(0);
     self.whole_compressed.set_budget(compressed_budget);
     let raw_batch_cap = self.shadow_free_batch_target(&meta);
     let (pump, dedicated) = RawInflatePump::start(
       meta.format,
       admission_left,
       compressed_budget,
+      meta.window_budget,
       raw_batch_cap,
     )
     .await;
@@ -1462,12 +1471,16 @@ impl<P> ReceivePack<P> {
   }
 
   /// Pops one ready event from `self.inflate_pump` without blocking.
-  fn try_recv_inflate_event(&mut self) -> Option<InflateEvent> {
-    self.inflate_pump.as_mut()?.try_recv_event()
+  fn try_recv_inflate_event(&mut self) -> TryInflateRecv {
+    match self.inflate_pump.as_mut() {
+      Some(pump) => pump.try_recv_event(),
+      None => TryInflateRecv::Empty,
+    }
   }
 
   /// Feeds `pack_slice` into `self.inflate_pump`, draining backpressured events cooperatively so
-  /// input-full and output-full can never deadlock even on high-ratio zip streams.
+  /// input-full and output-full can never deadlock even on high-ratio zip streams, and failing
+  /// cleanly (`None`) if the dedicated helper aborts before emitting a terminal event.
   async fn feed_inflate_chunk<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1487,18 +1500,32 @@ impl<P> ReceivePack<P> {
           }
         }
         PumpWait::Closed => break,
+        PumpWait::Aborted => {
+          self.clear_pipeline();
+          return None;
+        }
       }
     }
-    while let Some(ev) = self.try_recv_inflate_event() {
-      if let Some(done) = self.handle_inflate_event(lender, ev).await? {
-        return Some(Some(done));
+    loop {
+      match self.try_recv_inflate_event() {
+        TryInflateRecv::Event(ev) => {
+          if let Some(done) = self.handle_inflate_event(lender, ev).await? {
+            return Some(Some(done));
+          }
+        }
+        TryInflateRecv::Empty => break,
+        TryInflateRecv::Aborted => {
+          self.clear_pipeline();
+          return None;
+        }
       }
     }
     Some(None)
   }
 
   /// Handles one [`InflateEvent`] emitted by `self.inflate_pump`: ingests raw batches into the
-  /// 16-core `Whole` verify pool and `Reader::waiting`, or finishes the pack on `Done`/`Failed`.
+  /// parallel `Whole` verify pool and `Reader::waiting`, returns output byte credits immediately
+  /// after ingestion, or finishes the pack on `Done`/`Failed` or fatal header/entry refusal.
   async fn handle_inflate_event<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1506,7 +1533,22 @@ impl<P> ReceivePack<P> {
   ) -> Option<Option<Result<bool, PushFailed>>> {
     match event {
       InflateEvent::Batch(batch) => {
-        self.ingest_raw_batch(lender, batch).await?;
+        let batch_bytes = batch.payload_bytes;
+        let failed = self.ingest_raw_batch(lender, batch).await?;
+        if failed {
+          self.inflate_pump = None;
+          let fallback = self.deferred_error.unwrap_or((
+            slates_git::entry::PACK_HEADER_LEN,
+            slates_git::unpack::Refusal::Truncated { at: 0 },
+          ));
+          let finished = self
+            .finish_raw_pipelined_pack(lender, Err(fallback))
+            .await?;
+          return Some(Some(finished));
+        }
+        if let Some(pump) = self.inflate_pump.as_ref() {
+          pump.return_batch_credit(batch_bytes);
+        }
         Some(None)
       }
       InflateEvent::Done { checksum, at } => {
@@ -1528,55 +1570,65 @@ impl<P> ReceivePack<P> {
   }
 
   /// Ingests one bounded [`slates_git::unpack::RawBatch`] onto Shard 0, dispatching full `Whole`
-  /// batches immediately onto the 16-core [`GitVerifyPool`] and flushing oversized batches before
-  /// accumulating the next entry so peak live memory stays within `window_budget`.
+  /// batches immediately onto the parallel [`GitVerifyPool`] and stopping immediately (`Ok(true)`)
+  /// on `begin_raw_pack` or `ingest_raw_entry` refusal so later entries never grow uncharged
+  /// `Reader::entries`.
   async fn ingest_raw_batch<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     batch: slates_git::unpack::RawBatch,
-  ) -> Option<()> {
+  ) -> Option<bool> {
     let slates_git::unpack::RawBatch {
       objects_declared,
       entries,
       compressed_wholes,
       ..
     } = batch;
-    let meta = lender.lend(|state| {
+    let (meta, header_failed) = lender.lend(|state| {
       let began = slates_rt::futures::now_ns();
       let meta = self.dispatch_meta(state);
+      let mut header_failed = false;
       if let Some(objects) = objects_declared
         && let Err(refusal) = self.session.begin_raw_pack(objects, &mut self.admission)
       {
-        self.record_deferred_error(0, refusal);
+        self.record_deferred_error(slates_git::entry::PACK_HEADER_LEN, refusal);
+        header_failed = true;
       }
-      self.whole_compressed.push_chunk(
-        compressed_wholes,
-        &entries,
-        &mut self.admission,
-        meta.window_budget,
-      );
+      if !header_failed {
+        self.whole_compressed.push_chunk(
+          compressed_wholes,
+          &entries,
+          &mut self.admission,
+          meta.window_budget,
+        );
+      }
       state.count(
         PUSH_PHASE_INPUT_NS,
         slates_rt::futures::now_ns().saturating_sub(began),
       );
-      meta
+      (meta, header_failed)
     })?;
+    if header_failed {
+      return Some(true);
+    }
     let batch_start_entries = self.session.entries_len();
     let mut iter = entries.into_iter().peekable();
     while iter.peek().is_some() {
-      let (should_dispatch, tight_ofs) =
-        lender.lend(|state| self.ingest_raw_slice_on_shard(state, &mut iter, &meta))?;
-      if should_dispatch {
-        self.dispatch_raw_whole_slice(lender, &meta).await?;
-      }
-      if tight_ofs {
-        self.flush_tight_ofs_midstream(lender, &meta).await?;
+      match lender.lend(|state| self.ingest_raw_slice_on_shard(state, &mut iter, &meta))? {
+        RawSliceStop::Done => {}
+        RawSliceStop::DispatchWhole => {
+          self.dispatch_raw_whole_slice(lender, &meta).await?;
+        }
+        RawSliceStop::TightOfs => {
+          self.flush_tight_ofs_midstream(lender, &meta).await?;
+        }
+        RawSliceStop::Failed => return Some(true),
       }
     }
     self
       .pump_streaming_ofs_deltas(lender, &meta, batch_start_entries)
       .await?;
-    Some(())
+    Some(false)
   }
 
   /// Dispatches one full pending `Whole` batch onto `GitVerifyPool`, flushes any oversized
@@ -1598,8 +1650,8 @@ impl<P> ReceivePack<P> {
 
   /// Non-blockingly settles completed `Whole` batches and `DeltaForestPool` trees during pack
   /// arrival and dispatches ready closed `OFS_DELTA` trees strictly before `cutoff_at` onto idle
-  /// `BulkPool`/remote workers concurrently with [`RawInflatePump`] so all 18 cores stay saturated
-  /// across the pack stream without splitting actively arriving chains.
+  /// `BulkPool`/remote workers concurrently with [`RawInflatePump`] so all parallel workers stay
+  /// saturated across the pack stream without splitting actively arriving chains.
   async fn pump_streaming_ofs_deltas<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1619,59 +1671,67 @@ impl<P> ReceivePack<P> {
     }
     let queue_cap = self
       .delta_pool
-      .parallel_worker_count()
+      .ensure_ready(meta)
       .saturating_mul(PIPELINE_IN_FLIGHT_CREDITS)
       .max(PIPELINE_IN_FLIGHT_CREDITS);
-    if self.delta_pool.pending_len() < queue_cap {
+    if self.delta_pool.pending_len() < queue_cap && self.admission.left() > meta.window_budget {
       let _ = self
-        .extract_and_enqueue_ofs_up_to(lender, meta, cutoff_at)
+        .extract_and_stream_ofs_up_to(lender, meta, cutoff_at, false)
         .await?;
     }
     Some(())
   }
 
   /// Non-blockingly settles every already-completed delta tree from `self.delta_pool` on Shard 0
-  /// and releases its admission holds immediately.
+  /// and releases its admission holds immediately. Aborts cleanly (`None`) on worker pool failure.
   fn drain_ready_delta_trees<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
   ) -> Option<()> {
-    while let Some((tree_id, verified)) = self.delta_pool.try_pop_ready_tree() {
+    loop {
+      let next = match self.delta_pool.try_pop_ready_tree() {
+        Ok(Some(item)) => item,
+        Ok(None) => return Some(()),
+        Err(()) => {
+          self.clear_pipeline();
+          return None;
+        }
+      };
+      let (tree_id, verified) = next;
       let tree_holds = self.wave_holds.remove(&tree_id).unwrap_or_default();
       lender.lend(|state| self.settle_delta_tree_on_shard(state, verified, tree_holds))?;
     }
-    Some(())
   }
 
-  /// Enqueues `tasks` into `self.delta_pool` and stores their corresponding admission `holds` by
-  /// monotonic `tree_id`.
-  fn enqueue_delta_tasks(
+  /// Awaits and settles ONE completed delta tree from `self.delta_pool` on Shard 0, releasing its
+  /// holds and returning the settled object count (`None` on pool abort or shard-lend failure).
+  async fn settle_one_delta_tree_blocking<L: crate::vcs_http::git::ShardLender>(
     &mut self,
-    meta: &DispatchMeta,
-    tasks: Vec<slates_git::unpack::DeltaTreeTask>,
-    holds: Vec<Vec<slates_git::Hold>>,
-  ) {
-    if tasks.is_empty() {
-      for tree_holds in holds {
-        for hold in tree_holds {
-          self.admission.release(hold);
-        }
+    lender: &mut L,
+  ) -> Option<Option<u64>> {
+    match self.delta_pool.next_tree().await {
+      Ok(Some((tree_id, verified))) => {
+        let tree_holds = self.wave_holds.remove(&tree_id).unwrap_or_default();
+        let tree_objects = u64::try_from(verified.items.len()).unwrap_or(u64::MAX);
+        lender.lend(|state| self.settle_delta_tree_on_shard(state, verified, tree_holds))?;
+        Some(Some(tree_objects))
       }
-      return;
-    }
-    let ids = self.delta_pool.enqueue_tasks(meta, tasks);
-    for (tree_id, tree_holds) in ids.into_iter().zip(holds) {
-      self.wave_holds.insert(tree_id, tree_holds);
+      Ok(None) => Some(None),
+      Err(()) => {
+        self.clear_pipeline();
+        None
+      }
     }
   }
 
-  /// Extracts ready `OFS_DELTA` trees strictly before `limit_at`, attaches roots, and enqueues
-  /// them into `self.delta_pool` without blocking; returns whether any trees were extracted.
-  async fn extract_and_enqueue_ofs_up_to<L: crate::vcs_http::git::ShardLender>(
+  /// Extracts ready `OFS_DELTA` trees strictly before `limit_at` and progressively streams them
+  /// with admission-charged roots and bounded per-worker slices into `self.delta_pool`.
+  async fn extract_and_stream_ofs_up_to<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     meta: &DispatchMeta,
     limit_at: usize,
+    allow_full_admission: bool,
   ) -> Option<bool> {
     let extracted = match self.session.extract_ofs_delta_forest_up_to(limit_at) {
       Ok(trees) => trees,
@@ -1687,24 +1747,24 @@ impl<P> ReceivePack<P> {
       .iter()
       .fold(0u64, |acc, tree| acc.saturating_add(tree.delta_bytes));
     self.waiting_ofs_bytes = self.waiting_ofs_bytes.saturating_sub(extracted_bytes);
-    let (tasks, holds) = self.attach_roots_for_trees(lender, meta, extracted).await?;
-    self.enqueue_delta_tasks(meta, tasks, holds);
+    self
+      .stream_delta_trees_into_pool(lender, meta, extracted, allow_full_admission)
+      .await?;
     Some(true)
   }
 
   /// Owner-shard inner ingestion loop: feeds raw entries into `Session`/`Reader` until `iter`
-  /// empties, `pending_batch` crosses `batch_target`, or tight admission requires flushing waiting
-  /// `OFS_DELTA` holds mid-stream.
+  /// empties, `pending_batch` crosses `batch_target`, tight admission requires flushing waiting
+  /// `OFS_DELTA` holds mid-stream, or an entry fails validation/admission.
   fn ingest_raw_slice_on_shard(
     &mut self,
     state: &mut ShardState,
     iter: &mut core::iter::Peekable<std::vec::IntoIter<slates_git::unpack::RawEntry>>,
     meta: &DispatchMeta,
-  ) -> (bool, bool) {
+  ) -> RawSliceStop {
     let began = slates_rt::futures::now_ns();
     let target = self.shadow_free_batch_target(meta);
-    let mut should_dispatch = false;
-    let mut tight_ofs = false;
+    let mut stop = RawSliceStop::Done;
     for entry in iter.by_ref() {
       let entry_offset = entry.offset;
       let is_delta = !matches!(
@@ -1716,7 +1776,7 @@ impl<P> ReceivePack<P> {
         Ok(Some(unverified)) => {
           self.pending_batch.push(unverified);
           if self.pending_batch.bytes() >= target {
-            should_dispatch = true;
+            stop = RawSliceStop::DispatchWhole;
             break;
           }
         }
@@ -1724,14 +1784,18 @@ impl<P> ReceivePack<P> {
           if is_delta {
             self.waiting_ofs_bytes = self.waiting_ofs_bytes.saturating_add(payload_len);
           }
-          if self.waiting_ofs_bytes > 0 && self.admission.left() <= meta.window_budget {
-            tight_ofs = true;
+          if (self.waiting_ofs_bytes > 0 || self.delta_pool.has_work())
+            && self.admission.left() <= meta.window_budget
+          {
+            stop = RawSliceStop::TightOfs;
             break;
           }
         }
         Err(refusal) => {
           let at = refusal.pack_offset().unwrap_or(entry_offset);
           self.record_deferred_error(at, refusal);
+          stop = RawSliceStop::Failed;
+          break;
         }
       }
     }
@@ -1741,7 +1805,7 @@ impl<P> ReceivePack<P> {
       PUSH_PHASE_INPUT_NS,
       slates_rt::futures::now_ns().saturating_sub(began),
     );
-    (should_dispatch, tight_ofs)
+    stop
   }
 
   /// Ingests one [`slates_git::unpack::RawEntry`] into `self.session`, automatically yielding the
@@ -1758,14 +1822,15 @@ impl<P> ReceivePack<P> {
     self.session.ingest_raw_entry(entry, &mut self.admission)
   }
 
-  /// Flushes in-flight `Whole` batches and resolves ready `OFS_DELTA` trees mid-stream when tight
-  /// `Admission` leaves less than one window of headroom.
+  /// Flushes in-flight `Whole` batches, drains active streaming delta trees, and resolves ready
+  /// `OFS_DELTA` trees mid-stream when tight `Admission` leaves less than one window of headroom.
   async fn flush_tight_ofs_midstream<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     meta: &DispatchMeta,
   ) -> Option<()> {
     self.whole_compressed.clear(&mut self.admission);
+    self.drain_delta_pool_blocking(lender, true).await?;
     self.flush_all_in_flight(lender, true).await?;
     self.flush_pending_blocking(lender, meta).await?;
     self.run_ofs_delta_forest(lender, meta, true).await?;
@@ -1773,10 +1838,10 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
-  /// Finishes raw pack intake: drains all remaining `Whole` verification batches across 16 cores,
-  /// executes Pass 2A parallel `OFS_DELTA` forest DFS across all 17 cores (including the freed
-  /// inflate helper), enforces deterministic `min-offset` refusal precedence, and completes the
-  /// pack on Shard 0.
+  /// Finishes raw pack intake: drains all remaining `Whole` verification batches across parallel
+  /// workers, executes Pass 2A parallel `OFS_DELTA` forest DFS across all workers (including the
+  /// freed inflate helper), enforces deterministic `min-offset` refusal precedence, and completes
+  /// the pack on Shard 0.
   async fn finish_raw_pipelined_pack<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1818,7 +1883,9 @@ impl<P> ReceivePack<P> {
     meta: &DispatchMeta,
   ) -> Option<()> {
     if !self.pending_batch.is_empty() {
-      let mode = if self.pending_batch.bytes() >= meta.window_bytes && remote_shard_count(meta) > 0
+      self.verify_pool.ensure_workers(meta);
+      let mode = if self.pending_batch.bytes() >= meta.window_bytes
+        && self.verify_pool.has_parallel_workers()
       {
         LaunchMode::RemoteSync
       } else {
@@ -1830,8 +1897,8 @@ impl<P> ReceivePack<P> {
   }
 
   /// Pass 2A: extracts all remaining `OFS_DELTA` dependency trees rooted at settled entries,
-  /// attaches compressed (or quarantined) roots, and drains [`DeltaForestPool`] to completion
-  /// (looping if a settling parent unblocks a waiting child).
+  /// streams compressed (or quarantined) roots progressively, and drains [`DeltaForestPool`] to
+  /// completion (looping if a settling parent unblocks a waiting child).
   async fn run_ofs_delta_forest<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1840,7 +1907,7 @@ impl<P> ReceivePack<P> {
   ) -> Option<()> {
     loop {
       let _ = self
-        .extract_and_enqueue_ofs_up_to(lender, meta, usize::MAX)
+        .extract_and_stream_ofs_up_to(lender, meta, usize::MAX, true)
         .await?;
       if !self.delta_pool.has_work() {
         break;
@@ -1854,70 +1921,151 @@ impl<P> ReceivePack<P> {
     Some(())
   }
 
-  /// Attaches [`slates_git::unpack::DeltaTreeRootBytes`] to each extracted tree, preferring
-  /// zero-inflate [`WholeCompressedArena`] spans for Pass 2A and falling back to
-  /// [`intake::Quarantined::content`] (with cooperative `Away` window bring-back) when uncaptured
-  /// or during Pass 2B `REF_DELTA` resolution.
-  async fn attach_roots_for_trees<L: crate::vcs_http::git::ShardLender>(
+  /// Progressively loads admission-charged roots and dispatches `extracted` trees LPT-heaviest
+  /// first into `self.delta_pool`, bounding materialized roots to `O(workers)` and reserving an
+  /// explicit `worker_admission` hold per active tree so `W` parallel workers never multiply push
+  /// `Admission`.
+  async fn stream_delta_trees_into_pool<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     meta: &DispatchMeta,
-    extracted: Vec<slates_git::unpack::ExtractedDeltaTree>,
-  ) -> Option<(
-    Vec<slates_git::unpack::DeltaTreeTask>,
-    Vec<Vec<slates_git::Hold>>,
-  )> {
-    let worker_admission = self.admission.left().max(meta.window_budget);
-    let mut tasks = Vec::with_capacity(extracted.len());
-    let mut holds = Vec::with_capacity(extracted.len());
+    mut extracted: Vec<slates_git::unpack::ExtractedDeltaTree>,
+    allow_full_admission: bool,
+  ) -> Option<()> {
+    extracted.sort_unstable_by_key(|tree| core::cmp::Reverse(tree.delta_bytes));
+    let active_limit = self.delta_pool.ensure_ready(meta);
+    let queue_cap = active_limit
+      .saturating_mul(PIPELINE_IN_FLIGHT_CREDITS)
+      .max(PIPELINE_IN_FLIGHT_CREDITS);
+    let reserve = if allow_full_admission {
+      0
+    } else {
+      meta.window_budget
+    };
     for mut tree in extracted {
-      let tree_holds = core::mem::take(&mut tree.holds);
-      let Some(root_bytes) = self.load_tree_root_bytes(lender, &tree).await? else {
+      self.drain_ready_delta_trees(lender)?;
+      while self.wave_holds.len() >= queue_cap {
+        let _ = self.settle_one_delta_tree_blocking(lender).await?;
+      }
+      let mut tree_holds = core::mem::take(&mut tree.holds);
+      let Some((root_bytes, root_hold)) = self.load_tree_root_charged(lender, &tree).await? else {
         for hold in tree_holds {
           self.admission.release(hold);
         }
         continue;
       };
-      holds.push(tree_holds);
-      tasks.push(slates_git::unpack::DeltaTreeTask {
-        format: meta.format,
-        worker_admission,
-        room: meta.room,
-        root_at: tree.root_at,
-        root_offset: tree.root_offset,
-        root_kind: tree.root_kind,
-        root_id: tree.root_id,
-        root_depth: tree.root_depth,
-        root_bytes,
-        nodes: tree.nodes,
-        weight: tree.delta_bytes.max(1),
-      });
+      tree_holds.push(root_hold);
+      self
+        .enqueue_with_worker_slice(
+          lender,
+          meta,
+          (active_limit, reserve),
+          (tree, root_bytes, tree_holds),
+        )
+        .await?;
     }
-    Some((tasks, holds))
+    Some(())
   }
 
-  /// Loads root base bytes for one extracted tree: checks [`WholeCompressedArena`] first, then
-  /// reads [`intake::Quarantined::content`] on Shard 0, cooperatively bringing back any let-go
-  /// window (`Away`) before retrying.
-  async fn load_tree_root_bytes<L: crate::vcs_http::git::ShardLender>(
+  /// Reserves a real `worker_admission` hold sliced across concurrent worker slots (draining
+  /// active trees first if a single large root requires more than `1/W` of remaining admission),
+  /// then enqueues the tree into `self.delta_pool`.
+  async fn enqueue_with_worker_slice<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+    (active_limit, reserve): (usize, u64),
+    (tree, root_bytes, mut tree_holds): (
+      slates_git::unpack::ExtractedDeltaTree,
+      slates_git::unpack::DeltaTreeRootBytes,
+      Vec<slates_git::Hold>,
+    ),
+  ) -> Option<()> {
+    let root_uncompressed = match &root_bytes {
+      slates_git::unpack::DeltaTreeRootBytes::Raw(bytes) => {
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+      }
+      slates_git::unpack::DeltaTreeRootBytes::Compressed { size, .. } => {
+        u64::try_from(*size).unwrap_or(u64::MAX)
+      }
+    };
+    let structural = u64::try_from(tree.nodes.len())
+      .unwrap_or(u64::MAX)
+      .saturating_mul(
+        u64::try_from(
+          core::mem::size_of::<slates_git::receive::VerifiedDeltaItem>()
+            .saturating_add(core::mem::size_of::<usize>().saturating_mul(2)),
+        )
+        .unwrap_or(u64::MAX),
+      );
+    let min_need = root_uncompressed
+      .saturating_mul(PIPELINE_BUFFERS)
+      .saturating_add(structural);
+    while self.admission.left().saturating_sub(reserve) < min_need && self.delta_pool.has_work() {
+      let _ = self.settle_one_delta_tree_blocking(lender).await?;
+    }
+    let free_slots = active_limit.saturating_sub(self.wave_holds.len()).max(1);
+    let mut available = self.admission.left().saturating_sub(reserve);
+    if available < min_need {
+      available = self.admission.left();
+    }
+    let per_slot = available
+      .checked_div(u64::try_from(free_slots).unwrap_or(1))
+      .unwrap_or(0);
+    let worker_admission = per_slot.max(min_need.min(available));
+    let Ok(worker_hold) = self.admission.hold(worker_admission) else {
+      for hold in tree_holds {
+        self.admission.release(hold);
+      }
+      return Some(());
+    };
+    tree_holds.push(worker_hold);
+    let task = slates_git::unpack::DeltaTreeTask {
+      format: meta.format,
+      worker_admission,
+      room: meta.room,
+      root_at: tree.root_at,
+      root_offset: tree.root_offset,
+      root_kind: tree.root_kind,
+      root_id: tree.root_id,
+      root_depth: tree.root_depth,
+      root_bytes,
+      nodes: tree.nodes,
+      weight: tree.delta_bytes.max(1),
+    };
+    let tree_id = self.delta_pool.enqueue_one(meta, task);
+    self.wave_holds.insert(tree_id, tree_holds);
+    Some(())
+  }
+
+  /// Loads root base bytes for one extracted tree charged against `self.admission`: checks
+  /// immutable-offset [`WholeCompressedArena`] first, then reads [`intake::Quarantined::content`]
+  /// on Shard 0 guarded by `WaitOnce<u64>` so unrecoverable `Away` windows terminate cleanly
+  /// with `DeltaBaseMissing` instead of looping infinitely.
+  async fn load_tree_root_charged<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     tree: &slates_git::unpack::ExtractedDeltaTree,
-  ) -> Option<Option<slates_git::unpack::DeltaTreeRootBytes>> {
-    if let Some(root_at) = tree.root_at
-      && let Some(compressed) = self.whole_compressed.get_root(root_at)
+  ) -> Option<Option<(slates_git::unpack::DeltaTreeRootBytes, slates_git::Hold)>> {
+    if let Some(root_offset) = tree.root_offset
+      && let Some(pair) = self
+        .whole_compressed
+        .take_charged_root(root_offset, &mut self.admission)
     {
-      return Some(Some(compressed));
+      return Some(Some(pair));
     }
     let root_at = tree.root_at.unwrap_or(0);
     let root_id = tree.root_id;
     let first_offset = tree.nodes.first().map_or(0, |node| node.offset);
-    loop {
+    let stopped = slates_git::away::WaitOnce::<u64>::default();
+    let bytes = loop {
       let read = lender.lend(|state| self.read_quarantined_root(state, root_at, &root_id))?;
       match read {
-        Ok(bytes) => return Some(Some(slates_git::unpack::DeltaTreeRootBytes::Raw(bytes))),
-        Err(true) => self.bring_back_waited().await,
-        Err(false) => {
+        Ok(bytes) => break bytes,
+        Err(Some(away)) if stopped.waits(Some(away)) => {
+          self.bring_back_waited().await;
+        }
+        Err(_) => {
           self.record_deferred_error(
             first_offset,
             slates_git::unpack::Refusal::DeltaBaseMissing {
@@ -1928,18 +2076,38 @@ impl<P> ReceivePack<P> {
           return Some(None);
         }
       }
+    };
+    let needed = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    while self.admission.left() < needed && self.delta_pool.has_work() {
+      let _ = self.settle_one_delta_tree_blocking(lender).await?;
+    }
+    if self.admission.left() < needed && !self.whole_compressed.is_empty() {
+      self.whole_compressed.clear(&mut self.admission);
+    }
+    match self.admission.hold(needed) {
+      Ok(hold) => Some(Some((
+        slates_git::unpack::DeltaTreeRootBytes::Raw(bytes),
+        hold,
+      ))),
+      Err(past) => {
+        self.record_deferred_error(
+          first_offset,
+          slates_git::unpack::Refusal::PastAdmission(past),
+        );
+        Some(None)
+      }
     }
   }
 
   /// Reads uncompressed bytes of settled root `(root_at, root_id)` from quarantine on Shard 0;
-  /// returns `Err(true)` when a let-go window must be brought back (`Away`) or `Err(false)` if
-  /// missing.
+  /// returns `Err(Some(away))` when a let-go window must be brought back (`Away`) or `Err(None)`
+  /// if missing.
   fn read_quarantined_root(
     &mut self,
     state: &mut ShardState,
     root_at: usize,
     root_id: &ObjectId,
-  ) -> Result<Vec<u8>, bool> {
+  ) -> Result<Vec<u8>, Option<u64>> {
     use slates_git::unpack::Contents as _;
     let Self {
       repository,
@@ -1949,7 +2117,7 @@ impl<P> ReceivePack<P> {
     } = self;
     with_room(state, |state| {
       let Some((content, git)) = state.vcs_stores.git_ref(*repository) else {
-        return Err(false);
+        return Err(None);
       };
       let quarantined = intake::Quarantined::new(
         quarantine.as_ref().map(GitPush::quarantine),
@@ -1959,22 +2127,8 @@ impl<P> ReceivePack<P> {
       if let Some(cow) = quarantined.content(root_at, root_id) {
         return Ok(cow.into_owned());
       }
-      Err(quarantined.content_away().is_some())
+      Err(quarantined.content_away())
     })
-  }
-
-  /// Enqueues one wave of [`slates_git::unpack::DeltaTreeTask`]s onto [`DeltaForestPool`] and
-  /// drains it to completion while settling each completed tree immediately on Shard 0.
-  async fn execute_delta_wave<L: crate::vcs_http::git::ShardLender>(
-    &mut self,
-    lender: &mut L,
-    meta: &DispatchMeta,
-    tasks: Vec<slates_git::unpack::DeltaTreeTask>,
-    holds: Vec<Vec<slates_git::Hold>>,
-    count_as_input: bool,
-  ) -> Option<()> {
-    self.enqueue_delta_tasks(meta, tasks, holds);
-    self.drain_delta_pool_blocking(lender, count_as_input).await
   }
 
   /// Drains every pending and in-flight tree in `self.delta_pool`, settling each tree on Shard 0
@@ -1989,11 +2143,8 @@ impl<P> ReceivePack<P> {
       return Some(());
     }
     let mut wave_objects = 0u64;
-    while let Some((tree_id, verified)) = self.delta_pool.next_tree().await {
-      let tree_holds = self.wave_holds.remove(&tree_id).unwrap_or_default();
-      let tree_objects = u64::try_from(verified.items.len()).unwrap_or(u64::MAX);
+    while let Some(tree_objects) = self.settle_one_delta_tree_blocking(lender).await? {
       wave_objects = wave_objects.saturating_add(tree_objects);
-      lender.lend(|state| self.settle_delta_tree_on_shard(state, verified, tree_holds))?;
     }
     lender.lend(|state| {
       if count_as_input {
@@ -2112,6 +2263,10 @@ impl<P> ReceivePack<P> {
       PumpWait::Closed => {
         self.inflate_pump = None;
         Some(None)
+      }
+      PumpWait::Aborted => {
+        self.clear_pipeline();
+        None
       }
     }
   }
@@ -2332,16 +2487,55 @@ impl<P> ReceivePack<P> {
     if extracted.is_empty() {
       return Some(false);
     }
-    let (tasks, holds) = self.attach_roots_for_trees(lender, meta, extracted).await?;
     self
-      .execute_delta_wave(lender, meta, tasks, holds, false)
+      .stream_delta_trees_into_pool(lender, meta, extracted, true)
       .await?;
+    self.drain_delta_pool_blocking(lender, false).await?;
     Some(true)
   }
 
+  /// Streams a wave of thin-pack external-base trees through `self.delta_pool` in LPT order.
+  async fn stream_outside_trees_into_pool<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+    mut trees: Vec<(
+      slates_git::unpack::ExtractedDeltaTree,
+      Vec<u8>,
+      slates_git::Hold,
+    )>,
+  ) -> Option<()> {
+    trees.sort_unstable_by_key(|entry| core::cmp::Reverse(entry.0.delta_bytes));
+    let active_limit = self.delta_pool.ensure_ready(meta);
+    let queue_cap = active_limit
+      .saturating_mul(PIPELINE_IN_FLIGHT_CREDITS)
+      .max(PIPELINE_IN_FLIGHT_CREDITS);
+    for (mut tree, base_bytes, base_hold) in trees {
+      self.drain_ready_delta_trees(lender)?;
+      while self.wave_holds.len() >= queue_cap {
+        let _ = self.settle_one_delta_tree_blocking(lender).await?;
+      }
+      let mut tree_holds = core::mem::take(&mut tree.holds);
+      tree_holds.push(base_hold);
+      self
+        .enqueue_with_worker_slice(
+          lender,
+          meta,
+          (active_limit, 0),
+          (
+            tree,
+            slates_git::unpack::DeltaTreeRootBytes::Raw(base_bytes),
+            tree_holds,
+          ),
+        )
+        .await?;
+    }
+    self.drain_delta_pool_blocking(lender, false).await
+  }
+
   /// Runs one Pass 2B wave of thin-pack external-base `REF_DELTA` trees, cooperatively bringing
-  /// back `Away` windows or finishing with the deterministic earliest unresolved refusal when no
-  /// further bases match.
+  /// back `Away` windows or finishing with the deterministic earliest refusal (checking
+  /// `deferred_error` before `first_unresolved_refusal` so `PastAdmission` is never swallowed).
   async fn resolve_outside_forest_turn<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -2350,29 +2544,8 @@ impl<P> ReceivePack<P> {
     let extracted = lender.lend(|state| self.extract_outside_on_shard(state))?;
     match extracted {
       Ok(slates_git::unpack::OutsideExtract::Trees(trees)) => {
-        let worker_admission = self.admission.left().max(meta.window_budget);
-        let mut tasks = Vec::with_capacity(trees.len());
-        let mut holds = Vec::with_capacity(trees.len());
-        for (mut tree, base_bytes, base_hold) in trees {
-          let mut tree_holds = core::mem::take(&mut tree.holds);
-          tree_holds.push(base_hold);
-          holds.push(tree_holds);
-          tasks.push(slates_git::unpack::DeltaTreeTask {
-            format: meta.format,
-            worker_admission,
-            room: meta.room,
-            root_at: tree.root_at,
-            root_offset: tree.root_offset,
-            root_kind: tree.root_kind,
-            root_id: tree.root_id,
-            root_depth: tree.root_depth,
-            root_bytes: slates_git::unpack::DeltaTreeRootBytes::Raw(base_bytes),
-            nodes: tree.nodes,
-            weight: tree.delta_bytes.max(1),
-          });
-        }
         self
-          .execute_delta_wave(lender, meta, tasks, holds, false)
+          .stream_outside_trees_into_pool(lender, meta, trees)
           .await?;
         Some(Ok(false))
       }
@@ -2380,19 +2553,31 @@ impl<P> ReceivePack<P> {
         self.bring_back_waited().await;
         Some(Ok(false))
       }
-      Ok(slates_git::unpack::OutsideExtract::None) => {
-        if let Some(err) = self.session.first_unresolved_refusal() {
-          self.clear_pipeline();
-          lender.lend(|state| self.finish_resolving_error_on_shard(state, err))?;
-          return Some(Ok(true));
-        }
-        self.finish_resolving_empty(lender)
-      }
+      Ok(slates_git::unpack::OutsideExtract::None) => self.finish_outside_forest_empty(lender),
       Err(failed) => {
         self.clear_pipeline();
         Some(Err(failed))
       }
     }
+  }
+
+  /// Concludes Pass 2B once no more external-base trees can be extracted, preserving any earlier
+  /// `deferred_error` (`PastAdmission`/`AllocationRefused`) ahead of `DeltaBaseMissing`.
+  fn finish_outside_forest_empty<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<Result<bool, PushFailed>> {
+    let err = self
+      .deferred_error
+      .take()
+      .map(|(_, refusal)| refusal)
+      .or_else(|| self.session.first_unresolved_refusal());
+    if let Some(refusal) = err {
+      self.clear_pipeline();
+      lender.lend(|state| self.finish_resolving_error_on_shard(state, refusal))?;
+      return Some(Ok(true));
+    }
+    self.finish_resolving_empty(lender)
   }
 
   /// Extracts thin-pack external-base `REF_DELTA` trees against the repository's index on Shard 0.

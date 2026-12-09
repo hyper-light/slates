@@ -2216,8 +2216,8 @@ fn deferred_pair_session<'r>(
     .unwrap();
   assert_eq!(outcome, super::super::DeferredInput::PackEnded(Ok(())));
   let before_holds = admission.left();
-  let held_bytes = batch.bytes();
   let group = crate::receive::verify_unpacked_group(session.format(), u64::MAX, batch.take());
+  let held_bytes: u64 = group.items.iter().map(|item| item.hold.bytes()).sum();
   (admission, session, site, group, before_holds, held_bytes)
 }
 
@@ -2649,7 +2649,7 @@ struct W12RawDriver<'a, H> {
   session: Session<'a, H>,
   site: MetaCountingSite<'a, Repo>,
   admission: crate::Admission,
-  compressed_map: std::collections::HashMap<usize, (Vec<u8>, usize)>,
+  compressed_map: std::collections::HashMap<u64, (Vec<u8>, usize)>,
   settled_bytes: std::collections::HashMap<crate::object_name::ObjectId, Vec<u8>>,
   deferred_error: Option<(u64, crate::unpack::Refusal)>,
   delta_objects: usize,
@@ -2743,7 +2743,7 @@ impl<'a, H: crate::receive::HiddenRefs> W12RawDriver<'a, H> {
         let (start, len) = entry.compressed_range;
         if len > 0 {
           self.compressed_map.insert(
-            entry.at,
+            entry.offset,
             (
               batch.compressed_wholes[start..start + len].to_vec(),
               entry.payload.len(),
@@ -2766,7 +2766,7 @@ impl<'a, H: crate::receive::HiddenRefs> W12RawDriver<'a, H> {
       return;
     }
     let verified =
-      crate::receive::verify_unpacked_group(self.format, self.admission.left(), wholes);
+      crate::receive::verify_unpacked_group_drop_blobs(self.format, self.admission.left(), wholes);
     let (settled, err) =
       self
         .session
@@ -2824,8 +2824,8 @@ impl<'a, H: crate::receive::HiddenRefs> W12RawDriver<'a, H> {
       Ok(trees) => {
         for tree in trees {
           let root_bytes = if let Some((zlib, size)) = tree
-            .root_at
-            .and_then(|at| self.compressed_map.get(&at).cloned())
+            .root_offset
+            .and_then(|offset| self.compressed_map.get(&offset).cloned())
           {
             DeltaTreeRootBytes::Compressed { zlib, size }
           } else {
@@ -3015,11 +3015,11 @@ fn w12_b1_deep_200_ofs_delta_chain_parity_and_bounded_worker_admission() {
     session_id: None,
     agent: b"slates/test",
   };
-  let mut base = vec![b'a'; 1024];
+  let mut base = vec![b'a'; 4096];
   let mut blobs = vec![base.clone()];
   for step in 0..200usize {
     let mut next = base.clone();
-    next[step % 1024] = u8::try_from((step % 250) + 1).unwrap();
+    next[step % 4096] = u8::try_from((step % 250) + 1).unwrap();
     blobs.push(next.clone());
     base = next;
   }
@@ -3080,8 +3080,9 @@ fn w12_b1_deep_200_ofs_delta_chain_parity_and_bounded_worker_admission() {
   let req = w12_request_with_pack(&[(zero, commit_id, b"refs/heads/main")], &pack);
   let repo = Repo::default();
   let (raw_unpacked, delta_count) =
-    run_w12_b1_raw_pipeline(&advertised, &req, &repo, 64 * 1024, 4096);
-  let raw_kept = raw_unpacked.expect("200-deep chain must succeed under 64 KiB worker admission");
+    run_w12_b1_raw_pipeline(&advertised, &req, &repo, 128 * 1024, 4096);
+  let raw_kept =
+    raw_unpacked.expect("200-deep 800 KiB chain must succeed under 128 KiB worker admission");
   assert_eq!(delta_count, 200);
   assert_eq!(raw_kept.objects.len(), 203);
 
@@ -3211,27 +3212,75 @@ fn w12_b1_mixed_thin_ref_ofs_delta_chain_matches_serial_oracle() {
   assert_eq!(raw_kept, serial_kept);
 }
 
-/// Wave 12.2 hostile-input: deterministic `min-offset` refusal precedence (earlier `OFS_DELTA`
-/// error beats later corrupt zlib) + SHA-1DC collision attack rejection inside `verify_delta_tree`
-/// + `fsck` corruption rejection matching serial `unpack.rs`.
-#[test]
-fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
-  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
-  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
-  use crate::out::Out as _;
-  let format = ObjectFormat::Sha1;
-  let zero = ObjectId::null(format);
-  let advertised = crate::receive::Advertised {
-    format,
+fn w12_sha1_advertised() -> crate::receive::Advertised<'static> {
+  crate::receive::Advertised {
+    format: crate::object_name::ObjectFormat::Sha1,
     atomic: false,
     ofs_delta: true,
     push_options: false,
     session_id: None,
     agent: b"slates/test",
-  };
-  let repo = Repo::default();
+  }
+}
 
-  // (a) Pack with bad OFS_DELTA at earlier offset AND corrupt zlib at later offset.
+fn w12_drain_checking<H: crate::receive::HiddenRefs>(
+  session: &mut Session<'_, H>,
+  repo: &Repo,
+  site: &MetaCountingSite<'_, Repo>,
+  adm: &mut crate::Admission,
+) {
+  while session.is_checking() {
+    let mut clock = Still;
+    let q = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    session.check_turn_with((repo, site), adm, q).unwrap();
+  }
+}
+
+fn w12_ingest_raw_and_settle_wholes<H: crate::receive::HiddenRefs>(
+  session: &mut Session<'_, H>,
+  pack_slice: &[u8],
+  repo: &Repo,
+  adm: &mut crate::Admission,
+) -> (crate::object_name::ObjectId, u64) {
+  use crate::object_name::ObjectFormat;
+  session.note_pack_bytes(pack_slice.len(), adm).unwrap();
+  let mut raw = crate::unpack::RawPackReader::new(ObjectFormat::Sha1, adm.left(), 1 << 20);
+  let mut rb = crate::unpack::RawBatch::default();
+  let step = raw.read_raw(pack_slice, &mut rb, 1 << 20).unwrap();
+  let crate::unpack::RawStatus::Done { checksum, at } = step.status else {
+    panic!("expected Done");
+  };
+  session
+    .begin_raw_pack(rb.objects_declared.unwrap(), adm)
+    .unwrap();
+  let mut wholes = Vec::new();
+  for entry in rb.entries {
+    if let Some(u) = session.ingest_raw_entry(entry, adm).unwrap() {
+      wholes.push(u);
+    }
+  }
+  let v_wholes =
+    crate::receive::verify_unpacked_group_drop_blobs(ObjectFormat::Sha1, adm.left(), wholes);
+  let (settled_w, err_w) = session.settle_deferred_group(v_wholes, repo, adm);
+  assert!(err_w.is_none());
+  for s in settled_w {
+    adm.release(s.hold);
+  }
+  (checksum, at)
+}
+
+fn assert_min_offset_delta_beats_corrupt_zlib(
+  advertised: &crate::receive::Advertised<'_>,
+  repo: &Repo,
+) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  use crate::out::Out as _;
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
   let base = b"valid-base-object-bytes";
   let bad_delta = [0x01u8, 0x01u8];
   let mut pack = Vec::new();
@@ -3271,10 +3320,9 @@ fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
     writer.put(&[0xff, 0xff, 0xff, 0xff]);
     writer.finish().unwrap();
   }
-
   let fake_tip = name_of(format, Kind::Blob, base).unwrap();
   let req = w12_request_with_pack(&[(zero, fake_tip, b"refs/heads/main")], &pack);
-  let (raw_res, _) = run_w12_b1_raw_pipeline(&advertised, &req, &repo, 4 << 20, 4096);
+  let (raw_res, _) = run_w12_b1_raw_pipeline(advertised, &req, repo, 4 << 20, 4096);
   let raw_err = raw_res.expect_err("must fail with earliest delta error");
   assert!(
     matches!(
@@ -3285,9 +3333,17 @@ fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
     "earlier Delta at {bad_delta_off} must beat later Inflate error, got {:?}",
     raw_err.why
   );
+}
 
-  // (b) Parallel fsck deterministic min-offset precedence: two distinct corrupt commits across two
-  // separate OFS_DELTA trees must always report the earliest pack-offset fsck refusal.
+fn assert_two_delta_fsck_reports_earliest(
+  advertised: &crate::receive::Advertised<'_>,
+  repo: &Repo,
+) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let fake_tip = name_of(format, Kind::Blob, b"valid-base-object-bytes").unwrap();
   let good_commit = w12_commit_bytes(&fake_tip, "ok");
   let bad_early = b"tree bad-early-hex\nauthor a <a@b> 1 +0000\n\nearly\n";
   let bad_late = b"tree bad-late-hex!\nauthor a <a@b> 2 +0000\n\nlate\n";
@@ -3327,17 +3383,776 @@ fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
   }
   let bad_early_id = name_of(format, Kind::Commit, bad_early).unwrap();
   let fsck_req = w12_request_with_pack(&[(zero, bad_early_id, b"refs/heads/main")], &fsck_pack);
-  let (fsck_res, _) = run_w12_b1_raw_pipeline(&advertised, &fsck_req, &repo, 4 << 20, 4096);
+  let (fsck_res, _) = run_w12_b1_raw_pipeline(advertised, &fsck_req, repo, 4 << 20, 4096);
   let fsck_err = fsck_res.expect_err("corrupt commit delta must fail fsck");
   assert!(
     matches!(fsck_err.why, crate::receive::PackRefusal::Fsck { id, .. } if id == bad_early_id),
     "expected earliest Fsck for {bad_early_id}, got {:?}",
     fsck_err.why
   );
-  // (c) Verify SHA-1DC detector itself rejects SHAttered raw vector (the exact hasher used by
-  // `RawPackReader` and `name_of` inside `verify_delta_tree`).
+}
+
+fn assert_sha1dc_and_drop_blobs_contract() -> crate::object_name::CollisionAttack {
+  use crate::entry::PACK_HEADER_LEN;
+  use crate::object_name::{Kind, ObjectFormat, name_of};
   const SHATTERED_1: &[u8] = include_bytes!("../../../fixtures/objects/shattered-1.prefix.bin");
   let mut dc = crate::object_name::Hasher::raw(ObjectFormat::Sha1);
   dc.update(SHATTERED_1);
-  assert!(dc.finish().is_err(), "SHA-1DC must reject SHAttered vector");
+  let attack = dc
+    .finish()
+    .expect_err("SHA-1DC must reject SHAttered raw vector");
+
+  let mut adm_col = crate::Admission::new(4 << 20);
+  let blob_bytes = b"blob-dropped-by-worker-after-sha1dc";
+  let expected_blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, blob_bytes).unwrap();
+  let hold_col = adm_col.hold(crate::to_u64(blob_bytes.len())).unwrap();
+  let whole_group = crate::receive::verify_unpacked_group_drop_blobs(
+    ObjectFormat::Sha1,
+    adm_col.left(),
+    vec![crate::unpack::Unverified {
+      at: 0,
+      offset: PACK_HEADER_LEN,
+      stored: crate::to_u64(blob_bytes.len()),
+      crc: 0,
+      kind: Kind::Blob,
+      depth: 0,
+      content: blob_bytes.to_vec(),
+      hold: hold_col,
+    }],
+  );
+  let body = whole_group.items[0]
+    .outcome
+    .as_ref()
+    .expect("valid blob verified");
+  assert_eq!(body.id, expected_blob_id);
+  assert_eq!(body.content_len, crate::to_u64(blob_bytes.len()));
+  assert!(
+    body.content.is_empty(),
+    "verify_unpacked_group_drop_blobs must drop Kind::Blob bytes"
+  );
+  for item in whole_group.items {
+    adm_col.release(item.hold);
+  }
+  attack
+}
+
+fn assert_settle_delta_tree_propagates_collision(
+  advertised: &crate::receive::Advertised<'_>,
+  repo: &Repo,
+  attack: crate::object_name::CollisionAttack,
+) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let base_blob = b"collision-delta-base";
+  let base_id = name_of(format, Kind::Blob, base_blob).unwrap();
+  let col_delta = build_insert_delta(base_blob.len(), b"collision-delta-child");
+  let mut col_pack = Vec::new();
+  let col_delta_off;
+  {
+    let mut cw = crate::pack::Writer::new(format, 2, &mut col_pack);
+    let (b_off, next) = write_pack_entry(
+      &mut cw,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(base_blob.len()).unwrap(),
+      },
+      base_blob,
+    );
+    let (d_off, _) = write_pack_entry(
+      &mut cw,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: b_off },
+        size: u64::try_from(col_delta.len()).unwrap(),
+      },
+      &col_delta,
+    );
+    col_delta_off = d_off;
+    cw.finish().unwrap();
+  }
+  let col_req = w12_request_with_pack(&[(zero, base_id, b"refs/heads/main")], &col_pack);
+  let mut sess = Session::new(advertised, &HIDDEN);
+  let mut site = MetaCountingSite::new(repo);
+  let mut adm = unbounded();
+  let crate::receive::RequestInput::PackBegun { pack_start } = sess
+    .input_request_only(&col_req, &mut site, &mut adm)
+    .unwrap()
+  else {
+    panic!("expected PackBegun");
+  };
+  let _ = w12_ingest_raw_and_settle_wholes(&mut sess, &col_req[pack_start..], repo, &mut adm);
+  let mut trees = sess.extract_ofs_delta_forest().unwrap();
+  assert_eq!(trees.len(), 1);
+  let node = &trees[0].nodes[0];
+  let collision_refusal = crate::unpack::Refusal::Collision {
+    at: col_delta_off,
+    attack,
+  };
+  let col_tree = crate::receive::VerifiedDeltaTree {
+    items: vec![crate::receive::VerifiedDeltaItem {
+      at: node.at,
+      offset: node.offset,
+      stored: node.stored,
+      crc: node.crc,
+      kind: Kind::Blob,
+      depth: 1,
+      base_id,
+      base_offset: Some(PACK_HEADER_LEN),
+      outcome: Err(collision_refusal),
+    }],
+    trees: crate::receive::ChunkTreeTargets::default(),
+    first_error: Some((col_delta_off, collision_refusal)),
+  };
+  let (settled_col, err_col) = sess.settle_delta_tree(col_tree, repo, &mut adm);
+  assert!(settled_col.is_empty());
+  assert_eq!(err_col, Some((col_delta_off, collision_refusal)));
+  for h in core::mem::take(&mut trees[0].holds) {
+    adm.release(h);
+  }
+  let _ = sess
+    .finish_deferred(Err(collision_refusal), &mut site, &mut adm)
+    .unwrap();
+  w12_drain_checking(&mut sess, repo, &site, &mut adm);
+  let col_err = sess
+    .checked()
+    .unwrap()
+    .unpacked
+    .clone()
+    .unwrap()
+    .expect_err("collision must refuse pack");
+  assert!(
+    matches!(
+      col_err.why,
+      crate::receive::PackRefusal::Unpack(crate::unpack::Refusal::Collision { at, .. })
+        if at == col_delta_off
+    ),
+    "expected Collision at {col_delta_off}, got {:?}",
+    col_err.why
+  );
+}
+
+/// Wave 12.2 hostile-input: deterministic `min-offset` refusal precedence (earlier `OFS_DELTA`
+/// error beats later corrupt zlib) + SHA-1DC collision attack rejection inside `verify_delta_tree`
+/// + `fsck` corruption rejection matching serial `unpack.rs`.
+#[test]
+fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
+  let advertised = w12_sha1_advertised();
+  let repo = Repo::default();
+  assert_min_offset_delta_beats_corrupt_zlib(&advertised, &repo);
+  assert_two_delta_fsck_reports_earliest(&advertised, &repo);
+  let attack = assert_sha1dc_and_drop_blobs_contract();
+  assert_settle_delta_tree_propagates_collision(&advertised, &repo, attack);
+}
+
+fn assert_raw_header_past_admission_preserves_count() {
+  use crate::entry::PACK_HEADER_LEN;
+  use crate::object_name::ObjectFormat;
+  use crate::unpack::{RawBatch, RawPackReader, Refusal};
+  let mut big_hdr = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(ObjectFormat::Sha1, 10_000, &mut big_hdr);
+    let _ = &mut w;
+  }
+  let mut raw_hdr = RawPackReader::new(ObjectFormat::Sha1, 1024, 0);
+  let mut out_hdr = RawBatch::default();
+  let hdr_err = raw_hdr
+    .read_raw(&big_hdr, &mut out_hdr, 4096)
+    .expect_err("10_000 records must exceed 1024-byte admission");
+  assert!(matches!(
+    hdr_err,
+    (PACK_HEADER_LEN, Refusal::PastAdmission(_))
+  ));
+  assert_eq!(
+    out_hdr.objects_declared,
+    Some(10_000),
+    "objects_declared must be recorded BEFORE record admission check"
+  );
+}
+
+fn assert_raw_zip_bomb_flushes_before_second_entry() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat};
+  use crate::unpack::{RawBatch, RawPackReader, RawStatus};
+  let blob64 = vec![0u8; 64 * 1024];
+  let mut two_blobs_pack = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(ObjectFormat::Sha1, 2, &mut two_blobs_pack);
+    let (_, next) = write_pack_entry(
+      &mut w,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(blob64.len()).unwrap(),
+      },
+      &blob64,
+    );
+    let _ = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(blob64.len()).unwrap(),
+      },
+      &blob64,
+    );
+    w.finish().unwrap();
+  }
+  let mut raw_bomb = RawPackReader::new(ObjectFormat::Sha1, 80 * 1024, 0);
+  let mut out_bomb = RawBatch::default();
+  let step1 = raw_bomb
+    .read_raw(&two_blobs_pack, &mut out_bomb, 1 << 20)
+    .expect("first 64 KiB blob fits 80 KiB admission");
+  assert_eq!(step1.status, RawStatus::BatchFull);
+  assert_eq!(
+    out_bomb.entries.len(),
+    1,
+    "must flush after 1 entry before allocating a 2nd 64 KiB blob past 80 KiB admission"
+  );
+}
+
+fn assert_raw_empty_blobs_batch_cooperatively() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat};
+  use crate::unpack::{RawBatch, RawPackReader, RawStatus};
+  let mut empty_pack = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(ObjectFormat::Sha1, 512, &mut empty_pack);
+    let mut off = PACK_HEADER_LEN;
+    for _ in 0..512 {
+      let (_, next) = write_pack_entry(
+        &mut w,
+        off,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: 0,
+        },
+        &[],
+      );
+      off = next;
+    }
+    w.finish().unwrap();
+  }
+  let mut raw_empty = RawPackReader::new(ObjectFormat::Sha1, 4 << 20, 0);
+  let mut pos = 0usize;
+  let mut batch_count = 0usize;
+  let mut total_entries = 0usize;
+  let mut cur = RawBatch::default();
+  while pos < empty_pack.len() {
+    let step = raw_empty
+      .read_raw(&empty_pack[pos..], &mut cur, 4096)
+      .expect("empty blobs pack valid");
+    pos += step.consumed;
+    if !cur.entries.is_empty()
+      && matches!(step.status, RawStatus::BatchFull | RawStatus::Done { .. })
+    {
+      batch_count += 1;
+      total_entries += cur.entries.len();
+      cur = RawBatch::default();
+    }
+    if !matches!(step.status, RawStatus::BatchFull) {
+      break;
+    }
+  }
+  assert_eq!(total_entries, 512);
+  assert!(
+    batch_count > 1,
+    "512 empty blobs with 4 KiB cap must yield multiple batches, got {batch_count}"
+  );
+}
+
+fn assert_deferred_batch_charges_empty_blob_footprint() {
+  use crate::entry::PACK_HEADER_LEN;
+  use crate::object_name::Kind;
+  use crate::unpack::{DeferredBatch, Unverified};
+  let mut db = DeferredBatch::default();
+  let mut adm = crate::Admission::new(1024);
+  for idx in 0..16usize {
+    db.push(Unverified {
+      at: idx,
+      offset: PACK_HEADER_LEN,
+      stored: 8,
+      crc: 0,
+      kind: Kind::Blob,
+      depth: 0,
+      content: Vec::new(),
+      hold: adm.hold(0).unwrap(),
+    });
+  }
+  assert!(
+    db.bytes() >= u64::try_from(16 * core::mem::size_of::<Unverified>()).unwrap(),
+    "DeferredBatch must charge structural size_of::<Unverified>() for empty blobs"
+  );
+  db.release_all(&mut adm);
+}
+
+/// R1 regression (Items 1a, 2, 3): `RawPackReader` enforces `batch_byte_cap` and `admission` BEFORE
+/// allocating the next entry, preserves `objects_declared` on header `PastAdmission`, and counts
+/// structural entry footprint for 0-byte empty blobs in both `RawPackReader` and `DeferredBatch`.
+#[test]
+fn w12_b1_r1_raw_pack_reader_bounds_zip_bomb_and_empty_blobs_and_header_count() {
+  assert_raw_header_past_admission_preserves_count();
+  assert_raw_zip_bomb_flushes_before_second_entry();
+  assert_raw_empty_blobs_batch_cooperatively();
+  assert_deferred_batch_charges_empty_blob_footprint();
+}
+
+/// R1 regression (Item 4): `inflate_compressed_entry` loops to `StreamEnd` across multi-block
+/// streams, refuses overlong output with `LongerThanSize`, and rejects trailing bytes past
+/// `StreamEnd`.
+#[test]
+fn w12_b1_r1_inflate_compressed_entry_multistep_overlong_and_trailing() {
+  use crate::unpack::{Refusal, inflate_compressed_entry};
+
+  let encode_zlib = |data: &[u8]| -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::none());
+    std::io::Write::write_all(&mut enc, data).unwrap();
+    enc.finish().unwrap();
+    out
+  };
+
+  // Multi-block stored zlib stream (> 65_535 bytes so multiple stored blocks + trailing Adler-32).
+  let payload: Vec<u8> = (0..131_072u32)
+    .map(|i| u8::try_from((i * 17 + 3) & 0xff).unwrap())
+    .collect();
+  let compressed = encode_zlib(&payload);
+  let inflated = inflate_compressed_entry(&compressed, payload.len(), 12)
+    .expect("multi-block stored zlib must inflate cleanly");
+  assert_eq!(inflated, payload);
+
+  // Overlong stream (valid zlib for 128 bytes, expected_size = 64 -> LongerThanSize).
+  let small = vec![b'x'; 128];
+  let small_z = encode_zlib(&small);
+  let over = inflate_compressed_entry(&small_z, 64, 42);
+  assert!(
+    matches!(over, Err(Refusal::LongerThanSize { at: 42, size: 64 })),
+    "expected LongerThanSize, got {over:?}"
+  );
+
+  // Trailing garbage past StreamEnd -> TrailingBytes.
+  let mut with_garbage = small_z;
+  with_garbage.extend_from_slice(&[0xde, 0xad]);
+  let trailing = inflate_compressed_entry(&with_garbage, 128, 99);
+  assert!(
+    matches!(trailing, Err(Refusal::TrailingBytes { .. })),
+    "expected TrailingBytes, got {trailing:?}"
+  );
+}
+
+struct ScriptedOutside {
+  b1: (crate::object_name::ObjectId, Vec<u8>),
+  b2: (crate::object_name::ObjectId, Vec<u8>),
+  b2_available: core::cell::Cell<bool>,
+  away_id: core::cell::Cell<Option<u64>>,
+}
+
+impl crate::unpack::Outside for ScriptedOutside {
+  fn object(&self, id: &crate::object_name::ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self.away_id.set(None);
+    if *id == self.b1.0 {
+      return Some((crate::object_name::Kind::Blob, &self.b1.1));
+    }
+    if *id == self.b2.0 {
+      if self.b2_available.get() {
+        return Some((crate::object_name::Kind::Blob, &self.b2.1));
+      }
+      self.away_id.set(Some(42));
+      return None;
+    }
+    None
+  }
+
+  fn away(&self) -> Option<u64> {
+    self.away_id.get()
+  }
+}
+
+fn build_two_ref_delta_fixture() -> (Vec<u8>, ScriptedOutside) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  let format = ObjectFormat::Sha1;
+  let b1_bytes = vec![b'1'; 2048];
+  let b2_bytes = vec![b'2'; 2048];
+  let b1_id = name_of(format, Kind::Blob, &b1_bytes).unwrap();
+  let b2_id = name_of(format, Kind::Blob, &b2_bytes).unwrap();
+  let d1 = build_insert_delta(b1_bytes.len(), b"child-1");
+  let d2 = build_insert_delta(b2_bytes.len(), b"child-2");
+  let mut pack = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(format, 2, &mut pack);
+    let (_, next) = write_pack_entry(
+      &mut w,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::RefDelta { base: b1_id },
+        size: u64::try_from(d1.len()).unwrap(),
+      },
+      &d1,
+    );
+    let _ = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::RefDelta { base: b2_id },
+        size: u64::try_from(d2.len()).unwrap(),
+      },
+      &d2,
+    );
+    w.finish().unwrap();
+  }
+  let outside = ScriptedOutside {
+    b1: (b1_id, b1_bytes),
+    b2: (b2_id, b2_bytes),
+    b2_available: core::cell::Cell::new(false),
+    away_id: core::cell::Cell::new(None),
+  };
+  (pack, outside)
+}
+
+fn ingest_pack_into_raw_reader(pack: &[u8]) -> (crate::unpack::Reader<'static>, crate::Admission) {
+  use crate::object_name::ObjectFormat;
+  use crate::unpack::{NoIndex, RawBatch, RawPackReader, Reader};
+  static NO_INDEX: NoIndex = NoIndex;
+  let mut raw = RawPackReader::new(ObjectFormat::Sha1, 1 << 20, 0);
+  let mut rb = RawBatch::default();
+  let _ = raw.read_raw(pack, &mut rb, 1 << 20).unwrap();
+  let mut adm = crate::Admission::new(1 << 20);
+  let mut reader = Reader::new(ObjectFormat::Sha1, &NO_INDEX);
+  reader
+    .begin_raw(rb.objects_declared.unwrap(), &mut adm)
+    .unwrap();
+  for entry in rb.entries {
+    let _ = reader.ingest_raw_entry(entry, &mut adm).unwrap();
+  }
+  (reader, adm)
+}
+
+fn release_outside_wave(
+  wave: Vec<(crate::unpack::ExtractedDeltaTree, Vec<u8>, crate::Hold)>,
+  base_adm: &mut crate::Admission,
+  tree_adm: &mut crate::Admission,
+) {
+  for (tree, _, base_hold) in wave {
+    base_adm.release(base_hold);
+    for h in tree.holds {
+      tree_adm.release(h);
+    }
+  }
+}
+
+fn assert_outside_partial_away_turns(pack: &[u8], outside: &ScriptedOutside) {
+  use crate::unpack::OutsideExtract;
+  let (mut reader, mut adm) = ingest_pack_into_raw_reader(pack);
+  let mut stopped = crate::away::WaitOnce::default();
+
+  let OutsideExtract::Trees(trees1) = reader
+    .extract_outside_delta_forest(outside, &mut adm, &mut stopped)
+    .expect("turn 1 must extract b1")
+  else {
+    panic!("expected Trees for b1");
+  };
+  assert_eq!(trees1.len(), 1);
+  for (tree, _, base_hold) in trees1 {
+    adm.release(base_hold);
+    for h in tree.holds {
+      adm.release(h);
+    }
+  }
+
+  let turn2 = reader
+    .extract_outside_delta_forest(outside, &mut adm, &mut stopped)
+    .expect("turn 2 must report Away");
+  assert!(
+    matches!(turn2, OutsideExtract::Away),
+    "turn 2 must report Away for b2 instead of corrupted WaitOnce -> None, got {turn2:?}"
+  );
+
+  outside.b2_available.set(true);
+  let OutsideExtract::Trees(trees3) = reader
+    .extract_outside_delta_forest(outside, &mut adm, &mut stopped)
+    .expect("turn 3 must extract b2")
+  else {
+    panic!("expected Trees for b2");
+  };
+  assert_eq!(trees3.len(), 1);
+  for (tree, _, base_hold) in trees3 {
+    adm.release(base_hold);
+    for h in tree.holds {
+      adm.release(h);
+    }
+  }
+}
+
+/// R1 regression (Item 7): `extract_outside_delta_forest` does not corrupt `WaitOnce` when
+/// hitting `Away` after extracting an earlier tree, breaks cleanly as a partial wave on
+/// `PastAdmission`, and leaks zero holds on error.
+#[test]
+fn w12_b1_r1_extract_outside_partial_away_and_partial_admission() {
+  use crate::unpack::OutsideExtract;
+  let (pack, outside) = build_two_ref_delta_fixture();
+  assert_outside_partial_away_turns(&pack, &outside);
+
+  let (mut reader2, mut adm2) = ingest_pack_into_raw_reader(&pack);
+  let mut tight_adm = crate::Admission::new(3072);
+  let mut stopped2 = crate::away::WaitOnce::default();
+  let OutsideExtract::Trees(w1) = reader2
+    .extract_outside_delta_forest(&outside, &mut tight_adm, &mut stopped2)
+    .expect("partial wave must break cleanly when 2nd base hits PastAdmission")
+  else {
+    panic!("expected partial Trees wave 1");
+  };
+  assert_eq!(w1.len(), 1);
+  release_outside_wave(w1, &mut tight_adm, &mut adm2);
+  assert_eq!(tight_adm.left(), 3072, "base hold released cleanly");
+  let OutsideExtract::Trees(w2) = reader2
+    .extract_outside_delta_forest(&outside, &mut tight_adm, &mut stopped2)
+    .expect("wave 2 succeeds after wave 1 releases holds")
+  else {
+    panic!("expected wave 2 Trees");
+  };
+  assert_eq!(w2.len(), 1);
+  release_outside_wave(w2, &mut tight_adm, &mut adm2);
+}
+
+fn build_deep_tree_delta_task(worker_admission: u64) -> (crate::unpack::DeltaTreeTask, Vec<u64>) {
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes, DeltaTreeTask};
+  let format = ObjectFormat::Sha1;
+  let blob_id = name_of(format, Kind::Blob, b"tree-target").unwrap();
+  let make_tree = |ver: usize| -> Vec<u8> {
+    let mut tree = Vec::new();
+    for entry_idx in 0..240usize {
+      let name = format!("f-{entry_idx:03}-{ver:04}.txt");
+      tree.extend_from_slice(b"100644 ");
+      tree.extend_from_slice(name.as_bytes());
+      tree.push(0);
+      tree.extend_from_slice(blob_id.as_bytes());
+    }
+    tree
+  };
+  let root_tree = make_tree(0);
+  let root_id = name_of(format, Kind::Tree, &root_tree).unwrap();
+  let mut prev = root_tree.clone();
+  let mut nodes = Vec::new();
+  let mut expected_lens = Vec::new();
+  for step in 1..=256usize {
+    let cur = make_tree(step);
+    let delta = build_insert_delta(prev.len(), &cur);
+    expected_lens.push(u64::try_from(cur.len()).unwrap());
+    nodes.push(DeltaNode {
+      at: step,
+      offset: u64::try_from(step * 100).unwrap(),
+      stored: u64::try_from(delta.len()).unwrap(),
+      crc: 0,
+      delta,
+      parent_in_tree: step.checked_sub(2),
+    });
+    prev = cur;
+  }
+  let task = DeltaTreeTask {
+    format,
+    worker_admission,
+    room: 1 << 20,
+    root_at: Some(0),
+    root_offset: Some(12),
+    root_kind: Kind::Tree,
+    root_id,
+    root_depth: 0,
+    root_bytes: DeltaTreeRootBytes::Raw(root_tree),
+    nodes,
+    weight: 1,
+  };
+  (task, expected_lens)
+}
+
+/// R1 regression (Item 11): deep non-Blob (`Kind::Tree`) delta chain stays strictly bounded under
+/// tight `worker_admission`, preserves exact `content_len` even when cache bytes are dropped, and
+/// produces zero uncharged OOM growth.
+#[test]
+fn w12_b1_r1_verify_delta_tree_deep_non_blob_chain_bounded_under_tight_admission() {
+  let worker_admission = 512 * 1024;
+  let (task, expected_lens) = build_deep_tree_delta_task(worker_admission);
+  let verified = crate::receive::verify_delta_tree(task);
+  assert!(
+    verified.first_error.is_none(),
+    "256-deep tree chain must verify under 512 KiB admission: {:?}",
+    verified.first_error
+  );
+  assert_eq!(verified.items.len(), 256);
+  let mut total_retained_bytes = 0u64;
+  let mut dropped_count = 0usize;
+  for (idx, item) in verified.items.iter().enumerate() {
+    let body = item.outcome.as_ref().expect("item verified");
+    assert_eq!(body.content_len, expected_lens[idx]);
+    assert!(body.fsck_refusal.is_none());
+    if body.content.is_empty() {
+      dropped_count += 1;
+    } else {
+      assert_eq!(
+        u64::try_from(body.content.len()).unwrap(),
+        expected_lens[idx]
+      );
+      total_retained_bytes += u64::try_from(body.content.len()).unwrap();
+    }
+  }
+  assert!(
+    total_retained_bytes <= worker_admission / 2,
+    "retained non-blob bytes ({total_retained_bytes}) must stay <= worker_admission/2 ({})",
+    worker_admission / 2
+  );
+  assert!(
+    dropped_count > 0,
+    "tight worker_admission must drop excess non-blob cache bytes instead of OOMing"
+  );
+}
+
+fn build_two_corrupt_commit_delta_trees_pack()
+-> (Vec<u8>, Vec<u8>, Vec<u8>, crate::object_name::ObjectId) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  let format = ObjectFormat::Sha1;
+  let blob_id = name_of(format, Kind::Blob, b"b").unwrap();
+  let root_early = w12_commit_bytes(&blob_id, "root-early");
+  let root_late = w12_commit_bytes(&blob_id, "root-late");
+  let bad_early = b"tree bad-early-hex\nauthor a <a@b> 1 +0000\n\nearly\n";
+  let bad_late = b"tree bad-late-hex!\nauthor a <a@b> 2 +0000\n\nlate\n";
+  let bad_early_id = name_of(format, Kind::Commit, bad_early).unwrap();
+  let d_early = build_insert_delta(root_early.len(), bad_early);
+  let d_late = build_insert_delta(root_late.len(), bad_late);
+  let mut pack = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(format, 4, &mut pack);
+    let (r1_off, next) = write_pack_entry(
+      &mut w,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Commit),
+        size: u64::try_from(root_early.len()).unwrap(),
+      },
+      &root_early,
+    );
+    let (_, next) = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: r1_off },
+        size: u64::try_from(d_early.len()).unwrap(),
+      },
+      &d_early,
+    );
+    let (r2_off, next) = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::Whole(Kind::Commit),
+        size: u64::try_from(root_late.len()).unwrap(),
+      },
+      &root_late,
+    );
+    let _ = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: r2_off },
+        size: u64::try_from(d_late.len()).unwrap(),
+      },
+      &d_late,
+    );
+    w.finish().unwrap();
+  }
+  (pack, root_early, root_late, bad_early_id)
+}
+
+fn settle_verified_tree_releasing_holds<H: crate::receive::HiddenRefs>(
+  session: &mut Session<'_, H>,
+  verified: crate::receive::VerifiedDeltaTree,
+  repo: &Repo,
+  adm: &mut crate::Admission,
+) {
+  let (settled, err) = session.settle_delta_tree(verified, repo, adm);
+  assert!(err.is_none());
+  for s in settled {
+    adm.release(s.hold);
+  }
+}
+
+/// R1 regression (Item 14): settling a LATER-offset corrupt delta tree BEFORE an EARLIER-offset
+/// corrupt delta tree still reports the earliest pack-offset `fsck` refusal.
+#[test]
+fn w12_b1_r1_out_of_order_two_tree_fsck_reports_earliest_offset() {
+  use crate::object_name::{ObjectFormat, ObjectId};
+  use crate::unpack::{DeltaTreeRootBytes, DeltaTreeTask};
+
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let advertised = w12_sha1_advertised();
+  let repo = Repo::default();
+  let (pack, root_early, root_late, bad_early_id) = build_two_corrupt_commit_delta_trees_pack();
+
+  let req = w12_request_with_pack(&[(zero, bad_early_id, b"refs/heads/main")], &pack);
+  let mut session = Session::new(&advertised, &HIDDEN);
+  let mut site = MetaCountingSite::new(&repo);
+  let mut adm = unbounded();
+  let crate::receive::RequestInput::PackBegun { pack_start } = session
+    .input_request_only(&req, &mut site, &mut adm)
+    .unwrap()
+  else {
+    panic!("expected PackBegun");
+  };
+  let (checksum, at) =
+    w12_ingest_raw_and_settle_wholes(&mut session, &req[pack_start..], &repo, &mut adm);
+  let trees = session.extract_ofs_delta_forest().unwrap();
+  assert_eq!(trees.len(), 2, "must extract 2 separate OFS_DELTA trees");
+  let mut verified_trees = Vec::new();
+  let mut tree_holds = Vec::new();
+  for (mut tree, root) in trees.into_iter().zip([root_early, root_late]) {
+    tree_holds.push(core::mem::take(&mut tree.holds));
+    verified_trees.push(crate::receive::verify_delta_tree(DeltaTreeTask {
+      format,
+      worker_admission: 4 << 20,
+      room: adm.left(),
+      root_at: tree.root_at,
+      root_offset: tree.root_offset,
+      root_kind: tree.root_kind,
+      root_id: tree.root_id,
+      root_depth: tree.root_depth,
+      root_bytes: DeltaTreeRootBytes::Raw(root),
+      nodes: tree.nodes,
+      weight: 1,
+    }));
+  }
+  // Explicitly settle LATER tree BEFORE EARLIER tree!
+  let late_v = verified_trees.pop().unwrap();
+  let early_v = verified_trees.pop().unwrap();
+  settle_verified_tree_releasing_holds(&mut session, late_v, &repo, &mut adm);
+  settle_verified_tree_releasing_holds(&mut session, early_v, &repo, &mut adm);
+  for h in tree_holds.into_iter().flatten() {
+    adm.release(h);
+  }
+  session.complete_raw_trailer(checksum, at);
+  let _ = session
+    .finish_deferred(Ok(()), &mut site, &mut adm)
+    .unwrap();
+  let mut clock = Still;
+  let q = crate::store::hook_view::Quantum {
+    clock: &mut clock,
+    ns: u64::MAX,
+  };
+  let _ = session.resolve_turn_into(&mut site, &mut adm, q).unwrap();
+  w12_drain_checking(&mut session, &repo, &site, &mut adm);
+  let err = session
+    .checked()
+    .unwrap()
+    .unpacked
+    .clone()
+    .unwrap()
+    .expect_err("must fail fsck");
+  assert!(
+    matches!(err.why, crate::receive::PackRefusal::Fsck { id, .. } if id == bad_early_id),
+    "out-of-order 2-tree settle must still report earlier bad_early_id ({bad_early_id}), got {:?}",
+    err.why
+  );
 }

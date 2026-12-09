@@ -3434,6 +3434,7 @@ impl GitPush {
       for item in &mut iter {
         let offset = item.placed.offset;
         let kind = item.placed.kind;
+        let expected_len = item.placed.len;
         let admitted = admit_precomputed_object(
           content,
           store,
@@ -3445,8 +3446,12 @@ impl GitPush {
         // Git packfiles order commits -> trees -> blobs; caching blobs here copies gigabytes of
         // blob bytes into `Recent` only to evict every commit and tree right before connectivity
         // checking (`Checking::turn`, which never reads blobs). Keep commits/trees/tags hot while
-        // any cross-batch blob delta base inflates on demand from the in-RAM pack.
-        if kind != slates_git::object_name::Kind::Blob {
+        // any cross-batch blob delta base inflates on demand from the in-RAM pack; skip caching
+        // when the worker dropped non-blob bytes to respect `worker_admission` so `Recent` is
+        // never poisoned with empty bytes for a non-empty object.
+        if kind != slates_git::object_name::Kind::Blob
+          && u64::try_from(item.content.len()).ok() == Some(expected_len)
+        {
           self.push.keep_read(offset, kind, item.content);
         }
       }

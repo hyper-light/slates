@@ -32,16 +32,6 @@ use slates_git::unpack::{
 
 use super::{DispatchMeta, LaunchMode};
 
-/// Derived: bounded raw-chunk input queue depth for the dedicated parked inflate helper (`64`
-/// chunks × `32 KiB` HTTP read slice = `2 MiB` compressed cushion, ~15 ms of single-core zlib
-/// inflate so the helper never starves during owner-shard settlement while strictly bounded; R3).
-const INFLATE_IN_SLOTS: usize = 64;
-
-/// Derived: bounded raw-entry output queue depth from the dedicated parked inflate helper (`8`
-/// batches = 2× double-buffered wave slack, strictly capped by derived `raw_batch_cap` bytes each
-/// so inflate never stalls behind owner-shard settlement or exceeds memory bounds; R3, Banned #8).
-const INFLATE_OUT_SLOTS: usize = 8;
-
 /// Derived: per-worker delta-tree credit depth on remote shards (`2`: one executing plus one
 /// queued successor so remote shards stay fed during Pass 2A/2B without monopolizing R9 shards; R3).
 const DELTA_REMOTE_CREDITS: usize = 2;
@@ -502,11 +492,13 @@ enum BulkVerifyReply {
 }
 
 /// Self-reporting RAII wrapper for one [`GitVerifyTask`] dispatched onto [`crate::bulk_pool`]:
-/// guarantees either `Done` or `Aborted` is sent back even if the helper stops or unwinds.
+/// guarantees either `Done` or `Aborted` is sent back even if the helper stops or unwinds, and
+/// marks the executing helper stopping before emitting `Aborted` on panic unwind.
 struct BulkVerifyGuard {
   task: Option<GitVerifyTask>,
   reply_tx: Option<slates_rt::sync::Sender<BulkVerifyReply>>,
   worker_idx: Option<usize>,
+  worker_token: Option<crate::bulk_pool::WorkerStopToken>,
 }
 
 impl BulkVerifyGuard {
@@ -518,16 +510,19 @@ impl BulkVerifyGuard {
       task: Some(task),
       reply_tx: Some(reply_tx),
       worker_idx: None,
+      worker_token: None,
     };
-    Box::new(move |worker_idx| guard.run(worker_idx))
+    Box::new(move |worker_idx, stop_token| guard.run(worker_idx, stop_token))
   }
 
-  fn run(mut self, worker_idx: usize) {
+  fn run(mut self, worker_idx: usize, stop_token: crate::bulk_pool::WorkerStopToken) {
     self.worker_idx = Some(worker_idx);
     let Some(task) = self.task.take() else {
       return;
     };
+    self.worker_token = Some(stop_token);
     let verified = run_verify_group_worker(task.group);
+    self.worker_token = None;
     if let Some(tx) = self.reply_tx.take() {
       let _ = tx.try_send(BulkVerifyReply::Done {
         worker_idx,
@@ -544,9 +539,15 @@ impl Drop for BulkVerifyGuard {
     let Some(tx) = self.reply_tx.take() else {
       return;
     };
+    let task = self.task.take();
+    if task.is_none()
+      && let Some(token) = self.worker_token.take()
+    {
+      token.mark_stopping();
+    }
     let _ = tx.try_send(BulkVerifyReply::Aborted {
       worker_idx: self.worker_idx,
-      task: self.task.take(),
+      task,
     });
   }
 }
@@ -599,6 +600,7 @@ pub(super) struct GitVerifyPool {
   bulk_offloaded: u64,
   bulk_preferred: Option<usize>,
   initialized: bool,
+  aborted: bool,
   batches: VecDeque<QueuedBatch>,
   pending_tasks: VecDeque<GitVerifyTask>,
   next_seq: u64,
@@ -682,6 +684,7 @@ impl GitVerifyPool {
     self.workers.clear();
     self.out_rx = None;
     self.initialized = false;
+    self.aborted = false;
   }
 
   /// Drains ready completions, releases every admission hold carried by queued batches (including
@@ -930,52 +933,78 @@ impl GitVerifyPool {
         }
         if let Some(task) = task {
           self.pending_tasks.push_front(task);
+        } else {
+          self.aborted = true;
         }
       }
     }
   }
 
   /// Drains all currently queued completions from both `self.out_rx` (remote shards) and
-  /// `self.bulk_rx` (`BulkPool` helpers) without parking.
+  /// `self.bulk_rx` (`BulkPool` helpers) without parking; returns `false` on any fatal channel
+  /// close or lost in-flight worker reply.
   fn drain_ready_completions(&mut self) -> bool {
-    if !self.drain_remote_completions() {
+    if self.aborted || !self.drain_remote_completions() {
       return false;
     }
-    self.drain_bulk_completions();
-    true
+    self.drain_bulk_completions()
+  }
+
+  /// Handles closure of `self.out_rx` (remote shard reply channel), zeroing remote in-flight slots
+  /// and flagging `self.aborted` whenever any remote task was in flight.
+  fn close_remote_channel(&mut self) {
+    let had_in_flight = self.workers.iter().any(|worker| worker.in_flight > 0);
+    self.out_rx = None;
+    self.workers.clear();
+    if had_in_flight {
+      self.aborted = true;
+    }
+  }
+
+  /// Handles closure of `self.bulk_rx` (`BulkPool` reply channel), zeroing `bulk_in_flight` and
+  /// flagging `self.aborted` whenever any bulk callback was in flight so the pool never deadlocks
+  /// awaiting `self.out_rx` with stale `bulk_in_flight > 0`.
+  fn close_bulk_channel(&mut self) {
+    let had_in_flight = self.bulk_in_flight > 0;
+    self.bulk_rx = None;
+    self.bulk_tx = None;
+    self.bulk_busy.clear();
+    self.bulk_in_flight = 0;
+    if had_in_flight {
+      self.aborted = true;
+    }
   }
 
   /// Drains queued remote-shard completions from `self.out_rx`.
   fn drain_remote_completions(&mut self) -> bool {
     loop {
       let Some(out_rx) = self.out_rx.as_mut() else {
-        return self.workers.is_empty();
+        return !self.aborted && self.workers.is_empty();
       };
       match out_rx.try_recv() {
         Ok(Some(done)) => self.apply_worker_done(done),
-        Ok(None) => return true,
+        Ok(None) => return !self.aborted,
         Err(_) => {
-          self.out_rx = None;
+          self.close_remote_channel();
           return false;
         }
       }
     }
   }
 
-  /// Drains queued `BulkPool` completions from `self.bulk_rx`.
-  fn drain_bulk_completions(&mut self) {
+  /// Drains queued `BulkPool` completions from `self.bulk_rx`; returns `false` if any in-flight
+  /// task was lost or aborted without returning its payload.
+  fn drain_bulk_completions(&mut self) -> bool {
     loop {
       let Some(bulk_rx) = self.bulk_rx.as_mut() else {
-        return;
+        return !self.aborted;
       };
       match bulk_rx.try_recv() {
         Ok(Some(reply)) => self.apply_bulk_reply(reply),
-        Ok(None) => return,
+        Ok(None) => return !self.aborted,
         Err(_) => {
-          self.bulk_rx = None;
-          self.bulk_tx = None;
-          self.bulk_busy.clear();
-          return;
+          self.close_bulk_channel();
+          return !self.aborted;
         }
       }
     }
@@ -988,27 +1017,26 @@ impl GitVerifyPool {
       return;
     };
     let cap = self.bulk_busy.len();
-    while self.bulk_in_flight < cap && crate::bulk_pool::has_eligible_worker(&self.bulk_busy) {
+    while !self.aborted
+      && self.bulk_in_flight < cap
+      && crate::bulk_pool::has_eligible_worker(&self.bulk_busy)
+    {
       let Some(task) = self.pending_tasks.pop_front() else {
         break;
       };
       let callback = BulkVerifyGuard::into_callback(task, reply_tx.clone());
       self.bulk_in_flight = self.bulk_in_flight.saturating_add(1);
-      match crate::bulk_pool::try_dispatch_callback(
+      if let Some(worker_idx) = crate::bulk_pool::try_dispatch_callback(
         self.bulk_preferred.take(),
         &self.bulk_busy,
         callback,
       ) {
-        Ok(worker_idx) => {
-          if let Some(busy) = self.bulk_busy.get_mut(worker_idx) {
-            *busy = true;
-          }
+        if let Some(busy) = self.bulk_busy.get_mut(worker_idx) {
+          *busy = true;
         }
-        Err(unsent) => {
-          drop(unsent);
-          self.drain_bulk_completions();
-          break;
-        }
+      } else {
+        let _ = self.drain_bulk_completions();
+        break;
       }
     }
   }
@@ -1017,6 +1045,9 @@ impl GitVerifyPool {
   /// with available credit below `credit_cap`.
   fn dispatch_ready_tasks(&mut self, credit_cap: usize) -> bool {
     self.dispatch_bulk_tasks();
+    if self.aborted {
+      return false;
+    }
     let mut dispatched = 0u64;
     while let Some(worker_idx) = self.lightest_free_worker(credit_cap) {
       let Some(task) = self.pending_tasks.pop_front() else {
@@ -1069,7 +1100,9 @@ impl GitVerifyPool {
     {
       return Some(front_pos);
     }
-    let reserve = self.workers.len().saturating_mul(VERIFY_WORKER_CREDITS);
+    let reserve = self
+      .parallel_worker_count()
+      .saturating_mul(VERIFY_WORKER_CREDITS);
     if self.pending_tasks.len() > reserve {
       return self.pending_tasks.len().checked_sub(1).filter(|&pos| {
         self
@@ -1139,28 +1172,37 @@ impl GitVerifyPool {
   }
 
   /// Awaits one completion event across remote shards (`self.out_rx`) and parked `BulkPool`
-  /// helpers (`self.bulk_rx`), guarded against deadlocks when zero tasks are in flight.
+  /// helpers (`self.bulk_rx`), surfacing explicit failure on asymmetric reply-channel closure or
+  /// lost in-flight tasks so neither channel can ever deadlock.
   async fn await_one_completion(&mut self) -> bool {
+    if self.aborted {
+      return false;
+    }
     if self.total_in_flight() == 0 {
-      return self.run_one_pending_inline();
+      let ran = self.run_one_pending_inline();
+      if ran {
+        slates_rt::futures::yield_now().await;
+      }
+      return ran;
     }
     match recv_either_opt(&mut self.out_rx, &mut self.bulk_rx).await {
       EitherRecv::First(Ok(done)) => {
         self.apply_worker_done(done);
-        true
+        !self.aborted
       }
       EitherRecv::First(Err(_)) => {
-        self.out_rx = None;
+        self.close_remote_channel();
         false
       }
       EitherRecv::Second(Ok(reply)) => {
         self.apply_bulk_reply(reply);
-        true
+        !self.aborted
       }
       EitherRecv::Second(Err(_)) => {
-        self.bulk_rx = None;
-        self.bulk_tx = None;
-        self.bulk_busy.clear();
+        self.close_bulk_channel();
+        if self.aborted {
+          return false;
+        }
         self.total_in_flight() > 0 || self.run_one_pending_inline()
       }
       EitherRecv::NoneActive => false,
@@ -1255,164 +1297,358 @@ pub(super) enum InflateEvent {
   Failed(u64, UnpackRefusal),
 }
 
-/// Wire message sent back from the dedicated raw-inflate helper to the owner shard.
-enum InflateWire {
-  /// Signals the helper popped one [`InflateIn::Chunk`] from its bounded inbox, freeing one
-  /// input slot without blocking the owner shard on `in_tx.send().await`.
-  InputAck,
+/// Outcome of non-blocking [`RawInflatePump::try_recv_event`].
+pub(super) enum TryInflateRecv {
   Event(InflateEvent),
+  Empty,
+  Aborted,
 }
 
-/// Outcome of [`RawInflatePump::wait_next`] while backpressured on a full input queue or draining
-/// at pack end.
+/// Outcome of [`RawInflatePump::wait_next`] while backpressured on input or draining at pack end.
 pub(super) enum PumpWait {
   Event(InflateEvent),
   InputSlotFree,
   Closed,
+  Aborted,
+}
+
+/// Derived channel capacities and byte-credit bounds for [`RawInflatePump`] (R3, Banned #8).
+#[derive(Clone, Copy, Debug)]
+struct InflatePumpLayout {
+  in_byte_budget: u64,
+  out_byte_budget: u64,
+  in_slots: usize,
+  out_slots: usize,
+}
+
+/// Pure derivation of [`RawInflatePump`] input/output byte budgets and ring capacities from
+/// `window_budget` and `batch_cap` so `in_byte_budget + out_byte_budget == window_budget` (R3).
+fn derive_inflate_pump_layout(window_budget: u64, batch_cap: u64) -> InflatePumpLayout {
+  let window = window_budget.max(batch_cap).max(1);
+  let slots = super::PIPELINE_BUFFERS.saturating_add(1);
+  let in_byte_budget = window.checked_div(slots).unwrap_or(0).max(1);
+  let out_byte_budget = window.saturating_sub(in_byte_budget).max(1);
+  let out_slots = usize::try_from(out_byte_budget.checked_div(batch_cap.max(1)).unwrap_or(1))
+    .unwrap_or(1)
+    .clamp(1, super::PIPELINE_IN_FLIGHT_CREDITS);
+  let chunk_unit = u64::try_from(slates_git::pktline::MAX_DATA)
+    .unwrap_or(1)
+    .max(1);
+  let max_in_slots = usize::try_from(slates_git::receive::UNPACK_LIMIT)
+    .unwrap_or(VERIFY_WORKER_CREDITS)
+    .max(VERIFY_WORKER_CREDITS);
+  let in_slots = usize::try_from(in_byte_budget.checked_div(chunk_unit).unwrap_or(0))
+    .unwrap_or(max_in_slots)
+    .clamp(VERIFY_WORKER_CREDITS, max_in_slots);
+  InflatePumpLayout {
+    in_byte_budget,
+    out_byte_budget,
+    in_slots,
+    out_slots,
+  }
+}
+
+/// Pull-driven inline raw packfile reader state used when no dedicated helper is reserved (R8).
+struct InlineInflateState {
+  reader: Box<RawPackReader>,
+  batch: RawBatch,
+  batch_cap: u64,
+  in_byte_budget: u64,
+  pending_in: VecDeque<Vec<u8>>,
+  pending_offset: usize,
+  pending_bytes: u64,
+  eof_requested: bool,
+  deferred_terminal: Option<InflateEvent>,
+  saw_terminal: bool,
+}
+
+impl InlineInflateState {
+  fn can_accept(&self, len: u64) -> bool {
+    self.pending_in.is_empty() || self.pending_bytes.saturating_add(len) <= self.in_byte_budget
+  }
+
+  fn push_chunk(&mut self, bytes: &[u8]) -> bool {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if !self.can_accept(len) {
+      return false;
+    }
+    self.pending_in.push_back(bytes.to_vec());
+    self.pending_bytes = self.pending_bytes.saturating_add(len);
+    true
+  }
+
+  /// Advances at most ONE bounded [`RawBatch`] or terminal event per pull so Shard 0 never buffers
+  /// an entire zip-bomb chunk synchronously into an unbounded queue.
+  fn step_one(&mut self) -> Option<InflateEvent> {
+    if let Some(terminal) = self.deferred_terminal.take() {
+      self.saw_terminal = true;
+      return Some(terminal);
+    }
+    if self.saw_terminal {
+      return None;
+    }
+    while let Some(front) = self.pending_in.front() {
+      let slice = front.get(self.pending_offset..).unwrap_or_default();
+      let front_len = front.len();
+      match self.reader.read_raw(slice, &mut self.batch, self.batch_cap) {
+        Ok(step) => {
+          self.consume_front(step.consumed, front_len);
+          if let Some(ev) = self.handle_step_status(step.status) {
+            return Some(ev);
+          }
+        }
+        Err((at, refusal)) => {
+          self.clear_pending_input();
+          return Some(self.finish_with_terminal(InflateEvent::Failed(at, refusal)));
+        }
+      }
+    }
+    if self.eof_requested {
+      let terminal = match self.reader.finish_eof() {
+        Ok((checksum, at)) => InflateEvent::Done { checksum, at },
+        Err((at, refusal)) => InflateEvent::Failed(at, refusal),
+      };
+      return Some(self.finish_with_terminal(terminal));
+    }
+    None
+  }
+
+  fn consume_front(&mut self, consumed: usize, front_len: usize) {
+    self.pending_offset = self.pending_offset.saturating_add(consumed);
+    self.pending_bytes = self
+      .pending_bytes
+      .saturating_sub(u64::try_from(consumed).unwrap_or(u64::MAX));
+    if self.pending_offset >= front_len {
+      let _ = self.pending_in.pop_front();
+      self.pending_offset = 0;
+    }
+  }
+
+  fn handle_step_status(&mut self, status: RawStatus) -> Option<InflateEvent> {
+    match status {
+      RawStatus::NeedMore => None,
+      RawStatus::BatchFull => Some(InflateEvent::Batch(core::mem::take(&mut self.batch))),
+      RawStatus::Done { checksum, at } => {
+        self.clear_pending_input();
+        Some(self.finish_with_terminal(InflateEvent::Done { checksum, at }))
+      }
+    }
+  }
+
+  fn clear_pending_input(&mut self) {
+    self.pending_in.clear();
+    self.pending_offset = 0;
+    self.pending_bytes = 0;
+  }
+
+  fn finish_with_terminal(&mut self, terminal: InflateEvent) -> InflateEvent {
+    if !self.batch.is_empty() {
+      self.deferred_terminal = Some(terminal);
+      return InflateEvent::Batch(core::mem::take(&mut self.batch));
+    }
+    self.saw_terminal = true;
+    terminal
+  }
 }
 
 /// Dedicated-helper or R8-inline raw packfile inflate pipeline (Wave 12.2, R2, R3, R8).
 ///
 /// Offloads pack header parsing, entry CRC32, pack SHA-1/SHA-256 checksum, and raw zlib inflate
 /// onto one exclusively reserved parked `BulkPool` helper thread via `try_reserve_dedicated`,
-/// degrading cleanly onto the exact same [`RawPackReader`] inline when `workers == 0`, TLS is
-/// absent, or all helpers are busy. Dropping cancels cleanly with zero leaked handles or bytes.
+/// bounding in-flight compressed input plus inflated output bytes strictly within `window_budget`
+/// via decoupled `ack_rx` and output `credit_tx` channels, and degrading cleanly onto the exact
+/// same [`RawPackReader`] pull-driven inline when `workers == 0`, TLS is absent, or dedicated
+/// slots are saturated. Dropping cancels cleanly with zero leaked handles or bytes.
 pub(super) struct RawInflatePump(RawInflatePumpInner);
 
 enum RawInflatePumpInner {
   Dedicated {
     in_tx: Option<slates_rt::sync::Sender<InflateIn>>,
-    out_rx: slates_rt::sync::ChannelReceiver<InflateWire>,
-    _handle: crate::bulk_pool::DedicatedHandle<()>,
+    out_rx: Option<slates_rt::sync::ChannelReceiver<InflateEvent>>,
+    ack_rx: Option<slates_rt::sync::ChannelReceiver<u64>>,
+    credit_tx: slates_rt::sync::Sender<u64>,
+    _handle: Option<crate::bulk_pool::DedicatedHandle<()>>,
+    in_slots: usize,
+    in_byte_budget: u64,
     in_flight_chunks: usize,
-    finished: bool,
+    in_flight_in_bytes: u64,
+    saw_terminal: bool,
+    aborted: bool,
   },
-  Inline {
-    reader: Box<RawPackReader>,
-    batch: RawBatch,
-    batch_cap: u64,
-    ready: VecDeque<InflateEvent>,
-    finished: bool,
-  },
+  Inline(InlineInflateState),
 }
 
 impl RawInflatePump {
-  /// Starts a raw packfile inflate pump: claims one dedicated parked `BulkPool` helper when
-  /// available, or constructs the exact same [`RawPackReader`] inline (R8). Returns `(pump,
-  /// is_dedicated)`.
+  /// Starts a raw packfile inflate pump bounded by `window_budget`: claims one dedicated parked
+  /// `BulkPool` helper when available, or constructs a pull-driven inline [`RawPackReader`] (R8).
+  /// Returns `(pump, is_dedicated)`.
   pub(super) async fn start(
     format: ObjectFormat,
     admission_limit: u64,
     compressed_budget: u64,
+    window_budget: u64,
     batch_cap: u64,
   ) -> (Self, bool) {
     let batch_cap = batch_cap.max(1);
-    if let Some(worker) = crate::bulk_pool::try_reserve_dedicated() {
-      let wire_cap = INFLATE_OUT_SLOTS.saturating_add(INFLATE_IN_SLOTS);
-      if let (Ok((in_tx, in_rx)), Ok((out_tx, out_rx))) = (
-        slates_rt::sync::channel_with::<InflateIn>(INFLATE_IN_SLOTS, 1),
-        slates_rt::sync::channel_with::<InflateWire>(wire_cap, 1),
-      ) && let Ok(handle) = worker
-        .spawn(move || {
-          run_dedicated_inflate(
-            format,
-            admission_limit,
-            compressed_budget,
-            batch_cap,
-            in_rx,
-            out_tx,
-          );
-        })
-        .await
-      {
-        return (
-          Self(RawInflatePumpInner::Dedicated {
-            in_tx: Some(in_tx),
-            out_rx,
-            _handle: handle,
-            in_flight_chunks: 0,
-            finished: false,
-          }),
-          true,
-        );
-      }
+    let layout = derive_inflate_pump_layout(window_budget, batch_cap);
+    if let Some(worker) = crate::bulk_pool::try_reserve_dedicated()
+      && let Some(pump) = try_start_dedicated_pump(
+        worker,
+        (format, admission_limit, compressed_budget, batch_cap),
+        layout,
+      )
+      .await
+    {
+      return (pump, true);
     }
     (
-      Self(RawInflatePumpInner::Inline {
-        reader: Box::new(RawPackReader::new(
-          format,
-          admission_limit,
-          compressed_budget,
-        )),
-        batch: RawBatch::default(),
+      Self::new_inline(
+        format,
+        admission_limit,
+        compressed_budget,
+        layout,
         batch_cap,
-        ready: VecDeque::new(),
-        finished: false,
-      }),
+      ),
       false,
     )
   }
 
-  /// Whether this pump has already emitted a terminal `Done` or `Failed` event.
+  /// Constructs a pull-driven inline [`RawInflatePump`] directly (R8 fallback and unit tests).
+  fn new_inline(
+    format: ObjectFormat,
+    admission_limit: u64,
+    compressed_budget: u64,
+    layout: InflatePumpLayout,
+    batch_cap: u64,
+  ) -> Self {
+    Self(RawInflatePumpInner::Inline(InlineInflateState {
+      reader: Box::new(RawPackReader::new(
+        format,
+        admission_limit,
+        compressed_budget,
+      )),
+      batch: RawBatch::default(),
+      batch_cap: batch_cap.min(layout.out_byte_budget).max(1),
+      in_byte_budget: layout.in_byte_budget,
+      pending_in: VecDeque::new(),
+      pending_offset: 0,
+      pending_bytes: 0,
+      eof_requested: false,
+      deferred_terminal: None,
+      saw_terminal: false,
+    }))
+  }
+
+  /// Whether this pump has already received a terminal `Done` or `Failed` event.
   pub(super) fn is_finished(&self) -> bool {
     match &self.0 {
-      RawInflatePumpInner::Dedicated { finished, .. }
-      | RawInflatePumpInner::Inline { finished, .. } => *finished,
+      RawInflatePumpInner::Dedicated { saw_terminal, .. } => *saw_terminal,
+      RawInflatePumpInner::Inline(inline) => inline.saw_terminal,
     }
   }
 
-  /// Non-blockingly drains `InputAck`s and accepts `bytes` when an input slot is free; returns
-  /// `false` only when the dedicated helper's bounded input queue is full so the caller drains
-  /// via [`Self::wait_next`] first (100% deadlock-free).
+  /// Returns `payload_bytes` of output byte credit to the dedicated inflate helper once Shard 0
+  /// has ingested a [`RawBatch`], unblocking the helper to inflate subsequent batches within
+  /// `window_budget`.
+  pub(super) fn return_batch_credit(&self, payload_bytes: u64) {
+    if payload_bytes == 0 {
+      return;
+    }
+    if let RawInflatePumpInner::Dedicated { credit_tx, .. } = &self.0 {
+      let _ = credit_tx.try_send(payload_bytes);
+    }
+  }
+
+  /// Drains any non-blocking input-byte acks from `ack_rx` so input credit accounting stays fresh.
+  fn drain_input_acks(&mut self) {
+    let RawInflatePumpInner::Dedicated {
+      ack_rx,
+      in_flight_chunks,
+      in_flight_in_bytes,
+      ..
+    } = &mut self.0
+    else {
+      return;
+    };
+    loop {
+      let Some(rx) = ack_rx.as_mut() else {
+        return;
+      };
+      match rx.try_recv() {
+        Ok(Some(freed)) => {
+          *in_flight_chunks = in_flight_chunks.saturating_sub(1);
+          *in_flight_in_bytes = in_flight_in_bytes.saturating_sub(freed);
+        }
+        Ok(None) => return,
+        Err(_) => {
+          *ack_rx = None;
+          return;
+        }
+      }
+    }
+  }
+
+  /// Non-blockingly accepts `bytes` when input slot and byte budgets allow; returns `false` when
+  /// backpressured or when the dedicated helper closed early so the caller drains via
+  /// [`Self::wait_next`] (never silently dropping pack bytes).
   pub(super) fn try_push_chunk(&mut self, bytes: &[u8]) -> bool {
     if bytes.is_empty() || self.is_finished() {
       return true;
     }
+    self.drain_input_acks();
     match &mut self.0 {
       RawInflatePumpInner::Dedicated {
         in_tx,
+        in_slots,
+        in_byte_budget,
         in_flight_chunks,
+        in_flight_in_bytes,
+        aborted,
         ..
       } => {
-        if *in_flight_chunks >= INFLATE_IN_SLOTS {
+        if *aborted {
+          return false;
+        }
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if *in_flight_chunks >= *in_slots
+          || (*in_flight_chunks > 0 && in_flight_in_bytes.saturating_add(len) > *in_byte_budget)
+        {
           return false;
         }
         let Some(tx) = in_tx.as_ref() else {
-          return true;
+          return false;
         };
         if tx.try_send(InflateIn::Chunk(bytes.to_vec())).is_ok() {
           *in_flight_chunks = in_flight_chunks.saturating_add(1);
+          *in_flight_in_bytes = in_flight_in_bytes.saturating_add(len);
           true
         } else {
           false
         }
       }
-      RawInflatePumpInner::Inline {
-        reader,
-        batch,
-        batch_cap,
-        ready,
-        finished,
-      } => {
-        run_inline_chunk(reader, batch, *batch_cap, bytes, ready, finished);
-        true
-      }
+      RawInflatePumpInner::Inline(inline) => inline.push_chunk(bytes),
     }
   }
 
-  /// Non-blockingly submits end-of-pack EOF; returns `false` only when the dedicated helper's
-  /// bounded input queue is full.
+  /// Non-blockingly submits end-of-pack EOF; returns `false` when the input queue is full or the
+  /// helper closed before emitting a terminal event.
   pub(super) fn try_push_eof(&mut self) -> bool {
     if self.is_finished() {
       return true;
     }
+    self.drain_input_acks();
     match &mut self.0 {
       RawInflatePumpInner::Dedicated {
         in_tx,
+        in_slots,
         in_flight_chunks,
+        aborted,
         ..
       } => {
-        if *in_flight_chunks >= INFLATE_IN_SLOTS {
+        if *aborted {
+          return false;
+        }
+        if *in_flight_chunks >= *in_slots {
           return false;
         }
         let Some(tx) = in_tx.take() else {
@@ -1423,7 +1659,11 @@ impl RawInflatePump {
             *in_flight_chunks = in_flight_chunks.saturating_add(1);
             true
           }
-          Err(slates_rt::sync::SyncError::Closed(_)) => true,
+          Err(slates_rt::sync::SyncError::Closed(_)) => {
+            // Leave `in_tx` dropped so `wait_next()` drains any final `Done`/`Failed` event from
+            // `out_rx` or surfaces `PumpWait::Aborted` if the helper died before terminal.
+            true
+          }
           Err(
             slates_rt::sync::SyncError::Full(_) | slates_rt::sync::SyncError::NotOnShardThread(_),
           ) => {
@@ -1432,231 +1672,320 @@ impl RawInflatePump {
           }
         }
       }
-      RawInflatePumpInner::Inline {
-        reader,
-        batch,
-        ready,
-        finished,
-        ..
-      } => {
-        if !batch.is_empty() {
-          ready.push_back(InflateEvent::Batch(core::mem::take(batch)));
-        }
-        match reader.finish_eof() {
-          Ok((checksum, at)) => ready.push_back(InflateEvent::Done { checksum, at }),
-          Err((at, refusal)) => ready.push_back(InflateEvent::Failed(at, refusal)),
-        }
-        *finished = true;
+      RawInflatePumpInner::Inline(inline) => {
+        inline.eof_requested = true;
         true
       }
     }
   }
 
-  /// Non-blockingly drains the next ready [`InflateEvent`], processing `InputAck`s silently.
-  pub(super) fn try_recv_event(&mut self) -> Option<InflateEvent> {
+  /// Non-blockingly pops the next ready [`InflateEvent`], surfacing [`TryInflateRecv::Aborted`]
+  /// if the dedicated helper closed without emitting a terminal `Done`/`Failed` event.
+  pub(super) fn try_recv_event(&mut self) -> TryInflateRecv {
+    self.drain_input_acks();
     match &mut self.0 {
       RawInflatePumpInner::Dedicated {
         out_rx,
-        in_flight_chunks,
-        finished,
+        saw_terminal,
+        aborted,
         ..
-      } => loop {
-        match out_rx.try_recv() {
-          Ok(Some(InflateWire::InputAck)) => {
-            *in_flight_chunks = in_flight_chunks.saturating_sub(1);
-          }
-          Ok(Some(InflateWire::Event(ev))) => {
+      } => {
+        if *aborted {
+          return TryInflateRecv::Aborted;
+        }
+        let Some(rx) = out_rx.as_mut() else {
+          return if *saw_terminal {
+            TryInflateRecv::Empty
+          } else {
+            *aborted = true;
+            TryInflateRecv::Aborted
+          };
+        };
+        match rx.try_recv() {
+          Ok(Some(ev)) => {
             if matches!(ev, InflateEvent::Done { .. } | InflateEvent::Failed(..)) {
-              *finished = true;
+              *saw_terminal = true;
             }
-            return Some(ev);
+            TryInflateRecv::Event(ev)
           }
-          Ok(None) => return None,
+          Ok(None) => TryInflateRecv::Empty,
           Err(_) => {
-            *finished = true;
-            return None;
+            *out_rx = None;
+            if *saw_terminal {
+              TryInflateRecv::Empty
+            } else {
+              *aborted = true;
+              TryInflateRecv::Aborted
+            }
           }
         }
+      }
+      RawInflatePumpInner::Inline(inline) => match inline.step_one() {
+        Some(ev) => TryInflateRecv::Event(ev),
+        None => TryInflateRecv::Empty,
       },
-      RawInflatePumpInner::Inline { ready, .. } => ready.pop_front(),
     }
   }
 
-  /// Cooperatively awaits the next event or freed input slot from the helper without blocking the
-  /// shard thread.
+  /// Cooperatively awaits the next event or freed input slot without blocking the shard thread,
+  /// returning [`PumpWait::Aborted`] if the dedicated helper exited before emitting `Done`/`Failed`.
   pub(super) async fn wait_next(&mut self) -> PumpWait {
     match &mut self.0 {
       RawInflatePumpInner::Dedicated {
         out_rx,
+        ack_rx,
         in_flight_chunks,
-        finished,
+        in_flight_in_bytes,
+        saw_terminal,
+        aborted,
         ..
-      } => match out_rx.recv().await {
-        Ok(InflateWire::InputAck) => {
-          *in_flight_chunks = in_flight_chunks.saturating_sub(1);
-          PumpWait::InputSlotFree
+      } => {
+        if *aborted {
+          return PumpWait::Aborted;
         }
-        Ok(InflateWire::Event(ev)) => {
-          if matches!(ev, InflateEvent::Done { .. } | InflateEvent::Failed(..)) {
-            *finished = true;
+        loop {
+          match recv_either_opt(out_rx, ack_rx).await {
+            EitherRecv::First(Ok(ev)) => {
+              if matches!(ev, InflateEvent::Done { .. } | InflateEvent::Failed(..)) {
+                *saw_terminal = true;
+              }
+              return PumpWait::Event(ev);
+            }
+            EitherRecv::First(Err(_)) => {
+              *out_rx = None;
+              if *saw_terminal {
+                return PumpWait::Closed;
+              }
+              *aborted = true;
+              return PumpWait::Aborted;
+            }
+            EitherRecv::Second(Ok(freed)) => {
+              *in_flight_chunks = in_flight_chunks.saturating_sub(1);
+              *in_flight_in_bytes = in_flight_in_bytes.saturating_sub(freed);
+              return PumpWait::InputSlotFree;
+            }
+            EitherRecv::Second(Err(_)) => {
+              // Helper closed `ack_tx`; keep polling `out_rx` so any buffered `Batch`/`Done`/`Failed`
+              // is delivered before classifying closure.
+              *ack_rx = None;
+            }
+            EitherRecv::NoneActive => {
+              if *saw_terminal {
+                return PumpWait::Closed;
+              }
+              *aborted = true;
+              return PumpWait::Aborted;
+            }
           }
-          PumpWait::Event(ev)
         }
-        Err(_) => {
-          *finished = true;
-          PumpWait::Closed
-        }
-      },
-      RawInflatePumpInner::Inline { ready, .. } => match ready.pop_front() {
+      }
+      RawInflatePumpInner::Inline(inline) => match inline.step_one() {
         Some(ev) => PumpWait::Event(ev),
-        None => PumpWait::Closed,
+        None if inline.saw_terminal => PumpWait::Closed,
+        None => PumpWait::InputSlotFree,
       },
     }
   }
 }
 
-/// Runs one raw pack chunk inline on the shard when no dedicated helper was reserved (R8).
-fn run_inline_chunk(
-  reader: &mut RawPackReader,
-  batch: &mut RawBatch,
-  batch_cap: u64,
-  bytes: &[u8],
-  ready: &mut VecDeque<InflateEvent>,
-  finished: &mut bool,
-) {
-  let mut pos = 0usize;
-  while pos < bytes.len() && !*finished {
-    let slice = bytes.get(pos..).unwrap_or_default();
-    match reader.read_raw(slice, batch, batch_cap) {
-      Ok(step) => {
-        pos = pos.saturating_add(step.consumed);
-        match step.status {
-          RawStatus::NeedMore => break,
-          RawStatus::BatchFull => {
-            ready.push_back(InflateEvent::Batch(core::mem::take(batch)));
-          }
-          RawStatus::Done { checksum, at } => {
-            if !batch.is_empty() {
-              ready.push_back(InflateEvent::Batch(core::mem::take(batch)));
-            }
-            ready.push_back(InflateEvent::Done { checksum, at });
-            *finished = true;
-            break;
-          }
-        }
-      }
-      Err((at, refusal)) => {
-        if !batch.is_empty() {
-          ready.push_back(InflateEvent::Batch(core::mem::take(batch)));
-        }
-        ready.push_back(InflateEvent::Failed(at, refusal));
-        *finished = true;
-        break;
-      }
-    }
-  }
+/// Allocates bounded channels and spawns [`run_dedicated_inflate`] on `worker`.
+async fn try_start_dedicated_pump(
+  worker: crate::bulk_pool::DedicatedWorker,
+  (format, admission_limit, compressed_budget, batch_cap): (ObjectFormat, u64, u64, u64),
+  layout: InflatePumpLayout,
+) -> Option<RawInflatePump> {
+  let out_cap = layout.out_slots.saturating_add(1);
+  let ack_cap = layout.in_slots.saturating_add(1);
+  let credit_cap = layout.out_slots.saturating_add(2);
+  let (in_tx, in_rx) = slates_rt::sync::channel_with::<InflateIn>(layout.in_slots, 1).ok()?;
+  let (out_tx, out_rx) = slates_rt::sync::channel_with::<InflateEvent>(out_cap, 1).ok()?;
+  let (ack_tx, ack_rx) = slates_rt::sync::channel_with::<u64>(ack_cap, 1).ok()?;
+  let (credit_tx, credit_rx) = slates_rt::sync::channel_with::<u64>(credit_cap, 1).ok()?;
+  let handle = worker
+    .spawn(move || {
+      let mut runner = DedicatedInflateRunner {
+        reader: RawPackReader::new(format, admission_limit, compressed_budget),
+        batch: RawBatch::default(),
+        batch_cap,
+        out_byte_budget: layout.out_byte_budget,
+        inflight_out_bytes: 0,
+        out_tx,
+        credit_rx,
+      };
+      runner.run(in_rx, ack_tx);
+    })
+    .await
+    .ok()?;
+  Some(RawInflatePump(RawInflatePumpInner::Dedicated {
+    in_tx: Some(in_tx),
+    out_rx: Some(out_rx),
+    ack_rx: Some(ack_rx),
+    credit_tx,
+    _handle: Some(handle),
+    in_slots: layout.in_slots,
+    in_byte_budget: layout.in_byte_budget,
+    in_flight_chunks: 0,
+    in_flight_in_bytes: 0,
+    saw_terminal: false,
+    aborted: false,
+  }))
 }
 
-/// Parked dedicated OS-thread raw packfile inflate loop (`RawPackReader`). Exits cleanly the
-/// instant the pack completes, fails, or either channel drops on client disconnect/cancellation.
-fn run_dedicated_inflate(
-  format: ObjectFormat,
-  admission_limit: u64,
-  compressed_budget: u64,
+/// Parked dedicated OS-thread raw packfile inflate runner with explicit output byte-credit
+/// backpressure bounding live inflated bytes strictly within `out_byte_budget`.
+struct DedicatedInflateRunner {
+  reader: RawPackReader,
+  batch: RawBatch,
   batch_cap: u64,
-  mut in_rx: slates_rt::sync::ChannelReceiver<InflateIn>,
-  out_tx: slates_rt::sync::Sender<InflateWire>,
-) {
-  let mut reader = RawPackReader::new(format, admission_limit, compressed_budget);
-  let mut batch = RawBatch::default();
-  while let Ok(msg) = in_rx.blocking_recv() {
-    if out_tx.blocking_send(InflateWire::InputAck).is_err() {
-      return;
-    }
-    match msg {
-      InflateIn::Chunk(bytes) => {
-        if !process_dedicated_chunk(&mut reader, &mut batch, batch_cap, &bytes, &out_tx) {
+  out_byte_budget: u64,
+  inflight_out_bytes: u64,
+  out_tx: slates_rt::sync::Sender<InflateEvent>,
+  credit_rx: slates_rt::sync::ChannelReceiver<u64>,
+}
+
+impl DedicatedInflateRunner {
+  /// Loops receiving raw pack chunks until pack completion, refusal, or channel disconnect.
+  fn run(
+    &mut self,
+    mut in_rx: slates_rt::sync::ChannelReceiver<InflateIn>,
+    ack_tx: slates_rt::sync::Sender<u64>,
+  ) {
+    while let Ok(msg) = in_rx.blocking_recv() {
+      match msg {
+        InflateIn::Chunk(bytes) => {
+          let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+          if ack_tx.try_send(len).is_err() {
+            return;
+          }
+          if !self.process_chunk(&bytes) {
+            return;
+          }
+        }
+        InflateIn::Eof => {
+          let _ = ack_tx.try_send(0);
+          self.finish_eof();
           return;
         }
       }
-      InflateIn::Eof => {
-        if !batch.is_empty()
-          && out_tx
-            .blocking_send(InflateWire::Event(InflateEvent::Batch(core::mem::take(
-              &mut batch,
-            ))))
-            .is_err()
-        {
-          return;
-        }
-        let terminal = match reader.finish_eof() {
-          Ok((checksum, at)) => InflateEvent::Done { checksum, at },
-          Err((at, refusal)) => InflateEvent::Failed(at, refusal),
-        };
-        let _ = out_tx.blocking_send(InflateWire::Event(terminal));
-        return;
-      }
     }
   }
-}
 
-/// Inflates one received pack chunk on the dedicated helper thread; returns `false` when done,
-/// failed, or the owner shard closed `out_tx`.
-fn process_dedicated_chunk(
-  reader: &mut RawPackReader,
-  batch: &mut RawBatch,
-  batch_cap: u64,
-  bytes: &[u8],
-  out_tx: &slates_rt::sync::Sender<InflateWire>,
-) -> bool {
-  let mut pos = 0usize;
-  while pos < bytes.len() {
-    let slice = bytes.get(pos..).unwrap_or_default();
-    match reader.read_raw(slice, batch, batch_cap) {
-      Ok(step) => {
-        pos = pos.saturating_add(step.consumed);
-        match step.status {
-          RawStatus::NeedMore => return true,
-          RawStatus::BatchFull => {
-            let full = core::mem::take(batch);
-            if out_tx
-              .blocking_send(InflateWire::Event(InflateEvent::Batch(full)))
-              .is_err()
-            {
-              return false;
-            }
-          }
-          RawStatus::Done { checksum, at } => {
-            if !batch.is_empty()
-              && out_tx
-                .blocking_send(InflateWire::Event(InflateEvent::Batch(core::mem::take(
-                  batch,
-                ))))
-                .is_err()
-            {
-              return false;
-            }
-            let _ = out_tx.blocking_send(InflateWire::Event(InflateEvent::Done { checksum, at }));
-            return false;
-          }
-        }
-      }
-      Err((at, refusal)) => {
-        if !batch.is_empty()
-          && out_tx
-            .blocking_send(InflateWire::Event(InflateEvent::Batch(core::mem::take(
-              batch,
-            ))))
-            .is_err()
-        {
+  /// Drains all already-returned output byte credits without blocking.
+  fn drain_credits(&mut self) {
+    while let Ok(Some(returned)) = self.credit_rx.try_recv() {
+      self.inflight_out_bytes = self.inflight_out_bytes.saturating_sub(returned);
+    }
+  }
+
+  /// Blocks until one output byte credit returns from Shard 0; returns `false` if Shard 0 dropped.
+  fn wait_for_credit(&mut self) -> bool {
+    let Ok(returned) = self.credit_rx.blocking_recv() else {
+      return false;
+    };
+    self.inflight_out_bytes = self.inflight_out_bytes.saturating_sub(returned);
+    self.drain_credits();
+    true
+  }
+
+  /// Sends `self.batch` to Shard 0 and accounts its `payload_bytes` against `inflight_out_bytes`.
+  fn send_batch(&mut self) -> bool {
+    if self.batch.is_empty() {
+      return true;
+    }
+    let full = core::mem::take(&mut self.batch);
+    let batch_bytes = full.payload_bytes;
+    if self
+      .out_tx
+      .blocking_send(InflateEvent::Batch(full))
+      .is_err()
+    {
+      return false;
+    }
+    self.inflight_out_bytes = self.inflight_out_bytes.saturating_add(batch_bytes);
+    true
+  }
+
+  /// Inflates one received pack chunk while strictly obeying output byte credits.
+  fn process_chunk(&mut self, bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+      self.drain_credits();
+      if self.inflight_out_bytes > 0
+        && self
+          .inflight_out_bytes
+          .saturating_add(self.batch.payload_bytes)
+          >= self.out_byte_budget
+      {
+        if !self.wait_for_credit() {
           return false;
         }
-        let _ = out_tx.blocking_send(InflateWire::Event(InflateEvent::Failed(at, refusal)));
-        return false;
+        continue;
+      }
+      let remaining_out = self.out_byte_budget.saturating_sub(self.inflight_out_bytes);
+      let step_cap = if self.inflight_out_bytes == 0 {
+        self.batch_cap
+      } else {
+        self.batch_cap.min(remaining_out.max(1))
+      };
+      let allow_over_cap = self.inflight_out_bytes == 0;
+      let slice = bytes.get(pos..).unwrap_or_default();
+      match self
+        .reader
+        .read_raw_bounded(slice, &mut self.batch, step_cap, allow_over_cap)
+      {
+        Ok(step) => {
+          pos = pos.saturating_add(step.consumed);
+          if !self.handle_raw_status(step.status) {
+            return false;
+          }
+          if step.status == RawStatus::NeedMore {
+            return true;
+          }
+        }
+        Err((at, refusal)) => {
+          if self.send_batch() {
+            let _ = self.out_tx.blocking_send(InflateEvent::Failed(at, refusal));
+          }
+          return false;
+        }
+      }
+    }
+    true
+  }
+
+  /// Handles one [`RawStatus`] step inside [`Self::process_chunk`].
+  fn handle_raw_status(&mut self, status: RawStatus) -> bool {
+    match status {
+      RawStatus::NeedMore => true,
+      RawStatus::BatchFull => {
+        if !self.batch.is_empty() {
+          self.send_batch()
+        } else {
+          self.wait_for_credit()
+        }
+      }
+      RawStatus::Done { checksum, at } => {
+        if self.send_batch() {
+          let _ = self
+            .out_tx
+            .blocking_send(InflateEvent::Done { checksum, at });
+        }
+        false
       }
     }
   }
-  true
+
+  /// Flushes any trailing partial batch and emits the EOF terminal event.
+  fn finish_eof(&mut self) {
+    if !self.send_batch() {
+      return;
+    }
+    let terminal = match self.reader.finish_eof() {
+      Ok((checksum, at)) => InflateEvent::Done { checksum, at },
+      Err((at, refusal)) => InflateEvent::Failed(at, refusal),
+    };
+    let _ = self.out_tx.blocking_send(terminal);
+  }
 }
 
 /// One delta tree task sent to a remote shard worker inside [`DeltaForestPool`].
@@ -1687,12 +2016,14 @@ enum BulkDeltaReply {
   },
 }
 
-/// RAII self-reporting guard for one [`DeltaTreeTask`] dispatched onto [`crate::bulk_pool`].
+/// RAII self-reporting guard for one [`DeltaTreeTask`] dispatched onto [`crate::bulk_pool`]:
+/// marks the executing helper stopping before emitting `Aborted` on panic unwind.
 struct BulkDeltaGuard {
   tree_idx: usize,
   task: Option<DeltaTreeTask>,
   reply_tx: Option<slates_rt::sync::Sender<BulkDeltaReply>>,
   worker_idx: Option<usize>,
+  worker_token: Option<crate::bulk_pool::WorkerStopToken>,
 }
 
 impl BulkDeltaGuard {
@@ -1706,16 +2037,19 @@ impl BulkDeltaGuard {
       task: Some(task),
       reply_tx: Some(reply_tx),
       worker_idx: None,
+      worker_token: None,
     };
-    Box::new(move |worker_idx| guard.run(worker_idx))
+    Box::new(move |worker_idx, stop_token| guard.run(worker_idx, stop_token))
   }
 
-  fn run(mut self, worker_idx: usize) {
+  fn run(mut self, worker_idx: usize, stop_token: crate::bulk_pool::WorkerStopToken) {
     self.worker_idx = Some(worker_idx);
     let Some(task) = self.task.take() else {
       return;
     };
+    self.worker_token = Some(stop_token);
     let verified = slates_git::receive::verify_delta_tree(task);
+    self.worker_token = None;
     if let Some(tx) = self.reply_tx.take() {
       let _ = tx.try_send(BulkDeltaReply::Done {
         worker_idx,
@@ -1731,10 +2065,16 @@ impl Drop for BulkDeltaGuard {
     let Some(tx) = self.reply_tx.take() else {
       return;
     };
+    let task = self.task.take();
+    if task.is_none()
+      && let Some(token) = self.worker_token.take()
+    {
+      token.mark_stopping();
+    }
     let _ = tx.try_send(BulkDeltaReply::Aborted {
       worker_idx: self.worker_idx,
       tree_idx: self.tree_idx,
-      task: self.task.take(),
+      task,
     });
   }
 }
@@ -1744,6 +2084,7 @@ struct DeltaRemoteSlot {
   in_tx: slates_rt::sync::Sender<RemoteDeltaTask>,
   in_flight: usize,
   in_flight_weight: u64,
+  dead: bool,
 }
 
 /// Persistent cooperative remote-shard delta worker paced by [`VerifyWorkerPace`] (R9).
@@ -1810,13 +2151,14 @@ fn spawn_delta_worker_slot(
     in_tx,
     in_flight: 0,
     in_flight_weight: 0,
+    dead: false,
   })
 }
 
-/// Parallel 16-core (`BulkPool` parked helpers + remote spinning shards) delta-forest executor
-/// for Pass 2A (`OFS_DELTA`) and Pass 2B (`REF_DELTA` + thin-pack external bases), streaming
-/// verified trees back in strict deterministic `0..len` order while workers keep crunching (R2,
-/// R8, R9).
+/// Parallel (`BulkPool` parked helpers + remote spinning shards) delta-forest executor for Pass 2A
+/// (`OFS_DELTA`) and Pass 2B (`REF_DELTA` + thin-pack external bases), streaming each completed
+/// tree back immediately upon completion for zero head-of-line buffering while callers enforce
+/// deterministic `min-offset` refusal and `fsck` precedence (R2, R8, R9).
 #[derive(Default)]
 pub(super) struct DeltaForestPool {
   remotes: Vec<DeltaRemoteSlot>,
@@ -1829,6 +2171,7 @@ pub(super) struct DeltaForestPool {
   bulk_offloaded: u64,
   bulk_preferred: Option<usize>,
   initialized: bool,
+  aborted: bool,
   quantum_ns: u64,
   pending: VecDeque<(usize, DeltaTreeTask)>,
   ready: VecDeque<(usize, VerifiedDeltaTree)>,
@@ -1836,6 +2179,13 @@ pub(super) struct DeltaForestPool {
 }
 
 impl DeltaForestPool {
+  /// Lazily initializes `BulkPool` + remote-shard delta workers for this push and returns the
+  /// active parallel worker slot count (`>= 1` including owner-shard fallback).
+  pub(super) fn ensure_ready(&mut self, meta: &DispatchMeta) -> usize {
+    self.ensure_workers(meta);
+    self.parallel_worker_count().max(1)
+  }
+
   /// Lazily initializes `BulkPool` + remote-shard delta workers for this push.
   fn ensure_workers(&mut self, meta: &DispatchMeta) {
     if self.initialized {
@@ -1902,11 +2252,13 @@ impl DeltaForestPool {
     self.remotes.clear();
     self.remote_rx = None;
     self.initialized = false;
+    self.aborted = false;
   }
 
-  /// Number of parallel worker slots (`BulkPool` + remote shards) currently configured.
+  /// Number of live parallel worker slots (`BulkPool` + non-dead remote shards).
   pub(super) fn parallel_worker_count(&self) -> usize {
-    self.bulk_busy.len().saturating_add(self.remotes.len())
+    let live_remotes = self.remotes.iter().filter(|slot| !slot.dead).count();
+    self.bulk_busy.len().saturating_add(live_remotes)
   }
 
   /// Number of un-dispatched delta trees queued in `self.pending`.
@@ -1919,36 +2271,32 @@ impl DeltaForestPool {
     !self.ready.is_empty() || self.total_in_flight() > 0 || !self.pending.is_empty()
   }
 
-  /// Enqueues a streaming wave of [`DeltaTreeTask`]s, sorting the new wave LPT-heaviest first for
-  /// dispatch while returning assigned monotonic `tree_id`s matching the caller's `tasks` order so
-  /// each completed tree can settle immediately with zero head-of-line buffering.
-  pub(super) fn enqueue_tasks(
-    &mut self,
-    meta: &DispatchMeta,
-    tasks: Vec<DeltaTreeTask>,
-  ) -> Vec<usize> {
+  /// Enqueues one [`DeltaTreeTask`] progressively onto the pool, returning its monotonic `tree_id`.
+  pub(super) fn enqueue_one(&mut self, meta: &DispatchMeta, task: DeltaTreeTask) -> usize {
     self.ensure_workers(meta);
-    let mut ids = Vec::with_capacity(tasks.len());
-    let mut indexed = Vec::with_capacity(tasks.len());
-    for task in tasks {
-      let id = self.next_tree_id;
-      self.next_tree_id = self.next_tree_id.saturating_add(1);
-      ids.push(id);
-      indexed.push((id, task));
-    }
-    indexed.sort_unstable_by(|a, b| b.1.weight.cmp(&a.1.weight).then_with(|| a.0.cmp(&b.0)));
-    self.pending.extend(indexed);
+    let id = self.next_tree_id;
+    self.next_tree_id = self.next_tree_id.saturating_add(1);
+    self.pending.push_back((id, task));
     self.pump();
-    ids
+    id
   }
 
   /// Non-blockingly drains completed delta trees and pops one ready `(tree_id, VerifiedDeltaTree)`
-  /// for immediate owner-shard settlement while keeping workers continuously fed.
-  pub(super) fn try_pop_ready_tree(&mut self) -> Option<(usize, VerifiedDeltaTree)> {
+  /// for immediate owner-shard settlement while keeping workers continuously fed. Returns `Err(())`
+  /// if any in-flight worker channel closed or aborted without returning its task.
+  pub(super) fn try_pop_ready_tree(&mut self) -> Result<Option<(usize, VerifiedDeltaTree)>, ()> {
     self.pump();
-    let ready = self.ready.pop_front()?;
+    if self.aborted {
+      return Err(());
+    }
+    let Some(ready) = self.ready.pop_front() else {
+      return Ok(None);
+    };
     self.pump();
-    Some(ready)
+    if self.aborted {
+      return Err(());
+    }
+    Ok(Some(ready))
   }
 
   /// Total active tasks currently running across `BulkPool` and remote shards.
@@ -1960,17 +2308,46 @@ impl DeltaForestPool {
     remote.saturating_add(self.bulk_in_flight)
   }
 
+  /// Handles closure of `self.remote_rx`, clearing remote slots (zeroing remote in-flight) and
+  /// flagging `self.aborted` if any remote tree was in flight.
+  fn close_remote_channel(&mut self) {
+    let had_in_flight = self.remotes.iter().any(|slot| slot.in_flight > 0);
+    self.remote_rx = None;
+    self.remotes.clear();
+    if had_in_flight {
+      self.aborted = true;
+    }
+  }
+
+  /// Handles closure of `self.bulk_rx`, zeroing `bulk_in_flight` and flagging `self.aborted` if
+  /// any bulk delta tree was in flight so the pool never deadlocks awaiting `remote_rx`.
+  fn close_bulk_channel(&mut self) {
+    let had_in_flight = self.bulk_in_flight > 0;
+    self.bulk_rx = None;
+    self.bulk_tx = None;
+    self.bulk_busy.clear();
+    self.bulk_in_flight = 0;
+    if had_in_flight {
+      self.aborted = true;
+    }
+  }
+
   /// Non-blockingly drains completed delta trees and refills idle `BulkPool` and remote workers
   /// while bounding `self.ready` to at most `parallel_worker_count().max(2)` completed trees so
   /// worker outputs never pile up ahead of Shard 0 settlement (Banned #8).
   fn pump(&mut self) {
     self.drain_ready();
+    if self.aborted {
+      return;
+    }
     let ready_cap = self.parallel_worker_count().max(VERIFY_WORKER_CREDITS);
     if self.ready.len() >= ready_cap {
       return;
     }
     self.dispatch_bulk();
-    self.dispatch_remotes();
+    if !self.aborted {
+      self.dispatch_remotes();
+    }
   }
 
   /// Drains ready remote and `BulkPool` completions without parking.
@@ -1980,7 +2357,7 @@ impl DeltaForestPool {
         Ok(Some(done)) => self.apply_remote_done(done),
         Ok(None) => break,
         Err(_) => {
-          self.remote_rx = None;
+          self.close_remote_channel();
           break;
         }
       }
@@ -1990,9 +2367,7 @@ impl DeltaForestPool {
         Ok(Some(reply)) => self.apply_bulk_reply(reply),
         Ok(None) => break,
         Err(_) => {
-          self.bulk_rx = None;
-          self.bulk_tx = None;
-          self.bulk_busy.clear();
+          self.close_bulk_channel();
           break;
         }
       }
@@ -2040,6 +2415,8 @@ impl DeltaForestPool {
         }
         if let Some(task) = task {
           self.pending.push_front((tree_idx, task));
+        } else {
+          self.aborted = true;
         }
       }
     }
@@ -2050,27 +2427,26 @@ impl DeltaForestPool {
       return;
     };
     let cap = self.bulk_busy.len();
-    while self.bulk_in_flight < cap && crate::bulk_pool::has_eligible_worker(&self.bulk_busy) {
+    while !self.aborted
+      && self.bulk_in_flight < cap
+      && crate::bulk_pool::has_eligible_worker(&self.bulk_busy)
+    {
       let Some((tree_idx, task)) = self.pending.pop_front() else {
         break;
       };
       let callback = BulkDeltaGuard::into_callback(tree_idx, task, reply_tx.clone());
       self.bulk_in_flight = self.bulk_in_flight.saturating_add(1);
-      match crate::bulk_pool::try_dispatch_callback(
+      if let Some(worker_idx) = crate::bulk_pool::try_dispatch_callback(
         self.bulk_preferred.take(),
         &self.bulk_busy,
         callback,
       ) {
-        Ok(worker_idx) => {
-          if let Some(busy) = self.bulk_busy.get_mut(worker_idx) {
-            *busy = true;
-          }
+        if let Some(busy) = self.bulk_busy.get_mut(worker_idx) {
+          *busy = true;
         }
-        Err(unsent) => {
-          drop(unsent);
-          self.drain_ready();
-          break;
-        }
+      } else {
+        self.drain_ready();
+        break;
       }
     }
   }
@@ -2080,7 +2456,7 @@ impl DeltaForestPool {
       .remotes
       .iter()
       .enumerate()
-      .filter(|(_, worker)| worker.in_flight < DELTA_REMOTE_CREDITS)
+      .filter(|(_, worker)| !worker.dead && worker.in_flight < DELTA_REMOTE_CREDITS)
       .min_by_key(|(idx, worker)| (worker.in_flight_weight, worker.in_flight, *idx))
       .map(|(idx, _)| idx)
   }
@@ -2101,8 +2477,19 @@ impl DeltaForestPool {
           worker.in_flight_weight = worker.in_flight_weight.saturating_add(weight);
         }
         Err(err) => {
+          let closed = matches!(err, slates_rt::sync::SyncError::Closed(_));
           let back = unpack_send_error(err);
           self.pending.push_front((back.tree_idx, back.task));
+          if closed {
+            worker.dead = true;
+            if worker.in_flight > 0 {
+              worker.in_flight = 0;
+              worker.in_flight_weight = 0;
+              self.aborted = true;
+              break;
+            }
+            continue;
+          }
           break;
         }
       }
@@ -2110,36 +2497,45 @@ impl DeltaForestPool {
   }
 
   /// Awaits and returns the next completed `(tree_id, VerifiedDeltaTree)` immediately upon
-  /// completion so Shard 0 overlaps settlement continuously with all 17 parallel workers while
-  /// keeping live result memory bounded to `O(workers)` (falling back cooperatively inline when
-  /// zero parallel workers exist, R8).
-  pub(super) async fn next_tree(&mut self) -> Option<(usize, VerifiedDeltaTree)> {
+  /// completion so the owner shard overlaps settlement continuously with all parallel workers
+  /// while keeping live result memory bounded to `O(workers)` (falling back cooperatively inline
+  /// when zero parallel workers exist, R8). Returns `Err(())` if any worker channel closed or
+  /// aborted while tasks were in flight (zero silent drops or deadlocks).
+  pub(super) async fn next_tree(&mut self) -> Result<Option<(usize, VerifiedDeltaTree)>, ()> {
+    if self.aborted {
+      return Err(());
+    }
     if !self.has_work() {
-      return None;
+      return Ok(None);
     }
     let mut pace = VerifyWorkerPace::new(self.quantum_ns);
     loop {
       self.pump();
+      if self.aborted {
+        return Err(());
+      }
       if let Some(ready) = self.ready.pop_front() {
         self.pump();
-        return Some(ready);
+        return if self.aborted {
+          Err(())
+        } else {
+          Ok(Some(ready))
+        };
       }
       if self.total_in_flight() == 0 {
-        let (tree_id, task) = self.pending.pop_front()?;
+        let Some((tree_id, task)) = self.pending.pop_front() else {
+          return Ok(None);
+        };
         let verified = slates_git::receive::verify_delta_tree(task);
         pace.maybe_yield().await;
-        return Some((tree_id, verified));
+        return Ok(Some((tree_id, verified)));
       }
       match recv_either_opt(&mut self.remote_rx, &mut self.bulk_rx).await {
         EitherRecv::First(Ok(done)) => self.apply_remote_done(done),
-        EitherRecv::First(Err(_)) => self.remote_rx = None,
+        EitherRecv::First(Err(_)) => self.close_remote_channel(),
         EitherRecv::Second(Ok(reply)) => self.apply_bulk_reply(reply),
-        EitherRecv::Second(Err(_)) => {
-          self.bulk_rx = None;
-          self.bulk_tx = None;
-          self.bulk_busy.clear();
-        }
-        EitherRecv::NoneActive => return None,
+        EitherRecv::Second(Err(_)) => self.close_bulk_channel(),
+        EitherRecv::NoneActive => return Err(()),
       }
     }
   }
@@ -2166,6 +2562,7 @@ impl GitVerifyPool {
       bulk_offloaded: 0,
       bulk_preferred: None,
       initialized: true,
+      aborted: false,
       batches: VecDeque::new(),
       pending_tasks: VecDeque::new(),
       next_seq: 0,
@@ -2541,8 +2938,29 @@ mod w12_b1_tests {
           let _ = push.input_pipelined(&mut lender, piece).await;
         }
         drop(push);
-        // Dedicated worker must be immediately reclaimable after drop.
-        let reclaimed = crate::bulk_pool::try_reserve_dedicated().is_some();
+        // Every allowed dedicated slot (all `max_dedicated_workers(worker_count())`) must be
+        // immediately reclaimable after drop, proving zero leaked reservations and enforcing cap.
+        let cap = crate::bulk_pool::max_dedicated_workers(crate::bulk_pool::worker_count());
+        let mut held = Vec::with_capacity(cap);
+        for _ in 0..cap {
+          let mut tries = 0usize;
+          let claimed = loop {
+            if let Some(worker) = crate::bulk_pool::try_reserve_dedicated() {
+              break Some(worker);
+            }
+            tries += 1;
+            if tries >= 256 {
+              break None;
+            }
+            slates_rt::futures::yield_now().await;
+          };
+          if let Some(worker) = claimed {
+            held.push(worker);
+          }
+        }
+        let extra_refused = crate::bulk_pool::try_reserve_dedicated().is_none();
+        let reclaimed = held.len() == cap && extra_refused;
+        drop(held);
         let _ = c_tx.send(reclaimed);
       })
       .expect("spawn cancel");
@@ -2623,5 +3041,335 @@ mod w12_b1_tests {
         "BulkPool must run parallel workers (tasks={bulk_tasks}, max_workers={bulk_workers})"
       );
     }
+  }
+
+  /// Builds a valid packfile containing `count` zero-filled blobs of `blob_size` bytes each
+  /// (high-ratio zip-bomb pattern: tiny compressed stream, large uncompressed expansion).
+  fn build_zero_blob_zip_pack(count: u32, blob_size: usize) -> Vec<u8> {
+    let payload = vec![0u8; blob_size];
+    let mut pack = Vec::new();
+    let mut writer = slates_git::pack::Writer::new(ObjectFormat::Sha1, count, &mut pack);
+    let mut next = entry::PACK_HEADER_LEN;
+    for _ in 0..count {
+      let (_, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(payload.len()).unwrap(),
+        },
+        &payload,
+      );
+      next = after;
+    }
+    writer.finish().unwrap();
+    pack
+  }
+
+  /// R1 regression (Items 1b, 1c, 5):
+  /// - Pull-driven `RawInflatePump::Inline` produces at most ONE bounded `RawBatch` per pull;
+  /// - Dedicated `RawInflatePump` enforces output byte-credit backpressure within `window_budget`
+  ///   instead of flooding unbounded batches ahead of Shard 0;
+  /// - Unexpected dedicated channel close without `Done`/`Failed` surfaces `PumpWait::Aborted`
+  ///   and `TryInflateRecv::Aborted` (never silent `Closed` / false `Truncated`).
+  #[test]
+  fn w12_b1_r1_raw_inflate_pump_zip_bomb_bounded_and_abort_surfaces() {
+    use super::{
+      InflateEvent, InflateIn, PumpWait, RawInflatePump, RawInflatePumpInner, TryInflateRecv,
+      derive_inflate_pump_layout,
+    };
+
+    let pack = build_zero_blob_zip_pack(16, 16 * 1024);
+    let window_budget = 64 * 1024u64;
+    let batch_cap = 20 * 1024u64;
+
+    // (a) Pull-driven Inline: pushing the whole pack buffers compressed input only, and each
+    // `try_recv_event` yields at most one bounded `RawBatch`.
+    let layout = derive_inflate_pump_layout(window_budget, batch_cap);
+    let mut inline = RawInflatePump::new_inline(ObjectFormat::Sha1, 1 << 20, 0, layout, batch_cap);
+    assert!(inline.try_push_chunk(&pack));
+    assert!(inline.try_push_eof());
+    let mut inline_batches = 0usize;
+    let mut inline_entries = 0usize;
+    let mut saw_done = false;
+    loop {
+      match inline.try_recv_event() {
+        TryInflateRecv::Event(InflateEvent::Batch(batch)) => {
+          inline_batches += 1;
+          inline_entries += batch.entries.len();
+          assert!(
+            batch.entries.len() <= 2,
+            "inline batch must stay bounded to batch_cap (got {} entries)",
+            batch.entries.len()
+          );
+        }
+        TryInflateRecv::Event(InflateEvent::Done { .. }) => {
+          saw_done = true;
+          break;
+        }
+        TryInflateRecv::Event(InflateEvent::Failed(at, r)) => {
+          panic!("unexpected inline failure at {at}: {r:?}");
+        }
+        TryInflateRecv::Empty => break,
+        TryInflateRecv::Aborted => panic!("inline must not abort"),
+      }
+    }
+    assert!(saw_done && inline_entries == 16 && inline_batches >= 8);
+
+    // (b) Dedicated byte-credit backpressure + (c) Aborted detection on a real BulkPool daemon.
+    let daemon = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, bool, bool)>(1);
+    let pack_clone = pack;
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let (mut pump, dedicated) =
+          RawInflatePump::start(ObjectFormat::Sha1, 1 << 20, 0, window_budget, batch_cap).await;
+        let mut pos = 0usize;
+        let mut batches = 0usize;
+        let mut entries = 0usize;
+        let mut done_ok = false;
+        for chunk in pack_clone.chunks(8192) {
+          pos += chunk.len();
+          while !pump.try_push_chunk(chunk) {
+            match pump.wait_next().await {
+              PumpWait::InputSlotFree => {}
+              PumpWait::Event(InflateEvent::Batch(batch)) => {
+                let bytes = batch.payload_bytes;
+                batches += 1;
+                entries += batch.entries.len();
+                pump.return_batch_credit(bytes);
+              }
+              PumpWait::Event(InflateEvent::Done { .. }) => {
+                done_ok = true;
+                break;
+              }
+              other => panic!(
+                "unexpected pump wait during push at {pos}: {:?}",
+                matches!(other, PumpWait::Aborted)
+              ),
+            }
+          }
+        }
+        while !pump.try_push_eof() {
+          if let PumpWait::Event(InflateEvent::Batch(batch)) = pump.wait_next().await {
+            let bytes = batch.payload_bytes;
+            batches += 1;
+            entries += batch.entries.len();
+            pump.return_batch_credit(bytes);
+          }
+        }
+        while !done_ok {
+          match pump.wait_next().await {
+            PumpWait::InputSlotFree => {}
+            PumpWait::Event(InflateEvent::Batch(batch)) => {
+              let bytes = batch.payload_bytes;
+              batches += 1;
+              entries += batch.entries.len();
+              pump.return_batch_credit(bytes);
+            }
+            PumpWait::Event(InflateEvent::Done { .. }) => done_ok = true,
+            PumpWait::Closed | PumpWait::Aborted => break,
+            PumpWait::Event(InflateEvent::Failed(at, r)) => {
+              panic!("unexpected failure at {at}: {r:?}")
+            }
+          }
+        }
+        drop(pump);
+
+        // (c) Aborted pump when out_tx closes before Done/Failed.
+        let (in_tx, _in_rx) = slates_rt::sync::channel_with::<InflateIn>(2, 1).unwrap();
+        let (out_tx, out_rx) = slates_rt::sync::channel_with::<InflateEvent>(2, 1).unwrap();
+        let (ack_tx, ack_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
+        let (credit_tx, _credit_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
+        drop(out_tx);
+        drop(ack_tx);
+        let mut aborted_pump = RawInflatePump(RawInflatePumpInner::Dedicated {
+          in_tx: Some(in_tx),
+          out_rx: Some(out_rx),
+          ack_rx: Some(ack_rx),
+          credit_tx,
+          _handle: None,
+          in_slots: 2,
+          in_byte_budget: 4096,
+          in_flight_chunks: 0,
+          in_flight_in_bytes: 0,
+          saw_terminal: false,
+          aborted: false,
+        });
+        let saw_aborted = matches!(aborted_pump.wait_next().await, PumpWait::Aborted)
+          && matches!(aborted_pump.try_recv_event(), TryInflateRecv::Aborted);
+        let _ = tx.send((
+          batches,
+          entries,
+          done_ok && (!dedicated || batches >= 8),
+          saw_aborted,
+        ));
+      })
+      .expect("spawn pump test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (batches, entries, ok, saw_aborted) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("pump test recv");
+    daemon.stop();
+    assert!(
+      ok && entries == 16 && batches >= 8,
+      "batches={batches} entries={entries}"
+    );
+    assert!(
+      saw_aborted,
+      "early channel close without terminal must surface PumpWait::Aborted"
+    );
+  }
+
+  /// R1 regression (Item 12): asymmetric reply-channel closure (`bulk_rx` closed while `remote_rx`
+  /// stays alive, `remote_rx` closed while `bulk_rx` stays alive, or `Aborted { task: None }`)
+  /// terminates immediately with explicit failure in BOTH `DeltaForestPool` and `GitVerifyPool`
+  /// without ever deadlocking.
+  #[test]
+  fn w12_b1_r1_delta_and_verify_pool_asymmetric_close_never_deadlocks() {
+    use super::{
+      BulkDeltaReply, BulkVerifyReply, DeltaForestPool, DeltaRemoteSlot, GitVerifyDone,
+      GitVerifyPool, RemoteDeltaDone, RemoteDeltaTask, VerifyGroup, VerifyWorkerSlot,
+    };
+
+    let daemon = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let (tx, rx) = std::sync::mpsc::sync_channel::<[bool; 5]>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        // Case 1: DeltaForestPool bulk_rx closes while remote_rx stays open with 1 in-flight each.
+        let (r_in_tx, _r_in_rx) = slates_rt::sync::channel::<RemoteDeltaTask>(2).unwrap();
+        let (_r_out_tx, r_out_rx) = slates_rt::sync::channel::<RemoteDeltaDone>(2).unwrap();
+        let (b_tx, b_rx) = slates_rt::sync::channel_with::<BulkDeltaReply>(2, 1).unwrap();
+        drop(b_tx);
+        let mut dp1 = DeltaForestPool {
+          remotes: vec![DeltaRemoteSlot {
+            in_tx: r_in_tx,
+            in_flight: 1,
+            in_flight_weight: 1,
+            dead: false,
+          }],
+          remote_rx: Some(r_out_rx),
+          bulk_tx: None,
+          bulk_rx: Some(b_rx),
+          bulk_busy: vec![true],
+          bulk_seen: vec![false],
+          bulk_in_flight: 1,
+          initialized: true,
+          ..DeltaForestPool::default()
+        };
+        let case1 = dp1.next_tree().await.is_err();
+
+        // Case 2: DeltaForestPool remote_rx closes while bulk_rx stays open with 1 in-flight each.
+        let (r_in_tx2, _r_in_rx2) = slates_rt::sync::channel::<RemoteDeltaTask>(2).unwrap();
+        let (r_out_tx2, r_out_rx2) = slates_rt::sync::channel::<RemoteDeltaDone>(2).unwrap();
+        let (_b_tx2, b_rx2) = slates_rt::sync::channel_with::<BulkDeltaReply>(2, 1).unwrap();
+        drop(r_out_tx2);
+        let mut dp2 = DeltaForestPool {
+          remotes: vec![DeltaRemoteSlot {
+            in_tx: r_in_tx2,
+            in_flight: 1,
+            in_flight_weight: 1,
+            dead: false,
+          }],
+          remote_rx: Some(r_out_rx2),
+          bulk_tx: None,
+          bulk_rx: Some(b_rx2),
+          bulk_busy: vec![true],
+          bulk_seen: vec![false],
+          bulk_in_flight: 1,
+          initialized: true,
+          ..DeltaForestPool::default()
+        };
+        let case2 = dp2.next_tree().await.is_err();
+
+        // Case 3: DeltaForestPool receives BulkDeltaReply::Aborted { task: None }.
+        let (b_tx3, b_rx3) = slates_rt::sync::channel_with::<BulkDeltaReply>(2, 1).unwrap();
+        let _ = b_tx3.try_send(BulkDeltaReply::Aborted {
+          worker_idx: Some(0),
+          tree_idx: 0,
+          task: None,
+        });
+        let mut dp3 = DeltaForestPool {
+          bulk_tx: Some(b_tx3),
+          bulk_rx: Some(b_rx3),
+          bulk_busy: vec![true],
+          bulk_seen: vec![false],
+          bulk_in_flight: 1,
+          initialized: true,
+          ..DeltaForestPool::default()
+        };
+        let case3 = dp3.next_tree().await.is_err();
+
+        // Case 4: GitVerifyPool bulk_rx closes while out_rx stays open with 1 in-flight each.
+        let (v_in_tx, _v_in_rx) = slates_rt::sync::channel(2).unwrap();
+        let (_v_out_tx, v_out_rx) = slates_rt::sync::channel::<GitVerifyDone>(2).unwrap();
+        let (vb_tx, vb_rx) = slates_rt::sync::channel_with::<BulkVerifyReply>(2, 1).unwrap();
+        drop(vb_tx);
+        let mut vp4 = GitVerifyPool::from_test_parts(
+          vec![VerifyWorkerSlot {
+            in_tx: v_in_tx,
+            in_flight: 1,
+            in_flight_weight: 1,
+          }],
+          v_out_rx,
+          1_000_000,
+          65_536,
+        );
+        vp4.bulk_rx = Some(vb_rx);
+        vp4.bulk_busy = vec![true];
+        vp4.bulk_in_flight = 1;
+        let _ = vp4.push_test_batch(vec![VerifyGroup {
+          format: ObjectFormat::Sha1,
+          room: 4096,
+          bytes: 16,
+          objects: Vec::new(),
+        }]);
+        let case4 = vp4.await_front_batch(false).await.is_none();
+
+        // Case 5: GitVerifyPool receives BulkVerifyReply::Aborted { task: None }.
+        let (v_in_tx5, _v_in_rx5) = slates_rt::sync::channel(2).unwrap();
+        let (_v_out_tx5, v_out_rx5) = slates_rt::sync::channel::<GitVerifyDone>(2).unwrap();
+        let (vb_tx5, vb_rx5) = slates_rt::sync::channel_with::<BulkVerifyReply>(2, 1).unwrap();
+        let _ = vb_tx5.try_send(BulkVerifyReply::Aborted {
+          worker_idx: Some(0),
+          task: None,
+        });
+        let mut vp5 = GitVerifyPool::from_test_parts(
+          vec![VerifyWorkerSlot {
+            in_tx: v_in_tx5,
+            in_flight: 0,
+            in_flight_weight: 0,
+          }],
+          v_out_rx5,
+          1_000_000,
+          65_536,
+        );
+        vp5.bulk_tx = Some(vb_tx5);
+        vp5.bulk_rx = Some(vb_rx5);
+        vp5.bulk_busy = vec![true];
+        vp5.bulk_in_flight = 1;
+        let _ = vp5.push_test_batch(vec![VerifyGroup {
+          format: ObjectFormat::Sha1,
+          room: 4096,
+          bytes: 16,
+          objects: Vec::new(),
+        }]);
+        let case5 = vp5.await_front_batch(false).await.is_none();
+
+        let _ = tx.send([case1, case2, case3, case4, case5]);
+      })
+      .expect("spawn asymmetric close test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let results = rx
+      .recv_timeout(std::time::Duration::from_secs(10))
+      .expect("asymmetric close test must terminate immediately without deadlocking");
+    daemon.stop();
+    assert_eq!(
+      results,
+      [true, true, true, true, true],
+      "all 5 asymmetric close / Aborted(None) cases must fail cleanly without deadlocking"
+    );
   }
 }
