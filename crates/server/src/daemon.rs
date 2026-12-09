@@ -6052,6 +6052,7 @@ async fn init_shard(
     start_report: None,
     dead_clients: std::collections::VecDeque::new(),
     reaper_task: None,
+    #[cfg(any(target_os = "macos", windows))]
     exit_watcher: crate::reap::ExitWatcher::default(),
     capture_deadlines: crate::deadlines::CaptureDeadlines::new(),
     deadline_task: None,

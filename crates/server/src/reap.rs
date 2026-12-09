@@ -67,12 +67,11 @@ struct WatchedPid {
 /// - macOS: one shared `kqueue` (`slates_ipc::exit_watch::ExitMux`) watching all distinct client
 ///   PIDs seated on this shard, so 10,000 clients cost 1 FD and 1 task per shard instead of 10,000.
 /// - Windows: one shared `ExitWatch` task and process handle per distinct live client PID per shard.
-/// - Linux / other: unused (Linux detects hang-up via each client's control socket).
+#[cfg(any(target_os = "macos", windows))]
 #[derive(Debug, Default)]
 pub(crate) struct ExitWatcher {
   #[cfg(target_os = "macos")]
   mux: Option<slates_ipc::exit_watch::ExitMux>,
-  #[cfg(any(target_os = "macos", windows))]
   pids: std::collections::BTreeMap<u32, WatchedPid>,
 }
 

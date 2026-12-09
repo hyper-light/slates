@@ -514,6 +514,15 @@ fn ended_counter(why: Unjudged) -> &'static str {
   }
 }
 
+/// Whether a ledger with `descriptor` is held by `hold`: `false` without an open descriptor (never calling `hold`) or
+/// when `hold` reports no anchor or a refusal.
+fn hold_with_descriptor<F, E>(
+  descriptor: Option<F>,
+  hold: impl FnOnce(F) -> Option<Result<(), E>>,
+) -> bool {
+  descriptor.is_some_and(|fd| matches!(hold(fd), Some(Ok(()))))
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
   use std::os::fd::OwnedFd;
@@ -590,21 +599,16 @@ mod linux {
       LedgerView::new(self, self.record.geometry)
     }
 
-    /// Its object's descriptor, lent: what the anchor is handed to hold.
-    pub(super) fn object_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-      self.object.as_fd()
+    /// Its object's descriptor, lent while open: what the anchor is handed to hold.
+    pub(super) fn object_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+      self.object.try_as_fd()
     }
 
     /// Asks the anchor to hold it; whether the anchor does.
     pub(crate) fn hold(&self) -> bool {
-      matches!(
-        crate::anchor_hold::hold_copy(
-          self.record.copy_id(),
-          &self.record.encode(),
-          self.object_fd(),
-        ),
-        Some(Ok(()))
-      )
+      super::hold_with_descriptor(self.object_fd(), |fd| {
+        crate::anchor_hold::hold_copy(self.record.copy_id(), &self.record.encode(), fd)
+      })
     }
   }
 
@@ -879,7 +883,7 @@ mod tests {
 
   use super::{
     Adoption, Geometry, LEDGER_RECORD_BYTES, LedgerRecord, LedgerView, Resume, SLOT_WORDS,
-    SendLedger, Stores, Unjudged, adoption, newest, next_generation, resume,
+    SendLedger, Stores, Unjudged, adoption, hold_with_descriptor, newest, next_generation, resume,
   };
 
   /// §4.6, A-113's Linux half, A-550: a held connection is served on only when its stream stands on a record's boundary.
@@ -1230,6 +1234,32 @@ mod tests {
     );
   }
 
+  /// §4.6, A-550: holding a ledger requires an open descriptor and an accepting anchor. Do: attempt to hold with no
+  /// descriptor, with an anchor acceptance, with an anchor refusal, and without an anchor. Expect `false` without
+  /// calling `hold` when the descriptor is absent, `true` with the descriptor forwarded only on `Some(Ok(()))`, and
+  /// `false` on refusal or no anchor.
+  #[test]
+  fn holding_a_ledger_refuses_cleanly_without_an_open_descriptor() {
+    let mut called = false;
+    assert!(!hold_with_descriptor(None::<u32>, |_| {
+      called = true;
+      Some(Ok::<(), ()>(()))
+    }));
+    assert!(!called, "absent descriptor must not invoke hold");
+
+    let mut received = None;
+    assert!(hold_with_descriptor(Some(42u32), |fd| {
+      received = Some(fd);
+      Some(Ok::<(), ()>(()))
+    }));
+    assert_eq!(received, Some(42u32));
+
+    assert!(!hold_with_descriptor(Some(42u32), |_| Some(Err(()))));
+    assert!(!hold_with_descriptor(Some(42u32), |_| {
+      None::<Result<(), ()>>
+    }));
+  }
+
   /// A-550, Linux: a ledger's object outlives the daemon that wrote it. Do: make a ledger, claim a slot, begin a send
   /// and commit it, begin another; hand a duplicate of the object to a successor and drop the writer; adopt it with its
   /// record, and with a record of another size. Expect the successor to read the second send in flight behind the
@@ -1247,7 +1277,8 @@ mod tests {
     assert!(writer.view().begin(slot, 120));
     assert!(writer.view().commit(slot));
     assert!(writer.view().begin(slot, 64));
-    let copy = |ledger: &Ledger| rustix::io::fcntl_dupfd_cloexec(ledger.object_fd(), 0).unwrap();
+    let copy =
+      |ledger: &Ledger| rustix::io::fcntl_dupfd_cloexec(ledger.object_fd().unwrap(), 0).unwrap();
     let handed = copy(&writer);
     let mismatched = copy(&writer);
     drop(writer);

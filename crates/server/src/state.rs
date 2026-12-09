@@ -738,7 +738,8 @@ pub struct ShardState {
   /// The shard's reaper task, woken when a client's watch reports it gone while the reaper idles (A-475).
   pub(crate) reaper_task: Option<slates_rt::TaskId>,
   /// Per-shard multiplexed client-process exit watcher (macOS: one shared `kqueue` for all client
-  /// PIDs; Windows: one shared process watch per distinct PID; Linux: no-op, uses control sockets).
+  /// PIDs; Windows: one shared process watch per distinct PID; Linux uses per-client control sockets).
+  #[cfg(any(target_os = "macos", windows))]
   pub(crate) exit_watcher: crate::reap::ExitWatcher,
   /// The seats whose status capture has a deadline, by it (A-522, `crate::deadlines`): a seat once at most.
   pub(crate) capture_deadlines: crate::deadlines::CaptureDeadlines,
