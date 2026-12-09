@@ -2751,60 +2751,60 @@ fn push_pack_over_http(port: u16, repo: &str, cmd_req: &[u8]) {
   );
 }
 
-/// W13.2-A1 (c): Do send over live loopback HTTP (1) a cold-cache `Content-Length`
-/// `POST /<repo>/git-upload-pack`, (2) a cold-cache large-`want` (`> 16,645 B`) `Content-Length`
-/// `POST /<repo2>/git-upload-pack`, and (3) a `Transfer-Encoding: chunked`
-/// `POST /<repo>/git-upload-pack` pausing before sending any body bytes. Expect: (1) and (2) defer
-/// status (`StatusMode::Streamed`), emit exact `Content-Length: <N>` matching body bytes (no
-/// `Transfer-Encoding: chunked`), unpack the exact pushed pack, and increment
-/// `DIRECT_PACK_CONTENT_LENGTH_HITS`; (3) preserves A-722 `StatusMode::AtHead` by immediately
-/// replying `HTTP/1.1 200 OK` + `Transfer-Encoding: chunked` BEFORE any POST body bytes are sent.
-#[test]
-fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
-  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
-  use crate::vcs_store::upload::w12d_tests::{
-    build_seeded_pack_push, extract_v2_pack, v2_fetch_req,
-  };
-  use slates_git::pktline::{self, Packet};
-  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool as WireTool};
-  use std::io::{Read, Write};
+/// Sums shard-local counter `name` across every shard of `daemon` so concurrent tests in the same
+/// process never interfere with exact zero-delta or non-vacuity assertions.
+fn daemon_counter(daemon: &crate::daemon::Daemon, name: &'static str) -> u64 {
+  (0..daemon.shards().len())
+    .map(|partition| {
+      crate::daemon::observe_at(daemon, partition, move |state| {
+        state.refusals.get(name).copied().unwrap_or(0)
+      })
+    })
+    .sum()
+}
 
-  let (daemon, port) = start_live_http_daemon();
-  let daemon_ref = daemon.0.as_ref().expect("running daemon");
-  let repo2 = "w13-2-a1-large.git";
-  crate::test_store::create_on(
-    daemon_ref,
-    0,
-    &principal(OWNER),
-    (repo2, WireTool::Git, WireFormat::Sha1, "main"),
-  );
-  let (commit_id, expected_pack, cmd_req) = build_seeded_pack_push(8, 8_192);
-  push_pack_over_http(port, LIVE_HTTP_REPO, &cmd_req);
-  push_pack_over_http(port, repo2, &cmd_req);
+/// Sends a bounded `Content-Length` `POST /<repo>/git-upload-pack` and asserts exact
+/// `Content-Length` framing, zero `Transfer-Encoding`, byte-exact pack payload, and a shard-local
+/// `DIRECT_PACK_CONTENT_LENGTH_HITS` increment on `daemon`.
+fn assert_content_length_direct_pack_post(
+  daemon: &crate::daemon::Daemon,
+  port: u16,
+  repo: &str,
+  req: &[u8],
+  expected_pack: &[u8],
+  label: &str,
+) {
+  use crate::vcs_http::git::upload::DIRECT_PACK_CONTENT_LENGTH_HITS;
+  use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
 
-  // (1) Cold-cache `Content-Length` POST -> exact `Content-Length` response.
-  let small_req = v2_fetch_req(commit_id, true);
-  let cl_before_1 = direct_pack_content_length_hits();
-  let (head1, body1) = send_content_length_upload_post(port, LIVE_HTTP_REPO, &small_req);
-  let cl_after_1 = direct_pack_content_length_hits();
-  assert!(head1.starts_with("HTTP/1.1 200 OK\r\n"), "head1={head1}");
-  assert_eq!(
-    header_value(&head1, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
-    Some(body1.len()),
-    "cold POST must emit exact Content-Length: head1={head1}"
-  );
-  assert_eq!(
-    header_value(&head1, "Transfer-Encoding"),
-    None,
-    "cold Content-Length POST must NOT use chunked framing: head1={head1}"
-  );
-  assert_eq!(extract_v2_pack(&body1), expected_pack);
+  let cl_before = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
+  let (head, body) = send_content_length_upload_post(port, repo, req);
+  let cl_after = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
   assert!(
-    cl_after_1 > cl_before_1,
-    "DIRECT_PACK_CONTENT_LENGTH_HITS must increment on cold POST: {cl_before_1} -> {cl_after_1}"
+    head.starts_with("HTTP/1.1 200 OK\r\n"),
+    "{label}: head={head}"
   );
+  assert_eq!(
+    header_value(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+    Some(body.len()),
+    "{label}: must emit exact Content-Length: head={head}"
+  );
+  assert_eq!(
+    header_value(&head, "Transfer-Encoding"),
+    None,
+    "{label}: must NOT use chunked framing: head={head}"
+  );
+  assert_eq!(extract_v2_pack(&body), expected_pack);
+  assert!(
+    cl_after > cl_before,
+    "{label}: DIRECT_PACK_CONTENT_LENGTH_HITS must increment: {cl_before} -> {cl_after}"
+  );
+}
 
-  // (2) Cold-cache large-`want` (> 16,645 B) `Content-Length` POST -> exact `Content-Length`.
+/// Builds a v2 fetch request exceeding the 16,645 B inline HTTP edge buffer via 400 `want` lines.
+fn build_large_want_v2_fetch_req(commit_id: slates_git::object_name::ObjectId) -> Vec<u8> {
+  use slates_git::pktline::{self, Packet};
+
   let mut large_req = Vec::new();
   pktline::write(Packet::Data(b"command=fetch\n"), &mut large_req).unwrap();
   pktline::write(Packet::Delim, &mut large_req).unwrap();
@@ -2821,27 +2821,24 @@ fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
     "non-vacuity: large_req must exceed 16,645 B inline edge buffer, got {}",
     large_req.len()
   );
-  let cl_before_2 = direct_pack_content_length_hits();
-  let (head2, body2) = send_content_length_upload_post(port, repo2, &large_req);
-  let cl_after_2 = direct_pack_content_length_hits();
-  assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"), "head2={head2}");
-  assert_eq!(
-    header_value(&head2, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
-    Some(body2.len()),
-    "large-want (> 16,645 B) POST must emit exact Content-Length: head2={head2}"
-  );
-  assert_eq!(header_value(&head2, "Transfer-Encoding"), None);
-  assert_eq!(extract_v2_pack(&body2), expected_pack);
-  assert!(
-    cl_after_2 > cl_before_2,
-    "DIRECT_PACK_CONTENT_LENGTH_HITS must increment on large-want POST: {cl_before_2} -> {cl_after_2}"
-  );
+  large_req
+}
 
-  // (3) A-722 `Transfer-Encoding: chunked` POST preserves `StatusMode::AtHead` (200 OK + chunked
-  // returned IMMEDIATELY before any request body byte is sent).
+/// Sends a `Transfer-Encoding: chunked` `POST /<repo>/git-upload-pack` head, asserts immediate
+/// A-722 `StatusMode::AtHead` (`200 OK` + chunked before any body bytes are sent), then streams
+/// `req` and checks the unpacked pack payload.
+fn assert_chunked_at_head_post_replies_before_body(
+  port: u16,
+  repo: &str,
+  req: &[u8],
+  expected_pack: &[u8],
+) {
+  use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
+  use std::io::{Read, Write};
+
   let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect chunked");
   let chunked_head = format!(
-    "POST /{LIVE_HTTP_REPO}/git-upload-pack HTTP/1.1\r\n\
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
      Host: 127.0.0.1:{port}\r\n\
      {OWNER_BASIC}\r\n\
      Git-Protocol: version=2\r\n\
@@ -2864,9 +2861,9 @@ fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
     "chunked POST must preserve Transfer-Encoding: chunked AtHead: {at_head_str}"
   );
   assert_eq!(header_value(at_head_str, "Content-Length"), None);
-  let chunk_frame = format!("{:x}\r\n", small_req.len());
+  let chunk_frame = format!("{:x}\r\n", req.len());
   tcp.write_all(chunk_frame.as_bytes()).expect("chunk len");
-  tcp.write_all(&small_req).expect("chunk data");
+  tcp.write_all(req).expect("chunk data");
   tcp.write_all(b"\r\n0\r\n\r\n").expect("chunk end");
   let mut tail = Vec::new();
   tcp.read_to_end(&mut tail).expect("read chunked reply");
@@ -2881,8 +2878,56 @@ fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
   assert_eq!(extract_v2_pack(&decoded), expected_pack);
 }
 
+/// W13.2-A1 (c): Do send over live loopback HTTP (1) a cold-cache `Content-Length`
+/// `POST /<repo>/git-upload-pack`, (2) a cold-cache large-`want` (`> 16,645 B`) `Content-Length`
+/// `POST /<repo2>/git-upload-pack`, and (3) a `Transfer-Encoding: chunked`
+/// `POST /<repo>/git-upload-pack` pausing before sending any body bytes. Expect: (1) and (2) defer
+/// status (`StatusMode::Streamed`), emit exact `Content-Length: <N>` matching body bytes (no
+/// `Transfer-Encoding: chunked`), unpack the exact pushed pack, and increment
+/// `DIRECT_PACK_CONTENT_LENGTH_HITS`; (3) preserves A-722 `StatusMode::AtHead` by immediately
+/// replying `HTTP/1.1 200 OK` + `Transfer-Encoding: chunked` BEFORE any POST body bytes are sent.
+#[test]
+fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
+  use crate::vcs_store::upload::w12d_tests::{build_seeded_pack_push, v2_fetch_req};
+  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool as WireTool};
+
+  let (daemon, port) = start_live_http_daemon();
+  let daemon_ref = daemon.0.as_ref().expect("running daemon");
+  let repo2 = "w13-2-a1-large.git";
+  crate::test_store::create_on(
+    daemon_ref,
+    0,
+    &principal(OWNER),
+    (repo2, WireTool::Git, WireFormat::Sha1, "main"),
+  );
+  let (commit_id, expected_pack, cmd_req) = build_seeded_pack_push(8, 8_192);
+  push_pack_over_http(port, LIVE_HTTP_REPO, &cmd_req);
+  push_pack_over_http(port, repo2, &cmd_req);
+
+  let small_req = v2_fetch_req(commit_id, true);
+  assert_content_length_direct_pack_post(
+    daemon_ref,
+    port,
+    LIVE_HTTP_REPO,
+    &small_req,
+    &expected_pack,
+    "cold POST",
+  );
+  let large_req = build_large_want_v2_fetch_req(commit_id);
+  assert_content_length_direct_pack_post(
+    daemon_ref,
+    port,
+    repo2,
+    &large_req,
+    &expected_pack,
+    "large-want POST",
+  );
+  assert_chunked_at_head_post_replies_before_body(port, LIVE_HTTP_REPO, &small_req, &expected_pack);
+}
+
 /// Reads one complete HTTP/1.1 response carrying `Content-Length` from a persistent keep-alive
-/// `TcpStream` (without closing or waiting for EOF), returning `(head, body, leftover_bytes)`.
+/// `TcpStream` (without closing or waiting for EOF), returning `(head, body)` and leaving any
+/// pipelined or leftover bytes in `buf`.
 fn read_keepalive_content_length_reply(
   tcp: &mut std::net::TcpStream,
   buf: &mut Vec<u8>,
@@ -2916,18 +2961,19 @@ fn read_keepalive_content_length_reply(
 
 /// Drives a cold `Transfer-Encoding: chunked` `POST /<repo>/git-upload-pack` pausing before body
 /// bytes, asserting A-722 `StatusMode::AtHead`, exact pack bytes, and ZERO false
-/// `DIRECT_PACK_CONTENT_LENGTH_HITS` increment.
+/// `DIRECT_PACK_CONTENT_LENGTH_HITS` increment on `daemon`.
 fn assert_chunked_cold_post_never_counts_content_length(
+  daemon: &crate::daemon::Daemon,
   port: u16,
   repo: &str,
   req: &[u8],
   expected_pack: &[u8],
 ) {
-  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_http::git::upload::DIRECT_PACK_CONTENT_LENGTH_HITS;
   use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
   use std::io::{Read, Write};
 
-  let cl_before = direct_pack_content_length_hits();
+  let cl_before = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
   let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect chunked cold");
   let head_wire = format!(
     "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
@@ -2957,7 +3003,7 @@ fn assert_chunked_cold_post_never_counts_content_length(
   let mut wire = at_head[head_end..].to_vec();
   wire.extend_from_slice(&tail);
   let decoded = decode_http_chunked(&wire);
-  let cl_after = direct_pack_content_length_hits();
+  let cl_after = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
   assert_eq!(extract_v2_pack(&decoded), expected_pack);
   assert_eq!(
     cl_after, cl_before,
@@ -2968,16 +3014,17 @@ fn assert_chunked_cold_post_never_counts_content_length(
 /// Drives two sequential HTTP/1.1 requests over ONE persistent TCP connection: a cold
 /// `Content-Length` `DirectPack` POST followed immediately by `GET /info/refs`.
 fn assert_keepalive_reuse_after_cold_direct_pack(
+  daemon: &crate::daemon::Daemon,
   port: u16,
   repo: &str,
   req: &[u8],
   expected_pack: &[u8],
 ) {
-  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_http::git::upload::DIRECT_PACK_CONTENT_LENGTH_HITS;
   use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
   use std::io::Write;
 
-  let cl_before = direct_pack_content_length_hits();
+  let cl_before = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
   let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect keep-alive");
   let req1 = format!(
     "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
@@ -2992,7 +3039,7 @@ fn assert_keepalive_reuse_after_cold_direct_pack(
   tcp.write_all(req).expect("write req1 body");
   let mut rx_buf = Vec::new();
   let (head1, body1) = read_keepalive_content_length_reply(&mut tcp, &mut rx_buf);
-  let cl_after = direct_pack_content_length_hits();
+  let cl_after = daemon_counter(daemon, DIRECT_PACK_CONTENT_LENGTH_HITS);
   assert!(head1.starts_with("HTTP/1.1 200 OK\r\n"), "head1={head1}");
   assert_eq!(header_value(&head1, "Transfer-Encoding"), None);
   assert_eq!(extract_v2_pack(&body1), expected_pack);
@@ -3027,7 +3074,7 @@ fn assert_keepalive_reuse_after_cold_direct_pack(
 /// incremental packfile.
 #[test]
 fn w13_2_a1_chunked_cold_post_keepalive_reuse_and_incremental_fetch() {
-  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_http::git::upload::DIRECT_PACK_CONTENT_LENGTH_HITS;
   use crate::vcs_store::upload::w12d_tests::{
     build_child_commit_push, build_seeded_pack_push, extract_v2_pack, v2_fetch_req,
   };
@@ -3052,12 +3099,14 @@ fn w13_2_a1_chunked_cold_post_keepalive_reuse_and_incremental_fetch() {
 
   let cold_req = v2_fetch_req(commit1, true);
   assert_chunked_cold_post_never_counts_content_length(
+    daemon_ref,
     port,
     "w13-chunked-cold.git",
     &cold_req,
     &expected_pack,
   );
   assert_keepalive_reuse_after_cold_direct_pack(
+    daemon_ref,
     port,
     "w13-keepalive.git",
     &cold_req,
@@ -3084,9 +3133,9 @@ fn w13_2_a1_chunked_cold_post_keepalive_reuse_and_incremental_fetch() {
   pktline::write(Packet::Data(b"done\n"), &mut incr_req).unwrap();
   pktline::write(Packet::Flush, &mut incr_req).unwrap();
 
-  let cl_before = direct_pack_content_length_hits();
+  let cl_before = daemon_counter(daemon_ref, DIRECT_PACK_CONTENT_LENGTH_HITS);
   let (head_inc, body_inc) = send_content_length_upload_post(port, "w13-incr.git", &incr_req);
-  let cl_after = direct_pack_content_length_hits();
+  let cl_after = daemon_counter(daemon_ref, DIRECT_PACK_CONTENT_LENGTH_HITS);
   assert!(
     head_inc.starts_with("HTTP/1.1 200 OK\r\n"),
     "head={head_inc}"

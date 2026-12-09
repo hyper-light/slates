@@ -25,8 +25,10 @@
 //! false`): the `200 OK` head is written at once, `fixed_len` remains `None`, and once an answer
 //! has been silent for `DaemonConfig::git_keepalive_ns` (git's five seconds), the step writes git's
 //! keepalive where the answer may carry one (`Answer::write_keepalive`: inside a banded pack's
-//! section, as git's `create_pack_file` writes `0005\1` while `pack-objects` is silent) while
-//! delivering band-3 `ABORT` packets intact on mid-pack failure.
+//! section, as git's `create_pack_file` writes `0005\1` while `pack-objects` is silent). On
+//! mid-pack failure, chunked `AtHead` requests flowing through `Answer::write_within` deliver
+//! band-3 `ABORT` packets intact, whereas `DirectPackParallel` aborts the TCP stream cleanly on
+//! mid-pack corruption because parallel extents can cross pkt-line boundaries.
 //!
 //! **The store, lent a step at a time.** A repository's store is lent afresh for each step of an answer ([`StoreLender`];
 //! A-640 part 2: "It is lent afresh for each step of an answer, so a shard's state is never held across a wait"), and the
@@ -80,54 +82,15 @@ pub(crate) const DIRECT_PACK_CONTENT_LENGTH_HITS: &str =
 pub(crate) const DIRECT_PACK_REMOTE_FIXED_LEN_HITS: &str =
   "vcs_http.git.direct_pack_remote_fixed_len_hits";
 
-/// Cache-line-padded process counter (`#[repr(align(128))]`, `AGENTS.md` §3) updated at most once
-/// per Git `DirectPack` reply (never per packet or per block).
-#[repr(align(128))]
-struct PaddedCounter(core::sync::atomic::AtomicU64);
-
-impl PaddedCounter {
-  const fn new() -> Self {
-    Self(core::sync::atomic::AtomicU64::new(0))
-  }
-
-  fn bump(&self) {
-    self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-  }
-
-  fn get(&self) -> u64 {
-    self.0.load(core::sync::atomic::Ordering::Relaxed)
-  }
-}
-
-/// Process-wide non-vacuity count mirroring [`DIRECT_PACK_CONTENT_LENGTH_HITS`].
-static DIRECT_PACK_CONTENT_LENGTH_TOTAL: PaddedCounter = PaddedCounter::new();
-/// Process-wide non-vacuity count mirroring [`DIRECT_PACK_REMOTE_FIXED_LEN_HITS`].
-static DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL: PaddedCounter = PaddedCounter::new();
-
-/// Records one exact `DirectPack` `Content-Length` derivation in both shard and process counters.
+/// Records one exact `DirectPack` `Content-Length` derivation in the shard counter.
 fn record_direct_pack_content_length_hit() {
-  DIRECT_PACK_CONTENT_LENGTH_TOTAL.bump();
   let _ = crate::state::with_state_counted(|state| state.count(DIRECT_PACK_CONTENT_LENGTH_HITS, 1));
 }
 
-/// Records one non-owner `RemoteReply::FixedLen(Some(_))` handshake in both shard and process
-/// counters.
+/// Records one non-owner `RemoteReply::FixedLen(Some(_))` handshake in the shard counter.
 fn record_direct_pack_remote_fixed_len_hit() {
-  DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL.bump();
   let _ =
     crate::state::with_state_counted(|state| state.count(DIRECT_PACK_REMOTE_FIXED_LEN_HITS, 1));
-}
-
-/// Process-wide non-vacuity count of `DirectPack` replies that derived an exact `Content-Length`.
-#[cfg(test)]
-pub(crate) fn direct_pack_content_length_hits() -> u64 {
-  DIRECT_PACK_CONTENT_LENGTH_TOTAL.get()
-}
-
-/// Process-wide non-vacuity count of remote-forwarded fetches that received `FixedLen(Some(_))`.
-#[cfg(test)]
-pub(crate) fn direct_pack_remote_fixed_len_hits() -> u64 {
-  DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL.get()
 }
 
 /// One pre-framed wire slab emitted by the parallel verified `DirectPack` streamer.

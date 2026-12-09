@@ -67,7 +67,8 @@ impl Deref for PaddedAtomicU64 {
 pub(crate) struct PaddedAtomicUsize(AtomicUsize);
 
 impl PaddedAtomicUsize {
-  const fn new() -> Self {
+  /// Constructs a zero-initialized cache-line-padded atomic `usize`.
+  pub(crate) const fn new() -> Self {
     Self(AtomicUsize::new(0))
   }
 }
@@ -2279,6 +2280,30 @@ pub(crate) async fn read_keyed_payload(
   }
 }
 
+/// RAII guard binding `TEST_ACTIVE_CLONED_FDS` on the calling shard thread to a dedicated
+/// `&'static PaddedAtomicUsize` counter for the duration of a test, isolating FD permit ceiling
+/// and zero-leak checks from unrelated concurrent test threads (e.g. `repository::hg_push`).
+#[cfg(test)]
+pub(crate) struct ScopedTestFdCounter {
+  previous: Option<&'static PaddedAtomicUsize>,
+}
+
+#[cfg(test)]
+impl ScopedTestFdCounter {
+  /// Installs `counter` as the calling thread's FD permit counter until dropped.
+  pub(crate) fn install(counter: &'static PaddedAtomicUsize) -> Self {
+    let previous = TEST_ACTIVE_CLONED_FDS.with(|cell| cell.replace(Some(counter)));
+    Self { previous }
+  }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestFdCounter {
+  fn drop(&mut self) {
+    let _ = TEST_ACTIVE_CLONED_FDS.try_with(|cell| cell.set(self.previous));
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use std::path::Path;
@@ -2336,26 +2361,6 @@ mod tests {
   /// Thread-local piecewise fallbacks triggered by `read_keyed_payload` on the calling thread.
   fn thread_budget_fallbacks() -> u64 {
     THREAD_BUDGET_FALLBACKS.with(core::cell::Cell::get)
-  }
-
-  /// RAII guard binding `TEST_ACTIVE_CLONED_FDS` on the calling shard thread to a dedicated
-  /// `&'static PaddedAtomicUsize` counter for the duration of a test, isolating FD permit ceiling
-  /// and zero-leak checks from unrelated concurrent test threads (e.g. `repository::hg_push`).
-  struct ScopedTestFdCounter {
-    previous: Option<&'static PaddedAtomicUsize>,
-  }
-
-  impl ScopedTestFdCounter {
-    fn install(counter: &'static PaddedAtomicUsize) -> Self {
-      let previous = TEST_ACTIVE_CLONED_FDS.with(|cell| cell.replace(Some(counter)));
-      Self { previous }
-    }
-  }
-
-  impl Drop for ScopedTestFdCounter {
-    fn drop(&mut self) {
-      let _ = TEST_ACTIVE_CLONED_FDS.try_with(|cell| cell.set(self.previous));
-    }
   }
 
   fn test_runtime(shards: u16) -> Runtime {
