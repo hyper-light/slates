@@ -907,10 +907,10 @@ fn open_diff_down_to(
 /// Binary-searches newline-terminated sorted flat manifest `text` in `O(log N)` for the first
 /// line whose path satisfies `cmp(path) != Ordering::Less`. Returns `Err(())` if any probed line
 /// is malformed so the caller falls back to full validation.
-fn lower_bound_manifest_path<'a>(
-  text: &'a [u8],
+fn lower_bound_manifest_path(
+  text: &[u8],
   cmp: impl Fn(&[u8]) -> core::cmp::Ordering,
-) -> Result<Option<&'a [u8]>, ()> {
+) -> Result<Option<&[u8]>, ()> {
   let mut lo = 0_usize;
   let mut hi = text.len();
   while lo < hi {

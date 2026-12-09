@@ -688,7 +688,7 @@ pub(crate) struct TipResidency {
 /// `shard_cap` fits while keeping queue + dedup metadata bounded to `<= 2 * shard_cap` (R3).
 fn tip_evict_queue_cap(shard_cap: u64) -> usize {
   let entry_bytes = u64::try_from(core::mem::size_of::<ContentId>()).unwrap_or(1);
-  usize::try_from(shard_cap / entry_bytes.max(1))
+  usize::try_from(shard_cap.checked_div(entry_bytes.max(1)).unwrap_or(0))
     .unwrap_or(usize::MAX)
     .max(1)
 }

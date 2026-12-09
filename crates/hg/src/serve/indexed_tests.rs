@@ -324,31 +324,52 @@ fn a_hidden_draft_root_is_listed_as_7_2_lists_it() {
   assert_eq!(view.census(), census);
 }
 
-/// The full texts of a group of a decoded changegroup, each held to its node.
-fn texts_of(
+/// The full texts of a group of a decoded changegroup, each delta applied against the base it
+/// names (from `held` or already emitted earlier in this group) and checked against its node.
+fn texts_of_over(
   changegroup: &Changegroup<'_>,
   revisions: &core::ops::Range<usize>,
+  held: &BTreeMap<Node, Vec<u8>>,
 ) -> Vec<(Node, Vec<u8>)> {
+  let mut known: BTreeMap<Node, Vec<u8>> = held.clone();
   changegroup
     .group(revisions)
     .iter()
     .map(|revision| {
-      let text = delta::apply(&[], revision.data, &mut room()).unwrap();
+      let base: &[u8] = if revision.base == NULL_NODE {
+        &[]
+      } else {
+        known
+          .get(&revision.base)
+          .expect("delta base must be held common or sent earlier in this group")
+          .as_slice()
+      };
+      let text = delta::apply(base, revision.data, &mut room()).unwrap();
       assert_eq!(
         node::compute(&revision.p1, &revision.p2, &text),
         Ok(revision.node)
       );
+      known.insert(revision.node, text.clone());
       (revision.node, text)
     })
     .collect()
 }
 
+/// The full texts of a group of a decoded changegroup with no prior client-held revisions, each
+/// held to its node.
+fn texts_of(
+  changegroup: &Changegroup<'_>,
+  revisions: &core::ops::Range<usize>,
+) -> Vec<(Node, Vec<u8>)> {
+  texts_of_over(changegroup, revisions, &BTreeMap::new())
+}
+
 /// A-680 part 1: do pack the changesets a clone of `states` asks for over its served view, its store's window longer
 /// than every text. Expect exactly the three served changesets, their three manifests and the file revisions they name
 /// (`a`, `b`, and `c` as amended: neither the hidden changeset's `c` nor the secret one's `d`), every text hashing to
-/// its node; the two markers lent when the view was made, each changeset's text since lent once and each manifest's
-/// twice (a step each: planned, then sent): in place, but for the one manifest the index keeps as its delta against the
-/// one before (A-729), rebuilt from its chain and so copied, each time.
+/// its node; the two markers lent when the view was made, each changeset's text lent once, each manifest lent while
+/// planning (rebuilding the one manifest kept as a delta once), and emitted in place (the delta manifest lent in place
+/// via `Named::manifest_resident_delta` without rebuilding its text a second time).
 #[test]
 fn a_clone_over_the_view_carries_its_changesets_each_text_lent_in_place() {
   let (imported, store) = imported("states");
@@ -398,17 +419,15 @@ fn a_clone_over_the_view_carries_its_changesets_each_text_lent_in_place() {
     (b"c", vec![b"c amended\n".to_vec()]),
   ];
   assert_eq!(files, expected);
-  // Each changeset's text lent once and each manifest's twice: once as the changeset naming it is sent, its files
-  // planned, and once as it is sent in its log's order, a step each (main 01a20182's order of 2026-11-22 10:40: a
-  // lent text is the step's, never kept past it).
-  // The two copied are manifests rebuilt from their chains (`Lends::rebuilt`), each sent whole where its delta rests on
-  // another than the one sent before.
+  // Each changeset's text is lent once; manifests are lent while planning (rebuilding the one
+  // delta-stored manifest once) and emitted in place (`Named::manifest_resident_delta` lends the
+  // stored delta in place instead of copying and rebuilding fulltext a second time).
   assert_eq!(
     view.lends(),
     Lends {
-      in_place: 12,
-      copied: 2,
-      rebuilt: 2,
+      in_place: 13,
+      copied: 1,
+      rebuilt: 1,
     }
   );
 }
@@ -3258,8 +3277,13 @@ fn a_node_prefixs_lookup_reads_its_matches_not_the_history() {
 /// file group's name and texts.
 type Sent = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<Vec<u8>>)>);
 
-/// The texts a changegroup of `outgoing` in 7.2's third version carries over `view`.
-fn sent_over(view: &Indexed<'_>, outgoing: &pull::Outgoing) -> Sent {
+/// The texts a changegroup of `outgoing` in 7.2's third version carries over `view`, applying
+/// manifest deltas against client-held `held_manifests` or manifests sent earlier in the group.
+fn sent_over(
+  view: &Indexed<'_>,
+  outgoing: &pull::Outgoing,
+  held_manifests: &BTreeMap<Node, Vec<u8>>,
+) -> (Sent, BTreeMap<Node, Vec<u8>>) {
   let packed = changegroup(view, outgoing, Version::V03, &mut room()).unwrap();
   let packed = Changegroup::decode(&packed, Version::V03, &mut room()).unwrap();
   let texts = |revisions| {
@@ -3268,12 +3292,15 @@ fn sent_over(view: &Indexed<'_>, outgoing: &pull::Outgoing) -> Sent {
       .map(|(_, text)| text)
       .collect::<Vec<_>>()
   };
+  let manifest_pairs = texts_of_over(&packed, &packed.manifests, held_manifests);
+  let manifest_map: BTreeMap<Node, Vec<u8>> = manifest_pairs.iter().cloned().collect();
+  let manifests: Vec<Vec<u8>> = manifest_pairs.into_iter().map(|(_, text)| text).collect();
   let files = packed
     .files
     .iter()
     .map(|group| (group.name.to_vec(), texts(&group.revisions)))
     .collect();
-  (texts(&packed.changelog), texts(&packed.manifests), files)
+  ((texts(&packed.changelog), manifests, files), manifest_map)
 }
 
 /// What a clone and a pull of every changeset past the first sent over `imported`'s view, its changeset store answering
@@ -3294,11 +3321,15 @@ fn clone_and_pull(
   let clone = pull::outgoing(&view, b"", b"", &mut room()).unwrap();
   let common = hex(&view.node(0).unwrap());
   let pulled = pull::outgoing(&view, b"", common.as_bytes(), &mut room()).unwrap();
-  (
-    sent_over(&view, &clone),
-    sent_over(&view, &pulled),
-    view.log_texts_answered(),
-  )
+  let (clone_sent, clone_manifests) = sent_over(&view, &clone, &BTreeMap::new());
+  let mut held_manifests = BTreeMap::new();
+  if let Some((mf_node, _)) = view.changeset_meta(0)
+    && let Some(mf_text) = clone_manifests.get(&mf_node)
+  {
+    held_manifests.insert(mf_node, mf_text.clone());
+  }
+  let (pull_sent, _) = sent_over(&view, &pulled, &held_manifests);
+  (clone_sent, pull_sent, view.log_texts_answered())
 }
 
 /// Every changeset's and manifest's text `index` holds, by (log path, node), and the objects their rows name.

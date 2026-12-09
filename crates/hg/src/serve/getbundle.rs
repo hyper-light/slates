@@ -141,9 +141,9 @@ pub trait Store: Repository {
 
   /// The manifest log's revision at `position` as the store keeps it where that is a delta (A-729): its delta's base's
   /// position, its parents' nodes, its flags and the delta, in Mercurial's form; `None` for a revision kept whole, or
-  /// by a store that keeps none. A clone sends it as it is where its base went before it in the same answer, so the
-  /// server rebuilds no text and the client diffs none (Ada's no-allocation rule; goal 93's clone). Lent as a text is,
-  /// a copy charged to `room`.
+  /// by a store that keeps none. Emitted directly whenever its base was already sent earlier in this answer or is held
+  /// common by the client, so the server rebuilds no text and the client diffs none. Lent as a text is, a copy charged
+  /// to `room`.
   fn manifest_delta(
     &self,
     _position: u64,
@@ -1753,9 +1753,9 @@ pub fn take_changeset_paths() -> ChangesetPaths {
 /// ([`take_manifest_paths`]).
 #[derive(Clone, Copy, Debug)]
 enum ManifestPath {
-  /// At hand: as the delta its row keeps on the manifest sent before it.
+  /// At hand: as the delta its row keeps on a manifest already sent or held common by the client.
   AtHandDelta,
-  /// At hand: whole (the first sent, a whole row, or a delta on another), lent or rebuilt.
+  /// At hand: whole (the first sent with no held base, a whole row, or a delta on an absent base), lent or rebuilt.
   AtHandWhole,
   /// Let go: as the delta the changeset store keeps on the manifest sent before it.
   StoredDelta,
@@ -4852,6 +4852,21 @@ enum NamedStage {
   Manifests(usize),
 }
 
+/// Target manifest emitted at index `at` in [`NamedStage::Manifests`].
+#[derive(Clone, Copy, Debug)]
+struct NamedManifestTarget {
+  /// Index in [`Named::manifests`]; `..at` holds every manifest already emitted in this group.
+  at: usize,
+  /// Position in the manifest log.
+  position: u64,
+  /// Manifest revision node.
+  node: Node,
+  /// Changeset node this changegroup links the manifest to.
+  link: Node,
+  /// Changegroup version (`V02` or `V03`, both naming delta base explicitly by node).
+  version: Version,
+}
+
 impl Named {
   /// Starts a `Named` walk for a client holding `held`.
   fn new(held: RevSet) -> Named {
@@ -4906,16 +4921,23 @@ impl Named {
         Ok(false)
       }
       NamedStage::Manifests(at) => {
-        let Some((_, node, link)) = self.manifests.get(at).copied() else {
+        let Some((position, node, link)) = self.manifests.get(at).copied() else {
           changegroup::put_end(out);
           if version.has_tree_list() {
             changegroup::put_end(out);
           }
           return Ok(true);
         };
+        let target = NamedManifestTarget {
+          at,
+          position,
+          node,
+          link,
+          version,
+        };
         if self.manifest(
           store,
-          (node, link, version),
+          target,
           (logs, table_budget),
           (manifest_deltas, decoder),
           room,
@@ -4934,20 +4956,26 @@ impl Named {
   fn manifest(
     &mut self,
     store: &impl Store,
-    (node, link, version): (Node, Node, Version),
+    target: NamedManifestTarget,
     (logs, mut table_budget): (&mut LogTexts, Option<&mut Admission>),
     (manifest_deltas, decoder): (&mut u64, &mut ChunkDecoder),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
-    if self.manifest_fallback == Some(node) {
-      return self.manifest_from_fallback(store, (node, link, version), logs, room, out);
+    if self.manifest_fallback == Some(target.node) {
+      return self.manifest_from_fallback(
+        store,
+        (target.node, target.link, target.version),
+        logs,
+        room,
+        out,
+      );
     }
-    if self.manifest_pending.node != Some(node)
+    if self.manifest_pending.node != Some(target.node)
       && self.manifest_resident(
         store,
-        (node, link, version),
-        table_budget.as_deref_mut(),
+        target,
+        (table_budget.as_deref_mut(), manifest_deltas),
         room,
         out,
       )?
@@ -4956,7 +4984,7 @@ impl Named {
     }
     self.manifest_stored(
       store,
-      (node, link, version),
+      target,
       (logs, table_budget),
       (manifest_deltas, decoder),
       room,
@@ -4964,23 +4992,111 @@ impl Named {
     )
   }
 
-  /// Attempts to emit a resident manifest at hand; returns `Ok(false)` when let go to the
-  /// changeset store (where [`Named::manifest_stored`] emits stored deltas).
-  fn manifest_resident(
+  /// Returns the non-null manifest node at `position` if it was already emitted earlier in
+  /// `self.manifests[..at]` (sorted ascending by position).
+  fn sent_manifest_node(&self, at: usize, position: u64) -> Option<Node> {
+    let sent = self.manifests.get(..at)?;
+    let idx = sent
+      .binary_search_by_key(&position, |(pos, _, _)| *pos)
+      .ok()?;
+    sent
+      .get(idx)
+      .map(|(_, node, _)| *node)
+      .filter(|node| *node != NULL_NODE)
+  }
+
+  /// Whether `base_node` (linked to served `link_rev`) is held common by the client and matches
+  /// `link_rev`'s own manifest when known.
+  fn is_common_manifest_base(&self, store: &impl Store, link_rev: Rev, base_node: Node) -> bool {
+    self.held.contains(link_rev)
+      && store
+        .changeset_meta(link_rev)
+        .is_none_or(|(cs_manifest, _)| cs_manifest == base_node)
+  }
+
+  /// Resolves the delta base node for a resident manifest at `target` resting on `base_position`,
+  /// returning `None` unless the client is guaranteed to hold `base_position` (emitted earlier
+  /// in `self.manifests[..target.at]` or linked to a served changeset in `self.held`).
+  fn resolve_resident_delta_base(
+    &self,
+    store: &impl Store,
+    target: NamedManifestTarget,
+    base_position: u64,
+  ) -> Option<Node> {
+    if base_position >= target.position {
+      return None;
+    }
+    if let Some(sent_node) = self.sent_manifest_node(target.at, base_position) {
+      return Some(sent_node);
+    }
+    let base_linked = store.manifest_linked(base_position)?;
+    if base_linked.node == NULL_NODE {
+      return None;
+    }
+    let link_rev = base_linked.link?;
+    self
+      .is_common_manifest_base(store, link_rev, base_linked.node)
+      .then_some(base_linked.node)
+  }
+
+  /// Attempts to emit a resident manifest delta via [`Store::manifest_delta`] against an
+  /// already-sent or client-held base; returns `Ok(false)` (refunding any multi-window copy
+  /// charge) when absent, stored whole, or resting on an unguaranteed base.
+  fn manifest_resident_delta(
     &mut self,
     store: &impl Store,
-    (node, link, version): (Node, Node, Version),
-    table_budget: Option<&mut Admission>,
+    target: NamedManifestTarget,
+    manifest_deltas: &mut u64,
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
+    let emitted = room_transaction(room, |room| {
+      let Some((base_position, parents, flags, delta)) =
+        store.manifest_delta(target.position, room)?
+      else {
+        return Ok(None);
+      };
+      let Some(base_node) = self.resolve_resident_delta_base(store, target, base_position) else {
+        return Ok(None);
+      };
+      put_delta_version(
+        (target.node, parents, target.link, flags),
+        target.version,
+        (base_node, &delta),
+        room,
+        out,
+      )?;
+      Ok(Some(()))
+    })?
+    .is_some();
+    if emitted {
+      count_manifest_path(ManifestPath::AtHandDelta);
+      *manifest_deltas = manifest_deltas.saturating_add(1);
+      self.manifest_last = None;
+    }
+    Ok(emitted)
+  }
+
+  /// Attempts to emit a resident manifest at hand (stored delta against an already-sent or
+  /// client-held base, or whole text); returns `Ok(false)` when let go to the changeset store.
+  fn manifest_resident(
+    &mut self,
+    store: &impl Store,
+    target: NamedManifestTarget,
+    (table_budget, manifest_deltas): (Option<&mut Admission>, &mut u64),
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refusal> {
+    if self.manifest_resident_delta(store, target, manifest_deltas, room, out)? {
+      return Ok(true);
+    }
     let Some(text_id) = room_transaction(room, |room| {
-      let Some(logged) = store.manifest(&node, room)? else {
+      let Some(logged) = store.manifest(&target.node, room)? else {
         return Ok(None);
       };
       put_whole(
-        (node, logged.parents, link, logged.flags),
-        version,
+        (target.node, logged.parents, target.link, logged.flags),
+        target.version,
         &logged.text,
         room,
         out,
@@ -4993,8 +5109,8 @@ impl Named {
     let budget = table_budget.unwrap_or(room);
     self
       .sent_manifest_texts
-      .insert_bounded(text_id, node, budget);
-    self.manifest_last = Some((text_id, node));
+      .insert_bounded(text_id, target.node, budget);
+    self.manifest_last = Some((text_id, target.node));
     count_manifest_path(ManifestPath::AtHandWhole);
     Ok(true)
   }
@@ -5004,12 +5120,19 @@ impl Named {
   fn manifest_stored(
     &mut self,
     store: &impl Store,
-    (node, link, version): (Node, Node, Version),
+    target: NamedManifestTarget,
     (logs, table_budget): (&mut LogTexts, Option<&mut Admission>),
     (manifest_deltas, decoder): (&mut u64, &mut ChunkDecoder),
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<bool, Refusal> {
+    let NamedManifestTarget {
+      at,
+      node,
+      link,
+      version,
+      ..
+    } = target;
     if self.manifest_pending.unkept {
       self.manifest_pending.clear();
       return Err(no_manifest());
@@ -5023,7 +5146,7 @@ impl Named {
       self.manifest_pending.clear();
       return Err(no_manifest());
     };
-    let decision = self.decide_named_manifest_base(store, row, entry.parents);
+    let decision = self.decide_named_manifest_base(store, at, row, entry.parents);
     let Some((base_node, path)) = decision else {
       self.manifest_pending.clear();
       let budget = table_budget.unwrap_or(room);
@@ -5091,6 +5214,7 @@ impl Named {
   fn decide_named_manifest_base(
     &self,
     store: &impl Store,
+    at: usize,
     row: crate::render::StoredRevision,
     parents: [Node; 2],
   ) -> Option<(Node, ManifestPath)> {
@@ -5112,10 +5236,12 @@ impl Named {
             .rows
             .get(parent)
             .is_some_and(|parent_row| parent_row.text == base)
-          && store
-            .manifest_entry(parent)
-            .and_then(|entry| store.rev(&entry.link))
-            .is_some_and(|rev| self.held.contains(rev))
+          && store.manifest_entry(parent).is_some_and(|entry| {
+            self.sent_manifest_node(at, entry.position) == Some(*parent)
+              || store
+                .rev(&entry.link)
+                .is_some_and(|rev| self.is_common_manifest_base(store, rev, *parent))
+          })
       })
       .map(|parent| (parent, ManifestPath::StoredParentDelta))
   }

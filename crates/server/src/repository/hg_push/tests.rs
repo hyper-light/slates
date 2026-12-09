@@ -5959,3 +5959,196 @@ fn w7_hg_is_buffered_queue_limit_ignores_non_limit_errors() {
     StoreError::BadRow
   )));
 }
+
+/// Streams one uncompressed `getbundle` HTTP pull (`common`, `head`) over `ServedViews` on the
+/// current stored shard and returns `(changegroup_payload, version, ManifestPaths, pull_log_texts)`.
+async fn pull_incremental_bundle(
+  repo: RepositoryId,
+  common: &Node,
+  head: &Node,
+) -> (
+  Vec<u8>,
+  slates_hg::changegroup::Version,
+  slates_hg::serve::getbundle::ManifestPaths,
+  u64,
+) {
+  use slates_hg::serve::http::{self as hg_http, Begun, Compression, Compressor, Media};
+  struct Plain;
+  impl Compressor for Plain {
+    fn choose(&mut self, _: Media, _: &[slates_hg::compression::Engine], _: u64) -> Compression {
+      Compression {
+        engine: slates_hg::compression::Engine::Uncompressed,
+        level: 0,
+      }
+    }
+  }
+  const PULL_ROOM: u64 = 16 * 1024 * 1024;
+  let before_log_texts = crate::state::with_state(|state| {
+    state
+      .refusals
+      .get(crate::vcs_store::hg_view::PULL_LOG_TEXTS)
+      .copied()
+      .unwrap_or(0)
+  })
+  .unwrap_or(0);
+  let arguments = format!(
+    "bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%252C03&cg=1&common={}&heads={}",
+    crate::verbs::hex_of(common),
+    crate::verbs::hex_of(head),
+  );
+  let headers: [(&[u8], &[u8]); 2] = [
+    (b"X-HgArg-1", arguments.as_bytes()),
+    (b"X-HgProto-1", b"0.1 0.2 comp=none"),
+  ];
+  let request = slates_hg::http::Request {
+    query: b"cmd=getbundle",
+    headers: &headers,
+    body: &[],
+  };
+  let begun = crate::state::with_state(|state| {
+    crate::vcs_store::hg_view::lend_in(state, repo, &mut Admission::new(PULL_ROOM), |view, left| {
+      hg_http::begin(view, &request, 0, &mut Plain, left)
+    })
+  })
+  .flatten()
+  .expect("begin incremental getbundle");
+  let Begun::Streamed(mut streamed) = begun else {
+    panic!("expected streamed getbundle answer");
+  };
+  let _ = slates_hg::serve::getbundle::take_manifest_paths();
+  let mut body = Vec::new();
+  loop {
+    assert!(crate::vcs_store::hg_view::answer_store_wants(&mut *streamed, repo).await);
+    let more = crate::state::with_state(|state| {
+      crate::vcs_store::hg_view::lend_in(
+        state,
+        repo,
+        &mut Admission::new(PULL_ROOM),
+        |view, left| streamed.step(view, left, &mut body),
+      )
+    })
+    .flatten()
+    .expect("step incremental getbundle")
+    .expect("slice");
+    if !more {
+      break;
+    }
+  }
+  let paths = slates_hg::serve::getbundle::take_manifest_paths();
+  let after_log_texts = crate::state::with_state(|state| {
+    state
+      .refusals
+      .get(crate::vcs_store::hg_view::PULL_LOG_TEXTS)
+      .copied()
+      .unwrap_or(0)
+  })
+  .unwrap_or(0);
+  let engine_len = usize::from(body[0]);
+  let stream = &body[1 + engine_len..];
+  let mut room = Admission::new(PULL_ROOM);
+  let bundle = slates_hg::bundle2::Bundle2::decode(stream, &mut room).expect("bundle2");
+  let (part_idx, part) = bundle
+    .top_level()
+    .find(|(_, part)| part.is(b"changegroup"))
+    .expect("changegroup part");
+  let version =
+    slates_hg::changegroup::Version::from_part_param(part.param(b"version")).expect("version");
+  let payload = bundle
+    .payload_bytes(part_idx, &mut room)
+    .expect("changegroup payload");
+  (
+    payload,
+    version,
+    paths,
+    after_log_texts.saturating_sub(before_log_texts),
+  )
+}
+
+/// W12-A1a end-to-end resident-tip incremental pull: do push a 40-file multi-segment history plus
+/// two 1-file incremental commits onto a stored shard (leaving the tip manifest delta chain
+/// resident with `tip` stored as a delta against `parent`), then execute a real HTTP `getbundle`
+/// pull (`common = parent`, `heads = tip`). Expect: the resident tip manifest emits via
+/// `AtHandDelta` (`at_hand_delta == 1`, `at_hand_whole == 0`, `stored_fallback == 0`),
+/// `PULL_LOG_TEXTS == 0`, wire manifest delta size is `< tip_mf / 5` with `base == parent_mf`,
+/// and applying the delta onto `parent_mf` reproduces exact `tip_mf` bytes and SHA-1 node.
+#[test]
+fn w12_a1a_resident_tip_incremental_pull_emits_delta_with_zero_manifest_readback() {
+  crate::test_store::run_on_stored_shard(|| async move {
+    let hg = Hg::made("w12-a1a-inc-pull-delta").await;
+    let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(16 * 1024);
+    let paths: Vec<&'static str> = (0..40)
+      .map(|idx| -> &'static str {
+        Box::leak(format!("pkg/mod{}/file{idx:02}.txt", idx / 10).into_boxed_str())
+      })
+      .collect();
+    let payload: &'static [u8] = Box::leak(vec![b'x'; 512].into_boxed_slice());
+    let commits: Vec<Commit> = (0..40)
+      .map(|idx| ("bulk", paths[idx], payload, idx.checked_sub(1), "default"))
+      .collect();
+    let mut made = history_of(&commits);
+    let bulk_indices: Vec<usize> = (0..made.len()).collect();
+    pushed_changegroup(hg.repository, changegroup(&made, &bulk_indices)).await;
+    // Commit 40 resets the growing bulk manifest chain (chain > len); commit 41 is guaranteed
+    // stored as an O(delta) resident manifest delta on commit 40.
+    let reset_idx = made.len() - 1;
+    let inc1 = edited(
+      &made,
+      reset_idx,
+      (paths[0], b"updated-one-file-a\n", payload),
+      "inc1",
+    );
+    made.push(inc1);
+    let parent_idx = made.len() - 1;
+    pushed_changegroup(hg.repository, changegroup(&made, &[parent_idx])).await;
+    let inc2 = edited(
+      &made,
+      parent_idx,
+      (paths[1], b"updated-one-file-b\n", payload),
+      "inc2",
+    );
+    made.push(inc2);
+    let tip_idx = made.len() - 1;
+    pushed_changegroup(hg.repository, changegroup(&made, &[tip_idx])).await;
+    crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+
+    let (cg_payload, version, mf_paths, pull_log_texts) =
+      pull_incremental_bundle(hg.repository, &made[parent_idx].node, &made[tip_idx].node).await;
+    assert_eq!(
+      (
+        mf_paths.at_hand_delta,
+        mf_paths.at_hand_whole,
+        mf_paths.stored_fallback,
+      ),
+      (1, 0, 0),
+      "resident tip incremental pull must emit AtHandDelta: {mf_paths:?}"
+    );
+    assert_eq!(
+      pull_log_texts, 0,
+      "resident tip incremental pull must not read back changelog/manifest texts from disk"
+    );
+    let mut decode_room = Admission::new(16 * 1024 * 1024);
+    let cg =
+      slates_hg::changegroup::Changegroup::decode(&cg_payload, version, &mut decode_room).unwrap();
+    let manifests = cg.group(&cg.manifests);
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].node, made[tip_idx].manifest.0);
+    assert_eq!(manifests[0].base, made[parent_idx].manifest.0);
+    assert!(
+      manifests[0].data.len().saturating_mul(5) < made[tip_idx].manifest.2.len(),
+      "expected O(delta) wire manifest ({} B), not O(full) ({} B)",
+      manifests[0].data.len(),
+      made[tip_idx].manifest.2.len()
+    );
+    let rebuilt = slates_hg::delta::apply(
+      &made[parent_idx].manifest.2,
+      manifests[0].data,
+      &mut decode_room,
+    )
+    .unwrap();
+    assert_eq!(rebuilt, made[tip_idx].manifest.2);
+    assert_eq!(
+      slates_hg::node::compute(&made[parent_idx].manifest.0, &NULL_NODE, &rebuilt).unwrap(),
+      made[tip_idx].manifest.0
+    );
+  });
+}

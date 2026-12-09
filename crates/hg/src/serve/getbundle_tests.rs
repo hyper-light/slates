@@ -3778,3 +3778,526 @@ fn assert_named_changeset_pause_charges_once(
     "Named::changeset must charge multi-window changeset copy once across logs.ask pause"
   );
 }
+
+/// Encodes `base -> target` via `delta::encode_lines` and returns `(delta, len)`.
+fn manifest_line_delta(base: &[u8], target: &[u8]) -> (Vec<u8>, u64) {
+  let mut encoded = Vec::new();
+  delta::encode_lines(base, target, &mut encoded).unwrap();
+  let len = u64::try_from(encoded.len()).unwrap();
+  (encoded, len)
+}
+
+/// Builds a `count`-entry sorted flat manifest with `tag` as the hash byte for `edit_idx` (and
+/// `0x11` for all untouched entries) so incremental edits yield tiny O(delta) diffs.
+fn large_manifest_text(count: usize, edit_idx: usize, edit_byte: u8) -> Vec<u8> {
+  let base_hex = String::from_utf8(hex(&[0x11; 20])).unwrap();
+  let edit_hex = String::from_utf8(hex(&[edit_byte; 20])).unwrap();
+  let mut out = Vec::new();
+  for idx in 0..count {
+    let h = if idx == edit_idx {
+      &edit_hex
+    } else {
+      &base_hex
+    };
+    out.extend_from_slice(format!("pkg/file_{idx:04}.txt\0{h}\n").as_bytes());
+  }
+  out
+}
+
+/// Drives a resident `Indexed` changegroup pull (`heads`, `common`, `version`) to completion and
+/// returns `(wire, walk.manifest_deltas_sent(), ManifestPaths)`.
+fn drive_indexed_pull(
+  view: &crate::serve::indexed::Indexed<'_>,
+  heads: &[Node],
+  common: &[Node],
+  version: Version,
+) -> (Vec<u8>, u64, super::ManifestPaths) {
+  let (rows, chunks, texts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+  let sync = SyncIndexed {
+    inner: view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: None,
+  };
+  let heads_hex: Vec<u8> = heads.iter().map(hex).collect::<Vec<_>>().join(&b' ');
+  let common_hex: Vec<u8> = common.iter().map(hex).collect::<Vec<_>>().join(&b' ');
+  let outgoing = pull::outgoing(&sync, &heads_hex, &common_hex, &mut room()).unwrap();
+  let _ = super::take_manifest_paths();
+  let mut walk = super::Walk::begin(&sync, &outgoing, version, &mut room()).unwrap();
+  let mut out = Vec::new();
+  while walk.step(&sync, &mut room(), &mut out).unwrap() {}
+  (
+    out,
+    walk.manifest_deltas_sent(),
+    super::take_manifest_paths(),
+  )
+}
+
+/// W12-A1a incremental pull wire-bloat regression (red-first): do pull 1 resident incremental
+/// commit touching 1 file in a 200-file manifest (`> 11 KiB` fulltext, `~100 B` stored delta on
+/// `base = 0`), with `common = [cs0]` so the base manifest is held common on the client (`sent`
+/// is empty on the first manifest). Expect: both `V02` and `V03` emit `AtHandDelta == 1`,
+/// `AtHandWhole == 0`, `manifest_deltas_sent() == 1`, `rev.base == n_mf0`, wire delta size
+/// `== delta_len` (`< mf1.len() / 10`), and applying `rev.data` to `mf0` reproduces `mf1` and its
+/// exact SHA-1 node.
+#[test]
+fn resident_tip_incremental_pull_emits_stored_delta_against_common_base() {
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 64 * 1024).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let mf0 = large_manifest_text(200, 0, 0x11);
+  let mf1 = large_manifest_text(200, 100, 0x22);
+  let (delta_0_to_1, delta_len) = manifest_line_delta(&mf0, &mf1);
+  assert!(
+    delta_len.saturating_mul(10) < u64::try_from(mf1.len()).unwrap(),
+    "fixture delta ({delta_len} B) must be << full manifest ({} B)",
+    mf1.len()
+  );
+  let (cs0, n_mf0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let (cs1, n_mf1) = append_resident_commit(
+    &mut store,
+    &mut index,
+    1,
+    (cs0, n_mf0),
+    (&mf1, &delta_0_to_1, (0, delta_len, delta_len)),
+  );
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &index,
+    &store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+
+  for version in [Version::V02, Version::V03] {
+    let (wire, deltas_sent, paths) = drive_indexed_pull(&view, &[cs1], &[cs0], version);
+    assert_eq!(
+      (paths.at_hand_delta, paths.at_hand_whole, deltas_sent),
+      (1, 0, 1),
+      "[{version:?}] resident incremental pull must emit stored delta, got {paths:?}"
+    );
+    let decoded = Changegroup::decode(&wire, version, &mut room()).unwrap();
+    let manifests = decoded.group(&decoded.manifests);
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0].node, n_mf1);
+    assert_eq!(manifests[0].base, n_mf0);
+    assert_eq!(manifests[0].data.len(), delta_0_to_1.len());
+    let rebuilt = delta::apply(&mf0, manifests[0].data, &mut room()).unwrap();
+    assert_eq!(rebuilt, mf1);
+    assert_eq!(node::compute(&n_mf0, &NULL_NODE, &rebuilt).unwrap(), n_mf1);
+  }
+}
+
+/// Builds a 5-commit branching resident history: `cs0` (pos 0, whole), unpulled sibling `cs1`
+/// (pos 1, whole), `cs2` off `cs0` (pos 2, delta on sibling `base = 1`), `cs3` off `cs2` (pos 3,
+/// delta on consecutive `base = 2`), and `cs4` off `cs3` (pos 4, delta on non-consecutive `base = 2`).
+struct BranchingResidentFixture {
+  store: slates_vcs::ContentStore,
+  index: crate::index::HgIndex,
+  cs: [Node; 5],
+  mf_nodes: [Node; 5],
+  mf_texts: [Vec<u8>; 5],
+}
+
+fn branching_resident_fixture() -> BranchingResidentFixture {
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 64 * 1024).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let mf0 = large_manifest_text(40, 0, 0x11);
+  let mf1 = large_manifest_text(40, 1, 0x22);
+  let mf2 = large_manifest_text(40, 2, 0x33);
+  let mf3 = large_manifest_text(40, 3, 0x44);
+  let mf4 = large_manifest_text(40, 4, 0x55);
+  let (d12, d12_len) = manifest_line_delta(&mf1, &mf2);
+  let (d23, d23_len) = manifest_line_delta(&mf2, &mf3);
+  let (d24, d24_len) = manifest_line_delta(&mf2, &mf4);
+  let (cs0, n0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let (cs1, n1) = append_resident_commit(
+    &mut store,
+    &mut index,
+    1,
+    (cs0, n0),
+    (&mf1, &mf1, (u32::MAX, 0, 0)),
+  );
+  let (cs2, n2) = append_resident_commit(
+    &mut store,
+    &mut index,
+    2,
+    (cs0, n0),
+    (&mf2, &d12, (1, d12_len, d12_len)),
+  );
+  let (cs3, n3) = append_resident_commit(
+    &mut store,
+    &mut index,
+    3,
+    (cs2, n2),
+    (&mf3, &d23, (2, d23_len, d12_len.saturating_add(d23_len))),
+  );
+  let (cs4, n4) = append_resident_commit(
+    &mut store,
+    &mut index,
+    4,
+    (cs3, n3),
+    (&mf4, &d24, (2, d24_len, d12_len.saturating_add(d24_len))),
+  );
+  BranchingResidentFixture {
+    store,
+    index,
+    cs: [cs0, cs1, cs2, cs3, cs4],
+    mf_nodes: [n0, n1, n2, n3, n4],
+    mf_texts: [mf0, mf1, mf2, mf3, mf4],
+  }
+}
+
+/// W12-A1a resident delta soundness (absent base + non-consecutive earlier-sent base): do pull
+/// `heads = [cs4]` with `common = [cs0]` (sibling `cs1` neither common nor pulled) AND partial
+/// clone `heads = [cs2]` with `common = []`. Expect: `mf2` (resting on absent sibling `1`) falls
+/// back cleanly to `NULL_NODE` full text in both cases (never emitting an invalid delta), while
+/// `mf3` (consecutive base `2`) and `mf4` (non-consecutive earlier-sent base `2`) emit
+/// `AtHandDelta` against `n_mf2`, and oracle replay starting from only held manifests reconstructs
+/// every manifest byte-for-byte.
+#[test]
+fn resident_pull_handles_absent_base_fallback_and_non_consecutive_sent_base() {
+  let fx = branching_resident_fixture();
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &fx.index,
+    &fx.store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+
+  let (wire, deltas_sent, paths) =
+    drive_indexed_pull(&view, &[fx.cs[4]], &[fx.cs[0]], Version::V03);
+  assert_eq!(
+    (paths.at_hand_whole, paths.at_hand_delta, deltas_sent),
+    (1, 2, 2),
+    "mf2 absent base -> whole, mf3 consecutive + mf4 non-consecutive -> AtHandDelta: {paths:?}"
+  );
+  let decoded = Changegroup::decode(&wire, Version::V03, &mut room()).unwrap();
+  let mf_group = decoded.group(&decoded.manifests);
+  assert_eq!(
+    (mf_group[0].base, mf_group[1].base, mf_group[2].base),
+    (NULL_NODE, fx.mf_nodes[2], fx.mf_nodes[2])
+  );
+  let held = HashMap::from([(fx.mf_nodes[0], fx.mf_texts[0].clone())]);
+  let texts = apply_group_oracle(&decoded, &decoded.manifests, &held, true);
+  for idx in [2_usize, 3, 4] {
+    assert_eq!(texts.get(&fx.mf_nodes[idx]), Some(&fx.mf_texts[idx]));
+  }
+
+  let (clone_wire, clone_deltas, clone_paths) =
+    drive_indexed_pull(&view, &[fx.cs[2]], &[], Version::V03);
+  assert_eq!(
+    (
+      clone_paths.at_hand_whole,
+      clone_paths.at_hand_delta,
+      clone_deltas
+    ),
+    (2, 0, 0),
+    "partial clone from null must not delta against unpulled sibling 1: {clone_paths:?}"
+  );
+  let clone_decoded = Changegroup::decode(&clone_wire, Version::V03, &mut room()).unwrap();
+  let clone_mfs = clone_decoded.group(&clone_decoded.manifests);
+  assert_eq!(
+    (clone_mfs[0].base, clone_mfs[1].base),
+    (NULL_NODE, NULL_NODE)
+  );
+  let clone_texts = apply_group_oracle(
+    &clone_decoded,
+    &clone_decoded.manifests,
+    &HashMap::new(),
+    true,
+  );
+  assert_eq!(clone_texts.get(&fx.mf_nodes[0]), Some(&fx.mf_texts[0]));
+  assert_eq!(clone_texts.get(&fx.mf_nodes[2]), Some(&fx.mf_texts[2]));
+}
+
+/// W12-A1a hidden/filtered and mismatched-linkrev base soundness: do pull a resident manifest
+/// whose stored delta rests on (A) a secret/unserved manifest whose `manifest_linked.link` is
+/// `None`, and (B) an unreferenced manifest whose `linkrev` points to common `cs0` even though
+/// `cs0.manifest != bogus_manifest`. Expect: both cases refuse the unsafe delta base (`AtHandDelta
+/// == 0`, `AtHandWhole == 1`, `base == NULL_NODE`) and reconstruct exact manifest texts from `&[]`.
+#[test]
+fn resident_pull_refuses_hidden_or_forged_linkrev_delta_base() {
+  // Subcase A: secret/unserved base (`manifest_linked(1).link == None`).
+  let fx = branching_resident_fixture();
+  let secret_roots = [crate::phases::PhaseHead {
+    phase: crate::phases::Phase::Secret,
+    node: fx.cs[1],
+  }];
+  let secret_state = crate::serve::indexed::State {
+    roots: &secret_roots,
+    bookmarks: &[],
+    publishing: false,
+    markers: &[],
+  };
+  let secret_view = crate::serve::indexed::Indexed::new(
+    &fx.index,
+    &fx.store,
+    secret_state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  assert!(
+    secret_view.manifest_linked(1).unwrap().link.is_none(),
+    "non-vacuity: secret commit 1's manifest link must be None"
+  );
+  let (wire_a, deltas_a, paths_a) =
+    drive_indexed_pull(&secret_view, &[fx.cs[2]], &[fx.cs[0]], Version::V03);
+  assert_eq!(
+    (paths_a.at_hand_whole, paths_a.at_hand_delta, deltas_a),
+    (1, 0, 0),
+    "hidden/unserved base link must not be assumed common: {paths_a:?}"
+  );
+  let decoded_a = Changegroup::decode(&wire_a, Version::V03, &mut room()).unwrap();
+  let mfs_a = decoded_a.group(&decoded_a.manifests);
+  assert_eq!(mfs_a[0].base, NULL_NODE);
+  assert_eq!(
+    delta::apply(&[], mfs_a[0].data, &mut room()).unwrap(),
+    fx.mf_texts[2]
+  );
+
+  // Subcase B: orphan manifest with forged `link = cs0` where `cs0.manifest != n_bogus`.
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 64 * 1024).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let mf0 = large_manifest_text(40, 0, 0x11);
+  let mf_bogus = large_manifest_text(40, 1, 0x77);
+  let mf1 = large_manifest_text(40, 2, 0x88);
+  let (cs0, n_mf0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let n_bogus = node::compute(&n_mf0, &NULL_NODE, &mf_bogus).unwrap();
+  let bogus_id = store.put_object(&mf_bogus).unwrap();
+  index
+    .append_stored(
+      &mut store,
+      crate::index::Log::Manifest,
+      &[(
+        crate::index::NewRevision {
+          node: n_bogus,
+          p1: n_mf0,
+          p2: NULL_NODE,
+          link: cs0,
+          flags: 0,
+          len: u64::try_from(mf_bogus.len()).unwrap(),
+          bytes: bogus_id,
+          block: None,
+        },
+        (u32::MAX, 0, 0),
+      )],
+    )
+    .unwrap();
+  let (d_bogus_1, d_len) = manifest_line_delta(&mf_bogus, &mf1);
+  let (cs1, _n_mf1) = append_resident_commit(
+    &mut store,
+    &mut index,
+    1,
+    (cs0, n_mf0),
+    (&mf1, &d_bogus_1, (1, d_len, d_len)),
+  );
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view_b = crate::serve::indexed::Indexed::new(
+    &index,
+    &store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  let (wire_b, deltas_b, paths_b) = drive_indexed_pull(&view_b, &[cs1], &[cs0], Version::V03);
+  assert_eq!(
+    (paths_b.at_hand_whole, paths_b.at_hand_delta, deltas_b),
+    (1, 0, 0),
+    "forged linkrev mismatch must fall back to whole: {paths_b:?}"
+  );
+  let decoded_b = Changegroup::decode(&wire_b, Version::V03, &mut room()).unwrap();
+  let mfs_b = decoded_b.group(&decoded_b.manifests);
+  assert_eq!(mfs_b[0].base, NULL_NODE);
+  assert_eq!(delta::apply(&[], mfs_b[0].data, &mut room()).unwrap(), mf1);
+}
+
+/// Verifies `Named::manifest_resident_delta` discards a multi-window stored delta (`> 4 KiB`)
+/// resting on an absent sibling base and refunds its copy charge before `store.manifest`.
+fn assert_named_absent_sibling_delta_refunds_copy_charge() {
+  let mut store = slates_vcs::ContentStore::new(16 * 1024 * 1024, 4_096).unwrap();
+  let mut index = crate::index::HgIndex::new();
+  let mf0 = large_manifest_text(2, 0, 0x11);
+  let mf1 = large_manifest_text(2, 1, 0x22);
+  let mf2 = large_manifest_text(120, 50, 0x33);
+  let (d12, d12_len) = manifest_line_delta(&mf1, &mf2);
+  assert!(d12_len > 4_096, "delta must span >1 4 KiB window");
+  let (cs0, n_mf0) = append_resident_commit(
+    &mut store,
+    &mut index,
+    0,
+    (NULL_NODE, NULL_NODE),
+    (&mf0, &mf0, (u32::MAX, 0, 0)),
+  );
+  let (_cs1, _n_mf1) = append_resident_commit(
+    &mut store,
+    &mut index,
+    1,
+    (cs0, n_mf0),
+    (&mf1, &mf1, (u32::MAX, 0, 0)),
+  );
+  let (cs2, n_mf2) = append_resident_commit(
+    &mut store,
+    &mut index,
+    2,
+    (cs0, n_mf0),
+    (&mf2, &d12, (1, d12_len, d12_len)),
+  );
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &index,
+    &store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  let (rows, chunks, texts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+  let sync = SyncIndexed {
+    inner: &view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: None,
+  };
+  let outgoing = pull::outgoing(&sync, &hex(&cs2), &hex(&cs0), &mut room()).unwrap();
+  let mut walk = super::Walk::begin(&sync, &outgoing, Version::V03, &mut room()).unwrap();
+  let mut out = Vec::new();
+  for _ in 0..2 {
+    let _ = walk.step(&sync, &mut room(), &mut out).unwrap();
+  }
+  let mf2_len = u64::try_from(mf2.len()).unwrap();
+  let exact_whole = mf2_len
+    .saturating_mul(2)
+    .saturating_add(u64::try_from(delta::HUNK_HEADER_LEN).unwrap());
+  let mut tight = Admission::new(exact_whole);
+  assert!(walk.step(&sync, &mut tight, &mut out).unwrap());
+  assert_eq!(tight.left(), 0);
+  while walk.step(&sync, &mut room(), &mut out).unwrap() {}
+  let decoded = Changegroup::decode(&out, Version::V03, &mut room()).unwrap();
+  let mfs = decoded.group(&decoded.manifests);
+  assert_eq!((mfs.len(), mfs[0].node, mfs[0].base), (1, n_mf2, NULL_NODE));
+  assert_eq!(delta::apply(&[], mfs[0].data, &mut room()).unwrap(), mf2);
+}
+
+/// Verifies `Named::manifest_resident_delta` refunds its multi-window delta copy charge on
+/// `PastAdmission` during `put_delta_version` and emits `AtHandDelta` on the subsequent turn.
+fn assert_named_common_delta_past_admission_refunds_and_resumes() {
+  let pair = multi_window_pair_fixture();
+  let state = crate::serve::indexed::State {
+    roots: &[],
+    bookmarks: &[],
+    publishing: true,
+    markers: &[],
+  };
+  let view = crate::serve::indexed::Indexed::new(
+    &pair.index,
+    &pair.store,
+    state,
+    (
+      crate::render::StepCopy::unlearned(u64::MAX, 128),
+      &mut room(),
+    ),
+  )
+  .unwrap();
+  let (rows, chunks, texts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+  let sync = SyncIndexed {
+    inner: &view,
+    rows: &rows,
+    chunks: &chunks,
+    texts: &texts,
+    hide_manifest: None,
+  };
+  let pull_b = pull::outgoing(&sync, &[], &hex(&pair.cs0), &mut room()).unwrap();
+  let mut walk_b = super::Walk::begin(&sync, &pull_b, Version::V03, &mut room()).unwrap();
+  let mut out_b = Vec::new();
+  for _ in 0..2 {
+    let _ = walk_b.step(&sync, &mut room(), &mut out_b).unwrap();
+  }
+  assert_past_admission_preserves_room(
+    &mut walk_b,
+    &sync,
+    pair.delta_len.saturating_add(10),
+    &mut out_b,
+    "Named::manifest_resident_delta",
+  );
+  let _ = super::take_manifest_paths();
+  while walk_b.step(&sync, &mut room(), &mut out_b).unwrap() {}
+  let paths_b = super::take_manifest_paths();
+  assert_eq!(
+    (
+      paths_b.at_hand_delta,
+      paths_b.at_hand_whole,
+      walk_b.manifest_deltas_sent(),
+    ),
+    (1, 0, 1)
+  );
+}
+
+/// W12-A1a transactional admission rollback in `Named::manifest_resident_delta`: do (A) pull a
+/// manifest with a multi-window stored delta (`> 4 KiB`) resting on an absent sibling base under
+/// exact fulltext rebuild+emit budget, and (B) pull a multi-window stored delta resting on a
+/// common base under `budget = delta_len + 10` (enough to copy the delta, too small for
+/// `put_delta_version`). Expect: (A) discarded delta copy charge is refunded before `store.manifest`
+/// so `tight.left() == 0`; (B) `PastAdmission` leaks 0 bytes (`tight.left() == budget`) and a
+/// subsequent generous turn emits `AtHandDelta` cleanly.
+#[test]
+fn named_resident_manifest_delta_refunds_on_discard_and_past_admission() {
+  assert_named_absent_sibling_delta_refunds_copy_charge();
+  assert_named_common_delta_past_admission_refunds_and_resumes();
+}
