@@ -24206,3 +24206,82 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
 - **Live `27/27` stock Git interop & cross-platform verification (`slates-w13-2-c1` `sha256: 558f49b24836bd2d4a562f1bfb2cc9466119a6c918338e18a75e4108b1ab5ab1`, `0` new `unsafe` [`slates-store 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
   - **Live stock Git interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/git-matrix.sh <bench>/bin/slates-w13-2-c1 <git-src> <work>/git`):** **`27/27` PASS** on `git 2.56.1` (`86,282`-commit `<git-src>`, `push-all 6 s`, `clone 7 s`, `fsck PASS`, **`1,001 MiB`** peak daemon RSS, full SHA-1DC + `fsck` parity).
   - **Cross-platform & unit/oracle gates:** `FMT=0` (`cargo fmt --check`), `XTASK=0` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `0` new `unsafe` [`slates-store 0/0`, `slates-server 11/11`], `0` new production `#[allow]`), macOS + Linux `cargo clippy --all-targets -- -D warnings = 0`, `slates-store` (`346` passed, `0` failed, `1` ignored across 12 test targets), `slates-server` `parallel_write` (`4/4`), `w13_2_c1_` (`6/6`), `parallel_read` (`18/18`, `1` ignored), and `cargo test --offline -p xtask --quiet` (`114/114`, `SLATES_DESIGN.md` host-path doc-truth PASS).
+
+### 2. Stage 12-A (`w13_2_a1` arm): `A-988` (Wave-13.2A `W13.2-A1` Git `DirectPack` Parallel Verified Extent Read, Exact `Content-Length`, & Zero-Scratch In-Place Framing) — `git-ops` and Live `27/27` Stock Git Interop (`<metrics>/festival12_stage1_git_ops_2026_12_09_21_16_38.json`, `<metrics>/festival12_clamber_gate_2026_12_09.json`, `n = 4`, **`overloaded_rounds = 0`**, 2026-12-09)
+
+> **Load, binary provenance, & gate disclosure (`AGENTS.md §5`):** Measured in the exact same strictly quiesced
+> counterbalanced Stage 12-A 4-arm `git-ops` suite as `A-987` (`rounds = 4`, `2` base-first / `2` candidate-first,
+> matched HTTP transport, `git 2.56.1`, Apache/2.4.66 `git-http-backend` + `--bitmap-stock` + KeepAlive,
+> `86,282`-commit `<git-src>` dataset: `424,984` objects / `2,041` refs / `257,156` non-blob objects on `partial` /
+> `~153.1 MB` wire pack, Apple M5 Max `Mac17,6` 18 cores / 128 GiB RAM / macOS arm64, Rust `1.98.1 --release`,
+> `utc_start = 2026-12-09T21:16:38Z`, `utc_end = 2026-12-09T21:34:31Z`) at `load_start = { 8.25 10.70 14.62 }`,
+> `load_end = { 11.94 11.34 11.66 }`, `files_start = 291157`, `files_end = 291281`, `invalid_load_probes = 0`, and
+> **`overloaded_rounds = 0`** (1-min load across `w13_2_a1` rounds: `6.92 -> 8.10`, `8.10 -> 8.90`, `12.01 -> 10.33`,
+> `10.33 -> 11.81`, every arm-run `< 18` cores). Candidate `w13_2_a1` (`A-988`, `<bench>/bin/slates-w13-2-a1`,
+> `sha256: da61986d2fe06cab47f09d354f7f6ccc28ac395b61d2ac7f84ce77be6ca44189`, built directly atop unified `main` through
+> `A-986`) ran as `--candidate-arm` alongside unified `main_m45` (`<bench>/bin/slates-main-m45`,
+> `sha256: f68bd5d44dbbc9390602f762a1cb3ae3883032f51e1455fd3ba638aa8182a201`), sibling `w13_2_c1`, and tuned bitmapped
+> `stock_http` — with zero vintage skew between `w13_2_a1` and `main_m45`. Statistical gating
+> (`<metrics>/festival12_clamber_gate_2026_12_09.json`) confirms the primary cold-clone win (`git_clone_cold_server_s`
+> **`62.9 ± 7.5 ms`** vs `main_m45` `125.7 ± 5.1 ms`, **`1.9981×`** [`-62.8 ms`, `MWU p_1s = 0.0152`, exact
+> `p_2s = 0.0286`, Holm-Bonferroni `p_holm = 0.0456 < 0.05`, Amdahl ok `f = 0.65`, `max_speedup = 2.8571×`];
+> **`5.6691×`** vs `stock_http` `356.8 ± 34.9 ms` even through the measurement TCP proxy, with byte-identical
+> `153,135,285 B` cold/warm HTTP responses proving exact `Content-Length` framing eliminated chunked overhead).
+> **Honest caveats:** (1) exploratory sample size (`rounds = 4 < 20`, `UNDERPOWERED GATE`); (2) `git_clone_cold_server_s`
+> (`62.9 ms`, `5.669×` Apache) sits near the Python measurement TCP proxy floor for `153.1 MB` loopback transfer
+> (`git_clone_warm_server_s = 45.9 ms` on the same proxy); (3) partial (`196.4 ms`, `1.671×`) and shallow (`143.6 ms`,
+> `4.839×`) clones await Wave 13.2B `W13.2-A2` (`PackOrderTable` + 2-pass `OFS_DELTA` + 13-core partial/shallow
+> assembly) toward `<= 22–25 ms` / `<= 10–14 ms`; (4) verbatim harness `gate_failures` also logged `FD LEAK: max=7`
+> (`cand=[32, 38, 37, 34]`, `base=[37, 31, 30, 34]`, median `35.5` vs `32.5`, non-monotonic end counts `[90, 96, 95, 92]`)
+> and 6 `COMPETITOR SHORTFALL` rows (`ci95_lo < 10×`).
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite git-ops --rounds 4 --bitmap-stock --no-amdahl-check \
+  --arm stock_http=stock-http \
+  --arm main_m45=slates:<bench>/bin/slates-main-m45 \
+  --arm w13_2_a1=slates:<bench>/bin/slates-w13-2-a1 \
+  --arm w13_2_c1=slates:<bench>/bin/slates-w13-2-c1 \
+  --base-arm main_m45 --candidate-arm w13_2_a1 \
+  --out <metrics>/festival12_stage1_git_ops_2026_12_09_21_16_38.json
+```
+
+| Operation (`n = 4`, **`overloaded_rounds = 0`**, `<git-src>`) | `stock_http` (bitmapped Apache; all 4; med ± σ; CI95) | `main_m45` (`A-986` `f68bd5d4…`; all 4; med ± σ; CI95) | `w13_2_a1` (`+A-988` `da61986d…`; all 4; med ± σ; CI95) | `w13_2_a1` vs `main_m45` (ratio, Δ, exact `MWU p_2s` / gate) | `w13_2_a1` vs `stock_http` (ratio, Δ, σ tightening, exact `MWU p_2s`) |
+|---|---|---|---|---|---|
+| `git_clone_cold_server_s` (s) | `0.339238, 0.359531, 0.354034, 0.418496` (`0.356783 ± 0.034851`; `[0.339238, 0.418496]`) | `0.122564, 0.118960, 0.128933, 0.129428` (`0.125749 ± 0.005082`; `[0.118960, 0.129428]`) | `0.064431, 0.049694, 0.066337, 0.061438` (**`0.062934 ± 0.007465`**; `[0.049694, 0.066337]`) | **`1.9981×`** (`-0.062814 s` [`-62.8 ms`], `CI95 [1.8470, 2.5305]`, `diff [-0.076055, -0.055072] s`, **`p_1s = 0.0152`**, **`p_2s = 0.0286`**, **`p_holm = 0.0456`**, Amdahl ok `f = 0.65`) | **`5.6691×`** (`-0.293848 s`, `4.67×` tighter σ, **`p_2s = 0.0286`**; TCP proxy floor) |
+| `git_clone_cold` E2E (s) | `5.4162, 5.7797, 5.7234, 6.4618` (`5.7516 ± 0.4410`; `[5.4162, 6.4618]`) | `5.2403, 5.7544, 5.9374, 6.4773` (`5.8459 ± 0.5106`; `[5.2403, 6.4773]`) | `5.6028, 5.9419, 5.8299, 5.4859` (`5.7164 ± 0.2080`; `[5.4859, 5.9419]`) | `1.0227×` (`-0.1296 s`, `2.46×` tighter σ, `p_2s = 0.8857`) | `1.0062×` (`-0.0352 s`, `2.12×` tighter σ, `p_2s = 1.0000`; client-floored) |
+| `git_clone_warm_server_s` (s) | `0.517871, 0.586436, 0.559105, 0.623848` (`0.572770 ± 0.044694`; `[0.517871, 0.623848]`) | `0.044632, 0.059263, 0.047620, 0.043900` (`0.046126 ± 0.007124`; `[0.043900, 0.059263]`) | `0.035842, 0.038870, 0.053019, 0.063172` (**`0.045944 ± 0.012731`**; `[0.035842, 0.063172]`) | `1.0039×` (`-0.000181 s`, `p_2s = 0.8857`) | **`12.4666×`** (`-0.526826 s`, `3.51×` tighter σ, **`p_2s = 0.0286`**; **`>= 10×`**) |
+| `git_clone_warm` E2E (s) | `5.3440, 6.4244, 5.3995, 6.5087` (`5.9120 ± 0.6334`; `[5.3440, 6.5087]`) | `5.2087, 5.5225, 5.6864, 6.1868` (`5.6044 ± 0.4085`; `[5.2087, 6.1868]`) | `5.2715, 5.7666, 5.4391, 5.9884` (`5.6029 ± 0.3222`; `[5.2715, 5.9884]`) | `1.0003×` (`-0.0016 s`, `p_2s = 1.0000`) | `1.0552×` (`-0.3091 s`, `1.97×` tighter σ, `p_2s = 0.6857`; client-floored) |
+| `git_ls_remote_server_s` (s) | `0.026573, 0.025922, 0.029311, 0.169664` (`0.027942 ± 0.071213`; `[0.025922, 0.169664]`) | `0.000608, 0.001058, 0.000531, 0.000843` (`0.000726 ± 0.000239`; `[0.000531, 0.001058]`) | `0.000665, 0.000996, 0.000640, 0.000705` (**`0.000685 ± 0.000165`**; `[0.000640, 0.000996]`) | `1.0589×` (`-0.000040 s`, `p_2s = 0.8857`) | **`40.7814×`** (`-0.027257 s`, `431.59×` tighter σ, **`p_2s = 0.0286`**; **`>= 10×`**) |
+| `git_ls_remote` E2E (s) | `0.0494, 0.0536, 0.0594, 0.2423` (`0.0565 ± 0.0942`; `[0.0494, 0.2423]`) | `0.0266, 0.0337, 0.0430, 0.0312` (`0.0325 ± 0.0069`; `[0.0266, 0.0430]`) | `0.0274, 0.0278, 0.0415, 0.0332` (`0.0305 ± 0.0065`; `[0.0274, 0.0415]`) | `1.0639×` (`-0.0020 s`, `p_2s = 0.8857`) | **`1.8527×`** (`-0.0260 s`, `14.39×` tighter σ, **`p_2s = 0.0286`**) |
+| `git_fetch_inc_server_s` (s) | `0.077279, 0.081887, 0.063517, 0.087273` (`0.079583 ± 0.010171`; `[0.063517, 0.087273]`) | `0.002541, 0.003502, 0.003327, 0.003621` (`0.003414 ± 0.000486`; `[0.002541, 0.003621]`) | `0.003229, 0.002732, 0.003482, 0.002706` (**`0.002980 ± 0.000382`**; `[0.002706, 0.003482]`) | `1.1456×` (`-0.000434 s`, `p_2s = 0.4857`) | **`26.7017×`** (`-0.076602 s`, `26.63×` tighter σ, **`p_2s = 0.0286`**; **`>= 10×`**) |
+| `git_fetch_inc` E2E (s) | `0.3318, 0.3602, 0.2425, 0.3765` (`0.3460 ± 0.0598`; `[0.2425, 0.3765]`) | `0.2809, 0.3050, 0.2812, 0.3046` (`0.2929 ± 0.0137`; `[0.2809, 0.3050]`) | `0.2912, 0.2745, 0.2856, 0.3049` (`0.2884 ± 0.0127`; `[0.2745, 0.3049]`) | `1.0156×` (`-0.0045 s`, `p_2s = 0.8857`) | `1.1997×` (`-0.0576 s`, `4.72×` tighter σ, `p_2s = 0.3429`; client-floored) |
+| `git_clone_shallow_server_s` (s) | `0.667593, 0.737368, 0.676138, 0.713296` (`0.694717 ± 0.032583`; `[0.667593, 0.737368]`) | `0.142655, 0.147783, 0.143267, 0.145546` (`0.144407 ± 0.002338`; `[0.142655, 0.147783]`) | `0.142082, 0.138383, 0.145064, 0.152278` (`0.143573 ± 0.005890`; `[0.138383, 0.152278]`) | `1.0058×` (`-0.000834 s`, `p_2s = 0.6857`) | **`4.8388×`** (`-0.551144 s`, `5.53×` tighter σ, **`p_2s = 0.0286`**; `< 10×`) |
+| `git_clone_shallow` E2E (s) | `0.7112, 0.7871, 0.7250, 0.7644` (`0.7447 ± 0.0350`; `[0.7112, 0.7871]`) | `0.2424, 0.3009, 0.2451, 0.2680` (`0.2565 ± 0.0271`; `[0.2424, 0.3009]`) | `0.2576, 0.2377, 0.2630, 0.2859` (`0.2603 ± 0.0198`; `[0.2377, 0.2859]`) | `0.9855×` (`+0.0038 s`, `p_2s = 0.8857`) | **`2.8605×`** (`-0.4844 s`, `1.77×` tighter σ, **`p_2s = 0.0286`**) |
+| `git_clone_partial_server_s` (s) | `0.319248, 0.337182, 0.239711, 0.378383` (`0.328215 ± 0.058147`; `[0.239711, 0.378383]`) | `0.195811, 0.200603, 0.194756, 0.204394` (`0.198207 ± 0.004465`; `[0.194756, 0.204394]`) | `0.188651, 0.193122, 0.201737, 0.199717` (`0.196419 ± 0.006024`; `[0.188651, 0.201737]`) | `1.0091×` (`-0.001788 s`, `p_2s = 0.4857`) | **`1.6710×`** (`-0.131796 s`, `9.65×` tighter σ, **`p_2s = 0.0286`**; `< 10×`) |
+| `git_clone_partial` E2E (s) | `2.9062, 3.1295, 3.0009, 3.3446` (`3.0652 ± 0.1897`; `[2.9062, 3.3446]`) | `2.9736, 3.0074, 2.9924, 3.0720` (`2.9999 ± 0.0427`; `[2.9736, 3.0720]`) | `2.8798, 2.8887, 3.0089, 3.2199` (`2.9488 ± 0.1584`; `[2.8798, 3.2199]`) | `1.0173×` (`-0.0511 s`, `p_2s = 0.8857`) | `1.0395×` (`-0.1164 s`, `1.20×` tighter σ, `p_2s = 0.4857`; client-floored) |
+| `git_push_full_server_s` (s) | `5.7366, 5.6103, 5.7043, 6.4640` (`5.7204 ± 0.3938`; `[5.6103, 6.4640]`) | `2.8042, 2.8784, 2.8253, 3.0516` (`2.8518 ± 0.1123`; `[2.8042, 3.0516]`) | `2.7628, 2.7805, 2.9390, 2.9029` (`2.8417 ± 0.0878`; `[2.7628, 2.9390]`) | `1.0036×` (`-0.0101 s`, `p_2s = 0.6857`) | **`2.0130×`** (`-2.8787 s`, `4.49×` tighter σ, **`p_2s = 0.0286`**; `< 10×`) |
+| `git_push_full` E2E (s) | `8.7129, 8.0602, 8.2519, 9.4256` (`8.4824 ± 0.6072`; `[8.0602, 9.4256]`) | `5.2204, 5.5731, 5.8216, 6.2808` (`5.6973 ± 0.4457`; `[5.2204, 6.2808]`) | `5.6460, 5.6156, 5.8699, 5.5837` (`5.6308 ± 0.1299`; `[5.5837, 5.8699]`) | `1.0118×` (`-0.0665 s`, `3.43×` tighter σ, `p_2s = 0.8857`) | **`1.5064×`** (`-2.8516 s`, `4.67×` tighter σ, **`p_2s = 0.0286`**) |
+| `git_push_inc_server_s` (s) | `0.136758, 0.151489, 0.075868, 0.156227` (`0.144124 ± 0.037084`; `[0.075868, 0.156227]`) | `0.012917, 0.018453, 0.013352, 0.017753` (`0.015552 ± 0.002888`; `[0.012917, 0.018453]`) | `0.011497, 0.015781, 0.016898, 0.010888` (**`0.013639 ± 0.003016`**; `[0.010888, 0.016898]`) | `1.1403×` (`-0.001913 s`, `p_2s = 0.3429`) | **`10.5668×`** (`-0.130484 s`, `12.30×` tighter σ, **`p_2s = 0.0286`**; **`>= 10×`**) |
+| `git_push_inc` E2E (s) | `0.3564, 0.3859, 0.2914, 0.4151` (`0.3711 ± 0.0529`; `[0.2914, 0.4151]`) | `0.2491, 0.2660, 0.2528, 0.2733` (`0.2594 ± 0.0113`; `[0.2491, 0.2733]`) | `0.2457, 0.2480, 0.2573, 0.2703` (`0.2527 ± 0.0112`; `[0.2457, 0.2703]`) | `1.0266×` (`-0.0067 s`, `p_2s = 0.4857`) | **`1.4690×`** (`-0.1185 s`, `4.73×` tighter σ, **`p_2s = 0.0286`**) |
+
+- **Peak daemon RSS, daemon FD deltas, & wire bytes (Festival #12 Stage 12-A, `w13_2_a1` vs `main_m45`):**
+  - Peak daemon RSS: `w13_2_a1` **`1,242.27 MiB`** (`1,242 MiB`) median (`[1,272.20, 1,257.69, 1,188.44, 1,226.84] MiB`;
+    mean `1,236.29 ± 37.09 MiB`) vs `main_m45` `1,179.53 MiB` (`1,180 MiB`) median
+    (`[1,263.36, 1,175.39, 1,177.81, 1,181.25] MiB`; mean `1,199.45 ± 42.67 MiB`) — `+62.73 MiB` (`+5.32%`,
+    exact `MWU p_2s = 0.2000`, flat within run noise, well within `max_rss_ratio = 1.15`).
+  - Daemon FDs & deltas: `w13_2_a1` starts at `58` FDs and ends at `[90, 96, 95, 92]` (deltas **`[32, 38, 37, 34]`**,
+    median **`35.5`**) vs `main_m45` starting at `58` and ending at `[95, 89, 88, 92]` (deltas `[37, 31, 30, 34]`,
+    median `32.5`).
+  - Wire bytes (`w13_2_a1`): `git_clone_cold` request `4,116 B` / response **`153,135,285 B`** (`4/4` byte-identical to
+    `git_clone_warm` **`153,135,285 B`**, eliminating the `~3.3 KiB` HTTP chunked framing overhead seen on `main_m45`
+    `153,138,522–153,138,603 B`); `git_push_full` request `153,069,283–153,069,852 B` / response `27,967 B` (`4/4`
+    identical); `git_push_inc` request `1,072–1,074 B` / response `66,634 B` (`4/4` identical); `git_ls_remote` request
+    `812 B` / response `115,415 B` (`4/4` identical); `git_fetch_inc` request `2,123 B` / response `138,984–138,985 B`;
+    `git_clone_shallow` request `1,409 B` / response `35,772,683–35,772,743 B`; `git_clone_partial` request `4,168 B` /
+    response `72,805,301–72,805,342 B` (`257,156` non-blobs).
+- **Live `27/27` stock Git interop & post-rebase unit/oracle verification (`slates-w13-2-a1` `sha256: da61986d2fe06cab47f09d354f7f6ccc28ac395b61d2ac7f84ce77be6ca44189`, `0` new `unsafe` [`slates-git 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
+  - **Live stock Git interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/git-matrix.sh <bench>/bin/slates-w13-2-a1 <git-src> <work>/git`):** **`27/27` PASS** on `git 2.56.1` (`86,282`-commit `<git-src>`, `clone 7 s`, `clone-b 6 s`, `fsck PASS`, `partial-clone 4 s`, `ssh-clone 6 s`, **`1,018 MiB`** peak daemon RSS, full SHA-1DC + `fsck` parity).
+  - **Post-rebase code & doc-truth verification (rebased onto `A-987` `98326e34cdea`):** `cargo fmt -p slates-git -p slates-http-edge -p slates-server -- --check = 0`, `slates-git --lib` (`765` passed, `0` failed, `4` ignored), `slates-server` `parallel_read::` (`18` passed, `0` failed, `1` ignored), `w13_2_a1` (`12` passed, `0` failed), `vcs_http::git::tests::` (`34` passed, `0` failed), `vcs_http::git::{upload,receive}::` (`7/7`) + `remote_upload_suppresses_empty_choosing_chunks_and_populates_edge_cache` (`1/1`), `git_push::parallel_write::` (`1/1`), `git_push::tests:: --test-threads=1` (`129` passed, `0` failed), and `cargo test --offline -p xtask --quiet` (`114/114`, `SLATES_DESIGN.md` host-path doc-truth PASS).
