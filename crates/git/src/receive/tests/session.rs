@@ -4922,3 +4922,189 @@ fn w12_b1_r3_extract_outside_exact_structural_and_branching_dfs_wave_budget() {
     vec![name_of(format, Kind::Blob, &big_target).unwrap()]
   );
 }
+
+/// R4 Blocker 1 (`slates-git` unit): `RawPackReader::detach_inflater_cache` stops `Inflater::drop`
+/// from pushing its ~64 KiB `Decompress` into the dropping thread's `KEPT_INFLATERS` TLS vec,
+/// while an attached reader returns its state for O(1) reuse.
+#[test]
+fn w12_b1_r4_b1_raw_pack_reader_detach_inflater_cache_prevents_tls_accumulation() {
+  use crate::object_name::ObjectFormat;
+  use crate::store::deflaters;
+  use crate::unpack::RawPackReader;
+
+  let _ = deflaters::let_go();
+  assert_eq!(deflaters::kept_inflaters(), 0);
+  {
+    let mut detached = RawPackReader::new(ObjectFormat::Sha1, 4096, 0);
+    detached.detach_inflater_cache();
+  }
+  assert_eq!(
+    deflaters::kept_inflaters(),
+    0,
+    "detached RawPackReader must free inflater without pushing into TLS"
+  );
+  {
+    let _attached = RawPackReader::new(ObjectFormat::Sha1, 4096, 0);
+  }
+  assert_eq!(
+    deflaters::kept_inflaters(),
+    1,
+    "attached RawPackReader must retain exactly 1 inflater for O(1) reuse"
+  );
+  {
+    let _reused = RawPackReader::new(ObjectFormat::Sha1, 4096, 0);
+  }
+  assert_eq!(
+    deflaters::kept_inflaters(),
+    1,
+    "reused attached RawPackReader must keep TLS cache bounded at 1"
+  );
+  let _ = deflaters::let_go();
+}
+
+/// R4 Blocker 2 (`slates-git` unit): `VerifiedDeltaTree::total_work_bytes` sums the root
+/// uncompressed length plus every delta target size for both `Raw` and `Compressed` roots.
+#[test]
+fn w12_b1_r4_b2_total_work_bytes_accounts_for_root_and_every_delta_target() {
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes};
+
+  let mut d1 = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: 10_000,
+      target: 12_000,
+    },
+    &mut d1,
+  );
+  let mut d2 = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: 12_000,
+      target: 15_000,
+    },
+    &mut d2,
+  );
+  let nodes = vec![
+    DeltaNode {
+      at: 1,
+      offset: 20,
+      stored: 8,
+      crc: 0,
+      delta: d1,
+      parent_in_tree: None,
+    },
+    DeltaNode {
+      at: 2,
+      offset: 40,
+      stored: 8,
+      crc: 0,
+      delta: d2,
+      parent_in_tree: Some(0),
+    },
+  ];
+  let raw_root = DeltaTreeRootBytes::Raw(vec![0u8; 10_000]);
+  let comp_root = DeltaTreeRootBytes::Compressed {
+    zlib: vec![0u8; 64],
+    size: 10_000,
+  };
+  assert_eq!(
+    crate::receive::VerifiedDeltaTree::total_work_bytes(&nodes, &raw_root),
+    37_000
+  );
+  assert_eq!(
+    crate::receive::VerifiedDeltaTree::total_work_bytes(&nodes, &comp_root),
+    37_000
+  );
+}
+
+/// Builds a push request whose single tree contains 128 entries so settling populates `TreeEdgeSet`.
+fn build_tree_edge_invalidation_request(format: crate::object_name::ObjectFormat) -> Vec<u8> {
+  use crate::object_name::{Kind, ObjectId, name_of};
+
+  let blob = b"r4-b3-session-blob\n";
+  let blob_id = name_of(format, Kind::Blob, blob).unwrap();
+  let mut tree_bytes = Vec::new();
+  for idx in 0..128u32 {
+    tree_bytes.extend_from_slice(format!("100644 f-{idx:03}.txt\0").as_bytes());
+    tree_bytes.extend_from_slice(blob_id.as_bytes());
+  }
+  let tree_id = name_of(format, Kind::Tree, &tree_bytes).unwrap();
+  let commit_bytes = format!(
+    "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nmsg\n"
+  )
+  .into_bytes();
+  let commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+  let (pack, _) = crate::pack::of_whole_placed(
+    format,
+    [
+      (Kind::Blob, &blob[..]),
+      (Kind::Tree, &tree_bytes[..]),
+      (Kind::Commit, &commit_bytes[..]),
+    ]
+    .into_iter(),
+  )
+  .unwrap();
+  w12_request_with_pack(
+    &[(ObjectId::null(format), commit_id, b"refs/heads/main")],
+    &pack,
+  )
+}
+
+/// R4 Blocker 3 (`slates-git` unit): `Session::invalidate_tree_edges` immediately releases all
+/// admission holds held by `TreeEdgeSet`, suppresses further `merge_chunk` charges, and leaves
+/// connectivity verification passing via exact per-tree checking.
+#[test]
+fn w12_b1_r4_b3_session_invalidate_tree_edges_releases_admission_and_falls_back_cleanly() {
+  use crate::object_name::ObjectFormat;
+
+  let format = ObjectFormat::Sha1;
+  let req = build_tree_edge_invalidation_request(format);
+  let advertised = crate::receive::Advertised {
+    format,
+    atomic: false,
+    ofs_delta: true,
+    push_options: false,
+    session_id: None,
+    agent: b"slates/test",
+  };
+  let mut admission = crate::Admission::new(1 << 20);
+  let repo = Repo::default();
+  let mut site = MetaCountingSite::new(&repo);
+  let mut session = Session::new(&advertised, &HIDDEN);
+  let mut batch = crate::unpack::DeferredBatch::default();
+  let got = session
+    .input_deferred(&req, &mut site, &mut admission, &mut batch)
+    .expect("input_deferred");
+  assert!(
+    matches!(got, crate::receive::DeferredInput::PackEnded(Ok(()))),
+    "expected PackEnded(Ok(())) on complete pack, got {got:?}"
+  );
+  let mut deferred_error = None;
+  flush_group_batch(
+    &mut session,
+    &mut site,
+    &mut admission,
+    &mut batch,
+    &mut deferred_error,
+  );
+  assert!(deferred_error.is_none());
+  let (before_total, before_table) = session.tree_edges_retained_bytes();
+  assert!(
+    before_total > 0 && before_table > 0,
+    "precondition: settling a tree must charge TreeEdgeSet (total={before_total}, table={before_table})"
+  );
+  let left_before = admission.left();
+  session.invalidate_tree_edges(&mut admission);
+  assert_eq!(session.tree_edges_retained_bytes(), (0, 0));
+  assert_eq!(
+    admission.left(),
+    left_before + before_total,
+    "invalidate_tree_edges must return every retained TreeEdgeSet byte to admission"
+  );
+  let finished = session
+    .finish_deferred(Ok(()), &mut site, &mut admission)
+    .expect("finish_deferred");
+  assert!(finished);
+  finish_group_resolve_and_check(&mut session, &mut site, &repo, &mut admission, &mut batch);
+  assert!(session.checked().is_some());
+}

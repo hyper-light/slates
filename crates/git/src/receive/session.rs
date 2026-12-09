@@ -361,6 +361,24 @@ impl VerifiedDeltaTree {
   ) -> u64 {
     delta_tree_requirements_for_root_charge(nodes, root_charge).0
   }
+
+  /// Total uncompressed work bytes across the root base and every delta target in `nodes`
+  /// (`root_bytes.uncompressed_len() + sum(delta::sizes(node).target)`), bounding synchronous
+  /// single-tree inline execution on Shard 0 under the per-turn quantum (R9).
+  pub fn total_work_bytes(
+    nodes: &[unpack::DeltaNode],
+    root_bytes: &unpack::DeltaTreeRootBytes,
+  ) -> u64 {
+    nodes
+      .iter()
+      .fold(root_bytes.uncompressed_len(), |acc, node| {
+        let target = crate::delta::sizes(&node.delta).map_or_else(
+          |_| crate::to_u64(node.delta.len()),
+          |(sizes, _)| sizes.target,
+        );
+        acc.saturating_add(target)
+      })
+  }
 }
 
 /// Computes `(min_worker_admission, peak_dfs_frames)` for `nodes` and `root_bytes` in one O(N) pass.
@@ -1347,6 +1365,14 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       self.tree_edges.invalidate(admission);
     }
     (settled, first_error)
+  }
+
+  /// Drops the optional deduplicated `TreeEdgeSet` cache and returns all of its holds to
+  /// `admission` so mandatory pack intake or delta-application allocations never fail with
+  /// spurious `PastAdmission`; connectivity checking falls back cleanly to exact per-tree
+  /// verification (`connect.rs`).
+  pub fn invalidate_tree_edges(&mut self, admission: &mut Admission) {
+    self.tree_edges.invalidate(admission);
   }
 
   /// [`Session::input_into`] in deferred-naming mode: unpacks entries into `batch` without running

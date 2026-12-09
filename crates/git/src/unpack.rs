@@ -3225,6 +3225,12 @@ impl RawPackReader {
     matches!(self.stage, RawStage::Done(_))
   }
 
+  /// Detaches this reader's cached zlib inflate state from thread-local retention on drop so
+  /// moving a partially advanced reader across OS threads never leaks states into foreign TLS.
+  pub fn detach_inflater_cache(&mut self) {
+    self.inflater.detach_cache();
+  }
+
   /// Pack bytes consumed so far.
   pub fn bytes_read(&self) -> u64 {
     self.at
@@ -3641,6 +3647,16 @@ pub enum DeltaTreeRootBytes {
     /// Exact declared uncompressed byte length of the root object.
     size: usize,
   },
+}
+
+impl DeltaTreeRootBytes {
+  /// Declared uncompressed byte length of the root base object.
+  pub fn uncompressed_len(&self) -> u64 {
+    match self {
+      Self::Raw(bytes) => to_u64(bytes.len()),
+      Self::Compressed { size, .. } => to_u64(*size),
+    }
+  }
 }
 
 /// One delta dependency tree extracted from [`Reader`] before attaching its [`DeltaTreeRootBytes`].

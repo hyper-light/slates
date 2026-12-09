@@ -1495,12 +1495,20 @@ enum InflateIn {
   Eof,
 }
 
-/// One-shot handoff transferring a [`RawPackReader`] and partial [`RawBatch`] into a newly spawned
-/// [`DedicatedInflateRunner`] strictly after `DedicatedWorker::spawn` succeeds so cancellation or
-/// spawn refusal leaves `InlineInflateState` untouched (cancellation safety).
-struct InflateRunnerInit {
-  reader: Box<RawPackReader>,
-  batch: RawBatch,
+/// One-shot handoff initializing a newly spawned [`DedicatedInflateRunner`] strictly after
+/// `DedicatedWorker::spawn` succeeds: `Fresh` constructs [`RawPackReader`] directly on the helper
+/// OS thread (O(1) local TLS `Inflater` reuse, zero cross-thread migration), while `Promoted`
+/// transfers a detached inline reader + partial [`RawBatch`] losslessly.
+enum InflateRunnerInit {
+  Fresh {
+    format: ObjectFormat,
+    admission_limit: u64,
+    compressed_budget: u64,
+  },
+  Promoted {
+    reader: Box<RawPackReader>,
+    batch: RawBatch,
+  },
 }
 
 /// Observable raw-pack event produced by [`RawInflatePump`].
@@ -1567,6 +1575,7 @@ struct InlineInflateState {
   reader: Box<RawPackReader>,
   batch: RawBatch,
   batch_cap: u64,
+  promote_bytes: u64,
   layout: InflatePumpLayout,
   bytes_fed: u64,
   emitted_batch: bool,
@@ -1656,12 +1665,12 @@ impl InlineInflateState {
     }
   }
 
-  fn can_promote(&self, promote_bytes: u64) -> bool {
+  fn can_promote(&self, promote_bytes: u64, chunk_len: u64) -> bool {
     !self.saw_terminal
       && !self.eof_requested
       && self.pending_in.is_empty()
       && self.deferred_terminal.is_none()
-      && (self.bytes_fed >= promote_bytes || self.emitted_batch)
+      && (self.bytes_fed.saturating_add(chunk_len) >= promote_bytes || self.emitted_batch)
   }
 
   fn clear_pending_input(&mut self) {
@@ -1688,7 +1697,7 @@ impl InlineInflateState {
 /// via decoupled `ack_rx` and output `credit_tx` channels, and degrading cleanly onto the exact
 /// same [`RawPackReader`] pull-driven inline when `workers == 0`, TLS is absent, or dedicated
 /// slots are saturated. Dropping cancels cleanly with zero leaked handles or bytes.
-pub(super) struct RawInflatePump(RawInflatePumpInner);
+pub(super) struct RawInflatePump(Option<RawInflatePumpInner>);
 
 enum RawInflatePumpInner {
   Dedicated {
@@ -1710,7 +1719,8 @@ enum RawInflatePumpInner {
 
 impl RawInflatePump {
   /// Starts a raw packfile inflate pump bounded by `window_budget`: claims one dedicated parked
-  /// `BulkPool` helper when available, or constructs a pull-driven inline [`RawPackReader`] (R8).
+  /// `BulkPool` helper when available, or constructs a pull-driven inline [`RawPackReader`] (R8)
+  /// caching `promote_bytes` for lazy promotion if a dedicated slot opens later.
   /// Returns `(pump, is_dedicated)`.
   pub(super) async fn start(
     format: ObjectFormat,
@@ -1718,6 +1728,7 @@ impl RawInflatePump {
     compressed_budget: u64,
     window_budget: u64,
     batch_cap: u64,
+    promote_bytes: u64,
   ) -> (Self, bool) {
     let batch_cap = batch_cap.max(1);
     let layout = derive_inflate_pump_layout(window_budget, batch_cap);
@@ -1738,20 +1749,22 @@ impl RawInflatePump {
         compressed_budget,
         layout,
         batch_cap,
+        promote_bytes,
       ),
       false,
     )
   }
 
   /// Starts an inline pull-driven [`RawInflatePump`] without waking a dedicated `BulkPool` helper
-  /// (promoted lazily via [`Self::try_promote_dedicated`] once streaming input crosses the derived
-  /// threshold so tiny incremental pushes pay zero thread-wakeup or channel overhead; R3, R8).
+  /// (promoted lazily via [`Self::try_promote_dedicated`] once streaming input crosses cached
+  /// `promote_bytes` so tiny incremental pushes pay zero thread-wakeup or channel overhead; R3, R8).
   pub(super) fn start_inline(
     format: ObjectFormat,
     admission_limit: u64,
     compressed_budget: u64,
     window_budget: u64,
     batch_cap: u64,
+    promote_bytes: u64,
   ) -> Self {
     let batch_cap = batch_cap.max(1);
     let layout = derive_inflate_pump_layout(window_budget, batch_cap);
@@ -1761,15 +1774,22 @@ impl RawInflatePump {
       compressed_budget,
       layout,
       batch_cap,
+      promote_bytes,
     )
   }
 
   /// Lazily promotes an inline [`RawInflatePump`] onto a dedicated parked `BulkPool` helper once
-  /// `bytes_fed >= promote_bytes` or a full batch has been emitted, preserving the exact
-  /// [`RawPackReader`] and partial [`RawBatch`] losslessly even on cancellation or spawn refusal.
-  pub(super) async fn try_promote_dedicated(&mut self, promote_bytes: u64) -> bool {
+  /// `bytes_fed + chunk_len >= promote_bytes` or a full batch has been emitted, preserving the
+  /// exact [`RawPackReader`] and partial [`RawBatch`] losslessly even on cancellation or spawn
+  /// refusal while detaching the reader's inflater cache before cross-thread handoff.
+  pub(super) async fn try_promote_dedicated(&mut self, chunk_len: u64) -> bool {
+    if crate::bulk_pool::worker_count() == 0 {
+      return false;
+    }
     let (layout, batch_cap) = match &self.0 {
-      RawInflatePumpInner::Inline(inline) if inline.can_promote(promote_bytes) => {
+      Some(RawInflatePumpInner::Inline(inline))
+        if inline.can_promote(inline.promote_bytes, chunk_len) =>
+      {
         (inline.layout, inline.batch_cap)
       }
       _ => return false,
@@ -1780,41 +1800,41 @@ impl RawInflatePump {
     let Some((init_tx, dedicated)) = prepare_dedicated_pump(worker, batch_cap, layout).await else {
       return false;
     };
-    let placeholder = RawInflatePumpInner::Inline(InlineInflateState {
-      reader: Box::new(RawPackReader::new(ObjectFormat::Sha1, 0, 0)),
-      batch: RawBatch::default(),
-      batch_cap: 1,
-      layout,
-      bytes_fed: 0,
-      emitted_batch: false,
-      pending_in: VecDeque::new(),
-      pending_offset: 0,
-      pending_bytes: 0,
-      eof_requested: false,
-      deferred_terminal: None,
-      saw_terminal: true,
-    });
-    let old = core::mem::replace(&mut self.0, placeholder);
-    let RawInflatePumpInner::Inline(inline) = old else {
-      self.0 = old;
+    self.finish_promotion_handoff(init_tx, dedicated)
+  }
+
+  /// Moves the inline reader + partial batch into `init_tx` after `prepare_dedicated_pump`
+  /// succeeds (zero throwaway allocations) or restores `Inline` intact if `try_send` fails.
+  fn finish_promotion_handoff(
+    &mut self,
+    init_tx: slates_rt::sync::Sender<InflateRunnerInit>,
+    dedicated: RawInflatePumpInner,
+  ) -> bool {
+    let Some(old) = self.0.take() else {
       return false;
     };
-    let init = InflateRunnerInit {
+    let RawInflatePumpInner::Inline(mut inline) = old else {
+      self.0 = Some(old);
+      return false;
+    };
+    inline.reader.detach_inflater_cache();
+    let init = InflateRunnerInit::Promoted {
       reader: inline.reader,
       batch: inline.batch,
     };
     match init_tx.try_send(init) {
       Ok(()) => {
-        self.0 = dedicated;
+        self.0 = Some(dedicated);
         true
       }
       Err(err) => {
-        let returned = unpack_send_error(err);
-        self.0 = RawInflatePumpInner::Inline(InlineInflateState {
-          reader: returned.reader,
-          batch: returned.batch,
-          ..inline
-        });
+        if let InflateRunnerInit::Promoted { reader, batch } = unpack_send_error(err) {
+          self.0 = Some(RawInflatePumpInner::Inline(InlineInflateState {
+            reader,
+            batch,
+            ..inline
+          }));
+        }
         false
       }
     }
@@ -1827,8 +1847,9 @@ impl RawInflatePump {
     compressed_budget: u64,
     layout: InflatePumpLayout,
     batch_cap: u64,
+    promote_bytes: u64,
   ) -> Self {
-    Self(RawInflatePumpInner::Inline(InlineInflateState {
+    Self(Some(RawInflatePumpInner::Inline(InlineInflateState {
       reader: Box::new(RawPackReader::new(
         format,
         admission_limit,
@@ -1836,6 +1857,7 @@ impl RawInflatePump {
       )),
       batch: RawBatch::default(),
       batch_cap: batch_cap.min(layout.out_byte_budget).max(1),
+      promote_bytes,
       layout,
       bytes_fed: 0,
       emitted_batch: false,
@@ -1845,30 +1867,32 @@ impl RawInflatePump {
       eof_requested: false,
       deferred_terminal: None,
       saw_terminal: false,
-    }))
+    })))
   }
 
   /// Whether this pump is currently running inline (and eligible for lazy promotion).
+  #[cfg(test)]
   pub(super) fn is_inline(&self) -> bool {
-    matches!(self.0, RawInflatePumpInner::Inline(_))
+    matches!(self.0, Some(RawInflatePumpInner::Inline(_)))
   }
 
   /// Whether this pump has already received a terminal `Done` or `Failed` event.
   pub(super) fn is_finished(&self) -> bool {
     match &self.0 {
-      RawInflatePumpInner::Dedicated { saw_terminal, .. } => *saw_terminal,
-      RawInflatePumpInner::Inline(inline) => inline.saw_terminal,
+      Some(RawInflatePumpInner::Dedicated { saw_terminal, .. }) => *saw_terminal,
+      Some(RawInflatePumpInner::Inline(inline)) => inline.saw_terminal,
+      None => true,
     }
   }
 
   /// Flushes any coalesced output byte credits waiting in `pending_credit_bytes` without ever
   /// dropping byte accounting on `SyncError::Full`.
   fn flush_pending_credits(&mut self) {
-    let RawInflatePumpInner::Dedicated {
+    let Some(RawInflatePumpInner::Dedicated {
       credit_tx,
       pending_credit_bytes,
       ..
-    } = &mut self.0
+    }) = &mut self.0
     else {
       return;
     };
@@ -1889,10 +1913,10 @@ impl RawInflatePump {
   /// has ingested a [`RawBatch`], coalescing overflow in `pending_credit_bytes` so zero credit
   /// bytes are ever lost even under burst channel saturation.
   pub(super) fn return_batch_credit(&mut self, payload_bytes: u64) {
-    if let RawInflatePumpInner::Dedicated {
+    if let Some(RawInflatePumpInner::Dedicated {
       pending_credit_bytes,
       ..
-    } = &mut self.0
+    }) = &mut self.0
     {
       *pending_credit_bytes = pending_credit_bytes.saturating_add(payload_bytes);
       self.flush_pending_credits();
@@ -1902,12 +1926,12 @@ impl RawInflatePump {
   /// Drains any non-blocking input-byte acks from `ack_rx` so input credit accounting stays fresh.
   fn drain_input_acks(&mut self) {
     self.flush_pending_credits();
-    let RawInflatePumpInner::Dedicated {
+    let Some(RawInflatePumpInner::Dedicated {
       ack_rx,
       in_flight_chunks,
       in_flight_in_bytes,
       ..
-    } = &mut self.0
+    }) = &mut self.0
     else {
       return;
     };
@@ -1937,7 +1961,10 @@ impl RawInflatePump {
       return true;
     }
     self.drain_input_acks();
-    match &mut self.0 {
+    let Some(inner) = &mut self.0 else {
+      return false;
+    };
+    match inner {
       RawInflatePumpInner::Dedicated {
         in_tx,
         in_slots,
@@ -1978,7 +2005,10 @@ impl RawInflatePump {
       return true;
     }
     self.drain_input_acks();
-    match &mut self.0 {
+    let Some(inner) = &mut self.0 else {
+      return true;
+    };
+    match inner {
       RawInflatePumpInner::Dedicated {
         in_tx,
         in_slots,
@@ -2024,7 +2054,10 @@ impl RawInflatePump {
   /// if the dedicated helper closed without emitting a terminal `Done`/`Failed` event.
   pub(super) fn try_recv_event(&mut self) -> TryInflateRecv {
     self.drain_input_acks();
-    match &mut self.0 {
+    let Some(inner) = &mut self.0 else {
+      return TryInflateRecv::Aborted;
+    };
+    match inner {
       RawInflatePumpInner::Dedicated {
         out_rx,
         saw_terminal,
@@ -2074,7 +2107,10 @@ impl RawInflatePump {
   /// emitting `Done`/`Failed`.
   pub(super) async fn wait_next(&mut self) -> PumpWait {
     self.flush_pending_credits();
-    match &mut self.0 {
+    let Some(inner) = &mut self.0 else {
+      return PumpWait::Aborted;
+    };
+    match inner {
       RawInflatePumpInner::Dedicated {
         out_rx,
         ack_rx,
@@ -2236,9 +2272,20 @@ async fn prepare_dedicated_pump(
       let Ok(init) = init_rx.blocking_recv() else {
         return;
       };
+      let (reader, batch) = match init {
+        InflateRunnerInit::Fresh {
+          format,
+          admission_limit,
+          compressed_budget,
+        } => (
+          RawPackReader::new(format, admission_limit, compressed_budget),
+          RawBatch::default(),
+        ),
+        InflateRunnerInit::Promoted { reader, batch } => (*reader, batch),
+      };
       let mut runner = DedicatedInflateRunner {
-        reader: *init.reader,
-        batch: init.batch,
+        reader,
+        batch,
         batch_cap: clamped_batch_cap,
         out_byte_budget: layout.out_byte_budget,
         inflight_out_bytes: 0,
@@ -2268,23 +2315,22 @@ async fn prepare_dedicated_pump(
   ))
 }
 
-/// Allocates bounded channels and spawns [`DedicatedInflateRunner`] on `worker`.
+/// Allocates bounded channels and spawns [`DedicatedInflateRunner`] on `worker`, constructing
+/// [`RawPackReader`] directly on the helper thread via [`InflateRunnerInit::Fresh`] so its zlib
+/// inflater stays in the helper thread's own O(1) TLS cache.
 async fn try_start_dedicated_pump(
   worker: crate::bulk_pool::DedicatedWorker,
   (format, admission_limit, compressed_budget, batch_cap): (ObjectFormat, u64, u64, u64),
   layout: InflatePumpLayout,
 ) -> Option<RawInflatePump> {
   let (init_tx, dedicated) = prepare_dedicated_pump(worker, batch_cap, layout).await?;
-  let init = InflateRunnerInit {
-    reader: Box::new(RawPackReader::new(
-      format,
-      admission_limit,
-      compressed_budget,
-    )),
-    batch: RawBatch::default(),
+  let init = InflateRunnerInit::Fresh {
+    format,
+    admission_limit,
+    compressed_budget,
   };
   init_tx.try_send(init).ok()?;
-  Some(RawInflatePump(dedicated))
+  Some(RawInflatePump(Some(dedicated)))
 }
 
 /// Parked dedicated OS-thread raw packfile inflate runner with explicit output byte-credit
@@ -3685,6 +3731,7 @@ mod w12_b1_tests {
       0,
       window_budget,
       batch_cap,
+      0,
     )
     .await;
     let mut batches = 0usize;
@@ -3723,7 +3770,8 @@ mod w12_b1_tests {
     use super::{InflateEvent, RawInflatePump, TryInflateRecv, derive_inflate_pump_layout};
 
     let layout = derive_inflate_pump_layout(window_budget, batch_cap);
-    let mut inline = RawInflatePump::new_inline(ObjectFormat::Sha1, 1 << 20, 0, layout, batch_cap);
+    let mut inline =
+      RawInflatePump::new_inline(ObjectFormat::Sha1, 1 << 20, 0, layout, batch_cap, 0);
     assert!(inline.try_push_chunk(pack));
     assert!(inline.try_push_eof());
     let mut inline_batches = 0usize;
@@ -3766,7 +3814,7 @@ mod w12_b1_tests {
     let (credit_tx, _credit_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
     drop(out_tx);
     drop(ack_tx);
-    let mut aborted_pump = RawInflatePump(RawInflatePumpInner::Dedicated {
+    let mut aborted_pump = RawInflatePump(Some(RawInflatePumpInner::Dedicated {
       in_tx: Some(in_tx),
       out_rx: Some(out_rx),
       ack_rx: Some(ack_rx),
@@ -3779,7 +3827,7 @@ mod w12_b1_tests {
       in_flight_in_bytes: 0,
       saw_terminal: false,
       aborted: false,
-    });
+    }));
     matches!(aborted_pump.wait_next().await, PumpWait::Aborted)
       && matches!(aborted_pump.try_recv_event(), TryInflateRecv::Aborted)
   }
@@ -4054,7 +4102,7 @@ mod w12_b1_tests {
     let (_out_tx, out_rx) = slates_rt::sync::channel_with::<InflateEvent>(3, 1).unwrap();
     let (_ack_tx, ack_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
     let (credit_tx, mut credit_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
-    let mut pump = RawInflatePump(RawInflatePumpInner::Dedicated {
+    let mut pump = RawInflatePump(Some(RawInflatePumpInner::Dedicated {
       in_tx: Some(in_tx),
       out_rx: Some(out_rx),
       ack_rx: Some(ack_rx),
@@ -4067,7 +4115,7 @@ mod w12_b1_tests {
       in_flight_in_bytes: 0,
       saw_terminal: false,
       aborted: false,
-    });
+    }));
     for _ in 0..5 {
       pump.return_batch_credit(1024);
     }
@@ -5121,7 +5169,7 @@ mod w12_b1_tests {
         let (_ack_tx, ack_rx) = slates_rt::sync::channel_with::<u64>(2, 1).unwrap();
         let (credit_tx, mut credit_rx) = slates_rt::sync::channel_with::<u64>(1, 1).unwrap();
         assert!(credit_tx.try_send(1024).is_ok());
-        let mut pump = RawInflatePump(RawInflatePumpInner::Dedicated {
+        let mut pump = RawInflatePump(Some(RawInflatePumpInner::Dedicated {
           in_tx: Some(in_tx),
           out_rx: Some(out_rx),
           ack_rx: Some(ack_rx),
@@ -5134,7 +5182,7 @@ mod w12_b1_tests {
           in_flight_in_bytes: 0,
           saw_terminal: false,
           aborted: false,
-        });
+        }));
         let (sum_tx, mut sum_rx) = slates_rt::sync::channel::<u64>(1).unwrap();
         let drainer = slates_rt::futures::spawn(async move {
           slates_rt::futures::yield_now().await;
@@ -5599,6 +5647,1556 @@ mod w12_b1_tests {
     assert!(
       !delta_ever_init,
       "tiny 1-commit push must not spawn remote DeltaForestPool workers (ever={delta_ever_init})"
+    );
+  }
+
+  /// Joins a dedicated [`RawInflatePump`]'s helper handle so the helper OS thread has finished
+  /// dropping `DedicatedInflateRunner` and releasing `DEDICATED_BIT` before the next iteration.
+  async fn finish_and_join_pump(pump: &mut super::RawInflatePump) {
+    let handle = match &mut pump.0 {
+      Some(super::RawInflatePumpInner::Dedicated { _handle, .. }) => _handle.take(),
+      _ => None,
+    };
+    if let Some(handle) = handle {
+      let _ = handle.join().await;
+    }
+  }
+
+  /// Drains `pump` to `Done` and joins its dedicated helper thread.
+  async fn drain_and_join_pump(pump: &mut super::RawInflatePump) -> bool {
+    let mut saw_done = false;
+    loop {
+      match pump.wait_next().await {
+        super::PumpWait::Event(super::InflateEvent::Batch(batch)) => {
+          pump.return_batch_credit(batch.payload_bytes);
+        }
+        super::PumpWait::Event(super::InflateEvent::Done { .. }) => {
+          saw_done = true;
+          break;
+        }
+        super::PumpWait::Event(super::InflateEvent::Failed(at, r)) => {
+          panic!("unexpected pump failure at {at}: {r:?}");
+        }
+        super::PumpWait::InputSlotFree => {}
+        super::PumpWait::Closed | super::PumpWait::Aborted => break,
+      }
+    }
+    finish_and_join_pump(pump).await;
+    saw_done
+  }
+
+  /// Drives one dedicated `RawInflatePump::start` push and joins its helper thread.
+  async fn run_one_fresh_dedicated_push(pack: &[u8]) -> bool {
+    let (mut pump, dedicated) =
+      super::RawInflatePump::start(ObjectFormat::Sha1, 1 << 20, 0, 256 * 1024, 64 * 1024, 1).await;
+    assert!(dedicated, "expected dedicated BulkPool helper");
+    assert!(pump.try_push_chunk(pack));
+    assert!(pump.try_push_eof());
+    drain_and_join_pump(&mut pump).await
+  }
+
+  /// Drives one lazily promoted `RawInflatePump` push and joins its helper thread.
+  async fn run_one_promoted_dedicated_push(pack: &[u8]) -> bool {
+    let split = 16usize.min(pack.len());
+    let mut pump =
+      super::RawInflatePump::start_inline(ObjectFormat::Sha1, 1 << 20, 0, 256 * 1024, 64 * 1024, 1);
+    assert!(pump.try_push_chunk(&pack[..split]));
+    while matches!(pump.try_recv_event(), super::TryInflateRecv::Event(_)) {}
+    let promoted = pump
+      .try_promote_dedicated(u64::try_from(pack.len().saturating_sub(split)).unwrap())
+      .await;
+    assert!(
+      promoted,
+      "expected inline pump promotion to dedicated helper"
+    );
+    assert!(pump.try_push_chunk(&pack[split..]));
+    assert!(pump.try_push_eof());
+    drain_and_join_pump(&mut pump).await
+  }
+
+  /// Probes `slates_git::store::deflaters::kept_inflaters()` across every dedicated-eligible
+  /// `BulkPool` helper thread (waiting cooperatively until all `expected_helpers` have cleared
+  /// `DEDICATED_BIT` after their final `DedicatedHandle::join`) and returns
+  /// `(max_kept, total_kept, probed_helpers)`.
+  async fn probe_dedicated_helper_kept_inflaters(expected_helpers: usize) -> (usize, usize, usize) {
+    let reserved = loop {
+      let mut got = Vec::new();
+      while let Some(worker) = crate::bulk_pool::try_reserve_dedicated() {
+        got.push(worker);
+      }
+      if got.len() >= expected_helpers {
+        break got;
+      }
+      drop(got);
+      slates_rt::futures::yield_now().await;
+    };
+    let mut max_kept = 0usize;
+    let mut total_kept = 0usize;
+    let count = reserved.len();
+    for worker in reserved {
+      let handle = worker
+        .spawn(slates_git::store::deflaters::kept_inflaters)
+        .await
+        .ok()
+        .expect("spawn kept_inflaters probe");
+      let kept = handle.join().await.expect("join kept_inflaters probe");
+      max_kept = max_kept.max(kept);
+      total_kept = total_kept.saturating_add(kept);
+    }
+    (max_kept, total_kept, count)
+  }
+
+  /// Counts total dedicated-eligible `BulkPool` helper slots on a fresh idle daemon.
+  fn count_dedicated_helpers() -> usize {
+    let mut held = Vec::new();
+    while let Some(worker) = crate::bulk_pool::try_reserve_dedicated() {
+      held.push(worker);
+    }
+    held.len()
+  }
+
+  /// R4 Blocker 1 (red-first): repeated dedicated (`Fresh`) and lazily promoted (`Promoted`)
+  /// `RawInflatePump` pushes must NEVER accumulate ~64 KiB `Decompress` states in parked
+  /// `BulkPool` helper threads' `KEPT_INFLATERS` TLS vec (`<= 1` per helper, `0` for promoted-only).
+  #[test]
+  fn w12_b1_r4_b1_dedicated_and_promoted_inflate_never_leaks_helper_tls_inflaters() {
+    let blob_a = b"r4-b1-blob-alpha-0123456789abcdef\n";
+    let blob_b = b"r4-b1-blob-beta-fedcba9876543210\n";
+    let (pack, _) = slates_git::pack::of_whole_placed(
+      ObjectFormat::Sha1,
+      [(Kind::Blob, &blob_a[..]), (Kind::Blob, &blob_b[..])].into_iter(),
+    )
+    .unwrap();
+
+    // (a) Mixed Fresh + Promoted repeated pushes: helper TLS cache stays bounded <= 1.
+    let daemon_mixed = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let pack_mixed = pack.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, usize)>(1);
+    crate::daemon::observe_first(&daemon_mixed, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let expected_helpers = count_dedicated_helpers();
+        for _ in 0..8 {
+          assert!(run_one_fresh_dedicated_push(&pack_mixed).await);
+        }
+        for _ in 0..8 {
+          assert!(run_one_promoted_dedicated_push(&pack_mixed).await);
+        }
+        let _ = tx.send(probe_dedicated_helper_kept_inflaters(expected_helpers).await);
+      })
+      .expect("spawn b1 mixed test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (max_kept, total_kept, helpers) = rx
+      .recv_timeout(std::time::Duration::from_secs(20))
+      .expect("b1 mixed recv");
+    daemon_mixed.stop();
+    assert!(
+      helpers > 0,
+      "expected >= 1 dedicated-eligible BulkPool helper"
+    );
+    assert!(
+      max_kept <= 1,
+      "BulkPool helper KEPT_INFLATERS leaked across 16 pushes: max_kept={max_kept} total_kept={total_kept} helpers={helpers}"
+    );
+
+    // (b) Promoted-only repeated pushes: detached inflaters must drop cleanly (0 kept on helper).
+    let daemon_promoted = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let (tx2, rx2) = std::sync::mpsc::sync_channel::<(usize, usize, usize)>(1);
+    crate::daemon::observe_first(&daemon_promoted, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let expected_helpers = count_dedicated_helpers();
+        for _ in 0..8 {
+          assert!(run_one_promoted_dedicated_push(&pack).await);
+        }
+        let _ = tx2.send(probe_dedicated_helper_kept_inflaters(expected_helpers).await);
+      })
+      .expect("spawn b1 promoted-only test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (p_max, p_total, p_helpers) = rx2
+      .recv_timeout(std::time::Duration::from_secs(20))
+      .expect("b1 promoted-only recv");
+    daemon_promoted.stop();
+    assert!(
+      p_helpers > 0,
+      "expected >= 1 dedicated-eligible BulkPool helper"
+    );
+    assert_eq!(
+      p_max, 0,
+      "Promoted cross-thread RawPackReader must detach inflater cache (max_kept={p_max}, total_kept={p_total})"
+    );
+  }
+
+  /// Builds a pack with ONE `Whole` base blob (`base_len` B) and ONE linear `OFS_DELTA` chain of
+  /// `chain_len` children (each patching 16 B) so `delta_bytes` and `min_need` stay small while
+  /// total reconstructed work `base_len + chain_len * base_len` exceeds `meta.group_bytes`.
+  fn build_single_ofs_chain_pack(base_len: usize, chain_len: u32) -> (Vec<u8>, ObjectId, u64) {
+    let format = ObjectFormat::Sha1;
+    let total = chain_len + 3;
+    let mut pack = Vec::new();
+    let commit_id;
+    let mut delta_bytes = 0u64;
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let mut content = vec![b'M'; base_len];
+      let base_tag = b"chain-base-0000!";
+      content[..base_tag.len()].copy_from_slice(base_tag);
+      let base_id = name_of(format, Kind::Blob, &content).unwrap();
+      let (mut parent_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(content.len()).unwrap(),
+        },
+        &content,
+      );
+      next = after;
+      let mut tree_entries = vec![("base.txt".to_string(), base_id)];
+      for step in 0..chain_len {
+        let patch = format!("chain-step-{step:04}!");
+        content[..patch.len()].copy_from_slice(patch.as_bytes());
+        let child_id = name_of(format, Kind::Blob, &content).unwrap();
+        let delta = build_patch_delta(base_len, patch.as_bytes());
+        delta_bytes = delta_bytes.saturating_add(u64::try_from(delta.len()).unwrap());
+        let (off, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::OfsDelta { base: parent_off },
+            size: u64::try_from(delta.len()).unwrap(),
+          },
+          &delta,
+        );
+        parent_off = off;
+        next = after;
+        tree_entries.push((format!("node-{step:04}.txt"), child_id));
+      }
+      tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+      let mut tree_bytes = Vec::new();
+      for (name, id) in &tree_entries {
+        tree_bytes.extend_from_slice(b"100644 ");
+        tree_bytes.extend_from_slice(name.as_bytes());
+        tree_bytes.push(0);
+        tree_bytes.extend_from_slice(id.as_bytes());
+      }
+      let tree_id = name_of(format, Kind::Tree, &tree_bytes).unwrap();
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree_bytes.len()).unwrap(),
+        },
+        &tree_bytes,
+      );
+      next = after;
+      let commit_bytes = format!(
+        "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nofs chain\n"
+      )
+      .into_bytes();
+      commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_bytes.len()).unwrap(),
+        },
+        &commit_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, commit_id, delta_bytes)
+  }
+
+  /// Builds a thin-pack push containing ONE external-base `REF_DELTA` star of `star_len` children
+  /// over `base_blob_id` (`base_len` B each).
+  fn build_single_outside_ref_star_pack(
+    base_blob: &[u8],
+    base_blob_id: ObjectId,
+    base_commit_id: ObjectId,
+    star_len: u32,
+  ) -> (Vec<u8>, ObjectId, u64) {
+    let format = ObjectFormat::Sha1;
+    let total = star_len + 2;
+    let mut pack = Vec::new();
+    let commit_id;
+    let mut delta_bytes = 0u64;
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let mut tree_entries = vec![("base.txt".to_string(), base_blob_id)];
+      for step in 0..star_len {
+        let patch = format!("star-leaf-{step:04}!");
+        let mut child = base_blob.to_vec();
+        child[..patch.len()].copy_from_slice(patch.as_bytes());
+        let child_id = name_of(format, Kind::Blob, &child).unwrap();
+        let delta = build_patch_delta(base_blob.len(), patch.as_bytes());
+        delta_bytes = delta_bytes.saturating_add(u64::try_from(delta.len()).unwrap());
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::RefDelta { base: base_blob_id },
+            size: u64::try_from(delta.len()).unwrap(),
+          },
+          &delta,
+        );
+        next = after;
+        tree_entries.push((format!("star-{step:04}.txt"), child_id));
+      }
+      tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+      let mut tree_bytes = Vec::new();
+      for (name, id) in &tree_entries {
+        tree_bytes.extend_from_slice(b"100644 ");
+        tree_bytes.extend_from_slice(name.as_bytes());
+        tree_bytes.push(0);
+        tree_bytes.extend_from_slice(id.as_bytes());
+      }
+      let tree_id = name_of(format, Kind::Tree, &tree_bytes).unwrap();
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree_bytes.len()).unwrap(),
+        },
+        &tree_bytes,
+      );
+      next = after;
+      let commit_bytes = format!(
+        "tree {tree_id}\nparent {base_commit_id}\nauthor A <a@b.c> 1700000001 +0000\ncommitter A <a@b.c> 1700000001 +0000\n\nstar\n"
+      )
+      .into_bytes();
+      commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_bytes.len()).unwrap(),
+        },
+        &commit_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, commit_id, delta_bytes)
+  }
+
+  /// R4 Blocker 2 (red-first): a single `OFS_DELTA` linear chain or thin-pack `REF_DELTA` star
+  /// whose `delta_bytes < group_bytes` and `min_need < group_bytes` but `total_work >= group_bytes`
+  /// must NOT run synchronously inline on Shard 0 (`delta_pool.ever_initialized() == true`).
+  #[test]
+  fn w12_b1_r4_b2_large_total_work_single_delta_tree_offloads_off_shard_zero() {
+    let store = crate::test_store::TestStore::start("w12-b1-r4-b2-offload");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_ofs = make_repo(&daemon, "w12-b1-r4-b2-ofs");
+    let repo_thin = make_repo(&daemon, "w12-b1-r4-b2-thin");
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Received, bool, Received, bool, u64)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let group_bytes = crate::state::with_state(|state| {
+          let probe =
+            ReceivePack::start(state, (&owner(), repo_ofs), false, &mut Vec::new(), Unpresented)
+              .expect("probe push");
+          probe.dispatch_meta(state).group_bytes
+        })
+        .expect("state");
+        // Choose base_len = group_bytes / 4 (clamped >= 4096) and 16 children so:
+        // - delta_bytes ~ 16 * 26 = ~416 B << group_bytes
+        // - min_need ~ 2 * base_len + 16 * struct ~ 0.5 * group_bytes < group_bytes
+        // - total_work = 17 * base_len ~ 4.25 * group_bytes >= group_bytes
+        let base_len = usize::try_from((group_bytes / 4).max(4096)).unwrap();
+        let chain_len = 16u32;
+
+        // (a) Single OFS_DELTA linear chain.
+        let (ofs_pack, ofs_commit, ofs_delta_bytes) =
+          build_single_ofs_chain_pack(base_len, chain_len);
+        assert!(ofs_delta_bytes < group_bytes);
+        let ofs_req = build_request("", &ofs_commit.to_string(), b"refs/heads/main", &ofs_pack);
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let mut push_ofs = crate::state::with_state(|state| {
+          ReceivePack::start(state, (&owner(), repo_ofs), false, &mut Vec::new(), Unpresented)
+            .expect("start ofs")
+        })
+        .expect("state");
+        push_ofs
+          .input_pipelined(&mut lender, &ofs_req)
+          .await
+          .expect("lend")
+          .expect("input");
+        push_ofs
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end");
+        while push_ofs.is_resolving() {
+          push_ofs
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve");
+        }
+        let ofs_offloaded = push_ofs.delta_pool.ever_initialized();
+        let ofs_rec = answer_push(&mut push_ofs).await;
+
+        // (b) Single thin-pack external-base REF_DELTA star.
+        let format = ObjectFormat::Sha1;
+        let mut base_blob = vec![b'S'; base_len];
+        base_blob[..16].copy_from_slice(b"star-base-00000!");
+        let base_blob_id = name_of(format, Kind::Blob, &base_blob).unwrap();
+        let mut seed_tree = Vec::new();
+        seed_tree.extend_from_slice(b"100644 base.txt\0");
+        seed_tree.extend_from_slice(base_blob_id.as_bytes());
+        let seed_tree_id = name_of(format, Kind::Tree, &seed_tree).unwrap();
+        let seed_commit = format!(
+          "tree {seed_tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nseed\n"
+        )
+        .into_bytes();
+        let seed_commit_id = name_of(format, Kind::Commit, &seed_commit).unwrap();
+        let mut seed_pack = Vec::new();
+        {
+          let mut writer = slates_git::pack::Writer::new(format, 3, &mut seed_pack);
+          let mut next = entry::PACK_HEADER_LEN;
+          for (kind, bytes) in [
+            (Kind::Blob, &base_blob),
+            (Kind::Tree, &seed_tree),
+            (Kind::Commit, &seed_commit),
+          ] {
+            let (_, after) = write_deflated_entry(
+              &mut writer,
+              next,
+              Header {
+                representation: Representation::Whole(kind),
+                size: u64::try_from(bytes.len()).unwrap(),
+              },
+              bytes,
+            );
+            next = after;
+          }
+          writer.finish().unwrap();
+        }
+        let seed_req = build_request(
+          "",
+          &seed_commit_id.to_string(),
+          b"refs/heads/main",
+          &seed_pack,
+        );
+        let seed_rec = drive_full_push(repo_thin, seed_req).await;
+        assert!(matches!(seed_rec.outcomes[0], Outcome::Ok(_)));
+
+        let (star_pack, star_commit, star_delta_bytes) =
+          build_single_outside_ref_star_pack(&base_blob, base_blob_id, seed_commit_id, chain_len);
+        assert!(star_delta_bytes < group_bytes);
+        let star_req = build_request(
+          &seed_commit_id.to_string(),
+          &star_commit.to_string(),
+          b"refs/heads/main",
+          &star_pack,
+        );
+        let mut push_thin = crate::state::with_state(|state| {
+          ReceivePack::start(
+            state,
+            (&owner(), repo_thin),
+            false,
+            &mut Vec::new(),
+            Unpresented,
+          )
+          .expect("start thin")
+        })
+        .expect("state");
+        push_thin
+          .input_pipelined(&mut lender, &star_req)
+          .await
+          .expect("lend")
+          .expect("input");
+        push_thin
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end");
+        while push_thin.is_resolving() {
+          push_thin
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve");
+        }
+        let thin_offloaded = push_thin.delta_pool.ever_initialized();
+        let thin_rec = answer_push(&mut push_thin).await;
+
+        let _ = tx.send((ofs_rec, ofs_offloaded, thin_rec, thin_offloaded, group_bytes));
+      })
+      .expect("spawn b2 test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (ofs_rec, ofs_offloaded, thin_rec, thin_offloaded, group_bytes) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("b2 recv");
+    daemon.stop();
+    assert!(matches!(ofs_rec.outcomes[0], Outcome::Ok(_)));
+    assert!(matches!(thin_rec.outcomes[0], Outcome::Ok(_)));
+    assert!(
+      ofs_offloaded,
+      "single OFS_DELTA chain with total_work >= group_bytes ({group_bytes}) must offload to DeltaForestPool"
+    );
+    assert!(
+      thin_offloaded,
+      "single thin-pack REF_DELTA star with total_work >= group_bytes ({group_bytes}) must offload to DeltaForestPool"
+    );
+  }
+
+  /// Builds a pack where Wave 1 (`Kind::Tree` delta referencing `blob_count` unique blobs) settles
+  /// permanent `TreeEdgeSet` charges, followed by Wave 2 (`Kind::Blob` compressible 256 KiB root
+  /// with 256 KiB `OFS_DELTA` child).
+  fn build_tree_edge_plus_blob_delta_pack(blob_count: u32, blob_len: usize) -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let total = blob_count + 5;
+    let mut pack = Vec::new();
+    let commit_id;
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let mut tree_entries = Vec::new();
+      for idx in 0..blob_count {
+        let body = format!("small-leaf-{idx:05}\n").into_bytes();
+        let id = name_of(format, Kind::Blob, &body).unwrap();
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(Kind::Blob),
+            size: u64::try_from(body.len()).unwrap(),
+          },
+          &body,
+        );
+        next = after;
+        tree_entries.push((format!("f-{idx:05}.txt"), id));
+      }
+      let mut big_base = vec![b'Z'; blob_len];
+      big_base[..16].copy_from_slice(b"big-base-000000!");
+      let big_base_id = name_of(format, Kind::Blob, &big_base).unwrap();
+      let (big_base_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(big_base.len()).unwrap(),
+        },
+        &big_base,
+      );
+      next = after;
+      let big_patch = b"big-child-00001!";
+      let mut big_child = big_base.clone();
+      big_child[..big_patch.len()].copy_from_slice(big_patch);
+      let big_child_id = name_of(format, Kind::Blob, &big_child).unwrap();
+      let big_delta = build_patch_delta(blob_len, big_patch);
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::OfsDelta { base: big_base_off },
+          size: u64::try_from(big_delta.len()).unwrap(),
+        },
+        &big_delta,
+      );
+      next = after;
+      tree_entries.push(("z-base.bin".to_string(), big_base_id));
+      tree_entries.push(("z-child.bin".to_string(), big_child_id));
+      tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+      // Root Whole tree with 1 entry + OFS_DELTA tree adding all remaining entries (larger
+      // delta_bytes so LPT schedules the Tree delta BEFORE the Blob delta).
+      let mut base_tree = Vec::new();
+      base_tree.extend_from_slice(b"100644 ");
+      base_tree.extend_from_slice(tree_entries[0].0.as_bytes());
+      base_tree.push(0);
+      base_tree.extend_from_slice(tree_entries[0].1.as_bytes());
+      let (base_tree_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(base_tree.len()).unwrap(),
+        },
+        &base_tree,
+      );
+      next = after;
+
+      let mut full_tree = Vec::new();
+      for (name, id) in &tree_entries {
+        full_tree.extend_from_slice(b"100644 ");
+        full_tree.extend_from_slice(name.as_bytes());
+        full_tree.push(0);
+        full_tree.extend_from_slice(id.as_bytes());
+      }
+      let full_tree_id = name_of(format, Kind::Tree, &full_tree).unwrap();
+      let mut tree_delta = Vec::new();
+      slates_git::delta::write_sizes(
+        slates_git::delta::Sizes {
+          source: u64::try_from(base_tree.len()).unwrap(),
+          target: u64::try_from(full_tree.len()).unwrap(),
+        },
+        &mut tree_delta,
+      );
+      slates_git::delta::write_insert(&full_tree, &mut tree_delta);
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::OfsDelta {
+            base: base_tree_off,
+          },
+          size: u64::try_from(tree_delta.len()).unwrap(),
+        },
+        &tree_delta,
+      );
+      next = after;
+
+      let commit_bytes = format!(
+        "tree {full_tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\ntree edge set\n"
+      )
+      .into_bytes();
+      commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_bytes.len()).unwrap(),
+        },
+        &commit_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// R4 Blocker 3 (red-first): (a) settling a `Kind::Tree` delta wave permanently charges
+  /// `TreeEdgeSet::merge_chunk`; mandatory delta root/worker admission must invalidate `tree_edges`
+  /// instead of failing with spurious `PastAdmission`; (b) if `Compressed` still cannot fit after
+  /// full reclamation, `enqueue_with_worker_slice` must release `Compressed`'s `root_hold` and
+  /// fall back cleanly to `Raw` instead of dispatching `worker_admission < min_need`.
+  #[test]
+  fn w12_b1_r4_b3_tree_edge_set_charge_after_compressed_pick_never_causes_past_admission() {
+    let store = crate::test_store::TestStore::start("w12-b1-r4-b3-tree-edges");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_a = make_repo(&daemon, "w12-b1-r4-b3-a");
+    let repo_b = make_repo(&daemon, "w12-b1-r4-b3-b");
+
+    // (a) Tight admission where TreeEdgeSet holds ~46 KiB after settling Wave 1 (1,200 blob refs),
+    // leaving 535 KiB - 46 KiB = ~489 KiB < 513 KiB needed by Wave 2's 256 KiB Compressed blob.
+    let (pack_a, commit_a) = build_tree_edge_plus_blob_delta_pack(1200, 256 * 1024);
+    let req_a = build_request("", &commit_a.to_string(), b"refs/heads/main", &pack_a);
+
+    // (b) Pack with 1 incompressible (stored) 128 KiB Whole blob + 1 OFS_DELTA child where
+    // Compressed needs 128 + 256 = 384 KiB while Raw needs only 128 + 128 = 256 KiB.
+    let format = ObjectFormat::Sha1;
+    let mut incomp_base = vec![0u8; 128 * 1024];
+    for (idx, byte) in incomp_base.iter_mut().enumerate() {
+      *byte = u8::try_from((idx.wrapping_mul(31).wrapping_add(idx >> 7)) & 0xff).unwrap();
+    }
+    let incomp_base_id = name_of(format, Kind::Blob, &incomp_base).unwrap();
+    let patch_b = b"incomp-child-01!";
+    let mut incomp_child = incomp_base.clone();
+    incomp_child[..patch_b.len()].copy_from_slice(patch_b);
+    let incomp_child_id = name_of(format, Kind::Blob, &incomp_child).unwrap();
+    let incomp_delta = build_patch_delta(incomp_base.len(), patch_b);
+    let mut tree_b = Vec::new();
+    tree_b.extend_from_slice(b"100644 a.bin\0");
+    tree_b.extend_from_slice(incomp_base_id.as_bytes());
+    tree_b.extend_from_slice(b"100644 b.bin\0");
+    tree_b.extend_from_slice(incomp_child_id.as_bytes());
+    let tree_b_id = name_of(format, Kind::Tree, &tree_b).unwrap();
+    let commit_b_bytes = format!(
+      "tree {tree_b_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nincomp\n"
+    )
+    .into_bytes();
+    let commit_b = name_of(format, Kind::Commit, &commit_b_bytes).unwrap();
+    let mut pack_b = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 4, &mut pack_b);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (base_off, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(incomp_base.len()).unwrap(),
+        },
+        &incomp_base,
+      );
+      next = after;
+      let (_, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::OfsDelta { base: base_off },
+          size: u64::try_from(incomp_delta.len()).unwrap(),
+        },
+        &incomp_delta,
+      );
+      next = after;
+      let (_, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree_b.len()).unwrap(),
+        },
+        &tree_b,
+      );
+      next = after;
+      let _ = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_b_bytes.len()).unwrap(),
+        },
+        &commit_b_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    let req_b = build_request("", &commit_b.to_string(), b"refs/heads/main", &pack_b);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Received, bool)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let mut lender = crate::vcs_http::git::ThisShard;
+
+        // Drive (a) with tight admission (775 KiB: ~231 KiB permanent 1,205-entry Reader/index
+        // holds + ~543 KiB remaining; TreeEdgeSet permanently charges ~46.6 KiB leaving ~497 KiB
+        // < ~525 KiB needed by Wave 2's 256 KiB Compressed blob unless TreeEdgeSet is invalidated).
+        let mut push_a = crate::state::with_state(|state| {
+          let mut push = ReceivePack::start(
+            state,
+            (&owner(), repo_a),
+            false,
+            &mut Vec::new(),
+            Unpresented,
+          )
+          .expect("start a");
+          push.admission = slates_git::Admission::new(775_000);
+          push
+        })
+        .expect("state");
+        for piece in req_a.chunks(16 * 1024) {
+          push_a
+            .input_pipelined(&mut lender, piece)
+            .await
+            .expect("lend")
+            .expect("input a");
+        }
+        push_a
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end a");
+        while push_a.is_resolving() {
+          push_a
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve a");
+        }
+        let rec_a = answer_push(&mut push_a).await;
+
+        // Drive (b): settle Whole entries, extract OFS_DELTA tree, attach Compressed root directly
+        // with tight remaining admission (180 KiB left after 128 KiB compressed root_hold -> total
+        // 308 KiB, enough for Raw's 256 KiB but < Compressed's 384 KiB), then enqueue.
+        let mut push_b = crate::state::with_state(|state| {
+          ReceivePack::start(
+            state,
+            (&owner(), repo_b),
+            false,
+            &mut Vec::new(),
+            Unpresented,
+          )
+          .expect("start b")
+        })
+        .expect("state");
+        let meta_b = crate::state::with_state(|state| push_b.dispatch_meta(state)).expect("state");
+        // Parse request header + raw entries up to trailer, settle Whole entries, keep OFS waiting.
+        let _ = crate::state::with_state(|state| push_b.input_request_step_on_shard(state, &req_b))
+          .expect("state")
+          .expect("req step");
+        let pack_start = req_b.windows(4).position(|w| w == b"PACK").unwrap();
+        let mut raw_reader = slates_git::unpack::RawPackReader::new(format, u64::MAX, 1 << 20);
+        let mut batch = slates_git::unpack::RawBatch::default();
+        let _ = raw_reader
+          .read_raw(&req_b[pack_start..], &mut batch, u64::MAX)
+          .expect("read raw");
+        let compressed_base = stored_zlib(&incomp_base);
+        push_b
+          .session
+          .begin_raw_pack(batch.objects_declared.unwrap(), &mut push_b.admission)
+          .expect("begin raw");
+        for entry in batch.entries {
+          if let Some(unverified) = push_b
+            .session
+            .ingest_raw_entry(entry, &mut push_b.admission)
+            .expect("ingest raw")
+          {
+            push_b.pending_batch.push(unverified);
+          }
+        }
+        push_b
+          .flush_pending_blocking(&mut lender, &meta_b)
+          .await
+          .expect("flush whole b");
+        let mut trees = push_b
+          .session
+          .extract_ofs_delta_forest()
+          .expect("extract ofs b");
+        assert_eq!(trees.len(), 1);
+        let mut tree = trees.pop().unwrap();
+        let tree_holds = core::mem::take(&mut tree.holds);
+        push_b.release_holds(tree_holds);
+        // Reset admission to 308 KiB total (enough for Raw = 128 + 128 = 256 KiB, < Compressed = 384 KiB).
+        push_b.admission = slates_git::Admission::new(308 * 1024);
+        let comp_len = u64::try_from(compressed_base.len()).unwrap();
+        let root_hold = push_b.admission.hold(comp_len).expect("hold compressed");
+        let root_bytes = slates_git::unpack::DeltaTreeRootBytes::Compressed {
+          zlib: compressed_base,
+          size: incomp_base.len(),
+        };
+        let queue_cap = push_b.delta_queue_cap(&meta_b);
+        push_b
+          .enqueue_with_worker_slice(
+            &mut lender,
+            &meta_b,
+            (queue_cap, 0),
+            (tree, root_bytes, root_hold, Vec::new()),
+          )
+          .await
+          .expect("enqueue b");
+        push_b
+          .drain_delta_pool_blocking(&mut lender, false)
+          .await
+          .expect("drain b");
+        let b_ok = push_b.deferred_error.is_none();
+        let _ = tx.send((rec_a, b_ok));
+      })
+      .expect("spawn b3 test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (rec_a, b_ok) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("b3 recv");
+    daemon.stop();
+    assert!(
+      matches!(rec_a.outcomes[0], Outcome::Ok(_)),
+      "Blocker 3a: TreeEdgeSet charge must be invalidated instead of spurious PastAdmission: {rec_a:?}"
+    );
+    assert!(
+      b_ok,
+      "Blocker 3b: enqueue_with_worker_slice must fall back Compressed->Raw instead of dispatching worker_admission < min_need"
+    );
+  }
+
+  /// R4 Blocker 4 (red-first): during streaming Pass 2A, `charge_raw_root_bytes` and
+  /// `enqueue_with_worker_slice` must flush live `verify_pool` and `pending_batch` `Whole` holds
+  /// BEFORE failing or clamping `worker_admission < min_need`.
+  #[test]
+  fn w12_b1_r4_b4_streaming_pass2a_flushes_whole_batches_before_past_admission() {
+    let store = crate::test_store::TestStore::start("w12-b1-r4-b4-pass2a-flush");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo_a = make_repo(&daemon, "w12-b1-r4-b4-a");
+    let repo_b = make_repo(&daemon, "w12-b1-r4-b4-b");
+
+    // Pack: B0 (128 KiB base) + D0 (OFS_DELTA on B0, 128 KiB target) + W1 (128 KiB Whole) + W2 (128 KiB Whole).
+    let format = ObjectFormat::Sha1;
+    let blob_len = 128 * 1024usize;
+    let mut b0 = vec![b'B'; blob_len];
+    b0[..16].copy_from_slice(b"b4-base-0000000!");
+    let d0_delta = build_patch_delta(blob_len, b"b4-child-000001!");
+    let w1 = vec![b'W'; blob_len];
+    let w2 = vec![b'Q'; blob_len];
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 4, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (b0_off, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(b0.len()).unwrap(),
+        },
+        &b0,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::OfsDelta { base: b0_off },
+          size: u64::try_from(d0_delta.len()).unwrap(),
+        },
+        &d0_delta,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(w1.len()).unwrap(),
+        },
+        &w1,
+      );
+      next = after;
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(w2.len()).unwrap(),
+        },
+        &w2,
+      );
+      writer.finish().unwrap();
+    }
+    let dummy_id = name_of(format, Kind::Blob, &b0).unwrap();
+    let req = build_request("", &dummy_id.to_string(), b"refs/heads/main", &pack);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, bool)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let pack_start = req.windows(4).position(|w| w == b"PACK").unwrap();
+
+        // Helper closure-like setup for both (a) charge_raw_root_bytes and (b) enqueue_with_worker_slice.
+        let mut results = [false; 2];
+        for (case_idx, repo) in [repo_a, repo_b].into_iter().enumerate() {
+          let mut push = crate::state::with_state(|state| {
+            let mut push =
+              ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+                .expect("start b4");
+            // Total admission 320 KiB: W1 (verify_pool) + W2 (pending_batch) hold 256 KiB,
+            // leaving only ~64 KiB (< 128 KiB needed by Raw root OR worker_admission) until flushed!
+            push.admission = slates_git::Admission::new(320 * 1024);
+            push
+          })
+          .expect("state");
+          let meta = crate::state::with_state(|state| push.dispatch_meta(state)).expect("state");
+          let _ = crate::state::with_state(|state| push.input_request_step_on_shard(state, &req))
+            .expect("state")
+            .expect("req");
+          let mut raw_reader = slates_git::unpack::RawPackReader::new(format, u64::MAX, 0);
+          let mut batch = slates_git::unpack::RawBatch::default();
+          let _ = raw_reader
+            .read_raw(&req[pack_start..], &mut batch, u64::MAX)
+            .expect("read raw");
+          push
+            .session
+            .begin_raw_pack(batch.objects_declared.unwrap(), &mut push.admission)
+            .expect("begin raw");
+          let mut entries = batch.entries.into_iter();
+          // Entry 0: B0 -> ingest and settle into Quarantine.
+          let u0 = push
+            .session
+            .ingest_raw_entry(entries.next().unwrap(), &mut push.admission)
+            .expect("ingest b0")
+            .unwrap();
+          push.pending_batch.push(u0);
+          push
+            .flush_pending_blocking(&mut lender, &meta)
+            .await
+            .expect("settle b0");
+          // Entry 1: D0 -> waiting OFS_DELTA.
+          let none1 = push
+            .session
+            .ingest_raw_entry(entries.next().unwrap(), &mut push.admission)
+            .expect("ingest d0");
+          assert!(none1.is_none());
+          // Entry 2: W1 -> launch into verify_pool (un-settled, holds 128 KiB of push.admission).
+          let u2 = push
+            .session
+            .ingest_raw_entry(entries.next().unwrap(), &mut push.admission)
+            .expect("ingest w1")
+            .unwrap();
+          push.verify_pool.ensure_workers(&meta);
+          push.pending_batch.push(u2);
+          push
+            .launch_pending_raw(&meta, super::LaunchMode::RemoteAsync)
+            .expect("launch w1");
+          // Entry 3: W2 -> leave queued in pending_batch (holds 128 KiB of push.admission).
+          let u3 = push
+            .session
+            .ingest_raw_entry(entries.next().unwrap(), &mut push.admission)
+            .expect("ingest w2")
+            .unwrap();
+          push.pending_batch.push(u3);
+          assert!(!push.verify_pool.is_empty() && !push.pending_batch.is_empty());
+          assert!(
+            push.admission.left() < 96 * 1024,
+            "precondition: active Whole holds must leave < 96 KiB (left={})",
+            push.admission.left()
+          );
+
+          let mut trees = push
+            .session
+            .extract_ofs_delta_forest()
+            .expect("extract ofs");
+          assert_eq!(trees.len(), 1);
+          if case_idx == 0 {
+            // Case (a): charge_raw_root_bytes needs 128 KiB while verify_pool + pending_batch hold 256 KiB.
+            let charged = push
+              .charge_raw_root_bytes(&mut lender, &meta, 0, b0.clone())
+              .await
+              .expect("lend");
+            results[0] = charged.is_some() && push.deferred_error.is_none();
+            if let Some((_, hold)) = charged {
+              push.admission.release(hold);
+            }
+            for t in trees {
+              push.release_holds(t.holds);
+            }
+          } else {
+            // Case (b): enqueue_with_worker_slice needs min_need (~128 KiB) while verify_pool +
+            // pending_batch hold 256 KiB.
+            let mut tree = trees.pop().unwrap();
+            let tree_holds = core::mem::take(&mut tree.holds);
+            let root_hold = push.admission.hold(0).expect("zero root hold");
+            let queue_cap = push.delta_queue_cap(&meta);
+            push
+              .enqueue_with_worker_slice(
+                &mut lender,
+                &meta,
+                (queue_cap, 0),
+                (
+                  tree,
+                  slates_git::unpack::DeltaTreeRootBytes::Raw(b0.clone()),
+                  root_hold,
+                  tree_holds,
+                ),
+              )
+              .await
+              .expect("enqueue");
+            push
+              .drain_delta_pool_blocking(&mut lender, false)
+              .await
+              .expect("drain");
+            results[1] = push.deferred_error.is_none();
+          }
+          push.clear_pipeline();
+        }
+        let _ = tx.send((results[0], results[1]));
+      })
+      .expect("spawn b4 test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (case_a, case_b) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("b4 recv");
+    daemon.stop();
+    assert!(
+      case_a,
+      "Blocker 4a: charge_raw_root_bytes must flush verify_pool + pending_batch before failing PastAdmission"
+    );
+    assert!(
+      case_b,
+      "Blocker 4b: enqueue_with_worker_slice must flush verify_pool + pending_batch before clamping worker_admission < min_need"
+    );
+  }
+
+  /// Collects all emitted entry payloads and final pack checksum by feeding `tail` + EOF into
+  /// `pump` (after optional promotion or inline continuation).
+  async fn collect_pump_tail(
+    pump: &mut super::RawInflatePump,
+    tail: &[u8],
+    already_seen: &mut Vec<Vec<u8>>,
+  ) -> ObjectId {
+    assert!(pump.try_push_chunk(tail));
+    assert!(pump.try_push_eof());
+    let mut done_checksum = None;
+    loop {
+      match pump.wait_next().await {
+        super::PumpWait::Event(super::InflateEvent::Batch(batch)) => {
+          let bytes = batch.payload_bytes;
+          for entry in batch.entries {
+            already_seen.push(entry.payload);
+          }
+          pump.return_batch_credit(bytes);
+        }
+        super::PumpWait::Event(super::InflateEvent::Done { checksum, .. }) => {
+          done_checksum = Some(checksum);
+          break;
+        }
+        super::PumpWait::Event(super::InflateEvent::Failed(at, r)) => {
+          panic!("unexpected inflate failure at {at}: {r:?}");
+        }
+        super::PumpWait::InputSlotFree => {}
+        super::PumpWait::Closed | super::PumpWait::Aborted => break,
+      }
+    }
+    finish_and_join_pump(pump).await;
+    done_checksum.expect("pump must emit Done checksum")
+  }
+
+  /// Drains any non-terminal inline batches from `pump` into `seen`.
+  fn drain_inline_batches(pump: &mut super::RawInflatePump, seen: &mut Vec<Vec<u8>>) {
+    loop {
+      match pump.try_recv_event() {
+        super::TryInflateRecv::Event(super::InflateEvent::Batch(batch)) => {
+          for entry in batch.entries {
+            seen.push(entry.payload);
+          }
+        }
+        super::TryInflateRecv::Event(ev) => {
+          panic!(
+            "unexpected pre-promote event: done={}",
+            matches!(ev, super::InflateEvent::Done { .. })
+          );
+        }
+        super::TryInflateRecv::Empty => break,
+        super::TryInflateRecv::Aborted => panic!("unexpected pre-promote abort"),
+      }
+    }
+  }
+
+  /// Starts an inline pump on `pack[..split_at]` and drains any pre-promotion batches.
+  fn start_inline_prefix(
+    pack: &[u8],
+    split_at: usize,
+    promote_bytes: u64,
+  ) -> (super::RawInflatePump, Vec<Vec<u8>>) {
+    let mut pump = super::RawInflatePump::start_inline(
+      ObjectFormat::Sha1,
+      4 << 20,
+      0,
+      256 * 1024,
+      256 * 1024,
+      promote_bytes,
+    );
+    let mut seen = Vec::new();
+    assert!(pump.try_push_chunk(&pack[..split_at]));
+    drain_inline_batches(&mut pump, &mut seen);
+    (pump, seen)
+  }
+
+  /// Feeds `pack[split_at..]` + EOF into `pump` and asserts exact checksum and payload equality.
+  async fn assert_pump_tail_matches(
+    pump: &mut super::RawInflatePump,
+    tail: &[u8],
+    seen: &mut Vec<Vec<u8>>,
+    expected_payloads: &[Vec<u8>],
+    expected_checksum: ObjectId,
+  ) {
+    let checksum = collect_pump_tail(pump, tail, seen).await;
+    assert_eq!(checksum, expected_checksum);
+    assert_eq!(seen.as_slice(), expected_payloads);
+  }
+
+  /// Runs one `try_promote_dedicated` boundary test splitting `pack` at `split_at`, checking that
+  /// promotion succeeds using `incoming_len` (`bytes_fed + incoming_len >= promote_bytes`),
+  /// preserves any partial header / mid-entry zlib stream / non-empty `init.batch`, and matches
+  /// the expected payloads and pack checksum byte for byte.
+  async fn assert_promote_at_split(
+    pack: &[u8],
+    split_at: usize,
+    expected_payloads: &[Vec<u8>],
+    expected_checksum: ObjectId,
+    promote_bytes: u64,
+  ) {
+    let (mut pump, mut seen) = start_inline_prefix(pack, split_at, promote_bytes);
+    let remaining = u64::try_from(pack.len() - split_at).unwrap();
+    if u64::try_from(split_at).unwrap() < promote_bytes && seen.is_empty() {
+      assert!(!pump.try_promote_dedicated(0).await && pump.is_inline());
+    }
+    assert!(
+      pump.try_promote_dedicated(remaining).await && !pump.is_inline(),
+      "promotion must succeed at split={split_at} when bytes_fed + remaining >= promote_bytes"
+    );
+    assert_pump_tail_matches(
+      &mut pump,
+      &pack[split_at..],
+      &mut seen,
+      expected_payloads,
+      expected_checksum,
+    )
+    .await;
+  }
+
+  /// Saturates every `BulkPool` helper inbox (`1` gated running job + `INBOX_SLOTS` queued jobs,
+  /// `waiters == 0`) on a clean daemon and returns `(gate_txs, handles)` for later release.
+  async fn saturate_bulk_helpers(
+    workers: usize,
+  ) -> (
+    Vec<std::sync::mpsc::SyncSender<()>>,
+    Vec<crate::bulk_pool::JobHandle<()>>,
+  ) {
+    let (started_tx, mut started_rx) =
+      slates_rt::sync::channel_with::<()>(workers.max(1), 1).expect("started channel");
+    let mut gate_txs = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+      let s_tx = started_tx.clone();
+      let (g_tx, g_rx) = std::sync::mpsc::sync_channel::<()>(1);
+      gate_txs.push(g_tx);
+      handles.push(crate::bulk_pool::spawn_job(move || {
+        let _ = s_tx.try_send(());
+        let _ = g_rx.recv();
+      }));
+    }
+    for _ in 0..workers {
+      started_rx
+        .recv()
+        .await
+        .expect("all helpers must enter gated job");
+    }
+    for _ in 0..(workers * crate::bulk_pool::INBOX_SLOTS) {
+      handles.push(crate::bulk_pool::spawn_job(|| ()));
+    }
+    (gate_txs, handles)
+  }
+
+  /// Releases gated jobs from [`saturate_bulk_helpers`] and joins all handles.
+  async fn release_saturated_helpers(
+    gate_txs: Vec<std::sync::mpsc::SyncSender<()>>,
+    handles: Vec<crate::bulk_pool::JobHandle<()>>,
+  ) {
+    for g_tx in gate_txs {
+      let _ = g_tx.send(());
+    }
+    for handle in handles {
+      handle.join().await;
+    }
+  }
+
+  /// Polls `pump.try_promote_dedicated(1)` once and drops the future immediately, returning `true`
+  /// iff it yielded `Poll::Pending` inside `prepare_dedicated_pump().await`.
+  async fn poll_once_and_cancel_promote(pump: &mut super::RawInflatePump) -> bool {
+    let mut fut = Box::pin(pump.try_promote_dedicated(1));
+    core::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())).await
+  }
+
+  /// Exercises deterministic cancellation during `prepare_dedicated_pump().await` on a clean
+  /// daemon by saturating every `BulkPool` helper inbox (`1` gated running job + `INBOX_SLOTS`
+  /// queued jobs, `waiters == 0`), polling `try_promote_dedicated` once to `Poll::Pending`,
+  /// dropping the future, and verifying lossless inline completion plus full dedicated slot release.
+  async fn assert_promote_cancellation_mid_prepare(
+    pack: &[u8],
+    split_at: usize,
+    expected_payloads: &[Vec<u8>],
+    expected_checksum: ObjectId,
+  ) {
+    let workers = crate::bulk_pool::worker_count();
+    let dedicated_total = count_dedicated_helpers();
+    assert!(workers > 0 && dedicated_total > 0);
+    let (gate_txs, handles) = saturate_bulk_helpers(workers).await;
+    let (mut pump, mut seen) = start_inline_prefix(pack, split_at, 1);
+    let was_pending = poll_once_and_cancel_promote(&mut pump).await;
+    assert!(was_pending && pump.is_inline());
+    release_saturated_helpers(gate_txs, handles).await;
+    assert_pump_tail_matches(
+      &mut pump,
+      &pack[split_at..],
+      &mut seen,
+      expected_payloads,
+      expected_checksum,
+    )
+    .await;
+    assert_eq!(count_dedicated_helpers(), dedicated_total);
+  }
+
+  /// R4 Item 5 (P3) behavioral suite: tests `try_promote_dedicated` across (a) partial pack
+  /// header, (b) mid-entry zlib stream, (c) non-empty `init.batch`, (d) promotion failure when
+  /// dedicated slots are saturated, and (e) cancellation during `prepare_dedicated_pump().await`.
+  #[test]
+  fn w12_b1_r4_p3_try_promote_dedicated_boundaries_failure_and_cancellation() {
+    let blob_1 = vec![b'P'; 2048];
+    let blob_2: Vec<u8> = (0..4096usize)
+      .map(|idx| u8::try_from((idx.wrapping_mul(37).wrapping_add(idx >> 5)) & 0xff).unwrap())
+      .collect();
+    let blob_3 = b"tail-entry-after-promotion\n".to_vec();
+    let (pack, _) = slates_git::pack::of_whole_placed(
+      ObjectFormat::Sha1,
+      [
+        (Kind::Blob, &blob_1[..]),
+        (Kind::Blob, &blob_2[..]),
+        (Kind::Blob, &blob_3[..]),
+      ]
+      .into_iter(),
+    )
+    .unwrap();
+    let expected_checksum =
+      ObjectId::from_bytes(ObjectFormat::Sha1, &pack[pack.len() - 20..]).unwrap();
+    let expected_payloads = vec![blob_1, blob_2, blob_3];
+
+    let split_partial_pack_hdr = 5usize;
+    let split_mid_zlib = 12 + 24;
+    let split_non_empty_batch = {
+      let mut probe = slates_git::unpack::RawPackReader::new(ObjectFormat::Sha1, 4 << 20, 0);
+      let mut batch = slates_git::unpack::RawBatch::default();
+      let mut pos = 0usize;
+      while batch.entries.is_empty() && pos < pack.len() {
+        let _ = probe
+          .read_raw(&pack[pos..pos + 1], &mut batch, u64::MAX)
+          .unwrap();
+        pos += 1;
+      }
+      assert_eq!(batch.entries.len(), 1);
+      pos
+    };
+
+    let daemon = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let pack_main = pack.clone();
+    let payloads_main = expected_payloads.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let total_len = u64::try_from(pack_main.len()).unwrap();
+        // (a) Partial PACK header split + incoming chunk_len threshold crossing.
+        assert_promote_at_split(
+          &pack_main,
+          split_partial_pack_hdr,
+          &payloads_main,
+          expected_checksum,
+          total_len,
+        )
+        .await;
+        // (b) Mid-entry zlib stream split.
+        assert_promote_at_split(
+          &pack_main,
+          split_mid_zlib,
+          &payloads_main,
+          expected_checksum,
+          total_len,
+        )
+        .await;
+        // (c) Non-empty `init.batch` preserved across promotion.
+        assert_promote_at_split(
+          &pack_main,
+          split_non_empty_batch,
+          &payloads_main,
+          expected_checksum,
+          total_len,
+        )
+        .await;
+        // (d) Promotion failure when all dedicated helpers are saturated leaves Inline lossless.
+        {
+          let mut held = Vec::new();
+          while let Some(w) = crate::bulk_pool::try_reserve_dedicated() {
+            held.push(w);
+          }
+          assert!(!held.is_empty());
+          let mut pump = super::RawInflatePump::start_inline(
+            ObjectFormat::Sha1,
+            4 << 20,
+            0,
+            256 * 1024,
+            256 * 1024,
+            1,
+          );
+          assert!(pump.try_push_chunk(&pack_main[..split_non_empty_batch]));
+          let mut seen = Vec::new();
+          while let super::TryInflateRecv::Event(super::InflateEvent::Batch(batch)) =
+            pump.try_recv_event()
+          {
+            for entry in batch.entries {
+              seen.push(entry.payload);
+            }
+          }
+          assert!(
+            !pump.try_promote_dedicated(total_len).await,
+            "promotion must return false cleanly when dedicated slots are saturated"
+          );
+          assert!(pump.is_inline());
+          let checksum =
+            collect_pump_tail(&mut pump, &pack_main[split_non_empty_batch..], &mut seen).await;
+          assert_eq!(checksum, expected_checksum);
+          assert_eq!(seen, payloads_main);
+          drop(held);
+        }
+        let _ = tx.send(true);
+      })
+      .expect("spawn p3 promote test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let ok = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("p3 promote recv");
+    daemon.stop();
+    assert!(ok);
+
+    // (e) Deterministic cancellation during prepare_dedicated_pump().await on a fresh daemon
+    // with zero prior dedicated jobs so every helper inbox starts completely empty.
+    let daemon_cancel = crate::daemon::audit_daemon_of_configured(2, |_| {});
+    let (tx2, rx2) = std::sync::mpsc::sync_channel::<bool>(1);
+    crate::daemon::observe_first(&daemon_cancel, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        assert_promote_cancellation_mid_prepare(
+          &pack,
+          split_non_empty_batch,
+          &expected_payloads,
+          expected_checksum,
+        )
+        .await;
+        let _ = tx2.send(true);
+      })
+      .expect("spawn p3 promote cancel test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let ok_cancel = rx2
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("p3 promote cancel recv");
+    daemon_cancel.stop();
+    assert!(ok_cancel);
+  }
+
+  /// R4 Item 6 (P3) behavioral regression: `waiting_ofs_bytes` must count ONLY `OfsDelta` entries
+  /// (never `RefDelta`), and `pump_streaming_ofs_deltas` must NOT initialize `delta_pool` when no
+  /// `OFS_DELTA` trees exist or when a single small `OFS_DELTA` tree runs inline.
+  #[test]
+  fn w12_b1_r4_p3_waiting_ofs_bytes_ignores_ref_delta_and_defers_delta_pool_init() {
+    let store = crate::test_store::TestStore::start("w12-b1-r4-p3-ofs-bytes");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo = make_repo(&daemon, "w12-b1-r4-p3-ofs-bytes-repo");
+
+    // Build a pack with a Whole base + large RefDelta payload (> 64 KiB, zero OFS_DELTA entries).
+    let format = ObjectFormat::Sha1;
+    let base = b"ref-base\n".to_vec();
+    let base_id = name_of(format, Kind::Blob, &base).unwrap();
+    let big_insert = vec![b'R'; 96 * 1024];
+    let mut ref_delta = Vec::new();
+    slates_git::delta::write_sizes(
+      slates_git::delta::Sizes {
+        source: u64::try_from(base.len()).unwrap(),
+        target: u64::try_from(big_insert.len()).unwrap(),
+      },
+      &mut ref_delta,
+    );
+    slates_git::delta::write_insert(&big_insert, &mut ref_delta);
+    let child_id = name_of(format, Kind::Blob, &big_insert).unwrap();
+    let mut tree_bytes = Vec::new();
+    tree_bytes.extend_from_slice(b"100644 a.bin\0");
+    tree_bytes.extend_from_slice(base_id.as_bytes());
+    tree_bytes.extend_from_slice(b"100644 b.bin\0");
+    tree_bytes.extend_from_slice(child_id.as_bytes());
+    let tree_id = name_of(format, Kind::Tree, &tree_bytes).unwrap();
+    let commit_bytes = format!(
+      "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nref only\n"
+    )
+    .into_bytes();
+    let commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+    let mut pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 4, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(base.len()).unwrap(),
+        },
+        &base,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::RefDelta { base: base_id },
+          size: u64::try_from(ref_delta.len()).unwrap(),
+        },
+        &ref_delta,
+      );
+      next = after;
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree_bytes.len()).unwrap(),
+        },
+        &tree_bytes,
+      );
+      next = after;
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_bytes.len()).unwrap(),
+        },
+        &commit_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    let req = build_request("", &commit_id.to_string(), b"refs/heads/main", &pack);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, bool, Received)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let mut push = crate::state::with_state(|state| {
+          ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+            .expect("start ref-only")
+        })
+        .expect("state");
+        let mut max_waiting_ofs = 0u64;
+        for piece in req.chunks(8 * 1024) {
+          push
+            .input_pipelined(&mut lender, piece)
+            .await
+            .expect("lend")
+            .expect("input");
+          max_waiting_ofs = max_waiting_ofs.max(push.waiting_ofs_bytes);
+        }
+        push
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end");
+        let delta_init_after_pass2a = push.delta_pool.ever_initialized();
+        while push.is_resolving() {
+          push
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve");
+        }
+        let rec = answer_push(&mut push).await;
+        let _ = tx.send((max_waiting_ofs, delta_init_after_pass2a, rec));
+      })
+      .expect("spawn p3 ofs-bytes test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (max_waiting_ofs, delta_init_after_pass2a, rec) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("p3 ofs-bytes recv");
+    daemon.stop();
+    assert!(matches!(rec.outcomes[0], Outcome::Ok(_)));
+    assert_eq!(
+      max_waiting_ofs, 0,
+      "RefDelta entries must NEVER increment waiting_ofs_bytes (got {max_waiting_ofs})"
+    );
+    assert!(
+      !delta_init_after_pass2a,
+      "Pass 2A must not initialize DeltaForestPool when zero OFS_DELTA entries exist"
     );
   }
 }

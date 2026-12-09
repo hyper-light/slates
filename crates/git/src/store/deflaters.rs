@@ -122,6 +122,7 @@ pub fn take_counts() -> DeflaterCounts {
 /// zlib allocation and zeroing on every inflated pack object (`packed::inflate_into`).
 pub(crate) struct Inflater {
   decompress: Option<Decompress>,
+  keep_on_drop: bool,
 }
 
 /// An inflate state with a zlib header: one kept on this thread (already reset on return), or one made.
@@ -131,6 +132,7 @@ pub(crate) fn inflater() -> Inflater {
     .unwrap_or_else(|| Decompress::new(true));
   Inflater {
     decompress: Some(decompress),
+    keep_on_drop: true,
   }
 }
 
@@ -139,6 +141,12 @@ impl Inflater {
   pub(crate) fn state(&mut self) -> Option<&mut Decompress> {
     self.decompress.as_mut()
   }
+
+  /// Detaches this state from thread-local retention on drop so sending it across OS threads frees
+  /// cleanly instead of accumulating in a foreign thread's TLS cache.
+  pub(crate) fn detach_cache(&mut self) {
+    self.keep_on_drop = false;
+  }
 }
 
 impl Drop for Inflater {
@@ -146,6 +154,9 @@ impl Drop for Inflater {
     let Some(mut decompress) = self.decompress.take() else {
       return;
     };
+    if !self.keep_on_drop {
+      return;
+    }
     decompress.reset(true);
     let _ = KEPT_INFLATERS.try_with(|kept| {
       if let Ok(mut kept) = kept.try_borrow_mut() {
@@ -167,4 +178,11 @@ pub fn let_go() -> u64 {
   });
   count(|counts| counts.dropped = counts.dropped.saturating_add(dropped));
   dropped
+}
+
+/// Number of zlib inflate states currently retained in this thread's cache.
+pub fn kept_inflaters() -> usize {
+  KEPT_INFLATERS
+    .try_with(|kept| kept.try_borrow().map(|kept| kept.len()).unwrap_or(0))
+    .unwrap_or(0)
 }
