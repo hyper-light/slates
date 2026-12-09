@@ -2067,6 +2067,53 @@ mod w13_2_b_tests {
       .await
   }
 
+  /// Commit tuple passed to `hg_push::tests::history_of` when seeding test Mercurial repositories.
+  type HgSeedCommit = (
+    &'static str,
+    &'static str,
+    &'static [u8],
+    Option<usize>,
+    &'static str,
+  );
+
+  /// Begins a `Streamed` response for `request` on `hg` inside shard state.
+  fn start_test_streamed(
+    hg: RepositoryId,
+    request: &slates_hg::http::Request<'_>,
+  ) -> Box<hg_http::Streamed> {
+    on(|state| {
+      let begun = lend_in(state, hg, &mut Admission::new(TEST_ROOM), |view, left| {
+        hg_http::begin(view, request, 0, &mut Uncompressed, left)
+      })
+      .expect("begun");
+      let Begun::Streamed(streamed) = begun else {
+        panic!("expected Streamed");
+      };
+      streamed
+    })
+  }
+
+  /// Consumes any matching active prefetch, satisfies remaining wants via `answer_wants`, and
+  /// arms the next 1-deep prefetch batch when idle; returns whether a prefetch hit occurred.
+  async fn prepare_parallel_test_turn(
+    views: &mut ServedViews,
+    (hold, hg, batch_cap): (&Generation, RepositoryId, u64),
+    streamed: &mut hg_http::Streamed,
+    prefetch: &mut Option<crate::vcs_http::hg::ChunkPrefetch>,
+  ) -> bool {
+    let hit = consume_test_prefetch(views, streamed, prefetch).await;
+    if StoreWants::wants(streamed).is_some() {
+      assert!(
+        views.answer_wants((hold, hg, TEST_ROOM), streamed).await,
+        "ServedViews::answer_wants"
+      );
+    }
+    if prefetch.is_none() {
+      *prefetch = maybe_launch_test_prefetch(views, hold, hg, streamed, batch_cap).await;
+    }
+    hit
+  }
+
   /// Drives a `getbundle` request (`stream2` or `changegroup2`) through `ServedViews`, exercising
   /// both `ServedViews::answer_wants` (`parallel_read::read_places_flat`) and active overlapped
   /// `ServedViews::begin_chunks_prefetch` + `ChunkPrefetch::poll_progress` +
@@ -2077,16 +2124,7 @@ mod w13_2_b_tests {
     request: &slates_hg::http::Request<'_>,
   ) -> (Vec<u8>, usize) {
     let mut views = ServedViews;
-    let mut streamed = on(|state| {
-      let begun = lend_in(state, hg, &mut Admission::new(TEST_ROOM), |view, left| {
-        hg_http::begin(view, request, 0, &mut Uncompressed, left)
-      })
-      .expect("begun");
-      let Begun::Streamed(streamed) = begun else {
-        panic!("expected Streamed");
-      };
-      streamed
-    });
+    let mut streamed = start_test_streamed(hg, request);
     let batch_cap = u64::try_from(PIECE_BYTES).unwrap();
     streamed.set_stream_pacing(None, Some(batch_cap));
     let hold = views
@@ -2096,20 +2134,15 @@ mod w13_2_b_tests {
     let mut prefetch: Option<crate::vcs_http::hg::ChunkPrefetch> = None;
     let mut prefetch_hits = 0usize;
     loop {
-      if consume_test_prefetch(&mut views, &mut streamed, &mut prefetch).await {
-        prefetch_hits += 1;
-      }
-      if StoreWants::wants(&*streamed).is_some() {
-        assert!(
-          views
-            .answer_wants((&hold, hg, TEST_ROOM), &mut *streamed)
-            .await,
-          "ServedViews::answer_wants"
-        );
-      }
-      if prefetch.is_none() {
-        prefetch = maybe_launch_test_prefetch(&mut views, &hold, hg, &streamed, batch_cap).await;
-      }
+      prefetch_hits += usize::from(
+        prepare_parallel_test_turn(
+          &mut views,
+          (&hold, hg, batch_cap),
+          &mut streamed,
+          &mut prefetch,
+        )
+        .await,
+      );
       let more = views
         .lend_held(&hold, &mut Admission::new(TEST_TURN_ROOM), |view, left| {
           streamed.step(view, left, &mut out)
@@ -2152,13 +2185,7 @@ mod w13_2_b_tests {
       .0;
 
       let commit_count = 12usize;
-      let spec: Vec<(
-        &'static str,
-        &'static str,
-        &'static [u8],
-        Option<usize>,
-        &'static str,
-      )> = (0..commit_count)
+      let spec: Vec<HgSeedCommit> = (0..commit_count)
         .map(|idx| {
           let message: &'static str = Box::leak(format!("commit-{idx:02}").into_boxed_str());
           let path: &'static str = Box::leak(format!("blob_{idx:02}.bin").into_boxed_str());
@@ -2284,13 +2311,7 @@ mod w13_2_b_tests {
       .0;
 
       let commit_count = 10usize;
-      let spec: Vec<(
-        &'static str,
-        &'static str,
-        &'static [u8],
-        Option<usize>,
-        &'static str,
-      )> = (0..commit_count)
+      let spec: Vec<HgSeedCommit> = (0..commit_count)
         .map(|idx| {
           let message: &'static str = Box::leak(format!("zw-commit-{idx:02}").into_boxed_str());
           let path: &'static str = Box::leak(format!("zw_blob_{idx:02}.bin").into_boxed_str());

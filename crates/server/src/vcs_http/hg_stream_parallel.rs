@@ -154,8 +154,8 @@ pub(crate) fn take_stream_slab(scratch: &mut Vec<u8>, recording_target: Option<u
   slab
 }
 
-/// Restores `leftover` into `scratch` whenever `leftover` holds strictly more reusable capacity
-/// (avoiding overwriting an untouched larger keep-alive buffer left in `scratch`).
+/// Restores `leftover` into `scratch` whenever `leftover` holds at least as much reusable capacity
+/// as `scratch` (avoiding overwriting an untouched larger keep-alive buffer left in `scratch`).
 pub(crate) fn restore_stream_slab(scratch: &mut Vec<u8>, mut leftover: Vec<u8>) {
   if leftover.capacity() >= scratch.capacity() {
     leftover.clear();

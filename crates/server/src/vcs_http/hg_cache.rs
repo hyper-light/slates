@@ -2470,7 +2470,10 @@ impl ShardBulkCache {
       return None;
     }
     match mode {
-      GrowthMode::Speculative => self.evict_stale_slots(),
+      GrowthMode::Speculative => {
+        self.evict_stale_slots();
+        self.flush_shard_releases();
+      }
       GrowthMode::Mandatory => self.make_room(delta, cap),
     }
     if self.total_used().saturating_add(delta) > cap {
@@ -2716,8 +2719,9 @@ pub(crate) struct BulkRecorder {
   charged: usize,
   shard_owner: Option<(u16, u64)>,
   shard_charged: u64,
-  /// Whether the current trailing slab received bytes via [`Self::extend`] and should be shrunk
-  /// before a subsequent zero-copy [`Self::push_slab`] seals it as an interior slab.
+  /// Whether the current trailing slab is an unsealed `extend`/`reserve_hint` slab (mutable by
+  /// subsequent [`Self::extend`] calls and shrunk before a following [`Self::push_slab`]); `false`
+  /// when empty or after a zero-copy [`Self::push_slab`] seals the trailing slab.
   tail_from_extend: bool,
   state: RecorderState,
   _not_send: PhantomData<*const ()>,
@@ -2793,17 +2797,24 @@ impl BulkRecorder {
     self.try_grow_tail_with(tail_target, GrowthMode::Mandatory)
   }
 
+  /// Whether the next write must open a fresh trailing slab (no slab yet, the trailing slab was
+  /// pushed zero-copy and is therefore sealed, or the current unsealed extend tail reached
+  /// `slab_cap`).
+  fn needs_new_tail_slab(&self) -> bool {
+    self
+      .body
+      .slabs
+      .last()
+      .is_none_or(|slab| !self.tail_from_extend || slab.len() >= self.body.slab_cap)
+  }
+
   /// Plans whether a tail growth opens a new slab and computes its capacity delta, returning
   /// `None` if `self` is not recording or `desired_total > self.limit`.
   fn plan_tail_growth(&self, tail_target: usize) -> Option<(bool, usize)> {
     if self.state != RecorderState::Recording {
       return None;
     }
-    let opened = self
-      .body
-      .slabs
-      .last()
-      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
+    let opened = self.needs_new_tail_slab();
     let prior_tail_cap = if opened {
       0
     } else {
@@ -2814,20 +2825,10 @@ impl BulkRecorder {
     (desired_total <= self.limit).then_some((opened, desired_total.saturating_sub(self.charged)))
   }
 
-  /// Grows the trailing slab (opening a new slab when none is open or the current trailing slab is
-  /// full) to at least `tail_target` bytes while charging exact capacity deltas against
-  /// [`ShardBulkCache`] and live `ShardBudget`, failing fast on `desired_total > self.limit`
-  /// BEFORE reserving or evicting and rolling back cleanly on any refusal so
-  /// `self.body.capacity() <= self.charged` always holds.
-  fn try_grow_tail_with(&mut self, tail_target: usize, mode: GrowthMode) -> bool {
-    let Some((opened, delta)) = self.plan_tail_growth(tail_target) else {
-      return false;
-    };
-    let Some(shard_delta) = self.reserve_delta(delta, mode) else {
-      return false;
-    };
+  /// Opens a fresh empty slab when `opened` and reserves exact room for `tail_target` bytes on the
+  /// trailing slab, popping any newly opened slab if reservation fails.
+  fn reserve_tail_slab(&mut self, opened: bool, tail_target: usize) -> bool {
     if opened && !self.body.open_empty_slab() {
-      Self::release_delta(delta, self.shard_owner, shard_delta);
       return false;
     }
     let reserved = self.body.slabs.last_mut().is_some_and(|slab| {
@@ -2835,16 +2836,35 @@ impl BulkRecorder {
         .try_reserve_exact(tail_target.saturating_sub(slab.len()))
         .is_ok()
     });
-    if !reserved {
-      if opened {
-        let _ = self.body.pop_empty_tail();
-      }
+    if !reserved && opened {
+      let _ = self.body.pop_empty_tail();
+    }
+    reserved
+  }
+
+  /// Grows the trailing slab (opening a new slab when none is open, the trailing slab is a sealed
+  /// zero-copy push, or the current extend slab is full) to at least `tail_target` bytes while
+  /// charging exact capacity deltas against [`ShardBulkCache`] and live `ShardBudget`, failing
+  /// fast on `desired_total > self.limit` BEFORE reserving or evicting and rolling back cleanly on
+  /// any refusal so `self.body.capacity() <= self.charged` always holds.
+  fn try_grow_tail_with(&mut self, tail_target: usize, mode: GrowthMode) -> bool {
+    let Some((opened, delta)) = self.plan_tail_growth(tail_target) else {
+      return false;
+    };
+    let Some(shard_delta) = self.reserve_delta(delta, mode) else {
+      return false;
+    };
+    if !self.reserve_tail_slab(opened, tail_target) {
       Self::release_delta(delta, self.shard_owner, shard_delta);
       return false;
     }
     self.charged = self.charged.saturating_add(delta);
     self.shard_charged = self.shard_charged.saturating_add(shard_delta);
-    self.reconcile_allocator_rounding(delta, shard_delta, mode)
+    let ok = self.reconcile_allocator_rounding(delta, shard_delta, mode);
+    if ok {
+      self.tail_from_extend = true;
+    }
+    ok
   }
 
   /// Charges any excess `Vec::capacity()` added by allocator rounding on the trailing slab past
@@ -2881,6 +2901,7 @@ impl BulkRecorder {
       self.body = SlabBody::new(self.body.slab_cap);
       self.charged = 0;
       self.shard_charged = 0;
+      self.tail_from_extend = false;
       Self::release_delta(all_charged, self.shard_owner, all_shard);
       return;
     }
@@ -2908,6 +2929,7 @@ impl BulkRecorder {
       self.body = SlabBody::new(self.body.slab_cap);
       self.charged = 0;
       self.shard_charged = 0;
+      self.tail_from_extend = false;
       self.state = RecorderState::Aborted;
       Self::release_delta(all_charged, self.shard_owner, all_shard);
     } else {
@@ -2992,20 +3014,19 @@ impl BulkRecorder {
   }
 
   /// Allocates a new trailing slab accepting at least `take` bytes within `self.limit`, trying
-  /// speculative full-slab sizing without evicting live warm entries before falling back to exact
-  /// mandatory `take` bytes.
+  /// speculative full-slab sizing only when continuing a filled `extend` stream (`tail_from_extend`
+  /// with non-empty `slabs`) so initial and post-`push_slab` tails allocate exact `take` bytes
+  /// without evicting live warm entries.
   fn ensure_new_slab_room(&mut self, body_cap: usize, take: usize) -> bool {
     let remaining = self.limit.saturating_sub(body_cap);
     if remaining < take {
       return false;
     }
-    let target = if self.body.slabs.is_empty() {
-      take.min(self.body.slab_cap).min(remaining)
-    } else {
-      self.body.slab_cap.min(remaining)
-    };
-    if target > take && self.try_grow_tail_with(target, GrowthMode::Speculative) {
-      return true;
+    if self.tail_from_extend && !self.body.slabs.is_empty() {
+      let target = self.body.slab_cap.min(remaining);
+      if target > take && self.try_grow_tail_with(target, GrowthMode::Speculative) {
+        return true;
+      }
     }
     self.try_grow_tail_with(take, GrowthMode::Mandatory)
   }
@@ -3041,20 +3062,31 @@ impl BulkRecorder {
   }
 
   /// Ensures the trailing slab can accept at least `take` more bytes within `self.limit` and
-  /// `self.body.slab_cap`, allocating subsequent slabs directly at full slab size (`slab_cap`) so
+  /// `self.body.slab_cap`, treating zero-copy-pushed slabs as sealed and opening a fresh tail slab
+  /// sized at `take` after a push (or speculative `slab_cap` after a full `extend` slab) so
   /// multi-slab payloads perform zero full-payload copies (LR-3).
   fn ensure_tail_room(&mut self, take: usize) -> bool {
     let body_cap = self.body.capacity();
-    let need_new = self
-      .body
-      .slabs
-      .last()
-      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
-    if need_new {
+    if self.needs_new_tail_slab() {
       self.ensure_new_slab_room(body_cap, take)
     } else {
       self.ensure_existing_slab_room(body_cap, take)
     }
+  }
+
+  /// Bytes to append in the next [`Self::extend`] step: up to `slab_cap` when opening a fresh
+  /// tail slab (empty, sealed post-`push_slab`, or full extend slab), or the remaining room in the
+  /// current unsealed extend slab.
+  fn next_extend_take(&self, remaining_len: usize) -> usize {
+    if self.needs_new_tail_slab() {
+      return remaining_len.min(self.body.slab_cap);
+    }
+    let avail = self
+      .body
+      .slabs
+      .last()
+      .map_or(0, |slab| self.body.slab_cap.saturating_sub(slab.len()));
+    remaining_len.min(avail)
   }
 
   /// Appends `slice` across slabs while staying within `self.limit` and the shard's live
@@ -3077,16 +3109,7 @@ impl BulkRecorder {
       return self.abort_extend();
     }
     while !slice.is_empty() {
-      let avail = self
-        .body
-        .slabs
-        .last()
-        .map_or(0, |slab| self.body.slab_cap.saturating_sub(slab.len()));
-      let take = if avail == 0 {
-        slice.len().min(self.body.slab_cap)
-      } else {
-        slice.len().min(avail)
-      };
+      let take = self.next_extend_take(slice.len());
       if !self.ensure_tail_room(take) {
         return self.abort_extend();
       }
@@ -5877,6 +5900,7 @@ mod tests {
       super::begin_bulk_recorder(key, 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
     recorder.body.slabs.push(Vec::with_capacity(5000));
     recorder.body.ends.push(0);
+    recorder.tail_from_extend = true;
     assert!(!recorder.try_grow_tail(cap));
     assert_eq!(recorder.body.capacity(), 0);
     assert_eq!(recorder.charged, 0);
@@ -6289,15 +6313,9 @@ mod tests {
     }
   }
 
-  /// Helper asserting every byte, boundary, arbitrary `max_len`, single-byte read, and OOB refusal
-  /// on `lease` against `expected` across variable-length slabs.
-  fn assert_variable_slab_offset_oracle(
-    lease: &super::BulkLease,
-    expected: &[u8],
-    boundaries: &[usize],
-  ) {
+  /// Verifies every byte of `lease` via 1-byte `with_chunk_slice` reads matches `expected`.
+  fn assert_single_byte_lease_oracle(lease: &super::BulkLease, expected: &[u8]) {
     let total_len = expected.len();
-    assert_eq!(lease.total_len(), total_len);
     let mut single_buf = Vec::with_capacity(total_len);
     let mut pos = 0_usize;
     while pos < total_len {
@@ -6312,11 +6330,11 @@ mod tests {
       pos = next;
     }
     assert_eq!(single_buf, expected);
+  }
 
-    for &boundary in boundaries {
-      assert_boundary_slices(lease, expected, boundary);
-    }
-
+  /// Verifies `copy_chunk` across irregular strides matches `expected` byte for byte.
+  fn assert_strided_copy_chunk_oracle(lease: &super::BulkLease, expected: &[u8]) {
+    let total_len = expected.len();
     for stride in [1usize, 3, 17, 1023, 1024, 1025, 4096, 16384] {
       let mut out = Vec::with_capacity(total_len);
       let mut cursor = 0_usize;
@@ -6329,7 +6347,22 @@ mod tests {
       }
       assert_eq!(out, expected, "copy_chunk stride {stride}");
     }
+  }
 
+  /// Helper asserting every byte, boundary, arbitrary `max_len`, single-byte read, and OOB refusal
+  /// on `lease` against `expected` across variable-length slabs.
+  fn assert_variable_slab_offset_oracle(
+    lease: &super::BulkLease,
+    expected: &[u8],
+    boundaries: &[usize],
+  ) {
+    let total_len = expected.len();
+    assert_eq!(lease.total_len(), total_len);
+    assert_single_byte_lease_oracle(lease, expected);
+    for &boundary in boundaries {
+      assert_boundary_slices(lease, expected, boundary);
+    }
+    assert_strided_copy_chunk_oracle(lease, expected);
     assert_eq!(
       lease.with_chunk_slice(total_len, 64, <[u8]>::to_vec),
       Ok((total_len, Vec::new()))
@@ -6340,14 +6373,141 @@ mod tests {
     );
   }
 
+  /// Mutable oracle state driving variable-length `push_slab` + `extend` pointer-identity tests.
+  struct VariableSlabOracle {
+    seed: u8,
+    expected: Vec<u8>,
+    boundaries: Vec<usize>,
+    pushed_ptrs: Vec<(usize, *const u8)>,
+  }
+
+  impl VariableSlabOracle {
+    fn new() -> Self {
+      Self {
+        seed: 1,
+        expected: Vec::new(),
+        boundaries: vec![0usize],
+        pushed_ptrs: Vec::new(),
+      }
+    }
+
+    fn next_bytes(&mut self, len: usize) -> Vec<u8> {
+      let mut buf = Vec::with_capacity(len);
+      for i in 0..len {
+        let byte = self.seed.wrapping_add(u8::try_from(i & 0xff).unwrap_or(0));
+        buf.push(byte);
+      }
+      self.seed = self.seed.wrapping_add(19);
+      buf
+    }
+
+    /// Verifies empty `push_slab` is a no-op, then pushes variable-length slabs zero-copy and
+    /// records each slab's pointer identity and cumulative boundary.
+    fn push_slabs(&mut self, rec: &mut super::BulkRecorder, push_lens: &[usize]) {
+      let zero_copy_before = super::hg_bulk_zero_copy_slabs();
+      assert!(rec.push_slab(Vec::new()));
+      assert_eq!(super::hg_bulk_zero_copy_slabs(), zero_copy_before);
+      for &len in push_lens {
+        let slab = self.next_bytes(len);
+        let ptr = slab.as_ptr();
+        self.expected.extend_from_slice(&slab);
+        assert!(rec.push_slab(slab), "push_slab len {len}");
+        self.pushed_ptrs.push((rec.body.slabs.len() - 1, ptr));
+        self.boundaries.push(self.expected.len());
+      }
+      assert_eq!(
+        super::hg_bulk_zero_copy_slabs(),
+        zero_copy_before + u64::try_from(push_lens.len()).unwrap()
+      );
+    }
+
+    /// Appends `ext_lens` via `extend` and asserts every previously pushed slab kept its pointer.
+    fn extend_and_verify_sealed_ptrs(&mut self, rec: &mut super::BulkRecorder, ext_lens: &[usize]) {
+      for &ext_len in ext_lens {
+        let bytes = self.next_bytes(ext_len);
+        self.expected.extend_from_slice(&bytes);
+        assert!(rec.extend(&bytes), "extend len {ext_len}");
+        self.boundaries.push(self.expected.len());
+      }
+      for &(idx, ptr) in &self.pushed_ptrs {
+        assert_eq!(
+          rec.body.slabs[idx].as_ptr(),
+          ptr,
+          "slab {idx} moved without copying"
+        );
+      }
+    }
+
+    /// Pushes a `< slab_cap` slab followed by a small `extend` trailer and asserts the pushed
+    /// slab stays sealed at its exact pointer address while the new tail allocates tightly.
+    fn assert_post_push_small_slab_stays_sealed_and_tight(
+      &mut self,
+      rec: &mut super::BulkRecorder,
+    ) {
+      let small_slab = self.next_bytes(37);
+      let small_ptr = small_slab.as_ptr();
+      self.expected.extend_from_slice(&small_slab);
+      assert!(rec.push_slab(small_slab), "push_slab < slab_cap");
+      let pushed_idx = rec.body.slabs.len() - 1;
+      self.pushed_ptrs.push((pushed_idx, small_ptr));
+      self.boundaries.push(self.expected.len());
+
+      let trailer = self.next_bytes(11);
+      self.expected.extend_from_slice(&trailer);
+      assert!(rec.extend(&trailer), "small post-push extend");
+      self.boundaries.push(self.expected.len());
+
+      assert_eq!(
+        rec.body.slabs[pushed_idx].as_ptr(),
+        small_ptr,
+        "pushed < slab_cap slab must keep its exact pointer address after subsequent extend"
+      );
+      assert_eq!(
+        rec.body.slabs[pushed_idx].len(),
+        37,
+        "sealed pushed < slab_cap slab must not be mutated by subsequent extend"
+      );
+      assert_eq!(
+        rec.body.slabs.len(),
+        pushed_idx + 2,
+        "post-push extend must open a fresh trailing slab"
+      );
+      assert!(
+        rec.body.slabs.last().unwrap().capacity() < rec.body.slab_cap,
+        "post-push tail slab must allocate around take, not speculative slab_cap"
+      );
+    }
+  }
+
+  /// Verifies an over-capacity sparse `push_slab` aborts cleanly without poisoning the cache or
+  /// leaking `recording_bytes`.
+  fn assert_push_slab_over_capacity_aborts(base_key: &super::BulkKey) {
+    let key_over = super::BulkKey {
+      variant: b"w13-2-b-push-over-cap".to_vec(),
+      ..base_key.clone()
+    };
+    let mut rec_over =
+      super::begin_bulk_recorder(key_over.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, 256)
+        .expect("recorder over cap");
+    let mut sparse = Vec::with_capacity(512);
+    sparse.extend_from_slice(b"tiny");
+    assert!(!rec_over.push_slab(sparse));
+    assert_eq!(rec_over.state, super::RecorderState::Aborted);
+    assert!(!rec_over.finish());
+    assert!(super::lease_bulk(&key_over, 1).is_none());
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+  }
+
   /// W13.2-B Test (c) (variable-length `SlabBody` warm-hit offset oracle + zero-copy
-  /// `BulkRecorder::push_slab`): Do: open a `BulkRecorder` with `slab_cap = 1024`, call
-  /// `reserve_hint(2048)`, then push variable-length owned `Vec<u8>` slabs (`[1, 7, 13, 1024,
-  /// 2501, 3, 4097]`, spanning `< slab_cap`, `== slab_cap`, and `> slab_cap`, plus an empty
-  /// no-op slab), interleave `extend` calls after a `> slab_cap` slab, append a synthetic empty
+  /// `BulkRecorder::push_slab` + R2 `[P3]` sealed `< slab_cap` pushed slabs): Do: open a
+  /// `BulkRecorder` with `slab_cap = 1024`, call `reserve_hint(2048)`, push variable-length owned
+  /// `Vec<u8>` slabs (`[1, 7, 13, 1024, 2501, 3, 4097]`, spanning `< slab_cap`, `== slab_cap`,
+  /// and `> slab_cap`, plus an empty no-op slab), interleave `extend` calls after a `> slab_cap`
+  /// slab, push a `< slab_cap` slab followed by a tiny `extend` trailer, append a synthetic empty
   /// trailing slab before `finish()`, and verify warm `BulkLease` reads across every byte,
   /// boundary, and stride, plus capacity-based `push_slab` refusal.
-  /// Expect: zero-copy pointer identity preserved for every pushed slab, `hg_bulk_zero_copy_slabs`
+  /// Expect: zero-copy pointer identity preserved for every pushed slab (including `< slab_cap`
+  /// slabs followed by small `extend`, with tight post-push tail sizing), `hg_bulk_zero_copy_slabs`
   /// advances by the exact non-empty `push_slab` count, every warm offset read equals the flat
   /// oracle byte for byte, trailing empty slabs are trimmed cleanly, and over-capacity `push_slab`
   /// aborts without poisoning the cache or leaking `recording_bytes`.
@@ -6362,86 +6522,26 @@ mod tests {
       kind: super::BulkKind::Stream2,
       variant: b"w13-2-b-variable-slabs".to_vec(),
     };
-    let cap = 64 * 1024;
-    let mut rec = super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
-      .expect("recorder");
+    let mut rec =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, 64 * 1024)
+        .expect("recorder");
     rec.body = super::SlabBody::new(1024);
     rec.reserve_hint(2048);
 
-    let zero_copy_before = super::hg_bulk_zero_copy_slabs();
-    let mut expected = Vec::new();
-    let mut boundaries = vec![0usize];
-    let mut pushed_ptrs = Vec::new();
-    let mut seed = 1u8;
-    let mut next_bytes = |len: usize| -> Vec<u8> {
-      let mut buf = Vec::with_capacity(len);
-      for i in 0..len {
-        let byte = seed.wrapping_add(u8::try_from(i & 0xff).unwrap_or(0));
-        buf.push(byte);
-      }
-      seed = seed.wrapping_add(19);
-      buf
-    };
-
-    // Empty push_slab is a no-op and must not increment HG_BULK_ZERO_COPY_SLABS.
-    assert!(rec.push_slab(Vec::new()));
-    assert_eq!(super::hg_bulk_zero_copy_slabs(), zero_copy_before);
-
-    // Variable-length slabs including `< slab_cap`, `== slab_cap`, and `> slab_cap`.
-    let push_lens = [1usize, 7, 13, 1024, 2501, 3, 4097];
-    for &len in &push_lens {
-      let slab = next_bytes(len);
-      let ptr = slab.as_ptr();
-      expected.extend_from_slice(&slab);
-      assert!(rec.push_slab(slab), "push_slab len {len}");
-      pushed_ptrs.push((rec.body.slabs.len() - 1, ptr));
-      boundaries.push(expected.len());
-    }
-    assert_eq!(
-      super::hg_bulk_zero_copy_slabs(),
-      zero_copy_before + u64::try_from(push_lens.len()).unwrap()
-    );
-
-    // Interleaved `extend` after a `> slab_cap` slab must open fresh slabs cleanly.
-    for ext_len in [19usize, 1500, 5] {
-      let bytes = next_bytes(ext_len);
-      expected.extend_from_slice(&bytes);
-      assert!(rec.extend(&bytes), "extend len {ext_len}");
-      boundaries.push(expected.len());
-    }
-
-    // Verify true zero-copy pointer identity on every pushed slab before commit.
-    for (idx, ptr) in &pushed_ptrs {
-      assert_eq!(
-        rec.body.slabs[*idx].as_ptr(),
-        *ptr,
-        "slab {idx} moved without copying"
-      );
-    }
+    let mut oracle = VariableSlabOracle::new();
+    oracle.push_slabs(&mut rec, &[1, 7, 13, 1024, 2501, 3, 4097]);
+    oracle.extend_and_verify_sealed_ptrs(&mut rec, &[19, 1500, 5]);
+    oracle.assert_post_push_small_slab_stays_sealed_and_tight(&mut rec);
 
     // Inject an empty trailing slab and verify `finish()` / `shrink_tail()` trims it cleanly.
     assert!(rec.body.open_empty_slab());
     assert!(rec.finish());
 
     let lease = super::lease_bulk(&key, 1).expect("committed variable-slab lease");
-    assert_variable_slab_offset_oracle(&lease, &expected, &boundaries);
+    assert_variable_slab_offset_oracle(&lease, &oracle.expected, &oracle.boundaries);
     drop(lease);
 
-    // Capacity-limit refusal on `push_slab`: tiny len inside oversized capacity must be refused.
-    let key_over = super::BulkKey {
-      variant: b"w13-2-b-push-over-cap".to_vec(),
-      ..key
-    };
-    let mut rec_over =
-      super::begin_bulk_recorder(key_over.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, 256)
-        .expect("recorder over cap");
-    let mut sparse = Vec::with_capacity(512);
-    sparse.extend_from_slice(b"tiny");
-    assert!(!rec_over.push_slab(sparse));
-    assert_eq!(rec_over.state, super::RecorderState::Aborted);
-    assert!(!rec_over.finish());
-    assert!(super::lease_bulk(&key_over, 1).is_none());
-    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+    assert_push_slab_over_capacity_aborts(&key);
     clear_local_for_test();
   }
 
@@ -6525,29 +6625,13 @@ mod tests {
     });
   }
 
-  /// Asserts that recording `slab_cap` / `pushed` + `tail` under `cap` does not evict `warm_key`.
-  fn assert_mixed_push_and_extend_keeps_warm(
-    cap: usize,
-    slab_cap: usize,
+  /// Commits `rec` and verifies `warm_key` remains live alongside the newly committed `rec_key`.
+  fn assert_committed_alongside_warm(
+    rec: super::BulkRecorder,
     warm_key: &super::BulkKey,
-    rec_key: super::BulkKey,
-    (push_len, push_cap, tail_len): (usize, usize, usize),
+    rec_key: &super::BulkKey,
+    expected_len: usize,
   ) {
-    let mut rec =
-      super::begin_bulk_recorder(rec_key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
-        .expect("recorder");
-    rec.body = super::SlabBody::new(slab_cap);
-    let mut slab = Vec::with_capacity(push_cap);
-    slab.resize(push_len, 0x33);
-    assert!(rec.push_slab(slab));
-    assert!(
-      rec.extend(&vec![0xAB; tail_len]),
-      "small tail extend fitting alongside warm repo must succeed"
-    );
-    assert!(
-      lease_bulk(warm_key, 1).is_some(),
-      "warm cached repo fitting alongside mixed push_slab + extend must NOT be evicted"
-    );
     assert!(
       rec.finish(),
       "recorder must commit cleanly alongside warm repo"
@@ -6556,17 +6640,58 @@ mod tests {
       lease_bulk(warm_key, 1).is_some(),
       "warm cached repo must remain live after recorder commits"
     );
-    let rec_lease = lease_bulk(&rec_key, 1).expect("committed mixed recorder lease");
-    assert_eq!(rec_lease.total_len(), push_len.saturating_add(tail_len));
+    let rec_lease = lease_bulk(rec_key, 1).expect("committed mixed recorder lease");
+    assert_eq!(rec_lease.total_len(), expected_len);
   }
 
-  /// W13.2-B R1 (`ensure_tail_room` capacity accounting & no spurious warm eviction):
+  /// Asserts that recording `slab_cap` / `pushed` + `tail_lens` under `cap` keeps the pushed slab
+  /// sealed at its exact pointer address and does not evict `warm_key`.
+  fn assert_mixed_push_and_extend_keeps_warm(
+    cap: usize,
+    slab_cap: usize,
+    warm_key: &super::BulkKey,
+    rec_key: super::BulkKey,
+    (push_len, push_cap, tail_lens): (usize, usize, &[usize]),
+  ) {
+    let mut rec =
+      super::begin_bulk_recorder(rec_key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
+        .expect("recorder");
+    rec.body = super::SlabBody::new(slab_cap);
+    let mut slab = Vec::with_capacity(push_cap);
+    slab.resize(push_len, 0x33);
+    let pushed_ptr = slab.as_ptr();
+    assert!(rec.push_slab(slab));
+    let mut total_tail = 0usize;
+    for &tail_len in tail_lens {
+      assert!(
+        rec.extend(&vec![0xAB; tail_len]),
+        "small tail extend fitting alongside warm repo must succeed"
+      );
+      total_tail = total_tail.saturating_add(tail_len);
+    }
+    assert_eq!(
+      rec.body.slabs[0].as_ptr(),
+      pushed_ptr,
+      "pushed slab must remain sealed at its exact pointer address across subsequent extend calls"
+    );
+    assert!(
+      lease_bulk(warm_key, 1).is_some(),
+      "warm cached repo fitting alongside mixed push_slab + extend must NOT be evicted"
+    );
+    assert_committed_alongside_warm(rec, warm_key, &rec_key, push_len.saturating_add(total_tail));
+  }
+
+  /// W13.2-B R1/R2 (`ensure_tail_room` capacity accounting, sealed post-push slabs, & no spurious
+  /// warm eviction):
   /// Do: (a) seed a warm unpinned repo (56 KiB) under `cap = 128 KiB`, push a sparse slab
   /// (`cap = 60 KiB > len = 32 KiB`, `need_new == true`) plus a 4 KiB tail `extend` (total
-  /// `120 KiB <= 128 KiB`); (b) repeat with `need_new == false` (`slab_cap = 96 KiB`, `len = 30
-  /// KiB, cap = 60 KiB`, `extend = 34 KiB`); (c) attempt an impossible `extend` exceeding
+  /// `120 KiB <= 128 KiB`); (b) push a `< slab_cap` sparse slab (`slab_cap = 96 KiB`, `len = 20
+  /// KiB, cap = 44 KiB`), open a tight post-push tail (`16 KiB`), then grow that unsealed extend
+  /// tail (`need_new == false`, `+8 KiB`, speculative `32 KiB` > `128 KiB`, mandatory `24 KiB` ->
+  /// total `124 KiB <= 128 KiB`); (c) attempt an impossible `extend` exceeding
   /// `pinned + recording + delta > cap` alongside a warm unpinned repo.
-  /// Expect: warm repo stays cached in all three cases (zero spurious LRU eviction).
+  /// Expect: warm repo stays cached in all three cases (zero spurious LRU eviction) and every
+  /// pushed slab keeps its exact pointer address.
   #[test]
   fn w13_2_b_r1_mixed_push_slab_and_small_tail_extend_preserves_warm_repo() {
     clear_local_for_test();
@@ -6585,7 +6710,7 @@ mod tests {
       32 * 1024,
       &key_a,
       key_b,
-      (32 * 1024, 60 * 1024, 4 * 1024),
+      (32 * 1024, 60 * 1024, &[4 * 1024]),
     );
 
     clear_local_for_test();
@@ -6602,7 +6727,7 @@ mod tests {
       96 * 1024,
       &key_a,
       key_c,
-      (30 * 1024, 60 * 1024, 34 * 1024),
+      (20 * 1024, 44 * 1024, &[16 * 1024, 8 * 1024]),
     );
 
     // Impossible growth past `pinned + recording + delta > cap` must fail fast before eviction.
@@ -6634,6 +6759,63 @@ mod tests {
     drop(rec_d);
     drop(pinned_lease);
     clear_local_for_test();
+  }
+
+  /// W13.2-B R2 `[P5]` (`reserve_recording` `Speculative` branch flushes stale shard releases
+  /// before returning `None`):
+  /// Do: on a live stored shard under `cap = 128 KiB`, cache one `56 KiB` warm entry and one
+  /// `48 KiB` entry whose `REPO_EPOCHS` slot then advances remotely, then invoke `reserve_hint(80
+  /// KiB)` (`GrowthMode::Speculative`, which evicts the stale `48 KiB` entry yet still cannot fit
+  /// alongside the `56 KiB` warm entry).
+  /// Expect: `reserve_hint` refuses without evicting the live warm entry AND flushes the stale
+  /// slot's `48 KiB` release back to live `ShardBudget::committed()` immediately before returning.
+  #[test]
+  fn w13_2_b_r2_speculative_reserve_flushes_stale_shard_releases_before_refusing() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      clear_local_for_test();
+      let cap = 128 * 1024;
+      let (repo_warm, key_warm) = r1_bulk_key(0x88, b"r2-p5-warm");
+      let (repo_stale, key_stale) = r1_bulk_key(0x89, b"r2-p5-stale");
+      let (_, key_rec) = r1_bulk_key(0x8a, b"r2-p5-rec");
+      assert_ne!(
+        super::epoch_slot(repo_warm),
+        super::epoch_slot(repo_stale),
+        "test setup requires distinct epoch slots"
+      );
+      assert!(insert_bulk(
+        key_warm.clone(),
+        1,
+        slates_hg::http::MEDIA_TYPE_V2,
+        vec![0x11; 56 * 1024],
+        cap,
+      ));
+      let committed_warm_only =
+        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      assert!(insert_bulk(
+        key_stale,
+        1,
+        slates_hg::http::MEDIA_TYPE_V2,
+        vec![0x22; 48 * 1024],
+        cap,
+      ));
+      super::REPO_EPOCHS[super::epoch_slot(repo_stale)]
+        .0
+        .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+
+      let mut rec =
+        super::begin_bulk_recorder(key_rec, 1, slates_hg::http::MEDIA_TYPE_V2, cap).expect("rec");
+      rec.reserve_hint(80 * 1024);
+      assert_eq!(rec.body.capacity(), 0);
+      assert!(lease_bulk(&key_warm, 1).is_some());
+      let committed_after =
+        crate::state::with_state(|s| s.store.budget.committed()).expect("shard state");
+      assert_eq!(
+        committed_after, committed_warm_only,
+        "Speculative refusal must flush evicted stale shard releases before returning None"
+      );
+      drop(rec);
+      clear_local_for_test();
+    });
   }
 
   /// W13.2-B R1 (`ShardBulkCache` owner-incarnation binding):

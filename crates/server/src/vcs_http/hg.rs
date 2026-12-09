@@ -7569,6 +7569,15 @@ mod w12_a2_tests {
     out
   }
 
+  /// Commit tuple passed to `hg_push::tests::history_of` when seeding store-backed repos.
+  type HgSeedCommit = (
+    &'static str,
+    &'static str,
+    &'static [u8],
+    Option<usize>,
+    &'static str,
+  );
+
   /// Creates a store-backed Mercurial repository with `commit_count` multi-KiB file revisions and
   /// returns `(repo_record, tip_hex)`.
   async fn w13_2_b_seed_store_repo(name: &str, commit_count: usize) -> (RepositoryRecord, String) {
@@ -7587,13 +7596,7 @@ mod w12_a2_tests {
     )
     .await
     .0;
-    let spec: Vec<(
-      &'static str,
-      &'static str,
-      &'static [u8],
-      Option<usize>,
-      &'static str,
-    )> = (0..commit_count)
+    let spec: Vec<HgSeedCommit> = (0..commit_count)
       .map(|idx| {
         let message: &'static str = Box::leak(format!("w13-2-b-rev-{idx:02}").into_boxed_str());
         let path: &'static str = Box::leak(format!("payload_{idx:02}.bin").into_boxed_str());
@@ -7939,15 +7942,14 @@ mod w12_a2_tests {
     });
   }
 
-  /// Helper asserting cold streaming via `reply_into` caches tight RSS (no `1 MiB` stranded
-  /// `slabs[0]` and no `1.95x` decimal-growth bloat) and admits cleanly under a tight cap just
-  /// above payload size.
-  async fn assert_tight_cached_rss_and_cap_admission(
+  /// Drives an uncapped cold stream via `reply_into` and asserts tight cached RSS (no `1 MiB`
+  /// stranded `slabs[0]` and no `1.95x` decimal-growth bloat), returning `(cold_bytes, max_slack)`.
+  async fn assert_cold_cached_rss_is_tight(
     label: &str,
     record: &RepositoryRecord,
     raw_req: &[u8],
     request_room: u64,
-  ) {
+  ) -> (Vec<u8>, usize) {
     super::hg_cache::clear_local_for_test();
     super::hg_cache::set_bulk_cap_for_test(None);
     let zc_before = super::hg_cache::hg_bulk_zero_copy_slabs();
@@ -7965,31 +7967,67 @@ mod w12_a2_tests {
     let used = super::hg_cache::bulk_used_bytes_for_test();
     let max_slack = super::hg_cache::slab_slack_bytes(cold.len()).saturating_mul(2);
     assert!(
-      used >= cold.len() && used <= cold.len().saturating_add(max_slack),
+      (cold.len()..=cold.len().saturating_add(max_slack)).contains(&used),
       "{label}: cached bulk_used_bytes ({used}) must stay tight around payload len ({}) + slack ({max_slack}) (no 1 MiB slabs[0] stranding or 1.95x bloat)",
       cold.len()
     );
+    (cold, max_slack)
+  }
 
-    // Tight bulk cache cap just above payload length (~108%–112%, far below 1.95x and payload+1MiB).
-    let tight_cap = cold.len().saturating_add(max_slack);
+  /// Asserts a cold stream admits cleanly under `tight_cap` and records bounded `bulk_used_bytes`.
+  async fn assert_tight_cap_admits_cold(
+    label: &str,
+    record: &RepositoryRecord,
+    raw_req: &[u8],
+    request_room: u64,
+    expected: &[u8],
+    tight_cap: usize,
+  ) {
     super::hg_cache::clear_local_for_test();
     super::hg_cache::set_bulk_cap_for_test(Some(tight_cap));
     let (tight_cold, tight_was_cached) =
       w13_2_b_drive_reply_into(record, raw_req, request_room).await;
     assert!(!tight_was_cached, "{label}: tight-cap first clone is cold");
-    assert_eq!(tight_cold, cold);
+    assert_eq!(tight_cold, expected);
     let tight_used = super::hg_cache::bulk_used_bytes_for_test();
     assert!(
-      tight_used >= cold.len() && tight_used <= tight_cap,
+      (expected.len()..=tight_cap).contains(&tight_used),
       "{label}: repo near bulk_cache_cap_bytes must admit cleanly (used={tight_used}, cap={tight_cap})"
     );
+  }
+
+  /// Asserts a follow-up request under the active tight cap hits `HG_BULK_CACHE` byte-identically.
+  async fn assert_tight_cap_replays_warm(
+    label: &str,
+    record: &RepositoryRecord,
+    raw_req: &[u8],
+    request_room: u64,
+    expected: &[u8],
+  ) {
     let (tight_warm, tight_warm_cached) =
       w13_2_b_drive_reply_into(record, raw_req, request_room).await;
     assert!(
       tight_warm_cached,
       "{label}: follow-up clone under tight cap must hit HG_BULK_CACHE"
     );
-    assert_eq!(tight_warm, cold);
+    assert_eq!(tight_warm, expected);
+  }
+
+  /// Helper asserting cold streaming via `reply_into` caches tight RSS (no `1 MiB` stranded
+  /// `slabs[0]` and no `1.95x` decimal-growth bloat) and admits cleanly under a tight cap just
+  /// above payload size.
+  async fn assert_tight_cached_rss_and_cap_admission(
+    label: &str,
+    record: &RepositoryRecord,
+    raw_req: &[u8],
+    request_room: u64,
+  ) {
+    let (cold, max_slack) =
+      assert_cold_cached_rss_is_tight(label, record, raw_req, request_room).await;
+    // Tight bulk cache cap just above payload length (~108%–112%, far below 1.95x and payload+1MiB).
+    let tight_cap = cold.len().saturating_add(max_slack);
+    assert_tight_cap_admits_cold(label, record, raw_req, request_room, &cold, tight_cap).await;
+    assert_tight_cap_replays_warm(label, record, raw_req, request_room, &cold).await;
     super::hg_cache::set_bulk_cap_for_test(None);
     super::hg_cache::clear_local_for_test();
   }
