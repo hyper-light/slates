@@ -385,14 +385,11 @@ pub fn compose_chain(deltas: &[&[u8]], admission: &mut Admission) -> Result<Vec<
     [first, second] => compose_pair(first, second, admission),
     many => {
       let mut level = Vec::with_capacity(many.len().div_ceil(2));
-      let mut chunks = many.chunks_exact(2);
-      for pair in &mut chunks {
-        let [first, second] = pair else {
-          continue;
-        };
+      let (pairs, remainder) = many.as_chunks::<2>();
+      for [first, second] in pairs {
         level.push(compose_pair(first, second, admission)?);
       }
-      if let Some(tail) = chunks.remainder().first() {
+      if let Some(tail) = remainder.first() {
         level.push(copy_checked_delta(tail, admission)?);
       }
       while level.len() > 1 {
@@ -530,6 +527,17 @@ mod tests {
     }
   }
 
+  /// Asserts `compose_pair(a, b)` fails with `Refusal::OutOfOrder` or `Refusal::Undecodable`.
+  fn assert_compose_malformed(a: &[u8], b: &[u8], expect_order: bool) {
+    let mut room = Admission::new(TEST_ROOM);
+    let err = compose_pair(a, b, &mut room).expect_err("malformed delta must be refused");
+    if expect_order {
+      assert!(matches!(err, Refusal::OutOfOrder { .. }), "got {err:?}");
+    } else {
+      assert!(matches!(err, Refusal::Undecodable { .. }), "got {err:?}");
+    }
+  }
+
   /// W12-A1b hostile-input oracle: out-of-order hunks, truncated headers, negative lengths, and
   /// tight admission exhaustion must return typed `delta::Refusal` without panicking.
   #[test]
@@ -542,23 +550,10 @@ mod tests {
       .flat_map(|v| v.to_be_bytes())
       .collect::<Vec<u8>>();
 
-    let mut room = Admission::new(TEST_ROOM);
-    assert!(matches!(
-      compose_pair(&out_of_order, &valid, &mut room),
-      Err(Refusal::OutOfOrder { .. })
-    ));
-    assert!(matches!(
-      compose_pair(&valid, &out_of_order, &mut room),
-      Err(Refusal::OutOfOrder { .. })
-    ));
-    assert!(matches!(
-      compose_pair(&truncated, &valid, &mut room),
-      Err(Refusal::Undecodable { .. })
-    ));
-    assert!(matches!(
-      compose_pair(&valid, &neg_len, &mut room),
-      Err(Refusal::Undecodable { .. })
-    ));
+    assert_compose_malformed(&out_of_order, &valid, true);
+    assert_compose_malformed(&valid, &out_of_order, true);
+    assert_compose_malformed(&truncated, &valid, false);
+    assert_compose_malformed(&valid, &neg_len, false);
 
     let mut tight = Admission::new(4);
     let big = encode_delta(&[(0, 0, vec![b'z'; 64])]);
@@ -569,6 +564,8 @@ mod tests {
   }
 
   proptest! {
+    #![proptest_config(slates_test_seeds::unseeded(proptest::test_runner::Config::default()))]
+
     /// W12-A1b / Card W13-8 proptest oracle: composing any chain of 0..=16 valid random mpatch
     /// deltas (including empty, insert-only, delete-only, overlapping, and boundary hunks) matches
     /// sequential `delta::apply` byte for byte.

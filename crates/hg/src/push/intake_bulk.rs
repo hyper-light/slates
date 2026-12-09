@@ -35,26 +35,62 @@ use crate::{Admission, NULL_NODE, Node, delta, manifest, node};
 /// matching double-buffered worker credits so LPT scheduling avoids tail stragglers; R3).
 pub(super) const SUBCHAINS_PER_WORKER: usize = 2;
 
+/// Derived: SplinterDB's target fanout (`engine-structure.md §4`), sizing the deferred
+/// `BulkIndexBatch` flush ceiling to one disk-segment run (`8 * store.window()`) so consecutive
+/// small batches coalesce into multi-table `SortedRunBuilder` runs instead of sealing single-table
+/// tail runs and triggering repeated LSM compactions (R3).
+const BULK_FLUSH_FANOUT: u64 = 8;
+
+/// Opening predecessor manifest carried by one [`ManifestChainWork`] chunk, distinguishing a
+/// genuine empty manifest from a node-only anchor whose opening branch-switch delta is already
+/// pre-encoded (saving a full manifest text clone on every branch-switch chunk boundary).
+pub(super) enum ChainAnchor {
+  /// Preceding manifest node and full text bytes (linear opening or fallback delta encoding).
+  Full(Node, Vec<u8>),
+  /// Preceding manifest node id only (branch-switch or null-base opening with pre-encoded delta).
+  NodeOnly(Node),
+}
+
+impl ChainAnchor {
+  /// Preceding manifest node identifier.
+  fn node(&self) -> Node {
+    match self {
+      Self::Full(node, _) | Self::NodeOnly(node) => *node,
+    }
+  }
+
+  /// Preceding manifest bytes when retained (`None` for [`Self::NodeOnly`]).
+  fn bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Full(_, bytes) => Some(bytes.as_slice()),
+      Self::NodeOnly(_) => None,
+    }
+  }
+}
+
 /// One revision specification inside a [`ManifestChainWork`] sub-chain.
 pub(super) struct ManifestChainSpec {
   pub(super) meta: RevMeta,
   pub(super) place: Range<u64>,
   pub(super) delta: Vec<u8>,
+  pub(super) preencoded_delta: Option<Vec<u8>>,
   pub(super) is_full_text: bool,
   pub(super) base_identity: Option<[u8; 32]>,
   pub(super) based_later: bool,
   pub(super) last_on_base: bool,
   pub(super) base_rebuilt: bool,
   pub(super) keep_text: bool,
+  pub(super) retain_in_chunk: bool,
+  pub(super) drop_base_after: bool,
   pub(super) room_left: u64,
 }
 
 /// Self-contained anchor-based manifest sub-chain verified on a worker thread or remote shard
-/// using two L2-hot reusable text buffers (module docs).
+/// using two L2-hot reusable text buffers plus a tiny bounded local base map across intra-chunk
+/// branch switches (module docs).
 pub struct ManifestChainWork {
-  anchor: Option<(Node, Vec<u8>)>,
-  first_base: Option<(Node, Vec<u8>)>,
-  preencoded_first_delta: Option<Vec<u8>>,
+  anchor: Option<ChainAnchor>,
+  chunk_bases: HashMap<Node, Vec<u8>>,
   specs: Vec<ManifestChainSpec>,
   starting_chain: Option<u64>,
   window: usize,
@@ -64,9 +100,8 @@ pub struct ManifestChainWork {
 impl ManifestChainWork {
   /// Constructs one self-contained [`ManifestChainWork`] from anchor materialization.
   pub(super) fn from_composed(
-    anchor: Option<(Node, Vec<u8>)>,
-    first_base: Option<(Node, Vec<u8>)>,
-    preencoded_first_delta: Option<Vec<u8>>,
+    anchor: Option<ChainAnchor>,
+    chunk_bases: HashMap<Node, Vec<u8>>,
     specs: Vec<ManifestChainSpec>,
     starting_chain: Option<u64>,
     window: usize,
@@ -74,8 +109,7 @@ impl ManifestChainWork {
   ) -> Self {
     Self {
       anchor,
-      first_base,
-      preencoded_first_delta,
+      chunk_bases,
       specs,
       starting_chain,
       window,
@@ -149,23 +183,16 @@ pub(super) fn manifest_chain_box_overhead() -> u64 {
 }
 
 /// Pure worker function executing one [`ManifestChainWork`] sub-chain in exact revision order
-/// using two reusable text buffers.
+/// using two reusable text buffers and bounded intra-chunk base retention.
 pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDone {
   let mut items = Vec::with_capacity(work.specs.len());
   let mut prev = work.anchor;
-  let mut first_base = work.first_base;
-  let mut preencoded_first = work.preencoded_first_delta;
+  let mut chunk_bases = work.chunk_bases;
   let mut next_buf = Vec::new();
   let mut chain = work.starting_chain;
-  for (idx, spec) in work.specs.into_iter().enumerate() {
-    let base_owned = if idx == 0 { first_base.take() } else { None };
-    let preencoded = if idx == 0 {
-      preencoded_first.take()
-    } else {
-      None
-    };
-    let base_slice = resolve_chain_base(spec.meta.base, base_owned.as_ref(), prev.as_ref());
-    let Some(base_slice) = base_slice else {
+  for mut spec in work.specs {
+    let base_node = spec.meta.base;
+    let Some(base_slice) = resolve_chain_base(base_node, prev.as_ref(), &chunk_bases) else {
       return chain_fault(items, unknown_manifest_base(spec.meta));
     };
     let mut room = Admission::new(spec.room_left);
@@ -177,6 +204,11 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       };
       return chain_fault(items, err.into());
     }
+    if spec.drop_base_after {
+      chunk_bases.remove(&base_node);
+    }
+    let retain_in_chunk = spec.retain_in_chunk;
+    let preencoded = spec.preencoded_delta.take();
     let item = match verify_chain_item(
       spec,
       &next_buf,
@@ -188,10 +220,19 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       Err(fault) => return chain_fault(items, fault),
     };
     let node = item.meta.node;
+    if retain_in_chunk {
+      chunk_bases.insert(node, next_buf.clone());
+    }
     items.push(item);
-    let mut recycle = prev.take().map_or_else(Vec::new, |(_, buf)| buf);
+    let mut recycle = match prev.take() {
+      Some(ChainAnchor::Full(_, buf)) => buf,
+      Some(ChainAnchor::NodeOnly(_)) | None => Vec::new(),
+    };
     recycle.clear();
-    prev = Some((node, core::mem::replace(&mut next_buf, recycle)));
+    prev = Some(ChainAnchor::Full(
+      node,
+      core::mem::replace(&mut next_buf, recycle),
+    ));
   }
   ManifestChainDone { items, fault: None }
 }
@@ -199,20 +240,18 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
 /// Selects the base byte slice for one revision in [`verify_manifest_chain`].
 fn resolve_chain_base<'a>(
   base: Node,
-  first_base: Option<&'a (Node, Vec<u8>)>,
-  prev: Option<&'a (Node, Vec<u8>)>,
+  prev: Option<&'a ChainAnchor>,
+  chunk_bases: &'a HashMap<Node, Vec<u8>>,
 ) -> Option<&'a [u8]> {
   if base == NULL_NODE {
     return Some(&[]);
   }
-  if let Some((node, bytes)) = first_base
+  if let Some(ChainAnchor::Full(node, bytes)) = prev
     && *node == base
   {
     return Some(bytes.as_slice());
   }
-  prev
-    .filter(|(node, _)| *node == base)
-    .map(|(_, bytes)| bytes.as_slice())
+  chunk_bases.get(&base).map(Vec::as_slice)
 }
 
 /// Builds an `UnknownDeltaBase` refusal for a manifest revision.
@@ -239,7 +278,7 @@ fn chain_fault(items: Vec<ManifestChainItemDone>, fault: Refused) -> ManifestCha
 fn verify_chain_item(
   spec: ManifestChainSpec,
   text: &[u8],
-  prev: Option<&(Node, Vec<u8>)>,
+  prev: Option<&ChainAnchor>,
   preencoded: Option<Vec<u8>>,
   (chain, window): (&mut Option<u64>, usize),
 ) -> Result<ManifestChainItemDone, Refused> {
@@ -297,14 +336,15 @@ fn verify_chain_item(
 fn encode_chain_delta(
   incoming_base: Node,
   incoming_delta: Vec<u8>,
-  prev: Option<&(Node, Vec<u8>)>,
+  prev: Option<&ChainAnchor>,
   (text, preencoded): (&[u8], Option<Vec<u8>>),
   window: usize,
 ) -> (Node, Option<PrehashedBytes>) {
-  let Some((prev_node, prev_text)) = prev else {
+  let Some(prev) = prev else {
     return (incoming_base, None);
   };
-  if *prev_node == incoming_base {
+  let prev_node = prev.node();
+  if prev_node == incoming_base {
     return (
       incoming_base,
       Some(PrehashedBytes::hash_for_store(incoming_delta, window)),
@@ -312,14 +352,17 @@ fn encode_chain_delta(
   }
   if let Some(encoded) = preencoded {
     return (
-      *prev_node,
+      prev_node,
       Some(PrehashedBytes::hash_for_store(encoded, window)),
     );
   }
+  let Some(prev_text) = prev.bytes() else {
+    return (incoming_base, None);
+  };
   let mut encoded = Vec::new();
   if delta::encode_lines(prev_text, text, &mut encoded).is_ok() {
     return (
-      *prev_node,
+      prev_node,
       Some(PrehashedBytes::hash_for_store(encoded, window)),
     );
   }
@@ -395,11 +438,17 @@ impl Intake {
       None => Some(0),
       Some(_) => self
         .taker
-        .fork
-        .len(store, Log::Manifest)
-        .checked_sub(1)
-        .and_then(|rev| self.taker.fork.revision(store, Log::Manifest, rev))
-        .map(|row| row.chain),
+        .pending_last_manifest
+        .map(|(_, _, chain)| chain)
+        .or_else(|| {
+          self
+            .taker
+            .fork
+            .len(store, Log::Manifest)
+            .checked_sub(1)
+            .and_then(|rev| self.taker.fork.revision(store, Log::Manifest, rev))
+            .map(|row| row.chain)
+        }),
     };
     Some((prev, chain))
   }
@@ -484,6 +533,9 @@ impl Intake {
         identity: Some(id),
         rebuilt: false,
       });
+    }
+    if self.taker.pending_bulk.is_some() {
+      return None;
     }
     let held = IndexHeld::new(&self.taker.fork, store);
     let owned = held.manifest_text(&base)?.into_owned();
@@ -610,7 +662,7 @@ impl BulkApplyState {
       next_rev: taker.next_rev,
       logged: taker.logged,
       open_path: taker.path.clone(),
-      last_manifest: None,
+      last_manifest: taker.pending_last_manifest,
       last_changelog_text: None,
     }
   }
@@ -659,16 +711,93 @@ impl BulkApplyState {
   }
 }
 
+/// Coarse intake stage phase used to flush `pending_bulk` on stage-phase exits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkStagePhase {
+  Changelog,
+  Manifests,
+  Files,
+  Finalize,
+}
+
 impl Taker {
-  /// Commits a batch of verified [`BatchDone`] results through one [`BulkIndexBatch`]
-  /// (`SortedRunBuilder` when multi-table, single sorted tail insert when small), preserving exact
-  /// refusal precedence, admission atomicity, and `ContentStore` hold rollback on error.
+  /// Flushes any deferred [`BulkIndexBatch`] accumulated across consecutive `apply_batch` calls
+  /// into `self.fork` via [`HgIndex::flush_bulk_batch`], counting rows streamed through
+  /// `SortedRunBuilder` and clearing `pending_file_paths` / `pending_last_manifest`.
+  pub(in crate::push::intake) fn flush_pending_bulk(
+    &mut self,
+    store: &mut ContentStore,
+  ) -> Result<(), Refused> {
+    let Some(bulk) = self.pending_bulk.take() else {
+      return Ok(());
+    };
+    self.pending_file_paths.clear();
+    self.pending_last_manifest = None;
+    if bulk.is_empty() {
+      return Ok(());
+    }
+    let streamed = self
+      .fork
+      .flush_bulk_batch(store, bulk)
+      .map_err(|err| Refused::Unindexed(err.into()))?;
+    self.intaken.sorted_run_hg_rows = self.intaken.sorted_run_hg_rows.saturating_add(streamed);
+    Ok(())
+  }
+
+  /// Releases all temporary `ContentStore` holds in any buffered [`BulkIndexBatch`] on abandon.
+  pub(in crate::push::intake) fn abort_pending_bulk(&mut self, store: &mut ContentStore) {
+    self.pending_file_paths.clear();
+    self.pending_last_manifest = None;
+    if let Some(bulk) = self.pending_bulk.take() {
+      let _ = bulk.abort(store);
+    }
+  }
+
+  /// Flushes `self.pending_bulk` if `done` references a file path already buffered in
+  /// `self.pending_file_paths` (duplicate path in changegroup, distinct from the active open file).
+  fn flush_if_duplicate_pending_path(
+    &mut self,
+    store: &mut ContentStore,
+    done: &[BatchDone],
+  ) -> Result<(), Refused> {
+    if self.pending_file_paths.is_empty() {
+      return Ok(());
+    }
+    let open = self.path.as_deref();
+    let has_dup = done.iter().any(|item| match item {
+      BatchDone::FileGroup(group) => self.pending_file_paths.contains(&group.path),
+      BatchDone::FileRevChain(chain) => chain.items.first().is_some_and(|first| {
+        open != Some(first.path.as_slice()) && self.pending_file_paths.contains(&first.path)
+      }),
+      BatchDone::Changelog(_) | BatchDone::Manifest(_) => false,
+    });
+    if has_dup {
+      self.flush_pending_bulk(store)?;
+    }
+    Ok(())
+  }
+
+  /// Coarse stage discriminator used to flush `pending_bulk` on stage-phase exits.
+  fn bulk_stage_phase(&self) -> BulkStagePhase {
+    match self.stage {
+      Stage::Changelog(_) => BulkStagePhase::Changelog,
+      Stage::Manifests(_) => BulkStagePhase::Manifests,
+      Stage::Files { .. } => BulkStagePhase::Files,
+      Stage::ManifestsPresent(_) | Stage::FilesPresent | Stage::Done => BulkStagePhase::Finalize,
+    }
+  }
+
+  /// Commits a batch of verified [`BatchDone`] results through [`BulkIndexBatch`] (coalescing
+  /// across consecutive batches up to `BULK_FLUSH_FANOUT * store.window()` or a segment cut so
+  /// manifests and files stream through `SortedRunBuilder`), preserving exact refusal precedence,
+  /// admission atomicity, and `ContentStore` hold rollback on error.
   pub(super) fn apply_batch_bulk(
     &mut self,
     store: &mut ContentStore,
     admission: &mut Admission,
     done: Vec<BatchDone>,
   ) -> Result<(), Refused> {
+    self.flush_if_duplicate_pending_path(store, &done)?;
     let mut state = BulkApplyState::new(self, *admission);
     let mut deferred_err: Option<Refused> = None;
     let mut stop_resume: Option<(usize, super::FileGroupResume)> = None;
@@ -723,7 +852,8 @@ impl Taker {
         return Err(err);
       }
     }
-    self.commit_bulk_state(state, store, admission)?;
+    let force_flush = deferred_err.is_some() || stop_resume.is_some();
+    self.commit_bulk_state(state, store, admission, force_flush)?;
     if let Some((file_idx, resume)) = stop_resume {
       self.restore_file_resume(resume, file_idx, admission.left());
       return Ok(());
@@ -735,13 +865,15 @@ impl Taker {
     Ok(())
   }
 
-  /// Flushes `state.bulk` into `self.fork` atomically and then applies every deferred
-  /// [`PendingApply`] note to `self` and `*admission`.
+  /// Appends `state.bulk` into `self.pending_bulk`, applies every deferred [`PendingApply`] note,
+  /// and flushes `self.pending_bulk` into `self.fork` whenever a segment cuts, `force_flush` is
+  /// set, the stage phase exits, or encoded rows reach `BULK_FLUSH_FANOUT * store.window()`.
   fn commit_bulk_state(
     &mut self,
     state: BulkApplyState,
     store: &mut ContentStore,
     admission: &mut Admission,
+    force_flush: bool,
   ) -> Result<(), Refused> {
     let BulkApplyState {
       bulk,
@@ -749,15 +881,26 @@ impl Taker {
       admission: next_admission,
       batch_identities,
       staged_awaited,
+      last_manifest,
       last_changelog_text,
       ..
     } = state;
+    let phase_before = self.bulk_stage_phase();
     if !bulk.is_empty() {
-      let streamed = self
-        .fork
-        .flush_bulk_batch(store, bulk)
-        .map_err(|err| Refused::Unindexed(err.into()))?;
-      self.intaken.sorted_run_hg_rows = self.intaken.sorted_run_hg_rows.saturating_add(streamed);
+      match self.pending_bulk.as_mut() {
+        Some(existing) => existing.extend_from(bulk),
+        None => self.pending_bulk = Some(bulk),
+      }
+    }
+    if last_manifest.is_some() {
+      self.pending_last_manifest = last_manifest;
+    }
+    for note in &notes {
+      if let PendingApply::FileRev { path, .. } = note
+        && !self.pending_file_paths.contains(path)
+      {
+        self.pending_file_paths.insert(path.clone());
+      }
     }
     *admission = next_admission;
     self.awaited.merge_from(staged_awaited);
@@ -771,6 +914,18 @@ impl Taker {
     }
     if !batch_identities.is_empty() {
       self.last_batch_identities = batch_identities;
+    }
+    let flush_threshold = to_u64(store.window()).saturating_mul(BULK_FLUSH_FANOUT);
+    let segment_ready = self
+      .cutting
+      .as_ref()
+      .is_some_and(|cutting| !cutting.ready.is_empty());
+    let over_threshold = self
+      .pending_bulk
+      .as_ref()
+      .is_some_and(|pending| pending.encoded_bytes() >= flush_threshold);
+    if force_flush || segment_ready || over_threshold || self.bulk_stage_phase() != phase_before {
+      self.flush_pending_bulk(store)?;
     }
     Ok(())
   }

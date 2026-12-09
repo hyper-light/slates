@@ -23,7 +23,7 @@ use super::super::super::compose;
 use super::super::super::verify::{LogOf, Unverified};
 use super::super::{Intake, Refused, audit};
 use super::bulk::{
-  ManifestChainSpec, ManifestChainWork, SUBCHAINS_PER_WORKER, advance_prep_chain,
+  ChainAnchor, ManifestChainSpec, ManifestChainWork, SUBCHAINS_PER_WORKER, advance_prep_chain,
   manifest_chain_box_overhead, manifest_chain_spec_overhead,
 };
 use super::{
@@ -360,6 +360,7 @@ pub struct ManifestComposePlan {
   log_len: usize,
   window: usize,
   max_bytes: u64,
+  max_per_chunk: usize,
   initial_prev: Option<(Node, Vec<u8>)>,
   initial_chain: Option<u64>,
   external_bases: HashMap<Node, ExternalBase>,
@@ -405,7 +406,8 @@ fn resolve_plan_base<'a>(
   external.get(&base).map(|ext| ext.bytes.as_slice())
 }
 
-/// Computes target sub-chain count balancing worker saturation against anchor memory (`max_bytes / 2`).
+/// Computes target sub-chain count balancing worker saturation against anchor memory
+/// (`max_bytes / ANCHOR_BUDGET_DIVISOR`).
 fn target_subchain_count(
   rev_count: usize,
   workers: usize,
@@ -458,8 +460,8 @@ impl ManifestComposePlan {
     tasks
   }
 
-  /// Materializes opening anchors for each manifest sub-chain using the pre-composed anchor deltas
-  /// (`O(subchains)` calls to `delta::apply_into` instead of `O(total_revs)`).
+  /// Materializes opening anchors for each linear run using pre-composed anchor deltas and packs
+  /// consecutive runs into `~target_chains` self-contained [`ManifestChainWork`] worker chunks.
   fn materialize(
     self,
     done: Vec<ComposeDone>,
@@ -470,26 +472,44 @@ impl ManifestComposePlan {
       composed_by_idx.insert(item.index, item.composed);
     }
     let mut state = ManifestMatState::new(self.initial_prev, self.initial_chain);
-    let mut works = Vec::with_capacity(self.subchains.len());
+    let mut chunk = ManifestChunkAcc::new(state.cur_chain);
+    let mut works: Vec<ManifestChainWork> = Vec::new();
     let mut applied_revs: usize = 0;
     let mut applied_seen: Vec<Node> = Vec::with_capacity(self.all_seen.len());
     for (idx, sub) in self.subchains.into_iter().enumerate() {
       let composed = composed_by_idx.remove(&idx);
-      let Some(work) = materialize_one_manifest_subchain(
+      if append_manifest_subchain(
+        &mut chunk,
         sub,
         composed,
         &mut state,
-        &self.external_bases,
-        &self.intra_bases,
-        (self.window, self.max_bytes),
-      ) else {
+        (&self.external_bases, &self.intra_bases),
+        self.max_bytes,
+      )
+      .is_none()
+      {
         break;
-      };
-      applied_revs = applied_revs.saturating_add(work.spec_len());
-      for node in work.spec_nodes() {
-        applied_seen.push(node);
       }
-      works.push(work);
+      if chunk.specs.len() >= self.max_per_chunk {
+        flush_manifest_chunk(
+          &mut chunk,
+          &mut works,
+          &mut applied_revs,
+          &mut applied_seen,
+          self.window,
+          state.cur_chain,
+        );
+      }
+    }
+    if !chunk.specs.is_empty() {
+      flush_manifest_chunk(
+        &mut chunk,
+        &mut works,
+        &mut applied_revs,
+        &mut applied_seen,
+        self.window,
+        state.cur_chain,
+      );
     }
     if applied_revs < MIN_BATCH_ITEMS {
       return None;
@@ -521,7 +541,120 @@ impl ManifestComposePlan {
   }
 }
 
-/// Mutable state threaded sequentially across the `~17..34` manifest sub-chain anchor applies.
+/// Accumulates consecutive materialized linear manifest runs into one worker [`ManifestChainWork`]
+/// chunk so intra-chunk branch switches reuse local worker memory instead of duplicating opening
+/// anchors per switch.
+struct ManifestChunkAcc {
+  anchor: Option<ChainAnchor>,
+  chunk_bases: HashMap<Node, Vec<u8>>,
+  chunk_defined: HashMap<Node, usize>,
+  last_base_user: HashMap<Node, usize>,
+  specs: Vec<ManifestChainSpec>,
+  starting_chain: Option<u64>,
+  weight: u64,
+}
+
+impl ManifestChunkAcc {
+  fn new(starting_chain: Option<u64>) -> Self {
+    Self {
+      anchor: None,
+      chunk_bases: HashMap::new(),
+      chunk_defined: HashMap::new(),
+      last_base_user: HashMap::new(),
+      specs: Vec::new(),
+      starting_chain,
+      weight: 0,
+    }
+  }
+
+  /// Sets the chunk's opening predecessor anchor (node-only when `node_only` is true so branch
+  /// switches with a pre-encoded delta skip cloning the preceding full manifest).
+  fn set_opening_anchor(&mut self, prev: Option<&(Node, Vec<u8>)>, node_only: bool) {
+    self.anchor = prev.map(|(node, bytes)| {
+      if node_only {
+        ChainAnchor::NodeOnly(*node)
+      } else {
+        ChainAnchor::Full(*node, bytes.clone())
+      }
+    });
+  }
+
+  /// Ensures `base` for the next pushed spec (at `spec_idx = self.specs.len()`) is reachable on
+  /// the worker either via `prev`, intra-chunk retention, or `chunk_bases`.
+  fn ensure_first_base(
+    &mut self,
+    base: Node,
+    prev_before: Option<Node>,
+    chunk_was_empty: bool,
+    state: &ManifestMatState,
+    external_bases: &HashMap<Node, ExternalBase>,
+  ) -> Option<()> {
+    if base == NULL_NODE {
+      return Some(());
+    }
+    if chunk_was_empty && prev_before == Some(base) {
+      return Some(());
+    }
+    if !chunk_was_empty && self.specs.last().is_some_and(|s| s.meta.node == base) {
+      return Some(());
+    }
+    let user_idx = self.specs.len();
+    if let Some(&def_idx) = self.chunk_defined.get(&base) {
+      if let Some(def_spec) = self.specs.get_mut(def_idx) {
+        def_spec.retain_in_chunk = true;
+      }
+      self.last_base_user.insert(base, user_idx);
+      return Some(());
+    }
+    if let std::collections::hash_map::Entry::Vacant(slot) = self.chunk_bases.entry(base) {
+      let bytes = resolve_plan_base(
+        base,
+        state.prev.as_ref(),
+        &state.batch_anchors,
+        external_bases,
+      )?;
+      slot.insert(bytes.to_vec());
+    }
+    self.last_base_user.insert(base, user_idx);
+    Some(())
+  }
+
+  /// Finalizes `drop_base_after` markers and builds one self-contained [`ManifestChainWork`].
+  fn finish(mut self, window: usize) -> ManifestChainWork {
+    for &user_idx in self.last_base_user.values() {
+      if let Some(spec) = self.specs.get_mut(user_idx) {
+        spec.drop_base_after = true;
+      }
+    }
+    ManifestChainWork::from_composed(
+      self.anchor,
+      self.chunk_bases,
+      self.specs,
+      self.starting_chain,
+      window,
+      self.weight,
+    )
+  }
+}
+
+/// Seals the active [`ManifestChunkAcc`] into `works` and resets it for the next worker chunk.
+fn flush_manifest_chunk(
+  chunk: &mut ManifestChunkAcc,
+  works: &mut Vec<ManifestChainWork>,
+  applied_revs: &mut usize,
+  applied_seen: &mut Vec<Node>,
+  window: usize,
+  next_chain: Option<u64>,
+) {
+  let sealed = core::mem::replace(chunk, ManifestChunkAcc::new(next_chain)).finish(window);
+  *applied_revs = applied_revs.saturating_add(sealed.spec_len());
+  for node in sealed.spec_nodes() {
+    applied_seen.push(node);
+  }
+  works.push(sealed);
+}
+
+/// Mutable state threaded sequentially across the linear manifest run anchor applies.
 struct ManifestMatState {
   prev: Option<(Node, Vec<u8>)>,
   cur_chain: Option<u64>,
@@ -543,12 +676,12 @@ impl ManifestMatState {
     }
   }
 
-  /// Stores `node`'s anchor text in `batch_anchors` (when referenced inside this batch) and
-  /// `cursor_bases` (when `based_later` and within `max_bytes`).
+  /// Stores `node`'s anchor text in `batch_anchors` (when referenced later inside this batch) and
+  /// `cursor_bases` (only when `keep_after_batch` is true and within `max_bytes`).
   fn record_end_anchor(
     &mut self,
     node: Node,
-    based_later: bool,
+    keep_after_batch: bool,
     intra_bases: &HashSet<Node>,
     max_bytes: u64,
   ) {
@@ -559,31 +692,27 @@ impl ManifestMatState {
       self.batch_anchors.insert(node, text.clone());
     }
     let text_u64 = to_u64(text.len());
-    if based_later && self.cursor_bases_bytes.saturating_add(text_u64) <= max_bytes {
+    if keep_after_batch && self.cursor_bases_bytes.saturating_add(text_u64) <= max_bytes {
       self.cursor_bases_bytes = self.cursor_bases_bytes.saturating_add(text_u64);
       self.cursor_bases.insert(node, text.clone());
     }
   }
 }
 
-/// Applies one composite anchor delta (and pre-encodes any branch-switch `encode_lines` delta so
-/// `cur_chain` stays 100% exact) to build one self-contained [`ManifestChainWork`].
-fn materialize_one_manifest_subchain(
+/// Applies one linear manifest run's composite anchor delta (and pre-encodes any branch-switch
+/// `encode_lines` delta so `cur_chain` stays 100% exact) and appends its specs onto `chunk`.
+fn append_manifest_subchain(
+  chunk: &mut ManifestChunkAcc,
   sub: RawManifestSubchain,
   composed: Option<Result<Vec<u8>, delta::Refusal>>,
   state: &mut ManifestMatState,
-  external_bases: &HashMap<Node, ExternalBase>,
-  intra_bases: &HashSet<Node>,
-  (window, max_bytes): (usize, u64),
-) -> Option<ManifestChainWork> {
+  (external_bases, intra_bases): (&HashMap<Node, ExternalBase>, &HashSet<Node>),
+  max_bytes: u64,
+) -> Option<()> {
   let first = sub.specs.first()?;
   let first_base_node = first.spec.meta.base;
-  let starting_chain = state.cur_chain;
-  let anchor = state.prev.clone();
-  let needs_reencode = state
-    .prev
-    .as_ref()
-    .is_some_and(|(prev_node, _)| *prev_node != first_base_node);
+  let prev_before = state.prev.as_ref().map(|(node, _)| *node);
+  let needs_reencode = prev_before.is_some_and(|prev_node| prev_node != first_base_node);
   let first_base_owned = if sub.is_branch_switch {
     let base_bytes = resolve_plan_base(
       first_base_node,
@@ -595,19 +724,36 @@ fn materialize_one_manifest_subchain(
   } else {
     None
   };
-  let (preencoded_first_delta, end_text) = compute_manifest_subchain_end(
+  let SubchainEnd {
+    preencoded: preencoded_first_delta,
+    end_text,
+  } = compute_manifest_subchain_end(
     &sub,
     composed,
     state,
     (needs_reencode, first_base_owned.as_ref()),
     external_bases,
   )?;
+  let chunk_was_empty = chunk.specs.is_empty();
+  if chunk_was_empty {
+    let node_only = needs_reencode && preencoded_first_delta.is_some();
+    chunk.set_opening_anchor(state.prev.as_ref(), node_only);
+  }
+  chunk.ensure_first_base(
+    first_base_node,
+    prev_before,
+    chunk_was_empty,
+    state,
+    external_bases,
+  )?;
   let first_encoded_len = preencoded_first_delta
     .as_ref()
     .map(|bytes| to_u64(bytes.len()));
-  let mut weight: u64 = 0;
   let mut has_prev = state.prev.is_some();
-  for (i, item) in sub.specs.iter().enumerate() {
+  let mut preencoded_slot = preencoded_first_delta;
+  let mut last_node = first.spec.meta.node;
+  let mut last_keep_text = first.spec.keep_text;
+  for (i, mut item) in sub.specs.into_iter().enumerate() {
     let matches_prev = i > 0 || !needs_reencode;
     let delta_len = if i == 0 && needs_reencode {
       first_encoded_len.unwrap_or(to_u64(item.spec.delta.len()))
@@ -623,30 +769,36 @@ fn materialize_one_manifest_subchain(
       item.text_len,
     );
     has_prev = true;
-    weight = weight
+    chunk.weight = chunk
+      .weight
       .saturating_add(item.text_len)
       .saturating_add(to_u64(item.spec.delta.len()));
+    if i == 0 {
+      item.spec.preencoded_delta = preencoded_slot.take();
+    }
+    if item.spec.last_on_base {
+      state.batch_anchors.remove(&item.spec.meta.base);
+    }
+    last_node = item.spec.meta.node;
+    last_keep_text = item.spec.keep_text;
+    let spec_idx = chunk.specs.len();
+    chunk.chunk_defined.insert(last_node, spec_idx);
+    chunk.specs.push(item.spec);
   }
-  let last_meta = sub.specs.last()?;
-  let last_node = last_meta.spec.meta.node;
-  let last_based_later = last_meta.spec.based_later;
   if let Some(end_bytes) = end_text {
     state.prev = Some((last_node, end_bytes));
-    state.record_end_anchor(last_node, last_based_later, intra_bases, max_bytes);
+    state.record_end_anchor(last_node, last_keep_text, intra_bases, max_bytes);
   }
-  let specs = sub.specs.into_iter().map(|s| s.spec).collect();
-  Some(ManifestChainWork::from_composed(
-    anchor,
-    first_base_owned,
-    preencoded_first_delta,
-    specs,
-    starting_chain,
-    window,
-    weight,
-  ))
+  Some(())
 }
 
-/// Computes `(preencoded_first_delta, end_text)` for one manifest sub-chain using at most 1–2
+/// Result of materializing one manifest sub-chain's opening branch-switch delta and end anchor.
+struct SubchainEnd {
+  preencoded: Option<Vec<u8>>,
+  end_text: Option<Vec<u8>>,
+}
+
+/// Computes `preencoded` and `end_text` for one manifest sub-chain using at most 1–2
 /// `delta::apply_into` calls (1 for linear sub-chains, 1–2 for branch-switch or mid-history
 /// full-text sub-chains).
 fn compute_manifest_subchain_end(
@@ -655,7 +807,7 @@ fn compute_manifest_subchain_end(
   state: &mut ManifestMatState,
   (needs_reencode, first_base_owned): (bool, Option<&(Node, Vec<u8>)>),
   external_bases: &HashMap<Node, ExternalBase>,
-) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+) -> Option<SubchainEnd> {
   let first = sub.specs.first()?;
   if needs_reencode {
     let first_base_bytes: &[u8] = match first_base_owned {
@@ -681,10 +833,16 @@ fn compute_manifest_subchain_end(
       None
     };
     if !sub.end_needed {
-      return Some((preencoded, None));
+      return Some(SubchainEnd {
+        preencoded,
+        end_text: None,
+      });
     }
     if sub.specs.len() == 1 {
-      return Some((preencoded, Some(first_text)));
+      return Some(SubchainEnd {
+        preencoded,
+        end_text: Some(first_text),
+      });
     }
     let tail_delta = resolve_subchain_delta(&sub.specs, 1, composed)?;
     let mut tail_room = Admission::new(sub.room_left);
@@ -696,10 +854,16 @@ fn compute_manifest_subchain_end(
       &mut tail_room,
     )
     .ok()?;
-    return Some((preencoded, Some(core::mem::take(&mut state.scratch))));
+    return Some(SubchainEnd {
+      preencoded,
+      end_text: Some(core::mem::take(&mut state.scratch)),
+    });
   }
   if !sub.end_needed {
-    return Some((None, None));
+    return Some(SubchainEnd {
+      preencoded: None,
+      end_text: None,
+    });
   }
   let base_slice = resolve_plan_base(
     first.spec.meta.base,
@@ -717,7 +881,10 @@ fn compute_manifest_subchain_end(
     &mut room,
   )
   .ok()?;
-  Some((None, Some(core::mem::take(&mut state.scratch))))
+  Some(SubchainEnd {
+    preencoded: None,
+    end_text: Some(core::mem::take(&mut state.scratch)),
+  })
 }
 
 /// Resolves the composite delta for `specs[start_idx..]`: single raw delta when length 1, or the
@@ -745,8 +912,11 @@ struct ManifestScanAcc {
   cur_len: u64,
   cur_chain_est: u64,
   max_text_len: u64,
-  delta_and_retained_mem: u64,
-  branch_splits: usize,
+  delta_and_reset_mem: u64,
+  live_later_bases: HashMap<Node, (usize, u64)>,
+  live_later_mem: u64,
+  peak_live_later_mem: u64,
+  external_bases_mem: u64,
   batch_seen: BTreeSet<Node>,
   batch_lens: HashMap<Node, u64>,
   intra_bases: HashSet<Node>,
@@ -766,8 +936,11 @@ impl ManifestScanAcc {
       cur_len,
       cur_chain_est: initial_chain.unwrap_or(0),
       max_text_len: cur_len,
-      delta_and_retained_mem: 0,
-      branch_splits: 0,
+      delta_and_reset_mem: 0,
+      live_later_bases: HashMap::new(),
+      live_later_mem: 0,
+      peak_live_later_mem: 0,
+      external_bases_mem: 0,
       batch_seen: BTreeSet::new(),
       batch_lens: HashMap::new(),
       intra_bases: HashSet::new(),
@@ -777,16 +950,34 @@ impl ManifestScanAcc {
     }
   }
 
-  /// Conservative total memory estimate for this scanned batch across mandatory anchors (opening
-  /// anchor plus mid-batch branch switches), deltas, resets, and `based_later` retained texts.
-  fn projected_memory(&self, added: u64, next_max_text: u64, _workers: usize) -> u64 {
-    let mandatory_anchors = self.branch_splits.saturating_add(1);
-    let anchor_mem = to_u64(mandatory_anchors)
-      .saturating_mul(next_max_text.saturating_add(manifest_chain_box_overhead()));
+  /// Working-set memory estimate (bytes) across deltas, delta-chain resets, peak simultaneously
+  /// live intra-batch bases, distinct external bases, and worker chunk anchors bounded by
+  /// `target_subchain_count` (R3: no per-branch-switch full-text over-charging).
+  fn projected_memory(
+    &self,
+    (added_delta_reset, next_peak_live, added_ext): (u64, u64, u64),
+    next_max_text: u64,
+    (workers, max_bytes): (usize, u64),
+  ) -> u64 {
+    let next_count = self.scanned.len().saturating_add(1);
+    let chunks = target_subchain_count(next_count, workers, next_max_text, max_bytes);
+    let anchor_mem =
+      to_u64(chunks).saturating_mul(next_max_text.saturating_add(manifest_chain_box_overhead()));
     self
-      .delta_and_retained_mem
-      .saturating_add(added)
+      .delta_and_reset_mem
+      .saturating_add(added_delta_reset)
+      .saturating_add(next_peak_live)
+      .saturating_add(self.external_bases_mem)
+      .saturating_add(added_ext)
       .saturating_add(anchor_mem)
+  }
+
+  /// Fixed non-anchor working-set bytes already accounted for in `self`.
+  fn fixed_mem(&self) -> u64 {
+    self
+      .delta_and_reset_mem
+      .saturating_add(self.peak_live_later_mem)
+      .saturating_add(self.external_bases_mem)
   }
 }
 
@@ -822,17 +1013,25 @@ impl Intake {
       return None;
     }
     let has_more = at < self.frame.0.manifests.len();
-    let anchor_headroom = max_bytes.saturating_sub(acc.delta_and_retained_mem);
+    let anchor_headroom = max_bytes.saturating_sub(acc.fixed_mem());
+    let target_chains = target_subchain_count(
+      acc.scanned.len(),
+      workers,
+      acc.max_text_len,
+      anchor_headroom,
+    );
+    let max_per_chunk = acc.scanned.len().div_ceil(target_chains).max(1);
     let subchains = partition_manifest_subchains(
       acc.scanned,
       &acc.intra_bases,
-      (workers, acc.max_text_len, anchor_headroom, has_more),
+      (target_chains, max_per_chunk, has_more),
     );
     Some(ManifestComposePlan {
       start,
       log_len: self.frame.0.manifests.len(),
       window: store.window(),
       max_bytes,
+      max_per_chunk,
       initial_prev,
       initial_chain,
       external_bases: acc.external_bases,
@@ -858,41 +1057,73 @@ impl Intake {
     if !self.can_batch_manifest(&revision, &acc.batch_seen, extra, store) {
       return false;
     }
-    let Some((base_len, base_identity, base_rebuilt, is_branch_switch, intra_base)) =
-      self.resolve_manifest_scan_base(&revision, acc, extra, store)
-    else {
+    let Some(resolved) = self.resolve_manifest_scan_base(&revision, acc, extra, store) else {
       return false;
     };
-    let Ok(text_len) = delta::patched_len(base_len, revision.data) else {
+    let Ok(text_len) = delta::patched_len(resolved.base_len, revision.data) else {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     };
     if text_len > max_item_bytes || text_len > admission.left() {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     }
     let Some(place) = whole_place(revision.base, revision.data, place) else {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     };
     let based_later = self.frame.based_later(&self.frame.0.manifests, at);
+    let last_on_base = self.frame.last_on_base(&self.frame.0.manifests, at);
     let delta_u64 = to_u64(revision.data.len());
     let next_chain_est = acc.cur_chain_est.saturating_add(delta_u64);
     let is_reset = acc.prev_node.is_none() || next_chain_est > text_len;
-    let added = delta_u64
+    let added_delta_reset = delta_u64
       .saturating_mul(2)
       .saturating_add(manifest_chain_spec_overhead())
-      .saturating_add(if based_later { text_len } else { 0 })
-      .saturating_add(if is_reset { text_len } else { 0 })
-      .saturating_add(if is_branch_switch { base_len } else { 0 });
+      .saturating_add(if is_reset { text_len } else { 0 });
+    let freed_later = if last_on_base {
+      acc
+        .live_later_bases
+        .get(&revision.base)
+        .map_or(0, |&(_, len)| len)
+    } else {
+      0
+    };
+    let next_live_mem = acc
+      .live_later_mem
+      .saturating_sub(freed_later)
+      .saturating_add(if based_later { text_len } else { 0 });
+    let next_peak_live = acc.peak_live_later_mem.max(next_live_mem);
     let next_max_text = acc.max_text_len.max(text_len);
-    if !acc.scanned.is_empty() && acc.projected_memory(added, next_max_text, workers) > max_bytes {
+    if !acc.scanned.is_empty()
+      && acc.projected_memory(
+        (added_delta_reset, next_peak_live, resolved.added_ext),
+        next_max_text,
+        (workers, max_bytes),
+      ) > max_bytes
+    {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     }
-    if let Some(node) = intra_base {
+    if let Some(node) = resolved.intra_base {
       acc.intra_bases.insert(node);
     }
-    if !acc.scanned.is_empty() && (is_branch_switch || revision.base == NULL_NODE) {
-      acc.branch_splits = acc.branch_splits.saturating_add(1);
+    if last_on_base
+      && let Some((earlier_idx, earlier_len)) = acc.live_later_bases.remove(&revision.base)
+    {
+      if let Some(earlier) = acc.scanned.get_mut(earlier_idx) {
+        earlier.spec.keep_text = false;
+      }
+      acc.live_later_mem = acc.live_later_mem.saturating_sub(earlier_len);
     }
-    acc.delta_and_retained_mem = acc.delta_and_retained_mem.saturating_add(added);
+    if based_later {
+      let idx = acc.scanned.len();
+      acc.live_later_bases.insert(revision.node, (idx, text_len));
+      acc.live_later_mem = acc.live_later_mem.saturating_add(text_len);
+      acc.peak_live_later_mem = acc.peak_live_later_mem.max(acc.live_later_mem);
+    }
+    acc.delta_and_reset_mem = acc.delta_and_reset_mem.saturating_add(added_delta_reset);
+    acc.external_bases_mem = acc.external_bases_mem.saturating_add(resolved.added_ext);
     acc.max_text_len = next_max_text;
     acc.cur_chain_est = if is_reset { 0 } else { next_chain_est };
     acc.cur_len = text_len;
@@ -905,16 +1136,19 @@ impl Intake {
         meta: rev_meta(&revision),
         place,
         delta: revision.data.to_vec(),
+        preencoded_delta: None,
         is_full_text: revision.is_full_text(),
-        base_identity,
+        base_identity: resolved.base_identity,
         based_later,
-        last_on_base: self.frame.last_on_base(&self.frame.0.manifests, at),
-        base_rebuilt,
+        last_on_base,
+        base_rebuilt: resolved.base_rebuilt,
         keep_text: based_later,
+        retain_in_chunk: false,
+        drop_base_after: false,
         room_left: admission.left(),
       },
       text_len,
-      is_branch_switch,
+      is_branch_switch: resolved.is_branch_switch,
     });
     true
   }
@@ -927,9 +1161,9 @@ impl Intake {
     acc: &mut ManifestScanAcc,
     extra: Option<&LinearBatchCursor>,
     store: &ContentStore,
-  ) -> Option<(u64, Option<[u8; 32]>, bool, bool, Option<Node>)> {
+  ) -> Option<ResolvedScanBase> {
     if revision.base == NULL_NODE {
-      return Some((0, None, false, false, None));
+      return Some(ResolvedScanBase::null());
     }
     if acc.prev_node == Some(revision.base) {
       let id = self
@@ -937,19 +1171,34 @@ impl Intake {
         .last_identity
         .filter(|(n, _)| *n == revision.base && extra.is_none() && acc.batch_seen.is_empty())
         .map(|(_, id)| id);
-      return Some((acc.cur_len, id, false, false, None));
+      return Some(ResolvedScanBase {
+        base_len: acc.cur_len,
+        base_identity: id,
+        base_rebuilt: false,
+        is_branch_switch: false,
+        intra_base: None,
+        added_ext: 0,
+      });
     }
     if let Some(&len) = acc.batch_lens.get(&revision.base) {
-      return Some((len, None, false, true, Some(revision.base)));
+      return Some(ResolvedScanBase {
+        base_len: len,
+        base_identity: None,
+        base_rebuilt: false,
+        is_branch_switch: true,
+        intra_base: Some(revision.base),
+        added_ext: 0,
+      });
     }
     if let Some(ext) = acc.external_bases.get(&revision.base) {
-      return Some((
-        to_u64(ext.bytes.len()),
-        ext.identity,
-        ext.rebuilt,
-        true,
-        None,
-      ));
+      return Some(ResolvedScanBase {
+        base_len: to_u64(ext.bytes.len()),
+        base_identity: ext.identity,
+        base_rebuilt: ext.rebuilt,
+        is_branch_switch: true,
+        intra_base: None,
+        added_ext: 0,
+      });
     }
     let ext = self.lookup_external_manifest_base(revision.base, extra, store)?;
     let len = to_u64(ext.bytes.len());
@@ -963,28 +1212,67 @@ impl Intake {
         rebuilt,
       },
     );
-    Some((len, identity, rebuilt, true, None))
+    Some(ResolvedScanBase {
+      base_len: len,
+      base_identity: identity,
+      base_rebuilt: rebuilt,
+      is_branch_switch: true,
+      intra_base: None,
+      added_ext: len,
+    })
   }
 }
 
-/// Partitions scanned manifests into strictly linear sub-chains split before branch switches /
-/// full texts and after intra-batch base targets.
+/// Resolved delta-base metadata returned by [`Intake::resolve_manifest_scan_base`] and
+/// [`Intake::resolve_filerev_scan_base`].
+struct ResolvedScanBase {
+  base_len: u64,
+  base_identity: Option<[u8; 32]>,
+  base_rebuilt: bool,
+  is_branch_switch: bool,
+  intra_base: Option<Node>,
+  added_ext: u64,
+}
+
+impl ResolvedScanBase {
+  fn null() -> Self {
+    Self {
+      base_len: 0,
+      base_identity: None,
+      base_rebuilt: false,
+      is_branch_switch: false,
+      intra_base: None,
+      added_ext: 0,
+    }
+  }
+}
+
+impl ManifestScanAcc {
+  /// Removes a newly inserted external base if the candidate manifest step was rejected.
+  fn rollback_new_external(&mut self, base: Node, inserted: bool) {
+    if inserted {
+      self.external_bases.remove(&base);
+    }
+  }
+}
+
+/// Partitions scanned manifests into strictly linear compose runs split before branch switches /
+/// full texts, at worker chunk cadence, and after intra-batch or cross-batch retained base targets.
 fn partition_manifest_subchains(
   scanned: Vec<ScannedManifest>,
   intra_bases: &HashSet<Node>,
-  (workers, max_text_len, max_bytes, has_more): (usize, u64, u64, bool),
+  (target_chains, max_per_chunk, has_more): (usize, usize, bool),
 ) -> Vec<RawManifestSubchain> {
-  let target_chains = target_subchain_count(scanned.len(), workers, max_text_len, max_bytes);
-  let max_per_chain = scanned.len().div_ceil(target_chains).max(1);
   let mut subchains: Vec<RawManifestSubchain> = Vec::with_capacity(target_chains);
   let mut cur: Vec<ScannedManifest> = Vec::new();
   for item in scanned {
     let force_new = !cur.is_empty()
-      && (item.is_branch_switch || item.spec.meta.base == NULL_NODE || cur.len() >= max_per_chain);
+      && (item.is_branch_switch || item.spec.meta.base == NULL_NODE || cur.len() >= max_per_chunk);
     if force_new {
       push_manifest_subchain(&mut subchains, core::mem::take(&mut cur));
     }
-    let close_after = intra_bases.contains(&item.spec.meta.node);
+    let close_after =
+      intra_bases.contains(&item.spec.meta.node) || (has_more && item.spec.keep_text);
     cur.push(item);
     if close_after {
       push_manifest_subchain(&mut subchains, core::mem::take(&mut cur));
@@ -998,7 +1286,7 @@ fn partition_manifest_subchains(
     let last = sub.specs.last();
     let is_last_chain = idx.saturating_add(1) == total;
     let last_needed_for_later = last
-      .is_some_and(|s| intra_bases.contains(&s.spec.meta.node) || (has_more && s.spec.based_later));
+      .is_some_and(|s| intra_bases.contains(&s.spec.meta.node) || (has_more && s.spec.keep_text));
     sub.end_needed = !is_last_chain || has_more || last_needed_for_later;
   }
   subchains
@@ -1078,11 +1366,7 @@ impl FileRevComposePlan {
     for item in done {
       composed_by_idx.insert(item.index, item.composed);
     }
-    let mut prev = self.initial_prev;
-    let mut batch_anchors: HashMap<Node, Vec<u8>> = HashMap::new();
-    let mut cursor_bases: BTreeMap<Node, Vec<u8>> = BTreeMap::new();
-    let mut cursor_bases_bytes: u64 = 0;
-    let mut scratch = Vec::new();
+    let mut state = FileRevMatState::new(self.initial_prev);
     let mut works: Vec<FileRevChainWork> = Vec::with_capacity(self.subchains.len());
     let mut applied_revs: usize = 0;
     let mut applied_seen: Vec<Node> = Vec::new();
@@ -1092,13 +1376,7 @@ impl FileRevComposePlan {
         (self.file_idx, &self.path, self.window, self.max_bytes),
         sub,
         composed,
-        (
-          &mut prev,
-          &mut batch_anchors,
-          &mut cursor_bases,
-          &mut cursor_bases_bytes,
-          &mut scratch,
-        ),
+        &mut state,
         (&self.external_bases, &self.intra_bases),
       ) else {
         break;
@@ -1125,13 +1403,18 @@ impl FileRevComposePlan {
       seen_map.insert(node, i);
     }
     let next_cursor = if more_in_file {
-      make_linear_cursor(next_at, self.total_file_revs, prev, cursor_bases, &seen_map).map(
-        |cursor| NextBatchCursor::FileRevs {
-          file_idx: self.file_idx,
-          path: self.path,
-          cursor,
-        },
+      make_linear_cursor(
+        next_at,
+        self.total_file_revs,
+        state.prev,
+        state.cursor_bases,
+        &seen_map,
       )
+      .map(|cursor| NextBatchCursor::FileRevs {
+        file_idx: self.file_idx,
+        path: self.path,
+        cursor,
+      })
     } else {
       let next_file = self.file_idx.saturating_add(1);
       (next_file < self.files_len).then(|| NextBatchCursor::FileGroups {
@@ -1147,18 +1430,97 @@ impl FileRevComposePlan {
   }
 }
 
+/// Mutable state threaded sequentially across file-revision sub-chain anchor materialization.
+struct FileRevMatState {
+  prev: Option<(Node, Vec<u8>)>,
+  batch_anchors: HashMap<Node, Vec<u8>>,
+  cursor_bases: BTreeMap<Node, Vec<u8>>,
+  cursor_bases_bytes: u64,
+  scratch: Vec<u8>,
+}
+
+impl FileRevMatState {
+  fn new(prev: Option<(Node, Vec<u8>)>) -> Self {
+    Self {
+      prev,
+      batch_anchors: HashMap::new(),
+      cursor_bases: BTreeMap::new(),
+      cursor_bases_bytes: 0,
+      scratch: Vec::new(),
+    }
+  }
+
+  /// Records a materialized sub-chain end anchor in `batch_anchors`, `cursor_bases`, and `prev`.
+  fn record_end(
+    &mut self,
+    last_node: Node,
+    based_later: bool,
+    end_bytes: Vec<u8>,
+    intra_bases: &HashSet<Node>,
+    max_bytes: u64,
+  ) {
+    if intra_bases.contains(&last_node) {
+      self.batch_anchors.insert(last_node, end_bytes.clone());
+    }
+    let len_u64 = to_u64(end_bytes.len());
+    if based_later && self.cursor_bases_bytes.saturating_add(len_u64) <= max_bytes {
+      self.cursor_bases_bytes = self.cursor_bases_bytes.saturating_add(len_u64);
+      self.cursor_bases.insert(last_node, end_bytes.clone());
+    }
+    self.prev = Some((last_node, end_bytes));
+  }
+}
+
+/// Applies `sub`'s composite anchor delta into `state` when `sub.end_needed` is true.
+fn apply_filerev_subchain_end(
+  sub: &RawFileRevSubchain,
+  composed: Option<Result<Vec<u8>, delta::Refusal>>,
+  first_base_owned: Option<&(Node, Vec<u8>)>,
+  state: &mut FileRevMatState,
+  (external_bases, intra_bases, max_bytes): (&HashMap<Node, ExternalBase>, &HashSet<Node>, u64),
+) -> Option<()> {
+  let first = sub.specs.first()?;
+  let base_slice = match first_base_owned {
+    Some((_, bytes)) => bytes.as_slice(),
+    None => resolve_plan_base(
+      first.spec.meta.base,
+      state.prev.as_ref(),
+      &state.batch_anchors,
+      external_bases,
+    )?,
+  };
+  let composite: std::borrow::Cow<'_, [u8]> = if sub.specs.len() == 1 {
+    std::borrow::Cow::Borrowed(first.spec.delta.as_slice())
+  } else {
+    std::borrow::Cow::Owned(composed?.ok()?)
+  };
+  let mut room = Admission::new(sub.room_left);
+  state.scratch.clear();
+  delta::apply_into(
+    base_slice,
+    composite.as_ref(),
+    &mut state.scratch,
+    &mut room,
+  )
+  .ok()?;
+  let end_bytes = core::mem::take(&mut state.scratch);
+  let last = sub.specs.last()?;
+  state.record_end(
+    last.spec.meta.node,
+    last.spec.based_later,
+    end_bytes,
+    intra_bases,
+    max_bytes,
+  );
+  Some(())
+}
+
 /// Applies one composite anchor delta to build one self-contained [`FileRevChainWork`].
 fn materialize_one_filerev_subchain(
   (file_idx, path, window, max_bytes): (usize, &[u8], usize, u64),
   sub: RawFileRevSubchain,
   composed: Option<Result<Vec<u8>, delta::Refusal>>,
-  (prev, batch_anchors, cursor_bases, cursor_bases_bytes, scratch): (
-    &mut Option<(Node, Vec<u8>)>,
-    &mut HashMap<Node, Vec<u8>>,
-    &mut BTreeMap<Node, Vec<u8>>,
-    &mut u64,
-    &mut Vec<u8>,
-  ),
+  state: &mut FileRevMatState,
   (external_bases, intra_bases): (&HashMap<Node, ExternalBase>, &HashSet<Node>),
 ) -> Option<FileRevChainWork> {
   let first = sub.specs.first()?;
@@ -1166,13 +1528,13 @@ fn materialize_one_filerev_subchain(
   let anchor = if sub.is_branch_switch || first_base_node == NULL_NODE {
     None
   } else {
-    prev.clone()
+    state.prev.clone()
   };
   let first_base_owned = if sub.is_branch_switch {
     let base_bytes = resolve_plan_base(
       first_base_node,
-      prev.as_ref(),
-      batch_anchors,
+      state.prev.as_ref(),
+      &state.batch_anchors,
       external_bases,
     )?;
     Some((first_base_node, base_bytes.to_vec()))
@@ -1180,36 +1542,13 @@ fn materialize_one_filerev_subchain(
     None
   };
   if sub.end_needed {
-    let base_slice = if let Some((_, bytes)) = &first_base_owned {
-      bytes.as_slice()
-    } else {
-      resolve_plan_base(
-        first_base_node,
-        prev.as_ref(),
-        batch_anchors,
-        external_bases,
-      )?
-    };
-    let composite: std::borrow::Cow<'_, [u8]> = if sub.specs.len() == 1 {
-      std::borrow::Cow::Borrowed(first.spec.delta.as_slice())
-    } else {
-      std::borrow::Cow::Owned(composed?.ok()?)
-    };
-    let mut room = Admission::new(sub.room_left);
-    scratch.clear();
-    delta::apply_into(base_slice, composite.as_ref(), scratch, &mut room).ok()?;
-    let end_bytes = core::mem::take(scratch);
-    let last = sub.specs.last()?;
-    let last_node = last.spec.meta.node;
-    if intra_bases.contains(&last_node) {
-      batch_anchors.insert(last_node, end_bytes.clone());
-    }
-    let len_u64 = to_u64(end_bytes.len());
-    if last.spec.based_later && cursor_bases_bytes.saturating_add(len_u64) <= max_bytes {
-      *cursor_bases_bytes = cursor_bases_bytes.saturating_add(len_u64);
-      cursor_bases.insert(last_node, end_bytes.clone());
-    }
-    *prev = Some((last_node, end_bytes));
+    apply_filerev_subchain_end(
+      &sub,
+      composed,
+      first_base_owned.as_ref(),
+      state,
+      (external_bases, intra_bases, max_bytes),
+    )?;
   }
   let weight = sub.specs.iter().fold(0u64, |acc, s| {
     acc
@@ -1234,6 +1573,7 @@ struct FileRevScanAcc {
   cur_len: u64,
   max_text_len: u64,
   output_mem: u64,
+  external_bases_mem: u64,
   branch_splits: usize,
   batch_idx: BTreeMap<Node, usize>,
   batch_lens: HashMap<Node, u64>,
@@ -1253,6 +1593,7 @@ impl FileRevScanAcc {
       cur_len,
       max_text_len: cur_len,
       output_mem: 0,
+      external_bases_mem: 0,
       branch_splits: 0,
       batch_idx: BTreeMap::new(),
       batch_lens: HashMap::new(),
@@ -1262,14 +1603,23 @@ impl FileRevScanAcc {
     }
   }
 
-  fn projected_memory(&self, added: u64, next_max_text: u64, _workers: usize) -> u64 {
-    let mandatory_anchors = self.branch_splits;
-    let anchor_mem = to_u64(mandatory_anchors)
-      .saturating_mul(next_max_text.saturating_add(filerev_chain_box_overhead()));
+  /// Working-set memory estimate (bytes): `output_mem` already accounts for each branch switch's
+  /// `first_base` (while `anchor` is `None` on branch switches), so only distinct external bases
+  /// and sub-chain box overhead are added here (no `branch_splits * max_text_len` double-charge).
+  fn projected_memory(&self, added: u64, added_ext: u64) -> u64 {
+    let box_mem = to_u64(self.branch_splits).saturating_mul(filerev_chain_box_overhead());
     self
       .output_mem
       .saturating_add(added)
-      .saturating_add(anchor_mem)
+      .saturating_add(self.external_bases_mem)
+      .saturating_add(added_ext)
+      .saturating_add(box_mem)
+  }
+
+  fn rollback_new_external(&mut self, base: Node, inserted: bool) {
+    if inserted {
+      self.external_bases.remove(&base);
+    }
   }
 }
 
@@ -1298,6 +1648,9 @@ impl Intake {
         path
       }
     };
+    if self.taker.path.as_deref() != Some(path) && self.taker.pending_file_paths.contains(path) {
+      return None;
+    }
     let initial_prev = if let Some(prev) = extra {
       Some(prev.last.clone())
     } else {
@@ -1311,7 +1664,7 @@ impl Intake {
         (path, revisions, extra),
         &mut acc,
         at,
-        (max_bytes, max_item_bytes, workers),
+        (max_bytes, max_item_bytes),
       );
       if !ok {
         break;
@@ -1350,7 +1703,7 @@ impl Intake {
     (path, revisions, extra): (&[u8], &Range<usize>, Option<&LinearBatchCursor>),
     acc: &mut FileRevScanAcc,
     at: usize,
-    (max_bytes, max_item_bytes, workers): (u64, u64, usize),
+    (max_bytes, max_item_bytes): (u64, u64),
   ) -> bool {
     let Ok(Some((revision, place))) = self.frame.placed(payload, revisions, at) else {
       return false;
@@ -1359,18 +1712,19 @@ impl Intake {
     if !self.can_batch_linear(log, &revision, &acc.batch_idx, extra, store) {
       return false;
     }
-    let Some((base_len, base_identity, base_rebuilt, is_branch_switch, intra_base)) =
-      self.resolve_filerev_scan_base(log, &revision, acc, extra, store)
-    else {
+    let Some(resolved) = self.resolve_filerev_scan_base(log, &revision, acc, extra, store) else {
       return false;
     };
-    let Ok(text_len) = delta::patched_len(base_len, revision.data) else {
+    let Ok(text_len) = delta::patched_len(resolved.base_len, revision.data) else {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     };
     if text_len > max_item_bytes || text_len > admission.left() {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     }
     let Some(place) = whole_place(revision.base, revision.data, place) else {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     };
     let based_later = self.frame.based_later(revisions, at);
@@ -1379,21 +1733,27 @@ impl Intake {
       .saturating_add(to_u64(revision.data.len()))
       .saturating_add(to_u64(path.len()))
       .saturating_add(filerev_chain_spec_overhead())
-      .saturating_add(if is_branch_switch { base_len } else { 0 });
+      .saturating_add(if resolved.is_branch_switch {
+        resolved.base_len
+      } else {
+        0
+      });
     let next_max_text = acc.max_text_len.max(text_len);
-    if !acc.scanned.is_empty() && acc.projected_memory(added, next_max_text, workers) > max_bytes {
+    if !acc.scanned.is_empty() && acc.projected_memory(added, resolved.added_ext) > max_bytes {
+      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
     }
-    if let Some(node) = intra_base {
+    if let Some(node) = resolved.intra_base {
       acc.intra_bases.insert(node);
     }
-    if !acc.scanned.is_empty() && (is_branch_switch || revision.base == NULL_NODE) {
+    if !acc.scanned.is_empty() && (resolved.is_branch_switch || revision.base == NULL_NODE) {
       acc.branch_splits = acc.branch_splits.saturating_add(1);
     }
     let idx_in_batch = acc.scanned.len();
     acc.batch_idx.insert(revision.node, idx_in_batch);
     acc.batch_lens.insert(revision.node, text_len);
     acc.output_mem = acc.output_mem.saturating_add(added);
+    acc.external_bases_mem = acc.external_bases_mem.saturating_add(resolved.added_ext);
     acc.max_text_len = next_max_text;
     acc.cur_len = text_len;
     acc.prev_node = Some(revision.node);
@@ -1404,15 +1764,15 @@ impl Intake {
         meta: rev_meta(&revision),
         place,
         delta: revision.data.to_vec(),
-        base_identity,
+        base_identity: resolved.base_identity,
         based_later,
         last_on_base: self.frame.last_on_base(revisions, at),
         keep_text: based_later && !is_last_in_group,
-        base_rebuilt,
+        base_rebuilt: resolved.base_rebuilt,
         room_left: admission.left(),
       },
       text_len,
-      is_branch_switch,
+      is_branch_switch: resolved.is_branch_switch,
     });
     true
   }
@@ -1425,9 +1785,9 @@ impl Intake {
     acc: &mut FileRevScanAcc,
     extra: Option<&LinearBatchCursor>,
     store: &ContentStore,
-  ) -> Option<(u64, Option<[u8; 32]>, bool, bool, Option<Node>)> {
+  ) -> Option<ResolvedScanBase> {
     if revision.base == NULL_NODE {
-      return Some((0, None, false, false, None));
+      return Some(ResolvedScanBase::null());
     }
     if acc.prev_node == Some(revision.base) {
       let id = self
@@ -1435,19 +1795,34 @@ impl Intake {
         .last_identity
         .filter(|(n, _)| *n == revision.base && extra.is_none() && acc.batch_idx.is_empty())
         .map(|(_, id)| id);
-      return Some((acc.cur_len, id, false, false, None));
+      return Some(ResolvedScanBase {
+        base_len: acc.cur_len,
+        base_identity: id,
+        base_rebuilt: false,
+        is_branch_switch: false,
+        intra_base: None,
+        added_ext: 0,
+      });
     }
     if let Some(&len) = acc.batch_lens.get(&revision.base) {
-      return Some((len, None, false, true, Some(revision.base)));
+      return Some(ResolvedScanBase {
+        base_len: len,
+        base_identity: None,
+        base_rebuilt: false,
+        is_branch_switch: true,
+        intra_base: Some(revision.base),
+        added_ext: 0,
+      });
     }
     if let Some(ext) = acc.external_bases.get(&revision.base) {
-      return Some((
-        to_u64(ext.bytes.len()),
-        ext.identity,
-        ext.rebuilt,
-        true,
-        None,
-      ));
+      return Some(ResolvedScanBase {
+        base_len: to_u64(ext.bytes.len()),
+        base_identity: ext.identity,
+        base_rebuilt: ext.rebuilt,
+        is_branch_switch: true,
+        intra_base: None,
+        added_ext: 0,
+      });
     }
     let empty_items: &[()] = &[];
     let empty_idx = BTreeMap::new();
@@ -1469,7 +1844,14 @@ impl Intake {
         rebuilt,
       },
     );
-    Some((len, identity, rebuilt, true, None))
+    Some(ResolvedScanBase {
+      base_len: len,
+      base_identity: identity,
+      base_rebuilt: rebuilt,
+      is_branch_switch: true,
+      intra_base: None,
+      added_ext: len,
+    })
   }
 }
 

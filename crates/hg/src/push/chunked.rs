@@ -93,7 +93,8 @@ impl Chunked {
     (texts, slice): (&[KeptText], &[u8]),
     budget: u64,
   ) -> Result<bool, ChunkRefused> {
-    let mut left = usize::try_from(budget).unwrap_or(usize::MAX).max(1);
+    let step_cap = usize::try_from(budget).unwrap_or(usize::MAX).max(1);
+    let mut left = step_cap;
     let mut stepped = 0usize;
     while left > 0 {
       let Some(kept) = texts.get(self.at) else {
@@ -109,6 +110,11 @@ impl Chunked {
         left = left.saturating_sub(plain.len().max(1));
         stepped = stepped.saturating_add(plain.len());
         continue;
+      }
+      // Keep every `<= step_cap` delta whole in one step so `feed` always hits TLS `chunk_storage`
+      // without allocating a streaming `CCtx` across a step boundary.
+      if self.fed == 0 && plain.len() <= step_cap && plain.len() > left && stepped > 0 {
+        break;
       }
       let take = left.min(plain.len().saturating_sub(self.fed));
       self.feed(plain, take)?;

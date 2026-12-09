@@ -6185,6 +6185,20 @@ async fn drain_pending_merges(
   Some(Ok(()))
 }
 
+/// Launches the pipelined successor cursor (if any) and awaits the front batch from `verify_pool`.
+async fn await_front_with_prefetch(
+  taking: &Taking,
+  room: &Admission,
+  in_flight_bytes: u64,
+  verify_pool: &mut VerifyPool,
+) -> Option<Option<Vec<slates_hg::push::intake::BatchDone>>> {
+  if let Some(cursor) = verify_pool.take_front_next_cursor() {
+    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
+  }
+  let done = verify_pool.await_front_batch(true).await?;
+  Some(Some(done))
+}
+
 /// Acquires verified results for the next batch via [`VerifyPool`], launching batch `k + 1`
 /// BEFORE awaiting batch `k` so worker shards stay continuously fed while shard 0 steals tail
 /// items cooperatively when blocked.
@@ -6197,11 +6211,7 @@ async fn next_verified_batch(
   if let Some(expected) = verify_pool.front_expected() {
     if taking.matches_cursor(expected) {
       crate::state::with_state(|state| state.count(HG_PUSH_PIPELINED_BATCHES, 1))?;
-      if let Some(cursor) = verify_pool.take_front_next_cursor() {
-        enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
-      }
-      let done = verify_pool.await_front_batch(true).await?;
-      return Some(Some(done));
+      return await_front_with_prefetch(taking, room, in_flight_bytes, verify_pool).await;
     }
     verify_pool.discard_all_and_count();
   }
@@ -6214,11 +6224,7 @@ async fn next_verified_batch(
     return Some(None);
   };
   verify_pool.enqueue_batch(batch, None, next_cursor);
-  if let Some(cursor) = verify_pool.take_front_next_cursor() {
-    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
-  }
-  let done = verify_pool.await_front_batch(true).await?;
-  Some(Some(done))
+  await_front_with_prefetch(taking, room, in_flight_bytes, verify_pool).await
 }
 
 /// Pre-launches batch `k + 2` onto `verify_pool` right after `apply_batch(k)` succeeds (before
@@ -6634,6 +6640,22 @@ enum SegmentDispatch {
   Refused(PushOutcome),
 }
 
+/// Charges held section bytes (doubled when inline `parts` stay live for single-message
+/// `land_buffered`, else falling back to streaming `held`), returning `None` when `room` cannot
+/// fit even `section_bytes` so the caller settles synchronously.
+fn charge_segment_section_bytes(
+  queued: &mut QueuedSegment,
+  room: &mut Admission,
+  section_bytes: u64,
+  desired_charge: u64,
+) -> Option<u64> {
+  if queued.parts.is_some() && room.charge(desired_charge).is_ok() {
+    return Some(desired_charge);
+  }
+  queued.parts = None;
+  room.charge(section_bytes).ok().map(|()| section_bytes)
+}
+
 /// Attempts to enqueue `queued` onto `pipeline` when `must_sync` is false and `room` can charge its
 /// held section bytes (keeping inline `parts` for single-message `land_buffered` when `room` covers
 /// `2 * section_bytes` within `segment_bytes`, else dropping `parts` and streaming from `held`).
@@ -6671,14 +6693,10 @@ async fn dispatch_segment_land(
     release_orphan_held(&mut queued.held, false);
     return Some(SegmentDispatch::Refused(outcome));
   }
-  let section_charged = if queued.parts.is_some() && room.charge(desired_charge).is_ok() {
-    desired_charge
-  } else {
-    queued.parts = None;
-    if room.charge(section_bytes).is_err() {
-      return Some(SegmentDispatch::Sync(Box::new(queued), contents));
-    }
-    section_bytes
+  let Some(section_charged) =
+    charge_segment_section_bytes(&mut queued, room, section_bytes, desired_charge)
+  else {
+    return Some(SegmentDispatch::Sync(Box::new(queued), contents));
   };
   let meta = InFlightSegment {
     contents,
@@ -7499,6 +7517,69 @@ async fn pack_chunk_wave(
   Some((slices, at))
 }
 
+/// Packs an entire segment's deltas from `texts[start..]` into at most `bulk_workers` coarse
+/// [`ChunkSlice`] items for one single `BulkPool` wave (R3: target per slice
+/// `max(budget, total_cost / bulk_workers)`). Each slice's worker step budget is set to its packed
+/// `current_cost.max(target)` so parked helper threads compress every slice in 1 `Chunked::step`
+/// through TLS `chunk_storage` (zero streaming `CCtx` allocation, `COMPRESS_PAST_BUDGET_MOST == 0`)
+/// while shard 0 still yields cooperatively every `budget` (`copy_slice_bytes`) bytes copied.
+async fn pack_bulk_chunk_wave(
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  start: usize,
+  bulk_workers: usize,
+  budget: u64,
+) -> Option<(Vec<ChunkSlice>, usize)> {
+  let max_slices = bulk_workers.max(1);
+  let total_cost = texts
+    .get(start..)
+    .unwrap_or(&[])
+    .iter()
+    .map(delta_step_cost)
+    .fold(0u64, u64::saturating_add);
+  let target = total_cost
+    .div_ceil(u64::try_from(max_slices).unwrap_or(1))
+    .max(budget)
+    .max(1);
+  let mut slices = Vec::with_capacity(max_slices);
+  let mut current = ChunkSlice {
+    texts: Vec::new(),
+    bytes: Vec::new(),
+    budget: target,
+  };
+  let mut current_cost = 0u64;
+  let mut copied_turn = 0u64;
+  let mut at = start;
+  while let Some(kept) = texts.get(at) {
+    let cost = delta_step_cost(kept);
+    if !current.texts.is_empty()
+      && slices.len().saturating_add(1) < max_slices
+      && current_cost.saturating_add(cost) > target
+    {
+      current.budget = current_cost.max(target);
+      slices.push(current);
+      current = ChunkSlice {
+        texts: Vec::new(),
+        bytes: Vec::new(),
+        budget: target,
+      };
+      current_cost = 0;
+    }
+    push_chunk_entry(&mut current, kept, slice)?;
+    current_cost = current_cost.saturating_add(cost);
+    copied_turn = copied_turn.saturating_add(delta_plain_bytes(kept));
+    at = at.saturating_add(1);
+    if copied_turn >= budget {
+      copied_turn = 0;
+      slates_rt::futures::yield_now().await;
+    }
+  }
+  if !current.texts.is_empty() {
+    current.budget = current_cost.max(target);
+    slices.push(current);
+  }
+  Some((slices, at))
+}
+
 /// Compresses one copy-slice-bounded [`ChunkSlice`] using one `Chunked` zstd context, freeing the
 /// input plain buffer before returning [`ChunkSliceDone`]. Because each slice's step cost is
 /// `<= budget`, `Chunked::step` finishes in one bounded turn so `most_step <= budget` genuinely
@@ -7774,15 +7855,20 @@ async fn launch_chunk_first_wave(
     return Some(None);
   }
   let began = slates_rt::futures::now_ns();
-  // Pack a whole segment's copy-slice-bounded chunks into wave 0 (`segment_bytes / budget`, at
-  // least one slice per parallel worker) so zstd compression overlaps `record_segment_bytes` (R3).
-  let wave_slices = crate::state::with_state(|state| {
-    let seg = super::hg_run::segment_bytes(state);
-    usize::try_from(seg.div_ceil(budget))
-      .unwrap_or(scatter_workers)
-      .max(scatter_workers)
-  })?;
-  let Some((parts, next_at)) = pack_chunk_wave((texts, slice), 0, wave_slices, budget).await else {
+  let packed = if bulk_workers > 0 {
+    pack_bulk_chunk_wave((texts, slice), 0, bulk_workers, budget).await
+  } else {
+    // Pack a whole segment's copy-slice-bounded chunks into wave 0 (`segment_bytes / budget`, at
+    // least one slice per parallel worker) so zstd compression overlaps `record_segment_bytes` (R3).
+    let wave_slices = crate::state::with_state(|state| {
+      let seg = super::hg_run::segment_bytes(state);
+      usize::try_from(seg.div_ceil(budget))
+        .unwrap_or(scatter_workers)
+        .max(scatter_workers)
+    })?;
+    pack_chunk_wave((texts, slice), 0, wave_slices, budget).await
+  };
+  let Some((parts, next_at)) = packed else {
     return Some(None);
   };
   if parts.is_empty() {
@@ -7826,6 +7912,34 @@ async fn finish_chunked_scattered(
   .await
 }
 
+/// Packs the next scattered chunk wave using coarse [`pack_bulk_chunk_wave`] when `bulk_workers`
+/// are available, or slice-bounded [`pack_chunk_wave`] on daemon shards otherwise.
+async fn pack_next_chunk_wave(
+  (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
+  start: usize,
+  (bulk_workers, wave_workers): (usize, usize),
+  budget: u64,
+) -> Option<(Vec<ChunkSlice>, usize)> {
+  if bulk_workers > 0 {
+    pack_bulk_chunk_wave((texts, slice), start, bulk_workers, budget).await
+  } else {
+    pack_chunk_wave((texts, slice), start, wave_workers, budget).await
+  }
+}
+
+/// Records chunk compression telemetry counters for a completed segment.
+fn record_chunk_stats(stats: &ChunkStats, began: u64) -> Option<()> {
+  let ended = slates_rt::futures::now_ns();
+  crate::state::with_state(|state| {
+    state.count(SEGMENT_CHUNK_TURNS, stats.steps.max(1));
+    state.count_max(COMPRESS_BYTES_MOST, stats.most_step);
+    state.count_max(COMPRESS_PAST_BUDGET_MOST, stats.most_past);
+    state.count(COMPRESS_PLAIN_BYTES, stats.plain);
+    state.count(COMPRESS_STORED_BYTES, stats.stored);
+    state.count(COMPRESS_NS, ended.saturating_sub(began));
+  })
+}
+
 /// Runs remaining parallel zstd chunk compression waves starting from `start_at` and records exact
 /// chunk telemetry.
 async fn chunked_scattered_tail(
@@ -7838,14 +7952,11 @@ async fn chunked_scattered_tail(
   ),
 ) -> Option<Option<super::hg_run::Chunks>> {
   let mut at = start_at;
-  let bulk_workers = if shards.len() > 1 {
-    crate::bulk_pool::worker_count()
-  } else {
-    0
-  };
+  let bulk_workers = usize::from(shards.len() > 1).saturating_mul(crate::bulk_pool::worker_count());
   let wave_workers = bulk_workers.max(shards.len().saturating_sub(1)).max(1);
   while at < texts.len() {
-    let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, wave_workers, budget).await
+    let Some((parts, next_at)) =
+      pack_next_chunk_wave((texts, slice), at, (bulk_workers, wave_workers), budget).await
     else {
       return Some(None);
     };
@@ -7865,15 +7976,7 @@ async fn chunked_scattered_tail(
     }
     at = at.saturating_add(1);
   }
-  let ended = slates_rt::futures::now_ns();
-  crate::state::with_state(|state| {
-    state.count(SEGMENT_CHUNK_TURNS, stats.steps.max(1));
-    state.count_max(COMPRESS_BYTES_MOST, stats.most_step);
-    state.count_max(COMPRESS_PAST_BUDGET_MOST, stats.most_past);
-    state.count(COMPRESS_PLAIN_BYTES, stats.plain);
-    state.count(COMPRESS_STORED_BYTES, stats.stored);
-    state.count(COMPRESS_NS, ended.saturating_sub(began));
-  })?;
+  record_chunk_stats(stats, began)?;
   Some(Some(core::mem::take(out)))
 }
 
@@ -9113,7 +9216,8 @@ fn append_refused(refused: &AppendRefused) -> Box<Refused> {
 #[cfg(test)]
 mod parallel_chunk_tests {
   use super::{
-    ChunkStats, compress_chunk_slice, merge_chunk_wave, pack_chunk_wave, total_plain_bytes,
+    ChunkStats, compress_chunk_slice, merge_chunk_wave, pack_bulk_chunk_wave, pack_chunk_wave,
+    total_plain_bytes,
   };
   use slates_hg::push::chunked::Chunked;
   use slates_hg::push::intake::KeptText;
@@ -9326,6 +9430,62 @@ mod parallel_chunk_tests {
     assert_eq!((out.0, out.1), (serial_payload, serial_places));
     assert_eq!((stats.plain, stats.stored), (serial_plain, serial_stored));
     assert!(stats.most_step > 0 && stats.most_step <= budget && stats.most_past == 0);
+  }
+
+  fn assert_bulk_wave_one_step(done: &[super::ChunkSliceResult]) {
+    for item in done {
+      let ok = item.as_ref().expect("compress bulk slice");
+      assert_eq!(ok.steps, 1, "each bulk slice completes in one step");
+      assert_eq!(
+        ok.most_past, 0,
+        "bulk slice must never exceed its slice budget"
+      );
+    }
+  }
+
+  /// Coarse `BulkPool` wave packing (`pack_bulk_chunk_wave` + `compress_chunk_slice` +
+  /// `merge_chunk_wave`) over mixed empty, NUL-prefixed, short, incompressible, and `> 3 * budget`
+  /// deltas must:
+  /// - finish the entire segment in 1 wave (`next_at == texts.len()`) with `parts.len() <= workers`;
+  /// - execute every slice in 1 step (`steps == 1`, `most_past == 0`) with zero streaming `CCtx`
+  ///   splits across `budget`;
+  /// - yield cooperatively on shard 0 while packing and merging;
+  /// - produce byte-identical `(payload, places)` to serial `Chunked::step`.
+  #[test]
+  fn bulk_revlog_chunking_matches_serial_in_one_wave() {
+    let budget = 4096_u64;
+    let workers = 5_usize;
+    let (texts, slice) = build_mixed_deltas(budget);
+    let mut serial = Chunked::begin(texts.len()).expect("serial begin");
+    while serial.step((&texts, &slice), budget).expect("serial step") {}
+    let (serial_plain, serial_stored) = serial.bytes();
+    let (serial_payload, serial_places) = serial.finish();
+
+    let (packed, pack_yields) =
+      poll_counting_yields(pack_bulk_chunk_wave((&texts, &slice), 0, workers, budget));
+    let (parts, next_at) = packed.expect("bulk pack wave");
+    assert_eq!(
+      next_at,
+      texts.len(),
+      "bulk wave must cover entire segment in 1 wave"
+    );
+    assert!(!parts.is_empty());
+    assert!(parts.len() <= workers);
+
+    let done: Vec<_> = parts.into_iter().map(compress_chunk_slice).collect();
+    assert_bulk_wave_one_step(&done);
+
+    let mut out = (Vec::new(), Vec::with_capacity(texts.len()));
+    let mut stats = ChunkStats::default();
+    let (merged, merge_yields) =
+      poll_counting_yields(merge_chunk_wave(done, &mut out, &mut stats, budget));
+    merged.expect("merge bulk wave");
+
+    assert!(pack_yields > 0);
+    assert!(merge_yields > 0);
+    assert_eq!((out.0, out.1), (serial_payload, serial_places));
+    assert_eq!((stats.plain, stats.stored), (serial_plain, serial_stored));
+    assert_eq!(stats.most_past, 0);
   }
 }
 

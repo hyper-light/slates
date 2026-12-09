@@ -594,24 +594,26 @@ fn batch_item_cap(max_bytes: u64, window: usize) -> u64 {
     .min(max_bytes)
 }
 
-/// Upper bound on one revision's unpacked text length in a Mercurial mpatch delta stream: a
-/// null-base revision carries its whole text past the hunk header, while a delta revision can grow
-/// by at most `delta_len` bytes over its base.
-fn revision_unpacked_bound(
+/// Exact unpacked text length of one revision in a Mercurial mpatch delta stream using
+/// [`delta::patched_len`] (eliminating additive `base_len + delta_len` inflation on replacement
+/// edits while returning `None` on malformed delta headers so serial/chain paths refuse cleanly).
+fn revision_patched_len(
   base: Node,
-  delta_len: usize,
-  seen_max: &BTreeMap<Node, u64>,
+  delta_bytes: &[u8],
+  seen_lens: &BTreeMap<Node, u64>,
   seed_base: &Option<(Node, Vec<u8>, [u8; 32])>,
-) -> u64 {
-  if base == NULL_NODE {
-    return to_u64(delta_len.saturating_sub(delta::HUNK_HEADER_LEN));
-  }
-  let base_len = seen_max.get(&base).copied().unwrap_or_else(|| {
+) -> Option<u64> {
+  let base_len = if base == NULL_NODE {
+    0
+  } else if let Some(&len) = seen_lens.get(&base) {
+    len
+  } else {
     seed_base
       .as_ref()
-      .map_or(0, |(_, text, _)| to_u64(text.len()))
-  });
-  base_len.saturating_add(to_u64(delta_len))
+      .filter(|(node, _, _)| *node == base)
+      .map(|(_, text, _)| to_u64(text.len()))?
+  };
+  delta::patched_len(base_len, delta_bytes).ok()
 }
 
 /// Footprint estimate (bytes) of one [`FileGroupWork`] across its copied input deltas, optional
@@ -955,7 +957,10 @@ impl Intake {
     }
     let (name, _) = self.frame.0.files.get(next_file)?;
     let path = payload.bytes(name.clone()).ok()?;
-    if prev_paths.contains(path) || audit(path).is_err() {
+    if prev_paths.contains(path)
+      || self.taker.pending_file_paths.contains(path)
+      || audit(path).is_err()
+    {
       return None;
     }
     self
@@ -1092,6 +1097,7 @@ impl Intake {
       if audit(path).is_err()
         || revisions.is_empty()
         || exclude_paths.contains(path)
+        || self.taker.pending_file_paths.contains(path)
         || !batch_paths.insert(path.to_vec())
       {
         break;
@@ -1193,14 +1199,16 @@ impl Intake {
             return None;
           }
         } else {
+          if self.taker.pending_bulk.is_some() {
+            return None;
+          }
           let held = IndexHeld::new(&self.taker.fork, store);
           let text = held.file_text(path, &revision.base)?.into_owned();
           let id = *blake3::hash(&text).as_bytes();
           seed_base = Some((revision.base, text, id));
         }
       }
-      let rev_bound =
-        revision_unpacked_bound(revision.base, revision.data.len(), &seen_max, &seed_base);
+      let rev_bound = revision_patched_len(revision.base, revision.data, &seen_max, &seed_base)?;
       if rev_bound > max_item_bytes {
         return None;
       }
@@ -1351,6 +1359,9 @@ impl Intake {
         identity: Some(id),
         rebuilt: false,
       });
+    }
+    if self.taker.pending_bulk.is_some() {
+      return None;
     }
     let held = IndexHeld::new(&self.taker.fork, store);
     let text = match log {

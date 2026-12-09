@@ -5086,3 +5086,267 @@ fn w12_a1b_refusal_precedence_corrupt_delta_sha1_manifest_and_sha1dc_parity() {
     );
   }
 }
+
+/// Drives `prepare_batch_plan` + `run_compose_task` + `finish` + `verify_batch_item` +
+/// `apply_batch` to completion, returning `(fork, intaken, manifest_compose_tasks,
+/// filerev_compose_tasks, manifest_sorted_rows)`.
+fn run_compose_plan_full(
+  part: &ChangegroupPart,
+  index: &mut HgIndex,
+  st: &mut ContentStore,
+  caps: (u64, usize, usize),
+) -> Result<(HgIndex, Intaken, usize, usize, u64), Refused> {
+  let mut r = room();
+  let mut taking = Intake::begin((part.version, part.payload.as_slice()), index, st, &mut r)?;
+  let (mut mf_tasks, mut fr_tasks, mut mf_sorted_rows) = (0usize, 0usize, 0u64);
+  let mut prev_sorted = 0u64;
+  loop {
+    while taking.step_merge(st)? {}
+    let in_manifests = taking.stage_kind() == "manifests";
+    if let Some(prepared) = taking.prepare_batch_plan(&part.payload, st, &r, caps) {
+      let (work, _) = match prepared {
+        super::PreparedBatch::Ready(batch, cursor) => (batch, cursor),
+        super::PreparedBatch::Compose(plan) => {
+          let tasks = plan.take_compose_tasks();
+          if in_manifests {
+            mf_tasks += tasks.len();
+          } else {
+            fr_tasks += tasks.len();
+          }
+          let done: Vec<_> = tasks.into_iter().map(super::run_compose_task).collect();
+          plan.finish(done).expect("compose plan must materialize")
+        }
+      };
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      taking.apply_batch(st, &mut r, done)?;
+      continue;
+    }
+    let was_manifests = taking.stage_kind() == "manifests";
+    let stepped = taking.step(&part.payload, st, &mut r)?;
+    if was_manifests && taking.stage_kind() != "manifests" {
+      mf_sorted_rows = mf_sorted_rows.saturating_add(
+        taking
+          .intaken_sorted_run_rows_for_test()
+          .saturating_sub(prev_sorted),
+      );
+      prev_sorted = taking.intaken_sorted_run_rows_for_test();
+    } else if !was_manifests {
+      prev_sorted = taking.intaken_sorted_run_rows_for_test();
+    }
+    if stepped != Stepped::More {
+      break;
+    }
+  }
+  let (fork, intaken) = taking
+    .finish()
+    .map_err(|_| Refused::Unindexed(crate::index::Refused::Unread { rev: 0 }.into()))?;
+  Ok((fork, intaken, mf_tasks, fr_tasks, mf_sorted_rows))
+}
+
+/// Builds a multi-branch generaldelta changegroup 03 with frequent branch switches (`base = p1`
+/// across 3 branches plus a mid-history `NULL_NODE` snapshot and a genuine 0-byte empty manifest)
+/// so manifest sub-chains exercise intra-chunk branch retention, cross-batch bases, `NodeOnly`
+/// anchors, and `SortedRunBuilder` emission.
+fn multibranch_generaldelta_manifests_part(count: usize) -> ChangegroupPart {
+  use crate::changegroup::Version;
+  use crate::{NULL_NODE, node};
+  let branches = [&b"default"[..], &b"feature"[..], &b"stable"[..]];
+  let mut branch_cs = [NULL_NODE; 3];
+  let mut branch_mf = [NULL_NODE; 3];
+  let mut branch_mf_text: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut branch_files: [Vec<(Vec<u8>, Node)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut file_revs: Vec<Vec<GeneratedRev>> = (0..6).map(|_| Vec::new()).collect();
+  let mut cs_out = Vec::new();
+  let mut mf_out = Vec::new();
+  for idx in 0..count {
+    // Switch branches every 5 commits so intra-batch linear runs span 5 deltas (`run_compose_task`).
+    let b = (idx / 5) % branches.len();
+    let f = idx % 6;
+    let fname = format!("dir/file-{f:02}.txt").into_bytes();
+    let f_p1 = file_revs[f].last().map_or(NULL_NODE, |rev| rev.node);
+    let f_prev_text = file_revs[f].last().map(|rev| rev.text.clone());
+    let f_text = format!("def rev_{idx}():\n    return {b}\n").into_bytes();
+    let f_node = node::compute(&f_p1, &NULL_NODE, &f_text).unwrap();
+    if let Some(pos) = branch_files[b].iter().position(|(p, _)| *p == fname) {
+      branch_files[b][pos].1 = f_node;
+    } else {
+      branch_files[b].push((fname.clone(), f_node));
+      branch_files[b].sort_by(|l, r| l.0.cmp(&r.0));
+    }
+    // Include one genuine 0-byte empty manifest at commit 30 to exercise `ChainAnchor::Full` vs `NodeOnly`.
+    let mf_text = if idx == 30 {
+      Vec::new()
+    } else {
+      render_branch_manifest(&branch_files[b])
+    };
+    let mf_p1 = branch_mf[b];
+    let mf_node = node::compute(&mf_p1, &NULL_NODE, &mf_text).unwrap();
+    let cs_p1 = branch_cs[b];
+    let mut cs_text = Vec::new();
+    crate::pushkey::encode_hex(&mf_node, &mut cs_text);
+    cs_text.extend_from_slice(b"\ntest\n0 0");
+    if b != 0 {
+      cs_text.extend_from_slice(b" branch:");
+      cs_text.extend_from_slice(branches[b]);
+    }
+    cs_text.push(b'\n');
+    cs_text.extend_from_slice(&fname);
+    cs_text.extend_from_slice(b"\n\ncommit ");
+    cs_text.extend_from_slice(idx.to_string().as_bytes());
+    let cs_node = node::compute(&cs_p1, &NULL_NODE, &cs_text).unwrap();
+    cs_out.push(GeneratedRev {
+      node: cs_node,
+      p1: cs_p1,
+      text: cs_text,
+      base: None,
+      link: cs_node,
+    });
+    let mf_base = if mf_p1 == NULL_NODE || idx == 30 || idx == 75 {
+      None
+    } else {
+      Some((mf_p1, branch_mf_text[b].clone()))
+    };
+    mf_out.push(GeneratedRev {
+      node: mf_node,
+      p1: mf_p1,
+      text: mf_text.clone(),
+      base: mf_base,
+      link: cs_node,
+    });
+    file_revs[f].push(GeneratedRev {
+      node: f_node,
+      p1: f_p1,
+      text: f_text,
+      base: f_prev_text.map(|t| (f_p1, t)),
+      link: cs_node,
+    });
+    branch_cs[b] = cs_node;
+    branch_mf[b] = mf_node;
+    branch_mf_text[b] = mf_text;
+  }
+  ChangegroupPart {
+    version: Version::V03,
+    payload: encode_multi_branch_payload(&cs_out, &mf_out, &file_revs),
+    ..stock()
+  }
+}
+
+/// Asserts `prepare_batch_plan` + `run_compose_task` parity against serial `Intake::step` on a
+/// metadata-bearing (`\x01\n`) single-window multi-revision file (`contrib/revsetbenchmarks.py`
+/// edge case).
+fn assert_compose_metadata_file_parity() {
+  let mut meta_revs: Vec<Vec<u8>> = Vec::with_capacity(16);
+  let header =
+    b"\x01\ncopy: contrib/oldbench.py\ncopyrev: 1111111111111111111111111111111111111111\n\x01\n";
+  for rev in 0..16_usize {
+    let mut body = Vec::with_capacity(2048);
+    if rev == 0 || rev % 5 == 0 {
+      body.extend_from_slice(header);
+    }
+    for line in 0..48_usize {
+      body.extend_from_slice(
+        format!("bench_rev_{rev:02}_line_{line:02}_payload_padding\n").as_bytes(),
+      );
+    }
+    assert!(body.len() < WINDOW, "test fixture must stay single-window");
+    meta_revs.push(body);
+  }
+  let meta_specs: Vec<(&[u8], Option<usize>)> = meta_revs
+    .iter()
+    .enumerate()
+    .map(|(i, bytes)| {
+      let base = match i {
+        0 => None,
+        8 => Some(0),
+        12 => Some(5),
+        _ => Some(i - 1),
+      };
+      (bytes.as_slice(), base)
+    })
+    .collect();
+  let (meta_payload, _) = file_push(&meta_specs, ([0; 20], [0; 20], &[]));
+  let meta_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: meta_payload,
+    ..stock()
+  };
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&meta_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut comp_idx = HgIndex::new();
+  let mut comp_st = store();
+  let (mut comp_fork, comp_intaken, _, fr_tasks, _) =
+    run_compose_plan_full(&meta_part, &mut comp_idx, &mut comp_st, (40 * 1024, 256, 4)).unwrap();
+
+  assert!(
+    fr_tasks > 0,
+    "non-vacuity: metadata-bearing single-window multi-rev file must run FileRevComposePlan tasks"
+  );
+  assert_eq!(comp_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(comp_intaken.kept, serial_intaken.kept);
+  assert_eq!(comp_intaken.bytes, serial_intaken.bytes);
+  assert_eq!(comp_intaken.texts, serial_intaken.texts);
+  assert_hg_index_rows_match((&mut comp_fork, &comp_st), (&mut serial_fork, &serial_st));
+  serial_fork.release(&mut serial_st).unwrap();
+  comp_fork.release(&mut comp_st).unwrap();
+}
+
+/// Asserts `prepare_batch_plan` + `run_compose_task` parity against serial `Intake::step` on
+/// multi-branch generaldelta manifests (including a genuine 0-byte empty manifest) and proves
+/// `SortedRunBuilder` engages on manifest batches.
+fn assert_compose_multibranch_manifests_parity() {
+  let mf_part = multibranch_generaldelta_manifests_part(180);
+  let mut mf_serial_idx = HgIndex::new();
+  let mut mf_serial_st = store();
+  let (mut mf_serial_fork, mf_serial_intaken, _) =
+    intake(&mf_part, &mut mf_serial_idx, &mut mf_serial_st, &mut room()).unwrap();
+
+  let mut mf_comp_idx = HgIndex::new();
+  let mut mf_comp_st = store();
+  let (mut mf_comp_fork, mf_comp_intaken, mf_tasks, _, mf_sorted_rows) = run_compose_plan_full(
+    &mf_part,
+    &mut mf_comp_idx,
+    &mut mf_comp_st,
+    (1 << 20, 512, 4),
+  )
+  .unwrap();
+
+  assert!(
+    mf_tasks > 0,
+    "non-vacuity: multi-branch manifests must run ManifestComposePlan compose tasks"
+  );
+  assert!(
+    mf_sorted_rows >= 360,
+    "non-vacuity: 180 multi-branch manifests (360 L+N rows) must hit SortedRunBuilder, got {mf_sorted_rows}"
+  );
+  assert_eq!(mf_comp_intaken.changesets, mf_serial_intaken.changesets);
+  assert_eq!(mf_comp_intaken.kept, mf_serial_intaken.kept);
+  assert_eq!(mf_comp_intaken.bytes, mf_serial_intaken.bytes);
+  assert_eq!(mf_comp_intaken.texts, mf_serial_intaken.texts);
+  assert_hg_index_rows_match(
+    (&mut mf_comp_fork, &mf_comp_st),
+    (&mut mf_serial_fork, &mf_serial_st),
+  );
+  mf_serial_fork.release(&mut mf_serial_st).unwrap();
+  mf_comp_fork.release(&mut mf_comp_st).unwrap();
+}
+
+/// W12-A1b (`prepare_batch_plan` + `run_compose_task` regression parity + `SortedRunBuilder` on
+/// manifests):
+///
+/// Do: push (1) a metadata-bearing (`\x01\n`) single-window multi-revision file (`FileRevComposePlan`)
+/// and (2) a 180-commit multi-branch generaldelta manifest history with an empty manifest
+/// (`ManifestComposePlan`) through `prepare_batch_plan` + `run_compose_task` and through serial
+/// `Intake::step`.
+///
+/// Expect: byte-for-byte `HgIndex` row and `Intaken` parity on both cases, `filerev_compose_tasks > 0`
+/// on case 1, and both `manifest_compose_tasks > 0` and `manifest_sorted_rows >= 360`
+/// (`SortedRunBuilder` engaged on manifests) on case 2.
+#[test]
+fn w12_a1b_compose_plan_metadata_files_and_multibranch_manifests_match_serial_oracle() {
+  assert_compose_metadata_file_parity();
+  assert_compose_multibranch_manifests_parity();
+}

@@ -710,6 +710,16 @@ struct Taker {
   /// The merge of the fork's newest runs the size-tiered rule named, a table a step until it ends
   /// ([`Taker::merge_step`]).
   merging: Option<Merge>,
+  /// Deferred bulk `HgIndex` row batch accumulated across consecutive `apply_batch` calls within
+  /// one stage until a disk segment cuts, encoded rows reach one disk-segment fanout
+  /// (`8 * store.window()`), a duplicate file path arrives, or a serial/stage boundary reads `fork`.
+  pending_bulk: Option<crate::index::BulkIndexBatch>,
+  /// File paths currently buffered inside `pending_bulk` so duplicate paths in the same
+  /// changegroup flush `pending_bulk` into `fork` before probing `fork.len` / `fork.rev`.
+  pending_file_paths: HashSet<Vec<u8>>,
+  /// Most recent `(node, rev, manifest_chain)` staged into `pending_bulk` so manifest batch
+  /// preparation and delta-chain storage read it in O(1) before `pending_bulk` flushes.
+  pending_last_manifest: Option<(Node, u32, u64)>,
   /// The segments its kept texts are cut into as they are taken, where its driver asks for them ([`Intake::cutting`]).
   cutting: Option<Cutting>,
 }
@@ -1387,6 +1397,9 @@ impl Intake {
         manifesting: None,
         base_asked: None,
         merging: None,
+        pending_bulk: None,
+        pending_file_paths: HashSet::new(),
+        pending_last_manifest: None,
         cutting: None,
       },
     })
@@ -1613,6 +1626,7 @@ impl Intake {
     admission: &mut Admission,
   ) -> Result<Stepped, Refused> {
     let Intake { frame, taker } = self;
+    taker.flush_pending_bulk(store)?;
     if taker.pending.is_some() {
       return taker.advance_pending(store, admission);
     }
@@ -1682,10 +1696,17 @@ impl Intake {
     }
   }
 
+  /// Returns the cumulative `HgIndex` rows streamed through `SortedRunBuilder` so far (test
+  /// non-vacuity helper for verifying per-stage `SortedRunBuilder` engagement).
+  #[cfg(test)]
+  pub(super) fn intaken_sorted_run_rows_for_test(&self) -> u64 {
+    self.taker.intaken.sorted_run_hg_rows
+  }
+
   /// The fork and what was brought, once every unit is taken; the intake itself (boxed: it is large) while there is
   /// more.
   pub fn finish(self) -> Result<(HgIndex, Intaken), Box<Self>> {
-    if self.taker.stage == Stage::Done {
+    if self.taker.stage == Stage::Done && self.taker.pending_bulk.is_none() {
       Ok((self.taker.fork, self.taker.intaken))
     } else {
       Err(Box::new(self))
@@ -1694,6 +1715,7 @@ impl Intake {
 
   /// Gives the fork back: the repository's index and the content store as they were before the intake began.
   pub fn abandon(mut self, store: &mut ContentStore) -> Result<(), IndexRefused> {
+    self.taker.abort_pending_bulk(store);
     if let Some(writing) = self
       .taker
       .pending

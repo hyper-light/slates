@@ -2858,6 +2858,23 @@ impl BulkIndexBatch {
     self.log_rows.is_empty()
   }
 
+  /// Exact encoded table-row bytes staged so far in this batch.
+  pub(crate) fn encoded_bytes(&self) -> u64 {
+    self.encoded_bytes
+  }
+
+  /// Appends all rows, holds, and cursors from `other` into `self` without re-encoding.
+  pub(crate) fn extend_from(&mut self, mut other: Self) {
+    self.log_rows.append(&mut other.log_rows);
+    self.node_rows.append(&mut other.node_rows);
+    self.changelog_heads.append(&mut other.changelog_heads);
+    self.put_holds.append(&mut other.put_holds);
+    self.encoded_bytes = self.encoded_bytes.saturating_add(other.encoded_bytes);
+    self.changelog_end = self.changelog_end.max(other.changelog_end);
+    self.manifest_end = self.manifest_end.max(other.manifest_end);
+    self.has_file_rows |= other.has_file_rows;
+  }
+
   /// Records a temporary `ContentStore` put hold to be released once rows take ownership or on
   /// [`Self::abort`].
   pub(crate) fn note_put_hold(&mut self, identity: ContentId) {
