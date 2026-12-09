@@ -23017,3 +23017,43 @@ done | tee <metrics>/festival8_final_r9_2026_12_08_18_23_00.log
   `deepen 14 s (922 MiB)`, `partial-clone 4 s (965 MiB)`, `partial-blame 2 s (994 MiB)`, `ssh-clone 7 s (1,020 MiB)`,
   `ssh-push 0 s (994 MiB)`, `ssh-fetch 0 s (994 MiB)`).
 - **`A-974` Verification (`e2cbe594f8..HEAD`, `0`-line code diff after `1fe957d997`, `0` new `unsafe` [`slates-git 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):** `cargo fmt --all --check`, `cargo clippy --offline -p slates-git -p slates-server --all-targets -- -D warnings` (`0` warnings), `cargo xtask check` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`, `toolchain: 1.98.1`, `capabilities: ok`), `cargo test --offline -p slates-git receive` (`79` passed, `0` failed), `cargo test --offline -p slates-server --lib repository::push` (`23` passed, `0` failed), `cargo test --offline -p slates-server --lib git_push` (`127` passed, `0` failed; `18/18` `w10_*` tests 5× consecutive = `90/90` with `0` flakes), and live R9 batch-stall & work-byte cap checks (`1,000` tags `371–511 µs`; large-update cap `0.76–3.01 ms` vs `3.23–14.37 ms` pre-fix; `ONE_CALL_BUILDS == 0`).
+
+---
+
+## Festival #9 — Wave-12 Unified Non-Spinning Parked `BulkPool` R9 Certification (`A-975`, 2026-12-08)
+
+> **Hardware, toolchain, & provenance (`AGENTS.md §5`):** Apple M5 Max (`Mac17,6`, 18 cores, 128 GiB RAM, macOS arm64),
+> Rust `1.98.1 --release`. Certifies **`A-975`** (unified non-spinning parked `BulkPool` across idle logical CPUs
+> outside spinning shards: `5` derived spinning shards + `13` active parked `BulkPool` helpers, `123,405` derived inbox
+> waiters) via `3` consecutive runs (`3` sub-runs each) of `provision_bench_w12_0`
+> (`sha256: 716002ed0cefdd7763ee3e494c989adb851ae121cb2a6bee48b5b5f48c65fac3`, paired daemon `slates-w12-0`
+> `sha256: 61e4b40ee5ea0585e93cf7d6235217fd918577455fa083f85bb889026655a1af`, `50,000 ns` AC-2.1 floor). Back-to-back
+> `64`-client oversubscribed tails raised host 1-min loadavg across Runs 1–3 (`8.57 -> 20.16 -> 27.56`), yet
+> `spinning_1_p99` cleared the `50.0 µs` AC-2.1 floor on **`3/3`** runs (`9/9` sub-runs `18.500–23.167 µs`) with
+> **`0` thousandths of a core** rest CPU across all 5 shards while all `13` parked `BulkPool` helper threads remained live.
+
+**Recorded command (`provision_bench` enforces the AC-2.1 `50,000 ns` floor gate automatically; see also `cargo xtask ratchet --provision`):**
+
+```bash
+for run in 1 2 3; do
+  echo "=== RUN $run ($(date -u)) load=$(sysctl -n vm.loadavg) ==="
+  <bench>/bin/provision_bench_w12_0
+done | tee <metrics>/festival9_r9_w12_0_2026_12_08_23_55_00.log
+```
+
+| Run (`5` derived shards + `13` active parked `BulkPool` workers, `50,000 ns` AC-2.1 floor) | UTC / `loadavg` / spin window / `rest_cpu_5_shards` | `spinning_1_p50` (med; all 3 sub-runs) | `spinning_1_p99` (med; all 3 sub-runs; AC-2.1) | `spinning_1_p999` / `max` (med) | `spinning_8_p50` / `p99` / `p999` (med) | `own_shard_1_p50` / `p99` (med) | `parked_1_p50` / `p99` / `p999` (med) |
+|---|---|---|---|---|---|---|---|
+| **Run 1** | `23:55:12Z` / `{ 8.57 8.65 8.35 }` / `2,024 ns` / **`0`** (`3,002 ms`) | `12.291 µs` (`10.583, 12.291, 12.625`) | **`21.333 µs`** (`19.917, 22.125, 21.333`, `[19.92, 22.13] µs`; **PASS**) | `29.250` / `43.834 µs` | `20.208` / `67.125` / `105.416 µs` | `6.459` / `22.750 µs` | `42.708` / `80.875` / `86.875 µs` |
+| **Run 2** | `23:55:56Z` / `{ 20.16 11.81 9.54 }` / `3,171 ns` / **`0`** (`3,005 ms`) | `11.334 µs` (`9.959, 12.167, 11.334`) | **`18.666 µs`** (`18.500, 19.292, 18.666`, `[18.50, 19.29] µs`; **PASS**) | `26.125` / `31.792 µs` | `19.541` / `66.541` / `106.083 µs` | `6.500` / `15.583 µs` | `45.000` / `86.875` / `110.834 µs` |
+| **Run 3** | `23:56:37Z` / `{ 27.56 14.80 10.74 }` / `2,255 ns` / **`0`** (`3,005 ms`) | `12.541 µs` (`10.334, 12.541, 12.667`) | **`22.083 µs`** (`20.000, 23.167, 22.083`, `[20.00, 23.17] µs`; **PASS**) | `39.083` / `51.750 µs` | `19.792` / `66.583` / `94.833 µs` | `6.208` / `23.458 µs` | `42.709` / `77.166` / `87.917 µs` |
+
+- **R9 summary (`<metrics>/festival9_r9_w12_0_2026_12_08_23_55_00.log`):** **`3/3` PASS** (`9/9` sub-runs
+  `18.500–23.167 µs < 50.000 µs`, **`> 2.15×`** headroom on the worst sub-run and **`> 2.26×`** on the worst run median
+  `22.083 µs`, **`0` thousandths of a core** rest CPU across all `5` derived shards with `13` active parked `BulkPool`
+  workers — matching Festival #8 §6C's pre-`BulkPool` `19.750 / 20.500 / 19.750 µs` / `0` rest CPU baseline with zero R9
+  regression, in contrast to raising spinning shards to `17` which regressed R9 to `156.7 µs` in Festival #3 §5).
+- **`A-975` Verification (`ee80184b7c..HEAD`, `0` new `unsafe` [`slates-server 11/11`]):** `cargo fmt --check`,
+  `cargo xtask check --offline` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`, `toolchain: 1.98.1`,
+  `capabilities: ok`), `cargo clippy --offline -p slates-server --all-targets -- -D warnings` (`0` warnings),
+  `cargo test --offline -p slates-server --lib bulk_pool` (`14` passed, `0` failed), and
+  `cargo test --offline -p slates-server --lib daemon` (`185` passed, `0` failed, `1` ignored).
