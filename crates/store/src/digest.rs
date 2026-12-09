@@ -1197,33 +1197,31 @@ mod tests {
     ));
   }
 
-  fn assert_hostile_offsets_and_interior_lens(ctx: PreDigestContext, total: u64) {
+  fn assert_slab_out_of_order(result: Result<PreDigestedSlab, StoreError>) {
+    assert!(matches!(
+      result,
+      Err(StoreError::Log(LogError::OutOfOrder(_)))
+    ));
+  }
+
+  fn assert_hostile_offsets_and_bounds(ctx: PreDigestContext, total: u64) {
     for bad_offset in [1u64, 512, 1023, 1025] {
-      assert!(matches!(
-        ctx.digest_slab(bad_offset, vec![0u8; 1024]),
-        Err(StoreError::Log(LogError::OutOfOrder(_)))
-      ));
-    }
-    for bad_len in [512usize, 1023, 1536, 3072, PIECE_BYTES + 1024] {
-      assert!(matches!(
-        ctx.digest_slab(0, vec![0u8; bad_len]),
-        Err(StoreError::Log(LogError::OutOfOrder(_)))
-      ));
-    }
-    for (offset, len) in [(1024u64, 2048usize), (2048, 4096)] {
-      assert!(matches!(
-        ctx.digest_slab(offset, vec![0u8; len]),
-        Err(StoreError::Log(LogError::OutOfOrder(_)))
-      ));
+      assert_slab_out_of_order(ctx.digest_slab(bad_offset, vec![0u8; 1024]));
     }
     assert!(matches!(
       ctx.digest_slab(u64::MAX - 512, vec![0u8; 1024]),
       Err(StoreError::Log(LogError::TooLarge))
     ));
-    assert!(matches!(
-      ctx.digest_slab(total, vec![0u8; 1024]),
-      Err(StoreError::Log(LogError::OutOfOrder(_)))
-    ));
+    assert_slab_out_of_order(ctx.digest_slab(total, vec![0u8; 1024]));
+  }
+
+  fn assert_hostile_interior_lens(ctx: PreDigestContext) {
+    for bad_len in [512usize, 1023, 1536, 3072, PIECE_BYTES + 1024] {
+      assert_slab_out_of_order(ctx.digest_slab(0, vec![0u8; bad_len]));
+    }
+    for (offset, len) in [(1024u64, 2048usize), (2048, 4096)] {
+      assert_slab_out_of_order(ctx.digest_slab(offset, vec![0u8; len]));
+    }
   }
 
   fn assert_hostile_cv_stack_transitions(seal: [u8; SEAL_BYTES], ctx: PreDigestContext) {
@@ -1259,7 +1257,8 @@ mod tests {
     let total = u64::try_from(slab_cap * 4).unwrap();
     let ctx = PreDigestContext::new(128, total, SectionKind::Payload, seal, 1).unwrap();
     assert_hostile_kinds_and_sizes(seal, ctx, slab_cap);
-    assert_hostile_offsets_and_interior_lens(ctx, total);
+    assert_hostile_offsets_and_bounds(ctx, total);
+    assert_hostile_interior_lens(ctx);
     assert_hostile_cv_stack_transitions(seal, ctx);
   }
 

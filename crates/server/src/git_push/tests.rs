@@ -14509,13 +14509,15 @@ fn w13_2_c1_clamp_admittable(
 /// Polls until `state.store.admittable()` returns to `expected` (reclaiming settled `BulkPool`
 /// cancellations), asserting zero `ShardBudget` leak within a generous hang-guard bound.
 async fn w13_2_c1_wait_budget_restored(expected: u64) {
-  for _ in 0..40_000 {
+  let deadline = std::time::Instant::now() + HISTORY_PATIENCE;
+  while std::time::Instant::now() < deadline {
     crate::vcs_store::parallel_read::reclaim_settled_cancellations();
     if on_state(|state| state.store.admittable()) == expected {
       return;
     }
     slates_rt::futures::yield_now().await;
   }
+  crate::vcs_store::parallel_read::reclaim_settled_cancellations();
   let actual = on_state(|state| state.store.admittable());
   assert_eq!(
     actual, expected,
@@ -14545,14 +14547,92 @@ async fn w13_2_c1_land_one_payload(
   open.commit().await
 }
 
+/// Verifies part `(a)` of [`w13_2_c1_parallel_write_recycling_shrink_and_piecewise_fallback`]:
+/// constrained `ShardBudget` forces both `fit_slab_bytes` shrink and `recycled.pop()` buffer
+/// reuse while advancing both process-global and shard-local pre-digested slab counters.
+async fn w13_2_c1_assert_shrink_and_recycle(
+  handle: &slates_store::owner::StoreHandle,
+  shrink_payload: &[u8],
+  slab_cap: usize,
+) -> slates_store::log::Located {
+  use core::sync::atomic::Ordering;
+  use slates_store::STORE_PREDIGESTED_SLAB_BYTES;
+  use slates_store::store::PIECE_BYTES;
+
+  let workers = crate::bulk_pool::worker_count();
+  // Clamp admittable to ~576 KiB -> fair share ~288 KiB -> `fit_slab_bytes` shrinks `slab_bytes`
+  // to 256 KiB, yielding 5 slabs (>= 4 -> `recycled.pop()` reuses returned buffers across slabs).
+  let pack_a = w13_2_c1_stage_payload(shrink_payload);
+  let leave_a = u64::try_from(PIECE_BYTES * 9).unwrap();
+  let _clamp_a = w13_2_c1_clamp_admittable(leave_a);
+  let before_budget = on_state(|state| state.store.admittable());
+  let before_offloaded = crate::bulk_pool::counts().offloaded_items;
+  let before_slab_bytes = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
+  let before_local_a = crate::git_push::parallel_write::shard_predigested_slab_bytes();
+  let loc_a = w13_2_c1_land_one_payload(handle, 1, pack_a).await.unwrap();
+  let offloaded_a = crate::bulk_pool::counts()
+    .offloaded_items
+    .saturating_sub(before_offloaded);
+  let cap_a = on_state(|state| {
+    state
+      .refusals
+      .get(crate::git_push::LAND_BUFFER_MOST)
+      .copied()
+      .unwrap_or(0)
+  });
+  let expected_len = u64::try_from(shrink_payload.len()).unwrap();
+  assert_eq!(on_state(|state| state.store.admittable()), before_budget);
+  assert!(
+    cap_a > 0 && cap_a < u64::try_from(slab_cap).unwrap(),
+    "expected fit_slab_bytes shrink below {slab_cap}, got LAND_BUFFER_MOST={cap_a}"
+  );
+  if workers >= 1 {
+    assert_eq!(
+      offloaded_a, 5,
+      "expected exact 5 BulkPool offloaded slabs (4 full 256 KiB + 1 tail)"
+    );
+  }
+  assert!(STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed) >= before_slab_bytes + expected_len);
+  assert_eq!(
+    crate::git_push::parallel_write::shard_predigested_slab_bytes(),
+    before_local_a + expected_len,
+    "shard-local predigested slab counter must advance by exact payload length"
+  );
+  loc_a
+}
+
+/// Verifies part `(b)` of [`w13_2_c1_parallel_write_recycling_shrink_and_piecewise_fallback`]:
+/// `admittable < PIECE_BYTES` forces plain `open.section`/`part` piecewise fallback with zero
+/// `BulkPool` offloads and zero shard-local `part_predigested` slab bytes (immune to parallel
+/// tests on other threads).
+async fn w13_2_c1_assert_piecewise_fallback(
+  handle: &slates_store::owner::StoreHandle,
+  fallback_payload: &[u8],
+) -> slates_store::log::Located {
+  let pack_b = w13_2_c1_stage_payload(fallback_payload);
+  let _clamp_b = w13_2_c1_clamp_admittable(1024);
+  let before_offloaded_b = crate::bulk_pool::counts().offloaded_items;
+  let before_local_b = crate::git_push::parallel_write::shard_predigested_slab_bytes();
+  let loc_b = w13_2_c1_land_one_payload(handle, 2, pack_b).await.unwrap();
+  assert_eq!(
+    crate::bulk_pool::counts().offloaded_items,
+    before_offloaded_b,
+    "piecewise fallback must not offload slabs"
+  );
+  assert_eq!(
+    crate::git_push::parallel_write::shard_predigested_slab_bytes(),
+    before_local_b,
+    "piecewise fallback must use plain open.section/part, not part_predigested"
+  );
+  loc_b
+}
+
 /// Wave 13.2 `W13.2-C1`: exercises (a) `>= 4` slabs under a constrained `ShardBudget` forcing BOTH
 /// `fit_slab_bytes` shrink AND `recycled.pop()` buffer reuse with exact `BulkPool`
 /// `offloaded_items == total_slabs` (zero interference from pack verify), and (b)
 /// `stream_piecewise_fallback` end-to-end when `admittable < PIECE_BYTES`.
 #[test]
 fn w13_2_c1_parallel_write_recycling_shrink_and_piecewise_fallback() {
-  use core::sync::atomic::Ordering;
-  use slates_store::STORE_PREDIGESTED_SLAB_BYTES;
   use slates_store::digest::predigest_slab_cap;
   use slates_store::store::{PIECE_BYTES, Store};
 
@@ -14568,61 +14648,8 @@ fn w13_2_c1_parallel_write_recycling_shrink_and_piecewise_fallback() {
   let (shrink_landed, fallback_landed) = crate::test_store::run_on_first(
     &daemon,
     move || async move {
-      let workers = crate::bulk_pool::worker_count();
-      // (a) Clamp admittable to ~600 KiB -> fair share ~300 KiB -> `fit_slab_bytes` shrinks
-      // `slab_bytes` to 256 KiB, yielding 5 slabs (>= 4 -> `recycled.pop()` reuses the returned
-      // buffer across slabs 1..=4).
-      let pack_a = w13_2_c1_stage_payload(&shrink_clone);
-      let leave_a = u64::try_from(PIECE_BYTES * 9).unwrap();
-      let _clamp_a = w13_2_c1_clamp_admittable(leave_a);
-      let before_budget = on_state(|state| state.store.admittable());
-      let before_offloaded = crate::bulk_pool::counts().offloaded_items;
-      let before_slab_bytes = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
-      let loc_a = w13_2_c1_land_one_payload(&handle, 1, pack_a).await.unwrap();
-      let offloaded_a = crate::bulk_pool::counts()
-        .offloaded_items
-        .saturating_sub(before_offloaded);
-      let cap_a = on_state(|state| {
-        state
-          .refusals
-          .get(crate::git_push::LAND_BUFFER_MOST)
-          .copied()
-          .unwrap_or(0)
-      });
-      assert_eq!(on_state(|state| state.store.admittable()), before_budget);
-      assert!(
-        cap_a > 0 && cap_a < u64::try_from(slab_cap).unwrap(),
-        "expected fit_slab_bytes shrink below {slab_cap}, got LAND_BUFFER_MOST={cap_a}"
-      );
-      if workers >= 1 {
-        assert_eq!(
-          offloaded_a, 5,
-          "expected exact 5 BulkPool offloaded slabs (4 full 256 KiB + 1 tail)"
-        );
-      }
-      assert!(
-        STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed)
-          >= before_slab_bytes + u64::try_from(shrink_clone.len()).unwrap()
-      );
-      drop(_clamp_a);
-
-      // (b) Clamp admittable to 1024 B (< PIECE_BYTES) -> `acquire_write_plan` returns `None`,
-      // running plain `open.section` + `stream_piecewise_fallback` end-to-end.
-      let pack_b = w13_2_c1_stage_payload(&fallback_clone);
-      let _clamp_b = w13_2_c1_clamp_admittable(1024);
-      let before_offloaded_b = crate::bulk_pool::counts().offloaded_items;
-      let before_slab_b = STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed);
-      let loc_b = w13_2_c1_land_one_payload(&handle, 2, pack_b).await.unwrap();
-      assert_eq!(
-        crate::bulk_pool::counts().offloaded_items,
-        before_offloaded_b,
-        "piecewise fallback must not offload slabs"
-      );
-      assert_eq!(
-        STORE_PREDIGESTED_SLAB_BYTES.load(Ordering::Relaxed),
-        before_slab_b,
-        "piecewise fallback must use plain open.section/part, not part_predigested"
-      );
+      let loc_a = w13_2_c1_assert_shrink_and_recycle(&handle, &shrink_clone, slab_cap).await;
+      let loc_b = w13_2_c1_assert_piecewise_fallback(&handle, &fallback_clone).await;
       (loc_a, loc_b)
     },
     HISTORY_PATIENCE,
@@ -14658,17 +14685,147 @@ async fn w13_2_c1_poll_once<F: core::future::Future + Unpin>(fut: &mut F) -> boo
   .await
 }
 
+/// Polls `fut` in bounded cooperative steps until `fut` finishes, `workers == 0`, or at least one
+/// `BulkPool` slab has been offloaded (`offloaded_items > before_offloaded`), returning whether
+/// `fut` finished.
+async fn w13_2_c1_poll_until_offloaded<F: core::future::Future + Unpin>(
+  fut: &mut F,
+  workers: usize,
+  before_offloaded: u64,
+) -> bool {
+  let deadline = std::time::Instant::now() + HISTORY_PATIENCE;
+  while std::time::Instant::now() < deadline {
+    let finished = w13_2_c1_poll_once(fut).await;
+    if finished || workers == 0 || crate::bulk_pool::counts().offloaded_items > before_offloaded {
+      return finished;
+    }
+    slates_rt::futures::yield_now().await;
+  }
+  false
+}
+
+/// Verifies part `(c)` of [`w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak`]:
+/// dropping [`ShardBudgetGuard`] while TLS `STATE` is mutably borrowed (`StateAccess::Borrowed`)
+/// restores exact credit with zero leak.
+fn w13_2_c1_assert_borrowed_guard_drop() {
+  use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
+  use slates_store::store::PIECE_BYTES;
+
+  let charge = u64::try_from(PIECE_BYTES * 2).unwrap();
+  let budget_before = on_state(|state| state.store.admittable());
+  let guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
+  assert_eq!(
+    on_state(|state| state.store.admittable()),
+    budget_before - charge
+  );
+  on_state(|_| drop(guard));
+  assert_eq!(
+    on_state(|state| state.store.admittable()),
+    budget_before,
+    "ShardBudgetGuard dropped under StateAccess::Borrowed must restore exact credit"
+  );
+}
+
+/// Verifies part `(d1)` of [`w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak`]:
+/// mid-pipeline `StoreError::NotStaged` after `>= 2` offloaded slabs have completed on `BulkPool`
+/// while slab 2 is still in flight cancels cleanly and restores exact `ShardBudget`.
+async fn w13_2_c1_assert_mid_pipeline_not_staged(
+  handle: &slates_store::owner::StoreHandle,
+  slab_cap: usize,
+) {
+  use slates_store::owner::OwnerError;
+  use slates_store::staging::Identity;
+  use slates_store::store::{PIECE_BYTES, StoreError};
+
+  // Clamp `admittable` so `fair_budget` admits `max_in_flight == 2` at `slab_cap`: slabs 0..2
+  // join on `BulkPool` (`offloaded_items >= before_d1 + 2`) while slab 2 stays in flight when
+  // slab 3 triggers `StoreError::NotStaged`.
+  let blocks = u64::try_from(slab_cap.div_ceil(PIECE_BYTES)).unwrap();
+  let digest_width = u64::try_from(core::mem::size_of::<Identity>()).unwrap();
+  let one_cap_charge = u64::try_from(slab_cap).unwrap() + blocks * digest_width;
+  let inbox = u64::try_from(crate::bulk_pool::INBOX_SLOTS).unwrap().max(1);
+  let leave_d1 = (one_cap_charge * 2 + 64) * inbox;
+  let _clamp_d1 = w13_2_c1_clamp_admittable(leave_d1);
+
+  let three_slabs = w13_2_c1_pattern(slab_cap * 3, 0x73);
+  let (id_short, len_short) = w13_2_c1_stage_payload(&three_slabs);
+  let workers = crate::bulk_pool::worker_count();
+  let budget_d1 = on_state(|state| state.store.admittable());
+  let before_d1 = crate::bulk_pool::counts().offloaded_items;
+  let err = w13_2_c1_land_one_payload(
+    handle,
+    1,
+    (id_short, len_short + u64::try_from(slab_cap).unwrap()),
+  )
+  .await;
+  assert!(matches!(err, Err(OwnerError::Store(StoreError::NotStaged))));
+  let after_d1 = crate::bulk_pool::counts().offloaded_items;
+  if workers >= 1 {
+    assert!(
+      after_d1 >= before_d1 + 2,
+      "expected >= 2 BulkPool offloaded slabs before mid-pipeline NotStaged, got delta {}",
+      after_d1.saturating_sub(before_d1)
+    );
+  }
+  w13_2_c1_wait_budget_restored(budget_d1).await;
+}
+
+/// Verifies part `(d2)` of [`w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak`]:
+/// dropping an active `land_payload_parallel` future AFTER `BulkPool` helpers have genuinely
+/// offloaded slabs (never before `section_predigest` returns) cancels cleanly with zero
+/// `ShardBudget` leak.
+async fn w13_2_c1_assert_mid_flight_cancel(
+  handle: &slates_store::owner::StoreHandle,
+  slab_cap: usize,
+) {
+  use slates_store::log::{Header, Tool};
+
+  let four_slabs = w13_2_c1_pattern(slab_cap * 4, 0x84);
+  let pack_cancel = w13_2_c1_stage_payload(&four_slabs);
+  let workers = crate::bulk_pool::worker_count();
+  let before_offloaded = crate::bulk_pool::counts().offloaded_items;
+  let budget_d2 = on_state(|state| state.store.admittable());
+  let header = Header {
+    tool: Tool::Git,
+    repository: 0xC1,
+    sequence: 2,
+    judged_over: 1,
+    grant: handle.grant(),
+    work: 2,
+    time_ns: 2000,
+    sections: 1,
+  };
+  let mut open = handle.begin(header).await.unwrap();
+  {
+    let mut fut = Box::pin(crate::git_push::parallel_write::land_payload_parallel(
+      &mut open,
+      pack_cancel,
+    ));
+    let finished = w13_2_c1_poll_until_offloaded(&mut fut, workers, before_offloaded).await;
+    assert!(
+      !finished,
+      "multi-slab parallel write must suspend mid-flight before completion"
+    );
+    if workers >= 1 {
+      assert!(
+        crate::bulk_pool::counts().offloaded_items > before_offloaded,
+        "mid-flight cancellation must observe >= 1 BulkPool offloaded slab before drop"
+      );
+    }
+    drop(fut);
+  }
+  drop(open);
+  w13_2_c1_wait_budget_restored(budget_d2).await;
+}
+
 /// Wave 13.2 `W13.2-C1`: proves zero `ShardBudget` leaks and clean `Store::scrub()` across:
 /// (c) `ShardBudgetGuard` dropped while TLS `STATE` is mutably borrowed (`StateAccess::Borrowed`);
 /// (d1) mid-pipeline `StoreError::NotStaged` error while earlier slabs are digesting on `BulkPool`;
 /// (d2) mid-flight future drop / cancellation while `BulkPool` helpers are actively digesting.
 #[test]
 fn w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak() {
-  use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
   use slates_store::digest::predigest_slab_cap;
-  use slates_store::log::{Header, Tool};
-  use slates_store::owner::OwnerError;
-  use slates_store::store::{PIECE_BYTES, Store, StoreError};
+  use slates_store::store::Store;
 
   let slab_cap = predigest_slab_cap().get();
   let (mut store, daemon) = crate::test_store::audit_daemon_stored();
@@ -14678,64 +14835,9 @@ fn w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak() {
   crate::test_store::run_on_first(
     &daemon,
     move || async move {
-      // (c) `ShardBudgetGuard` dropped inside `with_state` (`StateAccess::Borrowed`) -> zero leak.
-      let charge = u64::try_from(PIECE_BYTES * 2).unwrap();
-      let budget_before = on_state(|state| state.store.admittable());
-      let guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).unwrap();
-      assert_eq!(
-        on_state(|state| state.store.admittable()),
-        budget_before - charge
-      );
-      on_state(|_| drop(guard));
-      assert_eq!(
-        on_state(|state| state.store.admittable()),
-        budget_before,
-        "ShardBudgetGuard dropped under StateAccess::Borrowed must restore exact credit"
-      );
-
-      // (d1) Mid-pipeline `NotStaged`: stage 2 slabs, request 3 slabs so slab 2 errors while
-      // slabs 0..2 are in flight on `BulkPool` helpers.
-      let two_slabs = w13_2_c1_pattern(slab_cap * 2, 0x73);
-      let (id_short, len_short) = w13_2_c1_stage_payload(&two_slabs);
-      let budget_d1 = on_state(|state| state.store.admittable());
-      let err = w13_2_c1_land_one_payload(
-        &handle,
-        1,
-        (id_short, len_short + u64::try_from(slab_cap).unwrap()),
-      )
-      .await;
-      assert!(matches!(err, Err(OwnerError::Store(StoreError::NotStaged))));
-      w13_2_c1_wait_budget_restored(budget_d1).await;
-
-      // (d2) Mid-flight future drop / cancellation while `BulkPool` helpers are digesting 4 slabs.
-      let four_slabs = w13_2_c1_pattern(slab_cap * 4, 0x84);
-      let pack_cancel = w13_2_c1_stage_payload(&four_slabs);
-      let budget_d2 = on_state(|state| state.store.admittable());
-      let header = Header {
-        tool: Tool::Git,
-        repository: 0xC1,
-        sequence: 2,
-        judged_over: 1,
-        grant: handle.grant(),
-        work: 2,
-        time_ns: 2000,
-        sections: 1,
-      };
-      let mut open = handle.begin(header).await.unwrap();
-      {
-        let mut fut = Box::pin(crate::git_push::parallel_write::land_payload_parallel(
-          &mut open,
-          pack_cancel,
-        ));
-        let finished = w13_2_c1_poll_once(&mut fut).await;
-        assert!(
-          !finished,
-          "multi-slab parallel write must suspend on first poll"
-        );
-        drop(fut);
-      }
-      drop(open);
-      w13_2_c1_wait_budget_restored(budget_d2).await;
+      w13_2_c1_assert_borrowed_guard_drop();
+      w13_2_c1_assert_mid_pipeline_not_staged(&handle, slab_cap).await;
+      w13_2_c1_assert_mid_flight_cancel(&handle, slab_cap).await;
     },
     HISTORY_PATIENCE,
   );

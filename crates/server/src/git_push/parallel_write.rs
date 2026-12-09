@@ -40,6 +40,47 @@ use crate::vcs_store::parallel_read::{
   BatchCancelHandle, HelperCancelGuard, InFlightBatchGuard, ShardBudgetGuard,
 };
 
+#[cfg(test)]
+std::thread_local! {
+  /// Test-only per-thread mirror of pre-digested slab bytes sent through `open.part_predigested`
+  /// on the calling shard so piecewise-fallback tests are immune to concurrent pre-digested writes
+  /// on other test threads.
+  static SHARD_PREDIGESTED_SLAB_BYTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Returns pre-digested slab bytes sent through `open.part_predigested` on the calling shard
+/// thread (tests only).
+#[cfg(test)]
+pub(crate) fn shard_predigested_slab_bytes() -> u64 {
+  SHARD_PREDIGESTED_SLAB_BYTES.with(core::cell::Cell::get)
+}
+
+/// Records `bytes` sent via `open.part_predigested` into this shard's test-only counter (no-op in
+/// non-test builds).
+#[inline]
+fn record_shard_predigested_slab_bytes(bytes: usize) {
+  #[cfg(test)]
+  {
+    let delta = u64::try_from(bytes).unwrap_or(u64::MAX);
+    let _ =
+      SHARD_PREDIGESTED_SLAB_BYTES.try_with(|cell| cell.set(cell.get().saturating_add(delta)));
+  }
+  #[cfg(not(test))]
+  let _ = bytes;
+}
+
+/// Sends one [`PreDigestedSlab`] through `open.part_predigested` and updates the calling shard's
+/// test-only byte counter after acceptance.
+async fn send_predigested_slab(
+  open: &mut SlicedLanding,
+  slab: PreDigestedSlab,
+) -> Result<Vec<u8>, OwnerError> {
+  let slab_len = slab.len();
+  let returned = open.part_predigested(slab).await?;
+  record_shard_predigested_slab_bytes(slab_len);
+  Ok(returned)
+}
+
 /// Execution strategy selected by [`plan_slab_geometry`]: offloaded onto `BulkPool` helpers
 /// whenever `workers >= 1` and `len > PIECE_BYTES`, or R9-paced [`PIECE_BYTES`] inline slabs when
 /// `workers == 0` or `len <= PIECE_BYTES` (R8, R9).
@@ -372,7 +413,7 @@ async fn stream_inline_range(
     let slab = ctx
       .digest_slab(slab_offset, owned)
       .map_err(OwnerError::Store)?;
-    *buffer = open.part_predigested(slab).await?;
+    *buffer = send_predigested_slab(open, slab).await?;
   }
   Ok(())
 }
@@ -469,7 +510,7 @@ async fn drain_one_in_flight(
   let SlabTaskOutput { result, _cancel } = job.join().await.ok_or(OwnerError::Gone)?;
   drop(_cancel);
   let slab = result.map_err(OwnerError::Store)?.ok_or(OwnerError::Gone)?;
-  let returned = open.part_predigested(slab).await?;
+  let returned = send_predigested_slab(open, slab).await?;
   if recycled.len() < max_in_flight {
     recycled.push(returned);
   }

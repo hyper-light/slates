@@ -1123,7 +1123,7 @@ impl BlockDigestAccumulator {
 /// [`PlainBlake3CvStack`] on [`Store::landing_section_predigest`] sections (`relentless-ceiling`).
 #[derive(Debug)]
 enum SectionPlainHasher {
-  Native(blake3::Hasher),
+  Native(Box<blake3::Hasher>),
   PreDigest(PlainBlake3CvStack),
 }
 
@@ -1229,7 +1229,7 @@ impl OpenPayloads {
     let blocks = (len > piece_cap).then(|| BlockDigestAccumulator::new(seal, offset, len));
     let hasher = match predigest_token {
       Some(_) => SectionPlainHasher::PreDigest(PlainBlake3CvStack::new()),
-      None => SectionPlainHasher::Native(blake3::Hasher::new()),
+      None => SectionPlainHasher::Native(Box::new(blake3::Hasher::new())),
     };
     self.active = Some(OpenKeyedSection {
       kind,
