@@ -9711,11 +9711,16 @@ fn verify_git_push_two_and_refresh(
       .expect("git repo record")
       .id
   });
-  let refreshed_ok = crate::daemon::observe_at(daemon, git_owner, move |_state| {
-    let _ = crate::vcs_http::git::cache::refresh_repo_snapshot_after_push(refreshed);
-    true
-  });
-  assert!(refreshed_ok);
+  let refreshed_ok = crate::test_store::run_at(
+    daemon,
+    git_owner,
+    move || async move { crate::vcs_http::git::cache::refresh_repo_snapshot_after_push(refreshed) },
+    std::time::Duration::from_secs(5),
+  );
+  assert!(
+    refreshed_ok,
+    "refresh_repo_snapshot_after_push must succeed outside observe_at on owner shard"
+  );
 }
 
 fn verify_git_five_shard_parity(
@@ -9771,6 +9776,16 @@ fn assert_hg_push_clean(port: u16, hg_name: &str, bundle: &[u8], label: &str) {
   assert_hg_answered(&(st, String::new(), body));
 }
 
+fn sum_shard_state_counter(daemon: &Daemon, shards: usize, counter: &'static str) -> u64 {
+  (0..shards)
+    .map(|partition| {
+      crate::daemon::observe_at(daemon, partition, move |state| {
+        state.refusals.get(counter).copied().unwrap_or(0)
+      })
+    })
+    .fold(0, u64::saturating_add)
+}
+
 fn assert_hg_post_push_and_policy_deny(
   daemon: &Daemon,
   port: u16,
@@ -9780,6 +9795,11 @@ fn assert_hg_post_push_and_policy_deny(
   (hg_node1_hex, hg_node2_hex): (&str, &str),
 ) {
   let hg_post_push_before = crate::vcs_http::hg_cache::hg_capabilities_post_push_hits();
+  let shard_post_push_before = sum_shard_state_counter(
+    daemon,
+    5,
+    crate::vcs_http::hg_cache::HG_CAPABILITIES_POST_PUSH_HITS,
+  );
   for probe in 0..5 {
     let (st_c, fixed_c, _) = fresh_conn_request(port, hg_caps_reader);
     assert_eq!((st_c, fixed_c), (200, true));
@@ -9792,9 +9812,20 @@ fn assert_hg_post_push_and_policy_deny(
     );
   }
   let hg_post_push_after = crate::vcs_http::hg_cache::hg_capabilities_post_push_hits();
+  let shard_post_push_after = sum_shard_state_counter(
+    daemon,
+    5,
+    crate::vcs_http::hg_cache::HG_CAPABILITIES_POST_PUSH_HITS,
+  );
+  let atomic_delta = hg_post_push_after.saturating_sub(hg_post_push_before);
+  let shard_delta = shard_post_push_after.saturating_sub(shard_post_push_before);
   assert!(
-    hg_post_push_after > hg_post_push_before,
+    atomic_delta > 0,
     "HG_CAPABILITIES_POST_PUSH_HITS must advance after Hg push: {hg_post_push_before} -> {hg_post_push_after}"
+  );
+  assert_eq!(
+    shard_delta, atomic_delta,
+    "ShardState HG_CAPABILITIES_POST_PUSH_HITS must equal atomic counter on fast-path hits: shard {shard_post_push_before}->{shard_post_push_after} (delta {shard_delta}) vs atomic delta {atomic_delta}"
   );
 
   // Tighten Hg policy to owner-only -> POLICY_EPOCHS bumps -> reader capabilities immediately 403!
@@ -9938,7 +9969,6 @@ fn w13_7_r1_blocker2_edge_cache_yielded_repositories_aba_invalidates() {
       cfg.host_epoch = slates_db::register::HostEpoch(cfg.host_epoch.0.saturating_add(1));
       let members = vec![cfg.owner];
       crate::readmission::install_placement(state, cfg, &members);
-      crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
       let seq_after = state.db.next_seq();
       let len_after = state.yielded_repositories.len();
       let r2_yielded = state.yielded_repositories.contains(&r2_id);
@@ -10017,9 +10047,19 @@ fn w13_7_r1_blocker3_hg_warm_stream_clone_uses_direct_bulk_lease_slice() {
 
   let hits_before = crate::vcs_http::hg_cache::hg_bulk_cache_hits();
   let direct_before = crate::vcs_http::hg_cache::hg_bulk_direct_stream_bytes();
+  let shard_direct_before = sum_shard_state_counter(
+    &daemon,
+    2,
+    crate::vcs_http::hg_cache::HG_BULK_DIRECT_STREAM_BYTES,
+  );
   let (warm_status, warm_fixed, warm_body) = fresh_conn_request(port, &stream_req);
   let hits_after = crate::vcs_http::hg_cache::hg_bulk_cache_hits();
   let direct_after = crate::vcs_http::hg_cache::hg_bulk_direct_stream_bytes();
+  let shard_direct_after = sum_shard_state_counter(
+    &daemon,
+    2,
+    crate::vcs_http::hg_cache::HG_BULK_DIRECT_STREAM_BYTES,
+  );
   daemon.stop();
 
   assert_eq!((warm_status, warm_fixed), (200, true));
@@ -10035,5 +10075,10 @@ fn w13_7_r1_blocker3_hg_warm_stream_clone_uses_direct_bulk_lease_slice() {
   assert!(
     direct_after >= expected_min,
     "hg_bulk_direct_stream_bytes must advance via HgExchange::reply_into: {direct_before} -> {direct_after} (expected >= {expected_min})"
+  );
+  assert_eq!(
+    shard_direct_after.saturating_sub(shard_direct_before),
+    direct_after.saturating_sub(direct_before),
+    "ShardState HG_BULK_DIRECT_STREAM_BYTES must match atomic counter on BulkDirectGuard drop"
   );
 }

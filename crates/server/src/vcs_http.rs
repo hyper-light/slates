@@ -495,6 +495,10 @@ pub(crate) trait Exchange {
     }
     Ok(more)
   }
+  /// Notifies the exchange that the most recent chunk handed to [`Exchange::reply_into`]'s `emit`
+  /// callback was rejected or failed before transmission, so direct-stream byte accounting
+  /// excludes that unaccepted chunk. Nothing by default.
+  fn reject_emitted_chunk(&mut self) {}
   /// Hears one write of what the connection sent while this exchange was served (A-859 part A): its bytes, how long the
   /// peer took them in, and whether the write found the socket full. Nothing by default; git's fetch learns its link's
   /// price from it.
@@ -1039,6 +1043,14 @@ impl<G: Exchange, H: Exchange, S: Exchange> Exchange for ToolExchange<G, H, S> {
       Self::Git(exchange) => exchange.reply_into(scratch, gone, emit).await,
       Self::Hg(exchange) => exchange.reply_into(scratch, gone, emit).await,
       Self::Svn(exchange) => exchange.reply_into(scratch, gone, emit).await,
+    }
+  }
+
+  fn reject_emitted_chunk(&mut self) {
+    match self {
+      Self::Git(exchange) => exchange.reject_emitted_chunk(),
+      Self::Hg(exchange) => exchange.reject_emitted_chunk(),
+      Self::Svn(exchange) => exchange.reject_emitted_chunk(),
     }
   }
 
@@ -1668,7 +1680,8 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
       return None;
     }
     let raw_auth = head.field(b"authorization").ok()??;
-    let from_req1_l1 = self.resolve_fast_auth(head, raw_auth)?;
+    let fresh_conn = self.last_proven.is_none();
+    let from_l1 = self.resolve_fast_auth(head, raw_auth)?;
     let proven = &self.last_proven.as_ref()?.proven;
     let might_be_hg = matches!(
       head.target,
@@ -1682,15 +1695,15 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
         .try_prepare_fast_proven(head, buffered_body, proven)
     };
     let Some(prepared) = prepared else {
-      if from_req1_l1 {
+      if from_l1 {
         self.pending_fast_auth = Some(PendingFastAuth::ProvenFromL1);
       }
       return None;
     };
-    if from_req1_l1 {
-      record_try_prepare_fast_req1_hit();
-    } else {
-      record_keepalive_auth_hit();
+    match (from_l1, fresh_conn) {
+      (true, true) => record_try_prepare_fast_req1_hit(),
+      (false, _) => record_keepalive_auth_hit(),
+      (true, false) => {}
     }
     if might_be_hg {
       record_hg_l1_auth_hit();
@@ -2473,6 +2486,9 @@ struct Parts<S: Site> {
   /// by `Parts::decide` in the same turn so warm keep-alive requests skip a redundant clock read
   /// without ever carrying a stale `Phase::Body`/`Phase::Handshake` timestamp across pipelined turns.
   turn_ns: Option<u64>,
+  /// Whether [`Self::reserve_stream_buffers`] has already run on this connection, avoiding repeat
+  /// `getsockname`/`setsockopt`/`getsockopt` syscalls across keep-alive streaming replies.
+  stream_buffers_reserved: bool,
   /// The bytes the connection has written on this shard: what an abnormal end logs beside its reason ([`count_end`]).
   written: u64,
 }
@@ -3072,13 +3088,19 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Sizes a loopback socket's kernel send/receive buffers once when a connection enters multi-turn
-  /// reply streaming: derives a multi-MiB target (`large_class_bytes * 4`, covering two in-flight
-  /// write bursts plus two peer-drain bursts) and probes the host kernel's accepted ceiling once
-  /// per process (falling back by halving down to `Bounds::room`). Non-loopback connections are
-  /// left untouched so macOS/Windows kernel WAN TCP buffer autosizing stays active; failures are
-  /// counted rather than discarded.
-  fn reserve_stream_buffers(&self) {
+  /// Sizes a loopback socket's kernel send buffer (`SO_SNDBUF`) once per connection when it first
+  /// enters multi-turn or fixed-chunk reply streaming: derives a multi-MiB target
+  /// (`large_class_bytes * 4`, covering two in-flight write bursts plus two peer-drain bursts) and
+  /// clamps directly against `TcpStream::probed_max_sockbuf_bytes(target)` (single `setsockopt`
+  /// with one `Bounds::room` fallback; receive buffer left untouched for send-only streaming, and
+  /// Linux TCP autotuning left unlocked). Non-loopback connections are left untouched so
+  /// macOS/Windows kernel WAN TCP buffer autosizing stays active; failures are counted rather than
+  /// discarded.
+  fn reserve_stream_buffers(&mut self) {
+    if self.stream_buffers_reserved {
+      return;
+    }
+    self.stream_buffers_reserved = true;
     let Ok(local) = self.socket.stream.local_addr() else {
       return;
     };
@@ -3353,12 +3375,16 @@ impl<S: Site> Parts<S> {
         }
       }
       DirectChunk::AdmitFailed => {
-        clear_bounded_reply(&mut self.reply);
+        if let Some(started) = self.service.as_mut() {
+          started.exchange.reject_emitted_chunk();
+        }
         self.service = None;
         return FixedChunkStep::Early(Flow::Go);
       }
       DirectChunk::HeadFailed | DirectChunk::SocketError => {
-        clear_bounded_reply(&mut self.reply);
+        if let Some(started) = self.service.as_mut() {
+          started.exchange.reject_emitted_chunk();
+        }
         self.service = None;
         connection.abort_fixed_write();
         return FixedChunkStep::Early(Flow::End(Why::Failed));
@@ -3369,7 +3395,6 @@ impl<S: Site> Parts<S> {
       DirectChunk::Partial { total } => {
         let flow = self.finish_direct_partial(phase, total, pending_tail).await;
         if matches!(flow, Flow::End(_)) {
-          clear_bounded_reply(&mut self.reply);
           self.service = None;
           connection.abort_fixed_write();
           return FixedChunkStep::Early(flow);
@@ -3410,12 +3435,10 @@ impl<S: Site> Parts<S> {
     head_written: &mut bool,
   ) -> FixedChunkStep {
     if !connection.admit_fixed_chunk(0) {
-      clear_bounded_reply(&mut self.reply);
       self.service = None;
       return FixedChunkStep::Early(Flow::Go);
     }
     let Some(fixed) = connection.begin_fixed_head() else {
-      clear_bounded_reply(&mut self.reply);
       self.service = None;
       connection.abort_fixed_write();
       return FixedChunkStep::Early(Flow::End(Why::Failed));
@@ -3426,7 +3449,6 @@ impl<S: Site> Parts<S> {
       .finish_direct_partial(phase, head_bytes.len(), &head_bytes)
       .await;
     if matches!(flow, Flow::End(_)) {
-      clear_bounded_reply(&mut self.reply);
       self.service = None;
       connection.abort_fixed_write();
       return FixedChunkStep::Early(flow);
@@ -3487,14 +3509,18 @@ impl<S: Site> Parts<S> {
     head_written: bool,
     status: Status,
   ) -> Flow {
-    clear_bounded_reply(&mut self.reply);
     self.service = None;
     if head_written {
+      // Its head is out, so the client sees its connection end, not this status: logged (goal 93).
+      slates_machine::log_line!(
+        "slates-server: a version-control HTTP reply under way was failed {status:?}"
+      );
       connection.abort_fixed_write();
+      Flow::End(Why::Failed)
     } else {
       connection.fail(status);
+      Flow::Go
     }
-    Flow::Go
   }
 
   /// Records one completed cleartext fixed-length `writev` reply in both shard roofline counters
@@ -3977,6 +4003,7 @@ async fn drive<S, M>(
     reply: Vec::new(),
     head_fields: Vec::new(),
     turn_ns: None,
+    stream_buffers_reserved: false,
     written: 0,
   };
   match parts.serve(&mut connection).await {

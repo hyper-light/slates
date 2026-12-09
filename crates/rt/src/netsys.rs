@@ -110,6 +110,130 @@ pub(crate) fn linux_round_trip_in(
 #[cfg(any(test, not(target_os = "linux")))]
 const SOCKBUF_PROBE_STEP: usize = 2;
 
+/// Derived: bit shift packing `cached_bound` (`u32`) into the high half of one `AtomicU64`
+/// beside `cached_ceiling` (`u32`) in the low half.
+#[cfg(any(test, not(target_os = "linux")))]
+const SOCKBUF_CACHE_SHIFT: u32 = u32::BITS;
+
+/// Format: Winsock `WSAENOBUFS` error code (`10055`, WinError.h / Microsoft Learn Winsock Error
+/// Codes), shared by the cfg-free checked-length boundary helper so oversized buffer requests
+/// refuse identically across unit tests on every host and Windows runtime calls.
+#[cfg(any(test, windows))]
+const WINSOCK_ENOBUFS: i32 = 10_055;
+
+/// Converts a requested Winsock socket buffer size into the signed `i32` required by
+/// `setsockopt`, refusing values above `i32::MAX` with `WSAENOBUFS` instead of silently clamping.
+#[cfg(any(test, windows))]
+fn checked_win_sockbuf_len(buffer_bytes: usize, call: &'static str) -> Result<i32, RtError> {
+  i32::try_from(buffer_bytes).map_err(|_| RtError::DriverRefused {
+    call,
+    code: Some(WINSOCK_ENOBUFS),
+  })
+}
+
+/// Cache-line-padded lock-free cache of `(cached_ceiling: u32, cached_bound: u32)` packed into one
+/// `AtomicU64` so concurrent callers never contend, transient probe errors never latch `0`, and a
+/// small first-caller `upper_bound` never poisons subsequent larger probes.
+#[cfg(any(test, not(target_os = "linux")))]
+#[repr(align(128))]
+struct SockbufCeilingCache(std::sync::atomic::AtomicU64);
+
+#[cfg(any(test, not(target_os = "linux")))]
+impl SockbufCeilingCache {
+  const fn new() -> Self {
+    Self(std::sync::atomic::AtomicU64::new(0))
+  }
+}
+
+/// Packs `(ceiling, bound)` into one `u64` (`bound` in high 32 bits, `ceiling` in low 32 bits).
+#[cfg(any(test, not(target_os = "linux")))]
+fn pack_sockbuf_cache(ceiling: u32, bound: u32) -> u64 {
+  (u64::from(bound) << SOCKBUF_CACHE_SHIFT) | u64::from(ceiling)
+}
+
+/// Unpacks `(ceiling, bound)` from a `u64` produced by [`pack_sockbuf_cache`].
+#[cfg(any(test, not(target_os = "linux")))]
+fn unpack_sockbuf_cache(packed: u64) -> (u32, u32) {
+  let ceiling = u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(0);
+  let bound = u32::try_from(packed >> SOCKBUF_CACHE_SHIFT).unwrap_or(0);
+  (ceiling, bound)
+}
+
+/// Returns `true` when `candidate = (ceiling, bound)` strictly improves the cached socket buffer
+/// ceiling `current`, preferring discovered true ceilings (`ceiling < bound`) over caller-capped
+/// probes (`ceiling == bound`) and larger verified probe bounds so concurrent threads never regress
+/// cached state.
+#[cfg(any(test, not(target_os = "linux")))]
+fn should_replace_sockbuf_cache(
+  (cur_ceiling, cur_bound): (u32, u32),
+  (new_ceiling, new_bound): (u32, u32),
+) -> bool {
+  if new_ceiling == 0 {
+    return false;
+  }
+  if cur_ceiling == 0 {
+    return true;
+  }
+  if cur_ceiling >= cur_bound {
+    new_bound > cur_bound
+  } else {
+    new_ceiling > cur_ceiling || (new_ceiling == cur_ceiling && new_bound > cur_bound)
+  }
+}
+
+/// Monotonically installs `candidate = (ceiling, bound)` into `cache` via lock-free CAS.
+#[cfg(any(test, not(target_os = "linux")))]
+fn store_sockbuf_ceiling(cache: &SockbufCeilingCache, mut cur_raw: u64, candidate: (u32, u32)) {
+  use std::sync::atomic::Ordering;
+  let next_raw = pack_sockbuf_cache(candidate.0, candidate.1);
+  loop {
+    if !should_replace_sockbuf_cache(unpack_sockbuf_cache(cur_raw), candidate) {
+      return;
+    }
+    match cache
+      .0
+      .compare_exchange_weak(cur_raw, next_raw, Ordering::AcqRel, Ordering::Acquire)
+    {
+      Ok(_) => return,
+      Err(observed) => cur_raw = observed,
+    }
+  }
+}
+
+/// Resolves a cached kernel socket buffer ceiling bounded by `upper_bound`, re-probing via `probe`
+/// when empty or when a prior probe hit its caller cap below `upper_bound`, and never latching `0`
+/// on transient probe failure.
+#[cfg(any(test, not(target_os = "linux")))]
+fn cached_sockbuf_ceiling(
+  cache: &SockbufCeilingCache,
+  upper_bound: usize,
+  probe: impl FnOnce(usize) -> usize,
+) -> usize {
+  use std::sync::atomic::Ordering;
+  let max_sockopt = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+  let clamped_bound = upper_bound.min(max_sockopt);
+  let Ok(req_bound) = u32::try_from(clamped_bound) else {
+    return 0;
+  };
+  if req_bound == 0 {
+    return 0;
+  }
+  let cur_raw = cache.0.load(Ordering::Acquire);
+  let (cached_ceiling, cached_bound) = unpack_sockbuf_cache(cur_raw);
+  if cached_ceiling > 0 && (cached_ceiling < cached_bound || req_bound <= cached_bound) {
+    return usize::try_from(cached_ceiling.min(req_bound)).unwrap_or(0);
+  }
+  let probed = probe(clamped_bound).min(clamped_bound);
+  let Ok(new_ceiling) = u32::try_from(probed) else {
+    return 0;
+  };
+  if new_ceiling == 0 {
+    return 0;
+  }
+  store_sockbuf_ceiling(cache, cur_raw, (new_ceiling, req_bound));
+  usize::try_from(new_ceiling).unwrap_or(0)
+}
+
 /// Refines a bracketed kernel socket buffer ceiling `(lo, hi)` via bounded binary search down to
 /// OS page granularity (`slates_machine::facts::Facts::page_bytes()`).
 #[cfg(any(test, not(target_os = "linux")))]
@@ -857,14 +981,14 @@ mod imp {
     Ok(())
   }
 
-  /// Probes this host's maximum accepted `SO_SNDBUF` size once at boot on an ephemeral stream
-  /// socket (zero `unsafe`, zero magic ceilings), bounded above by `upper_bound` and cached for
-  /// the process lifetime.
+  /// Probes this host's maximum accepted `SO_SNDBUF` size on an ephemeral stream socket (zero
+  /// `unsafe`, zero magic ceilings), bounded above by `upper_bound` and cached lock-free without
+  /// latching transient errors or poisoning later larger bounds.
   #[cfg(not(target_os = "linux"))]
   pub(crate) fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
     use rustix::net::sockopt;
-    static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let probed = *CEILING.get_or_init(|| {
+    static CEILING: super::SockbufCeilingCache = super::SockbufCeilingCache::new();
+    super::cached_sockbuf_ceiling(&CEILING, upper_bound, |bound| {
       let Ok(socket) = stream_socket() else {
         return 0;
       };
@@ -872,12 +996,11 @@ mod imp {
       let Ok(send0) = sockopt::socket_send_buffer_size(fd) else {
         return 0;
       };
-      super::probe_sockbuf_ceiling(send0, upper_bound, |candidate| {
+      super::probe_sockbuf_ceiling(send0, bound, |candidate| {
         sockopt::set_socket_send_buffer_size(fd, candidate).ok()?;
         sockopt::socket_send_buffer_size(fd).ok()
       })
-    });
-    probed.min(upper_bound)
+    })
   }
 
   /// Linux TCP send buffers autotune natively up to `tcp_wmem[2]`, so no manual `SO_SNDBUF`
@@ -1804,12 +1927,15 @@ mod imp {
     Ok(Io::Ready(usize::try_from(sent).unwrap_or(0)))
   }
 
-  /// Probes this host's maximum accepted `SO_SNDBUF` size once at boot on an ephemeral Winsock
-  /// stream socket (zero new `unsafe`, zero magic ceilings), bounded above by `upper_bound` so
-  /// Winsock never probes up to `i32::MAX`.
+  const _: () = assert!(super::WINSOCK_ENOBUFS == WSAENOBUFS);
+
+  /// Probes this host's maximum accepted `SO_SNDBUF` size on an ephemeral Winsock stream socket
+  /// (zero new `unsafe`, zero magic ceilings), bounded above by `upper_bound` so Winsock never
+  /// probes up to `i32::MAX` and cached lock-free without latching transient errors or poisoning
+  /// later larger bounds.
   pub(crate) fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
-    static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let probed = *CEILING.get_or_init(|| {
+    static CEILING: super::SockbufCeilingCache = super::SockbufCeilingCache::new();
+    super::cached_sockbuf_ceiling(&CEILING, upper_bound, |bound| {
       let Ok(socket) = stream_socket() else {
         return 0;
       };
@@ -1817,7 +1943,7 @@ mod imp {
         return 0;
       };
       let initial = usize::try_from(send0).unwrap_or(0);
-      super::probe_sockbuf_ceiling(initial, upper_bound, |candidate| {
+      super::probe_sockbuf_ceiling(initial, bound, |candidate| {
         let value = i32::try_from(candidate).ok()?;
         set_int(
           &socket,
@@ -1829,13 +1955,13 @@ mod imp {
         .ok()?;
         usize::try_from(int_option(&socket, SO_SNDBUF, "getsockopt(SO_SNDBUF)").ok()?).ok()
       })
-    });
-    probed.min(upper_bound)
+    })
   }
 
-  /// Sets only `SO_SNDBUF` to `buffer_bytes` and reads it back, refused where Windows kept less.
+  /// Sets only `SO_SNDBUF` to `buffer_bytes` and reads it back, refused where `buffer_bytes`
+  /// exceeds `i32::MAX` or where Windows kept less.
   pub(crate) fn reserve_send_buffer(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
-    let value = i32::try_from(buffer_bytes).unwrap_or(i32::MAX);
+    let value = super::checked_win_sockbuf_len(buffer_bytes, "setsockopt(SO_SNDBUF)")?;
     set_int(
       socket,
       SOL_SOCKET,
@@ -1853,9 +1979,10 @@ mod imp {
     Ok(())
   }
 
-  /// Both buffers set to `buffer_bytes` and read back, refused where Windows kept less, as on the BSDs.
+  /// Both buffers set to `buffer_bytes` and read back, refused where `buffer_bytes` exceeds
+  /// `i32::MAX` or where Windows kept less, as on the BSDs.
   pub(crate) fn reserve_buffers(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
-    let value = i32::try_from(buffer_bytes).unwrap_or(i32::MAX);
+    let value = super::checked_win_sockbuf_len(buffer_bytes, "setsockopt(SO_SNDBUF/SO_RCVBUF)")?;
     set_int(
       socket,
       SOL_SOCKET,
@@ -2383,14 +2510,182 @@ mod sockbuf_tests {
     );
   }
 
-  /// Wave-13 Card 7 R1 Blocker 5 (macOS false `ENOBUFS` check): do call `reserve_buffers` at
-  /// `7_000_000` bytes on a real macOS loopback socket (valid under default 8 MiB `maxsockbuf`).
-  /// Expect: `Ok(())` without false `ENOBUFS` rejection.
+  /// Wave-13 Card 7 R1 Blocker 5 + R2 P3-3 (macOS false `ENOBUFS` check): do probe this host's
+  /// live ceiling up to `16 MiB`, verify `reserve_buffers` accepts `ceiling`, and when this host's
+  /// `maxsockbuf` permits `>= 7_000_000` bytes verify `7_000_000` succeeds without false `ENOBUFS`.
   #[cfg(target_os = "macos")]
   #[test]
   fn w13_7_r1_blocker5_macos_reserve_buffers_accepts_7mb() {
     let socket = super::stream_socket().expect("stream socket");
-    super::reserve_buffers(&socket, 7_000_000)
-      .expect("macOS reserve_buffers(7_000_000) must succeed without false ENOBUFS");
+    let ceiling = super::probed_max_sockbuf_bytes(16 * 1024 * 1024);
+    assert!(
+      ceiling > 0,
+      "probed macOS sockbuf ceiling must be positive, got {ceiling}"
+    );
+    super::reserve_buffers(&socket, ceiling)
+      .expect("macOS reserve_buffers(probed ceiling) must succeed without false ENOBUFS");
+    if ceiling >= 7_000_000 {
+      super::reserve_buffers(&socket, 7_000_000)
+        .expect("macOS reserve_buffers(7_000_000) must succeed without false ENOBUFS");
+    }
+  }
+
+  /// Wave-13 Card 7 R2 P2-2: do call `probed_max_sockbuf_bytes(256 KiB)` first, then
+  /// `probed_max_sockbuf_bytes(16 MiB)`. Expect: the small first-caller upper bound does NOT
+  /// poison the process-wide cache, so the subsequent 16 MiB query discovers the true kernel
+  /// ceiling (`> 256 KiB`).
+  #[cfg(all(unix, not(target_os = "linux")))]
+  #[test]
+  fn w13_7_r2_p2_2_small_bound_does_not_poison_probed_sockbuf_ceiling() {
+    let small_bound = 256 * 1024;
+    let large_bound = 16 * 1024 * 1024;
+    let small = super::probed_max_sockbuf_bytes(small_bound);
+    assert!(
+      small > 0 && small <= small_bound,
+      "expected small probe in (0, {small_bound}], got {small}"
+    );
+    let large = super::probed_max_sockbuf_bytes(large_bound);
+    assert!(
+      large > small_bound,
+      "first caller's small bound ({small_bound}) must not poison subsequent large probe (got {large})"
+    );
+  }
+
+  /// Wave-13 Card 7 R2 P2-2 (isolated cache state machine, part 1): do probe a fresh
+  /// `SockbufCeilingCache` with a transient `0` error, then a caller-capped small bound (`256 KiB`),
+  /// a smaller bound (`128 KiB`), and a larger bound (`16 MiB`). Expect: transient `0` never
+  /// latches, same/smaller bounds hit cache without re-probing, and a larger bound re-probes past
+  /// the prior caller cap to discover the kernel ceiling (`6 MiB`).
+  #[test]
+  fn w13_7_r2_p2_2_sockbuf_cache_reprobes_on_higher_bound_and_never_latches_zero() {
+    use super::{SockbufCeilingCache, cached_sockbuf_ceiling};
+    use std::sync::atomic::Ordering;
+
+    let cache = SockbufCeilingCache::new();
+    let mut probes = 0usize;
+    let kernel_ceiling = 6 * 1024 * 1024;
+    let small_bound = 256 * 1024;
+    let large_bound = 16 * 1024 * 1024;
+
+    assert_eq!(
+      cached_sockbuf_ceiling(&cache, small_bound, |_| {
+        probes += 1;
+        0
+      }),
+      0
+    );
+    assert_eq!((probes, cache.0.load(Ordering::Acquire)), (1, 0));
+
+    assert_eq!(
+      cached_sockbuf_ceiling(&cache, small_bound, |b| {
+        probes += 1;
+        b.min(kernel_ceiling)
+      }),
+      small_bound
+    );
+    assert_eq!(
+      cached_sockbuf_ceiling(&cache, 128 * 1024, |_| {
+        probes += 1;
+        kernel_ceiling
+      }),
+      128 * 1024
+    );
+    assert_eq!(probes, 2);
+
+    assert_eq!(
+      cached_sockbuf_ceiling(&cache, large_bound, |b| {
+        probes += 1;
+        b.min(kernel_ceiling)
+      }),
+      kernel_ceiling
+    );
+    assert_eq!(probes, 3);
+  }
+
+  /// Wave-13 Card 7 R2 P2-2 (isolated cache state machine, part 2): do populate a fresh
+  /// `SockbufCeilingCache` with a discovered true ceiling (`6 MiB < 16 MiB`), query both `32 MiB`
+  /// and `256 KiB`, and attempt a stale concurrent CAS update from a slower `256 KiB` probe.
+  /// Expect: zero re-probes for either query, and CAS preserves the discovered true ceiling.
+  #[test]
+  fn w13_7_r2_p2_2_sockbuf_cache_hits_true_ceiling_and_cas_is_monotonic() {
+    use super::{
+      SockbufCeilingCache, cached_sockbuf_ceiling, pack_sockbuf_cache,
+      should_replace_sockbuf_cache, store_sockbuf_ceiling, unpack_sockbuf_cache,
+    };
+    use std::sync::atomic::Ordering;
+
+    let cache = SockbufCeilingCache::new();
+    let kernel_ceiling = 6 * 1024 * 1024;
+    let large_bound = 16 * 1024 * 1024;
+    let small_bound = 256 * 1024;
+
+    assert_eq!(
+      cached_sockbuf_ceiling(&cache, large_bound, |b| b.min(kernel_ceiling)),
+      kernel_ceiling
+    );
+    let mut extra_probes = 0usize;
+    let bigger = cached_sockbuf_ceiling(&cache, 32 * 1024 * 1024, |_| {
+      extra_probes += 1;
+      0
+    });
+    let smaller = cached_sockbuf_ceiling(&cache, small_bound, |_| {
+      extra_probes += 1;
+      0
+    });
+    assert_eq!(
+      (bigger, smaller, extra_probes),
+      (kernel_ceiling, small_bound, 0)
+    );
+
+    assert!(!should_replace_sockbuf_cache(
+      (6 * 1024 * 1024, 16 * 1024 * 1024),
+      (256 * 1024, 256 * 1024),
+    ));
+    let before = unpack_sockbuf_cache(cache.0.load(Ordering::Acquire));
+    store_sockbuf_ceiling(&cache, pack_sockbuf_cache(0, 0), (256 * 1024, 256 * 1024));
+    assert_eq!(
+      unpack_sockbuf_cache(cache.0.load(Ordering::Acquire)),
+      before
+    );
+  }
+
+  /// Wave-13 Card 7 R2 P2-3 (checked Windows socket buffer conversion): do pass valid boundaries
+  /// (`0`, `65_536`, `i32::MAX`) and oversized lengths (`i32::MAX + 1`, `usize::MAX`) into
+  /// `checked_win_sockbuf_len`. Expect: exact `Ok(i32)` up to `i32::MAX` and typed
+  /// `RtError::DriverRefused { call, code: Some(WSAENOBUFS) }` above `i32::MAX` (never silent
+  /// clamping).
+  #[test]
+  fn w13_7_r2_p2_3_checked_win_sockbuf_len_refuses_above_i32_max() {
+    use super::{WINSOCK_ENOBUFS, checked_win_sockbuf_len};
+    use crate::error::RtError;
+
+    let max_valid = usize::try_from(i32::MAX).expect("i32::MAX fits in usize");
+    assert_eq!(checked_win_sockbuf_len(0, "setsockopt(SO_SNDBUF)"), Ok(0));
+    assert_eq!(
+      checked_win_sockbuf_len(65_536, "setsockopt(SO_SNDBUF)"),
+      Ok(65_536)
+    );
+    assert_eq!(
+      checked_win_sockbuf_len(max_valid, "setsockopt(SO_SNDBUF)"),
+      Ok(i32::MAX)
+    );
+
+    let one_over = max_valid
+      .checked_add(1)
+      .expect("i32::MAX + 1 fits in usize");
+    assert_eq!(
+      checked_win_sockbuf_len(one_over, "setsockopt(SO_SNDBUF)"),
+      Err(RtError::DriverRefused {
+        call: "setsockopt(SO_SNDBUF)",
+        code: Some(WINSOCK_ENOBUFS),
+      })
+    );
+    assert_eq!(
+      checked_win_sockbuf_len(usize::MAX, "setsockopt(SO_SNDBUF/SO_RCVBUF)"),
+      Err(RtError::DriverRefused {
+        call: "setsockopt(SO_SNDBUF/SO_RCVBUF)",
+        code: Some(WINSOCK_ENOBUFS),
+      })
+    );
   }
 }

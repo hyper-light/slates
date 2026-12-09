@@ -324,6 +324,51 @@ pub(crate) trait HgStores {
   }
 }
 
+/// RAII guard over a pinned owner-shard [`BulkLease`] tracking bytes accepted onto the wire
+/// directly via `with_chunk_slice` and flushing both `COUNTERS` and `ShardState` once on drop
+/// (mirroring `PackReadGuard`), so atomic and status-report counters never diverge across normal
+/// completion, mid-stream errors, or client disconnects.
+struct BulkDirectGuard {
+  /// RAII lease keeping the immutable owner-shard payload pinned without copying it.
+  lease: BulkLease,
+  /// Direct-streamed bytes confirmed across prior chunks.
+  committed_bytes: u64,
+  /// Direct-streamed bytes handed to `emit` on the most recent chunk, excluded if `emit` rejected
+  /// the chunk before transmission.
+  pending_bytes: u64,
+}
+
+impl BulkDirectGuard {
+  /// Wraps a pinned [`BulkLease`] with zero direct-streamed bytes recorded yet.
+  fn new(lease: BulkLease) -> Self {
+    Self {
+      lease,
+      committed_bytes: 0,
+      pending_bytes: 0,
+    }
+  }
+
+  /// Advances prior `pending_bytes` into `committed_bytes` and stages `bytes` for the chunk just
+  /// handed to `emit`.
+  fn note_emitted(&mut self, bytes: u64) {
+    self.committed_bytes = self.committed_bytes.saturating_add(self.pending_bytes);
+    self.pending_bytes = bytes;
+  }
+
+  /// Drops `pending_bytes` when the caller rejects the chunk handed to `emit`.
+  fn discard_pending(&mut self) {
+    self.pending_bytes = 0;
+  }
+}
+
+impl Drop for BulkDirectGuard {
+  fn drop(&mut self) {
+    hg_cache::flush_bulk_direct_stream_bytes(
+      self.committed_bytes.saturating_add(self.pending_bytes),
+    );
+  }
+}
+
 /// An exchange's answer once made: whole, streamed from the store, or streamed from a pinned
 /// owner-shard bulk cache lease (A-745, S7d2).
 enum Made {
@@ -333,14 +378,12 @@ enum Made {
   Streamed(Box<hg_http::Streamed>),
   /// A cached `stream_out`, `stream2`, or full-clone `bundle2` payload streamed straight from RAM.
   CachedBulk {
-    /// RAII lease keeping the immutable owner-shard payload pinned without copying it.
-    lease: BulkLease,
+    /// RAII guard holding the pinned [`BulkLease`] and flushing direct-streamed bytes on drop.
+    guard: BulkDirectGuard,
     /// Next byte offset to emit.
     offset: usize,
     /// Derived write chunk size (`reply_write_window`).
     chunk_bytes: usize,
-    /// Direct-streamed bytes accumulated across slab slices, flushed to `ShardState` once on end.
-    streamed_bytes: u64,
   },
 }
 
@@ -1324,8 +1367,8 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     match self.answered.as_ref() {
       Some(Made::Whole(_, body)) => u64::try_from(body.len()).ok(),
       Some(Made::CachedBulk {
-        lease, offset: 0, ..
-      }) => u64::try_from(lease.total_len()).ok(),
+        guard, offset: 0, ..
+      }) => u64::try_from(guard.lease.total_len()).ok(),
       Some(Made::Streamed(streamed)) => streamed.exact_wire_len(),
       _ => None,
     }
@@ -1410,7 +1453,7 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     let media_type = match self.answered.as_ref() {
       Some(Made::Whole(media_type, _)) => *media_type,
       Some(Made::Streamed(streamed)) => streamed.media_type(),
-      Some(Made::CachedBulk { lease, .. }) => lease.media_type(),
+      Some(Made::CachedBulk { guard, .. }) => guard.lease.media_type(),
       None => return Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     };
     Ok(vec![(CONTENT_TYPE.to_vec(), media_type.to_vec())])
@@ -1423,24 +1466,26 @@ impl<S: HgStores> Exchange for HgExchange<S> {
         Ok(false)
       }
       Some(Made::CachedBulk {
-        lease,
+        guard,
         offset,
         chunk_bytes,
-        streamed_bytes,
       }) => {
-        let next = lease
+        let total_len = guard.lease.total_len();
+        if offset >= total_len {
+          return Ok(false);
+        }
+        let next = guard
+          .lease
           .copy_chunk(offset, chunk_bytes, out)
           .map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
-        if next < lease.total_len() {
+        if next < total_len {
           self.answered = Some(Made::CachedBulk {
-            lease,
+            guard,
             offset: next,
             chunk_bytes,
-            streamed_bytes,
           });
           Ok(true)
         } else {
-          hg_cache::flush_bulk_direct_stream_bytes(streamed_bytes);
           Ok(false)
         }
       }
@@ -1457,13 +1502,12 @@ impl<S: HgStores> Exchange for HgExchange<S> {
   ) -> Result<bool, Failed> {
     if matches!(self.answered, Some(Made::CachedBulk { .. }))
       && let Some(Made::CachedBulk {
-        lease,
+        guard,
         offset,
         chunk_bytes,
-        streamed_bytes,
       }) = self.answered.take()
     {
-      return self.reply_cached_bulk_into(lease, (offset, chunk_bytes), streamed_bytes, emit);
+      return self.reply_cached_bulk_into(guard, (offset, chunk_bytes), emit);
     }
     scratch.clear();
     let more = self.reply(scratch, gone).await?;
@@ -1472,20 +1516,32 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     }
     Ok(more)
   }
+
+  fn reject_emitted_chunk(&mut self) {
+    if let Some(Made::CachedBulk { guard, .. }) = self.answered.as_mut() {
+      guard.discard_pending();
+    }
+  }
 }
 
 impl<S: HgStores> HgExchange<S> {
   /// Streams one slab slice of a cached bulk clone payload straight from `HG_BULK_CACHE` to `emit`
-  /// via [`BulkLease::with_chunk_slice`] (zero intermediate copy into `Parts::reply`).
+  /// via [`BulkLease::with_chunk_slice`] (zero intermediate copy into `Parts::reply`), keeping
+  /// [`BulkDirectGuard`] armed in `self.answered` until the caller settles or drops the exchange so
+  /// rejected chunks are excluded and atomic + `ShardState` counters flush together once on drop.
   fn reply_cached_bulk_into(
     &mut self,
-    lease: BulkLease,
+    mut guard: BulkDirectGuard,
     (offset, chunk_bytes): (usize, usize),
-    streamed_bytes: u64,
     emit: impl FnOnce(&[u8]),
   ) -> Result<bool, Failed> {
+    let total_len = guard.lease.total_len();
+    if offset >= total_len {
+      return Ok(false);
+    }
     let mut emitted_bytes = 0usize;
-    let (next, ()) = lease
+    let (next, ()) = guard
+      .lease
       .with_chunk_slice(offset, chunk_bytes, |slice| {
         emitted_bytes = slice.len();
         if !slice.is_empty() {
@@ -1493,24 +1549,17 @@ impl<S: HgStores> HgExchange<S> {
         }
       })
       .map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
-    if next <= offset && offset < lease.total_len() {
+    if next <= offset && offset < total_len {
       return Err(Failed(Status::INTERNAL_SERVER_ERROR));
     }
-    let chunk_u64 = u64::try_from(emitted_bytes).unwrap_or(0);
-    hg_cache::record_bulk_direct_stream_bytes(chunk_u64);
-    let total_streamed = streamed_bytes.saturating_add(chunk_u64);
-    if next < lease.total_len() {
-      self.answered = Some(Made::CachedBulk {
-        lease,
-        offset: next,
-        chunk_bytes,
-        streamed_bytes: total_streamed,
-      });
-      Ok(true)
-    } else {
-      hg_cache::flush_bulk_direct_stream_bytes(total_streamed);
-      Ok(false)
-    }
+    guard.note_emitted(u64::try_from(emitted_bytes).unwrap_or(0));
+    let more = next < total_len;
+    self.answered = Some(Made::CachedBulk {
+      guard,
+      offset: next,
+      chunk_bytes,
+    });
+    Ok(more)
   }
   /// Serves an `unbundle` or `pushkey` exchange.
   async fn finish_push(
@@ -1653,10 +1702,9 @@ impl<S: HgStores> HgExchange<S> {
     if let Some(lease) = hg_cache::lease_bulk(&bulk_key, self.repository.policy.version) {
       hg_cache::record_bulk_hit();
       self.answered = Some(Made::CachedBulk {
-        lease,
+        guard: BulkDirectGuard::new(lease),
         offset: 0,
         chunk_bytes: cached_bulk_chunk_bytes(self.request_room),
-        streamed_bytes: 0,
       });
       return None;
     }
@@ -2927,5 +2975,54 @@ mod w12_a2_tests {
     assert_eq!(flat_cg, baseline_cg);
     assert_w12_counters_advanced(before);
     assert_client_gone_prefetch_drop(&fixture, stream2_req.as_bytes(), &baseline_stream2);
+  }
+
+  /// Wave-13 Card 7 R2 P3-1 (`BulkDirectGuard` RAII accounting): do record two emitted chunks and
+  /// reject the second chunk before dropping `BulkDirectGuard`, then drop a second guard after one
+  /// accepted chunk. Expect: rejected chunk bytes are excluded from `hg_bulk_direct_stream_bytes`
+  /// while accepted chunk bytes flush cleanly once on `Drop` even on early cancellation.
+  #[test]
+  fn w13_7_r2_p3_1_bulk_direct_guard_flushes_on_drop_and_excludes_rejected_chunks() {
+    use super::{BulkDirectGuard, hg_cache};
+    let repo_id = slates_db::catalog::RepositoryId { bytes: [0x73; 16] };
+    let key = hg_cache::BulkKey {
+      namespace: 0x7300_u64,
+      repo_id,
+      epoch: hg_cache::current_epoch(repo_id),
+      kind: hg_cache::BulkKind::StreamOut,
+      variant: Vec::new(),
+    };
+    let mut rec =
+      hg_cache::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V1, 64 * 1024)
+        .expect("begin bulk recorder");
+    assert!(rec.extend(b"0123456789abcdef"));
+    assert!(rec.finish());
+    let lease = hg_cache::lease_bulk(&key, 1).expect("lease bulk");
+
+    let before = hg_cache::hg_bulk_direct_stream_bytes();
+    {
+      let mut guard = BulkDirectGuard::new(lease);
+      guard.note_emitted(10);
+      guard.note_emitted(6);
+      // Caller rejects the second chunk (6 bytes): only the first 10 bytes flush on drop.
+      guard.discard_pending();
+      assert_eq!(
+        hg_cache::hg_bulk_direct_stream_bytes(),
+        before,
+        "BulkDirectGuard must flush once on drop, not per chunk"
+      );
+    }
+    let after_first = hg_cache::hg_bulk_direct_stream_bytes();
+    assert_eq!(after_first.saturating_sub(before), 10);
+
+    let lease2 = hg_cache::lease_bulk(&key, 1).expect("lease bulk 2");
+    {
+      let mut guard = BulkDirectGuard::new(lease2);
+      guard.note_emitted(16);
+    }
+    let after_second = hg_cache::hg_bulk_direct_stream_bytes();
+    assert_eq!(after_second.saturating_sub(after_first), 16);
+
+    hg_cache::invalidate_repo(repo_id);
   }
 }

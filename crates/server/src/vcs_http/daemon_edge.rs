@@ -290,8 +290,14 @@ fn try_hg_fast_lookup_in(
     args,
   };
   match hg_cache::check_small_fast(key, small_cap, owner_live, principal) {
-    SmallFastCheck::Ready(handle) => {
+    SmallFastCheck::Ready {
+      handle,
+      post_push_cap_hit,
+    } => {
       hg_cache::record_wire_hit_in(state);
+      if post_push_cap_hit {
+        hg_cache::record_capabilities_post_push_hit_in(state);
+      }
       Some(super::git::HgFastReady {
         namespace,
         is_owner,

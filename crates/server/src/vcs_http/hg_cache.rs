@@ -475,6 +475,18 @@ fn record_bulk_dedup_skipped() {
 }
 
 /// Records one `GET ?cmd=capabilities` hit served from the policy-only epoch after a revlog push
+/// advanced `REPO_EPOCHS` when the caller already holds `&mut ShardState`, avoiding a re-entrant
+/// `with_state` borrow that would silently drop the `ShardState` counter.
+pub(crate) fn record_capabilities_post_push_hit_in(state: &mut ShardState) {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot
+      .capabilities_post_push_hits
+      .fetch_add(1, Ordering::Relaxed);
+  }
+  state.count(HG_CAPABILITIES_POST_PUSH_HITS, 1);
+}
+
+/// Records one `GET ?cmd=capabilities` hit served from the policy-only epoch after a revlog push
 /// advanced `REPO_EPOCHS`.
 fn record_capabilities_post_push_hit() {
   if let Some(slot) = COUNTERS.get(counter_slot()) {
@@ -549,23 +561,20 @@ pub(crate) fn hg_capabilities_post_push_hits() -> u64 {
     .fold(0, u64::saturating_add)
 }
 
-/// Records `bytes` streamed directly from a leased bulk slab slice without copying into
-/// `Parts::reply` (per-shard atomic only; caller flushes `ShardState` once on stream completion).
-pub(crate) fn record_bulk_direct_stream_bytes(bytes: u64) {
-  if bytes > 0
-    && let Some(slot) = COUNTERS.get(counter_slot())
-  {
+/// Flushes `bytes` streamed directly from a leased bulk slab slice without copying into
+/// `Parts::reply` to both this shard's padded atomic counter and `ShardState` once on guard drop,
+/// keeping atomic and status-report counters identical across normal completion, mid-stream
+/// disconnects, and errors.
+pub(crate) fn flush_bulk_direct_stream_bytes(bytes: u64) {
+  if bytes == 0 {
+    return;
+  }
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
     slot
       .bulk_direct_stream_bytes
       .fetch_add(bytes, Ordering::Relaxed);
   }
-}
-
-/// Flushes accumulated direct-streamed bulk bytes to `ShardState` once per completed stream.
-pub(crate) fn flush_bulk_direct_stream_bytes(bytes: u64) {
-  if bytes > 0 {
-    let _ = crate::state::with_state(|state| state.count(HG_BULK_DIRECT_STREAM_BYTES, bytes));
-  }
+  let _ = crate::state::with_state(|state| state.count(HG_BULK_DIRECT_STREAM_BYTES, bytes));
 }
 
 /// Total warm Hg bulk bytes streamed directly via `BulkLease::with_chunk_slice` across all shards
@@ -2932,7 +2941,12 @@ pub(crate) struct SmallFastHandle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmallFastCheck {
   /// Entry is fresh, policy-approved, and ready in `HG_SMALL_CACHE` for zero-copy emission.
-  Ready(SmallFastHandle),
+  Ready {
+    /// Pre-validated handle into `HG_SMALL_CACHE`.
+    handle: SmallFastHandle,
+    /// Whether this `capabilities` hit survived a revlog push on its policy-only epoch.
+    post_push_cap_hit: bool,
+  },
   /// Entry was stale against live owner state and its repository must be invalidated.
   Invalidate(RepositoryId),
   /// Cache miss, policy refusal, or non-v1 media type (fall back to full `HgSite` path).
@@ -2949,8 +2963,7 @@ pub(crate) fn check_small_fast(
   principal: &Principal,
 ) -> SmallFastCheck {
   let cmd = key.cmd;
-  let mut post_push_cap_hit = false;
-  let check = with_small_fast_slot(key, cap_bytes, |cache, slot| {
+  with_small_fast_slot(key, cap_bytes, |cache, slot| {
     let Some(node) = cache.nodes.get(slot).and_then(Option::as_ref) else {
       return SmallFastCheck::Miss;
     };
@@ -2971,26 +2984,20 @@ pub(crate) fn check_small_fast(
       return SmallFastCheck::Miss;
     }
     match cache.reaches_read_slot(slot, principal, cap_bytes) {
-      Some(true) => {
-        if cmd == WireCmd::Capabilities && current_epoch(repo_id) != data_epoch {
-          post_push_cap_hit = true;
-        }
-        SmallFastCheck::Ready(SmallFastHandle {
+      Some(true) => SmallFastCheck::Ready {
+        handle: SmallFastHandle {
           slot,
           repo_id,
           cmd,
           epoch,
           body_len,
-        })
-      }
+        },
+        post_push_cap_hit: cmd == WireCmd::Capabilities && current_epoch(repo_id) != data_epoch,
+      },
       _ => SmallFastCheck::Miss,
     }
   })
-  .unwrap_or(SmallFastCheck::Miss);
-  if post_push_cap_hit {
-    record_capabilities_post_push_hit();
-  }
-  check
+  .unwrap_or(SmallFastCheck::Miss)
 }
 
 /// Borrows the pre-rendered wire body slice of `handle` directly from `HG_SMALL_CACHE` in O(1)
@@ -5403,7 +5410,7 @@ mod tests {
   ) -> usize {
     assert!(matches!(
       super::check_small_fast(key, cap, None, principal),
-      super::SmallFastCheck::Ready(_)
+      super::SmallFastCheck::Ready { .. }
     ));
     let used = small_used_bytes_for_test();
     assert!(used <= cap, "used_bytes {used} must stay <= cap {cap}");
