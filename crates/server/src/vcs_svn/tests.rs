@@ -2454,21 +2454,26 @@ fn join_locate_remotes_short_circuits_on_max_depth_hit() {
   let waker = std::task::Waker::noop();
   let mut cx = std::task::Context::from_waker(waker);
 
-  let pending: Vec<Option<super::LocateFuture>> = vec![
+  let pending: Vec<Option<super::cache::LocateGenFuture>> = vec![
     Some(Box::pin(async {
       let _guard = SlowGuard;
-      std::future::pending::<(u16, Option<Option<(usize, String)>>)>().await
+      std::future::pending::<(u16, usize, Option<(Option<(usize, String)>, u64)>)>().await
     })),
     Some(Box::pin(async {
-      (2u16, Some(Some((3usize, "org/team/repo".to_owned()))))
+      (
+        2u16,
+        2usize,
+        Some((Some((3usize, "org/team/repo".to_owned())), 1u64)),
+      )
     })),
   ];
   let result = {
-    let mut join = std::pin::pin!(super::join_locate_remotes(None, 3, pending));
+    let mut join = std::pin::pin!(super::cache::join_locate_remotes_gen(None, 3, pending));
     join.as_mut().poll(&mut cx)
   };
   match result {
-    std::task::Poll::Ready(super::Location::Found(located)) => {
+    std::task::Poll::Ready((super::Location::Found(located), gens)) => {
+      assert_eq!(gens.winning_only, Some((2, 1)));
       assert_eq!(
         located,
         super::Located {
@@ -2478,10 +2483,432 @@ fn join_locate_remotes_short_circuits_on_max_depth_hit() {
         }
       );
     }
-    other => panic!("expected immediate Ready(Location::Found) on max_depth hit, got {other:?}"),
+    other => panic!(
+      "expected immediate Ready(Location::Found) on max_depth hit, got {:?}",
+      other.is_ready()
+    ),
   }
   assert!(
     SLOW_DROPPED.load(Ordering::SeqCst),
     "pending slow shard lookup future must be dropped once max_depth short-circuits"
+  );
+}
+
+/// Revokes `token` on its owning credential partition via `RequestBody::RevokeCredential`.
+fn revoke_token(daemon: &Daemon, token: &[u8]) {
+  let id = crate::credentials::token_id(token);
+  let partition = usize::from(crate::credentials::owner_of(&id, usize::from(SHARDS)));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let proof = crate::credentials::revoke_proof(&state.issuer_secret, &id);
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::RevokeCredential { id, proof },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialRevoked);
+}
+
+/// Attempts one CRAM-MD5 authentication over `svn://` with `token` and returns the raw server
+/// response after sending the CRAM-MD5 digest.
+fn attempt_cram_auth(port: u16, greeting: &[u8], url: &str, token: &[u8]) -> String {
+  let mut stream = ClientStream::connect(("127.0.0.1", port)).expect("the listener takes it");
+  stream
+    .set_read_timeout(Some(Duration::from_nanos(PATIENCE_NS)))
+    .expect("a read timeout");
+  let greeted = read_up_to(&mut stream, greeting.len());
+  assert_eq!(text(&greeted), text(greeting));
+  let answer = replaced(NO_ACCESS_CLIENT, &string_item(NONE_URL), &string_item(url));
+  stream.write_all(&answer).expect("write client answer");
+  let _asked = read_items(&mut stream, 1);
+  stream
+    .write_all(b"( CRAM-MD5 ( ) ) ")
+    .expect("choose CRAM-MD5");
+  let step = read_items(&mut stream, 1);
+  let challenge = challenge_of(&step).to_owned();
+  let user: String = crate::credentials::token_id(token)
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let digest: String = slates_svn::handshake::CramKey::from_secret(token)
+    .digest(challenge.as_bytes())
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let response = format!("{user} {digest}");
+  stream
+    .write_all(format!("{}:{response} ", response.len()).as_bytes())
+    .expect("send cram response");
+  read_items(&mut stream, 1)
+}
+
+/// Wave-13 Card 8 security test (zero stale-auth window). Do: warm `L1_SVN_CRAM` and
+/// `L1_SVN_LOCATE` across repeated fresh `svn://` connections until both L1 hit counters move,
+/// then immediately revoke the token via `RevokeCredential` and connect again on a fresh `svn://`
+/// socket with zero sleep. Expect: `SVN_L1_CRAM_HITS > 0`, `SVN_L1_LOCATE_HITS > 0`, and the very
+/// next fresh connection after revocation is rejected immediately (`0` grace window).
+#[test]
+fn cram_md5_revocation_invalidates_l1_cache_with_zero_grace_window() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-cram-revoke-", OTHER);
+  create_svn(&daemon, OTHER, &name);
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let url = format!("svn://127.0.0.1:{port}/{name}");
+
+  // Warm across all shards so every shard's L1 locate and owner shard's L1 CRAM cache are hot.
+  for _ in 0..8 {
+    let mut signed = sign_in(port, &greeting, &url);
+    let latest = asked(&mut signed.stream, b"( get-latest-rev ( ) ) ", 2);
+    assert_eq!(latest, "( success ( ( ) 0: ) ) ( success ( 0 ) ) ");
+  }
+  let cram_hits = svn_counter_total(&daemon, super::SVN_L1_CRAM_HITS);
+  let locate_hits = svn_counter_total(&daemon, super::SVN_L1_LOCATE_HITS);
+  assert!(
+    cram_hits > 0,
+    "non-vacuity: expected SVN_L1_CRAM_HITS > 0 after warm connections, got {cram_hits}"
+  );
+  assert!(
+    locate_hits > 0,
+    "non-vacuity: expected SVN_L1_LOCATE_HITS > 0 after warm connections, got {locate_hits}"
+  );
+
+  // Revoke token and immediately attempt a fresh `svn://` handshake (ZERO sleep / grace window).
+  revoke_token(&daemon, TOKEN);
+  let verdict = attempt_cram_auth(port, &greeting, &url, TOKEN);
+  assert!(
+    verdict.contains("failure") && !verdict.contains("( success"),
+    "revoked CRAM-MD5 token must be rejected immediately with 0 grace window, got: {verdict}"
+  );
+}
+
+/// Builds a rich SVN dumpfile containing multi-level subdirectories, an empty file, a binary file,
+/// a >120 KiB multi-window file, a symlink (`svn:special = *`), an executable (`svn:executable = *`)
+/// with custom properties, and `extra_files` sibling files so `BulkPool` parallel wire batching
+/// engages across workers.
+fn rich_parity_dump(extra_files: usize) -> Vec<u8> {
+  fn append_node(
+    out: &mut Vec<u8>,
+    path: &str,
+    kind: &str,
+    props: &[(&str, &str)],
+    text: Option<&[u8]>,
+  ) {
+    let mut prop_block = Vec::new();
+    if !props.is_empty() {
+      for &(k, v) in props {
+        let _ = write!(&mut prop_block, "K {}\n{k}\nV {}\n{v}\n", k.len(), v.len());
+      }
+      prop_block.extend_from_slice(b"PROPS-END\n");
+    }
+    let _ = writeln!(out, "Node-path: {path}");
+    let _ = writeln!(out, "Node-kind: {kind}");
+    let _ = writeln!(out, "Node-action: add");
+    if !prop_block.is_empty() {
+      let _ = writeln!(out, "Prop-content-length: {}", prop_block.len());
+    }
+    if let Some(body) = text {
+      let _ = writeln!(out, "Text-content-length: {}", body.len());
+    }
+    let total = prop_block.len() + text.map_or(0, <[u8]>::len);
+    if total > 0 || text.is_some() {
+      let _ = writeln!(out, "Content-length: {total}");
+    }
+    out.push(b'\n');
+    out.extend_from_slice(&prop_block);
+    if let Some(body) = text {
+      out.extend_from_slice(body);
+    }
+    out.extend_from_slice(b"\n\n");
+  }
+
+  let r0_props = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:00.000000Z\nPROPS-END\n";
+  let r1_props =
+    b"K 10\nsvn:author\nV 5\nalice\nK 8\nsvn:date\nV 27\n2026-12-09T00:00:01.000000Z\nPROPS-END\n";
+  let mut dump = Vec::new();
+  let _ = write!(
+    &mut dump,
+    "SVN-fs-dump-format-version: 2\n\n\
+     UUID: 00000000-0000-4000-8000-000000001308\n\n\
+     Revision-number: 0\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r0_props.len(),
+    r0_props.len()
+  );
+  dump.extend_from_slice(r0_props);
+  let _ = write!(
+    &mut dump,
+    "\nRevision-number: 1\n\
+     Prop-content-length: {}\n\
+     Content-length: {}\n\n",
+    r1_props.len(),
+    r1_props.len()
+  );
+  dump.extend_from_slice(r1_props);
+  dump.push(b'\n');
+  append_node(&mut dump, "trunk", "dir", &[], None);
+  append_node(&mut dump, "trunk/sub", "dir", &[], None);
+  append_node(&mut dump, "trunk/sub/deep", "dir", &[], None);
+  append_node(&mut dump, "trunk/empty.txt", "file", &[], Some(b""));
+  append_node(
+    &mut dump,
+    "trunk/link.txt",
+    "file",
+    &[("svn:special", "*")],
+    Some(b"link target/file.txt"),
+  );
+  append_node(
+    &mut dump,
+    "trunk/run.sh",
+    "file",
+    &[("svn:executable", "*"), ("custom:role", "runner")],
+    Some(b"#!/bin/sh\necho ok\n"),
+  );
+  let binary: Vec<u8> = (0u8..=255u8).cycle().take(2048).collect();
+  append_node(&mut dump, "trunk/sub/bin.dat", "file", &[], Some(&binary));
+  let big: Vec<u8> = b"0123456789abcdef\n"
+    .iter()
+    .copied()
+    .cycle()
+    .take(131_072)
+    .collect();
+  append_node(&mut dump, "trunk/sub/deep/big.txt", "file", &[], Some(&big));
+  for idx in 0..extra_files {
+    let body = format!("W13-PARALLEL-FILE-{idx:03}: payload line\n");
+    append_node(
+      &mut dump,
+      &format!("trunk/sub/f{idx:03}.txt"),
+      "file",
+      &[("custom:idx", &idx.to_string())],
+      Some(body.as_bytes()),
+    );
+  }
+  dump
+}
+
+/// Runs a serial `Drive::next` + `EditorWriter` checkout oracle for `/trunk` at r1 on `LISTENER`
+/// and returns the exact reference `ra_svn` editor wire bytes.
+fn serial_checkout_wire_oracle(
+  daemon: &crate::test_store::StoredDaemon,
+  repo_id: slates_db::catalog::RepositoryId,
+) -> Vec<u8> {
+  crate::test_store::run_at(
+    daemon,
+    LISTENER,
+    move || async move {
+      let report = slates_svn::report::Report {
+        kind: slates_svn::report::RequestKind::Update,
+        anchor: String::from("/trunk"),
+        operand: String::new(),
+        target_path: String::from("/trunk"),
+        target_revision: 1,
+        source_revision: 1,
+        requested_depth: slates_svn::report::Depth::Unknown,
+        text_deltas: true,
+        send_copyfrom_args: false,
+        ignore_ancestry: false,
+        is_switch: false,
+        target_info: slates_svn::report::PathInfo {
+          path: String::new(),
+          link_path: None,
+          revision: Some(1),
+          depth: slates_svn::report::Depth::Infinity,
+          start_empty: true,
+          lock_token: None,
+        },
+        paths: Vec::new(),
+      };
+      let caps = slates_svn::handshake::ClientCapabilities {
+        svndiff1: false,
+        accepts_svndiff2: true,
+        absent_entries: true,
+        depth: true,
+        mergeinfo: true,
+        log_revprops: true,
+      };
+      let encoding = slates_svn::report::drive::batch::report_encoding(&caps, true);
+      let repo_uuid: Vec<u8> = crate::state::with_state(|state| {
+        crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| lent.uuid.as_bytes().to_vec())
+      })
+      .flatten()
+      .expect("repository uuid");
+      let mut drive = slates_svn::report::drive::Drive::new(report, &repo_uuid)
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(true);
+      let mut writer =
+        slates_svn::report::editor::EditorWriter::with_encoding(&caps, 1024, encoding);
+      let mut out = Vec::new();
+      let mut held_piece: Option<crate::vcs_store::svn_view::FetchedPiece> = None;
+      while let Some(w) = step_serial_oracle_drive(repo_id, &mut drive, &mut writer, &mut out) {
+        drop(held_piece.take());
+        held_piece = crate::vcs_store::svn_view::FetchedPiece::fetch(repo_id, w).await;
+        assert!(held_piece.is_some(), "oracle fetch must succeed");
+      }
+      drop(held_piece);
+      let _ = crate::state::with_state(crate::vcs_store::svn_texts::reclaim_if_idle);
+      out
+    },
+    IMPORT_PATIENCE,
+  )
+}
+
+/// Advances the serial oracle `drive` until completion (`None`) or a non-resident text wait.
+fn step_serial_oracle_drive(
+  repo_id: slates_db::catalog::RepositoryId,
+  drive: &mut slates_svn::report::drive::Drive,
+  writer: &mut slates_svn::report::editor::EditorWriter,
+  out: &mut Vec<u8>,
+) -> Option<slates_svn::reads::Wanted> {
+  crate::state::with_state(|state| {
+    crate::vcs_store::svn_view::lend_in(state, repo_id, |lent| {
+      let sources = slates_svn::report::drive::Sources {
+        index: lent.index,
+        repository: lent.repository,
+        locks: lent.locks,
+        now: lent.now,
+        rules: None,
+      };
+      loop {
+        match drive.next(&sources, 1 << 16) {
+          slates_svn::report::drive::Next::Call(call) => {
+            writer.write(&call, out).expect("serial write");
+          }
+          slates_svn::report::drive::Next::Paused => continue,
+          slates_svn::report::drive::Next::Waiting(wanted) => return Some(wanted),
+          slates_svn::report::drive::Next::Ended => return None,
+        }
+      }
+    })
+    .flatten()
+  })
+  .flatten()
+}
+
+/// Wave-13 Card 8 live `BulkPool` parallel wire parity and non-vacuity test. Do: import a
+/// multi-level repository containing empty, binary, >120 KiB multi-window, `svn:special` symlink,
+/// `svn:executable`, and custom-property files, sign in across two connections, check out over
+/// live `svn://`, and compare the streamed `ra_svn` editor wire bytes directly against a serial
+/// `Drive::next` + `EditorWriter` oracle run over the exact same owner-shard records. Expect:
+/// 100% byte-for-byte wire parity, `SVN_PARALLEL_WIRE_FILES > 0`, `SVN_L1_CRAM_HITS > 0`,
+/// `SVN_IDLE_YIELDS_SKIPPED > 0`, and `(pinned, cached, inflight) == (0, 0, 0)` afterward.
+#[test]
+fn parallel_bulk_pool_checkout_matches_serial_wire_and_moves_all_non_vacuity_counters() {
+  let daemon = daemon(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+  let port = daemon.vcs_svn_port().expect("the listener started");
+  enrolled(&daemon);
+  let name = name_on("svn-par-wire-", LISTENER);
+  let dump = rich_parity_dump(48);
+  let made = name.clone();
+  let (repo_id, loaded) = crate::test_store::run_at(
+    &daemon,
+    LISTENER,
+    move || async move {
+      use crate::vcs_store::svn_import::tests::{imported, subversion};
+      let (id, _) = subversion(&made).await;
+      let res = imported(id, dump).await.0.map(|loaded| loaded.youngest);
+      (id, res)
+    },
+    IMPORT_PATIENCE,
+  );
+  assert_eq!(loaded, Ok(1));
+
+  let refusal_at = NO_ACCESS_SERVER
+    .windows(REFUSAL_START.len())
+    .position(|window| window == REFUSAL_START)
+    .expect("the recorded server refused");
+  let greeting = replaced(&NO_ACCESS_SERVER[..refusal_at], SVNDIFF1, "");
+  let url = format!("svn://127.0.0.1:{port}/{name}/trunk");
+  let live_wire = warm_and_run_parallel_checkout(port, &greeting, &url);
+
+  // Strip both trivial auth requests `( success ( ( ) 0: ) ) ` (update + finish-report).
+  let trivial_auth = b"( success ( ( ) 0: ) ) ( success ( ( ) 0: ) ) ";
+  assert!(
+    live_wire.starts_with(trivial_auth),
+    "live update stream must begin with update + finish-report trivial auth responses"
+  );
+  let live_editor_wire = &live_wire[trivial_auth.len()..];
+
+  // Build exact serial reference wire stream using `Drive::next` + `EditorWriter` on the same repo.
+  let serial_wire = serial_checkout_wire_oracle(&daemon, repo_id);
+  assert_eq!(
+    live_editor_wire,
+    serial_wire.as_slice(),
+    "parallel BulkPool ra_svn checkout wire stream must match serial Drive + EditorWriter byte-for-byte"
+  );
+  assert_parallel_checkout_counters(&daemon);
+}
+
+/// Warms shard-local L1 CRAM/locate caches and idle-yield skipping, then drives a live `svn://`
+/// checkout and returns its raw wire bytes.
+fn warm_and_run_parallel_checkout(port: u16, greeting: &[u8], url: &str) -> Vec<u8> {
+  for _ in 0..4 {
+    let mut warm = sign_in(port, greeting, url);
+    warm
+      .stream
+      .write_all(
+        b"( log ( ( 0: ) ( 1 ) ( 1 ) true false 0 false all-revprops ( ) ) ) \
+          ( get-latest-rev ( ) ) ",
+      )
+      .expect("write pipelined log + get-latest-rev");
+    let (_reply, got_latest) = read_answer(
+      &mut warm.stream,
+      (b"( success ( 1 ) ) ", 1),
+      b"( success ( 1 ) ) ",
+    );
+    assert!(got_latest, "pipelined log + get-latest-rev must complete");
+  }
+
+  let mut signed = sign_in(port, greeting, url);
+  signed
+    .stream
+    .write_all(
+      b"( update ( ( 1 ) 0: true unknown false false ) ) \
+        ( set-path ( 0: 1 true ( ) infinity ) ) \
+        ( finish-report ( ) ) ",
+    )
+    .expect("write checkout report");
+  let (live_wire, whole) = read_answer(&mut signed.stream, (b"( close-edit ( ) ) ", 1), b") ) ");
+  assert!(whole, "checkout must reach close-edit");
+  signed
+    .stream
+    .write_all(b"( success ( ) ) ( get-latest-rev ( ) ) ")
+    .expect("ack close-edit and pipeline get-latest-rev");
+  let after_ack = read_items(&mut signed.stream, 3);
+  assert_eq!(
+    after_ack, "( success ( ) ) ( success ( ( ) 0: ) ) ( success ( 1 ) ) ",
+    "checkout must finish cleanly and immediately answer pipelined get-latest-rev without idle yield"
+  );
+  live_wire
+}
+
+/// Asserts all Wave-13 Card 8 non-vacuity counters moved and zero piece/prefetch memory remains.
+fn assert_parallel_checkout_counters(daemon: &crate::test_store::StoredDaemon) {
+  let parallel_files = svn_counter_total(daemon, super::SVN_PARALLEL_WIRE_FILES);
+  let cram_hits = svn_counter_total(daemon, super::SVN_L1_CRAM_HITS);
+  let idle_skips = svn_counter_total(daemon, super::SVN_IDLE_YIELDS_SKIPPED);
+  assert!(
+    parallel_files > 0,
+    "non-vacuity: expected SVN_PARALLEL_WIRE_FILES > 0, got {parallel_files}"
+  );
+  assert!(
+    cram_hits > 0,
+    "non-vacuity: expected SVN_L1_CRAM_HITS > 0, got {cram_hits}"
+  );
+  assert!(
+    idle_skips > 0,
+    "non-vacuity: expected SVN_IDLE_YIELDS_SKIPPED > 0, got {idle_skips}"
+  );
+  let (pinned, cached, inflight, _) = svn_piece_memory_totals(daemon);
+  assert_eq!(
+    (pinned, cached, inflight),
+    (0, 0, 0),
+    "completed checkout must release all pinned, cached, and inflight bytes"
   );
 }

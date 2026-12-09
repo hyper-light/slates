@@ -283,18 +283,22 @@ fn lookup_piece_in<'a, V>(
   bytes_of(value).get(skip..).filter(|rest| !rest.is_empty())
 }
 
-/// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): one client
-/// window of shard copy slices (`copy_slice_bytes × region.slots`, matching [`plan_prefetch`]),
-/// floored by one IPC slab region (`region.total_bytes()`). On M5 Max (`copy_slice_bytes ≈ 109 KiB`,
-/// `slots = 32`), this yields ~3.34 MiB instead of thrashing at `region.total_bytes()` (~278 KiB),
-/// while staying strictly bounded by [`Pieces::cache_budget_room`] and reclaimed to 0 on idle.
+/// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): the largest
+/// of one client window of shard copy slices (`copy_slice_bytes × region.slots`), one IPC slab
+/// region (`region.total_bytes()`), and double-buffered large-class slabs
+/// (`large_class_bytes × PREFETCH_BUFFERS`), while staying strictly bounded by
+/// [`Pieces::cache_budget_room`] and reclaimed to 0 on idle.
 fn piece_cache_ceiling(state: &ShardState) -> u64 {
   let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
   let window = state
     .config
     .copy_slice_bytes()
     .saturating_mul(u64::from(state.config.region.slots.max(1)));
-  window.max(region)
+  let double_slab = state
+    .config
+    .large_class_bytes
+    .saturating_mul(PREFETCH_BUFFERS);
+  window.max(region).max(double_slab)
 }
 
 /// Derived byte ceiling for the bounded LRU base-text cache (`Pieces::cached`, R3): capped by both
@@ -613,6 +617,72 @@ impl SvnPrefetch {
     }
   }
 
+  /// Whether this slot targets `repository` and overlaps at least one identity in `needed`.
+  pub(crate) fn contains_any(
+    &self,
+    repository: RepositoryId,
+    needed: &[(ContentIdentity, u64)],
+  ) -> bool {
+    if self.repository != repository {
+      return false;
+    }
+    needed.iter().any(|(id, _)| self.contains(repository, id))
+  }
+
+  /// Awaits any remaining tail of an in-flight batch (or consumes an already-`Ready` batch with
+  /// zero wait), moves entries matching `needed` directly into `loaded` without copying, installs
+  /// any leftover lookahead entries into [`Pieces::cached`], releases [`PrefetchLease`], and
+  /// increments [`PREFETCH_OVERLAP_HITS`].
+  pub(crate) async fn take_for_batch(
+    mut self,
+    needed: &[(ContentIdentity, u64)],
+    loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+  ) -> bool {
+    let entries = match core::mem::replace(&mut self.state, PrefetchState::Empty) {
+      PrefetchState::Ready { entries } => entries,
+      PrefetchState::InFlight { identities, future } => {
+        let Ok(slates_store::owner::MadeTexts::Made(texts)) = future.await else {
+          return false;
+        };
+        collect_non_empty(identities, texts)
+      }
+      PrefetchState::Empty => return false,
+    };
+    let mut matched = 0u64;
+    let mut leftover = Vec::new();
+    for (id, bytes) in entries {
+      let expected = needed
+        .iter()
+        .find(|(want_id, _)| *want_id == id)
+        .map(|(_, size)| *size);
+      if expected.is_some_and(|size| u64::try_from(bytes.len()).ok() == Some(size)) {
+        loaded.insert(id, bytes);
+        matched = matched.saturating_add(1);
+      } else {
+        leftover.push((id, bytes));
+      }
+    }
+    crate::state::with_state(|state| {
+      self.lease.release(state);
+      let cached = if leftover.is_empty() {
+        0
+      } else {
+        install_prefetched(state, leftover)
+      };
+      if matched > 0 {
+        state.count(BASE_PREFETCHED, matched);
+        if cached == 0 {
+          state.count(PIECE_FETCHED, 1);
+        }
+      }
+      if matched > 0 || cached > 0 {
+        state.count(PREFETCH_OVERLAP_HITS, 1);
+      }
+      matched > 0 || cached > 0
+    })
+    .unwrap_or(false)
+  }
+
   /// Awaits any remaining tail of an in-flight batch (or consumes an already-`Ready` batch with
   /// zero wait), releases its [`PrefetchLease`], installs the texts into [`Pieces::cached`], and
   /// increments [`PREFETCH_OVERLAP_HITS`].
@@ -778,6 +848,284 @@ pub(crate) async fn prefetch_batch(
   };
   let entries = collect_non_empty(identities, texts);
   let _ = crate::state::with_state(|state| install_prefetched(state, entries));
+}
+
+/// Loads every non-empty target text in `needed` for a parallel `ra_svn` wire batch: reads
+/// RAM-resident texts first (green, content store, `Pieces`, or kept-in-records), harvests any
+/// overlapping 1-deep [`SvnPrefetch`] zero-copy into the result map, and fetches remaining
+/// non-resident texts from `StoreOwner` in bounded batches. Returns `None` if any text cannot be
+/// loaded.
+pub(crate) async fn load_batch_texts(
+  repository: RepositoryId,
+  needed: &[(ContentIdentity, u64)],
+  prefetch: &mut Option<SvnPrefetch>,
+) -> Option<BTreeMap<ContentIdentity, Vec<u8>>> {
+  let unique = dedup_batch_requests(needed);
+  if unique.is_empty() {
+    return Some(BTreeMap::new());
+  }
+  let (mut loaded, mut missing) =
+    crate::state::with_state(|state| collect_resident_batch_in(state, repository, &unique))??;
+  if !missing.is_empty()
+    && prefetch
+      .as_ref()
+      .is_some_and(|slot| slot.contains_any(repository, &missing))
+    && let Some(slot) = prefetch.take()
+  {
+    let _ = slot.take_for_batch(&missing, &mut loaded).await;
+    missing.retain(|(id, _)| !loaded.contains_key(id));
+  }
+  if missing.is_empty() {
+    return Some(loaded);
+  }
+  fetch_missing_batch_texts(repository, missing, &mut loaded)
+    .await
+    .then_some(loaded)
+}
+
+/// Deduplicates non-empty `(identity, size)` text requests while preserving first-seen order.
+fn dedup_batch_requests(needed: &[(ContentIdentity, u64)]) -> Vec<(ContentIdentity, u64)> {
+  let mut seen = BTreeSet::new();
+  let mut out = Vec::new();
+  for &(identity, size) in needed {
+    if size > 0 && seen.insert(identity) {
+      out.push((identity, size));
+    }
+  }
+  out
+}
+
+/// Result of scanning resident shard memory for a wire batch: `(loaded_texts, missing_requests)`.
+type ResidentBatch = (
+  BTreeMap<ContentIdentity, Vec<u8>>,
+  Vec<(ContentIdentity, u64)>,
+);
+
+/// Reads already-resident texts for `unique` synchronously from the owner shard's green, content
+/// store, `Pieces` cache, or kept-in-records bytes, returning `(loaded, missing)`.
+fn collect_resident_batch_in(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  unique: &[(ContentIdentity, u64)],
+) -> Option<ResidentBatch> {
+  let (loaded, missing, cache_hits) = {
+    let records = state.vcs_stores.subversion_records(repository)?;
+    let green = crate::repository::svn_commit::green_of(state, repository)
+      .ok()
+      .and_then(|id| state.greens.get(&id));
+    let content = state.vcs_stores.content();
+    let pieces = &state.vcs_stores.svn_pieces;
+    let mut loaded = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut cache_hits = 0u64;
+    for &(identity, size) in unique {
+      match read_resident_whole(
+        (records, green.as_deref(), content, pieces),
+        &identity,
+        size,
+      ) {
+        Some((bytes, from_pieces)) => {
+          loaded.insert(identity, bytes);
+          if from_pieces {
+            cache_hits = cache_hits.saturating_add(1);
+          }
+        }
+        None => missing.push((identity, size)),
+      }
+    }
+    (loaded, missing, cache_hits)
+  };
+  if cache_hits > 0 {
+    state.count(PIECE_CACHE_HITS, cache_hits);
+  }
+  Some((loaded, missing))
+}
+
+/// Reads one complete text of exact length `size` if already resident in RAM, returning
+/// `(bytes, from_pieces_cache)`.
+fn read_resident_whole(
+  (records, green, content, pieces): (
+    &SvnRecords,
+    Option<&Green>,
+    Option<&slates_vcs::ContentStore>,
+    &Pieces,
+  ),
+  identity: &ContentIdentity,
+  size: u64,
+) -> Option<(Vec<u8>, bool)> {
+  if let Some(bytes) = green.and_then(|g| held_bytes(g, identity))
+    && u64::try_from(bytes.len()).ok() == Some(size)
+  {
+    return Some((bytes.to_vec(), false));
+  }
+  if let Some(store) = content {
+    let cid = slates_vcs::ContentId(*identity);
+    if store.holds_whole(&cid)
+      && let Some(bytes) = store.object_bytes(&store.root_of(&cid), size)
+    {
+      return Some((bytes, false));
+    }
+  }
+  if let Some(bytes) = pieces.at(identity, 0)
+    && u64::try_from(bytes.len()).ok() == Some(size)
+  {
+    return Some((bytes.to_vec(), true));
+  }
+  if records.stored_len(identity).is_none()
+    && let Some(bytes) = records.text(identity)
+    && u64::try_from(bytes.len()).ok() == Some(size)
+  {
+    return Some((bytes.into_owned(), false));
+  }
+  None
+}
+
+/// Fetches non-resident `missing` texts from `StoreOwner` in bounded batch chunks (falling back to
+/// piece-by-piece `disk.text` reads for oversized or individually refused files).
+async fn fetch_missing_batch_texts(
+  repository: RepositoryId,
+  missing: Vec<(ContentIdentity, u64)>,
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) -> bool {
+  let Some(Some((disk, batch_cap))) = crate::state::with_state(|state| {
+    let disk = state.vcs_disk.clone()?;
+    let region = u64::try_from(state.config.region.total_bytes()).unwrap_or(u64::MAX);
+    let batch_cap = half_batch_cap(state)
+      .max(state.config.large_class_bytes)
+      .max(region);
+    Some((disk, batch_cap))
+  }) else {
+    return false;
+  };
+  let from = u128::from_be_bytes(repository.bytes);
+  for (chunk, total) in partition_fetch_chunks(missing, batch_cap) {
+    if !fetch_one_chunk(&disk, from, &chunk, (total, batch_cap), loaded).await {
+      let _ = crate::state::with_state(|state| state.count(PIECE_UNFETCHED, 1));
+      return false;
+    }
+  }
+  true
+}
+
+/// Groups `(identity, size)` entries into bounded chunks whose total stays within `batch_cap`
+/// (placing any single oversized entry in its own chunk).
+fn partition_fetch_chunks(
+  missing: Vec<(ContentIdentity, u64)>,
+  batch_cap: u64,
+) -> Vec<(Vec<(ContentIdentity, u64)>, u64)> {
+  let mut chunks = Vec::new();
+  let mut current = Vec::new();
+  let mut total = 0u64;
+  for (identity, size) in missing {
+    if !current.is_empty() && total.saturating_add(size) > batch_cap {
+      chunks.push((core::mem::take(&mut current), total));
+      total = 0;
+    }
+    current.push((identity, size));
+    total = total.saturating_add(size);
+    if total > batch_cap {
+      chunks.push((core::mem::take(&mut current), total));
+      total = 0;
+    }
+  }
+  if !current.is_empty() {
+    chunks.push((current, total));
+  }
+  chunks
+}
+
+/// Executes one bounded `StoreHandle::texts` batch chunk (or single-file read when oversized) and
+/// guarantees every item in `chunk` is present in `loaded`.
+async fn fetch_one_chunk(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  chunk: &[(ContentIdentity, u64)],
+  (total, batch_cap): (u64, u64),
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) -> bool {
+  if total <= batch_cap {
+    let ids: Vec<ContentIdentity> = chunk.iter().map(|(id, _)| *id).collect();
+    let batch = loop {
+      match disk.texts(from, ids.clone(), total).await {
+        Ok(made) => break Some(made),
+        Err(slates_store::owner::OwnerError::Busy) => slates_rt::futures::yield_now().await,
+        Err(_) => break None,
+      }
+    };
+    if let Some(slates_store::owner::MadeTexts::Made(texts)) = batch {
+      record_batch_texts(chunk, texts, loaded);
+    }
+  }
+  for &(identity, size) in chunk {
+    if loaded.contains_key(&identity) {
+      continue;
+    }
+    let Some(bytes) = fetch_single_whole(disk, from, identity, size).await else {
+      return false;
+    };
+    loaded.insert(identity, bytes);
+  }
+  true
+}
+
+/// Inserts exact-length texts returned by `StoreHandle::texts` into `loaded` and updates counters.
+fn record_batch_texts(
+  chunk: &[(ContentIdentity, u64)],
+  texts: Vec<Vec<u8>>,
+  loaded: &mut BTreeMap<ContentIdentity, Vec<u8>>,
+) {
+  let mut added = 0u64;
+  for (&(identity, size), bytes) in chunk.iter().zip(texts) {
+    if u64::try_from(bytes.len()).ok() == Some(size) {
+      loaded.insert(identity, bytes);
+      added = added.saturating_add(1);
+    }
+  }
+  if added > 0 {
+    let is_batch = chunk.len() > 1;
+    let _ = crate::state::with_state(|state| {
+      state.count(PIECE_FETCHED, 1);
+      if is_batch {
+        state.count(BASE_PREFETCHED, added);
+      }
+    });
+  }
+}
+
+/// Reads a single complete text of `size` bytes from `StoreOwner` piece by piece.
+async fn fetch_single_whole(
+  disk: &slates_store::owner::StoreHandle,
+  from: u128,
+  identity: ContentIdentity,
+  size: u64,
+) -> Option<Vec<u8>> {
+  let capacity = usize::try_from(size).ok()?;
+  let mut out = Vec::new();
+  if out.try_reserve_exact(capacity).is_err() {
+    return None;
+  }
+  let mut offset = 0u64;
+  let mut pieces = 0u64;
+  while offset < size {
+    let piece = match disk.text(from, identity, offset).await {
+      Ok(Some(piece)) if !piece.is_empty() => piece,
+      Err(slates_store::owner::OwnerError::Busy) => {
+        slates_rt::futures::yield_now().await;
+        continue;
+      }
+      _ => return None,
+    };
+    let take = usize::try_from(size.saturating_sub(offset))
+      .unwrap_or(piece.len())
+      .min(piece.len());
+    out.extend_from_slice(piece.get(..take).unwrap_or_default());
+    offset = offset.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+    pieces = pieces.saturating_add(1);
+  }
+  if pieces > 0 {
+    let _ = crate::state::with_state(|state| state.count(PIECE_FETCHED, pieces));
+  }
+  (out.len() == capacity).then_some(out)
 }
 
 /// Plans a bounded initial batch prefetch on the owner shard within [`half_batch_cap`], filtering

@@ -1,0 +1,1268 @@
+//! Parallelizable `ra_svn` wire batch collection and stateless file-batch encoding (§4.17.4
+//! "4. Reads" and "5. The wire", R4, R8, Wave-13 Card 8).
+//!
+//! Eliminates per-file `Box<FileFrame>` and `VecDeque<Owned>` heap churn on clean directory-add
+//! and loopback direct-update file runs (`svn_checkout`, `svn_update_1000`, `svn_update_1`),
+//! producing `Send`-safe [`BatchOp`] items with deterministic sequential editor tokens (`d0`,
+//! `c1`, ...) that worker pools (`BulkPool`) or inline callers encode byte-for-byte identically to
+//! [`super::Drive::next`] + [`crate::report::editor::EditorWriter`].
+//!
+//! No I/O, no clock, no randomness, no panic.
+
+use super::super::editor::{
+  DECIMAL_DIGITS, DeltaWrites, EditorRefused, encoding_of, format_decimal, simple_insertion_prefix,
+};
+use super::{
+  COMMITTED_DATE, COMMITTED_REV, Call, DirectoryPhase, Drive, DriveFailure, ENTRY_UUID, Frame,
+  LAST_AUTHOR, Next, Sources, entry_revprops, property_changes, property_list, target_update,
+};
+use crate::authz::may_read;
+use crate::handshake::ClientCapabilities;
+use crate::index::{ContentIdentity, NodeKind, PropertyList, Revision};
+use crate::ra_svn::{self, Value};
+use crate::reads::{Repository, Wanted};
+use crate::svndiff::{Compression, HEADER_LEN, SvndiffError, Version, WINDOW_LIMIT, Window};
+
+/// Format: directory token prefix (`editorp.c` `make_token('d', ...)`).
+const DIRECTORY_TOKEN: u8 = b'd';
+/// Format: file token prefix (`editorp.c` `make_token('c', ...)`).
+const FILE_TOKEN: u8 = b'c';
+/// Format: `target-rev` command prefix (`marshal.c`).
+const TARGET_REV: &[u8] = b"( target-rev ( ";
+/// Format: `open-root` command prefix (`marshal.c`).
+const OPEN_ROOT: &[u8] = b"( open-root ( ";
+/// Format: `delete-entry` command prefix (`marshal.c`).
+const DELETE_ENTRY: &[u8] = b"( delete-entry ( ";
+/// Format: `add-dir` command prefix (`marshal.c`).
+const ADD_DIR: &[u8] = b"( add-dir ( ";
+/// Format: `open-dir` command prefix (`marshal.c`).
+const OPEN_DIR: &[u8] = b"( open-dir ( ";
+/// Format: `change-dir-prop` command prefix (`marshal.c`).
+const CHANGE_DIR_PROP: &[u8] = b"( change-dir-prop ( ";
+/// Format: `close-dir` command prefix (`marshal.c`).
+const CLOSE_DIR: &[u8] = b"( close-dir ( ";
+/// Format: `absent-dir` command prefix (`marshal.c`).
+const ABSENT_DIR: &[u8] = b"( absent-dir ( ";
+/// Format: `add-file` command prefix (`marshal.c`).
+const ADD_FILE: &[u8] = b"( add-file ( ";
+/// Format: `open-file` command prefix (`marshal.c`).
+const OPEN_FILE: &[u8] = b"( open-file ( ";
+/// Format: `change-file-prop` command prefix (`marshal.c`).
+const CHANGE_FILE_PROP: &[u8] = b"( change-file-prop ( ";
+/// Format: `close-file` command prefix (`marshal.c`).
+const CLOSE_FILE: &[u8] = b"( close-file ( ";
+/// Format: `absent-file` command prefix (`marshal.c`).
+const ABSENT_FILE: &[u8] = b"( absent-file ( ";
+/// Format: `textdelta-chunk` command prefix (`marshal.c`).
+const TEXTDELTA_CHUNK: &[u8] = b"( textdelta-chunk ( ";
+/// Format: `textdelta-end` command prefix (`marshal.c`).
+const TEXTDELTA_END: &[u8] = b"( textdelta-end ( ";
+/// Format: `apply-textdelta` command prefix (`marshal.c`).
+const APPLY_TEXTDELTA: &[u8] = b"( apply-textdelta ( ";
+/// Format: complete `close-edit` command (`marshal.c`).
+const CLOSE_EDIT: &[u8] = b"( close-edit ( ) ) ";
+/// Format: complete `abort-edit` command (`marshal.c`).
+const ABORT_EDIT: &[u8] = b"( abort-edit ( ) ) ";
+/// Format: nested list start (`marshal.c`).
+const START_LIST: &[u8] = b"( ";
+/// Format: nested list end (`marshal.c`).
+const END_LIST: &[u8] = b") ";
+/// Format: command tuple close (`marshal.c`).
+const END_COMMAND: &[u8] = b") ) ";
+/// Format: empty `svndiff0` stream header emitted when no window precedes `textdelta-end`.
+const SVNDIFF0_HEADER: [u8; HEADER_LEN] = *b"SVN\0";
+/// Format: lowercase hex digits (`svn_checksum_to_cstring`).
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// Format: high nibble bit shift in a byte.
+const NIBBLE_BITS: u32 = 4;
+/// Format: low nibble bit mask in a byte.
+const NIBBLE_MASK: u8 = 0x0f;
+/// Shape: stack token buffer length (`'d'`/`'c'` + up to `DECIMAL_DIGITS`).
+const TOKEN_BYTES: usize = 1 + DECIMAL_DIGITS;
+/// Shape: estimated per-file `ra_svn` metadata envelope bytes (command headers + entry props +
+/// `close-file`) used to pre-size per-chunk output buffers without repeated reallocations.
+const FILE_WIRE_ENVELOPE_BYTES: usize = 512;
+
+/// Stack-allocated editor node token matching `EditorWriter`'s exact `d<N>` / `c<N>` format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WireToken {
+  bytes: [u8; TOKEN_BYTES],
+  len: u8,
+}
+
+impl WireToken {
+  /// Builds `letter` followed by `number` in base-10 ASCII on the stack.
+  fn new(letter: u8, number: u64) -> Self {
+    let mut digits = [0u8; DECIMAL_DIGITS];
+    let formatted = format_decimal(number, &mut digits);
+    let mut bytes = [0u8; TOKEN_BYTES];
+    if let Some(first) = bytes.first_mut() {
+      *first = letter;
+    }
+    let tail_end = 1usize.saturating_add(formatted.len());
+    if let Some(tail) = bytes.get_mut(1..tail_end) {
+      tail.copy_from_slice(formatted);
+    }
+    Self {
+      bytes,
+      len: u8::try_from(tail_end).unwrap_or(1),
+    }
+  }
+
+  /// Borrows the formatted token bytes.
+  fn as_bytes(&self) -> &[u8] {
+    self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+  }
+}
+
+/// Returns the negotiated `(Version, Compression)` svndiff encoding for `(capabilities,
+/// is_loopback)` (re-export of `editor::encoding_of` for server report runners).
+pub fn report_encoding(
+  capabilities: &ClientCapabilities,
+  is_loopback: bool,
+) -> (Version, Compression) {
+  encoding_of(capabilities, is_loopback)
+}
+
+/// Whether a batched file is newly added or opened against an existing working-copy base revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchFileKind {
+  /// Newly added file (`add-file` with empty copy-from list and empty `apply-textdelta` base).
+  Add,
+  /// Modified file under loopback direct updates (`open-file` with `base_rev`, optional `base_md5`,
+  /// and whether text bytes differ from the source).
+  Open {
+    /// Working-copy base revision passed to `open-file`.
+    base_rev: Revision,
+    /// Base MD5 checksum passed to `apply-textdelta` when `send_text` is true.
+    base_md5: Option<[u8; 16]>,
+    /// Whether `apply-textdelta` / windows / `textdelta-end` are emitted.
+    send_text: bool,
+  },
+}
+
+/// Complete, `Send`-safe metadata specification for one batched file ready for parallel `ra_svn`
+/// wire encoding once its text bytes are attached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFileSpec {
+  /// Enclosing open directory token id (`d<parent_token_id>`).
+  pub parent_token_id: u64,
+  /// Reserved file token id (`c<file_token_id>`).
+  pub file_token_id: u64,
+  /// Editor-relative path (`foo/bar.rs`).
+  pub editor_path: String,
+  /// Add vs direct-update Open mode.
+  pub kind: BatchFileKind,
+  /// `svn:entry:committed-rev`.
+  pub committed_rev: Revision,
+  /// `svn:entry:committed-date`: `Some(Some)` set, `Some(None)` delete, `None` omit.
+  pub committed_date: Option<Option<Vec<u8>>>,
+  /// `svn:entry:last-author`: `Some(Some)` set, `Some(None)` delete, `None` omit.
+  pub last_author: Option<Option<Vec<u8>>>,
+  /// `svn:entry:uuid`.
+  pub uuid: Vec<u8>,
+  /// User property changes in canonical name order.
+  pub user_props: Vec<(String, Option<Vec<u8>>)>,
+  /// Target text identity when non-empty bytes must be attached (`None` for empty or unchanged
+  /// text).
+  pub text_identity: Option<ContentIdentity>,
+  /// Exact byte length of `text_identity` (0 when `text_identity` is `None`).
+  pub text_size: u64,
+  /// Target text MD5 digest passed to `close-file`.
+  pub md5: [u8; 16],
+  /// Whether `text_deltas` is enabled on the report (`false` sends empty `SVN\0` header only).
+  pub text_deltas: bool,
+}
+
+impl BatchFileSpec {
+  /// Whether this file emits `apply-textdelta` ... `textdelta-end`.
+  pub fn sends_text(&self) -> bool {
+    match self.kind {
+      BatchFileKind::Add => true,
+      BatchFileKind::Open { send_text, .. } => send_text,
+    }
+  }
+}
+
+/// Ordered user-property deltas `(name, Some(value) | None)` for one batched file.
+pub type BatchUserProps = Vec<(String, Option<Vec<u8>>)>;
+
+/// Borrowed `svn:entry:*` metadata fields passed to [`write_entry_props`].
+struct EntryPropRefs<'a> {
+  committed_date: Option<Option<&'a [u8]>>,
+  last_author: Option<Option<&'a [u8]>>,
+  uuid: &'a [u8],
+}
+
+/// One ordered item collected by [`Drive::collect_wire_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchOp {
+  /// Already-encoded non-file editor bytes (directory open/add/props/close, deletes, absents,
+  /// non-`SimpleInsertion` delta pieces, or `close-edit`/`abort-edit`).
+  Raw(Vec<u8>),
+  /// Eligible `SimpleInsertion` file waiting for its text bytes to be attached and encoded in
+  /// parallel.
+  File(Box<BatchFileSpec>),
+}
+
+/// One file specification paired with its resident/loaded target bytes for parallel encoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFileWireInput {
+  /// File metadata, properties, and pre-assigned editor tokens.
+  pub spec: BatchFileSpec,
+  /// Target fulltext bytes (empty when `spec.text_identity.is_none()` or `!spec.text_deltas`).
+  pub text: Vec<u8>,
+}
+
+/// One fully prepared batch item ready for [`encode_batch_ops_wire`] on a `BulkPool` helper thread
+/// or inline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedBatchOp {
+  /// Pre-encoded non-file wire bytes copied verbatim into the output slab.
+  Raw(Vec<u8>),
+  /// File metadata + text bytes encoded into `ra_svn` commands in parallel.
+  File(Box<BatchFileWireInput>),
+}
+
+/// Result of one bounded [`Drive::collect_wire_batch`] collection turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectedWireBatch {
+  /// Ordered operations preserving exact DFS editor semantics.
+  pub ops: Vec<BatchOp>,
+  /// Number of `BatchOp::File` items inside `ops`.
+  pub file_count: usize,
+  /// Combined byte size of target texts referenced by `BatchOp::File` items.
+  pub text_bytes: u64,
+  /// Non-batchable fallback file waiting for an asynchronous store fetch, if any.
+  pub waiting: Option<Wanted>,
+  /// Whether `close-edit` was emitted at the end of `ops`.
+  pub closed_edit: bool,
+  /// Drive failure if `abort-edit` was emitted at the end of `ops`.
+  pub aborted: Option<DriveFailure>,
+}
+
+/// Edit lifecycle phase tracked by [`RaSvnDriveEncoder`], matching `EditorWriter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WirePhase {
+  Begun,
+  Targeted,
+  Rooted,
+  Closed,
+  Ended,
+}
+
+/// One open node on [`RaSvnDriveEncoder`]'s stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenWireNode {
+  kind: NodeKind,
+  token_id: u64,
+}
+
+/// Stateful `ra_svn` editor wire encoder matching [`crate::report::editor::EditorWriter`] byte for
+/// byte while exposing deterministic sequential file-token reservation for parallel `BulkPool`
+/// file-batch encoding.
+#[derive(Clone, Debug)]
+pub struct RaSvnDriveEncoder {
+  version: Version,
+  compression: Compression,
+  absent_entries: bool,
+  most_open: usize,
+  next_token: u64,
+  open: Vec<OpenWireNode>,
+  delta: Option<DeltaWrites>,
+  delta_header_written: bool,
+  phase: WirePhase,
+  window_bytes: Vec<u8>,
+}
+
+impl RaSvnDriveEncoder {
+  /// Creates an encoder matching `EditorWriter::with_encoding(capabilities, most_open, encoding)`.
+  pub fn new(
+    capabilities: &ClientCapabilities,
+    most_open: usize,
+    (version, compression): (Version, Compression),
+  ) -> Self {
+    Self {
+      version,
+      compression,
+      absent_entries: capabilities.absent_entries,
+      most_open,
+      next_token: 0,
+      open: Vec::new(),
+      delta: None,
+      delta_header_written: false,
+      phase: WirePhase::Begun,
+      window_bytes: Vec::new(),
+    }
+  }
+
+  /// Whether one more open node (a batched file) can be opened and closed within `most_open` and
+  /// `u64` token limits without error.
+  fn can_reserve_file(&self) -> bool {
+    self.phase == WirePhase::Rooted
+      && self.delta.is_none()
+      && self.open.len() < self.most_open
+      && self.next_token.checked_add(1).is_some()
+      && self
+        .open
+        .last()
+        .is_some_and(|node| node.kind == NodeKind::Directory)
+  }
+
+  /// Returns the enclosing open directory's token number.
+  pub fn current_dir_token(&self) -> Result<u64, EditorRefused> {
+    let node = self.innermost()?;
+    match node.kind {
+      NodeKind::Directory => Ok(node.token_id),
+      NodeKind::File => Err(EditorRefused::OutOfOrder),
+    }
+  }
+
+  /// Reserves the next sequential file token id (`c<N>`) for a self-contained batched file that
+  /// opens and closes inside the current open directory.
+  pub fn reserve_file_token(&mut self) -> Result<u64, EditorRefused> {
+    let _ = self.current_dir_token()?;
+    if self.open.len() >= self.most_open || self.next_token.checked_add(1).is_none() {
+      return Err(EditorRefused::TooDeep);
+    }
+    let id = self.next_token;
+    self.next_token = self.next_token.saturating_add(1);
+    Ok(id)
+  }
+
+  /// Appends `call`'s exact `ra_svn` wire bytes to `out` (atomic on error).
+  ///
+  /// # Errors
+  /// [`EditorRefused`] if `call` violates editor ordering, depth, or svndiff bounds.
+  pub fn write_call(&mut self, call: &Call<'_>, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let start = out.len();
+    let written = self.dispatch(call, out);
+    if written.is_err() {
+      out.truncate(start);
+    }
+    written
+  }
+
+  /// Dispatches one editor [`Call`] to its wire formatter.
+  fn dispatch(&mut self, call: &Call<'_>, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    match *call {
+      Call::TargetRevision(revision) => self.target_revision(revision, out),
+      Call::OpenRoot { base, .. } => self.open_root(base, out),
+      Call::Open {
+        kind, path, base, ..
+      } => self.open_entry(kind, path, base, out),
+      Call::Add {
+        kind,
+        path,
+        copy_from,
+        ..
+      } => self.add_entry(kind, path, copy_from, out),
+      Call::Delete { path, revision } => self.delete_entry(path, revision, out),
+      Call::Absent { kind, path } => self.absent_entry(kind, path, out),
+      Call::ChangeProperty { name, value } => self.change_property(name, value, out),
+      Call::EntryProperties {
+        committed_rev,
+        committed_date,
+        last_author,
+        uuid,
+      } => self.entry_properties(committed_rev, committed_date, last_author, uuid, out),
+      Call::ApplyTextDelta { base_md5 } => self.apply_text_delta(base_md5, out),
+      Call::Window(window) => self.window(window, out),
+      Call::DeltaPiece { write, at, bytes } => self.delta_piece((write, at, bytes), out),
+      Call::SimpleInsertion { header, bytes } => self.simple_insertion(header, bytes, out),
+      Call::TextDeltaEnd => self.text_delta_end(out),
+      Call::CloseFile { md5 } => self.close_file(&md5, out),
+      Call::CloseDirectory => self.close_directory(out),
+      Call::CloseEdit => self.close_edit(out),
+      Call::AbortEdit => self.abort_edit(out),
+    }
+  }
+
+  fn target_revision(
+    &mut self,
+    revision: Revision,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    if self.phase != WirePhase::Begun {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    out.extend_from_slice(TARGET_REV);
+    write_number(revision, out)?;
+    out.extend_from_slice(END_COMMAND);
+    self.phase = WirePhase::Targeted;
+    Ok(())
+  }
+
+  fn open_root(&mut self, base: Option<Revision>, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    if !matches!(self.phase, WirePhase::Begun | WirePhase::Targeted) {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let root = self.next_node(NodeKind::Directory)?;
+    let token = token_of(root);
+    out.extend_from_slice(OPEN_ROOT);
+    write_optional_revision(base, out)?;
+    write_string(token.as_bytes(), out)?;
+    out.extend_from_slice(END_COMMAND);
+    self.push(root);
+    self.phase = WirePhase::Rooted;
+    Ok(())
+  }
+
+  fn open_entry(
+    &mut self,
+    kind: NodeKind,
+    path: &str,
+    base: Option<Revision>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
+    let child = self.next_node(kind)?;
+    let child_tok = token_of(child);
+    out.extend_from_slice(match kind {
+      NodeKind::Directory => OPEN_DIR,
+      NodeKind::File => OPEN_FILE,
+    });
+    write_string(path.as_bytes(), out)?;
+    write_string(parent.as_bytes(), out)?;
+    write_string(child_tok.as_bytes(), out)?;
+    write_optional_revision(base, out)?;
+    out.extend_from_slice(END_COMMAND);
+    self.push(child);
+    Ok(())
+  }
+
+  fn add_entry(
+    &mut self,
+    kind: NodeKind,
+    path: &str,
+    copy_from: Option<(&str, Revision)>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
+    let child = self.next_node(kind)?;
+    let child_tok = token_of(child);
+    out.extend_from_slice(match kind {
+      NodeKind::Directory => ADD_DIR,
+      NodeKind::File => ADD_FILE,
+    });
+    write_string(path.as_bytes(), out)?;
+    write_string(parent.as_bytes(), out)?;
+    write_string(child_tok.as_bytes(), out)?;
+    out.extend_from_slice(START_LIST);
+    if let Some((source, revision)) = copy_from {
+      write_string(source.as_bytes(), out)?;
+      write_number(revision, out)?;
+    }
+    out.extend_from_slice(END_LIST);
+    out.extend_from_slice(END_COMMAND);
+    self.push(child);
+    Ok(())
+  }
+
+  fn delete_entry(
+    &self,
+    path: &str,
+    revision: Option<Revision>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
+    out.extend_from_slice(DELETE_ENTRY);
+    write_string(path.as_bytes(), out)?;
+    write_optional_revision(revision, out)?;
+    write_string(parent.as_bytes(), out)?;
+    out.extend_from_slice(END_COMMAND);
+    Ok(())
+  }
+
+  fn absent_entry(
+    &self,
+    kind: NodeKind,
+    path: &str,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let parent = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
+    if !self.absent_entries {
+      return Ok(());
+    }
+    out.extend_from_slice(match kind {
+      NodeKind::Directory => ABSENT_DIR,
+      NodeKind::File => ABSENT_FILE,
+    });
+    write_string(path.as_bytes(), out)?;
+    write_string(parent.as_bytes(), out)?;
+    out.extend_from_slice(END_COMMAND);
+    Ok(())
+  }
+
+  fn change_property(
+    &self,
+    name: &str,
+    value: Option<&[u8]>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let node = self.innermost()?;
+    let token = token_of(*node);
+    write_node_prop(node.kind, token.as_bytes(), name, value, out)
+  }
+
+  fn entry_properties(
+    &self,
+    committed_rev: Revision,
+    committed_date: Option<Option<&[u8]>>,
+    last_author: Option<Option<&[u8]>>,
+    uuid: &[u8],
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let node = self.innermost()?;
+    let token = token_of(*node);
+    write_entry_props(
+      node.kind,
+      token.as_bytes(),
+      committed_rev,
+      EntryPropRefs {
+        committed_date,
+        last_author,
+        uuid,
+      },
+      out,
+    )
+  }
+
+  fn apply_text_delta(
+    &mut self,
+    base_md5: Option<[u8; 16]>,
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let token = WireToken::new(FILE_TOKEN, self.current_file_token()?);
+    write_apply_textdelta(token.as_bytes(), base_md5, out)?;
+    self.delta = Some(DeltaWrites::new(self.version));
+    self.delta_header_written = false;
+    Ok(())
+  }
+
+  fn window(&mut self, window: &Window, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let (WirePhase::Rooted, Some(node), Some(delta)) =
+      (self.phase, self.open.last(), self.delta.as_mut())
+    else {
+      return Err(EditorRefused::OutOfOrder);
+    };
+    if node.kind != NodeKind::File {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let token = WireToken::new(FILE_TOKEN, node.token_id);
+    let mut writes = delta.clone();
+    let window_writes = writes
+      .window(window, self.compression, &mut self.window_bytes)
+      .map_err(EditorRefused::Window)?;
+    for write in window_writes.iter() {
+      write_chunk(token.as_bytes(), write, out)?;
+    }
+    *delta = writes;
+    self.delta_header_written = true;
+    Ok(())
+  }
+
+  fn simple_insertion(
+    &mut self,
+    header: bool,
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let (WirePhase::Rooted, Some(node), Some(_)) = (self.phase, self.open.last(), &self.delta)
+    else {
+      return Err(EditorRefused::OutOfOrder);
+    };
+    if node.kind != NodeKind::File {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let token = WireToken::new(FILE_TOKEN, node.token_id);
+    write_simple_insertion_window(
+      token.as_bytes(),
+      header && !self.delta_header_written,
+      bytes,
+      out,
+    )?;
+    self.delta_header_written = true;
+    Ok(())
+  }
+
+  fn delta_piece(
+    &mut self,
+    (write, at, bytes): (usize, usize, &[u8]),
+    out: &mut Vec<u8>,
+  ) -> Result<(), EditorRefused> {
+    let (WirePhase::Rooted, Some(node), Some(_)) = (self.phase, self.open.last(), &self.delta)
+    else {
+      return Err(EditorRefused::OutOfOrder);
+    };
+    let end = at.checked_add(bytes.len()).filter(|end| *end <= write);
+    if node.kind != NodeKind::File || end.is_none() {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let token = WireToken::new(FILE_TOKEN, node.token_id);
+    if at == 0 {
+      out.extend_from_slice(TEXTDELTA_CHUNK);
+      write_string(token.as_bytes(), out)?;
+      let length = u64::try_from(write).map_err(|_| EditorRefused::OutOfOrder)?;
+      ra_svn::write_string_head(length, out);
+    }
+    out.extend_from_slice(bytes);
+    if end == Some(write) {
+      out.push(ra_svn::ITEM_END);
+      out.extend_from_slice(END_COMMAND);
+    }
+    self.delta_header_written = true;
+    Ok(())
+  }
+
+  fn text_delta_end(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let (WirePhase::Rooted, Some(node), Some(delta)) = (self.phase, self.open.last(), &self.delta)
+    else {
+      return Err(EditorRefused::OutOfOrder);
+    };
+    if node.kind != NodeKind::File {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    let token = WireToken::new(FILE_TOKEN, node.token_id);
+    if !self.delta_header_written
+      && let Some(header) = delta.end()
+    {
+      write_chunk(token.as_bytes(), &header, out)?;
+    }
+    write_textdelta_end(token.as_bytes(), out)?;
+    self.delta = None;
+    self.delta_header_written = false;
+    Ok(())
+  }
+
+  fn close_file(&mut self, md5: &[u8; 16], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let token = WireToken::new(FILE_TOKEN, self.current_file_token()?);
+    write_close_file(token.as_bytes(), md5, out)?;
+    self.open.pop();
+    Ok(())
+  }
+
+  fn close_directory(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let token = WireToken::new(DIRECTORY_TOKEN, self.current_dir_token()?);
+    out.extend_from_slice(CLOSE_DIR);
+    write_string(token.as_bytes(), out)?;
+    out.extend_from_slice(END_COMMAND);
+    self.open.pop();
+    Ok(())
+  }
+
+  fn close_edit(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    let open = matches!(
+      self.phase,
+      WirePhase::Begun | WirePhase::Targeted | WirePhase::Rooted
+    );
+    if !open || !self.open.is_empty() || self.delta.is_some() {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    out.extend_from_slice(CLOSE_EDIT);
+    self.phase = WirePhase::Closed;
+    Ok(())
+  }
+
+  fn abort_edit(&mut self, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+    if self.phase == WirePhase::Ended {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    out.extend_from_slice(ABORT_EDIT);
+    self.open.clear();
+    self.delta = None;
+    self.delta_header_written = false;
+    self.phase = WirePhase::Ended;
+    Ok(())
+  }
+
+  fn next_node(&self, kind: NodeKind) -> Result<OpenWireNode, EditorRefused> {
+    if self.open.len() >= self.most_open || self.next_token.checked_add(1).is_none() {
+      return Err(EditorRefused::TooDeep);
+    }
+    Ok(OpenWireNode {
+      kind,
+      token_id: self.next_token,
+    })
+  }
+
+  fn push(&mut self, node: OpenWireNode) {
+    self.next_token = self.next_token.saturating_add(1);
+    self.open.push(node);
+  }
+
+  fn innermost(&self) -> Result<&OpenWireNode, EditorRefused> {
+    if self.phase != WirePhase::Rooted || self.delta.is_some() {
+      return Err(EditorRefused::OutOfOrder);
+    }
+    self.open.last().ok_or(EditorRefused::OutOfOrder)
+  }
+
+  fn current_file_token(&self) -> Result<u64, EditorRefused> {
+    let node = self.innermost()?;
+    match node.kind {
+      NodeKind::File => Ok(node.token_id),
+      NodeKind::Directory => Err(EditorRefused::OutOfOrder),
+    }
+  }
+}
+
+/// Pure, stateless `ra_svn` wire encoder for one batched file (`add-file`/`open-file` +
+/// `change-file-prop` + `apply-textdelta` + `svndiff0` `SimpleInsertion` chunks + `textdelta-end`
+/// + `close-file`), byte-for-byte identical to `EditorWriter`.
+///
+/// # Errors
+/// [`EditorRefused`] if encoding any item or svndiff window fails.
+pub fn encode_batch_file_wire(
+  input: &BatchFileWireInput,
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  let spec = &input.spec;
+  let parent = WireToken::new(DIRECTORY_TOKEN, spec.parent_token_id);
+  let file = WireToken::new(FILE_TOKEN, spec.file_token_id);
+  write_batch_file_open(spec, parent.as_bytes(), file.as_bytes(), out)?;
+  write_entry_props(
+    NodeKind::File,
+    file.as_bytes(),
+    spec.committed_rev,
+    EntryPropRefs {
+      committed_date: spec.committed_date.as_ref().map(|d| d.as_deref()),
+      last_author: spec.last_author.as_ref().map(|a| a.as_deref()),
+      uuid: &spec.uuid,
+    },
+    out,
+  )?;
+  for (name, value) in &spec.user_props {
+    write_node_prop(NodeKind::File, file.as_bytes(), name, value.as_deref(), out)?;
+  }
+  if spec.sends_text() {
+    let base_md5 = match spec.kind {
+      BatchFileKind::Add => None,
+      BatchFileKind::Open { base_md5, .. } => base_md5,
+    };
+    write_batch_file_delta(
+      file.as_bytes(),
+      base_md5,
+      spec.text_deltas,
+      &input.text,
+      out,
+    )?;
+  }
+  write_close_file(file.as_bytes(), &spec.md5, out)
+}
+
+/// Pure, stateless encoder for a slice of [`PreparedBatchOp`] items, intended to run across
+/// `BulkPool` helper threads in parallel (or inline when `workers == 0`) with deterministic
+/// per-chunk ordering.
+///
+/// # Errors
+/// [`EditorRefused`] if any batched file fails to encode.
+pub fn encode_batch_ops_wire(ops: &[PreparedBatchOp]) -> Result<Vec<u8>, EditorRefused> {
+  let reserve: usize = ops.iter().fold(0usize, |acc, op| match op {
+    PreparedBatchOp::Raw(bytes) => acc.saturating_add(bytes.len()),
+    PreparedBatchOp::File(input) => acc
+      .saturating_add(input.text.len())
+      .saturating_add(FILE_WIRE_ENVELOPE_BYTES),
+  });
+  let mut out = Vec::with_capacity(reserve);
+  for op in ops {
+    match op {
+      PreparedBatchOp::Raw(bytes) => out.extend_from_slice(bytes),
+      PreparedBatchOp::File(input) => encode_batch_file_wire(input, &mut out)?,
+    }
+  }
+  Ok(out)
+}
+
+/// Outcome of inspecting the top directory frame for a batch-eligible file entry.
+enum BatchProbe {
+  /// Eligible file popped and converted into a [`BatchFileSpec`].
+  File(Box<BatchFileSpec>),
+  /// Unchanged or out-of-depth file popped cleanly with zero wire output.
+  Skipped,
+  /// Entry is not batch-eligible; fall through to one normal `Drive::next` step.
+  Fallback,
+}
+
+impl Drive {
+  /// Collects one bounded batch of `ra_svn` wire operations (mixing pre-encoded directory/control
+  /// calls with deferred [`BatchFileSpec`] file entries whose text bytes will be fetched and
+  /// encoded in parallel across `BulkPool`). Stops once `max_files` files or `max_bytes` of target
+  /// text have been collected, `should_stop()` fires, a non-batchable file needs an async fetch,
+  /// or `close-edit`/`abort-edit` is reached.
+  ///
+  /// # Errors
+  /// [`EditorRefused`] if the encoder rejects an out-of-order or overly deep editor call.
+  pub fn collect_wire_batch<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    (max_files, max_bytes): (usize, u64),
+    should_stop: impl Fn() -> bool,
+  ) -> Result<CollectedWireBatch, EditorRefused> {
+    let mut batch = CollectedWireBatch {
+      ops: Vec::new(),
+      file_count: 0,
+      text_bytes: 0,
+      waiting: None,
+      closed_edit: false,
+      aborted: None,
+    };
+    let mut raw = Vec::new();
+    let max_files = max_files.max(1);
+    loop {
+      if !batch.ops.is_empty() && should_stop() {
+        break;
+      }
+      if batch.file_count >= max_files || (batch.file_count > 0 && batch.text_bytes >= max_bytes) {
+        break;
+      }
+      match self.try_collect_batch_file(encoder, sources) {
+        Ok(BatchProbe::File(spec)) => {
+          flush_raw(&mut raw, &mut batch.ops);
+          batch.text_bytes = batch.text_bytes.saturating_add(spec.text_size);
+          batch.file_count = batch.file_count.saturating_add(1);
+          batch.ops.push(BatchOp::File(spec));
+          continue;
+        }
+        Ok(BatchProbe::Skipped) => continue,
+        Ok(BatchProbe::Fallback) => {}
+        Err(failure) => {
+          self.fail(failure);
+        }
+      }
+      if !self.step_raw_into(encoder, sources, &mut raw, &mut batch)? {
+        break;
+      }
+    }
+    flush_raw(&mut raw, &mut batch.ops);
+    Ok(batch)
+  }
+
+  /// Advances one non-batched [`Drive::next`] step into `raw`, returning `false` when the batch
+  /// must stop (`Waiting`, `CloseEdit`, `AbortEdit`, or `Ended`).
+  fn step_raw_into<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+    raw: &mut Vec<u8>,
+    batch: &mut CollectedWireBatch,
+  ) -> Result<bool, EditorRefused> {
+    match self.next(sources, 1) {
+      Next::Paused => Ok(true),
+      Next::Waiting(wanted) => {
+        batch.waiting = Some(wanted);
+        Ok(false)
+      }
+      Next::Ended => Ok(false),
+      Next::Call(call) => {
+        let is_close = matches!(call, Call::CloseEdit);
+        let is_abort = matches!(call, Call::AbortEdit);
+        encoder.write_call(&call, raw)?;
+        if is_close {
+          batch.closed_edit = true;
+          return Ok(false);
+        }
+        if is_abort {
+          batch.aborted = self.failure().cloned();
+          return Ok(false);
+        }
+        Ok(true)
+      }
+    }
+  }
+
+  /// Attempts to pop and classify the front target entry of the top open directory frame as a
+  /// batch-eligible `SimpleInsertion` file (`Add` or loopback direct-update `Open`).
+  fn try_collect_batch_file<R: Repository + ?Sized>(
+    &mut self,
+    encoder: &mut RaSvnDriveEncoder,
+    sources: &Sources<'_, R>,
+  ) -> Result<BatchProbe, DriveFailure> {
+    if !self.pending.is_empty()
+      || self.ended
+      || self.encoding != (Version::Zero, Compression::Stored)
+      || self.send_copyfrom_args
+      || !encoder.can_reserve_file()
+    {
+      return Ok(BatchProbe::Fallback);
+    }
+    let Some(Frame::Directory(dir)) = self.frames.last() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    if dir.phase != DirectoryPhase::Targets {
+      return Ok(BatchProbe::Fallback);
+    }
+    let Some((name, &t_entry)) = dir.t_entries.first_key_value() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    if t_entry.kind != NodeKind::File {
+      return Ok(BatchProbe::Fallback);
+    }
+    let Some(entry) = target_update(dir, name, t_entry) else {
+      pop_front_target(&mut self.frames);
+      return Ok(BatchProbe::Skipped);
+    };
+    let Some(related) = self.relate(&entry, sources) else {
+      pop_front_target(&mut self.frames);
+      return Ok(BatchProbe::Skipped);
+    };
+    if !is_batchable_file(related, entry.s_entry.is_some(), self.uses_direct_updates())
+      || !may_read(sources.rules, &entry.t_path)
+    {
+      return Ok(BatchProbe::Fallback);
+    }
+    let Ok(parent_token_id) = encoder.current_dir_token() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    let Ok(file_token_id) = encoder.reserve_file_token() else {
+      return Ok(BatchProbe::Fallback);
+    };
+    pop_front_target(&mut self.frames);
+    let spec = self.build_batch_file_spec(
+      sources,
+      &entry,
+      t_entry,
+      related,
+      (parent_token_id, file_token_id),
+    )?;
+    if spec.sends_text() && spec.text_deltas && spec.text_size > 0 {
+      let windows = spec.text_size.div_ceil(WINDOW_LIMIT);
+      self.direct_svndiff0_windows = self.direct_svndiff0_windows.saturating_add(windows);
+    }
+    Ok(BatchProbe::File(Box::new(spec)))
+  }
+
+  /// Builds [`BatchFileSpec`] from an already-validated file update without redundant `dirent()`
+  /// lookups.
+  fn build_batch_file_spec<R: Repository + ?Sized>(
+    &self,
+    sources: &Sources<'_, R>,
+    entry: &super::EntryUpdate,
+    t_entry: super::Dirent,
+    related: bool,
+    (parent_token_id, file_token_id): (u64, u64),
+  ) -> Result<BatchFileSpec, DriveFailure> {
+    let has_source = related && entry.s_path.is_some();
+    let revprops = entry_revprops(sources, t_entry.created, has_source)?;
+    let user_props = batch_user_props(sources, entry.s_entry.filter(|_| has_source), t_entry)?;
+    let (kind, send_text) = batch_file_kind(related, entry.s_rev, entry.s_entry, t_entry);
+    let (text_identity, text_size) = if send_text && self.text_deltas {
+      match t_entry.text.filter(|t| t.size > 0) {
+        Some(text) => (Some(text.identity), text.size),
+        None => (None, 0),
+      }
+    } else {
+      (None, 0)
+    };
+    Ok(BatchFileSpec {
+      parent_token_id,
+      file_token_id,
+      editor_path: entry.e_path.clone(),
+      kind,
+      committed_rev: t_entry.created,
+      committed_date: revprops.committed_date.map(|opt| opt.map(<[u8]>::to_vec)),
+      last_author: revprops.last_author.map(|opt| opt.map(<[u8]>::to_vec)),
+      uuid: self.uuid.clone(),
+      user_props,
+      text_identity,
+      text_size,
+      md5: t_entry.md5(),
+      text_deltas: self.text_deltas,
+    })
+  }
+}
+
+/// Whether a file update with `(related, has_source_entry, uses_direct_updates)` can be emitted
+/// directly without a preceding `Delete` or non-loopback xdelta computation.
+fn is_batchable_file(related: bool, has_source_entry: bool, uses_direct_updates: bool) -> bool {
+  if related {
+    uses_direct_updates
+  } else {
+    !has_source_entry
+  }
+}
+
+/// Computes `BatchFileKind` and whether a textdelta is emitted for a validated batchable file.
+fn batch_file_kind(
+  related: bool,
+  s_rev: Revision,
+  s_entry: Option<super::Dirent>,
+  t_entry: super::Dirent,
+) -> (BatchFileKind, bool) {
+  if !related {
+    return (BatchFileKind::Add, true);
+  }
+  let Some(source) = s_entry else {
+    return (
+      BatchFileKind::Open {
+        base_rev: s_rev,
+        base_md5: None,
+        send_text: true,
+      },
+      true,
+    );
+  };
+  if source.content() == t_entry.content() {
+    (
+      BatchFileKind::Open {
+        base_rev: s_rev,
+        base_md5: None,
+        send_text: false,
+      },
+      false,
+    )
+  } else {
+    (
+      BatchFileKind::Open {
+        base_rev: s_rev,
+        base_md5: Some(source.md5()),
+        send_text: true,
+      },
+      true,
+    )
+  }
+}
+
+/// Computes sorted user-property changes for a batched file using already-cached `Dirent`s.
+fn batch_user_props<R: Repository + ?Sized>(
+  sources: &Sources<'_, R>,
+  source: Option<super::Dirent>,
+  target: super::Dirent,
+) -> Result<BatchUserProps, DriveFailure> {
+  if let Some(src) = source {
+    if src.properties == target.properties {
+      return Ok(Vec::new());
+    }
+    let src_props = property_list(sources.repository, src.properties)?;
+    let dst_props = property_list(sources.repository, target.properties)?;
+    return Ok(property_changes(&src_props, &dst_props));
+  }
+  if target.properties == PropertyList::Empty {
+    return Ok(Vec::new());
+  }
+  let dst_props = property_list(sources.repository, target.properties)?;
+  Ok(dst_props.into_iter().map(|(k, v)| (k, Some(v))).collect())
+}
+
+/// Pops the first entry of the top directory frame's `t_entries`.
+fn pop_front_target(frames: &mut [Frame]) {
+  if let Some(Frame::Directory(dir)) = frames.last_mut() {
+    let _ = dir.t_entries.pop_first();
+  }
+}
+
+/// Moves accumulated `raw` bytes into `ops` as `BatchOp::Raw` when non-empty.
+fn flush_raw(raw: &mut Vec<u8>, ops: &mut Vec<BatchOp>) {
+  if !raw.is_empty() {
+    ops.push(BatchOp::Raw(std::mem::take(raw)));
+  }
+}
+
+/// Formats `node`'s token on the stack (`d<N>` or `c<N>`).
+fn token_of(node: OpenWireNode) -> WireToken {
+  let letter = match node.kind {
+    NodeKind::Directory => DIRECTORY_TOKEN,
+    NodeKind::File => FILE_TOKEN,
+  };
+  WireToken::new(letter, node.token_id)
+}
+
+/// Encodes `add-file` or `open-file` for a batched file.
+fn write_batch_file_open(
+  spec: &BatchFileSpec,
+  parent: &[u8],
+  file: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  match spec.kind {
+    BatchFileKind::Add => {
+      out.extend_from_slice(ADD_FILE);
+      write_string(spec.editor_path.as_bytes(), out)?;
+      write_string(parent, out)?;
+      write_string(file, out)?;
+      out.extend_from_slice(START_LIST);
+      out.extend_from_slice(END_LIST);
+      out.extend_from_slice(END_COMMAND);
+    }
+    BatchFileKind::Open { base_rev, .. } => {
+      out.extend_from_slice(OPEN_FILE);
+      write_string(spec.editor_path.as_bytes(), out)?;
+      write_string(parent, out)?;
+      write_string(file, out)?;
+      write_optional_revision(Some(base_rev), out)?;
+      out.extend_from_slice(END_COMMAND);
+    }
+  }
+  Ok(())
+}
+
+/// Encodes `apply-textdelta`, `svndiff0` `SimpleInsertion` chunks (or empty header), and
+/// `textdelta-end` for a batched file.
+fn write_batch_file_delta(
+  file_token: &[u8],
+  base_md5: Option<[u8; 16]>,
+  text_deltas: bool,
+  text: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  write_apply_textdelta(file_token, base_md5, out)?;
+  let limit = usize::try_from(WINDOW_LIMIT).unwrap_or(usize::MAX);
+  if !text_deltas || text.is_empty() {
+    write_chunk(file_token, &SVNDIFF0_HEADER, out)?;
+  } else {
+    for (index, window) in text.chunks(limit).enumerate() {
+      write_simple_insertion_window(file_token, index == 0, window, out)?;
+    }
+  }
+  write_textdelta_end(file_token, out)
+}
+
+/// Encodes one `SimpleInsertion` `svndiff0` window as two `textdelta-chunk` commands.
+fn write_simple_insertion_window(
+  file_token: &[u8],
+  header: bool,
+  bytes: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  let (prefix, prefix_len) = simple_insertion_prefix(header, bytes.len())
+    .ok_or(EditorRefused::Window(SvndiffError::WindowTooLarge))?;
+  let header_chunk = prefix
+    .get(..prefix_len)
+    .ok_or(EditorRefused::Window(SvndiffError::CorruptWindowHeader))?;
+  write_chunk(file_token, header_chunk, out)?;
+  write_chunk(file_token, bytes, out)
+}
+
+/// Encodes the four `svn:entry:*` properties on `token`.
+fn write_entry_props(
+  kind: NodeKind,
+  token: &[u8],
+  committed_rev: Revision,
+  props: EntryPropRefs<'_>,
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  let mut digits = [0u8; DECIMAL_DIGITS];
+  let rev_bytes = format_decimal(committed_rev, &mut digits);
+  write_node_prop(kind, token, COMMITTED_REV, Some(rev_bytes), out)?;
+  if let Some(date) = props.committed_date {
+    write_node_prop(kind, token, COMMITTED_DATE, date, out)?;
+  }
+  if let Some(author) = props.last_author {
+    write_node_prop(kind, token, LAST_AUTHOR, author, out)?;
+  }
+  write_node_prop(kind, token, ENTRY_UUID, Some(props.uuid), out)
+}
+
+/// Encodes one `change-dir-prop` or `change-file-prop` command.
+fn write_node_prop(
+  kind: NodeKind,
+  token: &[u8],
+  name: &str,
+  value: Option<&[u8]>,
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  out.extend_from_slice(match kind {
+    NodeKind::Directory => CHANGE_DIR_PROP,
+    NodeKind::File => CHANGE_FILE_PROP,
+  });
+  write_string(token, out)?;
+  write_string(name.as_bytes(), out)?;
+  out.extend_from_slice(START_LIST);
+  if let Some(value) = value {
+    write_string(value, out)?;
+  }
+  out.extend_from_slice(END_LIST);
+  out.extend_from_slice(END_COMMAND);
+  Ok(())
+}
+
+/// Encodes `apply-textdelta`.
+fn write_apply_textdelta(
+  file_token: &[u8],
+  base_md5: Option<[u8; 16]>,
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  out.extend_from_slice(APPLY_TEXTDELTA);
+  write_string(file_token, out)?;
+  out.extend_from_slice(START_LIST);
+  if let Some(digest) = base_md5 {
+    write_string(&hex_md5(&digest), out)?;
+  }
+  out.extend_from_slice(END_LIST);
+  out.extend_from_slice(END_COMMAND);
+  Ok(())
+}
+
+/// Encodes `textdelta-end`.
+fn write_textdelta_end(file_token: &[u8], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+  out.extend_from_slice(TEXTDELTA_END);
+  write_string(file_token, out)?;
+  out.extend_from_slice(END_COMMAND);
+  Ok(())
+}
+
+/// Encodes `close-file`.
+fn write_close_file(
+  file_token: &[u8],
+  md5: &[u8; 16],
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  out.extend_from_slice(CLOSE_FILE);
+  write_string(file_token, out)?;
+  out.extend_from_slice(START_LIST);
+  write_string(&hex_md5(md5), out)?;
+  out.extend_from_slice(END_LIST);
+  out.extend_from_slice(END_COMMAND);
+  Ok(())
+}
+
+/// Encodes one `textdelta-chunk`.
+fn write_chunk(token: &[u8], bytes: &[u8], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+  out.extend_from_slice(TEXTDELTA_CHUNK);
+  write_string(token, out)?;
+  write_string(bytes, out)?;
+  out.extend_from_slice(END_COMMAND);
+  Ok(())
+}
+
+/// Appends one `ra_svn` string item.
+fn write_string(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+  ra_svn::write(&Value::String(bytes), out).map_err(EditorRefused::Item)
+}
+
+/// Appends one `ra_svn` number item.
+fn write_number(value: u64, out: &mut Vec<u8>) -> Result<(), EditorRefused> {
+  ra_svn::write(&Value::Number(value), out).map_err(EditorRefused::Item)
+}
+
+/// Appends an optional revision tuple `( rev? ) `.
+fn write_optional_revision(
+  revision: Option<Revision>,
+  out: &mut Vec<u8>,
+) -> Result<(), EditorRefused> {
+  out.extend_from_slice(START_LIST);
+  if let Some(revision) = revision {
+    write_number(revision, out)?;
+  }
+  out.extend_from_slice(END_LIST);
+  Ok(())
+}
+
+/// Formats an MD5 digest as 32 lowercase ASCII hex bytes.
+fn hex_md5(digest: &[u8; 16]) -> [u8; 32] {
+  let mut text = [0u8; 32];
+  for (pair, &byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+    *pair = [
+      HEX_DIGITS
+        .get(usize::from(byte >> NIBBLE_BITS))
+        .copied()
+        .unwrap_or(b'0'),
+      HEX_DIGITS
+        .get(usize::from(byte & NIBBLE_MASK))
+        .copied()
+        .unwrap_or(b'0'),
+    ];
+  }
+  text
+}

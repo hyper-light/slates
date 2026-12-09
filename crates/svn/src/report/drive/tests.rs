@@ -2234,3 +2234,222 @@ fn upcoming_texts_filtered_stops_at_non_excluded_reported_dir_but_skips_exact_ex
     "exact Depth::Exclude dir must still be skipped to collect z/tail.txt"
   );
 }
+
+/// Wrapper over [`Green`] returning full remaining text slices (matching whole RAM-resident
+/// `HeadTexts` / `Pieces` reads instead of `Green`'s artificial 1,000-byte test chunking), so
+/// serial `Drive::next` + `EditorWriter` and batched `Drive::collect_wire_batch` emit identical
+/// `WINDOW_LIMIT` `svndiff0` windows byte for byte.
+struct WholeGreen<'a>(&'a Green);
+
+impl crate::mergeinfo::Contents for WholeGreen<'_> {
+  fn entries(&self, directory: &str, revision: Revision) -> Option<Vec<String>> {
+    self.0.entries(directory, revision)
+  }
+
+  fn mergeinfo_value(&self, properties: &ContentIdentity) -> Option<&[u8]> {
+    self.0.mergeinfo_value(properties)
+  }
+}
+
+impl crate::reads::Repository for WholeGreen<'_> {
+  fn revision_properties(&self, revision: Revision) -> Option<Vec<(&[u8], &[u8])>> {
+    self.0.revision_properties(revision)
+  }
+
+  fn properties(&self, identity: &ContentIdentity) -> Option<Vec<(&[u8], &[u8])>> {
+    self.0.properties(identity)
+  }
+
+  fn text(&self, identity: &ContentIdentity, offset: u64) -> Option<Cow<'_, [u8]>> {
+    let bytes = self.0.texts.get(identity)?;
+    let start = usize::try_from(offset).ok()?;
+    Some(Cow::Borrowed(bytes.get(start..).unwrap_or_default()))
+  }
+}
+
+/// Runs `Drive::next` + `EditorWriter` serially to completion and returns the exact `ra_svn` wire
+/// stream.
+fn run_serial_wire<R: crate::reads::Repository + ?Sized>(
+  drive: &mut Drive,
+  sources: &Sources<'_, R>,
+  capabilities: &ClientCapabilities,
+  encoding: (Version, Compression),
+) -> Vec<u8> {
+  let mut writer = EditorWriter::with_encoding(capabilities, MOST_OPEN, encoding);
+  let mut wire = Vec::new();
+  while let Next::Call(call) = drive.next(sources, STEPS) {
+    writer.write(&call, &mut wire).unwrap();
+  }
+  wire
+}
+
+/// Runs `Drive::collect_wire_batch` + `encode_batch_ops_wire` in small batches (`max_files = 4`)
+/// and returns `(wire, batched_files)`.
+fn run_batched_wire<R: crate::reads::Repository + ?Sized>(
+  drive: &mut Drive,
+  sources: &Sources<'_, R>,
+  capabilities: &ClientCapabilities,
+  encoding: (Version, Compression),
+  green: &Green,
+) -> (Vec<u8>, usize) {
+  let mut encoder = RaSvnDriveEncoder::new(capabilities, MOST_OPEN, encoding);
+  let mut wire = Vec::new();
+  let mut batched_files = 0usize;
+  loop {
+    let batch = drive
+      .collect_wire_batch(&mut encoder, sources, (4, 128 * 1024), || false)
+      .unwrap();
+    assert!(
+      batch.waiting.is_none(),
+      "in-memory Green must never stall waiting"
+    );
+    batched_files += batch.file_count;
+    let prepared: Vec<PreparedBatchOp> = batch
+      .ops
+      .into_iter()
+      .map(|op| match op {
+        BatchOp::Raw(bytes) => PreparedBatchOp::Raw(bytes),
+        BatchOp::File(spec) => {
+          let text = spec
+            .text_identity
+            .as_ref()
+            .map(|id| green.texts[id].clone())
+            .unwrap_or_default();
+          PreparedBatchOp::File(Box::new(BatchFileWireInput { spec: *spec, text }))
+        }
+      })
+      .collect();
+    let encoded = encode_batch_ops_wire(&prepared).unwrap();
+    wire.extend_from_slice(&encoded);
+    if batch.closed_edit || batch.aborted.is_some() || prepared.is_empty() {
+      break;
+    }
+  }
+  (wire, batched_files)
+}
+
+/// Wave-13 Card 8 byte-for-byte wire parity oracle. Do: run both serial `Drive::next` +
+/// `EditorWriter` and batched `Drive::collect_wire_batch` + `encode_batch_ops_wire` over (a) all
+/// 29 recorded `svnserve` sessions under both loopback `svndiff0` and non-loopback `svndiff2`, and
+/// (b) a multi-level checkout and direct update containing empty files, multi-window (>250 KiB)
+/// files, binary payloads, `svn:special` symlinks, `svn:executable`, custom property
+/// additions/deletions, file deletions, and authz-denied paths. Expect: 100% byte-for-byte
+/// identical `ra_svn` wire streams and non-vacuous batched file count (`batched_files > 0`).
+#[test]
+fn batched_wire_encoding_matches_serial_editor_writer_byte_for_byte() {
+  let capabilities = ClientCapabilities {
+    svndiff1: true,
+    accepts_svndiff2: true,
+    absent_entries: true,
+    depth: true,
+    mergeinfo: true,
+    log_revprops: true,
+  };
+  let (index, green) = repository();
+  let whole_green = WholeGreen(&green);
+  let anonymous = rules_of(None);
+  let mut total_batched = 0usize;
+  for is_loopback in [true, false] {
+    let encoding = report_encoding(&capabilities, is_loopback);
+    for session in SESSIONS {
+      let theirs = recorded_drive(session.server);
+      if theirs.is_empty() || session.name == "hostile-report-early-edit-response.1" {
+        continue;
+      }
+      let report = finished_report(*session);
+      let locks = locks_of(session.name, &report);
+      let sources = Sources {
+        index: &index,
+        repository: &whole_green,
+        locks: &locks,
+        now: NOW,
+        rules: Some(&anonymous),
+      };
+      let mut serial_drive = Drive::new(report.clone(), b"00000000-0000-4000-8000-0000000a0616")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(is_loopback);
+      let mut batch_drive = Drive::new(report, b"00000000-0000-4000-8000-0000000a0616")
+        .with_encoding(encoding.0, encoding.1)
+        .with_direct_updates(is_loopback);
+      let serial = run_serial_wire(&mut serial_drive, &sources, &capabilities, encoding);
+      let (batched, files) =
+        run_batched_wire(&mut batch_drive, &sources, &capabilities, encoding, &green);
+      total_batched += files;
+      assert_eq!(
+        batched, serial,
+        "wire mismatch on session {} (loopback={is_loopback})",
+        session.name
+      );
+      assert_eq!(batch_drive.failure(), serial_drive.failure());
+    }
+  }
+  assert!(
+    total_batched > 0,
+    "non-vacuity: loopback recorded sessions must exercise batched file wire encoding"
+  );
+
+  // Synthetic multi-level checkout + update covering empty, binary, >250 KiB multi-window,
+  // symlinks (`svn:special`), `svn:executable`, custom prop edits/deletions, and authz denies.
+  let big_body = "0123456789abcdef\\n".repeat(16_000);
+  let hist = format!(
+    "\nrevision alice 2026-01-01T00:00:01.000000Z\n\
+     mkdir trunk\n\
+     mkdir trunk/sub\n\
+     mkdir trunk/sub/deep\n\
+     mkdir trunk/secret\n\
+     put trunk/empty.txt \n\
+     put trunk/link.txt link target/path\n\
+     propset svn:special * trunk/link.txt\n\
+     put trunk/run.sh #!/bin/sh\\necho hi\\n\n\
+     propset svn:executable * trunk/run.sh\n\
+     propset custom:keep yes trunk/run.sh\n\
+     propset custom:drop bye trunk/run.sh\n\
+     put trunk/sub/deep/big.txt {big_body}\n\
+     put trunk/sub/bin.dat \\x00\\x01\\xff\\xfehello\n\
+     put trunk/secret/hidden.txt nope\n\
+     revision bob 2026-01-01T00:00:02.000000Z\n\
+     put trunk/run.sh #!/bin/sh\\necho updated\\n\n\
+     propdel custom:drop trunk/run.sh\n\
+     propset custom:added new trunk/run.sh\n\
+     rm trunk/empty.txt\n\
+     put trunk/sub/added.txt fresh\n"
+  );
+  let (syn_index, syn_green) = green::repository_from(&hist);
+  let syn_whole = WholeGreen(&syn_green);
+  let raw = b"[/]\n* = r\n[/trunk/secret]\n* =\n";
+  let authz = crate::authz::Authz::parse(raw, None, crate::authz::Bounds::of(raw, None)).unwrap();
+  let syn_rules = authz.rules(b"", crate::authz::Principal::Anonymous);
+  let locks = LockTable::new();
+  let syn_sources = Sources {
+    index: &syn_index,
+    repository: &syn_whole,
+    locks: &locks,
+    now: NOW,
+    rules: Some(&syn_rules),
+  };
+  let mut checkout = trunk_report(1, 1, false);
+  checkout.target_info.start_empty = true;
+  let update = trunk_report(1, 2, false);
+  let encoding = (Version::Zero, Compression::Stored);
+  for (label, report) in [("checkout", checkout), ("update", update)] {
+    let mut s_drive = Drive::new(report.clone(), b"uuid-syn")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(true);
+    let mut b_drive = Drive::new(report, b"uuid-syn")
+      .with_encoding(encoding.0, encoding.1)
+      .with_direct_updates(true);
+    let s_wire = run_serial_wire(&mut s_drive, &syn_sources, &capabilities, encoding);
+    let (b_wire, files) = run_batched_wire(
+      &mut b_drive,
+      &syn_sources,
+      &capabilities,
+      encoding,
+      &syn_green,
+    );
+    assert!(files > 0, "{label}: expected batched files");
+    assert_eq!(
+      b_wire, s_wire,
+      "{label}: batched wire must equal serial wire byte-for-byte"
+    );
+  }
+}

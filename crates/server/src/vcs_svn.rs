@@ -60,8 +60,15 @@
 //! `repository::svn_commit::land_work`, which the `svn+ssh://` tunnel calls too), and `close-edit` is answered with
 //! `commit-info` or the step's refusal.
 
+mod batch_update;
+mod cache;
+
+#[cfg(test)]
+use batch_update::SVN_PARALLEL_WIRE_FILES;
+#[cfg(test)]
+use cache::{SVN_L1_CRAM_HITS, SVN_L1_LOCATE_HITS};
+
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
 use std::task::Poll;
 
 use crate::vcs_store::svn_texts::SvnView;
@@ -170,6 +177,17 @@ const LOCKS_REFUSED: &str = "vcs_svn.locks_refused";
 /// Counter: a conversation's turn begun in the same poll of its shard as the turn before it, no other task run between
 /// them ([`go_on`]): a bug signal, a long answer or pipelined commands holding the shard (the git/git `svnrdump` spin).
 pub(crate) const TURNS_UNYIELDED: &str = "vcs_svn.turns_unyielded";
+/// Counter: cooperative `yield_now()` calls skipped on an idle shard (`!others_waiting()` and
+/// within `step_ceiling_ns()`, A-783 / Wave-13 Card 8). Format: counter name.
+pub(crate) const SVN_IDLE_YIELDS_SKIPPED: &str = "vcs_svn.idle_yields_skipped";
+/// Counter: loopback socket send/receive buffer reservations refused at the minimum floor.
+const BUFFER_RESERVE_REFUSED: &str = "vcs_svn.buffer_reserve_refused";
+/// Derived: target loopback socket buffer multiple over one large-class slab (`2 *
+/// large_class_bytes`, matching double-buffered checkout wire slabs; adaptively halved if the OS
+/// `SO_SNDBUF` cap is lower).
+const LOOPBACK_BUF_SLABS: u64 = 2;
+/// Shape: halving divisor used when probing the largest kernel-accepted `SO_SNDBUF`/`SO_RCVBUF`.
+const BUFFER_PROBE_HALVING: usize = 2;
 
 /// Counter: a conversation's answers on its shard ([`step`]): each the connection's turn over its repository's sources,
 /// a call's drive (a replay's, an update's, a log's) a quantum of steps at a time.
@@ -454,6 +472,57 @@ impl Drop for SeatWaitGuard {
 thread_local! {
   /// This shard's listener state, once kept here ([`keep_here`]): where a connection that moves here is seated.
   static HERE: Cell<Option<Kept<ListenerState>>> = const { Cell::new(None) };
+  /// Largest loopback `SO_SNDBUF`/`SO_RCVBUF` size accepted by the kernel on this shard (`0` = unprobed).
+  static LOOPBACK_BUF_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Derives the target loopback socket buffer size (`2 * large_class_bytes`, floored by
+/// `region.total_bytes()`).
+fn derived_loopback_target(state: &crate::state::ShardState) -> (usize, usize) {
+  let floor = state.config.region.total_bytes().max(READ_BYTES);
+  let target = usize::try_from(
+    state
+      .config
+      .large_class_bytes
+      .saturating_mul(LOOPBACK_BUF_SLABS),
+  )
+  .unwrap_or(usize::MAX)
+  .max(floor);
+  (target, floor)
+}
+
+/// Reserves derived multi-MiB send/receive buffers on a loopback `svn://` socket, probing down by
+/// halving on the first connection and caching the kernel-accepted size per shard so subsequent
+/// connections succeed in one `setsockopt` call with zero retries.
+fn reserve_loopback_buffers(stream: &TcpStream) {
+  let Some((target, floor)) = crate::state::with_state(|state| derived_loopback_target(state))
+  else {
+    return;
+  };
+  let cached = LOOPBACK_BUF_BYTES.with(Cell::get);
+  if cached > 0 {
+    if stream.reserve_buffers(cached).is_ok() {
+      return;
+    }
+    LOOPBACK_BUF_BYTES.with(|cell| cell.set(0));
+  }
+  let mut size = target;
+  while size >= floor {
+    if stream.reserve_buffers(size).is_ok() {
+      LOOPBACK_BUF_BYTES.with(|cell| cell.set(size));
+      return;
+    }
+    let next = size.checked_div(BUFFER_PROBE_HALVING).unwrap_or(0);
+    if next < floor || next >= size {
+      break;
+    }
+    size = next;
+  }
+  if stream.reserve_buffers(floor).is_ok() {
+    LOOPBACK_BUF_BYTES.with(|cell| cell.set(floor));
+  } else {
+    crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
+  }
 }
 
 /// Keeps `state` on this shard for the daemon's life as the shard's listener state (the module doc): called once a
@@ -509,14 +578,35 @@ pub(crate) fn start(
     Err(error) => return Ok(not_started(&format!("its address is unread: {error}"))),
   };
   // Distribute independent listener handles (`TcpListener::try_clone`) across every shard so all shards accept
-  // `svn://` connections in parallel instead of bottlenecking on the control shard.
-  let mut per_shard: Vec<(ShardId, Option<TcpListener>)> = Vec::with_capacity(shards.len());
-  for shard in shards.iter().copied().filter(|shard| *shard != control) {
-    per_shard.push((shard, listener.share_for_shard(bounds.backlog()).ok()));
+  // `svn://` connections in parallel instead of bottlenecking on the control shard, and install a minimal
+  // generation-validation `EdgeCache` when `vcs_http` is disabled.
+  let mut edge_caches = cache::create_minimal_edge_caches(shards.len(), config);
+  let mut per_shard = Vec::with_capacity(shards.len());
+  for (partition, shard) in shards.iter().copied().enumerate() {
+    if shard == control {
+      continue;
+    }
+    let shard_cache = edge_caches
+      .as_mut()
+      .and_then(|vec| vec.get_mut(partition).and_then(Option::take));
+    per_shard.push((
+      partition,
+      shard,
+      listener.share_for_shard(bounds.backlog()).ok(),
+      shard_cache,
+    ));
   }
-  per_shard.push((control, Some(listener)));
-  for (shard, shard_listener) in per_shard {
+  let control_partition = shards
+    .iter()
+    .position(|shard| *shard == control)
+    .unwrap_or(0);
+  let control_cache = edge_caches
+    .as_mut()
+    .and_then(|vec| vec.get_mut(control_partition).and_then(Option::take));
+  per_shard.push((control_partition, control, Some(listener), control_cache));
+  for (partition, shard, shard_listener, shard_cache) in per_shard {
     runtime.spawn_on(shard, async move {
+      cache::install_edge_cache_if_absent(partition, shard_cache);
       let Ok(state) = keep_here(ListenerState::new(bounds.connections)) else {
         crate::fleet::count_refusal(if shard == control {
           NOT_STARTED
@@ -752,6 +842,8 @@ struct Conversation {
   limits: Limits,
   /// Per-wait overdue bound derived from the TCP handshake RTT (`first_rto_ns`).
   bound_ns: u64,
+  /// Whether this connection's socket is on loopback (derived at accept).
+  is_loopback: bool,
   /// The repository opened, once it is, on its owner shard.
   opened: Option<Opened>,
   /// The principal the client's token proved, once it authenticated.
@@ -788,6 +880,10 @@ struct Opened {
   id: RepositoryId,
   /// Its name, which its green goes by in FSFS's messages.
   name: String,
+  /// Repository root URL (`Found::root_url(depth)`) used to track `reparent` session paths.
+  root_url: String,
+  /// Current session repository path (`"/"` or `"/trunk/..."`), kept in sync across `reparent`.
+  base_path: Option<String>,
   /// Where its commits' new texts go (`slates_svn::commit::drive::TextSink`): kept in memory per connection until the
   /// green's staged blocks take them (w-perf's wiring of A-716's `Green::stage`); given back at each commit's start and
   /// after its landing.
@@ -814,6 +910,9 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
   let is_loopback = stream
     .local_addr()
     .is_ok_and(|addr| addr.ip().is_loopback());
+  if is_loopback {
+    reserve_loopback_buffers(&stream);
+  }
   connection.set_loopback(is_loopback);
   if let Some(copy_step) = crate::state::with_state(|state| {
     usize::try_from(state.config.copy_slice_bytes())
@@ -830,6 +929,7 @@ async fn converse(stream: TcpStream, seat: Seat, limits: Limits, bound_ns: u64) 
     input: Vec::new(),
     limits,
     bound_ns,
+    is_loopback,
     opened: None,
     principal: None,
     rules_stamp: None,
@@ -847,6 +947,7 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
   let mut out = Vec::new();
   let mut prefetch: Option<crate::vcs_store::svn_texts::SvnPrefetch> = None;
   let mut last_poll = None;
+  let mut turn_began_ns = now_ns();
   loop {
     // When no buffered client bytes are waiting and no streamed fetch is in flight, wait directly
     // for the socket instead of invoking `answer` + `held_sources` on an empty buffer.
@@ -859,21 +960,12 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
         return;
       }
     }
-    // The shard's polls so far: unchanged since the last turn began, this turn follows it with nothing run between.
     let poll = futures::polls_so_far();
-    if poll.is_some() && poll == last_poll {
-      let _ = crate::state::with_state(|state| state.count(TURNS_UNYIELDED, 1));
-    }
+    check_unyielded_turn(poll, last_poll, &mut turn_began_ns);
     last_poll = poll;
     let went = step(&stream, &mut conversation, &mut out, &seat, &mut prefetch).await;
-    // A turn that never waited yields before the next: a long answer (a replay-range over a whole history, a checkout)
-    // or commands pipelined in one read are many turns with no wait between, and a client that drains the socket as
-    // fast as it is written never makes a write wait either, so without the yield the shard never steps (git/git's
-    // last 2,000 commits through `svnrdump dump`: "shard 0 is spinning: 3596 ms" after 53 MB).
     if matches!(went, Stepped::Go) && futures::polls_so_far() == poll {
-      let yielded = now_ns();
-      futures::yield_now().await;
-      count_since(YIELD_WAIT_NS, yielded);
+      yield_or_skip_idle(&mut turn_began_ns).await;
     }
     match went {
       Stepped::Go => {}
@@ -898,6 +990,36 @@ async fn go_on(stream: TcpStream, mut conversation: Conversation, seat: Seat) {
   }
 }
 
+/// Records `TURNS_UNYIELDED` only if a subsequent turn in the same shard poll exceeded A-783
+/// yield bounds without yielding, and resets `turn_began_ns` whenever a new shard poll begins.
+fn check_unyielded_turn(poll: Option<u64>, last_poll: Option<u64>, turn_began_ns: &mut u64) {
+  if poll.is_some() && poll == last_poll {
+    let (quantum_ns, ceiling_ns) = turn_yield_bounds();
+    let elapsed = now_ns().saturating_sub(*turn_began_ns);
+    if elapsed >= ceiling_ns || (elapsed >= quantum_ns && futures::others_waiting()) {
+      let _ = crate::state::with_state(|state| state.count(TURNS_UNYIELDED, 1));
+    }
+  } else {
+    *turn_began_ns = now_ns();
+  }
+}
+
+/// A-783 adaptive turn yield for [`go_on`]: yields immediately once `ceiling_ns` elapses or once
+/// `quantum_ns` elapses with another task waiting (`others_waiting()`); skips `yield_now()` when
+/// the shard is idle and within ceiling (counted on [`SVN_IDLE_YIELDS_SKIPPED`]).
+async fn yield_or_skip_idle(turn_began_ns: &mut u64) {
+  let (quantum_ns, ceiling_ns) = turn_yield_bounds();
+  let elapsed = now_ns().saturating_sub(*turn_began_ns);
+  if elapsed >= ceiling_ns || (elapsed >= quantum_ns && futures::others_waiting()) {
+    let yielded = now_ns();
+    futures::yield_now().await;
+    count_since(YIELD_WAIT_NS, yielded);
+    *turn_began_ns = now_ns();
+  } else {
+    let _ = crate::state::with_state(|state| state.count(SVN_IDLE_YIELDS_SKIPPED, 1));
+  }
+}
+
 /// One call of the conversation's connection and what follows it: its output written, then a read, a consumption, a
 /// repository opened here, or the move to where its name lives.
 async fn step(
@@ -907,17 +1029,72 @@ async fn step(
   seat: &Seat,
   prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
 ) -> Stepped {
+  let pending_reparent = match peek_authenticated_command(conversation) {
+    batch_update::PeekedCommand::Update { request, consumed } => {
+      if let Some((youngest, rules)) = batch_update::authorize_update(conversation, &request) {
+        let went = batch_update::run_parallel_update(
+          stream,
+          conversation,
+          (request, consumed, youngest, rules),
+          out,
+          (seat, prefetch),
+        )
+        .await;
+        return read_if_idle(stream, conversation, out, seat, went).await;
+      }
+      None
+    }
+    batch_update::PeekedCommand::Reparent(next_base) => Some(next_base),
+    batch_update::PeekedCommand::Other => None,
+  };
+  step_connection_answer(
+    stream,
+    conversation,
+    pending_reparent,
+    out,
+    (seat, prefetch),
+  )
+  .await
+}
+
+/// Runs one standard [`answer`] turn on `conversation.connection`, releases completed fetch/commit
+/// holds, flushes `out`, and dispatches [`follow`].
+async fn step_connection_answer(
+  stream: &TcpStream,
+  conversation: &mut Conversation,
+  pending_reparent: Option<Option<String>>,
+  out: &mut Vec<u8>,
+  (seat, prefetch): (&Seat, &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>),
+) -> Stepped {
   out.clear();
   let answering = now_ns();
   let (next, turns) = {
-    // A-740: a shard stuck answering a call (a replay, a log, an update's drive) names it.
     let _doing = slates_rt::futures::doing("vcs_svn::answer");
     answer(conversation, out)
   };
   count_since(ANSWER_NS, answering);
   let _ = crate::state::with_state(|state| state.count(ANSWERS, turns));
-  // The piece the last wait fetched stays held while the read goes on, since a call reads only a quantum of the
-  // drive's steps in it (goal 93); its answer ended, the piece and any prefetched batch go and idle cache is reclaimed.
+  if let (Some(next_base), Some(opened)) = (pending_reparent, conversation.opened.as_mut()) {
+    batch_update::apply_reparent_if_succeeded(opened, next_base, out);
+  }
+  release_completed_turn_holds(conversation, prefetch);
+  if !out.is_empty() && !written_timed(stream, out, prefetch).await {
+    return Stepped::End;
+  }
+  if matches!(next, Next::Read) {
+    *out = Vec::new();
+  } else {
+    out.clear();
+  }
+  follow(stream, conversation, next, out, (seat, prefetch)).await
+}
+
+/// Releases fetched pieces, double-buffered prefetch, and commit bases once a turn exits its
+/// multi-step fetch or commit-edit phase.
+fn release_completed_turn_holds(
+  conversation: &mut Conversation,
+  prefetch: &mut Option<crate::vcs_store::svn_texts::SvnPrefetch>,
+) {
   if !conversation.connection.fetching() {
     let had_prefetch = prefetch.take().is_some();
     let had_piece = conversation.fetched.take().is_some();
@@ -931,16 +1108,20 @@ async fn step(
   ) {
     conversation.brought.give_back();
   }
-  if !out.is_empty() && !written_timed(stream, out, prefetch).await {
-    return Stepped::End;
+}
+
+/// Peeks the next command on an authenticated conversation sitting between commands.
+fn peek_authenticated_command(conversation: &Conversation) -> batch_update::PeekedCommand {
+  if conversation.connection.waiting() != slates_svn::serve::Waiting::Command
+    || conversation.principal.is_none()
+    || conversation.input.is_empty()
+  {
+    return batch_update::PeekedCommand::Other;
   }
-  // Release `out` capacity before parking on an idle client read so 10k idle connections keep zero reply scratch.
-  if matches!(next, Next::Read) {
-    *out = Vec::new();
-  } else {
-    out.clear();
-  }
-  follow(stream, conversation, next, out, (seat, prefetch)).await
+  let Some(opened) = conversation.opened.as_ref() else {
+    return batch_update::PeekedCommand::Other;
+  };
+  batch_update::peek_command(&conversation.input, conversation.limits, &opened.root_url)
 }
 
 /// Writes an answer's bytes `out` to `stream` while concurrently polling any 1-deep in-flight
@@ -1253,15 +1434,33 @@ pub(crate) fn timed(budget: Budget) -> Budget {
   }
 }
 
+/// Derived A-783 `(quantum_ns, ceiling_ns)` yield bounds on the active shard (R3, R9).
+pub(super) fn turn_yield_bounds() -> (u64, u64) {
+  crate::state::with_state(|state| {
+    let quantum_ns = crate::vcs_store::hg_import::quantum_of(state);
+    let ceiling_ns = futures::step_ceiling_ns().unwrap_or(quantum_ns);
+    (quantum_ns, ceiling_ns)
+  })
+  .unwrap_or((0, 0))
+}
+
 /// Derived A-783 adaptive pacing parameters `(flush_bytes, quantum_ns, ceiling_ns)` for a single
 /// `vcs_svn::answer` turn on the live shard (R3): coalesces streaming `Next::Again` output until
-/// `out.len() >= copy_slice_bytes` while yielding at `quantum_ns` whenever another task waits on
+/// `out.len() >= flush_bytes` (`LOOPBACK_BUF_BYTES` / `large_class_bytes` on loopback,
+/// `copy_slice_bytes` off loopback) while yielding at `quantum_ns` whenever another task waits on
 /// the shard (`others_waiting()`) and never exceeding `step_ceiling_ns()`.
-fn answer_pacing(fallback_room: usize) -> (usize, u64, u64) {
+fn answer_pacing(fallback_room: usize, is_loopback: bool) -> (usize, u64, u64) {
   crate::state::with_state(|state| {
-    let flush_bytes = usize::try_from(state.config.copy_slice_bytes())
+    let copy_slice = usize::try_from(state.config.copy_slice_bytes())
       .unwrap_or(fallback_room)
       .max(1);
+    let flush_bytes = if is_loopback {
+      let probed = LOOPBACK_BUF_BYTES.with(Cell::get);
+      let slab = usize::try_from(state.config.large_class_bytes).unwrap_or(copy_slice);
+      probed.max(slab).max(copy_slice)
+    } else {
+      copy_slice
+    };
     let quantum_ns = crate::vcs_store::hg_import::quantum_of(state);
     let ceiling_ns = futures::step_ceiling_ns().unwrap_or(quantum_ns);
     (flush_bytes, quantum_ns, ceiling_ns)
@@ -1340,12 +1539,17 @@ fn receive_paced(
 /// whenever the live policy generation changes (`A-947`). A commit, and any refusal, ends the connection, the
 /// refusal's words already in `out`. Returns `(next, turns_answered)`.
 fn answer(conversation: &mut Conversation, out: &mut Vec<u8>) -> (Next, u64) {
+  let pacing = answer_pacing(conversation.limits.item_bytes, conversation.is_loopback);
+  let room = if conversation.is_loopback {
+    conversation.limits.item_bytes.max(pacing.0)
+  } else {
+    conversation.limits.item_bytes
+  };
   let budget = timed(Budget {
-    room: conversation.limits.item_bytes,
+    room,
     steps: conversation.limits.most_open,
     quantum: None,
   });
-  let pacing = answer_pacing(conversation.limits.item_bytes);
   let Conversation {
     connection,
     input,
@@ -3110,9 +3314,9 @@ async fn challenge(stream: &TcpStream, connection: &mut Connection, out: &mut Ve
 }
 
 /// Answers the client's CRAM-MD5 response naming `user` with the key its token's record keeps
-/// ([`crate::credentials::cram_md5_key`]), binding the token's canonical principal
-/// ([`crate::lfs::owner_name`], matching HTTP and SSH) and enforcing repository access at the
-/// handshake only after verifying the digest.
+/// ([`cache::resolve_cram_md5_key`], generation-validated L1 with 0 ns invalidation window),
+/// binding the token's canonical principal (`crate::lfs::owner_name`, matching HTTP and SSH) and
+/// enforcing repository access at the handshake only after verifying the digest.
 async fn keyed(
   stream: &TcpStream,
   conversation: &mut Conversation,
@@ -3120,12 +3324,11 @@ async fn keyed(
   out: &mut Vec<u8>,
 ) -> Stepped {
   out.clear();
-  let found = crate::credentials::cram_md5_key(user).await;
+  let found = cache::resolve_cram_md5_key(user).await;
   if found.is_err() {
     crate::fleet::count_refusal(UNKEYED);
   }
   let resolved = found.as_ref().ok().map(|found| {
-    let canonical = crate::lfs::owner_name(&found.principal);
     let authorized = conversation.opened.as_ref().is_some_and(|opened| {
       crate::state::with_state(|state| {
         authenticated_access(state, opened.id, &opened.name, &found.principal)
@@ -3133,7 +3336,7 @@ async fn keyed(
       })
       .unwrap_or(false)
     });
-    (canonical, authorized, &found.key)
+    (found.canonical.as_str(), authorized, &found.key)
   });
   let account = resolved
     .as_ref()
@@ -3190,139 +3393,12 @@ pub(crate) struct Located {
   pub(crate) depth: usize,
 }
 
-/// Boxed future answering one remote shard's repository candidate lookup.
-type LocateFuture =
-  std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Option<Option<(usize, String)>>)>>>;
-
-/// Outcome of polling one pending remote shard lookup future inside [`join_locate_remotes`].
-enum LocatePoll {
-  /// Remote lookup is still in flight.
-  Pending,
-  /// Remote lookup completed (updating `deepest` or `unanswered`).
-  Done,
-  /// Remote lookup matched `depth >= max_depth`; no deeper candidate can exist on any shard.
-  MaxHit,
-}
-
-/// Polls one remote shard lookup slot and updates `(deepest, unanswered)`.
-fn poll_locate_slot(
-  slot: &mut Option<LocateFuture>,
-  cx: &mut std::task::Context<'_>,
-  deepest: &mut Option<Located>,
-  max_depth: usize,
-  unanswered: &mut bool,
-) -> LocatePoll {
-  let Some(fut) = slot.as_mut() else {
-    return LocatePoll::Done;
-  };
-  let Poll::Ready((shard, held)) = fut.as_mut().poll(cx) else {
-    return LocatePoll::Pending;
-  };
-  *slot = None;
-  match held {
-    None => *unanswered = true,
-    Some(Some((depth, name))) if deepest.as_ref().is_none_or(|found| depth > found.depth) => {
-      *deepest = Some(Located { shard, name, depth });
-      if depth >= max_depth {
-        return LocatePoll::MaxHit;
-      }
-    }
-    Some(_) => {}
-  }
-  LocatePoll::Done
-}
-
-/// Polls all remote shard lookup futures concurrently, short-circuiting immediately as soon as
-/// any remote reply matches the deepest possible candidate (`depth >= max_depth`) and dropping
-/// remaining pending futures, or returning [`Location::Unanswered`] if any shard fails to answer
-/// within the liveness budget without a `max_depth` hit.
-async fn join_locate_remotes(
-  mut deepest: Option<Located>,
-  max_depth: usize,
-  mut pending: Vec<Option<LocateFuture>>,
-) -> Location {
-  let mut unanswered = false;
-  std::future::poll_fn(|cx| {
-    let mut still_running = false;
-    for slot in &mut pending {
-      match poll_locate_slot(slot, cx, &mut deepest, max_depth, &mut unanswered) {
-        LocatePoll::Pending => still_running = true,
-        LocatePoll::Done => {}
-        LocatePoll::MaxHit => return Poll::Ready(()),
-      }
-    }
-    if still_running {
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  })
-  .await;
-  if let Some(best) = deepest
-    .as_ref()
-    .filter(|hit| hit.depth >= max_depth)
-    .cloned()
-  {
-    return Location::Found(best);
-  }
-  if unanswered {
-    return Location::Unanswered;
-  }
-  deepest.map_or(Location::Nowhere, Location::Found)
-}
-
 /// Finds where the repository `found` leads into lives, as `svn_repos_find_root_path` finds its root (the module doc,
-/// "Where a URL leads"): checks the local shard synchronously first (returning immediately on a deepest-candidate hit),
-/// then queries all remaining candidate shards concurrently in one parallel cross-shard round-trip, returning the
-/// longest name held as a Subversion repository. Called by the `svn://` listener and the `svn+ssh://` tunnel alike.
+/// "Where a URL leads"): checks the shard-local generation-validated L1 locate cache first (zero cross-shard RPCs on
+/// warm hits), then falls back to checking the local shard and querying remaining candidate shards concurrently. Called
+/// by the `svn://` listener and the `svn+ssh://` tunnel alike.
 pub(crate) async fn locate(found: &Found) -> Location {
-  let Some((origin, max_depth, mut asked, local_hit)) = crate::state::with_state(|state| {
-    let mut asked: BTreeMap<u16, Vec<(usize, String)>> = BTreeMap::new();
-    let mut max_depth = 0usize;
-    for (depth, name) in found.candidates() {
-      max_depth = max_depth.max(depth);
-      let partition = crate::verbs::owner_of_name(&name, state.shards.len());
-      if let Some(shard) = crate::verbs::shard_of_partition(state, partition) {
-        asked.entry(shard).or_default().push((depth, name));
-      }
-    }
-    let local_hit = asked
-      .remove(&state.shard)
-      .and_then(|names| deepest_held(state, &names));
-    (state.shard, max_depth, asked, local_hit)
-  }) else {
-    return Location::Unanswered;
-  };
-  let deepest = local_hit.map(|(depth, name)| Located {
-    shard: origin,
-    name,
-    depth,
-  });
-  if deepest.as_ref().is_some_and(|hit| hit.depth >= max_depth) || asked.is_empty() {
-    return deepest.map_or(Location::Nowhere, Location::Found);
-  }
-  // Drop any remote shard whose candidates are all strictly shallower than `deepest`.
-  let min_needed = deepest.as_ref().map_or(0, |hit| hit.depth);
-  asked.retain(|_, names| names.iter().any(|(depth, _)| *depth > min_needed));
-  if asked.is_empty() {
-    return deepest.map_or(Location::Nowhere, Location::Found);
-  }
-  let pending: Vec<Option<LocateFuture>> = asked
-    .into_iter()
-    .map(|(shard, names)| {
-      Some(Box::pin(async move {
-        let held = crate::xshard::call_in_shard_time_given_room(
-          origin,
-          shard,
-          move |state| deepest_held(state, &names),
-          crate::daemon::LIVENESS_BUDGET_NS,
-        )
-        .await;
-        (shard, held)
-      }) as LocateFuture)
-    })
-    .collect();
-  join_locate_remotes(deepest, max_depth, pending).await
+  cache::locate_cached(found).await
 }
 
 /// The longest of `names`, each with the depth it takes, that this shard holds as a Subversion repository.
@@ -3396,9 +3472,13 @@ async fn opened(
     Some((located, Held::Repository(id, uuid))) => {
       let asked = open(connection, found, located.depth, uuid, out);
       if asked {
+        let root_url = String::from_utf8(found.root_url(located.depth)).unwrap_or_default();
+        let base_path = batch_update::initial_base_path(found, located.depth);
         conversation.opened = Some(Opened {
           id,
           name: located.name.clone(),
+          root_url,
+          base_path,
           texts: slates_svn::commit::drive::HeldTexts::new(),
         });
       }

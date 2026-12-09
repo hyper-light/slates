@@ -54,12 +54,18 @@
 //!
 //! No I/O, no clock, no randomness, no panic.
 
+pub mod batch;
 #[cfg(test)]
 pub(crate) mod green;
 pub(crate) mod history;
 pub mod replay;
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use batch::{
+  BatchFileKind, BatchFileSpec, BatchFileWireInput, BatchOp, CollectedWireBatch, PreparedBatchOp,
+  RaSvnDriveEncoder, encode_batch_file_wire, encode_batch_ops_wire, report_encoding,
+};
 
 use super::{Depth, PathInfo, Report, join_fspath, join_relpath};
 use crate::authz::{PrincipalRules, may_read};
@@ -589,6 +595,12 @@ struct DirectoryFrame {
   s_dir_id: Option<NodeRevisionId>,
   /// Target directory node-revision when present as a directory.
   t_dir_id: Option<NodeRevisionId>,
+  /// Cached source directory entry when `!start_empty` (avoids duplicate `dirent()` lookup in
+  /// `user_properties`).
+  s_entry: Option<Dirent>,
+  /// Cached target directory entry (avoids duplicate `dirent()` lookups in
+  /// `emit_directory_entry_properties` and `user_properties`).
+  t_entry: Option<Dirent>,
   /// Whether `Listing` uses persistent B-tree structural diff ([`Index::dir_diff_after`]) to skip
   /// unchanged child subtrees instead of materializing all source and target children.
   diff_listing: bool,
@@ -603,14 +615,12 @@ struct DirectoryFrame {
 impl DirectoryFrame {
   /// A directory about to be compared from its properties.
   fn new(entry: &EntryUpdate, start_empty: bool) -> Self {
-    let s_dir_id = (!start_empty && entry.s_path.is_some())
-      .then(|| {
-        entry
-          .s_entry
-          .filter(|dir| dir.kind == NodeKind::Directory)
-          .map(|dir| dir.id)
-      })
+    let s_entry = (!start_empty && entry.s_path.is_some())
+      .then_some(entry.s_entry)
       .flatten();
+    let s_dir_id = s_entry
+      .filter(|dir| dir.kind == NodeKind::Directory)
+      .map(|dir| dir.id);
     let t_dir_id = entry
       .t_entry
       .filter(|dir| dir.kind == NodeKind::Directory)
@@ -628,6 +638,8 @@ impl DirectoryFrame {
       t_entries: BTreeMap::new(),
       s_dir_id,
       t_dir_id,
+      s_entry,
+      t_entry: entry.t_entry,
       diff_listing: false,
       deleted_after: None,
       listing_target: false,
@@ -660,6 +672,9 @@ struct FileFrame {
   s_rev: Revision,
   /// Its source path: what the working copy holds, or its copy source.
   s_path: Option<String>,
+  /// Cached source node when opened against a related source entry (avoids redundant `dirent()`
+  /// lookups in `user_properties` and `text`).
+  s_entry: Option<Dirent>,
   /// Its target path.
   t_path: String,
   /// Its target node.
@@ -1140,10 +1155,16 @@ impl Drive {
     let Some(Frame::Directory(directory)) = self.frames.last_mut() else {
       return self.fail_direct(DriveFailure::corrupt());
     };
-    let target = match dirent(sources, &directory.t_path, self.target_revision) {
-      Ok(Some(target)) => target,
-      Ok(None) => return self.fail_direct(DriveFailure::corrupt()),
-      Err(failure) => return self.fail_direct(failure),
+    let target = match directory.t_entry {
+      Some(target) => target,
+      None => match dirent(sources, &directory.t_path, self.target_revision) {
+        Ok(Some(target)) => {
+          directory.t_entry = Some(target);
+          target
+        }
+        Ok(None) => return self.fail_direct(DriveFailure::corrupt()),
+        Err(failure) => return self.fail_direct(failure),
+      },
     };
     let has_source = !directory.start_empty && directory.s_path.is_some();
     let Ok(revprops) = entry_revprops(sources, target.created, has_source) else {
@@ -1426,10 +1447,23 @@ impl Drive {
     mut directory: Box<DirectoryFrame>,
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
+    let target = match directory.t_entry {
+      Some(target) => target,
+      None => dirent(sources, &directory.t_path, self.target_revision)?
+        .ok_or_else(DriveFailure::corrupt)?,
+    };
     let source = (!directory.start_empty)
       .then_some(directory.s_path.as_deref())
       .flatten();
-    self.user_properties(sources, directory.s_rev, source, &directory.t_path, None)?;
+    let source_entry = (!directory.start_empty)
+      .then_some(directory.s_entry)
+      .flatten();
+    self.user_properties(
+      sources,
+      (directory.s_rev, source, source_entry),
+      (&directory.t_path, target),
+      None,
+    )?;
     let has_reported = self.any_path_info(&directory.e_path);
     advance_directory_past_properties(&mut directory, has_reported);
     self.frames.push(Frame::Directory(directory));
@@ -1815,14 +1849,14 @@ impl Drive {
     sources: &Sources<'_, R>,
   ) -> Result<(), DriveFailure> {
     let facts = t_entry.facts(&entry.t_path);
-    let (s_rev, s_path) = if related {
+    let (s_rev, s_path, s_entry) = if related {
       self.pending.push_back(Owned::Open(
         NodeKind::File,
         entry.e_path.clone(),
         Some(entry.s_rev),
         facts,
       ));
-      (entry.s_rev, entry.s_path)
+      (entry.s_rev, entry.s_path, entry.s_entry)
     } else {
       let copy = self.copy_source(&entry.t_path, sources)?;
       self.pending.push_back(Owned::Add(
@@ -1831,13 +1865,14 @@ impl Drive {
         copy.clone(),
         facts,
       ));
-      copy.map_or((entry.s_rev, entry.s_path), |(path, revision)| {
-        (revision, Some(path))
+      copy.map_or((entry.s_rev, entry.s_path, None), |(path, revision)| {
+        (revision, Some(path), None)
       })
     };
     self.frames.push(Frame::File(Box::new(FileFrame {
       s_rev,
       s_path,
+      s_entry,
       t_path: entry.t_path,
       target: t_entry,
       lock_token: entry.info.and_then(|info| info.lock_token),
@@ -1887,9 +1922,8 @@ impl Drive {
         let token = file.lock_token.as_deref();
         self.user_properties(
           sources,
-          file.s_rev,
-          file.s_path.as_deref(),
-          &file.t_path,
+          (file.s_rev, file.s_path.as_deref(), file.s_entry),
+          (&file.t_path, file.target),
           token,
         )?;
         file.phase = FilePhase::Text;
@@ -1926,7 +1960,10 @@ impl Drive {
   ) -> Result<(), DriveFailure> {
     let base = match file.s_path.as_deref() {
       Some(s_path) => {
-        let source = dirent(sources, s_path, file.s_rev)?.ok_or_else(DriveFailure::corrupt)?;
+        let source = match file.s_entry {
+          Some(source) => source,
+          None => dirent(sources, s_path, file.s_rev)?.ok_or_else(DriveFailure::corrupt)?,
+        };
         if source.content() == file.target.content() {
           file.phase = FilePhase::Close;
           return Ok(());
@@ -1974,17 +2011,15 @@ impl Drive {
 
   /// `delta_proplists` after [`Call::EntryProperties`]: the lock token's removal when the lock is
   /// gone, then the node's own properties against the source's, or all of them when there is no
-  /// source.
+  /// source. Uses the already-fetched `target` (and cached `source_entry` when present), avoiding
+  /// redundant `dirent()` path lookups on every file and directory.
   fn user_properties<R: Repository + ?Sized>(
     &mut self,
     sources: &Sources<'_, R>,
-    s_rev: Revision,
-    s_path: Option<&str>,
-    t_path: &str,
+    (s_rev, s_path, s_entry): (Revision, Option<&str>, Option<Dirent>),
+    (t_path, target): (&str, Dirent),
     lock_token: Option<&[u8]>,
   ) -> Result<(), DriveFailure> {
-    let target =
-      dirent(sources, t_path, self.target_revision)?.ok_or_else(DriveFailure::corrupt)?;
     if let Some(token) = lock_token
       && held_token(sources, t_path) != Some(token)
     {
@@ -1994,7 +2029,10 @@ impl Drive {
     }
     let source = match s_path {
       Some(s_path) => {
-        let source = dirent(sources, s_path, s_rev)?.ok_or_else(DriveFailure::corrupt)?;
+        let source = match s_entry {
+          Some(source) => source,
+          None => dirent(sources, s_path, s_rev)?.ok_or_else(DriveFailure::corrupt)?,
+        };
         if source.properties == target.properties {
           return Ok(());
         }
@@ -2002,8 +2040,8 @@ impl Drive {
       }
       None => Vec::new(),
     };
-    let target = property_list(sources.repository, target.properties)?;
-    for (name, value) in property_changes(&source, &target) {
+    let target_props = property_list(sources.repository, target.properties)?;
+    for (name, value) in property_changes(&source, &target_props) {
       self.pending.push_back(Owned::ChangeProperty(name, value));
     }
     Ok(())
