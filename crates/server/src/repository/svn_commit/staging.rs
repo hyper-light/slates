@@ -2774,11 +2774,27 @@ fn decode_deferred_revision(record: &[u8]) -> Result<Revision, Uncommitted> {
   }
 }
 
-/// Measures every Shard 0 large free (`>= LARGE_BYTES`) made across all polls of `fut` without
-/// attributing unrelated sibling tasks that run while `fut` is parked.
+/// Measures every Shard 0 large free (`>= LARGE_BYTES`) made across all polls and cancellation
+/// drop of `fut` without attributing unrelated sibling tasks that run while `fut` is parked.
 #[cfg(test)]
 async fn measure_prepared_large_frees<F: core::future::Future>(fut: F) -> F::Output {
+  struct Finish(core::cell::Cell<Option<u64>>);
+  impl Drop for Finish {
+    fn drop(&mut self) {
+      if let Some(before) = self.0.get() {
+        returned::prepared(crate::counting::large_frees().saturating_sub(before));
+      }
+    }
+  }
+  struct Begin<'a>(&'a Finish);
+  impl Drop for Begin<'_> {
+    fn drop(&mut self) {
+      self.0.0.set(Some(crate::counting::large_frees()));
+    }
+  }
+  let finish = Finish(core::cell::Cell::new(None));
   let mut fut = core::pin::pin!(fut);
+  let _begin = Begin(&finish);
   core::future::poll_fn(|cx| {
     let large = crate::counting::large_frees();
     let poll = fut.as_mut().poll(cx);
@@ -2822,8 +2838,28 @@ impl Drop for ReapOnDrop {
   }
 }
 
+/// Releases an opened increment stage (strictly scoped to `active_stage`) and any already-held
+/// increments in `to_release` back into `ShardState`.
+fn release_prepare_state(
+  green: DbVolumeId,
+  active_stage: Option<[u8; 32]>,
+  to_release: Vec<crate::repository::push::Prepared>,
+) {
+  if active_stage.is_none() && to_release.is_empty() {
+    return;
+  }
+  let _ = crate::state::with_state_counted(|state| {
+    if let Some(manifest) = active_stage {
+      crate::merge_service::abandon_increment_stage(state, green, &manifest);
+    }
+    if !to_release.is_empty() {
+      crate::repository::push::release_prepared(state, green, to_release);
+    }
+  });
+}
+
 /// Cancel-safe RAII guard for [`Staging::prepared_serial_from`]: releases already-prepared
-/// `HeldIncrement`s on refusal or mid-await cancellation.
+/// `HeldIncrement`s and any opened increment stage on refusal or mid-await cancellation.
 struct SerialPrepareGuard {
   green: DbVolumeId,
   preparing: Preparing,
@@ -2835,10 +2871,12 @@ impl SerialPrepareGuard {
     self.armed = false;
     let mut reaped = ReapOnDrop::default();
     let mut to_release = core::mem::take(&mut self.preparing.ready);
+    let mut active_stage = None;
     match core::mem::replace(&mut self.preparing.phase, PreparePhase::Begin) {
       PreparePhase::Begin => {}
       PreparePhase::Encoding(encoding, _) => reaped.0.whole(Box::new(encoding)),
       PreparePhase::Holding(encoded, hold) => {
+        active_stage = hold.opened_manifest();
         push_reaped(&mut reaped.0, encoded);
         reaped.0.whole(Box::new(hold));
       }
@@ -2859,13 +2897,7 @@ impl SerialPrepareGuard {
     for item in &mut to_release {
       push_reaped(&mut reaped.0, core::mem::take(&mut item.entry));
     }
-    let green = self.green;
-    let _ = crate::state::with_state_counted(|state| {
-      crate::merge_service::abandon_increment_stage(state, green);
-      if !to_release.is_empty() {
-        crate::repository::push::release_prepared(state, green, to_release);
-      }
-    });
+    release_prepare_state(self.green, active_stage, to_release);
   }
 }
 
@@ -2885,8 +2917,9 @@ impl Drop for SerialPrepareGuard {
 /// Cancel-safe RAII guard for [`Staging::prepared_parallel`]: owns the moved-out staged works,
 /// every completed [`crate::repository::push::Prepared`] from prior waves, every in-flight
 /// `(version, HeldIncrement)` of the active wave (kept on Shard 0 even while `BulkPool` encodes
-/// chain entries), and any unheld wave buffers. On drop-without-disarm, releases every held
-/// increment into `ShardState`, reaps remaining buffers in one batch, and restores staged works.
+/// chain entries), the manifest identity of any open increment stage, and any unheld wave buffers.
+/// On drop-without-disarm, releases every held increment and its opened stage into `ShardState`,
+/// reaps remaining buffers in one batch, and restores staged works.
 struct ParallelPrepareGuard<'a> {
   batch: &'a mut Option<ImportBatch>,
   green: DbVolumeId,
@@ -2896,6 +2929,7 @@ struct ParallelPrepareGuard<'a> {
   wave_staged: Vec<crate::import_batch::Staged>,
   wave_encoded: std::collections::VecDeque<(crate::import_batch::Staged, ReapedBuf<u8>)>,
   remaining: std::collections::VecDeque<crate::import_batch::Staged>,
+  active_stage_manifest: Option<[u8; 32]>,
   armed: bool,
 }
 
@@ -2911,6 +2945,7 @@ impl<'a> ParallelPrepareGuard<'a> {
       wave_staged: Vec::new(),
       wave_encoded: std::collections::VecDeque::new(),
       remaining: staged_works.into(),
+      active_stage_manifest: None,
       armed: true,
     })
   }
@@ -2930,9 +2965,9 @@ impl<'a> ParallelPrepareGuard<'a> {
     }
   }
 
-  /// Releases all held increments across completed waves and the active wave, abandons any open
-  /// increment stage on `self.green`, reaps remaining buffers in one batch, restores staged works,
-  /// and disarms the guard.
+  /// Releases all held increments across completed waves and the active wave, abandons this
+  /// guard's opened increment stage if any, reaps remaining buffers in one batch, restores staged
+  /// works, and disarms the guard.
   fn unwind_now(&mut self) {
     self.armed = false;
     let mut reaped = ReapOnDrop::default();
@@ -2948,13 +2983,7 @@ impl<'a> ParallelPrepareGuard<'a> {
     for item in &mut to_release {
       push_reaped(&mut reaped.0, core::mem::take(&mut item.entry));
     }
-    let green = self.green;
-    let _ = crate::state::with_state_counted(|state| {
-      crate::merge_service::abandon_increment_stage(state, green);
-      if !to_release.is_empty() {
-        crate::repository::push::release_prepared(state, green, to_release);
-      }
-    });
+    release_prepare_state(self.green, self.active_stage_manifest.take(), to_release);
   }
 
   /// Restores all staged works in exact original order and hands the already-prepared prefix to
@@ -3135,8 +3164,9 @@ fn collect_wave_outgrown<T: Send + 'static>(
 
 /// Middle stage of one parallel prepare wave: holds each encoded increment sequentially on Shard 0
 /// via [`crate::merge_service::IncrementHold::unit`] under A-783 adaptive pacing, keeping every
-/// live `HeldIncrement` inside `guard.wave_held` and collecting displaced/unkept buffers into one
-/// batched reaper send per wave.
+/// unheld `(Staged, ReapedBuf)` inside `guard.wave_encoded` across `.await` points and every live
+/// `HeldIncrement` inside `guard.wave_held`, collecting displaced/unkept buffers into one batched
+/// reaper send per wave.
 async fn hold_encoded_increments(
   guard: &mut ParallelPrepareGuard<'_>,
   green: DbVolumeId,
@@ -3145,38 +3175,75 @@ async fn hold_encoded_increments(
   let mut pace = StagingPace::begin();
   let mut reaped = ReapOnDrop::default();
   let mut idx = 0usize;
-  while let Some((staged, mut encoded)) = guard.wave_encoded.pop_front() {
+  while !guard.wave_encoded.is_empty() {
     let version = wave_base
       .saturating_add(u64::try_from(idx).unwrap_or(u64::MAX))
       .saturating_add(1);
     idx = idx.saturating_add(1);
-    match hold_one_encoded(green, version, &encoded.0, &mut pace).await? {
-      Ok(held) => {
-        guard.wave_held.push((version, held));
-        guard.wave_staged.push(staged);
-        with_state_off_cpu(|state| {
-          IncrementBuffer::give_back_into(state, encoded.take(), &mut reaped.0);
-        })?;
-        if !guard.wave_encoded.is_empty() {
-          pace.maybe_yield().await?;
-        }
-      }
-      Err(refusal) => {
-        guard.wave_encoded.push_front((staged, encoded));
-        return Some(Err(refusal));
-      }
+    let held = match hold_front_encoded(guard, green, version, &mut pace).await? {
+      Ok(held) => held,
+      Err(refusal) => return Some(Err(refusal)),
+    };
+    finish_held_encoded(guard, version, held, &mut reaped.0)?;
+    if !guard.wave_encoded.is_empty() {
+      pace.maybe_yield().await?;
     }
   }
   Some(Ok(()))
 }
 
-/// Drives [`crate::merge_service::IncrementHold::unit`] for one encoded increment under A-783 pacing.
+/// Borrows the front encoded buffer in `guard.wave_encoded` (leaving its `Staged` owned by `guard`
+/// across every `.await` so mid-await cancellation restores it without Shard-0 large frees) and
+/// drives [`hold_one_encoded`] for `version`.
+async fn hold_front_encoded(
+  guard: &mut ParallelPrepareGuard<'_>,
+  green: DbVolumeId,
+  version: u64,
+  pace: &mut StagingPace,
+) -> Option<Result<crate::merge_service::HeldIncrement, slates_ipc::protocol::Refusal>> {
+  let Some((_, encoded)) = guard.wave_encoded.front() else {
+    return Some(Err(slates_ipc::protocol::Refusal::ContentUnavailable));
+  };
+  hold_one_encoded(
+    green,
+    version,
+    &encoded.0,
+    &mut guard.active_stage_manifest,
+    pace,
+  )
+  .await
+}
+
+/// Moves the held front `(Staged, ReapedBuf)` from `guard.wave_encoded` into `guard.wave_staged`,
+/// records `(version, held)` in `guard.wave_held`, and returns its encoded buffer to the shard's
+/// kept buffer or `reaped`.
+fn finish_held_encoded(
+  guard: &mut ParallelPrepareGuard<'_>,
+  version: u64,
+  held: crate::merge_service::HeldIncrement,
+  reaped: &mut slates_merge::reaped::Reaped,
+) -> Option<()> {
+  let Some((staged, mut encoded)) = guard.wave_encoded.pop_front() else {
+    return Some(());
+  };
+  guard.wave_held.push((version, held));
+  guard.wave_staged.push(staged);
+  with_state_off_cpu(|state| {
+    IncrementBuffer::give_back_into(state, encoded.take(), reaped);
+  })
+}
+
+/// Drives [`crate::merge_service::IncrementHold::unit`] for one encoded increment under A-783 pacing,
+/// mirroring the hold's currently opened stage manifest into `active_stage_manifest` so
+/// [`ParallelPrepareGuard::unwind_now`] abandons only the stage opened by this hold.
 async fn hold_one_encoded(
   green: DbVolumeId,
   version: u64,
   encoded: &[u8],
+  active_stage_manifest: &mut Option<[u8; 32]>,
   pace: &mut StagingPace,
 ) -> Option<Result<crate::merge_service::HeldIncrement, slates_ipc::protocol::Refusal>> {
+  *active_stage_manifest = None;
   let mut hold = crate::merge_service::IncrementHold::begin(green, version);
   loop {
     let stepped = with_state_off_cpu(|state| {
@@ -3184,7 +3251,9 @@ async fn hold_one_encoded(
       let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
       hold.unit(state, (encoded, chunk))
     })?;
+    *active_stage_manifest = hold.opened_manifest();
     if let Some(done) = stepped {
+      *active_stage_manifest = None;
       return Some(done);
     }
     pace.maybe_yield().await?;
@@ -4314,6 +4383,185 @@ mod w13_2_d1_staging_tests {
         assert_mid_hold_cancel_clears_stage("w13-r2-mid-hold-cancel-serial").await;
       }
       assert_mid_hold_refusal_clears_stage("w13-r2-mid-hold-refusal").await;
+    });
+  }
+
+  /// Asserts `held_content`'s `stage_count`, `manifest_count`, and `charged_bytes` equal `before`.
+  fn assert_held_baseline(before: HeldSnapshot) {
+    let now = held_snapshot();
+    assert_eq!(now.stages, before.stages);
+    assert_eq!(now.manifests, before.manifests);
+    assert_eq!(now.charged, before.charged);
+  }
+
+  /// Stages `count` wide synthetic revisions (`files` entries each) into `staging`.
+  async fn stage_wide_revisions(staging: &mut super::Staging, count: u64, files: usize) {
+    for head in 0..count {
+      let deferred = staging
+        .stage(wide_synthetic_revision(head, files), Vec::new())
+        .await
+        .expect("shard alive")
+        .expect("stage wide revision");
+      assert!(deferred.is_none());
+    }
+  }
+
+  /// Polls `staging.prepared()` under single-unit slicing until version 2 opens a stage inside
+  /// `hold_one_encoded`, drops the future mid-await, and returns `(cancelled, drop_large_frees)`.
+  async fn cancel_mid_v2_stage_measuring_drop(
+    staging: &mut super::Staging,
+    before: HeldSnapshot,
+  ) -> (bool, u64) {
+    let _step = SliceStepOneGuard::enable();
+    let mut cancelled = false;
+    let drop_start = {
+      let mut fut = core::pin::pin!(staging.prepared());
+      core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+        core::task::Poll::Pending => {
+          let now = held_snapshot();
+          if now.held == before.held.saturating_add(1) && now.stages > before.stages {
+            cancelled = true;
+            return core::task::Poll::Ready(());
+          }
+          core::task::Poll::Pending
+        }
+        core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
+      })
+      .await;
+      crate::counting::large_frees()
+    };
+    let drop_frees = crate::counting::large_frees().saturating_sub(drop_start);
+    (cancelled, drop_frees)
+  }
+
+  /// W13.2-D1 R3 P3 #1: Do: stage 2 wide revisions (`2_500` files each) and cancel
+  /// `Staging::prepared()` mid-await inside `hold_one_encoded` after version 2 opens its stage.
+  /// Expect: `ParallelPrepareGuard` keeps the active `Staged` owned by `guard.wave_encoded` across
+  /// the `.await` so cancelling incurs zero Shard-0 large frees (`drop_frees == 0` and
+  /// `prepare_large_frees == 0`), restores both staged revisions into `staging.batch`, clears the
+  /// open stage so re-preparing the restored batch from version 1 succeeds without `StaleStage`,
+  /// and leaves zero stage/manifest/`charged_bytes` leaks.
+  #[test]
+  fn w13_2_d1_r3_p3_wide_mid_hold_cancel_preserves_batch_zero_large_frees_and_clears_stage() {
+    stored(|| async {
+      if !crate::bulk_pool::has_batch_available_worker() {
+        return;
+      }
+      let (repo, green) = subversion("w13-r3-wide-mid-hold-cancel").await;
+      let mut staging = super::Staging::begin(repo)
+        .await
+        .expect("shard alive")
+        .expect("begin staging");
+      stage_wide_revisions(&mut staging, 2, 2_500).await;
+
+      let before = held_snapshot();
+      let _ = returned::taken();
+      let (cancelled, drop_frees) = cancel_mid_v2_stage_measuring_drop(&mut staging, before).await;
+
+      assert!(
+        cancelled,
+        "must cancel prepared_parallel mid-await inside hold_one_encoded on version 2"
+      );
+      assert_eq!(drop_frees, 0);
+      assert_eq!(returned::taken().prepare_large_frees, 0);
+      assert_eq!(
+        staging.batch.as_ref().map_or(0, super::ImportBatch::staged),
+        2
+      );
+      assert_held_baseline(before);
+
+      let prepared = staging
+        .prepared()
+        .await
+        .expect("shard alive")
+        .expect("restored wide batch must prepare cleanly from version 1 without StaleStage");
+      assert_eq!(prepared.len(), 2);
+      on(|state| {
+        crate::repository::push::release_prepared(state, green, prepared);
+        staging.abandon(state);
+      });
+      assert_held_baseline(before);
+    });
+  }
+
+  /// Opens a stage on `green` at `sequence` via `IncrementHold::unit` and returns the in-progress
+  /// hold once `opened_manifest()` is `Some`.
+  fn open_foreign_stage(
+    green: super::DbVolumeId,
+    sequence: u64,
+    payload: &[u8],
+  ) -> crate::merge_service::IncrementHold {
+    on(|state| {
+      let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+      let mut hold = crate::merge_service::IncrementHold::begin(green, sequence);
+      while hold.opened_manifest().is_none() {
+        assert!(hold.unit(state, (payload, chunk)).is_none());
+      }
+      hold
+    })
+  }
+
+  /// Runs `Staging::prepared()` for `revisions` against `repo` while a higher-sequence foreign
+  /// stage is open, expecting `Refusal::ContentUnavailable` (`StaleStage`) and verifying the
+  /// foreign stage remains intact in `held_content`.
+  async fn assert_stale_prepare_preserves_foreign_stage(
+    repo: super::RepositoryId,
+    revisions: u64,
+    expected_stages: usize,
+  ) {
+    let mut staging = super::Staging::begin(repo)
+      .await
+      .expect("shard alive")
+      .expect("begin staging");
+    for head in 0..revisions {
+      let deferred = staging
+        .stage(synthetic_revision(head), Vec::new())
+        .await
+        .expect("shard alive")
+        .expect("stage revision");
+      assert!(deferred.is_none());
+    }
+    let result = staging.prepared().await.expect("shard alive");
+    assert_eq!(
+      result.err(),
+      Some(slates_ipc::protocol::Refusal::ContentUnavailable)
+    );
+    assert_eq!(held_snapshot().stages, expected_stages);
+    on(|state| staging.abandon(state));
+    crate::vcs_store::rebuilt(repo).await;
+  }
+
+  /// W13.2-D1 R3 P3 #2: Do: open an unrelated stage on `green` at sequence 10, then let both
+  /// parallel (`ParallelPrepareGuard`) and serial (`SerialPrepareGuard`) `Staging::prepared()` fail
+  /// `stage_fetched` with `StaleStage` before opening a stage of their own. Expect: neither guard
+  /// abandons the foreign stage, and the foreign `IncrementHold` still completes cleanly.
+  #[test]
+  fn w13_2_d1_r3_p3_unopened_guard_unwind_does_not_abandon_foreign_stage() {
+    stored(|| async {
+      let (repo, green) = subversion("w13-r3-foreign-stage-safe").await;
+      let before = held_snapshot();
+      let payload = vec![b'F'; 4096];
+      let mut foreign = open_foreign_stage(green, 10, &payload);
+      let expected_stages = before.stages.saturating_add(1);
+
+      assert_stale_prepare_preserves_foreign_stage(repo, 2, expected_stages).await;
+      {
+        let _inline = crate::bulk_pool::TestInlineGuard::disable();
+        assert_stale_prepare_preserves_foreign_stage(repo, 1, expected_stages).await;
+      }
+
+      let held = on(|state| {
+        let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+        loop {
+          if let Some(done) = foreign.unit(state, (&payload, chunk)) {
+            return done;
+          }
+        }
+      })
+      .expect("foreign stage must survive unrelated prepare refusal and complete cleanly");
+      assert!(foreign.opened_manifest().is_none());
+      on(|state| crate::merge_service::release_refused_increment(state, green, held));
+      assert_held_baseline(before);
     });
   }
 }

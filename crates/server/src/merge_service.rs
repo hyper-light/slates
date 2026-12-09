@@ -3355,6 +3355,12 @@ impl IncrementHold {
     }
   }
 
+  /// Manifest identity of the open stage owned by this hold, if `stage_fetched` has opened one
+  /// and it has not yet completed or been abandoned.
+  pub(crate) fn opened_manifest(&self) -> Option<[u8; 32]> {
+    self.staging.map(|(manifest, _)| manifest)
+  }
+
   /// One unit of the hold of `increment`, the encoding, its chunks hashed `slice` bytes a unit (the caller's copy slice,
   /// `DaemonConfig::copy_slice_bytes`, so a test chooses it): none while units are left; once it ends,
   /// [`hold_increment`]'s answer.
@@ -3423,11 +3429,12 @@ impl IncrementHold {
         &mut crate::content_holder::hold_space(&mut state.store),
         object,
       );
+      self.staging = None;
       return Some(
         completed
           .map(|_| held_increment(state, (manifest, increment.len()), fresh))
           .map_err(|refused| {
-            abandon_increment_stage(state, self.green);
+            abandon_increment_stage(state, self.green, &manifest);
             held_refusal(refused)
           }),
       );
@@ -3450,20 +3457,27 @@ impl IncrementHold {
         None
       }
       Err(refused) => {
-        abandon_increment_stage(state, self.green);
+        self.staging = None;
+        abandon_increment_stage(state, self.green, &manifest);
         Some(Err(held_refusal(refused)))
       }
     }
   }
 }
 
-/// Drops any open increment stage for `green` in `state.held_content`, releasing its manifest
-/// block, unreferenced staged chunks, and budget/index charges so a cancelled or failed mid-hold
-/// never leaks `charged_bytes` or wedges a lower-sequence retry with `StaleStage`.
-pub(crate) fn abandon_increment_stage(state: &mut ShardState, green: DbVolumeId) {
+/// Drops the open increment stage for `green` in `state.held_content` only when its manifest
+/// identity matches `manifest`, releasing its manifest block, unreferenced staged chunks, and
+/// budget/index charges so a cancelled or failed mid-hold never leaks `charged_bytes`, wedges a
+/// lower-sequence retry with `StaleStage`, or drops an unrelated stage on the same green.
+pub(crate) fn abandon_increment_stage(
+  state: &mut ShardState,
+  green: DbVolumeId,
+  manifest: &[u8; 32],
+) {
   let _ = state.held_content.abandon_stage(
     &mut crate::content_holder::hold_space(&mut state.store),
     ObjectId(green.bytes),
+    manifest,
   );
 }
 

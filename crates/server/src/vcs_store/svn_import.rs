@@ -1592,9 +1592,7 @@ fn take_pending_wave(
   state: &mut ShardState,
   id: RepositoryId,
 ) -> Option<(FramedBatch, WavePlan, (usize, usize, u64))> {
-  if state.vcs_stores.subversion_records(id).is_none() {
-    return None;
-  }
+  state.vcs_stores.subversion_records(id)?;
   let has_pending = state
     .vcs_stores
     .svn_imports
@@ -1949,6 +1947,13 @@ fn settle_subwave_results(
   }
 }
 
+/// Dispatch verdict for one sub-wave slot: either a [`WaveJob`] to run in `BulkPool` or a boxed
+/// immediate [`texts::TextOutcome`] recorded directly without spawning worker work.
+enum SlotJob {
+  Job(WaveJob),
+  Outcome(Box<texts::TextOutcome>),
+}
+
 /// Builds one [`WaveJob`] for `slot` or fills its immediate outcome (`Incomplete`, `Fallback`, or
 /// `SkippedAfterError`).
 fn build_wave_job(
@@ -1962,13 +1967,13 @@ fn build_wave_job(
   };
   let expected = (raw.section.md5, raw.section.sha1);
   let built = match plans.get(slot) {
-    Some(SlotPlan::Whole { skipped }) => Ok(WaveJob::Whole {
+    Some(SlotPlan::Whole { skipped }) => SlotJob::Job(WaveJob::Whole {
       slot,
       raw: raw.raw,
       expected,
       skipped: *skipped,
     }),
-    Some(SlotPlan::SkippedDelta) => Ok(WaveJob::Delta {
+    Some(SlotPlan::SkippedDelta) => SlotJob::Job(WaveJob::Delta {
       slot,
       raw: raw.raw,
       base: Vec::new(),
@@ -1993,14 +1998,18 @@ fn build_wave_job(
         exec.remaining_target_budget,
       ),
     ),
-    Some(SlotPlan::Incomplete(err)) => Err(texts::TextOutcome::StreamError(*err)),
-    Some(SlotPlan::Fallback) | None => Err(texts::TextOutcome::Fallback(raw.raw)),
+    Some(SlotPlan::Incomplete(err)) => {
+      SlotJob::Outcome(Box::new(texts::TextOutcome::StreamError(*err)))
+    }
+    Some(SlotPlan::Fallback) | None => {
+      SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw.raw)))
+    }
   };
   match built {
-    Ok(job) => jobs.push(job),
-    Err(immediate) => {
+    SlotJob::Job(job) => jobs.push(job),
+    SlotJob::Outcome(immediate) => {
       if let Some(entry) = exec.outcomes.get_mut(slot) {
-        *entry = Some(immediate);
+        *entry = Some(*immediate);
       }
     }
   }
@@ -2010,11 +2019,11 @@ fn build_wave_job(
 fn build_empty_delta_job(
   (slot, raw, expected): (usize, Vec<u8>, (Option<Md5>, Option<Sha1>)),
   remaining_target_budget: usize,
-) -> Result<WaveJob, texts::TextOutcome> {
+) -> SlotJob {
   if remaining_target_budget == 0 {
-    return Err(texts::TextOutcome::Fallback(raw));
+    return SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw)));
   }
-  Ok(WaveJob::Delta {
+  SlotJob::Job(WaveJob::Delta {
     slot,
     raw,
     base: Vec::new(),
@@ -2030,15 +2039,15 @@ fn build_committed_delta_job(
   identity: &ContentIdentity,
   committed: &mut BTreeMap<ContentIdentity, (Vec<u8>, usize)>,
   remaining_target_budget: usize,
-) -> Result<WaveJob, texts::TextOutcome> {
+) -> SlotJob {
   if remaining_target_budget == 0 {
     drop_committed_use(committed, identity);
-    return Err(texts::TextOutcome::Fallback(raw));
+    return SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw)));
   }
   let Some(base) = take_or_clone_committed(committed, identity) else {
-    return Err(texts::TextOutcome::Fallback(raw));
+    return SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw)));
   };
-  Ok(WaveJob::Delta {
+  SlotJob::Job(WaveJob::Delta {
     slot,
     raw,
     base,
@@ -2082,15 +2091,15 @@ fn build_in_batch_delta_job(
   pred: usize,
   outcomes: &[Option<texts::TextOutcome>],
   (remaining_base_budget, remaining_target_budget): (&mut u64, usize),
-) -> Result<WaveJob, texts::TextOutcome> {
+) -> SlotJob {
   match outcomes.get(pred).and_then(Option::as_ref) {
     Some(texts::TextOutcome::Ready { data, .. }) => {
       let base_len = data.len();
       if remaining_target_budget == 0 || base_len > *remaining_base_budget {
-        return Err(texts::TextOutcome::Fallback(raw));
+        return SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw)));
       }
       *remaining_base_budget = remaining_base_budget.saturating_sub(base_len);
-      Ok(WaveJob::Delta {
+      SlotJob::Job(WaveJob::Delta {
         slot,
         raw,
         base: data.clone_bytes(),
@@ -2098,8 +2107,10 @@ fn build_in_batch_delta_job(
         skipped: false,
       })
     }
-    Some(texts::TextOutcome::Fallback(_)) => Err(texts::TextOutcome::Fallback(raw)),
-    _ => Err(texts::TextOutcome::SkippedAfterError),
+    Some(texts::TextOutcome::Fallback(_)) => {
+      SlotJob::Outcome(Box::new(texts::TextOutcome::Fallback(raw)))
+    }
+    _ => SlotJob::Outcome(Box::new(texts::TextOutcome::SkippedAfterError)),
   }
 }
 

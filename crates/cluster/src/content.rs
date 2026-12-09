@@ -2214,11 +2214,20 @@ impl ContentHold {
     self.promote(space, object)
   }
 
-  /// Releases any active open stage for `object`, freeing its manifest block, any staged chunks no
-  /// held manifest or other stage references, and its budget and index charges. Returns whether a
-  /// stage was present.
-  pub fn abandon_stage(&mut self, space: &mut HoldSpace<'_>, object: ObjectId) -> bool {
-    self.drop_stage(space, object)
+  /// Releases the active open stage for `object` only when its manifest identity matches
+  /// `manifest`, freeing its manifest block, any staged chunks no held manifest or other stage
+  /// references, and its budget and index charges. Returns whether a matching stage was dropped.
+  pub fn abandon_stage(
+    &mut self,
+    space: &mut HoldSpace<'_>,
+    object: ObjectId,
+    manifest: &[u8; 32],
+  ) -> bool {
+    self
+      .stages
+      .get(&object)
+      .is_some_and(|stage| stage.manifest == *manifest)
+      && self.drop_stage(space, object)
   }
 
   /// The hold's canonical image (AUD-29-59), naming every byte by its block (A-64): the stored chunks, each held
@@ -4776,68 +4785,58 @@ mod tests {
     assert!(reader.holds_manifest(OBJECT, &identity));
   }
 
-  /// W13.2-D1 R2 P2: do: open a stage for a two-chunk archive on `OBJECT` at sequence 2, stage its
-  /// first chunk, observe a distinct sequence-1 manifest refused `StaleStage`, then call
-  /// `abandon_stage`; expect `abandon_stage` to return `true` once and `false` thereafter, return
-  /// `stage_count`, `chunk_count`, `charged_bytes`, and `index_bytes` strictly to zero, and allow
-  /// the lower-sequence manifest at sequence 1 to stage and complete cleanly.
-  #[test]
-  fn abandon_stage_frees_staged_chunks_and_clears_stale_stage_block() {
-    let seq2_archive = two_chunk_archive();
-    let seq2_manifest = with_chunks(&seq2_archive, Vec::new());
-    let seq2_id = seq2_manifest.manifest_identity();
-    let other_first = Archive::raw_chunk(b"seq1 first chunk bytes".to_vec());
-    let other_second = Archive::raw_chunk(b"seq1 second chunk bytes".to_vec());
-    let seq1_extents = vec![
-      Extent {
-        offset: 0,
-        len: other_first.raw_len,
-        chunk: other_first.identity,
+  /// Builds an archive of one file whose extents tile `chunks` in order.
+  fn archive_from_chunks(name: &str, chunks: Vec<Chunk>) -> Archive {
+    let mut offset = 0u64;
+    let mut extents = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+      extents.push(Extent {
+        offset,
+        len: chunk.raw_len,
+        chunk: chunk.identity,
         chunk_offset: 0,
-      },
-      Extent {
-        offset: other_first.raw_len,
-        len: other_second.raw_len,
-        chunk: other_second.identity,
-        chunk_offset: 0,
-      },
-    ];
-    let mut seq1_archive = two_chunk_archive();
-    seq1_archive.manifest = Node::Directory(vec![Entry {
-      name: "seq1_file".to_owned(),
+      });
+      offset = offset.saturating_add(chunk.raw_len);
+    }
+    let mut archive = two_chunk_archive();
+    archive.manifest = Node::Directory(vec![Entry {
+      name: name.to_owned(),
       meta: NodeMeta {
-        size: other_first.raw_len + other_second.raw_len,
+        size: offset,
         ..NodeMeta::default()
       },
-      node: Node::File(seq1_extents),
+      node: Node::File(extents),
     }]);
-    seq1_archive.chunks = vec![other_first, other_second];
-    let seq1_manifest = with_chunks(&seq1_archive, Vec::new());
-    let seq1_id = seq1_manifest.manifest_identity();
-    assert_ne!(seq1_id, seq2_id);
+    archive.chunks = chunks;
+    archive
+  }
 
-    let mut hold = ContentHold::new();
-    let mut room = TestSpace::new();
-    assert!(!hold.abandon_stage(&mut room.space(), OBJECT));
-
+  /// Opens a stage for `archive` on `OBJECT` at `placed` and stages its first chunk only.
+  fn open_partial_stage(
+    hold: &mut ContentHold,
+    room: &mut TestSpace,
+    placed: Placed,
+    archive: &Archive,
+  ) -> [u8; 32] {
+    let manifest = with_chunks(archive, Vec::new());
+    let id = manifest.manifest_identity();
     let wanted = hold
-      .stage_fetched(
-        &mut room.space(),
-        OBJECT,
-        Placed { sequence: 2 },
-        &seq2_manifest,
-      )
+      .stage_fetched(&mut room.space(), OBJECT, placed, &manifest)
       .unwrap()
       .unwrap();
-    assert_eq!(wanted.len(), 2);
+    assert_eq!(wanted.len(), archive.chunks.len());
     hold
-      .stage_piece(
-        &mut room.space(),
-        OBJECT,
-        &seq2_id,
-        seq2_archive.chunks[0].clone(),
-      )
+      .stage_piece(&mut room.space(), OBJECT, &id, archive.chunks[0].clone())
       .unwrap();
+    id
+  }
+
+  /// Asserts an open stage is charged and blocks a lower-sequence manifest with `StaleStage`.
+  fn assert_stage_blocks_stale(
+    hold: &mut ContentHold,
+    room: &mut TestSpace,
+    stale_manifest: &Archive,
+  ) {
     assert_eq!(hold.stage_count(), 1);
     assert!(hold.charged_bytes() > 0);
     assert!(hold.index_bytes() > 0);
@@ -4846,35 +4845,172 @@ mod tests {
         &mut room.space(),
         OBJECT,
         Placed { sequence: 1 },
-        &seq1_manifest
+        stale_manifest,
       ),
       Err(ContentRefusal::StaleStage)
     );
+  }
 
-    assert!(hold.abandon_stage(&mut room.space(), OBJECT));
-    assert!(!hold.abandon_stage(&mut room.space(), OBJECT));
-    assert_eq!(hold.stage_count(), 0);
-    assert_eq!(hold.chunk_count(), 0);
-    assert_eq!(hold.charged_bytes(), 0);
-    assert_eq!(hold.index_bytes(), 0);
+  /// Asserts `abandon_stage` ignores a mismatched manifest, succeeds once for `right`, records
+  /// `HoldPiece::Stage(OBJECT)`, and returns `false` on a second idempotent call.
+  fn assert_abandon_requires_matching_manifest(
+    hold: &mut ContentHold,
+    room: &mut TestSpace,
+    wrong: &[u8; 32],
+    right: &[u8; 32],
+  ) {
+    hold.clear_changes();
+    assert!(!hold.abandon_stage(&mut room.space(), OBJECT, wrong));
+    assert_eq!(hold.stage_count(), 1);
+    assert!(!hold.changed_pieces().contains(&HoldPiece::Stage(OBJECT)));
+    assert!(hold.abandon_stage(&mut room.space(), OBJECT, right));
+    assert!(!hold.abandon_stage(&mut room.space(), OBJECT, right));
+    assert!(hold.changed_pieces().contains(&HoldPiece::Stage(OBJECT)));
+  }
 
+  /// Asserts `stage_count`, `chunk_count`, `charged_bytes`, and `index_bytes` match `(stages, chunks, charged, index)`.
+  fn assert_hold_counts(
+    hold: &ContentHold,
+    (stages, chunks, charged, index): (usize, usize, u64, u64),
+  ) {
+    assert_eq!(hold.stage_count(), stages);
+    assert_eq!(hold.chunk_count(), chunks);
+    assert_eq!(hold.charged_bytes(), charged);
+    assert_eq!(hold.index_bytes(), index);
+  }
+
+  /// Stages every chunk of `archive` on `OBJECT` at `placed` and completes the stage.
+  fn complete_staged_archive(
+    hold: &mut ContentHold,
+    room: &mut TestSpace,
+    placed: Placed,
+    archive: &Archive,
+  ) -> [u8; 32] {
+    let manifest = with_chunks(archive, Vec::new());
+    let id = manifest.manifest_identity();
     let retry = hold
-      .stage_fetched(
+      .stage_fetched(&mut room.space(), OBJECT, placed, &manifest)
+      .unwrap()
+      .unwrap();
+    assert_eq!(retry.len(), archive.chunks.len());
+    for chunk in &archive.chunks {
+      hold
+        .stage_piece(&mut room.space(), OBJECT, &id, chunk.clone())
+        .unwrap();
+    }
+    assert_eq!(hold.complete_stage(&mut room.space(), OBJECT), Ok(id));
+    assert!(hold.holds_manifest(OBJECT, &id));
+    id
+  }
+
+  /// Asserts abandoning a stage on `OBJECT` preserves committed manifests on `OBJECT` and chunks
+  /// shared with `OBJECT` or `OTHER`, while returning `charged_bytes` and `index_bytes` to baseline.
+  fn assert_abandon_preserves_committed_and_shared_chunks() {
+    let committed = two_chunk_archive();
+    let shared = Archive::raw_chunk(b"shared chunk held by other".to_vec());
+    let other = archive_from_chunks("other_file", vec![shared.clone()]);
+    let unique = Archive::raw_chunk(b"stage-only chunk bytes".to_vec());
+    let tail = Archive::raw_chunk(b"unstaged tail chunk bytes".to_vec());
+    let staged = archive_from_chunks(
+      "staged_file",
+      vec![
+        committed.chunks[0].clone(),
+        shared.clone(),
+        unique.clone(),
+        tail,
+      ],
+    );
+    let staged_manifest = with_chunks(&staged, Vec::new());
+    let staged_id = staged_manifest.manifest_identity();
+
+    let mut hold = ContentHold::new();
+    let mut room = TestSpace::new();
+    let committed_id = hold
+      .hold(
         &mut room.space(),
         OBJECT,
         Placed { sequence: 1 },
-        &seq1_manifest,
+        committed.clone(),
+      )
+      .unwrap();
+    let other_id = hold
+      .hold(
+        &mut room.space(),
+        OTHER,
+        Placed { sequence: 1 },
+        other.clone(),
+      )
+      .unwrap();
+    let baseline = (
+      0usize,
+      hold.chunk_count(),
+      hold.charged_bytes(),
+      hold.index_bytes(),
+    );
+
+    let wanted = hold
+      .stage_fetched(
+        &mut room.space(),
+        OBJECT,
+        Placed { sequence: 2 },
+        &staged_manifest,
       )
       .unwrap()
       .unwrap();
-    assert_eq!(retry.len(), 2);
-    for chunk in &seq1_archive.chunks {
-      hold
-        .stage_piece(&mut room.space(), OBJECT, &seq1_id, chunk.clone())
-        .unwrap();
-    }
-    assert_eq!(hold.complete_stage(&mut room.space(), OBJECT), Ok(seq1_id));
-    assert!(hold.holds_manifest(OBJECT, &seq1_id));
+    assert_eq!(wanted.len(), 3);
+    hold
+      .stage_piece(&mut room.space(), OBJECT, &staged_id, shared)
+      .unwrap();
+    hold
+      .stage_piece(&mut room.space(), OBJECT, &staged_id, unique)
+      .unwrap();
+
+    assert_abandon_requires_matching_manifest(&mut hold, &mut room, &committed_id, &staged_id);
+    assert_hold_counts(&hold, baseline);
+    assert!(hold.holds_manifest(OBJECT, &committed_id));
+    assert_eq!(
+      hold.archive_of(&room.arena, OBJECT, &committed_id),
+      Some(committed)
+    );
+    assert_eq!(hold.archive_of(&room.arena, OTHER, &other_id), Some(other));
+  }
+
+  /// W13.2-D1 R2 P2 + R3 P3: do: open a stage for a two-chunk archive on `OBJECT` at sequence 2,
+  /// stage its first chunk, observe a distinct sequence-1 manifest refused `StaleStage`, then call
+  /// `abandon_stage` with a mismatched manifest and then the matching manifest; expect mismatched
+  /// and duplicate calls to return `false`, matching call to return `true`, record
+  /// `HoldPiece::Stage(OBJECT)` in `changed_pieces()`, return `stage_count`, `chunk_count`,
+  /// `charged_bytes`, and `index_bytes` strictly to baseline, allow the lower-sequence manifest at
+  /// sequence 1 to complete cleanly, and preserve committed manifests and shared chunks intact.
+  #[test]
+  fn abandon_stage_frees_staged_chunks_and_clears_stale_stage_block() {
+    let seq2_archive = two_chunk_archive();
+    let seq2_id = with_chunks(&seq2_archive, Vec::new()).manifest_identity();
+    let seq1_archive = archive_from_chunks(
+      "seq1_file",
+      vec![
+        Archive::raw_chunk(b"seq1 first chunk bytes".to_vec()),
+        Archive::raw_chunk(b"seq1 second chunk bytes".to_vec()),
+      ],
+    );
+    let seq1_manifest = with_chunks(&seq1_archive, Vec::new());
+    let seq1_id = seq1_manifest.manifest_identity();
+    assert_ne!(seq1_id, seq2_id);
+
+    let mut hold = ContentHold::new();
+    let mut room = TestSpace::new();
+    assert!(!hold.abandon_stage(&mut room.space(), OBJECT, &seq2_id));
+
+    let opened_id = open_partial_stage(&mut hold, &mut room, Placed { sequence: 2 }, &seq2_archive);
+    assert_eq!(opened_id, seq2_id);
+    assert_stage_blocks_stale(&mut hold, &mut room, &seq1_manifest);
+    assert_abandon_requires_matching_manifest(&mut hold, &mut room, &seq1_id, &seq2_id);
+    assert_hold_counts(&hold, (0, 0, 0, 0));
+
+    let completed =
+      complete_staged_archive(&mut hold, &mut room, Placed { sequence: 1 }, &seq1_archive);
+    assert_eq!(completed, seq1_id);
+    assert_abandon_preserves_committed_and_shared_chunks();
   }
 
   /// A second object, for the scoping tests.
