@@ -1422,7 +1422,7 @@ impl<P> ReceivePack<P> {
       self.flush_pending_blocking(lender, meta).await?;
       return Some(());
     }
-    let credits = pipeline_in_flight_credits(meta.shards.len());
+    let credits = pipeline_in_flight_credits(self.effective_verify_shards(meta));
     let batch_bytes = self.pending_batch.bytes();
     if self.verify_pool.in_flight_len() >= credits
       || self.in_flight_total_bytes().saturating_add(batch_bytes) > meta.window_budget
@@ -1546,7 +1546,7 @@ impl<P> ReceivePack<P> {
             .await?;
           return Some(Some(finished));
         }
-        if let Some(pump) = self.inflate_pump.as_ref() {
+        if let Some(pump) = self.inflate_pump.as_mut() {
           pump.return_batch_credit(batch_bytes);
         }
         Some(None)
@@ -1968,8 +1968,8 @@ impl<P> ReceivePack<P> {
   }
 
   /// Reserves a real `worker_admission` hold sliced across concurrent worker slots (draining
-  /// active trees first if a single large root requires more than `1/W` of remaining admission),
-  /// then enqueues the tree into `self.delta_pool`.
+  /// active trees first if a single large or expanding tree requires more than `1/W` of remaining
+  /// admission), then enqueues the tree into `self.delta_pool`.
   async fn enqueue_with_worker_slice<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1981,28 +1981,13 @@ impl<P> ReceivePack<P> {
       Vec<slates_git::Hold>,
     ),
   ) -> Option<()> {
-    let root_uncompressed = match &root_bytes {
-      slates_git::unpack::DeltaTreeRootBytes::Raw(bytes) => {
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX)
-      }
-      slates_git::unpack::DeltaTreeRootBytes::Compressed { size, .. } => {
-        u64::try_from(*size).unwrap_or(u64::MAX)
-      }
-    };
-    let structural = u64::try_from(tree.nodes.len())
-      .unwrap_or(u64::MAX)
-      .saturating_mul(
-        u64::try_from(
-          core::mem::size_of::<slates_git::receive::VerifiedDeltaItem>()
-            .saturating_add(core::mem::size_of::<usize>().saturating_mul(2)),
-        )
-        .unwrap_or(u64::MAX),
-      );
-    let min_need = root_uncompressed
-      .saturating_mul(PIPELINE_BUFFERS)
-      .saturating_add(structural);
+    let min_need =
+      slates_git::receive::VerifiedDeltaTree::min_worker_admission(&tree.nodes, &root_bytes);
     while self.admission.left().saturating_sub(reserve) < min_need && self.delta_pool.has_work() {
       let _ = self.settle_one_delta_tree_blocking(lender).await?;
+    }
+    if self.admission.left() < min_need && !self.whole_compressed.is_empty() {
+      self.whole_compressed.clear(&mut self.admission);
     }
     let free_slots = active_limit.saturating_sub(self.wave_holds.len()).max(1);
     let mut available = self.admission.left().saturating_sub(reserve);
@@ -2423,13 +2408,24 @@ impl<P> ReceivePack<P> {
     compute_pipeline_window(rate_batch, shards, window_bytes, self.admission.left())
   }
 
+  /// Effective parallel worker-plus-owner count across spinning shards and `BulkPool` helpers
+  /// so 1-shard + `BulkPool` daemons overlap batch verification cleanly (R8).
+  fn effective_verify_shards(&self, meta: &DispatchMeta) -> usize {
+    let workers = if self.verify_pool.is_initialized() {
+      self.verify_pool.parallel_worker_count()
+    } else {
+      crate::bulk_pool::batch_worker_slots()
+    };
+    meta.shards.len().max(workers.saturating_add(1))
+  }
+
   /// Derived per-batch target bytes for `self.pending_batch` under the shadow-free streaming
   /// pipeline.
   fn shadow_free_batch_target(&self, meta: &DispatchMeta) -> u64 {
     compute_shadow_free_batch_target(
       meta.window_budget,
       meta.group_bytes,
-      meta.shards.len(),
+      self.effective_verify_shards(meta),
       self.in_flight_total_bytes(),
       meta.window_bytes,
     )
@@ -2544,6 +2540,7 @@ impl<P> ReceivePack<P> {
     let extracted = lender.lend(|state| self.extract_outside_on_shard(state))?;
     match extracted {
       Ok(slates_git::unpack::OutsideExtract::Trees(trees)) => {
+        let _ = self.waits.take();
         self
           .stream_outside_trees_into_pool(lender, meta, trees)
           .await?;
@@ -2553,8 +2550,12 @@ impl<P> ReceivePack<P> {
         self.bring_back_waited().await;
         Some(Ok(false))
       }
-      Ok(slates_git::unpack::OutsideExtract::None) => self.finish_outside_forest_empty(lender),
+      Ok(slates_git::unpack::OutsideExtract::None) => {
+        let _ = self.waits.take();
+        self.finish_outside_forest_empty(lender)
+      }
       Err(failed) => {
+        let _ = self.waits.take();
         self.clear_pipeline();
         Some(Err(failed))
       }

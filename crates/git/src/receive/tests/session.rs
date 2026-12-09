@@ -3535,8 +3535,9 @@ fn assert_settle_delta_tree_propagates_collision(
 }
 
 /// Wave 12.2 hostile-input: deterministic `min-offset` refusal precedence (earlier `OFS_DELTA`
-/// error beats later corrupt zlib) + SHA-1DC collision attack rejection inside `verify_delta_tree`
-/// + `fsck` corruption rejection matching serial `unpack.rs`.
+/// error beats later corrupt zlib) + raw SHA-1DC vector rejection & `drop_blobs` contract +
+/// `settle_delta_tree` `Refusal::Collision` propagation + `fsck` corruption rejection matching
+/// serial `unpack.rs`.
 #[test]
 fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
   let advertised = w12_sha1_advertised();
@@ -3733,12 +3734,33 @@ fn w12_b1_r1_inflate_compressed_entry_multistep_overlong_and_trailing() {
   );
 
   // Trailing garbage past StreamEnd -> TrailingBytes.
-  let mut with_garbage = small_z;
+  let mut with_garbage = small_z.clone();
   with_garbage.extend_from_slice(&[0xde, 0xad]);
   let trailing = inflate_compressed_entry(&with_garbage, 128, 99);
   assert!(
     matches!(trailing, Err(Refusal::TrailingBytes { .. })),
     "expected TrailingBytes, got {trailing:?}"
+  );
+
+  // Truncated zlib stream before StreamEnd -> Truncated.
+  let truncated = inflate_compressed_entry(&small_z[..small_z.len() - 4], 128, 105);
+  assert!(
+    matches!(truncated, Err(Refusal::Truncated { at: 105 })),
+    "expected Truncated at 105, got {truncated:?}"
+  );
+
+  // Valid zlib stream shorter than declared size -> ShorterThanSize.
+  let shorter = inflate_compressed_entry(&small_z, 256, 111);
+  assert!(
+    matches!(
+      shorter,
+      Err(Refusal::ShorterThanSize {
+        at: 111,
+        inflated: 128,
+        size: 256,
+      })
+    ),
+    "expected ShorterThanSize at 111, got {shorter:?}"
   );
 }
 
@@ -3915,6 +3937,21 @@ fn w12_b1_r1_extract_outside_partial_away_and_partial_admission() {
   };
   assert_eq!(w2.len(), 1);
   release_outside_wave(w2, &mut tight_adm, &mut adm2);
+
+  // 1-base PastAdmission when even the first external base exceeds admission: must refuse
+  // cleanly with Refusal::PastAdmission and leak zero holds.
+  let (mut reader3, mut adm3) = ingest_pack_into_raw_reader(&pack);
+  let mut tiny_adm = crate::Admission::new(1024);
+  let mut stopped3 = crate::away::WaitOnce::default();
+  let err = reader3
+    .extract_outside_delta_forest(&outside, &mut tiny_adm, &mut stopped3)
+    .expect_err("first external base past admission must fail with PastAdmission");
+  assert!(
+    matches!(err, (_, crate::unpack::Refusal::PastAdmission(_))),
+    "expected PastAdmission, got {err:?}"
+  );
+  assert_eq!(tiny_adm.left(), 1024, "zero holds leaked on PastAdmission");
+  reader3.release_waiting_holds(&mut adm3);
 }
 
 fn build_deep_tree_delta_task(worker_admission: u64) -> (crate::unpack::DeltaTreeTask, Vec<u64>) {
@@ -4155,4 +4192,221 @@ fn w12_b1_r1_out_of_order_two_tree_fsck_reports_earliest_offset() {
     "out-of-order 2-tree settle must still report earlier bad_early_id ({bad_early_id}), got {:?}",
     err.why
   );
+}
+
+/// R2 regression (Blocker 3): `RawPackReader::read_raw_bounded` must recompute its effective batch
+/// cap AFTER `raw_pack_header` charges `Record` admission so a single chunk cannot inflate past
+/// post-header `self.admission.left()`.
+#[test]
+fn w12_b1_r2_raw_pack_header_shrinks_cap_on_chunk_one() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat};
+  use crate::unpack::{RawBatch, RawPackReader, RawStatus};
+
+  let blob = vec![0u8; 12 * 1024];
+  let mut compressed = Vec::new();
+  {
+    let mut enc = flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, &blob).unwrap();
+    enc.finish().unwrap();
+  }
+  let mut chunk = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(ObjectFormat::Sha1, 500, &mut chunk);
+    let mut off = PACK_HEADER_LEN;
+    for _ in 0..5 {
+      let mut hdr = Vec::new();
+      crate::entry::write(
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(blob.len()).unwrap(),
+        },
+        off,
+        &mut hdr,
+      )
+      .unwrap();
+      crate::out::Out::put(&mut w, &hdr);
+      crate::out::Out::put(&mut w, &compressed);
+      off += u64::try_from(hdr.len() + compressed.len()).unwrap();
+    }
+  }
+  let mut raw = RawPackReader::new(ObjectFormat::Sha1, 80 * 1024, 0);
+  let mut out = RawBatch::default();
+  let step = raw
+    .read_raw(&chunk, &mut out, 1 << 20)
+    .expect("first 12 KiB blob fits post-header admission");
+  assert_eq!(step.status, RawStatus::BatchFull);
+  assert_eq!(
+    out.entries.len(),
+    1,
+    "single-chunk pack with 500 declared records and 80 KiB admission must flush after 1 entry, got {}",
+    out.entries.len()
+  );
+}
+
+/// R2 regression (Blocker 2a): `DeltaTreeRootBytes::Raw` is already held in Shard 0's admission,
+/// so `verify_delta_tree` must not charge `root_bytes.len()` a second time against
+/// `worker_admission`.
+#[test]
+fn w12_b1_r2_verify_delta_tree_raw_root_not_double_charged() {
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes, DeltaTreeTask};
+
+  let format = ObjectFormat::Sha1;
+  let root_bytes = vec![b'a'; 64 * 1024];
+  let target_bytes = vec![b'b'; 64 * 1024];
+  let root_id = name_of(format, Kind::Blob, &root_bytes).unwrap();
+  let target_id = name_of(format, Kind::Blob, &target_bytes).unwrap();
+  let delta = build_insert_delta(root_bytes.len(), &target_bytes);
+  let task = DeltaTreeTask {
+    format,
+    worker_admission: 80 * 1024,
+    room: 1 << 20,
+    root_at: Some(0),
+    root_offset: Some(12),
+    root_kind: Kind::Blob,
+    root_id,
+    root_depth: 0,
+    root_bytes: DeltaTreeRootBytes::Raw(root_bytes),
+    nodes: vec![DeltaNode {
+      at: 1,
+      offset: 128,
+      stored: u64::try_from(delta.len()).unwrap(),
+      crc: 0,
+      delta,
+      parent_in_tree: None,
+    }],
+    weight: 1,
+  };
+  let verified = crate::receive::verify_delta_tree(task);
+  assert!(
+    verified.first_error.is_none(),
+    "Raw root must not be double-charged against worker_admission: {:?}",
+    verified.first_error
+  );
+  assert_eq!(verified.items.len(), 1);
+  let body = verified.items[0].outcome.as_ref().expect("verified target");
+  assert_eq!(body.id, target_id);
+}
+
+struct MultiBaseOutside {
+  bases: Vec<(crate::object_name::ObjectId, Vec<u8>)>,
+}
+
+impl crate::unpack::Outside for MultiBaseOutside {
+  fn object(&self, id: &crate::object_name::ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self
+      .bases
+      .iter()
+      .find(|(bid, _)| bid == id)
+      .map(|(_, bytes)| (crate::object_name::Kind::Blob, bytes.as_slice()))
+  }
+
+  fn away(&self) -> Option<u64> {
+    None
+  }
+}
+
+/// R2 regression (Blocker 2c): `extract_outside_delta_forest` must budget external base waves so
+/// multiple large external bases leave enough admission headroom for parallel worker target
+/// reconstruction instead of greedily consuming all admission and causing spurious `PastAdmission`.
+#[test]
+fn w12_b1_r2_extract_outside_leaves_target_headroom_wave_by_wave() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  use crate::unpack::{DeltaTreeRootBytes, DeltaTreeTask, OutsideExtract};
+
+  let format = ObjectFormat::Sha1;
+  let size = 900 * 1024usize;
+  let mut bases = Vec::new();
+  let mut expected_ids = Vec::new();
+  let mut pack = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(format, 4, &mut pack);
+    let mut off = PACK_HEADER_LEN;
+    for idx in 0..4u8 {
+      let base_bytes = vec![b'A' + idx; size];
+      let base_id = name_of(format, Kind::Blob, &base_bytes).unwrap();
+      let mut target_bytes = base_bytes.clone();
+      target_bytes[0] = b'z' - idx;
+      expected_ids.push(name_of(format, Kind::Blob, &target_bytes).unwrap());
+      let mut delta = Vec::new();
+      crate::delta::write_sizes(
+        crate::delta::Sizes {
+          source: u64::try_from(size).unwrap(),
+          target: u64::try_from(size).unwrap(),
+        },
+        &mut delta,
+      );
+      crate::delta::write_insert(&target_bytes[..1], &mut delta);
+      crate::delta::write_copy(1, u64::try_from(size - 1).unwrap(), &mut delta).unwrap();
+      let (_, next) = write_pack_entry(
+        &mut w,
+        off,
+        Header {
+          representation: Representation::RefDelta { base: base_id },
+          size: u64::try_from(delta.len()).unwrap(),
+        },
+        &delta,
+      );
+      off = next;
+      bases.push((base_id, base_bytes));
+    }
+    w.finish().unwrap();
+  }
+  let outside = MultiBaseOutside { bases };
+  let (mut reader, mut pack_adm) = ingest_pack_into_raw_reader(&pack);
+  let budget = 4 * 1024 * 1024u64;
+  let mut adm = crate::Admission::new(budget);
+  let mut stopped = crate::away::WaitOnce::default();
+  let mut waves = 0usize;
+  let mut verified_ids = Vec::new();
+  loop {
+    match reader
+      .extract_outside_delta_forest(&outside, &mut adm, &mut stopped)
+      .expect("thin-pack wave must not refuse valid external bases")
+    {
+      OutsideExtract::Trees(trees) => {
+        waves += 1;
+        for (tree, base_bytes, base_hold) in trees {
+          let worker_admission = adm.left();
+          let worker_hold = adm.hold(worker_admission).unwrap();
+          let verified = crate::receive::verify_delta_tree(DeltaTreeTask {
+            format,
+            worker_admission,
+            room: budget,
+            root_at: tree.root_at,
+            root_offset: tree.root_offset,
+            root_kind: tree.root_kind,
+            root_id: tree.root_id,
+            root_depth: tree.root_depth,
+            root_bytes: DeltaTreeRootBytes::Raw(base_bytes),
+            nodes: tree.nodes,
+            weight: tree.delta_bytes.max(1),
+          });
+          adm.release(worker_hold);
+          assert!(
+            verified.first_error.is_none(),
+            "wave {waves} tree must have headroom for 900 KiB target: {:?}",
+            verified.first_error
+          );
+          for item in verified.items {
+            verified_ids.push(item.outcome.expect("target verified").id);
+          }
+          adm.release(base_hold);
+          for h in tree.holds {
+            pack_adm.release(h);
+          }
+        }
+      }
+      OutsideExtract::None => break,
+      OutsideExtract::Away => panic!("unexpected Away"),
+    }
+  }
+  assert_eq!(verified_ids, expected_ids);
+  assert!(
+    waves >= 2,
+    "4 x 900 KiB external bases under 4 MiB must stream in >= 2 waves, got {waves}"
+  );
+  assert_eq!(adm.left(), budget, "all base holds must be released");
 }

@@ -932,7 +932,8 @@ pub struct DeferredBatch {
   /// Maps pack entry index (`at`) -> index in `objects`, enabling O(1) `OFS_DELTA` base lookups
   /// within the same batch without copying into `Recent`.
   index: HashMap<usize, usize, EntryIndexBuildHasher>,
-  /// Total uncompressed content bytes held in `objects`.
+  /// Total uncompressed content bytes plus per-entry structural `size_of::<Unverified>()` held
+  /// in `objects`.
   bytes: u64,
   /// FIFO shadow copies of currently in-flight remote verification batches, bounded by the
   /// caller's derived single-window pipeline budget and charged to [`Admission`].
@@ -950,7 +951,8 @@ impl DeferredBatch {
     total_bytes.saturating_add(shadow_index_bytes(count))
   }
 
-  /// Total uncompressed bytes currently buffered in this batch.
+  /// Total uncompressed content bytes plus per-entry structural `size_of::<Unverified>()`
+  /// currently buffered in this batch.
   pub fn bytes(&self) -> u64 {
     self.bytes
   }
@@ -3096,7 +3098,7 @@ pub struct RawBatch {
   pub objects_declared: Option<u32>,
   /// Raw inflated entries in exact pack order.
   pub entries: Vec<RawEntry>,
-  /// Sum of `entry.payload.len()` across `entries`.
+  /// Sum of `entry.payload.len() + size_of::<RawEntry>()` across `entries`.
   pub payload_bytes: u64,
   /// Contiguous raw zlib streams for `Whole` entries captured within the derived root budget.
   pub compressed_wholes: Vec<u8>,
@@ -3262,8 +3264,8 @@ impl RawPackReader {
     allow_over_cap_first: bool,
   ) -> Result<RawReadStep, (u64, Refusal)> {
     let mut used = 0usize;
-    let cap = batch_byte_cap.max(1).min(self.admission.left().max(1));
     loop {
+      let cap = batch_byte_cap.max(1).min(self.admission.left().max(1));
       if let RawStage::Done(checksum) = self.stage {
         return Ok(RawReadStep {
           consumed: used,
@@ -3947,8 +3949,18 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let len = self.entries.len();
     let mut resolved_by_id: HashMap<ObjectId, usize> = HashMap::new();
     for (at, record) in self.entries.iter().enumerate() {
-      if let State::Resolved(resolved) = &record.state {
-        resolved_by_id.entry(resolved.id).or_insert(at);
+      if let State::Resolved(resolved) = &record.state
+        && !resolved_by_id.contains_key(&resolved.id)
+      {
+        resolved_by_id.try_reserve(1).map_err(|_| {
+          (
+            0,
+            Refusal::AllocationRefused {
+              bytes: to_u64(core::mem::size_of::<(ObjectId, usize)>()),
+            },
+          )
+        })?;
+        resolved_by_id.insert(resolved.id, at);
       }
     }
     let mut forest = InPackForest::try_new(0, len).map_err(|r| (0, r))?;
@@ -3981,9 +3993,14 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
 
   /// Pass 2B (thin pack external bases): probes `outside` for waiting `Base::Id` entries,
   /// extracting each matched external base together with its `REF_DELTA` children and all waiting
-  /// `OFS_DELTA` descendants. Stops cleanly as a partial wave on `Away` or `PastAdmission` once at
+  /// `OFS_DELTA` descendants in admission-budgeted waves that preserve target-reconstruction
+  /// headroom. Stops cleanly as a partial wave on `Away`, `PastAdmission`, or wave budget once at
   /// least one tree matched (without calling `stopped.waits`), releases all acquired base holds on
   /// any error, and leaves `self.entries` untouched until commit succeeds.
+  ///
+  /// Note: `outside.object` may note a pending away window in a write-once `Waits` slot before
+  /// returning a partial-wave `StopWave` (`OutsideExtract::Trees`), so callers receiving any
+  /// non-`Away` outcome must clear their `Waits` slot before probing another window.
   pub fn extract_outside_delta_forest<O: Outside + ?Sized>(
     &mut self,
     outside: &O,
@@ -3991,14 +4008,16 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     stopped: &mut WaitOnce<(usize, u64)>,
   ) -> Result<OutsideExtract, (u64, Refusal)> {
     let len = self.entries.len();
-    let mut forest = OutsideForest::try_new(len).map_err(|r| (0, r))?;
+    let mut forest = OutsideForest::try_new(len, admission.left()).map_err(|r| (0, r))?;
     let mut saw_away = false;
     for at in 0..len {
       match self.match_outside_or_descendant(at, outside, (admission, stopped), &mut forest) {
-        Ok(OutsideStep::Matched(parent)) => {
+        Ok(OutsideStep::Matched(parent, target_bytes)) => {
           stopped.answered();
           let offset = self.entries.get(at).map_or(0, |r| r.offset);
-          if let Err(refusal) = forest.plan_node(at, parent.tree_idx, parent.node_in_tree) {
+          if let Err(refusal) =
+            forest.plan_node(at, parent.tree_idx, parent.node_in_tree, target_bytes)
+          {
             forest.release_base_holds(admission);
             return Err((offset, refusal));
           }
@@ -4103,7 +4122,9 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         },
       ));
     }
-    let tree_idx = forest.ensure_root(parent_idx, *root_offset, *resolved);
+    let tree_idx = forest
+      .ensure_root(parent_idx, *root_offset, *resolved)
+      .map_err(|r| (offset, r))?;
     Ok(Some(TreeParent {
       tree_idx,
       node_in_tree: None,
@@ -4152,7 +4173,9 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         else {
           return Ok(None);
         };
-        let tree_idx = forest.ensure_root(root_idx, *root_offset, *resolved);
+        let tree_idx = forest
+          .ensure_root(root_idx, *root_offset, *resolved)
+          .map_err(|r| (record.offset, r))?;
         Ok(Some(TreeParent {
           tree_idx,
           node_in_tree: None,
@@ -4175,56 +4198,99 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let State::Waiting(waiting) = &record.state else {
       return Ok(OutsideStep::Skip);
     };
+    let target_bytes = delta_declared_target(&waiting.delta);
     match waiting.base {
       Base::Entry(parent_idx) => {
-        if let Some(&(tree_idx, parent_node_idx)) =
+        if waiting.expected.is_some() {
+          return Ok(OutsideStep::Skip);
+        }
+        let Some(&(tree_idx, parent_node_idx, parent_target)) =
           forest.root_of.get(parent_idx).and_then(Option::as_ref)
-        {
-          return Ok(OutsideStep::Matched(TreeParent {
+        else {
+          return Ok(OutsideStep::Skip);
+        };
+        let pair_need = parent_target.saturating_add(target_bytes);
+        if forest.trees.len() > 1 && pair_need > admission.left() {
+          return Ok(OutsideStep::StopWave);
+        }
+        forest.note_target_need(pair_need);
+        Ok(OutsideStep::Matched(
+          TreeParent {
             tree_idx,
             node_in_tree: Some(parent_node_idx),
-          }));
-        }
-        Ok(OutsideStep::Skip)
+          },
+          target_bytes,
+        ))
       }
       Base::Offset(_) => Ok(OutsideStep::Skip),
-      Base::Id(base_id) => {
-        if let Some(&tree_idx) = forest.id_to_tree.get(&base_id) {
-          return Ok(OutsideStep::Matched(TreeParent {
-            tree_idx,
-            node_in_tree: None,
-          }));
-        }
-        let Some((kind, content)) = outside.object(&base_id) else {
-          return Ok(classify_missing_outside(
-            at,
-            outside.away(),
-            !forest.trees.is_empty(),
-            stopped,
-          ));
-        };
-        let (owned, hold) = match held_while(admission, |admission| {
-          admission
-            .charge(to_u64(content.len()))
-            .map_err(Refusal::PastAdmission)?;
-          let mut buf = Vec::new();
-          reserve(&mut buf, content.len())?;
-          buf.extend_from_slice(content);
-          Ok(buf)
-        }) {
-          Ok(pair) => pair,
-          Err(Refusal::PastAdmission(_)) if !forest.trees.is_empty() => {
-            return Ok(OutsideStep::StopWave);
-          }
-          Err(refusal) => return Err((record.offset, refusal)),
-        };
-        let tree_idx = forest.insert_root(base_id, kind, owned, hold);
-        Ok(OutsideStep::Matched(TreeParent {
+      Base::Id(base_id) => self.match_outside_id_base(
+        (at, record.offset, base_id, target_bytes),
+        outside,
+        (admission, stopped),
+        forest,
+      ),
+    }
+  }
+
+  /// Resolves a waiting `Base::Id` entry against `outside` while honoring wave admission budgets.
+  fn match_outside_id_base<O: Outside + ?Sized>(
+    &self,
+    (at, offset, base_id, target_bytes): (usize, u64, ObjectId, u64),
+    outside: &O,
+    (admission, stopped): (&mut Admission, &mut WaitOnce<(usize, u64)>),
+    forest: &mut OutsideForest,
+  ) -> Result<OutsideStep, (u64, Refusal)> {
+    if let Some(&tree_idx) = forest.id_to_tree.get(&base_id) {
+      if forest.trees.len() > 1 && target_bytes > admission.left() {
+        return Ok(OutsideStep::StopWave);
+      }
+      forest.note_target_need(target_bytes);
+      return Ok(OutsideStep::Matched(
+        TreeParent {
           tree_idx,
           node_in_tree: None,
-        }))
-      }
+        },
+        target_bytes,
+      ));
     }
+    let Some((kind, content)) = outside.object(&base_id) else {
+      return Ok(classify_missing_outside(
+        at,
+        outside.away(),
+        !forest.trees.is_empty(),
+        stopped,
+      ));
+    };
+    let content_len = to_u64(content.len());
+    if !forest.can_add_root(content_len, target_bytes, admission.left()) {
+      return Ok(OutsideStep::StopWave);
+    }
+    let (owned, hold) = match held_while(admission, |admission| {
+      admission
+        .charge(content_len)
+        .map_err(Refusal::PastAdmission)?;
+      let mut buf = Vec::new();
+      reserve(&mut buf, content.len())?;
+      buf.extend_from_slice(content);
+      Ok(buf)
+    }) {
+      Ok(pair) => pair,
+      Err(Refusal::PastAdmission(_)) if !forest.trees.is_empty() => {
+        return Ok(OutsideStep::StopWave);
+      }
+      Err(refusal) => return Err((offset, refusal)),
+    };
+    let tree_idx = forest
+      .insert_root(base_id, kind, owned, hold, admission)
+      .map_err(|r| (offset, r))?;
+    forest.note_target_need(target_bytes);
+    Ok(OutsideStep::Matched(
+      TreeParent {
+        tree_idx,
+        node_in_tree: None,
+      },
+      target_bytes,
+    ))
   }
 
   /// Moves entry `at` from `State::Waiting` to `State::PendingDelta` inside `trees[tree_idx]`.
@@ -4271,6 +4337,16 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     });
     node_idx
   }
+}
+
+/// Derived: maximum share of remaining admission (`1 / 2`) an external-base wave may hold in
+/// base buffers once at least one tree is queued, preserving at least half of admission for
+/// parallel worker target reconstruction (`extract_outside_delta_forest`, R3).
+const OUTSIDE_WAVE_BASE_DIVISOR: u64 = 2;
+
+/// Reads the declared uncompressed target byte length from a raw delta header (`0` if malformed).
+fn delta_declared_target(delta: &[u8]) -> u64 {
+  crate::delta::sizes(delta).map_or(0, |(sizes, _)| sizes.target)
 }
 
 /// Classifies a missing external base in [`Reader::match_outside_or_descendant`]: returns
@@ -4358,10 +4434,33 @@ impl InPackForest {
     Ok(())
   }
 
-  fn ensure_root(&mut self, root_idx: usize, root_offset: u64, resolved: Resolved) -> usize {
+  fn ensure_root(
+    &mut self,
+    root_idx: usize,
+    root_offset: u64,
+    resolved: Resolved,
+  ) -> Result<usize, Refusal> {
     if let Some(&existing) = self.root_to_tree.get(&root_idx) {
-      return existing;
+      return Ok(existing);
     }
+    self
+      .root_to_tree
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(usize, usize)>()),
+      })?;
+    self
+      .tree_counts
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<usize>()),
+      })?;
+    self
+      .trees
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<ExtractedDeltaTree>()),
+      })?;
     let idx = self.trees.len();
     self.root_to_tree.insert(root_idx, idx);
     self.tree_counts.push(0);
@@ -4375,31 +4474,57 @@ impl InPackForest {
       holds: Vec::new(),
       delta_bytes: 0,
     });
-    idx
+    Ok(idx)
   }
 }
 
-/// Builder state for extracting external-base (thin-pack) `REF_DELTA` forests.
+/// Builder state for extracting external-base (thin-pack) `REF_DELTA` forests in admission-bounded
+/// waves that retain target-reconstruction headroom for parallel workers.
 struct OutsideForest {
-  root_of: Vec<Option<(usize, usize)>>,
+  root_of: Vec<Option<(usize, usize, u64)>>,
   id_to_tree: HashMap<ObjectId, usize>,
   trees: Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>,
   tree_counts: Vec<usize>,
   planned: Vec<(usize, usize, Option<usize>)>,
+  wave_base_cap: u64,
+  base_bytes: u64,
+  peak_target_need: u64,
 }
 
 impl OutsideForest {
-  fn try_new(entry_count: usize) -> Result<Self, Refusal> {
+  fn try_new(entry_count: usize, admission_left: u64) -> Result<Self, Refusal> {
     let mut root_of = Vec::new();
     reserve(&mut root_of, entry_count)?;
     root_of.resize(entry_count, None);
+    let wave_base_cap = admission_left
+      .checked_div(OUTSIDE_WAVE_BASE_DIVISOR)
+      .unwrap_or(0);
     Ok(Self {
       root_of,
       id_to_tree: HashMap::new(),
       trees: Vec::new(),
       tree_counts: Vec::new(),
       planned: Vec::new(),
+      wave_base_cap,
+      base_bytes: 0,
+      peak_target_need: 0,
     })
+  }
+
+  /// Whether adding a new external base of `base_len` bytes (with immediate child target
+  /// `target_bytes`) still fits within the wave's base share while preserving target headroom.
+  /// Always permits the first root (`self.trees.is_empty()`) so a single valid large base runs.
+  fn can_add_root(&self, base_len: u64, target_bytes: u64, admission_left: u64) -> bool {
+    if self.trees.is_empty() {
+      return true;
+    }
+    let next_bases = self.base_bytes.saturating_add(base_len);
+    let next_peak = self.peak_target_need.max(target_bytes);
+    next_bases <= self.wave_base_cap && admission_left.saturating_sub(base_len) >= next_peak
+  }
+
+  fn note_target_need(&mut self, target_bytes: u64) {
+    self.peak_target_need = self.peak_target_need.max(target_bytes);
   }
 
   fn plan_node(
@@ -4407,6 +4532,7 @@ impl OutsideForest {
     at: usize,
     tree_idx: usize,
     parent_in_tree: Option<usize>,
+    target_bytes: u64,
   ) -> Result<(), Refusal> {
     let node_idx = self.tree_counts.get(tree_idx).copied().unwrap_or(0);
     if let Some(count) = self.tree_counts.get_mut(tree_idx) {
@@ -4420,13 +4546,39 @@ impl OutsideForest {
       })?;
     self.planned.push((at, tree_idx, parent_in_tree));
     if let Some(slot) = self.root_of.get_mut(at) {
-      *slot = Some((tree_idx, node_idx));
+      *slot = Some((tree_idx, node_idx, target_bytes));
     }
     Ok(())
   }
 
-  fn insert_root(&mut self, base_id: ObjectId, kind: Kind, owned: Vec<u8>, hold: Hold) -> usize {
+  fn insert_root(
+    &mut self,
+    base_id: ObjectId,
+    kind: Kind,
+    owned: Vec<u8>,
+    hold: Hold,
+    admission: &mut Admission,
+  ) -> Result<usize, Refusal> {
+    if self.id_to_tree.try_reserve(1).is_err() {
+      admission.release(hold);
+      return Err(Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(ObjectId, usize)>()),
+      });
+    }
+    if self.tree_counts.try_reserve(1).is_err() {
+      admission.release(hold);
+      return Err(Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<usize>()),
+      });
+    }
+    if self.trees.try_reserve(1).is_err() {
+      admission.release(hold);
+      return Err(Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(ExtractedDeltaTree, Vec<u8>, Hold)>()),
+      });
+    }
     let idx = self.trees.len();
+    self.base_bytes = self.base_bytes.saturating_add(to_u64(owned.len()));
     self.id_to_tree.insert(base_id, idx);
     self.tree_counts.push(0);
     self.trees.push((
@@ -4443,7 +4595,7 @@ impl OutsideForest {
       owned,
       hold,
     ));
-    idx
+    Ok(idx)
   }
 
   fn release_base_holds(self, admission: &mut Admission) {
@@ -4458,7 +4610,7 @@ impl OutsideForest {
 
 /// Per-entry classification during [`Reader::extract_outside_delta_forest`].
 enum OutsideStep {
-  Matched(TreeParent),
+  Matched(TreeParent, u64),
   Away,
   StopWave,
   Skip,
