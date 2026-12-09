@@ -502,6 +502,20 @@ impl TcpStream {
     netsys::reserve_buffers(&self.socket, buffer_bytes)
   }
 
+  /// Probes this host's kernel-accepted `SO_SNDBUF` ceiling once at boot, bounded above by
+  /// `upper_bound` (never exceeding `i32::MAX` or probing gigabytes on Winsock). On Linux, TCP
+  /// send buffers autotune natively and this returns `upper_bound`.
+  pub fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
+    netsys::probed_max_sockbuf_bytes(upper_bound)
+  }
+
+  /// Raises only the stream's kernel send buffer (`SO_SNDBUF`) to at least `buffer_bytes` on
+  /// macOS, BSD, and Windows so send-only streaming skips receive-buffer allocation; on Linux,
+  /// leaves TCP send autotuning unlocked.
+  pub fn reserve_send_buffer(&self, buffer_bytes: usize) -> Result<(), RtError> {
+    netsys::reserve_send_buffer(&self.socket, buffer_bytes)
+  }
+
   /// Makes every send of at most `record_bytes` whole — all of it or none — where the kernel offers that, and says
   /// whether it does. On macOS and the BSDs a non-blocking `sosend` refuses `EWOULDBLOCK`, copying nothing, while the
   /// free space is below both the request and the send low-water mark, and allocates its buffers waiting rather than

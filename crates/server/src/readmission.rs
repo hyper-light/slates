@@ -133,9 +133,11 @@ fn yield_repositories(state: &mut ShardState) {
       mercurial.push(record.id);
     }
   }
+  let before_prune = state.yielded_repositories.len();
   state
     .yielded_repositories
     .retain(|repository| held.contains(repository));
+  let removed = before_prune.saturating_sub(state.yielded_repositories.len());
   let newly_mercurial: Vec<slates_db::catalog::RepositoryId> = mercurial
     .into_iter()
     .filter(|id| !state.yielded_repositories.contains(id))
@@ -143,6 +145,10 @@ fn yield_repositories(state: &mut ShardState) {
   let before = state.yielded_repositories.len();
   state.yielded_repositories.extend(held);
   let added = state.yielded_repositories.len().saturating_sub(before);
+  if removed > 0 || added > 0 {
+    state.bump_yielded_repositories_epoch();
+    crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+  }
   state.count(
     REPOSITORIES_YIELDED,
     u64::try_from(added).unwrap_or(u64::MAX),

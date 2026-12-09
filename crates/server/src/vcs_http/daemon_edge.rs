@@ -114,7 +114,10 @@ pub(super) fn wall_clock_ns() -> Option<u64> {
 /// Resolves `id` from its authoritative credential partition (and consumer partition when needed),
 /// caching positive live proofs in this shard's generation-validated L1 table and returning an
 /// optional edge lease for connection-local keep-alive reuse.
-async fn prove_from_record_tracked(id: [u8; 32], bearer: bool) -> Result<ProvenTracked, Unproven> {
+pub(super) async fn prove_from_record_tracked(
+  id: [u8; 32],
+  bearer: bool,
+) -> Result<ProvenTracked, Unproven> {
   let cred_partition = crate::state::with_state(|state| {
     usize::from(crate::credentials::owner_of(&id, state.shards.len()))
   });

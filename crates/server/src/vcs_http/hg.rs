@@ -339,6 +339,8 @@ enum Made {
     offset: usize,
     /// Derived write chunk size (`reply_write_window`).
     chunk_bytes: usize,
+    /// Direct-streamed bytes accumulated across slab slices, flushed to `ShardState` once on end.
+    streamed_bytes: u64,
   },
 }
 
@@ -898,14 +900,14 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> HgSite<A, R, S> {
       .find(name)
       .filter(|repo| repo.tool == VcsTool::Mercurial && repo.id == cached_repo.id);
     let Some(live) = live else {
-      hg_cache::invalidate_repo(cached_repo.id);
+      hg_cache::invalidate_repo_policy(cached_repo.id);
       return None;
     };
     if self.repositories.moved_here(&live)
       || !self.stores.holds(live.id)
       || live.policy.version != cached_policy_ver
     {
-      hg_cache::invalidate_repo(live.id);
+      hg_cache::invalidate_repo_policy(live.id);
       return None;
     }
     Some((live, true))
@@ -1424,6 +1426,7 @@ impl<S: HgStores> Exchange for HgExchange<S> {
         lease,
         offset,
         chunk_bytes,
+        streamed_bytes,
       }) => {
         let next = lease
           .copy_chunk(offset, chunk_bytes, out)
@@ -1433,9 +1436,11 @@ impl<S: HgStores> Exchange for HgExchange<S> {
             lease,
             offset: next,
             chunk_bytes,
+            streamed_bytes,
           });
           Ok(true)
         } else {
+          hg_cache::flush_bulk_direct_stream_bytes(streamed_bytes);
           Ok(false)
         }
       }
@@ -1443,9 +1448,70 @@ impl<S: HgStores> Exchange for HgExchange<S> {
       None => Ok(false),
     }
   }
+
+  async fn reply_into(
+    &mut self,
+    scratch: &mut Vec<u8>,
+    gone: ClientGone<'_>,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    if matches!(self.answered, Some(Made::CachedBulk { .. }))
+      && let Some(Made::CachedBulk {
+        lease,
+        offset,
+        chunk_bytes,
+        streamed_bytes,
+      }) = self.answered.take()
+    {
+      return self.reply_cached_bulk_into(lease, (offset, chunk_bytes), streamed_bytes, emit);
+    }
+    scratch.clear();
+    let more = self.reply(scratch, gone).await?;
+    if !scratch.is_empty() {
+      emit(scratch);
+    }
+    Ok(more)
+  }
 }
 
 impl<S: HgStores> HgExchange<S> {
+  /// Streams one slab slice of a cached bulk clone payload straight from `HG_BULK_CACHE` to `emit`
+  /// via [`BulkLease::with_chunk_slice`] (zero intermediate copy into `Parts::reply`).
+  fn reply_cached_bulk_into(
+    &mut self,
+    lease: BulkLease,
+    (offset, chunk_bytes): (usize, usize),
+    streamed_bytes: u64,
+    emit: impl FnOnce(&[u8]),
+  ) -> Result<bool, Failed> {
+    let mut emitted_bytes = 0usize;
+    let (next, ()) = lease
+      .with_chunk_slice(offset, chunk_bytes, |slice| {
+        emitted_bytes = slice.len();
+        if !slice.is_empty() {
+          emit(slice);
+        }
+      })
+      .map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
+    if next <= offset && offset < lease.total_len() {
+      return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+    }
+    let chunk_u64 = u64::try_from(emitted_bytes).unwrap_or(0);
+    hg_cache::record_bulk_direct_stream_bytes(chunk_u64);
+    let total_streamed = streamed_bytes.saturating_add(chunk_u64);
+    if next < lease.total_len() {
+      self.answered = Some(Made::CachedBulk {
+        lease,
+        offset: next,
+        chunk_bytes,
+        streamed_bytes: total_streamed,
+      });
+      Ok(true)
+    } else {
+      hg_cache::flush_bulk_direct_stream_bytes(total_streamed);
+      Ok(false)
+    }
+  }
   /// Serves an `unbundle` or `pushkey` exchange.
   async fn finish_push(
     &mut self,
@@ -1590,6 +1656,7 @@ impl<S: HgStores> HgExchange<S> {
         lease,
         offset: 0,
         chunk_bytes: cached_bulk_chunk_bytes(self.request_room),
+        streamed_bytes: 0,
       });
       return None;
     }
@@ -1614,7 +1681,7 @@ impl<S: HgStores> HgExchange<S> {
         hg_cache::record_wire_hit();
         self.answered = Some(Made::Whole(media_type, body));
       } else {
-        hg_cache::invalidate_repo(id);
+        hg_cache::invalidate_repo_policy(id);
       }
     }
   }

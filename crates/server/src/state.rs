@@ -1720,6 +1720,21 @@ impl ShardState {
     let count = self.refusals.entry(kind).or_insert(0);
     *count = (*count).max(value);
   }
+
+  /// Monotonic per-shard generation bumped whenever [`Self::yielded_repositories`] inserts or
+  /// removes any repository (`crate::readmission::yield_repositories`), closing the `.len()` ABA
+  /// blind spot in `EdgeCache` generation tracking without changing `ShardState` layout.
+  #[inline]
+  pub(crate) fn yielded_repositories_epoch(&self) -> u64 {
+    YIELDED_REPOSITORIES_EPOCH.with(std::cell::Cell::get)
+  }
+
+  /// Advances [`Self::yielded_repositories_epoch`] after any insertion into or pruning from
+  /// [`Self::yielded_repositories`].
+  #[inline]
+  pub(crate) fn bump_yielded_repositories_epoch(&mut self) {
+    YIELDED_REPOSITORIES_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
+  }
 }
 
 impl std::fmt::Debug for ShardState {
@@ -1740,6 +1755,9 @@ thread_local! {
   /// is absent). Kept in its own `Cell` so callbacks running inside a mutable `STATE` borrow
   /// (`try_with_state`, `take`) read it in O(1) without touching `STATE`'s `RefCell`.
   static ACTIVE_STATE_GENERATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  /// Monotonic per-shard epoch bumped whenever [`ShardState::yielded_repositories`] mutates or a
+  /// fresh [`ShardState`] is installed on this thread.
+  static YIELDED_REPOSITORIES_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
   /// The control shard's set of live client ids (handed out and not yet reclaimed), so a
   /// wanted id that is live is not given twice; bounded by the daemon's client capacity.
   static HANDED: RefCell<std::collections::BTreeSet<u32>> =
@@ -1762,6 +1780,7 @@ pub fn install(state: ShardState) {
     cell.set(next);
     next
   });
+  YIELDED_REPOSITORIES_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
   STATE.with(|cell| *cell.borrow_mut() = Some(state));
   ACTIVE_STATE_GENERATION.with(|cell| cell.set(Some(generation)));
 }

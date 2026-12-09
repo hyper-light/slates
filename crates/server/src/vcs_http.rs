@@ -867,6 +867,20 @@ struct LastProven {
   lease: git::cache::CredentialLease,
 }
 
+/// Request-scoped handoff from [`ToolSites::try_prepare_fast`] into the immediately following
+/// [`ToolSites::decide`] for the same HTTP request so a request-#1 miss never double-counts
+/// keep-alive hits or repeats `Authorization` parsing, SHA-256 hashing, or `EdgeCache` scanning.
+enum PendingFastAuth {
+  /// Request #1 already proved credentials from `L1_CREDS`/`EdgeCache` and installed
+  /// `ToolSites::last_proven` (counting one `record_cred_l1_hit`).
+  ProvenFromL1,
+  /// Request #1 already parsed `Authorization`, computed SHA-256 `token_id`, and missed
+  /// `L1_CREDS`/`EdgeCache`.
+  MissedL1 { token_id: [u8; 32], bearer: bool },
+  /// Request #1 already parsed `Authorization` and found an unknown scheme or malformed header.
+  Refused(git::Refused),
+}
+
 pub(crate) struct ToolSites<G, H, S> {
   /// git's site.
   git: G,
@@ -884,6 +898,8 @@ pub(crate) struct ToolSites<G, H, S> {
   /// so request #1 on a fresh TCP connection can prove credentials synchronously in
   /// `try_prepare_fast` without allocating an async `ToolExchange`.
   l1_fast_auth: bool,
+  /// One-shot handoff from a falling-through `try_prepare_fast` into `decide` for the same head.
+  pending_fast_auth: Option<PendingFastAuth>,
 }
 
 impl<G, H, S> ToolSites<G, H, S> {
@@ -897,6 +913,7 @@ impl<G, H, S> ToolSites<G, H, S> {
       stage: RouteStage::Initial,
       last_proven: None,
       l1_fast_auth: false,
+      pending_fast_auth: None,
     }
   }
 
@@ -1198,35 +1215,14 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     Some(proven.clone())
   }
 
-  /// Proves `head`'s credentials once before any repository lookup so malformed or invalid
-  /// credentials never trigger a second parse or lookup. Reuses `self.last_proven` on live
-  /// keep-alive hits with 0 ns synchronous invalidation via `EdgeCache` partition generations.
-  async fn authenticate_before_lookup(&mut self, head: &Head<'_>) -> PreAuth {
-    let raw_auth = match head.field(b"authorization") {
-      Ok(Some(raw)) => raw,
-      Ok(None) => {
-        self.last_proven = None;
-        return PreAuth::Refused(git::Refused::NoCredentials);
-      }
-      Err(_) => {
-        self.last_proven = None;
-        return PreAuth::Refused(git::Refused::MalformedCredentials);
-      }
-    };
-    if let Some(proven) = self.try_keepalive_auth(raw_auth) {
-      return PreAuth::Proven(proven, true);
-    }
-    self.last_proven = None;
-    let credential = match slates_http_edge::credential::credential(head) {
-      Ok(Some(credential)) => credential,
-      Ok(None) | Err(CredentialRefused::UnknownScheme) => {
-        return PreAuth::Refused(git::Refused::NoCredentials);
-      }
-      Err(CredentialRefused::Repeated | CredentialRefused::Malformed) => {
-        return PreAuth::Refused(git::Refused::MalformedCredentials);
-      }
-    };
-    match self.svn.prove_credential_tracked(&credential).await {
+  /// Installs a newly proven tracked credential onto connection-local `self.last_proven` (when
+  /// backed by an edge lease and within `MAX_LINE`) and converts `result` into [`PreAuth`].
+  fn finish_tracked_auth(
+    &mut self,
+    raw_auth: &[u8],
+    result: Result<git::ProvenTracked, git::Unproven>,
+  ) -> PreAuth {
+    match result {
       Ok(tracked) => {
         if let Some(lease) = tracked.lease
           && raw_auth.len() <= slates_http::MAX_LINE
@@ -1242,6 +1238,69 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       }
       Err(unproven) => PreAuth::Refused(git::Refused::Unproven(unproven)),
     }
+  }
+
+  /// Consumes a request-scoped [`PendingFastAuth`] handoff from [`Site::try_prepare_fast`] so
+  /// falling through to [`Site::decide`] never double-counts keep-alive hits or repeats parsing,
+  /// SHA-256 hashing, or `EdgeCache` lookup.
+  async fn authenticate_from_pending(
+    &mut self,
+    raw_auth: &[u8],
+    pending: PendingFastAuth,
+  ) -> Option<PreAuth> {
+    match pending {
+      PendingFastAuth::ProvenFromL1 => self
+        .last_proven
+        .as_ref()
+        .map(|last| PreAuth::Proven(last.proven.clone(), true)),
+      PendingFastAuth::MissedL1 { token_id, bearer } => {
+        self.last_proven = None;
+        let result = daemon_edge::prove_from_record_tracked(token_id, bearer).await;
+        Some(self.finish_tracked_auth(raw_auth, result))
+      }
+      PendingFastAuth::Refused(refused) => {
+        self.last_proven = None;
+        Some(PreAuth::Refused(refused))
+      }
+    }
+  }
+
+  /// Proves `head`'s credentials once before any repository lookup so malformed or invalid
+  /// credentials never trigger a second parse or lookup. Reuses `self.last_proven` on live
+  /// keep-alive hits with 0 ns synchronous invalidation via `EdgeCache` partition generations.
+  async fn authenticate_before_lookup(&mut self, head: &Head<'_>) -> PreAuth {
+    let pending = self.pending_fast_auth.take();
+    let raw_auth = match head.field(b"authorization") {
+      Ok(Some(raw)) => raw,
+      Ok(None) => {
+        self.last_proven = None;
+        return PreAuth::Refused(git::Refused::NoCredentials);
+      }
+      Err(_) => {
+        self.last_proven = None;
+        return PreAuth::Refused(git::Refused::MalformedCredentials);
+      }
+    };
+    if let Some(pending) = pending
+      && let Some(resolved) = self.authenticate_from_pending(raw_auth, pending).await
+    {
+      return resolved;
+    }
+    if let Some(proven) = self.try_keepalive_auth(raw_auth) {
+      return PreAuth::Proven(proven, true);
+    }
+    self.last_proven = None;
+    let credential = match slates_http_edge::credential::credential(head) {
+      Ok(Some(credential)) => credential,
+      Ok(None) | Err(CredentialRefused::UnknownScheme) => {
+        return PreAuth::Refused(git::Refused::NoCredentials);
+      }
+      Err(CredentialRefused::Repeated | CredentialRefused::Malformed) => {
+        return PreAuth::Refused(git::Refused::MalformedCredentials);
+      }
+    };
+    let result = self.svn.prove_credential_tracked(&credential).await;
+    self.finish_tracked_auth(raw_auth, result)
   }
 
   /// Challenges an unauthenticated or invalid-credential request without inspecting the repository
@@ -1557,10 +1616,10 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     }
   }
   /// Resolves credentials synchronously for [`Site::try_prepare_fast`]: reuses connection-local
-  /// `self.last_proven` on keep-alive hits (`Ok(false)`), or probes shard-local `L1_CREDS` on
-  /// fresh connections (`Ok(true)`) and installs `self.last_proven` so subsequent keep-alive
-  /// requests skip base64/SHA-256 too. Returns `None` on any miss, revocation, expiry, or bad
-  /// header so full async [`Site::decide`] handles authoritative verification and exact refusals.
+  /// `self.last_proven` on keep-alive hits (`Some(false)`), or probes `L1_CREDS` + shared
+  /// `EdgeCache` on fresh connections (`Some(true)`) and installs `self.last_proven`. On a miss or
+  /// malformed header, stashes the parsed outcome in `self.pending_fast_auth` so [`Site::decide`]
+  /// skips re-parsing `Authorization`, re-hashing SHA-256, and re-scanning `EdgeCache`.
   fn resolve_fast_auth(&mut self, head: &Head<'_>, raw_auth: &[u8]) -> Option<bool> {
     if self.check_keepalive_auth_ref(raw_auth).is_some() {
       return Some(false);
@@ -1568,10 +1627,21 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
     if !self.l1_fast_auth {
       return None;
     }
-    let proven = fast_auth::prove_from_l1(head, raw_auth)?;
-    self.last_proven = Some(proven);
-    record_cred_l1_hit();
-    Some(true)
+    match fast_auth::probe_l1(head, raw_auth)? {
+      fast_auth::FastAuthProbe::Proven(proven) => {
+        self.last_proven = Some(proven);
+        record_cred_l1_hit();
+        Some(true)
+      }
+      fast_auth::FastAuthProbe::Missed { token_id, bearer } => {
+        self.pending_fast_auth = Some(PendingFastAuth::MissedL1 { token_id, bearer });
+        None
+      }
+      fast_auth::FastAuthProbe::Refused(refused) => {
+        self.pending_fast_auth = Some(PendingFastAuth::Refused(refused));
+        None
+      }
+    }
   }
 }
 
@@ -1584,6 +1654,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
 
   fn set_route_stage(&mut self, stage: RouteStage) {
     self.stage = stage;
+    self.pending_fast_auth = None;
     self.git.set_route_stage(stage);
   }
 
@@ -1592,6 +1663,7 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
     head: &Head<'_>,
     buffered_body: Option<&[u8]>,
   ) -> Option<FastPrepared> {
+    self.pending_fast_auth = None;
     if self.stage != RouteStage::Initial {
       return None;
     }
@@ -1603,13 +1675,17 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
       slates_http::head::Target::Path { query: Some(q), .. } if hg::query_might_have_cmd(q)
     );
     let prepared = if might_be_hg {
-      self
-        .hg
-        .try_prepare_fast_proven(head, buffered_body, proven)?
+      self.hg.try_prepare_fast_proven(head, buffered_body, proven)
     } else {
       self
         .git
-        .try_prepare_fast_proven(head, buffered_body, proven)?
+        .try_prepare_fast_proven(head, buffered_body, proven)
+    };
+    let Some(prepared) = prepared else {
+      if from_req1_l1 {
+        self.pending_fast_auth = Some(PendingFastAuth::ProvenFromL1);
+      }
+      return None;
     };
     if from_req1_l1 {
       record_try_prepare_fast_req1_hit();
@@ -3159,24 +3235,41 @@ impl<S: Site> Parts<S> {
   /// Streams a multi-chunk cleartext fixed-length reply (cached Git pack / Hg bulk bundle) directly
   /// via [`Exchange::reply_into`] (`[head, first_chunk]` in one non-blocking `writev` followed by
   /// direct non-blocking `write_now` slices straight from the borrowed chunk without copying into
-  /// `self.reply`), admitting every chunk via [`Connection::admit_fixed_chunk`] BEFORE writing so
-  /// an over-length chunk aborts cleanly without emitting excess bytes onto a keep-alive stream.
+  /// `self.reply`), reusing `self.reply` as the `WouldBlock` tail buffer across every chunk and
+  /// admitting every chunk via [`Connection::admit_fixed_chunk`] BEFORE writing so an over-length
+  /// chunk aborts cleanly without emitting excess bytes onto a keep-alive stream.
   async fn reply_fixed_chunks(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
     self.reserve_stream_buffers();
     let mut head_written = false;
     let mut used_vectored = false;
     let mut burst_start_ns = now_ns();
+    let mut pending_tail = core::mem::take(&mut self.reply);
+    let mut scratch = Vec::new();
+    let mut early = None;
     loop {
+      pending_tail.clear();
       match self
-        .emit_fixed_chunk_direct(connection, phase, &mut head_written, &mut used_vectored)
+        .emit_fixed_chunk_direct(
+          connection,
+          phase,
+          (&mut head_written, &mut used_vectored),
+          (&mut scratch, &mut pending_tail),
+        )
         .await
       {
         FixedChunkStep::More => pace_fixed_chunks(&mut burst_start_ns).await,
         FixedChunkStep::Done => break,
-        FixedChunkStep::Early(flow) => return flow,
+        FixedChunkStep::Early(flow) => {
+          early = Some(flow);
+          break;
+        }
       }
     }
-    clear_bounded_reply(&mut self.reply);
+    clear_bounded_reply(&mut pending_tail);
+    self.reply = pending_tail;
+    if let Some(flow) = early {
+      return flow;
+    }
     self.service = None;
     if connection.finish_fixed_write() && used_vectored {
       self.count_fixed_writev_reply();
@@ -3185,24 +3278,21 @@ impl<S: Site> Parts<S> {
   }
 
   /// Pulls one chunk via [`Exchange::reply_into`] and writes it synchronously straight from the
-  /// borrowed `&[u8]` slice (`write_vectored_now` / `write_now`), only staging an unwritten tail
-  /// into a temporary buffer and awaiting `Socket::write_future` on `WouldBlock`.
+  /// borrowed `&[u8]` slice (`write_vectored_now` / `write_now`), staging any unwritten tail on
+  /// `WouldBlock` into the caller's reused `pending_tail` buffer (`self.reply`) without per-chunk
+  /// allocation.
   async fn emit_fixed_chunk_direct(
     &mut self,
     connection: &mut Connection,
     phase: Phase,
-    head_written: &mut bool,
-    used_vectored: &mut bool,
+    (head_written, used_vectored): (&mut bool, &mut bool),
+    (scratch, pending_tail): (&mut Vec<u8>, &mut Vec<u8>),
   ) -> FixedChunkStep {
     let started_ns = now_ns();
-    let mut pending_tail = Vec::new();
     let mut direct = DirectChunk::None;
     let more = {
       let Self {
-        socket,
-        service,
-        reply,
-        ..
+        socket, service, ..
       } = self;
       let Some(started) = service.as_mut() else {
         return FixedChunkStep::Early(self.abort_fixed_chunks(
@@ -3215,14 +3305,14 @@ impl<S: Site> Parts<S> {
       let stream = &socket.stream;
       match started
         .exchange
-        .reply_into(reply, gone, |chunk| {
+        .reply_into(scratch, gone, |chunk| {
           direct = try_write_direct_chunk(
             stream,
             connection,
             chunk,
             head_written,
             used_vectored,
-            &mut pending_tail,
+            pending_tail,
           );
         })
         .await
@@ -3239,7 +3329,7 @@ impl<S: Site> Parts<S> {
         phase,
         (direct, more, started_ns),
         head_written,
-        &pending_tail,
+        pending_tail,
       )
       .await
   }
@@ -3656,13 +3746,10 @@ enum Exit {
   Moved(u16),
 }
 
-/// Derived: loopback stream socket buffer target covering four arena regions (two in-flight write
-/// bursts plus two peer-drain bursts) so multi-MiB cached pack and bundle writes avoid mid-slice
-/// `EAGAIN` stalls; probed once against the host kernel's accepted ceiling.
+/// Derived: loopback stream socket send-buffer target covering four arena regions (two in-flight
+/// write bursts plus two peer-drain bursts) so multi-MiB cached pack and bundle writes avoid
+/// mid-slice `EAGAIN` stalls; clamped against the host kernel's boot-probed `SO_SNDBUF` ceiling.
 const LOOPBACK_STREAM_REGIONS: usize = 4;
-/// Derived: binary halving divisor descending from the derived loopback buffer target to the host
-/// kernel's accepted `SO_SNDBUF`/`SO_RCVBUF` ceiling on first stream start.
-const LOOPBACK_SOCKBUF_HALVE: usize = 2;
 
 /// Computes the derived loopback socket buffer target (`large_class_bytes * 4`, floored at `floor`).
 fn loopback_stream_buffer_target(floor: usize) -> usize {
@@ -3673,26 +3760,21 @@ fn loopback_stream_buffer_target(floor: usize) -> usize {
   .unwrap_or(floor)
 }
 
-/// Reserves a multi-MiB kernel send/receive buffer on loopback `stream`, probing the host kernel's
-/// accepted ceiling once per process from `loopback_stream_buffer_target(floor)` down to `floor`.
+/// Raises only the loopback socket's kernel send buffer (`SO_SNDBUF` on BSD/Windows; unlocked
+/// autotuning no-op on Linux) clamped directly against `TcpStream::probed_max_sockbuf_bytes`,
+/// avoiding redundant trial syscalls and receive-buffer waste on send-only HTTP streaming.
 fn reserve_loopback_stream_buffers(stream: &TcpStream, floor: usize) -> bool {
-  static PROBED_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-  if let Some(&cached) = PROBED_BYTES.get() {
-    return stream.reserve_buffers(cached.max(floor)).is_ok();
+  let target = loopback_stream_buffer_target(floor);
+  let ceiling = TcpStream::probed_max_sockbuf_bytes(target);
+  let clamped = if ceiling > 0 {
+    target.min(ceiling).max(floor)
+  } else {
+    floor
+  };
+  if stream.reserve_send_buffer(clamped).is_ok() {
+    return true;
   }
-  let mut candidate = loopback_stream_buffer_target(floor);
-  while candidate >= floor {
-    if stream.reserve_buffers(candidate).is_ok() {
-      let _ = PROBED_BYTES.set(candidate);
-      return true;
-    }
-    if candidate == floor {
-      break;
-    }
-    let next = candidate.checked_div(LOOPBACK_SOCKBUF_HALVE).unwrap_or(0);
-    candidate = if next < floor { floor } else { next };
-  }
-  false
+  clamped > floor && stream.reserve_send_buffer(floor).is_ok()
 }
 
 /// Step result from one turn of [`Parts::emit_fixed_chunk_direct`].

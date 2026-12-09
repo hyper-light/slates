@@ -9883,3 +9883,157 @@ fn w13_7_non_vacuity_and_five_shard_post_push_freshness_parity() {
   );
   daemon.stop();
 }
+
+/// Wave-13 Card 7 R1 Blocker 2 (`EdgeCache` `yielded_repositories.len()` ABA blind spot):
+/// Do: insert a stale deleted repository `R1` into `state.yielded_repositories`, latch
+/// `sync_this_shard_generation_in(state)` with `len == 1`, warm Git repo `R2` into `EdgeCache`,
+/// then trigger `readmission::install_placement` (which prunes `R1` `len: 1->0` and yields `R2`
+/// `len: 0->1`, leaving `len == 1` and `db.next_seq()` unchanged).
+/// Expect: `EdgeCache::partition_gen` MUST advance and a subsequent fresh-connection request-#1
+/// `GET /R2/info/refs?service=git-upload-pack` MUST NOT serve superseded `R2` with `200 OK`.
+#[test]
+fn w13_7_r1_blocker2_edge_cache_yielded_repositories_aba_invalidates() {
+  let daemon = daemon_with_shards(2);
+  let port = daemon.vcs_http_port().expect("2-shard cleartext edge");
+  let git_name = "w13-7-aba-git.git";
+  let owner_part = create_repo_for_daemon(&daemon, git_name, VcsTool::Git);
+  enroll_for_daemon(&daemon, OWNER_TOKEN, OWNER, None);
+
+  let (push_req, _, _) = spread_create(1, 1, Deltas::Star);
+  let git_push = git_receive_pack_post(git_name, &push_req);
+  assert_eq!(fresh_conn_request(port, &git_push).0, 200);
+
+  // Insert stale R1 (not in state.db) and latch SHARD_OBSERVED with len == 1.
+  let r1_stale = slates_db::catalog::RepositoryId { bytes: [0xA1; 16] };
+  let r2_id = crate::daemon::observe_at(&daemon, owner_part, move |state| {
+    let r2 = state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(git_name)
+      .expect("R2 record")
+      .id;
+    state.yielded_repositories.insert(r1_stale);
+    crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+    r2
+  });
+
+  // Warm R2 into EdgeCache + L1_CREDS at the latched generation.
+  let info_req = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\n{}\r\nConnection: close\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  assert_eq!(fresh_conn_request(port, &info_req).0, 200);
+  assert_eq!(fresh_conn_request(port, &info_req).0, 200);
+
+  // Trigger host re-admission on R2's owner partition: prunes R1 (1->0) and yields R2 (0->1),
+  // leaving yielded_repositories.len() == 1 and db.next_seq() unchanged.
+  let (seq_before, seq_after, len_after, r2_yielded, gen_before, gen_after) =
+    crate::daemon::observe_at(&daemon, owner_part, move |state| {
+      let seq_before = state.db.next_seq();
+      let gen_before = crate::vcs_http::git::cache::partition_gen(owner_part);
+      let mut cfg = state.fleet.configuration().clone();
+      cfg.host_epoch = slates_db::register::HostEpoch(cfg.host_epoch.0.saturating_add(1));
+      let members = vec![cfg.owner];
+      crate::readmission::install_placement(state, cfg, &members);
+      crate::vcs_http::git::cache::sync_this_shard_generation_in(state);
+      let seq_after = state.db.next_seq();
+      let len_after = state.yielded_repositories.len();
+      let r2_yielded = state.yielded_repositories.contains(&r2_id);
+      let gen_after = crate::vcs_http::git::cache::partition_gen(owner_part);
+      (
+        seq_before, seq_after, len_after, r2_yielded, gen_before, gen_after,
+      )
+    });
+
+  let (post_yield_status, _, _) = fresh_conn_request(port, &info_req);
+  daemon.stop();
+
+  assert_eq!(
+    seq_after, seq_before,
+    "test precondition: db.next_seq must be unchanged during readmission yield"
+  );
+  assert_eq!(
+    len_after, 1,
+    "test precondition: yielded_repositories.len() must remain 1 (ABA)"
+  );
+  assert!(r2_yielded, "test precondition: R2 must be yielded");
+  assert!(
+    gen_after > gen_before,
+    "EdgeCache partition_gen must advance across yielded_repositories ABA: {gen_before} -> {gen_after}"
+  );
+  assert_ne!(
+    post_yield_status, 200,
+    "fresh-connection try_prepare_fast must NOT serve superseded yielded repo R2 with 200 OK"
+  );
+}
+
+/// Wave-13 Card 7 R1 Blocker 3 (`BulkLease::with_chunk_slice` wired into `HgExchange::reply_into`):
+/// Do: warm a Mercurial repository's `GET ?cmd=stream_out` bulk cache over live HTTP, then issue a
+/// second warm `GET ?cmd=stream_out` on a fresh connection.
+/// Expect: `hg_bulk_cache_hits()` advances, `hg_bulk_direct_stream_bytes()` advances by at least
+/// the reply body length (proving zero-copy `BulkLease::with_chunk_slice` streaming ran in
+/// production), and warm bytes match cold bytes byte-for-byte.
+#[test]
+fn w13_7_r1_blocker3_hg_warm_stream_clone_uses_direct_bulk_lease_slice() {
+  let daemon = daemon_with_shards(2);
+  let port = daemon.vcs_http_port().expect("2-shard cleartext edge");
+  let hg_name = "w13-7-stream-direct-hg";
+  let _owner = create_repo_for_daemon(&daemon, hg_name, VcsTool::Mercurial);
+  enroll_for_daemon(&daemon, OWNER_TOKEN, OWNER, None);
+
+  let made = history_of(&[
+    (
+      "c1",
+      "alpha.txt",
+      b"stream-direct-payload-one\n",
+      None,
+      "default",
+    ),
+    (
+      "c2",
+      "beta.txt",
+      b"stream-direct-payload-two\n",
+      Some(0),
+      "default",
+    ),
+  ]);
+  assert_hg_push_clean(port, hg_name, &history_bundle(&made, &[0, 1]), "Hg push");
+
+  let stream_req = format!(
+    "GET /{hg_name}?cmd=stream_out HTTP/1.1\r\nHost: localhost\r\n\
+     Accept: application/mercurial-0.1\r\n{}\r\nConnection: close\r\n\r\n",
+    owner_bearer()
+  )
+  .into_bytes();
+  let (cold_status, _, cold_body) = fresh_conn_request(port, &stream_req);
+  assert_eq!(cold_status, 200);
+  assert!(
+    !cold_body.is_empty(),
+    "cold stream_out body must be non-empty"
+  );
+
+  let hits_before = crate::vcs_http::hg_cache::hg_bulk_cache_hits();
+  let direct_before = crate::vcs_http::hg_cache::hg_bulk_direct_stream_bytes();
+  let (warm_status, warm_fixed, warm_body) = fresh_conn_request(port, &stream_req);
+  let hits_after = crate::vcs_http::hg_cache::hg_bulk_cache_hits();
+  let direct_after = crate::vcs_http::hg_cache::hg_bulk_direct_stream_bytes();
+  daemon.stop();
+
+  assert_eq!((warm_status, warm_fixed), (200, true));
+  assert_eq!(
+    warm_body, cold_body,
+    "warm direct BulkLease::with_chunk_slice reply must match cold stream_out byte-for-byte"
+  );
+  assert!(
+    hits_after > hits_before,
+    "hg_bulk_cache_hits must advance on warm stream_out: {hits_before} -> {hits_after}"
+  );
+  let expected_min = direct_before.saturating_add(u64::try_from(cold_body.len()).unwrap_or(0));
+  assert!(
+    direct_after >= expected_min,
+    "hg_bulk_direct_stream_bytes must advance via HgExchange::reply_into: {direct_before} -> {direct_after} (expected >= {expected_min})"
+  );
+}

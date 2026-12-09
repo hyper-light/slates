@@ -110,33 +110,73 @@ pub(crate) fn linux_round_trip_in(
 #[cfg(any(test, not(target_os = "linux")))]
 const SOCKBUF_PROBE_STEP: usize = 2;
 
-/// Finds the largest kernel-accepted socket buffer size starting from `initial` (the socket's OS
-/// default) via geometric doubling followed by one midpoint probe between the last accepted power
-/// and the first refused double, bounded by `i32::MAX` (`setsockopt` takes a signed `c_int`).
+/// Refines a bracketed kernel socket buffer ceiling `(lo, hi)` via bounded binary search down to
+/// OS page granularity (`slates_machine::facts::Facts::page_bytes()`).
 #[cfg(any(test, not(target_os = "linux")))]
-fn probe_sockbuf_ceiling(initial: usize, mut try_set: impl FnMut(usize) -> Option<usize>) -> usize {
-  let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
-  let mut best = initial.min(limit);
-  if best == 0 {
-    return 0;
+fn refine_sockbuf_ceiling(
+  mut lo: usize,
+  mut hi: usize,
+  try_set: &mut impl FnMut(usize) -> Option<usize>,
+) -> usize {
+  let page_bytes = usize::try_from(slates_machine::facts::Facts::page_bytes())
+    .unwrap_or(1)
+    .max(1);
+  while hi.saturating_sub(lo) > page_bytes {
+    let half = hi
+      .saturating_sub(lo)
+      .checked_div(SOCKBUF_PROBE_STEP)
+      .unwrap_or(0);
+    if half == 0 {
+      break;
+    }
+    let mid = lo.saturating_add(half);
+    if try_set(mid).is_some_and(|actual| actual >= mid) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
   }
-  while let Some(next) = best.checked_mul(SOCKBUF_PROBE_STEP) {
-    if next > limit {
+  lo
+}
+
+/// Finds the largest kernel-accepted socket buffer size in `[initial, upper_bound]` via geometric
+/// doubling followed by bounded binary search down to OS page granularity, capped by
+/// `upper_bound.min(i32::MAX)` (`setsockopt` takes a signed `c_int`, and Winsock has no small
+/// per-socket ceiling).
+#[cfg(any(test, not(target_os = "linux")))]
+fn probe_sockbuf_ceiling(
+  initial: usize,
+  upper_bound: usize,
+  mut try_set: impl FnMut(usize) -> Option<usize>,
+) -> usize {
+  let limit = upper_bound.min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
+  let mut best = initial.min(limit);
+  if best == 0 || best == limit {
+    return best;
+  }
+  let mut failed = None;
+  while let Some(doubled) = best.checked_mul(SOCKBUF_PROBE_STEP) {
+    let next = doubled.min(limit);
+    if next <= best {
       break;
     }
     match try_set(next) {
-      Some(actual) if actual >= next => best = next,
-      _ => break,
+      Some(actual) if actual >= next => {
+        best = next;
+        if best == limit {
+          return best;
+        }
+      }
+      _ => {
+        failed = Some(next);
+        break;
+      }
     }
   }
-  let half = best.checked_div(SOCKBUF_PROBE_STEP).unwrap_or(0);
-  if let Some(mid) = best.checked_add(half)
-    && mid <= limit
-    && try_set(mid).is_some_and(|actual| actual >= mid)
-  {
-    best = mid;
+  match failed {
+    Some(hi) => refine_sockbuf_ceiling(best, hi, &mut try_set),
+    None => best,
   }
-  best
 }
 
 /// The round trip in the first [`TCP_CONNECTION_INFO_THROUGH_SRTT`] bytes of a macOS `struct tcp_connection_info`:
@@ -817,13 +857,14 @@ mod imp {
     Ok(())
   }
 
-  /// Probes this host's maximum accepted `SO_SNDBUF`/`SO_RCVBUF` size once at boot on an ephemeral
-  /// stream socket (zero `unsafe`, zero magic ceilings), cached for the process lifetime.
+  /// Probes this host's maximum accepted `SO_SNDBUF` size once at boot on an ephemeral stream
+  /// socket (zero `unsafe`, zero magic ceilings), bounded above by `upper_bound` and cached for
+  /// the process lifetime.
   #[cfg(not(target_os = "linux"))]
-  pub(super) fn probed_max_sockbuf_bytes() -> usize {
+  pub(crate) fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
     use rustix::net::sockopt;
     static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CEILING.get_or_init(|| {
+    let probed = *CEILING.get_or_init(|| {
       let Ok(socket) = stream_socket() else {
         return 0;
       };
@@ -831,31 +872,49 @@ mod imp {
       let Ok(send0) = sockopt::socket_send_buffer_size(fd) else {
         return 0;
       };
-      let Ok(recv0) = sockopt::socket_recv_buffer_size(fd) else {
-        return 0;
-      };
-      super::probe_sockbuf_ceiling(send0.min(recv0), |candidate| {
+      super::probe_sockbuf_ceiling(send0, upper_bound, |candidate| {
         sockopt::set_socket_send_buffer_size(fd, candidate).ok()?;
-        sockopt::set_socket_recv_buffer_size(fd, candidate).ok()?;
-        let send = sockopt::socket_send_buffer_size(fd).ok()?;
-        let recv = sockopt::socket_recv_buffer_size(fd).ok()?;
-        Some(send.min(recv))
+        sockopt::socket_send_buffer_size(fd).ok()
       })
-    })
+    });
+    probed.min(upper_bound)
   }
 
-  /// The BSD arm of [`reserve_buffers`]: both buffers set and read back, failing fast without
-  /// redundant kernel calls when `buffer_bytes` exceeds this host's boot-probed ceiling.
+  /// Linux TCP send buffers autotune natively up to `tcp_wmem[2]`, so no manual `SO_SNDBUF`
+  /// ceiling probe is needed.
+  #[cfg(target_os = "linux")]
+  pub(crate) fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
+    upper_bound
+  }
+
+  /// The BSD arm of [`reserve_send_buffer`]: sets only `SO_SNDBUF` and verifies the kernel kept at
+  /// least `buffer_bytes`, skipping receive-buffer allocation for send-only streaming.
+  #[cfg(not(target_os = "linux"))]
+  pub(crate) fn reserve_send_buffer(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
+    use rustix::net::sockopt;
+    let fd = &socket.fd;
+    sockopt::set_socket_send_buffer_size(fd, buffer_bytes)
+      .map_err(|e| refused("setsockopt(SO_SNDBUF)", e))?;
+    let send =
+      sockopt::socket_send_buffer_size(fd).map_err(|e| refused("getsockopt(SO_SNDBUF)", e))?;
+    if send < buffer_bytes {
+      return Err(refused("setsockopt(SO_SNDBUF)", rustix::io::Errno::NOBUFS));
+    }
+    Ok(())
+  }
+
+  /// The Linux arm of [`reserve_send_buffer`]: TCP send buffers autotune natively without locking
+  /// `SO_SNDBUF` at `wmem_max` or touching `SO_RCVLOWAT`.
+  #[cfg(target_os = "linux")]
+  pub(crate) fn reserve_send_buffer(_socket: &Socket, _buffer_bytes: usize) -> Result<(), RtError> {
+    Ok(())
+  }
+
+  /// The BSD arm of [`reserve_buffers`]: asks the kernel directly for both buffers and reads both
+  /// back, refusing `NOBUFS` only when the OS itself kept less than requested.
   #[cfg(not(target_os = "linux"))]
   pub(crate) fn reserve_buffers(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
     use rustix::net::sockopt;
-    let ceiling = probed_max_sockbuf_bytes();
-    if ceiling > 0 && buffer_bytes > ceiling {
-      return Err(refused(
-        "setsockopt(SO_SNDBUF/SO_RCVBUF)",
-        rustix::io::Errno::NOBUFS,
-      ));
-    }
     let fd = &socket.fd;
     sockopt::set_socket_send_buffer_size(fd, buffer_bytes)
       .map_err(|e| refused("setsockopt(SO_SNDBUF)", e))?;
@@ -1745,22 +1804,20 @@ mod imp {
     Ok(Io::Ready(usize::try_from(sent).unwrap_or(0)))
   }
 
-  /// Probes this host's maximum accepted `SO_SNDBUF`/`SO_RCVBUF` size once at boot on an ephemeral
-  /// Winsock stream socket (zero new `unsafe`, zero magic ceilings), cached for the process lifetime.
-  pub(super) fn probed_max_sockbuf_bytes() -> usize {
+  /// Probes this host's maximum accepted `SO_SNDBUF` size once at boot on an ephemeral Winsock
+  /// stream socket (zero new `unsafe`, zero magic ceilings), bounded above by `upper_bound` so
+  /// Winsock never probes up to `i32::MAX`.
+  pub(crate) fn probed_max_sockbuf_bytes(upper_bound: usize) -> usize {
     static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CEILING.get_or_init(|| {
+    let probed = *CEILING.get_or_init(|| {
       let Ok(socket) = stream_socket() else {
         return 0;
       };
       let Ok(send0) = int_option(&socket, SO_SNDBUF, "getsockopt(SO_SNDBUF)") else {
         return 0;
       };
-      let Ok(recv0) = int_option(&socket, SO_RCVBUF, "getsockopt(SO_RCVBUF)") else {
-        return 0;
-      };
-      let initial = usize::try_from(send0.min(recv0)).unwrap_or(0);
-      super::probe_sockbuf_ceiling(initial, |candidate| {
+      let initial = usize::try_from(send0).unwrap_or(0);
+      super::probe_sockbuf_ceiling(initial, upper_bound, |candidate| {
         let value = i32::try_from(candidate).ok()?;
         set_int(
           &socket,
@@ -1770,32 +1827,34 @@ mod imp {
           "setsockopt(SO_SNDBUF)",
         )
         .ok()?;
-        set_int(
-          &socket,
-          SOL_SOCKET,
-          SO_RCVBUF,
-          value,
-          "setsockopt(SO_RCVBUF)",
-        )
-        .ok()?;
-        let send =
-          usize::try_from(int_option(&socket, SO_SNDBUF, "getsockopt(SO_SNDBUF)").ok()?).ok()?;
-        let recv =
-          usize::try_from(int_option(&socket, SO_RCVBUF, "getsockopt(SO_RCVBUF)").ok()?).ok()?;
-        Some(send.min(recv))
+        usize::try_from(int_option(&socket, SO_SNDBUF, "getsockopt(SO_SNDBUF)").ok()?).ok()
       })
-    })
+    });
+    probed.min(upper_bound)
+  }
+
+  /// Sets only `SO_SNDBUF` to `buffer_bytes` and reads it back, refused where Windows kept less.
+  pub(crate) fn reserve_send_buffer(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
+    let value = i32::try_from(buffer_bytes).unwrap_or(i32::MAX);
+    set_int(
+      socket,
+      SOL_SOCKET,
+      SO_SNDBUF,
+      value,
+      "setsockopt(SO_SNDBUF)",
+    )?;
+    let send = int_option(socket, SO_SNDBUF, "getsockopt(SO_SNDBUF)")?;
+    if send < value {
+      return Err(RtError::DriverRefused {
+        call: "setsockopt(SO_SNDBUF)",
+        code: Some(WSAENOBUFS),
+      });
+    }
+    Ok(())
   }
 
   /// Both buffers set to `buffer_bytes` and read back, refused where Windows kept less, as on the BSDs.
   pub(crate) fn reserve_buffers(socket: &Socket, buffer_bytes: usize) -> Result<(), RtError> {
-    let ceiling = probed_max_sockbuf_bytes();
-    if ceiling > 0 && buffer_bytes > ceiling {
-      return Err(RtError::DriverRefused {
-        call: "setsockopt(SO_SNDBUF/SO_RCVBUF)",
-        code: Some(WSAENOBUFS),
-      });
-    }
     let value = i32::try_from(buffer_bytes).unwrap_or(i32::MAX);
     set_int(
       socket,
@@ -2063,9 +2122,10 @@ pub(crate) use imp::as_fd;
 pub(crate) use imp::{OwnedDatagram, OwnedStream, Socket};
 pub(crate) use imp::{
   accept, adopt_listener, adopt_stream, broken_pipe, bytes_handed, clone_listener, connect,
-  connected, discard, established, into_owned, invalid, listen, make_sends_whole, peek, read,
-  reserve_buffers, round_trip, set_nodelay, set_reuseport, shutdown, shutdown_write, stream_socket,
-  want_bytes, would_block, write, write_vectored,
+  connected, discard, established, into_owned, invalid, listen, make_sends_whole, peek,
+  probed_max_sockbuf_bytes, read, reserve_buffers, reserve_send_buffer, round_trip, set_nodelay,
+  set_reuseport, shutdown, shutdown_write, stream_socket, want_bytes, would_block, write,
+  write_vectored,
 };
 pub(crate) use imp::{
   adopt, bind, dgram_socket, local_addr, recv_buffer_bytes, recv_from, send_to,
@@ -2263,34 +2323,74 @@ mod sockbuf_tests {
   /// ungrowable `0`-byte initial socket. Expect exact ceiling discovery (`6 MiB`, `256 KiB`, `0`).
   #[test]
   fn probe_sockbuf_ceiling_discovers_power_and_midpoint_bounds() {
+    let eight_mib = 8 * 1024 * 1024;
     let six_mib = 6 * 1024 * 1024;
-    let found_six = probe_sockbuf_ceiling(128 * 1024, |n| (n <= six_mib).then_some(n));
+    let found_six = probe_sockbuf_ceiling(128 * 1024, eight_mib, |n| (n <= six_mib).then_some(n));
     assert_eq!(found_six, six_mib);
 
     let quarter_mib = 256 * 1024;
-    let found_quarter = probe_sockbuf_ceiling(128 * 1024, |n| (n <= quarter_mib).then_some(n));
+    let found_quarter =
+      probe_sockbuf_ceiling(128 * 1024, eight_mib, |n| (n <= quarter_mib).then_some(n));
     assert_eq!(found_quarter, quarter_mib);
 
-    assert_eq!(probe_sockbuf_ceiling(0, Some), 0);
+    assert_eq!(probe_sockbuf_ceiling(0, eight_mib, Some), 0);
   }
 
-  /// Wave-13 Card 2 (live BSD/macOS kernel ceiling): do call `reserve_buffers` at a multi-MiB
-  /// probed ceiling and past `ceiling + 1` on a real loopback stream socket. Expect `Ok` up to
-  /// the probed ceiling (`>= 1 MiB` on macOS loopback) and `Err` past it.
+  /// Wave-13 Card 2 (live BSD/macOS kernel ceiling): do call `reserve_send_buffer` and
+  /// `reserve_buffers` at the probed ceiling and past `ceiling * 2` on a real loopback stream
+  /// socket. Expect `Ok` up to the probed ceiling (`>= 256 KiB` on macOS loopback) and `Err` past
+  /// it.
   #[cfg(all(unix, not(target_os = "linux")))]
   #[test]
   fn reserve_buffers_accepts_probed_ceiling_and_refuses_above() {
     let socket = super::stream_socket().expect("stream socket");
-    let ceiling = super::imp::probed_max_sockbuf_bytes();
+    let ceiling = super::probed_max_sockbuf_bytes(16 * 1024 * 1024);
     assert!(
       ceiling >= 256 * 1024,
       "expected probed kernel sockbuf ceiling >= 256 KiB, got {ceiling}"
     );
+    super::reserve_send_buffer(&socket, ceiling).expect("reserve send buffer at probed ceiling");
     super::reserve_buffers(&socket, ceiling).expect("reserve at probed ceiling");
     let over = ceiling.saturating_add(ceiling);
     assert!(
       super::reserve_buffers(&socket, over).is_err(),
       "expected refusal above probed ceiling {ceiling} (asked {over})"
     );
+  }
+
+  /// Wave-13 Card 7 R1 Blocker 5: do test that `probe_sockbuf_ceiling` converges within one OS
+  /// page of a realistic non-power-of-two BSD ceiling (`7_456_540` B), caps cleanly at an 8 MiB
+  /// caller upper bound (never probing up to 1.5 GiB on Windows), and on macOS `reserve_buffers`
+  /// accepts a valid `7_000_000`-byte kernel buffer without a false `ENOBUFS`.
+  #[test]
+  fn w13_7_r1_blocker5_reserve_buffers_and_sockbuf_probe_ceiling() {
+    let page = usize::try_from(slates_machine::facts::Facts::page_bytes())
+      .unwrap_or(1)
+      .max(1);
+    let macos_real_ceiling = 7_456_540usize;
+    let eight_mib = 8 * 1024 * 1024;
+    let refined = probe_sockbuf_ceiling(131_072, eight_mib, |n| {
+      (n <= macos_real_ceiling).then_some(n)
+    });
+    assert!(
+      refined <= macos_real_ceiling && macos_real_ceiling.saturating_sub(refined) <= page,
+      "expected refined ceiling within one page ({page} B) of {macos_real_ceiling}, got {refined}"
+    );
+    let capped = probe_sockbuf_ceiling(65_536, eight_mib, Some);
+    assert_eq!(
+      capped, eight_mib,
+      "unbounded probe must cap cleanly at {eight_mib}, got {capped}"
+    );
+  }
+
+  /// Wave-13 Card 7 R1 Blocker 5 (macOS false `ENOBUFS` check): do call `reserve_buffers` at
+  /// `7_000_000` bytes on a real macOS loopback socket (valid under default 8 MiB `maxsockbuf`).
+  /// Expect: `Ok(())` without false `ENOBUFS` rejection.
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn w13_7_r1_blocker5_macos_reserve_buffers_accepts_7mb() {
+    let socket = super::stream_socket().expect("stream socket");
+    super::reserve_buffers(&socket, 7_000_000)
+      .expect("macOS reserve_buffers(7_000_000) must succeed without false ENOBUFS");
   }
 }

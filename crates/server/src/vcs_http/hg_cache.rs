@@ -79,6 +79,10 @@ pub(crate) const HG_BULK_CACHE_DEDUP_SKIPPED: &str = "vcs_http.hg_bulk_cache_ded
 /// push advanced `REPO_EPOCHS` (non-vacuity, Wave-13 Card 7).
 /// Format: a counter name in the status report.
 pub(crate) const HG_CAPABILITIES_POST_PUSH_HITS: &str = "vcs_http.hg_capabilities_post_push_hits";
+/// Counter: warm Hg bulk clone bytes streamed directly from slab slices via
+/// `BulkLease::with_chunk_slice` without copying into `Parts::reply` (non-vacuity).
+/// Format: a counter name in the status report.
+pub(crate) const HG_BULK_DIRECT_STREAM_BYTES: &str = "vcs_http.hg_bulk_direct_stream_bytes";
 
 /// Derived: one cache-line-padded generation slot per supported runtime shard partition
 /// (`slates_rt::registry::MAX_SHARDS`, 1024 × 128 B = 128 KiB static BSS fitting inside one L2
@@ -147,6 +151,7 @@ struct ShardCounters {
   bulk_refused: AtomicU64,
   bulk_dedup_skipped: AtomicU64,
   capabilities_post_push_hits: AtomicU64,
+  bulk_direct_stream_bytes: AtomicU64,
 }
 
 impl ShardCounters {
@@ -160,6 +165,7 @@ impl ShardCounters {
       bulk_refused: AtomicU64::new(0),
       bulk_dedup_skipped: AtomicU64::new(0),
       capabilities_post_push_hits: AtomicU64::new(0),
+      bulk_direct_stream_bytes: AtomicU64::new(0),
     }
   }
 }
@@ -303,11 +309,12 @@ fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool 
   if has_secret {
     return false;
   }
+  let live_policy_epoch = current_policy_epoch(id);
   HG_SMALL_CACHE.with(|cell| {
     let Ok(cache) = cell.try_borrow() else {
       return false;
     };
-    cache.capabilities_match_live(id, repo.policy.version)
+    cache.capabilities_match_live(id, repo.policy.version, live_policy_epoch)
   })
 }
 
@@ -539,6 +546,35 @@ pub(crate) fn hg_capabilities_post_push_hits() -> u64 {
   COUNTERS
     .iter()
     .map(|slot| slot.capabilities_post_push_hits.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Records `bytes` streamed directly from a leased bulk slab slice without copying into
+/// `Parts::reply` (per-shard atomic only; caller flushes `ShardState` once on stream completion).
+pub(crate) fn record_bulk_direct_stream_bytes(bytes: u64) {
+  if bytes > 0
+    && let Some(slot) = COUNTERS.get(counter_slot())
+  {
+    slot
+      .bulk_direct_stream_bytes
+      .fetch_add(bytes, Ordering::Relaxed);
+  }
+}
+
+/// Flushes accumulated direct-streamed bulk bytes to `ShardState` once per completed stream.
+pub(crate) fn flush_bulk_direct_stream_bytes(bytes: u64) {
+  if bytes > 0 {
+    let _ = crate::state::with_state(|state| state.count(HG_BULK_DIRECT_STREAM_BYTES, bytes));
+  }
+}
+
+/// Total warm Hg bulk bytes streamed directly via `BulkLease::with_chunk_slice` across all shards
+/// (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn hg_bulk_direct_stream_bytes() -> u64 {
+  COUNTERS
+    .iter()
+    .map(|slot| slot.bulk_direct_stream_bytes.load(Ordering::Relaxed))
     .fold(0, u64::saturating_add)
 }
 
@@ -1086,10 +1122,18 @@ impl ShardSmallCache {
     }
   }
 
-  /// Returns `true` when every locally cached `WireCmd::Capabilities` entry for `repo_id` matches
-  /// `live_policy_version` and already advertises `streamreqs` (validating that a secret-free
-  /// revlog push leaves `capabilities` wire bytes identical).
-  fn capabilities_match_live(&self, repo_id: RepositoryId, live_policy_version: u64) -> bool {
+  /// Returns `true` only when this owner shard's local cache holds at least one live
+  /// `WireCmd::Capabilities` entry for `repo_id` and every such entry matches `live_policy_epoch`,
+  /// `live_policy_version`, and already advertises `streamreqs`. Fails closed (`false`) when 0
+  /// local `Capabilities` entries exist so stale entries in `SHARED_SMALL` or off-owner shards can
+  /// never survive a secret-phase or policy transition after local LRU eviction.
+  fn capabilities_match_live(
+    &self,
+    repo_id: RepositoryId,
+    live_policy_version: u64,
+    live_policy_epoch: u64,
+  ) -> bool {
+    let mut saw_caps = false;
     for &(_, slot) in self.by_repo.range((repo_id, 0)..=(repo_id, usize::MAX)) {
       let Some(node) = self.nodes.get(slot).and_then(Option::as_ref) else {
         continue;
@@ -1097,16 +1141,20 @@ impl ShardSmallCache {
       if node.key.cmd != WireCmd::Capabilities {
         continue;
       }
+      saw_caps = true;
       let has_streamreqs = node
         .entry
         .body
         .windows(CAP_STREAMREQS_TOKEN.len())
         .any(|window| window == CAP_STREAMREQS_TOKEN);
-      if node.entry.policy_version != live_policy_version || !has_streamreqs {
+      if node.entry.epoch != live_policy_epoch
+        || node.entry.policy_version != live_policy_version
+        || !has_streamreqs
+      {
         return false;
       }
     }
-    true
+    saw_caps
   }
 
   /// Effective byte cap after applying any test override.
@@ -5782,5 +5830,77 @@ mod tests {
     );
     drop(lease);
     clear_local_for_test();
+  }
+
+  /// Wave-13 Card 7 R1 Blocker 1 (Hg `POLICY_EPOCHS` invalidation bypass):
+  /// Do: publish a `WireCmd::Capabilities` entry WITHOUT `streamreqs` (simulating a pre-publication
+  /// secret-phase capabilities response) into `SHARED_SMALL`, evict it from the owner shard's local
+  /// `HG_SMALL_CACHE` so owner L1 has 0 `Capabilities` entries, verify the repo has zero secret
+  /// roots, then call `invalidate_repo(repo_id)`.
+  /// Expect: `current_policy_epoch(repo_id)` MUST advance (fail-closed when owner L1 lacks a live
+  /// matching `Capabilities` entry) and `lookup_small(&cap_key)` MUST return `None`.
+  #[test]
+  fn w13_7_r1_blocker1_hg_policy_epoch_invalidates_when_owner_l1_has_no_caps() {
+    let (daemon, _port, name) = start_daemon();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let repo_name = name.clone();
+    crate::daemon::observe_at(&daemon, REPO_PARTITION, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository_named(&repo_name)
+        .expect("hg repo")
+        .clone();
+      let repo_id = record.id;
+      let namespace = super::daemon_namespace(state);
+      let small_cap = super::small_cache_cap_bytes(state);
+      let max_shared = super::SHARED_SLOT_BYTES;
+      let task = slates_rt::futures::spawn(async move {
+        let cap_key = WireKey {
+          namespace,
+          repo_name: repo_name.clone(),
+          cmd: WireCmd::Capabilities,
+          args: Vec::new(),
+        };
+        let stale_caps_body =
+          b"lookup changegroupsubset branchmap pushkey known getbundle unbundle=HG10GZ".to_vec();
+        let entry = SmallEntry::new(
+          &cap_key,
+          repo_id,
+          current_epoch(repo_id),
+          record,
+          slates_hg::http::MEDIA_TYPE_V1,
+          stale_caps_body,
+        );
+        publish_small(cap_key.clone(), entry, small_cap, max_shared);
+        // Evict owner's local HG_SMALL_CACHE so owner L1 has 0 Capabilities entries while
+        // SHARED_SMALL still holds the stale entry without `streamreqs`.
+        clear_local_for_test();
+        assert!(
+          lookup_small(&cap_key).is_some(),
+          "precondition: stale Capabilities entry must be live in SHARED_SMALL"
+        );
+        clear_local_for_test();
+        let policy_before = super::current_policy_epoch(repo_id);
+        invalidate_repo(repo_id);
+        let policy_after = super::current_policy_epoch(repo_id);
+        let lookup_after = lookup_small(&cap_key);
+        let _ = tx.send((policy_before, policy_after, lookup_after.is_some()));
+      })
+      .expect("spawn blocker1 probe");
+      let _ = slates_rt::futures::detach(task);
+    });
+    let (policy_before, policy_after, stale_still_live) =
+      rx.recv_timeout(IO_TIMEOUT).expect("blocker1 probe result");
+    daemon.stop();
+    assert!(
+      policy_after > policy_before,
+      "POLICY_EPOCHS must advance when owner L1 has 0 Capabilities entries: {policy_before} -> {policy_after}"
+    );
+    assert!(
+      !stale_still_live,
+      "stale Capabilities entry in SHARED_SMALL must be invalidated (lookup_small must return None)"
+    );
   }
 }
