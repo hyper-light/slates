@@ -52,6 +52,10 @@ pub struct Reader {
   queued: Option<Record>,
   /// The refusal that ended the stream; every later call answers it again.
   refused: Option<DumpError>,
+  /// Opt-in deferred-digest raw-text framing mode (default `false`): skips inline whole-text
+  /// MD5/SHA-1 hashing and svndiff window decoding so the caller frames raw text/delta bytes and
+  /// validates them in parallel against the header's declared expectations.
+  defer_digests: bool,
 }
 
 /// Where the reader stands.
@@ -161,6 +165,21 @@ enum Fold {
 impl Reader {
   /// A reader that has read nothing, within `admission`.
   pub fn new(admission: Admission) -> Self {
+    Self::with_mode(admission, false)
+  }
+
+  /// A reader within `admission` in opt-in deferred-digest raw-text framing mode: emits both whole
+  /// texts and delta sections as raw [`Event::Text`] pieces followed by [`Event::TextEnd`] without
+  /// computing inline MD5/SHA-1 digests or decoding svndiff windows. Every header, property,
+  /// truncation, and admission check still runs, and each [`Event::Node`] carries the stream's
+  /// declared `Text-content-md5`, `Text-content-sha1`, `Text-delta-base-*`, and
+  /// `Text-copy-source-*` expectations for the caller to verify strictly before admission.
+  pub fn with_deferred_digests(admission: Admission) -> Self {
+    Self::with_mode(admission, true)
+  }
+
+  /// A reader within `admission` with deferred-digest raw-text framing set to `defer_digests`.
+  fn with_mode(admission: Admission, defer_digests: bool) -> Self {
     Self {
       admission,
       format: None,
@@ -170,6 +189,7 @@ impl Reader {
       held_delete: None,
       queued: None,
       refused: None,
+      defer_digests,
     }
   }
 
@@ -414,7 +434,7 @@ impl Reader {
         deletions: section.delta,
         after,
       }),
-      None => text_or_rest(after)?,
+      None => text_or_rest(after, self.defer_digests)?,
     };
     Ok(Step::Event(Event::Node(header)))
   }
@@ -438,7 +458,7 @@ impl Reader {
       }
       Entry::End => {
         cursor.consume(PROPS_END_LINE.len());
-        self.state = text_or_rest(section.after)?;
+        self.state = text_or_rest(section.after, self.defer_digests)?;
         Ok(Step::Event(Event::PropertiesEnd))
       }
       Entry::Read { property, length } => {
@@ -522,9 +542,10 @@ impl Reader {
 }
 
 impl WholeText {
-  /// A whole text of `text`'s section, with `rest` bytes of its content block after it.
-  fn new(text: TextSection, rest: u64) -> Result<Self, DumpError> {
-    let digests = if checks_anything(text.md5, text.sha1) {
+  /// A whole text of `text`'s section, with `rest` bytes of its content block after it. When
+  /// `defer_digests` is set, MD5/SHA-1 hashing is skipped for the caller to run off-shard.
+  fn new(text: TextSection, rest: u64, defer_digests: bool) -> Result<Self, DumpError> {
+    let digests = if !defer_digests && checks_anything(text.md5, text.sha1) {
       Some(Digests::new()?)
     } else {
       None
@@ -548,14 +569,14 @@ impl WholeText {
 }
 
 /// The state that reads what follows a record's property section, or its header when it has none.
-fn text_or_rest(after: After) -> Result<State, DumpError> {
+fn text_or_rest(after: After, defer_digests: bool) -> Result<State, DumpError> {
   Ok(match after.text {
-    Some(text) if text.delta.is_some() => State::Delta(Box::new(DeltaText {
+    Some(text) if text.delta.is_some() && !defer_digests => State::Delta(Box::new(DeltaText {
       left: text.length,
       decoder: Decoder::new(),
       rest: after.rest,
     })),
-    Some(text) => State::Text(Box::new(WholeText::new(text, after.rest)?)),
+    Some(text) => State::Text(Box::new(WholeText::new(text, after.rest, defer_digests)?)),
     None => rest_or_gap(after.rest),
   })
 }
@@ -766,4 +787,118 @@ fn check_name(name: &[u8]) -> Result<(), DumpError> {
 /// A property section's refusal.
 fn property_fault(fault: PropertyFault) -> DumpError {
   DumpError::Property { fault }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+  use super::*;
+
+  /// Shape: generous buffer admission for small synthetic test dumps.
+  const TEST_ADMISSION: Admission = Admission {
+    buffer_bytes: 1 << 20,
+  };
+
+  /// Drains all events from `reader` over `stream` in one pass, returning node headers and raw text
+  /// slices or the first error.
+  fn drain(
+    reader: &mut Reader,
+    stream: &[u8],
+  ) -> Result<(Vec<NodeHeader>, Vec<Vec<u8>>), DumpError> {
+    let mut offset = 0usize;
+    let mut nodes = Vec::new();
+    let mut texts = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    loop {
+      let rest = stream.get(offset..).unwrap_or_default();
+      match reader.read(rest, true)? {
+        Read::Event { event, consumed } => {
+          match event {
+            Event::Node(header) => {
+              if header.text.is_some() {
+                current = Some(Vec::new());
+              }
+              nodes.push(header);
+            }
+            Event::Text(piece) => {
+              if let Some(buf) = current.as_mut() {
+                buf.extend_from_slice(piece);
+              }
+            }
+            Event::TextEnd => {
+              if let Some(buf) = current.take() {
+                texts.push(buf);
+              }
+            }
+            Event::Format(_)
+            | Event::Uuid(_)
+            | Event::Revision(_)
+            | Event::Property(_)
+            | Event::PropertiesEnd
+            | Event::Delta(_)
+            | Event::Window(_) => {}
+          }
+          offset = offset.saturating_add(consumed);
+        }
+        Read::NeedMore { .. } => return Err(DumpError::Truncated),
+        Read::End => return Ok((nodes, texts)),
+      }
+    }
+  }
+
+  /// W13.2-D1: Do: read a dump with a wrong `Text-content-md5` using default `Reader::new` and
+  /// opt-in `Reader::with_deferred_digests`. Expect: default `Reader::new` refuses with
+  /// `DumpError::ChecksumMismatch`, while `Reader::with_deferred_digests` frames the raw text bytes
+  /// and delivers the declared MD5/SHA-1 expectations on `Event::Node`.
+  #[test]
+  fn deferred_mode_frames_raw_text_while_default_validates_inline() {
+    let dump = b"SVN-fs-dump-format-version: 2\n\n\
+Revision-number: 1\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n\
+Node-path: a.txt\nNode-kind: file\nNode-action: add\n\
+Text-content-length: 5\n\
+Text-content-md5: 11111111111111111111111111111111\n\
+Text-content-sha1: 2222222222222222222222222222222222222222\n\
+Content-length: 5\n\nhello\n\n";
+
+    let default_err = drain(&mut Reader::new(TEST_ADMISSION), dump).unwrap_err();
+    assert!(matches!(default_err, DumpError::ChecksumMismatch { .. }));
+
+    let (nodes, texts) = drain(&mut Reader::with_deferred_digests(TEST_ADMISSION), dump)
+      .expect("deferred mode frames raw text without inline hashing");
+    assert_eq!(nodes.len(), 1);
+    let section = nodes[0].text.expect("text section");
+    assert_eq!(section.md5, Some([0x11; 16]));
+    assert_eq!(section.sha1, Some([0x22; 20]));
+    assert_eq!(texts, vec![b"hello".to_vec()]);
+  }
+
+  /// W13.2-D1: Do: read a format-3 dump with `Text-delta: true` in deferred mode. Expect: raw
+  /// svndiff payload bytes are emitted verbatim as `Event::Text` + `Event::TextEnd` without inline
+  /// svndiff decoding, while truncation is still refused.
+  #[test]
+  fn deferred_mode_frames_raw_delta_bytes_and_refuses_truncation() {
+    let raw_delta = b"SVN\0\x00\x00\x05\x02\x05\x85hello";
+    let mut dump = format!(
+      "SVN-fs-dump-format-version: 3\n\n\
+Revision-number: 1\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n\
+Node-path: d.txt\nNode-kind: file\nNode-action: add\n\
+Text-delta: true\nText-content-length: {}\nContent-length: {}\n\n",
+      raw_delta.len(),
+      raw_delta.len()
+    )
+    .into_bytes();
+    dump.extend_from_slice(raw_delta);
+    dump.extend_from_slice(b"\n\n");
+
+    let (nodes, texts) = drain(&mut Reader::with_deferred_digests(TEST_ADMISSION), &dump)
+      .expect("deferred mode frames raw delta bytes");
+    assert_eq!(nodes.len(), 1);
+    assert!(nodes[0].text.expect("delta section").delta.is_some());
+    assert_eq!(texts, vec![raw_delta.to_vec()]);
+
+    let cut = &dump[..dump.len() - 5];
+    assert_eq!(
+      drain(&mut Reader::with_deferred_digests(TEST_ADMISSION), cut),
+      Err(DumpError::Truncated)
+    );
+  }
 }

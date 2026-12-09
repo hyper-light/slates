@@ -848,6 +848,18 @@ impl ImportBatch {
     &self.staged
   }
 
+  /// Moves the staged works out without cloning for two-stage parallel preparation
+  /// (`Staging::prepared`, W13.2-D1); restored in exact order by [`Self::restore_staged_works`].
+  pub(crate) fn take_staged_works(&mut self) -> Vec<Staged> {
+    std::mem::take(&mut self.staged)
+  }
+
+  /// Restores staged works previously moved out by [`Self::take_staged_works`] before
+  /// [`Self::commit`].
+  pub(crate) fn restore_staged_works(&mut self, staged: Vec<Staged>) {
+    self.staged = staged;
+  }
+
   /// The batch's green.
   pub(crate) fn green(&self) -> DbVolumeId {
     self.green

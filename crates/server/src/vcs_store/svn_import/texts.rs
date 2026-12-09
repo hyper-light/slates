@@ -20,8 +20,263 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use slates_svn::commit::drive::{StagedText, TextRefused, TextSink};
+use slates_svn::dump::{Digest, Digests, DumpError, Md5, Sha1, check_text};
 use slates_svn::index::ContentIdentity;
+use slates_svn::svndiff::{Decoded, Decoder, SvndiffError, apply as apply_svndiff};
+use slates_vcs::content::{HashedSubtree, HashedWindows};
 use slates_vcs::{ContentId, ContentRefused, ContentStore, Writing};
+
+/// Pre-hashed text bytes verified off-shard on [`crate::bulk_pool`] before insertion into
+/// [`ContentStore`] via [`ContentStore::put_object_hashed_windows`].
+#[derive(Clone, Debug)]
+pub(crate) enum PreHashedData {
+  /// An empty (0-byte) text with its plain BLAKE3 identity.
+  Empty(ContentIdentity),
+  /// A non-empty text with pre-computed whole-object and per-window BLAKE3 identities.
+  Windows(HashedWindows),
+}
+
+impl PreHashedData {
+  /// The plain BLAKE3 whole-object identity of the text.
+  pub(crate) fn identity(&self) -> ContentIdentity {
+    match self {
+      Self::Empty(id) => *id,
+      Self::Windows(hw) => hw.identity().0,
+    }
+  }
+
+  /// Byte length of the text.
+  pub(crate) fn len(&self) -> u64 {
+    match self {
+      Self::Empty(_) => 0,
+      Self::Windows(hw) => u64::try_from(hw.len()).unwrap_or(u64::MAX),
+    }
+  }
+
+  /// Clones the raw text bytes when a downstream topological wave applies an `svndiff` delta
+  /// against this text as its base.
+  pub(crate) fn clone_bytes(&self) -> Vec<u8> {
+    match self {
+      Self::Empty(_) => Vec::new(),
+      Self::Windows(hw) => hw.clone().into_bytes(),
+    }
+  }
+}
+
+/// Result of off-shard single-pass hashing (and optional `svndiff` decoding/application) for one
+/// framed text slot.
+#[derive(Debug)]
+pub(crate) enum TextOutcome {
+  /// Verified and pre-hashed, ready for direct [`ContentStore::put_object_hashed_windows`] and
+  /// [`slates_svn::migration::Importer::admit_verified_text`].
+  Ready {
+    data: PreHashedData,
+    md5: Md5,
+    sha1: Sha1,
+    size: u64,
+  },
+  /// Skipped (already-committed resumed revision) whose whole-text checksum or delta syntax passed.
+  SkippedOk,
+  /// Whole-text checksum mismatch or `svndiff` decode/admission refusal (`MigrationRefusal::Stream`).
+  StreamError(DumpError),
+  /// `svndiff` application refusal (`MigrationRefusal::Delta`).
+  DeltaError(SvndiffError),
+  /// Resulting delta text checksum mismatch (`MigrationRefusal::ChecksumMismatch`).
+  DeltaChecksumMismatch { expected: Digest, actual: Digest },
+  /// Statically unresolvable delta base: replay raw delta bytes through `Importer`'s streaming path.
+  Fallback(Vec<u8>),
+  /// Downstream dependent of a predecessor slot that failed; never reached in stream order.
+  SkippedAfterError,
+}
+
+impl TextOutcome {
+  /// Heap bytes retained by this outcome while queued for replay, charged to shard retention.
+  pub(crate) fn retained_bytes(&self) -> u64 {
+    match self {
+      Self::Ready { data, .. } => data.len(),
+      Self::Fallback(raw) => u64::try_from(raw.len()).unwrap_or(u64::MAX),
+      Self::SkippedOk
+      | Self::StreamError(_)
+      | Self::DeltaError(_)
+      | Self::DeltaChecksumMismatch { .. }
+      | Self::SkippedAfterError => 0,
+    }
+  }
+}
+
+/// Computes MD5, SHA-1, and `HashedWindows` (per-window + whole-object BLAKE3 via safe
+/// `blake3::hazmat`) for a whole text on a helper worker, strictly checking declared expectations
+/// before producing [`TextOutcome::Ready`].
+pub(crate) fn hash_whole_text(
+  raw: Vec<u8>,
+  expected: (Option<Md5>, Option<Sha1>),
+  window: usize,
+  skipped: bool,
+) -> TextOutcome {
+  let (md5, sha1) = match digest_slice(&raw) {
+    Ok(digests) => digests,
+    Err(err) => return TextOutcome::StreamError(err),
+  };
+  if let Err(err) = check_text(expected.0, expected.1, (md5, sha1)) {
+    return TextOutcome::StreamError(err);
+  }
+  if skipped {
+    return TextOutcome::SkippedOk;
+  }
+  let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+  let Some(data) = prehash_bytes(raw, window) else {
+    return TextOutcome::StreamError(DumpError::DigestFailed);
+  };
+  TextOutcome::Ready {
+    data,
+    md5,
+    sha1,
+    size,
+  }
+}
+
+/// Decodes raw `svndiff` bytes, applies windows against `base` (unless `skipped`), computes MD5,
+/// SHA-1, and `HashedWindows` in one worker job, and checks declared result expectations.
+pub(crate) fn apply_and_hash_delta(
+  raw_delta: Vec<u8>,
+  base: &[u8],
+  expected: (Option<Md5>, Option<Sha1>),
+  (window, admission): (usize, usize),
+  skipped: bool,
+) -> TextOutcome {
+  let (target, digests) = match run_svndiff(&raw_delta, base, admission, skipped) {
+    Ok(result) => result,
+    Err(outcome) => return outcome,
+  };
+  if skipped {
+    return TextOutcome::SkippedOk;
+  }
+  let (md5, sha1) = match digests.finish() {
+    Ok(finished) => finished,
+    Err(err) => return TextOutcome::StreamError(err),
+  };
+  if let Err(err) = check_text(expected.0, expected.1, (md5, sha1)) {
+    return match err {
+      DumpError::ChecksumMismatch { expected, actual } => {
+        TextOutcome::DeltaChecksumMismatch { expected, actual }
+      }
+      other => TextOutcome::StreamError(other),
+    };
+  }
+  let size = u64::try_from(target.len()).unwrap_or(u64::MAX);
+  let Some(data) = prehash_bytes(target, window) else {
+    return TextOutcome::StreamError(DumpError::DigestFailed);
+  };
+  TextOutcome::Ready {
+    data,
+    md5,
+    sha1,
+    size,
+  }
+}
+
+/// Decodes `raw_delta` with `svndiff::Decoder` under `admission` and applies windows onto `base`
+/// while feeding a running [`Digests`] context when `!skipped`.
+fn run_svndiff(
+  raw_delta: &[u8],
+  base: &[u8],
+  admission: usize,
+  skipped: bool,
+) -> Result<(Vec<u8>, Digests), TextOutcome> {
+  let mut decoder = Decoder::new();
+  let mut digests = Digests::new().map_err(TextOutcome::StreamError)?;
+  let mut target = Vec::new();
+  let mut win_buf = Vec::new();
+  let mut offset = 0usize;
+  while offset < raw_delta.len() {
+    let rest = raw_delta.get(offset..).unwrap_or_default();
+    let consumed = decode_one_svndiff(
+      &mut decoder,
+      rest,
+      admission,
+      (base, skipped),
+      (&mut win_buf, &mut target, &mut digests),
+    )?;
+    offset = offset.saturating_add(consumed);
+  }
+  decoder
+    .finish(&[])
+    .map_err(|err| TextOutcome::StreamError(DumpError::Svndiff(err)))?;
+  Ok((target, digests))
+}
+
+/// Decodes and (when `!skipped`) applies one svndiff header or window from `rest`.
+fn decode_one_svndiff(
+  decoder: &mut Decoder,
+  rest: &[u8],
+  admission: usize,
+  (base, skipped): (&[u8], bool),
+  (win_buf, target, digests): (&mut Vec<u8>, &mut Vec<u8>, &mut Digests),
+) -> Result<usize, TextOutcome> {
+  match decoder
+    .decode(rest)
+    .map_err(|err| TextOutcome::StreamError(DumpError::Svndiff(err)))?
+  {
+    Decoded::Header { consumed, .. } => {
+      check_svndiff_admission(consumed, admission)?;
+      Ok(consumed)
+    }
+    Decoded::Window { window, consumed } => {
+      check_svndiff_admission(consumed, admission)?;
+      if !skipped {
+        let view = source_slice(base, window.source_offset, window.source_len)
+          .ok_or(TextOutcome::DeltaError(SvndiffError::SourceShort))?;
+        win_buf.clear();
+        apply_svndiff(&window, view, win_buf).map_err(TextOutcome::DeltaError)?;
+        digests.update(win_buf).map_err(TextOutcome::StreamError)?;
+        target.extend_from_slice(win_buf);
+      }
+      Ok(consumed)
+    }
+    Decoded::NeedMore { needed } => {
+      check_svndiff_admission(needed, admission)?;
+      Err(TextOutcome::StreamError(DumpError::Svndiff(
+        SvndiffError::UnexpectedEnd,
+      )))
+    }
+  }
+}
+
+/// Enforces the dump reader's `Admission` ceiling on a decoded svndiff frame.
+fn check_svndiff_admission(needed: usize, admitted: usize) -> Result<(), TextOutcome> {
+  if needed > admitted {
+    return Err(TextOutcome::StreamError(DumpError::PastAdmission {
+      needed,
+      admitted,
+    }));
+  }
+  Ok(())
+}
+
+/// Slices `[offset, offset + length)` from `base`, returning `None` if out of bounds.
+fn source_slice(base: &[u8], offset: u64, length: u64) -> Option<&[u8]> {
+  let start = usize::try_from(offset).ok()?;
+  let end = start.checked_add(usize::try_from(length).ok()?)?;
+  base.get(start..end)
+}
+
+/// Computes `(Md5, Sha1)` of `bytes` via `slates_svn::dump::Digests` (aws-lc-rs).
+fn digest_slice(bytes: &[u8]) -> Result<(Md5, Sha1), DumpError> {
+  let mut digests = Digests::new()?;
+  digests.update(bytes)?;
+  digests.finish()
+}
+
+/// Builds [`PreHashedData`] (single-pass `HashedSubtree` -> `HashedWindows` via `blake3::hazmat`,
+/// or `Empty` for zero-length texts).
+fn prehash_bytes(bytes: Vec<u8>, window: usize) -> Option<PreHashedData> {
+  if bytes.is_empty() {
+    return Some(PreHashedData::Empty(ContentId::of(&[]).0));
+  }
+  let subtree = HashedSubtree::of_aligned_span(0, bytes, window)?;
+  let hashed = HashedWindows::from_subtrees(vec![subtree], window)?;
+  Some(PreHashedData::Windows(hashed))
+}
 
 /// The texts an import put into the content store (module docs), kept with the import between its calls: the one being
 /// put and those sealed since its revision began, each sealed one holding one count of the store.
@@ -38,6 +293,36 @@ pub(crate) struct ImportTexts {
 }
 
 impl ImportTexts {
+  /// Inserts a pre-hashed text ([`PreHashedData`] verified off-shard on `BulkPool`) directly into
+  /// `store` via [`ContentStore::put_object_hashed_windows`] (skipping `put_window` double-hashing),
+  /// restores any shared window previously let go by an earlier landed repository on this shard,
+  /// pins it unlanded (A-760 / ruling (B)), and records its hold on `self` for landing hand-over.
+  pub(crate) fn admit_prehashed(
+    &mut self,
+    store: &mut ContentStore,
+    data: &PreHashedData,
+  ) -> Result<ContentIdentity, TextRefused> {
+    let made = match data {
+      PreHashedData::Empty(_) => store.put_object(&[]),
+      PreHashedData::Windows(hashed) => store.put_object_hashed_windows(hashed),
+    }
+    .map_err(|refusal| refused(&refusal))?;
+    if !store.holds_whole(&made) {
+      let bytes = data.clone_bytes();
+      if let Err(refusal) = store.bring_back_object(&made, &bytes) {
+        let _ = store.release(&made);
+        return Err(refused(&refusal));
+      }
+    }
+    if let Err(refusal) = store.pin_unlanded(&made) {
+      let _ = store.release(&made);
+      return Err(refused(&refusal));
+    }
+    let identity = made.0;
+    self.sealed.push((identity, data.len()));
+    Ok(identity)
+  }
+
   /// The texts sealed since the open revision began, taken out with their holds: the revision's, once the import hands
   /// it over (module docs, "Holds").
   pub(crate) fn take_sealed(&mut self) -> Vec<ContentIdentity> {

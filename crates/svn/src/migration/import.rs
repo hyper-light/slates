@@ -44,7 +44,7 @@ use crate::commit::drive::{StagedText, TextRefused, TextSink};
 use crate::commit::record::Record;
 use crate::dump::{
   Admission, CopyFrom, Digest, Digests, DumpError, Event, Md5, NodeAction, NodeHeader, Property,
-  Read, Reader, RevisionHeader, Sha1, TextSection, Uuid, check_text,
+  PropertySection, Read, Reader, RevisionHeader, Sha1, TextSection, Uuid, check_text,
 };
 use crate::index::{
   ContentIdentity, CopySource, NodeKind, PropertyList, Revision, Text, is_canonical,
@@ -131,6 +131,15 @@ pub struct Importer {
   /// The revision being closed a unit at a time, its slice spent at the last call (A-920 7b): stepped before anything
   /// else at the next; its record handed over once closed, and what [`Importer::pending`] holds done after.
   closing: Option<Box<Closing>>,
+  /// A text section opened by [`Importer::apply_framed_event`] with deferred verification, awaiting
+  /// [`Importer::admit_verified_text`].
+  pending_text: Option<PendingText>,
+}
+
+/// Declared checksum expectations for an open deferred text awaiting [`Importer::admit_verified_text`].
+#[derive(Clone, Copy, Debug)]
+struct PendingText {
+  expected: (Option<Md5>, Option<Sha1>),
 }
 
 /// A revision being read: its number, its properties and its transaction (none for revision 0).
@@ -230,7 +239,218 @@ impl Importer {
       wanted_base: None,
       resumable: true,
       closing: None,
+      pending_text: None,
     }
+  }
+
+  /// Canonicalizes a dump's relative `Node-path` or `Node-copyfrom-path` into the index's absolute
+  /// path form, returning `None` when the path is not valid UTF-8 or not canonical in FSFS.
+  pub fn canonicalize_path(path: &[u8]) -> Option<String> {
+    node_path(path).ok()
+  }
+
+  /// Whether the open revision is one the repository already holds (resuming a cut-short import).
+  pub fn is_skipping(&self) -> bool {
+    self.revision.as_ref().is_some_and(|open| open.skipped)
+  }
+
+  /// Latches `refusal` as the terminal stream refusal (matching [`Importer::import_within`]'s
+  /// failure state) and returns it.
+  pub fn record_refusal(&mut self, refusal: MigrationRefusal) -> MigrationRefusal {
+    self.refused = Some(refusal.clone());
+    self.revision = None;
+    self.pending_text = None;
+    refusal
+  }
+
+  /// Takes any pending delta base identity asked by a fallback non-deferred node.
+  pub fn take_wanted_base(&mut self) -> Option<ContentIdentity> {
+    self.wanted_base.take()
+  }
+
+  /// Steps an in-progress sliced revision close (`A-920 7b`), returning `Some(Importing::Commit)`
+  /// once closed, `Some(Importing::NeedMore { consumed: 0, needed: 0 })` when `spent` fires mid-close,
+  /// or `None` when no close is in progress.
+  ///
+  /// # Errors
+  /// Any refusal from the index or latched earlier.
+  pub fn step_closing(
+    &mut self,
+    repository: &Repository,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<Importing>, MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    let Some(closing) = self.closing.take() else {
+      return Ok(None);
+    };
+    let stepped = self.close_some(repository, *closing, spent);
+    self.latch(stepped).map(Some)
+  }
+
+  /// Runs any pending revision begin or stream end queued after the caller committed the previous
+  /// record; returns `Ok(true)` when the stream is finished.
+  ///
+  /// # Errors
+  /// Any refusal from beginning the next revision or latched earlier.
+  pub fn advance_pending(&mut self, repository: &mut Repository) -> Result<bool, MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    if self.done {
+      return Ok(true);
+    }
+    let result = match self.pending.take() {
+      Some(Pending::Begin { number, properties }) => self
+        .begin_revision(repository, number, properties)
+        .map(|()| false),
+      Some(Pending::End) => {
+        self.done = true;
+        Ok(true)
+      }
+      None => Ok(false),
+    };
+    self.latch(result)
+  }
+
+  /// Applies one pre-framed dump [`Event`] from a caller-driven [`Reader::with_deferred_digests`].
+  /// When `defer_text` is `true` on an [`Event::Node`] with a text section, validates node action,
+  /// kind, and delta-base checksums without staging into `texts` and opens the node for
+  /// [`Importer::admit_verified_text`].
+  ///
+  /// # Errors
+  /// Any refusal of [`MigrationRefusal`] for the event, latched on `self`.
+  pub fn apply_framed_event(
+    &mut self,
+    (repository, texts): (&mut Repository, &dyn TextSink),
+    event: Event<'_>,
+    defer_text: bool,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<Box<Record>>, MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    if self.done {
+      return Ok(None);
+    }
+    let result = match event {
+      Event::Node(header) if defer_text => {
+        if self.is_skipping() {
+          Ok(None)
+        } else {
+          self
+            .node_record_deferred(repository, &header)
+            .map(|()| None)
+        }
+      }
+      other => self.take((repository, texts), other, spent),
+    };
+    self.latch(result).map(|record| record.map(Box::new))
+  }
+
+  /// Admits a pre-verified text `(identity, md5, sha1, size)` (already stored in the caller's
+  /// content store) onto the open deferred node, checking `(md5, sha1)` against the node header's
+  /// declared `Text-content-md5` / `Text-content-sha1` expectations before setting the node text.
+  ///
+  /// # Errors
+  /// [`MigrationRefusal::ChecksumMismatch`] if the verified digests differ from the header's
+  /// declared expectations, or [`MigrationRefusal::Corrupt`] if no deferred text section is open.
+  pub fn admit_verified_text(
+    &mut self,
+    repository: &Repository,
+    (identity, md5, sha1, size): (ContentIdentity, Md5, Sha1, u64),
+  ) -> Result<(), MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    let result = self.admit_verified_inner(repository, (identity, md5, sha1, size));
+    self.latch(result)
+  }
+
+  /// Inner helper for [`Importer::admit_verified_text`].
+  fn admit_verified_inner(
+    &mut self,
+    repository: &Repository,
+    (identity, md5, sha1, size): (ContentIdentity, Md5, Sha1, u64),
+  ) -> Result<(), MigrationRefusal> {
+    let pending = self.pending_text.take().ok_or(MigrationRefusal::Corrupt)?;
+    let node = self.node.as_ref().ok_or(MigrationRefusal::Corrupt)?;
+    check_digests(
+      pending.expected.0,
+      pending.expected.1,
+      (md5, sha1),
+      |expected, actual| MigrationRefusal::ChecksumMismatch {
+        path: node.path.clone(),
+        expected,
+        actual,
+      },
+    )?;
+    let transaction = self
+      .revision
+      .as_mut()
+      .and_then(|revision| revision.transaction.as_mut())
+      .ok_or(MigrationRefusal::Corrupt)?;
+    let text = Text {
+      identity,
+      md5,
+      sha1,
+      size,
+    };
+    transaction.set_text(repository, &node.path, text)
+  }
+
+  /// Finishes a caller-framed stream at EOF, closing any open revision cooperatively under `spent`.
+  ///
+  /// # Errors
+  /// Any refusal from closing the final revision or latched earlier.
+  pub fn finish_framed_stream(
+    &mut self,
+    repository: &Repository,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Importing, MigrationRefusal> {
+    if let Some(refusal) = &self.refused {
+      return Err(refusal.clone());
+    }
+    if self.done {
+      return Ok(Importing::Done);
+    }
+    let result = self.close_at_end(repository, 0, spent);
+    self.latch(result)
+  }
+
+  /// Latches `Err` onto `self.refused` and clears open revision state.
+  fn latch<T>(&mut self, result: Result<T, MigrationRefusal>) -> Result<T, MigrationRefusal> {
+    if let Err(refusal) = &result {
+      self.refused = Some(refusal.clone());
+      self.revision = None;
+      self.pending_text = None;
+    }
+    result
+  }
+
+  /// Handles stream EOF (`Read::End`) with `offset` bytes consumed.
+  fn close_at_end(
+    &mut self,
+    repository: &Repository,
+    offset: usize,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Importing, MigrationRefusal> {
+    let closed = self.close_revision(repository, spent)?;
+    if closed.is_some() || self.closing.is_some() {
+      self.pending = Some(Pending::End);
+    }
+    if let Some(record) = closed {
+      return Ok(commit(offset, record));
+    }
+    if self.closing.is_some() {
+      return Ok(Importing::NeedMore {
+        consumed: offset,
+        needed: 0,
+      });
+    }
+    self.done = true;
+    Ok(Importing::Done)
   }
 
   /// Whether a revision is being closed a unit at a time ([`Importer::import_within`] stopped in its close, A-920 7b).
@@ -389,23 +609,7 @@ impl Importer {
             .ok_or(MigrationRefusal::Corrupt)?;
           return Ok(Importing::NeedMore { consumed, needed });
         }
-        Read::End => {
-          let closed = self.close_revision(repository, spent)?;
-          if closed.is_some() || self.closing.is_some() {
-            self.pending = Some(Pending::End);
-          }
-          if let Some(record) = closed {
-            return Ok(commit(offset, record));
-          }
-          if self.closing.is_some() {
-            return Ok(Importing::NeedMore {
-              consumed: offset,
-              needed: 0,
-            });
-          }
-          self.done = true;
-          return Ok(Importing::Done);
-        }
+        Read::End => return self.close_at_end(repository, offset, spent),
       }
     }
   }
@@ -513,6 +717,9 @@ impl Importer {
     repository: &Repository,
     spent: &mut dyn FnMut() -> bool,
   ) -> Result<Option<Record>, MigrationRefusal> {
+    if self.pending_text.is_some() {
+      return Err(MigrationRefusal::Corrupt);
+    }
     self.node = None;
     let Some(open) = self.revision.take() else {
       return Ok(None);
@@ -575,6 +782,50 @@ impl Importer {
     (repository, texts): (&mut Repository, &dyn TextSink),
     header: &NodeHeader,
   ) -> Result<(), MigrationRefusal> {
+    if self.pending_text.is_some() {
+      return Err(MigrationRefusal::Corrupt);
+    }
+    let Some((path, facts)) = self.open_node_action(repository, header)? else {
+      return Ok(());
+    };
+    if let Some(section) = header.text {
+      self.open_streaming_text((repository, texts), (&path, facts, section))?;
+    }
+    self.node = Some(OpenNode { path });
+    Ok(())
+  }
+
+  /// A node record whose text section was pre-framed for deferred parallel verification: applies
+  /// the node action, opens its property section, verifies node kind and delta-base checksums, and
+  /// queues [`PendingText`] for [`Importer::admit_verified_text`].
+  fn node_record_deferred(
+    &mut self,
+    repository: &mut Repository,
+    header: &NodeHeader,
+  ) -> Result<(), MigrationRefusal> {
+    if self.pending_text.is_some() {
+      return Err(MigrationRefusal::Corrupt);
+    }
+    let Some((path, facts)) = self.open_node_action(repository, header)? else {
+      return Ok(());
+    };
+    if let Some(section) = header.text {
+      check_text_form(&path, facts, section)?;
+      self.pending_text = Some(PendingText {
+        expected: (section.md5, section.sha1),
+      });
+    }
+    self.node = Some(OpenNode { path });
+    Ok(())
+  }
+
+  /// Shared node opening for [`Self::node_record`] and [`Self::node_record_deferred`]: applies the
+  /// node action and opens its property section when present.
+  fn open_node_action(
+    &mut self,
+    repository: &Repository,
+    header: &NodeHeader,
+  ) -> Result<Option<(String, Facts)>, MigrationRefusal> {
     self.node = None;
     let path = node_path(&header.path)?;
     let transaction = self
@@ -583,48 +834,52 @@ impl Importer {
       .and_then(|open| open.transaction.as_mut())
       .ok_or(MigrationRefusal::Corrupt)?;
     let Some(facts) = apply_action(repository, transaction, &path, header)? else {
-      return Ok(());
+      return Ok(None);
     };
     if let Some(section) = header.properties {
-      let before = list_of(repository, transaction, facts)?;
-      let (list, calls) = if section.delta {
-        (before, 0)
-      } else {
-        let count = u64::try_from(before.len()).map_err(|_| MigrationRefusal::Corrupt)?;
-        (Properties::new(), count)
-      };
-      self.properties = Some(OpenProperties {
-        owner: Owner::Node,
-        list,
-        calls,
-        charged: 0,
-      });
+      self.properties = Some(open_node_properties(
+        repository,
+        transaction,
+        facts,
+        section,
+      )?);
     }
-    if let Some(section) = header.text {
-      // A whole text staged with its header's length, so the sink sizes what holds it once.
-      let length = section.delta.is_none().then_some(section.length);
-      let staged = texts
-        .stage(length)
-        .map_err(|refused| text_refused(refused, length.unwrap_or(0)))?;
-      let mut open = open_text(&path, facts, section, (staged, length))?;
-      if let TextForm::Delta {
-        base: Some(identity),
-      } = open.form
-        && transaction.content(repository, &identity).is_none()
-      {
-        // A base the same revision made is read back from the sink, held whole for its windows and charged as a
-        // supplied base is; one the records name but keep elsewhere is asked of the caller before a window reads it.
-        if let Some(made) = texts.sealed(&identity) {
-          let made = made.into_owned();
-          self.charge(repository, made.len())?;
-          open.base = Some(made);
-        } else if repository.stored_len(&identity).is_some() {
-          self.wanted_base = Some(identity);
-        }
+    Ok(Some((path, facts)))
+  }
+
+  /// Opens a streaming text section on `texts` for [`Self::node_record`].
+  fn open_streaming_text(
+    &mut self,
+    (repository, texts): (&Repository, &dyn TextSink),
+    (path, facts, section): (&str, Facts, TextSection),
+  ) -> Result<(), MigrationRefusal> {
+    // A whole text staged with its header's length, so the sink sizes what holds it once.
+    let length = section.delta.is_none().then_some(section.length);
+    let staged = texts
+      .stage(length)
+      .map_err(|refused| text_refused(refused, length.unwrap_or(0)))?;
+    let mut open = open_text(path, facts, section, (staged, length))?;
+    let transaction = self
+      .revision
+      .as_ref()
+      .and_then(|rev| rev.transaction.as_ref())
+      .ok_or(MigrationRefusal::Corrupt)?;
+    if let TextForm::Delta {
+      base: Some(identity),
+    } = open.form
+      && transaction.content(repository, &identity).is_none()
+    {
+      // A base the same revision made is read back from the sink, held whole for its windows and charged as a
+      // supplied base is; one the records name but keep elsewhere is asked of the caller before a window reads it.
+      if let Some(made) = texts.sealed(&identity) {
+        let made = made.into_owned();
+        self.charge(repository, made.len())?;
+        open.base = Some(made);
+      } else if repository.stored_len(&identity).is_some() {
+        self.wanted_base = Some(identity);
       }
-      self.text = Some(open);
     }
-    self.node = Some(OpenNode { path });
+    self.text = Some(open);
     Ok(())
   }
 
@@ -937,20 +1192,41 @@ fn copy_source(
   Ok((source, facts))
 }
 
-/// The text a record's text section opens on the node `facts`: refused on a directory, and for a delta, refused
-/// unless its base is the text its header's checksums name.
-fn open_text(
+/// Opens a node's property section from its existing property list `facts`.
+fn open_node_properties(
+  repository: &Repository,
+  transaction: &Transaction,
+  facts: Facts,
+  section: PropertySection,
+) -> Result<OpenProperties, MigrationRefusal> {
+  let before = list_of(repository, transaction, facts)?;
+  let (list, calls) = if section.delta {
+    (before, 0)
+  } else {
+    let count = u64::try_from(before.len()).map_err(|_| MigrationRefusal::Corrupt)?;
+    (Properties::new(), count)
+  };
+  Ok(OpenProperties {
+    owner: Owner::Node,
+    list,
+    calls,
+    charged: 0,
+  })
+}
+
+/// Validates that `section` may open on `facts` (must be a file, and for a delta its base digests
+/// must match `facts.text`) and answers its [`TextForm`].
+fn check_text_form(
   path: &str,
   facts: Facts,
   section: TextSection,
-  (staged, length): (StagedText, Option<u64>),
-) -> Result<OpenText, MigrationRefusal> {
+) -> Result<TextForm, MigrationRefusal> {
   if facts.kind != NodeKind::File {
     return Err(MigrationRefusal::KindMismatch {
       path: path.to_owned(),
     });
   }
-  let form = match section.delta {
+  match section.delta {
     Some(base) => {
       check_digests(
         base.md5,
@@ -962,12 +1238,23 @@ fn open_text(
           actual,
         },
       )?;
-      TextForm::Delta {
+      Ok(TextForm::Delta {
         base: facts.text.map(|text| text.identity),
-      }
+      })
     }
-    None => TextForm::Whole,
-  };
+    None => Ok(TextForm::Whole),
+  }
+}
+
+/// The text a record's text section opens on the node `facts`: refused on a directory, and for a delta, refused
+/// unless its base is the text its header's checksums name.
+fn open_text(
+  path: &str,
+  facts: Facts,
+  section: TextSection,
+  (staged, length): (StagedText, Option<u64>),
+) -> Result<OpenText, MigrationRefusal> {
+  let form = check_text_form(path, facts, section)?;
   Ok(OpenText {
     form,
     expected: (section.md5, section.sha1),
@@ -1099,4 +1386,132 @@ fn source_view(base: &[u8], offset: u64, length: u64) -> Option<&[u8]> {
   let start = usize::try_from(offset).ok()?;
   let end = start.checked_add(usize::try_from(length).ok()?)?;
   base.get(start..end)
+}
+
+#[cfg(test)]
+mod verified_admission_tests {
+  use super::*;
+  use crate::commit::drive::HeldTexts;
+  use crate::migration::Room;
+
+  /// Shape: generous admission and room for unit tests.
+  const TEST_ADMISSION: Admission = Admission {
+    buffer_bytes: 1 << 20,
+  };
+  /// Shape: generous repository room for unit tests.
+  const TEST_ROOM: Room = Room {
+    entries: 1024,
+    bytes: 16 << 20,
+  };
+  /// Shape: test repository UUID in RFC 4122 form.
+  const TEST_UUID: &[u8] = b"00000000-0000-4000-8000-00000000d101";
+  /// Shape: test revision 0 date.
+  const TEST_DATE: &[u8] = b"2026-12-09T00:00:00.000000Z";
+
+  fn empty_repo() -> Repository {
+    let uuid = Uuid::parse(TEST_UUID).expect("valid uuid");
+    Repository::new(uuid, TEST_DATE, TEST_ROOM).expect("new repo")
+  }
+
+  /// W13.2-D1: Do: open a file node via `apply_framed_event(..., defer_text = true)` and admit its
+  /// pre-verified `(ContentIdentity, Md5, Sha1, u64)` via `admit_verified_text`; repeat with a
+  /// mismatched digest. Expect: valid digests commit cleanly with exact `Text` metadata, while
+  /// mismatched digests refuse with `MigrationRefusal::ChecksumMismatch`.
+  #[test]
+  fn admit_verified_text_commits_valid_and_refuses_mismatch() {
+    let payload = b"pre-verified content";
+    let (md5, sha1) = digests_of(payload).expect("digests");
+    let identity = *blake3::hash(payload).as_bytes();
+    let size = u64::try_from(payload.len()).expect("size");
+    let sink = HeldTexts::default();
+
+    // Valid admission path.
+    let mut repo = empty_repo();
+    let mut importer = Importer::new(TEST_ADMISSION);
+    let rev = RevisionHeader {
+      number: 1,
+      properties: None,
+    };
+    assert_eq!(
+      importer.apply_framed_event(
+        (&mut repo, &sink),
+        Event::Revision(rev.clone()),
+        true,
+        &mut || false
+      ),
+      Ok(None)
+    );
+    let node = NodeHeader {
+      path: b"file.txt".to_vec(),
+      kind: Some(NodeKind::File),
+      action: NodeAction::Add,
+      copy_from: None,
+      properties: None,
+      text: Some(TextSection {
+        delta: None,
+        md5: Some(md5),
+        sha1: Some(sha1),
+        length: size,
+      }),
+    };
+    assert_eq!(
+      importer.apply_framed_event(
+        (&mut repo, &sink),
+        Event::Node(node.clone()),
+        true,
+        &mut || false
+      ),
+      Ok(None)
+    );
+    importer
+      .admit_verified_text(&repo, (identity, md5, sha1, size))
+      .expect("admit valid text");
+    let finished = importer
+      .finish_framed_stream(&repo, &mut || false)
+      .expect("finish");
+    let Importing::Commit { record, .. } = finished else {
+      panic!("expected revision commit, got {finished:?}");
+    };
+    let Record::Revision(revision) = *record else {
+      panic!("expected revision record");
+    };
+    assert_eq!(revision.record.changes.len(), 1);
+    let text = revision.record.changes[0].text.expect("text metadata");
+    assert_eq!(
+      (text.identity, text.md5, text.sha1, text.size),
+      (identity, md5, sha1, size)
+    );
+
+    // Mismatched digest path must refuse typed `ChecksumMismatch`.
+    let mut bad_repo = empty_repo();
+    let mut bad_importer = Importer::new(TEST_ADMISSION);
+    assert_eq!(
+      bad_importer.apply_framed_event(
+        (&mut bad_repo, &sink),
+        Event::Revision(rev),
+        true,
+        &mut || false
+      ),
+      Ok(None)
+    );
+    assert_eq!(
+      bad_importer.apply_framed_event((&mut bad_repo, &sink), Event::Node(node), true, &mut || {
+        false
+      }),
+      Ok(None)
+    );
+    let mut wrong_md5 = md5;
+    wrong_md5[0] ^= 0xff;
+    let err = bad_importer
+      .admit_verified_text(&bad_repo, (identity, wrong_md5, sha1, size))
+      .unwrap_err();
+    assert!(matches!(
+      err,
+      MigrationRefusal::ChecksumMismatch {
+        expected: Digest::Md5(_),
+        actual: Digest::Md5(_),
+        ..
+      }
+    ));
+  }
 }

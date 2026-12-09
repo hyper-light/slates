@@ -35,10 +35,17 @@
 //! recovered; the import is not, and a request sent again begins a new one, which refuses a stream that starts before
 //! the revision after the youngest (`E160006`), so a dump of the revisions after it is what loads next.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use slates_db::catalog::{Principal, RepositoryId};
 use slates_svn::commit::record::Record;
-use slates_svn::dump::Admission;
+use slates_svn::dump::{
+  Admission, DumpError, Event, Format, NodeAction, NodeHeader, Property, Read, Reader,
+  RevisionHeader, TextSection, Uuid,
+};
+use slates_svn::index::{ContentIdentity, NodeKind};
 use slates_svn::migration::{Importer, Importing as Imported, MigrationRefusal};
+use slates_svn::svndiff::{Decoded, Decoder};
 use slates_vfs::host::{HostDir, HostError, HostFile, HostFs};
 
 use super::hg_import::room_of;
@@ -72,9 +79,17 @@ pub(crate) const LAND_WAIT_NS: &str = "vcs_store.svn_import.land_wait_ns";
 /// Counter: the nanoseconds an import waited to be polled again after yielding between its turns ([`run`]): the shard's
 /// other work. Format: a counter name.
 pub(crate) const YIELD_WAIT_NS: &str = "vcs_store.svn_import.yield_wait_ns";
+/// Counter: bytes of Subversion dump texts single-pass verified and pre-hashed (MD5 + SHA-1 +
+/// `HashedWindows` BLAKE3) across the topological `BulkPool` wave pipeline and admitted via
+/// `ContentStore::put_object_hashed_windows` (W13.2-D1 non-vacuity counter). Format: a counter name.
+pub(crate) const SVN_IMPORT_PARALLEL_BYTES: &str = "vcs_store.svn_import.parallel_bytes";
 
 /// A repository's import under way, kept in the shard's map between its turns (the module doc).
 pub(crate) struct Importing {
+  /// The dump framer in opt-in deferred-digest raw-text mode (W13.2-D1).
+  reader: Reader,
+  /// Admission buffer byte ceiling shared by `reader` and off-shard `svndiff` decoding.
+  admission_bytes: usize,
   /// The import.
   importer: Importer,
   /// The host the dump is read through: the import's own, closed when the import ends.
@@ -119,6 +134,18 @@ pub(crate) struct Importing {
   flush_end: bool,
   /// The import's holding was not admitted with revisions staged: they land before it reads on ([`land_owed`]).
   flush_admission: bool,
+  /// Current framed/preparing/replaying/streaming wave (W13.2-D1).
+  wave: Option<WaveState>,
+  /// Revision number most recently framed by `reader`.
+  framed_revision: Option<u64>,
+  /// Single node header deferred when a single text exceeds the wave byte budget (streamed directly
+  /// once prior framed events replay).
+  pushed_node: Option<NodeHeader>,
+  /// Paths touched earlier in the currently open revision across prior waves; cleared when a new
+  /// revision begins so multi-wave revisions never mis-resolve an intra-revision base.
+  open_rev_touched: BTreeSet<String>,
+  /// Directory prefixes copied or cleared earlier in the currently open revision across prior waves.
+  open_rev_dir_dirty: Vec<String>,
 }
 
 impl std::fmt::Debug for Importing {
@@ -291,8 +318,11 @@ pub(crate) fn begin(
     }
   };
   let buffer_bytes = usize::try_from(room_of(state)).unwrap_or(usize::MAX);
+  let admission = Admission { buffer_bytes };
   let importing = Importing {
-    importer: Importer::new(Admission { buffer_bytes }),
+    reader: Reader::with_deferred_digests(admission),
+    admission_bytes: buffer_bytes,
+    importer: Importer::new(admission),
     host,
     directory,
     file,
@@ -313,6 +343,11 @@ pub(crate) fn begin(
     owed_texts: Vec::new(),
     flush_end: false,
     flush_admission: false,
+    wave: None,
+    framed_revision: None,
+    pushed_node: None,
+    open_rev_touched: BTreeSet::new(),
+    open_rev_dir_dirty: Vec::new(),
   };
   state.vcs_stores.svn_imports.insert(id, importing);
   state.count(STARTED, 1);
@@ -352,11 +387,13 @@ pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Option<Result<Tu
   #[cfg(test)]
   crate::vcs_store::svn_import::phase::tag("parse");
   let mut importing = state.vcs_stores.svn_imports.remove(&id)?;
-  // A record owed its landing first, or a base owed: the import reads on only from the records it made.
+  // A record owed its landing first, a base owed, or a framed wave awaiting `BulkPool` hashing:
+  // the import reads on only once the owed step finishes.
   if importing.owed.is_some()
     || importing.base_owed.is_some()
     || importing.flush_end
     || importing.flush_admission
+    || matches!(importing.wave, Some(WaveState::PendingPrepare(_)))
   {
     state.vcs_stores.svn_imports.insert(id, importing);
     return Some(Ok(Turned::More));
@@ -400,82 +437,81 @@ pub(crate) fn turn(state: &mut ShardState, id: RepositoryId) -> Option<Result<Tu
   Some(outcome.map_err(|failed| failed.landed_in(state, id)))
 }
 
-/// One unit of the import: the file read on where the import needs more, then one call of the import over the records,
-/// lent every byte the shard could admit, and the record it hands over committed.
+/// One unit of the import: steps any sliced revision close, then frames a bounded wave, replays a
+/// `BulkPool`-verified wave into `Importer` + `ContentStore::put_object_hashed_windows`, or streams
+/// a single oversized text directly within `deadline`.
 fn unit(
   state: &mut ShardState,
   id: RepositoryId,
   importing: &mut Importing,
   deadline: u64,
 ) -> Result<Unit, LoadFailed> {
-  let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
-  importing.fill(slice)?;
+  if importing.importer.closing() {
+    return step_closing_unit(state, id, importing, deadline);
+  }
+  if importing.wave.is_none() {
+    importing.wave = Some(match importing.pushed_node.take() {
+      Some(header) => WaveState::StreamingHuge(Box::new(HugeTextState::new(header))),
+      None => WaveState::Framing(FramingState::default()),
+    });
+  }
+  match importing.wave.take() {
+    Some(WaveState::Framing(framing)) => frame_wave_unit(state, id, importing, framing, deadline),
+    Some(WaveState::PendingPrepare(batch)) => {
+      importing.wave = Some(WaveState::PendingPrepare(batch));
+      Ok(Unit::Owed)
+    }
+    Some(WaveState::Replaying(replaying)) => {
+      replay_wave_unit(state, id, importing, replaying, deadline)
+    }
+    Some(WaveState::StreamingHuge(huge)) => stream_huge_unit(state, id, importing, huge, deadline),
+    None => Ok(Unit::More),
+  }
+}
+
+/// Steps an in-progress sliced revision close (`A-920 7b`).
+fn step_closing_unit(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  deadline: u64,
+) -> Result<Unit, LoadFailed> {
   crate::vcs_store::lend_svn(state, id, 0);
-  // The content store lent room for every byte the call could put: the texts the buffer holds.
-  let lent = u64::try_from(importing.buffer.len()).unwrap_or(u64::MAX);
-  let answer = crate::vcs_store::within_budget(state, lent, |stores| {
-    let Some((records, store)) = stores.subversion_with_content(id) else {
-      return Err(LoadFailed::NoStore);
-    };
-    let Importing {
-      importer,
-      texts,
-      buffer,
-      ended,
-      ..
-    } = &mut *importing;
-    let sink = texts::InStore::new(texts, store);
-    // An event a unit within the turn's slice: the call stops after a whole event once its slice is spent (A-920 7a).
-    let mut spent = || slates_rt::futures::now_ns() >= deadline;
-    Ok(importer.import_within((records, &sink), (buffer, *ended), &mut spent))
-  });
+  let stepped = state
+    .vcs_stores
+    .subversion_records(id)
+    .ok_or(LoadFailed::NoStore)
+    .map(|records| {
+      let mut spent = || slates_rt::futures::now_ns() >= deadline;
+      importing.importer.step_closing(records, &mut spent)
+    });
   crate::vcs_store::settle_svn(state, id);
-  match answer? {
-    Ok(Imported::NeedMore { consumed, needed }) => {
-      // Stopped with its slice spent, none more needed, after an event (A-920 7a) or in a close (7b): counted.
-      if needed == 0 {
-        let stopped = if importing.importer.closing() {
-          IMPORT_CLOSE_STEPS
-        } else {
-          IMPORT_PAUSES
-        };
-        state.count(stopped, 1);
-      }
-      importing.consume(consumed);
-      importing.needed = needed;
+  match stepped? {
+    Ok(Some(Imported::Commit { record, .. })) => Ok(handoff_commit(importing, *record)),
+    Ok(Some(Imported::NeedMore { .. })) => {
+      state.count(IMPORT_CLOSE_STEPS, 1);
       Ok(Unit::More)
     }
-    Ok(Imported::Commit { consumed, record }) => {
-      importing.consume(consumed);
-      importing.needed = 0;
-      importing.owed = Some(*record);
-      // The revision's texts go with it to its landing, their holds its own.
-      importing.owed_texts = importing.texts.take_sealed();
-      Ok(Unit::Owed)
-    }
-    Ok(Imported::Base { consumed, text }) => {
-      importing.consume(consumed);
-      importing.needed = 0;
-      // The base read whole from what RAM holds (the green's head text, the content store), else owed through the
-      // node's store before the import reads on.
-      match base_in_ram(state, id, &text) {
-        Some(bytes) => {
-          supply(state, id, importing, (&text, bytes))?;
-          Ok(Unit::More)
-        }
-        None => {
-          importing.base_owed = Some(text);
-          Ok(Unit::Owed)
-        }
-      }
-    }
-    // The revisions staged land before the import ends.
-    Ok(Imported::Done) if importing.staging.is_some() => {
-      importing.flush_end = true;
-      Ok(Unit::Owed)
-    }
-    Ok(Imported::Done) => Ok(Unit::Done),
+    Ok(Some(Imported::Done)) => Ok(finish_or_flush(importing)),
+    Ok(Some(Imported::Base { .. }) | None) => Ok(Unit::More),
     Err(refusal) => Err(refused(state, refusal, importing.importer.loading())),
+  }
+}
+
+/// Hands a committed `record` and its sealed text holds over to [`land_owed`].
+fn handoff_commit(importing: &mut Importing, record: Record) -> Unit {
+  importing.owed = Some(record);
+  importing.owed_texts = importing.texts.take_sealed();
+  Unit::Owed
+}
+
+/// Ends the import or requests a final batch flush when staged revisions remain.
+fn finish_or_flush(importing: &mut Importing) -> Unit {
+  if importing.staging.is_some() {
+    importing.flush_end = true;
+    Unit::Owed
+  } else {
+    Unit::Done
   }
 }
 
@@ -511,10 +547,18 @@ fn supply(
     .map_err(|refusal| refused(state, refusal, importing.importer.loading()))
 }
 
-/// Brings the delta base repository `id`'s import owes whole through the node's store (C2 stage B part 2 (b)), hands it
-/// to the import and gives the content store's hold back. Refused, the import ends as a refused turn ends it. None
-/// where no import of `id` is under way or the shard's state is gone.
+/// Brings any owed delta base whole through the node's store (C2 stage B part 2 (b)) and prepares
+/// any framed dump wave across `BulkPool` topological waves (W13.2-D1). Refused, the import ends as
+/// a refused turn ends it. None where no import of `id` is under way or the shard's state is gone.
 pub(crate) async fn supply_owed_base(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
+  if let Err(failed) = supply_single_owed_base(id).await? {
+    return Some(Err(failed));
+  }
+  prepare_owed_wave(id).await
+}
+
+/// Brings one owed delta base for a fallback or oversized streaming delta through the node's store.
+async fn supply_single_owed_base(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
   let owed = crate::state::with_state(|state| {
     let importing = state.vcs_stores.svn_imports.get_mut(&id)?;
     let text = importing.base_owed?;
@@ -553,6 +597,1816 @@ pub(crate) async fn supply_owed_base(id: RepositoryId) -> Option<Result<(), Load
     Some(supplied.map_err(|failed| failed.landed_in(state, id)))
   })
   .flatten()
+}
+
+/// One framed event collected from `Reader::with_deferred_digests`.
+enum FramedEvent {
+  Format(Format),
+  Uuid(Uuid),
+  Revision(RevisionHeader),
+  Node {
+    header: NodeHeader,
+    text_slot: Option<usize>,
+  },
+  PropertySet {
+    name: Vec<u8>,
+    value: Vec<u8>,
+  },
+  PropertyDelete {
+    name: Vec<u8>,
+  },
+  PropertiesEnd,
+  End,
+}
+
+impl FramedEvent {
+  /// Estimated retained heap bytes for shard retention charging.
+  fn retained_bytes(&self) -> u64 {
+    let bytes = match self {
+      Self::Node { header, .. } => header
+        .path
+        .len()
+        .saturating_add(header.copy_from.as_ref().map_or(0, |copy| copy.path.len())),
+      Self::PropertySet { name, value } => name.len().saturating_add(value.len()),
+      Self::PropertyDelete { name } => name.len(),
+      Self::Format(_) | Self::Uuid(_) | Self::Revision(_) | Self::PropertiesEnd | Self::End => 0,
+    };
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+  }
+}
+
+/// One framed raw text or raw `svndiff` delta waiting for topological `BulkPool` verification.
+struct RawText {
+  section: TextSection,
+  raw: Vec<u8>,
+  /// Stream error encountered while reading this text's pieces (e.g. mid-text `Truncated`).
+  incomplete_error: Option<DumpError>,
+}
+
+/// A framed batch collected from `Reader::with_deferred_digests` ready for `BulkPool` waves.
+#[derive(Default)]
+struct FramedBatch {
+  events: Vec<FramedEvent>,
+  texts: Vec<RawText>,
+  bytes: u64,
+  trailing_error: Option<DumpError>,
+  huge_next: bool,
+}
+
+/// Framing cursor collecting one [`FramedBatch`] from `Importing::reader`.
+#[derive(Default)]
+struct FramingState {
+  batch: FramedBatch,
+  open_text: Option<usize>,
+  in_properties: bool,
+}
+
+/// Active fallback raw `svndiff` delta fed through `Importer`'s streaming window path when its base
+/// could not be statically resolved (e.g. multi-wave intra-revision overwrite or malformed copy).
+struct FallbackDelta {
+  raw: Vec<u8>,
+  offset: usize,
+  decoder: Decoder,
+  finished: bool,
+}
+
+/// Verified wave ready to replay into `Importer` + `ContentStore::put_object_hashed_windows`.
+struct ReplayingWave {
+  events: VecDeque<FramedEvent>,
+  outcomes: Vec<Option<texts::TextOutcome>>,
+  bytes: u64,
+  trailing_error: Option<DumpError>,
+  pending_slot: Option<(usize, String)>,
+  fallback_delta: Option<FallbackDelta>,
+  fallback_in_properties: bool,
+  huge_next: bool,
+}
+
+/// Streaming state for a single oversized text (> wave budget) that streams directly piece-by-piece
+/// without buffering the file whole on the heap.
+struct HugeTextState {
+  header: Option<NodeHeader>,
+  is_delta: bool,
+  in_properties: bool,
+  decoder: Decoder,
+  delta_tail: Vec<u8>,
+}
+
+impl HugeTextState {
+  fn new(header: NodeHeader) -> Self {
+    let is_delta = header
+      .text
+      .as_ref()
+      .is_some_and(|section| section.delta.is_some());
+    let in_properties = header.properties.is_some();
+    Self {
+      header: Some(header),
+      is_delta,
+      in_properties,
+      decoder: Decoder::new(),
+      delta_tail: Vec::new(),
+    }
+  }
+}
+
+/// Current wave lifecycle state on [`Importing`].
+enum WaveState {
+  Framing(FramingState),
+  PendingPrepare(FramedBatch),
+  Replaying(ReplayingWave),
+  StreamingHuge(Box<HugeTextState>),
+}
+
+impl WaveState {
+  /// Heap bytes retained by this wave for shard retention accounting.
+  fn retained_bytes(&self) -> u64 {
+    match self {
+      Self::Framing(framing) => framing.batch.bytes,
+      Self::PendingPrepare(batch) => batch.bytes,
+      Self::Replaying(replaying) => replaying.bytes,
+      Self::StreamingHuge(_) => 0,
+    }
+  }
+}
+
+/// Derived: raw text byte budget for one framed wave of `svn_import` (W13.2-D1, R3). Targets one
+/// content-store window per live `BulkPool` worker so every helper receives work, bounded by half
+/// the batch texts bound (`staging::texts_bound`), half the import room (`room_of`), and half the
+/// shard's admittable room, floored at one window.
+fn wave_budget_bytes(state: &mut ShardState, id: RepositoryId) -> u64 {
+  let window = state
+    .vcs_stores
+    .content()
+    .map_or(state.config.copy_slice_bytes(), |store| {
+      u64::try_from(store.window()).unwrap_or(u64::MAX)
+    })
+    .max(1);
+  let workers = u64::try_from(crate::bulk_pool::worker_count().max(1)).unwrap_or(1);
+  let target = window.saturating_mul(workers);
+  // Derived: keep wave raw + pre-hashed bytes inside half the batch texts bound and half the room.
+  let texts_cap = crate::repository::svn_commit::staging::texts_bound(state, id).bytes / 2;
+  let room_cap = room_of(state) / 2;
+  let admittable_cap = state.store.admittable() / 2;
+  let cap = texts_cap.min(room_cap).min(admittable_cap).max(window);
+  target.min(cap).max(window)
+}
+
+/// Frames dump events and raw text/delta payloads from `Importing::reader` up to `wave_budget_bytes`
+/// or `deadline`.
+fn frame_wave_unit(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  mut framing: FramingState,
+  deadline: u64,
+) -> Result<Unit, LoadFailed> {
+  let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+  let budget = wave_budget_bytes(state, id);
+  loop {
+    importing.fill(slice)?;
+    match step_frame_reader(importing, &mut framing, budget) {
+      Ok(FrameStep::Continue) => {
+        if slates_rt::futures::now_ns() >= deadline {
+          state.count(IMPORT_PAUSES, 1);
+          importing.wave = Some(WaveState::Framing(framing));
+          return Ok(Unit::More);
+        }
+      }
+      Ok(FrameStep::NeedMore) => {
+        if slates_rt::futures::now_ns() >= deadline {
+          importing.wave = Some(WaveState::Framing(framing));
+          return Ok(Unit::More);
+        }
+      }
+      Ok(FrameStep::Ready) => {
+        return Ok(finish_framing(importing, framing.batch));
+      }
+      Err(err) => {
+        return finish_framing_error(state, importing, framing, err);
+      }
+    }
+  }
+}
+
+/// Outcome of one reader step inside [`frame_wave_unit`].
+enum FrameStep {
+  Continue,
+  NeedMore,
+  Ready,
+}
+
+/// Advances `importing.reader` by one event into `framing`.
+fn step_frame_reader(
+  importing: &mut Importing,
+  framing: &mut FramingState,
+  budget: u64,
+) -> Result<FrameStep, DumpError> {
+  let Importing {
+    reader,
+    buffer,
+    ended,
+    needed,
+    framed_revision,
+    pushed_node,
+    ..
+  } = importing;
+  let step = match reader.read(buffer, *ended)? {
+    Read::Event { event, consumed } => {
+      let action = record_framed_event((framed_revision, pushed_node), framing, event, budget);
+      (consumed, Some(action))
+    }
+    Read::NeedMore {
+      consumed,
+      needed: need,
+    } => {
+      *needed = need;
+      (consumed, None)
+    }
+    Read::End => {
+      framing.batch.events.push(FramedEvent::End);
+      return Ok(FrameStep::Ready);
+    }
+  };
+  importing.consume(step.0);
+  match step.1 {
+    None => Ok(FrameStep::NeedMore),
+    Some(action) => Ok(action),
+  }
+}
+
+/// Records one decoded `Event` from `Reader::with_deferred_digests` into `framing`.
+fn record_framed_event(
+  (framed_revision, pushed_node): (&mut Option<u64>, &mut Option<NodeHeader>),
+  framing: &mut FramingState,
+  event: Event<'_>,
+  budget: u64,
+) -> FrameStep {
+  match event {
+    Event::Format(format) => {
+      framing.batch.events.push(FramedEvent::Format(format));
+      FrameStep::Continue
+    }
+    Event::Uuid(uuid) => {
+      framing.batch.events.push(FramedEvent::Uuid(uuid));
+      FrameStep::Continue
+    }
+    Event::Revision(header) => {
+      *framed_revision = Some(header.number);
+      framing.in_properties = header.properties.is_some();
+      framing.batch.events.push(FramedEvent::Revision(header));
+      FrameStep::Continue
+    }
+    Event::Node(header) => record_framed_node(pushed_node, framing, header, budget),
+    Event::Property(prop) => {
+      let ev = match prop {
+        Property::Set { name, value } => FramedEvent::PropertySet {
+          name: name.to_vec(),
+          value: value.to_vec(),
+        },
+        Property::Delete { name } => FramedEvent::PropertyDelete {
+          name: name.to_vec(),
+        },
+      };
+      framing.batch.bytes = framing.batch.bytes.saturating_add(ev.retained_bytes());
+      framing.batch.events.push(ev);
+      FrameStep::Continue
+    }
+    Event::PropertiesEnd => {
+      framing.in_properties = false;
+      framing.batch.events.push(FramedEvent::PropertiesEnd);
+      check_wave_cutoff(framing, budget)
+    }
+    Event::Text(piece) => {
+      if let Some(slot) = framing.open_text
+        && let Some(raw) = framing.batch.texts.get_mut(slot)
+      {
+        raw.raw.extend_from_slice(piece);
+        framing.batch.bytes = framing
+          .batch
+          .bytes
+          .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+      }
+      FrameStep::Continue
+    }
+    Event::TextEnd => {
+      framing.open_text = None;
+      check_wave_cutoff(framing, budget)
+    }
+    Event::Delta(_) | Event::Window(_) => FrameStep::Continue,
+  }
+}
+
+/// Records a framed [`NodeHeader`], deferring a single oversized text (> `budget`) to direct
+/// streaming once prior events replay.
+fn record_framed_node(
+  pushed_node: &mut Option<NodeHeader>,
+  framing: &mut FramingState,
+  header: NodeHeader,
+  budget: u64,
+) -> FrameStep {
+  if header
+    .text
+    .as_ref()
+    .is_some_and(|section| section.length > budget)
+  {
+    *pushed_node = Some(header);
+    framing.batch.huge_next = true;
+    return FrameStep::Ready;
+  }
+  framing.in_properties = header.properties.is_some();
+  let text_slot = header.text.map(|section| {
+    let slot = framing.batch.texts.len();
+    let reserve = usize::try_from(section.length).unwrap_or(0);
+    framing.batch.texts.push(RawText {
+      section,
+      raw: Vec::with_capacity(reserve),
+      incomplete_error: None,
+    });
+    framing.open_text = Some(slot);
+    slot
+  });
+  let ev = FramedEvent::Node { header, text_slot };
+  framing.batch.bytes = framing.batch.bytes.saturating_add(ev.retained_bytes());
+  framing.batch.events.push(ev);
+  check_wave_cutoff(framing, budget)
+}
+
+/// Cuts off the wave between records once buffered bytes reach `budget`.
+fn check_wave_cutoff(framing: &FramingState, budget: u64) -> FrameStep {
+  if framing.open_text.is_none()
+    && !framing.in_properties
+    && !framing.batch.texts.is_empty()
+    && framing.batch.bytes >= budget
+  {
+    FrameStep::Ready
+  } else {
+    FrameStep::Continue
+  }
+}
+
+/// Moves a completed [`FramedBatch`] into `PendingPrepare` (when it carries texts) or straight into
+/// `Replaying` (when it has no texts to hash).
+fn finish_framing(importing: &mut Importing, batch: FramedBatch) -> Unit {
+  if batch.texts.is_empty() {
+    if batch.events.is_empty() && batch.huge_next {
+      if let Some(header) = importing.pushed_node.take() {
+        importing.wave = Some(WaveState::StreamingHuge(Box::new(HugeTextState::new(
+          header,
+        ))));
+      }
+      return Unit::More;
+    }
+    importing.wave = Some(WaveState::Replaying(ReplayingWave {
+      events: batch.events.into(),
+      outcomes: Vec::new(),
+      bytes: batch.bytes,
+      trailing_error: batch.trailing_error,
+      pending_slot: None,
+      fallback_delta: None,
+      fallback_in_properties: false,
+      huge_next: batch.huge_next,
+    }));
+    return Unit::More;
+  }
+  importing.wave = Some(WaveState::PendingPrepare(batch));
+  Unit::Owed
+}
+
+/// Handles a [`DumpError`] hit during framing: fails immediately when no earlier events were
+/// framed, otherwise records the error at the end of the wave so earlier revisions commit and land
+/// in exact stream order first.
+fn finish_framing_error(
+  state: &ShardState,
+  importing: &mut Importing,
+  mut framing: FramingState,
+  err: DumpError,
+) -> Result<Unit, LoadFailed> {
+  if framing.batch.events.is_empty() {
+    let refusal = importing
+      .importer
+      .record_refusal(MigrationRefusal::Stream(err));
+    return Err(refused(state, refusal, importing.importer.loading()));
+  }
+  if let Some(slot) = framing.open_text.take()
+    && let Some(raw) = framing.batch.texts.get_mut(slot)
+  {
+    raw.incomplete_error = Some(err);
+  }
+  framing.batch.trailing_error = Some(err);
+  Ok(finish_framing(importing, framing.batch))
+}
+
+/// Where a path's text comes from at a point in the framed wave (topological base resolver).
+#[derive(Clone, Debug)]
+enum PathText {
+  InBatch(usize),
+  Committed { rev: u64, path: String },
+  Empty,
+  Deferred,
+}
+
+/// Chronological directory copy/clear operations within a wave's virtual tree.
+#[derive(Clone)]
+enum DirOp {
+  Clear(String),
+  CopyCommitted {
+    dst: String,
+    rev: u64,
+    src: String,
+  },
+  CopyInBatch {
+    dst: String,
+    src_rev: u64,
+    src: String,
+  },
+}
+
+/// Lightweight virtual tree tracking path -> text producer across revisions inside one wave.
+#[derive(Clone, Default)]
+struct VirtualTree {
+  files: BTreeMap<String, Option<PathText>>,
+  dir_ops: Vec<DirOp>,
+}
+
+impl VirtualTree {
+  /// Marks `prefix` and everything beneath it cleared/deleted.
+  fn clear_prefix(&mut self, prefix: &str) {
+    self
+      .files
+      .retain(|path, _| !path_at_or_beneath(path, prefix));
+    self.dir_ops.push(DirOp::Clear(prefix.to_owned()));
+  }
+
+  /// Resolves `path`'s current [`PathText`] against `self`, earlier in-wave revision `snapshots`,
+  /// and committed `youngest`. Bounded by `snapshots.len() + 1` steps (strictly acyclic).
+  fn resolve(&self, path: &str, snapshots: &BTreeMap<u64, VirtualTree>, youngest: u64) -> PathText {
+    let mut current_tree = self;
+    let mut current_path = path.to_owned();
+    let max_hops = snapshots.len().saturating_add(1);
+    for _ in 0..max_hops {
+      if let Some(entry) = current_tree.files.get(&current_path) {
+        return entry.clone().unwrap_or(PathText::Deferred);
+      }
+      match match_dir_op(&current_tree.dir_ops, &current_path) {
+        None => {
+          return PathText::Committed {
+            rev: youngest,
+            path: current_path,
+          };
+        }
+        Some(DirMatch::Cleared) => return PathText::Deferred,
+        Some(DirMatch::Committed { rev, mapped }) => {
+          return PathText::Committed { rev, path: mapped };
+        }
+        Some(DirMatch::InBatch { src_rev, mapped }) => {
+          let Some(snap) = snapshots.get(&src_rev) else {
+            return PathText::Deferred;
+          };
+          current_tree = snap;
+          current_path = mapped;
+        }
+      }
+    }
+    PathText::Deferred
+  }
+}
+
+/// Result of matching `path` against a tree's chronological [`DirOp`]s.
+enum DirMatch {
+  Cleared,
+  Committed { rev: u64, mapped: String },
+  InBatch { src_rev: u64, mapped: String },
+}
+
+/// Finds the latest [`DirOp`] covering `path` and rewrites `path` into the source tree if copied.
+fn match_dir_op(ops: &[DirOp], path: &str) -> Option<DirMatch> {
+  for op in ops.iter().rev() {
+    match op {
+      DirOp::Clear(prefix) if path_at_or_beneath(path, prefix) => return Some(DirMatch::Cleared),
+      DirOp::CopyCommitted { dst, rev, src } if path_at_or_beneath(path, dst) => {
+        return Some(DirMatch::Committed {
+          rev: *rev,
+          mapped: remap_path(path, dst, src),
+        });
+      }
+      DirOp::CopyInBatch { dst, src_rev, src } if path_at_or_beneath(path, dst) => {
+        return Some(DirMatch::InBatch {
+          src_rev: *src_rev,
+          mapped: remap_path(path, dst, src),
+        });
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+/// Whether `path` equals `prefix` or stands beneath `prefix/`.
+fn path_at_or_beneath(path: &str, prefix: &str) -> bool {
+  if prefix == "/" {
+    return true;
+  }
+  path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// Remaps `path` under `dst` to its corresponding path under `src`.
+fn remap_path(path: &str, dst: &str, src: &str) -> String {
+  let suffix = if dst == "/" {
+    path.strip_prefix('/').unwrap_or(path)
+  } else {
+    path
+      .strip_prefix(dst)
+      .and_then(|rest| rest.strip_prefix('/'))
+      .unwrap_or("")
+  };
+  if suffix.is_empty() {
+    src.to_owned()
+  } else if src == "/" {
+    format!("/{suffix}")
+  } else {
+    format!("{src}/{suffix}")
+  }
+}
+
+/// Resolved execution plan for one slot in a [`FramedBatch`].
+enum SlotPlan {
+  /// Whole text (independent, Wave 0).
+  Whole { skipped: bool },
+  /// `svndiff` delta in a skipped resumed revision (syntax check only, Wave 0).
+  SkippedDelta,
+  /// `svndiff` delta against the empty base (independent, Wave 0).
+  DeltaEmpty,
+  /// `svndiff` delta against an already-committed text in `repository` (Wave 0).
+  DeltaCommitted { identity: ContentIdentity, len: u64 },
+  /// `svndiff` delta against an earlier slot `pred` in this same wave (Wave `depth[pred] + 1`).
+  DeltaInBatch { pred: usize },
+  /// Statically unresolvable delta base -> replay raw bytes via `Importer` fallback.
+  Fallback,
+  /// Mid-text stream error recorded during framing.
+  Incomplete(DumpError),
+}
+
+/// Topological wave schedule for a [`FramedBatch`].
+struct WavePlan {
+  plans: Vec<SlotPlan>,
+  waves: Vec<Vec<usize>>,
+  needed_as_base: Vec<bool>,
+  committed_bases: Vec<(ContentIdentity, u64)>,
+}
+
+/// Builds the topological wave plan for `batch` against `records` and any paths already touched in
+/// the currently open revision before this wave.
+fn plan_waves(
+  records: &slates_svn::migration::Repository,
+  batch: &FramedBatch,
+  open_rev: Option<u64>,
+  open_touched: &BTreeSet<String>,
+  open_dir_dirty: &[String],
+) -> WavePlan {
+  let youngest = records.youngest();
+  let mut snapshots: BTreeMap<u64, VirtualTree> = BTreeMap::new();
+  let mut tree = VirtualTree::default();
+  let mut current_rev = open_rev;
+  let mut plans: Vec<Option<SlotPlan>> = (0..batch.texts.len()).map(|_| None).collect();
+  for ev in &batch.events {
+    match ev {
+      FramedEvent::Revision(rev) => {
+        if let Some(prev) = current_rev
+          && prev > youngest
+        {
+          snapshots.insert(prev, tree.clone());
+        }
+        current_rev = Some(rev.number);
+      }
+      FramedEvent::Node { header, text_slot } => {
+        let rev = current_rev.unwrap_or(0);
+        let skipped = rev <= youngest;
+        plan_node_event(
+          records,
+          (youngest, rev, skipped),
+          (
+            &mut tree,
+            &snapshots,
+            open_rev,
+            open_touched,
+            open_dir_dirty,
+          ),
+          (header, *text_slot),
+          (&batch.texts, &mut plans),
+        );
+      }
+      _ => {}
+    }
+  }
+  finalize_wave_plan(plans)
+}
+
+/// Updates `tree` for one node event and assigns its [`SlotPlan`] when `text_slot` is `Some`.
+fn plan_node_event(
+  records: &slates_svn::migration::Repository,
+  (youngest, rev, skipped): (u64, u64, bool),
+  (tree, snapshots, open_rev, open_touched, open_dir_dirty): (
+    &mut VirtualTree,
+    &BTreeMap<u64, VirtualTree>,
+    Option<u64>,
+    &BTreeSet<String>,
+    &[String],
+  ),
+  (header, text_slot): (&NodeHeader, Option<usize>),
+  (texts, plans): (&[RawText], &mut [Option<SlotPlan>]),
+) {
+  if skipped {
+    if let Some(slot) = text_slot
+      && let Some(raw) = texts.get(slot)
+      && let Some(plan) = plans.get_mut(slot)
+    {
+      *plan = Some(if let Some(err) = raw.incomplete_error {
+        SlotPlan::Incomplete(err)
+      } else if raw.section.delta.is_some() {
+        SlotPlan::SkippedDelta
+      } else {
+        SlotPlan::Whole { skipped: true }
+      });
+    }
+    return;
+  }
+  let Some(path) = Importer::canonicalize_path(&header.path) else {
+    assign_fallback_or_incomplete(text_slot, texts, plans);
+    return;
+  };
+  let base_before = apply_virtual_node(
+    tree,
+    snapshots,
+    (youngest, rev, open_rev),
+    (open_touched, open_dir_dirty),
+    (&path, header),
+  );
+  let Some(slot) = text_slot else {
+    return;
+  };
+  let Some(raw) = texts.get(slot) else {
+    return;
+  };
+  let resolved = resolve_slot_plan(records, raw, base_before);
+  if let Some(entry) = plans.get_mut(slot) {
+    *entry = Some(resolved);
+  }
+  tree.files.insert(path, Some(PathText::InBatch(slot)));
+}
+
+/// Assigns `Incomplete` or `Fallback` when a node path could not be canonicalized.
+fn assign_fallback_or_incomplete(
+  text_slot: Option<usize>,
+  texts: &[RawText],
+  plans: &mut [Option<SlotPlan>],
+) {
+  if let Some(slot) = text_slot
+    && let Some(raw) = texts.get(slot)
+    && let Some(entry) = plans.get_mut(slot)
+  {
+    *entry = Some(match raw.incomplete_error {
+      Some(err) => SlotPlan::Incomplete(err),
+      None if raw.section.delta.is_none() => SlotPlan::Whole { skipped: false },
+      None => SlotPlan::Fallback,
+    });
+  }
+}
+
+/// Applies `header`'s structural tree mutation to `tree` and returns the node's pre-text base.
+fn apply_virtual_node(
+  tree: &mut VirtualTree,
+  snapshots: &BTreeMap<u64, VirtualTree>,
+  (youngest, rev, open_rev): (u64, u64, Option<u64>),
+  (open_touched, open_dir_dirty): (&BTreeSet<String>, &[String]),
+  (path, header): (&str, &NodeHeader),
+) -> PathText {
+  match header.action {
+    NodeAction::Delete => {
+      tree.clear_prefix(path);
+      PathText::Deferred
+    }
+    NodeAction::Change => {
+      if open_rev == Some(rev) && is_open_rev_dirty(path, open_touched, open_dir_dirty) {
+        PathText::Deferred
+      } else {
+        tree.resolve(path, snapshots, youngest)
+      }
+    }
+    NodeAction::Add | NodeAction::Replace => {
+      if header.action == NodeAction::Replace {
+        tree.clear_prefix(path);
+      }
+      apply_virtual_add(tree, snapshots, (youngest, rev), (path, header))
+    }
+  }
+}
+
+/// Applies an `Add` or `Replace` node (with optional `copy_from`) to `tree`.
+fn apply_virtual_add(
+  tree: &mut VirtualTree,
+  snapshots: &BTreeMap<u64, VirtualTree>,
+  (youngest, rev): (u64, u64),
+  (path, header): (&str, &NodeHeader),
+) -> PathText {
+  let Some(copy) = &header.copy_from else {
+    if header.kind == Some(NodeKind::Directory) {
+      tree.clear_prefix(path);
+      return PathText::Deferred;
+    }
+    tree.files.insert(path.to_owned(), Some(PathText::Empty));
+    return PathText::Empty;
+  };
+  let Some(src_path) = Importer::canonicalize_path(&copy.path) else {
+    return PathText::Deferred;
+  };
+  if copy.revision >= rev {
+    return PathText::Deferred;
+  }
+  if header.kind == Some(NodeKind::Directory) {
+    let op = if copy.revision <= youngest {
+      DirOp::CopyCommitted {
+        dst: path.to_owned(),
+        rev: copy.revision,
+        src: src_path,
+      }
+    } else {
+      DirOp::CopyInBatch {
+        dst: path.to_owned(),
+        src_rev: copy.revision,
+        src: src_path,
+      }
+    };
+    tree.dir_ops.push(op);
+    return PathText::Deferred;
+  }
+  let base = if copy.revision <= youngest {
+    PathText::Committed {
+      rev: copy.revision,
+      path: src_path,
+    }
+  } else {
+    snapshots
+      .get(&copy.revision)
+      .map_or(PathText::Deferred, |snap| {
+        snap.resolve(&src_path, snapshots, youngest)
+      })
+  };
+  tree.files.insert(path.to_owned(), Some(base.clone()));
+  base
+}
+
+/// Checks whether `path` was modified or beneath a copied/cleared dir in an earlier wave of the
+/// same open revision.
+fn is_open_rev_dirty(path: &str, touched: &BTreeSet<String>, dir_dirty: &[String]) -> bool {
+  touched.contains(path)
+    || dir_dirty
+      .iter()
+      .any(|prefix| path_at_or_beneath(path, prefix))
+}
+
+/// Converts a resolved [`PathText`] into a concrete [`SlotPlan`] for `raw`.
+fn resolve_slot_plan(
+  records: &slates_svn::migration::Repository,
+  raw: &RawText,
+  base: PathText,
+) -> SlotPlan {
+  if let Some(err) = raw.incomplete_error {
+    return SlotPlan::Incomplete(err);
+  }
+  if raw.section.delta.is_none() {
+    return SlotPlan::Whole { skipped: false };
+  }
+  match base {
+    PathText::Empty => SlotPlan::DeltaEmpty,
+    PathText::InBatch(pred) => SlotPlan::DeltaInBatch { pred },
+    PathText::Committed { rev, path } => match records.index().node(&path, rev) {
+      Ok(Some(node)) if node.kind() == NodeKind::File => match node.text() {
+        Some(text) => SlotPlan::DeltaCommitted {
+          identity: text.identity,
+          len: text.size,
+        },
+        None => SlotPlan::DeltaEmpty,
+      },
+      _ => SlotPlan::Fallback,
+    },
+    PathText::Deferred => SlotPlan::Fallback,
+  }
+}
+
+/// Computes topological wave depths, `needed_as_base` flags, and deduplicated Wave-0 committed
+/// bases from per-slot plans.
+fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>) -> WavePlan {
+  let count = raw_plans.len();
+  let plans: Vec<SlotPlan> = raw_plans
+    .into_iter()
+    .map(|plan| plan.unwrap_or(SlotPlan::Fallback))
+    .collect();
+  let mut depths = vec![0usize; count];
+  let mut needed_as_base = vec![false; count];
+  let mut committed_set = BTreeMap::new();
+  let mut waves: Vec<Vec<usize>> = Vec::new();
+  for (slot, plan) in plans.iter().enumerate() {
+    let depth = match *plan {
+      SlotPlan::DeltaInBatch { pred } => {
+        if let Some(flag) = needed_as_base.get_mut(pred) {
+          *flag = true;
+        }
+        depths.get(pred).copied().unwrap_or(0).saturating_add(1)
+      }
+      SlotPlan::DeltaCommitted { identity, len } => {
+        committed_set.entry(identity).or_insert(len);
+        0
+      }
+      _ => 0,
+    };
+    if let Some(entry) = depths.get_mut(slot) {
+      *entry = depth;
+    }
+    if waves.len() <= depth {
+      waves.resize_with(depth.saturating_add(1), Vec::new);
+    }
+    if let Some(wave) = waves.get_mut(depth) {
+      wave.push(slot);
+    }
+  }
+  WavePlan {
+    plans,
+    waves,
+    needed_as_base,
+    committed_bases: committed_set.into_iter().collect(),
+  }
+}
+
+/// Prepares a pending [`FramedBatch`] across topological `BulkPool` waves (W13.2-D1).
+async fn prepare_owed_wave(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
+  let taken = crate::state::with_state(|state| {
+    let (batch, admission) = {
+      let importing = state.vcs_stores.svn_imports.get_mut(&id)?;
+      if !matches!(importing.wave, Some(WaveState::PendingPrepare(_))) {
+        return None;
+      }
+      let Some(WaveState::PendingPrepare(batch)) = importing.wave.take() else {
+        return None;
+      };
+      (batch, importing.admission_bytes)
+    };
+    let importing = state.vcs_stores.svn_imports.get(&id)?;
+    let records = state.vcs_stores.subversion_records(id)?;
+    let plan = plan_waves(
+      records,
+      &batch,
+      importing.framed_revision,
+      &importing.open_rev_touched,
+      &importing.open_rev_dir_dirty,
+    );
+    let window = state.vcs_stores.content().map_or(
+      usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX),
+      |store| store.window(),
+    );
+    Some((batch, plan, window, admission))
+  })?;
+  let Some((batch, plan, window, admission)) = taken else {
+    return Some(Ok(()));
+  };
+  let committed = fetch_committed_bases(id, &plan.committed_bases).await?;
+  let (outcomes, parallel_bytes) =
+    execute_topological_waves(batch.texts, &plan, &committed, (window, admission)).await;
+  let retained_events = batch
+    .events
+    .iter()
+    .fold(0u64, |acc, ev| acc.saturating_add(ev.retained_bytes()));
+  let retained_outcomes = outcomes.iter().fold(0u64, |acc, out| {
+    acc.saturating_add(out.as_ref().map_or(0, texts::TextOutcome::retained_bytes))
+  });
+  let replaying = ReplayingWave {
+    events: batch.events.into(),
+    outcomes,
+    bytes: retained_events.saturating_add(retained_outcomes),
+    trailing_error: batch.trailing_error,
+    pending_slot: None,
+    fallback_delta: None,
+    fallback_in_properties: false,
+    huge_next: batch.huge_next,
+  };
+  crate::state::with_state(|state| {
+    if parallel_bytes > 0 {
+      state.count(SVN_IMPORT_PARALLEL_BYTES, parallel_bytes);
+    }
+    if let Some(importing) = state.vcs_stores.svn_imports.get_mut(&id) {
+      importing.wave = Some(WaveState::Replaying(replaying));
+    }
+    Ok(())
+  })
+}
+
+/// Fetches all unique Wave-0 committed bases (from RAM first, else through the node's store).
+async fn fetch_committed_bases(
+  id: RepositoryId,
+  bases: &[(ContentIdentity, u64)],
+) -> Option<BTreeMap<ContentIdentity, Vec<u8>>> {
+  let mut found = BTreeMap::new();
+  let mut missing = Vec::new();
+  crate::state::with_state(|state| {
+    for &(identity, len) in bases {
+      if let Some(bytes) = base_in_ram(state, id, &identity) {
+        found.insert(identity, bytes);
+      } else {
+        missing.push((identity, len));
+      }
+    }
+  })?;
+  for (identity, len) in missing {
+    let brought = super::svn_texts::bring_whole(id, identity, len).await;
+    crate::state::with_state(|state| {
+      if brought {
+        if let Some(bytes) = base_in_ram(state, id, &identity) {
+          found.insert(identity, bytes);
+        }
+        crate::vcs_store::name_holds::give_back_brought(state, &[identity]);
+      }
+    })?;
+  }
+  Some(found)
+}
+
+/// One self-contained job dispatched to `BulkPool` inside a topological wave.
+enum WaveJob {
+  Whole {
+    slot: usize,
+    raw: Vec<u8>,
+    expected: (
+      Option<slates_svn::dump::Md5>,
+      Option<slates_svn::dump::Sha1>,
+    ),
+    skipped: bool,
+  },
+  Delta {
+    slot: usize,
+    raw: Vec<u8>,
+    base: Vec<u8>,
+    expected: (
+      Option<slates_svn::dump::Md5>,
+      Option<slates_svn::dump::Sha1>,
+    ),
+    skipped: bool,
+  },
+}
+
+/// Executes all topological waves in `plan` in wave order (`Wave 0`, `Wave 1`, ..., `Wave K`) via
+/// `crate::bulk_pool::run_batch`, returning per-slot [`texts::TextOutcome`]s and verified byte
+/// count for [`SVN_IMPORT_PARALLEL_BYTES`].
+async fn execute_topological_waves(
+  texts: Vec<RawText>,
+  plan: &WavePlan,
+  committed: &BTreeMap<ContentIdentity, Vec<u8>>,
+  (window, admission): (usize, usize),
+) -> (Vec<Option<texts::TextOutcome>>, u64) {
+  let count = texts.len();
+  let mut raw_slots: Vec<Option<RawText>> = texts.into_iter().map(Some).collect();
+  let mut outcomes: Vec<Option<texts::TextOutcome>> = (0..count).map(|_| None).collect();
+  let mut parallel_bytes = 0u64;
+  for wave in &plan.waves {
+    let mut jobs = Vec::with_capacity(wave.len());
+    for &slot in wave {
+      build_wave_job(
+        slot,
+        &mut raw_slots,
+        &plan.plans,
+        committed,
+        &mut outcomes,
+        &mut jobs,
+      );
+    }
+    if jobs.is_empty() {
+      continue;
+    }
+    let results = crate::bulk_pool::run_batch(jobs, move |job| match job {
+      WaveJob::Whole {
+        slot,
+        raw,
+        expected,
+        skipped,
+      } => (slot, texts::hash_whole_text(raw, expected, window, skipped)),
+      WaveJob::Delta {
+        slot,
+        raw,
+        base,
+        expected,
+        skipped,
+      } => (
+        slot,
+        texts::apply_and_hash_delta(raw, &base, expected, (window, admission), skipped),
+      ),
+    })
+    .await;
+    for (slot, outcome) in results {
+      if let texts::TextOutcome::Ready { size, .. } = &outcome {
+        parallel_bytes = parallel_bytes.saturating_add(*size);
+      }
+      if let Some(entry) = outcomes.get_mut(slot) {
+        *entry = Some(outcome);
+      }
+    }
+  }
+  let _ = &plan.needed_as_base;
+  (outcomes, parallel_bytes)
+}
+
+/// Builds one [`WaveJob`] for `slot` or fills its immediate outcome (`Incomplete`, `Fallback`, or
+/// `SkippedAfterError`).
+fn build_wave_job(
+  slot: usize,
+  raw_slots: &mut [Option<RawText>],
+  plans: &[SlotPlan],
+  committed: &BTreeMap<ContentIdentity, Vec<u8>>,
+  outcomes: &mut [Option<texts::TextOutcome>],
+  jobs: &mut Vec<WaveJob>,
+) {
+  let Some(raw) = raw_slots.get_mut(slot).and_then(Option::take) else {
+    return;
+  };
+  let expected = (raw.section.md5, raw.section.sha1);
+  let immediate = match plans.get(slot) {
+    Some(SlotPlan::Whole { skipped }) => {
+      jobs.push(WaveJob::Whole {
+        slot,
+        raw: raw.raw,
+        expected,
+        skipped: *skipped,
+      });
+      return;
+    }
+    Some(SlotPlan::SkippedDelta) => {
+      jobs.push(WaveJob::Delta {
+        slot,
+        raw: raw.raw,
+        base: Vec::new(),
+        expected,
+        skipped: true,
+      });
+      return;
+    }
+    Some(SlotPlan::DeltaEmpty) => {
+      jobs.push(WaveJob::Delta {
+        slot,
+        raw: raw.raw,
+        base: Vec::new(),
+        expected,
+        skipped: false,
+      });
+      return;
+    }
+    Some(SlotPlan::DeltaCommitted { identity, .. }) => match committed.get(identity) {
+      Some(base) => {
+        jobs.push(WaveJob::Delta {
+          slot,
+          raw: raw.raw,
+          base: base.clone(),
+          expected,
+          skipped: false,
+        });
+        return;
+      }
+      None => texts::TextOutcome::Fallback(raw.raw),
+    },
+    Some(SlotPlan::DeltaInBatch { pred }) => match outcomes.get(*pred).and_then(Option::as_ref) {
+      Some(texts::TextOutcome::Ready { data, .. }) => {
+        jobs.push(WaveJob::Delta {
+          slot,
+          raw: raw.raw,
+          base: data.clone_bytes(),
+          expected,
+          skipped: false,
+        });
+        return;
+      }
+      Some(texts::TextOutcome::Fallback(_)) => texts::TextOutcome::Fallback(raw.raw),
+      _ => texts::TextOutcome::SkippedAfterError,
+    },
+    Some(SlotPlan::Incomplete(err)) => texts::TextOutcome::StreamError(*err),
+    Some(SlotPlan::Fallback) | None => texts::TextOutcome::Fallback(raw.raw),
+  };
+  if let Some(entry) = outcomes.get_mut(slot) {
+    *entry = Some(immediate);
+  }
+}
+
+/// Replays pre-verified events and `HashedWindows` texts from `replaying` into `Importer` +
+/// `ContentStore::put_object_hashed_windows` up to `deadline`.
+fn replay_wave_unit(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  mut replaying: ReplayingWave,
+  deadline: u64,
+) -> Result<Unit, LoadFailed> {
+  crate::vcs_store::lend_svn(state, id, 0);
+  let lent = replaying
+    .bytes
+    .max(u64::try_from(importing.buffer.len()).unwrap_or(u64::MAX));
+  let answer = crate::vcs_store::within_budget(state, lent, |stores| {
+    let Some((records, store)) = stores.subversion_with_content(id) else {
+      return Err(LoadFailed::NoStore);
+    };
+    Ok(replay_wave_inner(
+      (records, store),
+      importing,
+      &mut replaying,
+      deadline,
+    ))
+  });
+  crate::vcs_store::settle_svn(state, id);
+  settle_replay_step(state, id, importing, replaying, answer?)
+}
+
+/// Inner replay step outcome before settling `WaveState` on `Importing`.
+enum ReplayStep {
+  Paused,
+  Closing,
+  Commit(Record),
+  NeedBase(ContentIdentity),
+  WaveDrained,
+  StreamEnded,
+}
+
+/// Runs framed events & pre-verified text admissions in stream order until a revision commits,
+/// `deadline` fires, a fallback base is needed, or the wave ends.
+fn replay_wave_inner(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  deadline: u64,
+) -> Result<ReplayStep, MigrationRefusal> {
+  if importing.importer.advance_pending(records)? {
+    return Ok(ReplayStep::StreamEnded);
+  }
+  let mut spent = || slates_rt::futures::now_ns() >= deadline;
+  loop {
+    if let Some(step) = step_fallback_delta((records, store), importing, replaying, &mut spent)? {
+      return Ok(step);
+    }
+    let Some(ev) = replaying.events.pop_front() else {
+      if let Some(err) = replaying.trailing_error.take() {
+        return Err(
+          importing
+            .importer
+            .record_refusal(MigrationRefusal::Stream(err)),
+        );
+      }
+      return Ok(ReplayStep::WaveDrained);
+    };
+    replaying.bytes = replaying.bytes.saturating_sub(ev.retained_bytes());
+    if let Some(step) =
+      apply_replayed_event((records, store), importing, replaying, ev, &mut spent)?
+    {
+      return Ok(step);
+    }
+    if importing.importer.closing() {
+      return Ok(ReplayStep::Closing);
+    }
+    if spent() {
+      return Ok(ReplayStep::Paused);
+    }
+  }
+}
+
+/// Applies one [`FramedEvent`] during replay, admitting pre-verified texts right after the node (or
+/// after `PropertiesEnd` when the node also carries a property section).
+fn apply_replayed_event(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  ev: FramedEvent,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  match ev {
+    FramedEvent::Format(format) => {
+      let _ = importing.importer.apply_framed_event(
+        (records, &sink),
+        Event::Format(format),
+        true,
+        spent,
+      )?;
+      Ok(None)
+    }
+    FramedEvent::Uuid(uuid) => {
+      let made =
+        importing
+          .importer
+          .apply_framed_event((records, &sink), Event::Uuid(uuid), true, spent)?;
+      Ok(made.map(|record| ReplayStep::Commit(*record)))
+    }
+    FramedEvent::Revision(header) => {
+      importing.open_rev_touched.clear();
+      importing.open_rev_dir_dirty.clear();
+      let made = importing.importer.apply_framed_event(
+        (records, &sink),
+        Event::Revision(header),
+        true,
+        spent,
+      )?;
+      Ok(made.map(|record| ReplayStep::Commit(*record)))
+    }
+    FramedEvent::Node { header, text_slot } => apply_replayed_node(
+      (records, store),
+      importing,
+      replaying,
+      header,
+      text_slot,
+      spent,
+    ),
+    FramedEvent::PropertySet { name, value } => {
+      let _ = importing.importer.apply_framed_event(
+        (records, &sink),
+        Event::Property(Property::Set {
+          name: &name,
+          value: &value,
+        }),
+        true,
+        spent,
+      )?;
+      Ok(None)
+    }
+    FramedEvent::PropertyDelete { name } => {
+      let _ = importing.importer.apply_framed_event(
+        (records, &sink),
+        Event::Property(Property::Delete { name: &name }),
+        true,
+        spent,
+      )?;
+      Ok(None)
+    }
+    FramedEvent::PropertiesEnd => {
+      let _ = importing.importer.apply_framed_event(
+        (records, &sink),
+        Event::PropertiesEnd,
+        true,
+        spent,
+      )?;
+      drop(sink);
+      replaying.fallback_in_properties = false;
+      if let Some((slot, path)) = replaying.pending_slot.take() {
+        return admit_slot_outcome((records, store), importing, replaying, slot, &path);
+      }
+      Ok(None)
+    }
+    FramedEvent::End => match importing.importer.finish_framed_stream(records, spent)? {
+      Imported::Commit { record, .. } => Ok(Some(ReplayStep::Commit(*record))),
+      Imported::NeedMore { .. } => Ok(Some(ReplayStep::Closing)),
+      Imported::Done => Ok(Some(ReplayStep::StreamEnded)),
+      Imported::Base { text, .. } => Ok(Some(ReplayStep::NeedBase(text))),
+    },
+  }
+}
+
+/// Applies a replayed `Node` event, choosing deferred pre-verified admission vs fallback streaming.
+fn apply_replayed_node(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  header: NodeHeader,
+  text_slot: Option<usize>,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  if !importing.importer.is_skipping() {
+    track_open_rev_mutation(importing, &header);
+  }
+  let has_props = header.properties.is_some();
+  let path_for_err = Importer::canonicalize_path(&header.path).unwrap_or_default();
+  let is_fallback = text_slot.is_some_and(|slot| {
+    matches!(
+      replaying.outcomes.get(slot).and_then(Option::as_ref),
+      Some(texts::TextOutcome::Fallback(_))
+    )
+  });
+  let defer_text = !is_fallback;
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  let _ = importing.importer.apply_framed_event(
+    (records, &sink),
+    Event::Node(header),
+    defer_text,
+    spent,
+  )?;
+  drop(sink);
+  if is_fallback {
+    let raw = text_slot
+      .and_then(|slot| replaying.outcomes.get_mut(slot).and_then(Option::take))
+      .and_then(|out| match out {
+        texts::TextOutcome::Fallback(raw) => {
+          replaying.bytes = replaying
+            .bytes
+            .saturating_sub(u64::try_from(raw.len()).unwrap_or(u64::MAX));
+          Some(raw)
+        }
+        _ => None,
+      })
+      .unwrap_or_default();
+    replaying.fallback_delta = Some(FallbackDelta {
+      raw,
+      offset: 0,
+      decoder: Decoder::new(),
+      finished: false,
+    });
+    replaying.fallback_in_properties = has_props;
+    if let Some(base_id) = importing.importer.take_wanted_base() {
+      return Ok(Some(ReplayStep::NeedBase(base_id)));
+    }
+    return Ok(None);
+  }
+  let Some(slot) = text_slot else {
+    return Ok(None);
+  };
+  if has_props {
+    replaying.pending_slot = Some((slot, path_for_err));
+    return Ok(None);
+  }
+  admit_slot_outcome((records, store), importing, replaying, slot, &path_for_err)
+}
+
+/// Records paths/dirs touched in the currently open revision so subsequent waves of the same
+/// revision never mis-resolve an intra-revision delta base.
+fn track_open_rev_mutation(importing: &mut Importing, header: &NodeHeader) {
+  let Some(path) = Importer::canonicalize_path(&header.path) else {
+    return;
+  };
+  if header.action == NodeAction::Delete
+    || header.kind == Some(NodeKind::Directory)
+    || header.action == NodeAction::Replace
+  {
+    importing.open_rev_dir_dirty.push(path.clone());
+  }
+  importing.open_rev_touched.insert(path);
+}
+
+/// Admits one pre-verified [`texts::TextOutcome`] into `ContentStore` via
+/// `ContentStore::put_object_hashed_windows` and onto `Importer` via `admit_verified_text`.
+fn admit_slot_outcome(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  slot: usize,
+  path: &str,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  let outcome = replaying
+    .outcomes
+    .get_mut(slot)
+    .and_then(Option::take)
+    .ok_or(MigrationRefusal::Corrupt)?;
+  replaying.bytes = replaying.bytes.saturating_sub(outcome.retained_bytes());
+  match outcome {
+    texts::TextOutcome::Ready {
+      data,
+      md5,
+      sha1,
+      size,
+    } => {
+      if importing.importer.is_skipping() {
+        return Ok(None);
+      }
+      let identity =
+        importing
+          .texts
+          .admit_prehashed(store, &data)
+          .map_err(|refused| match refused {
+            slates_svn::commit::drive::TextRefused::Room { available } => MigrationRefusal::Room {
+              needed: size,
+              room: available,
+            },
+            _ => MigrationRefusal::Corrupt,
+          })?;
+      if identity != data.identity() {
+        return Err(importing.importer.record_refusal(MigrationRefusal::Corrupt));
+      }
+      importing
+        .importer
+        .admit_verified_text(records, (identity, md5, sha1, size))?;
+      Ok(None)
+    }
+    texts::TextOutcome::SkippedOk => Ok(None),
+    texts::TextOutcome::StreamError(err) => Err(
+      importing
+        .importer
+        .record_refusal(MigrationRefusal::Stream(err)),
+    ),
+    texts::TextOutcome::DeltaError(err) => Err(
+      importing
+        .importer
+        .record_refusal(MigrationRefusal::Delta(err)),
+    ),
+    texts::TextOutcome::DeltaChecksumMismatch { expected, actual } => Err(
+      importing
+        .importer
+        .record_refusal(MigrationRefusal::ChecksumMismatch {
+          path: path.to_owned(),
+          expected,
+          actual,
+        }),
+    ),
+    texts::TextOutcome::Fallback(_) | texts::TextOutcome::SkippedAfterError => {
+      Err(importing.importer.record_refusal(MigrationRefusal::Corrupt))
+    }
+  }
+}
+
+/// Feeds windows of an active [`FallbackDelta`] into `Importer`'s streaming delta path.
+fn step_fallback_delta(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  if replaying.fallback_delta.is_none() || replaying.fallback_in_properties {
+    return Ok(None);
+  }
+  let admission = importing.admission_bytes;
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  let Some(fallback) = replaying.fallback_delta.as_mut() else {
+    return Ok(None);
+  };
+  while !fallback.finished {
+    if fallback.offset >= fallback.raw.len() {
+      fallback.decoder.finish(&[]).map_err(|err| {
+        importing
+          .importer
+          .record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err)))
+      })?;
+      let _ =
+        importing
+          .importer
+          .apply_framed_event((records, &sink), Event::TextEnd, false, spent)?;
+      fallback.finished = true;
+      break;
+    }
+    let rest = fallback.raw.get(fallback.offset..).unwrap_or_default();
+    let (ev, consumed) =
+      decode_fallback_event(&mut fallback.decoder, rest, admission).map_err(|err| {
+        importing
+          .importer
+          .record_refusal(MigrationRefusal::Stream(err))
+      })?;
+    fallback.offset = fallback.offset.saturating_add(consumed);
+    let _ = importing
+      .importer
+      .apply_framed_event((records, &sink), ev, false, spent)?;
+    if spent() {
+      return Ok(Some(ReplayStep::Paused));
+    }
+  }
+  replaying.fallback_delta = None;
+  Ok(None)
+}
+
+/// Decodes one svndiff header or window for a fallback or oversized streaming delta.
+fn decode_fallback_event(
+  decoder: &mut Decoder,
+  rest: &[u8],
+  admission: usize,
+) -> Result<(Event<'static>, usize), DumpError> {
+  match decoder.decode(rest).map_err(DumpError::Svndiff)? {
+    Decoded::Header { version, consumed } => {
+      if consumed > admission {
+        return Err(DumpError::PastAdmission {
+          needed: consumed,
+          admitted: admission,
+        });
+      }
+      Ok((Event::Delta(version), consumed))
+    }
+    Decoded::Window { window, consumed } => {
+      if consumed > admission {
+        return Err(DumpError::PastAdmission {
+          needed: consumed,
+          admitted: admission,
+        });
+      }
+      Ok((Event::Window(window), consumed))
+    }
+    Decoded::NeedMore { needed } => {
+      if needed > admission {
+        return Err(DumpError::PastAdmission {
+          needed,
+          admitted: admission,
+        });
+      }
+      Err(DumpError::Svndiff(
+        slates_svn::svndiff::SvndiffError::UnexpectedEnd,
+      ))
+    }
+  }
+}
+
+/// Settles one [`replay_wave_inner`] step back onto `Importing` and the shard's counters.
+fn settle_replay_step(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  replaying: ReplayingWave,
+  step: Result<ReplayStep, MigrationRefusal>,
+) -> Result<Unit, LoadFailed> {
+  match step {
+    Ok(ReplayStep::Paused) => {
+      state.count(IMPORT_PAUSES, 1);
+      importing.wave = Some(WaveState::Replaying(replaying));
+      Ok(Unit::More)
+    }
+    Ok(ReplayStep::Closing) => {
+      state.count(IMPORT_CLOSE_STEPS, 1);
+      importing.wave = Some(WaveState::Replaying(replaying));
+      Ok(Unit::More)
+    }
+    Ok(ReplayStep::Commit(record)) => {
+      importing.wave = Some(WaveState::Replaying(replaying));
+      Ok(handoff_commit(importing, record))
+    }
+    Ok(ReplayStep::NeedBase(text)) => {
+      importing.wave = Some(WaveState::Replaying(replaying));
+      match base_in_ram(state, id, &text) {
+        Some(bytes) => {
+          supply(state, id, importing, (&text, bytes))?;
+          Ok(Unit::More)
+        }
+        None => {
+          importing.base_owed = Some(text);
+          Ok(Unit::Owed)
+        }
+      }
+    }
+    Ok(ReplayStep::WaveDrained) => {
+      if replaying.huge_next
+        && let Some(header) = importing.pushed_node.take()
+      {
+        importing.wave = Some(WaveState::StreamingHuge(Box::new(HugeTextState::new(
+          header,
+        ))));
+      }
+      Ok(Unit::More)
+    }
+    Ok(ReplayStep::StreamEnded) => Ok(finish_or_flush(importing)),
+    Err(refusal) => Err(refused(state, refusal, importing.importer.loading())),
+  }
+}
+
+/// Streams a single oversized node (> wave budget) directly piece-by-piece through `Importer` and
+/// `InStore` without holding the text whole on the heap.
+fn stream_huge_unit(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  mut huge: Box<HugeTextState>,
+  deadline: u64,
+) -> Result<Unit, LoadFailed> {
+  let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+  importing.fill(slice)?;
+  crate::vcs_store::lend_svn(state, id, 0);
+  let lent = u64::try_from(importing.buffer.len()).unwrap_or(u64::MAX);
+  let answer = crate::vcs_store::within_budget(state, lent, |stores| {
+    let Some((records, store)) = stores.subversion_with_content(id) else {
+      return Err(LoadFailed::NoStore);
+    };
+    Ok(stream_huge_inner(
+      (records, store),
+      importing,
+      &mut huge,
+      deadline,
+    ))
+  });
+  crate::vcs_store::settle_svn(state, id);
+  match answer? {
+    Ok(HugeStep::More) => {
+      importing.wave = Some(WaveState::StreamingHuge(huge));
+      Ok(Unit::More)
+    }
+    Ok(HugeStep::Paused) => {
+      state.count(IMPORT_PAUSES, 1);
+      importing.wave = Some(WaveState::StreamingHuge(huge));
+      Ok(Unit::More)
+    }
+    Ok(HugeStep::NeedBase(text)) => {
+      importing.wave = Some(WaveState::StreamingHuge(huge));
+      match base_in_ram(state, id, &text) {
+        Some(bytes) => {
+          supply(state, id, importing, (&text, bytes))?;
+          Ok(Unit::More)
+        }
+        None => {
+          importing.base_owed = Some(text);
+          Ok(Unit::Owed)
+        }
+      }
+    }
+    Ok(HugeStep::Done) => Ok(Unit::More),
+    Err(refusal) => Err(refused(state, refusal, importing.importer.loading())),
+  }
+}
+
+/// Result of one piece step of [`stream_huge_inner`].
+enum HugeStep {
+  More,
+  Paused,
+  NeedBase(ContentIdentity),
+  Done,
+}
+
+/// Feeds the deferred header, properties, and streaming text/delta pieces of one oversized node.
+fn stream_huge_inner(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  huge: &mut HugeTextState,
+  deadline: u64,
+) -> Result<HugeStep, MigrationRefusal> {
+  let mut spent = || slates_rt::futures::now_ns() >= deadline;
+  let admission = importing.admission_bytes;
+  if let Some(header) = huge.header.take() {
+    if !importing.importer.is_skipping() {
+      track_open_rev_mutation(importing, &header);
+    }
+    let sink = texts::InStore::new(&mut importing.texts, store);
+    let _ = importing.importer.apply_framed_event(
+      (records, &sink),
+      Event::Node(header),
+      false,
+      &mut spent,
+    )?;
+    if let Some(base) = importing.importer.take_wanted_base() {
+      return Ok(HugeStep::NeedBase(base));
+    }
+  }
+  loop {
+    let Importing {
+      reader,
+      buffer,
+      ended,
+      needed,
+      importer,
+      texts,
+      ..
+    } = importing;
+    let sink = texts::InStore::new(texts, store);
+    let step = match reader
+      .read(buffer, *ended)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?
+    {
+      Read::Event { event, consumed } => {
+        let done = feed_huge_event(
+          (records, &sink),
+          importer,
+          huge,
+          event,
+          admission,
+          &mut spent,
+        )?;
+        (consumed, Some(done))
+      }
+      Read::NeedMore {
+        consumed,
+        needed: need,
+      } => {
+        *needed = need;
+        (consumed, None)
+      }
+      Read::End => {
+        return Err(importer.record_refusal(MigrationRefusal::Stream(DumpError::Truncated)));
+      }
+    };
+    drop(sink);
+    importing.consume(step.0);
+    match step.1 {
+      None => return Ok(HugeStep::More),
+      Some(true) => return Ok(HugeStep::Done),
+      Some(false) if spent() => return Ok(HugeStep::Paused),
+      Some(false) => {}
+    }
+  }
+}
+
+/// Feeds one event belonging to an oversized node into `Importer`; returns `Ok(true)` at `TextEnd`.
+fn feed_huge_event(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  huge: &mut HugeTextState,
+  event: Event<'_>,
+  admission: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<bool, MigrationRefusal> {
+  match event {
+    Event::Property(prop) => {
+      let _ = importer.apply_framed_event((records, sink), Event::Property(prop), false, spent)?;
+      Ok(false)
+    }
+    Event::PropertiesEnd => {
+      huge.in_properties = false;
+      let _ = importer.apply_framed_event((records, sink), Event::PropertiesEnd, false, spent)?;
+      Ok(false)
+    }
+    Event::Text(piece) if !huge.is_delta => {
+      let _ = importer.apply_framed_event((records, sink), Event::Text(piece), false, spent)?;
+      Ok(false)
+    }
+    Event::Text(piece) => {
+      feed_huge_delta_piece(
+        (records, sink),
+        importer,
+        (&mut huge.decoder, &mut huge.delta_tail),
+        piece,
+        admission,
+        spent,
+      )?;
+      Ok(false)
+    }
+    Event::TextEnd => {
+      if huge.is_delta {
+        huge.decoder.finish(&huge.delta_tail).map_err(|err| {
+          importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err)))
+        })?;
+        huge.delta_tail.clear();
+      }
+      let _ = importer.apply_framed_event((records, sink), Event::TextEnd, false, spent)?;
+      Ok(true)
+    }
+    other => {
+      let _ = importer.apply_framed_event((records, sink), other, false, spent)?;
+      Ok(false)
+    }
+  }
+}
+
+/// Incrementally decodes and applies svndiff bytes of an oversized delta text piece.
+fn feed_huge_delta_piece(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  (decoder, tail): (&mut Decoder, &mut Vec<u8>),
+  piece: &[u8],
+  admission: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<(), MigrationRefusal> {
+  tail.extend_from_slice(piece);
+  let mut offset = 0usize;
+  while offset < tail.len() {
+    let rest = tail.get(offset..).unwrap_or_default();
+    match decoder
+      .decode(rest)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err))))?
+    {
+      Decoded::Header { version, consumed } => {
+        if consumed > admission {
+          return Err(importer.record_refusal(MigrationRefusal::Stream(
+            DumpError::PastAdmission {
+              needed: consumed,
+              admitted: admission,
+            },
+          )));
+        }
+        offset = offset.saturating_add(consumed);
+        let _ =
+          importer.apply_framed_event((records, sink), Event::Delta(version), false, spent)?;
+      }
+      Decoded::Window { window, consumed } => {
+        if consumed > admission {
+          return Err(importer.record_refusal(MigrationRefusal::Stream(
+            DumpError::PastAdmission {
+              needed: consumed,
+              admitted: admission,
+            },
+          )));
+        }
+        offset = offset.saturating_add(consumed);
+        let _ =
+          importer.apply_framed_event((records, sink), Event::Window(window), false, spent)?;
+      }
+      Decoded::NeedMore { needed } => {
+        if needed > admission {
+          return Err(importer.record_refusal(MigrationRefusal::Stream(
+            DumpError::PastAdmission {
+              needed,
+              admitted: admission,
+            },
+          )));
+        }
+        break;
+      }
+    }
+  }
+  tail.drain(..offset.min(tail.len()));
+  Ok(())
 }
 
 impl Importing {
@@ -596,13 +2450,14 @@ impl Importing {
     self.buffer.drain(..consumed);
   }
 
-  /// The bytes the import holds outside the records: its buffer, and the open revision's properties, texts and new
-  /// contents.
+  /// The bytes the import holds outside the records: its buffer, its framed/replaying wave, and
+  /// the open revision's properties, texts and new contents.
   fn holding(&self) -> u64 {
     u64::try_from(self.buffer.len())
       .unwrap_or(u64::MAX)
       .saturating_add(self.importer.holding())
       .saturating_add(self.staging.as_ref().map_or(0, Staging::held))
+      .saturating_add(self.wave.as_ref().map_or(0, WaveState::retained_bytes))
   }
 }
 
@@ -1139,5 +2994,433 @@ pub(crate) mod phase {
       close(&mut tags, now());
       (std::mem::take(&mut tags.spans), tags.current)
     })
+  }
+}
+
+#[cfg(test)]
+mod w13_2_d1_tests {
+  use std::num::NonZeroUsize;
+
+  use slates_svn::dump::{Digest, Digests, DumpError};
+  use slates_svn::migration::MigrationRefusal;
+  use slates_svn::svndiff::{
+    Compression, Encoder, Instruction, SvndiffError, Version, Window, deltas,
+  };
+
+  use super::tests::{FULL, FULL_LAST, history, imported, subversion};
+  use super::{LoadFailed, SVN_IMPORT_PARALLEL_BYTES};
+  use crate::repository::svn_commit::staging::{
+    SVN_STAGING_IDLE_YIELDS_SKIPPED, SVN_STAGING_PARALLEL_ENCODED,
+  };
+  use crate::repository::svn_commit::tests::{on, stored};
+
+  /// Formats a byte slice as lowercase hex (for dump checksum headers).
+  fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+      use std::fmt::Write as _;
+      let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+  }
+
+  /// Computes `(md5_hex, sha1_hex)` of `bytes`.
+  fn checksum_hex(bytes: &[u8]) -> (String, String) {
+    let mut d = Digests::new().expect("digests");
+    d.update(bytes).expect("update");
+    let (md5, sha1) = d.finish().expect("finish");
+    (hex_lower(&md5), hex_lower(&sha1))
+  }
+
+  /// Encodes an svndiff v2 (LZ4) delta from `source` to `target`.
+  fn svndiff_v2(source: &[u8], target: &[u8]) -> Vec<u8> {
+    let room = NonZeroUsize::new(usize::try_from(slates_svn::svndiff::WINDOW_LIMIT).unwrap())
+      .expect("non-zero window");
+    let mut encoder = Encoder::new(Version::Two);
+    let mut out = encoder.header().to_vec();
+    for win in deltas(source, target, room).expect("deltas") {
+      encoder
+        .window(&win, Compression::Lz4, &mut out)
+        .expect("encode window");
+    }
+    out
+  }
+
+  /// Appends a revision header with minimal properties to `dump`.
+  fn push_rev(dump: &mut Vec<u8>, rev: u64) {
+    let date = format!("2026-12-09T00:00:{rev:02}.000000Z");
+    let props = format!("K 8\nsvn:date\nV {}\n{date}\nPROPS-END\n", date.len());
+    dump.extend_from_slice(
+      format!(
+        "Revision-number: {rev}\nProp-content-length: {0}\nContent-length: {0}\n\n{props}\n",
+        props.len()
+      )
+      .as_bytes(),
+    );
+  }
+
+  /// Appends a format-3 node with a text or svndiff delta payload.
+  fn push_text_node(
+    dump: &mut Vec<u8>,
+    (path, action, copy_from): (&str, &str, Option<(u64, &str)>),
+    (is_delta, base_md5): (bool, Option<&str>),
+    (md5_hex, sha1_hex, payload): (&str, &str, &[u8]),
+  ) {
+    let mut hdr = format!("Node-path: {path}\nNode-kind: file\nNode-action: {action}\n");
+    if let Some((rev, src)) = copy_from {
+      hdr.push_str(&format!(
+        "Node-copyfrom-rev: {rev}\nNode-copyfrom-path: {src}\n"
+      ));
+    }
+    if is_delta {
+      hdr.push_str("Text-delta: true\n");
+      if let Some(base) = base_md5 {
+        hdr.push_str(&format!("Text-delta-base-md5: {base}\n"));
+      }
+    }
+    hdr.push_str(&format!(
+      "Text-content-md5: {md5_hex}\nText-content-sha1: {sha1_hex}\n\
+       Text-content-length: {0}\nContent-length: {0}\n\n",
+      payload.len()
+    ));
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(payload);
+    dump.extend_from_slice(b"\n\n");
+  }
+
+  /// Builds a multi-wave format-3 `--deltas` dump containing Wave-0 whole texts & empty-base
+  /// deltas, Wave-1 intra-batch edits + file copyfrom delta + copied-dir edit delta, and Wave-2
+  /// chained edits across all three paths; returns `(dump_bytes, total_resulting_text_bytes)`.
+  fn intra_batch_delta_chain_dump() -> (Vec<u8>, u64) {
+    let a1 = b"alpha wave-0 initial text content repeated for lz4 compression\n".repeat(16);
+    let b1 = b"beta wave-0 whole text content repeated for verification\n".repeat(12);
+    let c1 = b"gamma wave-0 inside directory content repeated for lz4\n".repeat(10);
+    let a2 = b"alpha wave-1 delta edited over wave-0 with extra lines\n".repeat(18);
+    let b2 = b"beta wave-1 copied from b@1 and delta edited in wave-1\n".repeat(14);
+    let c2 = b"gamma wave-1 inside copied dir sub_copy delta edited\n".repeat(12);
+    let a3 = b"alpha wave-2 chained delta over wave-1 in same batch\n".repeat(20);
+    let b3 = b"beta wave-2 chained delta over b_copy wave-1 in same batch\n".repeat(16);
+    let c3 = b"gamma wave-2 chained delta over sub_copy/c wave-1 in same batch\n".repeat(14);
+
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d102\n\n".to_vec();
+    push_rev(&mut dump, 0);
+
+    // Revision 1: Wave 0 (empty-base deltas + whole text + dir).
+    push_rev(&mut dump, 1);
+    dump.extend_from_slice(
+      b"Node-path: trunk\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n\
+        Node-path: trunk/sub\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n",
+    );
+    let (a1_m, a1_s) = checksum_hex(&a1);
+    let (b1_m, b1_s) = checksum_hex(&b1);
+    let (c1_m, c1_s) = checksum_hex(&c1);
+    push_text_node(
+      &mut dump,
+      ("trunk/a.txt", "add", None),
+      (true, None),
+      (&a1_m, &a1_s, &svndiff_v2(&[], &a1)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/b.txt", "add", None),
+      (false, None),
+      (&b1_m, &b1_s, &b1),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/sub/c.txt", "add", None),
+      (true, None),
+      (&c1_m, &c1_s, &svndiff_v2(&[], &c1)),
+    );
+
+    // Revision 2: Wave 1 (intra-batch edit, file copyfrom + delta, dir copyfrom + child delta).
+    push_rev(&mut dump, 2);
+    dump.extend_from_slice(
+      b"Node-path: trunk/sub_copy\nNode-kind: dir\nNode-action: add\n\
+        Node-copyfrom-rev: 1\nNode-copyfrom-path: trunk/sub\n\n",
+    );
+    let (a2_m, a2_s) = checksum_hex(&a2);
+    let (b2_m, b2_s) = checksum_hex(&b2);
+    let (c2_m, c2_s) = checksum_hex(&c2);
+    push_text_node(
+      &mut dump,
+      ("trunk/a.txt", "change", None),
+      (true, Some(&a1_m)),
+      (&a2_m, &a2_s, &svndiff_v2(&a1, &a2)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/b_copy.txt", "add", Some((1, "trunk/b.txt"))),
+      (true, Some(&b1_m)),
+      (&b2_m, &b2_s, &svndiff_v2(&b1, &b2)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/sub_copy/c.txt", "change", None),
+      (true, Some(&c1_m)),
+      (&c2_m, &c2_s, &svndiff_v2(&c1, &c2)),
+    );
+
+    // Revision 3: Wave 2 (chained edits over Wave 1 outputs in the same framed wave).
+    push_rev(&mut dump, 3);
+    let (a3_m, a3_s) = checksum_hex(&a3);
+    let (b3_m, b3_s) = checksum_hex(&b3);
+    let (c3_m, c3_s) = checksum_hex(&c3);
+    push_text_node(
+      &mut dump,
+      ("trunk/a.txt", "change", None),
+      (true, Some(&a2_m)),
+      (&a3_m, &a3_s, &svndiff_v2(&a2, &a3)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/b_copy.txt", "change", None),
+      (true, Some(&b2_m)),
+      (&b3_m, &b3_s, &svndiff_v2(&b2, &b3)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/sub_copy/c.txt", "change", None),
+      (true, Some(&c2_m)),
+      (&c3_m, &c3_s, &svndiff_v2(&c2, &c3)),
+    );
+
+    let total: usize = [a1, b1, c1, a2, b2, c2, a3, b3, c3]
+      .iter()
+      .map(Vec::len)
+      .sum();
+    (dump, u64::try_from(total).expect("total bytes"))
+  }
+
+  /// W13.2-D1 (a): Do: import golden `FULL` on a live `BulkPool` shard and again under the 0-worker
+  /// R8 inline fallback (`TestInlineGuard::disable()`). Expect: `export(import(FULL)) == FULL`
+  /// byte-for-byte on both arms, and non-vacuity counters `SVN_IMPORT_PARALLEL_BYTES`,
+  /// `SVN_STAGING_IDLE_YIELDS_SKIPPED`, `SVN_STAGING_PARALLEL_ENCODED`, and `BulkPool` offloaded
+  /// items all move strictly > 0.
+  #[test]
+  fn w13_2_d1_dump_round_trip_byte_equality_and_non_vacuity() {
+    stored(|| async move {
+      let workers = crate::bulk_pool::worker_count();
+      crate::bulk_pool::reset_counts();
+      let (par_repo, _) = subversion("w13-d1-par").await;
+      let (par_loaded, _) = imported(par_repo, FULL).await;
+      assert_eq!(par_loaded.map(|l| l.youngest), Ok(FULL_LAST));
+      let par_export = history(par_repo).await.expect("exported parallel");
+      assert_eq!(par_export.0, FULL_LAST);
+      assert_eq!(par_export.1, FULL, "export(import(FULL)) == FULL");
+
+      let (par_bytes, idle_skipped, par_encoded) = on(|state| {
+        (
+          state
+            .refusals
+            .get(SVN_IMPORT_PARALLEL_BYTES)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(SVN_STAGING_IDLE_YIELDS_SKIPPED)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(SVN_STAGING_PARALLEL_ENCODED)
+            .copied()
+            .unwrap_or(0),
+        )
+      });
+      assert!(par_bytes > 0, "SVN_IMPORT_PARALLEL_BYTES must be > 0");
+      assert!(
+        idle_skipped > 0,
+        "SVN_STAGING_IDLE_YIELDS_SKIPPED must be > 0"
+      );
+      if workers > 0 {
+        assert!(
+          par_encoded > 0,
+          "SVN_STAGING_PARALLEL_ENCODED must be > 0 with {workers} BulkPool workers"
+        );
+        assert!(
+          crate::bulk_pool::counts().offloaded_items > 0,
+          "BulkPool offloaded_items must be > 0 with {workers} live workers"
+        );
+      }
+
+      // R8 differential: 0-worker inline path produces byte-identical export.
+      let _inline = crate::bulk_pool::TestInlineGuard::disable();
+      let (inline_repo, _) = subversion("w13-d1-inline").await;
+      let (inline_loaded, _) = imported(inline_repo, FULL).await;
+      assert_eq!(inline_loaded.map(|l| l.youngest), Ok(FULL_LAST));
+      let inline_export = history(inline_repo).await.expect("exported inline");
+      assert_eq!(inline_export, par_export, "R8 inline == BulkPool export");
+    });
+  }
+
+  /// W13.2-D1 (b): Do: import a format-3 dump with 3 topological waves in one batch (whole texts,
+  /// empty-base deltas, intra-batch edits, file copyfrom delta, copied-dir child delta, and Wave-2
+  /// chained edits) under live `BulkPool` and 0-worker inline fallback; also run hostile dumps with
+  /// wrong whole-text MD5, wrong delta SHA-1, corrupt svndiff bytes, and out-of-bounds svndiff
+  /// source view. Expect: byte-identical valid exports, exact `SVN_IMPORT_PARALLEL_BYTES`, and
+  /// typed refusals on every hostile input.
+  #[test]
+  fn w13_2_d1_intra_batch_svndiff_chain_oracle_and_hostile_refusals() {
+    let (chain_dump, expected_bytes) = intra_batch_delta_chain_dump();
+    stored(move || async move {
+      let before = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (par_repo, _) = subversion("w13-chain-par").await;
+      let (loaded, _) = imported(par_repo, &chain_dump).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(3));
+      let after = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(
+        after.saturating_sub(before),
+        expected_bytes,
+        "every wave text byte counted in SVN_IMPORT_PARALLEL_BYTES"
+      );
+      let par_export = history(par_repo).await.expect("chain export parallel");
+
+      let inline_export = {
+        let _inline = crate::bulk_pool::TestInlineGuard::disable();
+        let (inline_repo, _) = subversion("w13-chain-inline").await;
+        let (inline_loaded, _) = imported(inline_repo, &chain_dump).await;
+        assert_eq!(inline_loaded.map(|l| l.youngest), Ok(3));
+        history(inline_repo).await.expect("chain export inline")
+      };
+      assert_eq!(par_export, inline_export, "parallel == inline chain oracle");
+
+      // Hostile 1: mismatched whole-text `Text-content-md5` -> typed `Stream(ChecksumMismatch)`.
+      let (h1_repo, _) = subversion("w13-hostile-md5").await;
+      let mut h1 =
+        b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-00000000d103\n\n".to_vec();
+      push_rev(&mut h1, 0);
+      push_rev(&mut h1, 1);
+      let (_, valid_sha1) = checksum_hex(b"hello");
+      push_text_node(
+        &mut h1,
+        ("bad.txt", "add", None),
+        (false, None),
+        ("11111111111111111111111111111111", &valid_sha1, b"hello"),
+      );
+      let err1 = imported(h1_repo, &h1).await.0.unwrap_err();
+      assert!(
+        matches!(
+          err1,
+          LoadFailed::Refused {
+            refusal: MigrationRefusal::Stream(DumpError::ChecksumMismatch {
+              expected: Digest::Md5(_),
+              actual: Digest::Md5(_),
+            }),
+            ..
+          }
+        ),
+        "wrong whole-text MD5 must refuse typed ChecksumMismatch, got {err1:?}"
+      );
+
+      // Hostile 2: mismatched delta `Text-content-sha1` -> typed `ChecksumMismatch(Sha1)`.
+      let (h2_repo, _) = subversion("w13-hostile-sha1").await;
+      let mut h2 =
+        b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d104\n\n".to_vec();
+      push_rev(&mut h2, 0);
+      push_rev(&mut h2, 1);
+      let (valid_md5, _) = checksum_hex(b"delta-payload");
+      push_text_node(
+        &mut h2,
+        ("bad_delta.txt", "add", None),
+        (true, None),
+        (
+          &valid_md5,
+          "2222222222222222222222222222222222222222",
+          &svndiff_v2(&[], b"delta-payload"),
+        ),
+      );
+      let err2 = imported(h2_repo, &h2).await.0.unwrap_err();
+      assert!(
+        matches!(
+          err2,
+          LoadFailed::Refused {
+            refusal: MigrationRefusal::ChecksumMismatch {
+              expected: Digest::Sha1(_),
+              actual: Digest::Sha1(_),
+              ..
+            },
+            ..
+          }
+        ),
+        "wrong delta SHA-1 must refuse typed ChecksumMismatch, got {err2:?}"
+      );
+
+      // Hostile 3: corrupt `svndiff` header -> typed `Stream(DumpError::Svndiff(_))`.
+      let (h3_repo, _) = subversion("w13-hostile-svndiff").await;
+      let mut h3 =
+        b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d105\n\n".to_vec();
+      push_rev(&mut h3, 0);
+      push_rev(&mut h3, 1);
+      push_text_node(
+        &mut h3,
+        ("corrupt.txt", "add", None),
+        (true, None),
+        (&valid_md5, &valid_sha1, b"NOT_SVNDIFF_BYTES"),
+      );
+      let err3 = imported(h3_repo, &h3).await.0.unwrap_err();
+      assert!(
+        matches!(
+          err3,
+          LoadFailed::Refused {
+            refusal: MigrationRefusal::Stream(DumpError::Svndiff(_)),
+            ..
+          }
+        ),
+        "corrupt svndiff must refuse typed Svndiff error, got {err3:?}"
+      );
+
+      // Hostile 4: valid svndiff framing whose source view exceeds empty base -> `Delta(SourceShort)`.
+      let (h4_repo, _) = subversion("w13-hostile-source-short").await;
+      let mut h4 =
+        b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d106\n\n".to_vec();
+      push_rev(&mut h4, 0);
+      push_rev(&mut h4, 1);
+      let mut enc = Encoder::new(Version::Zero);
+      let mut oob_delta = enc.header().to_vec();
+      let win = Window {
+        source_offset: 0,
+        source_len: 10,
+        target_len: 10,
+        instructions: vec![Instruction::Source {
+          offset: 0,
+          length: 10,
+        }],
+        new_data: Vec::new(),
+      };
+      enc
+        .window(&win, Compression::Stored, &mut oob_delta)
+        .expect("encode oob window");
+      push_text_node(
+        &mut h4,
+        ("oob.txt", "add", None),
+        (true, None),
+        (&valid_md5, &valid_sha1, &oob_delta),
+      );
+      let err4 = imported(h4_repo, &h4).await.0.unwrap_err();
+      assert!(
+        matches!(
+          err4,
+          LoadFailed::Refused {
+            refusal: MigrationRefusal::Delta(SvndiffError::SourceShort),
+            ..
+          }
+        ),
+        "out-of-bounds source view must refuse typed SourceShort, got {err4:?}"
+      );
+    });
   }
 }

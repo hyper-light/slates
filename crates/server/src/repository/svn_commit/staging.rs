@@ -982,8 +982,10 @@ enum StagedIn {
   /// Staged: checked, its version judged into the scratch member, the records applied.
   Staged,
   /// Not staged: its reservation would take the batch past the green's retention room (`ImportBatch::room`), or its
-  /// chain entry past the batch's chains' room (`ImportBatch::chain_room`): the cause the batch lands for.
-  PastRoom(Flush),
+  /// chain entry past the batch's chains' room (`ImportBatch::chain_room`): the cause the batch lands for, paired with
+  /// the already-encoded record bytes so `stage_deferred` reconstructs `Revision` via `Record::decode` only on this
+  /// rare branch (zero happy-path `Revision::clone`, W13.2-D1).
+  PastRoom(Flush, Vec<u8>),
 }
 
 /// A revision whose texts are put, not yet staged ([`Staging::stage_deferred`]): what a batch with no room for it hands
@@ -1090,14 +1092,73 @@ pub(crate) const LANDING_PUBLISHED_AHEAD: &str = "repository.svn_commit.publishe
 /// Format: a counter name in the daemon's status report.
 pub(crate) const STAGING_STEPS: &str = "repository.svn_commit.staging_steps";
 
-/// One step of a revision's staging (`Staging::stage_in`) after a yield, counted: `step` within the records' room lent
-/// for `lent` bytes, the room settled after. None where the shard's state is gone.
+/// Counter: idle cooperative yields skipped by A-783 adaptive pacing ([`StagingPace`]) when no
+/// sibling task waited on the shard and the turn stayed under its ceiling (W13.2-D1 non-vacuity).
+/// Format: a counter name in the daemon's status report.
+pub(crate) const SVN_STAGING_IDLE_YIELDS_SKIPPED: &str =
+  "repository.svn_commit.staging_idle_yields_skipped";
+
+/// Counter: staged revision increments and chain entries encoded across the two-stage `BulkPool`
+/// parallel prepare path in [`Staging::prepared`] (W13.2-D1 non-vacuity). Format: a counter name in
+/// the daemon's status report.
+pub(crate) const SVN_STAGING_PARALLEL_ENCODED: &str =
+  "repository.svn_commit.staging_parallel_encoded";
+
+/// A-783 adaptive pacer for [`Staging::stage_deferred`] / [`Staging::stage_in`]: runs one
+/// [`crate::vcs_store::paced_turn`] across staging steps, probing `others_waiting()` at quantum
+/// boundaries and yielding immediately whenever another task waits (preserving R9 `< 50 us`) or
+/// the shard ceiling is reached. When the shard is idle and under ceiling, skips the idle
+/// `yield_now()` and counts [`SVN_STAGING_IDLE_YIELDS_SKIPPED`].
+struct StagingPace {
+  step: slates_pace::Step,
+  costs: crate::vcs_store::TurnCosts,
+  quantum_ns: u64,
+}
+
+impl StagingPace {
+  /// Starts a paced turn at the shard's current step quantum.
+  fn begin() -> Self {
+    let quantum_ns = slates_rt::futures::step_budget_ns().unwrap_or(0);
+    let began = slates_rt::futures::now_ns();
+    Self {
+      step: crate::vcs_store::paced_turn(quantum_ns, began),
+      costs: crate::vcs_store::TurnCosts::ZERO,
+      quantum_ns,
+    }
+  }
+
+  /// Continues without yielding when no sibling task or request is waiting and `paced_turn`
+  /// grants another unit under ceiling, otherwise yields immediately (preserving R9 `< 50 us`
+  /// latency) and starts a fresh turn.
+  async fn maybe_yield(&mut self) -> Option<()> {
+    if !slates_rt::futures::others_waiting()
+      && self
+        .step
+        .more(crate::vcs_store::ANSWER_STEP, &mut self.costs)
+    {
+      crate::state::with_state(|state| state.count(SVN_STAGING_IDLE_YIELDS_SKIPPED, 1))?;
+      return Some(());
+    }
+    self
+      .step
+      .close(slates_rt::futures::now_ns(), &mut self.costs);
+    slates_rt::futures::yield_now().await;
+    let resumed = slates_rt::futures::now_ns();
+    self.step = crate::vcs_store::paced_turn(self.quantum_ns, resumed);
+    Some(())
+  }
+}
+
+/// One step of a revision's staging (`Staging::stage_in`) under A-783 adaptive pacing, counted:
+/// `step` within the records' room lent for `lent` bytes, the room settled after. None where the
+/// shard's state is gone.
 async fn within_records<T>(
   repository: RepositoryId,
   lent: u64,
+  pace: &mut StagingPace,
   step: impl FnOnce(&mut ShardState) -> Result<T, Uncommitted>,
 ) -> Option<Result<T, Uncommitted>> {
-  slates_rt::futures::yield_now().await;
+  pace.maybe_yield().await?;
   crate::state::with_state(|state| {
     state.count(STAGING_STEPS, 1);
     if !crate::vcs_store::lend_svn(state, repository, lent) {
@@ -1202,17 +1263,18 @@ std::thread_local! {
   pub(crate) static BUILD_SPENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// A revision's record's identity (`svn_commit::identity`), the record hashed a slice a step, each counted
-/// ([`STAGING_STEPS`]; A-920 piece 4b: 13.4 ms of the build step whole at 9,000 files, debug): each step hashes slices
-/// of half its quantum at the machine's measured BLAKE3 rate (`DaemonConfig::archive_slice_bytes_within`, R3) until the
-/// step's clock passes its quantum, a slice at least. None where the shard's state is gone.
-async fn identified_in(record: &[u8]) -> Option<[u8; 32]> {
+/// A revision's record's identity (`svn_commit::identity`), the record hashed a slice a step under
+/// A-783 adaptive pacing, each counted ([`STAGING_STEPS`]; A-920 piece 4b: 13.4 ms of the build
+/// step whole at 9,000 files, debug): each step hashes slices of half its quantum at the machine's
+/// measured BLAKE3 rate (`DaemonConfig::archive_slice_bytes_within`, R3) until the step's clock
+/// passes its quantum, a slice at least. None where the shard's state is gone.
+async fn identified_in(record: &[u8], pace: &mut StagingPace) -> Option<[u8; 32]> {
   #[cfg(test)]
   crate::vcs_store::svn_import::phase::tag("stage.identify");
   let mut hasher = blake3::Hasher::new_derive_key(super::IDENTITY_CONTEXT);
   let mut rest = record;
   loop {
-    slates_rt::futures::yield_now().await;
+    pace.maybe_yield().await?;
     let done = crate::state::with_state(|state| {
       state.count(STAGING_STEPS, 1);
       let deadline = slice_deadline_ns();
@@ -1250,15 +1312,19 @@ pub(super) fn hash_some(
   }
 }
 
-/// `built`, a revision's increment as its build left it, readied for its judge a slice a step: its document put into
-/// canonical order ([`canonical_in`]), then the texts it names read (A-760), a copy slice a step, held as its post-state
-/// is. None where the shard's state is gone.
-async fn readied_in(mut built: Increment) -> Option<Result<Increment, Uncommitted>> {
+/// `built`, a revision's increment as its build left it, readied for its judge a slice a step under
+/// A-783 adaptive pacing: its document put into canonical order ([`canonical_in`]), then the texts
+/// it names read (A-760), a copy slice a step, held as its post-state is. None where the shard's
+/// state is gone.
+async fn readied_in(
+  mut built: Increment,
+  pace: &mut StagingPace,
+) -> Option<Result<Increment, Uncommitted>> {
   #[cfg(test)]
   crate::vcs_store::svn_import::phase::tag("stage.ready");
-  built.doc = canonical_in(std::mem::take(&mut built.doc)).await?;
+  built.doc = canonical_in(std::mem::take(&mut built.doc), pace).await?;
   loop {
-    slates_rt::futures::yield_now().await;
+    pace.maybe_yield().await?;
     let read = crate::state::with_state(|state| {
       state.count(STAGING_STEPS, 1);
       super::read_named_slice(state, &mut built)
@@ -1272,15 +1338,18 @@ async fn readied_in(mut built: Increment) -> Option<Result<Increment, Uncommitte
 }
 
 /// `doc`, a revision's increment's document as its build left it (`Building::build_unordered`), put into canonical order
-/// a slice a step, each counted ([`STAGING_STEPS`]; A-920 piece 4a: 27 ms of the build step at 9,000 files, debug), a
-/// unit at least a step. None where the shard's state is gone.
-async fn canonical_in(doc: slates_merge::ops_doc::OpsDoc) -> Option<slates_merge::ops_doc::OpsDoc> {
+/// a slice a step under A-783 adaptive pacing, each counted ([`STAGING_STEPS`]; A-920 piece 4a: 27 ms of the build step
+/// at 9,000 files, debug), a unit at least a step. None where the shard's state is gone.
+async fn canonical_in(
+  doc: slates_merge::ops_doc::OpsDoc,
+  staging_pace: &mut StagingPace,
+) -> Option<slates_merge::ops_doc::OpsDoc> {
   #[cfg(test)]
   crate::vcs_store::svn_import::phase::tag("stage.canonical");
   let pace = slates_merge::pace::Pace::new(slates_rt::futures::now_ns);
   let mut canonical = core::pin::pin!(slates_merge::ops_doc::OpsDoc::canonicalized(doc));
   loop {
-    slates_rt::futures::yield_now().await;
+    staging_pace.maybe_yield().await?;
     let polled = crate::state::with_state(|state| {
       state.count(STAGING_STEPS, 1);
       pace.turn(slice_deadline_ns());
@@ -1507,14 +1576,17 @@ async fn checked_in(
   repository: RepositoryId,
   lent: u64,
   revision: Revision,
+  pace: &mut StagingPace,
 ) -> Option<Result<(Checked, Vec<u8>), Uncommitted>> {
   #[cfg(test)]
   crate::vcs_store::svn_import::phase::tag("stage.check");
-  let (revision, record) = encoded_in(revision).await?;
+  let (revision, record) = encoded_in(revision, pace).await?;
   let mut at = CheckAt::Begin(revision);
   loop {
-    let stepped =
-      within_records(repository, lent, |state| check_slice(state, repository, at)).await?;
+    let stepped = within_records(repository, lent, pace, |state| {
+      check_slice(state, repository, at)
+    })
+    .await?;
     match stepped {
       Ok(CheckStep::Checked(checked)) => return Some(Ok((*checked, record))),
       Ok(CheckStep::More(more)) => at = CheckAt::Going(more),
@@ -1523,10 +1595,11 @@ async fn checked_in(
   }
 }
 
-/// `revision`'s record encoded a unit at a time, a slice of the shard's budget a step, a content's bytes a copy slice a
-/// unit ([`slates_svn::commit::record::RevisionEncoding`]; A-920: a revision of 9,000 rows, 1.2 MB, encoded whole in its
-/// check's first step, 3.8 ms debug): the revision and its record's bytes. None where the shard's state is gone.
-async fn encoded_in(revision: Revision) -> Option<(Revision, Vec<u8>)> {
+/// `revision`'s record encoded a unit at a time under A-783 adaptive pacing, a slice of the shard's
+/// budget a step, a content's bytes a copy slice a unit ([`slates_svn::commit::record::RevisionEncoding`];
+/// A-920: a revision of 9,000 rows, 1.2 MB, encoded whole in its check's first step, 3.8 ms debug):
+/// the revision and its record's bytes. None where the shard's state is gone.
+async fn encoded_in(revision: Revision, pace: &mut StagingPace) -> Option<(Revision, Vec<u8>)> {
   let mut encoding = slates_svn::commit::record::RevisionEncoding::default();
   loop {
     let encoded = crate::state::with_state(|state| {
@@ -1545,7 +1618,7 @@ async fn encoded_in(revision: Revision) -> Option<(Revision, Vec<u8>)> {
     if encoded {
       return Some((revision, encoding.into_bytes()));
     }
-    slates_rt::futures::yield_now().await;
+    pace.maybe_yield().await?;
   }
 }
 
@@ -1822,18 +1895,23 @@ impl Staging {
         return Some(Err(refused));
       }
     };
-    // Kept for the next batch, where this one has no room for it.
-    let kept = revision.clone();
-    // The staging step is a step of its own, never the tail of the texts' last put (goal 93: a revision of 9,000 files
-    // put its texts' last slice and staged in one poll of 952 ms on a debug build). The brought texts are held across
-    // the yield, and the landing turn keeps every other commit out.
-    slates_rt::futures::yield_now().await;
-    let staged = self.stage_in(repository, (revision, plans)).await;
+    // A-783 adaptive pacing across the staging steps (W13.2-D1): yields immediately whenever
+    // another task waits (preserving R9 < 50 us) or ceiling is reached, while skipping idle yields
+    // on a quiet shard. Zero happy-path `revision.clone()`: `revision` moves by value into
+    // `stage_in`, and the rare `StagedIn::PastRoom` branch reconstructs it via `Record::decode`.
+    let mut pace = StagingPace::begin();
+    pace.maybe_yield().await?;
+    let staged = self
+      .stage_in(repository, (revision, plans), &mut pace)
+      .await;
     // The greens' pending holds, the revision's every named text's among them, applied a slice a step before the free
     // decision that releases what was brought, which applies them whole otherwise (A-920: a wide revision's 9,000 in
     // one step, 4.72 ms debug, with no text brought to release).
-    until_done(|state| crate::vcs_store::name_holds::apply_some(state, slice_deadline_ns()))
-      .await?;
+    while !crate::state::with_state(|state| {
+      crate::vcs_store::name_holds::apply_some(state, slice_deadline_ns())
+    })? {
+      pace.maybe_yield().await?;
+    }
     let released = crate::state::with_state(|state| {
       super::release_texts(state, None, &brought_texts);
       super::release_texts(state, None, &restoring);
@@ -1846,13 +1924,21 @@ impl Staging {
         self.carried.extend(carried);
         Some(Ok(None))
       }
-      Ok(StagedIn::PastRoom(cause)) => Some(Ok(Some(Deferred {
-        revision: kept,
-        put,
-        pinned,
-        carried,
-        cause,
-      }))),
+      Ok(StagedIn::PastRoom(cause, record)) => match decode_deferred_revision(&record) {
+        Ok(revision) => Some(Ok(Some(Deferred {
+          revision,
+          put,
+          pinned,
+          carried,
+          cause,
+        }))),
+        Err(refused) => {
+          self.put.extend(put);
+          self.pinned.extend(pinned);
+          self.carried.extend(carried);
+          Some(Err(refused))
+        }
+      },
       Err(refused) => {
         self.put.extend(put);
         self.pinned.extend(pinned);
@@ -1874,21 +1960,22 @@ impl Staging {
     &mut self,
     repository: RepositoryId,
     (revision, plans): (Revision, restore::CopyPlans),
+    pace: &mut StagingPace,
   ) -> Option<Result<StagedIn, Uncommitted>> {
     let lent = brought(&revision);
-    let (checked, record) = match checked_in(repository, lent, revision).await? {
+    let (checked, record) = match checked_in(repository, lent, revision, pace).await? {
       Ok(checked) => checked,
       Err(refused) => return Some(Err(refused)),
     };
     let built = match self
-      .built_in(repository, lent, (&checked, plans, &record))
+      .built_in(repository, lent, (&checked, plans, &record), pace)
       .await?
     {
       Ok(built) => built,
       Err(refused) => return Some(Err(refused)),
     };
     self
-      .staged_in(repository, lent, (checked, record, built))
+      .staged_in(repository, lent, (checked, record, built), pace)
       .await
   }
 
@@ -1901,8 +1988,9 @@ impl Staging {
     repository: RepositoryId,
     lent: u64,
     (checked, plans, record): (&Checked, restore::CopyPlans, &[u8]),
+    pace: &mut StagingPace,
   ) -> Option<Result<Increment, Uncommitted>> {
-    let work_identity = identified_in(record).await?;
+    let work_identity = identified_in(record, pace).await?;
     let mut at = BuildAt::Begin(plans);
     let built = loop {
       let Some(batch) = self.batch.as_mut() else {
@@ -1910,7 +1998,7 @@ impl Staging {
       };
       #[cfg(test)]
       crate::vcs_store::svn_import::phase::tag("stage.build");
-      let stepped = within_records(repository, lent, |state| {
+      let stepped = within_records(repository, lent, pace, |state| {
         build_some_in(
           state,
           (repository, batch),
@@ -1924,7 +2012,7 @@ impl Staging {
         Err(refused) => return Some(Err(refused)),
       }
     };
-    readied_in(built).await
+    readied_in(built, pace).await
   }
 
   /// [`Staging::stage_in`]'s last steps, each a slice of the shard's budget lending the records' room (A-920 piece 1:
@@ -1936,6 +2024,7 @@ impl Staging {
     repository: RepositoryId,
     lent: u64,
     (checked, record, built): (Checked, Vec<u8>, Increment),
+    pace: &mut StagingPace,
   ) -> Option<Result<StagedIn, Uncommitted>> {
     #[cfg(test)]
     crate::vcs_store::svn_import::phase::tag("stage.judge");
@@ -1944,7 +2033,7 @@ impl Staging {
     let mut at = StagingAt::Judging(Box::new(built));
     let mut recording = Some(Recording::new((checked, record, post)));
     loop {
-      let stepped = within_records(repository, lent, |state| {
+      let stepped = within_records(repository, lent, pace, |state| {
         self.staging_step(state, (repository, growth), (&mut at, &mut recording))
       })
       .await?;
@@ -1977,7 +2066,10 @@ impl Staging {
     };
     match judged {
       JudgedIn::Committing => Ok(None),
-      JudgedIn::PastRoom(cause) => Ok(Some(StagedIn::PastRoom(cause))),
+      JudgedIn::PastRoom(cause) => {
+        let record = recording.take().map(|rec| rec.record).unwrap_or_default();
+        Ok(Some(StagedIn::PastRoom(cause, record)))
+      }
       JudgedIn::Kept if !recording_now && slates_rt::futures::now_ns() >= deadline => {
         *at = StagingAt::Recording;
         Ok(None)
@@ -2253,7 +2345,7 @@ impl Staging {
   /// encoded, held and its chain entry encoded, never whole in the entry's step ([`Staging::prepared`]). None made where
   /// the changeset did not land; a hold refused, the refusal as the entry's. None where the shard's state is gone.
   async fn prepared_if_landed(
-    &self,
+    &mut self,
     landed: &Result<(), Uncommitted>,
   ) -> Option<Result<Vec<crate::repository::push::Prepared>, Uncommitted>> {
     #[cfg(test)]
@@ -2288,17 +2380,31 @@ impl Staging {
     })
   }
 
-  /// Each of the batch's versions made ready for the register's op, a unit at a time, a slice of the shard's budget a
-  /// step (A-920 6b): its increment encoded ([`slates_merge::engine::Increment::encode_step`], its inline bytes a copy
-  /// slice a unit), held where its chain entry names it ([`crate::merge_service::IncrementHold`]) and its entry encoded
-  /// ([`slates_merge::chain_entry::encode_step`]), each version at the one it takes after the green's head now. What a
-  /// hold was refused, the holds made before it given back. None where the shard's state is gone.
+  /// Each of the batch's versions made ready for the register's op (A-920 6b, W13.2-D1): single-revision
+  /// batches or 0-worker hosts run the sliced on-shard path (`prepare_some`); multi-revision batches
+  /// with live `BulkPool` helpers run the zero-clone two-stage parallel path (parallel
+  /// `Increment::encode_step` -> sequential on-shard `IncrementHold::unit` -> parallel
+  /// `chain_entry::encode_step`) while preserving A-920's zero-large-free discipline. What a hold
+  /// was refused, the holds made before it given back. None where the shard's state is gone.
   async fn prepared(
-    &self,
+    &mut self,
   ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
     let green = self.green;
     let head =
       crate::state::with_state(|state| state.greens.get(&green).map(|engine| engine.head()))??;
+    let staged_len = self.batch.as_ref().map_or(0, ImportBatch::staged);
+    if staged_len > 1 && crate::bulk_pool::worker_count() > 0 {
+      return self.prepared_parallel(green, head).await;
+    }
+    self.prepared_serial(green, head).await
+  }
+
+  /// Sliced on-shard preparation for a single-revision batch or 0-worker host (R8 unified fallback).
+  async fn prepared_serial(
+    &self,
+    green: DbVolumeId,
+    head: u64,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
     let mut preparing = Preparing {
       head,
       ready: Vec::new(),
@@ -2335,6 +2441,38 @@ impl Staging {
       return Some(Err(refusal));
     }
     Some(Ok(preparing.ready))
+  }
+
+  /// Zero-clone two-stage parallel preparation for multi-revision batches (`W13.2-D1`):
+  /// moves `ImportBatch::staged` out without cloning, runs `Increment::encode_step` across
+  /// `BulkPool`, runs `IncrementHold::unit` sequentially on-shard under A-783 pacing (returning
+  /// encoded buffers to `IncrementBuffer`/reaper so `returned::prepared == 0`), runs
+  /// `chain_entry::encode_step` across `BulkPool`, and restores `ImportBatch::staged` in order.
+  async fn prepared_parallel(
+    &mut self,
+    green: DbVolumeId,
+    head: u64,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
+    let staged_works = self.batch.as_mut()?.take_staged_works();
+    let encoded_items = parallel_encode_increments(staged_works).await?;
+    let held_items = match hold_encoded_increments(green, head, encoded_items).await? {
+      Ok(held) => held,
+      Err((refusal, restored)) => {
+        if let Some(batch) = self.batch.as_mut() {
+          batch.restore_staged_works(restored);
+        }
+        return Some(Err(refusal));
+      }
+    };
+    let (restored, ready) = parallel_encode_entries(held_items).await?;
+    if let Some(batch) = self.batch.as_mut() {
+      batch.restore_staged_works(restored);
+    }
+    let count = u64::try_from(ready.len()).unwrap_or(u64::MAX);
+    crate::state::with_state(|state| {
+      state.count(SVN_STAGING_PARALLEL_ENCODED, count);
+    })?;
+    Some(Ok(ready))
   }
 
   /// Lands the batch's changeset at `place` on `disk`: every text the batch's entry names in its Payload is durable
@@ -2521,6 +2659,256 @@ impl Staging {
   }
 }
 
+/// Reconstructs `Revision` from its already-encoded `Record::Revision` bytes on the rare
+/// `StagedIn::PastRoom` deferral branch, eliminating happy-path `Revision::clone()` (W13.2-D1).
+fn decode_deferred_revision(record: &[u8]) -> Result<Revision, Uncommitted> {
+  match slates_svn::commit::record::Record::decode(record) {
+    Ok(slates_svn::commit::record::Record::Revision(revision)) => Ok(revision),
+    _ => Err(Uncommitted::Diverged),
+  }
+}
+
+/// Stage 1 of [`Staging::prepared_parallel`]: encodes every staged [`Increment`] in parallel across
+/// `BulkPool`, seeding item 0 with the shard's kept [`IncrementBuffer`] (`u8`) so A-920 reuse
+/// counters move and zero large frees happen on Shard 0.
+async fn parallel_encode_increments(
+  staged: Vec<crate::import_batch::Staged>,
+) -> Option<Vec<(crate::import_batch::Staged, Vec<u8>)>> {
+  let (kept_buf, kept_room) = crate::state::with_state(|state| {
+    let buf = IncrementBuffer::take::<u8>(state);
+    let room = buf.capacity();
+    (buf, room)
+  })?;
+  let mut kept_slot = Some(kept_buf);
+  let jobs: Vec<(usize, crate::import_batch::Staged, Vec<u8>)> = staged
+    .into_iter()
+    .enumerate()
+    .map(|(idx, item)| {
+      let seed = if idx == 0 {
+        kept_slot.take().unwrap_or_default()
+      } else {
+        Vec::new()
+      };
+      (idx, item, seed)
+    })
+    .collect();
+  let results = crate::bulk_pool::run_batch(jobs, |(idx, item, seed)| {
+    let mut encoding = slates_merge::engine::IncrementEncoding::with_buffer(seed);
+    let encoded = loop {
+      if let Some(done) = item
+        .increment
+        .encode_step(&mut encoding, usize::MAX, &mut || false)
+      {
+        break done;
+      }
+    };
+    let outgrown = encoding.take_outgrown();
+    (idx, item, encoded, outgrown)
+  })
+  .await;
+  let mut out = Vec::with_capacity(results.len());
+  let mut first_outgrown = None;
+  for (idx, item, encoded, outgrown) in results {
+    if idx == 0 {
+      first_outgrown = outgrown;
+    } else if let Some(extra) = outgrown {
+      let_go(extra);
+    }
+    out.push((item, encoded));
+  }
+  crate::state::with_state(|state| {
+    IncrementBuffer::began(state, first_outgrown, kept_room);
+  })?;
+  Some(out)
+}
+
+/// Middle stage of [`Staging::prepared_parallel`]: holds each encoded increment sequentially on
+/// Shard 0 via [`crate::merge_service::IncrementHold::unit`] under A-783 adaptive pacing, returning
+/// each encoded buffer to [`IncrementBuffer::give_back`] (kept or reaped, zero large frees on
+/// Shard 0). On refusal, releases all already-held increments, reaps remaining buffers, and returns
+/// every [`crate::import_batch::Staged`] work in exact original order.
+async fn hold_encoded_increments(
+  green: DbVolumeId,
+  head: u64,
+  encoded_items: Vec<(crate::import_batch::Staged, Vec<u8>)>,
+) -> Option<
+  Result<
+    Vec<(
+      crate::import_batch::Staged,
+      u64,
+      crate::merge_service::HeldIncrement,
+    )>,
+    (
+      slates_ipc::protocol::Refusal,
+      Vec<crate::import_batch::Staged>,
+    ),
+  >,
+> {
+  let mut pace = StagingPace::begin();
+  let mut held_items = Vec::with_capacity(encoded_items.len());
+  let mut iter = encoded_items.into_iter().enumerate();
+  while let Some((idx, (staged, encoded))) = iter.next() {
+    let version = head
+      .saturating_add(u64::try_from(idx).unwrap_or(u64::MAX))
+      .saturating_add(1);
+    match hold_one_encoded(green, version, &encoded, &mut pace).await? {
+      Ok(held) => {
+        crate::state::with_state(|state| IncrementBuffer::give_back(state, encoded))?;
+        held_items.push((staged, version, held));
+      }
+      Err(refusal) => {
+        let restored = unwind_failed_holds(green, (encoded, staged), held_items, iter).await?;
+        return Some(Err((refusal, restored)));
+      }
+    }
+  }
+  Some(Ok(held_items))
+}
+
+/// Drives [`crate::merge_service::IncrementHold::unit`] for one encoded increment under A-783 pacing.
+async fn hold_one_encoded(
+  green: DbVolumeId,
+  version: u64,
+  encoded: &[u8],
+  pace: &mut StagingPace,
+) -> Option<Result<crate::merge_service::HeldIncrement, slates_ipc::protocol::Refusal>> {
+  let mut hold = crate::merge_service::IncrementHold::begin(green, version);
+  loop {
+    let stepped = crate::state::with_state(|state| {
+      state.count(LANDING_PREPARE_STEPS, 1);
+      #[cfg(test)]
+      let large = crate::counting::large_frees();
+      let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
+      let out = hold.unit(state, (encoded, chunk));
+      #[cfg(test)]
+      returned::prepared(crate::counting::large_frees().saturating_sub(large));
+      out
+    })?;
+    if let Some(done) = stepped {
+      return Some(done);
+    }
+    pace.maybe_yield().await?;
+  }
+}
+
+/// Releases already-held increments, hands unheld encoded buffers to [`IncrementBuffer::give_back`] /
+/// reaper, and rebuilds the exact original `Vec<Staged>` on hold refusal.
+async fn unwind_failed_holds(
+  green: DbVolumeId,
+  (failed_encoded, failed_staged): (Vec<u8>, crate::import_batch::Staged),
+  held_items: Vec<(
+    crate::import_batch::Staged,
+    u64,
+    crate::merge_service::HeldIncrement,
+  )>,
+  remaining: impl Iterator<Item = (usize, (crate::import_batch::Staged, Vec<u8>))>,
+) -> Option<Vec<crate::import_batch::Staged>> {
+  let mut restored = Vec::with_capacity(held_items.len().saturating_add(1));
+  let mut to_release = Vec::with_capacity(held_items.len());
+  for (staged, version, held) in held_items {
+    restored.push(staged);
+    to_release.push(crate::repository::push::Prepared {
+      version,
+      held,
+      entry: Vec::new(),
+    });
+  }
+  restored.push(failed_staged);
+  let mut unheld_buffers = vec![failed_encoded];
+  for (_, (staged, buf)) in remaining {
+    restored.push(staged);
+    unheld_buffers.push(buf);
+  }
+  crate::state::with_state(|state| {
+    crate::repository::push::release_prepared(state, green, to_release);
+    for buf in unheld_buffers {
+      IncrementBuffer::give_back(state, buf);
+    }
+  })?;
+  Some(restored)
+}
+
+/// Stage 2 of [`Staging::prepared_parallel`]: encodes every chain entry in parallel across
+/// `BulkPool` using per-worker reusable `Vec<u32>` index scratch (seeding item 0 with the shard's
+/// kept `u32` index room so A-920 reuse counters move and zero large frees happen on Shard 0).
+async fn parallel_encode_entries(
+  held_items: Vec<(
+    crate::import_batch::Staged,
+    u64,
+    crate::merge_service::HeldIncrement,
+  )>,
+) -> Option<(
+  Vec<crate::import_batch::Staged>,
+  Vec<crate::repository::push::Prepared>,
+)> {
+  let (kept_idx, kept_room) = crate::state::with_state(|state| {
+    let room = IncrementBuffer::take::<u32>(state);
+    let capacity = room.capacity();
+    (room, capacity)
+  })?;
+  let mut kept_slot = Some(kept_idx);
+  let jobs: Vec<_> = held_items
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (staged, version, held))| {
+      let seed = if idx == 0 { kept_slot.take() } else { None };
+      (idx, staged, version, held, seed)
+    })
+    .collect();
+  let results = crate::bulk_pool::run_batch_with_state::<_, _, Vec<u32>, _>(
+    jobs,
+    |scratch, (idx, staged, version, held, seed)| {
+      let seeded = seed.is_some();
+      let room = seed.unwrap_or_else(|| core::mem::take(scratch));
+      let mut encoding = slates_merge::chain_entry::encoding_in(held.inputs, staged.identity, room);
+      let entry = loop {
+        if let Some(done) = slates_merge::chain_entry::encode_step(
+          (&staged.increment, &staged.applied),
+          &mut encoding,
+          &mut || false,
+        ) {
+          break done;
+        }
+      };
+      let (returned_room, outgrown) = encoding.into_room();
+      let kept_back = if seeded {
+        Some((returned_room, outgrown))
+      } else {
+        *scratch = returned_room;
+        None
+      };
+      (
+        idx,
+        staged,
+        crate::repository::push::Prepared {
+          version,
+          held,
+          entry,
+        },
+        kept_back,
+      )
+    },
+  )
+  .await;
+  let mut restored = Vec::with_capacity(results.len());
+  let mut ready = Vec::with_capacity(results.len());
+  let mut first_room = None;
+  for (idx, staged, prepared, kept_back) in results {
+    if idx == 0 {
+      first_room = kept_back;
+    }
+    restored.push(staged);
+    ready.push(prepared);
+  }
+  crate::state::with_state(|state| {
+    if let Some((room, outgrown)) = first_room {
+      IncrementBuffer::began(state, outgrown, kept_room);
+      IncrementBuffer::give_back(state, room);
+    }
+  })?;
+  Some((restored, ready))
+}
+
 /// What a revision's staging brings back whole before it stages ([`brought_for_staging`]).
 struct BroughtForStaging {
   /// The stored texts its rows name that the content store had let go.
@@ -2634,5 +3022,304 @@ mod charge_tests {
       super::admission_charge(&revision),
       2 * brought + STORED[0] + STORED[1]
     );
+  }
+}
+
+#[cfg(test)]
+mod w13_2_d1_staging_tests {
+  use std::collections::BTreeMap;
+
+  use slates_svn::commit::record::{Record, RevisionEncoding};
+  use slates_svn::commit::revision::Revision;
+  use slates_svn::index::{
+    Action, ChangedPath, ContentIdentity, CopySource, NodeKind, PropertyList, RevisionRecord, Text,
+  };
+  use slates_svn::lock::{AprTime, Lock, LockEntry, LockToken};
+
+  use super::{
+    SVN_STAGING_IDLE_YIELDS_SKIPPED, SVN_STAGING_PARALLEL_ENCODED, StagingPace,
+    decode_deferred_revision, returned,
+  };
+  use crate::repository::svn_commit::Uncommitted;
+  use crate::repository::svn_commit::tests::{on, stored};
+  use crate::vcs_store::svn_import::tests::{FULL, FULL_LAST, imported, subversion};
+
+  /// Shape: a non-empty property list payload for the `StagedIn::PastRoom` round-trip test.
+  const PROP_BYTES: &[u8] = b"K 13\nsvn:mergeinfo\nV 8\n/trunk:1\nEND\n";
+
+  /// Shape: a stored text body whose BLAKE3 identity and size are referenced by a row.
+  const TEXT_BYTES: &[u8] = b"staging-past-room-round-trip-payload";
+
+  /// Shape: a content slice size used to drive `RevisionEncoding::step` across multiple steps.
+  const ENCODE_SLICE: usize = 7;
+
+  /// W13.2-D1 (c): Do: build a rich `Revision` exercising every encoded field (head, transaction,
+  /// copyfrom, text, held property list with mergeinfo, empty/unchanged property lists, rev props,
+  /// contents, stored texts, set and removed lock entries), encode it with `RevisionEncoding` as
+  /// `stage_in` does, and decode via `decode_deferred_revision`; also feed truncated, corrupt, and
+  /// non-revision (`Record::Uuid`) bytes. Expect: `decode_deferred_revision` reproduces `Revision`
+  /// identically without cloning on the happy path, and every hostile or wrong-kind payload
+  /// refuses with `Err(Uncommitted::Diverged)`.
+  #[test]
+  fn w13_2_d1_past_room_record_decode_reproduces_revision() {
+    let prop_id: ContentIdentity = *blake3::hash(PROP_BYTES).as_bytes();
+    let text_id: ContentIdentity = *blake3::hash(TEXT_BYTES).as_bytes();
+    let token_a = LockToken::drawn([0xA1; 16]);
+    let token_b = LockToken::drawn([0xB2; 16]);
+    let revision = Revision {
+      head: 42,
+      record: RevisionRecord {
+        transaction: "42-1a".to_owned(),
+        changes: vec![
+          ChangedPath {
+            path: "trunk/doc.txt".to_owned(),
+            action: Action::Add,
+            kind: NodeKind::File,
+            copy_from: None,
+            text: Some(Text {
+              identity: text_id,
+              md5: [0x11; 16],
+              sha1: [0x22; 20],
+              size: u64::try_from(TEXT_BYTES.len()).unwrap(),
+            }),
+            properties: Some(PropertyList::Held {
+              identity: prop_id,
+              has_mergeinfo: true,
+            }),
+            mergeinfo_modified: true,
+          },
+          ChangedPath {
+            path: "branches/copy.txt".to_owned(),
+            action: Action::Replace,
+            kind: NodeKind::File,
+            copy_from: Some(CopySource {
+              path: "trunk/old.txt".to_owned(),
+              revision: 7,
+            }),
+            text: None,
+            properties: Some(PropertyList::Empty),
+            mergeinfo_modified: false,
+          },
+          ChangedPath {
+            path: "branches/dir".to_owned(),
+            action: Action::Modify,
+            kind: NodeKind::Directory,
+            copy_from: None,
+            text: None,
+            properties: None,
+            mergeinfo_modified: false,
+          },
+          ChangedPath {
+            path: "trunk/gone.txt".to_owned(),
+            action: Action::Delete,
+            kind: NodeKind::File,
+            copy_from: None,
+            text: None,
+            properties: None,
+            mergeinfo_modified: false,
+          },
+        ],
+      },
+      properties: BTreeMap::from([
+        (b"svn:author".to_vec(), b"ada".to_vec()),
+        (
+          b"svn:date".to_vec(),
+          b"2026-12-09T17:00:00.000000Z".to_vec(),
+        ),
+        (b"svn:log".to_vec(), b"past-room zero-clone check".to_vec()),
+      ]),
+      contents: BTreeMap::from([(prop_id, PROP_BYTES.to_vec())]),
+      stored: BTreeMap::from([(text_id, u64::try_from(TEXT_BYTES.len()).unwrap())]),
+      lock_entries: vec![
+        LockEntry::Set(Lock {
+          path: "trunk/doc.txt".to_owned(),
+          token: token_a,
+          owner: "ada".to_owned(),
+          comment: Some("locked".to_owned()),
+          is_dav_comment: true,
+          created: AprTime(1_796_835_600_000_000),
+          expires: Some(AprTime(1_796_839_200_000_000)),
+        }),
+        LockEntry::Removed {
+          path: "trunk/gone.txt".to_owned(),
+          token: token_b,
+        },
+      ],
+    };
+
+    let mut encoding = RevisionEncoding::default();
+    while !encoding.step(&revision, ENCODE_SLICE) {}
+    let encoded = encoding.into_bytes();
+
+    let decoded = decode_deferred_revision(&encoded).expect("valid encoded revision");
+    assert_eq!(decoded, revision);
+
+    let truncated = &encoded[..encoded.len() / 2];
+    assert!(matches!(
+      decode_deferred_revision(truncated),
+      Err(Uncommitted::Diverged)
+    ));
+    let mut flipped = encoded;
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xFF;
+    assert!(matches!(
+      decode_deferred_revision(&flipped),
+      Err(Uncommitted::Diverged)
+    ));
+    let uuid = slates_svn::dump::Uuid::parse(b"00000000-0000-4000-8000-00000000d109").unwrap();
+    let wrong_kind = Record::Uuid(uuid).encode();
+    assert!(matches!(
+      decode_deferred_revision(&wrong_kind),
+      Err(Uncommitted::Diverged)
+    ));
+  }
+
+  /// W13.2-D1 (d): Do: (1) verify `StagingPace::maybe_yield` skips yields when idle (advancing
+  /// `SVN_STAGING_IDLE_YIELDS_SKIPPED`) and yields immediately to a spawned sibling task when
+  /// `others_waiting()` is true (R9 preemption); (2) import `FULL` (13 revisions) under live
+  /// `BulkPool` and under `TestInlineGuard::disable()` (`0` helpers). Expect: live `BulkPool`
+  /// runs two-stage parallel encode (`SVN_STAGING_PARALLEL_ENCODED == 13`, zero large frees via
+  /// `returned::taken().prepare_large_frees == 0`), inline fallback encodes `0` in parallel, and
+  /// the resulting green head identity and encoded checkpoint match byte-for-byte across every
+  /// revision.
+  #[test]
+  fn w13_2_d1_two_stage_parallel_encode_determinism_and_pacing() {
+    stored(|| async {
+      // (1) Idle shard skips yield; waiting sibling task preempts immediately.
+      let mut pace = StagingPace::begin();
+      let skipped_before = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_IDLE_YIELDS_SKIPPED)
+          .copied()
+          .unwrap_or(0)
+      });
+      pace.maybe_yield().await.expect("idle pace");
+      let skipped_after = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_IDLE_YIELDS_SKIPPED)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert!(
+        skipped_after > skipped_before,
+        "idle shard must skip yield and count SVN_STAGING_IDLE_YIELDS_SKIPPED"
+      );
+
+      let (tx, mut rx) = slates_rt::sync::channel_with::<bool>(1, 1).expect("channel");
+      let handle = slates_rt::futures::spawn(async move {
+        let _ = tx.try_send(true);
+      })
+      .expect("spawn sibling");
+      slates_rt::futures::detach(handle).expect("detach sibling");
+      let skipped_pre = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_IDLE_YIELDS_SKIPPED)
+          .copied()
+          .unwrap_or(0)
+      });
+      pace.maybe_yield().await.expect("preempted pace");
+      let skipped_post = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_IDLE_YIELDS_SKIPPED)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(
+        skipped_post, skipped_pre,
+        "waiting sibling task must force yield rather than skipping"
+      );
+      assert_eq!(
+        rx.try_recv().ok().flatten(),
+        Some(true),
+        "sibling task must execute on the immediate R9 yield"
+      );
+
+      // (2) Two-stage parallel encode vs 0-worker serial fallback determinism & A-920 zero frees.
+      let workers = crate::bulk_pool::worker_count();
+      let _ = returned::taken();
+      let par_before = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (par_repo, par_green) = subversion("w13-d1-par-stage").await;
+      let (par_loaded, _) = imported(par_repo, FULL).await;
+      assert_eq!(par_loaded.map(|l| l.youngest), Ok(FULL_LAST));
+      let par_delta = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      })
+      .saturating_sub(par_before);
+      let par_frees = returned::taken().prepare_large_frees;
+      assert_eq!(
+        par_frees, 0,
+        "two-stage parallel prepare must preserve A-920 zero large frees on Shard 0"
+      );
+      if workers > 0 {
+        assert_eq!(
+          par_delta, FULL_LAST,
+          "all {FULL_LAST} revisions of FULL must parallel-encode with {workers} BulkPool workers"
+        );
+      }
+
+      let (serial_head, serial_id, serial_checkpoint) = {
+        let _inline = crate::bulk_pool::TestInlineGuard::disable();
+        let serial_before = on(|state| {
+          state
+            .refusals
+            .get(SVN_STAGING_PARALLEL_ENCODED)
+            .copied()
+            .unwrap_or(0)
+        });
+        let (serial_repo, serial_green) = subversion("w13-d1-serial-stage").await;
+        let (serial_loaded, _) = imported(serial_repo, FULL).await;
+        assert_eq!(serial_loaded.map(|l| l.youngest), Ok(FULL_LAST));
+        let serial_delta = on(|state| {
+          state
+            .refusals
+            .get(SVN_STAGING_PARALLEL_ENCODED)
+            .copied()
+            .unwrap_or(0)
+        })
+        .saturating_sub(serial_before);
+        assert_eq!(serial_delta, 0, "0-worker fallback must run serial prepare");
+        on(|state| {
+          let mut engine = state.greens.get_mut(&serial_green).expect("serial green");
+          let head = engine.head();
+          let id = engine.head_identity();
+          let ckpt = engine.checkpoint(head).expect("serial checkpoint").encode();
+          (head, id, ckpt)
+        })
+      };
+      let (par_head, par_id, par_checkpoint) = on(|state| {
+        let mut engine = state.greens.get_mut(&par_green).expect("parallel green");
+        let head = engine.head();
+        let id = engine.head_identity();
+        let ckpt = engine
+          .checkpoint(head)
+          .expect("parallel checkpoint")
+          .encode();
+        (head, id, ckpt)
+      });
+      assert_eq!(par_head, FULL_LAST);
+      assert_eq!(par_head, serial_head);
+      assert_eq!(
+        par_id, serial_id,
+        "parallel and serial two-stage prepare must produce identical green head identity"
+      );
+      assert_eq!(
+        par_checkpoint, serial_checkpoint,
+        "parallel and serial two-stage prepare must produce byte-identical green checkpoints"
+      );
+    });
   }
 }
