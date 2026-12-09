@@ -420,7 +420,7 @@ fn site(
       ShardRepositories,
       ServedRecords,
     );
-    ToolSites::new(git, hg, svn, room)
+    ToolSites::new(git, hg, svn, room).with_l1_fast_auth()
   }
 }
 
@@ -633,9 +633,11 @@ fn start_shard_edge<S, M>(
   }
 }
 
-/// Accepts connections on `control` and round-robin distributes them across `shard_ids` via
-/// bounded control channels (`send_control_or_return` + `kick_if_parked`), avoiding macOS
-/// multi-kqueue accept thundering herd and single-shard burst skew.
+/// Accepts connections on `control` and distributes them round-robin across `shard_ids`: when
+/// the current turn targets `self_shard` and a local seat is free, serves directly on `control`
+/// with zero cross-shard fd migration; otherwise hands off directly into a single target-shard
+/// `Control::Spawn` task via bounded control channels (`send_control_or_return` +
+/// `kick_if_parked`), avoiding macOS multi-kqueue accept thundering herd and double task spawns.
 async fn serve_balanced<S, M>(
   listener: TcpListener,
   state: Kept<EdgeState>,
@@ -657,7 +659,10 @@ where
   if !secure && !admits_cleartext(address) {
     return Err(EdgeRefused::CleartextOffLoopback);
   }
-  let mut next_index: usize = 0;
+  let mut next_index: usize = shard_ids
+    .iter()
+    .position(|&shard| shard == self_shard)
+    .unwrap_or(0);
   let mut batch_start_ns = futures::now_ns();
   loop {
     let stream = match listener.accept_now().map_err(EdgeRefused::Listener)? {

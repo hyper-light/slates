@@ -79,6 +79,7 @@ mod daemon_edge;
 /// The daemon's edge's test helpers, which the SSH edge's tests share (A-745: one long history, pushed and fetched over both).
 #[cfg(test)]
 pub(crate) use daemon_edge::tests as daemon_edge_tests;
+mod fast_auth;
 pub(crate) mod git;
 pub(crate) mod hg;
 pub(crate) mod hg_cache;
@@ -308,6 +309,8 @@ struct PaddedRooflineCounters {
   keepalive_auth_hits: AtomicU64,
   /// Mercurial HTTP requests served after fast L1 or keep-alive credential authentication.
   hg_l1_auth_hits: AtomicU64,
+  /// Fresh-connection request-#1 fast-path replies served via synchronous `L1_CREDS` auth.
+  try_prepare_fast_req1_hits: AtomicU64,
 }
 
 impl PaddedRooflineCounters {
@@ -317,6 +320,7 @@ impl PaddedRooflineCounters {
       cred_l1_hits: AtomicU64::new(0),
       keepalive_auth_hits: AtomicU64::new(0),
       hg_l1_auth_hits: AtomicU64::new(0),
+      try_prepare_fast_req1_hits: AtomicU64::new(0),
     }
   }
 }
@@ -361,6 +365,15 @@ pub(crate) fn record_hg_l1_auth_hit() {
   }
 }
 
+/// Records one fresh-connection request-#1 `try_prepare_fast` hit authenticated via `L1_CREDS`.
+pub(crate) fn record_try_prepare_fast_req1_hit() {
+  if let Some(slot) = ROOFLINE_COUNTERS.get(roofline_slot()) {
+    slot
+      .try_prepare_fast_req1_hits
+      .fetch_add(1, Ordering::Relaxed);
+  }
+}
+
 /// Total cleartext fixed-length `writev` replies across all shards (non-vacuity inspection).
 #[cfg(test)]
 pub(crate) fn fixed_writev_replies() -> u64 {
@@ -394,6 +407,15 @@ pub(crate) fn hg_l1_auth_hits() -> u64 {
   ROOFLINE_COUNTERS
     .iter()
     .map(|slot| slot.hg_l1_auth_hits.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total fresh-connection request-#1 `try_prepare_fast` hits across all shards (non-vacuity).
+#[cfg(test)]
+pub(crate) fn try_prepare_fast_req1_hits() -> u64 {
+  ROOFLINE_COUNTERS
+    .iter()
+    .map(|slot| slot.try_prepare_fast_req1_hits.load(Ordering::Relaxed))
     .fold(0, u64::saturating_add)
 }
 
@@ -858,6 +880,10 @@ pub(crate) struct ToolSites<G, H, S> {
   stage: RouteStage,
   /// Connection-local keep-alive credential cache validated synchronously against `EdgeCache`.
   last_proven: Option<LastProven>,
+  /// Whether this site uses the daemon's shard-local `L1_CREDS` table (`RecordedCredentials`)
+  /// so request #1 on a fresh TCP connection can prove credentials synchronously in
+  /// `try_prepare_fast` without allocating an async `ToolExchange`.
+  l1_fast_auth: bool,
 }
 
 impl<G, H, S> ToolSites<G, H, S> {
@@ -870,7 +896,15 @@ impl<G, H, S> ToolSites<G, H, S> {
       room,
       stage: RouteStage::Initial,
       last_proven: None,
+      l1_fast_auth: false,
     }
+  }
+
+  /// Enables synchronous request-#1 `L1_CREDS` credential proof inside [`Site::try_prepare_fast`]
+  /// for daemon edges backed by [`daemon_edge::RecordedCredentials`].
+  pub(crate) fn with_l1_fast_auth(mut self) -> Self {
+    self.l1_fast_auth = true;
+    self
   }
 }
 
@@ -1522,6 +1556,23 @@ impl<G: Site, H: Site, S: Site + ToolLookup> ToolSites<G, H, S> {
       RouteStage::Initial => self.decide_initial_proven(head, secure, proven).await,
     }
   }
+  /// Resolves credentials synchronously for [`Site::try_prepare_fast`]: reuses connection-local
+  /// `self.last_proven` on keep-alive hits (`Ok(false)`), or probes shard-local `L1_CREDS` on
+  /// fresh connections (`Ok(true)`) and installs `self.last_proven` so subsequent keep-alive
+  /// requests skip base64/SHA-256 too. Returns `None` on any miss, revocation, expiry, or bad
+  /// header so full async [`Site::decide`] handles authoritative verification and exact refusals.
+  fn resolve_fast_auth(&mut self, head: &Head<'_>, raw_auth: &[u8]) -> Option<bool> {
+    if self.check_keepalive_auth_ref(raw_auth).is_some() {
+      return Some(false);
+    }
+    if !self.l1_fast_auth {
+      return None;
+    }
+    let proven = fast_auth::prove_from_l1(head, raw_auth)?;
+    self.last_proven = Some(proven);
+    record_cred_l1_hit();
+    Some(true)
+  }
 }
 
 impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
@@ -1545,23 +1596,29 @@ impl<G: Site, H: Site, S: Site + ToolLookup> Site for ToolSites<G, H, S> {
       return None;
     }
     let raw_auth = head.field(b"authorization").ok()??;
-    let proven = self.check_keepalive_auth_ref(raw_auth)?;
+    let from_req1_l1 = self.resolve_fast_auth(head, raw_auth)?;
+    let proven = &self.last_proven.as_ref()?.proven;
     let might_be_hg = matches!(
       head.target,
       slates_http::head::Target::Path { query: Some(q), .. } if hg::query_might_have_cmd(q)
     );
-    if might_be_hg {
-      let prepared = self
+    let prepared = if might_be_hg {
+      self
         .hg
-        .try_prepare_fast_proven(head, buffered_body, proven)?;
+        .try_prepare_fast_proven(head, buffered_body, proven)?
+    } else {
+      self
+        .git
+        .try_prepare_fast_proven(head, buffered_body, proven)?
+    };
+    if from_req1_l1 {
+      record_try_prepare_fast_req1_hit();
+    } else {
       record_keepalive_auth_hit();
-      record_hg_l1_auth_hit();
-      return Some(prepared);
     }
-    let prepared = self
-      .git
-      .try_prepare_fast_proven(head, buffered_body, proven)?;
-    record_keepalive_auth_hit();
+    if might_be_hg {
+      record_hg_l1_auth_hit();
+    }
     Some(prepared)
   }
 
@@ -2939,11 +2996,12 @@ impl<S: Site> Parts<S> {
     }
   }
 
-  /// Sizes a loopback socket's kernel send/receive buffers to one derived client region
-  /// (`Bounds::room`) once when a connection enters multi-turn reply streaming so large cached pack
-  /// chunks write without mid-chunk `EAGAIN` splits on hosts with smaller default loopback buffers.
-  /// Non-loopback connections are left untouched so macOS/Windows kernel WAN TCP buffer autosizing
-  /// stays active; failures are counted rather than discarded.
+  /// Sizes a loopback socket's kernel send/receive buffers once when a connection enters multi-turn
+  /// reply streaming: derives a multi-MiB target (`large_class_bytes * 4`, covering two in-flight
+  /// write bursts plus two peer-drain bursts) and probes the host kernel's accepted ceiling once
+  /// per process (falling back by halving down to `Bounds::room`). Non-loopback connections are
+  /// left untouched so macOS/Windows kernel WAN TCP buffer autosizing stays active; failures are
+  /// counted rather than discarded.
   fn reserve_stream_buffers(&self) {
     let Ok(local) = self.socket.stream.local_addr() else {
       return;
@@ -2952,8 +3010,8 @@ impl<S: Site> Parts<S> {
       return;
     }
     if let Some(room) = self.state.with(|state| state.bounds.room)
-      && let Ok(bytes) = usize::try_from(room)
-      && self.socket.stream.reserve_buffers(bytes).is_err()
+      && let Ok(floor) = usize::try_from(room)
+      && !reserve_loopback_stream_buffers(&self.socket.stream, floor)
     {
       crate::fleet::count_refusal(BUFFER_RESERVE_REFUSED);
     }
@@ -3098,32 +3156,25 @@ impl<S: Site> Parts<S> {
     Flow::Go
   }
 
-  /// Streams a multi-chunk cleartext fixed-length reply (cached Git pack / Hg bulk bundle) with
-  /// `[head, first_chunk]` in one `writev` followed by zero-chunked raw `write_all` chunks,
-  /// admitting every chunk via [`Connection::admit_fixed_chunk`] BEFORE writing so an over-length
-  /// chunk aborts cleanly without emitting excess bytes onto a keep-alive stream.
+  /// Streams a multi-chunk cleartext fixed-length reply (cached Git pack / Hg bulk bundle) directly
+  /// via [`Exchange::reply_into`] (`[head, first_chunk]` in one non-blocking `writev` followed by
+  /// direct non-blocking `write_now` slices straight from the borrowed chunk without copying into
+  /// `self.reply`), admitting every chunk via [`Connection::admit_fixed_chunk`] BEFORE writing so
+  /// an over-length chunk aborts cleanly without emitting excess bytes onto a keep-alive stream.
   async fn reply_fixed_chunks(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
     self.reserve_stream_buffers();
     let mut head_written = false;
     let mut used_vectored = false;
     let mut burst_start_ns = now_ns();
     loop {
-      let more = match self.next_fixed_chunk().await {
-        Ok(more) => more,
-        Err(Failed(status)) => {
-          return self.abort_fixed_chunks(connection, head_written, status);
-        }
-      };
-      if let Some(early) = self
-        .emit_fixed_chunk(connection, phase, &mut head_written, &mut used_vectored)
+      match self
+        .emit_fixed_chunk_direct(connection, phase, &mut head_written, &mut used_vectored)
         .await
       {
-        return early;
+        FixedChunkStep::More => pace_fixed_chunks(&mut burst_start_ns).await,
+        FixedChunkStep::Done => break,
+        FixedChunkStep::Early(flow) => return flow,
       }
-      if !more {
-        break;
-      }
-      pace_fixed_chunks(&mut burst_start_ns).await;
     }
     clear_bounded_reply(&mut self.reply);
     self.service = None;
@@ -3133,57 +3184,175 @@ impl<S: Site> Parts<S> {
     Flow::Go
   }
 
-  /// Admits and transmits one buffered chunk in `self.reply`, returning `Some(flow)` on pre-write
-  /// length overrun (clean `500 Internal Server Error` before the head is written, or immediate
-  /// abort once started) or socket write failure so the caller exits immediately.
-  async fn emit_fixed_chunk(
+  /// Pulls one chunk via [`Exchange::reply_into`] and writes it synchronously straight from the
+  /// borrowed `&[u8]` slice (`write_vectored_now` / `write_now`), only staging an unwritten tail
+  /// into a temporary buffer and awaiting `Socket::write_future` on `WouldBlock`.
+  async fn emit_fixed_chunk_direct(
     &mut self,
     connection: &mut Connection,
     phase: Phase,
     head_written: &mut bool,
     used_vectored: &mut bool,
-  ) -> Option<Flow> {
-    if !connection.admit_fixed_chunk(self.reply.len()) {
+  ) -> FixedChunkStep {
+    let started_ns = now_ns();
+    let mut pending_tail = Vec::new();
+    let mut direct = DirectChunk::None;
+    let more = {
+      let Self {
+        socket,
+        service,
+        reply,
+        ..
+      } = self;
+      let Some(started) = service.as_mut() else {
+        return FixedChunkStep::Early(self.abort_fixed_chunks(
+          connection,
+          *head_written,
+          Status::INTERNAL_SERVER_ERROR,
+        ));
+      };
+      let gone = ClientGone::watching(&socket.stream);
+      let stream = &socket.stream;
+      match started
+        .exchange
+        .reply_into(reply, gone, |chunk| {
+          direct = try_write_direct_chunk(
+            stream,
+            connection,
+            chunk,
+            head_written,
+            used_vectored,
+            &mut pending_tail,
+          );
+        })
+        .await
+      {
+        Ok(more) => more,
+        Err(Failed(status)) => {
+          return FixedChunkStep::Early(self.abort_fixed_chunks(connection, *head_written, status));
+        }
+      }
+    };
+    self
+      .settle_direct_chunk(
+        connection,
+        phase,
+        (direct, more, started_ns),
+        head_written,
+        &pending_tail,
+      )
+      .await
+  }
+
+  /// Settles the outcome of one synchronous direct chunk write in [`Self::emit_fixed_chunk_direct`],
+  /// finishing any unwritten tail asynchronously and updating pacing / `Exchange::sent`.
+  async fn settle_direct_chunk(
+    &mut self,
+    connection: &mut Connection,
+    phase: Phase,
+    (direct, more, started_ns): (DirectChunk, bool, u64),
+    head_written: &mut bool,
+    pending_tail: &[u8],
+  ) -> FixedChunkStep {
+    match direct {
+      DirectChunk::None => {
+        if !more && !*head_written {
+          return self
+            .emit_empty_fixed_head(connection, phase, head_written)
+            .await;
+        }
+      }
+      DirectChunk::AdmitFailed => {
+        clear_bounded_reply(&mut self.reply);
+        self.service = None;
+        return FixedChunkStep::Early(Flow::Go);
+      }
+      DirectChunk::HeadFailed | DirectChunk::SocketError => {
+        clear_bounded_reply(&mut self.reply);
+        self.service = None;
+        connection.abort_fixed_write();
+        return FixedChunkStep::Early(Flow::End(Why::Failed));
+      }
+      DirectChunk::Whole { total } => {
+        self.record_whole_direct_write(phase, total, started_ns);
+      }
+      DirectChunk::Partial { total } => {
+        let flow = self.finish_direct_partial(phase, total, pending_tail).await;
+        if matches!(flow, Flow::End(_)) {
+          clear_bounded_reply(&mut self.reply);
+          self.service = None;
+          connection.abort_fixed_write();
+          return FixedChunkStep::Early(flow);
+        }
+      }
+    }
+    if more {
+      FixedChunkStep::More
+    } else {
+      FixedChunkStep::Done
+    }
+  }
+
+  /// Records pacing and `Exchange::sent` for a zero-copy direct chunk write that completed
+  /// synchronously without pending on socket writability.
+  fn record_whole_direct_write(&mut self, phase: Phase, total: usize, started_ns: u64) {
+    if total == 0 {
+      return;
+    }
+    let bytes = u64::try_from(total).unwrap_or(u64::MAX);
+    self.written = self.written.saturating_add(bytes);
+    let waited_ns = now_ns().saturating_sub(started_ns);
+    let _ = self.learning(|tracker, waits| tracker.heard(phase, waited_ns, waits));
+    if let Some(started) = self.service.as_mut() {
+      started.exchange.sent(crate::vcs_store::upload::Sent {
+        bytes,
+        ns: waited_ns,
+        waited: false,
+      });
+    }
+  }
+
+  /// Emits a bodyless fixed-length head if a chunk producer finished with zero body bytes emitted.
+  async fn emit_empty_fixed_head(
+    &mut self,
+    connection: &mut Connection,
+    phase: Phase,
+    head_written: &mut bool,
+  ) -> FixedChunkStep {
+    if !connection.admit_fixed_chunk(0) {
       clear_bounded_reply(&mut self.reply);
       self.service = None;
-      return Some(Flow::Go);
+      return FixedChunkStep::Early(Flow::Go);
     }
-    let flow = if !*head_written {
-      *head_written = true;
-      *used_vectored = !self.reply.is_empty();
-      self.write_fixed_first_chunk(connection, phase).await
-    } else if !self.reply.is_empty() {
-      self.write_fixed_next_chunk(phase).await
-    } else {
-      Flow::Go
+    let Some(fixed) = connection.begin_fixed_head() else {
+      clear_bounded_reply(&mut self.reply);
+      self.service = None;
+      connection.abort_fixed_write();
+      return FixedChunkStep::Early(Flow::End(Why::Failed));
     };
+    *head_written = true;
+    let head_bytes = fixed.head.to_vec();
+    let flow = self
+      .finish_direct_partial(phase, head_bytes.len(), &head_bytes)
+      .await;
     if matches!(flow, Flow::End(_)) {
       clear_bounded_reply(&mut self.reply);
       self.service = None;
       connection.abort_fixed_write();
-      return Some(flow);
+      return FixedChunkStep::Early(flow);
     }
-    None
+    FixedChunkStep::Done
   }
 
-  /// Pulls one chunk of a multi-chunk fixed reply into `self.reply`.
-  async fn next_fixed_chunk(&mut self) -> Result<bool, Failed> {
-    self.reply.clear();
-    let gone = ClientGone::watching(&self.socket.stream);
-    match self.service.as_mut() {
-      Some(started) => started.exchange.reply(&mut self.reply, gone).await,
-      None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
-    }
-  }
-
-  /// Writes `[head, self.reply]` in one `writev` syscall for the first chunk of a fixed stream.
-  async fn write_fixed_first_chunk(&mut self, connection: &mut Connection, phase: Phase) -> Flow {
-    let Some(fixed) = connection.begin_fixed_head() else {
-      return Flow::End(Why::Failed);
-    };
-    let head = fixed.head;
-    let total_bytes =
-      u64::try_from(head.len().saturating_add(self.reply.len())).unwrap_or(u64::MAX);
+  /// Asynchronously drains any unwritten tail bytes left after a partial or `WouldBlock` direct
+  /// chunk write, preserving full overdue tracking and `Exchange::sent` learning.
+  async fn finish_direct_partial(
+    &mut self,
+    phase: Phase,
+    total: usize,
+    pending_tail: &[u8],
+  ) -> Flow {
+    let total_bytes = u64::try_from(total).unwrap_or(u64::MAX);
     self.written = self.written.saturating_add(total_bytes);
     let waited = {
       let Self {
@@ -3192,59 +3361,6 @@ impl<S: Site> Parts<S> {
         slot,
         tracker,
         service,
-        reply,
-        ..
-      } = self;
-      let state = *state;
-      let slot = *slot;
-      let stream = &socket.stream;
-      let notify = move |notice: WriteNotice| match notice {
-        WriteNotice::Pending => {
-          if let Some(started) = service.as_mut() {
-            started.exchange.write_waits();
-          }
-        }
-        WriteNotice::Overdue(overdue) => {
-          let _ = state.with(|edge| edge.mark(slot, Some(overdue)));
-          if let Some(started) = service.as_mut() {
-            started.exchange.reply_overdue();
-          }
-        }
-      };
-      if reply.is_empty() {
-        Socket::write_future(
-          state,
-          stream.write_all(head),
-          || arm_phase(stream, state, tracker, phase),
-          notify,
-        )
-        .await
-      } else {
-        let records = [head, reply.as_slice()];
-        Socket::write_future(
-          state,
-          stream.send_records_vectored(&records),
-          || arm_phase(stream, state, tracker, phase),
-          notify,
-        )
-        .await
-      }
-    };
-    self.finish_write_pacing(phase, total_bytes, waited)
-  }
-
-  /// Writes one subsequent raw body chunk from `self.reply` via `TcpStream::write_all`.
-  async fn write_fixed_next_chunk(&mut self, phase: Phase) -> Flow {
-    let bytes = u64::try_from(self.reply.len()).unwrap_or(u64::MAX);
-    self.written = self.written.saturating_add(bytes);
-    let waited = {
-      let Self {
-        socket,
-        state,
-        slot,
-        tracker,
-        service,
-        reply,
         ..
       } = self;
       let state = *state;
@@ -3265,13 +3381,13 @@ impl<S: Site> Parts<S> {
       };
       Socket::write_future(
         state,
-        stream.write_all(reply.as_slice()),
+        stream.write_all(pending_tail),
         || arm_phase(stream, state, tracker, phase),
         notify,
       )
       .await
     };
-    self.finish_write_pacing(phase, bytes, waited)
+    self.finish_write_pacing(phase, total_bytes, waited)
   }
 
   /// Cleanly fails or aborts a multi-chunk fixed reply if chunk production errors mid-stream.
@@ -3538,6 +3654,158 @@ enum Exit {
   Ended(Why),
   /// It moves to runtime shard `shard`.
   Moved(u16),
+}
+
+/// Derived: loopback stream socket buffer target covering four arena regions (two in-flight write
+/// bursts plus two peer-drain bursts) so multi-MiB cached pack and bundle writes avoid mid-slice
+/// `EAGAIN` stalls; probed once against the host kernel's accepted ceiling.
+const LOOPBACK_STREAM_REGIONS: usize = 4;
+/// Derived: binary halving divisor descending from the derived loopback buffer target to the host
+/// kernel's accepted `SO_SNDBUF`/`SO_RCVBUF` ceiling on first stream start.
+const LOOPBACK_SOCKBUF_HALVE: usize = 2;
+
+/// Computes the derived loopback socket buffer target (`large_class_bytes * 4`, floored at `floor`).
+fn loopback_stream_buffer_target(floor: usize) -> usize {
+  crate::state::with_state(|state| {
+    let arena = usize::try_from(state.config.large_class_bytes).unwrap_or(floor);
+    arena.saturating_mul(LOOPBACK_STREAM_REGIONS).max(floor)
+  })
+  .unwrap_or(floor)
+}
+
+/// Reserves a multi-MiB kernel send/receive buffer on loopback `stream`, probing the host kernel's
+/// accepted ceiling once per process from `loopback_stream_buffer_target(floor)` down to `floor`.
+fn reserve_loopback_stream_buffers(stream: &TcpStream, floor: usize) -> bool {
+  static PROBED_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+  if let Some(&cached) = PROBED_BYTES.get() {
+    return stream.reserve_buffers(cached.max(floor)).is_ok();
+  }
+  let mut candidate = loopback_stream_buffer_target(floor);
+  while candidate >= floor {
+    if stream.reserve_buffers(candidate).is_ok() {
+      let _ = PROBED_BYTES.set(candidate);
+      return true;
+    }
+    if candidate == floor {
+      break;
+    }
+    let next = candidate.checked_div(LOOPBACK_SOCKBUF_HALVE).unwrap_or(0);
+    candidate = if next < floor { floor } else { next };
+  }
+  false
+}
+
+/// Step result from one turn of [`Parts::emit_fixed_chunk_direct`].
+enum FixedChunkStep {
+  /// More fixed-length body chunks follow.
+  More,
+  /// Final body chunk completed cleanly.
+  Done,
+  /// Aborted, refused, or failed; return this [`Flow`] immediately.
+  Early(Flow),
+}
+
+/// Outcome of one synchronous non-blocking direct write inside [`Exchange::reply_into`].
+enum DirectChunk {
+  /// `emit` was not invoked on this turn.
+  None,
+  /// `Connection::admit_fixed_chunk` rejected an over-length chunk before writing wire bytes.
+  AdmitFailed,
+  /// `Connection::begin_fixed_head` returned `None`.
+  HeadFailed,
+  /// Non-blocking socket write failed fatally.
+  SocketError,
+  /// Every byte of `[head, chunk]` or `chunk` was accepted synchronously with zero tail copy.
+  Whole { total: usize },
+  /// Socket hit `WouldBlock`; remaining unwritten bytes were staged into `pending_tail`.
+  Partial { total: usize },
+}
+
+/// Admits `chunk` against `connection` and writes `[head, chunk]` (first chunk) or `chunk`
+/// (subsequent chunks) directly via non-blocking `write_vectored_now`, staging ONLY unwritten tail
+/// bytes into `pending_tail` on `WouldBlock`.
+fn try_write_direct_chunk(
+  stream: &TcpStream,
+  connection: &mut Connection,
+  chunk: &[u8],
+  head_written: &mut bool,
+  used_vectored: &mut bool,
+  pending_tail: &mut Vec<u8>,
+) -> DirectChunk {
+  if !connection.admit_fixed_chunk(chunk.len()) {
+    return DirectChunk::AdmitFailed;
+  }
+  if !*head_written {
+    let Some(fixed) = connection.begin_fixed_head() else {
+      return DirectChunk::HeadFailed;
+    };
+    *head_written = true;
+    *used_vectored = !chunk.is_empty();
+    return write_head_and_chunk_now(stream, fixed.head, chunk, pending_tail);
+  }
+  if chunk.is_empty() {
+    return DirectChunk::Whole { total: 0 };
+  }
+  write_slice_now(stream, chunk, chunk.len(), pending_tail)
+}
+
+/// Attempts one non-blocking `writev` of `[head, chunk]` and drains any remaining bytes of `chunk`
+/// synchronously while kernel buffer space remains, staging ONLY unwritten bytes on `WouldBlock`.
+fn write_head_and_chunk_now(
+  stream: &TcpStream,
+  head: &[u8],
+  chunk: &[u8],
+  pending_tail: &mut Vec<u8>,
+) -> DirectChunk {
+  let total = head.len().saturating_add(chunk.len());
+  let result = if chunk.is_empty() {
+    stream.write_vectored_now(&[head])
+  } else {
+    stream.write_vectored_now(&[head, chunk])
+  };
+  match result {
+    Ok(Some(n)) if n >= total => DirectChunk::Whole { total },
+    Ok(Some(0)) => DirectChunk::SocketError,
+    Ok(Some(n)) if n >= head.len() => {
+      let rest = chunk
+        .get(n.saturating_sub(head.len())..)
+        .unwrap_or_default();
+      write_slice_now(stream, rest, total, pending_tail)
+    }
+    Ok(Some(n)) => {
+      stage_unwritten_tail(head, chunk, n, pending_tail);
+      DirectChunk::Partial { total }
+    }
+    Ok(None) => {
+      stage_unwritten_tail(head, chunk, 0, pending_tail);
+      DirectChunk::Partial { total }
+    }
+    Err(_) => DirectChunk::SocketError,
+  }
+}
+
+/// Drains `slice` straight to `stream` via non-blocking `write_vectored_now` without copying until
+/// completion or `WouldBlock`, staging ONLY unwritten bytes into `pending_tail` on `WouldBlock`.
+fn write_slice_now(
+  stream: &TcpStream,
+  slice: &[u8],
+  total: usize,
+  pending_tail: &mut Vec<u8>,
+) -> DirectChunk {
+  let mut sent = 0usize;
+  while sent < slice.len() {
+    let rem = slice.get(sent..).unwrap_or_default();
+    match stream.write_vectored_now(&[rem]) {
+      Ok(Some(0)) | Err(_) => return DirectChunk::SocketError,
+      Ok(Some(n)) => sent = sent.saturating_add(n),
+      Ok(None) => {
+        pending_tail.clear();
+        pending_tail.extend_from_slice(rem);
+        return DirectChunk::Partial { total };
+      }
+    }
+  }
+  DirectChunk::Whole { total }
 }
 
 /// Outcome of one synchronous non-blocking `writev` directly from a borrowed [`FastPrepared`]

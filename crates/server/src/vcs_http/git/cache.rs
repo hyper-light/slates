@@ -39,10 +39,11 @@ use slates_mem::words::{RunId, Width, WordRun, Words};
 use slates_mem::{SparseObject, unlink_handoff};
 use slates_rt::error::RtError;
 use slates_rt::shard::Kept;
+use slates_wire::Wire;
 
 use crate::config::DaemonConfig;
 use crate::vcs_http::git::cache_wire::{
-  LsRefsQuery, PackCacheKey, ParsedPost, RefSnapshot, all_refs_visible, decode_snapshot,
+  CachedRef, LsRefsQuery, PackCacheKey, ParsedPost, RefSnapshot, all_refs_visible, decode_snapshot,
   encode_snapshot, hash_128, parse_cacheable_post, render_v2_ls_refs, visible_refs_digest,
 };
 
@@ -56,6 +57,10 @@ pub(crate) const GIT_PACK_CACHE_HITS: &str = "vcs_http.git.pack_cache_hits";
 pub(crate) const GIT_PACK_CACHE_MISSES: &str = "vcs_http.git.pack_cache_misses";
 /// Counter: cached pack wire-image slots evicted under deterministic LRU replacement. Format: counter name.
 pub(crate) const GIT_PACK_CACHE_EVICTIONS: &str = "vcs_http.git.pack_cache_evictions";
+/// Counter: pre-rendered canonical `ls-refs` wire cache hits served without re-rendering (non-vacuity, Wave-13 Card 7). Format: counter name.
+pub(crate) const EDGE_LS_REFS_WIRE_HITS: &str = "vcs_http.git.ls_refs_wire_hits";
+/// Counter: warm cached pack wire bytes streamed directly through `PackReadGuard::with_chunk` without `copy_chunk` zero-fill or `Parts::reply` staging (non-vacuity, Wave-13 Card 2/7). Format: counter name.
+pub(crate) const EDGE_PACK_ZERO_COPY_BYTES: &str = "vcs_http.git.pack_zero_copy_bytes";
 
 /// Format: cache-line stride in bytes isolating independent atomic words on Apple Silicon / SMP (AGENTS.md §3).
 const CACHE_LINE_BYTES: usize = 128;
@@ -114,9 +119,13 @@ pub(crate) struct CacheCounters {
   pub(crate) git_pack_cache_misses: u64,
   /// Pack cache slot evictions.
   pub(crate) git_pack_cache_evictions: u64,
+  /// Pre-rendered canonical `ls-refs` wire cache hits served without re-rendering.
+  pub(crate) git_ls_refs_wire_hits: u64,
+  /// Cached pack wire bytes streamed directly via `PackReadGuard::with_chunk` (zero `copy_chunk`).
+  pub(crate) git_pack_zero_copy_bytes: u64,
 }
 
-/// Resolved [`RunId`]s for the 5 per-shard cache-line-padded counters.
+/// Resolved [`RunId`]s for the 7 per-shard cache-line-padded counters.
 #[derive(Clone, Copy, Debug)]
 struct CounterRuns {
   ls_refs_hits: RunId,
@@ -124,9 +133,11 @@ struct CounterRuns {
   pack_hits: RunId,
   pack_misses: RunId,
   pack_evictions: RunId,
+  ls_refs_wire_hits: RunId,
+  pack_zero_copy_bytes: RunId,
 }
 
-/// Resolved [`RunId`]s for the 7 header words of each ref-snapshot slot.
+/// Resolved [`RunId`]s for the 8 header words of each ref-snapshot slot.
 #[derive(Clone, Copy, Debug)]
 struct RefHeaderRuns {
   state: RunId,
@@ -135,6 +146,7 @@ struct RefHeaderRuns {
   owner_partition: RunId,
   owner_part_gen: RunId,
   payload_len: RunId,
+  wire_len: RunId,
   lru: RunId,
 }
 
@@ -152,12 +164,33 @@ struct PackHeaderRuns {
   lru: RunId,
 }
 
+/// Resolved [`RunId`]s for the 7 header words of each shared credential slot.
+#[derive(Clone, Copy, Debug)]
+struct CredHeaderRuns {
+  state: RunId,
+  readers: RunId,
+  token_hash_lo: RunId,
+  cred_partition: RunId,
+  cred_part_gen: RunId,
+  payload_len: RunId,
+  lru: RunId,
+}
+
 /// Format: count of 64-bit per-shard cache counter fields in one cache-line record.
-const COUNTER_FIELDS: usize = 5;
+const COUNTER_FIELDS: usize = 7;
 /// Format: count of 64-bit metadata fields in one ref-snapshot slot header record.
-const REF_HEADER_FIELDS: usize = 7;
+const REF_HEADER_FIELDS: usize = 8;
 /// Format: count of 64-bit metadata fields in one pack wire-image slot header record.
 const PACK_HEADER_FIELDS: usize = 9;
+/// Format: count of 64-bit metadata fields in one shared credential slot header record.
+const CRED_HEADER_FIELDS: usize = 7;
+/// Format: fixed cache-line count per shared credential payload slot (`4 * 128 = 512` bytes:
+/// 32-byte token id + consumer/expiry metadata + wire-encoded `Principal`).
+const CRED_SLOT_CACHE_LINES: usize = 4;
+/// Format: payload byte capacity of one shared credential slot (`CRED_SLOT_CACHE_LINES * CACHE_LINE_BYTES`).
+const CRED_SLOT_BYTES: usize = CRED_SLOT_CACHE_LINES * CACHE_LINE_BYTES;
+/// Format: version magic tag at byte 0 of an encoded shared credential payload.
+const CRED_RECORD_MAGIC: u8 = 1;
 
 /// Validated byte offsets and declared word runs of one edge's shared [`SparseObject`].
 #[derive(Clone, Copy, Debug)]
@@ -165,8 +198,10 @@ struct CacheLayout {
   shards: usize,
   ref_slots: usize,
   pack_slots: usize,
+  cred_slots: usize,
   ref_slot_bytes: usize,
   pack_slot_bytes: usize,
+  cred_data_offset: usize,
   ref_data_offset: usize,
   pack_data_offset: usize,
   total_bytes: usize,
@@ -175,6 +210,39 @@ struct CacheLayout {
   counter_runs: [WordRun; COUNTER_FIELDS],
   ref_header_runs: [WordRun; REF_HEADER_FIELDS],
   pack_header_runs: [WordRun; PACK_HEADER_FIELDS],
+  cred_header_runs: [WordRun; CRED_HEADER_FIELDS],
+}
+
+/// Advances `offset` by `count * stride` with checked overflow.
+fn checked_advance(offset: usize, count: usize, stride: usize) -> Option<usize> {
+  offset.checked_add(count.checked_mul(stride)?)
+}
+
+/// Byte offsets of the cache-line-aligned atomic header tables inside [`CacheLayout`].
+struct HeaderOffsets {
+  counters: usize,
+  ref_headers: usize,
+  pack_headers: usize,
+  cred_headers: usize,
+  end: usize,
+}
+
+impl HeaderOffsets {
+  /// Computes non-overlapping header table offsets after the `part_gens` table.
+  fn derive(shards: usize, ref_slots: usize, pack_slots: usize, cred_slots: usize) -> Option<Self> {
+    let counters = checked_advance(CACHE_LINE_BYTES, shards, CACHE_LINE_BYTES)?;
+    let ref_headers = checked_advance(counters, shards, CACHE_LINE_BYTES)?;
+    let pack_headers = checked_advance(ref_headers, ref_slots, CACHE_LINE_BYTES)?;
+    let cred_headers = checked_advance(pack_headers, pack_slots, CACHE_LINE_BYTES)?;
+    let end = checked_advance(cred_headers, cred_slots, CACHE_LINE_BYTES)?;
+    Some(Self {
+      counters,
+      ref_headers,
+      pack_headers,
+      cred_headers,
+      end,
+    })
+  }
 }
 
 impl CacheLayout {
@@ -188,35 +256,34 @@ impl CacheLayout {
   ) -> Option<Self> {
     let shards = shards.max(1);
     let page = page.max(CACHE_LINE_BYTES);
+    let cred_slots = ref_slots.max(1);
     let ref_slot_bytes = align_up(ref_slot_bytes.max(page), page)?;
     let pack_slot_bytes = align_up(pack_slot_bytes.max(page), page)?;
+    let headers = HeaderOffsets::derive(shards, ref_slots, pack_slots, cred_slots)?;
 
-    let lru_clock_offset = 0usize;
-    let part_gens_offset = CACHE_LINE_BYTES;
-    let counters_offset = part_gens_offset.checked_add(shards.checked_mul(CACHE_LINE_BYTES)?)?;
-    let ref_headers_offset = counters_offset.checked_add(shards.checked_mul(CACHE_LINE_BYTES)?)?;
-    let pack_headers_offset =
-      ref_headers_offset.checked_add(ref_slots.checked_mul(CACHE_LINE_BYTES)?)?;
-    let headers_end = pack_headers_offset.checked_add(pack_slots.checked_mul(CACHE_LINE_BYTES)?)?;
-
-    let ref_data_offset = align_up(headers_end, page)?;
-    let pack_data_offset = ref_data_offset.checked_add(ref_slots.checked_mul(ref_slot_bytes)?)?;
-    let total_bytes = pack_data_offset.checked_add(pack_slots.checked_mul(pack_slot_bytes)?)?;
+    let cred_data_offset = align_up(headers.end, CACHE_LINE_BYTES)?;
+    let cred_data_end = checked_advance(cred_data_offset, cred_slots, CRED_SLOT_BYTES)?;
+    let ref_data_offset = align_up(cred_data_end, page)?;
+    let pack_data_offset = checked_advance(ref_data_offset, ref_slots, ref_slot_bytes)?;
+    let total_bytes = checked_advance(pack_data_offset, pack_slots, pack_slot_bytes)?;
 
     Some(Self {
       shards,
       ref_slots,
       pack_slots,
+      cred_slots,
       ref_slot_bytes,
       pack_slot_bytes,
+      cred_data_offset,
       ref_data_offset,
       pack_data_offset,
       total_bytes,
-      lru_clock_run: WordRun::one(lru_clock_offset, Width::U64),
-      part_gens_run: WordRun::strided(part_gens_offset, CACHE_LINE_BYTES, shards, Width::U64),
-      counter_runs: strided_fields::<COUNTER_FIELDS>(counters_offset, shards),
-      ref_header_runs: strided_fields::<REF_HEADER_FIELDS>(ref_headers_offset, ref_slots),
-      pack_header_runs: strided_fields::<PACK_HEADER_FIELDS>(pack_headers_offset, pack_slots),
+      lru_clock_run: WordRun::one(0, Width::U64),
+      part_gens_run: WordRun::strided(CACHE_LINE_BYTES, CACHE_LINE_BYTES, shards, Width::U64),
+      counter_runs: strided_fields::<COUNTER_FIELDS>(headers.counters, shards),
+      ref_header_runs: strided_fields::<REF_HEADER_FIELDS>(headers.ref_headers, ref_slots),
+      pack_header_runs: strided_fields::<PACK_HEADER_FIELDS>(headers.pack_headers, pack_slots),
+      cred_header_runs: strided_fields::<CRED_HEADER_FIELDS>(headers.cred_headers, cred_slots),
     })
   }
 
@@ -234,7 +301,20 @@ impl CacheLayout {
     for run in self.pack_header_runs {
       words = words.with(run);
     }
+    for run in self.cred_header_runs {
+      words = words.with(run);
+    }
     words
+  }
+
+  /// Byte offset of shared credential slot `slot`'s payload area.
+  fn cred_slot_offset(&self, slot: usize) -> Option<usize> {
+    if slot >= self.cred_slots {
+      return None;
+    }
+    self
+      .cred_data_offset
+      .checked_add(slot.checked_mul(CRED_SLOT_BYTES)?)
   }
 
   /// Byte offset of ref snapshot slot `slot`'s payload area.
@@ -266,6 +346,7 @@ struct ResolvedRuns {
   counters: CounterRuns,
   ref_headers: RefHeaderRuns,
   pack_headers: PackHeaderRuns,
+  cred_headers: CredHeaderRuns,
 }
 
 impl ResolvedRuns {
@@ -277,14 +358,15 @@ impl ResolvedRuns {
       counters: resolve_counter_runs(sparse, layout.counter_runs)?,
       ref_headers: resolve_ref_header_runs(sparse, layout.ref_header_runs)?,
       pack_headers: resolve_pack_header_runs(sparse, layout.pack_header_runs)?,
+      cred_headers: resolve_cred_header_runs(sparse, layout.cred_header_runs)?,
     })
   }
 }
 
-/// Resolves the 5 per-shard cache counter runs.
+/// Resolves the 7 per-shard cache counter runs.
 fn resolve_counter_runs(
   sparse: &SparseObject,
-  [c0, c1, c2, c3, c4]: [WordRun; COUNTER_FIELDS],
+  [c0, c1, c2, c3, c4, c5, c6]: [WordRun; COUNTER_FIELDS],
 ) -> Option<CounterRuns> {
   Some(CounterRuns {
     ls_refs_hits: sparse.resolve(&c0).ok()?,
@@ -292,13 +374,15 @@ fn resolve_counter_runs(
     pack_hits: sparse.resolve(&c2).ok()?,
     pack_misses: sparse.resolve(&c3).ok()?,
     pack_evictions: sparse.resolve(&c4).ok()?,
+    ls_refs_wire_hits: sparse.resolve(&c5).ok()?,
+    pack_zero_copy_bytes: sparse.resolve(&c6).ok()?,
   })
 }
 
-/// Resolves the 7 ref-snapshot slot header runs.
+/// Resolves the 8 ref-snapshot slot header runs.
 fn resolve_ref_header_runs(
   sparse: &SparseObject,
-  [r0, r1, r2, r3, r4, r5, r6]: [WordRun; REF_HEADER_FIELDS],
+  [r0, r1, r2, r3, r4, r5, r6, r7]: [WordRun; REF_HEADER_FIELDS],
 ) -> Option<RefHeaderRuns> {
   Some(RefHeaderRuns {
     state: sparse.resolve(&r0).ok()?,
@@ -307,7 +391,8 @@ fn resolve_ref_header_runs(
     owner_partition: sparse.resolve(&r3).ok()?,
     owner_part_gen: sparse.resolve(&r4).ok()?,
     payload_len: sparse.resolve(&r5).ok()?,
-    lru: sparse.resolve(&r6).ok()?,
+    wire_len: sparse.resolve(&r6).ok()?,
+    lru: sparse.resolve(&r7).ok()?,
   })
 }
 
@@ -326,6 +411,22 @@ fn resolve_pack_header_runs(
     key_len: sparse.resolve(&p6).ok()?,
     wire_len: sparse.resolve(&p7).ok()?,
     lru: sparse.resolve(&p8).ok()?,
+  })
+}
+
+/// Resolves the 7 shared credential slot header runs.
+fn resolve_cred_header_runs(
+  sparse: &SparseObject,
+  [k0, k1, k2, k3, k4, k5, k6]: [WordRun; CRED_HEADER_FIELDS],
+) -> Option<CredHeaderRuns> {
+  Some(CredHeaderRuns {
+    state: sparse.resolve(&k0).ok()?,
+    readers: sparse.resolve(&k1).ok()?,
+    token_hash_lo: sparse.resolve(&k2).ok()?,
+    cred_partition: sparse.resolve(&k3).ok()?,
+    cred_part_gen: sparse.resolve(&k4).ok()?,
+    payload_len: sparse.resolve(&k5).ok()?,
+    lru: sparse.resolve(&k6).ok()?,
   })
 }
 
@@ -495,13 +596,19 @@ impl EdgeCache {
       .unwrap_or(0)
   }
 
-  /// Increments this shard's cache-line-padded counter (`Relaxed`; zero cross-core contention).
-  fn count_local(&self, run: RunId) {
-    if let Ok(sparse) = self.sparse.try_borrow()
+  /// Increments this shard's cache-line-padded counter by `delta` (`Relaxed`; zero contention).
+  fn count_local_by(&self, run: RunId, delta: u64) {
+    if delta > 0
+      && let Ok(sparse) = self.sparse.try_borrow()
       && let Ok(word) = sparse.run_u64(run, self.shard_index)
     {
-      word.fetch_add(1, Ordering::Relaxed);
+      word.fetch_add(delta, Ordering::Relaxed);
     }
+  }
+
+  /// Increments this shard's cache-line-padded counter by 1 (`Relaxed`; zero cross-core contention).
+  fn count_local(&self, run: RunId) {
+    self.count_local_by(run, 1);
   }
 
   /// Sums all per-shard counters across this edge.
@@ -524,6 +631,8 @@ impl EdgeCache {
       git_pack_cache_hits: sum(self.runs.counters.pack_hits),
       git_pack_cache_misses: sum(self.runs.counters.pack_misses),
       git_pack_cache_evictions: sum(self.runs.counters.pack_evictions),
+      git_ls_refs_wire_hits: sum(self.runs.counters.ls_refs_wire_hits),
+      git_pack_zero_copy_bytes: sum(self.runs.counters.pack_zero_copy_bytes),
     }
   }
 
@@ -532,6 +641,44 @@ impl EdgeCache {
     sparse.run_u64(self.runs.lru_clock, 0).map_or(1, |word| {
       word.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     })
+  }
+
+  /// Publishes `snapshot` for `owner_partition` at `owner_part_gen` into the shared ref directory
+  /// together with pre-rendered canonical unrestricted `ls-refs` wire payloads when they fit.
+  /// Returns `Some(pre_rendered)` on publish, `None` if serialized bytes exceed the slot ceiling or
+  /// all slots are pinned by active readers.
+  fn publish_ref_snapshot_with_wire(
+    &self,
+    owner_partition: usize,
+    owner_part_gen: u64,
+    snapshot: &RefSnapshot,
+  ) -> Option<Vec<(LsRefsQuery, Vec<u8>)>> {
+    if owner_part_gen == 0 || owner_part_gen != self.partition_gen(owner_partition) {
+      return None;
+    }
+    let payload = encode_snapshot(snapshot)?;
+    if payload.len() > self.layout.ref_slot_bytes {
+      return None;
+    }
+    let wire_room = self.layout.ref_slot_bytes.saturating_sub(payload.len());
+    let (pre_rendered, trailer) = pre_render_canonical_wire(snapshot, wire_room);
+    let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, snapshot.record.name.as_bytes());
+    let mut sparse = self.sparse.try_borrow_mut().ok()?;
+    let (slot, epoch) = self.claim_ref_slot(&sparse, name_hash, owner_partition)?;
+    let written = write_ref_slot(
+      &mut sparse,
+      &self.layout,
+      &self.runs,
+      (slot, epoch),
+      (name_hash, owner_partition, owner_part_gen),
+      (&payload, &trailer),
+    );
+    if !written || self.partition_gen_inner(&sparse, owner_partition) != owner_part_gen {
+      abort_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
+      return None;
+    }
+    publish_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
+    Some(pre_rendered)
   }
 
   /// Publishes `snapshot` for `owner_partition` at `owner_part_gen` into the shared ref directory.
@@ -543,45 +690,19 @@ impl EdgeCache {
     owner_part_gen: u64,
     snapshot: &RefSnapshot,
   ) -> bool {
-    if owner_part_gen == 0 || owner_part_gen != self.partition_gen(owner_partition) {
-      return false;
-    }
-    let Some(payload) = encode_snapshot(snapshot) else {
-      return false;
-    };
-    if payload.len() > self.layout.ref_slot_bytes {
-      return false;
-    }
-    let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, snapshot.record.name.as_bytes());
-    let Ok(mut sparse) = self.sparse.try_borrow_mut() else {
-      return false;
-    };
-    let Some((slot, epoch)) = self.claim_ref_slot(&sparse, name_hash, owner_partition) else {
-      return false;
-    };
-    let written = write_ref_slot(
-      &mut sparse,
-      &self.layout,
-      &self.runs,
-      (slot, epoch),
-      (name_hash, owner_partition, owner_part_gen),
-      &payload,
-    );
-    if !written || self.partition_gen_inner(&sparse, owner_partition) != owner_part_gen {
-      abort_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
-      return false;
-    }
-    publish_slot(&sparse, self.runs.ref_headers.state, slot, epoch);
-    true
+    self
+      .publish_ref_snapshot_with_wire(owner_partition, owner_part_gen, snapshot)
+      .is_some()
   }
 
-  /// Loads a fresh [`RefSnapshot`] matching `repo_name` from the shared ref directory, checking
-  /// exact repository name equality and live `partition_gen[owner_partition]`.
-  pub(crate) fn load_ref_snapshot(&self, repo_name: &str) -> Option<(usize, u64, RefSnapshot)> {
+  /// Loads a fresh [`RefSnapshot`] and any pre-rendered canonical `ls-refs` wire answers matching
+  /// `repo_name` from the shared ref directory, checking exact repository name equality and live
+  /// `partition_gen[owner_partition]`.
+  fn load_ref_snapshot_with_wire(&self, repo_name: &str) -> Option<LoadedRefSnapshot> {
     let (name_hash, _) = hash_128(REPO_NAME_DOMAIN, repo_name.as_bytes());
     let sparse = self.sparse.try_borrow().ok()?;
     for slot in 0..self.layout.ref_slots {
-      let Some((owner_partition, owner_part_gen, payload_len)) =
+      let Some((owner_partition, owner_part_gen, payload_len, wire_len)) =
         self.pin_matching_ref_slot(&sparse, slot, name_hash)
       else {
         continue;
@@ -589,12 +710,27 @@ impl EdgeCache {
       let decoded = read_ref_payload(&sparse, &self.layout, slot, payload_len)
         .and_then(|bytes| decode_snapshot(&bytes))
         .filter(|snap| snap.record.name == repo_name);
+      let pre_rendered = if decoded.is_some() && wire_len > 0 {
+        read_ref_wire_trailer(&sparse, &self.layout, slot, payload_len, wire_len)
+          .map(|bytes| decode_canonical_wire_trailer(&bytes))
+          .unwrap_or_default()
+      } else {
+        Vec::new()
+      };
       release_reader(&sparse, self.runs.ref_headers.readers, slot);
       if let Some(snapshot) = decoded {
-        return Some((owner_partition, owner_part_gen, snapshot));
+        return Some((owner_partition, owner_part_gen, snapshot, pre_rendered));
       }
     }
     None
+  }
+
+  /// Loads a fresh [`RefSnapshot`] matching `repo_name` from the shared ref directory, checking
+  /// exact repository name equality and live `partition_gen[owner_partition]`.
+  #[cfg(test)]
+  pub(crate) fn load_ref_snapshot(&self, repo_name: &str) -> Option<(usize, u64, RefSnapshot)> {
+    let (owner_p, owner_gen, snapshot, _) = self.load_ref_snapshot_with_wire(repo_name)?;
+    Some((owner_p, owner_gen, snapshot))
   }
 
   /// Checks whether a live `RefSnapshot` for `repo_name` is present in the shared ref directory.
@@ -604,7 +740,8 @@ impl EdgeCache {
       return false;
     };
     for slot in 0..self.layout.ref_slots {
-      let Some((_, _, payload_len)) = self.pin_matching_ref_slot(&sparse, slot, name_hash) else {
+      let Some((_, _, payload_len, _)) = self.pin_matching_ref_slot(&sparse, slot, name_hash)
+      else {
         continue;
       };
       let matched = read_ref_payload(&sparse, &self.layout, slot, payload_len)
@@ -625,7 +762,7 @@ impl EdgeCache {
     sparse: &SparseObject,
     slot: usize,
     name_hash: u64,
-  ) -> Option<(usize, u64, usize)> {
+  ) -> Option<(usize, u64, usize, usize)> {
     let hdr = self.runs.ref_headers;
     let s0 = sparse
       .run_u64(hdr.state, slot)
@@ -676,7 +813,14 @@ impl EdgeCache {
         .load(Ordering::Acquire),
     )
     .ok()?;
-    Some((owner_p, owner_gen, payload_len))
+    let wire_len = usize::try_from(
+      sparse
+        .run_u64(hdr.wire_len, slot)
+        .ok()?
+        .load(Ordering::Acquire),
+    )
+    .ok()?;
+    Some((owner_p, owner_gen, payload_len, wire_len))
   }
 
   /// Claims a free, stale, same-repo, or LRU ref slot for exclusive writing.
@@ -1083,6 +1227,208 @@ impl EdgeCache {
     true
   }
 
+  /// Publishes a proven live credential into the lock-free shared credential directory so sibling
+  /// shards hit `try_prepare_fast` on request #1 without re-querying the credential partition.
+  /// Every read still re-verifies `partition_gen` (`Acquire`) for both credential and consumer
+  /// partitions (zero stale auth window).
+  fn publish_credential(
+    &self,
+    token_id: &[u8; 32],
+    (cred_partition, cred_part_gen): (usize, u64),
+    consumer_partition: Option<(usize, u64)>,
+    principal: &Principal,
+    expires_ns: Option<u64>,
+  ) {
+    if !self.cred_gens_live((cred_partition, cred_part_gen), consumer_partition) {
+      return;
+    }
+    let Some(payload) =
+      encode_shared_credential(token_id, consumer_partition, principal, expires_ns)
+    else {
+      return;
+    };
+    if payload.len() > CRED_SLOT_BYTES {
+      return;
+    }
+    let token_hash_lo = token_hash_lo(token_id);
+    let Ok(mut sparse) = self.sparse.try_borrow_mut() else {
+      return;
+    };
+    let Some((slot, epoch)) = self.claim_cred_slot(&sparse, token_hash_lo, cred_partition) else {
+      return;
+    };
+    let written = write_cred_slot(
+      &mut sparse,
+      &self.layout,
+      &self.runs,
+      slot,
+      (token_hash_lo, cred_partition, cred_part_gen),
+      &payload,
+    );
+    let still_live = written
+      && self.partition_gen_inner(&sparse, cred_partition) == cred_part_gen
+      && consumer_partition
+        .is_none_or(|(p, gen_v)| gen_v > 0 && self.partition_gen_inner(&sparse, p) == gen_v);
+    if !still_live {
+      abort_slot(&sparse, self.runs.cred_headers.state, slot, epoch);
+      return;
+    }
+    publish_slot(&sparse, self.runs.cred_headers.state, slot, epoch);
+  }
+
+  /// Loads a generation-validated credential for `token_id` from the shared credential directory,
+  /// verifying exact 32-byte `token_id` equality and live `partition_gen` (`Acquire`) for both
+  /// the credential partition and any consumer partition.
+  fn load_credential(&self, token_id: &[u8; 32]) -> Option<SharedCredRecord> {
+    let hash_lo = token_hash_lo(token_id);
+    let sparse = self.sparse.try_borrow().ok()?;
+    for slot in 0..self.layout.cred_slots {
+      let Some((cred_p, cred_gen, payload_len)) =
+        self.pin_matching_cred_slot(&sparse, slot, hash_lo)
+      else {
+        continue;
+      };
+      let decoded = read_cred_payload(&sparse, &self.layout, slot, payload_len)
+        .and_then(|bytes| decode_shared_credential(&bytes))
+        .filter(|(stored_id, _, _, _)| stored_id == token_id);
+      release_reader(&sparse, self.runs.cred_headers.readers, slot);
+      let Some((_, consumer_partition, principal, expires_ns)) = decoded else {
+        continue;
+      };
+      if self.cred_gens_live((cred_p, cred_gen), consumer_partition) {
+        return Some(SharedCredRecord {
+          cred_partition: cred_p,
+          cred_part_gen: cred_gen,
+          consumer_partition,
+          principal,
+          expires_ns,
+        });
+      }
+    }
+    None
+  }
+
+  /// Checks live `Acquire` partition generations for a credential and its optional consumer.
+  fn cred_gens_live(
+    &self,
+    (cred_partition, cred_part_gen): (usize, u64),
+    consumer_partition: Option<(usize, u64)>,
+  ) -> bool {
+    cred_part_gen > 0
+      && self.partition_gen(cred_partition) == cred_part_gen
+      && consumer_partition.is_none_or(|(p, gen_v)| gen_v > 0 && self.partition_gen(p) == gen_v)
+  }
+
+  /// Pins shared credential slot `slot` if `READY`, matching `token_hash_lo`, and live on
+  /// `cred_partition`. Caller MUST call [`release_reader`] when returning `Some`.
+  fn pin_matching_cred_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    hash_lo: u64,
+  ) -> Option<(usize, u64, usize)> {
+    let hdr = self.runs.cred_headers;
+    let s0 = load_word(sparse, hdr.state, slot, Ordering::Acquire)?;
+    if slot_tag(s0) != SLOT_READY
+      || load_word(sparse, hdr.token_hash_lo, slot, Ordering::Relaxed) != Some(hash_lo)
+    {
+      return None;
+    }
+    let cred_p = usize::try_from(load_word(
+      sparse,
+      hdr.cred_partition,
+      slot,
+      Ordering::Relaxed,
+    )?)
+    .ok()?;
+    let cred_gen = load_word(sparse, hdr.cred_part_gen, slot, Ordering::Relaxed)?;
+    if cred_gen == 0 || self.partition_gen_inner(sparse, cred_p) != cred_gen {
+      return None;
+    }
+    if !pin_slot_verified(sparse, hdr.state, hdr.readers, slot, s0) {
+      return None;
+    }
+    if load_word(sparse, hdr.token_hash_lo, slot, Ordering::Acquire) != Some(hash_lo)
+      || self.partition_gen_inner(sparse, cred_p) != cred_gen
+    {
+      release_reader(sparse, hdr.readers, slot);
+      return None;
+    }
+    let payload_len =
+      usize::try_from(load_word(sparse, hdr.payload_len, slot, Ordering::Acquire)?).ok()?;
+    Some((cred_p, cred_gen, payload_len))
+  }
+
+  /// Claims a free, stale, same-token, or LRU shared credential slot for exclusive writing.
+  fn claim_cred_slot(
+    &self,
+    sparse: &SparseObject,
+    hash_lo: u64,
+    cred_partition: usize,
+  ) -> Option<(usize, u64)> {
+    let hdr = self.runs.cred_headers;
+    let target_p = u64::try_from(cred_partition).ok()?;
+    if let Some(claimed) =
+      claim_empty_or_retired(sparse, hdr.state, hdr.readers, self.layout.cred_slots)
+    {
+      return Some(claimed);
+    }
+    let mut victim: Option<(usize, u64, u64)> = None;
+    for slot in 0..self.layout.cred_slots {
+      match self.classify_cred_slot(sparse, slot, hash_lo, target_p) {
+        SlotCandidate::Skip => {}
+        SlotCandidate::Prefer(s0) => {
+          if let Some(claimed) = retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0) {
+            return Some(claimed);
+          }
+        }
+        SlotCandidate::Live { state: s0, lru } => {
+          if victim.is_none_or(|(_, _, best_lru)| lru < best_lru) {
+            victim = Some((slot, s0, lru));
+          }
+        }
+      }
+    }
+    let (slot, s0, _) = victim?;
+    retire_and_claim(sparse, hdr.state, hdr.readers, slot, s0)
+  }
+
+  /// Classifies shared credential slot `slot` as skip, preferred replacement, or live LRU victim.
+  fn classify_cred_slot(
+    &self,
+    sparse: &SparseObject,
+    slot: usize,
+    hash_lo: u64,
+    target_p: u64,
+  ) -> SlotCandidate {
+    let hdr = self.runs.cred_headers;
+    let Some(s0) = load_word(sparse, hdr.state, slot, Ordering::Acquire) else {
+      return SlotCandidate::Skip;
+    };
+    if slot_tag(s0) != SLOT_READY
+      || load_word(sparse, hdr.readers, slot, Ordering::Acquire) != Some(0)
+    {
+      return SlotCandidate::Skip;
+    }
+    let Some(slot_p) = load_word(sparse, hdr.cred_partition, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let Some(slot_gen) = load_word(sparse, hdr.cred_part_gen, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let Some(slot_hash) = load_word(sparse, hdr.token_hash_lo, slot, Ordering::Relaxed) else {
+      return SlotCandidate::Skip;
+    };
+    let stale = usize::try_from(slot_p)
+      .ok()
+      .is_none_or(|p| self.partition_gen_inner(sparse, p) != slot_gen);
+    if stale || (slot_p == target_p && slot_hash == hash_lo) {
+      return SlotCandidate::Prefer(s0);
+    }
+    let lru = load_word(sparse, hdr.lru, slot, Ordering::Relaxed).unwrap_or(0);
+    SlotCandidate::Live { state: s0, lru }
+  }
+
   /// Aborts an unfinished pack write, returning `slot` to `EMPTY`.
   fn abort_pack_write(&self, slot: usize, epoch: u64) {
     if let Ok(sparse) = self.sparse.try_borrow() {
@@ -1120,9 +1466,16 @@ impl PackReadGuard {
     }
     let take = self.wire_len.saturating_sub(cursor).min(max_bytes);
     let offset = self.wire_offset.checked_add(cursor)?;
-    let ok = self
-      .cache
-      .with(|cache| cache.with_pack_bytes(offset, take, emit))?;
+    let ok = self.cache.with(|cache| {
+      let emitted = cache.with_pack_bytes(offset, take, emit);
+      if emitted && let Ok(bytes) = u64::try_from(take) {
+        cache.count_local_by(cache.runs.counters.pack_zero_copy_bytes, bytes);
+      }
+      emitted
+    })?;
+    if ok && let Ok(bytes) = u64::try_from(take) {
+      let _ = crate::state::with_state(|state| state.count(EDGE_PACK_ZERO_COPY_BYTES, bytes));
+    }
     ok.then_some(take)
   }
 
@@ -1616,17 +1969,242 @@ pub(crate) fn sync_this_shard_generation(partition_index: usize) {
 }
 
 /// Synchronously invalidates the current owner shard's partition generation (called on HTTP
-/// `git-receive-pack` completion before flushing the push reply so readers see zero stale window).
+/// `git-receive-pack` completion before flushing the push reply so readers see zero stale window),
+/// then incrementally refreshes previously-warm repositories owned by this partition into
+/// `EdgeCache` with pre-rendered canonical `ls-refs` wire payloads so post-push `git ls-remote`
+/// and `git fetch` hit `try_prepare_fast` immediately on any shard.
 pub(crate) fn invalidate_this_partition() {
   let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return;
   };
+  let warm_repos = collect_owner_l1_refs(edge.edge_id, edge.partition_index);
   if let Some((seq, yielded)) = current_shard_fingerprint() {
     SHARD_OBSERVED.with(|cell| cell.set((edge.edge_id, seq, yielded)));
   }
-  let _ = edge
+  let Some(new_gen) = edge
     .kept
-    .with(|cache| cache.bump_partition_gen(edge.partition_index));
+    .with(|cache| cache.bump_partition_gen(edge.partition_index))
+  else {
+    return;
+  };
+  if new_gen == 0 {
+    return;
+  }
+  for (repo_id, prev_refs) in &warm_repos {
+    let _ = refresh_repo_snapshot_at_gen(edge, new_gen, *repo_id, prev_refs);
+  }
+  for repo_id in collect_unwarmed_owner_git_repos(&warm_repos, edge.ref_slots) {
+    let _ = refresh_repo_snapshot_at_gen(edge, new_gen, repo_id, &[]);
+  }
+}
+
+/// Returns loaded Git repositories owned by this shard not yet in `warm_repos` when the shard's
+/// entire loaded Git set fits within `ref_slots`, so a brand-new repository's first push
+/// immediately seeds `EdgeCache` and pre-rendered canonical `ls-refs` wire bytes without causing
+/// cache thrash on multi-tenant shards.
+fn collect_unwarmed_owner_git_repos(
+  warm_repos: &[(RepositoryId, Vec<CachedRef>)],
+  ref_slots: usize,
+) -> Vec<RepositoryId> {
+  crate::state::with_state(|state| {
+    let repos = state.db.partition().repositories();
+    let mut loaded_count = 0usize;
+    let mut unwarmed = Vec::new();
+    for record in repos.repositories() {
+      if record.tool != slates_db::catalog::VcsTool::Git
+        || state.vcs_stores.git_ref(record.id).is_none()
+      {
+        continue;
+      }
+      loaded_count = loaded_count.saturating_add(1);
+      if loaded_count > ref_slots {
+        return Vec::new();
+      }
+      if !warm_repos.iter().any(|(known, _)| *known == record.id)
+        && !state.yielded_repositories.contains(&record.id)
+        && repos.branches(record.id, "").next().is_some()
+      {
+        unwarmed.push(record.id);
+      }
+    }
+    unwarmed
+  })
+  .unwrap_or_default()
+}
+
+/// Incrementally refreshes `repo_id`'s cached [`RefSnapshot`] and pre-rendered canonical `ls-refs`
+/// wire image on its owner shard at the current live partition generation (reusing peeled tag OIDs
+/// for unchanged refs so let-go tag windows never trigger store reads).
+#[cfg(test)]
+pub(crate) fn refresh_repo_snapshot_after_push(repo_id: RepositoryId) -> bool {
+  let Some(edge) = CACHE_HERE.with(Cell::get) else {
+    return false;
+  };
+  let prev_refs = L1_REFS.with(|table| {
+    let Ok(guard) = table.try_borrow() else {
+      return Vec::new();
+    };
+    guard
+      .entries
+      .iter()
+      .find(|entry| entry.edge_id == edge.edge_id && entry.snapshot.record.id == repo_id)
+      .map(|entry| entry.snapshot.refs.clone())
+      .unwrap_or_default()
+  });
+  let current_gen = edge
+    .kept
+    .with(|cache| cache.partition_gen(edge.partition_index))
+    .unwrap_or(0);
+  if current_gen == 0 {
+    return false;
+  }
+  refresh_repo_snapshot_at_gen(edge, current_gen, repo_id, &prev_refs)
+}
+
+/// Collects `(repo_id, prev_refs)` for warm repositories in `L1_REFS` owned by `partition`.
+fn collect_owner_l1_refs(edge_id: u64, partition: usize) -> Vec<(RepositoryId, Vec<CachedRef>)> {
+  L1_REFS.with(|table| {
+    let Ok(guard) = table.try_borrow() else {
+      return Vec::new();
+    };
+    guard
+      .entries
+      .iter()
+      .filter(|entry| entry.edge_id == edge_id && entry.owner_partition == partition)
+      .map(|entry| (entry.snapshot.record.id, entry.snapshot.refs.clone()))
+      .collect()
+  })
+}
+
+/// Refreshes one repository's [`RefSnapshot`] incrementally at `target_gen` and publishes it
+/// (with pre-rendered canonical `ls-refs` wire bytes) into `EdgeCache` and `L1_REFS`.
+fn refresh_repo_snapshot_at_gen(
+  edge: KeptEdge,
+  target_gen: u64,
+  repo_id: RepositoryId,
+  prev_refs: &[CachedRef],
+) -> bool {
+  let Some(refreshed) =
+    crate::state::with_state(|state| build_incremental_ref_snapshot(state, repo_id, prev_refs))
+      .flatten()
+  else {
+    return false;
+  };
+  if edge
+    .kept
+    .with(|cache| cache.partition_gen(edge.partition_index))
+    != Some(target_gen)
+  {
+    return false;
+  }
+  publish_ref_snapshot(edge.partition_index, target_gen, refreshed);
+  true
+}
+
+/// Rebuilds `repo_id`'s unfiltered [`RefSnapshot`] on its owner shard while reusing `prev_refs`'s
+/// already-peeled tag targets for every ref whose tip OID did not change.
+fn build_incremental_ref_snapshot(
+  state: &mut crate::state::ShardState,
+  repo_id: RepositoryId,
+  prev_refs: &[CachedRef],
+) -> Option<RefSnapshot> {
+  use slates_git::store::{NamedRef, StoreGraph};
+  if state.yielded_repositories.contains(&repo_id) {
+    return None;
+  }
+  state.vcs_stores.git_ref(repo_id)?;
+  let record = state.db.partition().repositories().repository(repo_id)?;
+  let head = crate::git_push::ref_of(record.default_branch.as_deref()?)?;
+  let record = record.clone();
+  let mut all_refs: Vec<(Vec<u8>, u64)> = state
+    .db
+    .partition()
+    .repositories()
+    .branches(repo_id, "")
+    .filter_map(|(name, green)| {
+      Some((
+        crate::git_push::ref_of(name)?,
+        crate::vcs_store::green_key(green),
+      ))
+    })
+    .collect();
+  all_refs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+  let named: Vec<NamedRef<'_>> = all_refs
+    .iter()
+    .map(|(name, green)| NamedRef {
+      name,
+      green: *green,
+    })
+    .collect();
+  let admittable = crate::vcs_store::admittable_room(state);
+  crate::vcs_store::within_known_room(state, admittable, |stores| {
+    let (content, store) = stores.git_ref(repo_id)?;
+    let graph = StoreGraph::new(&store.repository, content, &named);
+    let resolved = resolve_incremental_refs(&graph, &all_refs, prev_refs);
+    if graph.fault().is_some() {
+      return None;
+    }
+    Some(RefSnapshot {
+      record,
+      head,
+      format: store.repository.format(),
+      refs: resolved,
+    })
+  })
+}
+
+/// Resolves each `(name, green)` against `graph`, reusing `prev_refs`'s peeled OID whenever
+/// `(name, oid)` is unchanged and peeling only new or updated refs.
+fn resolve_incremental_refs(
+  graph: &slates_git::store::StoreGraph<'_>,
+  all_refs: &[(Vec<u8>, u64)],
+  prev_refs: &[CachedRef],
+) -> Vec<CachedRef> {
+  use slates_git::negotiation::Graph;
+  let mut resolved = Vec::with_capacity(all_refs.len());
+  for (name, green) in all_refs {
+    let Some(node) = graph.head(*green) else {
+      continue;
+    };
+    let oid = graph.id(node);
+    let reused_peeled = prev_refs
+      .binary_search_by(|known| known.name.as_slice().cmp(name.as_slice()))
+      .ok()
+      .and_then(|idx| prev_refs.get(idx))
+      .filter(|known| known.oid == oid)
+      .map(|known| known.peeled);
+    let peeled = reused_peeled.unwrap_or_else(|| peel_tag_oid_incremental(graph, node));
+    resolved.push(CachedRef {
+      name: name.clone(),
+      oid,
+      peeled,
+    });
+  }
+  resolved
+}
+
+/// Recursively peels an annotated tag object in `graph` with Floyd's cycle check (mirroring
+/// `slates_git::upload::refs::peeled_node`), returning `None` for non-tags or cycles.
+fn peel_tag_oid_incremental(
+  graph: &slates_git::store::StoreGraph<'_>,
+  node: u64,
+) -> Option<slates_git::object_name::ObjectId> {
+  use slates_git::negotiation::Graph;
+  use slates_git::object_name::Kind;
+  let mut slow = node;
+  let mut fast = node;
+  while graph.kind(fast) == Kind::Tag {
+    fast = graph.target(fast)?;
+    if graph.kind(fast) != Kind::Tag {
+      break;
+    }
+    fast = graph.target(fast)?;
+    slow = graph.target(slow)?;
+    if slow == fast {
+      return None;
+    }
+  }
+  (fast != node).then(|| graph.id(fast))
 }
 
 /// Returns this shard's kept [`EdgeCache`] handle, if an HTTP edge initialized one here.
@@ -1668,12 +2246,34 @@ pub(crate) fn git_pack_cache_misses() -> u64 {
   counters_here().git_pack_cache_misses
 }
 
+/// Returns total pre-rendered canonical `ls-refs` wire cache hits across all shards of the active
+/// HTTP edge (non-vacuity, Wave-13 Card 7).
+#[cfg(test)]
+pub(crate) fn edge_ls_refs_wire_hits() -> u64 {
+  counters_here().git_ls_refs_wire_hits
+}
+
+/// Returns total warm pack wire bytes streamed via `PackReadGuard::with_chunk` across all shards
+/// of the active HTTP edge (non-vacuity, Wave-13 Card 2/7).
+#[cfg(test)]
+pub(crate) fn edge_pack_zero_copy_bytes() -> u64 {
+  counters_here().git_pack_zero_copy_bytes
+}
+
 /// Records one `ls-refs` cache hit on this shard's padded atomic counter and `ShardState`.
 pub(crate) fn record_ls_refs_hit() {
   if let Some(kept) = cache_here() {
     let _ = kept.with(|cache| cache.count_local(cache.runs.counters.ls_refs_hits));
   }
   let _ = crate::state::with_state(|state| state.count(GIT_LS_REFS_CACHE_HITS, 1));
+}
+
+/// Records one pre-rendered canonical `ls-refs` wire cache hit (no re-render) on this shard.
+pub(crate) fn record_ls_refs_wire_hit() {
+  if let Some(kept) = cache_here() {
+    let _ = kept.with(|cache| cache.count_local(cache.runs.counters.ls_refs_wire_hits));
+  }
+  let _ = crate::state::with_state(|state| state.count(EDGE_LS_REFS_WIRE_HITS, 1));
 }
 
 /// Records one `info/refs` cache hit on this shard's padded atomic counter and `ShardState`.
@@ -1700,8 +2300,8 @@ pub(crate) fn record_pack_miss() {
   let _ = crate::state::with_state(|state| state.count(GIT_PACK_CACHE_MISSES, 1));
 }
 
-/// Publishes `snapshot` from the owner shard into both the shared [`EdgeCache`] and this shard's
-/// L1 table.
+/// Publishes `snapshot` from the owner shard into both the shared [`EdgeCache`] (with pre-rendered
+/// canonical `ls-refs` wire payloads) and this shard's L1 table.
 pub(crate) fn publish_ref_snapshot(
   owner_partition: usize,
   owner_part_gen: u64,
@@ -1710,19 +2310,20 @@ pub(crate) fn publish_ref_snapshot(
   let Some(edge) = CACHE_HERE.with(Cell::get) else {
     return;
   };
-  if edge
+  let Some(pre_rendered) = edge
     .kept
-    .with(|cache| cache.publish_ref_snapshot(owner_partition, owner_part_gen, &snapshot))
-    .is_none()
-  {
+    .with(|cache| cache.publish_ref_snapshot_with_wire(owner_partition, owner_part_gen, &snapshot))
+    .flatten()
+  else {
     return;
-  }
-  insert_l1_ref(
+  };
+  insert_l1_ref_with_wire(
     edge.edge_id,
-    edge.ref_slots,
+    (edge.ref_slots, edge.ref_slot_bytes),
     owner_partition,
     owner_part_gen,
     snapshot,
+    pre_rendered,
   );
 }
 
@@ -1776,11 +2377,18 @@ fn with_fresh_ref_snapshot<R>(
   if fast.is_some() {
     return fast;
   }
-  let (owner_p, owner_gen, snapshot) = edge
+  let (owner_p, owner_gen, snapshot, pre_rendered) = edge
     .kept
-    .with(|cache| cache.load_ref_snapshot(repo_name))
+    .with(|cache| cache.load_ref_snapshot_with_wire(repo_name))
     .flatten()?;
-  insert_l1_ref(edge.edge_id, edge.ref_slots, owner_p, owner_gen, snapshot);
+  insert_l1_ref_with_wire(
+    edge.edge_id,
+    (edge.ref_slots, edge.ref_slot_bytes),
+    owner_p,
+    owner_gen,
+    snapshot,
+    pre_rendered,
+  );
   L1_REFS.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
     let idx = guard
@@ -1900,7 +2508,8 @@ fn cache_rendered_ls_refs(
 /// `POST <repo>/git-upload-pack` (`ls-refs`): validates `owner_part_gen`, `tool == VcsTool::Git`,
 /// cached `reaches_read` + `all_refs_visible` verdicts, parses the buffered pkt-line body without
 /// heap allocation, locates (or renders + caches once) the pre-rendered wire bytes in `L1_REFS`,
-/// and counts `git_ls_refs_cache_hits` after releasing the L1 borrow.
+/// and counts `git_ls_refs_cache_hits` (plus `edge_ls_refs_wire_hits` when served directly from
+/// a pre-rendered wire slot without re-rendering) after releasing the L1 borrow.
 pub(crate) fn prepare_fast_ls_refs(
   repo_name: &str,
   principal: &Principal,
@@ -1909,7 +2518,7 @@ pub(crate) fn prepare_fast_ls_refs(
 ) -> Option<PreparedLsRefs> {
   let body_len = u64::try_from(request_bytes.len()).ok()?;
   let answer_room = room.checked_sub(body_len)?;
-  let prepared = with_fresh_ref_snapshot(repo_name, |edge, entry_idx, entry| {
+  let (prepared, wire_hit) = with_fresh_ref_snapshot(repo_name, |edge, entry_idx, entry| {
     if entry.snapshot.record.tool != slates_db::catalog::VcsTool::Git {
       return None;
     }
@@ -1933,28 +2542,40 @@ pub(crate) fn prepare_fast_ls_refs(
       .enumerate()
       .find(|(_, (owned, _))| query_ref.matches(owned))
     {
-      return Some(PreparedLsRefs {
-        entry_idx,
-        edge_id: entry.edge_id,
-        owner_part_gen: entry.owner_part_gen,
-        query_idx,
-        body_len: cached.len(),
-      });
+      if u64::try_from(cached.len()).is_ok_and(|len| len <= answer_room) {
+        return Some((
+          PreparedLsRefs {
+            entry_idx,
+            edge_id: entry.edge_id,
+            owner_part_gen: entry.owner_part_gen,
+            query_idx,
+            body_len: cached.len(),
+          },
+          true,
+        ));
+      }
+      return None;
     }
     let owned_query = query_ref.to_owned_query();
     let rendered = render_v2_ls_refs(&entry.snapshot, principal, &owned_query, answer_room)?;
     let body_len = rendered.len();
     let query_idx = cache_rendered_ls_refs(entry, owned_query, rendered, edge.ref_slot_bytes)?;
-    Some(PreparedLsRefs {
-      entry_idx,
-      edge_id: entry.edge_id,
-      owner_part_gen: entry.owner_part_gen,
-      query_idx,
-      body_len,
-    })
+    Some((
+      PreparedLsRefs {
+        entry_idx,
+        edge_id: entry.edge_id,
+        owner_part_gen: entry.owner_part_gen,
+        query_idx,
+        body_len,
+      },
+      false,
+    ))
   })
   .flatten()?;
   record_ls_refs_hit();
+  if wire_hit {
+    record_ls_refs_wire_hit();
+  }
   Some(prepared)
 }
 
@@ -1996,12 +2617,14 @@ pub(crate) enum PostLookup {
 /// Evaluates `ls-refs` and fresh-fetch [`PackCacheKey`] lookup directly against `entry` in a
 /// single wire decode without cloning [`RefSnapshot`]. `PackCacheKey` rejects uncacheable fetches
 /// before computing [`visible_refs_digest`] so incremental fetches avoid O(refs) scans and hashing.
+/// Returns `(lookup, wire_hit)` where `wire_hit` is `true` when an unrestricted pre-rendered
+/// `ls-refs` wire response was served without re-rendering.
 fn evaluate_l1_post(
   entry: &mut L1RefEntry,
   principal: &Principal,
   (repository, version, request, room): (RepositoryId, Version, &[u8], u64),
   (rendered_budget_bytes, policy_cap): (usize, usize),
-) -> PostLookup {
+) -> (PostLookup, bool) {
   match parse_cacheable_post(
     repository,
     version,
@@ -2010,20 +2633,25 @@ fn evaluate_l1_post(
     room,
     || visible_refs_digest(&entry.snapshot, principal),
   ) {
-    ParsedPost::LsRefs(query) => render_or_reuse_ls_refs(
+    ParsedPost::LsRefs(query) => match render_or_reuse_ls_refs(
       entry,
       principal,
       &query,
       room,
       (rendered_budget_bytes, policy_cap),
-    )
-    .map_or(PostLookup::Plain, PostLookup::LsRefs),
-    ParsedPost::PackKey(key) => PostLookup::PackKey {
-      owner_p: entry.owner_partition,
-      owner_gen: entry.owner_part_gen,
-      key,
+    ) {
+      Some((bytes, wire_hit)) => (PostLookup::LsRefs(bytes), wire_hit),
+      None => (PostLookup::Plain, false),
     },
-    ParsedPost::Plain => PostLookup::Plain,
+    ParsedPost::PackKey(key) => (
+      PostLookup::PackKey {
+        owner_p: entry.owner_partition,
+        owner_gen: entry.owner_part_gen,
+        key,
+      },
+      false,
+    ),
+    ParsedPost::Plain => (PostLookup::Plain, false),
   }
 }
 
@@ -2036,7 +2664,7 @@ fn render_or_reuse_ls_refs(
   query: &LsRefsQuery,
   room: u64,
   (rendered_budget_bytes, policy_cap): (usize, usize),
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, bool)> {
   let policy_limits = (
     policy_cap,
     policy_cache_byte_cap(policy_cap, rendered_budget_bytes),
@@ -2047,8 +2675,9 @@ fn render_or_reuse_ls_refs(
       .rendered_ls_refs
       .iter()
       .find(|(known, _)| known == query)
+    && u64::try_from(cached.len()).is_ok_and(|len| len <= room)
   {
-    return Some(cached.clone());
+    return Some((cached.clone(), true));
   }
   let rendered = render_v2_ls_refs(&entry.snapshot, principal, query, room)?;
   if unrestricted && rendered.len() <= rendered_budget_bytes {
@@ -2059,7 +2688,7 @@ fn render_or_reuse_ls_refs(
       rendered_budget_bytes,
     );
   }
-  Some(rendered)
+  Some((rendered, false))
 }
 
 /// Inspects a `POST /git-upload-pack` request against the fresh L1/shared [`RefSnapshot`] for
@@ -2069,9 +2698,13 @@ pub(crate) fn lookup_cached_post(
   principal: &Principal,
   req: (RepositoryId, Version, &[u8], u64),
 ) -> Option<PostLookup> {
-  with_fresh_ref_snapshot(repo_name, |edge, _, entry| {
+  let (lookup, wire_hit) = with_fresh_ref_snapshot(repo_name, |edge, _, entry| {
     evaluate_l1_post(entry, principal, req, (edge.ref_slot_bytes, edge.cred_cap))
-  })
+  })?;
+  if wire_hit {
+    record_ls_refs_wire_hit();
+  }
+  Some(lookup)
 }
 
 /// Looks up a pinned [`PackReadGuard`] for `key` at `(owner_partition, owner_part_gen)`.
@@ -2134,14 +2767,67 @@ pub(crate) fn credential_lease_live(
     .is_none_or(|exp| now_ns().is_some_and(|now| now < exp))
 }
 
-/// Looks up `token_id` in this shard's L1 credential cache, verifying live partition generations
-/// for both the credential record and any owning consumer, and lazily consulting `now_ns` only
-/// when the cached credential carries an expiry timestamp.
+/// Decoded generation-validated credential record loaded from the shared [`EdgeCache`] pool.
+struct SharedCredRecord {
+  cred_partition: usize,
+  cred_part_gen: u64,
+  consumer_partition: Option<(usize, u64)>,
+  principal: Principal,
+  expires_ns: Option<u64>,
+}
+
+/// Looks up `token_id` in this shard's L1 credential cache, falling back on L1 miss to the
+/// lock-free shared [`EdgeCache`] credential directory (promoting into L1 on hit), verifying
+/// live `Acquire` partition generations for both the credential and any owning consumer and
+/// checking `now_ns` whenever `expires_ns` is `Some(_)`.
 pub(crate) fn lookup_cached_credential(
   token_id: &[u8; 32],
   now_ns: impl FnOnce() -> Option<u64>,
 ) -> Option<CachedCredential> {
   let edge = CACHE_HERE.with(Cell::get)?;
+  let mut now_fn = Some(now_ns);
+  let l1_hit = lookup_l1_credential(edge, token_id, &mut now_fn);
+  if l1_hit.is_some() {
+    return l1_hit;
+  }
+  let shared = edge
+    .kept
+    .with(|cache| cache.load_credential(token_id))
+    .flatten()?;
+  let not_expired = shared
+    .expires_ns
+    .is_none_or(|exp| now_fn.take().and_then(|f| f()).is_some_and(|now| now < exp));
+  if !not_expired {
+    return None;
+  }
+  insert_l1_credential(
+    edge.edge_id,
+    edge.cred_cap,
+    *token_id,
+    (shared.cred_partition, shared.cred_part_gen),
+    shared.consumer_partition,
+    shared.principal.clone(),
+    shared.expires_ns,
+  );
+  Some(CachedCredential {
+    principal: shared.principal,
+    lease: CredentialLease {
+      edge_id: edge.edge_id,
+      cred_partition: shared.cred_partition,
+      cred_part_gen: shared.cred_part_gen,
+      consumer_partition: shared.consumer_partition,
+      expires_ns: shared.expires_ns,
+    },
+  })
+}
+
+/// Looks up `token_id` strictly inside this shard's L1 credential map, evicting stale/expired
+/// entries immediately.
+fn lookup_l1_credential<F: FnOnce() -> Option<u64>>(
+  edge: KeptEdge,
+  token_id: &[u8; 32],
+  now_fn: &mut Option<F>,
+) -> Option<CachedCredential> {
   L1_CREDS.with(|table| {
     let mut guard = table.try_borrow_mut().ok()?;
     guard.clock = guard.clock.saturating_add(1);
@@ -2155,20 +2841,19 @@ pub(crate) fn lookup_cached_credential(
       expires_ns: entry.expires_ns,
     };
     let gens_live = lease.edge_id == edge.edge_id
-      && lease.cred_part_gen > 0
       && edge
         .kept
         .with(|c| {
-          c.partition_gen(lease.cred_partition) == lease.cred_part_gen
-            && lease
-              .consumer_partition
-              .is_none_or(|(p, part_gen)| part_gen > 0 && c.partition_gen(p) == part_gen)
+          c.cred_gens_live(
+            (lease.cred_partition, lease.cred_part_gen),
+            lease.consumer_partition,
+          )
         })
         .unwrap_or(false);
     let not_expired = gens_live
       && lease
         .expires_ns
-        .is_none_or(|exp| now_ns().is_some_and(|now| now < exp));
+        .is_none_or(|exp| now_fn.take().and_then(|f| f()).is_some_and(|now| now < exp));
     if !not_expired {
       guard.entries.remove(token_id);
       return None;
@@ -2181,7 +2866,9 @@ pub(crate) fn lookup_cached_credential(
   })
 }
 
-/// Inserts a proven live HTTP token into this shard's bounded L1 credential cache.
+/// Inserts a proven live HTTP token into both this shard's bounded L1 credential cache and the
+/// lock-free shared [`EdgeCache`] credential directory so sibling shards authenticate request #1
+/// without an async credential-partition hop.
 pub(crate) fn store_cached_credential(
   token_id: [u8; 32],
   (cred_partition, cred_part_gen): (usize, u64),
@@ -2192,12 +2879,42 @@ pub(crate) fn store_cached_credential(
   let Some(kept) = cache_here() else {
     return;
   };
-  let Some((edge_id, cap)) = kept.with(|cache| (cache.edge_id, cache.cred_cap)) else {
+  let Some((edge_id, cap)) = kept.with(|cache| {
+    cache.publish_credential(
+      &token_id,
+      (cred_partition, cred_part_gen),
+      consumer_partition,
+      &principal,
+      expires_ns,
+    );
+    (cache.edge_id, cache.cred_cap)
+  }) else {
     return;
   };
   if cred_part_gen == 0 {
     return;
   }
+  insert_l1_credential(
+    edge_id,
+    cap,
+    token_id,
+    (cred_partition, cred_part_gen),
+    consumer_partition,
+    principal,
+    expires_ns,
+  );
+}
+
+/// Inserts a validated credential into this shard's bounded L1 credential table.
+fn insert_l1_credential(
+  edge_id: u64,
+  cap: usize,
+  token_id: [u8; 32],
+  (cred_partition, cred_part_gen): (usize, u64),
+  consumer_partition: Option<(usize, u64)>,
+  principal: Principal,
+  expires_ns: Option<u64>,
+) {
   L1_CREDS.with(|table| {
     let Ok(mut guard) = table.try_borrow_mut() else {
       return;
@@ -2241,8 +2958,9 @@ fn l1_ref_is_fresh(kept: Kept<EdgeCache>, edge_id: u64, repo_name: &str) -> bool
   })
 }
 
-/// Inserts `snapshot` into this shard's bounded L1 ref table, evicting the oldest entry at
-/// `ref_slots` (derived from [`CacheLayout::ref_slots`]).
+/// Inserts `snapshot` into this shard's bounded L1 ref table without pre-rendered wire entries
+/// (kept for direct L1 unit tests).
+#[cfg(test)]
 fn insert_l1_ref(
   edge_id: u64,
   ref_slots: usize,
@@ -2250,6 +2968,36 @@ fn insert_l1_ref(
   owner_part_gen: u64,
   snapshot: RefSnapshot,
 ) {
+  insert_l1_ref_with_wire(
+    edge_id,
+    (ref_slots, 0),
+    owner_partition,
+    owner_part_gen,
+    snapshot,
+    Vec::new(),
+  );
+}
+
+/// Inserts `snapshot` and any pre-rendered canonical `ls-refs` wire responses into this shard's
+/// bounded L1 ref table, evicting the oldest entry at `ref_slots` (derived from
+/// [`CacheLayout::ref_slots`]) and keeping `rendered_ls_refs_bytes <= ref_slot_bytes`.
+fn insert_l1_ref_with_wire(
+  edge_id: u64,
+  (ref_slots, ref_slot_bytes): (usize, usize),
+  owner_partition: usize,
+  owner_part_gen: u64,
+  snapshot: RefSnapshot,
+  pre_rendered: Vec<(LsRefsQuery, Vec<u8>)>,
+) {
+  let mut rendered_ls_refs = Vec::with_capacity(pre_rendered.len());
+  let mut rendered_ls_refs_bytes = 0usize;
+  for (query, bytes) in pre_rendered {
+    let projected = rendered_ls_refs_bytes.saturating_add(bytes.len());
+    if projected <= ref_slot_bytes {
+      rendered_ls_refs_bytes = projected;
+      rendered_ls_refs.push((query, bytes));
+    }
+  }
   L1_REFS.with(|table| {
     let Ok(mut guard) = table.try_borrow_mut() else {
       return;
@@ -2261,8 +3009,8 @@ fn insert_l1_ref(
       owner_partition,
       owner_part_gen,
       snapshot,
-      rendered_ls_refs: Vec::new(),
-      rendered_ls_refs_bytes: 0,
+      rendered_ls_refs,
+      rendered_ls_refs_bytes,
       policy_cache: Vec::new(),
       policy_cache_bytes: 0,
       last_use: tick,
@@ -2495,25 +3243,213 @@ fn retire_and_claim(
     .map(|_| (slot, next_epoch))
 }
 
-/// Writes a ref snapshot's bytes and header fields into claimed `slot`.
+/// Format: 4-byte magic prefix for pre-rendered canonical `ls-refs` wire trailers in shared ref
+/// slots (`SLWR` = Slates `ls-refs` wire).
+const CANONICAL_WIRE_MAGIC: [u8; 4] = *b"SLWR";
+
+/// Format: 4-byte magic plus 1-byte entry count at the start of a canonical wire trailer.
+const CANONICAL_WIRE_HEADER_BYTES: usize = 5;
+
+/// Format: 1-byte canonical query kind plus 4-byte little-endian body length per trailer entry.
+const CANONICAL_WIRE_ENTRY_HEADER_BYTES: usize = 5;
+
+/// Format: canonical `git ls-remote` / mirror protocol v2 query (`peel`, `symrefs`, `unborn`,
+/// prefix `""`).
+const CANONICAL_KIND_LS_REMOTE_UNBORN: u8 = 0;
+
+/// Format: canonical `git fetch` / `git clone` protocol v2 query (`peel`, `symrefs`, `unborn`,
+/// prefixes `HEAD`, `refs/heads/`, `refs/tags/`).
+const CANONICAL_KIND_FETCH_UNBORN: u8 = 1;
+
+/// Format: canonical `ls-refs` protocol v2 query without `unborn` (`peel`, `symrefs`, prefix `""`).
+const CANONICAL_KIND_LS_REMOTE_PLAIN: u8 = 2;
+
+/// Format: canonical `git ls-remote --heads --tags` protocol v2 query (`peel`, `symrefs`, `unborn`,
+/// prefixes `refs/heads/`, `refs/tags/`).
+const CANONICAL_KIND_LS_REMOTE_HEADS_TAGS: u8 = 3;
+
+/// Format: ordered canonical `ls-refs` query kinds pre-rendered on publish into the shared ref slot.
+const CANONICAL_WIRE_KINDS: [u8; 4] = [
+  CANONICAL_KIND_LS_REMOTE_UNBORN,
+  CANONICAL_KIND_LS_REMOTE_HEADS_TAGS,
+  CANONICAL_KIND_FETCH_UNBORN,
+  CANONICAL_KIND_LS_REMOTE_PLAIN,
+];
+
+/// Maps a canonical wire trailer kind byte to its normalized [`LsRefsQuery`].
+fn canonical_ls_refs_query(kind: u8) -> Option<LsRefsQuery> {
+  match kind {
+    CANONICAL_KIND_LS_REMOTE_UNBORN => Some(LsRefsQuery {
+      peel: true,
+      symrefs: true,
+      unborn: true,
+      prefixes: vec![Vec::new()],
+    }),
+    CANONICAL_KIND_FETCH_UNBORN => Some(LsRefsQuery {
+      peel: true,
+      symrefs: true,
+      unborn: true,
+      prefixes: vec![
+        b"HEAD".to_vec(),
+        b"refs/heads/".to_vec(),
+        b"refs/tags/".to_vec(),
+      ],
+    }),
+    CANONICAL_KIND_LS_REMOTE_PLAIN => Some(LsRefsQuery {
+      peel: true,
+      symrefs: true,
+      unborn: false,
+      prefixes: vec![Vec::new()],
+    }),
+    CANONICAL_KIND_LS_REMOTE_HEADS_TAGS => Some(LsRefsQuery {
+      peel: true,
+      symrefs: true,
+      unborn: true,
+      prefixes: vec![b"refs/heads/".to_vec(), b"refs/tags/".to_vec()],
+    }),
+    _ => None,
+  }
+}
+
+/// Pre-renders unrestricted canonical protocol v2 `ls-refs` wire answers for `snapshot` when its
+/// owner sees every ref and the serialized trailer fits within `wire_room`. Returns both the
+/// decoded `(LsRefsQuery, Vec<u8>)` table for the publisher's `L1_REFS` and the compact shared
+/// trailer bytes written right after `RefSnapshot` in the shared ref slot.
+fn pre_render_canonical_wire(
+  snapshot: &RefSnapshot,
+  wire_room: usize,
+) -> (Vec<(LsRefsQuery, Vec<u8>)>, Vec<u8>) {
+  if snapshot.record.tool != slates_db::catalog::VcsTool::Git
+    || wire_room <= CANONICAL_WIRE_HEADER_BYTES
+    || all_refs_visible(snapshot, &snapshot.record.owner) != Some(true)
+  {
+    return (Vec::new(), Vec::new());
+  }
+  let mut entries = Vec::with_capacity(CANONICAL_WIRE_KINDS.len());
+  let mut used = CANONICAL_WIRE_HEADER_BYTES;
+  for kind in CANONICAL_WIRE_KINDS {
+    if let Some((query, rendered, needed)) = render_one_canonical_wire(snapshot, kind)
+      && used.saturating_add(needed) <= wire_room
+    {
+      used = used.saturating_add(needed);
+      entries.push((kind, query, rendered));
+    }
+  }
+  encode_canonical_wire_trailer(entries, used)
+}
+
+/// Renders one canonical `ls-refs` wire response for `kind` and returns `(query, bytes,
+/// entry_bytes)` when it encodes cleanly within 32-bit framing.
+fn render_one_canonical_wire(
+  snapshot: &RefSnapshot,
+  kind: u8,
+) -> Option<(LsRefsQuery, Vec<u8>, usize)> {
+  let query = canonical_ls_refs_query(kind)?;
+  let rendered = render_v2_ls_refs(snapshot, &snapshot.record.owner, &query, u64::MAX)?;
+  u32::try_from(rendered.len()).ok()?;
+  let needed = CANONICAL_WIRE_ENTRY_HEADER_BYTES.saturating_add(rendered.len());
+  Some((query, rendered, needed))
+}
+
+/// Packs rendered canonical `(kind, query, bytes)` entries into the compact shared trailer buffer.
+fn encode_canonical_wire_trailer(
+  entries: Vec<(u8, LsRefsQuery, Vec<u8>)>,
+  capacity: usize,
+) -> (Vec<(LsRefsQuery, Vec<u8>)>, Vec<u8>) {
+  let Ok(count) = u8::try_from(entries.len()) else {
+    return (Vec::new(), Vec::new());
+  };
+  if count == 0 {
+    return (Vec::new(), Vec::new());
+  }
+  let mut trailer = Vec::with_capacity(capacity);
+  trailer.extend_from_slice(&CANONICAL_WIRE_MAGIC);
+  trailer.push(count);
+  let mut table = Vec::with_capacity(entries.len());
+  for (kind, query, rendered) in entries {
+    if let Ok(len_u32) = u32::try_from(rendered.len()) {
+      trailer.push(kind);
+      trailer.extend_from_slice(&len_u32.to_le_bytes());
+      trailer.extend_from_slice(&rendered);
+      table.push((query, rendered));
+    }
+  }
+  (table, trailer)
+}
+
+/// Decodes a canonical `ls-refs` wire trailer read from a shared ref slot; ignores malformed or
+/// truncated bytes so callers degrade cleanly to on-demand rendering.
+fn decode_canonical_wire_trailer(bytes: &[u8]) -> Vec<(LsRefsQuery, Vec<u8>)> {
+  if bytes.len() < CANONICAL_WIRE_HEADER_BYTES
+    || bytes.get(..CANONICAL_WIRE_MAGIC.len()) != Some(CANONICAL_WIRE_MAGIC.as_slice())
+  {
+    return Vec::new();
+  }
+  let Some(&count) = bytes.get(CANONICAL_WIRE_MAGIC.len()) else {
+    return Vec::new();
+  };
+  let mut cursor = CANONICAL_WIRE_HEADER_BYTES;
+  let mut out = Vec::with_capacity(usize::from(count));
+  for _ in 0..count {
+    let Some((kind, body, next_cursor)) = decode_canonical_wire_entry(bytes, cursor) else {
+      return Vec::new();
+    };
+    cursor = next_cursor;
+    if let Some(query) = canonical_ls_refs_query(kind) {
+      out.push((query, body.to_vec()));
+    }
+  }
+  out
+}
+
+/// Decodes one `(kind, body, next_cursor)` entry from `bytes` starting at `cursor`.
+fn decode_canonical_wire_entry(bytes: &[u8], cursor: usize) -> Option<(u8, &[u8], usize)> {
+  let &kind = bytes.get(cursor)?;
+  let len_start = cursor.checked_add(1)?;
+  let body_start = cursor.checked_add(CANONICAL_WIRE_ENTRY_HEADER_BYTES)?;
+  let len_slice = bytes.get(len_start..body_start)?;
+  let len_bytes: [u8; 4] = len_slice.try_into().ok()?;
+  let body_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+  let next_cursor = body_start.checked_add(body_len)?;
+  let body = bytes.get(body_start..next_cursor)?;
+  Some((kind, body, next_cursor))
+}
+
+/// Writes a ref snapshot's bytes, optional canonical `ls-refs` wire trailer, and header fields
+/// into claimed `slot`.
 fn write_ref_slot(
   sparse: &mut SparseObject,
   layout: &CacheLayout,
   runs: &ResolvedRuns,
   (slot, _epoch): (usize, u64),
   (name_hash, owner_partition, owner_part_gen): (u64, usize, u64),
-  payload: &[u8],
+  (payload, trailer): (&[u8], &[u8]),
 ) -> bool {
+  let Some(total_len) = payload.len().checked_add(trailer.len()) else {
+    return false;
+  };
+  if total_len > layout.ref_slot_bytes {
+    return false;
+  }
   let Some(offset) = layout.ref_slot_offset(slot) else {
     return false;
   };
   if sparse.write(offset, payload).is_err() {
     return false;
   }
-  let Some(owner_u64) = u64::try_from(owner_partition).ok() else {
-    return false;
-  };
-  let Some(len_u64) = u64::try_from(payload.len()).ok() else {
+  if !trailer.is_empty() {
+    let Some(wire_offset) = offset.checked_add(payload.len()) else {
+      return false;
+    };
+    if sparse.write(wire_offset, trailer).is_err() {
+      return false;
+    }
+  }
+  let (Some(owner_u64), Some(len_u64), Some(wire_len_u64)) = (
+    u64::try_from(owner_partition).ok(),
+    u64::try_from(payload.len()).ok(),
+    u64::try_from(trailer.len()).ok(),
+  ) else {
     return false;
   };
   let lru = sparse
@@ -2525,6 +3461,7 @@ fn write_ref_slot(
     (hdr.owner_partition, owner_u64),
     (hdr.owner_part_gen, owner_part_gen),
     (hdr.payload_len, len_u64),
+    (hdr.wire_len, wire_len_u64),
     (hdr.lru, lru),
   ];
   for (run, value) in pairs {
@@ -2548,6 +3485,190 @@ fn read_ref_payload(
   }
   let offset = layout.ref_slot_offset(slot)?;
   let mut buf = vec![0u8; payload_len];
+  sparse.read(offset, &mut buf).ok()?;
+  Some(buf)
+}
+
+/// Extracts the low 64-bit directory tag from a 32-byte BLAKE3 token id.
+fn token_hash_lo(token_id: &[u8; 32]) -> u64 {
+  let bytes: [u8; WORD_BYTES] = token_id
+    .get(..WORD_BYTES)
+    .and_then(|slice| slice.try_into().ok())
+    .unwrap_or([0u8; WORD_BYTES]);
+  u64::from_le_bytes(bytes)
+}
+
+/// Encodes a proven credential record for the lock-free shared [`EdgeCache`] credential pool.
+fn encode_shared_credential(
+  token_id: &[u8; 32],
+  consumer_partition: Option<(usize, u64)>,
+  principal: &Principal,
+  expires_ns: Option<u64>,
+) -> Option<Vec<u8>> {
+  let mut out = Vec::with_capacity(CACHE_LINE_BYTES);
+  out.push(CRED_RECORD_MAGIC);
+  out.extend_from_slice(token_id);
+  match consumer_partition {
+    Some((p, gen_v)) => {
+      out.push(1);
+      out.extend_from_slice(&u32::try_from(p).ok()?.to_le_bytes());
+      out.extend_from_slice(&gen_v.to_le_bytes());
+    }
+    None => out.push(0),
+  }
+  match expires_ns {
+    Some(exp) => {
+      out.push(1);
+      out.extend_from_slice(&exp.to_le_bytes());
+    }
+    None => out.push(0),
+  }
+  principal.encode(&mut out);
+  Some(out)
+}
+
+/// Format: byte width of one BLAKE3 token digest stored in a shared credential slot.
+const CRED_TOKEN_ID_BYTES: usize = 32;
+/// Format: byte width of an encoded partition index inside a shared credential slot.
+const CRED_PARTITION_BYTES: usize = size_of::<u32>();
+/// Format: byte width of a consumer `(partition: u32, gen: u64)` pair inside a shared cred slot.
+const CRED_CONSUMER_BYTES: usize = CRED_PARTITION_BYTES + WORD_BYTES;
+
+/// Pre-rendered canonical `ls-refs` wire answers stored alongside a shared [`RefSnapshot`].
+type PreRenderedLsRefs = Vec<(LsRefsQuery, Vec<u8>)>;
+/// Shared ref-snapshot load result: `(owner_partition, owner_part_gen, snapshot, pre_rendered)`.
+type LoadedRefSnapshot = (usize, u64, RefSnapshot, PreRenderedLsRefs);
+/// Decoded shared credential slot: `(token_id, consumer_partition_gen, principal, expires_ns)`.
+type DecodedSharedCredential = ([u8; 32], Option<(usize, u64)>, Principal, Option<u64>);
+
+/// Decodes a shared credential record written by [`encode_shared_credential`], rejecting any
+/// truncated, trailing, or malformed payload cleanly with `None`.
+fn decode_shared_credential(bytes: &[u8]) -> Option<DecodedSharedCredential> {
+  let (&magic, rest) = bytes.split_first()?;
+  if magic != CRED_RECORD_MAGIC || rest.len() < CRED_TOKEN_ID_BYTES {
+    return None;
+  }
+  let (id_slice, mut rest) = rest.split_at(CRED_TOKEN_ID_BYTES);
+  let token_id: [u8; 32] = id_slice.try_into().ok()?;
+  let consumer_partition = decode_optional_consumer(&mut rest)?;
+  let expires_ns = decode_optional_u64(&mut rest)?;
+  let principal = Principal::decode(&mut rest).ok()?;
+  if !rest.is_empty() {
+    return None;
+  }
+  Some((token_id, consumer_partition, principal, expires_ns))
+}
+
+/// Decodes an optional `(consumer_partition, consumer_part_gen)` flag + payload prefix.
+fn decode_optional_consumer(rest: &mut &[u8]) -> Option<Option<(usize, u64)>> {
+  let (&flag, tail) = rest.split_first()?;
+  *rest = tail;
+  match flag {
+    0 => Some(None),
+    1 => {
+      let part_bytes: [u8; 4] = rest.get(..CRED_PARTITION_BYTES)?.try_into().ok()?;
+      let gen_bytes: [u8; WORD_BYTES] = rest
+        .get(CRED_PARTITION_BYTES..CRED_CONSUMER_BYTES)?
+        .try_into()
+        .ok()?;
+      *rest = rest.get(CRED_CONSUMER_BYTES..)?;
+      Some(Some((
+        usize::try_from(u32::from_le_bytes(part_bytes)).ok()?,
+        u64::from_le_bytes(gen_bytes),
+      )))
+    }
+    _ => None,
+  }
+}
+
+/// Decodes an optional little-endian `u64` flag + value prefix.
+fn decode_optional_u64(rest: &mut &[u8]) -> Option<Option<u64>> {
+  let (&flag, tail) = rest.split_first()?;
+  *rest = tail;
+  match flag {
+    0 => Some(None),
+    1 => {
+      let val_bytes: [u8; WORD_BYTES] = rest.get(..WORD_BYTES)?.try_into().ok()?;
+      *rest = rest.get(WORD_BYTES..)?;
+      Some(Some(u64::from_le_bytes(val_bytes)))
+    }
+    _ => None,
+  }
+}
+
+/// Writes an encoded credential payload and header words into claimed shared credential `slot`.
+fn write_cred_slot(
+  sparse: &mut SparseObject,
+  layout: &CacheLayout,
+  runs: &ResolvedRuns,
+  slot: usize,
+  (hash_lo, cred_partition, cred_part_gen): (u64, usize, u64),
+  payload: &[u8],
+) -> bool {
+  if payload.len() > CRED_SLOT_BYTES {
+    return false;
+  }
+  let Some(offset) = layout.cred_slot_offset(slot) else {
+    return false;
+  };
+  if sparse.write(offset, payload).is_err() {
+    return false;
+  }
+  let (Some(part_u64), Some(len_u64)) = (
+    u64::try_from(cred_partition).ok(),
+    u64::try_from(payload.len()).ok(),
+  ) else {
+    return false;
+  };
+  let lru = sparse
+    .run_u64(runs.lru_clock, 0)
+    .map_or(1, |w| w.fetch_add(1, Ordering::Relaxed).saturating_add(1));
+  let hdr = runs.cred_headers;
+  let pairs = [
+    (hdr.token_hash_lo, hash_lo),
+    (hdr.cred_partition, part_u64),
+    (hdr.cred_part_gen, cred_part_gen),
+    (hdr.payload_len, len_u64),
+    (hdr.lru, lru),
+  ];
+  for (run, value) in pairs {
+    let Ok(word) = sparse.run_u64(run, slot) else {
+      return false;
+    };
+    word.store(value, Ordering::Release);
+  }
+  true
+}
+
+/// Reads `payload_len` bytes from shared credential slot `slot`.
+fn read_cred_payload(
+  sparse: &SparseObject,
+  layout: &CacheLayout,
+  slot: usize,
+  payload_len: usize,
+) -> Option<Vec<u8>> {
+  if payload_len > CRED_SLOT_BYTES {
+    return None;
+  }
+  let offset = layout.cred_slot_offset(slot)?;
+  let mut buf = vec![0u8; payload_len];
+  sparse.read(offset, &mut buf).ok()?;
+  Some(buf)
+}
+
+/// Reads `wire_len` canonical wire trailer bytes stored immediately after `payload_len` in `slot`.
+fn read_ref_wire_trailer(
+  sparse: &SparseObject,
+  layout: &CacheLayout,
+  slot: usize,
+  payload_len: usize,
+  wire_len: usize,
+) -> Option<Vec<u8>> {
+  if payload_len.checked_add(wire_len)? > layout.ref_slot_bytes {
+    return None;
+  }
+  let offset = layout.ref_slot_offset(slot)?.checked_add(payload_len)?;
+  let mut buf = vec![0u8; wire_len];
   sparse.read(offset, &mut buf).ok()?;
   Some(buf)
 }
@@ -2617,3 +3738,343 @@ fn store_pack_header(
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w13_7_stress_tests {
+  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+  use std::time::Duration;
+
+  use slates_db::catalog::{Principal, RepositoryId};
+  use slates_git::object_name::{Hasher, Kind, ObjectFormat as GitFormat};
+  use slates_git::pktline::{self, Packet};
+
+  use super::{
+    EdgeCache, PackCacheKey, decode_canonical_wire_trailer, decode_shared_credential,
+    encode_shared_credential,
+  };
+  use crate::vcs_http::git::cache_wire::ALL_REFS_VISIBLE;
+
+  fn stress_pack_key(repo_id: RepositoryId, seed: u8) -> PackCacheKey {
+    let oid = Hasher::raw(GitFormat::Sha1)
+      .name(Kind::Blob, &[seed, seed.wrapping_mul(17)])
+      .expect("blob oid");
+    let mut req = Vec::new();
+    pktline::write(Packet::Data(b"command=fetch\n"), &mut req).expect("cmd");
+    pktline::write(Packet::Data(b"object-format=sha1\n"), &mut req).expect("fmt");
+    pktline::write(Packet::Delim, &mut req).expect("delim");
+    pktline::write(Packet::Data(format!("want {oid}\n").as_bytes()), &mut req).expect("want");
+    pktline::write(Packet::Data(b"deepen 1\n"), &mut req).expect("deepen");
+    pktline::write(Packet::Data(b"done\n"), &mut req).expect("done");
+    pktline::write(Packet::Flush, &mut req).expect("flush");
+    PackCacheKey::parse(
+      repo_id,
+      slates_git::http::Version::V2,
+      GitFormat::Sha1,
+      ALL_REFS_VISIBLE,
+      &req,
+      64 * 1024,
+    )
+    .expect("cacheable pack key")
+  }
+
+  fn deterministic_pack_bytes(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+      .map(|idx| seed.wrapping_add(u8::try_from(idx % 251).unwrap_or(0)))
+      .collect()
+  }
+
+  /// Wave-13 Card 7 (concurrent eviction vs active [`PackReadGuard`] stress + pinned fallback):
+  /// Do: start a 4-shard runtime over a 2-slot shared [`EdgeCache`]: first pin BOTH pack slots on
+  /// two reader shards simultaneously and verify a writer trying to allocate a 3rd key cleanly
+  /// receives `None` (no eviction of `readers > 0` slots); then release and run concurrent
+  /// multi-shard readers calling [`PackReadGuard::with_chunk`] while two writers churn 24 distinct
+  /// keys forcing continuous evictions.
+  /// Expect: zero data corruption across all verified chunks, `edge_pack_zero_copy_bytes() > 0`,
+  /// `git_pack_cache_evictions > 0`, clean `None` fallback while all slots are pinned, and clean
+  /// slot reuse once all read guards drop.
+  #[test]
+  fn w13_7_concurrent_pack_eviction_vs_active_read_guards_never_corrupts() {
+    let pack_len = 8192usize;
+    let caches = EdgeCache::create_sized(4, (4, 8192), (2, 16384), 4096, 8).expect("edge cache");
+    let mut iter = caches.into_iter();
+    let c0 = iter.next().expect("c0");
+    let c1 = iter.next().expect("c1");
+    let c2 = iter.next().expect("c2");
+    let c3 = iter.next().expect("c3");
+    let gen0 = c0.partition_gen(0);
+    let repo_id = RepositoryId { bytes: [0x5A; 16] };
+
+    let keys: Vec<PackCacheKey> = (0u8..24u8).map(|s| stress_pack_key(repo_id, s)).collect();
+    let payloads: Vec<Vec<u8>> = (0u8..24u8)
+      .map(|s| deterministic_pack_bytes(s, pack_len))
+      .collect();
+
+    let profile = crate::daemon::test_profile();
+    let mut rt_config =
+      slates_rt::RuntimeConfig::from_profile(&profile, 32, 32, crate::daemon::LIVENESS_BUDGET_NS);
+    rt_config.shards = 4;
+    let rt = slates_rt::Runtime::start(&rt_config).expect("runtime");
+    let shards = rt.shard_ids().to_vec();
+
+    let (tx_seeded, rx_seeded) = std::sync::mpsc::channel();
+    let (tx_pinned, rx_pinned) = std::sync::mpsc::channel();
+    let (tx_unpin, rx_unpin) = std::sync::mpsc::channel();
+    let (tx_churn, rx_churn) = std::sync::mpsc::channel();
+    let (tx_done, rx_done) = std::sync::mpsc::channel();
+    let stop_readers: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let verified_chunks: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    let corruptions: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+    let pinned_fallbacks: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+
+    // Shard 0: seed keys 0 and 1, verify all-pinned fallback returns None, then churn even keys.
+    let keys_s0 = keys.clone();
+    let payloads_s0 = payloads.clone();
+    let tx_done_s0 = tx_done.clone();
+    rt.spawn_on(shards[0], async move {
+      let _ = super::keep_cache_here(c0);
+      for idx in 0..2 {
+        let mut w = super::try_begin_pack(&keys_s0[idx], 0, gen0).expect("seed slot");
+        w.append(&payloads_s0[idx]);
+        assert!(w.finish());
+      }
+      tx_seeded.send(()).expect("seeded");
+      let _ = rx_pinned.recv();
+      // Both slots have readers > 0: claiming a 3rd key MUST return None cleanly.
+      assert!(
+        super::try_begin_pack(&keys_s0[2], 0, gen0).is_none(),
+        "writer must fall back to None while all pack slots have active PackReadGuards"
+      );
+      pinned_fallbacks.fetch_add(1, Ordering::Relaxed);
+      tx_unpin.send(()).expect("unpin");
+      tx_churn.send(()).expect("start shard 3 churn");
+      for round in 0..8usize {
+        for idx in (0..keys_s0.len()).step_by(2) {
+          if let Some(mut w) = super::try_begin_pack(&keys_s0[idx], 0, gen0) {
+            w.append(&payloads_s0[idx]);
+            let _ = w.finish();
+          } else {
+            pinned_fallbacks.fetch_add(1, Ordering::Relaxed);
+          }
+          if (idx + round) % 4 == 0 {
+            slates_rt::futures::yield_now().await;
+          }
+        }
+      }
+      let _ = tx_done_s0.send(0u8);
+    })
+    .expect("spawn s0");
+
+    // Shard 1: pin both seeded slots during phase 1, then stress-read with_chunk concurrently.
+    let keys_s1 = keys.clone();
+    let payloads_s1 = payloads.clone();
+    let tx_done_s1 = tx_done.clone();
+    rt.spawn_on(shards[1], async move {
+      let _ = super::keep_cache_here(c1);
+      let _ = rx_seeded.recv();
+      let g0 = super::try_open_pack(&keys_s1[0], 0, gen0).expect("pin slot 0");
+      let g1 = super::try_open_pack(&keys_s1[1], 0, gen0).expect("pin slot 1");
+      tx_pinned.send(()).expect("pinned both");
+      let _ = rx_unpin.recv();
+      // Verify both pinned guards stayed 100% intact across the blocked writer attempt.
+      for (guard, expected) in [(&g0, &payloads_s1[0]), (&g1, &payloads_s1[1])] {
+        let mut got = Vec::with_capacity(expected.len());
+        let mut cursor = 0usize;
+        while cursor < guard.len() {
+          let taken = guard
+            .with_chunk(cursor, 2048, |slice| got.extend_from_slice(slice))
+            .expect("pinned with_chunk");
+          cursor = cursor.saturating_add(taken);
+          verified_chunks.fetch_add(1, Ordering::Relaxed);
+        }
+        if got != *expected {
+          corruptions.fetch_add(1, Ordering::Relaxed);
+        }
+      }
+      drop(g0);
+      drop(g1);
+      while !stop_readers.load(Ordering::Acquire) {
+        for (idx, key) in keys_s1.iter().enumerate() {
+          if let Some(guard) = super::try_open_pack(key, 0, gen0) {
+            let mut got = Vec::with_capacity(guard.len());
+            let mut cursor = 0usize;
+            while cursor < guard.len() {
+              if let Some(taken) =
+                guard.with_chunk(cursor, 2048, |slice| got.extend_from_slice(slice))
+              {
+                cursor = cursor.saturating_add(taken);
+                verified_chunks.fetch_add(1, Ordering::Relaxed);
+              } else {
+                break;
+              }
+            }
+            if got != payloads_s1[idx] {
+              corruptions.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      let _ = tx_done_s1.send(1u8);
+    })
+    .expect("spawn s1");
+
+    // Shard 2: second concurrent reader calling PackReadGuard::with_chunk.
+    let keys_s2 = keys.clone();
+    let payloads_s2 = payloads.clone();
+    let tx_done_s2 = tx_done.clone();
+    rt.spawn_on(shards[2], async move {
+      let _ = super::keep_cache_here(c2);
+      while !stop_readers.load(Ordering::Acquire) {
+        for (idx, key) in keys_s2.iter().enumerate().rev() {
+          if let Some(guard) = super::try_open_pack(key, 0, gen0) {
+            let mut got = Vec::with_capacity(guard.len());
+            let mut cursor = 0usize;
+            while cursor < guard.len() {
+              if let Some(taken) =
+                guard.with_chunk(cursor, 1500, |slice| got.extend_from_slice(slice))
+              {
+                cursor = cursor.saturating_add(taken);
+                verified_chunks.fetch_add(1, Ordering::Relaxed);
+              } else {
+                break;
+              }
+            }
+            if got != payloads_s2[idx] {
+              corruptions.fetch_add(1, Ordering::Relaxed);
+            }
+          }
+        }
+        slates_rt::futures::yield_now().await;
+      }
+      let _ = tx_done_s2.send(2u8);
+    })
+    .expect("spawn s2");
+
+    // Shard 3: second concurrent writer churning odd keys + final reuse & counter readout.
+    let keys_s3 = keys.clone();
+    let payloads_s3 = payloads.clone();
+    let tx_done_s3 = tx_done;
+    rt.spawn_on(shards[3], async move {
+      let _ = super::keep_cache_here(c3);
+      let _ = rx_churn.recv();
+      for round in 0..8usize {
+        for idx in (1..keys_s3.len()).step_by(2) {
+          if let Some(mut w) = super::try_begin_pack(&keys_s3[idx], 0, gen0) {
+            w.append(&payloads_s3[idx]);
+            let _ = w.finish();
+          } else {
+            pinned_fallbacks.fetch_add(1, Ordering::Relaxed);
+          }
+          if (idx + round) % 4 == 1 {
+            slates_rt::futures::yield_now().await;
+          }
+        }
+      }
+      let _ = tx_done_s3.send(3u8);
+    })
+    .expect("spawn s3");
+
+    // Wait for both writers (0 and 3), then stop readers (1 and 2) and collect final counters.
+    let mut writers_done = 0u8;
+    while writers_done < 2 {
+      let who = rx_done
+        .recv_timeout(Duration::from_secs(15))
+        .expect("writer finished");
+      if who == 0 || who == 3 {
+        writers_done = writers_done.saturating_add(1);
+      }
+    }
+    stop_readers.store(true, Ordering::Release);
+    let mut readers_done = 0u8;
+    while readers_done < 2 {
+      let who = rx_done
+        .recv_timeout(Duration::from_secs(15))
+        .expect("reader finished");
+      if who == 1 || who == 2 {
+        readers_done = readers_done.saturating_add(1);
+      }
+    }
+
+    let (tx_final, rx_final) = std::sync::mpsc::channel();
+    let final_key = keys[23].clone();
+    let final_payload = payloads[23].clone();
+    rt.spawn_on(shards[0], async move {
+      // After all readers drop, writers MUST cleanly claim and publish again (readers == 0).
+      let mut w = super::try_begin_pack(&final_key, 0, gen0).expect("slot free after unpin");
+      w.append(&final_payload);
+      assert!(w.finish());
+      let counters = super::counters_here();
+      let _ = tx_final.send(counters);
+    })
+    .expect("spawn final check");
+    let counters = rx_final
+      .recv_timeout(Duration::from_secs(10))
+      .expect("final counters");
+    rt.shutdown().expect("shutdown");
+
+    assert_eq!(
+      corruptions.load(Ordering::Relaxed),
+      0,
+      "zero byte corruptions allowed during concurrent eviction vs active PackReadGuard"
+    );
+    assert!(
+      verified_chunks.load(Ordering::Relaxed) >= 8,
+      "non-vacuity: readers must verify chunks via PackReadGuard::with_chunk"
+    );
+    assert!(
+      pinned_fallbacks.load(Ordering::Relaxed) >= 1,
+      "non-vacuity: writers must encounter pinned-slot None fallback"
+    );
+    assert!(
+      counters.git_pack_cache_evictions >= 1,
+      "non-vacuity: churn must trigger pack evictions, got {}",
+      counters.git_pack_cache_evictions
+    );
+    assert!(
+      counters.git_pack_zero_copy_bytes >= u64::try_from(pack_len * 2).unwrap_or(0),
+      "non-vacuity: EDGE_PACK_ZERO_COPY_BYTES must advance, got {}",
+      counters.git_pack_zero_copy_bytes
+    );
+  }
+
+  fn assert_hostile_wire_trailer_cases() {
+    assert!(decode_canonical_wire_trailer(&[]).is_empty());
+    assert!(decode_canonical_wire_trailer(b"BAD!").is_empty());
+    // Claim 1 entry of length u32::MAX with zero trailing bytes.
+    assert!(decode_canonical_wire_trailer(b"SLWR\x01\x00\xff\xff\xff\xff").is_empty());
+    // Unknown kind byte 0xFE with valid 2-byte body is skipped cleanly.
+    assert!(decode_canonical_wire_trailer(b"SLWR\x01\xfe\x02\x00\x00\x00ok").is_empty());
+  }
+
+  fn assert_truncated_cred_fails(encoded: &[u8]) {
+    for cut in 0..encoded.len() {
+      assert!(
+        decode_shared_credential(&encoded[..cut]).is_none(),
+        "truncated cred at {cut} must fail cleanly"
+      );
+    }
+  }
+
+  /// Hostile-input decoder tests for the new canonical `ls-refs` wire trailer and shared
+  /// credential record parsers (`AGENTS.md §4`).
+  #[test]
+  fn w13_7_hostile_wire_trailer_and_shared_cred_decoders_never_panic() {
+    assert_hostile_wire_trailer_cases();
+    assert!(decode_shared_credential(&[]).is_none());
+    assert!(decode_shared_credential(&[99u8; 64]).is_none());
+    assert!(decode_shared_credential(&[1u8; 20]).is_none());
+    let token_id = [0xABu8; 32];
+    let principal = Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 42,
+    };
+    let encoded =
+      encode_shared_credential(&token_id, Some((2, 7)), &principal, Some(99_999)).expect("encode");
+    let decoded = decode_shared_credential(&encoded).expect("roundtrip");
+    assert_eq!(decoded, (token_id, Some((2, 7)), principal, Some(99_999)));
+    assert_truncated_cred_fails(&encoded);
+    let mut with_tail = encoded;
+    with_tail.push(0xFF);
+    assert!(decode_shared_credential(&with_tail).is_none());
+  }
+}

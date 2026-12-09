@@ -75,6 +75,10 @@ pub(crate) const HG_BULK_CACHE_REFUSED: &str = "vcs_http.hg_bulk_cache_refused";
 /// active for the same [`BulkKey`] (non-vacuity).
 /// Format: a counter name in the status report.
 pub(crate) const HG_BULK_CACHE_DEDUP_SKIPPED: &str = "vcs_http.hg_bulk_cache_dedup_skipped";
+/// Counter: `GET ?cmd=capabilities` cache hits served from the policy-only epoch after a revlog
+/// push advanced `REPO_EPOCHS` (non-vacuity, Wave-13 Card 7).
+/// Format: a counter name in the status report.
+pub(crate) const HG_CAPABILITIES_POST_PUSH_HITS: &str = "vcs_http.hg_capabilities_post_push_hits";
 
 /// Derived: one cache-line-padded generation slot per supported runtime shard partition
 /// (`slates_rt::registry::MAX_SHARDS`, 1024 × 128 B = 128 KiB static BSS fitting inside one L2
@@ -118,6 +122,12 @@ const SMALL_KEY_COPIES: usize = 2;
 /// `git::upload::reserve_request_bytes`).
 const BULK_GROWTH_FACTOR: usize = 2;
 
+/// Shape: shared-slot epoch discriminant — entry validated against revlog/data [`REPO_EPOCHS`].
+const EPOCH_KIND_DATA: u64 = 0;
+/// Shape: shared-slot epoch discriminant — entry (`capabilities`) validated against policy-only
+/// [`POLICY_EPOCHS`] so revlog pushes never wipe `capabilities`.
+const EPOCH_KIND_POLICY: u64 = 1;
+
 /// One repository generation bucket on its own 128-byte cache line (Apple M-series / x86-64 L2
 /// spatial prefetcher isolation; R2 zero locks).
 /// Shape: 128-byte cache-line alignment.
@@ -136,6 +146,7 @@ struct ShardCounters {
   bulk_misses: AtomicU64,
   bulk_refused: AtomicU64,
   bulk_dedup_skipped: AtomicU64,
+  capabilities_post_push_hits: AtomicU64,
 }
 
 impl ShardCounters {
@@ -148,12 +159,20 @@ impl ShardCounters {
       bulk_misses: AtomicU64::new(0),
       bulk_refused: AtomicU64::new(0),
       bulk_dedup_skipped: AtomicU64::new(0),
+      capabilities_post_push_hits: AtomicU64::new(0),
     }
   }
 }
 
-/// Process-lifetime lock-free generation table (never 0; starts at 1).
+/// Process-lifetime lock-free revlog/data generation table (never 0; starts at 1).
 static REPO_EPOCHS: [PaddedEpoch; EPOCH_SLOTS] =
+  [const { PaddedEpoch(AtomicU64::new(1)) }; EPOCH_SLOTS];
+
+/// Process-lifetime lock-free policy/existence generation table for `capabilities` (never 0;
+/// starts at 1). Unchanged by normal revlog pushes so `hg pull`'s `GET ?cmd=capabilities` stays
+/// 100% hot across all shards; bumped synchronously on any policy edit, secret-phase change,
+/// destroy, takeover, yield, or host re-admission.
+static POLICY_EPOCHS: [PaddedEpoch; EPOCH_SLOTS] =
   [const { PaddedEpoch(AtomicU64::new(1)) }; EPOCH_SLOTS];
 
 /// Per-shard non-vacuity counters indexed by runtime shard slot.
@@ -215,18 +234,111 @@ fn epoch_slot(id: RepositoryId) -> usize {
   lemire_reduce(mixed, EPOCH_SLOTS)
 }
 
-/// Current monotonic generation of repository `id` (`Acquire` load, ~2 ns, zero cache-line writes).
+/// Current monotonic revlog/data generation of repository `id` (`Acquire` load, ~2 ns, zero
+/// cache-line writes).
 pub(crate) fn current_epoch(id: RepositoryId) -> u64 {
   REPO_EPOCHS
     .get(epoch_slot(id))
     .map_or(1, |slot| slot.0.load(Ordering::Acquire))
 }
 
-/// Invalidates all cached wire and bulk entries for repository `id` across every shard by bumping
-/// its generation slot (`AcqRel`), immediately retiring owner-shard bulk buffers and purging local
-/// small entries so dead payloads drop from RSS right away.
-pub(crate) fn invalidate_repo(id: RepositoryId) {
+/// Current monotonic policy/existence generation of repository `id` (`Acquire` load, ~2 ns, zero
+/// cache-line writes), governing `WireCmd::Capabilities`.
+pub(crate) fn current_policy_epoch(id: RepositoryId) -> u64 {
+  POLICY_EPOCHS
+    .get(epoch_slot(id))
+    .map_or(1, |slot| slot.0.load(Ordering::Acquire))
+}
+
+/// Returns the active generation governing command `cmd` for repository `id`: policy-only for
+/// `WireCmd::Capabilities`, revlog/data for all other commands.
+fn epoch_for_cmd(cmd: WireCmd, id: RepositoryId) -> u64 {
+  match cmd {
+    WireCmd::Capabilities => current_policy_epoch(id),
+    _ => current_epoch(id),
+  }
+}
+
+/// Returns the shared-slot epoch discriminant for command `cmd`.
+const fn epoch_kind_for_cmd(cmd: WireCmd) -> u64 {
+  match cmd {
+    WireCmd::Capabilities => EPOCH_KIND_POLICY,
+    _ => EPOCH_KIND_DATA,
+  }
+}
+
+/// Loads the live generation for `(repo_id, epoch_kind)`.
+fn current_epoch_by_kind(repo_id: RepositoryId, epoch_kind: u64) -> u64 {
+  if epoch_kind == EPOCH_KIND_POLICY {
+    current_policy_epoch(repo_id)
+  } else {
+    current_epoch(repo_id)
+  }
+}
+
+/// Format: capability token advertised in `GET ?cmd=capabilities` whenever the repository has zero
+/// secret changesets (`slates_hg::serve::session::STREAMREQS`).
+const CAP_STREAMREQS_TOKEN: &[u8] = b"streamreqs";
+
+/// Checks whether repository `id` is live, unyielded, store-held, secret-free, and keeps the same
+/// policy version as any locally cached `capabilities` entry so a revlog-only push can preserve
+/// `WireCmd::Capabilities` across all shards with zero stale-policy or stale-streamreqs window.
+fn repo_preserves_capabilities_in(state: &ShardState, id: RepositoryId) -> bool {
+  let repos = state.db.partition().repositories();
+  let Some(repo) = repos.repository(id) else {
+    return false;
+  };
+  if repo.tool != slates_db::catalog::VcsTool::Mercurial
+    || state.yielded_repositories.contains(&id)
+    || state.vcs_stores.mercurial_ref(id).is_none()
+    || state.vcs_stores.importing(id)
+    || state.vcs_stores.rebuilding(id)
+  {
+    return false;
+  }
+  let has_secret = repos.phase_roots(id).any(|(phase, _)| {
+    slates_hg::phases::Phase::from_number(i32::from(phase))
+      == Some(slates_hg::phases::Phase::Secret)
+  });
+  if has_secret {
+    return false;
+  }
+  HG_SMALL_CACHE.with(|cell| {
+    let Ok(cache) = cell.try_borrow() else {
+      return false;
+    };
+    cache.capabilities_match_live(id, repo.policy.version)
+  })
+}
+
+/// Invalidates revlog-dependent small wire entries and bulk entries for repository `id` across
+/// every shard by bumping [`REPO_EPOCHS`] ONLY while keeping `WireCmd::Capabilities` warm on its
+/// independent [`POLICY_EPOCHS`] generation.
+pub(crate) fn invalidate_repo_data(id: RepositoryId) {
   if let Some(slot) = REPO_EPOCHS.get(epoch_slot(id)) {
+    slot.0.fetch_add(1, Ordering::AcqRel);
+  }
+  HG_SMALL_CACHE.with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.evict_repo_data(id);
+    }
+  });
+  HG_BULK_CACHE.with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut() {
+      cache.retire_repo(id);
+      cache.flush_shard_releases();
+    }
+  });
+}
+
+/// Invalidates ALL cached entries (including `WireCmd::Capabilities`) for repository `id` across
+/// every shard by bumping both [`REPO_EPOCHS`] and [`POLICY_EPOCHS`].
+pub(crate) fn invalidate_repo_policy(id: RepositoryId) {
+  let slot_idx = epoch_slot(id);
+  if let Some(slot) = REPO_EPOCHS.get(slot_idx) {
+    slot.0.fetch_add(1, Ordering::AcqRel);
+  }
+  if let Some(slot) = POLICY_EPOCHS.get(slot_idx) {
     slot.0.fetch_add(1, Ordering::AcqRel);
   }
   HG_SMALL_CACHE.with(|cell| {
@@ -242,10 +354,30 @@ pub(crate) fn invalidate_repo(id: RepositoryId) {
   });
 }
 
-/// Like [`invalidate_repo`] when the caller already holds `&mut ShardState`, immediately returning
-/// any retired owner-shard bulk cache reservations to `state.store.budget`.
+/// Invalidates cached wire and bulk entries for repository `id` across every shard: preserves
+/// `WireCmd::Capabilities` on its policy-only epoch when live shard state proves a pure revlog
+/// push (unchanged policy, unyielded, store-held, zero secret roots), and bumps both data and
+/// policy epochs otherwise so policy edits, secret roots, destroys, or off-shard calls have zero
+/// stale window.
+pub(crate) fn invalidate_repo(id: RepositoryId) {
+  let preserve_caps =
+    crate::state::with_state(|state| repo_preserves_capabilities_in(state, id)).unwrap_or(false);
+  if preserve_caps {
+    invalidate_repo_data(id);
+  } else {
+    invalidate_repo_policy(id);
+  }
+}
+
+/// Like [`invalidate_repo_policy`] when the caller already holds `&mut ShardState` (policy edit,
+/// repository destroy, takeover, host re-admission yield), bumping both data and policy epochs and
+/// immediately returning any retired owner-shard bulk cache reservations to `state.store.budget`.
 pub(crate) fn invalidate_repo_in(state: &mut ShardState, id: RepositoryId) {
-  if let Some(slot) = REPO_EPOCHS.get(epoch_slot(id)) {
+  let slot_idx = epoch_slot(id);
+  if let Some(slot) = REPO_EPOCHS.get(slot_idx) {
+    slot.0.fetch_add(1, Ordering::AcqRel);
+  }
+  if let Some(slot) = POLICY_EPOCHS.get(slot_idx) {
     slot.0.fetch_add(1, Ordering::AcqRel);
   }
   HG_SMALL_CACHE.with(|cell| {
@@ -335,6 +467,17 @@ fn record_bulk_dedup_skipped() {
   let _ = crate::state::with_state(|state| state.count(HG_BULK_CACHE_DEDUP_SKIPPED, 1));
 }
 
+/// Records one `GET ?cmd=capabilities` hit served from the policy-only epoch after a revlog push
+/// advanced `REPO_EPOCHS`.
+fn record_capabilities_post_push_hit() {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot
+      .capabilities_post_push_hits
+      .fetch_add(1, Ordering::Relaxed);
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_CAPABILITIES_POST_PUSH_HITS, 1));
+}
+
 /// Total small wire-cache hits summed across all shard slots (non-vacuity inspection).
 #[cfg(test)]
 pub(crate) fn hg_wire_cache_hits() -> u64 {
@@ -386,6 +529,16 @@ pub(crate) fn hg_bulk_cache_dedup_skipped() -> u64 {
   COUNTERS
     .iter()
     .map(|slot| slot.bulk_dedup_skipped.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Total `GET ?cmd=capabilities` hits served from the policy-only epoch after a revlog push
+/// advanced `REPO_EPOCHS` (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn hg_capabilities_post_push_hits() -> u64 {
+  COUNTERS
+    .iter()
+    .map(|slot| slot.capabilities_post_push_hits.load(Ordering::Relaxed))
     .fold(0, u64::saturating_add)
 }
 
@@ -687,10 +840,13 @@ pub(crate) fn repository_record_heap_bytes(record: &RepositoryRecord) -> usize {
 /// Cached small read-only wire response plus repository snapshot for live ACL enforcement.
 #[derive(Clone, Debug)]
 pub(crate) struct SmallEntry {
-  /// Repository id owning this entry (validated against [`REPO_EPOCHS`]).
+  /// Repository id owning this entry (validated against [`REPO_EPOCHS`] or [`POLICY_EPOCHS`]).
   pub(crate) repo_id: RepositoryId,
-  /// Repository generation epoch captured before rendering.
+  /// Governing generation epoch (`POLICY_EPOCHS` for `Capabilities`, `REPO_EPOCHS` otherwise).
   pub(crate) epoch: u64,
+  /// Revlog/data generation in [`REPO_EPOCHS`] captured when rendered (used to detect post-push
+  /// `Capabilities` hits for [`HG_CAPABILITIES_POST_PUSH_HITS`]).
+  pub(crate) data_epoch: u64,
   /// Repository policy version captured when rendered.
   pub(crate) policy_version: u64,
   /// Repository record snapshot used to enforce `vcs_policy::reaches` on Read-Anywhere hits.
@@ -734,6 +890,7 @@ impl SmallEntry {
     Self {
       repo_id,
       epoch,
+      data_epoch: epoch,
       policy_version,
       repository,
       media_type,
@@ -913,6 +1070,45 @@ impl ShardSmallCache {
     }
   }
 
+  /// Removes every revlog-dependent entry belonging to `repo_id` while preserving
+  /// `WireCmd::Capabilities` entries validated by [`POLICY_EPOCHS`].
+  fn evict_repo_data(&mut self, repo_id: RepositoryId) {
+    let doomed: Vec<usize> = self
+      .by_repo
+      .range((repo_id, 0)..=(repo_id, usize::MAX))
+      .filter_map(|&(_, slot)| {
+        let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+        (node.key.cmd != WireCmd::Capabilities).then_some(slot)
+      })
+      .collect();
+    for slot in doomed {
+      self.remove_slot(slot);
+    }
+  }
+
+  /// Returns `true` when every locally cached `WireCmd::Capabilities` entry for `repo_id` matches
+  /// `live_policy_version` and already advertises `streamreqs` (validating that a secret-free
+  /// revlog push leaves `capabilities` wire bytes identical).
+  fn capabilities_match_live(&self, repo_id: RepositoryId, live_policy_version: u64) -> bool {
+    for &(_, slot) in self.by_repo.range((repo_id, 0)..=(repo_id, usize::MAX)) {
+      let Some(node) = self.nodes.get(slot).and_then(Option::as_ref) else {
+        continue;
+      };
+      if node.key.cmd != WireCmd::Capabilities {
+        continue;
+      }
+      let has_streamreqs = node
+        .entry
+        .body
+        .windows(CAP_STREAMREQS_TOKEN.len())
+        .any(|window| window == CAP_STREAMREQS_TOKEN);
+      if node.entry.policy_version != live_policy_version || !has_streamreqs {
+        return false;
+      }
+    }
+    true
+  }
+
   /// Effective byte cap after applying any test override.
   fn effective_cap(&self, cap: usize) -> usize {
     #[cfg(test)]
@@ -1078,7 +1274,7 @@ impl ShardSmallCache {
     shared_origin: Option<(usize, u64)>,
   ) -> (bool, bool) {
     let cap = self.effective_cap(cap);
-    if entry.bytes > cap || current_epoch(entry.repo_id) != entry.epoch {
+    if entry.bytes > cap || epoch_for_cmd(key.cmd, entry.repo_id) != entry.epoch {
       return (false, false);
     }
     let already_fresh = self.index.get(&key).is_some_and(|&slot| {
@@ -1130,7 +1326,7 @@ impl ShardSmallCache {
   fn missing_shared_entry(&self, key: &dyn WireKeyLike) -> Option<(WireKey, SmallEntry)> {
     let slot = *self.index.get(key)?;
     let node = self.nodes.get(slot).and_then(Option::as_ref)?;
-    if !node.share_eligible || current_epoch(node.entry.repo_id) != node.entry.epoch {
+    if !node.share_eligible || epoch_for_cmd(node.key.cmd, node.entry.repo_id) != node.entry.epoch {
       return None;
     }
     if has_shared_small(
@@ -1153,7 +1349,7 @@ impl ShardSmallCache {
       .get(slot)
       .and_then(Option::as_ref)
       .is_some_and(|node| {
-        current_epoch(node.entry.repo_id) != node.entry.epoch
+        epoch_for_cmd(node.key.cmd, node.entry.repo_id) != node.entry.epoch
           || node
             .shared_origin
             .is_some_and(|(shared_idx, seq)| !shared_slot_seq_matches(shared_idx, seq))
@@ -1173,6 +1369,11 @@ impl ShardSmallCache {
   fn get(&mut self, key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
     let slot = self.get_slot_mut(key)?;
     let node = self.nodes.get(slot).and_then(Option::as_ref)?;
+    if key.cmd == WireCmd::Capabilities
+      && current_epoch(node.entry.repo_id) != node.entry.data_epoch
+    {
+      record_capabilities_post_push_hit();
+    }
     Some((
       node.entry.repository.clone(),
       node.entry.media_type,
@@ -1204,8 +1405,12 @@ struct SharedSmallSlot {
   repo_id_hi: AtomicU64,
   /// Partition + counter half of `RepositoryId`.
   repo_id_lo: AtomicU64,
-  /// Repository epoch in [`REPO_EPOCHS`] captured before rendering.
+  /// Governing epoch in [`REPO_EPOCHS`] or [`POLICY_EPOCHS`] captured when rendered.
   epoch: AtomicU64,
+  /// Epoch discriminant ([`EPOCH_KIND_DATA`] or [`EPOCH_KIND_POLICY`]).
+  epoch_kind: AtomicU64,
+  /// Revlog/data epoch in [`REPO_EPOCHS`] captured when rendered (for post-push hit counting).
+  data_epoch: AtomicU64,
   /// Policy version captured when rendered.
   policy_version: AtomicU64,
   /// Monotonic write order counter for victim selection inside a 4-way set.
@@ -1225,6 +1430,8 @@ impl SharedSmallSlot {
       repo_id_hi: AtomicU64::new(0),
       repo_id_lo: AtomicU64::new(0),
       epoch: AtomicU64::new(0),
+      epoch_kind: AtomicU64::new(EPOCH_KIND_DATA),
+      data_epoch: AtomicU64::new(0),
       policy_version: AtomicU64::new(0),
       write_order: AtomicU64::new(0),
       payload_len: AtomicU64::new(0),
@@ -1380,6 +1587,7 @@ struct SharedSlotHit {
   body: Vec<u8>,
   policy_version: u64,
   epoch: u64,
+  data_epoch: u64,
   slot_idx: usize,
   seq: u64,
 }
@@ -1401,15 +1609,22 @@ fn read_shared_slot(
     slot.repo_id_lo.load(Ordering::Relaxed),
   );
   let epoch = slot.epoch.load(Ordering::Relaxed);
+  let expected_kind = epoch_kind_for_cmd(key.parts().2);
+  let epoch_kind = slot.epoch_kind.load(Ordering::Relaxed);
+  let data_epoch = slot.data_epoch.load(Ordering::Relaxed);
   let policy_version = slot.policy_version.load(Ordering::Relaxed);
   let len = usize::try_from(slot.payload_len.load(Ordering::Relaxed)).ok()?;
-  if len == 0 || len > SHARED_SLOT_BYTES || current_epoch(repo_id) != epoch {
+  if len == 0
+    || len > SHARED_SLOT_BYTES
+    || epoch_kind != expected_kind
+    || current_epoch_by_kind(repo_id, epoch_kind) != epoch
+  {
     return None;
   }
   let bytes = copy_slot_bytes(slot, len)?;
   core::sync::atomic::fence(Ordering::Acquire);
   let s2 = slot.seq.load(Ordering::Relaxed);
-  if s1 != s2 || current_epoch(repo_id) != epoch {
+  if s1 != s2 || current_epoch_by_kind(repo_id, epoch_kind) != epoch {
     return None;
   }
   let (repository, media_type, body, pv) =
@@ -1420,18 +1635,19 @@ fn read_shared_slot(
     body,
     policy_version: pv,
     epoch,
+    data_epoch,
     slot_idx,
     seq: s1,
   })
 }
 
 /// Wait-free header-only check verifying `slot` holds a consistent snapshot matching
-/// `(key_hash, repo_id, epoch, policy_version)` without copying or decoding payload bytes.
+/// `(key_hash, repo_id, epoch, epoch_kind, policy_version)` without copying or decoding payloads.
 fn slot_matches_header(
   slot: &SharedSmallSlot,
   key_hash: u64,
   repo_id: RepositoryId,
-  epoch: u64,
+  (epoch, epoch_kind): (u64, u64),
   policy_version: u64,
 ) -> bool {
   let s1 = slot.seq.load(Ordering::Acquire);
@@ -1444,11 +1660,12 @@ fn slot_matches_header(
   );
   let matched = slot_repo == repo_id
     && slot.epoch.load(Ordering::Relaxed) == epoch
+    && slot.epoch_kind.load(Ordering::Relaxed) == epoch_kind
     && slot.policy_version.load(Ordering::Relaxed) == policy_version
     && slot.payload_len.load(Ordering::Relaxed) > 0;
   core::sync::atomic::fence(Ordering::Acquire);
   let s2 = slot.seq.load(Ordering::Relaxed);
-  matched && s1 == s2 && current_epoch(repo_id) == epoch
+  matched && s1 == s2 && current_epoch_by_kind(repo_id, epoch_kind) == epoch
 }
 
 /// Wait-free, zero-allocation presence probe in [`SHARED_SMALL`] (header words only, zero writes).
@@ -1462,13 +1679,14 @@ fn has_shared_small(
     return false;
   };
   let key_hash = shared_key_hash(key);
+  let epoch_kind = epoch_kind_for_cmd(key.parts().2);
   let start = shared_set_start(key_hash, table.sets);
   let Some(ways) = table.slots.get(start..start.saturating_add(SHARED_WAYS)) else {
     return false;
   };
   ways
     .iter()
-    .any(|slot| slot_matches_header(slot, key_hash, repo_id, epoch, policy_version))
+    .any(|slot| slot_matches_header(slot, key_hash, repo_id, (epoch, epoch_kind), policy_version))
 }
 
 /// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`], returning a
@@ -1489,6 +1707,9 @@ fn lookup_shared_small_with_origin(key: &dyn WireKeyLike) -> Option<SharedSlotHi
 /// Wait-free Read-Anywhere lookup across the 4-way set in [`SHARED_SMALL`] (zero shared writes).
 fn lookup_shared_small(key: &WireKey) -> Option<(RepositoryRecord, &'static [u8], Vec<u8>, u64)> {
   let hit = lookup_shared_small_with_origin(key)?;
+  if key.cmd == WireCmd::Capabilities && current_epoch(hit.repository.id) != hit.data_epoch {
+    record_capabilities_post_push_hit();
+  }
   Some((hit.repository, hit.media_type, hit.body, hit.policy_version))
 }
 
@@ -1512,6 +1733,7 @@ fn slot_victim_rank(
   );
   let slot_hash = slot.key_hash.load(Ordering::Relaxed);
   let slot_epoch = slot.epoch.load(Ordering::Relaxed);
+  let slot_kind = slot.epoch_kind.load(Ordering::Relaxed);
   let order = slot.write_order.load(Ordering::Relaxed);
   if slot_hash == key_hash && slot_repo == repo_id {
     return Some((0, order));
@@ -1520,7 +1742,7 @@ fn slot_victim_rank(
   const STALE_TIER: u8 = 2;
   /// Shape: victim priority tier for live entries (evicted oldest `write_order` first).
   const LIVE_TIER: u8 = 3;
-  if current_epoch(slot_repo) != slot_epoch {
+  if current_epoch_by_kind(slot_repo, slot_kind) != slot_epoch {
     Some((STALE_TIER, order))
   } else {
     Some((LIVE_TIER, order))
@@ -1548,6 +1770,7 @@ fn write_claimed_slot(
   slot: &SharedSmallSlot,
   table: &SharedSmallTable,
   key_hash: u64,
+  epoch_kind: u64,
   entry: &SmallEntry,
   encoded: &[u8],
 ) {
@@ -1561,12 +1784,14 @@ fn write_claimed_slot(
   slot.repo_id_hi.store(hi, Ordering::Relaxed);
   slot.repo_id_lo.store(lo, Ordering::Relaxed);
   slot.epoch.store(entry.epoch, Ordering::Relaxed);
+  slot.epoch_kind.store(epoch_kind, Ordering::Relaxed);
+  slot.data_epoch.store(entry.data_epoch, Ordering::Relaxed);
   slot
     .policy_version
     .store(entry.policy_version, Ordering::Relaxed);
   slot.write_order.store(order, Ordering::Relaxed);
   write_slot_bytes(slot, encoded);
-  if current_epoch(entry.repo_id) == entry.epoch {
+  if current_epoch_by_kind(entry.repo_id, epoch_kind) == entry.epoch {
     let len = u64::try_from(encoded.len()).unwrap_or(0);
     slot.payload_len.store(len, Ordering::Relaxed);
   }
@@ -1578,7 +1803,8 @@ fn publish_shared_small(key: &WireKey, entry: &SmallEntry) -> SharedPublish {
   if entry.media_type != slates_hg::http::MEDIA_TYPE_V1 {
     return SharedPublish::Oversized;
   }
-  if current_epoch(entry.repo_id) != entry.epoch {
+  let epoch_kind = epoch_kind_for_cmd(key.cmd);
+  if current_epoch_by_kind(entry.repo_id, epoch_kind) != entry.epoch {
     return SharedPublish::Skipped;
   }
   let record = SharedWireRecord {
@@ -1614,7 +1840,7 @@ fn publish_shared_small(key: &WireKey, entry: &SmallEntry) -> SharedPublish {
     let Some(_guard) = try_claim_slot(slot) else {
       continue;
     };
-    write_claimed_slot(slot, table, key_hash, entry, &encoded);
+    write_claimed_slot(slot, table, key_hash, epoch_kind, entry, &encoded);
     return SharedPublish::Published;
   }
   record_wire_shared_skipped();
@@ -1761,41 +1987,44 @@ impl SlabBody {
     }
   }
 
-  /// Appends up to `max_bytes` starting at `offset` into `out` across slab boundaries in O(1)
-  /// per slab.
-  fn copy_range(
+  /// Borrows one contiguous slab slice starting at `offset` (up to `max_bytes` and the current
+  /// slab's end) directly to `emit` with zero copies and zero `unsafe`, returning `(next_offset,
+  /// result)`.
+  fn with_slice<R>(
     &self,
     offset: usize,
     max_bytes: usize,
-    out: &mut Vec<u8>,
-  ) -> Result<usize, BulkLeaseError> {
+    emit: impl FnOnce(&[u8]) -> R,
+  ) -> Result<(usize, R), BulkLeaseError> {
     if offset > self.total_len {
       return Err(BulkLeaseError::OutOfBounds);
     }
-    let end = offset.saturating_add(max_bytes).min(self.total_len);
-    let mut pos = offset;
-    while pos < end {
-      let Some(slab_idx) = pos.checked_div(self.slab_cap) else {
-        return Err(BulkLeaseError::OutOfBounds);
-      };
-      let Some(in_slab) = pos.checked_rem(self.slab_cap) else {
-        return Err(BulkLeaseError::OutOfBounds);
-      };
-      let Some(slab) = self.slabs.get(slab_idx) else {
-        return Err(BulkLeaseError::OutOfBounds);
-      };
-      let avail = slab.len().saturating_sub(in_slab);
-      let take = end.saturating_sub(pos).min(avail);
-      if take == 0 {
-        return Err(BulkLeaseError::OutOfBounds);
-      }
-      let Some(slice) = slab.get(in_slab..in_slab.saturating_add(take)) else {
-        return Err(BulkLeaseError::OutOfBounds);
-      };
-      out.extend_from_slice(slice);
-      pos = pos.saturating_add(take);
+    if offset == self.total_len || max_bytes == 0 {
+      return Ok((offset, emit(&[])));
     }
-    Ok(end)
+    let slab_idx = offset
+      .checked_div(self.slab_cap)
+      .ok_or(BulkLeaseError::OutOfBounds)?;
+    let in_slab = offset
+      .checked_rem(self.slab_cap)
+      .ok_or(BulkLeaseError::OutOfBounds)?;
+    let slab = self
+      .slabs
+      .get(slab_idx)
+      .ok_or(BulkLeaseError::OutOfBounds)?;
+    let avail = slab.len().saturating_sub(in_slab);
+    let take = self
+      .total_len
+      .saturating_sub(offset)
+      .min(max_bytes)
+      .min(avail);
+    if take == 0 {
+      return Err(BulkLeaseError::OutOfBounds);
+    }
+    let slice = slab
+      .get(in_slab..in_slab.saturating_add(take))
+      .ok_or(BulkLeaseError::OutOfBounds)?;
+    Ok((offset.saturating_add(take), emit(slice)))
   }
 }
 
@@ -2555,6 +2784,37 @@ impl BulkLease {
     max_bytes: usize,
     out: &mut Vec<u8>,
   ) -> Result<usize, BulkLeaseError> {
+    if offset > self.total_len {
+      return Err(BulkLeaseError::OutOfBounds);
+    }
+    let end = offset.saturating_add(max_bytes).min(self.total_len);
+    if offset == end {
+      let (next, ()) = self.with_chunk_slice(offset, 0, |_| ())?;
+      return Ok(next);
+    }
+    let mut pos = offset;
+    while pos < end {
+      let remaining = end.saturating_sub(pos);
+      let (next, ()) = self.with_chunk_slice(pos, remaining, |slice| {
+        out.extend_from_slice(slice);
+      })?;
+      if next <= pos {
+        return Err(BulkLeaseError::OutOfBounds);
+      }
+      pos = next;
+    }
+    Ok(pos)
+  }
+
+  /// Borrows one contiguous slab slice starting at `offset` (up to `max_bytes`) directly to `emit`
+  /// with zero copies, zero `memset`, and zero `unsafe`, returning `(next_offset, result)` for
+  /// direct `writev`/`write_now` streaming on warm `hg_clone_stream` / `hg_clone_u` hits.
+  pub(crate) fn with_chunk_slice<R>(
+    &self,
+    offset: usize,
+    max_bytes: usize,
+    emit: impl FnOnce(&[u8]) -> R,
+  ) -> Result<(usize, R), BulkLeaseError> {
     HG_BULK_CACHE.with(|cell| {
       let Ok(cache) = cell.try_borrow() else {
         return Err(BulkLeaseError::CacheBusy);
@@ -2562,7 +2822,7 @@ impl BulkLease {
       let Some(slot) = cache.slots.get(&self.slot_id) else {
         return Err(BulkLeaseError::MissingSlot);
       };
-      slot.body.copy_range(offset, max_bytes, out)
+      slot.body.with_slice(offset, max_bytes, emit)
     })
   }
 }
@@ -2614,6 +2874,7 @@ pub(crate) fn lookup_small(
 pub(crate) struct SmallFastHandle {
   pub(crate) slot: usize,
   pub(crate) repo_id: RepositoryId,
+  pub(crate) cmd: WireCmd,
   pub(crate) epoch: u64,
   pub(crate) body_len: usize,
 }
@@ -2639,15 +2900,18 @@ pub(crate) fn check_small_fast(
   owner_live: Option<(RepositoryId, u64)>,
   principal: &Principal,
 ) -> SmallFastCheck {
-  with_small_fast_slot(key, cap_bytes, |cache, slot| {
+  let cmd = key.cmd;
+  let mut post_push_cap_hit = false;
+  let check = with_small_fast_slot(key, cap_bytes, |cache, slot| {
     let Some(node) = cache.nodes.get(slot).and_then(Option::as_ref) else {
       return SmallFastCheck::Miss;
     };
-    let (repo_id, policy_version, media_type, epoch, body_len) = (
+    let (repo_id, policy_version, media_type, epoch, data_epoch, body_len) = (
       node.entry.repo_id,
       node.entry.policy_version,
       node.entry.media_type,
       node.entry.epoch,
+      node.entry.data_epoch,
       node.entry.body.len(),
     );
     if let Some((live_id, live_policy_ver)) = owner_live
@@ -2659,16 +2923,26 @@ pub(crate) fn check_small_fast(
       return SmallFastCheck::Miss;
     }
     match cache.reaches_read_slot(slot, principal, cap_bytes) {
-      Some(true) => SmallFastCheck::Ready(SmallFastHandle {
-        slot,
-        repo_id,
-        epoch,
-        body_len,
-      }),
+      Some(true) => {
+        if cmd == WireCmd::Capabilities && current_epoch(repo_id) != data_epoch {
+          post_push_cap_hit = true;
+        }
+        SmallFastCheck::Ready(SmallFastHandle {
+          slot,
+          repo_id,
+          cmd,
+          epoch,
+          body_len,
+        })
+      }
       _ => SmallFastCheck::Miss,
     }
   })
-  .unwrap_or(SmallFastCheck::Miss)
+  .unwrap_or(SmallFastCheck::Miss);
+  if post_push_cap_hit {
+    record_capabilities_post_push_hit();
+  }
+  check
 }
 
 /// Borrows the pre-rendered wire body slice of `handle` directly from `HG_SMALL_CACHE` in O(1)
@@ -2681,9 +2955,10 @@ pub(crate) fn with_small_slot_body<R>(
     let cache = cell.try_borrow().ok()?;
     let node = cache.nodes.get(handle.slot).and_then(Option::as_ref)?;
     if node.entry.repo_id != handle.repo_id
+      || node.key.cmd != handle.cmd
       || node.entry.epoch != handle.epoch
       || node.entry.body.len() != handle.body_len
-      || current_epoch(node.entry.repo_id) != node.entry.epoch
+      || epoch_for_cmd(handle.cmd, node.entry.repo_id) != node.entry.epoch
     {
       return None;
     }
@@ -2718,7 +2993,7 @@ fn with_small_fast_slot<R>(
   let hit = lookup_shared_small_with_origin(key_like)?;
   let owned_key = key.to_owned_key();
   let repo_id = hit.repository.id;
-  let entry = SmallEntry::new(
+  let mut entry = SmallEntry::new(
     &owned_key,
     repo_id,
     hit.epoch,
@@ -2726,6 +3001,7 @@ fn with_small_fast_slot<R>(
     hit.media_type,
     hit.body,
   );
+  entry.data_epoch = hit.data_epoch;
   HG_SMALL_CACHE.with(|cell| {
     let mut cache = cell.try_borrow_mut().ok()?;
     let (stored, _) = cache.insert(
@@ -2779,12 +3055,23 @@ fn ensure_shared_small_like(key: &dyn WireKeyLike) {
 /// Inserts `(key, entry)` into this shard's small wire cache and, when share-eligible and either
 /// newly stored or missing from [`SHARED_SMALL`] (e.g. after set-associative eviction), publishes
 /// one copy into [`SHARED_SMALL`] synchronously with zero `Control::Spawn` fan-out.
+///
+/// For `WireCmd::Capabilities`, verifies `entry.epoch == current_epoch(repo_id)` before
+/// re-stamping `entry.epoch` onto [`POLICY_EPOCHS`] (retaining `entry.data_epoch`) so subsequent
+/// revlog-only pushes preserve cached `capabilities` across all shards.
 pub(crate) fn publish_small(
   key: WireKey,
-  entry: SmallEntry,
+  mut entry: SmallEntry,
   cap_bytes: usize,
   max_shared_bytes: usize,
 ) {
+  if current_epoch(entry.repo_id) != entry.epoch {
+    return;
+  }
+  entry.data_epoch = entry.epoch;
+  if key.cmd == WireCmd::Capabilities {
+    entry.epoch = current_policy_epoch(entry.repo_id);
+  }
   let share_eligible =
     entry.bytes <= max_shared_bytes && entry.media_type == slates_hg::http::MEDIA_TYPE_V1;
   let shared_payload = share_eligible.then(|| (key.clone(), entry.clone()));
@@ -5426,5 +5713,74 @@ mod tests {
     assert_eq!(borrowed_res, Err(()));
     assert_eq!(live_res, Ok(1024));
     assert_eq!(fenced_res, Err(()));
+  }
+
+  fn collect_lease_chunks(lease: &super::BulkLease, slab: usize) -> (Vec<u8>, usize) {
+    let mut reconstructed = Vec::with_capacity(lease.total_len);
+    let mut cursor = 0usize;
+    let mut slices_seen = 0usize;
+    while cursor < lease.total_len {
+      let mut chunk_len = 0usize;
+      let (next_cursor, ()) = lease
+        .with_chunk_slice(cursor, slab, |slice| {
+          chunk_len = slice.len();
+          reconstructed.extend_from_slice(slice);
+        })
+        .expect("valid slab slice");
+      assert_eq!(next_cursor, cursor.saturating_add(chunk_len));
+      assert!(chunk_len > 0);
+      slices_seen = slices_seen.saturating_add(1);
+      cursor = next_cursor;
+    }
+    (reconstructed, slices_seen)
+  }
+
+  /// Wave-13 Card 7 (`BulkLease::with_chunk_slice` zero-copy multi-slab streaming + bounds check):
+  /// Do: commit a multi-slab (> `SLAB_BYTES`) deterministic payload into `HG_BULK_CACHE`, open a
+  /// [`BulkLease`], stream every chunk via `with_chunk_slice`, and also probe out-of-bounds offset.
+  /// Expect: `with_chunk_slice` yields byte-exact chunks across slab boundaries without allocating
+  /// or copying into an intermediate buffer, and returns `Err(BulkReadError::OutOfBounds)` past
+  /// `len()`.
+  #[test]
+  fn w13_7_hg_bulk_lease_with_chunk_slice_zero_copy_and_bounds() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x73; 16] };
+    let key = super::BulkKey {
+      namespace: 0x7300,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"w13-7-zero-copy-slabs".to_vec(),
+    };
+    let slab = super::bulk_slab_bytes();
+    let total_len = slab.saturating_mul(2).saturating_add(777);
+    let expected: Vec<u8> = (0usize..total_len)
+      .map(|idx| u8::try_from((idx.wrapping_mul(37).wrapping_add(11)) & 0xFF).unwrap_or(0))
+      .collect();
+    let cap = total_len.saturating_mul(4);
+    let mut recorder =
+      super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
+        .expect("bulk recorder");
+    assert!(recorder.extend(&expected));
+    assert!(recorder.finish());
+
+    let lease = super::lease_bulk(&key, 1).expect("committed bulk lease");
+    assert_eq!(lease.total_len, total_len);
+    let (reconstructed, slices_seen) = collect_lease_chunks(&lease, slab);
+    assert!(
+      slices_seen >= 3,
+      "expected >= 3 slab slices, got {slices_seen}"
+    );
+    assert_eq!(reconstructed, expected);
+    assert_eq!(
+      lease.with_chunk_slice(total_len, 64, |_| {}).expect("EOF"),
+      (total_len, ())
+    );
+    assert_eq!(
+      lease.with_chunk_slice(total_len.saturating_add(1), 64, |_| {}),
+      Err(super::BulkLeaseError::OutOfBounds)
+    );
+    drop(lease);
+    clear_local_for_test();
   }
 }

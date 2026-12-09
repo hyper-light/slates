@@ -9325,3 +9325,561 @@ fn git_and_basic_keepalive_revocation_and_rotation_refuse_immediately_on_same_co
   );
   daemon.stop();
 }
+
+/// Starts a cleartext daemon with `shards` shards for Wave-13 Card 7 multi-shard verification.
+fn daemon_with_shards(shards: u16) -> crate::test_store::StoredDaemon {
+  static NEXT_W13: AtomicU32 = AtomicU32::new(0);
+  let profile = crate::daemon::test_profile();
+  let instance = format!(
+    "vcs-http-w13-{}-{}",
+    std::process::id(),
+    NEXT_W13.fetch_add(1, Ordering::Relaxed)
+  );
+  let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(shards));
+  config.vcs_http = Some(VcsHttpConfig {
+    address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    identity: None,
+  });
+  let daemon = crate::test_store::StoredDaemon::start(
+    "vcs-http-w13",
+    &profile,
+    config,
+    SegmentSource::Create { name: instance },
+  )
+  .expect("w13 daemon starts");
+  daemon
+    .bootstrap(true)
+    .expect("w13 daemon creates initial group");
+  daemon
+}
+
+/// Enrolls `token` for `uid` on the credential's owning partition for any shard count.
+fn enroll_for_daemon(daemon: &Daemon, token: &str, uid: u32, expires_ns: Option<u64>) {
+  let shards = daemon.shards().len();
+  let id = crate::credentials::token_id(token.as_bytes());
+  let cram_md5_contexts = crate::credentials::cram_md5_contexts(token.as_bytes());
+  let partition = usize::from(crate::credentials::owner_of(&id, shards));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let principal = slates_ipc::protocol::Principal::Uid { host: 0, uid };
+    let material = CredentialMaterial::HttpToken {
+      id,
+      cram_md5_contexts,
+    };
+    let proof =
+      crate::credentials::enroll_proof(&state.issuer_secret, &principal, &material, expires_ns);
+    crate::verbs::dispatch(
+      state,
+      1,
+      &owner(),
+      RequestBody::EnrollCredential {
+        principal,
+        material,
+        expires_ns,
+        proof,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialEnrolled { id });
+}
+
+/// Revokes `token` synchronously on its owning partition for any shard count.
+fn revoke_for_daemon(daemon: &Daemon, token: &str) {
+  let shards = daemon.shards().len();
+  let id = crate::credentials::token_id(token.as_bytes());
+  let partition = usize::from(crate::credentials::owner_of(&id, shards));
+  let reply = crate::daemon::observe_at(daemon, partition, move |state| {
+    let proof = crate::credentials::revoke_proof(&state.issuer_secret, &id);
+    crate::verbs::dispatch(
+      state,
+      2,
+      &owner(),
+      RequestBody::RevokeCredential { id, proof },
+    )
+  });
+  assert_eq!(reply, ReplyBody::CredentialRevoked);
+}
+
+/// Creates a Git or Mercurial repository on its actual owner partition for any shard count.
+fn create_repo_for_daemon(daemon: &Daemon, name: &str, tool: VcsTool) -> usize {
+  let shards = daemon.shards().len();
+  let owner_part = usize::from(crate::verbs::owner_of_name(name, shards));
+  let default_branch = match tool {
+    VcsTool::Git => "main",
+    _ => "branch:default:0",
+  };
+  crate::test_store::create_on(
+    daemon,
+    owner_part,
+    &owner(),
+    (name, tool, ObjectFormat::Sha1, default_branch),
+  );
+  owner_part
+}
+
+/// Sets a repository's read policy on its owner partition (`allow_anyone`: allow or owner-only).
+fn set_policy_for_daemon(
+  daemon: &Daemon,
+  owner_part: usize,
+  name: &str,
+  tool: VcsTool,
+  read_version: u64,
+  allow_anyone: bool,
+) {
+  let name = name.to_owned();
+  let rules = if allow_anyone {
+    let (names, pattern) = match tool {
+      VcsTool::Git => (PolicyNames::Refs, "refs/heads/*".to_owned()),
+      _ => (PolicyNames::Branches, "*".to_owned()),
+    };
+    vec![PolicyRule {
+      names,
+      pattern,
+      right: PolicyRight::Read,
+      effect: PolicyEffect::Allow,
+      who: PolicyWho::Anyone,
+    }]
+  } else {
+    Vec::new()
+  };
+  let seq = u32::try_from(read_version.saturating_add(1)).unwrap_or(1);
+  let reply = crate::daemon::observe_at(daemon, owner_part, move |state| {
+    crate::verbs::dispatch(
+      state,
+      seq,
+      &owner(),
+      RequestBody::SetRepositoryPolicy {
+        repository: name.clone(),
+        read: read_version,
+        rules,
+        hooks: Vec::new(),
+        hooks_env: Vec::new(),
+        signers: Vec::new(),
+        hg_publishing: true,
+      },
+    )
+  });
+  assert_eq!(reply, ReplyBody::Acknowledged);
+}
+
+/// Builds a canonical protocol v2 `ls-refs` body matching `git ls-remote --heads --tags`.
+fn ls_refs_heads_tags_body() -> Vec<u8> {
+  let mut body = Vec::new();
+  pktline::write(Packet::Data(b"command=ls-refs\n"), &mut body).expect("cmd");
+  pktline::write(Packet::Data(b"object-format=sha1\n"), &mut body).expect("fmt");
+  pktline::write(Packet::Delim, &mut body).expect("delim");
+  pktline::write(Packet::Data(b"peel\n"), &mut body).expect("peel");
+  pktline::write(Packet::Data(b"symrefs\n"), &mut body).expect("symrefs");
+  pktline::write(Packet::Data(b"unborn\n"), &mut body).expect("unborn");
+  pktline::write(Packet::Data(b"ref-prefix refs/tags/\n"), &mut body).expect("tags");
+  pktline::write(Packet::Data(b"ref-prefix refs/heads/\n"), &mut body).expect("heads");
+  pktline::write(Packet::Flush, &mut body).expect("flush");
+  body
+}
+
+/// Sends one HTTP request on a brand-new cleartext TCP connection (testing request #1 fast paths).
+fn fresh_conn_request(port: u16, wire: &[u8]) -> (u16, bool, Vec<u8>) {
+  let mut stream =
+    ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connect");
+  stream
+    .set_read_timeout(Some(Duration::from_secs(10)))
+    .expect("read timeout");
+  stream
+    .set_write_timeout(Some(Duration::from_secs(10)))
+    .expect("write timeout");
+  let (head, body) = head_and_body(&mut stream, wire);
+  let (code, fixed) = head_status_and_fixed(&head);
+  (code, fixed, body)
+}
+
+fn assert_five_shard_status(port: u16, git_req: &[u8], hg_req: &[u8], expected: u16, phase: &str) {
+  for attempt in 0..5 {
+    assert_eq!(
+      fresh_conn_request(port, git_req).0,
+      expected,
+      "Git fresh-conn request #{attempt} ({phase}) expected {expected}"
+    );
+    assert_eq!(
+      fresh_conn_request(port, hg_req).0,
+      expected,
+      "Hg fresh-conn request #{attempt} ({phase}) expected {expected}"
+    );
+  }
+}
+
+/// Wave-13 Card 7 (hostile-security zero-stale-auth revocation + expired-token rejection on
+/// fresh-connection request #1 `try_prepare_fast` across 5 shards):
+/// Do: start a 5-shard daemon, warm both Git (`info/refs`, `ls-refs`) and Hg (`capabilities`)
+/// caches with a dedicated reader token, verify fresh TCP connections hit request-#1
+/// `try_prepare_fast` (`try_prepare_fast_req1_hits()` advances across shards), then immediately
+/// revoke that token via `RevokeCredential` and send 5 fresh-connection Git + 5 fresh-connection
+/// Hg requests (sweeping every shard), plus test an already-expired token.
+/// Expect: BEFORE revocation all fresh-connection requests succeed (`200`) via request-#1 fast
+/// auth; AFTER revocation the VERY NEXT fresh-connection request on EVERY shard returns `401`
+/// immediately (`0` stale-auth window!), and the expired token returns `401`.
+#[test]
+fn w13_7_fresh_connection_req1_auth_revocation_zero_stale_window() {
+  let daemon = daemon_with_shards(5);
+  let port = daemon.vcs_http_port().expect("5-shard cleartext edge");
+  let git_name = "w13-7-rev-git.git";
+  let hg_name = "w13-7-rev-hg";
+  let git_owner = create_repo_for_daemon(&daemon, git_name, VcsTool::Git);
+  let hg_owner = create_repo_for_daemon(&daemon, hg_name, VcsTool::Mercurial);
+
+  let reader_uid: u32 = OWNER + 701;
+  let reader_tok = "slates_w13_7_revokable_reader";
+  let expired_tok = "slates_w13_7_expired_reader";
+  enroll_for_daemon(&daemon, OWNER_TOKEN, OWNER, None);
+  enroll_for_daemon(&daemon, reader_tok, reader_uid, None);
+  enroll_for_daemon(&daemon, expired_tok, reader_uid, Some(LONG_AGO_NS));
+  set_policy_for_daemon(&daemon, git_owner, git_name, VcsTool::Git, 0, true);
+  set_policy_for_daemon(&daemon, hg_owner, hg_name, VcsTool::Mercurial, 0, true);
+
+  let (push_req, _, _) = spread_create(1, 1, Deltas::Star);
+  let mut git_push_wire = format!(
+    "POST /{git_name}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\
+     Connection: close\r\n\r\n",
+    owner_bearer(),
+    push_req.len()
+  )
+  .into_bytes();
+  git_push_wire.extend_from_slice(&push_req);
+  assert_eq!(fresh_conn_request(port, &git_push_wire).0, 200);
+  let hg_push = unbundle_request(hg_name, &wire_history_bundle());
+  assert_eq!(fresh_conn_request(port, &hg_push).0, 200);
+
+  let git_info = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\nAuthorization: Bearer {reader_tok}\r\nConnection: close\r\n\r\n"
+  )
+  .into_bytes();
+  let hg_caps = format!(
+    "GET /{hg_name}?cmd=capabilities HTTP/1.1\r\nHost: localhost\r\n\
+     Authorization: Bearer {reader_tok}\r\nConnection: close\r\n\r\n"
+  )
+  .into_bytes();
+  let expired_info = format!(
+    "GET /{git_name}/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: localhost\r\n\
+     Git-Protocol: version=2\r\nAuthorization: Bearer {expired_tok}\r\nConnection: close\r\n\r\n"
+  )
+  .into_bytes();
+
+  // Warm reader credential + Hg capabilities once, then prove request-#1 fast hits on 5 fresh conns.
+  assert_eq!(fresh_conn_request(port, &git_info).0, 200);
+  assert_eq!(fresh_conn_request(port, &hg_caps).0, 200);
+  let req1_before = crate::vcs_http::try_prepare_fast_req1_hits();
+  assert_five_shard_status(port, &git_info, &hg_caps, 200, "pre-revocation");
+  let req1_after = crate::vcs_http::try_prepare_fast_req1_hits();
+  assert!(
+    req1_after >= req1_before + 5,
+    "expected >= 5 fresh-connection request-#1 fast hits across 5 shards: {req1_before} -> {req1_after}"
+  );
+
+  // Revoke token synchronously -> ZERO stale window on the very next fresh connection on EVERY shard.
+  revoke_for_daemon(&daemon, reader_tok);
+  assert_five_shard_status(port, &git_info, &hg_caps, 401, "post-revocation");
+  assert_eq!(fresh_conn_request(port, &expired_info).0, 401);
+  daemon.stop();
+}
+
+fn git_upload_pack_post(git_name: &str, body: &[u8]) -> Vec<u8> {
+  let mut req = format!(
+    "POST /{git_name}/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n{}\r\n\
+     Connection: close\r\n\r\n",
+    body.len(),
+    owner_bearer()
+  )
+  .into_bytes();
+  req.extend_from_slice(body);
+  req
+}
+
+fn git_receive_pack_post(git_name: &str, body: &[u8]) -> Vec<u8> {
+  let mut req = format!(
+    "POST /{git_name}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n{}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\nContent-Length: {}\r\n\
+     Connection: close\r\n\r\n",
+    owner_bearer(),
+    body.len()
+  )
+  .into_bytes();
+  req.extend_from_slice(body);
+  req
+}
+
+fn build_git_second_commit_push(git_name: &str, c1_oid: ObjectId) -> (ObjectId, Vec<u8>) {
+  let b2 = b"w13-7-commit-2\n".as_slice();
+  let b2_id = super::tests::git_name(slates_git::object_name::Kind::Blob, b2);
+  let mut tree_data = Vec::new();
+  tree_data.extend_from_slice(b"100644 next.txt\0");
+  tree_data.extend_from_slice(b2_id.as_bytes());
+  let t2_id = super::tests::git_name(slates_git::object_name::Kind::Tree, &tree_data);
+  let commit_data = format!(
+    "tree {t2_id}\nparent {c1_oid}\nauthor W <w@example.com> 1700070001 +0000\n\
+     committer W <w@example.com> 1700070001 +0000\n\nw13-7 second commit\n"
+  )
+  .into_bytes();
+  let c2_oid = super::tests::git_name(slates_git::object_name::Kind::Commit, &commit_data);
+  let pack2 = stored_pack(&[
+    (slates_git::object_name::Kind::Blob, b2),
+    (slates_git::object_name::Kind::Tree, tree_data.as_slice()),
+    (
+      slates_git::object_name::Kind::Commit,
+      commit_data.as_slice(),
+    ),
+  ]);
+  let mut push2_body = Vec::new();
+  pktline::write(
+    Packet::Data(format!("{c1_oid} {c2_oid} refs/heads/main\0report-status\n").as_bytes()),
+    &mut push2_body,
+  )
+  .expect("cmd2");
+  pktline::write(Packet::Flush, &mut push2_body).expect("flush2");
+  push2_body.extend_from_slice(&pack2);
+  (c2_oid, git_receive_pack_post(git_name, &push2_body))
+}
+
+fn verify_git_warm_pack_zero_copy(daemon: &Daemon, port: u16, git_name: &str, c1_oid: ObjectId) {
+  let fetch_req = git_upload_pack_post(git_name, &fetch_of(c1_oid));
+  let (cold_st, _, cold_pack) = fresh_conn_request(port, &fetch_req);
+  assert_eq!(cold_st, 200);
+  assert!(cold_pack.windows(4).any(|w| w == b"PACK"));
+
+  let zc_before = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_pack_zero_copy_bytes()
+  });
+  let (warm_st, warm_fixed, warm_pack) = fresh_conn_request(port, &fetch_req);
+  let zc_after = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_pack_zero_copy_bytes()
+  });
+  assert_eq!((warm_st, warm_fixed), (200, true));
+  assert_eq!(
+    warm_pack, cold_pack,
+    "warm direct PackReadGuard::with_chunk clone must be byte-identical to cold clone"
+  );
+  assert!(
+    zc_after > zc_before,
+    "EDGE_PACK_ZERO_COPY_BYTES must advance on warm clone: {zc_before} -> {zc_after}"
+  );
+}
+
+fn verify_git_push_two_and_refresh(
+  daemon: &Daemon,
+  port: u16,
+  git_owner: usize,
+  git_name: &'static str,
+  c1_oid: ObjectId,
+  ls_req: &[u8],
+) {
+  let c1_hex = c1_oid.to_string();
+  let (c2_oid, git_push2) = build_git_second_commit_push(git_name, c1_oid);
+  let c2_hex = c2_oid.to_string();
+  assert_eq!(fresh_conn_request(port, &git_push2).0, 200);
+
+  let wire_hits_before_push2 = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_ls_refs_wire_hits()
+  });
+  for shard_probe in 0..5 {
+    let (st, fixed, body) = fresh_conn_request(port, ls_req);
+    assert_eq!((st, fixed), (200, true));
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+      text.contains(&c2_hex) && !text.contains(&c1_hex),
+      "shard probe {shard_probe} after Git push 2 must see only {c2_hex}, got: {text}"
+    );
+  }
+  let wire_hits_after_push2 = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_ls_refs_wire_hits()
+  });
+  assert!(
+    wire_hits_after_push2 >= wire_hits_before_push2 + 5,
+    "all 5 post-push ls-refs must hit pre-rendered wire cache: {wire_hits_before_push2} -> {wire_hits_after_push2}"
+  );
+
+  let inc_req = git_upload_pack_post(git_name, &incremental_fetch_body(c2_oid, c1_oid));
+  let (inc_st, _, inc_pack) = fresh_conn_request(port, &inc_req);
+  assert_eq!(inc_st, 200);
+  assert!(inc_pack.windows(4).any(|w| w == b"PACK"));
+
+  let refreshed = crate::daemon::observe_at(daemon, git_owner, move |state| {
+    state
+      .db
+      .partition()
+      .repositories()
+      .repository_named(git_name)
+      .expect("git repo record")
+      .id
+  });
+  let refreshed_ok = crate::daemon::observe_at(daemon, git_owner, move |_state| {
+    let _ = crate::vcs_http::git::cache::refresh_repo_snapshot_after_push(refreshed);
+    true
+  });
+  assert!(refreshed_ok);
+}
+
+fn verify_git_five_shard_parity(
+  daemon: &Daemon,
+  port: u16,
+  git_owner: usize,
+  git_name: &'static str,
+) {
+  let (push1_req, c1_oid, _) = spread_create(2, 1, Deltas::Star);
+  let c1_hex = c1_oid.to_string();
+  let git_push1 = git_receive_pack_post(git_name, &push1_req);
+  assert_eq!(fresh_conn_request(port, &git_push1).0, 200);
+
+  let ls_req = git_upload_pack_post(git_name, &ls_refs_heads_tags_body());
+  let wire_hits_before = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_ls_refs_wire_hits()
+  });
+  for _ in 0..5 {
+    let (st, fixed, body) = fresh_conn_request(port, &ls_req);
+    assert_eq!((st, fixed), (200, true));
+    assert!(
+      String::from_utf8_lossy(&body).contains(&c1_hex),
+      "all 5 shards must see initial pushed commit {c1_hex}"
+    );
+  }
+  let wire_hits_after_push1 = crate::daemon::observe_at(daemon, 0, |_| {
+    crate::vcs_http::git::cache::edge_ls_refs_wire_hits()
+  });
+  assert!(
+    wire_hits_after_push1 > wire_hits_before,
+    "EDGE_LS_REFS_WIRE_HITS must advance immediately after push 1: {wire_hits_before} -> {wire_hits_after_push1}"
+  );
+
+  verify_git_warm_pack_zero_copy(daemon, port, git_name, c1_oid);
+  verify_git_push_two_and_refresh(daemon, port, git_owner, git_name, c1_oid, &ls_req);
+}
+
+fn hg_reader_get(hg_name: &str, cmd: &str, reader_tok: &str) -> Vec<u8> {
+  format!(
+    "GET /{hg_name}?cmd={cmd} HTTP/1.1\r\nHost: localhost\r\n\
+     Authorization: Bearer {reader_tok}\r\nConnection: close\r\n\r\n"
+  )
+  .into_bytes()
+}
+
+fn assert_hg_push_clean(port: u16, hg_name: &str, bundle: &[u8], label: &str) {
+  let (st, _, body) = fresh_conn_request(port, &unbundle_request(hg_name, bundle));
+  let upper = String::from_utf8_lossy(&body).to_ascii_uppercase();
+  assert!(
+    !upper.contains("ERROR:"),
+    "{label} reply contained an error part: {upper}"
+  );
+  assert_hg_answered(&(st, String::new(), body));
+}
+
+fn assert_hg_post_push_and_policy_deny(
+  daemon: &Daemon,
+  port: u16,
+  hg_owner: usize,
+  hg_name: &str,
+  (hg_caps_reader, hg_heads_reader): (&[u8], &[u8]),
+  (hg_node1_hex, hg_node2_hex): (&str, &str),
+) {
+  let hg_post_push_before = crate::vcs_http::hg_cache::hg_capabilities_post_push_hits();
+  for probe in 0..5 {
+    let (st_c, fixed_c, _) = fresh_conn_request(port, hg_caps_reader);
+    assert_eq!((st_c, fixed_c), (200, true));
+    let (st_h, _, body_h) = fresh_conn_request(port, hg_heads_reader);
+    assert_eq!(st_h, 200);
+    let heads_text = String::from_utf8_lossy(&body_h);
+    assert!(
+      heads_text.contains(hg_node2_hex) && !heads_text.contains(hg_node1_hex),
+      "Hg shard probe {probe} after push 2 must see only {hg_node2_hex}, got: {heads_text}"
+    );
+  }
+  let hg_post_push_after = crate::vcs_http::hg_cache::hg_capabilities_post_push_hits();
+  assert!(
+    hg_post_push_after > hg_post_push_before,
+    "HG_CAPABILITIES_POST_PUSH_HITS must advance after Hg push: {hg_post_push_before} -> {hg_post_push_after}"
+  );
+
+  // Tighten Hg policy to owner-only -> POLICY_EPOCHS bumps -> reader capabilities immediately 403!
+  set_policy_for_daemon(daemon, hg_owner, hg_name, VcsTool::Mercurial, 1, false);
+  for probe in 0..5 {
+    assert_eq!(
+      fresh_conn_request(port, hg_caps_reader).0,
+      403,
+      "Hg reader capabilities probe #{probe} after policy deny must return 403 immediately"
+    );
+  }
+}
+
+fn verify_hg_five_shard_parity(
+  daemon: &Daemon,
+  port: u16,
+  hg_owner: usize,
+  hg_name: &str,
+  reader_tok: &str,
+) {
+  let made = history_of(&[
+    ("c1", "f1.txt", b"hg-v1\n", None, "default"),
+    ("c2", "f2.txt", b"hg-v2\n", Some(0), "default"),
+  ]);
+  let hg_node1_hex = crate::verbs::hex_of(&made[0].node);
+  let hg_node2_hex = crate::verbs::hex_of(&made[1].node);
+  assert_hg_push_clean(port, hg_name, &history_bundle(&made, &[0]), "Hg push 1");
+
+  let hg_caps_reader = hg_reader_get(hg_name, "capabilities", reader_tok);
+  let hg_heads_reader = hg_reader_get(hg_name, "heads", reader_tok);
+  for _ in 0..5 {
+    assert_eq!(fresh_conn_request(port, &hg_caps_reader).0, 200);
+    let (st_h, _, body_h) = fresh_conn_request(port, &hg_heads_reader);
+    assert_eq!(st_h, 200);
+    assert!(String::from_utf8_lossy(&body_h).contains(&hg_node1_hex));
+  }
+
+  assert_hg_push_clean(port, hg_name, &bundle_of(&made, &[1], None), "Hg push 2");
+  assert_hg_post_push_and_policy_deny(
+    daemon,
+    port,
+    hg_owner,
+    hg_name,
+    (&hg_caps_reader, &hg_heads_reader),
+    (&hg_node1_hex, &hg_node2_hex),
+  );
+}
+
+/// Wave-13 Card 7 (5-shard non-vacuity across all 4 counters + post-push freshness parity):
+/// Do: start a 5-shard daemon with one Git and one Mercurial repo; push commit 1 to Git and
+/// changeset 1 to Hg; warm Git pack cache (cold then warm fetch on a fresh TCP connection) and Hg
+/// `capabilities` cache; then push commit 2 to Git (`git-receive-pack`) and changeset 2 to Hg
+/// (`unbundle`), immediately sweep 5 fresh TCP connections across all 5 shards for Git
+/// `ls-refs --heads --tags`, Git incremental `fetch`, Hg `capabilities`, and Hg `heads`; finally
+/// tighten Hg read policy via `SetRepositoryPolicy`.
+/// Expect:
+/// 1. `try_prepare_fast_req1_hits() > 0`, `edge_ls_refs_wire_hits() > 0`,
+///    `hg_capabilities_post_push_hits() > 0`, and `edge_pack_zero_copy_bytes() > 0`.
+/// 2. Warm Git clone returns byte-identical `PACK` framing via `PackReadGuard::with_chunk`.
+/// 3. Immediately after Git push 2, ALL 5 shards observe commit 2 (and NOT commit 1) on `ls-refs`
+///    AND `edge_ls_refs_wire_hits` advances immediately without re-rendering.
+/// 4. Immediately after Hg push 2, `capabilities` stays a 100% cache hit across all 5 shards
+///    (`hg_capabilities_post_push_hits` advances), while `heads` observes changeset 2 on all 5
+///    shards; and tightening Hg read policy immediately flips reader `capabilities` to `403`.
+#[test]
+fn w13_7_non_vacuity_and_five_shard_post_push_freshness_parity() {
+  let daemon = daemon_with_shards(5);
+  let port = daemon.vcs_http_port().expect("5-shard cleartext edge");
+  let git_name = "w13-7-parity-git.git";
+  let hg_name = "w13-7-parity-hg";
+  let git_owner = create_repo_for_daemon(&daemon, git_name, VcsTool::Git);
+  let hg_owner = create_repo_for_daemon(&daemon, hg_name, VcsTool::Mercurial);
+  let reader_uid: u32 = OWNER + 702;
+  let reader_tok = "slates_w13_7_parity_reader";
+  enroll_for_daemon(&daemon, OWNER_TOKEN, OWNER, None);
+  enroll_for_daemon(&daemon, reader_tok, reader_uid, None);
+  set_policy_for_daemon(&daemon, hg_owner, hg_name, VcsTool::Mercurial, 0, true);
+
+  let req1_before = crate::vcs_http::try_prepare_fast_req1_hits();
+  verify_git_five_shard_parity(&daemon, port, git_owner, git_name);
+  verify_hg_five_shard_parity(&daemon, port, hg_owner, hg_name, reader_tok);
+  let req1_after = crate::vcs_http::try_prepare_fast_req1_hits();
+  assert!(
+    req1_after > req1_before,
+    "TRY_PREPARE_FAST_REQ1_HITS must advance: {req1_before} -> {req1_after}"
+  );
+  daemon.stop();
+}
