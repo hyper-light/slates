@@ -13,18 +13,19 @@
 //! per-store `seal` key, coalesced block-aligned physical extents (`VerifiedExtent`), exact span
 //! output mappings (`ExtentCopy`), and every expected [`PIECE_BYTES`] keyed BLAKE3 `B`-row digest
 //! (or single-piece plain BLAKE3 identity) in one bounded metadata pass (`< 0.25 ms` on
-//! `StoreOwner`), returning a self-contained [`VerifiedReadPlan`] alongside a strictly read-only
-//! [`ImmutableLogReader`] duplicated from `LOG_FILE`'s open descriptor (`DeviceFile::try_clone`:
-//! `dup` on Unix, `DuplicateHandle` on Windows; zero `unsafe`, zero `Arc`/`Mutex`, zero writes,
-//! 100% R1/R2).
+//! `StoreOwner`), returning a self-contained [`VerifiedReadPlan`] alongside a Rust API-enforced
+//! read-only [`ImmutableLogReader`] cloned from `LOG_FILE`'s open descriptor
+//! (`DeviceFile::try_clone`: `dup` on Unix, `DuplicateHandle` on Windows; zero `unsafe`, zero
+//! `Arc`/`Mutex`, exposing no write/truncate/flush methods, 100% R1/R2).
 //!
 //! Workers then invoke [`read_and_verify_extent`] concurrently with zero shared mutable state:
 //! one coalesced positional read (`pread` on Unix, `seek_read` on Windows) into a caller-provided
 //! budget-admitted buffer, verifying every aligned [`PIECE_BYTES`] block against
 //! [`crate::store::keyed_block_tag`] (exact bit-for-bit R4 parity with
 //! `verify_aligned_blocks_scan`) and optionally computing fused plain BLAKE3 window digests in the
-//! same L1-hot per-block pass.
+//! same L1-hot per-block pass (strictly on tight, window-aligned extents).
 
+use core::fmt;
 use core::ops::Range;
 
 use hyper_block::block::BlockFile;
@@ -53,11 +54,13 @@ impl<F: BlockFile> ExtentRead for F {
   }
 }
 
-/// Strictly read-only positional handle to [`crate::store::LOG_FILE`] for parallel verified extent
-/// reads across helper threads (R1, R2, zero `unsafe`).
+/// Rust API-enforced read-only positional handle to [`crate::store::LOG_FILE`] for parallel
+/// verified extent reads across helper threads (R1, R2, zero `unsafe`).
 ///
-/// Wraps a duplicated [`DeviceFile`] descriptor (`dup` on Unix, `DuplicateHandle` on Windows) and
-/// exposes no write, truncate, or flush methods. Cloning is bounded to active helper slices and
+/// Wraps a duplicated OS descriptor cloned from `LOG_FILE`'s open [`DeviceFile`] (`dup` on Unix,
+/// `DuplicateHandle` on Windows — retaining the underlying open file description's OS access mode
+/// rather than reopening `O_RDONLY`) and enforces read-only use at the Rust API boundary by
+/// exposing no write, truncate, or flush methods. Cloning is bounded to active helper slices and
 /// every clone closes its descriptor immediately on drop.
 #[derive(Debug)]
 pub struct ImmutableLogReader {
@@ -65,7 +68,7 @@ pub struct ImmutableLogReader {
 }
 
 impl ImmutableLogReader {
-  /// Duplicates an open [`DeviceFile`] into a strictly read-only positional handle.
+  /// Duplicates an open [`DeviceFile`] into a Rust API-enforced read-only positional handle.
   pub(crate) fn from_device(file: &DeviceFile) -> Result<Self, StoreError> {
     let cloned = file
       .try_clone()
@@ -189,7 +192,9 @@ pub struct InlineSpan {
 /// Self-contained immutable read plan produced by [`crate::store::Store::plan_verified_spans`]
 /// (`< 0.25 ms` on `StoreOwner`) so `BulkPool` helpers can execute coalesced `pread`s and keyed
 /// BLAKE3 verification in parallel without touching `Store` or `rows`.
-#[derive(Debug)]
+///
+/// `Debug` redacts `seal` (matching [`crate::log::Seal`]) so raw per-store seal keys never appear
+/// in logs or panic output.
 pub struct VerifiedReadPlan {
   /// Snapshot of `ChangesetLog::durable_end()` at planning time: every byte below `durable_end`
   /// is strictly immutable while the store remains open.
@@ -205,9 +210,32 @@ pub struct VerifiedReadPlan {
   pub span_ranges: Vec<Range<u32>>,
   /// Total requested output bytes across all input spans (`sum(place.len)`).
   pub total_bytes: usize,
-  /// Cloned read-only handle to [`crate::store::LOG_FILE`] when `extents` is non-empty (`None`
-  /// when zero disk reads are needed, cloning zero FDs).
+  /// Cloned API-enforced read-only handle to [`crate::store::LOG_FILE`] when `extents` is
+  /// non-empty (`None` when zero disk reads are needed, cloning zero FDs).
   pub reader: Option<ImmutableLogReader>,
+}
+
+/// Redacted placeholder for secret seal bytes in `Debug` output.
+struct RedactedSeal;
+
+impl fmt::Debug for RedactedSeal {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("[redacted]")
+  }
+}
+
+impl fmt::Debug for VerifiedReadPlan {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("VerifiedReadPlan")
+      .field("durable_end", &self.durable_end)
+      .field("seal", &RedactedSeal)
+      .field("extents", &self.extents)
+      .field("inline", &self.inline)
+      .field("span_ranges", &self.span_ranges)
+      .field("total_bytes", &self.total_bytes)
+      .field("reader", &self.reader)
+      .finish()
+  }
 }
 
 /// Streaming plain 256-bit BLAKE3 accumulator over fixed-size windows (`window_bytes`), fed each
@@ -435,16 +463,51 @@ fn verify_keyed_blocks_extent(
   Ok(())
 }
 
+/// Validates that fused plain BLAKE3 window hashing (`window_bytes`) is sound for `extent`:
+/// `window_bytes > 0`, `extent` covers requested bytes tightly with zero alignment slack or gaps
+/// (`extent.is_tight_contiguous()`), `extent.log_offset - extent.payload_offset` is aligned to
+/// `window_bytes`, and either `extent.read_len` is a multiple of `window_bytes` or the extent
+/// reaches `payload_end` (partial tail window).
+pub fn validate_plain_window(
+  extent: &VerifiedExtent,
+  window_bytes: usize,
+) -> Result<(), StoreError> {
+  if window_bytes == 0 || !extent.is_tight_contiguous() {
+    return Err(StoreError::BadRow);
+  }
+  let rel_offset = extent
+    .log_offset
+    .checked_sub(extent.payload_offset)
+    .ok_or(StoreError::BadRow)?;
+  let window_u64 = u64::try_from(window_bytes).map_err(|_| StoreError::BadRow)?;
+  if rel_offset.checked_rem(window_u64).unwrap_or(1) != 0 {
+    return Err(StoreError::BadRow);
+  }
+  let read_u64 = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
+  let extent_end = extent
+    .log_offset
+    .checked_add(read_u64)
+    .ok_or(StoreError::BadRow)?;
+  let payload_end = extent
+    .payload_offset
+    .checked_add(extent.payload_len)
+    .ok_or(StoreError::BadRow)?;
+  if extent_end < payload_end && extent.read_len.checked_rem(window_bytes).unwrap_or(1) != 0 {
+    return Err(StoreError::BadRow);
+  }
+  Ok(())
+}
+
 /// Executes ONE coalesced positional read (`pread` on Unix, `seek_read` on Windows) of `extent`
 /// into caller-provided `out_buf` (which must already be budget-admitted and have length equal to
 /// `extent.read_len`), verifies every byte against `extent.auth` (`SinglePiece` plain BLAKE3 or
 /// per-[`PIECE_BYTES`] keyed BLAKE3 `B` digests), and optionally computes fused plain BLAKE3
 /// window digests (`plain_window = Some((window_bytes, digests_out))`) in the exact same L1-hot
-/// pass.
+/// pass on tight, window-aligned extents.
 ///
 /// # Errors
-/// - [`StoreError::BadRow`] when `out_buf.len() != extent.read_len`, `window_bytes == 0`, or
-///   `extent` metadata fails alignment validation.
+/// - [`StoreError::BadRow`] when `out_buf.len() != extent.read_len`, `plain_window` violates
+///   [`validate_plain_window`], or `extent` metadata fails alignment validation.
 /// - [`StoreError::Log`] with [`LogError::Corrupt`] on any byte flip, preamble/past-`durable_end`
 ///   violation, or block-digest count mismatch (exact parity with `Store::verify_aligned_blocks`).
 /// - [`StoreError::Log`] on underlying I/O or short-read errors.
@@ -455,8 +518,12 @@ pub fn read_and_verify_extent<R: ExtentRead>(
   durable_end: u64,
   extent: &VerifiedExtent,
   out_buf: &mut [u8],
-  plain_window: Option<(usize, &mut Vec<Identity>)>,
+  mut plain_window: Option<(usize, &mut Vec<Identity>)>,
 ) -> Result<(), StoreError> {
+  if let Some((window_bytes, digests_out)) = plain_window.as_mut() {
+    digests_out.clear();
+    validate_plain_window(extent, *window_bytes)?;
+  }
   validate_extent_bounds(durable_end, extent, out_buf.len())?;
   reader.read_exact_at(out_buf, extent.log_offset)?;
   match &extent.auth {
@@ -747,5 +814,163 @@ mod tests {
     let err =
       read_and_verify_extent(&sim, &seal, durable_end, &shifted_block, &mut buf, None).unwrap_err();
     assert!(matches!(err, StoreError::BadRow));
+  }
+
+  /// W13-1 R1 Blocker 1 (red-first): Do: pass a non-tight single-piece extent (`offset: 100,
+  /// len: 500` on a `1000 B` payload) and misaligned multi-block extents to
+  /// `read_and_verify_extent` with `plain_window = Some(...)`.
+  /// Expect: `Err(StoreError::BadRow)` before trusting or hashing slack/misaligned bytes.
+  #[test]
+  fn r1_b1_plain_window_rejects_non_tight_and_misaligned_extents() {
+    let seal = [0x44u8; SEAL_BYTES];
+    let payload_offset = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap() + 64;
+    let payload = make_pattern(1_000, 19);
+    let identity = *blake3::hash(&payload).as_bytes();
+    let (sim, durable_end) = build_sim_log(payload_offset, &payload);
+
+    let non_tight = VerifiedExtent {
+      payload_offset,
+      payload_len: 1_000,
+      log_offset: payload_offset,
+      read_len: 1_000,
+      auth: ExtentAuth::SinglePiece { identity },
+      copies: vec![ExtentCopy {
+        span_index: 0,
+        extent_offset: 100,
+        flat_offset: 0,
+        len: 500,
+      }],
+    };
+    assert!(!non_tight.is_tight_contiguous());
+    let mut buf = vec![0u8; 1_000];
+    let mut digests = Vec::new();
+    let err = read_and_verify_extent(
+      &sim,
+      &seal,
+      durable_end,
+      &non_tight,
+      &mut buf,
+      Some((500, &mut digests)),
+    )
+    .unwrap_err();
+    assert!(
+      matches!(err, StoreError::BadRow),
+      "non-tight plain_window must return BadRow, got {err:?}"
+    );
+    assert!(digests.is_empty());
+
+    // Multi-block payload: extent starting at block 1 (64 KiB) is not aligned to 256 KiB window,
+    // and a non-tail 192 KiB extent is not a multiple of 256 KiB window.
+    let big_len = PIECE_BYTES * 8;
+    let big = make_pattern(big_len, 23);
+    let (big_sim, big_end) = build_sim_log(payload_offset, &big);
+    let all_digests: Vec<BlockDigest> = big
+      .chunks(PIECE_BYTES)
+      .enumerate()
+      .map(|(idx, chunk)| {
+        keyed_block_tag(
+          &seal,
+          payload_offset,
+          u64::try_from(big_len).unwrap(),
+          u64::try_from(idx).unwrap(),
+          chunk,
+        )
+      })
+      .collect();
+
+    let misaligned_start = VerifiedExtent {
+      payload_offset,
+      payload_len: u64::try_from(big_len).unwrap(),
+      log_offset: payload_offset + u64::try_from(PIECE_BYTES).unwrap(),
+      read_len: PIECE_BYTES * 4,
+      auth: ExtentAuth::KeyedBlocks {
+        first_block: 1,
+        digests: all_digests[1..5].to_vec(),
+      },
+      copies: vec![ExtentCopy {
+        span_index: 0,
+        extent_offset: 0,
+        flat_offset: 0,
+        len: PIECE_BYTES * 4,
+      }],
+    };
+    let mut big_buf = vec![0u8; PIECE_BYTES * 4];
+    let err = read_and_verify_extent(
+      &big_sim,
+      &seal,
+      big_end,
+      &misaligned_start,
+      &mut big_buf,
+      Some((PIECE_BYTES * 4, &mut digests)),
+    )
+    .unwrap_err();
+    assert!(
+      matches!(err, StoreError::BadRow),
+      "misaligned plain_window start must return BadRow, got {err:?}"
+    );
+
+    let misaligned_len = VerifiedExtent {
+      payload_offset,
+      payload_len: u64::try_from(big_len).unwrap(),
+      log_offset: payload_offset,
+      read_len: PIECE_BYTES * 3,
+      auth: ExtentAuth::KeyedBlocks {
+        first_block: 0,
+        digests: all_digests[0..3].to_vec(),
+      },
+      copies: vec![ExtentCopy {
+        span_index: 0,
+        extent_offset: 0,
+        flat_offset: 0,
+        len: PIECE_BYTES * 3,
+      }],
+    };
+    let mut mid_buf = vec![0u8; PIECE_BYTES * 3];
+    let err = read_and_verify_extent(
+      &big_sim,
+      &seal,
+      big_end,
+      &misaligned_len,
+      &mut mid_buf,
+      Some((PIECE_BYTES * 4, &mut digests)),
+    )
+    .unwrap_err();
+    assert!(
+      matches!(err, StoreError::BadRow),
+      "non-tail extent length misaligned to plain_window must return BadRow, got {err:?}"
+    );
+  }
+
+  /// W13-1 R1 Blocker 2 (red-first): Do: format `VerifiedReadPlan` via `Debug` with a distinctive
+  /// 32-byte `seal`.
+  /// Expect: output contains `"[redacted]"` and never exposes any formatted raw `seal` bytes.
+  #[test]
+  fn r1_b2_verified_read_plan_debug_redacts_seal() {
+    let mut seal = [0u8; SEAL_BYTES];
+    for (idx, byte) in seal.iter_mut().enumerate() {
+      *byte = u8::try_from(173 + idx).unwrap();
+    }
+    let plan = VerifiedReadPlan {
+      durable_end: 4_096,
+      seal,
+      extents: Vec::new(),
+      inline: Vec::new(),
+      span_ranges: Vec::new(),
+      total_bytes: 0,
+      reader: None,
+    };
+    let formatted = format!("{plan:?}");
+    assert!(
+      formatted.contains("[redacted]"),
+      "VerifiedReadPlan Debug must redact seal, got: {formatted}"
+    );
+    assert!(
+      !formatted.contains("173, 174, 175"),
+      "VerifiedReadPlan Debug leaked raw seal bytes: {formatted}"
+    );
+    assert!(
+      !formatted.contains(&format!("{seal:?}")),
+      "VerifiedReadPlan Debug leaked full raw seal array: {formatted}"
+    );
   }
 }

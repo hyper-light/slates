@@ -1722,8 +1722,8 @@ impl Store {
     Ok(Some((offset, len)))
   }
 
-  /// Returns a duplicated strictly read-only positional handle to [`LOG_FILE`] for parallel
-  /// verified extent reads (`crate::verify::read_and_verify_extent`). Bytes below
+  /// Returns a duplicated Rust API-enforced read-only positional handle to [`LOG_FILE`] for
+  /// parallel verified extent reads (`crate::verify::read_and_verify_extent`). Bytes below
   /// [`Store::durable_end`] are immutable while this `Store` remains open.
   pub fn log_reader(&self) -> Result<ImmutableLogReader, StoreError> {
     ImmutableLogReader::from_device(self.log.file())
@@ -1784,10 +1784,15 @@ impl Store {
         let bytes = slice_staged_place(staged, first)?;
         let flat_offset = span_flat_start(&span_ranges, at)?;
         if !bytes.is_empty() {
+          let mut copy = Vec::new();
+          copy
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| StoreError::Sizing("staged inline span past memory"))?;
+          copy.extend_from_slice(bytes);
           inline.push(InlineSpan {
             span_index: at,
             flat_offset,
-            bytes: bytes.to_vec(),
+            bytes: copy,
           });
         }
         at = at.saturating_add(1);

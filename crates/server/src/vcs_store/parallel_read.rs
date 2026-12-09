@@ -7,23 +7,28 @@
 //! 153 MiB, plus `~38 ms` for Git's second single-core plain BLAKE3 pass).
 //!
 //! **How it works.**
-//! 1. Calls [`StoreHandle::plan_verified_spans`] once on `StoreOwner` (`< 0.25 ms`, zero payload
-//!    disk reads or hashing) to obtain an immutable [`VerifiedReadPlan`] plus a strictly read-only
-//!    [`ImmutableLogReader`] (R1, R2, zero `unsafe`).
-//! 2. Partitions extents into at most `max(1, bulk_pool::worker_count())` contiguous byte-balanced
-//!    worker tasks (cloning `ImmutableLogReader` at most `worker_count() - 1` times and dropping
-//!    every clone immediately when the batch finishes — bounded transient FDs, zero leaks).
-//! 3. Computes worst-case peak RAM (`retained_bytes + worker_scratch_bytes + digest_bytes`) and
-//!    reserves it from [`ParallelReadBudget`] (`ShardBudget` with cancellation-safe RAII drop
-//!    guard, or explicit caller cap) **before** cloning extra FDs or allocating any output slabs.
+//! 1. Calls [`StoreHandle::plan_verified_spans`] (or [`StoreHandle::plan_payload_span`]) once on
+//!    `StoreOwner` (`< 0.25 ms`, zero payload disk reads or hashing) to obtain an immutable
+//!    [`VerifiedReadPlan`] plus an API-enforced read-only [`ImmutableLogReader`] (R1, R2, zero
+//!    `unsafe`).
+//! 2. Acquires bounded daemon-wide transient cloned-FD permits (`derived_parallel_fd_budget`,
+//!    degrading smoothly down to 1 FD = `base_reader` under heavy concurrency, zero `EMFILE`) and
+//!    partitions extents into contiguous byte-balanced worker buckets — each bucket allocates ONE
+//!    contiguous output buffer (`<= worker_count` allocations instead of per-extent `mmap`/`munmap`
+//!    churn under macOS `vm_map`).
+//! 3. Computes worst-case peak RAM (`retained_bytes + exact_worker_scratch + digest_bytes`) and
+//!    reserves it from [`ParallelReadBudget`] (`ShardBudget` with cancellation-safe settled-helper
+//!    release deferral, or explicit caller cap) **before** cloning extra FDs or allocating slabs.
 //! 4. Executes [`read_and_verify_extent`] concurrently across all parked `BulkPool` helpers via
-//!    [`crate::bulk_pool::run_batch_with_state`], automatically degrading to A-783 paced inline
-//!    execution when `workers == 0` or TLS is absent (R8 single unified path), returning verified
-//!    slabs (and optional fused L1-hot plain BLAKE3 window digests) in deterministic input order.
+//!    [`crate::bulk_pool::run_batch_with_state`] with cooperative generational cancel checks before
+//!    every allocation and `pread`, automatically degrading to A-783 paced inline execution when
+//!    `workers == 0` or TLS is absent (R8 single unified path), and returns a [`VerifiedBatch`]
+//!    carrying its live `ShardBudget` guard until dropped.
 
+use core::cell::RefCell;
 use core::fmt;
 use core::ops::{Deref, Range};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::ThreadId;
 
 use slates_machine::{Derived, derived};
@@ -34,11 +39,11 @@ use slates_store::store::{PIECE_BYTES, StoreError};
 use slates_store::texts::{FlatChunks, Place};
 use slates_store::verify::{
   ExtentCopy, ImmutableLogReader, InlineSpan, VerifiedExtent, VerifiedReadPlan,
-  read_and_verify_extent,
+  read_and_verify_extent, validate_plain_window,
 };
 
-/// Cache-line-padded atomic counter (`#[repr(align(128))]`, `AGENTS.md` §3) updated at most once
-/// per parallel read batch (never per block or per item).
+/// Cache-line-padded `u64` atomic counter (`#[repr(align(128))]`, `AGENTS.md` §3) updated at most
+/// once per parallel read batch (never per block or per item).
 #[repr(align(128))]
 pub(crate) struct PaddedAtomicU64(AtomicU64);
 
@@ -56,6 +61,25 @@ impl Deref for PaddedAtomicU64 {
   }
 }
 
+/// Cache-line-padded `usize` atomic counter (`#[repr(align(128))]`, `AGENTS.md` §3) used for
+/// daemon-wide FD permit accounting and cancel-slot cursor rotation.
+#[repr(align(128))]
+pub(crate) struct PaddedAtomicUsize(AtomicUsize);
+
+impl PaddedAtomicUsize {
+  const fn new() -> Self {
+    Self(AtomicUsize::new(0))
+  }
+}
+
+impl Deref for PaddedAtomicUsize {
+  type Target = AtomicUsize;
+
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
 /// Non-vacuity counter: total verified extent bytes read through `parallel_read`.
 pub(crate) static STORE_PARALLEL_EXTENT_BYTES: PaddedAtomicU64 = PaddedAtomicU64::new();
 /// Non-vacuity counter: parallel verified extent batches completed through `parallel_read`.
@@ -63,6 +87,406 @@ pub(crate) static STORE_PARALLEL_EXTENT_BATCHES: PaddedAtomicU64 = PaddedAtomicU
 /// Non-vacuity counter: peak distinct `BulkPool` helper OS threads used in one `parallel_read`
 /// batch.
 pub(crate) static STORE_PARALLEL_HELPERS_MAX: PaddedAtomicU64 = PaddedAtomicU64::new();
+/// Non-vacuity counter: helper tasks that observed mid-await cancellation and aborted early before
+/// reading remaining extents.
+pub(crate) static STORE_PARALLEL_CANCELLED_ABORTS: PaddedAtomicU64 = PaddedAtomicU64::new();
+/// Non-vacuity counter: `read_keyed_payload` calls that fell back piecewise via `StoreHandle::piece`
+/// after meeting `OverBudget` admission refusal.
+pub(crate) static STORE_PARALLEL_BUDGET_FALLBACKS: PaddedAtomicU64 = PaddedAtomicU64::new();
+/// Non-vacuity counter: peak simultaneously held transient cloned `LOG_FILE` FD permits.
+pub(crate) static STORE_PARALLEL_CLONED_FDS_PEAK: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
+/// Daemon-wide count of active transient cloned `LOG_FILE` descriptors held across all concurrent
+/// `parallel_read` batches (strictly bounded by [`derived_parallel_fd_budget`]).
+static ACTIVE_CLONED_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
+/// Shape: upper bound on concurrent live or draining cancelled `parallel_read` batches in one
+/// process (4,096 slots x 128 B = 512 KiB static BSS, untouched pages unmapped; matching
+/// `crate::bulk_pool::MAX_POOL_SLOTS`).
+const MAX_CANCEL_SLOTS: usize = 4096;
+
+/// Format: bit shift placing a cancel slot's 32-bit generation in the upper half of its packed
+/// `AtomicU64` coordination word (even = free, odd = live).
+const CANCEL_GEN_SHIFT: u32 = 32;
+
+/// Format: bit 31 of a cancel slot's word; set when the awaiting batch future drops mid-flight so
+/// active helpers abort before their next allocation or `pread`.
+const CANCELLED_BIT: u64 = 1_u64 << 31;
+
+/// Format: bit 30 of a cancel slot's word; set when a cancelled batch holds no `ShardBudget`
+/// reservation (or during shard thread teardown) so the last exiting helper frees the slot.
+const ORPHANED_BIT: u64 = 1_u64 << 30;
+
+/// Format: low 30 bits of a cancel slot's word counting live [`HelperCancelGuard`] handles.
+const IN_FLIGHT_MASK: u64 = ORPHANED_BIT - 1;
+
+/// Format: highest even generation claimable from the 32-bit generation field.
+const MAX_EVEN_CANCEL_GEN: u64 = 0xFFFF_FFFE;
+
+/// Per-batch generational cancellation and in-flight helper tracker on its own 128-byte cache line
+/// (`AGENTS.md` §3; zero `Arc`, zero `Mutex`, zero `unsafe`).
+#[repr(align(128))]
+struct BatchCancelSlot {
+  /// Packed `(generation << 32) | CANCELLED_BIT | ORPHANED_BIT | in_flight_helpers`.
+  word: AtomicU64,
+}
+
+impl BatchCancelSlot {
+  const fn new() -> Self {
+    Self {
+      word: AtomicU64::new(0),
+    }
+  }
+}
+
+/// Process-wide table of cache-line-aligned generational cancel/in-flight slots for active
+/// `parallel_read` batches (R2: generational handles instead of `Arc`).
+static CANCEL_SLOTS: [BatchCancelSlot; MAX_CANCEL_SLOTS] =
+  [const { BatchCancelSlot::new() }; MAX_CANCEL_SLOTS];
+
+/// Rotating starting slot hint for O(1) uncontended [`BatchCancelHandle::claim`].
+static NEXT_CANCEL_SLOT: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
+/// Derived daemon-wide ceiling on transient cloned `LOG_FILE` descriptors held simultaneously
+/// across all concurrent `parallel_read` batches: `workers * INBOX_SLOTS` (e.g. `26` on a
+/// 13-helper M5 Max), preventing `EMFILE` under macOS default `RLIMIT_NOFILE = 256` (R3).
+pub(crate) fn derived_parallel_fd_budget(workers: usize) -> Derived<usize> {
+  derived!(
+    workers.saturating_mul(crate::bulk_pool::INBOX_SLOTS),
+    "workers * bulk_pool::INBOX_SLOTS (bounded daemon-wide transient cloned LOG_FILE descriptors)",
+    ["bulk_pool::worker_count", "bulk_pool::INBOX_SLOTS"]
+  )
+}
+
+/// RAII permit for one transient cloned `LOG_FILE` descriptor; releases its permit strictly after
+/// the sibling `ImmutableLogReader` closes its OS descriptor on drop.
+struct FdPermit;
+
+impl Drop for FdPermit {
+  fn drop(&mut self) {
+    ACTIVE_CLONED_FDS.fetch_sub(1, Ordering::Release);
+  }
+}
+
+/// RAII reservation of `0..=desired` transient cloned-FD permits claimed atomically against
+/// [`derived_parallel_fd_budget`]; any unconsumed permits are returned immediately on drop.
+struct FdPermitBatch {
+  remaining: usize,
+}
+
+impl FdPermitBatch {
+  /// Atomically reserves up to `desired` cloned-FD permits without exceeding `ceiling`.
+  fn try_acquire_up_to(desired: usize, ceiling: usize) -> Self {
+    if desired == 0 || ceiling == 0 {
+      return Self { remaining: 0 };
+    }
+    let mut granted = 0usize;
+    let outcome = ACTIVE_CLONED_FDS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+      let avail = ceiling.saturating_sub(current);
+      let take = desired.min(avail);
+      if take == 0 {
+        return None;
+      }
+      granted = take;
+      current.checked_add(take)
+    });
+    match outcome {
+      Ok(prev) => {
+        let now = prev.saturating_add(granted);
+        STORE_PARALLEL_CLONED_FDS_PEAK.fetch_max(now, Ordering::Relaxed);
+        Self { remaining: granted }
+      }
+      Err(_) => Self { remaining: 0 },
+    }
+  }
+
+  /// Number of cloned-FD permits currently held in this batch.
+  fn count(&self) -> usize {
+    self.remaining
+  }
+
+  /// Transfers ownership of one cloned-FD permit into an [`ExtentTask`].
+  fn take_one(&mut self) -> Option<FdPermit> {
+    let next = self.remaining.checked_sub(1)?;
+    self.remaining = next;
+    Some(FdPermit)
+  }
+}
+
+impl Drop for FdPermitBatch {
+  fn drop(&mut self) {
+    if self.remaining > 0 {
+      ACTIVE_CLONED_FDS.fetch_sub(self.remaining, Ordering::Release);
+      self.remaining = 0;
+    }
+  }
+}
+
+/// Helper-owned generational cancel token moved into one [`ExtentTask`].
+///
+/// Checking [`Self::is_cancelled`] before every allocation and `pread` lets helpers abort
+/// immediately when the awaiting shard task cancels. Dropping decrements `in_flight` (`AcqRel`)
+/// strictly after the helper's buffer, `ImmutableLogReader`, and `FdPermit` have dropped, freeing
+/// the slot directly when `ORPHANED_BIT` is set.
+struct HelperCancelGuard {
+  index: u16,
+  generation: u64,
+}
+
+impl HelperCancelGuard {
+  /// Returns `true` if the coordinator cancelled this batch.
+  fn is_cancelled(&self) -> bool {
+    CANCEL_SLOTS
+      .get(usize::from(self.index))
+      .is_none_or(|slot| {
+        let word = slot.word.load(Ordering::Acquire);
+        (word >> CANCEL_GEN_SHIFT) != self.generation || (word & CANCELLED_BIT) != 0
+      })
+  }
+}
+
+impl Drop for HelperCancelGuard {
+  fn drop(&mut self) {
+    let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
+      return;
+    };
+    let _ = slot
+      .word
+      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        if (word >> CANCEL_GEN_SHIFT) != self.generation {
+          return None;
+        }
+        let next_count = (word & IN_FLIGHT_MASK).checked_sub(1)?;
+        if next_count == 0 && (word & ORPHANED_BIT) != 0 {
+          let next_gen = self.generation.saturating_add(1);
+          Some(next_gen << CANCEL_GEN_SHIFT)
+        } else {
+          Some((word & !IN_FLIGHT_MASK) | next_count)
+        }
+      });
+  }
+}
+
+/// Coordinator-owned generational handle for one active or draining cancelled batch.
+struct BatchCancelHandle {
+  index: u16,
+  generation: u64,
+}
+
+impl BatchCancelHandle {
+  /// Claims one free cancel slot initialized with `in_flight == task_count` and returns exact
+  /// matching [`HelperCancelGuard`] tokens so every guard drop balances the count by construction.
+  fn claim(task_count: usize) -> Result<(Self, Vec<HelperCancelGuard>), ParallelReadError> {
+    let count_u64 = u64::try_from(task_count).map_err(|_| StoreError::BadRow)?;
+    if count_u64 == 0 || count_u64 > IN_FLIGHT_MASK {
+      return Err(StoreError::BadRow.into());
+    }
+    let Some(handle) = Self::try_claim_raw(count_u64) else {
+      reclaim_settled_cancellations();
+      let Some(retried) = Self::try_claim_raw(count_u64) else {
+        return Err(StoreError::Sizing("parallel read cancel slots exhausted").into());
+      };
+      return Self::build_guards(retried, task_count);
+    };
+    Self::build_guards(handle, task_count)
+  }
+
+  /// Attempts one lock-free sweep over [`CANCEL_SLOTS`] starting at [`NEXT_CANCEL_SLOT`].
+  fn try_claim_raw(count_u64: u64) -> Option<Self> {
+    let start = NEXT_CANCEL_SLOT
+      .fetch_add(1, Ordering::Relaxed)
+      .checked_rem(MAX_CANCEL_SLOTS)
+      .unwrap_or(0);
+    for offset in 0..MAX_CANCEL_SLOTS {
+      let idx = start
+        .saturating_add(offset)
+        .checked_rem(MAX_CANCEL_SLOTS)
+        .unwrap_or(0);
+      let Some(slot_idx) = u16::try_from(idx).ok() else {
+        continue;
+      };
+      let Some(slot) = CANCEL_SLOTS.get(idx) else {
+        continue;
+      };
+      let current = slot.word.load(Ordering::Acquire);
+      let generation = current >> CANCEL_GEN_SHIFT;
+      if (generation & 1) != 0 || generation >= MAX_EVEN_CANCEL_GEN {
+        continue;
+      }
+      let live_gen = generation.saturating_add(1);
+      let desired = (live_gen << CANCEL_GEN_SHIFT) | count_u64;
+      if slot
+        .word
+        .compare_exchange(current, desired, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+      {
+        return Some(Self {
+          index: slot_idx,
+          generation: live_gen,
+        });
+      }
+    }
+    None
+  }
+
+  /// Builds `task_count` matching [`HelperCancelGuard`] handles for a freshly claimed slot.
+  fn build_guards(
+    handle: Self,
+    task_count: usize,
+  ) -> Result<(Self, Vec<HelperCancelGuard>), ParallelReadError> {
+    let mut guards = Vec::new();
+    if guards.try_reserve_exact(task_count).is_err() {
+      handle.force_release_unused();
+      return Err(StoreError::Sizing("parallel read cancel guards past memory").into());
+    }
+    for _ in 0..task_count {
+      guards.push(HelperCancelGuard {
+        index: handle.index,
+        generation: handle.generation,
+      });
+    }
+    Ok((handle, guards))
+  }
+
+  /// Releases a freshly claimed slot before any [`HelperCancelGuard`] was constructed.
+  fn force_release_unused(&self) {
+    if let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) {
+      let next_gen = self.generation.saturating_add(1);
+      slot
+        .word
+        .store(next_gen << CANCEL_GEN_SHIFT, Ordering::Release);
+    }
+  }
+
+  /// Marks this batch cancelled so helpers abort before their next allocation or `pread`.
+  fn mark_cancelled(&self) {
+    let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
+      return;
+    };
+    let _ = slot
+      .word
+      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        if (word >> CANCEL_GEN_SHIFT) != self.generation {
+          return None;
+        }
+        Some(word | CANCELLED_BIT)
+      });
+  }
+
+  /// Transitions the slot back to free (`live_gen + 1`) iff all helpers have dropped
+  /// (`in_flight == 0`), synchronizing-with every helper's drop before returning `true`.
+  fn try_release_if_settled(&self) -> bool {
+    let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
+      return true;
+    };
+    slot
+      .word
+      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        if (word >> CANCEL_GEN_SHIFT) != self.generation || (word & IN_FLIGHT_MASK) != 0 {
+          return None;
+        }
+        let next_gen = self.generation.saturating_add(1);
+        Some(next_gen << CANCEL_GEN_SHIFT)
+      })
+      .is_ok()
+  }
+
+  /// Marks cancelled + orphaned; frees the slot immediately if `in_flight == 0`, otherwise hands
+  /// slot reclamation to the last exiting helper.
+  fn cancel_and_orphan(&self) {
+    let Some(slot) = CANCEL_SLOTS.get(usize::from(self.index)) else {
+      return;
+    };
+    let _ = slot
+      .word
+      .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+        if (word >> CANCEL_GEN_SHIFT) != self.generation {
+          return None;
+        }
+        if (word & IN_FLIGHT_MASK) == 0 {
+          let next_gen = self.generation.saturating_add(1);
+          Some(next_gen << CANCEL_GEN_SHIFT)
+        } else {
+          Some(word | CANCELLED_BIT | ORPHANED_BIT)
+        }
+      });
+  }
+}
+
+/// Cancelled batch whose `ShardBudget` reservation is held on its owning shard thread until all
+/// in-flight `BulkPool` helper tasks drop their buffers and descriptors.
+struct PendingCancelledRelease {
+  cancel: Option<BatchCancelHandle>,
+  _budget: ShardBudgetGuard,
+}
+
+impl Drop for PendingCancelledRelease {
+  fn drop(&mut self) {
+    if let Some(cancel) = self.cancel.take() {
+      cancel.cancel_and_orphan();
+    }
+  }
+}
+
+std::thread_local! {
+  /// Per-shard queue of cancelled `ShardBudget` reservations waiting for active `BulkPool` helpers
+  /// to settle (`in_flight == 0`). Strictly bounded by [`MAX_CANCEL_SLOTS`] because each entry
+  /// holds a unique live cancel slot and drained on every [`ShardBudgetGuard::acquire`] and
+  /// [`reclaim_settled_cancellations`] call.
+  static PENDING_CANCELLED_RELEASES: RefCell<Vec<PendingCancelledRelease>> =
+    const { RefCell::new(Vec::new()) };
+}
+
+/// Reclaims every cancelled batch on the calling shard whose `BulkPool` helpers have finished
+/// (`in_flight == 0`), freeing its cancel slot and restoring its exact `ShardBudget` reservation.
+/// Returns the number of reclaimed reservations.
+pub(crate) fn reclaim_settled_cancellations() -> usize {
+  let mut ready = Vec::new();
+  let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
+    let Ok(mut pending) = cell.try_borrow_mut() else {
+      return;
+    };
+    let mut idx = 0usize;
+    while idx < pending.len() {
+      let settled = pending
+        .get(idx)
+        .and_then(|entry| entry.cancel.as_ref())
+        .is_some_and(BatchCancelHandle::try_release_if_settled);
+      if settled {
+        let mut done = pending.swap_remove(idx);
+        done.cancel = None;
+        ready.push(done);
+      } else {
+        idx = idx.saturating_add(1);
+      }
+    }
+  });
+  let reclaimed = ready.len();
+  drop(ready);
+  reclaimed
+}
+
+/// Parks a cancelled `ShardBudgetGuard` on its owning shard until its helpers settle. If the
+/// shard's thread-local queue is unavailable during teardown, `PendingCancelledRelease::drop`
+/// marks the cancel slot orphaned so the last exiting helper frees it cleanly.
+fn defer_cancelled_release(cancel: BatchCancelHandle, budget: ShardBudgetGuard) {
+  let entry = PendingCancelledRelease {
+    cancel: Some(cancel),
+    _budget: budget,
+  };
+  let _ = PENDING_CANCELLED_RELEASES.try_with(|cell| {
+    if let Ok(mut pending) = cell.try_borrow_mut() {
+      pending.push(entry);
+    }
+  });
+}
+
+#[cfg(test)]
+fn pending_cancelled_count() -> usize {
+  PENDING_CANCELLED_RELEASES
+    .try_with(|cell| cell.try_borrow().map_or(0, |pending| pending.len()))
+    .unwrap_or(0)
+}
 
 /// Typed refusal returned by the parallel verified extent reader.
 #[derive(Debug)]
@@ -111,7 +535,8 @@ impl From<StoreError> for ParallelReadError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParallelReadBudget {
   /// Reserve directly from the active shard's `ShardState::store.budget` with an RAII drop guard
-  /// that releases the reservation on completion, error, or mid-await cancellation.
+  /// held across returned [`VerifiedBatch`] slabs and deferred on mid-await cancellation until
+  /// every `BulkPool` helper drops.
   Shard,
   /// Enforce an explicit caller-admitted byte ceiling (used off-shard or when the caller already
   /// holds a `ShardBudget` / `Admission` reservation).
@@ -124,27 +549,28 @@ pub(crate) struct ParallelReadOptions {
   /// Optional per-extent cap in bytes (`None` derives from [`derived_extent_bytes`]).
   pub(crate) max_extent_bytes: Option<usize>,
   /// Optional fused L1-hot plain 256-bit BLAKE3 window size computed inside
-  /// [`read_and_verify_extent`] during the keyed-verification pass.
+  /// [`read_and_verify_extent`] during the keyed-verification pass (strictly permitted only on
+  /// tight, window-aligned extents).
   pub(crate) plain_window_bytes: Option<usize>,
 }
 
-/// Verified bytes and span mappings produced by one [`VerifiedExtent`].
+/// Verified bytes and span mappings produced by one worker bucket (one contiguous allocation per
+/// worker instead of one `mmap` per extent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifiedSlab {
-  /// Verified bytes for this extent (tight full extent bytes with zero extra copy when aligned,
-  /// or compact extracted span bytes when unaligned/gapped).
+  /// Contiguous verified bytes for all extents in this bucket.
   pub(crate) bytes: Vec<u8>,
   /// Mapping from byte offsets inside `self.bytes` into caller `flat_offset` positions.
   pub(crate) copies: Vec<ExtentCopy>,
-  /// Fused plain BLAKE3 window digests over the extent when `plain_window_bytes` was requested.
+  /// Fused plain BLAKE3 window digests over all extents in this bucket in exact input order.
   pub(crate) plain_digests: Vec<Identity>,
 }
 
-/// Verified output of [`read_verified_spans`] / [`execute_verified_plan`] in deterministic extent
-/// and input-span order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Verified output of [`read_verified_spans`] / [`execute_verified_plan`] in deterministic bucket
+/// and input-span order, retaining its [`ShardBudgetGuard`] until dropped so downstream callers
+/// keep returned slabs accounted under `ShardBudget`.
 pub(crate) struct VerifiedBatch {
-  /// Verified slabs in exact `0..plan.extents.len()` order.
+  /// Verified slabs in exact `0..buckets.len()` contiguous order.
   pub(crate) slabs: Vec<VerifiedSlab>,
   /// Spans satisfied inline from staging (empty for landed `StoreOwner` reads).
   pub(crate) inline: Vec<InlineSpan>,
@@ -152,13 +578,35 @@ pub(crate) struct VerifiedBatch {
   pub(crate) span_ranges: Vec<Range<u32>>,
   /// Total requested output bytes across all input spans (`sum(place.len)`).
   pub(crate) total_bytes: usize,
+  /// Active `ShardBudget` reservation kept alive until this batch is dropped or flattened.
+  budget_guard: Option<ShardBudgetGuard>,
+}
+
+impl fmt::Debug for VerifiedBatch {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("VerifiedBatch")
+      .field("slabs", &self.slabs.len())
+      .field("inline", &self.inline.len())
+      .field("span_ranges", &self.span_ranges.len())
+      .field("total_bytes", &self.total_bytes)
+      .field("budget_held", &self.budget_guard.is_some())
+      .finish()
+  }
+}
+
+impl Drop for VerifiedBatch {
+  fn drop(&mut self) {
+    let _ = self.budget_guard.take();
+    reclaim_settled_cancellations();
+  }
 }
 
 impl VerifiedBatch {
   /// Packs all verified slabs and inline spans into one contiguous [`FlatChunks`] buffer in exact
-  /// input-span order, avoiding copies on single-slab tight batches and avoiding pre-zero-fill on
-  /// ordered monotonic batches.
+  /// input-span order while keeping `self.budget_guard` live until assembly completes, avoiding
+  /// copies on single-slab tight batches and avoiding pre-zero-fill on ordered monotonic batches.
   pub(crate) fn into_flat_chunks(mut self) -> Result<FlatChunks, ParallelReadError> {
+    let _guard = self.budget_guard.take();
     if self.inline.is_empty()
       && self.slabs.len() == 1
       && let Some(slab) = self.slabs.first()
@@ -167,7 +615,7 @@ impl VerifiedBatch {
     {
       return Ok(FlatChunks {
         data: only.bytes,
-        ranges: self.span_ranges,
+        ranges: core::mem::take(&mut self.span_ranges),
       });
     }
     if self.inline.is_empty() && slabs_tile_flat_in_order(&self.slabs, self.total_bytes) {
@@ -175,15 +623,18 @@ impl VerifiedBatch {
       data
         .try_reserve_exact(self.total_bytes)
         .map_err(|_| StoreError::Sizing("parallel flat output past memory"))?;
-      for slab in self.slabs {
+      for slab in core::mem::take(&mut self.slabs) {
         data.extend_from_slice(&slab.bytes);
       }
       return Ok(FlatChunks {
         data,
-        ranges: self.span_ranges,
+        ranges: core::mem::take(&mut self.span_ranges),
       });
     }
-    scatter_into_flat_chunks(self)
+    let slabs = core::mem::take(&mut self.slabs);
+    let inline = core::mem::take(&mut self.inline);
+    let span_ranges = core::mem::take(&mut self.span_ranges);
+    scatter_into_flat_chunks(slabs, inline, span_ranges, self.total_bytes)
   }
 }
 
@@ -231,13 +682,18 @@ fn slabs_tile_flat_in_order(slabs: &[VerifiedSlab], total_bytes: usize) -> bool 
 }
 
 /// General scatter assembly for out-of-order, overlapping, or staging-mixed batches.
-fn scatter_into_flat_chunks(batch: VerifiedBatch) -> Result<FlatChunks, ParallelReadError> {
+fn scatter_into_flat_chunks(
+  slabs: Vec<VerifiedSlab>,
+  inline: Vec<InlineSpan>,
+  span_ranges: Vec<Range<u32>>,
+  total_bytes: usize,
+) -> Result<FlatChunks, ParallelReadError> {
   let mut data = Vec::new();
   data
-    .try_reserve_exact(batch.total_bytes)
+    .try_reserve_exact(total_bytes)
     .map_err(|_| StoreError::Sizing("parallel flat output past memory"))?;
-  data.resize(batch.total_bytes, 0);
-  for span in batch.inline {
+  data.resize(total_bytes, 0);
+  for span in inline {
     let end = span
       .flat_offset
       .checked_add(span.bytes.len())
@@ -247,7 +703,7 @@ fn scatter_into_flat_chunks(batch: VerifiedBatch) -> Result<FlatChunks, Parallel
       .ok_or(StoreError::BadRow)?;
     dst.copy_from_slice(&span.bytes);
   }
-  for slab in batch.slabs {
+  for slab in slabs {
     for copy in slab.copies {
       let src_end = copy
         .extent_offset
@@ -269,18 +725,45 @@ fn scatter_into_flat_chunks(batch: VerifiedBatch) -> Result<FlatChunks, Parallel
   }
   Ok(FlatChunks {
     data,
-    ranges: batch.span_ranges,
+    ranges: span_ranges,
   })
 }
 
+/// Euclidean greatest common divisor over positive `usize` lengths.
+fn gcd_usize(mut left: usize, mut right: usize) -> usize {
+  while right != 0 {
+    let rem = left.checked_rem(right).unwrap_or(0);
+    left = right;
+    right = rem;
+  }
+  left
+}
+
+/// Checked least common multiple of two positive alignments (`None` on zero or overflow).
+fn checked_lcm(left: usize, right: usize) -> Option<usize> {
+  if left == 0 || right == 0 {
+    return None;
+  }
+  let divisor = gcd_usize(left, right);
+  left.checked_div(divisor)?.checked_mul(right)
+}
+
 /// Derived per-extent coalesced `pread` ceiling: rounds `slates_mem::large::floor() * INBOX_SLOTS`
-/// (`2 MiB` on 16 KiB Apple silicon pages) to a multiple of [`PIECE_BYTES`], subdividing across
-/// active `BulkPool` helpers so smaller multi-block batches also fan out cleanly across workers
-/// (R3).
-pub(crate) fn derived_extent_bytes(total_bytes: u64, workers: usize) -> Derived<usize> {
-  derived!(
+/// (`2 MiB` on 16 KiB Apple silicon pages) to a multiple of `lcm(PIECE_BYTES, plain_window_bytes)`
+/// (or [`PIECE_BYTES`] when `plain_window_bytes` is `None`), subdividing across active `BulkPool`
+/// helpers without ever splitting a fused plain BLAKE3 window mid-extent (R3).
+pub(crate) fn derived_extent_bytes(
+  total_bytes: u64,
+  workers: usize,
+  plain_window_bytes: Option<usize>,
+) -> Result<Derived<usize>, ParallelReadError> {
+  let align = match plain_window_bytes {
+    None => PIECE_BYTES.max(1),
+    Some(0) => return Err(StoreError::BadRow.into()),
+    Some(window) => checked_lcm(PIECE_BYTES.max(1), window).ok_or(StoreError::BadRow)?,
+  };
+  let cap = derived!(
     {
-      let align = PIECE_BYTES.max(1);
       let max_extent = slates_mem::large::floor()
         .saturating_mul(crate::bulk_pool::INBOX_SLOTS)
         .max(align)
@@ -298,25 +781,73 @@ pub(crate) fn derived_extent_bytes(total_bytes: u64, workers: usize) -> Derived<
         target.min(max_extent)
       }
     },
-    "min(ceil_to(ceil(total_bytes / workers), PIECE_BYTES), ceil_to(large::floor * INBOX_SLOTS, PIECE_BYTES))",
+    "min(ceil_to(ceil(total_bytes / workers), lcm(PIECE_BYTES, plain_window)), ceil_to(large::floor * INBOX_SLOTS, lcm(PIECE_BYTES, plain_window)))",
     [
       "slates_mem::large::floor",
       "bulk_pool::INBOX_SLOTS",
       "slates_store::store::PIECE_BYTES",
       "bulk_pool::worker_count",
+      "options.plain_window_bytes",
     ]
-  )
+  );
+  Ok(cap)
 }
 
-/// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit on normal exit, error,
-/// or future drop mid-`.await` (`AGENTS.md` §3).
+/// Resolves the effective `max_extent_bytes` for `options`, refusing zero or explicit extent caps
+/// whose `PIECE_BYTES`-rounded size is not aligned to `options.plain_window_bytes`.
+fn resolve_max_extent_bytes(
+  total_bytes: u64,
+  workers: usize,
+  options: ParallelReadOptions,
+) -> Result<usize, ParallelReadError> {
+  if matches!(options.plain_window_bytes, Some(0)) {
+    return Err(StoreError::BadRow.into());
+  }
+  match options.max_extent_bytes {
+    None => Ok(derived_extent_bytes(total_bytes, workers, options.plain_window_bytes)?.get()),
+    Some(0) => Err(StoreError::BadRow.into()),
+    Some(explicit) => {
+      if let Some(window) = options.plain_window_bytes {
+        let effective = explicit
+          .max(PIECE_BYTES)
+          .div_ceil(PIECE_BYTES)
+          .checked_mul(PIECE_BYTES)
+          .ok_or(StoreError::BadRow)?;
+        if effective.checked_rem(window).unwrap_or(1) != 0 {
+          return Err(StoreError::BadRow.into());
+        }
+      }
+      Ok(explicit)
+    }
+  }
+}
+
+/// Validates fused plain BLAKE3 window alignment across every extent before reserving RAM or
+/// dispatching helpers.
+fn validate_plan_plain_window(
+  extents: &[VerifiedExtent],
+  plain_window_bytes: Option<usize>,
+) -> Result<(), ParallelReadError> {
+  let Some(window) = plain_window_bytes else {
+    return Ok(());
+  };
+  for extent in extents {
+    validate_plain_window(extent, window)?;
+  }
+  Ok(())
+}
+
+/// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit once no `BulkPool`
+/// helpers remain active (`AGENTS.md` §3).
 struct ShardBudgetGuard {
   reservation: Option<Reservation>,
 }
 
 impl ShardBudgetGuard {
-  /// Acquires `bytes` against `budget` before any buffer allocation occurs.
+  /// Reclaims any settled cancelled reservations first, then acquires `bytes` against `budget`
+  /// before any buffer allocation occurs.
   fn acquire(budget: ParallelReadBudget, bytes: u64) -> Result<Self, ParallelReadError> {
+    reclaim_settled_cancellations();
     if bytes == 0 {
       return Ok(Self { reservation: None });
     }
@@ -351,6 +882,11 @@ impl ShardBudgetGuard {
       }
     }
   }
+
+  /// Whether this guard holds a live `ShardBudget` reservation (vs an explicit `Cap`).
+  fn has_reservation(&self) -> bool {
+    self.reservation.is_some()
+  }
 }
 
 impl Drop for ShardBudgetGuard {
@@ -363,81 +899,195 @@ impl Drop for ShardBudgetGuard {
   }
 }
 
-/// One balanced contiguous bucket of `(extent_idx, VerifiedExtent)` dispatched to a `BulkPool`
-/// worker together with one owned [`ImmutableLogReader`] (closed immediately on task drop).
+/// Guard armed across `BulkPool::run_batch_with_state(...).await`: on mid-await future drop,
+/// broadcasts cancellation to helpers immediately and defers releasing `ShardBudget` on the owning
+/// shard until every helper drops its buffer and descriptor (`in_flight == 0`).
+struct InFlightBatchGuard {
+  budget: Option<ShardBudgetGuard>,
+  cancel: Option<BatchCancelHandle>,
+}
+
+impl InFlightBatchGuard {
+  fn new(budget: ShardBudgetGuard, cancel: BatchCancelHandle) -> Self {
+    Self {
+      budget: Some(budget),
+      cancel: Some(cancel),
+    }
+  }
+
+  /// Disarms the guard after `run_batch_with_state` completes normally, releasing the settled
+  /// cancel slot and returning `ShardBudgetGuard` to travel inside [`VerifiedBatch`].
+  fn disarm(mut self) -> Option<ShardBudgetGuard> {
+    let budget = self.budget.take();
+    if let Some(cancel) = self.cancel.take()
+      && !cancel.try_release_if_settled()
+    {
+      cancel.mark_cancelled();
+      if let Some(guard) = budget {
+        if guard.has_reservation() {
+          defer_cancelled_release(cancel, guard);
+          return None;
+        }
+        cancel.cancel_and_orphan();
+        return Some(guard);
+      }
+      cancel.cancel_and_orphan();
+      return None;
+    }
+    budget
+  }
+}
+
+impl Drop for InFlightBatchGuard {
+  fn drop(&mut self) {
+    let Some(cancel) = self.cancel.take() else {
+      return;
+    };
+    cancel.mark_cancelled();
+    if cancel.try_release_if_settled() {
+      return;
+    }
+    if let Some(budget) = self.budget.take()
+      && budget.has_reservation()
+    {
+      defer_cancelled_release(cancel, budget);
+      return;
+    }
+    cancel.cancel_and_orphan();
+  }
+}
+
+/// One balanced contiguous bucket of [`VerifiedExtent`]s dispatched to a `BulkPool` worker
+/// together with one owned [`ImmutableLogReader`], its optional FD permit, and its cancel token.
+///
+/// Field declaration order is load-bearing for `Drop`: `reader` closes the cloned OS descriptor
+/// strictly before `fd_permit` returns its permit, and `cancel` decrements `in_flight` last so
+/// every resource is freed before the coordinator observes `in_flight == 0`.
 struct ExtentTask {
-  reader: ImmutableLogReader,
+  bucket_idx: usize,
+  extents: Vec<VerifiedExtent>,
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
   plain_window_bytes: Option<usize>,
-  extents: Vec<(usize, VerifiedExtent)>,
+  reader: ImmutableLogReader,
+  _fd_permit: Option<FdPermit>,
+  cancel: HelperCancelGuard,
 }
 
-/// Reusable per-worker scratch buffer held across extents inside `BulkPool::run_batch_with_state`
+/// Reusable per-worker scratch buffers held across extents inside `BulkPool::run_batch_with_state`
 /// and dropped automatically when the batch finishes.
 #[derive(Default)]
 struct WorkerReadScratch {
   read_buf: Vec<u8>,
+  ext_digests: Vec<Identity>,
 }
 
-/// Output of one [`ExtentTask`] returned from a helper OS thread (or inline fallback) to the
-/// coordinator shard.
+/// Output of one [`ExtentTask`] (one contiguous bucket slab) returned from a helper OS thread (or
+/// inline fallback) to the coordinator shard.
 struct ExtentTaskResult {
+  bucket_idx: usize,
   ran_on: ThreadId,
   verified_bytes: u64,
-  slabs: Result<Vec<(usize, VerifiedSlab)>, StoreError>,
+  slab: Result<VerifiedSlab, StoreError>,
 }
 
-/// Computes worst-case peak RAM bytes required across all partitioned `buckets`, inline spans,
-/// fused plain digests, and optional `extra_flat_bytes` before any allocation occurs.
+/// Exact pre-computed capacities for one bucket's single contiguous output slab and scratch.
+struct BucketLayout {
+  retained_bytes: usize,
+  total_copies: usize,
+  total_digests: usize,
+  max_non_tight_read: usize,
+  max_ext_digests: usize,
+}
+
+/// Computes exact output slab and scratch byte requirements for one bucket of extents.
+fn measure_bucket_layout(
+  extents: &[VerifiedExtent],
+  plain_window_bytes: Option<usize>,
+) -> Result<BucketLayout, StoreError> {
+  let mut layout = BucketLayout {
+    retained_bytes: 0,
+    total_copies: 0,
+    total_digests: 0,
+    max_non_tight_read: 0,
+    max_ext_digests: 0,
+  };
+  for extent in extents {
+    let retained = if extent.is_tight_contiguous() {
+      extent.read_len
+    } else {
+      layout.max_non_tight_read = layout.max_non_tight_read.max(extent.read_len);
+      extent.requested_bytes()
+    };
+    layout.retained_bytes = layout
+      .retained_bytes
+      .checked_add(retained)
+      .ok_or(StoreError::BadRow)?;
+    layout.total_copies = layout
+      .total_copies
+      .checked_add(extent.copies.len())
+      .ok_or(StoreError::BadRow)?;
+    if let Some(window) = plain_window_bytes {
+      if window == 0 {
+        return Err(StoreError::BadRow);
+      }
+      let windows = extent.read_len.div_ceil(window);
+      layout.total_digests = layout
+        .total_digests
+        .checked_add(windows)
+        .ok_or(StoreError::BadRow)?;
+      layout.max_ext_digests = layout.max_ext_digests.max(windows);
+    }
+  }
+  Ok(layout)
+}
+
+/// Computes worst-case peak RAM bytes required across all partitioned `buckets`, `inline` spans,
+/// fused plain digests, and optional `extra_flat_bytes` before any allocation occurs (zero clone
+/// of `inline`).
 fn estimate_peak_bytes(
-  plan: &VerifiedReadPlan,
-  buckets: &[Vec<(usize, VerifiedExtent)>],
+  inline: &[InlineSpan],
+  buckets: &[Vec<VerifiedExtent>],
   plain_window_bytes: Option<usize>,
   extra_flat_bytes: usize,
 ) -> Result<u64, ParallelReadError> {
   let mut total = u64::try_from(extra_flat_bytes).map_err(|_| StoreError::BadRow)?;
-  for span in &plan.inline {
+  for span in inline {
     let len = u64::try_from(span.bytes.len()).map_err(|_| StoreError::BadRow)?;
     total = total.checked_add(len).ok_or(StoreError::BadRow)?;
   }
   let digest_size =
     u64::try_from(core::mem::size_of::<Identity>()).map_err(|_| StoreError::BadRow)?;
   for bucket in buckets {
-    let mut bucket_scratch = 0usize;
-    for (_, extent) in bucket {
-      let tight = extent.is_tight_contiguous();
-      let retained = if tight {
-        extent.read_len
-      } else {
-        bucket_scratch = bucket_scratch.max(extent.read_len);
-        extent.requested_bytes()
-      };
-      let retained_u64 = u64::try_from(retained).map_err(|_| StoreError::BadRow)?;
-      total = total.checked_add(retained_u64).ok_or(StoreError::BadRow)?;
-      if let Some(window_bytes) = plain_window_bytes {
-        if window_bytes == 0 {
-          return Err(StoreError::BadRow.into());
-        }
-        let windows =
-          u64::try_from(extent.read_len.div_ceil(window_bytes)).map_err(|_| StoreError::BadRow)?;
-        let digest_bytes = windows.checked_mul(digest_size).ok_or(StoreError::BadRow)?;
-        total = total.checked_add(digest_bytes).ok_or(StoreError::BadRow)?;
-      }
-    }
-    let scratch_u64 = u64::try_from(bucket_scratch).map_err(|_| StoreError::BadRow)?;
-    total = total.checked_add(scratch_u64).ok_or(StoreError::BadRow)?;
+    let layout = measure_bucket_layout(bucket, plain_window_bytes)?;
+    let retained = u64::try_from(layout.retained_bytes).map_err(|_| StoreError::BadRow)?;
+    let scratch = u64::try_from(layout.max_non_tight_read).map_err(|_| StoreError::BadRow)?;
+    let digest_count = u64::try_from(
+      layout
+        .total_digests
+        .checked_add(layout.max_ext_digests)
+        .ok_or(StoreError::BadRow)?,
+    )
+    .map_err(|_| StoreError::BadRow)?;
+    let digests = digest_count
+      .checked_mul(digest_size)
+      .ok_or(StoreError::BadRow)?;
+    total = total
+      .checked_add(retained)
+      .and_then(|acc| acc.checked_add(scratch))
+      .and_then(|acc| acc.checked_add(digests))
+      .ok_or(StoreError::BadRow)?;
   }
   Ok(total)
 }
 
 /// Partitions `extents` into at most `target_tasks` contiguous byte-balanced buckets so each
-/// helper reads sequential log offsets with balanced BLAKE3 work and at most `target_tasks`
-/// duplicated file descriptors.
+/// helper reads sequential log offsets into ONE contiguous buffer with balanced BLAKE3 work and
+/// bounded duplicated file descriptors.
 fn partition_extents_contiguous(
   extents: Vec<VerifiedExtent>,
   target_tasks: usize,
-) -> Vec<Vec<(usize, VerifiedExtent)>> {
+) -> Vec<Vec<VerifiedExtent>> {
   let count = extents.len();
   if count == 0 {
     return Vec::new();
@@ -452,7 +1102,7 @@ fn partition_extents_contiguous(
   let mut current_bytes = 0u64;
   let mut buckets_left = buckets_cap;
 
-  for (idx, extent) in extents.into_iter().enumerate() {
+  for extent in extents {
     let ext_bytes = u64::try_from(extent.read_len).unwrap_or(u64::MAX);
     let target = if buckets_left <= 1 {
       u64::MAX
@@ -460,7 +1110,7 @@ fn partition_extents_contiguous(
       let denom = u64::try_from(buckets_left).unwrap_or(1).max(1);
       remaining_bytes.div_ceil(denom)
     };
-    current.push((idx, extent));
+    current.push(extent);
     current_bytes = current_bytes.saturating_add(ext_bytes);
     remaining_bytes = remaining_bytes.saturating_sub(ext_bytes);
     remaining_extents = remaining_extents.saturating_sub(1);
@@ -477,165 +1127,241 @@ fn partition_extents_contiguous(
   buckets
 }
 
-/// Attaches one owned [`ImmutableLogReader`] per bucket, moving `base_reader` into bucket 0 and
-/// calling `try_clone()` at most `buckets.len() - 1` times.
+/// Attaches one owned [`ImmutableLogReader`], optional [`FdPermit`], and [`HelperCancelGuard`] per
+/// bucket, moving `base_reader` into bucket 0 and calling `try_clone()` at most `buckets.len() - 1`
+/// times (strictly within the pre-acquired [`FdPermitBatch`]).
 fn build_extent_tasks(
   base_reader: ImmutableLogReader,
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
   plain_window_bytes: Option<usize>,
-  buckets: Vec<Vec<(usize, VerifiedExtent)>>,
+  buckets: Vec<Vec<VerifiedExtent>>,
+  (mut permits, mut cancel_guards): (FdPermitBatch, Vec<HelperCancelGuard>),
 ) -> Result<Vec<ExtentTask>, ParallelReadError> {
   let mut tasks = Vec::with_capacity(buckets.len());
-  let mut iter = buckets.into_iter();
-  let Some(first_bucket) = iter.next() else {
+  let mut iter = buckets.into_iter().enumerate();
+  let Some((first_idx, first_bucket)) = iter.next() else {
     return Ok(tasks);
   };
-  for bucket in iter {
+  let first_cancel = cancel_guards.pop().ok_or(StoreError::BadRow)?;
+  for (bucket_idx, bucket) in iter {
+    let permit = permits.take_one().ok_or(StoreError::BadRow)?;
     let reader = base_reader.try_clone()?;
+    let cancel = cancel_guards.pop().ok_or(StoreError::BadRow)?;
     tasks.push(ExtentTask {
-      reader,
+      bucket_idx,
+      extents: bucket,
       seal,
       durable_end,
       plain_window_bytes,
-      extents: bucket,
+      reader,
+      _fd_permit: Some(permit),
+      cancel,
     });
   }
   tasks.insert(
     0,
     ExtentTask {
-      reader: base_reader,
+      bucket_idx: first_idx,
+      extents: first_bucket,
       seal,
       durable_end,
       plain_window_bytes,
-      extents: first_bucket,
+      reader: base_reader,
+      _fd_permit: None,
+      cancel: first_cancel,
     },
   );
   Ok(tasks)
 }
 
-/// Executes one verified extent into a tight zero-copy slab (when `extent.is_tight_contiguous()`)
-/// or through reusable `scratch.read_buf` followed by compact copy extraction.
-fn verify_one_extent_into_slab(
-  reader: &ImmutableLogReader,
-  seal: &[u8; slates_store::log::SEAL_BYTES],
-  durable_end: u64,
-  plain_window_bytes: Option<usize>,
-  extent: VerifiedExtent,
-  scratch: &mut WorkerReadScratch,
-) -> Result<(u64, VerifiedSlab), StoreError> {
-  let read_bytes = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
-  let mut plain_digests = Vec::new();
-  let plain_arg = plain_window_bytes.map(|win| (win, &mut plain_digests));
-  if extent.is_tight_contiguous() {
+/// Mutable accumulator building one contiguous [`VerifiedSlab`] across all extents in one worker
+/// bucket (single `try_reserve_exact` buffer, eliminating per-extent `mmap`/`munmap` churn).
+struct BucketOutput {
+  bytes: Vec<u8>,
+  copies: Vec<ExtentCopy>,
+  digests: Vec<Identity>,
+}
+
+impl BucketOutput {
+  fn with_layout(layout: &BucketLayout) -> Result<Self, StoreError> {
     let mut bytes = Vec::new();
     bytes
-      .try_reserve_exact(extent.read_len)
-      .map_err(|_| StoreError::Sizing("parallel extent slab past memory"))?;
-    bytes.resize(extent.read_len, 0);
-    read_and_verify_extent(reader, seal, durable_end, &extent, &mut bytes, plain_arg)?;
-    return Ok((
-      read_bytes,
-      VerifiedSlab {
-        bytes,
-        copies: extent.copies,
-        plain_digests,
-      },
-    ));
+      .try_reserve_exact(layout.retained_bytes)
+      .map_err(|_| StoreError::Sizing("parallel bucket slab past memory"))?;
+    let mut copies = Vec::new();
+    copies
+      .try_reserve_exact(layout.total_copies)
+      .map_err(|_| StoreError::Sizing("parallel bucket copies past memory"))?;
+    let mut digests = Vec::new();
+    digests
+      .try_reserve_exact(layout.total_digests)
+      .map_err(|_| StoreError::Sizing("parallel bucket digests past memory"))?;
+    Ok(Self {
+      bytes,
+      copies,
+      digests,
+    })
   }
-  if scratch.read_buf.len() < extent.read_len {
+}
+
+/// Ensures `scratch.read_buf` holds at least `needed` bytes using `try_reserve_exact` so non-tight
+/// scratch never overshoots [`estimate_peak_bytes`] via 2x amortized doubling.
+fn ensure_exact_scratch(scratch: &mut WorkerReadScratch, needed: usize) -> Result<(), StoreError> {
+  if needed > scratch.read_buf.len() {
     scratch
       .read_buf
-      .try_reserve(extent.read_len.saturating_sub(scratch.read_buf.len()))
+      .try_reserve_exact(needed.saturating_sub(scratch.read_buf.len()))
       .map_err(|_| StoreError::Sizing("parallel extent scratch past memory"))?;
-    scratch.read_buf.resize(extent.read_len, 0);
+    scratch.read_buf.resize(needed, 0);
+  }
+  Ok(())
+}
+
+/// Reads and verifies one tight contiguous extent directly into the next slice of `out.bytes` with
+/// zero extra copy and shifts its [`ExtentCopy`] offsets by `base`.
+fn verify_tight_extent_into_bucket(
+  task: &ExtentTask,
+  extent: &VerifiedExtent,
+  scratch: &mut WorkerReadScratch,
+  out: &mut BucketOutput,
+) -> Result<(), StoreError> {
+  let base = out.bytes.len();
+  let end = base
+    .checked_add(extent.read_len)
+    .ok_or(StoreError::BadRow)?;
+  out.bytes.resize(end, 0);
+  let target = out.bytes.get_mut(base..end).ok_or(StoreError::BadRow)?;
+  scratch.ext_digests.clear();
+  let plain_arg = task
+    .plain_window_bytes
+    .map(|win| (win, &mut scratch.ext_digests));
+  read_and_verify_extent(
+    &task.reader,
+    &task.seal,
+    task.durable_end,
+    extent,
+    target,
+    plain_arg,
+  )?;
+  for copy in &extent.copies {
+    let extent_offset = base
+      .checked_add(copy.extent_offset)
+      .ok_or(StoreError::BadRow)?;
+    out.copies.push(ExtentCopy {
+      span_index: copy.span_index,
+      extent_offset,
+      flat_offset: copy.flat_offset,
+      len: copy.len,
+    });
+  }
+  if task.plain_window_bytes.is_some() {
+    out.digests.extend_from_slice(&scratch.ext_digests);
+  }
+  Ok(())
+}
+
+/// Reads and verifies one non-tight extent through `scratch.read_buf` and appends only the
+/// requested `extent.copies` slices into `out.bytes`.
+fn verify_non_tight_extent_into_bucket(
+  task: &ExtentTask,
+  extent: &VerifiedExtent,
+  scratch: &mut WorkerReadScratch,
+  out: &mut BucketOutput,
+) -> Result<(), StoreError> {
+  if task.plain_window_bytes.is_some() {
+    return Err(StoreError::BadRow);
   }
   let target = scratch
     .read_buf
     .get_mut(..extent.read_len)
     .ok_or(StoreError::BadRow)?;
-  read_and_verify_extent(reader, seal, durable_end, &extent, target, plain_arg)?;
-  let compact = compact_extent_copies(target, &extent.copies)?;
-  Ok((
-    read_bytes,
-    VerifiedSlab {
-      bytes: compact.0,
-      copies: compact.1,
-      plain_digests,
-    },
-  ))
-}
-
-/// Extracts only the requested `copies` slices from `verified_buf` into one compact buffer with
-/// rewritten slab-local `extent_offset` positions.
-fn compact_extent_copies(
-  verified_buf: &[u8],
-  copies: &[ExtentCopy],
-) -> Result<(Vec<u8>, Vec<ExtentCopy>), StoreError> {
-  let total = copies
-    .iter()
-    .try_fold(0usize, |acc, copy| acc.checked_add(copy.len))
-    .ok_or(StoreError::BadRow)?;
-  let mut out = Vec::new();
-  out
-    .try_reserve_exact(total)
-    .map_err(|_| StoreError::Sizing("parallel compact slab past memory"))?;
-  let mut rewritten = Vec::new();
-  rewritten
-    .try_reserve_exact(copies.len())
-    .map_err(|_| StoreError::Sizing("parallel compact copies past memory"))?;
-  for copy in copies {
+  read_and_verify_extent(
+    &task.reader,
+    &task.seal,
+    task.durable_end,
+    extent,
+    target,
+    None,
+  )?;
+  for copy in &extent.copies {
     let end = copy
       .extent_offset
       .checked_add(copy.len)
       .ok_or(StoreError::BadRow)?;
-    let slice = verified_buf
+    let slice = target
       .get(copy.extent_offset..end)
       .ok_or(StoreError::BadRow)?;
-    let local_offset = out.len();
-    out.extend_from_slice(slice);
-    rewritten.push(ExtentCopy {
+    let local_offset = out.bytes.len();
+    out.bytes.extend_from_slice(slice);
+    out.copies.push(ExtentCopy {
       span_index: copy.span_index,
       extent_offset: local_offset,
       flat_offset: copy.flat_offset,
       len: copy.len,
     });
   }
-  Ok((out, rewritten))
+  Ok(())
+}
+
+/// Verifies every extent in `task` into ONE contiguous [`VerifiedSlab`], checking
+/// `task.cancel.is_cancelled()` before allocating and before every extent read.
+fn verify_bucket_into_slab(
+  task: &ExtentTask,
+  scratch: &mut WorkerReadScratch,
+) -> Result<(u64, VerifiedSlab), StoreError> {
+  if task.cancel.is_cancelled() {
+    STORE_PARALLEL_CANCELLED_ABORTS.fetch_add(1, Ordering::Relaxed);
+    return Err(StoreError::BadRow);
+  }
+  let layout = measure_bucket_layout(&task.extents, task.plain_window_bytes)?;
+  ensure_exact_scratch(scratch, layout.max_non_tight_read)?;
+  let mut out = BucketOutput::with_layout(&layout)?;
+  let mut verified_bytes = 0u64;
+  for extent in &task.extents {
+    if task.cancel.is_cancelled() {
+      STORE_PARALLEL_CANCELLED_ABORTS.fetch_add(1, Ordering::Relaxed);
+      return Err(StoreError::BadRow);
+    }
+    let read_bytes = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
+    if extent.is_tight_contiguous() {
+      verify_tight_extent_into_bucket(task, extent, scratch, &mut out)?;
+    } else {
+      verify_non_tight_extent_into_bucket(task, extent, scratch, &mut out)?;
+    }
+    verified_bytes = verified_bytes.saturating_add(read_bytes);
+  }
+  Ok((
+    verified_bytes,
+    VerifiedSlab {
+      bytes: out.bytes,
+      copies: out.copies,
+      plain_digests: out.digests,
+    },
+  ))
 }
 
 /// Worker closure passed to [`crate::bulk_pool::run_batch_with_state`]: verifies every assigned
-/// extent in sequence and drops `task.reader` immediately on return.
+/// extent into one contiguous slab and drops `task` (closing `reader`, returning `fd_permit`, then
+/// decrementing `cancel` `in_flight`) immediately on return.
 fn run_extent_task(scratch: &mut WorkerReadScratch, task: ExtentTask) -> ExtentTaskResult {
   let ran_on = std::thread::current().id();
-  let mut verified_bytes = 0u64;
-  let mut out = Vec::with_capacity(task.extents.len());
-  for (extent_idx, extent) in task.extents {
-    match verify_one_extent_into_slab(
-      &task.reader,
-      &task.seal,
-      task.durable_end,
-      task.plain_window_bytes,
-      extent,
-      scratch,
-    ) {
-      Ok((bytes, slab)) => {
-        verified_bytes = verified_bytes.saturating_add(bytes);
-        out.push((extent_idx, slab));
-      }
-      Err(error) => {
-        return ExtentTaskResult {
-          ran_on,
-          verified_bytes,
-          slabs: Err(error),
-        };
-      }
-    }
-  }
-  ExtentTaskResult {
-    ran_on,
-    verified_bytes,
-    slabs: Ok(out),
+  let bucket_idx = task.bucket_idx;
+  let result = verify_bucket_into_slab(&task, scratch);
+  drop(task);
+  match result {
+    Ok((verified_bytes, slab)) => ExtentTaskResult {
+      bucket_idx,
+      ran_on,
+      verified_bytes,
+      slab: Ok(slab),
+    },
+    Err(error) => ExtentTaskResult {
+      bucket_idx,
+      ran_on,
+      verified_bytes: 0,
+      slab: Err(error),
+    },
   }
 }
 
@@ -661,52 +1387,47 @@ fn record_batch_metrics(
 
 /// Executes an already-planned [`VerifiedReadPlan`] across [`crate::bulk_pool`] helpers under
 /// `budget` admission (charging peak memory before cloning extra FDs or allocating slabs),
-/// returning verified slabs in deterministic `0..plan.extents.len()` order together with the
-/// active budget guard so callers flattening slabs keep peak RAM reserved until flattening ends.
-async fn execute_verified_plan_guarded(
+/// returning a [`VerifiedBatch`] carrying its active `ShardBudget` reservation until dropped.
+pub(crate) async fn execute_verified_plan(
   plan: VerifiedReadPlan,
   options: ParallelReadOptions,
   budget: ParallelReadBudget,
   extra_flat_bytes: usize,
-) -> Result<(VerifiedBatch, ShardBudgetGuard), ParallelReadError> {
+) -> Result<VerifiedBatch, ParallelReadError> {
+  validate_plan_plain_window(&plan.extents, options.plain_window_bytes)?;
   if plan.extents.is_empty() {
     let inline_bytes: u64 = plan.inline.iter().fold(0u64, |acc, span| {
       acc.saturating_add(u64::try_from(span.bytes.len()).unwrap_or(u64::MAX))
     });
     let guard = ShardBudgetGuard::acquire(budget, inline_bytes)?;
-    return Ok((
-      VerifiedBatch {
-        slabs: Vec::new(),
-        inline: plan.inline,
-        span_ranges: plan.span_ranges,
-        total_bytes: plan.total_bytes,
-      },
-      guard,
-    ));
+    return Ok(VerifiedBatch {
+      slabs: Vec::new(),
+      inline: plan.inline,
+      span_ranges: plan.span_ranges,
+      total_bytes: plan.total_bytes,
+      budget_guard: Some(guard),
+    });
   }
   let extent_count = plan.extents.len();
   let workers = crate::bulk_pool::worker_count();
-  let target_tasks = if workers == 0 {
+  let desired_tasks = if workers == 0 {
     1
   } else {
     extent_count.min(workers)
   };
-  let buckets = partition_extents_contiguous(plan.extents, target_tasks);
+  let fd_ceiling = derived_parallel_fd_budget(workers).get();
+  let permits = FdPermitBatch::try_acquire_up_to(desired_tasks.saturating_sub(1), fd_ceiling);
+  let actual_tasks = permits.count().saturating_add(1).min(desired_tasks).max(1);
+  let buckets = partition_extents_contiguous(plan.extents, actual_tasks);
+  let bucket_count = buckets.len();
   let peak_bytes = estimate_peak_bytes(
-    &VerifiedReadPlan {
-      durable_end: plan.durable_end,
-      seal: plan.seal,
-      extents: Vec::new(),
-      inline: plan.inline.clone(),
-      span_ranges: Vec::new(),
-      total_bytes: plan.total_bytes,
-      reader: None,
-    },
+    &plan.inline,
     &buckets,
     options.plain_window_bytes,
     extra_flat_bytes,
   )?;
   let guard = ShardBudgetGuard::acquire(budget, peak_bytes)?;
+  let (cancel_handle, cancel_guards) = BatchCancelHandle::claim(bucket_count)?;
   let base_reader = plan.reader.ok_or(StoreError::BadRow)?;
   let tasks = build_extent_tasks(
     base_reader,
@@ -714,54 +1435,42 @@ async fn execute_verified_plan_guarded(
     plan.durable_end,
     options.plain_window_bytes,
     buckets,
+    (permits, cancel_guards),
   )?;
+  let in_flight = InFlightBatchGuard::new(guard, cancel_handle);
   let coordinator_tid = std::thread::current().id();
   let results = crate::bulk_pool::run_batch_with_state(tasks, run_extent_task).await;
-  let batch = collect_verified_batch(
+  let held_guard = in_flight.disarm();
+  collect_verified_batch(
     results,
-    extent_count,
+    bucket_count,
     coordinator_tid,
     (plan.inline, plan.span_ranges, plan.total_bytes),
-  )?;
-  Ok((batch, guard))
+    held_guard,
+  )
 }
 
-/// Executes an already-planned [`VerifiedReadPlan`] across [`crate::bulk_pool`] helpers under
-/// `budget` admission (charging peak memory before cloning extra FDs or allocating slabs),
-/// returning verified slabs in deterministic `0..plan.extents.len()` order.
-pub(crate) async fn execute_verified_plan(
-  plan: VerifiedReadPlan,
-  options: ParallelReadOptions,
-  budget: ParallelReadBudget,
-  extra_flat_bytes: usize,
-) -> Result<VerifiedBatch, ParallelReadError> {
-  execute_verified_plan_guarded(plan, options, budget, extra_flat_bytes)
-    .await
-    .map(|(batch, _guard)| batch)
-}
-
-/// Reassembles completed [`ExtentTaskResult`] entries into deterministic `0..extent_count` slab
+/// Reassembles completed [`ExtentTaskResult`] entries into deterministic `0..bucket_count` slab
 /// order, failing closed on the first verification error and recording batch non-vacuity counters.
 fn collect_verified_batch(
   results: Vec<ExtentTaskResult>,
-  extent_count: usize,
+  bucket_count: usize,
   coordinator_tid: ThreadId,
   (inline, span_ranges, total_bytes): (Vec<InlineSpan>, Vec<Range<u32>>, usize),
+  budget_guard: Option<ShardBudgetGuard>,
 ) -> Result<VerifiedBatch, ParallelReadError> {
-  let mut slots: Vec<Option<VerifiedSlab>> = Vec::with_capacity(extent_count);
-  slots.resize_with(extent_count, || None);
+  let mut slots: Vec<Option<VerifiedSlab>> = Vec::with_capacity(bucket_count);
+  slots.resize_with(bucket_count, || None);
   let mut verified_bytes = 0u64;
   let mut worker_tids = Vec::with_capacity(results.len());
   for result in results {
     worker_tids.push(result.ran_on);
     verified_bytes = verified_bytes.saturating_add(result.verified_bytes);
-    let slabs = result.slabs?;
-    for (idx, slab) in slabs {
-      let slot = slots.get_mut(idx).ok_or(StoreError::BadRow)?;
-      *slot = Some(slab);
-    }
+    let slab = result.slab?;
+    let slot = slots.get_mut(result.bucket_idx).ok_or(StoreError::BadRow)?;
+    *slot = Some(slab);
   }
-  let mut ordered = Vec::with_capacity(extent_count);
+  let mut ordered = Vec::with_capacity(bucket_count);
   for slot in slots {
     ordered.push(slot.ok_or(StoreError::BadRow)?);
   }
@@ -771,6 +1480,7 @@ fn collect_verified_batch(
     inline,
     span_ranges,
     total_bytes,
+    budget_guard,
   })
 }
 
@@ -786,9 +1496,8 @@ pub(crate) async fn read_verified_spans(
   let requested_total: u64 = places
     .iter()
     .fold(0u64, |acc, place| acc.saturating_add(place.len));
-  let max_extent = options.max_extent_bytes.unwrap_or_else(|| {
-    derived_extent_bytes(requested_total, crate::bulk_pool::worker_count()).get()
-  });
+  let max_extent =
+    resolve_max_extent_bytes(requested_total, crate::bulk_pool::worker_count(), options)?;
   let plan = disk
     .plan_verified_spans(places, max_bytes, max_extent)
     .await?;
@@ -808,9 +1517,8 @@ pub(crate) async fn read_places_flat(
   let requested_total: u64 = places
     .iter()
     .fold(0u64, |acc, place| acc.saturating_add(place.len));
-  let max_extent = options.max_extent_bytes.unwrap_or_else(|| {
-    derived_extent_bytes(requested_total, crate::bulk_pool::worker_count()).get()
-  });
+  let max_extent =
+    resolve_max_extent_bytes(requested_total, crate::bulk_pool::worker_count(), options)?;
   let plan = disk
     .plan_verified_spans(places, max_bytes, max_extent)
     .await?;
@@ -819,13 +1527,136 @@ pub(crate) async fn read_places_flat(
   } else {
     plan.total_bytes
   };
-  let (batch, _guard) = execute_verified_plan_guarded(plan, options, budget, extra_flat).await?;
+  let batch = execute_verified_plan(plan, options, budget, extra_flat).await?;
   batch.into_flat_chunks()
 }
 
-/// Reads an entire landed payload `(identity, len)` through the parallel verified extent reader
-/// and confirms its whole-payload 256-bit plain BLAKE3 matches `identity` (`vcs_store::keyed_bytes`
-/// production caller).
+/// Derived memory cap for off-shard / pre-`state::install` parallel payload reads when no
+/// shard-local `ShardBudget` is installed on the calling thread: `min(max_extent * max(1, workers)
+/// * INBOX_SLOTS, reserve_per_shard(memory_total, max(1, workers)))` (R3).
+fn derived_off_shard_cap(max_extent: usize, workers: usize) -> Derived<u64> {
+  derived!(
+    {
+      let active = workers.max(1);
+      let worker_window = u64::try_from(
+        max_extent
+          .saturating_mul(active)
+          .saturating_mul(crate::bulk_pool::INBOX_SLOTS),
+      )
+      .unwrap_or(u64::MAX);
+      let shard_share = crate::config::reserve_per_shard(
+        slates_machine::facts::Facts::memory_total(),
+        u64::try_from(active).unwrap_or(1),
+      )
+      .get();
+      if shard_share == 0 {
+        worker_window
+      } else {
+        worker_window.min(shard_share)
+      }
+    },
+    "min(max_extent * max(1, workers) * bulk_pool::INBOX_SLOTS, reserve_per_shard(Facts::memory_total, max(1, workers)))",
+    [
+      "derived_extent_bytes",
+      "bulk_pool::worker_count",
+      "bulk_pool::INBOX_SLOTS",
+      "slates_machine::facts::Facts::memory_total",
+      "config::reserve_per_shard",
+    ]
+  )
+}
+
+/// Verifies whole-payload plain BLAKE3 against `identity`, offloading to a parked `BulkPool`
+/// helper when available or pacing cooperatively on-shard when `workers == 0` (R8, R9).
+async fn verify_whole_payload_identity(
+  data: Vec<u8>,
+  identity: Identity,
+  chunk_bytes: usize,
+) -> Option<Vec<u8>> {
+  if crate::bulk_pool::worker_count() > 0 {
+    let (matches, data) =
+      crate::bulk_pool::spawn_job(move || (*blake3::hash(&data).as_bytes() == identity, data))
+        .join()
+        .await?;
+    return matches.then_some(data);
+  }
+  let step = chunk_bytes.max(PIECE_BYTES);
+  let mut hasher = blake3::Hasher::new();
+  let mut chunks = data.chunks(step).peekable();
+  while let Some(chunk) = chunks.next() {
+    hasher.update(chunk);
+    if chunks.peek().is_some() && slates_rt::futures::current_task().is_some() {
+      slates_rt::futures::yield_now().await;
+    }
+  }
+  (*hasher.finalize().as_bytes() == identity).then_some(data)
+}
+
+/// Streaming piecewise fallback invoked strictly when [`read_keyed_payload`] hits `OverBudget`,
+/// preserving 100% behavioral equivalence with prior `disk.piece` reads under shard memory
+/// pressure.
+async fn read_keyed_payload_piecewise(
+  disk: &StoreHandle,
+  identity: Identity,
+  len: u64,
+  chunk_bytes: usize,
+) -> Option<Vec<u8>> {
+  let len_usize = usize::try_from(len).ok()?;
+  let mut bytes = Vec::new();
+  bytes.try_reserve_exact(len_usize).ok()?;
+  let mut offset = 0u64;
+  while offset < len {
+    let piece = disk.piece(identity, len, offset).await.ok()??;
+    if piece.is_empty() {
+      return None;
+    }
+    let want = usize::try_from(len.saturating_sub(offset)).ok()?;
+    let taken = piece.get(..want.min(piece.len()))?;
+    bytes.extend_from_slice(taken);
+    offset = offset.saturating_add(u64::try_from(taken.len()).ok()?);
+  }
+  verify_whole_payload_identity(bytes, identity, chunk_bytes).await
+}
+
+/// Selects the concrete admission budget for [`read_keyed_payload`]: live shard `ShardBudget`
+/// when on a shard thread, or [`derived_off_shard_cap`] off-shard / pre-`state::install`.
+fn keyed_payload_budget(max_extent: usize, workers: usize) -> ParallelReadBudget {
+  if crate::state::with_state(|_| ()).is_some() {
+    ParallelReadBudget::Shard
+  } else {
+    ParallelReadBudget::Cap(derived_off_shard_cap(max_extent, workers).get())
+  }
+}
+
+/// Flattens `batch` and confirms whole-payload plain BLAKE3 identity (reusing the fused single-
+/// extent digest when present, otherwise offloading whole-payload BLAKE3 through `BulkPool`).
+async fn finish_keyed_payload_batch(
+  batch: VerifiedBatch,
+  identity: Identity,
+  (len_usize, max_extent, fused_single): (usize, usize, bool),
+) -> Option<Vec<u8>> {
+  let fused_digest = fused_single
+    .then(|| {
+      batch
+        .slabs
+        .first()
+        .and_then(|slab| slab.plain_digests.first().copied())
+    })
+    .flatten();
+  let flat = batch.into_flat_chunks().ok()?;
+  if flat.data.len() != len_usize {
+    return None;
+  }
+  match fused_digest {
+    Some(actual) => (actual == identity).then_some(flat.data),
+    None => verify_whole_payload_identity(flat.data, identity, max_extent).await,
+  }
+}
+
+/// Reads an entire landed payload `(identity, len)` via [`StoreHandle::plan_payload_span`] (O(1)
+/// missing / wrong-length rejection with zero disk I/O) and the parallel verified extent reader
+/// under concrete budget admission, falling back piecewise strictly on `OverBudget`, and confirms
+/// its whole-payload 256-bit plain BLAKE3 matches `identity` (`vcs_store::keyed_bytes`).
 pub(crate) async fn read_keyed_payload(
   disk: &StoreHandle,
   identity: Identity,
@@ -836,48 +1667,31 @@ pub(crate) async fn read_keyed_payload(
   }
   let len_usize = usize::try_from(len).ok()?;
   let workers = crate::bulk_pool::worker_count();
-  let max_extent = derived_extent_bytes(len, workers).get();
-  let place = Place {
-    payload: identity,
-    offset: 0,
-    len,
-  };
-  let on_shard = crate::state::with_state(|_| ()).is_some();
-  let budget = if on_shard {
-    ParallelReadBudget::Shard
-  } else {
-    ParallelReadBudget::Cap(u64::MAX)
-  };
-  if len_usize <= max_extent {
-    let options = ParallelReadOptions {
-      max_extent_bytes: Some(max_extent),
-      plain_window_bytes: Some(len_usize),
-    };
-    let batch = read_verified_spans(disk, vec![place], len, options, budget)
-      .await
-      .ok()?;
-    let fused_digest = batch
-      .slabs
-      .first()
-      .and_then(|slab| slab.plain_digests.first().copied());
-    let flat = batch.into_flat_chunks().ok()?;
-    if flat.data.len() != len_usize {
-      return None;
-    }
-    let actual = fused_digest.unwrap_or_else(|| *blake3::hash(&flat.data).as_bytes());
-    return (actual == identity).then_some(flat.data);
-  }
+  let max_extent = derived_extent_bytes(len, workers, None).ok()?.get();
+  let plan = disk
+    .plan_payload_span(identity, len, (0, len), max_extent)
+    .await
+    .ok()??;
+  let budget = keyed_payload_budget(max_extent, workers);
+  let fused_single = len_usize <= max_extent && plan.inline.is_empty() && plan.extents.len() == 1;
   let options = ParallelReadOptions {
     max_extent_bytes: Some(max_extent),
-    plain_window_bytes: None,
+    plain_window_bytes: fused_single.then_some(max_extent),
   };
-  let flat = read_places_flat(disk, vec![place], len, options, budget)
-    .await
-    .ok()?;
-  if flat.data.len() != len_usize {
-    return None;
-  }
-  (*blake3::hash(&flat.data).as_bytes() == identity).then_some(flat.data)
+  let extra_flat = if plan.extents.len() <= 1 && plan.inline.is_empty() {
+    0
+  } else {
+    plan.total_bytes
+  };
+  let batch = match execute_verified_plan(plan, options, budget, extra_flat).await {
+    Ok(batch) => batch,
+    Err(ParallelReadError::OverBudget { .. }) => {
+      STORE_PARALLEL_BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+      return read_keyed_payload_piecewise(disk, identity, len, max_extent).await;
+    }
+    Err(_) => return None,
+  };
+  finish_keyed_payload_batch(batch, identity, (len_usize, max_extent, fused_single)).await
 }
 
 #[cfg(test)]
@@ -1609,7 +2423,8 @@ mod tests {
         let id = land_payload(&disk, 1, bytes.clone()).await;
 
         let before = crate::state::with_state(|state| state.store.admittable()).unwrap();
-        let flat = read_places_flat(
+        // Verify VerifiedBatch holds ShardBudget while alive (P4) and releases exact credit on drop.
+        let held_batch = read_verified_spans(
           &disk,
           vec![Place {
             payload: id,
@@ -1624,7 +2439,13 @@ mod tests {
           ParallelReadBudget::Shard,
         )
         .await
-        .expect("live shard budget admits read");
+        .expect("live shard budget admits batch");
+        let while_batch_alive = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        assert!(
+          while_batch_alive < before,
+          "VerifiedBatch must retain ShardBudget while slabs stay alive"
+        );
+        let flat = held_batch.into_flat_chunks().expect("flatten held batch");
         assert_eq!(flat.data, bytes);
         let after_ok = crate::state::with_state(|state| state.store.admittable()).unwrap();
         assert_eq!(after_ok, before, "budget must return cleanly after success");
@@ -1661,20 +2482,32 @@ mod tests {
           "budget must stay exact after OverBudget refusal"
         );
 
-        // Cancellation safety: start executing a planned read, poll it once, then drop it before
-        // completion and confirm `ShardBudget::admittable()` returns to `before` immediately.
+        // Cancellation safety: start executing a multi-extent planned read on the real shard waker,
+        // assert Poll::Pending with helpers genuinely dispatched on BulkPool, drop the future
+        // mid-flight, prove ShardBudget is NOT prematurely released while helpers are running,
+        // then wait until helpers settle and prove exact credit restoration + early aborts.
+        assert!(
+          crate::bulk_pool::worker_count() > 0,
+          "audit_daemon_stored must run with BulkPool helpers active"
+        );
+        let cancel_len = PIECE_BYTES * 128; // 8 MiB across 128 x 64 KiB extents.
+        let cancel_bytes = deterministic_payload(cancel_len, 709);
+        let cancel_id = land_payload(&disk, 2, cancel_bytes).await;
+        let before_cancel = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        let aborts_before = STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed);
         let plan = disk
           .plan_verified_spans(
             vec![Place {
-              payload: id,
+              payload: cancel_id,
               offset: 0,
-              len: len as u64,
+              len: cancel_len as u64,
             }],
-            len as u64,
+            cancel_len as u64,
             PIECE_BYTES,
           )
           .await
           .unwrap();
+        assert_eq!(plan.extents.len(), 128);
         {
           let mut fut = Box::pin(execute_verified_plan(
             plan,
@@ -1682,21 +2515,374 @@ mod tests {
             ParallelReadBudget::Shard,
             0,
           ));
-          let waker = core::task::Waker::noop();
-          let mut cx = core::task::Context::from_waker(waker);
-          let _ = fut.as_mut().poll(&mut cx);
-          // Drop `fut` immediately (whether Pending or Ready).
+          let first_poll =
+            core::future::poll_fn(|cx| core::task::Poll::Ready(fut.as_mut().poll(cx))).await;
+          assert!(
+            matches!(first_poll, core::task::Poll::Pending),
+            "multi-extent parallel read on real shard waker must suspend Pending on BulkPool"
+          );
+          let while_in_flight = crate::state::with_state(|state| state.store.admittable()).unwrap();
+          assert!(
+            while_in_flight < before_cancel,
+            "ShardBudget must stay charged while BulkPool helpers are in flight"
+          );
+          // Drop `fut` mid-flight while helpers are executing!
+          drop(fut);
         }
-        let after_cancel = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        let right_after_drop = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        assert!(
+          right_after_drop < before_cancel,
+          "dropping future mid-flight must NOT release ShardBudget before helpers settle (before={before_cancel}, right_after_drop={right_after_drop})"
+        );
+        while pending_cancelled_count() > 0 {
+          reclaim_settled_cancellations();
+          if pending_cancelled_count() > 0 {
+            slates_rt::futures::yield_now().await;
+          }
+        }
+        let after_settled = crate::state::with_state(|state| state.store.admittable()).unwrap();
         assert_eq!(
-          after_cancel, before,
-          "budget must return cleanly after future cancellation"
+          after_settled, before_cancel,
+          "exact ShardBudget credit must be restored once cancelled helpers settle"
+        );
+        let aborts_after = STORE_PARALLEL_CANCELLED_ABORTS.load(Ordering::Relaxed);
+        assert!(
+          aborts_after > aborts_before,
+          "cancelled BulkPool helpers must abort early (before={aborts_before}, after={aborts_after})"
+        );
+        assert_eq!(
+          ACTIVE_CLONED_FDS.load(Ordering::Acquire),
+          0,
+          "all cloned FD permits must return to zero once helpers settle"
         );
         true
       },
       std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
     );
     assert!(completed, "live shard budget test completed");
+  }
+
+  /// W13-1 R1 Blocker 1 (red-first): Do: (a) read a 10 MiB (`40 * 256 KiB`) payload with 13
+  /// helpers, `max_extent_bytes: None`, and `plain_window_bytes: Some(262_144)`; (b) read a
+  /// non-tight span (`offset: 100, len: 500` on `1000 B`) with `plain_window_bytes: Some(500)`;
+  /// (c) pass incompatible explicit `max_extent_bytes: Some(PIECE_BYTES * 3)` with
+  /// `plain_window_bytes: Some(PIECE_BYTES * 4)`.
+  /// Expect: (a) exact 40 window digests matching independent `blake3::hash`; (b) and (c) refuse
+  /// `ParallelReadError::Store(StoreError::BadRow)`.
+  #[test]
+  fn r1_b1_fused_plain_window_10mib_13_workers_and_non_tight_refusal() {
+    let store = TestStore::start("w13-r1-b1-window");
+    let disk = store.handle();
+    let workers = 13usize;
+    let mut pool = BulkPool::start_with(
+      derived!(
+        workers,
+        "13 helpers for 10 MiB window alignment test",
+        ["test"]
+      ),
+      derived!(32usize, "test waiter bound", ["test"]),
+    );
+    let runtime = test_runtime(1);
+
+    run_on_shard(&runtime, pool.end(), move || async move {
+      let window_bytes = 262_144usize;
+      let total_len = 40 * window_bytes; // 10 MiB = 40 * 256 KiB
+      let (id_10m, expected_digests) = land_large_sliced_payload(&disk, 1, total_len, 5_151).await;
+      assert_eq!(expected_digests.len(), 40);
+
+      let cap = (total_len as u64) * 4;
+      let batch = read_verified_spans(
+        &disk,
+        vec![Place {
+          payload: id_10m,
+          offset: 0,
+          len: total_len as u64,
+        }],
+        total_len as u64,
+        ParallelReadOptions {
+          max_extent_bytes: None,
+          plain_window_bytes: Some(window_bytes),
+        },
+        ParallelReadBudget::Cap(cap),
+      )
+      .await
+      .expect("10 MiB 13-worker fused 256 KiB read succeeds");
+      let got_digests: Vec<Identity> = batch
+        .slabs
+        .iter()
+        .flat_map(|slab| slab.plain_digests.iter().copied())
+        .collect();
+      assert_eq!(
+        got_digests.len(),
+        40,
+        "10 MiB payload must yield exactly 40 fused 256 KiB digests"
+      );
+      assert_eq!(
+        got_digests, expected_digests,
+        "fused 256 KiB digests must match window-by-window blake3::hash"
+      );
+
+      // (b) Non-tight span (offset: 100, len: 500 on 1000 B) with plain_window_bytes: Some(500).
+      let small = deterministic_payload(1_000, 5_152);
+      let small_id = land_payload(&disk, 2, small).await;
+      let non_tight_err = read_verified_spans(
+        &disk,
+        vec![Place {
+          payload: small_id,
+          offset: 100,
+          len: 500,
+        }],
+        500,
+        ParallelReadOptions {
+          max_extent_bytes: None,
+          plain_window_bytes: Some(500),
+        },
+        ParallelReadBudget::Cap(cap),
+      )
+      .await
+      .unwrap_err();
+      assert!(
+        matches!(non_tight_err, ParallelReadError::Store(StoreError::BadRow)),
+        "non-tight plain_window span must refuse BadRow, got {non_tight_err:?}"
+      );
+
+      // (c) Incompatible explicit max_extent_bytes with plain_window_bytes.
+      let incompat_err = read_verified_spans(
+        &disk,
+        vec![Place {
+          payload: id_10m,
+          offset: 0,
+          len: total_len as u64,
+        }],
+        total_len as u64,
+        ParallelReadOptions {
+          max_extent_bytes: Some(PIECE_BYTES * 3),
+          plain_window_bytes: Some(PIECE_BYTES * 4),
+        },
+        ParallelReadBudget::Cap(cap),
+      )
+      .await
+      .unwrap_err();
+      assert!(
+        matches!(incompat_err, ParallelReadError::Store(StoreError::BadRow)),
+        "incompatible explicit max_extent_bytes must refuse BadRow, got {incompat_err:?}"
+      );
+    });
+
+    runtime.shutdown().expect("test runtime shuts down");
+    pool.stop();
+  }
+
+  /// W13-1 R1 Blocker 4 (red-first): Do: dispatch 12 concurrent multi-extent parallel reads
+  /// simultaneously across a 6-helper `BulkPool` (`derived_fd_ceiling = 6 * 2 = 12`), sampling
+  /// process open FDs during the burst.
+  /// Expect: peak extra FDs never exceed `concurrent_tasks + derived_fd_ceiling` (whereas
+  /// unbounded `12 * 5 = 60` cloned FDs breaches the ceiling), every task returns byte-exact data,
+  /// and `fd_after == fd_before`.
+  #[cfg(unix)]
+  #[test]
+  fn r1_b4_concurrent_parallel_reads_stay_within_derived_fd_ceiling() {
+    let store = TestStore::start("w13-r1-b4-fds");
+    let disk = store.handle();
+    let workers = 6usize;
+    let mut pool = BulkPool::start_with(
+      derived!(workers, "6 helpers for concurrent FD bound test", ["test"]),
+      derived!(64usize, "test waiter bound", ["test"]),
+    );
+    let runtime = test_runtime(1);
+
+    let (peak_delta, fd_before, fd_after) =
+      run_on_shard(&runtime, pool.end(), move || async move {
+        let total_len = PIECE_BYTES * 64; // 4 MiB across 64 x 64 KiB extents.
+        let payload = deterministic_payload(total_len, 6_161);
+        let id = land_payload(&disk, 1, payload.clone()).await;
+        let cap = (total_len as u64) * 2;
+        let expected_hash = *blake3::hash(&payload).as_bytes();
+
+        // Warm one batch so lazy runtime/pool state settles before FD baseline.
+        let warm = read_places_flat(
+          &disk,
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: total_len as u64,
+          }],
+          total_len as u64,
+          ParallelReadOptions {
+            max_extent_bytes: Some(PIECE_BYTES * 2),
+            plain_window_bytes: None,
+          },
+          ParallelReadBudget::Cap(cap),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*blake3::hash(&warm.data).as_bytes(), expected_hash);
+
+        let fd_before = open_fd_count();
+        let concurrent = 12usize;
+        let (done_tx, mut done_rx) =
+          slates_rt::sync::channel_with::<Identity>(concurrent, concurrent).expect("done channel");
+        let mut tasks = Vec::with_capacity(concurrent);
+        for _ in 0..concurrent {
+          let handle = disk.clone();
+          let tx = done_tx.clone();
+          tasks.push(
+            slates_rt::futures::spawn(async move {
+              let flat = read_places_flat(
+                &handle,
+                vec![Place {
+                  payload: id,
+                  offset: 0,
+                  len: total_len as u64,
+                }],
+                total_len as u64,
+                ParallelReadOptions {
+                  max_extent_bytes: Some(PIECE_BYTES * 2),
+                  plain_window_bytes: None,
+                },
+                ParallelReadBudget::Cap(cap),
+              )
+              .await
+              .unwrap();
+              let _ = tx.try_send(*blake3::hash(&flat.data).as_bytes());
+            })
+            .expect("spawn concurrent parallel read task"),
+          );
+        }
+        // Sample open FDs while concurrent tasks execute across BulkPool.
+        let mut peak_fds = open_fd_count();
+        for _ in 0..32 {
+          peak_fds = peak_fds.max(open_fd_count());
+          slates_rt::futures::yield_now().await;
+        }
+        for _ in 0..concurrent {
+          let got = done_rx.recv().await.expect("concurrent task completes");
+          peak_fds = peak_fds.max(open_fd_count());
+          assert_eq!(got, expected_hash);
+        }
+        for task in tasks {
+          slates_rt::futures::join(task)
+            .await
+            .expect("join concurrent task");
+        }
+        drop(done_tx);
+        drop(done_rx);
+
+        // Explicitly saturate all FD permits and verify a multi-extent read degrades smoothly to 1
+        // FD (`base_reader` only) without cloning any extra descriptors or failing.
+        let ceiling = derived_parallel_fd_budget(workers).get();
+        let held_permits = FdPermitBatch::try_acquire_up_to(ceiling, ceiling);
+        assert_eq!(held_permits.count(), ceiling);
+        let saturated = read_places_flat(
+          &disk,
+          vec![Place {
+            payload: id,
+            offset: 0,
+            len: total_len as u64,
+          }],
+          total_len as u64,
+          ParallelReadOptions {
+            max_extent_bytes: Some(PIECE_BYTES * 2),
+            plain_window_bytes: None,
+          },
+          ParallelReadBudget::Cap(cap),
+        )
+        .await
+        .expect("saturated FD permits must degrade cleanly to 1 FD");
+        assert_eq!(*blake3::hash(&saturated.data).as_bytes(), expected_hash);
+        assert_eq!(ACTIVE_CLONED_FDS.load(Ordering::Acquire), ceiling);
+        drop(held_permits);
+        assert_eq!(ACTIVE_CLONED_FDS.load(Ordering::Acquire), 0);
+
+        let fd_after = open_fd_count();
+        (peak_fds.saturating_sub(fd_before), fd_before, fd_after)
+      });
+
+    runtime.shutdown().expect("test runtime shuts down");
+    pool.stop();
+
+    assert_eq!(
+      fd_after, fd_before,
+      "zero leaked FDs after concurrent burst"
+    );
+    // 12 concurrent tasks hold at most 12 base_readers + 12 cloned FD permits (= 24);
+    // unbounded cloning opens 12 base + 12 * 5 clones = 72 FDs.
+    let bound = 12 + workers * crate::bulk_pool::INBOX_SLOTS;
+    assert!(
+      peak_delta <= bound,
+      "concurrent parallel reads exceeded derived FD ceiling: peak_delta={peak_delta}, bound={bound}"
+    );
+  }
+
+  /// W13-1 R1 Blocker 5 (red-first): Do: (a) call `read_keyed_payload` with a wrong length on a
+  /// landed multi-piece payload and verify `None` with ZERO disk extent bytes read (O(1)
+  /// `plan_payload_span` rejection); (b) on a live daemon shard, drain `ShardBudget` below the
+  /// payload size and call `read_keyed_payload`.
+  /// Expect: (a) `None` with `STORE_PARALLEL_EXTENT_BYTES` delta == 0; (b) `Some(expected)` via
+  /// budget fallback matching prior `disk.piece` behavior.
+  #[test]
+  fn r1_b5_keyed_payload_wrong_len_zero_io_and_over_budget_falls_back() {
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    let completed = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let disk = crate::state::with_state(|state| state.vcs_disk.clone())
+          .flatten()
+          .expect("daemon has vcs_disk");
+        let len = PIECE_BYTES * 4 + 321;
+        let bytes = deterministic_payload(len, 8_181);
+        let id = land_payload(&disk, 1, bytes.clone()).await;
+
+        // (a) Wrong length must reject in O(1) via plan_payload_span with zero extent reads.
+        let extent_bytes_before = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
+        let wrong_len = read_keyed_payload(&disk, id, (PIECE_BYTES * 2) as u64).await;
+        let extent_bytes_after = STORE_PARALLEL_EXTENT_BYTES.load(Ordering::Relaxed);
+        assert_eq!(wrong_len, None, "wrong length must return None");
+        assert_eq!(
+          extent_bytes_after, extent_bytes_before,
+          "wrong-length read_keyed_payload must do zero disk I/O via plan_payload_span"
+        );
+
+        // (b) Under ShardBudget pressure, read_keyed_payload must still return Some(bytes) and
+        // count the piecewise budget fallback.
+        let before = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        let fallbacks_before = STORE_PARALLEL_BUDGET_FALLBACKS.load(Ordering::Relaxed);
+        let drain = before.saturating_sub((PIECE_BYTES / 2) as u64);
+        let held = crate::state::with_state(|state| state.store.reserve(drain))
+          .unwrap()
+          .expect("drain shard budget");
+        let got = read_keyed_payload(&disk, id, len as u64).await;
+        let _ = crate::state::with_state(|state| state.store.budget.release(held));
+        assert_eq!(
+          got,
+          Some(bytes),
+          "read_keyed_payload must preserve keyed_bytes equivalence under ShardBudget pressure"
+        );
+        let fallbacks_after = STORE_PARALLEL_BUDGET_FALLBACKS.load(Ordering::Relaxed);
+        assert!(
+          fallbacks_after > fallbacks_before,
+          "OverBudget fallback must advance STORE_PARALLEL_BUDGET_FALLBACKS"
+        );
+        let after = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        assert_eq!(after, before, "shard budget restored cleanly");
+
+        // (c) Multi-extent payload (> max_extent) exercises BulkPool-offloaded whole-payload
+        // BLAKE3 verification cleanly on a live shard.
+        let multi_len = PIECE_BYTES * 40 + 777; // > 2 MiB max_extent
+        let multi_bytes = deterministic_payload(multi_len, 8_182);
+        let multi_id = land_payload(&disk, 2, multi_bytes.clone()).await;
+        let multi_got = read_keyed_payload(&disk, multi_id, multi_len as u64).await;
+        assert_eq!(multi_got, Some(multi_bytes));
+        let after_multi = crate::state::with_state(|state| state.store.admittable()).unwrap();
+        assert_eq!(
+          after_multi, before,
+          "multi-extent keyed payload must restore exact shard budget"
+        );
+        true
+      },
+      std::time::Duration::from_nanos(10 * crate::daemon::LIVENESS_BUDGET_NS),
+    );
+    assert!(completed, "r1_b5 test completed");
   }
 
   /// W13-1 Done-When #4 (Release-mode 153 MiB benchmark): Do: land a real 153 MiB payload into an
@@ -1766,7 +2952,9 @@ mod tests {
       let mut par_flat_keyed_ms = Vec::with_capacity(rounds);
 
       let cap = max_bytes * 4;
-      let extent_cap = derived_extent_bytes(max_bytes, workers).get();
+      let extent_cap = derived_extent_bytes(max_bytes, workers, Some(window_bytes))
+        .unwrap()
+        .get();
 
       for round in 0..rounds {
         // 1. Metadata planning latency alone.
