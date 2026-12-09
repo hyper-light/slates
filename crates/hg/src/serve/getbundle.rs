@@ -994,6 +994,20 @@ impl Answering {
     self.walk.as_ref()?.peek_next_chunks(room)
   }
 
+  /// Configures cooperative gathering continuation and pipelined chunk-batch sizing on an active
+  /// `stream2` reply ([`crate::render::Streaming::set_stream_pacing`]).
+  pub fn set_stream_pacing(
+    &mut self,
+    cooperative_yield: Option<(fn() -> bool, u64)>,
+    chunk_batch_cap: Option<u64>,
+  ) {
+    if let Some(stream) = &mut self.stream {
+      stream
+        .streaming
+        .set_stream_pacing(cooperative_yield, chunk_batch_cap);
+    }
+  }
+
   /// Estimated total framed payload bytes once a `stream2` clone's count stage completes
   /// (`Counted::Served`), including derived per-file entry headers, bundle2 stream/part/chunk
   /// framing, and any pre-encoded trailing parts so `BulkRecorder::reserve_hint` avoids a 2x

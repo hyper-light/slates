@@ -364,6 +364,22 @@ fn reply_write_window(request_room: u64) -> usize {
     .max(slates_http::MAX_LINE)
 }
 
+/// Shape: number of `slates_mem::large::floor()` slabs per pipelined Hg stream chunk batch (`2`
+/// slabs = 2 MiB on 16 KiB pages, 512 KiB on 4 KiB pages): matches one Hg push segment (`2 MiB`)
+/// so `Store::visit_places_bytes` coalesces whole segments while 1-deep `ChunkPrefetch` overlaps
+/// store BLAKE3 verification with shard emission and TCP writes instead of blocking on a single
+/// whole-repository `Want::Chunks` ask.
+const STREAM_CHUNK_BATCH_SLABS: u64 = 2;
+
+/// Derived: pipelined `Want::Chunks` batch cap for Hg stream clones (`STREAM_CHUNK_BATCH_SLABS` ×
+/// `slates_mem::large::floor()`, floored at 1 byte).
+fn stream_chunk_batch_bytes() -> u64 {
+  u64::try_from(slates_mem::large::floor())
+    .unwrap_or(u64::MAX)
+    .saturating_mul(STREAM_CHUNK_BATCH_SLABS)
+    .max(1)
+}
+
 /// Format: bytes remembered by the per-shard link and engine statistics before both sums are halved, matching
 /// `crate::vcs_store::upload::LINK_MEMORY` (64 MiB, a few clones of a mid-sized repository so old links fade).
 const COMPRESSION_MEMORY_BYTES: u64 = 64 << 20;
@@ -1829,6 +1845,9 @@ impl<S: HgStores> HgExchange<S> {
     let id = self.repository.id;
     let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
+    let cooperative_yield = (quantum > 0 && ceiling > 0)
+      .then_some((slates_rt::futures::others_waiting as fn() -> bool, ceiling));
+    streamed.set_stream_pacing(cooperative_yield, Some(stream_chunk_batch_bytes()));
     let write_window = reply_write_window(self.request_room);
     let mut admission = Admission::new(room);
     let start = slates_rt::futures::now_ns();

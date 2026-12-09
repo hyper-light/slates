@@ -304,6 +304,24 @@ impl Producing {
     }
   }
 
+  /// Configures cooperative gathering continuation and pipelined chunk-batch sizing on an active
+  /// `stream_out` or `stream2` reply ([`crate::render::Streaming::set_stream_pacing`]).
+  pub fn set_stream_pacing(
+    &mut self,
+    cooperative_yield: Option<(fn() -> bool, u64)>,
+    chunk_batch_cap: Option<u64>,
+  ) {
+    match self {
+      Producing::Bundle(answering) => {
+        answering.set_stream_pacing(cooperative_yield, chunk_batch_cap);
+      }
+      Producing::Revlogs(streaming) => {
+        streaming.set_stream_pacing(cooperative_yield, chunk_batch_cap);
+      }
+      Producing::Lookup(_) => {}
+    }
+  }
+
   /// Estimated total payload bytes once a stream clone's count stage completes (`Counted::Served`),
   /// including derived per-file and bundle2 framing overhead, used to pre-size `BulkRecorder`
   /// cleanly within shard admission ceilings.

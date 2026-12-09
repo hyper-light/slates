@@ -1191,6 +1191,15 @@ pub struct Streaming {
   /// Memoized `b'P'` payload-table lookups (`payload_idx -> PayloadId`), bounded by distinct
   /// landed segments in this repository (~tens of entries).
   payload_cache: BTreeMap<u32, crate::index::PayloadId>,
+  /// Optional cooperative shard yield predicate (`others_waiting`) and hard turn ceiling
+  /// (`step_ceiling_ns`) so [`gather_walk`] keeps its open LSM range iterators alive across
+  /// slices while uncontended instead of tearing down and re-opening every run per slice, while
+  /// still yielding within one slice when another task waits (R9).
+  cooperative_yield: Option<(fn() -> bool, u64)>,
+  /// Optional byte cap for each [`Want::Chunks`] and [`Streaming::peek_next_chunks`] batch so
+  /// 1-deep `ChunkPrefetch` pipelines store reads with shard emission and TCP writes instead of
+  /// blocking on one monolithic whole-repository fetch.
+  chunk_batch_cap: Option<u64>,
 }
 
 /// A log the count walk sized, for the index to keep ([`Recount::keep_counted`]): each revision's chunk length.
@@ -1451,12 +1460,21 @@ struct GatherStep {
   rows_most: u64,
   /// The content store's reads when it began.
   reads_at: u64,
-  /// The rows walked.
+  /// The content store's reads at the start of the active slice checkpoint.
+  slice_reads_at: u64,
+  /// The rows walked across the entire step.
   rows: u64,
+  /// The rows walked since the last slice checkpoint.
+  slice_rows: u64,
   /// Nanoseconds spent advancing rows (excluding initial table opens already charged by `reads`).
   row_ns: u64,
   /// What a row costs ([`row_charge`]).
   row_bytes: u64,
+  /// Timestamp when this step began (when `copy.clock` is set), bounding uncontended walks to
+  /// `cooperative_yield`'s ceiling.
+  began_ns: Option<u64>,
+  /// Optional `(others_waiting, ceiling_ns)` cooperative continuation gate.
+  cooperative_yield: Option<(fn() -> bool, u64)>,
   /// The tables its walks met, for the tests' rule.
   #[cfg(test)]
   tables: u64,
@@ -1464,32 +1482,63 @@ struct GatherStep {
 
 impl GatherStep {
   /// A step beginning now over `store`.
-  fn begin(store: &ContentStore, copy: Option<StepCopy>) -> GatherStep {
+  fn begin(
+    store: &ContentStore,
+    copy: Option<StepCopy>,
+    cooperative_yield: Option<(fn() -> bool, u64)>,
+  ) -> GatherStep {
+    let reads = store.reads();
+    let began_ns = copy.and_then(|copy| copy.clock).map(|now| now());
     GatherStep {
       copy,
       rows_most: rows_a_step(store),
-      reads_at: store.reads(),
+      reads_at: reads,
+      slice_reads_at: reads,
       rows: 0,
+      slice_rows: 0,
       row_ns: 0,
       row_bytes: row_charge(),
+      began_ns,
+      cooperative_yield,
       #[cfg(test)]
       tables: 0,
     }
   }
 
-  /// Whether it has spent what it may: whether one more row would take it past its budget (a row at least, so a budget
-  /// below a row's cost still moves). Judged before the row, so a step passes its budget only by a table the row's walk
-  /// opens, a read it cannot see coming (main 01a20182's ruling of 2026-11-27 23:39: no step past its slice by more than
-  /// a row's or a read's cost).
-  fn spent(&self, store: &ContentStore) -> bool {
-    self.rows > 0
+  /// Whether the active slice has reached its byte/row budget.
+  fn slice_spent(&self, store: &ContentStore) -> bool {
+    self.slice_rows > 0
       && match self.copy {
         Some(copy) => {
-          let reads = store.reads().saturating_sub(self.reads_at);
-          gather_spent(store, copy, (self.rows.saturating_add(1), reads)) > copy.bytes
+          let reads = store.reads().saturating_sub(self.slice_reads_at);
+          gather_spent(store, copy, (self.slice_rows.saturating_add(1), reads)) > copy.bytes
         }
-        None => self.rows >= self.rows_most,
+        None => self.slice_rows >= self.rows_most,
       }
+  }
+
+  /// Whether this step must stop now: yields at the first slice budget when no cooperative gate is
+  /// configured, when another task waits on the shard (`others_waiting()`), or when the hard turn
+  /// ceiling (`ceiling_ns`) elapses; otherwise keeps the open range iterators alive and starts a
+  /// fresh slice checkpoint so uncontended walks never thrash `ContentStore` opens.
+  fn spent(&mut self, store: &ContentStore) -> bool {
+    if !self.slice_spent(store) {
+      return false;
+    }
+    let Some((others_waiting, ceiling_ns)) = self.cooperative_yield else {
+      return true;
+    };
+    if ceiling_ns == 0 || others_waiting() {
+      return true;
+    }
+    if let (Some(began), Some(now)) = (self.began_ns, self.copy.and_then(|copy| copy.clock))
+      && now().saturating_sub(began) >= ceiling_ns
+    {
+      return true;
+    }
+    self.slice_rows = 0;
+    self.slice_reads_at = store.reads();
+    false
   }
 }
 
@@ -1515,6 +1564,8 @@ impl Default for Streaming {
       sizing: Vec::new(),
       chain_base: 0,
       payload_cache: BTreeMap::new(),
+      cooperative_yield: None,
+      chunk_batch_cap: None,
       tally: StageTally::default(),
       step_copy: None,
       #[cfg(test)]
@@ -1677,15 +1728,40 @@ impl Streaming {
       } else {
         return None;
       };
-    let cap = if self.room_hint > 0 {
+    let hint = if self.room_hint > 0 {
       self.room_hint.min(room)
     } else {
       room
     };
+    let cap = self.effective_chunk_cap(hint);
     let batch = self
       .collect_chunk_places((start_seq, start_rev), places_asked, cap)
       .ok()?;
     (!batch.places.is_empty()).then_some(batch.places)
+  }
+
+  /// Configures cooperative gathering continuation and pipelined chunk-batch sizing for live
+  /// async shard turns: keeps open range iterators alive while uncontended (`!others_waiting()`)
+  /// up to `ceiling_ns` (yielding at the first slice whenever another task waits, preserving R9),
+  /// and bounds each [`Want::Chunks`] / [`Streaming::peek_next_chunks`] batch to `chunk_batch_cap`
+  /// so store verification overlaps with shard emission and TCP writes.
+  pub fn set_stream_pacing(
+    &mut self,
+    cooperative_yield: Option<(fn() -> bool, u64)>,
+    chunk_batch_cap: Option<u64>,
+  ) {
+    self.cooperative_yield = cooperative_yield;
+    self.chunk_batch_cap = chunk_batch_cap.filter(|cap| *cap > 0);
+  }
+
+  /// Effective byte cap for a chunk batch within `room`, bounded by `self.chunk_batch_cap` when
+  /// configured and `u32::MAX`.
+  fn effective_chunk_cap(&self, room: u64) -> u64 {
+    let base = match self.chunk_batch_cap {
+      Some(cap) => room.min(cap),
+      None => room,
+    };
+    base.min(u64::from(u32::MAX))
   }
 
   /// Whether the stream is currently emitting split-log data chunks (`Stage::Data`).
@@ -1818,7 +1894,7 @@ impl Streaming {
       let allow_direct = !matches!(self.stage, Stage::Counting(_));
       self.gathering = Some(Gathering::at(log.clone(), allow_direct));
     }
-    let mut step = GatherStep::begin(store, self.step_copy);
+    let mut step = GatherStep::begin(store, self.step_copy, self.cooperative_yield);
     let room = self.room_hint;
     let ended = match self.gathering.as_mut() {
       Some(gathering) => gather(
@@ -2030,7 +2106,8 @@ impl Streaming {
       return Ok(true);
     }
     self.chunks.clear();
-    let batch = self.collect_chunk_places((seq, rev), places_asked, self.room_hint)?;
+    let cap = self.effective_chunk_cap(self.room_hint);
+    let batch = self.collect_chunk_places((seq, rev), places_asked, cap)?;
     self.want = Some(Want::Chunks {
       places: batch.places,
     });
@@ -2935,6 +3012,7 @@ fn gather_walk<'s>(
       return Ok(Some(ended));
     }
     step.rows = step.rows.saturating_add(1);
+    step.slice_rows = step.slice_rows.saturating_add(1);
   }
 }
 
@@ -2963,7 +3041,7 @@ pub(crate) fn gathered_stepped(
   let mut observed = (0_u64, 0_u64);
   let mut all_wall = (0_u64, 0_u64);
   loop {
-    let mut step = GatherStep::begin(store, Some(copy));
+    let mut step = GatherStep::begin(store, Some(copy), None);
     let began = clock();
     let ended = gather(
       &mut gathering,

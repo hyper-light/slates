@@ -287,6 +287,18 @@ impl Streamed {
     self.answering.peek_next_chunks(room)
   }
 
+  /// Configures cooperative gathering continuation and pipelined chunk-batch sizing for live
+  /// async shard turns ([`crate::render::Streaming::set_stream_pacing`]).
+  pub fn set_stream_pacing(
+    &mut self,
+    cooperative_yield: Option<(fn() -> bool, u64)>,
+    chunk_batch_cap: Option<u64>,
+  ) {
+    self
+      .answering
+      .set_stream_pacing(cooperative_yield, chunk_batch_cap);
+  }
+
   /// Mathematically exact HTTP response body byte length when known upfront for an uncompressed
   /// stream (`stream_out` or `stream2` over a sized repository), or `None` when compressed or
   /// dynamic so `Content-Length` can never mismatch emitted bytes (LR-3).

@@ -1022,3 +1022,143 @@ fn lr4_peek_next_chunks_prefetches_inline_file_logs() {
     "LR-4 must allow peek_next_chunks on inline file logs"
   );
 }
+
+/// Runs `streaming` to completion over `history` with a fixed `StepCopy` and huge room, returning
+/// `(emitted_bytes, index_steps, index_reads, gather_steps, exact_prefetch_hits)`.
+fn drive_stream_with_prefetch(
+  history: &History,
+  mut streaming: crate::render::Streaming,
+  step_copy: crate::render::StepCopy,
+) -> (Vec<u8>, u64, u64, usize, u64) {
+  let mut source = warm_mixed_source(history);
+  let mut out = Vec::new();
+  let mut prefetched: Option<Vec<crate::render::StoredPlace>> = None;
+  let (mut gather_steps, mut prefetch_hits) = (0_usize, 0_u64);
+  streaming.set_step_copy(step_copy);
+  loop {
+    if let Some(want) = streaming.wants().cloned() {
+      match want {
+        crate::render::Want::Rows { logs } => streaming.give_rows(source.rows(&logs).unwrap()),
+        crate::render::Want::Chunks { places } => {
+          if prefetched.take().as_ref() == Some(&places) {
+            prefetch_hits += 1;
+          }
+          streaming.give_chunks(source.chunks(&places).unwrap());
+          prefetched = streaming.peek_next_chunks(u64::MAX);
+        }
+        crate::render::Want::Texts { .. } => panic!("unexpected Want::Texts in stream"),
+      }
+    }
+    let more = streaming
+      .step(
+        &history.built.index,
+        &history.built.store,
+        &mut room(),
+        &mut out,
+      )
+      .unwrap();
+    gather_steps += streaming.take_gather_trace().len();
+    if !more {
+      break;
+    }
+  }
+  let tally = streaming.take_tally();
+  (
+    out,
+    tally.index.steps,
+    tally.index.reads,
+    gather_steps,
+    prefetch_hits,
+  )
+}
+
+/// Predicate modeling an uncontended shard (`others_waiting() == false`).
+fn never_waiting() -> bool {
+  false
+}
+
+/// Predicate modeling a contended shard (`others_waiting() == true`, R9 yield).
+fn always_waiting() -> bool {
+  true
+}
+
+/// W12-A2 live diagnosis (cooperative gather pacing + pipelined chunk batching):
+/// Do: build a multi-run sized repository (simulating `push_full` + `push_inc` unmerged runs) and
+/// stream it with a tiny `StepCopy::bytes` smaller than one table-open read charge under three
+/// pacing configurations: (a) contended (`always_waiting`), (b) uncontended (`never_waiting` with
+/// hard ceiling), and (c) uncontended + pipelined `chunk_batch_cap` over a huge admission `room`.
+/// Expect: (1) contended pacing yields per slice (`gather_steps > 1`, preserving R9),
+/// (2) uncontended cooperative pacing finishes gathering in 1 step with far fewer `ContentStore`
+/// reads (eliminating the 1-row iterator-teardown death spiral), (3) pipelined `chunk_batch_cap`
+/// produces exact `peek_next_chunks` matches (`prefetch_hits >= 2`), and (4) all three emit
+/// byte-for-byte identical stream output.
+#[test]
+fn w12_a2_cooperative_gather_and_pipelined_chunk_batches() {
+  let mut history = History::new();
+  for rev in 0..8 {
+    history.append(&Change {
+      files: vec![
+        (0, 2_000 + rev * 50, true),
+        (1, 2_000 + rev * 40, true),
+        (2, 2_000 + rev * 30, true),
+      ],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    });
+    history
+      .built
+      .index
+      .rows()
+      .seal_all(&mut history.built.store)
+      .unwrap();
+  }
+  let batch = landed_with_locators(&history, &[]);
+  crate::push::sized::keep(&mut history.built.index, &mut history.built.store, &batch).unwrap();
+  history
+    .built
+    .index
+    .rows()
+    .seal_all(&mut history.built.store)
+    .unwrap();
+
+  // Tiny byte slice (< 1 read_charge) reproduces the exact live 1-row gather death spiral.
+  let tight_copy = crate::render::StepCopy::unlearned(1_024, 128);
+
+  let mut contended = crate::render::Streaming::default();
+  contended.set_stream_pacing(Some((always_waiting, 100_000_000)), None);
+  let (out_contended, steps_c, reads_c, gathers_c, _) =
+    drive_stream_with_prefetch(&history, contended, tight_copy);
+
+  let mut uncontended = crate::render::Streaming::default();
+  uncontended.set_stream_pacing(Some((never_waiting, 100_000_000)), None);
+  let (out_uncontended, steps_u, reads_u, gathers_u, _) =
+    drive_stream_with_prefetch(&history, uncontended, tight_copy);
+
+  let mut pipelined = crate::render::Streaming::default();
+  pipelined.set_stream_pacing(Some((never_waiting, 100_000_000)), Some(6_000));
+  let (out_pipelined, _, _, gathers_p, prefetch_hits) =
+    drive_stream_with_prefetch(&history, pipelined, tight_copy);
+
+  assert!(
+    gathers_c > 10,
+    "contended gather must yield per slice for R9, got {gathers_c}"
+  );
+  assert_eq!(
+    gathers_u, 1,
+    "uncontended gather must keep open iterators in 1 step"
+  );
+  assert_eq!(
+    gathers_p, 1,
+    "pipelined gather must keep open iterators in 1 step"
+  );
+  assert!(
+    reads_u * 3 < reads_c && steps_u < steps_c,
+    "uncontended gather must crush thrash: reads {reads_u} vs {reads_c}, steps {steps_u} vs {steps_c}"
+  );
+  assert!(
+    prefetch_hits >= 2,
+    "pipelined chunk_batch_cap must produce exact peek_next_chunks overlaps, got {prefetch_hits}"
+  );
+  assert_eq!(out_contended, out_uncontended);
+  assert_eq!(out_contended, out_pipelined);
+}
