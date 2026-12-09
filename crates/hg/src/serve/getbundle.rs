@@ -2223,13 +2223,17 @@ impl PendingDecodeBatch {
   }
 }
 
+/// Drop-time budget release hook `(owner, bytes, on_drop)` attached to a [`DecodedChunkBatch`].
+type BatchReleaseHook = (u64, u64, fn(u64, u64));
+
 /// Decoded chunk bytes and per-item outcomes produced by [`decode_chunks_batch`] or parallel
 /// [`decode_chunks_slice`] calls and delivered via [`Answering::give_decoded_batch`].
 ///
 /// Stores worker [`DecodedChunksSlice`] buffers directly without re-copying decoded plain bytes or
 /// outcome vectors on the owning shard thread (eliminating both 2x transient plain RAM and
 /// multi-MiB Shard-0 copies; R4, R9), and optionally carries a zero-allocation drop hook
-/// `(bytes, on_drop)` so caller budget reservations stay charged until the decoded buffers drop.
+/// `(owner, bytes, on_drop)` so caller budget reservations stay charged until the decoded buffers
+/// drop and remain bound to their owning shard incarnation.
 #[derive(Debug)]
 pub struct DecodedChunkBatch {
   tag: DecodeBatchTag,
@@ -2242,13 +2246,13 @@ pub struct DecodedChunkBatch {
   /// every live chunk completed.
   pub stored_data: Option<Vec<u8>>,
   /// Optional caller-owned drop hook releasing live-decoded budget reservations on drop.
-  release: Option<(u64, fn(u64))>,
+  release: Option<BatchReleaseHook>,
 }
 
 impl Drop for DecodedChunkBatch {
   fn drop(&mut self) {
-    if let Some((bytes, on_drop)) = self.release.take() {
-      on_drop(bytes);
+    if let Some((owner, bytes, on_drop)) = self.release.take() {
+      on_drop(owner, bytes);
     }
   }
 }
@@ -2295,10 +2299,11 @@ impl DecodedChunkBatch {
     }
   }
 
-  /// Attaches a drop-time budget release hook for `bytes` held live by this decoded batch.
-  pub fn with_release(mut self, bytes: u64, on_drop: fn(u64)) -> Self {
+  /// Attaches a drop-time budget release hook for `bytes` owned by `owner` held live by this
+  /// decoded batch.
+  pub fn with_release(mut self, owner: u64, bytes: u64, on_drop: fn(u64, u64)) -> Self {
     if bytes > 0 {
-      self.release = Some((bytes, on_drop));
+      self.release = Some((owner, bytes, on_drop));
     }
     self
   }
@@ -6772,7 +6777,7 @@ impl Walk {
     let left = room.left();
     self.files.room = self.chunk_batch_room(left);
     self.files.raw_room = left.min(store.text_bytes_a_step());
-    let limit = batch_row_limit::<Ahead>(store, left);
+    let limit = batch_row_limit::<Ahead>(store, left).max(1);
     let target = self.ahead_target_bytes(left, AHEAD_PREFETCH_DEPTH);
     if self.try_fill_file_locators(store, open_path, (limit, target, true), room)? {
       return Ok(true);

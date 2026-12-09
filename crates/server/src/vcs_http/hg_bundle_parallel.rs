@@ -100,6 +100,15 @@ const ZLIB_ADLER32_BYTES: usize = 4;
 /// [`run_zlib_work_on_pool`] (`ready` worker outputs + destination `out` buffer = `2`; R3, R4).
 const ZLIB_OUTPUT_CONCURRENT_COPIES: u64 = 2;
 
+/// Shape: low bit width reserved for the thread-local [`crate::state`] incarnation generation
+/// inside a packed `(shard, generation)` owner token (upper `16` bits hold
+/// `ShardState::shard: u16`; R3).
+const OWNER_GEN_BITS: u32 = 48;
+
+/// Format: bit mask isolating the 48-bit generation field inside a packed `(shard, generation)`
+/// owner token.
+const OWNER_GEN_MASK: u64 = (1_u64 << OWNER_GEN_BITS) - 1;
+
 /// Derived: minimum plain bytes per parallel raw-DEFLATE sync slice (Mercurial's 128 KiB inline
 /// revlog window `MAX_INLINE_DATA` = 4 x RFC 1950 32 KiB sliding window, so each helper fills its
 /// full DEFLATE history window with negligible ratio loss; R3).
@@ -125,10 +134,12 @@ std::thread_local! {
   /// Thread-local non-vacuity count of Shard-0 `split_plain_into_work` multi-slice memcpy splits.
   #[cfg(test)]
   static SPLIT_PLAIN_COPIES: Cell<u64> = const { Cell::new(0) };
-  /// Deferred `ShardBudget` releases queued when a live [`DecodedChunkBatch`] drops inside an
-  /// active `RefCell<ShardState>` borrow (e.g. `ServedViews::lend_held`), drained immediately upon
-  /// exiting `lend_held` and before any subsequent [`ParallelBudgetGuard::reserve`] (R2, R4).
-  static DEFERRED_BUDGET_RELEASE: Cell<u64> = const { Cell::new(0) };
+  /// Deferred `ShardBudget` releases `(owner_token, bytes)` queued when a live
+  /// [`DecodedChunkBatch`] or [`ParallelBudgetGuard`] drops inside an active `RefCell<ShardState>`
+  /// borrow (e.g. `ServedViews::lend_held`), bound to the active `(shard, generation)` incarnation
+  /// so stale bytes across `state::take()` / `state::install()` can never corrupt a replacement
+  /// shard (R2, R4).
+  static DEFERRED_BUDGET_RELEASE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Non-vacuity counter: total revlog chunks decoded across `BulkPool` on this thread.
@@ -188,63 +199,161 @@ fn record_parallel_zlib_frames(frames: u64) {
   let _ = crate::state::with_state_counted(|state| state.count(HG_PARALLEL_ZLIB_FRAMES, frames));
 }
 
-/// Releases `bytes` back to the shard's `ShardBudget` when a live [`DecodedChunkBatch`] drops,
-/// deferring into `DEFERRED_BUDGET_RELEASE` only when `ShardState` is actively borrowed inside
-/// `ServedViews::lend_held` so the caller drains it immediately after `lend_held` exits (R2, R4).
-fn release_decoded_batch_budget(bytes: u64) {
-  if bytes == 0 {
+/// Normalizes `generation` into a non-zero 48-bit field (`0` is reserved for unowned tokens).
+fn normalize_generation_bits(generation: u64) -> u64 {
+  let low = generation & OWNER_GEN_MASK;
+  if low == 0 { 1 } else { low }
+}
+
+/// Packs `(shard, generation)` into a non-zero `u64` owner token (`0` represents no owner).
+fn pack_owner(shard: u16, generation: u64) -> u64 {
+  (u64::from(shard) << OWNER_GEN_BITS) | normalize_generation_bits(generation)
+}
+
+/// Extracts the 48-bit generation field from a packed `(shard, generation)` owner token.
+fn owner_generation_bits(token: u64) -> u64 {
+  token & OWNER_GEN_MASK
+}
+
+/// Returns the active packed `(shard, generation)` owner token for `state`, or `None` when no
+/// incarnation is active or TLS is tearing down.
+fn current_owner_token(state: &crate::state::ShardState) -> Option<u64> {
+  let generation = crate::state::current_generation()?;
+  Some(pack_owner(state.shard, generation))
+}
+
+/// Clears `DEFERRED_BUDGET_RELEASE` safely without panicking during TLS teardown.
+fn clear_deferred_budget_release() {
+  let _ = DEFERRED_BUDGET_RELEASE.try_with(|c| c.set((0, 0)));
+}
+
+/// Takes any deferred bytes belonging strictly to `expected_owner`, discarding stale entries from
+/// dead shards or prior state incarnations (never panics during TLS teardown).
+fn take_deferred_budget_for(expected_owner: u64) -> u64 {
+  DEFERRED_BUDGET_RELEASE
+    .try_with(|c| {
+      let (token, pending) = c.replace((0, 0));
+      if token == expected_owner { pending } else { 0 }
+    })
+    .unwrap_or(0)
+}
+
+/// Queues `bytes` for `owner` when `ShardState` is currently borrowed on this thread, clearing
+/// stale entries whenever the state incarnation mismatches (never panics during TLS teardown).
+fn defer_budget_release(owner: u64, bytes: u64) {
+  if owner == 0 || bytes == 0 {
+    return;
+  }
+  let Some(active_gen) = crate::state::current_generation() else {
+    clear_deferred_budget_release();
+    return;
+  };
+  let active_bits = normalize_generation_bits(active_gen);
+  if owner_generation_bits(owner) != active_bits {
+    let _ = DEFERRED_BUDGET_RELEASE.try_with(|c| {
+      let (prev_token, _) = c.get();
+      if owner_generation_bits(prev_token) != active_bits {
+        c.set((0, 0));
+      }
+    });
+    return;
+  }
+  let _ = DEFERRED_BUDGET_RELEASE.try_with(|c| {
+    let (prev_token, prev_bytes) = c.get();
+    if prev_token == owner {
+      c.set((owner, prev_bytes.saturating_add(bytes)));
+    } else if owner_generation_bits(prev_token) != active_bits || prev_bytes == 0 {
+      c.set((owner, bytes));
+    }
+  });
+}
+
+/// Releases `bytes` charged to `owner` back to the live `ShardBudget`, deferring into
+/// `DEFERRED_BUDGET_RELEASE` on `StateAccess::Borrowed` and acting as a clean no-op shutdown path
+/// (clearing stale deferred releases) on `Absent` / `Fenced` / `Retention` or owner mismatch.
+fn release_budget_for_owner(owner: u64, bytes: u64) {
+  if owner == 0 || bytes == 0 {
     return;
   }
   match crate::state::try_with_state(|state| {
-    let pending = DEFERRED_BUDGET_RELEASE.with(|c| c.replace(0));
-    state.store.budget.release(slates_mem::budget::Reservation {
-      bytes: bytes.saturating_add(pending),
-    });
-  }) {
-    Ok(()) | Err(crate::state::StateAccess::Absent) => {}
-    Err(crate::state::StateAccess::Borrowed) => {
-      DEFERRED_BUDGET_RELEASE.with(|c| c.set(c.get().saturating_add(bytes)));
+    let Some(current) = current_owner_token(state) else {
+      clear_deferred_budget_release();
+      return;
+    };
+    let pending = take_deferred_budget_for(current);
+    let direct = if owner == current { bytes } else { 0 };
+    let total = direct.saturating_add(pending);
+    if total > 0 {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: total });
     }
-    Err(crate::state::StateAccess::Fenced | crate::state::StateAccess::Retention(_)) => {
-      debug_assert!(
-        false,
-        "DecodedChunkBatch dropped on fenced/retention shard with {bytes} bytes"
-      );
+  }) {
+    Ok(()) => {}
+    Err(crate::state::StateAccess::Borrowed) => {
+      defer_budget_release(owner, bytes);
+    }
+    Err(
+      crate::state::StateAccess::Absent
+      | crate::state::StateAccess::Fenced
+      | crate::state::StateAccess::Retention(_),
+    ) => {
+      clear_deferred_budget_release();
     }
   }
 }
 
-/// Flushes any `ShardBudget` releases deferred while `ShardState` was borrowed inside `lend_held`.
+/// Releases `bytes` owned by `owner` back to the shard's `ShardBudget` when a live
+/// [`DecodedChunkBatch`] drops, deferring into `DEFERRED_BUDGET_RELEASE` if `ShardState` is
+/// borrowed and treating fenced/absent/cross-incarnation drops as clean no-ops (R2, R4).
+fn release_decoded_batch_budget(owner: u64, bytes: u64) {
+  release_budget_for_owner(owner, bytes);
+}
+
+/// Flushes any `ShardBudget` releases deferred while `ShardState` was borrowed inside `lend_held`,
+/// discarding stale entries across `state::take()` / `state::install()` and never panicking on
+/// fenced/absent/retention shards.
 pub(crate) fn drain_deferred_budget_releases() {
-  let pending = DEFERRED_BUDGET_RELEASE.with(Cell::get);
+  let pending = DEFERRED_BUDGET_RELEASE
+    .try_with(Cell::get)
+    .map_or(0, |(_, bytes)| bytes);
   if pending == 0 {
     return;
   }
-  let res = crate::state::try_with_state(|state| {
-    let to_release = DEFERRED_BUDGET_RELEASE.with(|c| c.replace(0));
+  match crate::state::try_with_state(|state| {
+    let Some(current) = current_owner_token(state) else {
+      clear_deferred_budget_release();
+      return;
+    };
+    let to_release = take_deferred_budget_for(current);
     if to_release > 0 {
       state
         .store
         .budget
         .release(slates_mem::budget::Reservation { bytes: to_release });
     }
-  });
-  debug_assert!(
-    matches!(res, Ok(()) | Err(crate::state::StateAccess::Absent)),
-    "drain_deferred_budget_releases called while ShardState unavailable: {res:?}"
-  );
+  }) {
+    Ok(()) | Err(crate::state::StateAccess::Borrowed) => {}
+    Err(
+      crate::state::StateAccess::Absent
+      | crate::state::StateAccess::Fenced
+      | crate::state::StateAccess::Retention(_),
+    ) => {
+      clear_deferred_budget_release();
+    }
+  }
 }
 
-/// RAII reservation charging transient parallel decode / zlib staging and output memory against
-/// the live `ShardBudget` before allocation, releasing unconditionally on `Drop` (including error
-/// and `ClientGone` cancellation paths; matches `hg_cache.rs` & `upload.rs` discipline; R2, R4).
-///
-/// **Drop invariant:** any guard holding `bytes > 0` MUST be released or dropped strictly outside
-/// an active `RefCell<ShardState>` borrow (e.g. `ServedViews::lend` / `lend_held`) so
-/// `with_state_counted` releases cleanly back to `ShardBudget`.
+/// `!Send + !Sync` RAII reservation charging transient parallel decode / zlib staging and output
+/// memory against the live `ShardBudget` before allocation, bound to the owning `(shard,
+/// generation)` incarnation and releasing cleanly in `Drop` without panicking on borrowed,
+/// fenced, absent, or replaced shards (matches `BulkRecorder` / `BulkLease` discipline; R2, R4).
 #[derive(Debug, Default)]
 pub(crate) struct ParallelBudgetGuard {
   bytes: u64,
+  owner: Option<(u16, u64)>,
+  _not_send: core::marker::PhantomData<*const ()>,
 }
 
 impl ParallelBudgetGuard {
@@ -253,26 +362,42 @@ impl ParallelBudgetGuard {
   /// budget exhaustion so uncharged memory never slips through).
   pub(crate) fn reserve(bytes: u64) -> Result<Self, ()> {
     if bytes == 0 {
-      return Ok(Self { bytes: 0 });
+      return Ok(Self::default());
     }
     match crate::state::try_with_state(|state| {
-      let pending = DEFERRED_BUDGET_RELEASE.with(|c| c.replace(0));
+      let Some(generation) = crate::state::current_generation() else {
+        clear_deferred_budget_release();
+        return Err(());
+      };
+      let current = pack_owner(state.shard, generation);
+      let pending = take_deferred_budget_for(current);
       if pending > 0 {
         state
           .store
           .budget
           .release(slates_mem::budget::Reservation { bytes: pending });
       }
-      state.store.grow(bytes)
+      state
+        .store
+        .grow(bytes)
+        .map(|_| (state.shard, generation))
+        .map_err(|_| ())
     }) {
-      Ok(Ok(_)) => Ok(Self { bytes }),
-      Ok(Err(_))
+      Ok(Ok((shard, generation))) => Ok(Self {
+        bytes,
+        owner: Some((shard, generation)),
+        _not_send: core::marker::PhantomData,
+      }),
+      Ok(Err(()))
       | Err(
         crate::state::StateAccess::Borrowed
         | crate::state::StateAccess::Fenced
         | crate::state::StateAccess::Retention(_),
       ) => Err(()),
-      Err(crate::state::StateAccess::Absent) => Ok(Self { bytes: 0 }),
+      Err(crate::state::StateAccess::Absent) => {
+        clear_deferred_budget_release();
+        Ok(Self::default())
+      }
     }
   }
 
@@ -282,8 +407,7 @@ impl ParallelBudgetGuard {
       return Ok(());
     }
     let mut extra = Self::reserve(delta)?;
-    let added = core::mem::take(&mut extra.bytes);
-    self.bytes = self.bytes.saturating_add(added);
+    self.absorb(&mut extra);
     Ok(())
   }
 
@@ -292,59 +416,71 @@ impl ParallelBudgetGuard {
     self.bytes
   }
 
-  /// Transfers all held bytes from `other` into `self` without touching `ShardBudget`.
+  /// Transfers all held bytes from `other` into `self` without touching `ShardBudget` when both
+  /// share the same `(shard, generation)` incarnation.
   fn absorb(&mut self, other: &mut Self) {
     let moved = core::mem::take(&mut other.bytes);
-    self.bytes = self.bytes.saturating_add(moved);
+    let other_owner = other.owner.take();
+    if moved == 0 {
+      return;
+    }
+    match (self.owner, other_owner) {
+      (None, Some(owner)) => {
+        self.owner = Some(owner);
+        self.bytes = self.bytes.saturating_add(moved);
+      }
+      (Some(mine), Some(theirs)) if mine == theirs => {
+        self.bytes = self.bytes.saturating_add(moved);
+      }
+      (Some(mine), Some(theirs)) => {
+        let old_bytes = core::mem::replace(&mut self.bytes, moved);
+        self.owner = Some(theirs);
+        release_budget_for_owner(pack_owner(mine.0, mine.1), old_bytes);
+      }
+      (_, None) => {}
+    }
   }
 
-  /// Releases up to `amount` held bytes immediately back to `ShardBudget` (must be called outside
-  /// any active `RefCell<ShardState>` borrow).
+  /// Releases up to `amount` held bytes back to `ShardBudget` (deferring safely if borrowed).
   fn release_bytes(&mut self, amount: u64) {
     let to_release = amount.min(self.bytes);
     if to_release == 0 {
       return;
     }
     self.bytes = self.bytes.saturating_sub(to_release);
-    let released = crate::state::with_state_counted(|state| {
-      let pending = DEFERRED_BUDGET_RELEASE.with(|c| c.replace(0));
-      state.store.budget.release(slates_mem::budget::Reservation {
-        bytes: to_release.saturating_add(pending),
-      });
-    });
-    debug_assert!(
-      released.is_some(),
-      "ParallelBudgetGuard::release_bytes dropped {to_release} bytes while ShardState was borrowed/absent"
-    );
+    let owner = if self.bytes == 0 {
+      self.owner.take()
+    } else {
+      self.owner
+    };
+    if let Some((shard, generation)) = owner {
+      release_budget_for_owner(pack_owner(shard, generation), to_release);
+    }
   }
 
-  /// Releases any excess above `keep` and detaches the remaining `<= keep` bytes so ownership
-  /// transfers cleanly to a [`DecodedChunkBatch`] drop hook.
-  fn into_detached_keep(mut self, keep: u64) -> u64 {
+  /// Releases any excess above `keep` and detaches the remaining `(owner_token, <= keep)` bytes so
+  /// ownership transfers cleanly to a [`DecodedChunkBatch`] drop hook.
+  fn into_detached_keep(mut self, keep: u64) -> Option<(u64, u64)> {
     let excess = self.bytes.saturating_sub(keep);
     if excess > 0 {
       self.release_bytes(excess);
     }
-    core::mem::take(&mut self.bytes)
+    let kept = core::mem::take(&mut self.bytes);
+    let (shard, generation) = self.owner.take()?;
+    (kept > 0).then_some((pack_owner(shard, generation), kept))
   }
 
-  /// Releases all held bytes immediately back to `ShardBudget` (must be called/dropped strictly
-  /// outside any active `RefCell<ShardState>` borrow).
+  /// Releases all held bytes back to `ShardBudget` (deferring safely if borrowed, clean no-op on
+  /// fenced/absent/replaced shards).
   fn release_all(&mut self) {
     let to_release = core::mem::take(&mut self.bytes);
+    let owner = self.owner.take();
     if to_release == 0 {
       return;
     }
-    let released = crate::state::with_state_counted(|state| {
-      let pending = DEFERRED_BUDGET_RELEASE.with(|c| c.replace(0));
-      state.store.budget.release(slates_mem::budget::Reservation {
-        bytes: to_release.saturating_add(pending),
-      });
-    });
-    debug_assert!(
-      released.is_some(),
-      "ParallelBudgetGuard::release_all dropped {to_release} bytes while ShardState was borrowed/absent"
-    );
+    if let Some((shard, generation)) = owner {
+      release_budget_for_owner(pack_owner(shard, generation), to_release);
+    }
   }
 }
 
@@ -621,8 +757,10 @@ fn attach_decoded_budget(
   budget: ParallelBudgetGuard,
 ) -> DecodedChunkBatch {
   let live = u64::try_from(merged.plain_bytes_len()).unwrap_or(u64::MAX);
-  let keep = budget.into_detached_keep(live);
-  merged.with_release(keep, release_decoded_batch_budget)
+  match budget.into_detached_keep(live) {
+    Some((owner, keep)) => merged.with_release(owner, keep, release_decoded_batch_budget),
+    None => merged,
+  }
 }
 
 /// Offloads a single large revlog batch (`live_bytes > step_copy.bytes`, `slices == 1`) onto one
@@ -758,23 +896,43 @@ pub(crate) struct ZlibFlushReport {
   pub(crate) used_parallel: bool,
 }
 
-/// Whether a [`ZlibFlushReport`] wave is representative of this host and turn-room regime and
-/// should update `CompressionLearner`'s live `Engine::Zlib` timing and ratio:
-/// - Always `true` when `report.used_parallel` (`>= 2` slices compressed across `BulkPool`).
-/// - Always `true` on `workers <= 1` hosts (R8: single-slice IS the steady-state regime).
-/// - Always `true` when `target < parallel_zlib_min_wave_bytes()` (`turn_room < 1 MiB`: parallel
-///   fan-out is structurally unavailable so incompressible streams must still learn ratio ~1.0).
-/// - `false` only for `< 256 KiB` single-slice streams / EOF tails on multi-worker wide-room hosts
-///   so single-core timings never poison parallel `encode_ns` (R4, R8, Blocker #6).
-pub(crate) fn should_learn_zlib_wave(
+/// How a [`ZlibFlushReport`] wave should update `CompressionLearner`'s live `Engine::Zlib` stats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ZlibWaveLearn {
+  /// Skip learning (empty wave, or short `< 256 KiB` single-slice stream / EOF tail on a
+  /// wide-room multi-worker host).
+  Skip,
+  /// Update both `encode_ns` and compression ratio (`report.used_parallel`, or `workers <= 1`, or
+  /// permanently tight `request_room` where parallel fan-out is structurally unavailable).
+  Full,
+  /// Update empirical compression ratio only (preserving the shard's parallel `encode_ns` rate)
+  /// when a multi-worker wide-`request_room` shard ran single-slice because transient
+  /// `effective_turn_room()` dipped below `1 MiB` (e.g. a concurrent-clone spike or tight
+  /// `fetch_turn` room), so incompressible streams still learn ratio `~1.0` without poisoning
+  /// shard-wide `CompressionLearner` with single-core CPU timings (R4, R8, Blocker #6, P3-1).
+  RatioOnly,
+}
+
+/// Classifies how a [`ZlibFlushReport`] wave should update `CompressionLearner`'s `Engine::Zlib`
+/// stats given host `workers`, the current turn's `turn_target`, and the permanent
+/// `request_target` derived from `self.request_room`.
+pub(crate) fn classify_zlib_wave_learn(
   report: ZlibFlushReport,
   workers: usize,
-  target: usize,
-) -> bool {
-  report.plain_bytes > 0
-    && (report.used_parallel
-      || workers < MIN_PARALLEL_SLICES
-      || target < parallel_zlib_min_wave_bytes())
+  turn_target: usize,
+  request_target: usize,
+) -> ZlibWaveLearn {
+  if report.plain_bytes == 0 {
+    return ZlibWaveLearn::Skip;
+  }
+  let min_wave = parallel_zlib_min_wave_bytes();
+  if report.used_parallel || workers < MIN_PARALLEL_SLICES || request_target < min_wave {
+    return ZlibWaveLearn::Full;
+  }
+  if turn_target < min_wave {
+    return ZlibWaveLearn::RatioOnly;
+  }
+  ZlibWaveLearn::Skip
 }
 
 /// Derived: pre-reserved staging headroom before entering `stores.lend_held` in `step_plain_turn`
