@@ -3,9 +3,10 @@
 //! a chunk where `hg serve` reads one).
 //!
 //! **What it writes.** For each revision a segment kept, in order, its delta (or whole) as the changegroup carried it,
-//! made into the chunk 7.2's `revlog.compress` would store ([`crate::revlog_chunk`]'s rule: empty as it is; 50 bytes or
-//! more one zstd frame at level 3 naming its size, where that is shorter; else as it is where it begins with a NUL; else
-//! `u` and the bytes), laid one after another: the segment's payload, each revision's place its chunk's range in it.
+//! made into the stored revlog chunk ([`crate::revlog_chunk::chunk_storage`]'s rule: empty as it is; 50 bytes or more
+//! one zstd frame at [`STORAGE_ZSTD_LEVEL`] naming its size, where that is shorter; else as it is where it begins with
+//! a NUL; else `u` and the bytes), laid one after another: the segment's payload, each revision's place its chunk's
+//! range in it.
 //!
 //! **Bounded work** (main's ruling (b), its condition (1)). A step compresses at most the bytes its caller gives it
 //! (the shard's copy slice, `copy_slice_bytes`), however long one delta is: a frame is made through zstd's streaming
@@ -269,7 +270,7 @@ mod tests {
 
   /// Goal 93, main's ruling (b), its condition (1). Do: chunk deltas of every kind (empty, short, beginning with a NUL,
   /// incompressible, compressible past several steps) a step of `budget` bytes at a time, for budgets of one byte to past
-  /// the whole. Expect: each chunk the one-shot chunk of its delta byte for byte (`revlog_chunk::chunk`, 7.2's rule), and
+  /// the whole. Expect: each chunk matches [`crate::revlog_chunk::chunk_storage`] byte for byte, and
   /// decoded back to its delta; no step compressing more than its budget; the steps taken more than one where the
   /// budget is short of the deltas (non-vacuity).
   #[test]
@@ -311,6 +312,88 @@ mod tests {
         let decoded = crate::revlog_chunk::decode_within(stored, to_u64(delta.len())).unwrap();
         assert_eq!(&decoded, delta, "{budget}: decoded back");
       }
+    }
+  }
+
+  /// Builds the multi-MiB fixture deltas for `multi_mib_payload_is_bit_identical_across_all_budgets`.
+  fn multi_mib_budget_test_deltas() -> Vec<Vec<u8>> {
+    let mut ja_po = Vec::with_capacity(1152 << 10);
+    let mut line = 0_usize;
+    while ja_po.len() < (1152 << 10) {
+      ja_po.extend_from_slice(
+        format!("msgid \"ja_po_entry_{line:05}_rev_00_padding_line\"\n").as_bytes(),
+      );
+      line += 1;
+    }
+    ja_po.truncate(1152 << 10);
+    let mut big = Vec::with_capacity(2_500_000);
+    for idx in 0u32..50_000 {
+      let tag = idx.wrapping_mul(2_654_435_761) >> 16;
+      big.extend_from_slice(
+        format!(
+          "msgid \"entry-{idx:05}-{tag:04x}\"\nmsgstr \"val-{:05}\"\n",
+          idx % 997
+        )
+        .as_bytes(),
+      );
+    }
+    assert!(
+      big.len() > 2_000_000,
+      "payload must span multiple zstd windows"
+    );
+    let mut boundary_plus_one = Vec::with_capacity((1 << 17) + 1);
+    while boundary_plus_one.len() < (1 << 17) + 1 {
+      boundary_plus_one.extend_from_slice(b"block_boundary_test_line_0123456789\n");
+    }
+    boundary_plus_one.truncate((1 << 17) + 1);
+    vec![
+      b"leading-small-delta-prefix-bytes-0123456789abcdef0123456789".to_vec(),
+      boundary_plus_one,
+      ja_po,
+      big,
+    ]
+  }
+
+  /// P1-4 (R8 determinism across all step budgets on multi-MiB payloads):
+  /// Do: chunk a 2.5 MiB multi-block payload (with varied repeating + drifting lines that cross
+  /// zstd's 128 KiB block boundary and 512 KiB/1 MiB window boundary) across budgets from `16 KiB`
+  /// up to `u64::MAX`, preceded by a small delta so `left < step_cap` exercises unaligned starts.
+  /// Expect: 100% byte-identical output across every `budget` value and exact equality with
+  /// `revlog_chunk::chunk_storage`.
+  #[test]
+  fn multi_mib_payload_is_bit_identical_across_all_budgets() {
+    let deltas = multi_mib_budget_test_deltas();
+    let (texts, slice) = laid(&deltas);
+    let mut expected_one_shot = Vec::new();
+    for delta in &deltas {
+      crate::revlog_chunk::chunk_storage(delta, &mut expected_one_shot).unwrap();
+    }
+    let mut baseline: Option<Vec<u8>> = None;
+    for budget in [
+      16_384u64,
+      65_536,
+      100_000,
+      131_072,
+      262_144,
+      524_288,
+      1_048_576,
+      u64::MAX,
+    ] {
+      let mut chunked = Chunked::begin(texts.len()).unwrap();
+      while chunked.step((&texts, &slice), budget).unwrap() {}
+      let (payload, _places) = chunked.finish();
+      if let Some(prev) = &baseline {
+        assert_eq!(
+          &payload, prev,
+          "budget {budget}: diverged from earlier budget"
+        );
+      } else {
+        baseline = Some(payload.clone());
+      }
+      assert_eq!(
+        payload, expected_one_shot,
+        "budget {budget}: bytes diverged from chunk_storage"
+      );
     }
   }
 }

@@ -5544,3 +5544,629 @@ fn w12_a1b_branch_back_based_later_file_bases_survive_batch_and_segment_cuts() {
   serial_fork.release(&mut serial_st).unwrap();
   pipe_fork.release(&mut pipe_st).unwrap();
 }
+
+/// P1-1 RED->GREEN: Incremental multi-commit manifest push (`[M1, M2, M3]` onto a non-empty
+/// `HgIndex` already holding `M0`) must record `KeptText.base == Some(blake3(M0))` on `M1`
+/// identically to serial `Intake::step` (never silently dropping `base_identity` to `None`).
+#[test]
+fn p1_1_incremental_manifest_compose_records_fork_base_identity() {
+  let f0 = b"file rev 0\n".to_vec();
+  let (base_payload, base_line) = file_push(&[(&f0, None)], ([0; 20], [0; 20], &[]));
+  let base_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: base_payload,
+    ..stock()
+  };
+
+  // Seed both serial and compose indexes with commit 0 (`M0`).
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_seed, _, _) =
+    intake(&base_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut comp_idx = HgIndex::new();
+  let mut comp_st = store();
+  let (mut comp_seed, _, _) = intake(&base_part, &mut comp_idx, &mut comp_st, &mut room()).unwrap();
+
+  // Read M0's exact text and BLAKE3 identity from the seeded index.
+  let m0_text = serial_seed
+    .revision_text(&serial_st, Log::Manifest, 0)
+    .expect("seeded M0 text");
+  let m0_id = *blake3::hash(&m0_text).as_bytes();
+  let m0_node = base_line.1;
+
+  // Build an incremental 6-commit changegroup whose M1 is a delta against M0 in `fork`,
+  // M2..M6 delta linearly so `ManifestComposePlan` runs with `mf_tasks > 0`.
+  let f1 = b"file rev 1\n".to_vec();
+  let f2 = b"file rev 2\n".to_vec();
+  let f3 = b"file rev 3\n".to_vec();
+  let f4 = b"file rev 4\n".to_vec();
+  let f5 = b"file rev 5\n".to_vec();
+  let f6 = b"file rev 6\n".to_vec();
+  let (inc_payload, _) = file_push(
+    &[
+      (&f1, Some(0)),
+      (&f2, Some(1)),
+      (&f3, Some(2)),
+      (&f4, Some(3)),
+      (&f5, Some(4)),
+      (&f6, Some(5)),
+    ],
+    (base_line.0, m0_node, &base_line.2),
+  );
+  // Re-encode the incremental changegroup so M1 has delta base == M0 (matching stock `hg push`
+  // incremental delta against existing manifest head M0).
+  let mut decoded = crate::changegroup::Changegroup::decode(
+    &inc_payload,
+    crate::changegroup::Version::V03,
+    &mut room(),
+  )
+  .unwrap();
+  let mut m_prev_text = m0_text.clone();
+  let mut m_prev_node = m0_node;
+  let mf_range = decoded.manifests.clone();
+  let mut rewritten_datas: Vec<Vec<u8>> = Vec::new();
+  for idx in mf_range.clone() {
+    let rev = &decoded.revisions[idx];
+    let mut r = room();
+    let base_slice: &[u8] = if rev.base == crate::NULL_NODE {
+      &[]
+    } else {
+      &m_prev_text
+    };
+    let text = crate::delta::apply(base_slice, rev.data, &mut r).unwrap();
+    let mut delta = Vec::new();
+    crate::delta::encode_lines(&m_prev_text, &text, &mut delta).unwrap();
+    rewritten_datas.push(delta);
+    m_prev_text = text;
+    m_prev_node = rev.node;
+  }
+  let mut owned_datas: Vec<Vec<u8>> = decoded.revisions.iter().map(|r| r.data.to_vec()).collect();
+  let mut prev_node_cursor = m0_node;
+  for (offset, idx) in mf_range.enumerate() {
+    let node = decoded.revisions[idx].node;
+    owned_datas[idx] = core::mem::take(&mut rewritten_datas[offset]);
+    decoded.revisions[idx].base = prev_node_cursor;
+    prev_node_cursor = node;
+  }
+  let _ = m_prev_node;
+  let rebuilt_revs: Vec<crate::changegroup::Revision<'_>> = decoded
+    .revisions
+    .iter()
+    .enumerate()
+    .map(|(i, rev)| crate::changegroup::Revision {
+      data: &owned_datas[i],
+      ..*rev
+    })
+    .collect();
+  let rebuilt_cg = crate::changegroup::Changegroup {
+    version: decoded.version,
+    revisions: rebuilt_revs,
+    changelog: decoded.changelog,
+    manifests: decoded.manifests,
+    trees: decoded.trees,
+    files: decoded.files,
+  };
+  let mut rebuilt_payload = Vec::new();
+  rebuilt_cg.encode(&mut rebuilt_payload).unwrap();
+  let inc_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: rebuilt_payload,
+    ..stock()
+  };
+
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&inc_part, &mut serial_seed, &mut serial_st, &mut room()).unwrap();
+  let (mut comp_fork, comp_intaken, mf_tasks, _, _) =
+    run_compose_plan_full(&inc_part, &mut comp_seed, &mut comp_st, (1 << 20, 256, 1)).unwrap();
+
+  assert!(
+    mf_tasks > 0,
+    "non-vacuity: incremental 3-manifest push must run ManifestComposePlan"
+  );
+  let m1_kept = comp_intaken
+    .texts
+    .iter()
+    .find(|t| t.path == super::MANIFEST_PATH)
+    .expect("M1 kept text");
+  assert_eq!(
+    m1_kept.base,
+    Some(m0_id),
+    "M1 KeptText.base must preserve fork base M0's BLAKE3 identity"
+  );
+  assert_eq!(
+    comp_intaken.texts, serial_intaken.texts,
+    "incremental manifest compose Texts must match serial oracle byte-for-byte"
+  );
+  assert_eq!(comp_intaken.rebuilt, serial_intaken.rebuilt);
+  assert_hg_index_rows_match((&mut comp_fork, &comp_st), (&mut serial_fork, &serial_st));
+  for idx in [serial_fork, serial_seed, serial_idx] {
+    idx.release(&mut serial_st).unwrap();
+  }
+  for idx in [comp_fork, comp_seed, comp_idx] {
+    idx.release(&mut comp_st).unwrap();
+  }
+}
+
+/// Linear file chain artifacts for cross-scope pipelining tests.
+struct CrossScopeFileChain {
+  texts: Vec<Vec<u8>>,
+  nodes: Vec<Node>,
+  bases: Vec<Node>,
+  datas: Vec<Vec<u8>>,
+}
+
+/// Encodes a linear file chain, optionally overriding rev 0's delta base with
+/// `(stolen_node, stolen_text)` for hostile cross-file tests.
+fn build_cross_scope_file_chain(
+  count: usize,
+  tag: &str,
+  pad: &str,
+  empty_first: bool,
+  stolen_base: Option<(Node, &[u8])>,
+) -> CrossScopeFileChain {
+  use crate::{NULL_NODE, delta, node};
+
+  let texts: Vec<Vec<u8>> = (0..count)
+    .map(|rev| {
+      if rev == 0 && empty_first {
+        Vec::new()
+      } else {
+        format!("file_{tag}_rev_{rev}_padding_{pad}\n").into_bytes()
+      }
+    })
+    .collect();
+  let mut nodes = Vec::with_capacity(count);
+  let mut bases = Vec::with_capacity(count);
+  let mut datas = Vec::with_capacity(count);
+  for (rev, text) in texts.iter().enumerate() {
+    let p1 = nodes.last().copied().unwrap_or(NULL_NODE);
+    let item_node = node::compute(&p1, &NULL_NODE, text).unwrap();
+    let mut delta_bytes = Vec::new();
+    let base = match (rev, stolen_base) {
+      (0, Some((stolen_node, stolen_text))) => {
+        delta::encode_lines(stolen_text, text, &mut delta_bytes).unwrap();
+        stolen_node
+      }
+      (0, None) => {
+        delta::encode_full_text(text, &mut delta_bytes).unwrap();
+        NULL_NODE
+      }
+      _ => {
+        delta::encode_lines(&texts[rev - 1], text, &mut delta_bytes).unwrap();
+        nodes[rev - 1]
+      }
+    };
+    nodes.push(item_node);
+    bases.push(base);
+    datas.push(delta_bytes);
+  }
+  CrossScopeFileChain {
+    texts,
+    nodes,
+    bases,
+    datas,
+  }
+}
+
+/// Changeset and manifest chains referencing a two-file fixture.
+struct TwoFileCsMf {
+  cs_nodes: Vec<Node>,
+  cs_datas: Vec<Vec<u8>>,
+  mf_nodes: Vec<Node>,
+  mf_datas: Vec<Vec<u8>>,
+}
+
+/// Builds 6 changesets + manifests referencing `a_nodes` and `b_nodes`.
+fn build_two_file_cs_and_mf(a_nodes: &[Node], b_nodes: &[Node]) -> TwoFileCsMf {
+  use crate::{NULL_NODE, delta, node};
+
+  let hex = |n: &Node| -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::pushkey::encode_hex(n, &mut out);
+    out
+  };
+  let mut cs_nodes = Vec::new();
+  let mut cs_datas = Vec::new();
+  let mut mf_nodes = Vec::new();
+  let mut mf_datas = Vec::new();
+  for (idx, a_node) in a_nodes.iter().enumerate() {
+    let b_node = b_nodes[idx.min(b_nodes.len() - 1)];
+    let mf_text = [&b"a\0"[..], &hex(a_node), b"\nb\0", &hex(&b_node), b"\n"].concat();
+    let mf_p1 = mf_nodes.last().copied().unwrap_or(NULL_NODE);
+    let mf_node = node::compute(&mf_p1, &NULL_NODE, &mf_text).unwrap();
+    let mut mf_delta = Vec::new();
+    delta::encode_full_text(&mf_text, &mut mf_delta).unwrap();
+    let cs_text = [
+      &hex(&mf_node)[..],
+      b"\ntest\n0 0\na\nb\n\ncommit ",
+      idx.to_string().as_bytes(),
+    ]
+    .concat();
+    let cs_p1 = cs_nodes.last().copied().unwrap_or(NULL_NODE);
+    let cs_node = node::compute(&cs_p1, &NULL_NODE, &cs_text).unwrap();
+    let mut cs_delta = Vec::new();
+    delta::encode_full_text(&cs_text, &mut cs_delta).unwrap();
+    cs_nodes.push(cs_node);
+    cs_datas.push(cs_delta);
+    mf_nodes.push(mf_node);
+    mf_datas.push(mf_delta);
+  }
+  TwoFileCsMf {
+    cs_nodes,
+    cs_datas,
+    mf_nodes,
+    mf_datas,
+  }
+}
+
+/// Appends one linear revision group to `out`, using `bases` when provided or `NULL_NODE` otherwise.
+fn append_linear_revisions<'a>(
+  out: &mut Vec<crate::changegroup::Revision<'a>>,
+  nodes: &[Node],
+  bases: Option<&[Node]>,
+  links: &[Node],
+  datas: &'a [Vec<u8>],
+) {
+  use crate::NULL_NODE;
+  use crate::changegroup::Revision;
+
+  for idx in 0..nodes.len() {
+    out.push(Revision {
+      node: nodes[idx],
+      p1: if idx == 0 { NULL_NODE } else { nodes[idx - 1] },
+      p2: NULL_NODE,
+      base: bases.map_or(NULL_NODE, |slice| slice[idx]),
+      link: links[idx],
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data: &datas[idx],
+      sidedata: None,
+    });
+  }
+}
+
+/// Builds a two-file changegroup (`"a"` with 6 revisions and `"b"` with 4 revisions) so `"a"`
+/// splits across 2 `FileRevComposePlan` batches under a tight budget while `"b"` is either
+/// hostile (`hostile_cross_file_base = true`: `"b"` rev 0 delta-bases on `"a"`'s open `last` node)
+/// or benign (`false`: both `"a"` rev 0 and `"b"` rev 0 are identical empty `b""` blobs).
+fn two_file_cross_scope_part(hostile_cross_file_base: bool) -> (ChangegroupPart, Node) {
+  use crate::changegroup::{Changegroup, Group, Version};
+
+  let a_pad = "A".repeat(1200);
+  let b_pad = "B".repeat(1500);
+  let file_a = build_cross_scope_file_chain(6, "a", &a_pad, !hostile_cross_file_base, None);
+  // Cross-file target: `"a"`'s rev 2 (which is `self.taker.last` after `"a"`'s first 3-rev batch).
+  let stolen_a_idx = 2_usize;
+  let stolen_a_node = file_a.nodes[stolen_a_idx];
+  let stolen_base =
+    hostile_cross_file_base.then_some((stolen_a_node, file_a.texts[stolen_a_idx].as_slice()));
+  let file_b = build_cross_scope_file_chain(4, "b", &b_pad, !hostile_cross_file_base, stolen_base);
+  let meta = build_two_file_cs_and_mf(&file_a.nodes, &file_b.nodes);
+
+  let mut revisions = Vec::new();
+  append_linear_revisions(
+    &mut revisions,
+    &meta.cs_nodes,
+    None,
+    &meta.cs_nodes,
+    &meta.cs_datas,
+  );
+  append_linear_revisions(
+    &mut revisions,
+    &meta.mf_nodes,
+    None,
+    &meta.cs_nodes,
+    &meta.mf_datas,
+  );
+  let a_start = revisions.len();
+  append_linear_revisions(
+    &mut revisions,
+    &file_a.nodes,
+    Some(&file_a.bases),
+    &meta.cs_nodes,
+    &file_a.datas,
+  );
+  let b_start = revisions.len();
+  append_linear_revisions(
+    &mut revisions,
+    &file_b.nodes,
+    Some(&file_b.bases),
+    &meta.cs_nodes,
+    &file_b.datas,
+  );
+
+  let cg = Changegroup {
+    version: Version::V03,
+    revisions,
+    changelog: 0..6,
+    manifests: 6..12,
+    trees: Vec::new(),
+    files: vec![
+      Group {
+        name: b"a",
+        revisions: a_start..b_start,
+      },
+      Group {
+        name: b"b",
+        revisions: b_start..b_start + file_b.nodes.len(),
+      },
+    ],
+  };
+  let mut payload = Vec::new();
+  cg.encode(&mut payload).unwrap();
+  (
+    ChangegroupPart {
+      version: Version::V03,
+      payload,
+      ..stock()
+    },
+    stolen_a_node,
+  )
+}
+
+/// Unpacks a `PreparedBatch` inline for single-threaded pipelining tests.
+fn unpack_prepared_batch(
+  prepared: super::PreparedBatch,
+) -> (Vec<super::BatchWork>, Option<super::NextBatchCursor>) {
+  match prepared {
+    super::PreparedBatch::Ready(work, cursor) => (work, cursor),
+    super::PreparedBatch::Compose(plan) => plan.finish_inline().unwrap(),
+  }
+}
+
+/// Advances `taking` into file `"a"`, applies its first 3-rev `FileRevComposePlan` batch (leaving
+/// `self.taker.path == Some(b"a")` and `self.taker.last == Some(a_nodes[2])`), and prepares `"a"`'s
+/// final batch returning `(work_a2, cursor_to_b)`.
+fn open_file_a_and_prepare_cursor_to_b(
+  part: &ChangegroupPart,
+  taking: &mut Intake,
+  st: &mut ContentStore,
+  admission: &mut Admission,
+) -> (Vec<super::BatchWork>, super::NextBatchCursor) {
+  while !taking.in_files_stage() {
+    let _ = taking.step(&part.payload, st, admission).unwrap();
+  }
+  let prepared_a1 = taking
+    .prepare_batch_plan(&part.payload, st, admission, (16 * 1024, 3, 4))
+    .expect("batch 1 of file a");
+  assert!(
+    matches!(prepared_a1, super::PreparedBatch::Compose(_)),
+    "non-vacuity: file a batch 1 must use FileRevComposePlan"
+  );
+  let (work_a1, _) = unpack_prepared_batch(prepared_a1);
+  let done_a1: Vec<_> = work_a1.into_iter().map(super::verify_batch_item).collect();
+  taking.apply_batch(st, admission, done_a1).unwrap();
+  let prepared_a2 = taking
+    .prepare_batch_plan(&part.payload, st, admission, (16 * 1024, 3, 4))
+    .expect("batch 2 of file a");
+  let (work_a2, cursor_to_b) = unpack_prepared_batch(prepared_a2);
+  (work_a2, cursor_to_b.expect("cursor from file a to file b"))
+}
+
+/// Part (a) of P1-2: hostile `"b"` rev 0 delta-basing on still-open `"a"`'s `last` node MUST NOT
+/// produce a batch plan and serial intake MUST refuse `UnknownDeltaBase`.
+fn assert_p1_2_hostile_cross_file_base_rejected() {
+  let (hostile_part, _stolen_a) = two_file_cross_scope_part(true);
+  let mut h_idx = HgIndex::new();
+  let mut h_st = store();
+  let mut h_room = room();
+  let mut taking = Intake::begin(
+    (hostile_part.version, hostile_part.payload.as_slice()),
+    &mut h_idx,
+    &mut h_st,
+    &mut h_room,
+  )
+  .unwrap();
+  let (_work_a2, cursor_to_b) =
+    open_file_a_and_prepare_cursor_to_b(&hostile_part, &mut taking, &mut h_st, &mut h_room);
+  let hostile_b_plan = taking.prepare_batch_plan_from_cursor(
+    &hostile_part.payload,
+    &h_st,
+    &h_room,
+    &cursor_to_b,
+    (16 * 1024, 4, 4),
+  );
+  assert!(
+    hostile_b_plan.is_none(),
+    "hostile file b referencing still-open file a's last node must NOT produce a batch plan"
+  );
+  taking.abandon(&mut h_st).unwrap();
+  let serial_err = intake(&hostile_part, &mut h_idx, &mut h_st, &mut room()).unwrap_err();
+  assert!(
+    matches!(
+      serial_err,
+      Refused::Unverified(Unverified::UnknownDeltaBase { .. })
+    ),
+    "expected UnknownDeltaBase, got {serial_err:?}"
+  );
+  h_idx.release(&mut h_st).unwrap();
+}
+
+/// Part (b) of P1-2: benign `"b"` rev 0 sharing empty-file node (`b""`) already in `"a"`'s
+/// `brought` MUST prepare via `FileRevComposePlan` and commit byte-identical to serial intake.
+fn assert_p1_2_benign_shared_empty_node_matches_serial() {
+  let (benign_part, _) = two_file_cross_scope_part(false);
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&benign_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut pipe_idx = HgIndex::new();
+  let mut pipe_st = store();
+  let mut p_room = room();
+  let mut p_taking = Intake::begin(
+    (benign_part.version, benign_part.payload.as_slice()),
+    &mut pipe_idx,
+    &mut pipe_st,
+    &mut p_room,
+  )
+  .unwrap();
+  let (work_a2, cursor_b) =
+    open_file_a_and_prepare_cursor_to_b(&benign_part, &mut p_taking, &mut pipe_st, &mut p_room);
+  let prep_b = p_taking
+    .prepare_batch_plan_from_cursor(
+      &benign_part.payload,
+      &pipe_st,
+      &p_room,
+      &cursor_b,
+      (16 * 1024, 4, 4),
+    )
+    .expect("benign file b with empty rev 0 matching file a's brought must still prepare via FileRevComposePlan");
+  assert!(
+    matches!(prep_b, super::PreparedBatch::Compose(_)),
+    "non-vacuity: file b must take scan_filerev_plan (Compose) path"
+  );
+  let (work_b, _) = unpack_prepared_batch(prep_b);
+  let done_a2: Vec<_> = work_a2.into_iter().map(super::verify_batch_item).collect();
+  let done_b: Vec<_> = work_b.into_iter().map(super::verify_batch_item).collect();
+  p_taking
+    .apply_batch(&mut pipe_st, &mut p_room, done_a2)
+    .unwrap();
+  assert!(p_taking.matches_cursor(&cursor_b));
+  p_taking
+    .apply_batch(&mut pipe_st, &mut p_room, done_b)
+    .unwrap();
+  loop {
+    match p_taking
+      .step(&benign_part.payload, &mut pipe_st, &mut p_room)
+      .unwrap()
+    {
+      Stepped::More => {}
+      Stepped::Done => break,
+      other => panic!("unexpected {other:?}"),
+    }
+  }
+  let (mut pipe_fork, pipe_intaken) = finished(p_taking);
+  assert_eq!(pipe_intaken.kept, serial_intaken.kept);
+  assert_eq!(pipe_intaken.texts, serial_intaken.texts);
+  assert_hg_index_rows_match((&mut pipe_fork, &pipe_st), (&mut serial_fork, &serial_st));
+  for idx in [serial_fork, serial_idx] {
+    idx.release(&mut serial_st).unwrap();
+  }
+  for idx in [pipe_fork, pipe_idx] {
+    idx.release(&mut pipe_st).unwrap();
+  }
+}
+
+/// P1-2 RED->GREEN: Pipelined `prepare_batch_plan_from_cursor` transitioning from still-open file
+/// `"a"` (`self.taker.path == Some(b"a")`) to file `"b"` MUST NOT leak `"a"`'s `last`,
+/// `last_identity`, `cache`, or `brought`:
+/// (a) hostile `"b"` rev 0 delta-basing on `"a"`'s open `last` node MUST fail with
+///     `UnknownDeltaBase` (and `prepare_batch_plan_from_cursor` MUST NOT accept it);
+/// (b) benign `"b"` rev 0 having the same empty-file node (`b""`) already in `"a"`'s `brought`
+///     MUST be batched cleanly and match the serial oracle.
+#[test]
+fn p1_2_pipelined_filerev_scan_never_leaks_previous_open_file_state() {
+  assert_p1_2_hostile_cross_file_base_rejected();
+  assert_p1_2_benign_shared_empty_node_matches_serial();
+}
+
+/// P1-3a RED->GREEN: A `RowPastWindow` refusal inside `apply_batch` (e.g. a changeset whose
+/// branch name exceeds `store.window()`) MUST fail atomically BEFORE mutating `Taker`, `HgIndex`,
+/// `Admission`, or `Cutting`, returning `RowPastWindow` cleanly with zero leaked `ContentStore`
+/// holds on `abandon`.
+#[test]
+fn p1_3_apply_batch_row_past_window_is_atomic_on_taker_admission_and_cutting() {
+  use crate::changegroup::{Changegroup, Revision, Version};
+  use crate::{NULL_NODE, delta, node};
+
+  let mut cs_texts = Vec::new();
+  let mut cs_nodes = Vec::new();
+  let mut cs_datas = Vec::new();
+  for i in 0..2_usize {
+    let branch = if i == 1 {
+      "B".repeat(WINDOW)
+    } else {
+      "default".to_owned()
+    };
+    let cs_text = format!(
+      "{}\ntest\n0 0 branch:{branch}\n\ncommit {i}",
+      "0".repeat(40)
+    )
+    .into_bytes();
+    let p1 = cs_nodes.last().copied().unwrap_or(NULL_NODE);
+    let n = node::compute(&p1, &NULL_NODE, &cs_text).unwrap();
+    let mut d = Vec::new();
+    delta::encode_full_text(&cs_text, &mut d).unwrap();
+    cs_texts.push(cs_text);
+    cs_nodes.push(n);
+    cs_datas.push(d);
+  }
+  let _ = cs_texts;
+  let revisions: Vec<Revision<'_>> = (0..2_usize)
+    .map(|i| Revision {
+      node: cs_nodes[i],
+      p1: if i == 0 { NULL_NODE } else { cs_nodes[i - 1] },
+      p2: NULL_NODE,
+      base: NULL_NODE,
+      link: cs_nodes[i],
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data: &cs_datas[i],
+      sidedata: None,
+    })
+    .collect();
+  let cg = Changegroup {
+    version: Version::V03,
+    revisions,
+    changelog: 0..2,
+    manifests: 0..0,
+    trees: Vec::new(),
+    files: Vec::new(),
+  };
+  let mut payload = Vec::new();
+  cg.encode(&mut payload).unwrap();
+
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut admission = Admission::new(1 << 20);
+  let mut taking = Intake::begin(
+    (Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut admission,
+  )
+  .unwrap()
+  .cutting(1);
+  let work = taking
+    .prepare_batch(&payload, &st, &admission, (1 << 20, 8, 2))
+    .expect("changelog batch of 2");
+  let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+  let left_before = admission.left();
+  let err = taking
+    .apply_batch(&mut st, &mut admission, done)
+    .expect_err("oversized branch name must refuse RowPastWindow");
+  assert!(
+    matches!(
+      err,
+      Refused::Unindexed(Unindexed::Index(crate::index::Refused::Index(
+        slates_vcs::IndexRefused::RowPastWindow
+      )))
+    ),
+    "expected RowPastWindow, got {err:?}"
+  );
+  assert_eq!(
+    admission.left(),
+    left_before,
+    "failed apply_batch must not mutate Admission"
+  );
+  assert_eq!(
+    taking.kept_total(),
+    0,
+    "failed apply_batch must not mutate Cutting"
+  );
+  assert!(
+    !taking.has_segment(),
+    "failed apply_batch must not cut a segment"
+  );
+  taking.abandon(&mut st).unwrap();
+  idx.release(&mut st).unwrap();
+  assert_eq!(
+    st.used(),
+    0,
+    "abandon after RowPastWindow must leak 0 bytes"
+  );
+}

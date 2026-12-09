@@ -272,6 +272,7 @@ struct WorkerExitGuard(SlotToken);
 
 impl Drop for WorkerExitGuard {
   fn drop(&mut self) {
+    let _ = slates_hg::revlog_chunk::let_go();
     self.0.mark_stopping();
   }
 }
@@ -611,26 +612,50 @@ fn send_stop(tx: &Sender<BulkMsg>) {
   }
 }
 
-/// Parked OS-thread worker loop: blocks inside `blocking_recv()` with zero spinning until a job
-/// arrives, [`BulkMsg::Stop`] is received, or every sender drops. [`WorkerExitGuard`] sets
-/// `STOPPING_BIT` on any exit or panic unwind.
+/// Executes one received [`BulkMsg`] on helper `worker_idx`, returning `false` on [`BulkMsg::Stop`].
+fn run_worker_msg(msg: BulkMsg, worker_idx: usize, token: SlotToken) -> bool {
+  match msg {
+    BulkMsg::Run(job) => {
+      job(Some((worker_idx, token)));
+      true
+    }
+    BulkMsg::Callback(job) => {
+      let mut panic_stop = WorkerPanicGuard(Some(token));
+      job(worker_idx, WorkerStopToken(token));
+      panic_stop.disarm();
+      true
+    }
+    BulkMsg::Dedicated { job, guard } => {
+      let _guard = guard;
+      let mut panic_stop = WorkerPanicGuard(Some(token));
+      job(Some((worker_idx, token)));
+      panic_stop.disarm();
+      true
+    }
+    BulkMsg::Stop => false,
+  }
+}
+
+/// Parked OS-thread worker loop: drains queued jobs, releases thread-local `revlog_chunk` zstd
+/// scratch whenever the inbox empties before parking in `blocking_recv()` (zero idle TLS RSS),
+/// and exits cleanly on [`BulkMsg::Stop`] or channel close. [`WorkerExitGuard`] releases TLS and
+/// sets `STOPPING_BIT` on any exit or panic unwind.
 fn worker_loop(mut inbox: ChannelReceiver<BulkMsg>, worker_idx: usize, token: SlotToken) {
   let _exit_guard = WorkerExitGuard(token);
-  while let Ok(msg) = inbox.blocking_recv() {
-    match msg {
-      BulkMsg::Run(job) => job(Some((worker_idx, token))),
-      BulkMsg::Callback(job) => {
-        let mut panic_stop = WorkerPanicGuard(Some(token));
-        job(worker_idx, WorkerStopToken(token));
-        panic_stop.disarm();
+  loop {
+    let msg = match inbox.try_recv() {
+      Ok(Some(msg)) => msg,
+      Ok(None) => {
+        let _ = slates_hg::revlog_chunk::let_go();
+        match inbox.blocking_recv() {
+          Ok(msg) => msg,
+          Err(_) => break,
+        }
       }
-      BulkMsg::Dedicated { job, guard } => {
-        let _guard = guard;
-        let mut panic_stop = WorkerPanicGuard(Some(token));
-        job(Some((worker_idx, token)));
-        panic_stop.disarm();
-      }
-      BulkMsg::Stop => break,
+      Err(_) => break,
+    };
+    if !run_worker_msg(msg, worker_idx, token) {
+      break;
     }
   }
 }
@@ -704,6 +729,31 @@ pub(crate) fn counts() -> BulkCounts {
 #[cfg(test)]
 pub(crate) fn reset_counts() {
   COUNTS.with(|counts| counts.set(BulkCounts::default()));
+}
+
+/// Test-only RAII guard clearing this shard thread's [`BulkPoolEnd`] so differential tests can
+/// compare `0`-worker inline execution against the live `BulkPool` path with zero production mode
+/// switches (R8).
+#[cfg(test)]
+pub(crate) struct TestInlineGuard {
+  saved: Option<BulkPoolEnd>,
+}
+
+#[cfg(test)]
+impl TestInlineGuard {
+  /// Temporarily disables `BulkPool` dispatch on the calling shard thread until dropped.
+  pub(crate) fn disable() -> Self {
+    let saved = END.with(|slot| slot.try_borrow_mut().ok().and_then(|mut slot| slot.take()));
+    NEXT_WORKER.with(|cursor| cursor.set(0));
+    Self { saved }
+  }
+}
+
+#[cfg(test)]
+impl Drop for TestInlineGuard {
+  fn drop(&mut self) {
+    install(self.saved.take());
+  }
 }
 
 /// Updates this thread's [`COUNTS`] via `update`.
@@ -3426,5 +3476,51 @@ mod tests {
     assert_spawn_job_try_recv_reports_panic();
     assert_spawn_job_unrun_recovers_inline(false);
     assert_spawn_job_unrun_recovers_inline(true);
+  }
+
+  /// P2-8b RED->GREEN: Parked `BulkPool` helper threads MUST call `slates_hg::revlog_chunk::let_go()`
+  /// when their queue drains before blocking in `blocking_recv()`, retaining zero TLS zstd
+  /// scratch/context heap while idle.
+  #[test]
+  fn p2_8_bulk_pool_helpers_release_revlog_chunk_tls_before_parking() {
+    let workers = derived!(1, "1 helper for TLS let_go-before-park test", ["test"]);
+    let waiters = derived!(16, "test waiters", ["test"]);
+    let mut pool = BulkPool::start_with(workers, waiters);
+
+    let (warm_bytes, after_park_bytes) = run_on_runtime(1, 16, &pool, async move {
+      let warm_bytes = spawn_job(|| {
+        let mut out = Vec::new();
+        let plain = vec![b'a'; 1024];
+        slates_hg::revlog_chunk::chunk_storage(&plain, &mut out).expect("chunk_storage");
+        out.len()
+      })
+      .join()
+      .await
+      .expect("warm job");
+      // Yield and pause on the timing wheel so the helper drains its inbox and parks.
+      for _ in 0..32 {
+        slates_rt::futures::yield_now().await;
+      }
+      slates_rt::futures::sleep(
+        u64::try_from(std::time::Duration::from_millis(20).as_nanos()).unwrap(),
+      )
+      .await
+      .expect("timing wheel sleep");
+      let after_park_bytes = spawn_job(slates_hg::revlog_chunk::let_go)
+        .join()
+        .await
+        .expect("probe job");
+      (warm_bytes, after_park_bytes)
+    });
+
+    assert!(
+      warm_bytes > 0,
+      "non-vacuity: warm chunk_storage wrote frame"
+    );
+    assert_eq!(
+      after_park_bytes, 0,
+      "parked BulkPool helper must retain 0 bytes of revlog_chunk TLS scratch, got {after_park_bytes}"
+    );
+    pool.stop();
   }
 }

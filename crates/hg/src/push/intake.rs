@@ -2069,16 +2069,6 @@ impl Taker {
     }
   }
 
-  /// Borrows an in-RAM cached base text from `self.last` or `self.cache` when present.
-  pub(super) fn cached_base_text(&self, node: &Node) -> Option<&[u8]> {
-    if let Some((last_node, text)) = &self.last
-      && last_node == node
-    {
-      return Some(text.as_slice());
-    }
-    self.cache.held.get(node).map(Vec::as_slice)
-  }
-
   /// Whether `log` held zero rows in `fork` before the current log group began (`S7c1`).
   fn log_empty_at_start(&self, log: Log<'_>) -> bool {
     if !self.repo_empty_at_start {
@@ -2096,6 +2086,12 @@ impl Taker {
     if self.brought.contains_key(node) {
       return true;
     }
+    self.fork_has_node(log, node, store)
+  }
+
+  /// Whether `node` already exists in `self.fork` for `log` without consulting `self.brought`
+  /// (used when speculatively scanning a fresh file whose group is not yet open on `self`; P1-2).
+  fn fork_has_node(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> bool {
     if self.log_empty_at_start(log) {
       return false;
     }

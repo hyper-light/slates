@@ -992,13 +992,21 @@ impl Intake {
       else {
         break;
       };
-      if !self.can_batch_linear(Log::Changelog, &revision, &batch_idx, extra, store) {
+      if !self.can_batch_linear(
+        Log::Changelog,
+        &revision,
+        &batch_idx,
+        extra,
+        OpenLogScope::Active,
+        store,
+      ) {
         break;
       }
       let Some(base) = self.lookup_linear_base(
         Log::Changelog,
         &revision,
         (&items, &batch_idx, extra),
+        OpenLogScope::Active,
         store,
         |w| w.text.as_slice(),
       ) else {
@@ -1052,14 +1060,29 @@ impl Intake {
     Some((work, next_cursor))
   }
 
-  /// Returns the immediately preceding manifest's `(node, text)` when resident in RAM (`self.last`
-  /// or `fork`), `Some(None)` if the manifest log is empty, or `None` if a `StoreAsk` is needed.
+  /// Returns the immediately preceding manifest's `(node, text, identity, rebuilt)` when resident
+  /// in RAM (`self.last` or `fork`), `Some(None)` if the manifest log is empty, or `None` if a
+  /// `StoreAsk` or `pending_bulk` flush is needed (P1-1).
   fn initial_manifest_prev<'a>(
     &'a self,
     store: &ContentStore,
-  ) -> Option<Option<(Node, Cow<'a, [u8]>)>> {
+  ) -> Option<Option<InitialManifestPrev<'a>>> {
     if let Some((node, text)) = &self.taker.last {
-      return Some(Some((*node, Cow::Borrowed(text.as_slice()))));
+      let id = self
+        .taker
+        .last_identity
+        .filter(|(n, _)| *n == *node)
+        .map(|(_, id)| id)
+        .unwrap_or_else(|| *blake3::hash(text).as_bytes());
+      return Some(Some(InitialManifestPrev {
+        node: *node,
+        text: Cow::Borrowed(text.as_slice()),
+        identity: Some(id),
+        rebuilt: false,
+      }));
+    }
+    if self.taker.pending_bulk.is_some() {
+      return None;
     }
     let Some(prev_rev) = self.taker.fork.len(store, Log::Manifest).checked_sub(1) else {
       return Some(None);
@@ -1069,7 +1092,13 @@ impl Intake {
       .taker
       .fork
       .revision_text(store, Log::Manifest, prev_rev)?;
-    Some(Some((row.node, Cow::Owned(text))))
+    let id = *blake3::hash(&text).as_bytes();
+    Some(Some(InitialManifestPrev {
+      node: row.node,
+      text: Cow::Owned(text),
+      identity: Some(id),
+      rebuilt: row.base != crate::index::NONE,
+    }))
   }
 
   /// Prepares consecutive self-contained file groups for parallel delta-apply + SHA-1DC + BLAKE3,
@@ -1249,24 +1278,27 @@ impl Intake {
   }
 
   /// Checks fast-path eligibility for one revision in a linear batch (`Changelog`, `Manifest`, or
-  /// `FileRev`): new, zero flags, known parents, and (for non-changelog) known link, also
-  /// checking an optional preceding pipelined batch's `extra.seen`.
+  /// `FileRev`): new, zero flags, known parents, and (for non-changelog) known link, consulting
+  /// `self.taker.brought` ONLY when `scope == OpenLogScope::Active` so a speculatively scanned
+  /// fresh file never reads an in-flight previous file's open-log state (P1-2).
   pub(super) fn can_batch_linear(
     &self,
     log: Log<'_>,
     revision: &Revision<'_>,
     batch_idx: &BTreeMap<Node, usize>,
     extra: Option<&LinearBatchCursor>,
+    scope: OpenLogScope,
     store: &ContentStore,
   ) -> bool {
     let extra_has = |node: &Node| extra.is_some_and(|cursor| cursor.seen.contains(node));
+    let log_already_has = |node: &Node| match scope {
+      OpenLogScope::Active => self.taker.log_has_node(log, node, store),
+      OpenLogScope::Fresh => self.taker.fork_has_node(log, node, store),
+    };
     if revision.flags != 0
       || batch_idx.contains_key(&revision.node)
       || extra_has(&revision.node)
-      || self
-        .taker
-        .seen_revision(log, &revision.node, store)
-        .is_some()
+      || log_already_has(&revision.node)
     {
       return false;
     }
@@ -1277,14 +1309,15 @@ impl Intake {
       parent == NULL_NODE
         || batch_idx.contains_key(&parent)
         || extra_has(&parent)
-        || self.taker.log_has_node(log, &parent, store)
+        || log_already_has(&parent)
     })
   }
 
   /// Resolves `revision.base` from the current in-progress batch, an optional preceding pipelined
-  /// batch's `last`, `self.taker.last`, `self.taker.cache`, or the resident fork without
-  /// allocating when already in RAM. Returns `None` if the base belongs to an earlier non-last
-  /// item of the in-flight preceding batch so batch `k + 1` stops cleanly before that dependency.
+  /// batch's `last`/`bases`, `self.taker.{last,cache}` (ONLY when `scope == OpenLogScope::Active`,
+  /// P1-2), or the resident fork without allocating when already in RAM. Returns `None` if the
+  /// base belongs to an earlier non-last item of the in-flight preceding batch so batch `k + 1`
+  /// stops cleanly before that dependency.
   pub(super) fn lookup_linear_base<'a, T>(
     &'a self,
     log: Log<'_>,
@@ -1294,6 +1327,7 @@ impl Intake {
       &BTreeMap<Node, usize>,
       Option<&'a LinearBatchCursor>,
     ),
+    scope: OpenLogScope,
     store: &'a ContentStore,
     text_of: impl Fn(&'a T) -> &'a [u8],
   ) -> Option<LinearBase<'a>> {
@@ -1331,34 +1365,10 @@ impl Intake {
         return None;
       }
     }
-    if let Some((node, text)) = &self.taker.last
-      && *node == revision.base
+    if scope == OpenLogScope::Active
+      && let Some(found) = self.lookup_active_log_base(log, revision.base)
     {
-      let id = self
-        .taker
-        .last_identity
-        .filter(|(n, _)| *n == revision.base)
-        .map(|(_, id)| id)
-        .unwrap_or_else(|| *blake3::hash(text).as_bytes());
-      return Some(LinearBase {
-        bytes: Cow::Borrowed(text.as_slice()),
-        identity: Some(id),
-        rebuilt: false,
-      });
-    }
-    if matches!(log, Log::File(_) | Log::Manifest)
-      && let Some(text) = self.taker.cache.held.get(&revision.base)
-    {
-      let id = self
-        .taker
-        .cache
-        .identity(&revision.base)
-        .unwrap_or_else(|| *blake3::hash(text).as_bytes());
-      return Some(LinearBase {
-        bytes: Cow::Borrowed(text.as_slice()),
-        identity: Some(id),
-        rebuilt: false,
-      });
+      return Some(found);
     }
     if self.taker.pending_bulk.is_some() {
       return None;
@@ -1376,6 +1386,41 @@ impl Intake {
       identity: Some(id),
       rebuilt: true,
     })
+  }
+
+  /// Resolves `base` from `self.taker.last` or `self.taker.cache` for the currently active open
+  /// log (`OpenLogScope::Active`).
+  fn lookup_active_log_base(&self, log: Log<'_>, base: Node) -> Option<LinearBase<'_>> {
+    if let Some((node, text)) = &self.taker.last
+      && *node == base
+    {
+      let id = self
+        .taker
+        .last_identity
+        .filter(|(n, _)| *n == base)
+        .map(|(_, id)| id)
+        .unwrap_or_else(|| *blake3::hash(text).as_bytes());
+      return Some(LinearBase {
+        bytes: Cow::Borrowed(text.as_slice()),
+        identity: Some(id),
+        rebuilt: false,
+      });
+    }
+    if matches!(log, Log::File(_) | Log::Manifest)
+      && let Some(text) = self.taker.cache.held.get(&base)
+    {
+      let id = self
+        .taker
+        .cache
+        .identity(&base)
+        .unwrap_or_else(|| *blake3::hash(text).as_bytes());
+      return Some(LinearBase {
+        bytes: Cow::Borrowed(text.as_slice()),
+        identity: Some(id),
+        rebuilt: false,
+      });
+    }
+    None
   }
 
   /// Commits a batch of verified [`BatchDone`] results in exact changegroup order on the owner
@@ -1478,6 +1523,26 @@ impl Taker {
       None => self.intaken.texts.push(kept),
     }
   }
+}
+
+/// Whether a linear scan targets `self.taker`'s currently open log (`Active`) or a fresh log
+/// being speculatively scanned ahead of an in-flight previous file's commit (`Fresh`, P1-2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenLogScope {
+  /// `self.taker`'s open-log state (`brought`, `last`, `last_identity`, `cache`) belongs to this log.
+  Active,
+  /// Different file not yet opened on `self.taker`: open-log state belongs to another file and
+  /// MUST NOT be read.
+  Fresh,
+}
+
+/// Immediately preceding manifest resolved from RAM (`self.last` or `fork`) with its exact BLAKE3
+/// identity and whether it was rebuilt from `fork` (P1-1).
+pub(super) struct InitialManifestPrev<'a> {
+  pub(super) node: Node,
+  pub(super) text: Cow<'a, [u8]>,
+  pub(super) identity: Option<[u8; 32]>,
+  pub(super) rebuilt: bool,
 }
 
 /// Extracts [`RevMeta`] from a changegroup [`Revision`].

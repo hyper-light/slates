@@ -803,13 +803,28 @@ impl BranchHeads {
     (index, store): (&HgIndex, &ContentStore),
     (rev, branch, parents): (u32, &[u8], [u32; 2]),
   ) -> Result<(), Refused> {
-    let endings = &mut self.endings;
-    let walked = note(
-      &mut self.heads,
-      (index, store),
+    self.add_with(
+      |at| {
+        index
+          .changeset(store, at)
+          .map(|row| (std::borrow::Cow::Borrowed(row.branch), [row.p1, row.p2]))
+          .ok_or(Refused::Unread { rev: at })
+      },
       (rev, branch, parents),
-      |ended| endings.push((rev, ended)),
-    )?;
+    )
+  }
+
+  /// Notes changeset `rev` on `branch` with parents `parents` using `lookup` to read ancestor
+  /// `(branch, [p1, p2])`, allowing pre-commit bulk head updates before rows enter `self.rows`.
+  fn add_with<'a>(
+    &mut self,
+    lookup: impl Fn(u32) -> Result<(std::borrow::Cow<'a, [u8]>, [u32; 2]), Refused>,
+    (rev, branch, parents): (u32, &[u8], [u32; 2]),
+  ) -> Result<(), Refused> {
+    let endings = &mut self.endings;
+    let walked = note_with(&mut self.heads, &lookup, (rev, branch, parents), |ended| {
+      endings.push((rev, ended))
+    })?;
     self.longest_walk = self.longest_walk.max(walked);
     Ok(())
   }
@@ -861,16 +876,31 @@ fn note(
   by_branch: &mut BTreeMap<Vec<u8>, BTreeSet<u32>>,
   (index, store): (&HgIndex, &ContentStore),
   (rev, branch, parents): (u32, &[u8], [u32; 2]),
+  ended: impl FnMut(u32),
+) -> Result<u64, Refused> {
+  let lookup = |at: u32| {
+    index
+      .changeset(store, at)
+      .map(|row| (std::borrow::Cow::Borrowed(row.branch), [row.p1, row.p2]))
+      .ok_or(Refused::Unread { rev: at })
+  };
+  note_with(by_branch, &lookup, (rev, branch, parents), ended)
+}
+
+/// Notes changeset `rev` on `branch` with parents `parents` into `by_branch` using `lookup` for
+/// ancestor `(branch, [p1, p2])`, returning how many other-branch revisions were walked.
+fn note_with<'a>(
+  by_branch: &mut BTreeMap<Vec<u8>, BTreeSet<u32>>,
+  lookup: &impl Fn(u32) -> Result<(std::borrow::Cow<'a, [u8]>, [u32; 2]), Refused>,
+  (rev, branch, parents): (u32, &[u8], [u32; 2]),
   mut ended: impl FnMut(u32),
 ) -> Result<u64, Refused> {
   let mut walked = 0;
   let heads = by_branch.entry(branch.to_vec()).or_default();
   let mut others: Vec<u32> = Vec::new();
   for parent in parents.into_iter().filter(|parent| *parent != NONE) {
-    let row = index
-      .changeset(store, parent)
-      .ok_or(Refused::Unread { rev: parent })?;
-    if row.branch == branch {
+    let (parent_branch, _) = lookup(parent)?;
+    if parent_branch.as_ref() == branch {
       if heads.remove(&parent) {
         ended(parent);
       }
@@ -879,7 +909,7 @@ fn note(
     }
   }
   if let Some(&floor) = heads.first().filter(|_| !others.is_empty()) {
-    walked = walk_ended(heads, (index, store), (&others, floor), &mut ended)?;
+    walked = walk_ended_with(heads, lookup, (&others, floor), &mut ended)?;
   }
   heads.insert(rev);
   Ok(walked)
@@ -888,9 +918,9 @@ fn note(
 /// Ends each of a branch's `heads` that an ancestor of a parent from another branch (`others`) is, walking those
 /// ancestors down to the branch's lowest head `floor`, each once from the highest (every head among them has the
 /// appended revision for a descendant on its branch), each head ended handed to `ended`: how many revisions it read.
-fn walk_ended(
+fn walk_ended_with<'a>(
   heads: &mut BTreeSet<u32>,
-  (index, store): (&HgIndex, &ContentStore),
+  lookup: &impl Fn(u32) -> Result<(std::borrow::Cow<'a, [u8]>, [u32; 2]), Refused>,
   (others, floor): (&[u32], u32),
   ended: &mut impl FnMut(u32),
 ) -> Result<u64, Refused> {
@@ -908,11 +938,9 @@ fn walk_ended(
     if heads.remove(&at) {
       ended(at);
     }
-    let row = index
-      .changeset(store, at)
-      .ok_or(Refused::Unread { rev: at })?;
+    let (_, parents) = lookup(at)?;
     reach.extend(
-      [row.p1, row.p2]
+      parents
         .into_iter()
         .filter(|parent| *parent != NONE && *parent >= floor),
     );
@@ -2664,61 +2692,6 @@ impl HgIndex {
     Ok(())
   }
 
-  /// Notes appended changelog revisions `(rev, branch, [p1, p2])` in `branch_heads` and
-  /// `topo_heads`, sealing any full `Endings` chunks into `self`.
-  fn note_changelog_heads(
-    &mut self,
-    store: &mut ContentStore,
-    entries: &[(u32, Vec<u8>, [u32; 2])],
-  ) -> Result<(), Refused> {
-    if entries.is_empty() {
-      return Ok(());
-    }
-    let mut heads = core::mem::take(&mut self.branch_heads);
-    let mut topo = core::mem::take(&mut self.topo_heads);
-    let noted = entries.iter().try_for_each(|(rev, branch, [p1, p2])| {
-      if *p1 != NONE {
-        topo.remove(p1);
-      }
-      if *p2 != NONE {
-        topo.remove(p2);
-      }
-      topo.insert(*rev);
-      heads.add((self, store), (*rev, branch.as_slice(), [*p1, *p2]))
-    });
-    let sealing = heads.endings.take_full_chunks(endings_a_chunk(store));
-    self.branch_heads = heads;
-    self.topo_heads = topo;
-    noted?;
-    self.insert_endings_chunks(store, &sealing)
-  }
-
-  /// Inserts newly sealed `Endings` chunk rows into `self`.
-  fn insert_endings_chunks(
-    &mut self,
-    store: &mut ContentStore,
-    sealing: &[(u32, Vec<u8>)],
-  ) -> Result<(), Refused> {
-    if sealing.is_empty() {
-      return Ok(());
-    }
-    let keys: Vec<Vec<u8>> = sealing
-      .iter()
-      .map(|(number, _)| endings_key(*number))
-      .collect();
-    let rows: Vec<NewRow<'_>> = keys
-      .iter()
-      .zip(sealing)
-      .map(|(key, (_, payload))| NewRow {
-        key,
-        contents: &[],
-        payload,
-      })
-      .collect();
-    self.insert(store, &rows)?;
-    Ok(())
-  }
-
   /// Commits a pre-validated [`BulkIndexBatch`] into `self`, streaming multi-table batches
   /// (`encoded_bytes > store.window()`) directly through one [`slates_vcs::index::SortedRunBuilder`]
   /// run (`finish_into`) and smaller batches through one sorted [`Self::insert`] call (avoiding
@@ -2728,48 +2701,164 @@ impl HgIndex {
   /// Returns the count of rows streamed through `SortedRunBuilder` (`0` when inserted into the
   /// tail). On any refusal, aborts any in-progress `SortedRunBuilder`, releases every temporary put
   /// hold held by `batch`, and leaves `self` unchanged.
+  #[cfg(test)]
   pub(crate) fn flush_bulk_batch(
     &mut self,
     store: &mut ContentStore,
     mut batch: BulkIndexBatch,
   ) -> Result<u64, Refused> {
-    if batch.log_rows.is_empty() {
-      release_bulk_holds(store, &batch.put_holds)?;
+    match self.flush_bulk_pair(store, Some(&mut batch), None) {
+      Ok(streamed) => Ok(streamed),
+      Err(err) => {
+        let _ = batch.abort(store);
+        Err(err)
+      }
+    }
+  }
+
+  /// Atomically commits up to two pre-validated [`BulkIndexBatch`]es (`prev` followed by `cur`)
+  /// plus any newly sealed `Endings` (`b'E' < b'L' < b'N'`) chunks in ONE single
+  /// `SortedRunBuilder` or `Self::insert` transaction (P1-3).
+  ///
+  /// On `Ok(streamed)`: releases every temporary put hold in `prev` and `cur` and commits
+  /// `branch_heads`, `topo_heads`, and length/appended counters.
+  /// On `Err`: leaves `self` AND both `prev`/`cur` holds 100% unmutated so the caller can keep
+  /// `prev` in `pending_bulk` while aborting only `cur`.
+  pub(crate) fn flush_bulk_pair(
+    &mut self,
+    store: &mut ContentStore,
+    mut prev: Option<&mut BulkIndexBatch>,
+    mut cur: Option<&mut BulkIndexBatch>,
+  ) -> Result<u64, Refused> {
+    let prev_rows = prev.as_ref().map_or(0, |b| b.log_rows.len());
+    let cur_rows = cur.as_ref().map_or(0, |b| b.log_rows.len());
+    if prev_rows == 0 && cur_rows == 0 {
+      release_pair_holds(store, prev.as_deref(), cur.as_deref())?;
       return Ok(0);
     }
-    if !batch.log_rows.is_sorted_by(|a, b| a.key < b.key) {
-      batch.log_rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    if let Some(batch) = prev.as_deref_mut() {
+      batch.sort_rows();
     }
-    batch.node_rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let appended = to_u64(batch.log_rows.len());
-    let streamed = if batch.encoded_bytes > to_u64(store.window()) {
-      self.flush_bulk_sorted(store, &batch)?
+    if let Some(batch) = cur.as_deref_mut() {
+      batch.sort_rows();
+    }
+    let staged_heads = self.stage_bulk_changelog_heads(store, prev.as_deref(), cur.as_deref())?;
+    let endings_rows: Vec<(Vec<u8>, &[u8])> = staged_heads
+      .as_ref()
+      .map(|staged| {
+        staged
+          .sealing
+          .iter()
+          .map(|(number, payload)| (endings_key(*number), payload.as_slice()))
+          .collect()
+      })
+      .unwrap_or_default();
+    let encoded_bytes = pair_encoded_bytes(prev.as_deref(), cur.as_deref(), &endings_rows);
+    let streamed = if encoded_bytes > to_u64(store.window()) {
+      self.flush_pair_sorted(store, &endings_rows, (prev.as_deref(), cur.as_deref()))?
     } else {
-      self.flush_bulk_tail(store, &batch)?;
+      self.flush_pair_tail(store, &endings_rows, (prev.as_deref(), cur.as_deref()))?;
       0
     };
-    let released = release_bulk_holds(store, &batch.put_holds);
-    self.changelog_len = self.changelog_len.max(batch.changelog_end);
-    self.manifest_len = self.manifest_len.max(batch.manifest_end);
-    if batch.has_file_rows {
+    let released = release_pair_holds(store, prev.as_deref(), cur.as_deref());
+    if let Some(staged) = staged_heads {
+      self.branch_heads = staged.branch_heads;
+      self.topo_heads = staged.topo_heads;
+    }
+    let appended = to_u64(prev_rows.saturating_add(cur_rows));
+    let cl_end = prev
+      .as_ref()
+      .map_or(0, |b| b.changelog_end)
+      .max(cur.as_ref().map_or(0, |b| b.changelog_end));
+    let mf_end = prev
+      .as_ref()
+      .map_or(0, |b| b.manifest_end)
+      .max(cur.as_ref().map_or(0, |b| b.manifest_end));
+    let has_files = prev.as_ref().is_some_and(|b| b.has_file_rows)
+      || cur.as_ref().is_some_and(|b| b.has_file_rows);
+    self.changelog_len = self.changelog_len.max(cl_end);
+    self.manifest_len = self.manifest_len.max(mf_end);
+    if has_files {
       self.invalidate_file_len_cache();
     }
     self.kept.appended = self.kept.appended.saturating_add(appended);
     released?;
-    self.note_changelog_heads(store, &batch.changelog_heads)?;
     Ok(streamed)
   }
 
-  /// Streams `batch`'s ascending `L` and `N` rows through one `SortedRunBuilder` into `self.rows`.
-  /// Aborts the builder and releases `batch.put_holds` cleanly on any refusal.
-  fn flush_bulk_sorted(
+  /// Pre-computes updated branch heads, topological heads, and sealing endings chunks for
+  /// `prev` + `cur` without mutating `self`, returning `Ok(None)` when neither batch contains
+  /// changelog rows.
+  fn stage_bulk_changelog_heads(
+    &self,
+    store: &ContentStore,
+    prev: Option<&BulkIndexBatch>,
+    cur: Option<&BulkIndexBatch>,
+  ) -> Result<Option<StagedChangelogHeads>, Refused> {
+    let total = prev
+      .map_or(0, |b| b.changelog_heads.len())
+      .saturating_add(cur.map_or(0, |b| b.changelog_heads.len()));
+    if total == 0 {
+      return Ok(None);
+    }
+    let mut pending: std::collections::HashMap<u32, (&[u8], [u32; 2])> =
+      std::collections::HashMap::with_capacity(total);
+    for (rev, branch, parents) in prev
+      .into_iter()
+      .flat_map(|b| b.changelog_heads.iter())
+      .chain(cur.into_iter().flat_map(|b| b.changelog_heads.iter()))
+    {
+      pending.insert(*rev, (branch.as_slice(), *parents));
+    }
+    let mut heads = self.branch_heads.clone();
+    let mut topo = self.topo_heads.clone();
+    let lookup = |at: u32| {
+      if let Some(&(branch, parents)) = pending.get(&at) {
+        return Ok((std::borrow::Cow::Borrowed(branch), parents));
+      }
+      self
+        .changeset(store, at)
+        .map(|row| (std::borrow::Cow::Borrowed(row.branch), [row.p1, row.p2]))
+        .ok_or(Refused::Unread { rev: at })
+    };
+    for (rev, branch, [p1, p2]) in prev
+      .into_iter()
+      .flat_map(|b| b.changelog_heads.iter())
+      .chain(cur.into_iter().flat_map(|b| b.changelog_heads.iter()))
+    {
+      if *p1 != NONE {
+        topo.remove(p1);
+      }
+      if *p2 != NONE {
+        topo.remove(p2);
+      }
+      topo.insert(*rev);
+      heads.add_with(lookup, (*rev, branch.as_slice(), [*p1, *p2]))?;
+    }
+    let sealing = heads.endings.take_full_chunks(endings_a_chunk(store));
+    Ok(Some(StagedChangelogHeads {
+      branch_heads: heads,
+      topo_heads: topo,
+      sealing,
+    }))
+  }
+
+  /// Streams ascending `E`, `L`, and `N` rows from `endings`, `prev`, and `cur` through one
+  /// `SortedRunBuilder` into `self.rows`. Aborts cleanly on refusal without mutating `self`.
+  fn flush_pair_sorted(
     &mut self,
     store: &mut ContentStore,
-    batch: &BulkIndexBatch,
+    endings: &[(Vec<u8>, &[u8])],
+    (prev, cur): (Option<&BulkIndexBatch>, Option<&BulkIndexBatch>),
   ) -> Result<u64, Refused> {
-    let total = to_u64(batch.log_rows.len().saturating_add(batch.node_rows.len()));
+    let total = to_u64(
+      endings
+        .len()
+        .saturating_add(prev.map_or(0, BulkIndexBatch::row_count))
+        .saturating_add(cur.map_or(0, BulkIndexBatch::row_count)),
+    );
     let mut builder = slates_vcs::index::SortedRunBuilder::new(total);
-    let outcome = push_bulk_into_builder(&mut builder, store, batch)
+    let outcome = push_pair_into_builder(&mut builder, store, endings, (prev, cur))
       .and_then(|()| builder.finish_into(&mut self.rows, store));
     match outcome {
       Ok(rows) => {
@@ -2778,40 +2867,65 @@ impl HgIndex {
       }
       Err(refused) => {
         let _ = builder.abort(store);
-        let _ = release_bulk_holds(store, &batch.put_holds);
         Err(refused.into())
       }
     }
   }
 
-  /// Inserts a small (`<= store.window()`) [`BulkIndexBatch`] in one sorted [`Self::insert`] call.
-  fn flush_bulk_tail(
+  /// Inserts small (`<= store.window()`) `E`, `L`, and `N` rows in one atomic sorted [`Self::insert`].
+  fn flush_pair_tail(
     &mut self,
     store: &mut ContentStore,
-    batch: &BulkIndexBatch,
+    endings: &[(Vec<u8>, &[u8])],
+    (prev, cur): (Option<&BulkIndexBatch>, Option<&BulkIndexBatch>),
   ) -> Result<(), Refused> {
-    let total = batch.log_rows.len().saturating_add(batch.node_rows.len());
+    let total = endings
+      .len()
+      .saturating_add(prev.map_or(0, BulkIndexBatch::row_count))
+      .saturating_add(cur.map_or(0, BulkIndexBatch::row_count));
     let mut rows: Vec<NewRow<'_>> = Vec::with_capacity(total);
-    for row in &batch.log_rows {
-      rows.push(NewRow {
-        key: &row.key,
-        contents: row.contents_slice(),
-        payload: &row.payload,
-      });
-    }
-    for (key, rev_bytes) in &batch.node_rows {
+    for (key, payload) in endings {
       rows.push(NewRow {
         key,
         contents: &[],
-        payload: rev_bytes,
+        payload,
       });
     }
-    if let Err(refused) = self.insert(store, &rows) {
-      let _ = release_bulk_holds(store, &batch.put_holds);
-      return Err(refused);
-    }
-    Ok(())
+    merge_sorted_slice_pair(
+      prev.map_or(&[], |b| b.log_rows.as_slice()),
+      cur.map_or(&[], |b| b.log_rows.as_slice()),
+      |row| row.key.as_slice(),
+      |row| {
+        rows.push(NewRow {
+          key: &row.key,
+          contents: row.contents_slice(),
+          payload: &row.payload,
+        });
+        Ok::<(), Refused>(())
+      },
+    )?;
+    merge_sorted_slice_pair(
+      prev.map_or(&[], |b| b.node_rows.as_slice()),
+      cur.map_or(&[], |b| b.node_rows.as_slice()),
+      |(key, _)| key.as_slice(),
+      |(key, rev_bytes)| {
+        rows.push(NewRow {
+          key,
+          contents: &[],
+          payload: rev_bytes,
+        });
+        Ok::<(), Refused>(())
+      },
+    )?;
+    self.insert(store, &rows).map(|_| ())
   }
+}
+
+/// Pre-computed changelog head state staged before an atomic [`HgIndex::flush_bulk_pair`] commit.
+struct StagedChangelogHeads {
+  branch_heads: BranchHeads,
+  topo_heads: BTreeSet<u32>,
+  sealing: Vec<(u32, Vec<u8>)>,
 }
 
 /// One staged log row inside [`BulkIndexBatch`] with inline storage for up to two content holds
@@ -2863,6 +2977,21 @@ impl BulkIndexBatch {
     self.encoded_bytes
   }
 
+  /// Total staged `L` and `N` rows in this batch.
+  fn row_count(&self) -> usize {
+    self.log_rows.len().saturating_add(self.node_rows.len())
+  }
+
+  /// Ensures `log_rows` and `node_rows` are sorted ascending by key.
+  fn sort_rows(&mut self) {
+    if !self.log_rows.is_sorted_by(|a, b| a.key < b.key) {
+      self.log_rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    }
+    if !self.node_rows.is_sorted_by(|a, b| a.0 < b.0) {
+      self.node_rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+  }
+
   /// Appends all rows, holds, and cursors from `other` into `self` without re-encoding.
   pub(crate) fn extend_from(&mut self, mut other: Self) {
     self.log_rows.append(&mut other.log_rows);
@@ -2881,9 +3010,12 @@ impl BulkIndexBatch {
     self.put_holds.push(identity);
   }
 
-  /// Stages one validated changeset row (`L c <rev>` + `N <node> c`) and its branch-head update.
+  /// Stages one validated changeset row (`L c <rev>` + `N <node> c`) and its branch-head update,
+  /// failing closed with [`IndexRefused::RowPastWindow`] before mutating `self` if either encoded
+  /// row exceeds `window` (P1-3).
   pub(crate) fn push_changeset(
     &mut self,
+    window: usize,
     rev: u32,
     p1: u32,
     p2: u32,
@@ -2898,8 +3030,12 @@ impl BulkIndexBatch {
     payload.extend_from_slice(row.branch);
     let log_key = Log::Changelog.row_key(rev);
     let node_key = Log::Changelog.node_key(&row.node);
-    self.note_encoded_row(log_key.len(), 1, payload.len());
-    self.note_encoded_row(node_key.len(), 0, REV_BYTES);
+    let log_bytes = checked_encoded_row(window, log_key.len(), 1, payload.len())?;
+    let node_bytes = checked_encoded_row(window, node_key.len(), 0, REV_BYTES)?;
+    self.encoded_bytes = self
+      .encoded_bytes
+      .saturating_add(log_bytes)
+      .saturating_add(node_bytes);
     self.log_rows.push(BulkLogRow {
       key: log_key,
       contents: [row.text, ContentId([0u8; 32])],
@@ -2914,9 +3050,12 @@ impl BulkIndexBatch {
     Ok(())
   }
 
-  /// Stages one validated manifest or file revision row (`L <log> <rev>` + `N <node> <log>`).
+  /// Stages one validated manifest or file revision row (`L <log> <rev>` + `N <node> <log>`),
+  /// failing closed with [`IndexRefused::RowPastWindow`] before mutating `self` if either encoded
+  /// row exceeds `window` (P1-3).
   pub(crate) fn push_revision(
     &mut self,
+    window: usize,
     log: Log<'_>,
     rev: u32,
     (p1, p2, link): (u32, u32, u32),
@@ -2943,8 +3082,17 @@ impl BulkIndexBatch {
     };
     let log_key = log.row_key(rev);
     let node_key = log.node_key(&row.node);
-    self.note_encoded_row(log_key.len(), usize::from(content_count), payload.len());
-    self.note_encoded_row(node_key.len(), 0, REV_BYTES);
+    let log_bytes = checked_encoded_row(
+      window,
+      log_key.len(),
+      usize::from(content_count),
+      payload.len(),
+    )?;
+    let node_bytes = checked_encoded_row(window, node_key.len(), 0, REV_BYTES)?;
+    self.encoded_bytes = self
+      .encoded_bytes
+      .saturating_add(log_bytes)
+      .saturating_add(node_bytes);
     self.log_rows.push(BulkLogRow {
       key: log_key,
       contents,
@@ -2964,43 +3112,147 @@ impl BulkIndexBatch {
   pub(crate) fn abort(self, store: &mut ContentStore) -> Result<(), slates_vcs::ContentRefused> {
     release_bulk_holds_raw(store, &self.put_holds)
   }
+}
 
-  /// Accumulates exact encoded table-row bytes for `SortedRunBuilder` threshold selection.
-  fn note_encoded_row(&mut self, key_len: usize, contents_len: usize, payload_len: usize) {
-    let bytes = slates_vcs::table::body_len(contents_len, payload_len)
-      .and_then(|body| slates_vcs::table::row_len(key_len, body))
+/// Validates that one table row fits within `window` (`TABLE_FRAME_BYTES + row_len <= window`)
+/// matching `SortedRunBuilder::validate_row`, returning its exact encoded row length (P1-3).
+fn checked_encoded_row(
+  window: usize,
+  key_len: usize,
+  contents_len: usize,
+  payload_len: usize,
+) -> Result<u64, Refused> {
+  let too_large = || {
+    Refused::Index(IndexRefused::Table(
+      slates_vcs::table::TableRefused::TooLarge,
+    ))
+  };
+  let body_bytes = slates_vcs::table::body_len(contents_len, payload_len).ok_or_else(too_large)?;
+  let row_bytes = slates_vcs::table::row_len(key_len, body_bytes).ok_or_else(too_large)?;
+  let alone = slates_vcs::table::TABLE_FRAME_BYTES
+    .checked_add(row_bytes)
+    .ok_or_else(too_large)?;
+  if alone > window {
+    return Err(Refused::Index(IndexRefused::RowPastWindow));
+  }
+  Ok(to_u64(row_bytes))
+}
+
+/// Combined encoded table-row bytes across `prev`, `cur`, and newly sealed `endings` rows.
+fn pair_encoded_bytes(
+  prev: Option<&BulkIndexBatch>,
+  cur: Option<&BulkIndexBatch>,
+  endings: &[(Vec<u8>, &[u8])],
+) -> u64 {
+  let base = prev
+    .map_or(0, BulkIndexBatch::encoded_bytes)
+    .saturating_add(cur.map_or(0, BulkIndexBatch::encoded_bytes));
+  endings.iter().fold(base, |acc, (key, payload)| {
+    let row = slates_vcs::table::body_len(0, payload.len())
+      .and_then(|body| slates_vcs::table::row_len(key.len(), body))
       .map_or(u64::MAX, to_u64);
-    self.encoded_bytes = self.encoded_bytes.saturating_add(bytes);
+    acc.saturating_add(row)
+  })
+}
+
+/// Releases temporary put holds for `prev` and `cur` once rows take ownership.
+fn release_pair_holds(
+  store: &mut ContentStore,
+  prev: Option<&BulkIndexBatch>,
+  cur: Option<&BulkIndexBatch>,
+) -> Result<(), Refused> {
+  let mut first_err = None;
+  if let Some(batch) = prev
+    && let Err(err) = release_bulk_holds(store, &batch.put_holds)
+  {
+    first_err = Some(err);
+  }
+  if let Some(batch) = cur
+    && let Err(err) = release_bulk_holds(store, &batch.put_holds)
+    && first_err.is_none()
+  {
+    first_err = Some(err);
+  }
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
   }
 }
 
-/// Pushes all sorted `L` rows followed by sorted `N` rows from `batch` into `builder` (`b'L' < b'N'`).
-fn push_bulk_into_builder(
+/// Visits two ascending-key-sorted slices in ascending merged key order without allocation.
+fn merge_sorted_slice_pair<'a, T, E>(
+  left: &'a [T],
+  right: &'a [T],
+  key_of: impl Fn(&'a T) -> &'a [u8],
+  mut visit: impl FnMut(&'a T) -> Result<(), E>,
+) -> Result<(), E> {
+  let (mut li, mut ri) = (0_usize, 0_usize);
+  while let (Some(a), Some(b)) = (left.get(li), right.get(ri)) {
+    if key_of(a) <= key_of(b) {
+      visit(a)?;
+      li = li.saturating_add(1);
+    } else {
+      visit(b)?;
+      ri = ri.saturating_add(1);
+    }
+  }
+  for a in left.get(li..).unwrap_or(&[]) {
+    visit(a)?;
+  }
+  for b in right.get(ri..).unwrap_or(&[]) {
+    visit(b)?;
+  }
+  Ok(())
+}
+
+/// Pushes all ascending `E`, `L`, and `N` rows from `endings`, `prev`, and `cur` into `builder`
+/// (`b'E' < b'L' < b'N'`).
+fn push_pair_into_builder(
   builder: &mut slates_vcs::index::SortedRunBuilder,
   store: &mut ContentStore,
-  batch: &BulkIndexBatch,
+  endings: &[(Vec<u8>, &[u8])],
+  (prev, cur): (Option<&BulkIndexBatch>, Option<&BulkIndexBatch>),
 ) -> Result<(), IndexRefused> {
-  for row in &batch.log_rows {
-    builder.push(
-      store,
-      NewRow {
-        key: &row.key,
-        contents: row.contents_slice(),
-        payload: &row.payload,
-      },
-    )?;
-  }
-  for (key, rev_bytes) in &batch.node_rows {
+  for (key, payload) in endings {
     builder.push(
       store,
       NewRow {
         key,
         contents: &[],
-        payload: rev_bytes,
+        payload,
       },
     )?;
   }
-  Ok(())
+  merge_sorted_slice_pair(
+    prev.map_or(&[], |b| b.log_rows.as_slice()),
+    cur.map_or(&[], |b| b.log_rows.as_slice()),
+    |row| row.key.as_slice(),
+    |row| {
+      builder.push(
+        store,
+        NewRow {
+          key: &row.key,
+          contents: row.contents_slice(),
+          payload: &row.payload,
+        },
+      )
+    },
+  )?;
+  merge_sorted_slice_pair(
+    prev.map_or(&[], |b| b.node_rows.as_slice()),
+    cur.map_or(&[], |b| b.node_rows.as_slice()),
+    |(key, _)| key.as_slice(),
+    |(key, rev_bytes)| {
+      builder.push(
+        store,
+        NewRow {
+          key,
+          contents: &[],
+          payload: rev_bytes,
+        },
+      )
+    },
+  )
 }
 
 /// Releases every temporary `ContentStore` hold in `holds`, continuing past a refusal and returning
@@ -4014,5 +4266,146 @@ mod topo_heads_tests {
     let mut raw_without_tail = chunk_bytes.to_vec();
     raw_without_tail[SIZED_LOCATOR_BODY_BYTES - 1] = SIZED_FORM_RAW;
     assert_eq!(read_sized_entry(&raw_without_tail), None);
+  }
+
+  /// Observable `HgIndex` state tuple used to verify atomic rollback on `OverBudget`.
+  type HgIndexStateSnapshot = (u32, Vec<u32>, Vec<u32>, u64, Vec<(Vec<u8>, Vec<u8>)>);
+
+  /// Captures `(changelog_len, branch_heads, topo_heads, kept.appended, rows)` for rollback checks.
+  fn snapshot_hg_index_state(
+    idx: &mut super::HgIndex,
+    store: &slates_vcs::ContentStore,
+  ) -> HgIndexStateSnapshot {
+    let rows = idx
+      .rows()
+      .iter(store)
+      .map(|row| (row.key().to_vec(), row.body().to_vec()))
+      .collect();
+    (
+      idx.len(store, super::Log::Changelog),
+      idx.branch_heads().head_revs(),
+      idx.topological_head_revs(),
+      idx.kept.appended,
+      rows,
+    )
+  }
+
+  /// Builds a one-changeset `BulkIndexBatch` extending `(prev_rev, prev_node)` to `rev`.
+  fn single_changeset_bulk_batch(
+    store: &mut slates_vcs::ContentStore,
+    window: usize,
+    rev: u32,
+    prev_rev: u32,
+    prev_node: [u8; 20],
+  ) -> ([u8; 20], super::BulkIndexBatch) {
+    let mut node = [0u8; 20];
+    node[0] = u8::try_from(rev + 1).unwrap();
+    let text = store.put_object(b"x").unwrap();
+    let mut batch = super::BulkIndexBatch::new();
+    batch.note_put_hold(text);
+    batch
+      .push_changeset(
+        window,
+        rev,
+        prev_rev,
+        super::NONE,
+        super::NewChangeset {
+          node,
+          p1: prev_node,
+          p2: [0u8; 20],
+          flags: 0,
+          len: 1,
+          text,
+          manifest: [0u8; 20],
+          closed: false,
+          branch: b"default",
+        },
+      )
+      .unwrap();
+    (node, batch)
+  }
+
+  /// Seeds `next_rev` linear changesets and prepares `next_rev`'s batch (sealing an `Endings`
+  /// chunk), clamps budget to `used + extra`, and asserts 100% rollback if `OverBudget` fires.
+  fn assert_endings_over_budget_trial(window: usize, next_rev: u32, extra: u64) -> bool {
+    use super::{HgIndex, NONE, Refused};
+    use slates_vcs::{ContentRefused, ContentStore, IndexRefused};
+
+    let mut trial_store = ContentStore::new(1 << 20, window).unwrap();
+    let mut trial_idx = HgIndex::new();
+    let mut prev_node = [0u8; 20];
+    let mut prev_rev = NONE;
+    for rev in 0..next_rev {
+      let (node, batch) =
+        single_changeset_bulk_batch(&mut trial_store, window, rev, prev_rev, prev_node);
+      trial_idx.flush_bulk_batch(&mut trial_store, batch).unwrap();
+      prev_node = node;
+      prev_rev = rev;
+    }
+    let (_, next_batch) =
+      single_changeset_bulk_batch(&mut trial_store, window, next_rev, prev_rev, prev_node);
+    let before = snapshot_hg_index_state(&mut trial_idx, &trial_store);
+    let cap = trial_store.used().saturating_add(extra);
+    let prev_budget = trial_store.budget();
+    trial_store.set_budget(cap);
+    let res = trial_idx.flush_bulk_batch(&mut trial_store, next_batch);
+    trial_store.set_budget(prev_budget);
+
+    let hit_over_budget = match res {
+      Err(Refused::Index(IndexRefused::Content(ContentRefused::OverBudget { .. }))) => {
+        let after = snapshot_hg_index_state(&mut trial_idx, &trial_store);
+        assert_eq!(
+          after.0, before.0,
+          "extra={extra}: changelog_len mutated on OverBudget"
+        );
+        assert_eq!(
+          after.1, before.1,
+          "extra={extra}: branch_heads mutated on OverBudget"
+        );
+        assert_eq!(
+          after.2, before.2,
+          "extra={extra}: topo_heads mutated on OverBudget"
+        );
+        assert_eq!(
+          after.3, before.3,
+          "extra={extra}: kept.appended mutated on OverBudget"
+        );
+        assert_eq!(
+          after.4, before.4,
+          "extra={extra}: index rows mutated on OverBudget"
+        );
+        true
+      }
+      Ok(_) => false,
+      Err(other) => panic!("unexpected refusal at extra={extra}: {other:?}"),
+    };
+    trial_idx.release(&mut trial_store).unwrap();
+    hit_over_budget
+  }
+
+  /// P1-3b RED->GREEN: `HgIndex::flush_bulk_batch` must remain 100% atomic on `OverBudget`
+  /// during `Endings` chunk sealing — leaving `rows`, `branch_heads`, `topo_heads`,
+  /// `changelog_len`, and `kept.appended` completely unchanged.
+  #[test]
+  fn p1_3_flush_bulk_batch_is_atomic_on_endings_over_budget() {
+    use super::endings_a_chunk;
+    use slates_vcs::ContentStore;
+
+    // Use a small window so `endings_a_chunk` is small and sealing an endings chunk triggers
+    // deterministically on a tiny batch.
+    let window = 256_usize;
+    let probe_store = ContentStore::new(1 << 20, window).unwrap();
+    let per_chunk = endings_a_chunk(&probe_store);
+    assert!((1..=32).contains(&per_chunk), "per_chunk={per_chunk}");
+    let next_rev = u32::try_from(per_chunk).unwrap();
+
+    let mut saw_over_budget = false;
+    for extra in (0..=1024_u64).step_by(16) {
+      saw_over_budget |= assert_endings_over_budget_trial(window, next_rev, extra);
+    }
+    assert!(
+      saw_over_budget,
+      "non-vacuity: must hit OverBudget at least once"
+    );
   }
 }

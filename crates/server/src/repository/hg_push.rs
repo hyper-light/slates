@@ -3813,30 +3813,22 @@ struct TipRetain {
 /// Bounded deferral state keeping active intra-push `based_later` file delta bases resident in
 /// `ContentStore` across `segment_let_go` until their final consumer (`last_on_base`) commits,
 /// preventing `Stepped::Store` readbacks and permanent `slates-store` `TextCache` allocations.
+///
+/// On normal completion (`Stepped::Done`), `release_deferred_file_bases` drains every entry
+/// cooperatively via [`let_go_entries_paced`]. On push abort/cancel, `DeferredFileBases` simply
+/// drops its metadata without calling `let_go_landed`: `Taking::drop` (`abandon` / `fork.release`)
+/// releases all fork holds cleanly without stalling Shard 0 or marking/evicting shared windows of
+/// segments about to be `disk.forget()`-ed.
 #[derive(Default)]
 struct DeferredFileBases {
-  /// Deferred `(entry, tree_bytes)` pairs still protecting active `based_later` windows.
-  entries: Vec<(slates_hg::filerev::FileContents, u64)>,
-  /// Combined retained byte footprint of `entries`.
+  /// Deferred active `based_later` entries whose windows are protected in `active_windows`.
+  entries: Vec<slates_hg::filerev::FileContents>,
+  /// Resolved `Form::Window` identities of `entries` excluded from `segment_let_go`.
+  active_windows: HashSet<slates_vcs::ContentId>,
+  /// Exact combined byte length of unique resolved windows in `active_windows` (`<= budget`).
   bytes: u64,
   /// Derived retention cap (`segment_resident_bytes / 2`, R3).
   budget: u64,
-}
-
-impl Drop for DeferredFileBases {
-  fn drop(&mut self) {
-    if !self.entries.is_empty() {
-      let entries: Vec<_> = core::mem::take(&mut self.entries)
-        .into_iter()
-        .map(|(entry, _)| entry)
-        .collect();
-      self.bytes = 0;
-      let _ = crate::state::with_state(|state| {
-        let _ = super::hg_run::let_go_landed(state, None, &entries);
-        super::hg_run::settle_deferred_if_due(state);
-      });
-    }
-  }
 }
 
 /// A push's intake while it is taken (A-720), given back by its drop if it is not finished: a push whose connection
@@ -3918,10 +3910,10 @@ fn note_slice_held(state: &mut ShardState, (freed, fresh): (&[u64; INTAKE_STAGES
 }
 
 impl Taking {
-  /// Derived `(max_bytes, max_items, remote_shards)` batch budget from `segment_resident_bytes`,
-  /// `in_flight_bytes`, and `room.left()`, scaled by `divisor` (`2` on multi-shard daemons so two
-  /// in-flight double-buffered batches fit strictly within one resident segment, `1` on
-  /// single-shard daemons; R3, R8).
+  /// Derived `(max_bytes, max_items, parallel_workers)` batch budget from `segment_resident_bytes`,
+  /// `in_flight_bytes`, and `room.left()`, scaled by `divisor` (`2` when parallel workers — remote
+  /// shards or parked `BulkPool` helpers — are active so two double-buffered batches fit strictly
+  /// within one resident segment, `1` when zero parallel workers exist; R3, R8).
   fn batch_limits(
     state: &ShardState,
     room: &Admission,
@@ -3936,11 +3928,7 @@ impl Taking {
       .unwrap_or(0);
     let room_share = room.left().checked_div(split).unwrap_or(0);
     let max_bytes = resident_share.min(room_share);
-    let bulk_workers = if state.shards.len() > 1 {
-      crate::bulk_pool::worker_count()
-    } else {
-      0
-    };
+    let bulk_workers = crate::bulk_pool::worker_count();
     let workers = state
       .shards
       .len()
@@ -3970,7 +3958,11 @@ impl Taking {
     let intake = self.intake.as_ref()?;
     let (_, payload) = self.changegroup.as_ref()?;
     let content = state.vcs_stores.content()?;
-    let divisor = if state.shards.len() > 1 { 2 } else { 1 };
+    let divisor = if state.shards.len() > 1 || crate::bulk_pool::worker_count() > 0 {
+      2
+    } else {
+      1
+    };
     let limits = Self::batch_limits(state, room, in_flight_bytes, divisor);
     intake.prepare_batch_plan(payload.as_slice(), content, room, limits)
   }
@@ -4102,15 +4094,22 @@ impl Taking {
     let applied = vcs_store::within_budget(state, lend, |stores| {
       let content = stores.content_mut()?;
       let step = intake.apply_batch(content, room, done);
-      match counted.count_kept(content, intake) {
-        Ok(look) => {
-          most.revisions = most.revisions.max(look.revisions);
-          most.windows = most.windows.max(look.windows);
-        }
-        Err(refused) => {
-          return Some(Err(IntakeRefused::Unindexed(
-            slates_hg::push::commit::Unindexed::from(refused),
-          )));
+      let should_count = step.is_ok()
+        || step
+          .as_ref()
+          .err()
+          .is_some_and(|refused| refused.past_admission().is_some());
+      if should_count {
+        match counted.count_kept(content, intake) {
+          Ok(look) => {
+            most.revisions = most.revisions.max(look.revisions);
+            most.windows = most.windows.max(look.windows);
+          }
+          Err(refused) => {
+            return Some(Err(IntakeRefused::Unindexed(
+              slates_hg::push::commit::Unindexed::from(refused),
+            )));
+          }
         }
       }
       Some(step)
@@ -4613,13 +4612,21 @@ struct InFlightSegment {
   section_charged: u64,
 }
 
+/// Paired submission sender and cancellation sentinel owned by [`SegmentPipeline::in_tx`].
+struct PipelineTx {
+  /// Bounded FIFO queue into the detached segment-landing worker.
+  segments: slates_rt::sync::Sender<QueuedSegment>,
+  /// Dropped with [`SegmentPipeline`] so the worker skips starting landings for abandoned segments.
+  _cancel: slates_rt::sync::Sender<()>,
+}
+
 /// Ordered FIFO async segment-landing pipeline overlapping up to [`SEGMENT_PIPELINE_DEPTH`]
 /// buffered `slates-store` segment landings with multi-shard verification and segment preparation
 /// (R2: zero `Arc`/locks, R3: bounded by fanout + `Admission`, cancel-safe on drop).
 #[derive(Default)]
 struct SegmentPipeline {
-  /// Ordered submission channel into the single detached landing worker (lazily spawned).
-  in_tx: Option<slates_rt::sync::Sender<QueuedSegment>>,
+  /// Ordered submission channel and cancel sentinel into the single detached landing worker.
+  in_tx: Option<PipelineTx>,
   /// Ordered completion channel delivering `(held, ok)` in exact FIFO submission order.
   out_rx: Option<slates_rt::sync::ChannelReceiver<(super::hg_run::HeldSegment, bool)>>,
   /// Metadata queue matching in-flight segments 1:1 in exact FIFO order.
@@ -4629,7 +4636,7 @@ struct SegmentPipeline {
 }
 
 /// Active push segment pipeline paired with its bounded active `based_later` file-base deferral
-/// buffer (`DeferredFileBases`, cancel-safe on drop).
+/// buffer (`DeferredFileBases`).
 #[derive(Default)]
 struct LandingPipe {
   /// Ordered FIFO async segment landing pipeline.
@@ -4670,13 +4677,19 @@ impl SegmentPipeline {
     let Ok((out_tx, out_rx)) = slates_rt::sync::channel(SEGMENT_PIPELINE_DEPTH) else {
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     };
+    let Ok((cancel_tx, mut cancel_rx)) = slates_rt::sync::channel::<()>(1) else {
+      return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
+    };
     let spawned = slates_rt::futures::spawn_detached(async move {
-      run_segment_pipeline_worker(disk, repository, &mut in_rx, out_tx).await;
+      run_segment_pipeline_worker(disk, repository, (&mut in_rx, &mut cancel_rx), out_tx).await;
     });
     if spawned.is_err() {
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     }
-    self.in_tx = Some(in_tx);
+    self.in_tx = Some(PipelineTx {
+      segments: in_tx,
+      _cancel: cancel_tx,
+    });
     self.out_rx = Some(out_rx);
     Ok(())
   }
@@ -4697,7 +4710,7 @@ impl SegmentPipeline {
       release_orphan_held(&mut queued.held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     };
-    if let Err(err) = in_tx.try_send(queued) {
+    if let Err(err) = in_tx.segments.try_send(queued) {
       let mut queued = unpack_send_error(err);
       release_orphan_held(&mut queued.held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
@@ -4717,10 +4730,10 @@ impl SegmentPipeline {
 
 impl Drop for SegmentPipeline {
   fn drop(&mut self) {
-    // Drop `in_tx` first so the detached worker accepts no further segments, then drain any
-    // already-delivered `(held, ok)` completion from `out_rx` before closing it so an unread
-    // `(held, true)` never orphans `C`/`P`/`T` rows in `slates-store` (any segment still inside
-    // the worker sees `out_tx.try_send` return `Closed` and cleans up there).
+    // Drop `in_tx` (both segment sender and cancel sentinel) first so the detached worker skips
+    // unstarted landings and accepts no further segments, then drain any already-delivered
+    // `(held, ok)` completion from `out_rx` before closing it so an unread `(held, true)` never
+    // orphans `C`/`P`/`T` rows in `slates-store`.
     drop(self.in_tx.take());
     if let Some(mut out_rx) = self.out_rx.take() {
       while let Ok(Some((mut held, ok))) = out_rx.try_recv() {
@@ -4749,27 +4762,43 @@ fn unpack_send_error<T>(err: slates_rt::sync::SyncError<T>) -> T {
   }
 }
 
+/// Cleans up a failed `out_tx.try_send` and any remaining queued segments when `SegmentPipeline` drops.
+async fn drain_cancelled_pipeline_worker(
+  err: slates_rt::sync::SyncError<(super::hg_run::HeldSegment, bool)>,
+  in_rx: &mut slates_rt::sync::ChannelReceiver<QueuedSegment>,
+) {
+  let (mut held, ok) = unpack_send_error(err);
+  release_orphan_held(&mut held, !ok);
+  if ok {
+    held.forget().await;
+  }
+  while let Ok(mut leftover) = in_rx.recv().await {
+    release_orphan_held(&mut leftover.held, true);
+  }
+}
+
 /// Detached FIFO worker executing [`land_held_buffered_with_parts`] in strict sequence order. If
-/// the push drops before draining completions, releases held memory and forgets the current segment
-/// plus every remaining queued segment so zero rows or content holds leak.
+/// the push drops before draining completions, skips landing unstarted segments, releases held
+/// memory, and forgets only segments that actually landed (`ok == true`).
 async fn run_segment_pipeline_worker(
   disk: slates_store::owner::StoreHandle,
   repository: RepositoryId,
-  in_rx: &mut slates_rt::sync::ChannelReceiver<QueuedSegment>,
+  (in_rx, cancel_rx): (
+    &mut slates_rt::sync::ChannelReceiver<QueuedSegment>,
+    &mut slates_rt::sync::ChannelReceiver<()>,
+  ),
   out_tx: slates_rt::sync::Sender<(super::hg_run::HeldSegment, bool)>,
 ) {
-  while let Ok(QueuedSegment { held, parts }) = in_rx.recv().await {
+  while let Ok(QueuedSegment { mut held, parts }) = in_rx.recv().await {
+    if !matches!(cancel_rx.try_recv(), Ok(None)) {
+      release_orphan_held(&mut held, true);
+      continue;
+    }
     let ok = land_held_buffered_with_parts(&disk, repository, &held, parts)
       .await
       .is_ok();
     if let Err(err) = out_tx.try_send((held, ok)) {
-      let (mut held, ok) = unpack_send_error(err);
-      release_orphan_held(&mut held, !ok);
-      held.forget().await;
-      while let Ok(mut leftover) = in_rx.recv().await {
-        release_orphan_held(&mut leftover.held, true);
-        leftover.held.forget().await;
-      }
+      drain_cancelled_pipeline_worker(err, in_rx).await;
       return;
     }
   }
@@ -5504,8 +5533,8 @@ impl VerifyPool {
   }
 
   /// Lazily spawns one persistent worker per remote shard and binds parked `BulkPool` capacity
-  /// using the current shard's topology. Single-shard daemons (`remote.is_empty()`) degenerate
-  /// cleanly to local inline execution (R8).
+  /// using the current shard's topology. Degenerates cleanly to local inline execution only when
+  /// both remote shards and parked `BulkPool` helpers are absent (R8).
   fn ensure_workers(&mut self) {
     if self.initialized {
       return;
@@ -5529,14 +5558,14 @@ impl VerifyPool {
     self.quantum_ns = quantum_ns;
     self.quantum_slice_bytes = quantum_slice_bytes;
     let remote = remote_verify_shards(origin, &shards);
-    if remote.is_empty() {
-      return;
-    }
     let bulk_slots = if slates_rt::registry::current_shard().is_some() {
       crate::bulk_pool::worker_count()
     } else {
       0
     };
+    if remote.is_empty() && bulk_slots == 0 {
+      return;
+    }
     self.init_worker_channels(remote, bulk_slots, quantum_ns);
   }
 
@@ -6182,13 +6211,7 @@ async fn resolve_prepared_batch(
       if tasks.is_empty() {
         return Some(plan.finish(Vec::new()));
       }
-      let bulk_workers = crate::state::with_state(|state| {
-        if state.shards.len() > 1 {
-          crate::bulk_pool::worker_count()
-        } else {
-          0
-        }
-      })?;
+      let bulk_workers = crate::bulk_pool::worker_count();
       if bulk_workers > 0 && tasks.len() >= 2 {
         let compose_fut = core::pin::pin!(crate::bulk_pool::run_batch(
           tasks,
@@ -6199,7 +6222,12 @@ async fn resolve_prepared_batch(
           .await;
         return Some(plan.finish(done));
       }
-      Some(plan.finish_inline())
+      let mut done = Vec::with_capacity(tasks.len());
+      for task in tasks {
+        done.push(slates_hg::push::intake::run_compose_task(task));
+        slates_rt::futures::yield_now().await;
+      }
+      Some(plan.finish(done))
     }
   }
 }
@@ -6331,6 +6359,41 @@ async fn sync_verify_pool_after_apply(
   }
 }
 
+/// Pipelines any newly cut segments and releases older non-tail manifests once files intake begins.
+async fn pipeline_post_apply_segments(
+  repository: RepositoryId,
+  entered_files: bool,
+  taking: &mut Taking,
+  (room, admitted): (&mut Admission, u64),
+  (run, pipeline, verify_pool, unsynced): (
+    &mut super::hg_run::Run,
+    &mut LandingPipe,
+    &mut VerifyPool,
+    &mut bool,
+  ),
+) -> Option<Result<(), PushOutcome>> {
+  if let Err(outcome) = segments_pipelined(
+    repository,
+    taking,
+    (room, admitted),
+    (run, pipeline, verify_pool, unsynced),
+  )
+  .await?
+  {
+    verify_pool.discard_all_and_count();
+    return Some(Err(outcome));
+  }
+  if entered_files
+    && let Err(outcome) =
+      release_older_manifests_with_pool((&mut pipeline.queue, verify_pool), taking, room, run)
+        .await?
+  {
+    verify_pool.discard_all_and_count();
+    return Some(Err(outcome));
+  }
+  Some(Ok(()))
+}
+
 /// Commits `done` on the owner shard, pre-launches the next speculative batch before segment
 /// landing, pipelines any cut segments, and handles any intake refusal.
 async fn apply_and_pipeline_batch(
@@ -6366,23 +6429,29 @@ async fn apply_and_pipeline_batch(
     verify_pool,
   )
   .await;
-  if let Err(outcome) = segments_pipelined(
+  if applied
+    .as_ref()
+    .err()
+    .is_some_and(|refused| refused.past_admission().is_none())
+    && let Err(refused) = applied
+  {
+    return handle_step_refusal(
+      repository,
+      (taking, refused),
+      (room, admitted),
+      (run, pipeline, verify_pool),
+    )
+    .await;
+  }
+  if let Err(outcome) = pipeline_post_apply_segments(
     repository,
+    entered_files,
     taking,
     (room, *admitted),
     (run, pipeline, verify_pool, unsynced),
   )
   .await?
   {
-    verify_pool.discard_all_and_count();
-    return Some(Err(outcome));
-  }
-  if entered_files
-    && let Err(outcome) =
-      release_older_manifests_with_pool((&mut pipeline.queue, verify_pool), taking, room, run)
-        .await?
-  {
-    verify_pool.discard_all_and_count();
     return Some(Err(outcome));
   }
   if let Err(refused) = applied {
@@ -6913,10 +6982,11 @@ enum SectionHashDone {
 }
 
 /// Pure stateless worker computing whole + per-window BLAKE3 hashes for one segment section task.
-fn run_section_hash_task(task: SectionHashTask) -> SectionHashDone {
+fn run_section_hash_task(task: SectionHashTask) -> Option<SectionHashDone> {
   match task {
     SectionHashTask::Record { written, window } => {
-      SectionHashDone::Record(super::hg_run::PrehashedSection::hash_vec(written, window))
+      let record = super::hg_run::PrehashedSection::hash_vec(written, window)?;
+      Some(SectionHashDone::Record(record))
     }
     SectionHashTask::PayloadAndTexts {
       chunks,
@@ -6924,76 +6994,103 @@ fn run_section_hash_task(task: SectionHashTask) -> SectionHashDone {
       kept,
       window,
     } => {
-      let payload = super::hg_run::PrehashedSection::hash_vec(chunks, window);
+      let payload = super::hg_run::PrehashedSection::hash_vec(chunks, window)?;
       let texts_bytes = super::hg_run::texts_section(&kept, (payload.identity().0, Some(&places)));
-      let texts = super::hg_run::PrehashedSection::hash_vec(texts_bytes, window);
-      SectionHashDone::PayloadAndTexts {
+      let texts = super::hg_run::PrehashedSection::hash_vec(texts_bytes, window)?;
+      Some(SectionHashDone::PayloadAndTexts {
         payload,
         texts,
         places,
         kept,
-      }
+      })
     }
   }
 }
 
-/// Computes pre-hashed `(Record, Payload, Texts)` sections in parallel across 2 `BulkPool` helpers
-/// (or inline on single-shard / zero-worker daemons, R8) while keeping `verify_pool` fed.
-async fn prehash_segment_sections(
-  written: Vec<u8>,
-  (chunks, places): super::hg_run::Chunks,
-  kept: Vec<slates_hg::push::intake::KeptText>,
-  verify_pool: &mut VerifyPool,
-) -> Option<(
+/// Completed pre-hashed `(Record, Payload, Texts)` sections plus payload chunk places and kept texts.
+type PrehashedSegmentParts = (
   super::hg_run::PrehashedSection,
   super::hg_run::PrehashedSection,
   super::hg_run::PrehashedSection,
   Vec<core::ops::Range<u64>>,
   Vec<slates_hg::push::intake::KeptText>,
-)> {
-  let (window, bulk_workers) = crate::state::with_state(|state| {
-    let window = state
-      .vcs_stores
-      .content()
-      .map_or(0, slates_vcs::ContentStore::window);
-    let workers = if state.shards.len() > 1 {
-      crate::bulk_pool::worker_count()
-    } else {
-      0
-    };
-    (window, workers)
-  })?;
-  let tasks = vec![
-    SectionHashTask::Record { written, window },
-    SectionHashTask::PayloadAndTexts {
-      chunks,
-      places,
-      kept,
-      window,
-    },
-  ];
-  let results = if bulk_workers > 0 {
-    let fut = core::pin::pin!(crate::bulk_pool::run_batch(tasks, run_section_hash_task));
-    verify_pool
-      .await_while_pumping_and_stealing(fut, true)
-      .await
-  } else {
-    tasks.into_iter().map(run_section_hash_task).collect()
-  };
+);
+
+/// Unpacks the two ordered `BulkPool` results produced by [`run_section_hash_task`].
+fn unpack_section_hash_results(
+  results: Vec<Option<SectionHashDone>>,
+) -> Option<PrehashedSegmentParts> {
   let mut iter = results.into_iter();
-  let Some(SectionHashDone::Record(record)) = iter.next() else {
+  let Some(Some(SectionHashDone::Record(record))) = iter.next() else {
     return None;
   };
-  let Some(SectionHashDone::PayloadAndTexts {
+  let Some(Some(SectionHashDone::PayloadAndTexts {
     payload,
     texts,
     places,
     kept,
-  }) = iter.next()
+  })) = iter.next()
   else {
     return None;
   };
   Some((record, payload, texts, places, kept))
+}
+
+/// Cooperatively hashes `(Record, Payload, Texts)` on the origin shard when `bulk_workers == 0`,
+/// yielding per window or copy slice so Shard 0 never stalls past R9.
+async fn prehash_segment_sections_paced(
+  written: Vec<u8>,
+  (chunks, places): super::hg_run::Chunks,
+  kept: Vec<slates_hg::push::intake::KeptText>,
+  window: usize,
+  slice_bytes: usize,
+) -> Option<PrehashedSegmentParts> {
+  let record =
+    super::hg_run::PrehashedSection::hash_vec_paced(written, window, slice_bytes).await?;
+  let payload =
+    super::hg_run::PrehashedSection::hash_vec_paced(chunks, window, slice_bytes).await?;
+  let texts_bytes = super::hg_run::texts_section(&kept, (payload.identity().0, Some(&places)));
+  let texts =
+    super::hg_run::PrehashedSection::hash_vec_paced(texts_bytes, window, slice_bytes).await?;
+  Some((record, payload, texts, places, kept))
+}
+
+/// Computes pre-hashed `(Record, Payload, Texts)` sections in parallel across 2 `BulkPool` helpers
+/// (or cooperatively paced on the origin shard when `bulk_workers == 0`, R8) while keeping
+/// `verify_pool` fed.
+async fn prehash_segment_sections(
+  written: Vec<u8>,
+  (chunks, places): super::hg_run::Chunks,
+  kept: Vec<slates_hg::push::intake::KeptText>,
+  verify_pool: &mut VerifyPool,
+) -> Option<PrehashedSegmentParts> {
+  let (window, slice_bytes, bulk_workers) = crate::state::with_state(|state| {
+    let window = state
+      .vcs_stores
+      .content()
+      .map_or(0, slates_vcs::ContentStore::window);
+    let slice_bytes = usize::try_from(state.config.copy_slice_bytes())
+      .unwrap_or(usize::MAX)
+      .max(1);
+    (window, slice_bytes, crate::bulk_pool::worker_count())
+  })?;
+  if bulk_workers > 0 {
+    let tasks = vec![
+      SectionHashTask::Record { written, window },
+      SectionHashTask::PayloadAndTexts {
+        chunks,
+        places,
+        kept,
+        window,
+      },
+    ];
+    let fut = core::pin::pin!(crate::bulk_pool::run_batch(tasks, run_section_hash_task));
+    let results = verify_pool
+      .await_while_pumping_and_stealing(fut, true)
+      .await;
+    return unpack_section_hash_results(results);
+  }
+  prehash_segment_sections_paced(written, (chunks, places), kept, window, slice_bytes).await
 }
 
 /// Builds `segment`'s record bytes and chunks its payload — launching the first multi-shard zstd
@@ -7372,83 +7469,48 @@ async fn release_older_manifests_with_pool(
   Some(Ok(()))
 }
 
-/// Marks still-needed deferred and incoming entries within `budget`, collecting all protected
-/// `ContentStore` window identities into `active_windows`.
-fn select_active_base_windows(
-  content: &slates_vcs::ContentStore,
-  prev: &[(slates_hg::filerev::FileContents, u64)],
-  contents: &[slates_hg::filerev::FileContents],
-  intake: Option<&Intake>,
-  budget: u64,
-) -> (HashSet<slates_vcs::ContentId>, u64, Vec<Option<u64>>) {
-  let is_needed = |entry: &slates_hg::filerev::FileContents| {
-    intake.is_some_and(|taking| taking.active_file_base_needed(&entry.path, &entry.node))
-  };
-  let mut active_windows = HashSet::new();
-  let mut retained_bytes = 0_u64;
-  for (entry, bytes) in prev {
-    if is_needed(entry) {
-      retained_bytes = retained_bytes.saturating_add(*bytes);
-      record_entry_windows(content, entry, &mut active_windows);
-    }
-  }
-  let mut keep_incoming = Vec::with_capacity(contents.len());
-  for entry in contents {
-    let bytes = is_needed(entry).then(|| entry_content_bytes(content, entry));
-    let keep = bytes.is_some_and(|len| retained_bytes.saturating_add(len) <= budget);
-    if let (true, Some(len)) = (keep, bytes) {
-      retained_bytes = retained_bytes.saturating_add(len);
-      record_entry_windows(content, entry, &mut active_windows);
-    }
-    keep_incoming.push(if keep { bytes } else { None });
-  }
-  (active_windows, retained_bytes, keep_incoming)
-}
-
 /// Splits existing `prev` deferred entries and incoming `contents` into `(next_deferred,
-/// next_bytes, ready_to_release)` against `active_windows`, keeping every still-needed base
-/// within `budget` plus any entry sharing its `ContentStore` windows.
+/// active_windows, next_bytes, ready_to_release)`: ONLY genuinely needed `based_later` entries
+/// whose unique new resolved windows fit within `budget` enter `next_deferred` and
+/// `active_windows` (`next_bytes` is the exact unique-window sum `<= budget`); all non-needed
+/// entries (including multi-window bystanders sharing one window) enter `ready_to_release` so
+/// `let_go_landed_slice_paced_excluding` frees their non-active windows immediately.
 fn partition_active_base_entries(
   content: &slates_vcs::ContentStore,
-  prev: Vec<(slates_hg::filerev::FileContents, u64)>,
+  prev: Vec<slates_hg::filerev::FileContents>,
   contents: Vec<slates_hg::filerev::FileContents>,
   intake: Option<&Intake>,
   budget: u64,
 ) -> (
-  Vec<(slates_hg::filerev::FileContents, u64)>,
+  Vec<slates_hg::filerev::FileContents>,
+  HashSet<slates_vcs::ContentId>,
   u64,
   Vec<slates_hg::filerev::FileContents>,
 ) {
-  let (active_windows, retained_bytes, keep_incoming) =
-    select_active_base_windows(content, &prev, &contents, intake, budget);
-  let is_needed = |entry: &slates_hg::filerev::FileContents| {
-    intake.is_some_and(|taking| taking.active_file_base_needed(&entry.path, &entry.node))
-  };
+  let mut active_windows = HashSet::new();
+  let mut retained_bytes = 0_u64;
   let mut next_deferred = Vec::new();
   let mut ready = Vec::new();
-  for (entry, bytes) in prev {
-    if is_needed(&entry) || entry_shares_retained_window(content, &entry, &active_windows) {
-      next_deferred.push((entry, bytes));
-    } else {
-      ready.push(entry);
+  for entry in prev.into_iter().chain(contents) {
+    let needed =
+      intake.is_some_and(|taking| taking.active_file_base_needed(&entry.path, &entry.node));
+    if needed {
+      let (new_windows, add_bytes) = entry_unique_new_windows(content, &entry, &active_windows);
+      if retained_bytes.saturating_add(add_bytes) <= budget {
+        retained_bytes = retained_bytes.saturating_add(add_bytes);
+        active_windows.extend(new_windows);
+        next_deferred.push(entry);
+        continue;
+      }
     }
+    ready.push(entry);
   }
-  for (entry, kept_bytes) in contents.into_iter().zip(keep_incoming) {
-    if let Some(bytes) = kept_bytes {
-      next_deferred.push((entry, bytes));
-    } else if entry_shares_retained_window(content, &entry, &active_windows) {
-      next_deferred.push((entry, 0));
-    } else {
-      ready.push(entry);
-    }
-  }
-  (next_deferred, retained_bytes, ready)
+  (next_deferred, active_windows, retained_bytes, ready)
 }
 
 /// Partitions `deferred.entries` and incoming `contents` against currently needed `based_later`
-/// file bases: releases every deferred entry no longer needed and not sharing windows with any
-/// still-needed base, and defers incoming entries that are needed (within `deferred.budget`) or
-/// share windows with active deferred bases.
+/// file bases: releases every non-needed entry immediately (excluding individual windows in
+/// `deferred.active_windows`) and retains only still-needed bases strictly within `deferred.budget`.
 fn filter_active_file_bases(
   state: &mut ShardState,
   contents: Vec<slates_hg::filerev::FileContents>,
@@ -7456,44 +7518,53 @@ fn filter_active_file_bases(
   deferred: &mut DeferredFileBases,
 ) -> Vec<slates_hg::filerev::FileContents> {
   if deferred.budget == 0 && deferred.entries.is_empty() {
+    deferred.active_windows.clear();
+    deferred.bytes = 0;
     return contents;
   }
   vcs_store::lent_state(state, |state| {
     let prev = core::mem::take(&mut deferred.entries);
     let Some(content) = state.vcs_stores.content() else {
-      let mut out: Vec<_> = prev.into_iter().map(|(entry, _)| entry).collect();
+      deferred.active_windows.clear();
       deferred.bytes = 0;
+      let mut out = prev;
       out.extend(contents);
       return out;
     };
-    let (next_deferred, next_bytes, ready) =
+    let (next_deferred, active_windows, next_bytes, ready) =
       partition_active_base_entries(content, prev, contents, intake, deferred.budget);
     deferred.entries = next_deferred;
+    deferred.active_windows = active_windows;
     deferred.bytes = next_bytes;
     ready
   })
 }
 
-/// Lets go of `to_release` from `ContentStore` in A-783 paced slices, updates `run.texts_landed`,
-/// records `PUSH_HELD_HIGH_BYTES` / `PUSH_TEXTS_HIGH_BYTES`, and settles deferred arena frees when
-/// due.
+/// Lets go of `to_release` from `ContentStore` in A-783 paced slices (excluding individual windows
+/// in `excluded`, awaiting `image_resumed` whenever the shard image is paused so zero entries
+/// leak), updates `run.texts_landed`, records `PUSH_HELD_HIGH_BYTES` / `PUSH_TEXTS_HIGH_BYTES`,
+/// and settles deferred arena frees when due.
 async fn let_go_entries_paced(
   run: &mut super::hg_run::Run,
   to_release: Vec<slates_hg::filerev::FileContents>,
   kept: u64,
+  excluded: &HashSet<slates_vcs::ContentId>,
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
   let mut freed = 0u64;
   let mut at = 0usize;
   while let Some(rest) = to_release.get(at..).filter(|rest| !rest.is_empty()) {
+    crate::content_holder::image_resumed().await;
     let step = crate::state::with_state(|state| {
       if crate::content_holder::image_paused(state) {
         return None;
       }
-      Some(super::hg_run::let_go_landed_slice_paced(state, rest, costs))
+      Some(super::hg_run::let_go_landed_slice_paced_excluding(
+        state, rest, excluded, costs,
+      ))
     })?;
     let Some((more, taken)) = step else {
-      break;
+      continue;
     };
     freed = freed.saturating_add(more);
     at = at.saturating_add(taken.max(1));
@@ -7526,21 +7597,22 @@ async fn release_deferred_file_bases(
   deferred: &mut DeferredFileBases,
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
+  deferred.active_windows.clear();
+  deferred.bytes = 0;
   if deferred.entries.is_empty() {
     return Some(());
   }
-  let entries: Vec<_> = core::mem::take(&mut deferred.entries)
-    .into_iter()
-    .map(|(entry, _)| entry)
-    .collect();
-  deferred.bytes = 0;
-  let_go_entries_paced(run, entries, 0, costs).await
+  let entries = core::mem::take(&mut deferred.entries);
+  let empty = HashSet::new();
+  let_go_entries_paced(run, entries, 0, &empty, costs).await
 }
 
-/// Lets go of a landed segment's file texts a slice a borrow, yielding between (`hg_run::let_go_landed_slice`: a copy
-/// slice of bytes, a revision at least, under A-783 adaptive pacing), optionally retaining bounded tip files resident
-/// until `let_go_committed` and deferring active `based_later` file bases until `last_on_base` commits, and
-/// settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees reach one disk segment.
+/// Lets go of a landed segment's file texts a slice a borrow, yielding between
+/// (`hg_run::let_go_landed_slice_paced_excluding`: a copy slice of bytes, a revision at least,
+/// under A-783 adaptive pacing), optionally retaining bounded tip files resident until
+/// `let_go_committed` and deferring active `based_later` file bases until `last_on_base` commits,
+/// and settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees
+/// reach one disk segment.
 async fn segment_let_go(
   run: &mut super::hg_run::Run,
   contents: Vec<slates_hg::filerev::FileContents>,
@@ -7557,7 +7629,14 @@ async fn segment_let_go(
     };
     filter_active_file_bases(state, tip_filtered, taking.intake.as_ref(), deferred)
   })?;
-  let_go_entries_paced(run, to_release, kept, &mut taking.let_go_costs).await
+  let_go_entries_paced(
+    run,
+    to_release,
+    kept,
+    &deferred.active_windows,
+    &mut taking.let_go_costs,
+  )
+  .await
 }
 
 /// Counter: the turns a push's or an import's segment payloads were made into stock's revlog chunks in ([`chunk_turn`];
@@ -7777,12 +7856,37 @@ fn plan_bulk_chunk_slices(
   plan
 }
 
+/// Paced variant of [`push_chunk_entry`] for coarse `BulkPool` slices that may contain multi-MiB
+/// deltas, yielding on the origin shard every `budget` bytes copied via [`append_bytes_paced`].
+async fn push_chunk_entry_paced(
+  part: &mut ChunkSlice,
+  kept: &slates_hg::push::intake::KeptText,
+  slice: &[u8],
+  budget: u64,
+  copied_turn: &mut u64,
+) -> Option<()> {
+  let start = usize::try_from(kept.place.start).ok()?;
+  let end = usize::try_from(kept.place.end).ok()?;
+  let delta = slice.get(start..end)?;
+  let from = u64::try_from(part.bytes.len()).unwrap_or(u64::MAX);
+  append_bytes_paced(&mut part.bytes, delta, budget, copied_turn).await;
+  let to = u64::try_from(part.bytes.len()).unwrap_or(u64::MAX);
+  part.texts.push(slates_hg::push::intake::KeptText {
+    path: Vec::new(),
+    node: [0; 20],
+    identity: [0; 32],
+    len: kept.len,
+    base: None,
+    place: from..to,
+  });
+  Some(())
+}
+
 /// Packs an entire segment's deltas from `texts[start..]` into at most `bulk_workers` coarse
 /// [`ChunkSlice`] items for one single `BulkPool` wave (R3: target per slice
-/// `max(budget, total_cost / bulk_workers)`). Each slice's worker step budget is set to its packed
-/// `current_cost.max(target)` so parked helper threads compress every slice in 1 `Chunked::step`
-/// through TLS `chunk_storage` (zero streaming `CCtx` allocation, `COMPRESS_PAST_BUDGET_MOST == 0`)
-/// while shard 0 still yields cooperatively every `budget` (`copy_slice_bytes`) bytes copied.
+/// `max(budget, total_cost / bulk_workers)`), using fallible exact preallocation and paced
+/// copy-slice yielding on the origin shard while helpers compress each slice deterministically
+/// via `Chunked::step` (bit-identical to stepped shard compression at any budget).
 async fn pack_bulk_chunk_wave(
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   start: usize,
@@ -7801,33 +7905,32 @@ async fn pack_bulk_chunk_wave(
     .max(budget)
     .max(1);
   let plan = plan_bulk_chunk_slices(texts, start, max_slices, target);
-  let mut slices = Vec::with_capacity(plan.len());
+  let mut slices = Vec::new();
+  slices.try_reserve_exact(plan.len()).ok()?;
   let mut copied_turn = 0u64;
   let mut at = start;
   for (range, plain_cap, slice_budget) in plan {
+    let mut part_texts = Vec::new();
+    part_texts.try_reserve_exact(range.len()).ok()?;
+    let mut part_bytes = Vec::new();
+    part_bytes.try_reserve_exact(plain_cap).ok()?;
     let mut part = ChunkSlice {
-      texts: Vec::with_capacity(range.len()),
-      bytes: Vec::with_capacity(plain_cap),
+      texts: part_texts,
+      bytes: part_bytes,
       budget: slice_budget,
     };
     for kept in texts.get(range.clone())? {
-      push_chunk_entry(&mut part, kept, slice)?;
-      copied_turn = copied_turn.saturating_add(delta_plain_bytes(kept));
+      push_chunk_entry_paced(&mut part, kept, slice, budget, &mut copied_turn).await?;
       at = at.saturating_add(1);
-      if copied_turn >= budget {
-        copied_turn = 0;
-        slates_rt::futures::yield_now().await;
-      }
     }
     slices.push(part);
   }
   Some((slices, at))
 }
 
-/// Compresses one copy-slice-bounded [`ChunkSlice`] using one `Chunked` zstd context, freeing the
-/// input plain buffer before returning [`ChunkSliceDone`]. Because each slice's step cost is
-/// `<= budget`, `Chunked::step` finishes in one bounded turn so `most_step <= budget` genuinely
-/// certifies the per-shard-turn bound.
+/// Compresses one [`ChunkSlice`] (copy-slice-bounded on daemon shards, or coarse whole-worker
+/// slice on parked `BulkPool` helpers) using one `Chunked` zstd context, freeing the input plain
+/// buffer before returning [`ChunkSliceDone`].
 fn compress_chunk_slice(
   part: ChunkSlice,
 ) -> Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused> {
@@ -7886,8 +7989,8 @@ async fn merge_chunk_wave(
       (bytes, places)
     }
   });
-  out.0.reserve_exact(extra_bytes);
-  out.1.reserve_exact(extra_places);
+  out.0.try_reserve_exact(extra_bytes).ok()?;
+  out.1.try_reserve_exact(extra_places).ok()?;
   let mut copied_turn = 0u64;
   for item in done {
     let part = item.ok()?;
@@ -8088,11 +8191,7 @@ async fn launch_chunk_first_wave(
       state.config.copy_slice_bytes().max(1),
     )
   })?;
-  let bulk_workers = if shards.len() > 1 {
-    crate::bulk_pool::worker_count()
-  } else {
-    0
-  };
+  let bulk_workers = crate::bulk_pool::worker_count();
   let scatter_workers = bulk_workers.max(shards.len().saturating_sub(1));
   let total_plain = total_plain_bytes(texts);
   if scatter_workers == 0 || texts.len() < MIN_SCATTER_DELTAS || total_plain <= budget {
@@ -8196,7 +8295,7 @@ async fn chunked_scattered_tail(
   ),
 ) -> Option<Option<super::hg_run::Chunks>> {
   let mut at = start_at;
-  let bulk_workers = usize::from(shards.len() > 1).saturating_mul(crate::bulk_pool::worker_count());
+  let bulk_workers = crate::bulk_pool::worker_count();
   let wave_workers = bulk_workers.max(shards.len().saturating_sub(1)).max(1);
   while at < texts.len() {
     let Some((parts, next_at)) =
@@ -8224,10 +8323,10 @@ async fn chunked_scattered_tail(
   Some(Some(core::mem::take(out)))
 }
 
-/// Scatters zstd revlog chunk compression across parked `BulkPool` helpers or daemon shards in
-/// copy-slice-bounded waves, routing any single `> budget` delta to cooperative per-slice
-/// compression so both shard hold time and peak temporary memory stay strictly bounded while
-/// keeping output byte-identical to serial [`chunk_turn`].
+/// Scatters zstd revlog chunk compression across parked `BulkPool` helpers (coarse whole-segment
+/// waves) or daemon shards (copy-slice-bounded waves, stepping `> budget` deltas cooperatively on
+/// the origin shard), keeping output byte-identical to serial [`chunk_turn`] across all worker
+/// counts and budgets (R8).
 async fn chunked_scattered(
   (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
@@ -8260,11 +8359,7 @@ pub(crate) async fn chunked_paced(
       state.config.copy_slice_bytes().max(1),
     )
   })?;
-  let bulk_workers = if shards.len() > 1 {
-    crate::bulk_pool::worker_count()
-  } else {
-    0
-  };
+  let bulk_workers = crate::bulk_pool::worker_count();
   let scatter_workers = bulk_workers.max(shards.len().saturating_sub(1));
   let total_plain = total_plain_bytes(texts);
   if scatter_workers > 0 && texts.len() >= MIN_SCATTER_DELTAS && total_plain > budget {
@@ -11295,12 +11390,14 @@ mod verify_pool_tests {
     })
   }
 
-  /// Pushes `part` into a fresh Mercurial repository on a `shards`-shard stored daemon and returns
-  /// its committed snapshot plus `(bulk_batches, bulk_slices, bulk_zstd_waves, sorted_run_rows,
-  /// origin_verify)`.
+  /// Pushes `part` into a fresh Mercurial repository on a `shards`-shard stored daemon (with
+  /// `BulkPool` active or temporarily cleared via [`crate::bulk_pool::TestInlineGuard`]) and
+  /// returns its committed snapshot plus `(bulk_batches, bulk_slices, bulk_zstd_waves,
+  /// sorted_run_rows, origin_verify)`.
   fn run_differential_push_on_daemon(
     name: &'static str,
     shards: u16,
+    use_bulk_pool: bool,
     part: ChangegroupPart,
   ) -> (CommittedHgSnapshot, (u64, u64, u64, u64, u64)) {
     let daemon = verify_test_daemon(name, shards);
@@ -11309,6 +11406,7 @@ mod verify_pool_tests {
       move || {
         let part = part.clone();
         async move {
+          let _inline = (!use_bulk_pool).then(crate::bulk_pool::TestInlineGuard::disable);
           let owner = slates_db::catalog::Principal::Uid {
             host: slates_db::HostId(0),
             uid: 1234,
@@ -11324,7 +11422,11 @@ mod verify_pool_tests {
           )
           .await
           .0;
-          let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(128 << 10);
+          let seg_bytes =
+            crate::state::with_state(|state| state.config.copy_slice_bytes().saturating_mul(2))
+              .unwrap_or(256 << 10)
+              .max(256 << 10);
+          let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(seg_bytes);
           let before = (
             read_counter(super::HG_PUSH_BULK_POOL_BATCHES),
             read_counter(super::HG_PUSH_BULK_POOL_SLICES),
@@ -11370,10 +11472,10 @@ mod verify_pool_tests {
   /// `HG_PUSH_BULK_POOL_ZSTD_WAVES > 0`, `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`).
   #[test]
   fn w12_a1b_bulk_pool_vs_inline_differential_byte_parity_and_non_vacuity() {
-    let part = multi_branch_bulk_part(72, 8 << 10);
+    let part = multi_branch_bulk_part(72, 24 << 10);
     let (inline_snap, inline_counts) =
-      run_differential_push_on_daemon("w12-a1b-inline", 1, part.clone());
-    let (bulk_snap, bulk_counts) = run_differential_push_on_daemon("w12-a1b-bulk", 4, part);
+      run_differential_push_on_daemon("w12-a1b-inline", 1, false, part.clone());
+    let (bulk_snap, bulk_counts) = run_differential_push_on_daemon("w12-a1b-bulk", 4, true, part);
 
     assert_eq!(
       bulk_snap, inline_snap,
@@ -11703,13 +11805,14 @@ mod verify_pool_tests {
   #[test]
   fn w12_a1b_branch_back_based_later_file_bases_zero_store_reads() {
     let part = branch_back_ja_po_part();
-    let run = |name: &'static str, shards: u16, p: ChangegroupPart| {
+    let run = |name: &'static str, shards: u16, use_bulk_pool: bool, p: ChangegroupPart| {
       let daemon = verify_test_daemon(name, shards);
       let res = crate::test_store::run_on_first(
         &daemon,
         move || {
           let p = p.clone();
           async move {
+            let _inline = (!use_bulk_pool).then(crate::bulk_pool::TestInlineGuard::disable);
             let owner = slates_db::catalog::Principal::Uid {
               host: slates_db::HostId(0),
               uid: 1234,
@@ -11740,27 +11843,16 @@ mod verify_pool_tests {
       daemon.stop();
       res
     };
-    let (inline_snap, inline_reads, _) = run("w12-a1b-japo-inline", 1, part.clone());
-    let (bulk_snap, bulk_reads, bulk_batches) = run("w12-a1b-japo-bulk", 4, part);
+    let (inline_snap, inline_reads, _) = run("w12-a1b-japo-inline", 1, false, part.clone());
+    let (bulk_snap, bulk_reads, bulk_batches) = run("w12-a1b-japo-bulk", 4, true, part);
     assert_eq!(bulk_snap.rendered, inline_snap.rendered);
     assert_eq!(bulk_snap.topo_heads, inline_snap.topo_heads);
     assert_eq!(bulk_snap.branch_head_revs, inline_snap.branch_head_revs);
     assert_eq!(bulk_snap.cs_contents, inline_snap.cs_contents);
     assert_eq!(bulk_snap.mf_contents, inline_snap.mf_contents);
-    let strip_file_sized = |snap: &CommittedHgSnapshot| {
-      snap
-        .file_contents
-        .iter()
-        .map(|(path, node, bytes, block, sized)| {
-          assert!(sized.is_some_and(|len| len > 0), "file rev must be sized");
-          (path.clone(), *node, *bytes, *block)
-        })
-        .collect::<Vec<_>>()
-    };
     assert_eq!(
-      strip_file_sized(&bulk_snap),
-      strip_file_sized(&inline_snap),
-      "branch-back multi-window push must match 1-shard inline oracle content byte-for-byte"
+      bulk_snap.file_contents, inline_snap.file_contents,
+      "branch-back multi-window push must match 1-shard inline oracle content and sized lengths byte-for-byte"
     );
     assert!(
       bulk_batches > 0,
@@ -11773,6 +11865,440 @@ mod verify_pool_tests {
     assert_eq!(
       bulk_reads, 0,
       "4-shard BulkPool push must incur zero Stepped::Store base reads on branch-back based_later bases"
+    );
+  }
+
+  /// P1-5 RED->GREEN: A 1-shard daemon with parked `BulkPool` helpers MUST run the exact same
+  /// unified `BulkPool` code path (zero `shards.len() > 1` R8 mode switches).
+  #[test]
+  fn p1_5_single_shard_daemon_uses_unified_bulk_pool_path() {
+    let cpus = crate::daemon::test_profile().facts.cpus_at_once();
+    if crate::bulk_pool::derived_workers(cpus, 1).get() == 0 {
+      return;
+    }
+    let part = multi_branch_bulk_part(72, 24 << 10);
+    let (_snap, counts) = run_differential_push_on_daemon("p1-5-1shard-unified", 1, true, part);
+    assert!(
+      counts.0 > 0 && counts.1 > 0 && counts.2 > 0,
+      "1-shard daemon must use BulkPool verify batches, slices, and zstd waves (R8), got {counts:?}"
+    );
+  }
+
+  /// P1-6 RED->GREEN: Dropping `DeferredFileBases` on push abort/cancel MUST NOT run synchronous
+  /// `hg_run::let_go_landed` or mark/evict shared `holders >= 2` windows to `Kept::Away`.
+  #[test]
+  fn p1_6_dropping_deferred_file_bases_never_evicts_shared_windows() {
+    let daemon = verify_test_daemon("p1-6-drop-deferred", 1);
+    let (away_after_drop, still_held) = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let owner = slates_db::catalog::Principal::Uid {
+          host: slates_db::HostId(0),
+          uid: 1234,
+        };
+        let _repo = crate::test_store::created(
+          &owner,
+          (
+            "p1-6-drop-repo",
+            slates_ipc::protocol::VcsTool::Mercurial,
+            slates_ipc::protocol::ObjectFormat::Sha1,
+            "branch:default:0",
+          ),
+        )
+        .await;
+        let (shared_id, win_id) = crate::state::with_state(|state| {
+          let shared_bytes = vec![0x5Au8; 64 << 10];
+          crate::vcs_store::within_budget(state, 1 << 20, |stores| {
+            let content = stores.content_mut().expect("content");
+            let id1 = content.put_object(&shared_bytes).expect("hold 1");
+            let id2 = content.put_object(&shared_bytes).expect("hold 2");
+            assert_eq!(id1, id2);
+            let win = content.root_of(&id1);
+            (id1, win)
+          })
+        })
+        .expect("put shared");
+        let entry = slates_hg::filerev::FileContents {
+          path: b"shared.bin".to_vec(),
+          node: [0x11; 20],
+          bytes: shared_id,
+          block: None,
+        };
+        {
+          let mut active_windows = std::collections::HashSet::new();
+          active_windows.insert(win_id);
+          let deferred = super::DeferredFileBases {
+            entries: vec![entry],
+            active_windows,
+            bytes: 64 << 10,
+            budget: 1 << 20,
+          };
+          drop(deferred);
+        }
+        crate::state::with_state(|state| {
+          let away = crate::vcs_store::lent_state(state, |state| {
+            let content = state.vcs_stores.content().expect("content");
+            content.is_away(&win_id)
+          });
+          // Clean up both test holds.
+          let left = crate::vcs_store::lent_state(state, |state| {
+            let content = state.vcs_stores.content_mut().expect("content");
+            let _ = content.release(&shared_id);
+            let _ = content.release(&shared_id);
+            content.form(&shared_id).is_some()
+          });
+          (away, left)
+        })
+        .expect("check state")
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(
+      !away_after_drop,
+      "dropping DeferredFileBases must NEVER mark/evict shared windows to Kept::Away"
+    );
+    assert!(!still_held, "test holds released cleanly");
+  }
+
+  /// P2-7 RED->GREEN: A multi-window bystander sharing one window with an active `based_later`
+  /// base MUST NOT be deferred with `bytes = 0` bypassing `deferred.budget`; instead ONLY genuinely
+  /// needed entries stay in `DeferredFileBases`, bystander non-active windows are freed immediately,
+  /// and `deferred.bytes` equals the exact retained unique-window sum (`<= budget`).
+  #[test]
+  fn p2_7_deferred_file_bases_no_zero_byte_bystander_bypass() {
+    let mut store = ContentStore::new(1 << 20, TEST_WINDOW).expect("store");
+    let w1 = vec![0xA1u8; TEST_WINDOW];
+    let w2 = vec![0xB2u8; TEST_WINDOW];
+    let w3 = vec![0xC3u8; TEST_WINDOW];
+    let active_id = store.put_object(&w1).expect("put active");
+    let mut bystander_bytes = Vec::with_capacity(TEST_WINDOW * 3);
+    bystander_bytes.extend_from_slice(&w1);
+    bystander_bytes.extend_from_slice(&w2);
+    bystander_bytes.extend_from_slice(&w3);
+    let bystander_id = store.put_object(&bystander_bytes).expect("put bystander");
+
+    // Build an Intake whose active_file_base_needed is true ONLY for `active_node` (by creating a
+    // 3-rev file where rev 0 is used by rev 1 & rev 2 and advancing past rev 0).
+    let rev0_text = w1.clone();
+    let rev1_text = [&w1[..], b"edit1\n"].concat();
+    let rev2_text = [&w1[..], b"edit2\n"].concat();
+    let hex = |n: &slates_hg::Node| -> Vec<u8> {
+      let mut out = Vec::new();
+      slates_hg::pushkey::encode_hex(n, &mut out);
+      out
+    };
+    let n0 = slates_hg::node::compute(&slates_hg::NULL_NODE, &slates_hg::NULL_NODE, &rev0_text)
+      .expect("n0");
+    let n1 = slates_hg::node::compute(&n0, &slates_hg::NULL_NODE, &rev1_text).expect("n1");
+    let n2 = slates_hg::node::compute(&n1, &slates_hg::NULL_NODE, &rev2_text).expect("n2");
+    let mf0_t = [&b"f\0"[..], &hex(&n0), b"\n"].concat();
+    let mf1_t = [&b"f\0"[..], &hex(&n1), b"\n"].concat();
+    let mf2_t = [&b"f\0"[..], &hex(&n2), b"\n"].concat();
+    let m0 =
+      slates_hg::node::compute(&slates_hg::NULL_NODE, &slates_hg::NULL_NODE, &mf0_t).expect("m0");
+    let m1 = slates_hg::node::compute(&m0, &slates_hg::NULL_NODE, &mf1_t).expect("m1");
+    let m2 = slates_hg::node::compute(&m1, &slates_hg::NULL_NODE, &mf2_t).expect("m2");
+    let cs0_t = [&hex(&m0)[..], b"\ntest\n0 0\nf\n\nc0"].concat();
+    let cs1_t = [&hex(&m1)[..], b"\ntest\n0 0\nf\n\nc1"].concat();
+    let cs2_t = [&hex(&m2)[..], b"\ntest\n0 0\nf\n\nc2"].concat();
+    let c0 =
+      slates_hg::node::compute(&slates_hg::NULL_NODE, &slates_hg::NULL_NODE, &cs0_t).expect("c0");
+    let c1 = slates_hg::node::compute(&c0, &slates_hg::NULL_NODE, &cs1_t).expect("c1");
+    let c2 = slates_hg::node::compute(&c1, &slates_hg::NULL_NODE, &cs2_t).expect("c2");
+    let enc_full = |t: &[u8]| {
+      let mut d = Vec::new();
+      slates_hg::delta::encode_full_text(t, &mut d).expect("full");
+      d
+    };
+    let enc_delta = |a: &[u8], b: &[u8]| {
+      let mut d = Vec::new();
+      slates_hg::delta::encode_lines(a, b, &mut d).expect("delta");
+      d
+    };
+    let datas = [
+      enc_full(&cs0_t),
+      enc_full(&cs1_t),
+      enc_full(&cs2_t),
+      enc_full(&mf0_t),
+      enc_full(&mf1_t),
+      enc_full(&mf2_t),
+      enc_full(&rev0_text),
+      enc_delta(&rev0_text, &rev1_text),
+      enc_delta(&rev0_text, &rev2_text),
+    ];
+    let cg = slates_hg::changegroup::Changegroup {
+      version: slates_hg::changegroup::Version::V03,
+      revisions: vec![
+        slates_hg::changegroup::Revision {
+          node: c0,
+          p1: slates_hg::NULL_NODE,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c0,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[0],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: c1,
+          p1: c0,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c1,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[1],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: c2,
+          p1: c1,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c2,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[2],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: m0,
+          p1: slates_hg::NULL_NODE,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c0,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[3],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: m1,
+          p1: m0,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c1,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[4],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: m2,
+          p1: m1,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c2,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[5],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: n0,
+          p1: slates_hg::NULL_NODE,
+          p2: slates_hg::NULL_NODE,
+          base: slates_hg::NULL_NODE,
+          link: c0,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[6],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: n1,
+          p1: n0,
+          p2: slates_hg::NULL_NODE,
+          base: n0,
+          link: c1,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[7],
+          sidedata: None,
+        },
+        slates_hg::changegroup::Revision {
+          node: n2,
+          p1: n1,
+          p2: slates_hg::NULL_NODE,
+          base: n0,
+          link: c2,
+          flags: 0,
+          info: None,
+          protocol_flags: 0,
+          data: &datas[8],
+          sidedata: None,
+        },
+      ],
+      changelog: 0..3,
+      manifests: 3..6,
+      trees: Vec::new(),
+      files: vec![slates_hg::changegroup::Group {
+        name: b"f",
+        revisions: 6..9,
+      }],
+    };
+    let mut payload = Vec::new();
+    cg.encode(&mut payload).expect("encode");
+    let mut idx = HgIndex::new();
+    let mut room = Admission::new(u64::MAX);
+    let mut intake = Intake::begin(
+      (slates_hg::changegroup::Version::V03, payload.as_slice()),
+      &mut idx,
+      &mut store,
+      &mut room,
+    )
+    .expect("begin");
+    // Step until `n0` is committed and `active_file_base_needed(b"f", &n0)` becomes true.
+    while !intake.active_file_base_needed(b"f", &n0) {
+      let _ = intake.step(&payload, &mut store, &mut room).expect("step");
+    }
+    assert!(!intake.active_file_base_needed(b"f", &n1));
+
+    let entry_active = slates_hg::filerev::FileContents {
+      path: b"f".to_vec(),
+      node: n0,
+      bytes: active_id,
+      block: None,
+    };
+    let entry_bystander = slates_hg::filerev::FileContents {
+      path: b"f".to_vec(),
+      node: n1,
+      bytes: bystander_id,
+      block: None,
+    };
+    let budget = u64::try_from(TEST_WINDOW).unwrap();
+    let (next_deferred, active_windows, next_bytes, ready) = super::partition_active_base_entries(
+      &store,
+      Vec::new(),
+      vec![entry_active, entry_bystander],
+      Some(&intake),
+      budget,
+    );
+    assert_eq!(
+      next_deferred.len(),
+      1,
+      "only genuinely needed active base may be deferred (no 0-byte bystander bypass)"
+    );
+    assert_eq!(
+      active_windows.len(),
+      1,
+      "only the active base's unique window may be protected"
+    );
+    assert!(active_windows.contains(&store.root_of(&active_id)));
+    assert_eq!(
+      ready.len(),
+      1,
+      "bystander sharing one window must still enter ready so its non-active windows free immediately"
+    );
+    assert_eq!(next_bytes, budget);
+    intake.abandon(&mut store).expect("abandon");
+    idx.release(&mut store).expect("release");
+    let _ = store.release(&active_id);
+    let _ = store.release(&bystander_id);
+  }
+
+  /// P2-7 live window-exclusion check: Do: call `hg_run::let_go_landed_slice_paced_excluding` on a
+  /// 3-window bystander `[w1, w2, w3]` while `w1` is in `excluded`. Expect: `w2` and `w3` are
+  /// freed immediately (`is_away == true`), while `w1` stays resident (`is_away == false`).
+  #[test]
+  fn p2_7_excluding_active_window_frees_bystander_non_active_windows() {
+    let daemon = verify_test_daemon("p2-7-exclude-win", 1);
+    let (w1_away, w2_away, w3_away, freed) = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let owner = slates_db::catalog::Principal::Uid {
+          host: slates_db::HostId(0),
+          uid: 1234,
+        };
+        let _repo = crate::test_store::created(
+          &owner,
+          (
+            "p2-7-exclude-repo",
+            slates_ipc::protocol::VcsTool::Mercurial,
+            slates_ipc::protocol::ObjectFormat::Sha1,
+            "branch:default:0",
+          ),
+        )
+        .await;
+        crate::state::with_state(|state| {
+          let window = state
+            .vcs_stores
+            .content()
+            .map_or(256 << 10, slates_vcs::ContentStore::window);
+          let w1 = vec![0xA1u8; window];
+          let w2 = vec![0xB2u8; window];
+          let w3 = vec![0xC3u8; window];
+          let mut bystander_bytes = Vec::with_capacity(window * 3);
+          bystander_bytes.extend_from_slice(&w1);
+          bystander_bytes.extend_from_slice(&w2);
+          bystander_bytes.extend_from_slice(&w3);
+          let (bystander_id, win1, win2, win3) =
+            crate::vcs_store::within_budget(state, u64::try_from(window * 8).unwrap(), |stores| {
+              let content = stores.content_mut().expect("content");
+              let id = content.put_object(&bystander_bytes).expect("put bystander");
+              let layout = content.object_layout(&id);
+              assert_eq!(layout.len(), 3, "bystander must span 3 windows");
+              (
+                id,
+                content.root_of(&layout[0].0),
+                content.root_of(&layout[1].0),
+                content.root_of(&layout[2].0),
+              )
+            });
+          let bystander_entry = slates_hg::filerev::FileContents {
+            path: b"bystander.bin".to_vec(),
+            node: [0x22; 20],
+            bytes: bystander_id,
+            block: None,
+          };
+          let mut excluded = std::collections::HashSet::new();
+          excluded.insert(win1);
+          let mut costs = crate::vcs_store::TurnCosts::ZERO;
+          let (freed, taken) = super::super::hg_run::let_go_landed_slice_paced_excluding(
+            state,
+            core::slice::from_ref(&bystander_entry),
+            &excluded,
+            &mut costs,
+          );
+          assert_eq!(taken, 1);
+          let (a1, a2, a3) = crate::vcs_store::lent_state(state, |state| {
+            let content = state.vcs_stores.content().expect("content");
+            (
+              content.is_away(&win1),
+              content.is_away(&win2),
+              content.is_away(&win3),
+            )
+          });
+          let _ = crate::vcs_store::lent_state(state, |state| {
+            state
+              .vcs_stores
+              .content_mut()
+              .expect("content")
+              .release(&bystander_id)
+          });
+          (a1, a2, a3, freed)
+        })
+        .expect("state")
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(!w1_away, "excluded active window w1 must stay resident");
+    assert!(w2_away, "non-active bystander window w2 must be freed");
+    assert!(w3_away, "non-active bystander window w3 must be freed");
+    assert!(
+      freed > 0,
+      "non-active bystander bytes must be counted freed"
     );
   }
 }

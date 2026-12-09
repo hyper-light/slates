@@ -457,9 +457,9 @@ pub(crate) const TEXTS_PINNED: &str = "vcs.hg.push_texts_pinned";
 /// [`let_go_windows`] notes it where `noting` names its committed repository; counted with its bytes, and the windows
 /// kept pinned.
 ///
-/// The one-shot form of the let-go used by tests and by `SegmentPipeline::drop` when an
-/// interrupted push drops with deferred active file bases still held (normal landings let texts
-/// go a slice a borrow via `hg_push::segment_let_go` / `let_go_landed_slice_paced`).
+/// The one-shot form of the let-go used by tests (normal landings let texts go a slice a borrow
+/// via `hg_push::segment_let_go` / [`let_go_landed_slice_paced_excluding`]).
+#[cfg(test)]
 pub(crate) fn let_go_landed(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
@@ -513,7 +513,7 @@ pub(crate) fn let_go_windows(
     state,
     noting,
     contents,
-    (LetGoPace::Deadline(u64::MAX), u64::MAX, logs),
+    (LetGoPace::Deadline(u64::MAX), u64::MAX, logs, None),
   );
   (freed, pinned)
 }
@@ -544,10 +544,12 @@ enum LetGoPace<'a> {
   },
 }
 
-/// Shared adaptive paced let-go turn over `contents`, skipping or including log texts per `logs`.
+/// Shared adaptive paced let-go turn over `contents`, skipping or including log texts per `logs`
+/// and preserving any window present in `excluded` (e.g. active intra-push `based_later` bases).
 fn let_go_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
+  excluded: Option<&HashSet<ContentId>>,
   costs: &mut crate::vcs_store::TurnCosts,
   logs: LetGoLogs,
 ) -> (u64, usize) {
@@ -561,7 +563,7 @@ fn let_go_slice_paced(
     state,
     None,
     contents,
-    (LetGoPace::Adaptive { paced, costs }, budget, logs),
+    (LetGoPace::Adaptive { paced, costs }, budget, logs, excluded),
   );
   if freed > 0 {
     state.count(TEXT_BYTES_LET_GO, freed);
@@ -576,23 +578,37 @@ fn let_go_slice_paced(
 /// until a copy slice of bytes is let go (`DaemonConfig::copy_slice_bytes_within`) or the shard's A-783 adaptive paced
 /// turn is spent, a revision at least, counted in [`TEXT_BYTES_LET_GO`] and [`TEXTS_PINNED`]. The bytes freed and the
 /// revisions taken.
+#[cfg(test)]
 pub(crate) fn let_go_landed_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
   costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let_go_slice_paced(state, contents, costs, LetGoLogs::Skip)
+  let_go_slice_paced(state, contents, None, costs, LetGoLogs::Skip)
+}
+
+/// One paced let-go slice over `contents` that skips every individual resolved window present in
+/// `excluded` (before `mark_landed`), letting non-excluded windows of multi-window bystanders free
+/// immediately while active intra-push `based_later` windows stay resident.
+pub(crate) fn let_go_landed_slice_paced_excluding(
+  state: &mut ShardState,
+  contents: &[FileContents],
+  excluded: &HashSet<ContentId>,
+  costs: &mut crate::vcs_store::TurnCosts,
+) -> (u64, usize) {
+  let extra = (!excluded.is_empty()).then_some(excluded);
+  let_go_slice_paced(state, contents, extra, costs, LetGoLogs::Skip)
 }
 
 /// One slice of already-landed older manifest texts let go once `Stage::Manifests` completes and
 /// head manifests have been decoded (`hg_push::release_older_manifests_with_pool`), paced
-/// identically to [`let_go_landed_slice_paced`].
+/// identically to [`let_go_landed_slice_paced_excluding`].
 pub(crate) fn let_go_manifest_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
   costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let_go_slice_paced(state, contents, costs, LetGoLogs::Include)
+  let_go_slice_paced(state, contents, None, costs, LetGoLogs::Include)
 }
 
 /// [`let_go_landed_slice_paced`] using a fresh per-call [`crate::vcs_store::TurnCosts`].
@@ -1244,24 +1260,26 @@ pub(crate) fn tip_residency_holds_repo(repository: RepositoryId) -> bool {
   .unwrap_or(false)
 }
 
-/// Marks every window of `identity` landed in `content` and lets go only windows NOT protected in
-/// `protected`, preserving `mark_landed` on every window so protected tip windows never leak
-/// `NotLanded` or `by: "homes"` pins (`W12-A1a`).
+/// Marks non-excluded windows of `identity` landed in `content` and lets go only windows NOT
+/// protected in `protected` or `excluded`, preserving `mark_landed` on `TipResidency` windows so
+/// protected tip windows never leak `NotLanded` or `by: "homes"` pins (`W12-A1a`) while leaving
+/// intra-push `excluded` windows untouched until their own release turn.
 fn let_go_object_respecting_tip(
   content: &mut ContentStore,
   identity: &ContentId,
   protected: &HashMap<ContentId, ProtectedWindow>,
+  excluded: Option<&HashSet<ContentId>>,
 ) -> (u64, u64) {
   match content.form(identity) {
     Some(Form::Window) => {
       let window = content.root_of(identity);
-      let_go_window_respecting_tip(content, &window, protected)
+      let_go_window_respecting_tip(content, &window, protected, excluded)
     }
     Some(Form::List) => {
       let (mut freed, mut pinned) = (0_u64, 0_u64);
       for (window, _) in content.object_layout(identity) {
         let resolved = content.root_of(&window);
-        let (more, kept) = let_go_window_respecting_tip(content, &resolved, protected);
+        let (more, kept) = let_go_window_respecting_tip(content, &resolved, protected, excluded);
         freed = freed.saturating_add(more);
         pinned = pinned.saturating_add(kept);
       }
@@ -1271,13 +1289,17 @@ fn let_go_object_respecting_tip(
   }
 }
 
-/// Always calls `mark_landed` on `window`, skipping ONLY `let_go_landed` when `window` is
-/// protected in `protected`.
+/// Skips `window` completely when present in `excluded` (before `mark_landed`); otherwise calls
+/// `mark_landed` and skips ONLY `let_go_landed` when `window` is protected in `protected`.
 fn let_go_window_respecting_tip(
   content: &mut ContentStore,
   window: &ContentId,
   protected: &HashMap<ContentId, ProtectedWindow>,
+  excluded: Option<&HashSet<ContentId>>,
 ) -> (u64, u64) {
+  if excluded.is_some_and(|set| set.contains(window)) {
+    return (0, 0);
+  }
   if !content.mark_landed(window) {
     return (0, 0);
   }
@@ -1291,19 +1313,21 @@ fn let_go_window_respecting_tip(
   }
 }
 
-/// Notes and lets go of one revision's objects respecting `protected`, returning `(freed, pinned)`.
+/// Notes and lets go of one revision's objects respecting `protected` and `excluded`, returning
+/// `(freed, pinned)`.
 fn let_go_one_revision(
   content: &mut ContentStore,
   noting: Option<RepositoryId>,
   revision: &FileContents,
   protected: &HashMap<ContentId, ProtectedWindow>,
+  excluded: Option<&HashSet<ContentId>>,
 ) -> (u64, u64) {
   let (mut freed, mut pinned) = (0_u64, 0_u64);
   for identity in revision.identities() {
     if let Some(repository) = noting {
       note_windows(content, repository, revision, identity);
     }
-    let (more, kept) = let_go_object_respecting_tip(content, identity, protected);
+    let (more, kept) = let_go_object_respecting_tip(content, identity, protected, excluded);
     freed = freed.saturating_add(more);
     pinned = pinned.saturating_add(kept);
   }
@@ -1326,7 +1350,7 @@ fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
-  (mut pace, budget, logs): (LetGoPace<'_>, u64, LetGoLogs),
+  (mut pace, budget, logs, excluded): (LetGoPace<'_>, u64, LetGoLogs, Option<&HashSet<ContentId>>),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
   if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
@@ -1348,7 +1372,8 @@ fn let_go_windows_until(
           taken = taken.saturating_add(1);
           continue;
         }
-        let (more, kept) = let_go_one_revision(content, noting, revision, &residency.refcounts);
+        let (more, kept) =
+          let_go_one_revision(content, noting, revision, &residency.refcounts, excluded);
         freed = freed.saturating_add(more);
         pinned = pinned.saturating_add(kept);
         taken = taken.saturating_add(1);
@@ -1434,7 +1459,7 @@ fn let_go_committed_turn(
     state,
     Some(repository),
     rest,
-    (pace, budget, LetGoLogs::Include),
+    (pace, budget, LetGoLogs::Include, None),
   );
   state.count(freed_pinned.0, freed);
   state.count(freed_pinned.1, pinned);
@@ -1760,21 +1785,46 @@ pub(crate) enum PrehashedSection {
 }
 
 impl PrehashedSection {
-  /// Hashes `bytes` at `window` into a [`PrehashedSection`] (pure function safe on `BulkPool`).
-  pub(crate) fn hash_vec(bytes: Vec<u8>, window: usize) -> Self {
+  /// Hashes `bytes` at `window` into a [`PrehashedSection`] (pure function safe on `BulkPool`),
+  /// returning `None` if multi-window subtree construction refuses.
+  pub(crate) fn hash_vec(bytes: Vec<u8>, window: usize) -> Option<Self> {
     if window > 0 && bytes.len() > window {
-      if let Some(hw) = slates_vcs::content::HashedSubtree::of_aligned_span(0, bytes, window)
-        .and_then(|subtree| {
-          slates_vcs::content::HashedWindows::from_subtrees(vec![subtree], window)
-        })
-      {
-        return Self::Windows(hw);
-      }
-      // Unreachable for `window > 0 && bytes.len() > window`; `of_aligned_span` consumed `bytes`
-      // only if `Some`, which cannot reach here.
-      return Self::Single(slates_vcs::Hashed::of(Vec::new()));
+      let subtree = slates_vcs::content::HashedSubtree::of_aligned_span(0, bytes, window)?;
+      let hw = slates_vcs::content::HashedWindows::from_subtrees(vec![subtree], window)?;
+      return Some(Self::Windows(hw));
     }
-    Self::Single(slates_vcs::Hashed::of(bytes))
+    Some(Self::Single(slates_vcs::Hashed::of(bytes)))
+  }
+
+  /// Cooperatively hashes `bytes` at `window` on a shard thread when `bulk_workers == 0`, yielding
+  /// after each window (`bytes.len() > window`) or each `slice_bytes` piece (`bytes.len() <= window`)
+  /// so Shard 0 never stalls past R9.
+  pub(crate) async fn hash_vec_paced(
+    bytes: Vec<u8>,
+    window: usize,
+    slice_bytes: usize,
+  ) -> Option<Self> {
+    if window > 0 && bytes.len() > window {
+      let mut hasher = slates_vcs::content::ParallelWindowHasher::new(bytes, window).ok()?;
+      while hasher.hash_next_in_place()? {
+        slates_rt::futures::yield_now().await;
+      }
+      return hasher.finish().ok().map(Self::Windows);
+    }
+    let piece = slice_bytes.max(1);
+    if bytes.len() <= piece {
+      return Some(Self::Single(slates_vcs::Hashed::of(bytes)));
+    }
+    let mut builder = slates_vcs::content::HashedWindowBuilder::try_new(bytes.len())?;
+    let mut offset = 0usize;
+    for chunk in bytes.chunks(piece) {
+      if !builder.write_at(offset, chunk) {
+        return None;
+      }
+      offset = offset.saturating_add(chunk.len());
+      slates_rt::futures::yield_now().await;
+    }
+    builder.finish().map(Self::Single)
   }
 
   /// Plain BLAKE3 whole-object identity of this section.

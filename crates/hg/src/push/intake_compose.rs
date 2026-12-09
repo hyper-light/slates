@@ -20,14 +20,14 @@ use slates_vcs::ContentStore;
 
 use super::super::super::compose;
 use super::super::super::verify::{LogOf, Unverified};
-use super::super::{Intake, Refused, audit};
+use super::super::{Intake, Refused, Stage, audit};
 use super::bulk::{
-  ChainAnchor, ManifestChainSpec, ManifestChainWork, SUBCHAINS_PER_WORKER, advance_prep_chain,
-  manifest_chain_box_overhead, manifest_chain_spec_overhead,
+  ChainAnchor, InitialManifestPrep, ManifestChainSpec, ManifestChainWork, SUBCHAINS_PER_WORKER,
+  advance_prep_chain, manifest_chain_box_overhead, manifest_chain_spec_overhead,
 };
 use super::{
-  BatchWork, FileRevDone, LinearBatchCursor, MIN_BATCH_ITEMS, NextBatchCursor, RevMeta,
-  make_linear_cursor, rev_meta, split_and_hash_file, whole_place,
+  BatchWork, FileRevDone, LinearBatchCursor, MIN_BATCH_ITEMS, NextBatchCursor, OpenLogScope,
+  RevMeta, make_linear_cursor, rev_meta, split_and_hash_file, whole_place,
 };
 use crate::framing::Source;
 use crate::index::Log;
@@ -935,6 +935,8 @@ fn resolve_subchain_delta<'a>(
 /// Running scan state while scanning manifest headers without calling `delta::apply_into`.
 struct ManifestScanAcc {
   prev_node: Option<Node>,
+  initial_prev_identity: Option<[u8; 32]>,
+  initial_prev_rebuilt: bool,
   cur_len: u64,
   cur_chain_est: u64,
   max_text_len: u64,
@@ -952,15 +954,17 @@ struct ManifestScanAcc {
 }
 
 impl ManifestScanAcc {
-  fn new(initial_prev: Option<&(Node, Vec<u8>)>, initial_chain: Option<u64>) -> Self {
-    let (prev_node, cur_len) = match initial_prev {
+  fn new(init: &InitialManifestPrep) -> Self {
+    let (prev_node, cur_len) = match init.prev.as_ref() {
       Some((node, text)) => (Some(*node), to_u64(text.len())),
       None => (None, 0),
     };
     Self {
       prev_node,
+      initial_prev_identity: init.prev_identity,
+      initial_prev_rebuilt: init.prev_rebuilt,
       cur_len,
-      cur_chain_est: initial_chain.unwrap_or(0),
+      cur_chain_est: init.chain.unwrap_or(0),
       max_text_len: cur_len,
       delta_and_reset_mem: 0,
       live_later_bases: HashMap::new(),
@@ -1019,8 +1023,8 @@ impl Intake {
     (start, extra): (usize, Option<&LinearBatchCursor>),
     (max_bytes, max_item_bytes, max_items, workers): (u64, u64, usize, usize),
   ) -> Option<ManifestComposePlan> {
-    let (initial_prev, initial_chain) = self.initial_manifest_prep_state(store, extra)?;
-    let mut acc = ManifestScanAcc::new(initial_prev.as_ref(), initial_chain);
+    let init = self.initial_manifest_prep_state(store, extra)?;
+    let mut acc = ManifestScanAcc::new(&init);
     let mut at = start;
     while acc.scanned.len() < max_items {
       let step = self.try_scan_manifest_step(
@@ -1058,8 +1062,8 @@ impl Intake {
       window: store.window(),
       max_bytes,
       max_per_chunk,
-      initial_prev,
-      initial_chain,
+      initial_prev: init.prev,
+      initial_chain: init.chain,
       external_bases: acc.external_bases,
       subchains,
       all_seen: acc.all_seen,
@@ -1192,15 +1196,15 @@ impl Intake {
       return Some(ResolvedScanBase::null());
     }
     if acc.prev_node == Some(revision.base) {
-      let id = self
-        .taker
-        .last_identity
-        .filter(|(n, _)| *n == revision.base && extra.is_none() && acc.batch_seen.is_empty())
-        .map(|(_, id)| id);
+      let (base_identity, base_rebuilt) = if acc.batch_seen.is_empty() {
+        (acc.initial_prev_identity, acc.initial_prev_rebuilt)
+      } else {
+        (None, false)
+      };
       return Some(ResolvedScanBase {
         base_len: acc.cur_len,
-        base_identity: id,
-        base_rebuilt: false,
+        base_identity,
+        base_rebuilt,
         is_branch_switch: false,
         intra_base: None,
         added_ext: 0,
@@ -1651,6 +1655,7 @@ struct FileRevScanAcc {
   live_later_bases: HashMap<Node, (usize, u64)>,
   live_later_mem: u64,
   peak_live_later_mem: u64,
+  external_bases_mem: u64,
   branch_splits: usize,
   batch_idx: BTreeMap<Node, usize>,
   batch_lens: HashMap<Node, u64>,
@@ -1673,6 +1678,7 @@ impl FileRevScanAcc {
       live_later_bases: HashMap::new(),
       live_later_mem: 0,
       peak_live_later_mem: 0,
+      external_bases_mem: 0,
       branch_splits: 0,
       batch_idx: BTreeMap::new(),
       batch_lens: HashMap::new(),
@@ -1684,12 +1690,13 @@ impl FileRevScanAcc {
 
   /// True working-set memory estimate (bytes) across reconstructed `FileRevDone` outputs (which
   /// already include branch-switch `first_base` copies), peak simultaneously live `based_later`
-  /// anchors/cursor bases, and per-subchain overhead (`max_text_len + box_overhead`: opening
-  /// anchor before dispatch, traded for at most one transient split scratch copy on a worker) so
-  /// 2 pipelined `VerifyPool` batches stay within `segment_resident_bytes` (R3).
+  /// anchors/cursor bases, distinct external bases, and per-subchain overhead (`max_text_len +
+  /// box_overhead`: opening anchor before dispatch, traded for at most one transient split scratch
+  /// copy on a worker) so 2 pipelined `VerifyPool` batches stay within `segment_resident_bytes`
+  /// (R3).
   fn projected_memory(
     &self,
-    (added, next_peak_live): (u64, u64),
+    (added, next_peak_live, added_ext): (u64, u64, u64),
     next_max_text: u64,
     (workers, max_bytes): (usize, u64),
   ) -> u64 {
@@ -1717,13 +1724,18 @@ impl FileRevScanAcc {
       .output_mem
       .saturating_add(added)
       .saturating_add(next_peak_live)
+      .saturating_add(self.external_bases_mem)
+      .saturating_add(added_ext)
       .saturating_add(subchain_mem)
       .saturating_add(box_mem)
   }
 
   /// Fixed non-subchain working-set bytes already accounted for in `self`.
   fn fixed_mem(&self) -> u64 {
-    self.output_mem.saturating_add(self.peak_live_later_mem)
+    self
+      .output_mem
+      .saturating_add(self.peak_live_later_mem)
+      .saturating_add(self.external_bases_mem)
   }
 
   fn rollback_new_external(&mut self, base: Node, inserted: bool) {
@@ -1733,7 +1745,44 @@ impl FileRevScanAcc {
   }
 }
 
+/// Active-log isolation scope and initial previous revision `(node, text)` for `scan_filerev_plan`.
+struct FileRevOpenScope {
+  scope: OpenLogScope,
+  initial_prev: Option<(Node, Vec<u8>)>,
+}
+
 impl Intake {
+  /// Resolves the active-log isolation scope and initial previous `(node, text)` for `file_idx`,
+  /// returning `None` if `path` is already open under a different file group or has a pending flush.
+  fn filerev_open_scope(
+    &self,
+    file_idx: usize,
+    path: &[u8],
+    extra: Option<&LinearBatchCursor>,
+  ) -> Option<FileRevOpenScope> {
+    let same_open_file = matches!(self.taker.stage, Stage::Files { file, .. } if file == file_idx)
+      && self.taker.path.as_deref() == Some(path);
+    if !same_open_file
+      && (self.taker.path.as_deref() == Some(path) || self.taker.pending_file_paths.contains(path))
+    {
+      return None;
+    }
+    let scope = if same_open_file {
+      OpenLogScope::Active
+    } else {
+      OpenLogScope::Fresh
+    };
+    let initial_prev = match (extra, scope) {
+      (Some(prev), _) => Some(prev.last.clone()),
+      (None, OpenLogScope::Active) => self.taker.last.clone(),
+      (None, OpenLogScope::Fresh) => None,
+    };
+    Some(FileRevOpenScope {
+      scope,
+      initial_prev,
+    })
+  }
+
   /// Scans single-file revision headers in O(N) using `delta::patched_len` only (zero serial
   /// `delta::apply` on shard 0!) and partitions them into a [`FileRevComposePlan`].
   pub(super) fn scan_filerev_plan<S: Source + ?Sized>(
@@ -1758,20 +1807,16 @@ impl Intake {
         path
       }
     };
-    if self.taker.path.as_deref() != Some(path) && self.taker.pending_file_paths.contains(path) {
-      return None;
-    }
-    let initial_prev = if let Some(prev) = extra {
-      Some(prev.last.clone())
-    } else {
-      self.taker.last.clone()
-    };
+    let FileRevOpenScope {
+      scope,
+      initial_prev,
+    } = self.filerev_open_scope(file_idx, path, extra)?;
     let mut acc = FileRevScanAcc::new(initial_prev.as_ref());
     let mut at = start_at;
     while acc.scanned.len() < max_items {
       let ok = self.try_scan_filerev_step(
         (payload, store, admission),
-        (path, revisions, extra),
+        (path, revisions, extra, scope),
         &mut acc,
         at,
         (max_bytes, max_item_bytes, workers),
@@ -1810,7 +1855,12 @@ impl Intake {
   fn try_scan_filerev_step<S: Source + ?Sized>(
     &self,
     (payload, store, admission): (&S, &ContentStore, &Admission),
-    (path, revisions, extra): (&[u8], &Range<usize>, Option<&LinearBatchCursor>),
+    (path, revisions, extra, scope): (
+      &[u8],
+      &Range<usize>,
+      Option<&LinearBatchCursor>,
+      OpenLogScope,
+    ),
     acc: &mut FileRevScanAcc,
     at: usize,
     (max_bytes, max_item_bytes, workers): (u64, u64, usize),
@@ -1819,10 +1869,11 @@ impl Intake {
       return false;
     };
     let log = Log::File(path);
-    if !self.can_batch_linear(log, &revision, &acc.batch_idx, extra, store) {
+    if !self.can_batch_linear(log, &revision, &acc.batch_idx, extra, scope, store) {
       return false;
     }
-    let Some(resolved) = self.resolve_filerev_scan_base(log, &revision, acc, extra, store) else {
+    let Some(resolved) = self.resolve_filerev_scan_base(log, &revision, acc, (extra, scope), store)
+    else {
       return false;
     };
     let Ok(text_len) = delta::patched_len(resolved.base_len, revision.data) else {
@@ -1845,7 +1896,7 @@ impl Intake {
       .saturating_add(to_u64(revision.data.len()))
       .saturating_add(to_u64(path.len()))
       .saturating_add(filerev_chain_spec_overhead())
-      .saturating_add(if resolved.is_branch_switch {
+      .saturating_add(if resolved.is_branch_switch && resolved.added_ext == 0 {
         resolved.base_len
       } else {
         0
@@ -1865,8 +1916,11 @@ impl Intake {
     let next_peak_live = acc.peak_live_later_mem.max(next_live_mem);
     let next_max_text = acc.max_text_len.max(text_len);
     if !acc.scanned.is_empty()
-      && acc.projected_memory((added, next_peak_live), next_max_text, (workers, max_bytes))
-        > max_bytes
+      && acc.projected_memory(
+        (added, next_peak_live, resolved.added_ext),
+        next_max_text,
+        (workers, max_bytes),
+      ) > max_bytes
     {
       acc.rollback_new_external(revision.base, resolved.added_ext > 0);
       return false;
@@ -1895,6 +1949,7 @@ impl Intake {
     acc.batch_idx.insert(revision.node, idx_in_batch);
     acc.batch_lens.insert(revision.node, text_len);
     acc.output_mem = acc.output_mem.saturating_add(added);
+    acc.external_bases_mem = acc.external_bases_mem.saturating_add(resolved.added_ext);
     acc.max_text_len = next_max_text;
     acc.cur_len = text_len;
     acc.prev_node = Some(revision.node);
@@ -1924,7 +1979,7 @@ impl Intake {
     log: Log<'_>,
     revision: &crate::changegroup::Revision<'_>,
     acc: &mut FileRevScanAcc,
-    extra: Option<&LinearBatchCursor>,
+    (extra, scope): (Option<&LinearBatchCursor>, OpenLogScope),
     store: &ContentStore,
   ) -> Option<ResolvedScanBase> {
     if revision.base == NULL_NODE {
@@ -1934,7 +1989,12 @@ impl Intake {
       let id = self
         .taker
         .last_identity
-        .filter(|(n, _)| *n == revision.base && extra.is_none() && acc.batch_idx.is_empty())
+        .filter(|(n, _)| {
+          *n == revision.base
+            && scope == OpenLogScope::Active
+            && extra.is_none()
+            && acc.batch_idx.is_empty()
+        })
         .map(|(_, id)| id);
       return Some(ResolvedScanBase {
         base_len: acc.cur_len,
@@ -1971,6 +2031,7 @@ impl Intake {
       log,
       revision,
       (empty_items, &empty_idx, extra),
+      scope,
       store,
       |_| &[],
     )?;

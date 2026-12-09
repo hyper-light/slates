@@ -485,27 +485,27 @@ impl Taker {
   }
 
   /// Restores a let-go file base directly into `store` from in-RAM `last`/`cache` when resident,
-  /// avoiding `Stepped::Store` and `slates-store` `TextCache` population.
+  /// avoiding `Stepped::Store` and `slates-store` `TextCache` population (split-borrowed zero-copy).
   fn restore_base_from_ram_cache(
     &mut self,
     base: Node,
     store: &mut ContentStore,
   ) -> Result<bool, Refused> {
-    let Some(cached_len) = self.cached_base_text(&base).map(<[u8]>::len) else {
+    let Some(patched) = self.patched.as_ref() else {
       return Ok(false);
     };
-    let Some(path) = self.patched.as_ref().map(|patched| patched.path.clone()) else {
+    let cached = self
+      .last
+      .as_ref()
+      .filter(|(node, _)| *node == base)
+      .map(|(_, text)| text.as_slice())
+      .or_else(|| self.cache.held.get(&base).map(Vec::as_slice));
+    let Some(cached) = cached else {
       return Ok(false);
     };
-    let mut text = Vec::new();
-    let _ = text.try_reserve_exact(cached_len);
-    if let Some(bytes) = self.cached_base_text(&base) {
-      text.extend_from_slice(bytes);
-    } else {
-      return Ok(false);
-    }
-    crate::push::held::bring_back_file((&self.fork, store), (&path, &base), &text)
+    crate::push::held::bring_back_file((&self.fork, store), (&patched.path, &base), cached)
       .map_err(|refused| Refused::Unindexed(super::Unindexed::from(refused)))?;
+    let path = patched.path.clone();
     let log = Log::File(&path);
     let row = self
       .fork

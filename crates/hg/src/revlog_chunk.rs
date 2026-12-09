@@ -31,7 +31,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 
-use zstd::zstd_safe::{self, CCtx, CParameter};
+use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
 
 use crate::read::to_u64;
 
@@ -44,6 +44,10 @@ pub const ZSTD_LEVEL: i32 = 3;
 /// with standard RFC 8878 frames decoded at full speed by stock `hg 7.2` and [`decode`] (W12-A1b /
 /// Card W13-9, R3).
 pub const STORAGE_ZSTD_LEVEL: i32 = 1;
+/// Format: RFC 8878 §3.1.1.2.2 maximum zstd block size (`128 KiB`); streaming multi-block storage
+/// payloads in this unit guarantees 100% bit-identical frames across all step budgets (`1..=u64::MAX`)
+/// and worker counts (P1-4, R8).
+const ZSTD_STREAM_BLOCK_BYTES: usize = 1 << 17;
 /// Format: the shortest text 7.2's zstd revlog compressor tries (`zstdrevlogcompressor.compress`, `insize < 50`).
 pub const SHORTEST_COMPRESSED: usize = 50;
 /// Format: the chunk bytes a revlog may hold and stay inline (`revlog.py` `_maxinline`, its split at `total_size <
@@ -267,17 +271,19 @@ pub(crate) fn decode_window_bytes() -> usize {
   usize::try_from(MAX_INLINE_DATA).unwrap_or(usize::MAX)
 }
 
-/// Clears `scratch` and shrinks its capacity back within [`decode_window_bytes`] whenever a large
-/// blob grew it past the retained window.
-fn trim_decode_scratch(scratch: &mut Vec<u8>) {
-  scratch.clear();
-  let limit = decode_window_bytes();
-  if scratch.capacity() > limit {
-    scratch.shrink_to(limit);
-    if scratch.capacity() > limit {
-      *scratch = Vec::new();
-    }
+/// Clears `buf` and releases its heap allocation whenever capacity exceeds `cap`, preventing
+/// oversized TLS scratch retention across both normal and error paths (P2-8).
+fn trim_scratch(buf: &mut Vec<u8>, cap: usize) {
+  buf.clear();
+  if buf.capacity() > cap {
+    *buf = Vec::new();
   }
+}
+
+/// Clears `scratch` and releases its heap allocation whenever a large blob grew it past
+/// [`decode_window_bytes`].
+fn trim_decode_scratch(scratch: &mut Vec<u8>) {
+  trim_scratch(scratch, decode_window_bytes());
 }
 
 /// Maps a [`crate::compression::StreamRefusal`] during one-shot chunk decoding into [`DecodeRefused`].
@@ -475,26 +481,112 @@ pub fn chunk_storage(plain: &[u8], out: &mut Vec<u8>) -> Result<u64, ChunkRefuse
   STORAGE_STATE.with(|state| {
     let mut state = state.try_borrow_mut().map_err(|_| ChunkRefused::NoState)?;
     let State { context, frame } = &mut *state;
-    let stored = if plain.is_empty() {
-      Stored::Empty
-    } else if plain.len() >= SHORTEST_COMPRESSED
-      && framed_at_level(context, frame, plain, STORAGE_ZSTD_LEVEL)? < plain.len()
-    {
-      Stored::Framed(frame.as_slice())
-    } else if plain.first() == Some(&0) {
-      Stored::Raw(plain)
-    } else {
-      Stored::Marked(plain)
-    };
-    stored.put(out);
-    let len = stored.len();
-    let cap = decode_window_bytes();
-    if frame.capacity() > cap {
-      frame.clear();
-      frame.shrink_to(cap);
-    }
-    Ok(len)
+    let res = chunk_storage_with(context, frame, plain, out);
+    trim_scratch(frame, decode_window_bytes());
+    res
   })
+}
+
+/// Inner storage chunk encoder invoked by [`chunk_storage`] so [`trim_scratch`] always runs on
+/// both `Ok` and `Err` exits.
+fn chunk_storage_with(
+  context: &mut Option<CCtx<'static>>,
+  frame: &mut Vec<u8>,
+  plain: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<u64, ChunkRefused> {
+  let stored = if plain.is_empty() {
+    Stored::Empty
+  } else if plain.len() >= SHORTEST_COMPRESSED
+    && framed_storage(context, frame, plain)? < plain.len()
+  {
+    Stored::Framed(frame.as_slice())
+  } else if plain.first() == Some(&0) {
+    Stored::Raw(plain)
+  } else {
+    Stored::Marked(plain)
+  };
+  stored.put(out);
+  Ok(stored.len())
+}
+
+/// Encodes `plain` as one zstd frame at [`STORAGE_ZSTD_LEVEL`] naming its pledged size: single
+/// blocks (`<= ZSTD_STREAM_BLOCK_BYTES`) use one-shot `compress2`, while multi-block payloads
+/// stream through `compress_stream2` in `ZSTD_STREAM_BLOCK_BYTES` pieces so output is 100%
+/// bit-identical to stepped [`crate::push::chunked::Chunked`] across every step budget (P1-4, R8).
+fn framed_storage(
+  context: &mut Option<CCtx<'static>>,
+  frame: &mut Vec<u8>,
+  plain: &[u8],
+) -> Result<usize, ChunkRefused> {
+  if plain.len() <= ZSTD_STREAM_BLOCK_BYTES {
+    return framed_at_level(context, frame, plain, STORAGE_ZSTD_LEVEL);
+  }
+  let engine = |code| ChunkRefused::Engine(zstd_safe::get_error_name(code));
+  let ctx = ensure_cctx(context, STORAGE_ZSTD_LEVEL)?;
+  ctx.reset(ResetDirective::SessionOnly).map_err(engine)?;
+  ctx
+    .set_pledged_src_size(Some(to_u64(plain.len())))
+    .map_err(engine)?;
+  frame.clear();
+  frame
+    .try_reserve_exact(zstd_safe::compress_bound(plain.len()))
+    .map_err(|_| ChunkRefused::NoState)?;
+  let chunks_total = plain.len().div_ceil(ZSTD_STREAM_BLOCK_BYTES);
+  for (idx, piece) in plain.chunks(ZSTD_STREAM_BLOCK_BYTES).enumerate() {
+    let last = idx.saturating_add(1) == chunks_total;
+    stream_zstd_piece(ctx, frame, piece, last, plain.len())?;
+  }
+  Ok(frame.len())
+}
+
+/// Initializes `context` at `level` on first use and returns a mutable borrow.
+fn ensure_cctx<'a>(
+  context: &'a mut Option<CCtx<'static>>,
+  level: i32,
+) -> Result<&'a mut CCtx<'static>, ChunkRefused> {
+  if context.is_none() {
+    let mut made = CCtx::try_create().ok_or(ChunkRefused::NoState)?;
+    made
+      .set_parameter(CParameter::CompressionLevel(level))
+      .map_err(|code| ChunkRefused::Engine(zstd_safe::get_error_name(code)))?;
+    *context = Some(made);
+  }
+  context.as_mut().ok_or(ChunkRefused::NoState)
+}
+
+/// Feeds one contiguous `piece` through `ctx.compress_stream2` into `frame`, finalizing when
+/// `last` is true.
+fn stream_zstd_piece(
+  ctx: &mut CCtx<'static>,
+  frame: &mut Vec<u8>,
+  piece: &[u8],
+  last: bool,
+  total_plain_len: usize,
+) -> Result<(), ChunkRefused> {
+  let engine = |code| ChunkRefused::Engine(zstd_safe::get_error_name(code));
+  let directive = if last {
+    zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_end
+  } else {
+    zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_continue
+  };
+  let mut input = InBuffer::around(piece);
+  loop {
+    let at = frame.len();
+    let mut output = OutBuffer::around_pos(frame, at);
+    let remaining = ctx
+      .compress_stream2(&mut output, &mut input, directive)
+      .map_err(engine)?;
+    let consumed = input.pos() == piece.len();
+    if consumed && (!last || remaining == 0) {
+      return Ok(());
+    }
+    if frame.len() == frame.capacity() {
+      frame
+        .try_reserve(zstd_safe::compress_bound(total_plain_len).max(1))
+        .map_err(|_| ChunkRefused::NoState)?;
+    }
+  }
 }
 
 /// `plain` as one zstd frame at [`ZSTD_LEVEL`] naming its size, made in `frame` with the thread's context (made here at
@@ -515,14 +607,7 @@ fn framed_at_level(
   plain: &[u8],
   level: i32,
 ) -> Result<usize, ChunkRefused> {
-  if context.is_none() {
-    let mut made = CCtx::try_create().ok_or(ChunkRefused::NoState)?;
-    made
-      .set_parameter(CParameter::CompressionLevel(level))
-      .map_err(|code| ChunkRefused::Engine(zstd_safe::get_error_name(code)))?;
-    *context = Some(made);
-  }
-  let context = context.as_mut().ok_or(ChunkRefused::NoState)?;
+  let context = ensure_cctx(context, level)?;
   frame.clear();
   frame
     .try_reserve_exact(zstd_safe::compress_bound(plain.len()))
@@ -651,6 +736,26 @@ mod tests {
       decode_scratch_capacity() <= window,
       "forged FCS frame left TLS scratch cap {} > {window}",
       decode_scratch_capacity()
+    );
+    let _ = let_go();
+  }
+
+  /// P2-8a RED->GREEN: `chunk_storage` must release oversized `STORAGE_STATE.frame` back to
+  /// capacity `0` (not `shrink_to(cap)`) whenever a large delta grows it past `decode_window_bytes`.
+  #[test]
+  fn p2_8_chunk_storage_releases_oversized_frame_to_zero() {
+    let _ = let_go();
+    let window = decode_window_bytes();
+    let big_len = window.saturating_mul(4).saturating_add(4096);
+    let big_plain: Vec<u8> = (0..big_len)
+      .map(|i| u8::try_from((i.wrapping_mul(17)) & 0xff).unwrap_or(0))
+      .collect();
+    let mut out = Vec::new();
+    super::chunk_storage(&big_plain, &mut out).unwrap();
+    let cap = super::STORAGE_STATE.with(|s| s.borrow().frame.capacity());
+    assert_eq!(
+      cap, 0,
+      "chunk_storage must drop oversized frame allocation (capacity == 0), got {cap}"
     );
     let _ = let_go();
   }

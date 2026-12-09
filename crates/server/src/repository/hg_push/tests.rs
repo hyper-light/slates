@@ -5180,58 +5180,124 @@ fn w7_hg_multi_shard_push_zero_origin_verify_and_zero_discarded_batches() {
   );
 }
 
-/// W7-HG-PUSH / R8: Do: push the same history to a 1-shard daemon and a 4-shard daemon.
-/// Expect: identical accepted outcomes and identical file texts stored on both, with 1-shard
-/// degenerating cleanly locally (`HG_PUSH_ORIGIN_VERIFY_ITEMS > 0`) and 4-shard running 100%
-/// remotely (`HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`, `HG_PUSH_DISCARDED_BATCHES == 0`).
+/// Observable outcome, stored file texts, and dispatch counters from one W7 parity push.
+struct W7ParityRun {
+  outcome: Outcome,
+  texts: Vec<([u8; 32], u64)>,
+  origin_items: u64,
+  bulk_batches: u64,
+  discarded: u64,
+}
+
+/// Runs `bundle` through a fresh stored daemon with `shard_count` shards (optionally disabling
+/// `BulkPool` via [`crate::bulk_pool::TestInlineGuard`] to exercise the 0-worker inline path).
+fn run_w7_parity_push(shard_count: u16, use_bulk_pool: bool, bundle: &[u8]) -> W7ParityRun {
+  let daemon = w7_stored_daemon("w7-r8", shard_count);
+  let bundle = bundle.to_vec();
+  let res = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      use crate::repository::svn_commit::tests::on;
+      let _inline = (!use_bulk_pool).then(crate::bulk_pool::TestInlineGuard::disable);
+      let hg = Hg::made("w7-r8").await;
+      let outcome = pushed_bytes_to(hg.repository, &bundle).await;
+      let (texts, origin_items, bulk_batches, discarded) = on(|state| {
+        let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+        (
+          file_texts_of(state, hg.repository),
+          count(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+          count(super::HG_PUSH_BULK_POOL_BATCHES),
+          count(super::HG_PUSH_DISCARDED_BATCHES),
+        )
+      });
+      W7ParityRun {
+        outcome,
+        texts,
+        origin_items,
+        bulk_batches,
+        discarded,
+      }
+    },
+    std::time::Duration::from_secs(60),
+  );
+  daemon.stop();
+  res
+}
+
+/// Asserts non-vacuity and zero-discard dispatch counters for inline 1-shard, unified 1-shard,
+/// and 4-shard runs.
+fn assert_w7_parity_counters(inline: &W7ParityRun, one: &W7ParityRun, four: &W7ParityRun) {
+  assert!(
+    inline.origin_items > 0,
+    "R8 non-vacuity: 0-worker 1-shard must run verification locally"
+  );
+  assert_eq!(
+    inline.bulk_batches, 0,
+    "0-worker 1-shard must dispatch 0 BulkPool batches"
+  );
+  let cpus = crate::daemon::test_profile().facts.cpus_at_once();
+  if crate::bulk_pool::derived_workers(cpus, 1).get() > 0 {
+    assert!(
+      one.bulk_batches > 0,
+      "R8 non-vacuity: 1-shard daemon must run verification on unified BulkPool"
+    );
+    assert_eq!(
+      one.origin_items, 0,
+      "1-shard daemon with BulkPool must run 0 verification items on shard 0"
+    );
+  } else {
+    assert!(
+      one.origin_items > 0,
+      "R8 non-vacuity: single-core 1-shard must run verification locally"
+    );
+  }
+  assert_eq!(
+    four.origin_items, 0,
+    "4-shard must run 0 verification items on shard 0"
+  );
+  assert_eq!((inline.discarded, one.discarded, four.discarded), (0, 0, 0));
+}
+
+/// W7-HG-PUSH / R8: Do: push the same history to a 0-worker inline 1-shard daemon
+/// (`TestInlineGuard`), a unified 1-shard daemon (using derived `BulkPool` helpers when
+/// `cpus_at_once > 1`), and a 4-shard daemon.
+/// Expect: identical accepted outcomes and identical file texts stored across all three;
+/// 0-worker 1-shard runs locally (`HG_PUSH_ORIGIN_VERIFY_ITEMS > 0`, `HG_PUSH_BULK_POOL_BATCHES == 0`);
+/// unified 1-shard uses `BulkPool` with 0 shard-0 verify items when `derived_workers(cpus, 1) > 0`
+/// (and degenerates locally on 1-core hosts); 4-shard runs 0 shard-0 verify items; zero discards.
 #[test]
 fn w7_hg_one_shard_vs_multi_shard_differential_parity() {
   let (made, all) = sized_wide_history(12, 2, 4 << 10);
   let bundle = crate::vcs_http::daemon_edge_tests::history_bundle(&made, &all);
 
-  let run_with_shards = |shard_count: u16| {
-    let daemon = w7_stored_daemon("w7-r8", shard_count);
-    let bundle = bundle.clone();
-    let res = crate::test_store::run_on_first(
-      &daemon,
-      move || async move {
-        use crate::repository::svn_commit::tests::on;
-        let hg = Hg::made("w7-r8").await;
-        let pushed = pushed_bytes_to(hg.repository, &bundle).await;
-        let (texts, origin_items, discarded) = on(|state| {
-          let count = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
-          (
-            file_texts_of(state, hg.repository),
-            count(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
-            count(super::HG_PUSH_DISCARDED_BATCHES),
-          )
-        });
-        (pushed, texts, origin_items, discarded)
-      },
-      std::time::Duration::from_secs(60),
-    );
-    daemon.stop();
-    res
-  };
+  let inline = run_w7_parity_push(1, false, &bundle);
+  let one = run_w7_parity_push(1, true, &bundle);
+  let four = run_w7_parity_push(4, true, &bundle);
 
-  let (one_out, one_texts, one_origin, one_discarded) = run_with_shards(1);
-  let (four_out, four_texts, four_origin, four_discarded) = run_with_shards(4);
-  assert!(matches!(one_out, Outcome::Accepted(_)), "{one_out:?}");
-  assert!(matches!(four_out, Outcome::Accepted(_)), "{four_out:?}");
-  assert_eq!(
-    one_texts, four_texts,
-    "R8: 1-shard and 4-shard must store identical file texts"
+  assert!(
+    matches!(inline.outcome, Outcome::Accepted(_)),
+    "{:?}",
+    inline.outcome
   );
   assert!(
-    one_origin > 0,
-    "R8 non-vacuity: 1-shard must run verification locally"
+    matches!(one.outcome, Outcome::Accepted(_)),
+    "{:?}",
+    one.outcome
+  );
+  assert!(
+    matches!(four.outcome, Outcome::Accepted(_)),
+    "{:?}",
+    four.outcome
   );
   assert_eq!(
-    four_origin, 0,
-    "4-shard must run 0 verification items on shard 0"
+    inline.texts, four.texts,
+    "R8: 1-shard inline and 4-shard must store identical file texts"
   );
-  assert_eq!(one_discarded, 0);
-  assert_eq!(four_discarded, 0);
+  assert_eq!(
+    one.texts, four.texts,
+    "R8: 1-shard unified and 4-shard must store identical file texts"
+  );
+  assert_w7_parity_counters(&inline, &one, &four);
 }
 
 /// W7-HG-PUSH: Do: call `named_push` on a 4-shard daemon over a multi-subtree bundle (`>= 8`

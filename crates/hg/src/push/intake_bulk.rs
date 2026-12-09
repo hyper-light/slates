@@ -409,8 +409,14 @@ pub(super) struct PrepManifestBase<'a> {
   pub(super) rebuilt: bool,
 }
 
-/// Opening `(prev_node_and_text, exact_chain)` state resolved before preparing a manifest batch.
-pub(super) type InitialManifestPrep = (Option<(Node, Vec<u8>)>, Option<u64>);
+/// Opening manifest state resolved before preparing a manifest batch: preceding `(node, text)`,
+/// its pre-computed BLAKE3 identity and fork-rebuilt flag, and exact `manifest_chain` (P1-1).
+pub(super) struct InitialManifestPrep {
+  pub(super) prev: Option<(Node, Vec<u8>)>,
+  pub(super) prev_identity: Option<[u8; 32]>,
+  pub(super) prev_rebuilt: bool,
+  pub(super) chain: Option<u64>,
+}
 
 /// Result of storing one verified manifest's delta or whole text into `ContentStore`.
 struct StoredManifestPut {
@@ -422,18 +428,29 @@ struct StoredManifestPut {
 }
 
 impl Intake {
-  /// Resolves the opening `(prev_node, prev_text)` and exact `manifest_chain` before `start`.
+  /// Resolves the opening `(prev_node, prev_text, prev_identity, prev_rebuilt)` and exact
+  /// `manifest_chain` before `start` (P1-1).
   pub(super) fn initial_manifest_prep_state(
     &self,
     store: &ContentStore,
     extra: Option<&LinearBatchCursor>,
   ) -> Option<InitialManifestPrep> {
     if let Some(prev) = extra {
-      return Some((Some(prev.last.clone()), prev.ending_chain));
+      return Some(InitialManifestPrep {
+        prev: Some(prev.last.clone()),
+        prev_identity: None,
+        prev_rebuilt: false,
+        chain: prev.ending_chain,
+      });
     }
-    let prev = self
-      .initial_manifest_prev(store)?
-      .map(|(node, bytes)| (node, bytes.into_owned()));
+    let (prev, prev_identity, prev_rebuilt) = match self.initial_manifest_prev(store)? {
+      Some(init) => (
+        Some((init.node, init.text.into_owned())),
+        init.identity,
+        init.rebuilt,
+      ),
+      None => (None, None, false),
+    };
     let chain = match prev.as_ref() {
       None => Some(0),
       Some(_) => self
@@ -450,7 +467,12 @@ impl Intake {
             .map(|row| row.chain)
         }),
     };
-    Some((prev, chain))
+    Some(InitialManifestPrep {
+      prev,
+      prev_identity,
+      prev_rebuilt,
+      chain,
+    })
   }
 
   /// Checks eligibility for one manifest revision during sub-chain preparation.
@@ -704,42 +726,51 @@ impl BulkApplyState {
   }
 
   /// Resolves a base identity from `known`, earlier items in this batch, or `taker`'s previous
-  /// batch / cache.
-  fn resolve_base(&self, taker: &Taker, base: Node, known: Option<[u8; 32]>) -> Option<[u8; 32]> {
+  /// batch / cache, failing closed with [`Unverified::UnknownDeltaBase`] whenever `base` is
+  /// non-null and no identity resolves (P1-1).
+  fn resolve_required_base(
+    &self,
+    taker: &Taker,
+    log: Log<'_>,
+    node: Node,
+    base: Node,
+    known: Option<[u8; 32]>,
+  ) -> Result<Option<[u8; 32]>, Refused> {
+    if base == NULL_NODE {
+      return Ok(None);
+    }
     resolve_base_identity(base, known, &self.batch_identities)
       .or_else(|| taker.fallback_base_identity(&base))
+      .map(Some)
+      .ok_or_else(|| {
+        Unverified::UnknownDeltaBase {
+          log: log_of(log),
+          node,
+          base,
+        }
+        .into()
+      })
   }
-}
-
-/// Coarse intake stage phase used to flush `pending_bulk` on stage-phase exits.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BulkStagePhase {
-  Changelog,
-  Manifests,
-  Files,
-  Finalize,
 }
 
 impl Taker {
   /// Flushes any deferred [`BulkIndexBatch`] accumulated across consecutive `apply_batch` calls
-  /// into `self.fork` via [`HgIndex::flush_bulk_batch`], counting rows streamed through
-  /// `SortedRunBuilder` and clearing `pending_file_paths` / `pending_last_manifest`.
+  /// into `self.fork` via [`HgIndex::flush_bulk_pair`], leaving `self.pending_bulk` intact on
+  /// refusal so retry or `abandon` remains atomic and leak-free (P1-3).
   pub(in crate::push::intake) fn flush_pending_bulk(
     &mut self,
     store: &mut ContentStore,
   ) -> Result<(), Refused> {
-    let Some(bulk) = self.pending_bulk.take() else {
-      return Ok(());
-    };
-    self.pending_file_paths.clear();
-    self.pending_last_manifest = None;
-    if bulk.is_empty() {
+    if self.pending_bulk.is_none() {
       return Ok(());
     }
     let streamed = self
       .fork
-      .flush_bulk_batch(store, bulk)
+      .flush_bulk_pair(store, self.pending_bulk.as_mut(), None)
       .map_err(|err| Refused::Unindexed(err.into()))?;
+    self.pending_bulk = None;
+    self.pending_file_paths.clear();
+    self.pending_last_manifest = None;
     self.intaken.sorted_run_hg_rows = self.intaken.sorted_run_hg_rows.saturating_add(streamed);
     Ok(())
   }
@@ -777,14 +808,43 @@ impl Taker {
     Ok(())
   }
 
-  /// Coarse stage discriminator used to flush `pending_bulk` on stage-phase exits.
-  fn bulk_stage_phase(&self) -> BulkStagePhase {
-    match self.stage {
-      Stage::Changelog(_) => BulkStagePhase::Changelog,
-      Stage::Manifests(_) => BulkStagePhase::Manifests,
-      Stage::Files { .. } => BulkStagePhase::Files,
-      Stage::ManifestsPresent(_) | Stage::FilesPresent | Stage::Done => BulkStagePhase::Finalize,
+  /// Pure prediction of whether applying `notes` will leave at least one cut segment in
+  /// `self.cutting.ready`, evaluated BEFORE mutating `Taker`/`Cutting` so any triggered
+  /// `flush_bulk_pair` runs atomically first (P1-3).
+  fn notes_will_have_ready_segment(&self, notes: &[PendingApply]) -> bool {
+    let Some(cutting) = self.cutting.as_ref() else {
+      return false;
+    };
+    if !cutting.ready.is_empty() {
+      return true;
     }
+    let mut slice = cutting.open.as_ref().map(|open| open.slice.clone());
+    let mut text_bytes = cutting.open.as_ref().map_or(0, |open| open.text_bytes);
+    for note in notes {
+      let (place, stored_bytes) = match note {
+        PendingApply::Changelog {
+          place, text_len, ..
+        }
+        | PendingApply::FileRev {
+          place, text_len, ..
+        } => (place, to_u64(*text_len)),
+        PendingApply::Manifest {
+          place,
+          stored_bytes,
+          ..
+        } => (place, *stored_bytes),
+        PendingApply::OpenFile { .. } | PendingApply::FinishFileGroup { .. } => continue,
+      };
+      let range = slice.get_or_insert_with(|| place.clone());
+      range.end = range.end.max(place.end);
+      text_bytes = text_bytes.saturating_add(stored_bytes);
+      if range.end.saturating_sub(range.start) >= cutting.slice_bound
+        || text_bytes >= cutting.resident_bound
+      {
+        return true;
+      }
+    }
+    false
   }
 
   /// Commits a batch of verified [`BatchDone`] results through [`BulkIndexBatch`] (coalescing
@@ -865,9 +925,9 @@ impl Taker {
     Ok(())
   }
 
-  /// Appends `state.bulk` into `self.pending_bulk`, applies every deferred [`PendingApply`] note,
-  /// and flushes `self.pending_bulk` into `self.fork` whenever a segment cuts, `force_flush` is
-  /// set, the stage phase exits, or encoded rows reach `BULK_FLUSH_FANOUT * store.window()`.
+  /// Atomically flushes (when a segment will cut, `force_flush` is set, or combined encoded rows
+  /// reach `BULK_FLUSH_FANOUT * store.window()`) BEFORE mutating `*admission`, `self.awaited`,
+  /// `self.cutting`, `self.pending_bulk`, or applying any [`PendingApply`] note (P1-3).
   fn commit_bulk_state(
     &mut self,
     state: BulkApplyState,
@@ -876,7 +936,7 @@ impl Taker {
     force_flush: bool,
   ) -> Result<(), Refused> {
     let BulkApplyState {
-      bulk,
+      mut bulk,
       notes,
       admission: next_admission,
       batch_identities,
@@ -885,22 +945,37 @@ impl Taker {
       last_changelog_text,
       ..
     } = state;
-    let phase_before = self.bulk_stage_phase();
-    if !bulk.is_empty() {
-      match self.pending_bulk.as_mut() {
-        Some(existing) => existing.extend_from(bulk),
-        None => self.pending_bulk = Some(bulk),
+    let flush_threshold = to_u64(store.window()).saturating_mul(BULK_FLUSH_FANOUT);
+    let combined_bytes = self
+      .pending_bulk
+      .as_ref()
+      .map_or(0, BulkIndexBatch::encoded_bytes)
+      .saturating_add(bulk.encoded_bytes());
+    let should_flush = force_flush
+      || combined_bytes >= flush_threshold
+      || self.notes_will_have_ready_segment(&notes);
+    if should_flush {
+      let cur = (!bulk.is_empty()).then_some(&mut bulk);
+      if self.pending_bulk.is_some() || cur.is_some() {
+        let flushed = self
+          .fork
+          .flush_bulk_pair(store, self.pending_bulk.as_mut(), cur);
+        match flushed {
+          Ok(streamed) => {
+            self.pending_bulk = None;
+            self.pending_file_paths.clear();
+            self.pending_last_manifest = None;
+            self.intaken.sorted_run_hg_rows =
+              self.intaken.sorted_run_hg_rows.saturating_add(streamed);
+          }
+          Err(err) => {
+            let _ = bulk.abort(store);
+            return Err(Refused::Unindexed(err.into()));
+          }
+        }
       }
-    }
-    if last_manifest.is_some() {
-      self.pending_last_manifest = last_manifest;
-    }
-    for note in &notes {
-      if let PendingApply::FileRev { path, .. } = note
-        && !self.pending_file_paths.contains(path)
-      {
-        self.pending_file_paths.insert(path.clone());
-      }
+    } else {
+      self.buffer_pending_bulk(bulk, last_manifest, &notes);
     }
     *admission = next_admission;
     self.awaited.merge_from(staged_awaited);
@@ -915,19 +990,32 @@ impl Taker {
     if !batch_identities.is_empty() {
       self.last_batch_identities = batch_identities;
     }
-    let flush_threshold = to_u64(store.window()).saturating_mul(BULK_FLUSH_FANOUT);
-    let segment_ready = self
-      .cutting
-      .as_ref()
-      .is_some_and(|cutting| !cutting.ready.is_empty());
-    let over_threshold = self
-      .pending_bulk
-      .as_ref()
-      .is_some_and(|pending| pending.encoded_bytes() >= flush_threshold);
-    if force_flush || segment_ready || over_threshold || self.bulk_stage_phase() != phase_before {
-      self.flush_pending_bulk(store)?;
-    }
     Ok(())
+  }
+
+  /// Appends `bulk` and its file-path/manifest metadata into `self.pending_bulk` (infallible).
+  fn buffer_pending_bulk(
+    &mut self,
+    bulk: BulkIndexBatch,
+    last_manifest: Option<(Node, u32, u64)>,
+    notes: &[PendingApply],
+  ) {
+    if !bulk.is_empty() {
+      match self.pending_bulk.as_mut() {
+        Some(existing) => existing.extend_from(bulk),
+        None => self.pending_bulk = Some(bulk),
+      }
+    }
+    if last_manifest.is_some() {
+      self.pending_last_manifest = last_manifest;
+    }
+    for note in notes {
+      if let PendingApply::FileRev { path, .. } = note
+        && !self.pending_file_paths.contains(path)
+      {
+        self.pending_file_paths.insert(path.clone());
+      }
+    }
   }
 
   /// Applies one infallible in-memory [`PendingApply`] note after `flush_bulk_batch` committed.
@@ -1193,6 +1281,13 @@ impl Taker {
       .ok_or_else(|| {
         Refused::Unindexed(crate::index::Refused::MissingParent { node: done.meta.p2 }.into())
       })?;
+    let base = state.resolve_required_base(
+      self,
+      Log::Changelog,
+      done.meta.node,
+      done.meta.base,
+      done.base_identity,
+    )?;
     let bytes_id = put_prehashed_content(store, done.hashed.as_ref())?;
     state.bulk.note_put_hold(bytes_id);
     let text_len = done.hashed.len();
@@ -1200,6 +1295,7 @@ impl Taker {
     state
       .bulk
       .push_changeset(
+        store.window(),
         rev,
         p1,
         p2,
@@ -1216,7 +1312,6 @@ impl Taker {
         },
       )
       .map_err(|err| Refused::Unindexed(err.into()))?;
-    let base = state.resolve_base(self, done.meta.base, done.base_identity);
     state.admission = trial;
     state.next_rev = Some(rev.saturating_add(1));
     state.logged = true;
@@ -1297,6 +1392,13 @@ impl Taker {
           .into(),
         )
       })?;
+    let base = state.resolve_required_base(
+      self,
+      Log::Manifest,
+      item.meta.node,
+      item.meta.base,
+      item.base_identity,
+    )?;
     let StoredManifestPut {
       content_id,
       stored,
@@ -1315,6 +1417,7 @@ impl Taker {
     state
       .bulk
       .push_revision(
+        store.window(),
         Log::Manifest,
         rev,
         (p1, p2, link),
@@ -1331,7 +1434,6 @@ impl Taker {
         stored,
       )
       .map_err(|err| Refused::Unindexed(err.into()))?;
-    let base = state.resolve_base(self, item.meta.base, item.base_identity);
     state.admission = trial;
     state.next_rev = Some(rev.saturating_add(1));
     state.logged = true;
@@ -1526,6 +1628,16 @@ impl Taker {
           .into(),
         )
       })?;
+    if rev.meta.base != NULL_NODE && rev.base_identity.is_none() {
+      return Err(
+        Unverified::UnknownDeltaBase {
+          log: log_of(log),
+          node: rev.meta.node,
+          base: rev.meta.base,
+        }
+        .into(),
+      );
+    }
     let block_id = rev
       .hashed_block
       .as_ref()
@@ -1539,6 +1651,7 @@ impl Taker {
     state
       .bulk
       .push_revision(
+        store.window(),
         log,
         assigned,
         (p1, p2, link),
@@ -1655,6 +1768,13 @@ impl Taker {
           .into(),
         )
       })?;
+    let base_identity = state.resolve_required_base(
+      self,
+      log,
+      done.meta.node,
+      done.meta.base,
+      done.base_identity,
+    )?;
     let block_id = done
       .hashed_block
       .as_ref()
@@ -1668,6 +1788,7 @@ impl Taker {
     state
       .bulk
       .push_revision(
+        store.window(),
         log,
         rev,
         (p1, p2, link),
@@ -1684,7 +1805,6 @@ impl Taker {
         (NONE, 0, 0),
       )
       .map_err(|err| Refused::Unindexed(err.into()))?;
-    let base_identity = state.resolve_base(self, done.meta.base, done.base_identity);
     let kept_text = if done.keep_text && !done.is_last_in_group {
       done
         .kept_text
