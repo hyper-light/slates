@@ -8284,6 +8284,9 @@ pub(crate) mod w12d_tests {
   /// and leaks 0 `ShardBudget` bytes.
   #[test]
   fn w13_2_a1_direct_pack_parallel_bytes_inline_parity_and_corrupt_block_refusal() {
+    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
     let (store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
       setup_away_pack_daemon("w13-2-a1-corrupt", 24, 100_000);
     let log_path = store_dir.dir().join(slates_store::store::LOG_FILE);
@@ -8292,6 +8295,7 @@ pub(crate) mod w12d_tests {
     let (parity, corrupt) = crate::test_store::run_on_first(
       &daemon,
       move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&TEST_FDS);
         let record = crate::state::with_state(|s| {
           s.db
             .partition()
@@ -8596,7 +8600,9 @@ pub(crate) mod w12d_tests {
   #[test]
   fn w13_2_a1_mid_wave_client_gone_reclaims_budget_via_state_with_state() {
     use crate::vcs_http::{ClientGone, Exchange as HttpExchange, Failed};
+    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
     use slates_http::reply::Status;
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
 
     let (_store_dir, daemon, repo_id, commit_id, _expected_pack, _win_ids) =
       setup_away_pack_daemon("w13-2-a1-cancel", 48, 100_000);
@@ -8615,6 +8621,7 @@ pub(crate) mod w12d_tests {
     let check = crate::test_store::run_on_first(
       &daemon,
       move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&TEST_FDS);
         let shard_workers = crate::bulk_pool::worker_count();
         let record = crate::state::with_state(|s| {
           s.db
@@ -8780,10 +8787,12 @@ pub(crate) mod w12d_tests {
   #[test]
   fn w13_2_a1_wave2_corrupt_aborts_active_pack_capture_in_edge_cache() {
     use crate::vcs_http::Failed;
+    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
     use slates_http::reply::Status;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
     let profile = crate::daemon::test_profile();
     let instance = format!(
       "w13-2-a1-wave2-corrupt-{}-{}",
@@ -8833,6 +8842,7 @@ pub(crate) mod w12d_tests {
     let (emitted_len, corrupt_res, cache_opened, leaked) = crate::test_store::run_on_first(
       &daemon,
       move || async move {
+        let _fd_scope = ScopedTestFdCounter::install(&TEST_FDS);
         assert!(
           ShardStores.publish_ref_snapshot(repo_id).is_some(),
           "EdgeCache RefSnapshot must publish"
@@ -8944,7 +8954,7 @@ pub(crate) mod w12d_tests {
         flat_offset: 0,
         bytes: pack.to_vec(),
       }],
-      span_ranges: Vec::from([0..pack_u32]),
+      span_ranges: core::iter::once(0..pack_u32).collect(),
       total_bytes: pack.len(),
     }
   }
@@ -9098,7 +9108,10 @@ pub(crate) mod w12d_tests {
   /// pre-emission fallback.
   #[test]
   fn w13_2_a1_direct_pack_raw_band995_and_staged_inline_slicing() {
+    use crate::vcs_store::parallel_read::{PaddedAtomicUsize, ScopedTestFdCounter};
     use core::num::NonZeroUsize;
+    static TEST_FDS: PaddedAtomicUsize = PaddedAtomicUsize::new();
+
     let (_store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
       setup_away_pack_daemon("w13-2-a1-raw-b995", 8, 100_000);
     let raw_req = v0_fetch_req(commit_id, "ofs-delta no-progress");
@@ -9109,6 +9122,7 @@ pub(crate) mod w12d_tests {
       crate::test_store::run_on_first(
         &daemon,
         move || async move {
+          let _fd_scope = ScopedTestFdCounter::install(&TEST_FDS);
           let (record, disk, pack_root, identity, window_bytes) = crate::state::with_state(|s| {
             let record = s
               .db
