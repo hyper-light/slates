@@ -122,6 +122,7 @@ fn build_history(
       len: 32 + (rev % 97),
       identity: id,
       base: prev_cs_id,
+      place: None,
     });
     prev_cs = node;
     prev_cs_id = Some(id);
@@ -160,6 +161,7 @@ fn build_history(
       len: 48 + (rev % 131),
       identity: *blake3::hash(&text).as_bytes(),
       base: None,
+      place: None,
     });
     prev_mf = mf_node;
   }
@@ -197,6 +199,7 @@ fn build_history(
         len: 16 + ((file_idx + rev) % 64),
         identity: *blake3::hash(blob_bytes).as_bytes(),
         base: None,
+        place: None,
       });
       prev_file = node;
     }
@@ -313,6 +316,7 @@ fn append_one_file_rev(
     len,
     identity: *blake3::hash(b"inc").as_bytes(),
     base: None,
+    place: None,
   }
 }
 
@@ -370,6 +374,7 @@ fn build_incremental_push2(
     len: 44,
     identity: *blake3::hash(cs3_text).as_bytes(),
     base: Some([0xAB; 32]),
+    place: None,
   };
   let mut batch = vec![zzz, u1_landed, f0, cs3];
   batch.extend_from_slice(f1_re);
@@ -528,6 +533,7 @@ fn sorted_run_sizing_hostile_refusals_and_abort_zero_leaks() {
     len: 10,
     identity: [0; 32],
     base: None,
+    place: None,
   });
   assert!(matches!(
     keep(&mut index, &mut store, &bad_unknown),
@@ -1049,6 +1055,7 @@ fn sized_stager_refuses_repolling_after_error_without_livelock() {
     len: 10,
     identity: [0; 32],
     base: None,
+    place: None,
   }];
   let mut stager = SizedStager::new();
   let mut clock = || 0_u64;

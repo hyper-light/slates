@@ -1303,6 +1303,7 @@ impl<S: HgStores> Exchange for HgExchange<S> {
       Some(Made::CachedBulk {
         lease, offset: 0, ..
       }) => u64::try_from(lease.total_len()).ok(),
+      Some(Made::Streamed(streamed)) => streamed.exact_wire_len(),
       _ => None,
     }
   }

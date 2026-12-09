@@ -91,6 +91,10 @@ const MARKER_ROW: u8 = b'M';
 /// big-endian ([`Endings`]); before every log row, so no walk of a log's rows meets one.
 const ENDINGS_ROW: u8 = b'E';
 
+/// Format: the first byte of a payload-table row's key, which the payload index follows big-endian
+/// (`P` < `S` < `X`, so `SizedStager` streams `P`, `S`, and `X` rows in one ascending sorted run).
+const PAYLOAD_ROW: u8 = b'P';
+
 /// Format: the first byte of a log number row's key, which the log's key follows (module docs).
 const NUMBER_ROW: u8 = b'X';
 
@@ -98,16 +102,45 @@ const NUMBER_ROW: u8 = b'X';
 /// docs).
 const SIZED_ROW: u8 = b'S';
 
+/// Format: a payload-table row's key: its tag and its 32-bit big-endian payload index.
+pub(crate) const PAYLOAD_KEY_BYTES: usize = 1 + REV_BYTES;
+
+/// Format: a payload-table row's body: the 32-byte BLAKE3 identity of one landed `Payload` section.
+pub(crate) const PAYLOAD_BODY_BYTES: usize = 32;
+
+/// 32-byte BLAKE3 `Payload` section identity stored in `b'P'` payload-table rows.
+pub(crate) type PayloadId = [u8; PAYLOAD_BODY_BYTES];
+
+/// Derived: what the shared index charges a payload-table row in its tail.
+pub(crate) const PAYLOAD_ROW_CHARGE: usize =
+  PAYLOAD_KEY_BYTES + PAYLOAD_BODY_BYTES + 1 + slates_vcs::index::TAIL_SLOT_BYTES;
+
 /// Format: a sized row's key: its tag, the log's number and the revision's.
 pub(crate) const SIZED_KEY_BYTES: usize = 1 + REV_BYTES + REV_BYTES;
 
-/// Format: a sized row's body: the chunk's length (`u32`) and its offset among the log's chunks (`u64`).
+/// Format: a legacy span-only sized row's body: the chunk's length (`u32`) and its offset among the log's chunks (`u64`).
 pub(crate) const SIZED_BODY_BYTES: usize = REV_BYTES + LEN_BYTES;
 
-/// Shape: what a sized row adds a revision, its key and body before the index table's own framing of a row
-/// ([`SIZED_KEY_BYTES`] and [`SIZED_BODY_BYTES`]), the figure main 01a20182's ruling of 2026-11-27 18:58 weighed: about
-/// 21 MB a million revisions, against about 50 for a key naming the path.
-pub const SIZED_ROW_BYTES: usize = SIZED_KEY_BYTES + SIZED_BODY_BYTES;
+/// Format: a chunk-locator sized row's body: `chunk_len: u32`, `log_offset: u64`,
+/// `payload_idx: u32`, `place_offset: u64`, `base_rev: u32`, and `form: u8` (`1` = Chunk, where
+/// stored slice length equals `chunk_len`).
+pub(crate) const SIZED_LOCATOR_BODY_BYTES: usize =
+  SIZED_BODY_BYTES + REV_BYTES + LEN_BYTES + REV_BYTES + 1;
+
+/// Format: a raw-locator sized row's body (`SIZED_LOCATOR_BODY_BYTES + place_len: u32`, 33 bytes):
+/// carries `form = SIZED_FORM_RAW` plus the exact raw slice length in the unsegmented payload so
+/// small incremental pushes (`push_inc`) also bypass `Want::Rows` cleanly (LR-1).
+pub(crate) const SIZED_RAW_LOCATOR_BODY_BYTES: usize = SIZED_LOCATOR_BODY_BYTES + REV_BYTES;
+
+/// Format: `form` byte inside a 33-byte sized row naming raw (uncompressed) payload bytes.
+pub(crate) const SIZED_FORM_RAW: u8 = 0;
+
+/// Format: `form` byte inside a 29-byte sized row naming an already-compressed revlog chunk.
+pub(crate) const SIZED_FORM_CHUNK: u8 = 1;
+
+/// Shape: maximum bytes a sized row adds per revision before the index table's own framing
+/// ([`SIZED_KEY_BYTES`] and [`SIZED_RAW_LOCATOR_BODY_BYTES`]).
+pub const SIZED_ROW_BYTES: usize = SIZED_KEY_BYTES + SIZED_RAW_LOCATOR_BODY_BYTES;
 
 /// Derived: what the shared index charges a sized row in its tail: its key and body, the body's one-byte count of
 /// contents (`slates_vcs::table::encode_body`, none here) and the tail's slot (`slates_vcs::index::TAIL_SLOT_BYTES`).
@@ -428,6 +461,35 @@ pub struct ChunkSpan {
   pub len: u32,
 }
 
+/// Stored chunk locator persisted in a 29-byte (chunk) or 33-byte (raw) sized (`b'S'`) row so
+/// streaming resolves `StoredPlace` and delta `base_rev` directly from [`HgIndex`] without
+/// querying `Store` `I` rows or building `FirstBase` hash tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizedLocator {
+  /// Index into `HgIndex` `b'P'` payload-table rows ([`HgIndex::payload_id`]).
+  pub payload_idx: u32,
+  /// Byte offset of this revision's stored bytes inside the payload section.
+  pub place_offset: u64,
+  /// Byte length of this revision's stored slice inside the payload section (equal to
+  /// `ChunkSpan.len` when `chunk == true`; exact raw slice length when `chunk == false`).
+  pub place_len: u32,
+  /// Revision number in the same log whose text is this delta's base, or [`NONE`] for whole.
+  pub base_rev: u32,
+  /// Whether the stored bytes at `(payload_idx, place_offset)` are already a revlog chunk (`true`)
+  /// or raw delta/whole bytes (`false`).
+  pub chunk: bool,
+}
+
+/// Decoded sized (`b'S'`) row: always holds [`ChunkSpan`], plus an optional [`SizedLocator`] on
+/// 29-byte rows (`None` on legacy 12-byte span-only rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizedEntry {
+  /// The revision's revlog chunk offset and length.
+  pub span: ChunkSpan,
+  /// Direct stored-chunk locator when persisted (29-byte `S` row); `None` on legacy 12-byte rows.
+  pub locator: Option<SizedLocator>,
+}
+
 /// What a stream's head names (7.2's `generatev1`), kept as revisions land: its files and their bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -435,6 +497,21 @@ pub struct Rendered {
   pub files: u64,
   /// Their bytes.
   pub bytes: u64,
+}
+
+/// Exact stream totals maintained alongside [`Rendered`], including the exact sum of per-file
+/// header bytes for V1 (`stream_out`) and V2 (`stream2`) framing so uncompressed streams expose an
+/// exact `Content-Length` before the first body byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderedExact {
+  /// The store files.
+  pub files: u64,
+  /// Their raw file bytes.
+  pub bytes: u64,
+  /// Exact sum of V1 `stream_out` per-file header lines (`<encoded_path>\0<size>\n`).
+  pub v1_head_bytes: u64,
+  /// Exact sum of V2 `stream2` per-file entry headers (`b's' + uvarint(name) + uvarint(size) + name`).
+  pub v2_head_bytes: u64,
 }
 
 /// A revision's place as the changeset store keeps it, to be sized where it lands ([`HgIndex::keep_sized`]): its bytes as
@@ -1047,8 +1124,12 @@ struct KeptRendered {
   sized: u64,
   files: u64,
   bytes: u64,
+  v1_head_bytes: u64,
+  v2_head_bytes: u64,
   unstreamable: bool,
   next_log: u32,
+  next_payload: u32,
+  last_manifest_text: Option<(u32, PayloadId)>,
 }
 
 /// A log's revisions to size ([`HgIndex::keep_sized`]): each one's chunk length as a stream sends it, from `from` on,
@@ -1080,6 +1161,25 @@ pub enum KeptSized {
 /// staging before atomically committing onto [`HgIndex`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct KeptSnapshot(KeptRendered);
+
+impl KeptSnapshot {
+  /// Allocates the next monotonic `b'P'` payload-table index inside this transactional snapshot.
+  pub(crate) fn alloc_payload(&mut self) -> Result<u32, Refused> {
+    let idx = self.0.next_payload;
+    self.0.next_payload = idx.checked_add(1).ok_or(Refused::LogFull)?;
+    Ok(idx)
+  }
+
+  /// Latest sized manifest revision and its full-text BLAKE3 identity recorded in this snapshot.
+  pub(crate) fn last_manifest_text(&self) -> Option<(u32, PayloadId)> {
+    self.0.last_manifest_text
+  }
+
+  /// Records the latest sized manifest revision and its full-text BLAKE3 identity.
+  pub(crate) fn set_last_manifest_text(&mut self, rev: u32, identity: PayloadId) {
+    self.0.last_manifest_text = Some((rev, identity));
+  }
+}
 
 /// Validated fresh-row plan for one sized log before streaming its rows into a sorted run or
 /// staged single-window tail batch.
@@ -1166,6 +1266,8 @@ fn commit_planned_sized(
   };
   kept.0.files = totals.files;
   kept.0.bytes = totals.bytes;
+  kept.0.v1_head_bytes = totals.v1_head_bytes;
+  kept.0.v2_head_bytes = totals.v2_head_bytes;
   kept.0.sized = kept.0.sized.saturating_add(scanned.new);
   kept.0.unstreamable |= !scanned.streamable;
   kept.0.next_log = next_log;
@@ -1595,6 +1697,8 @@ impl HgIndex {
     self.insert_sized(store, (log, number, numbered), &rows)?;
     self.kept.files = totals.files;
     self.kept.bytes = totals.bytes;
+    self.kept.v1_head_bytes = totals.v1_head_bytes;
+    self.kept.v2_head_bytes = totals.v2_head_bytes;
     self.kept.sized = self.kept.sized.saturating_add(new);
     self.kept.unstreamable |= !streamable;
     if numbered {
@@ -1624,13 +1728,13 @@ impl HgIndex {
   }
 
   /// The totals once `log` grows from `revisions` (with `data` bytes of chunks) to `grown`: its files' share before
-  /// taken out and after put in ([`crate::render::rendered_files`]).
+  /// taken out and after put in ([`crate::render::rendered_totals`]).
   fn totals_after(
     &self,
     log: Log<'_>,
     before: (u32, u64),
     grown: (u32, u64),
-  ) -> Result<Rendered, Refused> {
+  ) -> Result<RenderedExact, Refused> {
     totals_after_kept(&self.kept, log, before, grown)
   }
 
@@ -1830,13 +1934,44 @@ impl HgIndex {
     Ok(())
   }
 
-  /// Encodes one sized row's fixed-size stack key and payload without heap allocation.
+  /// Encodes one legacy 12-byte span-only sized row's fixed-size stack key and payload.
   pub(crate) fn sized_row_bytes(
     number: u32,
     rev: u32,
     span: ChunkSpan,
   ) -> ([u8; SIZED_KEY_BYTES], [u8; SIZED_BODY_BYTES]) {
     (sized_key_bytes(number, rev), sized_body(span))
+  }
+
+  /// Encodes one locator-bearing sized row's stack key, stack body buffer, and active body length
+  /// (`29` bytes for chunk locators, `33` bytes for raw locators).
+  pub(crate) fn sized_row_bytes_with_locator(
+    number: u32,
+    rev: u32,
+    span: ChunkSpan,
+    locator: SizedLocator,
+  ) -> (
+    [u8; SIZED_KEY_BYTES],
+    [u8; SIZED_RAW_LOCATOR_BODY_BYTES],
+    usize,
+  ) {
+    let (body, len) = sized_locator_body(span, locator);
+    (sized_key_bytes(number, rev), body, len)
+  }
+
+  /// Encodes one `b'P'` payload-table row's fixed-size stack key and 32-byte payload identity.
+  pub(crate) fn payload_row_bytes(
+    idx: u32,
+    identity: [u8; PAYLOAD_BODY_BYTES],
+  ) -> ([u8; PAYLOAD_KEY_BYTES], [u8; PAYLOAD_BODY_BYTES]) {
+    (payload_key_bytes(idx), identity)
+  }
+
+  /// Looks up the 32-byte `Payload` section identity stored under payload index `idx` (`b'P'` row).
+  pub fn payload_id(&self, store: &ContentStore, idx: u32) -> Option<[u8; PAYLOAD_BODY_BYTES]> {
+    let key = payload_key_bytes(idx);
+    let row = self.rows.get(store, &key)?;
+    row.payload().try_into().ok()
   }
 
   /// Inserts the sized `rows` of `log` (numbered `number`), with its number row where `numbered`, as one batch.
@@ -1871,9 +2006,10 @@ impl HgIndex {
   }
 
   /// What sizing `revisions` revisions over `logs` logs charges the store at most:
-  /// [`SIZED_ROW_CHARGE`] per revision, worst-case multi-table row/frame/fence overhead per log
-  /// (including [`NUMBER_PATH_COPIES`] copies of `path_bytes` for the table entry plus `first_key`
-  /// and `last_key` fence copies), and [`SIZED_RUN_OVERHEAD`] for the sealed sorted run.
+  /// [`SIZED_ROW_CHARGE`] plus worst-case [`PAYLOAD_ROW_CHARGE`] per revision, worst-case
+  /// multi-table row/frame/fence overhead per log (including [`NUMBER_PATH_COPIES`] copies of
+  /// `path_bytes` for the table entry plus `first_key` and `last_key` fence copies), and
+  /// [`SIZED_RUN_OVERHEAD`] for the sealed sorted run.
   pub fn sized_charge(revisions: u64, (logs, path_bytes): (u64, u64)) -> u64 {
     if revisions == 0 && logs == 0 {
       return 0;
@@ -1882,8 +2018,9 @@ impl HgIndex {
       .unwrap_or(u64::MAX)
       .saturating_add(to_u64(NUMBER_ROW_TABLE_OVERHEAD));
     let per_log = per_log_table.max(to_u64(NUMBER_ROW_CHARGE));
+    let per_rev = to_u64(SIZED_ROW_CHARGE).saturating_add(to_u64(PAYLOAD_ROW_CHARGE));
     revisions
-      .saturating_mul(to_u64(SIZED_ROW_CHARGE))
+      .saturating_mul(per_rev)
       .saturating_add(logs.saturating_mul(per_log))
       .saturating_add(path_bytes.saturating_mul(NUMBER_PATH_COPIES))
       .saturating_add(to_u64(SIZED_RUN_OVERHEAD))
@@ -1896,11 +2033,28 @@ impl HgIndex {
     Some(u32::from_be_bytes(row.payload().try_into().ok()?))
   }
 
-  /// The span the sized row of log `number`'s revision `rev` holds.
-  fn span_of(&self, store: &ContentStore, number: u32, rev: u32) -> Option<ChunkSpan> {
+  /// Decoded sized row of log `number`'s revision `rev` (12-byte span-only or 29-byte locator).
+  pub(crate) fn sized_entry_of(
+    &self,
+    store: &ContentStore,
+    number: u32,
+    rev: u32,
+  ) -> Option<SizedEntry> {
     let key = sized_key_bytes(number, rev);
     let row = self.rows.get(store, &key)?;
-    read_span(row.payload())
+    read_sized_entry(row.payload())
+  }
+
+  /// Decoded sized row of `log`'s revision `rev`; none where it is not sized.
+  pub fn sized_entry(&self, store: &ContentStore, log: Log<'_>, rev: u32) -> Option<SizedEntry> {
+    self.sized_entry_of(store, self.log_number(store, log)?, rev)
+  }
+
+  /// The span the sized row of log `number`'s revision `rev` holds.
+  fn span_of(&self, store: &ContentStore, number: u32, rev: u32) -> Option<ChunkSpan> {
+    self
+      .sized_entry_of(store, number, rev)
+      .map(|entry| entry.span)
   }
 
   /// `log`'s revision `rev`'s kept chunk span ([`HgIndex::keep_sized`]); none where it is not sized.
@@ -1936,22 +2090,48 @@ impl HgIndex {
     number: u32,
     from: u32,
   ) -> Option<impl Iterator<Item = Option<ChunkSpan>> + use<'s>> {
+    Some(
+      self
+        .sized_entries_from_number(store, number, from)?
+        .map(|entry| entry.map(|entry| entry.span)),
+    )
+  }
+
+  /// Decoded sized entries (`ChunkSpan` + optional [`SizedLocator`]) for log `number` from `from`
+  /// on, in one range walk of its `b'S'` rows.
+  pub(crate) fn sized_entries_from_number<'s>(
+    &'s self,
+    store: &'s ContentStore,
+    number: u32,
+    from: u32,
+  ) -> Option<impl Iterator<Item = Option<SizedEntry>> + use<'s>> {
     let start = sized_key_bytes(number, from);
     let end = sized_key_bytes(number.checked_add(1)?, 0);
     Some(
       self
         .rows
         .iter_range(store, (&start, &end))
-        .map(|row| read_span(row.payload())),
+        .map(|row| read_sized_entry(row.payload())),
     )
   }
 
   /// The files a stream of the repository sends and their bytes, where every revision appended is sized and each can
   /// be streamed as it is kept; none where one is not, which serves no stream (`1\n`, the client clones).
   pub fn rendered(&self) -> Option<Rendered> {
-    (self.kept.appended == self.kept.sized && !self.kept.unstreamable).then_some(Rendered {
+    self.rendered_exact().map(|exact| Rendered {
+      files: exact.files,
+      bytes: exact.bytes,
+    })
+  }
+
+  /// Exact stream totals including V1 and V2 per-file header byte counts, where every revision
+  /// appended is sized and streamable.
+  pub fn rendered_exact(&self) -> Option<RenderedExact> {
+    (self.kept.appended == self.kept.sized && !self.kept.unstreamable).then_some(RenderedExact {
       files: self.kept.files,
       bytes: self.kept.bytes,
+      v1_head_bytes: self.kept.v1_head_bytes,
+      v2_head_bytes: self.kept.v2_head_bytes,
     })
   }
 
@@ -2434,16 +2614,16 @@ fn to_u64(count: usize) -> u64 {
   u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// The rendered totals once `log` grows from `before` `(revisions, data)` to `grown`, computed
-/// against `kept` without mutating `kept`.
+/// The rendered totals (including exact V1 and V2 file-header byte counts) once `log` grows from
+/// `before` `(revisions, data)` to `grown`, computed against `kept` without mutating `kept`.
 fn totals_after_kept(
   kept: &KeptRendered,
   log: Log<'_>,
   before: (u32, u64),
   grown: (u32, u64),
-) -> Result<Rendered, Refused> {
-  let prev = crate::render::rendered_files(log, before);
-  let next = crate::render::rendered_files(log, grown);
+) -> Result<RenderedExact, Refused> {
+  let prev = crate::render::rendered_totals(log, before);
+  let next = crate::render::rendered_totals(log, grown);
   let files = kept
     .files
     .checked_sub(prev.files)
@@ -2452,8 +2632,21 @@ fn totals_after_kept(
     .bytes
     .checked_sub(prev.bytes)
     .and_then(|bytes| bytes.checked_add(next.bytes));
-  match (files, bytes) {
-    (Some(files), Some(bytes)) => Ok(Rendered { files, bytes }),
+  let v1_head_bytes = kept
+    .v1_head_bytes
+    .checked_sub(prev.v1_head_bytes)
+    .and_then(|head| head.checked_add(next.v1_head_bytes));
+  let v2_head_bytes = kept
+    .v2_head_bytes
+    .checked_sub(prev.v2_head_bytes)
+    .and_then(|head| head.checked_add(next.v2_head_bytes));
+  match (files, bytes, v1_head_bytes, v2_head_bytes) {
+    (Some(files), Some(bytes), Some(v1_head_bytes), Some(v2_head_bytes)) => Ok(RenderedExact {
+      files,
+      bytes,
+      v1_head_bytes,
+      v2_head_bytes,
+    }),
     _ => Err(Refused::RenderedOverflow),
   }
 }
@@ -2673,6 +2866,12 @@ fn number_key(log: Log<'_>) -> Vec<u8> {
   key
 }
 
+/// Stack key of payload index `idx`'s `b'P'` row ([`PAYLOAD_ROW`]).
+fn payload_key_bytes(idx: u32) -> [u8; PAYLOAD_KEY_BYTES] {
+  let [p0, p1, p2, p3] = idx.to_be_bytes();
+  [PAYLOAD_ROW, p0, p1, p2, p3]
+}
+
 /// Stack key of log `number`'s revision `rev`'s sized row ([`SIZED_ROW`]).
 fn sized_key_bytes(number: u32, rev: u32) -> [u8; SIZED_KEY_BYTES] {
   let [n0, n1, n2, n3] = number.to_be_bytes();
@@ -2685,7 +2884,7 @@ fn sized_key(number: u32, rev: u32) -> Vec<u8> {
   sized_key_bytes(number, rev).to_vec()
 }
 
-/// A sized row's body: the chunk's length, then its offset, little-endian.
+/// A legacy span-only sized row's body: the chunk's length, then its offset, little-endian.
 fn sized_body(span: ChunkSpan) -> [u8; SIZED_BODY_BYTES] {
   let mut body = [0; SIZED_BODY_BYTES];
   let (len, offset) = body.split_at_mut(REV_BYTES);
@@ -2694,12 +2893,81 @@ fn sized_body(span: ChunkSpan) -> [u8; SIZED_BODY_BYTES] {
   body
 }
 
-/// A sized row's span, read back; none for a body not [`SIZED_BODY_BYTES`] long.
-fn read_span(body: &[u8]) -> Option<ChunkSpan> {
-  let (len, offset) = body.split_at_checked(REV_BYTES)?;
-  Some(ChunkSpan {
-    len: u32::from_le_bytes(len.try_into().ok()?),
-    offset: u64::from_le_bytes(offset.try_into().ok()?),
+/// A 29-byte (chunk) or 33-byte (raw) locator-bearing sized row's body: `chunk_len: u32`,
+/// `log_offset: u64`, `payload_idx: u32`, `place_offset: u64`, `base_rev: u32`, `form: u8`, plus
+/// `place_len: u32` when `form == SIZED_FORM_RAW`, little-endian.
+fn sized_locator_body(
+  span: ChunkSpan,
+  locator: SizedLocator,
+) -> ([u8; SIZED_RAW_LOCATOR_BODY_BYTES], usize) {
+  let mut body = [0u8; SIZED_RAW_LOCATOR_BODY_BYTES];
+  let (span_dst, rest) = body.split_at_mut(SIZED_BODY_BYTES);
+  span_dst.copy_from_slice(&sized_body(span));
+  let (payload_dst, rest) = rest.split_at_mut(REV_BYTES);
+  payload_dst.copy_from_slice(&locator.payload_idx.to_le_bytes());
+  let (place_dst, rest) = rest.split_at_mut(LEN_BYTES);
+  place_dst.copy_from_slice(&locator.place_offset.to_le_bytes());
+  let (base_dst, rest) = rest.split_at_mut(REV_BYTES);
+  base_dst.copy_from_slice(&locator.base_rev.to_le_bytes());
+  let (form_dst, raw_len_dst) = rest.split_at_mut(1);
+  if let Some(byte) = form_dst.first_mut() {
+    *byte = if locator.chunk {
+      SIZED_FORM_CHUNK
+    } else {
+      SIZED_FORM_RAW
+    };
+  }
+  if locator.chunk {
+    (body, SIZED_LOCATOR_BODY_BYTES)
+  } else {
+    raw_len_dst.copy_from_slice(&locator.place_len.to_le_bytes());
+    (body, SIZED_RAW_LOCATOR_BODY_BYTES)
+  }
+}
+
+/// Decodes a sized (`b'S'`) row payload: 12 bytes = legacy span-only, 29 bytes = chunk locator
+/// (`form == SIZED_FORM_CHUNK`), 33 bytes = raw locator (`form == SIZED_FORM_RAW` + `place_len`);
+/// any other length or mismatched form returns `None`.
+fn read_sized_entry(body: &[u8]) -> Option<SizedEntry> {
+  if body.len() != SIZED_BODY_BYTES
+    && body.len() != SIZED_LOCATOR_BODY_BYTES
+    && body.len() != SIZED_RAW_LOCATOR_BODY_BYTES
+  {
+    return None;
+  }
+  let (len_bytes, rest) = body.split_first_chunk::<REV_BYTES>()?;
+  let (offset_bytes, rest) = rest.split_first_chunk::<LEN_BYTES>()?;
+  let span = ChunkSpan {
+    len: u32::from_le_bytes(*len_bytes),
+    offset: u64::from_le_bytes(*offset_bytes),
+  };
+  if rest.is_empty() {
+    return Some(SizedEntry {
+      span,
+      locator: None,
+    });
+  }
+  let (payload_bytes, rest) = rest.split_first_chunk::<REV_BYTES>()?;
+  let (place_bytes, rest) = rest.split_first_chunk::<LEN_BYTES>()?;
+  let (base_bytes, rest) = rest.split_first_chunk::<REV_BYTES>()?;
+  let (&form, tail) = rest.split_first()?;
+  let (place_len, chunk) = match (form, tail) {
+    (SIZED_FORM_CHUNK, []) => (span.len, true),
+    (SIZED_FORM_RAW, tail) if tail.len() == REV_BYTES => {
+      let (raw_len_bytes, _) = tail.split_first_chunk::<REV_BYTES>()?;
+      (u32::from_le_bytes(*raw_len_bytes), false)
+    }
+    _ => return None,
+  };
+  Some(SizedEntry {
+    span,
+    locator: Some(SizedLocator {
+      payload_idx: u32::from_le_bytes(*payload_bytes),
+      place_offset: u64::from_le_bytes(*place_bytes),
+      place_len,
+      base_rev: u32::from_le_bytes(*base_bytes),
+      chunk,
+    }),
   })
 }
 

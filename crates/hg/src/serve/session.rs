@@ -315,6 +315,15 @@ impl Producing {
     }
   }
 
+  /// Mathematically exact uncompressed payload byte length when known before the first byte
+  /// (`stream2` with deterministic fixed bundle2 chunking), or `None` otherwise.
+  pub fn exact_wire_len(&self) -> Option<u64> {
+    match self {
+      Producing::Bundle(answering) => answering.exact_wire_len(),
+      Producing::Revlogs(_) | Producing::Lookup(_) => None,
+    }
+  }
+
   /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
   pub fn take_decode_batch(
     &mut self,

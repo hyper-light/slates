@@ -132,6 +132,12 @@ impl SlicedFile {
     to_u64(self.bytes.len())
   }
 
+  /// Exact total `stream2` framed byte length of this entry (entry header + body bytes).
+  pub(crate) fn exact_framed_bytes(&self) -> u64 {
+    let body = self.byte_len();
+    crate::render::v2_entry_head_len(self.name, body).saturating_add(body)
+  }
+
   /// Emits one bounded slice of this entry: its header once, then body slices capped by
   /// `min(step_copy.bytes, byte_cap)` and `room.left()`.
   pub(crate) fn step(
@@ -248,6 +254,21 @@ impl StreamCaches {
   /// Total data byte count across all `[c]` cache files this plan will emit.
   pub(crate) fn byte_count(&self) -> u64 {
     self.bytes
+  }
+
+  /// Exact total `stream2` framed byte count across all planned `[c]` cache files (every entry
+  /// header plus its body bytes, including `rbc-revs-v2` when planned).
+  pub(crate) fn exact_framed_bytes(&self) -> u64 {
+    let mut total = self.small.iter().fold(0_u64, |acc, file| {
+      acc.saturating_add(file.exact_framed_bytes())
+    });
+    if let Some(rbc) = &self.rbc_revs {
+      let body = u64::from(rbc.count).saturating_mul(RBC_RECORD_BYTES);
+      total = total
+        .saturating_add(crate::render::v2_entry_head_len(RBC_REVS_V2, body))
+        .saturating_add(body);
+    }
+    total
   }
 
   /// Whether no `[c]` cache bytes remain to emit.

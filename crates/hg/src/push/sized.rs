@@ -28,13 +28,29 @@ use slates_vcs::{ContentRefused, ContentStore, IndexRefused, NewRow, TableRefuse
 use super::intake::{CHANGELOG_PATH, KeptText, MANIFEST_PATH};
 use crate::Node;
 use crate::index::{
-  BeginSizedLog, ChunkSpan, ExistingSizedScan, HgIndex, KeptSnapshot, Log, Placed, PlannedSizedLog,
-  REV_BYTES, Refused, SIZED_BODY_BYTES, SIZED_KEY_BYTES, ToSize, chunk_len_of,
+  BeginSizedLog, ChunkSpan, ExistingSizedScan, HgIndex, KeptSnapshot, Log, NONE,
+  PAYLOAD_BODY_BYTES, PAYLOAD_KEY_BYTES, PayloadId, Placed, PlannedSizedLog, REV_BYTES, Refused,
+  SIZED_BODY_BYTES, SIZED_KEY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES, SizedLocator, ToSize,
+  chunk_len_of,
 };
 
 /// Derived: binary halving so each adaptive clock batch targets half the remaining quantum,
 /// converging in O(log N) clock calls without overshooting the turn deadline (A-970).
 const QUANTUM_HALF_DIVISOR: u128 = 2;
+
+/// Stored payload locator of a landed revision persisted into 29-byte (chunk) or 33-byte (raw)
+/// `b'S'` rows (LR-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandedPlace {
+  /// BLAKE3 identity of the landed `Payload` section.
+  pub payload_id: [u8; 32],
+  /// Byte offset of this revision's stored slice within the `Payload` section.
+  pub place_offset: u64,
+  /// Byte length of this revision's stored slice within the `Payload` section.
+  pub place_len: u32,
+  /// Whether the stored bytes are already a revlog chunk (`true`) or raw (`false`).
+  pub chunk: bool,
+}
 
 /// A kept revision's length as a stream sends its chunk, with what its changelog's streamability is judged by: its log
 /// (its path, or [`CHANGELOG_PATH`] or [`MANIFEST_PATH`]), its node, its text's identity, and its delta's base's.
@@ -50,6 +66,8 @@ pub struct Landed {
   pub identity: [u8; 32],
   /// The identity of the text its delta rests on; none for a whole.
   pub base: Option<[u8; 32]>,
+  /// Stored chunk locator when landed in a chunked segment (`None` for raw/unsegmented sizing).
+  pub place: Option<LandedPlace>,
 }
 
 /// What [`keep`] or [`SizedStager`] kept: the revisions newly sized, and the logs it left unsized (an earlier revision
@@ -71,12 +89,17 @@ pub enum SizeStep {
   Done(Kept),
 }
 
-/// `texts`, held as chunks at `places` (one a text, in order: a segment's, made as it landed), each sized by its chunk's
-/// length; refused [`Refused::Unsizable`] where the places are not one a text.
+/// `texts`, held as chunks at `places` (one a text, in order: a segment's, made as it landed) in
+/// the landed payload identified by `payload_id`, each sized by its chunk's length and carrying its
+/// stored chunk locator; refused [`Refused::Unsizable`] where the places are not one a text.
 ///
 /// # Errors
 /// [`Refused::Unsizable`].
-pub fn chunked(texts: &[KeptText], places: &[Range<u64>]) -> Result<Vec<Landed>, Refused> {
+pub fn chunked(
+  texts: &[KeptText],
+  places: &[Range<u64>],
+  payload_id: [u8; 32],
+) -> Result<Vec<Landed>, Refused> {
   if texts.len() != places.len() {
     return Err(Refused::Unsizable { rev: 0 });
   }
@@ -85,35 +108,78 @@ pub fn chunked(texts: &[KeptText], places: &[Range<u64>]) -> Result<Vec<Landed>,
     .zip(places)
     .map(|(kept, place)| {
       let len = place.end.saturating_sub(place.start);
-      chunk_len_of(Placed::Chunk(len), 0).map(|len| landed(kept, len))
+      chunk_len_of(Placed::Chunk(len), 0).map(|chunk_len| {
+        let located = LandedPlace {
+          payload_id,
+          place_offset: place.start,
+          place_len: chunk_len,
+          chunk: true,
+        };
+        landed(kept, chunk_len, Some(located))
+      })
     })
     .collect()
 }
 
-/// `texts`, each delta in `payload` (the changegroup as it arrived) sized as a stream compresses it, once.
+/// `texts`, each delta in `payload` (the changegroup as it arrived) sized as a stream compresses
+/// it, once, without a persisted payload locator (legacy/fallback callers).
 ///
 /// # Errors
 /// [`Refused::Unsizable`] where a place is past the payload or the compressor refuses.
 pub fn raw(texts: &[KeptText], payload: &[u8]) -> Result<Vec<Landed>, Refused> {
+  raw_with_locator(texts, payload, None)
+}
+
+/// Like [`raw`], attaching each revision's raw slice locator inside `payload_id` (`chunk: false`,
+/// 33-byte `b'S'` row) so small unsegmented incremental pushes (`push_inc`) also resolve directly
+/// from `HgIndex` with zero `Want::Rows` (LR-1).
+///
+/// # Errors
+/// [`Refused::Unsizable`] where a place is past the payload, exceeds `u32::MAX`, or the compressor
+/// refuses.
+pub fn raw_located(
+  texts: &[KeptText],
+  payload: &[u8],
+  payload_id: [u8; 32],
+) -> Result<Vec<Landed>, Refused> {
+  raw_with_locator(texts, payload, Some(payload_id))
+}
+
+/// Shared implementation of [`raw`] and [`raw_located`].
+fn raw_with_locator(
+  texts: &[KeptText],
+  payload: &[u8],
+  payload_id: Option<[u8; 32]>,
+) -> Result<Vec<Landed>, Refused> {
   texts
     .iter()
     .map(|kept| {
       let from = usize::try_from(kept.place.start).map_err(|_| Refused::Unsizable { rev: 0 })?;
       let to = usize::try_from(kept.place.end).map_err(|_| Refused::Unsizable { rev: 0 })?;
       let delta = payload.get(from..to).ok_or(Refused::Unsizable { rev: 0 })?;
-      chunk_len_of(Placed::Raw(delta), 0).map(|len| landed(kept, len))
+      let place = match payload_id {
+        Some(payload_id) => Some(LandedPlace {
+          payload_id,
+          place_offset: kept.place.start,
+          place_len: u32::try_from(delta.len()).map_err(|_| Refused::Unsizable { rev: 0 })?,
+          chunk: false,
+        }),
+        None => None,
+      };
+      chunk_len_of(Placed::Raw(delta), 0).map(|len| landed(kept, len, place))
     })
     .collect()
 }
 
-/// `kept`'s length `len`, as [`Landed`].
-fn landed(kept: &KeptText, len: u32) -> Landed {
+/// `kept`'s length `len` and optional stored chunk locator, as [`Landed`].
+fn landed(kept: &KeptText, len: u32, place: Option<LandedPlace>) -> Landed {
   Landed {
     path: kept.path.clone(),
     node: kept.node,
     len,
     identity: kept.identity,
     base: kept.base,
+    place,
   }
 }
 
@@ -150,55 +216,46 @@ pub fn keep(
   }
 }
 
-/// Changelog revision metadata retained during grouping to evaluate `changelog_streamable`.
+/// Per-revision metadata retained during grouping for streamability validation and `SizedLocator`
+/// base-revision resolution across changelog, manifest, and file logs.
 #[derive(Clone, Copy, Debug)]
-struct ChangelogRev {
+struct GroupedRev {
   rev: u32,
   len: u32,
   identity: [u8; 32],
   base: Option<[u8; 32]>,
+  place: Option<LandedPlace>,
 }
 
 /// Compact per-log grouped revisions collected during `Step::Grouping`.
-#[derive(Debug)]
-enum GroupedLog {
-  /// Changelog revisions need `identity` and `base` for streamability validation.
-  Changelog(Vec<ChangelogRev>),
-  /// Manifest and file revisions need only `(rev, len)`.
-  Other(Vec<(u32, u32)>),
+#[derive(Debug, Default)]
+struct GroupedLog {
+  items: Vec<GroupedRev>,
 }
 
 impl GroupedLog {
-  /// Creates an empty bucket matching `path`.
-  fn for_path(path: &[u8]) -> Self {
-    if path == CHANGELOG_PATH {
-      Self::Changelog(Vec::new())
-    } else {
-      Self::Other(Vec::new())
-    }
-  }
-
   /// Appends one resolved `(rev, revision)` entry into this bucket.
   fn push(&mut self, rev: u32, revision: &Landed) {
-    match self {
-      Self::Changelog(items) => items.push(ChangelogRev {
-        rev,
-        len: revision.len,
-        identity: revision.identity,
-        base: revision.base,
-      }),
-      Self::Other(items) => items.push((rev, revision.len)),
-    }
+    self.items.push(GroupedRev {
+      rev,
+      len: revision.len,
+      identity: revision.identity,
+      base: revision.base,
+      place: revision.place,
+    });
   }
 
   /// Appends all entries from `other` into `self` when a path reappears non-contiguously.
-  fn append(&mut self, other: Self) {
-    match (self, other) {
-      (Self::Changelog(dst), Self::Changelog(mut src)) => dst.append(&mut src),
-      (Self::Other(dst), Self::Other(mut src)) => dst.append(&mut src),
-      _ => {}
-    }
+  fn append(&mut self, mut other: Self) {
+    self.items.append(&mut other.items);
   }
+}
+
+/// Pre-assigned locator facts before allocating a deduplicated `b'P'` payload index.
+#[derive(Clone, Copy, Debug)]
+struct PendingLocator {
+  place: LandedPlace,
+  base_rev: u32,
 }
 
 /// Validated fresh sized rows for one log, ready to stream in ascending `(number, rev)` order.
@@ -210,8 +267,8 @@ struct PlannedLog {
   fresh_from: u32,
   /// Cumulative chunk byte offset at `fresh_from`.
   fresh_start_offset: u64,
-  /// Chunk lengths for `fresh_from .. fresh_from + fresh_lengths.len()`.
-  fresh_lengths: Vec<u32>,
+  /// Fresh `(chunk_len, optional SizedLocator)` pairs for `fresh_from ..`.
+  fresh_revs: Vec<(u32, Option<SizedLocator>)>,
 }
 
 /// Adaptive per-turn clock pacer (matching `slates-git` `staging::TurnPace`, A-970): starts at
@@ -382,6 +439,8 @@ fn check_pre_flush(
 struct ActiveLogScan {
   path: Vec<u8>,
   lengths: Vec<u32>,
+  pending_locators: Vec<Option<PendingLocator>>,
+  last_manifest: Option<(u32, PayloadId)>,
   scan: ExistingSizedScan,
 }
 
@@ -390,12 +449,15 @@ struct ActiveLogScan {
 struct PlanningState {
   remaining: VecDeque<(Vec<u8>, GroupedLog)>,
   active_scan: Option<ActiveLogScan>,
+  payload_map: BTreeMap<PayloadId, u32>,
+  p_rows: Vec<(u32, PayloadId)>,
   planned: Vec<PlannedLog>,
   x_rows: Vec<(Vec<u8>, u32)>,
   next_kept: KeptSnapshot,
   kept: Kept,
   any_sized: bool,
-  fresh_s_rows: u64,
+  fresh_s_plain: u64,
+  fresh_s_locator: u64,
 }
 
 /// Exact `ContentStore` tail charge for a zero-content row, matching `Index::tail_cost`
@@ -524,6 +586,20 @@ impl SizedTarget {
   }
 }
 
+/// Streaming state for Pass 0 (`b'P'` payload-table rows in ascending `payload_idx` order).
+#[derive(Debug)]
+struct PayloadRowsState {
+  p_rows: Vec<(u32, PayloadId)>,
+  at: usize,
+  planned: Vec<PlannedLog>,
+  s_order: Vec<usize>,
+  x_rows: Vec<(Vec<u8>, u32)>,
+  target: SizedTarget,
+  next_kept: KeptSnapshot,
+  kept: Kept,
+  any_sized: bool,
+}
+
 /// Streaming state for Pass 1 (`b'S'` sized rows in ascending `(number, rev)` order).
 #[derive(Debug)]
 struct SizedRowsState {
@@ -573,6 +649,8 @@ enum Step {
   },
   /// Validating each grouped log in canonical path order and accumulating `KeptRendered` totals.
   Planning(PlanningState),
+  /// Pass 0: streaming fresh `b'P'` payload-table rows in ascending `payload_idx` order into `target`.
+  PayloadRows(PayloadRowsState),
   /// Pass 1: streaming fresh `b'S'` rows in ascending `(number, rev)` order into `target`.
   SizedRows(SizedRowsState),
   /// Pass 2: streaming fresh `b'X'` log-number rows in ascending key order into `target`.
@@ -640,6 +718,7 @@ impl SizedStager {
   #[cfg(test)]
   pub(crate) fn flushed_tables(&self) -> u64 {
     match &self.step {
+      Step::PayloadRows(state) => state.target.flushed_tables(),
       Step::SizedRows(state) => state.target.flushed_tables(),
       Step::NumberRows(state) => state.target.flushed_tables(),
       Step::Sealing(state) => state.target.flushed_tables(),
@@ -711,6 +790,7 @@ impl SizedStager {
   ) -> Result<(), IndexRefused> {
     self.room_needed = 0;
     match core::mem::replace(&mut self.step, Step::Ended(refused)) {
+      Step::PayloadRows(state) => state.target.abort(store),
       Step::SizedRows(state) => state.target.abort(store),
       Step::NumberRows(state) => state.target.abort(store),
       Step::Sealing(state) => state.target.abort(store),
@@ -729,6 +809,7 @@ impl SizedStager {
     match &mut self.step {
       Step::Grouping { .. } => self.step_grouping(index, store, landed, stride),
       Step::Planning(_) => self.step_planning(index, store, stride),
+      Step::PayloadRows(_) => self.step_payload_rows(store, (stride, allow_flush)),
       Step::SizedRows(_) => self.step_sized_rows(store, (stride, allow_flush)),
       Step::NumberRows(_) => self.step_number_rows(store, (stride, allow_flush)),
       Step::Sealing(_) => self.step_sealing(index, store, allow_flush),
@@ -780,12 +861,15 @@ impl SizedStager {
     self.step = Step::Planning(PlanningState {
       remaining,
       active_scan: None,
+      payload_map: BTreeMap::new(),
+      p_rows: Vec::new(),
       planned: Vec::new(),
       x_rows: Vec::new(),
       next_kept: index.kept_snapshot(),
       kept: Kept::default(),
       any_sized: false,
-      fresh_s_rows: 0,
+      fresh_s_plain: 0,
+      fresh_s_locator: 0,
     });
     Ok(BatchOutcome::GroupingDone)
   }
@@ -826,6 +910,43 @@ impl SizedStager {
       self.room_needed = 0;
       return Ok(BatchOutcome::Ended);
     }
+    Ok(BatchOutcome::Transitioned)
+  }
+
+  /// Streams up to `stride` fresh `b'P'` payload-table rows in ascending `payload_idx` order.
+  fn step_payload_rows(
+    &mut self,
+    store: &mut ContentStore,
+    (stride, allow_flush): (usize, bool),
+  ) -> Result<BatchOutcome, Refused> {
+    let Step::PayloadRows(state) = &mut self.step else {
+      return Ok(BatchOutcome::Ended);
+    };
+    let mut ran = 0_usize;
+    while ran < stride {
+      let Some(&(idx, identity)) = state.p_rows.get(state.at) else {
+        break;
+      };
+      let (key, body) = HgIndex::payload_row_bytes(idx, identity);
+      match push_target_row(&mut state.target, store, (&key, &body), (ran, allow_flush))? {
+        RowStep::Pushed => {
+          state.at = state.at.saturating_add(1);
+          ran = ran.saturating_add(1);
+        }
+        RowStep::Flushed => {
+          state.at = state.at.saturating_add(1);
+          return Ok(BatchOutcome::Flushed(ran.saturating_add(1)));
+        }
+        RowStep::Stop(stop) => return Ok(stop),
+      }
+    }
+    if state.at < state.p_rows.len() {
+      return Ok(BatchOutcome::Worked(ran));
+    }
+    let Step::PayloadRows(done) = core::mem::replace(&mut self.step, Step::Ended(None)) else {
+      return Ok(BatchOutcome::Ended);
+    };
+    self.step = next_after_payloads(done);
     Ok(BatchOutcome::Transitioned)
   }
 
@@ -1002,6 +1123,40 @@ fn push_target_row(
   }
 }
 
+/// Transitions out of `Step::PayloadRows` into `SizedRows`, `NumberRows`, or `Sealing`.
+fn next_after_payloads(done: PayloadRowsState) -> Step {
+  if !done.s_order.is_empty() {
+    return Step::SizedRows(SizedRowsState {
+      planned: done.planned,
+      s_order: done.s_order,
+      log_at: 0,
+      rev_at: 0,
+      offset: 0,
+      x_rows: done.x_rows,
+      target: done.target,
+      next_kept: done.next_kept,
+      kept: done.kept,
+      any_sized: done.any_sized,
+    });
+  }
+  if !done.x_rows.is_empty() {
+    return Step::NumberRows(NumberRowsState {
+      x_rows: done.x_rows,
+      at: 0,
+      target: done.target,
+      next_kept: done.next_kept,
+      kept: done.kept,
+      any_sized: done.any_sized,
+    });
+  }
+  Step::Sealing(SealingState {
+    target: done.target,
+    next_kept: done.next_kept,
+    kept: done.kept,
+    any_sized: done.any_sized,
+  })
+}
+
 /// Pushes the next `b'S'` row in `state`, advancing `(log_at, rev_at, offset)` only after
 /// writing succeeds so pre-flush yields or refusals never skip or duplicate a row.
 fn push_next_sized_row(
@@ -1015,7 +1170,7 @@ fn push_next_sized_row(
   let Some(log) = state.planned.get(idx) else {
     return Ok(None);
   };
-  let Some(&len) = log.fresh_lengths.get(state.rev_at) else {
+  let Some(&(len, locator)) = log.fresh_revs.get(state.rev_at) else {
     state.log_at = state.log_at.saturating_add(1);
     state.rev_at = 0;
     return push_next_sized_row(store, state, (ran, allow_flush));
@@ -1025,21 +1180,28 @@ fn push_next_sized_row(
   }
   let rev_offset = u32::try_from(state.rev_at).map_err(|_| Refused::LogFull)?;
   let rev = log.fresh_from.saturating_add(rev_offset);
-  let (key, body) = HgIndex::sized_row_bytes(
-    log.number,
-    rev,
-    ChunkSpan {
-      offset: state.offset,
-      len,
-    },
-  );
-  let step = push_target_row(&mut state.target, store, (&key, &body), (ran, allow_flush))?;
+  let span = ChunkSpan {
+    offset: state.offset,
+    len,
+  };
+  let step = match locator {
+    Some(locator) => {
+      let (key, body, body_len) =
+        HgIndex::sized_row_bytes_with_locator(log.number, rev, span, locator);
+      let slice = body.get(..body_len).unwrap_or(&body);
+      push_target_row(&mut state.target, store, (&key, slice), (ran, allow_flush))?
+    }
+    None => {
+      let (key, body) = HgIndex::sized_row_bytes(log.number, rev, span);
+      push_target_row(&mut state.target, store, (&key, &body), (ran, allow_flush))?
+    }
+  };
   if matches!(step, RowStep::Stop(_)) {
     return Ok(Some(step));
   }
   state.offset = state.offset.saturating_add(u64::from(len));
   state.rev_at = state.rev_at.saturating_add(1);
-  if state.rev_at >= log.fresh_lengths.len() {
+  if state.rev_at >= log.fresh_revs.len() {
     state.log_at = state.log_at.saturating_add(1);
     state.rev_at = 0;
   }
@@ -1068,7 +1230,7 @@ fn push_grouped(
       *unique_logs = unique_logs.saturating_add(1);
       *path_bytes =
         path_bytes.saturating_add(u64::try_from(revision.path.len()).unwrap_or(u64::MAX));
-      GroupedLog::for_path(&revision.path)
+      GroupedLog::default()
     }
   };
   group.push(rev, revision);
@@ -1091,27 +1253,68 @@ fn flush_active_group(
   }
 }
 
-/// Records one finalized [`PlannedSizedLog`] into `state`.
-fn record_planned_log(state: &mut PlanningState, planned: PlannedSizedLog, lengths: &[u32]) {
+/// Deduplicates `payload_id` inside `state`, assigning a monotonic `b'P'` index on first sight.
+fn intern_payload(state: &mut PlanningState, payload_id: [u8; 32]) -> Result<u32, Refused> {
+  if let Some(&idx) = state.payload_map.get(&payload_id) {
+    return Ok(idx);
+  }
+  let idx = state.next_kept.alloc_payload()?;
+  state.payload_map.insert(payload_id, idx);
+  state.p_rows.push((idx, payload_id));
+  Ok(idx)
+}
+
+/// Records one finalized [`PlannedSizedLog`] into `state`, interning `b'P'` payload indices only
+/// for fresh revisions that carry a [`PendingLocator`].
+fn record_planned_log(
+  state: &mut PlanningState,
+  planned: PlannedSizedLog,
+  (lengths, pending_locators): (&[u32], &[Option<PendingLocator>]),
+  last_manifest: Option<(u32, PayloadId)>,
+) -> Result<(), Refused> {
   state.any_sized = true;
   state.kept.sized = state.kept.sized.saturating_add(planned.new);
+  if let Some((rev, id)) = last_manifest {
+    state.next_kept.set_last_manifest_text(rev, id);
+  }
   if let Some(key) = planned.number_key {
     state.x_rows.push((key, planned.number));
   }
-  let fresh_lengths = lengths
-    .get(planned.fresh_skip..)
-    .unwrap_or_default()
-    .to_vec();
-  if !fresh_lengths.is_empty() {
-    let count = u64::try_from(fresh_lengths.len()).unwrap_or(u64::MAX);
-    state.fresh_s_rows = state.fresh_s_rows.saturating_add(count);
-    state.planned.push(PlannedLog {
-      number: planned.number,
-      fresh_from: planned.fresh_from,
-      fresh_start_offset: planned.fresh_start_offset,
-      fresh_lengths,
-    });
+  let fresh_lengths = lengths.get(planned.fresh_skip..).unwrap_or_default();
+  if fresh_lengths.is_empty() {
+    return Ok(());
   }
+  let fresh_pending = pending_locators
+    .get(planned.fresh_skip..)
+    .unwrap_or_default();
+  let mut fresh_revs = Vec::with_capacity(fresh_lengths.len());
+  for (&len, pending) in fresh_lengths.iter().zip(fresh_pending) {
+    let locator = match pending {
+      Some(pending) => {
+        let payload_idx = intern_payload(state, pending.place.payload_id)?;
+        state.fresh_s_locator = state.fresh_s_locator.saturating_add(1);
+        Some(SizedLocator {
+          payload_idx,
+          place_offset: pending.place.place_offset,
+          place_len: pending.place.place_len,
+          base_rev: pending.base_rev,
+          chunk: pending.place.chunk,
+        })
+      }
+      None => {
+        state.fresh_s_plain = state.fresh_s_plain.saturating_add(1);
+        None
+      }
+    };
+    fresh_revs.push((len, locator));
+  }
+  state.planned.push(PlannedLog {
+    number: planned.number,
+    fresh_from: planned.fresh_from,
+    fresh_start_offset: planned.fresh_start_offset,
+    fresh_revs,
+  });
+  Ok(())
 }
 
 /// Begins planning one grouped log in canonical path order, committing brand-new logs immediately
@@ -1121,24 +1324,22 @@ fn start_plan_log(
   store: &ContentStore,
   state: &mut PlanningState,
   path: Vec<u8>,
-  grouped: GroupedLog,
+  mut grouped: GroupedLog,
 ) -> Result<(), Refused> {
   let log = log_of(&path);
-  let (from, lengths, streamable) = match grouped {
-    GroupedLog::Changelog(mut items) => {
-      let Some((from, lengths)) = sort_and_check_changelog(&mut items)? else {
-        return Ok(());
-      };
-      let streamable = changelog_streamable(index, store, (from, &items));
-      (from, lengths, streamable)
-    }
-    GroupedLog::Other(mut items) => {
-      let Some((from, lengths)) = sort_and_check_other(&mut items)? else {
-        return Ok(());
-      };
-      (from, lengths, true)
-    }
+  let Some((from, lengths)) = sort_and_check_revs(&mut grouped.items)? else {
+    return Ok(());
   };
+  let streamable = if log == Log::Changelog {
+    changelog_streamable(index, store, (from, &grouped.items))
+  } else {
+    true
+  };
+  let pending_locators =
+    resolve_pending_locators(index, store, &state.next_kept, (log, from, &grouped.items));
+  let last_manifest = (log == Log::Manifest)
+    .then(|| grouped.items.last().map(|item| (item.rev, item.identity)))
+    .flatten();
   match index.begin_sized_log(
     store,
     &mut state.next_kept,
@@ -1152,11 +1353,15 @@ fn start_plan_log(
     BeginSizedLog::Unsized => {
       state.kept.unsized_logs = state.kept.unsized_logs.saturating_add(1);
     }
-    BeginSizedLog::Fresh(planned) => record_planned_log(state, planned, &lengths),
+    BeginSizedLog::Fresh(planned) => {
+      record_planned_log(state, planned, (&lengths, &pending_locators), last_manifest)?;
+    }
     BeginSizedLog::Existing(scan) => {
       state.active_scan = Some(ActiveLogScan {
         path,
         lengths,
+        pending_locators,
+        last_manifest,
         scan,
       });
     }
@@ -1184,18 +1389,46 @@ fn advance_active_scan(
   };
   let log = log_of(&done.path);
   let planned = HgIndex::finish_existing_sized_log(&mut state.next_kept, log, done.scan)?;
-  record_planned_log(state, planned, &done.lengths);
+  record_planned_log(
+    state,
+    planned,
+    (&done.lengths, &done.pending_locators),
+    done.last_manifest,
+  )?;
   Ok(scanned.max(1))
 }
 
-/// Exact encoded table byte length of `fresh_s_rows` `b'S'` rows plus `x_rows` `b'X'` rows and
-/// one table frame, matching `Index::seal_due`'s window check (`slates_vcs::table`).
-fn batch_table_bytes(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> usize {
-  let s_row = body_len(0, SIZED_BODY_BYTES)
+/// Exact encoded table byte length of `p_rows`, `b'S'` rows (12B plain + 29B locator), and `x_rows`
+/// plus one table frame, matching `Index::seal_due`'s window check (`slates_vcs::table`).
+fn batch_table_bytes(
+  (p_count, fresh_plain, fresh_locator): (u64, u64, u64),
+  x_rows: &[(Vec<u8>, u32)],
+) -> usize {
+  let p_row = body_len(0, PAYLOAD_BODY_BYTES)
+    .and_then(|body| row_len(PAYLOAD_KEY_BYTES, body))
+    .unwrap_or(usize::MAX);
+  let s_plain = body_len(0, SIZED_BODY_BYTES)
     .and_then(|body| row_len(SIZED_KEY_BYTES, body))
     .unwrap_or(usize::MAX);
-  let s_count = usize::try_from(fresh_s_rows).unwrap_or(usize::MAX);
-  let mut total = TABLE_FRAME_BYTES.saturating_add(s_count.saturating_mul(s_row));
+  let s_loc = body_len(0, SIZED_RAW_LOCATOR_BODY_BYTES)
+    .and_then(|body| row_len(SIZED_KEY_BYTES, body))
+    .unwrap_or(usize::MAX);
+  let mut total = TABLE_FRAME_BYTES
+    .saturating_add(
+      usize::try_from(p_count)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(p_row),
+    )
+    .saturating_add(
+      usize::try_from(fresh_plain)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(s_plain),
+    )
+    .saturating_add(
+      usize::try_from(fresh_locator)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(s_loc),
+    );
   for (key, _) in x_rows {
     let x_row = body_len(0, REV_BYTES)
       .and_then(|body| row_len(key.len(), body))
@@ -1205,11 +1438,19 @@ fn batch_table_bytes(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> usize {
   total
 }
 
-/// Exact total in-memory tail budget charge for `fresh_s_rows` `b'S'` rows and `x_rows` `b'X'`
-/// rows, matching `Index::tail_cost` byte-for-byte before entering [`SizedTarget::Tail`].
-fn batch_tail_charge(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> Option<u64> {
-  let s_charge = row_tail_charge(SIZED_KEY_BYTES, SIZED_BODY_BYTES)?;
-  let mut need = fresh_s_rows.checked_mul(s_charge)?;
+/// Exact total in-memory tail budget charge for `p_rows`, `b'S'` rows, and `x_rows`, matching
+/// `Index::tail_cost` byte-for-byte before entering [`SizedTarget::Tail`].
+fn batch_tail_charge(
+  (p_count, fresh_plain, fresh_locator): (u64, u64, u64),
+  x_rows: &[(Vec<u8>, u32)],
+) -> Option<u64> {
+  let p_charge = row_tail_charge(PAYLOAD_KEY_BYTES, PAYLOAD_BODY_BYTES)?;
+  let s_plain = row_tail_charge(SIZED_KEY_BYTES, SIZED_BODY_BYTES)?;
+  let s_loc = row_tail_charge(SIZED_KEY_BYTES, SIZED_RAW_LOCATOR_BODY_BYTES)?;
+  let mut need = p_count
+    .checked_mul(p_charge)?
+    .checked_add(fresh_plain.checked_mul(s_plain)?)?
+    .checked_add(fresh_locator.checked_mul(s_loc)?)?;
   for (key, _) in x_rows {
     let x_charge = row_tail_charge(key.len(), REV_BYTES)?;
     need = need.checked_add(x_charge)?;
@@ -1221,17 +1462,17 @@ fn batch_tail_charge(fresh_s_rows: u64, x_rows: &[(Vec<u8>, u32)]) -> Option<u64
 /// runs), or validates tail budget atomically and chooses [`SizedTarget::Tail`] otherwise.
 fn choose_target(
   store: &ContentStore,
-  fresh_s_rows: u64,
+  row_counts: (u64, u64, u64),
   x_rows: &[(Vec<u8>, u32)],
   expected_rows: u64,
 ) -> Result<SizedTarget, Refused> {
-  if batch_table_bytes(fresh_s_rows, x_rows) > store.window() {
+  if batch_table_bytes(row_counts, x_rows) > store.window() {
     return Ok(SizedTarget::Sorted(Box::new(SortedRunBuilder::new(
       expected_rows,
     ))));
   }
   let need =
-    batch_tail_charge(fresh_s_rows, x_rows).ok_or(IndexRefused::Table(TableRefused::TooLarge))?;
+    batch_tail_charge(row_counts, x_rows).ok_or(IndexRefused::Table(TableRefused::TooLarge))?;
   let room = store.room();
   if need > room {
     return Err(IndexRefused::Content(ContentRefused::OverBudget { need, room }).into());
@@ -1239,42 +1480,46 @@ fn choose_target(
   Ok(SizedTarget::Tail(TailBatch::with_capacity(expected_rows)))
 }
 
-/// Transitions out of `Step::Planning`: orders `b'S'` logs by `number` ascending and `b'X'` rows
-/// by encoded key ascending, selecting [`SizedTarget::Sorted`] for multi-table batches or
-/// [`SizedTarget::Tail`] for single-window batches.
+/// Transitions out of `Step::Planning`: orders `b'P'` rows by ascending `payload_idx`, `b'S'` logs
+/// by ascending `number`, and `b'X'` rows by ascending encoded key (`'P' < 'S' < 'X'`).
 fn finish_planning(
   index: &mut HgIndex,
   store: &mut ContentStore,
   mut state: PlanningState,
 ) -> Result<Step, Refused> {
+  let p_count = u64::try_from(state.p_rows.len()).unwrap_or(u64::MAX);
   let x_count = u64::try_from(state.x_rows.len()).unwrap_or(u64::MAX);
-  let expected_rows = state.fresh_s_rows.saturating_add(x_count);
+  let s_count = state.fresh_s_plain.saturating_add(state.fresh_s_locator);
+  let expected_rows = p_count.saturating_add(s_count).saturating_add(x_count);
   if expected_rows == 0 {
     index.insert_sized_tail_batch(store, &[], state.next_kept, state.any_sized)?;
     return Ok(Step::Done(state.kept));
   }
-  let target = choose_target(store, state.fresh_s_rows, &state.x_rows, expected_rows)?;
+  let counts = (p_count, state.fresh_s_plain, state.fresh_s_locator);
+  let target = choose_target(store, counts, &state.x_rows, expected_rows)?;
   let mut s_order: Vec<usize> = (0..state.planned.len()).collect();
   s_order.sort_unstable_by_key(|&idx| state.planned.get(idx).map_or(u32::MAX, |log| log.number));
   state
     .x_rows
     .sort_unstable_by(|left, right| left.0.cmp(&right.0));
-  if s_order.is_empty() {
-    return Ok(Step::NumberRows(NumberRowsState {
-      x_rows: state.x_rows,
+  if !state.p_rows.is_empty() {
+    return Ok(Step::PayloadRows(PayloadRowsState {
+      p_rows: state.p_rows,
       at: 0,
+      planned: state.planned,
+      s_order,
+      x_rows: state.x_rows,
       target,
       next_kept: state.next_kept,
       kept: state.kept,
       any_sized: state.any_sized,
     }));
   }
-  Ok(Step::SizedRows(SizedRowsState {
+  Ok(next_after_payloads(PayloadRowsState {
+    p_rows: Vec::new(),
+    at: 0,
     planned: state.planned,
     s_order,
-    log_at: 0,
-    rev_at: 0,
-    offset: 0,
     x_rows: state.x_rows,
     target,
     next_kept: state.next_kept,
@@ -1283,10 +1528,8 @@ fn finish_planning(
   }))
 }
 
-/// Sorts changelog revisions by number, checks contiguity from `from`, and extracts their lengths.
-fn sort_and_check_changelog(
-  items: &mut [ChangelogRev],
-) -> Result<Option<(u32, Vec<u32>)>, Refused> {
+/// Sorts grouped revisions by number, checks contiguity from `from`, and extracts their lengths.
+fn sort_and_check_revs(items: &mut [GroupedRev]) -> Result<Option<(u32, Vec<u32>)>, Refused> {
   items.sort_by_key(|item| item.rev);
   let Some(first) = items.first() else {
     return Ok(None);
@@ -1302,34 +1545,121 @@ fn sort_and_check_changelog(
   Ok(Some((from, lengths)))
 }
 
-/// Sorts manifest or file revisions by number, checks contiguity from `from`, and extracts lengths.
-fn sort_and_check_other(items: &mut [(u32, u32)]) -> Result<Option<(u32, Vec<u32>)>, Refused> {
-  items.sort_by_key(|(rev, _)| *rev);
-  let Some(&(from, _)) = items.first() else {
-    return Ok(None);
-  };
-  let mut lengths = Vec::with_capacity(items.len());
-  for (at, &(rev, len)) in (from..).zip(items.iter()) {
-    if at != rev {
-      return Err(Refused::SizedOutOfOrder { rev });
-    }
-    lengths.push(len);
+/// Full-text BLAKE3 identity of existing revision `cand` in `log` when determinable without disk
+/// reads (always O(1) for changelog, non-metadata file revisions, whole manifests, and the cached
+/// latest manifest text; falls back to resident `revision_text` otherwise).
+fn existing_text_identity(
+  index: &HgIndex,
+  store: &ContentStore,
+  kept: &KeptSnapshot,
+  log: Log<'_>,
+  cand: u32,
+) -> Option<[u8; 32]> {
+  if log == Log::Changelog {
+    return index.changeset(store, cand).map(|row| row.text.0);
   }
-  Ok(Some((from, lengths)))
+  if log == Log::Manifest
+    && let Some((last_rev, last_id)) = kept.last_manifest_text()
+    && cand == last_rev
+  {
+    return Some(last_id);
+  }
+  let row = index.revision(store, log, cand)?;
+  if row.base == NONE && row.block.is_none() {
+    return Some(row.bytes.0);
+  }
+  index
+    .revision_text(store, log, cand)
+    .map(|text| *blake3::hash(&text).as_bytes())
+}
+
+/// Shape: three prior revision candidates (`rev - 1`, `p1`, `p2`) probed on incremental pushes.
+const PRIOR_CANDIDATE_COUNT: usize = 3;
+
+/// Candidate prior revisions `[rev - 1, p1, p2]` strictly below `rev` to probe on incremental pushes.
+fn prior_base_candidates(
+  index: &HgIndex,
+  store: &ContentStore,
+  log: Log<'_>,
+  rev: u32,
+) -> [u32; PRIOR_CANDIDATE_COUNT] {
+  let prev = rev.checked_sub(1).unwrap_or(NONE);
+  if log == Log::Changelog {
+    return [prev, NONE, NONE];
+  }
+  let (p1, p2) = index
+    .revision(store, log, rev)
+    .map_or((NONE, NONE), |row| (row.p1, row.p2));
+  [prev, p1, p2]
+}
+
+/// Resolves `base_id` to an existing revision `< rev` when sizing an incremental push (`from > 0`).
+fn resolve_existing_base_rev(
+  index: &HgIndex,
+  store: &ContentStore,
+  kept: &KeptSnapshot,
+  log: Log<'_>,
+  (rev, base_id): (u32, PayloadId),
+) -> Option<u32> {
+  for cand in prior_base_candidates(index, store, log, rev) {
+    if cand == NONE || cand >= rev {
+      continue;
+    }
+    if existing_text_identity(index, store, kept, log, cand) == Some(base_id) {
+      return Some(cand);
+    }
+  }
+  None
+}
+
+/// Resolves optional [`PendingLocator`] entries for contiguous `items` starting at `from`, matching
+/// `FirstBase` first-revision semantics on `from == 0` and checking `[rev - 1, p1, p2]` +
+/// `last_manifest_text` on incremental pushes (`from > 0`).
+fn resolve_pending_locators(
+  index: &HgIndex,
+  store: &ContentStore,
+  kept: &KeptSnapshot,
+  (log, from, items): (Log<'_>, u32, &[GroupedRev]),
+) -> Vec<Option<PendingLocator>> {
+  if !items.iter().any(|item| item.place.is_some()) {
+    return vec![None; items.len()];
+  }
+  let mut first_by_id: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+  let mut out = Vec::with_capacity(items.len());
+  for item in items {
+    let base_rev = match item.base {
+      None => Some(NONE),
+      Some(base_id) => first_by_id
+        .get(&base_id)
+        .copied()
+        .filter(|&first| first < item.rev)
+        .or_else(|| {
+          (from > 0)
+            .then(|| resolve_existing_base_rev(index, store, kept, log, (item.rev, base_id)))
+            .flatten()
+        }),
+    };
+    first_by_id.entry(item.identity).or_insert(item.rev);
+    let pending = item
+      .place
+      .zip(base_rev)
+      .map(|(place, base_rev)| PendingLocator { place, base_rev });
+    out.push(pending);
+  }
+  out
 }
 
 /// Whether a stream can send the changelog's `revisions` (from number `from`) as they are kept: each a whole, or a delta
 /// against the text of the revision before it (`render`'s `changelog_servable`; 7.2 writes a new changelog without
-/// generaldelta). The revision before the first is read back from the index once, its text's identity hashed.
+/// generaldelta). The revision before the first is read back from its changelog row's `ContentId` (plain BLAKE3).
 fn changelog_streamable(
   index: &HgIndex,
   store: &ContentStore,
-  (from, revisions): (u32, &[ChangelogRev]),
+  (from, revisions): (u32, &[GroupedRev]),
 ) -> bool {
   let before = from
     .checked_sub(1)
-    .and_then(|rev| index.revision_text(store, Log::Changelog, rev))
-    .map(|text| *blake3::hash(&text).as_bytes());
+    .and_then(|rev| index.changeset(store, rev).map(|row| row.text.0));
   let mut previous = before;
   revisions.iter().all(|revision| {
     let streamable = revision.base.is_none_or(|base| Some(base) == previous);

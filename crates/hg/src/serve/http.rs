@@ -221,6 +221,10 @@ pub struct Streamed {
   pending: Option<(Vec<u8>, bool)>,
   /// Reusable buffer for uncompressed answer slices so `Streamed::step` does not allocate per turn.
   scratch: Vec<u8>,
+  /// Mathematically exact HTTP response body byte length when known before the first byte
+  /// (uncompressed `stream_out` or `stream2` over a sized repository), enabling exact
+  /// `Content-Length` without chunked encoding (LR-3).
+  exact_wire_len: Option<u64>,
   /// The answer.
   answering: session::Producing,
 }
@@ -281,6 +285,16 @@ impl Streamed {
   /// chunk batch is consumed, bounded to `room` bytes (and `u32::MAX`), without mutating state.
   pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<crate::render::StoredPlace>> {
     self.answering.peek_next_chunks(room)
+  }
+
+  /// Mathematically exact HTTP response body byte length when known upfront for an uncompressed
+  /// stream (`stream_out` or `stream2` over a sized repository), or `None` when compressed or
+  /// dynamic so `Content-Length` can never mismatch emitted bytes (LR-3).
+  pub fn exact_wire_len(&self) -> Option<u64> {
+    if self.engine != Engine::Uncompressed {
+      return None;
+    }
+    self.exact_wire_len
   }
 
   /// Estimated total HTTP response body bytes once a stream clone's count stage completes
@@ -413,13 +427,16 @@ pub fn begin(
     Err(refusal) => return Begun::Answered(error(Refused::Http(refusal))),
   };
   let transport = Transport::Http { header_line };
-  if command == b"stream_out" && store.revlogs().is_some() {
+  if command == b"stream_out"
+    && let Some((index, _)) = store.revlogs()
+  {
     // 7.2's `streamreslegacy`: the revlogs as they are, in `application/mercurial-0.1`, never compressed.
     return Begun::Streamed(Box::new(Streamed {
       media_type: MEDIA_TYPE_V1,
       head: None,
       compressor: compression::StreamCompressor::Uncompressed,
       engine: Engine::Uncompressed,
+      exact_wire_len: crate::render::exact_v1_wire_len(index),
       plain_bytes: 0,
       pending: None,
       scratch: Vec::new(),
@@ -438,6 +455,7 @@ pub fn begin(
           head: None,
           compressor: compression::StreamCompressor::Uncompressed,
           engine: Engine::Uncompressed,
+          exact_wire_len: None,
           plain_bytes: 0,
           pending: None,
           scratch: Vec::new(),
@@ -552,11 +570,19 @@ fn streaming(
   if let session::Producing::Bundle(bundle) = &mut answering {
     bundle.set_compression_engine(choice.engine);
   }
+  let exact_wire_len = if choice.engine == Engine::Uncompressed {
+    answering
+      .exact_wire_len()
+      .map(|len| to_u64(head.len()).saturating_add(len))
+  } else {
+    None
+  };
   Ok(Streamed {
     media_type,
     head: Some(head),
     compressor,
     engine: choice.engine,
+    exact_wire_len,
     plain_bytes: 0,
     pending: None,
     scratch: Vec::new(),

@@ -6456,26 +6456,30 @@ async fn prepare_held_segment(
   else {
     return unlanded();
   };
-  sized_noted(sized, segment, &chunks.1)?;
+  let places = chunks.1.clone();
   let held = crate::state::with_state(|state| {
     super::hg_run::segment_held(state, repository, segment, (written, chunks))
   })?;
-  match held {
-    Some(Ok(held)) => Some(Ok(held)),
-    _ => unlanded(),
-  }
+  let held = match held {
+    Some(Ok(held)) => held,
+    _ => return unlanded(),
+  };
+  sized_noted(sized, segment, &places, held.payload.0.0)?;
+  Some(Ok(held))
 }
 
-/// Each kept revision's chunk length as `segment` made it (`places`, each revision's range in its chunks), noted in
-/// `sized` for the fork's sizing at the push's landing (goal 93, cut 2): never compressed again to size. Lengths that
-/// cannot be read are counted ([`vcs_store::hg_sized::SIZED_REFUSED`]) and note none; none where the shard's state went
-/// away.
+/// Each kept revision's chunk length and stored locator as `segment` made it (`places`, each
+/// revision's range in its chunks inside `payload_id`), noted in `sized` for the fork's sizing at
+/// the push's landing (goal 93, cut 2; LR-1): never compressed again to size, and direct locator
+/// lookup avoids `Want::Rows` during streaming. Lengths that cannot be read are counted
+/// ([`vcs_store::hg_sized::SIZED_REFUSED`]) and note none; none where the shard's state went away.
 fn sized_noted(
   sized: &mut Vec<slates_hg::push::sized::Landed>,
   segment: &PushSegment,
   places: &[core::ops::Range<u64>],
+  payload_id: [u8; 32],
 ) -> Option<()> {
-  match slates_hg::push::sized::chunked(&segment.texts, places) {
+  match slates_hg::push::sized::chunked(&segment.texts, places, payload_id) {
     Ok(lengths) => sized.extend(lengths),
     Err(_) => {
       crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
@@ -8079,7 +8083,8 @@ fn collect_landed_for_sizing(
   let mut landed = core::mem::take(&mut forked.sized);
   let texts = core::mem::take(&mut forked.intaken.texts);
   if !texts.is_empty() {
-    match slates_hg::push::sized::raw(&texts, &forked.changegroup.1) {
+    let payload_id = *blake3::hash(&forked.changegroup.1).as_bytes();
+    match slates_hg::push::sized::raw_located(&texts, &forked.changegroup.1, payload_id) {
       Ok(rest) => landed.extend(rest),
       Err(_) => {
         crate::state::with_state(|state| state.count(vcs_store::hg_sized::SIZED_REFUSED, 1))?;
@@ -9818,6 +9823,7 @@ mod verify_pool_tests {
           len: 32,
           identity: cs_id,
           base: None,
+          place: None,
         },
         slates_hg::push::sized::Landed {
           path: slates_hg::push::intake::MANIFEST_PATH.to_vec(),
@@ -9825,6 +9831,7 @@ mod verify_pool_tests {
           len: 48,
           identity: mf_id,
           base: None,
+          place: None,
         },
       ];
       let file_text = b"x";
@@ -9861,6 +9868,7 @@ mod verify_pool_tests {
             len: 20,
             identity: file_id,
             base: None,
+            place: None,
           });
           prev = node;
         }

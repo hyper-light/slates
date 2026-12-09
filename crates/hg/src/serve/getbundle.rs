@@ -186,6 +186,16 @@ pub trait Store: Repository {
     None
   }
 
+  /// Resolves manifest `positions` directly from 29-byte `HgIndex` `b'S'` rows into
+  /// `(StoredPlace, base_rev)` pairs when every requested position carries a locator (LR-1),
+  /// allowing [`Walk`] to skip `Want::Rows` on `hg_clone_u`. `None` by default.
+  fn manifest_sized_locators(
+    &self,
+    _positions: &[u64],
+  ) -> Option<Vec<(crate::render::StoredPlace, u32)>> {
+    None
+  }
+
   /// The manifest node and revision flags of served changeset `rev` when known directly from the
   /// index (`ChangesetRow`); `None` by default.
   fn changeset_meta(&self, _rev: Rev) -> Option<(Node, u16)> {
@@ -672,6 +682,69 @@ const BUNDLE2_CHUNK_OVERHEAD: u64 = 8;
 /// (`crate::bundle2::put_payload_chunk`).
 const BUNDLE2_CHUNK_LEN_BYTES: u64 = 4;
 
+/// Format: fixed uncompressed `stream2` bundle2 payload chunk cap derived from Mercurial's revlog
+/// inline threshold (`131_072` bytes = 128 KiB): small enough that Mercurial 7.2's
+/// `bundle2.decodepayloadchunks` (`read(chunksize)`) streams without large client buffering while
+/// making total bundle2 chunk framing mathematically exact (`payload_len.div_ceil(C) * 4`).
+const STREAM2_FIXED_CHUNK_BYTES: u64 = crate::revlog_chunk::MAX_INLINE_DATA;
+
+/// Deterministic bundle2 payload chunk emitter for uncompressed `stream2` responses whose exact
+/// total unframed payload byte length is known upfront (LR-3). Writes 4-byte chunk length prefixes
+/// of `min(payload_left, STREAM2_FIXED_CHUNK_BYTES)` followed by exact payload slices across
+/// arbitrary step boundaries so emitted bytes match [`Answering::exact_wire_len`] to the last byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FixedBundle2Chunker {
+  /// Unframed `STREAM2` payload bytes remaining to emit.
+  payload_left: u64,
+  /// Payload bytes remaining inside the currently open bundle2 chunk (`0` before the next prefix).
+  chunk_left: u32,
+}
+
+impl FixedBundle2Chunker {
+  /// Initializes a fixed chunker expecting exactly `payload_len` unframed `STREAM2` bytes.
+  fn new(payload_len: u64) -> Self {
+    Self {
+      payload_left: payload_len,
+      chunk_left: 0,
+    }
+  }
+
+  /// Appends `bytes` into `out` framed into exact `STREAM2_FIXED_CHUNK_BYTES` bundle2 chunks.
+  fn write(&mut self, mut bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
+    while !bytes.is_empty() {
+      if self.chunk_left == 0 {
+        if self.payload_left == 0 {
+          return Err(unencodable("a chunk"));
+        }
+        let next = self.payload_left.min(STREAM2_FIXED_CHUNK_BYTES);
+        let next_u32 = u32::try_from(next).map_err(|_| unencodable("a chunk"))?;
+        out.extend_from_slice(&next_u32.to_be_bytes());
+        self.chunk_left = next_u32;
+      }
+      let room = usize::try_from(self.chunk_left).unwrap_or(usize::MAX);
+      let take = bytes.len().min(room);
+      let Some((head, rest)) = bytes.split_at_checked(take) else {
+        return Err(unencodable("a chunk"));
+      };
+      out.extend_from_slice(head);
+      let take_u32 = u32::try_from(take).map_err(|_| unencodable("a chunk"))?;
+      self.chunk_left = self.chunk_left.saturating_sub(take_u32);
+      self.payload_left = self.payload_left.saturating_sub(u64::from(take_u32));
+      bytes = rest;
+    }
+    Ok(())
+  }
+
+  /// Verifies every planned payload byte was emitted and appends the zero-length closing chunk.
+  fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), Refusal> {
+    if self.payload_left != 0 || self.chunk_left != 0 {
+      return Err(unencodable("a chunk"));
+    }
+    crate::bundle2::put_payload_chunk(out, &[]).map_err(|_| unencodable("a chunk"))?;
+    Ok(())
+  }
+}
+
 /// Format: 8-byte `HG20` bundle2 stream header written by [`crate::bundle2::put_stream_head`]
 /// (4-byte magic + 4-byte zero stream params length; the 4-byte `END` marker is already in `tail`).
 const BUNDLE2_STREAM_HEAD_BYTES: u64 = 8;
@@ -798,6 +871,9 @@ struct Streamed {
   /// Wire compression engine used by the outer transport (defaulting to [`crate::compression::Engine::Uncompressed`])
   /// so coalescing and slicing leave exact admission room for [`crate::compression::bound`].
   engine: crate::compression::Engine,
+  /// Deterministic fixed-size bundle2 chunker active when uncompressed exact wire length is known
+  /// upfront (`LR-3`), cleared if a non-`Uncompressed` engine is selected.
+  fixed_chunk: Option<FixedBundle2Chunker>,
   /// Reusable per-call staging buffer coalescing small steps inside one [`streamed_payload`] call.
   scratch: Vec<u8>,
 }
@@ -816,6 +892,9 @@ pub struct Answering {
   head: Option<Vec<u8>>,
   /// A stream clone (`stream=1`, `stream2` part), while it is counted and sent.
   stream: Option<Box<Streamed>>,
+  /// Exact total bundle2 wire length (excluding any outer HTTP `0.2` engine header) when known
+  /// mathematically upfront for an uncompressed `stream2` response (LR-3).
+  exact_wire_len: Option<u64>,
   /// The tally of a stream that ended, until its next take ([`Answering::take_stream_tally`]): the stream goes at its
   /// end, and its last steps' counts with it otherwise.
   ended_tally: crate::render::StageTally,
@@ -840,7 +919,17 @@ impl Answering {
   pub(crate) fn set_compression_engine(&mut self, engine: crate::compression::Engine) {
     if let Some(stream) = &mut self.stream {
       stream.engine = engine;
+      if engine != crate::compression::Engine::Uncompressed {
+        stream.fixed_chunk = None;
+        self.exact_wire_len = None;
+      }
     }
+  }
+
+  /// Mathematically exact bundle2 wire length (excluding any outer HTTP `0.2` engine header) when
+  /// known upfront for an uncompressed `stream2` response over a sized index (LR-3).
+  pub fn exact_wire_len(&self) -> Option<u64> {
+    self.exact_wire_len
   }
 
   /// A stream clone's steps and reads by stage since the last take ([`crate::render::Streaming::take_tally`]); none for
@@ -910,6 +999,9 @@ impl Answering {
   /// framing, and any pre-encoded trailing parts so `BulkRecorder::reserve_hint` avoids a 2x
   /// reallocation copy right before cold stream-clone completion.
   pub fn stream_byte_hint(&self) -> Option<u64> {
+    if let Some(exact) = self.exact_wire_len {
+      return Some(exact);
+    }
     let stream = self.stream.as_ref()?;
     let crate::render::Counted::Served { files, bytes } = stream.streaming.counted() else {
       return None;
@@ -963,7 +1055,7 @@ impl Answering {
     let mut unquoted = Vec::new();
     let caps = bundle2_capabilities(asked.bundlecaps, admission, &mut unquoted)?;
     let outgoing = pull::outgoing(store, asked.heads, asked.common, admission)?;
-    let stream = match stream_asked(store, asked.stream, &caps)? {
+    let mut stream = match stream_asked(store, asked.stream, &caps)? {
       Some(streaming) => Some(Box::new(begin_streamed(store, streaming, admission)?)),
       None => None,
     };
@@ -997,6 +1089,10 @@ impl Answering {
     };
     let tail = frame_after(&parts, first, admission)?;
     admission.charge(to_u64(head.len()))?;
+    let exact_wire_len = match stream.as_deref_mut() {
+      Some(streamed) => plan_stream2_exact_wire_len(store, streamed, head.len(), tail.len()),
+      None => None,
+    };
     let walk = match changegroup {
       Some(_) => Some(Walk::begin(
         store,
@@ -1009,6 +1105,7 @@ impl Answering {
     Ok(Answering {
       head: Some(head),
       stream,
+      exact_wire_len,
       ended_tally: crate::render::StageTally::default(),
       walk,
       cg_scratch: Vec::new(),
@@ -1146,8 +1243,52 @@ fn begin_streamed(
     caches,
     revlogs_done: false,
     engine: crate::compression::Engine::Uncompressed,
+    fixed_chunk: None,
     scratch: Vec::new(),
   })
+}
+
+/// Computes the exact uncompressed bundle2 wire byte length of `stream` when `store`'s index holds
+/// exact sized stream totals, installing [`FixedBundle2Chunker`] on `stream` so bundle2 chunk
+/// framing matches the precomputed byte length to the last byte (LR-3).
+fn plan_stream2_exact_wire_len(
+  store: &impl Store,
+  stream: &mut Streamed,
+  head_len: usize,
+  tail_len: usize,
+) -> Option<u64> {
+  let (index, _) = store.revlogs()?;
+  let exact = index.rendered_exact()?;
+  let (files, bytes, phaseroots_framed) = match stream.phaseroots.as_ref() {
+    Some(roots) => (
+      exact.files.checked_add(1)?,
+      exact.bytes.checked_add(roots.byte_len())?,
+      roots.exact_framed_bytes(),
+    ),
+    None => (exact.files, exact.bytes, 0),
+  };
+  let files = files.checked_add(stream.caches.file_count())?;
+  let bytes = bytes.checked_add(stream.caches.byte_count())?;
+  let built = stream_part(files, bytes);
+  let mut part_head = Vec::new();
+  crate::bundle2::put_part_header(&built_part(&built, 0), &mut part_head).ok()?;
+  let payload_len = exact
+    .v2_head_bytes
+    .checked_add(exact.bytes)?
+    .checked_add(phaseroots_framed)?
+    .checked_add(stream.caches.exact_framed_bytes())?;
+  let chunk_headers = payload_len
+    .div_ceil(STREAM2_FIXED_CHUNK_BYTES)
+    .checked_mul(BUNDLE2_CHUNK_LEN_BYTES)?;
+  let framed_payload = payload_len
+    .checked_add(chunk_headers)?
+    .checked_add(BUNDLE2_CHUNK_LEN_BYTES)?;
+  let total = to_u64(head_len)
+    .checked_add(to_u64(part_head.len()))?
+    .checked_add(framed_payload)?
+    .checked_add(to_u64(tail_len))?;
+  stream.fixed_chunk = Some(FixedBundle2Chunker::new(payload_len));
+  Some(total)
 }
 
 /// Converts a `[c]` stream-cache refusal into a `getbundle` [`Refusal`].
@@ -1263,7 +1404,17 @@ fn streamed_payload(
       return Err(err);
     }
   };
-  let flush = flush_streamed_scratch(&stream.scratch, more, out);
+  let flush = match &mut stream.fixed_chunk {
+    Some(chunker) => {
+      let wrote = chunker.write(&stream.scratch, out);
+      if wrote.is_ok() && !more {
+        chunker.finish(out)
+      } else {
+        wrote
+      }
+    }
+    None => flush_streamed_scratch(&stream.scratch, more, out),
+  };
   stream.scratch.clear();
   flush?;
   Ok(more)
@@ -2946,6 +3097,9 @@ pub struct Walk {
   manifests_resident: bool,
   /// Let-go manifests read ahead of their steps from the changeset store.
   manifests: Files<Node>,
+  /// Whether `manifests.sent` and `manifest_last` are keyed by deterministic manifest-position
+  /// locator keys (LR-1: `Store::manifest_sized_locators` bypassing `Want::Rows`).
+  manifest_locator_mode: bool,
   /// The manifest this answer sent last, by its text's identity and node: distinguishes
   /// `StoredDelta` (consecutive) from `StoredParentDelta` (earlier base in `manifests.sent`).
   manifest_last: Option<([u8; 32], Node)>,
@@ -3125,8 +3279,13 @@ struct Files<V = Node> {
   sent: BoundedSent<V>,
   /// The revisions sent as the store keeps them.
   stored: u64,
-  /// Byte bound for chunk batches asked immediately after rows arrive.
+  /// Byte bound for compressed revlog chunk batches (`place.chunk == true`) asked immediately
+  /// after rows arrive.
   room: u64,
+  /// Tighter byte bound applied only when an unfetched place stores raw uncompressed text
+  /// (`place.chunk == false`), `0` when equal to `room` (LR-4: lifts the 94 KiB clamp on
+  /// compressed revlog chunk batches while preserving raw whole-text step bounds).
+  raw_room: u64,
 }
 
 impl<V> Default for Files<V> {
@@ -3144,6 +3303,7 @@ impl<V> Default for Files<V> {
       sent: BoundedSent::default(),
       stored: 0,
       room: 0,
+      raw_room: 0,
     }
   }
 }
@@ -3241,7 +3401,7 @@ impl<V> Files<V> {
       }
     }
     if !self.unkept {
-      self.ask_chunks(self.room);
+      self.ask_chunks_capped(self.room, self.raw_room);
     }
   }
 
@@ -3291,7 +3451,14 @@ impl<V> Files<V> {
   /// Asks the store for the chunks of read-ahead revisions lacking theirs, up to
   /// `room.min(u32::MAX)` bytes (one at least).
   fn ask_chunks(&mut self, room: u64) {
-    let places = self.collect_unfetched_places(room);
+    self.ask_chunks_capped(room, 0);
+  }
+
+  /// Like [`Files::ask_chunks`], applying `raw_room` (when non-zero) only to raw uncompressed
+  /// text places (`place.chunk == false`) while allowing compressed revlog chunk batches
+  /// (`place.chunk == true`) to fill up to `room.min(u32::MAX)` (LR-4).
+  fn ask_chunks_capped(&mut self, room: u64, raw_room: u64) {
+    let places = self.collect_unfetched_places(room, raw_room);
     if !places.is_empty() {
       self.chunks_asked = places.len();
       self.want = Some(crate::render::Want::Chunks { places });
@@ -3316,20 +3483,35 @@ impl<V> Files<V> {
     } else {
       room
     };
-    let places = self.collect_unfetched_places(cap);
+    let raw_cap = if self.raw_room > 0 {
+      self.raw_room.min(cap)
+    } else {
+      0
+    };
+    let places = self.collect_unfetched_places(cap, raw_cap);
     (!places.is_empty()).then_some(places)
   }
 
-  /// Collects unfetched `ahead` chunk places bounded by `room.min(u32::MAX)` bytes.
-  fn collect_unfetched_places(&self, room: u64) -> Vec<crate::render::StoredPlace> {
-    let cap = room.min(u64::from(u32::MAX));
+  /// Collects unfetched `ahead` chunk places bounded by `room.min(u32::MAX)` bytes for compressed
+  /// revlog chunks (`place.chunk == true`) and by `raw_room` (when non-zero) for raw text places.
+  fn collect_unfetched_places(&self, room: u64, raw_room: u64) -> Vec<crate::render::StoredPlace> {
+    let chunk_cap = room.min(u64::from(u32::MAX));
+    let raw_cap = if raw_room > 0 {
+      raw_room.min(chunk_cap)
+    } else {
+      chunk_cap
+    };
+    let mut batch_cap = chunk_cap;
     let mut places = Vec::new();
     let mut bytes = 0_u64;
     for ahead in &self.ahead {
       let (Some(row), true) = (ahead.row, ahead.chunk.is_none()) else {
         continue;
       };
-      if !places.is_empty() && bytes.saturating_add(row.place.len) > cap {
+      if !row.place.chunk {
+        batch_cap = batch_cap.min(raw_cap);
+      }
+      if !places.is_empty() && bytes.saturating_add(row.place.len) > batch_cap {
         break;
       }
       bytes = bytes.saturating_add(row.place.len);
@@ -3750,6 +3932,24 @@ fn manifest_from_delta(base_manifest: Node, delta_bytes: &[u8]) -> Option<Node> 
   pushkey::hex_node(out.get(..NODE_LEN * 2)?).ok().flatten()
 }
 
+/// Deterministic in-walk manifest delta-base key for `position` when `Walk::manifests` resolves
+/// 29-byte `HgIndex` `b'S'` locators directly (never sent to `Want::Texts`, since missing bases
+/// fall back through `LogTexts` by manifest node).
+fn manifest_locator_key(position: u64) -> [u8; 32] {
+  /// Format: length of a `u64` position encoded at the tail of the 32-byte key.
+  const POS_BYTES: usize = core::mem::size_of::<u64>();
+  /// Format: byte offset of the 8-byte position suffix inside the 32-byte key.
+  const POS_START: usize = 32 - POS_BYTES;
+  let mut key = [0_u8; 32];
+  if let Some(first) = key.first_mut() {
+    *first = b'M';
+  }
+  if let Some(tail) = key.get_mut(POS_START..) {
+    tail.copy_from_slice(&position.to_le_bytes());
+  }
+  key
+}
+
 /// Resolves a log-local parent position through a sequentially populated bounded node table.
 fn resolve_position_node(nodes: &BoundedNodes, position: Option<u64>) -> Option<Node> {
   match position {
@@ -3846,6 +4046,7 @@ impl Walk {
       manifest_done: false,
       manifests_resident: true,
       manifests: Files::new(true),
+      manifest_locator_mode: false,
       manifest_last: None,
       manifest_whole: None,
       manifest_deltas: 0,
@@ -4478,8 +4679,9 @@ impl Walk {
       .front()
       .is_some_and(|ahead| ahead.chunk.is_none())
     {
-      let limit = room.left().min(store.text_bytes_a_step());
-      self.changesets.ask_chunks(limit);
+      self
+        .changesets
+        .ask_chunks_capped(room.left(), store.text_bytes_a_step());
       return Ok(false);
     }
     self.emit_stored_changeset(store, entry, parents, room, out)
@@ -4665,7 +4867,8 @@ impl Walk {
     }
     let path = crate::push::intake::CHANGELOG_PATH.to_vec();
     self.changesets.asked = vec![(path.clone(), items)];
-    self.changesets.room = left.min(store.text_bytes_a_step());
+    self.changesets.room = left;
+    self.changesets.raw_room = left.min(store.text_bytes_a_step());
     self.changesets.want = Some(crate::render::Want::Rows {
       logs: vec![(path, nodes)],
     });
@@ -4803,6 +5006,7 @@ impl Walk {
     budget.give_back(core::mem::take(&mut self.needed_manifests_charged));
     self.manifests.sent.clear(budget);
     self.manifests = Files::new(true);
+    self.manifest_locator_mode = false;
     self.manifest_nodes.clear(budget);
     self.manifest_scan.clear();
     self.manifest_last = None;
@@ -4931,8 +5135,9 @@ impl Walk {
       .front()
       .is_some_and(|ahead| ahead.chunk.is_none())
     {
-      let limit = room.left().min(store.text_bytes_a_step());
-      self.manifests.ask_chunks(limit);
+      self
+        .manifests
+        .ask_chunks_capped(room.left(), store.text_bytes_a_step());
       return Ok(false);
     }
     let header = self.resolve_manifest_header(store, &entry, link)?;
@@ -5101,12 +5306,55 @@ impl Walk {
       nodes.push(entry.node);
     }
     let path = crate::push::intake::MANIFEST_PATH.to_vec();
+    self.manifests.room = left;
+    self.manifests.raw_room = left.min(store.text_bytes_a_step());
+    if self.try_fill_manifest_locators(store, &path, &items) {
+      return Ok(());
+    }
     self.manifests.asked = vec![(path.clone(), items)];
-    self.manifests.room = left.min(store.text_bytes_a_step());
     self.manifests.want = Some(crate::render::Want::Rows {
       logs: vec![(path, nodes)],
     });
     Ok(())
+  }
+
+  /// Resolves `items` straight from 29-byte `HgIndex` `b'S'` locators via
+  /// [`Store::manifest_sized_locators`] when `manifests` is not carrying resident BLAKE3 base keys,
+  /// immediately queueing `Want::Chunks` with zero `Want::Rows` (LR-1).
+  fn try_fill_manifest_locators(
+    &mut self,
+    store: &impl Store,
+    path: &[u8],
+    items: &[AskedItem],
+  ) -> bool {
+    let eligible = self.manifest_locator_mode
+      || (self.manifests.sent.map.is_empty() && self.manifest_last.is_none());
+    if items.is_empty() || !eligible {
+      return false;
+    }
+    let positions: Vec<u64> = items.iter().map(|item| item.position).collect();
+    let Some(locators) = store.manifest_sized_locators(&positions) else {
+      return false;
+    };
+    if locators.len() != items.len() {
+      return false;
+    }
+    self.manifest_locator_mode = true;
+    let rows: Vec<Option<crate::render::StoredRevision>> = items
+      .iter()
+      .zip(locators)
+      .map(|(item, (place, base_rev))| {
+        Some(crate::render::StoredRevision {
+          text: manifest_locator_key(item.position),
+          base: (base_rev != crate::index::NONE).then(|| manifest_locator_key(u64::from(base_rev))),
+          place,
+        })
+      })
+      .collect();
+    crate::render::record_sized_locator_hits(to_u64(rows.len()));
+    self.manifests.asked = vec![(path.to_vec(), items.to_vec())];
+    self.manifests.give_rows(vec![rows]);
+    true
   }
 
   /// Emits the next file revision from `files.ahead`, scanning file logs in contiguous batches via
@@ -8097,12 +8345,20 @@ mod stream_slice_tests {
 
     let (data, specs) = pack_repeated_specs(&zstd_chunk, 4, 2048);
     let slice = super::decode_chunks_slice(&data, &specs, 2500, step);
-    assert_eq!(slice.data.len(), 2048);
-    assert_eq!(slice.stats.chunks, 2);
-    assert!(matches!(slice.results[0], super::DecodedOutcome::Ready(_)));
-    assert!(matches!(slice.results[1], super::DecodedOutcome::Ready(_)));
-    assert_eq!(slice.results[2], super::DecodedOutcome::Deferred);
-    assert_eq!(slice.results[3], super::DecodedOutcome::Deferred);
+    assert_eq!((slice.data.len(), slice.stats.chunks), (2048, 2));
+    let kinds: Vec<bool> = slice
+      .results
+      .iter()
+      .map(|r| matches!(r, super::DecodedOutcome::Ready(_)))
+      .collect();
+    assert_eq!(kinds, vec![true, true, false, false]);
+    assert_eq!(
+      &slice.results[2..],
+      &[
+        super::DecodedOutcome::Deferred,
+        super::DecodedOutcome::Deferred
+      ]
+    );
 
     let (single_data, single_specs) = pack_repeated_specs(&zstd_chunk, 1, 512);
     let refused_slice = super::decode_chunks_slice(&single_data, &single_specs, 2500, step);
@@ -8169,7 +8425,7 @@ mod stream_slice_tests {
     let mut parent = NULL_NODE;
     let mut new_changesets = Vec::new();
     let mut to_let_go = vec![file_id, manifest_id];
-    for (idx, fill) in [b'a', b'b', b'c', b'd'].into_iter().enumerate() {
+    for (idx, fill) in (*b"abcd").into_iter().enumerate() {
       let mut cs_text = Vec::new();
       crate::pushkey::encode_hex(&manifest_node, &mut cs_text);
       cs_text.extend_from_slice(b"\nauthor\n");
@@ -8435,11 +8691,38 @@ mod stream_slice_tests {
     }
   }
 
+  /// Drives `streamed` to completion while sampling its initial and post-head byte hints.
+  fn drain_http_stream_hints(
+    streamed: &mut super::super::http::Streamed,
+    view: &Indexed<'_>,
+    fx: &SizedFixture,
+  ) -> (Vec<u8>, Option<u64>, Option<u64>) {
+    let mut http_body = Vec::new();
+    let mut first_hint = None;
+    let mut post_head_hint = None;
+    for _ in 0..512 {
+      feed_http_stream_want(streamed, &fx.rows, &fx.chunks);
+      let mut room = Admission::new(8 * 1024 * 1024);
+      let more = streamed.step(view, &mut room, &mut http_body).unwrap();
+      if let Some(hint) = streamed.stream_byte_hint() {
+        if first_hint.is_none() {
+          first_hint = Some(hint);
+        } else if post_head_hint.is_none() {
+          post_head_hint = Some(hint);
+        }
+      }
+      if !more {
+        break;
+      }
+    }
+    (http_body, first_hint, post_head_hint)
+  }
+
   /// Renders a `stream2` clone through real `serve::http::Streamed` over HTTP 0.2 (`\x04none`) and
   /// verifies `Streamed::stream_byte_hint()` includes the exact 5-byte V2 engine header both
   /// before and after `head` is drained, covering the full HTTP response body.
   fn assert_http_streamed_byte_hint(view: &Indexed<'_>, fx: &SizedFixture, bundle2_hint: u64) {
-    let room = || Admission::new(8 * 1024 * 1024);
+    let mut room = Admission::new(8 * 1024 * 1024);
     let query = b"cmd=getbundle&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&stream=1";
     let headers: [(&[u8], &[u8]); 2] = [
       (b"X-HgProto-1", b"0.1 0.2 comp=zstd,zlib,none,bzip2"),
@@ -8452,30 +8735,14 @@ mod stream_slice_tests {
     };
     let mut compressor = FirstEngineCompressor;
     let super::super::http::Begun::Streamed(mut streamed) =
-      super::super::http::begin(view, &request, 1024, &mut compressor, &mut room())
+      super::super::http::begin(view, &request, 1024, &mut compressor, &mut room)
     else {
       panic!("expected Begun::Streamed for HTTP stream2 getbundle");
     };
     assert_eq!(streamed.media_type(), crate::http::MEDIA_TYPE_V2);
     assert_eq!(streamed.engine(), crate::compression::Engine::Uncompressed);
 
-    let mut http_body = Vec::new();
-    let mut first_hint = None;
-    let mut post_head_hint = None;
-    for _ in 0..512 {
-      feed_http_stream_want(&mut streamed, &fx.rows, &fx.chunks);
-      let more = streamed.step(view, &mut room(), &mut http_body).unwrap();
-      if let Some(hint) = streamed.stream_byte_hint() {
-        if first_hint.is_none() {
-          first_hint = Some(hint);
-        } else if post_head_hint.is_none() {
-          post_head_hint = Some(hint);
-        }
-      }
-      if !more {
-        break;
-      }
-    }
+    let (http_body, first_hint, post_head_hint) = drain_http_stream_hints(&mut streamed, view, fx);
     assert_eq!(&http_body[..5], b"\x04none");
     let http_hint = first_hint.expect("HTTP Streamed::stream_byte_hint available once counted");
     assert_eq!(

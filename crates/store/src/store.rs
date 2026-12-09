@@ -141,6 +141,18 @@ const CONTENT_VALUE_BYTES: usize = U64 + U64;
 /// Format: the most bytes one [`Store::piece`] reads from the log: the read's unit (a caller walks pieces of any length
 /// until what it needs is whole), not a tuning of the reader.
 pub const PIECE_BYTES: usize = 1 << 16;
+/// Derived: fraction denominator of `memory_budget` that [`Store::span_scratch`] may retain across
+/// [`Store::with_verified_span`] calls (`memory_budget / 16`, capped by [`SPAN_SCRATCH_CAP_PIECES`]
+/// pieces), avoiding repeated `mmap`/`munmap` + kernel page faults on multi-piece coalesced reads
+/// while promptly releasing oversized one-off spans.
+const SPAN_SCRATCH_BUDGET_DIVISOR: usize = 16;
+/// Derived: maximum reusable [`Store::span_scratch`] retention in [`PIECE_BYTES`] units (`64 *
+/// 64 KiB = 4 MiB`), matching one coalesced stream-clone span batch without pinning multi-ten-MiB
+/// buffers across idle periods.
+const SPAN_SCRATCH_CAP_PIECES: usize = 64;
+/// Derived: minimum touched block count that switches [`verify_aligned_blocks`] from a single
+/// point `ShardDb::get` to a bounded sequential `ShardDb::scan` over contiguous `B` rows.
+const BLOCK_SCAN_MIN_BLOCKS: usize = 2;
 /// Format: a changeset row key's sequence, after the tag and the repository.
 const K_SEQUENCE: usize = AFTER_TAG + U128;
 /// Format: a changeset row's key: the tag, the repository, the sequence.
@@ -333,6 +345,10 @@ struct PieceMetrics {
   verifications: u64,
   /// Total payload bytes fed to BLAKE3 during verified disk reads.
   bytes_hashed: u64,
+  /// Multi-block `B`-row range scans executed by [`verify_aligned_blocks`].
+  block_scans: u64,
+  /// Boundary-block hits served from [`VerifiedBlockCache`] without re-reading or re-hashing.
+  boundary_hits: u64,
 }
 
 /// In-memory mirror of persisted `A` (boundary anchor), sparse `D` (shared payload identities),
@@ -857,9 +873,12 @@ pub struct Store {
   /// The buffers every scan of the rows reads into ([`Store::scan_rows`]), kept across scans.
   scan: ScanScratch,
   /// Reusable aligned-span read buffer for [`Store::with_verified_span`] (used by
-  /// [`Store::places_bytes`] to avoid per-coalesced-span allocations and intermediate copies),
-  /// released whenever its capacity reaches the mapped-allocation floor (`slates_mem::large::floor`).
+  /// [`Store::places_bytes`] and [`Store::places_bytes_flat`] to avoid per-coalesced-span
+  /// allocations and `mmap`/`munmap` churn), released when exceeding [`Store::span_scratch_retain_cap`].
   span_scratch: Vec<u8>,
+  /// Single-block (`<= PIECE_BYTES`) verified boundary cache eliminating duplicate `pread` and
+  /// keyed BLAKE3 hashing when consecutive coalesced spans share a 64 KiB boundary block.
+  verified_block: VerifiedBlockCache,
   /// The open landing's keyed sections hashed (both whole-section BLAKE3 identity and per-block
   /// keyed BLAKE3 `B`-row digests for sections past [`PIECE_BYTES`]) as their pieces stream
   /// through [`Store::landing_part`], so [`Store::commit_landing`] writes every `P` and `B` row
@@ -1060,6 +1079,39 @@ struct ScanScratch {
   next: Vec<u8>,
 }
 
+/// Single-block (`<= PIECE_BYTES`) verified boundary cache eliminating duplicate `pread` and
+/// keyed BLAKE3 hashing when adjacent coalesced spans share a [`PIECE_BYTES`] boundary block.
+#[derive(Debug, Default)]
+struct VerifiedBlockCache {
+  /// Authenticated identity `(section_log_offset, section_len, block_idx)` of `bytes`.
+  key: Option<(u64, u64, u64)>,
+  /// Authenticated block bytes (`<= PIECE_BYTES`), reused in place across updates.
+  bytes: Vec<u8>,
+}
+
+impl VerifiedBlockCache {
+  /// Returns the cached authenticated block bytes if `(at, landed_len, block_idx)` matches.
+  fn get(&self, at: u64, landed_len: u64, block_idx: u64) -> Option<&[u8]> {
+    (self.key == Some((at, landed_len, block_idx))).then_some(self.bytes.as_slice())
+  }
+
+  /// Stores authenticated `block` (`<= PIECE_BYTES`) for `(at, landed_len, block_idx)`.
+  fn put(&mut self, at: u64, landed_len: u64, block_idx: u64, block: &[u8]) {
+    if block.len() > PIECE_BYTES {
+      self.clear();
+      return;
+    }
+    self.bytes.clear();
+    self.bytes.extend_from_slice(block);
+    self.key = Some((at, landed_len, block_idx));
+  }
+
+  /// Invalidates any cached boundary block.
+  fn clear(&mut self) {
+    self.key = None;
+  }
+}
+
 /// A standing grant as the store recorded it (its `G` row, A-767; R10's record of the human's grant): what a landing's
 /// header names as its `grant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1115,6 +1167,16 @@ impl Store {
   /// Total payload bytes hashed through BLAKE3 during verified disk reads (O(1)-per-piece work counter).
   pub fn piece_bytes_hashed(&self) -> u64 {
     self.piece_metrics.bytes_hashed
+  }
+
+  /// Non-vacuity counter: multi-block `B`-row range scans executed by verified span reads (LR-2a).
+  pub fn block_scan_batches(&self) -> u64 {
+    self.piece_metrics.block_scans
+  }
+
+  /// Non-vacuity counter: verified boundary-block cache hits across adjacent spans (LR-2a).
+  pub fn boundary_block_hits(&self) -> u64 {
+    self.piece_metrics.boundary_hits
   }
 
   /// Corrupt changeset rows logged and skipped during checkpoint indexing or changeset replacement.
@@ -1543,10 +1605,23 @@ impl Store {
     )
   }
 
+  /// Derived retention ceiling for [`Store::span_scratch`]: retains coalesced multi-piece buffers
+  /// up to `min(memory_budget / 16, 64 * PIECE_BYTES)` (floored at `slates_mem::large::floor()`),
+  /// eliminating per-batch `mmap`/`munmap` churn while releasing oversized one-off spans promptly.
+  fn span_scratch_retain_cap(&self) -> usize {
+    let budget_share = self
+      .memory_budget
+      .checked_div(SPAN_SCRATCH_BUDGET_DIVISOR)
+      .unwrap_or(0);
+    let piece_cap = PIECE_BYTES.saturating_mul(SPAN_SCRATCH_CAP_PIECES);
+    budget_share.min(piece_cap).max(slates_mem::large::floor())
+  }
+
   /// Reads and authenticates `[span_start, span_start + span_len)` into `self.span_scratch`
-  /// (reusing `self.value` for `B`-row lookups), passing the exact verified slice to `consume`
-  /// with zero intermediate `Vec<u8>` copy, and releasing `self.span_scratch` if it crossed the
-  /// mapped-allocation floor.
+  /// (reusing `self.value`, `self.scan`, and `self.verified_block` for bounded `B`-row scans and
+  /// adjacent boundary-block reuse), passing the exact verified slice to `consume` with zero
+  /// intermediate `Vec<u8>` copy and releasing `self.span_scratch` only past
+  /// [`Store::span_scratch_retain_cap`].
   pub(crate) fn with_verified_span<T>(
     &mut self,
     identity: &Identity,
@@ -1554,6 +1629,7 @@ impl Store {
     span: (u64, u64),
     consume: impl FnOnce(&[u8]) -> Result<T, StoreError>,
   ) -> Result<T, StoreError> {
+    let retain_cap = self.span_scratch_retain_cap();
     let range = read_verified_span_into(
       &self.log,
       &mut self.rows,
@@ -1561,13 +1637,18 @@ impl Store {
       identity,
       place,
       span,
-      (&mut self.span_scratch, &mut self.value),
+      (
+        &mut self.span_scratch,
+        &mut self.value,
+        Some(&mut self.scan),
+        Some(&mut self.verified_block),
+      ),
     );
     let result = range.and_then(|range| {
       let slice = self.span_scratch.get(range).ok_or(StoreError::BadRow)?;
       consume(slice)
     });
-    if self.span_scratch.capacity() >= slates_mem::large::floor() {
+    if self.span_scratch.capacity() > retain_cap {
       self.span_scratch = Vec::new();
     } else {
       self.span_scratch.clear();
@@ -1720,6 +1801,7 @@ impl Store {
     if changed == 0 {
       return Ok(0);
     }
+    self.verified_block.clear();
     self.checkpoint()?;
     Ok(changed)
   }
@@ -3407,6 +3489,7 @@ fn finish_open(root: StoreRoot, replayed: ReplayedStore) -> Result<Store, StoreE
     tool_rows_scanned: 0,
     scan: ScanScratch::default(),
     span_scratch: Vec::new(),
+    verified_block: VerifiedBlockCache::default(),
     open_payloads: OpenPayloads::default(),
     pending_buffered: PendingBuffered::default(),
     applied_spans: AppliedSpans::new(applied_through),
@@ -4422,9 +4505,41 @@ fn read_verified_single_piece_into<F: BlockFile>(
   Ok(from..to)
 }
 
-/// Authenticates every [`PIECE_BYTES`] block in `aligned` (starting at `first_block`) against its
-/// durable keyed BLAKE3 `B` row in `rows`, reusing `expected` across blocks and calls.
-fn verify_aligned_blocks(
+/// Exclusive upper-bound key past `block_key(at, last_block)` for bounded `B`-row range scans.
+fn block_scan_end(at: u64, last_block: u64) -> Vec<u8> {
+  if let Some(next_block) = last_block.checked_add(1) {
+    return block_key(at, next_block).to_vec();
+  }
+  if let Some(next_at) = at.checked_add(1) {
+    return block_key(next_at, 0).to_vec();
+  }
+  vec![BLOCK_DIGESTS.saturating_add(1)]
+}
+
+/// Verifies one [`PIECE_BYTES`] block against its `expected` 32-byte keyed BLAKE3 digest.
+fn verify_block_digest(
+  metrics: &mut PieceMetrics,
+  seal: &[u8; SEAL_BYTES],
+  (at, landed_len): (u64, u64),
+  block_idx: u64,
+  (block_bytes, expected): (&[u8], &[u8]),
+) -> Result<(), StoreError> {
+  if expected.len() != IDENTITY {
+    return Err(StoreError::Log(LogError::Corrupt(
+      "a payload's block digest",
+    )));
+  }
+  let hashed = u64::try_from(block_bytes.len()).map_err(|_| StoreError::BadRow)?;
+  metrics.bytes_hashed = metrics.bytes_hashed.saturating_add(hashed);
+  let tag = keyed_block_tag(seal, at, landed_len, block_idx, block_bytes);
+  if tag.as_slice() != expected {
+    return Err(StoreError::Log(LogError::Corrupt("a payload's bytes")));
+  }
+  Ok(())
+}
+
+/// Authenticates every [`PIECE_BYTES`] block in `aligned` via point `B`-row lookups.
+fn verify_aligned_blocks_point(
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
   seal: &[u8; SEAL_BYTES],
@@ -4436,32 +4551,163 @@ fn verify_aligned_blocks(
     let rel_u64 = u64::try_from(rel_idx).map_err(|_| StoreError::BadRow)?;
     let block_idx = first_block.checked_add(rel_u64).ok_or(StoreError::BadRow)?;
     expected.clear();
-    if !rows.get(&block_key(at, block_idx), expected)? || expected.len() != IDENTITY {
+    if !rows.get(&block_key(at, block_idx), expected)? {
       return Err(StoreError::Log(LogError::Corrupt(
         "a payload's block digest",
       )));
     }
-    let hashed = u64::try_from(block_bytes.len()).map_err(|_| StoreError::BadRow)?;
-    metrics.bytes_hashed = metrics.bytes_hashed.saturating_add(hashed);
-    let tag = keyed_block_tag(seal, at, landed_len, block_idx, block_bytes);
-    if tag.as_slice() != expected.as_slice() {
-      return Err(StoreError::Log(LogError::Corrupt("a payload's bytes")));
+    verify_block_digest(
+      metrics,
+      seal,
+      (at, landed_len),
+      block_idx,
+      (block_bytes, expected.as_slice()),
+    )?;
+  }
+  Ok(())
+}
+
+/// Authenticates one scanned page of contiguous `B` rows against the next chunks in `chunks`.
+fn verify_scanned_block_page<'a>(
+  page: &Rows,
+  chunks: &mut core::slice::Chunks<'a, u8>,
+  metrics: &mut PieceMetrics,
+  seal: &[u8; SEAL_BYTES],
+  (at, landed_len): (u64, u64),
+  (next_block, verified): (&mut u64, &mut usize),
+) -> Result<(), StoreError> {
+  for (key, value) in page.iter() {
+    let Some(block_bytes) = chunks.next() else {
+      break;
+    };
+    if key != block_key(at, *next_block).as_slice() {
+      return Err(StoreError::Log(LogError::Corrupt(
+        "a payload's block digest",
+      )));
+    }
+    verify_block_digest(
+      metrics,
+      seal,
+      (at, landed_len),
+      *next_block,
+      (block_bytes, value),
+    )?;
+    *next_block = next_block.checked_add(1).ok_or(StoreError::BadRow)?;
+    *verified = verified.saturating_add(1);
+  }
+  Ok(())
+}
+
+/// Authenticates `aligned` (`>= 2` contiguous [`PIECE_BYTES`] blocks starting at `first_block`)
+/// using bounded sequential `B`-row range scan pages, reusing `scan` buffers across calls.
+fn verify_aligned_blocks_scan(
+  rows: &mut dyn RowStore,
+  metrics: &mut PieceMetrics,
+  seal: &[u8; SEAL_BYTES],
+  (at, landed_len): (u64, u64),
+  first_block: u64,
+  (aligned, scan): (&[u8], &mut ScanScratch),
+) -> Result<(), StoreError> {
+  let block_count = aligned.len().div_ceil(PIECE_BYTES);
+  let last_rel = u64::try_from(block_count.saturating_sub(1)).map_err(|_| StoreError::BadRow)?;
+  let last_block = first_block
+    .checked_add(last_rel)
+    .ok_or(StoreError::BadRow)?;
+  let end = block_scan_end(at, last_block);
+  let mut start = block_key(at, first_block).to_vec();
+  let mut chunks = aligned.chunks(PIECE_BYTES);
+  let mut next_block = first_block;
+  let mut verified = 0usize;
+  metrics.block_scans = metrics.block_scans.saturating_add(1);
+  while verified < block_count {
+    scan.rows.clear();
+    let remaining = block_count.saturating_sub(verified);
+    let more = rows.scan(
+      &start,
+      Some(&end),
+      remaining,
+      &mut scan.rows,
+      &mut scan.next,
+    )?;
+    verify_scanned_block_page(
+      &scan.rows,
+      &mut chunks,
+      metrics,
+      seal,
+      (at, landed_len),
+      (&mut next_block, &mut verified),
+    )?;
+    if verified < block_count {
+      if !more || scan.next.is_empty() || scan.next == start {
+        return Err(StoreError::Log(LogError::Corrupt(
+          "a payload's block digest",
+        )));
+      }
+      start.clear();
+      start.extend_from_slice(&scan.next);
     }
   }
   Ok(())
 }
 
-/// Reads the block-aligned span covering `[span_start, span_end)` of a multi-piece payload into
-/// `aligned` in one [`ChangesetLog::read_at`] call, verifies every touched block against its `B`
-/// row (reusing `expected`), and returns the exact requested byte range inside `aligned`.
-fn read_verified_multi_piece_into<F: BlockFile>(
-  log: &ChangesetLog<F>,
+/// Authenticates every [`PIECE_BYTES`] block in `aligned` (starting at `first_block`) against its
+/// durable keyed BLAKE3 `B` row in `rows`, using one bounded range scan when `>= 2` blocks are
+/// touched and a single point lookup for one block.
+fn verify_aligned_blocks(
   rows: &mut dyn RowStore,
   metrics: &mut PieceMetrics,
+  seal: &[u8; SEAL_BYTES],
   (at, landed_len): (u64, u64),
+  first_block: u64,
+  (aligned, expected, scan): (&[u8], &mut Vec<u8>, Option<&mut ScanScratch>),
+) -> Result<(), StoreError> {
+  let block_count = aligned.len().div_ceil(PIECE_BYTES);
+  if block_count >= BLOCK_SCAN_MIN_BLOCKS {
+    if let Some(scratch) = scan {
+      return verify_aligned_blocks_scan(
+        rows,
+        metrics,
+        seal,
+        (at, landed_len),
+        first_block,
+        (aligned, scratch),
+      );
+    }
+    let mut local = ScanScratch::default();
+    return verify_aligned_blocks_scan(
+      rows,
+      metrics,
+      seal,
+      (at, landed_len),
+      first_block,
+      (aligned, &mut local),
+    );
+  }
+  verify_aligned_blocks_point(
+    rows,
+    metrics,
+    seal,
+    (at, landed_len),
+    first_block,
+    (aligned, expected),
+  )
+}
+
+/// Block-aligned read window covering `[span_start, span_end)` inside a multi-piece payload.
+struct AlignedWindow {
+  first_block: u64,
+  last_block: u64,
+  aligned_start: u64,
+  aligned_len: usize,
+  from: usize,
+  to: usize,
+}
+
+/// Computes the block-aligned window covering `[span_start, span_end)` in a `landed_len` payload.
+fn compute_aligned_window(
+  landed_len: u64,
   (span_start, span_end): (u64, u64),
-  (aligned, expected): (&mut Vec<u8>, &mut Vec<u8>),
-) -> Result<std::ops::Range<usize>, StoreError> {
+) -> Result<AlignedWindow, StoreError> {
   let piece_cap = u64::try_from(PIECE_BYTES).map_err(|_| StoreError::BadRow)?;
   let last_byte = span_end.checked_sub(1).ok_or(StoreError::BadRow)?;
   let first_block = span_start
@@ -4481,25 +4727,6 @@ fn read_verified_multi_piece_into<F: BlockFile>(
       .ok_or(StoreError::BadRow)?,
   )
   .map_err(|_| StoreError::BadRow)?;
-  aligned.clear();
-  aligned
-    .try_reserve(aligned_len)
-    .map_err(|_| StoreError::Sizing("a payload span past memory"))?;
-  aligned.resize(aligned_len, 0);
-  log.read_at(
-    aligned,
-    at.checked_add(aligned_start).ok_or(StoreError::BadRow)?,
-  )?;
-  let seal = log.seal();
-  verify_aligned_blocks(
-    rows,
-    metrics,
-    &seal,
-    (at, landed_len),
-    first_block,
-    (aligned, expected),
-  )?;
-  metrics.verifications = metrics.verifications.saturating_add(1);
   let from = usize::try_from(
     span_start
       .checked_sub(aligned_start)
@@ -4512,14 +4739,132 @@ fn read_verified_multi_piece_into<F: BlockFile>(
       .ok_or(StoreError::BadRow)?,
   )
   .map_err(|_| StoreError::BadRow)?;
-  if aligned.get(from..to).is_none() {
-    return Err(StoreError::BadRow);
-  }
-  Ok(from..to)
+  Ok(AlignedWindow {
+    first_block,
+    last_block,
+    aligned_start,
+    aligned_len,
+    from,
+    to,
+  })
 }
 
-/// Core verified span reader writing into caller-owned `buf` (and reusing `expected` for `B`
-/// lookups), returning the verified byte range inside `buf`.
+/// Caches the final verified block (`window.last_block`) of `aligned` in `block_cache`.
+fn cache_last_verified_block(
+  block_cache: Option<&mut VerifiedBlockCache>,
+  (at, landed_len): (u64, u64),
+  window: &AlignedWindow,
+  aligned: &[u8],
+) {
+  let Some(cache) = block_cache else {
+    return;
+  };
+  let offset = usize::try_from(window.last_block.saturating_sub(window.first_block))
+    .ok()
+    .and_then(|delta| delta.checked_mul(PIECE_BYTES));
+  if let Some(last_slice) = offset.and_then(|start| aligned.get(start..)) {
+    cache.put(at, landed_len, window.last_block, last_slice);
+  }
+}
+
+/// Copies a cached boundary block into the prefix of `aligned` when `block_cache` matches
+/// `(at, landed_len, window.first_block)`; returns the copied prefix byte length on hit.
+fn take_cached_first_block(
+  block_cache: Option<&VerifiedBlockCache>,
+  (at, landed_len): (u64, u64),
+  window: &AlignedWindow,
+  aligned: &mut [u8],
+) -> Option<usize> {
+  let cached = block_cache?.get(at, landed_len, window.first_block)?;
+  let expected_len = if window.first_block == window.last_block {
+    window.aligned_len
+  } else {
+    PIECE_BYTES
+  };
+  if cached.len() != expected_len {
+    return None;
+  }
+  let prefix = aligned.get_mut(..expected_len)?;
+  prefix.copy_from_slice(cached);
+  Some(expected_len)
+}
+
+/// Reads the block-aligned span covering `[span_start, span_end)` of a multi-piece payload into
+/// `aligned`, reusing an authenticated boundary block from `block_cache` when adjacent spans share
+/// `first_block`, verifying every newly read block against its `B` row(s), and returning the exact
+/// requested byte range inside `aligned`.
+fn read_verified_multi_piece_into<F: BlockFile>(
+  log: &ChangesetLog<F>,
+  rows: &mut dyn RowStore,
+  metrics: &mut PieceMetrics,
+  (at, landed_len): (u64, u64),
+  (span_start, span_end): (u64, u64),
+  (aligned, expected, scan, block_cache): (
+    &mut Vec<u8>,
+    &mut Vec<u8>,
+    Option<&mut ScanScratch>,
+    Option<&mut VerifiedBlockCache>,
+  ),
+) -> Result<std::ops::Range<usize>, StoreError> {
+  let window = compute_aligned_window(landed_len, (span_start, span_end))?;
+  aligned.clear();
+  aligned
+    .try_reserve(window.aligned_len)
+    .map_err(|_| StoreError::Sizing("a payload span past memory"))?;
+  aligned.resize(window.aligned_len, 0);
+  if let Some(first_len) =
+    take_cached_first_block(block_cache.as_deref(), (at, landed_len), &window, aligned)
+  {
+    metrics.boundary_hits = metrics.boundary_hits.saturating_add(1);
+    if window.first_block < window.last_block {
+      let tail = aligned.get_mut(first_len..).ok_or(StoreError::BadRow)?;
+      let first_u64 = u64::try_from(first_len).map_err(|_| StoreError::BadRow)?;
+      let disk_offset = at
+        .checked_add(window.aligned_start)
+        .and_then(|off| off.checked_add(first_u64))
+        .ok_or(StoreError::BadRow)?;
+      log.read_at(tail, disk_offset)?;
+      let seal = log.seal();
+      let next_block = window
+        .first_block
+        .checked_add(1)
+        .ok_or(StoreError::BadRow)?;
+      verify_aligned_blocks(
+        rows,
+        metrics,
+        &seal,
+        (at, landed_len),
+        next_block,
+        (tail, expected, scan),
+      )?;
+      cache_last_verified_block(block_cache, (at, landed_len), &window, aligned);
+    }
+  } else {
+    log.read_at(
+      aligned,
+      at.checked_add(window.aligned_start)
+        .ok_or(StoreError::BadRow)?,
+    )?;
+    let seal = log.seal();
+    verify_aligned_blocks(
+      rows,
+      metrics,
+      &seal,
+      (at, landed_len),
+      window.first_block,
+      (aligned, expected, scan),
+    )?;
+    cache_last_verified_block(block_cache, (at, landed_len), &window, aligned);
+  }
+  metrics.verifications = metrics.verifications.saturating_add(1);
+  if aligned.get(window.from..window.to).is_none() {
+    return Err(StoreError::BadRow);
+  }
+  Ok(window.from..window.to)
+}
+
+/// Core verified span reader writing into caller-owned `buf` (and reusing `expected` / `scan` /
+/// `block_cache` for `B` lookups and boundary reuse), returning the verified byte range inside `buf`.
 fn read_verified_span_into<F: BlockFile>(
   log: &ChangesetLog<F>,
   rows: &mut dyn RowStore,
@@ -4527,7 +4872,12 @@ fn read_verified_span_into<F: BlockFile>(
   identity: &Identity,
   (at, landed_len): (u64, u64),
   (span_start, span_len): (u64, u64),
-  (buf, expected): (&mut Vec<u8>, &mut Vec<u8>),
+  (buf, expected, scan, block_cache): (
+    &mut Vec<u8>,
+    &mut Vec<u8>,
+    Option<&mut ScanScratch>,
+    Option<&mut VerifiedBlockCache>,
+  ),
 ) -> Result<std::ops::Range<usize>, StoreError> {
   let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).map_err(|_| StoreError::BadRow)?;
   if at < preamble_len {
@@ -4567,7 +4917,7 @@ fn read_verified_span_into<F: BlockFile>(
     metrics,
     (at, landed_len),
     (span_start, span_end),
-    (buf, expected),
+    (buf, expected, scan, block_cache),
   )
 }
 
@@ -4602,7 +4952,7 @@ fn read_verified_span_with_expected<F: BlockFile>(
     identity,
     place,
     span,
-    (&mut buf, expected),
+    (&mut buf, expected, None, None),
   )?;
   take_verified_range(buf, range)
 }
@@ -6312,5 +6662,168 @@ mod keyed_spill_tests {
     assert!(!invalid.is_buffered_queue_limit());
     assert!(!StoreError::NotStaged.is_buffered_queue_limit());
     assert!(!StoreError::BadRow.is_buffered_queue_limit());
+  }
+
+  /// LR-2a (`B`-row range scan + 1-block verified boundary cache + corruption parity):
+  /// Do: land a 5-block (`5 * PIECE_BYTES + 123`) multi-piece payload on `SpillHarness`, read
+  /// adjacent spans crossing shared 64 KiB boundaries through `read_verified_span_into` with
+  /// `ScanScratch` and `VerifiedBlockCache`, then inject a 1-bit flip into every block position
+  /// (first, boundary, middle, last) and delete a middle `B` row.
+  /// Expect: healthy adjacent spans match exact bytes with `block_scans >= 2` and
+  /// `boundary_hits >= 2` (saving full re-reads/re-hashing of shared boundary blocks), while every
+  /// 1-bit block flip and every missing `B` row fails closed with `LogError::Corrupt`.
+  #[test]
+  fn lr2a_b_row_scan_and_boundary_cache_preserve_exact_bytes_and_catch_every_corrupt_block() {
+    let payload_len = PIECE_BYTES * 5 + 123;
+    let payload: Vec<u8> = (0..payload_len)
+      .map(|idx| u8::try_from((idx.wrapping_mul(131) ^ (idx >> 7)) & 0xff).unwrap_or(0))
+      .collect();
+    let id = *blake3::hash(&payload).as_bytes();
+    let mut harness = SpillHarness::new(1 << 20);
+    harness
+      .try_land_with_policy(1, &payload, 0, SyncPolicy::Sync)
+      .unwrap();
+    let mut raw_place = Vec::new();
+    assert!(harness.rows.get(&content_key(&id), &mut raw_place).unwrap());
+    let (at, landed_len) = decode_content(&raw_place).unwrap();
+    assert_eq!(landed_len, u64::try_from(payload_len).unwrap());
+    assert_lr2a_healthy_spans(&mut harness, &id, (at, landed_len), &payload);
+    assert_lr2a_corrupt_blocks_rejected(
+      &mut harness,
+      &id,
+      (at, landed_len),
+      &[
+        7,
+        PIECE_BYTES * 2 + 19,
+        PIECE_BYTES * 3 + 41,
+        payload_len - 1,
+      ],
+    );
+  }
+
+  /// Reads three adjacent spans crossing block boundaries (`0..=2`, inside `2`, then `2..=5`) and
+  /// asserts exact payload bytes, range-scan counts, boundary cache hits, and zero redundant hash.
+  fn assert_lr2a_healthy_spans(
+    harness: &mut SpillHarness,
+    id: &[u8; 32],
+    (at, landed_len): (u64, u64),
+    payload: &[u8],
+  ) {
+    let mut metrics = PieceMetrics::default();
+    let mut buf = Vec::new();
+    let mut expected = Vec::new();
+    let mut scan = ScanScratch::default();
+    let mut cache = VerifiedBlockCache::default();
+
+    let s1 = (100u64, u64::try_from(PIECE_BYTES * 2 + 500).unwrap());
+    let r1 = read_verified_span_into(
+      &harness.log,
+      &mut harness.rows,
+      &mut metrics,
+      id,
+      (at, landed_len),
+      s1,
+      (&mut buf, &mut expected, Some(&mut scan), Some(&mut cache)),
+    )
+    .unwrap();
+    assert_eq!(
+      &buf[r1],
+      &payload[usize::try_from(s1.0).unwrap()..usize::try_from(s1.0 + s1.1).unwrap()]
+    );
+    assert_eq!((metrics.block_scans, metrics.boundary_hits), (1, 0));
+
+    let s2 = (u64::try_from(PIECE_BYTES * 2 + 700).unwrap(), 1024u64);
+    let r2 = read_verified_span_into(
+      &harness.log,
+      &mut harness.rows,
+      &mut metrics,
+      id,
+      (at, landed_len),
+      s2,
+      (&mut buf, &mut expected, Some(&mut scan), Some(&mut cache)),
+    )
+    .unwrap();
+    assert_eq!(
+      &buf[r2],
+      &payload[usize::try_from(s2.0).unwrap()..usize::try_from(s2.0 + s2.1).unwrap()]
+    );
+    assert_eq!(metrics.boundary_hits, 1);
+
+    let s3_start = u64::try_from(PIECE_BYTES * 2 + 2000).unwrap();
+    let r3 = read_verified_span_into(
+      &harness.log,
+      &mut harness.rows,
+      &mut metrics,
+      id,
+      (at, landed_len),
+      (s3_start, landed_len - s3_start),
+      (&mut buf, &mut expected, Some(&mut scan), Some(&mut cache)),
+    )
+    .unwrap();
+    assert_eq!(&buf[r3], &payload[usize::try_from(s3_start).unwrap()..]);
+    assert_eq!((metrics.boundary_hits, metrics.block_scans), (2, 2));
+    assert_eq!(metrics.bytes_hashed, landed_len);
+  }
+
+  /// Verifies 1-bit corruption at each offset and deletion of middle `B` row 3 fail closed with
+  /// `LogError::Corrupt` under `B`-row range scan + boundary cache.
+  fn assert_lr2a_corrupt_blocks_rejected(
+    harness: &mut SpillHarness,
+    id: &[u8; 32],
+    (at, landed_len): (u64, u64),
+    flip_offsets: &[usize],
+  ) {
+    let mut buf = Vec::new();
+    let mut expected = Vec::new();
+    let mut scan = ScanScratch::default();
+    let image = harness.log.file().durable_image().unwrap();
+    for &flip_offset in flip_offsets {
+      let mut tampered = image.clone();
+      let disk_pos = usize::try_from(at).unwrap() + flip_offset;
+      tampered[disk_pos] ^= 0x01;
+      let bad_file = sim_from_image(&tampered, 303);
+      let preamble_len = u64::try_from(SEAL_PREAMBLE_BYTES).unwrap();
+      let bad_log =
+        ChangesetLog::recover_sealed(bad_file, preamble_len, harness.seal, |_, _| {}).unwrap();
+      let mut fresh_cache = VerifiedBlockCache::default();
+      let mut fresh_metrics = PieceMetrics::default();
+      let err = read_verified_span_into(
+        &bad_log,
+        &mut harness.rows,
+        &mut fresh_metrics,
+        id,
+        (at, landed_len),
+        (0, landed_len),
+        (
+          &mut buf,
+          &mut expected,
+          Some(&mut scan),
+          Some(&mut fresh_cache),
+        ),
+      );
+      assert!(
+        matches!(err, Err(StoreError::Log(LogError::Corrupt(_)))),
+        "expected Corrupt on bit flip at payload offset {flip_offset}, got {err:?}"
+      );
+    }
+
+    harness.rows.delete(&block_key(at, 3)).unwrap();
+    let mut fresh_cache = VerifiedBlockCache::default();
+    let mut fresh_metrics = PieceMetrics::default();
+    let err = read_verified_span_into(
+      &harness.log,
+      &mut harness.rows,
+      &mut fresh_metrics,
+      id,
+      (at, landed_len),
+      (0, landed_len),
+      (
+        &mut buf,
+        &mut expected,
+        Some(&mut scan),
+        Some(&mut fresh_cache),
+      ),
+    );
+    assert!(matches!(err, Err(StoreError::Log(LogError::Corrupt(_)))));
   }
 }

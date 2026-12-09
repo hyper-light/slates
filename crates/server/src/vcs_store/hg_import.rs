@@ -449,8 +449,10 @@ fn segment_parts(
   if places.len() != segment.texts.len() {
     return None;
   }
-  // Each revision's chunk length as the segment made it, for the index's sizing before it is placed (goal 93, cut 2).
-  match slates_hg::push::sized::chunked(&segment.texts, &places) {
+  let payload_identity = *blake3::hash(&chunks).as_bytes();
+  // Each revision's chunk length and stored locator as the segment made it, for the index's sizing
+  // before it is placed (goal 93, cut 2; LR-1).
+  match slates_hg::push::sized::chunked(&segment.texts, &places, payload_identity) {
     Ok(lengths) => {
       if let Some(importing) = state.vcs_stores.imports.get_mut(&id) {
         importing.sized.extend(lengths);
@@ -459,7 +461,6 @@ fn segment_parts(
     Err(_) => state.count(super::hg_sized::SIZED_REFUSED, 1),
   }
   let sequence = state.vcs_stores.next_changeset(id)?;
-  let payload_identity = *blake3::hash(&chunks).as_bytes();
   let texts =
     crate::repository::hg_run::texts_section(&segment.texts, (payload_identity, Some(&places)));
   let header = slates_store::log::Header {

@@ -603,3 +603,422 @@ fn streamed_past_its_length(change: Change) -> Result<(), crate::render::Refused
   );
   answered
 }
+
+/// Counting `StoredSource` wrapper recording `Want::Rows` calls to prove LR-1 non-vacuity (`0` rows
+/// asked on locator-bearing indexes).
+struct CountingSource<S> {
+  inner: S,
+  row_calls: u64,
+  chunk_calls: u64,
+}
+
+impl<S: StoredSource> StoredSource for CountingSource<S> {
+  fn rows(&mut self, logs: &[(Vec<u8>, Vec<Node>)]) -> Option<Vec<Vec<Option<StoredRevision>>>> {
+    self.row_calls += 1;
+    self.inner.rows(logs)
+  }
+
+  fn chunks(&mut self, places: &[StoredPlace]) -> Option<Vec<Vec<u8>>> {
+    self.chunk_calls += 1;
+    self.inner.chunks(places)
+  }
+}
+
+/// Builds `Landed` entries carrying `LandedPlace` locators for every revision appended to `history`
+/// since `before_counts`, covering both chunked (`29B`) and raw (`33B`) stored forms.
+fn landed_with_locators(
+  history: &History,
+  before_counts: &[(Log<'static>, usize)],
+) -> Vec<crate::push::sized::Landed> {
+  let mut source = history.source();
+  let mut out = Vec::new();
+  for log in history.logs() {
+    let from = before_counts
+      .iter()
+      .find(|(known, _)| *known == log)
+      .map_or(0, |(_, count)| *count);
+    let nodes = history.nodes_of(log)[from..].to_vec();
+    if nodes.is_empty() {
+      continue;
+    }
+    let path = stored_name(log);
+    let rows = source
+      .rows(&[(path.clone(), nodes.clone())])
+      .unwrap()
+      .remove(0);
+    for (offset, (node, row)) in nodes.into_iter().zip(rows).enumerate() {
+      let row = row.unwrap();
+      let rev = u32::try_from(from + offset).unwrap();
+      let bytes = source.chunks(&[row.place]).unwrap().remove(0);
+      let placed = if row.place.chunk {
+        Placed::Chunk(row.place.len)
+      } else {
+        Placed::Raw(&bytes)
+      };
+      let chunk_len = crate::index::chunk_len_of(placed, rev).unwrap();
+      out.push(crate::push::sized::Landed {
+        path: path.clone(),
+        node,
+        len: chunk_len,
+        identity: row.text,
+        base: row.base,
+        place: Some(crate::push::sized::LandedPlace {
+          payload_id: row.place.payload,
+          place_offset: row.place.offset,
+          place_len: u32::try_from(row.place.len).unwrap(),
+          chunk: row.place.chunk,
+        }),
+      });
+    }
+  }
+  out
+}
+
+/// Pre-populates `source`'s chunk payload map for every chunked text in `history` so `chunks()`
+/// resolves 29-byte `HgIndex` `b'S'` locators directly even when `Want::Rows` is never called.
+fn warm_mixed_source(history: &History) -> Mixed<'_> {
+  let mut source = history.source();
+  for log in history.logs() {
+    let nodes = history.nodes_of(log).to_vec();
+    if !nodes.is_empty() {
+      let _ = source.rows(&[(stored_name(log), nodes)]);
+    }
+  }
+  source
+}
+
+/// Streams `history` with `streaming` and `source`, returning `(wire_bytes, rows_calls)`.
+fn drive_streaming_counting(
+  history: &History,
+  mut streaming: crate::render::Streaming,
+) -> (Vec<u8>, u64) {
+  let mut source = CountingSource {
+    inner: warm_mixed_source(history),
+    row_calls: 0,
+    chunk_calls: 0,
+  };
+  let mut out = Vec::new();
+  loop {
+    crate::render::answer_want(&mut streaming, &mut source).unwrap();
+    if !streaming
+      .step(
+        &history.built.index,
+        &history.built.store,
+        &mut room(),
+        &mut out,
+      )
+      .unwrap()
+    {
+      break;
+    }
+  }
+  (out, source.row_calls)
+}
+
+/// Asserts `Indexed::stored_now` and `Indexed::manifest_sized_locators` resolve directly on
+/// `located` (`Some`) and cleanly return `None` on legacy 12B `legacy`.
+fn assert_indexed_direct_locators(legacy: &History, located: &History) {
+  let legacy_view = view_of(&legacy.built, true);
+  let located_view = view_of(&located.built, true);
+  let cs_want = crate::render::Want::Rows {
+    logs: vec![(
+      crate::push::intake::CHANGELOG_PATH.to_vec(),
+      located.changesets.clone(),
+    )],
+  };
+  assert!(crate::serve::getbundle::Store::stored_now(&legacy_view, &cs_want).is_none());
+  let Some(crate::serve::getbundle::Given::Rows(cs_rows)) =
+    crate::serve::getbundle::Store::stored_now(&located_view, &cs_want)
+  else {
+    panic!("LR-1 Indexed::stored_now must resolve changelog Want::Rows directly");
+  };
+  assert_eq!(cs_rows[0].len(), located.changesets.len());
+  assert!(cs_rows[0].iter().all(Option::is_some));
+
+  let file_want = crate::render::Want::Rows {
+    logs: vec![(b"a".to_vec(), located.files[0].clone())],
+  };
+  assert!(crate::serve::getbundle::Store::stored_now(&legacy_view, &file_want).is_none());
+  let Some(crate::serve::getbundle::Given::Rows(file_rows)) =
+    crate::serve::getbundle::Store::stored_now(&located_view, &file_want)
+  else {
+    panic!("LR-1 Indexed::stored_now must resolve file Want::Rows directly");
+  };
+  assert_eq!(file_rows[0].len(), located.files[0].len());
+  assert!(file_rows[0].iter().all(Option::is_some));
+
+  let mf_positions: Vec<u64> = (0..located.manifests.len())
+    .map(|pos| u64::try_from(pos).unwrap())
+    .collect();
+  assert!(
+    crate::serve::getbundle::Store::manifest_sized_locators(&legacy_view, &mf_positions).is_none()
+  );
+  let mf_locators =
+    crate::serve::getbundle::Store::manifest_sized_locators(&located_view, &mf_positions).unwrap();
+  assert_eq!(mf_locators.len(), mf_positions.len());
+}
+
+/// LR-1 (29B chunk + 33B raw `S`-row locators + incremental push + `Walk` bypass):
+/// Do: land a multi-file history (inline + split logs, chunked + raw stored forms) in two pushes
+/// onto two identical histories — one sized via legacy 12B `keep_sized`, the other via
+/// `push::sized::keep` with `LandedPlace` locators. Stream V1, V2, and full `getbundle` (`Walk`).
+/// Expect: byte-for-byte identical outputs across V1, V2, and `getbundle`, with `Want::Rows == 0`
+/// and `sized_locator_hits() > before` on the locator-bearing index.
+#[test]
+fn lr1_sized_locators_stream_byte_identical_with_zero_want_rows_across_initial_and_incremental_pushes()
+ {
+  let landing1 = vec![
+    Change {
+      files: vec![(0, 70_000, true), (1, 128, true)],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    },
+    Change {
+      files: vec![(0, 70_000, true), (2, 64, true)],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    },
+  ];
+  let landing2 = vec![Change {
+    files: vec![(0, 256, false), (1, 96, false), (2, 40, false)],
+    changeset_chunk: false,
+    manifest_chunk: false,
+  }];
+
+  let mut legacy = History::new();
+  land(&mut legacy, &landing1, Sizing::Landed);
+  land(&mut legacy, &landing2, Sizing::Landed);
+
+  let mut located = History::new();
+  for landing in [&landing1, &landing2] {
+    let before: Vec<(Log<'static>, usize)> = located
+      .logs()
+      .into_iter()
+      .map(|log| (log, located.nodes_of(log).len()))
+      .collect();
+    for change in landing {
+      located.append(change);
+    }
+    let batch = landed_with_locators(&located, &before);
+    crate::push::sized::keep(&mut located.built.index, &mut located.built.store, &batch).unwrap();
+  }
+
+  let hits_before = crate::render::sized_locator_hits();
+  let (legacy_v1, legacy_v1_rows) =
+    drive_streaming_counting(&legacy, crate::render::Streaming::default());
+  let (located_v1, located_v1_rows) =
+    drive_streaming_counting(&located, crate::render::Streaming::default());
+  assert!(legacy_v1_rows > 0 && located_v1_rows == 0);
+  assert_eq!(located_v1, legacy_v1);
+
+  let (legacy_v2, _) = drive_streaming_counting(&legacy, crate::render::Streaming::v2());
+  let (located_v2, located_v2_rows) =
+    drive_streaming_counting(&located, crate::render::Streaming::v2());
+  assert_eq!(located_v2_rows, 0);
+  assert_eq!(located_v2, legacy_v2);
+  assert!(crate::render::sized_locator_hits() > hits_before);
+
+  assert_indexed_direct_locators(&legacy, &located);
+}
+
+/// Slice of borrowed HTTP header `(name, value)` pairs for test helpers.
+type HttpHeaders<'a> = &'a [(&'a [u8], &'a [u8])];
+
+/// Runs one HTTP streamed request against `(view, history)` and asserts `exact_wire_len()` matches
+/// emitted bytes down to the last byte when `want_exact` holds (or is `None` otherwise).
+fn assert_http_exact_wire_len(
+  view: &Indexed<'_>,
+  history: &History,
+  (query, headers, want_exact): (&[u8], HttpHeaders<'_>, bool),
+) {
+  struct FirstEngine;
+  impl crate::serve::http::Compressor for FirstEngine {
+    fn choose(
+      &mut self,
+      _media: crate::serve::http::Media,
+      engines: &[crate::compression::Engine],
+      _length: u64,
+    ) -> crate::serve::http::Compression {
+      let engine = engines
+        .first()
+        .copied()
+        .unwrap_or(crate::compression::Engine::Uncompressed);
+      crate::serve::http::Compression {
+        engine,
+        level: *engine.levels().start(),
+      }
+    }
+  }
+  let mut comp = FirstEngine;
+  let req = crate::http::Request {
+    query,
+    headers,
+    body: &[],
+  };
+  let crate::serve::http::Begun::Streamed(mut streamed) =
+    crate::serve::http::begin(view, &req, 4096, &mut comp, &mut room())
+  else {
+    panic!("expected Begun::Streamed");
+  };
+  let announced = streamed.exact_wire_len();
+  assert_eq!(announced.is_some(), want_exact);
+  let mut source = history.source();
+  let mut out = Vec::new();
+  loop {
+    if let Some(want) = crate::render::StoreWants::wants(&*streamed).cloned() {
+      match want {
+        crate::render::Want::Rows { logs } => {
+          crate::render::StoreWants::give_rows(&mut *streamed, source.rows(&logs).unwrap());
+        }
+        crate::render::Want::Chunks { places } => {
+          crate::render::StoreWants::give_chunks(&mut *streamed, source.chunks(&places).unwrap());
+        }
+        crate::render::Want::Texts { .. } => panic!("unexpected texts"),
+      }
+    }
+    let mut slice_room = Admission::new(if want_exact { 100_000 } else { 256_000 });
+    if !streamed.step(view, &mut slice_room, &mut out).unwrap() {
+      break;
+    }
+  }
+  if let Some(exact) = announced {
+    assert_eq!(u64::try_from(out.len()).unwrap(), exact);
+  }
+}
+
+/// LR-3 (exact `Content-Length` on uncompressed `stream_out` and `stream2`, `None` when compressed
+/// or unsized):
+/// Do: stream `stream_out` and `getbundle?stream=1` across publishing and non-publishing (with
+/// `phaseroots` + `[c]` caches) histories whose payload exceeds `131_072` bytes using small slices
+/// (`100_000` bytes/step). Expect: `exact_wire_len()` equals `emitted.len()` to the exact byte for
+/// every uncompressed stream, and returns `None` for compressed (`zstd`) streams.
+#[test]
+fn lr3_exact_wire_len_matches_emitted_bytes_for_stream_out_and_stream2_with_phaseroots_and_caches()
+{
+  let mut history = History::new();
+  land(
+    &mut history,
+    &vec![
+      Change {
+        files: vec![(0, 80_000, true), (1, 100, true)],
+        changeset_chunk: true,
+        manifest_chunk: true,
+      },
+      Change {
+        files: vec![(0, 80_000, true), (2, 120, true)],
+        changeset_chunk: true,
+        manifest_chunk: true,
+      },
+    ],
+    Sizing::Landed,
+  );
+  let stream2_q = b"cmd=getbundle&bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&stream=1";
+  for publishing in [true, false] {
+    let roots = if publishing {
+      Vec::new()
+    } else {
+      vec![crate::phases::PhaseHead {
+        phase: crate::phases::Phase::Draft,
+        node: history.built.nodes[1],
+      }]
+    };
+    let state = State {
+      roots: &roots,
+      bookmarks: &[],
+      publishing,
+      markers: &[],
+    };
+    let view = Indexed::new(
+      &history.built.index,
+      &history.built.store,
+      state,
+      (
+        crate::render::StepCopy::unlearned(u64::MAX, 64),
+        &mut room(),
+      ),
+    )
+    .unwrap();
+    assert_http_exact_wire_len(&view, &history, (b"cmd=stream_out", &[], true));
+    assert_http_exact_wire_len(
+      &view,
+      &history,
+      (
+        stream2_q,
+        &[(b"X-HgProto-1", b"0.1 0.2 comp=none,zstd")],
+        true,
+      ),
+    );
+    assert_http_exact_wire_len(
+      &view,
+      &history,
+      (stream2_q, &[(b"X-HgProto-1", b"0.1 0.2 comp=zstd")], false),
+    );
+  }
+}
+
+/// LR-4 (inline log chunk prefetch in `Streaming::peek_next_chunks`):
+/// Do: build a history of small inline file logs, size with locators, advance `Streaming::v2()`
+/// until the first chunk batch is ready in `Stage::Index`, and call `peek_next_chunks`.
+/// Expect: `peek_next_chunks` returns `Some(places)` (non-empty) for inline file logs instead of
+/// `None`.
+#[test]
+fn lr4_peek_next_chunks_prefetches_inline_file_logs() {
+  let mut history = History::new();
+  let landing = vec![
+    Change {
+      files: vec![(0, 4_000, true), (1, 4_000, true), (2, 4_000, true)],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    },
+    Change {
+      files: vec![(0, 4_000, true), (1, 4_000, true), (2, 4_000, true)],
+      changeset_chunk: true,
+      manifest_chunk: true,
+    },
+  ];
+  for change in &landing {
+    history.append(change);
+  }
+  let batch = landed_with_locators(&history, &[]);
+  crate::push::sized::keep(&mut history.built.index, &mut history.built.store, &batch).unwrap();
+
+  let mut streaming = crate::render::Streaming::v2();
+  let mut source = warm_mixed_source(&history);
+  let mut out = Vec::new();
+  let mut saw_inline_prefetch = false;
+  for _ in 0..64 {
+    if let Some(want) = streaming.wants().cloned() {
+      match want {
+        crate::render::Want::Rows { logs } => streaming.give_rows(source.rows(&logs).unwrap()),
+        crate::render::Want::Chunks { places } => {
+          streaming.give_chunks(source.chunks(&places).unwrap());
+          if let Some(next) = streaming.peek_next_chunks(16_384)
+            && !next.is_empty()
+          {
+            saw_inline_prefetch = true;
+            break;
+          }
+        }
+        crate::render::Want::Texts { .. } => panic!("unexpected texts"),
+      }
+    }
+    // Use a room large enough to gather all 5 inline logs into `held`, yet small enough that the
+    // first chunk batch takes only a prefix of chunks so `peek_next_chunks` prefetches the rest.
+    let mut tight = Admission::new(6_000);
+    if !streaming
+      .step(
+        &history.built.index,
+        &history.built.store,
+        &mut tight,
+        &mut out,
+      )
+      .unwrap()
+    {
+      break;
+    }
+  }
+  assert!(
+    saw_inline_prefetch,
+    "LR-4 must allow peek_next_chunks on inline file logs"
+  );
+}

@@ -29,13 +29,13 @@
 //! arrival (w-hg's piece (b)), which [`crate::revlog_chunk`] serves alike.
 
 use core::hash::BuildHasher;
-use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, VecDeque};
 
 use slates_vcs::ContentStore;
 
 use crate::import::record::{kept, write_text};
-use crate::index::{EntryNumbers, HgIndex, Log, NONE};
+use crate::index::{EntryNumbers, HgIndex, Log, NONE, RenderedExact, SizedEntry};
 use crate::node::CollisionAttack;
 use crate::phases::PhaseHead;
 use crate::read::to_u64;
@@ -249,28 +249,94 @@ fn may_inline(log: Log<'_>) -> bool {
   log != Log::Changelog
 }
 
-/// The files a stream sends of `log` holding `revisions` whose chunks hold `data` bytes, and their bytes: an inline log
-/// one file of its entries and chunks, a split one its index file and (where it holds any chunk) its data file. What
-/// the count walk sizes each log as, and what the index keeps as revisions land ([`HgIndex::keep_sized`]).
-pub(crate) fn rendered_files(
-  log: Log<'_>,
-  (revisions, data): (u32, u64),
-) -> crate::index::Rendered {
+/// Exact unsigned varint byte length matching [`put_uvarint`].
+pub(crate) fn uvarint_len(mut value: u64) -> u64 {
+  let mut len = 1_u64;
+  value >>= UVARINT_SHIFT;
+  while value > 0 {
+    len = len.saturating_add(1);
+    value >>= UVARINT_SHIFT;
+  }
+  len
+}
+
+/// Exact V2 `stream2` entry header byte length matching [`write_entry_head`]
+/// (`1B source + uvarint(name.len()) + uvarint(size) + name.len()`).
+pub(crate) fn v2_entry_head_len(name: &[u8], size: u64) -> u64 {
+  let name_len = to_u64(name.len());
+  1_u64
+    .saturating_add(uvarint_len(name_len))
+    .saturating_add(uvarint_len(size))
+    .saturating_add(name_len)
+}
+
+/// Exact V1 `stream_out` file header line length matching [`write_file_line`]
+/// (`encode_dir(name).len() + 1B NUL + decimal(size).len() + 1B '\n'`).
+fn v1_file_head_len(name: &[u8], size: u64) -> u64 {
+  let encoded_len = to_u64(encode_dir(name).len());
+  let size_len = to_u64(crate::decimal::Decimal::unsigned(size).as_bytes().len());
+  encoded_len.saturating_add(size_len).saturating_add(2)
+}
+
+/// Store path (before `encodedir`) of `log` with `suffix` (`b".i"` or `b".d"`).
+fn log_store_path(log: Log<'_>, suffix: &[u8]) -> Vec<u8> {
+  match log {
+    Log::Changelog => [b"00changelog".as_slice(), suffix].concat(),
+    Log::Manifest => [b"00manifest".as_slice(), suffix].concat(),
+    Log::File(path) => [DATA, path, suffix].concat(),
+  }
+}
+
+/// Exact stream totals for `log` holding `revisions` whose chunks hold `data` bytes: files, raw
+/// file bytes, exact V1 `stream_out` header bytes, and exact V2 `stream2` entry header bytes.
+pub(crate) fn rendered_totals(log: Log<'_>, (revisions, data): (u32, u64)) -> RenderedExact {
   let entries = u64::from(revisions).saturating_mul(to_u64(ENTRY_BYTES));
-  let files = if revlog_chunk::inline(may_inline(log), data) {
-    [entries.saturating_add(data), 0]
+  let (i_bytes, d_bytes) = if revlog_chunk::inline(may_inline(log), data) {
+    (entries.saturating_add(data), 0)
   } else {
-    [entries, data]
+    (entries, data)
   };
-  files
-    .iter()
-    .filter(|bytes| **bytes > 0)
-    .fold(crate::index::Rendered::default(), |kept, bytes| {
-      crate::index::Rendered {
-        files: kept.files.saturating_add(1),
-        bytes: kept.bytes.saturating_add(*bytes),
-      }
-    })
+  let mut totals = RenderedExact::default();
+  for (suffix, size) in [(b".i".as_slice(), i_bytes), (b".d".as_slice(), d_bytes)] {
+    if size == 0 {
+      continue;
+    }
+    let name = log_store_path(log, suffix);
+    totals.files = totals.files.saturating_add(1);
+    totals.bytes = totals.bytes.saturating_add(size);
+    totals.v1_head_bytes = totals
+      .v1_head_bytes
+      .saturating_add(v1_file_head_len(&name, size));
+    totals.v2_head_bytes = totals
+      .v2_head_bytes
+      .saturating_add(v2_entry_head_len(&name, size));
+  }
+  totals
+}
+
+/// Exact V1 `stream_out` wire body byte length for `index` (`0\n<files> <bytes>\n` + all file
+/// header lines + all raw file bytes when sized and streamable, or `None` otherwise so HTTP falls
+/// back safely to chunked encoding).
+pub(crate) fn exact_v1_wire_len(index: &HgIndex) -> Option<u64> {
+  let exact = index.rendered_exact()?;
+  let files_digits = to_u64(
+    crate::decimal::Decimal::unsigned(exact.files)
+      .as_bytes()
+      .len(),
+  );
+  let bytes_digits = to_u64(
+    crate::decimal::Decimal::unsigned(exact.bytes)
+      .as_bytes()
+      .len(),
+  );
+  // Format: `0\n` (2 bytes) + `<files>` + ` ` (1 byte) + `<bytes>` + `\n` (1 byte).
+  Some(
+    4_u64
+      .saturating_add(files_digits)
+      .saturating_add(bytes_digits)
+      .saturating_add(exact.v1_head_bytes)
+      .saturating_add(exact.bytes),
+  )
 }
 
 /// One log rendered as a revlog (module docs): its index file, and its data file where it is split.
@@ -639,11 +705,27 @@ std::thread_local! {
   /// Non-vacuity counter: flat contiguous chunk batches delivered via [`StoreWants::give_chunks_flat`]
   /// on this thread.
   static FLAT_CHUNK_BATCHES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+  /// Non-vacuity counter: stream revisions resolved directly from 29-byte `HgIndex` `b'S'` rows
+  /// without emitting `Want::Rows` or building `FirstBase` hash tables (LR-1).
+  static SIZED_LOCATOR_HITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
 /// Non-vacuity counter: total flat chunk batches delivered on this thread.
 pub fn flat_chunk_batches() -> u64 {
   FLAT_CHUNK_BATCHES.with(core::cell::Cell::get)
+}
+
+/// Non-vacuity counter: total revisions resolved directly via `HgIndex` sized locators (skipping
+/// `Want::Rows`) on this thread.
+pub fn sized_locator_hits() -> u64 {
+  SIZED_LOCATOR_HITS.with(core::cell::Cell::get)
+}
+
+/// Records `count` revisions resolved directly via `HgIndex` sized locators on this thread.
+pub(crate) fn record_sized_locator_hits(count: u64) {
+  if count > 0 {
+    SIZED_LOCATOR_HITS.with(|hits| hits.set(hits.get().saturating_add(count)));
+  }
 }
 
 /// Non-vacuity counter: total sequential `rbc-revs-v2` changelog range scans executed on this
@@ -829,15 +911,116 @@ impl FirstBase {
   }
 }
 
+/// Direct stored chunk location and resolved delta base read from an `HgIndex` 29-byte `b'S'`
+/// row without querying `Store` `I` rows or building a `FirstBase` hash table (LR-1).
+#[derive(Clone, Copy, Debug)]
+struct DirectRev {
+  /// Where the revision's chunk lies in the changeset store.
+  place: StoredPlace,
+  /// Revision number in the same log whose text is this delta's base, or [`NONE`] for whole.
+  base_rev: u32,
+}
+
+/// Per-revision storage metadata held for a [`StoredLog`]: either resolved directly from `HgIndex`
+/// 29-byte `b'S'` rows (zero `Want::Rows`, zero `FirstBase`) or fetched via legacy `Want::Rows`.
+#[derive(Debug)]
+enum LogRevisions {
+  /// Direct `HgIndex` `b'S'`-row locators.
+  Direct(Vec<DirectRev>),
+  /// Legacy `Store` `I`-row lookup via `Want::Rows` + keyed `FirstBase`.
+  Fetched {
+    revisions: Vec<StoredRevision>,
+    first: FirstBase,
+  },
+}
+
+impl LogRevisions {
+  fn len(&self) -> usize {
+    match self {
+      Self::Direct(revs) => revs.len(),
+      Self::Fetched { revisions, .. } => revisions.len(),
+    }
+  }
+
+  fn place(&self, idx: usize) -> Option<StoredPlace> {
+    match self {
+      Self::Direct(revs) => revs.get(idx).map(|rev| rev.place),
+      Self::Fetched { revisions, .. } => revisions.get(idx).map(|row| row.place),
+    }
+  }
+
+  /// Resolves `(is_based, entry_base, place)` for `rev` of `log` with changelog `chain_base`.
+  fn resolve_entry_base(
+    &self,
+    log: Log<'_>,
+    rev: u32,
+    chain_base: u32,
+  ) -> Option<(bool, u32, StoredPlace)> {
+    let idx = usize::try_from(rev).ok()?;
+    let (base_rev, place) = match self {
+      Self::Direct(revs) => {
+        let row = revs.get(idx)?;
+        let base_rev = (row.base_rev != NONE).then_some(row.base_rev);
+        (base_rev, row.place)
+      }
+      Self::Fetched { revisions, first } => {
+        let row = revisions.get(idx)?;
+        let base_rev = match row.base {
+          None => None,
+          Some(base_id) => Some(first.get(&base_id)?),
+        };
+        (base_rev, row.place)
+      }
+    };
+    let (based, entry_base) = match base_rev {
+      None => (false, rev),
+      Some(base) if base < rev => match log {
+        // No generaldelta ([`CHANGELOG_HEADER`]): against the revision before, naming chain start.
+        Log::Changelog if Some(base) == rev.checked_sub(1) => (true, chain_base),
+        Log::Changelog => return None,
+        _ => (true, base),
+      },
+      Some(_) => return None,
+    };
+    Some((based, entry_base, place))
+  }
+
+  /// Fast validation for inline log coalescing without building a throwaway [`Entry`].
+  fn inline_rev_base_ok(&self, rev: u32) -> Option<u32> {
+    let idx = usize::try_from(rev).ok()?;
+    match self {
+      Self::Direct(revs) => {
+        let row = revs.get(idx)?;
+        if !row.place.chunk {
+          return None;
+        }
+        if row.base_rev == NONE {
+          Some(rev)
+        } else {
+          (row.base_rev < rev).then_some(row.base_rev)
+        }
+      }
+      Self::Fetched { revisions, first } => {
+        let row = revisions.get(idx)?;
+        if !row.place.chunk {
+          return None;
+        }
+        match row.base {
+          None => Some(rev),
+          Some(base_id) => first.get(&base_id).filter(|base| *base < rev),
+        }
+      }
+    }
+  }
+}
+
 /// The store's rows of a log the walk holds: its number among the logs given (which tags its chunks), each revision's
-/// stored form, the first revision of each text (built lazily only when at least one revision carries a delta base),
-/// its index entries, its kept chunk lengths, and the log after it.
+/// stored form, its index entries, its kept chunk lengths, and the log after it.
 #[derive(Debug)]
 struct StoredLog {
   seq: u64,
   log: Walked,
-  revisions: Vec<StoredRevision>,
-  first: FirstBase,
+  revisions: LogRevisions,
   /// Each revision's index entry as the gathering read it, one range walk of the log ([`HgIndex::numbers_from`]): what
   /// its index row is written from, with no search of the index a row.
   numbers: Vec<EntryNumbers>,
@@ -1005,6 +1188,9 @@ pub struct Streaming {
   gather_trace: Vec<GatherTraced>,
   /// The base the last entry written names: for the changelog, its delta chain's start ([`CHANGELOG_HEADER`]).
   chain_base: u32,
+  /// Memoized `b'P'` payload-table lookups (`payload_idx -> PayloadId`), bounded by distinct
+  /// landed segments in this repository (~tens of entries).
+  payload_cache: BTreeMap<u32, crate::index::PayloadId>,
 }
 
 /// A log the count walk sized, for the index to keep ([`Recount::keep_counted`]): each revision's chunk length.
@@ -1045,23 +1231,55 @@ pub enum Counted {
   },
 }
 
-/// A [`Want::Rows`] being gathered (main 01a20182's order of 2026-11-22 10:40: a stream of a 57,054-changeset history
-/// spun its shard past a second gathering the changelog's nodes in one step): the logs gathered whole, their walk,
-/// their index entries, their kept chunk lengths, the bytes their rows will take, and the log being gathered.
+/// One completed log gathered directly from `HgIndex` 29-byte `b'S'` rows (zero `Want::Rows`).
+#[derive(Debug)]
+struct GatheredDirect {
+  log: Walked,
+  revisions: Vec<DirectRev>,
+  numbers: Vec<EntryNumbers>,
+  spans: Vec<u32>,
+  next: Option<Walked>,
+}
+
+/// Explicit mode of the current [`Gathering`] batch: either every completed log resolved directly
+/// from `HgIndex` 29-byte `b'S'` rows or it collects `(path, nodes)` for legacy `Want::Rows`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherMode {
+  /// No log has completed yet.
+  Undecided,
+  /// Every completed log resolved directly from `HgIndex` `b'S'`-row locators.
+  Direct,
+  /// One or more logs require `Want::Rows`.
+  Legacy,
+}
+
+/// A [`Want::Rows`] (or direct `HgIndex` locator batch) being gathered: completed logs, the log
+/// being walked, its index entries, its kept chunk lengths, and its byte charge.
 #[derive(Debug)]
 struct Gathering {
-  /// Each log gathered: its name and its revisions' nodes, in order.
+  /// Whether this batch resolves directly from `HgIndex` or emits legacy `Want::Rows`.
+  mode: GatherMode,
+  /// Whether direct `HgIndex` resolution is permitted for this gathering (false during `Recount`).
+  allow_direct: bool,
+  /// Completed direct logs ready to push straight into `Streaming::held`.
+  direct_logs: Vec<GatheredDirect>,
+  /// Each legacy log gathered: its name and its revisions' nodes, in order.
   logs: Vec<(Vec<u8>, Vec<Node>)>,
-  /// Those logs as the walk names them.
+  /// Those legacy logs as the walk names them.
   wanted: Vec<Walked>,
-  /// Each of those logs' index entries, in order.
+  /// Each of those legacy logs' index entries, in order.
   numbers: Vec<Vec<EntryNumbers>>,
-  /// Each of those logs' kept chunk lengths and the log after it, in order.
+  /// Each of those legacy logs' kept chunk lengths and the log after it, in order.
   spans: Vec<(Vec<u32>, Option<Walked>)>,
   /// What their rows will take.
   bytes: u64,
-  /// The log being gathered, its next revision, and its nodes so far.
+  /// The log being gathered, its next revision, and its legacy nodes so far (populated only when
+  /// `!at_direct_ok`).
   at: (Walked, u32, Vec<Node>),
+  /// Direct revision locators for the log being gathered while `at_direct_ok` holds.
+  at_direct: Vec<DirectRev>,
+  /// Whether every revision seen so far in `at` resolved via a 29-byte `S` row locator.
+  at_direct_ok: bool,
   /// The index entries of the log being gathered, so far.
   at_numbers: Vec<EntryNumbers>,
   /// The kept chunk lengths of the log being gathered, so far.
@@ -1076,14 +1294,19 @@ struct Gathering {
 
 impl Gathering {
   /// A gathering from `log`'s first revision.
-  fn at(log: Walked) -> Gathering {
+  fn at(log: Walked, allow_direct: bool) -> Gathering {
     Gathering {
+      mode: GatherMode::Undecided,
+      allow_direct,
+      direct_logs: Vec::new(),
       logs: Vec::new(),
       wanted: Vec::new(),
       numbers: Vec::new(),
       spans: Vec::new(),
       bytes: 0,
       at: (log, 0, Vec::new()),
+      at_direct: Vec::new(),
+      at_direct_ok: allow_direct,
       at_numbers: Vec::new(),
       at_spans: Vec::new(),
       at_log_number: None,
@@ -1091,15 +1314,53 @@ impl Gathering {
     }
   }
 
+  /// Whether at least one full log has already completed in this batch.
+  fn has_completed(&self) -> bool {
+    !self.logs.is_empty() || !self.direct_logs.is_empty()
+  }
+
+  /// Demotes the currently open log from direct to legacy `Want::Rows` mode, backfilling its
+  /// already-walked nodes from `at_numbers`.
+  fn demote_at_to_legacy(&mut self) {
+    if !self.at_direct_ok {
+      return;
+    }
+    self.at_direct_ok = false;
+    self.at_direct.clear();
+    self.at.2.reserve(self.at_numbers.len());
+    for numbers in &self.at_numbers {
+      self.at.2.push(numbers.node);
+    }
+  }
+
   /// The log being gathered, gathered whole: `next` the log after it, which is gathered next where there is one.
   fn log_ended(&mut self, next: Option<Walked>) {
     let (log, _, nodes) = core::mem::replace(&mut self.at, (Walked::Changelog, 0, Vec::new()));
-    self.logs.push((log.stored_name(), nodes));
-    self.wanted.push(log);
-    self.numbers.push(core::mem::take(&mut self.at_numbers));
-    self
-      .spans
-      .push((core::mem::take(&mut self.at_spans), next.clone()));
+    let numbers = core::mem::take(&mut self.at_numbers);
+    let spans = core::mem::take(&mut self.at_spans);
+    let direct = core::mem::take(&mut self.at_direct);
+    if self.at_direct_ok && !direct.is_empty() && direct.len() == numbers.len() {
+      self.mode = GatherMode::Direct;
+      self.direct_logs.push(GatheredDirect {
+        log,
+        revisions: direct,
+        numbers,
+        spans,
+        next: next.clone(),
+      });
+    } else {
+      self.mode = GatherMode::Legacy;
+      let legacy_nodes = if nodes.len() == numbers.len() {
+        nodes
+      } else {
+        numbers.iter().map(|entry| entry.node).collect()
+      };
+      self.logs.push((log.stored_name(), legacy_nodes));
+      self.wanted.push(log);
+      self.numbers.push(numbers);
+      self.spans.push((spans, next.clone()));
+    }
+    self.at_direct_ok = self.allow_direct && self.mode != GatherMode::Legacy;
     self.at_log_number = None;
     self.at_bytes = 0;
     if let Some(next) = next {
@@ -1110,7 +1371,7 @@ impl Gathering {
   /// Whether one more row of `row_bytes` would take the gathering past `room` with a log gathered before the one being
   /// gathered (the first is gathered whole whatever its size, as one log's rows at least make an ask).
   fn past_room(&self, (room, row_bytes): (u64, u64)) -> bool {
-    !self.logs.is_empty() && self.bytes.saturating_add(row_bytes) > room
+    self.has_completed() && self.bytes.saturating_add(row_bytes) > room
   }
 
   /// The log being gathered left for the next ask, its rows given back.
@@ -1119,13 +1380,29 @@ impl Gathering {
     self.at_bytes = 0;
     self.at.1 = 0;
     self.at.2.clear();
+    self.at_direct.clear();
+    self.at_direct_ok = self.allow_direct && self.mode != GatherMode::Legacy;
     self.at_numbers.clear();
     self.at_spans.clear();
   }
 
-  /// One row of the log being gathered taken: its numbers, its kept chunk length where one is, `row_bytes` its cost.
-  fn take(&mut self, (numbers, span): (EntryNumbers, Option<u32>), row_bytes: u64) {
-    self.at.2.push(numbers.node);
+  /// One row of the log being gathered taken: its numbers, its kept chunk length, and optional
+  /// direct locator, `row_bytes` its cost.
+  fn take(
+    &mut self,
+    (numbers, span, direct): (EntryNumbers, Option<u32>, Option<DirectRev>),
+    row_bytes: u64,
+  ) {
+    if self.at_direct_ok {
+      if let Some(direct) = direct {
+        self.at_direct.push(direct);
+      } else {
+        self.demote_at_to_legacy();
+        self.at.2.push(numbers.node);
+      }
+    } else {
+      self.at.2.push(numbers.node);
+    }
     self.at_numbers.push(numbers);
     self.at_spans.extend(span);
     self.at.1 = self.at.1.saturating_add(1);
@@ -1237,6 +1514,7 @@ impl Default for Streaming {
       sized: VecDeque::new(),
       sizing: Vec::new(),
       chain_base: 0,
+      payload_cache: BTreeMap::new(),
       tally: StageTally::default(),
       step_copy: None,
       #[cfg(test)]
@@ -1320,8 +1598,7 @@ impl Streaming {
       self.held.push_back(StoredLog {
         seq: self.next_seq,
         log,
-        revisions,
-        first,
+        revisions: LogRevisions::Fetched { revisions, first },
         numbers,
         spans,
         data,
@@ -1329,6 +1606,31 @@ impl Streaming {
       });
       self.next_seq = self.next_seq.saturating_add(1);
     }
+  }
+
+  /// Installs directly resolved `HgIndex` locator logs into `self.held` with zero `Want::Rows`
+  /// round-trip and counts them in [`sized_locator_hits`].
+  fn install_direct_logs(&mut self, direct_logs: Vec<GatheredDirect>) {
+    let mut hits = 0_u64;
+    for item in direct_logs {
+      hits = hits.saturating_add(to_u64(item.revisions.len()));
+      let data = item
+        .spans
+        .iter()
+        .map(|length| u64::from(*length))
+        .fold(0_u64, u64::saturating_add);
+      self.held.push_back(StoredLog {
+        seq: self.next_seq,
+        log: item.log,
+        revisions: LogRevisions::Direct(item.revisions),
+        numbers: item.numbers,
+        spans: item.spans,
+        data,
+        next: item.next,
+      });
+      self.next_seq = self.next_seq.saturating_add(1);
+    }
+    record_sized_locator_hits(hits);
   }
 
   /// The chunks a [`Want::Chunks`] asked for, in order.
@@ -1350,8 +1652,8 @@ impl Streaming {
   }
 
   /// Peeks the next contiguous batch of chunk places that will be needed after the currently
-  /// buffered chunk batch is consumed (or for a split log's upcoming `.d` section while its `.i`
-  /// index is being emitted), bounded to `room.min(u32::MAX)` bytes, without mutating stream state.
+  /// buffered chunk batch is consumed (or across upcoming inline and split logs in `self.held`),
+  /// bounded to `room.min(u32::MAX)` bytes, without mutating stream state (LR-4).
   pub fn peek_next_chunks(&self, room: u64) -> Option<Vec<StoredPlace>> {
     if self.want.is_some() || self.stage == Stage::Done || self.held.is_empty() {
       return None;
@@ -1364,13 +1666,14 @@ impl Streaming {
           Places::All
         };
         (last_seq, last_rev.checked_add(1)?, asked)
-      } else if matches!(self.stage, Stage::Index(_, _)) {
+      } else if let Stage::Index(rev, _) = self.stage {
         let front = self.held.front()?;
         let inline = revlog_chunk::inline(may_inline(front.log.log()), front.data);
-        if inline || front.data == 0 {
-          return None;
-        }
-        (front.seq, 0, Places::All)
+        let start_rev = if inline { rev } else { 0 };
+        (front.seq, start_rev, Places::All)
+      } else if let Stage::Data(rev) = self.stage {
+        let front = self.held.front()?;
+        (front.seq, rev, Places::All)
       } else {
         return None;
       };
@@ -1496,10 +1799,9 @@ impl Streaming {
     core::mem::take(&mut self.tally)
   }
 
-  /// Whether the rows of `log` are held; asks for them when not, with the logs after it, as many as the room the last
-  /// step was given holds (one at least). The ask's nodes, index entries and kept chunk lengths are gathered within
-  /// [`Streaming::set_step_copy`] (or [`rows_a_step`] rows a step where none is set), so no step reads a whole log's
-  /// rows, however long.
+  /// Whether the rows of `log` are held; gathers directly from `HgIndex` 29-byte `b'S'` rows when
+  /// available (returning `Ok(true)` immediately with zero `Want::Rows`) or emits `Want::Rows` for
+  /// unsized / legacy 12-byte logs.
   fn rows_held(
     &mut self,
     index: &HgIndex,
@@ -1513,12 +1815,17 @@ impl Streaming {
         }
         self.held.pop_front();
       }
-      self.gathering = Some(Gathering::at(log.clone()));
+      let allow_direct = !matches!(self.stage, Stage::Counting(_));
+      self.gathering = Some(Gathering::at(log.clone(), allow_direct));
     }
     let mut step = GatherStep::begin(store, self.step_copy);
     let room = self.room_hint;
     let ended = match self.gathering.as_mut() {
-      Some(gathering) => gather(gathering, (index, store), (&mut step, room))?,
+      Some(gathering) => gather(
+        gathering,
+        (index, store, &mut self.payload_cache),
+        (&mut step, room),
+      )?,
       None => GatherEnd::Logs,
     };
     let reads = store.reads().saturating_sub(step.reads_at);
@@ -1533,6 +1840,10 @@ impl Streaming {
     if ended != GatherEnd::Budget
       && let Some(gathering) = self.gathering.take()
     {
+      if gathering.mode == GatherMode::Direct {
+        self.install_direct_logs(gathering.direct_logs);
+        return Ok(self.held.front().is_some_and(|front| front.log == *log));
+      }
       self.want = Some(Want::Rows {
         logs: gathering.logs,
       });
@@ -1637,9 +1948,9 @@ impl Streaming {
       .or_else(|| self.held.iter().find(|held| held.seq == seq))?;
     stored
       .revisions
-      .get(usize::try_from(rev).ok()?)
-      .filter(|row| row.place.chunk)
-      .map(|row| row.place.len)
+      .place(usize::try_from(rev).ok()?)
+      .filter(|place| place.chunk)
+      .map(|place| place.len)
   }
 
   /// Revision `rev`'s chunk of the log numbered `seq` written to `out` from `plain`, its place's bytes: as they lie where
@@ -1691,16 +2002,20 @@ impl Streaming {
     let (mut places, mut tags, mut bytes) = (Vec::new(), Vec::new(), 0_u64);
     'logs: for held in self.held.iter().skip(start) {
       let from = if held.seq == seq { rev } else { 0 };
-      for (at, row) in (0_u32..)
-        .zip(&held.revisions)
-        .skip(usize::try_from(from).map_err(|_| Refused::TooLong)?)
-        .filter(|(_, row)| places_asked == Places::All || !row.place.chunk)
-      {
-        if !places.is_empty() && bytes.saturating_add(row.place.len) > cap {
+      let from_idx = usize::try_from(from).map_err(|_| Refused::TooLong)?;
+      for idx in from_idx..held.revisions.len() {
+        let Some(place) = held.revisions.place(idx) else {
+          break;
+        };
+        if places_asked != Places::All && place.chunk {
+          continue;
+        }
+        let at = u32::try_from(idx).map_err(|_| Refused::TooLong)?;
+        if !places.is_empty() && bytes.saturating_add(place.len) > cap {
           break 'logs;
         }
-        bytes = bytes.saturating_add(row.place.len);
-        places.push(row.place);
+        bytes = bytes.saturating_add(place.len);
+        places.push(place);
         tags.push((held.seq, at));
       }
     }
@@ -1893,27 +2208,24 @@ impl Streaming {
     offset == held.data
   }
 
-  /// Validates one revision `idx` at `offset` of held inline `log`; returns its span length on success.
+  /// Validates one revision `idx` at `offset` of held inline `log` without building a throwaway
+  /// [`Entry`] (checking rev/chunk alignment, base validity, and revlog v1 integer field widths);
+  /// returns its span length on success.
   fn inline_rev_ready(
     &self,
-    log: &Walked,
+    _log: &Walked,
     held: &StoredLog,
     (idx, offset): (usize, u64),
   ) -> Option<u64> {
     let rev = u32::try_from(idx).ok()?;
-    let row = held.revisions.get(idx)?;
     let numbers = held.numbers.get(idx).copied()?;
     let span = u64::from(*held.spans.get(idx)?);
     let (at_seq, at_rev, bytes) = self.chunks.peek_at(idx)?;
-    let ok = row.place.chunk
-      && numbers.rev == rev
-      && (at_seq, at_rev) == (held.seq, rev)
-      && to_u64(bytes.len()) == span;
-    if !ok {
+    if numbers.rev != rev || (at_seq, at_rev) != (held.seq, rev) || to_u64(bytes.len()) != span {
       return None;
     }
-    let entry = self.entry_of((log, rev, offset), span, numbers).ok()?;
-    entry.fits().then_some(span)
+    let base = held.revisions.inline_rev_base_ok(rev)?;
+    entry_fields_fit(offset, span, numbers, base).then_some(span)
   }
 
   /// Emits a run of entries for `log`'s index file, leaving `self.current` restoration to [`Streaming::index_entry`].
@@ -2110,25 +2422,10 @@ impl Streaming {
       rev,
     };
     let stored = self.held.front().ok_or_else(unreadable)?;
-    let rev_index = usize::try_from(rev).map_err(|_| Refused::TooLong)?;
-    let row = stored.revisions.get(rev_index).ok_or_else(unreadable)?;
-    let based = row.base.is_some();
-    let base = match row.base {
-      None => rev,
-      Some(base) => {
-        let base = stored
-          .first
-          .get(&base)
-          .filter(|base| *base < rev)
-          .ok_or_else(unreadable)?;
-        match log.log() {
-          // No generaldelta ([`CHANGELOG_HEADER`]): against the revision before, its entry naming the chain's start.
-          Log::Changelog if Some(base) == rev.checked_sub(1) => self.chain_base,
-          Log::Changelog => return Err(unreadable()),
-          _ => base,
-        }
-      }
-    };
+    let (based, base, place) = stored
+      .revisions
+      .resolve_entry_base(log.log(), rev, self.chain_base)
+      .ok_or_else(unreadable)?;
     let EntryNumbers {
       parents,
       link,
@@ -2139,7 +2436,7 @@ impl Streaming {
     } = numbers;
     // A revision against the null base is sent as its text alone, which a raw place holds whole (A-767 C1); a chunk's
     // place holds its stored chunk, whatever its length (ruling (b)).
-    if !based && !row.place.chunk && row.place.len != text {
+    if !based && !place.chunk && place.len != text {
       return Err(unreadable());
     }
     Ok(Entry {
@@ -2433,11 +2730,16 @@ fn put_header(out: &mut [u8], at: usize, header: &[u8; 4]) {
 /// the revision before it. Stock 7.2 sends its changelog whole, so a push's rows are; a store holding one delta
 /// against another revision serves no stream, and the client clones.
 fn changelog_servable(stored: &StoredLog) -> bool {
-  (0_u32..).zip(&stored.revisions).all(|(rev, row)| {
-    row
-      .base
-      .is_none_or(|base| stored.first.get(&base) == rev.checked_sub(1))
-  })
+  match &stored.revisions {
+    LogRevisions::Direct(revs) => (0_u32..)
+      .zip(revs)
+      .all(|(rev, row)| row.base_rev == NONE || Some(row.base_rev) == rev.checked_sub(1)),
+    LogRevisions::Fetched { revisions, first } => (0_u32..).zip(revisions).all(|(rev, row)| {
+      row
+        .base
+        .is_none_or(|base| first.get(&base) == rev.checked_sub(1))
+    }),
+  }
 }
 
 /// Builds the flat keyed open-addressed delta base lookup table only when at least one revision in
@@ -2469,12 +2771,83 @@ fn first_log(index: &HgIndex, store: &ContentStore) -> Option<Walked> {
   }
 }
 
+/// Looks up `payload_idx` in `payload_cache`, querying `HgIndex::payload_id` once per distinct
+/// landed segment payload.
+fn resolve_payload_id(
+  index: &HgIndex,
+  store: &ContentStore,
+  cache: &mut BTreeMap<u32, crate::index::PayloadId>,
+  payload_idx: u32,
+) -> Option<crate::index::PayloadId> {
+  if let Some(&id) = cache.get(&payload_idx) {
+    return Some(id);
+  }
+  let id = index.payload_id(store, payload_idx)?;
+  cache.insert(payload_idx, id);
+  Some(id)
+}
+
+/// Resolves one decoded [`SizedEntry`] into a [`DirectRev`] when its locator and `b'P'` payload
+/// identity are present.
+fn direct_rev_of(
+  index: &HgIndex,
+  store: &ContentStore,
+  cache: &mut BTreeMap<u32, crate::index::PayloadId>,
+  entry: Option<SizedEntry>,
+) -> Option<DirectRev> {
+  let entry = entry?;
+  let locator = entry.locator?;
+  let payload = resolve_payload_id(index, store, cache, locator.payload_idx)?;
+  Some(DirectRev {
+    place: StoredPlace {
+      payload,
+      offset: locator.place_offset,
+      len: u64::from(locator.place_len),
+      chunk: locator.chunk,
+    },
+    base_rev: locator.base_rev,
+  })
+}
+
+/// Applies one walked row to `gathering`; returns `Some(GatherEnd::Room)` if the batch must flush
+/// here (either past `room` or transitioning from direct logs into a legacy locator-less log).
+fn take_gathered_row(
+  gathering: &mut Gathering,
+  (index, store, cache): (
+    &HgIndex,
+    &ContentStore,
+    &mut BTreeMap<u32, crate::index::PayloadId>,
+  ),
+  (numbers, entry): (EntryNumbers, Option<SizedEntry>),
+  (room, row_bytes): (u64, u64),
+) -> Option<GatherEnd> {
+  if gathering.past_room((room, row_bytes)) {
+    gathering.left_for_next();
+    return Some(GatherEnd::Room);
+  }
+  let span = entry.map(|entry| entry.span.len);
+  let direct = gathering
+    .at_direct_ok
+    .then(|| direct_rev_of(index, store, cache, entry))
+    .flatten();
+  if gathering.at_direct_ok && direct.is_none() && gathering.mode == GatherMode::Direct {
+    gathering.left_for_next();
+    return Some(GatherEnd::Room);
+  }
+  gathering.take((numbers, span, direct), row_bytes);
+  None
+}
+
 /// The rows of `gathering`'s logs walked from where it stands, the log rows walked on past each log's last into the
 /// next one's ([`HgIndex::numbers_onward`]: no search for the next log, main 01a20182's ruling of 2026-11-27 22:13),
 /// until `step` is spent, the room `room` is full, or every log is gathered; the changelog, walked alone, after the rest.
 fn gather(
   gathering: &mut Gathering,
-  (index, store): (&HgIndex, &ContentStore),
+  (index, store, cache): (
+    &HgIndex,
+    &ContentStore,
+    &mut BTreeMap<u32, crate::index::PayloadId>,
+  ),
   (step, room): (&mut GatherStep, u64),
 ) -> Result<GatherEnd, Refused> {
   loop {
@@ -2486,7 +2859,7 @@ fn gather(
         .saturating_add(index.numbers_onward_tables(log.log(), rev));
     }
     let mut walk = index.numbers_onward(store, log.log(), rev);
-    if let Some(ended) = gather_walk(gathering, (index, store), (&mut walk, step, room))? {
+    if let Some(ended) = gather_walk(gathering, (index, store, cache), (&mut walk, step, room))? {
       return Ok(ended);
     }
     // The walk's logs gathered and the changelog next: a walk of its own.
@@ -2496,14 +2869,18 @@ fn gather(
 /// One walk of [`gather`]'s: what ended the step, or none where the walk's logs are gathered and the changelog is next.
 fn gather_walk<'s>(
   gathering: &mut Gathering,
-  (index, store): (&'s HgIndex, &'s ContentStore),
+  (index, store, cache): (
+    &'s HgIndex,
+    &'s ContentStore,
+    &mut BTreeMap<u32, crate::index::PayloadId>,
+  ),
   (walk, step, room): (
     &mut impl Iterator<Item = Option<(Log<'s>, EntryNumbers)>>,
     &mut GatherStep,
     u64,
   ),
 ) -> Result<Option<GatherEnd>, Refused> {
-  let mut spans = spans_walk(
+  let mut entries = sized_entries_walk(
     index,
     store,
     (&gathering.at.0, gathering.at.1),
@@ -2537,7 +2914,7 @@ fn gather_walk<'s>(
       record_row_ns(step, loop_start);
       let next = Walked::of(row_log);
       gathering.log_ended(Some(next.clone()));
-      spans = spans_walk(
+      entries = sized_entries_walk(
         index,
         store,
         (&next, 0),
@@ -2547,16 +2924,16 @@ fn gather_walk<'s>(
     } else if numbers.rev != gathering.at.1 {
       return Err(unreadable_at(gathering));
     }
-    if gathering.past_room((room, step.row_bytes)) {
+    let entry = entries.as_mut().and_then(|iter| iter.next().flatten());
+    if let Some(ended) = take_gathered_row(
+      gathering,
+      (index, store, cache),
+      (numbers, entry),
+      (room, step.row_bytes),
+    ) {
       record_row_ns(step, loop_start);
-      gathering.left_for_next();
-      return Ok(Some(GatherEnd::Room));
+      return Ok(Some(ended));
     }
-    let span = spans
-      .as_mut()
-      .and_then(|spans| spans.next().flatten())
-      .map(|span| span.len);
-    gathering.take((numbers, span), step.row_bytes);
     step.rows = step.rows.saturating_add(1);
   }
 }
@@ -2581,13 +2958,19 @@ pub(crate) fn gathered_stepped(
   copy: StepCopy,
 ) -> Option<(u64, u64)> {
   let clock = copy.clock?;
-  let mut gathering = Gathering::at(first_log(index, store)?);
+  let mut gathering = Gathering::at(first_log(index, store)?, true);
+  let mut payload_cache = BTreeMap::new();
   let mut observed = (0_u64, 0_u64);
   let mut all_wall = (0_u64, 0_u64);
   loop {
     let mut step = GatherStep::begin(store, Some(copy));
     let began = clock();
-    let ended = gather(&mut gathering, (index, store), (&mut step, u64::MAX)).ok()?;
+    let ended = gather(
+      &mut gathering,
+      (index, store, &mut payload_cache),
+      (&mut step, u64::MAX),
+    )
+    .ok()?;
     let wall = clock().saturating_sub(began);
     let reads = store.reads().saturating_sub(step.reads_at);
     observe_gather_step(&mut observed, &step, reads);
@@ -2599,15 +2982,14 @@ pub(crate) fn gathered_stepped(
   }
 }
 
-/// `log`'s kept chunk lengths from `rev` on, one range walk of its sized rows (goal 93, cut 2; none for a log never
-/// sized, which the send refuses stale and a recount sizes), reusing the cached immutable log number across steps of
-/// the same log and noting the tables the walk may open in `step` for the tests' rule.
-fn spans_walk<'s>(
+/// `log`'s kept sized entries (`ChunkSpan` + optional [`SizedLocator`]) from `rev` on, one range
+/// walk of its `b'S'` rows, reusing the cached immutable log number across steps of the same log.
+fn sized_entries_walk<'s>(
   index: &'s HgIndex,
   store: &'s ContentStore,
   (log, rev): (&Walked, u32),
   (cached_number, step): (&mut Option<u32>, &mut GatherStep),
-) -> Option<impl Iterator<Item = Option<crate::index::ChunkSpan>> + use<'s>> {
+) -> Option<impl Iterator<Item = Option<SizedEntry>> + use<'s>> {
   let number = match *cached_number {
     Some(number) => number,
     None => {
@@ -2630,7 +3012,7 @@ fn spans_walk<'s>(
   }
   #[cfg(not(test))]
   let _ = step;
-  index.spans_from_number(store, number, rev)
+  index.sized_entries_from_number(store, number, rev)
 }
 
 /// The refusal of a row of the log `gathering` is gathering that does not decode, or is not its next.
@@ -3006,20 +3388,19 @@ struct Entry {
   node: Node,
 }
 
-impl Entry {
-  /// Whether [`Entry::write`] will succeed without exceeding revlog v1's field widths.
-  fn fits(&self) -> bool {
-    let offset_ok = self
-      .offset
-      .checked_shl(FLAGS_BITS)
-      .is_some_and(|shifted| shifted >> FLAGS_BITS == self.offset);
-    let lens_ok = i32::try_from(self.chunk).is_ok() && i32::try_from(self.text).is_ok();
-    let nums_ok = [self.base, self.link, self.parents[0], self.parents[1]]
-      .into_iter()
-      .all(|number| number == NONE || i32::try_from(number).is_ok());
-    offset_ok && lens_ok && nums_ok
-  }
+/// Checks whether revlog v1 entry field widths fit without constructing a throwaway [`Entry`].
+fn entry_fields_fit(offset: u64, chunk_len: u64, numbers: EntryNumbers, base: u32) -> bool {
+  let offset_ok = offset
+    .checked_shl(FLAGS_BITS)
+    .is_some_and(|shifted| shifted >> FLAGS_BITS == offset);
+  let lens_ok = i32::try_from(chunk_len).is_ok() && i32::try_from(numbers.len).is_ok();
+  let nums_ok = [base, numbers.link, numbers.parents[0], numbers.parents[1]]
+    .into_iter()
+    .all(|number| number == NONE || i32::try_from(number).is_ok());
+  offset_ok && lens_ok && nums_ok
+}
 
+impl Entry {
   /// Appends the entry's 64 bytes.
   fn write(&self, out: &mut Vec<u8>) -> Result<(), Refused> {
     let offset_flags = self

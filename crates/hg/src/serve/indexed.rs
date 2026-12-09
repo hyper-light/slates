@@ -690,6 +690,186 @@ impl Indexed<'_> {
       .revision_text(self.store, log, rev)
       .ok_or(missing)
   }
+
+  /// Resolves `Want::Rows` for changelog and metadata-free file logs directly from 29-byte
+  /// `HgIndex` `b'S'` locators so `Walk` skips `Store::texts_by_tools` on `hg_clone_u` (LR-1).
+  /// Returns `None` for manifests (handled via [`Store::manifest_sized_locators`] in `Walk` so
+  /// `LogTexts` fallback always gets real BLAKE3 identities) or when any requested revision lacks
+  /// a 29-byte locator or carries a file metadata block.
+  fn stored_rows_from_sized_index(
+    &self,
+    want: &crate::render::Want,
+  ) -> Option<super::getbundle::Given> {
+    let crate::render::Want::Rows { logs } = want else {
+      return None;
+    };
+    let mut payloads = std::collections::BTreeMap::new();
+    let mut resolved = Vec::with_capacity(logs.len());
+    let mut hits = 0_u64;
+    for (path, nodes) in logs {
+      let rows = if path.as_slice() == crate::push::intake::CHANGELOG_PATH {
+        self.changelog_sized_rows(nodes, &mut payloads)?
+      } else if path.as_slice() == crate::push::intake::MANIFEST_PATH {
+        return None;
+      } else {
+        self.file_sized_rows(path, nodes, &mut payloads)?
+      };
+      hits = hits.saturating_add(to_u64(rows.len()));
+      resolved.push(rows);
+    }
+    crate::render::record_sized_locator_hits(hits);
+    Some(super::getbundle::Given::Rows(resolved))
+  }
+
+  /// Resolves one batch of changelog nodes directly from 29-byte `S` rows and `ChangesetRow.text`.
+  fn changelog_sized_rows(
+    &self,
+    nodes: &[Node],
+    payloads: &mut std::collections::BTreeMap<u32, crate::index::PayloadId>,
+  ) -> Option<Vec<Option<crate::render::StoredRevision>>> {
+    let number = self.index.log_number(self.store, Log::Changelog)?;
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+      let rev = self.index.rev(self.store, Log::Changelog, node)?;
+      let row = self.index.changeset(self.store, rev)?;
+      if row.node != *node {
+        return None;
+      }
+      let entry = self.index.sized_entry_of(self.store, number, rev)?;
+      let locator = entry.locator?;
+      let payload = self.resolve_payload_cached(locator.payload_idx, payloads)?;
+      let base = if locator.base_rev == NONE {
+        None
+      } else {
+        Some(self.index.changeset(self.store, locator.base_rev)?.text.0)
+      };
+      out.push(Some(crate::render::StoredRevision {
+        text: row.text.0,
+        base,
+        place: crate::render::StoredPlace {
+          payload,
+          offset: locator.place_offset,
+          len: u64::from(locator.place_len),
+          chunk: locator.chunk,
+        },
+      }));
+    }
+    Some(out)
+  }
+
+  /// Resolves one batch of file-log nodes directly from 29-byte `S` rows when neither the revision
+  /// nor its delta base carries a copy/rename metadata block (`row.bytes.0 == blake3(full_text)`).
+  fn file_sized_rows(
+    &self,
+    path: &[u8],
+    nodes: &[Node],
+    payloads: &mut std::collections::BTreeMap<u32, crate::index::PayloadId>,
+  ) -> Option<Vec<Option<crate::render::StoredRevision>>> {
+    let log = Log::File(path);
+    let number = self.index.log_number(self.store, log)?;
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+      let rev = self.index.rev(self.store, log, node)?;
+      let row = self.index.revision(self.store, log, rev)?;
+      if row.node != *node || row.block.is_some() || row.base != NONE {
+        return None;
+      }
+      let entry = self.index.sized_entry_of(self.store, number, rev)?;
+      let locator = entry.locator?;
+      let payload = self.resolve_payload_cached(locator.payload_idx, payloads)?;
+      let base = if locator.base_rev == NONE {
+        None
+      } else {
+        let base_row = self.index.revision(self.store, log, locator.base_rev)?;
+        if base_row.block.is_some() || base_row.base != NONE {
+          return None;
+        }
+        Some(base_row.bytes.0)
+      };
+      out.push(Some(crate::render::StoredRevision {
+        text: row.bytes.0,
+        base,
+        place: crate::render::StoredPlace {
+          payload,
+          offset: locator.place_offset,
+          len: u64::from(locator.place_len),
+          chunk: locator.chunk,
+        },
+      }));
+    }
+    Some(out)
+  }
+
+  /// Resolves ascending manifest `positions` in one sequential `b'S'` range scan (LR-1).
+  fn manifest_locators_from_index(
+    &self,
+    positions: &[u64],
+  ) -> Option<Vec<(crate::render::StoredPlace, u32)>> {
+    let Some(&first) = positions.first() else {
+      return Some(Vec::new());
+    };
+    let start = u32::try_from(first).ok()?;
+    let number = self.index.log_number(self.store, Log::Manifest)?;
+    let mut scan = self
+      .index
+      .sized_entries_from_number(self.store, number, start)?;
+    let mut cursor = start;
+    let mut payloads = std::collections::BTreeMap::new();
+    let mut out = Vec::with_capacity(positions.len());
+    let mut prev: Option<u32> = None;
+    for &pos in positions {
+      let want = u32::try_from(pos).ok()?;
+      if prev.is_some_and(|last| want <= last) {
+        return None;
+      }
+      prev = Some(want);
+      let entry = advance_sized_scan(&mut scan, &mut cursor, want)?;
+      let locator = entry.locator?;
+      let payload = self.resolve_payload_cached(locator.payload_idx, &mut payloads)?;
+      out.push((
+        crate::render::StoredPlace {
+          payload,
+          offset: locator.place_offset,
+          len: u64::from(locator.place_len),
+          chunk: locator.chunk,
+        },
+        locator.base_rev,
+      ));
+    }
+    Some(out)
+  }
+
+  /// Resolves `payload_idx` via `payloads` cache or one `HgIndex::payload_id` lookup.
+  fn resolve_payload_cached(
+    &self,
+    payload_idx: u32,
+    payloads: &mut std::collections::BTreeMap<u32, crate::index::PayloadId>,
+  ) -> Option<crate::index::PayloadId> {
+    if let Some(&id) = payloads.get(&payload_idx) {
+      return Some(id);
+    }
+    let id = self.index.payload_id(self.store, payload_idx)?;
+    payloads.insert(payload_idx, id);
+    Some(id)
+  }
+}
+
+/// Advances a contiguous sequential `S`-row scan (`cursor..`) until revision `want`, returning its
+/// [`crate::index::SizedEntry`].
+fn advance_sized_scan(
+  scan: &mut impl Iterator<Item = Option<crate::index::SizedEntry>>,
+  cursor: &mut u32,
+  want: u32,
+) -> Option<crate::index::SizedEntry> {
+  while *cursor <= want {
+    let entry = scan.next()??;
+    let rev = *cursor;
+    *cursor = cursor.checked_add(1)?;
+    if rev == want {
+      return Some(entry);
+    }
+  }
+  None
 }
 
 impl Store for Indexed<'_> {
@@ -729,8 +909,7 @@ impl Store for Indexed<'_> {
     if let Some(texts) = &self.from_texts {
       return self.given_from_texts(texts, want);
     }
-    let _ = want;
-    None
+    self.stored_rows_from_sized_index(want)
   }
 
   /// A file revision as its log's row holds it, no text read (A-767 C1).
@@ -849,6 +1028,17 @@ impl Store for Indexed<'_> {
 
   fn revlogs(&self) -> Option<(&HgIndex, &ContentStore)> {
     self.streams().then_some((self.index, self.store))
+  }
+
+  fn manifest_sized_locators(
+    &self,
+    positions: &[u64],
+  ) -> Option<Vec<(crate::render::StoredPlace, u32)>> {
+    #[cfg(test)]
+    if self.from_texts.is_some() {
+      return None;
+    }
+    self.manifest_locators_from_index(positions)
   }
 
   fn changeset_meta(&self, rev: Rev) -> Option<(Node, u16)> {
