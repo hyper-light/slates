@@ -4673,3 +4673,409 @@ fn w9_zero_clone_file_revs_and_groups_match_serial_with_metadata_and_multi_windo
   assert_cursor_stage_vs_ready_on_segments_and_merges();
   assert_early_file_group_resume(&big0);
 }
+
+/// One generated file or manifest revision for [`multi_branch_multi_file_part`].
+struct GeneratedRev {
+  node: Node,
+  p1: Node,
+  text: Vec<u8>,
+  base: Option<(Node, Vec<u8>)>,
+  link: Node,
+}
+
+/// Encodes one whole or delta revision into changegroup 03 buffer `out`.
+fn encode_generated_rev(rev: &GeneratedRev, out: &mut Vec<u8>) {
+  use crate::changegroup::{self as cg, Revision, Version};
+  use crate::{NULL_NODE, delta};
+  match &rev.base {
+    None => {
+      let item = Revision {
+        node: rev.node,
+        p1: rev.p1,
+        p2: NULL_NODE,
+        base: NULL_NODE,
+        link: rev.link,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &rev.text,
+        sidedata: None,
+      };
+      cg::put_revision_whole(&item, Version::V03, out).unwrap();
+    }
+    Some((bnode, btext)) => {
+      let mut data = Vec::new();
+      delta::encode_lines(btext, &rev.text, &mut data).unwrap();
+      let item = Revision {
+        node: rev.node,
+        p1: rev.p1,
+        p2: NULL_NODE,
+        base: *bnode,
+        link: rev.link,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: &data,
+        sidedata: None,
+      };
+      cg::put_revision(&item, Version::V03, out).unwrap();
+    }
+  }
+}
+
+/// Encodes generated changelog, manifest, and file groups into a changegroup 03 payload.
+fn encode_multi_branch_payload(
+  cs_out: &[GeneratedRev],
+  mf_out: &[GeneratedRev],
+  file_revs: &[Vec<GeneratedRev>],
+) -> Vec<u8> {
+  use crate::changegroup as cg;
+  let mut out = Vec::new();
+  for rev in cs_out {
+    encode_generated_rev(rev, &mut out);
+  }
+  cg::put_end(&mut out);
+  for rev in mf_out {
+    encode_generated_rev(rev, &mut out);
+  }
+  cg::put_end(&mut out);
+  cg::put_end(&mut out);
+  for (f, revs) in file_revs.iter().enumerate() {
+    if revs.is_empty() {
+      continue;
+    }
+    let fname = format!("dir/file-{f:02}.txt").into_bytes();
+    cg::put_name(&fname, &mut out).unwrap();
+    for rev in revs {
+      encode_generated_rev(rev, &mut out);
+    }
+    cg::put_end(&mut out);
+  }
+  cg::put_end(&mut out);
+  out
+}
+
+/// Builds manifest text from sorted `(path, node)` pairs for [`multi_branch_multi_file_part`].
+fn render_branch_manifest(entries: &[(Vec<u8>, Node)]) -> Vec<u8> {
+  let mut mf_text = Vec::new();
+  for (path, fnode) in entries {
+    mf_text.extend_from_slice(path);
+    mf_text.push(0);
+    crate::pushkey::encode_hex(fnode, &mut mf_text);
+    mf_text.push(b'\n');
+  }
+  mf_text
+}
+
+/// Builds a multi-file, multi-branch (`default`, `feature`, `stable`), multi-snapshot changegroup
+/// 03 of `count` commits with alternating branch switches and file updates so manifest sub-chains
+/// span non-adjacent bases and encoded `HgIndex` rows exceed `WINDOW` (`SortedRunBuilder` fires).
+fn multi_branch_multi_file_part(count: usize, file_count: usize) -> ChangegroupPart {
+  use crate::changegroup::Version;
+  use crate::{NULL_NODE, node};
+  let branches = [&b"default"[..], &b"feature"[..], &b"stable"[..]];
+  let mut branch_cs = [NULL_NODE; 3];
+  let mut branch_mf = [NULL_NODE; 3];
+  let mut branch_files: [Vec<(Vec<u8>, Node)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut file_revs: Vec<Vec<GeneratedRev>> = (0..file_count).map(|_| Vec::new()).collect();
+  let mut cs_out = Vec::new();
+  let mut mf_out = Vec::new();
+  let mut prev_mf = (NULL_NODE, Vec::new());
+
+  for idx in 0..count {
+    let b = idx % branches.len();
+    let f = idx % file_count;
+    let fname = format!("dir/file-{f:02}.txt").into_bytes();
+    let f_p1 = file_revs[f].last().map_or(NULL_NODE, |rev| rev.node);
+    let f_prev_text = file_revs[f].last().map(|rev| rev.text.clone());
+    let f_text = format!("commit {idx} on branch {b} file {f}\nline-a-{idx}\n").into_bytes();
+    let f_node = node::compute(&f_p1, &NULL_NODE, &f_text).unwrap();
+
+    if let Some(pos) = branch_files[b].iter().position(|(p, _)| *p == fname) {
+      branch_files[b][pos].1 = f_node;
+    } else {
+      branch_files[b].push((fname.clone(), f_node));
+      branch_files[b].sort_by(|l, r| l.0.cmp(&r.0));
+    }
+    let mf_text = render_branch_manifest(&branch_files[b]);
+    let mf_p1 = branch_mf[b];
+    let mf_node = node::compute(&mf_p1, &NULL_NODE, &mf_text).unwrap();
+
+    let cs_p1 = branch_cs[b];
+    let mut cs_text = Vec::new();
+    crate::pushkey::encode_hex(&mf_node, &mut cs_text);
+    cs_text.extend_from_slice(b"\ntest\n0 0");
+    if b != 0 {
+      cs_text.extend_from_slice(b" branch:");
+      cs_text.extend_from_slice(branches[b]);
+    }
+    cs_text.push(b'\n');
+    cs_text.extend_from_slice(&fname);
+    cs_text.extend_from_slice(b"\n\ncommit ");
+    cs_text.extend_from_slice(idx.to_string().as_bytes());
+    let cs_node = node::compute(&cs_p1, &NULL_NODE, &cs_text).unwrap();
+
+    cs_out.push(GeneratedRev {
+      node: cs_node,
+      p1: cs_p1,
+      text: cs_text,
+      base: None,
+      link: cs_node,
+    });
+    let mf_base = (idx != 0 && idx % 17 != 0).then(|| prev_mf.clone());
+    mf_out.push(GeneratedRev {
+      node: mf_node,
+      p1: mf_p1,
+      text: mf_text.clone(),
+      base: mf_base,
+      link: cs_node,
+    });
+    file_revs[f].push(GeneratedRev {
+      node: f_node,
+      p1: f_p1,
+      text: f_text,
+      base: f_prev_text.map(|t| (f_p1, t)),
+      link: cs_node,
+    });
+    branch_cs[b] = cs_node;
+    branch_mf[b] = mf_node;
+    prev_mf = (mf_node, mf_text);
+  }
+  ChangegroupPart {
+    version: Version::V03,
+    payload: encode_multi_branch_payload(&cs_out, &mf_out, &file_revs),
+    ..stock()
+  }
+}
+
+/// Runs batched intake (`prepare_batch_pipelined` + `verify_batch_item` + `apply_batch`) over
+/// `part` and returns `(fork, intaken, manifest_chains, file_groups)` or the first refusal.
+fn run_batched_full(
+  part: &ChangegroupPart,
+  index: &mut HgIndex,
+  st: &mut ContentStore,
+  caps: (u64, usize, usize),
+) -> Result<(HgIndex, Intaken, usize, usize), Refused> {
+  let mut r = room();
+  let mut taking = Intake::begin((part.version, part.payload.as_slice()), index, st, &mut r)?;
+  let (mut chains, mut groups) = (0usize, 0usize);
+  loop {
+    while taking.step_merge(st)? {}
+    if let Some((work, _)) = taking.prepare_batch_pipelined(&part.payload, st, &r, caps) {
+      chains += work
+        .iter()
+        .filter(|w| matches!(w, super::BatchWork::Manifest(_)))
+        .count();
+      groups += work
+        .iter()
+        .filter(|w| matches!(w, super::BatchWork::FileGroup(_)))
+        .count();
+      let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+      taking.apply_batch(st, &mut r, done)?;
+      continue;
+    }
+    if taking.step(&part.payload, st, &mut r)? != Stepped::More {
+      break;
+    }
+  }
+  let (fork, intaken) = taking
+    .finish()
+    .map_err(|_| Refused::Unindexed(crate::index::Refused::Unread { rev: 0 }.into()))?;
+  Ok((fork, intaken, chains, groups))
+}
+
+/// Asserts byte-for-byte parity across every `HgIndex` row and head query between two forks.
+fn assert_hg_index_rows_match(
+  (batch_fork, batch_st): (&mut HgIndex, &ContentStore),
+  (serial_fork, serial_st): (&mut HgIndex, &ContentStore),
+) {
+  assert_eq!(
+    batch_fork.topological_head_nodes(batch_st),
+    serial_fork.topological_head_nodes(serial_st)
+  );
+  assert_eq!(
+    batch_fork.branch_heads().head_revs(),
+    serial_fork.branch_heads().head_revs()
+  );
+  let serial_rows: Vec<(Vec<u8>, Vec<u8>)> = serial_fork
+    .rows()
+    .iter(serial_st)
+    .map(|row| (row.key().to_vec(), row.body().to_vec()))
+    .collect();
+  let batch_rows: Vec<(Vec<u8>, Vec<u8>)> = batch_fork
+    .rows()
+    .iter(batch_st)
+    .map(|row| (row.key().to_vec(), row.body().to_vec()))
+    .collect();
+  assert_eq!(
+    batch_rows, serial_rows,
+    "BulkIndexBatch / SortedRunBuilder rows must be byte-for-byte identical to serial Intake"
+  );
+}
+
+/// W12-A1b (differential byte-parity oracle + non-vacuity for `ManifestChainWork` &
+/// `SortedRunBuilder` bulk `HgIndex` intake):
+/// Do: push a 140-commit, 8-file, 3-branch (`default`, `feature`, `stable`), multi-snapshot
+/// changegroup through BOTH serial `Intake::step` and batched `prepare_batch_pipelined` +
+/// `verify_batch_item` + `apply_batch` (`BulkIndexBatch` -> `SortedRunBuilder`).
+/// Expect: byte-identical `Intaken`, byte-identical `HgIndex` rows across all tables (changelog,
+/// manifest, filelogs, node maps), identical `branch_heads` and `topological_head_nodes`,
+/// identical `ContentId`s, AND non-vacuity `sorted_run_hg_rows > 0`, `manifest_chains >= 2`,
+/// `file_groups > 0`.
+#[test]
+fn w12_a1b_bulk_manifest_chain_and_sorted_run_matches_serial_oracle() {
+  let part = multi_branch_multi_file_part(140, 8);
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+
+  let mut batch_idx = HgIndex::new();
+  let mut batch_st = store();
+  let (mut batch_fork, batch_intaken, chains, groups) =
+    run_batched_full(&part, &mut batch_idx, &mut batch_st, (1 << 20, 256, 8)).unwrap();
+
+  assert!(batch_intaken.sorted_run_hg_rows > 0 && chains >= 2 && groups >= 8);
+  assert_eq!(batch_intaken.changesets, serial_intaken.changesets);
+  assert_eq!(batch_intaken.kept, serial_intaken.kept);
+  assert_eq!(batch_intaken.bytes, serial_intaken.bytes);
+  assert_eq!(batch_intaken.texts, serial_intaken.texts);
+  assert_hg_index_rows_match((&mut batch_fork, &batch_st), (&mut serial_fork, &serial_st));
+  serial_fork.release(&mut serial_st).unwrap();
+  batch_fork.release(&mut batch_st).unwrap();
+}
+
+/// Asserts that batched intake and serial `Intake::step` refuse `part` with the exact same
+/// `Refused` variant and payload.
+fn assert_hostile_batch_matches_serial(label: &str, part: &ChangegroupPart) {
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let serial_err = intake(part, &mut serial_idx, &mut serial_st, &mut room())
+    .err()
+    .unwrap_or_else(|| panic!("{label}: serial intake must refuse"));
+
+  let mut batch_idx = HgIndex::new();
+  let mut batch_st = store();
+  let batch_err = run_batched_full(part, &mut batch_idx, &mut batch_st, (1 << 20, 64, 4))
+    .err()
+    .unwrap_or_else(|| panic!("{label}: batched intake must refuse"));
+
+  assert_eq!(
+    batch_err, serial_err,
+    "{label}: parallel/batched refusal must match serial refusal exactly"
+  );
+}
+
+/// W12-A1b (refusal precedence & SHA-1DC / corrupt-manifest / corrupt-delta parity):
+/// Do: feed hostile changegroups covering:
+///   (a) corrupt mpatch delta inside a manifest sub-chain;
+///   (b) corrupt mpatch delta inside a file group;
+///   (c) corrupt SHA-1 node hash in changelog, manifest sub-chain, and file group;
+///   (d) invalid manifest line (valid SHA-1 over malformed manifest bytes) in a manifest sub-chain;
+///   (e) refusal precedence: two distinct faults in the same batch (corrupt delta on rev 2 AND
+///       corrupt SHA-1 on rev 4) -> must report the earlier changegroup-order fault;
+///   (f) SHA-1DC collision detection parity on SHAttered-1 and SHAttered-2 through `node::Hasher`.
+/// Expect: exact `Refused` variant & payload parity between parallel batched and serial paths on
+/// every case, and `Err(CollisionAttack)` on both SHAttered vectors.
+#[test]
+fn w12_a1b_refusal_precedence_corrupt_delta_sha1_manifest_and_sha1dc_parity() {
+  let base_part = multi_branch_multi_file_part(12, 4);
+  let encode_part = |cg: &crate::changegroup::Changegroup<'_>| {
+    let mut payload = Vec::new();
+    cg.encode(&mut payload).unwrap();
+    ChangegroupPart {
+      version: base_part.version,
+      payload,
+      ..base_part.clone()
+    }
+  };
+
+  // (a) Corrupt delta inside manifest sub-chain (rev 3).
+  let mut cg_mf_delta =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let mf3 = cg_mf_delta.manifests.start + 3;
+  cg_mf_delta.revisions[mf3].data = &[0xff, 0xff, 0xff, 0xff, 0x00];
+  let mf_delta_part = encode_part(&cg_mf_delta);
+  assert_hostile_batch_matches_serial("corrupt-manifest-delta", &mf_delta_part);
+
+  // (b) Corrupt delta inside file group (file 0, rev 1).
+  let mut cg_file_delta =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let f0_r1 = cg_file_delta.files[0].revisions.start + 1;
+  cg_file_delta.revisions[f0_r1].data = &[0xff, 0xff, 0xff, 0xff, 0x00];
+  let file_delta_part = encode_part(&cg_file_delta);
+  assert_hostile_batch_matches_serial("corrupt-file-delta", &file_delta_part);
+
+  // (c1) Corrupt SHA-1 hash in changelog (rev 3).
+  let mut cg_cs_sha =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let cs3 = cg_cs_sha.changelog.start + 3;
+  cg_cs_sha.revisions[cs3].node[0] ^= 0x55;
+  let cs_sha_part = encode_part(&cg_cs_sha);
+  assert_hostile_batch_matches_serial("corrupt-changelog-sha1", &cs_sha_part);
+
+  // (c2) Corrupt SHA-1 hash in manifest sub-chain (rev 4).
+  let mut cg_mf_sha =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let mf4 = cg_mf_sha.manifests.start + 4;
+  cg_mf_sha.revisions[mf4].node[0] ^= 0xaa;
+  let mf_sha_part = encode_part(&cg_mf_sha);
+  assert_hostile_batch_matches_serial("corrupt-manifest-sha1", &mf_sha_part);
+
+  // (c3) Corrupt SHA-1 hash in file group (file 1, rev 1).
+  let mut cg_file_sha =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let f1_r1 = cg_file_sha.files[1].revisions.start + 1;
+  cg_file_sha.revisions[f1_r1].node[0] ^= 0x33;
+  let file_sha_part = encode_part(&cg_file_sha);
+  assert_hostile_batch_matches_serial("corrupt-file-sha1", &file_sha_part);
+
+  // (d) Invalid manifest line with valid SHA-1 inside a manifest sub-chain.
+  let mut cg_bad_mf =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let bad_line = b"malformed-manifest-line-without-nul\n";
+  let bad_mf_idx = cg_bad_mf.manifests.start + 3;
+  let p1 = cg_bad_mf.revisions[bad_mf_idx].p1;
+  let p2 = cg_bad_mf.revisions[bad_mf_idx].p2;
+  let bad_node = crate::node::compute(&p1, &p2, bad_line).unwrap();
+  let mut bad_delta = Vec::new();
+  crate::delta::encode_full_text(bad_line, &mut bad_delta).unwrap();
+  cg_bad_mf.revisions[bad_mf_idx].node = bad_node;
+  cg_bad_mf.revisions[bad_mf_idx].base = crate::NULL_NODE;
+  cg_bad_mf.revisions[bad_mf_idx].data = &bad_delta;
+  let bad_mf_part = encode_part(&cg_bad_mf);
+  assert_hostile_batch_matches_serial("invalid-manifest-line", &bad_mf_part);
+
+  // (e) Refusal precedence: corrupt delta on manifest rev 2 AND corrupt SHA-1 on manifest rev 5
+  // inside the SAME parallel manifest batch -> must return rev 2's Delta refusal, never rev 5's.
+  let mut cg_prec =
+    crate::changegroup::Changegroup::decode(&base_part.payload, base_part.version, &mut room())
+      .unwrap();
+  let mf2 = cg_prec.manifests.start + 2;
+  let mf5 = cg_prec.manifests.start + 5;
+  cg_prec.revisions[mf2].data = &[0xff, 0xff, 0xff, 0xff, 0x00];
+  cg_prec.revisions[mf5].node[0] ^= 0xff;
+  let prec_part = encode_part(&cg_prec);
+  assert_hostile_batch_matches_serial("refusal-precedence-same-batch", &prec_part);
+
+  // (f) SHA-1DC collision parity on SHAttered-1 and SHAttered-2 through `node::sha1` (the exact
+  // SHA-1DC hasher `node::check` uses in both serial `Intake::step` and parallel `verify_batch_item`).
+  const SHATTERED_1: &[u8] = include_bytes!("../../fixtures/sha1dc/shattered-1.prefix.bin");
+  const SHATTERED_2: &[u8] = include_bytes!("../../fixtures/sha1dc/shattered-2.prefix.bin");
+  let expected_sha1 = crate::fixtures::node("f92d74e3874587aaf443d1db961d4e26dde13e9c");
+  for vector in [SHATTERED_1, SHATTERED_2] {
+    assert_eq!(
+      crate::node::sha1(vector),
+      Err(crate::node::CollisionAttack {
+        sha1: expected_sha1
+      }),
+      "SHA-1DC must refuse SHAttered collision vector with plain SHA-1"
+    );
+  }
+}

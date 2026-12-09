@@ -36,7 +36,7 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use slates_vcs::{ContentId, ContentStore, IndexRefused, Merge, MergeStep};
 
@@ -169,6 +169,9 @@ pub struct Intaken {
   /// manifest's row is kept as a delta against (`HgIndex::append_revisions_after`), asked where it is not also the
   /// delta's base, so what the kept form costs is told apart from what the push's own deltas cost.
   pub previous_manifests_asked: u64,
+  /// Non-vacuity counter: `HgIndex` rows streamed through `SortedRunBuilder` during bulk intake
+  /// (`W12-A1b`).
+  pub sorted_run_hg_rows: u64,
 }
 
 /// Format: the path a `Texts` entry gives the changelog's revisions: no tracked path holds a NUL (7.2's
@@ -464,15 +467,15 @@ impl Intake {
   /// push is refused, never admitted a wrapped need.
   pub fn bookkeeping(&self) -> u64 {
     let framed = &self.frame.0;
-    let each = to_u64(size_of::<Node>().saturating_add(size_of::<KeptText>()));
+    let each = to_u64(size_of::<(Node, u32)>().saturating_add(size_of::<KeptText>()));
     let kept = |count: usize, path: u64| to_u64(count).saturating_mul(each.saturating_add(path));
     let changelog = framed.changelog.len();
     let changesets = kept(changelog, to_u64(CHANGELOG_PATH.len()))
       .saturating_add(
         to_u64(changelog).saturating_mul(to_u64(size_of::<(Node, Node)>().saturating_mul(2))),
       )
-      // Push-local `known_changesets` membership entry per changeset.
-      .saturating_add(to_u64(changelog).saturating_mul(to_u64(size_of::<Node>())));
+      // Push-local `known_changesets` `(Node, u32)` rev-lookup entry per changeset.
+      .saturating_add(to_u64(changelog).saturating_mul(to_u64(size_of::<(Node, u32)>())));
     let manifests = kept(framed.manifests.len(), to_u64(MANIFEST_PATH.len()))
       // Push-local `known_manifests` membership entry per manifest.
       .saturating_add(to_u64(framed.manifests.len()).saturating_mul(to_u64(size_of::<Node>())));
@@ -532,17 +535,18 @@ struct Taker {
   spares: Spares,
   /// The unit next.
   stage: Stage,
-  /// The nodes the push brought in the log being taken, to tell a revision brought earlier from one held.
-  brought: BTreeSet<Node>,
+  /// The nodes the push brought in the log being taken mapped to their assigned revision numbers,
+  /// providing O(1) duplicate and parent-rev resolution without LSM probes.
+  brought: HashMap<Node, u32>,
   /// Whether the target index held zero rows across all logs when intake began (`S7c1`): lets
   /// membership and parent checks skip LSM store probes for any log not seen earlier in this push.
   repo_empty_at_start: bool,
   /// File paths already finished by an earlier file group in this push (only populated when
   /// `repo_empty_at_start` is true) so duplicate hostile file groups fall back to `fork.rev`.
   prior_file_paths: BTreeSet<Vec<u8>>,
-  /// Push-local set of changelog nodes confirmed present in `fork` (`S7c2`), avoiding LSM probes
-  /// when validating `revision.link` across manifests and filelogs.
-  known_changesets: HashSet<Node>,
+  /// Push-local map of changelog nodes confirmed present in `fork` to their revision numbers
+  /// (`S7c2`, `W12-A1b`), avoiding LSM probes when resolving `revision.link` and changelog parents.
+  known_changesets: HashMap<Node, u32>,
   /// Push-local set of manifest nodes confirmed present in `fork`, avoiding LSM probes during
   /// `Stage::ManifestsPresent`.
   known_manifests: HashSet<Node>,
@@ -1252,10 +1256,10 @@ impl Intake {
       taker: Taker {
         fork,
         stage: Stage::Changelog(0),
-        brought: BTreeSet::new(),
+        brought: HashMap::new(),
         repo_empty_at_start,
         prior_file_paths: BTreeSet::new(),
-        known_changesets: HashSet::new(),
+        known_changesets: HashMap::new(),
         known_manifests: HashSet::new(),
         manifest_of: Vec::new(),
         head_manifests: BTreeMap::new(),
@@ -1915,7 +1919,7 @@ impl Taker {
   /// Whether `node` exists in `log`, consulting `self.brought` first and skipping LSM store probes
   /// when `log` started empty (`S7c1`).
   fn log_has_node(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> bool {
-    if self.brought.contains(node) {
+    if self.brought.contains_key(node) {
       return true;
     }
     if self.log_empty_at_start(log) {
@@ -1924,30 +1928,72 @@ impl Taker {
     self.fork.rev(store, log, node).is_some()
   }
 
-  /// Whether `link` exists in `Log::Changelog`, consulting the push-local `known_changesets` set
-  /// first and skipping LSM probes when the repository started empty (`S7c1`/`S7c2`).
-  fn has_changelog_link(&self, link: &Node, store: &ContentStore) -> bool {
-    if self.known_changesets.contains(link) {
-      return true;
+  /// Resolves `node`'s revision number in `log` (`NONE` for `NULL_NODE`), checking `self.brought`
+  /// and `self.known_changesets` before probing `self.fork`.
+  pub(super) fn resolve_log_rev(
+    &self,
+    log: Log<'_>,
+    node: &Node,
+    store: &ContentStore,
+  ) -> Option<u32> {
+    if *node == NULL_NODE {
+      return Some(NONE);
     }
-    if self.repo_empty_at_start {
-      return false;
+    if let Some(&rev) = self.brought.get(node) {
+      return Some(rev);
     }
-    self.fork.rev(store, Log::Changelog, link).is_some()
+    if log == Log::Changelog
+      && let Some(&rev) = self.known_changesets.get(node)
+    {
+      return Some(rev);
+    }
+    if self.log_empty_at_start(log) {
+      return None;
+    }
+    self.fork.rev(store, log, node)
   }
 
-  /// Checks whether `node` is already in this push's `brought` set (`Some(false)`) or held in the
-  /// fork (`Some(true)`), returning `None` for a new revision.
-  fn seen_revision(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> Option<bool> {
-    if self.brought.contains(node) {
-      Some(false)
+  /// Resolves changelog link node `link` to its revision number in O(1) via `known_changesets`,
+  /// falling back to `self.fork` only when pre-existing history exists.
+  pub(super) fn resolve_link_rev(&self, link: &Node, store: &ContentStore) -> Option<u32> {
+    if let Some(&rev) = self.known_changesets.get(link) {
+      return Some(rev);
+    }
+    if self.repo_empty_at_start {
+      return None;
+    }
+    self.fork.rev(store, Log::Changelog, link)
+  }
+
+  /// Whether `link` exists in `Log::Changelog`, consulting the push-local `known_changesets` map
+  /// first and skipping LSM probes when the repository started empty (`S7c1`/`S7c2`).
+  fn has_changelog_link(&self, link: &Node, store: &ContentStore) -> bool {
+    self.resolve_link_rev(link, store).is_some()
+  }
+
+  /// Checks whether `node` is already in this push's `brought` map (`Some((false, rev))`) or held
+  /// in the fork (`Some((true, rev))`), returning `None` for a new revision.
+  fn seen_revision_rev(
+    &self,
+    log: Log<'_>,
+    node: &Node,
+    store: &ContentStore,
+  ) -> Option<(bool, u32)> {
+    if let Some(&rev) = self.brought.get(node) {
+      Some((false, rev))
     } else if self.log_empty_at_start(log) {
       None
-    } else if self.fork.rev(store, log, node).is_some() {
-      Some(true)
     } else {
-      None
+      self.fork.rev(store, log, node).map(|rev| (true, rev))
     }
+  }
+
+  /// Checks whether `node` is already in this push's `brought` map (`Some(false)`) or held in the
+  /// fork (`Some(true)`), returning `None` for a new revision.
+  fn seen_revision(&self, log: Log<'_>, node: &Node, store: &ContentStore) -> Option<bool> {
+    self
+      .seen_revision_rev(log, node, store)
+      .map(|(held, _)| held)
   }
 
   /// Whether `node` of `log` is already brought or held in the fork: passed over and counted (a
@@ -1959,10 +2005,10 @@ impl Taker {
     store: &ContentStore,
     admission: &mut Admission,
   ) -> Result<bool, Refused> {
-    let Some(held) = self.seen_revision(log, &node, store) else {
+    let Some((held, rev)) = self.seen_revision_rev(log, &node, store) else {
       return Ok(false);
     };
-    self.record_passed_over(log, node, held, admission)?;
+    self.record_passed_over(log, node, (held, rev), admission)?;
     Ok(true)
   }
 
@@ -2007,19 +2053,21 @@ impl Taker {
     Ok(())
   }
 
-  /// Records a passed-over revision (from `seen_revision`): `held == true` means it was already in
-  /// the fork before this push (a changelog node is noted among `held_changesets`).
+  /// Records a passed-over revision (from `seen_revision_rev`): `held == true` means it was
+  /// already in the fork before this push (a changelog node is noted among `held_changesets`).
   fn record_passed_over(
     &mut self,
     log: Log<'_>,
     node: Node,
-    held: bool,
+    (held, rev): (bool, u32),
     admission: &mut Admission,
   ) -> Result<(), Refused> {
     let mut trial = *admission;
-    let charge_known = (log == Log::Changelog && !self.known_changesets.contains(&node))
-      || (log == Log::Manifest && !self.known_manifests.contains(&node));
-    if charge_known {
+    let charge_changelog = log == Log::Changelog && !self.known_changesets.contains_key(&node);
+    let charge_manifest = log == Log::Manifest && !self.known_manifests.contains(&node);
+    if charge_changelog {
+      trial.charge_items::<(Node, u32)>(1)?;
+    } else if charge_manifest {
       trial.charge_items::<Node>(1)?;
     }
     if held && log == Log::Changelog {
@@ -2028,7 +2076,7 @@ impl Taker {
     *admission = trial;
     self.intaken.passed_over = self.intaken.passed_over.saturating_add(1);
     if log == Log::Changelog {
-      self.known_changesets.insert(node);
+      self.known_changesets.insert(node, rev);
     } else if log == Log::Manifest {
       self.known_manifests.insert(node);
     }
@@ -2365,7 +2413,7 @@ impl Taker {
       Log::Manifest => MANIFEST_PATH,
       Log::File(path) => path,
     };
-    trial.charge_items::<Node>(1)?;
+    trial.charge_items::<(Node, u32)>(1)?;
     if log == Log::Manifest && !self.known_manifests.contains(&revision.node) {
       trial.charge_items::<Node>(1)?;
     }
@@ -2406,10 +2454,11 @@ impl Taker {
       &mut room,
     )?;
     *admission = trial;
-    self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
-    self.apply_read(read);
+    let kept_rev = kept_one.map_or(next_rev, |info| info.rev);
+    self.next_rev = Some(kept_rev.saturating_add(1));
+    self.apply_read(read, kept_rev);
     self.note_logged(logged);
-    self.brought.insert(revision.node);
+    self.brought.insert(revision.node, kept_rev);
     if log == Log::Manifest {
       self.known_manifests.insert(revision.node);
     }
@@ -2551,8 +2600,8 @@ impl Taker {
         .and_then(|read| read.manifest_node())
         .map_err(|fault| Unverified::Changeset { node, fault })?;
       admission.charge_items::<(Node, Node)>(2)?;
-      if !self.known_changesets.contains(&node) {
-        admission.charge_items::<Node>(1)?;
+      if !self.known_changesets.contains_key(&node) {
+        admission.charge_items::<(Node, u32)>(1)?;
       }
       return Ok(ReadAs::Changeset {
         node,
@@ -2594,7 +2643,7 @@ impl Taker {
   }
 
   /// Notes what [`Taker::read_of`] read and charged: a changeset's manifest, a manifest's entries written.
-  fn apply_read(&mut self, read: ReadAs) {
+  fn apply_read(&mut self, read: ReadAs, rev: u32) {
     match read {
       ReadAs::Changeset {
         node,
@@ -2602,7 +2651,7 @@ impl Taker {
         p2,
         manifest,
       } => {
-        self.known_changesets.insert(node);
+        self.known_changesets.insert(node, rev);
         self.manifest_of.push((node, manifest));
         self.note_changeset_head(node, p1, p2, manifest);
         self.intaken.changesets.push(node);

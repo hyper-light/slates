@@ -3778,6 +3778,24 @@ pub(crate) const HG_PUSH_WORKBUILD_STORE_READS: &str = "vcs.hg.push_workbuild_st
 /// status report.
 pub(crate) const HG_PUSH_TIP_FILES_RETAINED: &str = "vcs.hg.push_tip_files_retained";
 
+/// Counter: Mercurial push verification batches that dispatched at least one slice onto the
+/// daemon's parked `BulkPool` helpers (non-vacuity counter, `W12-A1b`). Format: a counter name in
+/// the status report.
+pub(crate) const HG_PUSH_BULK_POOL_BATCHES: &str = "vcs.hg.push_bulk_pool_batches";
+
+/// Counter: Mercurial push verification slices offloaded onto parked `BulkPool` helpers
+/// (non-vacuity counter, `W12-A1b`). Format: a counter name in the status report.
+pub(crate) const HG_PUSH_BULK_POOL_SLICES: &str = "vcs.hg.push_bulk_pool_slices";
+
+/// Counter: Mercurial push zstd revlog chunk compression waves executed across parked `BulkPool`
+/// helpers (non-vacuity counter, `W12-A1b`). Format: a counter name in the status report.
+pub(crate) const HG_PUSH_BULK_POOL_ZSTD_WAVES: &str = "vcs.hg.push_bulk_pool_zstd_waves";
+
+/// Counter: `HgIndex` rows streamed directly through `SortedRunBuilder` during bulk Mercurial push
+/// intake instead of row-by-row `BTreeMap` inserts (non-vacuity counter, `W12-A1b`). Format: a
+/// counter name in the status report.
+pub(crate) const HG_PUSH_SORTED_RUN_ROWS: &str = "vcs.hg.push_sorted_run_rows";
+
 /// Bounded tip-file retention state active during files intake: keeps pushed head tip file
 /// revisions and their `ContentStore` windows resident across `segment_let_go` up to `budget`
 /// bytes (and prevents non-tip revisions sharing any retained window from evicting them), until
@@ -3889,7 +3907,17 @@ impl Taking {
       .unwrap_or(0);
     let room_share = room.left().checked_div(split).unwrap_or(0);
     let max_bytes = resident_share.min(room_share);
-    let workers = state.shards.len().saturating_sub(1).max(1);
+    let bulk_workers = if state.shards.len() > 1 {
+      crate::bulk_pool::worker_count()
+    } else {
+      0
+    };
+    let workers = state
+      .shards
+      .len()
+      .saturating_sub(1)
+      .saturating_add(bulk_workers)
+      .max(1);
     let item_overhead = u64::try_from(
       slates_hg::push::intake::batch_item_overhead()
         .max(state.config.cache_line)
@@ -4827,6 +4855,20 @@ const VERIFY_WORKER_BURST_CREDITS: usize = 8;
 /// queued batch bytes fit strictly within one resident segment; R3).
 const VERIFY_MAX_QUEUED_BATCHES: usize = 2;
 
+/// Derived: interactive in-flight verification slices per parked `BulkPool` helper (`1`: saturates
+/// every parked helper immediately while leaving inbox slots open for dynamic rebalancing,
+/// concurrent zstd waves, and cooperative shard-0 stealing; R3).
+const VERIFY_BULK_INTERACTIVE_CREDITS: usize = 1;
+
+/// Derived: burst in-flight verification slices per parked `BulkPool` helper (matches
+/// [`crate::bulk_pool::INBOX_SLOTS`], pre-loading every helper's inbox immediately before
+/// synchronous owner-shard `apply_batch` / `segments_pipelined` phases; R3).
+const VERIFY_BULK_BURST_CREDITS: usize = crate::bulk_pool::INBOX_SLOTS;
+
+/// Shape: sentinel `worker_idx` in [`VerifySliceDone`] for completions returned from parked
+/// `BulkPool` helper OS threads (outside `0..VerifyPool::workers.len()`).
+const VERIFY_BULK_WORKER_IDX: usize = usize::MAX;
+
 /// Pure derivation of the target byte weight for one dynamically-dispatched verification slice:
 /// bounded by the machine's measured BLAKE3 throughput over `STEP_QUANTUM_CEILING_NS` so every
 /// slice finishes inside one cooperative turn, and further capped to
@@ -4838,7 +4880,8 @@ fn compute_verify_slice_weight(quantum_slice: u64, total_weight: u64, workers: u
   quantum_slice.max(1).min(balanced).max(1)
 }
 
-/// One byte-weighted verification slice dispatched to a persistent remote worker shard.
+/// One byte-weighted verification slice dispatched to a persistent remote worker shard or parked
+/// `BulkPool` helper.
 struct VerifySlice {
   /// Monotonic batch identifier matching [`QueuedBatch::seq`]; slices from discarded speculative
   /// batches drain and drop cleanly without contaminating later batches.
@@ -4849,9 +4892,11 @@ struct VerifySlice {
   items: Vec<(usize, slates_hg::push::intake::BatchWork)>,
 }
 
-/// Completed [`VerifySlice`] returned from a remote worker shard over the shared completion ring.
+/// Completed [`VerifySlice`] returned from a remote worker shard or parked `BulkPool` helper over
+/// the shared completion ring.
 struct VerifySliceDone {
-  /// Index of the completing worker inside [`VerifyPool::workers`].
+  /// Index of the completing worker inside [`VerifyPool::workers`], or [`VERIFY_BULK_WORKER_IDX`]
+  /// when completed by a parked `BulkPool` helper.
   worker_idx: usize,
   /// Monotonic batch identifier matching [`QueuedBatch::seq`].
   batch_seq: u64,
@@ -4859,6 +4904,9 @@ struct VerifySliceDone {
   weight: u64,
   /// Verified outputs paired with their original changegroup-order item indices.
   results: Vec<(usize, slates_hg::push::intake::BatchDone)>,
+  /// Unrun items returned by [`BulkSliceGuard::drop`] if a parked helper stopped before executing
+  /// the slice, allowing [`VerifyPool`] to re-queue them without losing work or hanging.
+  aborted_items: Option<Vec<(usize, slates_hg::push::intake::BatchWork)>>,
 }
 
 /// Bounded channel handle and live credit accounting for one persistent remote worker shard.
@@ -4884,6 +4932,8 @@ struct QueuedBatch {
   slots: Vec<Option<slates_hg::push::intake::BatchDone>>,
   /// Remaining unverified item count (`0` when ready to pop and pass to `apply_batch`).
   remaining: usize,
+  /// Whether this batch has already been counted in [`HG_PUSH_BULK_POOL_BATCHES`].
+  counted_bulk_batch: bool,
 }
 
 impl QueuedBatch {
@@ -4902,6 +4952,7 @@ impl QueuedBatch {
       next_cursor,
       slots,
       remaining: len,
+      counted_bulk_batch: false,
     }
   }
 
@@ -5120,6 +5171,7 @@ async fn run_verify_worker(
       batch_seq: slice.batch_seq,
       weight: slice.weight,
       results,
+      aborted_items: None,
     };
     if out_tx.try_send(done).is_err() {
       return;
@@ -5202,24 +5254,126 @@ fn spawn_verify_worker_slot(
   })
 }
 
-/// Persistent per-push multi-shard verification pool with byte-weighted multi-credit dispatch and
-/// cooperative origin-shard work-stealing (§4.17.3, R2, R3, R8, R9).
+/// RAII guard inside one parked `BulkPool` verification closure guaranteeing exact-once credit
+/// accounting on `out_tx`: sends verified `results` on completion, returns the untouched
+/// [`VerifySlice`] when `spawn_job` falls back inline on a shard thread, or reports
+/// `aborted_items` if a helper drops the job unrun during shutdown (R2, cancellation-safe).
+struct BulkSliceGuard {
+  slice: Option<VerifySlice>,
+  batch_seq: u64,
+  weight: u64,
+  out_tx: slates_rt::sync::Sender<VerifySliceDone>,
+  armed: bool,
+}
+
+impl BulkSliceGuard {
+  /// Wraps `slice` with its owning completion sender.
+  fn new(slice: VerifySlice, out_tx: slates_rt::sync::Sender<VerifySliceDone>) -> Self {
+    let batch_seq = slice.batch_seq;
+    let weight = slice.weight;
+    Self {
+      slice: Some(slice),
+      batch_seq,
+      weight,
+      out_tx,
+      armed: true,
+    }
+  }
+
+  /// Disarms the guard when `spawn_job` fell back inline on a shard thread, returning `slice`
+  /// untouched for [`VerifyPool`] to keep queued without blocking shard 0.
+  fn disarm_inline(mut self) -> Option<VerifySlice> {
+    self.armed = false;
+    self.slice.take()
+  }
+
+  /// Sends verified `results` to [`VerifyPool::out_rx`] and disarms the drop fallback.
+  fn complete(mut self, results: Vec<(usize, slates_hg::push::intake::BatchDone)>) {
+    self.armed = false;
+    let _ = self.out_tx.try_send(VerifySliceDone {
+      worker_idx: VERIFY_BULK_WORKER_IDX,
+      batch_seq: self.batch_seq,
+      weight: self.weight,
+      results,
+      aborted_items: None,
+    });
+  }
+}
+
+impl Drop for BulkSliceGuard {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    self.armed = false;
+    let aborted_items = self.slice.take().map(|slice| slice.items);
+    let _ = self.out_tx.try_send(VerifySliceDone {
+      worker_idx: VERIFY_BULK_WORKER_IDX,
+      batch_seq: self.batch_seq,
+      weight: self.weight,
+      results: Vec::new(),
+      aborted_items,
+    });
+  }
+}
+
+/// Executes one [`VerifySlice`] on a parked `BulkPool` helper OS thread, returning `Some(slice)`
+/// untouched if `spawn_job` transiently fell back inline onto a shard thread.
+fn run_bulk_verify_slice(mut guard: BulkSliceGuard) -> Option<VerifySlice> {
+  if slates_rt::registry::current_shard().is_some() {
+    return guard.disarm_inline();
+  }
+  let slice = guard.slice.take()?;
+  let mut results = Vec::with_capacity(slice.items.len());
+  for (index, item) in slice.items {
+    results.push((index, slates_hg::push::intake::verify_batch_item(item)));
+  }
+  guard.complete(results);
+  None
+}
+
+/// Non-blockingly submits one [`VerifySlice`] onto `BulkPool`. Returns `Ok(())` when offloaded to
+/// a parked helper OS thread (dropping `JobHandle` so unrun shutdown triggers [`BulkSliceGuard`]
+/// immediately and wakes `out_rx`), or `Err(slice)` untouched if every helper inbox is full.
+fn dispatch_one_bulk_slice(
+  slice: VerifySlice,
+  out_tx: slates_rt::sync::Sender<VerifySliceDone>,
+) -> Result<(), VerifySlice> {
+  let guard = BulkSliceGuard::new(slice, out_tx);
+  let mut handle = crate::bulk_pool::spawn_job(move || run_bulk_verify_slice(guard));
+  if handle.is_offloaded() {
+    return Ok(());
+  }
+  match handle.try_recv() {
+    Ok(Some(Some(returned))) => Err(returned),
+    _ => Ok(()),
+  }
+}
+
+/// Persistent per-push multi-worker verification pool spanning parked `BulkPool` helpers and
+/// remote worker shards with byte-weighted multi-credit dispatch and cooperative origin-shard
+/// work-stealing (§4.17.3, `W12-A1b`, R2, R3, R8, R9).
 ///
-/// On multi-shard daemons, spawns one persistent cooperative worker task per remote shard fed via
-/// bounded capacity-[`VERIFY_WORKER_BURST_CREDITS`] channels so every worker executes slices strictly in
-/// FIFO order with zero inter-batch round-robin yields and zero per-batch task spawns. While shard
-/// 0 waits for remote slices (or an in-flight `SegmentPipeline` / zstd chunk wave), it pumps ready
-/// completions, refills idle workers, and cooperatively steals tail items (capped at
-/// `quantum_slice_bytes` per item) strictly within `verify_worker_ceiling_ns` (bounded by
-/// `STEP_QUANTUM_CEILING_NS`) while `!others_waiting()`. Dropping `VerifyPool` drops all channels
-/// so every remote worker exits cleanly with zero leaks or orphaned tasks.
+/// Dispatches verification slices onto available parked `BulkPool` helpers first and remote shards
+/// next over bounded channels so every compute core stays saturated without extra spinning
+/// threads. While shard 0 waits for completions (or an in-flight `SegmentPipeline` / zstd chunk
+/// wave), it pumps completions, refills idle workers, and cooperatively steals tail items (capped
+/// at `quantum_slice_bytes` per item) strictly within `verify_worker_ceiling_ns` while
+/// `!others_waiting()`. Dropping `VerifyPool` drops all channels cleanly with zero leaks or hung
+/// tasks.
 #[derive(Default)]
 struct VerifyPool {
   /// Persistent remote worker slots (empty on 1-shard daemons, R8).
   workers: Vec<VerifyWorkerSlot>,
-  /// Shared bounded completion channel (`capacity = workers.len() * VERIFY_WORKER_BURST_CREDITS`).
+  /// Available parked `BulkPool` helper count (`0` when `BulkPool` is disabled or off-shard).
+  bulk_slots: usize,
+  /// Slices currently in flight across parked `BulkPool` helpers.
+  bulk_in_flight: usize,
+  /// Shared completion sender cloned into `BulkPool` jobs (`None` when zero workers exist).
+  out_tx: Option<slates_rt::sync::Sender<VerifySliceDone>>,
+  /// Shared bounded completion channel (`capacity = remote_cap + bulk_cap`).
   out_rx: Option<slates_rt::sync::ChannelReceiver<VerifySliceDone>>,
-  /// Whether `workers` has already been initialized for this push.
+  /// Whether `workers` / `bulk_slots` have already been initialized for this push.
   initialized: bool,
   /// Active batches in exact changegroup order (front = next batch to apply; at most 2 queued).
   batches: VecDeque<QueuedBatch>,
@@ -5235,7 +5389,35 @@ struct VerifyPool {
 }
 
 impl VerifyPool {
-  /// Lazily spawns one persistent worker per remote shard using the current shard's topology.
+  /// Allocates the shared bounded completion channel and spawns persistent remote shard tasks.
+  fn init_worker_channels(&mut self, remote: Vec<u16>, bulk_slots: usize, quantum_ns: u64) {
+    let out_cap = remote
+      .len()
+      .saturating_mul(VERIFY_WORKER_BURST_CREDITS)
+      .saturating_add(bulk_slots.saturating_mul(VERIFY_BULK_BURST_CREDITS))
+      .max(1);
+    let out_waiters = remote.len().saturating_add(bulk_slots).max(1);
+    let Ok((out_tx, out_rx)) =
+      slates_rt::sync::channel_with::<VerifySliceDone>(out_cap, out_waiters)
+    else {
+      return;
+    };
+    for shard in remote {
+      let worker_idx = self.workers.len();
+      if let Some(slot) = spawn_verify_worker_slot(shard, worker_idx, out_tx.clone(), quantum_ns) {
+        self.workers.push(slot);
+      }
+    }
+    self.bulk_slots = bulk_slots;
+    if self.has_remote_workers() {
+      self.out_tx = (bulk_slots > 0).then_some(out_tx);
+      self.out_rx = Some(out_rx);
+    }
+  }
+
+  /// Lazily spawns one persistent worker per remote shard and binds parked `BulkPool` capacity
+  /// using the current shard's topology. Single-shard daemons (`remote.is_empty()`) degenerate
+  /// cleanly to local inline execution (R8).
   fn ensure_workers(&mut self) {
     if self.initialized {
       return;
@@ -5262,35 +5444,32 @@ impl VerifyPool {
     if remote.is_empty() {
       return;
     }
-    let out_cap = remote
-      .len()
-      .saturating_mul(VERIFY_WORKER_BURST_CREDITS)
-      .max(1);
-    let Ok((out_tx, out_rx)) = slates_rt::sync::channel::<VerifySliceDone>(out_cap) else {
-      return;
+    let bulk_slots = if slates_rt::registry::current_shard().is_some() {
+      crate::bulk_pool::worker_count()
+    } else {
+      0
     };
-    for shard in remote {
-      let worker_idx = self.workers.len();
-      if let Some(slot) = spawn_verify_worker_slot(shard, worker_idx, out_tx.clone(), quantum_ns) {
-        self.workers.push(slot);
-      }
-    }
-    if !self.workers.is_empty() {
-      self.out_rx = Some(out_rx);
-    }
+    self.init_worker_channels(remote, bulk_slots, quantum_ns);
   }
 
-  /// Whether this pool has active remote worker shards (false on 1-shard R8 daemons).
+  /// Total parallel verification workers across remote shards and parked `BulkPool` helpers.
+  fn total_workers(&self) -> usize {
+    self.workers.len().saturating_add(self.bulk_slots)
+  }
+
+  /// Whether this pool has active parallel workers (remote shards or parked `BulkPool` helpers).
   fn has_remote_workers(&self) -> bool {
-    !self.workers.is_empty()
+    self.total_workers() > 0
   }
 
-  /// Total slices currently in flight across all remote workers.
+  /// Total slices currently in flight across all remote shards and parked `BulkPool` helpers.
   fn total_in_flight(&self) -> usize {
     self
       .workers
       .iter()
-      .fold(0usize, |acc, worker| acc.saturating_add(worker.in_flight))
+      .fold(self.bulk_in_flight, |acc, worker| {
+        acc.saturating_add(worker.in_flight)
+      })
   }
 
   /// Whether the front queued batch has received every item's verified output.
@@ -5329,7 +5508,7 @@ impl VerifyPool {
     self.next_seq = self.next_seq.saturating_add(1);
     let batch = QueuedBatch::new(seq, items.len(), expected, next_cursor);
     self.batches.push_back(batch);
-    if self.workers.is_empty() {
+    if !self.has_remote_workers() {
       let indexed = items.into_iter().enumerate().collect();
       self.pending_slices.push_back(VerifySlice {
         batch_seq: seq,
@@ -5338,17 +5517,40 @@ impl VerifyPool {
       });
       return;
     }
-    let slices = slice_batch_lpt(seq, items, self.quantum_slice_bytes, self.workers.len());
+    let slices = slice_batch_lpt(seq, items, self.quantum_slice_bytes, self.total_workers());
     self.pending_slices.extend(slices);
     let _ = self.pump();
   }
 
-  /// Records one completed remote slice, decrementing worker credits even if the batch was
-  /// discarded so bounded channel invariants stay exact across speculative discards.
-  fn apply_worker_done(&mut self, done: VerifySliceDone) {
+  /// Updates worker credit tracking for `done` and re-queues any aborted `BulkPool` items,
+  /// returning `true` when `done` carried aborted items with no verified results.
+  fn release_worker_credit(&mut self, done: &mut VerifySliceDone) -> bool {
+    if done.worker_idx == VERIFY_BULK_WORKER_IDX {
+      self.bulk_in_flight = self.bulk_in_flight.saturating_sub(1);
+      if let Some(items) = done.aborted_items.take() {
+        if self.batches.iter().any(|batch| batch.seq == done.batch_seq) {
+          self.pending_slices.push_front(VerifySlice {
+            batch_seq: done.batch_seq,
+            weight: done.weight,
+            items,
+          });
+        }
+        return true;
+      }
+      return false;
+    }
     if let Some(worker) = self.workers.get_mut(done.worker_idx) {
       worker.in_flight = worker.in_flight.saturating_sub(1);
       worker.in_flight_weight = worker.in_flight_weight.saturating_sub(done.weight);
+    }
+    false
+  }
+
+  /// Records one completed or aborted slice, decrementing worker credits even if the batch was
+  /// discarded so bounded channel invariants stay exact across speculative discards.
+  fn apply_worker_done(&mut self, mut done: VerifySliceDone) {
+    if self.release_worker_credit(&mut done) {
+      return;
     }
     if let Some(batch) = self
       .batches
@@ -5372,34 +5574,34 @@ impl VerifyPool {
       .map(|(idx, _)| idx)
   }
 
-  /// Non-blockingly drains all completed remote slices and refills every idle worker up to
-  /// [`VERIFY_WORKER_CREDITS`]. Returns `false` only if the completion channel closed.
+  /// Non-blockingly drains all completed slices and refills every idle worker up to interactive
+  /// credits. Returns `false` only if the completion channel closed.
   fn pump(&mut self) -> bool {
-    self.pump_with_cap(VERIFY_WORKER_CREDITS)
+    self.pump_with_cap(VERIFY_WORKER_CREDITS, VERIFY_BULK_INTERACTIVE_CREDITS)
   }
 
-  /// Non-blockingly drains completions and burst-feeds remote workers up to
-  /// [`VERIFY_WORKER_BURST_CREDITS`] right before synchronous owner-shard `apply_batch` /
-  /// `segments_pipelined` phases so workers never run dry while shard 0 is busy applying rows.
+  /// Non-blockingly drains completions and burst-feeds parked `BulkPool` helpers and remote shards
+  /// immediately before synchronous owner-shard `apply_batch` / `segments_pipelined` phases so
+  /// workers never run dry while shard 0 is applying rows.
   fn pump_burst(&mut self) -> bool {
-    self.pump_with_cap(VERIFY_WORKER_BURST_CREDITS)
+    self.pump_with_cap(VERIFY_WORKER_BURST_CREDITS, VERIFY_BULK_BURST_CREDITS)
   }
 
-  /// Drains completed remote slices and dispatches pending slices up to `credit_cap` per worker.
-  fn pump_with_cap(&mut self, credit_cap: usize) -> bool {
+  /// Drains completed slices and dispatches pending slices up to `(remote_cap, bulk_cap)`.
+  fn pump_with_cap(&mut self, remote_cap: usize, bulk_cap: usize) -> bool {
     if !self.drain_ready_completions() {
       return false;
     }
-    self.dispatch_ready_slices(credit_cap)
+    self.dispatch_ready_slices(remote_cap, bulk_cap)
   }
 
   /// Drains all currently queued completions from `self.out_rx` without parking. Returns `false`
-  /// when `out_rx` has closed while remote workers exist so `pump()` fails fast instead of wasting
-  /// a shard-0 steal turn.
+  /// when `out_rx` has closed while parallel workers exist so `pump()` fails fast instead of
+  /// wasting a shard-0 steal turn.
   fn drain_ready_completions(&mut self) -> bool {
     loop {
       let Some(out_rx) = self.out_rx.as_mut() else {
-        return self.workers.is_empty();
+        return !self.has_remote_workers();
       };
       match out_rx.try_recv() {
         Ok(Some(done)) => self.apply_worker_done(done),
@@ -5412,11 +5614,53 @@ impl VerifyPool {
     }
   }
 
-  /// Sends pending slices to remote workers with available credit below `credit_cap`, picking the
-  /// byte-lightest worker first so heavy slices balance evenly across all remote shards.
-  fn dispatch_ready_slices(&mut self, credit_cap: usize) -> bool {
+  /// Marks `batch_seq` as having dispatched work onto `BulkPool`, returning `true` once per batch.
+  fn mark_bulk_batch(&mut self, batch_seq: u64) -> bool {
+    let Some(batch) = self.batches.iter_mut().find(|batch| batch.seq == batch_seq) else {
+      return false;
+    };
+    if batch.counted_bulk_batch {
+      return false;
+    }
+    batch.counted_bulk_batch = true;
+    true
+  }
+
+  /// Non-blockingly offloads pending slices onto parked `BulkPool` helpers up to
+  /// `bulk_slots * bulk_cap`, returning `(offloaded_slices, newly_counted_batches)`.
+  fn dispatch_bulk_slices(&mut self, bulk_cap: usize) -> (u64, u64) {
+    let max_bulk = self.bulk_slots.saturating_mul(bulk_cap);
+    let Some(out_tx) = self.out_tx.clone() else {
+      return (0, 0);
+    };
+    let mut slices: u64 = 0;
+    let mut batches: u64 = 0;
+    while self.bulk_in_flight < max_bulk {
+      let Some(slice) = self.pending_slices.pop_front() else {
+        break;
+      };
+      let batch_seq = slice.batch_seq;
+      match dispatch_one_bulk_slice(slice, out_tx.clone()) {
+        Ok(()) => {
+          self.bulk_in_flight = self.bulk_in_flight.saturating_add(1);
+          slices = slices.saturating_add(1);
+          if self.mark_bulk_batch(batch_seq) {
+            batches = batches.saturating_add(1);
+          }
+        }
+        Err(returned) => {
+          self.pending_slices.push_front(returned);
+          break;
+        }
+      }
+    }
+    (slices, batches)
+  }
+
+  /// Sends pending slices to byte-lightest remote shards with available credit below `remote_cap`.
+  fn dispatch_remote_slices(&mut self, remote_cap: usize) -> Result<u64, ()> {
     let mut dispatched: u64 = 0;
-    while let Some(worker_idx) = self.lightest_free_worker(credit_cap) {
+    while let Some(worker_idx) = self.lightest_free_worker(remote_cap) {
       let Some(slice) = self.pending_slices.pop_front() else {
         break;
       };
@@ -5435,15 +5679,33 @@ impl VerifyPool {
           let closed = matches!(err, slates_rt::sync::SyncError::Closed(_));
           self.pending_slices.push_front(unpack_send_error(err));
           if closed {
-            return false;
+            return Err(());
           }
           break;
         }
       }
     }
-    if dispatched > 0 {
+    Ok(dispatched)
+  }
+
+  /// Sends pending slices first to parked `BulkPool` helpers and then to remote shards with
+  /// available credit, recording non-vacuity telemetry counters.
+  fn dispatch_ready_slices(&mut self, remote_cap: usize, bulk_cap: usize) -> bool {
+    let (bulk_slices, bulk_batches) = self.dispatch_bulk_slices(bulk_cap);
+    let Ok(remote_slices) = self.dispatch_remote_slices(remote_cap) else {
+      return false;
+    };
+    if bulk_slices > 0 || remote_slices > 0 {
       let _ = crate::state::with_state(|state| {
-        state.count(crate::xshard::COMPUTE_SCATTER_REMOTE_CHUNKS, dispatched);
+        if bulk_slices > 0 {
+          state.count(HG_PUSH_BULK_POOL_SLICES, bulk_slices);
+        }
+        if bulk_batches > 0 {
+          state.count(HG_PUSH_BULK_POOL_BATCHES, bulk_batches);
+        }
+        if remote_slices > 0 {
+          state.count(crate::xshard::COMPUTE_SCATTER_REMOTE_CHUNKS, remote_slices);
+        }
       });
     }
     true
@@ -5501,7 +5763,15 @@ impl VerifyPool {
     {
       return Some(front_pos);
     }
-    let reserve = self.workers.len().saturating_mul(VERIFY_WORKER_CREDITS);
+    let reserve = self
+      .workers
+      .len()
+      .saturating_mul(VERIFY_WORKER_CREDITS)
+      .saturating_add(
+        self
+          .bulk_slots
+          .saturating_mul(VERIFY_BULK_INTERACTIVE_CREDITS),
+      );
     if self.pending_slices.len() > reserve {
       return self.pending_slices.len().checked_sub(1).filter(|&pos| {
         self
@@ -5647,6 +5917,24 @@ impl VerifyPool {
     self.pop_front_done()
   }
 
+  /// Runs one cooperative steal step for [`Self::await_front_batch`], returning `Some(true)` if
+  /// the caller should immediately re-pump (front became ready or yielded after hitting ceiling),
+  /// `Some(false)` to park on completions, or `None` if remote channels closed.
+  async fn steal_turn_for_front(&mut self, ceiling_ns: u64) -> Option<bool> {
+    if self.stealable_slice_pos().is_none() {
+      return Some(false);
+    }
+    let stop = self.try_steal_front(ceiling_ns)?;
+    if self.front_is_ready() {
+      return Some(true);
+    }
+    if matches!(stop, StealStop::HitCeiling) {
+      slates_rt::futures::yield_now().await;
+      return Some(true);
+    }
+    Some(false)
+  }
+
   /// Awaits the front batch in exact changegroup order while keeping remote workers continuously
   /// fed and cooperatively stealing small tail items on shard 0 strictly within
   /// [`verify_worker_ceiling_ns`] whenever `!others_waiting()`. Parks event-driven on
@@ -5656,7 +5944,7 @@ impl VerifyPool {
     &mut self,
     allow_steal: bool,
   ) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
-    if self.workers.is_empty() {
+    if !self.has_remote_workers() {
       return self.finish_front_local().await;
     }
     let ceiling_ns =
@@ -5668,18 +5956,11 @@ impl VerifyPool {
       if self.front_is_ready() {
         return self.pop_front_done();
       }
-      if allow_steal && self.stealable_slice_pos().is_some() {
-        let stop = self.try_steal_front(ceiling_ns)?;
-        if self.front_is_ready() {
-          return self.pop_front_done();
-        }
-        match stop {
-          StealStop::HitCeiling => {
-            slates_rt::futures::yield_now().await;
-            continue;
-          }
-          StealStop::OthersWaiting | StealStop::Exhausted => {}
-        }
+      if allow_steal && self.steal_turn_for_front(ceiling_ns).await? {
+        continue;
+      }
+      if self.total_in_flight() == 0 {
+        return self.finish_front_local().await;
       }
       if !self.await_one_completion().await {
         return None;
@@ -5767,7 +6048,7 @@ impl VerifyPool {
     mut target: core::pin::Pin<&mut F>,
     allow_steal: bool,
   ) -> F::Output {
-    if self.workers.is_empty() {
+    if !self.has_remote_workers() {
       return target.await;
     }
     let ceiling_ns =
@@ -7110,6 +7391,10 @@ async fn compress_large_delta_paced(
   Some(true)
 }
 
+/// Shape: minimum deltas needed to parallelize zstd revlog chunk compression across workers
+/// (a single delta cannot be split across workers).
+const MIN_SCATTER_DELTAS: usize = 2;
+
 /// Result of compressing one [`ChunkSlice`].
 type ChunkSliceResult = Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused>;
 
@@ -7117,8 +7402,23 @@ type ChunkSliceResult = Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRef
 type ChunkScatter =
   crate::xshard::ComputeScatter<ChunkSlice, ChunkSliceResult, fn(ChunkSlice) -> ChunkSliceResult>;
 
-/// Pre-launched first multi-shard zstd compression wave running on remote shards concurrently with
-/// owner-shard `record_segment_bytes` inside [`prepare_held_segment`].
+/// Type-erased `Send` future executing one zstd chunk wave on parked `BulkPool` helpers.
+type BulkChunkWaveFuture =
+  core::pin::Pin<Box<dyn core::future::Future<Output = Vec<ChunkSliceResult>> + Send>>;
+
+/// In-flight wave 0 zstd chunk compression backed by parked `BulkPool` helpers (`W12-A1b`) or
+/// remote shards when `BulkPool` has zero workers (R8).
+enum PrelaunchedWaveFlight {
+  /// Wave 0 already completed during its opening non-blocking poll.
+  Ready(Vec<ChunkSliceResult>),
+  /// Wave 0 executing across parked `BulkPool` helpers.
+  Bulk(BulkChunkWaveFuture),
+  /// Wave 0 executing across remote worker shards.
+  Remote(ChunkScatter),
+}
+
+/// Pre-launched first parallel zstd compression wave running concurrently with owner-shard
+/// `record_segment_bytes` inside [`prepare_held_segment`].
 struct PrelaunchedChunkWave {
   origin: u16,
   shards: Vec<u16>,
@@ -7126,12 +7426,90 @@ struct PrelaunchedChunkWave {
   budget: u64,
   began: u64,
   next_at: usize,
-  scatter: ChunkScatter,
+  flight: PrelaunchedWaveFlight,
 }
 
-/// Packs and launches wave 0 of multi-shard zstd revlog chunk compression onto remote shards when
-/// the segment qualifies (`shards > 1`, multiple deltas, total plain bytes > `budget`), returning
-/// `Some(None)` on single-shard or tiny segments (R8).
+/// Launches one zstd chunk wave onto parked `BulkPool` helpers (polling once so slices dispatch
+/// before `record_segment_bytes` starts) or falls back to remote-shard [`ChunkScatter`] when
+/// `bulk_workers == 0`.
+async fn launch_wave_flight(
+  parts: Vec<ChunkSlice>,
+  bulk_workers: usize,
+  (origin, shards, quantum_ns): (u16, &[u16], u64),
+) -> PrelaunchedWaveFlight {
+  if bulk_workers > 0 {
+    let _ = crate::state::with_state(|state| state.count(HG_PUSH_BULK_POOL_ZSTD_WAVES, 1));
+    let mut fut: BulkChunkWaveFuture =
+      Box::pin(crate::bulk_pool::run_batch(parts, compress_chunk_slice));
+    return match poll_once(fut.as_mut()).await {
+      Some(done) => PrelaunchedWaveFlight::Ready(done),
+      None => PrelaunchedWaveFlight::Bulk(fut),
+    };
+  }
+  let work: fn(ChunkSlice) -> Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused> =
+    compress_chunk_slice;
+  PrelaunchedWaveFlight::Remote(crate::xshard::ComputeScatter::launch_remote(
+    origin,
+    shards,
+    parts,
+    |part| u64::try_from(part.bytes.len()).unwrap_or(u64::MAX),
+    work,
+    quantum_ns,
+  ))
+}
+
+/// Executes one follow-up zstd chunk wave across parked `BulkPool` helpers or remote shards.
+async fn run_chunk_wave(
+  parts: Vec<ChunkSlice>,
+  bulk_workers: usize,
+  (origin, shards, quantum_ns): (u16, &[u16], u64),
+) -> Option<Vec<ChunkSliceResult>> {
+  if bulk_workers > 0 {
+    let _ = crate::state::with_state(|state| state.count(HG_PUSH_BULK_POOL_ZSTD_WAVES, 1));
+    return Some(crate::bulk_pool::run_batch(parts, compress_chunk_slice).await);
+  }
+  crate::xshard::ComputeScatter::launch_remote(
+    origin,
+    shards,
+    parts,
+    |part| u64::try_from(part.bytes.len()).unwrap_or(u64::MAX),
+    compress_chunk_slice,
+    quantum_ns,
+  )
+  .finish()
+  .await
+}
+
+/// Awaits `flight` while keeping `verify_pool` workers continuously fed and cooperatively stealing
+/// small tail verify items on shard 0.
+async fn await_prelaunched_wave(
+  flight: PrelaunchedWaveFlight,
+  verify_pool: &mut VerifyPool,
+) -> Option<Vec<ChunkSliceResult>> {
+  match flight {
+    PrelaunchedWaveFlight::Ready(done) => Some(done),
+    PrelaunchedWaveFlight::Bulk(fut) => {
+      let bulk_fut = core::pin::pin!(fut);
+      Some(
+        verify_pool
+          .await_while_pumping_and_stealing(bulk_fut, true)
+          .await,
+      )
+    }
+    PrelaunchedWaveFlight::Remote(scatter) => {
+      let allow_steal = scatter.local_items() == 0;
+      let scatter_fut = core::pin::pin!(scatter.finish());
+      verify_pool
+        .await_while_pumping_and_stealing(scatter_fut, allow_steal)
+        .await
+    }
+  }
+}
+
+/// Packs and launches wave 0 of parallel zstd revlog chunk compression onto parked `BulkPool`
+/// helpers (or remote shards) when the segment qualifies (`scatter_workers > 0`, at least
+/// [`MIN_SCATTER_DELTAS`] deltas, total plain bytes > `budget`), returning `Some(None)` on
+/// single-worker or tiny segments (R8).
 async fn launch_chunk_first_wave(
   texts: &[slates_hg::push::intake::KeptText],
   slice: &[u8],
@@ -7144,20 +7522,24 @@ async fn launch_chunk_first_wave(
       state.config.copy_slice_bytes().max(1),
     )
   })?;
+  let bulk_workers = if shards.len() > 1 {
+    crate::bulk_pool::worker_count()
+  } else {
+    0
+  };
+  let scatter_workers = bulk_workers.max(shards.len().saturating_sub(1));
   let total_plain = total_plain_bytes(texts);
-  if shards.len() <= 1 || texts.len() < shards.len() || total_plain <= budget {
+  if scatter_workers == 0 || texts.len() < MIN_SCATTER_DELTAS || total_plain <= budget {
     return Some(None);
   }
   let began = slates_rt::futures::now_ns();
-  // Pack a whole segment's copy-slice-bounded chunks into wave 0 (segment_bytes / copy_slice_bytes,
-  // matching the derived segment size, at least 2 slices per remote worker) so all segment zstd
-  // compression overlaps with owner-shard `record_segment_bytes` in one scatter round-trip (R3).
-  let remote_workers = shards.len().saturating_sub(1).max(1);
+  // Pack a whole segment's copy-slice-bounded chunks into wave 0 (`segment_bytes / budget`, at
+  // least one slice per parallel worker) so zstd compression overlaps `record_segment_bytes` (R3).
   let wave_slices = crate::state::with_state(|state| {
     let seg = super::hg_run::segment_bytes(state);
     usize::try_from(seg.div_ceil(budget))
-      .unwrap_or(remote_workers)
-      .max(remote_workers)
+      .unwrap_or(scatter_workers)
+      .max(scatter_workers)
   })?;
   let Some((parts, next_at)) = pack_chunk_wave((texts, slice), 0, wave_slices, budget).await else {
     return Some(None);
@@ -7165,16 +7547,7 @@ async fn launch_chunk_first_wave(
   if parts.is_empty() {
     return Some(None);
   }
-  let work: fn(ChunkSlice) -> Result<ChunkSliceDone, slates_hg::revlog_chunk::ChunkRefused> =
-    compress_chunk_slice;
-  let scatter = crate::xshard::ComputeScatter::launch_remote(
-    origin,
-    &shards,
-    parts,
-    |part| u64::try_from(part.bytes.len()).unwrap_or(u64::MAX),
-    work,
-    quantum_ns,
-  );
+  let flight = launch_wave_flight(parts, bulk_workers, (origin, &shards, quantum_ns)).await;
   Some(Some(PrelaunchedChunkWave {
     origin,
     shards,
@@ -7182,13 +7555,13 @@ async fn launch_chunk_first_wave(
     budget,
     began,
     next_at,
-    scatter,
+    flight,
   }))
 }
 
 /// Completes a pre-launched wave 0 and any remaining chunk waves for a segment, counting exact
 /// compression telemetry identical to [`chunked_scattered`] while keeping `verify_pool` workers
-/// fed and cooperatively stealing tail verify items on shard 0 while remote shards compress.
+/// fed and cooperatively stealing tail verify items on shard 0 while helpers compress.
 async fn finish_chunked_scattered(
   first: PrelaunchedChunkWave,
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
@@ -7197,11 +7570,7 @@ async fn finish_chunked_scattered(
 ) -> Option<Option<super::hg_run::Chunks>> {
   let mut out: super::hg_run::Chunks = (Vec::new(), Vec::with_capacity(texts.len()));
   let mut stats = ChunkStats::default();
-  let allow_steal = first.scatter.local_items() == 0;
-  let scatter_fut = core::pin::pin!(first.scatter.finish());
-  let done0 = verify_pool
-    .await_while_pumping_and_stealing(scatter_fut, allow_steal)
-    .await?;
+  let done0 = await_prelaunched_wave(first.flight, verify_pool).await?;
   if merge_chunk_wave(done0, &mut out, &mut stats, first.budget)
     .await
     .is_none()
@@ -7216,8 +7585,8 @@ async fn finish_chunked_scattered(
   .await
 }
 
-/// Runs remaining multi-shard zstd chunk compression waves starting from `start_at` and records
-/// exact chunk telemetry.
+/// Runs remaining parallel zstd chunk compression waves starting from `start_at` and records exact
+/// chunk telemetry.
 async fn chunked_scattered_tail(
   (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
   (texts, slice, start_at, began): (&[slates_hg::push::intake::KeptText], &[u8], usize, u64),
@@ -7228,23 +7597,19 @@ async fn chunked_scattered_tail(
   ),
 ) -> Option<Option<super::hg_run::Chunks>> {
   let mut at = start_at;
-  let remote_workers = shards.len().saturating_sub(1).max(1);
+  let bulk_workers = if shards.len() > 1 {
+    crate::bulk_pool::worker_count()
+  } else {
+    0
+  };
+  let wave_workers = bulk_workers.max(shards.len().saturating_sub(1)).max(1);
   while at < texts.len() {
-    let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, remote_workers, budget).await
+    let Some((parts, next_at)) = pack_chunk_wave((texts, slice), at, wave_workers, budget).await
     else {
       return Some(None);
     };
     if !parts.is_empty() {
-      let done = crate::xshard::ComputeScatter::launch_remote(
-        origin,
-        shards,
-        parts,
-        |part| u64::try_from(part.bytes.len()).unwrap_or(u64::MAX),
-        compress_chunk_slice,
-        quantum_ns,
-      )
-      .finish()
-      .await?;
+      let done = run_chunk_wave(parts, bulk_workers, (origin, shards, quantum_ns)).await?;
       if merge_chunk_wave(done, out, stats, budget).await.is_none() {
         return Some(None);
       }
@@ -7271,10 +7636,10 @@ async fn chunked_scattered_tail(
   Some(Some(core::mem::take(out)))
 }
 
-/// Scatters zstd revlog chunk compression across all daemon shards in copy-slice-bounded waves
-/// (`<= shards.len()` slices of `<= budget` bytes each), routing any single `> budget` delta to
-/// cooperative per-slice compression so both shard hold time and peak temporary scatter memory stay
-/// strictly bounded while keeping output byte-identical to serial [`chunk_turn`].
+/// Scatters zstd revlog chunk compression across parked `BulkPool` helpers or daemon shards in
+/// copy-slice-bounded waves, routing any single `> budget` delta to cooperative per-slice
+/// compression so both shard hold time and peak temporary memory stay strictly bounded while
+/// keeping output byte-identical to serial [`chunk_turn`].
 async fn chunked_scattered(
   (origin, shards, quantum_ns, budget): (u16, &[u16], u64, u64),
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
@@ -7292,9 +7657,9 @@ async fn chunked_scattered(
 }
 
 /// `texts`' deltas at their places in `slice` made into stock's revlog chunks a turn's steps at a time, a yield between
-/// turns ([`chunk_turn`]), or scattered across shards in copy-slice-bounded waves when the segment spans multiple
-/// deltas above one copy slice: a push's segment as it lands, and an import's (`vcs_store::hg_import`). The chunks;
-/// inner none where zstd refused; `None` when the shard's state is gone.
+/// turns ([`chunk_turn`]), or scattered across parked `BulkPool` helpers / shards in copy-slice-bounded waves when the
+/// segment spans multiple deltas above one copy slice: a push's segment as it lands, and an import's
+/// (`vcs_store::hg_import`). The chunks; inner none where zstd refused; `None` when the shard's state is gone.
 pub(crate) async fn chunked_paced(
   (texts, slice): (&[slates_hg::push::intake::KeptText], &[u8]),
   costs: &mut vcs_store::TurnCosts,
@@ -7307,8 +7672,14 @@ pub(crate) async fn chunked_paced(
       state.config.copy_slice_bytes().max(1),
     )
   })?;
+  let bulk_workers = if shards.len() > 1 {
+    crate::bulk_pool::worker_count()
+  } else {
+    0
+  };
+  let scatter_workers = bulk_workers.max(shards.len().saturating_sub(1));
   let total_plain = total_plain_bytes(texts);
-  if shards.len() > 1 && texts.len() >= shards.len() && total_plain > budget {
+  if scatter_workers > 0 && texts.len() >= MIN_SCATTER_DELTAS && total_plain > budget {
     return chunked_scattered((origin, &shards, quantum_ns, budget), (texts, slice), costs).await;
   }
   let Ok(mut chunked) = slates_hg::push::chunked::Chunked::begin(texts.len()) else {
@@ -7419,8 +7790,12 @@ fn record_turn(
 fn settled(taking: Taking) -> Option<Forked> {
   let mut forked = taking.finish()?;
   let lookups = forked.fork.rows().counters();
+  let sorted_rows = forked.intaken.sorted_run_hg_rows;
   let _ = crate::state::with_state(|state| {
     count_bases(state, &forked.intaken);
+    if sorted_rows > 0 {
+      state.count(HG_PUSH_SORTED_RUN_ROWS, sorted_rows);
+    }
     state.count(INDEX_LOOKUPS, lookups.lookups);
     state.count(INDEX_RUNS_VISITED, lookups.runs_visited);
     state.count(INDEX_RESOLVES, lookups.resolves);
@@ -8759,6 +9134,43 @@ mod verify_pool_tests {
     changegroup(&made, &indices)
   }
 
+  /// Builds a valid changegroup 03 with arbitrary `count` commits (each touching a distinct 8 KiB
+  /// file so file-stage batching yields `count` independent `FileGroup` items).
+  fn linear_part_many(count: usize) -> ChangegroupPart {
+    let labels: &'static [String] = Box::leak(
+      (0..count)
+        .map(|idx| format!("c{idx:03}"))
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let files: &'static [String] = Box::leak(
+      (0..count)
+        .map(|idx| format!("f{idx:03}.txt"))
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let bodies: &'static [Vec<u8>] = Box::leak(
+      (0..count)
+        .map(|idx| vec![b'a'.wrapping_add(u8::try_from(idx % 26).unwrap_or(0)); 8192])
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let commits: Vec<Commit> = (0..count)
+      .map(|idx| {
+        (
+          labels[idx].as_str(),
+          files[idx].as_str(),
+          bodies[idx].as_slice(),
+          idx.checked_sub(1),
+          "default",
+        )
+      })
+      .collect();
+    let made = history_of(&commits);
+    let indices: Vec<usize> = (0..count).collect();
+    changegroup(&made, &indices)
+  }
+
   /// Finishes an active `Intake` serially until `Stepped::Done`.
   fn finish_serial(
     mut intake: Intake,
@@ -8842,6 +9254,9 @@ mod verify_pool_tests {
     }
     let pool = VerifyPool {
       workers,
+      bulk_slots: 0,
+      bulk_in_flight: 0,
+      out_tx: None,
       out_rx: Some(out_rx),
       initialized: true,
       batches: std::collections::VecDeque::new(),
@@ -8944,6 +9359,7 @@ mod verify_pool_tests {
         batch_seq: slice.batch_seq,
         weight: slice.weight,
         results,
+        aborted_items: None,
       });
       assert!(sent.is_ok(), "completion fits bounded out channel");
     }
@@ -9040,8 +9456,13 @@ mod verify_pool_tests {
     );
   }
 
-  /// Runs a 16-file live `VerifyPool::await_front_batch(true)` pass on shard 0 of a 4-shard daemon.
-  async fn run_live_steal_files_batch(part: ChangegroupPart) -> (Intaken, u64, u64) {
+  /// Runs a multi-file live `VerifyPool::await_front_batch(true)` pass on shard 0 of a 4-shard
+  /// daemon with `expected_files` strictly exceeding all interactive worker credits (remote shards
+  /// plus parked `BulkPool` helpers) so shard 0 genuinely steals >= 1 item.
+  async fn run_live_steal_files_batch(
+    part: ChangegroupPart,
+    expected_files: usize,
+  ) -> (Intaken, u64, u64) {
     let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("nv store");
     let mut index = HgIndex::new();
     let mut room = Admission::new(u64::MAX);
@@ -9058,9 +9479,18 @@ mod verify_pool_tests {
         .expect("advance to files");
     }
     let (batch, _) = intake
-      .prepare_batch_pipelined(&part.payload, &store, &room, (1 << 22, 64, 3))
-      .expect("16-file batch prepared");
-    assert_eq!(batch.len(), 16, "expected all 16 files in batch");
+      .prepare_batch_pipelined(
+        &part.payload,
+        &store,
+        &room,
+        (1 << 22, expected_files.max(64), 3),
+      )
+      .expect("multi-file batch prepared");
+    assert_eq!(
+      batch.len(),
+      expected_files,
+      "expected all {expected_files} files in batch"
+    );
 
     let before_stolen = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS);
     let before_origin = read_counter(HG_PUSH_ORIGIN_VERIFY_ITEMS);
@@ -9073,39 +9503,44 @@ mod verify_pool_tests {
     let done = pool
       .await_front_batch(true)
       .await
-      .expect("16-file live steal completes");
+      .expect("multi-file live steal completes");
     drop(pool);
 
     intake
       .apply_batch(&mut store, &mut room, done)
-      .expect("16-file batch applies");
+      .expect("multi-file batch applies");
     let actual = finish_serial(intake, &part.payload, &mut store, &mut room);
     let stolen_delta = read_counter(HG_PUSH_ORIGIN_STOLEN_ITEMS).saturating_sub(before_stolen);
     let origin_delta = read_counter(HG_PUSH_ORIGIN_VERIFY_ITEMS).saturating_sub(before_origin);
     (actual, stolen_delta, origin_delta)
   }
 
-  /// W9-HG-STEAL (non-vacuous live stealing counter on a 16-file batch):
-  /// Do: build a 16-commit / 16-file changegroup and drive `VerifyPool::await_front_batch(true)`
-  /// on a live 4-shard daemon (`3` remote workers × `2` interactive credits = `6` slices in flight,
-  /// leaving `10` slices pending so shard 0 MUST cooperatively steal at least one item while
-  /// remote workers verify).
+  /// W9-HG-STEAL (non-vacuous live stealing counter on a multi-file batch):
+  /// Do: build a multi-commit / multi-file changegroup sized strictly above all interactive worker
+  /// credits (remote shards × 2 + parked `BulkPool` helpers × 1) and drive
+  /// `VerifyPool::await_front_batch(true)` on a live 4-shard daemon so shard 0 MUST cooperatively
+  /// steal at least one item while workers verify.
   /// Expect: `HG_PUSH_ORIGIN_STOLEN_ITEMS > 0` (non-vacuity), `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`,
   /// and exact bit-for-bit parity with serial `Intake::step`.
   #[test]
   fn w9_hg_verify_pool_live_stealing_non_vacuity_on_multi_shard_daemon() {
-    let part = linear_part(16);
+    let commits = crate::daemon::test_profile()
+      .facts
+      .cpus_at_once()
+      .saturating_mul(2)
+      .max(16);
+    let part = linear_part_many(commits);
     let expected = serial_oracle(&part);
     let daemon = verify_test_daemon("w9-steal-nv", 4);
     let (actual, stolen_delta, origin_delta) = crate::test_store::run_on_first(
       &daemon,
-      move || run_live_steal_files_batch(part.clone()),
+      move || run_live_steal_files_batch(part.clone(), commits),
       std::time::Duration::from_secs(30),
     );
     daemon.stop();
     assert!(
       stolen_delta > 0,
-      "non-vacuity: shard 0 must cooperatively steal >= 1 item when 16 slices exceed 6 credits"
+      "non-vacuity: shard 0 must cooperatively steal >= 1 item when {commits} slices exceed worker credits"
     );
     assert_eq!(
       origin_delta, 0,
@@ -9516,6 +9951,7 @@ mod verify_pool_tests {
         batch_seq: slice.batch_seq,
         weight: slice.weight,
         results,
+        aborted_items: None,
       })
       .is_ok()
   }
@@ -10078,6 +10514,381 @@ mod verify_pool_tests {
       "SizingGuard::drop mid-stream must release every buffered row and table charge"
     );
     assert_eq!(after_all, 0, "releasing forks must leave zero store leaks");
+  }
+
+  /// Builds a multi-file, multi-branch (`default`, `feature`, `stable`), multi-snapshot
+  /// changegroup large enough to engage `BulkPool` verify batches, `BulkPool` zstd chunk waves,
+  /// and `SortedRunBuilder` index row streaming.
+  fn multi_branch_bulk_part(commits: usize, file_bytes: usize) -> ChangegroupPart {
+    let branches = ["default", "feature", "stable"];
+    let labels: &'static [String] = Box::leak(
+      (0..commits)
+        .map(|idx| format!("mb{idx:03}"))
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let files: &'static [String] = Box::leak(
+      (0..commits)
+        .map(|idx| format!("dir/mod-{idx:04}.txt"))
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let bodies: &'static [Vec<u8>] = Box::leak(
+      (0..commits)
+        .map(|idx| {
+          let mut buf = format!("commit-{idx:03}-branch-{}\n", branches[idx % 3]).into_bytes();
+          let fill = b'a'.wrapping_add(u8::try_from(idx % 26).unwrap_or(0));
+          if buf.len() < file_bytes {
+            buf.resize(file_bytes, fill);
+          }
+          buf
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice(),
+    );
+    let mut branch_tip: [Option<usize>; 3] = [None, None, None];
+    let mut specs: Vec<Commit> = Vec::with_capacity(commits);
+    for idx in 0..commits {
+      let branch_idx = idx % 3;
+      let parent = branch_tip[branch_idx];
+      specs.push((
+        labels[idx].as_str(),
+        files[idx].as_str(),
+        bodies[idx].as_slice(),
+        parent,
+        branches[branch_idx],
+      ));
+      branch_tip[branch_idx] = Some(idx);
+    }
+    let made = history_of(&specs);
+    let indices: Vec<usize> = (0..commits).collect();
+    changegroup(&made, &indices)
+  }
+
+  /// One committed filelog revision entry captured by [`snapshot_committed_hg`].
+  type FileSnapRow = (
+    Vec<u8>,
+    slates_hg::Node,
+    slates_vcs::ContentId,
+    Option<slates_vcs::ContentId>,
+    Option<u32>,
+  );
+
+  /// Snapshot of committed `HgIndex` state collected after a full push for byte-parity checks.
+  #[derive(Debug, PartialEq, Eq)]
+  struct CommittedHgSnapshot {
+    rendered: bool,
+    topo_heads: Option<Vec<slates_hg::Node>>,
+    branch_head_revs: Vec<u32>,
+    cs_contents: Vec<(slates_hg::Node, slates_vcs::ContentId, Vec<u8>, Option<u32>)>,
+    mf_contents: Vec<(
+      slates_hg::Node,
+      slates_vcs::ContentId,
+      u32,
+      u64,
+      Option<u32>,
+    )>,
+    file_contents: Vec<FileSnapRow>,
+  }
+
+  /// Captures every committed changeset, manifest, and filelog `ContentId`, `SizedEntry`, and head
+  /// summary for `repo`.
+  fn snapshot_committed_hg(
+    state: &mut crate::state::ShardState,
+    repo: slates_db::catalog::RepositoryId,
+  ) -> CommittedHgSnapshot {
+    crate::vcs_store::lent_state(state, |state| {
+      let (content, hg) = state
+        .vcs_stores
+        .mercurial_ref(repo)
+        .expect("committed hg store");
+      let index = &hg.index;
+      let rendered = index.rendered().is_some();
+      let topo_heads = index.topological_head_nodes(content);
+      let branch_head_revs = index.branch_heads().head_revs();
+      let cs_len = index.len(content, slates_hg::index::Log::Changelog);
+      let mut cs_contents = Vec::with_capacity(usize::try_from(cs_len).unwrap_or(0));
+      for rev in 0..cs_len {
+        let row = index.changeset(content, rev).expect("cs row");
+        let sized = index
+          .sized_entry(content, slates_hg::index::Log::Changelog, rev)
+          .map(|entry| entry.span.len);
+        cs_contents.push((row.node, row.text, row.branch.to_vec(), sized));
+      }
+      let mf_len = index.len(content, slates_hg::index::Log::Manifest);
+      let mut mf_contents = Vec::with_capacity(usize::try_from(mf_len).unwrap_or(0));
+      for rev in 0..mf_len {
+        let row = index
+          .revision(content, slates_hg::index::Log::Manifest, rev)
+          .expect("mf row");
+        let sized = index
+          .sized_entry(content, slates_hg::index::Log::Manifest, rev)
+          .map(|entry| entry.span.len);
+        mf_contents.push((row.node, row.bytes, row.base, row.len, sized));
+      }
+      let file_paths: Vec<Vec<u8>> = index.file_logs(content).map(|path| path.to_vec()).collect();
+      let mut file_contents = Vec::new();
+      for path in &file_paths {
+        let log = slates_hg::index::Log::File(path);
+        let len = index.len(content, log);
+        for rev in 0..len {
+          let row = index.revision(content, log, rev).expect("file row");
+          let sized = index
+            .sized_entry(content, log, rev)
+            .map(|entry| entry.span.len);
+          file_contents.push((path.clone(), row.node, row.bytes, row.block, sized));
+        }
+      }
+      CommittedHgSnapshot {
+        rendered,
+        topo_heads,
+        branch_head_revs,
+        cs_contents,
+        mf_contents,
+        file_contents,
+      }
+    })
+  }
+
+  /// Pushes `part` into a fresh Mercurial repository on a `shards`-shard stored daemon and returns
+  /// its committed snapshot plus `(bulk_batches, bulk_slices, bulk_zstd_waves, sorted_run_rows,
+  /// origin_verify)`.
+  fn run_differential_push_on_daemon(
+    name: &'static str,
+    shards: u16,
+    part: ChangegroupPart,
+  ) -> (CommittedHgSnapshot, (u64, u64, u64, u64, u64)) {
+    let daemon = verify_test_daemon(name, shards);
+    let out = crate::test_store::run_on_first(
+      &daemon,
+      move || {
+        let part = part.clone();
+        async move {
+          let owner = slates_db::catalog::Principal::Uid {
+            host: slates_db::HostId(0),
+            uid: 1234,
+          };
+          let repo = crate::test_store::created(
+            &owner,
+            (
+              name,
+              slates_ipc::protocol::VcsTool::Mercurial,
+              slates_ipc::protocol::ObjectFormat::Sha1,
+              "branch:default:0",
+            ),
+          )
+          .await
+          .0;
+          let prev_seg = crate::repository::hg_run::TEST_SEGMENT_BYTES.replace(128 << 10);
+          let before = (
+            read_counter(super::HG_PUSH_BULK_POOL_BATCHES),
+            read_counter(super::HG_PUSH_BULK_POOL_SLICES),
+            read_counter(super::HG_PUSH_BULK_POOL_ZSTD_WAVES),
+            read_counter(super::HG_PUSH_SORTED_RUN_ROWS),
+            read_counter(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+          );
+          super::tests::pushed_changegroup(repo, part).await;
+          crate::repository::hg_run::TEST_SEGMENT_BYTES.set(prev_seg);
+          let after = (
+            read_counter(super::HG_PUSH_BULK_POOL_BATCHES),
+            read_counter(super::HG_PUSH_BULK_POOL_SLICES),
+            read_counter(super::HG_PUSH_BULK_POOL_ZSTD_WAVES),
+            read_counter(super::HG_PUSH_SORTED_RUN_ROWS),
+            read_counter(super::HG_PUSH_ORIGIN_VERIFY_ITEMS),
+          );
+          let snap = crate::state::with_state(|state| snapshot_committed_hg(state, repo))
+            .expect("snapshot committed hg");
+          (
+            snap,
+            (
+              after.0.saturating_sub(before.0),
+              after.1.saturating_sub(before.1),
+              after.2.saturating_sub(before.2),
+              after.3.saturating_sub(before.3),
+              after.4.saturating_sub(before.4),
+            ),
+          )
+        }
+      },
+      std::time::Duration::from_secs(60),
+    );
+    daemon.stop();
+    out
+  }
+
+  /// W12-A1b (differential byte-parity oracle: inline `workers == 0` vs `BulkPool` `workers > 1`):
+  /// Do: push a 72-commit, 12-file, 3-branch, multi-snapshot changegroup end-to-end onto BOTH a
+  /// 1-shard inline daemon (`workers == 0`) and a 4-shard `BulkPool` daemon (`workers > 1`).
+  /// Expect: byte-identical committed `HgIndex` rows, `ContentId`s, `SizedEntry` lengths, branch
+  /// heads, and topological heads; and non-vacuity on the `BulkPool` daemon
+  /// (`HG_PUSH_BULK_POOL_BATCHES > 0`, `HG_PUSH_BULK_POOL_SLICES > 0`,
+  /// `HG_PUSH_BULK_POOL_ZSTD_WAVES > 0`, `HG_PUSH_ORIGIN_VERIFY_ITEMS == 0`).
+  #[test]
+  fn w12_a1b_bulk_pool_vs_inline_differential_byte_parity_and_non_vacuity() {
+    let part = multi_branch_bulk_part(72, 8 << 10);
+    let (inline_snap, inline_counts) =
+      run_differential_push_on_daemon("w12-a1b-inline", 1, part.clone());
+    let (bulk_snap, bulk_counts) = run_differential_push_on_daemon("w12-a1b-bulk", 4, part);
+
+    assert_eq!(
+      bulk_snap, inline_snap,
+      "BulkPool + SortedRunBuilder push must be byte-for-byte identical to inline push"
+    );
+    assert!(
+      inline_counts.4 > 0,
+      "non-vacuity: 1-shard inline run must verify locally"
+    );
+    assert_eq!(
+      bulk_counts.4, 0,
+      "multi-shard BulkPool run must verify 0 items on shard 0"
+    );
+    if crate::bulk_pool::derived_workers(crate::daemon::test_profile().facts.cpus_at_once(), 4)
+      .get()
+      > 0
+    {
+      assert!(
+        bulk_counts.0 > 0 && bulk_counts.1 > 0,
+        "non-vacuity: BulkPool verify batches & slices must move: {bulk_counts:?}"
+      );
+      assert!(
+        bulk_counts.2 > 0,
+        "non-vacuity: BulkPool zstd chunk waves must move: {bulk_counts:?}"
+      );
+    }
+  }
+
+  /// W12-A1b (cancellation safety & bounded admission with `BulkPool`):
+  /// Do: on a live 4-shard daemon with parked `BulkPool` helpers, (a) enqueue a large batch onto
+  /// `VerifyPool`, assert slices offload onto `BulkPool` (`bulk_in_flight > 0`), and drop
+  /// `VerifyPool` mid-flight; (b) start an end-to-end `pushed_changegroup` future, poll until
+  /// `HG_PUSH_BULK_POOL_SLICES` moves, and drop the future mid-batch; (c) run a follow-up full
+  /// `VerifyPool` batch on the SAME daemon and shut down.
+  /// Expect: zero leaked `BulkPool` slots (follow-up batch offloads cleanly and matches serial
+  /// oracle bit-for-bit), zero leaked `Admission` holds on clean release, and prompt `daemon.stop()`.
+  #[test]
+  fn w12_a1b_bulk_pool_cancel_safety_bounded_admission_and_zero_leaks() {
+    let commits = crate::daemon::test_profile()
+      .facts
+      .cpus_at_once()
+      .saturating_mul(2)
+      .max(16);
+    let part = linear_part_many(commits);
+    let expected = serial_oracle(&part);
+    let daemon = verify_test_daemon("w12-a1b-cancel", 4);
+    let (mid_bulk_in_flight, cancelled_push, followup_bulk_slices, followup_actual) =
+      crate::test_store::run_on_first(
+        &daemon,
+        move || {
+          let part = part.clone();
+          async move {
+            // (a) Drop VerifyPool mid-flight while BulkPool helpers are executing slices.
+            let mut store = ContentStore::new(1 << 24, TEST_WINDOW).expect("cancel store");
+            let mut index = HgIndex::new();
+            let mut room = Admission::new(u64::MAX);
+            let mut intake = Intake::begin(
+              (part.version, part.payload.as_slice()),
+              &mut index,
+              &mut store,
+              &mut room,
+            )
+            .expect("cancel begin");
+            while !intake.in_files_stage() {
+              let _ = intake
+                .step(&part.payload, &mut store, &mut room)
+                .expect("advance to files");
+            }
+            let (batch, _) = intake
+              .prepare_batch_pipelined(
+                &part.payload,
+                &store,
+                &room,
+                (1 << 22, commits.max(64), commits),
+              )
+              .expect("cancel batch");
+            let mut pool = VerifyPool::default();
+            pool.ensure_workers();
+            pool.quantum_slice_bytes = 1;
+            pool.enqueue_batch(batch, None, None);
+            let mid_bulk_in_flight = pool.bulk_in_flight;
+            drop(pool);
+            intake.abandon(&mut store).expect("abandon cancel intake");
+            index.release(&mut store).expect("release cancel index");
+            assert_eq!(
+              store.used(),
+              0,
+              "dropping cancelled intake must leak 0 store bytes"
+            );
+
+            // (b) Drop an end-to-end push future mid-batch once BulkPool slices have dispatched.
+            let owner = slates_db::catalog::Principal::Uid {
+              host: slates_db::HostId(0),
+              uid: 1234,
+            };
+            let repo = crate::test_store::created(
+              &owner,
+              (
+                "w12-a1b-cancel-repo",
+                slates_ipc::protocol::VcsTool::Mercurial,
+                slates_ipc::protocol::ObjectFormat::Sha1,
+                "branch:default:0",
+              ),
+            )
+            .await
+            .0;
+            let slices_before = read_counter(super::HG_PUSH_BULK_POOL_SLICES);
+            let cancelled_push = {
+              let mut push_fut =
+                core::pin::pin!(super::tests::pushed_changegroup(repo, part.clone()));
+              core::future::poll_fn(|cx| match push_fut.as_mut().poll(cx) {
+                core::task::Poll::Ready(()) => core::task::Poll::Ready(false),
+                core::task::Poll::Pending => {
+                  if read_counter(super::HG_PUSH_BULK_POOL_SLICES) > slices_before {
+                    core::task::Poll::Ready(true)
+                  } else {
+                    core::task::Poll::Pending
+                  }
+                }
+              })
+              .await
+            };
+            slates_rt::futures::yield_now().await;
+
+            // (c) Verify BulkPool slots remain healthy and leak-free on a follow-up batch.
+            let before_followup = read_counter(super::HG_PUSH_BULK_POOL_SLICES);
+            let (followup_actual, _, _) = run_live_steal_files_batch(part, commits).await;
+            let followup_bulk_slices =
+              read_counter(super::HG_PUSH_BULK_POOL_SLICES).saturating_sub(before_followup);
+            (
+              mid_bulk_in_flight,
+              cancelled_push,
+              followup_bulk_slices,
+              followup_actual,
+            )
+          }
+        },
+        std::time::Duration::from_secs(45),
+      );
+    daemon.stop();
+    if crate::bulk_pool::derived_workers(crate::daemon::test_profile().facts.cpus_at_once(), 4)
+      .get()
+      > 0
+    {
+      assert!(
+        mid_bulk_in_flight > 0,
+        "non-vacuity: cancelled VerifyPool must have BulkPool slices in flight before drop"
+      );
+      assert!(
+        cancelled_push,
+        "non-vacuity: end-to-end push must cancel mid-batch after dispatching BulkPool slices"
+      );
+      assert!(
+        followup_bulk_slices > 0,
+        "follow-up batch after cancellation must offload cleanly across BulkPool"
+      );
+    }
+    assert_eq!(followup_actual.changesets, expected.changesets);
+    assert_eq!(followup_actual.kept, expected.kept);
+    assert_eq!(followup_actual.texts, expected.texts);
   }
 }
 

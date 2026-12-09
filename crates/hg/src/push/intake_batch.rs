@@ -15,21 +15,19 @@ use std::ops::Range;
 
 use slates_vcs::ContentStore;
 
-use super::super::commit::{
-  KeptOne, PrecomputedFile, PrecomputedKeep, PrecomputedManifest, PrehashedBytes, keep_one_prepared,
-};
+use super::super::commit::PrehashedBytes;
 use super::super::held::IndexHeld;
-use super::super::verify::{Arrived, Held, LogOf, Unverified};
-use super::{
-  CHANGELOG_PATH, Intake, KeptText, MANIFEST_PATH, Refused, Stage, Taker, audit, log_of,
-  written_entries_parts,
-};
+use super::super::verify::{Held, LogOf, Unverified};
+use super::{Intake, KeptText, Refused, Stage, Taker, audit, log_of};
 use crate::changegroup::Revision;
 use crate::filerev::FileContents;
 use crate::framing::Source;
-use crate::index::{IncomingDelta, Log};
+use crate::index::Log;
 use crate::read::to_u64;
-use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, manifest, node};
+use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, node};
+
+#[path = "intake_bulk.rs"]
+mod bulk;
 
 /// Fixed revision metadata carried across shards for one changegroup revision.
 #[derive(Clone, Copy, Debug)]
@@ -47,12 +45,14 @@ pub(crate) struct RevMeta {
 }
 
 /// One self-contained work unit prepared by [`Intake::prepare_batch`] and executed by
-/// [`verify_batch_item`] on any shard (R2: zero `Arc`/locks, pure value movement).
+/// [`verify_batch_item`] on any shard or `BulkPool` helper (R2: zero `Arc`/locks, pure value
+/// movement).
 pub enum BatchWork {
   /// One reconstructed changelog revision ready for SHA-1DC check, decode, and BLAKE3 hash.
   Changelog(Box<ChangelogWork>),
-  /// One reconstructed manifest revision ready for SHA-1DC check, delta validation, and BLAKE3.
-  Manifest(Box<ManifestWork>),
+  /// One anchor-based manifest sub-chain ready for L2-buffered delta apply, SHA-1DC check,
+  /// delta validation, storage delta encoding, and BLAKE3 hashing.
+  Manifest(Box<bulk::ManifestChainWork>),
   /// One self-contained file group whose deltas, SHA-1DC checks, splits, and BLAKE3 hashes all run
   /// on a worker shard.
   FileGroup(Box<FileGroupWork>),
@@ -61,23 +61,13 @@ pub enum BatchWork {
 }
 
 impl BatchWork {
-  /// Estimated byte cost used for LPT load balancing across shards: counts every byte pass
+  /// Estimated byte cost used for LPT load balancing across workers: counts every byte pass
   /// scanned on the worker (including both inputs of `delta::encode_lines` on non-predecessor
   /// manifests so heavy branch-switch manifests dispatch first).
   pub fn weight(&self) -> u64 {
     match self {
       BatchWork::Changelog(work) => to_u64(work.text.len()).max(1),
-      BatchWork::Manifest(work) => {
-        let text_len = to_u64(work.text.len());
-        let encode_len = work
-          .prev_for_delta
-          .as_ref()
-          .map_or(0, |(_, prev)| to_u64(prev.len()).saturating_add(text_len));
-        text_len
-          .saturating_add(to_u64(work.delta.len()))
-          .saturating_add(encode_len)
-          .max(1)
-      }
+      BatchWork::Manifest(work) => work.weight(),
       BatchWork::FileGroup(work) => work.max_group_bytes.max(1),
       BatchWork::FileRev(work) => to_u64(work.text.len()).max(1),
     }
@@ -106,22 +96,6 @@ pub struct ChangelogWork {
   text: Vec<u8>,
   base_identity: Option<[u8; 32]>,
   room_left: u64,
-  base_rebuilt: bool,
-  window: usize,
-}
-
-/// Worker input for one manifest revision.
-pub struct ManifestWork {
-  meta: RevMeta,
-  place: Range<u64>,
-  text: Vec<u8>,
-  delta: Vec<u8>,
-  is_full_text: bool,
-  base_matches_prev: bool,
-  prev_for_delta: Option<(Node, Vec<u8>)>,
-  base_identity: Option<[u8; 32]>,
-  based_later: bool,
-  last_on_base: bool,
   base_rebuilt: bool,
   window: usize,
 }
@@ -169,8 +143,8 @@ pub struct FileRevWork {
 pub enum BatchDone {
   /// Verified changelog revision.
   Changelog(Box<Result<ChangelogDone, Refused>>),
-  /// Verified manifest revision.
-  Manifest(Box<Result<ManifestDone, Refused>>),
+  /// Verified manifest sub-chain.
+  Manifest(Box<bulk::ManifestChainDone>),
   /// Verified (complete or budget-sliced) file group.
   FileGroup(Box<FileGroupDone>),
   /// Verified single file revision.
@@ -186,21 +160,6 @@ pub struct ChangelogDone {
   branch: Vec<u8>,
   closed: bool,
   base_identity: Option<[u8; 32]>,
-  base_rebuilt: bool,
-}
-
-/// Verified manifest output.
-pub struct ManifestDone {
-  meta: RevMeta,
-  place: Range<u64>,
-  hashed_text: PrehashedBytes,
-  delta_base: Node,
-  delta: Vec<u8>,
-  hashed_delta: Option<PrehashedBytes>,
-  written: Vec<(Vec<u8>, Node)>,
-  base_identity: Option<[u8; 32]>,
-  based_later: bool,
-  last_on_base: bool,
   base_rebuilt: bool,
 }
 
@@ -263,7 +222,7 @@ pub struct FileRevDone {
 pub fn verify_batch_item(work: BatchWork) -> BatchDone {
   match work {
     BatchWork::Changelog(work) => BatchDone::Changelog(Box::new(verify_changelog(*work))),
-    BatchWork::Manifest(work) => BatchDone::Manifest(Box::new(verify_manifest(*work))),
+    BatchWork::Manifest(work) => BatchDone::Manifest(Box::new(bulk::verify_manifest_chain(*work))),
     BatchWork::FileGroup(work) => BatchDone::FileGroup(Box::new(verify_file_group(*work))),
     BatchWork::FileRev(work) => BatchDone::FileRev(Box::new(verify_file_rev(*work))),
   }
@@ -305,94 +264,6 @@ fn verify_changelog(work: ChangelogWork) -> Result<ChangelogDone, Refused> {
     base_identity: work.base_identity,
     base_rebuilt: work.base_rebuilt,
   })
-}
-
-/// Verifies one manifest revision on a worker shard.
-fn verify_manifest(work: ManifestWork) -> Result<ManifestDone, Refused> {
-  node::check(&work.meta.node, &work.meta.p1, &work.meta.p2, &work.text).map_err(|fault| {
-    Unverified::Node {
-      log: LogOf::Manifests,
-      node: work.meta.node,
-      fault,
-    }
-  })?;
-  let checked = if work.meta.base == NULL_NODE || work.is_full_text {
-    manifest::decode(&work.text).map(|_| ())
-  } else {
-    manifest::validate_delta(&work.text, &work.delta)
-  };
-  checked.map_err(|fault| Unverified::Manifest {
-    node: work.meta.node,
-    fault,
-  })?;
-  let written = written_entries_parts(&work.text, work.meta.base, work.is_full_text, &work.delta)
-    .map_err(|fault| Unverified::Delta {
-    log: LogOf::Manifests,
-    node: work.meta.node,
-    fault,
-  })?;
-  for (path, _) in &written {
-    audit(path)?;
-  }
-  let (delta_base, delta, hashed_delta) = encode_manifest_delta(
-    work.meta.base,
-    work.base_matches_prev,
-    work.delta,
-    work.prev_for_delta,
-    (&work.text, work.window),
-  );
-  // Almost every manifest stores its delta (`hashed_delta`), only needing the full text's single
-  // BLAKE3 identity for `KeptText`. Computing a plain contiguous `Hashed::of` skips multi-window
-  // `ParallelWindowHasher` double-hashing (~1.68× BLAKE3) while still working seamlessly via
-  // `put_object_whole_hashed` on rare delta-chain resets.
-  let hashed_text = if hashed_delta.is_some() {
-    PrehashedBytes::Single(slates_vcs::Hashed::of(work.text))
-  } else {
-    PrehashedBytes::hash_for_store(work.text, work.window)
-  };
-  Ok(ManifestDone {
-    meta: work.meta,
-    place: work.place,
-    hashed_text,
-    delta_base,
-    delta,
-    hashed_delta,
-    written,
-    base_identity: work.base_identity,
-    based_later: work.based_later,
-    last_on_base: work.last_on_base,
-    base_rebuilt: work.base_rebuilt,
-  })
-}
-
-/// Computes and hashes the storage delta for a manifest on a worker shard: reuses the verified
-/// incoming changegroup delta when its base is the previous manifest revision, or runs
-/// `delta::encode_lines` against `prev_for_delta` in parallel on the worker shard otherwise.
-fn encode_manifest_delta(
-  incoming_base: Node,
-  base_matches_prev: bool,
-  incoming_delta: Vec<u8>,
-  prev_for_delta: Option<(Node, Vec<u8>)>,
-  (text, window): (&[u8], usize),
-) -> (Node, Vec<u8>, Option<PrehashedBytes>) {
-  if base_matches_prev {
-    return (
-      incoming_base,
-      Vec::new(),
-      Some(PrehashedBytes::hash_for_store(incoming_delta, window)),
-    );
-  }
-  if let Some((prev_node, prev_text)) = prev_for_delta {
-    let mut encoded = Vec::new();
-    if delta::encode_lines(&prev_text, text, &mut encoded).is_ok() {
-      return (
-        prev_node,
-        Vec::new(),
-        Some(PrehashedBytes::hash_for_store(encoded, window)),
-      );
-    }
-  }
-  (incoming_base, incoming_delta, None)
 }
 
 /// Pre-split and BLAKE3-hashed file revision parts returned by [`split_and_hash_file`].
@@ -791,16 +662,6 @@ fn revision_unpacked_bound(
   base_len.saturating_add(to_u64(delta_len))
 }
 
-/// Derived: per-item heap struct overhead for one manifest work/done pair.
-fn manifest_item_overhead() -> u64 {
-  to_u64(
-    core::mem::size_of::<BatchWork>()
-      .saturating_add(core::mem::size_of::<ManifestWork>())
-      .saturating_add(core::mem::size_of::<BatchDone>())
-      .saturating_add(core::mem::size_of::<ManifestDone>()),
-  )
-}
-
 /// Derived: per-item heap struct overhead for one file-revision work/done pair.
 fn file_rev_item_overhead() -> u64 {
   to_u64(
@@ -838,15 +699,17 @@ fn file_group_memory(
 /// double-buffered remote verification (`prepare_batch_from_cursor`).
 pub struct LinearBatchCursor {
   /// Next revision index in the active log.
-  next_at: usize,
+  pub(super) next_at: usize,
   /// Last revision node and full text in batch `k`.
-  last: (Node, Vec<u8>),
+  pub(super) last: (Node, Vec<u8>),
   /// Additional `based_later` revisions in batch `k` (bounded by the batch's own byte cap) so
   /// branch/merge deltas in batch `k + 1` resolve without stalling the remote pipeline.
-  bases: BTreeMap<Node, Vec<u8>>,
+  pub(super) bases: BTreeMap<Node, Vec<u8>>,
   /// Nodes included in batch `k` so batch `k + 1` recognizes them as known parents and skips
   /// duplicates without waiting for batch `k` to apply.
-  seen: BTreeSet<Node>,
+  pub(super) seen: BTreeSet<Node>,
+  /// Exact ending manifest delta-chain length of batch `k` when known (`None` after branch switch).
+  pub(super) ending_chain: Option<u64>,
 }
 
 /// Deterministic handoff cursor for double-buffering batch `k + 1` onto remote shards while the
@@ -895,6 +758,7 @@ fn make_linear_cursor(
     last,
     bases,
     seen,
+    ending_chain: None,
   }))
 }
 
@@ -973,12 +837,12 @@ impl Intake {
         (at, None),
         (max_bytes, max_item_bytes, max_items),
       ),
-      Stage::Manifests(at) => self.prepare_manifest_batch(
+      Stage::Manifests(at) => self.prepare_manifest_chains_batch(
         payload,
         store,
         admission,
         (at, None),
-        (max_bytes, max_item_bytes, max_items),
+        (max_bytes, max_item_bytes, max_items, shards),
       ),
       Stage::Files { file, at } => {
         let shard_share = max_bytes
@@ -1031,12 +895,12 @@ impl Intake {
         (prev.next_at, Some(prev.as_ref())),
         (max_bytes, max_item_bytes, max_items),
       ),
-      NextBatchCursor::Manifests(prev) => self.prepare_manifest_batch(
+      NextBatchCursor::Manifests(prev) => self.prepare_manifest_chains_batch(
         payload,
         store,
         admission,
         (prev.next_at, Some(prev.as_ref())),
-        (max_bytes, max_item_bytes, max_items),
+        (max_bytes, max_item_bytes, max_items, shards),
       ),
       NextBatchCursor::FileGroups {
         next_file,
@@ -1219,111 +1083,6 @@ impl Intake {
     let work = items
       .into_iter()
       .map(|work| BatchWork::Changelog(Box::new(work)))
-      .collect();
-    Some((work, next_cursor))
-  }
-
-  /// Prepares a batch of manifest revisions for parallel verification.
-  fn prepare_manifest_batch<S: Source + ?Sized>(
-    &self,
-    payload: &S,
-    store: &ContentStore,
-    admission: &Admission,
-    (start, extra): (usize, Option<&LinearBatchCursor>),
-    (max_bytes, max_item_bytes, max_items): (u64, u64, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
-    let initial_prev = match extra {
-      Some(prev) => Some((prev.last.0, Cow::Borrowed(prev.last.1.as_slice()))),
-      None => self.initial_manifest_prev(store)?,
-    };
-    let mut prev_node = initial_prev.as_ref().map(|(node, _)| *node);
-    let mut items: Vec<ManifestWork> = Vec::new();
-    let mut batch_idx: BTreeMap<Node, usize> = BTreeMap::new();
-    let mut total_bytes: u64 = 0;
-    let mut at = start;
-    while items.len() < max_items {
-      let Ok(Some((revision, place))) = self.frame.placed(payload, &self.frame.0.manifests, at)
-      else {
-        break;
-      };
-      if !self.can_batch_linear(Log::Manifest, &revision, &batch_idx, extra, store) {
-        break;
-      }
-      let Some(base) = self.lookup_linear_base(
-        Log::Manifest,
-        &revision,
-        (&items, &batch_idx, extra),
-        store,
-        |w| w.text.as_slice(),
-      ) else {
-        break;
-      };
-      let mut trial = *admission;
-      let Ok(text) = delta::apply(base.bytes.as_ref(), revision.data, &mut trial) else {
-        break;
-      };
-      let text_u64 = to_u64(text.len());
-      if text_u64 > max_item_bytes {
-        break;
-      }
-      let Some(place) = whole_place(revision.base, revision.data, place) else {
-        break;
-      };
-      let base_matches_prev = prev_node.is_some_and(|prev| prev == revision.base);
-      let prev_slice = if !base_matches_prev {
-        prev_node.and_then(|pnode| {
-          let bytes = items
-            .last()
-            .map(|w| w.text.as_slice())
-            .or_else(|| initial_prev.as_ref().map(|(_, text)| text.as_ref()))?;
-          Some((pnode, bytes))
-        })
-      } else {
-        None
-      };
-      let prev_bytes = prev_slice.map_or(0, |(_, bytes)| to_u64(bytes.len()));
-      let work_bytes = text_u64
-        .saturating_add(to_u64(revision.data.len()))
-        .saturating_add(prev_bytes)
-        .saturating_add(manifest_item_overhead());
-      if !items.is_empty() && total_bytes.saturating_add(work_bytes) > max_bytes {
-        break;
-      }
-      let prev_for_delta = prev_slice.map(|(pnode, bytes)| (pnode, bytes.to_vec()));
-      let idx_in_batch = items.len();
-      batch_idx.insert(revision.node, idx_in_batch);
-      prev_node = Some(revision.node);
-      total_bytes = total_bytes.saturating_add(work_bytes);
-      items.push(ManifestWork {
-        meta: rev_meta(&revision),
-        place,
-        text,
-        delta: revision.data.to_vec(),
-        is_full_text: revision.is_full_text(),
-        base_matches_prev,
-        prev_for_delta,
-        base_identity: base.identity,
-        based_later: self.frame.based_later(&self.frame.0.manifests, at),
-        last_on_base: self.frame.last_on_base(&self.frame.0.manifests, at),
-        base_rebuilt: base.rebuilt,
-        window: store.window(),
-      });
-      at = at.saturating_add(1);
-    }
-    if items.len() < MIN_BATCH_ITEMS {
-      return None;
-    }
-    let last = items.last().map(|item| (item.meta.node, item.text.clone()));
-    let bases = collect_cursor_bases(&items, max_bytes, |item| {
-      item
-        .based_later
-        .then_some((item.meta.node, item.text.as_slice()))
-    });
-    let next_cursor = make_linear_cursor(at, self.frame.0.manifests.len(), last, bases, &batch_idx)
-      .map(NextBatchCursor::Manifests);
-    let work = items
-      .into_iter()
-      .map(|work| BatchWork::Manifest(Box::new(work)))
       .collect();
     Some((work, next_cursor))
   }
@@ -1784,53 +1543,16 @@ impl Intake {
   }
 
   /// Commits a batch of verified [`BatchDone`] results in exact changegroup order on the owner
-  /// shard. Refusal or `PastAdmission` at item `k` stops cleanly after committing `0..k`, leaving
-  /// `self.taker.stage` positioned exactly at `k`.
+  /// shard via `BulkIndexBatch` (`SortedRunBuilder` when multi-table). Refusal or `PastAdmission`
+  /// at item `k` stops cleanly after committing `0..k`, leaving `self.taker.stage` positioned
+  /// exactly at `k`.
   pub fn apply_batch(
     &mut self,
     store: &mut ContentStore,
     admission: &mut Admission,
     done: Vec<BatchDone>,
   ) -> Result<(), Refused> {
-    let mut batch_identities: BTreeMap<Node, [u8; 32]> = BTreeMap::new();
-    let mut manifest_chain: Option<u64> = None;
-    for item in done {
-      match item {
-        BatchDone::Changelog(res) => {
-          self
-            .taker
-            .apply_changelog_done((*res)?, &mut batch_identities, (store, admission))?;
-        }
-        BatchDone::Manifest(res) => {
-          self.taker.apply_manifest_done(
-            (*res)?,
-            &mut batch_identities,
-            &mut manifest_chain,
-            (store, admission),
-          )?;
-        }
-        BatchDone::FileGroup(group) => {
-          if !self
-            .taker
-            .apply_file_group_done(*group, (store, admission))?
-          {
-            break;
-          }
-        }
-        BatchDone::FileRev(res) => {
-          self
-            .taker
-            .apply_file_rev_done((*res)?, &mut batch_identities, (store, admission))?;
-        }
-      }
-      if self.taker.merge_step(store)?.is_some() {
-        // Keep LSM merge work bounded between items; finish any remaining steps before next batch.
-      }
-    }
-    if !batch_identities.is_empty() {
-      self.taker.last_batch_identities = batch_identities;
-    }
-    Ok(())
+    self.taker.apply_batch_bulk(store, admission, done)
   }
 }
 
@@ -1848,364 +1570,6 @@ impl Taker {
       .map(|(_, id)| id)
       .or_else(|| self.last_batch_identities.get(base).copied())
       .or_else(|| self.cache.identity(base))
-  }
-
-  /// Commits one worker-verified changelog revision in stream order.
-  fn apply_changelog_done(
-    &mut self,
-    done: ChangelogDone,
-    batch_identities: &mut BTreeMap<Node, [u8; 32]>,
-    (store, admission): (&mut ContentStore, &mut Admission),
-  ) -> Result<(), Refused> {
-    let mut trial = *admission;
-    trial.charge_items::<(Node, Node)>(2)?;
-    if !self.known_changesets.contains(&done.meta.node) {
-      trial.charge_items::<Node>(1)?;
-    }
-    let next_rev = self
-      .next_rev
-      .unwrap_or_else(|| self.fork.len(store, Log::Changelog));
-    let logged = self.logged_of(Log::Changelog, next_rev, &mut trial)?;
-    trial.charge_items::<Node>(1)?;
-    trial.charge_items::<KeptText>(1)?;
-    trial.charge(to_u64(CHANGELOG_PATH.len()))?;
-    let base = resolve_base_identity(done.meta.base, done.base_identity, batch_identities)
-      .or_else(|| self.fallback_base_identity(&done.meta.base));
-    let identity = done.hashed.identity().0;
-    let text_len = done.hashed.len();
-    let arrived = Arrived {
-      node: done.meta.node,
-      p1: done.meta.p1,
-      p2: done.meta.p2,
-      link: done.meta.link,
-      text: Vec::new(),
-    };
-    let mut room = *admission;
-    let kept_one = keep_one_prepared(
-      &mut self.fork,
-      store,
-      Log::Changelog,
-      (&arrived, None),
-      (
-        None,
-        Some(next_rev),
-        Some(PrecomputedKeep::Changeset {
-          hashed: done.hashed.as_ref(),
-          manifest: done.manifest,
-          branch: &done.branch,
-          closed: done.closed,
-        }),
-      ),
-      &mut room,
-    )?;
-    let text = done.hashed.into_bytes();
-    *admission = trial;
-    self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
-    self.known_changesets.insert(done.meta.node);
-    self.note_changeset_head(done.meta.node, done.meta.p1, done.meta.p2, done.manifest);
-    self.manifest_of.push((done.meta.node, done.manifest));
-    self.intaken.changesets.push(done.meta.node);
-    self.note_logged(logged);
-    self.brought.insert(done.meta.node);
-    self.intaken.kept = self.intaken.kept.saturating_add(1);
-    self.intaken.bytes = self.intaken.bytes.saturating_add(to_u64(text_len));
-    self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(text_len));
-    if done.base_rebuilt {
-      self.intaken.rebuilt = self.intaken.rebuilt.saturating_add(1);
-    }
-    self.record_kept_text(
-      Log::Changelog,
-      CHANGELOG_PATH,
-      done.meta.node,
-      (identity, to_u64(text_len), base, done.place),
-      (kept_one, next_rev),
-    );
-    batch_identities.insert(done.meta.node, identity);
-    self.last_identity = Some((done.meta.node, identity));
-    if let Some((_, old)) = self.last.replace((done.meta.node, text)) {
-      self.spares.give(old);
-    }
-    if let Stage::Changelog(at) = self.stage {
-      self.stage = Stage::Changelog(at.saturating_add(1));
-    }
-    Ok(())
-  }
-
-  /// Stores one verified manifest revision in `self.fork` via `PrecomputedKeep::StoredManifest`
-  /// (zero owner-shard per-window BLAKE3) when the preceding manifest's delta chain matches
-  /// `HgIndex::kept_as`, falling back to `PrecomputedKeep::Manifest` otherwise.
-  fn keep_verified_manifest(
-    &mut self,
-    store: &mut ContentStore,
-    arrived: &Arrived,
-    next_rev: u32,
-    (done, manifest_chain): (ManifestDone, &mut Option<u64>),
-    admission: &mut Admission,
-  ) -> Result<(Option<KeptOne>, Vec<u8>), Refused> {
-    let text_len = to_u64(done.hashed_text.len());
-    if next_rev == 0 {
-      let kept = keep_one_prepared(
-        &mut self.fork,
-        store,
-        Log::Manifest,
-        (arrived, None),
-        (
-          None,
-          Some(next_rev),
-          Some(PrecomputedKeep::StoredManifest {
-            whole: text_len,
-            content: done.hashed_text.as_ref(),
-            stored: (crate::index::NONE, 0, 0),
-          }),
-        ),
-        admission,
-      )?;
-      *manifest_chain = Some(0);
-      return Ok((kept, done.hashed_text.into_bytes()));
-    }
-    let prev_rev = next_rev.saturating_sub(1);
-    let prev_info = match (self.last.as_ref().map(|(node, _)| *node), *manifest_chain) {
-      (Some(node), Some(chain)) => Some((node, chain)),
-      _ => self
-        .fork
-        .revision(store, Log::Manifest, prev_rev)
-        .map(|row| (row.node, row.chain)),
-    };
-    if let (Some((prev_node, chain)), Some(hdelta)) = (prev_info, done.hashed_delta.as_ref())
-      && prev_node == done.delta_base
-    {
-      let delta_len = to_u64(hdelta.len());
-      let grown = chain.saturating_add(delta_len);
-      let (content, stored, next_chain) = if grown <= text_len {
-        (hdelta.as_ref(), (prev_rev, delta_len, grown), grown)
-      } else {
-        (done.hashed_text.as_ref(), (crate::index::NONE, 0, 0), 0)
-      };
-      let kept = keep_one_prepared(
-        &mut self.fork,
-        store,
-        Log::Manifest,
-        (arrived, None),
-        (
-          None,
-          Some(next_rev),
-          Some(PrecomputedKeep::StoredManifest {
-            whole: text_len,
-            content,
-            stored,
-          }),
-        ),
-        admission,
-      )?;
-      *manifest_chain = Some(next_chain);
-      return Ok((kept, done.hashed_text.into_bytes()));
-    }
-    let text = done.hashed_text.into_bytes();
-    let delta_bytes = done
-      .hashed_delta
-      .map_or(done.delta, PrehashedBytes::into_bytes);
-    let incoming_delta = Some(IncomingDelta {
-      base: done.delta_base,
-      bytes: delta_bytes.as_slice(),
-      hashed: None,
-    });
-    let previous = self
-      .last
-      .as_ref()
-      .map(|(node, prev_text)| (node, prev_text.as_slice()));
-    let kept = keep_one_prepared(
-      &mut self.fork,
-      store,
-      Log::Manifest,
-      (arrived, previous),
-      (
-        None,
-        Some(next_rev),
-        Some(PrecomputedKeep::Manifest(PrecomputedManifest {
-          text: text.as_slice(),
-          hashed_text: None,
-          incoming_delta,
-        })),
-      ),
-      admission,
-    )?;
-    *manifest_chain = None;
-    Ok((kept, text))
-  }
-
-  /// Commits one worker-verified manifest revision in stream order.
-  fn apply_manifest_done(
-    &mut self,
-    done: ManifestDone,
-    batch_identities: &mut BTreeMap<Node, [u8; 32]>,
-    manifest_chain: &mut Option<u64>,
-    (store, admission): (&mut ContentStore, &mut Admission),
-  ) -> Result<(), Refused> {
-    let mut trial = *admission;
-    let meta = done.meta;
-    let place = done.place.clone();
-    let based_later = done.based_later;
-    let last_on_base = done.last_on_base;
-    let base_rebuilt = done.base_rebuilt;
-    let base_known = done.base_identity;
-    let awaited = self.filter_awaited_written(done.written, (store, &mut trial))?;
-    let next_rev = self
-      .next_rev
-      .unwrap_or_else(|| self.fork.len(store, Log::Manifest));
-    let logged = self.logged_of(Log::Manifest, next_rev, &mut trial)?;
-    trial.charge_items::<Node>(1)?;
-    if !self.known_manifests.contains(&meta.node) {
-      trial.charge_items::<Node>(1)?;
-    }
-    trial.charge_items::<KeptText>(1)?;
-    trial.charge(to_u64(MANIFEST_PATH.len()))?;
-    let base = resolve_base_identity(meta.base, base_known, batch_identities)
-      .or_else(|| self.fallback_base_identity(&meta.base));
-    let identity = done.hashed_text.identity().0;
-    let text_len = done.hashed_text.len();
-    let arrived = Arrived {
-      node: meta.node,
-      p1: meta.p1,
-      p2: meta.p2,
-      link: meta.link,
-      text: Vec::new(),
-    };
-    let mut room = *admission;
-    let done = ManifestDone {
-      written: Vec::new(),
-      ..done
-    };
-    let (kept_one, text) =
-      self.keep_verified_manifest(store, &arrived, next_rev, (done, manifest_chain), &mut room)?;
-    *admission = trial;
-    self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
-    self.awaited.extend(awaited);
-    self.note_logged(logged);
-    self.brought.insert(meta.node);
-    self.known_manifests.insert(meta.node);
-    self.intaken.kept = self.intaken.kept.saturating_add(1);
-    self.intaken.bytes = self.intaken.bytes.saturating_add(to_u64(text_len));
-    self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(text_len));
-    if base_rebuilt {
-      self.intaken.rebuilt = self.intaken.rebuilt.saturating_add(1);
-    }
-    self.record_kept_text(
-      Log::Manifest,
-      MANIFEST_PATH,
-      meta.node,
-      (identity, to_u64(text_len), base, place),
-      (kept_one, next_rev),
-    );
-    batch_identities.insert(meta.node, identity);
-    if last_on_base {
-      self.cache.release(&meta.base, &mut self.spares);
-    }
-    let prev_id = self.last_identity;
-    if let Some((prev_node, prev_text)) = self.last.take() {
-      if self.last_later {
-        self.cache.put_with_identity(
-          prev_node,
-          prev_text,
-          prev_id.filter(|(n, _)| *n == prev_node).map(|(_, id)| id),
-          admission.left(),
-          &mut self.spares,
-        );
-      } else {
-        self.spares.give(prev_text);
-      }
-    }
-    self.last_identity = Some((meta.node, identity));
-    self.last_later = based_later;
-    self.last = Some((meta.node, text));
-    if let Stage::Manifests(at) = self.stage {
-      self.stage = Stage::Manifests(at.saturating_add(1));
-    }
-    Ok(())
-  }
-
-  /// Commits one worker-verified file group in stream order; returns `Ok(true)` if the entire
-  /// group finished (caller may continue to the next group), or `Ok(false)` if the group stopped
-  /// early for a large revision or byte bound (caller stops applying further speculative groups).
-  fn apply_file_group_done(
-    &mut self,
-    group: FileGroupDone,
-    (store, admission): (&mut ContentStore, &mut Admission),
-  ) -> Result<bool, Refused> {
-    if self.path.is_none() {
-      self.charge_open_file_path(&group.path, admission)?;
-      self.path = Some(group.path.clone());
-    }
-    let log = Log::File(&group.path);
-    for rev in group.revs {
-      let mut trial = *admission;
-      let next_rev = self.next_rev.unwrap_or_else(|| self.fork.len(store, log));
-      let logged = self.logged_of(log, next_rev, &mut trial)?;
-      trial.charge_items::<Node>(1)?;
-      trial.charge_items::<KeptText>(1)?;
-      trial.charge(to_u64(group.path.len()))?;
-      let arrived = Arrived {
-        node: rev.meta.node,
-        p1: rev.meta.p1,
-        p2: rev.meta.p2,
-        link: rev.meta.link,
-        text: Vec::new(),
-      };
-      let mut room = *admission;
-      let kept_one = keep_one_prepared(
-        &mut self.fork,
-        store,
-        log,
-        (&arrived, None),
-        (
-          None,
-          Some(next_rev),
-          Some(PrecomputedKeep::File(PrecomputedFile {
-            text_len: rev.text_len,
-            p1: rev.stored_p1,
-            p2: rev.stored_p2,
-            hashed_bytes: rev.hashed_bytes.as_ref(),
-            hashed_block: rev.hashed_block.as_ref().map(PrehashedBytes::as_ref),
-          })),
-        ),
-        &mut room,
-      )?;
-      *admission = trial;
-      self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
-      self.note_logged(logged);
-      self.brought.insert(rev.meta.node);
-      self.positions.insert(rev.meta.node, rev.at);
-      self.intaken.kept = self.intaken.kept.saturating_add(1);
-      self.intaken.bytes = self.intaken.bytes.saturating_add(to_u64(rev.text_len));
-      self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(rev.text_len));
-      self.record_kept_text(
-        log,
-        &group.path,
-        rev.meta.node,
-        (
-          rev.text_identity,
-          to_u64(rev.text_len),
-          rev.base_identity,
-          rev.place,
-        ),
-        (kept_one, next_rev),
-      );
-      self.stage = Stage::Files {
-        file: group.file_idx,
-        at: rev.at.saturating_add(1),
-      };
-    }
-    if let Some(fault) = group.fault {
-      return Err(fault);
-    }
-    if let Some(resume) = group.resume {
-      self.restore_file_resume(resume, group.file_idx, admission.left());
-      return Ok(false);
-    }
-    self.enter(Stage::Files {
-      file: group.file_idx.saturating_add(1),
-      at: 0,
-    });
-    Ok(true)
   }
 
   /// Restores `self.last` and `self.cache` when a worker file group stops early mid-file.
@@ -2232,146 +1596,6 @@ impl Taker {
     };
   }
 
-  /// Commits one worker-verified single file revision in stream order.
-  fn apply_file_rev_done(
-    &mut self,
-    done: FileRevDone,
-    batch_identities: &mut BTreeMap<Node, [u8; 32]>,
-    (store, admission): (&mut ContentStore, &mut Admission),
-  ) -> Result<(), Refused> {
-    if self.path.is_none() {
-      self.charge_open_file_path(&done.path, admission)?;
-      self.path = Some(done.path.clone());
-    }
-    let path = done.path;
-    let log = Log::File(&path);
-    let mut trial = *admission;
-    let next_rev = self.next_rev.unwrap_or_else(|| self.fork.len(store, log));
-    let logged = self.logged_of(log, next_rev, &mut trial)?;
-    trial.charge_items::<Node>(1)?;
-    trial.charge_items::<KeptText>(1)?;
-    trial.charge(to_u64(path.len()))?;
-    let base = resolve_base_identity(done.meta.base, done.base_identity, batch_identities)
-      .or_else(|| self.fallback_base_identity(&done.meta.base));
-    let arrived = Arrived {
-      node: done.meta.node,
-      p1: done.meta.p1,
-      p2: done.meta.p2,
-      link: done.meta.link,
-      text: Vec::new(),
-    };
-    let mut room = *admission;
-    let kept_one = keep_one_prepared(
-      &mut self.fork,
-      store,
-      log,
-      (&arrived, None),
-      (
-        None,
-        Some(next_rev),
-        Some(PrecomputedKeep::File(PrecomputedFile {
-          text_len: done.text_len,
-          p1: done.stored_p1,
-          p2: done.stored_p2,
-          hashed_bytes: done.hashed_bytes.as_ref(),
-          hashed_block: done.hashed_block.as_ref().map(PrehashedBytes::as_ref),
-        })),
-      ),
-      &mut room,
-    )?;
-    *admission = trial;
-    self.next_rev = Some(kept_one.map_or(next_rev, |info| info.rev).saturating_add(1));
-    self.note_logged(logged);
-    self.brought.insert(done.meta.node);
-    self.positions.insert(done.meta.node, done.at);
-    self.intaken.kept = self.intaken.kept.saturating_add(1);
-    self.intaken.bytes = self.intaken.bytes.saturating_add(to_u64(done.text_len));
-    self.intaken.longest_step_bytes = self.intaken.longest_step_bytes.max(to_u64(done.text_len));
-    if done.base_rebuilt {
-      self.intaken.rebuilt = self.intaken.rebuilt.saturating_add(1);
-    }
-    self.record_kept_text(
-      log,
-      &path,
-      done.meta.node,
-      (done.text_identity, to_u64(done.text_len), base, done.place),
-      (kept_one, next_rev),
-    );
-    batch_identities.insert(done.meta.node, done.text_identity);
-    if done.is_last_in_group {
-      self.enter(Stage::Files {
-        file: done.file_idx.saturating_add(1),
-        at: 0,
-      });
-      return Ok(());
-    }
-    if done.last_on_base {
-      self.cache.release(&done.meta.base, &mut self.spares);
-    }
-    let prev_id = self.last_identity;
-    if let Some((prev_node, prev_text)) = self.last.take() {
-      if self.last_later {
-        self.cache.put_with_identity(
-          prev_node,
-          prev_text,
-          prev_id.filter(|(n, _)| *n == prev_node).map(|(_, id)| id),
-          admission.left(),
-          &mut self.spares,
-        );
-      } else {
-        self.spares.give(prev_text);
-      }
-    }
-    self.last_identity = Some((done.meta.node, done.text_identity));
-    self.last_later = done.based_later;
-    let kept = if done.keep_text {
-      done
-        .kept_text
-        .or_else(|| Some(done.hashed_bytes.into_bytes()))
-    } else {
-      None
-    };
-    self.last = kept.map(|text| (done.meta.node, text));
-    self.stage = Stage::Files {
-      file: done.file_idx,
-      at: done.at.saturating_add(1),
-    };
-    Ok(())
-  }
-
-  /// Filters pre-extracted manifest written entries against `self.fork` and `self.awaited`,
-  /// charging `admission` identically to [`Taker::awaited_of`].
-  fn filter_awaited_written(
-    &self,
-    written: Vec<(Vec<u8>, Node)>,
-    (store, admission): (&ContentStore, &mut Admission),
-  ) -> Result<Vec<(Vec<u8>, Node)>, Refused> {
-    let mut working = *admission;
-    working.charge_items::<(Vec<u8>, Node)>(written.len())?;
-    let mut awaited = Vec::new();
-    for (path, node) in written {
-      let held =
-        !self.repo_empty_at_start && self.fork.rev(store, Log::File(&path), &node).is_some();
-      let key = (path, node);
-      if held || self.awaited.contains(&key) {
-        continue;
-      }
-      if to_u64(self.awaited.len().saturating_add(awaited.len())) >= self.bringing {
-        return Err(
-          Unverified::MissingFile {
-            path: key.0,
-            node: key.1,
-          }
-          .into(),
-        );
-      }
-      admission.charge_items::<(Vec<u8>, Node)>(1)?;
-      admission.charge(to_u64(key.0.len()))?;
-      awaited.push(key);
-    }
-    Ok(awaited)
-  }
-
   /// Records a committed revision's [`KeptText`] into `self.cutting` or `self.intaken.texts`.
   fn record_kept_text(
     &mut self,
@@ -2379,7 +1603,7 @@ impl Taker {
     path: &[u8],
     node: Node,
     (identity, len, base, place): ([u8; 32], u64, Option<[u8; 32]>, Range<u64>),
-    (kept_one, next_rev): (Option<KeptOne>, u32),
+    (kept_one, next_rev): (Option<super::super::commit::KeptOne>, u32),
   ) {
     let kept = KeptText {
       path: path.to_vec(),

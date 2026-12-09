@@ -1110,6 +1110,9 @@ pub struct HgIndex {
   mutation: u64,
   /// The buffers [`HgIndex::revision_text`] rebuilds a chain through ([`TextBuffers`]).
   buffers: core::cell::RefCell<TextBuffers>,
+  /// Single-entry cache for [`HgIndex::len`] on file logs (`record::Writer::step` queries the same
+  /// file path once per revision; invalidated on any file-log write and reset on [`HgIndex::fork`]).
+  last_file_len: core::cell::RefCell<Option<(Vec<u8>, u32)>>,
   /// Seals the store refused after an append (its room): the append stood, its rows charged within the budget, and
   /// the tail is sealed at the next append instead ([`HgIndex::insert`]). Expected none.
   seals_refused: u64,
@@ -1324,6 +1327,7 @@ impl HgIndex {
       markers_len: 0,
       mutation: 0,
       buffers: core::cell::RefCell::new(TextBuffers::default()),
+      last_file_len: core::cell::RefCell::new(None),
       seals_refused: 0,
       kept: KeptRendered::default(),
     }
@@ -1405,6 +1409,7 @@ impl HgIndex {
       markers_len: self.markers_len,
       mutation: self.mutation,
       buffers: core::cell::RefCell::new(TextBuffers::default()),
+      last_file_len: core::cell::RefCell::new(None),
       seals_refused: 0,
       kept: self.kept,
     })
@@ -1572,15 +1577,43 @@ impl HgIndex {
     match log {
       Log::Changelog => self.changelog_len,
       Log::Manifest => self.manifest_len,
-      Log::File(_) => {
-        let held = |rev: u64| {
-          u32::try_from(rev).is_ok_and(|rev| {
-            let key = log.row_key_small(rev);
-            self.rows.get(store, key.as_slice()).is_some()
-          })
-        };
-        u32::try_from(first_missing(u64::from(NONE), held)).unwrap_or(NONE)
+      Log::File(path) => self.file_len_cached(store, log, path),
+    }
+  }
+
+  /// Cached [`Self::len`] lookup for `Log::File(path)` so repeated sequential queries on the same
+  /// file log (such as `record::Writer::step`) avoid redundant `first_missing` binary searches.
+  fn file_len_cached(&self, store: &ContentStore, log: Log<'_>, path: &[u8]) -> u32 {
+    if let Ok(guard) = self.last_file_len.try_borrow()
+      && let Some((cached_path, cached_len)) = guard.as_ref()
+      && cached_path.as_slice() == path
+    {
+      return *cached_len;
+    }
+    let held = |rev: u64| {
+      u32::try_from(rev).is_ok_and(|rev| {
+        let key = log.row_key_small(rev);
+        self.rows.get(store, key.as_slice()).is_some()
+      })
+    };
+    let len = u32::try_from(first_missing(u64::from(NONE), held)).unwrap_or(NONE);
+    if let Ok(mut guard) = self.last_file_len.try_borrow_mut() {
+      match guard.as_mut() {
+        Some((cached_path, cached_len)) => {
+          cached_path.clear();
+          cached_path.extend_from_slice(path);
+          *cached_len = len;
+        }
+        None => *guard = Some((path.to_vec(), len)),
       }
+    }
+    len
+  }
+
+  /// Clears the single-entry file-log length cache after any file-log row insertion.
+  fn invalidate_file_len_cache(&self) {
+    if let Ok(mut guard) = self.last_file_len.try_borrow_mut() {
+      *guard = None;
     }
   }
 
@@ -2624,9 +2657,351 @@ impl HgIndex {
       })
       .collect();
     self.insert(store, &batch)?;
+    if matches!(log, Log::File(_)) && !planned.is_empty() {
+      self.invalidate_file_len_cache();
+    }
     self.kept.appended = self.kept.appended.saturating_add(to_u64(planned.len()));
     Ok(())
   }
+
+  /// Notes appended changelog revisions `(rev, branch, [p1, p2])` in `branch_heads` and
+  /// `topo_heads`, sealing any full `Endings` chunks into `self`.
+  fn note_changelog_heads(
+    &mut self,
+    store: &mut ContentStore,
+    entries: &[(u32, Vec<u8>, [u32; 2])],
+  ) -> Result<(), Refused> {
+    if entries.is_empty() {
+      return Ok(());
+    }
+    let mut heads = core::mem::take(&mut self.branch_heads);
+    let mut topo = core::mem::take(&mut self.topo_heads);
+    let noted = entries.iter().try_for_each(|(rev, branch, [p1, p2])| {
+      if *p1 != NONE {
+        topo.remove(p1);
+      }
+      if *p2 != NONE {
+        topo.remove(p2);
+      }
+      topo.insert(*rev);
+      heads.add((self, store), (*rev, branch.as_slice(), [*p1, *p2]))
+    });
+    let sealing = heads.endings.take_full_chunks(endings_a_chunk(store));
+    self.branch_heads = heads;
+    self.topo_heads = topo;
+    noted?;
+    self.insert_endings_chunks(store, &sealing)
+  }
+
+  /// Inserts newly sealed `Endings` chunk rows into `self`.
+  fn insert_endings_chunks(
+    &mut self,
+    store: &mut ContentStore,
+    sealing: &[(u32, Vec<u8>)],
+  ) -> Result<(), Refused> {
+    if sealing.is_empty() {
+      return Ok(());
+    }
+    let keys: Vec<Vec<u8>> = sealing
+      .iter()
+      .map(|(number, _)| endings_key(*number))
+      .collect();
+    let rows: Vec<NewRow<'_>> = keys
+      .iter()
+      .zip(sealing)
+      .map(|(key, (_, payload))| NewRow {
+        key,
+        contents: &[],
+        payload,
+      })
+      .collect();
+    self.insert(store, &rows)?;
+    Ok(())
+  }
+
+  /// Commits a pre-validated [`BulkIndexBatch`] into `self`, streaming multi-table batches
+  /// (`encoded_bytes > store.window()`) directly through one [`slates_vcs::index::SortedRunBuilder`]
+  /// run (`finish_into`) and smaller batches through one sorted [`Self::insert`] call (avoiding
+  /// per-revision `BTreeMap` tail writes and repeated small-run compactions while keeping tiny
+  /// incremental pushes unsealed in the tail).
+  ///
+  /// Returns the count of rows streamed through `SortedRunBuilder` (`0` when inserted into the
+  /// tail). On any refusal, aborts any in-progress `SortedRunBuilder`, releases every temporary put
+  /// hold held by `batch`, and leaves `self` unchanged.
+  pub(crate) fn flush_bulk_batch(
+    &mut self,
+    store: &mut ContentStore,
+    mut batch: BulkIndexBatch,
+  ) -> Result<u64, Refused> {
+    if batch.log_rows.is_empty() {
+      release_bulk_holds(store, &batch.put_holds)?;
+      return Ok(0);
+    }
+    if !batch.log_rows.is_sorted_by(|a, b| a.key < b.key) {
+      batch.log_rows.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    }
+    batch.node_rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let appended = to_u64(batch.log_rows.len());
+    let streamed = if batch.encoded_bytes > to_u64(store.window()) {
+      self.flush_bulk_sorted(store, &batch)?
+    } else {
+      self.flush_bulk_tail(store, &batch)?;
+      0
+    };
+    let released = release_bulk_holds(store, &batch.put_holds);
+    self.changelog_len = self.changelog_len.max(batch.changelog_end);
+    self.manifest_len = self.manifest_len.max(batch.manifest_end);
+    if batch.has_file_rows {
+      self.invalidate_file_len_cache();
+    }
+    self.kept.appended = self.kept.appended.saturating_add(appended);
+    released?;
+    self.note_changelog_heads(store, &batch.changelog_heads)?;
+    Ok(streamed)
+  }
+
+  /// Streams `batch`'s ascending `L` and `N` rows through one `SortedRunBuilder` into `self.rows`.
+  /// Aborts the builder and releases `batch.put_holds` cleanly on any refusal.
+  fn flush_bulk_sorted(
+    &mut self,
+    store: &mut ContentStore,
+    batch: &BulkIndexBatch,
+  ) -> Result<u64, Refused> {
+    let total = to_u64(batch.log_rows.len().saturating_add(batch.node_rows.len()));
+    let mut builder = slates_vcs::index::SortedRunBuilder::new(total);
+    let outcome = push_bulk_into_builder(&mut builder, store, batch)
+      .and_then(|()| builder.finish_into(&mut self.rows, store));
+    match outcome {
+      Ok(rows) => {
+        self.mutation = self.mutation.saturating_add(1);
+        Ok(rows)
+      }
+      Err(refused) => {
+        let _ = builder.abort(store);
+        let _ = release_bulk_holds(store, &batch.put_holds);
+        Err(refused.into())
+      }
+    }
+  }
+
+  /// Inserts a small (`<= store.window()`) [`BulkIndexBatch`] in one sorted [`Self::insert`] call.
+  fn flush_bulk_tail(
+    &mut self,
+    store: &mut ContentStore,
+    batch: &BulkIndexBatch,
+  ) -> Result<(), Refused> {
+    let total = batch.log_rows.len().saturating_add(batch.node_rows.len());
+    let mut rows: Vec<NewRow<'_>> = Vec::with_capacity(total);
+    for row in &batch.log_rows {
+      rows.push(NewRow {
+        key: &row.key,
+        contents: row.contents_slice(),
+        payload: &row.payload,
+      });
+    }
+    for (key, rev_bytes) in &batch.node_rows {
+      rows.push(NewRow {
+        key,
+        contents: &[],
+        payload: rev_bytes,
+      });
+    }
+    if let Err(refused) = self.insert(store, &rows) {
+      let _ = release_bulk_holds(store, &batch.put_holds);
+      return Err(refused);
+    }
+    Ok(())
+  }
+}
+
+/// One staged log row inside [`BulkIndexBatch`] with inline storage for up to two content holds
+/// (body plus optional file metadata block; zero per-row content-vec heap allocation).
+struct BulkLogRow {
+  key: Vec<u8>,
+  contents: [ContentId; 2],
+  content_count: u8,
+  payload: Vec<u8>,
+}
+
+impl BulkLogRow {
+  /// Borrows the active content-identity slice (`0..=2` entries).
+  fn contents_slice(&self) -> &[ContentId] {
+    self
+      .contents
+      .get(..usize::from(self.content_count))
+      .unwrap_or(&[])
+  }
+}
+
+/// Pre-validated bulk batch of new `L` and `N` rows for [`HgIndex::flush_bulk_batch`], streamed
+/// directly into [`slates_vcs::index::SortedRunBuilder`] when multi-table (`> store.window()`).
+#[derive(Default)]
+pub(crate) struct BulkIndexBatch {
+  log_rows: Vec<BulkLogRow>,
+  node_rows: Vec<(Vec<u8>, [u8; REV_BYTES])>,
+  changelog_heads: Vec<(u32, Vec<u8>, [u32; 2])>,
+  put_holds: Vec<ContentId>,
+  encoded_bytes: u64,
+  changelog_end: u32,
+  manifest_end: u32,
+  has_file_rows: bool,
+}
+
+impl BulkIndexBatch {
+  /// Starts an empty bulk index batch.
+  pub(crate) fn new() -> Self {
+    Self::default()
+  }
+
+  /// Whether no rows have been staged into this batch.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.log_rows.is_empty()
+  }
+
+  /// Records a temporary `ContentStore` put hold to be released once rows take ownership or on
+  /// [`Self::abort`].
+  pub(crate) fn note_put_hold(&mut self, identity: ContentId) {
+    self.put_holds.push(identity);
+  }
+
+  /// Stages one validated changeset row (`L c <rev>` + `N <node> c`) and its branch-head update.
+  pub(crate) fn push_changeset(
+    &mut self,
+    rev: u32,
+    p1: u32,
+    p2: u32,
+    row: NewChangeset<'_>,
+  ) -> Result<(), Refused> {
+    if rev == NONE {
+      return Err(Refused::LogFull);
+    }
+    let mut payload = common_payload(row.node, p1, p2, row.flags, row.len);
+    payload.extend_from_slice(&row.manifest);
+    payload.push(u8::from(row.closed));
+    payload.extend_from_slice(row.branch);
+    let log_key = Log::Changelog.row_key(rev);
+    let node_key = Log::Changelog.node_key(&row.node);
+    self.note_encoded_row(log_key.len(), 1, payload.len());
+    self.note_encoded_row(node_key.len(), 0, REV_BYTES);
+    self.log_rows.push(BulkLogRow {
+      key: log_key,
+      contents: [row.text, ContentId([0u8; 32])],
+      content_count: 1,
+      payload,
+    });
+    self.node_rows.push((node_key, rev.to_le_bytes()));
+    self
+      .changelog_heads
+      .push((rev, row.branch.to_vec(), [p1, p2]));
+    self.changelog_end = self.changelog_end.max(rev.saturating_add(1));
+    Ok(())
+  }
+
+  /// Stages one validated manifest or file revision row (`L <log> <rev>` + `N <node> <log>`).
+  pub(crate) fn push_revision(
+    &mut self,
+    log: Log<'_>,
+    rev: u32,
+    (p1, p2, link): (u32, u32, u32),
+    row: NewRevision,
+    stored: Stored,
+  ) -> Result<(), Refused> {
+    if rev == NONE {
+      return Err(Refused::LogFull);
+    }
+    let mut payload = Vec::with_capacity(REVISION_BYTES);
+    payload.extend_from_slice(&row.node);
+    payload.extend_from_slice(&p1.to_le_bytes());
+    payload.extend_from_slice(&p2.to_le_bytes());
+    payload.extend_from_slice(&row.flags.to_le_bytes());
+    payload.extend_from_slice(&row.len.to_le_bytes());
+    payload.extend_from_slice(&link.to_le_bytes());
+    payload.push(u8::from(row.block.is_some()));
+    payload.extend_from_slice(&stored.0.to_le_bytes());
+    payload.extend_from_slice(&stored.1.to_le_bytes());
+    payload.extend_from_slice(&stored.2.to_le_bytes());
+    let (contents, content_count) = match row.block {
+      Some(block) => ([row.bytes, block], 2u8),
+      None => ([row.bytes, ContentId([0u8; 32])], 1u8),
+    };
+    let log_key = log.row_key(rev);
+    let node_key = log.node_key(&row.node);
+    self.note_encoded_row(log_key.len(), usize::from(content_count), payload.len());
+    self.note_encoded_row(node_key.len(), 0, REV_BYTES);
+    self.log_rows.push(BulkLogRow {
+      key: log_key,
+      contents,
+      content_count,
+      payload,
+    });
+    self.node_rows.push((node_key, rev.to_le_bytes()));
+    match log {
+      Log::Manifest => self.manifest_end = self.manifest_end.max(rev.saturating_add(1)),
+      Log::File(_) => self.has_file_rows = true,
+      Log::Changelog => {}
+    }
+    Ok(())
+  }
+
+  /// Releases every temporary put hold held by an uncommitted batch.
+  pub(crate) fn abort(self, store: &mut ContentStore) -> Result<(), slates_vcs::ContentRefused> {
+    release_bulk_holds_raw(store, &self.put_holds)
+  }
+
+  /// Accumulates exact encoded table-row bytes for `SortedRunBuilder` threshold selection.
+  fn note_encoded_row(&mut self, key_len: usize, contents_len: usize, payload_len: usize) {
+    let bytes = slates_vcs::table::body_len(contents_len, payload_len)
+      .and_then(|body| slates_vcs::table::row_len(key_len, body))
+      .map_or(u64::MAX, to_u64);
+    self.encoded_bytes = self.encoded_bytes.saturating_add(bytes);
+  }
+}
+
+/// Pushes all sorted `L` rows followed by sorted `N` rows from `batch` into `builder` (`b'L' < b'N'`).
+fn push_bulk_into_builder(
+  builder: &mut slates_vcs::index::SortedRunBuilder,
+  store: &mut ContentStore,
+  batch: &BulkIndexBatch,
+) -> Result<(), IndexRefused> {
+  for row in &batch.log_rows {
+    builder.push(
+      store,
+      NewRow {
+        key: &row.key,
+        contents: row.contents_slice(),
+        payload: &row.payload,
+      },
+    )?;
+  }
+  for (key, rev_bytes) in &batch.node_rows {
+    builder.push(
+      store,
+      NewRow {
+        key,
+        contents: &[],
+        payload: rev_bytes,
+      },
+    )?;
+  }
+  Ok(())
+}
+
+/// Releases every temporary `ContentStore` hold in `holds`, continuing past a refusal and returning
+/// the first error.
+fn release_bulk_holds_raw(
+  store: &mut ContentStore,
+  holds: &[ContentId],
+) -> Result<(), slates_vcs::ContentRefused> {
+  let mut first = Ok(());
+  for identity in holds {
+    first = first.and(store.release(identity).map(drop));
+  }
+  first
+}
+
+/// Releases every temporary `ContentStore` hold in `holds`, mapping any refusal to [`Refused`].
+fn release_bulk_holds(store: &mut ContentStore, holds: &[ContentId]) -> Result<(), Refused> {
+  release_bulk_holds_raw(store, holds).map_err(|err| Refused::Index(IndexRefused::Content(err)))
 }
 
 /// `count` as a `u64`, saturating (a count of rows or bytes in memory never reaches it).
