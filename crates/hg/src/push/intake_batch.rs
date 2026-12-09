@@ -28,6 +28,12 @@ use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, node};
 
 #[path = "intake_bulk.rs"]
 mod bulk;
+#[path = "intake_compose.rs"]
+mod compose_plan;
+
+pub use compose_plan::{
+  ChainComposePlan, ComposeDone, ComposeTask, PreparedBatch, run_compose_task,
+};
 
 /// Fixed revision metadata carried across shards for one changegroup revision.
 #[derive(Clone, Copy, Debug)]
@@ -56,8 +62,9 @@ pub enum BatchWork {
   /// One self-contained file group whose deltas, SHA-1DC checks, splits, and BLAKE3 hashes all run
   /// on a worker shard.
   FileGroup(Box<FileGroupWork>),
-  /// One reconstructed file revision (for large multi-revision files split across batches).
-  FileRev(Box<FileRevWork>),
+  /// One anchor-based single-file revision sub-chain (for large multi-revision files split across
+  /// workers without serial owner-shard `delta::apply`).
+  FileRevChain(Box<compose_plan::FileRevChainWork>),
 }
 
 impl BatchWork {
@@ -69,7 +76,7 @@ impl BatchWork {
       BatchWork::Changelog(work) => to_u64(work.text.len()).max(1),
       BatchWork::Manifest(work) => work.weight(),
       BatchWork::FileGroup(work) => work.max_group_bytes.max(1),
-      BatchWork::FileRev(work) => to_u64(work.text.len()).max(1),
+      BatchWork::FileRevChain(work) => work.weight(),
     }
   }
 }
@@ -122,23 +129,6 @@ pub struct FileGroupWork {
   revisions: Vec<FileDeltaSpec>,
 }
 
-/// Worker input for one reconstructed file revision.
-pub struct FileRevWork {
-  file_idx: usize,
-  at: usize,
-  is_last_in_group: bool,
-  path: Vec<u8>,
-  meta: RevMeta,
-  place: Range<u64>,
-  text: Vec<u8>,
-  base_identity: Option<[u8; 32]>,
-  based_later: bool,
-  last_on_base: bool,
-  keep_text: bool,
-  base_rebuilt: bool,
-  window: usize,
-}
-
 /// Verified output produced by [`verify_batch_item`] and committed by [`Intake::apply_batch`].
 pub enum BatchDone {
   /// Verified changelog revision.
@@ -147,8 +137,8 @@ pub enum BatchDone {
   Manifest(Box<bulk::ManifestChainDone>),
   /// Verified (complete or budget-sliced) file group.
   FileGroup(Box<FileGroupDone>),
-  /// Verified single file revision.
-  FileRev(Box<Result<FileRevDone, Refused>>),
+  /// Verified single-file revision sub-chain.
+  FileRevChain(Box<compose_plan::FileRevChainDone>),
 }
 
 /// Verified changelog output.
@@ -196,7 +186,7 @@ pub struct FileGroupDone {
 }
 
 /// Verified single file revision output.
-pub struct FileRevDone {
+pub(super) struct FileRevDone {
   file_idx: usize,
   at: usize,
   is_last_in_group: bool,
@@ -224,7 +214,9 @@ pub fn verify_batch_item(work: BatchWork) -> BatchDone {
     BatchWork::Changelog(work) => BatchDone::Changelog(Box::new(verify_changelog(*work))),
     BatchWork::Manifest(work) => BatchDone::Manifest(Box::new(bulk::verify_manifest_chain(*work))),
     BatchWork::FileGroup(work) => BatchDone::FileGroup(Box::new(verify_file_group(*work))),
-    BatchWork::FileRev(work) => BatchDone::FileRev(Box::new(verify_file_rev(*work))),
+    BatchWork::FileRevChain(work) => {
+      BatchDone::FileRevChain(Box::new(compose_plan::verify_filerev_chain(*work)))
+    }
   }
 }
 
@@ -267,59 +259,19 @@ fn verify_changelog(work: ChangelogWork) -> Result<ChangelogDone, Refused> {
 }
 
 /// Pre-split and BLAKE3-hashed file revision parts returned by [`split_and_hash_file`].
-struct SplitHashedFile {
-  stored_p1: Node,
-  stored_p2: Node,
-  hashed_bytes: PrehashedBytes,
-  hashed_block: Option<PrehashedBytes>,
-  text_identity: [u8; 32],
-  kept_text: Option<Vec<u8>>,
-}
-
-/// Verifies one reconstructed file revision on a worker shard.
-fn verify_file_rev(work: FileRevWork) -> Result<FileRevDone, Refused> {
-  node::check(&work.meta.node, &work.meta.p1, &work.meta.p2, &work.text).map_err(|fault| {
-    Unverified::Node {
-      log: LogOf::File(work.path.clone()),
-      node: work.meta.node,
-      fault,
-    }
-  })?;
-  let text_len = work.text.len();
-  // `apply_file_rev_done` recovers `done.hashed_bytes.into_bytes()` after `keep_one_prepared` for
-  // metadata-free revisions, so `split_and_hash_file` never clones `work.text`.
-  let split = split_and_hash_file(
-    &work.path,
-    work.meta,
-    work.text,
-    (work.keep_text, false, work.window),
-  )?;
-  Ok(FileRevDone {
-    file_idx: work.file_idx,
-    at: work.at,
-    is_last_in_group: work.is_last_in_group,
-    path: work.path,
-    meta: work.meta,
-    place: work.place,
-    text_len,
-    text_identity: split.text_identity,
-    keep_text: work.keep_text,
-    kept_text: split.kept_text,
-    base_identity: work.base_identity,
-    stored_p1: split.stored_p1,
-    stored_p2: split.stored_p2,
-    hashed_bytes: split.hashed_bytes,
-    hashed_block: split.hashed_block,
-    based_later: work.based_later,
-    last_on_base: work.last_on_base,
-    base_rebuilt: work.base_rebuilt,
-  })
+pub(super) struct SplitHashedFile {
+  pub(super) stored_p1: Node,
+  pub(super) stored_p2: Node,
+  pub(super) hashed_bytes: PrehashedBytes,
+  pub(super) hashed_block: Option<PrehashedBytes>,
+  pub(super) text_identity: [u8; 32],
+  pub(super) kept_text: Option<Vec<u8>>,
 }
 
 /// Splits a file revision's text into stored parents, optional metadata block, and body, computing
 /// single- or multi-window BLAKE3 identities once without double-hashing metadata-free revisions
 /// or cloning `text` unless `keep_text && need_owned_kept` requires a separate owned copy.
-fn split_and_hash_file(
+pub(super) fn split_and_hash_file(
   path: &[u8],
   meta: RevMeta,
   text: Vec<u8>,
@@ -615,10 +567,10 @@ fn find_local_base<'a>(
 }
 
 /// Resolved delta base text and metadata returned by [`Intake::lookup_linear_base`].
-struct LinearBase<'a> {
-  bytes: Cow<'a, [u8]>,
-  identity: Option<[u8; 32]>,
-  rebuilt: bool,
+pub(super) struct LinearBase<'a> {
+  pub(super) bytes: Cow<'a, [u8]>,
+  pub(super) identity: Option<[u8; 32]>,
+  pub(super) rebuilt: bool,
 }
 
 /// Adjusts a changegroup revision's `place` when its base is `NULL_NODE` (raw text past header).
@@ -660,16 +612,6 @@ fn revision_unpacked_bound(
       .map_or(0, |(_, text, _)| to_u64(text.len()))
   });
   base_len.saturating_add(to_u64(delta_len))
-}
-
-/// Derived: per-item heap struct overhead for one file-revision work/done pair.
-fn file_rev_item_overhead() -> u64 {
-  to_u64(
-    core::mem::size_of::<BatchWork>()
-      .saturating_add(core::mem::size_of::<FileRevWork>())
-      .saturating_add(core::mem::size_of::<BatchDone>())
-      .saturating_add(core::mem::size_of::<FileRevDone>()),
-  )
 }
 
 /// Footprint estimate (bytes) of one [`FileGroupWork`] across its copied input deltas, optional
@@ -762,33 +704,6 @@ fn make_linear_cursor(
   }))
 }
 
-/// Collects `based_later` non-last revisions from a linear batch into a bounded cursor base map
-/// capped at `max_bytes` so branch/merge deltas in batch `k + 1` resolve without stalling.
-fn collect_cursor_bases<T>(
-  items: &[T],
-  max_bytes: u64,
-  extract: impl Fn(&T) -> Option<(Node, &[u8])>,
-) -> BTreeMap<Node, Vec<u8>> {
-  let mut bases = BTreeMap::new();
-  let mut used = 0u64;
-  let last_idx = items.len().saturating_sub(1);
-  for (idx, item) in items.iter().enumerate() {
-    if idx == last_idx {
-      continue;
-    }
-    let Some((node, text)) = extract(item) else {
-      continue;
-    };
-    let len = to_u64(text.len());
-    if used.saturating_add(len) > max_bytes {
-      break;
-    }
-    used = used.saturating_add(len);
-    bases.insert(node, text.to_vec());
-  }
-  bases
-}
-
 impl Intake {
   /// Whether the intake is currently clean for read-only multi-shard batch preparation.
   fn batch_ready(&self, max_bytes: u64, max_items: usize) -> bool {
@@ -816,34 +731,38 @@ impl Intake {
       .map(|(batch, _)| batch)
   }
 
-  /// Prepares a read-only batch along with a deterministic [`NextBatchCursor`] allowing the caller
-  /// to double-buffer batch `k + 1` onto remote shards while committing and landing batch `k`.
-  pub fn prepare_batch_pipelined<S: Source + ?Sized>(
+  /// Scans a read-only batch plan (`PreparedBatch::Ready` for changelogs/file groups or
+  /// `PreparedBatch::Compose` for parallel sub-chain delta composition on manifests/large files).
+  pub fn prepare_batch_plan<S: Source + ?Sized>(
     &self,
     payload: &S,
     store: &ContentStore,
     admission: &Admission,
     (max_bytes, max_items, shards): (u64, usize, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+  ) -> Option<PreparedBatch> {
     if !self.batch_ready(max_bytes, max_items) {
       return None;
     }
     let max_item_bytes = batch_item_cap(max_bytes, store.window());
     match self.taker.stage {
-      Stage::Changelog(at) => self.prepare_changelog_batch(
-        payload,
-        store,
-        admission,
-        (at, None),
-        (max_bytes, max_item_bytes, max_items),
-      ),
-      Stage::Manifests(at) => self.prepare_manifest_chains_batch(
-        payload,
-        store,
-        admission,
-        (at, None),
-        (max_bytes, max_item_bytes, max_items, shards),
-      ),
+      Stage::Changelog(at) => self
+        .prepare_changelog_batch(
+          payload,
+          store,
+          admission,
+          (at, None),
+          (max_bytes, max_item_bytes, max_items),
+        )
+        .map(|(batch, cursor)| PreparedBatch::Ready(batch, cursor)),
+      Stage::Manifests(at) => self
+        .scan_manifest_plan(
+          payload,
+          store,
+          admission,
+          (at, None),
+          (max_bytes, max_item_bytes, max_items, shards),
+        )
+        .map(|plan| PreparedBatch::Compose(Box::new(ChainComposePlan::Manifest(Box::new(plan))))),
       Stage::Files { file, at } => {
         let shard_share = max_bytes
           .checked_div(to_u64(shards.max(1)))
@@ -851,61 +770,67 @@ impl Intake {
           .max(to_u64(store.window()));
         if at == 0 && self.taker.path.is_none() {
           let empty = BTreeSet::new();
-          if let Some(groups) = self.prepare_file_groups_batch(
+          if let Some((batch, cursor)) = self.prepare_file_groups_batch(
             payload,
             store,
             admission,
             (file, &empty),
             (max_bytes, max_item_bytes, shard_share, max_items),
           ) {
-            return Some(groups);
+            return Some(PreparedBatch::Ready(batch, cursor));
           }
         }
-        self.prepare_file_revs_batch(
-          payload,
-          store,
-          admission,
-          (file, at, None, None),
-          (max_bytes, max_item_bytes, max_items),
-        )
+        self
+          .scan_filerev_plan(
+            payload,
+            store,
+            admission,
+            (file, at, None, None),
+            (max_bytes, max_item_bytes, max_items, shards),
+          )
+          .map(|plan| PreparedBatch::Compose(Box::new(ChainComposePlan::FileRev(Box::new(plan)))))
       }
       Stage::ManifestsPresent(_) | Stage::FilesPresent | Stage::Done => None,
     }
   }
 
-  /// Prepares batch `k + 1` deterministically from a [`NextBatchCursor`] produced by batch `k`,
-  /// reading only immutable changegroup/store state without mutating `self`.
-  pub fn prepare_batch_from_cursor<S: Source + ?Sized>(
+  /// Scans batch `k + 1` deterministically from `cursor` as a [`PreparedBatch`] without mutating
+  /// `self`.
+  pub fn prepare_batch_plan_from_cursor<S: Source + ?Sized>(
     &self,
     payload: &S,
     store: &ContentStore,
     admission: &Admission,
     cursor: &NextBatchCursor,
     (max_bytes, max_items, shards): (u64, usize, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+  ) -> Option<PreparedBatch> {
     if max_bytes == 0 || max_items == 0 {
       return None;
     }
     let max_item_bytes = batch_item_cap(max_bytes, store.window());
     match cursor {
-      NextBatchCursor::Changelog(prev) => self.prepare_changelog_batch(
-        payload,
-        store,
-        admission,
-        (prev.next_at, Some(prev.as_ref())),
-        (max_bytes, max_item_bytes, max_items),
-      ),
-      NextBatchCursor::Manifests(prev) => self.prepare_manifest_chains_batch(
-        payload,
-        store,
-        admission,
-        (prev.next_at, Some(prev.as_ref())),
-        (max_bytes, max_item_bytes, max_items, shards),
-      ),
+      NextBatchCursor::Changelog(prev) => self
+        .prepare_changelog_batch(
+          payload,
+          store,
+          admission,
+          (prev.next_at, Some(prev.as_ref())),
+          (max_bytes, max_item_bytes, max_items),
+        )
+        .map(|(batch, cursor)| PreparedBatch::Ready(batch, cursor)),
+      NextBatchCursor::Manifests(prev) => self
+        .scan_manifest_plan(
+          payload,
+          store,
+          admission,
+          (prev.next_at, Some(prev.as_ref())),
+          (max_bytes, max_item_bytes, max_items, shards),
+        )
+        .map(|plan| PreparedBatch::Compose(Box::new(ChainComposePlan::Manifest(Box::new(plan))))),
       NextBatchCursor::FileGroups {
         next_file,
         prev_paths,
-      } => self.prepare_files_cursor(
+      } => self.prepare_files_cursor_plan(
         payload,
         store,
         admission,
@@ -916,18 +841,51 @@ impl Intake {
         file_idx,
         path,
         cursor: prev,
-      } => self.prepare_file_revs_batch(
-        payload,
-        store,
-        admission,
-        (
-          *file_idx,
-          prev.next_at,
-          Some(path.as_slice()),
-          Some(prev.as_ref()),
-        ),
-        (max_bytes, max_item_bytes, max_items),
-      ),
+      } => self
+        .scan_filerev_plan(
+          payload,
+          store,
+          admission,
+          (
+            *file_idx,
+            prev.next_at,
+            Some(path.as_slice()),
+            Some(prev.as_ref()),
+          ),
+          (max_bytes, max_item_bytes, max_items, shards),
+        )
+        .map(|plan| PreparedBatch::Compose(Box::new(ChainComposePlan::FileRev(Box::new(plan))))),
+    }
+  }
+
+  /// Prepares a read-only batch along with a deterministic [`NextBatchCursor`], running any
+  /// delta-chain composition inline (synchronous / R8 single-shard entry point).
+  pub fn prepare_batch_pipelined<S: Source + ?Sized>(
+    &self,
+    payload: &S,
+    store: &ContentStore,
+    admission: &Admission,
+    limits: (u64, usize, usize),
+  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+    match self.prepare_batch_plan(payload, store, admission, limits)? {
+      PreparedBatch::Ready(batch, cursor) => Some((batch, cursor)),
+      PreparedBatch::Compose(plan) => plan.finish_inline(),
+    }
+  }
+
+  /// Prepares batch `k + 1` deterministically from `cursor`, running any delta-chain composition
+  /// inline (synchronous / R8 single-shard entry point).
+  pub fn prepare_batch_from_cursor<S: Source + ?Sized>(
+    &self,
+    payload: &S,
+    store: &ContentStore,
+    admission: &Admission,
+    cursor: &NextBatchCursor,
+    limits: (u64, usize, usize),
+  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+    match self.prepare_batch_plan_from_cursor(payload, store, admission, cursor, limits)? {
+      PreparedBatch::Ready(batch, cursor) => Some((batch, cursor)),
+      PreparedBatch::Compose(plan) => plan.finish_inline(),
     }
   }
 
@@ -972,41 +930,43 @@ impl Intake {
   }
 
   /// Prepares either consecutive self-contained file groups or (when `next_file` is a large
-  /// multi-revision file split across shards) its opening `FileRevs` batch, eliminating remote
-  /// pipeline bubbles across `FileGroups <-> FileRevs` transitions.
-  fn prepare_files_cursor<S: Source + ?Sized>(
+  /// multi-revision file split across workers) its opening `FileRevComposePlan`, eliminating
+  /// remote pipeline bubbles across `FileGroups <-> FileRevs` transitions.
+  fn prepare_files_cursor_plan<S: Source + ?Sized>(
     &self,
     payload: &S,
     store: &ContentStore,
     admission: &Admission,
     (next_file, prev_paths): (usize, &BTreeSet<Vec<u8>>),
     (max_bytes, max_item_bytes, max_items, shards): (u64, u64, usize, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
+  ) -> Option<PreparedBatch> {
     let shard_share = max_bytes
       .checked_div(to_u64(shards.max(1)))
       .unwrap_or(max_bytes)
       .max(to_u64(store.window()));
-    if let Some(batch) = self.prepare_file_groups_batch(
+    if let Some((batch, cursor)) = self.prepare_file_groups_batch(
       payload,
       store,
       admission,
       (next_file, prev_paths),
       (max_bytes, max_item_bytes, shard_share, max_items),
     ) {
-      return Some(batch);
+      return Some(PreparedBatch::Ready(batch, cursor));
     }
     let (name, _) = self.frame.0.files.get(next_file)?;
     let path = payload.bytes(name.clone()).ok()?;
     if prev_paths.contains(path) || audit(path).is_err() {
       return None;
     }
-    self.prepare_file_revs_batch(
-      payload,
-      store,
-      admission,
-      (next_file, 0, Some(path), None),
-      (max_bytes, max_item_bytes, max_items),
-    )
+    self
+      .scan_filerev_plan(
+        payload,
+        store,
+        admission,
+        (next_file, 0, Some(path), None),
+        (max_bytes, max_item_bytes, max_items, shards),
+      )
+      .map(|plan| PreparedBatch::Compose(Box::new(ChainComposePlan::FileRev(Box::new(plan)))))
   }
 
   /// Prepares a batch of changelog revisions for parallel verification.
@@ -1280,145 +1240,10 @@ impl Intake {
     ))
   }
 
-  /// Prepares a batch of revisions within file group `file_idx` (open or starting at `at == 0`),
-  /// enabling multi-shard verification of huge single files.
-  fn prepare_file_revs_batch<S: Source + ?Sized>(
-    &self,
-    payload: &S,
-    store: &ContentStore,
-    admission: &Admission,
-    (file_idx, start_at, known_path, extra): (
-      usize,
-      usize,
-      Option<&[u8]>,
-      Option<&LinearBatchCursor>,
-    ),
-    (max_bytes, max_item_bytes, max_items): (u64, u64, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
-    let (name, revisions) = self.frame.0.files.get(file_idx)?;
-    let path = match known_path.or(self.taker.path.as_deref()) {
-      Some(path) => path,
-      None => {
-        let path = payload.bytes(name.clone()).ok()?;
-        audit(path).ok()?;
-        path
-      }
-    };
-    let log = Log::File(path);
-    let mut items: Vec<FileRevWork> = Vec::new();
-    let mut batch_idx: BTreeMap<Node, usize> = BTreeMap::new();
-    let mut total_bytes: u64 = 0;
-    let mut at = start_at;
-    while items.len() < max_items {
-      let Ok(Some((revision, place))) = self.frame.placed(payload, revisions, at) else {
-        break;
-      };
-      if !self.can_batch_linear(log, &revision, &batch_idx, extra, store) {
-        break;
-      }
-      let Some(base) =
-        self.lookup_linear_base(log, &revision, (&items, &batch_idx, extra), store, |w| {
-          w.text.as_slice()
-        })
-      else {
-        break;
-      };
-      let mut trial = *admission;
-      let Ok(text) = delta::apply(base.bytes.as_ref(), revision.data, &mut trial) else {
-        break;
-      };
-      let text_u64 = to_u64(text.len());
-      if text_u64 > max_item_bytes {
-        break;
-      }
-      let Some(place) = whole_place(revision.base, revision.data, place) else {
-        break;
-      };
-      let based_later = self.frame.based_later(revisions, at);
-      let extra_kept = if based_later { text_u64 } else { 0 };
-      let work_bytes = text_u64
-        .saturating_add(extra_kept)
-        .saturating_add(to_u64(path.len()))
-        .saturating_add(file_rev_item_overhead());
-      if !items.is_empty() && total_bytes.saturating_add(work_bytes) > max_bytes {
-        break;
-      }
-      let idx_in_batch = items.len();
-      batch_idx.insert(revision.node, idx_in_batch);
-      total_bytes = total_bytes.saturating_add(work_bytes);
-      let is_last_in_group = at.saturating_add(1) >= revisions.len();
-      items.push(FileRevWork {
-        file_idx,
-        at,
-        is_last_in_group,
-        path: path.to_vec(),
-        meta: rev_meta(&revision),
-        place,
-        text,
-        base_identity: base.identity,
-        based_later,
-        last_on_base: self.frame.last_on_base(revisions, at),
-        keep_text: true,
-        base_rebuilt: base.rebuilt,
-        window: store.window(),
-      });
-      at = at.saturating_add(1);
-    }
-    if items.len() < MIN_BATCH_ITEMS {
-      return None;
-    }
-    // Only the last item (when more revisions follow in this group) or items marked `based_later`
-    // need their text returned to shard 0.
-    let last_idx = items.len().saturating_sub(1);
-    for (idx, item) in items.iter_mut().enumerate() {
-      item.keep_text = item.based_later || (idx == last_idx && !item.is_last_in_group);
-    }
-    let last = items.last().map(|item| (item.meta.node, item.text.clone()));
-    let bases = collect_cursor_bases(&items, max_bytes, |item| {
-      item
-        .based_later
-        .then_some((item.meta.node, item.text.as_slice()))
-    });
-    let next_cursor = self.next_file_revs_cursor(
-      (file_idx, path, at, revisions.len()),
-      last,
-      bases,
-      &batch_idx,
-    );
-    let work = items
-      .into_iter()
-      .map(|work| BatchWork::FileRev(Box::new(work)))
-      .collect();
-    Some((work, next_cursor))
-  }
-
-  /// Builds the continuation cursor after a [`FileRevWork`] batch: stays in `FileRevs` while more
-  /// revisions remain in `file_idx`, or chains straight into `FileGroups` at `file_idx + 1`.
-  fn next_file_revs_cursor(
-    &self,
-    (file_idx, path, at, total_revs): (usize, &[u8], usize, usize),
-    last: Option<(Node, Vec<u8>)>,
-    bases: BTreeMap<Node, Vec<u8>>,
-    batch_idx: &BTreeMap<Node, usize>,
-  ) -> Option<NextBatchCursor> {
-    if let Some(cursor) = make_linear_cursor(at, total_revs, last, bases, batch_idx) {
-      return Some(NextBatchCursor::FileRevs {
-        file_idx,
-        path: path.to_vec(),
-        cursor,
-      });
-    }
-    let next_file = file_idx.saturating_add(1);
-    (next_file < self.frame.0.files.len()).then(|| NextBatchCursor::FileGroups {
-      next_file,
-      prev_paths: BTreeSet::from([path.to_vec()]),
-    })
-  }
-
   /// Checks fast-path eligibility for one revision in a linear batch (`Changelog`, `Manifest`, or
   /// `FileRev`): new, zero flags, known parents, and (for non-changelog) known link, also
   /// checking an optional preceding pipelined batch's `extra.seen`.
-  fn can_batch_linear(
+  pub(super) fn can_batch_linear(
     &self,
     log: Log<'_>,
     revision: &Revision<'_>,
@@ -1452,7 +1277,7 @@ impl Intake {
   /// batch's `last`, `self.taker.last`, `self.taker.cache`, or the resident fork without
   /// allocating when already in RAM. Returns `None` if the base belongs to an earlier non-last
   /// item of the in-flight preceding batch so batch `k + 1` stops cleanly before that dependency.
-  fn lookup_linear_base<'a, T>(
+  pub(super) fn lookup_linear_base<'a, T>(
     &'a self,
     log: Log<'_>,
     revision: &Revision<'_>,

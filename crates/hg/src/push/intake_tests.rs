@@ -4172,13 +4172,20 @@ fn prepare_file_groups_batch_splits_delta_expanding_multi_rev_files() {
   assert!(
     batch
       .iter()
-      .all(|item| matches!(item, super::BatchWork::FileRev(_))),
-    "delta-expanding multi-rev file must split into FileRev items, not one FileGroup"
+      .all(|item| matches!(item, super::BatchWork::FileRevChain(_))),
+    "delta-expanding multi-rev file must split into FileRevChain items, not one FileGroup"
   );
+  let rev_count: usize = batch
+    .iter()
+    .map(|item| match item {
+      super::BatchWork::FileRevChain(work) => work.len(),
+      _ => 0,
+    })
+    .sum();
   assert!(
-    batch.len() < 16,
-    "64 KiB budget must bound unpacked FileRev batch count below all 16 x 12 KiB revs, got {}",
-    batch.len()
+    rev_count < 16,
+    "64 KiB budget must bound unpacked FileRevChain revision count below all 16 x 12 KiB revs, got {}",
+    rev_count
   );
   taking.abandon(&mut st).unwrap();
 }
@@ -4374,7 +4381,7 @@ fn run_batched_counting_file_work(
         .count();
       file_revs += work
         .iter()
-        .filter(|item| matches!(item, super::BatchWork::FileRev(_)))
+        .filter(|item| matches!(item, super::BatchWork::FileRevChain(_)))
         .count();
       let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
       taking.apply_batch(st, &mut batch_room, done).unwrap();

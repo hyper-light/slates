@@ -54,7 +54,10 @@ use crate::{Admission, NULL_NODE, Node, changeset, delta, filerev, manifest, nod
 #[path = "intake_batch.rs"]
 mod batch;
 
-pub use batch::{BatchDone, BatchWork, NextBatchCursor, batch_item_overhead, verify_batch_item};
+pub use batch::{
+  BatchDone, BatchWork, ChainComposePlan, ComposeDone, ComposeTask, NextBatchCursor, PreparedBatch,
+  batch_item_overhead, run_compose_task, verify_batch_item,
+};
 
 /// Why an intake was refused; its caller gives its fork back.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -527,6 +530,107 @@ impl Intake {
   }
 }
 
+/// Path-interned set of awaited `(path, node)` file revisions (`W12-A1b` / Card W13-8):
+/// interns each distinct file path once (`u32`) instead of heap-cloning `Vec<u8>` paths into a
+/// `BTreeSet<(Vec<u8>, Node)>` on every manifest touch, supports O(1) zero-allocation lookups and
+/// O(1) removal as file revisions commit, and drains any remaining entries in exact lexicographical
+/// `(path, node)` order during `Stage::FilesPresent` for deterministic `MissingFile` refusals.
+#[derive(Default)]
+pub(super) struct AwaitedSet {
+  path_to_id: HashMap<Vec<u8>, u32>,
+  id_to_path: Vec<Vec<u8>>,
+  entries: HashSet<(u32, Node)>,
+  /// Remaining unfulfilled entries sorted descending so `.pop()` yields lexicographical order.
+  sorted_pending: Option<Vec<(Vec<u8>, Node)>>,
+}
+
+impl AwaitedSet {
+  /// Number of currently awaited `(path, node)` pairs.
+  pub(super) fn len(&self) -> usize {
+    self.entries.len()
+  }
+
+  /// Whether `(path, node)` is currently awaited (O(1), zero allocation).
+  pub(super) fn contains(&self, path: &[u8], node: &Node) -> bool {
+    self
+      .path_to_id
+      .get(path)
+      .is_some_and(|&id| self.entries.contains(&(id, *node)))
+  }
+
+  /// Interns `path` once and returns its compact `u32` path id.
+  fn intern(&mut self, path: Vec<u8>) -> Option<u32> {
+    if let Some(&id) = self.path_to_id.get(&path) {
+      return Some(id);
+    }
+    let id = u32::try_from(self.id_to_path.len()).ok()?;
+    self.path_to_id.insert(path.clone(), id);
+    self.id_to_path.push(path);
+    Some(id)
+  }
+
+  /// Inserts `(path, node)` into the awaited set.
+  pub(super) fn insert(&mut self, path: Vec<u8>, node: Node) {
+    if let Some(id) = self.intern(path) {
+      self.entries.insert((id, node));
+    }
+  }
+
+  /// Extends this set with all `(path, node)` pairs from `items`.
+  pub(super) fn extend_pairs(&mut self, items: impl IntoIterator<Item = (Vec<u8>, Node)>) {
+    for (path, node) in items {
+      self.insert(path, node);
+    }
+  }
+
+  /// Merges every entry from another [`AwaitedSet`] into `self`, interning each distinct path at
+  /// most once.
+  pub(super) fn merge_from(&mut self, other: AwaitedSet) {
+    if other.entries.is_empty() {
+      return;
+    }
+    let mut remap: Vec<Option<u32>> = Vec::with_capacity(other.id_to_path.len());
+    for path in other.id_to_path {
+      remap.push(self.intern(path));
+    }
+    for (old_id, node) in other.entries {
+      if let Some(Some(new_id)) = remap.get(usize::try_from(old_id).unwrap_or(usize::MAX)) {
+        self.entries.insert((*new_id, node));
+      }
+    }
+  }
+
+  /// Marks `(path, node)` fulfilled in O(1) (zero allocation) when a file revision commits.
+  pub(super) fn remove(&mut self, path: &[u8], node: &Node) {
+    if let Some(&id) = self.path_to_id.get(path) {
+      self.entries.remove(&(id, *node));
+    }
+  }
+
+  /// Pops the lexicographically smallest unfulfilled `(path, node)` pair for `Stage::FilesPresent`.
+  pub(super) fn pop_first_sorted(&mut self) -> Option<(Vec<u8>, Node)> {
+    if self.sorted_pending.is_none() {
+      if self.entries.is_empty() {
+        return None;
+      }
+      let mut pending: Vec<(Vec<u8>, Node)> = self
+        .entries
+        .drain()
+        .filter_map(|(id, node)| {
+          self
+            .id_to_path
+            .get(usize::try_from(id).ok()?)
+            .map(|path| (path.clone(), node))
+        })
+        .collect();
+      // Sort descending so `.pop()` returns entries in ascending lexicographical `(path, node)` order.
+      pending.sort_unstable_by(|left, right| right.cmp(left));
+      self.sorted_pending = Some(pending);
+    }
+    self.sorted_pending.as_mut()?.pop()
+  }
+}
+
 /// What an intake has made so far: its fork, where it stands, and what it keeps across steps.
 struct Taker {
   /// The fork: the repository's revisions, and the push's as they are kept.
@@ -559,7 +663,7 @@ struct Taker {
   /// The file revisions the new manifests' written entries name (each file's path and node) that the fork lacked when
   /// each was read, each once across the push, however many snapshots name it (main 01a20182's order of 2026-11-22
   /// 05:13): what the files' check reads once every file is taken ([`Taker::files_present`]).
-  awaited: BTreeSet<(Vec<u8>, Node)>,
+  awaited: AwaitedSet,
   /// The file revisions the push's framing brings: the most [`Taker::awaited`] may name, since a file revision neither
   /// held nor brought is missing.
   bringing: u64,
@@ -1263,7 +1367,7 @@ impl Intake {
         known_manifests: HashSet::new(),
         manifest_of: Vec::new(),
         head_manifests: BTreeMap::new(),
-        awaited: BTreeSet::new(),
+        awaited: AwaitedSet::default(),
         bringing,
         last: None,
         last_later: false,
@@ -2079,6 +2183,8 @@ impl Taker {
       self.known_changesets.insert(node, rev);
     } else if log == Log::Manifest {
       self.known_manifests.insert(node);
+    } else if let Log::File(path) = log {
+      self.awaited.remove(path, &node);
     }
     if held && log == Log::Changelog {
       self.intaken.held_changesets.push(node);
@@ -2461,6 +2567,8 @@ impl Taker {
     self.brought.insert(revision.node, kept_rev);
     if log == Log::Manifest {
       self.known_manifests.insert(revision.node);
+    } else if let Log::File(file_path) = log {
+      self.awaited.remove(file_path, &revision.node);
     }
     self.intaken.kept = self.intaken.kept.saturating_add(1);
     self.intaken.bytes = self.intaken.bytes.saturating_add(len);
@@ -2656,7 +2764,7 @@ impl Taker {
         self.note_changeset_head(node, p1, p2, manifest);
         self.intaken.changesets.push(node);
       }
-      ReadAs::Manifest { awaited } => self.awaited.extend(awaited),
+      ReadAs::Manifest { awaited } => self.awaited.extend_pairs(awaited),
       ReadAs::File => {}
     }
   }
@@ -2690,7 +2798,7 @@ impl Taker {
     let window = to_u64(store.window());
     let mut bytes = 0_u64;
     while bytes < window {
-      let Some((path, node)) = self.awaited.pop_first() else {
+      let Some((path, node)) = self.awaited.pop_first_sorted() else {
         self.stage = Stage::Done;
         return Ok(Stepped::Done);
       };
@@ -2725,10 +2833,10 @@ impl Taker {
       audit(&path)?;
       let held =
         !self.repo_empty_at_start && self.fork.rev(store, Log::File(&path), &node).is_some();
-      let key = (path, node);
-      if held || self.awaited.contains(&key) {
+      if held || self.awaited.contains(&path, &node) {
         continue;
       }
+      let key = (path, node);
       if to_u64(self.awaited.len().saturating_add(awaited.len())) >= self.bringing {
         return Err(
           Unverified::MissingFile {

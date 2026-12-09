@@ -36,8 +36,14 @@ use zstd::zstd_safe::{self, CCtx, CParameter};
 use crate::read::to_u64;
 
 /// Format: 7.2's zstd level for revlog chunks (`storage.revlog.zstd.level`'s default, `zstdrevlogcompressor`'s
-/// `level=3`).
+/// `level=3`), kept exact for rendered stock-format revlogs (`render::render`).
 pub const ZSTD_LEVEL: i32 = 3;
+/// Derived: fastest positive RFC 8878 zstd level (`1`, matching `slates_machine::probes::ZSTD_LEVELS[0]`
+/// and `vcs_http::hg::FASTEST_COMPRESSING_LEVEL`) for push/import segment revlog-chunk storage
+/// (`push::chunked`): ~3-4x faster compression and ~10x smaller `CCtx` working tables than level 3
+/// with standard RFC 8878 frames decoded at full speed by stock `hg 7.2` and [`decode`] (W12-A1b /
+/// Card W13-9, R3).
+pub const STORAGE_ZSTD_LEVEL: i32 = 1;
 /// Format: the shortest text 7.2's zstd revlog compressor tries (`zstdrevlogcompressor.compress`, `insize < 50`).
 pub const SHORTEST_COMPRESSED: usize = 50;
 /// Format: the chunk bytes a revlog may hold and stay inline (`revlog.py` `_maxinline`, its split at `total_size <
@@ -156,6 +162,12 @@ impl DecodeState {
 
 thread_local! {
   static STATE: RefCell<State> = const {
+    RefCell::new(State {
+      context: None,
+      frame: Vec::new(),
+    })
+  };
+  static STORAGE_STATE: RefCell<State> = const {
     RefCell::new(State {
       context: None,
       frame: Vec::new(),
@@ -452,6 +464,39 @@ fn stored<T>(
   Ok(answer)
 }
 
+/// Appends `plain`'s stored revlog chunk to `out` at [`STORAGE_ZSTD_LEVEL`], reusing this thread's
+/// storage zstd context (`STORAGE_STATE`) so parallel push segment workers compress thousands of
+/// slices with zero per-slice `CCtx` allocations (W12-A1b / Card W13-9).
+///
+/// # Errors
+/// [`ChunkRefused`] where no zstd state could be had or libzstd refused the frame; `out` is left as
+/// it was.
+pub fn chunk_storage(plain: &[u8], out: &mut Vec<u8>) -> Result<u64, ChunkRefused> {
+  STORAGE_STATE.with(|state| {
+    let mut state = state.try_borrow_mut().map_err(|_| ChunkRefused::NoState)?;
+    let State { context, frame } = &mut *state;
+    let stored = if plain.is_empty() {
+      Stored::Empty
+    } else if plain.len() >= SHORTEST_COMPRESSED
+      && framed_at_level(context, frame, plain, STORAGE_ZSTD_LEVEL)? < plain.len()
+    {
+      Stored::Framed(frame.as_slice())
+    } else if plain.first() == Some(&0) {
+      Stored::Raw(plain)
+    } else {
+      Stored::Marked(plain)
+    };
+    stored.put(out);
+    let len = stored.len();
+    let cap = decode_window_bytes();
+    if frame.capacity() > cap {
+      frame.clear();
+      frame.shrink_to(cap);
+    }
+    Ok(len)
+  })
+}
+
 /// `plain` as one zstd frame at [`ZSTD_LEVEL`] naming its size, made in `frame` with the thread's context (made here at
 /// its first use): the frame's length.
 fn framed(
@@ -459,10 +504,21 @@ fn framed(
   frame: &mut Vec<u8>,
   plain: &[u8],
 ) -> Result<usize, ChunkRefused> {
+  framed_at_level(context, frame, plain, ZSTD_LEVEL)
+}
+
+/// `plain` as one zstd frame at `level` naming its size, made in `frame` with `context` (created on
+/// first use): the frame's length.
+fn framed_at_level(
+  context: &mut Option<CCtx<'static>>,
+  frame: &mut Vec<u8>,
+  plain: &[u8],
+  level: i32,
+) -> Result<usize, ChunkRefused> {
   if context.is_none() {
     let mut made = CCtx::try_create().ok_or(ChunkRefused::NoState)?;
     made
-      .set_parameter(CParameter::CompressionLevel(ZSTD_LEVEL))
+      .set_parameter(CParameter::CompressionLevel(level))
       .map_err(|code| ChunkRefused::Engine(zstd_safe::get_error_name(code)))?;
     *context = Some(made);
   }
@@ -505,6 +561,14 @@ pub fn let_go() -> u64 {
       })
     })
     .unwrap_or(0);
+  let storage_comp = STORAGE_STATE
+    .try_with(|state| {
+      state.try_borrow_mut().map_or(0, |mut state| {
+        state.context = None;
+        to_u64(core::mem::take(&mut state.frame).capacity())
+      })
+    })
+    .unwrap_or(0);
   let decomp = DECODE_STATE
     .try_with(|state| {
       state.try_borrow_mut().map_or(0, |mut state| {
@@ -513,7 +577,7 @@ pub fn let_go() -> u64 {
       })
     })
     .unwrap_or(0);
-  comp.saturating_add(decomp)
+  comp.saturating_add(storage_comp).saturating_add(decomp)
 }
 
 #[cfg(test)]

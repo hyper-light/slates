@@ -22,7 +22,7 @@ use zstd::zstd_safe::{self, CCtx, CParameter, InBuffer, OutBuffer, ResetDirectiv
 
 use crate::push::intake::KeptText;
 use crate::read::to_u64;
-use crate::revlog_chunk::{ChunkRefused, SHORTEST_COMPRESSED, ZSTD_LEVEL};
+use crate::revlog_chunk::{ChunkRefused, SHORTEST_COMPRESSED, STORAGE_ZSTD_LEVEL, chunk_storage};
 
 /// Format: the header of a chunk stored as it is (`revlog.compress`'s `u`).
 const UNCOMPRESSED: u8 = b'u';
@@ -142,13 +142,23 @@ impl Chunked {
   }
 
   /// `take` more bytes of `plain`'s frame made: begun at its first (its size pledged), ended at its last, and then laid
-  /// as its chunk (the frame where shorter than `plain`, else `plain` as it is).
+  /// as its chunk (the frame where shorter than `plain`, else `plain` as it is). Whole single-step deltas reuse the
+  /// thread-local storage zstd context (`chunk_storage`) with zero per-slice `CCtx` allocation.
   fn feed(&mut self, plain: &[u8], take: usize) -> Result<(), ChunkRefused> {
+    if self.fed == 0 && take == plain.len() {
+      let from = to_u64(self.payload.len());
+      let _ = chunk_storage(plain, &mut self.payload)?;
+      self.places.push(from..to_u64(self.payload.len()));
+      self.plain = self.plain.saturating_add(to_u64(plain.len()));
+      self.at = self.at.saturating_add(1);
+      self.fed = 0;
+      return Ok(());
+    }
     let engine = |code| ChunkRefused::Engine(zstd_safe::get_error_name(code));
     if self.context.is_none() {
       let mut made = CCtx::try_create().ok_or(ChunkRefused::NoState)?;
       made
-        .set_parameter(CParameter::CompressionLevel(ZSTD_LEVEL))
+        .set_parameter(CParameter::CompressionLevel(STORAGE_ZSTD_LEVEL))
         .map_err(engine)?;
       self.context = Some(made);
     }
@@ -290,7 +300,7 @@ mod tests {
         let range = usize::try_from(place.start).unwrap()..usize::try_from(place.end).unwrap();
         let stored = &payload[range];
         let mut one_shot = Vec::new();
-        crate::revlog_chunk::chunk(delta, crate::revlog_chunk::Pass::Send, &mut one_shot).unwrap();
+        crate::revlog_chunk::chunk_storage(delta, &mut one_shot).unwrap();
         assert_eq!(stored, one_shot.as_slice(), "{budget}: the one-shot chunk");
         let decoded = crate::revlog_chunk::decode_within(stored, to_u64(delta.len())).unwrap();
         assert_eq!(&decoded, delta, "{budget}: decoded back");

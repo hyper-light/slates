@@ -3930,42 +3930,36 @@ impl Taking {
     (max_bytes, max_items, workers)
   }
 
-  /// Prepares a read-only batch of self-contained changegroup revisions and a deterministic
-  /// [`slates_hg::push::intake::NextBatchCursor`] for double-buffered remote pipelining (R3, R8).
-  fn prepare_batch_pipelined(
+  /// Prepares a read-only batch plan (`Ready` or parallel `Compose`) for self-contained
+  /// changegroup revisions and a deterministic [`slates_hg::push::intake::NextBatchCursor`] (R3, R8).
+  fn prepare_batch_plan(
     &self,
     state: &ShardState,
     room: &Admission,
     in_flight_bytes: u64,
-  ) -> Option<(
-    Vec<slates_hg::push::intake::BatchWork>,
-    Option<slates_hg::push::intake::NextBatchCursor>,
-  )> {
+  ) -> Option<slates_hg::push::intake::PreparedBatch> {
     let intake = self.intake.as_ref()?;
     let (_, payload) = self.changegroup.as_ref()?;
     let content = state.vcs_stores.content()?;
     let divisor = if state.shards.len() > 1 { 2 } else { 1 };
     let limits = Self::batch_limits(state, room, in_flight_bytes, divisor);
-    intake.prepare_batch_pipelined(payload.as_slice(), content, room, limits)
+    intake.prepare_batch_plan(payload.as_slice(), content, room, limits)
   }
 
-  /// Prepares batch `k + 1` deterministically from `cursor` sized to half of one half resident
+  /// Prepares batch plan `k + 1` deterministically from `cursor` sized to half of one resident
   /// segment so two overlapping remote batches stay strictly within the resident segment bound.
-  fn prepare_batch_from_cursor(
+  fn prepare_batch_plan_from_cursor(
     &self,
     state: &ShardState,
     room: &Admission,
     in_flight_bytes: u64,
     cursor: &slates_hg::push::intake::NextBatchCursor,
-  ) -> Option<(
-    Vec<slates_hg::push::intake::BatchWork>,
-    Option<slates_hg::push::intake::NextBatchCursor>,
-  )> {
+  ) -> Option<slates_hg::push::intake::PreparedBatch> {
     let intake = self.intake.as_ref()?;
     let (_, payload) = self.changegroup.as_ref()?;
     let content = state.vcs_stores.content()?;
     let limits = Self::batch_limits(state, room, in_flight_bytes, 2);
-    intake.prepare_batch_from_cursor(payload.as_slice(), content, room, cursor, limits)
+    intake.prepare_batch_plan_from_cursor(payload.as_slice(), content, room, cursor, limits)
   }
 
   /// Whether the intake reached the exact clean state expected by `cursor`.
@@ -4424,6 +4418,23 @@ fn is_buffered_queue_limit(error: &slates_store::owner::OwnerError) -> bool {
   )
 }
 
+/// Builds the `slates-store` [`Header`] for one 3-section (`Record`, `Payload`, `Texts`) Mercurial
+/// push segment.
+fn segment_store_header(repository: RepositoryId, sequence: u64) -> slates_store::log::Header {
+  /// Format: a segment's sections: its record, its payload and its texts.
+  const SEGMENT_SECTIONS: u16 = 3;
+  slates_store::log::Header {
+    tool: slates_store::log::Tool::Mercurial,
+    repository: u128::from_be_bytes(repository.bytes),
+    sequence,
+    judged_over: sequence.saturating_sub(1),
+    grant: 0,
+    work: 0,
+    time_ns: slates_rt::futures::now_ns(),
+    sections: SEGMENT_SECTIONS,
+  }
+}
+
 /// Streams `held`'s three sections in `PIECE_BYTES` slices onto `disk` and commits buffered
 /// (`commit_buffered`) so per-segment `F_FULLFSYNC` barriers collapse into the push's final
 /// `list_landed` durability barrier (`Store::land`, A-957 / W7-HG-PUSH).
@@ -4432,21 +4443,8 @@ async fn land_held_once(
   repository: RepositoryId,
   held: &super::hg_run::HeldSegment,
 ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
-  use slates_store::log::{Header, Tool};
   use slates_store::store::PIECE_BYTES;
-  /// Format: a segment's sections: its record, its payload and its texts.
-  const SEGMENT_SECTIONS: u16 = 3;
-  let sequence = held.entry().sequence;
-  let header = Header {
-    tool: Tool::Mercurial,
-    repository: u128::from_be_bytes(repository.bytes),
-    sequence,
-    judged_over: sequence.saturating_sub(1),
-    grant: 0,
-    work: 0,
-    time_ns: slates_rt::futures::now_ns(),
-    sections: SEGMENT_SECTIONS,
-  };
+  let header = segment_store_header(repository, held.entry().sequence);
   let mut open = disk.begin(header).await?;
   let mut buffer = Vec::with_capacity(PIECE_BYTES);
   for (kind, (identity, len)) in held.sections() {
@@ -4474,19 +4472,39 @@ async fn land_held_once(
   open.commit_buffered().await
 }
 
-/// Lands `held` buffered onto `disk`; if `PendingBuffered` reached `Sizing::memory`
-/// (`LimitExceeded(BUFFERED_LANDINGS)`), commits `held` via [`super::hg_run::HeldSegment::landed`]
-/// (`SyncPolicy::Sync`), flushing all prior buffered segments and `held` under one barrier.
+/// Lands `held` buffered onto `disk`: when `parts` is `Some`, submits all three sections in one
+/// `disk.land_buffered` message (eliminating ~15 `PIECE_BYTES` channel round-trips and
+/// `ContentStore` readbacks per segment); otherwise streams via [`land_held_once`]. If
+/// `PendingBuffered` reached `Sizing::memory` (`LimitExceeded(BUFFERED_LANDINGS)`), commits via
+/// [`super::hg_run::HeldSegment::landed`] (`SyncPolicy::Sync`), flushing all prior buffered
+/// segments and `held` under one barrier.
+async fn land_held_buffered_with_parts(
+  disk: &slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  held: &super::hg_run::HeldSegment,
+  parts: Option<Vec<slates_store::owner::Part>>,
+) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  let attempt = match parts {
+    Some(parts) => {
+      let header = segment_store_header(repository, held.entry().sequence);
+      disk.land_buffered(header, parts).await
+    }
+    None => land_held_once(disk, repository, held).await,
+  };
+  match attempt {
+    Ok(located) => Ok(located),
+    Err(error) if is_buffered_queue_limit(&error) => held.landed().await,
+    Err(error) => Err(error),
+  }
+}
+
+/// Lands `held` buffered onto `disk` by streaming its pinned `ContentStore` sections.
 async fn land_held_buffered(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
   held: &super::hg_run::HeldSegment,
 ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
-  match land_held_once(disk, repository, held).await {
-    Ok(located) => Ok(located),
-    Err(error) if is_buffered_queue_limit(&error) => held.landed().await,
-    Err(error) => Err(error),
-  }
+  land_held_buffered_with_parts(disk, repository, held, None).await
 }
 
 /// Syncs buffered segments once when `intake` wants a delta base whose rows are not yet published
@@ -4546,12 +4564,17 @@ async fn store_wants_answered(
     .then_some(())
 }
 
-/// Derived: single-slot async segment-landing pipeline depth (`1`: overlaps one buffered
-/// `slates-store` segment landing concurrently with shard 0's next-segment verification and
-/// preparation; measured store utilization `rho = 2.27s / 7.19s = 0.31 < 1` so depth 1 achieves
-/// full overlap while keeping shard 0's content arena under 4 × 64 MiB extents instead of spilling
-/// into a 5th 64 MiB extent with two concurrently-pinned segments, R3).
-const SEGMENT_PIPELINE_DEPTH: usize = 1;
+/// Derived: async segment-landing pipeline depth (`4`: half the SplinterDB target fanout `8`,
+/// allowing up to 4 small buffered segments — avg ~456 KiB, ~1.8 MiB total — to overlap in strict
+/// FIFO order with `slates-store` while bounded by `Admission` in `dispatch_segment_land`, R3).
+const SEGMENT_PIPELINE_DEPTH: usize = 4;
+
+/// One prepared segment queued into the ordered detached landing worker, optionally carrying its
+/// three owned section buffers for single-message `StoreHandle::land_buffered`.
+struct QueuedSegment {
+  held: super::hg_run::HeldSegment,
+  parts: Option<Vec<slates_store::owner::Part>>,
+}
 
 /// Metadata for one homed segment currently queued or landing in FIFO order on [`SegmentPipeline`].
 struct InFlightSegment {
@@ -4560,7 +4583,7 @@ struct InFlightSegment {
   /// Admission room charged for this segment's kept texts (refunded once settled).
   charged: u64,
   /// Admission room charged for this segment's in-flight `HeldSegment` sections (`Record`,
-  /// `Payload`, `Texts`), refunded once settled so pipelined memory is charged to `Admission`.
+  /// `Payload`, `Texts`) and optional inline `parts`, refunded once settled.
   section_charged: u64,
 }
 
@@ -4570,7 +4593,7 @@ struct InFlightSegment {
 #[derive(Default)]
 struct SegmentPipeline {
   /// Ordered submission channel into the single detached landing worker (lazily spawned).
-  in_tx: Option<slates_rt::sync::Sender<super::hg_run::HeldSegment>>,
+  in_tx: Option<slates_rt::sync::Sender<QueuedSegment>>,
   /// Ordered completion channel delivering `(held, ok)` in exact FIFO submission order.
   out_rx: Option<slates_rt::sync::ChannelReceiver<(super::hg_run::HeldSegment, bool)>>,
   /// Metadata queue matching in-flight segments 1:1 in exact FIFO order.
@@ -4604,8 +4627,7 @@ impl SegmentPipeline {
     if self.in_tx.is_some() {
       return Ok(());
     }
-    let Ok((in_tx, mut in_rx)) =
-      slates_rt::sync::channel::<super::hg_run::HeldSegment>(SEGMENT_PIPELINE_DEPTH)
+    let Ok((in_tx, mut in_rx)) = slates_rt::sync::channel::<QueuedSegment>(SEGMENT_PIPELINE_DEPTH)
     else {
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     };
@@ -4628,20 +4650,20 @@ impl SegmentPipeline {
     &mut self,
     disk: slates_store::owner::StoreHandle,
     repository: RepositoryId,
-    mut held: super::hg_run::HeldSegment,
+    mut queued: QueuedSegment,
     meta: InFlightSegment,
   ) -> Result<(), PushOutcome> {
     if let Err(outcome) = self.ensure_worker(disk, repository) {
-      release_orphan_held(&mut held, true);
+      release_orphan_held(&mut queued.held, true);
       return Err(outcome);
     }
     let Some(in_tx) = self.in_tx.as_ref() else {
-      release_orphan_held(&mut held, true);
+      release_orphan_held(&mut queued.held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     };
-    if let Err(err) = in_tx.try_send(held) {
-      let mut held = unpack_send_error(err);
-      release_orphan_held(&mut held, true);
+    if let Err(err) = in_tx.try_send(queued) {
+      let mut queued = unpack_send_error(err);
+      release_orphan_held(&mut queued.held, true);
       return Err(PushOutcome::refused(&abort(UNLANDED.to_vec())));
     }
     self.in_flight_bytes = self.in_flight_bytes.saturating_add(meta.section_charged);
@@ -4691,24 +4713,26 @@ fn unpack_send_error<T>(err: slates_rt::sync::SyncError<T>) -> T {
   }
 }
 
-/// Detached FIFO worker executing [`land_held_buffered`] in strict sequence order. If the push
-/// drops before draining completions, releases held memory and forgets the current segment plus
-/// every remaining queued segment so zero rows or content holds leak.
+/// Detached FIFO worker executing [`land_held_buffered_with_parts`] in strict sequence order. If
+/// the push drops before draining completions, releases held memory and forgets the current segment
+/// plus every remaining queued segment so zero rows or content holds leak.
 async fn run_segment_pipeline_worker(
   disk: slates_store::owner::StoreHandle,
   repository: RepositoryId,
-  in_rx: &mut slates_rt::sync::ChannelReceiver<super::hg_run::HeldSegment>,
+  in_rx: &mut slates_rt::sync::ChannelReceiver<QueuedSegment>,
   out_tx: slates_rt::sync::Sender<(super::hg_run::HeldSegment, bool)>,
 ) {
-  while let Ok(held) = in_rx.recv().await {
-    let ok = land_held_buffered(&disk, repository, &held).await.is_ok();
+  while let Ok(QueuedSegment { held, parts }) = in_rx.recv().await {
+    let ok = land_held_buffered_with_parts(&disk, repository, &held, parts)
+      .await
+      .is_ok();
     if let Err(err) = out_tx.try_send((held, ok)) {
       let (mut held, ok) = unpack_send_error(err);
       release_orphan_held(&mut held, !ok);
       held.forget().await;
       while let Ok(mut leftover) = in_rx.recv().await {
-        release_orphan_held(&mut leftover, true);
-        leftover.forget().await;
+        release_orphan_held(&mut leftover.held, true);
+        leftover.held.forget().await;
       }
       return;
     }
@@ -4736,7 +4760,7 @@ async fn settle_flight_result(
   match kept {
     Ok(kept) => {
       let (retain, let_go_costs) = taking.tip_retain_and_let_go_mut();
-      segment_let_go(run, &pending.contents, kept, retain, let_go_costs).await?;
+      segment_let_go(run, pending.contents, kept, retain, let_go_costs).await?;
       room.give_back(pending.charged);
       #[cfg(test)]
       super::hg_run::parked_for_a_crash(run).await;
@@ -6075,10 +6099,52 @@ impl VerifyPool {
   }
 }
 
-/// Deterministically prepares and enqueues batch `k + 1` onto `verify_pool` so remote worker
-/// shards stay continuously saturated across owner-shard `apply_batch`, LSM merges, and
-/// `segments_pipelined` (R8: skipped on single-shard daemons).
-fn enqueue_pipelined_next(
+/// Resolves a [`slates_hg::push::intake::PreparedBatch`] into ready [`BatchWork`] items, executing
+/// multi-subchain mpatch delta composition in parallel across `BulkPool` workers (while keeping
+/// `verify_pool` pumped/stolen) and falling back inline when `BulkPool` has zero workers (R8).
+async fn resolve_prepared_batch(
+  prepared: slates_hg::push::intake::PreparedBatch,
+  verify_pool: &mut VerifyPool,
+) -> Option<
+  Option<(
+    Vec<slates_hg::push::intake::BatchWork>,
+    Option<slates_hg::push::intake::NextBatchCursor>,
+  )>,
+> {
+  match prepared {
+    slates_hg::push::intake::PreparedBatch::Ready(batch, cursor) => Some(Some((batch, cursor))),
+    slates_hg::push::intake::PreparedBatch::Compose(plan) => {
+      let tasks = plan.take_compose_tasks();
+      if tasks.is_empty() {
+        return Some(plan.finish(Vec::new()));
+      }
+      let bulk_workers = crate::state::with_state(|state| {
+        if state.shards.len() > 1 {
+          crate::bulk_pool::worker_count()
+        } else {
+          0
+        }
+      })?;
+      if bulk_workers > 0 && tasks.len() >= 2 {
+        let compose_fut = core::pin::pin!(crate::bulk_pool::run_batch(
+          tasks,
+          slates_hg::push::intake::run_compose_task,
+        ));
+        let done = verify_pool
+          .await_while_pumping_and_stealing(compose_fut, true)
+          .await;
+        return Some(plan.finish(done));
+      }
+      Some(plan.finish_inline())
+    }
+  }
+}
+
+/// Deterministically prepares and enqueues batch `k + 1` onto `verify_pool` (composing sub-chain
+/// deltas in parallel on `BulkPool` when needed) so remote worker shards stay continuously
+/// saturated across owner-shard `apply_batch`, LSM merges, and `segments_pipelined` (R8: skipped
+/// on single-shard daemons).
+async fn enqueue_pipelined_next(
   verify_pool: &mut VerifyPool,
   taking: &Taking,
   room: &Admission,
@@ -6088,10 +6154,13 @@ fn enqueue_pipelined_next(
   if !verify_pool.has_remote_workers() || verify_pool.batches.len() >= VERIFY_MAX_QUEUED_BATCHES {
     return;
   }
-  let Some((batch, next_cursor)) = crate::state::with_state(|state| {
-    taking.prepare_batch_from_cursor(state, room, in_flight_bytes, &cursor)
+  let Some(prepared) = crate::state::with_state(|state| {
+    taking.prepare_batch_plan_from_cursor(state, room, in_flight_bytes, &cursor)
   })
   .flatten() else {
+    return;
+  };
+  let Some(Some((batch, next_cursor))) = resolve_prepared_batch(prepared, verify_pool).await else {
     return;
   };
   verify_pool.enqueue_batch(batch, Some(cursor), next_cursor);
@@ -6129,7 +6198,7 @@ async fn next_verified_batch(
     if taking.matches_cursor(expected) {
       crate::state::with_state(|state| state.count(HG_PUSH_PIPELINED_BATCHES, 1))?;
       if let Some(cursor) = verify_pool.take_front_next_cursor() {
-        enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
+        enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
       }
       let done = verify_pool.await_front_batch(true).await?;
       return Some(Some(done));
@@ -6137,13 +6206,16 @@ async fn next_verified_batch(
     verify_pool.discard_all_and_count();
   }
   let prepared =
-    crate::state::with_state(|state| taking.prepare_batch_pipelined(state, room, in_flight_bytes))?;
-  let Some((batch, next_cursor)) = prepared else {
+    crate::state::with_state(|state| taking.prepare_batch_plan(state, room, in_flight_bytes))?;
+  let Some(prepared) = prepared else {
+    return Some(None);
+  };
+  let Some((batch, next_cursor)) = resolve_prepared_batch(prepared, verify_pool).await? else {
     return Some(None);
   };
   verify_pool.enqueue_batch(batch, None, next_cursor);
   if let Some(cursor) = verify_pool.take_front_next_cursor() {
-    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
+    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
   }
   let done = verify_pool.await_front_batch(true).await?;
   Some(Some(done))
@@ -6153,7 +6225,7 @@ async fn next_verified_batch(
 /// `segments_pipelined` runs) so remote worker shards stay continuously saturated across segment
 /// chunking, homing, and buffered store landing; discards stale speculative work if batch `k`
 /// stopped early mid-group.
-fn prelaunch_after_apply(
+async fn prelaunch_after_apply(
   taking: &Taking,
   room: &Admission,
   in_flight_bytes: u64,
@@ -6167,14 +6239,14 @@ fn prelaunch_after_apply(
     return;
   }
   if let Some(cursor) = verify_pool.take_front_next_cursor() {
-    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor);
+    enqueue_pipelined_next(verify_pool, taking, room, in_flight_bytes, cursor).await;
   }
 }
 
 /// Updates `verify_pool` right after `taking.apply_batch`: discards speculative batches
 /// immediately on refusal (before `segments_pipelined` can steal doomed batch `k + 1` items), or
 /// pre-launches and burst-feeds batch `k + 2` when `applied_ok && !entered_files`.
-fn sync_verify_pool_after_apply(
+async fn sync_verify_pool_after_apply(
   applied_ok: bool,
   entered_files: bool,
   taking: &Taking,
@@ -6184,7 +6256,7 @@ fn sync_verify_pool_after_apply(
   if !applied_ok {
     verify_pool.discard_all_and_count();
   } else if !entered_files {
-    prelaunch_after_apply(taking, room, in_flight_bytes, verify_pool);
+    prelaunch_after_apply(taking, room, in_flight_bytes, verify_pool).await;
     let _ = verify_pool.pump_burst();
   }
 }
@@ -6222,7 +6294,8 @@ async fn apply_and_pipeline_batch(
     taking,
     (room, pipeline.in_flight_bytes()),
     verify_pool,
-  );
+  )
+  .await;
   if let Err(outcome) = segments_pipelined(
     repository,
     taking,
@@ -6502,14 +6575,21 @@ fn release_orphan_held(held: &mut super::hg_run::HeldSegment, count_unlanded: bo
 async fn settle_segment_sync(
   disk: &slates_store::owner::StoreHandle,
   repository: RepositoryId,
-  mut held: super::hg_run::HeldSegment,
-  contents: &[slates_hg::filerev::FileContents],
+  QueuedSegment { mut held, parts }: QueuedSegment,
+  contents: Vec<slates_hg::filerev::FileContents>,
   charged: u64,
   (room, run, taking): (&mut Admission, &mut super::hg_run::Run, &mut Taking),
 ) -> Option<Result<(), PushOutcome>> {
-  let ok = land_held_buffered(disk, repository, &held).await.is_ok();
+  let ok = land_held_buffered_with_parts(disk, repository, &held, parts)
+    .await
+    .is_ok();
   let kept = crate::state::with_state(|state| {
-    landed_noted(state, (&mut held, ok), (run, contents), &mut taking.counted)
+    landed_noted(
+      state,
+      (&mut held, ok),
+      (run, &contents),
+      &mut taking.counted,
+    )
   })?;
   match kept {
     Ok(kept) => {
@@ -6549,52 +6629,66 @@ enum SegmentDispatch {
   /// Queued onto the async FIFO pipeline.
   Queued,
   /// Caller should settle this segment synchronously (admission room tight or test park armed).
-  Sync(
-    Box<super::hg_run::HeldSegment>,
-    Vec<slates_hg::filerev::FileContents>,
-  ),
+  Sync(Box<QueuedSegment>, Vec<slates_hg::filerev::FileContents>),
   /// Pipeline or store refused the segment.
   Refused(PushOutcome),
 }
 
-/// Attempts to enqueue `held` onto `pipeline` when `must_sync` is false and `room` can charge its
-/// held section bytes; flushes `pipeline` first when `must_sync` is true.
+/// Attempts to enqueue `queued` onto `pipeline` when `must_sync` is false and `room` can charge its
+/// held section bytes (keeping inline `parts` for single-message `land_buffered` when `room` covers
+/// `2 * section_bytes` within `segment_bytes`, else dropping `parts` and streaming from `held`).
 async fn dispatch_segment_land(
   (disk, repository, must_sync): (&slates_store::owner::StoreHandle, RepositoryId, bool),
-  mut held: super::hg_run::HeldSegment,
+  mut queued: QueuedSegment,
   (contents, charged): (Vec<slates_hg::filerev::FileContents>, u64),
   (taking, room, run): (&mut Taking, &mut Admission, &mut super::hg_run::Run),
   (pipeline, verify_pool): (&mut SegmentPipeline, &mut VerifyPool),
 ) -> Option<SegmentDispatch> {
   if must_sync {
     if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
-      release_orphan_held(&mut held, false);
+      release_orphan_held(&mut queued.held, false);
       return Some(SegmentDispatch::Refused(outcome));
     }
-    return Some(SegmentDispatch::Sync(Box::new(held), contents));
+    return Some(SegmentDispatch::Sync(Box::new(queued), contents));
   }
-  let section_bytes = held
+  let section_bytes = queued
+    .held
     .section_bytes()
     .into_iter()
     .fold(0u64, u64::saturating_add);
+  let inline_cap = crate::state::with_state(|state| super::hg_run::segment_bytes(state))?;
+  if section_bytes > inline_cap {
+    queued.parts = None;
+  }
+  let desired_charge = if queued.parts.is_some() {
+    section_bytes.saturating_mul(2)
+  } else {
+    section_bytes
+  };
   if let Err(outcome) =
-    make_pipeline_room((pipeline, verify_pool), taking, room, run, section_bytes).await?
+    make_pipeline_room((pipeline, verify_pool), taking, room, run, desired_charge).await?
   {
-    release_orphan_held(&mut held, false);
+    release_orphan_held(&mut queued.held, false);
     return Some(SegmentDispatch::Refused(outcome));
   }
-  if room.charge(section_bytes).is_err() {
-    return Some(SegmentDispatch::Sync(Box::new(held), contents));
-  }
+  let section_charged = if queued.parts.is_some() && room.charge(desired_charge).is_ok() {
+    desired_charge
+  } else {
+    queued.parts = None;
+    if room.charge(section_bytes).is_err() {
+      return Some(SegmentDispatch::Sync(Box::new(queued), contents));
+    }
+    section_bytes
+  };
   let meta = InFlightSegment {
     contents,
     charged,
-    section_charged: section_bytes,
+    section_charged,
   };
-  match pipeline.push(disk.clone(), repository, held, meta) {
+  match pipeline.push(disk.clone(), repository, queued, meta) {
     Ok(()) => Some(SegmentDispatch::Queued),
     Err(outcome) => {
-      room.give_back(section_bytes);
+      room.give_back(section_charged);
       Some(SegmentDispatch::Refused(outcome))
     }
   }
@@ -6606,34 +6700,35 @@ async fn dispatch_segment_land(
 async fn start_segment_land(
   repository: RepositoryId,
   taking: &mut Taking,
-  segment: PushSegment,
+  mut segment: PushSegment,
   (room, run): (&mut Admission, &mut super::hg_run::Run),
   (pipeline, verify_pool, unsynced): (&mut SegmentPipeline, &mut VerifyPool, &mut bool),
 ) -> Option<Result<(), PushOutcome>> {
   let _doing = slates_rt::futures::doing("hg_push::segment");
-  let mut held = match prepare_held_segment(repository, taking, &segment, verify_pool).await? {
-    Ok(held) => held,
+  let mut queued = match prepare_held_segment(repository, taking, &mut segment, verify_pool).await?
+  {
+    Ok(queued) => queued,
     Err(outcome) => return Some(Err(outcome)),
   };
   let PushSegment {
     contents, charged, ..
   } = segment;
   let _ = verify_pool.pump();
-  if let Err(refused) = sections_homed(run, &mut held).await? {
+  if let Err(refused) = sections_homed(run, &mut queued.held).await? {
     return Some(Err(refused));
   }
   let _ = verify_pool.pump();
   let Some(disk) = crate::state::with_state(|state| state.vcs_disk.clone()).flatten() else {
-    release_orphan_held(&mut held, true);
+    release_orphan_held(&mut queued.held, true);
     return Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   };
   #[cfg(test)]
   let must_sync = super::hg_run::TEST_PARK_AFTER_SEGMENTS.with(core::cell::Cell::get) > 0;
   #[cfg(not(test))]
   let must_sync = false;
-  let (held, contents) = match dispatch_segment_land(
+  let (queued, contents) = match dispatch_segment_land(
     (&disk, repository, must_sync),
-    held,
+    queued,
     (contents, charged),
     (taking, room, run),
     (pipeline, verify_pool),
@@ -6644,14 +6739,14 @@ async fn start_segment_land(
       *unsynced = true;
       return Some(Ok(()));
     }
-    SegmentDispatch::Sync(held, contents) => (*held, contents),
+    SegmentDispatch::Sync(queued, contents) => (*queued, contents),
     SegmentDispatch::Refused(outcome) => return Some(Err(outcome)),
   };
   let res = settle_segment_sync(
     &disk,
     repository,
-    held,
-    &contents,
+    queued,
+    contents,
     charged,
     (room, run, taking),
   )
@@ -6697,15 +6792,127 @@ async fn finish_segment_chunks(
   }
 }
 
+/// Parallel `BulkPool` task hashing a segment's `Record` or `(Payload + Texts)` sections so shard 0
+/// performs zero serial BLAKE3 hashing inside `segment_held_prehashed`.
+enum SectionHashTask {
+  Record {
+    written: Vec<u8>,
+    window: usize,
+  },
+  PayloadAndTexts {
+    chunks: Vec<u8>,
+    places: Vec<core::ops::Range<u64>>,
+    kept: Vec<slates_hg::push::intake::KeptText>,
+    window: usize,
+  },
+}
+
+/// Completed [`SectionHashTask`] output returned back to shard 0 without copying buffers.
+enum SectionHashDone {
+  Record(super::hg_run::PrehashedSection),
+  PayloadAndTexts {
+    payload: super::hg_run::PrehashedSection,
+    texts: super::hg_run::PrehashedSection,
+    places: Vec<core::ops::Range<u64>>,
+    kept: Vec<slates_hg::push::intake::KeptText>,
+  },
+}
+
+/// Pure stateless worker computing whole + per-window BLAKE3 hashes for one segment section task.
+fn run_section_hash_task(task: SectionHashTask) -> SectionHashDone {
+  match task {
+    SectionHashTask::Record { written, window } => {
+      SectionHashDone::Record(super::hg_run::PrehashedSection::hash_vec(written, window))
+    }
+    SectionHashTask::PayloadAndTexts {
+      chunks,
+      places,
+      kept,
+      window,
+    } => {
+      let payload = super::hg_run::PrehashedSection::hash_vec(chunks, window);
+      let texts_bytes = super::hg_run::texts_section(&kept, (payload.identity().0, Some(&places)));
+      let texts = super::hg_run::PrehashedSection::hash_vec(texts_bytes, window);
+      SectionHashDone::PayloadAndTexts {
+        payload,
+        texts,
+        places,
+        kept,
+      }
+    }
+  }
+}
+
+/// Computes pre-hashed `(Record, Payload, Texts)` sections in parallel across 2 `BulkPool` helpers
+/// (or inline on single-shard / zero-worker daemons, R8) while keeping `verify_pool` fed.
+async fn prehash_segment_sections(
+  written: Vec<u8>,
+  (chunks, places): super::hg_run::Chunks,
+  kept: Vec<slates_hg::push::intake::KeptText>,
+  verify_pool: &mut VerifyPool,
+) -> Option<(
+  super::hg_run::PrehashedSection,
+  super::hg_run::PrehashedSection,
+  super::hg_run::PrehashedSection,
+  Vec<core::ops::Range<u64>>,
+  Vec<slates_hg::push::intake::KeptText>,
+)> {
+  let (window, bulk_workers) = crate::state::with_state(|state| {
+    let window = state
+      .vcs_stores
+      .content()
+      .map_or(0, slates_vcs::ContentStore::window);
+    let workers = if state.shards.len() > 1 {
+      crate::bulk_pool::worker_count()
+    } else {
+      0
+    };
+    (window, workers)
+  })?;
+  let tasks = vec![
+    SectionHashTask::Record { written, window },
+    SectionHashTask::PayloadAndTexts {
+      chunks,
+      places,
+      kept,
+      window,
+    },
+  ];
+  let results = if bulk_workers > 0 {
+    let fut = core::pin::pin!(crate::bulk_pool::run_batch(tasks, run_section_hash_task));
+    verify_pool
+      .await_while_pumping_and_stealing(fut, true)
+      .await
+  } else {
+    tasks.into_iter().map(run_section_hash_task).collect()
+  };
+  let mut iter = results.into_iter();
+  let Some(SectionHashDone::Record(record)) = iter.next() else {
+    return None;
+  };
+  let Some(SectionHashDone::PayloadAndTexts {
+    payload,
+    texts,
+    places,
+    kept,
+  }) = iter.next()
+  else {
+    return None;
+  };
+  Some((record, payload, texts, places, kept))
+}
+
 /// Builds `segment`'s record bytes and chunks its payload — launching the first multi-shard zstd
 /// chunking wave onto remote shards BEFORE encoding record bytes on shard 0 so compression and
-/// record encoding overlap — then records chunk lengths and holds its sections (`hg_run::segment_held`).
+/// record encoding overlap — pre-hashes all 3 sections on `BulkPool`, admits them into
+/// `ContentStore` via `hg_run::segment_held_prehashed`, and packs zero-copy `Vec<Part>` for
+/// single-message `StoreHandle::land_buffered`.
 async fn prepare_held_segment(
   repository: RepositoryId,
   taking: &mut Taking,
-  segment: &PushSegment,
+  segment: &mut PushSegment,
   verify_pool: &mut VerifyPool,
-) -> Option<Result<super::hg_run::HeldSegment, PushOutcome>> {
+) -> Option<Result<QueuedSegment, PushOutcome>> {
   let unlanded = || Some(Err(PushOutcome::refused(&abort(UNLANDED.to_vec()))));
   let Taking {
     intake,
@@ -6737,16 +6944,42 @@ async fn prepare_held_segment(
   else {
     return unlanded();
   };
-  let places = chunks.1.clone();
+  let kept = core::mem::take(&mut segment.texts);
+  let (record_sec, payload_sec, texts_sec, places, kept) =
+    prehash_segment_sections(written, chunks, kept, verify_pool).await?;
+  segment.texts = kept;
   let held = crate::state::with_state(|state| {
-    super::hg_run::segment_held(state, repository, segment, (written, chunks))
+    super::hg_run::segment_held_prehashed(
+      state,
+      repository,
+      segment.texts.len(),
+      places.len(),
+      (&record_sec, &payload_sec, &texts_sec),
+    )
   })?;
   let held = match held {
     Some(Ok(held)) => held,
     _ => return unlanded(),
   };
   sized_noted(sized, segment, &places, held.payload.0.0)?;
-  Some(Ok(held))
+  let parts = vec![
+    (
+      slates_store::log::SectionKind::Record,
+      record_sec.into_bytes(),
+    ),
+    (
+      slates_store::log::SectionKind::Payload,
+      payload_sec.into_bytes(),
+    ),
+    (
+      slates_store::log::SectionKind::Texts,
+      texts_sec.into_bytes(),
+    ),
+  ];
+  Some(Ok(QueuedSegment {
+    held,
+    parts: Some(parts),
+  }))
 }
 
 /// Each kept revision's chunk length and stored locator as `segment` made it (`places`, each
@@ -6877,18 +7110,19 @@ fn entry_content_bytes(
     .fold(0, u64::saturating_add)
 }
 
-/// Filters `contents` against [`TipRetain`] in two passes: retains matching tip files (single-
-/// and multi-revision) up to `retain.budget`, records all of their `ContentStore` windows in
-/// `retain.windows`, and skips releasing any non-tip entry sharing a retained window (all
-/// retained entries are released unconditionally at push commit by `hg_run::let_go_committed`).
+/// Filters `contents` in place against [`TipRetain`] in two passes (zero `FileContents` clones):
+/// retains matching tip files (single- and multi-revision) up to `retain.budget`, records all of
+/// their `ContentStore` windows in `retain.windows`, and drops any retained or shared-window entry
+/// from the returned release list (all retained entries are released unconditionally at push commit
+/// by `hg_run::let_go_committed`).
 fn filter_tip_retained(
   state: &mut ShardState,
-  contents: &[slates_hg::filerev::FileContents],
+  mut contents: Vec<slates_hg::filerev::FileContents>,
   retain: &mut TipRetain,
 ) -> Vec<slates_hg::filerev::FileContents> {
   let (release, retained) = vcs_store::lent_state(state, |state| {
     let Some(content) = state.vcs_stores.content() else {
-      return (contents.to_vec(), 0u64);
+      return (contents, 0u64);
     };
     let mut kept = vec![false; contents.len()];
     let mut retained = 0u64;
@@ -6905,16 +7139,14 @@ fn filter_tip_retained(
         }
       }
     }
-    let release = contents
-      .iter()
-      .enumerate()
-      .filter(|(idx, entry)| {
-        !kept.get(*idx).copied().unwrap_or(false)
-          && !entry_shares_retained_window(content, entry, &retain.windows)
-      })
-      .map(|(_, entry)| entry.clone())
-      .collect();
-    (release, retained)
+    let mut idx = 0usize;
+    contents.retain(|entry| {
+      let current = idx;
+      idx = idx.saturating_add(1);
+      !kept.get(current).copied().unwrap_or(false)
+        && !entry_shares_retained_window(content, entry, &retain.windows)
+    });
+    (contents, retained)
   });
   if retained > 0 {
     state.count(HG_PUSH_TIP_FILES_RETAINED, retained);
@@ -7051,18 +7283,15 @@ async fn release_older_manifests_with_pool(
 /// settling deferred arena frees via `hg_run::settle_deferred_if_due` whenever held frees reach one disk segment.
 async fn segment_let_go(
   run: &mut super::hg_run::Run,
-  contents: &[slates_hg::filerev::FileContents],
+  contents: Vec<slates_hg::filerev::FileContents>,
   kept: u64,
   retain: Option<&mut TipRetain>,
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
-  let filtered = match retain {
-    Some(retain) => Some(crate::state::with_state(|state| {
-      filter_tip_retained(state, contents, retain)
-    })?),
-    None => None,
+  let to_release = match retain {
+    Some(retain) => crate::state::with_state(|state| filter_tip_retained(state, contents, retain))?,
+    None => contents,
   };
-  let to_release = filtered.as_deref().unwrap_or(contents);
   let mut freed = 0u64;
   let mut at = 0usize;
   while let Some(rest) = to_release.get(at..).filter(|rest| !rest.is_empty()) {
@@ -7322,6 +7551,18 @@ async fn merge_chunk_wave(
   stats: &mut ChunkStats,
   budget: u64,
 ) -> Option<()> {
+  let (extra_bytes, extra_places) = done.iter().fold((0usize, 0usize), |(bytes, places), item| {
+    if let Ok(part) = item {
+      (
+        bytes.saturating_add(part.payload.len()),
+        places.saturating_add(part.places.len()),
+      )
+    } else {
+      (bytes, places)
+    }
+  });
+  out.0.reserve(extra_bytes);
+  out.1.reserve(extra_places);
   let mut copied_turn = 0u64;
   for item in done {
     let part = item.ok()?;

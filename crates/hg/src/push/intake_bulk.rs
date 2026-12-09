@@ -19,28 +19,21 @@ use super::super::super::commit::{PrehashedBytes, put_prehashed_content};
 use super::super::super::held::IndexHeld;
 use super::super::super::verify::{Held, LogOf, Unverified, audit};
 use super::super::{
-  CHANGELOG_PATH, Intake, KeptText, MANIFEST_PATH, Refused, Stage, Taker, log_of,
+  AwaitedSet, CHANGELOG_PATH, Intake, KeptText, MANIFEST_PATH, Refused, Stage, Taker, log_of,
   written_entries_parts,
 };
 use super::{
   BatchDone, BatchWork, ChangelogDone, FileGroupDone, FileGroupRevDone, FileRevDone,
-  LinearBatchCursor, MIN_BATCH_ITEMS, NextBatchCursor, RevMeta, make_linear_cursor,
-  resolve_base_identity, rev_meta, whole_place,
+  LinearBatchCursor, RevMeta, resolve_base_identity,
 };
 use crate::changegroup::Revision;
-use crate::framing::Source;
 use crate::index::{BulkIndexBatch, Log, NONE, NewChangeset, NewRevision, Stored};
 use crate::read::to_u64;
 use crate::{Admission, NULL_NODE, Node, delta, manifest, node};
 
-/// Derived: SplinterDB target fanout (`8`, `engine-structure.md §4`), sizing each manifest
-/// sub-chain's unpacked text budget to one disk segment (`store.window() * 8 = 2 MiB`) so anchor
-/// cloning stays a small fraction of unpacked bytes while feeding all compute workers cleanly (R3).
-const MANIFEST_SUBCHAIN_FANOUT: u64 = 8;
-
 /// Derived: minimum sub-chains targeted per compute worker inside one manifest batch (`2`,
 /// matching double-buffered worker credits so LPT scheduling avoids tail stragglers; R3).
-const SUBCHAINS_PER_WORKER: usize = 2;
+pub(super) const SUBCHAINS_PER_WORKER: usize = 2;
 
 /// One revision specification inside a [`ManifestChainWork`] sub-chain.
 pub(super) struct ManifestChainSpec {
@@ -61,6 +54,7 @@ pub(super) struct ManifestChainSpec {
 pub struct ManifestChainWork {
   anchor: Option<(Node, Vec<u8>)>,
   first_base: Option<(Node, Vec<u8>)>,
+  preencoded_first_delta: Option<Vec<u8>>,
   specs: Vec<ManifestChainSpec>,
   starting_chain: Option<u64>,
   window: usize,
@@ -68,9 +62,47 @@ pub struct ManifestChainWork {
 }
 
 impl ManifestChainWork {
+  /// Constructs one self-contained [`ManifestChainWork`] from anchor materialization.
+  pub(super) fn from_composed(
+    anchor: Option<(Node, Vec<u8>)>,
+    first_base: Option<(Node, Vec<u8>)>,
+    preencoded_first_delta: Option<Vec<u8>>,
+    specs: Vec<ManifestChainSpec>,
+    starting_chain: Option<u64>,
+    window: usize,
+    total_weight: u64,
+  ) -> Self {
+    Self {
+      anchor,
+      first_base,
+      preencoded_first_delta,
+      specs,
+      starting_chain,
+      window,
+      total_weight,
+    }
+  }
+
   /// Estimated byte cost across all revisions in this sub-chain for LPT load balancing.
   pub(super) fn weight(&self) -> u64 {
     self.total_weight.max(1)
+  }
+
+  /// Number of manifests in this sub-chain.
+  pub(super) fn spec_len(&self) -> usize {
+    self.specs.len()
+  }
+
+  /// Iterator over manifest nodes in this sub-chain in exact revision order.
+  pub(super) fn spec_nodes(&self) -> impl Iterator<Item = Node> + '_ {
+    self.specs.iter().map(|spec| spec.meta.node)
+  }
+
+  /// Marks the final manifest in this sub-chain to retain its reconstructed text for the next batch.
+  pub(super) fn mark_last_keep_text(&mut self) {
+    if let Some(last) = self.specs.last_mut() {
+      last.keep_text = true;
+    }
   }
 }
 
@@ -99,7 +131,7 @@ pub struct ManifestChainDone {
 }
 
 /// Derived: per-item heap struct overhead for one manifest sub-chain specification and result.
-fn manifest_chain_spec_overhead() -> u64 {
+pub(super) fn manifest_chain_spec_overhead() -> u64 {
   to_u64(
     core::mem::size_of::<ManifestChainSpec>()
       .saturating_add(core::mem::size_of::<ManifestChainItemDone>()),
@@ -107,7 +139,7 @@ fn manifest_chain_spec_overhead() -> u64 {
 }
 
 /// Derived: per-sub-chain container struct overhead.
-fn manifest_chain_box_overhead() -> u64 {
+pub(super) fn manifest_chain_box_overhead() -> u64 {
   to_u64(
     core::mem::size_of::<BatchWork>()
       .saturating_add(core::mem::size_of::<ManifestChainWork>())
@@ -122,10 +154,16 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
   let mut items = Vec::with_capacity(work.specs.len());
   let mut prev = work.anchor;
   let mut first_base = work.first_base;
+  let mut preencoded_first = work.preencoded_first_delta;
   let mut next_buf = Vec::new();
   let mut chain = work.starting_chain;
   for (idx, spec) in work.specs.into_iter().enumerate() {
     let base_owned = if idx == 0 { first_base.take() } else { None };
+    let preencoded = if idx == 0 {
+      preencoded_first.take()
+    } else {
+      None
+    };
     let base_slice = resolve_chain_base(spec.meta.base, base_owned.as_ref(), prev.as_ref());
     let Some(base_slice) = base_slice else {
       return chain_fault(items, unknown_manifest_base(spec.meta));
@@ -139,7 +177,13 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       };
       return chain_fault(items, err.into());
     }
-    let item = match verify_chain_item(spec, &next_buf, prev.as_ref(), &mut chain, work.window) {
+    let item = match verify_chain_item(
+      spec,
+      &next_buf,
+      prev.as_ref(),
+      preencoded,
+      (&mut chain, work.window),
+    ) {
       Ok(item) => item,
       Err(fault) => return chain_fault(items, fault),
     };
@@ -196,8 +240,8 @@ fn verify_chain_item(
   spec: ManifestChainSpec,
   text: &[u8],
   prev: Option<&(Node, Vec<u8>)>,
-  chain: &mut Option<u64>,
-  window: usize,
+  preencoded: Option<Vec<u8>>,
+  (chain, window): (&mut Option<u64>, usize),
 ) -> Result<ManifestChainItemDone, Refused> {
   node::check(&spec.meta.node, &spec.meta.p1, &spec.meta.p2, text).map_err(|fault| {
     Unverified::Node {
@@ -227,7 +271,7 @@ fn verify_chain_item(
   let text_identity = *blake3::hash(text).as_bytes();
   let text_len = text.len();
   let (delta_base, hashed_delta) =
-    encode_chain_delta(spec.meta.base, spec.delta, prev, text, window);
+    encode_chain_delta(spec.meta.base, spec.delta, prev, (text, preencoded), window);
   let (hashed_text, kept_text) =
     retain_chain_text(text, hashed_delta.as_ref(), chain, (spec.keep_text, window));
   Ok(ManifestChainItemDone {
@@ -248,12 +292,13 @@ fn verify_chain_item(
 }
 
 /// Computes and hashes the stored manifest delta against `prev` (reusing the verified incoming
-/// delta when `incoming_base == prev.node`, or running `delta::encode_lines` otherwise).
+/// delta when `incoming_base == prev.node`, a pre-encoded branch-switch delta when supplied, or
+/// running `delta::encode_lines` otherwise).
 fn encode_chain_delta(
   incoming_base: Node,
   incoming_delta: Vec<u8>,
   prev: Option<&(Node, Vec<u8>)>,
-  text: &[u8],
+  (text, preencoded): (&[u8], Option<Vec<u8>>),
   window: usize,
 ) -> (Node, Option<PrehashedBytes>) {
   let Some((prev_node, prev_text)) = prev else {
@@ -263,6 +308,12 @@ fn encode_chain_delta(
     return (
       incoming_base,
       Some(PrehashedBytes::hash_for_store(incoming_delta, window)),
+    );
+  }
+  if let Some(encoded) = preencoded {
+    return (
+      *prev_node,
+      Some(PrehashedBytes::hash_for_store(encoded, window)),
     );
   }
   let mut encoded = Vec::new();
@@ -308,144 +359,15 @@ fn retain_chain_text(
   (None, Some(text.to_vec()))
 }
 
-/// Mutable state held across sub-chains while preparing one manifest batch in L2-hot reusable
-/// buffers (zero per-manifest full-text heap allocation).
-struct ManifestBatchPrep {
-  prev_node: Option<Node>,
-  cur_text: Vec<u8>,
-  next_text: Vec<u8>,
-  cur_chain: Option<u64>,
-  batch_seen: BTreeSet<Node>,
-  batch_bases: BTreeMap<Node, Vec<u8>>,
-  bases_bytes: u64,
-  chains: Vec<ManifestChainWork>,
-  total_bytes: u64,
-  total_revs: usize,
-  at: usize,
-}
-
-impl ManifestBatchPrep {
-  /// Initializes reusable L2 buffers and exact starting chain length from `initial_prev` / `extra`.
-  fn new(start: usize, initial_prev: Option<(Node, Vec<u8>)>, cur_chain: Option<u64>) -> Self {
-    let (prev_node, cur_text) = match initial_prev {
-      Some((node, text)) => (Some(node), text),
-      None => (None, Vec::new()),
-    };
-    Self {
-      prev_node,
-      cur_text,
-      next_text: Vec::new(),
-      cur_chain,
-      batch_seen: BTreeSet::new(),
-      batch_bases: BTreeMap::new(),
-      bases_bytes: 0,
-      chains: Vec::new(),
-      total_bytes: 0,
-      total_revs: 0,
-      at: start,
-    }
-  }
-}
-
 /// Resolved delta base for one manifest during sub-chain preparation.
-struct PrepManifestBase<'a> {
-  bytes: Cow<'a, [u8]>,
-  identity: Option<[u8; 32]>,
-  rebuilt: bool,
-  matches_prev: bool,
-}
-
-impl Intake {
-  /// Prepares an anchor-based [`ManifestChainWork`] batch using two L2-hot reusable text buffers
-  /// on the owner shard, packing up to `max_bytes` of anchor + delta memory across `>= 2 * workers`
-  /// sub-chains for parallel verification.
-  pub(super) fn prepare_manifest_chains_batch<S: Source + ?Sized>(
-    &self,
-    payload: &S,
-    store: &ContentStore,
-    admission: &Admission,
-    (start, extra): (usize, Option<&LinearBatchCursor>),
-    (max_bytes, max_item_bytes, max_items, workers): (u64, u64, usize, usize),
-  ) -> Option<(Vec<BatchWork>, Option<NextBatchCursor>)> {
-    let (initial_prev, initial_chain) = self.initial_manifest_prep_state(store, extra)?;
-    let mut prep = ManifestBatchPrep::new(start, initial_prev, initial_chain);
-    let remaining = self.frame.0.manifests.len().saturating_sub(start);
-    let max_per_chain = remaining
-      .checked_div(workers.max(1).saturating_mul(SUBCHAINS_PER_WORKER))
-      .unwrap_or(1)
-      .max(1);
-    let subchain_unpacked_cap = to_u64(store.window()).saturating_mul(MANIFEST_SUBCHAIN_FANOUT);
-    while prep.total_revs < max_items {
-      let Some(chain) = self.build_one_manifest_chain(
-        payload,
-        store,
-        admission,
-        extra,
-        &mut prep,
-        (
-          max_bytes,
-          max_item_bytes,
-          max_items,
-          max_per_chain,
-          subchain_unpacked_cap,
-        ),
-      ) else {
-        break;
-      };
-      prep.chains.push(chain);
-    }
-    if prep.total_revs < MIN_BATCH_ITEMS {
-      return None;
-    }
-    if let Some(last_chain) = prep.chains.last_mut()
-      && let Some(last_spec) = last_chain.specs.last_mut()
-    {
-      last_spec.keep_text = true;
-    }
-    let last = prep.prev_node.map(|node| (node, prep.cur_text));
-    let mut dummy_idx = BTreeMap::new();
-    for (idx, node) in prep.batch_seen.into_iter().enumerate() {
-      dummy_idx.insert(node, idx);
-    }
-    let next_cursor = make_linear_cursor(
-      prep.at,
-      self.frame.0.manifests.len(),
-      last,
-      prep.batch_bases,
-      &dummy_idx,
-    )
-    .map(|mut cursor| {
-      cursor.ending_chain = prep.cur_chain;
-      NextBatchCursor::Manifests(cursor)
-    });
-    let work = prep
-      .chains
-      .into_iter()
-      .map(|chain| BatchWork::Manifest(Box::new(chain)))
-      .collect();
-    Some((work, next_cursor))
-  }
+pub(super) struct PrepManifestBase<'a> {
+  pub(super) bytes: Cow<'a, [u8]>,
+  pub(super) identity: Option<[u8; 32]>,
+  pub(super) rebuilt: bool,
 }
 
 /// Opening `(prev_node_and_text, exact_chain)` state resolved before preparing a manifest batch.
-type InitialManifestPrep = (Option<(Node, Vec<u8>)>, Option<u64>);
-
-/// Read-only view over [`ManifestBatchPrep`] base lookup tables passed to
-/// [`Intake::lookup_prep_manifest_base`].
-struct PrepBaseView<'a> {
-  prev_node: Option<Node>,
-  cur_text: &'a [u8],
-  batch_bases: &'a BTreeMap<Node, Vec<u8>>,
-  batch_seen: &'a BTreeSet<Node>,
-}
-
-/// Base metadata for one manifest sub-chain step recorded into [`ManifestChainAcc`].
-struct ChainStepBase {
-  base_owned: Option<(Node, Vec<u8>)>,
-  base_identity: Option<[u8; 32]>,
-  base_rebuilt: bool,
-  base_matches_prev: bool,
-}
+pub(super) type InitialManifestPrep = (Option<(Node, Vec<u8>)>, Option<u64>);
 
 /// Result of storing one verified manifest's delta or whole text into `ContentStore`.
 struct StoredManifestPut {
@@ -458,7 +380,7 @@ struct StoredManifestPut {
 
 impl Intake {
   /// Resolves the opening `(prev_node, prev_text)` and exact `manifest_chain` before `start`.
-  fn initial_manifest_prep_state(
+  pub(super) fn initial_manifest_prep_state(
     &self,
     store: &ContentStore,
     extra: Option<&LinearBatchCursor>,
@@ -483,7 +405,7 @@ impl Intake {
   }
 
   /// Checks eligibility for one manifest revision during sub-chain preparation.
-  fn can_batch_manifest(
+  pub(super) fn can_batch_manifest(
     &self,
     revision: &Revision<'_>,
     seen: &BTreeSet<Node>,
@@ -510,52 +432,8 @@ impl Intake {
     })
   }
 
-  /// Resolves `revision.base` against `prep`'s read-only fields, `extra`, `self.taker`, or
-  /// `self.taker.fork`.
-  fn lookup_prep_manifest_base<'a>(
-    &'a self,
-    revision: &Revision<'_>,
-    view: PrepBaseView<'a>,
-    extra: Option<&'a LinearBatchCursor>,
-    store: &'a ContentStore,
-  ) -> Option<PrepManifestBase<'a>> {
-    if revision.base == NULL_NODE {
-      return Some(PrepManifestBase {
-        bytes: Cow::Borrowed(&[]),
-        identity: None,
-        rebuilt: false,
-        matches_prev: false,
-      });
-    }
-    if view.prev_node == Some(revision.base) {
-      let id = self
-        .taker
-        .last_identity
-        .filter(|(n, _)| *n == revision.base && extra.is_none() && view.batch_seen.is_empty())
-        .map(|(_, id)| id);
-      return Some(PrepManifestBase {
-        bytes: Cow::Borrowed(view.cur_text),
-        identity: id,
-        rebuilt: false,
-        matches_prev: true,
-      });
-    }
-    if let Some(bytes) = view.batch_bases.get(&revision.base) {
-      return Some(PrepManifestBase {
-        bytes: Cow::Borrowed(bytes.as_slice()),
-        identity: None,
-        rebuilt: false,
-        matches_prev: false,
-      });
-    }
-    if view.batch_seen.contains(&revision.base) {
-      return None;
-    }
-    self.lookup_external_manifest_base(revision.base, extra, store)
-  }
-
   /// Resolves a manifest delta base from `extra`, `self.taker.last`, `self.taker.cache`, or `fork`.
-  fn lookup_external_manifest_base<'a>(
+  pub(super) fn lookup_external_manifest_base<'a>(
     &'a self,
     base: Node,
     extra: Option<&'a LinearBatchCursor>,
@@ -567,7 +445,6 @@ impl Intake {
           bytes: Cow::Borrowed(prev.last.1.as_slice()),
           identity: None,
           rebuilt: false,
-          matches_prev: false,
         });
       }
       if let Some(bytes) = prev.bases.get(&base) {
@@ -575,7 +452,6 @@ impl Intake {
           bytes: Cow::Borrowed(bytes.as_slice()),
           identity: None,
           rebuilt: false,
-          matches_prev: false,
         });
       }
       if prev.seen.contains(&base) {
@@ -595,7 +471,6 @@ impl Intake {
         bytes: Cow::Borrowed(text.as_slice()),
         identity: Some(id),
         rebuilt: false,
-        matches_prev: false,
       });
     }
     if let Some(text) = self.taker.cache.held.get(&base) {
@@ -608,7 +483,6 @@ impl Intake {
         bytes: Cow::Borrowed(text.as_slice()),
         identity: Some(id),
         rebuilt: false,
-        matches_prev: false,
       });
     }
     let held = IndexHeld::new(&self.taker.fork, store);
@@ -618,269 +492,14 @@ impl Intake {
       bytes: Cow::Owned(owned),
       identity: Some(id),
       rebuilt: true,
-      matches_prev: false,
     })
   }
-
-  /// Packs one contiguous [`ManifestChainWork`] starting at `prep.at`.
-  fn build_one_manifest_chain<S: Source + ?Sized>(
-    &self,
-    payload: &S,
-    store: &ContentStore,
-    admission: &Admission,
-    extra: Option<&LinearBatchCursor>,
-    prep: &mut ManifestBatchPrep,
-    limits: (u64, u64, usize, usize, u64),
-  ) -> Option<ManifestChainWork> {
-    let (max_bytes, max_item_bytes, max_items, max_per_chain, unpacked_cap) = limits;
-    let mut acc = ManifestChainAcc::new(prep.cur_chain);
-    while acc.specs.len() < max_per_chain && prep.total_revs < max_items {
-      let step_ok = self.try_push_manifest_chain_step(
-        (payload, store, admission),
-        extra,
-        prep,
-        &mut acc,
-        (max_bytes, max_item_bytes),
-      );
-      if !step_ok || acc.unpacked >= unpacked_cap {
-        break;
-      }
-    }
-    if acc.specs.is_empty() {
-      return None;
-    }
-    prep.total_bytes = prep.total_bytes.saturating_add(acc.mem);
-    Some(ManifestChainWork {
-      anchor: acc.anchor,
-      first_base: acc.first_base,
-      specs: acc.specs,
-      starting_chain: acc.starting_chain,
-      window: store.window(),
-      total_weight: acc.weight,
-    })
-  }
-
-  /// Attempts to append the next manifest at `prep.at` onto `acc`, returning `false` when the
-  /// sub-chain or batch must stop before this revision.
-  fn try_push_manifest_chain_step<S: Source + ?Sized>(
-    &self,
-    (payload, store, admission): (&S, &ContentStore, &Admission),
-    extra: Option<&LinearBatchCursor>,
-    prep: &mut ManifestBatchPrep,
-    acc: &mut ManifestChainAcc,
-    (max_bytes, max_item_bytes): (u64, u64),
-  ) -> bool {
-    let Ok(Some((revision, place))) = self.frame.placed(payload, &self.frame.0.manifests, prep.at)
-    else {
-      return false;
-    };
-    if !self.can_batch_manifest(&revision, &prep.batch_seen, extra, store) {
-      return false;
-    }
-    let is_branch_switch = revision.base != NULL_NODE && prep.prev_node != Some(revision.base);
-    if !acc.specs.is_empty() && is_branch_switch {
-      return false;
-    }
-    let Some(base) = self.lookup_prep_manifest_base(
-      &revision,
-      PrepBaseView {
-        prev_node: prep.prev_node,
-        cur_text: prep.cur_text.as_slice(),
-        batch_bases: &prep.batch_bases,
-        batch_seen: &prep.batch_seen,
-      },
-      extra,
-      store,
-    ) else {
-      return false;
-    };
-    let (base_identity, base_rebuilt, base_matches_prev) =
-      (base.identity, base.rebuilt, base.matches_prev);
-    let base_owned = (acc.specs.is_empty() && is_branch_switch)
-      .then(|| (revision.base, base.bytes.as_ref().to_vec()));
-    let mut trial = *admission;
-    let applied = delta::apply_into(
-      base.bytes.as_ref(),
-      revision.data,
-      &mut prep.next_text,
-      &mut trial,
-    );
-    drop(base);
-    if applied.is_err() {
-      return false;
-    }
-    let text_u64 = to_u64(prep.next_text.len());
-    let Some(place) = whole_place(revision.base, revision.data, place) else {
-      return false;
-    };
-    if text_u64 > max_item_bytes {
-      return false;
-    }
-    let based_later = self.frame.based_later(&self.frame.0.manifests, prep.at);
-    let added_mem = step_chain_memory(
-      acc.specs.is_empty(),
-      prep.prev_node.is_some(),
-      (
-        prep.cur_text.len(),
-        base_owned.as_ref().map_or(0, |(_, b)| b.len()),
-      ),
-      (
-        text_u64,
-        revision.data.len(),
-        based_later,
-        prep.cur_chain.is_none(),
-      ),
-    );
-    let non_empty = !prep.chains.is_empty() || !acc.specs.is_empty();
-    if non_empty
-      && prep
-        .total_bytes
-        .saturating_add(acc.mem)
-        .saturating_add(added_mem)
-        > max_bytes
-    {
-      return false;
-    }
-    acc.record_step(
-      prep,
-      (&revision, place, text_u64, based_later),
-      ChainStepBase {
-        base_owned,
-        base_identity,
-        base_rebuilt,
-        base_matches_prev,
-      },
-      (
-        added_mem,
-        self.frame.last_on_base(&self.frame.0.manifests, prep.at),
-        admission.left(),
-        max_bytes,
-      ),
-    );
-    true
-  }
-}
-
-/// Accumulator for building one [`ManifestChainWork`] sub-chain inside [`Intake::build_one_manifest_chain`].
-struct ManifestChainAcc {
-  specs: Vec<ManifestChainSpec>,
-  anchor: Option<(Node, Vec<u8>)>,
-  first_base: Option<(Node, Vec<u8>)>,
-  starting_chain: Option<u64>,
-  mem: u64,
-  unpacked: u64,
-  weight: u64,
-}
-
-impl ManifestChainAcc {
-  fn new(starting_chain: Option<u64>) -> Self {
-    Self {
-      specs: Vec::new(),
-      anchor: None,
-      first_base: None,
-      starting_chain,
-      mem: 0,
-      unpacked: 0,
-      weight: 0,
-    }
-  }
-
-  /// Commits one accepted revision into `self` and advances `prep`'s L2 text buffers.
-  fn record_step(
-    &mut self,
-    prep: &mut ManifestBatchPrep,
-    (revision, place, text_u64, based_later): (&Revision<'_>, Range<u64>, u64, bool),
-    step_base: ChainStepBase,
-    (added_mem, last_on_base, room_left, max_bytes): (u64, bool, u64, u64),
-  ) {
-    let ChainStepBase {
-      base_owned,
-      base_identity,
-      base_rebuilt,
-      base_matches_prev,
-    } = step_base;
-    if self.specs.is_empty() {
-      self.anchor = prep.prev_node.map(|node| (node, prep.cur_text.clone()));
-      self.first_base = base_owned;
-    }
-    let encode_weight = if !base_matches_prev && prep.prev_node.is_some() {
-      to_u64(prep.cur_text.len()).saturating_add(text_u64)
-    } else {
-      0
-    };
-    self.weight = self
-      .weight
-      .saturating_add(text_u64)
-      .saturating_add(to_u64(revision.data.len()))
-      .saturating_add(encode_weight);
-    prep.cur_chain = advance_prep_chain(
-      prep.cur_chain,
-      base_matches_prev,
-      prep.prev_node.is_some(),
-      to_u64(revision.data.len()),
-      text_u64,
-    );
-    core::mem::swap(&mut prep.cur_text, &mut prep.next_text);
-    prep.prev_node = Some(revision.node);
-    prep.batch_seen.insert(revision.node);
-    if based_later && prep.bases_bytes.saturating_add(text_u64) <= max_bytes {
-      prep.bases_bytes = prep.bases_bytes.saturating_add(text_u64);
-      prep
-        .batch_bases
-        .insert(revision.node, prep.cur_text.clone());
-    }
-    self.specs.push(ManifestChainSpec {
-      meta: rev_meta(revision),
-      place,
-      delta: revision.data.to_vec(),
-      is_full_text: revision.is_full_text(),
-      base_identity,
-      based_later,
-      last_on_base,
-      base_rebuilt,
-      keep_text: based_later,
-      room_left,
-    });
-    self.mem = self.mem.saturating_add(added_mem);
-    self.unpacked = self.unpacked.saturating_add(text_u64);
-    prep.total_revs = prep.total_revs.saturating_add(1);
-    prep.at = prep.at.saturating_add(1);
-  }
-}
-
-/// Computes the incremental memory footprint charged to `max_bytes` for adding one revision to a
-/// [`ManifestChainWork`] sub-chain (anchor + working buffer once per sub-chain, plus delta +
-/// selective full-text retention only when needed).
-fn step_chain_memory(
-  first_in_chain: bool,
-  has_prev: bool,
-  (prev_len, extra_base_len): (usize, usize),
-  (text_len, delta_len, based_later, unknown_chain): (u64, usize, bool, bool),
-) -> u64 {
-  let opener = if first_in_chain {
-    let anchor_bytes = if has_prev { to_u64(prev_len) } else { 0 };
-    manifest_chain_box_overhead()
-      .saturating_add(anchor_bytes)
-      .saturating_add(to_u64(extra_base_len))
-      .saturating_add(text_len)
-  } else {
-    0
-  };
-  let retained = if based_later || unknown_chain {
-    text_len
-  } else {
-    0
-  };
-  opener
-    .saturating_add(to_u64(delta_len))
-    .saturating_add(retained)
-    .saturating_add(manifest_chain_spec_overhead())
 }
 
 /// Advances the tracked `manifest_chain` length during preparation when exact (`Some`), or clears
 /// it to `None` after a branch-switch manifest whose `delta::encode_lines` size is computed on the
 /// worker.
-fn advance_prep_chain(
+pub(super) fn advance_prep_chain(
   current: Option<u64>,
   base_matches_prev: bool,
   has_prev: bool,
@@ -926,7 +545,6 @@ enum PendingApply {
     base: Option<[u8; 32]>,
     content_id: ContentId,
     stored_bytes: u64,
-    awaited: Vec<(Vec<u8>, Node)>,
     logged: Option<(LogOf, u32)>,
     based_later: bool,
     last_on_base: bool,
@@ -967,7 +585,7 @@ struct BulkApplyState {
   admission: Admission,
   batch_identities: BTreeMap<Node, [u8; 32]>,
   staged_revs: HashMap<Node, u32>,
-  staged_awaited: BTreeSet<(Vec<u8>, Node)>,
+  staged_awaited: AwaitedSet,
   staged_known_cl: HashSet<Node>,
   staged_known_mf: HashSet<Node>,
   next_rev: Option<u32>,
@@ -986,7 +604,7 @@ impl BulkApplyState {
       admission,
       batch_identities: BTreeMap::new(),
       staged_revs: HashMap::new(),
-      staged_awaited: BTreeSet::new(),
+      staged_awaited: AwaitedSet::default(),
       staged_known_cl: HashSet::new(),
       staged_known_mf: HashSet::new(),
       next_rev: taker.next_rev,
@@ -1054,7 +672,7 @@ impl Taker {
     let mut state = BulkApplyState::new(self, *admission);
     let mut deferred_err: Option<Refused> = None;
     let mut stop_resume: Option<(usize, super::FileGroupResume)> = None;
-    for (idx, item) in done.into_iter().enumerate() {
+    for item in done {
       let is_last_batch_item = false;
       let res = match item {
         BatchDone::Changelog(res) => match *res {
@@ -1084,18 +702,20 @@ impl Taker {
           }
           Err(err) => Err(err),
         },
-        BatchDone::FileRev(res) => match *res {
-          Ok(item) => self.stage_file_rev(&mut state, store, item),
-          Err(err) => {
-            deferred_err = Some(err);
+        BatchDone::FileRevChain(chain) => match self.stage_filerev_chain(&mut state, store, *chain)
+        {
+          Ok(None) => Ok(()),
+          Ok(Some(fault)) => {
+            deferred_err = Some(fault);
             break;
           }
+          Err(err) => Err(err),
         },
       };
       if let Err(err) = res {
-        // PastAdmission on item `k > 0` commits `0..k` first (matching serial `apply_batch`),
-        // whereas store/content refusals abort cleanly leaving `self` unchanged.
-        if err.past_admission().is_some() && idx > 0 {
+        // PastAdmission after staging >= 1 revision commits the already-staged prefix first
+        // (matching serial `apply_batch`), whereas store/content refusals abort cleanly.
+        if err.past_admission().is_some() && !state.notes.is_empty() {
           deferred_err = Some(err);
           break;
         }
@@ -1128,6 +748,7 @@ impl Taker {
       notes,
       admission: next_admission,
       batch_identities,
+      staged_awaited,
       last_changelog_text,
       ..
     } = state;
@@ -1139,6 +760,7 @@ impl Taker {
       self.intaken.sorted_run_hg_rows = self.intaken.sorted_run_hg_rows.saturating_add(streamed);
     }
     *admission = next_admission;
+    self.awaited.merge_from(staged_awaited);
     for note in notes {
       self.apply_pending_note(note, admission.left());
     }
@@ -1209,7 +831,6 @@ impl Taker {
         base,
         content_id,
         stored_bytes,
-        awaited,
         logged,
         based_later,
         last_on_base,
@@ -1217,7 +838,6 @@ impl Taker {
         text,
       } => {
         self.next_rev = Some(rev.saturating_add(1));
-        self.awaited.extend(awaited);
         self.note_logged(logged);
         self.brought.insert(meta.node, rev);
         self.known_manifests.insert(meta.node);
@@ -1271,6 +891,7 @@ impl Taker {
         self.note_logged(logged);
         self.brought.insert(meta.node, rev);
         self.positions.insert(meta.node, at);
+        self.awaited.remove(&path, &meta.node);
         self.note_kept_counts(text_len, base_rebuilt);
         let kept_one = super::super::super::commit::KeptOne {
           rev,
@@ -1560,9 +1181,7 @@ impl Taker {
     state.logged = true;
     state.staged_revs.insert(item.meta.node, rev);
     state.staged_known_mf.insert(item.meta.node);
-    for entry in &awaited {
-      state.staged_awaited.insert(entry.clone());
-    }
+    state.staged_awaited.extend_pairs(awaited);
     state
       .batch_identities
       .insert(item.meta.node, item.text_identity);
@@ -1576,7 +1195,6 @@ impl Taker {
       base,
       content_id,
       stored_bytes,
-      awaited,
       logged,
       based_later: item.based_later,
       last_on_base: item.last_on_base,
@@ -1653,7 +1271,7 @@ impl Taker {
   fn filter_awaited_bulk(
     &self,
     written: Vec<(Vec<u8>, Node)>,
-    staged_awaited: &BTreeSet<(Vec<u8>, Node)>,
+    staged_awaited: &AwaitedSet,
     (store, admission): (&ContentStore, &mut Admission),
   ) -> Result<Vec<(Vec<u8>, Node)>, Refused> {
     let mut working = *admission;
@@ -1663,22 +1281,15 @@ impl Taker {
     for (path, node) in written {
       let held =
         !self.repo_empty_at_start && self.fork.rev(store, Log::File(&path), &node).is_some();
-      let key = (path, node);
-      if held || self.awaited.contains(&key) || staged_awaited.contains(&key) {
+      if held || self.awaited.contains(&path, &node) || staged_awaited.contains(&path, &node) {
         continue;
       }
       if to_u64(existing.saturating_add(awaited.len())) >= self.bringing {
-        return Err(
-          Unverified::MissingFile {
-            path: key.0,
-            node: key.1,
-          }
-          .into(),
-        );
+        return Err(Unverified::MissingFile { path, node }.into());
       }
       admission.charge_items::<(Vec<u8>, Node)>(1)?;
-      admission.charge(to_u64(key.0.len()))?;
-      awaited.push(key);
+      admission.charge(to_u64(path.len()))?;
+      awaited.push((path, node));
     }
     Ok(awaited)
   }
@@ -1813,6 +1424,20 @@ impl Taker {
       is_last_in_group: false,
     });
     Ok(())
+  }
+
+  /// Stages every verified file revision inside `chain`, returning `Ok(Some(fault))` if the
+  /// sub-chain stopped at a refusal after staging all valid preceding revisions.
+  fn stage_filerev_chain(
+    &self,
+    state: &mut BulkApplyState,
+    store: &mut ContentStore,
+    chain: super::compose_plan::FileRevChainDone,
+  ) -> Result<Option<Refused>, Refused> {
+    for item in chain.items {
+      self.stage_file_rev(state, store, item)?;
+    }
+    Ok(chain.fault)
   }
 
   /// Stages one verified [`FileRevDone`] into `state`.

@@ -58,6 +58,7 @@ pub mod check;
 pub mod chunked;
 pub mod classify;
 pub mod commit;
+pub mod compose;
 pub mod held;
 pub mod intake;
 pub mod made;

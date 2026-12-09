@@ -62,7 +62,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use slates_db::catalog::RepositoryId;
 use slates_hg::filerev::FileContents;
 use slates_hg::import::record;
-use slates_hg::push::intake::{KeptText, PushSegment};
+use slates_hg::push::intake::KeptText;
+#[cfg(test)]
+use slates_hg::push::intake::PushSegment;
 use slates_store::log::{Header, SectionKind, Tool};
 use slates_store::owner::{Part, StoreHandle};
 use slates_vcs::{ContentId, ContentStore, Form, LetGoRefused};
@@ -1700,6 +1702,7 @@ fn unpin_sections(
 /// away windows from identical earlier landed sections) and pins its windows via `pin_unlanded` so
 /// concurrent async `letting_go` from an earlier segment cannot evict its bytes before landing reads
 /// them.
+#[cfg(test)]
 fn put_held_section(state: &mut ShardState, bytes: &[u8]) -> Option<slates_vcs::ContentId> {
   let identity = crate::vcs_store::put_names_whole(state, bytes)?;
   let pinned = crate::vcs_store::lent_state(state, |state| {
@@ -1745,12 +1748,182 @@ pub(crate) fn give_back_sections(
   }
 }
 
+/// Pre-hashed segment section (`Record`, `Payload`, or `Texts`) computed on a `BulkPool` worker
+/// thread so shard 0 admits it into `ContentStore` without serial BLAKE3 hashing and then moves
+/// its exact `Vec<u8>` directly into `StoreHandle::land_buffered` with zero extra copies.
+pub(crate) enum PrehashedSection {
+  /// Single-window (or empty) section hashed once via [`slates_vcs::Hashed`].
+  Single(slates_vcs::Hashed<Vec<u8>>),
+  /// Multi-window section hashed once into whole + per-window identities via
+  /// [`slates_vcs::content::HashedWindows`].
+  Windows(slates_vcs::content::HashedWindows),
+}
+
+impl PrehashedSection {
+  /// Hashes `bytes` at `window` into a [`PrehashedSection`] (pure function safe on `BulkPool`).
+  pub(crate) fn hash_vec(bytes: Vec<u8>, window: usize) -> Self {
+    if window > 0 && bytes.len() > window {
+      if let Some(hw) = slates_vcs::content::HashedSubtree::of_aligned_span(0, bytes, window)
+        .and_then(|subtree| {
+          slates_vcs::content::HashedWindows::from_subtrees(vec![subtree], window)
+        })
+      {
+        return Self::Windows(hw);
+      }
+      // Unreachable for `window > 0 && bytes.len() > window`; `of_aligned_span` consumed `bytes`
+      // only if `Some`, which cannot reach here.
+      return Self::Single(slates_vcs::Hashed::of(Vec::new()));
+    }
+    Self::Single(slates_vcs::Hashed::of(bytes))
+  }
+
+  /// Plain BLAKE3 whole-object identity of this section.
+  pub(crate) fn identity(&self) -> slates_vcs::ContentId {
+    match self {
+      Self::Single(hashed) => hashed.identity(),
+      Self::Windows(hw) => hw.identity(),
+    }
+  }
+
+  /// Byte length of this section.
+  pub(crate) fn len(&self) -> u64 {
+    let len = match self {
+      Self::Single(hashed) => hashed.bytes().len(),
+      Self::Windows(hw) => hw.len(),
+    };
+    u64::try_from(len).unwrap_or(u64::MAX)
+  }
+
+  /// Unwraps the owned section bytes with zero copy.
+  pub(crate) fn into_bytes(self) -> Vec<u8> {
+    match self {
+      Self::Single(hashed) => hashed.into_bytes(),
+      Self::Windows(hw) => hw.into_bytes(),
+    }
+  }
+}
+
+/// Admits one [`PrehashedSection`] into `content` whole, skipping Shard 0 BLAKE3 when all windows
+/// stay resident and falling back to `put_object_whole` only if an identical window was previously
+/// evicted away.
+fn put_section_content_whole(
+  content: &mut slates_vcs::ContentStore,
+  section: &PrehashedSection,
+) -> Option<slates_vcs::ContentId> {
+  let id = match section {
+    PrehashedSection::Single(hashed) => content.put_object_hashed(hashed.as_ref()).ok()?,
+    PrehashedSection::Windows(hw) => content.put_object_hashed_windows(hw).ok()?,
+  };
+  if content.holds_whole(&id) {
+    return Some(id);
+  }
+  let _ = content.release(&id);
+  match section {
+    PrehashedSection::Single(hashed) => content.put_object_whole_hashed(hashed.as_ref()).ok(),
+    PrehashedSection::Windows(hw) => {
+      let bytes = hw.clone().into_bytes();
+      content.put_object_whole(&bytes).ok()
+    }
+  }
+}
+
+/// Puts one pre-hashed segment section whole into the origin content store and pins its windows via
+/// `pin_unlanded` without re-hashing on shard 0.
+fn put_held_section_prehashed(
+  state: &mut ShardState,
+  section: &PrehashedSection,
+) -> Option<slates_vcs::ContentId> {
+  let need = section.len();
+  crate::vcs_store::within_budget(state, need, |stores| {
+    let content = stores.content_mut()?;
+    let identity = put_section_content_whole(content, section)?;
+    if content.pin_unlanded(&identity).is_err() {
+      let _ = content.release(&identity);
+      return None;
+    }
+    Some(identity)
+  })
+}
+
+/// Allocates the next changeset sequence and builds a [`HeldSegment`] from three pinned sections.
+fn finish_held_segment(
+  state: &mut ShardState,
+  disk: StoreHandle,
+  repository: RepositoryId,
+  (record, payload, texts_held): (
+    (slates_vcs::ContentId, u64),
+    (slates_vcs::ContentId, u64),
+    (slates_vcs::ContentId, u64),
+  ),
+) -> Option<Result<HeldSegment, record::WriteRefused>> {
+  let Some(sequence) = state.vcs_stores.next_changeset(repository) else {
+    release_held_sections(state, [record.0, payload.0, texts_held.0]);
+    return None;
+  };
+  let header = Header {
+    tool: Tool::Mercurial,
+    repository: u128::from_be_bytes(repository.bytes),
+    sequence,
+    judged_over: sequence.saturating_sub(1),
+    grant: 0,
+    work: 0,
+    time_ns: slates_rt::futures::now_ns(),
+    sections: 0,
+  };
+  Some(Ok(HeldSegment {
+    disk,
+    header,
+    record,
+    payload,
+    texts: texts_held,
+    pinned: true,
+  }))
+}
+
+/// [`segment_held`] for pre-hashed `(record, payload, texts)` sections computed in parallel on
+/// `BulkPool`: admits all three into `ContentStore` without Shard 0 BLAKE3 and borrows the sections
+/// so the caller can move their owned `Vec<u8>` payloads straight into `StoreHandle::land_buffered`.
+pub(crate) fn segment_held_prehashed(
+  state: &mut ShardState,
+  repository: RepositoryId,
+  expected_texts: usize,
+  places_len: usize,
+  (record_sec, payload_sec, texts_sec): (&PrehashedSection, &PrehashedSection, &PrehashedSection),
+) -> Option<Result<HeldSegment, record::WriteRefused>> {
+  let disk = state.vcs_disk.clone()?;
+  if places_len != expected_texts {
+    return Some(Err(record::WriteRefused::Allocation));
+  }
+  let Some(record) = put_held_section_prehashed(state, record_sec) else {
+    return Some(Err(record::WriteRefused::Allocation));
+  };
+  let Some(payload) = put_held_section_prehashed(state, payload_sec) else {
+    release_held_sections(state, [record]);
+    return Some(Err(record::WriteRefused::Allocation));
+  };
+  let Some(texts_held) = put_held_section_prehashed(state, texts_sec) else {
+    release_held_sections(state, [record, payload]);
+    return Some(Err(record::WriteRefused::Allocation));
+  };
+  finish_held_segment(
+    state,
+    disk,
+    repository,
+    (
+      (record, record_sec.len()),
+      (payload, payload_sec.len()),
+      (texts_held, texts_sec.len()),
+    ),
+  )
+}
+
 /// `segment` of a push to `repository` held for its landing ([`HeldSegment`]): its `Record` `written` (by `hg_push`'s
 /// record turns over the intake's fork, a turn's steps at a time), its `Payload` its kept revisions' deltas as stock's
 /// revlog chunks (`chunks`, made a step at a time; goal 93, main's ruling (b)) and its `Texts` the index naming each
 /// revision held as a chunk there, each put whole in the content store, the buffers dropped here; its sequence the repository's
 /// next, its owner shard's to allocate (module docs). None where the node holds no store; refused where the chunks are
 /// not one a kept revision, or the content store refused a put.
+#[cfg(test)]
 pub(crate) fn segment_held(
   state: &mut ShardState,
   repository: RepositoryId,
@@ -1776,28 +1949,16 @@ pub(crate) fn segment_held(
     release_held_sections(state, [record, payload]);
     return Some(Err(record::WriteRefused::Allocation));
   };
-  let Some(sequence) = state.vcs_stores.next_changeset(repository) else {
-    release_held_sections(state, [record, payload, texts_held]);
-    return None;
-  };
-  let header = Header {
-    tool: Tool::Mercurial,
-    repository: u128::from_be_bytes(repository.bytes),
-    sequence,
-    judged_over: sequence.saturating_sub(1),
-    grant: 0,
-    work: 0,
-    time_ns: slates_rt::futures::now_ns(),
-    sections: 0,
-  };
-  Some(Ok(HeldSegment {
+  finish_held_segment(
+    state,
     disk,
-    header,
-    record: (record, length(&written)),
-    payload: (payload, length(&chunks)),
-    texts: (texts_held, length(&texts)),
-    pinned: true,
-  }))
+    repository,
+    (
+      (record, length(&written)),
+      (payload, length(&chunks)),
+      (texts_held, length(&texts)),
+    ),
+  )
 }
 
 /// Counter: a push's object (a segment's `Record` or `Payload`, or its run's segment list) homed in the region at

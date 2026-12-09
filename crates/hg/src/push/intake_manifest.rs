@@ -810,14 +810,16 @@ impl Taker {
     store: &ContentStore,
   ) -> Result<(), Refused> {
     audit(entry.path)?;
-    let path = entry.path.to_vec();
     let held = !self.repo_empty_at_start
       && self
         .fork
-        .rev(store, Log::File(&path), &entry.node)
+        .rev(store, Log::File(entry.path), &entry.node)
         .is_some();
-    let key = (path, entry.node);
-    if held || self.awaited.contains(&key) || awaited.contains(&key) {
+    if held || self.awaited.contains(entry.path, &entry.node) {
+      return Ok(());
+    }
+    let key = (entry.path.to_vec(), entry.node);
+    if awaited.contains(&key) {
       return Ok(());
     }
     if to_u64(self.awaited.len().saturating_add(awaited.len())) >= self.bringing {
