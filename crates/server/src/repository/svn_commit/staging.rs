@@ -285,14 +285,11 @@ async fn until_done(mut step: impl FnMut(&mut ShardState) -> bool) -> Option<()>
 /// tests whether the allocator handed pages back to the system during it (the test-only module `returned`). Release
 /// probe 18 read copy's prepare at 2.0 ms of wall on 47 µs of CPU; debug logs put it in steps where one free returned
 /// about 40 MB of pages (1.7-2.5 ms off the CPU; main's ruling of 2026-11-27 20:31). Whether the section is done.
-fn step_off_cpu_kept(
-  state: &mut ShardState,
-  step: &mut impl FnMut(&mut ShardState) -> bool,
-) -> bool {
+fn step_off_cpu_kept<R>(state: &mut ShardState, step: impl FnOnce(&mut ShardState) -> R) -> R {
   #[cfg(test)]
   let footprint = slates_machine::facts::Facts::footprint_now();
   let (began, cpu) = (slates_rt::futures::now_ns(), thread_cpu_ns());
-  let done = step(state);
+  let out = step(state);
   let wall = slates_rt::futures::now_ns().saturating_sub(began);
   let off = wall.saturating_sub(thread_cpu_ns().saturating_sub(cpu));
   if off
@@ -308,7 +305,13 @@ fn step_off_cpu_kept(
   }
   #[cfg(test)]
   returned::step(footprint, off);
-  done
+  out
+}
+
+/// Runs `step` on the shard state while updating [`LANDING_OFF_CPU_MOST_NS`] and test footprint
+/// accounting ([`step_off_cpu_kept`]).
+fn with_state_off_cpu<R>(step: impl FnOnce(&mut ShardState) -> R) -> Option<R> {
+  crate::state::with_state(|state| step_off_cpu_kept(state, step))
 }
 
 /// Whether the allocator handed pages back to the system during a landing's steps (main's order of 2026-11-27 20:19,
@@ -611,9 +614,22 @@ impl IncrementBuffer {
   /// counted as reusing it, or as having made one of its exact length (none kept, or the kept one too small, which goes
   /// to the reaper).
   pub(crate) fn began<T: KeptItem>(state: &mut ShardState, outgrown: Option<Vec<T>>, room: usize) {
+    let mut reaped = slates_merge::reaped::Reaped::default();
+    Self::began_into(state, outgrown, room, &mut reaped);
+    crate::reaper::reap(reaped);
+  }
+
+  /// [`Self::began`] collecting any `outgrown` buffer into a caller-managed `reaped` batch so one
+  /// wave submits a single reaper send instead of overflowing `queue_bound(shards)`.
+  fn began_into<T: KeptItem>(
+    state: &mut ShardState,
+    outgrown: Option<Vec<T>>,
+    room: usize,
+    reaped: &mut slates_merge::reaped::Reaped,
+  ) {
     match outgrown {
       Some(outgrown) => {
-        let_go(outgrown);
+        push_reaped(reaped, outgrown);
         state.count(T::MADE, 1);
       }
       None if room == 0 => state.count(T::MADE, 1),
@@ -623,11 +639,23 @@ impl IncrementBuffer {
 
   /// `buffer` given back emptied, its use ended: kept when it is larger than the buffer kept now, within the bound
   /// and charged (the smaller of the two let go to the reaper); else let go itself.
-  pub(crate) fn give_back<T: KeptItem>(state: &mut ShardState, mut buffer: Vec<T>) {
+  pub(crate) fn give_back<T: KeptItem>(state: &mut ShardState, buffer: Vec<T>) {
+    let mut reaped = slates_merge::reaped::Reaped::default();
+    Self::give_back_into(state, buffer, &mut reaped);
+    crate::reaper::reap(reaped);
+  }
+
+  /// [`Self::give_back`] collecting any unkept or displaced buffer into `reaped` for one batched
+  /// reaper send per wave.
+  fn give_back_into<T: KeptItem>(
+    state: &mut ShardState,
+    mut buffer: Vec<T>,
+    reaped: &mut slates_merge::reaped::Reaped,
+  ) {
     buffer.clear();
     let kept_room = T::kept(state).kept.as_ref().map_or(0, Vec::capacity);
     if buffer.capacity() <= kept_room {
-      let_go(buffer);
+      push_reaped(reaped, buffer);
       return;
     }
     let room = u64::try_from(buffer.capacity().saturating_mul(size_of::<T>())).unwrap_or(u64::MAX);
@@ -635,7 +663,7 @@ impl IncrementBuffer {
       u64::try_from(crate::merge_service::rejected_cache_budget(state)).unwrap_or(u64::MAX);
     if !charged_within(state, room, bound) {
       state.count(T::LET_GO, 1);
-      let_go(buffer);
+      push_reaped(reaped, buffer);
       return;
     }
     let slot = T::kept(state);
@@ -643,7 +671,7 @@ impl IncrementBuffer {
     let smaller = slot.kept.replace(buffer);
     state.store.budget.credit_retention(earlier);
     if let Some(smaller) = smaller {
-      let_go(smaller);
+      push_reaped(reaped, smaller);
     }
   }
 }
@@ -658,13 +686,21 @@ fn charged_within(state: &mut ShardState, room: u64, bound: u64) -> bool {
   state.store.budget.charge_retention(room).is_ok()
 }
 
+/// Adds `buffer` to `reaped` when it owns heap capacity, so it frees on the reaper thread.
+fn push_reaped<T: Send + 'static>(reaped: &mut slates_merge::reaped::Reaped, buffer: Vec<T>) {
+  if buffer.capacity() == 0 {
+    return;
+  }
+  reaped.whole(Box::new(buffer));
+}
+
 /// `buffer` sent to the daemon's reaper to be freed there, never on the shard ([`IncrementBuffer`]).
 fn let_go<T: Send + 'static>(buffer: Vec<T>) {
   if buffer.capacity() == 0 {
     return;
   }
   let mut reaped = slates_merge::reaped::Reaped::default();
-  reaped.whole(Box::new(buffer));
+  push_reaped(&mut reaped, buffer);
   crate::reaper::reap(reaped);
 }
 
@@ -1127,14 +1163,14 @@ impl StagingPace {
     }
   }
 
-  /// Continues without yielding when no sibling task or request is waiting and `paced_turn`
-  /// grants another unit under ceiling, otherwise yields immediately (preserving R9 `< 50 us`
-  /// latency) and starts a fresh turn.
+  /// Continues without yielding while `paced_turn` grants another unit (probing
+  /// `others_waiting()` strictly once per quantum boundary inside `slates_pace`, never per unit;
+  /// A-783, D-7/D-8), otherwise closes the turn, yields cooperatively to any waiting sibling task,
+  /// and starts a fresh turn.
   async fn maybe_yield(&mut self) -> Option<()> {
-    if !slates_rt::futures::others_waiting()
-      && self
-        .step
-        .more(crate::vcs_store::ANSWER_STEP, &mut self.costs)
+    if self
+      .step
+      .more(crate::vcs_store::ANSWER_STEP, &mut self.costs)
     {
       crate::state::with_state(|state| state.count(SVN_STAGING_IDLE_YIELDS_SKIPPED, 1))?;
       return Some(());
@@ -1895,12 +1931,12 @@ impl Staging {
         return Some(Err(refused));
       }
     };
-    // A-783 adaptive pacing across the staging steps (W13.2-D1): yields immediately whenever
-    // another task waits (preserving R9 < 50 us) or ceiling is reached, while skipping idle yields
-    // on a quiet shard. Zero happy-path `revision.clone()`: `revision` moves by value into
-    // `stage_in`, and the rare `StagedIn::PastRoom` branch reconstructs it via `Record::decode`.
+    // A-783 adaptive pacing across the staging steps (W13.2-D1): `slates_pace` probes
+    // `others_waiting()` strictly once per quantum boundary (preserving R9 < 50 us) and yields at
+    // waiting or ceiling while skipping idle yields on a quiet shard. Zero happy-path
+    // `revision.clone()`: `revision` moves by value into `stage_in`, and the rare
+    // `StagedIn::PastRoom` branch reconstructs it via `Record::decode`.
     let mut pace = StagingPace::begin();
-    pace.maybe_yield().await?;
     let staged = self
       .stage_in(repository, (revision, plans), &mut pace)
       .await;
@@ -2381,11 +2417,12 @@ impl Staging {
   }
 
   /// Each of the batch's versions made ready for the register's op (A-920 6b, W13.2-D1): single-revision
-  /// batches or 0-worker hosts run the sliced on-shard path (`prepare_some`); multi-revision batches
-  /// with live `BulkPool` helpers run the zero-clone two-stage parallel path (parallel
-  /// `Increment::encode_step` -> sequential on-shard `IncrementHold::unit` -> parallel
-  /// `chain_entry::encode_step`) while preserving A-920's zero-large-free discipline. What a hold
-  /// was refused, the holds made before it given back. None where the shard's state is gone.
+  /// batches or hosts without a batch-available `BulkPool` helper run the sliced on-shard path
+  /// (`prepared_serial`); multi-revision batches with live batch-available helpers run bounded
+  /// `O(workers)` waves of zero-clone two-stage parallel preparation (`Increment::encode_step` ->
+  /// sequential on-shard `IncrementHold::unit` -> `chain_entry::encode_step`), falling back cleanly
+  /// to `prepared_serial_from` if helpers become dedicated/unavailable mid-batch. What a hold was
+  /// refused, the holds made before it given back. None where the shard's state is gone.
   async fn prepared(
     &mut self,
   ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
@@ -2393,22 +2430,39 @@ impl Staging {
     let head =
       crate::state::with_state(|state| state.greens.get(&green).map(|engine| engine.head()))??;
     let staged_len = self.batch.as_ref().map_or(0, ImportBatch::staged);
-    if staged_len > 1 && crate::bulk_pool::worker_count() > 0 {
+    if staged_len > 1 && crate::bulk_pool::has_batch_available_worker() {
       return self.prepared_parallel(green, head).await;
     }
     self.prepared_serial(green, head).await
   }
 
-  /// Sliced on-shard preparation for a single-revision batch or 0-worker host (R8 unified fallback).
+  /// Sliced on-shard preparation for a single-revision batch or 0-worker/occupied host (R8 unified
+  /// fallback).
   async fn prepared_serial(
     &self,
     green: DbVolumeId,
     head: u64,
   ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
-    let mut preparing = Preparing {
-      head,
-      ready: Vec::new(),
-      phase: PreparePhase::Begin,
+    self.prepared_serial_from(green, head, Vec::new()).await
+  }
+
+  /// Sliced on-shard preparation resuming after `ready` already-prepared prefix versions (also used
+  /// for mid-batch fallback from [`Self::prepared_parallel`] when `BulkPool` helpers become
+  /// unavailable). Cancel-safe via [`SerialPrepareGuard`].
+  async fn prepared_serial_from(
+    &self,
+    green: DbVolumeId,
+    head: u64,
+    ready: Vec<crate::repository::push::Prepared>,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
+    let mut guard = SerialPrepareGuard {
+      green,
+      preparing: Preparing {
+        head,
+        ready,
+        phase: PreparePhase::Begin,
+      },
+      armed: true,
     };
     let mut refused = None;
     until_done(|state| {
@@ -2418,7 +2472,12 @@ impl Staging {
       };
       #[cfg(test)]
       let large = crate::counting::large_frees();
-      let prepared = prepare_some(state, (batch, green), &mut preparing, slice_deadline_ns());
+      let prepared = prepare_some(
+        state,
+        (batch, green),
+        &mut guard.preparing,
+        slice_deadline_ns(),
+      );
       #[cfg(test)]
       returned::prepared(crate::counting::large_frees().saturating_sub(large));
       match prepared {
@@ -2431,46 +2490,65 @@ impl Staging {
     })
     .await?;
     if let Some(refusal) = refused {
-      let _ = crate::state::with_state(|state| {
-        crate::repository::push::release_prepared(
-          state,
-          green,
-          core::mem::take(&mut preparing.ready),
-        );
-      });
+      guard.release_now();
       return Some(Err(refusal));
     }
-    Some(Ok(preparing.ready))
+    guard.armed = false;
+    Some(Ok(core::mem::take(&mut guard.preparing.ready)))
   }
 
   /// Zero-clone two-stage parallel preparation for multi-revision batches (`W13.2-D1`):
-  /// moves `ImportBatch::staged` out without cloning, runs `Increment::encode_step` across
-  /// `BulkPool`, runs `IncrementHold::unit` sequentially on-shard under A-783 pacing (returning
-  /// encoded buffers to `IncrementBuffer`/reaper so `returned::prepared == 0`), runs
-  /// `chain_entry::encode_step` across `BulkPool`, and restores `ImportBatch::staged` in order.
+  /// processes staged works in bounded `O(workers)` waves, re-checking
+  /// `bulk_pool::has_batch_available_worker()` before each wave, batching reaper sends once per
+  /// wave, and holding every live `HeldIncrement` inside a cancel-safe [`ParallelPrepareGuard`].
   async fn prepared_parallel(
     &mut self,
     green: DbVolumeId,
     head: u64,
   ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
-    let staged_works = self.batch.as_mut()?.take_staged_works();
-    let encoded_items = parallel_encode_increments(staged_works).await?;
-    let held_items = match hold_encoded_increments(green, head, encoded_items).await? {
-      Ok(held) => held,
-      Err((refusal, restored)) => {
-        if let Some(batch) = self.batch.as_mut() {
-          batch.restore_staged_works(restored);
-        }
-        return Some(Err(refusal));
-      }
-    };
-    let (restored, ready) = parallel_encode_entries(held_items).await?;
-    if let Some(batch) = self.batch.as_mut() {
-      batch.restore_staged_works(restored);
+    #[cfg(test)]
+    {
+      measure_prepared_large_frees(self.prepared_parallel_inner(green, head)).await
     }
-    let count = u64::try_from(ready.len()).unwrap_or(u64::MAX);
+    #[cfg(not(test))]
+    {
+      self.prepared_parallel_inner(green, head).await
+    }
+  }
+
+  /// Body of [`Self::prepared_parallel`], wrapped by [`measure_prepared_large_frees`] in tests.
+  async fn prepared_parallel_inner(
+    &mut self,
+    green: DbVolumeId,
+    head: u64,
+  ) -> Option<Result<Vec<crate::repository::push::Prepared>, slates_ipc::protocol::Refusal>> {
+    let mut guard = ParallelPrepareGuard::begin(&mut self.batch, green)?;
+    let mut parallel_encoded: u64 = 0;
+    while !guard.remaining.is_empty() {
+      if !crate::bulk_pool::has_batch_available_worker() {
+        let ready = guard.handoff_to_serial();
+        if parallel_encoded > 0 {
+          crate::state::with_state(|state| {
+            state.count(SVN_STAGING_PARALLEL_ENCODED, parallel_encoded);
+          })?;
+        }
+        return self.prepared_serial_from(green, head, ready).await;
+      }
+      let wave_len = parallel_prepare_wave_len().min(guard.remaining.len());
+      let wave_base = head.saturating_add(u64::try_from(guard.ready.len()).unwrap_or(u64::MAX));
+      let wave_works: Vec<_> = guard.remaining.drain(..wave_len).collect();
+      match run_parallel_prepare_wave(&mut guard, green, wave_base, wave_works).await? {
+        Ok(count) => parallel_encoded = parallel_encoded.saturating_add(count),
+        Err(refusal) => {
+          guard.unwind_now();
+          return Some(Err(refusal));
+        }
+      }
+    }
+    super::section_yield().await?;
+    let ready = guard.finish_into_ready();
     crate::state::with_state(|state| {
-      state.count(SVN_STAGING_PARALLEL_ENCODED, count);
+      state.count(SVN_STAGING_PARALLEL_ENCODED, parallel_encoded);
     })?;
     Some(Ok(ready))
   }
@@ -2668,32 +2746,260 @@ fn decode_deferred_revision(record: &[u8]) -> Result<Revision, Uncommitted> {
   }
 }
 
-/// Stage 1 of [`Staging::prepared_parallel`]: encodes every staged [`Increment`] in parallel across
-/// `BulkPool`, seeding item 0 with the shard's kept [`IncrementBuffer`] (`u8`) so A-920 reuse
-/// counters move and zero large frees happen on Shard 0.
+/// Measures every Shard 0 large free (`>= LARGE_BYTES`) made across all polls of `fut` without
+/// attributing unrelated sibling tasks that run while `fut` is parked.
+#[cfg(test)]
+async fn measure_prepared_large_frees<F: core::future::Future>(fut: F) -> F::Output {
+  let mut fut = core::pin::pin!(fut);
+  core::future::poll_fn(|cx| {
+    let large = crate::counting::large_frees();
+    let poll = fut.as_mut().poll(cx);
+    returned::prepared(crate::counting::large_frees().saturating_sub(large));
+    poll
+  })
+  .await
+}
+
+/// Owned heap buffer whose `Drop` routes any non-empty allocation to the daemon's reaper instead of
+/// freeing `>= 64 KiB` inline on Shard 0 (A-920), including on `BatchRunner::finish`, inline
+/// fallback, or mid-await task cancellation.
+struct ReapedBuf<T: Send + 'static>(Vec<T>);
+
+impl<T: Send + 'static> Default for ReapedBuf<T> {
+  fn default() -> Self {
+    Self(Vec::new())
+  }
+}
+
+impl<T: Send + 'static> ReapedBuf<T> {
+  fn take(&mut self) -> Vec<T> {
+    core::mem::take(&mut self.0)
+  }
+}
+
+impl<T: Send + 'static> Drop for ReapedBuf<T> {
+  fn drop(&mut self) {
+    let_go(core::mem::take(&mut self.0));
+  }
+}
+
+/// Accumulates freed wave buffers and guarantees a single batched [`crate::reaper::reap`] send on
+/// normal exit, refusal, or mid-await cancellation (never overflowing `reaper::queue_bound`).
+#[derive(Default)]
+struct ReapOnDrop(slates_merge::reaped::Reaped);
+
+impl Drop for ReapOnDrop {
+  fn drop(&mut self) {
+    crate::reaper::reap(core::mem::take(&mut self.0));
+  }
+}
+
+/// Cancel-safe RAII guard for [`Staging::prepared_serial_from`]: releases already-prepared
+/// `HeldIncrement`s on refusal or mid-await cancellation.
+struct SerialPrepareGuard {
+  green: DbVolumeId,
+  preparing: Preparing,
+  armed: bool,
+}
+
+impl SerialPrepareGuard {
+  fn release_now(&mut self) {
+    self.armed = false;
+    let ready = core::mem::take(&mut self.preparing.ready);
+    if !ready.is_empty() {
+      let green = self.green;
+      let _ = crate::state::with_state_counted(|state| {
+        crate::repository::push::release_prepared(state, green, ready);
+      });
+    }
+  }
+}
+
+impl Drop for SerialPrepareGuard {
+  fn drop(&mut self) {
+    if self.armed {
+      self.release_now();
+    }
+  }
+}
+
+/// Cancel-safe RAII guard for [`Staging::prepared_parallel`]: owns the moved-out staged works,
+/// every completed [`crate::repository::push::Prepared`] from prior waves, every in-flight
+/// `(version, HeldIncrement)` of the active wave (kept on Shard 0 even while `BulkPool` encodes
+/// chain entries), and any unheld wave buffers. On drop-without-disarm, releases every held
+/// increment into `ShardState`, reaps remaining buffers in one batch, and restores staged works.
+struct ParallelPrepareGuard<'a> {
+  batch: &'a mut Option<ImportBatch>,
+  green: DbVolumeId,
+  done_staged: Vec<crate::import_batch::Staged>,
+  ready: Vec<crate::repository::push::Prepared>,
+  wave_held: Vec<(u64, crate::merge_service::HeldIncrement)>,
+  wave_staged: Vec<crate::import_batch::Staged>,
+  wave_encoded: std::collections::VecDeque<(crate::import_batch::Staged, ReapedBuf<u8>)>,
+  remaining: std::collections::VecDeque<crate::import_batch::Staged>,
+  armed: bool,
+}
+
+impl<'a> ParallelPrepareGuard<'a> {
+  fn begin(batch: &'a mut Option<ImportBatch>, green: DbVolumeId) -> Option<Self> {
+    let staged_works = batch.as_mut()?.take_staged_works();
+    Some(Self {
+      batch,
+      green,
+      done_staged: Vec::with_capacity(staged_works.len()),
+      ready: Vec::with_capacity(staged_works.len()),
+      wave_held: Vec::new(),
+      wave_staged: Vec::new(),
+      wave_encoded: std::collections::VecDeque::new(),
+      remaining: staged_works.into(),
+      armed: true,
+    })
+  }
+
+  /// Restores all works currently on Shard 0 into `self.batch` in original order and collects any
+  /// unheld wave buffers into `reaped`.
+  fn restore_into_batch(&mut self, reaped: &mut slates_merge::reaped::Reaped) {
+    let mut restored = core::mem::take(&mut self.done_staged);
+    restored.extend(self.wave_staged.drain(..));
+    for (staged, mut buf) in self.wave_encoded.drain(..) {
+      push_reaped(reaped, buf.take());
+      restored.push(staged);
+    }
+    restored.extend(self.remaining.drain(..));
+    if let Some(batch) = self.batch.as_mut() {
+      batch.restore_staged_works(restored);
+    }
+  }
+
+  /// Releases all held increments across completed waves and the active wave, reaps remaining
+  /// buffers in one batch, restores staged works, and disarms the guard.
+  fn unwind_now(&mut self) {
+    self.armed = false;
+    let mut reaped = ReapOnDrop::default();
+    self.restore_into_batch(&mut reaped.0);
+    let mut to_release = core::mem::take(&mut self.ready);
+    for (version, held) in self.wave_held.drain(..) {
+      to_release.push(crate::repository::push::Prepared {
+        version,
+        held,
+        entry: Vec::new(),
+      });
+    }
+    if !to_release.is_empty() {
+      let green = self.green;
+      let _ = crate::state::with_state_counted(|state| {
+        crate::repository::push::release_prepared(state, green, to_release);
+      });
+    }
+  }
+
+  /// Restores all staged works in exact original order and hands the already-prepared prefix to
+  /// [`Staging::prepared_serial_from`] when `BulkPool` helpers become unavailable mid-batch.
+  fn handoff_to_serial(mut self) -> Vec<crate::repository::push::Prepared> {
+    let mut reaped = ReapOnDrop::default();
+    self.restore_into_batch(&mut reaped.0);
+    self.armed = false;
+    core::mem::take(&mut self.ready)
+  }
+
+  /// Restores all completed staged works into `self.batch`, disarms the guard, and returns `ready`.
+  fn finish_into_ready(mut self) -> Vec<crate::repository::push::Prepared> {
+    if let Some(batch) = self.batch.as_mut() {
+      batch.restore_staged_works(core::mem::take(&mut self.done_staged));
+    }
+    self.armed = false;
+    core::mem::take(&mut self.ready)
+  }
+}
+
+impl Drop for ParallelPrepareGuard<'_> {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    #[cfg(test)]
+    let large = crate::counting::large_frees();
+    self.unwind_now();
+    #[cfg(test)]
+    returned::prepared(crate::counting::large_frees().saturating_sub(large));
+  }
+}
+
+/// Derived: bounded `O(workers)` wave width for [`Staging::prepared_parallel`], keeping peak
+/// uncharged encoded increment buffers bounded while double-buffering every live helper worker
+/// (`INBOX_SLOTS`, R3).
+fn parallel_prepare_wave_len() -> usize {
+  crate::bulk_pool::worker_count()
+    .saturating_mul(crate::bulk_pool::INBOX_SLOTS)
+    .max(crate::bulk_pool::INBOX_SLOTS)
+}
+
+/// Runs one bounded `O(workers)` wave of two-stage parallel preparation: parallel increment encode
+/// -> sequential paced on-shard holds -> parallel chain-entry encode.
+async fn run_parallel_prepare_wave(
+  guard: &mut ParallelPrepareGuard<'_>,
+  green: DbVolumeId,
+  wave_base: u64,
+  wave_works: Vec<crate::import_batch::Staged>,
+) -> Option<Result<u64, slates_ipc::protocol::Refusal>> {
+  let wave_len = wave_works.len();
+  if let Err(refusal) = parallel_encode_increments(guard, wave_works).await? {
+    return Some(Err(refusal));
+  }
+  if let Err(refusal) = hold_encoded_increments(guard, green, wave_base).await? {
+    return Some(Err(refusal));
+  }
+  if let Err(refusal) = parallel_encode_entries(guard).await? {
+    return Some(Err(refusal));
+  }
+  Some(Ok(u64::try_from(wave_len).unwrap_or(u64::MAX)))
+}
+
+/// Output of one Stage 1 [`BulkPool`] increment-encoding job.
+struct EncodedIncrementItem {
+  idx: usize,
+  item: crate::import_batch::Staged,
+  encoded: ReapedBuf<u8>,
+  outgrown: Option<ReapedBuf<u8>>,
+}
+
+/// Output of one Stage 2 [`BulkPool`] chain-entry-encoding job.
+struct EncodedEntryItem {
+  idx: usize,
+  staged: crate::import_batch::Staged,
+  entry: Vec<u8>,
+  room: ReapedBuf<u32>,
+  outgrown: Option<ReapedBuf<u32>>,
+}
+
+/// Stage 1 of one parallel prepare wave: encodes every staged [`Increment`] in `wave_works` across
+/// `BulkPool`, seeding item 0 with the shard's kept [`IncrementBuffer`] (`u8`) and batching any
+/// outgrown buffers into one reaper send.
 async fn parallel_encode_increments(
-  staged: Vec<crate::import_batch::Staged>,
-) -> Option<Vec<(crate::import_batch::Staged, Vec<u8>)>> {
-  let (kept_buf, kept_room) = crate::state::with_state(|state| {
+  guard: &mut ParallelPrepareGuard<'_>,
+  wave_works: Vec<crate::import_batch::Staged>,
+) -> Option<Result<(), slates_ipc::protocol::Refusal>> {
+  let expected_len = wave_works.len();
+  let (kept_buf, kept_room) = with_state_off_cpu(|state| {
     let buf = IncrementBuffer::take::<u8>(state);
     let room = buf.capacity();
     (buf, room)
   })?;
-  let mut kept_slot = Some(kept_buf);
-  let jobs: Vec<(usize, crate::import_batch::Staged, Vec<u8>)> = staged
+  let mut kept_slot = Some(ReapedBuf(kept_buf));
+  let jobs: Vec<_> = wave_works
     .into_iter()
     .enumerate()
     .map(|(idx, item)| {
       let seed = if idx == 0 {
         kept_slot.take().unwrap_or_default()
       } else {
-        Vec::new()
+        ReapedBuf::default()
       };
       (idx, item, seed)
     })
     .collect();
-  let results = crate::bulk_pool::run_batch(jobs, |(idx, item, seed)| {
-    let mut encoding = slates_merge::engine::IncrementEncoding::with_buffer(seed);
+  let results = crate::bulk_pool::run_batch(jobs, |(idx, item, mut seed)| {
+    let mut encoding = slates_merge::engine::IncrementEncoding::with_buffer(seed.take());
     let encoded = loop {
       if let Some(done) = item
         .increment
@@ -2702,67 +3008,102 @@ async fn parallel_encode_increments(
         break done;
       }
     };
-    let outgrown = encoding.take_outgrown();
-    (idx, item, encoded, outgrown)
+    let outgrown = encoding.take_outgrown().map(ReapedBuf);
+    EncodedIncrementItem {
+      idx,
+      item,
+      encoded: ReapedBuf(encoded),
+      outgrown,
+    }
   })
   .await;
-  let mut out = Vec::with_capacity(results.len());
-  let mut first_outgrown = None;
-  for (idx, item, encoded, outgrown) in results {
-    if idx == 0 {
-      first_outgrown = outgrown;
-    } else if let Some(extra) = outgrown {
-      let_go(extra);
-    }
-    out.push((item, encoded));
-  }
-  crate::state::with_state(|state| {
-    IncrementBuffer::began(state, first_outgrown, kept_room);
-  })?;
-  Some(out)
+  settle_encoded_increments(guard, expected_len, kept_room, results)
 }
 
-/// Middle stage of [`Staging::prepared_parallel`]: holds each encoded increment sequentially on
-/// Shard 0 via [`crate::merge_service::IncrementHold::unit`] under A-783 adaptive pacing, returning
-/// each encoded buffer to [`IncrementBuffer::give_back`] (kept or reaped, zero large frees on
-/// Shard 0). On refusal, releases all already-held increments, reaps remaining buffers, and returns
-/// every [`crate::import_batch::Staged`] work in exact original order.
+/// Settles Stage 1 [`BulkPool`] increment-encoding results on Shard 0, batching any excess outgrown
+/// buffers into one [`ReapOnDrop`] send and verifying `results.len() == expected_len`.
+fn settle_encoded_increments(
+  guard: &mut ParallelPrepareGuard<'_>,
+  expected_len: usize,
+  kept_room: usize,
+  results: Vec<EncodedIncrementItem>,
+) -> Option<Result<(), slates_ipc::protocol::Refusal>> {
+  let mut reaped = ReapOnDrop::default();
+  let mut first_outgrown = None;
+  let results_len = results.len();
+  for finished in results {
+    collect_wave_outgrown(
+      finished.idx,
+      finished.outgrown,
+      &mut first_outgrown,
+      &mut reaped.0,
+    );
+    guard
+      .wave_encoded
+      .push_back((finished.item, finished.encoded));
+  }
+  with_state_off_cpu(|state| {
+    IncrementBuffer::began_into(state, first_outgrown, kept_room, &mut reaped.0);
+  })?;
+  if results_len != expected_len {
+    return Some(Err(slates_ipc::protocol::Refusal::ContentUnavailable));
+  }
+  Some(Ok(()))
+}
+
+/// Routes an optional worker `outgrown` buffer either into `first_outgrown` (`idx == 0`, the seeded
+/// shard buffer) or into the wave's batched `reaped` queue (`idx > 0`).
+fn collect_wave_outgrown<T: Send + 'static>(
+  idx: usize,
+  outgrown: Option<ReapedBuf<T>>,
+  first_outgrown: &mut Option<Vec<T>>,
+  reaped: &mut slates_merge::reaped::Reaped,
+) {
+  let Some(mut extra) = outgrown else {
+    return;
+  };
+  if idx == 0 {
+    *first_outgrown = Some(extra.take());
+  } else {
+    push_reaped(reaped, extra.take());
+  }
+}
+
+/// Middle stage of one parallel prepare wave: holds each encoded increment sequentially on Shard 0
+/// via [`crate::merge_service::IncrementHold::unit`] under A-783 adaptive pacing, keeping every
+/// live `HeldIncrement` inside `guard.wave_held` and collecting displaced/unkept buffers into one
+/// batched reaper send per wave.
 async fn hold_encoded_increments(
+  guard: &mut ParallelPrepareGuard<'_>,
   green: DbVolumeId,
-  head: u64,
-  encoded_items: Vec<(crate::import_batch::Staged, Vec<u8>)>,
-) -> Option<
-  Result<
-    Vec<(
-      crate::import_batch::Staged,
-      u64,
-      crate::merge_service::HeldIncrement,
-    )>,
-    (
-      slates_ipc::protocol::Refusal,
-      Vec<crate::import_batch::Staged>,
-    ),
-  >,
-> {
+  wave_base: u64,
+) -> Option<Result<(), slates_ipc::protocol::Refusal>> {
   let mut pace = StagingPace::begin();
-  let mut held_items = Vec::with_capacity(encoded_items.len());
-  let mut iter = encoded_items.into_iter().enumerate();
-  while let Some((idx, (staged, encoded))) = iter.next() {
-    let version = head
+  let mut reaped = ReapOnDrop::default();
+  let mut idx = 0usize;
+  while let Some((staged, mut encoded)) = guard.wave_encoded.pop_front() {
+    let version = wave_base
       .saturating_add(u64::try_from(idx).unwrap_or(u64::MAX))
       .saturating_add(1);
-    match hold_one_encoded(green, version, &encoded, &mut pace).await? {
+    idx = idx.saturating_add(1);
+    match hold_one_encoded(green, version, &encoded.0, &mut pace).await? {
       Ok(held) => {
-        crate::state::with_state(|state| IncrementBuffer::give_back(state, encoded))?;
-        held_items.push((staged, version, held));
+        guard.wave_held.push((version, held));
+        guard.wave_staged.push(staged);
+        with_state_off_cpu(|state| {
+          IncrementBuffer::give_back_into(state, encoded.take(), &mut reaped.0);
+        })?;
+        if !guard.wave_encoded.is_empty() {
+          pace.maybe_yield().await?;
+        }
       }
       Err(refusal) => {
-        let restored = unwind_failed_holds(green, (encoded, staged), held_items, iter).await?;
-        return Some(Err((refusal, restored)));
+        guard.wave_encoded.push_front((staged, encoded));
+        return Some(Err(refusal));
       }
     }
   }
-  Some(Ok(held_items))
+  Some(Ok(()))
 }
 
 /// Drives [`crate::merge_service::IncrementHold::unit`] for one encoded increment under A-783 pacing.
@@ -2774,15 +3115,10 @@ async fn hold_one_encoded(
 ) -> Option<Result<crate::merge_service::HeldIncrement, slates_ipc::protocol::Refusal>> {
   let mut hold = crate::merge_service::IncrementHold::begin(green, version);
   loop {
-    let stepped = crate::state::with_state(|state| {
+    let stepped = with_state_off_cpu(|state| {
       state.count(LANDING_PREPARE_STEPS, 1);
-      #[cfg(test)]
-      let large = crate::counting::large_frees();
       let chunk = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
-      let out = hold.unit(state, (encoded, chunk));
-      #[cfg(test)]
-      returned::prepared(crate::counting::large_frees().saturating_sub(large));
-      out
+      hold.unit(state, (encoded, chunk))
     })?;
     if let Some(done) = stepped {
       return Some(done);
@@ -2791,76 +3127,35 @@ async fn hold_one_encoded(
   }
 }
 
-/// Releases already-held increments, hands unheld encoded buffers to [`IncrementBuffer::give_back`] /
-/// reaper, and rebuilds the exact original `Vec<Staged>` on hold refusal.
-async fn unwind_failed_holds(
-  green: DbVolumeId,
-  (failed_encoded, failed_staged): (Vec<u8>, crate::import_batch::Staged),
-  held_items: Vec<(
-    crate::import_batch::Staged,
-    u64,
-    crate::merge_service::HeldIncrement,
-  )>,
-  remaining: impl Iterator<Item = (usize, (crate::import_batch::Staged, Vec<u8>))>,
-) -> Option<Vec<crate::import_batch::Staged>> {
-  let mut restored = Vec::with_capacity(held_items.len().saturating_add(1));
-  let mut to_release = Vec::with_capacity(held_items.len());
-  for (staged, version, held) in held_items {
-    restored.push(staged);
-    to_release.push(crate::repository::push::Prepared {
-      version,
-      held,
-      entry: Vec::new(),
-    });
-  }
-  restored.push(failed_staged);
-  let mut unheld_buffers = vec![failed_encoded];
-  for (_, (staged, buf)) in remaining {
-    restored.push(staged);
-    unheld_buffers.push(buf);
-  }
-  crate::state::with_state(|state| {
-    crate::repository::push::release_prepared(state, green, to_release);
-    for buf in unheld_buffers {
-      IncrementBuffer::give_back(state, buf);
-    }
-  })?;
-  Some(restored)
-}
-
-/// Stage 2 of [`Staging::prepared_parallel`]: encodes every chain entry in parallel across
-/// `BulkPool` using per-worker reusable `Vec<u32>` index scratch (seeding item 0 with the shard's
-/// kept `u32` index room so A-920 reuse counters move and zero large frees happen on Shard 0).
+/// Stage 2 of one parallel prepare wave: encodes every chain entry in parallel across `BulkPool`
+/// using only `Copy` `held.inputs` (keeping every live `HeldIncrement` inside `guard.wave_held` on
+/// Shard 0 for cancel-safety), wrapping worker scratch and returned rooms in [`ReapedBuf<u32>`],
+/// and batching all excess index rooms into one reaper send.
 async fn parallel_encode_entries(
-  held_items: Vec<(
-    crate::import_batch::Staged,
-    u64,
-    crate::merge_service::HeldIncrement,
-  )>,
-) -> Option<(
-  Vec<crate::import_batch::Staged>,
-  Vec<crate::repository::push::Prepared>,
-)> {
-  let (kept_idx, kept_room) = crate::state::with_state(|state| {
+  guard: &mut ParallelPrepareGuard<'_>,
+) -> Option<Result<(), slates_ipc::protocol::Refusal>> {
+  let expected_len = guard.wave_staged.len();
+  let (kept_idx, kept_room) = with_state_off_cpu(|state| {
     let room = IncrementBuffer::take::<u32>(state);
     let capacity = room.capacity();
     (room, capacity)
   })?;
-  let mut kept_slot = Some(kept_idx);
-  let jobs: Vec<_> = held_items
-    .into_iter()
+  let mut kept_slot = Some(ReapedBuf(kept_idx));
+  let jobs: Vec<_> = guard
+    .wave_staged
+    .drain(..)
+    .zip(guard.wave_held.iter().map(|(_, held)| held.inputs))
     .enumerate()
-    .map(|(idx, (staged, version, held))| {
+    .map(|(idx, (staged, inputs))| {
       let seed = if idx == 0 { kept_slot.take() } else { None };
-      (idx, staged, version, held, seed)
+      (idx, staged, inputs, seed)
     })
     .collect();
-  let results = crate::bulk_pool::run_batch_with_state::<_, _, Vec<u32>, _>(
+  let results = crate::bulk_pool::run_batch_with_state::<_, _, ReapedBuf<u32>, _>(
     jobs,
-    |scratch, (idx, staged, version, held, seed)| {
-      let seeded = seed.is_some();
-      let room = seed.unwrap_or_else(|| core::mem::take(scratch));
-      let mut encoding = slates_merge::chain_entry::encoding_in(held.inputs, staged.identity, room);
+    |scratch, (idx, staged, inputs, seed)| {
+      let room = seed.map_or_else(|| scratch.take(), |mut seeded| seeded.take());
+      let mut encoding = slates_merge::chain_entry::encoding_in(inputs, staged.identity, room);
       let entry = loop {
         if let Some(done) = slates_merge::chain_entry::encode_step(
           (&staged.increment, &staged.applied),
@@ -2871,42 +3166,73 @@ async fn parallel_encode_entries(
         }
       };
       let (returned_room, outgrown) = encoding.into_room();
-      let kept_back = if seeded {
-        Some((returned_room, outgrown))
-      } else {
-        *scratch = returned_room;
-        None
-      };
-      (
+      EncodedEntryItem {
         idx,
         staged,
-        crate::repository::push::Prepared {
-          version,
-          held,
-          entry,
-        },
-        kept_back,
-      )
+        entry,
+        room: ReapedBuf(returned_room),
+        outgrown: outgrown.map(ReapedBuf),
+      }
     },
   )
   .await;
-  let mut restored = Vec::with_capacity(results.len());
-  let mut ready = Vec::with_capacity(results.len());
-  let mut first_room = None;
-  for (idx, staged, prepared, kept_back) in results {
-    if idx == 0 {
-      first_room = kept_back;
-    }
-    restored.push(staged);
-    ready.push(prepared);
+  settle_encoded_entries(guard, expected_len, kept_room, results)
+}
+
+/// Completes Stage 2 of one parallel prepare wave on Shard 0: validates `results.len() == expected`,
+/// pairs entries with `guard.wave_held`, returns the largest `u32` room to [`IncrementBuffer`], and
+/// sends all other rooms/outgrown buffers in one batched [`ReapOnDrop`].
+fn settle_encoded_entries(
+  guard: &mut ParallelPrepareGuard<'_>,
+  expected_len: usize,
+  kept_room: usize,
+  results: Vec<EncodedEntryItem>,
+) -> Option<Result<(), slates_ipc::protocol::Refusal>> {
+  let mut reaped = ReapOnDrop::default();
+  if results.len() != expected_len || guard.wave_held.len() != expected_len {
+    unwind_mismatched_entries(guard, results, &mut reaped.0);
+    return Some(Err(slates_ipc::protocol::Refusal::ContentUnavailable));
   }
-  crate::state::with_state(|state| {
-    if let Some((room, outgrown)) = first_room {
-      IncrementBuffer::began(state, outgrown, kept_room);
-      IncrementBuffer::give_back(state, room);
+  let mut first_outgrown = None;
+  let mut rooms = Vec::with_capacity(results.len());
+  for (mut finished, (version, held)) in results.into_iter().zip(guard.wave_held.drain(..)) {
+    collect_wave_outgrown(
+      finished.idx,
+      finished.outgrown,
+      &mut first_outgrown,
+      &mut reaped.0,
+    );
+    rooms.push(finished.room.take());
+    guard.done_staged.push(finished.staged);
+    guard.ready.push(crate::repository::push::Prepared {
+      version,
+      held,
+      entry: finished.entry,
+    });
+  }
+  with_state_off_cpu(|state| {
+    IncrementBuffer::began_into(state, first_outgrown, kept_room, &mut reaped.0);
+    for room in rooms {
+      IncrementBuffer::give_back_into(state, room, &mut reaped.0);
     }
   })?;
-  Some((restored, ready))
+  Some(Ok(()))
+}
+
+/// Restores staged works and batches worker buffers into `reaped` when Stage 2 returned fewer
+/// entries than submitted.
+fn unwind_mismatched_entries(
+  guard: &mut ParallelPrepareGuard<'_>,
+  results: Vec<EncodedEntryItem>,
+  reaped: &mut slates_merge::reaped::Reaped,
+) {
+  for mut finished in results {
+    push_reaped(reaped, finished.room.take());
+    if let Some(mut extra) = finished.outgrown {
+      push_reaped(reaped, extra.take());
+    }
+    guard.wave_staged.push(finished.staged);
+  }
 }
 
 /// What a revision's staging brings back whole before it stages ([`brought_for_staging`]).
@@ -3185,7 +3511,10 @@ mod w13_2_d1_staging_tests {
   #[test]
   fn w13_2_d1_two_stage_parallel_encode_determinism_and_pacing() {
     stored(|| async {
-      // (1) Idle shard skips yield; waiting sibling task preempts immediately.
+      // (1) Idle shard skips yield; waiting sibling task preempts at the quantum boundary
+      // (`slates_pace` 1-probe-per-quantum invariant, A-783/D-7).
+      let quantum_began = slates_rt::futures::now_ns();
+      let quantum_ns = slates_rt::futures::step_budget_ns().unwrap_or(0);
       let mut pace = StagingPace::begin();
       let skipped_before = on(|state| {
         state
@@ -3213,6 +3542,10 @@ mod w13_2_d1_staging_tests {
       })
       .expect("spawn sibling");
       slates_rt::futures::detach(handle).expect("detach sibling");
+      let boundary = quantum_began.saturating_add(quantum_ns);
+      while slates_rt::futures::now_ns() <= boundary {
+        core::hint::spin_loop();
+      }
       let skipped_pre = on(|state| {
         state
           .refusals
@@ -3320,6 +3653,308 @@ mod w13_2_d1_staging_tests {
         par_checkpoint, serial_checkpoint,
         "parallel and serial two-stage prepare must produce byte-identical green checkpoints"
       );
+    });
+  }
+
+  /// Builds a 2-revision format-2 dump: Rev 1 adds one tiny file and Rev 2 adds `files` small
+  /// files so item 1's `DeclaredIndex` `Vec<u32>` exceeds `64 KiB` (`LARGE_BYTES`).
+  fn small_then_wide_dump(files: usize) -> Vec<u8> {
+    let mut dump =
+      b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-00000000d301\n\n".to_vec();
+    let rev0 = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:00.000000Z\nPROPS-END\n";
+    let rev1 = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:01.000000Z\nPROPS-END\n";
+    let rev2 = b"K 8\nsvn:date\nV 27\n2026-12-09T00:00:02.000000Z\nPROPS-END\n";
+    for (num, props) in [(0u64, rev0), (1u64, rev1)] {
+      dump.extend_from_slice(
+        format!(
+          "Revision-number: {num}\nProp-content-length: {0}\nContent-length: {0}\n\n",
+          props.len()
+        )
+        .as_bytes(),
+      );
+      dump.extend_from_slice(props);
+      dump.extend_from_slice(b"\n");
+    }
+    dump.extend_from_slice(
+      b"Node-path: small.txt\nNode-kind: file\nNode-action: add\n\
+        Text-content-length: 5\nContent-length: 5\n\nhello\n\n",
+    );
+    dump.extend_from_slice(
+      format!(
+        "Revision-number: 2\nProp-content-length: {0}\nContent-length: {0}\n\n",
+        rev2.len()
+      )
+      .as_bytes(),
+    );
+    dump.extend_from_slice(rev2);
+    dump.extend_from_slice(
+      b"\nNode-path: wide\nNode-kind: dir\nNode-action: add\n\
+      Prop-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n",
+    );
+    let body = b"x";
+    for idx in 0..files {
+      dump.extend_from_slice(
+        format!(
+          "Node-path: wide/f{idx:05}.txt\nNode-kind: file\nNode-action: add\n\
+           Text-content-length: 1\nContent-length: 1\n\n"
+        )
+        .as_bytes(),
+      );
+      dump.extend_from_slice(body);
+      dump.extend_from_slice(b"\n\n");
+    }
+    dump
+  }
+
+  /// W13.2-D1 R1 P1: Do: import a multi-revision wide batch `[small r1, 9000-file r2]` (item 0
+  /// small, item 1's `DeclaredIndex` `Vec<u32>` > 64 KiB) under live `BulkPool` with full per-poll
+  /// `measure_prepared_large_frees` instrumentation. Expect: both revisions encode in parallel
+  /// (`SVN_STAGING_PARALLEL_ENCODED == 2` when workers > 0), `youngest == 2`, and
+  /// `returned::taken().prepare_large_frees == 0` (zero Shard 0 large frees across all stages).
+  #[test]
+  fn w13_2_d1_r1_p1_wide_batch_parallel_prepare_zero_large_frees() {
+    let dump = small_then_wide_dump(9_000);
+    stored(move || async move {
+      let workers = crate::bulk_pool::worker_count();
+      let _ = returned::taken();
+      let par_before = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (repo, _) = subversion("w13-r1-wide-batch").await;
+      let (loaded, _) = imported(repo, &dump).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(2));
+      let par_delta = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      })
+      .saturating_sub(par_before);
+      let frees = returned::taken().prepare_large_frees;
+      assert_eq!(
+        frees, 0,
+        "wide [small r1, 9000-file r2] parallel prepare must make zero large frees on Shard 0"
+      );
+      if workers > 0 {
+        assert_eq!(
+          par_delta, 2,
+          "both revisions of [small r1, 9000-file r2] must encode via prepared_parallel"
+        );
+      }
+    });
+  }
+
+  /// W13.2-D1 R1 P1: Do: install a 1-worker `BulkPool`, occupy its sole helper with a
+  /// `DedicatedWorker` (so `worker_count() == 1` while `has_batch_available_worker() == false`),
+  /// and import multi-revision `FULL`. Expect: `Staging::prepared` detects zero batch-available
+  /// workers, falls back cleanly to `prepared_serial` (`SVN_STAGING_PARALLEL_ENCODED` delta == 0),
+  /// commits all 13 revisions cleanly, and frees nothing large on Shard 0.
+  #[test]
+  fn w13_2_d1_r1_p1_dedicated_worker_occupied_falls_back_to_serial() {
+    stored(|| async {
+      let saved_pool = crate::bulk_pool::TestInlineGuard::disable();
+      let mut single_pool = crate::bulk_pool::BulkPool::start_with(
+        slates_machine::derived!(
+          1usize,
+          "single helper for dedicated occupancy test",
+          ["test"]
+        ),
+        slates_machine::derived!(8usize, "test inbox waiters", ["test"]),
+      );
+      crate::bulk_pool::install(single_pool.end());
+      let (tx_done, rx_done) = std::sync::mpsc::sync_channel::<()>(1);
+      let dedicated = crate::bulk_pool::spawn_dedicated(move || {
+        let _ = rx_done.recv();
+      })
+      .await
+      .ok()
+      .expect("single worker must reserve as dedicated");
+
+      assert_eq!(crate::bulk_pool::worker_count(), 1);
+      assert!(!crate::bulk_pool::has_batch_available_worker());
+
+      let _ = returned::taken();
+      let par_before = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (repo, _) = subversion("w13-r1-dedicated-fallback").await;
+      let (loaded, _) = imported(repo, FULL).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(FULL_LAST));
+      let par_delta = on(|state| {
+        state
+          .refusals
+          .get(SVN_STAGING_PARALLEL_ENCODED)
+          .copied()
+          .unwrap_or(0)
+      })
+      .saturating_sub(par_before);
+      assert_eq!(
+        par_delta, 0,
+        "occupied DedicatedWorker pool must fall back to prepared_serial"
+      );
+      assert_eq!(returned::taken().prepare_large_frees, 0);
+
+      let _ = tx_done.send(());
+      let _ = dedicated.join().await;
+      crate::bulk_pool::install(None);
+      single_pool.stop();
+      drop(saved_pool);
+    });
+  }
+
+  /// Builds a minimal valid `Revision` adding `/file_{head}.txt` with distinct body bytes.
+  fn synthetic_revision(head: u64) -> Revision {
+    let body = format!("cancel-safety-revision-payload-{head}-unique").into_bytes();
+    let id: ContentIdentity = *blake3::hash(&body).as_bytes();
+    let mut dig = slates_svn::dump::Digests::new().expect("digests");
+    dig.update(&body).expect("update");
+    let (md5, sha1) = dig.finish().expect("finish");
+    Revision {
+      head,
+      record: RevisionRecord {
+        transaction: format!("{head}-1"),
+        changes: vec![ChangedPath {
+          path: format!("/file_{head}.txt"),
+          action: Action::Add,
+          kind: NodeKind::File,
+          copy_from: None,
+          text: Some(Text {
+            identity: id,
+            md5,
+            sha1,
+            size: u64::try_from(body.len()).unwrap(),
+          }),
+          properties: None,
+          mergeinfo_modified: false,
+        }],
+      },
+      properties: BTreeMap::from([(
+        b"svn:date".to_vec(),
+        format!("2026-12-09T00:00:{head:02}.000000Z").into_bytes(),
+      )]),
+      contents: BTreeMap::from([(id, body)]),
+      stored: BTreeMap::new(),
+      lock_entries: Vec::new(),
+    }
+  }
+
+  /// W13.2-D1 R1 P2: Do: stage 3 distinct revisions into a `Staging` batch, poll
+  /// `staging.prepared()` until `INPUTS_HELD_BY_OWNER` advances and the future suspends at
+  /// `Poll::Pending` (mid-await inside Stage 2 `BulkPool` await), and drop the future without
+  /// completing. Expect: `ParallelPrepareGuard::drop` releases every live `HeldIncrement` into
+  /// `ShardState` (`manifest_count`, `charged_bytes` return to baseline and `CHAIN_INPUTS_RELEASED`
+  /// advances by the exact held count) with zero Shard 0 large frees.
+  #[test]
+  fn w13_2_d1_r1_p2_prepared_parallel_mid_await_cancel_zero_held_leak() {
+    stored(|| async {
+      if !crate::bulk_pool::has_batch_available_worker() {
+        return;
+      }
+      let (repo, _) = subversion("w13-r1-cancel-leak").await;
+      let mut staging = super::Staging::begin(repo)
+        .await
+        .expect("shard alive")
+        .expect("begin staging");
+      for head in 0..3u64 {
+        let deferred = staging
+          .stage(synthetic_revision(head), Vec::new())
+          .await
+          .expect("shard alive")
+          .expect("stage revision");
+        assert!(deferred.is_none());
+      }
+
+      let (manifests_before, charged_before, held_before, released_before) = on(|state| {
+        (
+          state.held_content.manifest_count(),
+          state.held_content.charged_bytes(),
+          state
+            .refusals
+            .get(crate::merge_service::INPUTS_HELD_BY_OWNER)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(crate::merge_service::CHAIN_INPUTS_RELEASED)
+            .copied()
+            .unwrap_or(0),
+        )
+      });
+      let _ = returned::taken();
+
+      let mut cancelled_with_live_holds = false;
+      {
+        let mut fut = core::pin::pin!(staging.prepared());
+        core::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
+          core::task::Poll::Pending => {
+            let held_now = on(|state| {
+              state
+                .refusals
+                .get(crate::merge_service::INPUTS_HELD_BY_OWNER)
+                .copied()
+                .unwrap_or(0)
+            });
+            if held_now > held_before {
+              cancelled_with_live_holds = true;
+              return core::task::Poll::Ready(());
+            }
+            core::task::Poll::Pending
+          }
+          core::task::Poll::Ready(_) => core::task::Poll::Ready(()),
+        })
+        .await;
+      }
+
+      let (manifests_after, charged_after, held_after, released_after) = on(|state| {
+        (
+          state.held_content.manifest_count(),
+          state.held_content.charged_bytes(),
+          state
+            .refusals
+            .get(crate::merge_service::INPUTS_HELD_BY_OWNER)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(crate::merge_service::CHAIN_INPUTS_RELEASED)
+            .copied()
+            .unwrap_or(0),
+        )
+      });
+      assert!(
+        cancelled_with_live_holds,
+        "test must cancel prepared_parallel while HeldIncrements are live mid-await"
+      );
+      let held_delta = held_after.saturating_sub(held_before);
+      let released_delta = released_after.saturating_sub(released_before);
+      assert!(
+        held_delta > 0,
+        "at least one HeldIncrement must have been held"
+      );
+      assert_eq!(
+        released_delta, held_delta,
+        "every live HeldIncrement must be released on mid-await cancellation"
+      );
+      assert_eq!(
+        manifests_after, manifests_before,
+        "zero held_content manifests may leak after prepared_parallel cancellation"
+      );
+      assert_eq!(
+        charged_after, charged_before,
+        "zero held_content charged bytes may leak after prepared_parallel cancellation"
+      );
+      assert_eq!(returned::taken().prepare_large_frees, 0);
+
+      on(|state| staging.abandon(state));
     });
   }
 }

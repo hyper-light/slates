@@ -22,7 +22,9 @@ use std::cell::RefCell;
 use slates_svn::commit::drive::{StagedText, TextRefused, TextSink};
 use slates_svn::dump::{Digest, Digests, DumpError, Md5, Sha1, check_text};
 use slates_svn::index::ContentIdentity;
-use slates_svn::svndiff::{Decoded, Decoder, SvndiffError, apply as apply_svndiff};
+use slates_svn::svndiff::{
+  Decoded, Decoder, SvndiffError, Version, Window, apply as apply_svndiff,
+};
 use slates_vcs::content::{HashedSubtree, HashedWindows};
 use slates_vcs::{ContentId, ContentRefused, ContentStore, Writing};
 
@@ -61,6 +63,15 @@ impl PreHashedData {
       Self::Windows(hw) => hw.clone().into_bytes(),
     }
   }
+
+  /// Moves the owned text bytes out without copying (used by [`ImportTexts::admit_prehashed`] when
+  /// re-hydrating shared windows via `ContentStore::bring_back_object`).
+  pub(crate) fn into_bytes(self) -> Vec<u8> {
+    match self {
+      Self::Empty(_) => Vec::new(),
+      Self::Windows(hw) => hw.into_bytes(),
+    }
+  }
 }
 
 /// Result of off-shard single-pass hashing (and optional `svndiff` decoding/application) for one
@@ -83,7 +94,10 @@ pub(crate) enum TextOutcome {
   DeltaError(SvndiffError),
   /// Resulting delta text checksum mismatch (`MigrationRefusal::ChecksumMismatch`).
   DeltaChecksumMismatch { expected: Digest, actual: Digest },
-  /// Statically unresolvable delta base: replay raw delta bytes through `Importer`'s streaming path.
+  /// Internal pre-hashing invariant failure (`MigrationRefusal::Corrupt`).
+  Corrupt,
+  /// Statically unresolvable delta base or over-cap expansion: replay raw delta bytes through
+  /// `Importer`'s streaming window path.
   Fallback(Vec<u8>),
   /// Downstream dependent of a predecessor slot that failed; never reached in stream order.
   SkippedAfterError,
@@ -99,7 +113,43 @@ impl TextOutcome {
       | Self::StreamError(_)
       | Self::DeltaError(_)
       | Self::DeltaChecksumMismatch { .. }
+      | Self::Corrupt
       | Self::SkippedAfterError => 0,
+    }
+  }
+}
+
+/// One svndiff header or window decoded under section-remaining and admission ceilings.
+pub(crate) enum SvndiffStep {
+  Header { version: Version, consumed: usize },
+  Window { window: Window, consumed: usize },
+  NeedMore,
+}
+
+/// Decodes one svndiff header or window from `rest` (`remaining` bytes left in the section),
+/// checking `remaining` truncation (`SvndiffError::UnexpectedEnd`) before `admission`
+/// (`DumpError::PastAdmission`) to match `slates_svn::dump::Reader`.
+pub(crate) fn decode_svndiff_step(
+  decoder: &mut Decoder,
+  rest: &[u8],
+  remaining: u64,
+  admission: usize,
+) -> Result<SvndiffStep, DumpError> {
+  match decoder.decode(rest).map_err(DumpError::Svndiff)? {
+    Decoded::Header { version, consumed } => {
+      check_svndiff_admission(consumed, admission)?;
+      Ok(SvndiffStep::Header { version, consumed })
+    }
+    Decoded::Window { window, consumed } => {
+      check_svndiff_admission(consumed, admission)?;
+      Ok(SvndiffStep::Window { window, consumed })
+    }
+    Decoded::NeedMore { needed } => {
+      if u64::try_from(needed).unwrap_or(u64::MAX) > remaining {
+        return Err(DumpError::Svndiff(SvndiffError::UnexpectedEnd));
+      }
+      check_svndiff_admission(needed, admission)?;
+      Ok(SvndiffStep::NeedMore)
     }
   }
 }
@@ -125,7 +175,7 @@ pub(crate) fn hash_whole_text(
   }
   let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
   let Some(data) = prehash_bytes(raw, window) else {
-    return TextOutcome::StreamError(DumpError::DigestFailed);
+    return TextOutcome::Corrupt;
   };
   TextOutcome::Ready {
     data,
@@ -135,19 +185,32 @@ pub(crate) fn hash_whole_text(
   }
 }
 
-/// Decodes raw `svndiff` bytes, applies windows against `base` (unless `skipped`), computes MD5,
-/// SHA-1, and `HashedWindows` in one worker job, and checks declared result expectations.
+/// Abort reason inside [`run_svndiff`].
+enum SvndiffRunAbort {
+  /// Hard stream or delta error propagated to replay.
+  Outcome(TextOutcome),
+  /// Expanded target would exceed the derived wave byte ceiling; drop target and stream on-shard.
+  TargetOverCap,
+}
+
+/// Decodes raw `svndiff` bytes, applies windows against `base` (unless `skipped`) within
+/// `max_target_bytes`, computes MD5, SHA-1, and `HashedWindows` in one worker job, and checks
+/// declared result expectations. If target expansion would exceed `max_target_bytes`, drops the
+/// partial target buffer immediately and returns [`TextOutcome::Fallback`] so replay streams
+/// window-by-window under per-window `ShardBudget` enforcement.
 pub(crate) fn apply_and_hash_delta(
   raw_delta: Vec<u8>,
   base: &[u8],
   expected: (Option<Md5>, Option<Sha1>),
-  (window, admission): (usize, usize),
+  (window, admission, max_target_bytes): (usize, usize, usize),
   skipped: bool,
 ) -> TextOutcome {
-  let (target, digests) = match run_svndiff(&raw_delta, base, admission, skipped) {
-    Ok(result) => result,
-    Err(outcome) => return outcome,
-  };
+  let (target, digests) =
+    match run_svndiff(&raw_delta, base, (admission, max_target_bytes), skipped) {
+      Ok(result) => result,
+      Err(SvndiffRunAbort::TargetOverCap) => return TextOutcome::Fallback(raw_delta),
+      Err(SvndiffRunAbort::Outcome(outcome)) => return outcome,
+    };
   if skipped {
     return TextOutcome::SkippedOk;
   }
@@ -165,7 +228,7 @@ pub(crate) fn apply_and_hash_delta(
   }
   let size = u64::try_from(target.len()).unwrap_or(u64::MAX);
   let Some(data) = prehash_bytes(target, window) else {
-    return TextOutcome::StreamError(DumpError::DigestFailed);
+    return TextOutcome::Corrupt;
   };
   TextOutcome::Ready {
     data,
@@ -176,15 +239,16 @@ pub(crate) fn apply_and_hash_delta(
 }
 
 /// Decodes `raw_delta` with `svndiff::Decoder` under `admission` and applies windows onto `base`
-/// while feeding a running [`Digests`] context when `!skipped`.
+/// within `max_target_bytes` while feeding a running [`Digests`] context when `!skipped`.
 fn run_svndiff(
   raw_delta: &[u8],
   base: &[u8],
-  admission: usize,
+  (admission, max_target_bytes): (usize, usize),
   skipped: bool,
-) -> Result<(Vec<u8>, Digests), TextOutcome> {
+) -> Result<(Vec<u8>, Digests), SvndiffRunAbort> {
   let mut decoder = Decoder::new();
-  let mut digests = Digests::new().map_err(TextOutcome::StreamError)?;
+  let mut digests =
+    Digests::new().map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?;
   let mut target = Vec::new();
   let mut win_buf = Vec::new();
   let mut offset = 0usize;
@@ -193,7 +257,7 @@ fn run_svndiff(
     let consumed = decode_one_svndiff(
       &mut decoder,
       rest,
-      admission,
+      (admission, max_target_bytes),
       (base, skipped),
       (&mut win_buf, &mut target, &mut digests),
     )?;
@@ -201,7 +265,7 @@ fn run_svndiff(
   }
   decoder
     .finish(&[])
-    .map_err(|err| TextOutcome::StreamError(DumpError::Svndiff(err)))?;
+    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(DumpError::Svndiff(err))))?;
   Ok((target, digests))
 }
 
@@ -209,46 +273,55 @@ fn run_svndiff(
 fn decode_one_svndiff(
   decoder: &mut Decoder,
   rest: &[u8],
-  admission: usize,
+  (admission, max_target_bytes): (usize, usize),
   (base, skipped): (&[u8], bool),
   (win_buf, target, digests): (&mut Vec<u8>, &mut Vec<u8>, &mut Digests),
-) -> Result<usize, TextOutcome> {
-  match decoder
-    .decode(rest)
-    .map_err(|err| TextOutcome::StreamError(DumpError::Svndiff(err)))?
+) -> Result<usize, SvndiffRunAbort> {
+  let remaining = u64::try_from(rest.len()).unwrap_or(u64::MAX);
+  match decode_svndiff_step(decoder, rest, remaining, admission)
+    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?
   {
-    Decoded::Header { consumed, .. } => {
-      check_svndiff_admission(consumed, admission)?;
-      Ok(consumed)
-    }
-    Decoded::Window { window, consumed } => {
-      check_svndiff_admission(consumed, admission)?;
+    SvndiffStep::Header { consumed, .. } => Ok(consumed),
+    SvndiffStep::Window { window, consumed } => {
       if !skipped {
-        let view = source_slice(base, window.source_offset, window.source_len)
-          .ok_or(TextOutcome::DeltaError(SvndiffError::SourceShort))?;
-        win_buf.clear();
-        apply_svndiff(&window, view, win_buf).map_err(TextOutcome::DeltaError)?;
-        digests.update(win_buf).map_err(TextOutcome::StreamError)?;
-        target.extend_from_slice(win_buf);
+        apply_checked_window(&window, base, max_target_bytes, (win_buf, target, digests))?;
       }
       Ok(consumed)
     }
-    Decoded::NeedMore { needed } => {
-      check_svndiff_admission(needed, admission)?;
-      Err(TextOutcome::StreamError(DumpError::Svndiff(
-        SvndiffError::UnexpectedEnd,
-      )))
-    }
+    SvndiffStep::NeedMore => Err(SvndiffRunAbort::Outcome(TextOutcome::StreamError(
+      DumpError::Svndiff(SvndiffError::UnexpectedEnd),
+    ))),
   }
 }
 
+/// Applies one decoded window into `target` if the expanded length stays within `max_target_bytes`.
+fn apply_checked_window(
+  window: &Window,
+  base: &[u8],
+  max_target_bytes: usize,
+  (win_buf, target, digests): (&mut Vec<u8>, &mut Vec<u8>, &mut Digests),
+) -> Result<(), SvndiffRunAbort> {
+  let win_len = usize::try_from(window.target_len).unwrap_or(usize::MAX);
+  if target.len().saturating_add(win_len) > max_target_bytes {
+    return Err(SvndiffRunAbort::TargetOverCap);
+  }
+  let view = source_slice(base, window.source_offset, window.source_len).ok_or(
+    SvndiffRunAbort::Outcome(TextOutcome::DeltaError(SvndiffError::SourceShort)),
+  )?;
+  win_buf.clear();
+  apply_svndiff(window, view, win_buf)
+    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::DeltaError(err)))?;
+  digests
+    .update(win_buf)
+    .map_err(|err| SvndiffRunAbort::Outcome(TextOutcome::StreamError(err)))?;
+  target.extend_from_slice(win_buf);
+  Ok(())
+}
+
 /// Enforces the dump reader's `Admission` ceiling on a decoded svndiff frame.
-fn check_svndiff_admission(needed: usize, admitted: usize) -> Result<(), TextOutcome> {
+fn check_svndiff_admission(needed: usize, admitted: usize) -> Result<(), DumpError> {
   if needed > admitted {
-    return Err(TextOutcome::StreamError(DumpError::PastAdmission {
-      needed,
-      admitted,
-    }));
+    return Err(DumpError::PastAdmission { needed, admitted });
   }
   Ok(())
 }
@@ -300,15 +373,16 @@ impl ImportTexts {
   pub(crate) fn admit_prehashed(
     &mut self,
     store: &mut ContentStore,
-    data: &PreHashedData,
+    data: PreHashedData,
   ) -> Result<ContentIdentity, TextRefused> {
-    let made = match data {
+    let len = data.len();
+    let made = match &data {
       PreHashedData::Empty(_) => store.put_object(&[]),
       PreHashedData::Windows(hashed) => store.put_object_hashed_windows(hashed),
     }
     .map_err(|refusal| refused(&refusal))?;
     if !store.holds_whole(&made) {
-      let bytes = data.clone_bytes();
+      let bytes = data.into_bytes();
       if let Err(refusal) = store.bring_back_object(&made, &bytes) {
         let _ = store.release(&made);
         return Err(refused(&refusal));
@@ -319,7 +393,7 @@ impl ImportTexts {
       return Err(refused(&refusal));
     }
     let identity = made.0;
-    self.sealed.push((identity, data.len()));
+    self.sealed.push((identity, len));
     Ok(identity)
   }
 

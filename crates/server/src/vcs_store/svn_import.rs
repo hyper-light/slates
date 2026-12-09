@@ -1,51 +1,48 @@
 //! A Subversion dump imported into its repository on the repository's owner shard (A-652 part 3; §4.17.4 piece 6 and
-//! item 3.5; §4.15; §4.3; A-628, A-655).
+//! item 3.5; §4.15; §4.3; A-628, A-655, W13.2-D1).
 //!
 //! **What it does.** A Subversion repository `CreateRepository` made holds revision 0 and its creation's record. An
 //! import gives it the history a stock `svnadmin dump` wrote (format 2 or 3): the dump's file is read from the host as a
-//! base is, read-only (§4.15), and `slates-svn`'s import (`Importer`, A-628) reads it as `svnadmin load` does, handing
-//! over each record it makes. Each revision is landed as a client's commit lands one (`repository::svn_commit::
-//! land_revision`: checked, landed whole on the node's changeset store, then the green's next version and a reference
-//! to the changeset one entry of the register, then applied; C2); the UUID and revision 0's properties through the
-//! landing for a record that moves no version (`svn_commit::land_record`). A record handed over ends its turn and lands
-//! before the import reads on ([`land_owed`]). So every imported revision is durable as it lands and a recovery reaches it, and a refusal
-//! keeps the revisions before it, as `svnadmin load` keeps them. The history keeps the stream's revision numbers: a dump
-//! continues the repository's history (revision 0 into one that holds no revision but 0, else the revision after its
-//! youngest), so a dump made in parts loads part after part.
+//! base is, read-only (§4.15), framed through `Reader::with_deferred_digests`, verified and pre-hashed off-shard across
+//! topological `BulkPool` waves (MD5 + SHA-1 + `HashedWindows` BLAKE3 via safe `blake3::hazmat`, with single-pass
+//! `svndiff` delta application bounded by `wave_budget_bytes`), and replayed in exact stream order into `slates-svn`'s
+//! [`Importer`] and `ContentStore::put_object_hashed_windows`. Single texts exceeding `wave_budget_bytes` (or deltas
+//! whose base cannot be resolved statically or whose target expansion exceeds `wave_budget_bytes`) bypass whole-file
+//! wave buffering and stream window-by-window through `Importer` + `ContentStore::put_window` under per-window
+//! `ShardBudget` enforcement. Each revision lands as a batched changeset (`repository::svn_commit::staging`), and every
+//! unversioned record (UUID, revision 0 properties) lands through `svn_commit::land_record` before the import reads on
+//! ([`land_owed`]). So every landed batch is durable and recoverable, a refusal keeps revisions landed before it, and
+//! resumed streams verify skipped whole-text digests and delta syntax with exact `Reader::new` parity.
 //!
-//! **Turns.** An import runs on the owner shard a turn at a time ([`turn`], [`run`]): within a turn it reads the file a
-//! slice at a time (the machine's copy slice, `DaemonConfig::copy_slice_bytes`, or what the reader asks for when that is
-//! more), hands each to the import and commits what it hands back, until the turn's time is spent
-//! (`DaemonConfig::copy_slice_ns`), at least one unit; a yield follows, so the shard serves its inbox between turns. A
-//! revision's step is one unit, as a client's commit is (the step is not sliced, A-655 part 2b's).
+//! **Turns.** An import runs on the owner shard a turn at a time ([`turn`], [`run`]): within a turn it steps any sliced
+//! revision close, frames a bounded wave, replays a `BulkPool`-verified wave, or streams an oversized text within
+//! `DaemonConfig::copy_slice_ns`, at least one unit; a yield follows, so the shard serves its inbox between turns.
 //!
-//! **Bounds.** The reader holds at most its admission: one client region's bytes, what one request of the
-//! version-control edge may hold, as a Mercurial import's room is (`hg_import::room_of`); a line, a property entry or an
-//! svndiff window past it refuses the dump. The records are lent every byte the shard could admit for each call
-//! (`lend_svn`), so a revision's texts may be as large as the shard can hold; what the import holds between its turns
-//! (its read buffer, the open revision's properties, its transaction's new property lists) is charged to the shard's
-//! budget as retention at the end of each turn, trued up, and given back when it ends. Its texts it never holds: each is
-//! put into the shard's content store a piece at a time as the dump is read, charged there as it is kept ([`texts`];
-//! goal 93, P7 finding (2)), and handed to its revision's landing. One import a repository at a time.
+//! **Bounds.** The reader holds at most its admission (`hg_import::room_of`): a line, property entry, or svndiff frame
+//! past it refuses the dump. Framed waves are bounded by [`wave_budget_bytes`] (derived from `window * workers`, capped
+//! by half `staging::texts_bound`, half `room_of`, and half `state.store.admittable()`, with no `.max(window)` floor so
+//! tight-budget texts stream directly via `StreamingHuge`). Every framed event (`size_of::<FramedEvent>()` + payload),
+//! `RawText` slot, pre-hashed outcome, fallback delta, and `StreamingHuge` `delta_tail` is charged to shard retention,
+//! with excess retention credited back before `within_budget` lends room. One import a repository at a time.
 //!
 //! **Cancellation.** The import lives in the shard's map keyed by its repository, and the task that runs it holds the key
 //! alone, so a task dropped between turns leaks nothing; freeing the repository gives the import back ([`abandon`]).
 //!
 //! **Across a restart.** A restart ends an import between its records: the revisions committed are the log's and are
-//! recovered; the import is not, and a request sent again begins a new one, which refuses a stream that starts before
-//! the revision after the youngest (`E160006`), so a dump of the revisions after it is what loads next.
+//! recovered; the import is not, and a request sent again begins a new one, resuming committed revisions when their
+//! properties match and refusing out-of-sequence streams (`E160006`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use slates_db::catalog::{Principal, RepositoryId};
 use slates_svn::commit::record::Record;
 use slates_svn::dump::{
-  Admission, DumpError, Event, Format, NodeAction, NodeHeader, Property, Read, Reader,
-  RevisionHeader, TextSection, Uuid,
+  Admission, Digests, DumpError, Event, Format, Md5, NodeAction, NodeHeader, Property, Read,
+  Reader, RevisionHeader, Sha1, TextSection, Uuid, check_text,
 };
 use slates_svn::index::{ContentIdentity, NodeKind};
 use slates_svn::migration::{Importer, Importing as Imported, MigrationRefusal};
-use slates_svn::svndiff::{Decoded, Decoder};
+use slates_svn::svndiff::Decoder;
 use slates_vfs::host::{HostDir, HostError, HostFile, HostFs};
 
 use super::hg_import::room_of;
@@ -136,8 +133,6 @@ pub(crate) struct Importing {
   flush_admission: bool,
   /// Current framed/preparing/replaying/streaming wave (W13.2-D1).
   wave: Option<WaveState>,
-  /// Revision number most recently framed by `reader`.
-  framed_revision: Option<u64>,
   /// Single node header deferred when a single text exceeds the wave byte budget (streamed directly
   /// once prior framed events replay).
   pushed_node: Option<NodeHeader>,
@@ -344,7 +339,6 @@ pub(crate) fn begin(
     flush_end: false,
     flush_admission: false,
     wave: None,
-    framed_revision: None,
     pushed_node: None,
     open_rev_touched: BTreeSet::new(),
     open_rev_dir_dirty: Vec::new(),
@@ -620,9 +614,10 @@ enum FramedEvent {
 }
 
 impl FramedEvent {
-  /// Estimated retained heap bytes for shard retention charging.
+  /// Estimated retained heap bytes for shard retention charging, including the enum slot itself so
+  /// metadata-only and empty-revision waves cannot grow unboundedly past `wave_budget_bytes`.
   fn retained_bytes(&self) -> u64 {
-    let bytes = match self {
+    let payload = match self {
       Self::Node { header, .. } => header
         .path
         .len()
@@ -631,7 +626,8 @@ impl FramedEvent {
       Self::PropertyDelete { name } => name.len(),
       Self::Format(_) | Self::Uuid(_) | Self::Revision(_) | Self::PropertiesEnd | Self::End => 0,
     };
-    u64::try_from(bytes).unwrap_or(u64::MAX)
+    let total = core::mem::size_of::<Self>().saturating_add(payload);
+    u64::try_from(total).unwrap_or(u64::MAX)
   }
 }
 
@@ -653,6 +649,14 @@ struct FramedBatch {
   huge_next: bool,
 }
 
+impl FramedBatch {
+  /// Pushes `event` and adds its retained byte footprint to `self.bytes`.
+  fn push_event(&mut self, event: FramedEvent) {
+    self.bytes = self.bytes.saturating_add(event.retained_bytes());
+    self.events.push(event);
+  }
+}
+
 /// Framing cursor collecting one [`FramedBatch`] from `Importing::reader`.
 #[derive(Default)]
 struct FramingState {
@@ -662,7 +666,7 @@ struct FramingState {
 }
 
 /// Active fallback raw `svndiff` delta fed through `Importer`'s streaming window path when its base
-/// could not be statically resolved (e.g. multi-wave intra-revision overwrite or malformed copy).
+/// could not be statically resolved (e.g. multi-wave intra-revision overwrite or over-cap delta).
 struct FallbackDelta {
   raw: Vec<u8>,
   offset: usize,
@@ -682,12 +686,32 @@ struct ReplayingWave {
   huge_next: bool,
 }
 
+impl ReplayingWave {
+  /// Retained heap bytes of this replaying wave, including any active fallback delta buffer.
+  fn retained_bytes(&self) -> u64 {
+    let fallback = self
+      .fallback_delta
+      .as_ref()
+      .map_or(0, |fb| u64::try_from(fb.raw.len()).unwrap_or(u64::MAX));
+    self.bytes.saturating_add(fallback)
+  }
+}
+
 /// Streaming state for a single oversized text (> wave budget) that streams directly piece-by-piece
 /// without buffering the file whole on the heap.
 struct HugeTextState {
   header: Option<NodeHeader>,
   is_delta: bool,
   in_properties: bool,
+  /// Declared whole-text MD5/SHA-1 expectations verified even in skipped revisions for exact
+  /// `Reader::new` parity (`MigrationRefusal::Stream(DumpError::ChecksumMismatch)`).
+  expected: (Option<Md5>, Option<Sha1>),
+  /// Running whole-text digester when `!is_delta` and `expected` names a checksum.
+  digests: Option<Digests>,
+  /// Remaining undecoded bytes in a huge delta section for `UnexpectedEnd` vs `PastAdmission`.
+  delta_remaining: u64,
+  /// Whether `delta_tail` still holds unconsumed bytes paused mid-piece by `spent()`.
+  delta_paused: bool,
   decoder: Decoder,
   delta_tail: Vec<u8>,
 }
@@ -699,13 +723,30 @@ impl HugeTextState {
       .as_ref()
       .is_some_and(|section| section.delta.is_some());
     let in_properties = header.properties.is_some();
+    let expected = header
+      .text
+      .filter(|section| section.delta.is_none())
+      .map_or((None, None), |section| (section.md5, section.sha1));
+    let delta_remaining = header
+      .text
+      .filter(|section| section.delta.is_some())
+      .map_or(0, |section| section.length);
     Self {
       header: Some(header),
       is_delta,
       in_properties,
+      expected,
+      digests: None,
+      delta_remaining,
+      delta_paused: false,
       decoder: Decoder::new(),
       delta_tail: Vec::new(),
     }
+  }
+
+  /// Retained bytes of any buffered svndiff tail in this huge-text stream.
+  fn retained_bytes(&self) -> u64 {
+    u64::try_from(self.delta_tail.len()).unwrap_or(u64::MAX)
   }
 }
 
@@ -723,16 +764,17 @@ impl WaveState {
     match self {
       Self::Framing(framing) => framing.batch.bytes,
       Self::PendingPrepare(batch) => batch.bytes,
-      Self::Replaying(replaying) => replaying.bytes,
-      Self::StreamingHuge(_) => 0,
+      Self::Replaying(replaying) => replaying.retained_bytes(),
+      Self::StreamingHuge(huge) => huge.retained_bytes(),
     }
   }
 }
 
 /// Derived: raw text byte budget for one framed wave of `svn_import` (W13.2-D1, R3). Targets one
-/// content-store window per live `BulkPool` worker so every helper receives work, bounded by half
-/// the batch texts bound (`staging::texts_bound`), half the import room (`room_of`), and half the
-/// shard's admittable room, floored at one window.
+/// content-store window per live `BulkPool` worker so every helper receives work, strictly bounded
+/// by half the batch texts bound (`staging::texts_bound`), half the import room (`room_of`), and
+/// half the shard's admittable room (no `.max(window)` floor so tight-budget texts stream directly
+/// via `StreamingHuge` with zero double-charging).
 fn wave_budget_bytes(state: &mut ShardState, id: RepositoryId) -> u64 {
   let window = state
     .vcs_stores
@@ -747,8 +789,7 @@ fn wave_budget_bytes(state: &mut ShardState, id: RepositoryId) -> u64 {
   let texts_cap = crate::repository::svn_commit::staging::texts_bound(state, id).bytes / 2;
   let room_cap = room_of(state) / 2;
   let admittable_cap = state.store.admittable() / 2;
-  let cap = texts_cap.min(room_cap).min(admittable_cap).max(window);
-  target.min(cap).max(window)
+  target.min(texts_cap).min(room_cap).min(admittable_cap)
 }
 
 /// Frames dump events and raw text/delta payloads from `Importing::reader` up to `wave_budget_bytes`
@@ -764,7 +805,7 @@ fn frame_wave_unit(
   let budget = wave_budget_bytes(state, id);
   loop {
     importing.fill(slice)?;
-    match step_frame_reader(importing, &mut framing, budget) {
+    match step_frame_reader(importing, &mut framing, (budget, slice)) {
       Ok(FrameStep::Continue) => {
         if slates_rt::futures::now_ns() >= deadline {
           state.count(IMPORT_PAUSES, 1);
@@ -799,20 +840,19 @@ enum FrameStep {
 fn step_frame_reader(
   importing: &mut Importing,
   framing: &mut FramingState,
-  budget: u64,
+  (budget, slice): (u64, usize),
 ) -> Result<FrameStep, DumpError> {
   let Importing {
     reader,
     buffer,
     ended,
     needed,
-    framed_revision,
     pushed_node,
     ..
   } = importing;
   let step = match reader.read(buffer, *ended)? {
     Read::Event { event, consumed } => {
-      let action = record_framed_event((framed_revision, pushed_node), framing, event, budget);
+      let action = record_framed_event(pushed_node, framing, event, (budget, slice));
       (consumed, Some(action))
     }
     Read::NeedMore {
@@ -823,7 +863,7 @@ fn step_frame_reader(
       (consumed, None)
     }
     Read::End => {
-      framing.batch.events.push(FramedEvent::End);
+      framing.batch.push_event(FramedEvent::End);
       return Ok(FrameStep::Ready);
     }
   };
@@ -836,58 +876,33 @@ fn step_frame_reader(
 
 /// Records one decoded `Event` from `Reader::with_deferred_digests` into `framing`.
 fn record_framed_event(
-  (framed_revision, pushed_node): (&mut Option<u64>, &mut Option<NodeHeader>),
+  pushed_node: &mut Option<NodeHeader>,
   framing: &mut FramingState,
   event: Event<'_>,
-  budget: u64,
+  (budget, slice): (u64, usize),
 ) -> FrameStep {
   match event {
     Event::Format(format) => {
-      framing.batch.events.push(FramedEvent::Format(format));
+      framing.batch.push_event(FramedEvent::Format(format));
       FrameStep::Continue
     }
     Event::Uuid(uuid) => {
-      framing.batch.events.push(FramedEvent::Uuid(uuid));
+      framing.batch.push_event(FramedEvent::Uuid(uuid));
       FrameStep::Continue
     }
     Event::Revision(header) => {
-      *framed_revision = Some(header.number);
       framing.in_properties = header.properties.is_some();
-      framing.batch.events.push(FramedEvent::Revision(header));
-      FrameStep::Continue
-    }
-    Event::Node(header) => record_framed_node(pushed_node, framing, header, budget),
-    Event::Property(prop) => {
-      let ev = match prop {
-        Property::Set { name, value } => FramedEvent::PropertySet {
-          name: name.to_vec(),
-          value: value.to_vec(),
-        },
-        Property::Delete { name } => FramedEvent::PropertyDelete {
-          name: name.to_vec(),
-        },
-      };
-      framing.batch.bytes = framing.batch.bytes.saturating_add(ev.retained_bytes());
-      framing.batch.events.push(ev);
-      FrameStep::Continue
-    }
-    Event::PropertiesEnd => {
-      framing.in_properties = false;
-      framing.batch.events.push(FramedEvent::PropertiesEnd);
+      framing.batch.push_event(FramedEvent::Revision(header));
       check_wave_cutoff(framing, budget)
     }
-    Event::Text(piece) => {
-      if let Some(slot) = framing.open_text
-        && let Some(raw) = framing.batch.texts.get_mut(slot)
-      {
-        raw.raw.extend_from_slice(piece);
-        framing.batch.bytes = framing
-          .batch
-          .bytes
-          .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
-      }
-      FrameStep::Continue
+    Event::Node(header) => record_framed_node(pushed_node, framing, header, (budget, slice)),
+    Event::Property(prop) => record_framed_property(framing, prop),
+    Event::PropertiesEnd => {
+      framing.in_properties = false;
+      framing.batch.push_event(FramedEvent::PropertiesEnd);
+      check_wave_cutoff(framing, budget)
     }
+    Event::Text(piece) => record_framed_text(framing, piece),
     Event::TextEnd => {
       framing.open_text = None;
       check_wave_cutoff(framing, budget)
@@ -896,13 +911,42 @@ fn record_framed_event(
   }
 }
 
+/// Appends one decoded property event into `framing`.
+fn record_framed_property(framing: &mut FramingState, prop: Property<'_>) -> FrameStep {
+  let ev = match prop {
+    Property::Set { name, value } => FramedEvent::PropertySet {
+      name: name.to_vec(),
+      value: value.to_vec(),
+    },
+    Property::Delete { name } => FramedEvent::PropertyDelete {
+      name: name.to_vec(),
+    },
+  };
+  framing.batch.push_event(ev);
+  FrameStep::Continue
+}
+
+/// Appends one decoded text slice to the currently open [`RawText`] slot.
+fn record_framed_text(framing: &mut FramingState, piece: &[u8]) -> FrameStep {
+  if let Some(slot) = framing.open_text
+    && let Some(raw) = framing.batch.texts.get_mut(slot)
+  {
+    raw.raw.extend_from_slice(piece);
+    framing.batch.bytes = framing
+      .batch
+      .bytes
+      .saturating_add(u64::try_from(piece.len()).unwrap_or(u64::MAX));
+  }
+  FrameStep::Continue
+}
+
 /// Records a framed [`NodeHeader`], deferring a single oversized text (> `budget`) to direct
 /// streaming once prior events replay.
 fn record_framed_node(
   pushed_node: &mut Option<NodeHeader>,
   framing: &mut FramingState,
   header: NodeHeader,
-  budget: u64,
+  (budget, slice): (u64, usize),
 ) -> FrameStep {
   if header
     .text
@@ -916,28 +960,29 @@ fn record_framed_node(
   framing.in_properties = header.properties.is_some();
   let text_slot = header.text.map(|section| {
     let slot = framing.batch.texts.len();
-    let reserve = usize::try_from(section.length).unwrap_or(0);
+    let reserve = usize::try_from(section.length).unwrap_or(slice).min(slice);
     framing.batch.texts.push(RawText {
       section,
       raw: Vec::with_capacity(reserve),
       incomplete_error: None,
     });
+    framing.batch.bytes = framing
+      .batch
+      .bytes
+      .saturating_add(u64::try_from(core::mem::size_of::<RawText>()).unwrap_or(u64::MAX));
     framing.open_text = Some(slot);
     slot
   });
-  let ev = FramedEvent::Node { header, text_slot };
-  framing.batch.bytes = framing.batch.bytes.saturating_add(ev.retained_bytes());
-  framing.batch.events.push(ev);
+  framing
+    .batch
+    .push_event(FramedEvent::Node { header, text_slot });
   check_wave_cutoff(framing, budget)
 }
 
-/// Cuts off the wave between records once buffered bytes reach `budget`.
+/// Cuts off the wave between complete records once buffered bytes reach `budget` (including
+/// metadata-only and empty-revision waves where `batch.texts` is empty).
 fn check_wave_cutoff(framing: &FramingState, budget: u64) -> FrameStep {
-  if framing.open_text.is_none()
-    && !framing.in_properties
-    && !framing.batch.texts.is_empty()
-    && framing.batch.bytes >= budget
-  {
+  if framing.open_text.is_none() && !framing.in_properties && framing.batch.bytes >= budget {
     FrameStep::Ready
   } else {
     FrameStep::Continue
@@ -1150,12 +1195,16 @@ enum SlotPlan {
 struct WavePlan {
   plans: Vec<SlotPlan>,
   waves: Vec<Vec<usize>>,
-  needed_as_base: Vec<bool>,
   committed_bases: Vec<(ContentIdentity, u64)>,
 }
 
 /// Builds the topological wave plan for `batch` against `records` and any paths already touched in
 /// the currently open revision before this wave.
+///
+/// Seeds `VirtualTree` with `open_dir_dirty` and `open_touched` before iterating `batch.events` so
+/// dirty paths/prefixes from the uncommitted open revision resolve to `PathText::Deferred`
+/// (`SlotPlan::Fallback`) across `open_rev`, `open_rev + 1`, ..., and inside `snapshots[open_rev]`
+/// until overwritten by a later event in this wave.
 fn plan_waves(
   records: &slates_svn::migration::Repository,
   batch: &FramedBatch,
@@ -1166,6 +1215,12 @@ fn plan_waves(
   let youngest = records.youngest();
   let mut snapshots: BTreeMap<u64, VirtualTree> = BTreeMap::new();
   let mut tree = VirtualTree::default();
+  for prefix in open_dir_dirty {
+    tree.clear_prefix(prefix);
+  }
+  for path in open_touched {
+    tree.files.insert(path.clone(), None);
+  }
   let mut current_rev = open_rev;
   let mut plans: Vec<Option<SlotPlan>> = (0..batch.texts.len()).map(|_| None).collect();
   for ev in &batch.events {
@@ -1184,13 +1239,7 @@ fn plan_waves(
         plan_node_event(
           records,
           (youngest, rev, skipped),
-          (
-            &mut tree,
-            &snapshots,
-            open_rev,
-            open_touched,
-            open_dir_dirty,
-          ),
+          (&mut tree, &snapshots),
           (header, *text_slot),
           (&batch.texts, &mut plans),
         );
@@ -1205,42 +1254,19 @@ fn plan_waves(
 fn plan_node_event(
   records: &slates_svn::migration::Repository,
   (youngest, rev, skipped): (u64, u64, bool),
-  (tree, snapshots, open_rev, open_touched, open_dir_dirty): (
-    &mut VirtualTree,
-    &BTreeMap<u64, VirtualTree>,
-    Option<u64>,
-    &BTreeSet<String>,
-    &[String],
-  ),
+  (tree, snapshots): (&mut VirtualTree, &BTreeMap<u64, VirtualTree>),
   (header, text_slot): (&NodeHeader, Option<usize>),
   (texts, plans): (&[RawText], &mut [Option<SlotPlan>]),
 ) {
   if skipped {
-    if let Some(slot) = text_slot
-      && let Some(raw) = texts.get(slot)
-      && let Some(plan) = plans.get_mut(slot)
-    {
-      *plan = Some(if let Some(err) = raw.incomplete_error {
-        SlotPlan::Incomplete(err)
-      } else if raw.section.delta.is_some() {
-        SlotPlan::SkippedDelta
-      } else {
-        SlotPlan::Whole { skipped: true }
-      });
-    }
+    assign_skipped_plan(text_slot, texts, plans);
     return;
   }
   let Some(path) = Importer::canonicalize_path(&header.path) else {
     assign_fallback_or_incomplete(text_slot, texts, plans);
     return;
   };
-  let base_before = apply_virtual_node(
-    tree,
-    snapshots,
-    (youngest, rev, open_rev),
-    (open_touched, open_dir_dirty),
-    (&path, header),
-  );
+  let base_before = apply_virtual_node(tree, snapshots, (youngest, rev), (&path, header));
   let Some(slot) = text_slot else {
     return;
   };
@@ -1252,6 +1278,26 @@ fn plan_node_event(
     *entry = Some(resolved);
   }
   tree.files.insert(path, Some(PathText::InBatch(slot)));
+}
+
+/// Assigns a skipped-revision slot plan (`Whole { skipped: true }`, `SkippedDelta`, or `Incomplete`).
+fn assign_skipped_plan(
+  text_slot: Option<usize>,
+  texts: &[RawText],
+  plans: &mut [Option<SlotPlan>],
+) {
+  if let Some(slot) = text_slot
+    && let Some(raw) = texts.get(slot)
+    && let Some(plan) = plans.get_mut(slot)
+  {
+    *plan = Some(if let Some(err) = raw.incomplete_error {
+      SlotPlan::Incomplete(err)
+    } else if raw.section.delta.is_some() {
+      SlotPlan::SkippedDelta
+    } else {
+      SlotPlan::Whole { skipped: true }
+    });
+  }
 }
 
 /// Assigns `Incomplete` or `Fallback` when a node path could not be canonicalized.
@@ -1276,8 +1322,7 @@ fn assign_fallback_or_incomplete(
 fn apply_virtual_node(
   tree: &mut VirtualTree,
   snapshots: &BTreeMap<u64, VirtualTree>,
-  (youngest, rev, open_rev): (u64, u64, Option<u64>),
-  (open_touched, open_dir_dirty): (&BTreeSet<String>, &[String]),
+  (youngest, rev): (u64, u64),
   (path, header): (&str, &NodeHeader),
 ) -> PathText {
   match header.action {
@@ -1285,13 +1330,7 @@ fn apply_virtual_node(
       tree.clear_prefix(path);
       PathText::Deferred
     }
-    NodeAction::Change => {
-      if open_rev == Some(rev) && is_open_rev_dirty(path, open_touched, open_dir_dirty) {
-        PathText::Deferred
-      } else {
-        tree.resolve(path, snapshots, youngest)
-      }
-    }
+    NodeAction::Change => tree.resolve(path, snapshots, youngest),
     NodeAction::Add | NodeAction::Replace => {
       if header.action == NodeAction::Replace {
         tree.clear_prefix(path);
@@ -1323,45 +1362,54 @@ fn apply_virtual_add(
     return PathText::Deferred;
   }
   if header.kind == Some(NodeKind::Directory) {
-    let op = if copy.revision <= youngest {
-      DirOp::CopyCommitted {
-        dst: path.to_owned(),
-        rev: copy.revision,
-        src: src_path,
-      }
-    } else {
-      DirOp::CopyInBatch {
-        dst: path.to_owned(),
-        src_rev: copy.revision,
-        src: src_path,
-      }
-    };
-    tree.dir_ops.push(op);
+    apply_virtual_dir_copy(tree, (youngest, copy.revision), (path, src_path));
     return PathText::Deferred;
   }
-  let base = if copy.revision <= youngest {
-    PathText::Committed {
-      rev: copy.revision,
-      path: src_path,
-    }
-  } else {
-    snapshots
-      .get(&copy.revision)
-      .map_or(PathText::Deferred, |snap| {
-        snap.resolve(&src_path, snapshots, youngest)
-      })
-  };
-  tree.files.insert(path.to_owned(), Some(base.clone()));
-  base
+  apply_virtual_file_copy(tree, snapshots, (youngest, copy.revision), (path, src_path))
 }
 
-/// Checks whether `path` was modified or beneath a copied/cleared dir in an earlier wave of the
-/// same open revision.
-fn is_open_rev_dirty(path: &str, touched: &BTreeSet<String>, dir_dirty: &[String]) -> bool {
-  touched.contains(path)
-    || dir_dirty
-      .iter()
-      .any(|prefix| path_at_or_beneath(path, prefix))
+/// Applies a directory copy into `tree`, replacing any earlier entries under `dst`.
+fn apply_virtual_dir_copy(
+  tree: &mut VirtualTree,
+  (youngest, copy_rev): (u64, u64),
+  (dst, src): (&str, String),
+) {
+  tree.files.retain(|path, _| !path_at_or_beneath(path, dst));
+  let op = if copy_rev <= youngest {
+    DirOp::CopyCommitted {
+      dst: dst.to_owned(),
+      rev: copy_rev,
+      src,
+    }
+  } else {
+    DirOp::CopyInBatch {
+      dst: dst.to_owned(),
+      src_rev: copy_rev,
+      src,
+    }
+  };
+  tree.dir_ops.push(op);
+}
+
+/// Resolves a file copy source at `copy_rev` and records it at `dst` in `tree`.
+fn apply_virtual_file_copy(
+  tree: &mut VirtualTree,
+  snapshots: &BTreeMap<u64, VirtualTree>,
+  (youngest, copy_rev): (u64, u64),
+  (dst, src): (&str, String),
+) -> PathText {
+  let base = if copy_rev <= youngest {
+    PathText::Committed {
+      rev: copy_rev,
+      path: src,
+    }
+  } else {
+    snapshots.get(&copy_rev).map_or(PathText::Deferred, |snap| {
+      snap.resolve(&src, snapshots, youngest)
+    })
+  };
+  tree.files.insert(dst.to_owned(), Some(base.clone()));
+  base
 }
 
 /// Converts a resolved [`PathText`] into a concrete [`SlotPlan`] for `raw`.
@@ -1393,8 +1441,7 @@ fn resolve_slot_plan(
   }
 }
 
-/// Computes topological wave depths, `needed_as_base` flags, and deduplicated Wave-0 committed
-/// bases from per-slot plans.
+/// Computes topological wave depths and deduplicated Wave-0 committed bases from per-slot plans.
 fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>) -> WavePlan {
   let count = raw_plans.len();
   let plans: Vec<SlotPlan> = raw_plans
@@ -1402,17 +1449,11 @@ fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>) -> WavePlan {
     .map(|plan| plan.unwrap_or(SlotPlan::Fallback))
     .collect();
   let mut depths = vec![0usize; count];
-  let mut needed_as_base = vec![false; count];
   let mut committed_set = BTreeMap::new();
   let mut waves: Vec<Vec<usize>> = Vec::new();
   for (slot, plan) in plans.iter().enumerate() {
     let depth = match *plan {
-      SlotPlan::DeltaInBatch { pred } => {
-        if let Some(flag) = needed_as_base.get_mut(pred) {
-          *flag = true;
-        }
-        depths.get(pred).copied().unwrap_or(0).saturating_add(1)
-      }
+      SlotPlan::DeltaInBatch { pred } => depths.get(pred).copied().unwrap_or(0).saturating_add(1),
       SlotPlan::DeltaCommitted { identity, len } => {
         committed_set.entry(identity).or_insert(len);
         0
@@ -1432,7 +1473,6 @@ fn finalize_wave_plan(raw_plans: Vec<Option<SlotPlan>>) -> WavePlan {
   WavePlan {
     plans,
     waves,
-    needed_as_base,
     committed_bases: committed_set.into_iter().collect(),
   }
 }
@@ -1450,12 +1490,13 @@ async fn prepare_owed_wave(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
       };
       (batch, importing.admission_bytes)
     };
+    let max_target_bytes = usize::try_from(wave_budget_bytes(state, id)).unwrap_or(usize::MAX);
     let importing = state.vcs_stores.svn_imports.get(&id)?;
     let records = state.vcs_stores.subversion_records(id)?;
     let plan = plan_waves(
       records,
       &batch,
-      importing.framed_revision,
+      importing.importer.loading(),
       &importing.open_rev_touched,
       &importing.open_rev_dir_dirty,
     );
@@ -1463,14 +1504,14 @@ async fn prepare_owed_wave(id: RepositoryId) -> Option<Result<(), LoadFailed>> {
       usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX),
       |store| store.window(),
     );
-    Some((batch, plan, window, admission))
+    Some((batch, plan, (window, admission, max_target_bytes)))
   })?;
-  let Some((batch, plan, window, admission)) = taken else {
+  let Some((batch, plan, bounds)) = taken else {
     return Some(Ok(()));
   };
   let committed = fetch_committed_bases(id, &plan.committed_bases).await?;
   let (outcomes, parallel_bytes) =
-    execute_topological_waves(batch.texts, &plan, &committed, (window, admission)).await;
+    execute_topological_waves(batch.texts, &plan, &committed, bounds).await;
   let retained_events = batch
     .events
     .iter()
@@ -1559,7 +1600,7 @@ async fn execute_topological_waves(
   texts: Vec<RawText>,
   plan: &WavePlan,
   committed: &BTreeMap<ContentIdentity, Vec<u8>>,
-  (window, admission): (usize, usize),
+  (window, admission, max_target_bytes): (usize, usize, usize),
 ) -> (Vec<Option<texts::TextOutcome>>, u64) {
   let count = texts.len();
   let mut raw_slots: Vec<Option<RawText>> = texts.into_iter().map(Some).collect();
@@ -1595,7 +1636,13 @@ async fn execute_topological_waves(
         skipped,
       } => (
         slot,
-        texts::apply_and_hash_delta(raw, &base, expected, (window, admission), skipped),
+        texts::apply_and_hash_delta(
+          raw,
+          &base,
+          expected,
+          (window, admission, max_target_bytes),
+          skipped,
+        ),
       ),
     })
     .await;
@@ -1608,7 +1655,6 @@ async fn execute_topological_waves(
       }
     }
   }
-  let _ = &plan.needed_as_base;
   (outcomes, parallel_bytes)
 }
 
@@ -1691,6 +1737,18 @@ fn build_wave_job(
   }
 }
 
+/// Credits any drop in `importing`'s retained wave/buffer holding back to `state.store.budget`
+/// before `within_budget` lends room so dropped wave outcomes never double-charge tight shard
+/// budgets.
+fn credit_excess_holding(state: &mut ShardState, importing: &mut Importing, wave_bytes: u64) {
+  let live = importing.holding().saturating_add(wave_bytes);
+  if live < importing.charged {
+    let less = importing.charged.saturating_sub(live);
+    state.store.budget.credit_retention(less);
+    importing.charged = live;
+  }
+}
+
 /// Replays pre-verified events and `HashedWindows` texts from `replaying` into `Importer` +
 /// `ContentStore::put_object_hashed_windows` up to `deadline`.
 fn replay_wave_unit(
@@ -1700,9 +1758,10 @@ fn replay_wave_unit(
   mut replaying: ReplayingWave,
   deadline: u64,
 ) -> Result<Unit, LoadFailed> {
+  credit_excess_holding(state, importing, replaying.retained_bytes());
   crate::vcs_store::lend_svn(state, id, 0);
   let lent = replaying
-    .bytes
+    .retained_bytes()
     .max(u64::try_from(importing.buffer.len()).unwrap_or(u64::MAX));
   let answer = crate::vcs_store::within_budget(state, lent, |stores| {
     let Some((records, store)) = stores.subversion_with_content(id) else {
@@ -1716,6 +1775,7 @@ fn replay_wave_unit(
     ))
   });
   crate::vcs_store::settle_svn(state, id);
+  credit_excess_holding(state, importing, replaying.retained_bytes());
   settle_replay_step(state, id, importing, replaying, answer?)
 }
 
@@ -1785,34 +1845,17 @@ fn apply_replayed_event(
   ev: FramedEvent,
   spent: &mut dyn FnMut() -> bool,
 ) -> Result<Option<ReplayStep>, MigrationRefusal> {
-  let sink = texts::InStore::new(&mut importing.texts, store);
   match ev {
     FramedEvent::Format(format) => {
-      let _ = importing.importer.apply_framed_event(
-        (records, &sink),
-        Event::Format(format),
-        true,
-        spent,
-      )?;
-      Ok(None)
+      apply_simple_replayed((records, store), importing, Event::Format(format), spent)
     }
     FramedEvent::Uuid(uuid) => {
-      let made =
-        importing
-          .importer
-          .apply_framed_event((records, &sink), Event::Uuid(uuid), true, spent)?;
-      Ok(made.map(|record| ReplayStep::Commit(*record)))
+      apply_simple_replayed((records, store), importing, Event::Uuid(uuid), spent)
     }
     FramedEvent::Revision(header) => {
       importing.open_rev_touched.clear();
       importing.open_rev_dir_dirty.clear();
-      let made = importing.importer.apply_framed_event(
-        (records, &sink),
-        Event::Revision(header),
-        true,
-        spent,
-      )?;
-      Ok(made.map(|record| ReplayStep::Commit(*record)))
+      apply_simple_replayed((records, store), importing, Event::Revision(header), spent)
     }
     FramedEvent::Node { header, text_slot } => apply_replayed_node(
       (records, store),
@@ -1822,47 +1865,74 @@ fn apply_replayed_event(
       text_slot,
       spent,
     ),
-    FramedEvent::PropertySet { name, value } => {
-      let _ = importing.importer.apply_framed_event(
-        (records, &sink),
-        Event::Property(Property::Set {
-          name: &name,
-          value: &value,
-        }),
-        true,
-        spent,
-      )?;
-      Ok(None)
-    }
-    FramedEvent::PropertyDelete { name } => {
-      let _ = importing.importer.apply_framed_event(
-        (records, &sink),
-        Event::Property(Property::Delete { name: &name }),
-        true,
-        spent,
-      )?;
-      Ok(None)
-    }
+    FramedEvent::PropertySet { name, value } => apply_simple_replayed(
+      (records, store),
+      importing,
+      Event::Property(Property::Set {
+        name: &name,
+        value: &value,
+      }),
+      spent,
+    ),
+    FramedEvent::PropertyDelete { name } => apply_simple_replayed(
+      (records, store),
+      importing,
+      Event::Property(Property::Delete { name: &name }),
+      spent,
+    ),
     FramedEvent::PropertiesEnd => {
-      let _ = importing.importer.apply_framed_event(
-        (records, &sink),
-        Event::PropertiesEnd,
-        true,
-        spent,
-      )?;
-      drop(sink);
-      replaying.fallback_in_properties = false;
-      if let Some((slot, path)) = replaying.pending_slot.take() {
-        return admit_slot_outcome((records, store), importing, replaying, slot, &path);
-      }
-      Ok(None)
+      apply_replayed_properties_end((records, store), importing, replaying, spent)
     }
-    FramedEvent::End => match importing.importer.finish_framed_stream(records, spent)? {
-      Imported::Commit { record, .. } => Ok(Some(ReplayStep::Commit(*record))),
-      Imported::NeedMore { .. } => Ok(Some(ReplayStep::Closing)),
-      Imported::Done => Ok(Some(ReplayStep::StreamEnded)),
-      Imported::Base { text, .. } => Ok(Some(ReplayStep::NeedBase(text))),
-    },
+    FramedEvent::End => finish_replayed_stream(records, importing, spent),
+  }
+}
+
+/// Applies one non-node, non-terminal [`Event`] directly to `importing.importer` during replay.
+fn apply_simple_replayed(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  event: Event<'_>,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  let made = importing
+    .importer
+    .apply_framed_event((records, &sink), event, spent)?;
+  Ok(made.map(|record| ReplayStep::Commit(*record)))
+}
+
+/// Applies `Event::PropertiesEnd` during replay and admits any deferred node text waiting on it.
+fn apply_replayed_properties_end(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  replaying: &mut ReplayingWave,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  let _ = apply_simple_replayed((records, store), importing, Event::PropertiesEnd, spent)?;
+  replaying.fallback_in_properties = false;
+  if let Some((slot, path)) = replaying.pending_slot.take() {
+    return admit_slot_outcome((records, store), importing, replaying, slot, &path);
+  }
+  Ok(None)
+}
+
+/// Closes the framed dump stream at [`FramedEvent::End`] and maps `Imported` to [`ReplayStep`].
+fn finish_replayed_stream(
+  records: &mut slates_svn::migration::Repository,
+  importing: &mut Importing,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  match importing.importer.finish_framed_stream(records, spent)? {
+    Imported::Commit { record, .. } => Ok(Some(ReplayStep::Commit(*record))),
+    Imported::NeedMore { .. } => Ok(Some(ReplayStep::Closing)),
+    Imported::Done => Ok(Some(ReplayStep::StreamEnded)),
+    Imported::Base { text, .. } => Ok(Some(ReplayStep::NeedBase(text))),
   }
 }
 
@@ -1889,14 +1959,18 @@ fn apply_replayed_node(
       Some(texts::TextOutcome::Fallback(_))
     )
   });
-  let defer_text = !is_fallback;
   let sink = texts::InStore::new(&mut importing.texts, store);
-  let _ = importing.importer.apply_framed_event(
-    (records, &sink),
-    Event::Node(header),
-    defer_text,
-    spent,
-  )?;
+  if is_fallback {
+    let _ = importing
+      .importer
+      .apply_framed_event((records, &sink), Event::Node(header), spent)?;
+  } else {
+    let _ = importing.importer.apply_framed_event_deferred(
+      (records, &sink),
+      Event::Node(header),
+      spent,
+    )?;
+  }
   drop(sink);
   if is_fallback {
     let raw = text_slot
@@ -1933,15 +2007,19 @@ fn apply_replayed_node(
   admit_slot_outcome((records, store), importing, replaying, slot, &path_for_err)
 }
 
-/// Records paths/dirs touched in the currently open revision so subsequent waves of the same
-/// revision never mis-resolve an intra-revision delta base.
+/// Records paths/dirs structurally mutated in the currently open revision so subsequent waves of
+/// the same or later revisions never mis-resolve an intra-revision delta base. Property-only
+/// `NodeAction::Change` on a directory (e.g. root `svn:mergeinfo`) leaves child texts untouched and
+/// is excluded from `open_rev_dir_dirty`.
 fn track_open_rev_mutation(importing: &mut Importing, header: &NodeHeader) {
   let Some(path) = Importer::canonicalize_path(&header.path) else {
     return;
   };
-  if header.action == NodeAction::Delete
-    || header.kind == Some(NodeKind::Directory)
-    || header.action == NodeAction::Replace
+  if header.action == NodeAction::Change && header.kind == Some(NodeKind::Directory) {
+    return;
+  }
+  if matches!(header.action, NodeAction::Delete | NodeAction::Replace)
+    || (header.action == NodeAction::Add && header.kind == Some(NodeKind::Directory))
   {
     importing.open_rev_dir_dirty.push(path.clone());
   }
@@ -1972,53 +2050,75 @@ fn admit_slot_outcome(
       md5,
       sha1,
       size,
-    } => {
-      if importing.importer.is_skipping() {
-        return Ok(None);
-      }
-      let identity =
-        importing
-          .texts
-          .admit_prehashed(store, &data)
-          .map_err(|refused| match refused {
-            slates_svn::commit::drive::TextRefused::Room { available } => MigrationRefusal::Room {
-              needed: size,
-              room: available,
-            },
-            _ => MigrationRefusal::Corrupt,
-          })?;
-      if identity != data.identity() {
-        return Err(importing.importer.record_refusal(MigrationRefusal::Corrupt));
-      }
-      importing
-        .importer
-        .admit_verified_text(records, (identity, md5, sha1, size))?;
-      Ok(None)
-    }
+    } => admit_ready_outcome((records, store), importing, (data, md5, sha1, size)),
     texts::TextOutcome::SkippedOk => Ok(None),
     texts::TextOutcome::StreamError(err) => Err(
       importing
         .importer
         .record_refusal(MigrationRefusal::Stream(err)),
     ),
-    texts::TextOutcome::DeltaError(err) => Err(
-      importing
-        .importer
-        .record_refusal(MigrationRefusal::Delta(err)),
+    texts::TextOutcome::DeltaError(err) => {
+      admit_or_skip_refusal(&mut importing.importer, MigrationRefusal::Delta(err))
+    }
+    texts::TextOutcome::DeltaChecksumMismatch { expected, actual } => admit_or_skip_refusal(
+      &mut importing.importer,
+      MigrationRefusal::ChecksumMismatch {
+        path: path.to_owned(),
+        expected,
+        actual,
+      },
     ),
-    texts::TextOutcome::DeltaChecksumMismatch { expected, actual } => Err(
-      importing
-        .importer
-        .record_refusal(MigrationRefusal::ChecksumMismatch {
-          path: path.to_owned(),
-          expected,
-          actual,
-        }),
-    ),
-    texts::TextOutcome::Fallback(_) | texts::TextOutcome::SkippedAfterError => {
+    texts::TextOutcome::Corrupt
+    | texts::TextOutcome::Fallback(_)
+    | texts::TextOutcome::SkippedAfterError => {
       Err(importing.importer.record_refusal(MigrationRefusal::Corrupt))
     }
   }
+}
+
+/// Admits one [`texts::TextOutcome::Ready`] into `ContentStore` and onto `Importer`, skipping
+/// cleanly when the active revision is already stored.
+fn admit_ready_outcome(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  (data, md5, sha1, size): (texts::PreHashedData, Md5, Sha1, u64),
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  if importing.importer.is_skipping() {
+    return Ok(None);
+  }
+  let expected_id = data.identity();
+  let identity = importing
+    .texts
+    .admit_prehashed(store, data)
+    .map_err(|refused| match refused {
+      slates_svn::commit::drive::TextRefused::Room { available } => MigrationRefusal::Room {
+        needed: size,
+        room: available,
+      },
+      _ => MigrationRefusal::Corrupt,
+    })?;
+  if identity != expected_id {
+    return Err(importing.importer.record_refusal(MigrationRefusal::Corrupt));
+  }
+  importing
+    .importer
+    .admit_verified_text(records, (identity, md5, sha1, size))?;
+  Ok(None)
+}
+
+/// Ignores delta-application refusals on skipped revisions (`Importer::is_skipping()`) for exact
+/// parity with `Reader::new` + `Importer::take`, latching the refusal otherwise.
+fn admit_or_skip_refusal(
+  importer: &mut Importer,
+  refusal: MigrationRefusal,
+) -> Result<Option<ReplayStep>, MigrationRefusal> {
+  if importer.is_skipping() {
+    return Ok(None);
+  }
+  Err(importer.record_refusal(refusal))
 }
 
 /// Feeds windows of an active [`FallbackDelta`] into `Importer`'s streaming delta path.
@@ -2040,31 +2140,13 @@ fn step_fallback_delta(
     return Ok(None);
   };
   while !fallback.finished {
-    if fallback.offset >= fallback.raw.len() {
-      fallback.decoder.finish(&[]).map_err(|err| {
-        importing
-          .importer
-          .record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err)))
-      })?;
-      let _ =
-        importing
-          .importer
-          .apply_framed_event((records, &sink), Event::TextEnd, false, spent)?;
-      fallback.finished = true;
-      break;
-    }
-    let rest = fallback.raw.get(fallback.offset..).unwrap_or_default();
-    let (ev, consumed) =
-      decode_fallback_event(&mut fallback.decoder, rest, admission).map_err(|err| {
-        importing
-          .importer
-          .record_refusal(MigrationRefusal::Stream(err))
-      })?;
-    fallback.offset = fallback.offset.saturating_add(consumed);
-    let _ = importing
-      .importer
-      .apply_framed_event((records, &sink), ev, false, spent)?;
-    if spent() {
+    if step_one_fallback_frame(
+      (records, &sink),
+      &mut importing.importer,
+      fallback,
+      admission,
+      spent,
+    )? {
       return Ok(Some(ReplayStep::Paused));
     }
   }
@@ -2072,43 +2154,42 @@ fn step_fallback_delta(
   Ok(None)
 }
 
-/// Decodes one svndiff header or window for a fallback or oversized streaming delta.
-fn decode_fallback_event(
-  decoder: &mut Decoder,
-  rest: &[u8],
+/// Decodes and feeds one svndiff frame (or finalizes at EOF) for [`step_fallback_delta`]; returns
+/// `true` when the quantum expired and the caller should pause.
+fn step_one_fallback_frame(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  fallback: &mut FallbackDelta,
   admission: usize,
-) -> Result<(Event<'static>, usize), DumpError> {
-  match decoder.decode(rest).map_err(DumpError::Svndiff)? {
-    Decoded::Header { version, consumed } => {
-      if consumed > admission {
-        return Err(DumpError::PastAdmission {
-          needed: consumed,
-          admitted: admission,
-        });
-      }
-      Ok((Event::Delta(version), consumed))
-    }
-    Decoded::Window { window, consumed } => {
-      if consumed > admission {
-        return Err(DumpError::PastAdmission {
-          needed: consumed,
-          admitted: admission,
-        });
-      }
-      Ok((Event::Window(window), consumed))
-    }
-    Decoded::NeedMore { needed } => {
-      if needed > admission {
-        return Err(DumpError::PastAdmission {
-          needed,
-          admitted: admission,
-        });
-      }
-      Err(DumpError::Svndiff(
-        slates_svn::svndiff::SvndiffError::UnexpectedEnd,
-      ))
-    }
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<bool, MigrationRefusal> {
+  if fallback.offset >= fallback.raw.len() {
+    fallback
+      .decoder
+      .finish(&[])
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err))))?;
+    let _ = importer.apply_framed_event((records, sink), Event::TextEnd, spent)?;
+    fallback.finished = true;
+    return Ok(false);
   }
+  let rest = fallback.raw.get(fallback.offset..).unwrap_or_default();
+  let remaining = u64::try_from(rest.len()).unwrap_or(u64::MAX);
+  let step = texts::decode_svndiff_step(&mut fallback.decoder, rest, remaining, admission)
+    .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?;
+  let (ev, consumed) = match step {
+    texts::SvndiffStep::Header { version, consumed } => (Event::Delta(version), consumed),
+    texts::SvndiffStep::Window { window, consumed } => (Event::Window(window), consumed),
+    texts::SvndiffStep::NeedMore => {
+      return Err(
+        importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(
+          slates_svn::svndiff::SvndiffError::UnexpectedEnd,
+        ))),
+      );
+    }
+  };
+  fallback.offset = fallback.offset.saturating_add(consumed);
+  let _ = importer.apply_framed_event((records, sink), ev, spent)?;
+  Ok(spent())
 }
 
 /// Settles one [`replay_wave_inner`] step back onto `Importing` and the shard's counters.
@@ -2136,30 +2217,53 @@ fn settle_replay_step(
     }
     Ok(ReplayStep::NeedBase(text)) => {
       importing.wave = Some(WaveState::Replaying(replaying));
-      match base_in_ram(state, id, &text) {
-        Some(bytes) => {
-          supply(state, id, importing, (&text, bytes))?;
-          Ok(Unit::More)
-        }
-        None => {
-          importing.base_owed = Some(text);
-          Ok(Unit::Owed)
-        }
-      }
+      supply_or_owe_base(state, id, importing, text)
     }
-    Ok(ReplayStep::WaveDrained) => {
-      if replaying.huge_next
-        && let Some(header) = importing.pushed_node.take()
-      {
-        importing.wave = Some(WaveState::StreamingHuge(Box::new(HugeTextState::new(
-          header,
-        ))));
-      }
-      Ok(Unit::More)
+    Ok(ReplayStep::WaveDrained) => Ok(settle_wave_drained(state, importing, replaying)),
+    Ok(ReplayStep::StreamEnded) => {
+      drop(replaying);
+      credit_excess_holding(state, importing, 0);
+      Ok(finish_or_flush(importing))
     }
-    Ok(ReplayStep::StreamEnded) => Ok(finish_or_flush(importing)),
     Err(refusal) => Err(refused(state, refusal, importing.importer.loading())),
   }
+}
+
+/// Supplies `text` immediately from RAM when resident, or marks it owed on `importing.base_owed`.
+fn supply_or_owe_base(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  text: ContentIdentity,
+) -> Result<Unit, LoadFailed> {
+  match base_in_ram(state, id, &text) {
+    Some(bytes) => {
+      supply(state, id, importing, (&text, bytes))?;
+      Ok(Unit::More)
+    }
+    None => {
+      importing.base_owed = Some(text);
+      Ok(Unit::Owed)
+    }
+  }
+}
+
+/// Drops a drained [`ReplayingWave`], releases its retained charge, and starts `StreamingHuge`
+/// when an oversized node triggered the wave cutoff.
+fn settle_wave_drained(
+  state: &mut ShardState,
+  importing: &mut Importing,
+  replaying: ReplayingWave,
+) -> Unit {
+  let huge_next = replaying.huge_next;
+  drop(replaying);
+  credit_excess_holding(state, importing, 0);
+  if huge_next && let Some(header) = importing.pushed_node.take() {
+    importing.wave = Some(WaveState::StreamingHuge(Box::new(HugeTextState::new(
+      header,
+    ))));
+  }
+  Unit::More
 }
 
 /// Streams a single oversized node (> wave budget) directly piece-by-piece through `Importer` and
@@ -2172,9 +2276,14 @@ fn stream_huge_unit(
   deadline: u64,
 ) -> Result<Unit, LoadFailed> {
   let slice = usize::try_from(state.config.copy_slice_bytes()).unwrap_or(usize::MAX);
-  importing.fill(slice)?;
+  if !huge.delta_paused {
+    importing.fill(slice)?;
+  }
+  credit_excess_holding(state, importing, huge.retained_bytes());
   crate::vcs_store::lend_svn(state, id, 0);
-  let lent = u64::try_from(importing.buffer.len()).unwrap_or(u64::MAX);
+  let lent = u64::try_from(importing.buffer.len())
+    .unwrap_or(u64::MAX)
+    .saturating_add(huge.retained_bytes());
   let answer = crate::vcs_store::within_budget(state, lent, |stores| {
     let Some((records, store)) = stores.subversion_with_content(id) else {
       return Err(LoadFailed::NoStore);
@@ -2187,7 +2296,19 @@ fn stream_huge_unit(
     ))
   });
   crate::vcs_store::settle_svn(state, id);
-  match answer? {
+  credit_excess_holding(state, importing, huge.retained_bytes());
+  settle_huge_step(state, id, importing, huge, answer?)
+}
+
+/// Settles one [`stream_huge_inner`] result back onto `Importing`.
+fn settle_huge_step(
+  state: &mut ShardState,
+  id: RepositoryId,
+  importing: &mut Importing,
+  huge: Box<HugeTextState>,
+  step: Result<HugeStep, MigrationRefusal>,
+) -> Result<Unit, LoadFailed> {
+  match step {
     Ok(HugeStep::More) => {
       importing.wave = Some(WaveState::StreamingHuge(huge));
       Ok(Unit::More)
@@ -2199,18 +2320,13 @@ fn stream_huge_unit(
     }
     Ok(HugeStep::NeedBase(text)) => {
       importing.wave = Some(WaveState::StreamingHuge(huge));
-      match base_in_ram(state, id, &text) {
-        Some(bytes) => {
-          supply(state, id, importing, (&text, bytes))?;
-          Ok(Unit::More)
-        }
-        None => {
-          importing.base_owed = Some(text);
-          Ok(Unit::Owed)
-        }
-      }
+      supply_or_owe_base(state, id, importing, text)
     }
-    Ok(HugeStep::Done) => Ok(Unit::More),
+    Ok(HugeStep::Done) => {
+      drop(huge);
+      credit_excess_holding(state, importing, 0);
+      Ok(Unit::More)
+    }
     Err(refusal) => Err(refused(state, refusal, importing.importer.loading())),
   }
 }
@@ -2220,6 +2336,13 @@ enum HugeStep {
   More,
   Paused,
   NeedBase(ContentIdentity),
+  Done,
+}
+
+/// Outcome of one event fed to [`feed_huge_event`].
+enum HugeEventStep {
+  Continue,
+  Paused,
   Done,
 }
 
@@ -2235,70 +2358,135 @@ fn stream_huge_inner(
 ) -> Result<HugeStep, MigrationRefusal> {
   let mut spent = || slates_rt::futures::now_ns() >= deadline;
   let admission = importing.admission_bytes;
-  if let Some(header) = huge.header.take() {
-    if !importing.importer.is_skipping() {
-      track_open_rev_mutation(importing, &header);
-    }
-    let sink = texts::InStore::new(&mut importing.texts, store);
-    let _ = importing.importer.apply_framed_event(
-      (records, &sink),
-      Event::Node(header),
-      false,
-      &mut spent,
-    )?;
-    if let Some(base) = importing.importer.take_wanted_base() {
-      return Ok(HugeStep::NeedBase(base));
-    }
+  if let Some(step) = open_huge_header((records, store), importing, huge, &mut spent)? {
+    return Ok(step);
   }
   loop {
-    let Importing {
-      reader,
-      buffer,
-      ended,
-      needed,
-      importer,
-      texts,
-      ..
-    } = importing;
-    let sink = texts::InStore::new(texts, store);
-    let step = match reader
-      .read(buffer, *ended)
-      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?
-    {
-      Read::Event { event, consumed } => {
-        let done = feed_huge_event(
-          (records, &sink),
-          importer,
-          huge,
-          event,
-          admission,
-          &mut spent,
-        )?;
-        (consumed, Some(done))
-      }
-      Read::NeedMore {
-        consumed,
-        needed: need,
-      } => {
-        *needed = need;
-        (consumed, None)
-      }
-      Read::End => {
-        return Err(importer.record_refusal(MigrationRefusal::Stream(DumpError::Truncated)));
-      }
-    };
-    drop(sink);
-    importing.consume(step.0);
-    match step.1 {
+    if resume_huge_delta((records, store), importing, huge, admission, &mut spent)? {
+      return Ok(HugeStep::Paused);
+    }
+    match read_huge_event((records, store), importing, huge, admission, &mut spent)? {
       None => return Ok(HugeStep::More),
-      Some(true) => return Ok(HugeStep::Done),
-      Some(false) if spent() => return Ok(HugeStep::Paused),
-      Some(false) => {}
+      Some(HugeEventStep::Done) => return Ok(HugeStep::Done),
+      Some(HugeEventStep::Paused) => return Ok(HugeStep::Paused),
+      Some(HugeEventStep::Continue) => {
+        if spent() {
+          return Ok(HugeStep::Paused);
+        }
+      }
     }
   }
 }
 
-/// Feeds one event belonging to an oversized node into `Importer`; returns `Ok(true)` at `TextEnd`.
+/// Resumes draining `huge.delta_tail` after a mid-delta quantum yield; returns `true` when the
+/// caller must pause again before reading more dump bytes.
+fn resume_huge_delta(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  huge: &mut HugeTextState,
+  admission: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<bool, MigrationRefusal> {
+  if !huge.delta_paused {
+    return Ok(false);
+  }
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  huge.delta_paused = drain_huge_delta_tail(
+    (records, &sink),
+    &mut importing.importer,
+    huge,
+    admission,
+    spent,
+  )?;
+  Ok(huge.delta_paused || spent())
+}
+
+/// Opens the deferred node header for [`stream_huge_inner`] and initializes whole-text digest
+/// validation (enforced even on skipped revisions for exact `Reader::new` parity).
+fn open_huge_header(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  huge: &mut HugeTextState,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<HugeStep>, MigrationRefusal> {
+  let Some(header) = huge.header.take() else {
+    return Ok(None);
+  };
+  if !huge.is_delta && (huge.expected.0.is_some() || huge.expected.1.is_some()) {
+    huge.digests = Some(Digests::new().map_err(|err| {
+      importing
+        .importer
+        .record_refusal(MigrationRefusal::Stream(err))
+    })?);
+  }
+  if !importing.importer.is_skipping() {
+    track_open_rev_mutation(importing, &header);
+  }
+  let sink = texts::InStore::new(&mut importing.texts, store);
+  let _ = importing
+    .importer
+    .apply_framed_event((records, &sink), Event::Node(header), spent)?;
+  Ok(
+    importing
+      .importer
+      .take_wanted_base()
+      .map(HugeStep::NeedBase),
+  )
+}
+
+/// Reads and feeds one event from `importing.reader` for an active [`HugeTextState`].
+fn read_huge_event(
+  (records, store): (
+    &mut slates_svn::migration::Repository,
+    &mut slates_vcs::ContentStore,
+  ),
+  importing: &mut Importing,
+  huge: &mut HugeTextState,
+  admission: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<HugeEventStep>, MigrationRefusal> {
+  let Importing {
+    reader,
+    buffer,
+    ended,
+    needed,
+    importer,
+    texts,
+    ..
+  } = importing;
+  let sink = texts::InStore::new(texts, store);
+  let (consumed, outcome) = match reader
+    .read(buffer, *ended)
+    .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?
+  {
+    Read::Event { event, consumed } => {
+      let step = feed_huge_event((records, &sink), importer, huge, event, admission, spent)?;
+      (consumed, Some(step))
+    }
+    Read::NeedMore {
+      consumed,
+      needed: need,
+    } => {
+      *needed = need;
+      (consumed, None)
+    }
+    Read::End => {
+      return Err(importer.record_refusal(MigrationRefusal::Stream(DumpError::Truncated)));
+    }
+  };
+  drop(sink);
+  importing.consume(consumed);
+  Ok(outcome)
+}
+
+/// Feeds one event belonging to an oversized node into `Importer`; returns `HugeEventStep::Done` at
+/// `TextEnd`.
 fn feed_huge_event(
   (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
   importer: &mut Importer,
@@ -2306,107 +2494,127 @@ fn feed_huge_event(
   event: Event<'_>,
   admission: usize,
   spent: &mut dyn FnMut() -> bool,
-) -> Result<bool, MigrationRefusal> {
+) -> Result<HugeEventStep, MigrationRefusal> {
   match event {
     Event::Property(prop) => {
-      let _ = importer.apply_framed_event((records, sink), Event::Property(prop), false, spent)?;
-      Ok(false)
+      let _ = importer.apply_framed_event((records, sink), Event::Property(prop), spent)?;
+      Ok(HugeEventStep::Continue)
     }
     Event::PropertiesEnd => {
       huge.in_properties = false;
-      let _ = importer.apply_framed_event((records, sink), Event::PropertiesEnd, false, spent)?;
-      Ok(false)
+      let _ = importer.apply_framed_event((records, sink), Event::PropertiesEnd, spent)?;
+      Ok(HugeEventStep::Continue)
     }
     Event::Text(piece) if !huge.is_delta => {
-      let _ = importer.apply_framed_event((records, sink), Event::Text(piece), false, spent)?;
-      Ok(false)
+      feed_huge_whole_text((records, sink), importer, huge, piece, spent)
     }
     Event::Text(piece) => {
-      feed_huge_delta_piece(
-        (records, sink),
-        importer,
-        (&mut huge.decoder, &mut huge.delta_tail),
-        piece,
-        admission,
-        spent,
-      )?;
-      Ok(false)
+      feed_huge_delta_piece((records, sink), importer, huge, piece, admission, spent)
     }
-    Event::TextEnd => {
-      if huge.is_delta {
-        huge.decoder.finish(&huge.delta_tail).map_err(|err| {
-          importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err)))
-        })?;
-        huge.delta_tail.clear();
-      }
-      let _ = importer.apply_framed_event((records, sink), Event::TextEnd, false, spent)?;
-      Ok(true)
-    }
+    Event::TextEnd => finish_huge_text((records, sink), importer, huge, spent),
     other => {
-      let _ = importer.apply_framed_event((records, sink), other, false, spent)?;
-      Ok(false)
+      let _ = importer.apply_framed_event((records, sink), other, spent)?;
+      Ok(HugeEventStep::Continue)
     }
   }
 }
 
-/// Incrementally decodes and applies svndiff bytes of an oversized delta text piece.
+/// Feeds one whole-text piece of an oversized node, updating deferred MD5/SHA-1 digests even when
+/// skipping an already-stored revision.
+fn feed_huge_whole_text(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  huge: &mut HugeTextState,
+  piece: &[u8],
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<HugeEventStep, MigrationRefusal> {
+  if let Some(digests) = huge.digests.as_mut() {
+    digests
+      .update(piece)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?;
+  }
+  let _ = importer.apply_framed_event((records, sink), Event::Text(piece), spent)?;
+  Ok(HugeEventStep::Continue)
+}
+
+/// Appends one delta piece to `huge.delta_tail` and drains complete svndiff frames under `spent()`.
 fn feed_huge_delta_piece(
   (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
   importer: &mut Importer,
-  (decoder, tail): (&mut Decoder, &mut Vec<u8>),
+  huge: &mut HugeTextState,
   piece: &[u8],
   admission: usize,
   spent: &mut dyn FnMut() -> bool,
-) -> Result<(), MigrationRefusal> {
-  tail.extend_from_slice(piece);
+) -> Result<HugeEventStep, MigrationRefusal> {
+  huge.delta_tail.extend_from_slice(piece);
+  huge.delta_paused = drain_huge_delta_tail((records, sink), importer, huge, admission, spent)?;
+  Ok(if huge.delta_paused {
+    HugeEventStep::Paused
+  } else {
+    HugeEventStep::Continue
+  })
+}
+
+/// Finishes an oversized whole text or delta at `Event::TextEnd`, checking whole-text digests even
+/// on skipped revisions (`MigrationRefusal::Stream(DumpError::ChecksumMismatch)`).
+fn finish_huge_text(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  huge: &mut HugeTextState,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<HugeEventStep, MigrationRefusal> {
+  if !huge.is_delta
+    && let Some(digests) = huge.digests.take()
+  {
+    let actual = digests
+      .finish()
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?;
+    check_text(huge.expected.0, huge.expected.1, actual)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?;
+  }
+  if huge.is_delta {
+    huge
+      .decoder
+      .finish(&huge.delta_tail)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err))))?;
+    huge.delta_tail.clear();
+  }
+  let _ = importer.apply_framed_event((records, sink), Event::TextEnd, spent)?;
+  Ok(HugeEventStep::Done)
+}
+
+/// Incrementally decodes and applies svndiff frames buffered in `huge.delta_tail`, yielding after
+/// any window when `spent()` fires and preserving unconsumed trailing bytes for the next turn.
+fn drain_huge_delta_tail(
+  (records, sink): (&mut slates_svn::migration::Repository, &texts::InStore<'_>),
+  importer: &mut Importer,
+  huge: &mut HugeTextState,
+  admission: usize,
+  spent: &mut dyn FnMut() -> bool,
+) -> Result<bool, MigrationRefusal> {
   let mut offset = 0usize;
-  while offset < tail.len() {
-    let rest = tail.get(offset..).unwrap_or_default();
-    match decoder
-      .decode(rest)
-      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(DumpError::Svndiff(err))))?
-    {
-      Decoded::Header { version, consumed } => {
-        if consumed > admission {
-          return Err(importer.record_refusal(MigrationRefusal::Stream(
-            DumpError::PastAdmission {
-              needed: consumed,
-              admitted: admission,
-            },
-          )));
-        }
-        offset = offset.saturating_add(consumed);
-        let _ =
-          importer.apply_framed_event((records, sink), Event::Delta(version), false, spent)?;
-      }
-      Decoded::Window { window, consumed } => {
-        if consumed > admission {
-          return Err(importer.record_refusal(MigrationRefusal::Stream(
-            DumpError::PastAdmission {
-              needed: consumed,
-              admitted: admission,
-            },
-          )));
-        }
-        offset = offset.saturating_add(consumed);
-        let _ =
-          importer.apply_framed_event((records, sink), Event::Window(window), false, spent)?;
-      }
-      Decoded::NeedMore { needed } => {
-        if needed > admission {
-          return Err(importer.record_refusal(MigrationRefusal::Stream(
-            DumpError::PastAdmission {
-              needed,
-              admitted: admission,
-            },
-          )));
-        }
-        break;
-      }
+  let mut paused = false;
+  while offset < huge.delta_tail.len() {
+    let rest = huge.delta_tail.get(offset..).unwrap_or_default();
+    let step = texts::decode_svndiff_step(&mut huge.decoder, rest, huge.delta_remaining, admission)
+      .map_err(|err| importer.record_refusal(MigrationRefusal::Stream(err)))?;
+    let (ev, consumed, is_window) = match step {
+      texts::SvndiffStep::Header { version, consumed } => (Event::Delta(version), consumed, false),
+      texts::SvndiffStep::Window { window, consumed } => (Event::Window(window), consumed, true),
+      texts::SvndiffStep::NeedMore => break,
+    };
+    offset = offset.saturating_add(consumed);
+    huge.delta_remaining = huge
+      .delta_remaining
+      .saturating_sub(u64::try_from(consumed).unwrap_or(u64::MAX));
+    let _ = importer.apply_framed_event((records, sink), ev, spent)?;
+    if is_window && offset < huge.delta_tail.len() && spent() {
+      paused = true;
+      break;
     }
   }
-  tail.drain(..offset.min(tail.len()));
-  Ok(())
+  huge.delta_tail.drain(..offset.min(huge.delta_tail.len()));
+  Ok(paused)
 }
 
 impl Importing {
@@ -3420,6 +3628,724 @@ mod w13_2_d1_tests {
           }
         ),
         "out-of-bounds source view must refuse typed SourceShort, got {err4:?}"
+      );
+    });
+  }
+
+  /// RAII guard overriding `staging::TEXTS_BOUND` on the calling test thread.
+  struct TextsBoundGuard(Option<u64>);
+
+  impl TextsBoundGuard {
+    fn set(bound: u64) -> Self {
+      let prev =
+        crate::repository::svn_commit::staging::TEXTS_BOUND.with(|cell| cell.replace(Some(bound)));
+      Self(prev)
+    }
+  }
+
+  impl Drop for TextsBoundGuard {
+    fn drop(&mut self) {
+      crate::repository::svn_commit::staging::TEXTS_BOUND.with(|cell| cell.set(self.0));
+    }
+  }
+
+  /// RAII guard pinching shard retention so `state.store.admittable()` stays near `target_room`.
+  struct RetentionPinchGuard {
+    charged: u64,
+  }
+
+  impl RetentionPinchGuard {
+    fn leave_room(target_room: u64) -> Self {
+      let charged = on(|state| {
+        let admittable = state.store.admittable();
+        let pinch = admittable.saturating_sub(target_room);
+        if pinch > 0 {
+          state.store.make_room(pinch);
+          state
+            .store
+            .budget
+            .charge_retention(pinch)
+            .expect("pinch retention");
+        }
+        pinch
+      });
+      Self { charged }
+    }
+  }
+
+  impl Drop for RetentionPinchGuard {
+    fn drop(&mut self) {
+      if self.charged > 0 {
+        let amount = self.charged;
+        let _ = crate::state::with_state(|state| {
+          state.store.budget.credit_retention(amount);
+        });
+      }
+    }
+  }
+
+  /// Appends a format-3 node with optional `Text-content-md5` / `Text-content-sha1` headers.
+  fn push_opt_text_node(
+    dump: &mut Vec<u8>,
+    (path, action, copy_from): (&str, &str, Option<(u64, &str)>),
+    (is_delta, base_md5): (bool, Option<&str>),
+    checksums: Option<(&str, &str)>,
+    payload: &[u8],
+  ) {
+    let mut hdr = format!("Node-path: {path}\nNode-kind: file\nNode-action: {action}\n");
+    if let Some((rev, src)) = copy_from {
+      hdr.push_str(&format!(
+        "Node-copyfrom-rev: {rev}\nNode-copyfrom-path: {src}\n"
+      ));
+    }
+    if is_delta {
+      hdr.push_str("Text-delta: true\n");
+      if let Some(base) = base_md5 {
+        hdr.push_str(&format!("Text-delta-base-md5: {base}\n"));
+      }
+    }
+    if let Some((md5_hex, sha1_hex)) = checksums {
+      hdr.push_str(&format!(
+        "Text-content-md5: {md5_hex}\nText-content-sha1: {sha1_hex}\n"
+      ));
+    }
+    hdr.push_str(&format!(
+      "Text-content-length: {0}\nContent-length: {0}\n\n",
+      payload.len()
+    ));
+    dump.extend_from_slice(hdr.as_bytes());
+    dump.extend_from_slice(payload);
+    dump.extend_from_slice(b"\n\n");
+  }
+
+  /// Independent serial oracle: imports `dump` via pure `slates_svn::migration::Standalone` +
+  /// `Importer` (using `Reader::new`, completely bypassing `svn_import`'s wave pipeline) and
+  /// exports via `Exporter`.
+  fn serial_oracle_export(dump: &[u8]) -> (u64, Vec<u8>) {
+    use slates_svn::dump::{Admission, Format, Uuid};
+    use slates_svn::migration::{
+      Exporter, Exporting, Importer, Importing as Imported, Repository, Room, Standalone,
+    };
+
+    let uuid = Uuid::parse(b"00000000-0000-4000-8000-00000000f001").expect("uuid");
+    let room = Room {
+      entries: 65_536,
+      bytes: 64 << 20,
+    };
+    let repo = Repository::new(uuid, b"2026-12-09T00:00:00.000000Z", room).expect("repo");
+    let mut standalone = Standalone::new(repo);
+    let mut importer = Importer::new(Admission {
+      buffer_bytes: 16 << 20,
+    });
+    let mut offset = 0usize;
+    loop {
+      let rest = dump.get(offset..).unwrap_or_default();
+      match standalone
+        .import(&mut importer, rest, true)
+        .expect("oracle import")
+      {
+        Imported::Commit { consumed, record } => {
+          offset = offset.saturating_add(consumed);
+          standalone.commit_record(*record).expect("oracle commit");
+        }
+        Imported::NeedMore { consumed, .. } => offset = offset.saturating_add(consumed),
+        Imported::Base { .. } => panic!("Standalone::import supplies all bases"),
+        Imported::Done => break,
+      }
+    }
+    let youngest = standalone.records().youngest();
+    let mut exporter =
+      Exporter::new(standalone.records(), 0, youngest, Format::Two).expect("exporter");
+    let mut out = Vec::new();
+    loop {
+      match exporter
+        .export(standalone.records(), &standalone, &mut out)
+        .expect("export")
+      {
+        Exporting::Wrote(_) => {}
+        Exporting::Done => break,
+        Exporting::Waiting(_) => panic!("Standalone holds all texts in RAM"),
+      }
+    }
+    (youngest, out)
+  }
+
+  /// Borrows an optional `(md5, sha1)` hex pair as `(&str, &str)`.
+  fn pair_refs(pair: &Option<(String, String)>) -> Option<(&str, &str)> {
+    pair.as_ref().map(|(m, s)| (m.as_str(), s.as_str()))
+  }
+
+  /// Builds a multi-wave format-3 `--deltas` dump where Rev 2 spans Wave 1 and Wave 2 while open:
+  /// Wave 1 mutates `/trunk/a.txt`, replaces `/trunk/dir` with a copy of `/trunk/sub`, changes a
+  /// root dir property (`svn:mergeinfo`), and emits padding to force wave cutoff; Wave 2 modifies
+  /// `/trunk/dir/c.txt` and `/trunk/untouched.txt` in Rev 2, then closes Rev 2 and applies Rev 3
+  /// deltas over Rev 2's Wave-1 outputs plus a `copyfrom-rev: 2` delta.
+  fn cross_wave_open_rev_dump(with_checksums: bool) -> Vec<u8> {
+    let a1 = b"AAAA_rev1_initial_bytes_for_a_txt_______________________________".repeat(8);
+    let a2 = b"BBBB_rev2_wave1_updated_bytes_a_________________________________".repeat(8);
+    let mut a3 = a2.clone();
+    a3.extend_from_slice(b"CCCC_rev3_appended_over_rev2_a\n");
+    let mut a_copy = a2.clone();
+    a_copy.extend_from_slice(b"DDDD_rev3_copied_from_rev2_a\n");
+    let c1 = b"c1_original_sub_file_payload_bytes\n".repeat(16);
+    let c2 = b"c2_wave2_delta_under_replaced_dir_\n".repeat(16);
+    let c3 = b"c3_rev3_delta_under_replaced_dir__\n".repeat(16);
+    let d1 = b"d1_old_dir_file_replaced_in_rev2__\n".repeat(16);
+    let u1 = b"u1_untouched_in_wave1_kept_fast___\n".repeat(16);
+    let u2 = b"u2_untouched_delta_in_wave2_fast__\n".repeat(16);
+    let pad1 = b"P1_wave1_cutoff_padding_payload___\n".repeat(45);
+    let pad2 = b"P2_wave1_cutoff_padding_payload___\n".repeat(45);
+
+    let opt_sum =
+      |bytes: &[u8]| -> Option<(String, String)> { with_checksums.then(|| checksum_hex(bytes)) };
+
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d201\n\n".to_vec();
+    push_rev(&mut dump, 0);
+
+    // Rev 1: seed dirs & baseline files.
+    push_rev(&mut dump, 1);
+    dump.extend_from_slice(
+      b"Node-path: trunk\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n\
+        Node-path: trunk/sub\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n\
+        Node-path: trunk/dir\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n",
+    );
+    let a1_s = opt_sum(&a1);
+    let c1_s = opt_sum(&c1);
+    let d1_s = opt_sum(&d1);
+    let u1_s = opt_sum(&u1);
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/a.txt", "add", None),
+      (false, None),
+      pair_refs(&a1_s),
+      &a1,
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/sub/c.txt", "add", None),
+      (false, None),
+      pair_refs(&c1_s),
+      &c1,
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/dir/d.txt", "add", None),
+      (false, None),
+      pair_refs(&d1_s),
+      &d1,
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/untouched.txt", "add", None),
+      (false, None),
+      pair_refs(&u1_s),
+      &u1,
+    );
+
+    // Rev 2: Wave 1 mutates trunk prop, a.txt, replaces trunk/dir, and pushes padding past 2 KiB.
+    push_rev(&mut dump, 2);
+    let mergeinfo_props = b"K 13\nsvn:mergeinfo\nV 11\n/branches:1\nPROPS-END\n";
+    dump.extend_from_slice(
+      format!(
+        "Node-path: trunk\nNode-kind: dir\nNode-action: change\nProp-delta: true\n\
+         Prop-content-length: {0}\nContent-length: {0}\n\n",
+        mergeinfo_props.len()
+      )
+      .as_bytes(),
+    );
+    dump.extend_from_slice(mergeinfo_props);
+    dump.extend_from_slice(b"\n");
+    let a2_s = opt_sum(&a2);
+    let pad1_s = opt_sum(&pad1);
+    let pad2_s = opt_sum(&pad2);
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/a.txt", "change", None),
+      (true, None),
+      pair_refs(&a2_s),
+      &svndiff_v2(&a1, &a2),
+    );
+    dump.extend_from_slice(
+      b"Node-path: trunk/dir\nNode-kind: dir\nNode-action: replace\n\
+        Node-copyfrom-rev: 1\nNode-copyfrom-path: trunk/sub\n\n",
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/pad1.txt", "add", None),
+      (false, None),
+      pair_refs(&pad1_s),
+      &pad1,
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/pad2.txt", "add", None),
+      (false, None),
+      pair_refs(&pad2_s),
+      &pad2,
+    );
+    // Still inside Rev 2 (now Wave 2): mutate child of replaced dir + untouched file.
+    let c2_s = opt_sum(&c2);
+    let u2_s = opt_sum(&u2);
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/dir/c.txt", "change", None),
+      (true, None),
+      pair_refs(&c2_s),
+      &svndiff_v2(&c1, &c2),
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/untouched.txt", "change", None),
+      (true, None),
+      pair_refs(&u2_s),
+      &svndiff_v2(&u1, &u2),
+    );
+
+    // Rev 3 (also in Wave 2): delta over Wave-1 a2 (copies all 512 bytes from source!) + dir/c + copyfrom r2.
+    push_rev(&mut dump, 3);
+    let a3_s = opt_sum(&a3);
+    let c3_s = opt_sum(&c3);
+    let ac_s = opt_sum(&a_copy);
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/a.txt", "change", None),
+      (true, None),
+      pair_refs(&a3_s),
+      &svndiff_v2(&a2, &a3),
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/dir/c.txt", "change", None),
+      (true, None),
+      pair_refs(&c3_s),
+      &svndiff_v2(&c2, &c3),
+    );
+    push_opt_text_node(
+      &mut dump,
+      ("trunk/a_from_r2.txt", "add", Some((2, "trunk/a.txt"))),
+      (true, None),
+      pair_refs(&ac_s),
+      &svndiff_v2(&a2, &a_copy),
+    );
+    dump
+  }
+
+  /// W13.2-D1 R1 P0: Do: import a multi-wave format-3 `--deltas` dump where Rev 2 splits across
+  /// Wave 1 and Wave 2 while open (mutating a file, replacing a directory, setting a dir prop,
+  /// and then delta-editing and copying those paths in Rev 3 inside Wave 2), BOTH without and with
+  /// `Text-content-md5`/`sha1` headers under a 4 KiB `TEXTS_BOUND`. Expect: byte-identical export
+  /// against the independent serial `Importer` oracle on both arms (zero silent corruption, zero
+  /// false refusals) and `SVN_IMPORT_PARALLEL_BYTES > 0`.
+  #[test]
+  fn w13_2_d1_r1_p0_cross_wave_open_rev_deltas_oracle() {
+    let dump_no_sum = cross_wave_open_rev_dump(false);
+    let dump_with_sum = cross_wave_open_rev_dump(true);
+    let oracle_no_sum = serial_oracle_export(&dump_no_sum);
+    let oracle_with_sum = serial_oracle_export(&dump_with_sum);
+    assert_eq!(oracle_no_sum, oracle_with_sum);
+
+    stored(move || async move {
+      let _bound = TextsBoundGuard::set(4096);
+      let before = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+
+      let (r_no, _) = subversion("w13-r1-p0-no-sum").await;
+      let (loaded_no, _) = imported(r_no, &dump_no_sum).await;
+      assert_eq!(loaded_no.map(|l| l.youngest), Ok(3));
+      let exp_no = history(r_no).await.expect("export no-sum");
+      assert_eq!(
+        exp_no, oracle_no_sum,
+        "no-checksum cross-wave delta must match oracle"
+      );
+
+      let (r_sum, _) = subversion("w13-r1-p0-with-sum").await;
+      let (loaded_sum, _) = imported(r_sum, &dump_with_sum).await;
+      assert_eq!(loaded_sum.map(|l| l.youngest), Ok(3));
+      let exp_sum = history(r_sum).await.expect("export with-sum");
+      assert_eq!(
+        exp_sum, oracle_with_sum,
+        "checksummed cross-wave delta must match oracle"
+      );
+
+      let after = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert!(
+        after > before,
+        "untouched files must still parallel-hash despite dir prop-only Change"
+      );
+    });
+  }
+
+  /// Builds `(prefix_r0_to_r2, full_r0_to_r4)` format-3 `--deltas` dumps whose Rev 2 spans multiple
+  /// 2 KiB waves and whose active Rev 4 copies from Rev 3 across wave boundaries.
+  fn multi_wave_resumed_dumps() -> (Vec<u8>, Vec<u8>) {
+    let f1 = b"f1_rev1_initial_content_bytes___\n".repeat(40);
+    let f2 = b"f2_rev2_modified_content_bytes__\n".repeat(40);
+    let f3 = b"f3_rev3_active_content_bytes____\n".repeat(40);
+    let f4 = b"f4_rev4_copied_from_r3_delta____\n".repeat(40);
+    let g1 = b"g1_rev1_initial_content_bytes___\n".repeat(40);
+    let g2 = b"g2_rev2_late_wave_modified______\n".repeat(40);
+    let g3 = b"g3_rev4_active_modified_bytes___\n".repeat(40);
+    let pad1 = b"pad1_forces_r2_wave_split_bytes_\n".repeat(60);
+    let pad2 = b"pad2_forces_r2_wave_split_bytes_\n".repeat(60);
+    let pad3 = b"pad3_forces_r3_wave_split_bytes_\n".repeat(60);
+
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d202\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    push_rev(&mut dump, 1);
+    dump.extend_from_slice(
+      b"Node-path: trunk\nNode-kind: dir\nNode-action: add\nProp-content-length: 10\nContent-length: 10\n\nPROPS-END\n\n",
+    );
+    let (f1_m, f1_s) = checksum_hex(&f1);
+    let (g1_m, g1_s) = checksum_hex(&g1);
+    push_text_node(
+      &mut dump,
+      ("trunk/f.txt", "add", None),
+      (false, None),
+      (&f1_m, &f1_s, &f1),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/g.txt", "add", None),
+      (false, None),
+      (&g1_m, &g1_s, &g1),
+    );
+
+    // Rev 2 spans multiple waves; resumed import skips through mid-Rev 2 across waves!
+    push_rev(&mut dump, 2);
+    let (f2_m, f2_s) = checksum_hex(&f2);
+    let (g2_m, g2_s) = checksum_hex(&g2);
+    let (p1_m, p1_s) = checksum_hex(&pad1);
+    let (p2_m, p2_s) = checksum_hex(&pad2);
+    push_text_node(
+      &mut dump,
+      ("trunk/f.txt", "change", None),
+      (true, Some(&f1_m)),
+      (&f2_m, &f2_s, &svndiff_v2(&f1, &f2)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/pad1.txt", "add", None),
+      (false, None),
+      (&p1_m, &p1_s, &pad1),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/pad2.txt", "add", None),
+      (false, None),
+      (&p2_m, &p2_s, &pad2),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/g.txt", "change", None),
+      (true, Some(&g1_m)),
+      (&g2_m, &g2_s, &svndiff_v2(&g1, &g2)),
+    );
+    let prefix = dump.clone();
+
+    // Rev 3 & Rev 4 (active): Rev 3 splits across waves, Rev 4 copies from Rev 3 + delta.
+    push_rev(&mut dump, 3);
+    let (f3_m, f3_s) = checksum_hex(&f3);
+    let (p3_m, p3_s) = checksum_hex(&pad3);
+    push_text_node(
+      &mut dump,
+      ("trunk/f.txt", "change", None),
+      (true, Some(&f2_m)),
+      (&f3_m, &f3_s, &svndiff_v2(&f2, &f3)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/pad3.txt", "add", None),
+      (false, None),
+      (&p3_m, &p3_s, &pad3),
+    );
+
+    push_rev(&mut dump, 4);
+    let (f4_m, f4_s) = checksum_hex(&f4);
+    let (g3_m, g3_s) = checksum_hex(&g3);
+    push_text_node(
+      &mut dump,
+      ("trunk/f_copy.txt", "add", Some((3, "trunk/f.txt"))),
+      (true, Some(&f3_m)),
+      (&f4_m, &f4_s, &svndiff_v2(&f3, &f4)),
+    );
+    push_text_node(
+      &mut dump,
+      ("trunk/g.txt", "change", None),
+      (true, Some(&g2_m)),
+      (&g3_m, &g3_s, &svndiff_v2(&g2, &g3)),
+    );
+    (prefix, dump)
+  }
+
+  /// W13.2-D1 R1 P1: Do: import revs 0..=2 first, then resume the full revs 0..=4 dump under a
+  /// 4 KiB `TEXTS_BOUND` so Wave 2 starts mid-skipped Rev 2 and crosses into active Rev 3 and
+  /// Rev 4 (`copyfrom-rev: 3`). Expect: clean import reaching Rev 4 byte-identical to a clean
+  /// single-shot import (proving `importer.loading()` is used as `open_rev` instead of end-of-wave
+  /// `framed_revision`).
+  #[test]
+  fn w13_2_d1_r1_p1_multi_wave_resumed_and_active_copyfrom() {
+    let (prefix, full) = multi_wave_resumed_dumps();
+    let oracle = serial_oracle_export(&full);
+    stored(move || async move {
+      let (resumed_repo, _) = subversion("w13-r1-p1-resumed").await;
+      let (first_load, _) = imported(resumed_repo, &prefix).await;
+      assert_eq!(first_load.map(|l| l.youngest), Ok(2));
+
+      let _bound = TextsBoundGuard::set(4096);
+      let (resumed_load, _) = imported(resumed_repo, &full).await;
+      assert_eq!(resumed_load.map(|l| l.youngest), Ok(4));
+      let resumed_export = history(resumed_repo).await.expect("resumed export");
+      assert_eq!(
+        resumed_export, oracle,
+        "multi-wave resumed dump must match oracle"
+      );
+    });
+  }
+
+  /// Builds a tiny (~250 B raw) format-3 RLE `svndiff` bomb expanding to `windows * 65_536` bytes.
+  fn rle_bomb_dump(windows: usize) -> (Vec<u8>, Vec<u8>) {
+    let win_len: u64 = 65_536;
+    let mut enc = Encoder::new(Version::Zero);
+    let mut delta = enc.header().to_vec();
+    let win = Window {
+      source_offset: 0,
+      source_len: 0,
+      target_len: win_len,
+      instructions: vec![
+        Instruction::New { length: 1 },
+        Instruction::Target {
+          offset: 0,
+          length: win_len - 1,
+        },
+      ],
+      new_data: vec![b'A'],
+    };
+    for _ in 0..windows {
+      enc
+        .window(&win, Compression::Stored, &mut delta)
+        .expect("encode rle window");
+    }
+    let expanded = vec![b'A'; windows * usize::try_from(win_len).unwrap()];
+    let (md5, sha1) = checksum_hex(&expanded);
+    let mut dump =
+      b"SVN-fs-dump-format-version: 3\n\nUUID: 00000000-0000-4000-8000-00000000d203\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    push_rev(&mut dump, 1);
+    push_text_node(
+      &mut dump,
+      ("bomb.bin", "add", None),
+      (true, None),
+      (&md5, &sha1, &delta),
+    );
+    (dump, expanded)
+  }
+
+  /// W13.2-D1 R1 P1: Do: import a ~250 B raw `svndiff` RLE bomb expanding to 1 MiB under a 64 KiB
+  /// `TEXTS_BOUND` (`wave_budget_bytes = 32 KiB`), once with room for 1 MiB and once with
+  /// `ShardBudget` pinched to 256 KiB. Expect: (a) off-shard `apply_and_hash_delta` aborts at
+  /// `max_target_bytes` (`SVN_IMPORT_PARALLEL_BYTES` delta == 0) and streams cleanly via
+  /// `FallbackDelta` to the exact 1 MiB target; (b) pinched budget refuses cleanly with
+  /// `LoadFailed::Budget` without OOM.
+  #[test]
+  fn w13_2_d1_r1_p1_svndiff_rle_expansion_bomb_falls_back_under_budget() {
+    let (bomb_dump, expanded) = rle_bomb_dump(16);
+    stored(move || async move {
+      let _bound = TextsBoundGuard::set(64 << 10);
+      let before = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      let (ok_repo, _) = subversion("w13-r1-p1-rle-ok").await;
+      let (loaded, _) = imported(ok_repo, &bomb_dump).await;
+      assert_eq!(loaded.map(|l| l.youngest), Ok(1));
+      let after = on(|state| {
+        state
+          .refusals
+          .get(SVN_IMPORT_PARALLEL_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+      assert_eq!(
+        after.saturating_sub(before),
+        0,
+        "RLE bomb > wave_budget_bytes must fall back off BulkPool to per-window streaming"
+      );
+      let exported = history(ok_repo).await.expect("rle export");
+      assert!(
+        exported
+          .1
+          .windows(expanded.len())
+          .any(|w| w == expanded.as_slice()),
+        "streamed RLE fallback must reconstruct exact 1 MiB target"
+      );
+
+      let (tight_repo, _) = subversion("w13-r1-p1-rle-budget").await;
+      let _pinch = RetentionPinchGuard::leave_room(256 << 10);
+      let err = imported(tight_repo, &bomb_dump).await.0.unwrap_err();
+      assert!(
+        matches!(err, LoadFailed::Budget { .. }),
+        "RLE bomb exceeding pinched ShardBudget must refuse LoadFailed::Budget, got {err:?}"
+      );
+    });
+  }
+
+  /// W13.2-D1 R1 P1: Do: import a dump containing 120 empty revisions (no property section) plus
+  /// 120 property-heavy revisions (1 KiB `svn:log` each, ZERO file texts so `batch.texts.is_empty()`)
+  /// under an 8 KiB `TEXTS_BOUND`. Expect: wave cutoff fires cleanly across empty and metadata-only
+  /// waves (`turns >= 20`, zero `LoadFailed::Budget`) and export matches the serial oracle.
+  #[test]
+  fn w13_2_d1_r1_p1_empty_and_metadata_only_multi_wave_dump() {
+    let mut dump =
+      b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-00000000d204\n\n".to_vec();
+    push_rev(&mut dump, 0);
+    for rev in 1..=120u64 {
+      dump.extend_from_slice(format!("Revision-number: {rev}\nContent-length: 0\n\n\n").as_bytes());
+    }
+    let big_log = "M".repeat(1024);
+    for rev in 121..=240u64 {
+      let props = format!("K 7\nsvn:log\nV {}\n{big_log}\nPROPS-END\n", big_log.len());
+      dump.extend_from_slice(
+        format!(
+          "Revision-number: {rev}\nProp-content-length: {0}\nContent-length: {0}\n\n{props}\n",
+          props.len()
+        )
+        .as_bytes(),
+      );
+    }
+    let oracle = serial_oracle_export(&dump);
+    stored(move || async move {
+      let _bound = TextsBoundGuard::set(8192);
+      let (repo, _) = subversion("w13-r1-p1-empty-meta").await;
+      let (loaded, _) = imported(repo, &dump).await;
+      let loaded = loaded.expect("metadata-only multi-wave import must succeed");
+      assert_eq!(loaded.youngest, 240);
+      assert!(
+        loaded.turns >= 20,
+        "empty/metadata-only dump must cut waves when batch.texts is empty, got {} turns",
+        loaded.turns
+      );
+      let exported = history(repo).await.expect("metadata export");
+      assert_eq!(exported, oracle);
+    });
+  }
+
+  /// W13.2-D1 R1 P2: Do: (a) resume a dump whose skipped Rev 1 carries a `StreamingHuge` whole text
+  /// with a corrupted `Text-content-md5` and another with a corrupted `Text-content-sha1`; (b) pinch
+  /// shard `admittable()` below `2 * window` (`1.25 * window`) and import a whole text of size
+  /// `0.75 * window` (`> admittable / 2`, `< window`). Expect: (a) both skipped-revision corrupt
+  /// huge texts refuse with `MigrationRefusal::Stream(DumpError::ChecksumMismatch)`; (b) tight-budget
+  /// text streams via `StreamingHuge` with zero double-charging and succeeds byte-identically.
+  #[test]
+  fn w13_2_d1_r1_p2_streaming_huge_skipped_checksum_and_tight_budget() {
+    let huge_body = b"HUGE_SKIPPED_TEXT_PAYLOAD_LINE__\n".repeat(400);
+    let (good_md5, good_sha1) = checksum_hex(&huge_body);
+    let build_huge_dump = |md5: &str, sha1: &str| -> Vec<u8> {
+      let mut d =
+        b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-00000000d205\n\n".to_vec();
+      push_rev(&mut d, 0);
+      push_rev(&mut d, 1);
+      push_text_node(
+        &mut d,
+        ("huge.bin", "add", None),
+        (false, None),
+        (md5, sha1, &huge_body),
+      );
+      d
+    };
+    let valid_dump = build_huge_dump(&good_md5, &good_sha1);
+    let bad_md5_dump = build_huge_dump("00000000000000000000000000000001", &good_sha1);
+    let bad_sha1_dump = build_huge_dump(&good_md5, "0000000000000000000000000000000000000001");
+
+    stored(move || async move {
+      let (r_md5, _) = subversion("w13-r1-p2-skip-md5").await;
+      assert_eq!(
+        imported(r_md5, &valid_dump).await.0.map(|l| l.youngest),
+        Ok(1)
+      );
+      let (r_sha1, _) = subversion("w13-r1-p2-skip-sha1").await;
+      assert_eq!(
+        imported(r_sha1, &valid_dump).await.0.map(|l| l.youngest),
+        Ok(1)
+      );
+
+      {
+        let _bound = TextsBoundGuard::set(4096);
+        let err_md5 = imported(r_md5, &bad_md5_dump).await.0.unwrap_err();
+        assert!(
+          matches!(
+            err_md5,
+            LoadFailed::Refused {
+              refusal: MigrationRefusal::Stream(DumpError::ChecksumMismatch {
+                expected: Digest::Md5(_),
+                actual: Digest::Md5(_),
+              }),
+              ..
+            }
+          ),
+          "skipped StreamingHuge bad MD5 must refuse ChecksumMismatch, got {err_md5:?}"
+        );
+        let err_sha1 = imported(r_sha1, &bad_sha1_dump).await.0.unwrap_err();
+        assert!(
+          matches!(
+            err_sha1,
+            LoadFailed::Refused {
+              refusal: MigrationRefusal::Stream(DumpError::ChecksumMismatch {
+                expected: Digest::Sha1(_),
+                actual: Digest::Sha1(_),
+              }),
+              ..
+            }
+          ),
+          "skipped StreamingHuge bad SHA-1 must refuse ChecksumMismatch, got {err_sha1:?}"
+        );
+      }
+
+      // Tight-budget (< 2 * window): text of 0.75 * window (> admittable / 2) must stream via
+      // StreamingHuge and succeed without double-charge Budget refusal.
+      let (tight_repo, _) = subversion("w13-r1-p2-tight-budget").await;
+      let window = on(|state| {
+        state
+          .vcs_stores
+          .content()
+          .map_or(64 << 10, |store| store.window())
+      });
+      let body_len = (window * 3) / 4;
+      let tight_body = vec![b'T'; body_len];
+      let (tm, ts) = checksum_hex(&tight_body);
+      let mut tight_dump =
+        b"SVN-fs-dump-format-version: 2\n\nUUID: 00000000-0000-4000-8000-00000000d206\n\n".to_vec();
+      push_rev(&mut tight_dump, 0);
+      push_rev(&mut tight_dump, 1);
+      push_text_node(
+        &mut tight_dump,
+        ("tight.bin", "add", None),
+        (false, None),
+        (&tm, &ts, &tight_body),
+      );
+
+      let target_room = u64::try_from(window + (window / 4)).expect("target room");
+      let _pinch = RetentionPinchGuard::leave_room(target_room);
+      let (tight_loaded, _) = imported(tight_repo, &tight_dump).await;
+      assert_eq!(
+        tight_loaded.map(|l| l.youngest),
+        Ok(1),
+        "tight-budget (< 2 * window) import must succeed via StreamingHuge"
       );
     });
   }

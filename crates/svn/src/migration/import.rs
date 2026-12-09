@@ -136,10 +136,22 @@ pub struct Importer {
   pending_text: Option<PendingText>,
 }
 
-/// Declared checksum expectations for an open deferred text awaiting [`Importer::admit_verified_text`].
+/// Declared checksum and length expectations for an open deferred text awaiting
+/// [`Importer::admit_verified_text`].
 #[derive(Clone, Copy, Debug)]
 struct PendingText {
   expected: (Option<Md5>, Option<Sha1>),
+  /// Whole-text header length (`None` for deltas); enforced on admission.
+  expected_length: Option<u64>,
+}
+
+/// How [`Importer::apply_framed_event_inner`] handles an [`Event::Node`] text section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextMode {
+  /// Stream pieces or svndiff windows directly into the caller's [`TextSink`].
+  Streaming,
+  /// Validate node headers/base checksums only and await [`Importer::admit_verified_text`].
+  Deferred,
 }
 
 /// A revision being read: its number, its properties and its transaction (none for revision 0).
@@ -314,10 +326,8 @@ impl Importer {
     self.latch(result)
   }
 
-  /// Applies one pre-framed dump [`Event`] from a caller-driven [`Reader::with_deferred_digests`].
-  /// When `defer_text` is `true` on an [`Event::Node`] with a text section, validates node action,
-  /// kind, and delta-base checksums without staging into `texts` and opens the node for
-  /// [`Importer::admit_verified_text`].
+  /// Applies one pre-framed dump [`Event`] from a caller-driven [`Reader::with_deferred_digests`],
+  /// streaming any [`Event::Node`] text section directly into `texts`.
   ///
   /// # Errors
   /// Any refusal of [`MigrationRefusal`] for the event, latched on `self`.
@@ -325,7 +335,33 @@ impl Importer {
     &mut self,
     (repository, texts): (&mut Repository, &dyn TextSink),
     event: Event<'_>,
-    defer_text: bool,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<Box<Record>>, MigrationRefusal> {
+    self.apply_framed_event_inner((repository, texts), event, TextMode::Streaming, spent)
+  }
+
+  /// Applies one pre-framed dump [`Event`] whose [`Event::Node`] text section was verified off-shard:
+  /// validates node action, kind, and delta-base checksums without staging into `texts` and opens
+  /// the node for [`Importer::admit_verified_text`].
+  ///
+  /// # Errors
+  /// Any refusal of [`MigrationRefusal`] for the event, latched on `self`.
+  pub fn apply_framed_event_deferred(
+    &mut self,
+    (repository, texts): (&mut Repository, &dyn TextSink),
+    event: Event<'_>,
+    spent: &mut dyn FnMut() -> bool,
+  ) -> Result<Option<Box<Record>>, MigrationRefusal> {
+    self.apply_framed_event_inner((repository, texts), event, TextMode::Deferred, spent)
+  }
+
+  /// Shared implementation for [`Self::apply_framed_event`] and
+  /// [`Self::apply_framed_event_deferred`].
+  fn apply_framed_event_inner(
+    &mut self,
+    (repository, texts): (&mut Repository, &dyn TextSink),
+    event: Event<'_>,
+    mode: TextMode,
     spent: &mut dyn FnMut() -> bool,
   ) -> Result<Option<Box<Record>>, MigrationRefusal> {
     if let Some(refusal) = &self.refused {
@@ -334,28 +370,43 @@ impl Importer {
     if self.done {
       return Ok(None);
     }
+    if self.pending.is_some() || self.closing.is_some() {
+      return Err(self.record_refusal(MigrationRefusal::Corrupt));
+    }
     let result = match event {
-      Event::Node(header) if defer_text => {
-        if self.is_skipping() {
-          Ok(None)
-        } else {
-          self
-            .node_record_deferred(repository, &header)
-            .map(|()| None)
-        }
+      Event::Node(header) if mode == TextMode::Deferred => {
+        self.apply_deferred_node(repository, &header)
       }
       other => self.take((repository, texts), other, spent),
     };
     self.latch(result).map(|record| record.map(Box::new))
   }
 
+  /// Applies a deferred [`Event::Node`], refusing open property sections even on skipped revisions.
+  fn apply_deferred_node(
+    &mut self,
+    repository: &mut Repository,
+    header: &NodeHeader,
+  ) -> Result<Option<Record>, MigrationRefusal> {
+    if self.is_skipping() {
+      return if self.properties.is_some() {
+        Err(MigrationRefusal::Corrupt)
+      } else {
+        Ok(None)
+      };
+    }
+    self.node_record_deferred(repository, header).map(|()| None)
+  }
+
   /// Admits a pre-verified text `(identity, md5, sha1, size)` (already stored in the caller's
-  /// content store) onto the open deferred node, checking `(md5, sha1)` against the node header's
-  /// declared `Text-content-md5` / `Text-content-sha1` expectations before setting the node text.
+  /// content store) onto the open deferred node, checking `size` and `(md5, sha1)` against the node
+  /// header's declared length and `Text-content-md5` / `Text-content-sha1` expectations before
+  /// setting the node text.
   ///
   /// # Errors
   /// [`MigrationRefusal::ChecksumMismatch`] if the verified digests differ from the header's
-  /// declared expectations, or [`MigrationRefusal::Corrupt`] if no deferred text section is open.
+  /// declared expectations, or [`MigrationRefusal::Corrupt`] if no deferred text section is open or
+  /// the whole-text length disagrees with the header.
   pub fn admit_verified_text(
     &mut self,
     repository: &Repository,
@@ -374,7 +425,13 @@ impl Importer {
     repository: &Repository,
     (identity, md5, sha1, size): (ContentIdentity, Md5, Sha1, u64),
   ) -> Result<(), MigrationRefusal> {
+    if self.properties.is_some() {
+      return Err(MigrationRefusal::Corrupt);
+    }
     let pending = self.pending_text.take().ok_or(MigrationRefusal::Corrupt)?;
+    if pending.expected_length.is_some_and(|len| size != len) {
+      return Err(MigrationRefusal::Corrupt);
+    }
     let node = self.node.as_ref().ok_or(MigrationRefusal::Corrupt)?;
     check_digests(
       pending.expected.0,
@@ -414,6 +471,9 @@ impl Importer {
     }
     if self.done {
       return Ok(Importing::Done);
+    }
+    if self.pending.is_some() || self.closing.is_some() {
+      return Err(self.record_refusal(MigrationRefusal::Corrupt));
     }
     let result = self.close_at_end(repository, 0, spent);
     self.latch(result)
@@ -710,6 +770,11 @@ impl Importer {
     Ok(())
   }
 
+  /// Whether a property, streaming-text, or deferred-text section is still open on the current node.
+  const fn has_open_section(&self) -> bool {
+    self.pending_text.is_some() || self.properties.is_some() || self.text.is_some()
+  }
+
   /// Closes the open revision: its record for the caller to commit, a revision made on the youngest revision or
   /// revision 0's properties.
   fn close_revision(
@@ -717,7 +782,7 @@ impl Importer {
     repository: &Repository,
     spent: &mut dyn FnMut() -> bool,
   ) -> Result<Option<Record>, MigrationRefusal> {
-    if self.pending_text.is_some() {
+    if self.has_open_section() {
       return Err(MigrationRefusal::Corrupt);
     }
     self.node = None;
@@ -782,9 +847,6 @@ impl Importer {
     (repository, texts): (&mut Repository, &dyn TextSink),
     header: &NodeHeader,
   ) -> Result<(), MigrationRefusal> {
-    if self.pending_text.is_some() {
-      return Err(MigrationRefusal::Corrupt);
-    }
     let Some((path, facts)) = self.open_node_action(repository, header)? else {
       return Ok(());
     };
@@ -803,9 +865,6 @@ impl Importer {
     repository: &mut Repository,
     header: &NodeHeader,
   ) -> Result<(), MigrationRefusal> {
-    if self.pending_text.is_some() {
-      return Err(MigrationRefusal::Corrupt);
-    }
     let Some((path, facts)) = self.open_node_action(repository, header)? else {
       return Ok(());
     };
@@ -813,19 +872,24 @@ impl Importer {
       check_text_form(&path, facts, section)?;
       self.pending_text = Some(PendingText {
         expected: (section.md5, section.sha1),
+        expected_length: section.delta.is_none().then_some(section.length),
       });
     }
     self.node = Some(OpenNode { path });
     Ok(())
   }
 
-  /// Shared node opening for [`Self::node_record`] and [`Self::node_record_deferred`]: applies the
-  /// node action and opens its property section when present.
+  /// Shared node opening for [`Self::node_record`] and [`Self::node_record_deferred`]: verifies no
+  /// previous section remains open, applies the node action, and opens its property section when
+  /// present.
   fn open_node_action(
     &mut self,
     repository: &Repository,
     header: &NodeHeader,
   ) -> Result<Option<(String, Facts)>, MigrationRefusal> {
+    if self.has_open_section() {
+      return Err(MigrationRefusal::Corrupt);
+    }
     self.node = None;
     let path = node_path(&header.path)?;
     let transaction = self
@@ -1413,19 +1477,11 @@ mod verified_admission_tests {
     Repository::new(uuid, TEST_DATE, TEST_ROOM).expect("new repo")
   }
 
-  /// W13.2-D1: Do: open a file node via `apply_framed_event(..., defer_text = true)` and admit its
-  /// pre-verified `(ContentIdentity, Md5, Sha1, u64)` via `admit_verified_text`; repeat with a
-  /// mismatched digest. Expect: valid digests commit cleanly with exact `Text` metadata, while
-  /// mismatched digests refuse with `MigrationRefusal::ChecksumMismatch`.
-  #[test]
-  fn admit_verified_text_commits_valid_and_refuses_mismatch() {
-    let payload = b"pre-verified content";
-    let (md5, sha1) = digests_of(payload).expect("digests");
-    let identity = *blake3::hash(payload).as_bytes();
-    let size = u64::try_from(payload.len()).expect("size");
-    let sink = HeldTexts::default();
-
-    // Valid admission path.
+  /// Opens revision 1 and one deferred file node on a fresh repository.
+  fn open_deferred_file(
+    sink: &HeldTexts,
+    (md5, sha1, size): (Md5, Sha1, u64),
+  ) -> (Repository, Importer) {
     let mut repo = empty_repo();
     let mut importer = Importer::new(TEST_ADMISSION);
     let rev = RevisionHeader {
@@ -1433,12 +1489,7 @@ mod verified_admission_tests {
       properties: None,
     };
     assert_eq!(
-      importer.apply_framed_event(
-        (&mut repo, &sink),
-        Event::Revision(rev.clone()),
-        true,
-        &mut || false
-      ),
+      importer.apply_framed_event((&mut repo, sink), Event::Revision(rev), &mut || false),
       Ok(None)
     );
     let node = NodeHeader {
@@ -1455,14 +1506,26 @@ mod verified_admission_tests {
       }),
     };
     assert_eq!(
-      importer.apply_framed_event(
-        (&mut repo, &sink),
-        Event::Node(node.clone()),
-        true,
-        &mut || false
-      ),
+      importer.apply_framed_event_deferred((&mut repo, sink), Event::Node(node), &mut || false),
       Ok(None)
     );
+    (repo, importer)
+  }
+
+  /// W13.2-D1: Do: open a file node via `apply_framed_event_deferred` and admit its pre-verified
+  /// `(ContentIdentity, Md5, Sha1, u64)` via `admit_verified_text`; repeat with a mismatched digest
+  /// and a mismatched whole-text length. Expect: valid inputs commit cleanly with exact `Text`
+  /// metadata, mismatched digests refuse `ChecksumMismatch`, and mismatched whole-text length
+  /// refuses `Corrupt`.
+  #[test]
+  fn admit_verified_text_commits_valid_and_refuses_mismatch() {
+    let payload = b"pre-verified content";
+    let (md5, sha1) = digests_of(payload).expect("digests");
+    let identity = *blake3::hash(payload).as_bytes();
+    let size = u64::try_from(payload.len()).expect("size");
+    let sink = HeldTexts::default();
+
+    let (repo, mut importer) = open_deferred_file(&sink, (md5, sha1, size));
     importer
       .admit_verified_text(&repo, (identity, md5, sha1, size))
       .expect("admit valid text");
@@ -1482,24 +1545,7 @@ mod verified_admission_tests {
       (identity, md5, sha1, size)
     );
 
-    // Mismatched digest path must refuse typed `ChecksumMismatch`.
-    let mut bad_repo = empty_repo();
-    let mut bad_importer = Importer::new(TEST_ADMISSION);
-    assert_eq!(
-      bad_importer.apply_framed_event(
-        (&mut bad_repo, &sink),
-        Event::Revision(rev),
-        true,
-        &mut || false
-      ),
-      Ok(None)
-    );
-    assert_eq!(
-      bad_importer.apply_framed_event((&mut bad_repo, &sink), Event::Node(node), true, &mut || {
-        false
-      }),
-      Ok(None)
-    );
+    let (bad_repo, mut bad_importer) = open_deferred_file(&sink, (md5, sha1, size));
     let mut wrong_md5 = md5;
     wrong_md5[0] ^= 0xff;
     let err = bad_importer
@@ -1513,5 +1559,71 @@ mod verified_admission_tests {
         ..
       }
     ));
+
+    let (len_repo, mut len_importer) = open_deferred_file(&sink, (md5, sha1, size));
+    assert_eq!(
+      len_importer.admit_verified_text(&len_repo, (identity, md5, sha1, size + 1)),
+      Err(MigrationRefusal::Corrupt)
+    );
+  }
+
+  /// W13.2-D1: Do: send a second `Event::Node` while a property section is still open, and send an
+  /// event while a committed revision's `Pending::Begin` has not been advanced. Expect: both refuse
+  /// `MigrationRefusal::Corrupt` without advancing corrupt state.
+  #[test]
+  fn apply_framed_event_guards_open_properties_and_pending_revision() {
+    let sink = HeldTexts::default();
+    let mut repo = empty_repo();
+    let mut importer = Importer::new(TEST_ADMISSION);
+    let rev1 = RevisionHeader {
+      number: 1,
+      properties: Some(10),
+    };
+    assert_eq!(
+      importer.apply_framed_event((&mut repo, &sink), Event::Revision(rev1), &mut || false),
+      Ok(None)
+    );
+    let node = NodeHeader {
+      path: b"dir".to_vec(),
+      kind: Some(NodeKind::Directory),
+      action: NodeAction::Add,
+      copy_from: None,
+      properties: None,
+      text: None,
+    };
+    assert_eq!(
+      importer.apply_framed_event_deferred(
+        (&mut repo, &sink),
+        Event::Node(node.clone()),
+        &mut || false
+      ),
+      Err(MigrationRefusal::Corrupt)
+    );
+
+    // Unadvanced `Pending::Begin` after revision commit refuses subsequent framed events.
+    let mut repo2 = empty_repo();
+    let mut importer2 = Importer::new(TEST_ADMISSION);
+    let r1 = RevisionHeader {
+      number: 1,
+      properties: None,
+    };
+    let r2 = RevisionHeader {
+      number: 2,
+      properties: None,
+    };
+    assert_eq!(
+      importer2.apply_framed_event((&mut repo2, &sink), Event::Revision(r1), &mut || false),
+      Ok(None)
+    );
+    assert!(
+      importer2
+        .apply_framed_event((&mut repo2, &sink), Event::Revision(r2), &mut || false)
+        .expect("rev1 commit")
+        .is_some()
+    );
+    assert_eq!(
+      importer2.apply_framed_event_deferred((&mut repo2, &sink), Event::Node(node), &mut || false),
+      Err(MigrationRefusal::Corrupt)
+    );
   }
 }

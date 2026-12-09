@@ -787,7 +787,7 @@ fn active_shard_endpoints() -> usize {
 
 /// Whether at least one installed worker endpoint is currently live, non-dedicated, and
 /// non-stopping.
-fn has_batch_available_worker() -> bool {
+pub(crate) fn has_batch_available_worker() -> bool {
   END.with(|slot| {
     slot.try_borrow().ok().is_some_and(|slot| {
       slot
