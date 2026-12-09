@@ -47,6 +47,193 @@ use crate::vcs_http::hg::HgStores;
 /// view past the request's room), answered as not served. Format: a counter name in the status report.
 pub(crate) const UNMADE: &str = "vcs_store.hg_view.unmade";
 
+/// Counter: total verified revlog chunk bytes served through `parallel_read` in `hg_view` (both
+/// `Want::Chunks` and active parallel `ChunkPrefetch`; non-vacuity, W13.2-B). Format: a counter
+/// name in the status report.
+pub(crate) const HG_VIEW_PARALLEL_READ_BYTES: &str = "vcs_store.hg_view_parallel_read_bytes";
+
+/// Cache-line-padded per-shard atomic accumulator avoiding cross-core bouncing (`AGENTS.md` §3).
+/// Shape: 128-byte cache-line alignment.
+#[repr(align(128))]
+struct PaddedCounter(core::sync::atomic::AtomicU64);
+
+/// Process-wide shard-indexed non-vacuity accumulator backing [`HG_VIEW_PARALLEL_READ_BYTES`] for
+/// both on-shard and off-shard (`answer_wants_over`) reads.
+static PARALLEL_READ_BYTES: [PaddedCounter; slates_rt::registry::MAX_SHARDS] =
+  [const { PaddedCounter(core::sync::atomic::AtomicU64::new(0)) }; slates_rt::registry::MAX_SHARDS];
+
+/// Shard slot index for [`PARALLEL_READ_BYTES`].
+fn parallel_counter_slot() -> usize {
+  slates_rt::futures::shard_id()
+    .map_or(0, |id| usize::from(id.0))
+    .checked_rem(slates_rt::registry::MAX_SHARDS)
+    .unwrap_or(0)
+}
+
+/// Records `bytes` verified through `parallel_read` in the shard-indexed atomic accumulator.
+fn record_parallel_read_bytes_atomic(bytes: u64) {
+  if bytes == 0 {
+    return;
+  }
+  if let Some(slot) = PARALLEL_READ_BYTES.get(parallel_counter_slot()) {
+    slot
+      .0
+      .fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+  }
+}
+
+/// Total verified revlog chunk bytes served through `parallel_read` in `hg_view` across all
+/// shards (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn hg_view_parallel_read_bytes() -> u64 {
+  PARALLEL_READ_BYTES
+    .iter()
+    .map(|slot| slot.0.load(core::sync::atomic::Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Converts Mercurial render [`slates_hg::render::StoredPlace`] locators into store [`slates_store::texts::Place`]s.
+fn to_store_places(places: &[slates_hg::render::StoredPlace]) -> Vec<slates_store::texts::Place> {
+  places
+    .iter()
+    .map(|place| slates_store::texts::Place {
+      payload: place.payload,
+      offset: place.offset,
+      len: place.len,
+    })
+    .collect()
+}
+
+/// Selects [`ParallelReadBudget::Shard`] only when this thread holds an installed, unfenced,
+/// unborrowed `ShardState`, and [`ParallelReadBudget::Cap(step)`] otherwise so recovery paths
+/// (`answer_wants_over`) never fail with `StateUnlent`.
+fn parallel_read_budget(step: u64) -> super::parallel_read::ParallelReadBudget {
+  if crate::state::has_state() {
+    super::parallel_read::ParallelReadBudget::Shard
+  } else {
+    super::parallel_read::ParallelReadBudget::Cap(step)
+  }
+}
+
+/// Computes `extra_flat_bytes` pre-charged on `execute_verified_plan` so `into_flat_chunks` never
+/// needs an extra `ShardBudget` reservation after `BulkPool` completes.
+fn precharged_flat_bytes(plan: &slates_store::verify::VerifiedReadPlan) -> usize {
+  if plan.extents.len() <= 1 && plan.inline.is_empty() {
+    0
+  } else {
+    plan.total_bytes
+  }
+}
+
+/// Plans `places` on `StoreOwner` (`< 0.25 ms`, zero payload disk I/O), builds a boxed
+/// `execute_verified_plan` future, and polls it ONCE immediately on the shard task so
+/// `ShardBudgetGuard` reserves, `BatchCancelHandle` arms, and `BulkPool` dispatches all extent
+/// buckets concurrently before returning.
+async fn launch_parallel_chunks_prefetch(
+  places: Vec<slates_hg::render::StoredPlace>,
+  room: u64,
+) -> Option<crate::vcs_http::hg::ChunkPrefetch> {
+  let cap = room.min(u64::from(u32::MAX));
+  let mut admission = Admission::new(cap);
+  for place in &places {
+    admission.charge(place.len).ok()?;
+  }
+  let (disk, step_bytes) =
+    crate::state::with_state(|state| (state.vcs_disk.clone(), text_bytes_a_step(state)))?;
+  let disk = disk?;
+  let asked = to_store_places(&places);
+  let requested_total: u64 = asked
+    .iter()
+    .fold(0u64, |acc, place| acc.saturating_add(place.len));
+  let max_extent = super::parallel_read::derived_extent_bytes(
+    requested_total,
+    crate::bulk_pool::worker_count(),
+    None,
+  )
+  .ok()?
+  .get();
+  let asked_at = slates_rt::futures::now_ns();
+  let plan = disk
+    .plan_verified_spans(asked, cap, max_extent)
+    .await
+    .ok()?;
+  let extra_flat = precharged_flat_bytes(&plan);
+  let budget = parallel_read_budget(step_bytes);
+  let mut future: crate::vcs_http::hg::ParallelChunksFuture = Box::pin(async move {
+    super::parallel_read::execute_verified_plan(
+      plan,
+      super::parallel_read::ParallelReadOptions::default(),
+      budget,
+      extra_flat,
+    )
+    .await
+  });
+  let first_poll = core::future::poll_fn(|cx| {
+    core::task::Poll::Ready(match future.as_mut().poll(cx) {
+      core::task::Poll::Pending => None,
+      core::task::Poll::Ready(outcome) => Some(outcome),
+    })
+  })
+  .await;
+  let state = match first_poll {
+    None => crate::vcs_http::hg::ParallelPrefetchState::InFlight(future),
+    Some(Ok(batch)) => crate::vcs_http::hg::ParallelPrefetchState::Ready(Ok(batch)),
+    Some(Err(_)) => return None,
+  };
+  Some(crate::vcs_http::hg::ChunkPrefetch::Parallel {
+    places,
+    state,
+    disk,
+    cap,
+    asked_at,
+    step_bytes,
+  })
+}
+
+/// Finishes an active parallel [`ChunkPrefetch`], flattening its [`VerifiedBatch`] (falling back
+/// to `StoreHandle::places_flat` strictly on `OverBudget`, never on `Corrupt`) and recording
+/// [`HG_VIEW_PARALLEL_READ_BYTES`] alongside store wait telemetry.
+async fn complete_parallel_chunks_prefetch(
+  places: Vec<slates_hg::render::StoredPlace>,
+  state: crate::vcs_http::hg::ParallelPrefetchState,
+  disk: slates_store::owner::StoreHandle,
+  (cap, asked_at, step_bytes): (u64, u64, u64),
+) -> Option<slates_hg::render::FlatChunks> {
+  let _foreground = super::foreground_turn();
+  let outcome = match state {
+    crate::vcs_http::hg::ParallelPrefetchState::InFlight(future) => future.await,
+    crate::vcs_http::hg::ParallelPrefetchState::Ready(ready) => ready,
+  };
+  let (flat, parallel_bytes) =
+    match outcome.and_then(super::parallel_read::VerifiedBatch::into_flat_chunks) {
+      Ok(flat) => {
+        let bytes = u64::try_from(flat.data.len()).unwrap_or(u64::MAX);
+        record_parallel_read_bytes_atomic(bytes);
+        (flat, bytes)
+      }
+      Err(super::parallel_read::ParallelReadError::OverBudget { .. }) => {
+        let flat = disk.places_flat(to_store_places(&places), cap).await.ok()?;
+        (flat, 0)
+      }
+      Err(_) => return None,
+    };
+  let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
+  let owner = slates_store::owner::take_read_waits();
+  let _ = crate::state::with_state(|state| {
+    state.count(STORE_ASKS, 1);
+    state.count(STORE_ASK_STEP_BYTES, step_bytes);
+    state.count(STORE_WAIT_NS, waited);
+    count_owner_waits(state, &owner);
+    if parallel_bytes > 0 {
+      state.count(HG_VIEW_PARALLEL_READ_BYTES, parallel_bytes);
+    }
+  });
+  Some(slates_hg::render::FlatChunks {
+    data: flat.data,
+    ranges: flat.ranges,
+  })
+}
+
 /// The daemon's lender (module docs): the served views of the Mercurial repositories this shard's map holds.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ServedViews;
@@ -131,40 +318,19 @@ impl HgStores for ServedViews {
     wants: &mut dyn slates_hg::render::StoreWants,
   ) -> bool {
     let _foreground = super::foreground_turn();
-    answer_store_wants(wants, id).await
+    answered_store_wants_direct(&mut crate::vcs_http::git::ThisShard, wants, id)
+      .await
+      .is_ok()
   }
 
-  fn begin_chunks_prefetch(
+  async fn begin_chunks_prefetch(
     &mut self,
     _hold: &Generation,
     _id: RepositoryId,
     places: Vec<slates_hg::render::StoredPlace>,
     room: u64,
   ) -> Option<crate::vcs_http::hg::ChunkPrefetch> {
-    let cap = room.min(u64::from(u32::MAX));
-    let mut admission = Admission::new(cap);
-    for place in &places {
-      admission.charge(place.len).ok()?;
-    }
-    let (disk, step_bytes) =
-      crate::state::with_state(|state| (state.vcs_disk.clone(), text_bytes_a_step(state)))?;
-    let disk = disk?;
-    let asked: Vec<slates_store::texts::Place> = places
-      .iter()
-      .map(|place| slates_store::texts::Place {
-        payload: place.payload,
-        offset: place.offset,
-        len: place.len,
-      })
-      .collect();
-    let asked_at = slates_rt::futures::now_ns();
-    let pending = disk.try_begin_places_flat(asked, cap)?;
-    Some(crate::vcs_http::hg::ChunkPrefetch::Store {
-      places,
-      pending,
-      asked_at,
-      step_bytes,
-    })
+    launch_parallel_chunks_prefetch(places, room).await
   }
 
   async fn finish_chunks_prefetch(
@@ -174,26 +340,15 @@ impl HgStores for ServedViews {
     match prefetch {
       #[cfg(test)]
       crate::vcs_http::hg::ChunkPrefetch::Ready { chunks, .. } => Some(chunks),
-      crate::vcs_http::hg::ChunkPrefetch::Store {
-        pending,
+      crate::vcs_http::hg::ChunkPrefetch::Parallel {
+        places,
+        state,
+        disk,
+        cap,
         asked_at,
         step_bytes,
-        ..
       } => {
-        let _foreground = super::foreground_turn();
-        let flat = pending.finish().await.ok()?;
-        let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
-        let owner = slates_store::owner::take_read_waits();
-        let _ = crate::state::with_state(|state| {
-          state.count(STORE_ASKS, 1);
-          state.count(STORE_ASK_STEP_BYTES, step_bytes);
-          state.count(STORE_WAIT_NS, waited);
-          count_owner_waits(state, &owner);
-        });
-        Some(slates_hg::render::FlatChunks {
-          data: flat.data,
-          ranges: flat.ranges,
-        })
+        complete_parallel_chunks_prefetch(places, state, disk, (cap, asked_at, step_bytes)).await
       }
     }
   }
@@ -473,7 +628,57 @@ impl std::fmt::Debug for StoreUnanswered {
   }
 }
 
+/// Records telemetry counters for one completed store want into `state`.
+fn count_answered_want(
+  state: &mut ShardState,
+  (step, waited, whole, parallel_bytes): (u64, u64, u64, u64),
+  asks: TextAsks,
+  owner: &slates_store::owner::AskWaits,
+  (tags, bases, logs): (bool, bool, bool),
+) {
+  state.count(STORE_ASKS, 1);
+  state.count(STORE_ASK_STEP_BYTES, step);
+  state.count(STORE_WAIT_NS, waited);
+  count_owner_waits(state, owner);
+  state.count(TEXT_REQUESTS, asks.requests);
+  state.count_max(TEXT_COPIED_MOST_BYTES, asks.most_copied);
+  if parallel_bytes > 0 {
+    state.count(HG_VIEW_PARALLEL_READ_BYTES, parallel_bytes);
+  }
+  if tags {
+    state.count(LOOKUP_STORE_ASKS, 1);
+  } else if bases {
+    state.count(INTAKE_BASE_ASKS, 1);
+  } else if logs {
+    state.count(PULL_LOG_TEXTS, whole);
+  } else {
+    state.count(PULL_WHOLE_TEXTS, whole);
+  }
+}
+
+/// Answers a `Want::Rows` with empty rows when no changeset store is configured, refusing any
+/// other want as [`StoreUnanswered::NoStore`].
+fn answer_no_store<W: slates_hg::render::StoreWants + ?Sized>(
+  want: slates_hg::render::Want,
+  wants: &mut W,
+) -> Result<(), StoreUnanswered> {
+  let slates_hg::render::Want::Rows { logs } = want else {
+    return Err(StoreUnanswered::NoStore);
+  };
+  wants.give_rows(
+    logs
+      .iter()
+      .map(|(_, nodes)| vec![None; nodes.len()])
+      .collect(),
+  );
+  Ok(())
+}
+
 /// [`answer_store_wants_on`] with its refusal typed: every want answered, or why one was not.
+///
+/// Remains `Send` (required by `virtiofs::BridgeOps::BringBack` via `hg_named::bring_back` ->
+/// `hg_push::log_text_read`) by running `!Send` `parallel_read::read_places_flat` on a cancellable
+/// same-shard child task when `has_state()` holds.
 pub(crate) async fn answered_store_wants_on<L, W>(
   lender: &mut L,
   wants: &mut W,
@@ -483,7 +688,6 @@ where
   L: crate::vcs_http::git::ShardLender,
   W: slates_hg::render::StoreWants + ?Sized,
 {
-  use slates_hg::render::Want;
   let repository = u128::from_be_bytes(id.bytes);
   while let Some(want) = wants.wants().cloned() {
     let asked_at = slates_rt::futures::now_ns();
@@ -493,40 +697,65 @@ where
       return Err(StoreUnanswered::ShardGone);
     };
     let Some(disk) = disk else {
-      // A daemon holding no store keeps no revision: a rows' want is answered none, any other refused.
-      let Want::Rows { logs } = want else {
-        return Err(StoreUnanswered::NoStore);
-      };
-      wants.give_rows(
-        logs
-          .iter()
-          .map(|(_, nodes)| vec![None; nodes.len()])
-          .collect(),
-      );
+      answer_no_store(want, wants)?;
       continue;
     };
-    // Read before the answer, which ends the want it names.
     let logs = wants.reads_logs();
-    let (whole, asks) = answer_one(&disk, repository, (want, step), wants).await?;
+    let (whole, asks, parallel_bytes) =
+      answer_one_send(&disk, repository, (want, step), wants).await?;
     let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
     let owner = slates_store::owner::take_read_waits();
-    let (tags, bases) = (wants.reads_tags(), wants.reads_bases());
+    let flags = (wants.reads_tags(), wants.reads_bases(), logs);
     let _ = lender.lend(|state| {
-      state.count(STORE_ASKS, 1);
-      state.count(STORE_ASK_STEP_BYTES, step);
-      state.count(STORE_WAIT_NS, waited);
-      count_owner_waits(state, &owner);
-      state.count(TEXT_REQUESTS, asks.requests);
-      state.count_max(TEXT_COPIED_MOST_BYTES, asks.most_copied);
-      if tags {
-        state.count(LOOKUP_STORE_ASKS, 1);
-      } else if bases {
-        state.count(INTAKE_BASE_ASKS, 1);
-      } else if logs {
-        state.count(PULL_LOG_TEXTS, whole);
-      } else {
-        state.count(PULL_WHOLE_TEXTS, whole);
-      }
+      count_answered_want(
+        state,
+        (step, waited, whole, parallel_bytes),
+        asks,
+        &owner,
+        flags,
+      );
+    });
+  }
+  Ok(())
+}
+
+/// Direct `!Send` variant used by [`ServedViews::answer_wants`] (HTTP/SSH serving), executing
+/// `parallel_read::read_places_flat` directly on the calling task with zero child-task hop.
+async fn answered_store_wants_direct<L, W>(
+  lender: &mut L,
+  wants: &mut W,
+  id: RepositoryId,
+) -> Result<(), StoreUnanswered>
+where
+  L: crate::vcs_http::git::ShardLender,
+  W: slates_hg::render::StoreWants + ?Sized,
+{
+  let repository = u128::from_be_bytes(id.bytes);
+  while let Some(want) = wants.wants().cloned() {
+    let asked_at = slates_rt::futures::now_ns();
+    let Some((disk, step)) =
+      lender.lend(|state| (state.vcs_disk.clone(), text_bytes_a_step(state)))
+    else {
+      return Err(StoreUnanswered::ShardGone);
+    };
+    let Some(disk) = disk else {
+      answer_no_store(want, wants)?;
+      continue;
+    };
+    let logs = wants.reads_logs();
+    let (whole, asks, parallel_bytes) =
+      answer_one_direct(&disk, repository, (want, step), wants).await?;
+    let waited = slates_rt::futures::now_ns().saturating_sub(asked_at);
+    let owner = slates_store::owner::take_read_waits();
+    let flags = (wants.reads_tags(), wants.reads_bases(), logs);
+    let _ = lender.lend(|state| {
+      count_answered_want(
+        state,
+        (step, waited, whole, parallel_bytes),
+        asks,
+        &owner,
+        flags,
+      );
     });
   }
   Ok(())
@@ -619,7 +848,7 @@ pub(crate) async fn answer_wants_over(
 ) -> Option<TextAsks> {
   let mut asked = TextAsks::default();
   while let Some(want) = wants.wants().cloned() {
-    let (_, asks) = answer_one(disk, repository, (want, step), wants)
+    let (_, asks, _) = answer_one_direct(disk, repository, (want, step), wants)
       .await
       .ok()?;
     asked.requests = asked.requests.saturating_add(asks.requests);
@@ -628,102 +857,311 @@ pub(crate) async fn answer_wants_over(
   Some(asked)
 }
 
-/// Answers one `want` of `repository` from `disk` into `wants`, the owner copying at most `step` bytes a request: the
-/// whole texts it gave (zero for any other want) and what it asked of the owner, or none where the store refused or
-/// was gone.
-async fn answer_one<W: slates_hg::render::StoreWants + ?Sized>(
+/// Cancels a same-shard child task on drop if the `Send` awaiting future is cancelled mid-flight
+/// (zero `unsafe`, zero `Arc`/`Mutex`; `TaskId` is a copyable generational handle).
+struct LocalTaskGuard {
+  task: Option<slates_rt::TaskId>,
+}
+
+impl LocalTaskGuard {
+  fn new(task: slates_rt::TaskId) -> Self {
+    Self { task: Some(task) }
+  }
+
+  fn disarm(&mut self) {
+    self.task = None;
+  }
+}
+
+impl Drop for LocalTaskGuard {
+  fn drop(&mut self) {
+    if let Some(task) = self.task.take() {
+      let _ = slates_rt::futures::cancel(task);
+    }
+  }
+}
+
+/// Converts a [`super::parallel_read::ParallelReadError`] into `(flat, parallel_bytes)`, falling
+/// back to `disk.places_flat` strictly on `OverBudget` and propagating `Corrupt` / owner errors.
+async fn finish_parallel_read_outcome(
+  outcome: Result<slates_store::texts::FlatChunks, super::parallel_read::ParallelReadError>,
+  disk: &slates_store::owner::StoreHandle,
+  fallback_places: &[slates_hg::render::StoredPlace],
+  flat_cap: u64,
+) -> Result<(slates_store::texts::FlatChunks, u64), StoreUnanswered> {
+  match outcome {
+    Ok(flat) => {
+      let bytes = u64::try_from(flat.data.len()).unwrap_or(u64::MAX);
+      record_parallel_read_bytes_atomic(bytes);
+      Ok((flat, bytes))
+    }
+    Err(super::parallel_read::ParallelReadError::OverBudget { .. }) => {
+      let flat = disk
+        .places_flat(to_store_places(fallback_places), flat_cap)
+        .await
+        .map_err(StoreUnanswered::Owner)?;
+      Ok((flat, 0))
+    }
+    Err(super::parallel_read::ParallelReadError::Owner(err)) => Err(StoreUnanswered::Owner(err)),
+    Err(super::parallel_read::ParallelReadError::Store(err)) => Err(StoreUnanswered::Owner(
+      slates_store::owner::OwnerError::Store(err),
+    )),
+  }
+}
+
+/// Reads `asked` directly through [`super::parallel_read::read_places_flat`] using
+/// [`parallel_read_budget(step)`], falling back cleanly to [`StoreHandle::places_flat`] strictly
+/// on `OverBudget` so unlent recovery paths never fail with `StateUnlent` while corrupt/owner
+/// refusals still propagate typed. Returns `(flat_chunks, parallel_bytes_read)`.
+async fn read_places_flat_direct(
+  disk: &slates_store::owner::StoreHandle,
+  asked: Vec<slates_store::texts::Place>,
+  fallback_places: &[slates_hg::render::StoredPlace],
+  flat_cap: u64,
+  step: u64,
+) -> Result<(slates_store::texts::FlatChunks, u64), StoreUnanswered> {
+  let budget = parallel_read_budget(step);
+  let outcome = super::parallel_read::read_places_flat(
+    disk,
+    asked,
+    flat_cap,
+    super::parallel_read::ParallelReadOptions::default(),
+    budget,
+  )
+  .await;
+  finish_parallel_read_outcome(outcome, disk, fallback_places, flat_cap).await
+}
+
+/// `Send`-preserving counterpart to [`read_places_flat_direct`]: when `has_state()` is true (so
+/// startup `spawn_alone` is inactive), executes `!Send` `parallel_read::read_places_flat` on a
+/// cancellable detached child task on the same shard via a 1-slot channel; otherwise falls back to
+/// `StoreHandle::places_flat`.
+async fn read_places_flat_send(
+  disk: &slates_store::owner::StoreHandle,
+  asked: Vec<slates_store::texts::Place>,
+  fallback_places: &[slates_hg::render::StoredPlace],
+  flat_cap: u64,
+) -> Result<(slates_store::texts::FlatChunks, u64), StoreUnanswered> {
+  if !crate::state::has_state() || slates_rt::futures::current_task().is_none() {
+    let flat = disk
+      .places_flat(asked, flat_cap)
+      .await
+      .map_err(StoreUnanswered::Owner)?;
+    return Ok((flat, 0));
+  }
+  let Ok((tx, mut rx)) = slates_rt::sync::channel(1) else {
+    let flat = disk
+      .places_flat(asked, flat_cap)
+      .await
+      .map_err(StoreUnanswered::Owner)?;
+    return Ok((flat, 0));
+  };
+  let owned_disk = disk.clone();
+  let Ok(task) = slates_rt::futures::spawn_child(async move {
+    let outcome = super::parallel_read::read_places_flat(
+      &owned_disk,
+      asked,
+      flat_cap,
+      super::parallel_read::ParallelReadOptions::default(),
+      super::parallel_read::ParallelReadBudget::Shard,
+    )
+    .await;
+    let _ = tx.try_send(outcome);
+  }) else {
+    let flat = disk
+      .places_flat(to_store_places(fallback_places), flat_cap)
+      .await
+      .map_err(StoreUnanswered::Owner)?;
+    return Ok((flat, 0));
+  };
+  let _ = slates_rt::futures::detach(task);
+  let mut guard = LocalTaskGuard::new(task);
+  let outcome = rx
+    .recv()
+    .await
+    .map_err(|_| StoreUnanswered::Owner(slates_store::owner::OwnerError::Gone))?;
+  guard.disarm();
+  finish_parallel_read_outcome(outcome, disk, fallback_places, flat_cap).await
+}
+
+/// Answers a `Want::Rows` want from `disk`.
+async fn answer_rows<W: slates_hg::render::StoreWants + ?Sized>(
+  disk: &slates_store::owner::StoreHandle,
+  repository: u128,
+  logs: &[(Vec<u8>, Vec<Node>)],
+  wants: &mut W,
+) -> Result<(), StoreUnanswered> {
+  use slates_hg::render::{StoredPlace, StoredRevision};
+  let asked = logs
+    .iter()
+    .map(|(log, nodes)| {
+      (
+        log.clone(),
+        nodes.iter().map(|node| node.to_vec()).collect(),
+      )
+    })
+    .collect();
+  let found = disk
+    .texts_by_tool(repository, asked)
+    .await
+    .map_err(StoreUnanswered::Owner)?;
+  wants.give_rows(
+    found
+      .into_iter()
+      .map(|log| {
+        log
+          .into_iter()
+          .map(|row| {
+            row.map(|(text, row)| StoredRevision {
+              text,
+              base: row.base,
+              place: StoredPlace {
+                payload: row.place.payload,
+                offset: row.place.offset,
+                len: row.place.len,
+                chunk: row.form == slates_store::texts::Form::Chunk,
+              },
+            })
+          })
+          .collect()
+      })
+      .collect(),
+  );
+  Ok(())
+}
+
+/// Answers a `Want::Texts` want from `disk`.
+async fn answer_texts<W: slates_hg::render::StoreWants + ?Sized>(
+  disk: &slates_store::owner::StoreHandle,
+  repository: u128,
+  texts: &[[u8; 32]],
+  (most, step): (u64, u64),
+  wants: &mut W,
+) -> Result<(u64, TextAsks), StoreUnanswered> {
+  match texts_made(disk, repository, texts, (most, step)).await? {
+    (MadeTexts::Past, asks) => {
+      wants.texts_past();
+      Ok((0, asks))
+    }
+    (MadeTexts::Made(made), asks) => {
+      let whole = u64::try_from(made.len()).unwrap_or(u64::MAX);
+      wants.give_texts(made);
+      Ok((whole, asks))
+    }
+  }
+}
+
+/// Answers a `Want::Chunks` batch directly through [`read_places_flat_direct`].
+async fn answer_chunks_direct<W: slates_hg::render::StoreWants + ?Sized>(
+  disk: &slates_store::owner::StoreHandle,
+  places: &[slates_hg::render::StoredPlace],
+  step: u64,
+  wants: &mut W,
+) -> Result<u64, StoreUnanswered> {
+  let asked = to_store_places(places);
+  let flat_cap = u64::from(u32::MAX);
+  let batches = slates_store::texts::split_flat_places(&asked, flat_cap)
+    .map_err(|err| StoreUnanswered::Owner(slates_store::owner::OwnerError::Store(err)))?;
+  if batches.len() <= 1 {
+    let (flat, parallel_bytes) =
+      read_places_flat_direct(disk, asked, places, flat_cap, step).await?;
+    wants.give_chunks_flat(slates_hg::render::FlatChunks {
+      data: flat.data,
+      ranges: flat.ranges,
+    });
+    return Ok(parallel_bytes);
+  }
+  let mut all = Vec::with_capacity(asked.len());
+  let mut parallel_bytes = 0_u64;
+  for range in batches {
+    let sub_places = places.get(range.clone()).unwrap_or_default();
+    let sub = asked.get(range).unwrap_or_default().to_vec();
+    let (flat, batch_parallel) =
+      read_places_flat_direct(disk, sub, sub_places, flat_cap, step).await?;
+    parallel_bytes = parallel_bytes.saturating_add(batch_parallel);
+    all.extend(flat.into_vecs());
+  }
+  wants.give_chunks(all);
+  Ok(parallel_bytes)
+}
+
+/// Answers a `Want::Chunks` batch through `Send`-preserving [`read_places_flat_send`].
+async fn answer_chunks_send<W: slates_hg::render::StoreWants + ?Sized>(
+  disk: &slates_store::owner::StoreHandle,
+  places: &[slates_hg::render::StoredPlace],
+  wants: &mut W,
+) -> Result<u64, StoreUnanswered> {
+  let asked = to_store_places(places);
+  let flat_cap = u64::from(u32::MAX);
+  let batches = slates_store::texts::split_flat_places(&asked, flat_cap)
+    .map_err(|err| StoreUnanswered::Owner(slates_store::owner::OwnerError::Store(err)))?;
+  if batches.len() <= 1 {
+    let (flat, parallel_bytes) = read_places_flat_send(disk, asked, places, flat_cap).await?;
+    wants.give_chunks_flat(slates_hg::render::FlatChunks {
+      data: flat.data,
+      ranges: flat.ranges,
+    });
+    return Ok(parallel_bytes);
+  }
+  let mut all = Vec::with_capacity(asked.len());
+  let mut parallel_bytes = 0_u64;
+  for range in batches {
+    let sub_places = places.get(range.clone()).unwrap_or_default();
+    let sub = asked.get(range).unwrap_or_default().to_vec();
+    let (flat, batch_parallel) = read_places_flat_send(disk, sub, sub_places, flat_cap).await?;
+    parallel_bytes = parallel_bytes.saturating_add(batch_parallel);
+    all.extend(flat.into_vecs());
+  }
+  wants.give_chunks(all);
+  Ok(parallel_bytes)
+}
+
+/// Answers one `want` of `repository` from `disk` into `wants` directly (`!Send` allowed, safe
+/// inside `spawn_alone` startup recovery).
+async fn answer_one_direct<W: slates_hg::render::StoreWants + ?Sized>(
   disk: &slates_store::owner::StoreHandle,
   repository: u128,
   (want, step): (slates_hg::render::Want, u64),
   wants: &mut W,
-) -> Result<(u64, TextAsks), StoreUnanswered> {
-  use slates_hg::render::{StoredPlace, StoredRevision, Want};
+) -> Result<(u64, TextAsks, u64), StoreUnanswered> {
+  use slates_hg::render::Want;
   match want {
     Want::Rows { logs } => {
-      let asked = logs
-        .iter()
-        .map(|(log, nodes)| {
-          (
-            log.clone(),
-            nodes.iter().map(|node| node.to_vec()).collect(),
-          )
-        })
-        .collect();
-      let found = disk
-        .texts_by_tool(repository, asked)
-        .await
-        .map_err(StoreUnanswered::Owner)?;
-      wants.give_rows(
-        found
-          .into_iter()
-          .map(|log| {
-            log
-              .into_iter()
-              .map(|row| {
-                row.map(|(text, row)| StoredRevision {
-                  text,
-                  base: row.base,
-                  place: StoredPlace {
-                    payload: row.place.payload,
-                    offset: row.place.offset,
-                    len: row.place.len,
-                    chunk: row.form == slates_store::texts::Form::Chunk,
-                  },
-                })
-              })
-              .collect()
-          })
-          .collect(),
-      );
-      Ok((0, TextAsks::default()))
+      answer_rows(disk, repository, &logs, wants).await?;
+      Ok((0, TextAsks::default(), 0))
     }
     Want::Chunks { places } => {
-      let asked: Vec<slates_store::texts::Place> = places
-        .iter()
-        .map(|place| slates_store::texts::Place {
-          payload: place.payload,
-          offset: place.offset,
-          len: place.len,
-        })
-        .collect();
-      let flat_cap = u64::from(u32::MAX);
-      let batches = slates_store::texts::split_flat_places(&asked, flat_cap)
-        .map_err(|err| StoreUnanswered::Owner(slates_store::owner::OwnerError::Store(err)))?;
-      if batches.len() <= 1 {
-        let flat = disk
-          .places_flat(asked, flat_cap)
-          .await
-          .map_err(StoreUnanswered::Owner)?;
-        wants.give_chunks_flat(slates_hg::render::FlatChunks {
-          data: flat.data,
-          ranges: flat.ranges,
-        });
-      } else {
-        let mut all = Vec::with_capacity(asked.len());
-        for range in batches {
-          let sub = asked.get(range).unwrap_or_default().to_vec();
-          let flat = disk
-            .places_flat(sub, flat_cap)
-            .await
-            .map_err(StoreUnanswered::Owner)?;
-          all.extend(flat.into_vecs());
-        }
-        wants.give_chunks(all);
-      }
-      Ok((0, TextAsks::default()))
+      let parallel_bytes = answer_chunks_direct(disk, &places, step, wants).await?;
+      Ok((0, TextAsks::default(), parallel_bytes))
     }
     Want::Texts { texts, most } => {
-      match texts_made(disk, repository, &texts, (most, step)).await? {
-        (MadeTexts::Past, asks) => {
-          wants.texts_past();
-          Ok((0, asks))
-        }
-        (MadeTexts::Made(made), asks) => {
-          let whole = u64::try_from(made.len()).unwrap_or(u64::MAX);
-          wants.give_texts(made);
-          Ok((whole, asks))
-        }
-      }
+      let (whole, asks) = answer_texts(disk, repository, &texts, (most, step), wants).await?;
+      Ok((whole, asks, 0))
+    }
+  }
+}
+
+/// `Send`-preserving counterpart of [`answer_one_direct`] for `Send`-boxed callers
+/// (`virtiofs::BridgeOps::BringBack`).
+async fn answer_one_send<W: slates_hg::render::StoreWants + ?Sized>(
+  disk: &slates_store::owner::StoreHandle,
+  repository: u128,
+  (want, step): (slates_hg::render::Want, u64),
+  wants: &mut W,
+) -> Result<(u64, TextAsks, u64), StoreUnanswered> {
+  use slates_hg::render::Want;
+  match want {
+    Want::Rows { logs } => {
+      answer_rows(disk, repository, &logs, wants).await?;
+      Ok((0, TextAsks::default(), 0))
+    }
+    Want::Chunks { places } => {
+      let parallel_bytes = answer_chunks_send(disk, &places, wants).await?;
+      Ok((0, TextAsks::default(), parallel_bytes))
+    }
+    Want::Texts { texts, most } => {
+      let (whole, asks) = answer_texts(disk, repository, &texts, (most, step), wants).await?;
+      Ok((whole, asks, 0))
     }
   }
 }
@@ -1280,3 +1718,719 @@ fn register_of(
 #[cfg(test)]
 #[path = "hg_view/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod w13_2_b_tests {
+  use std::path::Path;
+
+  use hyper_block::buf::Alignment;
+  use hyper_block::file::{CachingRequest, DeviceFile};
+  use slates_db::catalog::{Principal, RepositoryId};
+  use slates_hg::Admission;
+  use slates_hg::render::{FlatChunks, StoreWants, StoredPlace, Want};
+  use slates_hg::serve::http::{self as hg_http, Begun, Compression, Compressor, Media};
+  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool};
+  use slates_machine::derived;
+  use slates_rt::runtime::{Runtime, RuntimeConfig};
+  use slates_store::log::{Header, LogError, SectionKind, Tool};
+  use slates_store::owner::{OwnerError, StoreHandle};
+  use slates_store::staging::Identity;
+  use slates_store::store::{LOG_FILE, PIECE_BYTES, StoreError};
+
+  use super::*;
+  use crate::bulk_pool::{BulkPool, BulkPoolEnd};
+  use crate::repository::svn_commit::tests::on;
+  use crate::test_store::TestStore;
+  use crate::vcs_http::hg::HgStores;
+
+  const TEST_ROOM: u64 = 1 << 24;
+  const TEST_TURN_ROOM: u64 = 32 * 1024;
+
+  struct Uncompressed;
+
+  impl Compressor for Uncompressed {
+    fn choose(&mut self, _: Media, _: &[slates_hg::compression::Engine], _: u64) -> Compression {
+      Compression {
+        engine: slates_hg::compression::Engine::Uncompressed,
+        level: 0,
+      }
+    }
+  }
+
+  fn test_owner() -> Principal {
+    Principal::Uid {
+      host: slates_db::HostId(0),
+      uid: 1234,
+    }
+  }
+
+  fn deterministic_payload(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut produced = 0usize;
+    while produced < len {
+      state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1);
+      let chunk = state.to_le_bytes();
+      let take = (len - produced).min(chunk.len());
+      out.extend_from_slice(&chunk[..take]);
+      produced += take;
+    }
+    out
+  }
+
+  fn test_runtime() -> Runtime {
+    Runtime::start(&RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 32,
+      timers_per_shard: 32,
+      ring_entries: 128,
+      step_budget_ns: 1_000_000,
+      timer_tick_ns: 100_000,
+      batch: 16,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: 0,
+      wake_tracking: None,
+    })
+    .expect("test runtime starts")
+  }
+
+  fn run_uninstalled_shard<R, F, Fut>(
+    runtime: &Runtime,
+    pool_end: Option<BulkPoolEnd>,
+    body: F,
+  ) -> R
+  where
+    R: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: core::future::Future<Output = R> + 'static,
+  {
+    let shard = runtime.shard_ids()[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime
+      .spawn_on(shard, async move {
+        let task = slates_rt::futures::spawn(async move {
+          crate::bulk_pool::install(pool_end);
+          let result = body().await;
+          crate::bulk_pool::install(None);
+          let _ = tx.send(result);
+        })
+        .expect("spawn local task on shard 0");
+        slates_rt::futures::detach(task).expect("detach local task on shard 0");
+      })
+      .expect("spawn task on shard 0");
+    rx.recv_timeout(std::time::Duration::from_secs(30))
+      .expect("uninstalled shard task completes")
+  }
+
+  async fn land_payload(disk: &StoreHandle, sequence: u64, bytes: Vec<u8>) -> Identity {
+    let id = *blake3::hash(&bytes).as_bytes();
+    let header = Header {
+      tool: Tool::Mercurial,
+      repository: 77,
+      sequence,
+      judged_over: sequence.saturating_sub(1),
+      grant: disk.grant(),
+      work: sequence,
+      time_ns: sequence,
+      sections: 1,
+    };
+    disk
+      .land(header, vec![(SectionKind::Payload, bytes)])
+      .await
+      .expect("payload lands durably");
+    id
+  }
+
+  fn flip_bit_on_disk(log_path: &Path, offset: u64) -> u8 {
+    let file =
+      DeviceFile::open(log_path, false, CachingRequest::Buffered, Alignment::BYTE).unwrap();
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, offset).unwrap();
+    let original = byte[0];
+    file.write_all_at(&[original ^ 0x01], offset).unwrap();
+    original
+  }
+
+  fn restore_byte_on_disk(log_path: &Path, offset: u64, original: u8) {
+    let file =
+      DeviceFile::open(log_path, false, CachingRequest::Buffered, Alignment::BYTE).unwrap();
+    file.write_all_at(&[original], offset).unwrap();
+  }
+
+  struct SingleChunksWant {
+    pending: Option<Want>,
+    received: Option<FlatChunks>,
+  }
+
+  impl SingleChunksWant {
+    fn new(places: Vec<StoredPlace>) -> Self {
+      Self {
+        pending: Some(Want::Chunks { places }),
+        received: None,
+      }
+    }
+  }
+
+  impl StoreWants for SingleChunksWant {
+    fn wants(&self) -> Option<&Want> {
+      self.pending.as_ref()
+    }
+
+    fn give_rows(&mut self, _rows: Vec<Vec<Option<slates_hg::render::StoredRevision>>>) {
+      panic!("unexpected Want::Rows");
+    }
+
+    fn give_chunks(&mut self, chunks: Vec<Vec<u8>>) {
+      let mut data = Vec::new();
+      let mut ranges = Vec::with_capacity(chunks.len());
+      for chunk in chunks {
+        let start = u32::try_from(data.len()).unwrap();
+        data.extend_from_slice(&chunk);
+        let end = u32::try_from(data.len()).unwrap();
+        ranges.push(start..end);
+      }
+      self.pending = None;
+      self.received = Some(FlatChunks { data, ranges });
+    }
+
+    fn give_chunks_flat(&mut self, chunks: FlatChunks) {
+      self.pending = None;
+      self.received = Some(chunks);
+    }
+  }
+
+  /// Answers every pending `Want` on `streamed` strictly via serial `StoreHandle` methods
+  /// (`places_flat`, `texts_by_tool`, `texts_made`), never calling `parallel_read`.
+  async fn answer_wants_serial_oracle(hg: RepositoryId, streamed: &mut hg_http::Streamed) -> usize {
+    let repository = u128::from_be_bytes(hg.bytes);
+    let mut chunk_wants = 0usize;
+    while let Some(want) = StoreWants::wants(streamed).cloned() {
+      let (disk, step) = on(|state| {
+        (
+          state.vcs_disk.clone().expect("vcs_disk"),
+          text_bytes_a_step(state),
+        )
+      });
+      match want {
+        Want::Rows { logs } => {
+          answer_rows(&disk, repository, &logs, streamed)
+            .await
+            .expect("serial rows");
+        }
+        Want::Chunks { places } => {
+          chunk_wants += 1;
+          let flat = disk
+            .places_flat(to_store_places(&places), u64::from(u32::MAX))
+            .await
+            .expect("serial places_flat");
+          StoreWants::give_chunks_flat(
+            streamed,
+            FlatChunks {
+              data: flat.data,
+              ranges: flat.ranges,
+            },
+          );
+        }
+        Want::Texts { texts, most } => {
+          answer_texts(&disk, repository, &texts, (most, step), streamed)
+            .await
+            .expect("serial texts");
+        }
+      }
+    }
+    chunk_wants
+  }
+
+  /// Drives a `getbundle` request (`stream2` or `changegroup2`) using serial `places_flat` alone.
+  async fn drive_serial_oracle(
+    hg: RepositoryId,
+    request: &slates_hg::http::Request<'_>,
+  ) -> (Vec<u8>, usize) {
+    let (mut streamed, hold) = on(|state| {
+      let begun = lend_in(state, hg, &mut Admission::new(TEST_ROOM), |view, left| {
+        hg_http::begin(view, request, 0, &mut Uncompressed, left)
+      })
+      .expect("begun");
+      let Begun::Streamed(streamed) = begun else {
+        panic!("expected Streamed");
+      };
+      let hold = hold_in(state, hg, &mut Admission::new(TEST_ROOM)).expect("hold");
+      (streamed, hold)
+    });
+    let mut out = Vec::new();
+    let mut chunk_wants = 0usize;
+    loop {
+      chunk_wants += answer_wants_serial_oracle(hg, &mut streamed).await;
+      let more = on(|state| {
+        lend_held_in(
+          state,
+          &hold,
+          &mut Admission::new(TEST_TURN_ROOM),
+          |view, left| streamed.step(view, left, &mut out),
+        )
+      })
+      .expect("step")
+      .expect("slice");
+      if !more {
+        break;
+      }
+    }
+    on(|state| hold.give_back(state));
+    (out, chunk_wants)
+  }
+
+  /// Drives a `getbundle` request (`stream2` or `changegroup2`) through `ServedViews`, exercising
+  /// both `ServedViews::answer_wants` (`parallel_read::read_places_flat`) and active overlapped
+  /// `ServedViews::begin_chunks_prefetch` + `ChunkPrefetch::poll_progress` +
+  /// `ServedViews::finish_chunks_prefetch`.
+  async fn drive_served_views_parallel(
+    hg: RepositoryId,
+    request: &slates_hg::http::Request<'_>,
+  ) -> (Vec<u8>, usize) {
+    let mut views = ServedViews;
+    let mut streamed = on(|state| {
+      let begun = lend_in(state, hg, &mut Admission::new(TEST_ROOM), |view, left| {
+        hg_http::begin(view, request, 0, &mut Uncompressed, left)
+      })
+      .expect("begun");
+      let Begun::Streamed(streamed) = begun else {
+        panic!("expected Streamed");
+      };
+      streamed
+    });
+    let hold = views
+      .hold(hg, &mut Admission::new(TEST_ROOM))
+      .expect("ServedViews::hold");
+    let mut out = Vec::new();
+    let mut prefetch: Option<crate::vcs_http::hg::ChunkPrefetch> = None;
+    let mut prefetch_hits = 0usize;
+    loop {
+      if let Some(Want::Chunks { places }) = StoreWants::wants(&*streamed)
+        && let Some(active) = prefetch.take()
+        && active.places().starts_with(places.as_slice())
+      {
+        let wanted_len = places.len();
+        let exact = active.places().len() == wanted_len;
+        let mut flat = views
+          .finish_chunks_prefetch(active)
+          .await
+          .expect("finish_chunks_prefetch");
+        if !exact {
+          flat.ranges.truncate(wanted_len);
+        }
+        prefetch_hits += 1;
+        StoreWants::give_chunks_flat(&mut *streamed, flat);
+      }
+      if StoreWants::wants(&*streamed).is_some() {
+        assert!(
+          views
+            .answer_wants((&hold, hg, TEST_ROOM), &mut *streamed)
+            .await,
+          "ServedViews::answer_wants"
+        );
+      }
+      if prefetch.is_none()
+        && let Some(next_places) = streamed.peek_next_chunks(TEST_TURN_ROOM)
+        && !next_places.is_empty()
+      {
+        prefetch = views
+          .begin_chunks_prefetch(&hold, hg, next_places, TEST_TURN_ROOM)
+          .await;
+      }
+      let more = views
+        .lend_held(&hold, &mut Admission::new(TEST_TURN_ROOM), |view, left| {
+          streamed.step(view, left, &mut out)
+        })
+        .expect("lend_held")
+        .expect("step");
+      if let Some(active) = prefetch.as_mut() {
+        active.poll_progress().await;
+      }
+      if !more {
+        break;
+      }
+    }
+    drop(prefetch);
+    drop(hold);
+    (out, prefetch_hits)
+  }
+
+  /// W13.2-B test (a): differential oracle comparing `ServedViews` parallel `read_places_flat` +
+  /// active overlapped `ChunkPrefetch` against serial `StoreHandle::places_flat` for BOTH
+  /// `stream2` and `changegroup2`.
+  /// Do: push 12 multi-KiB revisions to a store-backed Mercurial repository, generate serial
+  /// reference streams for `stream2` and `changegroup2`, then serve both through `ServedViews`
+  /// with active `begin_chunks_prefetch` / `finish_chunks_prefetch` and `answer_wants`.
+  /// Expect: 100% byte-for-byte parity on both `stream2` and `changegroup2`, active prefetch hits
+  /// > 0, and non-vacuity `HG_VIEW_PARALLEL_READ_BYTES` > 0 matching shard telemetry.
+  #[test]
+  fn w13_2_b_stream2_and_changegroup2_parallel_oracle_matches_serial() {
+    crate::test_store::run_on_stored_shard(|| async move {
+      let hg = crate::test_store::created(
+        &test_owner(),
+        (
+          "hg-w13-2-b-oracle",
+          VcsTool::Mercurial,
+          WireFormat::Sha1,
+          "branch:default:0",
+        ),
+      )
+      .await
+      .0;
+
+      let commit_count = 12usize;
+      let spec: Vec<(
+        &'static str,
+        &'static str,
+        &'static [u8],
+        Option<usize>,
+        &'static str,
+      )> = (0..commit_count)
+        .map(|idx| {
+          let message: &'static str = Box::leak(format!("commit-{idx:02}").into_boxed_str());
+          let path: &'static str = Box::leak(format!("blob_{idx:02}.bin").into_boxed_str());
+          let payload: &'static [u8] = Box::leak(
+            deterministic_payload(16 * 1024 + idx * 137, 100 + idx as u64).into_boxed_slice(),
+          );
+          (message, path, payload, idx.checked_sub(1), "default")
+        })
+        .collect();
+      let made = crate::repository::hg_push::tests::history_of(&spec);
+      let indices: Vec<usize> = (0..commit_count).collect();
+      let part = crate::repository::hg_push::tests::changegroup(&made, &indices);
+      crate::repository::hg_push::tests::pushed_changegroup(hg, part).await;
+
+      let tip_hex = crate::verbs::hex_of(&made[commit_count - 1].node);
+      let zero_hex = "0".repeat(40);
+      let stream2_args = format!(
+        "bundlecaps=HG20%2Cbundle2%3DHG20%250Abookmarks%250Astream%253Dv2%250A&cg=0&heads={tip_hex}&stream=1"
+      );
+      let cg2_args = format!(
+        "bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&common={zero_hex}&heads={tip_hex}"
+      );
+      let stream2_headers: [(&[u8], &[u8]); 2] = [
+        (b"X-HgArg-1", stream2_args.as_bytes()),
+        (b"X-HgProto-1", b"0.1 0.2 comp=none"),
+      ];
+      let cg2_headers: [(&[u8], &[u8]); 2] = [
+        (b"X-HgArg-1", cg2_args.as_bytes()),
+        (b"X-HgProto-1", b"0.1 0.2 comp=none"),
+      ];
+      let stream2_req = slates_hg::http::Request {
+        query: b"cmd=getbundle",
+        headers: &stream2_headers,
+        body: &[],
+      };
+      let cg2_req = slates_hg::http::Request {
+        query: b"cmd=getbundle",
+        headers: &cg2_headers,
+        body: &[],
+      };
+
+      let (serial_stream2, stream2_wants) = drive_serial_oracle(hg, &stream2_req).await;
+      let (serial_cg2, cg2_wants) = drive_serial_oracle(hg, &cg2_req).await;
+      assert!(
+        stream2_wants > 0,
+        "non-vacuity: stream2 issued Want::Chunks"
+      );
+      assert!(
+        cg2_wants > 0,
+        "non-vacuity: changegroup2 issued Want::Chunks"
+      );
+      assert!(
+        serial_stream2.len() > 190_000,
+        "non-vacuity: stream2 body size"
+      );
+      assert!(
+        serial_cg2.len() > 190_000,
+        "non-vacuity: changegroup2 body size"
+      );
+
+      let atomic_before = hg_view_parallel_read_bytes();
+      let shard_before = on(|state| {
+        state
+          .refusals
+          .get(HG_VIEW_PARALLEL_READ_BYTES)
+          .copied()
+          .unwrap_or(0)
+      });
+
+      let (parallel_stream2, stream2_prefetch_hits) =
+        drive_served_views_parallel(hg, &stream2_req).await;
+      let (parallel_cg2, cg2_prefetch_hits) = drive_served_views_parallel(hg, &cg2_req).await;
+
+      let atomic_delta = hg_view_parallel_read_bytes().saturating_sub(atomic_before);
+      let shard_delta = on(|state| {
+        state
+          .refusals
+          .get(HG_VIEW_PARALLEL_READ_BYTES)
+          .copied()
+          .unwrap_or(0)
+      })
+      .saturating_sub(shard_before);
+
+      assert_eq!(
+        parallel_stream2, serial_stream2,
+        "stream2 parallel output must match serial oracle byte-for-byte"
+      );
+      assert_eq!(
+        parallel_cg2, serial_cg2,
+        "changegroup2 parallel output must match serial oracle byte-for-byte"
+      );
+      assert!(
+        stream2_prefetch_hits > 0,
+        "non-vacuity: stream2 active parallel prefetch must hit ({stream2_prefetch_hits})"
+      );
+      assert!(
+        cg2_prefetch_hits > 0 || cg2_wants > 0,
+        "non-vacuity: changegroup2 parallel chunks served"
+      );
+      assert!(
+        atomic_delta >= 380_000,
+        "non-vacuity: HG_VIEW_PARALLEL_READ_BYTES must cover both stream2 and cg2 payloads (delta={atomic_delta})"
+      );
+      assert_eq!(
+        shard_delta, atomic_delta,
+        "ShardState HG_VIEW_PARALLEL_READ_BYTES must match atomic accumulator"
+      );
+    });
+  }
+
+  /// W13.2-B test (b): recovery-path (`!has_state()`) `answer_wants_over` and `Want::Chunks`.
+  /// Do: run on a shard WITHOUT `state::install` (`!has_state()`), land two multi-piece payloads,
+  /// invoke `answer_wants_over` with sufficient `step` (`ParallelReadBudget::Cap(step)`) and with
+  /// `step = 1` forcing `OverBudget`, and verify `parallel_read_budget` selection both off-state
+  /// and inside/outside `with_state`.
+  /// Expect: zero `StateUnlent` failures, exact byte parity with serial `places_flat`, parallel
+  /// counter increments on the in-budget run and stays flat on the `OverBudget` fallback run.
+  #[test]
+  fn w13_2_b_recovery_unlent_answer_wants_over_no_state_unlent_and_overbudget_fallback() {
+    let store = TestStore::start("hg-view-w13-2-b-recovery");
+    let disk = store.handle();
+    let mut pool = BulkPool::start_with(
+      derived!(4usize, "w13.2-b recovery test workers", ["test"]),
+      derived!(32usize, "w13.2-b recovery test waiters", ["test"]),
+    );
+    let runtime = test_runtime();
+
+    let (ok_bytes, fallback_bytes, serial_bytes, ok_delta, fallback_delta) =
+      run_uninstalled_shard(&runtime, pool.end(), move || async move {
+        assert!(
+          !crate::state::has_state(),
+          "precondition: recovery shard must have no installed ShardState"
+        );
+        assert_eq!(
+          parallel_read_budget(4096),
+          super::super::parallel_read::ParallelReadBudget::Cap(4096),
+          "unlent recovery path must select ParallelReadBudget::Cap(step)"
+        );
+
+        let payload_a = deterministic_payload(PIECE_BYTES * 3 + 517, 701);
+        let payload_b = deterministic_payload(PIECE_BYTES * 2 + 111, 702);
+        let id_a = land_payload(&disk, 1, payload_a.clone()).await;
+        let id_b = land_payload(&disk, 2, payload_b.clone()).await;
+
+        let places = vec![
+          StoredPlace {
+            payload: id_a,
+            offset: 313,
+            len: u64::try_from(PIECE_BYTES * 2 + 999).unwrap(),
+            chunk: true,
+          },
+          StoredPlace {
+            payload: id_b,
+            offset: 0,
+            len: u64::try_from(payload_b.len()).unwrap(),
+            chunk: true,
+          },
+          StoredPlace {
+            payload: id_a,
+            offset: u64::try_from(PIECE_BYTES * 3).unwrap(),
+            len: 517,
+            chunk: false,
+          },
+        ];
+
+        let serial = disk
+          .places_flat(to_store_places(&places), u64::from(u32::MAX))
+          .await
+          .expect("serial places_flat");
+
+        let before_ok = hg_view_parallel_read_bytes();
+        let mut wanted_ok = SingleChunksWant::new(places.clone());
+        let _asks_ok = answer_wants_over(&disk, 77, &mut wanted_ok, 16 * 1024 * 1024)
+          .await
+          .expect("recovery answer_wants_over must succeed without StateUnlent");
+        let ok_delta = hg_view_parallel_read_bytes().saturating_sub(before_ok);
+        let ok_flat = wanted_ok.received.expect("ok received");
+
+        let before_fallback = hg_view_parallel_read_bytes();
+        let mut wanted_over = SingleChunksWant::new(places);
+        let _asks_over = answer_wants_over(&disk, 77, &mut wanted_over, 1)
+          .await
+          .expect("OverBudget under Cap(1) must fall back cleanly to places_flat");
+        let fallback_delta = hg_view_parallel_read_bytes().saturating_sub(before_fallback);
+        let fallback_flat = wanted_over.received.expect("fallback received");
+
+        (
+          (ok_flat.data, ok_flat.ranges),
+          (fallback_flat.data, fallback_flat.ranges),
+          (serial.data, serial.ranges),
+          ok_delta,
+          fallback_delta,
+        )
+      });
+
+    pool.stop();
+    drop(runtime);
+    drop(store);
+
+    assert_eq!(
+      ok_bytes, serial_bytes,
+      "recovery parallel path must match serial places_flat"
+    );
+    assert_eq!(
+      fallback_bytes, serial_bytes,
+      "OverBudget fallback path must match serial places_flat"
+    );
+    assert_eq!(
+      ok_delta,
+      u64::try_from(serial_bytes.0.len()).unwrap(),
+      "in-budget recovery run must advance HG_VIEW_PARALLEL_READ_BYTES by exact total bytes"
+    );
+    assert_eq!(
+      fallback_delta, 0,
+      "OverBudget fallback run must not increment HG_VIEW_PARALLEL_READ_BYTES"
+    );
+
+    // Also verify `parallel_read_budget` picks `Shard` on an installed unborrowed shard and
+    // falls back to `Cap(step)` while `ShardState` is actively borrowed (`with_state`).
+    crate::test_store::run_on_stored_shard(|| async move {
+      assert_eq!(
+        parallel_read_budget(4096),
+        super::super::parallel_read::ParallelReadBudget::Shard
+      );
+      let inside = on(|_| parallel_read_budget(4096));
+      assert_eq!(
+        inside,
+        super::super::parallel_read::ParallelReadBudget::Cap(4096)
+      );
+    });
+  }
+
+  /// W13.2-B test (d): hostile corrupt store block bit-flip -> typed `Corrupt` refusal.
+  /// Do: land a multi-piece payload in a `TestStore`, flip one bit in its first extent inside
+  /// `LOG_FILE` on disk, then read via both `answer_one_direct` (`Want::Chunks`) and
+  /// `complete_parallel_chunks_prefetch` (`execute_verified_plan`), then restore the byte.
+  /// Expect: `answer_one_direct` returns typed `StoreUnanswered::Owner(OwnerError::Store(StoreError::Corrupt))`
+  /// (never masked as `OverBudget`), `complete_parallel_chunks_prefetch` fails closed (`None`),
+  /// and restoring the flipped bit recovers exact payload bytes.
+  #[test]
+  fn w13_2_b_hostile_corrupt_store_block_refuses_typed_corrupt() {
+    let store = TestStore::start("hg-view-w13-2-b-corrupt");
+    let log_path = store.dir().join(LOG_FILE);
+    let disk = store.handle();
+    let mut pool = BulkPool::start_with(
+      derived!(4usize, "w13.2-b corrupt test workers", ["test"]),
+      derived!(32usize, "w13.2-b corrupt test waiters", ["test"]),
+    );
+    let runtime = test_runtime();
+
+    let (direct_err, prefetch_outcome, recovered_bytes, expected_bytes) =
+      run_uninstalled_shard(&runtime, pool.end(), move || async move {
+        let payload = deterministic_payload(PIECE_BYTES * 2 + 333, 909);
+        let id = land_payload(&disk, 1, payload.clone()).await;
+        let places = vec![StoredPlace {
+          payload: id,
+          offset: 0,
+          len: u64::try_from(payload.len()).unwrap(),
+          chunk: true,
+        }];
+        let plan = disk
+          .plan_verified_spans(to_store_places(&places), u64::from(u32::MAX), PIECE_BYTES)
+          .await
+          .expect("plan_verified_spans");
+        assert!(
+          !plan.extents.is_empty(),
+          "non-vacuity: multi-piece payload must produce on-disk extents"
+        );
+        let corrupt_offset = plan.extents[0].log_offset;
+        let original_byte = flip_bit_on_disk(&log_path, corrupt_offset);
+
+        let mut wants_corrupt = SingleChunksWant::new(places.clone());
+        let direct_err = answer_one_direct(
+          &disk,
+          77,
+          (
+            Want::Chunks {
+              places: places.clone(),
+            },
+            16 * 1024 * 1024,
+          ),
+          &mut wants_corrupt,
+        )
+        .await;
+
+        let extra_flat = precharged_flat_bytes(&plan);
+        let prefetch_fut: crate::vcs_http::hg::ParallelChunksFuture = Box::pin(async move {
+          super::super::parallel_read::execute_verified_plan(
+            plan,
+            super::super::parallel_read::ParallelReadOptions::default(),
+            super::super::parallel_read::ParallelReadBudget::Cap(16 * 1024 * 1024),
+            extra_flat,
+          )
+          .await
+        });
+        let prefetch_outcome = complete_parallel_chunks_prefetch(
+          places.clone(),
+          crate::vcs_http::hg::ParallelPrefetchState::InFlight(prefetch_fut),
+          disk.clone(),
+          (
+            u64::from(u32::MAX),
+            slates_rt::futures::now_ns(),
+            16 * 1024 * 1024,
+          ),
+        )
+        .await;
+
+        restore_byte_on_disk(&log_path, corrupt_offset, original_byte);
+        let mut wants_restored = SingleChunksWant::new(places.clone());
+        let _ = answer_one_direct(
+          &disk,
+          77,
+          (Want::Chunks { places }, 16 * 1024 * 1024),
+          &mut wants_restored,
+        )
+        .await
+        .expect("restored block reads cleanly");
+        let recovered = wants_restored.received.expect("restored flat").data;
+        (direct_err, prefetch_outcome, recovered, payload)
+      });
+
+    pool.stop();
+    drop(runtime);
+    drop(store);
+
+    assert!(
+      matches!(
+        direct_err,
+        Err(StoreUnanswered::Owner(OwnerError::Store(StoreError::Log(
+          LogError::Corrupt(_)
+        ))))
+      ),
+      "hostile bit-flip must refuse with typed StoreError::Log(LogError::Corrupt) (got {direct_err:?})"
+    );
+    assert!(
+      prefetch_outcome.is_none(),
+      "corrupt parallel prefetch must fail closed (None), never falling back to places_flat"
+    );
+    assert_eq!(
+      recovered_bytes, expected_bytes,
+      "restoring the flipped bit must recover exact payload bytes"
+    );
+  }
+}

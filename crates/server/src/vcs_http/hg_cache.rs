@@ -83,6 +83,10 @@ pub(crate) const HG_CAPABILITIES_POST_PUSH_HITS: &str = "vcs_http.hg_capabilitie
 /// `BulkLease::with_chunk_slice` without copying into `Parts::reply` (non-vacuity).
 /// Format: a counter name in the status report.
 pub(crate) const HG_BULK_DIRECT_STREAM_BYTES: &str = "vcs_http.hg_bulk_direct_stream_bytes";
+/// Counter: owned reply `Vec<u8>` slabs moved zero-copy into `BulkRecorder::push_slab`
+/// without copying into intermediate fixed-cap buffers (non-vacuity, W13.2-B).
+/// Format: a counter name in the status report.
+pub(crate) const HG_BULK_ZERO_COPY_SLABS: &str = "vcs_http.hg_bulk_zero_copy_slabs";
 
 /// Derived: one cache-line-padded generation slot per supported runtime shard partition
 /// (`slates_rt::registry::MAX_SHARDS`, 1024 × 128 B = 128 KiB static BSS fitting inside one L2
@@ -124,7 +128,7 @@ const SEQLOCK_STEP: u64 = 2;
 const SMALL_KEY_COPIES: usize = 2;
 /// Derived: geometric buffer doubling factor (CLRS amortized O(N) growth, matching A-948
 /// `git::upload::reserve_request_bytes`).
-const BULK_GROWTH_FACTOR: usize = 2;
+pub(crate) const BULK_GROWTH_FACTOR: usize = 2;
 
 /// Shape: shared-slot epoch discriminant — entry validated against revlog/data [`REPO_EPOCHS`].
 const EPOCH_KIND_DATA: u64 = 0;
@@ -152,6 +156,7 @@ struct ShardCounters {
   bulk_dedup_skipped: AtomicU64,
   capabilities_post_push_hits: AtomicU64,
   bulk_direct_stream_bytes: AtomicU64,
+  bulk_zero_copy_slabs: AtomicU64,
 }
 
 impl ShardCounters {
@@ -166,6 +171,7 @@ impl ShardCounters {
       bulk_dedup_skipped: AtomicU64::new(0),
       capabilities_post_push_hits: AtomicU64::new(0),
       bulk_direct_stream_bytes: AtomicU64::new(0),
+      bulk_zero_copy_slabs: AtomicU64::new(0),
     }
   }
 }
@@ -584,6 +590,24 @@ pub(crate) fn hg_bulk_direct_stream_bytes() -> u64 {
   COUNTERS
     .iter()
     .map(|slot| slot.bulk_direct_stream_bytes.load(Ordering::Relaxed))
+    .fold(0, u64::saturating_add)
+}
+
+/// Records one owned `Vec<u8>` slab moved zero-copy into [`BulkRecorder::push_slab`].
+fn record_bulk_zero_copy_slab() {
+  if let Some(slot) = COUNTERS.get(counter_slot()) {
+    slot.bulk_zero_copy_slabs.fetch_add(1, Ordering::Relaxed);
+  }
+  let _ = crate::state::with_state(|state| state.count(HG_BULK_ZERO_COPY_SLABS, 1));
+}
+
+/// Total owned reply `Vec<u8>` slabs moved zero-copy into `BulkRecorder::push_slab` across all
+/// shards (non-vacuity inspection).
+#[cfg(test)]
+pub(crate) fn hg_bulk_zero_copy_slabs() -> u64 {
+  COUNTERS
+    .iter()
+    .map(|slot| slot.bulk_zero_copy_slabs.load(Ordering::Relaxed))
     .fold(0, u64::saturating_add)
 }
 
@@ -1950,12 +1974,20 @@ fn bulk_slab_bytes() -> usize {
   slates_mem::large::floor().max(1)
 }
 
-/// Slab-backed append-only / immutable bulk clone payload (`Vec<Vec<u8>>`) with fixed per-slab
-/// ceiling (`slab_cap`), zero full-payload reallocations, tail-only shrink on commit, and O(1)
-/// slab-indexed streaming reads (LR-3). Every non-final slab holds exactly `slab_cap` bytes.
+/// Slab-backed append-only / immutable bulk clone payload (`Vec<Vec<u8>>`) with arbitrary
+/// variable-length slabs, cumulative end-offsets (`ends`) for O(log S) offset lookup, zero
+/// full-payload reallocations, tail-only shrink on commit, and zero-copy slab ownership transfer
+/// via [`BulkRecorder::push_slab`] (LR-3, W13.2-B).
+///
+/// **Invariants:** `slabs.len() == ends.len()`, `ends` is non-decreasing with
+/// `ends[i] == sum(slabs[0..=i].len())`, and `total_len == ends.last().copied().unwrap_or(0)`.
 struct SlabBody {
   slabs: Vec<Vec<u8>>,
+  /// Cumulative end byte offset after each slab (`ends[i] = sum(slabs[0..=i].len())`).
+  ends: Vec<usize>,
+  /// Target cap for incrementally appended slabs (`extend` / `reserve_hint`).
   slab_cap: usize,
+  /// Total stored payload bytes across all slabs.
   total_len: usize,
 }
 
@@ -1966,16 +1998,17 @@ impl Default for SlabBody {
 }
 
 impl SlabBody {
-  /// Empty slab body with fixed per-slab cap `slab_cap` (clamped to `>= 1`).
+  /// Empty slab body with incremental per-slab cap `slab_cap` (clamped to `>= 1`).
   fn new(slab_cap: usize) -> Self {
     Self {
       slabs: Vec::new(),
+      ends: Vec::new(),
       slab_cap: slab_cap.max(1),
       total_len: 0,
     }
   }
 
-  /// Wraps a flat `Vec<u8>` into fixed-cap slabs (test helper for `insert_bulk`).
+  /// Wraps a flat `Vec<u8>` into slabs (test helper for `insert_bulk`).
   #[cfg(test)]
   fn from_vec(mut body: Vec<u8>, slab_cap: usize) -> Self {
     let cap = slab_cap.max(1);
@@ -1987,13 +2020,21 @@ impl SlabBody {
       body.shrink_to_fit();
       return Self {
         slabs: vec![body],
+        ends: vec![total_len],
         slab_cap: cap,
         total_len,
       };
     }
-    let slabs = body.chunks(cap).map(<[u8]>::to_vec).collect();
+    let slabs: Vec<Vec<u8>> = body.chunks(cap).map(<[u8]>::to_vec).collect();
+    let mut ends = Vec::with_capacity(slabs.len());
+    let mut cursor = 0_usize;
+    for slab in &slabs {
+      cursor = cursor.saturating_add(slab.len());
+      ends.push(cursor);
+    }
     Self {
       slabs,
+      ends,
       slab_cap: cap,
       total_len,
     }
@@ -2017,6 +2058,50 @@ impl SlabBody {
       .fold(0_usize, |acc, slab| acc.saturating_add(slab.capacity()))
   }
 
+  /// Opens an empty trailing slab while keeping `slabs` and `ends` in exact lockstep.
+  fn open_empty_slab(&mut self) -> bool {
+    if self.slabs.try_reserve(1).is_err() || self.ends.try_reserve(1).is_err() {
+      return false;
+    }
+    self.slabs.push(Vec::new());
+    self.ends.push(self.total_len);
+    true
+  }
+
+  /// Pops the trailing slab (and its matching cumulative end) if it is empty.
+  fn pop_empty_tail(&mut self) -> bool {
+    if !self.slabs.last().is_some_and(Vec::is_empty) {
+      return false;
+    }
+    let _ = self.slabs.pop();
+    let _ = self.ends.pop();
+    true
+  }
+
+  /// Appends `bytes` into the current trailing slab and updates both `total_len` and `ends`.
+  fn append_to_tail(&mut self, bytes: &[u8]) -> bool {
+    let Some(slab) = self.slabs.last_mut() else {
+      return false;
+    };
+    slab.extend_from_slice(bytes);
+    self.total_len = self.total_len.saturating_add(bytes.len());
+    if let Some(last_end) = self.ends.last_mut() {
+      *last_end = self.total_len;
+    }
+    true
+  }
+
+  /// Moves a non-empty owned `slab` onto the end of `self`, recording `next_len` in `ends`.
+  fn push_non_empty_slab(&mut self, slab: Vec<u8>, next_len: usize) -> bool {
+    if self.slabs.try_reserve(1).is_err() || self.ends.try_reserve(1).is_err() {
+      return false;
+    }
+    self.slabs.push(slab);
+    self.ends.push(next_len);
+    self.total_len = next_len;
+    true
+  }
+
   /// Whether the stored payload equals `expected` byte for byte.
   fn equals_bytes(&self, expected: &[u8]) -> bool {
     if self.total_len != expected.len() {
@@ -2033,20 +2118,18 @@ impl SlabBody {
     true
   }
 
-  /// Shrinks ONLY the trailing slab (`<= slab_cap`) and drops an empty trailing slab, never
-  /// copying preceding full slabs (LR-3).
+  /// Drops any empty trailing slabs and shrinks ONLY the final non-empty slab, never copying
+  /// preceding slabs (LR-3, W13.2-B).
   fn shrink_tail(&mut self) {
-    if self.slabs.last().is_some_and(Vec::is_empty) {
-      let _ = self.slabs.pop();
-    }
+    while self.pop_empty_tail() {}
     if let Some(last) = self.slabs.last_mut() {
       last.shrink_to_fit();
     }
   }
 
   /// Borrows one contiguous slab slice starting at `offset` (up to `max_bytes` and the current
-  /// slab's end) directly to `emit` with zero copies and zero `unsafe`, returning `(next_offset,
-  /// result)`.
+  /// slab's end) directly to `emit` via cumulative end-offset binary search (`partition_point`),
+  /// supporting arbitrary variable-length slabs with zero copies and zero `unsafe`.
   fn with_slice<R>(
     &self,
     offset: usize,
@@ -2059,15 +2142,19 @@ impl SlabBody {
     if offset == self.total_len || max_bytes == 0 {
       return Ok((offset, emit(&[])));
     }
-    let slab_idx = offset
-      .checked_div(self.slab_cap)
-      .ok_or(BulkLeaseError::OutOfBounds)?;
-    let in_slab = offset
-      .checked_rem(self.slab_cap)
-      .ok_or(BulkLeaseError::OutOfBounds)?;
+    // `ends` is non-decreasing and `offset < total_len`, so `partition_point(|&end| end <= offset)`
+    // automatically skips any zero-length slabs and lands on the unique slab containing `offset`.
+    let slab_idx = self.ends.partition_point(|&end| end <= offset);
     let slab = self
       .slabs
       .get(slab_idx)
+      .ok_or(BulkLeaseError::OutOfBounds)?;
+    let slab_start = slab_idx
+      .checked_sub(1)
+      .and_then(|prev| self.ends.get(prev).copied())
+      .unwrap_or(0);
+    let in_slab = offset
+      .checked_sub(slab_start)
       .ok_or(BulkLeaseError::OutOfBounds)?;
     let avail = slab.len().saturating_sub(in_slab);
     let take = self
@@ -2078,8 +2165,11 @@ impl SlabBody {
     if take == 0 {
       return Err(BulkLeaseError::OutOfBounds);
     }
+    let end_in_slab = in_slab
+      .checked_add(take)
+      .ok_or(BulkLeaseError::OutOfBounds)?;
     let slice = slab
-      .get(in_slab..in_slab.saturating_add(take))
+      .get(in_slab..end_in_slab)
       .ok_or(BulkLeaseError::OutOfBounds)?;
     Ok((offset.saturating_add(take), emit(slice)))
   }
@@ -2501,6 +2591,39 @@ impl BulkRecorder {
     });
   }
 
+  /// Drops an empty pre-allocated trailing slab (e.g. from `reserve_hint`) and returns its unused
+  /// reservation back to [`HG_BULK_CACHE`] and `ShardBudget` so zero empty slabs precede a
+  /// zero-copy [`Self::push_slab`] and zero budget is wasted.
+  fn drop_empty_tail(&mut self) {
+    if !self.body.pop_empty_tail() {
+      return;
+    }
+    let actual = self.body.capacity();
+    let freed = self.charged.saturating_sub(actual);
+    if freed == 0 {
+      return;
+    }
+    let freed_shard = if self.shard_charged > 0 {
+      let want_shard = u64::try_from(actual).unwrap_or(self.shard_charged);
+      self.shard_charged.saturating_sub(want_shard)
+    } else {
+      0
+    };
+    self.charged = actual;
+    self.shard_charged = self.shard_charged.saturating_sub(freed_shard);
+    Self::release_delta(freed, freed_shard);
+  }
+
+  /// Reserves `delta` recording bytes from [`HG_BULK_CACHE`] and live `ShardBudget`.
+  fn reserve_delta(&self, delta: usize) -> Option<u64> {
+    HG_BULK_CACHE.with(|cell| {
+      cell
+        .try_borrow_mut()
+        .ok()?
+        .reserve_recording(delta, self.limit)
+    })
+  }
+
   /// Grows the trailing slab (opening a new slab when none is open or the current trailing slab is
   /// full) to at least `tail_target` bytes while charging exact capacity deltas against
   /// [`ShardBulkCache`] and live `ShardBudget`, rolling back cleanly on any refusal so
@@ -2513,7 +2636,7 @@ impl BulkRecorder {
       .body
       .slabs
       .last()
-      .is_none_or(|slab| slab.len() == self.body.slab_cap);
+      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
     let prior_tail_cap = if opened {
       0
     } else {
@@ -2522,28 +2645,21 @@ impl BulkRecorder {
     let sealed_cap = self.body.capacity().saturating_sub(prior_tail_cap);
     let desired_total = sealed_cap.saturating_add(tail_target);
     let delta = desired_total.saturating_sub(self.charged);
-    let reserved = HG_BULK_CACHE.with(|cell| {
-      cell
-        .try_borrow_mut()
-        .ok()?
-        .reserve_recording(delta, self.limit)
-    });
-    let Some(shard_delta) = reserved else {
+    let Some(shard_delta) = self.reserve_delta(delta) else {
       return false;
     };
-    if opened {
-      self.body.slabs.push(Vec::new());
-    }
-    let Some(slab) = self.body.slabs.last_mut() else {
+    if opened && !self.body.open_empty_slab() {
       Self::release_delta(delta, shard_delta);
       return false;
-    };
-    if slab
-      .try_reserve_exact(tail_target.saturating_sub(slab.len()))
-      .is_err()
-    {
+    }
+    let reserved = self.body.slabs.last_mut().is_some_and(|slab| {
+      slab
+        .try_reserve_exact(tail_target.saturating_sub(slab.len()))
+        .is_ok()
+    });
+    if !reserved {
       if opened {
-        let _ = self.body.slabs.pop();
+        let _ = self.body.pop_empty_tail();
       }
       Self::release_delta(delta, shard_delta);
       return false;
@@ -2562,13 +2678,7 @@ impl BulkRecorder {
       return true;
     }
     let extra = actual.saturating_sub(self.charged);
-    let extra_res = HG_BULK_CACHE.with(|cell| {
-      cell
-        .try_borrow_mut()
-        .ok()?
-        .reserve_recording(extra, self.limit)
-    });
-    if let Some(extra_shard) = extra_res {
+    if let Some(extra_shard) = self.reserve_delta(extra) {
       self.charged = actual;
       self.shard_charged = self.shard_charged.saturating_add(extra_shard);
       return true;
@@ -2594,14 +2704,12 @@ impl BulkRecorder {
       self.body.capacity().saturating_sub(last.capacity())
     });
     let target_tail = prior_charged.saturating_sub(sealed_cap);
-    if let Some(last) = self.body.slabs.last_mut() {
-      if last.is_empty() {
-        let _ = self.body.slabs.pop();
-      } else {
-        last.shrink_to(target_tail);
-        if last.capacity() > target_tail {
-          last.shrink_to_fit();
-        }
+    if !self.body.pop_empty_tail()
+      && let Some(last) = self.body.slabs.last_mut()
+    {
+      last.shrink_to(target_tail);
+      if last.capacity() > target_tail {
+        last.shrink_to_fit();
       }
     }
     let shrunk_cap = self.body.capacity();
@@ -2657,11 +2765,54 @@ impl BulkRecorder {
     let slab_count = hint_bytes.div_ceil(self.body.slab_cap);
     if slab_count > 1 {
       let _ = self.body.slabs.try_reserve(slab_count);
+      let _ = self.body.ends.try_reserve(slab_count);
     }
     let first_target = hint_bytes.min(self.body.slab_cap);
     if first_target > self.body.capacity() {
       let _ = self.try_grow_tail(first_target);
     }
+  }
+
+  /// Moves an owned `Vec<u8>` slab directly into this recorder with zero byte copies (W13.2-B),
+  /// charging full `slab.capacity()` against `self.limit` and live `ShardBudget` (matching
+  /// [`BulkSlot::charged`]). Empty slabs are accepted as a no-op; over-limit, over-budget, or
+  /// epoch-stale slabs abort the recorder cleanly and return `false`.
+  pub(crate) fn push_slab(&mut self, slab: Vec<u8>) -> bool {
+    if self.state != RecorderState::Recording {
+      return self.abort_extend();
+    }
+    if slab.is_empty() {
+      return true;
+    }
+    if current_epoch(self.key.repo_id) != self.key.epoch {
+      return self.abort_extend();
+    }
+    self.drop_empty_tail();
+    let Some((next_len, delta)) = self.plan_push_slab_delta(&slab) else {
+      return self.abort_extend();
+    };
+    let Some(shard_delta) = self.reserve_delta(delta) else {
+      return self.abort_extend();
+    };
+    if !self.body.push_non_empty_slab(slab, next_len) {
+      Self::release_delta(delta, shard_delta);
+      return self.abort_extend();
+    }
+    self.charged = self.charged.saturating_add(delta);
+    self.shard_charged = self.shard_charged.saturating_add(shard_delta);
+    record_bulk_zero_copy_slab();
+    true
+  }
+
+  /// Validates checked length and capacity bounds for [`Self::push_slab`], returning
+  /// `(next_total_len, capacity_delta_to_charge)` or `None` if `slab` exceeds `self.limit`.
+  fn plan_push_slab_delta(&self, slab: &Vec<u8>) -> Option<(usize, usize)> {
+    let next_len = self.body.total_len.checked_add(slab.len())?;
+    let next_cap = self.body.capacity().checked_add(slab.capacity())?;
+    if next_len > self.limit || next_cap > self.limit {
+      return None;
+    }
+    Some((next_len, next_cap.saturating_sub(self.charged)))
   }
 
   /// Ensures the trailing slab can accept at least `take` more bytes within `self.limit` and
@@ -2672,7 +2823,7 @@ impl BulkRecorder {
       .body
       .slabs
       .last()
-      .is_none_or(|slab| slab.len() == self.body.slab_cap);
+      .is_none_or(|slab| slab.len() >= self.body.slab_cap);
     if need_new {
       let remaining = self.limit.saturating_sub(self.body.total_len);
       let target = if self.body.slabs.is_empty() {
@@ -2701,7 +2852,7 @@ impl BulkRecorder {
     self.try_grow_tail(target) || (target > need_cap && self.try_grow_tail(need_cap))
   }
 
-  /// Appends `slice` across fixed-cap slabs while staying within `self.limit` and the shard's live
+  /// Appends `slice` across slabs while staying within `self.limit` and the shard's live
   /// budget; transitions to [`RecorderState::Aborted`], counts [`HG_BULK_CACHE_REFUSED`], and
   /// returns `false` if refused or if the repository epoch moved.
   pub(crate) fn extend(&mut self, mut slice: &[u8]) -> bool {
@@ -2737,11 +2888,9 @@ impl BulkRecorder {
       let Some((head, rest)) = slice.split_at_checked(take) else {
         return self.abort_extend();
       };
-      let Some(slab) = self.body.slabs.last_mut() else {
+      if !self.body.append_to_tail(head) {
         return self.abort_extend();
-      };
-      slab.extend_from_slice(head);
-      self.body.total_len = self.body.total_len.saturating_add(take);
+      }
       slice = rest;
     }
     true
@@ -5517,6 +5666,7 @@ mod tests {
     let mut recorder =
       super::begin_bulk_recorder(key, 1, slates_hg::http::MEDIA_TYPE_V2, cap).unwrap();
     recorder.body.slabs.push(Vec::with_capacity(5000));
+    recorder.body.ends.push(0);
     assert!(!recorder.try_grow_tail(cap));
     assert_eq!(recorder.body.capacity(), 0);
     assert_eq!(recorder.charged, 0);
@@ -5712,6 +5862,7 @@ mod tests {
     assert!(rec.extend(&vec![0x33; 4096]));
     assert!(rec.charged >= 4096);
     rec.body.slabs[0].truncate(2048);
+    rec.body.ends[0] = 2048;
     rec.body.total_len = 2048;
     let delta = rec.charged.saturating_sub(1024);
     rec.rollback_uncharged_growth(delta, 0);
@@ -5909,5 +6060,178 @@ mod tests {
       !stale_still_live,
       "stale Capabilities entry in SHARED_SMALL must be invalidated (lookup_small must return None)"
     );
+  }
+
+  /// Helper asserting every byte, boundary, arbitrary `max_len`, single-byte read, and OOB refusal
+  /// on `lease` against `expected` across variable-length slabs.
+  fn assert_variable_slab_offset_oracle(
+    lease: &super::BulkLease,
+    expected: &[u8],
+    boundaries: &[usize],
+  ) {
+    let total_len = expected.len();
+    assert_eq!(lease.total_len(), total_len);
+    // 1. Single-byte reads across EVERY byte in the payload.
+    let mut single_buf = Vec::with_capacity(total_len);
+    let mut pos = 0_usize;
+    while pos < total_len {
+      let (next, byte) = lease
+        .with_chunk_slice(pos, 1, |slice| {
+          assert_eq!(slice.len(), 1, "single-byte read at {pos}");
+          slice[0]
+        })
+        .expect("single-byte read");
+      assert_eq!(next, pos + 1);
+      single_buf.push(byte);
+      pos = next;
+    }
+    assert_eq!(single_buf, expected);
+
+    // 2. Arbitrary (offset, max_len) probes at every slab boundary +/- 1.
+    for &boundary in boundaries {
+      for delta in [0usize, 1] {
+        let start = boundary.saturating_sub(delta).min(total_len);
+        for max_len in [0usize, 1, 2, 7, 64, 1024, 4096, usize::MAX] {
+          let (next, slice_copy) = lease
+            .with_chunk_slice(start, max_len, <[u8]>::to_vec)
+            .expect("boundary slice read");
+          assert_eq!(next, start + slice_copy.len());
+          assert!(slice_copy.len() <= max_len);
+          if start < total_len && max_len > 0 {
+            assert!(!slice_copy.is_empty());
+          }
+          assert_eq!(slice_copy.as_slice(), &expected[start..next]);
+        }
+      }
+    }
+
+    // 3. Full-payload `copy_chunk` across strides spanning multiple slab boundaries.
+    for stride in [1usize, 3, 17, 1023, 1024, 1025, 4096, 16384] {
+      let mut out = Vec::with_capacity(total_len);
+      let mut cursor = 0_usize;
+      while cursor < total_len {
+        let next = lease
+          .copy_chunk(cursor, stride, &mut out)
+          .expect("copy_chunk stride");
+        assert!(next > cursor);
+        cursor = next;
+      }
+      assert_eq!(out, expected, "copy_chunk stride {stride}");
+    }
+
+    // 4. Exact EOF and past-EOF bounds.
+    assert_eq!(
+      lease.with_chunk_slice(total_len, 64, <[u8]>::to_vec),
+      Ok((total_len, Vec::new()))
+    );
+    assert_eq!(
+      lease.with_chunk_slice(total_len.saturating_add(1), 1, |_| ()),
+      Err(super::BulkLeaseError::OutOfBounds)
+    );
+  }
+
+  /// W13.2-B Test (c) (variable-length `SlabBody` warm-hit offset oracle + zero-copy
+  /// `BulkRecorder::push_slab`): Do: open a `BulkRecorder` with `slab_cap = 1024`, call
+  /// `reserve_hint(2048)`, then push variable-length owned `Vec<u8>` slabs (`[1, 7, 13, 1024,
+  /// 2501, 3, 4097]`, spanning `< slab_cap`, `== slab_cap`, and `> slab_cap`, plus an empty
+  /// no-op slab), interleave `extend` calls after a `> slab_cap` slab, append a synthetic empty
+  /// trailing slab before `finish()`, and verify warm `BulkLease` reads across every byte,
+  /// boundary, and stride, plus capacity-based `push_slab` refusal.
+  /// Expect: zero-copy pointer identity preserved for every pushed slab, `hg_bulk_zero_copy_slabs`
+  /// advances by the exact non-empty `push_slab` count, every warm offset read equals the flat
+  /// oracle byte for byte, trailing empty slabs are trimmed cleanly, and over-capacity `push_slab`
+  /// aborts without poisoning the cache or leaking `recording_bytes`.
+  #[test]
+  fn w13_2_b_variable_slab_body_offset_oracle_and_zero_copy_push_slab() {
+    clear_local_for_test();
+    let repo_id = RepositoryId { bytes: [0x81; 16] };
+    let key = super::BulkKey {
+      namespace: 0x8100,
+      repo_id,
+      epoch: super::current_epoch(repo_id),
+      kind: super::BulkKind::Stream2,
+      variant: b"w13-2-b-variable-slabs".to_vec(),
+    };
+    let cap = 64 * 1024;
+    let mut rec = super::begin_bulk_recorder(key.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, cap)
+      .expect("recorder");
+    rec.body = super::SlabBody::new(1024);
+    rec.reserve_hint(2048);
+
+    let zero_copy_before = super::hg_bulk_zero_copy_slabs();
+    let mut expected = Vec::new();
+    let mut boundaries = vec![0usize];
+    let mut pushed_ptrs = Vec::new();
+    let mut seed = 1u8;
+    let mut next_bytes = |len: usize| -> Vec<u8> {
+      let mut buf = Vec::with_capacity(len);
+      for i in 0..len {
+        let byte = seed.wrapping_add(u8::try_from(i & 0xff).unwrap_or(0));
+        buf.push(byte);
+      }
+      seed = seed.wrapping_add(19);
+      buf
+    };
+
+    // Empty push_slab is a no-op and must not increment HG_BULK_ZERO_COPY_SLABS.
+    assert!(rec.push_slab(Vec::new()));
+    assert_eq!(super::hg_bulk_zero_copy_slabs(), zero_copy_before);
+
+    // Variable-length slabs including `< slab_cap`, `== slab_cap`, and `> slab_cap`.
+    let push_lens = [1usize, 7, 13, 1024, 2501, 3, 4097];
+    for &len in &push_lens {
+      let slab = next_bytes(len);
+      let ptr = slab.as_ptr();
+      expected.extend_from_slice(&slab);
+      assert!(rec.push_slab(slab), "push_slab len {len}");
+      pushed_ptrs.push((rec.body.slabs.len() - 1, ptr));
+      boundaries.push(expected.len());
+    }
+    assert_eq!(
+      super::hg_bulk_zero_copy_slabs(),
+      zero_copy_before + u64::try_from(push_lens.len()).unwrap()
+    );
+
+    // Interleaved `extend` after a `> slab_cap` slab must open fresh slabs cleanly.
+    for ext_len in [19usize, 1500, 5] {
+      let bytes = next_bytes(ext_len);
+      expected.extend_from_slice(&bytes);
+      assert!(rec.extend(&bytes), "extend len {ext_len}");
+      boundaries.push(expected.len());
+    }
+
+    // Verify true zero-copy pointer identity on every pushed slab before commit.
+    for (idx, ptr) in &pushed_ptrs {
+      assert_eq!(
+        rec.body.slabs[*idx].as_ptr(),
+        *ptr,
+        "slab {idx} moved without copying"
+      );
+    }
+
+    // Inject an empty trailing slab and verify `finish()` / `shrink_tail()` trims it cleanly.
+    assert!(rec.body.open_empty_slab());
+    assert!(rec.finish());
+
+    let lease = super::lease_bulk(&key, 1).expect("committed variable-slab lease");
+    assert_variable_slab_offset_oracle(&lease, &expected, &boundaries);
+    drop(lease);
+
+    // Capacity-limit refusal on `push_slab`: tiny len inside oversized capacity must be refused.
+    let key_over = super::BulkKey {
+      variant: b"w13-2-b-push-over-cap".to_vec(),
+      ..key
+    };
+    let mut rec_over =
+      super::begin_bulk_recorder(key_over.clone(), 1, slates_hg::http::MEDIA_TYPE_V2, 256)
+        .expect("recorder over cap");
+    let mut sparse = Vec::with_capacity(512);
+    sparse.extend_from_slice(b"tiny");
+    assert!(!rec_over.push_slab(sparse));
+    assert_eq!(rec_over.state, super::RecorderState::Aborted);
+    assert!(!rec_over.finish());
+    assert!(super::lease_bulk(&key_over, 1).is_none());
+    assert_eq!(super::bulk_recording_bytes_for_test(), 0);
+    clear_local_for_test();
   }
 }
