@@ -24040,3 +24040,89 @@ PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
 - **Live `30/30` stock Hg interop & post-rebase `A-985` verification (`ab35bd2a24de..HEAD`, `6/6` identical patch-IDs, `0` new `unsafe` [`slates-hg 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
   - **Live stock Mercurial interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w13-hg-clone-u <hg-src> <work>/hg`):** **`30/30` PASS** on `hg 7.2.4` (`57,036`-changeset `<hg-src>`) in **`77 s`** at **`1,017 MiB`** peak daemon RSS.
   - **Post-rebase code & gate verification:** `cargo fmt -p slates-hg -p slates-server -- --check`, `cargo clippy --offline -p slates-hg -p slates-server --all-targets -- -D warnings` (`0` warnings), `cargo xtask check --offline` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`, `toolchain: 1.98.1`, `capabilities: ok`), `cargo test --offline -p xtask --quiet` (`114` passed [`100` `xtask` + `9` `release` + `5` `helm_chart`], `0` failed, `3` ignored; `SLATES_DESIGN.md` host-path doc-truth test PASS), `cargo test --offline -p slates-hg --quiet` (`625` passed [`619` lib + `6` `push_heap` + `0` doc], `0` failed, `0` ignored), `cargo test --offline -p slates-server --lib vcs_http::hg -- --test-threads=1 --quiet` (`72` passed, `0` failed), and `cargo test --offline -p slates-server --lib vcs_store::parallel_read -- --test-threads=1 --quiet` (`18` passed, `0` failed, `1` ignored; zero `state.rs` interaction breakage with `A-981`).
+
+### 8. Stage 11-C (`w12_a1b` arm): `A-986` (Wave-12.2 `W12-A1b` Mercurial Full Push 18-Core `BulkPool` Delta Composition, Manifest/File Verify, `SortedRunBuilder` Bulk Commit, Derived `STORAGE_ZSTD_LEVEL = 1`, & Bounded RSS) — `hg-ops`, Live `30/30` Stock Hg Interop, & Live `3/3` `57,036`-Changeset RSS/Verify Gate (`<metrics>/festival11_stage3_hg_ops_2026_12_09_13_44_00.json`, `n = 4`, **`overloaded_rounds = 0`**, 2026-12-09)
+
+> **Load, binary provenance, & honest dual baseline-vintage disclosure (`AGENTS.md §5`):** Stage 11-C ran strictly
+> quiesced counterbalanced `hg-ops` (`rounds = 4`, `2` base-first / `2` candidate-first, matched HTTP transport,
+> `hg 7.2.4`, `57,036`-changeset `<hg-src>`, Apple M5 Max `Mac17,6` 18 cores / 128 GiB RAM / macOS arm64, Rust
+> `1.98.1 --release`, `utc_start = 2026-12-09T14:04:51Z`, `utc_end = 2026-12-09T14:22:14Z`) at
+> `load_start = { 10.50 10.82 12.02 }`, `load_end = { 9.75 10.36 10.43 }`, `files_start = 291377`,
+> `files_end = 291393`, `invalid_load_probes = 0`, and **`overloaded_rounds = 0`** (1-min load across `w12_a1b`
+> rounds: `8.35 -> 8.37`, `8.37 -> 7.68`, `9.14 -> 12.50`, `12.50 -> 10.15`; `stock_hg` rounds: `10.50 -> 13.15`,
+> `7.02 -> 7.17`, `7.17 -> 8.25`, `13.46 -> 9.75`, every arm-run `< 18` cores). Candidate `w12_a1b` (`A-986`,
+> `slates-w12-a1b`, `sha256: 90e7664c81f4d946df0a5519d6f6fb2d1a43e30541b0604f57e61c7a97c30b51`) was staged from
+> pre-rebase `754f5510faa2` on `A-980` (containing `A-978 + A-979 + A-980 + A-986`), then rebased onto `A-983`
+> (`7531b0597410`, unifying `bulk_pool.rs` and resolving 4 test-only clippy lints -> `84694a76d6e7`) and cleanly
+> rebased onto `A-985` (`90c0d4e6534e`) with `7/7` identical patch-IDs (`range_diff_clean = true`, `0` conflicts ->
+> `ffff8c98c87d`). **Honest dual vintage disclosures:** (1) Stage 11-C's in-run `main_m38` arm (`slates-w12-d`,
+> `sha256: 7d893b82…`) was built *before* `A-978` + `A-979` merged (`hg_push_inc_server_s` `82.32 ms`,
+> `hg_clone_stream_server_s` `296.40 ms`, `hg_clone_u_server_s` `828.71 ms`, `hg_pull_inc_server_s` `3.03 ms`);
+> therefore the table below compares `w12_a1b` directly against in-run matched `stock_hg` (exact `clamber_bench.py`
+> estimators) AND cross-references Festival #10B `main_m37` (`<metrics>/festival10b_hg_ops_2026_12_09_06_07_00.json`,
+> `slates-main-m37` `sha256: cdba29d2…`, `A-978 + A-979`; separate run, `n = 4`); and (2) `slates-w12-a1b` itself
+> was built *before* `A-982` (`W13-7` zero-copy `BulkLease` & `POLICY_EPOCHS`) and `A-985` (`W13-6` `clone -U`
+> roofline), so its read arms (`hg_clone_u_server_s` `678.54 ms`, `hg_clone_stream_server_s` `80.71 ms`,
+> `hg_identify_server_s` `0.334 ms`) reflect `A-978 + A-979` prior to `A-982`/`A-985`, while its push arms and peak
+> daemon RSS isolate `A-986` (`W12-A1b`) directly.
+> **Additional honest caveats:** (1) exploratory sample size (`rounds = 4 < 20`, `UNDERPOWERED GATE`); (2) **`6/6`
+> Mercurial server-side operations beat `stock_hg` at `MWU p = 0.0286`**, with `hg_push_full_server_s` improving
+> **`1.1855×`** (`-845.6 ms`, `p = 0.0286`) over `main_m37` and **`1.4168×`** (`-1.900 s`, `p = 0.0286`) over
+> `stock_hg`, while dropping peak daemon RSS **`-33.89 MiB`** (`-3.28%`, `p = 0.0286`) below `main_m37` and
+> **`-27.81 MiB`** (`-2.71%`, `p = 0.0286`) below `main_m38` to **`997.81 MiB`**; and (3) `hg_push_full_server_s`
+> remains at `4.5582 s` toward `<= 0.7–1.1 s` (Wave 13.2 `W13-7-Hg` streaming `HgUnbundlePump` + `W13-8-Hg` parallel
+> prefix-chain manifest delta composition + `W13-4` `PreDigestedSlab` + `W13-9` derived fast zstd level), awaiting
+> unified post-merge certification combining `A-981 + A-982 + A-985 + A-986`.
+
+**Recorded command:**
+
+```bash
+PATH="/opt/homebrew/bin:$PATH" python3 <bench>/clamber_bench.py \
+  --suite hg-ops --rounds 4 --bitmap-stock --no-amdahl-check \
+  --arm stock_hg=stock-hg \
+  --arm main_m38=slates:<bench>/bin/slates-w12-d \
+  --arm w13_7=slates:<bench>/bin/slates-w13-zero-fsync-rpc \
+  --arm w13_6=slates:<bench>/bin/slates-w13-hg-clone-u \
+  --arm w12_a1b=slates:<bench>/bin/slates-w12-a1b \
+  --base-arm main_m38 --candidate-arm w12_a1b \
+  --out <metrics>/festival11_stage3_hg_ops_2026_12_09_13_44_00.json
+```
+
+| Operation (`n = 4`, **`overloaded_rounds = 0`**, `<hg-src>` 57,036 revs) | `stock_hg` (Stage 11-C `hg 7.2.4`; all 4; med ± σ; CI95) | `main_m37` (Festival #10B `A-978+A-979` `cdba29d2…`; med ± σ; cross-run ref) | `w12_a1b` (Stage 11-C `+A-986` `90e7664c…`; all 4; med ± σ; CI95) | `w12_a1b` vs `main_m37` (median ratio, cross-run) | `w12_a1b` vs `stock_hg` (in-run `CI95`, `diff_ci95`, `MWU p`) |
+|---|---|---|---|---|---|
+| `hg_push_full_server_s` (s) | `6.2955, 6.0612, 7.7082, 6.6208` (`6.4582 ± 0.7283`; `[6.0612, 7.7082]`) | `5.4038 ± 0.1937` (`[5.2161, 5.6559]`) | `4.6556, 4.2905, 4.8387, 4.4608` (**`4.5582 ± 0.2375`**; `[4.2905, 4.8387]`) | **`1.1855×`** (`-0.8456 s`, `[1.1095, 1.2788]`, **`p = 0.0286`**; `1.1873×` / `-0.8537 s` vs Stage 11-C `main_m38` `5.4119 s`, `p = 0.0286`) | **`1.4168×`** (`-1.9000 s`, `[1.3015, 1.6887]`, `diff [-3.1500, -1.4115] s`, `3.07×` tighter σ, **`p = 0.0286`**; `< 10×`) |
+| `hg_push_full` E2E (s) | `9.8658, 8.8505, 10.5735, 9.9034` (`9.8846 ± 0.7106`; `[8.8505, 10.5735]`) | `8.9701 ± 0.6016` | `8.4636, 7.1153, 7.7235, 7.5865` (**`7.6550 ± 0.5587`**; `[7.1153, 8.4636]`) | **`1.1718×`** (`-1.3151 s`, `1.08×` tighter σ, `p = 0.0571`; `1.1334×` vs `main_m38` `8.6764 s`) | **`1.2913×`** (`-2.2296 s`, `[1.1459, 1.3937]`, `diff [-2.9870, -1.1271] s`, `1.27×` tighter σ, **`p = 0.0286`**) |
+| `hg_push_inc_server_s` (s) | `0.043009, 0.040415, 0.052311, 0.042912` (`0.042960 ± 0.005239`; `[0.040415, 0.052311]`) | `0.015879 ± 0.001835` (`[0.014872, 0.019051]`) | `0.014141, 0.015334, 0.015344, 0.014770` (**`0.015052 ± 0.000571`**; `[0.014141, 0.015344]`) | `1.0549×` (`-0.83 ms`, `3.21×` tighter σ, `p = 0.1143`; `5.4688×` vs pre-`A-978` `main_m38` `0.082317 s`, `p = 0.0286`) | **`2.8541×`** (`-0.027908 s`, `[2.6850, 3.4753]`, `diff [-0.037259, -0.025363] s`, `9.18×` tighter σ, **`p = 0.0286`**; `< 10×`) |
+| `hg_push_inc` E2E (s) | `0.1825, 0.1805, 0.2317, 0.1945` (`0.1885 ± 0.0237`; `[0.1805, 0.2317]`) | `0.1750 ± 0.0231` | `0.1651, 0.1747, 0.1901, 0.1940` (**`0.1824 ± 0.0135`**; `[0.1651, 0.1940]`) | `0.9593×` (`+7.4 ms`, `1.72×` tighter σ, `p = 0.8857`) | `1.0337×` (`-0.0061 s`, `[0.9452, 1.2910]`, `diff [-0.0493, +0.0105] s`, `1.76×` tighter σ, `p = 0.3429`; client-floored) |
+| `hg_clone_u_server_s` (s) | `2.633858, 2.567239, 2.904833, 2.763246` (`2.698552 ± 0.149176`; `[2.567239, 2.904833]`) | `0.658416 ± 0.053872` (`[0.627655, 0.741285]`) | `0.677660, 0.679409, 0.743403, 0.674094` (**`0.678535 ± 0.033248`**; `[0.674094, 0.743403]`) | `0.9703×` (`+20.1 ms`, `1.62×` tighter σ, `p = 0.6857`; pre-`A-985` binary) | **`3.9770×`** (`-2.020017 s`, `[3.6087, 4.2810]`, `diff [-2.226298, -1.888704] s`, `4.49×` tighter σ, **`p = 0.0286`**; pre-`A-985`) |
+| `hg_clone_u` E2E (s) | `6.5544, 6.4275, 6.9824, 7.3165` (`6.7684 ± 0.4072`; `[6.4275, 7.3165]`) | `7.2159 ± 1.0025` | `7.3402, 7.3055, 7.5347, 6.7827` (`7.3229 ± 0.3216`; `[6.7827, 7.5347]`) | `0.9854×` (`+0.1070 s`, `3.12×` tighter σ, `p = 1.0000`) | `0.9243×` (`+0.5545 s`, `[0.8727, 1.0294]`, `diff [-0.1578, +0.9465] s`, `1.27×` tighter σ, `p = 0.2000`; client-floored, pre-`A-985`) |
+| `hg_clone_stream_server_s` (s) | `0.203287, 0.182084, 0.539313, 0.198000` (`0.200643 ± 0.172663`; `[0.182084, 0.539313]`) | `0.079552 ± 0.002568` (`[0.077714, 0.083165]`) | `0.080647, 0.080769, 0.093389, 0.079996` (**`0.080708 ± 0.006468`**; `[0.079996, 0.093389]`) | `0.9857×` (`+1.16 ms`, `p = 0.6857`; pre-`A-982` binary) | **`2.4860×`** (`-0.119935 s`, `[2.1202, 6.6823]`, `diff [-0.458605, -0.101315] s`, `26.69×` tighter σ, **`p = 0.0286`**; `< 10×`) |
+| `hg_clone_stream` E2E (s) | `0.6444, 0.5331, 0.8409, 0.5836` (`0.6140 ± 0.1349`; `[0.5331, 0.8409]`) | `0.6944 ± 0.1711` | `0.5249, 0.5025, 0.6769, 0.5321` (**`0.5285 ± 0.0795`**; `[0.5025, 0.6769]`) | `1.3139×` (`-0.1659 s`, `2.15×` tighter σ, `p = 0.1143`) | `1.1618×` (`-0.0855 s`, `[0.8818, 1.5911]`, `diff [-0.3124, +0.0629] s`, `1.70×` tighter σ, `p = 0.2000`; client-floored) |
+| `hg_identify_server_s` (s) | `0.004134, 0.003767, 0.004761, 0.004123` (`0.004129 ± 0.000413`; `[0.003767, 0.004761]`) | `0.000352 ± 0.000025` (`[0.000305, 0.000361]`) | `0.000326, 0.000314, 0.000341, 0.000392` (**`0.000334 ± 0.000034`**; `[0.000314, 0.000392]`) | `1.0539×` (`-0.018 ms`, `p = 0.8857`; pre-`A-982` binary) | **`12.3707×`** (`-0.003795 s`, `[10.5129, 14.2660]`, `diff [-0.004428, -0.003434] s`, `12.15×` tighter σ, **`p = 0.0286`**; **`>= 10×`**) |
+| `hg_identify` E2E (s) | `0.1204, 0.1160, 0.1513, 0.1285` (`0.1244 ± 0.0157`; `[0.1160, 0.1513]`) | `0.1213 ± 0.0157` | `0.1455, 0.1148, 0.1492, 0.1825` (`0.1473 ± 0.0277`; `[0.1148, 0.1825]`) | `0.8233×` (`+0.0260 s`, `p = 0.1143`) | `0.8447×` (`+0.0229 s`, `[0.6817, 1.1192]`, `diff [-0.0137, +0.0581] s`, `p = 0.6857`; client-floored) |
+| `hg_pull_inc_server_s` (s) | `0.011698, 0.010579, 0.011745, 0.011748` (`0.011721 ± 0.000576`; `[0.010579, 0.011748]`) | `0.003661 ± 0.003476` (`[0.003402, 0.010521]`) | `0.003341, 0.003507, 0.003430, 0.003650` (**`0.003469 ± 0.000131`**; `[0.003341, 0.003650]`) | `1.0553×` (`-0.192 ms`, `26.53×` tighter σ, `p = 0.3429`; `0.8721×` / `+0.444 ms` vs pre-`A-978` `main_m38` `0.003025 s`, `p = 0.1143`) | **`3.3793×`** (`-0.008253 s`, `[3.0500, 3.5084]`, `diff [-0.008380, -0.007111] s`, `4.40×` tighter σ, **`p = 0.0286`**; `< 10×`) |
+| `hg_pull_inc` E2E (s) | `0.1579, 0.1497, 0.1784, 0.1584` (`0.1582 ± 0.0122`; `[0.1497, 0.1784]`) | `0.1666 ± 0.0304` | `0.1521, 0.1644, 0.1932, 0.1899` (`0.1772 ± 0.0199`; `[0.1521, 0.1932]`) | `0.9403×` (`+0.0106 s`, `1.53×` tighter σ, `p = 1.0000`) | `0.8928×` (`+0.0190 s`, `[0.7961, 1.0850]`, `diff [-0.0140, +0.0391] s`, `p = 0.3429`; client-floored) |
+
+- **Peak daemon RSS, daemon FD deltas, & wire bytes (Festival #11 Stage 11-C, `w12_a1b`):**
+  - Peak daemon RSS: `w12_a1b` **`997.81 MiB`** (`997.8 MiB`) median (`1,004.20, 991.42, 980.50, 1,021.81 MiB`;
+    mean `999.48 ± 17.76 MiB`, `CI95 [980.50, 1,021.81] MiB`) — **`-33.89 MiB`** (`-3.28%`,
+    `diff_ci95 [-51.92, -9.89] MiB`, **`MWU p = 0.0286`**) vs Festival #10B `main_m37` (`1,031.70 MiB` median,
+    `1,040.88, 1,028.52, 1,022.84, 1,034.89 MiB`), **`-27.81 MiB`** (`-2.71%`, `diff_ci95 [-46.10, -3.81] MiB`,
+    **`MWU p = 0.0286`**) vs Stage 11-C `main_m38` (`1,025.62 MiB`), `-37.78 MiB` (`p = 0.0286`) vs `w13_6`
+    (`1,035.59 MiB`), and `-35.06 MiB` (`p = 0.0286`) vs `w13_7` (`1,032.88 MiB`).
+  - Daemon FDs & deltas: `w12_a1b` starts at `58` FDs and ends at `63` across `4/4` rounds (**`[5, 5, 5, 5]`**), exact
+    `5 == 5` parity with `main_m38` (`[5, 5, 5, 5]`) and `main_m37` (`[5, 5, 5, 5]`).
+  - Wire bytes (`w12_a1b`, `hg_compression = none` on loopback): `hg_push_full` request `161,381,903 B` / response
+    `1,654 B` (`stock_hg`: `161,380,893 B` / `2,557 B`); `hg_push_inc` request `4,549 B` / response `1,503 B`
+    (`stock_hg`: `3,355 B` / `2,394 B`); `hg_clone_u` request `1,848 B` / response `161,357,823–161,359,064 B`
+    (`161,357,825 / 161,357,823 / 161,359,064 / 161,358,978 B`; `stock_hg`: `161,433,322 B`); `hg_clone_stream` request
+    `1,848 B` / response **`78,926,015 B`** across `4/4` rounds (reflecting derived `STORAGE_ZSTD_LEVEL = 1` vs
+    `77,862,949 B` at level `3`; `stock_hg`: `77,917,630 B`); `hg_identify` request `892 B` / response `832 B`
+    (`stock_hg`: `460 B` / `934 B`); `hg_pull_inc` request `1,888 B` / response `1,389–1,390 B` (`stock_hg`: `1,932 B`).
+- **Recorded Stage 11-C `gate_failures` (verbatim from `<metrics>/festival11_stage3_hg_ops_2026_12_09_13_44_00.json`):**
+  - `UNDERPOWERED GATE: rounds=4 < 20 (provide --power-verified with --pilot-json / --pilot-effect-sigma)`
+  - `REGRESSION hg_pull_inc_server_s: w12_a1b vs main_m38 delta=+0.000444s p=0.1143 diff_ci95=[+0.000005, +0.000626]s` *(vintage artifact: `main_m38` predated `A-978` [`3.025 ms`, `hg_push_inc_server_s = 82.32 ms`]; against `A-978`-based Festival #10B `main_m37` [`3.661 ms`], `w12_a1b` [`3.469 ms`] is faster by `1.0553×` [`-0.192 ms`, `26.53×` tighter σ, `p = 0.3429`], faster than both `w13_7` [`3.55 ms`] and `w13_6` [`3.669 ms`], and `3.3793×` faster than `stock_hg` [`11.721 ms`, `p = 0.0286`])*
+- **Live `30/30` stock Hg interop, live `3/3` `57,036`-changeset RSS/verify gate, & post-rebase `A-986` verification (`90c0d4e6534e..HEAD`, `7/7` identical patch-IDs, `0` conflicts, `0` new `unsafe` [`slates-hg 0/0`, `slates-server 11/11`], `0` new production `#[allow]`):**
+  - **Live stock Mercurial interop (`PATH="/opt/homebrew/bin:$PATH" bash ci/interop/hg-matrix.sh <bench>/bin/slates-w12-a1b <hg-src> <work>/hg`):** **`30/30` PASS** on `hg 7.2.4` (`57,036`-changeset `<hg-src>`) at **`993 MiB`** peak daemon RSS.
+  - **Live `3/3` `57,036`-changeset `<hg-src>` RSS & verify gate (`slates-w12-a1b` `sha256: 90e7664c…`):** **`3/3` PASS** — peak daemon RSS **`993.2 / 979.0 / 1,024.0 MiB`** (`<= 1,024 MiB`), `push_base_store_reads == 0`, `large.mappings == 9`, `COMPRESS_PAST_BUDGET_MOST == 0`, and **`3/3`** stream clone + `hg verify` PASS.
+  - **Post-rebase code & gate verification:** `cargo fmt -p slates-hg -p slates-server -- --check`, `cargo clippy --offline -p slates-hg -p slates-server --all-targets -- -D warnings` (`0` warnings), `cargo xtask check --offline` (`43` shipped crates, `literals: ok`, `unsafe: ok`, `version: ok`, `toolchain: 1.98.1`, `capabilities: ok`), `cargo test --offline -p xtask --quiet` (`114` passed [`100` `xtask` + `9` `release` + `5` `helm_chart`], `0` failed, `3` ignored; `SLATES_DESIGN.md` host-path doc-truth test PASS), `cargo test --offline -p slates-hg --quiet` (`644` passed [`638` lib + `6` `push_heap` + `0` doc], `0` failed, `0` ignored), `cargo test --offline -p slates-server --lib bulk_pool -- --test-threads=1 --quiet` (`23` passed, `0` failed), and `cargo test --offline -p slates-server --lib hg_push -- --test-threads=1 --quiet` (`96` passed, `0` failed).
