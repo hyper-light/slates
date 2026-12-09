@@ -587,6 +587,55 @@ pub enum Refusal {
   },
 }
 
+impl Refusal {
+  /// Returns the pack byte offset where this refusal originated, if intrinsic to the variant.
+  /// Trailer checksum failures return `None` so callers place them at pack end (strictly after
+  /// every entry offset) when selecting deterministic minimum-offset refusal precedence.
+  pub fn pack_offset(&self) -> Option<u64> {
+    match self {
+      Self::Pack(pack::Refusal::Signature { .. } | pack::Refusal::Version { .. }) => Some(0),
+      Self::Pack(
+        pack::Refusal::Truncated { .. } | pack::Refusal::Checksum | pack::Refusal::Collision(_),
+      ) => None,
+      Self::Entry(
+        entry::Refusal::Type { at, .. }
+        | entry::Refusal::SizeTooLong { at }
+        | entry::Refusal::OffsetTooLong { at }
+        | entry::Refusal::BaseNotBefore { at }
+        | entry::Refusal::BaseBeforePack { at, .. },
+      ) => Some(*at),
+      Self::Entry(entry::Refusal::PastAdmission(_))
+      | Self::PastAdmission(_)
+      | Self::AllocationRefused { .. } => None,
+      Self::Inflate { at }
+      | Self::LongerThanSize { at, .. }
+      | Self::ShorterThanSize { at, .. }
+      | Self::Truncated { at }
+      | Self::TrailingBytes { at }
+      | Self::BaseNotAnEntry { at, .. }
+      | Self::DeltaBaseMissing { at, .. }
+      | Self::BaseMisplaced { at, .. }
+      | Self::Cycle { at }
+      | Self::Delta { at, .. }
+      | Self::Collision { at, .. }
+      | Self::UnsettledEntry { at } => Some(*at),
+    }
+  }
+}
+
+/// Deterministic minimum-offset refusal merge: selects the refusal at the strictly earlier pack
+/// byte offset (breaking ties in favor of `existing`), matching serial `unpack.rs` precedence when
+/// parallel workers detect multiple faults out of order.
+pub fn pick_earlier_refusal(
+  existing: Option<(u64, Refusal)>,
+  candidate: (u64, Refusal),
+) -> (u64, Refusal) {
+  match existing {
+    Some(prev) if prev.0 <= candidate.0 => prev,
+    _ => candidate,
+  }
+}
+
 /// Why an index does not index the objects read from its pack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexMismatch {
@@ -657,13 +706,16 @@ struct Record {
   state: State,
 }
 
-/// An entry's object, awaiting parallel naming, or its delta waiting for its base.
+/// An entry's object, awaiting parallel naming or delta DFS, or its delta waiting for its base.
 enum State {
   /// The object, named.
   Resolved(Resolved),
   /// Unpacked (`Whole` or `OfsDelta`) with its type, chain depth, and optional base entry known,
   /// awaiting parallel worker naming (`sha1_checked` / SHA-256) before settling to [`State::Resolved`].
   PendingName(PendingName),
+  /// Extracted into an in-flight parallel [`DeltaTreeTask`] awaiting worker DFS completion and
+  /// settlement via [`Reader::settle_delta_node`].
+  PendingDelta,
   /// A delta whose base is not yet resolved.
   Waiting(Waiting),
 }
@@ -925,7 +977,7 @@ impl DeferredBatch {
   }
 
   /// Pushes one unpacked entry into the batch.
-  fn push(&mut self, object: Unverified) {
+  pub fn push(&mut self, object: Unverified) {
     let pos = self.objects.len();
     self.bytes = self.bytes.saturating_add(to_u64(object.content.len()));
     self.index.insert(object.at, pos);
@@ -2868,40 +2920,58 @@ struct Inflated {
   ended: bool,
 }
 
-/// Inflates `rest` into the room left in `data`. When the room is full, one more byte of room tells a stream that ends
-/// there from one that would go on: any byte it takes is past the size. Refused for a stream past the size, one the
-/// inflater refuses, and one that ends short of it.
-fn inflate(inflater: &mut Decompress, data: &mut Data, rest: &[u8]) -> Result<Inflated, Refusal> {
-  let at = data.began;
-  let size = data.header.size;
+/// Shared zlib inflate core for [`Reader`] and [`RawPackReader`]: inflates `rest` into `content`
+/// up to `target_size`, refusing overlong streams before zlib stream errors and short streams at
+/// `StreamEnd`.
+fn inflate_into_vec(
+  inflater: &mut Decompress,
+  content: &mut Vec<u8>,
+  (at, declared_size, target_size): (u64, u64, usize),
+  rest: &[u8],
+) -> Result<Inflated, Refusal> {
   let before_in = inflater.total_in();
   let before_out = inflater.total_out();
-  let before_len = data.content.len();
-  let full = before_len >= data.size;
+  let before_len = content.len();
+  let full = before_len >= target_size;
   let result = if full {
     let mut spare = [0u8; 1];
     inflater.decompress(rest, &mut spare, FlushDecompress::None)
   } else {
-    inflater.decompress_vec(rest, &mut data.content, FlushDecompress::None)
+    inflater.decompress_vec(rest, content, FlushDecompress::None)
   };
   // A byte past the size is judged before the stream's own error: one call can write it and then fail the Adler-32
   // that follows, and the data running past its header is the refusal that names what is wrong.
   let wrote = inflater.total_out().saturating_sub(before_out);
   let total_filled = before_len.saturating_add(usize::try_from(wrote).unwrap_or(usize::MAX));
-  if total_filled > data.size || (full && wrote > 0) {
-    return Err(Refusal::LongerThanSize { at, size });
+  if total_filled > target_size || (full && wrote > 0) {
+    return Err(Refusal::LongerThanSize {
+      at,
+      size: declared_size,
+    });
   }
   let status = result.map_err(|_| Refusal::Inflate { at })?;
   let took = inflater.total_in().saturating_sub(before_in);
   let ended = status == Status::StreamEnd;
-  if ended && data.content.len() < data.size {
+  if ended && content.len() < target_size {
     return Err(Refusal::ShorterThanSize {
       at,
-      size,
-      inflated: to_u64(data.content.len()),
+      size: declared_size,
+      inflated: to_u64(content.len()),
     });
   }
   Ok(Inflated { took, ended })
+}
+
+/// Inflates `rest` into the room left in `data`. When the room is full, one more byte of room tells a stream that ends
+/// there from one that would go on: any byte it takes is past the size. Refused for a stream past the size, one the
+/// inflater refuses, and one that ends short of it.
+fn inflate(inflater: &mut Decompress, data: &mut Data, rest: &[u8]) -> Result<Inflated, Refusal> {
+  inflate_into_vec(
+    inflater,
+    &mut data.content,
+    (data.began, data.header.size, data.size),
+    rest,
+  )
 }
 
 /// The name of an object of `kind` whose content is `content`, in `format`: refused when the content carries a
@@ -2990,6 +3060,1103 @@ pub fn check_index(unpacked: &Unpacked, idx: &Idx<'_>) -> Result<(), IndexMismat
     }
   }
   Ok(())
+}
+
+/// One pack entry inflated raw by [`RawPackReader`] without applying deltas or naming objects.
+#[derive(Debug)]
+pub struct RawEntry {
+  /// Pack order position (`0..objects`).
+  pub at: usize,
+  /// Byte offset where this entry starts in the packfile.
+  pub offset: u64,
+  /// Stored byte length in the packfile (entry header + compressed stream).
+  pub stored: u64,
+  /// IEEE CRC32 of the raw entry bytes `[offset, offset + stored)`.
+  pub crc: u32,
+  /// Parsed entry representation (`Whole(Kind)`, `OfsDelta { base }`, or `RefDelta { base }`).
+  pub representation: Representation,
+  /// Raw inflated payload: uncompressed object bytes for `Whole`, raw delta instructions for deltas.
+  pub payload: Vec<u8>,
+  /// `(start, len)` span of the raw zlib stream inside [`RawBatch::compressed_wholes`] when
+  /// retained for parallel worker root inflation; `(0, 0)` for deltas or when budget is exceeded.
+  pub compressed_range: (usize, usize),
+}
+
+/// Bounded batch of raw inflated pack entries emitted by [`RawPackReader`].
+#[derive(Debug, Default)]
+pub struct RawBatch {
+  /// Object count declared by the pack's 12-byte header (present on the first batch after header).
+  pub objects_declared: Option<u32>,
+  /// Raw inflated entries in exact pack order.
+  pub entries: Vec<RawEntry>,
+  /// Sum of `entry.payload.len()` across `entries`.
+  pub payload_bytes: u64,
+  /// Contiguous raw zlib streams for `Whole` entries captured within the derived root budget.
+  pub compressed_wholes: Vec<u8>,
+}
+
+impl RawBatch {
+  /// Whether this batch carries neither a pack header declaration nor any entries.
+  pub fn is_empty(&self) -> bool {
+    self.objects_declared.is_none() && self.entries.is_empty()
+  }
+}
+
+/// Completion state returned by [`RawPackReader::read_raw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawStatus {
+  /// Consumed all input bytes; more pack bytes needed.
+  NeedMore,
+  /// Output batch reached its derived byte cap; flush `out` and continue with remaining bytes.
+  BatchFull,
+  /// Pack trailer checksum verified at `at`.
+  Done {
+    /// Verified trailer checksum.
+    checksum: ObjectId,
+    /// Byte position immediately after the trailer.
+    at: u64,
+  },
+}
+
+/// Progress returned by [`RawPackReader::read_raw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawReadStep {
+  /// Input bytes consumed from `bytes`.
+  pub consumed: usize,
+  /// Whether more input is needed, `out` hit its cap, or the trailer verified.
+  pub status: RawStatus,
+}
+
+/// Active entry being inflated inside [`RawPackReader`].
+struct RawData {
+  header: entry::Header,
+  began: u64,
+  content: Vec<u8>,
+  size: usize,
+  crc: crc32fast::Hasher,
+  compressed: Vec<u8>,
+  capture_compressed: bool,
+}
+
+/// Stage of [`RawPackReader`].
+enum RawStage {
+  PackHeader,
+  EntryHeader,
+  Data(RawData),
+  Trailer,
+  Done(ObjectId),
+}
+
+/// Pure streaming pack scanner that parses headers, computes entry CRC32s and pack SHA-1/SHA-256
+/// checksums, and inflates raw entry payloads without running delta application or SHA-1DC object
+/// naming — suitable for offloading onto a dedicated parked `BulkPool` helper thread or running
+/// inline on the exact same seam when `workers == 0` (Wave 12.2, R8).
+pub struct RawPackReader {
+  format: ObjectFormat,
+  checksum: Hasher,
+  inflater: crate::store::deflaters::Inflater,
+  at: u64,
+  stage: RawStage,
+  partial: Vec<u8>,
+  remaining: u32,
+  objects: Option<u32>,
+  entries_emitted: usize,
+  admission: Admission,
+  compressed_budget: u64,
+  compressed_retained: u64,
+  compressed_scratch: Vec<u8>,
+}
+
+impl RawPackReader {
+  /// Creates a raw pack scanner bounded by `admission_limit` (enforcing `PACK` record and per-entry
+  /// size admissions) and capturing `Whole` compressed streams up to `compressed_budget` bytes.
+  pub fn new(format: ObjectFormat, admission_limit: u64, compressed_budget: u64) -> Self {
+    Self {
+      format,
+      checksum: Hasher::pack_checksum(format),
+      inflater: crate::store::deflaters::inflater(),
+      at: 0,
+      stage: RawStage::PackHeader,
+      partial: Vec::new(),
+      remaining: 0,
+      objects: None,
+      entries_emitted: 0,
+      admission: Admission::new(admission_limit),
+      compressed_budget,
+      compressed_retained: 0,
+      compressed_scratch: Vec::new(),
+    }
+  }
+
+  /// Whether the pack trailer has been verified.
+  pub fn is_done(&self) -> bool {
+    matches!(self.stage, RawStage::Done(_))
+  }
+
+  /// Pack bytes consumed so far.
+  pub fn bytes_read(&self) -> u64 {
+    self.at
+  }
+
+  /// Finishes the stream at EOF: returns `Ok((checksum, at))` if the trailer verified, or
+  /// `Err((at, Refusal::Truncated { at }))` if the pack ended short.
+  pub fn finish_eof(&self) -> Result<(ObjectId, u64), (u64, Refusal)> {
+    match self.stage {
+      RawStage::Done(checksum) => Ok((checksum, self.at)),
+      _ => Err((self.at, Refusal::Truncated { at: self.at })),
+    }
+  }
+
+  /// Scans `bytes` into `out` until `bytes` ends, `out.payload_bytes >= batch_byte_cap` (with at
+  /// least one entry emitted), or the trailer verifies. Any refusal is paired with its exact pack
+  /// byte offset for deterministic minimum-offset refusal precedence.
+  pub fn read_raw(
+    &mut self,
+    bytes: &[u8],
+    out: &mut RawBatch,
+    batch_byte_cap: u64,
+  ) -> Result<RawReadStep, (u64, Refusal)> {
+    let mut used = 0usize;
+    let cap = batch_byte_cap.max(1);
+    loop {
+      if let RawStage::Done(checksum) = self.stage {
+        return Ok(RawReadStep {
+          consumed: used,
+          status: RawStatus::Done {
+            checksum,
+            at: self.at,
+          },
+        });
+      }
+      if !out.entries.is_empty() && out.payload_bytes >= cap {
+        return Ok(RawReadStep {
+          consumed: used,
+          status: RawStatus::BatchFull,
+        });
+      }
+      let rest = bytes.get(used..).unwrap_or_default();
+      if rest.is_empty() {
+        return Ok(RawReadStep {
+          consumed: used,
+          status: RawStatus::NeedMore,
+        });
+      }
+      let Some(took) = self.step_raw(rest, out)? else {
+        return Ok(RawReadStep {
+          consumed: used,
+          status: RawStatus::NeedMore,
+        });
+      };
+      used = used.saturating_add(took);
+    }
+  }
+
+  /// Advances one stage of [`RawPackReader`].
+  fn step_raw(&mut self, rest: &[u8], out: &mut RawBatch) -> Result<Option<usize>, (u64, Refusal)> {
+    match self.stage {
+      RawStage::PackHeader => self.raw_pack_header(rest, out).map(Some),
+      RawStage::EntryHeader => self.raw_entry_header(rest).map(Some),
+      RawStage::Data(_) => self.raw_data(rest, out),
+      RawStage::Trailer => self.raw_trailer(rest).map(Some),
+      RawStage::Done(_) => Ok(None),
+    }
+  }
+
+  /// Updates the pack checksum and byte cursor by `bytes`.
+  fn consume(&mut self, bytes: &[u8]) {
+    self.checksum.update(bytes);
+    self.at = self.at.saturating_add(to_u64(bytes.len()));
+  }
+
+  /// Appends up to `want` bytes of `rest` into `self.partial`.
+  fn gather(&mut self, rest: &[u8], want: usize) -> Result<usize, (u64, Refusal)> {
+    let take = want.min(rest.len());
+    let piece = rest.get(..take).unwrap_or_default();
+    self.partial.try_reserve(take).map_err(|_| {
+      (
+        self.at,
+        Refusal::AllocationRefused {
+          bytes: to_u64(take),
+        },
+      )
+    })?;
+    self.partial.extend_from_slice(piece);
+    Ok(take)
+  }
+
+  /// Returns `Stage::Trailer` once all entries are read, otherwise `Stage::EntryHeader`.
+  fn after_entry(&self) -> RawStage {
+    if self.remaining == 0 {
+      RawStage::Trailer
+    } else {
+      RawStage::EntryHeader
+    }
+  }
+
+  /// Reads the 12-byte pack header and checks record admission.
+  fn raw_pack_header(&mut self, rest: &[u8], out: &mut RawBatch) -> Result<usize, (u64, Refusal)> {
+    let header_len = usize::try_from(PACK_HEADER_LEN).unwrap_or(usize::MAX);
+    let take = self.gather(rest, header_len.saturating_sub(self.partial.len()))?;
+    let header = pack::read_header(&self.partial).map_err(|r| (0, Refusal::Pack(r)))?;
+    self.consume(rest.get(..take).unwrap_or_default());
+    let Some(header) = header else {
+      return Ok(take);
+    };
+    self.partial.clear();
+    self.objects = Some(header.objects);
+    let count = usize::try_from(header.objects).unwrap_or(usize::MAX);
+    charge_items::<Record>(&mut self.admission, count).map_err(|r| (self.at, r))?;
+    out.objects_declared = Some(header.objects);
+    self.remaining = header.objects;
+    self.stage = self.after_entry();
+    Ok(take)
+  }
+
+  /// Reads one entry header, verifies its admission size, and prepares zlib inflate.
+  fn raw_entry_header(&mut self, rest: &[u8]) -> Result<usize, (u64, Refusal)> {
+    let begun = self.partial.len();
+    let longest = entry::longest_header(self.format);
+    let take = self.gather(rest, longest.saturating_sub(begun))?;
+    let began = self.at.saturating_sub(to_u64(begun));
+    let mut scratch = Admission::new(self.admission.left());
+    let read = entry::read(&self.partial, began, self.format, &mut scratch)
+      .map_err(|r| (began, Refusal::Entry(r)))?;
+    let Some((header, len)) = read else {
+      self.consume(rest.get(..take).unwrap_or_default());
+      return Ok(take);
+    };
+    let mine = len.saturating_sub(begun);
+    self.consume(rest.get(..mine).unwrap_or_default());
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(self.partial.get(..len).unwrap_or_default());
+    self.partial.clear();
+    let size = usize::try_from(header.size)
+      .map_err(|_| (began, Refusal::AllocationRefused { bytes: header.size }))?;
+    let mut content = Vec::new();
+    reserve(&mut content, size).map_err(|r| (began, r))?;
+    self
+      .inflater
+      .state()
+      .ok_or((began, Refusal::Inflate { at: began }))?
+      .reset(true);
+    let mut compressed = core::mem::take(&mut self.compressed_scratch);
+    compressed.clear();
+    let capture_compressed = matches!(header.representation, Representation::Whole(_))
+      && self.compressed_retained < self.compressed_budget;
+    self.stage = RawStage::Data(RawData {
+      header,
+      began,
+      content,
+      size,
+      crc,
+      compressed,
+      capture_compressed,
+    });
+    Ok(mine)
+  }
+
+  /// Inflates one chunk of the active entry and appends the finished [`RawEntry`] to `out`.
+  fn raw_data(&mut self, rest: &[u8], out: &mut RawBatch) -> Result<Option<usize>, (u64, Refusal)> {
+    let RawStage::Data(data) = &mut self.stage else {
+      return Ok(None);
+    };
+    let began = data.began;
+    let inflater = self
+      .inflater
+      .state()
+      .ok_or((began, Refusal::Inflate { at: began }))?;
+    let inflated = inflate_into_vec(
+      inflater,
+      &mut data.content,
+      (began, data.header.size, data.size),
+      rest,
+    )
+    .map_err(|r| (began, r))?;
+    let took = usize::try_from(inflated.took).unwrap_or(usize::MAX);
+    let piece = rest.get(..took).unwrap_or_default();
+    self.checksum.update(piece);
+    data.crc.update(piece);
+    if data.capture_compressed {
+      let next_total = self
+        .compressed_retained
+        .saturating_add(to_u64(data.compressed.len()))
+        .saturating_add(to_u64(piece.len()));
+      if next_total <= self.compressed_budget && data.compressed.try_reserve(piece.len()).is_ok() {
+        data.compressed.extend_from_slice(piece);
+      } else {
+        data.capture_compressed = false;
+        data.compressed.clear();
+      }
+    }
+    self.at = self.at.saturating_add(inflated.took);
+    if !inflated.ended {
+      return Ok((took > 0).then_some(took));
+    }
+    let RawStage::Data(mut data) = core::mem::replace(&mut self.stage, RawStage::EntryHeader)
+    else {
+      return Ok(Some(took));
+    };
+    let stored = self.at.saturating_sub(data.began);
+    let compressed_range = self.commit_compressed_whole(&mut data, out);
+    self.compressed_scratch = data.compressed;
+    let at = self.entries_emitted;
+    self.entries_emitted = self.entries_emitted.saturating_add(1);
+    out.payload_bytes = out.payload_bytes.saturating_add(to_u64(data.content.len()));
+    out.entries.push(RawEntry {
+      at,
+      offset: data.began,
+      stored,
+      crc: data.crc.finalize(),
+      representation: data.header.representation,
+      payload: data.content,
+      compressed_range,
+    });
+    self.remaining = self.remaining.saturating_sub(1);
+    self.stage = self.after_entry();
+    Ok(Some(took))
+  }
+
+  /// Appends captured `Whole` compressed bytes into `out.compressed_wholes` when within budget.
+  fn commit_compressed_whole(&mut self, data: &mut RawData, out: &mut RawBatch) -> (usize, usize) {
+    if !data.capture_compressed || data.compressed.is_empty() {
+      data.compressed.clear();
+      return (0, 0);
+    }
+    let len = data.compressed.len();
+    let len_u64 = to_u64(len);
+    if self.compressed_retained.saturating_add(len_u64) > self.compressed_budget
+      || out.compressed_wholes.try_reserve(len).is_err()
+    {
+      data.compressed.clear();
+      return (0, 0);
+    }
+    let start = out.compressed_wholes.len();
+    out.compressed_wholes.extend_from_slice(&data.compressed);
+    self.compressed_retained = self.compressed_retained.saturating_add(len_u64);
+    data.compressed.clear();
+    (start, len)
+  }
+
+  /// Reads and verifies the pack trailer checksum.
+  fn raw_trailer(&mut self, rest: &[u8]) -> Result<usize, (u64, Refusal)> {
+    let take = self.gather(
+      rest,
+      self.format.raw_len().saturating_sub(self.partial.len()),
+    )?;
+    self.at = self.at.saturating_add(to_u64(take));
+    if self.partial.len() < self.format.raw_len() {
+      return Ok(take);
+    }
+    let trailer_at = self.at;
+    let checksum = core::mem::replace(&mut self.checksum, Hasher::pack_checksum(self.format))
+      .finish()
+      .map_err(|attack| (trailer_at, Refusal::Pack(pack::Refusal::Collision(attack))))?;
+    if checksum.as_bytes() != self.partial.as_slice() {
+      return Err((trailer_at, Refusal::Pack(pack::Refusal::Checksum)));
+    }
+    self.partial.clear();
+    self.stage = RawStage::Done(checksum);
+    Ok(take)
+  }
+}
+
+/// Inflates one captured compressed zlib stream back to its exact `expected_size` bytes on a
+/// worker thread using the thread's reusable [`crate::store::deflaters::Inflater`].
+pub fn inflate_compressed_entry(
+  zlib: &[u8],
+  expected_size: usize,
+  at: u64,
+) -> Result<Vec<u8>, Refusal> {
+  let mut inflater_guard = crate::store::deflaters::inflater();
+  let inflater = inflater_guard.state().ok_or(Refusal::Inflate { at })?;
+  inflater.reset(true);
+  let mut content = Vec::new();
+  reserve(&mut content, expected_size)?;
+  let inflated = inflate_into_vec(
+    inflater,
+    &mut content,
+    (at, to_u64(expected_size), expected_size),
+    zlib,
+  )?;
+  if !inflated.ended {
+    return Err(Refusal::Truncated { at });
+  }
+  Ok(content)
+}
+
+/// One delta node inside a self-contained [`DeltaTreeTask`] resolved in topological order on a
+/// parallel `BulkPool` or remote-shard worker.
+#[derive(Debug)]
+pub struct DeltaNode {
+  /// Pack order position (`at`) in [`Reader::entries`].
+  pub at: usize,
+  /// Entry byte offset in the packfile.
+  pub offset: u64,
+  /// Stored byte length in the packfile.
+  pub stored: u64,
+  /// IEEE CRC32 of the raw entry bytes `[offset, offset + stored)`.
+  pub crc: u32,
+  /// Raw inflated delta instructions (moved out of `State::Waiting`).
+  pub delta: Vec<u8>,
+  /// Index into [`DeltaTreeTask::nodes`] of this node's parent (`None` means parent is the root).
+  pub parent_in_tree: Option<usize>,
+}
+
+/// Root base object bytes supplied to a parallel [`DeltaTreeTask`].
+#[derive(Debug)]
+pub enum DeltaTreeRootBytes {
+  /// Raw uncompressed base object content (from RAM cache or external thin-pack repository).
+  Raw(Vec<u8>),
+  /// Captured raw zlib stream + declared uncompressed `size`, inflated on the worker thread.
+  Compressed {
+    /// Raw zlib stream bytes of the root `Whole` entry.
+    zlib: Vec<u8>,
+    /// Exact declared uncompressed byte length of the root object.
+    size: usize,
+  },
+}
+
+/// One delta dependency tree extracted from [`Reader`] before attaching its [`DeltaTreeRootBytes`].
+#[derive(Debug)]
+pub struct ExtractedDeltaTree {
+  /// Root entry's pack position (`None` for thin-pack external repository base).
+  pub root_at: Option<usize>,
+  /// Root entry's pack byte offset (`None` for thin-pack external repository base).
+  pub root_offset: Option<u64>,
+  /// Root object kind (`Commit`, `Tree`, `Blob`, `Tag`).
+  pub root_kind: Kind,
+  /// Root object's verified [`ObjectId`].
+  pub root_id: ObjectId,
+  /// Root object's delta chain depth (`0` for `Whole` or external thin base).
+  pub root_depth: u64,
+  /// All delta nodes in this tree in topological (parent-before-child) order.
+  pub nodes: Vec<DeltaNode>,
+  /// Owner-shard admission holds for the extracted raw delta payloads, released once settled or
+  /// aborted.
+  pub holds: Vec<Hold>,
+  /// Total raw delta bytes across `nodes` (LPT scheduling weight).
+  pub delta_bytes: u64,
+}
+
+/// Self-contained delta dependency tree ready for lock-free parallel worker execution (R2).
+#[derive(Debug)]
+pub struct DeltaTreeTask {
+  /// Object hash format (SHA-1DC or SHA-256).
+  pub format: ObjectFormat,
+  /// Per-worker [`Admission`] budget for iterative DFS active-ancestor buffers (R3: zero hardcoded
+  /// depth limits; supports Git's full `DEPTH_LIMIT = 4095`).
+  pub worker_admission: u64,
+  /// Room budget for `parse_meta` and `LocalTargetDedup`.
+  pub room: u64,
+  /// Root entry's pack position (`None` for thin-pack external base).
+  pub root_at: Option<usize>,
+  /// Root entry's pack offset (`None` for thin-pack external base).
+  pub root_offset: Option<u64>,
+  /// Root object kind.
+  pub root_kind: Kind,
+  /// Root object's verified [`ObjectId`].
+  pub root_id: ObjectId,
+  /// Root object's delta chain depth (`0` for `Whole` or thin base).
+  pub root_depth: u64,
+  /// Root base content (uncompressed or compressed zlib for worker inflation).
+  pub root_bytes: DeltaTreeRootBytes,
+  /// Delta nodes in topological (parent-before-child) order.
+  pub nodes: Vec<DeltaNode>,
+  /// Estimated total compute weight for LPT-heaviest dynamic work-stealing.
+  pub weight: u64,
+}
+
+/// Outcome of probing external repository bases for thin-pack waiting `REF_DELTA` trees.
+#[derive(Debug)]
+pub enum OutsideExtract {
+  /// Ready thin-pack trees, each paired with its owned external base bytes and admission hold.
+  Trees(Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>),
+  /// Hit a let-go pack window on an external base; caller must bring back the window and retry.
+  Away,
+  /// No waiting `REF_DELTA` matched an external repository base.
+  None,
+}
+
+impl<'index, L: Locate + ?Sized> Reader<'index, L> {
+  /// Records the pack header object count from a [`RawPackReader`] batch, charging and reserving
+  /// `self.entries` identically to [`Reader::pack_header`].
+  pub fn begin_raw(&mut self, objects: u32, admission: &mut Admission) -> Result<(), Refusal> {
+    if self.objects.is_some() {
+      return Ok(());
+    }
+    self.objects = Some(objects);
+    let count = usize::try_from(objects).unwrap_or(usize::MAX);
+    charge_items::<Record>(admission, count)?;
+    reserve(&mut self.entries, count)?;
+    self.remaining = objects;
+    self.stage = self.after_entry();
+    Ok(())
+  }
+
+  /// Ingests one raw entry from [`RawPackReader`] in pack order: `Whole` entries enter
+  /// [`State::PendingName`] and return `Some(Unverified)` for parallel verification; `OfsDelta`
+  /// entries validate `BaseNotAnEntry` immediately and enter [`State::Waiting`]; `RefDelta`
+  /// entries enter [`State::Waiting`].
+  pub fn ingest_raw_entry(
+    &mut self,
+    entry: RawEntry,
+    admission: &mut Admission,
+  ) -> Result<Option<Unverified>, Refusal> {
+    let hold = admission
+      .hold(to_u64(entry.payload.len()))
+      .map_err(Refusal::PastAdmission)?;
+    let at = self.entries.len();
+    let (state, unverified) = match entry.representation {
+      Representation::Whole(kind) => (
+        State::PendingName(PendingName {
+          kind,
+          base: PendingBase::Whole,
+          depth: 0,
+        }),
+        Some(Unverified {
+          at,
+          offset: entry.offset,
+          stored: entry.stored,
+          crc: entry.crc,
+          kind,
+          depth: 0,
+          content: entry.payload,
+          hold,
+        }),
+      ),
+      Representation::OfsDelta { base } => {
+        let Some(base_idx) = self.entry_at(base) else {
+          admission.release(hold);
+          return Err(Refusal::BaseNotAnEntry {
+            at: entry.offset,
+            base,
+          });
+        };
+        (
+          State::Waiting(Waiting {
+            delta: entry.payload,
+            hold,
+            base: Base::Entry(base_idx),
+            expected: None,
+          }),
+          None,
+        )
+      }
+      Representation::RefDelta { base } => {
+        let placed = self.index.offset_of(&base);
+        let expected = placed.map(|_| base);
+        let base_ref = match placed {
+          Some(offset) if offset < entry.offset => match self.entry_at(offset) {
+            Some(idx) => Base::Entry(idx),
+            None => {
+              admission.release(hold);
+              return Err(Refusal::BaseNotAnEntry {
+                at: entry.offset,
+                base: offset,
+              });
+            }
+          },
+          Some(offset) => Base::Offset(offset),
+          None => Base::Id(base),
+        };
+        (
+          State::Waiting(Waiting {
+            delta: entry.payload,
+            hold,
+            base: base_ref,
+            expected,
+          }),
+          None,
+        )
+      }
+    };
+    if matches!(state, State::PendingName(_)) {
+      self.pending_names = self.pending_names.saturating_add(1);
+    }
+    self.entries.push(Record {
+      offset: entry.offset,
+      stored: entry.stored,
+      crc: entry.crc,
+      state,
+    });
+    self.remaining = self.remaining.saturating_sub(1);
+    self.at = entry.offset.saturating_add(entry.stored);
+    self.stage = self.after_entry();
+    Ok(unverified)
+  }
+
+  /// Marks the pack trailer verified from [`RawPackReader`].
+  pub fn complete_raw_trailer(&mut self, checksum: ObjectId, at: u64) {
+    self.at = at;
+    self.remaining = 0;
+    self.stage = Stage::Done(checksum);
+  }
+
+  /// Whether any pack entry currently sits in [`State::Waiting`].
+  pub fn has_waiting_deltas(&self) -> bool {
+    self
+      .entries
+      .iter()
+      .any(|record| matches!(record.state, State::Waiting(_)))
+  }
+
+  /// Releases all admission holds still held by [`State::Waiting`] entries on error or teardown.
+  pub fn release_waiting_holds(&mut self, admission: &mut Admission) {
+    for record in &mut self.entries {
+      if matches!(record.state, State::Waiting(_)) {
+        let prev = core::mem::replace(&mut record.state, State::PendingDelta);
+        if let State::Waiting(waiting) = prev {
+          admission.release(waiting.hold);
+        }
+      }
+    }
+  }
+
+  /// Returns the deterministic refusal for the earliest remaining [`State::Waiting`] entry in pack
+  /// order (`DeltaBaseMissing`, `BaseNotAnEntry`, or `Cycle`), or `None` when none wait.
+  pub fn first_unresolved_refusal(&self) -> Option<Refusal> {
+    let first = self
+      .entries
+      .iter()
+      .position(|record| matches!(record.state, State::Waiting(_)))?;
+    Some(self.unresolved(first))
+  }
+
+  /// Returns `(kind, id, depth, offset)` for resolved entry `at`, if settled.
+  pub fn entry_resolved(&self, at: usize) -> Option<(Kind, ObjectId, u64, u64)> {
+    let record = self.entries.get(at)?;
+    let State::Resolved(resolved) = &record.state else {
+      return None;
+    };
+    Some((
+      resolved.kind,
+      resolved.id,
+      resolved.chain.map_or(0, |chain| chain.depth),
+      record.offset,
+    ))
+  }
+
+  /// Settles one entry extracted into [`State::PendingDelta`] once its parallel worker DFS
+  /// computed its `(kind, id, chain)`.
+  pub fn settle_delta_node(
+    &mut self,
+    at: usize,
+    kind: Kind,
+    id: ObjectId,
+    chain: Chain,
+  ) -> Result<(), Refusal> {
+    let Some(record) = self.entries.get_mut(at) else {
+      return Err(Refusal::UnsettledEntry { at: 0 });
+    };
+    if !matches!(record.state, State::PendingDelta) {
+      return Err(Refusal::UnsettledEntry { at: record.offset });
+    }
+    record.state = State::Resolved(Resolved {
+      kind,
+      id,
+      chain: Some(chain),
+    });
+    self.pending_names = self.pending_names.saturating_sub(1);
+    Ok(())
+  }
+
+  /// Pass 2A: extracts all [`State::Waiting`] `OFS_DELTA` dependency trees rooted at currently
+  /// [`State::Resolved`] entries into self-contained [`ExtractedDeltaTree`]s (in ascending root
+  /// pack order for deterministic settlement), moving each extracted entry to
+  /// [`State::PendingDelta`].
+  pub fn extract_ofs_delta_forest(&mut self) -> Result<Vec<ExtractedDeltaTree>, (u64, Refusal)> {
+    let len = self.entries.len();
+    let mut forest = InPackForest::new(len);
+    for at in 0..len {
+      let Some((parent_idx, expected, offset)) = self.waiting_entry_base(at) else {
+        continue;
+      };
+      if let Some(parent) = self.locate_ofs_parent(parent_idx, expected, offset, &mut forest)? {
+        let node_idx =
+          self.move_waiting_into_tree(at, parent.node_in_tree, &mut forest.trees, parent.tree_idx);
+        forest.record_node(at, parent.tree_idx, node_idx);
+      }
+    }
+    Ok(forest.trees)
+  }
+
+  /// Pass 2B (in-pack): extracts all [`State::Waiting`] `REF_DELTA` entries whose `Base::Id`
+  /// matches a currently [`State::Resolved`] in-pack entry, together with every waiting `OFS_DELTA`
+  /// descendant in their subtrees (handling mixed `REF_DELTA -> OFS_DELTA` chains in one pass).
+  pub fn extract_ref_delta_forest(&mut self) -> Result<Vec<ExtractedDeltaTree>, (u64, Refusal)> {
+    let len = self.entries.len();
+    let mut resolved_by_id: HashMap<ObjectId, usize> = HashMap::new();
+    for (at, record) in self.entries.iter().enumerate() {
+      if let State::Resolved(resolved) = &record.state {
+        resolved_by_id.entry(resolved.id).or_insert(at);
+      }
+    }
+    let mut forest = InPackForest::new(len);
+    for at in 0..len {
+      let Some(parent) = self.match_ref_or_descendant(at, &resolved_by_id, &mut forest)? else {
+        continue;
+      };
+      let node_idx =
+        self.move_waiting_into_tree(at, parent.node_in_tree, &mut forest.trees, parent.tree_idx);
+      forest.record_node(at, parent.tree_idx, node_idx);
+    }
+    Ok(forest.trees)
+  }
+
+  /// Pass 2B (thin pack external bases): probes `outside` for waiting `Base::Id` entries,
+  /// extracting each matched external base together with its `REF_DELTA` children and all waiting
+  /// `OFS_DELTA` descendants. Stops with [`OutsideExtract::Away`] if `outside` reports a let-go
+  /// pack window so the caller can bring it back and resume cleanly.
+  pub fn extract_outside_delta_forest<O: Outside + ?Sized>(
+    &mut self,
+    outside: &O,
+    admission: &mut Admission,
+    stopped: &mut WaitOnce<(usize, u64)>,
+  ) -> Result<OutsideExtract, (u64, Refusal)> {
+    let len = self.entries.len();
+    let mut forest = OutsideForest::new(len);
+    let mut saw_away = false;
+    for at in 0..len {
+      match self.match_outside_or_descendant(at, outside, (admission, stopped), &mut forest)? {
+        OutsideStep::Matched(parent) => {
+          stopped.answered();
+          self.used_outside = true;
+          if let Some((tree, _, _)) = forest.trees.get_mut(parent.tree_idx) {
+            let node_idx = self.move_waiting_into_single_tree(at, parent.node_in_tree, tree);
+            forest.record_node(at, parent.tree_idx, node_idx);
+          }
+        }
+        OutsideStep::Away => {
+          saw_away = true;
+          if forest.trees.is_empty() {
+            return Ok(OutsideExtract::Away);
+          }
+        }
+        OutsideStep::Skip => {}
+      }
+    }
+    if !forest.trees.is_empty() {
+      Ok(OutsideExtract::Trees(forest.trees))
+    } else if saw_away {
+      Ok(OutsideExtract::Away)
+    } else {
+      Ok(OutsideExtract::None)
+    }
+  }
+
+  /// Returns `(base_idx, expected, offset)` if entry `at` is `State::Waiting` with `Base::Entry`.
+  fn waiting_entry_base(&self, at: usize) -> Option<(usize, Option<ObjectId>, u64)> {
+    let record = self.entries.get(at)?;
+    let State::Waiting(waiting) = &record.state else {
+      return None;
+    };
+    let Base::Entry(base_idx) = waiting.base else {
+      return None;
+    };
+    Some((base_idx, waiting.expected, record.offset))
+  }
+
+  /// Locates or creates the [`ExtractedDeltaTree`] for an `OFS_DELTA` targeting `parent_idx`.
+  fn locate_ofs_parent(
+    &self,
+    parent_idx: usize,
+    expected: Option<ObjectId>,
+    offset: u64,
+    forest: &mut InPackForest,
+  ) -> Result<Option<TreeParent>, (u64, Refusal)> {
+    if let Some(&(tree_idx, parent_node_idx)) =
+      forest.root_of.get(parent_idx).and_then(Option::as_ref)
+    {
+      if expected.is_some() {
+        return Ok(None);
+      }
+      return Ok(Some(TreeParent {
+        tree_idx,
+        node_in_tree: Some(parent_node_idx),
+      }));
+    }
+    let Some(Record {
+      offset: root_offset,
+      state: State::Resolved(resolved),
+      ..
+    }) = self.entries.get(parent_idx)
+    else {
+      return Ok(None);
+    };
+    if let Some(name) = expected
+      && name != resolved.id
+    {
+      return Err((
+        offset,
+        Refusal::BaseMisplaced {
+          at: offset,
+          base: name,
+          found: resolved.id,
+        },
+      ));
+    }
+    let tree_idx = forest.ensure_root(parent_idx, *root_offset, *resolved);
+    Ok(Some(TreeParent {
+      tree_idx,
+      node_in_tree: None,
+    }))
+  }
+
+  /// Matches entry `at` against either a resolved in-pack `Base::Id` root or an already-extracted
+  /// `Base::Entry` descendant during Pass 2B.
+  fn match_ref_or_descendant(
+    &self,
+    at: usize,
+    resolved_by_id: &HashMap<ObjectId, usize>,
+    forest: &mut InPackForest,
+  ) -> Result<Option<TreeParent>, (u64, Refusal)> {
+    let Some(record) = self.entries.get(at) else {
+      return Ok(None);
+    };
+    let State::Waiting(waiting) = &record.state else {
+      return Ok(None);
+    };
+    match waiting.base {
+      Base::Entry(parent_idx) => {
+        self.locate_ofs_parent(parent_idx, waiting.expected, record.offset, forest)
+      }
+      Base::Offset(base_offset) => {
+        let Some(parent_idx) = self.entry_at(base_offset) else {
+          return Err((
+            record.offset,
+            Refusal::BaseNotAnEntry {
+              at: record.offset,
+              base: base_offset,
+            },
+          ));
+        };
+        self.locate_ofs_parent(parent_idx, waiting.expected, record.offset, forest)
+      }
+      Base::Id(base_id) => {
+        let Some(&root_idx) = resolved_by_id.get(&base_id) else {
+          return Ok(None);
+        };
+        let Some(Record {
+          offset: root_offset,
+          state: State::Resolved(resolved),
+          ..
+        }) = self.entries.get(root_idx)
+        else {
+          return Ok(None);
+        };
+        let tree_idx = forest.ensure_root(root_idx, *root_offset, *resolved);
+        Ok(Some(TreeParent {
+          tree_idx,
+          node_in_tree: None,
+        }))
+      }
+    }
+  }
+
+  /// Matches entry `at` against an external thin-pack base or an already-extracted descendant.
+  fn match_outside_or_descendant<O: Outside + ?Sized>(
+    &self,
+    at: usize,
+    outside: &O,
+    (admission, stopped): (&mut Admission, &mut WaitOnce<(usize, u64)>),
+    forest: &mut OutsideForest,
+  ) -> Result<OutsideStep, (u64, Refusal)> {
+    let Some(record) = self.entries.get(at) else {
+      return Ok(OutsideStep::Skip);
+    };
+    let State::Waiting(waiting) = &record.state else {
+      return Ok(OutsideStep::Skip);
+    };
+    match waiting.base {
+      Base::Entry(parent_idx) => {
+        if let Some(&(tree_idx, parent_node_idx)) =
+          forest.root_of.get(parent_idx).and_then(Option::as_ref)
+        {
+          return Ok(OutsideStep::Matched(TreeParent {
+            tree_idx,
+            node_in_tree: Some(parent_node_idx),
+          }));
+        }
+        Ok(OutsideStep::Skip)
+      }
+      Base::Offset(_) => Ok(OutsideStep::Skip),
+      Base::Id(base_id) => {
+        if let Some(&tree_idx) = forest.id_to_tree.get(&base_id) {
+          return Ok(OutsideStep::Matched(TreeParent {
+            tree_idx,
+            node_in_tree: None,
+          }));
+        }
+        let Some((kind, content)) = outside.object(&base_id) else {
+          if let Some(away) = outside.away()
+            && stopped.waits(Some((at, away)))
+          {
+            return Ok(OutsideStep::Away);
+          }
+          return Ok(OutsideStep::Skip);
+        };
+        let (owned, hold) = held_while(admission, |admission| {
+          admission
+            .charge(to_u64(content.len()))
+            .map_err(Refusal::PastAdmission)?;
+          let mut buf = Vec::new();
+          reserve(&mut buf, content.len())?;
+          buf.extend_from_slice(content);
+          Ok(buf)
+        })
+        .map_err(|r| (record.offset, r))?;
+        let tree_idx = forest.insert_root(base_id, kind, owned, hold);
+        Ok(OutsideStep::Matched(TreeParent {
+          tree_idx,
+          node_in_tree: None,
+        }))
+      }
+    }
+  }
+
+  /// Moves entry `at` from `State::Waiting` to `State::PendingDelta` inside `trees[tree_idx]`.
+  fn move_waiting_into_tree(
+    &mut self,
+    at: usize,
+    parent_in_tree: Option<usize>,
+    trees: &mut [ExtractedDeltaTree],
+    tree_idx: usize,
+  ) -> usize {
+    let Some(tree) = trees.get_mut(tree_idx) else {
+      return 0;
+    };
+    self.move_waiting_into_single_tree(at, parent_in_tree, tree)
+  }
+
+  /// Moves entry `at` from `State::Waiting` to `State::PendingDelta` inside `tree`.
+  fn move_waiting_into_single_tree(
+    &mut self,
+    at: usize,
+    parent_in_tree: Option<usize>,
+    tree: &mut ExtractedDeltaTree,
+  ) -> usize {
+    let Some(record) = self.entries.get_mut(at) else {
+      return 0;
+    };
+    let (offset, stored, crc) = (record.offset, record.stored, record.crc);
+    let prev = core::mem::replace(&mut record.state, State::PendingDelta);
+    let State::Waiting(waiting) = prev else {
+      record.state = prev;
+      return 0;
+    };
+    self.pending_names = self.pending_names.saturating_add(1);
+    let node_idx = tree.nodes.len();
+    tree.delta_bytes = tree.delta_bytes.saturating_add(to_u64(waiting.delta.len()));
+    tree.holds.push(waiting.hold);
+    tree.nodes.push(DeltaNode {
+      at,
+      offset,
+      stored,
+      crc,
+      delta: waiting.delta,
+      parent_in_tree,
+    });
+    node_idx
+  }
+}
+
+/// Resolved parent position inside an extracted delta forest.
+#[derive(Clone, Copy)]
+struct TreeParent {
+  tree_idx: usize,
+  node_in_tree: Option<usize>,
+}
+
+/// Builder state for extracting in-pack rooted `OFS_DELTA` / `REF_DELTA` forests.
+struct InPackForest {
+  root_of: Vec<Option<(usize, usize)>>,
+  root_to_tree: HashMap<usize, usize, EntryIndexBuildHasher>,
+  trees: Vec<ExtractedDeltaTree>,
+}
+
+impl InPackForest {
+  fn new(entry_count: usize) -> Self {
+    Self {
+      root_of: vec![None; entry_count],
+      root_to_tree: HashMap::default(),
+      trees: Vec::new(),
+    }
+  }
+
+  fn record_node(&mut self, at: usize, tree_idx: usize, node_idx: usize) {
+    if let Some(slot) = self.root_of.get_mut(at) {
+      *slot = Some((tree_idx, node_idx));
+    }
+  }
+
+  fn ensure_root(&mut self, root_idx: usize, root_offset: u64, resolved: Resolved) -> usize {
+    if let Some(&existing) = self.root_to_tree.get(&root_idx) {
+      return existing;
+    }
+    let idx = self.trees.len();
+    self.root_to_tree.insert(root_idx, idx);
+    self.trees.push(ExtractedDeltaTree {
+      root_at: Some(root_idx),
+      root_offset: Some(root_offset),
+      root_kind: resolved.kind,
+      root_id: resolved.id,
+      root_depth: resolved.chain.map_or(0, |chain| chain.depth),
+      nodes: Vec::new(),
+      holds: Vec::new(),
+      delta_bytes: 0,
+    });
+    idx
+  }
+}
+
+/// Builder state for extracting external-base (thin-pack) `REF_DELTA` forests.
+struct OutsideForest {
+  root_of: Vec<Option<(usize, usize)>>,
+  id_to_tree: HashMap<ObjectId, usize>,
+  trees: Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>,
+}
+
+impl OutsideForest {
+  fn new(entry_count: usize) -> Self {
+    Self {
+      root_of: vec![None; entry_count],
+      id_to_tree: HashMap::new(),
+      trees: Vec::new(),
+    }
+  }
+
+  fn record_node(&mut self, at: usize, tree_idx: usize, node_idx: usize) {
+    if let Some(slot) = self.root_of.get_mut(at) {
+      *slot = Some((tree_idx, node_idx));
+    }
+  }
+
+  fn insert_root(&mut self, base_id: ObjectId, kind: Kind, owned: Vec<u8>, hold: Hold) -> usize {
+    let idx = self.trees.len();
+    self.id_to_tree.insert(base_id, idx);
+    self.trees.push((
+      ExtractedDeltaTree {
+        root_at: None,
+        root_offset: None,
+        root_kind: kind,
+        root_id: base_id,
+        root_depth: 0,
+        nodes: Vec::new(),
+        holds: Vec::new(),
+        delta_bytes: 0,
+      },
+      owned,
+      hold,
+    ));
+    idx
+  }
+}
+
+/// Per-entry classification during [`Reader::extract_outside_delta_forest`].
+enum OutsideStep {
+  Matched(TreeParent),
+  Away,
+  Skip,
 }
 
 #[cfg(test)]

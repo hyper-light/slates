@@ -82,8 +82,9 @@ pub use report::{
 };
 pub use request::{Command, Request, RequestReader, Requested};
 pub use session::{
-  DeferredInput, Session, SettledObject, VerifiedBody, VerifiedGroup, VerifiedObject,
-  verify_unpacked, verify_unpacked_group,
+  DeferredInput, RequestInput, Session, SettledObject, VerifiedBody, VerifiedDeltaItem,
+  VerifiedDeltaTree, VerifiedGroup, VerifiedObject, verify_delta_tree, verify_unpacked,
+  verify_unpacked_group, verify_unpacked_group_drop_blobs,
 };
 
 use crate::object_name::{Kind, ObjectId};

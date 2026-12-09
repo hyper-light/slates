@@ -332,10 +332,17 @@ pub(crate) fn derived_waiters(
 /// executed on helper `worker_idx`, `None` when executed inline on fallback).
 type BoxedJob = Box<dyn FnOnce(Option<(usize, SlotToken)>) + Send + 'static>;
 
+/// Type-erased callback dispatched to a parked helper thread with its `worker_idx` (used by
+/// streaming multi-worker schedulers like `GitVerifyPool` that bring their own shared completion
+/// channel without `Arc` or locks; R2).
+pub(crate) type BulkCallback = Box<dyn FnOnce(usize) + Send + 'static>;
+
 /// Message carried over one helper thread's bounded inbox channel.
 enum BulkMsg {
   /// Standard batch or one-shot job.
   Run(BoxedJob),
+  /// Streaming scheduler callback carrying its own completion/abort channel.
+  Callback(BulkCallback),
   /// Exclusive dedicated job carrying its reservation guard beside the closure.
   Dedicated {
     job: BoxedJob,
@@ -581,6 +588,7 @@ fn worker_loop(mut inbox: ChannelReceiver<BulkMsg>, worker_idx: usize, token: Sl
   while let Ok(msg) = inbox.blocking_recv() {
     match msg {
       BulkMsg::Run(job) => job(Some((worker_idx, token))),
+      BulkMsg::Callback(job) => job(worker_idx),
       BulkMsg::Dedicated { job, guard } => {
         let _guard = guard;
         let mut panic_stop = WorkerPanicGuard(Some(token));
@@ -706,7 +714,7 @@ fn has_batch_available_worker() -> bool {
 
 /// Whether at least one installed worker endpoint is batch-available and not marked busy in
 /// `skip_busy`.
-fn has_eligible_worker(skip_busy: &[bool]) -> bool {
+pub(crate) fn has_eligible_worker(skip_busy: &[bool]) -> bool {
   END.with(|slot| {
     slot.try_borrow().ok().is_some_and(|slot| {
       slot.as_ref().is_some_and(|end| {
@@ -1896,6 +1904,48 @@ where
     return Err(job);
   };
   worker.spawn(job).await
+}
+
+/// Number of helper worker slots installed on this shard when running inside `slates-rt` with at
+/// least one batch-available worker (`0` off-shard, when `workers == 0`, or when all helpers are
+/// exclusively dedicated).
+pub(crate) fn batch_worker_slots() -> usize {
+  active_shard_endpoints()
+}
+
+/// Non-blockingly dispatches `job` onto an idle, unreserved parked helper worker (preferring
+/// `preferred`, skipping indices marked busy in `skip_busy`). Returns `Ok(worker_idx)` when
+/// enqueued onto that worker's bounded inbox, or `Err(job)` returning the exact closure intact if
+/// no eligible helper is available or every eligible inbox is full (R2, R8).
+pub(crate) fn try_dispatch_callback(
+  preferred: Option<usize>,
+  skip_busy: &[bool],
+  job: BulkCallback,
+) -> Result<usize, BulkCallback> {
+  if current_shard().is_none() || !has_eligible_worker(skip_busy) {
+    return Err(job);
+  }
+  match try_dispatch_msg(preferred, skip_busy, BulkMsg::Callback(job)) {
+    Ok(worker_idx) => Ok(worker_idx),
+    Err(BulkMsg::Callback(job)) => Err(job),
+    Err(BulkMsg::Run(_) | BulkMsg::Dedicated { .. } | BulkMsg::Stop) => Err(Box::new(|_| {})),
+  }
+}
+
+/// Records shard-local non-vacuity counters for a completed external streaming batch dispatched
+/// via [`try_dispatch_callback`].
+pub(crate) fn record_external_offload(offloaded_items: u64, workers_used: usize) {
+  if offloaded_items == 0 {
+    return;
+  }
+  update_counts(|counts| {
+    counts.offloaded_items = counts.offloaded_items.saturating_add(offloaded_items);
+    counts.offloaded_batches = counts.offloaded_batches.saturating_add(1);
+    if workers_used > 1 {
+      counts.multi_worker_batches = counts.multi_worker_batches.saturating_add(1);
+    }
+    counts.max_workers_used = counts.max_workers_used.max(workers_used);
+  });
 }
 
 #[cfg(test)]

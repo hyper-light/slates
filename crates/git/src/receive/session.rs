@@ -50,6 +50,22 @@ pub enum DeferredInput {
   Ready,
 }
 
+/// Outcome of [`Session::input_request_only`]: parses pkt-line commands on the owner shard so
+/// raw packfile bytes can be streamed directly to a dedicated parked `BulkPool` inflate helper
+/// (or inline on the same seam, R8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestInput {
+  /// More request pkt-line bytes needed before the pack begins.
+  More,
+  /// Request carried no pack (delete-only or empty probe) and is already checked.
+  Ready,
+  /// Request is whole and `State::Pack` is active; pack bytes begin at `pack_start` in the slice.
+  PackBegun {
+    /// Byte offset inside the caller's slice where pack bytes begin (`0` once already in pack).
+    pack_start: usize,
+  },
+}
+
 /// Worker-verified payload for one [`unpack::Unverified`] pack entry ([`verify_unpacked`]).
 #[derive(Debug)]
 pub struct VerifiedBody {
@@ -57,7 +73,9 @@ pub struct VerifiedBody {
   pub id: ObjectId,
   /// Plain BLAKE3 content identity (`slates_vcs::ContentId::of(&content)`).
   pub content_id: slates_vcs::ContentId,
-  /// Uncompressed object bytes.
+  /// Exact uncompressed object length in bytes (preserved even when worker drops `Blob` bytes).
+  pub content_len: u64,
+  /// Uncompressed object bytes (empty when dropped on the worker for `Kind::Blob`).
   pub content: Vec<u8>,
   /// Strict `fsck` refusal, if any (applied only when `!repository.holds(&id)`).
   pub(crate) fsck_refusal: Option<crate::objects::FsckId>,
@@ -107,18 +125,21 @@ pub fn verify_unpacked(
   room: u64,
   object: unpack::Unverified,
 ) -> VerifiedObject {
-  verify_unpacked_inner(format, room, object, None)
+  verify_unpacked_inner(format, room, object, None, false)
 }
 
 /// Shared verification core for [`verify_unpacked`] and [`verify_unpacked_group`], fusing strict
 /// tree `fsck` with [`LocalTargetDedup`] entry recording into a single pass over each tree when
-/// `dedup` is present.
+/// `dedup` is present. When `drop_blob_bytes` is true, drops `Kind::Blob` payload buffers on the
+/// worker thread right after hashing while preserving exact `content_len`.
 fn verify_unpacked_inner(
   format: crate::object_name::ObjectFormat,
   room: u64,
   object: unpack::Unverified,
   mut dedup: Option<&mut LocalTargetDedup>,
+  drop_blob_bytes: bool,
 ) -> VerifiedObject {
+  let content_len = crate::to_u64(object.content.len());
   let outcome = match crate::object_name::name_of(format, object.kind, &object.content) {
     Ok(id) => {
       let content_id = slates_vcs::ContentId::of(&object.content);
@@ -131,10 +152,16 @@ fn verify_unpacked_inner(
         dedup.as_deref_mut(),
       );
       let meta = crate::store::parse_meta(format, object.kind, &object.content, room);
+      let content = if drop_blob_bytes && object.kind == crate::object_name::Kind::Blob {
+        Vec::new()
+      } else {
+        object.content
+      };
       Ok(VerifiedBody {
         id,
         content_id,
-        content: object.content,
+        content_len,
+        content,
         fsck_refusal,
         special,
         meta,
@@ -212,6 +239,28 @@ pub fn verify_unpacked_group(
   room: u64,
   objects: Vec<unpack::Unverified>,
 ) -> VerifiedGroup {
+  verify_unpacked_group_mode(format, room, objects, false)
+}
+
+/// Like [`verify_unpacked_group`], dropping `Kind::Blob` uncompressed byte vectors on the worker
+/// thread immediately after SHA-1DC + BLAKE3 hashing while preserving exact `content_len` (since
+/// quarantine `admit_precomputed_all` never retains blob bytes in `Recent`).
+pub fn verify_unpacked_group_drop_blobs(
+  format: crate::object_name::ObjectFormat,
+  room: u64,
+  objects: Vec<unpack::Unverified>,
+) -> VerifiedGroup {
+  verify_unpacked_group_mode(format, room, objects, true)
+}
+
+/// Shared worker verification loop for [`verify_unpacked_group`] and
+/// [`verify_unpacked_group_drop_blobs`].
+fn verify_unpacked_group_mode(
+  format: crate::object_name::ObjectFormat,
+  room: u64,
+  objects: Vec<unpack::Unverified>,
+  drop_blob_bytes: bool,
+) -> VerifiedGroup {
   let mut items = Vec::with_capacity(objects.len());
   let mut dedup = LocalTargetDedup::new(format, room);
   for object in objects {
@@ -220,12 +269,379 @@ pub fn verify_unpacked_group(
       room,
       object,
       Some(&mut dedup),
+      drop_blob_bytes,
     ));
   }
   VerifiedGroup {
     items,
     trees: dedup.finish(),
   }
+}
+
+/// Format: sentinel index marking "no child / no sibling" in [`verify_delta_tree`]'s CSR child
+/// tables (`usize::MAX` is never a valid node index).
+const NO_TREE_CHILD: usize = usize::MAX;
+
+/// One verified delta object produced by [`verify_delta_tree`] on a parallel worker.
+#[derive(Debug)]
+pub struct VerifiedDeltaItem {
+  /// Pack order position (`at`).
+  pub at: usize,
+  /// Pack byte offset.
+  pub offset: u64,
+  /// Stored byte length in the pack.
+  pub stored: u64,
+  /// IEEE CRC32 of raw entry bytes `[offset, offset + stored)`.
+  pub crc: u32,
+  /// Resolved object kind (inherited from tree root).
+  pub kind: crate::object_name::Kind,
+  /// Delta chain depth (`root_depth + tree_depth`).
+  pub depth: u64,
+  /// Immediate base object id.
+  pub base_id: ObjectId,
+  /// Immediate base entry byte offset (`None` for thin external repository base).
+  pub base_offset: Option<u64>,
+  /// Verification result (`Err` on delta apply or SHA-1DC collision refusal).
+  pub outcome: Result<VerifiedBody, unpack::Refusal>,
+}
+
+/// Complete verified output of one parallel [`unpack::DeltaTreeTask`] execution.
+#[derive(Debug)]
+pub struct VerifiedDeltaTree {
+  /// Verified delta items in deterministic DFS order (parents before children).
+  pub items: Vec<VerifiedDeltaItem>,
+  /// Worker-deduplicated non-gitlink tree targets from all valid trees in this delta tree.
+  pub trees: ChunkTreeTargets,
+  /// Earliest pack-offset unpack refusal inside this tree, if any.
+  pub first_error: Option<(u64, unpack::Refusal)>,
+}
+
+/// Active ancestor frame on [`verify_delta_tree`]'s explicit iterative DFS stack.
+struct DeltaDfsFrame {
+  base_bytes: Vec<u8>,
+  base_hold: crate::Hold,
+  base_id: ObjectId,
+  base_depth: u64,
+  base_offset: Option<u64>,
+  next_child: usize,
+}
+
+/// Compact CSR child links over `DeltaTreeTask::nodes` built in O(N) without extra per-node `Vec`s.
+struct DeltaChildLinks {
+  root_first: usize,
+  first_child: Vec<usize>,
+  next_sibling: Vec<usize>,
+}
+
+impl DeltaChildLinks {
+  /// Builds child adjacency lists in reverse node order so linked lists iterate children in
+  /// ascending pack order.
+  fn build(nodes: &[unpack::DeltaNode]) -> Self {
+    let len = nodes.len();
+    let mut root_first = NO_TREE_CHILD;
+    let mut first_child = vec![NO_TREE_CHILD; len];
+    let mut next_sibling = vec![NO_TREE_CHILD; len];
+    for (idx, node) in nodes.iter().enumerate().rev() {
+      match node.parent_in_tree {
+        None => {
+          if let Some(slot) = next_sibling.get_mut(idx) {
+            *slot = root_first;
+          }
+          root_first = idx;
+        }
+        Some(parent) => {
+          if let Some(head) = first_child.get_mut(parent) {
+            let prev = *head;
+            *head = idx;
+            if let Some(slot) = next_sibling.get_mut(idx) {
+              *slot = prev;
+            }
+          }
+        }
+      }
+    }
+    Self {
+      root_first,
+      first_child,
+      next_sibling,
+    }
+  }
+}
+
+/// Runs iterative explicit-stack Admission-bounded DFS over one self-contained
+/// [`unpack::DeltaTreeTask`] on a `BulkPool` or remote-shard worker (zero `Arc`, zero locks,
+/// zero recursion, zero hardcoded depth limits — supports Git's full `DEPTH_LIMIT = 4095`).
+///
+/// Linear chains hold at most 1 active ancestor buffer at a time (dropping parent bytes and
+/// releasing their hold immediately before descending into the last child); `Kind::Blob` payloads
+/// are dropped on the worker thread right after SHA-1DC + BLAKE3 hashing while preserving exact
+/// `content_len`.
+pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
+  let mut admission = Admission::new(task.worker_admission);
+  let mut dedup = LocalTargetDedup::new(task.format, task.room);
+  let mut items = Vec::with_capacity(task.nodes.len());
+  let mut first_error: Option<(u64, unpack::Refusal)> = None;
+  let root_at = task.root_offset.unwrap_or(0);
+  let root_bytes = match materialize_delta_root(task.root_bytes, root_at, &mut admission) {
+    Ok(pair) => pair,
+    Err(refusal) => {
+      let err_at = task.nodes.first().map_or(root_at, |n| n.offset);
+      return VerifiedDeltaTree {
+        items,
+        trees: dedup.finish(),
+        first_error: Some((err_at, refusal)),
+      };
+    }
+  };
+  let links = DeltaChildLinks::build(&task.nodes);
+  let mut stack = vec![DeltaDfsFrame {
+    base_bytes: root_bytes.0,
+    base_hold: root_bytes.1,
+    base_id: task.root_id,
+    base_depth: task.root_depth,
+    base_offset: task.root_offset,
+    next_child: links.root_first,
+  }];
+  let ctx = DeltaWorkerCtx {
+    format: task.format,
+    kind: task.root_kind,
+    room: task.room,
+  };
+  while let Some(mut frame) = stack.pop() {
+    let child_idx = frame.next_child;
+    if child_idx == NO_TREE_CHILD {
+      admission.release(frame.base_hold);
+      continue;
+    }
+    frame.next_child = links
+      .next_sibling
+      .get(child_idx)
+      .copied()
+      .unwrap_or(NO_TREE_CHILD);
+    let is_last_child = frame.next_child == NO_TREE_CHILD;
+    let Some(node) = task.nodes.get(child_idx) else {
+      admission.release(frame.base_hold);
+      continue;
+    };
+    let parent_meta = (frame.base_id, frame.base_depth, frame.base_offset);
+    let applied = apply_delta_checked(&frame.base_bytes, node, &mut admission);
+    if is_last_child {
+      admission.release(frame.base_hold);
+      drop(frame.base_bytes);
+    } else {
+      stack.push(frame);
+    }
+    let child_first = links
+      .first_child
+      .get(child_idx)
+      .copied()
+      .unwrap_or(NO_TREE_CHILD);
+    step_verified_delta_child(
+      ctx,
+      (node, parent_meta, child_first),
+      applied,
+      (&mut admission, &mut dedup, &mut stack),
+      (&mut items, &mut first_error),
+    );
+  }
+  VerifiedDeltaTree {
+    items,
+    trees: dedup.finish(),
+    first_error,
+  }
+}
+
+/// Immutable per-tree verification settings passed into [`step_verified_delta_child`].
+#[derive(Clone, Copy)]
+struct DeltaWorkerCtx {
+  format: crate::object_name::ObjectFormat,
+  kind: crate::object_name::Kind,
+  room: u64,
+}
+
+/// Materializes `root_bytes` (raw or worker-inflated zlib) charged against `admission`.
+fn materialize_delta_root(
+  root: unpack::DeltaTreeRootBytes,
+  root_at: u64,
+  admission: &mut Admission,
+) -> Result<(Vec<u8>, crate::Hold), unpack::Refusal> {
+  match root {
+    unpack::DeltaTreeRootBytes::Raw(bytes) => {
+      let hold = admission
+        .hold(crate::to_u64(bytes.len()))
+        .map_err(unpack::Refusal::PastAdmission)?;
+      Ok((bytes, hold))
+    }
+    unpack::DeltaTreeRootBytes::Compressed { zlib, size } => {
+      let hold = admission
+        .hold(crate::to_u64(size))
+        .map_err(unpack::Refusal::PastAdmission)?;
+      match unpack::inflate_compressed_entry(&zlib, size, root_at) {
+        Ok(bytes) => Ok((bytes, hold)),
+        Err(refusal) => {
+          admission.release(hold);
+          Err(refusal)
+        }
+      }
+    }
+  }
+}
+
+/// Applies `node.delta` to `base_bytes`, charging the reconstructed target against `admission`.
+fn apply_delta_checked(
+  base_bytes: &[u8],
+  node: &unpack::DeltaNode,
+  admission: &mut Admission,
+) -> Result<(Vec<u8>, crate::Hold), unpack::Refusal> {
+  let mut scratch = Admission::new(admission.left());
+  let bytes = crate::delta::apply(base_bytes, &node.delta, &mut scratch).map_err(|refusal| {
+    unpack::Refusal::Delta {
+      at: node.offset,
+      refusal,
+    }
+  })?;
+  let charged = admission.left().saturating_sub(scratch.left());
+  let hold = admission
+    .hold(charged)
+    .map_err(unpack::Refusal::PastAdmission)?;
+  Ok((bytes, hold))
+}
+
+/// Verifies one reconstructed delta child (SHA-1DC, BLAKE3, strict `fsck`, fused tree dedup,
+/// `parse_meta`), pushes a child DFS frame when it has descendants, and drops blob bytes
+/// immediately when no children remain.
+fn step_verified_delta_child(
+  ctx: DeltaWorkerCtx,
+  (node, (base_id, base_depth, base_offset), child_first): (
+    &unpack::DeltaNode,
+    (ObjectId, u64, Option<u64>),
+    usize,
+  ),
+  applied: Result<(Vec<u8>, crate::Hold), unpack::Refusal>,
+  (admission, dedup, stack): (
+    &mut Admission,
+    &mut LocalTargetDedup,
+    &mut Vec<DeltaDfsFrame>,
+  ),
+  (items, first_error): (
+    &mut Vec<VerifiedDeltaItem>,
+    &mut Option<(u64, unpack::Refusal)>,
+  ),
+) {
+  let depth = base_depth.saturating_add(1);
+  let (target_bytes, target_hold) = match applied {
+    Ok(pair) => pair,
+    Err(refusal) => {
+      if ctx.kind == crate::object_name::Kind::Tree {
+        dedup.mark_malformed();
+      }
+      *first_error = Some(unpack::pick_earlier_refusal(
+        *first_error,
+        (node.offset, refusal),
+      ));
+      items.push(VerifiedDeltaItem {
+        at: node.at,
+        offset: node.offset,
+        stored: node.stored,
+        crc: node.crc,
+        kind: ctx.kind,
+        depth,
+        base_id,
+        base_offset,
+        outcome: Err(refusal),
+      });
+      return;
+    }
+  };
+  let content_len = crate::to_u64(target_bytes.len());
+  let id = match crate::object_name::name_of(ctx.format, ctx.kind, &target_bytes) {
+    Ok(id) => id,
+    Err(attack) => {
+      admission.release(target_hold);
+      if ctx.kind == crate::object_name::Kind::Tree {
+        dedup.mark_malformed();
+      }
+      let refusal = unpack::Refusal::Collision {
+        at: node.offset,
+        attack,
+      };
+      *first_error = Some(unpack::pick_earlier_refusal(
+        *first_error,
+        (node.offset, refusal),
+      ));
+      items.push(VerifiedDeltaItem {
+        at: node.at,
+        offset: node.offset,
+        stored: node.stored,
+        crc: node.crc,
+        kind: ctx.kind,
+        depth,
+        base_id,
+        base_offset,
+        outcome: Err(refusal),
+      });
+      return;
+    }
+  };
+  let content_id = slates_vcs::ContentId::of(&target_bytes);
+  let mut special = Vec::new();
+  let fsck_refusal = check_verified_object(
+    ctx.kind,
+    &target_bytes,
+    ctx.format,
+    &mut special,
+    Some(dedup),
+  );
+  let meta = crate::store::parse_meta(ctx.format, ctx.kind, &target_bytes, ctx.room);
+  let has_children = child_first != NO_TREE_CHILD;
+  let returned_content = if ctx.kind == crate::object_name::Kind::Blob {
+    if has_children {
+      stack.push(DeltaDfsFrame {
+        base_bytes: target_bytes,
+        base_hold: target_hold,
+        base_id: id,
+        base_depth: depth,
+        base_offset: Some(node.offset),
+        next_child: child_first,
+      });
+    } else {
+      admission.release(target_hold);
+    }
+    Vec::new()
+  } else if has_children {
+    let cloned = target_bytes.clone();
+    stack.push(DeltaDfsFrame {
+      base_bytes: target_bytes,
+      base_hold: target_hold,
+      base_id: id,
+      base_depth: depth,
+      base_offset: Some(node.offset),
+      next_child: child_first,
+    });
+    cloned
+  } else {
+    admission.release(target_hold);
+    target_bytes
+  };
+  items.push(VerifiedDeltaItem {
+    at: node.at,
+    offset: node.offset,
+    stored: node.stored,
+    crc: node.crc,
+    kind: ctx.kind,
+    depth,
+    base_id,
+    base_offset,
+    outcome: Ok(VerifiedBody {
+      id,
+      content_id,
+      content_len,
+      content: returned_content,
+      fsck_refusal,
+      special,
+      meta,
+    }),
+  });
 }
 
 /// What a session reads or does next.
@@ -269,6 +685,9 @@ pub struct Session<'s, H> {
   /// The first object of the pack git's checks refuse, found as each object was kept (A-719 part 3:
   /// its bytes in hand, so the checks after the pack read none of them again for this).
   refused: Option<(ObjectId, crate::objects::FsckId)>,
+  /// Pack byte offset of `refused` so parallel delta-tree settlement preserves exact minimum-offset
+  /// deterministic `fsck` refusal precedence.
+  refused_at: Option<u64>,
   /// Any `.gitmodules` and `.gitattributes` entries referenced by pushed trees, checked once the pack
   /// is unpacked.
   special: Vec<super::fsck::SpecialBlob>,
@@ -292,6 +711,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       state: State::Request(RequestReader::new(advertised)),
       held: Held::default(),
       refused: None,
+      refused_at: None,
       special: Vec::new(),
       tree_edges: TreeEdgeSet::default(),
       walk_counters: WalkCounters::default(),
@@ -353,6 +773,208 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   /// The repository's hash format advertised by this session.
   pub fn format(&self) -> crate::object_name::ObjectFormat {
     self.advertised.format
+  }
+
+  /// Parses only the receive-pack pkt-line request on the owner shard so raw pack bytes can stream
+  /// directly into a dedicated parked `BulkPool` inflate helper (or inline `RawPackReader`, R8).
+  pub fn input_request_only<S: Keep + Repository>(
+    &mut self,
+    bytes: &[u8],
+    site: &mut S,
+    admission: &mut Admission,
+  ) -> Result<RequestInput, Refusal> {
+    let outcome = self.take_request_only(bytes, site, admission);
+    if outcome.is_err() {
+      self.tree_edges.release(admission);
+      self.state = State::Done;
+    }
+    outcome
+  }
+
+  /// Inner body of [`Session::input_request_only`] before a refusal ends the session.
+  fn take_request_only<S: Keep + Repository>(
+    &mut self,
+    bytes: &[u8],
+    site: &mut S,
+    admission: &mut Admission,
+  ) -> Result<RequestInput, Refusal> {
+    if matches!(self.state, State::Pack { .. }) {
+      return Ok(RequestInput::PackBegun { pack_start: 0 });
+    }
+    let State::Request(reader) = &mut self.state else {
+      return Ok(RequestInput::More);
+    };
+    let took = reader.read(bytes, admission)?;
+    if !reader.is_whole() {
+      return Ok(RequestInput::More);
+    }
+    let State::Request(reader) = core::mem::replace(&mut self.state, State::Done) else {
+      return Ok(RequestInput::More);
+    };
+    let request = reader.request()?;
+    if !request.wants_pack() {
+      let checked = check(request, None, (&*site, &*site), &self.hidden, admission)?;
+      self.state = State::Checked(checked);
+      return Ok(RequestInput::Ready);
+    }
+    let reader = unpack::Reader::new(self.advertised.format, &NO_INDEX);
+    self.state = State::Pack { request, reader };
+    Ok(RequestInput::PackBegun { pack_start: took })
+  }
+
+  /// Charges and counts `len` incoming pack bytes arriving after the request flush.
+  pub fn note_pack_bytes(&mut self, len: usize, admission: &mut Admission) -> Result<(), Refusal> {
+    let bytes = crate::to_u64(len);
+    if let Err(past) = admission.charge(bytes) {
+      self.tree_edges.release(admission);
+      self.state = State::Done;
+      return Err(Refusal::PastAdmission(past));
+    }
+    self.pack_len = self.pack_len.saturating_add(bytes);
+    Ok(())
+  }
+
+  /// Records the pack header's declared object count from [`unpack::RawPackReader`].
+  pub fn begin_raw_pack(
+    &mut self,
+    objects: u32,
+    admission: &mut Admission,
+  ) -> Result<(), unpack::Refusal> {
+    let State::Pack { reader, .. } = &mut self.state else {
+      return Ok(());
+    };
+    reader.begin_raw(objects, admission)
+  }
+
+  /// Ingests one raw entry from [`unpack::RawPackReader`] in pack order.
+  pub fn ingest_raw_entry(
+    &mut self,
+    entry: unpack::RawEntry,
+    admission: &mut Admission,
+  ) -> Result<Option<unpack::Unverified>, unpack::Refusal> {
+    let State::Pack { reader, .. } = &mut self.state else {
+      return Ok(None);
+    };
+    reader.ingest_raw_entry(entry, admission)
+  }
+
+  /// Records the verified pack trailer checksum from [`unpack::RawPackReader`].
+  pub fn complete_raw_trailer(&mut self, checksum: ObjectId, at: u64) {
+    if let State::Pack { reader, .. } = &mut self.state {
+      reader.complete_raw_trailer(checksum, at);
+    }
+  }
+
+  /// Whether the active pack reader still holds unresolved `State::Waiting` deltas.
+  pub fn has_waiting_deltas(&self) -> bool {
+    match &self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => reader.has_waiting_deltas(),
+      _ => false,
+    }
+  }
+
+  /// Releases all admission holds held by waiting deltas on teardown or fatal error.
+  pub fn release_waiting_holds(&mut self, admission: &mut Admission) {
+    if let State::Pack { reader, .. } | State::Resolving { reader, .. } = &mut self.state {
+      reader.release_waiting_holds(admission);
+    }
+  }
+
+  /// Deterministic refusal for the earliest remaining waiting delta (`DeltaBaseMissing` / `Cycle`).
+  pub fn first_unresolved_refusal(&self) -> Option<unpack::Refusal> {
+    match &self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => {
+        reader.first_unresolved_refusal()
+      }
+      _ => None,
+    }
+  }
+
+  /// Returns `(kind, id, depth, offset)` for resolved entry `at`, if settled.
+  pub fn entry_resolved(
+    &self,
+    at: usize,
+  ) -> Option<(crate::object_name::Kind, ObjectId, u64, u64)> {
+    match &self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => reader.entry_resolved(at),
+      _ => None,
+    }
+  }
+
+  /// Pass 2A: extracts all waiting `OFS_DELTA` trees rooted at resolved entries.
+  pub fn extract_ofs_delta_forest(
+    &mut self,
+  ) -> Result<Vec<unpack::ExtractedDeltaTree>, (u64, unpack::Refusal)> {
+    match &mut self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => {
+        reader.extract_ofs_delta_forest()
+      }
+      _ => Ok(Vec::new()),
+    }
+  }
+
+  /// Pass 2B (in-pack): extracts all waiting `REF_DELTA` trees (and their `OFS_DELTA` descendants)
+  /// rooted at resolved in-pack entries.
+  pub fn extract_ref_delta_forest(
+    &mut self,
+  ) -> Result<Vec<unpack::ExtractedDeltaTree>, (u64, unpack::Refusal)> {
+    match &mut self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => {
+        reader.extract_ref_delta_forest()
+      }
+      _ => Ok(Vec::new()),
+    }
+  }
+
+  /// Pass 2B (thin pack): extracts waiting `REF_DELTA` trees (and their `OFS_DELTA` descendants)
+  /// whose bases are held outside the pack by `repository`.
+  pub fn extract_outside_delta_forest<R: Repository + ?Sized>(
+    &mut self,
+    repository: &R,
+    admission: &mut Admission,
+    stopped: &mut crate::away::WaitOnce<(usize, u64)>,
+  ) -> Result<unpack::OutsideExtract, (u64, unpack::Refusal)> {
+    let reader = match &mut self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => reader,
+      _ => return Ok(unpack::OutsideExtract::None),
+    };
+    let outside = RepoOutside(repository);
+    reader.extract_outside_delta_forest(&outside, admission, stopped)
+  }
+
+  /// Settles one parallel [`VerifiedDeltaTree`] into the active reader, session `fsck` state
+  /// (maintaining strict minimum-offset refusal precedence), and bounded [`TreeEdgeSet`].
+  pub fn settle_delta_tree<R: Repository + ?Sized>(
+    &mut self,
+    tree: VerifiedDeltaTree,
+    repository: &R,
+    admission: &mut Admission,
+  ) -> (Vec<SettledObject>, Option<(u64, unpack::Refusal)>) {
+    let active = matches!(self.state, State::Pack { .. } | State::Resolving { .. });
+    let reader = match &mut self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => reader,
+      _ => return (Vec::new(), tree.first_error),
+    };
+    let mut settled = Vec::with_capacity(tree.items.len());
+    let mut first_error = tree.first_error;
+    for item in tree.items {
+      match settle_one_delta_item(
+        reader,
+        repository,
+        (&mut self.refused, &mut self.refused_at, &mut self.special),
+        item,
+        admission,
+      ) {
+        Ok(object) => settled.push(object),
+        Err(err) => first_error = Some(unpack::pick_earlier_refusal(first_error, err)),
+      }
+    }
+    if active && first_error.is_none() && self.refused.is_none() {
+      self.tree_edges.merge_chunk(tree.trees, admission);
+    } else {
+      self.tree_edges.invalidate(admission);
+    }
+    (settled, first_error)
   }
 
   /// [`Session::input_into`] in deferred-naming mode: unpacks entries into `batch` without running
@@ -484,7 +1106,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       match settle_one_verified(
         reader,
         repository,
-        (&mut self.refused, &mut self.special),
+        (&mut self.refused, &mut self.refused_at, &mut self.special),
         item,
         admission,
       ) {
@@ -952,14 +1574,30 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
   }
 }
 
+/// Updates `(refused, refused_at)` with `(offset, id, finding)` strictly when `offset` is earlier
+/// than any previously recorded `fsck` refusal (deterministic minimum-offset precedence).
+fn record_fsck_at(
+  refused: &mut Option<(ObjectId, crate::objects::FsckId)>,
+  refused_at: &mut Option<u64>,
+  offset: u64,
+  id: ObjectId,
+  finding: crate::objects::FsckId,
+) {
+  if refused_at.is_none_or(|prev| offset < prev) {
+    *refused = Some((id, finding));
+    *refused_at = Some(offset);
+  }
+}
+
 /// Settles one worker-verified object into `reader` and the session's `fsck` state, releasing
 /// `item.hold` and returning the typed [`unpack::Refusal`] if verification failed or
 /// [`unpack::Reader::settle_named`] refused settlement.
 fn settle_one_verified<R: Repository + ?Sized>(
   reader: &mut unpack::Reader<'static, NoIndex>,
   repository: &R,
-  (refused, special): (
+  (refused, refused_at, special): (
     &mut Option<(ObjectId, crate::objects::FsckId)>,
+    &mut Option<u64>,
     &mut Vec<super::fsck::SpecialBlob>,
   ),
   item: VerifiedObject,
@@ -979,25 +1617,23 @@ fn settle_one_verified<R: Repository + ?Sized>(
       return Err(refusal);
     }
   };
-  if refused.is_none()
-    && item.kind != crate::object_name::Kind::Blob
+  if item.kind != crate::object_name::Kind::Blob
     && (body.fsck_refusal.is_some() || !body.special.is_empty())
     && !repository.holds(&body.id)
   {
     if let Some(finding) = body.fsck_refusal {
-      *refused = Some((body.id, finding));
-    } else {
+      record_fsck_at(refused, refused_at, item.offset, body.id, finding);
+    } else if refused.is_none() {
       special.extend(body.special);
     }
   }
-  let len = crate::to_u64(body.content.len());
   Ok(SettledObject {
     placed: crate::store::PrecomputedPlaced {
       offset: item.offset,
       kind: item.kind,
       id: body.id,
       identity: body.content_id,
-      len,
+      len: body.content_len,
       depth: item.depth,
       raw_len: item.stored,
       crc: item.crc,
@@ -1008,6 +1644,71 @@ fn settle_one_verified<R: Repository + ?Sized>(
     content: body.content,
     hold: item.hold,
   })
+}
+
+/// Settles one parallel [`VerifiedDeltaItem`] into `reader` and session `fsck` state.
+fn settle_one_delta_item<R: Repository + ?Sized>(
+  reader: &mut unpack::Reader<'static, NoIndex>,
+  repository: &R,
+  (refused, refused_at, special): (
+    &mut Option<(ObjectId, crate::objects::FsckId)>,
+    &mut Option<u64>,
+    &mut Vec<super::fsck::SpecialBlob>,
+  ),
+  item: VerifiedDeltaItem,
+  admission: &mut Admission,
+) -> Result<SettledObject, (u64, unpack::Refusal)> {
+  let body = item.outcome.map_err(|r| (item.offset, r))?;
+  let chain = unpack::Chain {
+    base: item.base_id,
+    depth: item.depth,
+  };
+  reader
+    .settle_delta_node(item.at, item.kind, body.id, chain)
+    .map_err(|r| (item.offset, r))?;
+  if item.kind != crate::object_name::Kind::Blob
+    && (body.fsck_refusal.is_some() || !body.special.is_empty())
+    && !repository.holds(&body.id)
+  {
+    if let Some(finding) = body.fsck_refusal {
+      record_fsck_at(refused, refused_at, item.offset, body.id, finding);
+    } else if refused.is_none() {
+      special.extend(body.special);
+    }
+  }
+  let hold = admission
+    .hold(0)
+    .map_err(|past| (item.offset, unpack::Refusal::PastAdmission(past)))?;
+  Ok(SettledObject {
+    placed: crate::store::PrecomputedPlaced {
+      offset: item.offset,
+      kind: item.kind,
+      id: body.id,
+      identity: body.content_id,
+      len: body.content_len,
+      depth: item.depth,
+      raw_len: item.stored,
+      crc: item.crc,
+      base: Some(item.base_id),
+      base_offset: item.base_offset,
+      meta: body.meta,
+    },
+    content: body.content,
+    hold,
+  })
+}
+
+/// Thin adapter viewing a [`Repository`] as an [`unpack::Outside`] source for thin-pack extraction.
+struct RepoOutside<'r, R: ?Sized>(&'r R);
+
+impl<R: Repository + ?Sized> unpack::Outside for RepoOutside<'_, R> {
+  fn object(&self, id: &ObjectId) -> Option<(crate::object_name::Kind, &[u8])> {
+    self.0.object(id)
+  }
+
+  fn away(&self) -> Option<u64> {
+    self.0.away()
+  }
 }
 
 /// The caller's site as the session reads a pack into it, every object checked as git checks a push

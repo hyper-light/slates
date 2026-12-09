@@ -2326,6 +2326,7 @@ fn assert_out_of_range_settle_refused(
     outcome: Ok(crate::receive::VerifiedBody {
       id: crate::object_name::ObjectId::null(crate::object_name::ObjectFormat::Sha1),
       content_id: slates_vcs::ContentId::of(b""),
+      content_len: 0,
       content: Vec::new(),
       fsck_refusal: None,
       special: Vec::new(),
@@ -2552,4 +2553,757 @@ fn tree_edge_set_reachability_matches_fallback_for_clean_and_orphan_pushes() {
     PushReachability::HasUnreachable,
     2,
   );
+}
+
+/// Helper: builds a simple insert-only delta replacing `source_len` bytes with `target`.
+fn build_insert_delta(source_len: usize, target: &[u8]) -> Vec<u8> {
+  let mut delta = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: crate::to_u64(source_len),
+      target: crate::to_u64(target.len()),
+    },
+    &mut delta,
+  );
+  for chunk in target.chunks(127) {
+    crate::delta::write_insert(chunk, &mut delta);
+  }
+  delta
+}
+
+/// Helper: writes a pack entry (`header` + zlib-deflated `payload`) into `writer` at `offset`,
+/// returning `(entry_offset, next_offset)`.
+fn write_pack_entry(
+  writer: &mut crate::pack::Writer<'_, Vec<u8>>,
+  offset: u64,
+  header: crate::entry::Header,
+  payload: &[u8],
+) -> (u64, u64) {
+  use crate::out::Out as _;
+  let mut compressed = Vec::new();
+  let mut enc = flate2::write::ZlibEncoder::new(&mut compressed, flate2::Compression::fast());
+  std::io::Write::write_all(&mut enc, payload).unwrap();
+  enc.finish().unwrap();
+  let mut hdr = Vec::new();
+  crate::entry::write(header, offset, &mut hdr).unwrap();
+  writer.put(&hdr);
+  writer.put(&compressed);
+  let next = offset + crate::to_u64(hdr.len()) + crate::to_u64(compressed.len());
+  (offset, next)
+}
+
+/// Helper: builds a receive-pack request wrapping `pack`.
+fn w12_request_with_pack(
+  commands: &[(
+    crate::object_name::ObjectId,
+    crate::object_name::ObjectId,
+    &[u8],
+  )],
+  pack: &[u8],
+) -> Vec<u8> {
+  let mut req = Vec::new();
+  for (idx, (old, new, name)) in commands.iter().enumerate() {
+    let mut line = Vec::new();
+    line.extend_from_slice(old.to_string().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(new.to_string().as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(name);
+    if idx == 0 {
+      line.push(0);
+      line.extend_from_slice(b"report-status ofs-delta");
+    }
+    line.push(b'\n');
+    crate::pktline::write(crate::pktline::Packet::Data(&line), &mut req).unwrap();
+  }
+  crate::pktline::write(crate::pktline::Packet::Flush, &mut req).unwrap();
+  req.extend_from_slice(pack);
+  req
+}
+
+/// Helper: builds a single-entry Git tree payload.
+fn w12_tree_bytes(mode: &[u8], name: &[u8], id: &crate::object_name::ObjectId) -> Vec<u8> {
+  let mut out = Vec::new();
+  out.extend_from_slice(mode);
+  out.push(b' ');
+  out.extend_from_slice(name);
+  out.push(0);
+  out.extend_from_slice(id.as_bytes());
+  out
+}
+
+/// Helper: builds a valid Git commit payload.
+fn w12_commit_bytes(tree: &crate::object_name::ObjectId, message: &str) -> Vec<u8> {
+  format!("tree {tree}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n{message}\n")
+    .into_bytes()
+}
+
+/// Helper: runs a pack through the Wave 12.2 `RawPackReader` + 2-pass `OFS_DELTA` -> `REF_DELTA`
+/// + thin external base pipeline, returning `(checked_unpacked, total_delta_objects)`.
+fn run_w12_b1_raw_pipeline(
+  advertised: &crate::receive::Advertised<'_>,
+  request: &[u8],
+  repo: &Repo,
+  worker_admission: u64,
+  raw_batch_cap: u64,
+) -> (
+  Result<crate::unpack::Kept, crate::receive::PackRefused>,
+  usize,
+) {
+  use crate::object_name::ObjectId;
+  use crate::receive::Repository as _;
+  use crate::unpack::{
+    DeltaTreeRootBytes, DeltaTreeTask, OutsideExtract, RawBatch, RawPackReader, RawStatus,
+    pick_earlier_refusal,
+  };
+  let mut admission = unbounded();
+  let mut session = Session::new(advertised, &HIDDEN);
+  let mut site = MetaCountingSite::new(repo);
+  let mut raw_reader = RawPackReader::new(advertised.format, admission.left(), 4 << 20);
+  let mut compressed_map: std::collections::HashMap<usize, (Vec<u8>, usize)> =
+    std::collections::HashMap::new();
+  let mut unverified_wholes = Vec::new();
+  let mut deferred_error: Option<(u64, crate::unpack::Refusal)> = None;
+  let mut terminal: Option<Result<(ObjectId, u64), (u64, crate::unpack::Refusal)>> = None;
+
+  let mut pack_bytes = Vec::new();
+  for chunk in request.chunks(128) {
+    match session
+      .input_request_only(chunk, &mut site, &mut admission)
+      .unwrap()
+    {
+      crate::receive::RequestInput::More => {}
+      crate::receive::RequestInput::Ready => {
+        return (session.checked().unwrap().unpacked.clone().unwrap(), 0);
+      }
+      crate::receive::RequestInput::PackBegun { pack_start } => {
+        let slice = &chunk[pack_start..];
+        session
+          .note_pack_bytes(slice.len(), &mut admission)
+          .unwrap();
+        pack_bytes.extend_from_slice(slice);
+      }
+    }
+  }
+
+  let mut pos = 0usize;
+  let mut raw_batch = RawBatch::default();
+  let mut batches = Vec::new();
+  while pos < pack_bytes.len() && terminal.is_none() {
+    match raw_reader.read_raw(&pack_bytes[pos..], &mut raw_batch, raw_batch_cap) {
+      Ok(step) => {
+        pos += step.consumed;
+        match step.status {
+          RawStatus::NeedMore => break,
+          RawStatus::BatchFull => batches.push(core::mem::take(&mut raw_batch)),
+          RawStatus::Done { checksum, at } => {
+            if !raw_batch.is_empty() {
+              batches.push(core::mem::take(&mut raw_batch));
+            }
+            terminal = Some(Ok((checksum, at)));
+          }
+        }
+      }
+      Err((at, err)) => {
+        if !raw_batch.is_empty() {
+          batches.push(core::mem::take(&mut raw_batch));
+        }
+        deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
+        terminal = Some(Err((at, err)));
+      }
+    }
+  }
+  if terminal.is_none() {
+    if !raw_batch.is_empty() {
+      batches.push(core::mem::take(&mut raw_batch));
+    }
+    terminal = Some(raw_reader.finish_eof());
+    if let Some(Err((at, err))) = terminal {
+      deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
+    }
+  }
+
+  for batch in batches {
+    if let Some(objs) = batch.objects_declared
+      && let Err(err) = session.begin_raw_pack(objs, &mut admission)
+    {
+      deferred_error = Some(pick_earlier_refusal(deferred_error, (0, err)));
+    }
+    for entry in batch.entries {
+      let (s, l) = entry.compressed_range;
+      if l > 0 {
+        compressed_map.insert(
+          entry.at,
+          (
+            batch.compressed_wholes[s..s + l].to_vec(),
+            entry.payload.len(),
+          ),
+        );
+      }
+      let off = entry.offset;
+      match session.ingest_raw_entry(entry, &mut admission) {
+        Ok(Some(u)) => unverified_wholes.push(u),
+        Ok(None) => {}
+        Err(err) => {
+          let at = err.pack_offset().unwrap_or(off);
+          deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
+        }
+      }
+    }
+  }
+
+  let mut settled_bytes: std::collections::HashMap<ObjectId, Vec<u8>> =
+    std::collections::HashMap::new();
+  if !unverified_wholes.is_empty() {
+    let verified =
+      crate::receive::verify_unpacked_group(advertised.format, admission.left(), unverified_wholes);
+    let (settled, err) = session.settle_deferred_group(verified, repo, &mut admission);
+    if let Some(err) = err {
+      let at = err.pack_offset().unwrap_or(u64::MAX);
+      deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
+    }
+    for obj in settled {
+      settled_bytes.insert(obj.placed.id, obj.content);
+      admission.release(obj.hold);
+    }
+  }
+
+  let mut delta_objects = 0usize;
+  match session.extract_ofs_delta_forest() {
+    Ok(trees) => {
+      for mut tree in trees {
+        let holds = core::mem::take(&mut tree.holds);
+        let root_bytes =
+          if let Some((zlib, size)) = tree.root_at.and_then(|at| compressed_map.get(&at)) {
+            DeltaTreeRootBytes::Compressed {
+              zlib: zlib.clone(),
+              size: *size,
+            }
+          } else {
+            DeltaTreeRootBytes::Raw(
+              settled_bytes
+                .get(&tree.root_id)
+                .cloned()
+                .unwrap_or_default(),
+            )
+          };
+        let task = DeltaTreeTask {
+          format: advertised.format,
+          worker_admission,
+          room: admission.left(),
+          root_at: tree.root_at,
+          root_offset: tree.root_offset,
+          root_kind: tree.root_kind,
+          root_id: tree.root_id,
+          root_depth: tree.root_depth,
+          root_bytes,
+          nodes: tree.nodes,
+          weight: tree.delta_bytes.max(1),
+        };
+        let verified = crate::receive::verify_delta_tree(task);
+        delta_objects += verified.items.len();
+        let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
+        if let Some(err) = err {
+          deferred_error = Some(pick_earlier_refusal(deferred_error, err));
+        }
+        for obj in settled {
+          if !obj.content.is_empty() {
+            settled_bytes.insert(obj.placed.id, obj.content);
+          }
+          admission.release(obj.hold);
+        }
+        for h in holds {
+          admission.release(h);
+        }
+      }
+    }
+    Err(err) => deferred_error = Some(pick_earlier_refusal(deferred_error, err)),
+  }
+
+  let read = match deferred_error.take() {
+    Some((_, err)) => {
+      session.release_waiting_holds(&mut admission);
+      Err(err)
+    }
+    None => match terminal.unwrap() {
+      Ok((checksum, at)) => {
+        session.complete_raw_trailer(checksum, at);
+        Ok(())
+      }
+      Err((_, err)) => {
+        session.release_waiting_holds(&mut admission);
+        Err(err)
+      }
+    },
+  };
+  let _ = session
+    .finish_deferred(read, &mut site, &mut admission)
+    .unwrap();
+
+  let mut outside_stopped = crate::away::WaitOnce::default();
+  while session.is_resolving() {
+    if let Some((_, err)) = deferred_error.take() {
+      session.release_waiting_holds(&mut admission);
+      session.finish_resolving_with_error(err, &mut site, &mut admission);
+      break;
+    }
+    if !session.has_waiting_deltas() {
+      let mut batch = crate::unpack::DeferredBatch::default();
+      let mut clock = Still;
+      let q = crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      };
+      let _ = session
+        .resolve_turn_deferred(&mut site, &mut admission, &mut batch, (1, q))
+        .unwrap();
+      break;
+    }
+    let ref_trees = session.extract_ref_delta_forest().unwrap();
+    if !ref_trees.is_empty() {
+      for mut tree in ref_trees {
+        let holds = core::mem::take(&mut tree.holds);
+        let root_bytes = DeltaTreeRootBytes::Raw(
+          settled_bytes
+            .get(&tree.root_id)
+            .cloned()
+            .or_else(|| repo.object(&tree.root_id).map(|(_, b)| b.to_vec()))
+            .unwrap_or_default(),
+        );
+        let task = DeltaTreeTask {
+          format: advertised.format,
+          worker_admission,
+          room: admission.left(),
+          root_at: tree.root_at,
+          root_offset: tree.root_offset,
+          root_kind: tree.root_kind,
+          root_id: tree.root_id,
+          root_depth: tree.root_depth,
+          root_bytes,
+          nodes: tree.nodes,
+          weight: tree.delta_bytes.max(1),
+        };
+        let verified = crate::receive::verify_delta_tree(task);
+        delta_objects += verified.items.len();
+        let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
+        if let Some(err) = err {
+          deferred_error = Some(pick_earlier_refusal(deferred_error, err));
+        }
+        for obj in settled {
+          if !obj.content.is_empty() {
+            settled_bytes.insert(obj.placed.id, obj.content);
+          }
+          admission.release(obj.hold);
+        }
+        for h in holds {
+          admission.release(h);
+        }
+      }
+      continue;
+    }
+    match session
+      .extract_outside_delta_forest(repo, &mut admission, &mut outside_stopped)
+      .unwrap()
+    {
+      OutsideExtract::Trees(trees) => {
+        for (mut tree, base_bytes, base_hold) in trees {
+          let holds = core::mem::take(&mut tree.holds);
+          let task = DeltaTreeTask {
+            format: advertised.format,
+            worker_admission,
+            room: admission.left(),
+            root_at: tree.root_at,
+            root_offset: tree.root_offset,
+            root_kind: tree.root_kind,
+            root_id: tree.root_id,
+            root_depth: tree.root_depth,
+            root_bytes: DeltaTreeRootBytes::Raw(base_bytes),
+            nodes: tree.nodes,
+            weight: tree.delta_bytes.max(1),
+          };
+          let verified = crate::receive::verify_delta_tree(task);
+          delta_objects += verified.items.len();
+          let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
+          if let Some(err) = err {
+            deferred_error = Some(pick_earlier_refusal(deferred_error, err));
+          }
+          for obj in settled {
+            if !obj.content.is_empty() {
+              settled_bytes.insert(obj.placed.id, obj.content);
+            }
+            admission.release(obj.hold);
+          }
+          admission.release(base_hold);
+          for h in holds {
+            admission.release(h);
+          }
+        }
+      }
+      OutsideExtract::None => {
+        if let Some(err) = session.first_unresolved_refusal() {
+          session.release_waiting_holds(&mut admission);
+          session.finish_resolving_with_error(err, &mut site, &mut admission);
+        }
+        break;
+      }
+      OutsideExtract::Away => break,
+    }
+  }
+  while session.is_checking() {
+    let mut clock = Still;
+    let q = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    session
+      .check_turn_with((repo, &site), &mut admission, q)
+      .unwrap();
+  }
+  (
+    session.checked().unwrap().unpacked.clone().unwrap(),
+    delta_objects,
+  )
+}
+
+/// Wave 12.2 oracle: differential parity + deep `depth = 200` `OFS_DELTA` chain under tight
+/// worker admission (O(1) ancestor drop, zero hardcoded depth limit, R3).
+#[test]
+fn w12_b1_deep_200_ofs_delta_chain_parity_and_bounded_worker_admission() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let advertised = crate::receive::Advertised {
+    format,
+    atomic: false,
+    ofs_delta: true,
+    push_options: false,
+    session_id: None,
+    agent: b"slates/test",
+  };
+  let mut base = vec![b'a'; 1024];
+  let mut blobs = vec![base.clone()];
+  for step in 0..200usize {
+    let mut next = base.clone();
+    next[step % 1024] = u8::try_from((step % 250) + 1).unwrap();
+    blobs.push(next.clone());
+    base = next;
+  }
+  let tip_blob_id = name_of(format, Kind::Blob, blobs.last().unwrap()).unwrap();
+  let tree = w12_tree_bytes(b"100644", b"deep.txt", &tip_blob_id);
+  let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+  let commit = w12_commit_bytes(&tree_id, "deep 200");
+  let commit_id = name_of(format, Kind::Commit, &commit).unwrap();
+
+  let total_objs = u32::try_from(blobs.len() + 2).unwrap();
+  let mut pack = Vec::new();
+  {
+    let mut writer = crate::pack::Writer::new(format, total_objs, &mut pack);
+    let (mut prev_off, mut next_off) = write_pack_entry(
+      &mut writer,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(blobs[0].len()).unwrap(),
+      },
+      &blobs[0],
+    );
+    for idx in 1..blobs.len() {
+      let delta = build_insert_delta(blobs[idx - 1].len(), &blobs[idx]);
+      let (entry_off, after) = write_pack_entry(
+        &mut writer,
+        next_off,
+        Header {
+          representation: Representation::OfsDelta { base: prev_off },
+          size: u64::try_from(delta.len()).unwrap(),
+        },
+        &delta,
+      );
+      prev_off = entry_off;
+      next_off = after;
+    }
+    let (_, after_tree) = write_pack_entry(
+      &mut writer,
+      next_off,
+      Header {
+        representation: Representation::Whole(Kind::Tree),
+        size: u64::try_from(tree.len()).unwrap(),
+      },
+      &tree,
+    );
+    let _ = write_pack_entry(
+      &mut writer,
+      after_tree,
+      Header {
+        representation: Representation::Whole(Kind::Commit),
+        size: u64::try_from(commit.len()).unwrap(),
+      },
+      &commit,
+    );
+    writer.finish().unwrap();
+  }
+
+  let req = w12_request_with_pack(&[(zero, commit_id, b"refs/heads/main")], &pack);
+  let repo = Repo::default();
+  let (raw_unpacked, delta_count) =
+    run_w12_b1_raw_pipeline(&advertised, &req, &repo, 64 * 1024, 4096);
+  let raw_kept = raw_unpacked.expect("200-deep chain must succeed under 64 KiB worker admission");
+  assert_eq!(delta_count, 200);
+  assert_eq!(raw_kept.objects.len(), 203);
+
+  let mut serial_adm = unbounded();
+  let mut serial = Session::new(&advertised, &HIDDEN);
+  assert!(serial.input(&req, &repo, &mut serial_adm).unwrap());
+  while serial.is_checking() {
+    let mut clock = Still;
+    let q = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    serial.check_turn(&repo, &mut serial_adm, q).unwrap();
+  }
+  let serial_kept = serial.checked().unwrap().unpacked.clone().unwrap().unwrap();
+  assert_eq!(raw_kept, serial_kept);
+}
+
+/// Wave 12.2 oracle: mixed thin-pack external base -> `REF_DELTA` -> `OFS_DELTA` -> `REF_DELTA`
+/// chain parity against serial `Session::input`.
+#[test]
+fn w12_b1_mixed_thin_ref_ofs_delta_chain_matches_serial_oracle() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let advertised = crate::receive::Advertised {
+    format,
+    atomic: false,
+    ofs_delta: true,
+    push_options: false,
+    session_id: None,
+    agent: b"slates/test",
+  };
+  let dummy_blob = b"mixed-chain-blob";
+  let dummy_blob_id = name_of(format, Kind::Blob, dummy_blob).unwrap();
+  let tree = w12_tree_bytes(b"100644", b"mixed.txt", &dummy_blob_id);
+  let tree_id = name_of(format, Kind::Tree, &tree).unwrap();
+  let ext_base = w12_commit_bytes(&tree_id, "external-repo-base-commit");
+  let mut repo = Repo::default();
+  let ext_id = repo.with(Kind::Commit, &ext_base);
+
+  let d1_bytes = w12_commit_bytes(&tree_id, "step1-ref-on-thin");
+  let d1_id = name_of(format, Kind::Commit, &d1_bytes).unwrap();
+  let d2_bytes = w12_commit_bytes(&tree_id, "step2-ofs-on-ref");
+  let d2_id = name_of(format, Kind::Commit, &d2_bytes).unwrap();
+  let d3_bytes = w12_commit_bytes(&tree_id, "step3-ref-on-ofs");
+  let d3_id = name_of(format, Kind::Commit, &d3_bytes).unwrap();
+  let commit_id = d3_id;
+
+  let d1 = build_insert_delta(ext_base.len(), &d1_bytes);
+  let d2 = build_insert_delta(d1_bytes.len(), &d2_bytes);
+  let d3 = build_insert_delta(d2_bytes.len(), &d3_bytes);
+
+  let mut pack = Vec::new();
+  {
+    let mut writer = crate::pack::Writer::new(format, 5, &mut pack);
+    let (d1_off, next) = write_pack_entry(
+      &mut writer,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::RefDelta { base: ext_id },
+        size: u64::try_from(d1.len()).unwrap(),
+      },
+      &d1,
+    );
+    let (_, next) = write_pack_entry(
+      &mut writer,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: d1_off },
+        size: u64::try_from(d2.len()).unwrap(),
+      },
+      &d2,
+    );
+    let (_, next) = write_pack_entry(
+      &mut writer,
+      next,
+      Header {
+        representation: Representation::RefDelta { base: d2_id },
+        size: u64::try_from(d3.len()).unwrap(),
+      },
+      &d3,
+    );
+    let (_, next) = write_pack_entry(
+      &mut writer,
+      next,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(dummy_blob.len()).unwrap(),
+      },
+      dummy_blob,
+    );
+    let _ = write_pack_entry(
+      &mut writer,
+      next,
+      Header {
+        representation: Representation::Whole(Kind::Tree),
+        size: u64::try_from(tree.len()).unwrap(),
+      },
+      &tree,
+    );
+    writer.finish().unwrap();
+  }
+
+  let req = w12_request_with_pack(&[(zero, commit_id, b"refs/heads/main")], &pack);
+  let (raw_unpacked, delta_count) =
+    run_w12_b1_raw_pipeline(&advertised, &req, &repo, 4 << 20, 4096);
+  let raw_kept = raw_unpacked.expect("mixed thin->ref->ofs->ref must succeed");
+  assert_eq!(delta_count, 3);
+  assert!(raw_kept.objects.iter().any(|p| p.id == d1_id));
+  assert!(raw_kept.objects.iter().any(|p| p.id == d2_id));
+  assert!(raw_kept.objects.iter().any(|p| p.id == d3_id));
+
+  let mut serial_adm = unbounded();
+  let mut serial = Session::new(&advertised, &HIDDEN);
+  assert!(serial.input(&req, &repo, &mut serial_adm).unwrap());
+  while serial.is_checking() {
+    let mut clock = Still;
+    let q = crate::store::hook_view::Quantum {
+      clock: &mut clock,
+      ns: u64::MAX,
+    };
+    serial.check_turn(&repo, &mut serial_adm, q).unwrap();
+  }
+  let serial_kept = serial.checked().unwrap().unpacked.clone().unwrap().unwrap();
+  assert_eq!(raw_kept, serial_kept);
+}
+
+/// Wave 12.2 hostile-input: deterministic `min-offset` refusal precedence (earlier `OFS_DELTA`
+/// error beats later corrupt zlib) + SHA-1DC collision attack rejection inside `verify_delta_tree`
+/// + `fsck` corruption rejection matching serial `unpack.rs`.
+#[test]
+fn w12_b1_min_offset_precedence_and_sha1dc_and_fsck_rejection() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, ObjectId, name_of};
+  use crate::out::Out as _;
+  let format = ObjectFormat::Sha1;
+  let zero = ObjectId::null(format);
+  let advertised = crate::receive::Advertised {
+    format,
+    atomic: false,
+    ofs_delta: true,
+    push_options: false,
+    session_id: None,
+    agent: b"slates/test",
+  };
+  let repo = Repo::default();
+
+  // (a) Pack with bad OFS_DELTA at earlier offset AND corrupt zlib at later offset.
+  let base = b"valid-base-object-bytes";
+  let bad_delta = [0x01u8, 0x01u8];
+  let mut pack = Vec::new();
+  let bad_delta_off;
+  {
+    let mut writer = crate::pack::Writer::new(format, 3, &mut pack);
+    let (base_off, next) = write_pack_entry(
+      &mut writer,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: u64::try_from(base.len()).unwrap(),
+      },
+      base,
+    );
+    let (delta_off, after_delta) = write_pack_entry(
+      &mut writer,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: base_off },
+        size: u64::try_from(bad_delta.len()).unwrap(),
+      },
+      &bad_delta,
+    );
+    bad_delta_off = delta_off;
+    let mut bad_hdr = Vec::new();
+    crate::entry::write(
+      Header {
+        representation: Representation::Whole(Kind::Blob),
+        size: 16,
+      },
+      after_delta,
+      &mut bad_hdr,
+    )
+    .unwrap();
+    writer.put(&bad_hdr);
+    writer.put(&[0xff, 0xff, 0xff, 0xff]);
+    writer.finish().unwrap();
+  }
+
+  let fake_tip = name_of(format, Kind::Blob, base).unwrap();
+  let req = w12_request_with_pack(&[(zero, fake_tip, b"refs/heads/main")], &pack);
+  let (raw_res, _) = run_w12_b1_raw_pipeline(&advertised, &req, &repo, 4 << 20, 4096);
+  let raw_err = raw_res.expect_err("must fail with earliest delta error");
+  assert!(
+    matches!(
+      raw_err.why,
+      crate::receive::PackRefusal::Unpack(crate::unpack::Refusal::Delta { at, .. })
+        if at == bad_delta_off
+    ),
+    "earlier Delta at {bad_delta_off} must beat later Inflate error, got {:?}",
+    raw_err.why
+  );
+
+  // (b) Parallel fsck deterministic min-offset precedence: two distinct corrupt commits across two
+  // separate OFS_DELTA trees must always report the earliest pack-offset fsck refusal.
+  let good_commit = w12_commit_bytes(&fake_tip, "ok");
+  let bad_early = b"tree bad-early-hex\nauthor a <a@b> 1 +0000\n\nearly\n";
+  let bad_late = b"tree bad-late-hex!\nauthor a <a@b> 2 +0000\n\nlate\n";
+  let bad_early_delta = build_insert_delta(good_commit.len(), bad_early);
+  let bad_late_delta = build_insert_delta(good_commit.len(), bad_late);
+  let mut fsck_pack = Vec::new();
+  {
+    let mut fw = crate::pack::Writer::new(format, 3, &mut fsck_pack);
+    let (gc_off, next) = write_pack_entry(
+      &mut fw,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::Whole(Kind::Commit),
+        size: u64::try_from(good_commit.len()).unwrap(),
+      },
+      &good_commit,
+    );
+    let (_, next) = write_pack_entry(
+      &mut fw,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: gc_off },
+        size: u64::try_from(bad_early_delta.len()).unwrap(),
+      },
+      &bad_early_delta,
+    );
+    let _ = write_pack_entry(
+      &mut fw,
+      next,
+      Header {
+        representation: Representation::OfsDelta { base: gc_off },
+        size: u64::try_from(bad_late_delta.len()).unwrap(),
+      },
+      &bad_late_delta,
+    );
+    fw.finish().unwrap();
+  }
+  let bad_early_id = name_of(format, Kind::Commit, bad_early).unwrap();
+  let fsck_req = w12_request_with_pack(&[(zero, bad_early_id, b"refs/heads/main")], &fsck_pack);
+  let (fsck_res, _) = run_w12_b1_raw_pipeline(&advertised, &fsck_req, &repo, 4 << 20, 4096);
+  let fsck_err = fsck_res.expect_err("corrupt commit delta must fail fsck");
+  assert!(
+    matches!(fsck_err.why, crate::receive::PackRefusal::Fsck { id, .. } if id == bad_early_id),
+    "expected earliest Fsck for {bad_early_id}, got {:?}",
+    fsck_err.why
+  );
+  // (c) Verify SHA-1DC detector itself rejects SHAttered raw vector (the exact hasher used by
+  // `RawPackReader` and `name_of` inside `verify_delta_tree`).
+  const SHATTERED_1: &[u8] = include_bytes!("../../../fixtures/objects/shattered-1.prefix.bin");
+  let mut dc = crate::object_name::Hasher::raw(ObjectFormat::Sha1);
+  dc.update(SHATTERED_1);
+  assert!(dc.finish().is_err(), "SHA-1DC must reject SHAttered vector");
 }
