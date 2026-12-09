@@ -514,22 +514,58 @@ enum PeerLocality {
   Remote,
 }
 
+/// Returns whether the connected socket's remote peer address is loopback (zero `unsafe`).
+#[cfg(unix)]
+fn stream_peer_is_loopback(stream: &slates_rt::tcp::TcpStream) -> bool {
+  rustix::net::getpeername(stream.as_fd())
+    .ok()
+    .flatten()
+    .and_then(|raw| rustix::net::SocketAddr::try_from(raw).ok())
+    .is_some_and(|addr| addr.ip().is_loopback())
+}
+
+/// Returns whether the connected socket's remote peer address is loopback (non-Unix fallback
+/// relying on `local_addr().is_loopback()` combined with `!secure` and proxy-header checks).
+#[cfg(not(unix))]
+fn stream_peer_is_loopback(stream: &slates_rt::tcp::TcpStream) -> bool {
+  stream
+    .local_addr()
+    .is_ok_and(|addr| addr.ip().is_loopback())
+}
+
 impl PeerLocality {
-  /// Initial peer locality derived from transport security before a socket address is inspected
-  /// (cleartext HTTP edge is loopback-only per RFC 7617 §4).
-  const fn from_secure(secure: bool) -> Self {
-    if secure { Self::Remote } else { Self::Loopback }
+  /// Initial peer locality derived from transport security (`!secure`) and absence of
+  /// reverse-proxy forwarding headers (`Forwarded` / `X-Forwarded-For`), so reverse-proxied WAN
+  /// clients arriving over a loopback hop never share the `Loopback` compression pacing bucket.
+  fn from_request(secure: bool, head: &Head<'_>) -> Self {
+    if secure
+      || head.fields.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case(b"forwarded") || name.eq_ignore_ascii_case(b"x-forwarded-for")
+      })
+    {
+      Self::Remote
+    } else {
+      Self::Loopback
+    }
   }
 
-  /// Refines locality from the live socket's bound local IPv4 address when available.
+  /// Refines locality from the live socket when available: never upgrades a `Remote` (TLS or
+  /// proxied) connection back to `Loopback`, and requires BOTH `local_addr` AND `peer_addr` to be
+  /// loopback before classifying as `Loopback` (R4, Blocker #6, P3-3).
   fn from_gone(gone: ClientGone<'_>, fallback: Self) -> Self {
+    if fallback == Self::Remote {
+      return Self::Remote;
+    }
     let Some(stream) = gone.stream else {
       return fallback;
     };
-    match stream.local_addr() {
-      Ok(addr) if addr.ip().is_loopback() => Self::Loopback,
-      Ok(_) => Self::Remote,
-      Err(_) => fallback,
+    let local_loopback = stream
+      .local_addr()
+      .is_ok_and(|addr| addr.ip().is_loopback());
+    if local_loopback && stream_peer_is_loopback(stream) {
+      Self::Loopback
+    } else {
+      Self::Remote
     }
   }
 
@@ -1215,7 +1251,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> Site for HgSite<A, 
   /// Blocker #6; auth and wire semantics remain transport-agnostic).
   async fn decide(&mut self, head: &Head<'_>, secure: bool) -> Decided<Self::Exchange> {
     self
-      .answer_with_locality(head, PeerLocality::from_secure(secure))
+      .answer_with_locality(head, PeerLocality::from_request(secure, head))
       .await
   }
 
@@ -1240,7 +1276,7 @@ impl<A: Authenticator, R: Repositories, S: HgStores + Clone> Site for HgSite<A, 
         head,
         routed,
         proven.principal.clone(),
-        PeerLocality::from_secure(secure),
+        PeerLocality::from_request(secure, head),
       )
       .await
   }
@@ -1867,7 +1903,7 @@ impl<S: HgStores> Exchange for HgExchange<S> {
     if self.pusher.is_some() {
       return self.finish_push(&request, &mut admission).await;
     }
-    self.finish_read(&request, &mut answering).await
+    self.finish_read(&request, &mut answering, gone).await
   }
 
   async fn reply_fields(&mut self) -> Result<Fields, Failed> {
@@ -2056,6 +2092,7 @@ impl<S: HgStores> HgExchange<S> {
     &mut self,
     request: &hg_wire::Request<'_>,
     answering: &mut Admission,
+    gone: ClientGone<'_>,
   ) -> Result<(), Failed> {
     let _foreground = crate::vcs_store::foreground_turn();
     let cache_ctx = self.stores.cache_context();
@@ -2101,7 +2138,11 @@ impl<S: HgStores> HgExchange<S> {
         self.answered = Some(Made::Whole(media_type, body));
         Ok(())
       }
-      Made::Streamed(streamed) => self.begin_streamed(streamed, bulk_key, cache_ctx).await,
+      Made::Streamed(streamed) => {
+        self
+          .begin_streamed(streamed, bulk_key, cache_ctx, gone)
+          .await
+      }
       Made::CachedBulk { .. } => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
@@ -2195,13 +2236,14 @@ impl<S: HgStores> HgExchange<S> {
   }
 
   /// Starts a streamed reply (`stream_out`, `stream2`, `getbundle`, `lookup`) on a bulk cache
-  /// miss, holding a generation, answering initial store wants, and attaching a bounded
-  /// [`BulkRecorder`] when the stream is cacheable.
+  /// miss, holding a generation, answering initial store wants (raced against `gone`), and
+  /// attaching a bounded [`BulkRecorder`] when the stream is cacheable.
   async fn begin_streamed(
     &mut self,
     mut streamed: Box<hg_http::Streamed>,
     bulk_key: Option<BulkKey>,
     cache_ctx: Option<(u64, usize, usize)>,
+    gone: ClientGone<'_>,
   ) -> Result<(), Failed> {
     let id = self.repository.id;
     let policy_ver = self.repository.policy.version;
@@ -2215,13 +2257,16 @@ impl<S: HgStores> HgExchange<S> {
       .stores
       .hold(id, &mut held)
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-    // Answer any initial store wants before `reply_fields` commits HTTP 200 so a store refusal answers 503
-    // cleanly instead of truncating a 200 body.
+    // Answer any initial store wants before `reply_fields` commits HTTP 200 so a store refusal
+    // answers 503 cleanly instead of truncating a 200 body, raced against `gone` (P3-2).
     if slates_hg::render::StoreWants::wants(&*streamed).is_some()
-      && !self
-        .stores
-        .answer_wants((&generation, id, self.request_room), &mut *streamed)
-        .await
+      && !race_client_gone(
+        self
+          .stores
+          .answer_wants((&generation, id, self.request_room), &mut *streamed),
+        gone,
+      )
+      .await?
     {
       return Err(Failed(Status::SERVICE_UNAVAILABLE));
     }
@@ -2458,9 +2503,47 @@ impl<S: HgStores> HgExchange<S> {
     }
   }
 
-  /// Accumulates plain bytes into `zstream` up to `target` (charging staged slices against
-  /// `ShardBudget` and rotating full 128 KiB slices in O(1)), stopping cleanly on `wants`,
-  /// `quantum` / `others_waiting()`, or `PastAdmission`. Returns `(more, hit_admission)`.
+  /// Executes one bounded plain-staging loop inside `stores.lend_held`, rotating completed 128 KiB
+  /// slices into `zstream.ready_slices` in O(1) without touching `ShardState`, then immediately
+  /// drains any `DecodedChunkBatch` budget releases deferred during `lend_held`.
+  fn run_plain_lend_pass(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+    zstream: &mut hg_bundle_parallel::ParallelZlibStream,
+    (step_room, target, quantum, ceiling, start): (u64, usize, u64, u64, u64),
+    batch_cap: Option<u64>,
+  ) -> Result<Option<PlainTurnPass>, Failed> {
+    let generation = self
+      .generation
+      .as_ref()
+      .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
+    let mut admission = Admission::new(step_room);
+    let mut units = 0u64;
+    let mut at_ceiling = false;
+    let mut hit_admission = false;
+    let turned = self
+      .stores
+      .lend_held(generation, &mut admission, |store, room| {
+        step_plain_inside_lend(
+          (store, streamed, zstream),
+          room,
+          (target, quantum, ceiling, start, batch_cap),
+          (&mut units, &mut at_ceiling, &mut hit_admission),
+        )
+      });
+    hg_bundle_parallel::drain_deferred_budget_releases();
+    Ok(turned.map(|result| PlainTurnPass {
+      result,
+      units,
+      at_ceiling,
+      hit_admission,
+    }))
+  }
+
+  /// Accumulates plain bytes into `zstream` up to `target` (pre-reserving staging headroom against
+  /// `ShardBudget` BEFORE entering `stores.lend_held`, rotating full 128 KiB slices in O(1) inside
+  /// the loop, and settling/releasing unused overshoot immediately after `lend_held` exits).
+  /// Returns `(more, hit_admission)`.
   fn step_plain_turn(
     &mut self,
     streamed: &mut hg_http::Streamed,
@@ -2472,65 +2555,50 @@ impl<S: HgStores> HgExchange<S> {
     let room = self.effective_turn_room();
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
     let batch_cap = Some(chunk_batch_cap_for(streamed));
-    let mut admission = Admission::new(room);
     let start = slates_rt::futures::now_ns();
-    let generation = self
-      .generation
-      .as_ref()
-      .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
-    let mut units = 0u64;
-    let mut at_ceiling = false;
-    let mut hit_admission = false;
-    let mut budget_err = false;
-    let turned = self
-      .stores
-      .lend_held(generation, &mut admission, |store, room| {
-        let mut taken = false;
-        loop {
-          let remaining_ceiling =
-            ceiling.saturating_sub(slates_rt::futures::now_ns().saturating_sub(start));
-          let cooperative_yield = (quantum > 0 && remaining_ceiling > 0).then_some((
-            slates_rt::futures::others_waiting as fn() -> bool,
-            remaining_ceiling,
-          ));
-          streamed.set_stream_pacing(cooperative_yield, batch_cap);
-          units = units.saturating_add(1);
-          match streamed.step_plain(store, room, zstream.plain_buf_mut()) {
-            Ok(true) if slates_hg::render::StoreWants::wants(&*streamed).is_some() => {
-              break Ok(true);
-            }
-            Ok(true) => {
-              taken = true;
-              if zstream.plain_len() >= target {
-                break Ok(true);
-              }
-              if quantum > 0 {
-                let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
-                if elapsed >= quantum
-                  && (slates_rt::futures::others_waiting() || elapsed >= ceiling)
-                {
-                  at_ceiling = !slates_rt::futures::others_waiting();
-                  break Ok(true);
-                }
-              }
-            }
-            Ok(false) => break Ok(false),
-            Err(slates_hg::serve::session::Refused::Serve(
-              slates_hg::serve::Refusal::PastAdmission(_),
-            )) if taken => {
-              hit_admission = true;
-              break Ok(true);
-            }
-            Err(refused) => break Err(refused),
-          }
-        }
-      });
-    // Charge staged bytes against `ShardBudget` and rotate completed 128 KiB slices OUTSIDE
-    // `lend_held`'s `RefCell<ShardState>` borrow (Blockers #1, #2).
-    if zstream.commit_staged().is_err() {
-      budget_err = true;
+    let mut step_room = hg_bundle_parallel::staging_pre_reserve(zstream.plain_len(), target, room);
+    let mut staging_guard = hg_bundle_parallel::ParallelBudgetGuard::reserve(step_room)
+      .map_err(|()| Failed(Status::SERVICE_UNAVAILABLE))?;
+    let mut pass = self.run_plain_lend_pass(
+      streamed,
+      zstream,
+      (step_room, target, quantum, ceiling, start),
+      batch_cap,
+    )?;
+    if let Some(PlainTurnPass {
+      result:
+        Err(slates_hg::serve::session::Refused::Serve(slates_hg::serve::Refusal::PastAdmission(past))),
+      ..
+    }) = pass
+      && past.asked <= room
+      && step_room < room
+    {
+      let retry_room = past
+        .asked
+        .saturating_add(slates_hg::revlog_chunk::MAX_INLINE_DATA)
+        .min(room);
+      staging_guard
+        .grow(retry_room.saturating_sub(step_room))
+        .map_err(|()| Failed(Status::SERVICE_UNAVAILABLE))?;
+      step_room = retry_room;
+      pass = self.run_plain_lend_pass(
+        streamed,
+        zstream,
+        (step_room, target, quantum, ceiling, start),
+        batch_cap,
+      )?;
     }
+    let budget_err = zstream.settle_staging(staging_guard).is_err();
     let finished = slates_rt::futures::now_ns();
+    let (turned, units, at_ceiling, hit_admission) = match pass {
+      Some(pass) => (
+        Some(pass.result),
+        pass.units,
+        pass.at_ceiling,
+        pass.hit_admission,
+      ),
+      None => (None, 0, false, false),
+    };
     let report = slates_pace::Report {
       units,
       stop: at_ceiling.then_some(slates_pace::Stop::Ceiling),
@@ -2552,7 +2620,7 @@ impl<S: HgStores> HgExchange<S> {
   /// Runs one turn of single-stream parallel RFC 1950 zlib compression over `BulkPool` (`W13-6`).
   /// When `others_waiting()` / ceiling stops `step_plain_turn` below `target` (`more == true`),
   /// retains staged plain slices and yields immediately without synchronous inline compression
-  /// (Blocker #3a). Only updates parallel `Engine::Zlib` timing when `used_parallel` holds
+  /// (Blocker #3a). Updates `Engine::Zlib` via [`hg_bundle_parallel::should_learn_zlib_wave`]
   /// (Blocker #6), and races `flush_plain` against `gone` (Blocker #7).
   async fn turn_parallel_zlib(
     &mut self,
@@ -2566,19 +2634,23 @@ impl<S: HgStores> HgExchange<S> {
       out.extend_from_slice(&head);
     }
     let turn_room = self.effective_turn_room();
-    let target =
-      hg_bundle_parallel::parallel_zlib_turn_target(turn_room, crate::bulk_pool::worker_count());
+    let workers = crate::bulk_pool::worker_count();
+    let target = hg_bundle_parallel::parallel_zlib_turn_target(turn_room, workers);
     let mut zstream = self
       .parallel_zlib
       .take()
       .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
-    let (more, hit_admission) = self.step_plain_turn(streamed, &mut zstream, target)?;
+    let (more, hit_admission) = if zstream.plain_len() >= target {
+      (true, false)
+    } else {
+      self.step_plain_turn(streamed, &mut zstream, target)?
+    };
     let should_flush =
       !more || zstream.plain_len() >= target || (hit_admission && !zstream.is_empty());
     let mut total_wrote = head_len;
     if should_flush {
       let report = race_client_gone(zstream.flush_plain(!more, out), gone).await??;
-      if report.plain_bytes > 0 && report.used_parallel {
+      if hg_bundle_parallel::should_learn_zlib_wave(report, workers, target) {
         HG_COMPRESSION.with(|cell| {
           cell.borrow_mut().learn_engine(
             Engine::Zlib,
@@ -2631,7 +2703,8 @@ impl<S: HgStores> HgExchange<S> {
   /// the turn, and is taken again by the next within a room of its own.
   fn turn(&mut self, streamed: &mut hg_http::Streamed, out: &mut Vec<u8>) -> Result<bool, Failed> {
     let id = self.repository.id;
-    let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
+    let (_, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
+    let room = self.effective_turn_room();
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
     let batch_cap = Some(chunk_batch_cap_for(streamed));
     let write_window = reply_write_window(self.request_room);
@@ -2687,6 +2760,7 @@ impl<S: HgStores> HgExchange<S> {
           }
         }
       });
+    hg_bundle_parallel::drain_deferred_budget_releases();
     let finished = slates_rt::futures::now_ns();
     let report = slates_pace::Report {
       units,
@@ -2720,6 +2794,91 @@ impl<S: HgStores> HgExchange<S> {
       None => Err(Failed(Status::SERVICE_UNAVAILABLE)),
     }
   }
+}
+
+/// Outcome of one `stores.lend_held` plain-staging pass inside [`HgExchange::step_plain_turn`].
+struct PlainTurnPass {
+  result: Result<bool, slates_hg::serve::session::Refused>,
+  units: u64,
+  at_ceiling: bool,
+  hit_admission: bool,
+}
+
+/// Inner plain-staging loop executed inside `stores.lend_held`, rotating ready 128 KiB slices
+/// in O(1) without borrowing `ShardState` and charging uncharged changegroup framing bytes to
+/// `room` so staged buffers stay strictly bounded by the pre-reserved [`ParallelBudgetGuard`].
+fn step_plain_inside_lend(
+  (store, streamed, zstream): (
+    &impl slates_hg::serve::getbundle::Store,
+    &mut hg_http::Streamed,
+    &mut hg_bundle_parallel::ParallelZlibStream,
+  ),
+  room: &mut Admission,
+  (target, quantum, ceiling, start, batch_cap): (usize, u64, u64, u64, Option<u64>),
+  (units, at_ceiling, hit_admission): (&mut u64, &mut bool, &mut bool),
+) -> Result<bool, slates_hg::serve::session::Refused> {
+  let mut taken = false;
+  loop {
+    let remaining_ceiling =
+      ceiling.saturating_sub(slates_rt::futures::now_ns().saturating_sub(start));
+    let cooperative_yield = (quantum > 0 && remaining_ceiling > 0).then_some((
+      slates_rt::futures::others_waiting as fn() -> bool,
+      remaining_ceiling,
+    ));
+    streamed.set_stream_pacing(cooperative_yield, batch_cap);
+    *units = units.saturating_add(1);
+    let before_plain = zstream.plain_len();
+    let before_left = room.left();
+    match streamed.step_plain(store, room, zstream.plain_buf_mut()) {
+      Ok(true) if slates_hg::render::StoreWants::wants(&*streamed).is_some() => {
+        zstream.rotate_active_if_ready();
+        break Ok(true);
+      }
+      Ok(true) => {
+        taken = true;
+        let written = to_u64(zstream.plain_len().saturating_sub(before_plain));
+        let charged = before_left.saturating_sub(room.left());
+        let framing = written.saturating_sub(charged);
+        zstream.rotate_active_if_ready();
+        if framing > 0 && room.charge(framing).is_err() {
+          *hit_admission = true;
+          break Ok(true);
+        }
+        if zstream.plain_len() >= target {
+          break Ok(true);
+        }
+        if plain_turn_quantum_hit(quantum, ceiling, start, at_ceiling) {
+          break Ok(true);
+        }
+      }
+      Ok(false) => {
+        zstream.rotate_active_if_ready();
+        break Ok(false);
+      }
+      Err(slates_hg::serve::session::Refused::Serve(slates_hg::serve::Refusal::PastAdmission(
+        _,
+      )))
+        if taken =>
+      {
+        *hit_admission = true;
+        break Ok(true);
+      }
+      Err(refused) => break Err(refused),
+    }
+  }
+}
+
+/// Checks whether a plain-staging turn hit its shard quantum (`others_waiting()` or `ceiling`).
+fn plain_turn_quantum_hit(quantum: u64, ceiling: u64, start: u64, at_ceiling: &mut bool) -> bool {
+  if quantum == 0 {
+    return false;
+  }
+  let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
+  if elapsed >= quantum && (slates_rt::futures::others_waiting() || elapsed >= ceiling) {
+    *at_ceiling = !slates_rt::futures::others_waiting();
+    return true;
+  }
+  false
 }
 
 /// Slates' words for a push past what its repository's shard can hold (A-711).
@@ -4108,6 +4267,24 @@ mod w12_a2_tests {
     (rng_plain, data, specs)
   }
 
+  fn assert_hostile_decode_chunk_zero_ready(
+    decoded: &slates_hg::serve::getbundle::DecodedChunkBatch,
+    serial: &slates_hg::serve::getbundle::DecodedChunkBatch,
+    rng_plain: &[u8],
+  ) {
+    use slates_hg::serve::getbundle::DecodedOutcome;
+
+    match (decoded.outcome(0), serial.outcome(0)) {
+      (Some(DecodedOutcome::Ready(range)), Some(DecodedOutcome::Ready(srange))) => {
+        let got = decoded.plain_slice(0, range.clone()).expect("chunk 0");
+        let sgot = serial.plain_slice(0, srange.clone()).expect("serial 0");
+        assert_eq!(got, rng_plain);
+        assert_eq!(got, sgot);
+      }
+      other => panic!("expected valid chunk 0 Ready in both paths, got {other:?}"),
+    }
+  }
+
   fn assert_hostile_decode_outcomes(
     decoded: &slates_hg::serve::getbundle::DecodedChunkBatch,
     serial: &slates_hg::serve::getbundle::DecodedChunkBatch,
@@ -4142,15 +4319,7 @@ mod w12_a2_tests {
       )
     };
     assert!(refused_30(decoded.outcome(30)) && refused_30(serial.outcome(30)));
-    match (decoded.outcome(0), serial.outcome(0)) {
-      (Some(DecodedOutcome::Ready(range)), Some(DecodedOutcome::Ready(srange))) => {
-        let got = decoded.plain_slice(0, range.clone()).expect("chunk 0");
-        let sgot = serial.plain_slice(0, srange.clone()).expect("serial 0");
-        assert_eq!(got, rng_plain);
-        assert_eq!(got, sgot);
-      }
-      other => panic!("expected valid chunk 0 Ready in both paths, got {other:?}"),
-    }
+    assert_hostile_decode_chunk_zero_ready(decoded, serial, rng_plain);
   }
 
   /// W13-6 hostile-input test on parallel revlog chunk decoding (R4).
@@ -5381,5 +5550,770 @@ mod w12_a2_tests {
         par_decoded.outcome(idx)
       );
     }
+  }
+
+  /// Helper: wraps `MockHgStores` while counting `lend_held` invocations and recording the
+  /// `Admission::left()` seen inside `lend_held`.
+  struct CountingLendStores<'f> {
+    inner: MockHgStores<'f>,
+    lend_held_calls: &'f core::cell::Cell<u64>,
+    last_lend_room: &'f core::cell::Cell<u64>,
+  }
+
+  impl HgStores for CountingLendStores<'_> {
+    type Store<'s> = Indexed<'s>;
+    type Hold = RepositoryId;
+    fn holds(&self, id: RepositoryId) -> bool {
+      self.inner.holds(id)
+    }
+    fn lend<R>(
+      &mut self,
+      id: RepositoryId,
+      room: &mut Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+    ) -> Option<R> {
+      self.inner.lend(id, room, step)
+    }
+    async fn push(
+      &mut self,
+      id: RepositoryId,
+      pushing: Pushing<'_>,
+      room: &mut Admission,
+    ) -> Option<slates_hg::push::Outcome> {
+      self.inner.push(id, pushing, room).await
+    }
+    fn fetch_turn(&self, id: RepositoryId) -> Option<(u64, u64)> {
+      self.inner.fetch_turn(id)
+    }
+    fn hold(&mut self, id: RepositoryId, room: &mut Admission) -> Option<RepositoryId> {
+      self.inner.hold(id, room)
+    }
+    fn lend_held<R>(
+      &mut self,
+      hold: &RepositoryId,
+      room: &mut Admission,
+      step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+    ) -> Option<R> {
+      self
+        .lend_held_calls
+        .set(self.lend_held_calls.get().saturating_add(1));
+      self.last_lend_room.set(room.left());
+      self.inner.lend_held(hold, room, step)
+    }
+    async fn answer_wants(
+      &mut self,
+      ctx: (&RepositoryId, RepositoryId, u64),
+      wants: &mut dyn slates_hg::render::StoreWants,
+    ) -> bool {
+      self.inner.answer_wants(ctx, wants).await
+    }
+  }
+
+  /// Helper: builds a `PendingDecodeBatch` with 32 valid high-entropy 4 KiB zstd chunks (> 128 KiB
+  /// stored) so parallel decode definitely splits across `BulkPool` helpers.
+  fn build_parallel_decode_test_batch() -> slates_hg::serve::getbundle::PendingDecodeBatch {
+    let (mut batch, _) = seed_pending_decode_batch();
+    let mut data = Vec::new();
+    let mut specs = Vec::new();
+    let mut seed = 0x51A7_E502_DEAD_BEEF_u64;
+    for _ in 0..32_usize {
+      let mut plain = Vec::with_capacity(4096);
+      for _ in 0..4096_usize {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        plain.push(u8::try_from((seed >> 33) & 0xff).unwrap_or(0));
+      }
+      let start = u32::try_from(data.len()).unwrap();
+      revlog_chunk::chunk(&plain, Pass::Send, &mut data).expect("encode valid chunk");
+      let end = u32::try_from(data.len()).unwrap();
+      specs.push(slates_hg::serve::getbundle::DecodeChunkSpec {
+        start,
+        end,
+        is_chunk: true,
+        most: 64 * 1024,
+      });
+    }
+    batch.data = data;
+    batch.specs = specs;
+    batch.max_total_bytes = 1_048_576;
+    batch.step_copy = StepCopy::unlearned(2048, 64);
+    batch
+  }
+
+  /// Helper: builds a `Fixture` whose file revisions are genuinely incompressible pseudo-random
+  /// bytes (~1.001 zlib ratio) for `r2_b6` learner adaptation tests.
+  fn build_incompressible_fixture(revs: u32, file_plain_bytes: usize) -> Fixture {
+    let mut content = ContentStore::new(1 << 26, 1 << 20).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows = BTreeMap::new();
+    let mut chunks = BTreeMap::new();
+    let mut prev_cl = NULL_NODE;
+    let mut prev_mf = NULL_NODE;
+    let mut file_prev: BTreeMap<Vec<u8>, Node> = BTreeMap::new();
+    let mut payload_counter = 1u64;
+    let mut store_rev = |log_name: &[u8], node: Node, plain: &[u8]| -> StoredRevision {
+      let mut stored_chunk = Vec::new();
+      let len = revlog_chunk::chunk(plain, Pass::Send, &mut stored_chunk).unwrap();
+      let mut payload = [0u8; 32];
+      payload[..8].copy_from_slice(&payload_counter.to_le_bytes());
+      payload_counter = payload_counter.saturating_add(1);
+      let rev = StoredRevision {
+        text: *blake3::hash(plain).as_bytes(),
+        base: None,
+        place: StoredPlace {
+          payload,
+          offset: 0,
+          len,
+          chunk: true,
+        },
+      };
+      rows.insert((log_name.to_vec(), node), rev);
+      chunks.insert((payload, 0), stored_chunk);
+      rev
+    };
+    let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+    for rev in 0..revs {
+      let cnode = node_for(11, rev);
+      let mnode = node_for(12, rev);
+      let fpath = format!("bin/blob-{}.bin", rev % 4).into_bytes();
+      let fnode = node_for(13, rev);
+      let fp1 = file_prev.get(&fpath).copied().unwrap_or(NULL_NODE);
+      let mut fbody = Vec::with_capacity(file_plain_bytes);
+      for _ in 0..file_plain_bytes {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        fbody.push(u8::try_from((seed >> 33) & 0xff).unwrap_or(0));
+      }
+      let _ = store_rev(&fpath, fnode, &fbody);
+      file_prev.insert(fpath.clone(), fnode);
+      let mut mbody = Vec::new();
+      for (path, node) in &file_prev {
+        mbody.extend_from_slice(path);
+        mbody.push(0);
+        mbody.extend_from_slice(encode_hex_node(node).as_bytes());
+        mbody.push(b'\n');
+      }
+      let _ = store_rev(b"\0manifest", mnode, &mbody);
+      let cbody = format!(
+        "{}\nauthor <a@example.com>\n0 0\n{}\n\ncommit {rev}\n",
+        encode_hex_node(&mnode),
+        String::from_utf8_lossy(&fpath)
+      )
+      .into_bytes();
+      let _ = store_rev(b"\0changelog", cnode, &cbody);
+      let c_cid = content.put(&cbody).unwrap();
+      let m_cid = content.put(&mbody).unwrap();
+      let f_cid = content.put(&fbody).unwrap();
+      let _ = index
+        .append_changesets(
+          &mut content,
+          &[NewChangeset {
+            node: cnode,
+            p1: prev_cl,
+            p2: NULL_NODE,
+            flags: 0,
+            len: cbody.len() as u64,
+            text: c_cid,
+            manifest: mnode,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      let _ = index
+        .append_revisions(
+          &mut content,
+          Log::Manifest,
+          &[NewRevision {
+            node: mnode,
+            p1: prev_mf,
+            p2: NULL_NODE,
+            link: cnode,
+            flags: 0,
+            len: mbody.len() as u64,
+            bytes: m_cid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      let _ = index
+        .append_revisions(
+          &mut content,
+          Log::File(&fpath),
+          &[NewRevision {
+            node: fnode,
+            p1: fp1,
+            p2: NULL_NODE,
+            link: cnode,
+            flags: 0,
+            len: fbody.len() as u64,
+            bytes: f_cid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      prev_cl = cnode;
+      prev_mf = mnode;
+    }
+    Fixture {
+      index,
+      content,
+      rows,
+      chunks,
+      tip: prev_cl,
+    }
+  }
+
+  /// R2 Blocker #1(a): `step_plain_turn` must pre-reserve staging headroom against `ShardBudget`
+  /// BEFORE entering `stores.lend_held`, refusing `503` with zero uncharged staging under a
+  /// drained `ShardBudget`.
+  #[test]
+  fn r2_b1a_step_plain_turn_pre_reserves_before_lend_held_under_drained_budget() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, u64, usize, u64, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |state| {
+      let before_admittable = state.store.admittable();
+      let drain = before_admittable.saturating_sub(1024);
+      let held = state.store.grow(drain).expect("drain ShardBudget to 1 KiB");
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let fixture = build_compressible_fixture(32, 32 * 1024);
+        let head_hex = encode_hex_node(&fixture.tip);
+        let req = format!(
+          "GET /r2-b1a?cmd=getbundle HTTP/1.1\r\n\
+           Host: localhost\r\n\
+           X-HgProto-1: 0.1 0.2 comp=zlib\r\n\
+           X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+        );
+        let head = parse_head(req.as_bytes());
+        HG_COMPRESSION.with(|cell| {
+          let mut learner = cell.borrow_mut();
+          *learner = CompressionLearner::default();
+          learner.learn_link((200_000_000, 2 << 20));
+        });
+        let lend_calls = core::cell::Cell::new(0_u64);
+        let last_room = core::cell::Cell::new(0_u64);
+        let stores = CountingLendStores {
+          inner: MockHgStores {
+            fixture: &fixture,
+            flat_and_prefetch: true,
+            turn_room: 8 << 20,
+          },
+          lend_held_calls: &lend_calls,
+          last_lend_room: &last_room,
+        };
+        let mut exchange =
+          HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+        exchange.body_end(ClientGone::never()).await.unwrap();
+        let Some(super::Made::Streamed(mut streamed)) = exchange.answered.take() else {
+          panic!("expected Streamed");
+        };
+        let mut zstream = exchange
+          .parallel_zlib
+          .take()
+          .expect("paced comp=zlib must enable ParallelZlibStream");
+        let target = 512 * 1024;
+        let refused = exchange
+          .step_plain_turn(&mut streamed, &mut zstream, target)
+          .is_err();
+        let staged_after = zstream.plain_len();
+        drop(zstream);
+        drop(streamed);
+        drop(exchange);
+        HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+        let after_admittable = crate::state::with_state(|s| {
+          s.store.budget.release(held);
+          s.store.admittable()
+        })
+        .expect("shard state present");
+        let _ = tx.send((
+          refused,
+          lend_calls.get(),
+          staged_after,
+          before_admittable,
+          after_admittable,
+        ));
+      });
+    });
+    let (refused, lend_calls, staged_after, before, after) = rx.recv().expect("r2_b1a finished");
+    assert!(
+      refused,
+      "step_plain_turn must refuse 503 under drained ShardBudget"
+    );
+    assert_eq!(
+      lend_calls, 0,
+      "step_plain_turn must refuse BEFORE entering stores.lend_held (saw {lend_calls} calls)"
+    );
+    assert_eq!(
+      staged_after, 0,
+      "zero uncharged staging bytes may be allocated under drained ShardBudget (saw {staged_after})"
+    );
+    assert_eq!(after, before, "ShardBudget must return to exact baseline");
+  }
+
+  /// R2 Blocker #1(b) & #1(c): normal uncontended `step_plain_turn` rotates `ready_slices` inside
+  /// the loop (`ready_slices.len() > 1`, ZERO Shard-0 `split_plain_into_work` memcpy), and
+  /// `take_work_items` splits ANY oversized slice (`> 2 x 128 KiB`) even when `slices.len() > 1`.
+  #[test]
+  fn r2_b1bc_in_loop_rotation_avoids_shard0_copy_and_splits_oversized_multi_slice() {
+    let (ready_after_step, copies_on_normal, oversized_frames) = run_on_bulk_pool(4, || async {
+      let fixture = build_compressible_fixture(48, 32 * 1024);
+      let head_hex = encode_hex_node(&fixture.tip);
+      let req = format!(
+        "GET /r2-b1bc?cmd=getbundle HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         X-HgProto-1: 0.1 0.2 comp=zlib\r\n\
+         X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+      );
+      let head = parse_head(req.as_bytes());
+      HG_COMPRESSION.with(|cell| {
+        let mut learner = cell.borrow_mut();
+        *learner = CompressionLearner::default();
+        learner.learn_link((200_000_000, 2 << 20));
+      });
+      let mut exchange = HgExchange::new(
+        MockHgStores {
+          fixture: &fixture,
+          flat_and_prefetch: true,
+          turn_room: 8 << 20,
+        },
+        (repo_record(), 1, None, false),
+        &head,
+        1 << 20,
+      )
+      .unwrap();
+      exchange.body_end(ClientGone::never()).await.unwrap();
+      let Some(super::Made::Streamed(mut streamed)) = exchange.answered.take() else {
+        panic!("expected Streamed");
+      };
+      let mut zstream = exchange
+        .parallel_zlib
+        .take()
+        .expect("ParallelZlibStream active");
+      let target = hg_bundle_parallel::parallel_zlib_turn_target(8 << 20, 4);
+      let mut more = true;
+      for _ in 0..32_u32 {
+        exchange
+          .fulfill_streamed_wants(&mut streamed, ClientGone::never())
+          .await
+          .expect("fulfill wants");
+        let (step_more, _) = exchange
+          .step_plain_turn(&mut streamed, &mut zstream, target)
+          .expect("step_plain_turn succeeds");
+        more = step_more;
+        if !more || zstream.plain_len() >= target {
+          break;
+        }
+      }
+      assert!(more, "fixture must produce more than one wave");
+      let ready_after_step = zstream.ready_slices_len();
+      let copies_before = hg_bundle_parallel::split_plain_copies();
+      let mut out = Vec::new();
+      let report = zstream
+        .flush_plain(false, &mut out)
+        .await
+        .expect("flush_plain succeeds");
+      assert!(
+        report.used_parallel,
+        "normal 4-worker wave must run parallel"
+      );
+      let copies_on_normal = hg_bundle_parallel::split_plain_copies().saturating_sub(copies_before);
+
+      // Part (c): two slices where slice[0] = 130 KiB and slice[1] = 1 MiB (oversized!).
+      let mut multi = hg_bundle_parallel::ParallelZlibStream::new(1);
+      multi
+        .plain_buf_mut()
+        .extend_from_slice(&vec![b'A'; 130 * 1024]);
+      multi.commit_staged().expect("rotate slice 0");
+      multi
+        .plain_buf_mut()
+        .extend_from_slice(&vec![b'B'; 1024 * 1024]);
+      multi.commit_staged().expect("rotate slice 1");
+      let frames_before = hg_bundle_parallel::parallel_zlib_frames();
+      let mut multi_out = Vec::new();
+      let _ = multi
+        .flush_plain(true, &mut multi_out)
+        .await
+        .expect("multi-slice flush succeeds");
+      let oversized_frames =
+        hg_bundle_parallel::parallel_zlib_frames().saturating_sub(frames_before);
+      HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+      (ready_after_step, copies_on_normal, oversized_frames)
+    });
+    assert!(
+      ready_after_step > 1,
+      "step_plain_turn must rotate ready_slices in-loop (expected > 1, got {ready_after_step})"
+    );
+    assert_eq!(
+      copies_on_normal, 0,
+      "normal multi-slice wave must incur ZERO Shard-0 split_plain_into_work memcpy (got {copies_on_normal})"
+    );
+    assert!(
+      oversized_frames >= 5,
+      "oversized 1 MiB slice among multiple slices must split across 4 workers (1 + 4 = 5 frames, got {oversized_frames})"
+    );
+  }
+
+  /// R2 Blocker #1(d) & #1(e): `flush_plain` reserves `2x` compressed output bound (`ready + out`),
+  /// live `DecodedChunkBatch` stays charged to `ShardBudget` until dropped, and `HgExchange::turn()`
+  /// enforces `self.effective_turn_room()`.
+  #[test]
+  fn r2_b1de_zlib_2x_output_reserve_live_decoded_batch_budget_and_turn_room() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, u64, u64, u64, u64, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |state| {
+      let before_admittable = state.store.admittable();
+      let _ = slates_rt::futures::spawn_detached(async move {
+        // Part (d): stage 256 KiB plain bytes, then drain ShardBudget to 384 KiB (1.5x -> fits
+        // 1x output bound, MUST fail 2x `ready + out` output bound).
+        let mut zstream = hg_bundle_parallel::ParallelZlibStream::new(1);
+        zstream
+          .plain_buf_mut()
+          .extend_from_slice(&vec![b'Q'; 256 * 1024]);
+        zstream.commit_staged().expect("stage 256 KiB plain");
+        let drain_for_1_5x = crate::state::with_state(|s| {
+          let left = s.store.admittable();
+          let drain = left.saturating_sub(384 * 1024);
+          s.store.grow(drain).expect("drain to 384 KiB")
+        })
+        .expect("shard state");
+        let mut out = Vec::new();
+        let refused_2x = zstream.flush_plain(true, &mut out).await.is_err();
+        drop(zstream);
+        crate::state::with_state(|s| s.store.budget.release(drain_for_1_5x)).expect("restore");
+
+        // Part (e1): live DecodedChunkBatch remains charged until dropped.
+        let before_decode =
+          crate::state::with_state(|s| s.store.admittable()).expect("shard state");
+        let batch = build_parallel_decode_test_batch();
+        let decoded = hg_bundle_parallel::decode_batch_with_workers(batch, 4).await;
+        let plain_len = u64::try_from(decoded.plain_bytes_len()).unwrap();
+        let during_decode =
+          crate::state::with_state(|s| s.store.admittable()).expect("shard state");
+        drop(decoded);
+        let after_decode = crate::state::with_state(|s| s.store.admittable()).expect("shard state");
+
+        // Part (e2): HgExchange::turn() uses self.effective_turn_room() divided by fetches_live.
+        let fixture = Fixture::build(8);
+        let head_hex = encode_hex_node(&fixture.tip);
+        let req = format!(
+          "GET /r2-b1e?cmd=getbundle HTTP/1.1\r\n\
+           Host: localhost\r\n\
+           X-HgProto-1: 0.1 0.2 comp=none\r\n\
+           X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+        );
+        let head = parse_head(req.as_bytes());
+        let lend_calls = core::cell::Cell::new(0_u64);
+        let last_room = core::cell::Cell::new(0_u64);
+        let stores = CountingLendStores {
+          inner: MockHgStores {
+            fixture: &fixture,
+            flat_and_prefetch: true,
+            turn_room: 8 << 20,
+          },
+          lend_held_calls: &lend_calls,
+          last_lend_room: &last_room,
+        };
+        let mut exchange =
+          HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+        exchange.body_end(ClientGone::never()).await.unwrap();
+        let _f1 = crate::vcs_share::Live::fetch(REPO_ID);
+        let _f2 = crate::vcs_share::Live::fetch(REPO_ID);
+        let _f3 = crate::vcs_share::Live::fetch(REPO_ID);
+        let _f4 = crate::vcs_share::Live::fetch(REPO_ID);
+        let Some(super::Made::Streamed(mut streamed)) = exchange.answered.take() else {
+          panic!("expected Streamed");
+        };
+        let mut turn_out = Vec::new();
+        let _ = exchange
+          .turn(&mut streamed, &mut turn_out)
+          .expect("turn ok");
+        let observed_turn_room = last_room.get();
+        drop(streamed);
+        drop(exchange);
+
+        let final_admittable =
+          crate::state::with_state(|s| s.store.admittable()).expect("shard state");
+        assert_eq!(final_admittable, before_admittable);
+        let _ = tx.send((
+          refused_2x,
+          before_decode.saturating_sub(during_decode),
+          plain_len,
+          before_decode,
+          after_decode,
+          observed_turn_room,
+        ));
+      });
+    });
+    let (refused_2x, charged_while_live, plain_len, before_decode, after_decode, turn_room) =
+      rx.recv().expect("r2_b1de finished");
+    assert!(
+      refused_2x,
+      "flush_plain must refuse when ShardBudget has only 1.5x plain (below 2x ready+out reserve)"
+    );
+    assert!(
+      plain_len > 64 * 1024 && charged_while_live >= plain_len,
+      "live DecodedChunkBatch must remain charged in ShardBudget until dropped (charged={charged_while_live}, plain_len={plain_len})"
+    );
+    assert_eq!(
+      after_decode, before_decode,
+      "dropping DecodedChunkBatch must restore ShardBudget to exact baseline"
+    );
+    assert!(
+      turn_room <= (2 << 20),
+      "HgExchange::turn() must use effective_turn_room() (8 MiB / 4 = 2 MiB), observed {turn_room}"
+    );
+  }
+
+  /// R2 Blocker #3 (`B6`): `CompressionLearner` must learn true ~1.0 ratio and switch to
+  /// `Engine::Uncompressed` on incompressible streams both when `workers <= 1` (R8) and when
+  /// `turn_room < 1 MiB` (`target < 256 KiB`), instead of freezing on ~0.31 boot calibration.
+  #[test]
+  fn r2_b6_compression_learner_learns_incompressible_on_single_worker_and_small_turn_room() {
+    let fixture = build_incompressible_fixture(16, 24 * 1024);
+    let head_hex = encode_hex_node(&fixture.tip);
+    let req = format!(
+      "GET /r2-b6?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=zlib,none\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+    );
+    let offered = [Engine::Zlib, Engine::Uncompressed];
+
+    // (a) `workers <= 1` (`workers = 0` inline / `workers = 1` single helper, R8).
+    let (live_w1, next_w1) = run_on_bulk_pool(1, {
+      let req = req.clone();
+      move || async move {
+        let fx = build_incompressible_fixture(16, 24 * 1024);
+        HG_COMPRESSION.with(|cell| {
+          let mut learner = cell.borrow_mut();
+          *learner = CompressionLearner::default();
+          learner.learn_link((200_000_000, 2 << 20));
+        });
+        let out = drive_exchange_async(&fx, req.as_bytes(), 8 << 20).await;
+        assert!(
+          out.starts_with(b"\x04zlib"),
+          "non-vacuity: boot ~0.31 seed picks Engine::Zlib on first incompressible stream"
+        );
+        let state = HG_COMPRESSION.with(|cell| {
+          let l = cell.borrow();
+          (
+            l.live_measured[engine_slot(Engine::Zlib)],
+            l.choose_for_workers(Media::V2, &offered, 1).engine,
+          )
+        });
+        HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+        state
+      }
+    });
+    assert!(
+      live_w1,
+      "workers <= 1 host must learn live Engine::Zlib stats on incompressible stream"
+    );
+    assert_eq!(
+      next_w1,
+      Engine::Uncompressed,
+      "workers <= 1 host must switch to Engine::Uncompressed after learning ~1.0 incompressible ratio"
+    );
+
+    // (b) `workers = 4` with tight `turn_room = 512 KiB` (< 1 MiB -> target = 128 KiB < 256 KiB).
+    let (live_small_room, next_small_room) = run_on_bulk_pool(4, move || async move {
+      let fx = build_incompressible_fixture(16, 24 * 1024);
+      HG_COMPRESSION.with(|cell| {
+        let mut learner = cell.borrow_mut();
+        *learner = CompressionLearner::default();
+        learner.learn_link((200_000_000, 2 << 20));
+      });
+      let out = drive_exchange_async(&fx, req.as_bytes(), 512 * 1024).await;
+      assert!(
+        out.starts_with(b"\x04zlib"),
+        "non-vacuity: boot ~0.31 seed picks Engine::Zlib on first incompressible stream"
+      );
+      let state = HG_COMPRESSION.with(|cell| {
+        let l = cell.borrow();
+        (
+          l.live_measured[engine_slot(Engine::Zlib)],
+          l.choose_for_workers(Media::V2, &offered, 4).engine,
+        )
+      });
+      HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+      state
+    });
+    assert!(
+      live_small_room,
+      "turn_room < 1 MiB must learn live Engine::Zlib stats on incompressible stream"
+    );
+    assert_eq!(
+      next_small_room,
+      Engine::Uncompressed,
+      "turn_room < 1 MiB must switch to Engine::Uncompressed after learning ~1.0 ratio"
+    );
+  }
+
+  /// R2 P3-1 regression test: a hostile `0..u32::MAX` out-of-bounds `DecodeChunkSpec` must NOT
+  /// inflate `ShardBudget` reservation or `build_decode_work_item` allocation, while still
+  /// executing parallel decode on valid chunks and returning `DecodeRefused::Corrupt` identically
+  /// to serial decode.
+  #[test]
+  fn r2_p3_1_hostile_u32_max_oob_spec_does_not_inflate_budget_or_alloc() {
+    use slates_hg::revlog_chunk::DecodeRefused;
+    use slates_hg::serve::getbundle::{DecodeChunkSpec, DecodedOutcome};
+
+    let mut batch = build_parallel_decode_test_batch();
+    let bad_idx = batch.specs.len();
+    batch.specs.push(DecodeChunkSpec {
+      start: 0,
+      end: u32::MAX,
+      is_chunk: true,
+      most: 64 * 1024,
+    });
+    let mut serial_batch = seed_pending_decode_batch().0;
+    serial_batch.data = batch.data.clone();
+    serial_batch.specs = batch.specs.clone();
+    serial_batch.max_total_bytes = batch.max_total_bytes;
+    serial_batch.step_copy = batch.step_copy;
+    let serial = poll_now(hg_bundle_parallel::decode_batch_with_workers(
+      serial_batch,
+      0,
+    ));
+
+    let (decoded, par_delta) = run_on_bulk_pool(4, move || async move {
+      let before = hg_bundle_parallel::parallel_decoded_chunks();
+      let got = hg_bundle_parallel::decode_batch_with_workers(batch, 4).await;
+      let after = hg_bundle_parallel::parallel_decoded_chunks();
+      (got, after.saturating_sub(before))
+    });
+    assert!(
+      par_delta >= 32,
+      "parallel decode must succeed without OOM/budget blowup on 0..u32::MAX OOB spec (delta={par_delta})"
+    );
+    assert!(matches!(
+      (decoded.outcome(bad_idx), serial.outcome(bad_idx)),
+      (
+        Some(DecodedOutcome::Refused(DecodeRefused::Corrupt)),
+        Some(DecodedOutcome::Refused(DecodeRefused::Corrupt))
+      )
+    ));
+  }
+
+  /// R2 P3-2 & P3-3 regression tests:
+  /// (a) `PeerLocality::from_request` + `from_gone` keeps TLS-on-loopback and `X-Forwarded-For`
+  ///     reverse-proxied clients in `PeerLocality::Remote` while genuine cleartext loopback stays
+  ///     `PeerLocality::Loopback`.
+  /// (b) `HgExchange::begin_streamed` races initial `answer_wants` against `ClientGone`, aborting
+  ///     immediately with `Err(Failed(503))` when the peer disconnects before initial wants finish.
+  #[test]
+  fn r2_p3_2_and_p3_3_begin_streamed_client_gone_and_peer_locality_proxy_safety() {
+    struct HangingWantStores<'f> {
+      inner: MockHgStores<'f>,
+    }
+    impl HgStores for HangingWantStores<'_> {
+      type Store<'s> = Indexed<'s>;
+      type Hold = RepositoryId;
+      fn holds(&self, id: RepositoryId) -> bool {
+        self.inner.holds(id)
+      }
+      fn lend<R>(
+        &mut self,
+        id: RepositoryId,
+        room: &mut Admission,
+        step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+      ) -> Option<R> {
+        self.inner.lend(id, room, step)
+      }
+      async fn push(
+        &mut self,
+        id: RepositoryId,
+        pushing: Pushing<'_>,
+        room: &mut Admission,
+      ) -> Option<slates_hg::push::Outcome> {
+        self.inner.push(id, pushing, room).await
+      }
+      fn hold(&mut self, id: RepositoryId, room: &mut Admission) -> Option<RepositoryId> {
+        self.inner.hold(id, room)
+      }
+      fn lend_held<R>(
+        &mut self,
+        hold: &RepositoryId,
+        room: &mut Admission,
+        step: impl for<'s> FnOnce(&Self::Store<'s>, &mut Admission) -> R,
+      ) -> Option<R> {
+        self.inner.lend_held(hold, room, step)
+      }
+      async fn answer_wants(
+        &mut self,
+        _ctx: (&RepositoryId, RepositoryId, u64),
+        _wants: &mut dyn slates_hg::render::StoreWants,
+      ) -> bool {
+        core::future::pending::<bool>().await
+      }
+    }
+
+    let (tls_loc, proxied_loc, plain_loc, begin_aborted) = run_on_bulk_pool(2, || async {
+      let listener = slates_rt::tcp::TcpListener::bind(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+        8,
+      )
+      .expect("bind loopback");
+      let addr = listener.local_addr().expect("listener addr");
+      let client = std::net::TcpStream::connect(addr).expect("client connect");
+      let server = listener.accept().await.expect("server accept");
+
+      let plain_raw = b"GET /r?cmd=heads HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      let proxy_raw =
+        b"GET /r?cmd=heads HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n";
+      let plain_head = parse_head(plain_raw);
+      let proxy_head = parse_head(proxy_raw);
+      let gone = ClientGone::watching(&server);
+      let tls_loc =
+        super::PeerLocality::from_gone(gone, super::PeerLocality::from_request(true, &plain_head));
+      let proxied_loc =
+        super::PeerLocality::from_gone(gone, super::PeerLocality::from_request(false, &proxy_head));
+      let plain_loc =
+        super::PeerLocality::from_gone(gone, super::PeerLocality::from_request(false, &plain_head));
+
+      // Build a fixture whose head manifest is let-go so `cmd=lookup&key=v1` emits an immediate
+      // initial `Want::Rows` inside `hg_http::begin` and enters `begin_streamed`'s `answer_wants`.
+      let mut fx = Fixture::build(2);
+      for rev in 0..2_u32 {
+        if let Some(m) = fx.index.revision(&fx.content, Log::Manifest, rev) {
+          let _ = fx.content.let_go_object_landed(&m.bytes, &|_| None);
+        }
+      }
+      let req = "GET /r2-p32?cmd=lookup&key=v1 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+      let head = parse_head(req.as_bytes());
+      let stores = HangingWantStores {
+        inner: MockHgStores {
+          fixture: &fx,
+          flat_and_prefetch: true,
+          turn_room: 8 << 20,
+        },
+      };
+      let mut exchange =
+        HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+      // Drop client before `body_end` so `ClientGone` fires immediately during `begin_streamed`.
+      drop(client);
+      let begin_aborted = exchange
+        .body_end(ClientGone::watching(&server))
+        .await
+        .is_err();
+      (tls_loc, proxied_loc, plain_loc, begin_aborted)
+    });
+    assert_eq!(
+      tls_loc,
+      super::PeerLocality::Remote,
+      "TLS connection on loopback listener must stay Remote"
+    );
+    assert_eq!(
+      proxied_loc,
+      super::PeerLocality::Remote,
+      "X-Forwarded-For reverse-proxied request on loopback must stay Remote"
+    );
+    assert_eq!(
+      plain_loc,
+      super::PeerLocality::Loopback,
+      "direct cleartext loopback client with loopback peer_addr must be Loopback"
+    );
+    assert!(
+      begin_aborted,
+      "begin_streamed must abort cleanly when ClientGone fires during initial answer_wants"
+    );
   }
 }

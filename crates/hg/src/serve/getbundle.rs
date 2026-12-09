@@ -2228,8 +2228,9 @@ impl PendingDecodeBatch {
 ///
 /// Stores worker [`DecodedChunksSlice`] buffers directly without re-copying decoded plain bytes or
 /// outcome vectors on the owning shard thread (eliminating both 2x transient plain RAM and
-/// multi-MiB Shard-0 copies; R4, R9).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// multi-MiB Shard-0 copies; R4, R9), and optionally carries a zero-allocation drop hook
+/// `(bytes, on_drop)` so caller budget reservations stay charged until the decoded buffers drop.
+#[derive(Debug)]
 pub struct DecodedChunkBatch {
   tag: DecodeBatchTag,
   /// Ordered worker slice outputs (1 entry for serial decode, up to `workers` for parallel).
@@ -2240,6 +2241,16 @@ pub struct DecodedChunkBatch {
   /// so deferred tail items stay decodable inline or in a later batch with zero copy; `None` when
   /// every live chunk completed.
   pub stored_data: Option<Vec<u8>>,
+  /// Optional caller-owned drop hook releasing live-decoded budget reservations on drop.
+  release: Option<(u64, fn(u64))>,
+}
+
+impl Drop for DecodedChunkBatch {
+  fn drop(&mut self) {
+    if let Some((bytes, on_drop)) = self.release.take() {
+      on_drop(bytes);
+    }
+  }
 }
 
 impl DecodedChunkBatch {
@@ -2260,6 +2271,7 @@ impl DecodedChunkBatch {
       }],
       stats,
       stored_data,
+      release: None,
     }
   }
 
@@ -2279,7 +2291,16 @@ impl DecodedChunkBatch {
       slices,
       stats,
       stored_data,
+      release: None,
     }
+  }
+
+  /// Attaches a drop-time budget release hook for `bytes` held live by this decoded batch.
+  pub fn with_release(mut self, bytes: u64, on_drop: fn(u64)) -> Self {
+    if bytes > 0 {
+      self.release = Some((bytes, on_drop));
+    }
+    self
   }
 
   /// Total number of per-spec outcomes across all slices.
@@ -6122,7 +6143,7 @@ impl Walk {
       });
     }
     if self.files.ahead.is_empty() {
-      if !self.ask_file_rows(store, room)? {
+      if !self.ask_file_rows(store, open.as_deref(), room)? {
         if open.is_some() {
           changegroup::put_end(out);
         }
@@ -6153,7 +6174,11 @@ impl Walk {
     }
     let next = self.emit_file_ahead(store, open, (room, coalescing), out)?;
     if self.files.want.is_none() {
-      self.maybe_top_up_file_ahead(store, room)?;
+      let next_open = match &next {
+        Some(At::Files { open }) => open.as_deref(),
+        _ => None,
+      };
+      self.maybe_top_up_file_ahead(store, next_open, room)?;
     }
     Ok(next)
   }
@@ -6632,17 +6657,36 @@ impl Walk {
     Ok(((path_owned, paired), group_bytes))
   }
 
+  /// Returns whether the front `file_groups` entry is a continuation of `open_path` containing
+  /// missing revisions that must stay in `Want::Rows` key space (`file_locator_mode == false`).
+  fn front_group_locked_to_rows(&self, open_path: Option<&[u8]>) -> bool {
+    if self.file_locator_mode {
+      return false;
+    }
+    let Some((front_path, entries)) = self.file_groups.front() else {
+      return false;
+    };
+    open_path == Some(front_path.as_slice())
+      && entries
+        .iter()
+        .any(|entry| entry.link.is_some_and(|link| self.missing.contains(link)))
+  }
+
   /// Fills `self.files.ahead` via sequential `HgIndex` `b'S'` locator scans up to `target_bytes`
   /// compressed bytes (and `limit` rows); returns `Ok(true)` if any locator rows were queued.
+  ///
+  /// Any new file group (`open_path != Some(front_path)`) is eligible for `b'S'` locator mode
+  /// regardless of the prior file's `file_locator_mode`, because [`open_file_group_parts`] resets
+  /// `files.sent` and `file_last` upon opening the new file; continuation rows of `open_path` stay
+  /// in `Want::Rows` key space when `file_locator_mode == false`.
   fn try_fill_file_locators(
     &mut self,
     store: &impl Store,
+    open_path: Option<&[u8]>,
     (limit, target_bytes, ask_now): (usize, u64, bool),
     room: &mut Admission,
   ) -> Result<bool, Refusal> {
-    let eligible =
-      self.file_locator_mode || (self.files.sent.map.is_empty() && self.file_last.is_none());
-    let Some((index, content)) = eligible.then(|| sized_locator_index(store)).flatten() else {
+    let Some((index, content)) = sized_locator_index(store) else {
       return Ok(false);
     };
     let mut paired_groups: Vec<LocatorFileGroup> = Vec::new();
@@ -6652,7 +6696,8 @@ impl Walk {
     let scan_step = batch_row_limit::<Ahead>(store, room.left());
     while queued_rows < limit && (queued_bytes < target_bytes || paired_groups.is_empty()) {
       let fetch_rows = limit.saturating_sub(queued_rows).min(scan_step).max(1);
-      if !self.ensure_file_groups(store, fetch_rows)? {
+      if !self.ensure_file_groups(store, fetch_rows)? || self.front_group_locked_to_rows(open_path)
+      {
         break;
       }
       let remaining = limit.saturating_sub(queued_rows);
@@ -6685,6 +6730,7 @@ impl Walk {
   fn maybe_top_up_file_ahead(
     &mut self,
     store: &impl Store,
+    open_path: Option<&[u8]>,
     room: &mut Admission,
   ) -> Result<(), Refusal> {
     if self.chunk_batch_cap.is_none()
@@ -6698,26 +6744,50 @@ impl Walk {
     let left = room.left();
     let limit = batch_row_limit::<Ahead>(store, left);
     let target = self.ahead_target_bytes(left, 1);
-    let _ = self.try_fill_file_locators(store, (limit, target, false), room)?;
+    let _ = self.try_fill_file_locators(store, open_path, (limit, target, false), room)?;
     Ok(())
+  }
+
+  /// Returns `true` when `asked` already holds `Want::Rows` fallback rows for one file and the
+  /// front scanned group is a different file path in a locator-capable store (stopping the
+  /// fallback at the file boundary so the next file immediately recovers `b'S'` locators).
+  fn rows_fallback_at_file_boundary(&self, asked: &AskedRows, has_locators: bool) -> bool {
+    has_locators
+      && asked.last().is_some_and(|(cur, _)| {
+        self
+          .file_groups
+          .front()
+          .is_some_and(|(next, _)| next != cur)
+      })
   }
 
   /// Scans file rows in contiguous batches via sequential `b'S'` locators when available, falling
   /// back to [`crate::render::Want::Rows`]; returns `Ok(false)` at EOF when no revisions remain.
-  fn ask_file_rows(&mut self, store: &impl Store, room: &mut Admission) -> Result<bool, Refusal> {
+  fn ask_file_rows(
+    &mut self,
+    store: &impl Store,
+    open_path: Option<&[u8]>,
+    room: &mut Admission,
+  ) -> Result<bool, Refusal> {
     let left = room.left();
     self.files.room = self.chunk_batch_room(left);
     self.files.raw_room = left.min(store.text_bytes_a_step());
     let limit = batch_row_limit::<Ahead>(store, left);
     let target = self.ahead_target_bytes(left, AHEAD_PREFETCH_DEPTH);
-    if self.try_fill_file_locators(store, (limit, target, true), room)? {
+    if self.try_fill_file_locators(store, open_path, (limit, target, true), room)? {
       return Ok(true);
     }
     self.file_locator_mode = false;
+    let has_locators = sized_locator_index(store).is_some();
     let mut asked: AskedRows = Vec::new();
     let mut taken = 0_usize;
     let mut scanned = 0_usize;
     while taken < limit && scanned < limit {
+      if !self.ensure_file_groups(store, limit.saturating_sub(scanned))?
+        || self.rows_fallback_at_file_boundary(&asked, has_locators)
+      {
+        break;
+      }
       let Some((found, entry)) = self.pop_file_scan(store, limit.saturating_sub(scanned))? else {
         break;
       };
@@ -10767,5 +10837,390 @@ mod stream_slice_tests {
       "only rev2 (missing rev0) may fall back whole; rev3 and rev4 must stay in locator key space"
     );
     verify_b10_file_revs(&want_wire, &got_wire, &f_texts);
+  }
+
+  type B10MultiFixture = (
+    HgIndex,
+    ContentStore,
+    Node,
+    BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    BTreeMap<(crate::index::PayloadId, u64), Vec<u8>>,
+    BTreeMap<[u8; 32], Vec<u8>>,
+    Vec<u8>,
+  );
+
+  fn attach_sized_locators_to_index(
+    index: &mut HgIndex,
+    store: &mut ContentStore,
+    encoded: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    logs: &[(Log<'_>, &[(crate::index::SizedLocator, u32)])],
+  ) {
+    use crate::index::{BeginSizedLog, ChunkSpan, ToSize};
+
+    let mut kept = index.kept_snapshot();
+    for &(log, locs) in logs {
+      let lens: Vec<u32> = locs.iter().map(|&(_, l)| l).collect();
+      let BeginSizedLog::Fresh(planned) = index
+        .begin_sized_log(
+          store,
+          &mut kept,
+          log,
+          ToSize {
+            from: 0,
+            lengths: &lens,
+            streamable: true,
+          },
+        )
+        .unwrap()
+      else {
+        panic!("expected Fresh");
+      };
+      encoded.push((
+        planned.number_key.unwrap(),
+        planned.number.to_be_bytes().to_vec(),
+      ));
+      let mut off = 0_u64;
+      for (rev, &(loc, len)) in locs.iter().enumerate() {
+        let (sk, sb, sl) = HgIndex::sized_row_bytes_with_locator(
+          planned.number,
+          u32::try_from(rev).unwrap(),
+          ChunkSpan { offset: off, len },
+          loc,
+        );
+        off = off.saturating_add(u64::from(len));
+        encoded.push((sk.to_vec(), sb[..sl].to_vec()));
+      }
+    }
+    encoded.sort_by(|a, b| a.0.cmp(&b.0));
+    let new_rows: Vec<slates_vcs::NewRow<'_>> = encoded
+      .iter()
+      .map(|(k, v)| slates_vcs::NewRow {
+        key: k,
+        contents: &[],
+        payload: v,
+      })
+      .collect();
+    index
+      .insert_sized_tail_batch(store, &new_rows, kept, true)
+      .unwrap();
+  }
+
+  fn build_r2_b10_multi_file_fixture() -> B10MultiFixture {
+    use crate::index::{NewRevision, SizedLocator};
+    use crate::revlog_chunk::Pass;
+
+    let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows: BTreeMap<(Vec<u8>, Node), StoredRevision> = BTreeMap::new();
+    let mut chunks: BTreeMap<(crate::index::PayloadId, u64), Vec<u8>> = BTreeMap::new();
+    let mut texts: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut next_payload_idx = 0_u32;
+
+    let mut add_chunk = |plain_or_delta: &[u8],
+                         base_rev: u32,
+                         base_key: Option<[u8; 32]>,
+                         full_text: &[u8]|
+     -> (StoredRevision, SizedLocator, u32) {
+      let mut stored_chunk = Vec::new();
+      let len = revlog_chunk::chunk(plain_or_delta, Pass::Send, &mut stored_chunk).unwrap();
+      let payload = ContentId::of(&stored_chunk).0;
+      let pidx = next_payload_idx;
+      next_payload_idx = next_payload_idx.saturating_add(1);
+      let (pk, pb) = HgIndex::payload_row_bytes(pidx, payload);
+      encoded.push((pk.to_vec(), pb.to_vec()));
+      chunks.insert((payload, 0), stored_chunk);
+      let text_id = *blake3::hash(full_text).as_bytes();
+      texts.insert(text_id, full_text.to_vec());
+      let place = StoredPlace {
+        payload,
+        offset: 0,
+        len,
+        chunk: true,
+      };
+      let len_u32 = u32::try_from(len).unwrap();
+      (
+        StoredRevision {
+          text: text_id,
+          base: base_key,
+          place,
+        },
+        SizedLocator {
+          payload_idx: pidx,
+          place_offset: 0,
+          place_len: len_u32,
+          base_rev,
+          chunk: true,
+        },
+        len_u32,
+      )
+    };
+
+    let files: [(&[u8], u16, usize); 3] =
+      [(b"a.txt", 0x2000, 2), (b"b.txt", 0, 3), (b"c.txt", 0, 3)];
+    let mut cs_prev = NULL_NODE;
+    let mut mf_prev = NULL_NODE;
+    let mut cs_locs = Vec::new();
+    let mut mf_locs = Vec::new();
+    let mut file_locs: BTreeMap<&[u8], Vec<(SizedLocator, u32)>> = BTreeMap::new();
+    let mut manifest_map: BTreeMap<&[u8], Node> = BTreeMap::new();
+    let mut to_let_go = Vec::new();
+    let mut commit_no = 0_u32;
+
+    for &(path, first_flags, revs) in &files {
+      let mut f_prev = NULL_NODE;
+      let mut prev_text: Option<(Vec<u8>, [u8; 32])> = None;
+      for rev in 0..revs {
+        let flags = if rev == 0 { first_flags } else { 0 };
+        let ft = format!(
+          "file {}\nrev {rev}\npayload line {}\n",
+          String::from_utf8_lossy(path),
+          commit_no
+        )
+        .into_bytes();
+        let f_node = crate::node::compute(&f_prev, &NULL_NODE, &ft).unwrap();
+        let (raw_or_delta, base_rev, base_key) = match &prev_text {
+          None => (ft.clone(), crate::index::NONE, None),
+          Some((prev_bytes, prev_key)) => {
+            let mut d = Vec::new();
+            crate::delta::encode_lines(prev_bytes, &ft, &mut d).unwrap();
+            (d, u32::try_from(rev - 1).unwrap(), Some(*prev_key))
+          }
+        };
+        let (f_sr, f_loc, f_len) = add_chunk(&raw_or_delta, base_rev, base_key, &ft);
+        prev_text = Some((ft.clone(), f_sr.text));
+        rows.insert((path.to_vec(), f_node), f_sr);
+        file_locs.entry(path).or_default().push((f_loc, f_len));
+        manifest_map.insert(path, f_node);
+
+        let mut m_text = Vec::new();
+        for (mp, mn) in &manifest_map {
+          m_text.extend_from_slice(mp);
+          m_text.push(0);
+          crate::pushkey::encode_hex(mn, &mut m_text);
+          m_text.push(b'\n');
+        }
+        let m_node = crate::node::compute(&mf_prev, &NULL_NODE, &m_text).unwrap();
+        let (m_sr, m_loc, m_len) = add_chunk(&m_text, crate::index::NONE, None, &m_text);
+        rows.insert((crate::push::intake::MANIFEST_PATH.to_vec(), m_node), m_sr);
+        mf_locs.push((m_loc, m_len));
+
+        let mut c_text = Vec::new();
+        crate::pushkey::encode_hex(&m_node, &mut c_text);
+        c_text.extend_from_slice(
+          format!(
+            "\nauthor\n{commit_no} 0\n{}\n\ncommit {commit_no}",
+            String::from_utf8_lossy(path)
+          )
+          .as_bytes(),
+        );
+        let c_node = crate::node::compute(&cs_prev, &NULL_NODE, &c_text).unwrap();
+        let (c_sr, c_loc, c_len) = add_chunk(&c_text, crate::index::NONE, None, &c_text);
+        rows.insert((crate::push::intake::CHANGELOG_PATH.to_vec(), c_node), c_sr);
+        cs_locs.push((c_loc, c_len));
+
+        let c_cid = store.put_object(&c_text).unwrap();
+        let m_cid = store.put_object(&m_text).unwrap();
+        let f_cid = store.put_object(&ft).unwrap();
+        index
+          .append_changesets(
+            &mut store,
+            &[NewChangeset {
+              node: c_node,
+              p1: cs_prev,
+              p2: NULL_NODE,
+              flags: 0,
+              len: u64::try_from(c_text.len()).unwrap(),
+              text: c_cid,
+              manifest: m_node,
+              closed: false,
+              branch: b"default",
+            }],
+          )
+          .unwrap();
+        index
+          .append_revisions(
+            &mut store,
+            Log::Manifest,
+            &[NewRevision {
+              node: m_node,
+              p1: mf_prev,
+              p2: NULL_NODE,
+              link: c_node,
+              flags: 0,
+              len: u64::try_from(m_text.len()).unwrap(),
+              bytes: m_cid,
+              block: None,
+            }],
+          )
+          .unwrap();
+        index
+          .append_revisions(
+            &mut store,
+            Log::File(path),
+            &[NewRevision {
+              node: f_node,
+              p1: f_prev,
+              p2: NULL_NODE,
+              link: c_node,
+              flags,
+              len: u64::try_from(ft.len()).unwrap(),
+              bytes: f_cid,
+              block: None,
+            }],
+          )
+          .unwrap();
+        to_let_go.push(c_cid);
+        to_let_go.push(m_cid);
+        to_let_go.push(f_cid);
+        cs_prev = c_node;
+        mf_prev = m_node;
+        f_prev = f_node;
+        commit_no = commit_no.saturating_add(1);
+      }
+    }
+    for cid in to_let_go {
+      let _ = store.let_go_object_landed(&cid, &|_| None);
+    }
+
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&cs_prev, &mut heads_hex);
+    let mut base_view_room = Admission::new(8 << 20);
+    let base_view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(64 * 1024, 64), &mut base_view_room),
+    )
+    .unwrap();
+    let mut base_out_room = Admission::new(8 << 20);
+    let base_outgoing =
+      crate::serve::pull::outgoing(&base_view, &heads_hex, &[], &mut base_out_room).unwrap();
+    let (want_wire, _, _, _) =
+      drive_b10_walk(&base_view, &base_outgoing, &rows, &chunks, &texts, false);
+
+    attach_sized_locators_to_index(
+      &mut index,
+      &mut store,
+      &mut encoded,
+      &[
+        (Log::Changelog, &cs_locs),
+        (Log::Manifest, &mf_locs),
+        (Log::File(b"a.txt"), file_locs.get(&b"a.txt"[..]).unwrap()),
+        (Log::File(b"b.txt"), file_locs.get(&b"b.txt"[..]).unwrap()),
+        (Log::File(b"c.txt"), file_locs.get(&b"c.txt"[..]).unwrap()),
+      ],
+    );
+    (index, store, cs_prev, rows, chunks, texts, want_wire)
+  }
+
+  fn drive_r2_b10_walk_counting_file_hits(
+    view: &Indexed<'_>,
+    outgoing: &crate::serve::pull::Outgoing,
+    rows: &BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: &BTreeMap<(crate::index::PayloadId, u64), Vec<u8>>,
+    texts: &BTreeMap<[u8; 32], Vec<u8>>,
+  ) -> (Vec<u8>, u64) {
+    let mut begin_room = Admission::new(8 << 20);
+    let mut walk = super::Walk::begin(
+      view,
+      outgoing,
+      crate::changegroup::Version::V02,
+      &mut begin_room,
+    )
+    .unwrap();
+    let mut got_wire = Vec::new();
+    let mut hits_at_files_entry: Option<u64> = None;
+    for _ in 0..256 {
+      if hits_at_files_entry.is_none() && matches!(walk.at, Some(super::At::Files { .. })) {
+        hits_at_files_entry = Some(crate::render::sized_locator_hits());
+      }
+      if let Some(want) = walk.wants().cloned() {
+        match want {
+          crate::render::Want::Rows { logs } => {
+            let found = logs
+              .iter()
+              .map(|(p, nodes)| {
+                nodes
+                  .iter()
+                  .map(|n| rows.get(&(p.clone(), *n)).copied())
+                  .collect()
+              })
+              .collect();
+            walk.give(Given::Rows(found));
+          }
+          crate::render::Want::Chunks { places } => {
+            let got = places
+              .iter()
+              .map(|p| chunks.get(&(p.payload, p.offset)).unwrap().clone())
+              .collect();
+            walk.give(Given::Chunks(got));
+          }
+          crate::render::Want::Texts {
+            texts: asked_ids, ..
+          } => {
+            let got = asked_ids
+              .iter()
+              .map(|id| texts.get(id).unwrap().clone())
+              .collect();
+            walk.give(Given::Texts(got));
+          }
+        }
+      }
+      let mut turn_room = Admission::new(1 << 20);
+      if !walk.step(view, &mut turn_room, &mut got_wire).unwrap() {
+        break;
+      }
+    }
+    let file_hits = crate::render::sized_locator_hits()
+      .saturating_sub(hits_at_files_entry.expect("must reach At::Files"));
+    (got_wire, file_hits)
+  }
+
+  /// R2 Blocker #2 (`B10`: `file_locator_mode` permanently stuck `false` after any file falls back
+  /// to `Want::Rows`).
+  /// Do: build a 3-file repository (`a.txt` with `flags != 0` forcing `Want::Rows`, followed by
+  /// `b.txt` and `c.txt` with `flags == 0` and valid `b'S'` sized locators), drive `Walk` over all
+  /// files, and compare `sized_locator_hits()` during `At::Files` and final changegroup bytes
+  /// against a serial `Want::Rows`-only baseline.
+  /// Expect: `b.txt` and `c.txt` recover `b'S'` locator mode (`file_locator_hits == 6`), with
+  /// byte-exact changegroup parity against the `Want::Rows` baseline.
+  #[test]
+  fn r2_b10_file_locator_mode_recovers_on_subsequent_files_after_rows_fallback() {
+    let (index, store, tip, rows, chunks, texts, want_wire) = build_r2_b10_multi_file_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&tip, &mut heads_hex);
+    let mut view_room = Admission::new(8 << 20);
+    let view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(64 * 1024, 64), &mut view_room),
+    )
+    .unwrap();
+    let mut out_room = Admission::new(8 << 20);
+    let outgoing = crate::serve::pull::outgoing(&view, &heads_hex, &[], &mut out_room).unwrap();
+    let (got_wire, file_hits) =
+      drive_r2_b10_walk_counting_file_hits(&view, &outgoing, &rows, &chunks, &texts);
+    assert_eq!(
+      file_hits, 6,
+      "files b.txt (3 revs) and c.txt (3 revs) must recover b'S' locator mode after a.txt flags!=0 fallback (got {file_hits} hits)"
+    );
+    assert_eq!(
+      got_wire, want_wire,
+      "multi-file locator recovery must match Want::Rows changegroup byte for byte"
+    );
   }
 }
