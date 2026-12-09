@@ -6170,3 +6170,370 @@ fn p1_3_apply_batch_row_past_window_is_atomic_on_taker_admission_and_cutting() {
     "abandon after RowPastWindow must leak 0 bytes"
   );
 }
+
+/// Builds a valid V03 changegroup payload for a 5-file repository where `a..=d` stay constant
+/// across revisions and `e` evolves across `edits` (`M0` whole, `M1..` real compact deltas).
+fn encode_five_file_cg(
+  commits: &[(Node, Node, Vec<u8>)],
+  manifests: &[(Node, Node, Node, Node, Vec<u8>)],
+  file_groups: &[(&[u8], Vec<(Node, Node, Node, Node, Vec<u8>)>)],
+) -> Vec<u8> {
+  use crate::NULL_NODE;
+  use crate::changegroup::{Changegroup, Revision, Version};
+
+  let cs_deltas: Vec<Vec<u8>> = commits
+    .iter()
+    .map(|(_, _, text)| {
+      let mut d = Vec::new();
+      crate::delta::encode_full_text(text, &mut d).unwrap();
+      d
+    })
+    .collect();
+  let mut revisions = Vec::new();
+  for ((node, p1, _), delta) in commits.iter().zip(&cs_deltas) {
+    revisions.push(Revision {
+      node: *node,
+      p1: *p1,
+      p2: NULL_NODE,
+      base: NULL_NODE,
+      link: *node,
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data: delta,
+      sidedata: None,
+    });
+  }
+  let changelog = 0..revisions.len();
+  let mf_start = revisions.len();
+  for (node, p1, base, link, delta) in manifests {
+    revisions.push(Revision {
+      node: *node,
+      p1: *p1,
+      p2: NULL_NODE,
+      base: *base,
+      link: *link,
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data: delta,
+      sidedata: None,
+    });
+  }
+  let mf_range = mf_start..revisions.len();
+  let mut files = Vec::new();
+  for (path, revs) in file_groups {
+    let start = revisions.len();
+    for (node, p1, base, link, delta) in revs {
+      revisions.push(Revision {
+        node: *node,
+        p1: *p1,
+        p2: NULL_NODE,
+        base: *base,
+        link: *link,
+        flags: 0,
+        info: None,
+        protocol_flags: 0,
+        data: delta,
+        sidedata: None,
+      });
+    }
+    files.push(crate::changegroup::Group {
+      name: *path,
+      revisions: start..revisions.len(),
+    });
+  }
+  let cg = Changegroup {
+    version: Version::V03,
+    revisions,
+    changelog,
+    manifests: mf_range,
+    trees: Vec::new(),
+    files,
+  };
+  let mut out = Vec::new();
+  cg.encode(&mut out).unwrap();
+  out
+}
+
+/// R2 Hg-P3-2 RED->GREEN: Seeding 2 manifests (`M0` whole, `M1` delta with `base != NONE`) and
+/// pushing an incremental manifest chain (first delta on `M1`, final manifest branching back to
+/// `M0`) must record `KeptText.base == Some(blake3(M1))` on `M2`, `Some(blake3(M0))` on the
+/// branch-back manifest, AND exact `Intaken::rebuilt` parity with serial `Intake::step` (`0`).
+#[test]
+fn r2_two_manifest_seeded_incremental_compose_matches_serial_rebuilt() {
+  use crate::{NULL_NODE, delta, node};
+  let hex = |n: &Node| {
+    let mut out = Vec::new();
+    crate::pushkey::encode_hex(n, &mut out);
+    out
+  };
+  let static_files: [(&[u8], &[u8]); 4] = [
+    (b"a_pad_file.txt", b"static content a\n"),
+    (b"b_pad_file.txt", b"static content b\n"),
+    (b"c_pad_file.txt", b"static content c\n"),
+    (b"d_pad_file.txt", b"static content d\n"),
+  ];
+  let mut static_prefix = Vec::new();
+  let mut static_nodes = Vec::new();
+  for (path, text) in static_files {
+    let fn_node = node::compute(&NULL_NODE, &NULL_NODE, text).unwrap();
+    static_nodes.push((path, fn_node, text));
+    static_prefix.extend_from_slice(path);
+    static_prefix.push(0);
+    static_prefix.extend_from_slice(&hex(&fn_node));
+    static_prefix.push(b'\n');
+  }
+
+  // Build 7 commits (0..2 seeded: M0 whole, M1 delta; 2..7 incremental: M2..M5 linear, M6 branch-back to M0).
+  let mut cs_list = Vec::new();
+  let mut mf_nodes = Vec::new();
+  let mut mf_texts = Vec::new();
+  let mut e_revs = Vec::new();
+  let (mut prev_cs, mut prev_mf, mut prev_e) = (NULL_NODE, NULL_NODE, NULL_NODE);
+  for rev in 0..7u32 {
+    let e_text = format!("evolving content rev {rev}\n").into_bytes();
+    let e_node = node::compute(&prev_e, &NULL_NODE, &e_text).unwrap();
+    let mut mf_text = static_prefix.clone();
+    mf_text.extend_from_slice(b"e.txt\0");
+    mf_text.extend_from_slice(&hex(&e_node));
+    mf_text.push(b'\n');
+    let mf_node = node::compute(&prev_mf, &NULL_NODE, &mf_text).unwrap();
+    let files_list: &[u8] = if rev == 0 {
+      b"a_pad_file.txt\nb_pad_file.txt\nc_pad_file.txt\nd_pad_file.txt\ne.txt"
+    } else {
+      b"e.txt"
+    };
+    let cs_text = [
+      &hex(&mf_node)[..],
+      b"\ntest\n0 0\n",
+      files_list,
+      b"\n\nc",
+      rev.to_string().as_bytes(),
+    ]
+    .concat();
+    let cs_node = node::compute(&prev_cs, &NULL_NODE, &cs_text).unwrap();
+    cs_list.push((cs_node, prev_cs, cs_text));
+    mf_nodes.push((mf_node, prev_mf, cs_node));
+    mf_texts.push(mf_text);
+    let mut e_delta = Vec::new();
+    delta::encode_full_text(&e_text, &mut e_delta).unwrap();
+    e_revs.push((e_node, prev_e, NULL_NODE, cs_node, e_delta));
+    (prev_cs, prev_mf, prev_e) = (cs_node, mf_node, e_node);
+  }
+
+  // Seed payload (revs 0..2): M0 whole, M1 delta against M0.
+  let mut m0_delta = Vec::new();
+  delta::encode_full_text(&mf_texts[0], &mut m0_delta).unwrap();
+  let mut m1_delta = Vec::new();
+  delta::encode_lines(&mf_texts[0], &mf_texts[1], &mut m1_delta).unwrap();
+  let seed_mfs = vec![
+    (
+      mf_nodes[0].0,
+      mf_nodes[0].1,
+      NULL_NODE,
+      mf_nodes[0].2,
+      m0_delta,
+    ),
+    (
+      mf_nodes[1].0,
+      mf_nodes[1].1,
+      mf_nodes[0].0,
+      mf_nodes[1].2,
+      m1_delta,
+    ),
+  ];
+  let mut seed_files: Vec<(&[u8], Vec<(Node, Node, Node, Node, Vec<u8>)>)> = static_nodes
+    .iter()
+    .map(|(path, fn_node, text)| {
+      let mut d = Vec::new();
+      delta::encode_full_text(text, &mut d).unwrap();
+      (
+        *path,
+        vec![(*fn_node, NULL_NODE, NULL_NODE, cs_list[0].0, d)],
+      )
+    })
+    .collect();
+  seed_files.push((b"e.txt", e_revs[0..2].to_vec()));
+  let seed_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: encode_five_file_cg(&cs_list[0..2], &seed_mfs, &seed_files),
+    ..stock()
+  };
+
+  let mut serial_idx = HgIndex::new();
+  let mut serial_st = store();
+  let (mut serial_seed, _, _) =
+    intake(&seed_part, &mut serial_idx, &mut serial_st, &mut room()).unwrap();
+  let mut comp_idx = HgIndex::new();
+  let mut comp_st = store();
+  let (mut comp_seed, _, _) = intake(&seed_part, &mut comp_idx, &mut comp_st, &mut room()).unwrap();
+
+  let m0_row = serial_seed.revision(&serial_st, Log::Manifest, 0).unwrap();
+  let m1_row = serial_seed.revision(&serial_st, Log::Manifest, 1).unwrap();
+  assert_eq!(m0_row.base, crate::index::NONE, "M0 must be seeded whole");
+  assert_ne!(m1_row.base, crate::index::NONE, "M1 must be seeded delta");
+  let m0_id = *blake3::hash(&mf_texts[0]).as_bytes();
+  let m1_id = *blake3::hash(&mf_texts[1]).as_bytes();
+
+  // Incremental payload (revs 2..7): M2..M5 delta linearly from M1, M6 branch-backs to M0.
+  let mut inc_mfs = Vec::new();
+  for rev in 2..7usize {
+    let base_idx = if rev == 6 { 0 } else { rev - 1 };
+    let mut d = Vec::new();
+    delta::encode_lines(&mf_texts[base_idx], &mf_texts[rev], &mut d).unwrap();
+    inc_mfs.push((
+      mf_nodes[rev].0,
+      mf_nodes[rev].1,
+      mf_nodes[base_idx].0,
+      mf_nodes[rev].2,
+      d,
+    ));
+  }
+  let inc_files = vec![(&b"e.txt"[..], e_revs[2..7].to_vec())];
+  let inc_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: encode_five_file_cg(&cs_list[2..7], &inc_mfs, &inc_files),
+    ..stock()
+  };
+
+  let (mut serial_fork, serial_intaken, _) =
+    intake(&inc_part, &mut serial_seed, &mut serial_st, &mut room()).unwrap();
+  let (mut comp_fork, comp_intaken, mf_tasks, _, _) =
+    run_compose_plan_full(&inc_part, &mut comp_seed, &mut comp_st, (1 << 20, 256, 1)).unwrap();
+
+  assert!(
+    mf_tasks > 0,
+    "non-vacuity: incremental push must run ManifestComposePlan"
+  );
+  let mf_texts_kept: Vec<&KeptText> = comp_intaken
+    .texts
+    .iter()
+    .filter(|t| t.path == super::MANIFEST_PATH)
+    .collect();
+  assert_eq!(mf_texts_kept.first().unwrap().base, Some(m1_id));
+  assert_eq!(mf_texts_kept.last().unwrap().base, Some(m0_id));
+  assert_eq!(comp_intaken.texts, serial_intaken.texts);
+  assert_eq!(
+    comp_intaken.rebuilt, serial_intaken.rebuilt,
+    "2-manifest seeded compose rebuilt ({}) must match serial ({})",
+    comp_intaken.rebuilt, serial_intaken.rebuilt
+  );
+  assert_hg_index_rows_match((&mut comp_fork, &comp_st), (&mut serial_fork, &serial_st));
+  for idx in [serial_fork, serial_seed, serial_idx] {
+    idx.release(&mut serial_st).unwrap();
+  }
+  for idx in [comp_fork, comp_seed, comp_idx] {
+    idx.release(&mut comp_st).unwrap();
+  }
+}
+
+/// R2 Hg-P3-1 RED->GREEN: Completing a file group (`is_last_in_group == true`) inside
+/// `stage_file_rev` must clear `state.batch_identities` so `commit_bulk_state` never resurrects
+/// closed-file identities into `taker.last_batch_identities`.
+#[test]
+fn r2_stage_file_rev_last_in_group_does_not_resurrect_last_batch_identities() {
+  let f0 = b"file a rev 0\n".to_vec();
+  let f1 = b"file a rev 1\n".to_vec();
+  let f2 = b"file a rev 2\n".to_vec();
+  let (payload, _) = file_push(
+    &[(&f0, None), (&f1, Some(0)), (&f2, Some(1))],
+    ([0; 20], [0; 20], &[]),
+  );
+  let mut idx = HgIndex::new();
+  let mut st = store();
+  let mut admission = Admission::new(1 << 20);
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, payload.as_slice()),
+    &mut idx,
+    &mut st,
+    &mut admission,
+  )
+  .unwrap();
+
+  // Advance through changelog and manifests serially until Stage::Files { file: 0, at: 0 }.
+  while !matches!(taking.taker.stage, super::Stage::Files { file: 0, at: 0 }) {
+    let stepped = taking.step(&payload, &mut st, &mut admission).unwrap();
+    assert_eq!(stepped, Stepped::More);
+  }
+  // Prepare a single-file FileRevChain batch covering all 3 revisions (ending with
+  // is_last_in_group == true) so `stage_file_rev` runs directly.
+  let plan = taking
+    .scan_filerev_plan(
+      &payload,
+      &st,
+      &admission,
+      (0, 0, None, None),
+      (1 << 20, 1 << 20, 64, 2),
+    )
+    .expect("filerev compose plan");
+  let (work, _) = super::ChainComposePlan::FileRev(Box::new(plan))
+    .finish_inline()
+    .expect("filerev finish_inline");
+  let done: Vec<_> = work.into_iter().map(super::verify_batch_item).collect();
+  taking.apply_batch(&mut st, &mut admission, done).unwrap();
+  assert!(
+    taking.taker.last_batch_identities.is_empty(),
+    "closing a file group must not resurrect closed-file last_batch_identities"
+  );
+  taking.abandon(&mut st).unwrap();
+  idx.release(&mut st).unwrap();
+}
+
+/// R2 Hg-P5-1 RED->GREEN: Rejecting a candidate file revision whose newly-inserted external base
+/// is 0 bytes (`added_ext == 0`) must still roll back `external_bases` using explicit
+/// `inserted_ext: bool`.
+#[test]
+fn r2_zero_byte_external_base_rolls_back_on_rejected_candidate() {
+  let empty = Vec::new();
+  let seed1 = b"seeded non-empty rev 1\n".to_vec();
+  let (seed_payload, seed_line) = file_push(
+    &[(&empty, None), (&seed1, Some(0))],
+    ([0; 20], [0; 20], &[]),
+  );
+  let seed_part = ChangegroupPart {
+    version: crate::changegroup::Version::V03,
+    payload: seed_payload,
+    ..stock()
+  };
+  let mut seed_idx = HgIndex::new();
+  let mut st = store();
+  let (mut seeded, _, _) = intake(&seed_part, &mut seed_idx, &mut st, &mut room()).unwrap();
+  let empty_node = seed_line.2[0].0;
+
+  let rev1 = b"rev1 on seed1\n".to_vec();
+  let rev2 = b"rev2 linear ok\n".to_vec();
+  let rev3_big = vec![b'Y'; 4096];
+  let (inc_payload, _) = file_push(
+    &[(&rev1, Some(1)), (&rev2, Some(2)), (&rev3_big, Some(0))],
+    (seed_line.0, seed_line.1, &seed_line.2),
+  );
+  let mut admission = Admission::new(1 << 20);
+  let mut taking = Intake::begin(
+    (crate::changegroup::Version::V03, inc_payload.as_slice()),
+    &mut seeded,
+    &mut st,
+    &mut admission,
+  )
+  .unwrap();
+  while !matches!(taking.taker.stage, super::Stage::Files { file: 0, at: 0 }) {
+    let stepped = taking.step(&inc_payload, &mut st, &mut admission).unwrap();
+    assert_eq!(stepped, Stepped::More);
+  }
+  let plan = taking
+    .scan_filerev_plan(
+      &inc_payload,
+      &st,
+      &admission,
+      (0, 0, None, None),
+      (1 << 20, 256, 256, 2),
+    )
+    .expect("2-rev compose plan before rejected rev3");
+  assert!(
+    !plan.has_external_base(&empty_node),
+    "rejected candidate rev3 must roll back newly inserted 0-byte external base"
+  );
+  taking.abandon(&mut st).unwrap();
+  seeded.release(&mut st).unwrap();
+  seed_idx.release(&mut st).unwrap();
+}

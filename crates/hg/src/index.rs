@@ -2733,7 +2733,7 @@ impl HgIndex {
     let prev_rows = prev.as_ref().map_or(0, |b| b.log_rows.len());
     let cur_rows = cur.as_ref().map_or(0, |b| b.log_rows.len());
     if prev_rows == 0 && cur_rows == 0 {
-      release_pair_holds(store, prev.as_deref(), cur.as_deref())?;
+      release_pair_holds(store, prev.as_deref_mut(), cur.as_deref_mut())?;
       return Ok(0);
     }
     if let Some(batch) = prev.as_deref_mut() {
@@ -2760,7 +2760,7 @@ impl HgIndex {
       self.flush_pair_tail(store, &endings_rows, (prev.as_deref(), cur.as_deref()))?;
       0
     };
-    let released = release_pair_holds(store, prev.as_deref(), cur.as_deref());
+    let released = release_pair_holds(store, prev.as_deref_mut(), cur.as_deref_mut());
     if let Some(staged) = staged_heads {
       self.branch_heads = staged.branch_heads;
       self.topo_heads = staged.topo_heads;
@@ -3155,23 +3155,27 @@ fn pair_encoded_bytes(
   })
 }
 
-/// Releases temporary put holds for `prev` and `cur` once rows take ownership.
+/// Releases and drains temporary put holds for `prev` and `cur` once rows take ownership so an
+/// already-released hold can never be double-released by a subsequent `abort` on error.
 fn release_pair_holds(
   store: &mut ContentStore,
-  prev: Option<&BulkIndexBatch>,
-  cur: Option<&BulkIndexBatch>,
+  prev: Option<&mut BulkIndexBatch>,
+  cur: Option<&mut BulkIndexBatch>,
 ) -> Result<(), Refused> {
   let mut first_err = None;
-  if let Some(batch) = prev
-    && let Err(err) = release_bulk_holds(store, &batch.put_holds)
-  {
-    first_err = Some(err);
+  if let Some(batch) = prev {
+    let holds = core::mem::take(&mut batch.put_holds);
+    if let Err(err) = release_bulk_holds(store, &holds) {
+      first_err = Some(err);
+    }
   }
-  if let Some(batch) = cur
-    && let Err(err) = release_bulk_holds(store, &batch.put_holds)
-    && first_err.is_none()
-  {
-    first_err = Some(err);
+  if let Some(batch) = cur {
+    let holds = core::mem::take(&mut batch.put_holds);
+    if let Err(err) = release_bulk_holds(store, &holds)
+      && first_err.is_none()
+    {
+      first_err = Some(err);
+    }
   }
   match first_err {
     Some(err) => Err(err),
@@ -4407,5 +4411,53 @@ mod topo_heads_tests {
       saw_over_budget,
       "non-vacuity: must hit OverBudget at least once"
     );
+  }
+
+  /// R2 Hg-P4-1 RED->GREEN: `HgIndex::flush_bulk_pair` must drain `put_holds` on `prev` and `cur`
+  /// as holds are released so a release error cannot leave already-released holds for a subsequent
+  /// `abort` to double-release.
+  #[test]
+  fn r2_flush_bulk_pair_drains_put_holds_on_release_error() {
+    use super::{BulkIndexBatch, HgIndex};
+    use slates_vcs::{ContentId, ContentStore};
+
+    let mut store = ContentStore::new(1 << 20, 4096).unwrap();
+    let mut index = HgIndex::new();
+    let valid_prev = store.put_object(b"prev-hold").unwrap();
+    let valid_cur = store.put_object(b"cur-hold").unwrap();
+    let extra_hold = store.put_object(b"cur-hold").unwrap();
+    assert_eq!(valid_cur, extra_hold);
+    let bogus = ContentId([0xEE; 32]);
+
+    let mut prev = BulkIndexBatch::new();
+    prev.note_put_hold(valid_prev);
+    let mut cur = BulkIndexBatch::new();
+    cur.note_put_hold(valid_cur);
+    cur.note_put_hold(bogus);
+
+    let err = index.flush_bulk_pair(&mut store, Some(&mut prev), Some(&mut cur));
+    assert!(
+      err.is_err(),
+      "bogus hold must make release_pair_holds return Err"
+    );
+    assert!(
+      prev.put_holds.is_empty() && cur.put_holds.is_empty(),
+      "released put_holds must be drained before returning Err"
+    );
+    assert!(
+      cur.abort(&mut store).is_ok(),
+      "aborting cur after flush_bulk_pair release error must not double-release"
+    );
+    assert!(
+      prev.abort(&mut store).is_ok(),
+      "aborting prev after flush_bulk_pair release error must not double-release"
+    );
+    // The caller's independent extra hold on `valid_cur` must still exist (not double-released).
+    assert!(
+      store.release(&extra_hold).is_ok(),
+      "extra independent hold must survive flush_bulk_pair + abort"
+    );
+    index.release(&mut store).unwrap();
+    assert_eq!(store.used(), 0);
   }
 }

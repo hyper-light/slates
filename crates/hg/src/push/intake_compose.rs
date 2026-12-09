@@ -1091,15 +1091,15 @@ impl Intake {
       return false;
     };
     let Ok(text_len) = delta::patched_len(resolved.base_len, revision.data) else {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     };
     if text_len > max_item_bytes || text_len > admission.left() {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     }
     let Some(place) = whole_place(revision.base, revision.data, place) else {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     };
     let based_later = self.frame.based_later(&self.frame.0.manifests, at);
@@ -1132,7 +1132,7 @@ impl Intake {
         (workers, max_bytes),
       ) > max_bytes
     {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     }
     if let Some(node) = resolved.intra_base {
@@ -1208,6 +1208,7 @@ impl Intake {
         is_branch_switch: false,
         intra_base: None,
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     if let Some(&len) = acc.batch_lens.get(&revision.base) {
@@ -1218,6 +1219,7 @@ impl Intake {
         is_branch_switch: true,
         intra_base: Some(revision.base),
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     if let Some(ext) = acc.external_bases.get(&revision.base) {
@@ -1228,6 +1230,7 @@ impl Intake {
         is_branch_switch: true,
         intra_base: None,
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     let ext = self.lookup_external_manifest_base(revision.base, extra, store)?;
@@ -1249,6 +1252,7 @@ impl Intake {
       is_branch_switch: true,
       intra_base: None,
       added_ext: len,
+      inserted_ext: true,
     })
   }
 }
@@ -1262,6 +1266,7 @@ struct ResolvedScanBase {
   is_branch_switch: bool,
   intra_base: Option<Node>,
   added_ext: u64,
+  inserted_ext: bool,
 }
 
 impl ResolvedScanBase {
@@ -1273,6 +1278,7 @@ impl ResolvedScanBase {
       is_branch_switch: false,
       intra_base: None,
       added_ext: 0,
+      inserted_ext: false,
     }
   }
 }
@@ -1369,6 +1375,11 @@ pub struct FileRevComposePlan {
 }
 
 impl FileRevComposePlan {
+  #[cfg(test)]
+  pub(in crate::push::intake) fn has_external_base(&self, node: &Node) -> bool {
+    self.external_bases.contains_key(node)
+  }
+
   fn compose_tasks(&self) -> Vec<ComposeTask> {
     let mut tasks = Vec::new();
     for (index, sub) in self.subchains.iter().enumerate() {
@@ -1785,7 +1796,7 @@ impl Intake {
 
   /// Scans single-file revision headers in O(N) using `delta::patched_len` only (zero serial
   /// `delta::apply` on shard 0!) and partitions them into a [`FileRevComposePlan`].
-  pub(super) fn scan_filerev_plan<S: Source + ?Sized>(
+  pub(in crate::push::intake) fn scan_filerev_plan<S: Source + ?Sized>(
     &self,
     payload: &S,
     store: &ContentStore,
@@ -1877,15 +1888,15 @@ impl Intake {
       return false;
     };
     let Ok(text_len) = delta::patched_len(resolved.base_len, revision.data) else {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     };
     if text_len > max_item_bytes || text_len > admission.left() {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     }
     let Some(place) = whole_place(revision.base, revision.data, place) else {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     };
     let based_later = self.frame.based_later(revisions, at);
@@ -1896,7 +1907,7 @@ impl Intake {
       .saturating_add(to_u64(revision.data.len()))
       .saturating_add(to_u64(path.len()))
       .saturating_add(filerev_chain_spec_overhead())
-      .saturating_add(if resolved.is_branch_switch && resolved.added_ext == 0 {
+      .saturating_add(if resolved.is_branch_switch && !resolved.inserted_ext {
         resolved.base_len
       } else {
         0
@@ -1922,7 +1933,7 @@ impl Intake {
         (workers, max_bytes),
       ) > max_bytes
     {
-      acc.rollback_new_external(revision.base, resolved.added_ext > 0);
+      acc.rollback_new_external(revision.base, resolved.inserted_ext);
       return false;
     }
     if let Some(node) = resolved.intra_base {
@@ -2003,6 +2014,7 @@ impl Intake {
         is_branch_switch: false,
         intra_base: None,
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     if let Some(&len) = acc.batch_lens.get(&revision.base) {
@@ -2013,6 +2025,7 @@ impl Intake {
         is_branch_switch: true,
         intra_base: Some(revision.base),
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     if let Some(ext) = acc.external_bases.get(&revision.base) {
@@ -2023,6 +2036,7 @@ impl Intake {
         is_branch_switch: true,
         intra_base: None,
         added_ext: 0,
+        inserted_ext: false,
       });
     }
     let empty_items: &[()] = &[];
@@ -2053,6 +2067,7 @@ impl Intake {
       is_branch_switch: true,
       intra_base: None,
       added_ext: len,
+      inserted_ext: true,
     })
   }
 }

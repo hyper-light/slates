@@ -1097,7 +1097,8 @@ impl Intake {
       node: row.node,
       text: Cow::Owned(text),
       identity: Some(id),
-      rebuilt: row.base != crate::index::NONE,
+      // Serial `intake_manifest.rs` streams manifest chains without incrementing `Intaken::rebuilt`.
+      rebuilt: false,
     }))
   }
 
@@ -1384,7 +1385,9 @@ impl Intake {
     Some(LinearBase {
       bytes: Cow::Owned(owned),
       identity: Some(id),
-      rebuilt: true,
+      // Serial intake increments `Intaken::rebuilt` only on whole-text changelog reads (`take`);
+      // manifests (`intake_manifest`) and files (`intake_patched`) read chains window-by-window.
+      rebuilt: matches!(log, Log::Changelog),
     })
   }
 

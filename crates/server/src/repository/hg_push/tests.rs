@@ -272,7 +272,7 @@ pub(crate) fn changegroup(made: &[Made], which: &[usize]) -> ChangegroupPart {
 }
 
 /// A mandatory part.
-fn taken(id: u32, asks: Asks) -> Taken {
+pub(super) fn taken(id: u32, asks: Asks) -> Taken {
   Taken {
     id,
     mandatory: true,
@@ -380,7 +380,7 @@ type BundledPart = (
 
 /// `unbundle`'s parts as the bundle2 a client sends: its replycaps, check:heads, changegroup, phase-heads and bookmarks
 /// parts, each mandatory, in order, each under its own id (a reply names a part by it). A part of another kind is no push these tests send whole.
-fn bundled(unbundle: &Unbundle) -> Vec<u8> {
+pub(super) fn bundled(unbundle: &Unbundle) -> Vec<u8> {
   use slates_hg::bundle2::{Event, Param, Part};
   let mut payloads: Vec<BundledPart> = Vec::new();
   for part in &unbundle.parts {
@@ -5300,12 +5300,10 @@ fn w7_hg_one_shard_vs_multi_shard_differential_parity() {
   assert_w7_parity_counters(&inline, &one, &four);
 }
 
-/// W7-HG-PUSH: Do: call `named_push` on a 4-shard daemon over a multi-subtree bundle (`>= 8`
-/// content windows) and compare against serial `blake3::Hasher::new_derive_key`.
-/// Expect: bit-exact digest match and non-vacuity `PUSH_NAME_PARALLEL >= 1`.
-#[test]
-fn w7_hg_named_push_parallel_matches_serial_derive_key_bit_exact() {
-  let daemon = w7_stored_daemon("w7-name", 4);
+/// Helper verifying `named_push` bit-exact parity against serial BLAKE3 derive-key and
+/// `PUSH_NAME_PARALLEL >= 1` on a `shards`-shard daemon.
+fn assert_named_push_parallel_on_shards(label: &str, shards: u16) {
+  let daemon = w7_stored_daemon(label, shards);
   let (got, expected, parallel_count) = crate::test_store::run_on_first(
     &daemon,
     || async move {
@@ -5344,12 +5342,25 @@ fn w7_hg_named_push_parallel_matches_serial_derive_key_bit_exact() {
   daemon.stop();
   assert_eq!(
     got, expected,
-    "parallel named_push must match serial BLAKE3 derive-key bit-exact"
+    "{label}: parallel named_push must match serial BLAKE3 derive-key bit-exact"
   );
   assert!(
     parallel_count >= 1,
-    "non-vacuity: PUSH_NAME_PARALLEL must increment on multi-shard multi-subtree bundle"
+    "{label}: non-vacuity: PUSH_NAME_PARALLEL must increment on multi-subtree bundle"
   );
+}
+
+/// W7-HG-PUSH & R2 P3-5: Do: call `named_push` on a 4-shard daemon (and on a 1-shard daemon when
+/// `BulkPool` derives `>= PUSH_NAME_WAVE_MIN` workers) over a multi-subtree bundle (`>= 8`
+/// content windows) and compare against serial `blake3::Hasher::new_derive_key`.
+/// Expect: bit-exact digest match and non-vacuity `PUSH_NAME_PARALLEL >= 1`.
+#[test]
+fn w7_hg_named_push_parallel_matches_serial_derive_key_bit_exact() {
+  assert_named_push_parallel_on_shards("w7-name-4", 4);
+  let cpus = crate::daemon::test_profile().facts.cpus_at_once();
+  if crate::bulk_pool::derived_workers(cpus, 1).get() >= super::PUSH_NAME_WAVE_MIN {
+    assert_named_push_parallel_on_shards("w7-name-1", 1);
+  }
 }
 
 /// W7-HG-PUSH: Do: push a multi-segment history with single-rev tip files, multi-rev tip files,

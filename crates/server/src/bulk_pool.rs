@@ -3478,48 +3478,69 @@ mod tests {
     assert_spawn_job_unrun_recovers_inline(true);
   }
 
-  /// P2-8b RED->GREEN: Parked `BulkPool` helper threads MUST call `slates_hg::revlog_chunk::let_go()`
-  /// when their queue drains before blocking in `blocking_recv()`, retaining zero TLS zstd
-  /// scratch/context heap while idle.
+  /// P2-8b & R2 P4-1 RED->GREEN: Parked `BulkPool` helper threads MUST call
+  /// `slates_hg::revlog_chunk::let_go()` when their queue drains before blocking in
+  /// `blocking_recv()`, retaining zero TLS zstd scratch/context heap while idle. Uses a bounded
+  /// read-only poll loop (never mutating TLS before observing `0`) so busy CI hosts never flake.
   #[test]
   fn p2_8_bulk_pool_helpers_release_revlog_chunk_tls_before_parking() {
     let workers = derived!(1, "1 helper for TLS let_go-before-park test", ["test"]);
     let waiters = derived!(16, "test waiters", ["test"]);
+    let poll_slice_ns = derived!(
+      1_000_000_u64,
+      "1 ms timing-wheel poll slice for helper park check",
+      ["test"]
+    );
+    let poll_deadline = derived!(
+      std::time::Duration::from_secs(5),
+      "5 s bounded deadline for 1 helper thread to park under CI contention",
+      ["test"]
+    );
     let mut pool = BulkPool::start_with(workers, waiters);
 
-    let (warm_bytes, after_park_bytes) = run_on_runtime(1, 16, &pool, async move {
-      let warm_bytes = spawn_job(|| {
-        let mut out = Vec::new();
-        let plain = vec![b'a'; 1024];
-        slates_hg::revlog_chunk::chunk_storage(&plain, &mut out).expect("chunk_storage");
-        out.len()
-      })
-      .join()
-      .await
-      .expect("warm job");
-      // Yield and pause on the timing wheel so the helper drains its inbox and parks.
-      for _ in 0..32 {
-        slates_rt::futures::yield_now().await;
-      }
-      slates_rt::futures::sleep(
-        u64::try_from(std::time::Duration::from_millis(20).as_nanos()).unwrap(),
-      )
-      .await
-      .expect("timing wheel sleep");
-      let after_park_bytes = spawn_job(slates_hg::revlog_chunk::let_go)
+    let (warm_bytes, warm_held, after_park_held, after_park_let_go) =
+      run_on_runtime(1, 16, &pool, async move {
+        let (warm_bytes, warm_held) = spawn_job(|| {
+          let mut out = Vec::new();
+          let plain = vec![b'a'; 1024];
+          slates_hg::revlog_chunk::chunk_storage(&plain, &mut out).expect("chunk_storage");
+          (out.len(), slates_hg::revlog_chunk::held_scratch_bytes())
+        })
         .join()
         .await
-        .expect("probe job");
-      (warm_bytes, after_park_bytes)
-    });
+        .expect("warm job");
+        let started = std::time::Instant::now();
+        let mut observed = warm_held;
+        while started.elapsed() < poll_deadline.get() {
+          slates_rt::futures::sleep(poll_slice_ns.get())
+            .await
+            .expect("timing wheel sleep");
+          observed = spawn_job(slates_hg::revlog_chunk::held_scratch_bytes)
+            .join()
+            .await
+            .expect("read-only TLS probe job");
+          if observed == 0 {
+            break;
+          }
+        }
+        let after_park_let_go = spawn_job(slates_hg::revlog_chunk::let_go)
+          .join()
+          .await
+          .expect("final let_go probe job");
+        (warm_bytes, warm_held, observed, after_park_let_go)
+      });
 
     assert!(
-      warm_bytes > 0,
-      "non-vacuity: warm chunk_storage wrote frame"
+      warm_bytes > 0 && warm_held > 0,
+      "non-vacuity: warm chunk_storage wrote frame ({warm_bytes}B) and populated TLS scratch ({warm_held}B)"
     );
     assert_eq!(
-      after_park_bytes, 0,
-      "parked BulkPool helper must retain 0 bytes of revlog_chunk TLS scratch, got {after_park_bytes}"
+      after_park_held, 0,
+      "parked BulkPool helper must release revlog_chunk TLS scratch before parking, still held {after_park_held}B"
+    );
+    assert_eq!(
+      after_park_let_go, 0,
+      "parked BulkPool helper must retain 0 bytes on final let_go, got {after_park_let_go}"
     );
     pool.stop();
   }

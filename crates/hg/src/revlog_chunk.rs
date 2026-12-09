@@ -431,7 +431,8 @@ pub fn inline(may_inline: bool, data: u64) -> bool {
   may_inline && data < MAX_INLINE_DATA
 }
 
-/// `plain`'s chunk made and handed to `then`, the pass counted.
+/// `plain`'s chunk made and handed to `then`, the pass counted. Always trims `STATE.frame` back
+/// within [`decode_window_bytes`] on both `Ok` and `Err` exits, matching [`chunk_storage`].
 fn stored<T>(
   plain: &[u8],
   pass: Pass,
@@ -441,17 +442,9 @@ fn stored<T>(
   let made = STATE.with(|state| {
     let mut state = state.try_borrow_mut().map_err(|_| ChunkRefused::NoState)?;
     let State { context, frame } = &mut *state;
-    let stored = if plain.is_empty() {
-      Stored::Empty
-    } else if plain.len() >= SHORTEST_COMPRESSED && framed(context, frame, plain)? < plain.len() {
-      Stored::Framed(frame.as_slice())
-    } else if plain.first() == Some(&0) {
-      Stored::Raw(plain)
-    } else {
-      Stored::Marked(plain)
-    };
-    let length = stored.len();
-    Ok((then(&stored), length))
+    let res = stored_with(context, frame, plain, then);
+    trim_scratch(frame, decode_window_bytes());
+    res
   });
   let (answer, length) = made?;
   let spent = now_ns().saturating_sub(start);
@@ -468,6 +461,26 @@ fn stored<T>(
     counts.set(now);
   });
   Ok(answer)
+}
+
+/// Inner encoder invoked by [`stored`] so [`trim_scratch`] always runs on both `Ok` and `Err`.
+fn stored_with<T>(
+  context: &mut Option<CCtx<'static>>,
+  frame: &mut Vec<u8>,
+  plain: &[u8],
+  then: impl FnOnce(&Stored<'_>) -> T,
+) -> Result<(T, u64), ChunkRefused> {
+  let stored = if plain.is_empty() {
+    Stored::Empty
+  } else if plain.len() >= SHORTEST_COMPRESSED && framed(context, frame, plain)? < plain.len() {
+    Stored::Framed(frame.as_slice())
+  } else if plain.first() == Some(&0) {
+    Stored::Raw(plain)
+  } else {
+    Stored::Marked(plain)
+  };
+  let length = stored.len();
+  Ok((then(&stored), length))
 }
 
 /// Appends `plain`'s stored revlog chunk to `out` at [`STORAGE_ZSTD_LEVEL`], reusing this thread's
@@ -635,6 +648,34 @@ pub fn take_counts() -> ChunkCounts {
   COUNTS.with(|counts| counts.replace(ChunkCounts::default()))
 }
 
+/// Read-only total byte capacity currently retained in this thread's revlog-chunk TLS scratch
+/// buffers (`STATE.frame`, `STORAGE_STATE.frame`, and `DECODE_STATE.scratch`) without releasing
+/// them.
+pub fn held_scratch_bytes() -> u64 {
+  let comp = STATE
+    .try_with(|state| {
+      state
+        .try_borrow()
+        .map_or(0, |state| to_u64(state.frame.capacity()))
+    })
+    .unwrap_or(0);
+  let storage_comp = STORAGE_STATE
+    .try_with(|state| {
+      state
+        .try_borrow()
+        .map_or(0, |state| to_u64(state.frame.capacity()))
+    })
+    .unwrap_or(0);
+  let decomp = DECODE_STATE
+    .try_with(|state| {
+      state
+        .try_borrow()
+        .map_or(0, |state| to_u64(state.scratch.capacity()))
+    })
+    .unwrap_or(0);
+  comp.saturating_add(storage_comp).saturating_add(decomp)
+}
+
 /// Drops this thread's zstd compression/decompression contexts and buffers (a shard gone idle):
 /// the bytes the buffers held.
 pub fn let_go() -> u64 {
@@ -756,6 +797,27 @@ mod tests {
     assert_eq!(
       cap, 0,
       "chunk_storage must drop oversized frame allocation (capacity == 0), got {cap}"
+    );
+    let _ = let_go();
+  }
+
+  /// R2 Hg-P3-4 RED->GREEN: `stored` (`chunk` / `chunk_len`) must release oversized `STATE.frame`
+  /// back to capacity `0` whenever a large blob grows it past `decode_window_bytes`, matching
+  /// `chunk_storage`.
+  #[test]
+  fn r2_stored_trims_oversized_frame_scratch_to_zero() {
+    let _ = let_go();
+    let window = decode_window_bytes();
+    let big_len = window.saturating_mul(4).saturating_add(4096);
+    let big_plain: Vec<u8> = (0..big_len)
+      .map(|i| u8::try_from((i.wrapping_mul(19)) & 0xff).unwrap_or(0))
+      .collect();
+    let mut out = Vec::new();
+    chunk(&big_plain, Pass::Send, &mut out).unwrap();
+    let cap = super::STATE.with(|s| s.borrow().frame.capacity());
+    assert_eq!(
+      cap, 0,
+      "revlog_chunk::stored must drop oversized STATE.frame allocation (capacity == 0), got {cap}"
     );
     let _ = let_go();
   }

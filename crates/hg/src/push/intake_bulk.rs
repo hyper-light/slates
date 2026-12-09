@@ -565,7 +565,9 @@ impl Intake {
     Some(PrepManifestBase {
       bytes: Cow::Owned(owned),
       identity: Some(id),
-      rebuilt: true,
+      // Serial `intake_manifest.rs` reads manifest chains window-by-window and never increments
+      // `Intaken::rebuilt`; keep bulk compose counts bit-exact with serial.
+      rebuilt: false,
     })
   }
 }
@@ -1821,6 +1823,7 @@ impl Taker {
       state.next_rev = None;
       state.logged = false;
       state.staged_revs.clear();
+      state.batch_identities.clear();
     } else {
       state.next_rev = Some(rev.saturating_add(1));
       state.logged = true;

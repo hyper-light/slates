@@ -341,6 +341,11 @@ mod tests {
       big.len() > 2_000_000,
       "payload must span multiple zstd windows"
     );
+    let mut boundary_exact = Vec::with_capacity(1 << 17);
+    while boundary_exact.len() < (1 << 17) {
+      boundary_exact.extend_from_slice(b"exact_block_boundary_line_0123456789\n");
+    }
+    boundary_exact.truncate(1 << 17);
     let mut boundary_plus_one = Vec::with_capacity((1 << 17) + 1);
     while boundary_plus_one.len() < (1 << 17) + 1 {
       boundary_plus_one.extend_from_slice(b"block_boundary_test_line_0123456789\n");
@@ -348,10 +353,42 @@ mod tests {
     boundary_plus_one.truncate((1 << 17) + 1);
     vec![
       b"leading-small-delta-prefix-bytes-0123456789abcdef0123456789".to_vec(),
+      boundary_exact,
       boundary_plus_one,
       ja_po,
       big,
     ]
+  }
+
+  /// R2 Hg-P3-3: Verifies live libzstd bit-identity right across `ZSTD_STREAM_BLOCK_BYTES`
+  /// (`131_072` and `131_073`) under `budget = 1`, `65_536`, `131_072`, and `u64::MAX`.
+  #[test]
+  fn exact_zstd_block_boundary_is_bit_identical_across_all_budgets() {
+    let make = |len: usize| -> Vec<u8> {
+      let mut out = Vec::with_capacity(len);
+      let mut line = 0_u32;
+      while out.len() < len {
+        out.extend_from_slice(format!("boundary_entry_{line:06}_abcdefghijkl\n").as_bytes());
+        line = line.wrapping_add(1);
+      }
+      out.truncate(len);
+      out
+    };
+    let deltas = vec![make(1 << 17), make((1 << 17) + 1)];
+    let (texts, slice) = laid(&deltas);
+    let mut expected = Vec::new();
+    for delta in &deltas {
+      crate::revlog_chunk::chunk_storage(delta, &mut expected).unwrap();
+    }
+    for budget in [1_u64, 65_536, 131_072, u64::MAX] {
+      let mut chunked = Chunked::begin(texts.len()).unwrap();
+      while chunked.step((&texts, &slice), budget).unwrap() {}
+      let (payload, _) = chunked.finish();
+      assert_eq!(
+        payload, expected,
+        "budget {budget}: 131_072 / 131_073 diverged from chunk_storage"
+      );
+    }
   }
 
   /// P1-4 (R8 determinism across all step budgets on multi-MiB payloads):

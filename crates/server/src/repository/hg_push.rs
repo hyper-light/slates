@@ -4773,7 +4773,7 @@ async fn drain_cancelled_pipeline_worker(
     held.forget().await;
   }
   while let Ok(mut leftover) = in_rx.recv().await {
-    release_orphan_held(&mut leftover.held, true);
+    release_orphan_held(&mut leftover.held, false);
   }
 }
 
@@ -4791,7 +4791,7 @@ async fn run_segment_pipeline_worker(
 ) {
   while let Ok(QueuedSegment { mut held, parts }) = in_rx.recv().await {
     if !matches!(cancel_rx.try_recv(), Ok(None)) {
-      release_orphan_held(&mut held, true);
+      release_orphan_held(&mut held, false);
       continue;
     }
     let ok = land_held_buffered_with_parts(&disk, repository, &held, parts)
@@ -5646,11 +5646,17 @@ impl VerifyPool {
       self.bulk_in_flight = self.bulk_in_flight.saturating_sub(1);
       if let Some(items) = done.aborted_items.take() {
         if self.batches.iter().any(|batch| batch.seq == done.batch_seq) {
-          self.pending_slices.push_front(VerifySlice {
-            batch_seq: done.batch_seq,
-            weight: done.weight,
-            items,
-          });
+          let pos = self
+            .pending_slices
+            .partition_point(|slice| slice.batch_seq < done.batch_seq);
+          self.pending_slices.insert(
+            pos,
+            VerifySlice {
+              batch_seq: done.batch_seq,
+              weight: done.weight,
+              items,
+            },
+          );
         }
         return true;
       }
@@ -6012,15 +6018,15 @@ impl VerifyPool {
   async fn finish_front_local(&mut self) -> Option<Vec<slates_hg::push::intake::BatchDone>> {
     let front_seq = self.batches.front()?.seq;
     let mut local_items = Vec::new();
-    while self
-      .pending_slices
-      .front()
-      .is_some_and(|slice| slice.batch_seq == front_seq)
-    {
-      if let Some(slice) = self.pending_slices.pop_front() {
+    let mut remaining = VecDeque::with_capacity(self.pending_slices.len());
+    while let Some(slice) = self.pending_slices.pop_front() {
+      if slice.batch_seq == front_seq {
         local_items.extend(slice.items);
+      } else {
+        remaining.push_back(slice);
       }
     }
+    self.pending_slices = remaining;
     let count = u64::try_from(local_items.len()).unwrap_or(u64::MAX);
     if count > 0 {
       let _ = crate::state::with_state(|state| state.count(HG_PUSH_ORIGIN_VERIFY_ITEMS, count));
@@ -6212,7 +6218,7 @@ async fn resolve_prepared_batch(
         return Some(plan.finish(Vec::new()));
       }
       let bulk_workers = crate::bulk_pool::worker_count();
-      if bulk_workers > 0 && tasks.len() >= 2 {
+      if bulk_workers > 0 {
         let compose_fut = core::pin::pin!(crate::bulk_pool::run_batch(
           tasks,
           slates_hg::push::intake::run_compose_task,
@@ -6573,7 +6579,13 @@ async fn finish_stepped_done(
   if let Err(outcome) = flush_all_segments((pipeline, verify_pool), taking, room, run).await? {
     return Some(Err(outcome));
   }
-  release_deferred_file_bases(run, &mut pipeline.deferred, &mut taking.let_go_costs).await?;
+  release_deferred_file_bases(
+    run,
+    &mut pipeline.deferred,
+    taking.tip_retain.as_ref().map(|retain| &retain.windows),
+    &mut taking.let_go_costs,
+  )
+  .await?;
   Some(Ok(true))
 }
 
@@ -7058,12 +7070,16 @@ async fn prehash_segment_sections_paced(
 /// Computes pre-hashed `(Record, Payload, Texts)` sections in parallel across 2 `BulkPool` helpers
 /// (or cooperatively paced on the origin shard when `bulk_workers == 0`, R8) while keeping
 /// `verify_pool` fed.
+///
+/// Outer `None` indicates ONLY that shard state went away (`with_state` returned `None`); inner
+/// `None` indicates hash/allocation/unpack refusal (including incomplete `BulkPool` results) on a
+/// healthy shard so [`prepare_held_segment`] maps it to Mercurial `UNLANDED` rather than HTTP `503`.
 async fn prehash_segment_sections(
   written: Vec<u8>,
   (chunks, places): super::hg_run::Chunks,
   kept: Vec<slates_hg::push::intake::KeptText>,
   verify_pool: &mut VerifyPool,
-) -> Option<PrehashedSegmentParts> {
+) -> Option<Option<PrehashedSegmentParts>> {
   let (window, slice_bytes, bulk_workers) = crate::state::with_state(|state| {
     let window = state
       .vcs_stores
@@ -7074,6 +7090,10 @@ async fn prehash_segment_sections(
       .max(1);
     (window, slice_bytes, crate::bulk_pool::worker_count())
   })?;
+  #[cfg(test)]
+  if TEST_PREHASH_REFUSED.with(|refused| refused.replace(false)) {
+    return Some(None);
+  }
   if bulk_workers > 0 {
     let tasks = vec![
       SectionHashTask::Record { written, window },
@@ -7088,9 +7108,9 @@ async fn prehash_segment_sections(
     let results = verify_pool
       .await_while_pumping_and_stealing(fut, true)
       .await;
-    return unpack_section_hash_results(results);
+    return Some(unpack_section_hash_results(results));
   }
-  prehash_segment_sections_paced(written, (chunks, places), kept, window, slice_bytes).await
+  Some(prehash_segment_sections_paced(written, (chunks, places), kept, window, slice_bytes).await)
 }
 
 /// Builds `segment`'s record bytes and chunks its payload — launching the first multi-shard zstd
@@ -7136,8 +7156,11 @@ async fn prepare_held_segment(
     return unlanded();
   };
   let kept = core::mem::take(&mut segment.texts);
-  let (record_sec, payload_sec, texts_sec, places, kept) =
-    prehash_segment_sections(written, chunks, kept, verify_pool).await?;
+  let Some((record_sec, payload_sec, texts_sec, places, kept)) =
+    prehash_segment_sections(written, chunks, kept, verify_pool).await?
+  else {
+    return unlanded();
+  };
   segment.texts = kept;
   let held = crate::state::with_state(|state| {
     super::hg_run::segment_held_prehashed(
@@ -7548,7 +7571,7 @@ async fn let_go_entries_paced(
   run: &mut super::hg_run::Run,
   to_release: Vec<slates_hg::filerev::FileContents>,
   kept: u64,
-  excluded: &HashSet<slates_vcs::ContentId>,
+  excluded: &[&HashSet<slates_vcs::ContentId>],
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
   let mut freed = 0u64;
@@ -7591,10 +7614,12 @@ fn active_base_defer_budget(room_left: u64) -> u64 {
 }
 
 /// Drains any remaining deferred active-base file entries unconditionally once intake reaches
-/// `Stepped::Done` so zero non-tip file windows survive past `take_sliced`.
+/// `Stepped::Done` so zero non-tip file windows survive past `take_sliced`, while preserving any
+/// window retained by `TipRetain` (`tip_windows`).
 async fn release_deferred_file_bases(
   run: &mut super::hg_run::Run,
   deferred: &mut DeferredFileBases,
+  tip_windows: Option<&HashSet<slates_vcs::ContentId>>,
   costs: &mut vcs_store::TurnCosts,
 ) -> Option<()> {
   deferred.active_windows.clear();
@@ -7603,8 +7628,11 @@ async fn release_deferred_file_bases(
     return Some(());
   }
   let entries = core::mem::take(&mut deferred.entries);
-  let empty = HashSet::new();
-  let_go_entries_paced(run, entries, 0, &empty, costs).await
+  let excluded: &[&HashSet<slates_vcs::ContentId>] = match tip_windows.as_ref() {
+    Some(tip) if !tip.is_empty() => core::slice::from_ref(tip),
+    _ => &[],
+  };
+  let_go_entries_paced(run, entries, 0, excluded, costs).await
 }
 
 /// Lets go of a landed segment's file texts a slice a borrow, yielding between
@@ -7629,14 +7657,18 @@ async fn segment_let_go(
     };
     filter_active_file_bases(state, tip_filtered, taking.intake.as_ref(), deferred)
   })?;
-  let_go_entries_paced(
-    run,
-    to_release,
-    kept,
-    &deferred.active_windows,
-    &mut taking.let_go_costs,
-  )
-  .await
+  let active = &deferred.active_windows;
+  let pair: [&HashSet<slates_vcs::ContentId>; 2];
+  let excluded: &[&HashSet<slates_vcs::ContentId>] =
+    match taking.tip_retain.as_ref().map(|retain| &retain.windows) {
+      Some(tip) if !tip.is_empty() => {
+        pair = [active, tip];
+        &pair
+      }
+      _ if !active.is_empty() => core::slice::from_ref(&active),
+      _ => &[],
+    };
+  let_go_entries_paced(run, to_release, kept, excluded, &mut taking.let_go_costs).await
 }
 
 /// Counter: the turns a push's or an import's segment payloads were made into stock's revlog chunks in ([`chunk_turn`];
@@ -8642,6 +8674,10 @@ thread_local! {
   /// A test's refusal of the next push's increments held ahead, once, as a content store full for now refuses them
   /// (`BudgetExceeded`), so the push's wait for room is met by use (w-interop's ubuntu find at revision 12,000).
   pub(crate) static TEST_HOLD_REFUSED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+  /// A test's refusal of the next segment's `prehash_segment_sections`, once (R2 P1: verifies hash/alloc/unpack
+  /// refusal on a healthy shard returns Mercurial `UNLANDED` rather than HTTP `503` / `None`).
+  pub(crate) static TEST_PREHASH_REFUSED: core::cell::Cell<bool> =
+    const { core::cell::Cell::new(false) };
   /// A test's room left to the next push's steps once its begin is taken (0: none), taken once: a learned room leaving
   /// its bookkeeping nothing, as on w-interop's runners.
   pub(crate) static TEST_STEP_ROOM: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
@@ -9411,11 +9447,32 @@ fn merge_derive_key_cvs(
   Some(*blake3::hazmat::merge_subtrees_root(left, right, mode).as_bytes())
 }
 
-/// Scatters parallel `blake3::hazmat` derive-key subtree hashing across remote shards
-/// (`ComputeScatter::launch_remote`) in bounded waves of `wave_width` subtrees, counting
-/// [`PUSH_NAME_PARALLEL`] on completion.
+/// Runs one parallel wave of `PushNameSubtree` hashing across parked `BulkPool` helpers (when
+/// `use_bulk_pool` is true) or remote shards (`ComputeScatter::launch_remote`), returning `None`
+/// if workers returned an incomplete wave.
+async fn run_push_name_wave(
+  (origin, shards, quantum_ns, use_bulk_pool): (u16, &[u16], u64, bool),
+  batch: Vec<PushNameSubtree>,
+) -> Option<Vec<blake3::hazmat::ChainingValue>> {
+  let expected = batch.len();
+  let wave = if use_bulk_pool {
+    crate::bulk_pool::run_batch(batch, hash_push_name_subtree).await
+  } else {
+    let weight =
+      |item: &PushNameSubtree| u64::try_from(item.bytes.len()).unwrap_or(u64::MAX).max(1);
+    let work: fn(PushNameSubtree) -> blake3::hazmat::ChainingValue = hash_push_name_subtree;
+    crate::xshard::ComputeScatter::launch_remote(origin, shards, batch, weight, work, quantum_ns)
+      .finish()
+      .await?
+  };
+  (wave.len() == expected).then_some(wave)
+}
+
+/// Scatters parallel `blake3::hazmat` derive-key subtree hashing across `BulkPool` helpers or
+/// remote shards in bounded waves of `wave_width` subtrees, counting [`PUSH_NAME_PARALLEL`] on
+/// completion.
 async fn named_push_parallel(
-  (origin, shards, quantum_ns): (u16, &[u16], u64),
+  dispatch: (u16, &[u16], u64, bool),
   repository: RepositoryId,
   bundle: &[u8],
   (subtree_len, subtree_count, wave_width): (usize, usize, usize),
@@ -9435,13 +9492,7 @@ async fn named_push_parallel(
         (index, subtree_len),
       )?);
     }
-    let weight =
-      |item: &PushNameSubtree| u64::try_from(item.bytes.len()).unwrap_or(u64::MAX).max(1);
-    let work: fn(PushNameSubtree) -> blake3::hazmat::ChainingValue = hash_push_name_subtree;
-    let wave =
-      crate::xshard::ComputeScatter::launch_remote(origin, shards, batch, weight, work, quantum_ns)
-        .finish()
-        .await?;
+    let wave = run_push_name_wave(dispatch, batch).await?;
     cvs.extend(wave);
     next = next.checked_add(take)?;
   }
@@ -9460,8 +9511,9 @@ async fn named_push_parallel(
 
 /// A push's name (module docs, "The driver"; A-618: every work's identity begins with it), hashed
 /// from `repository.bytes || bundle` under `PUSH_NAME_CONTEXT` derive-key mode: scatters parallel
-/// `blake3::hazmat` subtree hashing across remote shards in bounded waves above the derived
-/// parallel threshold, and cooperates via `hashed_sliced` on single-shard daemons or smaller
+/// `blake3::hazmat` subtree hashing across parked `BulkPool` helpers (including 1-shard daemons,
+/// R8) or remote shards in bounded waves above the derived parallel threshold, and cooperates via
+/// `hashed_sliced` when fewer than [`PUSH_NAME_WAVE_MIN`] workers are available or on smaller
 /// bundles (A-767 C1, R8).
 async fn named_push(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
   let scatter = crate::state::with_state(|state| {
@@ -9474,11 +9526,17 @@ async fn named_push(repository: RepositoryId, bundle: &[u8]) -> [u8; 32] {
     && let Some(logical_len) = repository.bytes.len().checked_add(bundle.len())
   {
     let subtree_count = logical_len.div_ceil(subtree_len.max(1));
-    let remote_workers = shards.len().saturating_sub(1);
-    let wave_width = push_name_wave_width(subtree_count, remote_workers, subtree_len);
+    let bulk_workers = crate::bulk_pool::worker_count();
+    let use_bulk_pool = bulk_workers >= PUSH_NAME_WAVE_MIN;
+    let workers = if use_bulk_pool {
+      bulk_workers
+    } else {
+      shards.len().saturating_sub(1)
+    };
+    let wave_width = push_name_wave_width(subtree_count, workers, subtree_len);
     if wave_width >= PUSH_NAME_WAVE_MIN
       && let Some(digest) = named_push_parallel(
-        (origin, &shards, quantum_ns),
+        (origin, &shards, quantum_ns, use_bulk_pool),
         repository,
         bundle,
         (subtree_len, subtree_count, wave_width),
@@ -11868,8 +11926,11 @@ mod verify_pool_tests {
     );
   }
 
-  /// P1-5 RED->GREEN: A 1-shard daemon with parked `BulkPool` helpers MUST run the exact same
-  /// unified `BulkPool` code path (zero `shards.len() > 1` R8 mode switches).
+  /// P1-5 & R2 P3-2 RED->GREEN: A 1-shard daemon with parked `BulkPool` helpers MUST run the exact
+  /// same unified `BulkPool` code path (zero `shards.len() > 1` R8 mode switches) AND match FULL
+  /// [`CommittedHgSnapshot`] (including non-vacuous `sized: Option<u32>` lengths on every
+  /// changeset, manifest, and file row) 3-way across 1-shard inline, 1-shard unified `BulkPool`,
+  /// and 4-shard `BulkPool`.
   #[test]
   fn p1_5_single_shard_daemon_uses_unified_bulk_pool_path() {
     let cpus = crate::daemon::test_profile().facts.cpus_at_once();
@@ -11877,10 +11938,28 @@ mod verify_pool_tests {
       return;
     }
     let part = multi_branch_bulk_part(72, 24 << 10);
-    let (_snap, counts) = run_differential_push_on_daemon("p1-5-1shard-unified", 1, true, part);
+    let (inline_snap, _) =
+      run_differential_push_on_daemon("p1-5-1shard-inline", 1, false, part.clone());
+    let (one_snap, one_counts) =
+      run_differential_push_on_daemon("p1-5-1shard-unified", 1, true, part.clone());
+    let (four_snap, _) = run_differential_push_on_daemon("p1-5-4shard-bulk", 4, true, part);
+    assert_eq!(
+      one_snap, inline_snap,
+      "R8 3-way parity: 1-shard unified CommittedHgSnapshot must match 1-shard inline"
+    );
+    assert_eq!(
+      one_snap, four_snap,
+      "R8 3-way parity: 1-shard unified CommittedHgSnapshot must match 4-shard"
+    );
     assert!(
-      counts.0 > 0 && counts.1 > 0 && counts.2 > 0,
-      "1-shard daemon must use BulkPool verify batches, slices, and zstd waves (R8), got {counts:?}"
+      one_snap.cs_contents.iter().all(|row| row.3.is_some())
+        && one_snap.mf_contents.iter().all(|row| row.4.is_some())
+        && one_snap.file_contents.iter().all(|row| row.4.is_some()),
+      "non-vacuity: every committed cs/mf/file row must carry populated sized lengths"
+    );
+    assert!(
+      one_counts.0 > 0 && one_counts.1 > 0 && one_counts.2 > 0,
+      "1-shard daemon must use BulkPool verify batches, slices, and zstd waves (R8), got {one_counts:?}"
     );
   }
 
@@ -12263,11 +12342,12 @@ mod verify_pool_tests {
           };
           let mut excluded = std::collections::HashSet::new();
           excluded.insert(win1);
+          let excluded_ref = &excluded;
           let mut costs = crate::vcs_store::TurnCosts::ZERO;
           let (freed, taken) = super::super::hg_run::let_go_landed_slice_paced_excluding(
             state,
             core::slice::from_ref(&bystander_entry),
-            &excluded,
+            core::slice::from_ref(&excluded_ref),
             &mut costs,
           );
           assert_eq!(taken, 1);
@@ -12299,6 +12379,273 @@ mod verify_pool_tests {
     assert!(
       freed > 0,
       "non-active bystander bytes must be counted freed"
+    );
+  }
+
+  /// R2 Blocker #1 [P1] RED->GREEN: Hash/alloc/unpack refusal in `prehash_segment_sections` on a
+  /// healthy shard MUST map to `Some(PushOutcome::Refused(...UNLANDED...))` (never `None` / HTTP
+  /// `503` / SSH `not_served`).
+  #[test]
+  fn r2_p1_prehash_refusal_returns_unlanded_not_503() {
+    let daemon = verify_test_daemon("r2-p1-prehash", 1);
+    let outcome = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let owner = slates_db::catalog::Principal::Uid {
+          host: slates_db::HostId(0),
+          uid: 1234,
+        };
+        let repo = crate::test_store::created(
+          &owner,
+          (
+            "r2-p1-repo",
+            slates_ipc::protocol::VcsTool::Mercurial,
+            slates_ipc::protocol::ObjectFormat::Sha1,
+            "branch:default:0",
+          ),
+        )
+        .await
+        .0;
+        let part = linear_part(4);
+        let unbundle = slates_hg::push::Unbundle {
+          parts: vec![super::tests::taken(
+            0,
+            slates_hg::push::Asks::Changegroup(part),
+          )],
+        };
+        let raw = super::tests::bundled(&unbundle);
+        let mut room = slates_hg::Admission::new(1 << 24);
+        super::TEST_PREHASH_REFUSED.with(|flag| flag.set(true));
+        let res = super::unbundle(
+          repo,
+          (&owner, &slates_hg::push::check::HeadsArgument::Force, &raw),
+          &mut room,
+        )
+        .await;
+        super::TEST_PREHASH_REFUSED.with(|flag| flag.set(false));
+        res
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    let Some(super::PushOutcome::Refused(reply)) = outcome else {
+      panic!("expected Some(PushOutcome::Refused(UNLANDED)), got {outcome:?}");
+    };
+    let mut bytes = Vec::new();
+    reply.encode(&mut bytes).expect("encode reply");
+    let needle = super::UNLANDED;
+    assert!(
+      bytes.windows(needle.len()).any(|w| w == needle),
+      "refusal payload must contain UNLANDED words, got {:?}",
+      String::from_utf8_lossy(&bytes)
+    );
+    // Also confirm `prehash_segment_sections` returns outer `None` ONLY when off-shard (shard gone).
+    let mut pool = VerifyPool::default();
+    let mut fut = core::pin::pin!(super::prehash_segment_sections(
+      b"rec".to_vec(),
+      (Vec::new(), Vec::new()),
+      Vec::new(),
+      &mut pool,
+    ));
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    assert!(
+      matches!(
+        core::future::Future::poll(fut.as_mut(), &mut cx),
+        core::task::Poll::Ready(None)
+      ),
+      "off-shard prehash_segment_sections must still return outer None"
+    );
+  }
+
+  /// Helper asserting `VerifyPool::release_worker_credit` + `finish_front_local` completes batch 0
+  /// when speculative `BulkPool` slices abort in `abort_order` (`[0, 1]` or `[1, 0]`).
+  async fn assert_aborted_bulk_slice_order_case(abort_order: [u64; 2]) {
+    let part = linear_part(4);
+    let mut all = sample_changelog_batch(&part);
+    let b1_work = all.split_off(2);
+    let b0_work = all;
+    assert_eq!((b0_work.len(), b1_work.len()), (2, 2));
+
+    let mut pool = VerifyPool {
+      initialized: true,
+      bulk_slots: 2,
+      bulk_in_flight: 2,
+      quantum_ns: 1_000_000,
+      quantum_slice_bytes: 1 << 16,
+      ..VerifyPool::default()
+    };
+    pool.batches.push_back(QueuedBatch::new(0, 2, None, None));
+    pool.batches.push_back(QueuedBatch::new(1, 2, None, None));
+
+    let mut slices = std::collections::HashMap::new();
+    slices.insert(0u64, b0_work.into_iter().enumerate().collect::<Vec<_>>());
+    slices.insert(1u64, b1_work.into_iter().enumerate().collect::<Vec<_>>());
+
+    for seq in abort_order {
+      let items = slices.remove(&seq).expect("slice items");
+      let done = VerifySliceDone {
+        worker_idx: super::VERIFY_BULK_WORKER_IDX,
+        batch_seq: seq,
+        weight: 64,
+        results: Vec::new(),
+        aborted_items: Some(items),
+      };
+      pool.apply_worker_done(done);
+    }
+
+    let seqs: Vec<u64> = pool.pending_slices.iter().map(|s| s.batch_seq).collect();
+    assert_eq!(
+      seqs,
+      vec![0, 1],
+      "abort order {abort_order:?}: pending_slices must stay ordered [0, 1], got {seqs:?}"
+    );
+    let front_done = pool.finish_front_local().await;
+    assert_eq!(
+      front_done.as_ref().map(Vec::len),
+      Some(2),
+      "abort order {abort_order:?}: finish_front_local must complete batch 0 cleanly"
+    );
+    assert_eq!(pool.pending_slices.len(), 1);
+    assert_eq!(pool.pending_slices.front().map(|s| s.batch_seq), Some(1));
+  }
+
+  /// R2 Blocker #2 [P2] RED->GREEN: Aborted speculative `BulkPool` slices injected in either
+  /// `(seq=0, seq=1)` or `(seq=1, seq=0)` order MUST preserve monotonic `batch_seq` ordering in
+  /// `pending_slices` so `finish_front_local()` always completes batch `0`.
+  #[test]
+  fn r2_p2_aborted_speculative_bulk_slices_preserve_batch_seq_order() {
+    let daemon = verify_test_daemon("r2-p2-verify-order", 1);
+    crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        assert_aborted_bulk_slice_order_case([0, 1]).await;
+        assert_aborted_bulk_slice_order_case([1, 0]).await;
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+  }
+
+  /// R2 Server P3-1 RED->GREEN: Releasing an earlier segment's deferred `based_later` entry (via
+  /// either `segment_let_go` or `release_deferred_file_bases`) MUST NOT evict a window retained by
+  /// `TipRetain` in a later segment.
+  #[test]
+  fn r2_p3_1_deferred_release_never_evicts_tip_retain_shared_windows() {
+    let daemon = verify_test_daemon("r2-p3-1-tip-retain", 1);
+    let (away_after_seg, away_after_drain) = crate::test_store::run_on_first(
+      &daemon,
+      || async move {
+        let owner = slates_db::catalog::Principal::Uid {
+          host: slates_db::HostId(0),
+          uid: 1234,
+        };
+        let repo = crate::test_store::created(
+          &owner,
+          (
+            "r2-p3-1-repo",
+            slates_ipc::protocol::VcsTool::Mercurial,
+            slates_ipc::protocol::ObjectFormat::Sha1,
+            "branch:default:0",
+          ),
+        )
+        .await
+        .0;
+        let (shared_id, win_id) = crate::state::with_state(|state| {
+          let bytes = vec![0x77u8; 32 << 10];
+          crate::vcs_store::within_budget(state, 1 << 20, |stores| {
+            let content = stores.content_mut().expect("content");
+            let id = content.put_object(&bytes).expect("put shared");
+            let win = content.root_of(&id);
+            (id, win)
+          })
+        })
+        .expect("put shared");
+        let entry = slates_hg::filerev::FileContents {
+          path: b"shared-tip.bin".to_vec(),
+          node: [0x22; 20],
+          bytes: shared_id,
+          block: None,
+        };
+        let mut tip_windows = std::collections::HashSet::new();
+        tip_windows.insert(win_id);
+        let mut taking = super::Taking {
+          intake: None,
+          changegroup: None,
+          room: 0,
+          generation: 0,
+          costs: crate::vcs_store::TurnCosts::ZERO,
+          record_costs: crate::vcs_store::TurnCosts::ZERO,
+          chunk_costs: crate::vcs_store::TurnCosts::ZERO,
+          let_go_costs: crate::vcs_store::TurnCosts::ZERO,
+          tip_retain: Some(super::TipRetain {
+            nodes: std::collections::HashSet::new(),
+            windows: tip_windows,
+            budget: 0,
+          }),
+          counted: slates_hg::push::pins::Counted::default(),
+          sized: Vec::new(),
+        };
+        let mut deferred = super::DeferredFileBases {
+          entries: vec![entry.clone()],
+          active_windows: std::collections::HashSet::new(),
+          bytes: 32 << 10,
+          budget: 1 << 20,
+        };
+        let mut run = super::super::hg_run::Run::new(repo);
+        // (a) `segment_let_go` drains `deferred.entries` because `intake` is None (not needed).
+        super::segment_let_go(&mut run, Vec::new(), 0, &mut taking, &mut deferred)
+          .await
+          .expect("segment_let_go");
+        let away_after_seg = crate::state::with_state(|state| {
+          crate::vcs_store::lent_state(state, |state| {
+            state
+              .vcs_stores
+              .content()
+              .expect("content")
+              .is_away(&win_id)
+          })
+        })
+        .expect("check away_after_seg");
+        // (b) Re-populate `deferred.entries` and drain via `release_deferred_file_bases`.
+        deferred.entries.push(entry);
+        super::release_deferred_file_bases(
+          &mut run,
+          &mut deferred,
+          taking.tip_retain.as_ref().map(|retain| &retain.windows),
+          &mut taking.let_go_costs,
+        )
+        .await
+        .expect("release_deferred_file_bases");
+        let away_after_drain = crate::state::with_state(|state| {
+          let away = crate::vcs_store::lent_state(state, |state| {
+            state
+              .vcs_stores
+              .content()
+              .expect("content")
+              .is_away(&win_id)
+          });
+          crate::vcs_store::lent_state(state, |state| {
+            let _ = state
+              .vcs_stores
+              .content_mut()
+              .expect("content")
+              .release(&shared_id);
+          });
+          away
+        })
+        .expect("check away_after_drain");
+        (away_after_seg, away_after_drain)
+      },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(
+      !away_after_seg,
+      "segment_let_go must NOT evict window retained by TipRetain"
+    );
+    assert!(
+      !away_after_drain,
+      "release_deferred_file_bases must NOT evict window retained by TipRetain"
     );
   }
 }

@@ -513,7 +513,7 @@ pub(crate) fn let_go_windows(
     state,
     noting,
     contents,
-    (LetGoPace::Deadline(u64::MAX), u64::MAX, logs, None),
+    (LetGoPace::Deadline(u64::MAX), u64::MAX, logs, &[]),
   );
   (freed, pinned)
 }
@@ -545,11 +545,12 @@ enum LetGoPace<'a> {
 }
 
 /// Shared adaptive paced let-go turn over `contents`, skipping or including log texts per `logs`
-/// and preserving any window present in `excluded` (e.g. active intra-push `based_later` bases).
+/// and preserving any window present in `excluded` (e.g. active intra-push `based_later` bases or
+/// `TipRetain` windows).
 fn let_go_slice_paced(
   state: &mut ShardState,
   contents: &[FileContents],
-  excluded: Option<&HashSet<ContentId>>,
+  excluded: &[&HashSet<ContentId>],
   costs: &mut crate::vcs_store::TurnCosts,
   logs: LetGoLogs,
 ) -> (u64, usize) {
@@ -584,20 +585,20 @@ pub(crate) fn let_go_landed_slice_paced(
   contents: &[FileContents],
   costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let_go_slice_paced(state, contents, None, costs, LetGoLogs::Skip)
+  let_go_slice_paced(state, contents, &[], costs, LetGoLogs::Skip)
 }
 
 /// One paced let-go slice over `contents` that skips every individual resolved window present in
-/// `excluded` (before `mark_landed`), letting non-excluded windows of multi-window bystanders free
-/// immediately while active intra-push `based_later` windows stay resident.
+/// any set in `excluded` (before `mark_landed`), letting non-excluded windows of multi-window
+/// bystanders free immediately while active intra-push `based_later` and `TipRetain` windows stay
+/// resident.
 pub(crate) fn let_go_landed_slice_paced_excluding(
   state: &mut ShardState,
   contents: &[FileContents],
-  excluded: &HashSet<ContentId>,
+  excluded: &[&HashSet<ContentId>],
   costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let extra = (!excluded.is_empty()).then_some(excluded);
-  let_go_slice_paced(state, contents, extra, costs, LetGoLogs::Skip)
+  let_go_slice_paced(state, contents, excluded, costs, LetGoLogs::Skip)
 }
 
 /// One slice of already-landed older manifest texts let go once `Stage::Manifests` completes and
@@ -608,7 +609,7 @@ pub(crate) fn let_go_manifest_slice_paced(
   contents: &[FileContents],
   costs: &mut crate::vcs_store::TurnCosts,
 ) -> (u64, usize) {
-  let_go_slice_paced(state, contents, None, costs, LetGoLogs::Include)
+  let_go_slice_paced(state, contents, &[], costs, LetGoLogs::Include)
 }
 
 /// [`let_go_landed_slice_paced`] using a fresh per-call [`crate::vcs_store::TurnCosts`].
@@ -1268,7 +1269,7 @@ fn let_go_object_respecting_tip(
   content: &mut ContentStore,
   identity: &ContentId,
   protected: &HashMap<ContentId, ProtectedWindow>,
-  excluded: Option<&HashSet<ContentId>>,
+  excluded: &[&HashSet<ContentId>],
 ) -> (u64, u64) {
   match content.form(identity) {
     Some(Form::Window) => {
@@ -1289,15 +1290,16 @@ fn let_go_object_respecting_tip(
   }
 }
 
-/// Skips `window` completely when present in `excluded` (before `mark_landed`); otherwise calls
-/// `mark_landed` and skips ONLY `let_go_landed` when `window` is protected in `protected`.
+/// Skips `window` completely when present in any set in `excluded` (before `mark_landed`);
+/// otherwise calls `mark_landed` and skips ONLY `let_go_landed` when `window` is protected in
+/// `protected`.
 fn let_go_window_respecting_tip(
   content: &mut ContentStore,
   window: &ContentId,
   protected: &HashMap<ContentId, ProtectedWindow>,
-  excluded: Option<&HashSet<ContentId>>,
+  excluded: &[&HashSet<ContentId>],
 ) -> (u64, u64) {
-  if excluded.is_some_and(|set| set.contains(window)) {
+  if excluded.iter().any(|set| set.contains(window)) {
     return (0, 0);
   }
   if !content.mark_landed(window) {
@@ -1320,7 +1322,7 @@ fn let_go_one_revision(
   noting: Option<RepositoryId>,
   revision: &FileContents,
   protected: &HashMap<ContentId, ProtectedWindow>,
-  excluded: Option<&HashSet<ContentId>>,
+  excluded: &[&HashSet<ContentId>],
 ) -> (u64, u64) {
   let (mut freed, mut pinned) = (0_u64, 0_u64);
   for identity in revision.identities() {
@@ -1350,7 +1352,7 @@ fn let_go_windows_until(
   state: &mut ShardState,
   noting: Option<RepositoryId>,
   contents: &[FileContents],
-  (mut pace, budget, logs, excluded): (LetGoPace<'_>, u64, LetGoLogs, Option<&HashSet<ContentId>>),
+  (mut pace, budget, logs, excluded): (LetGoPace<'_>, u64, LetGoLogs, &[&HashSet<ContentId>]),
 ) -> (u64, u64, usize) {
   #[cfg(test)]
   if crate::vcs_store::KEEP_LANDED.with(core::cell::Cell::get) {
@@ -1459,7 +1461,7 @@ fn let_go_committed_turn(
     state,
     Some(repository),
     rest,
-    (pace, budget, LetGoLogs::Include, None),
+    (pace, budget, LetGoLogs::Include, &[]),
   );
   state.count(freed_pinned.0, freed);
   state.count(freed_pinned.1, pinned);
