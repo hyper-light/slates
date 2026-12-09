@@ -63,6 +63,93 @@ pub(crate) const READ_THROUGH_AGAIN: &str = "vcs_http.git.read_through_again";
 /// `ShardBudget` (A-948). Format: a counter name.
 pub(crate) const UPLOAD_REQUEST_BUDGET_REFUSED: &str = "vcs_http.git.upload_request_budget_refused";
 
+/// Counter: Git `DirectPack` replies whose exact wire `Content-Length` was derived via
+/// `Answer::direct_pack_reply_len` (W13.2-A1 non-vacuity). Format: a counter name.
+pub(crate) const DIRECT_PACK_CONTENT_LENGTH_HITS: &str =
+  "vcs_http.git.direct_pack_content_length_hits";
+
+/// Counter: non-owner Git fetches that received `RemoteReply::FixedLen(Some(_))` from the owner
+/// shard inside `body_end` before streaming chunks (W13.2-A1 non-vacuity). Format: a counter name.
+pub(crate) const DIRECT_PACK_REMOTE_FIXED_LEN_HITS: &str =
+  "vcs_http.git.direct_pack_remote_fixed_len_hits";
+
+/// Cache-line-padded process counter (`#[repr(align(128))]`, `AGENTS.md` §3) updated at most once
+/// per Git `DirectPack` reply (never per packet or per block).
+#[repr(align(128))]
+struct PaddedCounter(core::sync::atomic::AtomicU64);
+
+impl PaddedCounter {
+  const fn new() -> Self {
+    Self(core::sync::atomic::AtomicU64::new(0))
+  }
+
+  fn bump(&self) {
+    self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+  }
+
+  fn get(&self) -> u64 {
+    self.0.load(core::sync::atomic::Ordering::Relaxed)
+  }
+}
+
+/// Process-wide non-vacuity count mirroring [`DIRECT_PACK_CONTENT_LENGTH_HITS`].
+static DIRECT_PACK_CONTENT_LENGTH_TOTAL: PaddedCounter = PaddedCounter::new();
+/// Process-wide non-vacuity count mirroring [`DIRECT_PACK_REMOTE_FIXED_LEN_HITS`].
+static DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL: PaddedCounter = PaddedCounter::new();
+
+/// Records one exact `DirectPack` `Content-Length` derivation in both shard and process counters.
+fn record_direct_pack_content_length_hit() {
+  DIRECT_PACK_CONTENT_LENGTH_TOTAL.bump();
+  let _ = crate::state::with_state_counted(|state| state.count(DIRECT_PACK_CONTENT_LENGTH_HITS, 1));
+}
+
+/// Records one non-owner `RemoteReply::FixedLen(Some(_))` handshake in both shard and process
+/// counters.
+fn record_direct_pack_remote_fixed_len_hit() {
+  DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL.bump();
+  let _ =
+    crate::state::with_state_counted(|state| state.count(DIRECT_PACK_REMOTE_FIXED_LEN_HITS, 1));
+}
+
+/// Process-wide non-vacuity count of `DirectPack` replies that derived an exact `Content-Length`.
+#[cfg(test)]
+pub(crate) fn direct_pack_content_length_hits() -> u64 {
+  DIRECT_PACK_CONTENT_LENGTH_TOTAL.get()
+}
+
+/// Process-wide non-vacuity count of remote-forwarded fetches that received `FixedLen(Some(_))`.
+#[cfg(test)]
+pub(crate) fn direct_pack_remote_fixed_len_hits() -> u64 {
+  DIRECT_PACK_REMOTE_FIXED_LEN_TOTAL.get()
+}
+
+/// One pre-framed wire slab emitted by the parallel verified `DirectPack` streamer.
+pub(crate) struct DirectPackSlabStep {
+  /// Framed wire bytes for this turn, ready for `EdgeCache` capture and socket emission.
+  pub(crate) bytes: Vec<u8>,
+  /// Whether more framed wire slabs remain after this turn.
+  pub(crate) more: bool,
+}
+
+/// Typed terminal refusal returned by the parallel verified `DirectPack` streamer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectPackSlabError {
+  /// Store block cryptographic verification or metadata check failed.
+  Corrupt,
+  /// Store owner timed out or pack payload span was unavailable.
+  Unavailable,
+}
+
+impl DirectPackSlabError {
+  /// HTTP status emitted if failure occurs before response headers commit (and logged on abort).
+  fn status(self) -> Status {
+    match self {
+      Self::Corrupt => Status::INTERNAL_SERVER_ERROR,
+      Self::Unavailable => Status::SERVICE_UNAVAILABLE,
+    }
+  }
+}
+
 /// Why charging an in-flight upload-pack request buffer against the shard's live budget was
 /// refused (A-948).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +270,30 @@ pub(crate) trait StoreLender {
   fn pack_waiting(_pack: &<Self::Packs as PackSource>::Pack) -> bool {
     false
   }
+
+  /// Exact raw packfile byte length when `pack` is at offset 0 of a verbatim `DirectPack` stream
+  /// (Path A); `None` for all other streams so non-direct fetches keep chunked/streamed framing.
+  fn direct_pack_len(_pack: &<Self::Packs as PackSource>::Pack) -> Option<u64> {
+    None
+  }
+
+  /// Attempts to produce the next pre-framed wire slab for a `DirectPack` stream via parallel
+  /// verified extent reads (`StoreHandle::plan_payload_span` + `BulkPool`
+  /// `read_and_verify_extent` + fused sideband framing). Returns `None` when not eligible (non-
+  /// direct pack, unlanded in-memory pack, or tight `ShardBudget` fallback) so the caller falls
+  /// through seamlessly to [`Answer::write_within`].
+  async fn next_direct_pack_slab(
+    &mut self,
+    _made: &mut Answer<<Self::Packs as PackSource>::Pack>,
+    _resident: &mut Resident,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+  ) -> Option<Result<DirectPackSlabStep, DirectPackSlabError>> {
+    None
+  }
+
+  /// Marks an active `DirectPack` pack source rejected after a parallel verified read failure so
+  /// neither Path A nor Path B retries the rejected extent.
+  fn reject_direct_pack(_pack: &mut <Self::Packs as PackSource>::Pack) {}
 
   /// Prepares pack windows ahead of the next live turn (A-864 / W12-D): defaults to the
   /// backward-compatible [`Self::pack_reads`] + [`Self::read_ahead`] sequence so non-shard test
@@ -309,8 +420,12 @@ pub(crate) struct RemoteUploadSpec {
   pub(crate) keepalive_ns: u64,
 }
 
-/// One framed reply chunk or terminal failure streamed back from a repository's owner shard.
+/// One framed reply header, chunk, or terminal failure streamed back from a repository's owner shard.
 pub(crate) enum RemoteReply {
+  /// Exact total wire reply byte length announced by the owner shard before any body chunk
+  /// (`Some(len)` for fixed-length replies such as `DirectPack`, cached packs, or complete
+  /// metadata answers; `None` for open-ended streamed replies).
+  FixedLen(Option<u64>),
   /// Wire bytes to write to the client and whether more chunks follow.
   Chunk(Vec<u8>, bool),
   /// Terminal exchange failure status.
@@ -699,6 +814,9 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       charged_request: 0,
       answer: None,
       cached: CachedReply::None,
+      fixed_len: None,
+      live_started: false,
+      mid_pack_failed: None,
       pack_capture: None,
       generation: None,
       keepalive_ns: self.keepalive_ns,
@@ -788,6 +906,9 @@ enum CachedReply {
   /// Cache-miss request forwarded to the repository's owner shard over a bounded channel.
   Remote {
     receiver: slates_rt::sync::ChannelReceiver<RemoteReply>,
+    fixed_len: Option<u64>,
+    first_chunk: Option<(Vec<u8>, bool)>,
+    started: bool,
   },
 }
 
@@ -827,6 +948,14 @@ pub(crate) struct Upload<L: StoreLender> {
   answer: Option<Answer<<L::Packs as PackSource>::Pack>>,
   /// Cached or owner-forwarded reply mode bypassing live pack construction on hits.
   cached: CachedReply,
+  /// Latched exact wire reply byte length once known (suppressing sideband keepalives across all
+  /// turns so declared `Content-Length` is never overflowed).
+  fixed_len: Option<u64>,
+  /// Whether at least one live turn has started emitting bytes.
+  live_started: bool,
+  /// Terminal HTTP status recorded when a live pack stream fails mid-pack (corrupt store block,
+  /// unanswered store owner, or missing span) so fixed-length HTTP and remote callers abort cleanly.
+  mid_pack_failed: Option<Status>,
   /// Active lock-free pack capture teeing a live cache-miss response into `EdgeCache`.
   pack_capture: Option<super::cache::PackWriteGuard>,
   /// The generation a request's answer began on, held until the answer is written (A-745 rule 4).
@@ -947,6 +1076,12 @@ impl<L: StoreLender> Exchange for Upload<L> {
       CachedReply::Pack {
         guard, cursor: 0, ..
       } => u64::try_from(guard.len()).ok(),
+      CachedReply::Remote {
+        fixed_len,
+        started: false,
+        ..
+      } => *fixed_len,
+      CachedReply::None if !self.live_started => self.fixed_len,
       _ => None,
     }
   }
@@ -958,35 +1093,69 @@ impl<L: StoreLender> Exchange for Upload<L> {
     }
   }
 
-  async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+  async fn body_end(&mut self, gone: ClientGone<'_>) -> Result<(), Failed> {
     if self.advertise {
-      return self.finish_advertise_body().await;
+      return self.finish_advertise_body(Some(gone)).await;
     }
-    self.finish_post_body().await
+    self.finish_post_body(Some(gone)).await
   }
 
-  async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+  async fn reply(&mut self, out: &mut Vec<u8>, gone: ClientGone<'_>) -> Result<bool, Failed> {
     if !matches!(self.cached, CachedReply::None) {
-      return self.reply_cached(out).await;
+      return self.reply_cached(out, Some(gone)).await;
     }
-    self.reply_live(out).await
+    self.reply_live(out, Some(gone), true).await
   }
 
   async fn reply_into(
     &mut self,
     scratch: &mut Vec<u8>,
-    _gone: ClientGone<'_>,
+    gone: ClientGone<'_>,
     emit: impl FnOnce(&[u8]),
   ) -> Result<bool, Failed> {
     if !matches!(self.cached, CachedReply::None) {
-      return self.reply_cached_into(emit).await;
+      return self.reply_cached_into(emit, Some(gone)).await;
+    }
+    if let Some(step) = self.try_direct_pack_slab(Some(gone), true).await? {
+      if !step.bytes.is_empty() {
+        emit(&step.bytes);
+      }
+      return Ok(step.more);
     }
     scratch.clear();
-    let more = self.reply_live(scratch).await?;
+    let more = self.reply_live_answer(scratch, true).await?;
     if !scratch.is_empty() {
       emit(scratch);
     }
     Ok(more)
+  }
+}
+
+/// Returns `true` when the peer's TCP socket already has an end-of-stream (`FIN`) or socket error
+/// queued without consuming any pipelined bytes.
+fn peer_already_gone(gone: ClientGone<'_>) -> bool {
+  let Some(stream) = gone.stream else {
+    return false;
+  };
+  let mut peeked = [0u8; 1];
+  matches!(stream.peek_now(&mut peeked), Ok(Some(0)) | Err(_))
+}
+
+/// Races `work` against an optional peer disconnect watch, aborting immediately if the peer
+/// disconnected so any in-flight remote channel wait or `BulkPool` batch cancels cleanly.
+async fn race_optional_client_gone<T>(
+  work: impl core::future::Future<Output = T>,
+  gone: Option<ClientGone<'_>>,
+) -> Result<T, Failed> {
+  let Some(gone) = gone else {
+    return Ok(work.await);
+  };
+  if peer_already_gone(gone) {
+    return Err(Failed(Status::SERVICE_UNAVAILABLE));
+  }
+  match slates_rt::futures::race2(gone.gone(), work).await {
+    slates_rt::futures::Either::First(()) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
+    slates_rt::futures::Either::Second(value) => Ok(value),
   }
 }
 
@@ -1009,19 +1178,24 @@ impl<L: StoreLender> Upload<L> {
   /// Finalizes the request body on an owner-shard exchange driven remotely over a bounded channel.
   pub(crate) async fn run_body_end(&mut self) -> Result<(), Failed> {
     if self.advertise {
-      self.finish_advertise_body().await
+      self.finish_advertise_body(None).await
     } else {
-      self.finish_post_body().await
+      self.finish_post_body(None).await
     }
   }
 
   /// Produces the next reply chunk on an owner-shard exchange driven remotely over a bounded channel.
   pub(crate) async fn run_reply(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
     if !matches!(self.cached, CachedReply::None) {
-      self.reply_cached(out).await
+      self.reply_cached(out, None).await
     } else {
-      self.reply_live(out).await
+      self.reply_live(out, None, false).await
     }
+  }
+
+  /// Terminal HTTP status if a live fixed-length or parallel `DirectPack` stream failed mid-pack.
+  pub(crate) fn mid_pack_failed(&self) -> Option<Status> {
+    self.mid_pack_failed
   }
 
   /// Derived chunk ceiling for cached wire streaming: one cooperative shard copy slice
@@ -1061,19 +1235,33 @@ impl<L: StoreLender> Upload<L> {
     target_packets.saturating_mul(MAX_LEN)
   }
 
+  /// Latches exact wire `Content-Length` from a freshly constructed live `Answer`, counting
+  /// [`DIRECT_PACK_CONTENT_LENGTH_HITS`] when `Answer::direct_pack_reply_len` succeeds.
+  fn latch_live_fixed_len(&mut self, made: &Answer<<L::Packs as PackSource>::Pack>) {
+    if let Some(pack_len) = made.pack_source().and_then(L::direct_pack_len)
+      && let Some(wire_len) = made.direct_pack_reply_len(pack_len)
+    {
+      self.fixed_len = Some(wire_len);
+      record_direct_pack_content_length_hit();
+    } else {
+      self.fixed_len = made.whole_reply_len();
+    }
+  }
+
   /// Resolves `GET info/refs?service=git-upload-pack` from `EdgeCache`, remote owner, or live store.
-  async fn finish_advertise_body(&mut self) -> Result<(), Failed> {
+  async fn finish_advertise_body(&mut self, gone: Option<ClientGone<'_>>) -> Result<(), Failed> {
     let _foreground = crate::vcs_store::foreground_turn();
     if !matches!(self.cached, CachedReply::None) || self.try_cached_advertise() {
       return Ok(());
     }
     if let Some(owner) = self.remote_owner {
-      return self.forward_to_owner(owner);
+      return self.forward_to_owner(owner, gone).await;
     }
     let made = self.advertise_answer().await?;
     if made.refusal().is_none() {
       let _ = self.lender.publish_ref_snapshot(self.repository);
     }
+    self.fixed_len = made.whole_reply_len();
     self.answer = Some(made);
     Ok(())
   }
@@ -1096,12 +1284,13 @@ impl<L: StoreLender> Upload<L> {
       return false;
     };
     super::cache::record_info_refs_hit();
+    self.fixed_len = u64::try_from(data.len()).ok();
     self.cached = CachedReply::Bytes { data, sent: 0 };
     true
   }
 
   /// Resolves `POST /git-upload-pack` via `ls-refs` cache, pack wire cache, remote owner, or live store.
-  async fn finish_post_body(&mut self) -> Result<(), Failed> {
+  async fn finish_post_body(&mut self, gone: Option<ClientGone<'_>>) -> Result<(), Failed> {
     trim_request_buffer(
       &mut self.lender,
       &mut self.request,
@@ -1116,13 +1305,14 @@ impl<L: StoreLender> Upload<L> {
       return Ok(());
     }
     if let Some(owner) = self.remote_owner {
-      return self.forward_to_owner(owner);
+      return self.forward_to_owner(owner, gone).await;
     }
     let pending = match decision {
       PostCacheDecision::Capture(key, owner_p, owner_gen) => Some((key, owner_p, owner_gen)),
       PostCacheDecision::Plain | PostCacheDecision::Served => None,
     };
     if let Some(made) = self.request_answer(pending).await? {
+      self.latch_live_fixed_len(&made);
       self.answer = Some(made);
     }
     Ok(())
@@ -1155,6 +1345,7 @@ impl<L: StoreLender> Upload<L> {
           &mut self.charged_request,
         );
         super::cache::record_ls_refs_hit();
+        self.fixed_len = u64::try_from(data.len()).ok();
         self.cached = CachedReply::Bytes { data, sent: 0 };
         PostCacheDecision::Served
       }
@@ -1185,6 +1376,7 @@ impl<L: StoreLender> Upload<L> {
     );
     super::cache::record_pack_hit();
     let chunk_bytes = self.cached_chunk_bytes();
+    self.fixed_len = u64::try_from(guard.len()).ok();
     self.cached = CachedReply::Pack {
       guard,
       cursor: 0,
@@ -1207,8 +1399,13 @@ impl<L: StoreLender> Upload<L> {
   }
 
   /// Forwards a cache-miss request received on a non-owner shard to `owner_shard` over a bounded
-  /// cross-shard chunk channel.
-  fn forward_to_owner(&mut self, owner_shard: u16) -> Result<(), Failed> {
+  /// cross-shard channel, awaiting the owner's initial `RemoteReply::FixedLen` (or `Failed`)
+  /// raced against `gone` inside `body_end` before HTTP status commits.
+  async fn forward_to_owner(
+    &mut self,
+    owner_shard: u16,
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<(), Failed> {
     let request = std::mem::take(&mut self.request);
     release_request_buffer(
       &mut self.lender,
@@ -1224,16 +1421,60 @@ impl<L: StoreLender> Upload<L> {
       edge_room: self.edge_room,
       keepalive_ns: self.keepalive_ns,
     };
-    let receiver = self
+    let mut receiver = self
       .lender
       .spawn_remote_post(owner_shard, spec)
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-    self.cached = CachedReply::Remote { receiver };
+    let first = match race_optional_client_gone(receiver.recv(), gone).await? {
+      Ok(reply) => reply,
+      Err(_) => return Err(Failed(Status::SERVICE_UNAVAILABLE)),
+    };
+    let (fixed_len, first_chunk) = match first {
+      RemoteReply::FixedLen(len) => {
+        if len.is_some() && self.is_fetch {
+          record_direct_pack_remote_fixed_len_hit();
+        }
+        (len, None)
+      }
+      RemoteReply::Failed(failed) => return Err(failed),
+      RemoteReply::Chunk(bytes, more) => (None, Some((bytes, more))),
+    };
+    self.fixed_len = fixed_len;
+    self.cached = CachedReply::Remote {
+      receiver,
+      fixed_len,
+      first_chunk,
+      started: false,
+    };
     Ok(())
   }
 
+  /// Pulls the next `(bytes, more)` frame from a `CachedReply::Remote` receiver, raced against
+  /// `gone` so peer disconnect drops the receiver and terminates the owner task cleanly.
+  async fn recv_remote_chunk(
+    receiver: &mut slates_rt::sync::ChannelReceiver<RemoteReply>,
+    first_chunk: &mut Option<(Vec<u8>, bool)>,
+    started: &mut bool,
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<(Vec<u8>, bool), Failed> {
+    *started = true;
+    if let Some(chunk) = first_chunk.take() {
+      return Ok(chunk);
+    }
+    match race_optional_client_gone(receiver.recv(), gone).await? {
+      Ok(RemoteReply::Chunk(bytes, more)) => Ok((bytes, more)),
+      Ok(RemoteReply::Failed(failed)) => Err(failed),
+      Ok(RemoteReply::FixedLen(_)) => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
+    }
+  }
+
   /// Streams one reply turn from a cached byte slice, pinned pack slot, or owner-shard channel.
-  async fn reply_cached(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+  async fn reply_cached(
+    &mut self,
+    out: &mut Vec<u8>,
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<bool, Failed> {
     if matches!(self.cached, CachedReply::Bytes { .. }) {
       let chunk_limit = self.cached_chunk_bytes();
       if let CachedReply::Bytes { data, sent } = &mut self.cached {
@@ -1261,25 +1502,32 @@ impl<L: StoreLender> Upload<L> {
         *cursor = cursor.saturating_add(taken);
         Ok(*cursor < guard.len())
       }
-      CachedReply::Remote { receiver, .. } => match receiver.recv().await {
-        Ok(RemoteReply::Chunk(mut bytes, more)) => {
-          if out.is_empty() {
-            *out = bytes;
-          } else {
-            out.append(&mut bytes);
-          }
-          Ok(more)
+      CachedReply::Remote {
+        receiver,
+        first_chunk,
+        started,
+        ..
+      } => {
+        let (mut bytes, more) =
+          Self::recv_remote_chunk(receiver, first_chunk, started, gone).await?;
+        if out.is_empty() {
+          *out = bytes;
+        } else {
+          out.append(&mut bytes);
         }
-        Ok(RemoteReply::Failed(failed)) => Err(failed),
-        Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
-      },
+        Ok(more)
+      }
       CachedReply::Bytes { .. } | CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
 
   /// Streams one cached or owner-forwarded reply turn directly to `emit` without copying through
   /// an intermediate connection `Vec<u8>` or zero-filling scratch storage.
-  async fn reply_cached_into(&mut self, emit: impl FnOnce(&[u8])) -> Result<bool, Failed> {
+  async fn reply_cached_into(
+    &mut self,
+    emit: impl FnOnce(&[u8]),
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<bool, Failed> {
     if matches!(self.cached, CachedReply::Bytes { .. }) {
       let chunk_limit = self.cached_chunk_bytes();
       if let CachedReply::Bytes { data, sent } = &mut self.cached {
@@ -1306,25 +1554,132 @@ impl<L: StoreLender> Upload<L> {
         *cursor = cursor.saturating_add(taken);
         Ok(*cursor < guard.len())
       }
-      CachedReply::Remote { receiver, .. } => match receiver.recv().await {
-        Ok(RemoteReply::Chunk(bytes, more)) => {
-          if !bytes.is_empty() {
-            emit(&bytes);
-          }
-          Ok(more)
+      CachedReply::Remote {
+        receiver,
+        first_chunk,
+        started,
+        ..
+      } => {
+        let (bytes, more) = Self::recv_remote_chunk(receiver, first_chunk, started, gone).await?;
+        if !bytes.is_empty() {
+          emit(&bytes);
         }
-        Ok(RemoteReply::Failed(failed)) => Err(failed),
-        Err(_) => Err(Failed(Status::SERVICE_UNAVAILABLE)),
-      },
+        Ok(more)
+      }
       CachedReply::Bytes { .. } | CachedReply::None => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
     }
   }
 
-  /// Runs one live owner-shard upload-pack reply turn, teeing raw framed bytes into `pack_capture`
-  /// when capturing a cacheable fresh fetch.
-  async fn reply_live(&mut self, out: &mut Vec<u8>) -> Result<bool, Failed> {
+  /// Attempts one parallel verified `DirectPack` slab turn, racing `BulkPool` I/O against `gone`,
+  /// teeing exact framed wire bytes into `pack_capture`, accounting bytes on `generation`, and
+  /// settling/aborting cleanly on completion or typed verification error.
+  async fn try_direct_pack_slab(
+    &mut self,
+    gone: Option<ClientGone<'_>>,
+    strict_http_abort: bool,
+  ) -> Result<Option<DirectPackSlabStep>, Failed> {
+    let _foreground = crate::vcs_store::foreground_turn();
+    let outcome = {
+      let Self {
+        lender,
+        answer,
+        resident,
+        prefetch,
+        ..
+      } = self;
+      let Some(made) = answer.as_mut() else {
+        return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+      };
+      race_optional_client_gone(lender.next_direct_pack_slab(made, resident, prefetch), gone)
+        .await?
+    };
+    let Some(result) = outcome else {
+      return Ok(None);
+    };
+    self.live_started = true;
+    match result {
+      Ok(step) => {
+        self.record_direct_slab_output(&step.bytes);
+        if !step.more {
+          self.finish_live_reply();
+        }
+        Ok(Some(step))
+      }
+      Err(err) => self.fail_direct_pack_slab(err, strict_http_abort),
+    }
+  }
+
+  /// Tees one pre-framed `DirectPack` wire slab into `pack_capture` and accounts written bytes on
+  /// `generation`. Keepalive probes are never emitted on fixed-length `DirectPack` streams.
+  fn record_direct_slab_output(&mut self, bytes: &[u8]) {
+    if let Some(capture) = self.pack_capture.as_mut() {
+      capture.append(bytes);
+    }
+    if let Some(held) = self.generation.as_ref() {
+      self
+        .lender
+        .wrote(held, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    }
+    if !bytes.is_empty() {
+      self.last_away = None;
+      self.last_written_ns = slates_rt::futures::now_ns();
+    }
+  }
+
+  /// Handles a terminal `DirectPackSlabError` (corrupt block or unanswered store): marks the pack
+  /// rejected, aborts `EdgeCache` capture and releases all holds/budget, and aborts fixed-length
+  /// HTTP replies cleanly via `Err(Failed(status))`.
+  fn fail_direct_pack_slab(
+    &mut self,
+    err: DirectPackSlabError,
+    strict_http_abort: bool,
+  ) -> Result<Option<DirectPackSlabStep>, Failed> {
+    let status = err.status();
+    if let Some(pack) = self.answer.as_mut().and_then(Answer::pack_source_mut) {
+      L::reject_direct_pack(pack);
+    }
+    self.mid_pack_failed = Some(status);
+    self.finish_live_reply();
+    if strict_http_abort {
+      Err(Failed(status))
+    } else {
+      Ok(Some(DirectPackSlabStep {
+        bytes: Vec::new(),
+        more: false,
+      }))
+    }
+  }
+
+  /// Runs one live owner-shard upload-pack reply turn, preferring the parallel verified
+  /// `DirectPack` fast path when eligible and falling back seamlessly to `Answer::write_within`.
+  async fn reply_live(
+    &mut self,
+    out: &mut Vec<u8>,
+    gone: Option<ClientGone<'_>>,
+    strict_http_abort: bool,
+  ) -> Result<bool, Failed> {
+    if let Some(mut step) = self.try_direct_pack_slab(gone, strict_http_abort).await? {
+      if out.is_empty() {
+        *out = step.bytes;
+      } else {
+        out.append(&mut step.bytes);
+      }
+      return Ok(step.more);
+    }
+    self.reply_live_answer(out, strict_http_abort).await
+  }
+
+  /// Runs one live `Answer::write_within` turn, teeing raw framed bytes into `pack_capture` when
+  /// capturing a cacheable fresh fetch and suppressing keepalive packets whenever `fixed_len` is
+  /// latched.
+  async fn reply_live_answer(
+    &mut self,
+    out: &mut Vec<u8>,
+    strict_http_abort: bool,
+  ) -> Result<bool, Failed> {
     let foreground = crate::vcs_store::foreground_turn();
     let target_bytes = self.live_turn_target_bytes();
+    self.live_started = true;
     let Self {
       lender,
       repository,
@@ -1340,6 +1695,7 @@ impl<L: StoreLender> Upload<L> {
     let Some(made) = answer.as_mut() else {
       return Err(Failed(Status::INTERNAL_SERVER_ERROR));
     };
+    let had_pack = made.pack_source().is_some();
     if let Some(pack) = made.pack_source_mut() {
       lender.prepare_pack_turn(pack, resident, prefetch).await;
     }
@@ -1372,6 +1728,7 @@ impl<L: StoreLender> Upload<L> {
     }
     let held_room = made.held().is_some();
     let held_away = made.held_away();
+    let pack_failed = had_pack && made.refusal().is_some();
     self.record_live_turn_output(out, before);
     if held_room {
       drop(foreground);
@@ -1382,6 +1739,26 @@ impl<L: StoreLender> Upload<L> {
       self.read_through_held(waited).await?;
       return Ok(true);
     }
+    self.settle_live_answer_turn(pack_failed, written, strict_http_abort)
+  }
+
+  /// Settles a non-paused `Answer::write_within` turn, aborting fixed-length replies cleanly on
+  /// mid-pack store failures rather than hanging short of declared `Content-Length`.
+  fn settle_live_answer_turn(
+    &mut self,
+    pack_failed: bool,
+    written: Written,
+    strict_http_abort: bool,
+  ) -> Result<bool, Failed> {
+    if pack_failed && self.fixed_len.is_some() {
+      self.mid_pack_failed = Some(Status::SERVICE_UNAVAILABLE);
+      self.finish_live_reply();
+      return if strict_http_abort {
+        Err(Failed(Status::SERVICE_UNAVAILABLE))
+      } else {
+        Ok(false)
+      };
+    }
     if written != Written::More {
       self.finish_live_reply();
     }
@@ -1390,7 +1767,8 @@ impl<L: StoreLender> Upload<L> {
 
   /// Tees raw framed wire bytes from one live turn into `pack_capture`, accounts written bytes on
   /// `generation`, clears stale `last_away` state, and emits a keepalive packet when idle past
-  /// `keepalive_ns`.
+  /// `keepalive_ns` ONLY if no fixed `Content-Length` is latched (so declared `Content-Length` is
+  /// never overflowed on either local or owner-side remote paths).
   fn record_live_turn_output(&mut self, out: &mut Vec<u8>, before: usize) {
     let now = slates_rt::futures::now_ns();
     // Tee only raw framed wire bytes written by `step_within_quantum` before any keepalive probe.
@@ -1408,7 +1786,9 @@ impl<L: StoreLender> Upload<L> {
     if out.len() > before {
       self.last_away = None;
     }
-    let wrote_keepalive = now.saturating_sub(self.last_written_ns) >= self.keepalive_ns
+    let allow_keepalive = self.fixed_len.is_none();
+    let wrote_keepalive = allow_keepalive
+      && now.saturating_sub(self.last_written_ns) >= self.keepalive_ns
       && self
         .answer
         .as_mut()
@@ -1422,7 +1802,8 @@ impl<L: StoreLender> Upload<L> {
   /// upload-pack refusal once a live reply completes.
   fn finish_live_reply(&mut self) {
     let refusal = self.answer.as_ref().and_then(Answer::refusal);
-    settle_pack_capture(&mut self.pack_capture, refusal.is_none());
+    let succeeded = refusal.is_none() && self.mid_pack_failed.is_none();
+    settle_pack_capture(&mut self.pack_capture, succeeded);
     release_request_buffer(
       &mut self.lender,
       &mut self.request,
@@ -1439,6 +1820,12 @@ impl<L: StoreLender> Upload<L> {
     if let Some(refusal) = refusal {
       slates_machine::log_line!(
         "slates-server: a git fetch of repository {:?} was answered refused: {refusal:?}",
+        self.repository
+      );
+      let _ = crate::state::with_state_counted(|state| state.count(UPLOAD_REFUSED, 1));
+    } else if let Some(status) = self.mid_pack_failed {
+      slates_machine::log_line!(
+        "slates-server: a git DirectPack fetch of repository {:?} failed mid-pack ({status:?})",
         self.repository
       );
       let _ = crate::state::with_state_counted(|state| state.count(UPLOAD_REFUSED, 1));

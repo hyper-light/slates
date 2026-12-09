@@ -1064,7 +1064,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       return moved(head, elsewhere);
     }
     match vcs_policy::reaches(&repository, principal, rights(asked.service)) {
-      Ok(true) => self.start_for_owner(owner, &asked, &repository, principal),
+      Ok(true) => self.start_for_owner(owner, &asked, head.framing, &repository, principal),
       Ok(false) => self.refuse_or_move(owner, Refused::Forbidden),
       // A policy its tool cannot read is a damaged record (A-622's guard keeps such rules out): never judged without it.
       Err(_) => self.refuse_or_move(owner, Refused::Unreadable),
@@ -1289,6 +1289,7 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     &mut self,
     owner: Located,
     asked: &Asked,
+    request_framing: Framing,
     repository: &RepositoryRecord,
     principal: &Principal,
   ) -> Decided<SiteExchange<S::Exchange, L>> {
@@ -1317,20 +1318,15 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     } else {
       Reply::Result(asked.service)
     };
-    // `GET /info/refs?service=git-upload-pack` is bodyless and always uses `StatusMode::Streamed`
-    // (`Content-Length` + cleartext `writev`). Warm `POST /git-upload-pack` uses
-    // `StatusMode::AtHeadUnlessBuffered` so unbuffered/chunked streaming callers still receive
-    // `HTTP/1.1 200 OK` before sending their POST body (A-722, A-948), while complete single-packet
-    // fixed POSTs defer to `StatusMode::Streamed` inside `Connection::decide` for exact
-    // `Content-Length` + cleartext `writev`.
-    let status = if asked.service == Service::UploadPack && asked.advertise {
-      StatusMode::Streamed
-    } else if asked.service == Service::UploadPack
-      && self
-        .repositories
-        .has_fresh_git_read_cache(&asked.repository)
+    // `GET /info/refs?service=git-upload-pack` and bounded `Content-Length` `POST /git-upload-pack`
+    // requests defer status until `body_end` (`StatusMode::Streamed`) so cold clones, large-`want`
+    // POSTs (> 16,645 B), and remote-forwarded cache misses emit exact `Content-Length` + cleartext
+    // `writev`. `Transfer-Encoding: chunked` POSTs and `git-receive-pack` preserve A-722
+    // `StatusMode::AtHead`.
+    let status = if asked.service == Service::UploadPack
+      && (asked.advertise || matches!(request_framing, Framing::Length(_) | Framing::None))
     {
-      StatusMode::AtHeadUnlessBuffered
+      StatusMode::Streamed
     } else {
       StatusMode::AtHead
     };

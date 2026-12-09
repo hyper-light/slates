@@ -2558,15 +2558,17 @@ fn a948_shard_stores_request_charge_refused_is_typed_and_counted() {
      {OWNER_BASIC}\r\n\
      Git-Protocol: version=2\r\n\
      Content-Type: application/x-git-upload-pack-request\r\n\
-     Content-Length: {}\r\n\r\n",
-    body.len()
+     Transfer-Encoding: chunked\r\n\r\n"
   );
   tcp.write_all(head_wire.as_bytes()).expect("write head");
   let resp_head = read_http_head(&mut tcp);
   assert!(resp_head.starts_with(b"HTTP/1.1 200 OK\r\n"));
 
   let (drained, before) = drain_shard_admittable(daemon_ref, UPLOAD_REQUEST_BUDGET_REFUSED);
+  let chunk_head = format!("{:x}\r\n", body.len());
+  let _ = tcp.write_all(chunk_head.as_bytes());
   let _ = tcp.write_all(&body);
+  let _ = tcp.write_all(b"\r\n0\r\n\r\n");
   let mut tail = Vec::new();
   let _ = tcp.read_to_end(&mut tail);
 
@@ -2655,4 +2657,226 @@ fn a948_has_curl_send_header_matches_exact_send_header_only() {
     "=> Send header: Content-Encoding: gzip-other",
     expected
   ));
+}
+
+/// Parses an HTTP/1.1 response wire buffer into `(head_str, body_bytes)`.
+fn split_http_response(raw: &[u8]) -> (&str, &[u8]) {
+  let end = raw
+    .windows(4)
+    .position(|w| w == b"\r\n\r\n")
+    .expect("HTTP head delimiter");
+  let head = std::str::from_utf8(&raw[..end]).expect("utf8 HTTP head");
+  (head, &raw[end + 4..])
+}
+
+/// Finds a case-insensitive header value in an HTTP/1.1 head string.
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+  head.split("\r\n").skip(1).find_map(|line| {
+    let (k, v) = line.split_once(':')?;
+    k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+  })
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into raw payload bytes.
+fn decode_http_chunked(mut rest: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  loop {
+    let crlf = rest
+      .windows(2)
+      .position(|w| w == b"\r\n")
+      .expect("chunk size CRLF");
+    let size_str = std::str::from_utf8(&rest[..crlf])
+      .expect("utf8 chunk size")
+      .trim();
+    let size = usize::from_str_radix(size_str, 16).expect("hex chunk size");
+    rest = &rest[crlf + 2..];
+    if size == 0 {
+      break;
+    }
+    out.extend_from_slice(&rest[..size]);
+    assert_eq!(&rest[size..size + 2], b"\r\n");
+    rest = &rest[size + 2..];
+  }
+  out
+}
+
+/// Sends one HTTP/1.1 `POST /<repo>/git-upload-pack` with exact `Content-Length` over loopback TCP
+/// and returns `(head, body)`.
+fn send_content_length_upload_post(port: u16, repo: &str, req_body: &[u8]) -> (String, Vec<u8>) {
+  use std::io::{Read, Write};
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect HTTP edge");
+  let head_wire = format!(
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Content-Length: {}\r\n\
+     Connection: close\r\n\r\n",
+    req_body.len()
+  );
+  tcp.write_all(head_wire.as_bytes()).expect("write head");
+  tcp.write_all(req_body).expect("write body");
+  let mut resp = Vec::new();
+  tcp.read_to_end(&mut resp).expect("read full HTTP reply");
+  let (head, body) = split_http_response(&resp);
+  (head.to_owned(), body.to_vec())
+}
+
+/// Pushes `cmd_req` over live HTTP `POST /<repo>/git-receive-pack` authenticated as `OWNER_BASIC`.
+fn push_pack_over_http(port: u16, repo: &str, cmd_req: &[u8]) {
+  use std::io::{Read, Write};
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect receive-pack");
+  let head_wire = format!(
+    "POST /{repo}/git-receive-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Content-Type: application/x-git-receive-pack-request\r\n\
+     Content-Length: {}\r\n\
+     Connection: close\r\n\r\n",
+    cmd_req.len()
+  );
+  tcp
+    .write_all(head_wire.as_bytes())
+    .expect("write push head");
+  tcp.write_all(cmd_req).expect("write push body");
+  let mut resp = Vec::new();
+  tcp.read_to_end(&mut resp).expect("read push reply");
+  let (head, body) = split_http_response(&resp);
+  assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "push head={head}");
+  let body_str = String::from_utf8_lossy(body);
+  assert!(
+    body_str.contains("ok refs/heads/main"),
+    "push must succeed for refs/heads/main: {body_str}"
+  );
+}
+
+/// W13.2-A1 (c): Do send over live loopback HTTP (1) a cold-cache `Content-Length`
+/// `POST /<repo>/git-upload-pack`, (2) a cold-cache large-`want` (`> 16,645 B`) `Content-Length`
+/// `POST /<repo2>/git-upload-pack`, and (3) a `Transfer-Encoding: chunked`
+/// `POST /<repo>/git-upload-pack` pausing before sending any body bytes. Expect: (1) and (2) defer
+/// status (`StatusMode::Streamed`), emit exact `Content-Length: <N>` matching body bytes (no
+/// `Transfer-Encoding: chunked`), unpack the exact pushed pack, and increment
+/// `DIRECT_PACK_CONTENT_LENGTH_HITS`; (3) preserves A-722 `StatusMode::AtHead` by immediately
+/// replying `HTTP/1.1 200 OK` + `Transfer-Encoding: chunked` BEFORE any POST body bytes are sent.
+#[test]
+fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
+  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_store::upload::w12d_tests::{
+    build_seeded_pack_push, extract_v2_pack, v2_fetch_req,
+  };
+  use slates_git::pktline::{self, Packet};
+  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool as WireTool};
+  use std::io::{Read, Write};
+
+  let (daemon, port) = start_live_http_daemon();
+  let daemon_ref = daemon.0.as_ref().expect("running daemon");
+  let repo2 = "w13-2-a1-large.git";
+  crate::test_store::create_on(
+    daemon_ref,
+    0,
+    &principal(OWNER),
+    (repo2, WireTool::Git, WireFormat::Sha1, "main"),
+  );
+  let (commit_id, expected_pack, cmd_req) = build_seeded_pack_push(8, 8_192);
+  push_pack_over_http(port, LIVE_HTTP_REPO, &cmd_req);
+  push_pack_over_http(port, repo2, &cmd_req);
+
+  // (1) Cold-cache `Content-Length` POST -> exact `Content-Length` response.
+  let small_req = v2_fetch_req(commit_id, true);
+  let cl_before_1 = direct_pack_content_length_hits();
+  let (head1, body1) = send_content_length_upload_post(port, LIVE_HTTP_REPO, &small_req);
+  let cl_after_1 = direct_pack_content_length_hits();
+  assert!(head1.starts_with("HTTP/1.1 200 OK\r\n"), "head1={head1}");
+  assert_eq!(
+    header_value(&head1, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+    Some(body1.len()),
+    "cold POST must emit exact Content-Length: head1={head1}"
+  );
+  assert_eq!(
+    header_value(&head1, "Transfer-Encoding"),
+    None,
+    "cold Content-Length POST must NOT use chunked framing: head1={head1}"
+  );
+  assert_eq!(extract_v2_pack(&body1), expected_pack);
+  assert!(
+    cl_after_1 > cl_before_1,
+    "DIRECT_PACK_CONTENT_LENGTH_HITS must increment on cold POST: {cl_before_1} -> {cl_after_1}"
+  );
+
+  // (2) Cold-cache large-`want` (> 16,645 B) `Content-Length` POST -> exact `Content-Length`.
+  let mut large_req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut large_req).unwrap();
+  pktline::write(Packet::Delim, &mut large_req).unwrap();
+  let want_line = format!("want {commit_id}\n");
+  for _ in 0..400 {
+    pktline::write(Packet::Data(want_line.as_bytes()), &mut large_req).unwrap();
+  }
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut large_req).unwrap();
+  pktline::write(Packet::Data(b"no-progress\n"), &mut large_req).unwrap();
+  pktline::write(Packet::Data(b"done\n"), &mut large_req).unwrap();
+  pktline::write(Packet::Flush, &mut large_req).unwrap();
+  assert!(
+    large_req.len() > 16_645,
+    "non-vacuity: large_req must exceed 16,645 B inline edge buffer, got {}",
+    large_req.len()
+  );
+  let cl_before_2 = direct_pack_content_length_hits();
+  let (head2, body2) = send_content_length_upload_post(port, repo2, &large_req);
+  let cl_after_2 = direct_pack_content_length_hits();
+  assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"), "head2={head2}");
+  assert_eq!(
+    header_value(&head2, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+    Some(body2.len()),
+    "large-want (> 16,645 B) POST must emit exact Content-Length: head2={head2}"
+  );
+  assert_eq!(header_value(&head2, "Transfer-Encoding"), None);
+  assert_eq!(extract_v2_pack(&body2), expected_pack);
+  assert!(
+    cl_after_2 > cl_before_2,
+    "DIRECT_PACK_CONTENT_LENGTH_HITS must increment on large-want POST: {cl_before_2} -> {cl_after_2}"
+  );
+
+  // (3) A-722 `Transfer-Encoding: chunked` POST preserves `StatusMode::AtHead` (200 OK + chunked
+  // returned IMMEDIATELY before any request body byte is sent).
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect chunked");
+  let chunked_head = format!(
+    "POST /{LIVE_HTTP_REPO}/git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Transfer-Encoding: chunked\r\n\
+     Connection: close\r\n\r\n"
+  );
+  tcp
+    .write_all(chunked_head.as_bytes())
+    .expect("write chunked head only");
+  let at_head = read_http_head(&mut tcp);
+  let at_head_str = std::str::from_utf8(&at_head).expect("utf8 AtHead");
+  assert!(
+    at_head_str.starts_with("HTTP/1.1 200 OK\r\n"),
+    "chunked POST must commit 200 OK at head before body: {at_head_str}"
+  );
+  assert_eq!(
+    header_value(at_head_str, "Transfer-Encoding"),
+    Some("chunked"),
+    "chunked POST must preserve Transfer-Encoding: chunked AtHead: {at_head_str}"
+  );
+  assert_eq!(header_value(at_head_str, "Content-Length"), None);
+  let chunk_frame = format!("{:x}\r\n", small_req.len());
+  tcp.write_all(chunk_frame.as_bytes()).expect("chunk len");
+  tcp.write_all(&small_req).expect("chunk data");
+  tcp.write_all(b"\r\n0\r\n\r\n").expect("chunk end");
+  let mut tail = Vec::new();
+  tcp.read_to_end(&mut tail).expect("read chunked reply");
+  let head_end = at_head
+    .windows(4)
+    .position(|w| w == b"\r\n\r\n")
+    .expect("head end")
+    + 4;
+  let mut chunked_wire = at_head[head_end..].to_vec();
+  chunked_wire.extend_from_slice(&tail);
+  let decoded = decode_http_chunked(&chunked_wire);
+  assert_eq!(extract_v2_pack(&decoded), expected_pack);
 }

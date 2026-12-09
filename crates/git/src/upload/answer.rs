@@ -1227,6 +1227,70 @@ impl<K> Answer<K> {
     streaming.written()
   }
 
+  /// Returns `(head, band_packet_cap)` when this answer is at the fresh start of an unrefused,
+  /// unpaused, unheld pack stream (`head_written == 0`, `already == 0`, no bytes staged in
+  /// `Streaming`), enabling fused side-band framing and exact wire-length calculation:
+  /// - `band_packet_cap == Some(cap)` for banded framings (`Framing::V2` and `Framing::Band`),
+  ///   where `cap` is the exact configured positive per-packet payload ceiling (`streaming.packet`,
+  ///   bounded by [`MAX_BAND_DATA`]);
+  /// - `band_packet_cap == None` for `Framing::Raw` (unframed pack bytes with no trailing flush).
+  pub fn direct_pack_wire_spec(&self) -> Option<(&[u8], Option<core::num::NonZeroUsize>)> {
+    if !self.is_fresh_unpaused() || self.refusal.is_some() {
+      return None;
+    }
+    let streaming = self.pack.as_ref()?;
+    if streaming.closed
+      || !streaming.data.is_empty()
+      || !streaming.framed.is_empty()
+      || streaming.framed_written > 0
+    {
+      return None;
+    }
+    let band_packet_cap = if streaming.framing.is_banded() {
+      Some(core::num::NonZeroUsize::new(
+        streaming.packet.min(MAX_BAND_DATA),
+      )?)
+    } else {
+      None
+    };
+    Some((self.head.as_slice(), band_packet_cap))
+  }
+
+  /// Computes the exact total HTTP/wire byte length (`head` + framed pack bytes + trailing flush
+  /// when banded) emitted by this fresh pack-streaming answer for a pack of `pack_len` raw bytes,
+  /// honoring `Framing::{V2, Band { data }, Raw}`, the configured `streaming.packet` limit
+  /// ([`packet_data`]), and `pack_len == 0` using checked `u64` arithmetic.
+  ///
+  /// Returns `None` if this answer is not at the fresh start of an unrefused pack stream or on
+  /// `u64` overflow.
+  pub fn direct_pack_reply_len(&self, pack_len: u64) -> Option<u64> {
+    let (head, band_packet_cap) = self.direct_pack_wire_spec()?;
+    let head_len = u64::try_from(head.len()).ok()?;
+    let pack_wire = framed_pack_len(band_packet_cap, pack_len)?;
+    head_len.checked_add(pack_wire)
+  }
+
+  /// Exact total wire byte length for a complete, non-streaming answer already materialized in
+  /// `self.head` (advertisements, `ls-refs`, `object-info`, or pre-pack refusals) before any byte
+  /// has been written; `None` while negotiating, verifying, paused, held, or streaming a pack.
+  pub fn whole_reply_len(&self) -> Option<u64> {
+    if !self.is_fresh_unpaused() || self.pack.is_some() {
+      return None;
+    }
+    u64::try_from(self.head.len()).ok()
+  }
+
+  /// Whether no bytes have been emitted or skipped and no async negotiation, verification, room
+  /// hold, or away-window pause is active.
+  fn is_fresh_unpaused(&self) -> bool {
+    self.head_written == 0
+      && self.already == 0
+      && self.choosing.is_none()
+      && self.verifying.is_none()
+      && self.held.is_none()
+      && self.paused_away.is_none()
+  }
+
   /// Writes git's keepalive to `out` where the answer may carry one now: an empty band-1 packet, as git 2.50.1's
   /// `create_pack_file` writes `0005\1` while `pack-objects` is silent (`uploadpack.keepAlive`; A-722's keepalive on
   /// the fetch). It may stand only inside a banded pack's section, between its packets: once everything before the pack
@@ -1469,4 +1533,277 @@ fn error_line(refusal: &Refusal, multiplexed: bool) -> Vec<u8> {
     line.clear();
   }
   line
+}
+
+/// Computes the exact framed wire byte length for `pack_len` raw pack bytes under optional banded
+/// packet payload limit `band_packet_cap` (`None` = raw v0 with no headers or flush; `Some(cap)` =
+/// band-1 pkt-lines of at most `cap` payload bytes plus trailing `0000` flush) using checked `u64`
+/// arithmetic.
+fn framed_pack_len(band_packet_cap: Option<core::num::NonZeroUsize>, pack_len: u64) -> Option<u64> {
+  let Some(cap) = band_packet_cap else {
+    return Some(pack_len);
+  };
+  let packet_cap = u64::try_from(cap.get()).ok()?;
+  let band_overhead = u64::try_from(pktline::MAX_LEN.checked_sub(MAX_BAND_DATA)?).ok()?;
+  let flush_len = u64::try_from(FLUSH.len()).ok()?;
+  let packets = pack_len.div_ceil(packet_cap);
+  let framing_bytes = packets.checked_mul(band_overhead)?;
+  pack_len.checked_add(framing_bytes)?.checked_add(flush_len)
+}
+
+#[cfg(test)]
+mod direct_pack_reply_len_tests {
+  use super::*;
+  use crate::object_name::ObjectFormat;
+  use crate::store::Repository;
+  use crate::v2::fetch::{Event, Response};
+  use slates_vcs::ContentStore;
+
+  /// Fixed-size deterministic byte source driving `Answer::write` in arbitrary chunk sizes.
+  struct SlicePack {
+    total: usize,
+    sent: usize,
+    step: usize,
+  }
+
+  struct SlicePackSource;
+
+  impl PackSource for SlicePackSource {
+    type Pack = SlicePack;
+
+    fn begin(
+      &mut self,
+      _served: &Served<'_>,
+      _plan: &PackPlan<'_>,
+      _admission: &mut Admission,
+    ) -> Result<SlicePack, PackRefused> {
+      Ok(SlicePack {
+        total: 0,
+        sent: 0,
+        step: 1,
+      })
+    }
+
+    fn write(
+      &mut self,
+      _served: &Served<'_>,
+      pack: &mut SlicePack,
+      _admission: &mut Admission,
+      out: &mut Vec<u8>,
+      room: usize,
+    ) -> Result<bool, PackRefused> {
+      let left = pack.total.saturating_sub(pack.sent);
+      let take = left.min(room).min(pack.step);
+      for offset in 0..take {
+        let idx = pack.sent.saturating_add(offset);
+        out.push(u8::try_from(idx % 251).unwrap());
+      }
+      pack.sent = pack.sent.saturating_add(take);
+      Ok(pack.sent < pack.total)
+    }
+  }
+
+  fn v2_pack_head(multiplexed: bool) -> (Vec<u8>, Framing, u64) {
+    let mut response = Response::new(ObjectFormat::Sha1, multiplexed);
+    let mut head = Vec::new();
+    let at = response
+      .write(
+        &Event::Header(crate::v2::Line::lf(crate::v2::fetch::Section::Packfile)),
+        0,
+        &mut head,
+      )
+      .expect("packfile header");
+    (head, Framing::V2(response), at)
+  }
+
+  fn drain_answer(
+    answer: &mut Answer<SlicePack>,
+    served: &Served<'_>,
+    admission: &mut Admission,
+    write_room: usize,
+  ) -> Vec<u8> {
+    let mut packs = SlicePackSource;
+    let mut wire = Vec::new();
+    loop {
+      let written = answer.write(served, &mut packs, admission, &mut wire, write_room);
+      if written == Written::End {
+        break;
+      }
+    }
+    assert!(
+      answer.refusal().is_none(),
+      "unexpected refusal: {:?}",
+      answer.refusal()
+    );
+    wire
+  }
+
+  fn assert_exact_len(
+    label: &str,
+    (head, framing, at): (Vec<u8>, Framing, u64),
+    admission_room: u64,
+    pack_len: usize,
+    step: usize,
+  ) {
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let store = ContentStore::new(1 << 20, 4096).expect("content store");
+    let served = Served {
+      repository: &repo,
+      store: &store,
+      refs: &[],
+      head: b"refs/heads/main",
+    };
+    let mut admission = Admission::new(admission_room);
+    let source = SlicePack {
+      total: pack_len,
+      sent: 0,
+      step,
+    };
+    let mut answer =
+      Answer::streaming(head, framing, at, source, &mut admission).expect("streaming");
+    let predicted = answer
+      .direct_pack_reply_len(to_u64(pack_len))
+      .expect("fresh direct_pack_reply_len");
+    let wire = drain_answer(&mut answer, &served, &mut admission, 4096);
+    assert_eq!(
+      to_u64(wire.len()),
+      predicted,
+      "{label}: pack_len={pack_len} admission_room={admission_room} step={step}"
+    );
+    assert!(
+      answer.direct_pack_reply_len(to_u64(pack_len)).is_none(),
+      "{label}: closed answer must return None"
+    );
+  }
+
+  /// W13.2-A1 (a): Differential wire-identity oracle across `V2`, `V2 + sideband-all`,
+  /// `Band(65515)`, `Band(995)`, `Raw`, tight `packet_data` admission rooms, and all boundary pack
+  /// lengths (`0, 1, 994, 995, 996, 65514, 65515, 65516, > 2 MiB`).
+  #[test]
+  fn direct_pack_reply_len_matches_actual_wire_bytes_across_all_framings_and_boundaries() {
+    let boundaries = [
+      0usize,
+      1,
+      994,
+      995,
+      996,
+      65_514,
+      65_515,
+      65_516,
+      (2 << 20) + 37,
+    ];
+    let wide = 16_u64 << 20;
+    for &pack_len in &boundaries {
+      assert_exact_len("v2", v2_pack_head(false), wide, pack_len, 16_384);
+      assert_exact_len(
+        "v2-sideband-all",
+        v2_pack_head(true),
+        wide,
+        pack_len,
+        65_515,
+      );
+      assert_exact_len(
+        "band-64k",
+        (
+          b"0008NAK\n".to_vec(),
+          Framing::Band {
+            data: MAX_BAND_DATA,
+          },
+          0,
+        ),
+        wide,
+        pack_len,
+        13_107,
+      );
+      assert_exact_len(
+        "band-995",
+        (b"0008NAK\n".to_vec(), Framing::Band { data: 995 }, 0),
+        wide,
+        pack_len,
+        512,
+      );
+      assert_exact_len(
+        "raw",
+        (b"0008NAK\n".to_vec(), Framing::Raw, 0),
+        wide,
+        pack_len,
+        7_777,
+      );
+    }
+
+    // Tight admission rooms where `packet_data` shrinks well below 995 and 65515 (proving 65515
+    // is never hardcoded).
+    for (tight_room, expected_packet) in [(400_u64, 100usize), (200_u64, 50usize)] {
+      for &pack_len in &[0usize, 1, 49, 50, 51, 99, 100, 101, 995, 1_500] {
+        let mut probe_adm = Admission::new(tight_room);
+        let (head, framing, at) = v2_pack_head(false);
+        let probe = Answer::streaming(
+          head.clone(),
+          framing,
+          at,
+          SlicePack {
+            total: pack_len,
+            sent: 0,
+            step: 23,
+          },
+          &mut probe_adm,
+        )
+        .expect("tight streaming");
+        let (_, cap) = probe.direct_pack_wire_spec().expect("wire spec");
+        assert_eq!(cap.map(core::num::NonZeroUsize::get), Some(expected_packet));
+        assert_exact_len("v2-tight", (head, framing, at), tight_room, pack_len, 23);
+        assert_exact_len(
+          "band-995-tight",
+          (b"0008NAK\n".to_vec(), Framing::Band { data: 995 }, 0),
+          tight_room,
+          pack_len,
+          17,
+        );
+      }
+    }
+  }
+
+  /// W13.2-A1 (a): Checked `u64` overflow and non-fresh answer states return `None`, while
+  /// complete non-pack answers expose `whole_reply_len`.
+  #[test]
+  fn direct_pack_reply_len_rejects_overflow_and_non_fresh_states() {
+    let mut admission = Admission::new(1 << 20);
+    let (head, framing, at) = v2_pack_head(false);
+    let mut answer = Answer::streaming(
+      head,
+      framing,
+      at,
+      SlicePack {
+        total: 100,
+        sent: 0,
+        step: 100,
+      },
+      &mut admission,
+    )
+    .expect("streaming");
+    assert!(
+      answer.direct_pack_reply_len(u64::MAX).is_none(),
+      "u64::MAX must return None on checked arithmetic overflow"
+    );
+    assert!(answer.whole_reply_len().is_none());
+
+    // Partial write invalidates fresh direct_pack_reply_len.
+    let repo = Repository::new(ObjectFormat::Sha1);
+    let store = ContentStore::new(1 << 20, 4096).expect("content store");
+    let served = Served {
+      repository: &repo,
+      store: &store,
+      refs: &[],
+      head: b"refs/heads/main",
+    };
+    let mut out = Vec::new();
+    let mut packs = SlicePackSource;
+    let _ = answer.write(&served, &mut packs, &mut admission, &mut out, 4);
+    assert!(answer.direct_pack_reply_len(100).is_none());
+
+    // Non-pack whole answer returns None from direct_pack_reply_len and exact len from whole_reply_len.
+    let whole: Answer<()> = Answer::whole(b"000eversion 2\n0000".to_vec());
+    assert!(whole.direct_pack_reply_len(0).is_none());
+    assert_eq!(whole.whole_reply_len(), Some(18));
+  }
 }

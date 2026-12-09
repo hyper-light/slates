@@ -2161,6 +2161,7 @@ fn remote_upload_suppresses_empty_choosing_chunks_and_populates_edge_cache() {
         let mut wire = Vec::new();
         loop {
           match receiver.recv().await.expect("remote reply") {
+            RemoteReply::FixedLen(_) => {}
             RemoteReply::Chunk(bytes, more) => {
               if bytes.is_empty() && more {
                 empty_mid_chunks += 1;
