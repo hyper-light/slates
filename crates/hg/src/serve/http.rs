@@ -88,6 +88,325 @@ const CMDS: &[u8] = b"cmds";
 /// Format: the bytes `pusherr` frames its words with (`0` and a line end before them, a line end after).
 const PUSH_ERROR_FRAMING: u64 = 3;
 
+/// Derived: boot-calibration sample length (`64 KiB`, half of RFC 8878's 128 KiB max zstd block
+/// and 2x RFC 1950's 32 KiB zlib window) so one-time codec calibration takes `< 0.2 ms` while
+/// exercising realistic match finding and Huffman/FSE entropy tables (R3).
+pub const CALIBRATION_SAMPLE_BYTES: usize = 1 << 16;
+
+/// Format: RFC 1950 §2.2 zlib `CMF` byte for DEFLATE (`CM = 8`) with 32 KiB window (`CINFO = 7`).
+const ZLIB_CMF_DEFLATE_32K: u8 = 0x78;
+
+/// Format: RFC 1950 §2.2 `FCHECK` modulus (`(CMF * 256 + FLG) % 31 == 0`).
+const ZLIB_FCHECK_MOD: u16 = 31;
+
+/// Format: RFC 1950 §2.2 bit shift placing the 2-bit `FLEVEL` field in bits 6..=7 of `FLG`.
+const ZLIB_FLEVEL_SHIFT: u8 = 6;
+
+/// Format: RFC 1951 §3.2.4 final empty stored DEFLATE block (`BFINAL = 1`, `BTYPE = 00`,
+/// `LEN = 0x0000`, `NLEN = 0xFFFF`), terminating a parallel `FlushCompress::Sync` zlib stream.
+pub const ZLIB_FINAL_BLOCK: [u8; 5] = [0x01, 0x00, 0x00, 0xFF, 0xFF];
+
+/// Format: RFC 1951 `Z_SYNC_FLUSH` 4-byte trailing empty stored block marker (`LEN=0, NLEN=0xFFFF`).
+const ZLIB_SYNC_MARKER: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
+
+/// Format: RFC 1950 §9 largest prime smaller than 65536 used as Adler-32 modulus.
+const ADLER32_MOD: u32 = 65_521;
+
+/// Format: RFC 1950 §9 maximum input bytes summed before modular reduction without overflowing `u32`.
+const ADLER32_NMAX: usize = 5_552;
+
+/// Format: byte length of the 4-byte RFC 1950 Adler-32 trailer plus 5-byte [`ZLIB_FINAL_BLOCK`].
+const ZLIB_SYNC_EXTRA_BYTES: u64 = 16;
+
+/// Measured boot-time codec speed and compression ratio on a deterministic VCS-like corpus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineCalibration {
+  /// Single-core nanoseconds spent compressing [`Self::in_bytes`].
+  pub encode_ns: u64,
+  /// Uncompressed input bytes calibrated.
+  pub in_bytes: u64,
+  /// Compressed wire bytes produced.
+  pub out_bytes: u64,
+}
+
+/// Builds a deterministic structured VCS-like [`CALIBRATION_SAMPLE_BYTES`] buffer (mixing source
+/// diff lines and manifest entries with realistic ~0.31 Mercurial changegroup compressibility)
+/// for one-time boot codec calibration (R3, R8).
+fn build_calibration_corpus() -> Vec<u8> {
+  /// Format: varied repository source, diff, and manifest lines matching Mercurial changegroup mix.
+  const LINES: [&[u8]; 8] = [
+    b"def read_delta_chunk(revlog, rev, cache):\n",
+    b"    offset = revlog.start(rev)\n",
+    b"    length = revlog.length(rev)\n",
+    b"    return decompress_chunk(revlog.data[offset:offset + length], cache)\n",
+    b"@@ -142,7 +142,11 @@ impl Walk {\n",
+    b"+  let chunk = decode_stored_chunk(&mut self.decoder, raw, room)?;\n",
+    b"mercurial/revlog.py\x00",
+    b"crates/hg/src/serve/getbundle.rs\x00",
+  ];
+  /// Format: index of the first manifest line in `LINES` that takes a 40-hex node suffix.
+  const FIRST_MANIFEST_LINE: usize = 6;
+  /// Format: 16 lowercase hexadecimal digits for deterministic 40-hex node generation.
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  /// Format: SplitMix64 golden-ratio Weyl increment for deterministic non-degenerate variation.
+  const MIX_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+  /// Format: SplitMix64 first avalanche multiplier.
+  const MIX_MUL: u64 = 0xBF58_476D_1CE4_E5B9;
+  /// Format: SplitMix64 right-shift width for mixing high bits into low nibbles.
+  const MIX_SHIFT: u32 = 30;
+  /// Format: length of a Mercurial SHA-1 hex node string (40 ASCII hex characters).
+  const HEX_NODE_LEN: usize = 40;
+  /// Format: bits per hexadecimal nibble.
+  const NIBBLE_BITS: u32 = 4;
+  /// Format: hexadecimal nibbles extracted per 64-bit mixed word.
+  const NIBBLES_PER_WORD: usize = 16;
+  /// Format: nibble mask for hex digit indexing.
+  const NIBBLE: u64 = 0x0F;
+  /// Format: number of hex variation digits appended to source lines to avoid trivial RLE collapse.
+  const SOURCE_VARIATION_HEX: usize = 4;
+  let mut buf = Vec::with_capacity(CALIBRATION_SAMPLE_BYTES);
+  let mut state = MIX_STEP;
+  let mut line_no = 0_usize;
+  while buf.len() < CALIBRATION_SAMPLE_BYTES {
+    let slot = line_no % LINES.len();
+    if let Some(line) = LINES.get(slot) {
+      buf.extend_from_slice(line);
+    }
+    let hex_len = if slot >= FIRST_MANIFEST_LINE {
+      HEX_NODE_LEN
+    } else {
+      SOURCE_VARIATION_HEX
+    };
+    let mut mixed = 0_u64;
+    for digit_idx in 0..hex_len {
+      if digit_idx % NIBBLES_PER_WORD == 0 {
+        state = state.wrapping_add(MIX_STEP);
+        mixed = (state ^ (state >> MIX_SHIFT)).wrapping_mul(MIX_MUL);
+      }
+      if let Some(&digit) = HEX.get(usize::try_from(mixed & NIBBLE).unwrap_or(0)) {
+        buf.push(digit);
+      }
+      mixed >>= NIBBLE_BITS;
+    }
+    buf.push(LINE_END);
+    if buf.len() > CALIBRATION_SAMPLE_BYTES {
+      buf.truncate(CALIBRATION_SAMPLE_BYTES);
+    }
+    line_no = line_no.saturating_add(1);
+  }
+  buf
+}
+
+/// Measures single-core compression throughput and ratio for `engine` at `level` on a deterministic
+/// [`CALIBRATION_SAMPLE_BYTES`] corpus using `now_ns` (R3 boot calibration; `< 0.2 ms`).
+pub fn calibrate_engine(
+  engine: Engine,
+  level: i32,
+  now_ns: fn() -> u64,
+) -> Option<EngineCalibration> {
+  let corpus = build_calibration_corpus();
+  let in_bytes = to_u64(corpus.len());
+  if engine == Engine::Uncompressed {
+    return Some(EngineCalibration {
+      encode_ns: 0,
+      in_bytes,
+      out_bytes: in_bytes,
+    });
+  }
+  let mut out = Vec::with_capacity(usize::try_from(compression::bound(engine, in_bytes)).ok()?);
+  // One warm pass initializes codec tables; the timed pass measures steady-state encode speed.
+  compression::compress(engine, level, &corpus, &mut out).ok()?;
+  out.clear();
+  let started = now_ns();
+  compression::compress(engine, level, &corpus, &mut out).ok()?;
+  let elapsed = now_ns().saturating_sub(started).max(1);
+  Some(EngineCalibration {
+    encode_ns: elapsed,
+    in_bytes,
+    out_bytes: to_u64(out.len()),
+  })
+}
+
+/// Encodes the 2-byte RFC 1950 zlib stream header for DEFLATE compression `level` (`0..=9`).
+pub fn zlib_stream_header(level: i32) -> Result<[u8; 2], compression::EncodeRefusal> {
+  /// Format: RFC 1950 §2.2 `FLEVEL = 1` upper DEFLATE level (`levels 2..=5`).
+  const ZLIB_FAST_LEVEL_MAX: i32 = 5;
+  /// Format: RFC 1950 §2.2 `FLEVEL = 2` default DEFLATE level (`level 6`).
+  const ZLIB_DEFAULT_LEVEL: i32 = 6;
+  /// Format: RFC 1950 §2.2 `FLEVEL = 3` slow/maximum DEFLATE level code.
+  const ZLIB_FLEVEL_MAX: u8 = 3;
+  if !Engine::Zlib.levels().contains(&level) {
+    return Err(compression::EncodeRefusal::Level {
+      engine: Engine::Zlib,
+      level,
+    });
+  }
+  let flevel: u8 = if level <= 1 {
+    0
+  } else if level <= ZLIB_FAST_LEVEL_MAX {
+    1
+  } else if level == ZLIB_DEFAULT_LEVEL {
+    2
+  } else {
+    ZLIB_FLEVEL_MAX
+  };
+  let base = u16::from(ZLIB_CMF_DEFLATE_32K) << 8 | u16::from(flevel << ZLIB_FLEVEL_SHIFT);
+  let rem = base % ZLIB_FCHECK_MOD;
+  let fcheck = if rem == 0 {
+    0
+  } else {
+    u8::try_from(ZLIB_FCHECK_MOD.saturating_sub(rem)).unwrap_or(0)
+  };
+  Ok([ZLIB_CMF_DEFLATE_32K, (flevel << ZLIB_FLEVEL_SHIFT) | fcheck])
+}
+
+/// Upper bound on bytes emitted by [`compress_zlib_sync_slice`] for `plain_len` plain bytes.
+pub fn parallel_zlib_bound(plain_len: u64) -> u64 {
+  compression::bound(Engine::Zlib, plain_len).saturating_add(ZLIB_SYNC_EXTRA_BYTES)
+}
+
+/// Computes the RFC 1950 §9 Adler-32 checksum of `data` (zero `unsafe`).
+pub fn adler32(data: &[u8]) -> u32 {
+  let mut s1: u32 = 1;
+  let mut s2: u32 = 0;
+  for chunk in data.chunks(ADLER32_NMAX) {
+    for &byte in chunk {
+      s1 = s1.wrapping_add(u32::from(byte));
+      s2 = s2.wrapping_add(s1);
+    }
+    s1 %= ADLER32_MOD;
+    s2 %= ADLER32_MOD;
+  }
+  (s2 << 16) | s1
+}
+
+/// Combines Adler-32 checksums of two adjacent byte sequences `(adler1, adler2)` where the second
+/// sequence has length `len2` bytes (RFC 1950 §9 modular combine, O(1)).
+pub fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
+  /// Format: low 16-bit mask isolating Adler-32 `s1`.
+  const LOW16: u32 = 0xFFFF;
+  let rem = u32::try_from(len2 % usize::try_from(ADLER32_MOD).unwrap_or(1)).unwrap_or(0);
+  let mut sum1 = adler1 & LOW16;
+  let mut sum2 = (u64::from(rem) * u64::from(sum1)) % u64::from(ADLER32_MOD);
+  sum1 = sum1
+    .wrapping_add(adler2 & LOW16)
+    .wrapping_add(ADLER32_MOD.saturating_sub(1));
+  let high1 = (adler1 >> 16) & LOW16;
+  let high2 = (adler2 >> 16) & LOW16;
+  sum2 = sum2
+    .wrapping_add(u64::from(high1))
+    .wrapping_add(u64::from(high2))
+    .wrapping_add(u64::from(ADLER32_MOD.saturating_sub(rem)));
+  while sum1 >= ADLER32_MOD {
+    sum1 = sum1.saturating_sub(ADLER32_MOD);
+  }
+  let mod_u64 = u64::from(ADLER32_MOD);
+  while sum2 >= mod_u64 {
+    sum2 = sum2.saturating_sub(mod_u64);
+  }
+  let s2 = u32::try_from(sum2).unwrap_or(0);
+  (s2 << 16) | sum1
+}
+
+/// Reusable per-worker raw-DEFLATE state (`Send + Default`) for parallel single-stream RFC 1950
+/// zlib compression across `BulkPool` helpers.
+pub struct ZlibSliceCompressor {
+  encoder: Option<(i32, flate2::Compress)>,
+}
+
+impl Default for ZlibSliceCompressor {
+  fn default() -> Self {
+    Self { encoder: None }
+  }
+}
+
+impl ZlibSliceCompressor {
+  /// Borrows or creates a reset raw-DEFLATE (`zlib_header = false`) compressor at `level`.
+  fn acquire(&mut self, level: i32) -> Result<&mut flate2::Compress, compression::EncodeRefusal> {
+    if !Engine::Zlib.levels().contains(&level) {
+      return Err(compression::EncodeRefusal::Level {
+        engine: Engine::Zlib,
+        level,
+      });
+    }
+    let level_u32 = u32::try_from(level).map_err(|_| compression::EncodeRefusal::Level {
+      engine: Engine::Zlib,
+      level,
+    })?;
+    let reuse = self.encoder.as_ref().is_some_and(|(cur, _)| *cur == level);
+    if !reuse {
+      self.encoder = Some((
+        level,
+        flate2::Compress::new(flate2::Compression::new(level_u32), false),
+      ));
+    }
+    let (_, enc) = self
+      .encoder
+      .as_mut()
+      .ok_or(compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "zlib slice compressor missing",
+      })?;
+    enc.reset();
+    Ok(enc)
+  }
+}
+
+/// Compresses `plain` as one independent byte-aligned raw RFC 1951 DEFLATE slice (`FlushCompress::Sync`,
+/// ending with `00 00 FF FF`, `BFINAL = 0`) and computes `adler32(plain)` in the same worker turn.
+/// Concatenating slices between [`zlib_stream_header`] and [`ZLIB_FINAL_BLOCK`] + combined Adler-32
+/// produces a single valid RFC 1950 zlib stream decoded natively by stock Mercurial `0.1` and `0.2`.
+pub fn compress_zlib_sync_slice(
+  scratch: &mut ZlibSliceCompressor,
+  level: i32,
+  plain: &[u8],
+) -> Result<(Vec<u8>, u32), compression::EncodeRefusal> {
+  if plain.is_empty() {
+    return Ok((Vec::new(), 1));
+  }
+  let enc = scratch.acquire(level)?;
+  let cap = usize::try_from(parallel_zlib_bound(to_u64(plain.len()))).unwrap_or(usize::MAX);
+  let mut out = Vec::new();
+  out
+    .try_reserve(cap)
+    .map_err(|_| compression::EncodeRefusal::OutOfMemory {
+      engine: Engine::Zlib,
+      asked: to_u64(cap),
+    })?;
+  let mut read = 0_usize;
+  loop {
+    let rest = plain.get(read..).unwrap_or_default();
+    if out.len() == out.capacity() {
+      out
+        .try_reserve(1)
+        .map_err(|_| compression::EncodeRefusal::OutOfMemory {
+          engine: Engine::Zlib,
+          asked: to_u64(out.capacity()),
+        })?;
+    }
+    let before_in = enc.total_in();
+    let before_out = out.len();
+    let _status = enc
+      .compress_vec(rest, &mut out, flate2::FlushCompress::Sync)
+      .map_err(|_| compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync slice refused",
+      })?;
+    let step = usize::try_from(enc.total_in().saturating_sub(before_in)).unwrap_or(0);
+    read = read.saturating_add(step);
+    if read >= plain.len() && out.len() < out.capacity() && out.ends_with(&ZLIB_SYNC_MARKER) {
+      break;
+    }
+    if step == 0 && out.len() == before_out && out.len() < out.capacity() {
+      return Err(compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync slice made no progress",
+      });
+    }
+  }
+  Ok((out, adler32(plain)))
+}
+
 /// What a command asks of its caller's principal, as 7.2's table states it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
@@ -214,6 +533,10 @@ pub struct Streamed {
   compressor: compression::StreamCompressor,
   /// Its engine, whose bound is charged before each slice is compressed.
   engine: Engine,
+  /// Compression level selected for [`Self::engine`].
+  level: i32,
+  /// Pure compressor CPU nanoseconds accumulated since the last [`Streamed::take_compress_ns`].
+  compress_ns: u64,
   /// Cumulative uncompressed bytes fed into the compressor so the caller's learned estimator can
   /// measure both compression ratio and throughput (bytes/ns).
   plain_bytes: u64,
@@ -323,6 +646,11 @@ impl Streamed {
     Some(v2_head.saturating_add(compression::bound(self.engine, payload)))
   }
 
+  /// Whether this streamed answer emits a changegroup (`getbundle` with `cg=1`).
+  pub fn is_changegroup(&self) -> bool {
+    self.answering.is_changegroup()
+  }
+
   /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
   pub fn take_decode_batch(
     &mut self,
@@ -345,6 +673,40 @@ impl Streamed {
   /// The compression engine chosen for this streamed answer.
   pub fn engine(&self) -> Engine {
     self.engine
+  }
+
+  /// The compression level chosen for this streamed answer.
+  pub fn compression_level(&self) -> i32 {
+    self.level
+  }
+
+  /// Takes and zeroes the pure compressor CPU nanoseconds accumulated since the last call.
+  pub fn take_compress_ns(&mut self) -> u64 {
+    core::mem::take(&mut self.compress_ns)
+  }
+
+  /// Takes the `application/mercurial-0.2` wire header (if not yet emitted) so external parallel
+  /// compression drivers can emit it uncompressed before compressed stream bytes.
+  pub fn take_wire_head(&mut self) -> Option<Vec<u8>> {
+    self.head.take()
+  }
+
+  /// Advances the underlying bundle/revlog producer by one step directly into `out` as plain
+  /// uncompressed bytes (used when the caller runs parallel `BulkPool` RFC 1950 compression).
+  pub fn step_plain(
+    &mut self,
+    store: &impl Store,
+    room: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Refused> {
+    let before = out.len();
+    let more = self
+      .answering
+      .step(store, room, out)
+      .map_err(Refused::Serve)?;
+    let written = to_u64(out.len().saturating_sub(before));
+    self.plain_bytes = self.plain_bytes.saturating_add(written);
+    Ok(more)
   }
 
   /// Cumulative uncompressed bytes handed to the compressor across all steps so far.
@@ -400,6 +762,7 @@ impl Streamed {
       return Err(Refused::from(past));
     }
     self.plain_bytes = self.plain_bytes.saturating_add(to_u64(plain.len()));
+    let comp_start = crate::revlog_chunk::now_ns();
     let put = self
       .compressor
       .put(&plain, out)
@@ -410,6 +773,9 @@ impl Streamed {
     if !more {
       self.compressor.finish(out).map_err(Refused::Compression)?;
     }
+    self.compress_ns = self
+      .compress_ns
+      .saturating_add(crate::revlog_chunk::now_ns().saturating_sub(comp_start));
     Ok(more)
   }
 }
@@ -448,6 +814,8 @@ pub fn begin(
       head: None,
       compressor: compression::StreamCompressor::Uncompressed,
       engine: Engine::Uncompressed,
+      level: 0,
+      compress_ns: 0,
       exact_wire_len: crate::render::exact_v1_wire_len(index),
       plain_bytes: 0,
       pending: None,
@@ -467,6 +835,8 @@ pub fn begin(
           head: None,
           compressor: compression::StreamCompressor::Uncompressed,
           engine: Engine::Uncompressed,
+          level: 0,
+          compress_ns: 0,
           exact_wire_len: None,
           plain_bytes: 0,
           pending: None,
@@ -594,6 +964,8 @@ fn streaming(
     head: Some(head),
     compressor,
     engine: choice.engine,
+    level: choice.level,
+    compress_ns: 0,
     exact_wire_len,
     plain_bytes: 0,
     pending: None,
@@ -901,3 +1273,74 @@ fn framed(
 #[cfg(test)]
 #[path = "http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod parallel_zlib_tests {
+  use super::*;
+
+  /// W13-6 parallel RFC 1950 zlib parity test.
+  /// Do: split a 512 KiB VCS-like buffer into 4 slices, compress each slice independently with
+  /// `compress_zlib_sync_slice`, stitch behind `zlib_stream_header(1)` with `adler32_combine`
+  /// and `ZLIB_FINAL_BLOCK`, then inflate via `compression::inflate(Engine::Zlib, ...)`.
+  /// Expect: inflated bytes equal the input byte for byte and combined Adler-32 equals whole `adler32`.
+  #[test]
+  fn parallel_single_stream_zlib_matches_inflate_across_multi_slices() {
+    let base = build_calibration_corpus();
+    let mut input = Vec::with_capacity(base.len() * 8);
+    for round in 0_u8..8 {
+      for &b in &base {
+        input.push(b.wrapping_add(round));
+      }
+    }
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&zlib_stream_header(1).expect("level 1 header"));
+    let mut combined = 1_u32;
+    let mut scratch = ZlibSliceCompressor::default();
+    let chunk_size = input.len() / 4;
+    for slice in input.chunks(chunk_size) {
+      let (comp, part_adler) =
+        compress_zlib_sync_slice(&mut scratch, 1, slice).expect("sync slice compresses");
+      wire.extend_from_slice(&comp);
+      combined = adler32_combine(combined, part_adler, slice.len());
+    }
+    wire.extend_from_slice(&ZLIB_FINAL_BLOCK);
+    wire.extend_from_slice(&combined.to_be_bytes());
+
+    assert_eq!(combined, adler32(&input));
+    let mut inflated = Vec::new();
+    let mut room = Admission::new(u64::try_from(input.len()).unwrap() * 2);
+    compression::inflate(Engine::Zlib, &wire, &mut room, &mut inflated)
+      .expect("single-stream RFC 1950 zlib inflates cleanly");
+    assert_eq!(inflated, input);
+  }
+
+  /// W13-6 boot calibration test (R3).
+  /// Do: calibrate `Uncompressed`, `Zstd` level 1, and `Zlib` level 1 with a monotonic clock.
+  /// Expect: `Uncompressed` records zero encode time and 1:1 size, while `Zstd` and `Zlib`
+  /// record positive encode time and compressed output strictly smaller than input.
+  #[test]
+  fn calibrate_engine_measures_realistic_ratio_and_nonzero_speed() {
+    fn mono_ns() -> u64 {
+      static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+      let origin = START.get_or_init(std::time::Instant::now);
+      u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    let raw = calibrate_engine(Engine::Uncompressed, 0, mono_ns).expect("uncompressed cal");
+    assert_eq!(raw.encode_ns, 0);
+    assert_eq!(raw.in_bytes, raw.out_bytes);
+    assert_eq!(raw.in_bytes, to_u64(CALIBRATION_SAMPLE_BYTES));
+
+    for engine in [Engine::Zstd, Engine::Zlib] {
+      let cal = calibrate_engine(engine, 1, mono_ns).expect("codec cal");
+      assert_eq!(cal.in_bytes, to_u64(CALIBRATION_SAMPLE_BYTES));
+      assert!(cal.encode_ns > 0);
+      assert!(
+        cal.out_bytes < cal.in_bytes,
+        "expected {engine:?} to compress corpus: {} >= {}",
+        cal.out_bytes,
+        cal.in_bytes
+      );
+    }
+  }
+}

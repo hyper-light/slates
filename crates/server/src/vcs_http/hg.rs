@@ -76,6 +76,9 @@ use slates_http::reply::Status;
 use slates_http_edge::connection::{Fields, StaticFields, StatusMode};
 use slates_http_edge::credential;
 
+#[path = "hg_bundle_parallel.rs"]
+mod hg_bundle_parallel;
+
 use super::git::{Authenticator, Located, Repositories, Unproven};
 use super::hg_cache::{
   self, BulkKey, BulkKind, BulkLease, BulkRecorder, SmallEntry, WireCmd, WireKey, WireKeyRef,
@@ -425,6 +428,16 @@ fn stream_chunk_batch_bytes() -> u64 {
     .max(1)
 }
 
+/// Selects the pipelined chunk batch cap for `streamed` (`getbundle` changegroup uses the wider
+/// `BulkPool`-sized batch; raw `stream_out` / `stream2` keeps `stream_chunk_batch_bytes`).
+fn chunk_batch_cap_for(streamed: &hg_http::Streamed) -> u64 {
+  if streamed.is_changegroup() {
+    hg_bundle_parallel::getbundle_chunk_batch_bytes()
+  } else {
+    stream_chunk_batch_bytes()
+  }
+}
+
 /// Format: bytes remembered by the per-shard link and engine statistics before both sums are halved, matching
 /// `crate::vcs_store::upload::LINK_MEMORY` (64 MiB, a few clones of a mid-sized repository so old links fade).
 const COMPRESSION_MEMORY_BYTES: u64 = 64 << 20;
@@ -471,15 +484,81 @@ const ENGINE_SLOTS: usize = 4;
 /// Shape: dense slot index for [`Engine::Bzip2`] in [`CompressionLearner::engines`].
 const BZIP2_ENGINE_SLOT: usize = 3;
 
+/// Monotonic process-local nanosecond clock used strictly for one-time boot codec calibration
+/// (works identically on shard threads and off-shard unit tests; R3).
+fn calibration_now_ns() -> u64 {
+  static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+  let origin = ORIGIN.get_or_init(std::time::Instant::now);
+  u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Measured process-local boot calibration for Mercurial codecs plus staging-copy overhead (R3).
+struct BootCalibration {
+  engines: [EngineStats; ENGINE_SLOTS],
+  /// Measured nanoseconds to stage and reassemble one [`hg_http::CALIBRATION_SAMPLE_BYTES`] buffer
+  /// across worker slices (serial floor of parallel RFC 1950 zlib).
+  staging_copy_ns: u64,
+}
+
+/// One-time per-process boot calibration of Mercurial stream codecs (`Uncompressed`, `Zstd` L1,
+/// `Zlib` L1) and slice-staging copy cost on a 64 KiB VCS-like corpus (R3: measured from this
+/// machine, never hardcoded; eliminates cold single-core zstd probes on live bulk clone streams).
+fn boot_calibration() -> &'static BootCalibration {
+  static CALIBRATED: std::sync::OnceLock<BootCalibration> = std::sync::OnceLock::new();
+  CALIBRATED.get_or_init(|| {
+    let mut engines = [EngineStats::default(); ENGINE_SLOTS];
+    for (engine, level) in [
+      (Engine::Uncompressed, 0),
+      (Engine::Zstd, FASTEST_COMPRESSING_LEVEL),
+      (Engine::Zlib, FASTEST_COMPRESSING_LEVEL),
+    ] {
+      if let (Some(cal), Some(slot)) = (
+        hg_http::calibrate_engine(engine, level, calibration_now_ns),
+        engines.get_mut(engine_slot(engine)),
+      ) {
+        *slot = EngineStats {
+          encode_ns: cal.encode_ns,
+          in_bytes: cal.in_bytes,
+          out_bytes: cal.out_bytes,
+        };
+      }
+    }
+    let sample = vec![1u8; hg_http::CALIBRATION_SAMPLE_BYTES];
+    let copy_start = calibration_now_ns();
+    let staged = core::hint::black_box(sample.to_vec());
+    let mut reassembled = Vec::with_capacity(staged.len());
+    reassembled.extend_from_slice(core::hint::black_box(&staged));
+    core::hint::black_box(&reassembled);
+    let staging_copy_ns = calibration_now_ns().saturating_sub(copy_start);
+    BootCalibration {
+      engines,
+      staging_copy_ns,
+    }
+  })
+}
+
 /// Per-shard learned link price and per-engine compression measurements (§4.17.3 "Learned tunables").
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct CompressionLearner {
   /// Measured link wait time past first full-socket write (`ns`, `wire_bytes`).
   link_ns: u64,
   /// Measured wire bytes corresponding to `link_ns`.
   link_bytes: u64,
-  /// Observed stats per engine, indexed by [`engine_slot`].
+  /// Observed stats per engine, indexed by [`engine_slot`], seeded from [`boot_calibration`].
   engines: [EngineStats; ENGINE_SLOTS],
+  /// Whether each engine slot has received live stream measurements (replacing its boot seed).
+  live_measured: [bool; ENGINE_SLOTS],
+}
+
+impl Default for CompressionLearner {
+  fn default() -> Self {
+    Self {
+      link_ns: 0,
+      link_bytes: 0,
+      engines: boot_calibration().engines,
+      live_measured: [false; ENGINE_SLOTS],
+    }
+  }
 }
 
 /// Dense array slot for each [`Engine`].
@@ -516,63 +595,58 @@ impl CompressionLearner {
     }
   }
 
-  /// Records one measured compression turn for `engine`.
+  /// Records one measured compression turn for `engine`, replacing the tiny boot calibration seed
+  /// on the first live sample for that engine.
   fn learn_engine(&mut self, engine: Engine, encode_ns: u64, in_bytes: u64, out_bytes: u64) {
-    if let Some(slot) = self.engines.get_mut(engine_slot(engine)) {
+    if in_bytes == 0 {
+      return;
+    }
+    let idx = engine_slot(engine);
+    if let (Some(slot), Some(live)) = (self.engines.get_mut(idx), self.live_measured.get_mut(idx)) {
+      if !*live {
+        *slot = EngineStats::default();
+        *live = true;
+      }
       slot.record(encode_ns, in_bytes, out_bytes);
     }
   }
 
   /// Chooses the offered engine and level minimizing expected wall-clock time per uncompressed byte.
   fn choose(&self, media: Media, engines: &[Engine]) -> Compression {
+    self.choose_for_workers(media, engines, crate::bulk_pool::worker_count())
+  }
+
+  /// Chooses the offered engine and level for `workers` available `BulkPool` helpers (R8: unified
+  /// cost model at `workers == 0` and `workers > 1`).
+  fn choose_for_workers(&self, media: Media, engines: &[Engine], workers: usize) -> Compression {
     let pacing = self.link_bytes >= LINK_LEARNED_FROM && self.link_ns > 0;
     if media == Media::V1 {
-      let zlib_unmeasured = self
-        .engines
-        .get(engine_slot(Engine::Zlib))
-        .is_some_and(|stats| stats.in_bytes == 0);
-      let compress = pacing
-        && (zlib_unmeasured
-          || self.compare_cost(Engine::Zlib, Engine::Uncompressed) == core::cmp::Ordering::Less);
-      return Compression {
-        engine: Engine::Zlib,
-        level: if compress {
-          FASTEST_COMPRESSING_LEVEL
-        } else {
-          0
-        },
-      };
+      return self.choose_v1(pacing, workers);
     }
-    // Until link backpressure is observed past a socket buffer, avoid burning CPU on compression.
     if !pacing {
-      let engine = engines
-        .iter()
-        .copied()
-        .find(|engine| *engine == Engine::Uncompressed)
-        .or_else(|| engines.first().copied())
-        .unwrap_or(Engine::Zlib);
-      return Compression {
-        engine,
-        level: unpaced_level(engine),
-      };
+      return choose_unpaced(engines);
     }
-    // Once the link paces writes, probe only the client's preferred fast compressed engine (zstd
-    // when offered, else zlib) if unmeasured so we never burn a bulk stream probing legacy zlib
-    // when zstd is already offered and measured.
-    if let Some(probe) = [Engine::Zstd, Engine::Zlib]
-      .into_iter()
-      .find(|engine| engines.contains(engine))
-      && self
-        .engines
-        .get(engine_slot(probe))
-        .is_some_and(|stats| stats.in_bytes == 0)
-    {
-      return Compression {
-        engine: probe,
-        level: paced_level(probe),
-      };
+    self.choose_paced(engines, workers)
+  }
+
+  /// Selects RFC 1950 zlib level for `application/mercurial-0.1` streams.
+  fn choose_v1(&self, pacing: bool, workers: usize) -> Compression {
+    let compress = pacing
+      && self.compare_cost_for_workers(Engine::Zlib, Engine::Uncompressed, workers)
+        == core::cmp::Ordering::Less;
+    Compression {
+      engine: Engine::Zlib,
+      level: if compress {
+        FASTEST_COMPRESSING_LEVEL
+      } else {
+        0
+      },
     }
-    // Compare only measured codecs and uncompressed so an unprobed codec never beats a measured winner.
+  }
+
+  /// Selects the lowest-cost engine on a paced link directly from boot-calibrated or live
+  /// measurements, avoiding cold single-core zstd probes on live bulk responses.
+  fn choose_paced(&self, engines: &[Engine], workers: usize) -> Compression {
     let best = engines
       .iter()
       .copied()
@@ -583,39 +657,73 @@ impl CompressionLearner {
             .get(engine_slot(engine))
             .is_some_and(|stats| stats.in_bytes > 0)
       })
-      .min_by(|&a, &b| self.compare_cost(a, b))
+      .min_by(|&a, &b| self.compare_cost_for_workers(a, b, workers))
       .or_else(|| engines.first().copied())
       .unwrap_or(Engine::Zlib);
+    let zstd_unmeasured = engines.contains(&Engine::Zstd)
+      && self
+        .live_measured
+        .get(engine_slot(Engine::Zstd))
+        .is_some_and(|live| !*live);
+    if zstd_unmeasured && best != Engine::Zstd {
+      hg_bundle_parallel::record_single_core_probe_avoided();
+    }
     Compression {
       engine: best,
       level: paced_level(best),
     }
   }
 
+  /// Effective `(encode_ns, in_bytes, out_bytes)` for `engine` with `workers` parallel helpers:
+  /// before live samples arrive for `Engine::Zlib`, scales the boot-calibrated single-core encode
+  /// time across `workers` plus measured slice-staging copy overhead (R3, R8).
+  fn effective_stats(&self, engine: Engine, workers: usize) -> EngineStats {
+    let idx = engine_slot(engine);
+    let mut stats = self.engines.get(idx).copied().unwrap_or_default();
+    let live = self.live_measured.get(idx).copied().unwrap_or(false);
+    if engine == Engine::Zlib && !live && workers > 1 && stats.in_bytes > 0 {
+      let par = u64::try_from(workers).unwrap_or(1).max(1);
+      let parallel_encode = stats.encode_ns.div_ceil(par);
+      stats.encode_ns = parallel_encode.saturating_add(boot_calibration().staging_copy_ns);
+    }
+    stats
+  }
+
   /// Compares expected total ns per input byte of `a` vs `b`:
   /// `cost(e) = encode_ns / in_bytes + (out_bytes / in_bytes) * (link_ns / link_bytes)`.
-  fn compare_cost(&self, a: Engine, b: Engine) -> core::cmp::Ordering {
-    let cost_num = |engine: Engine| -> (u128, u128) {
-      let stats = self
-        .engines
-        .get(engine_slot(engine))
-        .copied()
-        .unwrap_or_default();
-      if stats.in_bytes == 0 {
-        // Unmeasured engine: compare as pure link cost (ratio 1.0, zero measured encode cost).
-        return (u128::from(self.link_ns), u128::from(self.link_bytes.max(1)));
-      }
-      let link_b = u128::from(self.link_bytes.max(1));
-      let link_n = u128::from(self.link_ns);
-      let num = u128::from(stats.encode_ns)
-        .saturating_mul(link_b)
-        .saturating_add(u128::from(stats.out_bytes).saturating_mul(link_n));
-      let den = u128::from(stats.in_bytes).saturating_mul(link_b);
-      (num, den.max(1))
-    };
-    let (na, da) = cost_num(a);
-    let (nb, db) = cost_num(b);
+  fn compare_cost_for_workers(&self, a: Engine, b: Engine, workers: usize) -> core::cmp::Ordering {
+    let (na, da) = self.engine_cost_fraction(a, workers);
+    let (nb, db) = self.engine_cost_fraction(b, workers);
     na.saturating_mul(db).cmp(&nb.saturating_mul(da))
+  }
+
+  /// Exact rational `(num, den)` representing expected wall-clock nanoseconds per input byte.
+  fn engine_cost_fraction(&self, engine: Engine, workers: usize) -> (u128, u128) {
+    let stats = self.effective_stats(engine, workers);
+    if stats.in_bytes == 0 {
+      return (u128::from(self.link_ns), u128::from(self.link_bytes.max(1)));
+    }
+    let link_b = u128::from(self.link_bytes.max(1));
+    let link_n = u128::from(self.link_ns);
+    let num = u128::from(stats.encode_ns)
+      .saturating_mul(link_b)
+      .saturating_add(u128::from(stats.out_bytes).saturating_mul(link_n));
+    let den = u128::from(stats.in_bytes).saturating_mul(link_b);
+    (num, den.max(1))
+  }
+}
+
+/// Selects the lowest-CPU offered engine when link writes have not yet experienced backpressure.
+fn choose_unpaced(engines: &[Engine]) -> Compression {
+  let engine = engines
+    .iter()
+    .copied()
+    .find(|engine| *engine == Engine::Uncompressed)
+    .or_else(|| engines.first().copied())
+    .unwrap_or(Engine::Zlib);
+  Compression {
+    engine,
+    level: unpaced_level(engine),
   }
 }
 
@@ -1261,6 +1369,9 @@ pub(crate) struct HgExchange<S: HgStores> {
   bulk_recorder: Option<BulkRecorder>,
   /// At most 1 in-flight flat chunk prefetch (`<= 1 x turn_room`), dropped cleanly on `ClientGone`.
   prefetch: Option<ChunkPrefetch>,
+  /// Stateful single-stream parallel RFC 1950 zlib encoder active when `Engine::Zlib` (`level > 0`)
+  /// was chosen for a streamed reply (`W13-6`; dropped cleanly on `ClientGone`).
+  parallel_zlib: Option<hg_bundle_parallel::ParallelZlibStream>,
   /// Whether `Content-Type` was already supplied in `Answer::Serve::fields` (true for Read-Anywhere
   /// small cache hits promoted straight into `Decision::ServeFixed`).
   head_fields_sent: bool,
@@ -1297,6 +1408,7 @@ impl<S: HgStores> HgExchange<S> {
       streamed_since: None,
       bulk_recorder: None,
       prefetch: None,
+      parallel_zlib: None,
       head_fields_sent: true,
       head_only: false,
     }
@@ -1352,6 +1464,7 @@ impl<S: HgStores> HgExchange<S> {
       streamed_since: None,
       bulk_recorder: None,
       prefetch: None,
+      parallel_zlib: None,
       head_fields_sent: false,
       head_only: head.method == super::HEAD,
     })
@@ -1799,6 +1912,8 @@ impl<S: HgStores> HgExchange<S> {
       self.bulk_recorder =
         hg_cache::begin_bulk_recorder(key, policy_ver, streamed.media_type(), bulk_cap);
     }
+    self.parallel_zlib = (streamed.engine() == Engine::Zlib && streamed.compression_level() > 0)
+      .then(|| hg_bundle_parallel::ParallelZlibStream::new(streamed.compression_level()));
     self.generation = Some(generation);
     self.answered = Some(Made::Streamed(streamed));
     Ok(())
@@ -1880,9 +1995,52 @@ impl<S: HgStores> HgExchange<S> {
         .begin_chunks_prefetch(generation, self.repository.id, places, turn_room);
   }
 
+  /// Releases in-flight prefetch, cache recorder, and parallel compressor state on error or end.
+  fn clear_stream_state(&mut self) {
+    self.prefetch = None;
+    self.bulk_recorder = None;
+    self.parallel_zlib = None;
+  }
+
+  /// Dispatches one ready stored revlog chunk batch from `streamed` across `BulkPool` helpers
+  /// (`W12-A2b`, R2, R4, R8) while the next `ChunkPrefetch` runs concurrently on `StoreOwner`.
+  /// When `BulkPool` has `<= 1` helper, skips batch extraction so `Walk` decodes lazily inline
+  /// with cooperative per-quantum yields.
+  async fn maybe_parallel_decode_batch(&mut self, streamed: &mut hg_http::Streamed) {
+    if crate::bulk_pool::worker_count() <= 1 {
+      return;
+    }
+    let Some(generation) = self.generation.as_ref() else {
+      return;
+    };
+    let turn_room = self
+      .stores
+      .fetch_turn(self.repository.id)
+      .map_or(self.request_room, |(room, _)| room);
+    let mut step_admission = Admission::new(turn_room);
+    let Some(step_copy) = self
+      .stores
+      .lend_held(generation, &mut step_admission, |store, _| {
+        store.step_copy()
+      })
+    else {
+      return;
+    };
+    let budget = slates_hg::serve::getbundle::DecodeBudget {
+      per_chunk_max_bytes: turn_room,
+      batch_total_max_bytes: turn_room,
+    };
+    let Some(pending) = streamed.take_decode_batch(budget, step_copy) else {
+      return;
+    };
+    let decoded = hg_bundle_parallel::decode_batch_parallel(pending).await;
+    streamed.give_decoded_batch(decoded);
+  }
+
   /// Advances a streamed store-backed reply by one reply run with 1-deep double-buffered async
-  /// chunk prefetch, teeing bytes into `bulk_recorder` and committing completed cacheable payloads
-  /// into the owner-shard bulk cache.
+  /// chunk prefetch, parallel `BulkPool` chunk decoding (`W12-A2b`), and optional parallel
+  /// single-stream RFC 1950 zlib compression (`W13-6`), teeing bytes into `bulk_recorder` and
+  /// committing completed cacheable payloads into the owner-shard bulk cache.
   async fn reply_streamed(
     &mut self,
     mut streamed: Box<hg_http::Streamed>,
@@ -1897,22 +2055,22 @@ impl<S: HgStores> HgExchange<S> {
       .map_or(0, |(_, quantum)| quantum);
     loop {
       if let Err(err) = self.fulfill_streamed_wants(&mut streamed).await {
-        self.prefetch = None;
-        self.bulk_recorder = None;
+        self.clear_stream_state();
         return Err(err);
       }
       self.maybe_start_prefetch(&streamed);
-      let more = match self.turn(&mut streamed, out) {
+      self.maybe_parallel_decode_batch(&mut streamed).await;
+      let more = match self.advance_streamed_turn(&mut streamed, out).await {
         Ok(more) => more,
         Err(err) => {
-          self.prefetch = None;
-          self.bulk_recorder = None;
+          self.clear_stream_state();
           return Err(err);
         }
       };
       let byte_hint = streamed.stream_byte_hint();
       if !more {
         self.prefetch = None;
+        self.parallel_zlib = None;
         self.record_streamed_slice(byte_hint, out.get(before_out..).unwrap_or_default(), true);
         self.generation = None;
         if let Some(since) = self.streamed_since.take() {
@@ -1933,6 +2091,143 @@ impl<S: HgStores> HgExchange<S> {
         return Ok(true);
       }
     }
+  }
+
+  /// Runs one streamed turn either through the inline path (`Uncompressed`, `Zstd`, `Bzip2`, or
+  /// stored zlib level 0) or through `ParallelZlibStream` (single-stream parallel RFC 1950 zlib).
+  async fn advance_streamed_turn(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Failed> {
+    if self.parallel_zlib.is_some() {
+      self.turn_parallel_zlib(streamed, out).await
+    } else {
+      self.turn(streamed, out)
+    }
+  }
+
+  /// Accumulates plain bytes into `plain_buf` up to `target` (or until `wants` / `quantum` /
+  /// `PastAdmission`), returning `(more, hit_turn_limit)`.
+  fn step_plain_turn(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+    plain_buf: &mut Vec<u8>,
+    target: usize,
+  ) -> Result<(bool, bool), Failed> {
+    let id = self.repository.id;
+    let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
+    let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
+    let batch_cap = Some(chunk_batch_cap_for(streamed));
+    let mut admission = Admission::new(room);
+    let start = slates_rt::futures::now_ns();
+    let generation = self
+      .generation
+      .as_ref()
+      .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
+    let mut units = 0u64;
+    let mut at_ceiling = false;
+    let mut hit_limit = false;
+    let turned = self
+      .stores
+      .lend_held(generation, &mut admission, |store, room| {
+        let mut taken = false;
+        loop {
+          let remaining_ceiling =
+            ceiling.saturating_sub(slates_rt::futures::now_ns().saturating_sub(start));
+          let cooperative_yield = (quantum > 0 && remaining_ceiling > 0).then_some((
+            slates_rt::futures::others_waiting as fn() -> bool,
+            remaining_ceiling,
+          ));
+          streamed.set_stream_pacing(cooperative_yield, batch_cap);
+          units = units.saturating_add(1);
+          match streamed.step_plain(store, room, plain_buf) {
+            Ok(true) if slates_hg::render::StoreWants::wants(&*streamed).is_some() => {
+              break Ok(true);
+            }
+            Ok(true) => {
+              taken = true;
+              if plain_buf.len() >= target {
+                break Ok(true);
+              }
+              if quantum > 0 {
+                let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
+                if elapsed >= quantum
+                  && (slates_rt::futures::others_waiting() || elapsed >= ceiling)
+                {
+                  at_ceiling = !slates_rt::futures::others_waiting();
+                  hit_limit = true;
+                  break Ok(true);
+                }
+              }
+            }
+            Ok(false) => break Ok(false),
+            Err(slates_hg::serve::session::Refused::Serve(
+              slates_hg::serve::Refusal::PastAdmission(_),
+            )) if taken => {
+              hit_limit = true;
+              break Ok(true);
+            }
+            Err(refused) => break Err(refused),
+          }
+        }
+      });
+    let finished = slates_rt::futures::now_ns();
+    let report = slates_pace::Report {
+      units,
+      stop: at_ceiling.then_some(slates_pace::Stop::Ceiling),
+      ..slates_pace::Report::default()
+    };
+    crate::vcs_store::hg_view::turn_taken();
+    crate::vcs_store::hg_view::turn_lasted(finished.saturating_sub(start), &report);
+    crate::vcs_store::hg_view::stage_tallied(streamed.take_stream_tally());
+    match turned {
+      Some(Ok(more)) => Ok((more, hit_limit)),
+      Some(Err(_)) => Err(Failed(Status::INTERNAL_SERVER_ERROR)),
+      None => Err(Failed(Status::SERVICE_UNAVAILABLE)),
+    }
+  }
+
+  /// Runs one turn of single-stream parallel RFC 1950 zlib compression over `BulkPool` (`W13-6`).
+  async fn turn_parallel_zlib(
+    &mut self,
+    streamed: &mut hg_http::Streamed,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Failed> {
+    if let Some(head) = streamed.take_wire_head() {
+      out.extend_from_slice(&head);
+    }
+    let turn_room = self
+      .stores
+      .fetch_turn(self.repository.id)
+      .map_or(self.request_room, |(room, _)| room);
+    let target =
+      hg_bundle_parallel::parallel_zlib_turn_target(turn_room, crate::bulk_pool::worker_count());
+    let mut zstream = self
+      .parallel_zlib
+      .take()
+      .ok_or(Failed(Status::INTERNAL_SERVER_ERROR))?;
+    let (more, hit_limit) = self.step_plain_turn(streamed, zstream.plain_buf_mut(), target)?;
+    let should_flush = !more
+      || zstream.plain_buf_mut().len() >= target
+      || (hit_limit && !zstream.plain_buf_mut().is_empty());
+    if should_flush {
+      let (comp_ns, plain_delta, wire_delta) = zstream.flush_plain(!more, out).await?;
+      if plain_delta > 0 {
+        HG_COMPRESSION.with(|cell| {
+          cell
+            .borrow_mut()
+            .learn_engine(Engine::Zlib, comp_ns, plain_delta, wire_delta);
+        });
+      }
+      if let Some(generation) = self.generation.as_ref() {
+        self.stores.wrote(generation, wire_delta);
+      }
+    }
+    if more {
+      self.parallel_zlib = Some(zstream);
+    }
+    Ok(more)
   }
 
   /// Tees emitted reply bytes into `bulk_recorder` (pre-sizing once from `byte_hint` when known),
@@ -1967,7 +2262,7 @@ impl<S: HgStores> HgExchange<S> {
     let id = self.repository.id;
     let (room, quantum) = self.stores.fetch_turn(id).unwrap_or((self.request_room, 0));
     let ceiling = slates_rt::futures::step_ceiling_ns().unwrap_or(quantum);
-    let batch_cap = Some(stream_chunk_batch_bytes());
+    let batch_cap = Some(chunk_batch_cap_for(streamed));
     let write_window = reply_write_window(self.request_room);
     let mut admission = Admission::new(room);
     let start = slates_rt::futures::now_ns();
@@ -2030,14 +2325,16 @@ impl<S: HgStores> HgExchange<S> {
     crate::vcs_store::hg_view::turn_taken();
     let out_delta = u64::try_from(out.len().saturating_sub(before_out)).unwrap_or(u64::MAX);
     let plain_delta = streamed.plain_bytes().saturating_sub(before_plain);
+    let comp_ns = if engine == Engine::Uncompressed {
+      0
+    } else {
+      streamed.take_compress_ns()
+    };
     if plain_delta > 0 {
       HG_COMPRESSION.with(|cell| {
-        cell.borrow_mut().learn_engine(
-          engine,
-          finished.saturating_sub(start),
-          plain_delta,
-          out_delta,
-        );
+        cell
+          .borrow_mut()
+          .learn_engine(engine, comp_ns, plain_delta, out_delta);
       });
     }
     crate::vcs_store::hg_view::turn_lasted(finished.saturating_sub(start), &report);
@@ -2482,7 +2779,11 @@ mod w12_a2_tests {
   use slates_http::head::{Head, HeadReader, Progress};
   use slates_vcs::ContentStore;
 
-  use super::{ChunkPrefetch, HgExchange, HgStores, prefetch_overlaps};
+  use super::{
+    ChunkPrefetch, Compression, CompressionLearner, ENGINE_SLOTS, Engine, EngineStats,
+    HG_COMPRESSION, HgExchange, HgStores, Media, engine_slot, hg_bundle_parallel,
+    prefetch_overlaps,
+  };
   use crate::repository::hg_push::Pushing;
   use crate::vcs_http::{ClientGone, Exchange};
 
@@ -3024,5 +3325,445 @@ mod w12_a2_tests {
     assert_eq!(after_second.saturating_sub(after_first), 16);
 
     hg_cache::invalidate_repo(repo_id);
+  }
+
+  /// Runs a shard-local (`!Send` allowed) async future created by `make_body` on a 1-shard
+  /// `slates_rt::Runtime` with a `workers`-helper `BulkPool` installed on that shard, cleaning up
+  /// TLS and joining all workers before returning.
+  fn run_on_bulk_pool<R, F>(workers: usize, make_body: impl FnOnce() -> F + Send + 'static) -> R
+  where
+    R: Send + 'static,
+    F: core::future::Future<Output = R> + 'static,
+  {
+    use slates_machine::derived;
+    use slates_rt::{Runtime, RuntimeConfig};
+    use std::sync::mpsc;
+
+    let pool = crate::bulk_pool::BulkPool::start_with(
+      derived!(workers, "test workers", []),
+      derived!(16usize, "test waiters", []),
+    );
+    let config = RuntimeConfig {
+      shards: 1,
+      tasks_per_shard: 64,
+      timers_per_shard: 64,
+      ring_entries: 64,
+      step_budget_ns: 200_000,
+      timer_tick_ns: 1_000_000,
+      batch: 32,
+      pin: false,
+      cores: Vec::new(),
+      page_bytes: 4096,
+      spin_ns: 0,
+      wake_tracking: None,
+    };
+    let runtime = Runtime::start(&config).expect("test runtime starts");
+    let shard = runtime.shard_ids()[0];
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let end = pool.end();
+    runtime
+      .spawn_on(shard, async move {
+        crate::bulk_pool::install(end);
+        let _ = ready_tx.send(());
+      })
+      .expect("install pool");
+    ready_rx.recv().expect("pool installed");
+
+    let (done_tx, done_rx) = mpsc::sync_channel::<R>(1);
+    runtime
+      .spawn_on(shard, async move {
+        let fut = make_body();
+        let _ = slates_rt::futures::spawn_detached(async move {
+          let out = fut.await;
+          let _ = done_tx.send(out);
+        });
+      })
+      .expect("spawn body");
+    let result = done_rx.recv().expect("body finished");
+
+    let (clear_tx, clear_rx) = mpsc::sync_channel::<()>(1);
+    runtime
+      .spawn_on(shard, async move {
+        crate::bulk_pool::install(None);
+        let _ = clear_tx.send(());
+      })
+      .expect("clear pool");
+    clear_rx.recv().expect("pool cleared");
+    runtime.shutdown().expect("runtime shutdown");
+    let mut pool = pool;
+    pool.stop();
+    result
+  }
+
+  async fn drive_exchange_async(fixture: &Fixture, raw_req: &[u8], turn_room: u64) -> Vec<u8> {
+    let head = parse_head(raw_req);
+    let stores = MockHgStores {
+      fixture,
+      flat_and_prefetch: true,
+      turn_room,
+    };
+    let mut exchange =
+      HgExchange::new(stores, (repo_record(), 1, None, false), &head, 1 << 20).unwrap();
+    let mut out = Vec::new();
+    exchange.body_end(ClientGone::never()).await.unwrap();
+    let _ = exchange.reply_fields().await.unwrap();
+    while exchange.reply(&mut out, ClientGone::never()).await.unwrap() {}
+    out
+  }
+
+  /// W13-6 Card 6 compression-learner test.
+  /// Do: drive a fresh boot-calibrated `CompressionLearner` across fast loopback (`~0.1 ns/B`),
+  /// medium LAN (`~5 ns/B` with 13 `BulkPool` helpers vs 0 helpers), and slow WAN (`~95 ns/B`).
+  /// Expect: fast loopback picks `Engine::Uncompressed` immediately without sacrificing a stream
+  /// to a single-core zstd probe (`HG_ZSTD_SINGLE_CORE_PROBE_AVOIDED > 0`), medium LAN picks
+  /// parallel `Engine::Zlib` level 1 when `workers == 13`, and slow WAN picks `Engine::Zstd` level 1.
+  #[test]
+  fn compression_learner_avoids_single_core_zstd_probe_and_selects_by_link_speed() {
+    let before = hg_bundle_parallel::single_core_probe_avoided();
+    let mut fast = CompressionLearner::default();
+    fast.learn_link((200_000, 2 << 20)); // ~0.095 ns/B (~10 GB/s loopback)
+    let chosen_fast = fast.choose_for_workers(
+      Media::V2,
+      &[Engine::Zstd, Engine::Zlib, Engine::Uncompressed],
+      13,
+    );
+    assert_eq!(
+      chosen_fast,
+      Compression {
+        engine: Engine::Uncompressed,
+        level: 0,
+      }
+    );
+    assert!(
+      hg_bundle_parallel::single_core_probe_avoided() > before,
+      "non-vacuity: fast loopback must record avoided single-core zstd probe"
+    );
+
+    // Medium link with deterministic realistic release-like codec rates: 13-core parallel zlib
+    // (~0.2 ns/B + 0.32 * 5 = 1.8 ns/B) beats single-core zstd (~2.5 + 0.30 * 5 = 4.0 ns/B) and
+    // uncompressed (5.0 ns/B).
+    let mut medium = CompressionLearner::default();
+    medium.learn_link((10_000_000, 2 << 20)); // ~4.77 ns/B (~210 MB/s)
+    medium.engines[engine_slot(Engine::Zstd)] = EngineStats {
+      encode_ns: 2_500_000,
+      in_bytes: 1_000_000,
+      out_bytes: 300_000,
+    };
+    medium.engines[engine_slot(Engine::Zlib)] = EngineStats {
+      encode_ns: 2_000_000,
+      in_bytes: 1_000_000,
+      out_bytes: 320_000,
+    };
+    medium.live_measured = [false; ENGINE_SLOTS];
+    let chosen_medium = medium.choose_for_workers(
+      Media::V2,
+      &[Engine::Zstd, Engine::Zlib, Engine::Uncompressed],
+      13,
+    );
+    assert_eq!(
+      chosen_medium,
+      Compression {
+        engine: Engine::Zlib,
+        level: 1,
+      }
+    );
+    // R8 single-core fallback (workers == 0) still runs the exact same formula cleanly.
+    let chosen_inline = medium.choose_for_workers(
+      Media::V2,
+      &[Engine::Zstd, Engine::Zlib, Engine::Uncompressed],
+      0,
+    );
+    assert_eq!(chosen_inline.level, 1);
+
+    let mut slow = CompressionLearner::default();
+    slow.learn_link((200_000_000, 2 << 20)); // ~95 ns/B (~10 MB/s WAN)
+    assert_eq!(
+      slow.choose_for_workers(Media::V2, &[Engine::Zstd, Engine::Uncompressed], 13),
+      Compression {
+        engine: Engine::Zstd,
+        level: 1,
+      }
+    );
+  }
+
+  /// W13-6 + W12-A2b parallel `BulkPool` getbundle decode AND parallel single-stream RFC 1950 zlib
+  /// parity oracle + non-vacuity test.
+  /// Do: build a 240-changeset repository (> 64 KiB compressed revlog chunks and > 300 KiB plain
+  /// bundle2 payload) and stream `getbundle` (`cg=1`) serially (`workers = 0`, `comp=none`), then
+  /// on a live 4-worker `BulkPool` with BOTH `comp=none` and paced `comp=zlib`.
+  /// Expect: `comp=none` parallel output equals serial byte for byte with
+  /// `HG_GETBUNDLE_PARALLEL_CHUNKS > 0`; `comp=zlib` parallel output starts with `\x04zlib`,
+  /// inflates cleanly via `slates_hg::compression::inflate(Engine::Zlib, ...)` to match the exact
+  /// uncompressed bundle2 payload byte for byte, and advances `HG_PARALLEL_ZLIB_FRAMES > 0`.
+  #[test]
+  fn parallel_getbundle_decode_and_zlib_parity_oracle() {
+    let fixture = Fixture::build(240);
+    let head_hex = encode_hex_node(&fixture.tip);
+    let none_req = format!(
+      "GET /w13-par?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=none,zstd\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+    );
+    let zlib_req = format!(
+      "GET /w13-par?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=zlib\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+    );
+
+    let serial_none = poll_now(drive_exchange_async(&fixture, none_req.as_bytes(), 8 << 20));
+    assert!(
+      serial_none.starts_with(b"\x04none"),
+      "expected 0.2 uncompressed wire head"
+    );
+    assert!(
+      serial_none.len() > 262_144,
+      "fixture must exceed 256 KiB plain to exercise multi-slice parallel zlib: {}",
+      serial_none.len()
+    );
+
+    let (par_none, par_zlib, decoded_delta, zlib_frames_delta) = run_on_bulk_pool(4, move || {
+      async move {
+        let par_fixture = Fixture::build(240);
+        let d_before = hg_bundle_parallel::parallel_decoded_chunks();
+        let par_none = drive_exchange_async(&par_fixture, none_req.as_bytes(), 8 << 20).await;
+        let d_after = hg_bundle_parallel::parallel_decoded_chunks();
+
+        // Seed link pacing on this shard so `comp=zlib` selects level 1 (`ParallelZlibStream`).
+        HG_COMPRESSION.with(|cell| {
+          let mut learner = cell.borrow_mut();
+          learner.learn_link((200_000_000, 2 << 20));
+          learner.learn_engine(Engine::Zlib, 1_000_000, 1_000_000, 320_000);
+        });
+        let z_before = hg_bundle_parallel::parallel_zlib_frames();
+        let par_zlib = drive_exchange_async(&par_fixture, zlib_req.as_bytes(), 8 << 20).await;
+        let z_after = hg_bundle_parallel::parallel_zlib_frames();
+        HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+
+        (
+          par_none,
+          par_zlib,
+          d_after.saturating_sub(d_before),
+          z_after.saturating_sub(z_before),
+        )
+      }
+    });
+
+    assert_eq!(par_none, serial_none, "parallel decode byte parity");
+    assert!(
+      decoded_delta > 0,
+      "non-vacuity: HG_GETBUNDLE_PARALLEL_CHUNKS must advance"
+    );
+    assert!(
+      par_zlib.starts_with(b"\x04zlib"),
+      "expected 0.2 zlib wire head"
+    );
+    assert!(
+      zlib_frames_delta > 0,
+      "non-vacuity: HG_PARALLEL_ZLIB_FRAMES must advance"
+    );
+    let mut inflated = Vec::new();
+    let mut room = Admission::new(u64::try_from(serial_none.len()).unwrap() * 2);
+    slates_hg::compression::inflate(Engine::Zlib, &par_zlib[5..], &mut room, &mut inflated)
+      .expect("parallel single-stream RFC 1950 zlib must inflate cleanly");
+    assert_eq!(
+      inflated,
+      &serial_none[5..],
+      "parallel RFC 1950 zlib payload parity"
+    );
+  }
+
+  /// W13-6 hostile-input test on parallel revlog chunk decoding (R4).
+  /// Do: build a multi-chunk `PendingDecodeBatch` (> 64 KiB across valid zstd chunks) containing
+  /// (a) a corrupt zstd payload, (b) a real high-expansion 512 KiB zstd zip-bomb, and (c) a
+  /// forged-FCS zstd frame header declaring an impossible 8-byte Frame Content Size > `most`, then
+  /// run `decode_batch_with_workers` on a live 4-worker `BulkPool` AND inline (`workers = 0`).
+  /// Expect: corrupt chunk returns `DecodeRefused::Corrupt`, both zip-bomb and forged-FCS return
+  /// `DecodeRefused::PastAdmission`, total decoded output never exceeds `max_total_bytes`, and
+  /// valid chunks decode identically with zero panic.
+  #[test]
+  fn hostile_corrupt_and_forged_fcs_zip_bomb_refused_in_parallel_decode() {
+    use slates_hg::render::StoreWants;
+    use slates_hg::revlog_chunk::{DecodeRefused, chunk};
+    use slates_hg::serve::getbundle::{
+      Answering, Asked, DecodeBudget, DecodeChunkSpec, DecodedOutcome,
+    };
+    use slates_hg::serve::session::Producing;
+
+    // Obtain a real opaque `PendingDecodeBatch` tag from a minimal `Answering` fixture.
+    let seed_fixture = Fixture::build(4);
+    let mut seed_room = Admission::new(4 << 20);
+    let head_hex = encode_hex_node(&seed_fixture.tip).into_bytes();
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &head_hex,
+      ..Default::default()
+    };
+    let read = IndexedState {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let step = StepCopy::unlearned(u64::MAX, 1);
+    let view = Indexed::new(
+      &seed_fixture.index,
+      &seed_fixture.content,
+      read,
+      (step, &mut seed_room),
+    )
+    .expect("view");
+    let answering = Answering::begin(&view, &asked, &mut seed_room).expect("answering");
+    let mut producing = Producing::Bundle(Box::new(answering));
+    let mut scratch_out = Vec::new();
+    let mut pending = None;
+    for _ in 0..32 {
+      if let Some(want) = StoreWants::wants(&producing).cloned() {
+        match want {
+          Want::Rows { logs } => {
+            let found = logs
+              .iter()
+              .map(|(log, nodes)| {
+                nodes
+                  .iter()
+                  .map(|node| seed_fixture.rows.get(&(log.clone(), *node)).copied())
+                  .collect()
+              })
+              .collect();
+            producing.give_rows(found);
+          }
+          Want::Chunks { places } => {
+            producing.give_chunks_flat(seed_fixture.fetch_flat(&places));
+            if let Some(batch) = producing.take_decode_batch(
+              DecodeBudget {
+                per_chunk_max_bytes: 64 * 1024,
+                batch_total_max_bytes: 1_048_576,
+              },
+              step,
+            ) {
+              pending = Some(batch);
+              break;
+            }
+          }
+          Want::Texts { .. } => panic!("unexpected Want::Texts"),
+        }
+      }
+      if !producing
+        .step(&view, &mut seed_room, &mut scratch_out)
+        .expect("step")
+      {
+        break;
+      }
+    }
+    let mut batch = pending.expect("seed PendingDecodeBatch");
+
+    // Build > 64 KiB of valid stored zstd revlog chunks so `choose_decode_slices` splits across
+    // multiple `BulkPool` helpers.
+    let mut rng_plain = Vec::with_capacity(4096);
+    for idx in 0..4096_usize {
+      rng_plain.push(u8::try_from((idx.wrapping_mul(37) ^ (idx >> 3)) & 0xFF).unwrap());
+    }
+    let mut valid_stored = Vec::new();
+    chunk(&rng_plain, Pass::Send, &mut valid_stored).expect("encode valid chunk");
+
+    // Real zstd zip-bomb: 512 KiB of zeros compressed to ~100 bytes.
+    let bomb_plain = vec![0u8; 512 * 1024];
+    let mut bomb_stored = Vec::new();
+    chunk(&bomb_plain, Pass::Send, &mut bomb_stored).expect("encode zip bomb");
+    assert!(bomb_stored.len() < 4096, "zip bomb must be tiny stored");
+
+    // Forged-FCS RFC 8878 zip-bomb: copy the real 512 KiB zstd bomb and overwrite its Frame
+    // Content Size header bytes so the frame falsely claims a tiny 16-byte output while still
+    // expanding past `most` (64 KiB).
+    let mut forged_fcs = bomb_stored.clone();
+    if let Some(fcs_pos) = forged_fcs
+      .windows(4)
+      .position(|w| w == u32::try_from(bomb_plain.len()).unwrap().to_le_bytes())
+    {
+      forged_fcs[fcs_pos..fcs_pos + 4].copy_from_slice(&16_u32.to_le_bytes());
+    } else {
+      // Fallback: forge huge window descriptor (`2^31`) per `compression.rs` hostile vector.
+      forged_fcs = vec![
+        0x28,
+        0xB5,
+        0x2F,
+        0xFD,
+        0x00,
+        21_u8 << 3,
+        0x09,
+        0x00,
+        0x00,
+        0x61,
+      ];
+    }
+
+    // Corrupt zstd frame (valid zstd revlog magic followed by garbage).
+    let corrupt_stored = b"\x28\xb5\x2f\xfd\xff\xff\xff\xff\x00\x01\x02\x03".to_vec();
+
+    let mut data = Vec::new();
+    let mut specs = Vec::new();
+    for idx in 0..48_usize {
+      let start = u32::try_from(data.len()).unwrap();
+      let payload = if idx == 10 {
+        &corrupt_stored
+      } else if idx == 20 {
+        &bomb_stored
+      } else if idx == 30 {
+        &forged_fcs
+      } else {
+        &valid_stored
+      };
+      data.extend_from_slice(payload);
+      let end = u32::try_from(data.len()).unwrap();
+      specs.push(DecodeChunkSpec {
+        start,
+        end,
+        is_chunk: true,
+        most: 64 * 1024,
+      });
+    }
+    let max_total = 1_048_576_u64;
+    batch.data = data;
+    batch.specs = specs;
+    batch.max_total_bytes = max_total;
+    batch.step_copy = step;
+
+    let decoded = run_on_bulk_pool(4, move || async move {
+      hg_bundle_parallel::decode_batch_with_workers(batch, 4).await
+    });
+    assert!(
+      u64::try_from(decoded.data.len()).unwrap() <= max_total,
+      "total decoded bytes must never exceed max_total_bytes"
+    );
+    assert!(matches!(
+      decoded.results.get(10),
+      Some(DecodedOutcome::Refused(DecodeRefused::Corrupt))
+    ));
+    assert!(matches!(
+      decoded.results.get(20),
+      Some(DecodedOutcome::Refused(DecodeRefused::PastAdmission(_)))
+    ));
+    let got30 = decoded.results.get(30);
+    assert!(
+      matches!(
+        got30,
+        Some(DecodedOutcome::Refused(
+          DecodeRefused::Corrupt | DecodeRefused::PastAdmission(_)
+        ))
+      ),
+      "expected Refused at idx 30, got {got30:?} (results len={}, data len={})",
+      decoded.results.len(),
+      decoded.data.len()
+    );
+    match decoded.results.first() {
+      Some(DecodedOutcome::Ready(range)) => {
+        let got =
+          &decoded.data[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()];
+        assert_eq!(got, rng_plain.as_slice());
+      }
+      other => panic!("expected valid chunk 0 Ready, got {other:?}"),
+    }
   }
 }

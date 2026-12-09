@@ -342,6 +342,14 @@ impl Producing {
     }
   }
 
+  /// Whether this producer streams a changegroup (`getbundle` with `cg=1`).
+  pub fn is_changegroup(&self) -> bool {
+    match self {
+      Producing::Bundle(answering) => answering.is_changegroup(),
+      Producing::Revlogs(_) | Producing::Lookup(_) => false,
+    }
+  }
+
   /// Extracts one ready stored chunk batch from a changegroup walk (`W12-A2b` `BulkPool` seam).
   pub fn take_decode_batch(
     &mut self,
