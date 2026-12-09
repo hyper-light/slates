@@ -210,16 +210,11 @@ fn pack_owner(shard: u16, generation: u64) -> u64 {
   (u64::from(shard) << OWNER_GEN_BITS) | normalize_generation_bits(generation)
 }
 
-/// Extracts the 48-bit generation field from a packed `(shard, generation)` owner token.
-fn owner_generation_bits(token: u64) -> u64 {
-  token & OWNER_GEN_MASK
-}
-
-/// Returns the active packed `(shard, generation)` owner token for `state`, or `None` when no
-/// incarnation is active or TLS is tearing down.
-fn current_owner_token(state: &crate::state::ShardState) -> Option<u64> {
-  let generation = crate::state::current_generation()?;
-  Some(pack_owner(state.shard, generation))
+/// Returns the active packed `(shard, generation)` owner token on the calling thread, or `None`
+/// when no incarnation is active or TLS is tearing down.
+fn current_owner_token() -> Option<u64> {
+  let (shard, generation) = crate::state::current_owner()?;
+  Some(pack_owner(shard, generation))
 }
 
 /// Clears `DEFERRED_BUDGET_RELEASE` safely without panicking during TLS teardown.
@@ -238,21 +233,21 @@ fn take_deferred_budget_for(expected_owner: u64) -> u64 {
     .unwrap_or(0)
 }
 
-/// Queues `bytes` for `owner` when `ShardState` is currently borrowed on this thread, clearing
-/// stale entries whenever the state incarnation mismatches (never panics during TLS teardown).
+/// Queues `bytes` for `owner` when `ShardState` is currently borrowed on this thread, verifying
+/// the full packed `(shard, generation)` token against [`crate::state::current_owner`] and
+/// clearing stale entries whenever the active owner mismatches (never panics during TLS teardown).
 fn defer_budget_release(owner: u64, bytes: u64) {
   if owner == 0 || bytes == 0 {
     return;
   }
-  let Some(active_gen) = crate::state::current_generation() else {
+  let Some(active_owner) = current_owner_token() else {
     clear_deferred_budget_release();
     return;
   };
-  let active_bits = normalize_generation_bits(active_gen);
-  if owner_generation_bits(owner) != active_bits {
+  if owner != active_owner {
     let _ = DEFERRED_BUDGET_RELEASE.try_with(|c| {
       let (prev_token, _) = c.get();
-      if owner_generation_bits(prev_token) != active_bits {
+      if prev_token != active_owner {
         c.set((0, 0));
       }
     });
@@ -260,10 +255,10 @@ fn defer_budget_release(owner: u64, bytes: u64) {
   }
   let _ = DEFERRED_BUDGET_RELEASE.try_with(|c| {
     let (prev_token, prev_bytes) = c.get();
-    if prev_token == owner {
-      c.set((owner, prev_bytes.saturating_add(bytes)));
-    } else if owner_generation_bits(prev_token) != active_bits || prev_bytes == 0 {
-      c.set((owner, bytes));
+    if prev_token == active_owner {
+      c.set((active_owner, prev_bytes.saturating_add(bytes)));
+    } else {
+      c.set((active_owner, bytes));
     }
   });
 }
@@ -276,7 +271,7 @@ fn release_budget_for_owner(owner: u64, bytes: u64) {
     return;
   }
   match crate::state::try_with_state(|state| {
-    let Some(current) = current_owner_token(state) else {
+    let Some(current) = current_owner_token() else {
       clear_deferred_budget_release();
       return;
     };
@@ -322,7 +317,7 @@ pub(crate) fn drain_deferred_budget_releases() {
     return;
   }
   match crate::state::try_with_state(|state| {
-    let Some(current) = current_owner_token(state) else {
+    let Some(current) = current_owner_token() else {
       clear_deferred_budget_release();
       return;
     };
@@ -365,11 +360,11 @@ impl ParallelBudgetGuard {
       return Ok(Self::default());
     }
     match crate::state::try_with_state(|state| {
-      let Some(generation) = crate::state::current_generation() else {
+      let Some((shard, generation)) = crate::state::current_owner() else {
         clear_deferred_budget_release();
         return Err(());
       };
-      let current = pack_owner(state.shard, generation);
+      let current = pack_owner(shard, generation);
       let pending = take_deferred_budget_for(current);
       if pending > 0 {
         state
@@ -380,7 +375,7 @@ impl ParallelBudgetGuard {
       state
         .store
         .grow(bytes)
-        .map(|_| (state.shard, generation))
+        .map(|_| (shard, generation))
         .map_err(|_| ())
     }) {
       Ok(Ok((shard, generation))) => Ok(Self {
@@ -1128,6 +1123,9 @@ impl ParallelZlibStream {
     } else {
       let short = delta_u64.saturating_sub(pre_held);
       self.staged_budget.absorb(&mut pre_guard);
+      self.charged_plain = self
+        .charged_plain
+        .saturating_add(usize::try_from(pre_held).unwrap_or(usize::MAX));
       self
         .staged_budget
         .grow(short)

@@ -1751,10 +1751,13 @@ thread_local! {
   static STATE: RefCell<Option<ShardState>> = const { RefCell::new(None) };
   /// Monotonic counter issuing a fresh non-zero generation on every [`install`] on this thread.
   static NEXT_STATE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-  /// Generation of the [`ShardState`] currently installed in `STATE` (`None` whenever `STATE`
-  /// is absent). Kept in its own `Cell` so callbacks running inside a mutable `STATE` borrow
-  /// (`try_with_state`, `take`) read it in O(1) without touching `STATE`'s `RefCell`.
-  static ACTIVE_STATE_GENERATION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+  /// Active `(shard, generation)` incarnation of the [`ShardState`] currently installed in `STATE`
+  /// (`None` whenever `STATE` is absent or after [`take`]). Kept in its own `Cell` so callbacks
+  /// running inside a mutable `STATE` borrow (`try_with_state`, `take`) read it in O(1) without
+  /// touching `STATE`'s `RefCell`, and per-shard RAII budget guards and deferred drop hooks reject
+  /// both cross-shard and cross-incarnation releases.
+  static ACTIVE_STATE_OWNER: std::cell::Cell<Option<(u16, u64)>> =
+    const { std::cell::Cell::new(None) };
   /// Monotonic per-shard epoch bumped whenever [`ShardState::yielded_repositories`] mutates or a
   /// fresh [`ShardState`] is installed on this thread.
   static YIELDED_REPOSITORIES_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1770,30 +1773,32 @@ pub fn with_handed<R>(f: impl FnOnce(&mut std::collections::BTreeSet<u32>) -> R)
 }
 
 /// Installs the state on the calling shard thread, draining or orphaning any prior state's
-/// deferred `parallel_read` budget releases and bumping the thread-local generation so stale
-/// guards from an earlier instance can never credit the new `ShardState`.
+/// deferred `parallel_read` budget releases and bumping the thread-local `(shard, generation)`
+/// incarnation so stale guards from an earlier instance or another shard can never credit the new
+/// `ShardState`.
 pub fn install(state: ShardState) {
   let previous = take();
   drop(previous);
   let generation = NEXT_STATE_GENERATION.with(|cell| {
-    let next = cell.get().saturating_add(1);
+    let next = cell.get().wrapping_add(1).max(1);
     cell.set(next);
     next
   });
+  let shard = state.shard;
   YIELDED_REPOSITORIES_EPOCH.with(|cell| cell.set(cell.get().wrapping_add(1)));
   STATE.with(|cell| *cell.borrow_mut() = Some(state));
-  ACTIVE_STATE_GENERATION.with(|cell| cell.set(Some(generation)));
+  ACTIVE_STATE_OWNER.with(|cell| cell.set(Some((shard, generation))));
 }
 
-/// Takes the state off the calling shard thread (shutdown), restoring any settled cancelled
-/// `parallel_read` budget reservations and dropped-during-borrow credits into the taken state
-/// and orphaning unsettled entries off thread-local storage so a reused thread can never credit
-/// a subsequent `ShardState`.
+/// Takes the state off the calling shard thread (shutdown), clearing its active `(shard,
+/// generation)` incarnation, restoring any settled cancelled `parallel_read` budget reservations
+/// and dropped-during-borrow credits into the taken state, and orphaning unsettled entries off
+/// thread-local storage so a reused thread can never credit a subsequent `ShardState`.
 pub fn take() -> Option<ShardState> {
   let mut taken = STATE.with(|cell| cell.borrow_mut().take());
-  let taken_generation = ACTIVE_STATE_GENERATION.with(std::cell::Cell::take);
-  match (taken.as_mut(), taken_generation) {
-    (Some(state), Some(generation)) => {
+  let taken_owner = ACTIVE_STATE_OWNER.with(std::cell::Cell::take);
+  match (taken.as_mut(), taken_owner) {
+    (Some(state), Some((owner_shard, generation))) if owner_shard == state.shard => {
       crate::vcs_store::parallel_read::drain_on_shard_take(state, generation);
     }
     _ => crate::vcs_store::parallel_read::orphan_all_pending_cancellations(),
@@ -1801,14 +1806,29 @@ pub fn take() -> Option<ShardState> {
   taken
 }
 
-/// Generation of the [`ShardState`] currently installed on this thread (`None` when absent).
-/// Reads only `ACTIVE_STATE_GENERATION`, so it succeeds in O(1) even while `STATE` is mutably
-/// borrowed inside [`try_with_state`].
-pub(crate) fn current_generation() -> Option<u64> {
-  ACTIVE_STATE_GENERATION
+/// Returns the active `(shard, generation)` incarnation on the calling thread, or `None` when
+/// no state is installed or TLS is tearing down (never panics in destructors). Reads only
+/// `ACTIVE_STATE_OWNER`, so it succeeds in O(1) even while `STATE` is mutably borrowed inside
+/// [`try_with_state`].
+pub(crate) fn current_owner() -> Option<(u16, u64)> {
+  ACTIVE_STATE_OWNER
     .try_with(std::cell::Cell::get)
     .ok()
     .flatten()
+}
+
+/// Generation of the [`ShardState`] currently installed on this thread (`None` when absent or
+/// during TLS teardown). Derived from [`current_owner`] so `ACTIVE_STATE_OWNER` remains the single
+/// source of truth.
+pub(crate) fn current_generation() -> Option<u64> {
+  current_owner().map(|(_, generation)| generation)
+}
+
+/// Test-only non-vacuity probe: returns `true` only once the calling thread's `STATE` TLS slot
+/// has been destroyed during thread exit (`LocalKey::try_with` -> `Err(AccessError)`).
+#[cfg(test)]
+pub(crate) fn state_tls_is_destroyed() -> bool {
+  STATE.try_with(|_| ()).is_err()
 }
 
 /// Whether `generation` matches the [`ShardState`] currently installed on this thread and that

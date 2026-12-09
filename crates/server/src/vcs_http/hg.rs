@@ -2618,6 +2618,7 @@ impl<S: HgStores> HgExchange<S> {
         batch_cap,
       },
     )?;
+    let mut retry_count = 0_u32;
     while let Some(PlainTurnPass {
       result:
         Err(slates_hg::serve::session::Refused::Serve(slates_hg::serve::Refusal::PastAdmission(past))),
@@ -2627,7 +2628,7 @@ impl<S: HgStores> HgExchange<S> {
       && past.asked <= room
       && staging_cap < room
     {
-      let retry_cap = staging_cap.max(needed_cap).min(room);
+      let retry_cap = next_plain_retry_cap(staging_cap, needed_cap, room, retry_count);
       if retry_cap <= staging_cap {
         break;
       }
@@ -2635,6 +2636,7 @@ impl<S: HgStores> HgExchange<S> {
         .grow(retry_cap.saturating_sub(staging_cap))
         .map_err(|()| Failed(Status::SERVICE_UNAVAILABLE))?;
       staging_cap = retry_cap;
+      retry_count = retry_count.saturating_add(1);
       pass = self.run_plain_lend_pass(
         streamed,
         zstream,
@@ -2893,6 +2895,36 @@ struct PlainStepLimits {
   batch_cap: Option<u64>,
 }
 
+/// Derived: geometric growth factor (`2x`) applied to `staging_cap` from retry `>= 1` on
+/// streaming `PastAdmission` refusals in [`HgExchange::step_plain_turn`], bounding retries to
+/// `ceil(log2(room / MAX_INLINE_DATA)) + 1` and discarded inflate work to `< 2 * min(P, room)`
+/// (R3, R4).
+const PLAIN_RETRY_GROWTH_FACTOR: u64 = 2;
+
+/// Computes the next monotonic `staging_cap` on a `PastAdmission` retry: uses `needed_cap`
+/// directly on retry `0` (so exact-size refusals never over-reserve under tight `ShardBudget`),
+/// then doubles exponentially from retry `>= 1` up to `room`.
+fn next_plain_retry_cap(staging_cap: u64, needed_cap: u64, room: u64, retry_count: u32) -> u64 {
+  let grown = if retry_count == 0 {
+    staging_cap.max(needed_cap)
+  } else {
+    staging_cap
+      .saturating_mul(PLAIN_RETRY_GROWTH_FACTOR)
+      .max(needed_cap)
+  };
+  grown.min(room)
+}
+
+/// Returns whether a `PastAdmission` inside [`step_plain_inside_lend`] should yield cleanly
+/// (`Ok(true)` + `hit_admission`) rather than retrying immediately: when `staging_cap` capped
+/// the step, yielding whenever `zstream` already holds staged bytes lets `turn_parallel_zlib`
+/// flush them first (freeing `ShardBudget` before retrying on an empty `zstream`); when
+/// `view_room` capped the step, yielding after prior progress (`taken`) gives the next turn a
+/// fresh `view_room`.
+fn can_yield_plain_admission(taken: bool, has_staged: bool, capped_by_staging: bool) -> bool {
+  if capped_by_staging { has_staged } else { taken }
+}
+
 /// Computes the monotonic retry `staging_cap` when `step_plain` failed `PastAdmission` because
 /// `staging_cap` (rather than `view_room`) capped the step.
 fn record_plain_retry_cap(
@@ -3000,7 +3032,7 @@ fn step_plain_inside_lend(
       Err(slates_hg::serve::session::Refused::Serve(slates_hg::serve::Refusal::PastAdmission(
         _,
       )))
-        if taken && (!zstream.is_empty() || !capped_by_staging) =>
+        if can_yield_plain_admission(taken, !zstream.is_empty(), capped_by_staging) =>
       {
         *hit_admission = true;
         break Ok(true);
@@ -4562,7 +4594,12 @@ mod w12_a2_tests {
   /// Helper: builds a `Fixture` where each file revision has `file_plain_bytes` highly compressible
   /// bytes (so stored revlog chunks are tiny while expanded plain chunks are large).
   fn build_compressible_fixture(revs: u32, file_plain_bytes: usize) -> Fixture {
-    let mut content = ContentStore::new(1 << 26, 1 << 20).unwrap();
+    let window = file_plain_bytes
+      .saturating_add(1)
+      .next_power_of_two()
+      .max(1 << 20);
+    let capacity = (1_u64 << 26).max(super::to_u64(window).saturating_mul(8));
+    let mut content = ContentStore::new(capacity, window).unwrap();
     let mut index = HgIndex::new();
     let mut rows = BTreeMap::new();
     let mut chunks = BTreeMap::new();
@@ -6909,6 +6946,502 @@ mod w12_a2_tests {
         .engine,
       Engine::Uncompressed,
       "RatioOnly on incompressible wave must still switch to Engine::Uncompressed"
+    );
+  }
+
+  /// R4 P1 Blocker #1: `step_plain_turn` must grow `staging_cap` exponentially from retry `>= 1`
+  /// on streaming `PastAdmission` refusals instead of stepping linearly by `+128 KiB` per pass,
+  /// while keeping retry `0` at exact `needed_cap` so exact-size refusals never over-reserve.
+  /// Do:
+  /// 1. Drive `build_compressible_fixture(2, 4 << 20)` (two 4 MiB compressible revisions) at
+  ///    `target = 128 KiB`, `turn_room = 8 MiB` via `drive_stateful_parallel_zlib_getbundle`.
+  /// 2. Measure the single 4 MiB revision `step_plain_turn` pass count directly on an empty
+  ///    `zstream` (`target = 128 KiB`, `turn_room = 8 MiB`).
+  /// 3. Verify a hostile 4 MiB revision exceeding `turn_room = 2 MiB` refuses `500` in logarithmic
+  ///    passes and retry `0` never doubles `needed_cap`.
+  ///
+  /// Expect: full 2-rev stream finishes in `<= 18` total `lend_held` calls (pre-fix `68`, post-fix
+  /// `17`), a single 4 MiB revision takes `<= 8` passes (pre-fix `33`, post-fix `7`), and the
+  /// hostile >`room` revision aborts in `<= 6` passes.
+  #[test]
+  fn r4_b1_step_plain_turn_exponential_past_admission_retry() {
+    assert_eq!(
+      super::next_plain_retry_cap(128 * 1024, 288 * 1024, 8 << 20, 0),
+      288 * 1024,
+      "retry 0 must use needed_cap directly without over-reserving"
+    );
+    assert_eq!(
+      super::next_plain_retry_cap(256 * 1024, 384 * 1024, 8 << 20, 1),
+      512 * 1024,
+      "retry >= 1 must double staging_cap exponentially up to room"
+    );
+
+    let (two_rev, single_rev_passes, hostile_outcome) = run_on_bulk_pool(1, || async {
+      let fx2 = build_compressible_fixture(2, 4 << 20);
+      let two_rev =
+        drive_stateful_parallel_zlib_getbundle(&fx2, Vec::new(), 8 << 20, 8 << 20, 0, 128 * 1024)
+          .await;
+
+      let fx1 = build_compressible_fixture(1, 4 << 20);
+      let (mut ex, mut streamed, mut zstream) =
+        advance_to_large_file_turn(&fx1, 8 << 20, 0, 128 * 1024).await;
+      let mut sink = Vec::new();
+      let _ = zstream.flush_plain(false, &mut sink).await.expect("flush");
+      let before_single = ex.stores.lend_rooms.borrow().len();
+      let _ = ex
+        .step_plain_turn(&mut streamed, &mut zstream, 128 * 1024)
+        .expect("single 4 MiB revision succeeds");
+      let single_passes = ex
+        .stores
+        .lend_rooms
+        .borrow()
+        .len()
+        .saturating_sub(before_single);
+
+      let (mut hex, mut hstreamed, mut hzstream) =
+        advance_to_large_file_turn(&fx1, 2 << 20, 0, 128 * 1024).await;
+      let _ = hzstream.flush_plain(false, &mut sink).await.expect("flush");
+      let before_hostile = hex.stores.lend_rooms.borrow().len();
+      let hostile_res = hex.step_plain_turn(&mut hstreamed, &mut hzstream, 128 * 1024);
+      let hostile_passes = hex
+        .stores
+        .lend_rooms
+        .borrow()
+        .len()
+        .saturating_sub(before_hostile);
+      HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+      (two_rev, single_passes, (hostile_res, hostile_passes))
+    });
+
+    let (staged, lend_rooms) = two_rev.expect("two 4 MiB compressible revisions must succeed");
+    assert!(
+      staged >= 8 << 20,
+      "must stream both 4 MiB revisions (staged={staged})"
+    );
+    assert!(
+      lend_rooms.len() <= 18,
+      "exponential retry must bound total lend_held passes for 2 x 4 MiB revs (expected <= 18, got {}; pre-fix 68)",
+      lend_rooms.len()
+    );
+    assert!(
+      single_rev_passes <= 8,
+      "exponential retry must bound single 4 MiB revision passes to <= 8 (got {single_rev_passes}; pre-fix 33)"
+    );
+    assert_eq!(
+      hostile_outcome.0,
+      Err(super::Failed(
+        slates_http::reply::Status::INTERNAL_SERVER_ERROR
+      )),
+      "chunk expanding past turn_room must refuse 500"
+    );
+    assert!(
+      hostile_outcome.1 <= 6,
+      "hostile 4 MiB chunk against 2 MiB room must abort in <= 6 passes (got {})",
+      hostile_outcome.1
+    );
+  }
+
+  /// R4 P3-1: `defer_budget_release` must check the full `(shard, generation)` owner token, not
+  /// only the low 48-bit generation, so a `Send` `DecodedChunkBatch` minted on Shard 1
+  /// (`generation == 1`) dropping while Shard 0 (`generation == 1`) is borrowed cannot poison
+  /// Shard 0's `DEFERRED_BUDGET_RELEASE` slot and leak Shard 0's own deferred release.
+  #[test]
+  fn r4_p3_1_cross_shard_same_generation_deferred_drop_does_not_poison_slot() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (batch_tx, batch_rx) =
+      std::sync::mpsc::sync_channel::<(slates_hg::serve::getbundle::DecodedChunkBatch, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let decoded =
+          hg_bundle_parallel::decode_batch_with_workers(build_parallel_decode_test_batch(), 4)
+            .await;
+        let plain_len = u64::try_from(decoded.plain_bytes_len()).unwrap();
+        let _ = batch_tx.send((decoded, plain_len));
+      });
+    });
+    let (foreign_batch, plain_len) = batch_rx.recv().expect("shard 1 decoded batch");
+    assert!(plain_len > 64 * 1024, "non-vacuity: decoded batch > 64 KiB");
+
+    let (hand_tx, hand_rx) = std::sync::mpsc::sync_channel::<
+      std::sync::mpsc::SyncSender<slates_hg::serve::getbundle::DecodedChunkBatch>,
+    >(1);
+    let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(u64, u64)>(1);
+    crate::daemon::observe_at(&daemon, 0, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let (in_tx, in_rx) =
+          std::sync::mpsc::sync_channel::<slates_hg::serve::getbundle::DecodedChunkBatch>(1);
+        let _ = hand_tx.send(in_tx);
+        let foreign = loop {
+          match in_rx.try_recv() {
+            Ok(batch) => break batch,
+            Err(std::sync::mpsc::TryRecvError::Empty) => slates_rt::futures::yield_now().await,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("sender dropped"),
+          }
+        };
+        let before = crate::state::with_state(|s| s.store.admittable()).expect("shard 0 state");
+        let own_guard =
+          hg_bundle_parallel::ParallelBudgetGuard::reserve(64 * 1024).expect("shard 0 guard");
+        crate::state::try_with_state(|_s| {
+          drop(foreign);
+          drop(own_guard);
+        })
+        .expect("borrowed drop on shard 0");
+        hg_bundle_parallel::drain_deferred_budget_releases();
+        let after = crate::state::with_state(|s| s.store.admittable()).expect("shard 0 state");
+        let _ = res_tx.send((before, after));
+      });
+    });
+    let in_tx = hand_rx.recv().expect("shard 0 ready for foreign batch");
+    in_tx.send(foreign_batch).expect("deliver foreign batch");
+    let (before, after) = res_rx.recv().expect("shard 0 check finished");
+    crate::daemon::observe_at(&daemon, 1, move |state| {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: plain_len });
+    });
+    assert_eq!(
+      after, before,
+      "cross-shard generation-1 DecodedChunkBatch drop must not poison shard 0 DEFERRED_BUDGET_RELEASE (before={before}, after={after})"
+    );
+  }
+
+  /// R4 P3-2(a): dropping a live `ParallelBudgetGuard` and a budget-attached `DecodedChunkBatch`
+  /// after `state::take()` (`StateAccess::Absent`) must never panic and must allow clean
+  /// reinstallation of the shard state afterward.
+  #[test]
+  fn r4_p3_2a_dropping_guard_and_batch_while_absent_never_panics_and_reinstalls() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, bool, bool, u64, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let guard =
+          hg_bundle_parallel::ParallelBudgetGuard::reserve(64 * 1024).expect("reserve guard");
+        let decoded =
+          hg_bundle_parallel::decode_batch_with_workers(build_parallel_decode_test_batch(), 4)
+            .await;
+        let plain_len = u64::try_from(decoded.plain_bytes_len()).unwrap();
+        let mut taken = crate::state::take().expect("take shard state");
+        let saw_absent = matches!(
+          crate::state::try_with_state(|_| ()),
+          Err(crate::state::StateAccess::Absent)
+        );
+        let guard_panicked =
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(guard))).is_err();
+        let batch_panicked =
+          std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(decoded))).is_err();
+        taken.store.budget.release(slates_mem::budget::Reservation {
+          bytes: (64 * 1024_u64).saturating_add(plain_len),
+        });
+        crate::state::install(taken);
+        let before = crate::state::with_state(|s| s.store.admittable()).expect("reinstalled");
+        let fresh =
+          hg_bundle_parallel::ParallelBudgetGuard::reserve(8 * 1024).expect("fresh reserve");
+        drop(fresh);
+        let after = crate::state::with_state(|s| s.store.admittable()).expect("reinstalled");
+        let _ = tx.send((saw_absent, guard_panicked, batch_panicked, before, after));
+      });
+    });
+    let (saw_absent, guard_panicked, batch_panicked, before, after) =
+      rx.recv().expect("r4_p3_2a finished");
+    assert!(saw_absent, "non-vacuity: state must be Absent after take()");
+    assert!(!guard_panicked, "guard drop while Absent must never panic");
+    assert!(!batch_panicked, "batch drop while Absent must never panic");
+    assert_eq!(
+      after, before,
+      "reinstalled shard must reserve/release cleanly"
+    );
+  }
+
+  /// R4 P3-2(b): holding a live `ParallelBudgetGuard` and a budget-attached `DecodedChunkBatch`
+  /// inside thread-locals on (1) a live shard thread whose `ShardState` tears down on daemon
+  /// shutdown thread exit, and (2) a spawned OS thread where `STATE` destroys BEFORE the holder
+  /// (`LocalKey::try_with` -> `Err(AccessError)`), must complete cleanly with zero panics.
+  #[test]
+  fn r4_p3_2b_thread_exit_tls_teardown_drops_guard_and_batch_without_panic() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHARD_EXIT_DROPPED: AtomicBool = AtomicBool::new(false);
+    static ACCESS_ERR_DROPPED: AtomicBool = AtomicBool::new(false);
+
+    struct ShardExitHolder {
+      guard: Option<hg_bundle_parallel::ParallelBudgetGuard>,
+      batch: Option<slates_hg::serve::getbundle::DecodedChunkBatch>,
+    }
+    impl Drop for ShardExitHolder {
+      fn drop(&mut self) {
+        drop(self.guard.take());
+        drop(self.batch.take());
+        SHARD_EXIT_DROPPED.store(true, Ordering::SeqCst);
+      }
+    }
+    struct AccessErrorHolder {
+      batch: Option<slates_hg::serve::getbundle::DecodedChunkBatch>,
+    }
+    impl Drop for AccessErrorHolder {
+      fn drop(&mut self) {
+        let destroyed = crate::state::state_tls_is_destroyed();
+        drop(self.batch.take());
+        let guard = hg_bundle_parallel::ParallelBudgetGuard::reserve(64 * 1024);
+        drop(guard);
+        hg_bundle_parallel::drain_deferred_budget_releases();
+        if destroyed {
+          ACCESS_ERR_DROPPED.store(true, Ordering::SeqCst);
+        }
+      }
+    }
+    std::thread_local! {
+      static SHARD_TEARDOWN_HOLDER: core::cell::RefCell<Option<ShardExitHolder>> =
+        const { core::cell::RefCell::new(None) };
+      static SPAWNED_TEARDOWN_HOLDER: core::cell::RefCell<Option<AccessErrorHolder>> =
+        const { core::cell::RefCell::new(None) };
+    }
+
+    SHARD_EXIT_DROPPED.store(false, Ordering::SeqCst);
+    ACCESS_ERR_DROPPED.store(false, Ordering::SeqCst);
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) =
+      std::sync::mpsc::sync_channel::<(slates_hg::serve::getbundle::DecodedChunkBatch, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let guard =
+          hg_bundle_parallel::ParallelBudgetGuard::reserve(64 * 1024).expect("shard guard");
+        let shard_batch =
+          hg_bundle_parallel::decode_batch_with_workers(build_parallel_decode_test_batch(), 4)
+            .await;
+        let spawned_batch =
+          hg_bundle_parallel::decode_batch_with_workers(build_parallel_decode_test_batch(), 4)
+            .await;
+        let spawned_len = u64::try_from(spawned_batch.plain_bytes_len()).unwrap();
+        SHARD_TEARDOWN_HOLDER.with(|cell| {
+          *cell.borrow_mut() = Some(ShardExitHolder {
+            guard: Some(guard),
+            batch: Some(shard_batch),
+          });
+        });
+        let _ = tx.send((spawned_batch, spawned_len));
+      });
+    });
+    let (spawned_batch, spawned_len) = rx.recv().expect("received live decoded batch");
+    assert!(spawned_len > 0, "non-vacuity: spawned_batch > 0 bytes");
+
+    let handle = std::thread::spawn(move || {
+      // Touch SPAWNED_TEARDOWN_HOLDER BEFORE touching `state::STATE` so LIFO TLS teardown
+      // destroys `STATE` first, forcing `STATE.try_with` -> `Err(AccessError)` inside Drop.
+      SPAWNED_TEARDOWN_HOLDER.with(|cell| *cell.borrow_mut() = None);
+      let _ = crate::state::try_with_state(|_| ());
+      SPAWNED_TEARDOWN_HOLDER.with(|cell| {
+        *cell.borrow_mut() = Some(AccessErrorHolder {
+          batch: Some(spawned_batch),
+        });
+      });
+    });
+    handle
+      .join()
+      .expect("spawned thread TLS teardown must exit cleanly without panicking");
+    drop(daemon);
+    assert!(
+      SHARD_EXIT_DROPPED.load(Ordering::SeqCst),
+      "shard-thread TLS teardown must drop live ParallelBudgetGuard and DecodedChunkBatch cleanly"
+    );
+    assert!(
+      ACCESS_ERR_DROPPED.load(Ordering::SeqCst),
+      "post-STATE TLS teardown (AccessError) must drop live DecodedChunkBatch without panicking"
+    );
+  }
+
+  /// Helper: advances a `StatefulHgStores` getbundle exchange past its initial changeset/manifest
+  /// turn so the very next `step_plain` call (`taken == false`) lands directly on the large file
+  /// revision while `zstream` already holds `pre_staged_bytes` from the earlier turn.
+  async fn advance_to_large_file_turn(
+    fixture: &Fixture,
+    turn_room: u64,
+    pre_staged_bytes: usize,
+    target: usize,
+  ) -> (
+    HgExchange<StatefulHgStores<'_>>,
+    Box<slates_hg::serve::http::Streamed>,
+    hg_bundle_parallel::ParallelZlibStream,
+  ) {
+    let head_hex = encode_hex_node(&fixture.tip);
+    let req = format!(
+      "GET /r4-p3-3?cmd=getbundle HTTP/1.1\r\n\
+       Host: localhost\r\n\
+       X-HgProto-1: 0.1 0.2 comp=zlib\r\n\
+       X-HgArg-1: bundlecaps=HG20%2Cbundle2%3DHG20%250Achangegroup%253D02%250A&cg=1&heads={head_hex}\r\n\r\n"
+    );
+    let head = parse_head(req.as_bytes());
+    HG_COMPRESSION.with(|cell| {
+      let mut learner = cell.borrow_mut();
+      *learner = CompressionLearner::default();
+      learner.learn_link((200_000_000, 2 << 20));
+    });
+    let stores = StatefulHgStores {
+      inner: MockHgStores {
+        fixture,
+        flat_and_prefetch: true,
+        turn_room,
+      },
+      bookmarks: Vec::new(),
+      roots: Vec::new(),
+      lend_rooms: core::cell::RefCell::new(Vec::new()),
+    };
+    let mut exchange = HgExchange::new(stores, (repo_record(), 1, None, false), &head, turn_room)
+      .expect("new exchange");
+    exchange
+      .body_end(ClientGone::never())
+      .await
+      .expect("body_end");
+    let Some(super::Made::Streamed(mut streamed)) = exchange.answered.take() else {
+      panic!("expected Streamed");
+    };
+    let mut zstream = exchange
+      .parallel_zlib
+      .take()
+      .expect("paced comp=zlib enables ParallelZlibStream");
+    // Advance Turn 1 until the changegroup asks for the filelog chunk (`StoreWants`).
+    exchange
+      .fulfill_streamed_wants(&mut streamed, ClientGone::never())
+      .await
+      .expect("initial wants");
+    let (more, hit) = exchange
+      .step_plain_turn(&mut streamed, &mut zstream, target)
+      .expect("turn 1 stages header+cl+mf and stops at StoreWants for file");
+    assert!(more && !hit, "turn 1 must stop at StoreWants before file");
+    assert!(
+      slates_hg::render::StoreWants::wants(&*streamed).is_some(),
+      "non-vacuity: streamed must now want the file chunk"
+    );
+    exchange
+      .fulfill_streamed_wants(&mut streamed, ClientGone::never())
+      .await
+      .expect("file wants");
+    if pre_staged_bytes > zstream.plain_len() {
+      let add = pre_staged_bytes.saturating_sub(zstream.plain_len());
+      zstream.plain_buf_mut().extend_from_slice(&vec![b'S'; add]);
+      zstream.commit_staged().expect("commit pre-staged bytes");
+    }
+    (exchange, streamed, zstream)
+  }
+
+  /// R4 P3-3: when step 1 (`taken == false`) inside `step_plain_inside_lend` hits `PastAdmission`
+  /// with `!zstream.is_empty() && capped_by_staging`, it must yield `Ok(true)` with
+  /// `hit_admission = true` so `turn_parallel_zlib` flushes the already-staged bytes first instead
+  /// of peaking `turn_start_plain + retry_cap > ShardBudget` into a spurious `503`.
+  #[test]
+  fn r4_p3_3_step_plain_turn_flushes_prior_staged_bytes_before_growing_on_past_admission() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) =
+      std::sync::mpsc::sync_channel::<(Result<(bool, bool), super::Failed>, usize, usize)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let fx = build_compressible_fixture(1, 512 * 1024);
+        let turn_room = 2 << 20;
+        let target = 512 * 1024;
+        let pre_staged = 400 * 1024;
+        let (mut exchange, mut streamed, mut zstream) =
+          advance_to_large_file_turn(&fx, turn_room, pre_staged, target).await;
+        // Drain ShardBudget so 256 KiB remains free while `zstream` holds 400 KiB: enough for
+        // `staging_cap = 128 KiB` on pass 1, NOT enough for growing `staging_cap` to `>= 512 KiB`
+        // while `400 KiB` stays staged (before P3-3 this returns 503!).
+        let drain_res = crate::state::with_state(|s| {
+          let keep = 256 * 1024_u64;
+          let drain = s.store.admittable().saturating_sub(keep);
+          s.store.grow(drain).expect("drain shard budget")
+        })
+        .expect("shard state");
+        let turn2 = exchange.step_plain_turn(&mut streamed, &mut zstream, target);
+        crate::state::with_state(|s| s.store.budget.release(drain_res)).expect("release drain");
+        let lend_after_turn2 = exchange.stores.lend_rooms.borrow().len();
+        let mut total_staged = 0_usize;
+        if let Ok((true, true)) = turn2 {
+          let mut sink = Vec::new();
+          let _ = zstream
+            .flush_plain(false, &mut sink)
+            .await
+            .expect("flush prior staged");
+          let mut more = true;
+          for _ in 0..8_u32 {
+            exchange
+              .fulfill_streamed_wants(&mut streamed, ClientGone::never())
+              .await
+              .expect("next wants");
+            let before = zstream.plain_len();
+            let (m, h) = exchange
+              .step_plain_turn(&mut streamed, &mut zstream, target)
+              .expect("retry on empty zstream must succeed");
+            total_staged = total_staged.saturating_add(zstream.plain_len().saturating_sub(before));
+            more = m;
+            if !more || zstream.plain_len() >= target || (h && !zstream.is_empty()) {
+              let _ = zstream.flush_plain(!more, &mut sink).await.expect("flush");
+            }
+            if !more {
+              break;
+            }
+          }
+          assert!(!more, "must reach EOF after flushing prior staged bytes");
+        }
+        HG_COMPRESSION.with(|cell| *cell.borrow_mut() = CompressionLearner::default());
+        let _ = tx.send((turn2, lend_after_turn2, total_staged));
+      });
+    });
+    let (turn2, _lend_after_turn2, total_staged) = rx.recv().expect("r4_p3_3 finished");
+    assert_eq!(
+      turn2,
+      Ok((true, true)),
+      "step 1 PastAdmission with prior staged bytes must yield (more=true, hit_admission=true) to flush first instead of 503"
+    );
+    assert!(
+      total_staged >= 512 * 1024,
+      "subsequent empty-zstream turn must stream the full 512 KiB file revision (staged={total_staged})"
+    );
+  }
+
+  /// R4 P4-1: `ParallelZlibStream::settle_staging` must advance `charged_plain` by `pre_held`
+  /// right after `staged_budget.absorb(&mut pre_guard)` and BEFORE `staged_budget.grow(short)?`,
+  /// so a `grow` failure preserves `charged_plain == staged_budget.held()` and never double-charges
+  /// `pre_held` on a subsequent `commit_staged()`.
+  #[test]
+  fn r4_p4_1_settle_staging_updates_charged_plain_before_grow_error() {
+    let (daemon, _name, _repo_id) = start_r1_test_daemon();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, u64, u64, u64)>(1);
+    crate::daemon::observe_at(&daemon, 1, move |_state| {
+      let _ = slates_rt::futures::spawn_detached(async move {
+        let before = crate::state::with_state(|s| s.store.admittable()).expect("state");
+        let mut zstream = hg_bundle_parallel::ParallelZlibStream::new(1);
+        zstream
+          .plain_buf_mut()
+          .extend_from_slice(&vec![b'Z'; 96 * 1024]);
+        let pre_guard =
+          hg_bundle_parallel::ParallelBudgetGuard::reserve(32 * 1024).expect("pre_guard 32 KiB");
+        let drain_res = crate::state::with_state(|s| {
+          let drain = s.store.admittable().saturating_sub(16 * 1024);
+          s.store
+            .grow(drain)
+            .expect("drain budget below 64 KiB short")
+        })
+        .expect("state");
+        let settle_failed = zstream.settle_staging(pre_guard).is_err();
+        crate::state::with_state(|s| s.store.budget.release(drain_res)).expect("release drain");
+        zstream.commit_staged().expect("commit remaining short");
+        let after_commit = crate::state::with_state(|s| s.store.admittable()).expect("state");
+        drop(zstream);
+        let after_drop = crate::state::with_state(|s| s.store.admittable()).expect("state");
+        let _ = tx.send((settle_failed, before, after_commit, after_drop));
+      });
+    });
+    let (settle_failed, before, after_commit, after_drop) = rx.recv().expect("r4_p4_1 finished");
+    assert!(
+      settle_failed,
+      "non-vacuity: settle_staging must fail when short=64 KiB exceeds remaining ShardBudget"
+    );
+    assert_eq!(
+      before.saturating_sub(after_commit),
+      96 * 1024,
+      "charged budget after retry commit must equal exact 96 KiB staged (no 32 KiB double-charge)"
+    );
+    assert_eq!(
+      after_drop, before,
+      "dropping ParallelZlibStream must release exact ShardBudget"
     );
   }
 }

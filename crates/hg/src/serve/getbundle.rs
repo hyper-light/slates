@@ -2300,8 +2300,12 @@ impl DecodedChunkBatch {
   }
 
   /// Attaches a drop-time budget release hook for `bytes` owned by `owner` held live by this
-  /// decoded batch.
+  /// decoded batch, invoking any previously attached hook first so replacing a hook can never
+  /// leak budget.
   pub fn with_release(mut self, owner: u64, bytes: u64, on_drop: fn(u64, u64)) -> Self {
+    if let Some((prev_owner, prev_bytes, prev_drop)) = self.release.take() {
+      prev_drop(prev_owner, prev_bytes);
+    }
     if bytes > 0 {
       self.release = Some((owner, bytes, on_drop));
     }
@@ -11227,5 +11231,80 @@ mod stream_slice_tests {
       got_wire, want_wire,
       "multi-file locator recovery must match Want::Rows changegroup byte for byte"
     );
+  }
+
+  /// R4 P4-2: `DecodedChunkBatch::with_release` must invoke any previously attached drop hook
+  /// before replacing or clearing `self.release`, so overwriting a release hook never leaks
+  /// charged budget.
+  /// Do: attach `(11, 1024)` to a batch, overwrite with `(22, 2048)`, overwrite with `(33, 0)`,
+  /// then drop; separately attach `(44, 512)`, overwrite with `(55, 768)`, then drop.
+  /// Expect: every superseded hook fires immediately on overwrite and active hooks fire once on
+  /// drop with exact `(owner, bytes)` pairs and zero leaks or double-fires.
+  #[test]
+  fn r4_p4_2_decoded_chunk_batch_with_release_invokes_prior_hook_before_replacing() {
+    std::thread_local! {
+      static HOOK_LOG: core::cell::RefCell<Vec<(u64, u64)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+    }
+    fn record_drop(owner: u64, bytes: u64) {
+      HOOK_LOG.with(|log| log.borrow_mut().push((owner, bytes)));
+    }
+    HOOK_LOG.with(|log| log.borrow_mut().clear());
+
+    let tag = super::DecodeBatchTag {
+      queue: super::DecodeQueue::Files,
+      batch_id: 1,
+    };
+    let batch = super::DecodedChunkBatch::from_parts(
+      tag,
+      Vec::new(),
+      Vec::new(),
+      super::DecodedBatchStats::default(),
+      None,
+    )
+    .with_release(11, 1024, record_drop)
+    .with_release(22, 2048, record_drop);
+    HOOK_LOG.with(|log| {
+      assert_eq!(
+        *log.borrow(),
+        vec![(11, 1024)],
+        "overwriting with bytes > 0 must immediately release prior hook"
+      );
+    });
+    let batch = batch.with_release(33, 0, record_drop);
+    HOOK_LOG.with(|log| {
+      assert_eq!(
+        *log.borrow(),
+        vec![(11, 1024), (22, 2048)],
+        "overwriting with bytes == 0 must release prior hook and leave release cleared"
+      );
+    });
+    drop(batch);
+    HOOK_LOG.with(|log| {
+      assert_eq!(
+        *log.borrow(),
+        vec![(11, 1024), (22, 2048)],
+        "dropping batch cleared via bytes == 0 must not double-release"
+      );
+      log.borrow_mut().clear();
+    });
+
+    let replaced = super::DecodedChunkBatch::from_parts(
+      tag,
+      Vec::new(),
+      Vec::new(),
+      super::DecodedBatchStats::default(),
+      None,
+    )
+    .with_release(44, 512, record_drop)
+    .with_release(55, 768, record_drop);
+    drop(replaced);
+    HOOK_LOG.with(|log| {
+      assert_eq!(
+        *log.borrow(),
+        vec![(44, 512), (55, 768)],
+        "prior hook must fire on overwrite and replacement hook must fire on drop"
+      );
+    });
   }
 }
