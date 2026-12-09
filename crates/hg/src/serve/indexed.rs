@@ -820,7 +820,6 @@ impl Indexed<'_> {
     let mut scan = self
       .index
       .sized_entries_from_number(self.store, number, start)?;
-    let mut cursor = start;
     let mut payloads = std::collections::BTreeMap::new();
     let mut out = Vec::with_capacity(positions.len());
     let mut prev: Option<u32> = None;
@@ -830,7 +829,7 @@ impl Indexed<'_> {
         return None;
       }
       prev = Some(want);
-      let entry = advance_sized_scan(&mut scan, &mut cursor, want)?;
+      let entry = advance_sized_scan(&mut scan, want)?;
       let locator = entry.locator?;
       let payload = self.resolve_payload_cached(locator.payload_idx, &mut payloads)?;
       out.push((
@@ -861,19 +860,19 @@ impl Indexed<'_> {
   }
 }
 
-/// Advances a contiguous sequential `S`-row scan (`cursor..`) until revision `want`, returning its
-/// [`crate::index::SizedEntry`].
+/// Advances a key-validated sequential `b'S'` scan until revision `want`, returning its
+/// [`crate::index::SizedEntry`] only on exact revision match and `None` on any gap or bad key.
 fn advance_sized_scan(
-  scan: &mut impl Iterator<Item = Option<crate::index::SizedEntry>>,
-  cursor: &mut u32,
+  scan: &mut impl Iterator<Item = Option<(u32, crate::index::SizedEntry)>>,
   want: u32,
 ) -> Option<crate::index::SizedEntry> {
-  while *cursor <= want {
-    let entry = scan.next()??;
-    let rev = *cursor;
-    *cursor = cursor.checked_add(1)?;
-    if rev == want {
+  for item in scan.by_ref() {
+    let (row_rev, entry) = item?;
+    if row_rev == want {
       return Some(entry);
+    }
+    if row_rev > want {
+      return None;
     }
   }
   None

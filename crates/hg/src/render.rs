@@ -3019,7 +3019,7 @@ fn gather_walk<'s>(
     } else if numbers.rev != gathering.at.1 {
       return Err(unreadable_at(gathering));
     }
-    let entry = entries.as_mut().and_then(|iter| iter.next().flatten());
+    let entry = take_sized_entry_for_rev(entries.as_mut(), numbers.rev);
     if let Some(ended) = take_gathered_row(
       gathering,
       (index, store, cache),
@@ -3078,14 +3078,39 @@ pub(crate) fn gathered_stepped(
   }
 }
 
-/// `log`'s kept sized entries (`ChunkSpan` + optional [`SizedLocator`]) from `rev` on, one range
-/// walk of its `b'S'` rows, reusing the cached immutable log number across steps of the same log.
+/// Advances a peekable `b'S'` scan to `want`, returning `Some(entry)` only on exact revision
+/// match and leaving any future revision (`row_rev > want`) peeked for later iterations.
+fn take_sized_entry_for_rev(
+  entries: Option<&mut core::iter::Peekable<impl Iterator<Item = Option<(u32, SizedEntry)>>>>,
+  want: u32,
+) -> Option<SizedEntry> {
+  let iter = entries?;
+  loop {
+    match iter.peek() {
+      Some(Some((row_rev, _))) if *row_rev < want => {
+        let _ = iter.next();
+      }
+      Some(Some((row_rev, _))) if *row_rev == want => {
+        return iter.next().flatten().map(|(_, entry)| entry);
+      }
+      Some(Some(_)) => return None,
+      Some(None) => {
+        let _ = iter.next();
+        return None;
+      }
+      None => return None,
+    }
+  }
+}
+
+/// `log`'s kept sized entries (`(rev, SizedEntry)`) from `rev` on, one range walk of its `b'S'`
+/// rows, reusing the cached immutable log number across steps of the same log.
 fn sized_entries_walk<'s>(
   index: &'s HgIndex,
   store: &'s ContentStore,
   (log, rev): (&Walked, u32),
   (cached_number, step): (&mut Option<u32>, &mut GatherStep),
-) -> Option<impl Iterator<Item = Option<SizedEntry>> + use<'s>> {
+) -> Option<core::iter::Peekable<impl Iterator<Item = Option<(u32, SizedEntry)>> + use<'s>>> {
   let number = match *cached_number {
     Some(number) => number,
     None => {
@@ -3108,7 +3133,9 @@ fn sized_entries_walk<'s>(
   }
   #[cfg(not(test))]
   let _ = step;
-  index.sized_entries_from_number(store, number, rev)
+  index
+    .sized_entries_from_number(store, number, rev)
+    .map(Iterator::peekable)
 }
 
 /// The refusal of a row of the log `gathering` is gathering that does not decode, or is not its next.

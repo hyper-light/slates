@@ -518,6 +518,23 @@ pub fn compress(
   }
 }
 
+/// Compresses `plain` using `engine` at `level` without retaining per-thread TLS codec state
+/// (used by one-time boot calibration so non-shard startup threads never hold `KEPT_ZLIB_COMPRESS`).
+pub(crate) fn compress_uncached(
+  engine: Engine,
+  level: i32,
+  plain: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EncodeRefusal> {
+  if !engine.levels().contains(&level) {
+    return Err(EncodeRefusal::Level { engine, level });
+  }
+  match engine {
+    Engine::Zlib => compress_zlib_uncached(level, plain, out),
+    _ => compress(engine, level, plain, out),
+  }
+}
+
 /// Appends `bundle`, a plain bundle, compressed by `engine` at `level` as 7.2 writes it, to `out`: a bundle1 as
 /// `HG10GZ` and a zlib stream or `HG10` and a bzip2 stream, whose magic completes the header (`bundletypes`); a bundle2
 /// with `Compression=<type>` first among its stream parameters, as `writebundle` sets it before any other, and every
@@ -847,6 +864,18 @@ thread_local! {
     const { core::cell::RefCell::new(Vec::new()) };
 }
 
+/// Number of kept per-thread zlib inflate states currently retained in TLS on this thread
+/// (observability/non-vacuity check ensuring `BulkPool` helpers never accumulate TLS inflate state).
+pub fn kept_zlib_decompress_count() -> usize {
+  KEPT_ZLIB_DECOMPRESS.with(|kept| kept.borrow().len())
+}
+
+/// Number of kept per-thread zlib deflate states currently retained in TLS on this thread
+/// (observability/non-vacuity check ensuring boot calibration never retains TLS deflate state).
+pub fn kept_zlib_compress_count() -> usize {
+  KEPT_ZLIB_COMPRESS.with(|kept| kept.borrow().len())
+}
+
 /// zlib's decoder, through flate2 (RFC 1950), reusing a kept per-thread inflate state.
 struct Zlib(Option<ZlibDecompress>);
 
@@ -883,19 +912,69 @@ impl Decoder for Zlib {
     let Some(decoder) = self.0.as_mut() else {
       return Err(Fault::Corrupt("zlib decoder state already released"));
     };
-    let before = decoder.total_in();
-    let status = decoder.decompress_vec(input, out, FlushDecompress::None);
-    let read = consumed(before, decoder.total_in());
-    match status {
-      Ok(ZlibStatus::StreamEnd) => Ok(Step { read, ended: true }),
-      Ok(ZlibStatus::Ok | ZlibStatus::BufError) => Ok(Step { read, ended: false }),
-      Err(error) if error.needs_dictionary().is_some() => Err(Fault::Corrupt(
-        "a preset dictionary, which Mercurial never writes (RFC 1950 FDICT)",
-      )),
-      Err(_) => Err(Fault::Corrupt(
-        "not zlib's format: its header, a DEFLATE block or its Adler-32 (RFC 1950, RFC 1951)",
-      )),
-    }
+    zlib_decompress_step(decoder, input, out)
+  }
+}
+
+/// Shared RFC 1950 zlib inflate step for both TLS-backed [`Zlib`] and owned [`ZlibDecoder`].
+fn zlib_decompress_step(
+  decoder: &mut ZlibDecompress,
+  input: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<Step, Fault> {
+  let before = decoder.total_in();
+  let status = decoder.decompress_vec(input, out, FlushDecompress::None);
+  let read = consumed(before, decoder.total_in());
+  match status {
+    Ok(ZlibStatus::StreamEnd) => Ok(Step { read, ended: true }),
+    Ok(ZlibStatus::Ok | ZlibStatus::BufError) => Ok(Step { read, ended: false }),
+    Err(error) if error.needs_dictionary().is_some() => Err(Fault::Corrupt(
+      "a preset dictionary, which Mercurial never writes (RFC 1950 FDICT)",
+    )),
+    Err(_) => Err(Fault::Corrupt(
+      "not zlib's format: its header, a DEFLATE block or its Adler-32 (RFC 1950, RFC 1951)",
+    )),
+  }
+}
+
+/// Borrowed zlib inflater adapter for [`ZlibDecoder`].
+struct ZlibBorrowed<'a>(&'a mut ZlibDecompress);
+
+impl Decoder for ZlibBorrowed<'_> {
+  fn engine(&self) -> Engine {
+    Engine::Zlib
+  }
+
+  fn step(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<Step, Fault> {
+    zlib_decompress_step(self.0, input, out)
+  }
+}
+
+/// Owned reusable RFC 1950 zlib inflater (`Send + Default`) that never touches
+/// [`KEPT_ZLIB_DECOMPRESS`] TLS, so off-shard `BulkPool` helpers drop their inflate state cleanly
+/// when a batch finishes or cancels (R2, R4).
+#[derive(Default)]
+pub(crate) struct ZlibDecoder {
+  state: Option<ZlibDecompress>,
+}
+
+impl ZlibDecoder {
+  /// Inflates `stream` into `out` within `admission`, resetting and reusing the owned inflater.
+  pub(crate) fn inflate_into(
+    &mut self,
+    stream: &[u8],
+    admission: &mut Admission,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, StreamRefusal> {
+    charge(Engine::Zlib, ZLIB_WINDOW, admission)?;
+    let state = match self.state.as_mut() {
+      Some(existing) => {
+        existing.reset(true);
+        existing
+      }
+      None => self.state.insert(ZlibDecompress::new(true)),
+    };
+    run_into_reused(&mut ZlibBorrowed(state), stream, admission, out)
   }
 }
 
@@ -1596,6 +1675,29 @@ fn compress_zlib(level: i32, plain: &[u8], out: &mut Vec<u8>) -> Result<(), Enco
     engine,
     reason: "the zlib compressor state was already released",
   })?;
+  compress_zlib_with(encoder, plain, out)
+}
+
+/// One zlib stream using a local non-TLS [`ZlibCompress`] so calibration never leaves state in
+/// [`KEPT_ZLIB_COMPRESS`].
+fn compress_zlib_uncached(
+  level: i32,
+  plain: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EncodeRefusal> {
+  let engine = Engine::Zlib;
+  let level = u32::try_from(level).map_err(|_| EncodeRefusal::Level { engine, level })?;
+  let mut encoder = ZlibCompress::new(ZlibLevel::new(level), true);
+  compress_zlib_with(&mut encoder, plain, out)
+}
+
+/// Runs `encoder` to completion over `plain`, appending the RFC 1950 zlib stream to `out`.
+fn compress_zlib_with(
+  encoder: &mut ZlibCompress,
+  plain: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), EncodeRefusal> {
+  let engine = Engine::Zlib;
   let mut read: usize = 0;
   loop {
     let rest = plain.get(read..).unwrap_or_default();

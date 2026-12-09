@@ -2103,29 +2103,36 @@ impl HgIndex {
     number: u32,
     from: u32,
   ) -> Option<impl Iterator<Item = Option<ChunkSpan>> + use<'s>> {
+    let mut expected = from;
     Some(
       self
         .sized_entries_from_number(store, number, from)?
-        .map(|entry| entry.map(|entry| entry.span)),
+        .map(move |item| {
+          let (rev, entry) = item?;
+          if rev != expected {
+            return None;
+          }
+          expected = expected.checked_add(1)?;
+          Some(entry.span)
+        }),
     )
   }
 
-  /// Decoded sized entries (`ChunkSpan` + optional [`SizedLocator`]) for log `number` from `from`
-  /// on, in one range walk of its `b'S'` rows.
+  /// Decoded sized entries (`(rev, SizedEntry)`) for log `number` from `from` on, in one range
+  /// walk of its `b'S'` rows, validating each row's key prefix, log number, and revision number.
   pub(crate) fn sized_entries_from_number<'s>(
     &'s self,
     store: &'s ContentStore,
     number: u32,
     from: u32,
-  ) -> Option<impl Iterator<Item = Option<SizedEntry>> + use<'s>> {
+  ) -> Option<impl Iterator<Item = Option<(u32, SizedEntry)>> + use<'s>> {
     let start = sized_key_bytes(number, from);
     let end = sized_key_bytes(number.checked_add(1)?, 0);
-    Some(
-      self
-        .rows
-        .iter_range(store, (&start, &end))
-        .map(|row| read_sized_entry(row.payload())),
-    )
+    Some(self.rows.iter_range(store, (&start, &end)).map(move |row| {
+      let rev = decode_sized_row_key(row.key(), number)?;
+      let entry = read_sized_entry(row.payload())?;
+      Some((rev, entry))
+    }))
   }
 
   /// The files a stream of the repository sends and their bytes, where every revision appended is sized and each can
@@ -2890,6 +2897,20 @@ fn sized_key_bytes(number: u32, rev: u32) -> [u8; SIZED_KEY_BYTES] {
   let [n0, n1, n2, n3] = number.to_be_bytes();
   let [r0, r1, r2, r3] = rev.to_be_bytes();
   [SIZED_ROW, n0, n1, n2, n3, r0, r1, r2, r3]
+}
+
+/// Validates a `b'S'` row key for `expected_number` and decodes its big-endian revision number.
+fn decode_sized_row_key(key: &[u8], expected_number: u32) -> Option<u32> {
+  if key.len() != SIZED_KEY_BYTES || key.first() != Some(&SIZED_ROW) {
+    return None;
+  }
+  let num_end = 1usize.saturating_add(REV_BYTES);
+  let num_bytes: [u8; REV_BYTES] = key.get(1..num_end)?.try_into().ok()?;
+  if u32::from_be_bytes(num_bytes) != expected_number {
+    return None;
+  }
+  let rev_bytes: [u8; REV_BYTES] = key.get(num_end..SIZED_KEY_BYTES)?.try_into().ok()?;
+  Some(u32::from_be_bytes(rev_bytes))
 }
 
 /// The key of log `number`'s revision `rev`'s sized row ([`SIZED_ROW`]).

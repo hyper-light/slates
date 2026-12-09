@@ -14,18 +14,23 @@
 //! **Invariants:**
 //! - **R2 (zero `Arc`/`Mutex`/locks, zero `unsafe`):** Every `BulkPool` worker receives owned
 //!   disjoint byte slices and returns owned results via `crate::bulk_pool::run_batch_with_state`.
-//! - **R4 (exact admission & hostile-input safety):** Parallel chunk decoding partitions
+//! - **R3 & R4 (exact `ShardBudget` admission & hostile-input safety):** Every parallel decode and
+//!   parallel zlib staging/output buffer is reserved against the live `ShardBudget` via an RAII
+//!   [`ParallelBudgetGuard`] BEFORE allocating and released unconditionally in `Drop` (including
+//!   errors and `ClientGone` cancellation). Parallel chunk decoding partitions
 //!   `batch.max_total_bytes` so the sum of decoded output across all helpers can never exceed the
-//!   caller's admitted ceiling, preserves per-chunk `DecodeRefused` / forged-FCS guards intact, and
-//!   retains original stored bytes whenever any item defers or hits retryable `PastAdmission`.
+//!   caller's admitted ceiling, preserves per-chunk `DecodeRefused` / forged-FCS / out-of-bounds
+//!   guards identically to serial decoding, keeps decoded slices zero-copy via
+//!   [`DecodedChunkBatch::from_slices`], and drops `original_data` immediately when no item defers.
 //! - **R8 (one unified path):** When `crate::bulk_pool::worker_count() == 0` or a batch is below
 //!   one inline revlog window, both decoders and compressors fall cleanly through the inline path
 //!   producing identical results.
 
 use core::cell::Cell;
 
-use slates_hg::compression::EncodeRefusal;
+use slates_hg::compression::{EncodeRefusal, Engine};
 use slates_hg::render::StepCopy;
+use slates_hg::revlog_chunk::DecodeRefused;
 use slates_hg::serve::getbundle::{
   DecodeChunkSpec, DecodedBatchStats, DecodedChunkBatch, DecodedChunksSlice, DecodedOutcome,
   PendingDecodeBatch, SliceDecoder, decode_chunks_batch, decode_chunks_slice_with,
@@ -52,33 +57,57 @@ pub(crate) const HG_ZSTD_SINGLE_CORE_PROBE_AVOIDED: &str =
 /// into a single RFC 1950 zlib stream (non-vacuity). Format: a counter name in the status report.
 pub(crate) const HG_PARALLEL_ZLIB_FRAMES: &str = "vcs_http.hg_parallel_zlib_frames";
 
-/// Derived: target compressed revlog chunk batch size in `slates_mem::large::floor()` slabs when
-/// `BulkPool` helpers are active (`4 x 1 MiB = 4 MiB` on 16 KiB pages, ~15k chunks -> ~300 KiB
-/// compressed / ~1.5 ms work per helper across 13 workers while keeping decoded RAM <= ~12 MiB; R3).
-const PARALLEL_GETBUNDLE_BATCH_SLABS: u64 = 4;
-
 /// Derived: minimum compressed chunk batch size in `slates_mem::large::floor()` slabs when
 /// `BulkPool` has 0 helpers (`2` slabs, matching `STREAM_CHUNK_BATCH_SLABS`; R3, R8).
 const INLINE_GETBUNDLE_BATCH_SLABS: u64 = 2;
 
-/// Derived: RFC 1950 32 KiB sliding window multiplier (`4 x 32 KiB = 128 KiB`) per parallel
-/// raw-DEFLATE sync slice so each worker builds a full 32 KiB history window with negligible
-/// ratio loss (R3).
-const ZLIB_WINDOW_MULTIPLIER: usize = 4;
+/// Derived: inline revlog windows targeted per active `BulkPool` helper when sizing a compressed
+/// `getbundle` chunk batch (`2` windows = 256 KiB compressed/helper, matching `INBOX_SLOTS = 2`
+/// double buffering so every helper receives a multi-chunk slice while total batch stays bounded;
+/// R3).
+const INLINE_WINDOWS_PER_HELPER: u64 = 2;
 
-/// Format: RFC 1950 §2.2 maximum DEFLATE sliding window (32 KiB).
+/// Format: RFC 1950 §2.2 maximum DEFLATE sliding window (32 KiB). Also bounds the largest single
+/// raw-DEFLATE slice compressed synchronously on a shard thread before offloading to `BulkPool`
+/// (keeps worst-case Shard-0 inline zlib well below `STEP_QUANTUM_CEILING_NS`; R3, R9).
 const RFC1950_ZLIB_WINDOW_BYTES: usize = 1 << 15;
-
-/// Derived: minimum plain bytes per parallel raw-DEFLATE sync slice (`4 x 32 KiB = 128 KiB`; R3).
-const MIN_PARALLEL_ZLIB_SLICE_BYTES: usize = RFC1950_ZLIB_WINDOW_BYTES * ZLIB_WINDOW_MULTIPLIER;
 
 /// Derived: minimum compressed bytes per parallel chunk-decode slice (half of Mercurial's 128 KiB
 /// inline revlog window = 64 KiB, avoiding channel dispatch overhead on tiny incremental pulls; R3).
 const MIN_PARALLEL_DECODE_SLICE_BYTES: u64 = slates_hg::revlog_chunk::MAX_INLINE_DATA / 2;
 
+/// Derived: minimum per-worker decoded output cap (`2 x MAX_INLINE_DATA` = 256 KiB) so high-worker
+/// hosts under tight `turn_room` clamp slice count instead of handing workers sub-chunk caps that
+/// defer every large revision and cause O(N^2) re-dispatch (R3, R4).
+const MIN_DECODE_SLICE_CAP_BYTES: u64 = slates_hg::revlog_chunk::MAX_INLINE_DATA * 2;
+
+/// Derived: concurrent buffer factor for one parallel RFC 1950 zlib turn (`plain + work +
+/// compressed + out = 4` concurrent copies/buffers in the worst case), so clamping `target` to
+/// `turn_room / ZLIB_PIPELINE_BUFFER_FACTOR` guarantees peak turn RAM never exceeds `turn_room`
+/// (R3, R4).
+const ZLIB_PIPELINE_BUFFER_FACTOR: u64 = 4;
+
+/// Shape: minimum slice count required for multi-worker parallel fan-out (`2` slices).
+const MIN_PARALLEL_SLICES: usize = 2;
+
+/// Format: RFC 1950 §2.2 zlib stream header length (`CMF + FLG = 2` bytes).
+const ZLIB_HEADER_BYTES: usize = 2;
+
+/// Format: RFC 1950 §2.2 trailing big-endian Adler-32 checksum length (`4` bytes).
+const ZLIB_ADLER32_BYTES: usize = 4;
+
+/// Derived: minimum plain bytes per parallel raw-DEFLATE sync slice (Mercurial's 128 KiB inline
+/// revlog window `MAX_INLINE_DATA` = 4 x RFC 1950 32 KiB sliding window, so each helper fills its
+/// full DEFLATE history window with negligible ratio loss; R3).
+fn min_parallel_zlib_slice_bytes() -> usize {
+  usize::try_from(slates_hg::revlog_chunk::MAX_INLINE_DATA).unwrap_or(RFC1950_ZLIB_WINDOW_BYTES)
+}
+
 std::thread_local! {
   /// Thread-local non-vacuity count of revlog chunks decoded across parallel `BulkPool` slices.
   static PARALLEL_DECODED_CHUNKS: Cell<u64> = const { Cell::new(0) };
+  /// Thread-local non-vacuity count of `BulkPool` decode batch dispatches.
+  static PARALLEL_DECODE_DISPATCHES: Cell<u64> = const { Cell::new(0) };
   /// Thread-local non-vacuity count of single-core zstd cold probes avoided on paced links.
   static SINGLE_CORE_PROBE_AVOIDED: Cell<u64> = const { Cell::new(0) };
   /// Thread-local non-vacuity count of parallel RFC 1950 zlib sync slices compressed on `BulkPool`.
@@ -89,6 +118,12 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) fn parallel_decoded_chunks() -> u64 {
   PARALLEL_DECODED_CHUNKS.with(Cell::get)
+}
+
+/// Non-vacuity counter: total `BulkPool` decode batch dispatches on this thread.
+#[cfg(test)]
+pub(crate) fn parallel_decode_dispatches() -> u64 {
+  PARALLEL_DECODE_DISPATCHES.with(Cell::get)
 }
 
 /// Non-vacuity counter: total single-core zstd cold probes avoided on this thread.
@@ -105,17 +140,20 @@ pub(crate) fn parallel_zlib_frames() -> u64 {
 
 /// Records `chunks` parallel-decoded revlog chunks on this thread and shard telemetry.
 fn record_parallel_decoded_chunks(chunks: u64) {
+  PARALLEL_DECODE_DISPATCHES.with(|c| c.set(c.get().saturating_add(1)));
   if chunks == 0 {
     return;
   }
   PARALLEL_DECODED_CHUNKS.with(|c| c.set(c.get().saturating_add(chunks)));
-  let _ = crate::state::with_state(|state| state.count(HG_GETBUNDLE_PARALLEL_CHUNKS, chunks));
+  let _ =
+    crate::state::with_state_counted(|state| state.count(HG_GETBUNDLE_PARALLEL_CHUNKS, chunks));
 }
 
 /// Records one avoided single-core zstd cold probe on this thread and shard telemetry.
 pub(crate) fn record_single_core_probe_avoided() {
   SINGLE_CORE_PROBE_AVOIDED.with(|c| c.set(c.get().saturating_add(1)));
-  let _ = crate::state::with_state(|state| state.count(HG_ZSTD_SINGLE_CORE_PROBE_AVOIDED, 1));
+  let _ =
+    crate::state::with_state_counted(|state| state.count(HG_ZSTD_SINGLE_CORE_PROBE_AVOIDED, 1));
 }
 
 /// Records `frames` parallel RFC 1950 zlib slices compressed on this thread and shard telemetry.
@@ -124,32 +162,99 @@ fn record_parallel_zlib_frames(frames: u64) {
     return;
   }
   PARALLEL_ZLIB_FRAMES.with(|c| c.set(c.get().saturating_add(frames)));
-  let _ = crate::state::with_state(|state| state.count(HG_PARALLEL_ZLIB_FRAMES, frames));
+  let _ = crate::state::with_state_counted(|state| state.count(HG_PARALLEL_ZLIB_FRAMES, frames));
 }
 
-/// Derived: compressed revlog chunk batch cap for Mercurial `getbundle` pipelining (`4` slabs when
-/// `BulkPool` helpers are active so all helpers stay saturated and `StoreOwner` coalesces multi-MiB
-/// spans; `2` slabs inline when `workers == 0`; R3, R8).
+/// RAII reservation charging transient parallel decode / zlib staging and output memory against
+/// the live `ShardBudget` before allocation, releasing unconditionally on `Drop` (including error
+/// and `ClientGone` cancellation paths; matches `hg_cache.rs` & `upload.rs` discipline; R2, R4).
+#[derive(Debug, Default)]
+struct ParallelBudgetGuard {
+  bytes: u64,
+}
+
+impl ParallelBudgetGuard {
+  /// Charges `bytes` against `ShardBudget` when on a shard thread (`Ok(0)` only on
+  /// `StateAccess::Absent` in off-shard unit tests; refuses on `Borrowed`/`Fenced`/`Retention` or
+  /// budget exhaustion so uncharged memory never slips through).
+  fn reserve(bytes: u64) -> Result<Self, ()> {
+    if bytes == 0 {
+      return Ok(Self { bytes: 0 });
+    }
+    match crate::state::try_with_state(|state| state.store.grow(bytes)) {
+      Ok(Ok(_)) => Ok(Self { bytes }),
+      Ok(Err(_))
+      | Err(
+        crate::state::StateAccess::Borrowed
+        | crate::state::StateAccess::Fenced
+        | crate::state::StateAccess::Retention(_),
+      ) => Err(()),
+      Err(crate::state::StateAccess::Absent) => Ok(Self { bytes: 0 }),
+    }
+  }
+
+  /// Incrementally charges `delta` additional bytes against `ShardBudget`.
+  fn grow(&mut self, delta: u64) -> Result<(), ()> {
+    if delta == 0 {
+      return Ok(());
+    }
+    let mut extra = Self::reserve(delta)?;
+    let added = core::mem::take(&mut extra.bytes);
+    self.bytes = self.bytes.saturating_add(added);
+    Ok(())
+  }
+
+  /// Releases all held bytes immediately back to `ShardBudget`.
+  fn release_all(&mut self) {
+    let to_release = core::mem::take(&mut self.bytes);
+    if to_release == 0 {
+      return;
+    }
+    let _ = crate::state::with_state_counted(|state| {
+      state
+        .store
+        .budget
+        .release(slates_mem::budget::Reservation { bytes: to_release });
+    });
+  }
+}
+
+impl Drop for ParallelBudgetGuard {
+  fn drop(&mut self) {
+    self.release_all();
+  }
+}
+
+/// Derived: compressed revlog chunk batch cap for Mercurial `getbundle` pipelining. Scales with
+/// active `BulkPool` workers (`workers * 2 * MAX_INLINE_DATA`, rounded up to
+/// `slates_mem::large::floor()` slabs) and falls back to `INLINE_GETBUNDLE_BATCH_SLABS` slabs when
+/// `workers == 0` (R3, R8).
 pub(crate) fn getbundle_chunk_batch_bytes() -> u64 {
-  let slabs = if crate::bulk_pool::worker_count() > 0 {
-    PARALLEL_GETBUNDLE_BATCH_SLABS
-  } else {
-    INLINE_GETBUNDLE_BATCH_SLABS
-  };
-  u64::try_from(slates_mem::large::floor())
+  let floor = u64::try_from(slates_mem::large::floor())
     .unwrap_or(u64::MAX)
-    .saturating_mul(slabs)
-    .max(1)
+    .max(1);
+  let inline_cap = floor.saturating_mul(INLINE_GETBUNDLE_BATCH_SLABS).max(1);
+  let workers = u64::try_from(crate::bulk_pool::worker_count()).unwrap_or(0);
+  if workers == 0 {
+    return inline_cap;
+  }
+  let target = slates_hg::revlog_chunk::MAX_INLINE_DATA
+    .saturating_mul(INLINE_WINDOWS_PER_HELPER)
+    .saturating_mul(workers);
+  let slabs = target.div_ceil(floor).max(INLINE_GETBUNDLE_BATCH_SLABS);
+  floor.saturating_mul(slabs).max(inline_cap)
 }
 
 /// Derived: target plain buffer window accumulated before running one parallel RFC 1950 zlib wave
-/// (`MIN_PARALLEL_ZLIB_SLICE_BYTES x max(1, workers)`, capped by half of `turn_room` so staging
-/// stays tightly bounded and TCP writes stream smoothly; R3, R8).
+/// (`min_parallel_zlib_slice_bytes() x max(1, workers)`), clamped strictly within
+/// `turn_room / ZLIB_PIPELINE_BUFFER_FACTOR` (with a 1-byte floor) so staging, worker, compressed,
+/// and output buffers stay inside `turn_room` and small rooms fall cleanly through single-slice
+/// compression (R3, R4, R8).
 pub(crate) fn parallel_zlib_turn_target(turn_room: u64, workers: usize) -> usize {
-  let cap = usize::try_from(turn_room / 2)
+  let cap = usize::try_from(turn_room / ZLIB_PIPELINE_BUFFER_FACTOR)
     .unwrap_or(usize::MAX)
-    .max(MIN_PARALLEL_ZLIB_SLICE_BYTES);
-  MIN_PARALLEL_ZLIB_SLICE_BYTES
+    .max(1);
+  min_parallel_zlib_slice_bytes()
     .saturating_mul(workers.max(1))
     .min(cap)
 }
@@ -176,7 +281,9 @@ fn count_live_specs(specs: &[DecodeChunkSpec]) -> (usize, usize) {
   (live_chunks, live_bytes)
 }
 
-/// Decides how many parallel sub-slices to split `batch` into (`1` selects the direct inline path).
+/// Decides how many parallel sub-slices to split `batch` into (`1` selects single-item offload or
+/// direct inline decoding). Clamps slice count so every helper receives at least
+/// [`MIN_DECODE_SLICE_CAP_BYTES`] of output budget, avoiding zero-progress deferral thrashing.
 fn choose_decode_slices(
   workers: usize,
   live_chunks: usize,
@@ -184,22 +291,23 @@ fn choose_decode_slices(
   max_total_bytes: u64,
 ) -> usize {
   let min_slice = usize::try_from(MIN_PARALLEL_DECODE_SLICE_BYTES).unwrap_or(usize::MAX);
-  if workers <= 1 || live_chunks < 2 || live_bytes < min_slice {
+  if workers <= 1 || live_chunks < MIN_PARALLEL_SLICES || live_bytes < min_slice {
+    return 1;
+  }
+  if max_total_bytes < u64::try_from(live_bytes).unwrap_or(u64::MAX) {
     return 1;
   }
   let by_bytes = live_bytes.checked_div(min_slice).unwrap_or(1).max(1);
-  let target = workers.min(live_chunks).min(by_bytes);
-  let min_slice_cap = max_total_bytes
-    .checked_div(u64::try_from(target).unwrap_or(u64::MAX).max(1))
-    .unwrap_or(0);
-  if min_slice_cap == 0 || max_total_bytes < u64::try_from(live_bytes).unwrap_or(u64::MAX) {
-    return 1;
-  }
-  target
+  let by_budget = usize::try_from(max_total_bytes / MIN_DECODE_SLICE_CAP_BYTES)
+    .unwrap_or(usize::MAX)
+    .max(1);
+  workers.min(live_chunks).min(by_bytes).min(by_budget).max(1)
 }
 
-/// Builds one owned [`DecodeWorkItem`] from `specs[range]` with offsets rebased tightly into a
-/// fresh contiguous `Vec<u8>` (zero dead-byte copy, zero shared references).
+/// Builds one owned [`DecodeWorkItem`] from `specs` with offsets rebased tightly into a fresh
+/// contiguous `Vec<u8>` (zero dead-byte copy, zero shared references). Preserves out-of-bounds and
+/// inverted specs as inverted sentinels (`u32::MAX..0`) so workers report exact
+/// [`DecodeRefused::Corrupt`] identically to serial decoding.
 fn build_decode_work_item(
   source: &[u8],
   specs: &[DecodeChunkSpec],
@@ -214,7 +322,7 @@ fn build_decode_work_item(
   let mut rebased = Vec::new();
   rebased.try_reserve_exact(specs.len()).ok()?;
   for &spec in specs {
-    if spec.start == spec.end && !spec.is_chunk {
+    if spec.start == 0 && spec.end == 0 && !spec.is_chunk {
       rebased.push(DecodeChunkSpec {
         start: 0,
         end: 0,
@@ -226,10 +334,11 @@ fn build_decode_work_item(
     let start_in = usize::try_from(spec.start).ok()?;
     let end_in = usize::try_from(spec.end).ok()?;
     let Some(bytes) = source.get(start_in..end_in) else {
-      // Preserve out-of-bounds spec so worker reports exact `DecodeRefused::Corrupt`.
+      // Inverted sentinel (`start > end`) forces `slice_spec_stored -> None -> Corrupt` for any
+      // `data.len()` and both `is_chunk: false` and `is_chunk: true`.
       rebased.push(DecodeChunkSpec {
         start: u32::MAX,
-        end: u32::MAX,
+        end: 0,
         is_chunk: spec.is_chunk,
         most: spec.most,
       });
@@ -262,7 +371,8 @@ fn partition_decode_batch(
 ) -> Option<Vec<DecodeWorkItem>> {
   let total_cap = batch.max_total_bytes.min(u64::from(u32::MAX));
   let target_bytes = live_bytes.checked_div(slices).unwrap_or(live_bytes).max(1);
-  let mut items = Vec::with_capacity(slices);
+  let mut items = Vec::new();
+  items.try_reserve_exact(slices).ok()?;
   let mut start = 0_usize;
   let mut remaining_cap = total_cap;
   let mut remaining_bytes = live_bytes.max(1);
@@ -332,95 +442,86 @@ fn next_weighted_cut(
   (end, bytes)
 }
 
-/// Merges ordered parallel [`DecodedChunksSlice`] outputs into one [`DecodedChunkBatch`], shifting
-/// every `Ready` range by its exact concatenated offset and preserving `original_data` if any item
-/// deferred or hit retryable `PastAdmission`.
-fn merge_decoded_slices(
-  tag: slates_hg::serve::getbundle::DecodeBatchTag,
-  slices: Vec<DecodedChunksSlice>,
-  expected_specs: usize,
-  original_data: Vec<u8>,
-) -> DecodedChunkBatch {
-  let total_plain: usize = slices
-    .iter()
-    .fold(0_usize, |acc, s| acc.saturating_add(s.data.len()));
-  let mut merged_data = Vec::new();
-  let reserved = merged_data.try_reserve_exact(total_plain).is_ok();
-  let mut merged_results = Vec::with_capacity(expected_specs);
-  let mut stats = DecodedBatchStats::default();
-  let mut keep_stored = false;
-  for slice in slices {
-    stats.merge(slice.stats);
-    let base_offset = u32::try_from(merged_data.len()).ok();
-    let can_append = reserved
-      && base_offset
-        .and_then(|base| u32::try_from(slice.data.len()).ok()?.checked_add(base))
-        .is_some();
-    if can_append {
-      let base = base_offset.unwrap_or(0);
-      merged_data.extend_from_slice(&slice.data);
-      append_shifted_outcomes(&mut merged_results, slice.results, base, &mut keep_stored);
-    } else {
-      keep_stored = true;
-      for outcome in slice.results {
-        match outcome {
-          DecodedOutcome::Ready(_) | DecodedOutcome::Deferred => {
-            merged_results.push(DecodedOutcome::Deferred);
-          }
-          DecodedOutcome::Refused(err) => merged_results.push(DecodedOutcome::Refused(err)),
-        }
-      }
-    }
+/// Returns whether any outcome across `slices` requires preserving `original_data` for fallback
+/// inline retry (`Deferred` or retryable `DecodeRefused::PastAdmission`).
+fn slices_need_stored_data(slices: &[DecodedChunksSlice]) -> bool {
+  slices.iter().any(|slice| {
+    slice.results.iter().any(|outcome| {
+      matches!(
+        outcome,
+        DecodedOutcome::Deferred | DecodedOutcome::Refused(DecodeRefused::PastAdmission(_))
+      )
+    })
+  })
+}
+
+/// Returns an all-`Deferred` [`DecodedChunkBatch`] preserving `batch.data` intact when
+/// `ShardBudget` or fallible allocation refuses parallel scratch memory.
+fn defer_whole_batch(batch: PendingDecodeBatch) -> DecodedChunkBatch {
+  let tag = batch.tag();
+  let mut results = Vec::new();
+  if results.try_reserve_exact(batch.specs.len()).is_ok() {
+    results.resize_with(batch.specs.len(), || DecodedOutcome::Deferred);
   }
   DecodedChunkBatch::from_parts(
     tag,
-    merged_data,
-    merged_results,
-    stats,
-    keep_stored.then_some(original_data),
+    Vec::new(),
+    results,
+    DecodedBatchStats::default(),
+    Some(batch.data),
   )
 }
 
-/// Appends `outcomes` into `dst`, shifting `Ready` byte ranges by `base` and setting `keep_stored`
-/// when any outcome is `Deferred` or retryable `PastAdmission`.
-fn append_shifted_outcomes(
-  dst: &mut Vec<DecodedOutcome>,
-  outcomes: Vec<DecodedOutcome>,
-  base: u32,
-  keep_stored: &mut bool,
-) {
-  for outcome in outcomes {
-    match outcome {
-      DecodedOutcome::Ready(range) => {
-        if let (Some(start), Some(end)) =
-          (range.start.checked_add(base), range.end.checked_add(base))
-        {
-          dst.push(DecodedOutcome::Ready(start..end));
-        } else {
-          *keep_stored = true;
-          dst.push(DecodedOutcome::Deferred);
-        }
-      }
-      DecodedOutcome::Deferred => {
-        *keep_stored = true;
-        dst.push(DecodedOutcome::Deferred);
-      }
-      DecodedOutcome::Refused(err) => {
-        if matches!(
-          err,
-          slates_hg::revlog_chunk::DecodeRefused::PastAdmission(_)
-        ) {
-          *keep_stored = true;
-        }
-        dst.push(DecodedOutcome::Refused(err));
-      }
-    }
+/// Offloads a single large revlog batch (`live_bytes > step_copy.bytes`, `slices == 1`) onto one
+/// `BulkPool` helper without copying `batch.data`, preserving `original_data` only if deferred.
+async fn offload_single_decode_batch(batch: PendingDecodeBatch) -> DecodedChunkBatch {
+  let tag = batch.tag();
+  let reserve_bytes = batch.max_total_bytes.min(u64::from(u32::MAX));
+  let Ok(_budget) = ParallelBudgetGuard::reserve(reserve_bytes) else {
+    return defer_whole_batch(batch);
+  };
+  let item = DecodeWorkItem {
+    data: batch.data,
+    specs: batch.specs,
+    max_total_bytes: reserve_bytes,
+    step_copy: batch.step_copy,
+  };
+  let outputs = crate::bulk_pool::run_batch_with_state::<
+    DecodeWorkItem,
+    (DecodedChunksSlice, Vec<u8>),
+    SliceDecoder,
+    _,
+  >(vec![item], |decoder, work| {
+    let slice = decode_chunks_slice_with(
+      decoder,
+      &work.data,
+      &work.specs,
+      work.max_total_bytes,
+      work.step_copy,
+    );
+    (slice, work.data)
+  })
+  .await;
+  let mut slices = Vec::new();
+  let mut original_data = Vec::new();
+  for (slice, data) in outputs {
+    slices.push(slice);
+    original_data = data;
   }
+  let keep_stored = slices_need_stored_data(&slices);
+  if !keep_stored {
+    drop(original_data);
+    original_data = Vec::new();
+  }
+  let merged = DecodedChunkBatch::from_slices(tag, slices, keep_stored.then_some(original_data));
+  record_parallel_decoded_chunks(merged.stats.chunks);
+  merged
 }
 
 /// Decodes one [`PendingDecodeBatch`] across all `BulkPool` helpers using per-worker reusable
-/// [`SliceDecoder`]s (`W12-A2b`, R2, R4, R8), falling cleanly through inline [`decode_chunks_batch`]
-/// when `workers == 0` or the batch is below one inline window.
+/// [`SliceDecoder`]s (`W12-A2b`, R2, R4, R8), offloading single large chunks (`> step_copy.bytes`)
+/// to 1 helper when workers are available and falling cleanly through inline
+/// [`decode_chunks_batch`] when `workers == 0` or the batch is small.
 pub(crate) async fn decode_batch_parallel(batch: PendingDecodeBatch) -> DecodedChunkBatch {
   decode_batch_with_workers(batch, crate::bulk_pool::worker_count()).await
 }
@@ -433,13 +534,21 @@ pub(crate) async fn decode_batch_with_workers(
 ) -> DecodedChunkBatch {
   let (live_chunks, live_bytes) = count_live_specs(&batch.specs);
   let slices = choose_decode_slices(workers, live_chunks, live_bytes, batch.max_total_bytes);
+  let live_bytes_u64 = u64::try_from(live_bytes).unwrap_or(u64::MAX);
   if slices <= 1 {
+    if workers >= 1 && live_chunks >= 1 && live_bytes_u64 > batch.step_copy.bytes {
+      return offload_single_decode_batch(batch).await;
+    }
     return decode_chunks_batch(batch);
   }
+  let output_cap = batch.max_total_bytes.min(u64::from(u32::MAX));
+  let reserve_bytes = live_bytes_u64.saturating_add(output_cap);
+  let Ok(_budget) = ParallelBudgetGuard::reserve(reserve_bytes) else {
+    return defer_whole_batch(batch);
+  };
   let tag = batch.tag();
-  let expected_specs = batch.specs.len();
   let Some(work_items) = partition_decode_batch(&batch, slices, live_bytes) else {
-    return decode_chunks_batch(batch);
+    return defer_whole_batch(batch);
   };
   let original_data = batch.data;
   let outputs =
@@ -456,7 +565,14 @@ pub(crate) async fn decode_batch_with_workers(
       },
     )
     .await;
-  let merged = merge_decoded_slices(tag, outputs, expected_specs, original_data);
+  let keep_stored = slices_need_stored_data(&outputs);
+  if !keep_stored {
+    drop(original_data);
+    let merged = DecodedChunkBatch::from_slices(tag, outputs, None);
+    record_parallel_decoded_chunks(merged.stats.chunks);
+    return merged;
+  }
+  let merged = DecodedChunkBatch::from_slices(tag, outputs, Some(original_data));
   record_parallel_decoded_chunks(merged.stats.chunks);
   merged
 }
@@ -470,13 +586,102 @@ struct ZlibWorkItem {
 /// Result returned by one `BulkPool` helper for a parallel RFC 1951 raw-DEFLATE sync slice.
 type ZlibWorkResult = Result<(Vec<u8>, u32, usize), EncodeRefusal>;
 
+/// Measured outcome of one [`ParallelZlibStream::flush_plain`] wave.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZlibFlushReport {
+  /// Wall-clock nanoseconds spent compressing this wave.
+  pub(crate) elapsed_ns: u64,
+  /// Uncompressed input bytes compressed.
+  pub(crate) plain_bytes: u64,
+  /// Compressed wire bytes appended to `out`.
+  pub(crate) wire_bytes: u64,
+  /// `true` strictly when `>= 2` slices compressed in parallel across `BulkPool` (false for inline
+  /// or single-slice offload so single-core timings never poison parallel `Engine::Zlib` stats).
+  pub(crate) used_parallel: bool,
+}
+
+/// Splits an oversized single staged buffer into `slice_bytes` pieces via fallible
+/// `try_reserve_exact` (used only when a single revision exceeds `2 x slice_bytes` or tests fill
+/// `plain_buf_mut` directly).
+fn split_plain_into_work(
+  level: i32,
+  plain: Vec<u8>,
+  workers: usize,
+) -> Result<Vec<ZlibWorkItem>, Failed> {
+  let slices = choose_zlib_slices(workers, plain.len());
+  if slices <= 1 {
+    return Ok(vec![ZlibWorkItem { level, plain }]);
+  }
+  let chunk_size = plain.len().div_ceil(slices).max(1);
+  let mut work = Vec::new();
+  work
+    .try_reserve_exact(slices)
+    .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+  for piece in plain.chunks(chunk_size) {
+    let mut owned = Vec::new();
+    owned
+      .try_reserve_exact(piece.len())
+      .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+    owned.extend_from_slice(piece);
+    work.push(ZlibWorkItem {
+      level,
+      plain: owned,
+    });
+  }
+  Ok(work)
+}
+
+/// Runs one or more owned [`ZlibWorkItem`]s on `BulkPool`, appending raw-DEFLATE sync slices into
+/// `out` via fallible `try_reserve_exact` and folding Adler-32 checksums into `adler`.
+async fn run_zlib_work_on_pool(
+  work: Vec<ZlibWorkItem>,
+  adler: &mut u32,
+  out: &mut Vec<u8>,
+) -> Result<u64, Failed> {
+  let dispatched = u64::try_from(work.len()).unwrap_or(u64::MAX);
+  let outputs =
+    crate::bulk_pool::run_batch_with_state::<ZlibWorkItem, ZlibWorkResult, ZlibSliceCompressor, _>(
+      work,
+      |scratch, item| {
+        let len = item.plain.len();
+        let (compressed, slice_adler) = compress_zlib_sync_slice(scratch, item.level, &item.plain)?;
+        Ok((compressed, slice_adler, len))
+      },
+    )
+    .await;
+  let mut total_compressed = 0_usize;
+  let mut ready = Vec::new();
+  ready
+    .try_reserve_exact(outputs.len())
+    .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+  for result in outputs {
+    let item = result.map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
+    total_compressed = total_compressed.saturating_add(item.0.len());
+    ready.push(item);
+  }
+  out
+    .try_reserve_exact(total_compressed)
+    .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+  for (compressed, slice_adler, slice_len) in ready {
+    out.extend_from_slice(&compressed);
+    *adler = adler32_combine(*adler, slice_adler, slice_len);
+  }
+  Ok(dispatched)
+}
+
 /// Stateful single-stream parallel RFC 1950 zlib encoder owned by `HgExchange` across turns when
-/// `Engine::Zlib` (`level > 0`) is selected on a paced link (zero `Arc`, zero `unsafe`).
+/// `Engine::Zlib` (`level > 0`) is selected on a paced link (zero `Arc`, zero `unsafe`). Stages
+/// plain bytes directly into slice-sized `Vec<u8>`s under [`ParallelBudgetGuard`] so multi-slice
+/// `BulkPool` dispatch moves buffers in O(1) without a Shard-0 copy.
 pub(crate) struct ParallelZlibStream {
   level: i32,
   header_sent: bool,
   adler: u32,
-  plain_buf: Vec<u8>,
+  ready_slices: Vec<Vec<u8>>,
+  active: Vec<u8>,
+  staged_plain: usize,
+  charged_plain: usize,
+  staged_budget: ParallelBudgetGuard,
   inline_scratch: ZlibSliceCompressor,
 }
 
@@ -487,102 +692,195 @@ impl ParallelZlibStream {
       level,
       header_sent: false,
       adler: 1,
-      plain_buf: Vec::new(),
+      ready_slices: Vec::new(),
+      active: Vec::new(),
+      staged_plain: 0,
+      charged_plain: 0,
+      staged_budget: ParallelBudgetGuard::default(),
       inline_scratch: ZlibSliceCompressor::default(),
     }
   }
 
-  /// Mutable staging buffer for accumulating plain bytes before a parallel compression wave.
+  /// Mutable staging buffer for accumulating the current plain slice.
   pub(crate) fn plain_buf_mut(&mut self) -> &mut Vec<u8> {
-    &mut self.plain_buf
+    &mut self.active
   }
 
-  /// Compresses accumulated `plain_buf` into `out` across `BulkPool` (or inline when `workers == 0`
-  /// or small), appending the final empty `BFINAL = 1` block and combined Adler-32 when `done`.
-  /// Returns `(compress_wall_ns, plain_bytes_compressed, wire_bytes_written)`.
+  /// Total staged plain bytes across completed slices and `active`.
+  pub(crate) fn plain_len(&self) -> usize {
+    self.staged_plain.saturating_add(self.active.len())
+  }
+
+  /// Whether zero plain bytes are currently staged.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.plain_len() == 0
+  }
+
+  /// Accounts newly staged bytes in `active` against `ShardBudget` and rotates `active` into
+  /// `ready_slices` once it reaches one parallel zlib slice (`min_parallel_zlib_slice_bytes()`),
+  /// eliminating Shard-0 `piece.to_vec()` copies at flush time.
+  pub(crate) fn commit_staged(&mut self) -> Result<(), Failed> {
+    let total = self.plain_len();
+    let delta = total.saturating_sub(self.charged_plain);
+    if delta > 0 {
+      let delta_u64 = u64::try_from(delta).unwrap_or(u64::MAX);
+      self
+        .staged_budget
+        .grow(delta_u64)
+        .map_err(|()| Failed(Status::SERVICE_UNAVAILABLE))?;
+      self.charged_plain = total;
+    }
+    if self.active.len() >= min_parallel_zlib_slice_bytes() {
+      let piece = core::mem::take(&mut self.active);
+      self.staged_plain = self.staged_plain.saturating_add(piece.len());
+      self.ready_slices.push(piece);
+    }
+    Ok(())
+  }
+
+  /// Compresses accumulated plain slices into `out` across `BulkPool` (offloading single large
+  /// slices `>= RFC1950_ZLIB_WINDOW_BYTES` to 1 worker when helpers exist, and compressing inline
+  /// only for tiny EOF tails or `workers == 0`), appending the final empty `BFINAL = 1` block and
+  /// combined Adler-32 when `done`. Releases staged `ShardBudget` and shrinks high-water capacity.
   pub(crate) async fn flush_plain(
     &mut self,
     done: bool,
     out: &mut Vec<u8>,
-  ) -> Result<(u64, u64, u64), Failed> {
+  ) -> Result<ZlibFlushReport, Failed> {
     let started = slates_rt::futures::now_ns();
     let before_out = out.len();
+    let total_plain = self.plain_len();
+    let workers = crate::bulk_pool::worker_count();
+    let uncharged_plain =
+      u64::try_from(total_plain.saturating_sub(self.charged_plain)).unwrap_or(u64::MAX);
+    let extra_slices = u64::try_from(
+      self
+        .ready_slices
+        .len()
+        .saturating_add(1)
+        .max(workers.max(1)),
+    )
+    .unwrap_or(u64::MAX);
+    let per_slice_sync = u64::try_from(ZLIB_FINAL_BLOCK.len()).unwrap_or(0);
+    let output_est =
+      slates_hg::compression::bound(Engine::Zlib, u64::try_from(total_plain).unwrap_or(u64::MAX))
+        .saturating_add(extra_slices.saturating_mul(per_slice_sync))
+        .saturating_add(
+          u64::try_from(ZLIB_HEADER_BYTES.saturating_add(ZLIB_ADLER32_BYTES)).unwrap_or(0),
+        );
+    let need_extra = uncharged_plain.saturating_add(output_est);
+    let _flush_budget =
+      ParallelBudgetGuard::reserve(need_extra).map_err(|()| Failed(Status::SERVICE_UNAVAILABLE))?;
     if !self.header_sent {
       let header =
         zlib_stream_header(self.level).map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
+      out
+        .try_reserve_exact(header.len())
+        .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
       out.extend_from_slice(&header);
       self.header_sent = true;
     }
-    let plain = core::mem::take(&mut self.plain_buf);
-    let plain_len = u64::try_from(plain.len()).unwrap_or(u64::MAX);
-    if !plain.is_empty() {
-      self.compress_plain_into(&plain, out).await?;
-    }
-    let mut recycled = plain;
-    recycled.clear();
-    self.plain_buf = recycled;
+    let work = self.take_work_items(workers)?;
+    let used_parallel = if !work.is_empty() {
+      self
+        .compress_work_into(work, total_plain, workers, done, out)
+        .await?
+    } else {
+      false
+    };
+    self.staged_plain = 0;
+    self.charged_plain = 0;
+    self.active = Vec::new();
+    self.staged_budget.release_all();
     if done {
+      let trailer_len = ZLIB_FINAL_BLOCK.len().saturating_add(ZLIB_ADLER32_BYTES);
+      out
+        .try_reserve_exact(trailer_len)
+        .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
       out.extend_from_slice(&ZLIB_FINAL_BLOCK);
       out.extend_from_slice(&self.adler.to_be_bytes());
     }
-    let elapsed = slates_rt::futures::now_ns().saturating_sub(started);
-    let wire_delta = u64::try_from(out.len().saturating_sub(before_out)).unwrap_or(u64::MAX);
-    Ok((elapsed, plain_len, wire_delta))
+    let elapsed_ns = slates_rt::futures::now_ns().saturating_sub(started);
+    let wire_bytes = u64::try_from(out.len().saturating_sub(before_out)).unwrap_or(u64::MAX);
+    Ok(ZlibFlushReport {
+      elapsed_ns,
+      plain_bytes: u64::try_from(total_plain).unwrap_or(u64::MAX),
+      wire_bytes,
+      used_parallel,
+    })
   }
 
-  /// Compresses non-empty `plain` into `out` as one or more byte-aligned raw-DEFLATE sync slices
-  /// and folds every slice's Adler-32 into `self.adler`.
-  async fn compress_plain_into(&mut self, plain: &[u8], out: &mut Vec<u8>) -> Result<(), Failed> {
-    let workers = crate::bulk_pool::worker_count();
-    let slices = choose_zlib_slices(workers, plain.len());
-    if slices <= 1 {
+  /// Drains `ready_slices` + `active` into owned [`ZlibWorkItem`]s in O(1) per staged slice,
+  /// splitting only when a single contiguous buffer exceeds `2 x min_parallel_zlib_slice_bytes()`.
+  fn take_work_items(&mut self, workers: usize) -> Result<Vec<ZlibWorkItem>, Failed> {
+    let mut slices = core::mem::take(&mut self.ready_slices);
+    let tail = core::mem::take(&mut self.active);
+    if !tail.is_empty() {
+      slices.push(tail);
+    }
+    if slices.is_empty() {
+      return Ok(Vec::new());
+    }
+    if slices.len() == 1
+      && let Some(only) = slices.pop()
+    {
+      return split_plain_into_work(self.level, only, workers);
+    }
+    let mut work = Vec::new();
+    work
+      .try_reserve_exact(slices.len())
+      .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
+    for plain in slices {
+      if !plain.is_empty() {
+        work.push(ZlibWorkItem {
+          level: self.level,
+          plain,
+        });
+      }
+    }
+    Ok(work)
+  }
+
+  /// Compresses non-empty `work` items into `out`, returning `true` strictly when `>= 2` slices
+  /// executed in parallel on `BulkPool`.
+  async fn compress_work_into(
+    &mut self,
+    mut work: Vec<ZlibWorkItem>,
+    total_plain: usize,
+    workers: usize,
+    done: bool,
+    out: &mut Vec<u8>,
+  ) -> Result<bool, Failed> {
+    if work.len() >= MIN_PARALLEL_SLICES && workers >= MIN_PARALLEL_SLICES {
+      let dispatched = run_zlib_work_on_pool(work, &mut self.adler, out).await?;
+      record_parallel_zlib_frames(dispatched);
+      return Ok(true);
+    }
+    if workers >= 1 && (!done || total_plain >= RFC1950_ZLIB_WINDOW_BYTES) {
+      let _ = run_zlib_work_on_pool(work, &mut self.adler, out).await?;
+      return Ok(false);
+    }
+    for item in work.drain(..) {
       let (compressed, slice_adler) =
-        compress_zlib_sync_slice(&mut self.inline_scratch, self.level, plain)
+        compress_zlib_sync_slice(&mut self.inline_scratch, item.level, &item.plain)
           .map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
+      out
+        .try_reserve_exact(compressed.len())
+        .map_err(|_| Failed(Status::SERVICE_UNAVAILABLE))?;
       out.extend_from_slice(&compressed);
-      self.adler = adler32_combine(self.adler, slice_adler, plain.len());
-      return Ok(());
+      self.adler = adler32_combine(self.adler, slice_adler, item.plain.len());
     }
-    let chunk_size = plain.len().div_ceil(slices).max(1);
-    let mut work = Vec::with_capacity(slices);
-    for piece in plain.chunks(chunk_size) {
-      work.push(ZlibWorkItem {
-        level: self.level,
-        plain: piece.to_vec(),
-      });
-    }
-    let dispatched = u64::try_from(work.len()).unwrap_or(u64::MAX);
-    let outputs = crate::bulk_pool::run_batch_with_state::<
-      ZlibWorkItem,
-      ZlibWorkResult,
-      ZlibSliceCompressor,
-      _,
-    >(work, |scratch, item| {
-      let len = item.plain.len();
-      let (compressed, slice_adler) = compress_zlib_sync_slice(scratch, item.level, &item.plain)?;
-      Ok((compressed, slice_adler, len))
-    })
-    .await;
-    for result in outputs {
-      let (compressed, slice_adler, slice_len) =
-        result.map_err(|_| Failed(Status::INTERNAL_SERVER_ERROR))?;
-      out.extend_from_slice(&compressed);
-      self.adler = adler32_combine(self.adler, slice_adler, slice_len);
-    }
-    record_parallel_zlib_frames(dispatched);
-    Ok(())
+    Ok(false)
   }
 }
 
 /// Decides how many parallel raw-DEFLATE sync slices to split `plain_len` bytes across (`1` when
-/// `workers <= 1` or smaller than `2 x MIN_PARALLEL_ZLIB_SLICE_BYTES`).
+/// `workers <= 1` or smaller than `2 x min_parallel_zlib_slice_bytes()`).
 fn choose_zlib_slices(workers: usize, plain_len: usize) -> usize {
-  if workers <= 1 || plain_len < MIN_PARALLEL_ZLIB_SLICE_BYTES.saturating_mul(2) {
+  let min_slice = min_parallel_zlib_slice_bytes();
+  if workers <= 1 || plain_len < min_slice.saturating_mul(MIN_PARALLEL_SLICES) {
     return 1;
   }
-  let by_size = plain_len
-    .checked_div(MIN_PARALLEL_ZLIB_SLICE_BYTES)
-    .unwrap_or(1)
-    .max(1);
+  let by_size = plain_len.checked_div(min_slice).unwrap_or(1).max(1);
   workers.min(by_size)
 }

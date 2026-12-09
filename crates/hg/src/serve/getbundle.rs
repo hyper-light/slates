@@ -1874,6 +1874,8 @@ fn check_decoded_len(len: usize, most: u64) -> Result<(), Refusal> {
 struct ChunkDecoder {
   /// Reused zstd decompression context across chunks.
   zstd: crate::compression::ZstdDecoder,
+  /// Owned reusable zlib inflater for off-shard `SliceDecoder` calls (never touches TLS).
+  zlib: crate::compression::ZlibDecoder,
   /// Reused output buffer for compressed chunks, trimmed to `scratch_retain_cap` after huge chunks.
   scratch: Vec<u8>,
   /// Non-vacuity count of compressed chunks decoded into an already-allocated `scratch`.
@@ -2048,9 +2050,10 @@ impl ChunkDecoder {
     let held = crate::compression::decoder_held(crate::compression::Engine::Zlib, stored)
       .map_err(|_| crate::revlog_chunk::DecodeRefused::Corrupt)?;
     let mut admission = Admission::new(most.saturating_add(held));
-    let reused_scratch =
-      crate::compression::inflate_zlib_reused(stored, &mut admission, &mut self.scratch)
-        .map_err(|err| map_decode_stream_refusal(err, most))?;
+    let reused_scratch = self
+      .zlib
+      .inflate_into(stored, &mut admission, &mut self.scratch)
+      .map_err(|err| map_decode_stream_refusal(err, most))?;
     check_decoded_len_local(self.scratch.len(), most)?;
     Ok((self.scratch.as_slice(), false, reused_scratch))
   }
@@ -2220,16 +2223,17 @@ impl PendingDecodeBatch {
   }
 }
 
-/// Flat contiguous decoded chunk bytes and per-item outcomes produced by [`decode_chunks_batch`]
-/// (or merged from parallel [`decode_chunks_slice`] calls) and delivered via
-/// [`Answering::give_decoded_batch`].
+/// Decoded chunk bytes and per-item outcomes produced by [`decode_chunks_batch`] or parallel
+/// [`decode_chunks_slice`] calls and delivered via [`Answering::give_decoded_batch`].
+///
+/// Stores worker [`DecodedChunksSlice`] buffers directly without re-copying decoded plain bytes or
+/// outcome vectors on the owning shard thread (eliminating both 2x transient plain RAM and
+/// multi-MiB Shard-0 copies; R4, R9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedChunkBatch {
   tag: DecodeBatchTag,
-  /// Contiguous decoded plain bytes across all `Ready` chunks.
-  pub data: Vec<u8>,
-  /// Per-chunk outcome (`Ready`, `Deferred`, or `Refused`).
-  pub results: Vec<DecodedOutcome>,
+  /// Ordered worker slice outputs (1 entry for serial decode, up to `workers` for parallel).
+  slices: Vec<DecodedChunksSlice>,
   /// Aggregated decompression telemetry to fold into shard counters on delivery.
   pub stats: DecodedBatchStats,
   /// Original flat stored bytes preserved whenever any chunk is `Deferred` (or `PastAdmission`)
@@ -2239,7 +2243,7 @@ pub struct DecodedChunkBatch {
 }
 
 impl DecodedChunkBatch {
-  /// Builds a [`DecodedChunkBatch`] tagged for `tag` from merged parallel sub-batches.
+  /// Builds a [`DecodedChunkBatch`] tagged for `tag` from a single flat decoded slice.
   pub fn from_parts(
     tag: DecodeBatchTag,
     data: Vec<u8>,
@@ -2249,17 +2253,86 @@ impl DecodedChunkBatch {
   ) -> Self {
     Self {
       tag,
-      data,
-      results,
+      slices: vec![DecodedChunksSlice {
+        data,
+        results,
+        stats,
+      }],
       stats,
       stored_data,
     }
+  }
+
+  /// Builds a [`DecodedChunkBatch`] tagged for `tag` directly from ordered parallel
+  /// [`DecodedChunksSlice`] outputs with zero plain-byte or outcome-vector re-copy.
+  pub fn from_slices(
+    tag: DecodeBatchTag,
+    slices: Vec<DecodedChunksSlice>,
+    stored_data: Option<Vec<u8>>,
+  ) -> Self {
+    let mut stats = DecodedBatchStats::default();
+    for slice in &slices {
+      stats.merge(slice.stats);
+    }
+    Self {
+      tag,
+      slices,
+      stats,
+      stored_data,
+    }
+  }
+
+  /// Total number of per-spec outcomes across all slices.
+  pub fn results_len(&self) -> usize {
+    self
+      .slices
+      .iter()
+      .fold(0_usize, |acc, s| acc.saturating_add(s.results.len()))
+  }
+
+  /// Total decoded plain bytes across all slices.
+  pub fn plain_bytes_len(&self) -> usize {
+    self
+      .slices
+      .iter()
+      .fold(0_usize, |acc, s| acc.saturating_add(s.data.len()))
+  }
+
+  /// Resolves `(slice, local_index)` for flat item `index` across `self.slices`.
+  fn locate(&self, index: usize) -> Option<(&DecodedChunksSlice, usize)> {
+    let mut rem = index;
+    for slice in &self.slices {
+      if rem < slice.results.len() {
+        return Some((slice, rem));
+      }
+      rem = rem.saturating_sub(slice.results.len());
+    }
+    None
+  }
+
+  /// Returns the [`DecodedOutcome`] for item `index`.
+  pub fn outcome(&self, index: usize) -> Option<&DecodedOutcome> {
+    let (slice, local) = self.locate(index)?;
+    slice.results.get(local)
+  }
+
+  /// Borrows the decoded plain bytes for item `index` at `range` inside its owning slice.
+  pub fn plain_slice(&self, index: usize, range: core::ops::Range<u32>) -> Option<&[u8]> {
+    let (slice, _) = self.locate(index)?;
+    let start = usize::try_from(range.start).ok()?;
+    let end = usize::try_from(range.end).ok()?;
+    slice.data.get(start..end)
+  }
+
+  /// Iterates over every [`DecodedOutcome`] in exact input order across all slices.
+  pub fn outcomes(&self) -> impl Iterator<Item = &DecodedOutcome> {
+    self.slices.iter().flat_map(|slice| slice.results.iter())
   }
 }
 
 /// Decoded output of [`decode_chunks_slice`]: one contiguous plain buffer, per-spec outcome
 /// (`Ready`, `Deferred`, or `Refused`), and aggregated decode telemetry.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedChunksSlice {
   /// Contiguous decoded plain bytes referenced by every [`DecodedOutcome::Ready`] entry.
   pub data: Vec<u8>,
@@ -2314,7 +2387,7 @@ pub fn decode_chunks_slice_with(
   let mut stats = DecodedBatchStats::default();
   let mut deferred_tail = false;
   for spec in specs {
-    let outcome = if spec.start == spec.end && !spec.is_chunk {
+    let outcome = if spec.start == 0 && spec.end == 0 && !spec.is_chunk {
       DecodedOutcome::Ready(0..0)
     } else if deferred_tail {
       DecodedOutcome::Deferred
@@ -2436,13 +2509,7 @@ pub fn decode_chunks_batch(batch: PendingDecodeBatch) -> DecodedChunkBatch {
         | DecodedOutcome::Refused(crate::revlog_chunk::DecodeRefused::PastAdmission(_))
     )
   });
-  DecodedChunkBatch {
-    tag: batch.tag,
-    data: slice.data,
-    results: slice.results,
-    stats: slice.stats,
-    stored_data: keep_stored.then_some(batch.data),
-  }
+  DecodedChunkBatch::from_slices(batch.tag, vec![slice], keep_stored.then_some(batch.data))
 }
 
 /// Folds [`DecodedBatchStats`] from an off-shard or batch decode into shard TLS counters.
@@ -3093,21 +3160,46 @@ enum FileWhole {
   #[default]
   Idle,
   /// Resolving the front file revision's true BLAKE3 [`crate::render::StoredRevision`] via
-  /// `Want::Rows` before asking `Want::Texts` when `file_locator_mode` held a synthetic key.
-  FetchingRow,
+  /// `Want::Rows` while preserving its synthetic `sent_key` (`file_locator_key`) so `files.sent`
+  /// and `file_last` stay in locator key space without cascading fallbacks.
+  FetchingRow {
+    /// Synthetic locator key to record in `files.sent` / `file_last` once emitted.
+    sent_key: [u8; 32],
+  },
+  /// True BLAKE3 `text_id` resolved for `Want::Texts` without mutating `front.row` or pairing
+  /// `real_row.place` with stale `front.chunk`.
+  Resolved {
+    /// True BLAKE3 text id to request via `Want::Texts`.
+    text_id: [u8; 32],
+    /// Key to record in `files.sent` / `file_last` once emitted.
+    sent_key: [u8; 32],
+  },
   /// Asked `Want::Texts` bounded by `most`, waiting for `Given::Texts` or `Given::TextsPast`.
   Asking {
     /// Byte bound sent in `Want::Texts`.
     most: u64,
+    /// True BLAKE3 text id requested (retained for retry on `Given::TextsPast`).
+    text_id: [u8; 32],
+    /// Key to record in `files.sent` / `file_last` once emitted.
+    sent_key: [u8; 32],
   },
   /// Store replied `Given::TextsPast` at `left`; refused while `room.left() <= left`, retried when
   /// a later turn supplies `room.left() > left`.
   Past {
     /// Byte bound the store reported exceeded.
     left: u64,
+    /// True BLAKE3 text id to retry once `room.left() > left`.
+    text_id: [u8; 32],
+    /// Key to record in `files.sent` / `file_last` once emitted.
+    sent_key: [u8; 32],
   },
-  /// Rebuilt whole text returned by the store, ready to emit atomically.
-  Ready(Vec<u8>),
+  /// Rebuilt whole text returned by the store, ready to emit atomically under `sent_key`.
+  Ready {
+    /// Full reconstructed file revision bytes.
+    text: Vec<u8>,
+    /// Key to record in `files.sent` / `file_last` once emitted.
+    sent_key: [u8; 32],
+  },
 }
 
 /// A changegroup made a unit at a time from what the store holds (A-745; 7.2's `cgpacker` with its
@@ -3328,10 +3420,14 @@ enum ChunkBatchPayload {
   StoredVecs(Vec<Vec<u8>>),
   Decoded(DecodedChunkBatch),
   /// Partially decoded batch: `Ready`/`Refused` items resolve from `decoded`, while `Deferred`
-  /// (and larger-admission retried `PastAdmission`) items resolve from `stored`.
+  /// (and larger-admission retried `PastAdmission`) items resolve from `stored`. When `exhausted`
+  /// holds (last decode wave made zero `Ready` progress or completed fewer items than deferred),
+  /// remaining deferred chunks fall straight to paced inline decode (eliminating O(N^2) parallel
+  /// re-dispatch).
   Partial {
     decoded: DecodedChunkBatch,
     stored: crate::render::FlatChunks,
+    exhausted: bool,
   },
   /// Batch moved out via [`Files::take_decode_batch`] awaiting a matching [`DecodedChunkBatch`] of
   /// exactly `ranges.len()` entries; keeps `ranges` so deferred tails reconstruct [`FlatChunks`]
@@ -3662,7 +3758,9 @@ impl<V> Files<V> {
       .iter()
       .position(|batch| match &batch.payload {
         ChunkBatchPayload::Stored(_) => true,
-        ChunkBatchPayload::Partial { .. } => has_live_stored_without_decoded(&self.ahead, batch.id),
+        ChunkBatchPayload::Partial { exhausted, .. } => {
+          !*exhausted && has_live_stored_without_decoded(&self.ahead, batch.id)
+        }
         _ => false,
       })
   }
@@ -3712,19 +3810,25 @@ impl<V> Files<V> {
       self.unkept = true;
       return;
     };
-    if decoded.results.len() != ranges.len() {
+    if decoded.results_len() != ranges.len() {
       self.unkept = true;
       return;
     }
     let stored_data = decoded.stored_data.take();
-    let Some(opt_stored) = reconstruct_stored_flat(stored_data, ranges, &decoded.results) else {
+    let Some(opt_stored) = reconstruct_stored_flat(stored_data, ranges, &decoded) else {
       self.unkept = true;
       return;
     };
+    let (ready_count, deferred_count) = count_ready_and_deferred(&decoded);
+    let exhausted = ready_count == 0 || ready_count < deferred_count;
     fold_decoded_batch_stats(decoded.stats);
-    update_ahead_after_decode(&mut self.ahead, batch_id, &decoded.results);
+    update_ahead_after_decode(&mut self.ahead, batch_id, &decoded);
     batch.payload = match opt_stored {
-      Some(stored) => ChunkBatchPayload::Partial { decoded, stored },
+      Some(stored) => ChunkBatchPayload::Partial {
+        decoded,
+        stored,
+        exhausted,
+      },
       None => ChunkBatchPayload::Decoded(decoded),
     };
   }
@@ -3761,19 +3865,38 @@ fn take_flat_for_in_flight(payload: &mut ChunkBatchPayload) -> Option<crate::ren
   }
 }
 
+/// Counts non-empty `Ready` outcomes and `Deferred` outcomes in `decoded` to detect zero-progress
+/// or high-expansion batches that should fall back to paced inline decode.
+fn count_ready_and_deferred(decoded: &DecodedChunkBatch) -> (usize, usize) {
+  let mut ready = 0_usize;
+  let mut deferred = 0_usize;
+  for outcome in decoded.outcomes() {
+    match outcome {
+      DecodedOutcome::Ready(range) if range.start < range.end => {
+        ready = ready.saturating_add(1);
+      }
+      DecodedOutcome::Deferred => {
+        deferred = deferred.saturating_add(1);
+      }
+      _ => {}
+    }
+  }
+  (ready, deferred)
+}
+
 /// Validates and reconstructs [`crate::render::FlatChunks`] from returned `stored_data` and
 /// `ranges`; returns `None` if any [`DecodedOutcome::Deferred`] item lacks valid stored bounds.
 fn reconstruct_stored_flat(
   stored_data: Option<Vec<u8>>,
   ranges: &mut Vec<core::ops::Range<u32>>,
-  results: &[DecodedOutcome],
+  decoded: &DecodedChunkBatch,
 ) -> Option<Option<crate::render::FlatChunks>> {
-  let needs_stored = results
-    .iter()
+  let needs_stored = decoded
+    .outcomes()
     .any(|outcome| matches!(outcome, DecodedOutcome::Deferred));
   let valid = stored_data
     .as_deref()
-    .is_some_and(|bytes| stored_ranges_valid(bytes, ranges, results));
+    .is_some_and(|bytes| stored_ranges_valid(bytes, ranges, decoded));
   if needs_stored && !valid {
     return None;
   }
@@ -3790,17 +3913,21 @@ fn reconstruct_stored_flat(
 fn stored_ranges_valid(
   data: &[u8],
   ranges: &[core::ops::Range<u32>],
-  results: &[DecodedOutcome],
+  decoded: &DecodedChunkBatch,
 ) -> bool {
-  ranges.iter().zip(results).all(|(range, outcome)| {
-    let uses_stored = matches!(
-      outcome,
-      DecodedOutcome::Deferred
-        | DecodedOutcome::Refused(crate::revlog_chunk::DecodeRefused::PastAdmission(_))
-    );
-    !uses_stored
-      || (range.start <= range.end && usize::try_from(range.end).is_ok_and(|end| end <= data.len()))
-  })
+  ranges
+    .iter()
+    .zip(decoded.outcomes())
+    .all(|(range, outcome)| {
+      let uses_stored = matches!(
+        outcome,
+        DecodedOutcome::Deferred
+          | DecodedOutcome::Refused(crate::revlog_chunk::DecodeRefused::PastAdmission(_))
+      );
+      !uses_stored
+        || (range.start <= range.end
+          && usize::try_from(range.end).is_ok_and(|end| end <= data.len()))
+    })
 }
 
 /// Transitions completed `ChunkRef::Stored` entries in `ahead` to `ChunkRef::Decoded`, leaving
@@ -3808,7 +3935,7 @@ fn stored_ranges_valid(
 fn update_ahead_after_decode(
   ahead: &mut std::collections::VecDeque<Ahead>,
   batch_id: u64,
-  results: &[DecodedOutcome],
+  decoded: &DecodedChunkBatch,
 ) {
   for entry in ahead {
     if let ChunkRef::Stored {
@@ -3816,7 +3943,7 @@ fn update_ahead_after_decode(
       index,
     } = entry.chunk
       && id == batch_id
-      && !matches!(results.get(index), Some(DecodedOutcome::Deferred))
+      && !matches!(decoded.outcome(index), Some(DecodedOutcome::Deferred))
     {
       entry.chunk = ChunkRef::Decoded { batch_id, index };
     }
@@ -3882,12 +4009,10 @@ fn front_decoded_in<'a>(
   stored: Option<&'a crate::render::FlatChunks>,
   index: usize,
 ) -> Option<FrontChunk<'a>> {
-  match decoded.results.get(index)? {
-    DecodedOutcome::Ready(range) => {
-      let start = usize::try_from(range.start).ok()?;
-      let end = usize::try_from(range.end).ok()?;
-      Some(FrontChunk::Decoded(Ok(decoded.data.get(start..end)?)))
-    }
+  match decoded.outcome(index)? {
+    DecodedOutcome::Ready(range) => Some(FrontChunk::Decoded(Ok(
+      decoded.plain_slice(index, range.clone())?,
+    ))),
     DecodedOutcome::Deferred => Some(FrontChunk::Stored(stored?.get(index)?)),
     DecodedOutcome::Refused(crate::revlog_chunk::DecodeRefused::PastAdmission(past)) => {
       match stored.and_then(|flat| flat.get(index)) {
@@ -3930,9 +4055,9 @@ fn front_chunk_in<'a>(
       let batch = chunk_batches.iter().find(|b| b.id == batch_id)?;
       match &batch.payload {
         ChunkBatchPayload::Decoded(decoded) => front_decoded_in(decoded, None, index),
-        ChunkBatchPayload::Partial { decoded, stored } => {
-          front_decoded_in(decoded, Some(stored), index)
-        }
+        ChunkBatchPayload::Partial {
+          decoded, stored, ..
+        } => front_decoded_in(decoded, Some(stored), index),
         _ => None,
       }
     }
@@ -4068,30 +4193,10 @@ fn manifest_from_delta(base_manifest: Node, delta_bytes: &[u8]) -> Option<Node> 
   pushkey::hex_node(out.get(..NODE_LEN * 2)?).ok().flatten()
 }
 
-/// Derived: cap queued [`Ahead`] metadata structs at 1/4 of the turn room so fetched compressed
-/// chunk bytes and decoded plain output keep 3/4 of room (R3).
-const AHEAD_ROOM_SHARE_DIVISOR: u64 = 4;
-
 /// Derived: double-buffer compressed chunk locators ahead (`2x chunk_batch_cap`: current batch
 /// plus 1-deep `ChunkPrefetch` successor) so `StoreOwner` reads overlap `BulkPool` decode and TCP
 /// writes (R3).
 const AHEAD_PREFETCH_DEPTH: u64 = 2;
-
-/// Derived row-scan batch cap for sequential `b'S'` locator scans when pipelined `chunk_batch_cap`
-/// is active: allows enough `Ahead` rows to cover `2x chunk_batch_cap` while capping metadata memory
-/// to `room / AHEAD_ROOM_SHARE_DIVISOR` (floored at `batch_row_limit`).
-fn locator_row_limit(store: &impl Store, room: u64, chunk_batch_cap: Option<u64>) -> usize {
-  let default_rows = batch_row_limit::<Ahead>(store, room);
-  if chunk_batch_cap.is_none() {
-    return default_rows;
-  }
-  let item = to_u64(core::mem::size_of::<Ahead>()).max(1);
-  let meta_budget = room.checked_div(AHEAD_ROOM_SHARE_DIVISOR).unwrap_or(0);
-  let by_meta = meta_budget.checked_div(item).unwrap_or(0);
-  usize::try_from(by_meta)
-    .unwrap_or(usize::MAX)
-    .max(default_rows)
-}
 
 /// Format: 32-byte BLAKE3-width key matching `StoredRevision::key` for in-walk delta-base maps.
 const LOCATOR_KEY_BYTES: usize = 32;
@@ -4154,18 +4259,19 @@ fn resolve_payload_cached(
   Some(id)
 }
 
-/// Advances sequential `b'S'` iterator `scan` from `*cursor` up to revision `want`.
+/// Advances key-validated sequential `b'S'` iterator `scan` up to revision `want`, returning
+/// `None` immediately on any gap (`row_rev > want`) or malformed row key.
 fn advance_sized_locator_scan(
-  scan: &mut impl Iterator<Item = Option<crate::index::SizedEntry>>,
-  cursor: &mut u32,
+  scan: &mut impl Iterator<Item = Option<(u32, crate::index::SizedEntry)>>,
   want: u32,
 ) -> Option<crate::index::SizedEntry> {
-  while *cursor <= want {
-    let entry = scan.next()??;
-    let rev = *cursor;
-    *cursor = cursor.checked_add(1)?;
-    if rev == want {
+  for item in scan.by_ref() {
+    let (row_rev, entry) = item?;
+    if row_rev == want {
       return Some(entry);
+    }
+    if row_rev > want {
+      return None;
     }
   }
   None
@@ -4184,7 +4290,6 @@ fn resolve_log_locators(
   };
   let start = u32::try_from(first).ok()?;
   let mut scan = index.sized_entries_from_number(content, log_number, start)?;
-  let mut cursor = start;
   let mut out = Vec::with_capacity(positions.len());
   let mut prev: Option<u32> = None;
   for &pos in positions {
@@ -4193,7 +4298,7 @@ fn resolve_log_locators(
       return None;
     }
     prev = Some(want);
-    let locator = advance_sized_locator_scan(&mut scan, &mut cursor, want)?.locator?;
+    let locator = advance_sized_locator_scan(&mut scan, want)?.locator?;
     let payload = resolve_payload_cached(index, content, payload_cache, locator.payload_idx)?;
     out.push((
       crate::render::StoredPlace {
@@ -4626,7 +4731,7 @@ impl Walk {
       self.manifests.give_chunks_flat(chunks);
     } else if !matches!(
       self.file_whole,
-      FileWhole::Asking { .. } | FileWhole::FetchingRow
+      FileWhole::Asking { .. } | FileWhole::FetchingRow { .. }
     ) {
       self.files.want = None;
       self.files.give_chunks_flat(chunks);
@@ -4639,27 +4744,41 @@ impl Walk {
   /// `FetchingRow` replies cleanly without poisoning `Files` row/chunk state.
   fn give_files(&mut self, given: Given) {
     match self.file_whole {
-      FileWhole::Asking { most } => self.give_file_whole_texts(most, given),
-      FileWhole::FetchingRow => self.give_file_fallback_row(given),
+      FileWhole::Asking {
+        most,
+        text_id,
+        sent_key,
+      } => self.give_file_whole_texts((most, text_id, sent_key), given),
+      FileWhole::FetchingRow { sent_key } => self.give_file_fallback_row(sent_key, given),
       _ => self.files.give(given),
     }
   }
 
   /// Applies the store's `Want::Texts` reply for an active [`FileWhole::Asking`] fallback.
-  fn give_file_whole_texts(&mut self, most: u64, given: Given) {
+  fn give_file_whole_texts(
+    &mut self,
+    (most, text_id, sent_key): (u64, [u8; 32], [u8; 32]),
+    given: Given,
+  ) {
     self.files.want = None;
     match given {
       Given::Texts(texts) => {
         let mut iter = texts.into_iter();
         match (iter.next(), iter.next()) {
-          (Some(text), None) => self.file_whole = FileWhole::Ready(text),
+          (Some(text), None) => self.file_whole = FileWhole::Ready { text, sent_key },
           _ => {
             self.file_whole = FileWhole::Idle;
             self.files.unkept = true;
           }
         }
       }
-      Given::TextsPast => self.file_whole = FileWhole::Past { left: most },
+      Given::TextsPast => {
+        self.file_whole = FileWhole::Past {
+          left: most,
+          text_id,
+          sent_key,
+        };
+      }
       Given::Rows(_) | Given::Chunks(_) => {
         self.file_whole = FileWhole::Idle;
         self.files.unkept = true;
@@ -4667,21 +4786,23 @@ impl Walk {
     }
   }
 
-  /// Applies the store's single-row `Want::Rows` reply resolving a true BLAKE3 `StoredRevision`
-  /// for a file revision that fell back while in `file_locator_mode`.
-  fn give_file_fallback_row(&mut self, given: Given) {
+  /// Applies the store's single-row `Want::Rows` reply resolving a true BLAKE3 `text_id` for a
+  /// file revision that fell back while in `file_locator_mode`, preserving `sent_key` and leaving
+  /// `front.row` / `front.chunk` untouched.
+  fn give_file_fallback_row(&mut self, sent_key: [u8; 32], given: Given) {
     self.files.want = None;
-    self.file_whole = FileWhole::Idle;
     if let Given::Rows(mut rows) = given
       && rows.len() == 1
       && let Some(mut log) = rows.pop()
       && log.len() == 1
       && let Some(Some(real_row)) = log.pop()
-      && let Some(front) = self.files.ahead.front_mut()
     {
-      front.row = Some(real_row);
-      front.locator_key = false;
+      self.file_whole = FileWhole::Resolved {
+        text_id: real_row.text,
+        sent_key,
+      };
     } else {
+      self.file_whole = FileWhole::Idle;
       self.files.unkept = true;
     }
   }
@@ -5180,9 +5301,9 @@ impl Walk {
     Ok(())
   }
 
-  /// Resolves ascending missing changelog entries starting at `from` straight from sequential
-  /// `HgIndex` `b'S'` locators up to `target_bytes` compressed bytes; returns `false` to fall back
-  /// to `Want::Rows`.
+  /// Resolves ascending missing changelog entries starting at `from` incrementally from sequential
+  /// `HgIndex` `b'S'` locators, stopping as soon as `queued_bytes >= target_bytes` or `limit` rows
+  /// are resolved; returns `false` to fall back to `Want::Rows`.
   fn try_fill_changelog_locators(
     &mut self,
     store: &impl Store,
@@ -5197,49 +5318,68 @@ impl Walk {
     let Some(log_number) = index.log_number(content, crate::index::Log::Changelog) else {
       return false;
     };
-    let mut items = Vec::new();
-    let mut positions = Vec::new();
-    for entry in self.changelog_scan.iter() {
+    let Some(first_rev) = self
+      .changelog_scan
+      .iter()
+      .find(|entry| entry.rev >= from && self.missing.contains(entry.rev))
+      .map(|entry| entry.rev)
+    else {
+      return false;
+    };
+    let Some(mut scan) = index.sized_entries_from_number(content, log_number, first_rev) else {
+      return false;
+    };
+    let mut paired = Vec::new();
+    let mut queued_bytes = 0_u64;
+    let mut prev_rev: Option<u32> = None;
+    for entry in &self.changelog_scan {
       if entry.rev < from || !self.missing.contains(entry.rev) {
         continue;
       }
-      if entry.flags != 0 {
+      if entry.flags != 0 || prev_rev.is_some_and(|last| entry.rev <= last) {
         return false;
       }
-      items.push(AskedItem {
-        position: u64::from(entry.rev),
-        node: entry.node,
-        meta: None,
-      });
-      positions.push(u64::from(entry.rev));
-      if items.len() >= limit {
-        break;
-      }
-    }
-    if items.is_empty() {
-      return false;
-    }
-    let Some(locators) = resolve_log_locators(
-      (index, content),
-      &mut self.payload_cache,
-      log_number,
-      &positions,
-    ) else {
-      return false;
-    };
-    let mut paired = Vec::with_capacity(items.len());
-    let mut queued_bytes = 0_u64;
-    for (item, (place, base_rev)) in items.into_iter().zip(locators) {
-      if !paired.is_empty() && queued_bytes.saturating_add(place.len) > target_bytes {
-        break;
-      }
-      queued_bytes = queued_bytes.saturating_add(place.len);
-      let row = crate::render::StoredRevision {
-        text: changelog_locator_key(item.position),
-        base: (base_rev != crate::index::NONE).then(|| changelog_locator_key(u64::from(base_rev))),
-        place,
+      prev_rev = Some(entry.rev);
+      let Some(locator) = advance_sized_locator_scan(&mut scan, entry.rev).and_then(|e| e.locator)
+      else {
+        return false;
       };
-      paired.push((item, row));
+      let place_len = u64::from(locator.place_len);
+      if !paired.is_empty() && queued_bytes.saturating_add(place_len) > target_bytes {
+        break;
+      }
+      let Some(payload) =
+        resolve_payload_cached(index, content, &mut self.payload_cache, locator.payload_idx)
+      else {
+        return false;
+      };
+      queued_bytes = queued_bytes.saturating_add(place_len);
+      let pos = u64::from(entry.rev);
+      let row = crate::render::StoredRevision {
+        text: changelog_locator_key(pos),
+        base: (locator.base_rev != crate::index::NONE)
+          .then(|| changelog_locator_key(u64::from(locator.base_rev))),
+        place: crate::render::StoredPlace {
+          payload,
+          offset: locator.place_offset,
+          len: place_len,
+          chunk: locator.chunk,
+        },
+      };
+      paired.push((
+        AskedItem {
+          position: pos,
+          node: entry.node,
+          meta: None,
+        },
+        row,
+      ));
+      if paired.len() >= limit || queued_bytes >= target_bytes {
+        break;
+      }
+    }
+    if paired.is_empty() {
+      return false;
     }
     crate::render::record_sized_locator_hits(to_u64(paired.len()));
     self.changelog_locator_mode = true;
@@ -5271,7 +5411,7 @@ impl Walk {
       return Ok(());
     };
     let left = room.left();
-    let limit = locator_row_limit(store, left, self.chunk_batch_cap);
+    let limit = batch_row_limit::<Ahead>(store, left);
     let need_scan = self.changesets.ahead.len().saturating_add(limit);
     self.refill_changelog_scan(store, next_rev, need_scan, room)?;
     let target = self.ahead_target_bytes(left, 1);
@@ -5288,22 +5428,18 @@ impl Walk {
     room: &mut Admission,
   ) -> Result<(), Refusal> {
     let left = room.left();
-    let default_limit = batch_row_limit::<Ahead>(store, left);
-    let scan_limit = if sized_locator_index(store).is_some() {
-      locator_row_limit(store, left, self.chunk_batch_cap)
-    } else {
-      default_limit
-    };
-    self.refill_changelog_scan(store, from, scan_limit, room)?;
+    let limit = batch_row_limit::<Ahead>(store, left);
+    self.refill_changelog_scan(store, from, limit, room)?;
     self.changesets.room = self.chunk_batch_room(left);
     self.changesets.raw_room = left.min(store.text_bytes_a_step());
     let target = self.ahead_target_bytes(left, AHEAD_PREFETCH_DEPTH);
-    if self.try_fill_changelog_locators(store, from, (scan_limit, target, true)) {
+    if self.try_fill_changelog_locators(store, from, (limit, target, true)) {
       return Ok(());
     }
+    self.changelog_locator_mode = false;
     let mut items = Vec::new();
     let mut nodes = Vec::new();
-    for entry in self.changelog_scan.iter().take(default_limit) {
+    for entry in self.changelog_scan.iter().take(limit) {
       if entry.rev < from || !self.missing.contains(entry.rev) {
         continue;
       }
@@ -5746,8 +5882,8 @@ impl Walk {
     Ok(())
   }
 
-  /// Resolves ascending missing manifest entries starting at `position` straight from sequential
-  /// `HgIndex` `b'S'` locators up to `target_bytes` compressed bytes.
+  /// Resolves ascending missing manifest entries starting at `position` from sequential
+  /// `HgIndex` `b'S'` locators up to `limit` rows and `target_bytes` compressed bytes.
   fn try_fill_manifest_locators_from(
     &mut self,
     store: &impl Store,
@@ -5759,12 +5895,114 @@ impl Walk {
     if !eligible {
       return false;
     }
-    let mut items = Vec::new();
-    let mut positions = Vec::new();
-    for entry in self.manifest_scan.iter() {
-      if entry.position < position || !entry.link.is_some_and(|link| self.missing.contains(link)) {
+    let paired = match self.scan_manifest_locators_direct(store, position, limit, target_bytes) {
+      Some(paired) => paired,
+      None => self.scan_manifest_locators_via_store(store, position, limit, target_bytes),
+    };
+    if paired.is_empty() {
+      return false;
+    }
+    crate::render::record_sized_locator_hits(to_u64(paired.len()));
+    self.manifest_locator_mode = true;
+    self.manifests.append_locator_rows(
+      vec![(crate::push::intake::MANIFEST_PATH.to_vec(), paired)],
+      ask_now,
+    );
+    true
+  }
+
+  /// Streams manifest `b'S'` locators incrementally directly from `HgIndex`, stopping immediately
+  /// once `limit` rows or `target_bytes` compressed bytes are queued; returns `None` when the
+  /// store does not expose `revlogs()`.
+  fn scan_manifest_locators_direct(
+    &mut self,
+    store: &impl Store,
+    position: u64,
+    limit: usize,
+    target_bytes: u64,
+  ) -> Option<Vec<AskedStoredRevision>> {
+    let (index, content) = sized_locator_index(store)?;
+    let log_number = index.log_number(content, crate::index::Log::Manifest)?;
+    let first_pos = self
+      .manifest_scan
+      .iter()
+      .find(|e| e.position >= position && e.link.is_some_and(|l| self.missing.contains(l)))
+      .and_then(|e| u32::try_from(e.position).ok())?;
+    let mut scan = index.sized_entries_from_number(content, log_number, first_pos)?;
+    let mut paired = Vec::new();
+    let mut queued_bytes = 0_u64;
+    let mut prev_pos: Option<u32> = None;
+    for entry in &self.manifest_scan {
+      if entry.position < position || !entry.link.is_some_and(|l| self.missing.contains(l)) {
         continue;
       }
+      let RowMeta::Indexed { flags: 0, .. } = entry.meta else {
+        return Some(Vec::new());
+      };
+      let Ok(want) = u32::try_from(entry.position) else {
+        return Some(Vec::new());
+      };
+      if prev_pos.is_some_and(|last| want <= last) {
+        return Some(Vec::new());
+      }
+      prev_pos = Some(want);
+      let Some(locator) = advance_sized_locator_scan(&mut scan, want).and_then(|e| e.locator)
+      else {
+        return Some(Vec::new());
+      };
+      let place_len = u64::from(locator.place_len);
+      if !paired.is_empty() && queued_bytes.saturating_add(place_len) > target_bytes {
+        break;
+      }
+      let Some(payload) =
+        resolve_payload_cached(index, content, &mut self.payload_cache, locator.payload_idx)
+      else {
+        return Some(Vec::new());
+      };
+      queued_bytes = queued_bytes.saturating_add(place_len);
+      paired.push((
+        AskedItem {
+          position: entry.position,
+          node: entry.node,
+          meta: None,
+        },
+        crate::render::StoredRevision {
+          text: manifest_locator_key(entry.position),
+          base: (locator.base_rev != crate::index::NONE)
+            .then(|| manifest_locator_key(u64::from(locator.base_rev))),
+          place: crate::render::StoredPlace {
+            payload,
+            offset: locator.place_offset,
+            len: place_len,
+            chunk: locator.chunk,
+          },
+        },
+      ));
+      if paired.len() >= limit || queued_bytes >= target_bytes {
+        break;
+      }
+    }
+    Some(paired)
+  }
+
+  /// Fallback manifest locator resolver through [`Store::manifest_sized_locators`] for stores that
+  /// provide locators without exposing raw `revlogs()`.
+  fn scan_manifest_locators_via_store(
+    &self,
+    store: &impl Store,
+    position: u64,
+    limit: usize,
+    target_bytes: u64,
+  ) -> Vec<AskedStoredRevision> {
+    let mut items = Vec::new();
+    let mut positions = Vec::new();
+    for entry in &self.manifest_scan {
+      if entry.position < position || !entry.link.is_some_and(|l| self.missing.contains(l)) {
+        continue;
+      }
+      let RowMeta::Indexed { flags: 0, .. } = entry.meta else {
+        return Vec::new();
+      };
       items.push(AskedItem {
         position: entry.position,
         node: entry.node,
@@ -5776,11 +6014,13 @@ impl Walk {
       }
     }
     if items.is_empty() {
-      return false;
+      return Vec::new();
     }
-    let locators = self.resolve_manifest_locators(store, &positions);
-    let Some(locators) = locators.filter(|locs| locs.len() == items.len()) else {
-      return false;
+    let Some(locators) = store
+      .manifest_sized_locators(&positions)
+      .filter(|locs| locs.len() == items.len())
+    else {
+      return Vec::new();
     };
     let mut paired = Vec::with_capacity(items.len());
     let mut queued_bytes = 0_u64;
@@ -5789,40 +6029,16 @@ impl Walk {
         break;
       }
       queued_bytes = queued_bytes.saturating_add(place.len);
-      let row = crate::render::StoredRevision {
-        text: manifest_locator_key(item.position),
-        base: (base_rev != crate::index::NONE).then(|| manifest_locator_key(u64::from(base_rev))),
-        place,
-      };
-      paired.push((item, row));
+      paired.push((
+        item.clone(),
+        crate::render::StoredRevision {
+          text: manifest_locator_key(item.position),
+          base: (base_rev != crate::index::NONE).then(|| manifest_locator_key(u64::from(base_rev))),
+          place,
+        },
+      ));
     }
-    crate::render::record_sized_locator_hits(to_u64(paired.len()));
-    self.manifest_locator_mode = true;
-    self.manifests.append_locator_rows(
-      vec![(crate::push::intake::MANIFEST_PATH.to_vec(), paired)],
-      ask_now,
-    );
-    true
-  }
-
-  /// Resolves manifest `b'S'` locators reusing `self.payload_cache` when `store` exposes
-  /// `revlogs()`, falling back to [`Store::manifest_sized_locators`].
-  fn resolve_manifest_locators(
-    &mut self,
-    store: &impl Store,
-    positions: &[u64],
-  ) -> Option<Vec<(crate::render::StoredPlace, u32)>> {
-    if let Some((index, content)) = sized_locator_index(store)
-      && let Some(log_number) = index.log_number(content, crate::index::Log::Manifest)
-    {
-      return resolve_log_locators(
-        (index, content),
-        &mut self.payload_cache,
-        log_number,
-        positions,
-      );
-    }
-    store.manifest_sized_locators(positions)
+    paired
   }
 
   /// Proactively appends one successor batch of manifest `b'S'` locators into `manifests.ahead`
@@ -5844,7 +6060,7 @@ impl Walk {
     };
     let next_pos = last_pos.saturating_add(1);
     let left = room.left();
-    let limit = locator_row_limit(store, left, self.chunk_batch_cap);
+    let limit = batch_row_limit::<Ahead>(store, left);
     let need_scan = self.manifests.ahead.len().saturating_add(limit);
     self.refill_manifest_scan(store, next_pos, need_scan, room)?;
     let target = self.ahead_target_bytes(left, 1);
@@ -5861,22 +6077,18 @@ impl Walk {
     room: &mut Admission,
   ) -> Result<(), Refusal> {
     let left = room.left();
-    let default_limit = batch_row_limit::<Ahead>(store, left);
-    let scan_limit = if store.manifest_sized_locators(&[]).is_some() {
-      locator_row_limit(store, left, self.chunk_batch_cap)
-    } else {
-      default_limit
-    };
-    self.refill_manifest_scan(store, position, scan_limit, room)?;
+    let limit = batch_row_limit::<Ahead>(store, left);
+    self.refill_manifest_scan(store, position, limit, room)?;
     self.manifests.room = self.chunk_batch_room(left);
     self.manifests.raw_room = left.min(store.text_bytes_a_step());
     let target = self.ahead_target_bytes(left, AHEAD_PREFETCH_DEPTH);
-    if self.try_fill_manifest_locators_from(store, position, (scan_limit, target, true)) {
+    if self.try_fill_manifest_locators_from(store, position, (limit, target, true)) {
       return Ok(());
     }
+    self.manifest_locator_mode = false;
     let mut items = Vec::new();
     let mut nodes = Vec::new();
-    for entry in self.manifest_scan.iter().take(default_limit) {
+    for entry in self.manifest_scan.iter().take(limit) {
       if entry.position < position || !entry.link.is_some_and(|link| self.missing.contains(link)) {
         continue;
       }
@@ -5950,18 +6162,18 @@ impl Walk {
   /// delta-base caches when transitioning to a new file log.
   fn open_file_group(
     &mut self,
-    had_open: bool,
-    opening_new: bool,
+    (had_open, opening_new, locator_key): (bool, bool, bool),
     path: &[u8],
     room: &mut Admission,
     out: &mut Vec<u8>,
   ) -> Result<(), Refusal> {
     open_file_group_parts(
-      (had_open, opening_new),
+      (had_open, opening_new, locator_key),
       path,
       (
         &mut self.files.sent,
         &mut self.file_last,
+        &mut self.file_locator_mode,
         self.table_budget.as_mut(),
       ),
       room,
@@ -6001,13 +6213,14 @@ impl Walk {
     out: &mut Vec<u8>,
   ) -> Result<Option<At>, Refusal> {
     match &self.file_whole {
-      FileWhole::Ready(text) => {
+      FileWhole::Ready { text, .. } => {
         let need = to_u64(text.len().saturating_add(delta::HUNK_HEADER_LEN));
         require_room(room, need)?;
         let Some(ahead) = self.files.ahead.front() else {
           return Ok(Some(At::Files { open }));
         };
         let node = ahead.node;
+        let locator_key = ahead.locator_key;
         let next_open = if opening_new {
           let found = self
             .files
@@ -6016,40 +6229,65 @@ impl Walk {
               what: "a file revision",
             })?
             .to_vec();
-          self.open_file_group(open.is_some(), true, &found, room, out)?;
+          self.open_file_group((open.is_some(), true, locator_key), &found, room, out)?;
           Some(found)
         } else {
           open
         };
-        let FileWhole::Ready(text) = core::mem::take(&mut self.file_whole) else {
+        let FileWhole::Ready { text, sent_key } = core::mem::take(&mut self.file_whole) else {
           return Err(Refusal::Store {
             what: "a file revision",
           });
         };
         let (parents, link, flags) = header;
         self.put((node, parents, link, flags), &text, room, out)?;
-        self.finish_file_revision(row.text, node, room, false);
+        self.finish_file_revision(sent_key, node, room, false);
         Ok(Some(At::Files { open: next_open }))
       }
-      FileWhole::Past { left } if room.left() <= *left => {
+      FileWhole::Past { left, .. } if room.left() <= *left => {
         Err(Refusal::PastAdmission(PastAdmission {
           asked: left.saturating_add(1),
           left: room.left(),
         }))
       }
-      FileWhole::Past { .. } | FileWhole::Idle => {
+      FileWhole::Resolved { text_id, sent_key }
+      | FileWhole::Past {
+        text_id, sent_key, ..
+      } => {
+        if coalescing {
+          return Ok(Some(At::Files { open }));
+        }
+        let text_id = *text_id;
+        let sent_key = *sent_key;
+        let most = room.left();
+        self.file_whole = FileWhole::Asking {
+          most,
+          text_id,
+          sent_key,
+        };
+        self.files.want = Some(crate::render::Want::Texts {
+          texts: vec![text_id],
+          most,
+        });
+        Ok(Some(At::Files { open }))
+      }
+      FileWhole::Idle => {
         if coalescing {
           return Ok(Some(At::Files { open }));
         }
         let most = room.left();
-        self.file_whole = FileWhole::Asking { most };
+        self.file_whole = FileWhole::Asking {
+          most,
+          text_id: row.text,
+          sent_key: row.text,
+        };
         self.files.want = Some(crate::render::Want::Texts {
           texts: vec![row.text],
           most,
         });
         Ok(Some(At::Files { open }))
       }
-      FileWhole::Asking { .. } | FileWhole::FetchingRow => Err(Refusal::Store {
+      FileWhole::Asking { .. } | FileWhole::FetchingRow { .. } => Err(Refusal::Store {
         what: "a file revision",
       }),
     }
@@ -6103,10 +6341,10 @@ impl Walk {
         .or_else(|| self.files.sent.get(&base).copied())
     });
     if row.base.is_some() && base_node.is_none() {
-      if ahead.locator_key {
+      if ahead.locator_key && matches!(self.file_whole, FileWhole::Idle) {
         let path_vec = path_slice.to_vec();
         let node = ahead.node;
-        self.file_whole = FileWhole::FetchingRow;
+        self.file_whole = FileWhole::FetchingRow { sent_key: row.text };
         self.files.want = Some(crate::render::Want::Rows {
           logs: vec![(path_vec, vec![node])],
         });
@@ -6115,6 +6353,7 @@ impl Walk {
       return self.emit_file_fallback(open, opening_new, (row, header), (room, coalescing), out);
     }
     let node = ahead.node;
+    let locator_key = ahead.locator_key;
     let front_chunk =
       front_chunk_in(&self.files.ahead, &self.files.chunk_batches).ok_or(Refusal::Store {
         what: "a file revision",
@@ -6143,11 +6382,12 @@ impl Walk {
         })?
         .to_vec();
       open_file_group_parts(
-        (open.is_some(), true),
+        (open.is_some(), true, locator_key),
         &found,
         (
           &mut self.files.sent,
           &mut self.file_last,
+          &mut self.file_locator_mode,
           self.table_budget.as_mut(),
         ),
         room,
@@ -6456,7 +6696,7 @@ impl Walk {
       return Ok(());
     }
     let left = room.left();
-    let limit = locator_row_limit(store, left, self.chunk_batch_cap);
+    let limit = batch_row_limit::<Ahead>(store, left);
     let target = self.ahead_target_bytes(left, 1);
     let _ = self.try_fill_file_locators(store, (limit, target, false), room)?;
     Ok(())
@@ -6468,12 +6708,12 @@ impl Walk {
     let left = room.left();
     self.files.room = self.chunk_batch_room(left);
     self.files.raw_room = left.min(store.text_bytes_a_step());
-    let locator_limit = locator_row_limit(store, left, self.chunk_batch_cap);
+    let limit = batch_row_limit::<Ahead>(store, left);
     let target = self.ahead_target_bytes(left, AHEAD_PREFETCH_DEPTH);
-    if self.try_fill_file_locators(store, (locator_limit, target, true), room)? {
+    if self.try_fill_file_locators(store, (limit, target, true), room)? {
       return Ok(true);
     }
-    let limit = batch_row_limit::<Ahead>(store, left);
+    self.file_locator_mode = false;
     let mut asked: AskedRows = Vec::new();
     let mut taken = 0_usize;
     let mut scanned = 0_usize;
@@ -7768,15 +8008,16 @@ fn put_stored_changeset_delta(
 type FileGroupReset<'a> = (
   &'a mut BoundedSent<Node>,
   &'a mut Option<([u8; 32], Node)>,
+  &'a mut bool,
   Option<&'a mut Admission>,
 );
 
 /// Closes any previous file group, writes `path`'s header, and resets per-file delta caches without
 /// borrowing `Walk::files.ahead` or `Walk::decoder` so callers emit stored chunks with zero copy.
 fn open_file_group_parts(
-  (had_open, opening_new): (bool, bool),
+  (had_open, opening_new, locator_key): (bool, bool, bool),
   path: &[u8],
-  (sent, file_last, table_budget): FileGroupReset<'_>,
+  (sent, file_last, file_locator_mode, table_budget): FileGroupReset<'_>,
   room: &mut Admission,
   out: &mut Vec<u8>,
 ) -> Result<(), Refusal> {
@@ -7790,6 +8031,7 @@ fn open_file_group_parts(
   let budget = table_budget.unwrap_or(room);
   sent.clear(budget);
   *file_last = None;
+  *file_locator_mode = locator_key;
   Ok(())
 }
 
@@ -9078,7 +9320,10 @@ mod stream_slice_tests {
 
     let decoded = super::decode_chunks_batch(pending);
     assert_eq!(decoded.stats.chunks, 1);
-    assert_eq!(decoded.results[0], super::DecodedOutcome::Ready(0..0));
+    assert_eq!(
+      decoded.outcome(0),
+      Some(&super::DecodedOutcome::Ready(0..0))
+    );
     assert!(decoded.stored_data.is_none());
     answer.give_decoded_batch(decoded);
     advance_walk_until(&mut answer, &view, &fx, &mut got_wire, |_| false);
@@ -9416,10 +9661,10 @@ mod stream_slice_tests {
       .expect("4-changeset batch ready for take_decode_batch");
     assert_eq!(pending.specs.len(), 4);
     let decoded = super::decode_chunks_batch(pending);
-    assert!(decoded.data.len() <= 2500);
+    assert!(decoded.plain_bytes_len() <= 2500);
     assert_eq!(decoded.stats.chunks, 2);
-    assert_eq!(decoded.results[2], super::DecodedOutcome::Deferred);
-    assert_eq!(decoded.results[3], super::DecodedOutcome::Deferred);
+    assert_eq!(decoded.outcome(2), Some(&super::DecodedOutcome::Deferred));
+    assert_eq!(decoded.outcome(3), Some(&super::DecodedOutcome::Deferred));
     assert!(decoded.stored_data.is_some());
     answer.give_decoded_batch(decoded);
 
@@ -9833,5 +10078,694 @@ mod stream_slice_tests {
       saw_file_peek >= 3,
       "expected >= 3 capped raw file peek_next_chunks batches, got {saw_file_peek}"
     );
+  }
+
+  /// R1 Blocker #9 (`sized_entries_from_number` + `advance_sized_locator_scan` key revision
+  /// validation).
+  /// Do: construct `b'S'` tables (a) missing rev `0` (holding only rev `1`) and (b) with interior
+  /// gap `[0, 2]` (missing rev `1`), then call `resolve_log_locators` for `[0]` and `[0, 1]`.
+  /// Expect: both return `None` cleanly instead of misattributing a later revision's locator.
+  #[test]
+  fn r1_b9_sized_locator_scan_rejects_missing_rev_zero_and_interior_gap() {
+    use crate::index::{BeginSizedLog, ChunkSpan, SizedLocator, ToSize};
+
+    let build_gapped_index = |present_revs: &[u32]| -> (HgIndex, ContentStore, u32) {
+      let mut store = ContentStore::new(4 * 1024 * 1024, 16 * 1024).unwrap();
+      let mut index = HgIndex::new();
+      let mut prev = NULL_NODE;
+      for rev in 0..3_u32 {
+        let text =
+          format!("0000000000000000000000000000000000000000\nauthor\n{rev} 0\n\nmsg {rev}")
+            .into_bytes();
+        let node = crate::node::compute(&prev, &NULL_NODE, &text).unwrap();
+        let cid = store.put(&text).unwrap();
+        index
+          .append_changesets(
+            &mut store,
+            &[NewChangeset {
+              node,
+              p1: prev,
+              p2: NULL_NODE,
+              flags: 0,
+              len: u64::try_from(text.len()).unwrap(),
+              text: cid,
+              manifest: NULL_NODE,
+              closed: false,
+              branch: b"default",
+            }],
+          )
+          .unwrap();
+        prev = node;
+      }
+      let mut kept = index.kept_snapshot();
+      let BeginSizedLog::Fresh(planned) = index
+        .begin_sized_log(
+          &store,
+          &mut kept,
+          Log::Changelog,
+          ToSize {
+            from: 0,
+            lengths: &[64, 64, 64],
+            streamable: true,
+          },
+        )
+        .unwrap()
+      else {
+        panic!("expected Fresh");
+      };
+      let log_number = planned.number;
+      let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+      let (p_key, p_body) = HgIndex::payload_row_bytes(0, [0x42_u8; 32]);
+      encoded.push((p_key.to_vec(), p_body.to_vec()));
+      encoded.push((
+        planned.number_key.unwrap(),
+        log_number.to_be_bytes().to_vec(),
+      ));
+      for &rev in present_revs {
+        let (s_key, s_body, s_len) = HgIndex::sized_row_bytes_with_locator(
+          log_number,
+          rev,
+          ChunkSpan {
+            offset: u64::from(rev) * 64,
+            len: 64,
+          },
+          SizedLocator {
+            payload_idx: 0,
+            place_offset: u64::from(rev) * 64,
+            place_len: 64,
+            base_rev: crate::index::NONE,
+            chunk: true,
+          },
+        );
+        encoded.push((s_key.to_vec(), s_body[..s_len].to_vec()));
+      }
+      encoded.sort_by(|a, b| a.0.cmp(&b.0));
+      let rows: Vec<slates_vcs::NewRow<'_>> = encoded
+        .iter()
+        .map(|(k, v)| slates_vcs::NewRow {
+          key: k,
+          contents: &[],
+          payload: v,
+        })
+        .collect();
+      index
+        .insert_sized_tail_batch(&mut store, &rows, kept, true)
+        .unwrap();
+      (index, store, log_number)
+    };
+
+    let (idx_no_zero, store_no_zero, log_no_zero) = build_gapped_index(&[1, 2]);
+    let mut cache = BTreeMap::new();
+    assert_eq!(
+      super::resolve_log_locators(
+        (&idx_no_zero, &store_no_zero),
+        &mut cache,
+        log_no_zero,
+        &[0]
+      ),
+      None,
+      "missing rev 0 must return None instead of misattributing rev 1 as rev 0"
+    );
+
+    let (idx_gap, store_gap, log_gap) = build_gapped_index(&[0, 2]);
+    let mut cache_gap = BTreeMap::new();
+    assert_eq!(
+      super::resolve_log_locators((&idx_gap, &store_gap), &mut cache_gap, log_gap, &[0, 1]),
+      None,
+      "interior gap [0, 2] must return None for [0, 1] instead of misattributing rev 2 as rev 1"
+    );
+  }
+
+  /// R1 Blocker #4 (part A: `ChunkBatchPayload::Partial` zero-progress exhaustion).
+  /// Do: extract a 4-changeset decode batch, return a `DecodedChunkBatch` whose outcomes are all
+  /// `Deferred` (zero `Ready` progress), and call `take_decode_batch` again.
+  /// Expect: `take_decode_batch` returns `None` immediately (zero O(N^2) re-dispatch) while inline
+  /// stepping still finishes byte-exact against the serial baseline.
+  #[test]
+  fn r1_b4_partial_zero_progress_batch_stops_reextraction() {
+    let fx = compressible_four_changeset_fixture();
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let step = StepCopy::unlearned(16_384, 64);
+    let mut begin_room = Admission::new(8 * 1024 * 1024);
+    let view = Indexed::new(&fx.index, &fx.store, state, (step, &mut begin_room)).unwrap();
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&fx.tip, &mut heads_hex);
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &heads_hex,
+      ..Default::default()
+    };
+
+    let mut baseline = Answering::begin(&view, &asked, &mut begin_room).unwrap();
+    let mut want_wire = Vec::new();
+    drive_walk_with_turn_room(&mut baseline, &view, &fx, 8 << 20, &mut want_wire, |_| {
+      false
+    });
+
+    let mut answer = Answering::begin(&view, &asked, &mut begin_room).unwrap();
+    let mut got_wire = Vec::new();
+    drive_walk_with_turn_room(&mut answer, &view, &fx, 8 << 20, &mut got_wire, |a| {
+      a.walk
+        .as_ref()
+        .is_some_and(|w| !w.changesets.chunk_batches.is_empty())
+    });
+    let budget = super::DecodeBudget {
+      per_chunk_max_bytes: 2500,
+      batch_total_max_bytes: 2500,
+    };
+    let pending = answer
+      .take_decode_batch(budget, step)
+      .expect("initial batch ready");
+    let zero_progress = super::DecodedChunkBatch::from_parts(
+      pending.tag(),
+      Vec::new(),
+      vec![super::DecodedOutcome::Deferred; pending.specs.len()],
+      super::DecodedBatchStats::default(),
+      Some(pending.data),
+    );
+    answer.give_decoded_batch(zero_progress);
+    assert!(
+      answer.take_decode_batch(budget, step).is_none(),
+      "zero-progress Partial batch must be marked exhausted and fall to inline decode"
+    );
+    drive_walk_with_turn_room(&mut answer, &view, &fx, 8 << 20, &mut got_wire, |_| false);
+    assert_bundle2_payload_equal(&got_wire, &want_wire);
+  }
+
+  /// R1 Blocker #3(d) (unpaced changelog `b'S'` over-scan).
+  /// Do: build a 40-changeset `b'S'`-locator-backed index on a small-window store (`rows_a_step()
+  /// <= 10`) with `chunk_batch_cap = Some(256)` and a 16 MiB turn room; step until
+  /// `ask_changelog_rows` runs.
+  /// Expect: `changelog_scan.len() <= view.rows_a_step()` instead of scanning all 40+ rows up to
+  /// `room / 4 / size_of::<Ahead>()`.
+  #[test]
+  fn r1_b3d_changelog_locator_scan_bounded_by_rows_a_step_and_target_bytes() {
+    use super::Store as _;
+    use crate::index::{BeginSizedLog, ChunkSpan, SizedLocator, ToSize};
+    use crate::revlog_chunk::Pass;
+
+    // Window = 1024 B -> `rows_a_step() = 1024 / size_of::<StoredRevision>() <= 12`.
+    let mut store = ContentStore::new(8 * 1024 * 1024, 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut prev = NULL_NODE;
+    let mut chunk_lens = Vec::new();
+    let mut lens_only = Vec::new();
+    let mut payload_bytes = Vec::new();
+    let payload_id = [0x77_u8; 32];
+    for rev in 0..40_u32 {
+      let text = format!(
+        "0000000000000000000000000000000000000000\nauthor\n{rev} 0\n\ncommit payload {rev} {}",
+        "x".repeat(120)
+      )
+      .into_bytes();
+      let node = crate::node::compute(&prev, &NULL_NODE, &text).unwrap();
+      let cid = store.put_object(&text).unwrap();
+      let mut stored_chunk = Vec::new();
+      let len = revlog_chunk::chunk(&text, Pass::Send, &mut stored_chunk).unwrap();
+      let offset = u64::try_from(payload_bytes.len()).unwrap();
+      payload_bytes.extend_from_slice(&stored_chunk);
+      let len_u32 = u32::try_from(len).unwrap();
+      chunk_lens.push((offset, len_u32));
+      lens_only.push(len_u32);
+      index
+        .append_changesets(
+          &mut store,
+          &[NewChangeset {
+            node,
+            p1: prev,
+            p2: NULL_NODE,
+            flags: 0,
+            len: u64::try_from(text.len()).unwrap(),
+            text: cid,
+            manifest: NULL_NODE,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      let _ = store.let_go_object_landed(&cid, &|_| None);
+      prev = node;
+    }
+    let mut kept = index.kept_snapshot();
+    let BeginSizedLog::Fresh(planned) = index
+      .begin_sized_log(
+        &store,
+        &mut kept,
+        Log::Changelog,
+        ToSize {
+          from: 0,
+          lengths: &lens_only,
+          streamable: true,
+        },
+      )
+      .unwrap()
+    else {
+      panic!("expected Fresh");
+    };
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let (p_key, p_body) = HgIndex::payload_row_bytes(0, payload_id);
+    encoded.push((p_key.to_vec(), p_body.to_vec()));
+    encoded.push((
+      planned.number_key.unwrap(),
+      planned.number.to_be_bytes().to_vec(),
+    ));
+    let mut span_off = 0_u64;
+    for (rev, &(offset, len)) in chunk_lens.iter().enumerate() {
+      let (s_key, s_body, s_len) = HgIndex::sized_row_bytes_with_locator(
+        planned.number,
+        u32::try_from(rev).unwrap(),
+        ChunkSpan {
+          offset: span_off,
+          len,
+        },
+        SizedLocator {
+          payload_idx: 0,
+          place_offset: offset,
+          place_len: len,
+          base_rev: crate::index::NONE,
+          chunk: true,
+        },
+      );
+      span_off = span_off.saturating_add(u64::from(len));
+      encoded.push((s_key.to_vec(), s_body[..s_len].to_vec()));
+    }
+    encoded.sort_by(|a, b| a.0.cmp(&b.0));
+    let rows: Vec<slates_vcs::NewRow<'_>> = encoded
+      .iter()
+      .map(|(k, v)| slates_vcs::NewRow {
+        key: k,
+        contents: &[],
+        payload: v,
+      })
+      .collect();
+    index
+      .insert_sized_tail_batch(&mut store, &rows, kept, true)
+      .unwrap();
+
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut begin_room = Admission::new(16 << 20);
+    let view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(64 * 1024, 64), &mut begin_room),
+    )
+    .unwrap();
+    let rows_step = usize::try_from(view.rows_a_step()).unwrap();
+    assert!(
+      rows_step < 20,
+      "test expects small rows_a_step, got {rows_step}"
+    );
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&prev, &mut heads_hex);
+    let asked = Asked {
+      bundlecaps: b"HG20,bundle2=HG20%0Achangegroup%3D02%0A",
+      cg: Some(b"1"),
+      heads: &heads_hex,
+      ..Default::default()
+    };
+    let mut answer = Answering::begin(&view, &asked, &mut begin_room).unwrap();
+    answer.set_stream_pacing(None, Some(256));
+    let mut out = Vec::new();
+    let mut turn_room = Admission::new(16 << 20);
+    for _ in 0..32 {
+      let more = answer.step(&view, &mut turn_room, &mut out).unwrap();
+      if answer.wants().is_some() || !more {
+        break;
+      }
+    }
+    assert!(
+      answer.wants().is_some(),
+      "non-vacuity: let-go changelog must trigger ask_changelog_rows"
+    );
+    let scanned = answer.walk.as_ref().map_or(0, |w| w.changelog_scan.len());
+    assert!(
+      scanned <= rows_step,
+      "ask_changelog_rows must bound changelog_scan by rows_a_step ({rows_step}), saw {scanned}"
+    );
+  }
+
+  fn drive_b10_walk(
+    view: &Indexed<'_>,
+    outgoing: &crate::serve::pull::Outgoing,
+    rows: &BTreeMap<(Vec<u8>, Node), StoredRevision>,
+    chunks: &BTreeMap<(crate::index::PayloadId, u64), Vec<u8>>,
+    texts: &BTreeMap<[u8; 32], Vec<u8>>,
+    tighten_at_files: bool,
+  ) -> (Vec<u8>, u64, u64, u64) {
+    let mut begin_room = Admission::new(8 << 20);
+    let mut walk = super::Walk::begin(
+      view,
+      outgoing,
+      crate::changegroup::Version::V02,
+      &mut begin_room,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let mut tightened = false;
+    let mut texts_asked = 0_u64;
+    for _ in 0..256 {
+      if tighten_at_files && !tightened && matches!(walk.at, Some(super::At::Files { .. })) {
+        walk.table_budget = Some(Admission::new(
+          super::BoundedSent::<Node>::fifo_entry_bytes(),
+        ));
+        tightened = true;
+      }
+      if let Some(want) = walk.wants().cloned() {
+        match want {
+          crate::render::Want::Rows { logs } => {
+            let found = logs
+              .iter()
+              .map(|(p, nodes)| {
+                nodes
+                  .iter()
+                  .map(|n| rows.get(&(p.clone(), *n)).copied())
+                  .collect()
+              })
+              .collect();
+            walk.give(Given::Rows(found));
+          }
+          crate::render::Want::Chunks { places } => {
+            let got = places
+              .iter()
+              .map(|p| chunks.get(&(p.payload, p.offset)).unwrap().clone())
+              .collect();
+            walk.give(Given::Chunks(got));
+          }
+          crate::render::Want::Texts {
+            texts: asked_ids, ..
+          } => {
+            texts_asked = texts_asked.saturating_add(1);
+            let got = asked_ids
+              .iter()
+              .map(|id| texts.get(id).expect("real BLAKE3 text id").clone())
+              .collect();
+            walk.give(Given::Texts(got));
+          }
+        }
+      }
+      let mut turn_room = Admission::new(1 << 20);
+      if !walk.step(view, &mut turn_room, &mut out).unwrap() {
+        break;
+      }
+    }
+    assert!(
+      !tighten_at_files || tightened,
+      "non-vacuity: must enter At::Files"
+    );
+    (out, walk.whole_sent(), walk.stored_sent(), texts_asked)
+  }
+
+  fn verify_b10_file_revs(want_wire: &[u8], got_wire: &[u8], f_texts: &[Vec<u8>]) {
+    let want_cg = crate::changegroup::Changegroup::decode(
+      want_wire,
+      crate::changegroup::Version::V02,
+      &mut Admission::new(8 << 20),
+    )
+    .expect("baseline cg decodes");
+    let got_cg = crate::changegroup::Changegroup::decode(
+      got_wire,
+      crate::changegroup::Version::V02,
+      &mut Admission::new(8 << 20),
+    )
+    .expect("fallback cg decodes");
+    assert_eq!(got_cg.files.len(), want_cg.files.len());
+    let file_revs = got_cg.group(&got_cg.files[0].revisions);
+    assert_eq!(file_revs.len(), 5);
+    let mut rebuilt = BTreeMap::new();
+    for (idx, rev) in file_revs.iter().enumerate() {
+      let base = if rev.base == NULL_NODE {
+        Vec::new()
+      } else {
+        rebuilt.get(&rev.base).cloned().expect("base already sent")
+      };
+      let applied = crate::delta::apply(&base, rev.data, &mut Admission::new(1 << 20)).unwrap();
+      assert_eq!(applied, f_texts[idx], "file rev {idx} content mismatch");
+      rebuilt.insert(rev.node, applied);
+    }
+  }
+
+  /// R1 Blocker #10 (`Walk::emit_file_ahead` + `give_file_fallback_row` key-space poisoning).
+  /// Do: build a 5-revision file delta chain on `f.txt` with `b'S'` locators (`file_locator_mode`):
+  /// `rev0` snapshot, `rev1 -> rev0`, `rev2 -> rev0`, `rev3 -> rev2`, `rev4 -> rev3`; set a tiny
+  /// `table_budget` so `files.sent` evicts `rev0` before `rev2`.
+  /// Expect: `rev2` falls back once (`files_whole_sent == 1`, ZERO cascade on `rev3`/`rev4`), and
+  /// the resulting bundle2 changegroup equals the un-evicted baseline byte for byte.
+  #[test]
+  fn r1_b10_file_locator_fallback_has_zero_cascade_and_byte_exact_output() {
+    use crate::index::{BeginSizedLog, ChunkSpan, NewRevision, SizedLocator, ToSize};
+    use crate::revlog_chunk::Pass;
+
+    let mut store = ContentStore::new(8 * 1024 * 1024, 16 * 1024).unwrap();
+    let mut index = HgIndex::new();
+    let mut rows: BTreeMap<(Vec<u8>, Node), StoredRevision> = BTreeMap::new();
+    let mut chunks: BTreeMap<(crate::index::PayloadId, u64), Vec<u8>> = BTreeMap::new();
+    let mut texts: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+    let mut encoded: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut next_payload_idx = 0_u32;
+
+    let mut add_chunk = |plain_or_delta: &[u8],
+                         base_rev: u32,
+                         base_key: Option<[u8; 32]>,
+                         full_text: &[u8]|
+     -> (StoredRevision, SizedLocator, u32) {
+      let mut stored_chunk = Vec::new();
+      let len = revlog_chunk::chunk(plain_or_delta, Pass::Send, &mut stored_chunk).unwrap();
+      let payload = ContentId::of(&stored_chunk).0;
+      let pidx = next_payload_idx;
+      next_payload_idx = next_payload_idx.saturating_add(1);
+      let (pk, pb) = HgIndex::payload_row_bytes(pidx, payload);
+      encoded.push((pk.to_vec(), pb.to_vec()));
+      chunks.insert((payload, 0), stored_chunk);
+      let text_id = *blake3::hash(full_text).as_bytes();
+      texts.insert(text_id, full_text.to_vec());
+      let place = StoredPlace {
+        payload,
+        offset: 0,
+        len,
+        chunk: true,
+      };
+      let len_u32 = u32::try_from(len).unwrap();
+      (
+        StoredRevision {
+          text: text_id,
+          base: base_key,
+          place,
+        },
+        SizedLocator {
+          payload_idx: pidx,
+          place_offset: 0,
+          place_len: len_u32,
+          base_rev,
+          chunk: true,
+        },
+        len_u32,
+      )
+    };
+
+    let f_texts: Vec<Vec<u8>> = (0..5_usize)
+      .map(|i| format!("line 0\nline 1\nversion {i} payload body\n").into_bytes())
+      .collect();
+    // Delta bases: rev0=NONE, rev1->0, rev2->0 (evicted!), rev3->2, rev4->3.
+    let f_bases: [Option<usize>; 5] = [None, Some(0), Some(0), Some(2), Some(3)];
+    let mut f_keys: Vec<[u8; 32]> = Vec::new();
+    let mut cs_prev = NULL_NODE;
+    let mut mf_prev = NULL_NODE;
+    let mut f_prev = NULL_NODE;
+    let mut cs_locs = Vec::new();
+    let mut mf_locs = Vec::new();
+    let mut f_locs = Vec::new();
+    let mut to_let_go = Vec::new();
+
+    for rev in 0..5_usize {
+      let ft = &f_texts[rev];
+      let f_node = crate::node::compute(&f_prev, &NULL_NODE, ft).unwrap();
+      let (raw_or_delta, base_rev, base_key) = match f_bases[rev] {
+        None => (ft.clone(), crate::index::NONE, None),
+        Some(b) => {
+          let mut d = Vec::new();
+          crate::delta::encode_lines(&f_texts[b], ft, &mut d).unwrap();
+          (d, u32::try_from(b).unwrap(), Some(f_keys[b]))
+        }
+      };
+      let (f_sr, f_loc, f_len) = add_chunk(&raw_or_delta, base_rev, base_key, ft);
+      f_keys.push(f_sr.text);
+      rows.insert((b"f.txt".to_vec(), f_node), f_sr);
+      f_locs.push((f_loc, f_len));
+
+      let mut f_hex = Vec::new();
+      crate::pushkey::encode_hex(&f_node, &mut f_hex);
+      let mut m_text = b"f.txt\0".to_vec();
+      m_text.extend_from_slice(&f_hex);
+      m_text.push(b'\n');
+      let m_node = crate::node::compute(&mf_prev, &NULL_NODE, &m_text).unwrap();
+      let (m_sr, m_loc, m_len) = add_chunk(&m_text, crate::index::NONE, None, &m_text);
+      rows.insert((crate::push::intake::MANIFEST_PATH.to_vec(), m_node), m_sr);
+      mf_locs.push((m_loc, m_len));
+
+      let mut m_hex = Vec::new();
+      crate::pushkey::encode_hex(&m_node, &mut m_hex);
+      let mut c_text = m_hex;
+      c_text.extend_from_slice(format!("\nauthor\n{rev} 0\nf.txt\n\nmsg {rev}").as_bytes());
+      let c_node = crate::node::compute(&cs_prev, &NULL_NODE, &c_text).unwrap();
+      let (c_sr, c_loc, c_len) = add_chunk(&c_text, crate::index::NONE, None, &c_text);
+      rows.insert((crate::push::intake::CHANGELOG_PATH.to_vec(), c_node), c_sr);
+      cs_locs.push((c_loc, c_len));
+
+      let c_cid = store.put_object(&c_text).unwrap();
+      let m_cid = store.put_object(&m_text).unwrap();
+      let f_cid = store.put_object(ft).unwrap();
+      index
+        .append_changesets(
+          &mut store,
+          &[NewChangeset {
+            node: c_node,
+            p1: cs_prev,
+            p2: NULL_NODE,
+            flags: 0,
+            len: u64::try_from(c_text.len()).unwrap(),
+            text: c_cid,
+            manifest: m_node,
+            closed: false,
+            branch: b"default",
+          }],
+        )
+        .unwrap();
+      index
+        .append_revisions(
+          &mut store,
+          Log::Manifest,
+          &[NewRevision {
+            node: m_node,
+            p1: mf_prev,
+            p2: NULL_NODE,
+            link: c_node,
+            flags: 0,
+            len: u64::try_from(m_text.len()).unwrap(),
+            bytes: m_cid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      index
+        .append_revisions(
+          &mut store,
+          Log::File(b"f.txt"),
+          &[NewRevision {
+            node: f_node,
+            p1: f_prev,
+            p2: NULL_NODE,
+            link: c_node,
+            flags: 0,
+            len: u64::try_from(ft.len()).unwrap(),
+            bytes: f_cid,
+            block: None,
+          }],
+        )
+        .unwrap();
+      to_let_go.push(c_cid);
+      to_let_go.push(m_cid);
+      to_let_go.push(f_cid);
+      cs_prev = c_node;
+      mf_prev = m_node;
+      f_prev = f_node;
+    }
+    for cid in to_let_go {
+      let _ = store.let_go_object_landed(&cid, &|_| None);
+    }
+
+    let mut kept = index.kept_snapshot();
+    for (log, locs) in [
+      (Log::Changelog, &cs_locs),
+      (Log::Manifest, &mf_locs),
+      (Log::File(b"f.txt"), &f_locs),
+    ] {
+      let lens: Vec<u32> = locs.iter().map(|&(_, l)| l).collect();
+      let BeginSizedLog::Fresh(planned) = index
+        .begin_sized_log(
+          &store,
+          &mut kept,
+          log,
+          ToSize {
+            from: 0,
+            lengths: &lens,
+            streamable: true,
+          },
+        )
+        .unwrap()
+      else {
+        panic!("expected Fresh");
+      };
+      encoded.push((
+        planned.number_key.unwrap(),
+        planned.number.to_be_bytes().to_vec(),
+      ));
+      let mut off = 0_u64;
+      for (rev, &(loc, len)) in locs.iter().enumerate() {
+        let (sk, sb, sl) = HgIndex::sized_row_bytes_with_locator(
+          planned.number,
+          u32::try_from(rev).unwrap(),
+          ChunkSpan { offset: off, len },
+          loc,
+        );
+        off = off.saturating_add(u64::from(len));
+        encoded.push((sk.to_vec(), sb[..sl].to_vec()));
+      }
+    }
+    encoded.sort_by(|a, b| a.0.cmp(&b.0));
+    let new_rows: Vec<slates_vcs::NewRow<'_>> = encoded
+      .iter()
+      .map(|(k, v)| slates_vcs::NewRow {
+        key: k,
+        contents: &[],
+        payload: v,
+      })
+      .collect();
+    index
+      .insert_sized_tail_batch(&mut store, &new_rows, kept, true)
+      .unwrap();
+
+    let state = State {
+      roots: &[],
+      bookmarks: &[],
+      publishing: true,
+      markers: &[],
+    };
+    let mut view_room = Admission::new(8 << 20);
+    let view = Indexed::new(
+      &index,
+      &store,
+      state,
+      (StepCopy::unlearned(64 * 1024, 64), &mut view_room),
+    )
+    .unwrap();
+    let mut heads_hex = Vec::new();
+    crate::pushkey::encode_hex(&cs_prev, &mut heads_hex);
+    let mut out_room = Admission::new(8 << 20);
+    let outgoing = crate::serve::pull::outgoing(&view, &heads_hex, &[], &mut out_room).unwrap();
+
+    let (want_wire, wide_whole, wide_stored, wide_texts) =
+      drive_b10_walk(&view, &outgoing, &rows, &chunks, &texts, false);
+    assert_eq!((wide_whole, wide_stored, wide_texts), (0, 5, 0));
+
+    let (got_wire, whole_sent, stored_sent, narrow_texts) =
+      drive_b10_walk(&view, &outgoing, &rows, &chunks, &texts, true);
+    assert_eq!(
+      (whole_sent, stored_sent, narrow_texts),
+      (1, 4, 1),
+      "only rev2 (missing rev0) may fall back whole; rev3 and rev4 must stay in locator key space"
+    );
+    verify_b10_file_revs(&want_wire, &got_wire, &f_texts);
   }
 }

@@ -106,17 +106,27 @@ const ZLIB_FLEVEL_SHIFT: u8 = 6;
 /// `LEN = 0x0000`, `NLEN = 0xFFFF`), terminating a parallel `FlushCompress::Sync` zlib stream.
 pub const ZLIB_FINAL_BLOCK: [u8; 5] = [0x01, 0x00, 0x00, 0xFF, 0xFF];
 
-/// Format: RFC 1951 `Z_SYNC_FLUSH` 4-byte trailing empty stored block marker (`LEN=0, NLEN=0xFFFF`).
-const ZLIB_SYNC_MARKER: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
-
 /// Format: RFC 1950 §9 largest prime smaller than 65536 used as Adler-32 modulus.
 const ADLER32_MOD: u32 = 65_521;
 
 /// Format: RFC 1950 §9 maximum input bytes summed before modular reduction without overflowing `u32`.
 const ADLER32_NMAX: usize = 5_552;
 
-/// Format: byte length of the 4-byte RFC 1950 Adler-32 trailer plus 5-byte [`ZLIB_FINAL_BLOCK`].
-const ZLIB_SYNC_EXTRA_BYTES: u64 = 16;
+/// Format: RFC 1951 §3.2.4 worst-case `Z_SYNC_FLUSH` empty stored block overhead (1 bit-alignment
+/// + BFINAL/BTYPE header byte plus 4-byte `LEN`/`NLEN` trailer `00 00 FF FF`).
+const ZLIB_SYNC_FLUSH_BYTES: u64 = 5;
+
+/// Format: byte length of [`ZLIB_FINAL_BLOCK`] (RFC 1951 §3.2.4 final empty stored DEFLATE block).
+const ZLIB_FINAL_BLOCK_BYTES: u64 = 5;
+
+/// Format: RFC 1950 §2.2 4-byte big-endian Adler-32 trailer length.
+const ZLIB_ADLER32_BYTES: u64 = 4;
+
+/// Format: exact extra upper-bound bytes beyond `compression::bound(Engine::Zlib, plain_len)` for
+/// a single-slice sync-flushed RFC 1950 stream (`5` sync flush + `5` [`ZLIB_FINAL_BLOCK`] + `4`
+/// Adler-32 trailer = `14` bytes).
+const ZLIB_SYNC_EXTRA_BYTES: u64 =
+  ZLIB_SYNC_FLUSH_BYTES + ZLIB_FINAL_BLOCK_BYTES + ZLIB_ADLER32_BYTES;
 
 /// Measured boot-time codec speed and compression ratio on a deterministic VCS-like corpus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,14 +207,20 @@ fn build_calibration_corpus() -> Vec<u8> {
   buf
 }
 
-/// Measures single-core compression throughput and ratio for `engine` at `level` on a deterministic
-/// [`CALIBRATION_SAMPLE_BYTES`] corpus using `now_ns` (R3 boot calibration; `< 0.2 ms`).
-pub fn calibrate_engine(
+/// Builds the deterministic structured VCS-like [`CALIBRATION_SAMPLE_BYTES`] buffer once so
+/// daemon boot calibration reuses it across all calibrated engines and staging-copy probes (R3).
+pub fn calibration_corpus() -> Vec<u8> {
+  build_calibration_corpus()
+}
+
+/// Measures single-core compression throughput and ratio for `engine` at `level` on a pre-built
+/// `corpus` using `now_ns` without retaining `KEPT_ZLIB_COMPRESS` TLS state (R3 boot calibration).
+pub fn calibrate_engine_with_corpus(
   engine: Engine,
   level: i32,
+  corpus: &[u8],
   now_ns: fn() -> u64,
 ) -> Option<EngineCalibration> {
-  let corpus = build_calibration_corpus();
   let in_bytes = to_u64(corpus.len());
   if engine == Engine::Uncompressed {
     return Some(EngineCalibration {
@@ -215,16 +231,27 @@ pub fn calibrate_engine(
   }
   let mut out = Vec::with_capacity(usize::try_from(compression::bound(engine, in_bytes)).ok()?);
   // One warm pass initializes codec tables; the timed pass measures steady-state encode speed.
-  compression::compress(engine, level, &corpus, &mut out).ok()?;
+  compression::compress_uncached(engine, level, corpus, &mut out).ok()?;
   out.clear();
   let started = now_ns();
-  compression::compress(engine, level, &corpus, &mut out).ok()?;
+  compression::compress_uncached(engine, level, corpus, &mut out).ok()?;
   let elapsed = now_ns().saturating_sub(started).max(1);
   Some(EngineCalibration {
     encode_ns: elapsed,
     in_bytes,
     out_bytes: to_u64(out.len()),
   })
+}
+
+/// Measures single-core compression throughput and ratio for `engine` at `level` on a deterministic
+/// [`CALIBRATION_SAMPLE_BYTES`] corpus using `now_ns` (R3 boot calibration; `< 0.2 ms`).
+pub fn calibrate_engine(
+  engine: Engine,
+  level: i32,
+  now_ns: fn() -> u64,
+) -> Option<EngineCalibration> {
+  let corpus = build_calibration_corpus();
+  calibrate_engine_with_corpus(engine, level, &corpus, now_ns)
 }
 
 /// Encodes the 2-byte RFC 1950 zlib stream header for DEFLATE compression `level` (`0..=9`).
@@ -351,6 +378,76 @@ impl ZlibSliceCompressor {
   }
 }
 
+/// Grows `out` fallibly when full so `flate2::Compress::compress_vec` always receives `avail_out > 0`.
+fn reserve_sync_output(out: &mut Vec<u8>) -> Result<(), compression::EncodeRefusal> {
+  if out.len() < out.capacity() {
+    return Ok(());
+  }
+  out
+    .try_reserve(1)
+    .map_err(|_| compression::EncodeRefusal::OutOfMemory {
+      engine: Engine::Zlib,
+      asked: to_u64(out.capacity()),
+    })
+}
+
+/// Feeds all of `plain` into `enc` with `FlushCompress::None` before the deterministic sync drain.
+fn feed_zlib_sync_input(
+  enc: &mut flate2::Compress,
+  plain: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<(), compression::EncodeRefusal> {
+  let mut read = 0_usize;
+  while read < plain.len() {
+    reserve_sync_output(out)?;
+    let rest = plain.get(read..).unwrap_or_default();
+    let before_in = enc.total_in();
+    let before_out = out.len();
+    let _status = enc
+      .compress_vec(rest, out, flate2::FlushCompress::None)
+      .map_err(|_| compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync slice refused",
+      })?;
+    let step = usize::try_from(enc.total_in().saturating_sub(before_in)).unwrap_or(0);
+    read = read.saturating_add(step);
+    if step == 0 && out.len() == before_out && out.len() < out.capacity() {
+      return Err(compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync slice made no progress",
+      });
+    }
+  }
+  Ok(())
+}
+
+/// Drains `enc` deterministically with `FlushCompress::Sync` on empty input until `avail_out > 0`
+/// remains after `compress_vec` returns `Status::Ok` (RFC 1951 byte-aligned sync boundary without
+/// matching payload bytes against a suffix heuristic).
+fn drain_zlib_sync(
+  enc: &mut flate2::Compress,
+  out: &mut Vec<u8>,
+) -> Result<(), compression::EncodeRefusal> {
+  loop {
+    reserve_sync_output(out)?;
+    let status = enc
+      .compress_vec(&[], out, flate2::FlushCompress::Sync)
+      .map_err(|_| compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync drain refused",
+      })?;
+    if out.len() < out.capacity() {
+      if matches!(status, flate2::Status::Ok | flate2::Status::BufError) {
+        return Ok(());
+      }
+      return Err(compression::EncodeRefusal::Engine {
+        engine: Engine::Zlib,
+        reason: "raw deflate sync drain ended stream unexpectedly",
+      });
+    }
+  }
+}
+
 /// Compresses `plain` as one independent byte-aligned raw RFC 1951 DEFLATE slice (`FlushCompress::Sync`,
 /// ending with `00 00 FF FF`, `BFINAL = 0`) and computes `adler32(plain)` in the same worker turn.
 /// Concatenating slices between [`zlib_stream_header`] and [`ZLIB_FINAL_BLOCK`] + combined Adler-32
@@ -372,37 +469,8 @@ pub fn compress_zlib_sync_slice(
       engine: Engine::Zlib,
       asked: to_u64(cap),
     })?;
-  let mut read = 0_usize;
-  loop {
-    let rest = plain.get(read..).unwrap_or_default();
-    if out.len() == out.capacity() {
-      out
-        .try_reserve(1)
-        .map_err(|_| compression::EncodeRefusal::OutOfMemory {
-          engine: Engine::Zlib,
-          asked: to_u64(out.capacity()),
-        })?;
-    }
-    let before_in = enc.total_in();
-    let before_out = out.len();
-    let _status = enc
-      .compress_vec(rest, &mut out, flate2::FlushCompress::Sync)
-      .map_err(|_| compression::EncodeRefusal::Engine {
-        engine: Engine::Zlib,
-        reason: "raw deflate sync slice refused",
-      })?;
-    let step = usize::try_from(enc.total_in().saturating_sub(before_in)).unwrap_or(0);
-    read = read.saturating_add(step);
-    if read >= plain.len() && out.len() < out.capacity() && out.ends_with(&ZLIB_SYNC_MARKER) {
-      break;
-    }
-    if step == 0 && out.len() == before_out && out.len() < out.capacity() {
-      return Err(compression::EncodeRefusal::Engine {
-        engine: Engine::Zlib,
-        reason: "raw deflate sync slice made no progress",
-      });
-    }
-  }
+  feed_zlib_sync_input(enc, plain, &mut out)?;
+  drain_zlib_sync(enc, &mut out)?;
   Ok((out, adler32(plain)))
 }
 
@@ -528,8 +596,10 @@ pub struct Streamed {
   media_type: &'static [u8],
   /// The body's `0.2` header, until the first step writes it.
   head: Option<Vec<u8>>,
-  /// The stream's compressor.
-  compressor: compression::StreamCompressor,
+  /// The stream's compressor, initialized lazily on the first [`Streamed::step`] call so external
+  /// parallel drivers (`ParallelZlibStream` via [`Streamed::step_plain`]) never allocate an unused
+  /// ~256 KiB inline `StreamCompressor::Zlib`.
+  compressor: Option<compression::StreamCompressor>,
   /// Its engine, whose bound is charged before each slice is compressed.
   engine: Engine,
   /// Compression level selected for [`Self::engine`].
@@ -762,15 +832,20 @@ impl Streamed {
     }
     self.plain_bytes = self.plain_bytes.saturating_add(to_u64(plain.len()));
     let comp_start = crate::revlog_chunk::now_ns();
-    let put = self
-      .compressor
-      .put(&plain, out)
-      .map_err(Refused::Compression);
+    let compressor = match &mut self.compressor {
+      Some(compressor) => compressor,
+      None => {
+        let created = compression::StreamCompressor::new(self.engine, self.level)
+          .map_err(Refused::Compression)?;
+        self.compressor.insert(created)
+      }
+    };
+    let put = compressor.put(&plain, out).map_err(Refused::Compression);
     plain.clear();
     self.scratch = plain;
     put?;
     if !more {
-      self.compressor.finish(out).map_err(Refused::Compression)?;
+      compressor.finish(out).map_err(Refused::Compression)?;
     }
     self.compress_ns = self
       .compress_ns
@@ -811,7 +886,7 @@ pub fn begin(
     return Begun::Streamed(Box::new(Streamed {
       media_type: MEDIA_TYPE_V1,
       head: None,
-      compressor: compression::StreamCompressor::Uncompressed,
+      compressor: None,
       engine: Engine::Uncompressed,
       level: 0,
       compress_ns: 0,
@@ -832,7 +907,7 @@ pub fn begin(
         return Begun::Streamed(Box::new(Streamed {
           media_type: MEDIA_TYPE_V1,
           head: None,
-          compressor: compression::StreamCompressor::Uncompressed,
+          compressor: None,
           engine: Engine::Uncompressed,
           level: 0,
           compress_ns: 0,
@@ -946,8 +1021,12 @@ fn streaming(
       MEDIA_TYPE_V2
     }
   };
-  let compressor = compression::StreamCompressor::new(choice.engine, choice.level)
-    .map_err(Refused::Compression)?;
+  if !choice.engine.levels().contains(&choice.level) {
+    return Err(Refused::Compression(compression::EncodeRefusal::Level {
+      engine: choice.engine,
+      level: choice.level,
+    }));
+  }
   if let session::Producing::Bundle(bundle) = &mut answering {
     bundle.set_compression_engine(choice.engine);
   }
@@ -961,7 +1040,7 @@ fn streaming(
   Ok(Streamed {
     media_type,
     head: Some(head),
-    compressor,
+    compressor: None,
     engine: choice.engine,
     level: choice.level,
     compress_ns: 0,
@@ -1200,14 +1279,14 @@ fn streamed(
   let caps = http::protocol_caps(request, admission)?;
   let length = to_u64(stream.len());
   if caps.has(READS_V2) {
-    if prefer_uncompressed {
+    let engines = readable(&caps, admission)?;
+    if prefer_uncompressed && engines.contains(&Engine::Uncompressed) {
       let plain = Compression {
         engine: Engine::Uncompressed,
         level: 0,
       };
       return framed(stream, Media::V2, plain, admission);
     }
-    let engines = readable(&caps, admission)?;
     if !engines.is_empty() {
       let choice = compressor.choose(Media::V2, &engines, length);
       return chosen(stream, Media::V2, choice, &engines, admission);
@@ -1340,6 +1419,116 @@ mod parallel_zlib_tests {
         cal.out_bytes,
         cal.in_bytes
       );
+    }
+  }
+
+  /// R1 Blocker #5 (`KEPT_ZLIB_DECOMPRESS` / `KEPT_ZLIB_COMPRESS` TLS leak on off-shard threads).
+  /// Do: on fresh worker threads with clean TLS, (a) decode a zlib revlog chunk through
+  /// `SliceDecoder` (`decode_chunks_slice_with`) and (b) run `calibrate_engine(Engine::Zlib, 1, ...)`.
+  /// Expect: both TLS pools remain at 0 entries after completion.
+  #[test]
+  fn r1_b5_slice_decoder_and_calibration_leave_zlib_tls_empty() {
+    let dec_kept = std::thread::spawn(|| {
+      let plain = b"zlib revlog chunk payload for off-shard slice decoder\n".repeat(16);
+      let mut stored = Vec::new();
+      compression::compress(Engine::Zlib, 1, &plain, &mut stored).expect("compress zlib");
+      let spec = super::super::getbundle::DecodeChunkSpec {
+        start: 0,
+        end: u32::try_from(stored.len()).unwrap(),
+        is_chunk: true,
+        most: u64::try_from(plain.len()).unwrap() * 2,
+      };
+      let mut decoder = super::super::getbundle::SliceDecoder::default();
+      let step = crate::render::StepCopy::unlearned(64 * 1024, 64);
+      let out = super::super::getbundle::decode_chunks_slice_with(
+        &mut decoder,
+        &stored,
+        &[spec],
+        u64::try_from(plain.len()).unwrap() * 2,
+        step,
+      );
+      assert_eq!(out.data, plain);
+      drop(decoder);
+      compression::kept_zlib_decompress_count()
+    })
+    .join()
+    .expect("decoder thread");
+    assert_eq!(
+      dec_kept, 0,
+      "SliceDecoder must not leak flate2::Decompress into KEPT_ZLIB_DECOMPRESS TLS"
+    );
+
+    let comp_kept = std::thread::spawn(|| {
+      fn mono_ns() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let origin = START.get_or_init(std::time::Instant::now);
+        u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+      }
+      let _ = calibrate_engine(Engine::Zlib, 1, mono_ns).expect("zlib calibration");
+      compression::kept_zlib_compress_count()
+    })
+    .join()
+    .expect("calibration thread");
+    assert_eq!(
+      comp_kept, 0,
+      "boot calibration must bypass KEPT_ZLIB_COMPRESS TLS"
+    );
+  }
+
+  /// R1 P3 (`streamed()` must check `engines.contains(&Engine::Uncompressed)` before emitting v2
+  /// `none`, and `compress_zlib_sync_slice` must drain deterministically even when plain input
+  /// literally ends in `00 00 FF FF`).
+  #[test]
+  fn r1_p3_streamed_advertised_engines_and_literal_sync_marker() {
+    struct FixedZlib;
+    impl Compressor for FixedZlib {
+      fn choose(&mut self, _media: Media, engines: &[Engine], _length: u64) -> Compression {
+        assert!(engines.contains(&Engine::Zlib));
+        Compression {
+          engine: Engine::Zlib,
+          level: 1,
+        }
+      }
+    }
+
+    let request = Request {
+      query: b"cmd=getbundle",
+      headers: &[(b"X-HgProto-1", b"0.1 0.2 comp=zlib")],
+      body: &[],
+    };
+    let mut room = Admission::new(1 << 20);
+    let (media, body) = streamed(
+      b"abort-or-stream-body",
+      true,
+      &request,
+      &mut FixedZlib,
+      &mut room,
+    )
+    .expect("streamed with zlib-only client");
+    assert_eq!(media, MEDIA_TYPE_V2);
+    assert!(
+      body.starts_with(b"\x04zlib"),
+      "must not send unadvertised none engine to zlib-only client; got prefix {:?}",
+      &body[..body.len().min(8)]
+    );
+
+    // Literal trailing 00 00 FF FF in plain data must never truncate FlushCompress::Sync drain.
+    for level in [0_i32, 1_i32] {
+      let mut plain = vec![0xA5_u8; 4096];
+      plain.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+      let mut scratch = ZlibSliceCompressor::default();
+      let (comp, part_adler) =
+        compress_zlib_sync_slice(&mut scratch, level, &plain).expect("sync slice");
+      let mut wire = Vec::new();
+      wire.extend_from_slice(&zlib_stream_header(level).expect("header"));
+      wire.extend_from_slice(&comp);
+      wire.extend_from_slice(&ZLIB_FINAL_BLOCK);
+      wire.extend_from_slice(&part_adler.to_be_bytes());
+      let mut inflated = Vec::new();
+      let mut inflate_room = Admission::new(1 << 20);
+      compression::inflate(Engine::Zlib, &wire, &mut inflate_room, &mut inflated)
+        .expect("inflate literal sync-marker payload");
+      assert_eq!(inflated, plain);
     }
   }
 }
