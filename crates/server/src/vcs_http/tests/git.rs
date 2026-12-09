@@ -2880,3 +2880,231 @@ fn w13_2_a1_cold_and_large_want_content_length_vs_chunked_at_head() {
   let decoded = decode_http_chunked(&chunked_wire);
   assert_eq!(extract_v2_pack(&decoded), expected_pack);
 }
+
+/// Reads one complete HTTP/1.1 response carrying `Content-Length` from a persistent keep-alive
+/// `TcpStream` (without closing or waiting for EOF), returning `(head, body, leftover_bytes)`.
+fn read_keepalive_content_length_reply(
+  tcp: &mut std::net::TcpStream,
+  buf: &mut Vec<u8>,
+) -> (String, Vec<u8>) {
+  use std::io::Read;
+  let mut chunk = [0u8; 4096];
+  while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+    let n = tcp.read(&mut chunk).expect("read keep-alive head");
+    assert!(n > 0, "EOF before keep-alive HTTP head");
+    buf.extend_from_slice(&chunk[..n]);
+  }
+  let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+  let head = std::str::from_utf8(&buf[..head_end])
+    .expect("utf8 head")
+    .to_owned();
+  let content_len: usize = header_value(&head, "Content-Length")
+    .expect("keep-alive reply must carry Content-Length")
+    .parse()
+    .expect("numeric Content-Length");
+  let body_start = head_end + 4;
+  let total_needed = body_start + content_len;
+  while buf.len() < total_needed {
+    let n = tcp.read(&mut chunk).expect("read keep-alive body");
+    assert!(n > 0, "EOF before exact Content-Length body completed");
+    buf.extend_from_slice(&chunk[..n]);
+  }
+  let body = buf[body_start..total_needed].to_vec();
+  buf.drain(..total_needed);
+  (head, body)
+}
+
+/// Drives a cold `Transfer-Encoding: chunked` `POST /<repo>/git-upload-pack` pausing before body
+/// bytes, asserting A-722 `StatusMode::AtHead`, exact pack bytes, and ZERO false
+/// `DIRECT_PACK_CONTENT_LENGTH_HITS` increment.
+fn assert_chunked_cold_post_never_counts_content_length(
+  port: u16,
+  repo: &str,
+  req: &[u8],
+  expected_pack: &[u8],
+) {
+  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
+  use std::io::{Read, Write};
+
+  let cl_before = direct_pack_content_length_hits();
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect chunked cold");
+  let head_wire = format!(
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Transfer-Encoding: chunked\r\n\
+     Connection: close\r\n\r\n"
+  );
+  tcp.write_all(head_wire.as_bytes()).expect("write head");
+  let at_head = read_http_head(&mut tcp);
+  let at_head_str = std::str::from_utf8(&at_head).expect("utf8 head");
+  assert!(at_head_str.starts_with("HTTP/1.1 200 OK\r\n"));
+  assert_eq!(
+    header_value(at_head_str, "Transfer-Encoding"),
+    Some("chunked")
+  );
+  assert_eq!(header_value(at_head_str, "Content-Length"), None);
+  let chunk_head = format!("{:x}\r\n", req.len());
+  tcp.write_all(chunk_head.as_bytes()).expect("chunk len");
+  tcp.write_all(req).expect("chunk data");
+  tcp.write_all(b"\r\n0\r\n\r\n").expect("chunk end");
+  let mut tail = Vec::new();
+  tcp.read_to_end(&mut tail).expect("read chunked body");
+  let head_end = at_head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+  let mut wire = at_head[head_end..].to_vec();
+  wire.extend_from_slice(&tail);
+  let decoded = decode_http_chunked(&wire);
+  let cl_after = direct_pack_content_length_hits();
+  assert_eq!(extract_v2_pack(&decoded), expected_pack);
+  assert_eq!(
+    cl_after, cl_before,
+    "chunked AtHead cold POST must NOT increment DIRECT_PACK_CONTENT_LENGTH_HITS"
+  );
+}
+
+/// Drives two sequential HTTP/1.1 requests over ONE persistent TCP connection: a cold
+/// `Content-Length` `DirectPack` POST followed immediately by `GET /info/refs`.
+fn assert_keepalive_reuse_after_cold_direct_pack(
+  port: u16,
+  repo: &str,
+  req: &[u8],
+  expected_pack: &[u8],
+) {
+  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_store::upload::w12d_tests::extract_v2_pack;
+  use std::io::Write;
+
+  let cl_before = direct_pack_content_length_hits();
+  let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect keep-alive");
+  let req1 = format!(
+    "POST /{repo}/git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Content-Type: application/x-git-upload-pack-request\r\n\
+     Content-Length: {}\r\n\r\n",
+    req.len()
+  );
+  tcp.write_all(req1.as_bytes()).expect("write req1 head");
+  tcp.write_all(req).expect("write req1 body");
+  let mut rx_buf = Vec::new();
+  let (head1, body1) = read_keepalive_content_length_reply(&mut tcp, &mut rx_buf);
+  let cl_after = direct_pack_content_length_hits();
+  assert!(head1.starts_with("HTTP/1.1 200 OK\r\n"), "head1={head1}");
+  assert_eq!(header_value(&head1, "Transfer-Encoding"), None);
+  assert_eq!(extract_v2_pack(&body1), expected_pack);
+  assert!(
+    cl_after > cl_before,
+    "cold keep-alive DirectPack POST must increment DIRECT_PACK_CONTENT_LENGTH_HITS"
+  );
+
+  // Immediately issue request #2 on the exact same TCP socket (no framing desync).
+  let req2 = format!(
+    "GET /{repo}/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+     Host: 127.0.0.1:{port}\r\n\
+     {OWNER_BASIC}\r\n\
+     Git-Protocol: version=2\r\n\
+     Connection: close\r\n\r\n"
+  );
+  tcp.write_all(req2.as_bytes()).expect("write req2");
+  let (head2, body2) = read_keepalive_content_length_reply(&mut tcp, &mut rx_buf);
+  assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"), "head2={head2}");
+  assert!(
+    String::from_utf8_lossy(&body2).contains("version 2"),
+    "2nd request on reused keep-alive TCP socket must return valid v2 advertisement"
+  );
+}
+
+/// W13.2-A1 R1 (2, 5a, 5b): Do drive over live loopback HTTP (1) a cold-cache
+/// `Transfer-Encoding: chunked` POST asserting `DIRECT_PACK_CONTENT_LENGTH_HITS` does NOT
+/// increment, (2) a persistent HTTP/1.1 keep-alive connection issuing a 2nd request on the same
+/// TCP socket right after a cold `Content-Length` `DirectPack` reply, and (3) a non-`DirectPack`
+/// incremental `Content-Length` POST (`want child` + `have parent`) asserting
+/// `Transfer-Encoding: chunked`, zero `DIRECT_PACK_CONTENT_LENGTH_HITS` increment, and a valid
+/// incremental packfile.
+#[test]
+fn w13_2_a1_chunked_cold_post_keepalive_reuse_and_incremental_fetch() {
+  use crate::vcs_http::git::upload::direct_pack_content_length_hits;
+  use crate::vcs_store::upload::w12d_tests::{
+    build_child_commit_push, build_seeded_pack_push, extract_v2_pack, v2_fetch_req,
+  };
+  use slates_git::pktline::{self, Packet};
+  use slates_ipc::protocol::{ObjectFormat as WireFormat, VcsTool as WireTool};
+
+  let (daemon, port) = start_live_http_daemon();
+  let daemon_ref = daemon.0.as_ref().expect("running daemon");
+  let (commit1, expected_pack, push1) = build_seeded_pack_push(8, 8_192);
+  let (commit2, push2) = build_child_commit_push(commit1, b"incremental-child-blob-payload");
+
+  for repo in ["w13-chunked-cold.git", "w13-keepalive.git", "w13-incr.git"] {
+    crate::test_store::create_on(
+      daemon_ref,
+      0,
+      &principal(OWNER),
+      (repo, WireTool::Git, WireFormat::Sha1, "main"),
+    );
+    push_pack_over_http(port, repo, &push1);
+  }
+  push_pack_over_http(port, "w13-incr.git", &push2);
+
+  let cold_req = v2_fetch_req(commit1, true);
+  assert_chunked_cold_post_never_counts_content_length(
+    port,
+    "w13-chunked-cold.git",
+    &cold_req,
+    &expected_pack,
+  );
+  assert_keepalive_reuse_after_cold_direct_pack(
+    port,
+    "w13-keepalive.git",
+    &cold_req,
+    &expected_pack,
+  );
+
+  // Non-DirectPack `Content-Length` incremental fetch (`have commit1`, `want commit2`) must fall
+  // back cleanly to `Transfer-Encoding: chunked` without incrementing `Content-Length` hits.
+  let mut incr_req = Vec::new();
+  pktline::write(Packet::Data(b"command=fetch\n"), &mut incr_req).unwrap();
+  pktline::write(Packet::Delim, &mut incr_req).unwrap();
+  pktline::write(
+    Packet::Data(format!("want {commit2}\n").as_bytes()),
+    &mut incr_req,
+  )
+  .unwrap();
+  pktline::write(
+    Packet::Data(format!("have {commit1}\n").as_bytes()),
+    &mut incr_req,
+  )
+  .unwrap();
+  pktline::write(Packet::Data(b"ofs-delta\n"), &mut incr_req).unwrap();
+  pktline::write(Packet::Data(b"no-progress\n"), &mut incr_req).unwrap();
+  pktline::write(Packet::Data(b"done\n"), &mut incr_req).unwrap();
+  pktline::write(Packet::Flush, &mut incr_req).unwrap();
+
+  let cl_before = direct_pack_content_length_hits();
+  let (head_inc, body_inc) = send_content_length_upload_post(port, "w13-incr.git", &incr_req);
+  let cl_after = direct_pack_content_length_hits();
+  assert!(
+    head_inc.starts_with("HTTP/1.1 200 OK\r\n"),
+    "head={head_inc}"
+  );
+  assert_eq!(
+    header_value(&head_inc, "Transfer-Encoding"),
+    Some("chunked"),
+    "incremental non-DirectPack POST must emit Transfer-Encoding: chunked: {head_inc}"
+  );
+  assert_eq!(header_value(&head_inc, "Content-Length"), None);
+  assert_eq!(
+    cl_after, cl_before,
+    "incremental fetch must NOT increment DIRECT_PACK_CONTENT_LENGTH_HITS"
+  );
+  let decoded = decode_http_chunked(&body_inc);
+  let pack = extract_v2_pack(&decoded);
+  assert!(
+    pack.starts_with(b"PACK"),
+    "incremental reply must carry valid PACK"
+  );
+}

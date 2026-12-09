@@ -119,11 +119,11 @@ pub(super) enum Framing {
 }
 
 impl Framing {
-  /// The most bytes of the pack one packet carries.
+  /// The most bytes of the pack one packet carries (clamped to [`MAX_BAND_DATA`]).
   fn data(self) -> usize {
     match self {
       Framing::V2(_) | Framing::Raw => MAX_BAND_DATA,
-      Framing::Band { data } => data,
+      Framing::Band { data } => data.min(MAX_BAND_DATA),
     }
   }
 
@@ -1596,7 +1596,11 @@ mod direct_pack_reply_len_tests {
       let take = left.min(room).min(pack.step);
       for offset in 0..take {
         let idx = pack.sent.saturating_add(offset);
-        out.push(u8::try_from(idx % 251).unwrap());
+        let byte = idx
+          .checked_rem(251)
+          .and_then(|value| u8::try_from(value).ok())
+          .unwrap_or(0);
+        out.push(byte);
       }
       pack.sent = pack.sent.saturating_add(take);
       Ok(pack.sent < pack.total)

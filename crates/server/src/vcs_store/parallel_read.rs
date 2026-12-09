@@ -1193,17 +1193,27 @@ fn validate_plan_plain_window(
 /// Cancellation-safe RAII guard releasing a `ShardBudget::reserve` credit back to its exact
 /// owning `(shard, state_generation)` once no `BulkPool` helpers remain active (`AGENTS.md` §3).
 ///
-/// Safely `Send` without `unsafe`: `slates-rt` pins shard tasks to their owning shard thread, and
-/// both `Drop` and [`Self::can_defer_on_current_state`] require an exact
-/// `crate::state::current_owner() == Some(owner)` match before borrowing or crediting
-/// `state.store.budget` (so a cross-shard drop or stale guard across `state::take()` /
-/// `state::install()` can never borrow or credit the wrong shard's `ShardState`).
+/// Safely `Send` without `unsafe` so async shard tasks (`Exchange`, `DirectPackParallel`,
+/// `parallel_write`) satisfy `slates_rt::futures::spawn`'s `Send` bound while relying on
+/// `slates-rt`'s single-thread task-pinning invariant (every spawned shard task executes and drops
+/// strictly on its owning shard OS thread). Both `Drop` and [`Self::can_defer_on_current_state`]
+/// require an exact `crate::state::current_owner() == Some(owner)` match before borrowing or
+/// crediting `state.store.budget`, so a cross-shard drop or stale guard across `state::take()` /
+/// `state::install()` can never borrow or credit the wrong shard's `ShardState`.
 pub(crate) struct ShardBudgetGuard {
   reservation: Option<Reservation>,
   owner: Option<(u16, u64)>,
 }
 
 impl ShardBudgetGuard {
+  /// Empty zero-byte guard holding no `ShardBudget` reservation.
+  pub(crate) const fn empty() -> Self {
+    Self {
+      reservation: None,
+      owner: None,
+    }
+  }
+
   /// Wraps an already-acquired `ShardBudget` `reservation` bound to `owner = (shard, generation)`.
   pub(crate) fn from_reservation(owner: (u16, u64), reservation: Reservation) -> Self {
     Self {
@@ -1217,10 +1227,7 @@ impl ShardBudgetGuard {
   pub(crate) fn acquire(budget: ParallelReadBudget, bytes: u64) -> Result<Self, ParallelReadError> {
     reclaim_settled_cancellations();
     if bytes == 0 {
-      return Ok(Self {
-        reservation: None,
-        owner: None,
-      });
+      return Ok(Self::empty());
     }
     match budget {
       ParallelReadBudget::Cap(available) => {
@@ -1230,10 +1237,7 @@ impl ShardBudgetGuard {
             available,
           });
         }
-        Ok(Self {
-          reservation: None,
-          owner: None,
-        })
+        Ok(Self::empty())
       }
       ParallelReadBudget::Shard => {
         let outcome = crate::state::with_state(|state| {
@@ -1266,9 +1270,36 @@ impl ShardBudgetGuard {
     }
   }
 
+  /// Splits up to `take` charged bytes out into a sibling RAII guard on the same owning
+  /// `(shard, state_generation)` without touching `ShardBudget`.
+  pub(crate) fn split(&mut self, take: u64) -> Self {
+    let Some(res) = self.reservation.as_mut() else {
+      return Self::empty();
+    };
+    let grant = take.min(res.bytes);
+    if grant == 0 {
+      return Self::empty();
+    }
+    res.bytes = res.bytes.saturating_sub(grant);
+    let owner = self.owner;
+    if res.bytes == 0 {
+      self.reservation = None;
+      self.owner = None;
+    }
+    Self {
+      reservation: Some(Reservation { bytes: grant }),
+      owner,
+    }
+  }
+
+  /// Releases up to `bytes` immediately back to the owning shard's `ShardBudget`.
+  pub(crate) fn release_part(&mut self, bytes: u64) {
+    drop(self.split(bytes));
+  }
+
   /// Whether this guard holds a live `ShardBudget` reservation whose owning `(shard, generation)`
   /// is still the live, unfenced `ShardState` installed on this thread.
-  fn can_defer_on_current_state(&self) -> bool {
+  pub(crate) fn can_defer_on_current_state(&self) -> bool {
     self.reservation.is_some()
       && self.owner.is_some_and(|owner| {
         crate::state::current_owner() == Some(owner) && crate::state::is_generation_live(owner.1)
@@ -1295,7 +1326,7 @@ impl ShardBudgetGuard {
 
   /// Drops any held reservation handle during shard teardown (`state::take` / fenced state / stale
   /// generation) so `Drop` will not attempt a state borrow after the shard is gone.
-  fn discard_on_teardown(&mut self) {
+  pub(crate) fn discard_on_teardown(&mut self) {
     let _ = self.reservation.take();
     self.owner = None;
   }

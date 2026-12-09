@@ -1778,6 +1778,7 @@ async fn run_counting_http_fetch(
       service: slates_git::http::Service::UploadPack,
       version: slates_git::http::Version::V2,
       advertise: false,
+      allow_fixed_reply: true,
     })
     .expect("start upload exchange");
   exchange.body(body).await.expect("feed fetch body");
@@ -2151,6 +2152,7 @@ fn remote_upload_suppresses_empty_choosing_chunks_and_populates_edge_cache() {
               reader: owner_principal(),
               version: slates_git::http::Version::V2,
               advertise: false,
+              allow_fixed_reply: true,
               request: req_body,
               edge_room: ORACLE_ROOM,
               keepalive_ns: crate::config::GIT_KEEPALIVE_NS,

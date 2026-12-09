@@ -407,6 +407,7 @@ async fn prepare_remote_upload(
     service: Service::UploadPack,
     version: spec.version,
     advertise: spec.advertise,
+    allow_fixed_reply: spec.allow_fixed_reply,
   };
   let mut exchange = services
     .start(&start)
@@ -459,7 +460,11 @@ async fn run_remote_upload_on_owner(
       return;
     }
   };
-  let fixed_len = crate::vcs_http::Exchange::fixed_reply_len(&exchange);
+  let fixed_len = if spec.allow_fixed_reply {
+    crate::vcs_http::Exchange::fixed_reply_len(&exchange)
+  } else {
+    None
+  };
   if sender.send(RemoteReply::FixedLen(fixed_len)).await.is_err() {
     return;
   }
@@ -1232,22 +1237,8 @@ impl DirectPaddedU64 {
   }
 }
 
-/// Cache-line-padded atomic `usize` (`#[repr(align(128))]`, `AGENTS.md` §3) bounding active
-/// transient cloned `LOG_FILE` FDs held by `DirectPackParallel` workers.
-#[repr(align(128))]
-struct DirectPaddedUsize(core::sync::atomic::AtomicUsize);
-
-impl DirectPaddedUsize {
-  const fn new() -> Self {
-    Self(core::sync::atomic::AtomicUsize::new(0))
-  }
-}
-
 /// Process-wide non-vacuity counter mirroring [`DIRECT_PACK_PARALLEL_BYTES`].
 static DIRECT_PACK_PARALLEL_BYTES_TOTAL: DirectPaddedU64 = DirectPaddedU64::new();
-
-/// Active daemon-wide transient cloned `LOG_FILE` FD permits held by `DirectPackParallel` batches.
-static DIRECT_ACTIVE_FDS: DirectPaddedUsize = DirectPaddedUsize::new();
 
 /// Process-wide verified extent bytes read through `DirectPackParallel` (W13.2-A1 non-vacuity).
 #[cfg(test)]
@@ -1278,6 +1269,7 @@ const PKT_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const PKT_HEX_BITS: u32 = 4;
 
 /// Encodes `len` (packet bytes including header) into a 4-byte lowercase hex Git pkt-line header.
+/// (`slates_git::pktline::header` is `pub(crate)`, so this crate keeps one clean local encoder.)
 fn encode_pktline_header(len: usize) -> [u8; slates_git::pktline::HEADER_LEN] {
   let mut header = [b'0'; slates_git::pktline::HEADER_LEN];
   let mut rest = len;
@@ -1295,559 +1287,67 @@ fn encode_pktline_header(len: usize) -> [u8; slates_git::pktline::HEADER_LEN] {
 const MAX_PLAN_SEGMENT_BYTES: u64 =
   (u32::MAX as u64) - ((u32::MAX as u64) % (slates_store::store::PIECE_BYTES as u64));
 
-/// Derived: reserve at least half of live `ShardBudget::admittable()` headroom for concurrent
-/// sibling fetches/pushes when sizing each parallel `DirectPack` wave (R3).
-const WAVE_BUDGET_DIVISOR: u64 = 2;
-
-/// Shape: upper bound on concurrent live or draining cancelled `DirectPackParallel` waves in one
-/// process (256 slots x 128 B = 32 KiB static BSS, untouched pages unmapped).
-const MAX_DIRECT_CANCEL_SLOTS: usize = 256;
-
-/// Format: bit shift placing a cancel slot's 32-bit generation in the upper half of its packed
-/// `AtomicU64` coordination word (even = free, odd = live).
-const DIRECT_CANCEL_GEN_SHIFT: u32 = 32;
-
-/// Format: bit 31 of a cancel slot's word; set when an awaiting `DirectPackParallel` wave drops
-/// mid-flight so helpers abort before their next allocation or `pread`.
-const DIRECT_CANCELLED_BIT: u64 = 1_u64 << 31;
-
-/// Format: bit 30 of a cancel slot's word; set when a cancelled wave has no `ShardBudget` deferral
-/// so the last exiting helper frees the slot directly.
-const DIRECT_ORPHANED_BIT: u64 = 1_u64 << 30;
-
-/// Format: low 30 bits of a cancel slot's word counting live [`DirectHelperCancelGuard`] handles.
-const DIRECT_IN_FLIGHT_MASK: u64 = DIRECT_ORPHANED_BIT - 1;
-
-/// Format: highest even generation claimable from the 32-bit generation field.
-const DIRECT_MAX_EVEN_GEN: u64 = 0xFFFF_FFFE;
-
-/// Per-wave generational cancel/in-flight slot on its own 128-byte cache line (`AGENTS.md` §3).
-#[repr(align(128))]
-struct DirectCancelSlot {
-  word: core::sync::atomic::AtomicU64,
+/// Derived: maximum wave memory share of live `ShardBudget::admittable()` anchored to
+/// `bulk_pool::INBOX_SLOTS` so double-buffered concurrent shard fetches and pushes always keep
+/// live headroom (R3).
+fn derived_wave_budget_cap(admittable: u64) -> slates_machine::Derived<u64> {
+  let share_slots = to_u64(crate::bulk_pool::INBOX_SLOTS).max(1);
+  slates_machine::derived!(
+    admittable.checked_div(share_slots).unwrap_or(0),
+    "ShardBudget::admittable / bulk_pool::INBOX_SLOTS (double-buffered concurrent shard headroom)",
+    ["ShardBudget::admittable", "bulk_pool::INBOX_SLOTS"]
+  )
 }
 
-impl DirectCancelSlot {
-  const fn new() -> Self {
-    Self {
-      word: core::sync::atomic::AtomicU64::new(0),
-    }
+/// Derived: daemon-wide cloned `LOG_FILE` descriptor ceiling shared with `parallel_read`
+/// (`workers.max(1) * INBOX_SLOTS` so R8 inline mode with `workers == 0` keeps a bounded
+/// `INBOX_SLOTS` ceiling without starving concurrent clones).
+fn direct_fd_ceiling(workers: usize) -> usize {
+  super::parallel_read::derived_parallel_fd_budget(workers.max(1)).get()
+}
+
+/// Format: byte overhead of one band-1 pkt-line header (`4`-byte hex length + `1`-byte band id).
+fn band_packet_overhead() -> Option<usize> {
+  slates_git::pktline::MAX_LEN.checked_sub(slates_git::sideband::MAX_BAND_DATA)
+}
+
+/// Counts exact band-1 packet headers starting inside half-open raw pack byte range
+/// `[raw_start, raw_end)` under per-packet payload limit `cap`.
+fn framed_range_headers(
+  (raw_start, raw_end): (u64, u64),
+  cap: core::num::NonZeroUsize,
+) -> Option<u64> {
+  if raw_start > raw_end {
+    return None;
   }
-}
-
-/// Process-wide table of generational cancel slots for active `DirectPackParallel` waves (R2).
-static DIRECT_CANCEL_SLOTS: [DirectCancelSlot; MAX_DIRECT_CANCEL_SLOTS] =
-  [const { DirectCancelSlot::new() }; MAX_DIRECT_CANCEL_SLOTS];
-
-/// Rotating slot hint for O(1) uncontended cancel-slot claims.
-static NEXT_DIRECT_CANCEL_SLOT: DirectPaddedUsize = DirectPaddedUsize::new();
-
-/// RAII permit for one transient cloned `LOG_FILE` descriptor in `DirectPackParallel`.
-struct DirectFdPermit;
-
-impl Drop for DirectFdPermit {
-  fn drop(&mut self) {
-    DIRECT_ACTIVE_FDS
-      .0
-      .fetch_sub(1, core::sync::atomic::Ordering::Release);
+  if raw_start == raw_end {
+    return Some(0);
+  }
+  let pkt = u64::try_from(cap.get()).ok()?;
+  let first_pkt = raw_start.div_ceil(pkt);
+  let last_pkt = raw_end.checked_sub(1)?.checked_div(pkt)?;
+  if last_pkt >= first_pkt {
+    last_pkt.checked_sub(first_pkt)?.checked_add(1)
+  } else {
+    Some(0)
   }
 }
 
-/// RAII reservation of `0..=desired` transient cloned-FD permits bounded by
-/// [`super::parallel_read::derived_parallel_fd_budget`].
-struct DirectFdPermitBatch {
-  remaining: usize,
-}
-
-impl DirectFdPermitBatch {
-  fn try_acquire_up_to(desired: usize, ceiling: usize) -> Self {
-    if desired == 0 || ceiling == 0 {
-      return Self { remaining: 0 };
-    }
-    let mut granted = 0usize;
-    let ok = DIRECT_ACTIVE_FDS
-      .0
-      .fetch_update(
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-        |current| {
-          let take = desired.min(ceiling.saturating_sub(current));
-          if take == 0 {
-            return None;
-          }
-          granted = take;
-          current.checked_add(take)
-        },
-      )
-      .is_ok();
-    Self {
-      remaining: if ok { granted } else { 0 },
-    }
-  }
-
-  fn count(&self) -> usize {
-    self.remaining
-  }
-
-  fn take_one(&mut self) -> Option<DirectFdPermit> {
-    self.remaining = self.remaining.checked_sub(1)?;
-    Some(DirectFdPermit)
-  }
-}
-
-impl Drop for DirectFdPermitBatch {
-  fn drop(&mut self) {
-    if self.remaining > 0 {
-      DIRECT_ACTIVE_FDS
-        .0
-        .fetch_sub(self.remaining, core::sync::atomic::Ordering::Release);
-      self.remaining = 0;
-    }
-  }
-}
-
-/// Helper-owned generational cancel token dropped strictly after `wire`, `reader`, and `_fd_permit`.
-struct DirectHelperCancelGuard {
-  index: u16,
-  generation: u64,
-}
-
-impl DirectHelperCancelGuard {
-  fn is_cancelled(&self) -> bool {
-    DIRECT_CANCEL_SLOTS
-      .get(usize::from(self.index))
-      .is_none_or(|slot| {
-        let word = slot.word.load(core::sync::atomic::Ordering::Acquire);
-        (word >> DIRECT_CANCEL_GEN_SHIFT) != self.generation || (word & DIRECT_CANCELLED_BIT) != 0
-      })
-  }
-}
-
-impl Drop for DirectHelperCancelGuard {
-  fn drop(&mut self) {
-    let Some(slot) = DIRECT_CANCEL_SLOTS.get(usize::from(self.index)) else {
-      return;
-    };
-    let _ = slot.word.fetch_update(
-      core::sync::atomic::Ordering::AcqRel,
-      core::sync::atomic::Ordering::Acquire,
-      |word| {
-        if (word >> DIRECT_CANCEL_GEN_SHIFT) != self.generation {
-          return None;
-        }
-        let next_count = (word & DIRECT_IN_FLIGHT_MASK).checked_sub(1)?;
-        if next_count == 0 && (word & DIRECT_ORPHANED_BIT) != 0 {
-          Some(self.generation.saturating_add(1) << DIRECT_CANCEL_GEN_SHIFT)
-        } else {
-          Some((word & !DIRECT_IN_FLIGHT_MASK) | next_count)
-        }
-      },
-    );
-  }
-}
-
-/// Coordinator-owned generational cancel handle for one active `DirectPackParallel` wave.
-struct DirectCancelHandle {
-  index: u16,
-  generation: u64,
-  armed: bool,
-}
-
-impl DirectCancelHandle {
-  fn claim(task_count: usize) -> Option<(Self, Vec<DirectHelperCancelGuard>)> {
-    let count_u64 = u64::try_from(task_count).ok()?;
-    if count_u64 == 0 || count_u64 > DIRECT_IN_FLIGHT_MASK {
-      return None;
-    }
-    let handle = match Self::try_claim_raw(count_u64) {
-      Some(found) => found,
-      None => {
-        reclaim_direct_cancelled_releases();
-        Self::try_claim_raw(count_u64)?
-      }
-    };
-    Self::build_guards(handle, task_count)
-  }
-
-  fn try_claim_raw(count_u64: u64) -> Option<Self> {
-    let start = NEXT_DIRECT_CANCEL_SLOT
-      .0
-      .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-      .checked_rem(MAX_DIRECT_CANCEL_SLOTS)
-      .unwrap_or(0);
-    for offset in 0..MAX_DIRECT_CANCEL_SLOTS {
-      let idx = start
-        .saturating_add(offset)
-        .checked_rem(MAX_DIRECT_CANCEL_SLOTS)
-        .unwrap_or(0);
-      let Some(slot_idx) = u16::try_from(idx).ok() else {
-        continue;
-      };
-      let Some(slot) = DIRECT_CANCEL_SLOTS.get(idx) else {
-        continue;
-      };
-      let current = slot.word.load(core::sync::atomic::Ordering::Acquire);
-      let generation = current >> DIRECT_CANCEL_GEN_SHIFT;
-      if (generation & 1) != 0 || generation >= DIRECT_MAX_EVEN_GEN {
-        continue;
-      }
-      let live_gen = generation.saturating_add(1);
-      let desired = (live_gen << DIRECT_CANCEL_GEN_SHIFT) | count_u64;
-      if slot
-        .word
-        .compare_exchange(
-          current,
-          desired,
-          core::sync::atomic::Ordering::AcqRel,
-          core::sync::atomic::Ordering::Acquire,
-        )
-        .is_ok()
-      {
-        return Some(Self {
-          index: slot_idx,
-          generation: live_gen,
-          armed: true,
-        });
-      }
-    }
-    None
-  }
-
-  fn build_guards(
-    mut handle: Self,
-    task_count: usize,
-  ) -> Option<(Self, Vec<DirectHelperCancelGuard>)> {
-    let mut guards = Vec::new();
-    if guards.try_reserve_exact(task_count).is_err() {
-      handle.force_release_unused();
-      return None;
-    }
-    for _ in 0..task_count {
-      guards.push(DirectHelperCancelGuard {
-        index: handle.index,
-        generation: handle.generation,
-      });
-    }
-    Some((handle, guards))
-  }
-
-  fn force_release_unused(&mut self) {
-    if !self.armed {
-      return;
-    }
-    self.armed = false;
-    if let Some(slot) = DIRECT_CANCEL_SLOTS.get(usize::from(self.index)) {
-      slot.word.store(
-        self.generation.saturating_add(1) << DIRECT_CANCEL_GEN_SHIFT,
-        core::sync::atomic::Ordering::Release,
-      );
-    }
-  }
-
-  fn mark_cancelled(&self) {
-    if !self.armed {
-      return;
-    }
-    let Some(slot) = DIRECT_CANCEL_SLOTS.get(usize::from(self.index)) else {
-      return;
-    };
-    let _ = slot.word.fetch_update(
-      core::sync::atomic::Ordering::AcqRel,
-      core::sync::atomic::Ordering::Acquire,
-      |word| {
-        ((word >> DIRECT_CANCEL_GEN_SHIFT) == self.generation)
-          .then_some(word | DIRECT_CANCELLED_BIT)
-      },
-    );
-  }
-
-  fn try_release_if_settled(&mut self) -> bool {
-    if !self.armed {
-      return true;
-    }
-    let Some(slot) = DIRECT_CANCEL_SLOTS.get(usize::from(self.index)) else {
-      self.armed = false;
-      return true;
-    };
-    let released = slot
-      .word
-      .fetch_update(
-        core::sync::atomic::Ordering::AcqRel,
-        core::sync::atomic::Ordering::Acquire,
-        |word| {
-          if (word >> DIRECT_CANCEL_GEN_SHIFT) != self.generation
-            || (word & DIRECT_IN_FLIGHT_MASK) != 0
-          {
-            return None;
-          }
-          Some(self.generation.saturating_add(1) << DIRECT_CANCEL_GEN_SHIFT)
-        },
-      )
-      .is_ok();
-    if released {
-      self.armed = false;
-    }
-    released
-  }
-
-  fn cancel_and_orphan(&mut self) {
-    if !self.armed {
-      return;
-    }
-    self.armed = false;
-    let Some(slot) = DIRECT_CANCEL_SLOTS.get(usize::from(self.index)) else {
-      return;
-    };
-    let _ = slot.word.fetch_update(
-      core::sync::atomic::Ordering::AcqRel,
-      core::sync::atomic::Ordering::Acquire,
-      |word| {
-        if (word >> DIRECT_CANCEL_GEN_SHIFT) != self.generation {
-          return None;
-        }
-        if (word & DIRECT_IN_FLIGHT_MASK) == 0 {
-          Some(self.generation.saturating_add(1) << DIRECT_CANCEL_GEN_SHIFT)
-        } else {
-          Some(word | DIRECT_CANCELLED_BIT | DIRECT_ORPHANED_BIT)
-        }
-      },
-    );
-  }
-}
-
-impl Drop for DirectCancelHandle {
-  fn drop(&mut self) {
-    if self.armed {
-      self.cancel_and_orphan();
-    }
-  }
-}
-
-/// Generation-bound RAII `ShardBudget` reservation held by `DirectPackParallel` plans, waves, and
-/// pre-framed ready slabs. Releases strictly on the owning `(shard, generation)` thread.
-struct DirectBudgetGuard {
-  bytes: u64,
-  owner: Option<(u16, u64)>,
-}
-
-impl DirectBudgetGuard {
-  const fn empty() -> Self {
-    Self {
-      bytes: 0,
-      owner: None,
-    }
-  }
-
-  fn acquire(bytes: u64) -> Option<Self> {
-    reclaim_direct_cancelled_releases();
-    if bytes == 0 {
-      return Some(Self::empty());
-    }
-    let owner = crate::state::with_state(|state| {
-      let generation = crate::state::current_generation()?;
-      state.store.grow(bytes).ok()?;
-      Some((state.shard, generation))
-    })
-    .flatten()?;
-    Some(Self {
-      bytes,
-      owner: Some(owner),
-    })
-  }
-
-  /// Splits `take` charged bytes out into a child RAII guard without touching `ShardBudget`.
-  fn split(&mut self, take: u64) -> Self {
-    let grant = take.min(self.bytes);
-    self.bytes = self.bytes.saturating_sub(grant);
-    let owner = if grant > 0 { self.owner } else { None };
-    if self.bytes == 0 {
-      self.owner = None;
-    }
-    Self {
-      bytes: grant,
-      owner,
-    }
-  }
-
-  /// Releases `release_bytes` immediately back to the owning shard's `ShardBudget`.
-  fn release_part(&mut self, release_bytes: u64) {
-    let part = self.split(release_bytes);
-    drop(part);
-  }
-
-  fn can_defer_on_current_state(&self) -> bool {
-    self.bytes > 0
-      && self
-        .owner
-        .is_some_and(|(_, generation)| crate::state::is_generation_live(generation))
-  }
-
-  fn discard_on_teardown(&mut self) {
-    self.bytes = 0;
-    self.owner = None;
-  }
-}
-
-impl Drop for DirectBudgetGuard {
-  fn drop(&mut self) {
-    let bytes = core::mem::take(&mut self.bytes);
-    let Some(owner) = self.owner.take() else {
-      return;
-    };
-    if bytes == 0 || crate::state::current_generation() != Some(owner.1) {
-      return;
-    }
-    let mut left = bytes;
-    let access = crate::state::try_with_state(|state| {
-      if crate::state::current_generation() == Some(owner.1) && owner.0 == state.shard && left > 0 {
-        state
-          .store
-          .budget
-          .release(slates_mem::budget::Reservation { bytes: left });
-        left = 0;
-      }
-    });
-    if matches!(access, Err(crate::state::StateAccess::Borrowed)) && left > 0 {
-      defer_direct_credit(owner, left);
-    }
-  }
-}
-
-/// Cancelled `DirectPackParallel` wave waiting for active `BulkPool` helpers to drop before
-/// returning `ShardBudget` on the owning shard thread.
-struct PendingDirectRelease {
-  cancel: DirectCancelHandle,
-  budget: DirectBudgetGuard,
-}
-
-impl Drop for PendingDirectRelease {
-  fn drop(&mut self) {
-    self.cancel.cancel_and_orphan();
-    self.budget.discard_on_teardown();
-  }
-}
-
-std::thread_local! {
-  static PENDING_DIRECT_RELEASES: core::cell::RefCell<Vec<PendingDirectRelease>> =
-    const { core::cell::RefCell::new(Vec::new()) };
-  static PENDING_DIRECT_CREDITS: core::cell::Cell<Option<((u16, u64), u64)>> =
-    const { core::cell::Cell::new(None) };
-}
-
-fn defer_direct_credit(owner: (u16, u64), bytes: u64) {
-  let _ = PENDING_DIRECT_CREDITS.try_with(|cell| {
-    let merged = match cell.get() {
-      Some((prev_owner, prev_bytes)) if prev_owner == owner => {
-        (owner, prev_bytes.saturating_add(bytes))
-      }
-      _ => (owner, bytes),
-    };
-    cell.set(Some(merged));
-  });
-}
-
-fn defer_direct_cancelled_release(cancel: DirectCancelHandle, budget: DirectBudgetGuard) {
-  let mut entry = Some((cancel, budget));
-  let _ = PENDING_DIRECT_RELEASES.try_with(|cell| {
-    if let Ok(mut pending) = cell.try_borrow_mut()
-      && let Some((cancel, budget)) = entry.take()
-    {
-      pending.push(PendingDirectRelease { cancel, budget });
-    }
-  });
-  if let Some((mut cancel, mut budget)) = entry {
-    cancel.cancel_and_orphan();
-    budget.discard_on_teardown();
-  }
-}
-
-/// Reclaims any settled cancelled `DirectPackParallel` wave reservations and coalesced credits on
-/// the calling shard thread.
-fn reclaim_direct_cancelled_releases() {
-  if let Ok(Some((owner, bytes))) = PENDING_DIRECT_CREDITS.try_with(core::cell::Cell::take) {
-    let guard = DirectBudgetGuard {
-      bytes,
-      owner: Some(owner),
-    };
-    drop(guard);
-  }
-  let mut ready = Vec::new();
-  let _ = PENDING_DIRECT_RELEASES.try_with(|cell| {
-    let Ok(mut pending) = cell.try_borrow_mut() else {
-      return;
-    };
-    let mut idx = 0usize;
-    while idx < pending.len() {
-      let settled = pending
-        .get_mut(idx)
-        .is_some_and(|entry| entry.cancel.try_release_if_settled());
-      if settled {
-        ready.push(pending.swap_remove(idx));
-      } else {
-        idx = idx.saturating_add(1);
-      }
-    }
-  });
-  for mut done in ready {
-    let budget = core::mem::replace(&mut done.budget, DirectBudgetGuard::empty());
-    drop(budget);
-  }
-}
-
-/// Guard armed across `BulkPool::run_batch` for one `DirectPackParallel` wave: cancels helpers and
-/// defers `ShardBudget` release until all helpers settle if dropped mid-await (`ClientGone`).
-struct InFlightDirectGuard {
-  budget: Option<DirectBudgetGuard>,
-  cancel: Option<DirectCancelHandle>,
-}
-
-impl InFlightDirectGuard {
-  fn new(budget: DirectBudgetGuard, cancel: DirectCancelHandle) -> Self {
-    Self {
-      budget: Some(budget),
-      cancel: Some(cancel),
-    }
-  }
-
-  fn disarm(mut self) -> Option<DirectBudgetGuard> {
-    let budget = self.budget.take()?;
-    if let Some(mut cancel) = self.cancel.take()
-      && !cancel.try_release_if_settled()
-    {
-      cancel.mark_cancelled();
-      if budget.can_defer_on_current_state() {
-        defer_direct_cancelled_release(cancel, budget);
-      } else {
-        let mut budget = budget;
-        cancel.cancel_and_orphan();
-        budget.discard_on_teardown();
-      }
-      return None;
-    }
-    Some(budget)
-  }
-}
-
-impl Drop for InFlightDirectGuard {
-  fn drop(&mut self) {
-    let Some(mut cancel) = self.cancel.take() else {
-      return;
-    };
-    cancel.mark_cancelled();
-    if cancel.try_release_if_settled() {
-      return;
-    }
-    if let Some(mut budget) = self.budget.take() {
-      if budget.can_defer_on_current_state() {
-        defer_direct_cancelled_release(cancel, budget);
-      } else {
-        cancel.cancel_and_orphan();
-        budget.discard_on_teardown();
-      }
-    } else {
-      cancel.cancel_and_orphan();
-    }
-  }
+/// Exact in-place header slack (`headers * band_overhead`, excluding any trailing flush) needed
+/// ahead of raw bytes `[raw_start, raw_end)` inside `wire` before framing forward in place.
+fn extent_header_slack(
+  (raw_start, raw_end): (u64, u64),
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Result<usize, slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let Some(cap) = band_packet_cap else {
+    return Ok(0);
+  };
+  let headers = framed_range_headers((raw_start, raw_end), cap).ok_or(StoreError::BadRow)?;
+  let overhead = u64::try_from(band_packet_overhead().ok_or(StoreError::BadRow)?)
+    .map_err(|_| StoreError::BadRow)?;
+  let slack_u64 = headers.checked_mul(overhead).ok_or(StoreError::BadRow)?;
+  usize::try_from(slack_u64).map_err(|_| StoreError::BadRow)
 }
 
 /// Computes exact framed wire byte length emitted for raw pack range `[raw_start, raw_end)`
@@ -1865,22 +1365,9 @@ pub(crate) fn framed_range_wire_len(
   let Some(cap) = band_packet_cap else {
     return usize::try_from(raw_len).ok();
   };
-  let pkt = u64::try_from(cap.get()).ok()?;
-  let band_overhead =
-    u64::try_from(slates_git::pktline::MAX_LEN.checked_sub(slates_git::sideband::MAX_BAND_DATA)?)
-      .ok()?;
+  let band_overhead = u64::try_from(band_packet_overhead()?).ok()?;
   let flush_len = u64::try_from(DIRECT_FLUSH_PKT.len()).ok()?;
-  let headers = if raw_len == 0 {
-    0_u64
-  } else {
-    let first_pkt = raw_start.div_ceil(pkt);
-    let last_pkt = raw_end.checked_sub(1)?.checked_div(pkt)?;
-    if last_pkt >= first_pkt {
-      last_pkt.checked_sub(first_pkt)?.checked_add(1)?
-    } else {
-      0_u64
-    }
-  };
+  let headers = framed_range_headers((raw_start, raw_end), cap)?;
   let flush = if raw_end == pack_len {
     flush_len
   } else {
@@ -1890,6 +1377,120 @@ pub(crate) fn framed_range_wire_len(
     .checked_add(headers.checked_mul(band_overhead)?)?
     .checked_add(flush)?;
   usize::try_from(total).ok()
+}
+
+/// Writes one 5-byte band-1 pkt-line header at `wire[write_pos .. write_pos + overhead]`.
+fn write_band_header_at(
+  wire: &mut [u8],
+  write_pos: usize,
+  pkt_payload: u64,
+  overhead: usize,
+) -> Result<usize, slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let pkt_len = usize::try_from(pkt_payload).map_err(|_| StoreError::BadRow)?;
+  let hdr_end = write_pos
+    .checked_add(slates_git::pktline::HEADER_LEN)
+    .ok_or(StoreError::BadRow)?;
+  let band_end = write_pos.checked_add(overhead).ok_or(StoreError::BadRow)?;
+  let hdr_dst = wire.get_mut(write_pos..hdr_end).ok_or(StoreError::BadRow)?;
+  hdr_dst.copy_from_slice(&encode_pktline_header(pkt_len.saturating_add(overhead)));
+  let band_slot = wire.get_mut(hdr_end).ok_or(StoreError::BadRow)?;
+  *band_slot = slates_git::sideband::Band::Data.byte();
+  Ok(band_end)
+}
+
+/// Byte cursors for in-place forward banded framing inside a pre-sized wire slab.
+struct InPlaceCursor {
+  write_pos: usize,
+  src_pos: usize,
+  raw_pos: u64,
+}
+
+/// Frames one packet (or partial packet) in place at `cursor`, keeping `write_pos <= src_pos`
+/// strictly and skipping `copy_within` when the final bytes are already aligned.
+fn frame_one_packet_in_place(
+  wire: &mut [u8],
+  cursor: &mut InPlaceCursor,
+  remaining: usize,
+  pack_len: u64,
+  pkt: u64,
+  overhead: usize,
+) -> Result<usize, slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let in_pkt = cursor.raw_pos.checked_rem(pkt).unwrap_or(0);
+  if in_pkt == 0 {
+    let pkt_payload = pack_len.saturating_sub(cursor.raw_pos).min(pkt);
+    cursor.write_pos = write_band_header_at(wire, cursor.write_pos, pkt_payload, overhead)?;
+  }
+  if cursor.write_pos > cursor.src_pos {
+    return Err(StoreError::BadRow);
+  }
+  let room_in_pkt = usize::try_from(pkt.saturating_sub(in_pkt)).map_err(|_| StoreError::BadRow)?;
+  let take = remaining.min(room_in_pkt);
+  let src_end = cursor.src_pos.checked_add(take).ok_or(StoreError::BadRow)?;
+  if cursor.write_pos < cursor.src_pos {
+    wire.copy_within(cursor.src_pos..src_end, cursor.write_pos);
+  }
+  cursor.write_pos = cursor
+    .write_pos
+    .checked_add(take)
+    .ok_or(StoreError::BadRow)?;
+  cursor.src_pos = src_end;
+  cursor.raw_pos = cursor
+    .raw_pos
+    .checked_add(u64::try_from(take).map_err(|_| StoreError::BadRow)?)
+    .ok_or(StoreError::BadRow)?;
+  Ok(take)
+}
+
+/// Frames raw pack bytes already loaded right-aligned at
+/// `wire[out_pos + header_slack .. out_pos + header_slack + raw_len]` forward IN-PLACE into
+/// `wire[out_pos .. out_pos + extent_wire_len]` (`write_pos <= src_pos` strictly at every packet,
+/// skipping the copy on the final already-aligned packet; zero scratch allocation, zero `unsafe`).
+pub(crate) fn frame_extent_in_place(
+  wire: &mut [u8],
+  out_pos: usize,
+  (raw_start, raw_len, pack_len): (u64, usize, u64),
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Result<usize, slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let raw_len_u64 = u64::try_from(raw_len).map_err(|_| StoreError::BadRow)?;
+  let raw_end = raw_start
+    .checked_add(raw_len_u64)
+    .ok_or(StoreError::BadRow)?;
+  let Some(cap) = band_packet_cap else {
+    return Ok(raw_len);
+  };
+  let pkt = u64::try_from(cap.get()).map_err(|_| StoreError::BadRow)?;
+  let overhead = band_packet_overhead().ok_or(StoreError::BadRow)?;
+  let header_slack = extent_header_slack((raw_start, raw_end), Some(cap))?;
+  let mut cursor = InPlaceCursor {
+    write_pos: out_pos,
+    src_pos: out_pos
+      .checked_add(header_slack)
+      .ok_or(StoreError::BadRow)?,
+    raw_pos: raw_start,
+  };
+  let mut remaining = raw_len;
+  while remaining > 0 {
+    let take = frame_one_packet_in_place(wire, &mut cursor, remaining, pack_len, pkt, overhead)?;
+    remaining = remaining.saturating_sub(take);
+  }
+  if cursor.raw_pos == pack_len {
+    let flush_end = cursor
+      .write_pos
+      .checked_add(DIRECT_FLUSH_PKT.len())
+      .ok_or(StoreError::BadRow)?;
+    let dst = wire
+      .get_mut(cursor.write_pos..flush_end)
+      .ok_or(StoreError::BadRow)?;
+    dst.copy_from_slice(DIRECT_FLUSH_PKT);
+    cursor.write_pos = flush_end;
+  }
+  cursor
+    .write_pos
+    .checked_sub(out_pos)
+    .ok_or(StoreError::BadRow)
 }
 
 /// Appends raw pack slice `raw` covering `[raw_offset, raw_offset + raw.len())` of `pack_len` into
@@ -1903,14 +1504,13 @@ pub(crate) fn append_framed_slice(
   pack_len: u64,
   band_packet_cap: Option<core::num::NonZeroUsize>,
 ) -> Result<(), slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
   let Some(cap) = band_packet_cap else {
     out.extend_from_slice(raw);
     return Ok(());
   };
-  let pkt = u64::try_from(cap.get()).map_err(|_| slates_store::store::StoreError::BadRow)?;
-  let overhead = slates_git::pktline::MAX_LEN
-    .checked_sub(slates_git::sideband::MAX_BAND_DATA)
-    .ok_or(slates_store::store::StoreError::BadRow)?;
+  let pkt = u64::try_from(cap.get()).map_err(|_| StoreError::BadRow)?;
+  let overhead = band_packet_overhead().ok_or(StoreError::BadRow)?;
   let band_byte = slates_git::sideband::Band::Data.byte();
   let mut pos = raw_offset;
   let mut rest = raw;
@@ -1918,22 +1518,17 @@ pub(crate) fn append_framed_slice(
     let in_pkt = pos.checked_rem(pkt).unwrap_or(0);
     if in_pkt == 0 {
       let pkt_payload = pack_len.saturating_sub(pos).min(pkt);
-      let pkt_len =
-        usize::try_from(pkt_payload).map_err(|_| slates_store::store::StoreError::BadRow)?;
+      let pkt_len = usize::try_from(pkt_payload).map_err(|_| StoreError::BadRow)?;
       out.extend_from_slice(&encode_pktline_header(pkt_len.saturating_add(overhead)));
       out.push(band_byte);
     }
-    let room_in_pkt = usize::try_from(pkt.saturating_sub(in_pkt))
-      .map_err(|_| slates_store::store::StoreError::BadRow)?;
+    let room_in_pkt =
+      usize::try_from(pkt.saturating_sub(in_pkt)).map_err(|_| StoreError::BadRow)?;
     let take = rest.len().min(room_in_pkt);
-    let (chunk, tail) = rest
-      .split_at_checked(take)
-      .ok_or(slates_store::store::StoreError::BadRow)?;
+    let (chunk, tail) = rest.split_at_checked(take).ok_or(StoreError::BadRow)?;
     out.extend_from_slice(chunk);
-    let take_u64 = u64::try_from(take).map_err(|_| slates_store::store::StoreError::BadRow)?;
-    pos = pos
-      .checked_add(take_u64)
-      .ok_or(slates_store::store::StoreError::BadRow)?;
+    let take_u64 = u64::try_from(take).map_err(|_| StoreError::BadRow)?;
+    pos = pos.checked_add(take_u64).ok_or(StoreError::BadRow)?;
     rest = tail;
   }
   if pos == pack_len {
@@ -1942,18 +1537,44 @@ pub(crate) fn append_framed_slice(
   Ok(())
 }
 
+/// One parked read-only `LOG_FILE` descriptor paired with its RAII `FdPermit` from the single
+/// shared `parallel_read::ACTIVE_CLONED_FDS` ceiling.
+///
+/// Field drop order is load-bearing: `reader` closes the OS descriptor strictly before
+/// `_fd_permit` returns its permit.
+struct ParkedReader {
+  reader: slates_store::verify::ImmutableLogReader,
+  _fd_permit: super::parallel_read::FdPermit,
+}
+
 /// One pre-verified, pre-framed wire slab ready for zero-copy emission, holding its exact
-/// `ShardBudget` reservation until popped.
+/// `ShardBudgetGuard` reservation until emitted and dropped.
+///
+/// Field drop order is load-bearing: `wire` frees its heap buffer strictly before `budget`
+/// releases `ShardBudget`.
 struct ReadyWireSlab {
   wire: Vec<u8>,
-  _budget: DirectBudgetGuard,
+  budget: super::parallel_read::ShardBudgetGuard,
+}
+
+/// Staged inline segment (`plan.extents.is_empty()`) sliced on demand into bounded
+/// `<= window_bytes` slabs so staged packs never allocate or charge one giant slab.
+///
+/// Field drop order is load-bearing: `spans` frees inline buffers before `budget` releases
+/// `ShardBudget`.
+struct PendingInlineSegment {
+  spans: std::collections::VecDeque<slates_store::verify::InlineSpan>,
+  span_offset: usize,
+  raw_cursor: u64,
+  seg_end: u64,
+  budget: super::parallel_read::ShardBudgetGuard,
 }
 
 /// One contiguous bucket of `VerifiedExtent`s dispatched to a `BulkPool` worker for parallel
-/// `read_and_verify_extent` + fused sideband framing.
+/// `read_and_verify_extent` + in-place sideband framing.
 ///
-/// Field drop order is load-bearing: `reader` closes before `_fd_permit` returns its permit, and
-/// `cancel` decrements `in_flight` last.
+/// Field drop order is load-bearing: `parked_reader` closes its OS FD and returns its `FdPermit`
+/// strictly before `cancel` decrements `in_flight`.
 struct DirectBucketTask {
   bucket_idx: usize,
   extents: Vec<slates_store::verify::VerifiedExtent>,
@@ -1963,78 +1584,191 @@ struct DirectBucketTask {
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
   return_reader: bool,
-  reader: slates_store::verify::ImmutableLogReader,
-  _fd_permit: Option<DirectFdPermit>,
-  cancel: DirectHelperCancelGuard,
+  parked_reader: ParkedReader,
+  cancel: super::parallel_read::HelperCancelGuard,
 }
 
 /// Output of one [`DirectBucketTask`] returned from `BulkPool` to the coordinator shard.
 ///
-/// Field drop order is load-bearing: `wire` frees heap memory strictly before `_cancel` decrements
-/// `in_flight`.
+/// Field drop order is load-bearing: `returned_reader` and `wire` release FD/heap resources
+/// strictly before `_cancel` decrements `in_flight`.
 struct DirectBucketResult {
   bucket_idx: usize,
   verified_bytes: u64,
-  returned_reader: Option<slates_store::verify::ImmutableLogReader>,
+  returned_reader: Option<ParkedReader>,
   wire: Result<Vec<u8>, slates_store::store::StoreError>,
-  _cancel: DirectHelperCancelGuard,
+  _cancel: super::parallel_read::HelperCancelGuard,
 }
 
-/// Computes exact `(raw_start, raw_end, max_extent_read, wire_bytes, scratch_bytes)` for a
-/// contiguous bucket of tight `VerifiedExtent`s.
+/// Internal step refusal for [`DirectPackParallel`], separating pre-first-emission resource
+/// saturation (seamless fallback to `Answer::write_within`, zero HTTP `503`) from terminal
+/// storage/integrity errors.
+enum DirectStepError {
+  FallbackPreEmit,
+  Terminal(crate::vcs_http::git::upload::DirectPackSlabError),
+}
+
+/// Result of sizing and reserving `ShardBudget` for one `DirectPackParallel` wave.
+enum WavePrep {
+  /// Partitioned buckets, per-bucket retained wire bytes, metadata bytes popped, raw bounds, and
+  /// live wave budget reservation ready for dispatch.
+  Ready {
+    buckets: Vec<Vec<slates_store::verify::VerifiedExtent>>,
+    retained_per_bucket: Vec<u64>,
+    popped_meta: u64,
+    bounds: (u64, u64),
+    budget: super::parallel_read::ShardBudgetGuard,
+  },
+  /// Wave 2+ hit transient budget pressure on an extent larger than `PIECE_BYTES`; drop transient
+  /// FD permits first and re-plan from this raw pack offset at a smaller extent cap.
+  ReplanFrom(u64),
+}
+
+/// Pops an exhausted front `InlineSpan` from `inline` and releases its `ShardBudget` charge.
+fn pop_finished_inline_span(inline: &mut PendingInlineSegment, front_len: usize) {
+  if inline.span_offset < front_len {
+    return;
+  }
+  inline.span_offset = 0;
+  if let Some(done_span) = inline.spans.pop_front() {
+    let bytes = to_u64(done_span.bytes.len());
+    drop(done_span);
+    inline.budget.release_part(bytes);
+  }
+}
+
+/// Drains `take_raw` raw pack bytes from `inline` into `wire` with offset-exact side-band
+/// framing, releasing exhausted `InlineSpan` buffers and their `ShardBudget` charge incrementally.
+fn drain_inline_slab_bytes(
+  inline: &mut PendingInlineSegment,
+  wire: &mut Vec<u8>,
+  (take_raw, pack_len): (usize, u64),
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Result<(), DirectStepError> {
+  use crate::vcs_http::git::upload::DirectPackSlabError;
+  let mut left = take_raw;
+  while left > 0 {
+    let Some(front) = inline.spans.front() else {
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Corrupt));
+    };
+    let front_len = front.bytes.len();
+    let take = left.min(front_len.saturating_sub(inline.span_offset));
+    let slice = front
+      .bytes
+      .get(inline.span_offset..inline.span_offset.saturating_add(take))
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    append_framed_slice(wire, slice, inline.raw_cursor, pack_len, band_packet_cap)
+      .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    inline.raw_cursor = inline.raw_cursor.saturating_add(to_u64(take));
+    inline.span_offset = inline.span_offset.saturating_add(take);
+    left = left.saturating_sub(take);
+    pop_finished_inline_span(inline, front_len);
+  }
+  Ok(())
+}
+
+/// Maps a `StoreError` from extent verification/reading into [`DirectPackSlabError`].
+fn map_store_err_to_slab(
+  err: slates_store::store::StoreError,
+) -> crate::vcs_http::git::upload::DirectPackSlabError {
+  use crate::vcs_http::git::upload::DirectPackSlabError;
+  use slates_store::log::LogError;
+  use slates_store::store::StoreError;
+  match err {
+    StoreError::Log(LogError::Corrupt(_)) => DirectPackSlabError::Corrupt,
+    _ => DirectPackSlabError::Unavailable,
+  }
+}
+
+/// Computes exact `(raw_start, raw_end, wire_bytes)` for a contiguous bucket of tight
+/// `VerifiedExtent`s (zero worker scratch thanks to in-place forward framing).
 fn measure_direct_bucket(
   extents: &[slates_store::verify::VerifiedExtent],
   head_len: usize,
   pack_len: u64,
   band_packet_cap: Option<core::num::NonZeroUsize>,
-) -> Result<(u64, u64, usize, usize, usize), slates_store::store::StoreError> {
-  let first = extents
-    .first()
-    .ok_or(slates_store::store::StoreError::BadRow)?;
+) -> Result<(u64, u64, usize), slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let first = extents.first().ok_or(StoreError::BadRow)?;
   let raw_start = first
     .log_offset
     .checked_sub(first.payload_offset)
-    .ok_or(slates_store::store::StoreError::BadRow)?;
+    .ok_or(StoreError::BadRow)?;
   let mut cursor = raw_start;
-  let mut max_read = 0usize;
   for extent in extents {
     let off = extent
       .log_offset
       .checked_sub(extent.payload_offset)
-      .ok_or(slates_store::store::StoreError::BadRow)?;
+      .ok_or(StoreError::BadRow)?;
     if off != cursor || !extent.is_tight_contiguous() {
-      return Err(slates_store::store::StoreError::BadRow);
+      return Err(StoreError::BadRow);
     }
-    max_read = max_read.max(extent.read_len);
-    let len_u64 =
-      u64::try_from(extent.read_len).map_err(|_| slates_store::store::StoreError::BadRow)?;
-    cursor = cursor
-      .checked_add(len_u64)
-      .ok_or(slates_store::store::StoreError::BadRow)?;
+    let len_u64 = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
+    cursor = cursor.checked_add(len_u64).ok_or(StoreError::BadRow)?;
   }
   let framed = framed_range_wire_len((raw_start, cursor, pack_len), band_packet_cap)
-    .ok_or(slates_store::store::StoreError::BadRow)?;
-  let wire_bytes = head_len
-    .checked_add(framed)
-    .ok_or(slates_store::store::StoreError::BadRow)?;
-  let scratch_bytes = if band_packet_cap.is_some() {
-    max_read
-  } else {
-    0
-  };
-  Ok((raw_start, cursor, max_read, wire_bytes, scratch_bytes))
+    .ok_or(StoreError::BadRow)?;
+  let wire_bytes = head_len.checked_add(framed).ok_or(StoreError::BadRow)?;
+  Ok((raw_start, cursor, wire_bytes))
+}
+
+/// Reads, cryptographically verifies, and frames one tight `VerifiedExtent` directly at the tail
+/// of `wire` in-place (`write_pos <= src_pos` at every packet; zero scratch buffer, zero `unsafe`).
+fn verify_extent_into_wire(
+  reader: &slates_store::verify::ImmutableLogReader,
+  (seal, durable_end): (&[u8; slates_store::log::SEAL_BYTES], u64),
+  extent: &slates_store::verify::VerifiedExtent,
+  (wire, pack_len, band_packet_cap): (&mut Vec<u8>, u64, Option<core::num::NonZeroUsize>),
+) -> Result<(), slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
+  let raw_start = extent
+    .log_offset
+    .checked_sub(extent.payload_offset)
+    .ok_or(StoreError::BadRow)?;
+  let raw_len_u64 = u64::try_from(extent.read_len).map_err(|_| StoreError::BadRow)?;
+  let raw_end = raw_start
+    .checked_add(raw_len_u64)
+    .ok_or(StoreError::BadRow)?;
+  let extent_wire_len = framed_range_wire_len((raw_start, raw_end, pack_len), band_packet_cap)
+    .ok_or(StoreError::BadRow)?;
+  let header_slack = extent_header_slack((raw_start, raw_end), band_packet_cap)?;
+  let out_pos = wire.len();
+  let next_out = out_pos
+    .checked_add(extent_wire_len)
+    .ok_or(StoreError::BadRow)?;
+  let read_start = out_pos
+    .checked_add(header_slack)
+    .ok_or(StoreError::BadRow)?;
+  let read_end = read_start
+    .checked_add(extent.read_len)
+    .ok_or(StoreError::BadRow)?;
+  wire.resize(next_out, 0);
+  let dst = wire
+    .get_mut(read_start..read_end)
+    .ok_or(StoreError::BadRow)?;
+  slates_store::verify::read_and_verify_extent(reader, seal, durable_end, extent, dst, None)?;
+  let written = frame_extent_in_place(
+    wire,
+    out_pos,
+    (raw_start, extent.read_len, pack_len),
+    band_packet_cap,
+  )?;
+  if written != extent_wire_len {
+    return Err(StoreError::BadRow);
+  }
+  Ok(())
 }
 
 /// Reads and cryptographically verifies every extent in `task`, fusing Git sideband framing
-/// directly into ONE exact-sized output `Vec<u8>` while verified blocks sit hot in L1/L2 cache
-/// (and reading straight into `wire` with zero scratch copy on `Framing::Raw`).
+/// in-place directly inside ONE exact-sized output `Vec<u8>` (zero scratch allocation).
 fn verify_and_frame_bucket(
   task: &DirectBucketTask,
 ) -> Result<(u64, Vec<u8>), slates_store::store::StoreError> {
+  use slates_store::store::StoreError;
   if task.cancel.is_cancelled() {
-    return Err(slates_store::store::StoreError::BadRow);
+    return Err(StoreError::BadRow);
   }
-  let (_, _, _, wire_bytes, scratch_bytes) = measure_direct_bucket(
+  let (_, _, wire_bytes) = measure_direct_bucket(
     &task.extents,
     task.head.len(),
     task.pack_len,
@@ -2043,55 +1777,19 @@ fn verify_and_frame_bucket(
   let mut wire = Vec::new();
   wire
     .try_reserve_exact(wire_bytes)
-    .map_err(|_| slates_store::store::StoreError::Sizing("direct pack wire slab past memory"))?;
+    .map_err(|_| StoreError::Sizing("direct pack wire slab past memory"))?;
   wire.extend_from_slice(&task.head);
-  let mut scratch = Vec::new();
-  if scratch_bytes > 0 {
-    scratch
-      .try_reserve_exact(scratch_bytes)
-      .map_err(|_| slates_store::store::StoreError::Sizing("direct pack scratch past memory"))?;
-  }
   let mut verified = 0_u64;
   for extent in &task.extents {
     if task.cancel.is_cancelled() {
-      return Err(slates_store::store::StoreError::BadRow);
+      return Err(StoreError::BadRow);
     }
-    let raw_off = extent
-      .log_offset
-      .checked_sub(extent.payload_offset)
-      .ok_or(slates_store::store::StoreError::BadRow)?;
-    if task.band_packet_cap.is_none() {
-      let base = wire.len();
-      let end = base
-        .checked_add(extent.read_len)
-        .ok_or(slates_store::store::StoreError::BadRow)?;
-      wire.resize(end, 0);
-      let dst = wire
-        .get_mut(base..end)
-        .ok_or(slates_store::store::StoreError::BadRow)?;
-      slates_store::verify::read_and_verify_extent(
-        &task.reader,
-        &task.seal,
-        task.durable_end,
-        extent,
-        dst,
-        None,
-      )?;
-    } else {
-      scratch.resize(extent.read_len, 0);
-      let dst = scratch
-        .get_mut(..extent.read_len)
-        .ok_or(slates_store::store::StoreError::BadRow)?;
-      slates_store::verify::read_and_verify_extent(
-        &task.reader,
-        &task.seal,
-        task.durable_end,
-        extent,
-        dst,
-        None,
-      )?;
-      append_framed_slice(&mut wire, dst, raw_off, task.pack_len, task.band_packet_cap)?;
-    }
+    verify_extent_into_wire(
+      &task.parked_reader.reader,
+      (&task.seal, task.durable_end),
+      extent,
+      (&mut wire, task.pack_len, task.band_packet_cap),
+    )?;
     verified = verified.saturating_add(to_u64(extent.read_len));
   }
   Ok((verified, wire))
@@ -2105,20 +1803,18 @@ fn run_direct_bucket_task(task: DirectBucketTask) -> DirectBucketResult {
     extents,
     head,
     return_reader,
-    reader,
-    _fd_permit,
+    parked_reader,
     cancel,
     ..
   } = task;
   drop(extents);
   drop(head);
   let returned_reader = if return_reader {
-    Some(reader)
+    Some(parked_reader)
   } else {
-    drop(reader);
+    drop(parked_reader);
     None
   };
-  drop(_fd_permit);
   match result {
     Ok((verified_bytes, wire)) if !cancel.is_cancelled() => DirectBucketResult {
       bucket_idx,
@@ -2228,6 +1924,24 @@ fn validate_contiguous_plan_extents(
   cursor == expected_end
 }
 
+/// Validates that `inline` spans contiguously cover `[expected_start, expected_end)` with exact
+/// `flat_offset` progression and returns total raw byte length.
+fn validate_contiguous_inline_spans(
+  inline: &[slates_store::verify::InlineSpan],
+  expected_start: u64,
+  expected_end: u64,
+) -> Option<u64> {
+  let mut rel = 0_u64;
+  let target = expected_end.checked_sub(expected_start)?;
+  for span in inline {
+    if usize::try_from(rel).ok() != Some(span.flat_offset) {
+      return None;
+    }
+    rel = rel.checked_add(to_u64(span.bytes.len()))?;
+  }
+  (rel == target).then_some(target)
+}
+
 /// Partitions `extents` into `bucket_count` contiguous byte-balanced slices.
 fn partition_direct_buckets(
   extents: Vec<slates_store::verify::VerifiedExtent>,
@@ -2270,8 +1984,8 @@ fn partition_direct_buckets(
   buckets
 }
 
-/// Conservative peak RAM estimate for one extent inside a parallel `DirectPack` wave (wire slab
-/// plus temporary worker read scratch when banded).
+/// Exact upper-bound RAM cost for one extent inside a parallel `DirectPack` wave under in-place
+/// framing (single wire slab, zero worker scratch).
 fn estimate_extent_wave_cost(
   read_len: usize,
   band_packet_cap: Option<core::num::NonZeroUsize>,
@@ -2279,32 +1993,132 @@ fn estimate_extent_wave_cost(
   let Some(cap) = band_packet_cap else {
     return to_u64(read_len);
   };
-  let overhead = slates_git::pktline::MAX_LEN.saturating_sub(slates_git::sideband::MAX_BAND_DATA);
+  let overhead = band_packet_overhead().unwrap_or(0);
   let packets = read_len.div_ceil(cap.get()).saturating_add(1);
   to_u64(read_len)
-    .saturating_mul(2)
     .saturating_add(to_u64(overhead.saturating_mul(packets)))
+    .saturating_add(to_u64(DIRECT_FLUSH_PKT.len()))
+}
+
+/// Caps `desired_extent` by live `ShardBudget::admittable()` (down to `PIECE_BYTES = 64 KiB`),
+/// preferring `derived_wave_budget_cap(admittable)` headroom and falling back up to
+/// `admittable - head_len` for 1-extent progress. Returns `None` when not even one `PIECE_BYTES`
+/// extent plus `head_len` fits.
+fn budget_capped_extent_bytes(
+  desired_extent: usize,
+  admittable: u64,
+  head_len: usize,
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+) -> Option<usize> {
+  let piece = slates_store::store::PIECE_BYTES.max(1);
+  let avail = admittable.saturating_sub(to_u64(head_len));
+  let min_cost = estimate_extent_wave_cost(piece, band_packet_cap);
+  if avail < min_cost {
+    return None;
+  }
+  let share = derived_wave_budget_cap(admittable)
+    .get()
+    .saturating_sub(to_u64(head_len))
+    .max(min_cost)
+    .min(avail);
+  let mut cap = usize::try_from(share)
+    .unwrap_or(desired_extent)
+    .min(desired_extent)
+    .checked_div(piece)
+    .unwrap_or(1)
+    .max(1)
+    .saturating_mul(piece);
+  while cap > piece && estimate_extent_wave_cost(cap, band_packet_cap) > share {
+    cap = cap.saturating_sub(piece);
+  }
+  Some(cap)
+}
+
+/// Yields once on the first transient resource retry, then sleeps one shard quantum up to
+/// `OBSERVE_BUDGET_NS` so active `200 Content-Length` streams survive transient Wave 2+ pressure.
+async fn wait_resource_step(started_ns: u64, first_yield: bool) -> bool {
+  if first_yield {
+    slates_rt::futures::yield_now().await;
+    return true;
+  }
+  let elapsed = slates_rt::futures::now_ns().saturating_sub(started_ns);
+  if elapsed >= crate::daemon::OBSERVE_BUDGET_NS {
+    return false;
+  }
+  let quantum = slates_rt::futures::step_budget_ns()
+    .unwrap_or(1)
+    .max(1)
+    .min(crate::daemon::OBSERVE_BUDGET_NS.saturating_sub(elapsed));
+  slates_rt::futures::sleep(quantum).await.is_ok()
+}
+
+/// Acquires `bytes` from `ShardBudget`, returning `FallbackPreEmit` immediately when
+/// `!emitted_any`, or waiting cooperatively up to `OBSERVE_BUDGET_NS` when already mid-stream.
+async fn acquire_direct_budget(
+  bytes: u64,
+  emitted_any: bool,
+) -> Result<super::parallel_read::ShardBudgetGuard, DirectStepError> {
+  use super::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
+  use crate::vcs_http::git::upload::DirectPackSlabError;
+  if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
+    return Ok(guard);
+  }
+  if !emitted_any {
+    return Err(DirectStepError::FallbackPreEmit);
+  }
+  let started_ns = slates_rt::futures::now_ns();
+  let mut first_yield = true;
+  while wait_resource_step(started_ns, first_yield).await {
+    first_yield = false;
+    if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
+      return Ok(guard);
+    }
+  }
+  Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable))
+}
+
+/// Acquires one `FdPermit` from `parallel_read`'s single shared `ACTIVE_CLONED_FDS` ceiling,
+/// failing immediately pre-emission or waiting cooperatively up to `OBSERVE_BUDGET_NS` on
+/// Segment 2+.
+async fn acquire_reader_fd_permit(
+  workers: usize,
+  emitted_any: bool,
+) -> Result<super::parallel_read::FdPermit, DirectStepError> {
+  use super::parallel_read::FdPermitBatch;
+  use crate::vcs_http::git::upload::DirectPackSlabError;
+  let ceiling = direct_fd_ceiling(workers);
+  if let Some(permit) = FdPermitBatch::try_acquire_up_to(1, ceiling).take_one() {
+    return Ok(permit);
+  }
+  if !emitted_any {
+    return Err(DirectStepError::FallbackPreEmit);
+  }
+  let started_ns = slates_rt::futures::now_ns();
+  let mut first_yield = true;
+  while wait_resource_step(started_ns, first_yield).await {
+    first_yield = false;
+    if let Some(permit) = FdPermitBatch::try_acquire_up_to(1, ceiling).take_one() {
+      return Ok(permit);
+    }
+  }
+  Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable))
 }
 
 /// Collects unordered `DirectBucketResult`s into deterministic `0..bucket_count` slots,
-/// restoring any returned `ImmutableLogReader`, summing verified bytes, and capturing the first
-/// typed verification/store error while releasing helper cancel guards strictly after buffer drops.
+/// restoring any returned [`ParkedReader`], summing verified bytes, and capturing the first typed
+/// verification/store error while releasing helper cancel guards strictly after buffer drops.
 fn collect_direct_wave_results(
   results: Vec<DirectBucketResult>,
   bucket_count: usize,
-  reader_out: &mut Option<slates_store::verify::ImmutableLogReader>,
+  reader_out: &mut Option<ParkedReader>,
 ) -> (
   Vec<Option<Vec<u8>>>,
   u64,
   Option<crate::vcs_http::git::upload::DirectPackSlabError>,
 ) {
-  use crate::vcs_http::git::upload::DirectPackSlabError;
-  use slates_store::log::LogError;
-  use slates_store::store::StoreError;
-
   let mut slots: Vec<Option<Vec<u8>>> = (0..bucket_count).map(|_| None).collect();
   let mut verified_bytes = 0_u64;
-  let mut first_err: Option<DirectPackSlabError> = None;
+  let mut first_err = None;
   for res in results {
     let DirectBucketResult {
       bucket_idx,
@@ -2313,8 +2127,8 @@ fn collect_direct_wave_results(
       wire,
       _cancel,
     } = res;
-    if let Some(reader) = returned_reader {
-      *reader_out = Some(reader);
+    if let Some(parked) = returned_reader {
+      *reader_out = Some(parked);
     }
     verified_bytes = verified_bytes.saturating_add(bytes);
     match wire {
@@ -2323,11 +2137,8 @@ fn collect_direct_wave_results(
           *slot = Some(buf);
         }
       }
-      Err(StoreError::Log(LogError::Corrupt(_))) => {
-        first_err.get_or_insert(DirectPackSlabError::Corrupt);
-      }
-      Err(_) => {
-        first_err.get_or_insert(DirectPackSlabError::Unavailable);
+      Err(err) => {
+        first_err.get_or_insert_with(|| map_store_err_to_slab(err));
       }
     }
     drop(_cancel);
@@ -2366,12 +2177,34 @@ fn count_away_windows_in_wave(
   .unwrap_or(0)
 }
 
-/// Parallel verified extent + fused sideband framing streamer for Path A `DirectPack` fetches
-/// (`StoreHandle::plan_payload_span` + `BulkPool` `read_and_verify_extent` + offset-exact framing;
-/// W13.2-A1).
+/// Computes `(wave_start, wave_end)` raw pack offsets for a non-empty contiguous extent slice.
+fn extent_wave_bounds(
+  wave: &[slates_store::verify::VerifiedExtent],
+) -> Result<(u64, u64), DirectStepError> {
+  use crate::vcs_http::git::upload::DirectPackSlabError;
+  match (wave.first(), wave.last()) {
+    (Some(first), Some(last)) => {
+      let start = first
+        .log_offset
+        .checked_sub(first.payload_offset)
+        .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+      let last_off = last
+        .log_offset
+        .checked_sub(last.payload_offset)
+        .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+      Ok((start, last_off.saturating_add(to_u64(last.read_len))))
+    }
+    _ => Err(DirectStepError::Terminal(DirectPackSlabError::Corrupt)),
+  }
+}
+
+/// Parallel verified extent + in-place fused sideband framing streamer for Path A `DirectPack`
+/// fetches (`StoreHandle::plan_payload_span` + `BulkPool` `read_and_verify_extent` + offset-exact
+/// in-place framing; W13.2-A1).
 ///
-/// Field drop order is load-bearing: `ready_slabs` and `remaining_extents` drop before
-/// `plan_budget` releases `ShardBudget`, and `Drop` drains any settled cancelled batches.
+/// Field drop order is load-bearing: `ready_slabs`, `pending_inline`, and `remaining_extents`
+/// drop before `reader` (closing OS FD then releasing `FdPermit`) and `plan_budget` (releasing
+/// `ShardBudget`), and `Drop` drains any settled cancelled batches.
 struct DirectPackParallel {
   disk: slates_store::owner::StoreHandle,
   pack_root: slates_vcs::ContentId,
@@ -2384,9 +2217,10 @@ struct DirectPackParallel {
   next_plan_offset: u64,
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
-  reader: Option<slates_store::verify::ImmutableLogReader>,
+  reader: Option<ParkedReader>,
   remaining_extents: std::collections::VecDeque<slates_store::verify::VerifiedExtent>,
-  plan_budget: DirectBudgetGuard,
+  plan_budget: super::parallel_read::ShardBudgetGuard,
+  pending_inline: Option<PendingInlineSegment>,
   ready_slabs: std::collections::VecDeque<ReadyWireSlab>,
   emitted_any: bool,
 }
@@ -2394,91 +2228,207 @@ struct DirectPackParallel {
 impl Drop for DirectPackParallel {
   fn drop(&mut self) {
     self.ready_slabs.clear();
+    self.pending_inline = None;
     self.remaining_extents.clear();
     self.reader = None;
-    self.plan_budget = DirectBudgetGuard::empty();
-    reclaim_direct_cancelled_releases();
+    self.plan_budget = super::parallel_read::ShardBudgetGuard::empty();
+    super::parallel_read::reclaim_settled_cancellations();
   }
 }
 
 impl DirectPackParallel {
-  /// Installs a freshly planned segment `(seg_start, seg_end)` into `self`, framing staged inline
-  /// spans directly or charging disk-extent metadata to `ShardBudget`.
-  fn install_segment(
+  /// Whether more pack bytes remain queued, inline, planned, or unplanned.
+  fn has_more(&self) -> bool {
+    !self.ready_slabs.is_empty()
+      || self.pending_inline.is_some()
+      || !self.remaining_extents.is_empty()
+      || self.next_plan_offset < self.pack_len
+  }
+
+  /// Records verified bytes and bypassed `Away` windows for one completed wave or inline slab.
+  fn record_verified_wave(&self, verified_bytes: u64, (wave_start, wave_end): (u64, u64)) {
+    record_direct_pack_parallel_bytes(verified_bytes);
+    let bypassed = count_away_windows_in_wave(
+      self.pack_root,
+      self.pack_len,
+      self.window_bytes,
+      (wave_start, wave_end),
+    );
+    if bypassed > 0 {
+      let _ =
+        crate::state::with_state_counted(|state| state.count(DIRECT_PACK_BYPASS_WINDOWS, bypassed));
+    }
+  }
+
+  /// Installs a freshly planned segment `(seg_start, seg_end)` into `self`, staging inline spans
+  /// for bounded per-window slicing or charging disk-extent metadata and parking the bounded FD.
+  async fn install_segment(
     &mut self,
     plan: slates_store::verify::VerifiedReadPlan,
     (seg_start, seg_end): (u64, u64),
-  ) -> Result<(), crate::vcs_http::git::upload::DirectPackSlabError> {
+    reader_permit: super::parallel_read::FdPermit,
+  ) -> Result<(), DirectStepError> {
     use crate::vcs_http::git::upload::DirectPackSlabError;
     self.next_plan_offset = seg_end;
     if plan.extents.is_empty() {
-      return self.install_inline_segment(plan.inline, (seg_start, seg_end));
+      drop(reader_permit);
+      return self
+        .install_inline_segment(plan.inline, (seg_start, seg_end))
+        .await;
     }
     if !validate_contiguous_plan_extents(&plan.extents, seg_start, seg_end) {
       let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
-      return Err(DirectPackSlabError::Corrupt);
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Corrupt));
     }
+    let Some(raw_reader) = plan.reader else {
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Corrupt));
+    };
     let meta_bytes = plan_extents_metadata_bytes(&plan.extents);
-    let budget = DirectBudgetGuard::acquire(meta_bytes).ok_or(DirectPackSlabError::Unavailable)?;
+    if !self.emitted_any {
+      let first_cost = plan.extents.first().map_or(0_u64, |ext| {
+        estimate_extent_wave_cost(ext.read_len, self.band_packet_cap)
+      });
+      let needed = meta_bytes
+        .saturating_add(first_cost)
+        .saturating_add(to_u64(self.pending_head.len()));
+      let admittable =
+        crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+      if needed > admittable {
+        return Err(DirectStepError::FallbackPreEmit);
+      }
+    }
+    let budget = acquire_direct_budget(meta_bytes, self.emitted_any).await?;
     self.seal = plan.seal;
     self.durable_end = plan.durable_end;
-    self.reader = plan.reader;
+    self.reader = Some(ParkedReader {
+      reader: raw_reader,
+      _fd_permit: reader_permit,
+    });
     self.remaining_extents = plan.extents.into();
     self.plan_budget = budget;
     Ok(())
   }
 
-  /// Frames an in-flight staged inline segment (`plan.extents.is_empty()`) directly into one
-  /// `ReadyWireSlab` charged to `ShardBudget`.
-  fn install_inline_segment(
+  /// Stores an in-flight staged inline segment (`plan.extents.is_empty()`) for incremental
+  /// `<= window_bytes` slab framing without ever charging a whole-segment output buffer at once.
+  async fn install_inline_segment(
     &mut self,
     inline: Vec<slates_store::verify::InlineSpan>,
     (seg_start, seg_end): (u64, u64),
-  ) -> Result<(), crate::vcs_http::git::upload::DirectPackSlabError> {
+  ) -> Result<(), DirectStepError> {
     use crate::vcs_http::git::upload::DirectPackSlabError;
-    let framed_len =
-      framed_range_wire_len((seg_start, seg_end, self.pack_len), self.band_packet_cap)
-        .ok_or(DirectPackSlabError::Corrupt)?;
-    let total_len = self
-      .pending_head
-      .len()
-      .checked_add(framed_len)
-      .ok_or(DirectPackSlabError::Corrupt)?;
-    let budget =
-      DirectBudgetGuard::acquire(to_u64(total_len)).ok_or(DirectPackSlabError::Unavailable)?;
-    let mut wire = Vec::new();
-    wire
-      .try_reserve_exact(total_len)
-      .map_err(|_| DirectPackSlabError::Unavailable)?;
-    wire.extend_from_slice(&core::mem::take(&mut self.pending_head));
-    let mut cursor = seg_start;
-    for span in inline {
-      append_framed_slice(
-        &mut wire,
-        &span.bytes,
-        cursor,
-        self.pack_len,
+    let inline_bytes = validate_contiguous_inline_spans(&inline, seg_start, seg_end)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    if !self.emitted_any {
+      let first_raw = inline_bytes.min(to_u64(self.window_bytes.max(1)));
+      let first_wire = framed_range_wire_len(
+        (
+          seg_start,
+          seg_start.saturating_add(first_raw),
+          self.pack_len,
+        ),
         self.band_packet_cap,
       )
-      .map_err(|_| DirectPackSlabError::Corrupt)?;
-      cursor = cursor.saturating_add(to_u64(span.bytes.len()));
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+      let needed = inline_bytes
+        .saturating_add(to_u64(self.pending_head.len()))
+        .saturating_add(to_u64(first_wire));
+      let admittable =
+        crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+      if needed > admittable {
+        return Err(DirectStepError::FallbackPreEmit);
+      }
     }
-    if cursor != seg_end {
-      return Err(DirectPackSlabError::Corrupt);
-    }
-    self.ready_slabs.push_back(ReadyWireSlab {
-      wire,
-      _budget: budget,
+    let budget = acquire_direct_budget(inline_bytes, self.emitted_any).await?;
+    self.pending_inline = Some(PendingInlineSegment {
+      spans: inline.into(),
+      span_offset: 0,
+      raw_cursor: seg_start,
+      seg_end,
+      budget,
     });
     Ok(())
   }
 
-  /// Pops a bounded wave of contiguous extents fitting live `ShardBudget` headroom.
+  /// Chooses the bounded raw slice length (`<= window_bytes`) for the next staged inline slab,
+  /// shrinking down to live `ShardBudget::admittable()` on Wave 2+ under tight memory.
+  fn next_inline_slab_raw(&self, remaining: u64) -> usize {
+    let base_cap = usize::try_from(remaining)
+      .unwrap_or(self.window_bytes)
+      .min(self.window_bytes.max(1));
+    if !self.emitted_any {
+      return base_cap;
+    }
+    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    if estimate_extent_wave_cost(base_cap, self.band_packet_cap) <= admittable {
+      return base_cap;
+    }
+    let piece = slates_store::store::PIECE_BYTES.max(1);
+    budget_capped_extent_bytes(
+      base_cap,
+      admittable,
+      self.pending_head.len(),
+      self.band_packet_cap,
+    )
+    .unwrap_or(piece)
+    .min(base_cap)
+  }
+
+  /// Frames one bounded `<= window_bytes` slab from `self.pending_inline` into `ready_slabs`,
+  /// releasing exhausted `InlineSpan` buffers and their `ShardBudget` charge incrementally.
+  async fn produce_next_inline_slab(&mut self) -> Result<(), DirectStepError> {
+    use crate::vcs_http::git::upload::DirectPackSlabError;
+    let Some(inline) = self.pending_inline.as_ref() else {
+      return Ok(());
+    };
+    let remaining = inline.seg_end.saturating_sub(inline.raw_cursor);
+    if remaining == 0 {
+      self.pending_inline = None;
+      return Ok(());
+    }
+    let take_raw = self.next_inline_slab_raw(remaining);
+    let raw_start = inline.raw_cursor;
+    let raw_end = raw_start.saturating_add(to_u64(take_raw));
+    let framed_len =
+      framed_range_wire_len((raw_start, raw_end, self.pack_len), self.band_packet_cap)
+        .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let total_len = self
+      .pending_head
+      .len()
+      .checked_add(framed_len)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let slab_budget = acquire_direct_budget(to_u64(total_len), self.emitted_any).await?;
+    let mut wire = Vec::new();
+    wire
+      .try_reserve_exact(total_len)
+      .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Unavailable))?;
+    wire.extend_from_slice(&core::mem::take(&mut self.pending_head));
+    let Some(inline_mut) = self.pending_inline.as_mut() else {
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Corrupt));
+    };
+    drain_inline_slab_bytes(
+      inline_mut,
+      &mut wire,
+      (take_raw, self.pack_len),
+      self.band_packet_cap,
+    )?;
+    if inline_mut.raw_cursor >= inline_mut.seg_end {
+      self.pending_inline = None;
+    }
+    self.record_verified_wave(to_u64(take_raw), (raw_start, raw_end));
+    self.ready_slabs.push_back(ReadyWireSlab {
+      wire,
+      budget: slab_budget,
+    });
+    Ok(())
+  }
+
+  /// Pops a bounded wave of contiguous extents fitting live `derived_wave_budget_cap(admittable)`.
   fn pop_wave_extents(&mut self) -> Vec<slates_store::verify::VerifiedExtent> {
     let workers = crate::bulk_pool::worker_count();
     let target_count = if workers > 1 { workers } else { 1 };
     let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
-    let budget_cap = admittable / WAVE_BUDGET_DIVISOR;
+    let budget_cap = derived_wave_budget_cap(admittable).get();
     let mut wave = Vec::with_capacity(target_count.min(self.remaining_extents.len()));
     let mut wave_peak = to_u64(self.pending_head.len());
     while wave.len() < target_count {
@@ -2500,11 +2450,18 @@ impl DirectPackParallel {
     wave
   }
 
+  /// Pushes extents from `tail` back onto the front of `self.remaining_extents` preserving order.
+  fn push_back_wave_tail(&mut self, tail: Vec<slates_store::verify::VerifiedExtent>) {
+    for ext in tail.into_iter().rev() {
+      self.remaining_extents.push_front(ext);
+    }
+  }
+
   /// Plans the next `<= MAX_PLAN_SEGMENT_BYTES` segment when `remaining_extents` is exhausted.
-  async fn plan_next_segment(
-    &mut self,
-  ) -> Result<(), crate::vcs_http::git::upload::DirectPackSlabError> {
+  async fn plan_next_segment(&mut self) -> Result<(), DirectStepError> {
     use crate::vcs_http::git::upload::DirectPackSlabError;
+    let workers = crate::bulk_pool::worker_count();
+    let permit = acquire_reader_fd_permit(workers, self.emitted_any).await?;
     let seg_start = self.next_plan_offset;
     let seg_len = self
       .pack_len
@@ -2518,73 +2475,256 @@ impl DirectPackParallel {
       (seg_start, seg_len),
       self.max_extent_bytes,
     )
-    .await?
+    .await
+    .map_err(DirectStepError::Terminal)?
     else {
       let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
-      return Err(DirectPackSlabError::Unavailable);
+      return Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable));
     };
-    self.install_segment(plan, (seg_start, seg_end))
+    self
+      .install_segment(plan, (seg_start, seg_end), permit)
+      .await
+  }
+
+  /// Re-plans remaining extents from `rewind_offset` with a smaller `max_extent_bytes` (down to
+  /// `PIECE_BYTES = 64 KiB`) when transient Wave 2+ `ShardBudget` pressure shrinks live room
+  /// below a previously planned extent.
+  async fn replan_remaining_for_budget(
+    &mut self,
+    rewind_offset: u64,
+  ) -> Result<(), DirectStepError> {
+    self.remaining_extents.clear();
+    self.reader = None;
+    self.plan_budget = super::parallel_read::ShardBudgetGuard::empty();
+    self.next_plan_offset = rewind_offset;
+    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let piece = slates_store::store::PIECE_BYTES.max(1);
+    self.max_extent_bytes =
+      budget_capped_extent_bytes(self.max_extent_bytes, admittable, 0, self.band_packet_cap)
+        .unwrap_or(piece);
+    self.plan_next_segment().await
+  }
+
+  /// Acquires `ShardBudget` for `wave`, degrading cleanly on Wave 2+ from multi-extent wave ->
+  /// single extent -> smaller `PIECE_BYTES` re-plan -> cooperative patience wait before giving up.
+  async fn prepare_wave_buckets_and_budget(
+    &mut self,
+    wave: Vec<slates_store::verify::VerifiedExtent>,
+    actual_tasks: usize,
+  ) -> Result<WavePrep, DirectStepError> {
+    use super::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
+    use crate::vcs_http::git::upload::DirectPackSlabError;
+
+    let popped_meta = plan_extents_metadata_bytes(&wave);
+    let bounds = extent_wave_bounds(&wave)?;
+    let buckets = partition_direct_buckets(wave, actual_tasks);
+    let (total_peak, retained_per_bucket) = self
+      .measure_wave_budget(&buckets)
+      .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    if let Ok(budget) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, total_peak) {
+      return Ok(WavePrep::Ready {
+        buckets,
+        retained_per_bucket,
+        popped_meta,
+        bounds,
+        budget,
+      });
+    }
+    if !self.emitted_any {
+      return Err(DirectStepError::FallbackPreEmit);
+    }
+    let mut flat: Vec<slates_store::verify::VerifiedExtent> =
+      buckets.into_iter().flatten().collect();
+    if flat.len() > 1 {
+      let tail = flat.split_off(1);
+      self.push_back_wave_tail(tail);
+    }
+    let single_read = flat.first().map_or(0, |ext| ext.read_len);
+    let single_bounds = extent_wave_bounds(&flat)?;
+    let single_meta = plan_extents_metadata_bytes(&flat);
+    let single_buckets = vec![flat];
+    let (single_peak, single_retained) = self
+      .measure_wave_budget(&single_buckets)
+      .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    if let Ok(budget) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, single_peak) {
+      return Ok(WavePrep::Ready {
+        buckets: single_buckets,
+        retained_per_bucket: single_retained,
+        popped_meta: single_meta,
+        bounds: single_bounds,
+        budget,
+      });
+    }
+    if single_read > slates_store::store::PIECE_BYTES {
+      return Ok(WavePrep::ReplanFrom(single_bounds.0));
+    }
+    let budget = acquire_direct_budget(single_peak, true).await?;
+    Ok(WavePrep::Ready {
+      buckets: single_buckets,
+      retained_per_bucket: single_retained,
+      popped_meta: single_meta,
+      bounds: single_bounds,
+      budget,
+    })
+  }
+
+  /// Pushes all extents past the first back onto `self.remaining_extents` and executes the first
+  /// extent inline without consuming a `BulkPool` cancel slot (Wave 2+ degradation).
+  async fn execute_first_extent_inline(
+    &mut self,
+    buckets: Vec<Vec<slates_store::verify::VerifiedExtent>>,
+    mut wave_budget: super::parallel_read::ShardBudgetGuard,
+  ) -> Result<(), DirectStepError> {
+    use crate::vcs_http::git::upload::DirectPackSlabError;
+    let mut flat: Vec<slates_store::verify::VerifiedExtent> =
+      buckets.into_iter().flatten().collect();
+    if flat.len() > 1 {
+      let tail = flat.split_off(1);
+      self.push_back_wave_tail(tail);
+    }
+    let first = flat
+      .pop()
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let first_meta = plan_extents_metadata_bytes(core::slice::from_ref(&first));
+    let first_wire = measure_direct_bucket(
+      core::slice::from_ref(&first),
+      self.pending_head.len(),
+      self.pack_len,
+      self.band_packet_cap,
+    )
+    .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?
+    .2;
+    let first_budget = wave_budget.split(to_u64(first_wire));
+    drop(wave_budget);
+    self.verify_and_frame_extent_inline(first, first_meta, first_budget)?;
+    slates_rt::futures::yield_now().await;
+    Ok(())
+  }
+
+  /// Reads, verifies, and frames one extent inline using `self.reader` without consuming a
+  /// `BulkPool` cancel slot or extra FD permits (Wave 2+ degradation under cancel-slot exhaustion).
+  fn verify_and_frame_extent_inline(
+    &mut self,
+    extent: slates_store::verify::VerifiedExtent,
+    popped_meta: u64,
+    wave_budget: super::parallel_read::ShardBudgetGuard,
+  ) -> Result<(), DirectStepError> {
+    use crate::vcs_http::git::upload::DirectPackSlabError;
+    let raw_start = extent
+      .log_offset
+      .checked_sub(extent.payload_offset)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let raw_end = raw_start.saturating_add(to_u64(extent.read_len));
+    let head = core::mem::take(&mut self.pending_head);
+    let (_, _, wire_bytes) = measure_direct_bucket(
+      core::slice::from_ref(&extent),
+      head.len(),
+      self.pack_len,
+      self.band_packet_cap,
+    )
+    .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let parked = self
+      .reader
+      .as_ref()
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Unavailable))?;
+    let mut wire = Vec::new();
+    wire
+      .try_reserve_exact(wire_bytes)
+      .map_err(|_| DirectStepError::Terminal(DirectPackSlabError::Unavailable))?;
+    wire.extend_from_slice(&head);
+    verify_extent_into_wire(
+      &parked.reader,
+      (&self.seal, self.durable_end),
+      &extent,
+      (&mut wire, self.pack_len, self.band_packet_cap),
+    )
+    .map_err(|err| {
+      let _ = crate::state::with_state_counted(|state| state.count(RESIDENT_REFUSED, 1));
+      DirectStepError::Terminal(map_store_err_to_slab(err))
+    })?;
+    if self.remaining_extents.is_empty() {
+      self.reader = None;
+      self.plan_budget = super::parallel_read::ShardBudgetGuard::empty();
+    } else {
+      self.plan_budget.release_part(popped_meta);
+    }
+    self.record_verified_wave(to_u64(extent.read_len), (raw_start, raw_end));
+    self.ready_slabs.push_back(ReadyWireSlab {
+      wire,
+      budget: wave_budget,
+    });
+    Ok(())
   }
 
   /// Executes the next bounded parallel wave across `BulkPool` helpers (or cooperatively inline
-  /// when `workers == 0`), verifying every block and framing directly into ready wire slabs.
-  async fn execute_next_wave(
-    &mut self,
-  ) -> Result<(), crate::vcs_http::git::upload::DirectPackSlabError> {
+  /// when `workers == 0` or cancel slots are saturated on Wave 2+), verifying every block and
+  /// framing in-place directly into ready wire slabs.
+  async fn execute_next_wave(&mut self) -> Result<(), DirectStepError> {
+    use super::parallel_read::{BatchCancelHandle, FdPermitBatch, InFlightBatchGuard};
     use crate::vcs_http::git::upload::DirectPackSlabError;
+
     let wave = self.pop_wave_extents();
     if wave.is_empty() {
       return Ok(());
     }
-    let popped_meta = plan_extents_metadata_bytes(&wave);
-    let (wave_start, wave_end) = match (wave.first(), wave.last()) {
-      (Some(first), Some(last)) => {
-        let start = first
-          .log_offset
-          .checked_sub(first.payload_offset)
-          .ok_or(DirectPackSlabError::Corrupt)?;
-        let last_off = last
-          .log_offset
-          .checked_sub(last.payload_offset)
-          .ok_or(DirectPackSlabError::Corrupt)?;
-        (start, last_off.saturating_add(to_u64(last.read_len)))
-      }
-      _ => return Err(DirectPackSlabError::Corrupt),
-    };
     let workers = crate::bulk_pool::worker_count();
     let desired_tasks = if workers == 0 {
       1
     } else {
       wave.len().min(workers)
     };
-    let fd_ceiling = super::parallel_read::derived_parallel_fd_budget(workers).get();
-    let permits =
-      DirectFdPermitBatch::try_acquire_up_to(desired_tasks.saturating_sub(1), fd_ceiling);
+    let fd_ceiling = direct_fd_ceiling(workers);
+    let permits = FdPermitBatch::try_acquire_up_to(desired_tasks.saturating_sub(1), fd_ceiling);
     let actual_tasks = permits.count().saturating_add(1).min(desired_tasks).max(1);
-    let buckets = partition_direct_buckets(wave, actual_tasks);
-    let (total_peak, retained_per_bucket) = self
-      .measure_wave_budget(&buckets)
-      .map_err(|_| DirectPackSlabError::Corrupt)?;
-    let wave_budget =
-      DirectBudgetGuard::acquire(total_peak).ok_or(DirectPackSlabError::Unavailable)?;
-    let (cancel_handle, cancel_guards) =
-      DirectCancelHandle::claim(buckets.len()).ok_or(DirectPackSlabError::Unavailable)?;
-    let in_flight = InFlightDirectGuard::new(wave_budget, cancel_handle);
-    let base_reader = self.reader.take().ok_or(DirectPackSlabError::Unavailable)?;
-    let tasks = self
-      .build_bucket_tasks(buckets, base_reader, (permits, cancel_guards))
-      .map_err(|_| DirectPackSlabError::Unavailable)?;
+    let (buckets, retained_per_bucket, popped_meta, bounds, wave_budget) = match self
+      .prepare_wave_buckets_and_budget(wave, actual_tasks)
+      .await?
+    {
+      WavePrep::Ready {
+        buckets,
+        retained_per_bucket,
+        popped_meta,
+        bounds,
+        budget,
+      } => (buckets, retained_per_bucket, popped_meta, bounds, budget),
+      WavePrep::ReplanFrom(rewind_offset) => {
+        drop(permits);
+        return self.replan_remaining_for_budget(rewind_offset).await;
+      }
+    };
+    let (cancel_handle, cancel_guards) = match BatchCancelHandle::claim(buckets.len()) {
+      Ok(claimed) => claimed,
+      Err(_) if !self.emitted_any => return Err(DirectStepError::FallbackPreEmit),
+      Err(_) => {
+        drop(permits);
+        return self.execute_first_extent_inline(buckets, wave_budget).await;
+      }
+    };
+    // Take `self.reader` strictly BEFORE constructing `InFlightBatchGuard` so a `None` reader can
+    // never drop `InFlightBatchGuard` while `cancel_guards` are still live on the stack.
+    let parked_reader = self
+      .reader
+      .take()
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Unavailable))?;
+    let in_flight = InFlightBatchGuard::new(wave_budget, cancel_handle);
+    let tasks = match self.build_bucket_tasks(buckets, parked_reader, (permits, cancel_guards)) {
+      Ok(tasks) => tasks,
+      Err(_) if !self.emitted_any => return Err(DirectStepError::FallbackPreEmit),
+      Err(_) => return Err(DirectStepError::Terminal(DirectPackSlabError::Unavailable)),
+    };
     let results = crate::bulk_pool::run_batch(tasks, run_direct_bucket_task).await;
-    self.finish_wave(
-      results,
-      in_flight,
-      (&retained_per_bucket, popped_meta),
-      (wave_start, wave_end),
-    )
+    self
+      .finish_wave(
+        results,
+        in_flight,
+        (&retained_per_bucket, popped_meta),
+        bounds,
+      )
+      .map_err(DirectStepError::Terminal)
   }
 
   /// Computes exact `(total_peak_bytes, per_bucket_wire_bytes)` for all buckets in a wave before
-  /// cloning FDs or allocating any buffers.
+  /// cloning FDs or allocating any buffers (zero scratch under in-place framing).
   fn measure_wave_budget(
     &self,
     buckets: &[Vec<slates_store::verify::VerifiedExtent>],
@@ -2593,45 +2733,42 @@ impl DirectPackParallel {
     let mut per_bucket = Vec::with_capacity(buckets.len());
     for (idx, bucket) in buckets.iter().enumerate() {
       let head_len = if idx == 0 { self.pending_head.len() } else { 0 };
-      let (_, _, _, wire_bytes, scratch_bytes) =
+      let (_, _, wire_bytes) =
         measure_direct_bucket(bucket, head_len, self.pack_len, self.band_packet_cap)?;
       let wire_u64 = to_u64(wire_bytes);
-      let scratch_u64 = to_u64(scratch_bytes);
       total_peak = total_peak
         .checked_add(wire_u64)
-        .and_then(|acc| acc.checked_add(scratch_u64))
         .ok_or(slates_store::store::StoreError::BadRow)?;
       per_bucket.push(wire_u64);
     }
     Ok((total_peak, per_bucket))
   }
 
-  /// Builds owned `DirectBucketTask`s moving `base_reader` into bucket 0 (returned after wave) and
-  /// cloning `base_reader` for buckets `1..N` within `permits`.
+  /// Builds owned `DirectBucketTask`s moving `parked_reader` into bucket 0 (returned after wave
+  /// iff more extents remain) and cloning `parked_reader.reader` for buckets `1..N` within
+  /// `permits`.
   fn build_bucket_tasks(
     &mut self,
     buckets: Vec<Vec<slates_store::verify::VerifiedExtent>>,
-    base_reader: slates_store::verify::ImmutableLogReader,
-    (mut permits, mut cancel_guards): (DirectFdPermitBatch, Vec<DirectHelperCancelGuard>),
+    parked_reader: ParkedReader,
+    (mut permits, mut cancel_guards): (
+      super::parallel_read::FdPermitBatch,
+      Vec<super::parallel_read::HelperCancelGuard>,
+    ),
   ) -> Result<Vec<DirectBucketTask>, slates_store::store::StoreError> {
+    use slates_store::store::StoreError;
     let keep_reader = !self.remaining_extents.is_empty();
     let mut tasks = Vec::with_capacity(buckets.len());
     let mut iter = buckets.into_iter().enumerate();
     let Some((first_idx, first_bucket)) = iter.next() else {
-      self.reader = Some(base_reader);
+      self.reader = Some(parked_reader);
       return Ok(tasks);
     };
-    let first_cancel = cancel_guards
-      .pop()
-      .ok_or(slates_store::store::StoreError::BadRow)?;
+    let first_cancel = cancel_guards.pop().ok_or(StoreError::BadRow)?;
     for (bucket_idx, bucket) in iter {
-      let permit = permits
-        .take_one()
-        .ok_or(slates_store::store::StoreError::BadRow)?;
-      let reader = base_reader.try_clone()?;
-      let cancel = cancel_guards
-        .pop()
-        .ok_or(slates_store::store::StoreError::BadRow)?;
+      let permit = permits.take_one().ok_or(StoreError::BadRow)?;
+      let reader = parked_reader.reader.try_clone()?;
+      let cancel = cancel_guards.pop().ok_or(StoreError::BadRow)?;
       tasks.push(DirectBucketTask {
         bucket_idx,
         extents: bucket,
@@ -2641,8 +2778,10 @@ impl DirectPackParallel {
         seal: self.seal,
         durable_end: self.durable_end,
         return_reader: false,
-        reader,
-        _fd_permit: Some(permit),
+        parked_reader: ParkedReader {
+          reader,
+          _fd_permit: permit,
+        },
         cancel,
       });
     }
@@ -2657,8 +2796,7 @@ impl DirectPackParallel {
         seal: self.seal,
         durable_end: self.durable_end,
         return_reader: keep_reader,
-        reader: base_reader,
-        _fd_permit: None,
+        parked_reader,
         cancel: first_cancel,
       },
     );
@@ -2666,11 +2804,11 @@ impl DirectPackParallel {
   }
 
   /// Collects completed wave buckets in deterministic `0..N` order, restores `self.reader`,
-  /// updates non-vacuity counters, releases worker scratch budget, and queues ready wire slabs.
+  /// updates non-vacuity counters, and queues ready wire slabs carrying their exact budget share.
   fn finish_wave(
     &mut self,
     results: Vec<DirectBucketResult>,
-    in_flight: InFlightDirectGuard,
+    in_flight: super::parallel_read::InFlightBatchGuard,
     (retained_per_bucket, popped_meta): (&[u64], u64),
     (wave_start, wave_end): (u64, u64),
   ) -> Result<(), crate::vcs_http::git::upload::DirectPackSlabError> {
@@ -2678,7 +2816,7 @@ impl DirectPackParallel {
 
     let (slots, verified_bytes, first_err) =
       collect_direct_wave_results(results, retained_per_bucket.len(), &mut self.reader);
-    let Some(mut wave_budget) = in_flight.disarm() else {
+    let Ok(Some(mut wave_budget)) = in_flight.disarm() else {
       return Err(DirectPackSlabError::Unavailable);
     };
     if let Some(err) = first_err {
@@ -2686,136 +2824,179 @@ impl DirectPackParallel {
       return Err(err);
     }
     if self.remaining_extents.is_empty() {
-      self.plan_budget = DirectBudgetGuard::empty();
+      self.plan_budget = super::parallel_read::ShardBudgetGuard::empty();
     } else {
       self.plan_budget.release_part(popped_meta);
     }
-    record_direct_pack_parallel_bytes(verified_bytes);
-    let bypassed = count_away_windows_in_wave(
-      self.pack_root,
-      self.pack_len,
-      self.window_bytes,
-      (wave_start, wave_end),
-    );
-    if bypassed > 0 {
-      let _ =
-        crate::state::with_state_counted(|state| state.count(DIRECT_PACK_BYPASS_WINDOWS, bypassed));
-    }
+    self.record_verified_wave(verified_bytes, (wave_start, wave_end));
     for (slot, &retained) in slots.into_iter().zip(retained_per_bucket.iter()) {
       let wire = slot.ok_or(DirectPackSlabError::Corrupt)?;
       let slab_budget = wave_budget.split(retained);
       self.ready_slabs.push_back(ReadyWireSlab {
         wire,
-        _budget: slab_budget,
+        budget: slab_budget,
       });
     }
     drop(wave_budget);
     Ok(())
   }
 
-  /// Returns the next pre-framed wire slab, executing the next parallel wave when `ready_slabs`
-  /// empties.
-  async fn next_slab(
-    &mut self,
-  ) -> Result<
-    crate::vcs_http::git::upload::DirectPackSlabStep,
-    crate::vcs_http::git::upload::DirectPackSlabError,
-  > {
-    if self.ready_slabs.is_empty() {
-      if self.remaining_extents.is_empty() && self.next_plan_offset < self.pack_len {
-        self.plan_next_segment().await?;
-      }
-      if !self.remaining_extents.is_empty() {
+  /// Populates at least one slab into `self.ready_slabs` unless the entire pack is exhausted.
+  async fn ensure_ready_slab(&mut self) -> Result<(), DirectStepError> {
+    while self.ready_slabs.is_empty() {
+      if self.pending_inline.is_some() {
+        self.produce_next_inline_slab().await?;
+      } else if !self.remaining_extents.is_empty() {
         self.execute_next_wave().await?;
+      } else if self.next_plan_offset < self.pack_len {
+        self.plan_next_segment().await?;
+      } else {
+        break;
       }
     }
+    Ok(())
+  }
+
+  /// Returns the next pre-framed wire slab carrying its live `ShardBudgetGuard` across emit,
+  /// executing the next parallel wave or bounded inline slice when `ready_slabs` empties.
+  async fn next_slab(
+    &mut self,
+  ) -> Result<crate::vcs_http::git::upload::DirectPackSlabStep, DirectStepError> {
+    self.ensure_ready_slab().await?;
     let Some(slab) = self.ready_slabs.pop_front() else {
       return Ok(crate::vcs_http::git::upload::DirectPackSlabStep {
         bytes: Vec::new(),
         more: false,
+        _budget: None,
       });
     };
     if self.emitted_any {
       let _ = crate::state::with_state_counted(|state| state.count(PREFETCH_OVERLAP_HITS, 1));
+    } else {
+      let _ = crate::state::with_state_counted(|state| state.count(DIRECT_PACK_STREAMS, 1));
+      self.emitted_any = true;
     }
-    self.emitted_any = true;
-    let more = !self.ready_slabs.is_empty()
-      || !self.remaining_extents.is_empty()
-      || self.next_plan_offset < self.pack_len;
-    let ReadyWireSlab { wire, _budget } = slab;
-    drop(_budget);
-    Ok(crate::vcs_http::git::upload::DirectPackSlabStep { bytes: wire, more })
+    let more = self.has_more();
+    let ReadyWireSlab { wire, budget } = slab;
+    Ok(crate::vcs_http::git::upload::DirectPackSlabStep {
+      bytes: wire,
+      more,
+      _budget: Some(budget),
+    })
   }
 }
 
+/// Pre-validated inputs required to start [`DirectPackParallel`] on a fresh `offset == 0` pack.
+struct DirectStartSpec {
+  disk: slates_store::owner::StoreHandle,
+  cursor: slates_git::store::packed::Waited,
+  identity: slates_store::staging::Identity,
+  window_bytes: usize,
+  band_packet_cap: Option<core::num::NonZeroUsize>,
+  head: Vec<u8>,
+  max_extent_bytes: usize,
+  workers: usize,
+}
+
+/// Validates eligibility, live `ShardBudget` headroom, and capped `max_extent_bytes` before
+/// acquiring an FD permit or issuing a `StoreOwner` plan RPC.
+fn resolve_direct_pack_start(
+  made: &slates_git::upload::Answer<Streamed>,
+) -> Option<DirectStartSpec> {
+  super::parallel_read::reclaim_settled_cancellations();
+  let (head, band_packet_cap) = made.direct_pack_wire_spec()?;
+  let cursor = made
+    .pack_source()
+    .and_then(Streamed::direct_pack_cursor)
+    .filter(|c| c.offset == 0 && c.len > 0)?;
+  let (window_bytes, depth) = shard_prefetch_params(0)?;
+  if depth == 0 {
+    return None;
+  }
+  let (disk, identity, admittable) = crate::state::with_state(|state| {
+    let disk = state.vcs_disk.clone()?;
+    let content = state.vcs_stores.content()?;
+    let identity = content.object_identity(&cursor.pack);
+    Some((disk, identity.0, state.store.budget.admittable()))
+  })
+  .flatten()?;
+  let workers = crate::bulk_pool::worker_count();
+  let desired_extent =
+    super::parallel_read::derived_extent_bytes(cursor.len, workers, None).ok()?;
+  let max_extent_bytes = budget_capped_extent_bytes(
+    desired_extent.get(),
+    admittable,
+    head.len(),
+    band_packet_cap,
+  )?;
+  Some(DirectStartSpec {
+    disk,
+    cursor,
+    identity,
+    window_bytes,
+    band_packet_cap,
+    head: head.to_vec(),
+    max_extent_bytes,
+    workers,
+  })
+}
+
 /// Attempts to initialize [`DirectPackParallel`] for a fresh `DirectPack` answer (`offset == 0`)
-/// backed by `ShardState::vcs_disk`, returning `Ok(None)` when not eligible (non-direct pack,
-/// tight `depth == 0` budget, no `--vcs-store`, or unlanded pack).
+/// backed by `ShardState::vcs_disk`, returning `Ok(None)` when not eligible or when live budget /
+/// FD permits cannot admit the first extent (seamless fallback to `Answer::write_within`).
 async fn try_start_direct_pack_parallel(
   made: &slates_git::upload::Answer<Streamed>,
   resident: &mut crate::vcs_http::git::upload::Resident,
 ) -> Result<Option<Box<DirectPackParallel>>, crate::vcs_http::git::upload::DirectPackSlabError> {
-  let Some((head, band_packet_cap)) = made.direct_pack_wire_spec() else {
+  let Some(spec) = resolve_direct_pack_start(made) else {
     return Ok(None);
   };
-  let Some(cursor) = made
-    .pack_source()
-    .and_then(Streamed::direct_pack_cursor)
-    .filter(|c| c.offset == 0 && c.len > 0)
-  else {
+  let Ok(reader_permit) = acquire_reader_fd_permit(spec.workers, false).await else {
     return Ok(None);
   };
-  let Some((window_bytes, depth)) = shard_prefetch_params(0) else {
-    return Ok(None);
-  };
-  if depth == 0 {
-    return Ok(None);
-  }
   if !resident.is_empty() {
-    let _ = crate::state::with_state_counted(|state| let_go_behind(state, resident, Some(cursor)));
+    let _ =
+      crate::state::with_state_counted(|state| let_go_behind(state, resident, Some(spec.cursor)));
   }
-  let resolved = crate::state::with_state(|state| {
-    let disk = state.vcs_disk.clone()?;
-    let content = state.vcs_stores.content()?;
-    let identity = content.object_identity(&cursor.pack);
-    Some((disk, identity.0))
-  })
-  .flatten();
-  let Some((disk, identity)) = resolved else {
-    return Ok(None);
-  };
-  let workers = crate::bulk_pool::worker_count();
-  let Ok(max_extent) = super::parallel_read::derived_extent_bytes(cursor.len, workers, None) else {
-    return Ok(None);
-  };
-  let max_extent_bytes = max_extent.get();
-  let seg_len = cursor.len.min(MAX_PLAN_SEGMENT_BYTES);
-  let Some(plan) =
-    plan_payload_span_bounded(&disk, identity, cursor.len, (0, seg_len), max_extent_bytes).await?
+  let seg_len = spec.cursor.len.min(MAX_PLAN_SEGMENT_BYTES);
+  let Some(plan) = plan_payload_span_bounded(
+    &spec.disk,
+    spec.identity,
+    spec.cursor.len,
+    (0, seg_len),
+    spec.max_extent_bytes,
+  )
+  .await?
   else {
     return Ok(None);
   };
   let mut stream = Box::new(DirectPackParallel {
-    disk,
-    pack_root: cursor.pack,
-    identity,
-    pack_len: cursor.len,
-    window_bytes,
-    band_packet_cap,
-    pending_head: head.to_vec(),
-    max_extent_bytes,
+    disk: spec.disk,
+    pack_root: spec.cursor.pack,
+    identity: spec.identity,
+    pack_len: spec.cursor.len,
+    window_bytes: spec.window_bytes,
+    band_packet_cap: spec.band_packet_cap,
+    pending_head: spec.head,
+    max_extent_bytes: spec.max_extent_bytes,
     next_plan_offset: 0,
     seal: [0_u8; slates_store::log::SEAL_BYTES],
     durable_end: 0,
     reader: None,
     remaining_extents: std::collections::VecDeque::new(),
-    plan_budget: DirectBudgetGuard::empty(),
+    plan_budget: super::parallel_read::ShardBudgetGuard::empty(),
+    pending_inline: None,
     ready_slabs: std::collections::VecDeque::new(),
     emitted_any: false,
   });
-  stream.install_segment(plan, (0, seg_len))?;
-  let _ = crate::state::with_state_counted(|state| state.count(DIRECT_PACK_STREAMS, 1));
-  Ok(Some(stream))
+  match stream
+    .install_segment(plan, (0, seg_len), reader_permit)
+    .await
+  {
+    Ok(()) => Ok(Some(stream)),
+    Err(DirectStepError::FallbackPreEmit) => Ok(None),
+    Err(DirectStepError::Terminal(err)) => Err(err),
+  }
 }
 
 /// Entrypoint driving [`DirectPackParallel`] from [`ShardStores::next_direct_pack_slab`].
@@ -2836,12 +3017,23 @@ async fn next_direct_pack_parallel_slab(
       Err(err) => return Some(Err(err)),
     }
   }
-  let stream = prefetch.direct_stream.as_mut()?;
-  let step = stream.next_slab().await;
-  if !matches!(step, Ok(ref ok) if ok.more) {
-    prefetch.direct_stream = None;
+  let step = prefetch.direct_stream.as_mut()?.next_slab().await;
+  match step {
+    Ok(ok) => {
+      if !ok.more {
+        prefetch.direct_stream = None;
+      }
+      Some(Ok(ok))
+    }
+    Err(DirectStepError::FallbackPreEmit) => {
+      prefetch.direct_stream = None;
+      None
+    }
+    Err(DirectStepError::Terminal(err)) => {
+      prefetch.direct_stream = None;
+      Some(Err(err))
+    }
   }
-  Some(step)
 }
 
 /// Whether `cursor_idx` is already covered for the upcoming `DirectPack` turn without needing
@@ -5732,6 +5924,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut ex = services.start(&start).unwrap();
         ex.run_body_bytes(&req_a).await.unwrap();
@@ -5813,6 +6006,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut ex = services.start(&start).unwrap();
         ex.run_body_bytes(&req_b).await.unwrap();
@@ -5883,6 +6077,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let committed_before = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
         let (mid_committed, more_after_one) = {
@@ -6226,6 +6421,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut ex = services.start(&start).unwrap();
         ex.run_body_bytes(&req).await.unwrap();
@@ -6347,6 +6543,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut ex = services.start(&start).unwrap();
         ex.run_body_bytes(&req).await.unwrap();
@@ -6760,6 +6957,34 @@ pub(crate) mod w12d_tests {
     (commit_id, pack, cmd_req)
   }
 
+  /// Builds a follow-up child commit on top of `parent` for incremental-fetch (`have <parent>`)
+  /// tests and returns `(child_commit_id, receive_pack_request_bytes)`.
+  pub(crate) fn build_child_commit_push(parent: ObjectId, blob: &[u8]) -> (ObjectId, Vec<u8>) {
+    let blob_id = slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, blob).unwrap();
+    let mut tree = Vec::new();
+    tree.extend_from_slice(b"100644 child.txt\0");
+    tree.extend_from_slice(blob_id.as_bytes());
+    let tree_id = slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+    let commit = format!(
+      "tree {tree_id}\nparent {parent}\nauthor A <a@b> 1700000001 +0000\n\
+       committer A <a@b> 1700000001 +0000\n\nchild\n"
+    )
+    .into_bytes();
+    let child_id =
+      slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Commit, &commit).unwrap();
+    let pack = build_raw_pack(&[
+      (Kind::Commit, &commit),
+      (Kind::Tree, &tree),
+      (Kind::Blob, blob),
+    ]);
+    let mut cmd_req = Vec::new();
+    let line = format!("{parent} {child_id} refs/heads/main\0report-status ofs-delta\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut cmd_req).unwrap();
+    pktline::write(Packet::Flush, &mut cmd_req).unwrap();
+    cmd_req.extend_from_slice(&pack);
+    (child_id, cmd_req)
+  }
+
   /// Starts a real 2-shard store-backed daemon with `vcs_http` (`EdgeCache`) enabled on
   /// `127.0.0.1:0` and seeds a repository owned by partition 0 (`CALLER_PART = 1` is non-owner).
   fn setup_two_shard_http_daemon() -> (
@@ -6904,6 +7129,7 @@ pub(crate) mod w12d_tests {
       service: Service::UploadPack,
       version: Version::V2,
       advertise: false,
+      allow_fixed_reply: true,
     };
     let waited_fast = Sent {
       bytes: 64 << 10,
@@ -7139,8 +7365,9 @@ pub(crate) mod w12d_tests {
     keepalives
   }
 
-  /// Reference sequential Git side-band framing for `[0, raw.len())` under `band_packet_cap`.
-  fn reference_sequential_frame(
+  /// Independent sequential Git side-band framing oracle built strictly via `slates_git::pktline::write`
+  /// (never calling `encode_pktline_header` or any production `DirectPack` helper).
+  fn independent_pktline_frame(
     raw: &[u8],
     band_packet_cap: Option<core::num::NonZeroUsize>,
   ) -> Vec<u8> {
@@ -7148,23 +7375,148 @@ pub(crate) mod w12d_tests {
       return raw.to_vec();
     };
     let mut out = Vec::new();
-    let overhead = slates_git::pktline::MAX_LEN - slates_git::sideband::MAX_BAND_DATA;
     let band_byte = slates_git::sideband::Band::Data.byte();
     for chunk in raw.chunks(cap.get()) {
-      out.extend_from_slice(&encode_pktline_header(chunk.len() + overhead));
-      out.push(band_byte);
-      out.extend_from_slice(chunk);
+      let mut payload = Vec::with_capacity(1 + chunk.len());
+      payload.push(band_byte);
+      payload.extend_from_slice(chunk);
+      pktline::write(Packet::Data(&payload), &mut out).expect("pktline::write");
     }
-    out.extend_from_slice(DIRECT_FLUSH_PKT);
+    pktline::write(Packet::Flush, &mut out).expect("pktline::write flush");
     out
   }
 
+  /// Independent round-trip verifier demuxing `wire` through `slates_git::pktline::read` and
+  /// `slates_git::sideband::demux`, asserting every packet carries `Band::Data`, stays within
+  /// `band_packet_cap`, ends cleanly at `Packet::Flush`, and recovers `expected_raw` verbatim.
+  fn verify_roundtrip_sideband_demux(
+    wire: &[u8],
+    expected_raw: &[u8],
+    band_packet_cap: Option<core::num::NonZeroUsize>,
+  ) {
+    let Some(cap) = band_packet_cap else {
+      assert_eq!(wire, expected_raw, "raw framing byte identity");
+      return;
+    };
+    let mut rest = wire;
+    let mut offset = 0_u64;
+    let mut recovered = Vec::with_capacity(expected_raw.len());
+    let mut saw_flush = false;
+    while !rest.is_empty() {
+      let (packet, used) = pktline::read(rest, offset)
+        .expect("valid pktline")
+        .expect("complete pktline");
+      rest = &rest[used..];
+      offset = offset.saturating_add(u64::try_from(used).unwrap());
+      match packet {
+        Packet::Data(data) => {
+          let (band, payload) = slates_git::sideband::demux(data).expect("valid sideband");
+          assert_eq!(band, slates_git::sideband::Band::Data);
+          assert!(
+            payload.len() <= cap.get(),
+            "packet payload {} exceeded cap {}",
+            payload.len(),
+            cap.get()
+          );
+          recovered.extend_from_slice(payload);
+        }
+        Packet::Flush => {
+          saw_flush = true;
+          break;
+        }
+        other => panic!("unexpected pkt-line in pack stream: {other:?}"),
+      }
+    }
+    assert!(saw_flush && rest.is_empty(), "stream must end at flush");
+    assert_eq!(recovered, expected_raw, "round-trip demuxed pack mismatch");
+  }
+
+  /// Exercises both `append_framed_slice` and in-place `frame_extent_in_place` across unaligned
+  /// bucket splits of `raw` and asserts exact bit-for-bit identity against `expected` plus
+  /// round-trip `pktline::read` / `sideband::demux` recovery.
+  fn assert_split_framing_parity(
+    raw: &[u8],
+    expected: &[u8],
+    cap: Option<core::num::NonZeroUsize>,
+    step: usize,
+  ) {
+    let len = raw.len();
+    let len_u64 = u64::try_from(len).unwrap();
+    let mut combined_append = Vec::new();
+    let mut combined_inplace = Vec::new();
+    let mut pos = 0usize;
+    let mut bucket_no = 0usize;
+    while pos < len || (len == 0 && bucket_no == 0) {
+      let extra = (bucket_no * 7) % 19;
+      let end = pos.saturating_add(step + extra).min(len);
+      let start_u64 = u64::try_from(pos).unwrap();
+      let end_u64 = u64::try_from(end).unwrap();
+      let predicted =
+        framed_range_wire_len((start_u64, end_u64, len_u64), cap).expect("valid wire len");
+
+      let mut append_buf = Vec::with_capacity(predicted);
+      append_framed_slice(&mut append_buf, &raw[pos..end], start_u64, len_u64, cap)
+        .expect("append_framed_slice");
+      assert_eq!(append_buf.len(), predicted);
+      combined_append.extend_from_slice(&append_buf);
+
+      // In-place forward framing inside one exact-sized buffer (right-aligned by `header_slack`).
+      let slack = extent_header_slack((start_u64, end_u64), cap).expect("header_slack");
+      let mut inplace_buf = vec![0xA5_u8; predicted];
+      inplace_buf[slack..slack + (end - pos)].copy_from_slice(&raw[pos..end]);
+      let wrote = frame_extent_in_place(&mut inplace_buf, 0, (start_u64, end - pos, len_u64), cap)
+        .expect("frame_extent_in_place");
+      assert_eq!(wrote, predicted);
+      combined_inplace.extend_from_slice(&inplace_buf);
+
+      pos = end;
+      bucket_no += 1;
+      if len == 0 {
+        break;
+      }
+    }
+    assert_eq!(
+      combined_append, expected,
+      "append mismatch cap={cap:?} len={len} step={step}"
+    );
+    assert_eq!(
+      combined_inplace, expected,
+      "in-place mismatch cap={cap:?} len={len} step={step}"
+    );
+    verify_roundtrip_sideband_demux(&combined_inplace, raw, cap);
+  }
+
+  /// Runs the framing oracle across all `lengths` and `split_steps` for one `band_packet_cap`.
+  fn assert_framing_oracle_for_cap(
+    master: &[u8],
+    cap: Option<core::num::NonZeroUsize>,
+    lengths: &[usize],
+    split_steps: &[usize],
+  ) {
+    for &len in lengths {
+      let raw = &master[..len];
+      let expected = independent_pktline_frame(raw, cap);
+      let len_u64 = u64::try_from(len).unwrap();
+      assert_eq!(
+        framed_range_wire_len((0, len_u64, len_u64), cap),
+        Some(expected.len()),
+        "whole length mismatch cap={cap:?} len={len}"
+      );
+      for &step in split_steps {
+        if len > 100_000 && step < 997 {
+          continue;
+        }
+        assert_split_framing_parity(raw, &expected, cap, step);
+      }
+    }
+  }
+
   /// W13.2-A1 (a): Do frame deterministic pack payloads across `Band(65515)`, `Band(995)`, tight
-  /// `Band(50)`, and `Raw` at boundary lengths (`0, 1, 994, 995, 996, 65514, 65515, 65516,
-  /// 2 MiB + 37`) split across arbitrary unaligned bucket boundaries (1-byte, prime-sized, and
-  /// multi-packet slices). Expect: `framed_range_wire_len` equals every bucket's exact emitted
-  /// byte count and concatenating all buckets is bit-for-bit identical to sequential sideband
-  /// framing.
+  /// `Band(50)`, and `Raw` at boundary lengths (`0, 1, 49, 50, 51, 994, 995, 996, 65514, 65515,
+  /// 65516, 2 MiB + 37`) split across arbitrary unaligned bucket boundaries through BOTH
+  /// `append_framed_slice` and in-place `frame_extent_in_place`. Expect: exact match against
+  /// independent `slates_git::pktline::write` framing AND clean `pktline::read` +
+  /// `sideband::demux` round-trip recovery.
   #[test]
   fn w13_2_a1_framed_range_oracle_matches_sequential_sideband_across_arbitrary_splits() {
     use core::num::NonZeroUsize;
@@ -7174,7 +7526,20 @@ pub(crate) mod w12d_tests {
       NonZeroUsize::new(995),
       NonZeroUsize::new(50),
     ];
-    let lengths: [usize; 9] = [0, 1, 994, 995, 996, 65_514, 65_515, 65_516, (2 << 20) + 37];
+    let lengths: [usize; 12] = [
+      0,
+      1,
+      49,
+      50,
+      51,
+      994,
+      995,
+      996,
+      65_514,
+      65_515,
+      65_516,
+      (2 << 20) + 37,
+    ];
     let split_steps: [usize; 5] = [1, 13, 997, 32_771, 196_608];
     let max_len = *lengths.iter().max().unwrap();
     let mut master = Vec::with_capacity(max_len);
@@ -7182,50 +7547,7 @@ pub(crate) mod w12d_tests {
       master.push(((idx.wrapping_mul(131) ^ (idx >> 5)) & 0xFF) as u8);
     }
     for cap in caps {
-      for &len in &lengths {
-        let raw = &master[..len];
-        let expected = reference_sequential_frame(raw, cap);
-        let len_u64 = u64::try_from(len).unwrap();
-        assert_eq!(
-          framed_range_wire_len((0, len_u64, len_u64), cap),
-          Some(expected.len()),
-          "whole length mismatch cap={cap:?} len={len}"
-        );
-        for &step in &split_steps {
-          if len > 100_000 && step < 997 {
-            continue;
-          }
-          let mut combined = Vec::new();
-          let mut pos = 0usize;
-          let mut bucket_no = 0usize;
-          while pos < len || (len == 0 && bucket_no == 0) {
-            let extra = (bucket_no * 7) % 19;
-            let end = pos.saturating_add(step + extra).min(len);
-            let start_u64 = u64::try_from(pos).unwrap();
-            let end_u64 = u64::try_from(end).unwrap();
-            let predicted = framed_range_wire_len((start_u64, end_u64, len_u64), cap)
-              .expect("valid range wire len");
-            let mut bucket = Vec::with_capacity(predicted);
-            append_framed_slice(&mut bucket, &raw[pos..end], start_u64, len_u64, cap)
-              .expect("frame slice");
-            assert_eq!(
-              bucket.len(),
-              predicted,
-              "bucket len mismatch cap={cap:?} len={len} [{pos}..{end})"
-            );
-            combined.extend_from_slice(&bucket);
-            pos = end;
-            bucket_no += 1;
-            if len == 0 {
-              break;
-            }
-          }
-          assert_eq!(
-            combined, expected,
-            "concatenated wire mismatch cap={cap:?} len={len} step={step}"
-          );
-        }
-      }
+      assert_framing_oracle_for_cap(&master, cap, &lengths, &split_steps);
     }
   }
 
@@ -7309,6 +7631,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let start_fb = Start {
           repository: &record_fb,
@@ -7316,6 +7639,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         // (1) Parallel DirectPack with keepalive_ns = 0.
         let mut ex1 = services.start(&start).unwrap();
@@ -7407,6 +7731,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut ex = services.start_remote(owner_shard, &start).unwrap();
         ex.run_body_bytes(&req_rem).await.unwrap();
@@ -7561,6 +7886,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         // (1) Cold non-owner DirectPack fetch receives FixedLen(Some(len)) before chunks.
         let mut ex = services.start_remote(owner_shard, &start).unwrap();
@@ -7570,6 +7896,52 @@ pub(crate) mod w12d_tests {
         let mut wire = Vec::new();
         while ex.run_reply(&mut wire).await.unwrap() {}
         let remote_hits_after = crate::vcs_http::git::upload::direct_pack_remote_fixed_len_hits();
+
+        // (1b) Cold non-owner chunked AtHead fetch (`allow_fixed_reply: false`) keeps
+        // `fixed_reply_len == None` and records ZERO `Content-Length` / `RemoteFixedLen` hits.
+        let mut req_chunked = Vec::new();
+        pktline::write(Packet::Data(b"command=fetch\n"), &mut req_chunked).unwrap();
+        pktline::write(Packet::Delim, &mut req_chunked).unwrap();
+        pktline::write(
+          Packet::Data(format!("want {commit_id}\n").as_bytes()),
+          &mut req_chunked,
+        )
+        .unwrap();
+        pktline::write(Packet::Data(b"ofs-delta\n"), &mut req_chunked).unwrap();
+        pktline::write(Packet::Data(b"include-tag\n"), &mut req_chunked).unwrap();
+        pktline::write(Packet::Data(b"no-progress\n"), &mut req_chunked).unwrap();
+        pktline::write(Packet::Data(b"done\n"), &mut req_chunked).unwrap();
+        pktline::write(Packet::Flush, &mut req_chunked).unwrap();
+        let chunked_start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: false,
+        };
+        let cl_before_chunked = crate::vcs_http::git::upload::direct_pack_content_length_hits();
+        let rem_before_chunked = crate::vcs_http::git::upload::direct_pack_remote_fixed_len_hits();
+        let mut ex_chunked = services.start_remote(owner_shard, &chunked_start).unwrap();
+        ex_chunked.run_body_bytes(&req_chunked).await.unwrap();
+        ex_chunked.run_body_end().await.unwrap();
+        assert_eq!(
+          HttpExchange::fixed_reply_len(&ex_chunked),
+          None,
+          "remote allow_fixed_reply=false must keep fixed_reply_len == None"
+        );
+        let mut wire_chunked = Vec::new();
+        while ex_chunked.run_reply(&mut wire_chunked).await.unwrap() {}
+        assert_eq!(
+          crate::vcs_http::git::upload::direct_pack_content_length_hits(),
+          cl_before_chunked,
+          "remote allow_fixed_reply=false must NOT count DIRECT_PACK_CONTENT_LENGTH_HITS"
+        );
+        assert_eq!(
+          crate::vcs_http::git::upload::direct_pack_remote_fixed_len_hits(),
+          rem_before_chunked,
+          "remote allow_fixed_reply=false must NOT count DIRECT_PACK_REMOTE_FIXED_LEN_HITS"
+        );
 
         // (2) Missing repository propagates RemoteReply::Failed(NOT_FOUND) inside body_end.
         let mut missing_rec = record.clone();
@@ -7581,6 +7953,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut missing_ex = services.start_remote(owner_shard, &missing_start).unwrap();
         missing_ex.run_body_bytes(&req).await.unwrap();
@@ -7705,6 +8078,7 @@ pub(crate) mod w12d_tests {
           service: Service::UploadPack,
           version: Version::V2,
           advertise: false,
+          allow_fixed_reply: true,
         };
         let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
         let budget_before = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
@@ -7882,5 +8256,782 @@ pub(crate) mod w12d_tests {
       budget_after_corrupt, budget_before,
       "corrupt block refusal must release 100% of ShardBudget"
     );
+  }
+
+  /// Pins `state.store.budget.admittable()` down to `keep_bytes`, returning the reserved amount.
+  fn pin_shard_admittable_to(keep_bytes: u64) -> u64 {
+    crate::state::with_state(|s| {
+      let avail = s.store.budget.admittable();
+      let take = avail.saturating_sub(keep_bytes);
+      if take > 0 {
+        s.store.grow(take).expect("pin shard budget");
+      }
+      take
+    })
+    .unwrap()
+  }
+
+  /// Releases bytes previously reserved by [`pin_shard_admittable_to`].
+  fn release_shard_pin(held: u64) {
+    if held > 0 {
+      let _ = crate::state::with_state(|s| {
+        s.store
+          .budget
+          .release(slates_mem::budget::Reservation { bytes: held });
+      });
+    }
+  }
+
+  /// Drives one `Upload` exchange through `body` + `body_end` + `reply_into`, returning
+  /// `(fixed_reply_len, wire_bytes, terminal_result)`.
+  async fn drive_upload_reply_into(
+    services: &mut UploadServices<ShardStores>,
+    start: &Start<'_>,
+    req: &[u8],
+  ) -> (Option<u64>, Vec<u8>, Result<(), crate::vcs_http::Failed>) {
+    use crate::vcs_http::{ClientGone, Exchange as HttpExchange};
+    let mut ex = services.start(start).unwrap();
+    HttpExchange::body(&mut ex, req).await.unwrap();
+    HttpExchange::body_end(&mut ex, ClientGone::never())
+      .await
+      .unwrap();
+    let fixed = HttpExchange::fixed_reply_len(&ex);
+    let mut wire = Vec::new();
+    let mut scratch = Vec::new();
+    let mut status = Ok(());
+    loop {
+      match HttpExchange::reply_into(&mut ex, &mut scratch, ClientGone::never(), |chunk| {
+        wire.extend_from_slice(chunk);
+      })
+      .await
+      {
+        Ok(true) => {}
+        Ok(false) => break,
+        Err(err) => {
+          status = Err(err);
+          break;
+        }
+      }
+    }
+    drop(ex);
+    (fixed, wire, status)
+  }
+
+  /// W13.2-A1 R1 (1): Do (a) run a `2.4 MiB` landed Away `DirectPack` fetch with live
+  /// `ShardBudget::admittable() == 1 MiB` (`depth > 0`, `< 4 MiB` old peak), and (b) run the same
+  /// cold fetch while `parallel_read::ACTIVE_CLONED_FDS` is saturated at its full ceiling. Expect:
+  /// (a) caps `max_extent_bytes` + uses in-place framing to succeed with `Ok(())` (`200 OK`, ZERO
+  /// `503`), exact `fixed_reply_len()`, `DIRECT_PACK_PARALLEL_BYTES >= pack.len()`, and `0` budget
+  /// leak; (b) falls back pre-emission to `Answer::write_within` with `Ok(())` (`200 OK`, ZERO
+  /// `503`), `0` `DIRECT_PACK_PARALLEL_BYTES` delta (bounded FD ceiling), and `0` budget leak.
+  #[test]
+  fn w13_2_a1_tight_budget_1mib_and_fd_ceiling_fallback_succeed_without_503() {
+    struct TightBudgetRun {
+      result: Result<(), crate::vcs_http::Failed>,
+      fixed_len: Option<u64>,
+      wire: Vec<u8>,
+      parallel_delta: u64,
+      leaked_budget: bool,
+    }
+
+    let (_store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_daemon("w13-2-a1-tight", 24, 100_000);
+    let req = v2_fetch_req(commit_id, true);
+
+    let (tight, fd) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let record = crate::state::with_state(|s| {
+          s.db
+            .partition()
+            .repositories()
+            .repository(repo_id)
+            .cloned()
+            .expect("repo")
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: true,
+        };
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+
+        // (a) Tight 1 MiB budget (`depth > 0`, `< 4 MiB` old peak).
+        let pin = pin_shard_admittable_to(1 << 20);
+        let adm_before_a = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        assert_eq!(adm_before_a, 1 << 20);
+        let par_before_a = direct_pack_parallel_bytes();
+        let (tight_fixed, tight_wire, tight_res) =
+          drive_upload_reply_into(&mut services, &start, &req).await;
+        let par_after_a = direct_pack_parallel_bytes();
+        let adm_after_a = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        release_shard_pin(pin);
+
+        // (b) Saturated shared `ACTIVE_CLONED_FDS` ceiling -> seamless pre-emit fallback.
+        let ceiling = direct_fd_ceiling(crate::bulk_pool::worker_count());
+        let _held_fds =
+          crate::vcs_store::parallel_read::FdPermitBatch::try_acquire_up_to(ceiling, ceiling);
+        assert_eq!(
+          _held_fds.count(),
+          ceiling,
+          "must saturate shared FD ceiling"
+        );
+        let adm_before_b = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        let par_before_b = direct_pack_parallel_bytes();
+        let (fd_fixed, fd_wire, fd_res) =
+          drive_upload_reply_into(&mut services, &start, &req).await;
+        let par_after_b = direct_pack_parallel_bytes();
+        let adm_after_b = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        drop(_held_fds);
+
+        (
+          TightBudgetRun {
+            result: tight_res,
+            fixed_len: tight_fixed,
+            wire: tight_wire,
+            parallel_delta: par_after_a.saturating_sub(par_before_a),
+            leaked_budget: adm_before_a != adm_after_a,
+          },
+          TightBudgetRun {
+            result: fd_res,
+            fixed_len: fd_fixed,
+            wire: fd_wire,
+            parallel_delta: par_after_b.saturating_sub(par_before_b),
+            leaked_budget: adm_before_b != adm_after_b,
+          },
+        )
+      },
+      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS),
+    );
+    daemon.stop();
+
+    assert_eq!(tight.result, Ok(()), "1 MiB budget must succeed (no 503)");
+    assert_eq!(
+      tight.fixed_len,
+      Some(u64::try_from(tight.wire.len()).unwrap())
+    );
+    assert_eq!(extract_v2_pack(&tight.wire), expected_pack);
+    assert!(
+      tight.parallel_delta >= u64::try_from(expected_pack.len()).unwrap(),
+      "1 MiB budget must still run DirectPackParallel (delta={})",
+      tight.parallel_delta
+    );
+    assert!(
+      !tight.leaked_budget,
+      "1 MiB run must leak 0 ShardBudget bytes"
+    );
+
+    assert_eq!(
+      fd.result,
+      Ok(()),
+      "FD saturation must fall back cleanly (no 503)"
+    );
+    assert_eq!(fd.fixed_len, Some(u64::try_from(fd.wire.len()).unwrap()));
+    assert_eq!(extract_v2_pack(&fd.wire), expected_pack);
+    assert_eq!(
+      fd.parallel_delta, 0,
+      "saturated FD ceiling must decline DirectPackParallel pre-emission"
+    );
+    assert!(
+      !fd.leaked_budget,
+      "FD fallback must leak 0 ShardBudget bytes"
+    );
+  }
+
+  /// Creates one connected loopback `(client, server)` TCP socket pair on the current shard.
+  async fn loopback_tcp_pair() -> (std::net::TcpStream, slates_rt::tcp::TcpStream) {
+    let listener = slates_rt::tcp::TcpListener::bind(
+      std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+      8,
+    )
+    .expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let client = std::net::TcpStream::connect(addr).expect("connect");
+    let server = listener.accept().await.expect("accept");
+    (client, server)
+  }
+
+  /// Deterministically proves `InFlightBatchGuard` cancellation defers release while helpers are
+  /// live and recovers 100% on the very next `state::with_state` via `state.rs`'s
+  /// `reclaim_settled_cancellations_in` (without touching `DirectPackParallel`).
+  fn assert_deferred_cancel_reclaims_via_with_state(budget_before: u64) {
+    use crate::vcs_store::parallel_read::{
+      BatchCancelHandle, InFlightBatchGuard, ParallelReadBudget, ShardBudgetGuard,
+    };
+    let charge = 256_u64 << 10;
+    let guard = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charge).expect("acquire");
+    let (cancel, mut helpers) = BatchCancelHandle::claim(1).expect("claim");
+    let helper = helpers.pop().expect("helper");
+    let in_flight = InFlightBatchGuard::new(guard, cancel);
+    drop(in_flight);
+    let while_live = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    assert_eq!(
+      while_live,
+      budget_before.saturating_sub(charge),
+      "budget must stay charged while BulkPool helper is live"
+    );
+    drop(helper);
+    let after_settle = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    assert_eq!(
+      after_settle, budget_before,
+      "next state::with_state must reclaim settled cancellation via state.rs hook"
+    );
+  }
+
+  /// W13.2-A1 R1 (3) + P3: Do (a1) start a multi-wave `DirectPackParallel` `Upload::reply_into`,
+  /// complete Wave 1, poll Wave 2 into `BulkPool::run_batch` (asserting `Poll::Pending` AND live
+  /// `ShardBudget` charge), drop the in-flight Wave 2 future while helpers are running, and verify
+  /// ONLY `state::with_state` reclaims 100% of `ShardBudget` without starting another
+  /// `DirectPackParallel`; (a2) start a second exchange, complete Wave 1, disconnect the TCP peer,
+  /// and verify `ClientGone::watching(&server)` strictly returns `Err(Failed(SERVICE_UNAVAILABLE))`
+  /// with 0 budget leak; (b) deterministically verify `InFlightBatchGuard` defers while a helper is
+  /// live and reclaims on the very next `state::with_state`; and (c) hold `take_fetch(repo_id)` and
+  /// verify a disconnected client in `Upload::body_end` cancels immediately via `gone`.
+  #[test]
+  fn w13_2_a1_mid_wave_client_gone_reclaims_budget_via_state_with_state() {
+    use crate::vcs_http::{ClientGone, Exchange as HttpExchange, Failed};
+    use slates_http::reply::Status;
+
+    let (_store_dir, daemon, repo_id, commit_id, _expected_pack, _win_ids) =
+      setup_away_pack_daemon("w13-2-a1-cancel", 48, 100_000);
+    let req = v2_fetch_req(commit_id, true);
+
+    struct CancelCheck {
+      budget_before: u64,
+      wave2_parked_with_charge: bool,
+      recovered_after_mid_wave_drop: u64,
+      wave2_gone_result: Result<bool, Failed>,
+      recovered_after_gone: u64,
+      take_fetch_cancelled: Result<Option<Result<(), Failed>>, slates_rt::error::RtError>,
+    }
+
+    let check = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let record = crate::state::with_state(|s| {
+          s.db
+            .partition()
+            .repositories()
+            .repository(repo_id)
+            .cloned()
+            .expect("repo")
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: true,
+        };
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let budget_before = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+
+        // (b) Deterministic `state.rs` reclamation check before live multi-wave cancel.
+        assert_deferred_cancel_reclaims_via_with_state(budget_before);
+
+        // (a1) Live Wave-2 mid-flight drop while `BulkPool::run_batch` helpers are actively
+        // executing on worker threads, then reclaim strictly via `state::with_state`.
+        let pin = pin_shard_admittable_to(1 << 20);
+        let mut ex = services.start(&start).unwrap();
+        HttpExchange::body(&mut ex, &req).await.unwrap();
+        HttpExchange::body_end(&mut ex, ClientGone::never())
+          .await
+          .unwrap();
+        let mut scratch = Vec::new();
+        let more_after_w1 =
+          HttpExchange::reply_into(&mut ex, &mut scratch, ClientGone::never(), |_| {})
+            .await
+            .unwrap();
+        assert!(
+          more_after_w1,
+          "Wave 1 must leave remaining extents for Wave 2"
+        );
+        release_shard_pin(pin);
+
+        let wave2_parked_with_charge = {
+          let mut wave2 = Box::pin(HttpExchange::reply_into(
+            &mut ex,
+            &mut scratch,
+            ClientGone::never(),
+            |_| {},
+          ));
+          let first_poll =
+            core::future::poll_fn(|cx| core::task::Poll::Ready(wave2.as_mut().poll(cx))).await;
+          let mid_adm = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+          drop(wave2);
+          first_poll.is_pending() && mid_adm < budget_before
+        };
+        drop(ex);
+
+        // Poll ONLY `state::with_state` (never calling `DirectPackParallel` or manual reclaim).
+        let wait_cap = crate::daemon::OBSERVE_BUDGET_NS / 2;
+        let started = slates_rt::futures::now_ns();
+        let mut recovered = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        while recovered < budget_before
+          && slates_rt::futures::now_ns().saturating_sub(started) < wait_cap
+        {
+          slates_rt::futures::yield_now().await;
+          recovered = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        }
+
+        // (a2) Live TCP `ClientGone::watching(&server)` on Wave 2 -> strict `503` + 0 leak.
+        let pin2 = pin_shard_admittable_to(1 << 20);
+        let mut ex_gone = services.start(&start).unwrap();
+        HttpExchange::body(&mut ex_gone, &req).await.unwrap();
+        HttpExchange::body_end(&mut ex_gone, ClientGone::never())
+          .await
+          .unwrap();
+        scratch.clear();
+        let more_after_w1_b =
+          HttpExchange::reply_into(&mut ex_gone, &mut scratch, ClientGone::never(), |_| {})
+            .await
+            .unwrap();
+        assert!(more_after_w1_b, "Wave 1b must leave Wave 2 extents");
+        release_shard_pin(pin2);
+
+        let (client, server) = loopback_tcp_pair().await;
+        drop(client);
+        assert_eq!(
+          slates_rt::futures::within(wait_cap, ClientGone::watching(&server).gone()).await,
+          Ok(Some(())),
+          "TCP peer FIN must arrive promptly on loopback"
+        );
+        let wave2_gone_result = HttpExchange::reply_into(
+          &mut ex_gone,
+          &mut scratch,
+          ClientGone::watching(&server),
+          |_| {},
+        )
+        .await;
+        drop(ex_gone);
+        let recovered_after_gone =
+          crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+
+        // (c) [P3] Disconnected client waiting in `take_fetch` cancels immediately via `gone`.
+        let _held_turn = crate::vcs_share::turns::take_fetch(repo_id).await;
+        let (client2, server2) = loopback_tcp_pair().await;
+        drop(client2);
+        let mut ex2 = services.start(&start).unwrap();
+        HttpExchange::body(&mut ex2, &req).await.unwrap();
+        let take_fetch_cancelled = slates_rt::futures::within(
+          wait_cap,
+          HttpExchange::body_end(&mut ex2, ClientGone::watching(&server2)),
+        )
+        .await;
+        drop(ex2);
+        drop(_held_turn);
+
+        CancelCheck {
+          budget_before,
+          wave2_parked_with_charge,
+          recovered_after_mid_wave_drop: recovered,
+          wave2_gone_result,
+          recovered_after_gone,
+          take_fetch_cancelled,
+        }
+      },
+      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS.saturating_mul(2)),
+    );
+    daemon.stop();
+
+    assert!(
+      check.wave2_parked_with_charge,
+      "Wave 2 must park in BulkPool::run_batch with live ShardBudget charged"
+    );
+    assert_eq!(
+      check.recovered_after_mid_wave_drop, check.budget_before,
+      "ShardBudget must fully recover via state::with_state without another DirectPackParallel"
+    );
+    assert_eq!(
+      check.wave2_gone_result,
+      Err(Failed(Status::SERVICE_UNAVAILABLE)),
+      "ClientGone on Wave 2 must strictly cancel with 503"
+    );
+    assert_eq!(
+      check.recovered_after_gone, check.budget_before,
+      "ClientGone on Wave 2 must leak 0 ShardBudget bytes"
+    );
+    assert_eq!(
+      check.take_fetch_cancelled,
+      Ok(Some(Err(Failed(Status::SERVICE_UNAVAILABLE)))),
+      "ClientGone while queued in take_fetch must cancel immediately"
+    );
+  }
+
+  /// W13.2-A1 R1 (4): On a real store-backed HTTP daemon with `EdgeCache` active, Do push a
+  /// `2.4 MiB` Away pack, publish `RefSnapshot`, pin `admittable = 1 MiB` (forcing >= 2 waves),
+  /// flip 1 bit in `LOG_FILE` inside the LAST extent (Wave 2+), and drive `Upload::reply_into`.
+  /// Expect: Wave 1 emits non-empty framed bytes into `PackCapture`, Wave 2+ fails with
+  /// `Err(Failed(Status::INTERNAL_SERVER_ERROR))`, `EdgeCache::try_open_pack == None` (partial
+  /// corrupt pack aborted and never published), and `0` `ShardBudget` leak.
+  #[test]
+  fn w13_2_a1_wave2_corrupt_aborts_active_pack_capture_in_edge_cache() {
+    use crate::vcs_http::Failed;
+    use slates_http::reply::Status;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let profile = crate::daemon::test_profile();
+    let instance = format!(
+      "w13-2-a1-wave2-corrupt-{}-{}",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let store = crate::test_store::TestStore::start("w13-2-a1-wave2-corrupt");
+    let log_path = store.dir().join(slates_store::store::LOG_FILE);
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(1));
+    config.vcs_disk = Some(store.handle());
+    config.vcs_http = Some(crate::config::VcsHttpConfig {
+      address: slates_rt::tcp::SocketAddrV4::new(slates_rt::tcp::Ipv4Addr::LOCALHOST, 0),
+      identity: None,
+    });
+    let daemon = crate::Daemon::start(
+      &profile,
+      config,
+      crate::daemon::SegmentSource::Create { name: instance },
+    )
+    .expect("daemon starts");
+    daemon.bootstrap(true).expect("bootstrap");
+    let port = daemon.vcs_http_port().expect("vcs_http started");
+    let shards: Vec<u16> = daemon.shards().iter().map(|s| s.0).collect();
+    crate::test_patience::serving_at(port, &shards);
+
+    let repo_id = crate::git_push::tests::git_repository_on(&daemon, "w13-wave2-corrupt.git");
+    let (commit_id, pack, cmd_req) = build_seeded_pack_push(24, 100_000);
+    let _ = crate::git_push::tests::pushed_on(&daemon, repo_id, &cmd_req);
+    let pack_for_away = pack.clone();
+    crate::daemon::observe_first(&daemon, move |state| {
+      let content = state.vcs_stores.content().unwrap();
+      let win_ids: Vec<slates_vcs::ContentId> = pack_for_away
+        .chunks(content.window())
+        .map(slates_vcs::ContentId::of)
+        .collect();
+      crate::vcs_store::homes::landed_pack_here(state, slates_vcs::ContentId::of(&pack_for_away));
+      crate::vcs_store::within_budget(state, 0, |stores| {
+        let c = stores.content_mut().unwrap();
+        for id in &win_ids {
+          c.mark_landed(id);
+          let _ = c.let_go_landed(id, None);
+        }
+      });
+    });
+
+    let req = v2_fetch_req(commit_id, true);
+    let (emitted_len, corrupt_res, cache_opened, leaked) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        assert!(
+          ShardStores.publish_ref_snapshot(repo_id).is_some(),
+          "EdgeCache RefSnapshot must publish"
+        );
+        let (record, disk, identity, pack_len) = crate::state::with_state(|s| {
+          let record = s
+            .db
+            .partition()
+            .repositories()
+            .repository(repo_id)
+            .cloned()
+            .expect("repo");
+          let disk = s.vcs_disk.clone().expect("vcs_disk");
+          let (pack_root, meta) = s
+            .vcs_stores
+            .git_ref(repo_id)
+            .and_then(|(_, g)| g.repository.single_pack())
+            .expect("single pack");
+          let id = s.vcs_stores.content().unwrap().object_identity(&pack_root);
+          (record, disk, id.0, meta.len)
+        })
+        .unwrap();
+        let owner = crate::git_push::tests::owner();
+        let (key, owner_p, owner_gen) = match crate::vcs_http::git::cache::lookup_cached_post(
+          &record.name,
+          &owner,
+          (repo_id, Version::V2, req.as_slice(), 1 << 20),
+        ) {
+          Some(crate::vcs_http::git::cache::PostLookup::PackKey {
+            key,
+            owner_p,
+            owner_gen,
+          }) => (key, owner_p, owner_gen),
+          _ => panic!("expected PackKey for cold EdgeCache fetch"),
+        };
+
+        // Flip 1 bit inside the LAST extent of a 448 KiB-capped plan (strictly Wave 2+).
+        let plan = disk
+          .plan_payload_span(identity, pack_len, (0, pack_len), 448 << 10)
+          .await
+          .unwrap()
+          .expect("landed pack plan");
+        assert!(plan.extents.len() >= 3, "must span multiple waves");
+        let last_ext = plan.extents.last().expect("last extent");
+        let flip_offset = last_ext.log_offset.saturating_add(128);
+        drop(plan);
+        let _orig = flip_store_log_bit(&log_path, flip_offset);
+
+        let pin = pin_shard_admittable_to(1 << 20);
+        let adm_before = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        let start = Start {
+          repository: &record,
+          principal: &owner,
+          service: Service::UploadPack,
+          version: Version::V2,
+          advertise: false,
+          allow_fixed_reply: true,
+        };
+        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+        let (_, wire, corrupt_res) = drive_upload_reply_into(&mut services, &start, &req).await;
+        let adm_after = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+        release_shard_pin(pin);
+        let cache_opened =
+          crate::vcs_http::git::cache::try_open_pack(&key, owner_p, owner_gen).is_some();
+        (
+          wire.len(),
+          corrupt_res,
+          cache_opened,
+          adm_before != adm_after,
+        )
+      },
+      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS),
+    );
+    daemon.stop();
+    drop(store);
+
+    assert!(
+      emitted_len > 0,
+      "non-vacuity: Wave 1 must emit bytes into PackCapture before Wave 2+ fails"
+    );
+    assert_eq!(corrupt_res, Err(Failed(Status::INTERNAL_SERVER_ERROR)));
+    assert!(
+      !cache_opened,
+      "Wave 2+ corruption must abort EdgeCache PackCapture so try_open_pack == None"
+    );
+    assert!(!leaked, "Wave 2+ corruption must leak 0 ShardBudget bytes");
+  }
+
+  /// Builds a protocol v0 stateless `POST /git-upload-pack` request with the given capabilities.
+  fn v0_fetch_req(commit_id: ObjectId, caps: &str) -> Vec<u8> {
+    let mut req = Vec::new();
+    let want = format!("want {commit_id} {caps}\n");
+    pktline::write(Packet::Data(want.as_bytes()), &mut req).unwrap();
+    pktline::write(Packet::Flush, &mut req).unwrap();
+    pktline::write(Packet::Data(b"done\n"), &mut req).unwrap();
+    req
+  }
+
+  /// Exercises staged `install_inline_segment` slicing through `DirectPackParallel` on a real
+  /// shard thread (`> 2 * window_bytes` inline plan -> multiple bounded slabs, exact wire bytes,
+  /// zero budget leak, and pre-emission tight-budget fallback).
+  async fn assert_staged_inline_slicing_on_shard(
+    disk: slates_store::owner::StoreHandle,
+    pack_root: slates_vcs::ContentId,
+    identity: slates_store::staging::Identity,
+    pack: &[u8],
+    window_bytes: usize,
+  ) {
+    use core::num::NonZeroUsize;
+    let pack_len = to_u64(pack.len());
+    let cap = NonZeroUsize::new(995);
+    let head = b"0008NAK\n".to_vec();
+    let make_plan = || slates_store::verify::VerifiedReadPlan {
+      seal: [0_u8; slates_store::log::SEAL_BYTES],
+      durable_end: 0,
+      reader: None,
+      extents: Vec::new(),
+      inline: vec![slates_store::verify::InlineSpan {
+        span_index: 0,
+        flat_offset: 0,
+        bytes: pack.to_vec(),
+      }],
+      span_ranges: vec![0..u32::try_from(pack.len()).unwrap()],
+      total_bytes: pack.len(),
+    };
+    let make_stream = || DirectPackParallel {
+      disk: disk.clone(),
+      pack_root,
+      identity,
+      pack_len,
+      window_bytes,
+      band_packet_cap: cap,
+      pending_head: head.clone(),
+      max_extent_bytes: window_bytes,
+      next_plan_offset: 0,
+      seal: [0_u8; slates_store::log::SEAL_BYTES],
+      durable_end: 0,
+      reader: None,
+      remaining_extents: std::collections::VecDeque::new(),
+      plan_budget: crate::vcs_store::parallel_read::ShardBudgetGuard::empty(),
+      pending_inline: None,
+      ready_slabs: std::collections::VecDeque::new(),
+      emitted_any: false,
+    };
+
+    let adm_before = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    let permit = acquire_reader_fd_permit(1, false).await.ok().unwrap();
+    let mut stream = make_stream();
+    stream
+      .install_segment(make_plan(), (0, pack_len), permit)
+      .await
+      .ok()
+      .expect("install staged inline segment");
+    let max_slab_wire = head.len()
+      + framed_range_wire_len((0, to_u64(window_bytes).min(pack_len), pack_len), cap).unwrap()
+      + DIRECT_FLUSH_PKT.len();
+    let mut slabs = 0usize;
+    let mut wire = Vec::new();
+    loop {
+      let step = stream.next_slab().await.ok().expect("inline slab");
+      slabs += 1;
+      assert!(
+        step.bytes.len() <= max_slab_wire,
+        "staged inline slab {} exceeded window bound {}",
+        step.bytes.len(),
+        max_slab_wire
+      );
+      wire.extend_from_slice(&step.bytes);
+      let more = step.more;
+      drop(step);
+      if !more {
+        break;
+      }
+    }
+    drop(stream);
+    let adm_after = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    assert_eq!(
+      adm_after, adm_before,
+      "staged inline must leak 0 ShardBudget"
+    );
+    assert!(
+      slabs >= 3,
+      "non-vacuity: >2*window staged pack must slice into >= 3 slabs, got {slabs}"
+    );
+    let mut expected = head.clone();
+    expected.extend_from_slice(&independent_pktline_frame(pack, cap));
+    assert_eq!(wire, expected, "staged inline wire mismatch");
+
+    // Pre-emission tight budget (< pack.len()) must fall back cleanly instead of 503.
+    let pin = pin_shard_admittable_to(to_u64(window_bytes));
+    let tight_before = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    let permit2 = acquire_reader_fd_permit(1, false).await.ok().unwrap();
+    let mut tight_stream = make_stream();
+    let tight_res = tight_stream
+      .install_segment(make_plan(), (0, pack_len), permit2)
+      .await;
+    drop(tight_stream);
+    let tight_after = crate::state::with_state(|s| s.store.budget.admittable()).unwrap();
+    release_shard_pin(pin);
+    assert!(
+      matches!(tight_res, Err(DirectStepError::FallbackPreEmit)),
+      "tight staged inline must fall back pre-emission"
+    );
+    assert_eq!(
+      tight_after, tight_before,
+      "fallback must leak 0 ShardBudget"
+    );
+  }
+
+  /// W13.2-A1 R1 (5c): On a real store-backed Away pack daemon (`~800 KiB` pack > `3 * 256 KiB`
+  /// windows), Do (1) fetch via protocol v0 `Framing::Raw` (no side-band), (2) fetch via protocol
+  /// v0 `Framing::Band { data: 995 }` (`side-band`), and (3) drive staged `install_inline_segment`
+  /// slicing through `DirectPackParallel`. Expect: (1) & (2) increment `DIRECT_PACK_PARALLEL_BYTES`,
+  /// match `fixed_reply_len()`, and pass round-trip `pktline::read`/`sideband::demux`; (3) slices
+  /// staged inline packs into bounded `<= window_bytes` slabs with zero budget leak and clean
+  /// pre-emission fallback.
+  #[test]
+  fn w13_2_a1_direct_pack_raw_band995_and_staged_inline_slicing() {
+    use core::num::NonZeroUsize;
+    let (_store_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
+      setup_away_pack_daemon("w13-2-a1-raw-b995", 8, 100_000);
+    let raw_req = v0_fetch_req(commit_id, "ofs-delta no-progress");
+    let band995_req = v0_fetch_req(commit_id, "side-band ofs-delta no-progress");
+    let pack_for_inline = expected_pack.clone();
+
+    let (raw_fixed, raw_wire, raw_delta, b995_fixed, b995_wire, b995_delta) =
+      crate::test_store::run_on_first(
+        &daemon,
+        move || async move {
+          let (record, disk, pack_root, identity, window_bytes) = crate::state::with_state(|s| {
+            let record = s
+              .db
+              .partition()
+              .repositories()
+              .repository(repo_id)
+              .cloned()
+              .expect("repo");
+            let disk = s.vcs_disk.clone().expect("vcs_disk");
+            let (pack_root, _) = s
+              .vcs_stores
+              .git_ref(repo_id)
+              .and_then(|(_, g)| g.repository.single_pack())
+              .expect("single pack");
+            let content = s.vcs_stores.content().unwrap();
+            let id = content.object_identity(&pack_root);
+            (record, disk, pack_root, id.0, content.window())
+          })
+          .unwrap();
+          let owner = crate::git_push::tests::owner();
+          let start = Start {
+            repository: &record,
+            principal: &owner,
+            service: Service::UploadPack,
+            version: Version::V0,
+            advertise: false,
+            allow_fixed_reply: true,
+          };
+          let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+
+          let p0 = direct_pack_parallel_bytes();
+          let (raw_fixed, raw_wire, raw_res) =
+            drive_upload_reply_into(&mut services, &start, &raw_req).await;
+          let p1 = direct_pack_parallel_bytes();
+          assert_eq!(raw_res, Ok(()));
+
+          let (b995_fixed, b995_wire, b995_res) =
+            drive_upload_reply_into(&mut services, &start, &band995_req).await;
+          let p2 = direct_pack_parallel_bytes();
+          assert_eq!(b995_res, Ok(()));
+
+          assert_staged_inline_slicing_on_shard(
+            disk,
+            pack_root,
+            identity,
+            &pack_for_inline,
+            window_bytes,
+          )
+          .await;
+
+          (
+            raw_fixed,
+            raw_wire,
+            p1.saturating_sub(p0),
+            b995_fixed,
+            b995_wire,
+            p2.saturating_sub(p1),
+          )
+        },
+        std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS),
+      );
+    daemon.stop();
+
+    let pack_len_u64 = u64::try_from(expected_pack.len()).unwrap();
+    assert_eq!(raw_fixed, Some(u64::try_from(raw_wire.len()).unwrap()));
+    assert!(raw_delta >= pack_len_u64, "Raw must hit DirectPackParallel");
+    assert_eq!(&raw_wire[..8], b"0008NAK\n");
+    assert_eq!(&raw_wire[8..], expected_pack.as_slice());
+
+    assert_eq!(b995_fixed, Some(u64::try_from(b995_wire.len()).unwrap()));
+    assert!(
+      b995_delta >= pack_len_u64,
+      "Band(995) must hit DirectPackParallel"
+    );
+    assert_eq!(&b995_wire[..8], b"0008NAK\n");
+    verify_roundtrip_sideband_demux(&b995_wire[8..], &expected_pack, NonZeroUsize::new(995));
   }
 }

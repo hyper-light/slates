@@ -128,6 +128,7 @@ fn pushed_fenced_after(name: &'static str, request: Vec<u8>, (lent, fenced): (u3
         service: Service::ReceivePack,
         version: Version::V0,
         advertise: false,
+        allow_fixed_reply: false,
       };
       let mut exchange: Receive<FencedOnce> = ReceiveServices::new(FencedOnce, u64::MAX)
         .start(&start)

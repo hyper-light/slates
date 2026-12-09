@@ -346,6 +346,10 @@ pub(crate) struct Start<'a> {
   /// Whether the request asks for the service's advertisement (`GET info/refs`) rather than serves its request
   /// (`POST`).
   pub(crate) advertise: bool,
+  /// Whether the HTTP response defers status until `body_end` (`StatusMode::Streamed`) and may
+  /// emit an exact `Content-Length` (`false` on A-722 `StatusMode::AtHead` chunked POSTs and
+  /// `git-receive-pack`, keeping side-band keepalives and band-3 `ABORT` packets intact).
+  pub(crate) allow_fixed_reply: bool,
 }
 
 /// Why a service did not start.
@@ -1293,12 +1297,25 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
     repository: &RepositoryRecord,
     principal: &Principal,
   ) -> Decided<SiteExchange<S::Exchange, L>> {
+    // `GET /info/refs?service=git-upload-pack` and bounded `Content-Length` `POST /git-upload-pack`
+    // requests defer status until `body_end` (`StatusMode::Streamed`) so cold clones, large-`want`
+    // POSTs (> 16,645 B), and remote-forwarded cache misses emit exact `Content-Length` + cleartext
+    // `writev`. `Transfer-Encoding: chunked` POSTs and `git-receive-pack` preserve A-722
+    // `StatusMode::AtHead`.
+    let status = if asked.service == Service::UploadPack
+      && (asked.advertise || matches!(request_framing, Framing::Length(_) | Framing::None))
+    {
+      StatusMode::Streamed
+    } else {
+      StatusMode::AtHead
+    };
     let start = Start {
       repository,
       principal,
       service: asked.service,
       version: asked.version,
       advertise: asked.advertise,
+      allow_fixed_reply: status == StatusMode::Streamed,
     };
     let started = match owner {
       Located::Here => self.services.start(&start),
@@ -1317,18 +1334,6 @@ impl<A: Authenticator, R: Repositories, S: GitServices, L: LfsService + Clone> G
       Reply::Advertisement(asked.service)
     } else {
       Reply::Result(asked.service)
-    };
-    // `GET /info/refs?service=git-upload-pack` and bounded `Content-Length` `POST /git-upload-pack`
-    // requests defer status until `body_end` (`StatusMode::Streamed`) so cold clones, large-`want`
-    // POSTs (> 16,645 B), and remote-forwarded cache misses emit exact `Content-Length` + cleartext
-    // `writev`. `Transfer-Encoding: chunked` POSTs and `git-receive-pack` preserve A-722
-    // `StatusMode::AtHead`.
-    let status = if asked.service == Service::UploadPack
-      && (asked.advertise || matches!(request_framing, Framing::Length(_) | Framing::None))
-    {
-      StatusMode::Streamed
-    } else {
-      StatusMode::AtHead
     };
     Decided {
       answer: Answer::Serve {

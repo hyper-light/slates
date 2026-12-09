@@ -14,12 +14,19 @@
 //! shard's step quantum as the answer is written (`Answer::write_within`, the pack source's `turn`), its sets kept as
 //! runs or bits and its pack framed in packets sized from the room.
 //!
-//! **git's keepalive** (A-722's on the fetch). An answer's step may write nothing: its pack's objects still being
-//! chosen after the `packfile` section's head is written, or its source framing nothing new. Once the answer has been
-//! silent for the keepalive interval (`DaemonConfig::git_keepalive_ns`, git's own five seconds), the step writes git's
-//! keepalive where the answer may carry one (`Answer::write_keepalive`: inside a banded pack's section, as git's
-//! `create_pack_file` writes `0005\1` while `pack-objects` is silent), so a client reading with a deadline is never left
-//! waiting on a pack still being planned. The head is written at once (A-722's `StatusMode::AtHead`).
+//! **git's keepalive & reply framing** (A-722, W13.2-A1). `GET /info/refs?service=git-upload-pack`
+//! and bounded `Content-Length` / bodyless `POST /git-upload-pack` requests defer HTTP status until
+//! `body_end` (`StatusMode::Streamed`, `allow_fixed_reply == true`): when the exact wire reply
+//! length is known (`fixed_reply_len() == Some(_)`, e.g. `DirectPack`, cached packs, or complete
+//! metadata answers), the edge emits `Content-Length` and suppresses `0005\1` keepalive packets so
+//! the declared length is never overflowed; open-ended streamed fetches (`fixed_reply_len() ==
+//! None`) fall back to chunked framing with keepalives enabled. `Transfer-Encoding: chunked`
+//! `POST /git-upload-pack` requests preserve A-722's `StatusMode::AtHead` (`allow_fixed_reply ==
+//! false`): the `200 OK` head is written at once, `fixed_len` remains `None`, and once an answer
+//! has been silent for `DaemonConfig::git_keepalive_ns` (git's five seconds), the step writes git's
+//! keepalive where the answer may carry one (`Answer::write_keepalive`: inside a banded pack's
+//! section, as git's `create_pack_file` writes `0005\1` while `pack-objects` is silent) while
+//! delivering band-3 `ABORT` packets intact on mid-pack failure.
 //!
 //! **The store, lent a step at a time.** A repository's store is lent afresh for each step of an answer ([`StoreLender`];
 //! A-640 part 2: "It is lent afresh for each step of an answer, so a shard's state is never held across a wait"), and the
@@ -124,11 +131,16 @@ pub(crate) fn direct_pack_remote_fixed_len_hits() -> u64 {
 }
 
 /// One pre-framed wire slab emitted by the parallel verified `DirectPack` streamer.
+///
+/// Field drop order is load-bearing: `bytes` releases its heap buffer strictly before `_budget`
+/// returns its `ShardBudget` reservation to the owning shard.
 pub(crate) struct DirectPackSlabStep {
   /// Framed wire bytes for this turn, ready for `EdgeCache` capture and socket emission.
   pub(crate) bytes: Vec<u8>,
   /// Whether more framed wire slabs remain after this turn.
   pub(crate) more: bool,
+  /// Live `ShardBudget` reservation held across `emit(&step.bytes)` until `step` drops.
+  pub(crate) _budget: Option<crate::vcs_store::parallel_read::ShardBudgetGuard>,
 }
 
 /// Typed terminal refusal returned by the parallel verified `DirectPack` streamer.
@@ -412,6 +424,9 @@ pub(crate) struct RemoteUploadSpec {
   pub(crate) version: Version,
   /// Whether this is an advertisement (`GET info/refs`) rather than a `POST` command request.
   pub(crate) advertise: bool,
+  /// Whether the accepting edge deferred HTTP status (`StatusMode::Streamed`) and permits an exact
+  /// `Content-Length` handshake (`false` on A-722 `Transfer-Encoding: chunked` `AtHead` POSTs).
+  pub(crate) allow_fixed_reply: bool,
   /// Full `POST` request body bytes (empty when `advertise` is true).
   pub(crate) request: Vec<u8>,
   /// Edge per-connection request room.
@@ -805,6 +820,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       reader: start.principal.clone(),
       version: start.version,
       advertise: start.advertise,
+      allow_fixed_reply: start.allow_fixed_reply,
       is_fetch: false,
       remote_owner,
       edge_room: self.room,
@@ -927,6 +943,9 @@ pub(crate) struct Upload<L: StoreLender> {
   version: Version,
   /// Whether the exchange is the advertisement.
   advertise: bool,
+  /// Whether the HTTP response deferred status (`StatusMode::Streamed`) and may latch an exact
+  /// `Content-Length` (`false` on A-722 `StatusMode::AtHead` chunked POSTs).
+  allow_fixed_reply: bool,
   /// Whether this `POST` exchange carries a pack-generating fetch (classified once in
   /// [`Self::finish_post_body`] before `self.request` is cleared or forwarded).
   is_fetch: bool,
@@ -1071,6 +1090,9 @@ impl<L: StoreLender> Exchange for Upload<L> {
   }
 
   fn fixed_reply_len(&self) -> Option<u64> {
+    if !self.allow_fixed_reply {
+      return None;
+    }
     match &self.cached {
       CachedReply::Bytes { data, sent: 0 } => u64::try_from(data.len()).ok(),
       CachedReply::Pack {
@@ -1236,8 +1258,15 @@ impl<L: StoreLender> Upload<L> {
   }
 
   /// Latches exact wire `Content-Length` from a freshly constructed live `Answer`, counting
-  /// [`DIRECT_PACK_CONTENT_LENGTH_HITS`] when `Answer::direct_pack_reply_len` succeeds.
+  /// [`DIRECT_PACK_CONTENT_LENGTH_HITS`] when `Answer::direct_pack_reply_len` succeeds and
+  /// `self.allow_fixed_reply` is enabled (`StatusMode::Streamed`). On `StatusMode::AtHead`
+  /// (`Transfer-Encoding: chunked`), keeps `self.fixed_len = None` so A-722 keepalives and band-3
+  /// `ABORT` packets work intact and zero false hits are recorded.
   fn latch_live_fixed_len(&mut self, made: &Answer<<L::Packs as PackSource>::Pack>) {
+    if !self.allow_fixed_reply {
+      self.fixed_len = None;
+      return;
+    }
     if let Some(pack_len) = made.pack_source().and_then(L::direct_pack_len)
       && let Some(wire_len) = made.direct_pack_reply_len(pack_len)
     {
@@ -1261,7 +1290,10 @@ impl<L: StoreLender> Upload<L> {
     if made.refusal().is_none() {
       let _ = self.lender.publish_ref_snapshot(self.repository);
     }
-    self.fixed_len = made.whole_reply_len();
+    self.fixed_len = self
+      .allow_fixed_reply
+      .then(|| made.whole_reply_len())
+      .flatten();
     self.answer = Some(made);
     Ok(())
   }
@@ -1284,7 +1316,10 @@ impl<L: StoreLender> Upload<L> {
       return false;
     };
     super::cache::record_info_refs_hit();
-    self.fixed_len = u64::try_from(data.len()).ok();
+    self.fixed_len = self
+      .allow_fixed_reply
+      .then(|| u64::try_from(data.len()).ok())
+      .flatten();
     self.cached = CachedReply::Bytes { data, sent: 0 };
     true
   }
@@ -1311,7 +1346,7 @@ impl<L: StoreLender> Upload<L> {
       PostCacheDecision::Capture(key, owner_p, owner_gen) => Some((key, owner_p, owner_gen)),
       PostCacheDecision::Plain | PostCacheDecision::Served => None,
     };
-    if let Some(made) = self.request_answer(pending).await? {
+    if let Some(made) = self.request_answer(pending, gone).await? {
       self.latch_live_fixed_len(&made);
       self.answer = Some(made);
     }
@@ -1345,7 +1380,10 @@ impl<L: StoreLender> Upload<L> {
           &mut self.charged_request,
         );
         super::cache::record_ls_refs_hit();
-        self.fixed_len = u64::try_from(data.len()).ok();
+        self.fixed_len = self
+          .allow_fixed_reply
+          .then(|| u64::try_from(data.len()).ok())
+          .flatten();
         self.cached = CachedReply::Bytes { data, sent: 0 };
         PostCacheDecision::Served
       }
@@ -1376,7 +1414,10 @@ impl<L: StoreLender> Upload<L> {
     );
     super::cache::record_pack_hit();
     let chunk_bytes = self.cached_chunk_bytes();
-    self.fixed_len = u64::try_from(guard.len()).ok();
+    self.fixed_len = self
+      .allow_fixed_reply
+      .then(|| u64::try_from(guard.len()).ok())
+      .flatten();
     self.cached = CachedReply::Pack {
       guard,
       cursor: 0,
@@ -1417,6 +1458,7 @@ impl<L: StoreLender> Upload<L> {
       reader: self.reader.clone(),
       version: self.version,
       advertise: self.advertise,
+      allow_fixed_reply: self.allow_fixed_reply,
       request,
       edge_room: self.edge_room,
       keepalive_ns: self.keepalive_ns,
@@ -1431,10 +1473,11 @@ impl<L: StoreLender> Upload<L> {
     };
     let (fixed_len, first_chunk) = match first {
       RemoteReply::FixedLen(len) => {
-        if len.is_some() && self.is_fetch {
+        let effective = self.allow_fixed_reply.then_some(len).flatten();
+        if effective.is_some() && self.is_fetch {
           record_direct_pack_remote_fixed_len_hit();
         }
-        (len, None)
+        (effective, None)
       }
       RemoteReply::Failed(failed) => return Err(failed),
       RemoteReply::Chunk(bytes, more) => (None, Some((bytes, more))),
@@ -1646,6 +1689,7 @@ impl<L: StoreLender> Upload<L> {
       Ok(Some(DirectPackSlabStep {
         bytes: Vec::new(),
         more: false,
+        _budget: None,
       }))
     }
   }
@@ -1660,7 +1704,7 @@ impl<L: StoreLender> Upload<L> {
   ) -> Result<bool, Failed> {
     if let Some(mut step) = self.try_direct_pack_slab(gone, strict_http_abort).await? {
       if out.is_empty() {
-        *out = step.bytes;
+        *out = core::mem::take(&mut step.bytes);
       } else {
         out.append(&mut step.bytes);
       }
@@ -2077,26 +2121,30 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
-  /// Acquires the per-repository FIFO fetch turn without holding `ForegroundTurn`, then re-checks
+  /// Acquires the per-repository FIFO fetch turn without holding `ForegroundTurn` (raced against
+  /// `gone` so a disconnected client waiting in `take_fetch` cancels immediately), then re-checks
   /// `EdgeCache` so concurrent cold bursts immediately reuse a warm pack without rebuilding it.
   async fn acquire_fetch_turn_or_hit(
     &mut self,
     pending_capture: Option<&(super::cache_wire::PackCacheKey, usize, u64)>,
-  ) -> bool {
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<bool, Failed> {
     // Serialize active pack-generating fetches per repository on this shard (FIFO) so concurrent
     // fetches finish in order with hot L1/L2 cache and bounded memory rather than lockstepping
     // hundreds of pack streams; metadata verbs (`info/refs`, `ls-refs`, `object-info`) never
     // wait here, and slow/overdue peers release the turn in `reply_overdue`.
-    self.fetch_turn = Some(crate::vcs_share::turns::take_fetch(self.repository).await);
+    let turn =
+      race_optional_client_gone(crate::vcs_share::turns::take_fetch(self.repository), gone).await?;
+    self.fetch_turn = Some(turn);
     if let Some((key, owner_p, owner_gen)) = pending_capture
       && super::cache::partition_gen(*owner_p) == *owner_gen
       && let Some(guard) = super::cache::try_open_pack(key, *owner_p, *owner_gen)
     {
       self.fetch_turn = None;
       self.install_pack_hit(guard);
-      return true;
+      return Ok(true);
     }
-    false
+    Ok(false)
   }
 
   /// Builds a POST upload-pack answer, serializing active pack-generating fetches per repository
@@ -2106,6 +2154,7 @@ impl<L: StoreLender> Upload<L> {
   async fn request_answer(
     &mut self,
     pending_capture: Option<(super::cache_wire::PackCacheKey, usize, u64)>,
+    gone: Option<ClientGone<'_>>,
   ) -> Result<Option<Answer<<L::Packs as PackSource>::Pack>>, Failed> {
     let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
     let is_fetch = self.is_fetch;
@@ -2113,8 +2162,8 @@ impl<L: StoreLender> Upload<L> {
     // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
     if is_fetch
       && self
-        .acquire_fetch_turn_or_hit(pending_capture.as_ref())
-        .await
+        .acquire_fetch_turn_or_hit(pending_capture.as_ref(), gone)
+        .await?
     {
       return Ok(None);
     }
@@ -2596,6 +2645,7 @@ mod tests {
       service: Service::UploadPack,
       version: Version::V2,
       advertise: false,
+      allow_fixed_reply: true,
     };
     let waited = crate::vcs_store::upload::Sent {
       bytes: 2 << 20,
