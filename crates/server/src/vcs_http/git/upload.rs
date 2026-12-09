@@ -690,6 +690,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       reader: start.principal.clone(),
       version: start.version,
       advertise: start.advertise,
+      is_fetch: false,
       remote_owner,
       edge_room: self.room,
       request_room: Admission::new(request_room),
@@ -787,7 +788,6 @@ enum CachedReply {
   /// Cache-miss request forwarded to the repository's owner shard over a bounded channel.
   Remote {
     receiver: slates_rt::sync::ChannelReceiver<RemoteReply>,
-    is_fetch: bool,
   },
 }
 
@@ -806,6 +806,9 @@ pub(crate) struct Upload<L: StoreLender> {
   version: Version,
   /// Whether the exchange is the advertisement.
   advertise: bool,
+  /// Whether this `POST` exchange carries a pack-generating fetch (classified once in
+  /// [`Self::finish_post_body`] before `self.request` is cleared or forwarded).
+  is_fetch: bool,
   /// Owner shard runtime id when started read-anywhere on a non-owner shard; `None` on the owner.
   remote_owner: Option<u16>,
   /// Edge per-connection request room (derived chunk ceiling for cached pack streaming).
@@ -1104,6 +1107,7 @@ impl<L: StoreLender> Upload<L> {
       &mut self.request,
       &mut self.charged_request,
     );
+    self.is_fetch = fetches(self.version, &self.request);
     let answer_room = self.admitted.saturating_sub(self.charged_request);
     self.admission = Admission::new(answer_room);
     self.admitted = answer_room;
@@ -1195,9 +1199,9 @@ impl<L: StoreLender> Upload<L> {
       return false;
     }
     match &self.cached {
-      CachedReply::None => self.answer.is_some(),
+      CachedReply::None => self.answer.is_some() && self.is_fetch,
       CachedReply::Pack { .. } => true,
-      CachedReply::Remote { is_fetch, .. } => *is_fetch,
+      CachedReply::Remote { .. } => self.is_fetch,
       CachedReply::Bytes { .. } => false,
     }
   }
@@ -1205,7 +1209,6 @@ impl<L: StoreLender> Upload<L> {
   /// Forwards a cache-miss request received on a non-owner shard to `owner_shard` over a bounded
   /// cross-shard chunk channel.
   fn forward_to_owner(&mut self, owner_shard: u16) -> Result<(), Failed> {
-    let is_fetch = !self.advertise && fetches(self.version, &self.request);
     let request = std::mem::take(&mut self.request);
     release_request_buffer(
       &mut self.lender,
@@ -1225,7 +1228,7 @@ impl<L: StoreLender> Upload<L> {
       .lender
       .spawn_remote_post(owner_shard, spec)
       .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
-    self.cached = CachedReply::Remote { receiver, is_fetch };
+    self.cached = CachedReply::Remote { receiver };
     Ok(())
   }
 
@@ -1718,7 +1721,7 @@ impl<L: StoreLender> Upload<L> {
     pending_capture: Option<(super::cache_wire::PackCacheKey, usize, u64)>,
   ) -> Result<Option<Answer<<L::Packs as PackSource>::Pack>>, Failed> {
     let unavailable = Failed(Status::SERVICE_UNAVAILABLE);
-    let is_fetch = fetches(self.version, &self.request);
+    let is_fetch = self.is_fetch;
     // A-718: the store's versions derived and encoded before a fetch is answered; a protocol v2 command other than
     // `fetch` reads neither (goal 93, r405: `git ls-remote` after a whole push waited 29 to 54 s for them).
     if is_fetch
@@ -1920,5 +1923,312 @@ impl<L: StoreLender> Upload<L> {
     let _ =
       slates_rt::futures::sleep((*keepalive_ns).min(room_patience_ns.saturating_sub(waited))).await;
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use slates_db::HostId;
+  use slates_db::catalog::{RepositoryPolicy, RepositoryRecord, VcsTool};
+  use slates_git::object_name::ObjectFormat;
+  use slates_git::pktline::{self, Packet};
+  use slates_git::upload::{PackPlan, PackRefused};
+  use slates_vcs::ContentStore;
+
+  #[derive(Clone, Copy, Debug)]
+  struct NoPacks;
+
+  impl PackSource for NoPacks {
+    type Pack = ();
+
+    fn begin(
+      &mut self,
+      _served: &Served<'_>,
+      _plan: &PackPlan<'_>,
+      _admission: &mut Admission,
+    ) -> Result<(), PackRefused> {
+      Err(PackRefused::PastAdmission(slates_git::PastAdmission {
+        asked: 1,
+        left: 0,
+      }))
+    }
+
+    fn write(
+      &mut self,
+      _served: &Served<'_>,
+      _pack: &mut (),
+      _admission: &mut Admission,
+      _out: &mut Vec<u8>,
+      _room: usize,
+    ) -> Result<bool, PackRefused> {
+      Err(PackRefused::PastAdmission(slates_git::PastAdmission {
+        asked: 1,
+        left: 0,
+      }))
+    }
+  }
+
+  #[derive(Clone)]
+  struct MockLender {
+    accept_remote: bool,
+    delivered: Vec<(u16, u64, u64)>,
+    local_taught: Vec<(u64, u64)>,
+  }
+
+  impl MockLender {
+    fn new(accept_remote: bool) -> Self {
+      Self {
+        accept_remote,
+        delivered: Vec::new(),
+        local_taught: Vec::new(),
+      }
+    }
+  }
+
+  impl StoreLender for MockLender {
+    type Packs = NoPacks;
+    type Hold = ();
+
+    fn holds(&self, _id: RepositoryId) -> bool {
+      true
+    }
+
+    fn room(&mut self, _repository: RepositoryId) -> Option<u64> {
+      Some(1 << 20)
+    }
+
+    fn lend<R>(
+      &mut self,
+      _asked: (RepositoryId, &Principal),
+      step: impl FnOnce(&Served<'_>, &mut Self::Packs) -> R,
+    ) -> Option<R> {
+      let repo = slates_git::store::Repository::new(ObjectFormat::Sha1);
+      let store = ContentStore::new(1 << 20, 4096).unwrap();
+      let served = Served {
+        repository: &repo,
+        store: &store,
+        refs: &[],
+        head: b"refs/heads/main",
+      };
+      Some(step(&served, &mut NoPacks))
+    }
+
+    fn lend_objects<R>(
+      &mut self,
+      id: RepositoryId,
+      step: impl FnOnce(&Served<'_>, &mut Self::Packs) -> R,
+    ) -> Option<R> {
+      self.lend(
+        (
+          id,
+          &Principal::Uid {
+            host: HostId(0),
+            uid: 1,
+          },
+        ),
+        step,
+      )
+    }
+
+    fn hold(&mut self, _id: RepositoryId, _reader: &Principal) -> Option<Self::Hold> {
+      Some(())
+    }
+
+    fn lend_held<R>(
+      &mut self,
+      _hold: &Self::Hold,
+      step: impl FnOnce(&Served<'_>, &mut Self::Packs) -> R,
+    ) -> Option<R> {
+      self.lend_objects(RepositoryId { bytes: [1; 16] }, step)
+    }
+
+    fn paced(&mut self, taught: (u64, u64)) {
+      self.local_taught.push(taught);
+    }
+
+    fn paced_remote(&mut self, owner_shard: u16, taught: (u64, u64)) -> bool {
+      if !self.accept_remote {
+        return false;
+      }
+      self.delivered.push((owner_shard, taught.0, taught.1));
+      true
+    }
+  }
+
+  fn assert_batch_initial_and_warmed(
+    batch: &mut RemoteLinkBatch,
+    lender: &mut MockLender,
+    owner_shard: u16,
+  ) {
+    use crate::vcs_store::upload::{LINK_LEARNED_FROM, SO_SNDBUF_CEILING};
+    assert_eq!(batch.state, RemoteLinkState::Initial);
+    batch.record((10_000, LINK_LEARNED_FROM - 1));
+    batch.flush_if_ready(lender, owner_shard);
+    assert!(lender.delivered.is_empty(), "< 1 MiB holds in Initial");
+    batch.record((500, 1));
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(
+      lender.delivered,
+      vec![(owner_shard, 10_500, LINK_LEARNED_FROM)]
+    );
+    assert_eq!(
+      (batch.state, batch.ns, batch.bytes),
+      (RemoteLinkState::Warmed, 0, 0)
+    );
+    batch.record((1_000, LINK_LEARNED_FROM));
+    batch.flush_if_ready(lender, owner_shard);
+    batch.record((2_000, 2 * LINK_LEARNED_FROM));
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(lender.delivered.len(), 1, "3 MiB coalesces in Warmed");
+    batch.record((3_000, SO_SNDBUF_CEILING - 3 * LINK_LEARNED_FROM));
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(
+      lender.delivered.last().copied(),
+      Some((owner_shard, 6_000, SO_SNDBUF_CEILING))
+    );
+    assert_eq!((batch.ns, batch.bytes), (0, 0));
+  }
+
+  fn assert_batch_control_full_and_flush_final(
+    batch: &mut RemoteLinkBatch,
+    lender: &mut MockLender,
+    owner_shard: u16,
+  ) {
+    use crate::vcs_store::upload::{LINK_LEARNED_FROM, SO_SNDBUF_CEILING};
+    lender.accept_remote = false;
+    batch.record((4_000, SO_SNDBUF_CEILING));
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(lender.delivered.len(), 2, "ControlFull must not drop batch");
+    assert_eq!((batch.ns, batch.bytes), (4_000, SO_SNDBUF_CEILING));
+    batch.record((1_000, LINK_LEARNED_FROM));
+    lender.accept_remote = true;
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(
+      lender.delivered.last().copied(),
+      Some((owner_shard, 5_000, SO_SNDBUF_CEILING + LINK_LEARNED_FROM))
+    );
+    assert_eq!((batch.ns, batch.bytes), (0, 0));
+    batch.record((777, 512 << 10));
+    batch.flush_if_ready(lender, owner_shard);
+    assert_eq!(
+      lender.delivered.len(),
+      3,
+      "512 KiB tail waits for flush_final"
+    );
+    batch.flush_final(lender, owner_shard);
+    assert_eq!(
+      lender.delivered.last().copied(),
+      Some((owner_shard, 777, 512 << 10))
+    );
+    batch.flush_final(lender, owner_shard);
+    assert_eq!(
+      lender.delivered.len(),
+      4,
+      "repeated flush_final must not double-teach"
+    );
+  }
+
+  /// W12-D R4 P3 #2: `RemoteLinkBatch` flushes at `Initial` (1 MiB `LINK_LEARNED_FROM`),
+  /// coalesces in `Warmed` up to 4 MiB (`SO_SNDBUF_CEILING`), retains without zeroing or
+  /// double-teaching when `paced_remote()` returns `false` (`ControlFull`), and delivers
+  /// remaining tail bytes once on `flush_final`.
+  #[test]
+  fn remote_link_batch_initial_warmed_control_full_and_flush_final() {
+    let owner_shard = 3u16;
+    let mut lender = MockLender::new(true);
+    let mut batch = RemoteLinkBatch::default();
+    assert_batch_initial_and_warmed(&mut batch, &mut lender, owner_shard);
+    assert_batch_control_full_and_flush_final(&mut batch, &mut lender, owner_shard);
+  }
+
+  fn dummy_repo() -> RepositoryRecord {
+    RepositoryRecord {
+      index_bits: 0,
+      id: RepositoryId { bytes: [1; 16] },
+      name: "r4-teaches-link.git".to_owned(),
+      tool: VcsTool::Git,
+      format: slates_db::catalog::ObjectFormat::Sha1,
+      default_branch: Some("main".to_owned()),
+      owner: Principal::Uid {
+        host: HostId(0),
+        uid: 1,
+      },
+      policy: RepositoryPolicy::default(),
+    }
+  }
+
+  fn pkt_command(cmd: &[u8]) -> Vec<u8> {
+    let mut req = Vec::new();
+    pktline::write(Packet::Data(cmd), &mut req).unwrap();
+    pktline::write(Packet::Delim, &mut req).unwrap();
+    pktline::write(Packet::Flush, &mut req).unwrap();
+    req
+  }
+
+  /// W12-D R4 P4 #1: `Upload::teaches_link()` on the owner shard (`CachedReply::None`) must
+  /// return `false` for non-fetch v2 commands (`ls-refs`, `object-info`) and `true` for `fetch`,
+  /// even after `release_request_buffer` clears `self.request` at end-of-reply.
+  #[test]
+  fn teaches_link_gates_owner_cached_none_on_fetch_even_after_request_cleared() {
+    let repo = dummy_repo();
+    let owner = Principal::Uid {
+      host: HostId(0),
+      uid: 1,
+    };
+    let start = Start {
+      repository: &repo,
+      principal: &owner,
+      service: Service::UploadPack,
+      version: Version::V2,
+      advertise: false,
+    };
+    let waited = crate::vcs_store::upload::Sent {
+      bytes: 2 << 20,
+      ns: 100_000,
+      waited: true,
+    };
+    let make_answer = |req: &[u8]| {
+      let mut lender = MockLender::new(true);
+      lender
+        .lend((repo.id, &owner), |served, packs| {
+          let mut adm = Admission::new(1 << 20);
+          upload::serve_in_turns(served, Version::V2, Asked::Request(req), packs, &mut adm)
+        })
+        .unwrap()
+    };
+
+    for non_fetch in [
+      b"command=ls-refs\n".as_slice(),
+      b"command=object-info\n".as_slice(),
+    ] {
+      let req = pkt_command(non_fetch);
+      let mut services = UploadServices::new(MockLender::new(true), 256 << 10, 5_000_000_000);
+      let mut ex = services.start(&start).unwrap();
+      ex.request = req.clone();
+      ex.is_fetch = fetches(ex.version, &ex.request);
+      ex.answer = Some(make_answer(&req));
+      assert!(!ex.teaches_link(), "owner non-fetch must not teach link");
+      // Simulate end-of-reply clearing `self.request` before final TCP write completion.
+      release_request_buffer(&mut ex.lender, &mut ex.request, &mut ex.charged_request);
+      assert!(!ex.teaches_link(), "cleared request must remain non-fetch");
+      Exchange::sent(&mut ex, waited);
+      assert!(ex.lender.local_taught.is_empty());
+    }
+
+    let fetch_req = pkt_command(b"command=fetch\n");
+    let mut services = UploadServices::new(MockLender::new(true), 256 << 10, 5_000_000_000);
+    let mut ex = services.start(&start).unwrap();
+    ex.request = fetch_req.clone();
+    ex.is_fetch = fetches(ex.version, &ex.request);
+    ex.answer = Some(make_answer(&fetch_req));
+    assert!(ex.teaches_link(), "owner fetch must teach link");
+    release_request_buffer(&mut ex.lender, &mut ex.request, &mut ex.charged_request);
+    assert!(
+      ex.teaches_link(),
+      "owner fetch stays fetch after request cleared"
+    );
+    Exchange::sent(&mut ex, waited);
+    assert_eq!(ex.lender.local_taught, vec![(100_000, 2 << 20)]);
   }
 }

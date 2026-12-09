@@ -671,6 +671,13 @@ impl PackPrefetch {
     self.release_all_charged();
   }
 
+  /// Drops any cached `DirectPack` layout and returns its charged `ShardBudget` bytes.
+  fn release_layout(&mut self) {
+    if let Some(layout) = self.layout.take() {
+      self.release(layout.charged);
+    }
+  }
+
   /// Drops all remaining speculative `slots` and cached `layout`, returning their `ShardBudget`
   /// bytes while preserving `handed_bytes` for windows still queued in `Streamed`.
   fn release_speculative(&mut self) {
@@ -1387,6 +1394,10 @@ async fn kick_direct_pack_prefetch(
     |idx| pack.has_direct_window(idx),
     true,
   );
+  if prefetch.slots.is_empty() {
+    prefetch.release_layout();
+    return;
+  }
   prefetch.poll_once().await;
 }
 
@@ -4965,153 +4976,344 @@ pub(crate) mod w12d_tests {
     crate::state::with_state(|s| s.refusals.get(LINK_LEARNED).copied().unwrap_or(0)).unwrap_or(0)
   }
 
-  async fn wait_link_learned_at_least(target: u64) -> u64 {
-    for _ in 0..8 {
-      let now = shard_link_learned();
-      if now >= target {
-        return now;
-      }
-      slates_rt::futures::yield_now().await;
+  /// Event-driven cross-shard FIFO barrier reading `(LINK_LEARNED, git_link.exchange)` on
+  /// `owner_shard` strictly after all prior `paced_remote` `Control::Spawn` tasks have executed
+  /// (bounded by `OBSERVE_BUDGET_NS`, zero fixed yields or sleeps).
+  async fn observe_owner_link(owner_shard: u16) -> (u64, Option<Exchange>) {
+    let (tx, mut rx) = slates_rt::sync::channel::<(u64, Option<Exchange>)>(1).unwrap();
+    let task = slates_rt::task::SpawnRequest::new(
+      Box::pin(async move {
+        let snapshot = crate::state::with_state(|s| {
+          let learned = s.refusals.get(LINK_LEARNED).copied().unwrap_or(0);
+          let exchange = s.vcs_stores.git_link.exchange(s.config.git_rates);
+          (learned, exchange)
+        })
+        .expect("owner shard state lent");
+        let _ = tx.send(snapshot).await;
+      }),
+      None,
+    );
+    slates_rt::registry::send_control(
+      owner_shard,
+      slates_rt::control::Control::Spawn(Box::new(task)),
+    )
+    .expect("barrier control spawn delivered to owner_shard");
+    match slates_rt::futures::within(crate::daemon::OBSERVE_BUDGET_NS, rx.recv()).await {
+      Ok(Some(Ok(snapshot))) => snapshot,
+      other => panic!("observe_owner_link barrier failed: {other:?}"),
     }
-    shard_link_learned()
   }
 
-  async fn run_remote_upload_with_writes(
+  /// Builds a small deterministic raw packfile and matching `receive-pack` push request.
+  fn build_seeded_pack_push(blob_count: usize, blob_size: usize) -> (ObjectId, Vec<u8>, Vec<u8>) {
+    let mut blobs = Vec::with_capacity(blob_count);
+    for idx in 0..blob_count {
+      let mut bytes = Vec::with_capacity(blob_size);
+      let mut s = 0x9e37_79b9_7f4a_7c15_u64.wrapping_add(u64::try_from(idx).unwrap() * 0x10001);
+      for _ in 0..blob_size {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        bytes.push((s & 0xFF) as u8);
+      }
+      let id = slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &bytes).unwrap();
+      blobs.push((format!("f{idx:03}.bin"), id, bytes));
+    }
+    let mut entries: Vec<(Vec<u8>, ObjectId)> = blobs
+      .iter()
+      .map(|(n, id, _)| (n.as_bytes().to_vec(), *id))
+      .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut tree_bytes = Vec::new();
+    for (name_b, id) in &entries {
+      tree_bytes.extend_from_slice(b"100644 ");
+      tree_bytes.extend_from_slice(name_b);
+      tree_bytes.push(0);
+      tree_bytes.extend_from_slice(id.as_bytes());
+    }
+    let tree_id =
+      slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Tree, &tree_bytes).unwrap();
+    let commit_bytes = format!(
+      "tree {tree_id}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nw12d\n"
+    )
+    .into_bytes();
+    let commit_id =
+      slates_git::object_name::name_of(ObjectFormat::Sha1, Kind::Commit, &commit_bytes).unwrap();
+    let mut pack_objs: Vec<(Kind, &[u8])> = Vec::with_capacity(blob_count + 2);
+    pack_objs.push((Kind::Commit, &commit_bytes));
+    pack_objs.push((Kind::Tree, &tree_bytes));
+    for (_, _, b) in &blobs {
+      pack_objs.push((Kind::Blob, b.as_slice()));
+    }
+    let pack = build_raw_pack(&pack_objs);
+    let mut cmd_req = Vec::new();
+    let zero = "0".repeat(40);
+    let line = format!("{zero} {commit_id} refs/heads/main\0report-status ofs-delta\n");
+    pktline::write(Packet::Data(line.as_bytes()), &mut cmd_req).unwrap();
+    pktline::write(Packet::Flush, &mut cmd_req).unwrap();
+    cmd_req.extend_from_slice(&pack);
+    (commit_id, pack, cmd_req)
+  }
+
+  /// Starts a real 2-shard store-backed daemon with `vcs_http` (`EdgeCache`) enabled on
+  /// `127.0.0.1:0` and seeds a repository owned by partition 0 (`CALLER_PART = 1` is non-owner).
+  fn setup_two_shard_http_daemon() -> (
+    crate::test_store::StoredDaemon,
+    RepositoryId,
+    ObjectId,
+    Vec<u8>,
+  ) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let profile = crate::daemon::test_profile();
+    let instance = format!(
+      "w12d-2shard-link-{}-{}",
+      std::process::id(),
+      NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut config = crate::DaemonConfig::derive(&profile, &instance, Some(2));
+    config.vcs_http = Some(crate::config::VcsHttpConfig {
+      address: slates_rt::tcp::SocketAddrV4::new(slates_rt::tcp::Ipv4Addr::LOCALHOST, 0),
+      identity: None,
+    });
+    let daemon = crate::test_store::StoredDaemon::start(
+      "w12d-2shard-link",
+      &profile,
+      config,
+      crate::daemon::SegmentSource::Create { name: instance },
+    )
+    .expect("2-shard StoredDaemon starts");
+    daemon.bootstrap(true).expect("2-shard daemon bootstraps");
+    let port = daemon.vcs_http_port().expect("vcs_http edge started");
+    let shards: Vec<u16> = daemon.shards().iter().map(|s| s.0).collect();
+    crate::test_patience::serving_at(port, &shards);
+    let repo_name = (0u32..)
+      .map(|serial| format!("w12d-r4-link-{serial}.git"))
+      .find(|name| crate::verbs::owner_of_name(name, 2) == 0)
+      .expect("name hashes to partition 0");
+    let owner = crate::git_push::tests::owner();
+    crate::test_store::create_on(
+      &daemon,
+      0,
+      &owner,
+      (
+        &repo_name,
+        slates_ipc::protocol::VcsTool::Git,
+        slates_ipc::protocol::ObjectFormat::Sha1,
+        "main",
+      ),
+    );
+    let repo_id = crate::daemon::observe_at(&daemon, 0, move |state| {
+      state
+        .db
+        .partition()
+        .repositories()
+        .repository_named(&repo_name)
+        .expect("created repo")
+        .id
+    });
+    let (commit_id, pack, cmd_req) = build_seeded_pack_push(6, 4_096);
+    let _received = crate::git_push::tests::pushed_on(&daemon, repo_id, &cmd_req);
+    (daemon, repo_id, commit_id, pack)
+  }
+
+  fn feed_sent_batch(
+    ex: &mut crate::vcs_http::git::upload::Upload<ShardStores>,
+    writes: &[(usize, Sent)],
+  ) {
+    use crate::vcs_http::Exchange as HttpExchange;
+    for &(count, sent) in writes {
+      for _ in 0..count {
+        HttpExchange::sent(ex, sent);
+      }
+    }
+  }
+
+  /// Drives one remote upload exchange through body + reply and feeds two write phases, observing
+  /// `owner_shard` after phase 1 (before phase 2) and after dropping the exchange (post-flush).
+  async fn run_remote_phased_writes(
     services: &mut UploadServices<ShardStores>,
     owner_shard: u16,
     start: &Start<'_>,
     req: &[u8],
-    writes: &[(usize, Sent)],
-  ) -> Vec<u8> {
-    use crate::vcs_http::Exchange as HttpExchange;
+    phase1: &[(usize, Sent)],
+    phase2: &[(usize, Sent)],
+  ) -> (Vec<u8>, u64, (u64, Option<Exchange>)) {
     let mut ex = services.start_remote(owner_shard, start).unwrap();
     ex.run_body_bytes(req).await.unwrap();
     ex.run_body_end().await.unwrap();
     let mut wire = Vec::new();
     while ex.run_reply(&mut wire).await.unwrap() {}
-    for &(count, sent) in writes {
-      for _ in 0..count {
-        HttpExchange::sent(&mut ex, sent);
-      }
-    }
+    feed_sent_batch(&mut ex, phase1);
+    let (after_phase1, _) = observe_owner_link(owner_shard).await;
+    feed_sent_batch(&mut ex, phase2);
     drop(ex);
-    wire
+    let after_drop = observe_owner_link(owner_shard).await;
+    (wire, after_phase1, after_drop)
   }
 
-  /// W12-D shallow regression fix (red-first): non-owner `start_remote` (`CachedReply::Remote`)
-  /// and `EdgeCache` pack hits (`CachedReply::Pack`) must propagate link-price observations to
-  /// `owner_shard`'s `git_link` (preserving A-859 WAN safety and ignoring `advertise` / `ls-refs`),
-  /// so a subsequent `git_clone_shallow` on loopback never runs against `Exchange::cold`.
-  #[test]
-  fn remote_and_cached_pack_uploads_teach_owner_link_price_wan_safely() {
-    let (_dir, daemon, repo_id, commit_id, expected_pack, _win_ids) =
-      setup_away_pack_daemon("w12d-remote-link", 6, 4_096);
+  fn v2_cmd_req(cmd: &[u8]) -> Vec<u8> {
+    let mut req = Vec::new();
+    pktline::write(Packet::Data(cmd), &mut req).unwrap();
+    pktline::write(Packet::Delim, &mut req).unwrap();
+    pktline::write(Packet::Flush, &mut req).unwrap();
+    req
+  }
+
+  struct RemoteLinkSummary {
+    caller_shard: u16,
+    owner_shard: u16,
+    caller_local_learned: u64,
+    after_meta: u64,
+    hits_before: u64,
+    hits_after_remote: u64,
+    hits_after_pack_1: u64,
+    hits_after_pack_2: u64,
+    after_remote_unblocked: u64,
+    after_remote: u64,
+    exchange_after_remote: Option<Exchange>,
+    after_pack_unblocked: u64,
+    after_pack_waited: u64,
+    after_pack_fast_loopback: u64,
+    rem_pack: Vec<u8>,
+    pack_1: Vec<u8>,
+    pack_2: Vec<u8>,
+  }
+
+  /// Executes the full non-owner shard verification sequence on `CALLER_PART = 1` targeting
+  /// `owner_shard` (`OWNER_PART = 0`).
+  async fn run_caller_shard_remote_link_checks(
+    owner_shard: u16,
+    caller_shard: u16,
+    record: slates_db::catalog::RepositoryRecord,
+    commit_id: ObjectId,
+  ) -> RemoteLinkSummary {
     let req = v2_fetch_req(commit_id, true);
-    let mut ls_refs_req = Vec::new();
-    pktline::write(Packet::Data(b"command=ls-refs\n"), &mut ls_refs_req).unwrap();
-    pktline::write(Packet::Delim, &mut ls_refs_req).unwrap();
-    pktline::write(Packet::Flush, &mut ls_refs_req).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    crate::daemon::observe_first(&daemon, move |state| {
-      let owner_shard = state.shard;
-      let record = state
-        .db
-        .partition()
-        .repositories()
-        .repository(repo_id)
-        .cloned()
-        .unwrap();
-      let _ = ShardStores.publish_ref_snapshot(repo_id);
-      let task = slates_rt::futures::spawn(async move {
-        let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
-        let owner = crate::git_push::tests::owner();
-        let start_post = Start {
-          repository: &record,
-          principal: &owner,
-          service: Service::UploadPack,
-          version: Version::V2,
-          advertise: false,
-        };
-        let waited_fast = Sent {
-          bytes: 64 << 10,
-          ns: 65_000,
-          waited: true,
-        };
-        let unblocked_fast = Sent {
-          bytes: 64 << 10,
-          ns: 2_000,
-          waited: false,
-        };
-        let _ = run_remote_upload_with_writes(
-          &mut services,
-          owner_shard,
-          &start_post,
-          &ls_refs_req,
-          &[(
-            1,
-            Sent {
-              bytes: 2 << 20,
-              ns: 500_000_000,
-              waited: true,
-            },
-          )],
-        )
-        .await;
-        slates_rt::futures::yield_now().await;
-        let after_ls_refs = shard_link_learned();
-        let rem_wire = run_remote_upload_with_writes(
-          &mut services,
-          owner_shard,
-          &start_post,
-          &req,
-          &[(32, waited_fast)],
-        )
-        .await;
-        let after_remote = wait_link_learned_at_least(2 << 20).await;
-        let exchange =
-          crate::state::with_state(|s| s.vcs_stores.git_link.exchange(s.config.git_rates)).unwrap();
-        let _ = run_remote_upload_with_writes(
-          &mut services,
-          owner_shard,
-          &start_post,
-          &req,
-          &[(32, unblocked_fast)],
-        )
-        .await;
-        slates_rt::futures::yield_now().await;
-        let after_unblocked = shard_link_learned();
-        let hit_wire = run_remote_upload_with_writes(
-          &mut services,
-          owner_shard,
-          &start_post,
-          &req,
-          &[(32, waited_fast)],
-        )
-        .await;
-        let after_pack = wait_link_learned_at_least(after_remote.saturating_add(2 << 20)).await;
-        let _ = tx.send((
-          after_ls_refs,
-          after_remote,
-          exchange,
-          after_unblocked,
-          after_pack,
-          extract_v2_pack(&rem_wire),
-          extract_v2_pack(&hit_wire),
-        ));
-      })
-      .unwrap();
-      slates_rt::futures::detach(task).unwrap();
-    });
-    let (after_ls_refs, after_remote, exchange, after_unblocked, after_pack, rem_pack, hit_pack) =
-      rx.recv().expect("remote link test finished");
-    daemon.stop();
-    assert_eq!((rem_pack, hit_pack), (expected_pack.clone(), expected_pack));
-    assert_eq!(after_ls_refs, 0, "ls-refs must never teach LinkPrice");
-    assert!(
-      after_remote >= (2 << 20),
-      "remote fetch taught {after_remote}"
+    let ls_refs_req = v2_cmd_req(b"command=ls-refs\n");
+    let obj_info_req = v2_cmd_req(b"command=object-info\n");
+    let mut services = UploadServices::new(ShardStores, 256 << 10, 5_000_000_000);
+    let owner = crate::git_push::tests::owner();
+    let start_post = Start {
+      repository: &record,
+      principal: &owner,
+      service: Service::UploadPack,
+      version: Version::V2,
+      advertise: false,
+    };
+    let waited_fast = Sent {
+      bytes: 64 << 10,
+      ns: 65_000,
+      waited: true,
+    };
+    let unblocked_fast = Sent {
+      bytes: 64 << 10,
+      ns: 2_000,
+      waited: false,
+    };
+    let big_waited = Sent {
+      bytes: 2 << 20,
+      ns: 500_000_000,
+      waited: true,
+    };
+    // Metadata verbs (`ls-refs` cached + `object-info` remote) must teach 0 bytes.
+    let _ = run_remote_phased_writes(
+      &mut services,
+      owner_shard,
+      &start_post,
+      &ls_refs_req,
+      &[],
+      &[(1, big_waited)],
+    )
+    .await;
+    let (_, _, (after_meta, _)) = run_remote_phased_writes(
+      &mut services,
+      owner_shard,
+      &start_post,
+      &obj_info_req,
+      &[],
+      &[(1, big_waited)],
+    )
+    .await;
+    // Pass 1 (`CachedReply::Remote` miss): WAN safety (<= 4 MiB unblocked -> 0) then waited teaches.
+    let hits_before = crate::vcs_http::git::cache::git_pack_cache_hits();
+    let (rem_wire, after_remote_unblocked, (after_remote, exchange_after_remote)) =
+      run_remote_phased_writes(
+        &mut services,
+        owner_shard,
+        &start_post,
+        &req,
+        &[(32, unblocked_fast)],
+        &[(32, waited_fast)],
+      )
+      .await;
+    let hits_after_remote = crate::vcs_http::git::cache::git_pack_cache_hits();
+    // Pass 2a (`CachedReply::Pack` hit): WAN safety (<= 4 MiB unblocked -> 0) then waited teaches.
+    let (pack_wire_1, after_pack_unblocked, (after_pack_waited, _)) = run_remote_phased_writes(
+      &mut services,
+      owner_shard,
+      &start_post,
+      &req,
+      &[(32, unblocked_fast)],
+      &[(32, waited_fast)],
+    )
+    .await;
+    let hits_after_pack_1 = crate::vcs_http::git::cache::git_pack_cache_hits();
+    // Pass 2b (`CachedReply::Pack` hit): unblocked > SO_SNDBUF_CEILING (6 MiB -> 2 MiB excess).
+    let (pack_wire_2, _, (after_pack_fast_loopback, _)) = run_remote_phased_writes(
+      &mut services,
+      owner_shard,
+      &start_post,
+      &req,
+      &[],
+      &[(96, unblocked_fast)],
+    )
+    .await;
+    let hits_after_pack_2 = crate::vcs_http::git::cache::git_pack_cache_hits();
+    RemoteLinkSummary {
+      caller_shard,
+      owner_shard,
+      caller_local_learned: shard_link_learned(),
+      after_meta,
+      hits_before,
+      hits_after_remote,
+      hits_after_pack_1,
+      hits_after_pack_2,
+      after_remote_unblocked,
+      after_remote,
+      exchange_after_remote,
+      after_pack_unblocked,
+      after_pack_waited,
+      after_pack_fast_loopback,
+      rem_pack: extract_v2_pack(&rem_wire),
+      pack_1: extract_v2_pack(&pack_wire_1),
+      pack_2: extract_v2_pack(&pack_wire_2),
+    }
+  }
+
+  fn assert_remote_link_pass1_and_meta(s: &RemoteLinkSummary, expected_pack: &[u8]) {
+    assert_ne!(s.caller_shard, s.owner_shard);
+    assert_eq!(
+      s.caller_local_learned, 0,
+      "non-owner shard must forward link learning to owner_shard, not learn locally"
     );
-    let exch = exchange.expect("owner_shard LinkPrice warmed past LINK_LEARNED_FROM");
+    assert_eq!(s.rem_pack.as_slice(), expected_pack);
+    assert_eq!(s.after_meta, 0, "ls-refs and object-info teach 0 bytes");
+    assert_eq!(
+      s.hits_after_remote, s.hits_before,
+      "Pass 1 must miss EdgeCache and run CachedReply::Remote"
+    );
+    assert_eq!(
+      s.after_remote_unblocked, 0,
+      "CachedReply::Remote unblocked <= 4 MiB teaches 0 bytes (WAN safety)"
+    );
+    assert!(
+      s.after_remote >= (2 << 20),
+      "CachedReply::Remote waited fetch taught {} bytes",
+      s.after_remote
+    );
+    let exch = s
+      .exchange_after_remote
+      .expect("owner_shard LinkPrice warmed past LINK_LEARNED_FROM");
     assert_eq!(
       trained_blob_levels().level(
         Kind::Blob,
@@ -5123,10 +5325,90 @@ pub(crate) mod w12d_tests {
       ),
       Some(0)
     );
+  }
+
+  fn assert_remote_link_pack_hits(s: &RemoteLinkSummary, expected_pack: &[u8]) {
     assert_eq!(
-      after_unblocked, after_remote,
-      "unblocked <= 4 MiB teaches 0"
+      (s.pack_1.as_slice(), s.pack_2.as_slice()),
+      (expected_pack, expected_pack)
     );
-    assert!(after_pack >= after_remote.saturating_add(2 << 20));
+    assert!(
+      s.hits_after_pack_1 > s.hits_after_remote,
+      "Pass 2a must hit EdgeCache CachedReply::Pack ({} vs {})",
+      s.hits_after_pack_1,
+      s.hits_after_remote
+    );
+    assert_eq!(
+      s.after_pack_unblocked, s.after_remote,
+      "CachedReply::Pack unblocked <= 4 MiB teaches 0 bytes (WAN safety)"
+    );
+    assert!(
+      s.after_pack_waited >= s.after_remote.saturating_add(2 << 20),
+      "CachedReply::Pack waited taught {}",
+      s.after_pack_waited.saturating_sub(s.after_remote)
+    );
+    assert!(
+      s.hits_after_pack_2 > s.hits_after_pack_1,
+      "Pass 2b must hit EdgeCache CachedReply::Pack ({} vs {})",
+      s.hits_after_pack_2,
+      s.hits_after_pack_1
+    );
+    assert!(
+      s.after_pack_fast_loopback >= s.after_pack_waited.saturating_add(2 << 20),
+      "CachedReply::Pack unblocked > 4 MiB fast loopback taught {}",
+      s.after_pack_fast_loopback
+        .saturating_sub(s.after_pack_waited)
+    );
+  }
+
+  /// W12-D R4 P2 Blocker #2 + P3 #2: on a real 2-shard store-backed daemon with `vcs_http`
+  /// (`EdgeCache`) active, non-owner `start_remote` (`CachedReply::Remote`) and real `EdgeCache`
+  /// pack hits (`CachedReply::Pack`) propagate link-price observations across shards via
+  /// `Control::Spawn` to `owner_shard`'s `git_link` (preserving A-859 WAN safety, ignoring
+  /// `ls-refs` / `object-info`, and teaching on BOTH `waited: true` and unblocked
+  /// `> SO_SNDBUF_CEILING` fast loopback).
+  #[test]
+  fn remote_and_cached_pack_uploads_teach_owner_link_price_wan_safely() {
+    let (daemon, repo_id, commit_id, expected_pack) = setup_two_shard_http_daemon();
+    let (owner_shard, record) = crate::daemon::observe_at(&daemon, 0, move |state| {
+      let record = state
+        .db
+        .partition()
+        .repositories()
+        .repository(repo_id)
+        .cloned()
+        .expect("repo record on owner partition");
+      (state.shard, record)
+    });
+    // Publish `RefSnapshot` from a task on `owner_shard` (outside `observe_at`'s `&mut ShardState`
+    // borrow so `with_state` lends cleanly) and assert `EdgeCache` accepted it non-vacuously.
+    let published = crate::test_store::run_on_first(
+      &daemon,
+      move || async move { ShardStores.publish_ref_snapshot(repo_id).is_some() },
+      std::time::Duration::from_nanos(crate::daemon::OBSERVE_BUDGET_NS),
+    );
+    assert!(
+      published,
+      "EdgeCache must be active so publish_ref_snapshot succeeds"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::daemon::observe_at(&daemon, 1, move |state| {
+      let caller_shard = state.shard;
+      assert_ne!(
+        caller_shard, owner_shard,
+        "test must run start_remote from a distinct non-owner shard"
+      );
+      let task = slates_rt::futures::spawn(async move {
+        let summary =
+          run_caller_shard_remote_link_checks(owner_shard, caller_shard, record, commit_id).await;
+        let _ = tx.send(summary);
+      })
+      .unwrap();
+      slates_rt::futures::detach(task).unwrap();
+    });
+    let summary = rx.recv().expect("2-shard remote link test finished");
+    daemon.stop();
+    assert_remote_link_pass1_and_meta(&summary, &expected_pack);
+    assert_remote_link_pack_hits(&summary, &expected_pack);
   }
 }

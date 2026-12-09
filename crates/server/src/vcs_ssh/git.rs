@@ -1352,9 +1352,12 @@ mod w12d_ssh_tests {
         // Deterministically await completion of in-flight prefetch Windows 2 & 3 (zero sleeps),
         // then run one more SSH turn before draining budget to `0`.
         let awaited = slates_rt::futures::within(5_000_000_000, async {
-          if let Some(prefetch) = cmd.prefetch.as_mut() {
-            prefetch.wait_in_flight_for_test().await;
-          }
+          cmd
+            .prefetch
+            .as_mut()
+            .expect("prefetch active")
+            .wait_in_flight_for_test()
+            .await;
         })
         .await;
         assert!(
@@ -1401,6 +1404,10 @@ mod w12d_ssh_tests {
             break code;
           }
         };
+        assert!(
+          drained_after_w1,
+          "must hit Window 1 -> Window 2 boundary with admittable == 0"
+        );
         let (resident_refused, ahead_delta, brought_delta) = crate::state::with_state(|s| {
           let c = |k: &str| s.refusals.get(k).copied().unwrap_or(0);
           (

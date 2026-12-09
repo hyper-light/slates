@@ -37,7 +37,32 @@ use crate::entry::{self, Header, PACK_HEADER_LEN, Representation};
 use crate::object_name::{Kind, ObjectId};
 
 use super::deltas::{BlockIndex, Search, SearchStep};
-use super::learn::{Exchange, LEVELS, Levels, Window};
+use super::learn::{Clock, Exchange, LEVELS, Levels, Window};
+
+/// Cooperative time budget for slicing one zlib level trial across buffered objects (A-718).
+pub(crate) struct SampleBudget<'a> {
+  pub(crate) clock: &'a mut dyn Clock,
+  pub(crate) start_ns: u64,
+  pub(crate) quantum_ns: u64,
+}
+
+impl<'a> SampleBudget<'a> {
+  /// Starts a budget anchored at `clock.now_ns()` for `quantum_ns`.
+  #[cfg(test)]
+  pub(crate) fn start(clock: &'a mut dyn Clock, quantum_ns: u64) -> Self {
+    let start_ns = clock.now_ns();
+    Self {
+      clock,
+      start_ns,
+      quantum_ns,
+    }
+  }
+
+  /// Whether `clock` has elapsed at least `quantum_ns` since `start_ns`.
+  fn spent(&mut self) -> bool {
+    self.clock.now_ns().saturating_sub(self.start_ns) >= self.quantum_ns
+  }
+}
 
 /// An object to encode: its id, position, type and bytes, and the object its path held in the
 /// previous version, a base a REF delta may name.
@@ -309,12 +334,55 @@ struct Recent {
   depth: u64,
 }
 
+/// Cooperative progress across one zlib level trial over [`KindSample::lens`] (A-718).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrialProgress {
+  level: u32,
+  cap: usize,
+  obj_idx: usize,
+  byte_offset: usize,
+  remaining: usize,
+  total_in: u64,
+  total_out: u64,
+}
+
+impl TrialProgress {
+  fn new(level: u32, cap: usize) -> Self {
+    Self {
+      level,
+      cap,
+      obj_idx: 0,
+      byte_offset: 0,
+      remaining: cap,
+      total_in: 0,
+      total_out: 0,
+    }
+  }
+
+  fn advance(&mut self, taken: usize, full: usize, out_len: usize) {
+    self.total_in = self.total_in.saturating_add(to_u64(taken));
+    self.total_out = self.total_out.saturating_add(to_u64(out_len));
+    self.byte_offset = self.byte_offset.saturating_add(full);
+    self.remaining = self.remaining.saturating_sub(taken);
+    self.obj_idx = self.obj_idx.saturating_add(1);
+  }
+}
+
+/// Grows `vec` geometrically up to `needed`, clamped so capacity never exceeds `max_cap`.
+fn reserve_bounded<T>(vec: &mut Vec<T>, needed: usize, max_cap: usize) {
+  if needed > vec.capacity() {
+    let target = vec.capacity().saturating_mul(2).max(needed).min(max_cap);
+    vec.reserve_exact(target.saturating_sub(vec.len()));
+  }
+}
+
 /// Buffered individual object samples for one [`Kind`], keeping object boundaries intact so zlib
 /// sampling deflates each object in its own independent stream without cross-object LZ77 bias.
 #[derive(Default)]
 struct KindSample {
   bytes: Vec<u8>,
   lens: Vec<u16>,
+  trial: Option<TrialProgress>,
 }
 
 impl KindSample {
@@ -322,6 +390,24 @@ impl KindSample {
     let data = to_u64(self.bytes.capacity());
     let meta = to_u64(self.lens.capacity()).saturating_mul(to_u64(core::mem::size_of::<u16>()));
     data.saturating_add(meta)
+  }
+
+  fn take_or_start_trial(&mut self, level: u32, cap: usize) -> TrialProgress {
+    match self.trial.take() {
+      Some(progress) if progress.level == level && progress.cap == cap => progress,
+      _ => TrialProgress::new(level, cap),
+    }
+  }
+
+  fn next_piece(&self, progress: &TrialProgress) -> Option<(&[u8], usize)> {
+    if progress.remaining == 0 {
+      return None;
+    }
+    let full = usize::from(*self.lens.get(progress.obj_idx)?);
+    let take = full.min(progress.remaining);
+    let end = progress.byte_offset.saturating_add(take);
+    let piece = self.bytes.get(progress.byte_offset..end)?;
+    Some((piece, full))
   }
 }
 
@@ -343,33 +429,29 @@ impl LevelSampler {
     let room = cap.saturating_sub(entry.bytes.len());
     if room > 0 && !sample.is_empty() {
       let take = sample.len().min(room);
-      let needed = entry.bytes.len().saturating_add(take);
-      if needed > entry.bytes.capacity() {
-        let target = entry
-          .bytes
-          .capacity()
-          .saturating_mul(2)
-          .max(needed)
-          .min(cap);
-        entry
-          .bytes
-          .reserve_exact(target.saturating_sub(entry.bytes.len()));
-      }
+      let needed_bytes = entry.bytes.len().saturating_add(take);
+      reserve_bounded(&mut entry.bytes, needed_bytes, cap);
+      let needed_lens = entry.lens.len().saturating_add(1);
+      let max_lens = needed_lens
+        .saturating_add(cap.saturating_sub(needed_bytes))
+        .min(cap);
+      reserve_bounded(&mut entry.lens, needed_lens, max_lens);
       if let Some(prefix) = sample.get(..take) {
         entry.bytes.extend_from_slice(prefix);
         if let Ok(len) = u16::try_from(take) {
           entry.lens.push(len);
         }
+        entry.trial = None;
       }
     }
     entry.bytes.len() >= cap
   }
 
-  /// Borrows the accumulated per-object sample buffer for `kind`, if non-empty.
-  fn sample_of(&self, kind: Kind) -> Option<&KindSample> {
+  /// Mutably borrows the accumulated per-object sample buffer for `kind`, if non-empty.
+  fn sample_of_mut(&mut self, kind: Kind) -> Option<&mut KindSample> {
     self
       .buffers
-      .get(&kind)
+      .get_mut(&kind)
       .filter(|entry| !entry.bytes.is_empty())
   }
 
@@ -484,20 +566,24 @@ impl Encoder {
     }
   }
 
-  /// Runs exactly ONE zlib trial (`level`) independently across `kind`'s recorded object slices
-  /// (clamped to `window.min(DEFLATE_WINDOW_BYTES)` total input bytes), returning either the next
-  /// trial level or the chosen learned level once `level + 1 == LEVELS` (A-718).
+  /// Runs one cooperative slice of zlib trial `level` independently across `kind`'s recorded
+  /// object slices (clamped to `window.min(DEFLATE_WINDOW_BYTES)` total input bytes), yielding
+  /// back to the shard scheduler once `budget` elapses after at least one object advances, and
+  /// returning either the current/next trial level or the chosen learned level once all `0..LEVELS`
+  /// finish (A-718).
   pub(crate) fn sample_step(
     &mut self,
     kind: Kind,
     fallback: &[u8],
-    level: u32,
-    window: usize,
+    (level, window): (u32, usize),
     learning: &mut Learning<'_>,
+    budget: &mut SampleBudget<'_>,
   ) -> Result<LevelChoice, FragmentRefused> {
     let cap = window.clamp(1, DEFLATE_WINDOW_BYTES);
-    if let Some(entry) = self.sampler.sample_of(kind) {
-      sample_level_objects(kind, entry, (level, cap), learning)?;
+    if let Some(entry) = self.sampler.sample_of_mut(kind) {
+      if !sample_level_objects_step(kind, entry, (level, cap), learning, budget)? {
+        return Ok(LevelChoice::Sample { level });
+      }
     } else {
       let slice = fallback.get(..cap.min(fallback.len())).unwrap_or_default();
       sample_level(kind, slice, level, learning)?;
@@ -554,21 +640,27 @@ impl Encoder {
     putting: &mut Putting,
     learning: &mut Learning<'_>,
     (unit, store_window): (usize, usize),
+    budget: &mut SampleBudget<'_>,
   ) -> Result<Put, FragmentRefused> {
     let unit = unit.max(1);
     let store_window = store_window.max(1);
     match putting.stage {
       PutStage::Trials => {
-        self.trial_step(putting, learning, unit)?;
+        self.trial_step(putting, learning, (unit, store_window))?;
         Ok(Put::More(Vec::new()))
       }
       PutStage::Sample { level } => {
         let kind = putting.object.kind;
-        putting.stage =
-          match self.sample_step(kind, putting.data(), level, store_window, learning)? {
-            LevelChoice::Sample { level: next } => PutStage::Sample { level: next },
-            LevelChoice::Ready(chosen) => putting.deflating(chosen)?,
-          };
+        putting.stage = match self.sample_step(
+          kind,
+          putting.data(),
+          (level, store_window),
+          learning,
+          budget,
+        )? {
+          LevelChoice::Sample { level: next } => PutStage::Sample { level: next },
+          LevelChoice::Ready(chosen) => putting.deflating(chosen)?,
+        };
         Ok(Put::More(Vec::new()))
       }
       PutStage::Deflate { .. } => self.deflate_step(putting, learning, unit),
@@ -585,12 +677,11 @@ impl Encoder {
     &mut self,
     putting: &mut Putting,
     learning: &mut Learning<'_>,
-    unit: usize,
+    (unit, store_window): (usize, usize),
   ) -> Result<(), FragmentRefused> {
     let Some(candidate) = putting.tries.get(putting.trying).copied() else {
       let kind = putting.object.kind;
-      putting.stage = match self.prepare_level(kind, putting.data(), DEFLATE_WINDOW_BYTES, learning)
-      {
+      putting.stage = match self.prepare_level(kind, putting.data(), store_window, learning) {
         LevelChoice::Sample { level } => PutStage::Sample { level },
         LevelChoice::Ready(level) => putting.deflating(level)?,
       };
@@ -822,40 +913,72 @@ fn sample_level(
   Ok(())
 }
 
-/// Samples `level` independently over each recorded object slice in `entry` up to `cap` total
-/// input bytes, accumulating `(total_in, total_out, deflate_ns)` into `learning.levels` so
-/// cross-object LZ77 matches never inflate modeled compression ratios.
-fn sample_level_objects(
+/// Deflates `data` into `out` in [`DEFLATE_PIECE`] chunks, finishing the stream when `last`.
+fn deflate_more_into(
+  compress: &mut Compress,
+  data: &[u8],
+  last: bool,
+  out: &mut Vec<u8>,
+) -> Result<(), FragmentRefused> {
+  let mut pieces = data.chunks(DEFLATE_PIECE).peekable();
+  if pieces.peek().is_none() {
+    deflate_piece(compress, &[], last, out)?;
+  }
+  while let Some(piece) = pieces.next() {
+    deflate_piece(compress, piece, last && pieces.peek().is_none(), out)?;
+  }
+  Ok(())
+}
+
+/// Deflates one sampled object `piece` into cleared reusable buffer `out`, returning its
+/// compressed byte length.
+fn deflate_object_into(
+  compress: &mut Compress,
+  piece: &[u8],
+  out: &mut Vec<u8>,
+) -> Result<usize, FragmentRefused> {
+  out.clear();
+  let want = piece.len().saturating_add(1);
+  if out.capacity() < want {
+    out.reserve(want.saturating_sub(out.capacity()));
+  }
+  deflate_more_into(compress, piece, true, out)?;
+  Ok(out.len())
+}
+
+/// Runs one cooperative slice of sampling `level` independently across `entry`'s recorded object
+/// slices up to `cap` total input bytes, borrowing one TLS `Deflater` and reusable scratch buffer
+/// per step and yielding once `budget` elapses after advancing at least one object (A-718).
+/// Returns `true` once `level` has completed all slices and recorded into `learning.levels`.
+fn sample_level_objects_step(
   kind: Kind,
-  entry: &KindSample,
+  entry: &mut KindSample,
   (level, cap): (u32, usize),
   learning: &mut Learning<'_>,
-) -> Result<(), FragmentRefused> {
-  let mut remaining = cap;
-  let mut offset = 0usize;
-  let mut total_in = 0u64;
-  let mut total_out = 0u64;
-  for &obj_len in &entry.lens {
-    if remaining == 0 {
-      break;
+  budget: &mut SampleBudget<'_>,
+) -> Result<bool, FragmentRefused> {
+  let mut progress = entry.take_or_start_trial(level, cap);
+  let mut deflater = super::deflaters::deflater(level);
+  let compress = deflater.state()?;
+  let mut scratch = Vec::new();
+  let mut ran = 0usize;
+  while let Some((piece, full)) = entry.next_piece(&progress) {
+    if ran > 0 {
+      compress.reset();
     }
-    let full = usize::from(obj_len);
-    let take = full.min(remaining);
-    let end = offset.saturating_add(take);
-    let Some(piece) = entry.bytes.get(offset..end) else {
-      break;
-    };
-    let output = deflate(piece, level)?;
-    total_in = total_in.saturating_add(to_u64(piece.len()));
-    total_out = total_out.saturating_add(to_u64(output.len()));
-    offset = offset.saturating_add(full);
-    remaining = remaining.saturating_sub(take);
+    let out_len = deflate_object_into(compress, piece, &mut scratch)?;
+    progress.advance(piece.len(), full, out_len);
+    ran = ran.saturating_add(1);
+    if entry.next_piece(&progress).is_some() && budget.spent() {
+      entry.trial = Some(progress);
+      return Ok(false);
+    }
   }
-  let ns = learning.exchange.rates.deflate_ns(level, total_in);
+  let ns = learning.exchange.rates.deflate_ns(level, progress.total_in);
   learning
     .levels
-    .record(kind, level, (total_in, total_out, ns));
-  Ok(())
+    .record(kind, level, (progress.total_in, progress.total_out, ns));
+  Ok(true)
 }
 
 fn to_u64(len: usize) -> u64 {
@@ -877,13 +1000,7 @@ pub(crate) fn deflate_more(
   // Fed a piece at a time whatever the call's length, so a stream fed by steps of any size is fed as one call feeds it,
   // writing directly into one output buffer with zero per-piece allocations.
   let mut out = Vec::with_capacity(data.len().saturating_add(1));
-  let mut pieces = data.chunks(DEFLATE_PIECE).peekable();
-  if pieces.peek().is_none() {
-    deflate_piece(compress, &[], last, &mut out)?;
-  }
-  while let Some(piece) = pieces.next() {
-    deflate_piece(compress, piece, last && pieces.peek().is_none(), &mut out)?;
-  }
+  deflate_more_into(compress, data, last, &mut out)?;
   Ok(out)
 }
 
@@ -1009,6 +1126,27 @@ mod w12d_sampling_tests {
     source
   }
 
+  struct StillClock;
+
+  impl Clock for StillClock {
+    fn now_ns(&mut self) -> u64 {
+      0
+    }
+  }
+
+  struct StepClock {
+    now: u64,
+    step_ns: u64,
+  }
+
+  impl Clock for StepClock {
+    fn now_ns(&mut self) -> u64 {
+      let current = self.now;
+      self.now = self.now.saturating_add(self.step_ns);
+      current
+    }
+  }
+
   fn run_cooperative_sample(
     encoder: &mut Encoder,
     kind: Kind,
@@ -1017,13 +1155,21 @@ mod w12d_sampling_tests {
   ) -> (u32, u32) {
     let mut choice = encoder.prepare_level(kind, sample, DEFLATE_WINDOW_BYTES, learning);
     let mut steps = 0u32;
+    let mut clock = StillClock;
     loop {
       match choice {
         LevelChoice::Ready(chosen) => return (chosen, steps),
         LevelChoice::Sample { level } => {
           steps = steps.saturating_add(1);
+          let mut budget = SampleBudget::start(&mut clock, u64::MAX);
           choice = encoder
-            .sample_step(kind, sample, level, DEFLATE_WINDOW_BYTES, learning)
+            .sample_step(
+              kind,
+              sample,
+              (level, DEFLATE_WINDOW_BYTES),
+              learning,
+              &mut budget,
+            )
             .expect("sample step");
         }
       }
@@ -1100,10 +1246,19 @@ mod w12d_sampling_tests {
       named: None,
     };
     let mut putting = encoder.begin(obj, PACK_HEADER_LEN, &learning);
+    let mut clock = StillClock;
     while !matches!(
-      encoder
-        .step(&mut putting, &mut learning, (DEFLATE_PIECE, 4096))
-        .unwrap(),
+      {
+        let mut budget = SampleBudget::start(&mut clock, u64::MAX);
+        encoder
+          .step(
+            &mut putting,
+            &mut learning,
+            (DEFLATE_PIECE, 4096),
+            &mut budget,
+          )
+          .unwrap()
+      },
       Put::Done(_, _)
     ) {}
     let (input, _, _) = learning
@@ -1174,10 +1329,19 @@ mod w12d_sampling_tests {
     }
     assert_eq!(last_choice, LevelChoice::Sample { level: 0 });
     let mut lvl = 0u32;
-    while let LevelChoice::Sample { level } = enc
-      .sample_step(Kind::Blob, &text_blob, lvl, 1_200, &mut learn)
-      .unwrap()
-    {
+    let mut clock = StillClock;
+    while let LevelChoice::Sample { level } = {
+      let mut budget = SampleBudget::start(&mut clock, u64::MAX);
+      enc
+        .sample_step(
+          Kind::Blob,
+          &text_blob,
+          (lvl, 1_200),
+          &mut learn,
+          &mut budget,
+        )
+        .unwrap()
+    } {
       lvl = level;
     }
     let (in_b, out_b, _) = learn.levels.recorded(Kind::Blob, 1).unwrap();
@@ -1209,5 +1373,247 @@ mod w12d_sampling_tests {
     };
     assert_identical_incompressible_blobs_no_lz77(slow_wan);
     assert_compressible_blobs_window_clamped(slow_wan, fast_loopback);
+  }
+
+  /// Feeds `16_384` unique 2-byte blobs into `encoder` and checks bounded `lens` capacity.
+  fn feed_sixteen_k_tiny_blobs(encoder: &mut Encoder, learning: &Learning<'_>) -> LevelChoice {
+    let mut choice = LevelChoice::Ready(0);
+    for idx in 0u16..16_384 {
+      let blob = idx.to_le_bytes();
+      choice = encoder.prepare_level(Kind::Blob, &blob, DEFLATE_WINDOW_BYTES, learning);
+    }
+    let entry = encoder.sampler.buffers.get(&Kind::Blob).expect("buffered");
+    assert_eq!((entry.bytes.len(), entry.lens.len()), (32_768, 16_384));
+    assert!(
+      entry.lens.capacity() <= 16_384,
+      "lens capacity {} must not overshoot max possible entries (16,384)",
+      entry.lens.capacity()
+    );
+    assert_eq!(
+      encoder.sampler_bytes(),
+      to_u64(entry.bytes.capacity())
+        .saturating_add(to_u64(entry.lens.capacity()).saturating_mul(2))
+    );
+    choice
+  }
+
+  /// Asserts that `LevelSampler::feed_up_to` never geometrically overshoots `cap` entries on
+  /// non-power-of-two caps (`cap = 10_000` with 1-byte objects).
+  fn assert_lens_capacity_capped_at_non_power_of_two() {
+    let mut sampler = LevelSampler::default();
+    for idx in 0u16..10_000 {
+      let byte = [u8::try_from(idx & 0xFF).unwrap()];
+      let _ = sampler.feed_up_to(Kind::Blob, &byte, 10_000);
+    }
+    let entry = sampler.buffers.get(&Kind::Blob).expect("buffered");
+    assert_eq!(entry.lens.len(), 10_000);
+    assert!(
+      entry.lens.capacity() <= 10_000,
+      "lens capacity {} must not overshoot cap 10,000",
+      entry.lens.capacity()
+    );
+  }
+
+  /// Drives cooperative sampling across all 10 levels on `16_384 x 2 B` blobs with a 50 us step
+  /// quantum (`StepClock(2_000 ns)`), returning `(chosen, steps, max_objs_per_step, borrows)`.
+  fn drive_sixteen_k_cooperative(
+    encoder: &mut Encoder,
+    learning: &mut Learning<'_>,
+    mut choice: LevelChoice,
+  ) -> (u32, u32, usize, u64) {
+    let mut step_clock = StepClock {
+      now: 0,
+      step_ns: 2_000,
+    };
+    let _ = super::super::deflaters::take_counts();
+    let mut steps = 0u32;
+    let mut max_objs_per_step = 0usize;
+    let mut prev_level = 0u32;
+    let mut prev_idx = 0usize;
+    let chosen = loop {
+      let level = match choice {
+        LevelChoice::Ready(lvl) => break lvl,
+        LevelChoice::Sample { level } => level,
+      };
+      steps = steps.saturating_add(1);
+      let mut budget = SampleBudget::start(&mut step_clock, 50_000);
+      choice = encoder
+        .sample_step(
+          Kind::Blob,
+          &[],
+          (level, DEFLATE_WINDOW_BYTES),
+          learning,
+          &mut budget,
+        )
+        .expect("sample step");
+      let progressed = match choice {
+        LevelChoice::Sample { level: next } if next == prev_level => {
+          let now_idx = encoder
+            .sampler
+            .buffers
+            .get(&Kind::Blob)
+            .and_then(|e| e.trial)
+            .map_or(16_384, |t| t.obj_idx);
+          let delta = now_idx.saturating_sub(prev_idx);
+          prev_idx = now_idx;
+          delta
+        }
+        LevelChoice::Sample { level: next } => {
+          let delta = 16_384usize.saturating_sub(prev_idx);
+          prev_level = next;
+          prev_idx = 0;
+          delta
+        }
+        LevelChoice::Ready(_) => 16_384usize.saturating_sub(prev_idx),
+      };
+      assert!(progressed >= 1, "each step must advance >= 1 object");
+      max_objs_per_step = max_objs_per_step.max(progressed);
+    };
+    let counts = super::super::deflaters::take_counts();
+    let borrows = counts.made.saturating_add(counts.reused);
+    (chosen, steps, max_objs_per_step, borrows)
+  }
+
+  /// Runs a full single-pass (`StillClock`) reference sampling over `16_384 x 2 B` blobs and
+  /// asserts byte-for-byte parity with `actual` across every level `0..LEVELS`.
+  fn assert_sixteen_k_matches_full_reference(
+    slow_wan: Exchange,
+    actual_chosen: u32,
+    actual_levels: &Levels,
+  ) {
+    let mut ref_enc = Encoder::new(true);
+    let mut ref_win = Window::default();
+    let mut ref_levels = Levels::default();
+    let mut ref_learn = Learning {
+      window: &mut ref_win,
+      levels: &mut ref_levels,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let mut ref_choice = feed_sixteen_k_tiny_blobs(&mut ref_enc, &ref_learn);
+    let mut still = StillClock;
+    let ref_chosen = loop {
+      match ref_choice {
+        LevelChoice::Ready(lvl) => break lvl,
+        LevelChoice::Sample { level } => {
+          let mut budget = SampleBudget::start(&mut still, u64::MAX);
+          ref_choice = ref_enc
+            .sample_step(
+              Kind::Blob,
+              &[],
+              (level, DEFLATE_WINDOW_BYTES),
+              &mut ref_learn,
+              &mut budget,
+            )
+            .expect("ref sample step");
+        }
+      }
+    };
+    assert_eq!(
+      actual_chosen, ref_chosen,
+      "selected level matches full reference"
+    );
+    for lvl in 0..LEVELS {
+      assert_eq!(
+        actual_levels.recorded(Kind::Blob, lvl),
+        ref_learn.levels.recorded(Kind::Blob, lvl),
+        "level {lvl} (total_in, total_out, ns) must match reference byte-for-byte"
+      );
+    }
+    let expected_l0: u64 = (0u16..16_384)
+      .map(|i| to_u64(deflate(&i.to_le_bytes(), 0).unwrap().len()))
+      .sum();
+    let (in0, out0, _) = actual_levels.recorded(Kind::Blob, 0).unwrap();
+    assert_eq!((in0, out0), (32_768, expected_l0));
+  }
+
+  /// Runs 3 cooperative slices into level 0, then aborts via `clear_sampler`, asserting zero
+  /// residual sampler bytes and zero partial level totals recorded.
+  fn assert_sixteen_k_mid_trial_abort_cleans_up(slow_wan: Exchange) {
+    let mut abort_enc = Encoder::new(true);
+    let mut abort_win = Window::default();
+    let mut abort_levels = Levels::default();
+    let mut abort_learn = Learning {
+      window: &mut abort_win,
+      levels: &mut abort_levels,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let mut abort_choice = feed_sixteen_k_tiny_blobs(&mut abort_enc, &abort_learn);
+    let mut abort_clock = StepClock {
+      now: 0,
+      step_ns: 2_000,
+    };
+    for _ in 0..3 {
+      let LevelChoice::Sample { level } = abort_choice else {
+        panic!("expected mid-trial Sample");
+      };
+      let mut budget = SampleBudget::start(&mut abort_clock, 50_000);
+      abort_choice = abort_enc
+        .sample_step(
+          Kind::Blob,
+          &[],
+          (level, DEFLATE_WINDOW_BYTES),
+          &mut abort_learn,
+          &mut budget,
+        )
+        .expect("abort sample slice");
+    }
+    assert!(
+      abort_enc
+        .sampler
+        .buffers
+        .get(&Kind::Blob)
+        .and_then(|e| e.trial)
+        .is_some(),
+      "trial in progress before abort"
+    );
+    abort_enc.clear_sampler();
+    assert_eq!(abort_enc.sampler_bytes(), 0);
+    assert_eq!(abort_learn.levels.recorded(Kind::Blob, 0), None);
+  }
+
+  /// W12-D R4 P2 Blocker #1 + P3 #1: 16,384 unique 2-byte blobs filling 32 KiB slice cooperatively
+  /// across multiple `sample_step` calls per level (`steps > LEVELS`, `max_objs_per_step <= 25`),
+  /// cap `lens` capacity growth, hoist one TLS `Deflater` per step, match a single-pass full
+  /// reference run byte-for-byte across every level `0..LEVELS`, and release `sampler_bytes` to 0
+  /// on both completion and mid-trial abort.
+  #[test]
+  fn r4_p2_blocker1_tiny_objects_sample_cooperatively_with_bounded_lens_and_hoisted_deflater() {
+    assert_lens_capacity_capped_at_non_power_of_two();
+    let slow_wan = Exchange {
+      ns: 1_000,
+      bytes: 1,
+      rates: TEST_RATES,
+    };
+    let mut encoder = Encoder::new(true);
+    let mut window = Window::default();
+    let mut levels = Levels::default();
+    let mut learning = Learning {
+      window: &mut window,
+      levels: &mut levels,
+      depth: 0,
+      exchange: slow_wan,
+    };
+    let initial = feed_sixteen_k_tiny_blobs(&mut encoder, &learning);
+    assert_eq!(initial, LevelChoice::Sample { level: 0 });
+    let (chosen, steps, max_objs_per_step, borrows) =
+      drive_sixteen_k_cooperative(&mut encoder, &mut learning, initial);
+    assert!(
+      steps > LEVELS,
+      "16,384 x 2 B blobs must slice cooperatively across > {LEVELS} steps (got {steps})"
+    );
+    assert!(
+      max_objs_per_step <= 25,
+      "bounded objects per 50 us quantum step (got {max_objs_per_step})"
+    );
+    assert_eq!(
+      borrows,
+      u64::from(steps),
+      "one hoisted TLS Deflater borrow per step, not 163,840 per object"
+    );
+    assert_eq!(encoder.sampler_bytes(), 0, "sampler cleared on completion");
+    assert_sixteen_k_matches_full_reference(slow_wan, chosen, learning.levels);
+    assert_sixteen_k_mid_trial_abort_cleans_up(slow_wan);
   }
 }

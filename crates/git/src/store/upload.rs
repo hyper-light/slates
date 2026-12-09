@@ -1848,14 +1848,19 @@ impl<A: Answered> Upload<A> {
       depth: self.depth,
       exchange: cx.exchange,
     };
+    let mut budget = fragment::SampleBudget {
+      clock: cx.clock,
+      start_ns: cx.start_ns,
+      quantum_ns: cx.quantum_ns,
+    };
     let next = self
       .encoder
       .sample_step(
         sampling.kind,
         &[],
-        sampling.level,
-        cx.store.window(),
+        (sampling.level, cx.store.window()),
         &mut learning,
+        &mut budget,
       )
       .map_err(StoreRefused::Encoding)?;
     let _ = self.try_admit_sampler(cx.admission);
@@ -1897,9 +1902,14 @@ impl<A: Answered> Upload<A> {
       depth: self.depth,
       exchange: cx.exchange,
     };
+    let mut budget = fragment::SampleBudget {
+      clock: cx.clock,
+      start_ns: cx.start_ns,
+      quantum_ns: cx.quantum_ns,
+    };
     let stepped = self
       .encoder
-      .step(&mut putting, &mut learning, (unit, window))
+      .step(&mut putting, &mut learning, (unit, window), &mut budget)
       .map_err(StoreRefused::Encoding)?;
     if !self.try_admit_sampler(cx.admission) && putting.sampling() {
       putting
@@ -4518,5 +4528,178 @@ mod w12d_direct_pack_tests {
     assert!(upload.has_direct_window(0) && upload.has_direct_window(1));
     assert_eq!(drain_direct_upload(&mut upload, &repo, &store), raw_pack);
     assert_eq!(upload.counters().direct_pack_bypass_windows, 4);
+  }
+
+  fn assert_put_sampling_slices_tiny_blobs() {
+    let tiny_blobs: Vec<(String, Vec<u8>)> = (0u16..256)
+      .map(|idx| (format!("t{idx:03}.bin"), idx.to_le_bytes().to_vec()))
+      .collect();
+    let (store, repo, positions) = seed_loose_blobs_repo(512, tiny_blobs);
+    let mut upload = Upload::new(LooseAnswer { objects: positions }, &repo);
+    let mut admission = Admission::new(u64::MAX);
+    let mut clock = TickingClock(0);
+    let mut out = Vec::new();
+    let mut put_sample_turns = 0u32;
+    let mut saw_mid_level_yield = false;
+    loop {
+      let before_sampled = upload.levels.sampled_count(Kind::Blob);
+      let in_blob_sample = matches!(
+        upload.pending,
+        Some(Pending::Put(ref p)) if p.sampling() && p.kind() == Kind::Blob
+      );
+      let progress = upload
+        .advance(
+          &repo,
+          &store,
+          Turn {
+            clock: &mut clock,
+            exchange: test_exchange(),
+            quantum_ns: 1,
+          },
+          &mut admission,
+          &mut out,
+        )
+        .expect("upload advances");
+      if in_blob_sample {
+        put_sample_turns = put_sample_turns.saturating_add(1);
+        saw_mid_level_yield |= upload.levels.sampled_count(Kind::Blob) == before_sampled;
+      }
+      if progress == Progress::Done {
+        break;
+      }
+    }
+    assert!(
+      put_sample_turns > crate::store::learn::LEVELS && saw_mid_level_yield,
+      "Pending::Put sampling must yield mid-level across > {} turns (got {put_sample_turns})",
+      crate::store::learn::LEVELS
+    );
+    assert_eq!(upload.sampler_hold, None, "sampler hold released on Done");
+    assert_eq!(upload.encoder.sampler_bytes(), 0, "sampler cleared on Done");
+    let expected_l0 =
+      u64::try_from(fragment::deflate(&0u16.to_le_bytes(), 0).unwrap().len()).unwrap() * 256;
+    let (in0, out0, _) = repo.learned_levels().recorded(Kind::Blob, 0).unwrap();
+    assert_eq!((in0, out0), (512, expected_l0));
+  }
+
+  fn assert_sample_unit_slices_tiny_blobs() {
+    let big_bytes = vec![b'X'; 600];
+    let big_id = crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, &big_bytes).unwrap();
+    let mut mixed_blobs: Vec<(String, Vec<u8>)> = (0u16..255)
+      .map(|idx| (format!("m{idx:03}.bin"), idx.to_le_bytes().to_vec()))
+      .collect();
+    let tiny_before_big = mixed_blobs
+      .iter()
+      .filter(|(_, bytes)| {
+        crate::object_name::name_of(ObjectFormat::Sha1, Kind::Blob, bytes).unwrap() < big_id
+      })
+      .count();
+    assert!(
+      tiny_before_big > 1,
+      "multiple tiny blobs must precede big_id"
+    );
+    mixed_blobs.push(("z_big.bin".to_owned(), big_bytes.clone()));
+    let (store_s, repo_s, pos_s) = seed_loose_blobs_repo(512, mixed_blobs);
+    let mut upload_s = Upload::new(LooseAnswer { objects: pos_s }, &repo_s);
+    let mut adm_s = Admission::new(u64::MAX);
+    let mut clk_s = TickingClock(0);
+    let mut out_s = Vec::new();
+    let mut sample_unit_turns = 0u32;
+    loop {
+      let in_sample_unit = matches!(
+        upload_s.pending,
+        Some(Pending::Sample(ref s)) if s.kind == Kind::Blob
+      );
+      let progress = upload_s
+        .advance(
+          &repo_s,
+          &store_s,
+          Turn {
+            clock: &mut clk_s,
+            exchange: test_exchange(),
+            quantum_ns: 1,
+          },
+          &mut adm_s,
+          &mut out_s,
+        )
+        .expect("sample_unit upload advances");
+      sample_unit_turns = sample_unit_turns.saturating_add(u32::from(in_sample_unit));
+      if progress == Progress::Done {
+        break;
+      }
+    }
+    assert!(
+      sample_unit_turns > crate::store::learn::LEVELS,
+      "Upload::sample_unit must yield mid-level across > {} turns (got {sample_unit_turns})",
+      crate::store::learn::LEVELS
+    );
+    assert_eq!(upload_s.sampler_hold, None);
+    assert_eq!(upload_s.encoder.sampler_bytes(), 0);
+    let big_take = 512usize.saturating_sub(tiny_before_big.saturating_mul(2));
+    let expected_s0 = u64::try_from(tiny_before_big).unwrap()
+      * u64::try_from(fragment::deflate(&0u16.to_le_bytes(), 0).unwrap().len()).unwrap()
+      + u64::try_from(fragment::deflate(&big_bytes[..big_take], 0).unwrap().len()).unwrap();
+    let (in_s0, out_s0, _) = repo_s.learned_levels().recorded(Kind::Blob, 0).unwrap();
+    assert_eq!((in_s0, out_s0), (512, expected_s0));
+  }
+
+  fn assert_upload_sampling_abort_releases_hold() {
+    let (s2, repo2, pos2) = seed_loose_blobs_repo(
+      512,
+      (0u16..256)
+        .map(|idx| (format!("a{idx:03}.bin"), idx.to_le_bytes().to_vec()))
+        .collect(),
+    );
+    let mut aborted = Upload::new(LooseAnswer { objects: pos2 }, &repo2);
+    let mut adm2 = Admission::new(u64::MAX);
+    let mut clk2 = TickingClock(0);
+    let mut out2 = Vec::new();
+    while !matches!(
+      aborted.pending,
+      Some(Pending::Put(ref p)) if p.sampling() && p.kind() == Kind::Blob
+    ) {
+      let _ = aborted
+        .advance(
+          &repo2,
+          &s2,
+          Turn {
+            clock: &mut clk2,
+            exchange: test_exchange(),
+            quantum_ns: 1,
+          },
+          &mut adm2,
+          &mut out2,
+        )
+        .expect("advance to blob sampling");
+    }
+    let _ = aborted
+      .advance(
+        &repo2,
+        &s2,
+        Turn {
+          clock: &mut clk2,
+          exchange: test_exchange(),
+          quantum_ns: 1,
+        },
+        &mut adm2,
+        &mut out2,
+      )
+      .expect("one sampling slice");
+    assert!(aborted.sampler_hold.is_some());
+    aborted.release_sampler(&mut adm2);
+    assert_eq!(aborted.sampler_hold, None);
+    assert_eq!(aborted.encoder.sampler_bytes(), 0);
+    assert!(!repo2.learned_levels().has_kind(Kind::Blob));
+  }
+
+  /// W12-D R4 P2 Blocker #1: `Upload::advance` sampling across many tiny loose blobs filling one
+  /// store window slices cooperatively across multiple turns per level (`sample_turns > LEVELS`)
+  /// on BOTH `Pending::Put` and `Pending::Sample` (`Upload::sample_unit`), matches an independent
+  /// single-pass deflate oracle byte-for-byte, and leaves zero `sampler_hold` / `sampler_bytes`
+  /// on both completion and mid-trial abort.
+  #[test]
+  fn r4_p2_blocker1_upload_sample_unit_slices_tiny_objects_and_releases_hold() {
+    assert_put_sampling_slices_tiny_blobs();
+    assert_sample_unit_slices_tiny_blobs();
+    assert_upload_sampling_abort_releases_hold();
   }
 }

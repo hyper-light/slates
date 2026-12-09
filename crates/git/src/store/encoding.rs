@@ -47,7 +47,9 @@ use crate::entry::{self, PACK_HEADER_LEN, Representation};
 use crate::object_name::{Kind, ObjectId};
 use crate::to_u64;
 
-use super::fragment::{self, Encoded, Encoder, Named, Placed, Put, Putting, Stored, ToEncode};
+use super::fragment::{
+  self, Encoded, Encoder, Named, Placed, Put, Putting, SampleBudget, Stored, ToEncode,
+};
 use super::learn::{Clock, Exchange};
 use super::packed::{self, InPack, PackSource};
 use super::positions::Positions;
@@ -499,8 +501,13 @@ impl Encoding {
     loop {
       let unit_start = clock.now_ns();
       let stage = self.stage_index();
+      let mut sample_budget = SampleBudget {
+        clock,
+        start_ns: start,
+        quantum_ns,
+      };
       let progress = match self
-        .unit(repository, store, (exchange, quantum_ns))
+        .unit(repository, store, (exchange, &mut sample_budget))
         .and_then(|progress| self.true_up(store).map(|()| progress))
         .inspect(|_| repository.true_up_recent(store))
       {
@@ -641,12 +648,12 @@ impl Encoding {
     }
   }
 
-  /// One unit of work: the stage's next step, within `quantum_ns` where its work is sized by its measured cost.
+  /// One unit of work: the stage's next step, within `budget.quantum_ns` where its work is sized by its measured cost.
   fn unit(
     &mut self,
     repository: &mut Repository,
     store: &mut ContentStore,
-    (exchange, quantum_ns): (Exchange, u64),
+    (exchange, budget): (Exchange, &mut SampleBudget<'_>),
   ) -> Result<Progress, StoreRefused> {
     let stage = core::mem::replace(&mut self.stage, Stage::Done);
     self.stage = match stage {
@@ -660,7 +667,7 @@ impl Encoding {
       } => self.encode(
         repository,
         store,
-        (exchange, quantum_ns),
+        (exchange, budget),
         (blobs, *part, current),
       )?,
       keeping @ Stage::Keep { .. } => self.keep(store, keeping)?,
@@ -809,7 +816,7 @@ impl Encoding {
     &mut self,
     repository: &mut Repository,
     store: &ContentStore,
-    (exchange, quantum_ns): (Exchange, u64),
+    (exchange, budget): (Exchange, &mut SampleBudget<'_>),
     (blobs, mut part, current): (bool, Part, Option<Box<Current>>),
   ) -> Result<Stage, StoreRefused> {
     let Some(mut current) = current else {
@@ -943,13 +950,13 @@ impl Encoding {
       }
       Current::Put(ref mut putting) => {
         let mut learning = repository.learning(exchange);
-        let bytes = putting.unit_bytes(&exchange.rates, quantum_ns, window);
+        let bytes = putting.unit_bytes(&exchange.rates, budget.quantum_ns, window);
         if !putting.sampling() {
           self.counters.most_put_bytes = self.counters.most_put_bytes.max(to_u64(bytes));
         }
         let put = part
           .encoder
-          .step(putting, &mut learning, (bytes, window))
+          .step(putting, &mut learning, (bytes, window), budget)
           .map_err(StoreRefused::Encoding)?;
         self.counters.most_bytes_a_unit = self.counters.most_bytes_a_unit.max(to_u64(bytes));
         match put {
