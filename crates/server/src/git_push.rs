@@ -550,6 +550,11 @@ impl WholeCompressedArena {
     self.chunks.is_empty()
   }
 
+  /// Total compressed root bytes currently held against push admission.
+  fn held_bytes(&self) -> u64 {
+    self.retained
+  }
+
   /// Appends one batch's `compressed_wholes` chunk if within `self.budget` and leaving at least
   /// `reserve` bytes of push `admission` headroom (zero memcpy of `bytes`).
   fn push_chunk(
@@ -1998,11 +2003,22 @@ impl<P> ReceivePack<P> {
       .checked_div(u64::try_from(free_slots).unwrap_or(1))
       .unwrap_or(0);
     let worker_admission = per_slot.max(min_need.min(available));
-    let Ok(worker_hold) = self.admission.hold(worker_admission) else {
-      for hold in tree_holds {
-        self.admission.release(hold);
+    let worker_hold = match self.admission.hold(worker_admission) {
+      Ok(hold) => hold,
+      Err(past) => {
+        let first_offset = tree
+          .nodes
+          .first()
+          .map_or(tree.root_offset.unwrap_or(0), |node| node.offset);
+        self.record_deferred_error(
+          first_offset,
+          slates_git::unpack::Refusal::PastAdmission(past),
+        );
+        for hold in tree_holds {
+          self.admission.release(hold);
+        }
+        return Some(());
       }
-      return Some(());
     };
     tree_holds.push(worker_hold);
     let task = slates_git::unpack::DeltaTreeTask {
@@ -2024,20 +2040,30 @@ impl<P> ReceivePack<P> {
   }
 
   /// Loads root base bytes for one extracted tree charged against `self.admission`: checks
-  /// immutable-offset [`WholeCompressedArena`] first, then reads [`intake::Quarantined::content`]
-  /// on Shard 0 guarded by `WaitOnce<u64>` so unrecoverable `Away` windows terminate cleanly
-  /// with `DeltaBaseMissing` instead of looping infinitely.
+  /// immutable-offset [`WholeCompressedArena`] first (falling back to `Raw` when `Compressed`
+  /// would exceed remaining admission even after clearing the arena), then reads
+  /// [`intake::Quarantined::content`] on Shard 0 guarded by `WaitOnce<u64>` so unrecoverable
+  /// `Away` windows terminate cleanly with `DeltaBaseMissing` instead of looping infinitely.
   async fn load_tree_root_charged<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     tree: &slates_git::unpack::ExtractedDeltaTree,
   ) -> Option<Option<(slates_git::unpack::DeltaTreeRootBytes, slates_git::Hold)>> {
     if let Some(root_offset) = tree.root_offset
-      && let Some(pair) = self
+      && let Some((compressed, hold)) = self
         .whole_compressed
         .take_charged_root(root_offset, &mut self.admission)
     {
-      return Some(Some(pair));
+      let min_need =
+        slates_git::receive::VerifiedDeltaTree::min_worker_admission(&tree.nodes, &compressed);
+      let max_available = self
+        .admission
+        .left()
+        .saturating_add(self.whole_compressed.held_bytes());
+      if min_need <= max_available {
+        return Some(Some((compressed, hold)));
+      }
+      self.admission.release(hold);
     }
     let root_at = tree.root_at.unwrap_or(0);
     let root_id = tree.root_id;
@@ -2051,6 +2077,7 @@ impl<P> ReceivePack<P> {
           self.bring_back_waited().await;
         }
         Err(_) => {
+          let _ = self.waits.take();
           self.record_deferred_error(
             first_offset,
             slates_git::unpack::Refusal::DeltaBaseMissing {
@@ -2414,7 +2441,11 @@ impl<P> ReceivePack<P> {
     let workers = if self.verify_pool.is_initialized() {
       self.verify_pool.parallel_worker_count()
     } else {
-      crate::bulk_pool::batch_worker_slots()
+      meta
+        .shards
+        .len()
+        .saturating_sub(1)
+        .saturating_add(crate::bulk_pool::batch_worker_slots())
     };
     meta.shards.len().max(workers.saturating_add(1))
   }

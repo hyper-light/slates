@@ -3498,6 +3498,14 @@ impl RawPackReader {
       return Ok(Some(took));
     };
     let stored = self.at.saturating_sub(data.began);
+    out.entries.try_reserve(1).map_err(|_| {
+      (
+        data.began,
+        Refusal::AllocationRefused {
+          bytes: to_u64(core::mem::size_of::<RawEntry>()),
+        },
+      )
+    })?;
     let compressed_range = self.commit_compressed_whole(&mut data, out);
     self.compressed_scratch = data.compressed;
     let at = self.entries_emitted;
@@ -4204,16 +4212,16 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         if waiting.expected.is_some() {
           return Ok(OutsideStep::Skip);
         }
-        let Some(&(tree_idx, parent_node_idx, parent_target)) =
+        let Some(&(tree_idx, parent_node_idx)) =
           forest.root_of.get(parent_idx).and_then(Option::as_ref)
         else {
           return Ok(OutsideStep::Skip);
         };
-        let pair_need = parent_target.saturating_add(target_bytes);
-        if forest.trees.len() > 1 && pair_need > admission.left() {
+        let next_tree_need =
+          forest.speculate_tree_worker_need(tree_idx, Some(parent_node_idx), target_bytes);
+        if next_tree_need > admission.left() {
           return Ok(OutsideStep::StopWave);
         }
-        forest.note_target_need(pair_need);
         Ok(OutsideStep::Matched(
           TreeParent {
             tree_idx,
@@ -4241,10 +4249,10 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     forest: &mut OutsideForest,
   ) -> Result<OutsideStep, (u64, Refusal)> {
     if let Some(&tree_idx) = forest.id_to_tree.get(&base_id) {
-      if forest.trees.len() > 1 && target_bytes > admission.left() {
+      let next_tree_need = forest.speculate_tree_worker_need(tree_idx, None, target_bytes);
+      if next_tree_need > admission.left() {
         return Ok(OutsideStep::StopWave);
       }
-      forest.note_target_need(target_bytes);
       return Ok(OutsideStep::Matched(
         TreeParent {
           tree_idx,
@@ -4283,7 +4291,6 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     let tree_idx = forest
       .insert_root(base_id, kind, owned, hold, admission)
       .map_err(|r| (offset, r))?;
-    forest.note_target_need(target_bytes);
     Ok(OutsideStep::Matched(
       TreeParent {
         tree_idx,
@@ -4478,17 +4485,292 @@ impl InPackForest {
   }
 }
 
+/// Cached bottom-up DFS buffer and frame peaks for one node inside an [`OutsideTreeStats`].
+struct OutsideNodeStats {
+  parent: Option<usize>,
+  target: u64,
+  prev_max_buf: u64,
+  prev_max_frames: usize,
+  last_child: Option<usize>,
+  sub_buf: u64,
+  sub_frames: usize,
+}
+
+/// Incremental exact O(depth) tracker of `(peak_buffers, peak_frames)` for one `Raw`-rooted tree
+/// in [`OutsideForest`], matching [`crate::receive::VerifiedDeltaTree::min_worker_admission`] 1:1
+/// across arbitrary branching topologies and sibling arrival orders.
+struct OutsideTreeStats {
+  nodes: Vec<OutsideNodeStats>,
+  root_prev_max_buf: u64,
+  root_prev_max_frames: usize,
+  root_last_child: Option<usize>,
+  peak_buffers: u64,
+  peak_frames: usize,
+}
+
+impl OutsideTreeStats {
+  fn new() -> Self {
+    Self {
+      nodes: Vec::new(),
+      root_prev_max_buf: 0,
+      root_prev_max_frames: 0,
+      root_last_child: None,
+      peak_buffers: 0,
+      peak_frames: 1,
+    }
+  }
+
+  /// Current exact minimum `worker_admission` for this `Raw`-rooted tree.
+  fn worker_need(&self) -> u64 {
+    crate::receive::VerifiedDeltaTree::worker_admission_for_shape(
+      self.nodes.len(),
+      self.peak_buffers,
+      self.peak_frames,
+      0,
+    )
+  }
+
+  /// Exact minimum `worker_admission` if one new leaf node `(parent, target)` is appended.
+  fn speculate_worker_need(&self, parent: Option<usize>, target: u64) -> u64 {
+    let (peak_buffers, peak_frames) = self.speculate_peaks(parent, target);
+    crate::receive::VerifiedDeltaTree::worker_admission_for_shape(
+      self.nodes.len().saturating_add(1),
+      peak_buffers,
+      peak_frames,
+      0,
+    )
+  }
+
+  /// Computes `(peak_buffers, peak_frames)` if a leaf `(parent, target)` is appended without
+  /// mutating `self`.
+  fn speculate_peaks(&self, parent: Option<usize>, target: u64) -> (u64, usize) {
+    let Some(p_idx) = parent else {
+      let (prev_buf, prev_frames) = self.promoted_root_prev();
+      return (prev_buf.max(target), prev_frames.max(1));
+    };
+    let Some((mut cur_buf, mut cur_frames, mut anc)) = self.speculate_parent(p_idx, target) else {
+      return (self.peak_buffers.max(target), self.peak_frames);
+    };
+    let mut child_idx = p_idx;
+    while let Some(a_idx) = anc {
+      let Some((next_buf, next_frames, changed, next_anc)) =
+        self.speculate_ancestor(a_idx, child_idx, cur_buf, cur_frames)
+      else {
+        break;
+      };
+      if !changed {
+        return (self.peak_buffers, self.peak_frames);
+      }
+      cur_buf = next_buf;
+      cur_frames = next_frames;
+      child_idx = a_idx;
+      anc = next_anc;
+    }
+    self.speculate_root_from_child(child_idx, cur_buf, cur_frames)
+  }
+
+  fn promoted_root_prev(&self) -> (u64, usize) {
+    let Some(old) = self.root_last_child.and_then(|idx| self.nodes.get(idx)) else {
+      return (0, 0);
+    };
+    (
+      self.root_prev_max_buf.max(old.sub_buf),
+      self
+        .root_prev_max_frames
+        .max(old.sub_frames.saturating_add(1)),
+    )
+  }
+
+  fn speculate_parent(&self, p_idx: usize, target: u64) -> Option<(u64, usize, Option<usize>)> {
+    let parent = self.nodes.get(p_idx)?;
+    let (prev_buf, prev_frames) = match parent.last_child.and_then(|idx| self.nodes.get(idx)) {
+      Some(old) => (
+        parent.prev_max_buf.max(old.sub_buf),
+        parent.prev_max_frames.max(old.sub_frames.saturating_add(1)),
+      ),
+      None => (0, 0),
+    };
+    let cur_buf = parent.target.saturating_add(prev_buf.max(target));
+    Some((cur_buf, prev_frames.max(1), parent.parent))
+  }
+
+  fn speculate_ancestor(
+    &self,
+    a_idx: usize,
+    child_idx: usize,
+    child_buf: u64,
+    child_frames: usize,
+  ) -> Option<(u64, usize, bool, Option<usize>)> {
+    let anc = self.nodes.get(a_idx)?;
+    let (next_buf, next_frames) = if anc.last_child == Some(child_idx) {
+      let child_target = self.nodes.get(child_idx).map_or(0, |node| node.target);
+      (
+        anc
+          .target
+          .saturating_add(anc.prev_max_buf.max(child_target))
+          .max(child_buf),
+        anc.prev_max_frames.max(child_frames).max(1),
+      )
+    } else {
+      let eff_buf = anc.prev_max_buf.max(child_buf);
+      let eff_frames = anc.prev_max_frames.max(child_frames.saturating_add(1));
+      let (lc_target, lc_buf, lc_frames) = self.node_triplet(anc.last_child);
+      (
+        anc
+          .target
+          .saturating_add(eff_buf.max(lc_target))
+          .max(lc_buf),
+        eff_frames.max(lc_frames).max(1),
+      )
+    };
+    let changed = next_buf != anc.sub_buf || next_frames != anc.sub_frames;
+    Some((next_buf, next_frames, changed, anc.parent))
+  }
+
+  fn speculate_root_from_child(
+    &self,
+    child_idx: usize,
+    child_buf: u64,
+    child_frames: usize,
+  ) -> (u64, usize) {
+    if self.root_last_child == Some(child_idx) {
+      return (
+        self.root_prev_max_buf.max(child_buf),
+        self.root_prev_max_frames.max(child_frames).max(1),
+      );
+    }
+    let eff_buf = self.root_prev_max_buf.max(child_buf);
+    let eff_frames = self
+      .root_prev_max_frames
+      .max(child_frames.saturating_add(1));
+    let (_, lc_buf, lc_frames) = self.node_triplet(self.root_last_child);
+    (eff_buf.max(lc_buf), eff_frames.max(lc_frames).max(1))
+  }
+
+  fn node_triplet(&self, idx: Option<usize>) -> (u64, u64, usize) {
+    idx
+      .and_then(|pos| self.nodes.get(pos))
+      .map_or((0, 0, 0), |node| {
+        (node.target, node.sub_buf, node.sub_frames)
+      })
+  }
+
+  /// Appends one leaf node `(parent, target)` fallibly and updates cached peaks up to the root.
+  fn try_push_node(&mut self, parent: Option<usize>, target: u64) -> Result<(), Refusal> {
+    self
+      .nodes
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<OutsideNodeStats>()),
+      })?;
+    let new_idx = self.nodes.len();
+    self.nodes.push(OutsideNodeStats {
+      parent,
+      target,
+      prev_max_buf: 0,
+      prev_max_frames: 0,
+      last_child: None,
+      sub_buf: target,
+      sub_frames: 0,
+    });
+    let Some(p_idx) = parent else {
+      let (prev_buf, prev_frames) = self.promoted_root_prev();
+      self.root_prev_max_buf = prev_buf;
+      self.root_prev_max_frames = prev_frames;
+      self.root_last_child = Some(new_idx);
+      self.peak_buffers = prev_buf.max(target);
+      self.peak_frames = prev_frames.max(1);
+      return Ok(());
+    };
+    let old_last = self.nodes.get(p_idx).and_then(|node| node.last_child);
+    let (_, old_buf, old_frames) = self.node_triplet(old_last);
+    if let Some(node) = self.nodes.get_mut(p_idx) {
+      if old_last.is_some() {
+        node.prev_max_buf = node.prev_max_buf.max(old_buf);
+        node.prev_max_frames = node.prev_max_frames.max(old_frames.saturating_add(1));
+      }
+      node.last_child = Some(new_idx);
+      node.sub_buf = node.target.saturating_add(node.prev_max_buf.max(target));
+      node.sub_frames = node.prev_max_frames.max(1);
+    }
+    self.propagate_from(p_idx);
+    Ok(())
+  }
+
+  fn propagate_from(&mut self, mut child_idx: usize) {
+    while let Some(a_idx) = self.nodes.get(child_idx).and_then(|node| node.parent) {
+      if !self.update_ancestor(a_idx, child_idx) {
+        return;
+      }
+      child_idx = a_idx;
+    }
+    self.update_root_from_child(child_idx);
+  }
+
+  fn update_ancestor(&mut self, a_idx: usize, child_idx: usize) -> bool {
+    let (child_target, child_buf, child_frames) = self.node_triplet(Some(child_idx));
+    let last_child = self.nodes.get(a_idx).and_then(|anc| anc.last_child);
+    let (lc_target, lc_buf, lc_frames) = self.node_triplet(last_child);
+    let Some(anc) = self.nodes.get_mut(a_idx) else {
+      return false;
+    };
+    let (next_buf, next_frames) = if last_child == Some(child_idx) {
+      (
+        anc
+          .target
+          .saturating_add(anc.prev_max_buf.max(child_target))
+          .max(child_buf),
+        anc.prev_max_frames.max(child_frames).max(1),
+      )
+    } else {
+      anc.prev_max_buf = anc.prev_max_buf.max(child_buf);
+      anc.prev_max_frames = anc.prev_max_frames.max(child_frames.saturating_add(1));
+      (
+        anc
+          .target
+          .saturating_add(anc.prev_max_buf.max(lc_target))
+          .max(lc_buf),
+        anc.prev_max_frames.max(lc_frames).max(1),
+      )
+    };
+    if next_buf == anc.sub_buf && next_frames == anc.sub_frames {
+      return false;
+    }
+    anc.sub_buf = next_buf;
+    anc.sub_frames = next_frames;
+    true
+  }
+
+  fn update_root_from_child(&mut self, child_idx: usize) {
+    let (_, child_buf, child_frames) = self.node_triplet(Some(child_idx));
+    if self.root_last_child == Some(child_idx) {
+      self.peak_buffers = self.root_prev_max_buf.max(child_buf);
+      self.peak_frames = self.root_prev_max_frames.max(child_frames).max(1);
+      return;
+    }
+    self.root_prev_max_buf = self.root_prev_max_buf.max(child_buf);
+    self.root_prev_max_frames = self
+      .root_prev_max_frames
+      .max(child_frames.saturating_add(1));
+    let (_, lc_buf, lc_frames) = self.node_triplet(self.root_last_child);
+    self.peak_buffers = self.root_prev_max_buf.max(lc_buf);
+    self.peak_frames = self.root_prev_max_frames.max(lc_frames).max(1);
+  }
+}
+
 /// Builder state for extracting external-base (thin-pack) `REF_DELTA` forests in admission-bounded
-/// waves that retain target-reconstruction headroom for parallel workers.
+/// waves that retain exact worker-admission headroom (`VerifiedDeltaTree::min_worker_admission`)
+/// for parallel workers.
 struct OutsideForest {
-  root_of: Vec<Option<(usize, usize, u64)>>,
+  root_of: Vec<Option<(usize, usize)>>,
   id_to_tree: HashMap<ObjectId, usize>,
   trees: Vec<(ExtractedDeltaTree, Vec<u8>, Hold)>,
   tree_counts: Vec<usize>,
+  tree_stats: Vec<OutsideTreeStats>,
   planned: Vec<(usize, usize, Option<usize>)>,
   wave_base_cap: u64,
   base_bytes: u64,
-  peak_target_need: u64,
+  peak_worker_need: u64,
 }
 
 impl OutsideForest {
@@ -4504,27 +4786,39 @@ impl OutsideForest {
       id_to_tree: HashMap::new(),
       trees: Vec::new(),
       tree_counts: Vec::new(),
+      tree_stats: Vec::new(),
       planned: Vec::new(),
       wave_base_cap,
       base_bytes: 0,
-      peak_target_need: 0,
+      peak_worker_need: 0,
     })
   }
 
   /// Whether adding a new external base of `base_len` bytes (with immediate child target
-  /// `target_bytes`) still fits within the wave's base share while preserving target headroom.
+  /// `target_bytes`) still fits within the wave's base share while preserving exact worker
+  /// admission headroom (`VerifiedDeltaTree::min_worker_admission`) for every tree in the wave.
   /// Always permits the first root (`self.trees.is_empty()`) so a single valid large base runs.
   fn can_add_root(&self, base_len: u64, target_bytes: u64, admission_left: u64) -> bool {
     if self.trees.is_empty() {
       return true;
     }
+    let new_tree_need =
+      crate::receive::VerifiedDeltaTree::worker_admission_for_shape(1, target_bytes, 1, 0);
     let next_bases = self.base_bytes.saturating_add(base_len);
-    let next_peak = self.peak_target_need.max(target_bytes);
+    let next_peak = self.peak_worker_need.max(new_tree_need);
     next_bases <= self.wave_base_cap && admission_left.saturating_sub(base_len) >= next_peak
   }
 
-  fn note_target_need(&mut self, target_bytes: u64) {
-    self.peak_target_need = self.peak_target_need.max(target_bytes);
+  /// Exact `min_worker_admission` tree `tree_idx` would require after appending `(parent, target)`.
+  fn speculate_tree_worker_need(
+    &self,
+    tree_idx: usize,
+    parent_in_tree: Option<usize>,
+    target_bytes: u64,
+  ) -> u64 {
+    self.tree_stats.get(tree_idx).map_or(0, |stats| {
+      stats.speculate_worker_need(parent_in_tree, target_bytes)
+    })
   }
 
   fn plan_node(
@@ -4534,19 +4828,23 @@ impl OutsideForest {
     parent_in_tree: Option<usize>,
     target_bytes: u64,
   ) -> Result<(), Refusal> {
-    let node_idx = self.tree_counts.get(tree_idx).copied().unwrap_or(0);
-    if let Some(count) = self.tree_counts.get_mut(tree_idx) {
-      *count = count.saturating_add(1);
-    }
     self
       .planned
       .try_reserve(1)
       .map_err(|_| Refusal::AllocationRefused {
         bytes: to_u64(core::mem::size_of::<(usize, usize, Option<usize>)>()),
       })?;
+    if let Some(stats) = self.tree_stats.get_mut(tree_idx) {
+      stats.try_push_node(parent_in_tree, target_bytes)?;
+      self.peak_worker_need = self.peak_worker_need.max(stats.worker_need());
+    }
+    let node_idx = self.tree_counts.get(tree_idx).copied().unwrap_or(0);
+    if let Some(count) = self.tree_counts.get_mut(tree_idx) {
+      *count = count.saturating_add(1);
+    }
     self.planned.push((at, tree_idx, parent_in_tree));
     if let Some(slot) = self.root_of.get_mut(at) {
-      *slot = Some((tree_idx, node_idx, target_bytes));
+      *slot = Some((tree_idx, node_idx));
     }
     Ok(())
   }
@@ -4559,28 +4857,15 @@ impl OutsideForest {
     hold: Hold,
     admission: &mut Admission,
   ) -> Result<usize, Refusal> {
-    if self.id_to_tree.try_reserve(1).is_err() {
+    if let Err(refusal) = self.reserve_root_slots() {
       admission.release(hold);
-      return Err(Refusal::AllocationRefused {
-        bytes: to_u64(core::mem::size_of::<(ObjectId, usize)>()),
-      });
-    }
-    if self.tree_counts.try_reserve(1).is_err() {
-      admission.release(hold);
-      return Err(Refusal::AllocationRefused {
-        bytes: to_u64(core::mem::size_of::<usize>()),
-      });
-    }
-    if self.trees.try_reserve(1).is_err() {
-      admission.release(hold);
-      return Err(Refusal::AllocationRefused {
-        bytes: to_u64(core::mem::size_of::<(ExtractedDeltaTree, Vec<u8>, Hold)>()),
-      });
+      return Err(refusal);
     }
     let idx = self.trees.len();
     self.base_bytes = self.base_bytes.saturating_add(to_u64(owned.len()));
     self.id_to_tree.insert(base_id, idx);
     self.tree_counts.push(0);
+    self.tree_stats.push(OutsideTreeStats::new());
     self.trees.push((
       ExtractedDeltaTree {
         root_at: None,
@@ -4596,6 +4881,33 @@ impl OutsideForest {
       hold,
     ));
     Ok(idx)
+  }
+
+  fn reserve_root_slots(&mut self) -> Result<(), Refusal> {
+    self
+      .id_to_tree
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(ObjectId, usize)>()),
+      })?;
+    self
+      .tree_counts
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<usize>()),
+      })?;
+    self
+      .tree_stats
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<OutsideTreeStats>()),
+      })?;
+    self
+      .trees
+      .try_reserve(1)
+      .map_err(|_| Refusal::AllocationRefused {
+        bytes: to_u64(core::mem::size_of::<(ExtractedDeltaTree, Vec<u8>, Hold)>()),
+      })
   }
 
   fn release_base_holds(self, admission: &mut Admission) {

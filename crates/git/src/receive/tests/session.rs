@@ -4410,3 +4410,514 @@ fn w12_b1_r2_extract_outside_leaves_target_headroom_wave_by_wave() {
   );
   assert_eq!(adm.left(), budget, "all base holds must be released");
 }
+
+/// Builds a valid sorted Git `Kind::Tree` payload of `entry_count` entries (~39 B each) keyed by
+/// `blob_id` and `tag`.
+fn build_sorted_tree_bytes(
+  entry_count: usize,
+  blob_id: crate::object_name::ObjectId,
+  tag: u8,
+) -> Vec<u8> {
+  let mut tree = Vec::with_capacity(entry_count * 40);
+  for idx in 0..entry_count {
+    let name = format!("f-{idx:05}-{tag:02}.txt");
+    tree.extend_from_slice(b"100644 ");
+    tree.extend_from_slice(name.as_bytes());
+    tree.push(0);
+    tree.extend_from_slice(blob_id.as_bytes());
+  }
+  tree
+}
+
+/// Builds a compact copy-plus-patch delta turning `source_len` bytes into `target_len` bytes
+/// stamped with `tag` at byte 0 (`source_len > 0`, `target_len > 0`).
+fn build_stamped_copy_delta(source_len: usize, target_len: usize, tag: u8) -> Vec<u8> {
+  let mut delta = Vec::new();
+  crate::delta::write_sizes(
+    crate::delta::Sizes {
+      source: crate::to_u64(source_len),
+      target: crate::to_u64(target_len),
+    },
+    &mut delta,
+  );
+  crate::delta::write_insert(&[tag], &mut delta);
+  let mut remaining = target_len - 1;
+  while remaining > 0 {
+    let chunk = remaining.min(source_len).min(0x00ff_ffff);
+    crate::delta::write_copy(0, crate::to_u64(chunk), &mut delta).unwrap();
+    remaining -= chunk;
+  }
+  delta
+}
+
+/// Computes the exact byte output of [`build_stamped_copy_delta`] independently as an oracle.
+fn expected_stamped_copy_target(source: &[u8], target_len: usize, tag: u8) -> Vec<u8> {
+  let mut out = Vec::with_capacity(target_len);
+  out.push(tag);
+  let mut remaining = target_len - 1;
+  while remaining > 0 {
+    let chunk = remaining.min(source.len()).min(0x00ff_ffff);
+    out.extend_from_slice(&source[..chunk]);
+    remaining -= chunk;
+  }
+  out
+}
+
+/// R3 Blocker 1 red-first regression: `verify_delta_tree` must cap optional non-`Blob` `Recent`
+/// retention strictly to surplus headroom above `min_worker_admission`, so exact
+/// `worker_admission == min_worker_admission` never fails with spurious `PastAdmission` on:
+/// (a) a 2-node linear `Kind::Tree` chain (`100 KiB` Raw root -> `100 KiB` -> `100 KiB`), and
+/// (b) a 2-leaf asymmetric `Kind::Tree` star (`100 KiB` + `400 KiB` leaves).
+#[test]
+fn w12_b1_r3_verify_delta_tree_non_blob_retain_never_starves_min_worker_admission() {
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes, DeltaTreeTask};
+
+  let format = ObjectFormat::Sha1;
+  let blob_id = name_of(format, Kind::Blob, b"r3-tree-leaf").unwrap();
+  let root_tree = build_sorted_tree_bytes(2600, blob_id, 0);
+  let tree_a = build_sorted_tree_bytes(2600, blob_id, 1);
+  let tree_b = build_sorted_tree_bytes(2600, blob_id, 2);
+  let tree_big = build_sorted_tree_bytes(10_400, blob_id, 3);
+  assert!(root_tree.len() >= 100 * 1024 && tree_big.len() >= 400 * 1024);
+
+  let root_id = name_of(format, Kind::Tree, &root_tree).unwrap();
+  let a_id = name_of(format, Kind::Tree, &tree_a).unwrap();
+  let b_id = name_of(format, Kind::Tree, &tree_b).unwrap();
+  let big_id = name_of(format, Kind::Tree, &tree_big).unwrap();
+
+  // (a) 2-node linear Kind::Tree chain at exact min_worker_admission.
+  let d_root_a = build_insert_delta(root_tree.len(), &tree_a);
+  let d_a_b = build_insert_delta(tree_a.len(), &tree_b);
+  let chain_nodes = vec![
+    DeltaNode {
+      at: 1,
+      offset: 100,
+      stored: crate::to_u64(d_root_a.len()),
+      crc: 0,
+      delta: d_root_a,
+      parent_in_tree: None,
+    },
+    DeltaNode {
+      at: 2,
+      offset: 200,
+      stored: crate::to_u64(d_a_b.len()),
+      crc: 0,
+      delta: d_a_b,
+      parent_in_tree: Some(0),
+    },
+  ];
+  let chain_root = DeltaTreeRootBytes::Raw(root_tree.clone());
+  let chain_min =
+    crate::receive::VerifiedDeltaTree::min_worker_admission(&chain_nodes, &chain_root);
+  let verified_chain = crate::receive::verify_delta_tree(DeltaTreeTask {
+    format,
+    worker_admission: chain_min,
+    room: 1 << 20,
+    root_at: Some(0),
+    root_offset: Some(12),
+    root_kind: Kind::Tree,
+    root_id,
+    root_depth: 0,
+    root_bytes: chain_root,
+    nodes: chain_nodes,
+    weight: 1,
+  });
+  assert!(
+    verified_chain.first_error.is_none(),
+    "(a) 2-node Kind::Tree chain at exact min_worker_admission ({chain_min}) must succeed: {:?}",
+    verified_chain.first_error
+  );
+  assert_eq!(verified_chain.items.len(), 2);
+  let got_chain_ids: Vec<_> = verified_chain
+    .items
+    .iter()
+    .map(|item| item.outcome.as_ref().expect("chain item").id)
+    .collect();
+  assert_eq!(got_chain_ids, vec![a_id, b_id]);
+
+  // (b) 2-leaf asymmetric Kind::Tree star (100 KiB + 400 KiB) at exact min_worker_admission.
+  let d_leaf_small = build_insert_delta(root_tree.len(), &tree_a);
+  let d_leaf_big = build_insert_delta(root_tree.len(), &tree_big);
+  let star_nodes = vec![
+    DeltaNode {
+      at: 1,
+      offset: 100,
+      stored: crate::to_u64(d_leaf_small.len()),
+      crc: 0,
+      delta: d_leaf_small,
+      parent_in_tree: None,
+    },
+    DeltaNode {
+      at: 2,
+      offset: 200,
+      stored: crate::to_u64(d_leaf_big.len()),
+      crc: 0,
+      delta: d_leaf_big,
+      parent_in_tree: None,
+    },
+  ];
+  let star_root = DeltaTreeRootBytes::Raw(root_tree);
+  let star_min = crate::receive::VerifiedDeltaTree::min_worker_admission(&star_nodes, &star_root);
+  let verified_star = crate::receive::verify_delta_tree(DeltaTreeTask {
+    format,
+    worker_admission: star_min,
+    room: 1 << 20,
+    root_at: Some(0),
+    root_offset: Some(12),
+    root_kind: Kind::Tree,
+    root_id,
+    root_depth: 0,
+    root_bytes: star_root,
+    nodes: star_nodes,
+    weight: 1,
+  });
+  assert!(
+    verified_star.first_error.is_none(),
+    "(b) 2-leaf asymmetric Kind::Tree star at exact min_worker_admission ({star_min}) must succeed: {:?}",
+    verified_star.first_error
+  );
+  assert_eq!(verified_star.items.len(), 2);
+  let got_star_ids: Vec<_> = verified_star
+    .items
+    .iter()
+    .map(|item| item.outcome.as_ref().expect("star item").id)
+    .collect();
+  assert_eq!(got_star_ids, vec![a_id, big_id]);
+}
+
+/// R3 Blocker 2 red-first regression: 5-node branching `Kind::Blob` tree (`peak_frames == 3`,
+/// leaf target `100_000` B) at exact `worker_admission == min_worker_admission` must succeed
+/// without geometric `DeltaDfsFrame` stack-capacity doubling over-charging past `min_worker_admission`.
+#[test]
+fn w12_b1_r3_verify_delta_tree_branching_stack_frames_match_min_worker_admission() {
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+  use crate::unpack::{DeltaNode, DeltaTreeRootBytes, DeltaTreeTask};
+
+  let format = ObjectFormat::Sha1;
+  let root = vec![b'R'; 16 * 1024];
+  let root_id = name_of(format, Kind::Blob, &root).unwrap();
+  // Topology: R -> [A(0), B(1)], A -> [C(2), D(3)], C -> [E(4)] => peak_frames == 3.
+  let a = expected_stamped_copy_target(&root, 100_000, b'A');
+  let b = expected_stamped_copy_target(&root, 100_000, b'B');
+  let c = expected_stamped_copy_target(&a, 100_000, b'C');
+  let d = expected_stamped_copy_target(&a, 100_000, b'D');
+  let e = expected_stamped_copy_target(&c, 100_000, b'E');
+  let expected_ids: Vec<_> = [&a, &b, &c, &d, &e]
+    .into_iter()
+    .map(|bytes| name_of(format, Kind::Blob, bytes).unwrap())
+    .collect();
+  let deltas = [
+    (None, build_stamped_copy_delta(root.len(), a.len(), b'A')),
+    (None, build_stamped_copy_delta(root.len(), b.len(), b'B')),
+    (Some(0), build_stamped_copy_delta(a.len(), c.len(), b'C')),
+    (Some(0), build_stamped_copy_delta(a.len(), d.len(), b'D')),
+    (Some(2), build_stamped_copy_delta(c.len(), e.len(), b'E')),
+  ];
+  let nodes: Vec<DeltaNode> = deltas
+    .into_iter()
+    .enumerate()
+    .map(|(idx, (parent_in_tree, delta))| DeltaNode {
+      at: idx + 1,
+      offset: crate::to_u64((idx + 1) * 100),
+      stored: crate::to_u64(delta.len()),
+      crc: 0,
+      delta,
+      parent_in_tree,
+    })
+    .collect();
+  let root_bytes = DeltaTreeRootBytes::Raw(root);
+  let min_need = crate::receive::VerifiedDeltaTree::min_worker_admission(&nodes, &root_bytes);
+  let verified = crate::receive::verify_delta_tree(DeltaTreeTask {
+    format,
+    worker_admission: min_need,
+    room: 1 << 20,
+    root_at: Some(0),
+    root_offset: Some(12),
+    root_kind: Kind::Blob,
+    root_id,
+    root_depth: 0,
+    root_bytes,
+    nodes,
+    weight: 1,
+  });
+  assert!(
+    verified.first_error.is_none(),
+    "5-node branching tree (peak_frames == 3) at exact min_worker_admission ({min_need}) must succeed: {:?}",
+    verified.first_error
+  );
+  assert_eq!(verified.items.len(), 5);
+  let mut got: Vec<_> = verified
+    .items
+    .iter()
+    .map(|item| (item.at, item.outcome.as_ref().expect("node ok").id))
+    .collect();
+  got.sort_by_key(|(at, _)| *at);
+  let got_ids: Vec<_> = got.into_iter().map(|(_, id)| id).collect();
+  assert_eq!(got_ids, expected_ids);
+}
+
+/// Runs `extract_outside_delta_forest` + `verify_delta_tree` wave by wave under `budget`,
+/// returning `(wave_tree_counts, sorted_verified_ids)` and asserting zero errors and zero leaks.
+fn drive_outside_waves_exact(
+  pack: &[u8],
+  outside: &MultiBaseOutside,
+  budget: u64,
+) -> (Vec<usize>, Vec<crate::object_name::ObjectId>) {
+  use crate::object_name::ObjectFormat;
+  use crate::unpack::{DeltaTreeRootBytes, DeltaTreeTask, OutsideExtract};
+
+  let (mut reader, mut pack_adm) = ingest_pack_into_raw_reader(pack);
+  let mut adm = crate::Admission::new(budget);
+  let mut stopped = crate::away::WaitOnce::default();
+  let mut wave_counts = Vec::new();
+  let mut verified_pairs = Vec::new();
+  loop {
+    match reader
+      .extract_outside_delta_forest(outside, &mut adm, &mut stopped)
+      .expect("extract_outside_delta_forest must not fail")
+    {
+      OutsideExtract::Trees(trees) => {
+        wave_counts.push(trees.len());
+        for (tree, base_bytes, base_hold) in trees {
+          let worker_admission = adm.left();
+          let worker_hold = adm.hold(worker_admission).unwrap();
+          let verified = crate::receive::verify_delta_tree(DeltaTreeTask {
+            format: ObjectFormat::Sha1,
+            worker_admission,
+            room: budget,
+            root_at: tree.root_at,
+            root_offset: tree.root_offset,
+            root_kind: tree.root_kind,
+            root_id: tree.root_id,
+            root_depth: tree.root_depth,
+            root_bytes: DeltaTreeRootBytes::Raw(base_bytes),
+            nodes: tree.nodes,
+            weight: tree.delta_bytes.max(1),
+          });
+          adm.release(worker_hold);
+          assert!(
+            verified.first_error.is_none(),
+            "wave {} verify_delta_tree failed under remaining admission {worker_admission}: {:?}",
+            wave_counts.len(),
+            verified.first_error
+          );
+          for item in verified.items {
+            verified_pairs.push((item.at, item.outcome.expect("item ok").id));
+          }
+          adm.release(base_hold);
+          for hold in tree.holds {
+            pack_adm.release(hold);
+          }
+        }
+      }
+      OutsideExtract::None => break,
+      OutsideExtract::Away => panic!("unexpected Away"),
+    }
+  }
+  assert_eq!(adm.left(), budget, "zero base holds may be leaked");
+  verified_pairs.sort_by_key(|(at, _)| *at);
+  let ids = verified_pairs.into_iter().map(|(_, id)| id).collect();
+  (wave_counts, ids)
+}
+
+/// Builds R3 Blocker 3 Counterexample (B): `B0` (`100_000` B) with a 6-node depth-3 branching
+/// `OFS_DELTA` subtree (`400_000` B targets, true DFS peak `1_600_000` B) followed by `B1`
+/// (`800_000` B -> `100_000` B target). When `dfs_sibling_late == true`, later siblings arrive
+/// after the deep leaf so the tracker must propagate non-last-child demotions bottom-up.
+fn build_branching_outside_counterexample_b(
+  dfs_sibling_late: bool,
+) -> (Vec<u8>, MultiBaseOutside, Vec<crate::object_name::ObjectId>) {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+
+  let format = ObjectFormat::Sha1;
+  let b0 = vec![b'0'; 100_000];
+  let b1 = vec![b'1'; 800_000];
+  let b0_id = name_of(format, Kind::Blob, &b0).unwrap();
+  let b1_id = name_of(format, Kind::Blob, &b1).unwrap();
+
+  // Tree under B0: n0(root child) -> [n1, n2], n1 -> [n3, n4], n3 -> [n5]; each 400_000 B.
+  let n0 = expected_stamped_copy_target(&b0, 400_000, b'a');
+  let n1 = expected_stamped_copy_target(&n0, 400_000, b'b');
+  let n2 = expected_stamped_copy_target(&n0, 400_000, b'c');
+  let n3 = expected_stamped_copy_target(&n1, 400_000, b'd');
+  let n4 = expected_stamped_copy_target(&n1, 400_000, b'e');
+  let n5 = expected_stamped_copy_target(&n3, 400_000, b'f');
+  let t1 = expected_stamped_copy_target(&b1, 100_000, b'g');
+
+  let d0 = build_stamped_copy_delta(b0.len(), n0.len(), b'a');
+  let d1 = build_stamped_copy_delta(n0.len(), n1.len(), b'b');
+  let d2 = build_stamped_copy_delta(n0.len(), n2.len(), b'c');
+  let d3 = build_stamped_copy_delta(n1.len(), n3.len(), b'd');
+  let d4 = build_stamped_copy_delta(n1.len(), n4.len(), b'e');
+  let d5 = build_stamped_copy_delta(n3.len(), n5.len(), b'f');
+  let dt1 = build_stamped_copy_delta(b1.len(), t1.len(), b'g');
+
+  // Order entries either BFS [n0, n1, n2, n3, n4, n5, t1] or late-sibling DFS [n0, n1, n3, n5, n4, n2, t1].
+  let order: [(usize, Option<usize>, &[u8], &[u8]); 6] = if dfs_sibling_late {
+    [
+      (0, None, &d0, &n0),
+      (1, Some(0), &d1, &n1),
+      (3, Some(1), &d3, &n3),
+      (5, Some(3), &d5, &n5),
+      (4, Some(1), &d4, &n4),
+      (2, Some(0), &d2, &n2),
+    ]
+  } else {
+    [
+      (0, None, &d0, &n0),
+      (1, Some(0), &d1, &n1),
+      (2, Some(0), &d2, &n2),
+      (3, Some(1), &d3, &n3),
+      (4, Some(1), &d4, &n4),
+      (5, Some(3), &d5, &n5),
+    ]
+  };
+  let mut pack = Vec::new();
+  let mut expected_ids = Vec::new();
+  let mut offsets = [0u64; 6];
+  {
+    let mut w = crate::pack::Writer::new(format, 7, &mut pack);
+    let mut off = PACK_HEADER_LEN;
+    for (node_id, parent_node, delta, target) in order {
+      let repr = match parent_node {
+        None => Representation::RefDelta { base: b0_id },
+        Some(p) => Representation::OfsDelta { base: offsets[p] },
+      };
+      let (entry_off, next) = write_pack_entry(
+        &mut w,
+        off,
+        Header {
+          representation: repr,
+          size: crate::to_u64(delta.len()),
+        },
+        delta,
+      );
+      offsets[node_id] = entry_off;
+      off = next;
+      expected_ids.push(name_of(format, Kind::Blob, target).unwrap());
+    }
+    let _ = write_pack_entry(
+      &mut w,
+      off,
+      Header {
+        representation: Representation::RefDelta { base: b1_id },
+        size: crate::to_u64(dt1.len()),
+      },
+      &dt1,
+    );
+    expected_ids.push(name_of(format, Kind::Blob, &t1).unwrap());
+    w.finish().unwrap();
+  }
+  let outside = MultiBaseOutside {
+    bases: vec![(b0_id, b0), (b1_id, b1)],
+  };
+  (pack, outside, expected_ids)
+}
+
+/// R3 Blocker 3 red-first regression: `OutsideForest` wave budgeting must account for exact
+/// structural/stack admission and multi-level branching DFS peaks matching
+/// `VerifiedDeltaTree::min_worker_admission` 1:1 while preserving single-large-base progress.
+#[test]
+fn w12_b1_r3_extract_outside_exact_structural_and_branching_dfs_wave_budget() {
+  use crate::entry::{Header, PACK_HEADER_LEN, Representation};
+  use crate::object_name::{Kind, ObjectFormat, name_of};
+
+  let format = ObjectFormat::Sha1;
+
+  // Counterexample (A): flat 2-base structural boundary (budget = 2_000_000, B0/B1 = 500_000 -> 1_000_000).
+  let b0 = vec![b'A'; 500_000];
+  let b1 = vec![b'B'; 500_000];
+  let b0_id = name_of(format, Kind::Blob, &b0).unwrap();
+  let b1_id = name_of(format, Kind::Blob, &b1).unwrap();
+  let t0 = expected_stamped_copy_target(&b0, 1_000_000, b'x');
+  let t1 = expected_stamped_copy_target(&b1, 1_000_000, b'y');
+  let d0 = build_stamped_copy_delta(b0.len(), t0.len(), b'x');
+  let d1 = build_stamped_copy_delta(b1.len(), t1.len(), b'y');
+  let mut pack_a = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(format, 2, &mut pack_a);
+    let (_, next) = write_pack_entry(
+      &mut w,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::RefDelta { base: b0_id },
+        size: crate::to_u64(d0.len()),
+      },
+      &d0,
+    );
+    let _ = write_pack_entry(
+      &mut w,
+      next,
+      Header {
+        representation: Representation::RefDelta { base: b1_id },
+        size: crate::to_u64(d1.len()),
+      },
+      &d1,
+    );
+    w.finish().unwrap();
+  }
+  let outside_a = MultiBaseOutside {
+    bases: vec![(b0_id, b0), (b1_id, b1)],
+  };
+  let (waves_a, ids_a) = drive_outside_waves_exact(&pack_a, &outside_a, 2_000_000);
+  assert_eq!(
+    waves_a,
+    vec![1, 1],
+    "(A) structural boundary must split B0 and B1 across 2 waves, got {waves_a:?}"
+  );
+  assert_eq!(
+    ids_a,
+    vec![
+      name_of(format, Kind::Blob, &t0).unwrap(),
+      name_of(format, Kind::Blob, &t1).unwrap(),
+    ]
+  );
+
+  // Counterexample (B): branching depth-3 OFS_DELTA subtree (both BFS and late-sibling DFS orders).
+  for dfs_sibling_late in [false, true] {
+    let (pack_b, outside_b, expected_b) =
+      build_branching_outside_counterexample_b(dfs_sibling_late);
+    let (waves_b, ids_b) = drive_outside_waves_exact(&pack_b, &outside_b, 2_000_000);
+    assert_eq!(
+      waves_b,
+      vec![1, 1],
+      "(B, late_sibling={dfs_sibling_late}) wave 1 must take only B0 so 1.6 MB DFS peak fits, got {waves_b:?}"
+    );
+    assert_eq!(ids_b, expected_b);
+  }
+
+  // (C) Single-large-base progress: 2.5 MiB base + 1 MiB target under 4 MiB budget -> 1 wave.
+  let big_base = vec![b'L'; 2_621_440];
+  let big_base_id = name_of(format, Kind::Blob, &big_base).unwrap();
+  let big_target = expected_stamped_copy_target(&big_base, 1_048_576, b'Z');
+  let big_delta = build_stamped_copy_delta(big_base.len(), big_target.len(), b'Z');
+  let mut pack_c = Vec::new();
+  {
+    let mut w = crate::pack::Writer::new(format, 1, &mut pack_c);
+    let _ = write_pack_entry(
+      &mut w,
+      PACK_HEADER_LEN,
+      Header {
+        representation: Representation::RefDelta { base: big_base_id },
+        size: crate::to_u64(big_delta.len()),
+      },
+      &big_delta,
+    );
+    w.finish().unwrap();
+  }
+  let outside_c = MultiBaseOutside {
+    bases: vec![(big_base_id, big_base)],
+  };
+  let (waves_c, ids_c) = drive_outside_waves_exact(&pack_c, &outside_c, 4 * 1024 * 1024);
+  assert_eq!(
+    waves_c,
+    vec![1],
+    "(C) single large base must progress in 1 wave"
+  );
+  assert_eq!(
+    ids_c,
+    vec![name_of(format, Kind::Blob, &big_target).unwrap()]
+  );
+}

@@ -323,6 +323,23 @@ pub struct VerifiedDeltaTree {
 }
 
 impl VerifiedDeltaTree {
+  /// Exact worker `Admission` bytes required for a delta tree with `node_count` nodes,
+  /// `peak_buffers` active ancestor-plus-target bytes, `peak_frames` DFS stack frames, and
+  /// `root_charge` bytes (`0` for `Raw` roots already held by Shard 0).
+  pub(crate) fn worker_admission_for_shape(
+    node_count: usize,
+    peak_buffers: u64,
+    peak_frames: usize,
+    root_charge: u64,
+  ) -> u64 {
+    let structural = delta_tree_structural_bytes(node_count);
+    let stack_bytes = crate::to_u64(peak_frames)
+      .saturating_mul(crate::to_u64(core::mem::size_of::<DeltaDfsFrame>()));
+    structural
+      .saturating_add(stack_bytes)
+      .saturating_add(peak_buffers.max(root_charge))
+  }
+
   /// Exact minimum `worker_admission` bytes required by [`verify_delta_tree`] to reconstruct and
   /// verify `nodes` from `root_bytes` without spurious `PastAdmission`: sums structural
   /// allocations (`VerifiedDeltaItem`, `DeltaChildLinks`, peak `DeltaDfsFrame` stack) plus the
@@ -332,18 +349,27 @@ impl VerifiedDeltaTree {
     nodes: &[unpack::DeltaNode],
     root_bytes: &unpack::DeltaTreeRootBytes,
   ) -> u64 {
-    let root_charge = match root_bytes {
-      unpack::DeltaTreeRootBytes::Raw(_) => 0,
-      unpack::DeltaTreeRootBytes::Compressed { size, .. } => crate::to_u64(*size),
-    };
-    let structural = delta_tree_structural_bytes(nodes.len());
-    let (peak_buffers, peak_frames) = delta_tree_peak_dfs(nodes, root_charge);
-    let stack_bytes = crate::to_u64(peak_frames)
-      .saturating_mul(crate::to_u64(core::mem::size_of::<DeltaDfsFrame>()));
-    structural
-      .saturating_add(stack_bytes)
-      .saturating_add(peak_buffers.max(root_charge))
+    delta_tree_requirements(nodes, root_bytes).0
   }
+}
+
+/// Computes `(min_worker_admission, peak_dfs_frames)` for `nodes` and `root_bytes` in one O(N) pass.
+fn delta_tree_requirements(
+  nodes: &[unpack::DeltaNode],
+  root_bytes: &unpack::DeltaTreeRootBytes,
+) -> (u64, usize) {
+  let root_charge = match root_bytes {
+    unpack::DeltaTreeRootBytes::Raw(_) => 0,
+    unpack::DeltaTreeRootBytes::Compressed { size, .. } => crate::to_u64(*size),
+  };
+  let (peak_buffers, peak_frames) = delta_tree_peak_dfs(nodes, root_charge);
+  let min_need = VerifiedDeltaTree::worker_admission_for_shape(
+    nodes.len(),
+    peak_buffers,
+    peak_frames,
+    root_charge,
+  );
+  (min_need, peak_frames)
 }
 
 /// Structural worker-admission bytes for `node_count` items and CSR child links.
@@ -496,26 +522,23 @@ struct RetainBudget {
   cap: u64,
 }
 
-/// Pushes one active DFS frame onto `stack`, charging any newly grown capacity fallibly against
-/// `admission` and releasing `frame.base_hold` on refusal (zero uncharged growth or OOM panics).
+/// Pushes one active DFS frame onto `stack`, charging exact single-frame growth fallibly if a
+/// malformed synthetic delta tree ever exceeds pre-reserved `peak_frames` and releasing
+/// `frame.base_hold` on refusal (zero geometric over-charging, zero OOM panics).
 fn try_push_dfs_frame(
   stack: &mut Vec<DeltaDfsFrame>,
   frame: DeltaDfsFrame,
   admission: &mut Admission,
 ) -> Result<(), unpack::Refusal> {
   if stack.len() == stack.capacity() {
-    let frame_bytes = crate::to_u64(core::mem::size_of::<DeltaDfsFrame>()).max(1);
-    let affordable =
-      usize::try_from(admission.left().checked_div(frame_bytes).unwrap_or(0)).unwrap_or(usize::MAX);
-    let grow = stack.capacity().max(1).min(affordable).max(1);
-    if let Err(past) = admission.charge_items::<DeltaDfsFrame>(grow) {
+    if let Err(past) = admission.charge_items::<DeltaDfsFrame>(1) {
       admission.release(frame.base_hold);
       return Err(unpack::Refusal::PastAdmission(past));
     }
-    if stack.try_reserve_exact(grow).is_err() {
+    if stack.try_reserve_exact(1).is_err() {
       admission.release(frame.base_hold);
       return Err(unpack::Refusal::AllocationRefused {
-        bytes: frame_bytes.saturating_mul(crate::to_u64(grow)),
+        bytes: crate::to_u64(core::mem::size_of::<DeltaDfsFrame>()),
       });
     }
   }
@@ -530,13 +553,15 @@ fn try_push_dfs_frame(
 /// Linear chains hold at most 1 active ancestor buffer at a time (dropping parent bytes and
 /// releasing their hold immediately before descending into the last child); `Kind::Blob` payloads
 /// are dropped on the worker thread right after SHA-1DC + BLAKE3 hashing while non-`Blob` payloads
-/// are retained only up to `worker_admission / DELTA_RETAIN_DIVISOR` (preserving exact
-/// `content_len` even when cache bytes are dropped).
+/// are retained only out of surplus headroom above `min_worker_admission`, capped at
+/// `worker_admission / DELTA_RETAIN_DIVISOR` (preserving exact `content_len` even when cache bytes
+/// are dropped).
 pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
   let mut admission = Admission::new(task.worker_admission);
   let mut dedup = LocalTargetDedup::new(task.format, task.room);
   let root_at = task.root_offset.unwrap_or(0);
   let err_at = task.nodes.first().map_or(root_at, |n| n.offset);
+  let (min_need, peak_frames) = delta_tree_requirements(&task.nodes, &task.root_bytes);
   let PreparedDeltaWorker {
     links,
     mut items,
@@ -545,6 +570,7 @@ pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
     &task.nodes,
     task.root_bytes,
     (task.root_id, task.root_depth, task.root_offset, root_at),
+    peak_frames,
     &mut admission,
   ) {
     Ok(ready) => ready,
@@ -558,12 +584,16 @@ pub fn verify_delta_tree(task: unpack::DeltaTreeTask) -> VerifiedDeltaTree {
     }
   };
   let mut first_error: Option<(u64, unpack::Refusal)> = None;
-  let mut retain = RetainBudget {
-    retained: 0,
-    cap: task
+  let surplus = task.worker_admission.saturating_sub(min_need);
+  let retain_cap = surplus.min(
+    task
       .worker_admission
       .checked_div(DELTA_RETAIN_DIVISOR)
       .unwrap_or(0),
+  );
+  let mut retain = RetainBudget {
+    retained: 0,
+    cap: retain_cap,
   };
   let ctx = DeltaWorkerCtx {
     format: task.format,
@@ -636,12 +666,13 @@ struct PreparedDeltaWorker {
   stack: Vec<DeltaDfsFrame>,
 }
 
-/// Charges and reserves CSR child links, output item buffer, root bytes, and initial DFS stack
-/// frame before running DFS.
+/// Charges and reserves CSR child links, output item buffer, exact `peak_frames` DFS stack
+/// capacity, root bytes, and initial DFS stack frame before running DFS.
 fn prepare_delta_worker(
   nodes: &[unpack::DeltaNode],
   root_bytes: unpack::DeltaTreeRootBytes,
   (root_id, root_depth, root_offset, root_at): (ObjectId, u64, Option<u64>, u64),
+  peak_frames: usize,
   admission: &mut Admission,
 ) -> Result<PreparedDeltaWorker, unpack::Refusal> {
   admission
@@ -650,8 +681,12 @@ fn prepare_delta_worker(
   let mut items = Vec::new();
   reserve_worker_vec(&mut items, nodes.len())?;
   let links = DeltaChildLinks::try_build(nodes, admission)?;
-  let (root_bytes, root_hold) = materialize_delta_root(root_bytes, root_at, admission)?;
+  admission
+    .charge_items::<DeltaDfsFrame>(peak_frames)
+    .map_err(unpack::Refusal::PastAdmission)?;
   let mut stack = Vec::new();
+  reserve_worker_vec(&mut stack, peak_frames)?;
+  let (root_bytes, root_hold) = materialize_delta_root(root_bytes, root_at, admission)?;
   try_push_dfs_frame(
     &mut stack,
     DeltaDfsFrame {
