@@ -351,6 +351,16 @@ impl VerifiedDeltaTree {
   ) -> u64 {
     delta_tree_requirements(nodes, root_bytes).0
   }
+
+  /// Exact minimum `worker_admission` bytes required by [`verify_delta_tree`] for `nodes` when
+  /// the worker must inflate a compressed root of `root_charge` uncompressed bytes (`0` for
+  /// `Raw` roots already held by Shard 0), without copying compressed bytes first.
+  pub fn min_worker_admission_for_root_charge(
+    nodes: &[unpack::DeltaNode],
+    root_charge: u64,
+  ) -> u64 {
+    delta_tree_requirements_for_root_charge(nodes, root_charge).0
+  }
 }
 
 /// Computes `(min_worker_admission, peak_dfs_frames)` for `nodes` and `root_bytes` in one O(N) pass.
@@ -362,6 +372,14 @@ fn delta_tree_requirements(
     unpack::DeltaTreeRootBytes::Raw(_) => 0,
     unpack::DeltaTreeRootBytes::Compressed { size, .. } => crate::to_u64(*size),
   };
+  delta_tree_requirements_for_root_charge(nodes, root_charge)
+}
+
+/// Computes `(min_worker_admission, peak_dfs_frames)` for `nodes` and explicit `root_charge`.
+fn delta_tree_requirements_for_root_charge(
+  nodes: &[unpack::DeltaNode],
+  root_charge: u64,
+) -> (u64, usize) {
   let (peak_buffers, peak_frames) = delta_tree_peak_dfs(nodes, root_charge);
   let min_need = VerifiedDeltaTree::worker_admission_for_shape(
     nodes.len(),

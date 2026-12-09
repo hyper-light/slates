@@ -532,6 +532,11 @@ fn build_verify_worker_future(
   })
 }
 
+/// Whether `meta` names at least one remote worker shard distinct from `meta.origin`.
+pub(super) fn has_remote_shard(meta: &DispatchMeta) -> bool {
+  meta.shards.iter().any(|&shard| shard != meta.origin)
+}
+
 /// Deduplicated remote worker shards (`!= origin`) in deterministic order.
 fn remote_verify_shards(origin: u16, shards: &[u16]) -> Vec<u16> {
   let mut remote = Vec::with_capacity(shards.len());
@@ -730,6 +735,9 @@ pub(super) struct GitVerifyPool {
   bulk_offloaded: u64,
   bulk_preferred: Option<usize>,
   initialized: bool,
+  /// Sticky non-vacuity marker set once [`Self::ensure_workers`] runs and preserved across
+  /// [`Self::shutdown`] so tests can verify a push never spawned workers even after teardown.
+  ever_initialized: bool,
   aborted: bool,
   batches: VecDeque<QueuedBatch>,
   pending_tasks: VecDeque<GitVerifyTask>,
@@ -744,6 +752,12 @@ impl GitVerifyPool {
     self.initialized
   }
 
+  /// Whether [`Self::ensure_workers`] ever initialized this pool (preserved across [`Self::shutdown`]).
+  #[cfg(test)]
+  pub(super) fn ever_initialized(&self) -> bool {
+    self.ever_initialized
+  }
+
   /// Lazily spawns one persistent worker per remote shard and prepares parked [`crate::bulk_pool`]
   /// helper dispatch using `meta`.
   pub(super) fn ensure_workers(&mut self, meta: &DispatchMeta) {
@@ -751,6 +765,7 @@ impl GitVerifyPool {
       return;
     }
     self.initialized = true;
+    self.ever_initialized = true;
     self.quantum_ns = meta.quantum_ns;
     self.quantum_slice_bytes = meta.quantum_slice_bytes.max(1);
     self.init_bulk_channel();
@@ -911,6 +926,16 @@ impl GitVerifyPool {
       .is_some_and(|batch| batch.remaining == 0 && batch.local_tasks.is_empty())
   }
 
+  /// Whether a local batch represents the 1-shard R8 degenerate (no live remote worker shards,
+  /// checked without initializing workers when `LaunchMode::Local` skipped [`Self::ensure_workers`]).
+  fn is_single_shard(&self, meta: &DispatchMeta) -> bool {
+    if self.initialized {
+      !self.has_remote_workers()
+    } else {
+      !has_remote_shard(meta)
+    }
+  }
+
   /// Enqueues `raw` as one pack-order batch, slicing LPT-heaviest first onto parked `BulkPool`
   /// helpers and persistent remote shards (or retaining locally on 1-shard R8 /
   /// `LaunchMode::Local`). Returns `Ok(concurrent)` indicating whether a prior batch was already
@@ -922,9 +947,11 @@ impl GitVerifyPool {
     raw: Vec<Unverified>,
     batch_bytes: u64,
   ) -> Result<bool, ()> {
-    self.ensure_workers(meta);
     if raw.is_empty() {
       return Ok(false);
+    }
+    if mode != LaunchMode::Local {
+      self.ensure_workers(meta);
     }
     let use_parallel = mode != LaunchMode::Local && self.has_parallel_workers();
     let seq = self.next_seq;
@@ -939,7 +966,7 @@ impl GitVerifyPool {
         len,
         Vec::new(),
         local_tasks,
-        !self.has_remote_workers(),
+        self.is_single_shard(meta),
         (batch_bytes, meta.window_budget, meta.quantum_ns),
       ));
       return Ok(false);
@@ -1468,6 +1495,14 @@ enum InflateIn {
   Eof,
 }
 
+/// One-shot handoff transferring a [`RawPackReader`] and partial [`RawBatch`] into a newly spawned
+/// [`DedicatedInflateRunner`] strictly after `DedicatedWorker::spawn` succeeds so cancellation or
+/// spawn refusal leaves `InlineInflateState` untouched (cancellation safety).
+struct InflateRunnerInit {
+  reader: Box<RawPackReader>,
+  batch: RawBatch,
+}
+
 /// Observable raw-pack event produced by [`RawInflatePump`].
 pub(super) enum InflateEvent {
   Batch(RawBatch),
@@ -1526,12 +1561,15 @@ fn derive_inflate_pump_layout(window_budget: u64, batch_cap: u64) -> InflatePump
   }
 }
 
-/// Pull-driven inline raw packfile reader state used when no dedicated helper is reserved (R8).
+/// Pull-driven inline raw packfile reader state used for small packs before promotion or when no
+/// dedicated helper is reserved (R8).
 struct InlineInflateState {
   reader: Box<RawPackReader>,
   batch: RawBatch,
   batch_cap: u64,
-  in_byte_budget: u64,
+  layout: InflatePumpLayout,
+  bytes_fed: u64,
+  emitted_batch: bool,
   pending_in: VecDeque<Vec<u8>>,
   pending_offset: usize,
   pending_bytes: u64,
@@ -1542,7 +1580,8 @@ struct InlineInflateState {
 
 impl InlineInflateState {
   fn can_accept(&self, len: u64) -> bool {
-    self.pending_in.is_empty() || self.pending_bytes.saturating_add(len) <= self.in_byte_budget
+    self.pending_in.is_empty()
+      || self.pending_bytes.saturating_add(len) <= self.layout.in_byte_budget
   }
 
   fn push_chunk(&mut self, bytes: &[u8]) -> bool {
@@ -1552,6 +1591,7 @@ impl InlineInflateState {
     }
     self.pending_in.push_back(bytes.to_vec());
     self.pending_bytes = self.pending_bytes.saturating_add(len);
+    self.bytes_fed = self.bytes_fed.saturating_add(len);
     true
   }
 
@@ -1605,12 +1645,23 @@ impl InlineInflateState {
   fn handle_step_status(&mut self, status: RawStatus) -> Option<InflateEvent> {
     match status {
       RawStatus::NeedMore => None,
-      RawStatus::BatchFull => Some(InflateEvent::Batch(core::mem::take(&mut self.batch))),
+      RawStatus::BatchFull => {
+        self.emitted_batch = true;
+        Some(InflateEvent::Batch(core::mem::take(&mut self.batch)))
+      }
       RawStatus::Done { checksum, at } => {
         self.clear_pending_input();
         Some(self.finish_with_terminal(InflateEvent::Done { checksum, at }))
       }
     }
+  }
+
+  fn can_promote(&self, promote_bytes: u64) -> bool {
+    !self.saw_terminal
+      && !self.eof_requested
+      && self.pending_in.is_empty()
+      && self.deferred_terminal.is_none()
+      && (self.bytes_fed >= promote_bytes || self.emitted_batch)
   }
 
   fn clear_pending_input(&mut self) {
@@ -1692,6 +1743,83 @@ impl RawInflatePump {
     )
   }
 
+  /// Starts an inline pull-driven [`RawInflatePump`] without waking a dedicated `BulkPool` helper
+  /// (promoted lazily via [`Self::try_promote_dedicated`] once streaming input crosses the derived
+  /// threshold so tiny incremental pushes pay zero thread-wakeup or channel overhead; R3, R8).
+  pub(super) fn start_inline(
+    format: ObjectFormat,
+    admission_limit: u64,
+    compressed_budget: u64,
+    window_budget: u64,
+    batch_cap: u64,
+  ) -> Self {
+    let batch_cap = batch_cap.max(1);
+    let layout = derive_inflate_pump_layout(window_budget, batch_cap);
+    Self::new_inline(
+      format,
+      admission_limit,
+      compressed_budget,
+      layout,
+      batch_cap,
+    )
+  }
+
+  /// Lazily promotes an inline [`RawInflatePump`] onto a dedicated parked `BulkPool` helper once
+  /// `bytes_fed >= promote_bytes` or a full batch has been emitted, preserving the exact
+  /// [`RawPackReader`] and partial [`RawBatch`] losslessly even on cancellation or spawn refusal.
+  pub(super) async fn try_promote_dedicated(&mut self, promote_bytes: u64) -> bool {
+    let (layout, batch_cap) = match &self.0 {
+      RawInflatePumpInner::Inline(inline) if inline.can_promote(promote_bytes) => {
+        (inline.layout, inline.batch_cap)
+      }
+      _ => return false,
+    };
+    let Some(worker) = crate::bulk_pool::try_reserve_dedicated() else {
+      return false;
+    };
+    let Some((init_tx, dedicated)) = prepare_dedicated_pump(worker, batch_cap, layout).await else {
+      return false;
+    };
+    let placeholder = RawInflatePumpInner::Inline(InlineInflateState {
+      reader: Box::new(RawPackReader::new(ObjectFormat::Sha1, 0, 0)),
+      batch: RawBatch::default(),
+      batch_cap: 1,
+      layout,
+      bytes_fed: 0,
+      emitted_batch: false,
+      pending_in: VecDeque::new(),
+      pending_offset: 0,
+      pending_bytes: 0,
+      eof_requested: false,
+      deferred_terminal: None,
+      saw_terminal: true,
+    });
+    let old = core::mem::replace(&mut self.0, placeholder);
+    let RawInflatePumpInner::Inline(inline) = old else {
+      self.0 = old;
+      return false;
+    };
+    let init = InflateRunnerInit {
+      reader: inline.reader,
+      batch: inline.batch,
+    };
+    match init_tx.try_send(init) {
+      Ok(()) => {
+        self.0 = dedicated;
+        true
+      }
+      Err(err) => {
+        let returned = unpack_send_error(err);
+        self.0 = RawInflatePumpInner::Inline(InlineInflateState {
+          reader: returned.reader,
+          batch: returned.batch,
+          ..inline
+        });
+        false
+      }
+    }
+  }
+
   /// Constructs a pull-driven inline [`RawInflatePump`] directly (R8 fallback and unit tests).
   fn new_inline(
     format: ObjectFormat,
@@ -1708,7 +1836,9 @@ impl RawInflatePump {
       )),
       batch: RawBatch::default(),
       batch_cap: batch_cap.min(layout.out_byte_budget).max(1),
-      in_byte_budget: layout.in_byte_budget,
+      layout,
+      bytes_fed: 0,
+      emitted_batch: false,
       pending_in: VecDeque::new(),
       pending_offset: 0,
       pending_bytes: 0,
@@ -1716,6 +1846,11 @@ impl RawInflatePump {
       deferred_terminal: None,
       saw_terminal: false,
     }))
+  }
+
+  /// Whether this pump is currently running inline (and eligible for lazy promotion).
+  pub(super) fn is_inline(&self) -> bool {
+    matches!(self.0, RawInflatePumpInner::Inline(_))
   }
 
   /// Whether this pump has already received a terminal `Done` or `Failed` event.
@@ -2075,27 +2210,35 @@ fn finish_closed_pump(saw_terminal: bool, aborted: &mut bool) -> PumpWait {
   }
 }
 
-/// Allocates bounded channels and spawns [`DedicatedInflateRunner`] on `worker`.
-async fn try_start_dedicated_pump(
+/// Allocates bounded channels and spawns a dedicated helper awaiting one [`InflateRunnerInit`]
+/// handoff so both immediate starts and lazy inline promotions share one cancellation-safe path.
+async fn prepare_dedicated_pump(
   worker: crate::bulk_pool::DedicatedWorker,
-  (format, admission_limit, compressed_budget, batch_cap): (ObjectFormat, u64, u64, u64),
+  batch_cap: u64,
   layout: InflatePumpLayout,
-) -> Option<RawInflatePump> {
+) -> Option<(
+  slates_rt::sync::Sender<InflateRunnerInit>,
+  RawInflatePumpInner,
+)> {
   let out_cap = layout.out_slots.saturating_add(1);
   let ack_cap = layout.in_slots.saturating_add(1);
   // Shape: `1` active batch held by Shard 0 + `out_cap` buffered in `out_rx` + `1` newly pushed
   // by `send_batch` = `out_cap + INFLATE_CREDIT_EXTRA_SLOTS` (`out_slots + 3`).
   let credit_cap = out_cap.saturating_add(INFLATE_CREDIT_EXTRA_SLOTS);
   let clamped_batch_cap = batch_cap.min(layout.out_byte_budget).max(1);
+  let (init_tx, mut init_rx) = slates_rt::sync::channel_with::<InflateRunnerInit>(1, 1).ok()?;
   let (in_tx, in_rx) = slates_rt::sync::channel_with::<InflateIn>(layout.in_slots, 1).ok()?;
   let (out_tx, out_rx) = slates_rt::sync::channel_with::<InflateEvent>(out_cap, 1).ok()?;
   let (ack_tx, ack_rx) = slates_rt::sync::channel_with::<u64>(ack_cap, 1).ok()?;
   let (credit_tx, credit_rx) = slates_rt::sync::channel_with::<u64>(credit_cap, 1).ok()?;
   let handle = worker
     .spawn(move || {
+      let Ok(init) = init_rx.blocking_recv() else {
+        return;
+      };
       let mut runner = DedicatedInflateRunner {
-        reader: RawPackReader::new(format, admission_limit, compressed_budget),
-        batch: RawBatch::default(),
+        reader: *init.reader,
+        batch: init.batch,
         batch_cap: clamped_batch_cap,
         out_byte_budget: layout.out_byte_budget,
         inflight_out_bytes: 0,
@@ -2106,20 +2249,42 @@ async fn try_start_dedicated_pump(
     })
     .await
     .ok()?;
-  Some(RawInflatePump(RawInflatePumpInner::Dedicated {
-    in_tx: Some(in_tx),
-    out_rx: Some(out_rx),
-    ack_rx: Some(ack_rx),
-    credit_tx,
-    pending_credit_bytes: 0,
-    _handle: Some(handle),
-    in_slots: layout.in_slots,
-    in_byte_budget: layout.in_byte_budget,
-    in_flight_chunks: 0,
-    in_flight_in_bytes: 0,
-    saw_terminal: false,
-    aborted: false,
-  }))
+  Some((
+    init_tx,
+    RawInflatePumpInner::Dedicated {
+      in_tx: Some(in_tx),
+      out_rx: Some(out_rx),
+      ack_rx: Some(ack_rx),
+      credit_tx,
+      pending_credit_bytes: 0,
+      _handle: Some(handle),
+      in_slots: layout.in_slots,
+      in_byte_budget: layout.in_byte_budget,
+      in_flight_chunks: 0,
+      in_flight_in_bytes: 0,
+      saw_terminal: false,
+      aborted: false,
+    },
+  ))
+}
+
+/// Allocates bounded channels and spawns [`DedicatedInflateRunner`] on `worker`.
+async fn try_start_dedicated_pump(
+  worker: crate::bulk_pool::DedicatedWorker,
+  (format, admission_limit, compressed_budget, batch_cap): (ObjectFormat, u64, u64, u64),
+  layout: InflatePumpLayout,
+) -> Option<RawInflatePump> {
+  let (init_tx, dedicated) = prepare_dedicated_pump(worker, batch_cap, layout).await?;
+  let init = InflateRunnerInit {
+    reader: Box::new(RawPackReader::new(
+      format,
+      admission_limit,
+      compressed_budget,
+    )),
+    batch: RawBatch::default(),
+  };
+  init_tx.try_send(init).ok()?;
+  Some(RawInflatePump(dedicated))
 }
 
 /// Parked dedicated OS-thread raw packfile inflate runner with explicit output byte-credit
@@ -2518,6 +2683,9 @@ pub(super) struct DeltaForestPool {
   bulk_offloaded: u64,
   bulk_preferred: Option<usize>,
   initialized: bool,
+  /// Sticky non-vacuity marker set once [`Self::ensure_workers`] runs and preserved across
+  /// [`Self::shutdown`] so tests can verify a push never spawned delta workers even after teardown.
+  ever_initialized: bool,
   aborted: bool,
   quantum_ns: u64,
   pending: VecDeque<(usize, DeltaTreeTask)>,
@@ -2526,6 +2694,17 @@ pub(super) struct DeltaForestPool {
 }
 
 impl DeltaForestPool {
+  /// Whether [`Self::ensure_workers`] has already initialized this pool.
+  pub(super) fn is_initialized(&self) -> bool {
+    self.initialized
+  }
+
+  /// Whether [`Self::ensure_workers`] ever initialized this pool (preserved across [`Self::shutdown`]).
+  #[cfg(test)]
+  pub(super) fn ever_initialized(&self) -> bool {
+    self.ever_initialized
+  }
+
   /// Lazily initializes `BulkPool` + remote-shard delta workers for this push and returns the
   /// active parallel worker slot count (`>= 1` including owner-shard fallback).
   pub(super) fn ensure_ready(&mut self, meta: &DispatchMeta) -> usize {
@@ -2539,6 +2718,7 @@ impl DeltaForestPool {
       return;
     }
     self.initialized = true;
+    self.ever_initialized = true;
     self.quantum_ns = meta.quantum_ns;
     let bulk_slots = crate::bulk_pool::batch_worker_slots();
     if bulk_slots > 0
@@ -2948,6 +3128,7 @@ impl GitVerifyPool {
       bulk_offloaded: 0,
       bulk_preferred: None,
       initialized: true,
+      ever_initialized: true,
       aborted: false,
       batches: VecDeque::new(),
       pending_tasks: VecDeque::new(),
@@ -3010,8 +3191,9 @@ mod w12_b1_tests {
 
   use crate::git_push::tests::{git_repository_on as make_repo, owner};
   use crate::git_push::{
-    Answering, PUSH_BULK_POOL_MAX_WORKERS, PUSH_BULK_POOL_TASKS, PUSH_DEDICATED_INFLATE_USED,
-    PUSH_PARALLEL_DELTA_OBJECTS, PUSH_PARALLEL_DELTA_TREES, ReceivePack, Unpresented,
+    Answering, PUSH_BULK_POOL_MAX_WORKERS, PUSH_BULK_POOL_TASKS, PUSH_COMPRESSED_ROOT_HITS,
+    PUSH_DEDICATED_INFLATE_USED, PUSH_PARALLEL_DELTA_OBJECTS, PUSH_PARALLEL_DELTA_TREES,
+    PUSH_RAW_ROOT_FALLBACKS, ReceivePack, Unpresented,
   };
 
   /// Format: standard receive-pack capabilities matching git client pushes.
@@ -4487,10 +4669,21 @@ mod w12_b1_tests {
     let rec = rx
       .recv_timeout(std::time::Duration::from_secs(30))
       .expect("raw fallback recv");
+    let raw_fallbacks = crate::daemon::observe_first(&daemon, |state| {
+      state
+        .refusals
+        .get(PUSH_RAW_ROOT_FALLBACKS)
+        .copied()
+        .unwrap_or(0)
+    });
     daemon.stop();
     assert!(
       matches!(rec.outcomes[0], Outcome::Ok(_)),
-      "incompressible 300 KiB root + 1 MiB delta under 1.5 MiB admission must fall back to Raw and succeed, got: {rec:?}"
+      "incompressible 300 KiB root + 1 MiB delta under 1.8 MB admission must fall back to Raw and succeed, got: {rec:?}"
+    );
+    assert!(
+      raw_fallbacks >= 1,
+      "tight incompressible root must exercise Raw fallback non-vacuously (raw_fallbacks={raw_fallbacks})"
     );
   }
 
@@ -4528,19 +4721,9 @@ mod w12_b1_tests {
     }
   }
 
-  /// Checks (a) unpolled future drop, (b) cancel at `pace.maybe_yield().await`, and (c) unwind
-  /// under saturated `VERIFY_WORKER_BURST_CREDITS + REMOTE_ABORT_SLACK` for `RemoteVerifyWorkerGuard`.
-  fn assert_verify_worker_guard_aborts() {
-    use super::{
-      GitVerifyDone, GitVerifyTask, REMOTE_ABORT_SLACK, RemoteVerifyReply, RemoteVerifyWorkerGuard,
-      VERIFY_WORKER_BURST_CREDITS, build_verify_worker_future,
-    };
-    use std::task::{Context, Poll, Waker};
-
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-
-    // (a) Unpolled future drop with live sibling out_tx.
+  /// Checks (a) unpolled drop for `RemoteVerifyWorkerGuard`.
+  fn assert_verify_worker_guard_unpolled_drop() {
+    use super::{GitVerifyTask, RemoteVerifyReply, build_verify_worker_future};
     let (_in_tx, in_rx) = slates_rt::sync::channel::<GitVerifyTask>(4).unwrap();
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteVerifyReply>(4).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4549,8 +4732,15 @@ mod w12_b1_tests {
       out_rx.try_recv(),
       Ok(Some(RemoteVerifyReply::Aborted { worker_idx: 0 }))
     ));
+  }
 
-    // (b) Cancel at pace.maybe_yield().await after task 1 finishes and task 2 is popped.
+  /// Checks (b) cancel at `pace.maybe_yield().await` for `RemoteVerifyWorkerGuard`.
+  fn assert_verify_worker_guard_cancel() {
+    use super::{GitVerifyTask, RemoteVerifyReply, build_verify_worker_future};
+    use std::task::{Context, Poll, Waker};
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
     let (in_tx, in_rx) = slates_rt::sync::channel::<GitVerifyTask>(4).unwrap();
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteVerifyReply>(4).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4567,8 +4757,15 @@ mod w12_b1_tests {
       out_rx.try_recv(),
       Ok(Some(RemoteVerifyReply::Aborted { worker_idx: 0 }))
     ));
+  }
 
-    // (c) Unwind with Done ring filled to VERIFY_WORKER_BURST_CREDITS; +REMOTE_ABORT_SLACK fits Aborted.
+  /// Checks (c) unwind under saturated `VERIFY_WORKER_BURST_CREDITS + REMOTE_ABORT_SLACK`.
+  fn assert_verify_worker_guard_unwind() {
+    use super::{
+      GitVerifyDone, REMOTE_ABORT_SLACK, RemoteVerifyReply, RemoteVerifyWorkerGuard,
+      VERIFY_WORKER_BURST_CREDITS,
+    };
+
     let cap = VERIFY_WORKER_BURST_CREDITS + REMOTE_ABORT_SLACK;
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteVerifyReply>(cap).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4610,18 +4807,16 @@ mod w12_b1_tests {
   }
 
   /// Checks (a) unpolled future drop, (b) cancel at `pace.maybe_yield().await`, and (c) unwind
-  /// under saturated `DELTA_REMOTE_CREDITS + REMOTE_ABORT_SLACK` for `RemoteDeltaWorkerGuard`.
-  fn assert_delta_worker_guard_aborts() {
-    use super::{
-      DELTA_REMOTE_CREDITS, REMOTE_ABORT_SLACK, RemoteDeltaDone, RemoteDeltaReply, RemoteDeltaTask,
-      RemoteDeltaWorkerGuard, build_delta_worker_future,
-    };
-    use std::task::{Context, Poll, Waker};
+  /// under saturated `VERIFY_WORKER_BURST_CREDITS + REMOTE_ABORT_SLACK` for `RemoteVerifyWorkerGuard`.
+  fn assert_verify_worker_guard_aborts() {
+    assert_verify_worker_guard_unpolled_drop();
+    assert_verify_worker_guard_cancel();
+    assert_verify_worker_guard_unwind();
+  }
 
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-
-    // (a) Unpolled future drop with live sibling out_tx.
+  /// Checks (a) unpolled drop for `RemoteDeltaWorkerGuard`.
+  fn assert_delta_worker_guard_unpolled_drop() {
+    use super::{RemoteDeltaReply, RemoteDeltaTask, build_delta_worker_future};
     let (_in_tx, in_rx) = slates_rt::sync::channel::<RemoteDeltaTask>(4).unwrap();
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteDeltaReply>(4).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4630,8 +4825,15 @@ mod w12_b1_tests {
       out_rx.try_recv(),
       Ok(Some(RemoteDeltaReply::Aborted { worker_idx: 0 }))
     ));
+  }
 
-    // (b) Cancel at pace.maybe_yield().await after tree 0 finishes and tree 1 is popped.
+  /// Checks (b) cancel at `pace.maybe_yield().await` for `RemoteDeltaWorkerGuard`.
+  fn assert_delta_worker_guard_cancel() {
+    use super::{RemoteDeltaReply, RemoteDeltaTask, build_delta_worker_future};
+    use std::task::{Context, Poll, Waker};
+
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
     let (in_tx, in_rx) = slates_rt::sync::channel::<RemoteDeltaTask>(4).unwrap();
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteDeltaReply>(4).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4648,8 +4850,15 @@ mod w12_b1_tests {
       out_rx.try_recv(),
       Ok(Some(RemoteDeltaReply::Aborted { worker_idx: 0 }))
     ));
+  }
 
-    // (c) Unwind with Done ring filled to DELTA_REMOTE_CREDITS; +REMOTE_ABORT_SLACK fits Aborted.
+  /// Checks (c) unwind under saturated `DELTA_REMOTE_CREDITS + REMOTE_ABORT_SLACK`.
+  fn assert_delta_worker_guard_unwind() {
+    use super::{
+      DELTA_REMOTE_CREDITS, REMOTE_ABORT_SLACK, RemoteDeltaDone, RemoteDeltaReply,
+      RemoteDeltaWorkerGuard,
+    };
+
     let cap = DELTA_REMOTE_CREDITS + REMOTE_ABORT_SLACK;
     let (out_tx, mut out_rx) = slates_rt::sync::channel::<RemoteDeltaReply>(cap).unwrap();
     let _sibling_out_tx = out_tx.clone();
@@ -4688,6 +4897,14 @@ mod w12_b1_tests {
       out_rx.try_recv(),
       Ok(Some(RemoteDeltaReply::Aborted { worker_idx: 0 }))
     ));
+  }
+
+  /// Checks (a) unpolled future drop, (b) cancel at `pace.maybe_yield().await`, and (c) unwind
+  /// under saturated `DELTA_REMOTE_CREDITS + REMOTE_ABORT_SLACK` for `RemoteDeltaWorkerGuard`.
+  fn assert_delta_worker_guard_aborts() {
+    assert_delta_worker_guard_unpolled_drop();
+    assert_delta_worker_guard_cancel();
+    assert_delta_worker_guard_unwind();
   }
 
   /// Checks pool-level handling on BOTH `GitVerifyPool` and `DeltaForestPool`:
@@ -4945,5 +5162,443 @@ mod w12_b1_tests {
     daemon.stop();
     assert_eq!(total, 5120);
     assert!(saw_done);
+  }
+
+  /// Writes one pack entry using real DEFLATE compression (via `slates_git::pack::of_whole_placed`)
+  /// so compressible test blobs stay compact inside `WholeCompressedArena` just like real `git push`.
+  fn write_deflated_entry(
+    writer: &mut slates_git::pack::Writer<'_, Vec<u8>>,
+    offset: u64,
+    header: Header,
+    payload: &[u8],
+  ) -> (u64, u64) {
+    let (single_pack, _) =
+      slates_git::pack::of_whole_placed(ObjectFormat::Sha1, [(Kind::Blob, payload)].into_iter())
+        .unwrap();
+    let (_, entry_hdr_len) = entry::read(
+      &single_pack[12..],
+      12,
+      ObjectFormat::Sha1,
+      &mut slates_git::Admission::new(u64::MAX),
+    )
+    .unwrap()
+    .unwrap();
+    let deflated = &single_pack[12 + entry_hdr_len..single_pack.len() - 20];
+    let mut hdr = Vec::new();
+    entry::write(header, offset, &mut hdr).unwrap();
+    slates_git::out::Out::put(writer, &hdr);
+    slates_git::out::Out::put(writer, deflated);
+    let next = offset + u64::try_from(hdr.len()).unwrap() + u64::try_from(deflated.len()).unwrap();
+    (offset, next)
+  }
+
+  /// Builds a pack with `trees_count` independent compressible `Whole` blobs (each 64 KiB,
+  /// compressing to ~200 B in `WholeCompressedArena`) and `trees_count` `OFS_DELTA` children
+  /// (each reconstructing a 64 KiB blob so `min_worker_admission ~ 130 KiB >> arena.held_bytes()`).
+  fn build_many_compressible_ofs_trees_pack(trees_count: u32) -> (Vec<u8>, ObjectId) {
+    let format = ObjectFormat::Sha1;
+    let total = trees_count * 2 + 2;
+    let mut pack = Vec::new();
+    let commit_id;
+    {
+      let mut writer = slates_git::pack::Writer::new(format, total, &mut pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let mut tree_entries: Vec<(String, ObjectId)> = Vec::new();
+      let mut base_offsets = Vec::new();
+      let mut base_contents = Vec::new();
+      for idx in 0..trees_count {
+        let mut content = vec![b'A'.wrapping_add(u8::try_from(idx % 26).unwrap()); 64 * 1024];
+        let tag = format!("root-tree-{idx:04}!");
+        content[..tag.len()].copy_from_slice(tag.as_bytes());
+        let id = name_of(format, Kind::Blob, &content).unwrap();
+        let (off, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(Kind::Blob),
+            size: u64::try_from(content.len()).unwrap(),
+          },
+          &content,
+        );
+        next = after;
+        tree_entries.push((format!("base-{idx:03}.txt"), id));
+        base_offsets.push(off);
+        base_contents.push(content);
+      }
+      for idx in 0..usize::try_from(trees_count).unwrap() {
+        let patch = format!("ofs-child-{idx:04}!");
+        let mut child = base_contents[idx].clone();
+        child[..patch.len()].copy_from_slice(patch.as_bytes());
+        let id = name_of(format, Kind::Blob, &child).unwrap();
+        let delta = build_patch_delta(base_contents[idx].len(), patch.as_bytes());
+        let (_, after) = write_deflated_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::OfsDelta {
+              base: base_offsets[idx],
+            },
+            size: u64::try_from(delta.len()).unwrap(),
+          },
+          &delta,
+        );
+        next = after;
+        tree_entries.push((format!("ofs-{idx:03}.txt"), id));
+      }
+      tree_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+      let mut tree_bytes = Vec::new();
+      for (name, id) in &tree_entries {
+        tree_bytes.extend_from_slice(b"100644 ");
+        tree_bytes.extend_from_slice(name.as_bytes());
+        tree_bytes.push(0);
+        tree_bytes.extend_from_slice(id.as_bytes());
+      }
+      let tree_id = name_of(format, Kind::Tree, &tree_bytes).unwrap();
+      let (_, after) = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Tree),
+          size: u64::try_from(tree_bytes.len()).unwrap(),
+        },
+        &tree_bytes,
+      );
+      next = after;
+      let commit_bytes = format!(
+        "tree {tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\nmany ofs trees\n"
+      )
+      .into_bytes();
+      commit_id = name_of(format, Kind::Commit, &commit_bytes).unwrap();
+      let _ = write_deflated_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(commit_bytes.len()).unwrap(),
+        },
+        &commit_bytes,
+      );
+      writer.finish().unwrap();
+    }
+    (pack, commit_id)
+  }
+
+  /// R3 perf regression (red-first): when `wave_holds` hold most of `admission` across
+  /// `> active_limit` OFS_DELTA trees (`48 > 17`), `load_tree_root_charged` must account for
+  /// `wave_held_bytes`, drain active `wave_holds` if needed, and keep hitting
+  /// `WholeCompressedArena` for ALL 48 trees without discarding the arena or falling back to
+  /// Shard-0 `Raw`.
+  #[test]
+  fn w12_b1_r3_load_tree_root_drains_wave_holds_preserving_compressed_arena() {
+    let store = crate::test_store::TestStore::start("w12-b1-r3-wave-compressed");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo = make_repo(&daemon, "w12-b1-r3-wave-compressed-repo");
+
+    let trees_count = 48u32;
+    let (pack, commit_id) = build_many_compressible_ofs_trees_pack(trees_count);
+    let req = build_request("", &commit_id.to_string(), b"refs/heads/main", &pack);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Received>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let mut push = crate::state::with_state(|state| {
+          let mut push =
+            ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+              .expect("start wave compressed push");
+          // Tight enough that 48 * ~130 KiB (~6.2 MB) exceeds admission (2.4 MB) so wave_holds
+          // must drain across waves, while WholeCompressedArena holds only ~10 KiB << min_need
+          // (~130 KiB): if load_tree_root_charged omits wave_held_bytes or fails before draining
+          // wave_holds, trees past active_limit falsely fall back to Raw.
+          push.admission = slates_git::Admission::new(2_400_000);
+          push
+        })
+        .expect("state");
+        for piece in req.chunks(16 * 1024) {
+          push
+            .input_pipelined(&mut lender, piece)
+            .await
+            .expect("lend")
+            .expect("input");
+        }
+        push
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end");
+        while push.is_resolving() {
+          push
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve");
+        }
+        let rec = answer_push(&mut push).await;
+        let _ = tx.send(rec);
+      })
+      .expect("spawn wave compressed test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let rec = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("wave compressed recv");
+    let (delta_trees, compressed_hits, raw_fallbacks) =
+      crate::daemon::observe_first(&daemon, |state| {
+        (
+          state
+            .refusals
+            .get(PUSH_PARALLEL_DELTA_TREES)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(PUSH_COMPRESSED_ROOT_HITS)
+            .copied()
+            .unwrap_or(0),
+          state
+            .refusals
+            .get(PUSH_RAW_ROOT_FALLBACKS)
+            .copied()
+            .unwrap_or(0),
+        )
+      });
+    daemon.stop();
+    assert!(
+      matches!(rec.outcomes[0], Outcome::Ok(_)),
+      "48-tree compressible OFS_DELTA push must succeed, got: {rec:?}"
+    );
+    assert_eq!(delta_trees, u64::from(trees_count));
+    assert_eq!(
+      compressed_hits,
+      u64::from(trees_count),
+      "all {trees_count} OFS_DELTA trees must hit WholeCompressedArena (compressed_hits={compressed_hits}, raw_fallbacks={raw_fallbacks})"
+    );
+    assert_eq!(
+      raw_fallbacks, 0,
+      "load_tree_root_charged must drain wave_holds instead of falling back to Raw"
+    );
+  }
+
+  /// R3 `git_push_inc` regression (red-first): a tiny 1-commit incremental thin-pack push
+  /// (`< 2 KiB`: 1 small blob + 1 small `REF_DELTA` tree + 1 commit) must stay completely inline
+  /// on Shard 0 without waking a dedicated `RawInflatePump` helper or initializing remote
+  /// `GitVerifyPool` / `DeltaForestPool` worker shards.
+  #[test]
+  fn w12_b1_r3_tiny_incremental_push_stays_inline_without_pool_spawn() {
+    let store = crate::test_store::TestStore::start("w12-b1-r3-tiny-inc");
+    let handle = store.handle();
+    let daemon = crate::daemon::audit_daemon_of_configured(4, move |config| {
+      config.vcs_disk = Some(handle);
+    });
+    crate::test_store::keep_landed(&daemon);
+    let repo = make_repo(&daemon, "w12-b1-r3-tiny-inc-repo");
+
+    // Seed initial commit with 1 blob + 1 tree + 1 commit.
+    let format = ObjectFormat::Sha1;
+    let base_blob = b"hello initial file\n".to_vec();
+    let base_blob_id = name_of(format, Kind::Blob, &base_blob).unwrap();
+    let mut base_tree = Vec::new();
+    base_tree.extend_from_slice(b"100644 a.txt\0");
+    base_tree.extend_from_slice(base_blob_id.as_bytes());
+    let base_tree_id = name_of(format, Kind::Tree, &base_tree).unwrap();
+    let base_commit = format!(
+      "tree {base_tree_id}\nauthor A <a@b.c> 1700000000 +0000\ncommitter A <a@b.c> 1700000000 +0000\n\ninit\n"
+    )
+    .into_bytes();
+    let base_commit_id = name_of(format, Kind::Commit, &base_commit).unwrap();
+    let mut seed_pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 3, &mut seed_pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      for (kind, bytes) in [
+        (Kind::Blob, &base_blob),
+        (Kind::Tree, &base_tree),
+        (Kind::Commit, &base_commit),
+      ] {
+        let (_, after) = write_entry(
+          &mut writer,
+          next,
+          Header {
+            representation: Representation::Whole(kind),
+            size: u64::try_from(bytes.len()).unwrap(),
+          },
+          bytes,
+        );
+        next = after;
+      }
+      writer.finish().unwrap();
+    }
+    let seed_req = build_request(
+      "",
+      &base_commit_id.to_string(),
+      b"refs/heads/main",
+      &seed_pack,
+    );
+
+    // Build 1-commit incremental thin pack: 1 new blob + 1 REF_DELTA tree (against base_tree_id) + 1 commit.
+    let inc_blob = b"incremental change\n".to_vec();
+    let inc_blob_id = name_of(format, Kind::Blob, &inc_blob).unwrap();
+    let mut inc_tree = Vec::new();
+    inc_tree.extend_from_slice(b"100644 a.txt\0");
+    inc_tree.extend_from_slice(base_blob_id.as_bytes());
+    inc_tree.extend_from_slice(b"100644 b.txt\0");
+    inc_tree.extend_from_slice(inc_blob_id.as_bytes());
+    let inc_tree_id = name_of(format, Kind::Tree, &inc_tree).unwrap();
+    // Delta copying base_tree then inserting the extra entry.
+    let mut tree_delta = Vec::new();
+    let mut encode_varint = |mut v: usize| {
+      loop {
+        let mut b = u8::try_from(v & 0x7f).unwrap();
+        v >>= 7;
+        if v != 0 {
+          b |= 0x80;
+        }
+        tree_delta.push(b);
+        if v == 0 {
+          break;
+        }
+      }
+    };
+    encode_varint(base_tree.len());
+    encode_varint(inc_tree.len());
+    // Copy entire base_tree from offset 0.
+    tree_delta.push(0x80 | 0x10);
+    tree_delta.push(u8::try_from(base_tree.len()).unwrap());
+    // Insert tail bytes.
+    let extra = &inc_tree[base_tree.len()..];
+    tree_delta.push(u8::try_from(extra.len()).unwrap());
+    tree_delta.extend_from_slice(extra);
+
+    let inc_commit = format!(
+      "tree {inc_tree_id}\nparent {base_commit_id}\nauthor A <a@b.c> 1700000001 +0000\ncommitter A <a@b.c> 1700000001 +0000\n\ninc\n"
+    )
+    .into_bytes();
+    let inc_commit_id = name_of(format, Kind::Commit, &inc_commit).unwrap();
+    let mut inc_pack = Vec::new();
+    {
+      let mut writer = slates_git::pack::Writer::new(format, 3, &mut inc_pack);
+      let mut next = entry::PACK_HEADER_LEN;
+      let (_, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Blob),
+          size: u64::try_from(inc_blob.len()).unwrap(),
+        },
+        &inc_blob,
+      );
+      next = after;
+      let (_, after) = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::RefDelta { base: base_tree_id },
+          size: u64::try_from(tree_delta.len()).unwrap(),
+        },
+        &tree_delta,
+      );
+      next = after;
+      let _ = write_entry(
+        &mut writer,
+        next,
+        Header {
+          representation: Representation::Whole(Kind::Commit),
+          size: u64::try_from(inc_commit.len()).unwrap(),
+        },
+        &inc_commit,
+      );
+      writer.finish().unwrap();
+    }
+    let inc_req = build_request(
+      &base_commit_id.to_string(),
+      &inc_commit_id.to_string(),
+      b"refs/heads/main",
+      &inc_pack,
+    );
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Received, bool, bool, bool)>(1);
+    crate::daemon::observe_first(&daemon, move |_| {
+      let task = slates_rt::futures::spawn(async move {
+        let seed_rec = drive_full_push(repo, seed_req).await;
+        assert!(matches!(seed_rec.outcomes[0], Outcome::Ok(_)));
+        let mut lender = crate::vcs_http::git::ThisShard;
+        let mut push = crate::state::with_state(|state| {
+          ReceivePack::start(state, (&owner(), repo), false, &mut Vec::new(), Unpresented)
+            .expect("start inc push")
+        })
+        .expect("state");
+        push
+          .input_pipelined(&mut lender, &inc_req)
+          .await
+          .expect("lend")
+          .expect("input");
+        push
+          .end_pipelined(&mut lender)
+          .await
+          .expect("lend")
+          .expect("end");
+        let verify_init_before_shutdown = push.verify_pool.is_initialized();
+        while push.is_resolving() {
+          push
+            .resolve_step_pipelined(&mut lender)
+            .await
+            .expect("lend")
+            .expect("resolve");
+        }
+        let verify_ever_init = push.verify_pool.ever_initialized();
+        let delta_ever_init = push.delta_pool.ever_initialized();
+        let rec = answer_push(&mut push).await;
+        let _ = tx.send((
+          rec,
+          verify_init_before_shutdown,
+          verify_ever_init,
+          delta_ever_init,
+        ));
+      })
+      .expect("spawn tiny inc test");
+      slates_rt::futures::detach(task).expect("detach");
+    });
+    let (rec, verify_init_before_shutdown, verify_ever_init, delta_ever_init) = rx
+      .recv_timeout(std::time::Duration::from_secs(30))
+      .expect("tiny inc recv");
+    let (dedicated, bulk_tasks) = crate::daemon::observe_first(&daemon, |state| {
+      (
+        state
+          .refusals
+          .get(PUSH_DEDICATED_INFLATE_USED)
+          .copied()
+          .unwrap_or(0),
+        state
+          .refusals
+          .get(PUSH_BULK_POOL_TASKS)
+          .copied()
+          .unwrap_or(0),
+      )
+    });
+    daemon.stop();
+    assert!(
+      matches!(rec.outcomes[0], Outcome::Ok(_)),
+      "tiny incremental push must succeed, got: {rec:?}"
+    );
+    assert_eq!(
+      dedicated, 0,
+      "tiny 1-commit push must not wake a dedicated RawInflatePump helper (dedicated={dedicated})"
+    );
+    assert_eq!(
+      bulk_tasks, 0,
+      "tiny 1-commit push must not wake BulkPool workers (bulk_tasks={bulk_tasks})"
+    );
+    assert!(
+      !verify_init_before_shutdown && !verify_ever_init,
+      "tiny 1-commit push must not spawn remote GitVerifyPool workers (before_shutdown={verify_init_before_shutdown}, ever={verify_ever_init})"
+    );
+    assert!(
+      !delta_ever_init,
+      "tiny 1-commit push must not spawn remote DeltaForestPool workers (ever={delta_ever_init})"
+    );
   }
 }

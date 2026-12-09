@@ -4754,8 +4754,9 @@ fn build_branching_outside_counterexample_b(
   let d5 = build_stamped_copy_delta(n3.len(), n5.len(), b'f');
   let dt1 = build_stamped_copy_delta(b1.len(), t1.len(), b'g');
 
+  type BranchOrderEntry<'a> = (usize, Option<usize>, &'a [u8], &'a [u8]);
   // Order entries either BFS [n0, n1, n2, n3, n4, n5, t1] or late-sibling DFS [n0, n1, n3, n5, n4, n2, t1].
-  let order: [(usize, Option<usize>, &[u8], &[u8]); 6] = if dfs_sibling_late {
+  let order: [BranchOrderEntry<'_>; 6] = if dfs_sibling_late {
     [
       (0, None, &d0, &n0),
       (1, Some(0), &d1, &n1),
