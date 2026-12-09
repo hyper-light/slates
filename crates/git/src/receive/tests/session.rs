@@ -2638,6 +2638,324 @@ fn w12_commit_bytes(tree: &crate::object_name::ObjectId, message: &str) -> Vec<u
     .into_bytes()
 }
 
+/// Terminal outcome of raw pack intake in Wave 12.2 tests.
+type RawTerminal = Result<(crate::object_name::ObjectId, u64), (u64, crate::unpack::Refusal)>;
+
+/// Accumulates raw-pack test state across the Wave 12.2 pipeline stages.
+struct W12RawDriver<'a, H> {
+  format: crate::object_name::ObjectFormat,
+  worker_admission: u64,
+  repo: &'a Repo,
+  session: Session<'a, H>,
+  site: MetaCountingSite<'a, Repo>,
+  admission: crate::Admission,
+  compressed_map: std::collections::HashMap<usize, (Vec<u8>, usize)>,
+  settled_bytes: std::collections::HashMap<crate::object_name::ObjectId, Vec<u8>>,
+  deferred_error: Option<(u64, crate::unpack::Refusal)>,
+  delta_objects: usize,
+}
+
+impl<'a, H: crate::receive::HiddenRefs> W12RawDriver<'a, H> {
+  fn record_error(&mut self, err: (u64, crate::unpack::Refusal)) {
+    self.deferred_error = Some(crate::unpack::pick_earlier_refusal(
+      self.deferred_error,
+      err,
+    ));
+  }
+
+  fn feed_request(&mut self, request: &[u8]) -> Option<Vec<u8>> {
+    let mut pack_bytes = Vec::new();
+    for chunk in request.chunks(128) {
+      match self
+        .session
+        .input_request_only(chunk, &mut self.site, &mut self.admission)
+        .unwrap()
+      {
+        crate::receive::RequestInput::More => {}
+        crate::receive::RequestInput::Ready => return None,
+        crate::receive::RequestInput::PackBegun { pack_start } => {
+          let slice = &chunk[pack_start..];
+          self
+            .session
+            .note_pack_bytes(slice.len(), &mut self.admission)
+            .unwrap();
+          pack_bytes.extend_from_slice(slice);
+        }
+      }
+    }
+    Some(pack_bytes)
+  }
+
+  fn read_raw_batches(
+    &mut self,
+    pack_bytes: &[u8],
+    raw_batch_cap: u64,
+  ) -> (Vec<crate::unpack::RawBatch>, RawTerminal) {
+    use crate::unpack::{RawBatch, RawPackReader, RawStatus};
+    let mut raw_reader = RawPackReader::new(self.format, self.admission.left(), 4 << 20);
+    let mut pos = 0usize;
+    let mut raw_batch = RawBatch::default();
+    let mut batches = Vec::new();
+    let mut terminal = None;
+    while pos < pack_bytes.len() && terminal.is_none() {
+      match raw_reader.read_raw(&pack_bytes[pos..], &mut raw_batch, raw_batch_cap) {
+        Ok(step) => {
+          pos += step.consumed;
+          match step.status {
+            RawStatus::NeedMore => break,
+            RawStatus::BatchFull => batches.push(core::mem::take(&mut raw_batch)),
+            RawStatus::Done { checksum, at } => {
+              terminal = Some(Ok((checksum, at)));
+            }
+          }
+        }
+        Err(err) => {
+          self.record_error(err);
+          terminal = Some(Err(err));
+        }
+      }
+    }
+    if !raw_batch.is_empty() {
+      batches.push(raw_batch);
+    }
+    let terminal = terminal.unwrap_or_else(|| {
+      let end = raw_reader.finish_eof();
+      if let Err(err) = end {
+        self.record_error(err);
+      }
+      end
+    });
+    (batches, terminal)
+  }
+
+  fn ingest_batches(
+    &mut self,
+    batches: Vec<crate::unpack::RawBatch>,
+  ) -> Vec<crate::unpack::Unverified> {
+    let mut unverified_wholes = Vec::new();
+    for batch in batches {
+      if let Some(objs) = batch.objects_declared
+        && let Err(err) = self.session.begin_raw_pack(objs, &mut self.admission)
+      {
+        self.record_error((0, err));
+      }
+      for entry in batch.entries {
+        let (start, len) = entry.compressed_range;
+        if len > 0 {
+          self.compressed_map.insert(
+            entry.at,
+            (
+              batch.compressed_wholes[start..start + len].to_vec(),
+              entry.payload.len(),
+            ),
+          );
+        }
+        let off = entry.offset;
+        match self.session.ingest_raw_entry(entry, &mut self.admission) {
+          Ok(Some(whole)) => unverified_wholes.push(whole),
+          Ok(None) => {}
+          Err(err) => self.record_error((err.pack_offset().unwrap_or(off), err)),
+        }
+      }
+    }
+    unverified_wholes
+  }
+
+  fn verify_and_settle_wholes(&mut self, wholes: Vec<crate::unpack::Unverified>) {
+    if wholes.is_empty() {
+      return;
+    }
+    let verified =
+      crate::receive::verify_unpacked_group(self.format, self.admission.left(), wholes);
+    let (settled, err) =
+      self
+        .session
+        .settle_deferred_group(verified, self.repo, &mut self.admission);
+    if let Some(err) = err {
+      self.record_error((err.pack_offset().unwrap_or(u64::MAX), err));
+    }
+    for obj in settled {
+      self.settled_bytes.insert(obj.placed.id, obj.content);
+      self.admission.release(obj.hold);
+    }
+  }
+
+  fn run_delta_tree(
+    &mut self,
+    mut tree: crate::unpack::ExtractedDeltaTree,
+    root_bytes: crate::unpack::DeltaTreeRootBytes,
+  ) {
+    let holds = core::mem::take(&mut tree.holds);
+    let task = crate::unpack::DeltaTreeTask {
+      format: self.format,
+      worker_admission: self.worker_admission,
+      room: self.admission.left(),
+      root_at: tree.root_at,
+      root_offset: tree.root_offset,
+      root_kind: tree.root_kind,
+      root_id: tree.root_id,
+      root_depth: tree.root_depth,
+      root_bytes,
+      nodes: tree.nodes,
+      weight: tree.delta_bytes.max(1),
+    };
+    let verified = crate::receive::verify_delta_tree(task);
+    self.delta_objects += verified.items.len();
+    let (settled, err) = self
+      .session
+      .settle_delta_tree(verified, self.repo, &mut self.admission);
+    if let Some(err) = err {
+      self.record_error(err);
+    }
+    for obj in settled {
+      if !obj.content.is_empty() {
+        self.settled_bytes.insert(obj.placed.id, obj.content);
+      }
+      self.admission.release(obj.hold);
+    }
+    for hold in holds {
+      self.admission.release(hold);
+    }
+  }
+
+  fn run_ofs_forest(&mut self) {
+    use crate::unpack::DeltaTreeRootBytes;
+    match self.session.extract_ofs_delta_forest() {
+      Ok(trees) => {
+        for tree in trees {
+          let root_bytes = if let Some((zlib, size)) = tree
+            .root_at
+            .and_then(|at| self.compressed_map.get(&at).cloned())
+          {
+            DeltaTreeRootBytes::Compressed { zlib, size }
+          } else {
+            DeltaTreeRootBytes::Raw(
+              self
+                .settled_bytes
+                .get(&tree.root_id)
+                .cloned()
+                .unwrap_or_default(),
+            )
+          };
+          self.run_delta_tree(tree, root_bytes);
+        }
+      }
+      Err(err) => self.record_error(err),
+    }
+  }
+
+  fn finish_raw_intake(&mut self, terminal: RawTerminal) {
+    let read = match self.deferred_error.take() {
+      Some((_, err)) => {
+        self.session.release_waiting_holds(&mut self.admission);
+        Err(err)
+      }
+      None => match terminal {
+        Ok((checksum, at)) => {
+          self.session.complete_raw_trailer(checksum, at);
+          Ok(())
+        }
+        Err((_, err)) => {
+          self.session.release_waiting_holds(&mut self.admission);
+          Err(err)
+        }
+      },
+    };
+    let _ = self
+      .session
+      .finish_deferred(read, &mut self.site, &mut self.admission)
+      .unwrap();
+  }
+
+  fn run_outside_step(
+    &mut self,
+    outside_stopped: &mut crate::away::WaitOnce<(usize, u64)>,
+  ) -> bool {
+    use crate::unpack::{DeltaTreeRootBytes, OutsideExtract};
+    match self
+      .session
+      .extract_outside_delta_forest(self.repo, &mut self.admission, outside_stopped)
+      .unwrap()
+    {
+      OutsideExtract::Trees(trees) => {
+        for (tree, base_bytes, base_hold) in trees {
+          self.run_delta_tree(tree, DeltaTreeRootBytes::Raw(base_bytes));
+          self.admission.release(base_hold);
+        }
+        true
+      }
+      OutsideExtract::None => {
+        if let Some(err) = self.session.first_unresolved_refusal() {
+          self.session.release_waiting_holds(&mut self.admission);
+          self
+            .session
+            .finish_resolving_with_error(err, &mut self.site, &mut self.admission);
+        }
+        false
+      }
+      OutsideExtract::Away => false,
+    }
+  }
+
+  fn resolve_ref_and_outside(&mut self) {
+    use crate::receive::Repository as _;
+    use crate::unpack::DeltaTreeRootBytes;
+    let mut outside_stopped = crate::away::WaitOnce::default();
+    while self.session.is_resolving() {
+      if let Some((_, err)) = self.deferred_error.take() {
+        self.session.release_waiting_holds(&mut self.admission);
+        self
+          .session
+          .finish_resolving_with_error(err, &mut self.site, &mut self.admission);
+        break;
+      }
+      if !self.session.has_waiting_deltas() {
+        let mut batch = crate::unpack::DeferredBatch::default();
+        let mut clock = Still;
+        let q = crate::store::hook_view::Quantum {
+          clock: &mut clock,
+          ns: u64::MAX,
+        };
+        let _ = self
+          .session
+          .resolve_turn_deferred(&mut self.site, &mut self.admission, &mut batch, (1, q))
+          .unwrap();
+        break;
+      }
+      let ref_trees = self.session.extract_ref_delta_forest().unwrap();
+      if !ref_trees.is_empty() {
+        for tree in ref_trees {
+          let raw = self
+            .settled_bytes
+            .get(&tree.root_id)
+            .cloned()
+            .or_else(|| self.repo.object(&tree.root_id).map(|(_, b)| b.to_vec()))
+            .unwrap_or_default();
+          self.run_delta_tree(tree, DeltaTreeRootBytes::Raw(raw));
+        }
+        continue;
+      }
+      if !self.run_outside_step(&mut outside_stopped) {
+        break;
+      }
+    }
+  }
+
+  fn finish_check(&mut self) {
+    while self.session.is_checking() {
+      let mut clock = Still;
+      let q = crate::store::hook_view::Quantum {
+        clock: &mut clock,
+        ns: u64::MAX,
+      };
+      self
+        .session
+        .check_turn_with((self.repo, &self.site), &mut self.admission, q)
+        .unwrap();
+    }
+  }
+}
+
 /// Helper: runs a pack through the Wave 12.2 `RawPackReader` + 2-pass `OFS_DELTA` -> `REF_DELTA`
 /// + thin external base pipeline, returning `(checked_unpacked, total_delta_objects)`.
 fn run_w12_b1_raw_pipeline(
@@ -2650,318 +2968,34 @@ fn run_w12_b1_raw_pipeline(
   Result<crate::unpack::Kept, crate::receive::PackRefused>,
   usize,
 ) {
-  use crate::object_name::ObjectId;
-  use crate::receive::Repository as _;
-  use crate::unpack::{
-    DeltaTreeRootBytes, DeltaTreeTask, OutsideExtract, RawBatch, RawPackReader, RawStatus,
-    pick_earlier_refusal,
+  let mut driver = W12RawDriver {
+    format: advertised.format,
+    worker_admission,
+    repo,
+    session: Session::new(advertised, &HIDDEN),
+    site: MetaCountingSite::new(repo),
+    admission: unbounded(),
+    compressed_map: std::collections::HashMap::new(),
+    settled_bytes: std::collections::HashMap::new(),
+    deferred_error: None,
+    delta_objects: 0,
   };
-  let mut admission = unbounded();
-  let mut session = Session::new(advertised, &HIDDEN);
-  let mut site = MetaCountingSite::new(repo);
-  let mut raw_reader = RawPackReader::new(advertised.format, admission.left(), 4 << 20);
-  let mut compressed_map: std::collections::HashMap<usize, (Vec<u8>, usize)> =
-    std::collections::HashMap::new();
-  let mut unverified_wholes = Vec::new();
-  let mut deferred_error: Option<(u64, crate::unpack::Refusal)> = None;
-  let mut terminal: Option<Result<(ObjectId, u64), (u64, crate::unpack::Refusal)>> = None;
-
-  let mut pack_bytes = Vec::new();
-  for chunk in request.chunks(128) {
-    match session
-      .input_request_only(chunk, &mut site, &mut admission)
-      .unwrap()
-    {
-      crate::receive::RequestInput::More => {}
-      crate::receive::RequestInput::Ready => {
-        return (session.checked().unwrap().unpacked.clone().unwrap(), 0);
-      }
-      crate::receive::RequestInput::PackBegun { pack_start } => {
-        let slice = &chunk[pack_start..];
-        session
-          .note_pack_bytes(slice.len(), &mut admission)
-          .unwrap();
-        pack_bytes.extend_from_slice(slice);
-      }
-    }
-  }
-
-  let mut pos = 0usize;
-  let mut raw_batch = RawBatch::default();
-  let mut batches = Vec::new();
-  while pos < pack_bytes.len() && terminal.is_none() {
-    match raw_reader.read_raw(&pack_bytes[pos..], &mut raw_batch, raw_batch_cap) {
-      Ok(step) => {
-        pos += step.consumed;
-        match step.status {
-          RawStatus::NeedMore => break,
-          RawStatus::BatchFull => batches.push(core::mem::take(&mut raw_batch)),
-          RawStatus::Done { checksum, at } => {
-            if !raw_batch.is_empty() {
-              batches.push(core::mem::take(&mut raw_batch));
-            }
-            terminal = Some(Ok((checksum, at)));
-          }
-        }
-      }
-      Err((at, err)) => {
-        if !raw_batch.is_empty() {
-          batches.push(core::mem::take(&mut raw_batch));
-        }
-        deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
-        terminal = Some(Err((at, err)));
-      }
-    }
-  }
-  if terminal.is_none() {
-    if !raw_batch.is_empty() {
-      batches.push(core::mem::take(&mut raw_batch));
-    }
-    terminal = Some(raw_reader.finish_eof());
-    if let Some(Err((at, err))) = terminal {
-      deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
-    }
-  }
-
-  for batch in batches {
-    if let Some(objs) = batch.objects_declared
-      && let Err(err) = session.begin_raw_pack(objs, &mut admission)
-    {
-      deferred_error = Some(pick_earlier_refusal(deferred_error, (0, err)));
-    }
-    for entry in batch.entries {
-      let (s, l) = entry.compressed_range;
-      if l > 0 {
-        compressed_map.insert(
-          entry.at,
-          (
-            batch.compressed_wholes[s..s + l].to_vec(),
-            entry.payload.len(),
-          ),
-        );
-      }
-      let off = entry.offset;
-      match session.ingest_raw_entry(entry, &mut admission) {
-        Ok(Some(u)) => unverified_wholes.push(u),
-        Ok(None) => {}
-        Err(err) => {
-          let at = err.pack_offset().unwrap_or(off);
-          deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
-        }
-      }
-    }
-  }
-
-  let mut settled_bytes: std::collections::HashMap<ObjectId, Vec<u8>> =
-    std::collections::HashMap::new();
-  if !unverified_wholes.is_empty() {
-    let verified =
-      crate::receive::verify_unpacked_group(advertised.format, admission.left(), unverified_wholes);
-    let (settled, err) = session.settle_deferred_group(verified, repo, &mut admission);
-    if let Some(err) = err {
-      let at = err.pack_offset().unwrap_or(u64::MAX);
-      deferred_error = Some(pick_earlier_refusal(deferred_error, (at, err)));
-    }
-    for obj in settled {
-      settled_bytes.insert(obj.placed.id, obj.content);
-      admission.release(obj.hold);
-    }
-  }
-
-  let mut delta_objects = 0usize;
-  match session.extract_ofs_delta_forest() {
-    Ok(trees) => {
-      for mut tree in trees {
-        let holds = core::mem::take(&mut tree.holds);
-        let root_bytes =
-          if let Some((zlib, size)) = tree.root_at.and_then(|at| compressed_map.get(&at)) {
-            DeltaTreeRootBytes::Compressed {
-              zlib: zlib.clone(),
-              size: *size,
-            }
-          } else {
-            DeltaTreeRootBytes::Raw(
-              settled_bytes
-                .get(&tree.root_id)
-                .cloned()
-                .unwrap_or_default(),
-            )
-          };
-        let task = DeltaTreeTask {
-          format: advertised.format,
-          worker_admission,
-          room: admission.left(),
-          root_at: tree.root_at,
-          root_offset: tree.root_offset,
-          root_kind: tree.root_kind,
-          root_id: tree.root_id,
-          root_depth: tree.root_depth,
-          root_bytes,
-          nodes: tree.nodes,
-          weight: tree.delta_bytes.max(1),
-        };
-        let verified = crate::receive::verify_delta_tree(task);
-        delta_objects += verified.items.len();
-        let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
-        if let Some(err) = err {
-          deferred_error = Some(pick_earlier_refusal(deferred_error, err));
-        }
-        for obj in settled {
-          if !obj.content.is_empty() {
-            settled_bytes.insert(obj.placed.id, obj.content);
-          }
-          admission.release(obj.hold);
-        }
-        for h in holds {
-          admission.release(h);
-        }
-      }
-    }
-    Err(err) => deferred_error = Some(pick_earlier_refusal(deferred_error, err)),
-  }
-
-  let read = match deferred_error.take() {
-    Some((_, err)) => {
-      session.release_waiting_holds(&mut admission);
-      Err(err)
-    }
-    None => match terminal.unwrap() {
-      Ok((checksum, at)) => {
-        session.complete_raw_trailer(checksum, at);
-        Ok(())
-      }
-      Err((_, err)) => {
-        session.release_waiting_holds(&mut admission);
-        Err(err)
-      }
-    },
+  let Some(pack_bytes) = driver.feed_request(request) else {
+    return (
+      driver.session.checked().unwrap().unpacked.clone().unwrap(),
+      0,
+    );
   };
-  let _ = session
-    .finish_deferred(read, &mut site, &mut admission)
-    .unwrap();
-
-  let mut outside_stopped = crate::away::WaitOnce::default();
-  while session.is_resolving() {
-    if let Some((_, err)) = deferred_error.take() {
-      session.release_waiting_holds(&mut admission);
-      session.finish_resolving_with_error(err, &mut site, &mut admission);
-      break;
-    }
-    if !session.has_waiting_deltas() {
-      let mut batch = crate::unpack::DeferredBatch::default();
-      let mut clock = Still;
-      let q = crate::store::hook_view::Quantum {
-        clock: &mut clock,
-        ns: u64::MAX,
-      };
-      let _ = session
-        .resolve_turn_deferred(&mut site, &mut admission, &mut batch, (1, q))
-        .unwrap();
-      break;
-    }
-    let ref_trees = session.extract_ref_delta_forest().unwrap();
-    if !ref_trees.is_empty() {
-      for mut tree in ref_trees {
-        let holds = core::mem::take(&mut tree.holds);
-        let root_bytes = DeltaTreeRootBytes::Raw(
-          settled_bytes
-            .get(&tree.root_id)
-            .cloned()
-            .or_else(|| repo.object(&tree.root_id).map(|(_, b)| b.to_vec()))
-            .unwrap_or_default(),
-        );
-        let task = DeltaTreeTask {
-          format: advertised.format,
-          worker_admission,
-          room: admission.left(),
-          root_at: tree.root_at,
-          root_offset: tree.root_offset,
-          root_kind: tree.root_kind,
-          root_id: tree.root_id,
-          root_depth: tree.root_depth,
-          root_bytes,
-          nodes: tree.nodes,
-          weight: tree.delta_bytes.max(1),
-        };
-        let verified = crate::receive::verify_delta_tree(task);
-        delta_objects += verified.items.len();
-        let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
-        if let Some(err) = err {
-          deferred_error = Some(pick_earlier_refusal(deferred_error, err));
-        }
-        for obj in settled {
-          if !obj.content.is_empty() {
-            settled_bytes.insert(obj.placed.id, obj.content);
-          }
-          admission.release(obj.hold);
-        }
-        for h in holds {
-          admission.release(h);
-        }
-      }
-      continue;
-    }
-    match session
-      .extract_outside_delta_forest(repo, &mut admission, &mut outside_stopped)
-      .unwrap()
-    {
-      OutsideExtract::Trees(trees) => {
-        for (mut tree, base_bytes, base_hold) in trees {
-          let holds = core::mem::take(&mut tree.holds);
-          let task = DeltaTreeTask {
-            format: advertised.format,
-            worker_admission,
-            room: admission.left(),
-            root_at: tree.root_at,
-            root_offset: tree.root_offset,
-            root_kind: tree.root_kind,
-            root_id: tree.root_id,
-            root_depth: tree.root_depth,
-            root_bytes: DeltaTreeRootBytes::Raw(base_bytes),
-            nodes: tree.nodes,
-            weight: tree.delta_bytes.max(1),
-          };
-          let verified = crate::receive::verify_delta_tree(task);
-          delta_objects += verified.items.len();
-          let (settled, err) = session.settle_delta_tree(verified, repo, &mut admission);
-          if let Some(err) = err {
-            deferred_error = Some(pick_earlier_refusal(deferred_error, err));
-          }
-          for obj in settled {
-            if !obj.content.is_empty() {
-              settled_bytes.insert(obj.placed.id, obj.content);
-            }
-            admission.release(obj.hold);
-          }
-          admission.release(base_hold);
-          for h in holds {
-            admission.release(h);
-          }
-        }
-      }
-      OutsideExtract::None => {
-        if let Some(err) = session.first_unresolved_refusal() {
-          session.release_waiting_holds(&mut admission);
-          session.finish_resolving_with_error(err, &mut site, &mut admission);
-        }
-        break;
-      }
-      OutsideExtract::Away => break,
-    }
-  }
-  while session.is_checking() {
-    let mut clock = Still;
-    let q = crate::store::hook_view::Quantum {
-      clock: &mut clock,
-      ns: u64::MAX,
-    };
-    session
-      .check_turn_with((repo, &site), &mut admission, q)
-      .unwrap();
-  }
+  let (batches, terminal) = driver.read_raw_batches(&pack_bytes, raw_batch_cap);
+  let wholes = driver.ingest_batches(batches);
+  driver.verify_and_settle_wholes(wholes);
+  driver.run_ofs_forest();
+  driver.finish_raw_intake(terminal);
+  driver.resolve_ref_and_outside();
+  driver.finish_check();
   (
-    session.checked().unwrap().unpacked.clone().unwrap(),
-    delta_objects,
+    driver.session.checked().unwrap().unpacked.clone().unwrap(),
+    driver.delta_objects,
   )
 }
 

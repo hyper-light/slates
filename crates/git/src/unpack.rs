@@ -1199,6 +1199,9 @@ pub struct Reader<'index, L: Locate + ?Sized = NoIndex> {
   naming: core::cell::RefCell<Hasher>,
   /// Whether any `REF_DELTA` in this pack resolved against an outside base (thin pack).
   used_outside: bool,
+  /// Lowest pack entry index that may still be in [`State::Waiting`], avoiding repeated O(N)
+  /// prefix rescans during incremental streaming `OFS_DELTA` extraction.
+  first_waiting_ofs: usize,
 }
 
 /// A clock that never moves: a turn under it is never spent, so it resolves to the end ([`Reader::finish_into`]).
@@ -1273,6 +1276,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
       making: Vec::new(),
       naming: core::cell::RefCell::new(Hasher::raw(format)),
       used_outside: false,
+      first_waiting_ofs: 0,
     }
   }
 
@@ -3760,14 +3764,43 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     Ok(())
   }
 
+  /// Number of pack entries ingested into this reader so far.
+  pub fn entries_len(&self) -> usize {
+    self.entries.len()
+  }
+
+  /// Advances `self.first_waiting_ofs` past any leading non-[`State::Waiting`] entries.
+  fn advance_first_waiting_ofs(&mut self) {
+    while let Some(record) = self.entries.get(self.first_waiting_ofs) {
+      if matches!(record.state, State::Waiting(_)) {
+        break;
+      }
+      self.first_waiting_ofs = self.first_waiting_ofs.saturating_add(1);
+    }
+  }
+
   /// Pass 2A: extracts all [`State::Waiting`] `OFS_DELTA` dependency trees rooted at currently
   /// [`State::Resolved`] entries into self-contained [`ExtractedDeltaTree`]s (in ascending root
-  /// pack order for deterministic settlement), moving each extracted entry to
-  /// [`State::PendingDelta`].
+  /// pack order), moving each extracted entry to [`State::PendingDelta`].
   pub fn extract_ofs_delta_forest(&mut self) -> Result<Vec<ExtractedDeltaTree>, (u64, Refusal)> {
-    let len = self.entries.len();
-    let mut forest = InPackForest::new(len);
-    for at in 0..len {
+    self.extract_ofs_delta_forest_up_to(usize::MAX)
+  }
+
+  /// Streaming Pass 2A: extracts [`State::Waiting`] `OFS_DELTA` dependency trees whose nodes lie
+  /// strictly before `limit_at` and are rooted at currently [`State::Resolved`] entries, using
+  /// `first_waiting_ofs` so repeated streaming waves stay O(new_entries) instead of O(N^2).
+  pub fn extract_ofs_delta_forest_up_to(
+    &mut self,
+    limit_at: usize,
+  ) -> Result<Vec<ExtractedDeltaTree>, (u64, Refusal)> {
+    self.advance_first_waiting_ofs();
+    let start = self.first_waiting_ofs;
+    let end = limit_at.min(self.entries.len());
+    if start >= end {
+      return Ok(Vec::new());
+    }
+    let mut forest = InPackForest::new(start, end);
+    for at in start..end {
       let Some((parent_idx, expected, offset)) = self.waiting_entry_base(at) else {
         continue;
       };
@@ -3777,6 +3810,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         forest.record_node(at, parent.tree_idx, node_idx);
       }
     }
+    self.advance_first_waiting_ofs();
     Ok(forest.trees)
   }
 
@@ -3791,7 +3825,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
         resolved_by_id.entry(resolved.id).or_insert(at);
       }
     }
-    let mut forest = InPackForest::new(len);
+    let mut forest = InPackForest::new(0, len);
     for at in 0..len {
       let Some(parent) = self.match_ref_or_descendant(at, &resolved_by_id, &mut forest)? else {
         continue;
@@ -3864,9 +3898,7 @@ impl<'index, L: Locate + ?Sized> Reader<'index, L> {
     offset: u64,
     forest: &mut InPackForest,
   ) -> Result<Option<TreeParent>, (u64, Refusal)> {
-    if let Some(&(tree_idx, parent_node_idx)) =
-      forest.root_of.get(parent_idx).and_then(Option::as_ref)
-    {
+    if let Some((tree_idx, parent_node_idx)) = forest.get_node(parent_idx) {
       if expected.is_some() {
         return Ok(None);
       }
@@ -4067,24 +4099,33 @@ struct TreeParent {
   node_in_tree: Option<usize>,
 }
 
-/// Builder state for extracting in-pack rooted `OFS_DELTA` / `REF_DELTA` forests.
+/// Builder state for extracting in-pack rooted `OFS_DELTA` / `REF_DELTA` forests over `[base, end)`.
 struct InPackForest {
+  base: usize,
   root_of: Vec<Option<(usize, usize)>>,
   root_to_tree: HashMap<usize, usize, EntryIndexBuildHasher>,
   trees: Vec<ExtractedDeltaTree>,
 }
 
 impl InPackForest {
-  fn new(entry_count: usize) -> Self {
+  fn new(start: usize, end: usize) -> Self {
     Self {
-      root_of: vec![None; entry_count],
+      base: start,
+      root_of: vec![None; end.saturating_sub(start)],
       root_to_tree: HashMap::default(),
       trees: Vec::new(),
     }
   }
 
+  fn get_node(&self, at: usize) -> Option<(usize, usize)> {
+    let rel = at.checked_sub(self.base)?;
+    self.root_of.get(rel).copied().flatten()
+  }
+
   fn record_node(&mut self, at: usize, tree_idx: usize, node_idx: usize) {
-    if let Some(slot) = self.root_of.get_mut(at) {
+    if let Some(rel) = at.checked_sub(self.base)
+      && let Some(slot) = self.root_of.get_mut(rel)
+    {
       *slot = Some((tree_idx, node_idx));
     }
   }

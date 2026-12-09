@@ -32,14 +32,15 @@ use slates_git::unpack::{
 
 use super::{DispatchMeta, LaunchMode};
 
-/// Derived: bounded raw-chunk input queue depth for the dedicated parked inflate helper (`4`:
-/// covers two double-buffered HTTP socket reads while capping retained compressed pack chunks; R3).
-const INFLATE_IN_SLOTS: usize = 4;
+/// Derived: bounded raw-chunk input queue depth for the dedicated parked inflate helper (`64`
+/// chunks × `32 KiB` HTTP read slice = `2 MiB` compressed cushion, ~15 ms of single-core zlib
+/// inflate so the helper never starves during owner-shard settlement while strictly bounded; R3).
+const INFLATE_IN_SLOTS: usize = 64;
 
-/// Derived: bounded raw-entry output queue depth from the dedicated parked inflate helper (`4`
-/// batches, strictly capped by derived `raw_batch_cap` bytes each so inflate never outruns
-/// verification memory bounds; R3, Banned #8).
-const INFLATE_OUT_SLOTS: usize = 4;
+/// Derived: bounded raw-entry output queue depth from the dedicated parked inflate helper (`8`
+/// batches = 2× double-buffered wave slack, strictly capped by derived `raw_batch_cap` bytes each
+/// so inflate never stalls behind owner-shard settlement or exceeds memory bounds; R3, Banned #8).
+const INFLATE_OUT_SLOTS: usize = 8;
 
 /// Derived: per-worker delta-tree credit depth on remote shards (`2`: one executing plus one
 /// queued successor so remote shards stay fed during Pass 2A/2B without monopolizing R9 shards; R3).
@@ -1830,8 +1831,8 @@ pub(super) struct DeltaForestPool {
   initialized: bool,
   quantum_ns: u64,
   pending: VecDeque<(usize, DeltaTreeTask)>,
-  slots: Vec<Option<VerifiedDeltaTree>>,
-  next_to_yield: usize,
+  ready: VecDeque<(usize, VerifiedDeltaTree)>,
+  next_tree_id: usize,
 }
 
 impl DeltaForestPool {
@@ -1891,8 +1892,8 @@ impl DeltaForestPool {
   pub(super) fn shutdown(&mut self) {
     let _ = self.take_bulk_stats();
     self.pending.clear();
-    self.slots.clear();
-    self.next_to_yield = 0;
+    self.ready.clear();
+    self.next_tree_id = 0;
     self.bulk_tx = None;
     self.bulk_rx = None;
     self.bulk_busy.clear();
@@ -1903,19 +1904,51 @@ impl DeltaForestPool {
     self.initialized = false;
   }
 
-  /// Loads one wave of [`DeltaTreeTask`]s, sorting LPT-heaviest first for dispatch while
-  /// yielding verified results in strict deterministic `0..tasks.len()` order.
-  pub(super) fn start_wave(&mut self, meta: &DispatchMeta, tasks: Vec<DeltaTreeTask>) {
+  /// Number of parallel worker slots (`BulkPool` + remote shards) currently configured.
+  pub(super) fn parallel_worker_count(&self) -> usize {
+    self.bulk_busy.len().saturating_add(self.remotes.len())
+  }
+
+  /// Number of un-dispatched delta trees queued in `self.pending`.
+  pub(super) fn pending_len(&self) -> usize {
+    self.pending.len()
+  }
+
+  /// Whether any delta tree is pending, executing on a worker, or ready to settle.
+  pub(super) fn has_work(&self) -> bool {
+    !self.ready.is_empty() || self.total_in_flight() > 0 || !self.pending.is_empty()
+  }
+
+  /// Enqueues a streaming wave of [`DeltaTreeTask`]s, sorting the new wave LPT-heaviest first for
+  /// dispatch while returning assigned monotonic `tree_id`s matching the caller's `tasks` order so
+  /// each completed tree can settle immediately with zero head-of-line buffering.
+  pub(super) fn enqueue_tasks(
+    &mut self,
+    meta: &DispatchMeta,
+    tasks: Vec<DeltaTreeTask>,
+  ) -> Vec<usize> {
     self.ensure_workers(meta);
-    let len = tasks.len();
-    self.slots = Vec::with_capacity(len);
-    self.slots.resize_with(len, || None);
-    self.next_to_yield = 0;
-    self.pending.clear();
-    let mut indexed: Vec<(usize, DeltaTreeTask)> = tasks.into_iter().enumerate().collect();
+    let mut ids = Vec::with_capacity(tasks.len());
+    let mut indexed = Vec::with_capacity(tasks.len());
+    for task in tasks {
+      let id = self.next_tree_id;
+      self.next_tree_id = self.next_tree_id.saturating_add(1);
+      ids.push(id);
+      indexed.push((id, task));
+    }
     indexed.sort_unstable_by(|a, b| b.1.weight.cmp(&a.1.weight).then_with(|| a.0.cmp(&b.0)));
     self.pending.extend(indexed);
     self.pump();
+    ids
+  }
+
+  /// Non-blockingly drains completed delta trees and pops one ready `(tree_id, VerifiedDeltaTree)`
+  /// for immediate owner-shard settlement while keeping workers continuously fed.
+  pub(super) fn try_pop_ready_tree(&mut self) -> Option<(usize, VerifiedDeltaTree)> {
+    self.pump();
+    let ready = self.ready.pop_front()?;
+    self.pump();
+    Some(ready)
   }
 
   /// Total active tasks currently running across `BulkPool` and remote shards.
@@ -1927,9 +1960,15 @@ impl DeltaForestPool {
     remote.saturating_add(self.bulk_in_flight)
   }
 
-  /// Non-blockingly drains completed delta trees and refills idle `BulkPool` and remote workers.
+  /// Non-blockingly drains completed delta trees and refills idle `BulkPool` and remote workers
+  /// while bounding `self.ready` to at most `parallel_worker_count().max(2)` completed trees so
+  /// worker outputs never pile up ahead of Shard 0 settlement (Banned #8).
   fn pump(&mut self) {
     self.drain_ready();
+    let ready_cap = self.parallel_worker_count().max(VERIFY_WORKER_CREDITS);
+    if self.ready.len() >= ready_cap {
+      return;
+    }
     self.dispatch_bulk();
     self.dispatch_remotes();
   }
@@ -1965,9 +2004,7 @@ impl DeltaForestPool {
       worker.in_flight = worker.in_flight.saturating_sub(1);
       worker.in_flight_weight = worker.in_flight_weight.saturating_sub(done.weight);
     }
-    if let Some(slot) = self.slots.get_mut(done.tree_idx) {
-      *slot = Some(done.verified);
-    }
+    self.ready.push_back((done.tree_idx, done.verified));
   }
 
   fn apply_bulk_reply(&mut self, reply: BulkDeltaReply) {
@@ -1986,9 +2023,7 @@ impl DeltaForestPool {
         }
         self.bulk_offloaded = self.bulk_offloaded.saturating_add(1);
         self.bulk_preferred = Some(worker_idx);
-        if let Some(slot) = self.slots.get_mut(tree_idx) {
-          *slot = Some(verified);
-        }
+        self.ready.push_back((tree_idx, verified));
       }
       BulkDeltaReply::Aborted {
         worker_idx,
@@ -2074,32 +2109,26 @@ impl DeltaForestPool {
     }
   }
 
-  /// Awaits and returns the next verified delta tree in strict deterministic `0..len` order while
-  /// keeping all `BulkPool` and remote workers continuously fed (falling back cooperatively inline
-  /// when zero parallel workers exist, R8).
-  pub(super) async fn next_tree(&mut self) -> Option<VerifiedDeltaTree> {
-    if self.next_to_yield >= self.slots.len() {
+  /// Awaits and returns the next completed `(tree_id, VerifiedDeltaTree)` immediately upon
+  /// completion so Shard 0 overlaps settlement continuously with all 17 parallel workers while
+  /// keeping live result memory bounded to `O(workers)` (falling back cooperatively inline when
+  /// zero parallel workers exist, R8).
+  pub(super) async fn next_tree(&mut self) -> Option<(usize, VerifiedDeltaTree)> {
+    if !self.has_work() {
       return None;
     }
     let mut pace = VerifyWorkerPace::new(self.quantum_ns);
     loop {
       self.pump();
-      if let Some(ready) = self
-        .slots
-        .get_mut(self.next_to_yield)
-        .and_then(Option::take)
-      {
-        self.next_to_yield = self.next_to_yield.saturating_add(1);
+      if let Some(ready) = self.ready.pop_front() {
+        self.pump();
         return Some(ready);
       }
       if self.total_in_flight() == 0 {
-        let (tree_idx, task) = self.pending.pop_front()?;
+        let (tree_id, task) = self.pending.pop_front()?;
         let verified = slates_git::receive::verify_delta_tree(task);
-        if let Some(slot) = self.slots.get_mut(tree_idx) {
-          *slot = Some(verified);
-        }
         pace.maybe_yield().await;
-        continue;
+        return Some((tree_id, verified));
       }
       match recv_either_opt(&mut self.remote_rx, &mut self.bulk_rx).await {
         EitherRecv::First(Ok(done)) => self.apply_remote_done(done),
@@ -2408,6 +2437,35 @@ mod w12_b1_tests {
     (pack, commit_id)
   }
 
+  /// Drives the post-resolve `answer_step` + homing loop to completion.
+  async fn answer_push(push: &mut ReceivePack) -> Received {
+    let mut out = Vec::new();
+    loop {
+      let step = crate::state::with_state(|state| push.answer_step(state, &mut out))
+        .expect("state")
+        .expect("answer");
+      match step {
+        Answering::Answered(rec) => return *rec,
+        Answering::Turned => {
+          push.bring_back_waited().await;
+          let carry = crate::state::with_state(|state| {
+            let shards = state.shards.clone();
+            let origin = state.shard;
+            push.take_homing().map(|c| (origin, shards, c))
+          })
+          .expect("state");
+          if let Some((origin, shards, c)) = carry {
+            let done = crate::git_push::carry(origin, &shards, c).await;
+            crate::state::with_state(|state| push.homed(state, done)).expect("state");
+          }
+          slates_rt::futures::yield_now().await;
+        }
+        #[cfg(unix)]
+        Answering::Hook(_) => panic!("unexpected hook"),
+      }
+    }
+  }
+
   /// Drives a full pipelined push on shard 0 of `daemon`, returning `Received`.
   async fn drive_full_push(repo: RepositoryId, req: Vec<u8>) -> Received {
     let mut lender = crate::vcs_http::git::ThisShard;
@@ -2435,31 +2493,7 @@ mod w12_b1_tests {
         .expect("lend")
         .expect("resolve_step_pipelined");
     }
-    let mut out = Vec::new();
-    loop {
-      let step = crate::state::with_state(|state| push.answer_step(state, &mut out))
-        .expect("state")
-        .expect("answer");
-      match step {
-        Answering::Answered(rec) => return *rec,
-        Answering::Turned => {
-          push.bring_back_waited().await;
-          let carry = crate::state::with_state(|state| {
-            let shards = state.shards.clone();
-            let origin = state.shard;
-            push.take_homing().map(|c| (origin, shards, c))
-          })
-          .expect("state");
-          if let Some((origin, shards, c)) = carry {
-            let done = crate::git_push::carry(origin, &shards, c).await;
-            crate::state::with_state(|state| push.homed(state, done)).expect("state");
-          }
-          slates_rt::futures::yield_now().await;
-        }
-        #[cfg(unix)]
-        Answering::Hook(_) => panic!("unexpected hook"),
-      }
-    }
+    answer_push(&mut push).await
   }
 
   /// Wave 12.2 non-vacuity & cancellation-safety gate:

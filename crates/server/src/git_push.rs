@@ -694,9 +694,10 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   waiting_ofs_bytes: u64,
   /// Duplicate-wait suppression slot for thin-pack external-base reads across `Away` windows.
   outside_stopped: slates_git::away::WaitOnce<(usize, u64)>,
-  /// Owner-shard admission holds for the currently executing [`DeltaForestPool`] wave, released
-  /// per settled tree or drained on cancellation/error so dropping a future leaks zero holds.
-  wave_holds: std::collections::VecDeque<Vec<slates_git::Hold>>,
+  /// Owner-shard admission holds for currently executing [`DeltaForestPool`] trees keyed by
+  /// monotonic `tree_id`, released immediately upon settlement or drained on cancellation/error so
+  /// dropping a future leaks zero holds.
+  wave_holds: std::collections::HashMap<usize, Vec<slates_git::Hold>>,
   /// Maximum simultaneous `in_flight.bytes + pending_batch.bytes()` observed across pipelined
   /// intake and delta resolution (test non-vacuity and memory-bound assertion).
   #[cfg(test)]
@@ -1214,7 +1215,7 @@ impl<P> ReceivePack<P> {
       whole_compressed: WholeCompressedArena::default(),
       waiting_ofs_bytes: 0,
       outside_stopped: slates_git::away::WaitOnce::default(),
-      wave_holds: std::collections::VecDeque::new(),
+      wave_holds: std::collections::HashMap::new(),
       #[cfg(test)]
       peak_pipeline_bytes: 0,
       deferred_error: None,
@@ -1274,9 +1275,9 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// Releases all owner-shard holds stored for an in-flight [`DeltaForestPool`] wave.
+  /// Releases all owner-shard holds stored for in-flight [`DeltaForestPool`] trees.
   fn release_wave_holds(&mut self) {
-    while let Some(holds) = self.wave_holds.pop_front() {
+    for (_, holds) in self.wave_holds.drain() {
       for hold in holds {
         self.admission.release(hold);
       }
@@ -1560,24 +1561,135 @@ impl<P> ReceivePack<P> {
       );
       meta
     })?;
+    let batch_start_entries = self.session.entries_len();
     let mut iter = entries.into_iter().peekable();
     while iter.peek().is_some() {
       let (should_dispatch, tight_ofs) =
         lender.lend(|state| self.ingest_raw_slice_on_shard(state, &mut iter, &meta))?;
       if should_dispatch {
-        let began = slates_rt::futures::now_ns();
-        self
-          .dispatch_more_batch(lender, &meta, PUSH_PHASE_INPUT_BATCHES, true)
-          .await?;
-        self.flush_oversized_in_flight(lender).await?;
-        let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
-        let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_INPUT_FLUSH_NS, elapsed));
+        self.dispatch_raw_whole_slice(lender, &meta).await?;
       }
       if tight_ofs {
         self.flush_tight_ofs_midstream(lender, &meta).await?;
       }
     }
+    self
+      .pump_streaming_ofs_deltas(lender, &meta, batch_start_entries)
+      .await?;
     Some(())
+  }
+
+  /// Dispatches one full pending `Whole` batch onto `GitVerifyPool`, flushes any oversized
+  /// in-flight batch, and records elapsed input-flush time.
+  async fn dispatch_raw_whole_slice<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+  ) -> Option<()> {
+    let began = slates_rt::futures::now_ns();
+    self
+      .dispatch_more_batch(lender, meta, PUSH_PHASE_INPUT_BATCHES, true)
+      .await?;
+    self.flush_oversized_in_flight(lender).await?;
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
+    let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_INPUT_FLUSH_NS, elapsed));
+    Some(())
+  }
+
+  /// Non-blockingly settles completed `Whole` batches and `DeltaForestPool` trees during pack
+  /// arrival and dispatches ready closed `OFS_DELTA` trees strictly before `cutoff_at` onto idle
+  /// `BulkPool`/remote workers concurrently with [`RawInflatePump`] so all 18 cores stay saturated
+  /// across the pack stream without splitting actively arriving chains.
+  async fn pump_streaming_ofs_deltas<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+    cutoff_at: usize,
+  ) -> Option<()> {
+    self.drain_ready_in_flight(lender)?;
+    self.drain_ready_delta_trees(lender)?;
+    if self.waiting_ofs_bytes < meta.group_bytes || cutoff_at == 0 {
+      return Some(());
+    }
+    if !self.pending_batch.is_empty() && self.verify_pool.is_empty() {
+      self
+        .dispatch_more_batch(lender, meta, PUSH_PHASE_INPUT_BATCHES, true)
+        .await?;
+      self.drain_ready_in_flight(lender)?;
+    }
+    let queue_cap = self
+      .delta_pool
+      .parallel_worker_count()
+      .saturating_mul(PIPELINE_IN_FLIGHT_CREDITS)
+      .max(PIPELINE_IN_FLIGHT_CREDITS);
+    if self.delta_pool.pending_len() < queue_cap {
+      let _ = self
+        .extract_and_enqueue_ofs_up_to(lender, meta, cutoff_at)
+        .await?;
+    }
+    Some(())
+  }
+
+  /// Non-blockingly settles every already-completed delta tree from `self.delta_pool` on Shard 0
+  /// and releases its admission holds immediately.
+  fn drain_ready_delta_trees<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<()> {
+    while let Some((tree_id, verified)) = self.delta_pool.try_pop_ready_tree() {
+      let tree_holds = self.wave_holds.remove(&tree_id).unwrap_or_default();
+      lender.lend(|state| self.settle_delta_tree_on_shard(state, verified, tree_holds))?;
+    }
+    Some(())
+  }
+
+  /// Enqueues `tasks` into `self.delta_pool` and stores their corresponding admission `holds` by
+  /// monotonic `tree_id`.
+  fn enqueue_delta_tasks(
+    &mut self,
+    meta: &DispatchMeta,
+    tasks: Vec<slates_git::unpack::DeltaTreeTask>,
+    holds: Vec<Vec<slates_git::Hold>>,
+  ) {
+    if tasks.is_empty() {
+      for tree_holds in holds {
+        for hold in tree_holds {
+          self.admission.release(hold);
+        }
+      }
+      return;
+    }
+    let ids = self.delta_pool.enqueue_tasks(meta, tasks);
+    for (tree_id, tree_holds) in ids.into_iter().zip(holds) {
+      self.wave_holds.insert(tree_id, tree_holds);
+    }
+  }
+
+  /// Extracts ready `OFS_DELTA` trees strictly before `limit_at`, attaches roots, and enqueues
+  /// them into `self.delta_pool` without blocking; returns whether any trees were extracted.
+  async fn extract_and_enqueue_ofs_up_to<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    meta: &DispatchMeta,
+    limit_at: usize,
+  ) -> Option<bool> {
+    let extracted = match self.session.extract_ofs_delta_forest_up_to(limit_at) {
+      Ok(trees) => trees,
+      Err((at, refusal)) => {
+        self.record_deferred_error(at, refusal);
+        return Some(false);
+      }
+    };
+    if extracted.is_empty() {
+      return Some(false);
+    }
+    let extracted_bytes = extracted
+      .iter()
+      .fold(0u64, |acc, tree| acc.saturating_add(tree.delta_bytes));
+    self.waiting_ofs_bytes = self.waiting_ofs_bytes.saturating_sub(extracted_bytes);
+    let (tasks, holds) = self.attach_roots_for_trees(lender, meta, extracted).await?;
+    self.enqueue_delta_tasks(meta, tasks, holds);
+    Some(true)
   }
 
   /// Owner-shard inner ingestion loop: feeds raw entries into `Session`/`Reader` until `iter`
@@ -1717,30 +1829,29 @@ impl<P> ReceivePack<P> {
     self.flush_all_in_flight(lender, true).await
   }
 
-  /// Pass 2A: extracts all `OFS_DELTA` dependency trees rooted at settled `Whole` entries, attaches
-  /// compressed (or quarantined) roots, and executes full Admission-bounded DFS across all 17
-  /// cores in [`DeltaForestPool`] while settling verified trees in deterministic order.
+  /// Pass 2A: extracts all remaining `OFS_DELTA` dependency trees rooted at settled entries,
+  /// attaches compressed (or quarantined) roots, and drains [`DeltaForestPool`] to completion
+  /// (looping if a settling parent unblocks a waiting child).
   async fn run_ofs_delta_forest<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
     meta: &DispatchMeta,
     count_as_input: bool,
   ) -> Option<()> {
-    let extracted = match self.session.extract_ofs_delta_forest() {
-      Ok(trees) => trees,
-      Err((at, refusal)) => {
-        self.record_deferred_error(at, refusal);
-        return Some(());
+    loop {
+      let _ = self
+        .extract_and_enqueue_ofs_up_to(lender, meta, usize::MAX)
+        .await?;
+      if !self.delta_pool.has_work() {
+        break;
       }
-    };
-    if extracted.is_empty() {
-      return Some(());
+      self
+        .drain_delta_pool_blocking(lender, count_as_input)
+        .await?;
     }
-    let (tasks, holds) = self.attach_roots_for_trees(lender, meta, extracted).await?;
     self.whole_compressed.clear(&mut self.admission);
-    self
-      .execute_delta_wave(lender, meta, tasks, holds, count_as_input)
-      .await
+    self.release_wave_holds();
+    Some(())
   }
 
   /// Attaches [`slates_git::unpack::DeltaTreeRootBytes`] to each extracted tree, preferring
@@ -1852,9 +1963,8 @@ impl<P> ReceivePack<P> {
     })
   }
 
-  /// Runs one wave of [`slates_git::unpack::DeltaTreeTask`]s across [`DeltaForestPool`] (17 cores)
-  /// while streaming and settling completed trees on Shard 0 in strict deterministic `0..len`
-  /// order, releasing each tree's owner-shard admission holds immediately after settlement.
+  /// Enqueues one wave of [`slates_git::unpack::DeltaTreeTask`]s onto [`DeltaForestPool`] and
+  /// drains it to completion while settling each completed tree immediately on Shard 0.
   async fn execute_delta_wave<L: crate::vcs_http::git::ShardLender>(
     &mut self,
     lender: &mut L,
@@ -1863,29 +1973,29 @@ impl<P> ReceivePack<P> {
     holds: Vec<Vec<slates_git::Hold>>,
     count_as_input: bool,
   ) -> Option<()> {
-    if tasks.is_empty() {
-      for tree_holds in holds {
-        for hold in tree_holds {
-          self.admission.release(hold);
-        }
-      }
+    self.enqueue_delta_tasks(meta, tasks, holds);
+    self.drain_delta_pool_blocking(lender, count_as_input).await
+  }
+
+  /// Drains every pending and in-flight tree in `self.delta_pool`, settling each tree on Shard 0
+  /// the instant its worker finishes so Shard 0 overlaps settlement continuously with all workers
+  /// and peak live `VerifiedDeltaTree` memory stays bounded to `O(workers)`.
+  async fn drain_delta_pool_blocking<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    count_as_input: bool,
+  ) -> Option<()> {
+    if !self.delta_pool.has_work() {
       return Some(());
     }
-    self.wave_holds.extend(holds);
-    self.delta_pool.start_wave(meta, tasks);
-    let mut wave_trees = 0u64;
     let mut wave_objects = 0u64;
-    while let Some(verified) = self.delta_pool.next_tree().await {
-      let tree_holds = self.wave_holds.pop_front().unwrap_or_default();
+    while let Some((tree_id, verified)) = self.delta_pool.next_tree().await {
+      let tree_holds = self.wave_holds.remove(&tree_id).unwrap_or_default();
       let tree_objects = u64::try_from(verified.items.len()).unwrap_or(u64::MAX);
-      wave_trees = wave_trees.saturating_add(1);
       wave_objects = wave_objects.saturating_add(tree_objects);
       lender.lend(|state| self.settle_delta_tree_on_shard(state, verified, tree_holds))?;
     }
-    self.release_wave_holds();
     lender.lend(|state| {
-      state.count(PUSH_PARALLEL_DELTA_TREES, wave_trees);
-      state.count(PUSH_PARALLEL_DELTA_OBJECTS, wave_objects);
       if count_as_input {
         state.count(PUSH_PHASE_INPUT_BATCHES, 1);
       } else {
@@ -1906,6 +2016,7 @@ impl<P> ReceivePack<P> {
     holds: Vec<slates_git::Hold>,
   ) {
     let began = slates_rt::futures::now_ns();
+    let tree_objects = u64::try_from(tree.items.len()).unwrap_or(u64::MAX);
     let (settled, err) = {
       let Self {
         repository,
@@ -1929,6 +2040,8 @@ impl<P> ReceivePack<P> {
     for hold in holds {
       self.admission.release(hold);
     }
+    state.count(PUSH_PARALLEL_DELTA_TREES, 1);
+    state.count(PUSH_PARALLEL_DELTA_OBJECTS, tree_objects);
     let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
     state.count(PUSH_PHASE_SETTLE_NS, elapsed);
     charge_step(state, self.repository, began, 0);

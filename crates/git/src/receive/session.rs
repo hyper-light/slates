@@ -691,6 +691,9 @@ pub struct Session<'s, H> {
   /// Any `.gitmodules` and `.gitattributes` entries referenced by pushed trees, checked once the pack
   /// is unpacked.
   special: Vec<super::fsck::SpecialBlob>,
+  /// Pack-offset-tagged special dotfile entries gathered from parallel delta-tree settlement, sorted
+  /// into deterministic pack-offset order before entering [`Checking`].
+  special_deferred: Vec<(u64, super::fsck::SpecialBlob)>,
   /// Bounded deduplicated tree targets accumulated during deferred worker verification, handed to
   /// [`Checking`] when entering connectivity checks.
   tree_edges: TreeEdgeSet,
@@ -713,6 +716,7 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       refused: None,
       refused_at: None,
       special: Vec::new(),
+      special_deferred: Vec::new(),
       tree_edges: TreeEdgeSet::default(),
       walk_counters: WalkCounters::default(),
       pack_len: 0,
@@ -901,13 +905,30 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     }
   }
 
+  /// Number of pack entries ingested into the active pack reader so far.
+  pub fn entries_len(&self) -> usize {
+    match &self.state {
+      State::Pack { reader, .. } | State::Resolving { reader, .. } => reader.entries_len(),
+      _ => 0,
+    }
+  }
+
   /// Pass 2A: extracts all waiting `OFS_DELTA` trees rooted at resolved entries.
   pub fn extract_ofs_delta_forest(
     &mut self,
   ) -> Result<Vec<unpack::ExtractedDeltaTree>, (u64, unpack::Refusal)> {
+    self.extract_ofs_delta_forest_up_to(usize::MAX)
+  }
+
+  /// Streaming Pass 2A: extracts waiting `OFS_DELTA` trees strictly before entry index `limit_at`
+  /// rooted at currently resolved entries.
+  pub fn extract_ofs_delta_forest_up_to(
+    &mut self,
+    limit_at: usize,
+  ) -> Result<Vec<unpack::ExtractedDeltaTree>, (u64, unpack::Refusal)> {
     match &mut self.state {
       State::Pack { reader, .. } | State::Resolving { reader, .. } => {
-        reader.extract_ofs_delta_forest()
+        reader.extract_ofs_delta_forest_up_to(limit_at)
       }
       _ => Ok(Vec::new()),
     }
@@ -958,13 +979,12 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
     let mut settled = Vec::with_capacity(tree.items.len());
     let mut first_error = tree.first_error;
     for item in tree.items {
-      match settle_one_delta_item(
-        reader,
-        repository,
-        (&mut self.refused, &mut self.refused_at, &mut self.special),
-        item,
-        admission,
-      ) {
+      let mut fsck = DeferredFsck {
+        refused: &mut self.refused,
+        refused_at: &mut self.refused_at,
+        special: &mut self.special_deferred,
+      };
+      match settle_one_delta_item(reader, repository, &mut fsck, item, admission) {
         Ok(object) => settled.push(object),
         Err(err) => first_error = Some(unpack::pick_earlier_refusal(first_error, err)),
       }
@@ -1103,13 +1123,12 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
         admission.release(item.hold);
         continue;
       }
-      match settle_one_verified(
-        reader,
-        repository,
-        (&mut self.refused, &mut self.refused_at, &mut self.special),
-        item,
-        admission,
-      ) {
+      let mut fsck = DeferredFsck {
+        refused: &mut self.refused,
+        refused_at: &mut self.refused_at,
+        special: &mut self.special_deferred,
+      };
+      match settle_one_verified(reader, repository, &mut fsck, item, admission) {
         Ok(object) => settled.push(object),
         Err(refusal) => first_error = Some(refusal),
       }
@@ -1376,7 +1395,12 @@ impl<'s, H: HiddenRefs> Session<'s, H> {
       }),
       (unpacked, _) => unpacked,
     };
-    let special = core::mem::take(&mut self.special);
+    let mut special = core::mem::take(&mut self.special);
+    let mut special_deferred = core::mem::take(&mut self.special_deferred);
+    if !special_deferred.is_empty() {
+      special_deferred.sort_by_key(|(offset, _)| *offset);
+      special.extend(special_deferred.into_iter().map(|(_, blob)| blob));
+    }
     let mut tree_edges = core::mem::take(&mut self.tree_edges);
     if unpacked.is_err() {
       tree_edges.release(admission);
@@ -1589,17 +1613,20 @@ fn record_fsck_at(
   }
 }
 
+/// Mutable session `fsck` accumulator updated during deferred and parallel delta-tree settlement.
+struct DeferredFsck<'a> {
+  refused: &'a mut Option<(ObjectId, crate::objects::FsckId)>,
+  refused_at: &'a mut Option<u64>,
+  special: &'a mut Vec<(u64, super::fsck::SpecialBlob)>,
+}
+
 /// Settles one worker-verified object into `reader` and the session's `fsck` state, releasing
 /// `item.hold` and returning the typed [`unpack::Refusal`] if verification failed or
 /// [`unpack::Reader::settle_named`] refused settlement.
 fn settle_one_verified<R: Repository + ?Sized>(
   reader: &mut unpack::Reader<'static, NoIndex>,
   repository: &R,
-  (refused, refused_at, special): (
-    &mut Option<(ObjectId, crate::objects::FsckId)>,
-    &mut Option<u64>,
-    &mut Vec<super::fsck::SpecialBlob>,
-  ),
+  fsck: &mut DeferredFsck<'_>,
   item: VerifiedObject,
   admission: &mut Admission,
 ) -> Result<SettledObject, unpack::Refusal> {
@@ -1622,9 +1649,11 @@ fn settle_one_verified<R: Repository + ?Sized>(
     && !repository.holds(&body.id)
   {
     if let Some(finding) = body.fsck_refusal {
-      record_fsck_at(refused, refused_at, item.offset, body.id, finding);
-    } else if refused.is_none() {
-      special.extend(body.special);
+      record_fsck_at(fsck.refused, fsck.refused_at, item.offset, body.id, finding);
+    } else if fsck.refused.is_none() {
+      fsck
+        .special
+        .extend(body.special.into_iter().map(|blob| (item.offset, blob)));
     }
   }
   Ok(SettledObject {
@@ -1650,11 +1679,7 @@ fn settle_one_verified<R: Repository + ?Sized>(
 fn settle_one_delta_item<R: Repository + ?Sized>(
   reader: &mut unpack::Reader<'static, NoIndex>,
   repository: &R,
-  (refused, refused_at, special): (
-    &mut Option<(ObjectId, crate::objects::FsckId)>,
-    &mut Option<u64>,
-    &mut Vec<super::fsck::SpecialBlob>,
-  ),
+  fsck: &mut DeferredFsck<'_>,
   item: VerifiedDeltaItem,
   admission: &mut Admission,
 ) -> Result<SettledObject, (u64, unpack::Refusal)> {
@@ -1671,9 +1696,11 @@ fn settle_one_delta_item<R: Repository + ?Sized>(
     && !repository.holds(&body.id)
   {
     if let Some(finding) = body.fsck_refusal {
-      record_fsck_at(refused, refused_at, item.offset, body.id, finding);
-    } else if refused.is_none() {
-      special.extend(body.special);
+      record_fsck_at(fsck.refused, fsck.refused_at, item.offset, body.id, finding);
+    } else if fsck.refused.is_none() {
+      fsck
+        .special
+        .extend(body.special.into_iter().map(|blob| (item.offset, blob)));
     }
   }
   let hold = admission
