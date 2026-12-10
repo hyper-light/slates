@@ -431,6 +431,39 @@ struct PositionsApart {
   taken: bool,
   /// The tables out to be built.
   out: usize,
+  /// What the tables out charge the store until they are adopted, a window each: a table's most.
+  charged: u64,
+}
+
+impl PositionsApart {
+  /// Whether the rows in `ids` are a table's: as many as fill one, or the last.
+  fn is_table(&self) -> bool {
+    !self.ids.is_empty() && (self.taken || self.ids.len() >= self.rows)
+  }
+
+  /// Charges `store` for one more table out: whether it may go. One always may, so a store with no room to spare
+  /// builds them one after another, as its own turns would.
+  fn admit(&mut self, store: &mut ContentStore) -> bool {
+    let window = crate::to_u64(store.window());
+    let charged = store.charge(window).is_ok();
+    if charged {
+      self.charged = self.charged.saturating_add(window);
+    }
+    charged || self.out == 0
+  }
+
+  /// Gives back what one table out charged, as it is adopted, or every one's where `all` are given up.
+  fn give_back(&mut self, store: &mut ContentStore, all: bool) -> Result<(), StoreRefused> {
+    let given = if all {
+      self.charged
+    } else {
+      self.charged.min(crate::to_u64(store.window()))
+    };
+    self.charged = self.charged.saturating_sub(given);
+    store
+      .discharge(given)
+      .map_err(|refused| IndexRefused::from(refused).into())
+  }
 }
 
 /// A staging's step.
@@ -629,9 +662,17 @@ fn abandon_step(step: &mut Step, store: &mut ContentStore) -> Result<(), StoreRe
     Step::Fresh { fork, .. } | Step::Positions { fork, .. } => {
       fork.release(store).map_err(StoreRefused::from)
     }
-    Step::Rows { fork, builder, .. }
-    | Step::PositionRows { fork, builder, .. }
-    | Step::Sealing { fork, builder, .. } => {
+    Step::PositionRows {
+      fork,
+      builder,
+      apart,
+      ..
+    } => {
+      let charged = apart.map_or(Ok(()), |mut apart| apart.give_back(store, true));
+      let run = builder.abort(store).and(fork.release(store));
+      charged.and(run.map_err(StoreRefused::from))
+    }
+    Step::Rows { fork, builder, .. } | Step::Sealing { fork, builder, .. } => {
       let first = builder.abort(store);
       let second = fork.release(store);
       first.and(second).map_err(StoreRefused::from)
@@ -1377,17 +1418,19 @@ fn positions_apart_batch(
     let HelperAnswer::Tables(tables) = answer else {
       return Err(IndexRefused::LayerMissing.into());
     };
-    builder.adopt_prebuilt_tables(store, &tables?)?;
     apart.out = apart.out.saturating_sub(1);
+    apart.give_back(store, false)?;
+    builder.adopt_prebuilt_tables(store, &tables?)?;
     return Ok(BatchOutcome::Worked(1));
   }
-  if !apart.taken && apart.out < helpers.width() {
+  if !apart.taken && !apart.is_table() {
     // Derived: the slots of a table's rows were they of one kind, a kind's worth at most passed over a row.
     let slots = apart.rows.saturating_mul(KIND_COUNT);
     apart.taken = cursor.collect(fresh, kinds, &mut apart.ids, (apart.rows, slots));
-    if !apart.ids.is_empty() && (apart.taken || apart.ids.len() >= apart.rows) {
-      hand_positions(store.window(), helpers, apart);
-    }
+    return Ok(BatchOutcome::Worked(1));
+  }
+  if apart.is_table() && apart.out < helpers.width() && apart.admit(store) {
+    hand_positions(store.window(), helpers, apart);
     return Ok(BatchOutcome::Worked(1));
   }
   if apart.out > 0 {
@@ -1552,6 +1595,7 @@ fn positions_apart(
     ids: Vec::new(),
     taken: false,
     out: 0,
+    charged: 0,
   })
 }
 
@@ -3192,6 +3236,37 @@ mod tests {
       keys(&rows),
       "one order whatever came first"
     );
+  }
+
+  /// W13.2-E item 3 abandoned. Do: stage a push a unit a turn with helpers whose answers come late, and abandon it at
+  /// the first turn that finds two of its position tables out. Expect: the two charged to the store, and nothing held or
+  /// charged once the staging and the push are given back.
+  #[test]
+  fn a_staging_abandoned_with_tables_out_gives_their_charge_back() {
+    let objects = make_sha1_blobs("out-blob", RADIX_BUCKETS);
+    let mut store = ContentStore::new(TEST_BUDGET, TEST_WINDOW).unwrap();
+    let mut repo = Repository::new(ObjectFormat::Sha1);
+    let mut push = admit_packed_objects(&mut store, &objects);
+    let mut staging = repo
+      .sealing(&mut store, &mut push)
+      .unwrap()
+      .helped_by(Some(Box::new(LateHelpers::new(4, 9))));
+    let out = |step: &super::Step| match step {
+      super::Step::PositionRows {
+        apart: Some(apart), ..
+      } => (apart.out, apart.charged),
+      _ => (0, 0),
+    };
+    step_until(&mut repo, &mut store, &mut push, &mut staging, |step| {
+      out(step).0 == 2
+    });
+    let windows = u64::try_from(2 * TEST_WINDOW).unwrap();
+    assert_eq!(out(&staging.step), (2, windows));
+    assert!(store.charged() >= windows);
+    staging.abandon(&mut store).unwrap();
+    push.abandon(&mut store).unwrap();
+    repo.release(&mut store).unwrap();
+    assert_eq!((store.len(), store.used(), store.charged()), (0, 0, 0));
   }
 
   /// W13.2-E item 3's way out. Do: stage the same push with helpers whose answers never come. Expect: the staging is

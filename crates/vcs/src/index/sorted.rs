@@ -89,11 +89,6 @@ impl PrebuiltTable {
   pub(crate) fn hashed(&self) -> (ContentId, &[u8]) {
     (self.identity, &self.bytes)
   }
-
-  /// Its rows.
-  pub fn rows(&self) -> u64 {
-    self.rows
-  }
 }
 
 /// A piece of a bulk staging's work that owns everything it reads, so it runs on any thread.
