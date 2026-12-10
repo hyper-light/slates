@@ -945,7 +945,7 @@ impl PendingBuffered {
 #[derive(Debug, Default)]
 struct RowJournal {
   before: std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-  /// The bytes of `before`'s keys and rows.
+  /// The memory `before`'s entries take, their keys and rows with them.
   bytes: usize,
 }
 
@@ -961,9 +961,13 @@ impl RowJournal {
     }
     let mut held = Vec::new();
     let held = rows.get(key, &mut held)?.then_some(held);
-    let added = key.len().saturating_add(held.as_ref().map_or(0, Vec::len));
+    let entry = (key.to_vec(), held);
+    let bytes = entry.1.as_ref().map_or(0, Vec::len);
+    let added = size_of_val(&entry)
+      .saturating_add(key.len())
+      .saturating_add(bytes);
     self.bytes = self.bytes.saturating_add(added);
-    self.before.insert(key.to_vec(), held);
+    self.before.insert(entry.0, entry.1);
     Ok(())
   }
 

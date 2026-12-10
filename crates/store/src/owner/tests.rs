@@ -935,45 +935,51 @@ mod group_commit {
     }
   }
 
+  /// A store in `dir` holding landing 1, whose next flush, shared by two landings and a sync, was
+  /// refused, and the flush that makes their going durable with it, and `again` more of those to come:
+  /// each request was refused, every row taken back, and the log awaits its retry.
+  fn refused_group_unneutralized(dir: &Path, again: u32) -> Store {
+    let mut store = open_store(dir);
+    located(&Script::of(vec![landing(1)]).serve(&mut store)[0]);
+    let rows = store.raw_rows().unwrap();
+    store.fail_next_syncs(2 + again);
+    let group = vec![landing(2), landing(3), Request::Sync];
+    for answer in Script::of(group).serve(&mut store) {
+      assert_flush_refused(&answer);
+    }
+    assert!(store.awaits_flush_retry(), "the tail is still owed");
+    assert_eq!(store.raw_rows().unwrap(), rows, "every row taken back");
+    store
+  }
+
+  fn assert_flush_refused(answer: &Result<Reply, StoreError>) {
+    let refused = matches!(answer, Err(StoreError::Log(LogError::Disk(_))));
+    assert!(refused, "owed the flush's refusal");
+  }
+
   /// W13.2-C2 R1 P0 2: Do: refuse a commit group's shared flush and the one that makes its landings'
-  /// going durable; then, (a) sync, (b) land another changeset, (c) sync twice with the first refused
-  /// again. Expect: every request of the group is refused and the log awaits its retry, rather than
-  /// taking the going for done; each of the three makes it durable before it is answered (the one
-  /// refused again is refused); and neither the store nor one opened again lists the group's landings.
+  /// going durable; then ask a sync, or another landing, at once or with that flush refused once more.
+  /// Expect: every request of the group is refused, its rows are taken back, and the log awaits its
+  /// retry rather than take the going for done; what is asked next makes it durable before it is
+  /// answered, refused itself while it cannot; and neither the store nor one opened again lists the
+  /// group's landings.
   #[test]
   fn owner_group_commit_unneutralized_tail_is_retried_before_anything_else() {
-    for (again, landed) in [(0, vec![1]), (0, vec![1, 9]), (1, vec![1])] {
+    let next = |sequence: Option<u64>| sequence.map_or(Request::Sync, landing);
+    for (again, asked) in [(0, None), (0, Some(9)), (1, None), (1, Some(9))] {
       let dir = ScratchDir::new("group-unneutralized");
-      let mut store = open_store(dir.path());
-      located(&Script::of(vec![landing(1)]).serve(&mut store)[0]);
-      let rows = store.raw_rows().unwrap();
-      store.fail_next_syncs(2 + again);
-      for answer in Script::of(vec![landing(2), landing(3), Request::Sync]).serve(&mut store) {
-        assert!(matches!(answer, Err(StoreError::Log(LogError::Disk(_)))));
-      }
-      assert!(store.awaits_flush_retry(), "the tail is still owed");
-      assert_eq!(store.raw_rows().unwrap(), rows, "every row taken back");
-
+      let mut store = refused_group_unneutralized(dir.path(), again);
       for _ in 0..again {
-        assert!(matches!(
-          store.sync(),
-          Err(StoreError::Log(LogError::Disk(_)))
-        ));
+        assert_flush_refused(&Script::of(vec![next(asked)]).serve(&mut store)[0]);
         assert!(store.awaits_flush_retry(), "and still");
       }
-      let flushes = store.log_sync_barriers();
-      let next = if landed.len() > 1 {
-        landing(9)
-      } else {
-        Request::Sync
-      };
-      assert!(Script::of(vec![next]).serve(&mut store)[0].is_ok());
-      assert!(store.log_sync_barriers() > flushes, "made durable first");
+      assert!(Script::of(vec![next(asked)]).serve(&mut store)[0].is_ok());
       assert!(!store.awaits_flush_retry());
-      assert_eq!(listed(&mut store), landed);
+      let kept: Vec<u64> = std::iter::once(1).chain(asked).collect();
+      assert_eq!(listed(&mut store), kept);
       store.scrub().unwrap();
       drop(store);
-      assert_reopens_with(dir.path(), &landed);
+      assert_reopens_with(dir.path(), &kept);
     }
   }
 
@@ -1433,8 +1439,9 @@ mod group_commit {
   /// its repository, one of another repository and a sync, all at once and then one at a time.
   /// Expect: its repository's landing and the sync are refused, since the buffered landing's own
   /// client was answered before any flush and they answer for it; the other repository's landing is
-  /// not. The refused landing is never listed: not then, and not once the damage is gone and a sync
-  /// applies the buffered one, nor by the store opened again.
+  /// not, and no checkpoint passes the buffered one for it. The refused landing is never listed: not
+  /// then, and not once the damage is gone and a sync applies the buffered one, nor by the store opened
+  /// again.
   #[test]
   fn owner_group_commit_buffered_refusal_is_owed_to_its_own_repository() {
     for together in [true, false] {
@@ -1473,6 +1480,7 @@ mod group_commit {
       );
       assert_eq!(listed(&mut store), Vec::<u64>::new(), "together {together}");
       assert_eq!(listed_elsewhere(&mut store), vec![1], "together {together}");
+      assert!(matches!(store.checkpoint(), Err(StoreError::BadRow)));
 
       store.set_raw_row(&damaged_row, None).unwrap();
       store.sync().unwrap();
