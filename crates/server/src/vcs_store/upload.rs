@@ -11278,44 +11278,32 @@ pub(crate) mod w12d_tests {
     assert_eq!(extract_v2_pack(&wire), expected_pack);
   }
 
-  /// Exercises a REAL unpolled `InFlight` stall across two concurrent `DirectPackParallel` clones
-  /// on a 3-helper-equivalent FD budget (`min(workers, 3) * INBOX_SLOTS`): neither stalled wave is
-  /// polled to `Ready`, extra worker `FdPermit`s must return immediately on worker completion (at
-  /// most 1 base FD held per stalled clone), a 3rd healthy `Upload<ShardStores>` clone must still
-  /// stream 100% in parallel, and resuming both stalled clones finishes byte-exact with 0 leaks.
-  async fn assert_unpolled_stalled_clones_release_extra_fds(
+  /// A stalled `DirectPackParallel` stream alongside its already-emitted Wave 1 wire bytes and
+  /// remaining-data flag.
+  type StalledDirectStream = (DirectPackParallel, Vec<u8>, bool);
+
+  /// Stalls two concurrent unpolled `DirectPackParallel` streams under `STALL_WAVE_PIN` and
+  /// asserts extra worker `FdPermit`s return immediately on worker completion (at most 1 base FD
+  /// held per stalled clone).
+  async fn stall_two_unpolled_direct_streams(
     repo_id: RepositoryId,
-    commit_id: ObjectId,
-    expected_pack: &[u8],
+    pack_len: u64,
     fd_counter: &'static crate::vcs_store::parallel_read::PaddedAtomicUsize,
-  ) {
-    use crate::vcs_store::parallel_read::FdPermitBatch;
-    use core::sync::atomic::Ordering;
-    /// Shape: cap simulated small helper pool at 3 workers (`6` FDs) matching small CI runners.
-    const SMALL_WORKERS_CAP: usize = 3;
+    filler_held: usize,
+    small_pool: usize,
+  ) -> [StalledDirectStream; 2] {
     /// Shape: 2 MiB budget pin keeping Wave 1 + Wave 2 bounded to ~7 x 64 KiB extents per wave.
     const STALL_WAVE_PIN: u64 = 2 << 20;
 
-    let budget_before = shard_unreserved_budget();
-    let workers = crate::bulk_pool::worker_count();
-    let ceiling = direct_fd_ceiling(workers);
-    let small_pool = workers
-      .min(SMALL_WORKERS_CAP)
-      .max(1)
-      .saturating_mul(crate::bulk_pool::INBOX_SLOTS);
-    let filler = FdPermitBatch::try_acquire_up_to(ceiling.saturating_sub(small_pool), ceiling);
-    let filler_held = filler.count();
-    let pack_len = to_u64(expected_pack.len());
-
     let pin = pin_shard_admittable_to(STALL_WAVE_PIN);
-    let (mut s1, mut w1, m1) = start_unpolled_stalled_direct_stream(repo_id, pack_len).await;
+    let first = start_unpolled_stalled_direct_stream(repo_id, pack_len).await;
     let held_after_1 = wait_fd_count_at_most(fd_counter, filler_held.saturating_add(1)).await;
     assert!(
       held_after_1 <= filler_held.saturating_add(1),
       "stalled unpolled clone 1 must hold <= 1 base FD (held {} of {small_pool} free FDs)",
       held_after_1.saturating_sub(filler_held)
     );
-    let (mut s2, mut w2, m2) = start_unpolled_stalled_direct_stream(repo_id, pack_len).await;
+    let second = start_unpolled_stalled_direct_stream(repo_id, pack_len).await;
     let held_after_2 = wait_fd_count_at_most(fd_counter, filler_held.saturating_add(2)).await;
     assert!(
       held_after_2 <= filler_held.saturating_add(2),
@@ -11323,17 +11311,28 @@ pub(crate) mod w12d_tests {
       held_after_2.saturating_sub(filler_held)
     );
     release_shard_pin(pin);
+    [first, second]
+  }
 
-    if small_pool > 2 {
-      assert_healthy_clone_streams_parallel(repo_id, commit_id, expected_pack).await;
-    }
+  /// Resumes both stalled `DirectPackParallel` streams to completion and asserts byte-exact pack
+  /// output plus zero leaked `ShardBudget` and zero leaked `FdPermit`s.
+  async fn resume_stalled_direct_streams_and_assert_zero_leaks(
+    stalled: [StalledDirectStream; 2],
+    expected_pack: &[u8],
+    budget_before: u64,
+    fd_counter: &'static crate::vcs_store::parallel_read::PaddedAtomicUsize,
+  ) {
+    use core::sync::atomic::Ordering;
 
-    drop(filler);
-    drain_resumed_direct_stream(&mut s1, &mut w1, m1).await;
-    drain_resumed_direct_stream(&mut s2, &mut w2, m2).await;
-    drop((s1, s2));
-    assert_eq!(extract_v2_pack(&w1), expected_pack);
-    assert_eq!(extract_v2_pack(&w2), expected_pack);
+    let [
+      (mut first_stream, mut first_wire, first_more),
+      (mut second_stream, mut second_wire, second_more),
+    ] = stalled;
+    drain_resumed_direct_stream(&mut first_stream, &mut first_wire, first_more).await;
+    drain_resumed_direct_stream(&mut second_stream, &mut second_wire, second_more).await;
+    drop((first_stream, second_stream));
+    assert_eq!(extract_v2_pack(&first_wire), expected_pack);
+    assert_eq!(extract_v2_pack(&second_wire), expected_pack);
     assert_eq!(
       shard_unreserved_budget(),
       budget_before,
@@ -11345,6 +11344,49 @@ pub(crate) mod w12d_tests {
       "stalled unpolled waves must leak 0 FD permits"
     );
     let _ = crate::state::with_state(|s| s.store.release_idle());
+  }
+
+  /// Exercises a REAL unpolled `InFlight` stall across two concurrent `DirectPackParallel` clones
+  /// on a 3-helper-equivalent FD budget (`workers.clamp(1, 3) * INBOX_SLOTS`): neither stalled
+  /// wave is polled to `Ready`, extra worker `FdPermit`s must return immediately on worker
+  /// completion (at most 1 base FD held per stalled clone), a 3rd healthy `Upload<ShardStores>`
+  /// clone must still stream 100% in parallel, and resuming both stalled clones finishes
+  /// byte-exact with 0 leaks.
+  async fn assert_unpolled_stalled_clones_release_extra_fds(
+    repo_id: RepositoryId,
+    commit_id: ObjectId,
+    expected_pack: &[u8],
+    fd_counter: &'static crate::vcs_store::parallel_read::PaddedAtomicUsize,
+  ) {
+    use crate::vcs_store::parallel_read::FdPermitBatch;
+    /// Shape: cap simulated small helper pool at 3 workers (`6` FDs) matching small CI runners.
+    const SMALL_WORKERS_CAP: usize = 3;
+
+    let budget_before = shard_unreserved_budget();
+    let workers = crate::bulk_pool::worker_count();
+    let ceiling = direct_fd_ceiling(workers);
+    let small_pool = workers
+      .clamp(1, SMALL_WORKERS_CAP)
+      .saturating_mul(crate::bulk_pool::INBOX_SLOTS);
+    let filler = FdPermitBatch::try_acquire_up_to(ceiling.saturating_sub(small_pool), ceiling);
+    let filler_held = filler.count();
+    let pack_len = to_u64(expected_pack.len());
+
+    let stalled =
+      stall_two_unpolled_direct_streams(repo_id, pack_len, fd_counter, filler_held, small_pool)
+        .await;
+    if small_pool > 2 {
+      assert_healthy_clone_streams_parallel(repo_id, commit_id, expected_pack).await;
+    }
+
+    drop(filler);
+    resume_stalled_direct_streams_and_assert_zero_leaks(
+      stalled,
+      expected_pack,
+      budget_before,
+      fd_counter,
+    )
+    .await;
   }
 
   /// W13.2-A3a: Do (1) stall two `DirectPackParallel` clones with unpolled `InFlight` overlapped
