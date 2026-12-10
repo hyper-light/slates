@@ -252,6 +252,29 @@ pub(crate) trait StoreLender {
     None
   }
 
+  /// Captures any single-pack partial-clone seed recorded by `packs` during `PackSource::begin`
+  /// so the caller can prepare a parallel verified partial-pack stream (`PartialPackParallel`).
+  fn take_partial_pack_seed(
+    _packs: &mut Self::Packs,
+  ) -> Option<crate::vcs_store::upload::PartialPackSeed> {
+    None
+  }
+
+  /// Plans and verifies the first wave of a parallel partial-pack stream from `seed`, returning
+  /// `Ok(Some(output_pack_len))` once Wave 1 is verified and ready (`Content-Length` latchable),
+  /// `Ok(None)` to fall back seamlessly to serial `Answer::write_within`, or
+  /// `Err(DirectPackSlabError)` on a corrupt pack block / CRC32 mismatch.
+  async fn prepare_partial_pack(
+    &mut self,
+    _repository: RepositoryId,
+    _hold: Option<&Self::Hold>,
+    _made: &Answer<<Self::Packs as PackSource>::Pack>,
+    _seed: crate::vcs_store::upload::PartialPackSeed,
+    _prefetch: &mut crate::vcs_store::upload::PackPrefetch,
+  ) -> Result<Option<u64>, DirectPackSlabError> {
+    Ok(None)
+  }
+
   /// Attempts to produce the next pre-framed wire slab for a `DirectPack` stream via parallel
   /// verified extent reads (`StoreHandle::plan_payload_span` + `BulkPool`
   /// `read_and_verify_extent` + fused sideband framing). Returns `None` when not eligible (non-
@@ -807,6 +830,7 @@ impl<L: StoreLender + Clone> UploadServices<L> {
       remote_link: RemoteLinkBatch::default(),
       resident: Resident::new(),
       prefetch: crate::vcs_store::upload::PackPrefetch::default(),
+      partial_seed: None,
       reading: crate::vcs_store::read_through::Reading::default(),
       last_away: None,
       fetch_turn: None,
@@ -962,6 +986,8 @@ pub(crate) struct Upload<L: StoreLender> {
   /// Bounded pipelined `Away`-window prefetch queue overlapping `StoreHandle` piece reads with TCP
   /// writes across Path A (`DirectPack` bypass) and Path B (`Order`/`Loose` read-ahead).
   prefetch: crate::vcs_store::upload::PackPrefetch,
+  /// Pending single-pack partial-clone seed captured on `PackSource::begin` for parallel assembly.
+  partial_seed: Option<crate::vcs_store::upload::PartialPackSeed>,
   /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
   /// `reply` turn reads it (`vcs_store::read_through::Reading`).
   reading: crate::vcs_store::read_through::Reading,
@@ -1310,10 +1336,62 @@ impl<L: StoreLender> Upload<L> {
       PostCacheDecision::Plain | PostCacheDecision::Served => None,
     };
     if let Some(made) = self.request_answer(pending, gone).await? {
+      if let Some(seed) = self.partial_seed.take() {
+        let prepared = self.try_prepare_partial_pack(&made, seed, gone).await?;
+        if let Some(out_pack_len) = prepared {
+          self.latch_partial_fixed_len(&made, out_pack_len);
+          self.answer = Some(made);
+          return Ok(());
+        }
+      }
       self.latch_live_fixed_len(&made);
       self.answer = Some(made);
     }
     Ok(())
+  }
+
+  /// Plans and cryptographically verifies Wave 1 of a parallel partial-pack stream, racing
+  /// `BulkPool` I/O against `gone` before HTTP headers commit.
+  async fn try_prepare_partial_pack(
+    &mut self,
+    made: &Answer<<L::Packs as PackSource>::Pack>,
+    seed: crate::vcs_store::upload::PartialPackSeed,
+    gone: Option<ClientGone<'_>>,
+  ) -> Result<Option<u64>, Failed> {
+    let Self {
+      lender,
+      repository,
+      generation,
+      prefetch,
+      ..
+    } = self;
+    let res = race_optional_client_gone(
+      lender.prepare_partial_pack(*repository, generation.as_ref(), made, seed, prefetch),
+      gone,
+    )
+    .await?;
+    match res {
+      Ok(len) => Ok(len),
+      Err(err) => {
+        self.mid_pack_failed = Some(err.status());
+        self.finish_live_reply();
+        Err(Failed(err.status()))
+      }
+    }
+  }
+
+  /// Latches exact `Content-Length` for a pre-verified parallel partial-pack stream when
+  /// `self.allow_fixed_reply` is enabled and the answer is fresh at offset 0.
+  fn latch_partial_fixed_len(
+    &mut self,
+    made: &Answer<<L::Packs as PackSource>::Pack>,
+    output_pack_len: u64,
+  ) {
+    if !self.allow_fixed_reply {
+      self.fixed_len = None;
+      return;
+    }
+    self.fixed_len = made.direct_pack_reply_len(output_pack_len);
   }
 
   /// Checks `EdgeCache` for a `POST` (`ls-refs` first, then cacheable fresh `fetch` pack image)
@@ -1576,15 +1654,53 @@ impl<L: StoreLender> Upload<L> {
     }
   }
 
-  /// Attempts one parallel verified `DirectPack` slab turn, racing `BulkPool` I/O against `gone`,
-  /// teeing exact framed wire bytes into `pack_capture`, accounting bytes on `generation`, and
-  /// settling/aborting cleanly on completion or typed verification error.
+  /// Prepares any deferred partial-pack seed captured after multi-turn negotiation (`blob:limit`)
+  /// before streaming the first slab.
+  async fn prepare_deferred_partial_pack(
+    &mut self,
+    gone: Option<ClientGone<'_>>,
+    strict_http_abort: bool,
+  ) -> Result<Option<DirectPackSlabStep>, Failed> {
+    let Some(seed) = self.partial_seed.take() else {
+      return Ok(None);
+    };
+    let Self {
+      lender,
+      repository,
+      generation,
+      answer,
+      prefetch,
+      ..
+    } = self;
+    let Some(made) = answer.as_ref() else {
+      return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+    };
+    let prepared = race_optional_client_gone(
+      lender.prepare_partial_pack(*repository, generation.as_ref(), made, seed, prefetch),
+      gone,
+    )
+    .await?;
+    match prepared {
+      Ok(_) => Ok(None),
+      Err(err) => self.fail_direct_pack_slab(err, strict_http_abort),
+    }
+  }
+
+  /// Attempts one parallel verified `DirectPack` or `PartialPack` slab turn, racing `BulkPool` I/O
+  /// against `gone`, teeing exact framed wire bytes into `pack_capture`, accounting bytes on
+  /// `generation`, and settling/aborting cleanly on completion or typed verification error.
   async fn try_direct_pack_slab(
     &mut self,
     gone: Option<ClientGone<'_>>,
     strict_http_abort: bool,
   ) -> Result<Option<DirectPackSlabStep>, Failed> {
     let _foreground = crate::vcs_store::foreground_turn();
+    if let Some(aborted) = self
+      .prepare_deferred_partial_pack(gone, strict_http_abort)
+      .await?
+    {
+      return Ok(Some(aborted));
+    }
     let outcome = {
       let Self {
         lender,
@@ -1714,12 +1830,18 @@ impl<L: StoreLender> Upload<L> {
       .unwrap_or(quantum)
       .min(*keepalive_ns)
       .max(quantum);
+    let mut captured_seed = None;
     let step = |served: &Served<'_>, packs: &mut L::Packs| {
-      step_within_quantum::<L>(
+      let written = step_within_quantum::<L>(
         (made, served, packs),
         (admission, out, before),
         (start, quantum, ceiling, target_bytes),
-      )
+        had_pack,
+      );
+      if !had_pack && made.pack_source().is_some() {
+        captured_seed = L::take_partial_pack_seed(packs);
+      }
+      written
     };
     let written = match generation.as_ref() {
       Some(held) if streaming_pack => lender.lend_held_objects(held, step),
@@ -1728,14 +1850,12 @@ impl<L: StoreLender> Upload<L> {
     }
     .ok_or(Failed(Status::SERVICE_UNAVAILABLE))?;
     reading.read();
-    if let Some(pack) = made.pack_source() {
-      lender
-        .kick_pack_prefetch(pack, resident, prefetch, written == Written::More)
-        .await;
+    if captured_seed.is_some() {
+      self.partial_seed = captured_seed;
     }
-    let held_room = made.held().is_some();
-    let held_away = made.held_away();
-    let pack_failed = had_pack && made.refusal().is_some();
+    let (held_room, held_away, pack_failed) = self
+      .finish_live_turn_prefetch(had_pack, written == Written::More)
+      .await?;
     self.record_live_turn_output(out, before);
     if held_room {
       drop(foreground);
@@ -1747,6 +1867,31 @@ impl<L: StoreLender> Upload<L> {
       return Ok(true);
     }
     self.settle_live_answer_turn(pack_failed, written, strict_http_abort)
+  }
+
+  /// Kicks pack prefetch when not handing off to deferred `PartialPackParallel`, and extracts
+  /// `(held_room, held_away, pack_failed)` from `self.answer`.
+  async fn finish_live_turn_prefetch(
+    &mut self,
+    had_pack: bool,
+    more: bool,
+  ) -> Result<(bool, Option<slates_git::store::packed::Waited>, bool), Failed> {
+    let Some(made) = self.answer.as_ref() else {
+      return Err(Failed(Status::INTERNAL_SERVER_ERROR));
+    };
+    if self.partial_seed.is_none()
+      && let Some(pack) = made.pack_source()
+    {
+      self
+        .lender
+        .kick_pack_prefetch(pack, &self.resident, &mut self.prefetch, more)
+        .await;
+    }
+    Ok((
+      made.held().is_some(),
+      made.held_away(),
+      had_pack && made.refusal().is_some(),
+    ))
   }
 
   /// Settles a non-paused `Answer::write_within` turn, aborting fixed-length replies cleanly on
@@ -1816,6 +1961,7 @@ impl<L: StoreLender> Upload<L> {
       &mut self.request,
       &mut self.charged_request,
     );
+    self.partial_seed = None;
     self.lender.release_pack_prefetch(&mut self.prefetch);
     self.lender.let_go_finished(
       self.repository,
@@ -1851,6 +1997,21 @@ fn settle_pack_capture(capture: &mut Option<super::cache::PackWriteGuard>, succe
   }
 }
 
+/// Returns `true` when `step_within_quantum` must exit immediately after one `write_within` unit.
+fn should_stop_quantum_step<L: StoreLender>(
+  made: &Answer<<L::Packs as PackSource>::Pack>,
+  written: Written,
+  had_pack: bool,
+  quantum: u64,
+) -> bool {
+  written != Written::More
+    || made.held().is_some()
+    || made.held_away().is_some()
+    || made.pack_source().is_some_and(L::pack_waiting)
+    || (!had_pack && made.pack_source().is_some())
+    || quantum == 0
+}
+
 /// Drives `made.write_within` inside one shard lend until `out` reaches `target_bytes`
 /// (`cached_chunk_bytes`), one shard quantum elapses while another task waits on the shard (so
 /// accept loops and sibling requests are never starved), `ceiling` elapses, or the answer
@@ -1863,6 +2024,7 @@ fn step_within_quantum<L: StoreLender>(
   ),
   (admission, out, before): (&mut Admission, &mut Vec<u8>, usize),
   (start, quantum, ceiling, target_bytes): (u64, u64, u64, usize),
+  had_pack: bool,
 ) -> Written {
   let _waiting = crate::vcs_store::WaitingScope::enter(served.repository);
   loop {
@@ -1872,13 +2034,7 @@ fn step_within_quantum<L: StoreLender>(
     }
     let mut spent = packs.turn();
     let written = made.write_within(served, packs, admission, out, left, &mut spent);
-    let stopped_pack = made.pack_source().is_some_and(L::pack_waiting);
-    if written != Written::More
-      || made.held().is_some()
-      || made.held_away().is_some()
-      || stopped_pack
-      || quantum == 0
-    {
+    if should_stop_quantum_step::<L>(made, written, had_pack, quantum) {
       return written;
     }
     let elapsed = slates_rt::futures::now_ns().saturating_sub(start);
@@ -2032,6 +2188,7 @@ impl<L: StoreLender> Drop for Upload<L> {
       self.remote_link.flush_final(&mut self.lender, owner_shard);
     }
     self.reading.read();
+    self.partial_seed = None;
     self.lender.release_pack_prefetch(&mut self.prefetch);
     release_request_buffer(
       &mut self.lender,
@@ -2148,14 +2305,15 @@ impl<L: StoreLender> Upload<L> {
       request,
       generation,
       pack_capture,
+      partial_seed,
       ..
     } = self;
     let held = lender.hold(*repository, reader).ok_or(unavailable)?;
     let mut last = None;
     let mut reading = crate::vcs_store::read_through::Reading::default();
     // A-855: a negotiation run past its room is held, not answered, until the room grows (`Upload::wait_for_room`).
-    let made = loop {
-      let (made, away) = lender
+    let (made, captured_seed) = loop {
+      let (made, away, seed) = lender
         .lend_held(&held, |served, packs| {
           let waiting = crate::vcs_store::WaitingScope::enter(served.repository);
           let made = upload::serve_in_turns(
@@ -2167,19 +2325,21 @@ impl<L: StoreLender> Upload<L> {
           )
           .holding();
           let away = waiting.take().filter(|_| made.refusal().is_some());
-          (made, away)
+          let seed = L::take_partial_pack_seed(packs);
+          (made, away, seed)
         })
         .ok_or(unavailable)?;
       reading.read();
       let Some(waited) = away.filter(|waited| last != Some(*waited)) else {
-        break made;
+        break (made, seed);
       };
       let Some(brought) = lender.bring_back(waited).await else {
-        break made;
+        break (made, seed);
       };
       reading.hold(brought);
       last = Some(waited);
     };
+    *partial_seed = captured_seed;
     if made.refusal().is_none()
       && let Some((key, owner_p, owner_gen)) = pending_capture
       && super::cache::partition_gen(owner_p) == owner_gen

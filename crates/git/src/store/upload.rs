@@ -3987,6 +3987,112 @@ fn to_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Compact per-entry metadata scanned from a clean single-pack repository's index for server-side
+/// `PackOrderTable` construction (W13.2-A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackRowMeta {
+  /// Byte offset of the entry inside the single packfile.
+  pub offset: u64,
+  /// Raw byte length of the entry (header + compressed payload).
+  pub raw_len: u64,
+  /// Uncompressed object length in bytes.
+  pub obj_len: u64,
+  /// Repository object position.
+  pub position: u64,
+  /// Base object position for delta entries; `None` for whole entries.
+  pub base_position: Option<u64>,
+  /// Git pack object kind number (`Kind::pack_number()`).
+  pub kind: u8,
+  /// Stored CRC32 over the raw entry bytes.
+  pub crc32: u32,
+}
+
+/// Immutable single-pack descriptor returned when a repository satisfies all structural
+/// preconditions for parallel partial-pack assembly (one self-contained pack, no base packs, no
+/// kept fragments, no unpacked loose objects, no external `REF_DELTA` bases).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SinglePackInfo {
+  /// Content id of the repository's single packfile.
+  pub pack_id: ContentId,
+  /// Byte length of the packfile (header + entries + trailer).
+  pub pack_len: u64,
+  /// Number of objects declared in the packfile header.
+  pub entry_count: u64,
+  /// Repository object hash format (SHA-1 or SHA-256).
+  pub format: ObjectFormat,
+}
+
+/// Returns [`SinglePackInfo`] iff `repository` is backed strictly by one self-contained packfile
+/// with zero base packs, zero kept fragments, zero unpacked objects, and zero external `REF_DELTA`
+/// entries.
+pub fn single_pack_partial_info(repository: &Repository) -> Option<SinglePackInfo> {
+  let (pack_id, meta) = repository.single_pack()?;
+  if meta.has_external_ref_deltas
+    || repository.has_base_packs()
+    || repository.has_unpacked_objects()
+    || repository.kept_fragment_bytes() > 0
+  {
+    return None;
+  }
+  Some(SinglePackInfo {
+    pack_id,
+    pack_len: meta.len,
+    entry_count: meta.entry_count,
+    format: repository.format(),
+  })
+}
+
+/// Scans every object row belonging to `pack_id` in `repository`'s index without heap-allocating
+/// per row (`rows::decode_order_meta`), invoking `visit` for each row and returning `false` if any
+/// row is malformed, lies outside `pack_id`, or causes `visit` to abort.
+pub fn scan_single_pack_rows(
+  repository: &Repository,
+  store: &ContentStore,
+  pack_id: ContentId,
+  mut visit: impl FnMut(PackRowMeta) -> bool,
+) -> bool {
+  let start: &[u8] = &[rows::OBJECT_KEY];
+  let end: &[u8] = &[rows::POSITION_KEY];
+  for row in repository.index().iter_range(store, (start, end)) {
+    let Some(content) = row.contents().next() else {
+      return false;
+    };
+    if content != pack_id {
+      return false;
+    }
+    let Some((kind, obj_len, position, Some(packed))) = rows::decode_order_meta(row.payload())
+    else {
+      return false;
+    };
+    let meta = PackRowMeta {
+      offset: packed.offset,
+      raw_len: packed.len,
+      obj_len,
+      position,
+      base_position: packed.base,
+      kind: kind.pack_number(),
+      crc32: packed.crc,
+    };
+    if !visit(meta) {
+      return false;
+    }
+  }
+  true
+}
+
+/// Writes a Git version-2 12-byte packfile header declaring `objects` entries into `out`
+/// (`crate::pack::put_header`).
+pub fn write_pack_header(objects: u32, out: &mut impl Out) {
+  pack::put_header(objects, out);
+}
+
+/// Computes the IEEE CRC32 checksum of raw Git pack entry bytes using `crc32fast`, matching
+/// `rows::PackedRow::crc` and `git index-pack`.
+#[inline]
+pub fn entry_crc32(bytes: &[u8]) -> u32 {
+  crc32fast::hash(bytes)
+}
+
 // The tests' switches, kept on the thread that streams.
 #[cfg(test)]
 thread_local! {

@@ -113,7 +113,10 @@ pub use repository::staging::Staging;
 pub use repository::{
   Found, IndexBases, Move, Repository, RepositoryHeld, StoreCounters, StoreRefused, Widening,
 };
-pub use upload::{Answered, Progress, Turn, Upload, UploadCounters, Versions};
+pub use upload::{
+  Answered, PackRowMeta, Progress, SinglePackInfo, Turn, Upload, UploadCounters, Versions,
+  entry_crc32, scan_single_pack_rows, single_pack_partial_info, write_pack_header,
+};
 
 #[cfg(test)]
 #[path = "../tests/store/mod.rs"]

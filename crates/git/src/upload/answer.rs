@@ -1238,6 +1238,40 @@ impl<K> Answer<K> {
     if !self.is_fresh_unpaused() || self.refusal.is_some() {
       return None;
     }
+    self.pack_start_wire_spec()
+  }
+
+  /// Returns `(remaining_head, band_packet_cap)` when this answer has an unrefused, unpaused,
+  /// unheld pack stream at byte 0 (`streaming` has buffered and framed zero bytes), including
+  /// multi-turn negotiated fetches (`blob:limit`) whose pre-pack header was already emitted.
+  pub fn pack_start_wire_spec(&self) -> Option<(&[u8], Option<core::num::NonZeroUsize>)> {
+    let streaming = self.fresh_pack_streaming()?;
+    let band_packet_cap = if streaming.framing.is_banded() {
+      Some(core::num::NonZeroUsize::new(
+        streaming.packet.min(MAX_BAND_DATA),
+      )?)
+    } else {
+      None
+    };
+    let head_start = if self.head_written == 0 && self.already > 0 {
+      self.already.min(self.head.len())
+    } else {
+      self.head_written.min(self.head.len())
+    };
+    Some((self.head.get(head_start..)?, band_packet_cap))
+  }
+
+  /// Returns the active [`Streaming`] handle iff this answer is unrefused, unpaused, unheld, and
+  /// has not buffered or framed any pack bytes yet.
+  fn fresh_pack_streaming(&self) -> Option<&Streaming<K>> {
+    if self.refusal.is_some()
+      || self.choosing.is_some()
+      || self.verifying.is_some()
+      || self.held.is_some()
+      || self.paused_away.is_some()
+    {
+      return None;
+    }
     let streaming = self.pack.as_ref()?;
     if streaming.closed
       || !streaming.data.is_empty()
@@ -1246,14 +1280,7 @@ impl<K> Answer<K> {
     {
       return None;
     }
-    let band_packet_cap = if streaming.framing.is_banded() {
-      Some(core::num::NonZeroUsize::new(
-        streaming.packet.min(MAX_BAND_DATA),
-      )?)
-    } else {
-      None
-    };
-    Some((self.head.as_slice(), band_packet_cap))
+    Some(streaming)
   }
 
   /// Computes the exact total HTTP/wire byte length (`head` + framed pack bytes + trailing flush
