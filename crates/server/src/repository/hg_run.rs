@@ -3044,7 +3044,12 @@ mod tests {
       let gone = slates_db::HostId(local.0 ^ 1);
       let (shard, shards) = on(|state| (state.shard, state.shards.clone()));
       // The shard a put to another node goes by is the node's first: one that does not run refuses it, bytes and all.
-      let unreachable = vec![u16::MAX, shard];
+      // This shard has the places after it, as many as make it the home of the empty texts every such segment has.
+      let empty = ContentId::of(&super::texts_section(&[], ([0; 32], None)));
+      let unreachable = (1..)
+        .map(|places| [vec![u16::MAX], vec![shard; places]].concat())
+        .find(|shards| homes::home_of(shards, &empty) == Some(shard))
+        .expect("a place of this shard's");
       let is_ours =
         |bytes: &[u8]| homes::home_of(&unreachable, &ContentId::of(bytes)) == Some(shard);
       let kept = (0u32..)
