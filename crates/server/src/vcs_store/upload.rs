@@ -2282,8 +2282,6 @@ struct PendingDirectWave {
   retained_per_bucket: Vec<u64>,
   popped_meta: u64,
   bounds: (u64, u64),
-  /// `true` iff this wave was genuinely launched onto `BulkPool` prior to emitting wave `N`.
-  overlapped: bool,
 }
 
 /// Parallel verified extent + in-place fused sideband framing streamer for Path A `DirectPack`
@@ -3186,7 +3184,6 @@ impl DirectPackParallel {
       retained_per_bucket: prepared.retained_per_bucket,
       popped_meta: prepared.popped_meta,
       bounds: prepared.bounds,
-      overlapped: true,
     });
   }
 
@@ -3214,7 +3211,7 @@ impl DirectPackParallel {
   }
 
   /// Awaits an already-launched [`PendingDirectWave`], queues its verified wire slabs, and
-  /// increments [`PREFETCH_OVERLAP_HITS`] strictly when `overlapped == true`.
+  /// increments [`PREFETCH_OVERLAP_HITS`].
   async fn complete_pending_wave(
     &mut self,
     pending: PendingDirectWave,
@@ -3225,7 +3222,6 @@ impl DirectPackParallel {
       retained_per_bucket,
       popped_meta,
       bounds,
-      overlapped,
     } = pending;
     let results = match state {
       PendingWaveState::Ready(results) => results,
@@ -3239,9 +3235,7 @@ impl DirectPackParallel {
         bounds,
       )
       .map_err(DirectStepError::Terminal)?;
-    if overlapped {
-      let _ = crate::state::with_state_counted(|state| state.count(PREFETCH_OVERLAP_HITS, 1));
-    }
+    let _ = crate::state::with_state_counted(|state| state.count(PREFETCH_OVERLAP_HITS, 1));
     Ok(())
   }
 
@@ -9807,6 +9801,20 @@ pub(crate) mod w12d_tests {
     now
   }
 
+  /// Verifies Wave `N` and Wave `N+1` both hold real positive live charges while their summed
+  /// live `ShardBudget` delta stays strictly `<= budget_cap` across every slab step.
+  fn check_tight_wave_peak(
+    (wave_n_live, wave_n1_live, slab0_released): (u64, u64, u64),
+    (live_both_waves, peak_live_delta, budget_cap): (u64, u64, u64),
+    wave2_launched: bool,
+  ) -> bool {
+    let basic = slab0_released > 0 && wave_n_live > 0;
+    let overlap_charged = !wave2_launched || (wave_n1_live > 0 && live_both_waves > slab0_released);
+    let within_cap =
+      wave_n_live.saturating_add(wave_n1_live) <= budget_cap && peak_live_delta <= budget_cap;
+    basic && overlap_charged && within_cap
+  }
+
   /// W13.2-A2 Deliverable 3: Proves true half-budget `DirectPackParallel` wave `N+1` overlap and
   /// strict cancellation on `ClientGone`:
   /// 1) A single-extent tiny `Away` pack (1 wave only) emits byte-exact pack bytes with
@@ -9915,8 +9923,11 @@ pub(crate) mod w12d_tests {
         .unwrap();
 
         // DirectPackParallel under tight 1 MiB budget: prove Wave N+1 launches strictly before
-        // returning Wave N slab 0 while never exceeding the 1 MiB ceiling across Wave N + N+1.
-        let pin = pin_shard_admittable_to(1 << 20);
+        // returning Wave N slab 0 while Wave N + Wave N+1 live summed charges stay > 0 and <= 1 MiB.
+        /// Shape: 1 MiB tight shard budget ceiling verifying half-budget Wave N + N+1 capping.
+        const TIGHT_BUDGET_CAP: u64 = 1 << 20;
+        let pin = pin_shard_admittable_to(TIGHT_BUDGET_CAP);
+        let committed_at_pin = crate::state::with_state(|s| s.store.budget.committed()).unwrap();
         let mut stream = make_staged_inline_stream(
           disk,
           pack_root,
@@ -9930,18 +9941,36 @@ pub(crate) mod w12d_tests {
         stream.plan_next_segment().await.ok().expect("plan segment");
         let first = stream.next_slab().await.ok().expect("wave 1 slab 0");
         let wave2_launched_before_emit = stream.pending_wave.is_some();
-        let tight_wave_peak_ok =
-          crate::state::with_state(|s| s.store.budget.admittable() <= (1 << 20)).unwrap();
+        let committed_both_waves =
+          crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let live_both_waves = committed_both_waves.saturating_sub(committed_at_pin);
+        let wave_n_live = to_u64(first.bytes.len()).saturating_add(stream.ready_held_bytes());
+        let wave_n1_live = stream.pending_wave.as_ref().map_or(0_u64, |pending| {
+          pending.retained_per_bucket.iter().copied().sum::<u64>()
+        });
+        let mut peak_live_delta = live_both_waves;
         let mut tight_pack_wire = first.bytes;
         let mut more = first.more;
         drop(first._budget);
+        let committed_after_slab0 =
+          crate::state::with_state(|s| s.store.budget.committed()).unwrap();
+        let slab0_released = committed_both_waves.saturating_sub(committed_after_slab0);
         while more {
           let step = stream.next_slab().await.ok().expect("next slab");
+          let cur_live = crate::state::with_state(|s| s.store.budget.committed())
+            .unwrap()
+            .saturating_sub(committed_at_pin);
+          peak_live_delta = peak_live_delta.max(cur_live);
           tight_pack_wire.extend_from_slice(&step.bytes);
           more = step.more;
           drop(step._budget);
         }
         drop(stream);
+        let tight_wave_peak_ok = check_tight_wave_peak(
+          (wave_n_live, wave_n1_live, slab0_released),
+          (live_both_waves, peak_live_delta, TIGHT_BUDGET_CAP),
+          wave2_launched_before_emit,
+        );
         release_shard_pin(pin);
         let overlap_hits =
           crate::state::with_state(|s| s.refusals.get(PREFETCH_OVERLAP_HITS).copied().unwrap_or(0))

@@ -21,13 +21,16 @@
 //!   LRU when the cap or live shard pressure tightens.
 
 use core::cell::RefCell;
+use core::cmp::Ordering;
 use core::mem::size_of;
 use std::collections::VecDeque;
 
 use slates_db::catalog::RepositoryId;
 use slates_git::entry::PACK_HEADER_LEN;
 use slates_git::object_name::ObjectFormat;
-use slates_git::store::{PackRowMeta, Repository, scan_single_pack_rows};
+use slates_git::store::{
+  PackRowCursor, PackRowMeta, PackRowScanStep, Repository, scan_single_pack_rows_step,
+};
 use slates_machine::{Derived, derived};
 use slates_vcs::{ContentId, ContentStore};
 
@@ -41,6 +44,62 @@ pub(crate) const PACK_ORDER_TABLE_HITS: &str = "vcs.git.upload.pack_order_table_
 /// Sentinel stored in [`PackEntryMeta::base_position`] for whole (non-delta) pack entries.
 /// Format: reserved maximum `u32` position sentinel (`u32::MAX`), never assigned to a valid entry.
 pub(crate) const NO_BASE_POSITION: u32 = u32::MAX;
+
+/// Derived: entries processed between A-783 shard clock checks (`32` entries = `1,280` bytes = 10
+/// Apple Silicon cache lines of `PackEntryMeta`), bounding clock-read overhead while yielding
+/// promptly on each shard step quantum (`~6 us`).
+pub(crate) const PACE_CHECK_STRIDE: usize = 32;
+
+/// Derived: cooperative leaf sub-slice ceiling for in-place offset sorting (`PACE_CHECK_STRIDE`
+/// entries sorted via `sort_unstable_by_key` before re-checking the shard turn pace).
+const SORT_LEAF_LEN: usize = PACE_CHECK_STRIDE;
+
+/// Cooperative A-783 turn pacer for Shard-0 `PackOrderTable` build, sort, validation, and
+/// planning loops so large packs never hold a shard continuously past its quantum without yielding.
+pub(crate) struct ShardTurnPace {
+  start_ns: u64,
+  quantum_ns: u64,
+  ceiling_ns: u64,
+}
+
+impl ShardTurnPace {
+  /// Starts a fresh cooperative shard turn anchored to `step_budget_ns` / `step_ceiling_ns`.
+  pub(crate) fn start() -> Self {
+    let quantum_ns = slates_rt::futures::step_budget_ns().unwrap_or(0);
+    let ceiling_ns = slates_rt::futures::step_ceiling_ns()
+      .unwrap_or(quantum_ns)
+      .max(quantum_ns);
+    Self {
+      start_ns: slates_rt::futures::now_ns(),
+      quantum_ns,
+      ceiling_ns,
+    }
+  }
+
+  /// Returns `true` when this turn has spent at least one shard quantum and either another task
+  /// waits on this shard (`others_waiting()`) or the lone-turn ceiling has elapsed (A-783).
+  #[inline]
+  pub(crate) fn should_yield(&self) -> bool {
+    if self.quantum_ns == 0 {
+      return false;
+    }
+    let elapsed = slates_rt::futures::now_ns().saturating_sub(self.start_ns);
+    elapsed >= self.quantum_ns
+      && (slates_rt::futures::others_waiting() || elapsed >= self.ceiling_ns)
+  }
+
+  /// Checks [`Self::should_yield`] strictly on [`PACE_CHECK_STRIDE`] boundaries.
+  #[inline]
+  pub(crate) fn should_yield_at_stride(&self, count: usize) -> bool {
+    count > 0 && count.checked_rem(PACE_CHECK_STRIDE) == Some(0) && self.should_yield()
+  }
+
+  /// Yields once to the shard executor and resets `start_ns` for the next cooperative slice.
+  pub(crate) async fn yield_turn(&mut self) {
+    slates_rt::futures::yield_now().await;
+    self.start_ns = slates_rt::futures::now_ns();
+  }
+}
 
 /// Compact offset-sorted pack entry metadata kept in [`PackOrderTable`] (40 bytes per entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +116,9 @@ pub(crate) struct PackEntryMeta {
   pub(crate) base_position: u32,
   /// Git pack object kind number (`Kind::pack_number()`).
   pub(crate) kind: u8,
+  /// Whether this entry's on-disk header has been verified as a canonical `OFS_DELTA` (always
+  /// `true` for whole entries; fits inside existing struct padding for zero extra RAM).
+  pub(crate) delta_verified: bool,
   /// Stored CRC32 over the raw entry bytes in the source packfile.
   pub(crate) crc32: u32,
 }
@@ -93,6 +155,7 @@ pub(crate) struct PackOrderTable {
   entries: Vec<PackEntryMeta>,
   max_position: u32,
   has_ref_delta: bool,
+  unverified_delta_count: usize,
   charged_bytes: u64,
   budget: ShardBudgetGuard,
 }
@@ -115,6 +178,12 @@ impl PackOrderTable {
   #[inline]
   pub(crate) const fn has_ref_delta(&self) -> bool {
     self.has_ref_delta
+  }
+
+  /// Whether every delta entry in this pack has already been verified as a canonical `OFS_DELTA`.
+  #[inline]
+  pub(crate) const fn all_deltas_verified(&self) -> bool {
+    self.unverified_delta_count == 0
   }
 }
 
@@ -196,6 +265,28 @@ impl PackOrderCache {
     freed
   }
 
+  /// Evicts least-recently-used tables OTHER than `keep` until at least `needed` bytes are freed.
+  fn evict_at_least_except(&mut self, keep: PackTableKey, needed: u64) -> u64 {
+    if needed == 0 {
+      return 0;
+    }
+    let mut freed = 0_u64;
+    let mut idx = 0_usize;
+    while freed < needed && idx < self.tables.len() {
+      if self.tables.get(idx).is_some_and(|t| t.key == keep) {
+        idx = idx.saturating_add(1);
+        continue;
+      }
+      if let Some(table) = self.tables.remove(idx) {
+        let bytes = table.charged_bytes;
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        freed = freed.saturating_add(bytes);
+        drop(table);
+      }
+    }
+    freed
+  }
+
   /// Evicts every cached table immediately, returning total bytes released.
   fn evict_all(&mut self) -> u64 {
     let freed = self.total_bytes;
@@ -215,16 +306,6 @@ impl PackOrderCache {
     }
     self.tables.back()
   }
-
-  /// Removes any prior entry for `key` before inserting a fresh table.
-  fn remove_key(&mut self, key: PackTableKey) {
-    if let Some(idx) = self.tables.iter().position(|table| table.key == key)
-      && let Some(removed) = self.tables.remove(idx)
-    {
-      self.total_bytes = self.total_bytes.saturating_sub(removed.charged_bytes);
-      drop(removed);
-    }
-  }
 }
 
 std::thread_local! {
@@ -242,35 +323,76 @@ pub(crate) struct ReservedPackTable {
 }
 
 impl ReservedPackTable {
-  /// Scans `repository` inside an active `lend_held_objects` closure and converts this reservation
-  /// into an offset-sorted, structurally validated [`PackOrderTable`].
-  pub(crate) fn populate(
-    mut self,
+  /// Scans one cooperative A-783 chunk of `repository`'s index into `self.entries`.
+  fn scan_slice(
+    &mut self,
     repository: &Repository,
     store: &ContentStore,
+    after: Option<PackRowCursor>,
+    expected: usize,
+    pace: &ShardTurnPace,
+  ) -> PackRowScanStep {
+    let pack = self.key.pack;
+    scan_single_pack_rows_step(
+      repository,
+      store,
+      pack,
+      after,
+      |row| {
+        if self.entries.len() >= expected {
+          return false;
+        }
+        let Some(meta) = convert_pack_row(row) else {
+          return false;
+        };
+        self.entries.push(meta);
+        true
+      },
+      |scanned| pace.should_yield_at_stride(scanned),
+    )
+  }
+
+  /// Cooperatively scans, sorts, and structurally validates `repository`'s single-pack index
+  /// across A-783 quantum-bounded slices so Shard 0 yields cleanly to peer tasks and R9
+  /// provisioning while building a large [`PackOrderTable`].
+  pub(crate) async fn populate_cooperative<F>(
+    mut self,
     format: ObjectFormat,
-  ) -> Option<PackOrderTable> {
+    pace: &mut ShardTurnPace,
+    mut lend_repo: F,
+  ) -> Option<PackOrderTable>
+  where
+    F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
+  {
     let expected = usize::try_from(self.key.entry_count).ok()?;
-    let ok = scan_single_pack_rows(repository, store, self.key.pack, |row| {
-      if self.entries.len() >= expected {
-        return false;
-      }
-      let Some(meta) = convert_pack_row(row) else {
-        return false;
+    let mut cursor: Option<PackRowCursor> = None;
+    loop {
+      let mut step_out = PackRowScanStep::Failed;
+      let mut scan_cb = |repo: &Repository, store: &ContentStore| {
+        step_out = self.scan_slice(repo, store, cursor, expected, pace);
       };
-      self.entries.push(meta);
-      true
-    });
-    if !ok || self.entries.len() != expected {
+      lend_repo(&mut scan_cb);
+      match step_out {
+        PackRowScanStep::Done => break,
+        PackRowScanStep::More(next) => {
+          cursor = Some(next);
+          pace.yield_turn().await;
+        }
+        PackRowScanStep::Failed => return None,
+      }
+    }
+    if self.entries.len() != expected {
       return None;
     }
-    self.entries.sort_unstable_by_key(|entry| entry.offset);
-    let max_position = validate_sorted_entries(&self.entries, self.key.pack_len, format)?;
+    sort_entries_cooperative(&mut self.entries, pace).await;
+    let (max_position, unverified_delta_count) =
+      validate_sorted_entries_cooperative(&self.entries, self.key.pack_len, format, pace).await?;
     Some(PackOrderTable {
       key: self.key,
       entries: self.entries,
       max_position,
       has_ref_delta: false,
+      unverified_delta_count,
       charged_bytes: self.charged_bytes,
       budget: self.budget,
     })
@@ -305,17 +427,165 @@ fn convert_pack_row(row: PackRowMeta) -> Option<PackEntryMeta> {
     position,
     base_position,
     kind: row.kind,
+    delta_verified: base_position == NO_BASE_POSITION,
     crc32: row.crc32,
   })
 }
 
-/// Verifies strictly ascending non-overlapping entry offsets inside
-/// `[PACK_HEADER_LEN, pack_len - format.raw_len()]` and returns the maximum object position.
-fn validate_sorted_entries(
+/// Branchless median of three `u64` offsets.
+#[inline]
+fn median_three(a: u64, b: u64, c: u64) -> u64 {
+  a.max(b).min(c).max(a.min(b))
+}
+
+/// Median-of-three pivot offset over `entries[lo..hi]`.
+fn median_of_three_offset(entries: &[PackEntryMeta], lo: usize, hi: usize) -> Option<u64> {
+  let a = entries.get(lo)?.offset;
+  let b = entries.get(lo.midpoint(hi))?.offset;
+  let c = entries.get(hi.checked_sub(1)?)?.offset;
+  Some(median_three(a, b, c))
+}
+
+/// Bounds-checked swap over `entries` (panic-free).
+#[inline]
+fn safe_swap(entries: &mut [PackEntryMeta], a: usize, b: usize) {
+  if a != b && a < entries.len() && b < entries.len() {
+    entries.swap(a, b);
+  }
+}
+
+/// Active Dutch-national-flag 3-way partition cursor over one sub-slice `lo..hi`.
+struct PartitionCursor {
+  lt: usize,
+  idx: usize,
+  gt: usize,
+}
+
+/// Advances one cooperative A-783 slice of 3-way partitioning around `pivot`; returns `true` once
+/// `cursor.idx >= cursor.gt` or `false` when the shard turn quantum elapses mid-partition.
+fn partition_three_way_step(
+  entries: &mut [PackEntryMeta],
+  pivot: u64,
+  cursor: &mut PartitionCursor,
+  pace: &ShardTurnPace,
+) -> bool {
+  let mut steps = 0_usize;
+  while cursor.idx < cursor.gt {
+    let Some(val) = entries.get(cursor.idx).map(|entry| entry.offset) else {
+      return true;
+    };
+    match val.cmp(&pivot) {
+      Ordering::Less => {
+        safe_swap(entries, cursor.lt, cursor.idx);
+        cursor.lt = cursor.lt.saturating_add(1);
+        cursor.idx = cursor.idx.saturating_add(1);
+      }
+      Ordering::Greater => {
+        cursor.gt = cursor.gt.saturating_sub(1);
+        safe_swap(entries, cursor.idx, cursor.gt);
+      }
+      Ordering::Equal => {
+        cursor.idx = cursor.idx.saturating_add(1);
+      }
+    }
+    steps = steps.saturating_add(1);
+    if pace.should_yield_at_stride(steps) {
+      return false;
+    }
+  }
+  true
+}
+
+/// Pushes non-trivial left/right sub-ranges onto `stack`, larger first so stack depth stays
+/// `<= usize::BITS`.
+fn push_subranges(stack: &mut Vec<(usize, usize)>, left: (usize, usize), right: (usize, usize)) {
+  let left_len = left.1.saturating_sub(left.0);
+  let right_len = right.1.saturating_sub(right.0);
+  let (big, small) = if left_len >= right_len {
+    (left, right)
+  } else {
+    (right, left)
+  };
+  if big.1.saturating_sub(big.0) > 1 {
+    stack.push(big);
+  }
+  if small.1.saturating_sub(small.0) > 1 {
+    stack.push(small);
+  }
+}
+
+/// Sorts `entries` in-place by `entry.offset` cooperatively in A-783 quantum-bounded slices with
+/// zero extra heap memory (3-way iterative partition + `sort_unstable_by_key` leaves).
+pub(crate) async fn sort_entries_cooperative(
+  entries: &mut [PackEntryMeta],
+  pace: &mut ShardTurnPace,
+) {
+  if entries.len() <= 1 {
+    return;
+  }
+  let mut stack: Vec<(usize, usize)> = Vec::new();
+  stack.push((0, entries.len()));
+  while let Some((lo, hi)) = stack.pop() {
+    if hi.saturating_sub(lo) <= SORT_LEAF_LEN {
+      if let Some(leaf) = entries.get_mut(lo..hi) {
+        leaf.sort_unstable_by_key(|entry| entry.offset);
+      }
+      if pace.should_yield() {
+        pace.yield_turn().await;
+      }
+      continue;
+    }
+    let Some(pivot) = median_of_three_offset(entries, lo, hi) else {
+      continue;
+    };
+    let mut cursor = PartitionCursor {
+      lt: lo,
+      idx: lo,
+      gt: hi,
+    };
+    while !partition_three_way_step(entries, pivot, &mut cursor, pace) {
+      pace.yield_turn().await;
+    }
+    push_subranges(&mut stack, (lo, cursor.lt), (cursor.gt, hi));
+  }
+}
+
+/// Validates one contiguous slice of offset-sorted entries, updating running `(cursor,
+/// max_position, unverified_deltas)`.
+fn validate_sorted_chunk(
+  chunk: &[PackEntryMeta],
+  payload_end: u64,
+  cursor: &mut u64,
+  max_position: &mut u32,
+  unverified_deltas: &mut usize,
+) -> bool {
+  for entry in chunk {
+    if entry.offset < *cursor {
+      return false;
+    }
+    let Some(entry_end) = entry.offset.checked_add(u64::from(entry.raw_len)) else {
+      return false;
+    };
+    if entry_end > payload_end {
+      return false;
+    }
+    *cursor = entry_end;
+    *max_position = (*max_position).max(entry.position);
+    if entry.is_delta() && !entry.delta_verified {
+      *unverified_deltas = unverified_deltas.saturating_add(1);
+    }
+  }
+  true
+}
+
+/// Cooperatively verifies strictly ascending non-overlapping entry offsets inside
+/// `[PACK_HEADER_LEN, pack_len - format.raw_len()]`, returning `(max_position, unverified_deltas)`.
+async fn validate_sorted_entries_cooperative(
   entries: &[PackEntryMeta],
   pack_len: u64,
   format: ObjectFormat,
-) -> Option<u32> {
+  pace: &mut ShardTurnPace,
+) -> Option<(u32, usize)> {
   let trailer_len = u64::try_from(format.raw_len()).ok()?;
   let payload_end = pack_len.checked_sub(trailer_len)?;
   if payload_end < PACK_HEADER_LEN {
@@ -323,28 +593,37 @@ fn validate_sorted_entries(
   }
   let mut cursor = PACK_HEADER_LEN;
   let mut max_position = 0_u32;
-  for entry in entries {
-    if entry.offset < cursor {
+  let mut unverified_deltas = 0_usize;
+  for chunk in entries.chunks(PACE_CHECK_STRIDE) {
+    if !validate_sorted_chunk(
+      chunk,
+      payload_end,
+      &mut cursor,
+      &mut max_position,
+      &mut unverified_deltas,
+    ) {
       return None;
     }
-    let entry_end = entry.offset.checked_add(u64::from(entry.raw_len))?;
-    if entry_end > payload_end {
-      return None;
+    if pace.should_yield() {
+      pace.yield_turn().await;
     }
-    cursor = entry_end;
-    max_position = max_position.max(entry.position);
   }
-  Some(max_position)
+  Some((max_position, unverified_deltas))
+}
+
+/// Records one [`PACK_ORDER_TABLE_HITS`] cache-hit increment on the active shard.
+pub(crate) fn record_table_hit() {
+  let _ = crate::state::with_state_counted(|state| state.count(PACK_ORDER_TABLE_HITS, 1));
 }
 
 /// Queries `PACK_ORDER_CACHE` for `key`, running `visit` on a cache hit without cloning the table
-/// and recording [`PACK_ORDER_TABLE_HITS`].
-pub(crate) fn with_cached_table<R>(
+/// or incrementing [`PACK_ORDER_TABLE_HITS`].
+pub(crate) fn with_cached_table_uncounted<R>(
   key: PackTableKey,
   visit: impl FnOnce(&PackOrderTable) -> R,
 ) -> Option<R> {
   let live_owner = crate::state::current_owner();
-  let result = PACK_ORDER_CACHE
+  PACK_ORDER_CACHE
     .try_with(|cell| {
       let mut cache = cell.try_borrow_mut().ok()?;
       cache.purge_stale_owners(live_owner);
@@ -352,9 +631,7 @@ pub(crate) fn with_cached_table<R>(
       Some(visit(table))
     })
     .ok()
-    .flatten()?;
-  let _ = crate::state::with_state_counted(|state| state.count(PACK_ORDER_TABLE_HITS, 1));
-  Some(result)
+    .flatten()
 }
 
 /// Evicts stale owners and computes `(live_admittable, cached_bytes)` on the active shard.
@@ -408,12 +685,8 @@ pub(crate) fn try_reserve_for_build(key: PackTableKey) -> Option<ReservedPackTab
   })
 }
 
-/// Reconciles `table`'s `ShardBudgetGuard` if `entries.capacity()` differs from `charged_bytes`,
-/// inserts it at the MRU tail of `PACK_ORDER_CACHE`, and invokes `visit(&table)` without cloning.
-pub(crate) fn insert_and_visit<R>(
-  mut table: PackOrderTable,
-  visit: impl FnOnce(&PackOrderTable) -> R,
-) -> Option<R> {
+/// Reconciles `table`'s `ShardBudgetGuard` to its exact post-`shrink_to_fit` capacity.
+fn reconcile_table_budget(table: &mut PackOrderTable) -> Option<()> {
   table.entries.shrink_to_fit();
   let actual_usize = table
     .entries
@@ -427,31 +700,39 @@ pub(crate) fn insert_and_visit<R>(
   } else if actual_bytes > table.charged_bytes {
     let delta = actual_bytes.saturating_sub(table.charged_bytes);
     let extra = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, delta).ok()?;
-    let merged = actual_bytes;
     drop(extra);
-    // Re-acquire combined single guard cleanly so one `ShardBudgetGuard` owns the exact capacity.
     drop(core::mem::replace(
       &mut table.budget,
       ShardBudgetGuard::empty(),
     ));
-    table.budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, merged).ok()?;
-    table.charged_bytes = merged;
+    table.budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, actual_bytes).ok()?;
+    table.charged_bytes = actual_bytes;
   }
+  Some(())
+}
+
+/// Reconciles `table`'s `ShardBudgetGuard` and inserts it at the MRU tail of `PACK_ORDER_CACHE`
+/// unless another cooperative clone already populated `table.key` while we yielded (preserving any
+/// `has_ref_delta` / `delta_verified` marks on the existing entry).
+pub(crate) fn insert_or_keep(mut table: PackOrderTable) -> Option<()> {
+  reconcile_table_budget(&mut table)?;
   let key = table.key;
   let live_owner = crate::state::current_owner();
-  let result = PACK_ORDER_CACHE
+  let inserted = PACK_ORDER_CACHE
     .try_with(|cell| {
       let mut cache = cell.try_borrow_mut().ok()?;
       cache.purge_stale_owners(live_owner);
-      cache.remove_key(key);
+      if cache.touch(key).is_some() {
+        return Some(false);
+      }
       cache.total_bytes = cache.total_bytes.saturating_add(table.charged_bytes);
       cache.tables.push_back(table);
-      let inserted = cache.tables.back()?;
-      Some(visit(inserted))
+      Some(true)
     })
     .ok()
     .flatten()?;
-  Some(result)
+  let _ = inserted;
+  Some(())
 }
 
 /// Marks `key`'s cached [`PackOrderTable`] as containing an internal `REF_DELTA` or non-canonical
@@ -462,6 +743,44 @@ pub(crate) fn mark_has_ref_delta(key: PackTableKey) {
       && let Some(table) = cache.tables.iter_mut().find(|t| t.key == key)
     {
       table.has_ref_delta = true;
+    }
+  });
+}
+
+/// Linear two-pointer merge marking every delta entry in `table` whose offset appears in strictly
+/// ascending `verified_offsets` as `delta_verified = true`.
+fn mark_table_deltas_verified(table: &mut PackOrderTable, verified_offsets: &[u64]) {
+  if verified_offsets.is_empty() || table.unverified_delta_count == 0 {
+    return;
+  }
+  let mut off_idx = 0_usize;
+  for entry in &mut table.entries {
+    while let Some(&target) = verified_offsets.get(off_idx)
+      && target < entry.offset
+    {
+      off_idx = off_idx.saturating_add(1);
+    }
+    if verified_offsets.get(off_idx) == Some(&entry.offset) {
+      if !entry.delta_verified {
+        entry.delta_verified = true;
+        table.unverified_delta_count = table.unverified_delta_count.saturating_sub(1);
+      }
+      off_idx = off_idx.saturating_add(1);
+    }
+  }
+}
+
+/// Marks strictly ascending source offsets `verified_offsets` as canonical verified `OFS_DELTA`
+/// entries on `key`'s cached [`PackOrderTable`] so repeat clones skip redundant header checks.
+pub(crate) fn mark_deltas_verified(key: PackTableKey, verified_offsets: &[u64]) {
+  if verified_offsets.is_empty() {
+    return;
+  }
+  let _ = PACK_ORDER_CACHE.try_with(|cell| {
+    if let Ok(mut cache) = cell.try_borrow_mut()
+      && let Some(table) = cache.tables.iter_mut().find(|t| t.key == key)
+    {
+      mark_table_deltas_verified(table, verified_offsets);
     }
   });
 }
@@ -477,6 +796,21 @@ pub(crate) fn evict_for_pressure(needed_bytes: u64) -> u64 {
       };
       cache.purge_stale_owners(live_owner);
       cache.evict_at_least(needed_bytes)
+    })
+    .unwrap_or(0)
+}
+
+/// Evicts least-recently-used cached [`PackOrderTable`] entries OTHER than `keep` to reclaim at
+/// least `needed_bytes` back to `ShardBudget`, preserving the table currently being planned.
+pub(crate) fn evict_for_pressure_except(keep: PackTableKey, needed_bytes: u64) -> u64 {
+  let live_owner = crate::state::current_owner();
+  PACK_ORDER_CACHE
+    .try_with(|cell| {
+      let Ok(mut cache) = cell.try_borrow_mut() else {
+        return 0;
+      };
+      cache.purge_stale_owners(live_owner);
+      cache.evict_at_least_except(keep, needed_bytes)
     })
     .unwrap_or(0)
 }

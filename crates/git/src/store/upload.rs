@@ -4042,6 +4042,84 @@ pub fn single_pack_partial_info(repository: &Repository) -> Option<SinglePackInf
   })
 }
 
+/// Opaque stack-allocated resumption cursor for cooperative [`scan_single_pack_rows_step`] scans.
+#[derive(Clone, Copy, Debug)]
+pub struct PackRowCursor(rows::RowKey);
+
+/// Outcome of one cooperative [`scan_single_pack_rows_step`] scan slice.
+#[derive(Clone, Copy, Debug)]
+pub enum PackRowScanStep {
+  /// More rows remain in `[OBJECT_KEY, POSITION_KEY)`; yield on the shard and resume after cursor.
+  More(PackRowCursor),
+  /// Scanned all object rows of `pack_id` cleanly.
+  Done,
+  /// Encountered a malformed row, a row outside `pack_id`, or a caller abort (`visit == false`).
+  Failed,
+}
+
+/// Decodes one index row verified to belong to `pack_id` into [`PackRowMeta`].
+fn decode_single_pack_row(
+  content: Option<ContentId>,
+  payload: &[u8],
+  pack_id: ContentId,
+) -> Option<PackRowMeta> {
+  if content != Some(pack_id) {
+    return None;
+  }
+  let Some((kind, obj_len, position, Some(packed))) = rows::decode_order_meta(payload) else {
+    return None;
+  };
+  Some(PackRowMeta {
+    offset: packed.offset,
+    raw_len: packed.len,
+    obj_len,
+    position,
+    base_position: packed.base,
+    kind: kind.pack_number(),
+    crc32: packed.crc,
+  })
+}
+
+/// Cooperatively scans object rows belonging to `pack_id` in `repository`'s index starting
+/// strictly after `after` (or from `OBJECT_KEY` when `None`), stopping with
+/// [`PackRowScanStep::More`] as soon as `should_pause(scanned_in_step)` returns `true`.
+pub fn scan_single_pack_rows_step(
+  repository: &Repository,
+  store: &ContentStore,
+  pack_id: ContentId,
+  after: Option<PackRowCursor>,
+  mut visit: impl FnMut(PackRowMeta) -> bool,
+  mut should_pause: impl FnMut(usize) -> bool,
+) -> PackRowScanStep {
+  let start: &[u8] = after
+    .as_ref()
+    .map_or(&[rows::OBJECT_KEY], |cursor| cursor.0.as_slice());
+  let end: &[u8] = &[rows::POSITION_KEY];
+  let mut scanned = 0_usize;
+  for row in repository.index().iter_range(store, (start, end)) {
+    if after
+      .as_ref()
+      .is_some_and(|prev| row.key() == prev.0.as_slice())
+    {
+      continue;
+    }
+    let Some(meta) = decode_single_pack_row(row.contents().next(), row.payload(), pack_id) else {
+      return PackRowScanStep::Failed;
+    };
+    if !visit(meta) {
+      return PackRowScanStep::Failed;
+    }
+    scanned = scanned.saturating_add(1);
+    if should_pause(scanned) {
+      return match rows::RowKey::from_slice(row.key()) {
+        Some(next) => PackRowScanStep::More(PackRowCursor(next)),
+        None => PackRowScanStep::Failed,
+      };
+    }
+  }
+  PackRowScanStep::Done
+}
+
 /// Scans every object row belonging to `pack_id` in `repository`'s index without heap-allocating
 /// per row (`rows::decode_order_meta`), invoking `visit` for each row and returning `false` if any
 /// row is malformed, lies outside `pack_id`, or causes `visit` to abort.
@@ -4049,35 +4127,12 @@ pub fn scan_single_pack_rows(
   repository: &Repository,
   store: &ContentStore,
   pack_id: ContentId,
-  mut visit: impl FnMut(PackRowMeta) -> bool,
+  visit: impl FnMut(PackRowMeta) -> bool,
 ) -> bool {
-  let start: &[u8] = &[rows::OBJECT_KEY];
-  let end: &[u8] = &[rows::POSITION_KEY];
-  for row in repository.index().iter_range(store, (start, end)) {
-    let Some(content) = row.contents().next() else {
-      return false;
-    };
-    if content != pack_id {
-      return false;
-    }
-    let Some((kind, obj_len, position, Some(packed))) = rows::decode_order_meta(row.payload())
-    else {
-      return false;
-    };
-    let meta = PackRowMeta {
-      offset: packed.offset,
-      raw_len: packed.len,
-      obj_len,
-      position,
-      base_position: packed.base,
-      kind: kind.pack_number(),
-      crc32: packed.crc,
-    };
-    if !visit(meta) {
-      return false;
-    }
-  }
-  true
+  matches!(
+    scan_single_pack_rows_step(repository, store, pack_id, None, visit, |_| false),
+    PackRowScanStep::Done
+  )
 }
 
 /// Writes a Git version-2 12-byte packfile header declaring `objects` entries into `out`

@@ -114,8 +114,9 @@ pub use repository::{
   Found, IndexBases, Move, Repository, RepositoryHeld, StoreCounters, StoreRefused, Widening,
 };
 pub use upload::{
-  Answered, PackRowMeta, Progress, SinglePackInfo, Turn, Upload, UploadCounters, Versions,
-  entry_crc32, scan_single_pack_rows, single_pack_partial_info, write_pack_header,
+  Answered, PackRowCursor, PackRowMeta, PackRowScanStep, Progress, SinglePackInfo, Turn, Upload,
+  UploadCounters, Versions, entry_crc32, scan_single_pack_rows, scan_single_pack_rows_step,
+  single_pack_partial_info, write_pack_header,
 };
 
 #[cfg(test)]
