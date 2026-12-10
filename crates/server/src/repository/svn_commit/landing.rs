@@ -30,8 +30,7 @@
 //! [`PreDigestedSlab`] waves bounded by `ShardBudget` (holding at most one multi-MiB slab per active helper, filled in
 //! `min(copy_slice_bytes, PIECE_BYTES)` paced slices) when `payload_len > PIECE_BYTES`, or one `PIECE_BYTES` buffer at
 //! a time under tight budget or `<= PIECE_BYTES` payloads. One flush commits the three. Every reader reads a stored
-//! text back from there (C2 stage B part 2; `W13.2-D2` `plan_texts`), and nothing keeps it in RAM once its revision
-//! stands.
+//! text a piece at a time back from there (C2 stage B part 2), and nothing keeps it in RAM once its revision stands.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -1771,6 +1770,23 @@ mod tests {
     state.refusals.get(name).copied().unwrap_or(0)
   }
 
+  /// Reads landed `ids` back whole in order through `StoreHandle::texts`, retrying on
+  /// `OwnerError::Busy`.
+  async fn read_back_texts(
+    disk: &StoreHandle,
+    repo_u128: u128,
+    ids: &[[u8; 32]],
+    most: u64,
+  ) -> Vec<Vec<u8>> {
+    loop {
+      match disk.texts(repo_u128, ids.to_vec(), most).await {
+        Ok(slates_store::owner::MadeTexts::Made(texts)) => return texts,
+        Err(OwnerError::Busy) => slates_rt::futures::yield_now().await,
+        other => panic!("expected MadeTexts::Made for round-trip read, got {other:?}"),
+      }
+    }
+  }
+
   /// Verifies [`compute_plain_slab_digest`] + [`PayloadCvStack`] equals `blake3::hash` across
   /// single-slab, exact-multiple, partial-tail, and `CHUNK_LEN`-boundary lengths.
   fn assert_payload_cv_stack_bit_exact() {
@@ -1987,7 +2003,7 @@ mod tests {
   /// a 3-slab payload on an idle shard via `PreDigestedSlab` (`BulkPool`), a `workers == 0` R8
   /// inline payload with a sibling task waiting (`others_waiting()`), and a tight-budget piecewise
   /// fallback payload; (3) stop and restart the `TestStore` owner and verify every text and record
-  /// recovers byte-for-byte via `svn_texts::read_planned_texts` and `changeset_records`.
+  /// recovers byte-for-byte via `StoreHandle::texts` and `changeset_records`.
   #[test]
   fn svn_load_predigested_payload_pacing_and_round_trip_oracle() {
     assert_payload_cv_stack_bit_exact();
@@ -2041,11 +2057,8 @@ mod tests {
           .iter()
           .map(|b| u64::try_from(b.len()).unwrap())
           .sum();
-        let planned =
-          crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &all_ids, total, true)
-            .await
-            .expect("recovered round-trip read");
-        assert_eq!(planned.texts, all_expected);
+        let recovered = read_back_texts(&disk, repo_u128, &all_ids, total).await;
+        assert_eq!(recovered, all_expected);
       },
       patience,
     );
@@ -2263,11 +2276,8 @@ mod tests {
       .iter()
       .map(|b| u64::try_from(b.len()).unwrap())
       .sum();
-    let planned =
-      crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &ids, total + 4096, true)
-        .await
-        .expect("replayed texts");
-    assert_eq!(planned.texts, out.bodies);
+    let replayed = read_back_texts(&disk, repo_u128, &ids, total + 4096).await;
+    assert_eq!(replayed, out.bodies);
   }
 
   /// W13.2-D2 (1-message small `svn_commit` `disk.land` + replay & exact boundary oracle):
@@ -2399,7 +2409,7 @@ mod tests {
   /// W13.2-D2 R1 P3 F3 regression test: Do stage 1,024 distinct 256-byte texts (`4 * PIECE_BYTES`,
   /// fitting in one single multi-piece `PreDigestedSlab`), fill that single slab with a sibling
   /// task waiting (`others_waiting() == true`) and on an idle shard, then land and read back every
-  /// text via `read_planned_texts`. Expect: mid-slab pacing yields at least 3 times across the 4
+  /// text via `StoreHandle::texts`. Expect: mid-slab pacing yields at least 3 times across the 4
   /// `PIECE_BYTES` slices so the sibling task runs `>= 3` turns during a single-slab fill, idle
   /// fills skip yields cleanly (`idle_skips > 0`), and all 1,024 texts round-trip byte-for-byte.
   #[test]
@@ -2437,11 +2447,8 @@ mod tests {
           .expect("disk");
         let ids: Vec<[u8; 32]> = texts.iter().map(|t| t.identity).collect();
         let total = u64::try_from(PIECE_BYTES * 4).unwrap();
-        let planned =
-          crate::vcs_store::svn_texts::read_planned_texts(&disk, repo_u128, &ids, total, true)
-            .await
-            .expect("round-trip read of 1024 tiny texts");
-        assert_eq!(planned.texts, bodies);
+        let recovered = read_back_texts(&disk, repo_u128, &ids, total).await;
+        assert_eq!(recovered, bodies);
       },
       patience,
     );
