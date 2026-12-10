@@ -1372,7 +1372,8 @@ fn serve_group(
 }
 
 /// Whether a commit group may hold another request for its flush: its waiters, and what puts its landings' rows back if
-/// the flush is refused, are held to the memory the store lends landings awaiting a flush.
+/// the flush is refused, are held to the memory the store lends landings awaiting a flush. Asked before each request is
+/// taken, so the last landing's rows may pass it, as a landing's own rows may alone.
 fn has_room(store: &Store, group: &CommitGroup, members: &[Member]) -> bool {
   size_of_val(members).saturating_add(group.held_bytes()) < store.pending_memory_budget()
 }
