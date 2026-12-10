@@ -726,7 +726,9 @@ impl ManifestMatState {
 }
 
 /// Applies one linear manifest run's composite anchor delta (and pre-encodes any branch-switch
-/// `encode_lines` delta so `cur_chain` stays 100% exact) and appends its specs onto `chunk`.
+/// `encode_lines` delta, so `cur_chain` is the rows' own wherever each linear delta is of whole lines;
+/// a worker that finds one which is not says so, `ManifestChainDone::chain_diverged`) and appends its
+/// specs onto `chunk`.
 fn append_manifest_subchain(
   chunk: &mut ManifestChunkAcc,
   sub: RawManifestSubchain,

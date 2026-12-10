@@ -730,6 +730,9 @@ struct Taker {
   /// Most recent `(node, rev, manifest_chain)` staged into `pending_bulk` so manifest batch
   /// preparation and delta-chain storage read it in O(1) before `pending_bulk` flushes.
   pending_last_manifest: Option<(Node, u32, u64)>,
+  /// The delta chain of the manifest this push kept last, in the fork or still in `pending_bulk`: what a batch verified
+  /// ahead must have been planned from ([`Intake::matches_cursor_stage`]). None until one is kept.
+  last_manifest_chain: Option<u64>,
   /// The segments its kept texts are cut into as they are taken, where its driver asks for them ([`Intake::cutting`]).
   cutting: Option<Cutting>,
 }
@@ -1416,6 +1419,7 @@ impl Intake {
         pending_bulk: None,
         pending_file_paths: HashSet::new(),
         pending_last_manifest: None,
+        last_manifest_chain: None,
         cutting: None,
       },
     })
@@ -2048,6 +2052,7 @@ impl Taker {
     self.positions.clear();
     self.last_identity = None;
     self.last_batch_identities.clear();
+    self.last_manifest_chain = None;
     self.next_rev = None;
     self.logged = false;
     self.stage = stage;
@@ -2639,6 +2644,7 @@ impl Taker {
     self.brought.insert(revision.node, kept_rev);
     if log == Log::Manifest {
       self.known_manifests.insert(revision.node);
+      self.last_manifest_chain = stored.map(|(_, _, chain)| chain);
     } else if let Log::File(file_path) = log {
       self.awaited.remove(file_path, &revision.node);
     }

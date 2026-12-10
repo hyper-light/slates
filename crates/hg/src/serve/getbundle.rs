@@ -11631,6 +11631,7 @@ mod stream_slice_tests {
 
 #[cfg(test)]
 mod manifest_names_tests {
+  use core::ops::Range;
   use std::collections::BTreeMap;
 
   use slates_vcs::{ContentId, ContentStore};
@@ -12535,6 +12536,144 @@ mod manifest_names_tests {
     let pulled = landed.pull(&[&first]);
     assert_tip_sent(&pulled, (&tip, &now), &edited);
     assert_eq!(pulled.by_delta, 0, "most of the tree");
+  }
+
+  /// Files whose lines in a manifest are 70 bytes: a hunk of a node's digits is 30 short of one of its line.
+  const LONG: [&str; 8] = [
+    "a/directory/most/of/a/line/0",
+    "a/directory/most/of/a/line/1",
+    "a/directory/most/of/a/line/2",
+    "a/directory/most/of/a/line/3",
+    "a/directory/most/of/a/line/4",
+    "a/directory/most/of/a/line/5",
+    "a/directory/most/of/a/line/6",
+    "a/directory/most/of/a/line/7",
+  ];
+
+  /// A changeset of a line over a manifest of [`LONG`]: the files it moves, the bytes of the manifest its delta's one
+  /// hunk rewrites, and the revision it brings to its one file; none where it moves its files back to their first.
+  struct Move {
+    files: Range<usize>,
+    hunk: Range<usize>,
+    brings: &'static [(&'static str, &'static str)],
+  }
+
+  /// The bytes of the lines of `files`.
+  fn lines_of(files: &Range<usize>) -> Range<usize> {
+    let line = line_len(LONG[0]);
+    files.start * line..files.end * line
+  }
+
+  /// A repository of two changesets, every file of [`LONG`] at its first revision and then at its second, with the line
+  /// of `moves` on it pushed as `taken` says: it, the second changeset, the line's, and the batches its manifests took.
+  fn pushed_line(moves: &[Move], taken: Taken) -> (Landed, Made, Vec<Made>, usize) {
+    let mut landed = Landed::new();
+    let (first, firsts) = landed.commit(
+      (None, &Tree::new()),
+      &LONG.map(|path| (path, Some("one\n"))),
+      |_| None,
+    );
+    let seconds = LONG.map(|path| (path, Some("two\n")));
+    let (parent, mut tree) = landed.commit((Some(&first), &firsts), &seconds, |_| None);
+    let mut made = vec![parent.clone()];
+    let mut changes = Vec::new();
+    for Move {
+      files,
+      hunk,
+      brings,
+    } in moves
+    {
+      let moved = &LONG[files.clone()];
+      for path in moved {
+        let brought = brings.iter().find(|(brought, _)| brought == path);
+        tree.insert(
+          path,
+          brought.map_or(firsts[path], |(_, text)| first_of(text)),
+        );
+      }
+      let mut hunks = Vec::new();
+      let rewritten = delta::Hunk {
+        start: u32::try_from(hunk.start).unwrap(),
+        end: u32::try_from(hunk.end).unwrap(),
+        data: &manifest_text(&tree)[hunk.clone()],
+      };
+      delta::encode_hunk(&rewritten, &mut hunks).unwrap();
+      let on = made.last().unwrap().clone();
+      made.push(crafted((&on, &tree), moved, brings, hunks.clone()).made);
+      changes.push((tree.clone(), moved, *brings, hunks));
+    }
+    let line: Vec<Crafted<'_>> = made
+      .iter()
+      .zip(changes)
+      .map(|(on, (tree, moved, brings, hunks))| crafted((on, &tree), moved, brings, hunks))
+      .collect();
+    let batches = landed.push(&changegroup_of(&line.iter().collect::<Vec<_>>()), taken);
+    (landed, parent, made.split_off(1), batches)
+  }
+
+  /// W13.2-F2a (the confirmation of 2026-12-10, P2). Do: push a line of changesets, the first's manifest a hunk that
+  /// begins or ends inside a line, so that its row keeps a longer delta than the one sent (82 bytes for 52), or a shorter
+  /// one (82 for 361), and a later manifest whole by one chain and a delta by the other; in batches and a step at a time;
+  /// then pull the line, its texts at hand and let go. Expect: every changeset, manifest and file revision of the line
+  /// sent, the same bytes at the same cost whichever way it was pushed; and every manifest taken in two batches, the first
+  /// ended where the chain was no longer the one planned.
+  #[test]
+  fn a_pull_of_a_line_pushed_in_batches_sends_what_the_same_line_pushed_a_step_at_a_time_sends() {
+    let moved = |files: Range<usize>, brings| Move {
+      hunk: lines_of(&files),
+      files,
+      brings,
+    };
+    let newline = line_len(LONG[0]) - 1;
+    let longer = [
+      Move {
+        files: 0..1,
+        hunk: newline - hex(&NULL_NODE).len()..newline,
+        brings: &[(LONG[0], "changed\n")],
+      },
+      moved(0..7, &[]),
+      moved(7..8, &[(LONG[7], "changed too\n")]),
+    ];
+    let shorter = [
+      Move {
+        files: 4..5,
+        hunk: 1..lines_of(&(4..5)).end,
+        brings: &[(LONG[4], "changed\n")],
+      },
+      moved(0..4, &[(LONG[3], "changed as well\n")]),
+      moved(4..8, &[]),
+      moved(0..1, &[(LONG[0], "changed too\n")]),
+    ];
+    for moves in [&longer[..], &shorter[..]] {
+      for at_hand in [true, false] {
+        let pulled = [(Taken::Stepped, 0), (Taken::Batched, 2)].map(|(taken, expected)| {
+          let (mut landed, parent, line, batches) = pushed_line(moves, taken);
+          assert_eq!(batches, expected, "{taken:?}");
+          if !at_hand {
+            landed.let_go();
+          }
+          let pulled = landed.pull(&[&parent]);
+          let nodes: Vec<Node> = line.iter().map(|made| made.node).collect();
+          let manifests: Vec<_> = line
+            .iter()
+            .map(|made| (made.manifest, made.text.clone()))
+            .collect();
+          let mut files: SentFiles = moves
+            .iter()
+            .zip(&nodes)
+            .flat_map(|(change, link)| change.brings.iter().map(move |brought| (brought, *link)))
+            .map(|((path, text), link)| (path.as_bytes().to_vec(), vec![(first_of(text), link)]))
+            .collect();
+          files.sort();
+          assert_eq!(pulled.changesets, nodes, "{taken:?}");
+          assert_eq!(pulled.manifests, manifests, "{taken:?}");
+          assert_eq!(pulled.files, files, "{taken:?}");
+          let cost = (pulled.by_delta, pulled.made_whole, pulled.rebuilt);
+          (pulled.beside_manifests, cost)
+        });
+        assert_eq!(pulled[0], pulled[1], "at hand: {at_hand}");
+      }
+    }
   }
 
   /// A-997 (non-vacuity for streaming Rule 1). Do: push a valid whole-line manifest delta whose

@@ -162,6 +162,9 @@ pub(super) struct ManifestChainItemDone {
 pub struct ManifestChainDone {
   items: Vec<ManifestChainItemDone>,
   fault: Option<Refused>,
+  /// Whether a row keeps another delta than the one sent over the manifest before it (one of parts of lines, which no
+  /// row keeps): the chain every later sub-chain was planned from is then not the rows' own.
+  chain_diverged: bool,
 }
 
 /// Derived: per-item heap struct overhead for one manifest sub-chain specification and result.
@@ -190,6 +193,7 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
   let mut chunk_bases = work.chunk_bases;
   let mut next_buf = Vec::new();
   let mut chain = work.starting_chain;
+  let mut chain_diverged = false;
   for mut spec in work.specs {
     let base_node = spec.meta.base;
     let Some(base_slice) = resolve_chain_base(base_node, prev.as_ref(), &chunk_bases) else {
@@ -212,6 +216,7 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       },
       &spec.delta,
     );
+    chain_diverged |= !whole_lines && prev.as_ref().is_some_and(|prev| prev.node() == base_node);
     if spec.drop_base_after {
       chunk_bases.remove(&base_node);
     }
@@ -242,7 +247,16 @@ pub(super) fn verify_manifest_chain(work: ManifestChainWork) -> ManifestChainDon
       core::mem::replace(&mut next_buf, recycle),
     ));
   }
-  ManifestChainDone { items, fault: None }
+  // The batch ends here for the owner: the next one is planned over this text.
+  if chain_diverged && let (Some(last), Some(ChainAnchor::Full(_, text))) = (items.last_mut(), prev)
+  {
+    last.kept_text = Some(text);
+  }
+  ManifestChainDone {
+    items,
+    fault: None,
+    chain_diverged,
+  }
 }
 
 /// Selects the base byte slice for one revision in [`verify_manifest_chain`].
@@ -277,6 +291,7 @@ fn chain_fault(items: Vec<ManifestChainItemDone>, fault: Refused) -> ManifestCha
   ManifestChainDone {
     items,
     fault: Some(fault),
+    chain_diverged: false,
   }
 }
 
@@ -798,6 +813,7 @@ impl Taker {
   pub(in crate::push::intake) fn abort_pending_bulk(&mut self, store: &mut ContentStore) {
     self.pending_file_paths.clear();
     self.pending_last_manifest = None;
+    self.last_manifest_chain = None;
     if let Some(bulk) = self.pending_bulk.take() {
       let _ = bulk.abort(store);
     }
@@ -891,8 +907,9 @@ impl Taker {
           }
         },
         BatchDone::Manifest(chain) => match self.stage_manifest_chain(&mut state, store, *chain) {
-          Ok(None) => Ok(()),
-          Ok(Some(fault)) => {
+          Ok(ManifestStageOut::Done) => Ok(()),
+          Ok(ManifestStageOut::Diverged) => break,
+          Ok(ManifestStageOut::Fault(fault)) => {
             deferred_err = Some(fault);
             break;
           }
@@ -997,6 +1014,9 @@ impl Taker {
       self.buffer_pending_bulk(bulk, last_manifest, &notes);
     }
     *admission = next_admission;
+    self.last_manifest_chain = last_manifest
+      .map(|(_, _, chain)| chain)
+      .or(self.last_manifest_chain);
     self.awaited.merge_from(staged_awaited);
     for note in notes {
       self.apply_pending_note(note, admission.left());
@@ -1354,18 +1374,22 @@ impl Taker {
     Ok(())
   }
 
-  /// Stages every verified manifest inside `chain`, returning `Ok(Some(fault))` if the sub-chain
-  /// stopped at a refusal (after staging all valid preceding manifests).
+  /// Stages every verified manifest inside `chain`, saying whether the sub-chains after it may be staged
+  /// ([`ManifestStageOut`]).
   fn stage_manifest_chain(
     &self,
     state: &mut BulkApplyState,
     store: &mut ContentStore,
     chain: ManifestChainDone,
-  ) -> Result<Option<Refused>, Refused> {
+  ) -> Result<ManifestStageOut, Refused> {
     for item in chain.items {
       self.stage_manifest_item(state, store, item)?;
     }
-    Ok(chain.fault)
+    Ok(match chain.fault {
+      Some(fault) => ManifestStageOut::Fault(fault),
+      None if chain.chain_diverged => ManifestStageOut::Diverged,
+      None => ManifestStageOut::Done,
+    })
   }
 
   /// Stages one verified manifest item into `state`, selecting delta vs whole storage identically
@@ -1869,6 +1893,18 @@ impl Taker {
   }
 }
 
+/// Outcome of staging one [`ManifestChainDone`] inside [`Taker::apply_batch_bulk`].
+enum ManifestStageOut {
+  /// Every manifest staged over the chain its batch was planned from.
+  Done,
+  /// Every manifest staged, the rows' chain no longer the one planned ([`ManifestChainDone::chain_diverged`]): a later
+  /// sub-chain's worker may have kept no text for a manifest the rows need whole, so the batch ends here and the
+  /// manifests past it are planned again.
+  Diverged,
+  /// Every manifest before a refusal staged.
+  Fault(Refused),
+}
+
 /// Outcome of staging one [`FileGroupDone`] inside [`Taker::apply_batch_bulk`].
 enum FileGroupStageOut {
   Done,
@@ -1893,4 +1929,416 @@ fn resolve_file_parent(
   taker.resolve_log_rev(log, parent, store).ok_or_else(|| {
     Refused::Unindexed(crate::index::Refused::MissingParent { node: *parent }.into())
   })
+}
+
+#[cfg(test)]
+mod chain_tests {
+  //! A pushed line of manifests one of whose deltas rewrites part of a line: its row keeps another delta than the one
+  //! sent, longer or shorter, so the chain a batch's plan measures by what was sent is not the rows' own. The stepped
+  //! intake, which decides each row on the rows before it, is the oracle.
+
+  use core::ops::Range;
+
+  use slates_vcs::ContentStore;
+
+  use crate::changegroup::{self, Revision};
+  use crate::index::{HgIndex, Log};
+  use crate::push::intake::{
+    BatchDone, BatchWork, Intake, Intaken, NextBatchCursor, StageTag, Stepped, verify_batch_item,
+  };
+  use crate::push::made::CHANGEGROUP_VERSION;
+  use crate::pushkey::encode_hex;
+  use crate::{Admission, NULL_NODE, Node, delta, node};
+
+  /// Shape: the files every manifest lists, each at one of two revisions the repository holds.
+  const FILES: usize = 8;
+
+  /// Shape: a manifest's line, its path padded to make it so: a manifest is 800 bytes, and a hunk of so many lines 12
+  /// and 100 a line, so a chain's bound is read off a line's hunks.
+  const LINE: usize = 100;
+
+  /// Format: a line's node in hex.
+  const DIGITS: usize = 40;
+
+  /// Shape: the texts of a file's two revisions.
+  const TEXTS: [&[u8]; 2] = [b"one\n", b"two\n"];
+
+  /// Which of its two revisions each file is at.
+  type Tree = [usize; FILES];
+
+  /// A manifest sent as one hunk over the one before it: the bytes the hunk rewrites, and the files it moves to their
+  /// other revision.
+  type Sent = (Range<usize>, Range<usize>);
+
+  fn path(file: usize) -> String {
+    format!("{file:0>width$}", width = LINE - DIGITS - 2)
+  }
+
+  fn file_node(revision: usize) -> Node {
+    node::compute(&NULL_NODE, &NULL_NODE, TEXTS[revision]).unwrap()
+  }
+
+  fn manifest_text(tree: &Tree) -> Vec<u8> {
+    let mut text = Vec::new();
+    for (file, revision) in tree.iter().enumerate() {
+      text.extend_from_slice(path(file).as_bytes());
+      text.push(0);
+      encode_hex(&file_node(*revision), &mut text);
+      text.push(b'\n');
+    }
+    text
+  }
+
+  /// `files` moved by a hunk of their lines whole, as a line differ sends them.
+  fn lines(files: Range<usize>) -> Sent {
+    (files.start * LINE..files.end * LINE, files)
+  }
+
+  /// `file` moved by a hunk of its node's digits alone, 60 bytes shorter than its line's.
+  fn digits(file: usize) -> Sent {
+    let ends = (file + 1) * LINE - 1;
+    (ends - DIGITS..ends, file..file + 1)
+  }
+
+  /// `file` moved by a hunk of every line up to its own past the manifest's first byte, longer than its line's.
+  fn from_the_second_byte(file: usize) -> Sent {
+    (1..(file + 1) * LINE, file..file + 1)
+  }
+
+  /// Appends a revision with one parent, whole where its base is none.
+  fn put(link: Node, (node, p1, base): (Node, Node, Node), data: &[u8], out: &mut Vec<u8>) {
+    let revision = Revision {
+      node,
+      p1,
+      p2: NULL_NODE,
+      base,
+      link,
+      flags: 0,
+      info: None,
+      protocol_flags: 0,
+      data,
+      sidedata: None,
+    };
+    if base == NULL_NODE {
+      changegroup::put_revision_whole(&revision, CHANGEGROUP_VERSION, out).unwrap();
+    } else {
+      changegroup::put_revision(&revision, CHANGEGROUP_VERSION, out).unwrap();
+    }
+  }
+
+  /// A changegroup's changelog and manifests as they are made.
+  #[derive(Default)]
+  struct Made {
+    changelog: Vec<u8>,
+    manifests: Vec<u8>,
+  }
+
+  impl Made {
+    /// Adds a changeset on `tip`, a changeset and its manifest, whose manifest is `text`, sent as `hunks` over the tip's
+    /// or whole. It and its manifest.
+    fn commit(&mut self, tip: (Node, Node), text: &[u8], hunks: Option<&[u8]>) -> (Node, Node) {
+      let manifest = node::compute(&tip.1, &NULL_NODE, text).unwrap();
+      let mut entry = Vec::new();
+      encode_hex(&manifest, &mut entry);
+      entry.extend_from_slice(b"\nada\n0 0\n\na change");
+      let changeset = node::compute(&tip.0, &NULL_NODE, &entry).unwrap();
+      put(
+        changeset,
+        (changeset, tip.0, NULL_NODE),
+        &entry,
+        &mut self.changelog,
+      );
+      let base = if hunks.is_some() { tip.1 } else { NULL_NODE };
+      let data = hunks.unwrap_or(text);
+      put(
+        changeset,
+        (manifest, tip.1, base),
+        data,
+        &mut self.manifests,
+      );
+      (changeset, manifest)
+    }
+
+    /// Its bytes, `files` its file groups.
+    fn with_files(mut self, files: &[u8]) -> Vec<u8> {
+      changegroup::put_end(&mut self.changelog);
+      changegroup::put_end(&mut self.manifests);
+      let mut out = [self.changelog, self.manifests].concat();
+      changegroup::put_end(&mut out);
+      out.extend_from_slice(files);
+      changegroup::put_end(&mut out);
+      out
+    }
+  }
+
+  /// The changegroup of a first changeset, every file at its first revision and both brought; that of the line `sent` on
+  /// it; and every manifest's text.
+  fn pushes(sent: &[Sent]) -> ([Vec<u8>; 2], Vec<Vec<u8>>) {
+    let mut tree: Tree = [0; FILES];
+    let mut texts = vec![manifest_text(&tree)];
+    let mut first = Made::default();
+    let mut tip = first.commit((NULL_NODE, NULL_NODE), &texts[0], None);
+    let mut files = Vec::new();
+    for file in 0..FILES {
+      changegroup::put_name(path(file).as_bytes(), &mut files).unwrap();
+      for (revision, text) in TEXTS.iter().enumerate() {
+        let whole = (file_node(revision), NULL_NODE, NULL_NODE);
+        put(tip.0, whole, text, &mut files);
+      }
+      changegroup::put_end(&mut files);
+    }
+    let mut line = Made::default();
+    for (hunk, moved) in sent {
+      for file in moved.clone() {
+        tree[file] = 1 - tree[file];
+      }
+      let text = manifest_text(&tree);
+      let mut hunks = Vec::new();
+      let rewritten = delta::Hunk {
+        start: u32::try_from(hunk.start).unwrap(),
+        end: u32::try_from(hunk.end).unwrap(),
+        data: &text[hunk.clone()],
+      };
+      delta::encode_hunk(&rewritten, &mut hunks).unwrap();
+      tip = line.commit(tip, &text, Some(&hunks));
+      texts.push(text);
+    }
+    ([first.with_files(&files), line.with_files(&[])], texts)
+  }
+
+  /// A batch whose work is done: the cursor it was prepared from, what its workers made, and the cursor past it.
+  struct Verified {
+    from: Option<NextBatchCursor>,
+    done: Vec<BatchDone>,
+    next: Option<NextBatchCursor>,
+  }
+
+  fn verified(
+    from: Option<NextBatchCursor>,
+    (work, next): (Vec<BatchWork>, Option<NextBatchCursor>),
+  ) -> Verified {
+    Verified {
+      from,
+      done: work.into_iter().map(verify_batch_item).collect(),
+      next,
+    }
+  }
+
+  /// What taking a push in batches cost beside them.
+  #[derive(Debug, Default, PartialEq, Eq)]
+  struct Cost {
+    /// Batches verified ahead and thrown away, the intake not where their cursor has it.
+    thrown_away: usize,
+    /// Manifests taken a step at a time.
+    stepped: usize,
+  }
+
+  /// Takes `payload` into `index`, which becomes the fork: in batches within `limits`, each verified while the one before
+  /// it is still to be applied, as a push's workers are fed, or a step at a time where there are none.
+  fn take(
+    (index, store): (&mut HgIndex, &mut ContentStore),
+    payload: &[u8],
+    limits: Option<(u64, usize, usize)>,
+  ) -> (Intaken, Cost) {
+    let mut room = Admission::new(u64::MAX);
+    let mut taking =
+      Intake::begin((CHANGEGROUP_VERSION, payload), index, store, &mut room).unwrap();
+    let mut ahead: Option<Verified> = None;
+    let mut cost = Cost::default();
+    loop {
+      while taking.step_merge(store).unwrap() {}
+      let mut batch = ahead.take();
+      let from = batch.as_ref().and_then(|batch| batch.from.as_ref());
+      if from.is_some_and(|cursor| !taking.matches_cursor(cursor)) {
+        batch = None;
+        cost.thrown_away += 1;
+      }
+      let batch = batch.or_else(|| {
+        let planned = taking.prepare_batch_pipelined(payload, store, &room, limits?)?;
+        Some(verified(None, planned))
+      });
+      if let Some(batch) = batch {
+        ahead = batch.next.and_then(|cursor| {
+          let planned =
+            taking.prepare_batch_from_cursor(payload, store, &room, &cursor, limits?)?;
+          Some(verified(Some(cursor), planned))
+        });
+        taking.apply_batch(store, &mut room, batch.done).unwrap();
+        continue;
+      }
+      let before = taking.stage_tag();
+      match taking.step(payload, store, &mut room).unwrap() {
+        Stepped::Done => break,
+        Stepped::Store => taking.answer_from_fork(store),
+        Stepped::More | Stepped::Wanted(_) => {}
+      }
+      cost.stepped += usize::from([before, taking.stage_tag()] == [StageTag::Manifests; 2]);
+    }
+    let (fork, intaken) = taking.finish().ok().unwrap();
+    *index = fork;
+    (intaken, cost)
+  }
+
+  /// A repository two pushes were taken into.
+  struct Repository {
+    /// Every row of its index, each key with its body.
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Every manifest's text.
+    manifests: Vec<Vec<u8>>,
+    /// What the second push brought.
+    brought: Intaken,
+    /// What the second push's batches cost.
+    cost: Cost,
+  }
+
+  /// The repository the two pushes were taken into, the second within `limits` ([`take`]).
+  fn repository([first, line]: &[Vec<u8>; 2], limits: Option<(u64, usize, usize)>) -> Repository {
+    let mut store = ContentStore::new(1 << 24, 1 << 12).unwrap();
+    let mut index = HgIndex::new();
+    take((&mut index, &mut store), first, None);
+    let (brought, cost) = take((&mut index, &mut store), line, limits);
+    let rows = index
+      .rows()
+      .iter(&store)
+      .map(|row| (row.key().to_vec(), row.body().to_vec()))
+      .collect();
+    let manifests = (0..index.len(&store, Log::Manifest))
+      .map(|rev| index.revision_text(&store, Log::Manifest, rev).unwrap())
+      .collect();
+    Repository {
+      rows,
+      manifests,
+      brought,
+      cost,
+    }
+  }
+
+  /// Shape: a batch that holds a whole line.
+  const WHOLE_LINE: usize = 64;
+
+  /// Shape: a batch that holds half of a line of six, the one past it verified while it is still to be applied.
+  const HALF: usize = 3;
+
+  /// W13.2-F2a (the confirmation of 2026-12-10, P2; oracle: the stepped intake). Takes the line `sent` in batches of
+  /// `items` manifests, one a worker and several, and a step at a time. Expect: the push taken; the index row for row,
+  /// every manifest's text and what was brought the stepped push's; `thrown_away` batches verified ahead and not used;
+  /// and every manifest taken in a batch but one left alone, `alone` for one worker and for several.
+  fn assert_kept_as_stepped(
+    sent: &[Sent],
+    (items, thrown_away): (usize, usize),
+    alone: [usize; 2],
+  ) {
+    let (pushes, manifests) = pushes(sent);
+    let stepped = repository(&pushes, None);
+    assert_eq!(stepped.manifests, manifests, "stepped");
+    for (workers, stepped_alone) in [1, 4].into_iter().zip(alone) {
+      let batched = repository(&pushes, Some((1 << 20, items, workers)));
+      assert_eq!(batched.rows, stepped.rows, "{workers} workers");
+      assert_eq!(batched.manifests, manifests, "{workers} workers");
+      assert_eq!(
+        batched.brought.texts, stepped.brought.texts,
+        "{workers} workers"
+      );
+      assert_eq!(
+        batched.brought.kept, stepped.brought.kept,
+        "{workers} workers"
+      );
+      let cost = Cost {
+        thrown_away,
+        stepped: stepped_alone,
+      };
+      assert_eq!(batched.cost, cost, "{workers} workers");
+    }
+  }
+
+  /// Do: send the first of three manifests as a hunk of a node's digits, 52 bytes its row keeps as 112, and the second
+  /// as a hunk of seven lines, 712. Expect: the second kept whole, its chain 824 bytes of the 800 it may be and not the
+  /// 764 sent, and the third over it.
+  #[test]
+  fn a_row_longer_than_the_delta_sent_counts_for_the_rest_of_its_batch() {
+    let sent = [digits(0), lines(0..7), lines(0..1)];
+    assert_kept_as_stepped(&sent, (WHOLE_LINE, 0), [1, 0]);
+  }
+
+  /// Do: send the first of four manifests as a hunk of five lines less a byte, 511 bytes its row keeps as 112, and two of
+  /// four lines, 412 each. Expect: the second kept as a delta, its chain 524 bytes and not the 923 sent, and the third
+  /// whole, its chain 936 and not the 412 since the whole the second was to be.
+  #[test]
+  fn a_row_shorter_than_the_delta_sent_counts_for_the_rest_of_its_batch() {
+    let sent = [
+      from_the_second_byte(4),
+      lines(0..4),
+      lines(4..8),
+      lines(0..1),
+    ];
+    assert_kept_as_stepped(&sent, (WHOLE_LINE, 0), [0, 0]);
+  }
+
+  /// Do: send the last manifest of a batch as a hunk of a node's digits, after two of a line, and the next batch's first
+  /// as a hunk of five lines, 512 bytes. Expect: the batch verified ahead over a chain of 276 bytes thrown away, its first
+  /// manifest kept whole over the rows' 336.
+  #[test]
+  fn a_row_longer_than_the_delta_sent_counts_for_the_batch_verified_ahead() {
+    let sent = [
+      lines(0..1),
+      lines(1..2),
+      digits(2),
+      lines(0..5),
+      lines(5..6),
+      lines(6..7),
+    ];
+    assert_kept_as_stepped(&sent, (HALF, 1), [0, 0]);
+  }
+
+  /// Do: send the last manifest of a batch as a hunk of five lines less a byte, after two of a line, and the next batch's
+  /// first two as hunks of four lines. Expect: the batch verified ahead over a chain of 735 bytes thrown away, its first
+  /// manifest kept as a delta over the rows' 336 and its second whole.
+  #[test]
+  fn a_row_shorter_than_the_delta_sent_counts_for_the_batch_verified_ahead() {
+    let sent = [
+      lines(0..1),
+      lines(1..2),
+      from_the_second_byte(4),
+      lines(0..4),
+      lines(4..8),
+      lines(0..1),
+    ];
+    assert_kept_as_stepped(&sent, (HALF, 1), [0, 0]);
+  }
+
+  /// Do: plan a batch past one of three manifests, then take those three a step at a time: the last sent as a hunk of
+  /// its line, which its row keeps, and then of its node's digits, which it does not. Expect: the intake where the batch
+  /// was planned from in the first case alone, though every manifest before the batch is taken in both.
+  #[test]
+  fn a_batch_planned_past_manifests_taken_a_step_at_a_time_holds_where_their_rows_end_its_chain() {
+    for (last, holds) in [(lines(2..3), true), (digits(2), false)] {
+      let sent = [
+        lines(0..1),
+        lines(1..2),
+        last,
+        lines(3..4),
+        lines(4..5),
+        lines(5..6),
+      ];
+      let ([first, line], _) = pushes(&sent);
+      let mut store = ContentStore::new(1 << 24, 1 << 12).unwrap();
+      let mut index = HgIndex::new();
+      take((&mut index, &mut store), &first, None);
+      let mut room = Admission::new(u64::MAX);
+      let pushed = (CHANGEGROUP_VERSION, &line[..]);
+      let mut taking = Intake::begin(pushed, &mut index, &mut store, &mut room).unwrap();
+      while taking.stage_tag() != StageTag::Manifests {
+        taking.step(&line, &mut store, &mut room).unwrap();
+      }
+      let limits = (1 << 20, HALF, 1);
+      let (_, cursor) = taking
+        .prepare_batch_pipelined(&line, &store, &room, limits)
+        .unwrap();
+      for _ in 0..HALF {
+        taking.step(&line, &mut store, &mut room).unwrap();
+      }
+      assert_eq!(taking.matches_cursor(&cursor.unwrap()), holds);
+      taking.abandon(&mut store).unwrap();
+    }
+  }
 }

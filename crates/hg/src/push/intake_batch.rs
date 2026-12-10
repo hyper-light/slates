@@ -652,7 +652,9 @@ pub struct LinearBatchCursor {
   /// Nodes included in batch `k` so batch `k + 1` recognizes them as known parents and skips
   /// duplicates without waiting for batch `k` to apply.
   pub(super) seen: BTreeSet<Node>,
-  /// Exact ending manifest delta-chain length of batch `k` when known (`None` after branch switch).
+  /// The manifest delta chain batch `k` was planned to end at, where every row keeps the delta sent (`None` where no
+  /// plan can tell, which keeps every text): batch `k + 1` is planned from it, and holds only where the rows end there
+  /// ([`Intake::matches_cursor_stage`]).
   pub(super) ending_chain: Option<u64>,
 }
 
@@ -896,9 +898,9 @@ impl Intake {
     self.batch_ready(1, 1) && self.matches_cursor_stage(cursor)
   }
 
-  /// Whether `self`'s stage and open-file state match `cursor` (with no pending streaming work),
-  /// independent of cut segments or active LSM compaction so callers can pre-launch batch `k + 2`
-  /// immediately after `apply_batch(k)` before `segments_pipelined` runs.
+  /// Whether `self`'s stage, open-file state and manifest chain match `cursor` (with no pending
+  /// streaming work), independent of cut segments or active LSM compaction so callers can pre-launch
+  /// batch `k + 2` immediately after `apply_batch(k)` before `segments_pipelined` runs.
   pub fn matches_cursor_stage(&self, cursor: &NextBatchCursor) -> bool {
     if self.taker.pending.is_some()
       || self.taker.patched.is_some()
@@ -908,7 +910,10 @@ impl Intake {
     }
     match cursor {
       NextBatchCursor::Changelog(prev) => self.taker.stage == Stage::Changelog(prev.next_at),
-      NextBatchCursor::Manifests(prev) => self.taker.stage == Stage::Manifests(prev.next_at),
+      NextBatchCursor::Manifests(prev) => {
+        self.taker.stage == Stage::Manifests(prev.next_at)
+          && (prev.ending_chain.is_none() || prev.ending_chain == self.taker.last_manifest_chain)
+      }
       NextBatchCursor::FileGroups { next_file, .. } => {
         self.taker.stage
           == Stage::Files {
