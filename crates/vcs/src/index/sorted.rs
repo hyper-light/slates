@@ -96,6 +96,40 @@ impl PrebuiltTable {
   }
 }
 
+/// A piece of a bulk staging's work that owns everything it reads, so it runs on any thread.
+pub type HelperJob = Box<dyn FnOnce() -> HelperAnswer + Send>;
+
+/// What a [`HelperJob`] answers.
+#[derive(Debug)]
+pub enum HelperAnswer {
+  /// The places of entries, in the order of their keys.
+  Sorted(Vec<u32>),
+  /// A stretch of a run's tables ([`SortedRunBuilder::build_tables_for_slice`]).
+  Tables(Result<Vec<PrebuiltTable>, IndexRefused>),
+}
+
+/// The oldest job [`Helpers`] hold, as it stands ([`Helpers::take`]).
+#[derive(Debug)]
+pub enum Taken {
+  /// Done: its answer, the job let go.
+  Answered(HelperAnswer),
+  /// Not done yet, or none was handed.
+  Running,
+  /// Its answer will never come: the thread that ran it ended.
+  Lost,
+}
+
+/// Threads beside a shard that run a bulk staging's jobs, as the shard's owner lends them: each job's answer comes back
+/// in the order the jobs were handed, whichever ended first.
+pub trait Helpers: std::fmt::Debug + Send {
+  /// How many jobs may be out at once; none run while it is zero.
+  fn width(&self) -> usize;
+  /// Hands `job` over, its answer to be taken behind those of the jobs before it.
+  fn hand(&mut self, job: HelperJob);
+  /// The oldest job handed and not yet answered: never waits.
+  fn take(&mut self) -> Taken;
+}
+
 /// Streaming builder for one fresh sorted [`Run`] (module docs).
 ///
 /// Enforces strictly ascending key order (`prev_key < key`), single-row window bounds, content

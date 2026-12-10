@@ -156,6 +156,7 @@ use verify_pool::{
 
 #[cfg(unix)]
 pub(crate) use hooks::{HookAnswer, HookCall};
+pub(crate) use parallel_write::seal_helpers;
 
 /// Format: the agent receive-pack advertises (`agent=`), the name upload-pack gives this server too (A-640).
 const AGENT: &[u8] = slates_git::upload::AGENT.as_bytes();
@@ -3996,6 +3997,7 @@ impl<P> ReceivePack<P> {
       name,
     } = answer;
     let turn = sealing.turn(state, ns);
+    parallel_write::count_sealed_beside(state);
     state.count(
       PUSH_PHASE_SEAL_NS,
       slates_rt::futures::now_ns().saturating_sub(seal_began),
@@ -4540,6 +4542,14 @@ fn log_homed_short(
     state.partition
   );
 }
+
+/// Counter: objects of pushes' packs put in the order of their ids by the bulk helpers ([`parallel_write::SealHelpers`])
+/// rather than in their seal's turns. Format: a counter name.
+pub(crate) const PARALLEL_SORTED_ENTRIES: &str = "vcs.git.push.parallel_radix_sorted_entries";
+
+/// Counter: index tables of pushes' position rows built by the bulk helpers ([`parallel_write::SealHelpers`]) rather
+/// than in their seal's turns. Format: a counter name.
+pub(crate) const PARALLEL_INDEX_TABLES: &str = "vcs.git.push.parallel_index_tables";
 
 /// Counter: windows of pushes' packs kept under a hash the bulk helpers made ([`parallel_write::PackHashing`]), the
 /// shard hashing none of them: a pack longer than a window brings every one of its windows so. Format: a counter name.

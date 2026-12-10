@@ -55,7 +55,7 @@ mod sorted;
 #[cfg(test)]
 mod tests;
 
-pub use sorted::{PrebuiltTable, SortedRunBuilder};
+pub use sorted::{HelperAnswer, HelperJob, Helpers, PrebuiltTable, SortedRunBuilder, Taken};
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

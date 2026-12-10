@@ -17,10 +17,9 @@
 //! before then gives the put back, and nothing is named.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
-use std::ops::Bound;
 
 use slates_vcs::content::{WindowDigest, WindowWork};
 use slates_vcs::{
@@ -35,7 +34,7 @@ use crate::objects::commit::Commit;
 use super::hook_view::Quantum;
 use super::naming::NameRefused;
 use super::packed::{self, Base, Bases, InPack, PackSource, PackedRefused, Scratch};
-use super::repository::PositionMap;
+use super::repository::{ObjectIdBuildHasher, PositionMap};
 
 /// Derived: Knuth's 64-bit golden-ratio multiplier (odd, invertible mod 2^64) for fast keyed
 /// hashing of pack byte offsets without SipHash overhead.
@@ -204,6 +203,155 @@ impl PackEntries {
   /// Moves the flat entry vector out for incremental [`Shedding`] and drops the offset index.
   fn into_vec(self) -> Vec<(u64, ObjectId)> {
     self.ordered
+  }
+}
+
+/// Derived: one bucket a value of an id's first byte, which its hash spreads evenly over them.
+pub(super) const RADIX_BUCKETS: usize = 1 << u8::BITS;
+
+/// An object of a push's pack as it is sorted: its id, where its entry begins, and its place among the objects as they
+/// came. Compared whole, two entries of one id would fall in the order of their offsets.
+type Keyed = (ObjectId, u64, u32);
+
+/// A push's pack's objects being put in the order of their ids: scattered by their ids' first byte, then each bucket
+/// sorted by itself, so the work is cut at any object and any bucket, and buckets are sorted anywhere
+/// ([`crate::store::Staging`]). The order is the ids' own, whatever the order the objects came in.
+#[derive(Debug)]
+pub(super) struct RadixOrder {
+  /// The objects scattered so far, by first byte.
+  buckets: Vec<Vec<Keyed>>,
+  /// The next object to scatter.
+  scattered: usize,
+}
+
+impl RadixOrder {
+  /// An order of no object yet.
+  fn new() -> RadixOrder {
+    RadixOrder {
+      buckets: vec![Vec::new(); RADIX_BUCKETS],
+      scattered: 0,
+    }
+  }
+
+  /// Scatters up to `most` more of `items`, and how many it scattered.
+  fn scatter(&mut self, items: &[(ObjectId, Placed)], most: usize) -> usize {
+    let rest = items.get(self.scattered..).unwrap_or_default();
+    let mut taken = 0_usize;
+    for (at, (id, placed)) in (self.scattered..).zip(rest).take(most) {
+      let first = id.as_bytes().first().copied().map_or(0, usize::from);
+      if let (Some(bucket), Ok(place)) = (self.buckets.get_mut(first), u32::try_from(at)) {
+        bucket.push((*id, placed.offset, place));
+      }
+      taken = taken.saturating_add(1);
+    }
+    self.scattered = self.scattered.saturating_add(taken);
+    taken
+  }
+
+  /// Takes the next buckets, in order, until they hold `least` objects or none is left; none once every one is taken.
+  pub(super) fn next_buckets(&mut self, least: usize) -> Option<Vec<Vec<Keyed>>> {
+    let mut held = 0_usize;
+    let cut = self
+      .buckets
+      .iter()
+      .position(|bucket| {
+        held = held.saturating_add(bucket.len());
+        held >= least
+      })
+      .map_or(self.buckets.len(), |at| at.saturating_add(1));
+    if held == 0 {
+      return None;
+    }
+    let rest = self.buckets.split_off(cut);
+    Some(core::mem::replace(&mut self.buckets, rest))
+  }
+}
+
+/// The places of `buckets`' objects in the order of their ids, the buckets in order themselves.
+pub(super) fn sorted_places(buckets: Vec<Vec<Keyed>>) -> Vec<u32> {
+  let mut places = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+  for mut bucket in buckets {
+    bucket.sort_unstable();
+    places.extend(bucket.into_iter().map(|(_, _, place)| place));
+  }
+  places
+}
+
+/// The objects of a push's pack by name: kept as they come, one after another, found by id through a seeded hash, and
+/// read in the ids' order through places sorted once for all of them. A pack's objects come in no order of their ids, so
+/// a tree kept in that order paid a descent and a split an object while the push was read, and its readers a descent
+/// an object after.
+#[derive(Debug, Default)]
+struct PlacedObjects {
+  /// The objects as they came.
+  items: Vec<(ObjectId, Placed)>,
+  /// Each id's place in `items`.
+  places: HashMap<ObjectId, u32, ObjectIdBuildHasher>,
+  /// The places in the order of the ids: made at the first read in that order since an object came, or by the push's
+  /// staging ([`Push::set_placed_order`]).
+  order: OnceCell<Vec<u32>>,
+}
+
+impl PlacedObjects {
+  /// The object `id` names.
+  fn get(&self, id: &ObjectId) -> Option<&Placed> {
+    self.at(*self.places.get(id)?).map(|(_, placed)| placed)
+  }
+
+  /// The object at `place`.
+  fn at(&self, place: u32) -> Option<&(ObjectId, Placed)> {
+    self.items.get(usize::try_from(place).ok()?)
+  }
+
+  /// Whether it holds `id`.
+  fn contains_key(&self, id: &ObjectId) -> bool {
+    self.places.contains_key(id)
+  }
+
+  /// Keeps `placed` under `id`, which it does not hold: none past the places a pack's own count of its entries has.
+  fn insert(&mut self, id: ObjectId, placed: Placed) -> Option<()> {
+    let place = u32::try_from(self.items.len()).ok()?;
+    self.order.take();
+    self.places.insert(id, place);
+    self.items.push((id, placed));
+    Some(())
+  }
+
+  /// The objects held.
+  fn len(&self) -> usize {
+    self.items.len()
+  }
+
+  /// Whether it holds none.
+  fn is_empty(&self) -> bool {
+    self.items.is_empty()
+  }
+
+  /// The places in the order of the ids.
+  fn order(&self) -> &[u32] {
+    self.order.get_or_init(|| {
+      let mut order = RadixOrder::new();
+      order.scatter(&self.items, usize::MAX);
+      sorted_places(order.buckets)
+    })
+  }
+
+  /// The objects whose ids come after `after` (every one for none), in the order of the ids.
+  fn after(&self, after: Option<&ObjectId>) -> impl Iterator<Item = &(ObjectId, Placed)> + '_ {
+    let order = self.order();
+    let from = after.map_or(0, |after| {
+      order.partition_point(|&place| self.at(place).is_some_and(|(id, _)| id <= after))
+    });
+    order
+      .get(from..)
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|&place| self.at(place))
+  }
+
+  /// The ids held, in their order.
+  fn keys(&self) -> impl Iterator<Item = &ObjectId> + '_ {
+    self.after(None).map(|(id, _)| id)
   }
 }
 
@@ -759,7 +907,7 @@ struct Placed {
 pub struct Shedding {
   commits: BTreeMap<ObjectId, Arrived>,
   tags: BTreeMap<ObjectId, (ObjectId, Option<Kind>)>,
-  placed: BTreeMap<ObjectId, Placed>,
+  placed: Vec<(ObjectId, Placed)>,
   entries: Vec<(u64, ObjectId)>,
   passed_over: BTreeMap<ObjectId, u64>,
   delta_bases: BTreeMap<u64, ObjectId>,
@@ -800,7 +948,7 @@ impl Shedding {
         .pop_first()
         .map(drop)
         .or_else(|| self.tags.pop_first().map(drop))
-        .or_else(|| self.placed.pop_first().map(drop))
+        .or_else(|| self.placed.pop().map(drop))
         .or_else(|| self.entries.pop().map(drop))
         .or_else(|| self.passed_over.pop_first().map(drop))
         .or_else(|| self.delta_bases.pop_first().map(drop))
@@ -863,7 +1011,7 @@ pub struct Push {
   /// Whether its pack's put brings back each window the store holds let go ([`Push::bringing_back`]).
   pack_whole: bool,
   /// The objects of `pack`, by name. One entry an object: what names it to where it lies.
-  placed: BTreeMap<ObjectId, Placed>,
+  placed: PlacedObjects,
   /// Where each entry of `pack` begins, every one its source sent, those the repository held already among them, and
   /// the object it holds (A-864): what tells an entry's raw length (to the next entry, or the pack's trailer) and an
   /// offset delta's base, as git's pack index does.
@@ -919,7 +1067,7 @@ impl Push {
       has_external_ref_deltas: false,
       reachability: ReachabilityState::Tracking(DirectReachability::default()),
       pack_whole: false,
-      placed: BTreeMap::new(),
+      placed: PlacedObjects::default(),
       entries: PackEntries::default(),
       passed_over: BTreeMap::new(),
       delta_bases: BTreeMap::new(),
@@ -1171,19 +1319,22 @@ impl Push {
       Some((object.raw_len, object.crc, object.base, object.base_offset)),
     );
     self.largest = self.largest.max(object.len);
-    self.placed.insert(
-      object.id,
-      Placed {
-        offset: object.offset,
-        len: object.len,
-        identity: object.identity,
-        raw_len,
-        crc,
-        delta_back,
-        number,
-        entry_tag,
-      },
-    );
+    self
+      .placed
+      .insert(
+        object.id,
+        Placed {
+          offset: object.offset,
+          len: object.len,
+          identity: object.identity,
+          raw_len,
+          crc,
+          delta_back,
+          number,
+          entry_tag,
+        },
+      )
+      .ok_or(PushRefused::Content(ContentRefused::CountExhausted))?;
     self.reachability = ReachabilityState::Unproven;
     self.sealed = false;
     self.deepest = self.deepest.max(object.depth);
@@ -1263,19 +1414,22 @@ impl Push {
     };
     let (raw_len, crc, delta_back, entry_tag) = self.encode_entry(offset, entry);
     self.largest = self.largest.max(len);
-    self.placed.insert(
-      id,
-      Placed {
-        offset,
-        len,
-        identity,
-        raw_len,
-        crc,
-        delta_back,
-        number,
-        entry_tag,
-      },
-    );
+    self
+      .placed
+      .insert(
+        id,
+        Placed {
+          offset,
+          len,
+          identity,
+          raw_len,
+          crc,
+          delta_back,
+          number,
+          entry_tag,
+        },
+      )
+      .ok_or(PushRefused::Content(ContentRefused::CountExhausted))?;
     if track_edges {
       self.note_direct_object(incoming.kind, incoming.content, room, tag_ok);
     } else {
@@ -1814,19 +1968,47 @@ impl Push {
     &self,
     after: Option<&ObjectId>,
   ) -> impl Iterator<Item = PlacedRecord> + '_ {
-    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+    self.placed.after(after).map(|(id, placed)| {
+      (
+        *id,
+        placed.number,
+        placed.len,
+        placed.offset,
+        self.decode_entry(placed),
+      )
+    })
+  }
+
+  /// The ids of the pack's objects strictly after `after` (from the start when `None`), in their order, each with its
+  /// type's number: what finding the new ones reads of them.
+  pub(crate) fn placed_kinds_after(
+    &self,
+    after: Option<&ObjectId>,
+  ) -> impl Iterator<Item = (ObjectId, u8)> + '_ {
     self
       .placed
-      .range((from, Bound::Unbounded))
-      .map(|(id, placed)| {
-        (
-          *id,
-          placed.number,
-          placed.len,
-          placed.offset,
-          self.decode_entry(placed),
-        )
-      })
+      .after(after)
+      .map(|(id, placed)| (*id, placed.number))
+  }
+
+  /// An order of the pack's objects to make a part at a time, where they are too many to sort at the first read of them
+  /// in order: none where one is made already, or where they are fewer than the buckets would be.
+  pub(super) fn placed_to_order(&self) -> Option<RadixOrder> {
+    let unmade = self.placed.order.get().is_none();
+    (unmade && self.placed.len() > RADIX_BUCKETS).then(RadixOrder::new)
+  }
+
+  /// Scatters up to `most` more of the pack's objects into `order`, and how many it scattered.
+  pub(super) fn scatter_placed(&self, order: &mut RadixOrder, most: usize) -> usize {
+    order.scatter(&self.placed.items, most)
+  }
+
+  /// Takes `order`, the places of every object of the pack in the order of their ids ([`sorted_places`]); one of
+  /// another count is passed over, for the first read in order to make.
+  pub(super) fn set_placed_order(&mut self, order: Vec<u32>) {
+    if order.len() == self.placed.len() {
+      self.placed.order = OnceCell::from(order);
+    }
   }
 
   /// Every object held, in its ids' order.
@@ -1842,10 +2024,9 @@ impl Push {
   /// The first object held whose id is after `after` (the first for none), as [`Push::held`] answers it (A-722 part 4):
   /// the first of the pack's and the content store's.
   pub(crate) fn held_after(&self, after: Option<&ObjectId>) -> Option<(ObjectId, HeldObject)> {
-    let from = after.map_or(Bound::Unbounded, Bound::Excluded);
     let placed = self
       .placed
-      .range((from, Bound::Unbounded))
+      .after(after)
       .next()
       .map(|(id, placed)| (*id, placed.held()));
     let stored = self
@@ -1930,7 +2111,7 @@ impl Push {
       referenced: vec![0_u64; words],
       trees: self
         .placed
-        .iter()
+        .after(None)
         .filter(|(_, placed)| super::kind_of(placed.number) == Some(Kind::Tree))
         .map(|(id, _)| *id)
         .collect(),
@@ -2165,7 +2346,7 @@ impl Push {
     self.shedding.commits = core::mem::take(&mut self.commits);
     self.commit_parents = Vec::new();
     self.shedding.tags = core::mem::take(&mut self.tags);
-    self.shedding.placed = core::mem::take(&mut self.placed);
+    self.shedding.placed = core::mem::take(&mut self.placed).items;
     self.shedding.entries = core::mem::take(&mut self.entries).into_vec();
     self.shedding.passed_over = core::mem::take(&mut self.passed_over);
     self.shedding.delta_bases = core::mem::take(&mut self.delta_bases);
@@ -2189,7 +2370,7 @@ impl Push {
     }
     self.pack_len = 0;
     self.pack_header_len = 0;
-    self.placed = BTreeMap::new();
+    self.placed = PlacedObjects::default();
     self.entries = PackEntries::default();
     self.passed_over = BTreeMap::new();
     self.delta_bases = BTreeMap::new();

@@ -38,6 +38,7 @@ use slates_store::owner::{OwnerError, SlicedLanding};
 use slates_store::staging::Identity;
 use slates_store::store::{PIECE_BYTES, StoreError};
 use slates_vcs::content::{HashedWindows, ParallelWindowHasher, WindowDigest, WindowWork};
+use slates_vcs::index::{HelperAnswer, HelperJob, Helpers, Taken};
 
 use crate::bulk_pool::JobHandle;
 use crate::vcs_store::parallel_read::{
@@ -664,6 +665,87 @@ impl PackHashing {
     self.wave = None;
     Some(ended)
   }
+}
+
+std::thread_local! {
+  /// What this shard's helpers did for seals since it was last counted ([`count_sealed_beside`]): the objects sorted,
+  /// then the index tables built. Kept here because a seal takes its jobs' answers with the shard's state lent.
+  static SEALED_BESIDE: core::cell::Cell<(u64, u64)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// Counts on `state` what the bulk helpers did for seals on this shard since it was last counted
+/// ([`super::PARALLEL_SORTED_ENTRIES`], [`super::PARALLEL_INDEX_TABLES`]).
+pub(super) fn count_sealed_beside(state: &mut crate::state::ShardState) {
+  let (sorted, tables) = SEALED_BESIDE.take();
+  state.count(super::PARALLEL_SORTED_ENTRIES, sorted);
+  state.count(super::PARALLEL_INDEX_TABLES, tables);
+}
+
+/// The bulk helpers as a push's seal uses them (`slates_git::store::Staging::helped_by`): each job on whichever helper
+/// is free, its answer taken in the order the jobs were handed. A job no helper had room for runs as its answer is
+/// taken, in the seal's turn, as it would have run there without them.
+#[derive(Default)]
+pub(super) struct SealHelpers {
+  /// The jobs out, oldest first.
+  jobs: VecDeque<JobHandle<HelperAnswer>>,
+}
+
+impl core::fmt::Debug for SealHelpers {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("SealHelpers")
+      .field("jobs", &self.jobs.len())
+      .finish()
+  }
+}
+
+impl Helpers for SealHelpers {
+  fn width(&self) -> usize {
+    crate::bulk_pool::batch_worker_slots().saturating_mul(crate::bulk_pool::INBOX_SLOTS)
+  }
+
+  fn hand(&mut self, job: HelperJob) {
+    self.jobs.push_back(crate::bulk_pool::spawn_job(job));
+  }
+
+  fn take(&mut self) -> Taken {
+    let Some(oldest) = self.jobs.front_mut() else {
+      return Taken::Running;
+    };
+    let beside = oldest.is_offloaded();
+    let answer = match oldest.try_recv() {
+      Ok(Some(answer)) => answer,
+      Ok(None) => return Taken::Running,
+      Err(crate::bulk_pool::JobAborted) => return Taken::Lost,
+    };
+    self.jobs.pop_front();
+    if beside {
+      note_sealed_beside(&answer);
+    }
+    Taken::Answered(answer)
+  }
+}
+
+/// Notes `answer`, a helper's, for [`count_sealed_beside`].
+fn note_sealed_beside(answer: &HelperAnswer) {
+  let of = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
+  let (sorted, tables) = match answer {
+    HelperAnswer::Sorted(places) => (of(places.len()), 0),
+    HelperAnswer::Tables(Ok(tables)) => (0, of(tables.len())),
+    HelperAnswer::Tables(Err(_)) => (0, 0),
+  };
+  SEALED_BESIDE.with(|noted| {
+    let (sorted_before, tables_before) = noted.get();
+    noted.set((
+      sorted_before.saturating_add(sorted),
+      tables_before.saturating_add(tables),
+    ));
+  });
+}
+
+/// The bulk helpers for a push's seal, where this shard has any.
+pub(crate) fn seal_helpers() -> Option<Box<dyn Helpers>> {
+  (crate::bulk_pool::batch_worker_slots() > 0)
+    .then(|| Box::new(SealHelpers::default()) as Box<dyn Helpers>)
 }
 
 /// Derived: the windows of one pack hashing or waiting to at once, past which its push waits for them: what every bulk

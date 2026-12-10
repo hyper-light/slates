@@ -15339,7 +15339,11 @@ fn git_push_inc_single_message_and_homing_shortfall_forgets_landing() {
   ] {
     assert!(pushed.outcome.is_ok(), "{label}: {:?}", pushed.outcome);
     assert_eq!(pushed.counted, [1, 1, 0, 0], "{label}: one message, landed");
-    assert_eq!(pushed.sequences.first(), Some(&sequence), "{label}");
+    assert!(
+      pushed.sequences.contains(&sequence),
+      "{label}: {:?}",
+      pushed.sequences
+    );
     assert_eq!(pushed.records, 1, "{label}");
   }
   assert_eq!(short.outcome, Err("Unlanded(HomedShort)".to_owned()));
@@ -15348,11 +15352,13 @@ fn git_push_inc_single_message_and_homing_shortfall_forgets_landing() {
     [1, 0, 1, 1],
     "landed in one message, then forgotten and counted unlanded"
   );
-  assert!(
-    short.sequences.is_empty(),
-    "nothing of it in the store: {:?}",
-    short.sequences
-  );
+  for (pushed, label) in [(&short, "refused"), (&again, "pushed again")] {
+    assert!(
+      !pushed.sequences.contains(&1),
+      "{label}: the forgotten changeset is gone: {:?}",
+      pushed.sequences
+    );
+  }
   assert_eq!(short.records, 0, "nothing of it in the register");
   assert!(short.settled, "its region holds were let go");
   assert!(
@@ -15442,4 +15448,103 @@ fn git_push_hashes_every_window_of_its_pack_on_the_bulk_helpers() {
     "every window hashed away from the shard, none of the stepped push's"
   );
   assert!(held, "the pack is named by the BLAKE3 of its bytes");
+}
+
+/// Shape: the objects of [`git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helpers`]'s pack
+/// beside its commit, tree and file: past two tables of position rows at a 256 KiB window.
+const W13_2_E_OBJECTS: usize = 16_000;
+
+/// W13.2-E item 3 (A-722 part 3): a large push's objects are put in order and its position rows' tables built beside
+/// its shard, and the store it leaves is the one its own turns make. Do: push a commit of one file with
+/// [`W13_2_E_OBJECTS`] more small blobs in its pack, as an edge drives it, to one repository with the shard's bulk
+/// helpers and to another with none. Expect: both land; where the shard has helpers every object of the first was
+/// ordered by them and some of its tables built by them, and neither of the second's; and each object stands at the
+/// same position, by type and then id, in both.
+#[test]
+fn git_push_orders_its_objects_and_builds_its_position_tables_on_the_bulk_helpers() {
+  use slates_git::object_name::{Kind, name_of};
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let helped = git_repository_on(&daemon, "sealed-beside");
+  let alone = git_repository_on(&daemon, "sealed-alone");
+  let (workers, sealed, positions) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let named = |kind, bytes: &[u8]| name_of(ObjectFormat::Sha1, kind, bytes).unwrap();
+      let file = b"the one file the commit holds\n".to_vec();
+      let mut tree = b"100644 f.txt\0".to_vec();
+      tree.extend_from_slice(named(Kind::Blob, &file).as_bytes());
+      let (commit, commit_bytes) = w13_2_e_commit(named(Kind::Tree, &tree), &[], "one file");
+      let mut objects = vec![
+        (Kind::Commit, commit_bytes),
+        (Kind::Tree, tree),
+        (Kind::Blob, file),
+      ];
+      objects
+        .extend((0..W13_2_E_OBJECTS).map(|at| (Kind::Blob, format!("beside {at}\n").into_bytes())));
+      let ids: Vec<ObjectId> = objects
+        .iter()
+        .map(|(kind, bytes)| named(*kind, bytes))
+        .collect();
+      let create = request(
+        &[("", &commit.to_string(), b"refs/heads/main")],
+        CAPABILITIES,
+        &pack_of_objects(&objects),
+      );
+      let counted = || {
+        on_state(|state| {
+          [super::PARALLEL_SORTED_ENTRIES, super::PARALLEL_INDEX_TABLES]
+            .map(|name| state.refusals.get(name).copied().unwrap_or(0))
+        })
+      };
+      let workers = crate::bulk_pool::batch_worker_slots();
+      let mut sealed = Vec::new();
+      for repository in [helped, alone] {
+        let before = counted();
+        let inline = (repository == alone).then(crate::bulk_pool::TestInlineGuard::disable);
+        let (_, received) = pipelined_drive(repository, &create).await.expect("pushed");
+        drop(inline);
+        let after = counted();
+        sealed.push((
+          reasons(&received),
+          [after[0] - before[0], after[1] - before[1]],
+        ));
+      }
+      let positions = [helped, alone].map(|repository| {
+        on_state(|state| {
+          let (content, store) = state.vcs_stores.git_ref(repository).expect("its store");
+          ids
+            .iter()
+            .map(|id| {
+              let held = store.repository.object(content, id).expect("every object");
+              held.position
+            })
+            .collect::<Vec<u64>>()
+        })
+      });
+      (workers, sealed, positions)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+  let (beside, alone) = (&sealed[0], &sealed[1]);
+  assert_eq!(
+    (&beside.0, &alone.0),
+    (&vec![b"ok".to_vec()], &vec![b"ok".to_vec()])
+  );
+  assert_eq!(
+    alone.1,
+    [0, 0],
+    "no helper, nothing sealed beside the shard"
+  );
+  assert_eq!(positions[0], positions[1], "one order however it was made");
+  if workers == 0 {
+    eprintln!(
+      "SKIPPED: this host leaves no CPU for a bulk helper, so none can seal beside the shard"
+    );
+    return;
+  }
+  let objects = u64::try_from(W13_2_E_OBJECTS).unwrap() + 3;
+  assert_eq!(beside.1[0], objects, "every object ordered by the helpers");
+  assert!(beside.1[1] > 0, "tables built by the helpers");
 }

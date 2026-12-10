@@ -3620,8 +3620,9 @@ impl GitPush {
 
   /// The push's seal begun (A-722 part 4, `slates_git::store::Repository::sealing`): every commit's generation number,
   /// its parents read from the push or the repository (A-614), then its rows written for its landing to adopt (A-722
-  /// part 3), a turn at a time ([`SealingPush::turn`]). Each append then admits its own moves ([`SealedPush::admit`]).
-  /// Refused, the push is abandoned and its holds given back.
+  /// part 3), a turn at a time ([`SealingPush::turn`]), its sort and its position tables on the bulk helpers where the
+  /// shard has any (`slates_git::store::Staging::helped_by`). Each append then admits its own moves
+  /// ([`SealedPush::admit`]). Refused, the push is abandoned and its holds given back.
   pub(crate) fn sealing(mut self, state: &mut ShardState) -> Result<SealingPush, GitRefused> {
     let repository = self.repository;
     let push = &mut self.push;
@@ -3631,7 +3632,10 @@ impl GitPush {
         store
           .repository
           .sealing(content, push)
-          .map(|staging| (staging, store.repository.stage_room(push)))
+          .map(|staging| {
+            let helped = staging.helped_by(crate::git_push::seal_helpers());
+            (helped, store.repository.stage_room(push))
+          })
           .map_err(GitRefused::Store)
       }
       None => Err(GitRefused::NoStore),
