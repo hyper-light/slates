@@ -26,6 +26,9 @@
 //!    deferred until helpers settle. When `workers == 0`, `len <= PIECE_BYTES`, or all helpers are
 //!    transiently busy (`!job.is_offloaded()`), runs R9-paced [`PIECE_BYTES`] inline slabs (R8).
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::Poll;
 use std::collections::VecDeque;
 
 use slates_machine::{Derived, derived};
@@ -34,6 +37,7 @@ use slates_store::log::SectionKind;
 use slates_store::owner::{OwnerError, SlicedLanding};
 use slates_store::staging::Identity;
 use slates_store::store::{PIECE_BYTES, StoreError};
+use slates_vcs::content::{HashedWindows, ParallelWindowHasher, WindowDigest, WindowWork};
 
 use crate::bulk_pool::JobHandle;
 use crate::vcs_store::parallel_read::{
@@ -597,6 +601,81 @@ async fn stream_piecewise_fallback(
     buffer = open.part(buffer).await?;
   }
   Ok(())
+}
+
+/// `bytes`, longer than one `window`, with the identity of each of its windows and of the whole, hashed on the bulk
+/// helpers a window an item and joined without reading them again ([`ParallelWindowHasher`]); in this task, a window a
+/// turn, where no helper runs. None only where they hold no window to hash.
+pub(super) async fn hash_windows(bytes: Vec<u8>, window: usize) -> Option<HashedWindows> {
+  let mut hasher = ParallelWindowHasher::new(bytes, window).ok()?;
+  while crate::bulk_pool::batch_worker_slots() > 0 && hasher.remaining_windows() > 0 {
+    let works = hasher.next_batch(in_flight_windows().get())?;
+    let digests = crate::bulk_pool::run_batch(works, WindowWork::hash).await;
+    hasher.commit_batch(digests)?;
+  }
+  while hasher.hash_next_in_place()? {
+    slates_rt::futures::yield_now().await;
+  }
+  hasher.finish().ok()
+}
+
+/// A wave of a pack's windows hashing on the bulk helpers, and how many it holds.
+type Wave = (
+  usize,
+  Pin<Box<dyn Future<Output = Vec<WindowDigest>> + Send>>,
+);
+
+/// A push's pack windows on their way through the bulk helpers while the push reads on: those filled and not yet
+/// handed over, and the one wave of them under way. One wave at a time keeps their hashes in the pack's order, which is
+/// the order the content store keeps them in; what fills meanwhile makes the next.
+#[derive(Default)]
+pub(super) struct PackHashing {
+  /// The windows filled since the wave under way began, in order.
+  filled: Vec<WindowWork>,
+  /// The wave under way.
+  wave: Option<Wave>,
+}
+
+impl PackHashing {
+  /// Takes `works`, the windows the push just filled.
+  pub(super) fn take_in(&mut self, works: impl IntoIterator<Item = WindowWork>) {
+    self.filled.extend(works);
+  }
+
+  /// Begins a wave of the windows filled where none is under way, and answers one that has ended, its hashes in order;
+  /// none where none has. Waits for the wave only where the push needs every hash now (`all`), or where as many windows
+  /// wait as every helper's inbox holds, which bounds the copies a push has in flight whatever its client's speed.
+  pub(super) async fn turn(&mut self, all: bool) -> Option<Vec<WindowDigest>> {
+    if self.wave.is_none() && !self.filled.is_empty() {
+      let works = core::mem::take(&mut self.filled);
+      let windows = works.len();
+      let hashing = crate::bulk_pool::run_batch(works, WindowWork::hash);
+      self.wave = Some((windows, Box::pin(hashing)));
+    }
+    let (windows, wave) = self.wave.as_mut()?;
+    let held = windows.saturating_add(self.filled.len());
+    let waits = all || held >= in_flight_windows().get();
+    let ended = core::future::poll_fn(|cx| match wave.as_mut().poll(cx) {
+      Poll::Ready(digests) => Poll::Ready(Some(digests)),
+      Poll::Pending if waits => Poll::Pending,
+      Poll::Pending => Poll::Ready(None),
+    })
+    .await?;
+    self.wave = None;
+    Some(ended)
+  }
+}
+
+/// Derived: the windows of one pack hashing or waiting to at once, past which its push waits for them: what every bulk
+/// helper's inbox holds, one at least.
+fn in_flight_windows() -> Derived<usize> {
+  derived!(
+    crate::bulk_pool::batch_worker_slots()
+      .saturating_mul(crate::bulk_pool::INBOX_SLOTS)
+      .max(1),
+    "batch_worker_slots * INBOX_SLOTS, 1 at least",
+    ["bulk_pool::batch_worker_slots", "bulk_pool::INBOX_SLOTS"]
+  )
 }
 
 #[cfg(test)]

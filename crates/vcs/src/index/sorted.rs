@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::mem::{size_of, take};
 
-use crate::content::{ContentId, ContentRefused, ContentStore, Stored};
+use crate::content::{ContentId, ContentRefused, ContentStore, Form, Stored};
 use crate::filter::{FilterBuilder, FilterPlan, KeyFilter, KeyHash};
 use crate::table::{TABLE_FRAME_BYTES, TABLE_MAGIC, TableRefused, body_len, compare_keys, row_len};
 
@@ -60,6 +60,40 @@ enum FilterPrep {
   Warming(FilterBuilder),
   /// Backing array fully zero-faulted and ready for O(1) move into `run_filter` when table 0 flushes.
   Ready(FilterPlan, KeyFilter),
+}
+
+/// One table of a sorted run built away from the store that will hold it
+/// ([`SortedRunBuilder::build_tables_for_slice`]): its frame and identity, the span of its keys, their hashes for the
+/// run's filter, and the contents its rows name. Every field is private, so a table's identity is always the hash of
+/// its own bytes.
+#[derive(Debug)]
+pub struct PrebuiltTable {
+  /// The table's whole frame.
+  bytes: Vec<u8>,
+  /// Its identity ([`Form::Table`]).
+  identity: ContentId,
+  /// Its rows.
+  rows: u64,
+  /// Its first row's key.
+  first_key: Vec<u8>,
+  /// Its last row's key.
+  last_key: Vec<u8>,
+  /// Each row's key hashed, in order.
+  hashes: Vec<KeyHash>,
+  /// The contents its rows name, a run of one a pair, with the rows naming it.
+  runs: Vec<(ContentId, u64)>,
+}
+
+impl PrebuiltTable {
+  /// The table's frame and the identity it was hashed to.
+  pub(crate) fn hashed(&self) -> (ContentId, &[u8]) {
+    (self.identity, &self.bytes)
+  }
+
+  /// Its rows.
+  pub fn rows(&self) -> u64 {
+    self.rows
+  }
 }
 
 /// Streaming builder for one fresh sorted [`Run`] (module docs).
@@ -277,6 +311,150 @@ impl SortedRunBuilder {
     Ok(())
   }
 
+  /// The rows one table of a store of `window` bytes holds where every row's key, contents and payload are of these
+  /// lengths: how many rows of one shape make a table, so a stretch of them can be cut where this builder would cut it.
+  /// None where a row does not fit a table alone.
+  pub fn rows_per_table(
+    window: usize,
+    (key_len, contents_len, payload_len): (usize, usize, usize),
+  ) -> Option<usize> {
+    let row = row_len(key_len, body_len(contents_len, payload_len)?)?;
+    window
+      .checked_sub(TABLE_FRAME_BYTES)?
+      .checked_div(row)
+      .filter(|&rows| rows > 0)
+  }
+
+  /// Builds the tables of `rows`, a stretch of one run's rows in key order (each its key, contents and payload), away
+  /// from the store: framed, hashed and cut at `window` bytes as [`SortedRunBuilder::push`] cuts them, holding and
+  /// charging nothing until [`SortedRunBuilder::adopt_prebuilt_tables`] takes them. A pure function of its rows, so a
+  /// run's stretches are built anywhere and in any order; they make the tables one builder would where each stretch
+  /// but the last ends at one of its cuts.
+  ///
+  /// # Errors
+  /// [`SortedRunBuilder::push`]'s refusals of a row: its order, its length.
+  pub fn build_tables_for_slice<'r, K, P>(
+    window: usize,
+    rows: impl IntoIterator<Item = (K, &'r [ContentId], P)>,
+  ) -> Result<Vec<PrebuiltTable>, IndexRefused>
+  where
+    K: AsRef<[u8]>,
+    P: AsRef<[u8]>,
+  {
+    let mut active = SortedRunBuilder::new(0);
+    let mut tables = Vec::new();
+    for (key, contents, payload) in rows {
+      let row = NewRow {
+        key: key.as_ref(),
+        contents,
+        payload: payload.as_ref(),
+      };
+      let valid = active.validate_row(window, row)?;
+      if active.rows > 0 && active.table_len().saturating_add(valid.row_bytes) > window {
+        tables.push(active.take_table()?);
+      }
+      let entry_start = u64::try_from(active.entries.len()).map_err(|_| TableRefused::TooLarge)?;
+      let next_rows = active.rows.checked_add(1).ok_or(TableRefused::TooLarge)?;
+      note_runs(&mut active.buffered_runs, contents)?;
+      active.append_row(
+        row,
+        RowPlacement {
+          count: valid.count,
+          key_len: valid.key_len,
+          entry_start,
+          next_rows,
+          row_charge: valid.row_charge,
+        },
+      );
+    }
+    if active.rows > 0 {
+      tables.push(active.take_table()?);
+    }
+    Ok(tables)
+  }
+
+  /// Ends the active table of a builder that holds nothing of a store: framed, hashed and taken out.
+  fn take_table(&mut self) -> Result<PrebuiltTable, IndexRefused> {
+    let (start, end) = self.last_key_span.ok_or(IndexRefused::LayerMissing)?;
+    self.encode_table_buf()?;
+    let bytes = take(&mut self.table_buf);
+    let last_key = self.entries.get(start..end).unwrap_or_default().to_vec();
+    self.prev_flushed_key.clear();
+    self.prev_flushed_key.extend_from_slice(&last_key);
+    self.has_flushed = true;
+    let table = PrebuiltTable {
+      identity: ContentId::named(Form::Table, &bytes),
+      bytes,
+      rows: self.rows,
+      first_key: take(&mut self.first_key),
+      last_key,
+      hashes: take(&mut self.buffered_hashes),
+      runs: take(&mut self.buffered_runs),
+    };
+    self.reset_active_table();
+    Ok(table)
+  }
+
+  /// Adopts `tables`, built of the rows that follow every row of this run so far
+  /// ([`SortedRunBuilder::build_tables_for_slice`]), in order: each put under the identity it was built with, its
+  /// rows' contents held, its fence and filter bits kept as a table flushed here is. The rows pushed and not yet
+  /// flushed make a table of their own first. A table whose keys do not follow the run's is refused before anything of
+  /// it is held; refused, the builder keeps what it adopted before, for [`SortedRunBuilder::abort`].
+  ///
+  /// # Errors
+  /// [`IndexRefused::Unsorted`] for keys out of order; [`SortedRunBuilder::push`]'s refusals by the store.
+  pub fn adopt_prebuilt_tables(
+    &mut self,
+    store: &mut ContentStore,
+    tables: &[PrebuiltTable],
+  ) -> Result<(), IndexRefused> {
+    for table in tables {
+      self.check_order(&table.first_key)?;
+      if self.rows > 0 {
+        self.flush_table(store)?;
+      }
+      pin_runs(store, &table.runs)?;
+      let adopted = self.put_prebuilt(store, table);
+      if adopted.is_err() {
+        release_run_pins(store, &table.runs)?;
+      }
+      let (put, charge) = adopted?;
+      self.record_table(
+        put,
+        charge,
+        (&table.first_key, &table.last_key),
+        (table.rows, table.bytes.len()),
+        &table.hashes,
+      );
+      settle_flushed_runs(store, &table.runs, put.fresh)?;
+    }
+    Ok(())
+  }
+
+  /// Puts `table`, its contents pinned, with its fence's charge, and the run's filter with the first table of the run.
+  fn put_prebuilt(
+    &mut self,
+    store: &mut ContentStore,
+    table: &PrebuiltTable,
+  ) -> Result<(Stored, u64), IndexRefused> {
+    let fence = fence_charge_of(table.first_key.len(), table.last_key.len())?;
+    check_deferred_holds(store, &table.runs)?;
+    let (filter_plan, charge) = self.plan_flush_filter(store, fence)?;
+    if let Some(plan) = filter_plan {
+      self.ensure_prepared_filter(plan)?;
+    }
+    let put = store.put_prehashed_table(table, 0, charge)?;
+    self.take_prepared_filter(filter_plan.is_some());
+    Ok((put, charge))
+  }
+
+  /// Makes the filter prepared for the run's first table the run's, once that table is put (`first`).
+  fn take_prepared_filter(&mut self, first: bool) {
+    if let (true, FilterPrep::Ready(_, filter)) = (first, take(&mut self.filter_prep)) {
+      self.run_filter = Some(filter);
+    }
+  }
+
   /// Flushes any remaining buffered table and appends the completed run to `index`, returning
   /// the number of rows written (`0` when no rows were pushed).
   ///
@@ -478,49 +656,68 @@ impl SortedRunBuilder {
     }
     let stored = store.put_tables(&[self.table_buf.as_slice()], self.buffered_charged, charge)?;
     let put = *stored.first().ok_or(IndexRefused::LayerMissing)?;
-    let new_filter = match (filter_plan, take(&mut self.filter_prep)) {
-      (Some(_), FilterPrep::Ready(_, filter)) => Some(filter),
-      _ => None,
-    };
-    self.record_flushed(store, put, new_filter, charge, last_span)
+    self.take_prepared_filter(filter_plan.is_some());
+    self.record_flushed(store, put, charge, last_span)
   }
 
-  /// Commits a flushed table's metadata into the run accumulator and resets the active table.
+  /// Commits a flushed table's metadata into the run accumulator and resets the active table, its
+  /// buffers kept for the next.
   fn record_flushed(
     &mut self,
     store: &mut ContentStore,
     put: Stored,
-    new_filter: Option<KeyFilter>,
     charge: u64,
     (last_start, last_end): (usize, usize),
   ) -> Result<(), IndexRefused> {
     let settled = settle_flushed_runs(store, &self.buffered_runs, put.fresh);
-    if let Some(filter) = new_filter {
-      self.run_filter = Some(filter);
-    }
+    let entries = take(&mut self.entries);
+    let first_key = take(&mut self.first_key);
+    let hashes = take(&mut self.buffered_hashes);
+    let last_key = entries.get(last_start..last_end).unwrap_or_default();
+    self.record_table(
+      put,
+      charge,
+      (&first_key, last_key),
+      (self.rows, self.table_buf.len()),
+      &hashes,
+    );
+    self.entries = entries;
+    self.first_key = first_key;
+    self.buffered_hashes = hashes;
+    self.reset_active_table();
+    settled
+  }
+
+  /// Adds a table put under `put` to the run: its fence over `first` and `last`, its keys' bits in the run's filter,
+  /// its rows, bytes and charge.
+  fn record_table(
+    &mut self,
+    put: Stored,
+    charge: u64,
+    (first, last): (&[u8], &[u8]),
+    (rows, bytes): (u64, usize),
+    hashes: &[KeyHash],
+  ) {
     if let Some(filter) = self.run_filter.as_mut() {
-      note_all(filter, &self.buffered_hashes);
+      note_all(filter, hashes);
     }
-    let last_key = self.entries.get(last_start..last_end).unwrap_or_default();
     Run::push_fence(
       &mut self.run_fences,
       &mut self.run_prefixes,
       &mut self.run_fence_keys,
       put.identity,
-      (&self.first_key, last_key),
-      self.rows,
+      (first, last),
+      rows,
     );
     self.prev_flushed_key.clear();
-    self.prev_flushed_key.extend_from_slice(last_key);
+    self.prev_flushed_key.extend_from_slice(last);
     self.has_flushed = true;
-    self.run_rows = self.run_rows.saturating_add(self.rows);
+    self.run_rows = self.run_rows.saturating_add(rows);
     self.run_bytes = self
       .run_bytes
-      .saturating_add(u64::try_from(self.table_buf.len()).unwrap_or(u64::MAX));
+      .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
     self.run_charged = self.run_charged.saturating_add(charge);
     self.run_deduplicated = self.run_deduplicated.saturating_add(u64::from(!put.fresh));
-    self.reset_active_table();
-    settled
   }
 
   /// Clears active-table buffers while retaining their heap capacity for subsequent tables.
@@ -589,6 +786,31 @@ fn acquire_row_runs_general(
   if let Err(refused) = store.charge(row_charge) {
     rollback_runs(store, buffered_runs, saved_len, saved_tail);
     return Err(refused.into());
+  }
+  Ok(())
+}
+
+/// Adds `contents`, the contents one row names, to `runs`, holding nothing.
+fn note_runs(runs: &mut Vec<(ContentId, u64)>, contents: &[ContentId]) -> Result<(), IndexRefused> {
+  for &id in contents {
+    match runs.last_mut() {
+      Some((last, count)) if *last == id => {
+        *count = count.checked_add(1).ok_or(ContentRefused::CountExhausted)?;
+      }
+      _ => runs.push((id, 1)),
+    }
+  }
+  Ok(())
+}
+
+/// Takes one hold of each run's content, as [`acquire_row_runs`] does as a run begins: refused at the first content the
+/// store does not hold, those taken given back.
+fn pin_runs(store: &mut ContentStore, runs: &[(ContentId, u64)]) -> Result<(), IndexRefused> {
+  for (at, (id, _)) in runs.iter().enumerate() {
+    if let Err(refused) = store.hold(id) {
+      release_run_pins(store, runs.get(..at).unwrap_or_default())?;
+      return Err(refused.into());
+    }
   }
   Ok(())
 }
@@ -676,4 +898,233 @@ fn release_run_pins(
     first = first.and(store.release(&id).map(drop).map_err(IndexRefused::from));
   }
   first
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Shape: a window a handful of rows fill, so a few hundred rows make dozens of tables.
+  const WINDOW: usize = 512;
+
+  /// Shape: a store's room for both runs of a case.
+  const BUDGET: u64 = 1 << 22;
+
+  /// One row of a run: its key, whether it names the pack, and its payload.
+  type Row = (Vec<u8>, bool, Vec<u8>);
+
+  /// `count` objects' rows as a git push stages them, in key order: each object's row under its id, naming the pack,
+  /// its payload of a length its id gives; then each object's id under its position, of one shape.
+  fn git_shaped(count: u32) -> (Vec<Row>, Vec<Row>) {
+    let mut ids: Vec<[u8; 32]> = (0..count)
+      .map(|at| *blake3::hash(&at.to_le_bytes()).as_bytes())
+      .collect();
+    ids.sort_unstable();
+    let objects = ids
+      .iter()
+      .map(|id| {
+        let payload = vec![id[1]; usize::from(id[0] % 40)];
+        ([b"o".as_slice(), id].concat(), true, payload)
+      })
+      .collect();
+    let positions = (0_u64..)
+      .zip(&ids)
+      .map(|(at, id)| {
+        (
+          [b"p".as_slice(), &at.to_be_bytes()].concat(),
+          false,
+          id.to_vec(),
+        )
+      })
+      .collect();
+    (objects, positions)
+  }
+
+  /// `rows` as [`SortedRunBuilder::build_tables_for_slice`] takes them, those that name it naming `pack`.
+  fn stretch<'r>(
+    rows: &'r [Row],
+    pack: &'r [ContentId; 1],
+  ) -> impl Iterator<Item = (&'r [u8], &'r [ContentId], &'r [u8])> {
+    rows.iter().map(|(key, names, payload)| {
+      let contents: &[ContentId] = if *names { pack } else { &[] };
+      (key.as_slice(), contents, payload.as_slice())
+    })
+  }
+
+  /// Pushes `rows` one at a time.
+  fn push_rows(
+    builder: &mut SortedRunBuilder,
+    store: &mut ContentStore,
+    rows: &[Row],
+    pack: &[ContentId; 1],
+  ) {
+    for (key, contents, payload) in stretch(rows, pack) {
+      builder
+        .push(
+          store,
+          NewRow {
+            key,
+            contents,
+            payload,
+          },
+        )
+        .unwrap();
+    }
+  }
+
+  /// A store holding a pack the rows name.
+  fn store_of_a_pack() -> (ContentStore, [ContentId; 1]) {
+    let mut store = ContentStore::new(BUDGET, WINDOW).unwrap();
+    let pack = store.put(b"the pack every object's row names").unwrap();
+    (store, [pack])
+  }
+
+  /// How many of `rows` the serial builder puts in its active table, `taken` bytes of it filled, before it flushes it.
+  fn until_a_cut(rows: &[Row], taken: usize) -> usize {
+    let mut len = TABLE_FRAME_BYTES + taken;
+    rows
+      .iter()
+      .take_while(|(key, names, payload)| {
+        let body = body_len(usize::from(*names), payload.len()).unwrap();
+        len += row_len(key.len(), body).unwrap();
+        len <= WINDOW
+      })
+      .count()
+  }
+
+  /// The run of `objects` then `positions` with each pass's tables built away from the store, `width` tables' rows a
+  /// stretch, and adopted in order: the index, and the tables it adopted. The rows short of a cut between the passes
+  /// are pushed, as the push's staging pushes them.
+  fn built_apart(
+    store: &mut ContentStore,
+    (objects, positions): (&[Row], &[Row]),
+    (pack, width): (&[ContentId; 1], usize),
+  ) -> (Index, u64) {
+    let expected = u64::try_from(objects.len() + positions.len()).unwrap();
+    let mut builder = SortedRunBuilder::new(expected);
+    let mut adopted = 0_u64;
+    let mut rest = objects;
+    loop {
+      let mut cut = 0;
+      for _ in 0..width {
+        cut += until_a_cut(&rest[cut..], 0);
+      }
+      if cut == rest.len() {
+        break;
+      }
+      let (whole, left) = rest.split_at(cut);
+      let tables = SortedRunBuilder::build_tables_for_slice(WINDOW, stretch(whole, pack)).unwrap();
+      adopted += u64::try_from(tables.len()).unwrap();
+      builder.adopt_prebuilt_tables(store, &tables).unwrap();
+      rest = left;
+    }
+    push_rows(&mut builder, store, rest, pack);
+    let lead = until_a_cut(positions, builder.table_len() - TABLE_FRAME_BYTES);
+    let (lead, whole) = positions.split_at(lead);
+    push_rows(&mut builder, store, lead, pack);
+    let (key, _, payload) = &positions[0];
+    let rows = SortedRunBuilder::rows_per_table(WINDOW, (key.len(), 0, payload.len())).unwrap();
+    for stretched in whole.chunks(rows * width) {
+      let tables =
+        SortedRunBuilder::build_tables_for_slice(WINDOW, stretch(stretched, pack)).unwrap();
+      adopted += u64::try_from(tables.len()).unwrap();
+      builder.adopt_prebuilt_tables(store, &tables).unwrap();
+    }
+    let mut index = Index::new();
+    assert_eq!(builder.finish_into(&mut index, store).unwrap(), expected);
+    (index, adopted)
+  }
+
+  /// W13.2-E item 3 (A-722, §4.17.1). Do: write a push's rows of four sizes through one builder a row at a time, and
+  /// with its tables built away from the store in stretches of one table and of sixteen, adopted in order. Expect: the
+  /// same run whatever the stretch, its tables' identities, fences, prefixes, key filter and charges, and the same
+  /// contents held by the same counts, the pack's one hold a row; every row found by its key; every adopted table
+  /// counted put under the identity it was built with; and nothing left held once each index is released.
+  #[test]
+  fn radix_sort_and_parallel_sorted_run_match_serial_metadata_and_filter_oracle() {
+    for count in [1, 40, 300, 1_500] {
+      let (objects, positions) = git_shaped(count);
+      let (mut serial_store, pack) = store_of_a_pack();
+      let mut serial = Index::new();
+      let mut builder = SortedRunBuilder::new(u64::from(count) * 2);
+      push_rows(&mut builder, &mut serial_store, &objects, &pack);
+      push_rows(&mut builder, &mut serial_store, &positions, &pack);
+      builder.finish_into(&mut serial, &mut serial_store).unwrap();
+      for width in [1, 16] {
+        let (mut store, pack) = store_of_a_pack();
+        let (index, adopted) = built_apart(&mut store, (&objects, &positions), (&pack, width));
+        let label = format!("{count} objects, {width} tables a stretch");
+        assert_eq!(index.runs, serial.runs, "{label}");
+        assert_eq!(store.census(), serial_store.census(), "{label}");
+        assert_eq!(
+          (store.used(), store.charged(), store.holders(&pack[0])),
+          (
+            serial_store.used(),
+            serial_store.charged(),
+            serial_store.holders(&pack[0])
+          ),
+          "{label}"
+        );
+        assert_eq!(store.counters().prehashed_tables, adopted, "{label}");
+        assert!(
+          adopted > 0 || count == 1,
+          "{label}: tables were built apart"
+        );
+        for (key, _, payload) in objects.iter().chain(&positions) {
+          let row = index.get(&store, key).expect("the row's key");
+          assert!(row.body().ends_with(payload), "{label}");
+        }
+        index.release(&mut store).unwrap();
+        store.release(&pack[0]).unwrap();
+        assert_eq!(
+          (store.len(), store.used(), store.charged()),
+          (0, 0, 0),
+          "{label}"
+        );
+      }
+    }
+  }
+
+  /// W13.2-E item 3's refusals. Do: adopt a table whose keys do not follow the run's, one whose rows name a content the
+  /// store does not hold, and one past the store's budget; then abort. Expect: each refused typed, what was adopted
+  /// before it kept, and nothing of any held or charged after the abort.
+  #[test]
+  fn a_prebuilt_table_out_of_order_unheld_or_past_the_budget_is_refused_whole() {
+    let (_, positions) = git_shaped(60);
+    let none = [ContentId::of(b"never put")];
+    let tables =
+      SortedRunBuilder::build_tables_for_slice(WINDOW, stretch(&positions, &none)).unwrap();
+    assert!(tables.len() > 2);
+    let (mut store, pack) = store_of_a_pack();
+    let before = (store.len(), store.used());
+    let mut builder = SortedRunBuilder::new(60);
+    builder
+      .adopt_prebuilt_tables(&mut store, &tables[1..2])
+      .unwrap();
+    assert_eq!(
+      builder.adopt_prebuilt_tables(&mut store, &tables[..1]),
+      Err(IndexRefused::Unsorted)
+    );
+    assert_eq!(
+      builder.adopt_prebuilt_tables(&mut store, &tables[1..2]),
+      Err(IndexRefused::Unsorted),
+      "nor may a table follow itself"
+    );
+    let unheld = [(b"q".to_vec(), true, Vec::new())];
+    let unheld = SortedRunBuilder::build_tables_for_slice(WINDOW, stretch(&unheld, &none)).unwrap();
+    assert_eq!(
+      builder.adopt_prebuilt_tables(&mut store, &unheld),
+      Err(IndexRefused::Content(ContentRefused::NotHeld))
+    );
+    let held = store.used();
+    store.set_budget(held);
+    assert!(matches!(
+      builder.adopt_prebuilt_tables(&mut store, &tables[2..3]),
+      Err(IndexRefused::Content(ContentRefused::OverBudget { .. }))
+    ));
+    assert_eq!((builder.flushed_tables(), store.used()), (1, held));
+    builder.abort(&mut store).unwrap();
+    assert_eq!((store.len(), store.used()), before);
+    assert_eq!((store.charged(), store.holders(&pack[0])), (0, 1));
+  }
 }

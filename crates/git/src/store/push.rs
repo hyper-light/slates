@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::ops::Bound;
 
+use slates_vcs::content::{WindowDigest, WindowWork};
 use slates_vcs::{
   AdmitRefused, Admitted, ContentId, ContentRefused, ContentStore, Index, Naming, Quarantine,
 };
@@ -1308,6 +1309,65 @@ impl Push {
       }
     });
     store.put_window(writing, bytes)?;
+    self.note_pack_bytes(bytes);
+    self.pin_kept(store)
+  }
+
+  /// [`Push::extend_pack`], hashing none of `bytes`: each window of the pack they fill is handed out to be hashed
+  /// elsewhere (`ContentStore::put_window_prehashed`) and kept once its hash comes back ([`Push::keep_pack_window`]),
+  /// its bytes the pack's to read meanwhile. A pack begun by [`Push::extend_pack`] hands none out and is hashed here.
+  ///
+  /// # Errors
+  /// The store's refusal of the put.
+  pub fn extend_pack_prehashed(
+    &mut self,
+    store: &mut ContentStore,
+    bytes: &[u8],
+  ) -> Result<Vec<WindowWork>, ContentRefused> {
+    if bytes.is_empty() {
+      return Ok(Vec::new());
+    }
+    let writing = self
+      .pack
+      .get_or_insert_with(|| store.begin_object_prehashed());
+    let works = store.put_window_prehashed(writing, bytes)?;
+    self.note_pack_bytes(bytes);
+    self.pin_kept(store)?;
+    Ok(works)
+  }
+
+  /// Hands out the pack's last window, its every byte put, to be hashed as the others were; none where nothing is left
+  /// to hash elsewhere (`ContentStore::end_prehashed`).
+  ///
+  /// # Errors
+  /// The store's refusal of the put.
+  pub fn end_pack_prehashed(
+    &mut self,
+    store: &mut ContentStore,
+  ) -> Result<Option<WindowWork>, ContentRefused> {
+    match self.pack.as_mut() {
+      Some(writing) => store.end_prehashed(writing),
+      None => Ok(None),
+    }
+  }
+
+  /// Keeps the oldest window of the pack waiting for its hash under `digest`, and pins it against a let-go as every
+  /// window kept is.
+  ///
+  /// # Errors
+  /// The store's refusal of the window, or of a hash that is not that window's.
+  pub fn keep_pack_window(
+    &mut self,
+    store: &mut ContentStore,
+    digest: WindowDigest,
+  ) -> Result<(), ContentRefused> {
+    let writing = self.pack.as_mut().ok_or(ContentRefused::NotHeld)?;
+    store.keep_prehashed(writing, digest)?;
+    self.pin_kept(store)
+  }
+
+  /// Counts `bytes` as put of the pack, and keeps its header's as they come.
+  fn note_pack_bytes(&mut self, bytes: &[u8]) {
     if self.pack_header_len < PACK_HEADER_LEN {
       let take = PACK_HEADER_LEN
         .saturating_sub(self.pack_header_len)
@@ -1322,9 +1382,14 @@ impl Push {
       }
     }
     self.pack_len = self.pack_len.saturating_add(crate::to_u64(bytes.len()));
-    let kept = writing
-      .kept_windows()
-      .get(self.unlanded.len()..)
+  }
+
+  /// Pins the pack's windows kept since the last pin ([`Push::pin`]).
+  fn pin_kept(&mut self, store: &mut ContentStore) -> Result<(), ContentRefused> {
+    let kept = self
+      .pack
+      .as_ref()
+      .and_then(|writing| writing.kept_windows().get(self.unlanded.len()..))
       .unwrap_or_default()
       .to_vec();
     self.pin(store, &kept)

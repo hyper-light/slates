@@ -130,8 +130,11 @@ use crate::repository::push::{
   AppendRefused, BranchChange, ChangeRefusal, ChangeRefused, EntryParts, PreparedCreates,
   StoreMove, push_sealed_in_place,
 };
+use crate::signed_work::TrustedKey;
 use crate::state::ShardState;
-use crate::vcs_policy::{Asked, Brings, Compiled, Name, PushRefusal, Right, admit, admit_right};
+use crate::vcs_policy::{
+  Asked, Brings, Compiled, Name, PushRefusal, Right, admit_compiled, admit_right,
+};
 use crate::vcs_store::{
   GitPush, GitRefused, GitStore, SealTurn, SealedPush, SealingPush, Target, green_key, with_room,
 };
@@ -783,6 +786,8 @@ pub(crate) struct ReceivePack<P = Unpresented> {
   /// its own (`slates_git::unpack::Queued`; main 01a20182's ruling of 2026-11-28 01:23): at most one call's objects'
   /// room, which their holds charge while queued.
   queue_bytes: Vec<u8>,
+  /// Its pack's windows hashing on the bulk helpers while it reads on ([`parallel_write::PackHashing`]).
+  pack_hashing: parallel_write::PackHashing,
 }
 
 /// Counter: a member green checkpointed in a push's turn before its append, making the chains room for the append's
@@ -889,8 +894,8 @@ struct DecidingPush {
   /// Staged accepted commands of a non-atomic push committed together in one `push_sealed` DB
   /// transaction when uncontended (with deterministic CAS/D/F fallback).
   non_atomic_batch: NonAtomicBatch,
-  /// Cached single-step policy verdict from `ServerJudge::policy_ready`, consumed immediately by
-  /// `ServerJudge::admitted` in the same synchronous shard step.
+  /// The repository's policy compiled for the push's refs, and the verdict of the command under way
+  /// ([`PolicyChecked`]).
   policy_checked: Option<PolicyChecked>,
   /// Cached single-step create verdict from `ServerJudge::build_turn`, consumed immediately by
   /// `ServerJudge::verdict` in the same synchronous shard step.
@@ -905,24 +910,40 @@ struct DecidingPush {
 /// Where the homing of a push's names and pack, and their landing on the node's changeset store, stands (A-724 piece
 /// 8c; A-722's record v4; A-767 C5; S5c2/S5d: pre-hashed names and pack homed concurrently before landing; main's
 /// rulings of 2026-11-20: content durable at `f + 1` in the region before the record that names it, and the changeset
-/// landed durable before the register's entry names its sequence). The decision's first turn hashes and puts the names
-/// the record would carry, allocates the attempt owner, holds the staged pack for the record, and asks the edge to home
-/// BOTH concurrently ([`ReceivePack::take_homing`] -> [`Carry::HomePair`]); the decision waits, a turn at a time, until
-/// the edge hands back both outcomes ([`ReceivePack::homed`]); only once BOTH are durable under their expected
-/// identities does the edge land them on the node's store as one changeset (`Names` and `Payload`, the names bytes
-/// returned by move-and-return without cloning), its sequence taken now; landed, the record is written as version 5
-/// naming the contents and the sequence. A push that brings no object the repository lacks homes nothing and names
-/// none. Any shortfall (either homing short, a pack not held, no store, a refused landing, an ask no edge took by the
-/// turn after) refuses the push ([`PushFailed::Unlanded`], C5 part 2b), never runs `Land` on partial homing failure,
-/// and releases every local and region hold.
+/// landed durable before the register's entry names its sequence). The decision's first turn writes the names the record
+/// would carry and hashes them, here where they are few and by the edge on the bulk helpers where they are many
+/// ([`Carry::HashNames`]); they are put, the attempt owner allocated, the staged pack held for the record, and the edge
+/// asked to home BOTH concurrently ([`ReceivePack::take_homing`] -> [`Carry::HomePair`]); the decision waits, a turn at
+/// a time, until the edge hands back both outcomes ([`ReceivePack::homed`]). Once BOTH are kept at their homes under
+/// their expected identities the edge lands them on the node's store as one changeset (`Names` and `Payload`, the names
+/// bytes returned by move-and-return without cloning), its sequence taken now, while it waits for the homes to publish
+/// what they kept: both waits are for disk or a publication, so they overlap. Landed and published, the record is
+/// written as version 5 naming the contents and the sequence; landed and not published, the changeset is forgotten
+/// before the push is refused, so nothing of it stays in the store. A push that brings no object the repository lacks
+/// homes nothing and names none. Any shortfall (either homing short, a pack not held, no store, a refused landing, an
+/// ask no edge took by the turn after) refuses the push ([`PushFailed::Unlanded`], C5 part 2b), never runs `Land` on
+/// partial homing failure, and releases every local and region hold.
 #[derive(Debug)]
 enum Homing {
   /// Not yet asked.
   Due,
+  /// Asked: the names' rows, too many to hash in the shard's step, for the edge to hash on the helpers.
+  NamesAsked {
+    /// The rows.
+    names: Vec<u8>,
+    /// How many they are.
+    count: u64,
+    /// The content store's window, whose identities the store and their homes take them by.
+    window: usize,
+  },
+  /// The names' rows taken by the edge to hash: their count.
+  NamesWaiting(u64),
+  /// The names hashed off the shard, and their count: their homing asked at the decision's next turn.
+  NamesHashed(Box<slates_vcs::content::HashedWindows>, u64),
   /// Asked: pre-hashed names and held pack ready for the edge to home concurrently (S5c2, S5d).
   PairAsked {
     /// Local-origin pre-hashed names rows, moved into homing and returned intact for `landing_of`.
-    names: slates_vcs::Hashed<Vec<u8>>,
+    names: crate::vcs_store::homes::HomeSource,
     /// The names' verified identity and row count.
     named: (slates_vcs::ContentId, u64),
     /// The pack held whole in the origin content store (`HomeSource::Held`).
@@ -962,6 +983,8 @@ pub(crate) struct Landing {
   names: Vec<u8>,
   /// Its `Payload`: the push's pack in the origin shard's content store.
   pack: (slates_vcs::ContentId, u64),
+  /// What its names' and pack's homes have kept and not yet published: waited for while it lands.
+  tickets: PairTickets,
 }
 
 impl Landing {
@@ -971,16 +994,43 @@ impl Landing {
   }
 }
 
+/// The publications a push's names and pack wait on at the homes that kept them
+/// (`crate::vcs_store::homes::home_in_region_deferred`), one barrier each since both are homed at once. Empty, as a
+/// landing whose content was published before it was asked has it, it waits on nothing.
+#[derive(Debug, Default)]
+pub(crate) struct PairTickets {
+  /// The names' homes'.
+  names: crate::vcs_store::homes::Barrier,
+  /// The pack's homes'.
+  pack: crate::vcs_store::homes::Barrier,
+}
+
+impl PairTickets {
+  /// Waits, asked from shard `origin` of the node's `shards`, until every home has published what it kept of both:
+  /// whether every one did within the homing budget.
+  async fn published(mut self, origin: u16, shards: &[u16]) -> bool {
+    let budget = crate::fleet::homing_budget();
+    let (names, pack) = join_two(
+      crate::vcs_store::homes::barrier_published((origin, shards), &mut self.names, budget),
+      crate::vcs_store::homes::barrier_published((origin, shards), &mut self.pack, budget),
+    )
+    .await;
+    names && pack
+  }
+}
+
 /// What a push asks its edge to carry off the shard's step ([`ReceivePack::take_homing`]).
 #[derive(Debug)]
 pub(crate) enum Carry {
+  /// A git push's names' rows to hash on the bulk helpers, at the content store's window of these bytes.
+  HashNames(Vec<u8>, usize),
   /// Single content to home in the region (used by server-made commits in `vcs_store::commits`),
   /// held there for the attempt (A-727 (d1a)).
   Home(
     crate::vcs_store::homes::HomeSource,
     slates_cluster::homes::HomeOwner,
   ),
-  /// A git push's names and pack homed concurrently in the region strictly before `Land` (S5d).
+  /// A git push's names and pack kept concurrently at their homes in the region strictly before `Land` (S5d).
   HomePair {
     /// Local-origin pre-hashed names rows.
     names: crate::vcs_store::homes::HomeSource,
@@ -996,6 +1046,8 @@ pub(crate) enum Carry {
 /// What the edge hands back of a [`Carry`] ([`ReceivePack::homed`]).
 #[derive(Debug)]
 pub(crate) enum Carried {
+  /// The names' rows with their verified identities; none where they could not be hashed.
+  NamesHashed(Option<Box<slates_vcs::content::HashedWindows>>),
   /// A single homing's outcome, and its bytes given back.
   Homed(crate::vcs_store::homes::Homed),
   /// Both outcomes of an overlapped `Home(Names) || Home(Pack)` pair (S5d).
@@ -1004,9 +1056,13 @@ pub(crate) enum Carried {
     names: crate::vcs_store::homes::Homed,
     /// Pack homing outcome.
     pack: crate::vcs_store::homes::Homed,
+    /// What the homes kept and have yet to publish, waited for while the changeset lands.
+    tickets: PairTickets,
   },
   /// The store's answer.
   Landed(Result<slates_store::log::Located, slates_store::owner::OwnerError>),
+  /// The changeset landed while a home never published what it kept of it: forgotten, so no record may name it.
+  LandedUnhomed,
 }
 
 /// Drives two futures concurrently on the current task without allocation, spawning, or locks
@@ -1043,12 +1099,18 @@ where
   .await
 }
 
-/// Carries `carry` off the shard's step, asked from shard `origin` of the node's `shards`: content homed in the region
-/// (`crate::vcs_store::homes::home_in_region`), a git push's overlapped `Home(Names) || Home(Pack)` pair joined until
-/// both are durable (S5d), or a changeset landed on the node's store, answered once durable. The one way every edge
-/// (HTTP, SSH, the tests' driver) runs a push's homing.
+/// Carries `carry` off the shard's step, asked from shard `origin` of the node's `shards`: a push's names hashed on the
+/// bulk helpers, content homed in the region (`crate::vcs_store::homes::home_in_region`), a git push's overlapped
+/// `Home(Names) || Home(Pack)` pair kept at both's homes (S5d), or a changeset landed on the node's store, answered once
+/// it is durable and its homes have published what they kept of it. The one way every edge (HTTP, SSH, the tests'
+/// driver) runs a push's homing.
 pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried {
   match carry {
+    Carry::HashNames(names, window) => Carried::NamesHashed(
+      parallel_write::hash_windows(names, window)
+        .await
+        .map(Box::new),
+    ),
     Carry::Home(source, owner) => Carried::Homed(
       crate::vcs_store::homes::home_in_region(
         origin,
@@ -1062,23 +1124,68 @@ pub(crate) async fn carry(origin: u16, shards: &[u16], carry: Carry) -> Carried 
       let began = slates_rt::futures::now_ns();
       let _ = crate::state::with_state(|state| state.count(OVERLAPPED_HOME_PAIRS, 1));
       let budget = crate::fleet::homing_budget();
+      let mut tickets = PairTickets::default();
       let (names, pack) = join_two(
-        crate::vcs_store::homes::home_in_region(origin, shards, (names, owner), budget),
-        crate::vcs_store::homes::home_in_region(origin, shards, (pack, owner), budget),
+        crate::vcs_store::homes::home_in_region_deferred(
+          origin,
+          shards,
+          (names, owner),
+          budget,
+          &mut tickets.names,
+        ),
+        crate::vcs_store::homes::home_in_region_deferred(
+          origin,
+          shards,
+          (pack, owner),
+          budget,
+          &mut tickets.pack,
+        ),
       )
       .await;
       let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
       let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_HOMING_NS, elapsed));
-      Carried::HomedPair { names, pack }
+      Carried::HomedPair {
+        names,
+        pack,
+        tickets,
+      }
     }
     Carry::Land(landing) => {
       let began = slates_rt::futures::now_ns();
-      let outcome = landed_in_pieces(*landing).await;
+      let outcome = landed_and_published(origin, shards, *landing).await;
       let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
       let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_LAND_NS, elapsed));
-      Carried::Landed(outcome)
+      outcome
     }
   }
+}
+
+/// Lands `landing` on the node's store while its homes publish what they kept of its names and pack: the store's answer
+/// where every home published, and where the store refused it. Where it landed and a home did not publish, the
+/// changeset is forgotten (`StoreHandle::forget`): no record will name it, and a row left behind would answer reads of
+/// content the region never held durable.
+async fn landed_and_published(origin: u16, shards: &[u16], mut landing: Landing) -> Carried {
+  let tickets = core::mem::take(&mut landing.tickets);
+  let disk = landing.disk.clone();
+  let (repository, sequence) = (landing.header.repository, landing.header.sequence);
+  let (landed, published) =
+    join_two(landed_in_pieces(landing), tickets.published(origin, shards)).await;
+  if published || landed.is_err() {
+    return Carried::Landed(landed);
+  }
+  let forgotten = disk.forget(repository, sequence).await;
+  let _ = crate::state::with_state(|state| match forgotten {
+    Ok(_) => state.count(PUSH_UNHOMED_FORGOTTEN, 1),
+    Err(refused) => {
+      state.count(PUSH_UNHOMED_KEPT, 1);
+      slates_machine::log_line!(
+        "slates-server: partition {}: a git push's changeset {sequence}, landed while its homing fell short, was not \
+         forgotten: {refused:?}",
+        state.partition
+      );
+    }
+  });
+  Carried::LandedUnhomed
 }
 
 /// Fills `buffer` up to `PIECE_BYTES` (or remaining `len - *at`) from the origin shard's content
@@ -1130,21 +1237,26 @@ fn fill_landing_piece(
 /// bounded by fair `ShardBudget` admission (counted [`LAND_BUFFER_MOST`]); then committed and
 /// answered once durable. Cut off between two parts (dropped, or refused), the store abandons it:
 /// nothing of it is visible. A piece the content store no longer holds refuses it
-/// (`StoreError::NotStaged`).
+/// (`StoreError::NotStaged`). A changeset that fits one piece whole is asked in one message
+/// ([`landed_in_one_message`]): sliced, it crossed to the store's thread six times.
 async fn landed_in_pieces(
   landing: Landing,
 ) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
   use slates_store::log::SectionKind;
   use slates_store::store::PIECE_BYTES;
+  let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+  if to_u64(landing.names.len()).saturating_add(landing.pack.1) <= to_u64(PIECE_BYTES) {
+    return landed_in_one_message(landing).await;
+  }
   let Landing {
     disk,
     mut header,
     names,
     pack: (identity, len),
+    ..
   } = landing;
   header.sections = 2;
   let mut open = disk.begin(header).await?;
-  let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
   open
     .section(SectionKind::Names, to_u64(names.len()))
     .await?;
@@ -1157,6 +1269,32 @@ async fn landed_in_pieces(
   drop(buffer);
   parallel_write::land_payload_parallel(&mut open, (identity, len)).await?;
   open.commit().await
+}
+
+/// Lands `landing`, whose names and pack fit one piece together, through one request of the store: both sections' bytes
+/// moved in, answered once durable.
+async fn landed_in_one_message(
+  landing: Landing,
+) -> Result<slates_store::log::Located, slates_store::owner::OwnerError> {
+  use slates_store::log::SectionKind;
+  let Landing {
+    disk,
+    header,
+    names,
+    pack,
+    ..
+  } = landing;
+  let mut payload = Vec::new();
+  if pack.1 > 0 {
+    fill_landing_piece(pack, &mut 0, &mut payload, &mut 0)?;
+  }
+  let _ = crate::state::with_state(|state| state.count(SMALL_SINGLE_MESSAGE_LANDS, 1));
+  disk
+    .land(
+      header,
+      vec![(SectionKind::Names, names), (SectionKind::Payload, payload)],
+    )
+    .await
 }
 
 /// Where a push's answer stands between its steps.
@@ -1289,6 +1427,7 @@ impl<P> ReceivePack<P> {
       waits: slates_git::away::Waits::default(),
       reading: core::cell::Cell::default(),
       queue_bytes: Vec::new(),
+      pack_hashing: parallel_write::PackHashing::default(),
       #[cfg(unix)]
       presenter,
       #[cfg(not(unix))]
@@ -1385,6 +1524,7 @@ impl<P> ReceivePack<P> {
   /// admission hold on fatal error or cancellation drop.
   fn clear_pipeline(&mut self) {
     self.inflate_pump = None;
+    self.pack_hashing = parallel_write::PackHashing::default();
     self.delta_pool.shutdown();
     self.release_wave_holds();
     self.verify_pool.clear_and_release(&mut self.admission);
@@ -2005,11 +2145,13 @@ impl<P> ReceivePack<P> {
     terminal: Result<(ObjectId, u64), (u64, slates_git::unpack::Refusal)>,
   ) -> Option<Result<bool, PushFailed>> {
     let began = slates_rt::futures::now_ns();
+    self.end_pack_hashing(lender).await?;
     let meta = lender.lend(|state| self.dispatch_meta(state))?;
     self.flush_final_whole_batches(lender, &meta).await?;
     self.run_ofs_delta_forest(lender, &meta, true, true).await?;
     self.whole_compressed.clear(&mut self.admission);
     self.waiting_ofs_bytes = 0;
+    self.hash_pack_windows(lender, true).await?;
     lender.lend(|state| self.flush_bulk_stats(state))?;
     let elapsed = slates_rt::futures::now_ns().saturating_sub(began);
     let _ = crate::state::with_state(|state| state.count(PUSH_PHASE_END_FLUSH_NS, elapsed));
@@ -2761,6 +2903,7 @@ impl<P> ReceivePack<P> {
       RawInputStep::Ready => Some(Ok(true)),
       RawInputStep::More => Some(Ok(false)),
       RawInputStep::PackBytes { pack_start } => {
+        self.hash_pack_windows(lender, false).await?;
         let pack_slice = bytes.get(pack_start..).unwrap_or_default();
         self.ensure_inflate_pump(lender, pack_slice.len()).await?;
         if let Some(finished) = self.feed_inflate_chunk(lender, pack_slice).await? {
@@ -2769,6 +2912,42 @@ impl<P> ReceivePack<P> {
         Some(Ok(false))
       }
     }
+  }
+
+  /// Hands the pack's windows filled since the last call to the bulk helpers, and keeps those whose hashes came back:
+  /// the wave under way goes on while the push reads, unless `all` of them are needed now.
+  async fn hash_pack_windows<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+    all: bool,
+  ) -> Option<()> {
+    while let Some(digests) = self.pack_hashing.turn(all).await {
+      lender.lend(|state| {
+        if let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some())
+          && let Err(refused) = quarantine.keep_pack_windows(state, digests)
+        {
+          self.unadmitted = Some(refused);
+        }
+      })?;
+    }
+    Some(())
+  }
+
+  /// Hands the pack's last window to the bulk helpers, its every byte read, and begins its hashing behind the windows
+  /// before it ([`Self::hash_pack_windows`]).
+  async fn end_pack_hashing<L: crate::vcs_http::git::ShardLender>(
+    &mut self,
+    lender: &mut L,
+  ) -> Option<()> {
+    lender.lend(|state| {
+      if let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some()) {
+        match quarantine.end_pack_prehashed(state) {
+          Ok(last) => self.pack_hashing.take_in(last),
+          Err(refused) => self.unadmitted = Some(refused),
+        }
+      }
+    })?;
+    self.hash_pack_windows(lender, false).await
   }
 
   /// Submits EOF to `self.inflate_pump` and drains remaining inflate events until completion.
@@ -3409,10 +3588,11 @@ impl<P> ReceivePack<P> {
           .note_pack_bytes(pack_slice.len(), &mut self.admission)
           .map_err(PushFailed::Exchange)
           .map_err(|failed| self.bounded(failed))?;
-        if let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some())
-          && let Err(refused) = quarantine.keep_pack_to(state, self.session.pack_len(), pack_slice)
-        {
-          self.unadmitted = Some(refused);
+        if let (Some(quarantine), false) = (self.quarantine.as_mut(), self.unadmitted.is_some()) {
+          match quarantine.keep_pack_to_prehashed(state, self.session.pack_len(), pack_slice) {
+            Ok(filled) => self.pack_hashing.take_in(filled),
+            Err(refused) => self.unadmitted = Some(refused),
+          }
         }
         RawInputStep::PackBytes { pack_start }
       }
@@ -4008,28 +4188,46 @@ impl<P> ReceivePack<P> {
   }
 }
 
-/// Puts a push's already-hashed names rows into the shard's content store without re-hashing
-/// whole-object bytes (S5a/S5c2), held for the record.
-fn put_names_hashed(
-  state: &mut ShardState,
-  hashed: slates_vcs::Hashed<&[u8]>,
-) -> Option<slates_vcs::ContentId> {
-  let need = u64::try_from(hashed.bytes().len()).unwrap_or(u64::MAX);
-  crate::vcs_store::within_budget(state, need, |stores| {
-    stores
-      .content_mut()
-      .and_then(|content| content.put_object_hashed(hashed).ok())
-  })
+/// A push's names' rows with their verified identities: hashed in the shard's step where one content window holds them,
+/// on the bulk helpers where they are longer.
+enum HashedNames {
+  /// Within one window.
+  Few(slates_vcs::Hashed<Vec<u8>>),
+  /// Longer: every window's identity beside the whole's.
+  Many(Box<slates_vcs::content::HashedWindows>),
 }
 
-/// Starts the overlapped `Home(Names) || Home(Pack)` phase from `Homing::Due` (S5c2, S5d):
-/// hashes names once, puts them in the origin store, allocates the attempt owner, and takes a
-/// record hold on the staged pack before asking the edge to home both concurrently. Returns
-/// `Ok(true)` when the push brings no new objects, `Ok(false)` once `PairAsked` is queued.
-fn begin_homing_pair(
-  state: &mut ShardState,
-  decision: &mut DecidingPush,
-) -> Result<bool, PushFailed> {
+impl HashedNames {
+  /// Puts them into the shard's content store without hashing them again (S5a/S5c2), held for the record.
+  fn put(&self, state: &mut ShardState) -> Option<slates_vcs::ContentId> {
+    let len = match self {
+      HashedNames::Few(names) => names.bytes().len(),
+      HashedNames::Many(names) => names.len(),
+    };
+    let need = u64::try_from(len).unwrap_or(u64::MAX);
+    crate::vcs_store::within_budget(state, need, |stores| {
+      let content = stores.content_mut()?;
+      match self {
+        HashedNames::Few(names) => content.put_object_hashed(names.as_ref()).ok(),
+        HashedNames::Many(names) => content.put_object_hashed_windows(names).ok(),
+      }
+    })
+  }
+
+  /// What homes them.
+  fn into_source(self) -> crate::vcs_store::homes::HomeSource {
+    match self {
+      HashedNames::Few(names) => crate::vcs_store::homes::HomeSource::Hashed(names),
+      HashedNames::Many(names) => crate::vcs_store::homes::HomeSource::Windows(*names),
+    }
+  }
+}
+
+/// Starts the homing phase from `Homing::Due` (S5c2, S5d): writes the rows of the names the record would carry, hashes
+/// them here where one content window holds them, and asks the edge to hash them on the bulk helpers where they are
+/// longer, since their hash alone would outlast the shard's step. Returns `Ok(true)` when the push brings no new
+/// objects, `Ok(false)` once something is asked of the edge.
+fn begin_homing(state: &mut ShardState, decision: &mut DecidingPush) -> Result<bool, PushFailed> {
   let names = {
     let lent = crate::vcs_store::Lent::new(&mut state.store, &mut state.vcs_stores);
     decision.sealed.names_now(lent.stores).ok()
@@ -4039,8 +4237,27 @@ fn begin_homing_pair(
   let Some((bytes, count)) = names.filter(|(_, count)| *count > 0) else {
     return Ok(true);
   };
-  let hashed_names = slates_vcs::Hashed::of(bytes);
-  let Some(identity) = put_names_hashed(state, hashed_names.as_ref()) else {
+  let window = state.store.content.chunk_bytes();
+  if bytes.len() > window {
+    decision.homing = Homing::NamesAsked {
+      names: bytes,
+      count,
+      window,
+    };
+    return Ok(false);
+  }
+  let names = HashedNames::Few(slates_vcs::Hashed::of(bytes));
+  ask_homing_pair(state, decision, (names, count)).map(|()| false)
+}
+
+/// Asks the edge to home the push's `names`, hashed, and its pack at once: puts the names in the origin store, allocates
+/// the attempt owner, and takes a record hold on the staged pack. Refused, everything it took is given back.
+fn ask_homing_pair(
+  state: &mut ShardState,
+  decision: &mut DecidingPush,
+  (names, count): (HashedNames, u64),
+) -> Result<(), PushFailed> {
+  let Some(identity) = names.put(state) else {
     return Err(PushFailed::Unlanded(Unlanded::NamesNotPut));
   };
   // The attempt its holds in the region are for until its record commits (A-727 (d1a)); refused
@@ -4059,26 +4276,27 @@ fn begin_homing_pair(
     return Err(PushFailed::Unlanded(Unlanded::PackNotHeld));
   };
   decision.homing = Homing::PairAsked {
-    names: hashed_names,
+    names: names.into_source(),
     named: (identity, count),
     pack,
     packed,
   };
-  Ok(false)
+  Ok(())
 }
 
 /// Handles completion of an overlapped `Home(Names) || Home(Pack)` pair (S5d): advances to
-/// `Homing::LandDue` ONLY when BOTH homings succeeded under their expected identities; if either
-/// failed, records any partial success for batched region release, releases the failed hold(s),
+/// `Homing::LandDue`, its landing to wait on `tickets`, ONLY when BOTH were kept under their expected identities; if
+/// either failed, records any partial success for batched region release, releases the failed hold(s),
 /// and transitions to `Homing::Unlanded(Unlanded::HomedShort)` so `Land` never runs.
 fn apply_homed_pair(
   state: &mut ShardState,
   repository: RepositoryId,
   decision: &mut DecidingPush,
   (named, packed): ((slates_vcs::ContentId, u64), (slates_vcs::ContentId, u64)),
-  (names, pack): (
+  (names, pack, tickets): (
     crate::vcs_store::homes::Homed,
     crate::vcs_store::homes::Homed,
+    PairTickets,
   ),
 ) -> Homing {
   let names_ok = names.outcome.as_ref().is_ok_and(|id| *id == named.0);
@@ -4087,7 +4305,7 @@ fn apply_homed_pair(
     decision.sealed.homed_as(named);
     decision.sealed.pack_homed_as(packed);
     return match landing_of(state, repository, (names.bytes, packed)) {
-      Some(landing) => Homing::LandDue(Box::new(landing)),
+      Some(landing) => Homing::LandDue(Box::new(Landing { tickets, ..landing })),
       None => Homing::Unlanded(Unlanded::NoLanding),
     };
   }
@@ -4117,7 +4335,15 @@ impl<P> ReceivePack<P> {
   ) -> Result<bool, PushFailed> {
     match core::mem::replace(&mut decision.homing, Homing::Done) {
       Homing::Done => Ok(true),
-      Homing::Due => begin_homing_pair(state, decision),
+      Homing::Due => begin_homing(state, decision),
+      Homing::NamesHashed(names, count) => {
+        ask_homing_pair(state, decision, (HashedNames::Many(names), count)).map(|()| false)
+      }
+      // No edge took the names to hash: nothing is held for them yet.
+      Homing::NamesAsked { .. } => {
+        crate::vcs_store::homes::count_untaken(state);
+        Err(PushFailed::Unlanded(Unlanded::HomingUntaken))
+      }
       // Asked and not taken by the turn after: no edge carries it, so both holds are given back
       // and the push refused (C5 part 2b).
       Homing::PairAsked {
@@ -4146,7 +4372,7 @@ impl<P> ReceivePack<P> {
         decision.sealed.release_homed(state);
         Err(PushFailed::Unlanded(why))
       }
-      waiting @ (Homing::PairWaiting { .. } | Homing::LandWaiting(_)) => {
+      waiting @ (Homing::NamesWaiting(_) | Homing::PairWaiting { .. } | Homing::LandWaiting(_)) => {
         decision.homing = waiting;
         Ok(false)
       }
@@ -4163,7 +4389,7 @@ impl<P> ReceivePack<P> {
         if decision.door.is_some()
           || matches!(
             decision.homing,
-            Homing::PairAsked { .. } | Homing::LandAsked(..)
+            Homing::NamesAsked { .. } | Homing::PairAsked { .. } | Homing::LandAsked(..)
           )
     );
     deciding_wait || self.waits.peek().is_some()
@@ -4195,6 +4421,14 @@ impl<P> ReceivePack<P> {
       return None;
     };
     match core::mem::replace(&mut decision.homing, Homing::Done) {
+      Homing::NamesAsked {
+        names,
+        count,
+        window,
+      } => {
+        decision.homing = Homing::NamesWaiting(count);
+        Some(Carry::HashNames(names, window))
+      }
       Homing::PairAsked {
         names,
         named,
@@ -4211,11 +4445,7 @@ impl<P> ReceivePack<P> {
           return None;
         };
         decision.homing = Homing::PairWaiting { named, packed };
-        Some(Carry::HomePair {
-          names: crate::vcs_store::homes::HomeSource::Hashed(names),
-          pack,
-          owner,
-        })
+        Some(Carry::HomePair { names, pack, owner })
       }
       Homing::LandAsked(landing) => {
         decision.homing = Homing::LandWaiting(landing.header.sequence);
@@ -4228,11 +4458,12 @@ impl<P> ReceivePack<P> {
     }
   }
 
-  /// What the edge carried of what [`Self::take_homing`] gave: once BOTH names and pack are homed
+  /// What the edge carried of what [`Self::take_homing`] gave: once BOTH names and pack are kept
   /// under their expected identities (`S5d`), the changeset is asked of the edge where the daemon
-  /// holds a store, its sequence taken now; landed, it names the sequence. If EITHER homing falls
-  /// short, `Land` never runs and every hold is released (`Unlanded::HomedShort`); a refused
-  /// landing refuses the push (`Unlanded::StoreRefused`).
+  /// holds a store, its sequence taken now; landed, and published by its homes, the record names the
+  /// sequence. If EITHER homing falls short, `Land` never runs and every hold is released
+  /// (`Unlanded::HomedShort`), as it is where the homes never published what landed, forgotten by
+  /// the edge; a refused landing refuses the push (`Unlanded::StoreRefused`).
   pub(crate) fn homed(&mut self, state: &mut ShardState, carried: Carried) {
     let repository = self.repository;
     let AnswerState::Deciding(decision) = &mut self.answer else {
@@ -4242,9 +4473,35 @@ impl<P> ReceivePack<P> {
       core::mem::replace(&mut decision.homing, Homing::Done),
       carried,
     ) {
-      (Homing::PairWaiting { named, packed }, Carried::HomedPair { names, pack }) => {
-        decision.homing =
-          apply_homed_pair(state, repository, decision, (named, packed), (names, pack));
+      (Homing::NamesWaiting(count), Carried::NamesHashed(names)) => {
+        decision.homing = names.map_or(Homing::Unlanded(Unlanded::NamesNotPut), |names| {
+          Homing::NamesHashed(names, count)
+        });
+      }
+      (
+        Homing::PairWaiting { named, packed },
+        Carried::HomedPair {
+          names,
+          pack,
+          tickets,
+        },
+      ) => {
+        decision.homing = apply_homed_pair(
+          state,
+          repository,
+          decision,
+          (named, packed),
+          (names, pack, tickets),
+        );
+      }
+      (Homing::LandWaiting(sequence), Carried::LandedUnhomed) => {
+        state.count(PUSH_UNLANDED, 1);
+        slates_machine::log_line!(
+          "slates-server: partition {}: a git push's changeset {sequence} landed and its homes never published its \
+           names and pack: the push is refused",
+          state.partition
+        );
+        decision.homing = Homing::Unlanded(Unlanded::HomedShort);
       }
       (Homing::LandWaiting(sequence), Carried::Landed(landed)) => {
         state.count(
@@ -4284,6 +4541,10 @@ fn log_homed_short(
   );
 }
 
+/// Counter: windows of pushes' packs kept under a hash the bulk helpers made ([`parallel_write::PackHashing`]), the
+/// shard hashing none of them: a pack longer than a window brings every one of its windows so. Format: a counter name.
+pub(crate) const PREHASHED_PACK_WINDOWS: &str = "vcs.git.push.prehashed_pack_windows";
+
 /// Counter: git pushes whose names and pack homings ran concurrently (`Home(Names) || Home(Pack)`)
 /// strictly before `Land` (S5d). Format: a counter name.
 pub(crate) const OVERLAPPED_HOME_PAIRS: &str = "git_push.overlapped_home_pairs";
@@ -4293,6 +4554,18 @@ pub(crate) const PUSH_LANDED: &str = "git_push.landed";
 /// Counter: git pushes whose changeset the node's store refused: each refused whole, nothing of it in the register.
 /// Format: a counter name.
 pub(crate) const PUSH_UNLANDED: &str = "git_push.unlanded";
+
+/// Counter: git pushes whose names and pack fit one piece together, landed through one request of the node's store
+/// ([`landed_in_one_message`]) rather than a sliced landing's six. Format: a counter name.
+pub(crate) const SMALL_SINGLE_MESSAGE_LANDS: &str = "vcs.git.push.small_single_message_lands";
+
+/// Counter: changesets forgotten because a home never published what it kept of them ([`landed_and_published`]).
+/// Format: a counter name.
+pub(crate) const PUSH_UNHOMED_FORGOTTEN: &str = "vcs.git.push.unhomed_lands_forgotten";
+
+/// Counter: such changesets the store refused to forget, each logged: a row no record names, left for the store's own
+/// scrub. Format: a counter name.
+pub(crate) const PUSH_UNHOMED_KEPT: &str = "vcs.git.push.unhomed_lands_kept";
 
 /// Counted most: the largest pack slab buffer one landing allocated ([`landed_in_pieces`],
 /// [`parallel_write::land_payload_parallel`]), at most
@@ -4326,6 +4599,7 @@ pub(crate) fn landing_of(
     header,
     names,
     pack,
+    tickets: PairTickets::default(),
   })
 }
 
@@ -4697,8 +4971,8 @@ impl<P> Drop for ReceivePack<P> {
 }
 
 /// Releases local and region holds owned by an in-flight `Homing` when a push is dropped before
-/// reaching `Homing::Done` (S5d): `Due` holds nothing and `Done` may already have committed its
-/// record holds, so neither is touched.
+/// reaching `Homing::Done` (S5d): until its names are put it holds nothing, and `Done` may already
+/// have committed its record holds, so neither is touched.
 fn release_homing_on_drop(state: &mut ShardState, sealed: &mut SealedPush, homing: Homing) {
   match homing {
     Homing::PairAsked { named, packed, .. } | Homing::PairWaiting { named, packed } => {
@@ -4709,7 +4983,11 @@ fn release_homing_on_drop(state: &mut ShardState, sealed: &mut SealedPush, homin
     Homing::LandDue(_) | Homing::LandAsked(_) | Homing::LandWaiting(_) | Homing::Unlanded(_) => {
       sealed.release_homed(state);
     }
-    Homing::Due | Homing::Done => {}
+    Homing::Due
+    | Homing::NamesAsked { .. }
+    | Homing::NamesWaiting(_)
+    | Homing::NamesHashed(..)
+    | Homing::Done => {}
   }
 }
 
@@ -5450,22 +5728,90 @@ impl PushTurns {
   }
 }
 
-/// Cached single-step policy verdict computed in [`ServerJudge::policy_ready`] and consumed
-/// immediately by [`ServerJudge::admitted`] in the same synchronous shard step (eliminating
-/// redundant `policy_check` / `Compiled::of` / `git.repository.change` per ref).
+/// What a push's policy checks keep from ref to ref (module docs, "Answering", item 3): its repository's policy compiled
+/// once for all of them, and the verdict of the command under way. The compiled policy is kept by its version, which
+/// counts the times it was set: a policy its owner sets while the push decides has another version, so the next ref is
+/// judged by it and never by the one it replaced.
 struct PolicyChecked {
+  /// The repository the policy is of.
+  repository: RepositoryId,
+  /// The policy's version it was compiled at.
+  version: u64,
+  /// The policy compiled.
+  compiled: Compiled,
+  /// The policy's trusted signers, once a requirement read them.
+  signers: Option<Vec<TrustedKey>>,
+  /// Whether the policy was compiled by the last check rather than kept from an earlier ref's.
+  fresh: bool,
+  /// The command under way's verdict, computed in [`ServerJudge::policy_ready`] and consumed by
+  /// [`ServerJudge::admitted`] in the same shard step, so its walk runs once a ref.
+  verdict: Option<PolicyVerdict>,
+}
+
+/// A command's policy verdict, kept for the step that computed it ([`PolicyChecked`]).
+struct PolicyVerdict {
   name: Vec<u8>,
   old: ObjectId,
   new: ObjectId,
   outcome: Result<(), Declined>,
 }
 
-impl PolicyChecked {
-  /// Whether this cached verdict belongs to `command`.
+impl PolicyVerdict {
+  /// Whether this verdict is `command`'s.
   fn matches(&self, command: &Command) -> bool {
     self.name == command.name && self.old == command.old && self.new == command.new
   }
 }
+
+impl PolicyChecked {
+  /// `record`'s policy compiled: what `kept` holds where that is this repository's policy at this version, compiled
+  /// into it otherwise. Refused, `kept` holds nothing, so the next ref compiles it again and is refused too.
+  fn current<'k>(
+    kept: &'k mut Option<PolicyChecked>,
+    record: &RepositoryRecord,
+  ) -> Result<&'k mut PolicyChecked, PushRefusal> {
+    let held = kept
+      .take()
+      .filter(|held| held.repository == record.id && held.version == record.policy.version);
+    let current = if let Some(held) = held {
+      PolicyChecked {
+        fresh: false,
+        ..held
+      }
+    } else {
+      PolicyChecked {
+        repository: record.id,
+        version: record.policy.version,
+        compiled: Compiled::of(record)?,
+        signers: None,
+        fresh: true,
+        verdict: None,
+      }
+    };
+    Ok(kept.insert(current))
+  }
+
+  /// Counts on `state` what the check just made did with the policy `kept` holds ([`POLICY_COMPILES`],
+  /// [`POLICY_REUSES`]).
+  fn count(kept: Option<&PolicyChecked>, state: &mut ShardState) {
+    if let Some(held) = kept {
+      let counter = if held.fresh {
+        POLICY_COMPILES
+      } else {
+        POLICY_REUSES
+      };
+      state.count(counter, 1);
+    }
+  }
+}
+
+/// Counter: policies compiled for pushes' refs ([`PolicyChecked`]): one a push, and one more for each version set while it
+/// decides. Format: a counter name.
+pub(crate) const POLICY_COMPILES: &str = "vcs.git.push.policy_compiles";
+
+/// Counter: refs judged by a policy compiled for an earlier ref of their push ([`PolicyChecked`]): its non-vacuity.
+/// Format: a counter name.
+pub(crate) const POLICY_REUSES: &str = "vcs.git.push.policy_reuses";
 
 /// Cached single-step create verdict computed in [`ServerJudge::build_turn`] and consumed
 /// immediately by [`ServerJudge::verdict`] in the same synchronous shard step (eliminating
@@ -6208,7 +6554,8 @@ struct ServerJudge<'j> {
   /// Maximum combined `staged_bytes + late_declined_bytes` admitted for `non_atomic_batch` during
   /// this step (`admission.left() + active_buffer_bytes()`).
   batch_admission_cap: u64,
-  /// Cached single-step policy verdict from `policy_ready` consumed by `admitted`.
+  /// The repository's policy compiled for the push's refs, and the verdict of the command under way
+  /// ([`PolicyChecked`]).
   policy_checked: &'j mut Option<PolicyChecked>,
   /// Cached single-step create verdict from `build_turn` consumed by `verdict`.
   create_prepared: &'j mut Option<PreparedCreateEntry>,
@@ -6221,18 +6568,20 @@ struct ServerJudge<'j> {
 /// The policy's verdict on `command` (module docs, "Answering", item 3): A-644's store answers how the change moves its
 /// ref and so the right it needs, and A-622's check point judges that right and, where a rule imposes one, the
 /// requirements on what the change brings (A-644 part 2's `StoreBrings`: a linear history, signed commits); a refusal
-/// in git's words (`git_protect::declined`). Read on `state` against the sealed `push`, for the repository `record` and
-/// the pusher `principal`.
+/// in git's words (`git_protect::declined`). Read on `state` against the sealed `push`, for the repository `repository`
+/// and the pusher `principal`, by the policy the register holds now, so one its owner set since the push began judges
+/// every ref not yet judged (compiled once a version, `kept`).
 fn policy_check(
   state: &ShardState,
-  (record, principal): (&RepositoryRecord, &Principal),
-  push: &SealedPush,
+  (repository, principal): (RepositoryId, &Principal),
+  (push, kept): (&SealedPush, &mut Option<PolicyChecked>),
   command: &Command,
 ) -> Result<(), Declined> {
   let name = command.name.as_slice();
-  let Some(store) = state.vcs_stores.git_ref(record.id) else {
-    return Err(refused_declined(name, words(&GitRefused::NoStore)));
-  };
+  let no_store = || refused_declined(name, words(&GitRefused::NoStore));
+  let repositories = state.db.partition().repositories();
+  let record = repositories.repository(repository).ok_or_else(no_store)?;
+  let store = state.vcs_stores.git_ref(repository).ok_or_else(no_store)?;
   let (content, git) = store;
   let green = born(state, (record.id, name), store).unwrap_or_else(|| unheld_key(record.id));
   let to = (!command.is_delete()).then_some(command.new);
@@ -6253,7 +6602,14 @@ fn policy_check(
     right,
     brings: brings.as_ref().map(|brings| brings as &dyn Brings),
   }];
-  admit(record, principal, &asked).map_err(|refusal| declined(&refusal, name, right))
+  PolicyChecked::current(kept, record)
+    .and_then(|policy| {
+      let PolicyChecked {
+        compiled, signers, ..
+      } = policy;
+      admit_compiled(compiled, record, principal, &asked, signers)
+    })
+    .map_err(|refusal| declined(&refusal, name, right))
 }
 
 /// Whether `receive-pack` accepts `name` as a ref name (matching `slates_git::receive::request::refname_ok`:
@@ -6283,7 +6639,7 @@ impl Judge for ServerJudge<'_> {
   /// A turn of the admission of `command`'s move (A-722 part 4c), for the shard's step quantum and a unit at least: the
   /// walk of what it brings, which its append then takes whole ([`SealedPush::admit`]). A delete needs none.
   fn ready(&mut self, command: &Command, pushed: &Pushed<'_>) -> bool {
-    *self.policy_checked = None;
+    self.forget_policy_verdict();
     *self.create_prepared = None;
     if !receive_refname_ok(&command.name, command.is_delete()) {
       self.discard_active_slot();
@@ -6334,7 +6690,7 @@ impl Judge for ServerJudge<'_> {
 
   fn judge(&mut self, command: &Command, pushed: &Pushed<'_>) -> Result<AcceptedEntry, Declined> {
     if let Some(declined) = self.hooks.declined(&command.name) {
-      *self.policy_checked = None;
+      self.forget_policy_verdict();
       *self.create_prepared = None;
       *self.preparing = None;
       self.discard_active_slot();
@@ -6470,6 +6826,13 @@ impl Judge for ServerJudge<'_> {
 }
 
 impl ServerJudge<'_> {
+  /// Drops the policy verdict kept for a command no longer under way, the compiled policy kept for the next.
+  fn forget_policy_verdict(&mut self) {
+    if let Some(kept) = self.policy_checked.as_mut() {
+      kept.verdict = None;
+    }
+  }
+
   /// Returns the monotonic `batch_slot` for `command`, immediately discarding any superseded
   /// active slot from `SealedPush::prepared_by_slot` so early-declined commands never orphan a
   /// prepared entry.
@@ -6708,7 +7071,8 @@ impl ServerJudge<'_> {
     if self
       .policy_checked
       .as_ref()
-      .is_some_and(|checked| checked.matches(command) && checked.outcome.is_err())
+      .and_then(|kept| kept.verdict.as_ref())
+      .is_some_and(|verdict| verdict.matches(command) && verdict.outcome.is_err())
     {
       *self.preparing = None;
       return true;
@@ -7095,7 +7459,8 @@ impl ServerJudge<'_> {
   fn admitted(&mut self, command: &Command) -> Result<(), Declined> {
     if let Some(cached) = self
       .policy_checked
-      .take()
+      .as_mut()
+      .and_then(|kept| kept.verdict.take())
       .filter(|cached| cached.matches(command))
     {
       return cached.outcome;
@@ -7105,17 +7470,25 @@ impl ServerJudge<'_> {
       push,
       record,
       principal,
+      policy_checked,
       ..
     } = self;
-    with_room(state, |state| match state.vcs_stores.git_ref(record.id) {
-      Some((_, git)) => {
-        git
-          .repository
-          .reading_quietly(|| policy_check(state, (record, principal), push, command))
-          .0
+    let checked = with_room(state, |state| {
+      let mut check = || {
+        policy_check(
+          state,
+          (record.id, principal),
+          (&**push, &mut **policy_checked),
+          command,
+        )
+      };
+      match state.vcs_stores.git_ref(record.id) {
+        Some((_, git)) => git.repository.reading_quietly(check).0,
+        None => check(),
       }
-      None => policy_check(state, (record, principal), push, command),
-    })
+    });
+    PolicyChecked::count(policy_checked.as_ref(), state);
+    checked
   }
 
   /// Whether the policy's check of `command` (its verdict's, [`ServerJudge::admitted`]) reads what it needs now: its
@@ -7136,9 +7509,14 @@ impl ServerJudge<'_> {
     } = self;
     let evaluated = with_room(state, |state| {
       let (content, git) = state.vcs_stores.git_ref(record.id)?;
-      let (checked, met) = git
-        .repository
-        .reading_quietly(|| policy_check(state, (record, principal), push, command));
+      let (checked, met) = git.repository.reading_quietly(|| {
+        policy_check(
+          state,
+          (record.id, principal),
+          (&**push, &mut **policy_checked),
+          command,
+        )
+      });
       let away = met.filter(|_| checked.is_err()).map(|waited| {
         (
           waited,
@@ -7147,6 +7525,7 @@ impl ServerJudge<'_> {
       });
       Some((checked, away))
     });
+    PolicyChecked::count(policy_checked.as_ref(), state);
     let seen = slates_git::away::WaitOnce::after(**policy_away);
     let Some((checked, met)) = evaluated else {
       seen.answered();
@@ -7164,12 +7543,15 @@ impl ServerJudge<'_> {
       seen.answered();
       **policy_away = seen.last();
     }
-    **policy_checked = Some(PolicyChecked {
-      name: command.name.clone(),
-      old: command.old,
-      new: command.new,
-      outcome: checked,
-    });
+    // A policy its tool's matcher cannot read keeps nothing: the verdict is made again, and refused again.
+    if let Some(kept) = policy_checked.as_mut() {
+      kept.verdict = Some(PolicyVerdict {
+        name: command.name.clone(),
+        old: command.old,
+        new: command.new,
+        outcome: checked,
+      });
+    }
     true
   }
 

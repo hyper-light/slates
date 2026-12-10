@@ -4846,7 +4846,7 @@ pub(crate) async fn homed_drive(
             crate::git_push::Carried::Homed(homed) if homed.outcome.is_err() => {
               return Err(format!("not homed: {:?}", homed.outcome));
             }
-            crate::git_push::Carried::HomedPair { names, pack }
+            crate::git_push::Carried::HomedPair { names, pack, .. }
               if names.outcome.is_err() || pack.outcome.is_err() =>
             {
               return Err(format!(
@@ -4945,7 +4945,13 @@ async fn short_homing_drive(repository: RepositoryId, request: &[u8]) -> Result<
                   outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
                   bytes: pack.into_given_back(),
                 },
+                tickets: crate::git_push::PairTickets::default(),
               }
+            }
+            asked @ crate::git_push::Carry::HashNames(..) => {
+              let (origin, shards) =
+                with_state(|state| (state.shard, state.shards.clone())).ok_or("no state")?;
+              crate::git_push::carry(origin, &shards, asked).await
             }
             crate::git_push::Carry::Land(_) => {
               return Err("Land asked after homing fell short".to_owned());
@@ -6754,6 +6760,7 @@ async fn carry_half_homed(
           outcome: Err(crate::vcs_store::homes::HomeRefused::Unanswered),
           bytes: pack.into_given_back(),
         },
+        tickets: crate::git_push::PairTickets::default(),
       })
     }
     asked => {
@@ -9996,6 +10003,7 @@ async fn partial_pair_carry(
       Ok(crate::git_push::Carried::HomedPair {
         names: homed_names,
         pack: homed_pack,
+        tickets: crate::git_push::PairTickets::default(),
       })
     }
     other => {
@@ -14678,11 +14686,8 @@ fn w13_2_c1_git_push_parallel_write_and_r8_fallback() {
 /// Stages raw `bytes` into the calling shard's content store so `parallel_write::land_payload_parallel`
 /// can stream them directly without pack-verification noise.
 fn w13_2_c1_stage_payload(bytes: &[u8]) -> (slates_vcs::ContentId, u64) {
-  let hashed = slates_vcs::Hashed::of(bytes.to_vec());
-  let id = on_state(|state| {
-    crate::git_push::put_names_hashed(state, hashed.as_ref())
-      .expect("stage payload in content store")
-  });
+  let hashed = crate::git_push::HashedNames::Few(slates_vcs::Hashed::of(bytes.to_vec()));
+  let id = on_state(|state| hashed.put(state).expect("stage payload in content store"));
   (id, u64::try_from(bytes.len()).unwrap())
 }
 
@@ -15042,4 +15047,399 @@ fn w13_2_c1_parallel_write_borrowed_drop_and_cancel_zero_leak() {
   )
   .unwrap();
   reopened.scrub().unwrap();
+}
+
+/// A commit of `tree` after `parents`, whose message is `subject`: its id and bytes.
+fn w13_2_e_commit(tree: ObjectId, parents: &[ObjectId], subject: &str) -> (ObjectId, Vec<u8>) {
+  use slates_git::object_name::{Kind, name_of};
+  let mut text = format!("tree {tree}\n");
+  for parent in parents {
+    text.push_str(&format!("parent {parent}\n"));
+  }
+  text.push_str(
+    "author A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\n",
+  );
+  text.push_str(subject);
+  text.push('\n');
+  let bytes = text.into_bytes();
+  let id = name_of(ObjectFormat::Sha1, Kind::Commit, &bytes).unwrap();
+  (id, bytes)
+}
+
+/// A history of an unsigned root, an unsigned child of it, and a merge of both, as a pack: the child's id, the
+/// merge's id, and the pack.
+fn w13_2_e_merged_history() -> (ObjectId, ObjectId, Vec<u8>) {
+  use slates_git::object_name::{Kind, name_of};
+  let blob = b"a file every commit holds\n".to_vec();
+  let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob).unwrap();
+  let mut tree = b"100644 f.txt\0".to_vec();
+  tree.extend_from_slice(blob_id.as_bytes());
+  let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+  let (root, root_bytes) = w13_2_e_commit(tree_id, &[], "root");
+  let (child, child_bytes) = w13_2_e_commit(tree_id, &[root], "child");
+  let (merge, merge_bytes) = w13_2_e_commit(tree_id, &[child, root], "merge");
+  let pack = pack_of_objects(&[
+    (Kind::Commit, root_bytes),
+    (Kind::Commit, child_bytes),
+    (Kind::Commit, merge_bytes),
+    (Kind::Tree, tree),
+    (Kind::Blob, blob),
+  ]);
+  (child, merge, pack)
+}
+
+/// The words each refused command of `received` was refused with, empty for one that landed.
+fn w13_2_e_refusals(received: &Received) -> Vec<String> {
+  received
+    .outcomes
+    .iter()
+    .map(|outcome| match outcome {
+      Outcome::Ok(_) => String::new(),
+      Outcome::Ng(declined) => String::from_utf8_lossy(&declined.hook).into_owned(),
+    })
+    .collect()
+}
+
+/// `request` pushed to `repository` a step at a time, `between` run on the shard once the push has compiled its first
+/// policy, after the step that judged its first ref: what was received, and the policies the push compiled and reused.
+async fn w13_2_e_pushed_with(
+  repository: RepositoryId,
+  request: &[u8],
+  between: impl FnOnce(&mut ShardState),
+) -> (Received, u64, u64) {
+  let counted = |state: &ShardState| {
+    [super::POLICY_COMPILES, super::POLICY_REUSES]
+      .map(|name| state.refusals.get(name).copied().unwrap_or(0))
+  };
+  let before = on_state(|state| counted(state));
+  let (_, mut push) = on_state(|state| started(state, repository));
+  on_state(|state| push.input(state, request)).expect("taken");
+  on_state(|state| push.end(state)).expect("ended");
+  let mut between = Some(between);
+  let mut answer = Vec::new();
+  let received = loop {
+    match on_state(|state| push.answer_step(state, &mut answer)).expect("answered") {
+      Answering::Answered(received) => break *received,
+      Answering::Turned => {
+        slates_rt::futures::yield_now().await;
+        carry_awaited(&mut push).await.expect("carried");
+      }
+      #[cfg(unix)]
+      step @ Answering::Hook(_) => panic!("no hook runs here: {step:?}"),
+    }
+    if on_state(|state| counted(state))[0] > before[0]
+      && let Some(between) = between.take()
+    {
+      on_state(between);
+    }
+  };
+  dropped_in_a_step(push);
+  assert!(
+    between.is_none(),
+    "the push compiled a policy before it ended"
+  );
+  let [compiled, reused] = on_state(|state| counted(state));
+  (received, compiled - before[0], reused - before[1])
+}
+
+/// W13.2-E item 1 (A-622 part 2, A-644): a push compiles its repository's policy once for all its refs, again the
+/// moment its owner sets another, and judges each ref by every requirement a rule imposes whether the policy was
+/// compiled for it or kept. Do: (1) push three new refs at one commit under a policy allowing all, and once the first
+/// is judged set one denying submits on the second; (2) push four refs under a policy of signed commits on two and a
+/// linear history on one: an unsigned commit to each signed ref, a merge to the linear one, and a commit to a free one.
+/// Expect: (1) the first and third land and the second is refused by the rule set meanwhile, two policies compiled; (2)
+/// each ruled ref refused for its own requirement, the second signed ref as the first, the free ref landed, and one
+/// policy compiled for all four. Red before: one policy read as the push began judged every ref, so (1)'s second ref
+/// landed after its rule was set.
+#[test]
+fn git_push_mid_push_policy_version_change_recompiles_and_signed_linear_still_refuse() {
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  let moved = git_repository_on(&daemon, "policy-moved");
+  let ruled = git_repository_on(&daemon, "policy-ruled");
+  let (child, merge, pack) = w13_2_e_merged_history();
+  let (moved_by, ruled_by) = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let one = child.to_string();
+      let three: [(&str, &str, &[u8]); 3] = [
+        ("", &one, b"refs/heads/first"),
+        ("", &one, b"refs/heads/second"),
+        ("", &one, b"refs/heads/third"),
+      ];
+      let moved_by = w13_2_e_pushed_with(moved, &request(&three, CAPABILITIES, &pack), |state| {
+        let rules = vec![deny(PolicyRight::Submit, "refs/heads/second")];
+        set_policy(state, "policy-moved", 0, (rules, Vec::new()));
+      })
+      .await;
+      on_state(|state| {
+        let rules = vec![
+          deny(PolicyRight::UnsignedCommit, "refs/heads/signed-a"),
+          deny(PolicyRight::MergeCommit, "refs/heads/linear"),
+          deny(PolicyRight::UnsignedCommit, "refs/heads/signed-b"),
+        ];
+        set_policy(state, "policy-ruled", 0, (rules, Vec::new()));
+      });
+      let merged = merge.to_string();
+      let four: [(&str, &str, &[u8]); 4] = [
+        ("", &one, b"refs/heads/signed-a"),
+        ("", &merged, b"refs/heads/linear"),
+        ("", &one, b"refs/heads/signed-b"),
+        ("", &one, b"refs/heads/free"),
+      ];
+      let ruled_by = w13_2_e_pushed_with(ruled, &request(&four, CAPABILITIES, &pack), |_| {}).await;
+      (moved_by, ruled_by)
+    },
+    HISTORY_PATIENCE,
+  );
+  daemon.stop();
+
+  let (received, compiled, reused) = moved_by;
+  let refusals = w13_2_e_refusals(&received);
+  assert_eq!(
+    reasons(&received)
+      .iter()
+      .map(|reason| reason == b"ok")
+      .collect::<Vec<_>>(),
+    [true, false, true],
+    "{refusals:?}"
+  );
+  assert!(
+    refusals[1].contains("refs/heads/second") && refusals[1].contains("rule 0"),
+    "refused by the rule set while the push decided: {refusals:?}"
+  );
+  assert_eq!(
+    compiled, 2,
+    "the policy the push began under, then the one set"
+  );
+  assert_eq!(reused, 1, "the third ref judged by the second's policy");
+
+  let (received, compiled, reused) = ruled_by;
+  let refusals = w13_2_e_refusals(&received);
+  for (at, (name, commit, rule)) in [
+    ("refs/heads/signed-a", "", "signed commits required"),
+    (
+      "refs/heads/linear",
+      &*merge.to_string(),
+      "linear history required",
+    ),
+    ("refs/heads/signed-b", "", "signed commits required"),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    assert!(
+      refusals[at].contains(name) && refusals[at].contains(commit) && refusals[at].contains(rule),
+      "{name}: {refusals:?}"
+    );
+  }
+  assert_eq!(reasons(&received)[3], b"ok", "{refusals:?}");
+  assert_eq!((compiled, reused), (1, 3), "one policy for the four refs");
+}
+
+/// What one push of [`git_push_inc_single_message_and_homing_shortfall_forgets_landing`] left.
+struct W132EInc {
+  outcome: Result<Vec<u8>, String>,
+  records: usize,
+  sequences: Vec<u64>,
+  counted: [u64; 4],
+  settled: bool,
+}
+
+/// `request` pushed to `repository` as an edge drives it, the shard's publications refused from its homing's ask to its
+/// landing's answer where `unpublished`, so what its homes kept is never durable: what it left.
+async fn w13_2_e_inc(
+  disk: slates_store::owner::StoreHandle,
+  repository: RepositoryId,
+  request: Vec<u8>,
+  unpublished: bool,
+) -> W132EInc {
+  let names = [
+    super::SMALL_SINGLE_MESSAGE_LANDS,
+    super::PUSH_LANDED,
+    super::PUSH_UNLANDED,
+    super::PUSH_UNHOMED_FORGOTTEN,
+  ];
+  let counted =
+    |state: &ShardState| names.map(|name| state.refusals.get(name).copied().unwrap_or(0));
+  let settles = |state: &ShardState| {
+    let of = |name: &str| state.refusals.get(name).copied().unwrap_or(0);
+    of(crate::vcs_store::homes::SETTLED) + of(crate::vcs_store::homes::SETTLE_UNANSWERED)
+  };
+  let (before, owed) = on_state(|state| (counted(state), settles(state)));
+  let (_, mut push) = on_state(|state| started(state, repository));
+  on_state(|state| push.input(state, &request)).expect("taken");
+  on_state(|state| push.end(state)).expect("ended");
+  let mut answer = Vec::new();
+  let outcome = loop {
+    match on_state(|state| push.answer_step(state, &mut answer)) {
+      Err(failed) => break Err(format!("{failed:?}")),
+      Ok(Answering::Answered(_)) => break Ok(answer),
+      Ok(Answering::Turned) => {
+        slates_rt::futures::yield_now().await;
+        let left = unpublished.then_some(0);
+        crate::verbs::PUBLICATIONS_LEFT.with(|publications| publications.set(left));
+        let carried = carry_awaited(&mut push).await;
+        crate::verbs::PUBLICATIONS_LEFT.with(|publications| publications.set(None));
+        carried.expect("carried");
+      }
+      #[cfg(unix)]
+      Ok(step @ Answering::Hook(_)) => break Err(format!("no hook runs here: {step:?}")),
+    }
+  };
+  dropped_in_a_step(push);
+  let settled = settled(owed + 1).await;
+  let sequences = disk
+    .changesets(u128::from_be_bytes(repository.bytes), 0, usize::MAX)
+    .await
+    .expect("the store's rows")
+    .iter()
+    .map(|landed| landed.sequence)
+    .collect();
+  let (records, after) = on_state(|state| (records(state, repository), counted(state)));
+  W132EInc {
+    outcome,
+    records,
+    sequences,
+    counted: core::array::from_fn(|at| after[at] - before[at]),
+    settled,
+  }
+}
+
+/// W13.2-E item 4 (A-767 C5; C5 part 2b): a push whose names and pack fit one piece lands through one request of the
+/// node's store, its homes' publication awaited while it lands, and one whose homes never publish leaves nothing
+/// behind. Do: on a store-backed shard push stock git's `create` to one repository as an edge drives it; push it to a
+/// second with the shard's publications refused from its homing to its landing's answer; then push it to the second
+/// again, unhindered. Expect: the first landed in one message as its repository's changeset 1, one record; the second
+/// refused `Unlanded(HomedShort)`, its changeset landed and forgotten, so the store holds none and the register no
+/// record, its region holds settled; the third landed as the first, as changeset 2, the forgotten one's number unused. Red before: the landing crossed to the store's thread six
+/// times (the one-message count zero), and its homes' publication was awaited before it was asked.
+#[test]
+fn git_push_inc_single_message_and_homing_shortfall_forgets_landing() {
+  let (store, daemon) = crate::test_store::audit_daemon_of_stored(1);
+  let landed = git_repository_on(&daemon, "inc-landed");
+  let unhomed = git_repository_on(&daemon, "inc-unhomed");
+  let create = chain()[0].0.request.to_vec();
+  let disk = store.handle();
+  let [first, short, again] = crate::test_store::run_on_first(
+    &daemon,
+    move || async move {
+      let first = w13_2_e_inc(disk.clone(), landed, create.clone(), false).await;
+      let short = w13_2_e_inc(disk.clone(), unhomed, create.clone(), true).await;
+      let again = w13_2_e_inc(disk, unhomed, create, false).await;
+      [first, short, again]
+    },
+    HISTORY_PATIENCE,
+  );
+  let held = total_region_held(&daemon, 1);
+  daemon.stop();
+
+  for (pushed, sequence, label) in [
+    (&first, 1, "unhindered"),
+    (&again, 2, "pushed again after a shortfall"),
+  ] {
+    assert!(pushed.outcome.is_ok(), "{label}: {:?}", pushed.outcome);
+    assert_eq!(pushed.counted, [1, 1, 0, 0], "{label}: one message, landed");
+    assert_eq!(pushed.sequences.first(), Some(&sequence), "{label}");
+    assert_eq!(pushed.records, 1, "{label}");
+  }
+  assert_eq!(short.outcome, Err("Unlanded(HomedShort)".to_owned()));
+  assert_eq!(
+    short.counted,
+    [1, 0, 1, 1],
+    "landed in one message, then forgotten and counted unlanded"
+  );
+  assert!(
+    short.sequences.is_empty(),
+    "nothing of it in the store: {:?}",
+    short.sequences
+  );
+  assert_eq!(short.records, 0, "nothing of it in the register");
+  assert!(short.settled, "its region holds were let go");
+  assert!(
+    held > 0,
+    "the landed pushes' contents stay held by their records"
+  );
+}
+
+/// Shape: the content store windows [`git_push_hashes_every_window_of_its_pack_on_the_bulk_helpers`]'s pack fills
+/// before its last, shorter one.
+const W13_2_E_PACK_WINDOWS: usize = 5;
+
+/// W13.2-E item 2 (§4.17.1 "A push's intake"): a push's pack is hashed off its shard, every window of it. Do: push a
+/// commit of one file that does not compress, its pack [`W13_2_E_PACK_WINDOWS`] windows and a part of one long, a small
+/// piece at a time as an edge drives it, to one repository; push the same objects in one step (its pack hashed on the
+/// shard) to another. Expect: both land; the first kept every window of its pack, the last short one too, under a hash
+/// the helpers made, and the second none; and both stores hold the pack under the one identity, the plain BLAKE3 of its
+/// bytes.
+#[test]
+fn git_push_hashes_every_window_of_its_pack_on_the_bulk_helpers() {
+  use slates_git::object_name::{Kind, name_of};
+  let (_store, daemon) = crate::test_store::audit_daemon_stored();
+  crate::test_store::keep_landed(&daemon);
+  let piped = git_repository_on(&daemon, "pack-hashed-away");
+  let stepped = git_repository_on(&daemon, "pack-hashed-here");
+  let ((piped_answer, piped_windows), (stepped_answer, stepped_windows), (windows, held)) =
+    crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        let window = on_state(|state| state.store.content.chunk_bytes());
+        let blob =
+          crate::vcs_store::tests::incompressible(window * W13_2_E_PACK_WINDOWS + window / 3);
+        let blob_id = name_of(ObjectFormat::Sha1, Kind::Blob, &blob).unwrap();
+        let mut tree = b"100644 big.bin\0".to_vec();
+        tree.extend_from_slice(blob_id.as_bytes());
+        let tree_id = name_of(ObjectFormat::Sha1, Kind::Tree, &tree).unwrap();
+        let (commit, commit_bytes) = w13_2_e_commit(tree_id, &[], "a file longer than a window");
+        let pack = pack_of_objects(&[
+          (Kind::Commit, commit_bytes),
+          (Kind::Tree, tree),
+          (Kind::Blob, blob),
+        ]);
+        let create = request(
+          &[("", &commit.to_string(), b"refs/heads/main")],
+          CAPABILITIES,
+          &pack,
+        );
+        let counted = || {
+          on_state(|state| {
+            state
+              .refusals
+              .get(super::PREHASHED_PACK_WINDOWS)
+              .copied()
+              .unwrap_or(0)
+          })
+        };
+        let before = counted();
+        let (_, received) = pipelined_drive(piped, &create).await.expect("piped");
+        let between = counted();
+        let in_steps = pushed_awaited(stepped, &create).await;
+        let after = counted();
+        let held = on_state(|state| {
+          crate::vcs_store::within_budget(state, 0, |stores| {
+            let content = stores.content_mut().expect("the store");
+            let len = u64::try_from(pack.len()).unwrap();
+            content.object_bytes(&slates_vcs::ContentId::of(&pack), len) == Some(pack.clone())
+          })
+        });
+        (
+          (reasons(&received), between - before),
+          (reasons(&in_steps), after - between),
+          (pack.len().div_ceil(window), held),
+        )
+      },
+      HISTORY_PATIENCE,
+    );
+  daemon.stop();
+  assert_eq!(piped_answer, [b"ok"]);
+  assert_eq!(stepped_answer, [b"ok"]);
+  assert!(
+    windows > W13_2_E_PACK_WINDOWS,
+    "the pack ends in a short window"
+  );
+  assert_eq!(
+    (piped_windows, stepped_windows),
+    (u64::try_from(windows).unwrap(), 0),
+    "every window hashed away from the shard, none of the stepped push's"
+  );
+  assert!(held, "the pack is named by the BLAKE3 of its bytes");
 }

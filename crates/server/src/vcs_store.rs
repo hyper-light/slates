@@ -3381,6 +3381,69 @@ impl GitPush {
     sent: u64,
     input: &[u8],
   ) -> Result<(), GitRefused> {
+    self.put_pack_to(state, (sent, input), Push::extend_pack)
+  }
+
+  /// [`GitPush::keep_pack_to`], the shard hashing none of the pack: each window of it `input` fills is handed out to be
+  /// hashed on the bulk helpers (`Push::extend_pack_prehashed`) and kept once its hash comes back
+  /// ([`GitPush::keep_pack_windows`]), its bytes the push's to read meanwhile.
+  pub(crate) fn keep_pack_to_prehashed(
+    &mut self,
+    state: &mut ShardState,
+    sent: u64,
+    input: &[u8],
+  ) -> Result<Vec<slates_vcs::content::WindowWork>, GitRefused> {
+    self.put_pack_to(state, (sent, input), Push::extend_pack_prehashed)
+  }
+
+  /// Hands out the pack's last window to be hashed as the others were, every byte of the pack put
+  /// (`Push::end_pack_prehashed`).
+  pub(crate) fn end_pack_prehashed(
+    &mut self,
+    state: &mut ShardState,
+  ) -> Result<Option<slates_vcs::content::WindowWork>, GitRefused> {
+    let left = u64::try_from(self.push.pack_held()).unwrap_or(u64::MAX);
+    let push = &mut self.push;
+    within_budget(state, left, |stores| {
+      let content = stores.content_mut().ok_or(GitRefused::NoStore)?;
+      push.end_pack_prehashed(content).map_err(content_refused)
+    })
+  }
+
+  /// Keeps the pack's windows whose hashes came back, `digests` in the order their windows were handed out
+  /// ([`GitPush::keep_pack_to_prehashed`]), and counts them ([`crate::git_push::PREHASHED_PACK_WINDOWS`]). Refused, the
+  /// push keeps what it put, for its caller to abandon.
+  pub(crate) fn keep_pack_windows(
+    &mut self,
+    state: &mut ShardState,
+    digests: Vec<slates_vcs::content::WindowDigest>,
+  ) -> Result<(), GitRefused> {
+    let windows = u64::try_from(digests.len()).unwrap_or(u64::MAX);
+    let window = u64::try_from(state.store.content.chunk_bytes()).unwrap_or(u64::MAX);
+    let push = &mut self.push;
+    let kept = within_budget(state, windows.saturating_mul(window), |stores| {
+      let content = stores.content_mut().ok_or(GitRefused::NoStore)?;
+      for digest in digests {
+        push
+          .keep_pack_window(content, digest)
+          .map_err(content_refused)?;
+      }
+      Ok(())
+    });
+    if kept.is_ok() {
+      state.count(crate::git_push::PREHASHED_PACK_WINDOWS, windows);
+    }
+    kept
+  }
+
+  /// Puts what the push lacks of the `sent` bytes of its pack, the end of `input`, through `put`
+  /// ([`GitPush::keep_pack_to`]).
+  fn put_pack_to<T>(
+    &mut self,
+    state: &mut ShardState,
+    (sent, input): (u64, &[u8]),
+    put: impl FnOnce(&mut Push, &mut ContentStore, &[u8]) -> Result<T, slates_vcs::ContentRefused>,
+  ) -> Result<T, GitRefused> {
     let owed = usize::try_from(sent.saturating_sub(self.push.pack_len())).unwrap_or(usize::MAX);
     let from = input.len().saturating_sub(owed);
     let piece = input.get(from..).unwrap_or_default();
@@ -3390,7 +3453,7 @@ impl GitPush {
       u64::try_from(piece.len()).unwrap_or(u64::MAX),
       |stores| {
         let content = stores.content_mut().ok_or(GitRefused::NoStore)?;
-        push.extend_pack(content, piece).map_err(content_refused)
+        put(push, content, piece).map_err(content_refused)
       },
     );
     state.count_max(

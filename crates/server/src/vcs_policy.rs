@@ -3468,18 +3468,30 @@ pub(crate) fn admit(
   principal: &Principal,
   asked: &[Asked<'_>],
 ) -> Result<(), PushRefusal> {
-  let compiled = Compiled::of(record)?;
-  let mut signers: Option<Vec<TrustedKey>> = None;
+  admit_compiled(&Compiled::of(record)?, record, principal, asked, &mut None)
+}
+
+/// [`admit`] over `record`'s policy already compiled (`compiled`) and its trusted signers once read (`signers`): each
+/// change's own right, then the requirements a rule imposes on it. A push of many refs compiles one policy for all of
+/// them and judges each by every rule [`admit`] would. The caller owes that both were made from this very policy: the
+/// record's `policy.version` names it.
+pub(crate) fn admit_compiled(
+  compiled: &Compiled,
+  record: &RepositoryRecord,
+  principal: &Principal,
+  asked: &[Asked<'_>],
+  signers: &mut Option<Vec<TrustedKey>>,
+) -> Result<(), PushRefusal> {
   for (index, change) in asked.iter().enumerate() {
     let index = index_of(index);
-    admit_right(&compiled, record, principal, change, index)?;
+    admit_right(compiled, record, principal, change, index)?;
     if let Some(brings) = change.brings {
       let judged = Judged {
-        compiled: &compiled,
+        compiled,
         record,
         principal,
       };
-      judged.requirements(change.name, (brings, index), &mut signers)?;
+      judged.requirements(change.name, (brings, index), signers)?;
     }
   }
   Ok(())
