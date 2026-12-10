@@ -1,21 +1,28 @@
-//! 13-core `BulkPool` parallel slice assembly for filtered single-pack Git partial clones
+//! Parallel `BulkPool` slice assembly of Git clones from the packs a repository landed
 //! (§4.17.2, Wave 13.2B `W13.2-A2`).
 //!
-//! **Why this exists.** Cold `git clone --filter=blob:none` and `--filter=blob:limit=<N>` over a
-//! clean single-pack repository previously walked `OrderScan` + serial `StoreOwner` `loose()` on a
-//! single core (`196.4 ms` on `git/git`, `1.67x` Apache). With a cached `ShardBudget`-charged
-//! [`super::pack_table::PackOrderTable`], this module:
-//! 1. Filters offset-sorted entries by `wanted` bitset in `< 1 ms`.
-//! 2. Verifies **before** fixpoint that every kept `OFS_DELTA` has its full transitive base chain
-//!    inside `wanted` (and no excluded base / forward reference / external `REF_DELTA`); otherwise
-//!    falls back cleanly to serial `loose()`.
-//! 3. Runs a monotone `OFS_DELTA` output-offset fixpoint (`<= 10` passes; 2 passes in practice)
-//!    giving exact output offsets, rewritten varint lengths, and exact total `Content-Length`.
+//! **Why this exists.** Cold `git clone --filter=blob:none` previously walked `OrderScan` + serial
+//! `StoreOwner` `loose()` on a single core (`196.4 ms` on `git/git`, `1.67x` Apache). With a cached
+//! `ShardBudget`-charged [`super::pack_table::PackOrderTable`] of every pack the repository landed,
+//! this module:
+//! 1. Picks the `wanted` entries in landing order and then pack order, one ascending source space
+//!    ([`super::pack_table`]).
+//! 2. Verifies **before** fixpoint that every kept delta's base is kept and stands before it;
+//!    otherwise falls back cleanly to serial `loose()`. A delta against an object of its own pack
+//!    is an `OFS_DELTA`. One against an object landed before is the `REF_DELTA` of a thin pack,
+//!    which is what `git push` sends: after a single incremental push the new root tree is one.
+//!    Its base is already in the output, so it is written as an `OFS_DELTA` like the rest, its
+//!    compressed data untouched.
+//! 3. Runs a monotone output-offset fixpoint (`<= 10` passes; 2 passes in practice) giving exact
+//!    output offsets, rewritten varint lengths, and exact total `Content-Length`.
 //! 4. Partitions kept entries into derived `2–4 MiB` slices and fans out verified
 //!    `slates_store::verify::read_and_verify_extent` (keyed BLAKE3) + `crc32fast::hash` +
 //!    `OFS_DELTA` header rewrite + contiguous payload copy across all parked `BulkPool` helpers.
 //! 5. Streams completed slices in deterministic order through hardware-accelerated
 //!    `Hasher::pack_checksum` and in-place Git sideband-64k framing with exact `Content-Length`.
+//!
+//! Each reason a clone is left to `loose()` before its first byte is counted by name
+//! ([`PartialRefused`]), so a path that never fires says why.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -23,7 +30,10 @@ use slates_db::catalog::RepositoryId;
 use slates_git::Admission;
 use slates_git::entry::{self, Header, PACK_HEADER_LEN, Representation};
 use slates_git::object_name::{Hasher, ObjectFormat};
-use slates_git::store::{Positions, entry_crc32, write_pack_header};
+use slates_git::store::{
+  PackedRepository, Positions, entry_crc32, index_pass_pays, packed_repository, write_pack_header,
+};
+use slates_git::upload::{PackPlan, Served};
 use slates_machine::{Derived, derived};
 use slates_store::owner::{OwnerError, StoreHandle};
 use slates_store::staging::Identity;
@@ -33,7 +43,6 @@ use slates_store::verify::{
   ExtentAuth, ExtentCopy, ExtentRead, ImmutableLogReader, VerifiedExtent, VerifiedReadPlan,
   read_and_verify_extent,
 };
-use slates_vcs::ContentId;
 
 use crate::vcs_http::git::upload::{DirectPackSlabError, DirectPackSlabStep};
 use crate::vcs_store::parallel_read::{
@@ -42,9 +51,9 @@ use crate::vcs_store::parallel_read::{
 };
 
 use super::pack_table::{
-  NO_BASE_POSITION, PackEntryMeta, PackOrderTable, PackTableKey, ShardTurnPace,
-  evict_for_pressure_except, insert_or_keep, mark_deltas_verified, mark_has_ref_delta,
-  record_table_hit, with_cached_table_uncounted,
+  NO_BASE_POSITION, PackEntryMeta, PackOrderTable, PackTableKey, ShardTurnPace, SourcePack,
+  base_name, evict_for_pressure, forget_table, grow_table, mark_deltas_verified,
+  mark_has_ref_delta, record_table_hit, reserve_build, with_cached_table_uncounted,
 };
 use super::{
   DirectStepError, MAX_PLAN_SEGMENT_BYTES, ParkedReader, RESIDENT_REFUSED, ReadyWireSlab,
@@ -71,33 +80,84 @@ const FIRST_TYPE_SHIFT: u32 = 4;
 /// Format: 3-bit mask isolating the Git object type in a pack entry's first byte.
 const FIRST_TYPE_MASK: u8 = 0x07;
 
-/// Single-pack partial-clone seed captured during `ShardPacks::begin` so `Upload<L>` can plan and
-/// verify Wave 1 of [`PartialPackParallel`] before latching `Content-Length`.
+/// Why a clone was left to the serial stream before its first byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartialRefused {
+  /// The repository's table is past its share of the room the shard could admit.
+  TableRoom,
+  /// The index gave no sound pack row for some position.
+  TableRows,
+  /// The table changed or was evicted while the rows of new packs were read.
+  TableMoved,
+  /// A pack holds a delta the rewrite cannot carry ([`PackOrderTable::has_ref_delta`]).
+  UnfitDelta,
+  /// A wanted delta's base is not wanted, as a small blob's may not be under `blob:limit`.
+  OpenChain,
+  /// The plan's own memory is past the shard's room.
+  PlanRoom,
+  /// The first wave could not be read, or met an unfit delta.
+  FirstWave,
+}
+
+impl PartialRefused {
+  /// The reason's counter. Format: a counter name each.
+  pub(crate) const fn counter(self) -> &'static str {
+    match self {
+      Self::TableRoom => "vcs.git.upload.partial_refused.table_room",
+      Self::TableRows => "vcs.git.upload.partial_refused.table_rows",
+      Self::TableMoved => "vcs.git.upload.partial_refused.table_moved",
+      Self::UnfitDelta => "vcs.git.upload.partial_refused.unfit_delta",
+      Self::OpenChain => "vcs.git.upload.partial_refused.open_chain",
+      Self::PlanRoom => "vcs.git.upload.partial_refused.plan_room",
+      Self::FirstWave => "vcs.git.upload.partial_refused.first_wave",
+    }
+  }
+}
+
+/// What a clone must know to be assembled from its repository's packs, captured during
+/// `ShardPacks::begin` so `Upload<L>` can plan and verify Wave 1 of [`PartialPackParallel`] before
+/// latching `Content-Length`.
 #[derive(Clone, Debug)]
 pub(crate) struct PartialPackSeed {
-  /// Single packfile content id.
-  pub(crate) pack_id: ContentId,
-  /// Byte length of the source packfile.
-  pub(crate) pack_len: u64,
-  /// Entry count declared in the source packfile header.
-  pub(crate) entry_count: u64,
-  /// Repository object hash format (SHA-1 or SHA-256).
-  pub(crate) format: ObjectFormat,
-  /// Wanted repository object positions for this filtered clone.
+  /// The packs the repository's objects lie in, and how many objects it holds.
+  pub(crate) packed: PackedRepository,
+  /// Wanted repository object positions for this clone.
   pub(crate) wanted: Positions,
   /// Whether negotiation took the `whole_repo_filtered` fast path (for counter parity).
   pub(crate) whole_repo_filtered: bool,
 }
 
+impl PartialPackSeed {
+  /// The seed of the pack `plan` names, where assembling it can pay: it lists its objects (a run
+  /// of versions needs a head the client holds, so no clone has one), its client reads an
+  /// `OFS_DELTA`, and it is a clone of the whole repository or wants enough of it that the serial
+  /// stream would pass over every object row too ([`index_pass_pays`]). A lazy fetch of one blob
+  /// reads one row, and must never build a table of them all.
+  pub(crate) fn of(served: &Served<'_>, plan: &PackPlan<'_>) -> Option<PartialPackSeed> {
+    let listed = plan.direct_pack.is_none() && plan.runs.is_empty() && !plan.objects.is_empty();
+    let pays = plan.whole_repo_filtered
+      || index_pass_pays(plan.objects.len(), served.repository.next_position());
+    if !listed || !plan.ofs_delta || !pays {
+      return None;
+    }
+    Some(PartialPackSeed {
+      packed: packed_repository(served.repository)?,
+      wanted: plan.objects.clone(),
+      whole_repo_filtered: plan.whole_repo_filtered,
+    })
+  }
+}
+
 /// One kept pack entry with verified source coordinates and converged fixpoint output geometry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlannedPartialEntry {
-  /// Source byte offset in the single packfile.
+  /// Byte offset in the table's source space ([`super::pack_table`]).
   pub(crate) src_offset: u64,
   /// Source raw entry byte length (header + compressed payload).
   pub(crate) src_raw_len: u32,
-  /// Source base entry offset for `OFS_DELTA` entries (`0` for whole entries).
-  pub(crate) src_base_offset: u64,
+  /// What the source header must say of the delta's base: the base's offset in the source space, or
+  /// for a [`Self::thin`] delta the leading bytes of its name ([`base_name`]); `0` for whole.
+  pub(crate) src_base: u64,
   /// Converged output byte offset in the emitted partial packfile.
   pub(crate) out_offset: u64,
   /// Converged output raw entry byte length after `OFS_DELTA` varint rewrite.
@@ -106,15 +166,18 @@ pub(crate) struct PlannedPartialEntry {
   pub(crate) dst_ofs_dist: u64,
   /// Git pack object kind number (`Kind::pack_number()`).
   pub(crate) kind: u8,
-  /// Whether this entry's on-disk header has already been verified as a canonical `OFS_DELTA`
+  /// Whether this entry's on-disk header has already been verified as one the rewrite expects
   /// (always `true` for whole entries; fits in existing struct padding for zero extra RAM).
   pub(crate) delta_verified: bool,
+  /// Whether the source header names the delta's base by object name, the base landed in a pack
+  /// before this one ([`PackEntryMeta::thin`]).
+  pub(crate) thin: bool,
   /// Expected CRC32 over the source raw entry bytes.
   pub(crate) crc32: u32,
 }
 
 impl PlannedPartialEntry {
-  /// Whether this entry is an `OFS_DELTA` requiring relative-offset header rewrite.
+  /// Whether this entry is a delta, written as an `OFS_DELTA` at its new distance.
   #[inline]
   pub(crate) const fn is_ofs_delta(self) -> bool {
     self.dst_ofs_dist > 0
@@ -177,8 +240,8 @@ enum KeptIndexLookup {
 }
 
 impl KeptIndexLookup {
-  fn new(max_position: u32, entry_count: usize) -> Option<Self> {
-    let dense_len = usize::try_from(max_position).ok()?.checked_add(1)?;
+  fn new(objects: u64, entry_count: usize) -> Option<Self> {
+    let dense_len = usize::try_from(objects).ok()?;
     let dense_cap = entry_count
       .saturating_mul(crate::bulk_pool::INBOX_SLOTS)
       .max(
@@ -226,17 +289,21 @@ impl KeptIndexLookup {
 /// Pre-validated kept delta links extracted before the monotone fixpoint begins.
 struct PreFixpointState {
   kept: Vec<PackEntryMeta>,
+  /// The kept thin deltas, by their place in `kept`, each with the name its header must give its
+  /// base.
+  thin_names: Vec<(usize, u64)>,
   base_kept_idx: Vec<u32>,
-  src_varint_len: Vec<u8>,
+  /// The bytes each kept delta's source header spends on naming its base.
+  src_ref_len: Vec<u8>,
 }
 
-/// Validates one kept entry's delta link (`base_idx < idx`, `base.offset < entry.offset`,
-/// `raw_len > ofs_varint_len(src_dist)`), returning `(base_kept_idx, src_varint_len)`.
+/// Validates one kept entry's delta link (`base_idx < idx`, `base.offset < entry.offset`, and an
+/// entry longer than its base's reference), returning `(base_kept_idx, src_ref_len)`.
 fn validate_single_kept_delta(
   kept: &[PackEntryMeta],
   lookup: &KeptIndexLookup,
-  idx: usize,
-  entry: &PackEntryMeta,
+  (idx, entry): (usize, &PackEntryMeta),
+  format: ObjectFormat,
 ) -> Option<(u32, u8)> {
   if !entry.is_delta() {
     return Some((NO_BASE_POSITION, 0));
@@ -248,11 +315,16 @@ fn validate_single_kept_delta(
   }
   let base_entry = kept.get(base_idx)?;
   let src_dist = entry.offset.checked_sub(base_entry.offset)?;
-  let varint_u8 = u8::try_from(ofs_varint_len(src_dist)?).ok()?;
-  if u64::from(entry.raw_len) <= u64::from(varint_u8) {
+  let src_ref = if entry.thin {
+    format.raw_len()
+  } else {
+    ofs_varint_len(src_dist)?
+  };
+  let src_ref = u8::try_from(src_ref).ok()?;
+  if u64::from(entry.raw_len) <= u64::from(src_ref) {
     return None;
   }
-  Some((base_idx_u32, varint_u8))
+  Some((base_idx_u32, src_ref))
 }
 
 /// Filters `entries` by `wanted` and verifies before fixpoint that every kept delta's transitive
@@ -262,12 +334,14 @@ fn collect_closed_kept_entries(
   entries: &[PackEntryMeta],
   max_position: u32,
   wanted: &Positions,
+  format: ObjectFormat,
 ) -> Option<PreFixpointState> {
   let target_count = usize::try_from(wanted.len()).ok()?;
   if target_count == 0 || u32::try_from(target_count).is_err() {
     return None;
   }
-  let mut lookup = KeptIndexLookup::new(max_position, entries.len())?;
+  let objects = u64::from(max_position).checked_add(1)?;
+  let mut lookup = KeptIndexLookup::new(objects, entries.len())?;
   let mut kept = Vec::new();
   kept.try_reserve_exact(target_count).ok()?;
   for &entry in entries {
@@ -283,28 +357,30 @@ fn collect_closed_kept_entries(
   if kept.len() != target_count {
     return None;
   }
-  validate_closed_delta_chains(kept, &lookup)
+  validate_closed_delta_chains(kept, &lookup, format)
 }
 
 /// Validates every kept delta has `base_idx < i` in `kept`, `base.offset < entry.offset`, and
-/// `raw_len > ofs_varint_len(src_dist)` without copying `kept`.
+/// `raw_len` past its base's reference without copying `kept`.
 fn validate_closed_delta_chains(
   kept: Vec<PackEntryMeta>,
   lookup: &KeptIndexLookup,
+  format: ObjectFormat,
 ) -> Option<PreFixpointState> {
   let mut base_kept_idx = Vec::new();
   base_kept_idx.try_reserve_exact(kept.len()).ok()?;
-  let mut src_varint_len = Vec::new();
-  src_varint_len.try_reserve_exact(kept.len()).ok()?;
-  for (idx, entry) in kept.iter().enumerate() {
-    let (base_u32, varint_u8) = validate_single_kept_delta(&kept, lookup, idx, entry)?;
+  let mut src_ref_len = Vec::new();
+  src_ref_len.try_reserve_exact(kept.len()).ok()?;
+  for entry in kept.iter().enumerate() {
+    let (base_u32, src_ref) = validate_single_kept_delta(&kept, lookup, entry, format)?;
     base_kept_idx.push(base_u32);
-    src_varint_len.push(varint_u8);
+    src_ref_len.push(src_ref);
   }
   Some(PreFixpointState {
     kept,
+    thin_names: Vec::new(),
     base_kept_idx,
-    src_varint_len,
+    src_ref_len,
   })
 }
 
@@ -321,10 +397,10 @@ fn recompute_delta_entry_len(
   let base_out = *out_at.get(base_idx)?;
   let dst_dist = cursor.checked_sub(base_out)?;
   let dst_varint = u64::try_from(ofs_varint_len(dst_dist)?).ok()?;
-  let src_varint = u64::from(*state.src_varint_len.get(idx)?);
+  let src_ref = u64::from(*state.src_ref_len.get(idx)?);
   let entry = state.kept.get(idx)?;
   let next_len_u64 = u64::from(entry.raw_len)
-    .checked_sub(src_varint)?
+    .checked_sub(src_ref)?
     .checked_add(dst_varint)?;
   u32::try_from(next_len_u64).ok()
 }
@@ -381,25 +457,41 @@ fn build_planned_entry(
   let out_offset = *out_at.get(idx)?;
   let dst_raw_len = *out_len.get(idx)?;
   let base_u32 = *state.base_kept_idx.get(idx)?;
-  let (src_base_offset, dst_ofs_dist) = if base_u32 == NO_BASE_POSITION {
+  let (src_base, dst_ofs_dist) = if base_u32 == NO_BASE_POSITION {
     (0_u64, 0_u64)
   } else {
     let base_idx = usize::try_from(base_u32).ok()?;
-    let src_base = state.kept.get(base_idx)?.offset;
+    let src_base = if entry.thin {
+      state.thin_name(idx)?
+    } else {
+      state.kept.get(base_idx)?.offset
+    };
     let dst_base = *out_at.get(base_idx)?;
     (src_base, out_offset.checked_sub(dst_base)?)
   };
   Some(PlannedPartialEntry {
     src_offset: entry.offset,
     src_raw_len: entry.raw_len,
-    src_base_offset,
+    src_base,
     out_offset,
     dst_raw_len,
     dst_ofs_dist,
     kind: entry.kind,
     delta_verified: entry.delta_verified,
+    thin: entry.thin,
     crc32: entry.crc32,
   })
+}
+
+impl PreFixpointState {
+  /// The name the kept thin delta at `idx` must give its base.
+  fn thin_name(&self, idx: usize) -> Option<u64> {
+    let at = self
+      .thin_names
+      .binary_search_by_key(&idx, |(kept_idx, _)| *kept_idx)
+      .ok()?;
+    self.thin_names.get(at).map(|(_, name)| *name)
+  }
 }
 
 /// Allocates initial fixpoint offset (`PACK_HEADER_LEN`) and raw-length arrays from `state`.
@@ -457,7 +549,7 @@ pub(crate) fn filter_and_plan_entries(
   if has_ref_delta {
     return None;
   }
-  let state = collect_closed_kept_entries(entries, max_position, wanted)?;
+  let state = collect_closed_kept_entries(entries, max_position, wanted, format)?;
   let (mut out_at, mut out_len) = init_fixpoint_arrays(&state)?;
   let payload_end = converge_fixpoint(&state, &mut out_at, &mut out_len)?;
   let (object_count, output_pack_len) =
@@ -485,46 +577,75 @@ fn build_planned_entries(
   })
 }
 
+/// Where a pass over a cached [`PackOrderTable`]'s entries stands.
+#[derive(Clone, Copy, Debug, Default)]
+struct TableCursor {
+  segment: usize,
+  entry: usize,
+}
+
 /// Outcome of scanning one cooperative A-783 slice of a cached [`PackOrderTable`].
 enum CollectSliceStep {
-  /// Reached `next_idx`; yield on the shard before resuming.
-  More(usize),
+  /// Reached this entry; yield on the shard before resuming.
+  More(TableCursor),
   /// Finished scanning the cached table cleanly.
   Done,
   /// Table refused (`has_ref_delta`, evicted, or position overflow).
   Abort,
 }
 
-/// Scans one A-783 quantum-bounded slice of `table.entries()[start..]` into `kept` and `lookup`.
+/// The wanted entries of a table, picked in its order.
+struct KeptEntries {
+  kept: Vec<PackEntryMeta>,
+  thin_names: Vec<(usize, u64)>,
+  lookup: KeptIndexLookup,
+}
+
+impl KeptEntries {
+  /// Keeps `entry`, of `segment`; `None` past the widths an index keeps, or for a thin delta whose
+  /// base was never named.
+  fn keep(&mut self, segment: &super::pack_table::PackSegment, entry: PackEntryMeta) -> Option<()> {
+    let idx = self.kept.len();
+    let kept_idx = u32::try_from(idx)
+      .ok()
+      .filter(|idx| *idx != NO_BASE_POSITION)?;
+    if entry.thin {
+      let name = segment.thin_base_name(entry.offset)?;
+      self.thin_names.push((idx, name));
+    }
+    self.lookup.insert(entry.position, kept_idx);
+    self.kept.push(entry);
+    Some(())
+  }
+}
+
+/// Scans one A-783 quantum-bounded slice of `table`'s entries from `cursor` into `into`.
 fn collect_cached_kept_slice(
   table: &PackOrderTable,
-  start: usize,
+  mut cursor: TableCursor,
   wanted: &Positions,
-  kept: &mut Vec<PackEntryMeta>,
-  lookup: &mut KeptIndexLookup,
+  into: &mut KeptEntries,
   pace: &ShardTurnPace,
 ) -> CollectSliceStep {
   if table.has_ref_delta() {
     return CollectSliceStep::Abort;
   }
-  let entries = table.entries();
   let mut scanned = 0_usize;
-  let mut idx = start;
-  while let Some(&entry) = entries.get(idx) {
-    if wanted.contains(u64::from(entry.position)) {
-      let Ok(kept_idx) = u32::try_from(kept.len()) else {
-        return CollectSliceStep::Abort;
+  while let Some(segment) = table.segments().get(cursor.segment) {
+    let Some(&entry) = segment.entries().get(cursor.entry) else {
+      cursor = TableCursor {
+        segment: cursor.segment.saturating_add(1),
+        entry: 0,
       };
-      if kept_idx == NO_BASE_POSITION {
-        return CollectSliceStep::Abort;
-      }
-      lookup.insert(entry.position, kept_idx);
-      kept.push(entry);
+      continue;
+    };
+    if wanted.contains(u64::from(entry.position)) && into.keep(segment, entry).is_none() {
+      return CollectSliceStep::Abort;
     }
-    idx = idx.saturating_add(1);
+    cursor.entry = cursor.entry.saturating_add(1);
     scanned = scanned.saturating_add(1);
     if pace.should_yield_at_stride(scanned) {
-      return CollectSliceStep::More(idx);
+      return CollectSliceStep::More(cursor);
     }
   }
   CollectSliceStep::Done
@@ -535,25 +656,25 @@ fn collect_cached_kept_slice(
 async fn collect_closed_kept_cooperative(
   key: PackTableKey,
   wanted: &Positions,
+  format: ObjectFormat,
   pace: &mut ShardTurnPace,
 ) -> Option<PreFixpointState> {
   let target_count = usize::try_from(wanted.len()).ok()?;
   if target_count == 0 || u32::try_from(target_count).is_err() {
     return None;
   }
-  let (max_position, entry_count, has_ref) = with_cached_table_uncounted(key, |t| {
-    (t.max_position(), t.entries().len(), t.has_ref_delta())
-  })?;
-  if has_ref {
-    return None;
-  }
-  let mut lookup = KeptIndexLookup::new(max_position, entry_count)?;
-  let mut kept = Vec::new();
-  kept.try_reserve_exact(target_count).ok()?;
-  let mut cursor = 0_usize;
+  let (objects, entry_count) =
+    with_cached_table_uncounted(key, |table| (table.objects(), table.entry_count()))?;
+  let mut into = KeptEntries {
+    kept: Vec::new(),
+    thin_names: Vec::new(),
+    lookup: KeptIndexLookup::new(objects, entry_count)?,
+  };
+  into.kept.try_reserve_exact(target_count).ok()?;
+  let mut cursor = TableCursor::default();
   loop {
     let step = with_cached_table_uncounted(key, |table| {
-      collect_cached_kept_slice(table, cursor, wanted, &mut kept, &mut lookup, pace)
+      collect_cached_kept_slice(table, cursor, wanted, &mut into, pace)
     })
     .unwrap_or(CollectSliceStep::Abort);
     match step {
@@ -565,34 +686,39 @@ async fn collect_closed_kept_cooperative(
       CollectSliceStep::Abort => return None,
     }
   }
-  if kept.len() != target_count {
+  if into.kept.len() != target_count {
     return None;
   }
-  validate_closed_delta_chains_cooperative(kept, &lookup, pace).await
+  validate_closed_delta_chains_cooperative(into, format, pace).await
 }
 
 /// Cooperatively validates closed delta chains in A-783 slices without cloning `kept`.
 async fn validate_closed_delta_chains_cooperative(
-  kept: Vec<PackEntryMeta>,
-  lookup: &KeptIndexLookup,
+  KeptEntries {
+    kept,
+    thin_names,
+    lookup,
+  }: KeptEntries,
+  format: ObjectFormat,
   pace: &mut ShardTurnPace,
 ) -> Option<PreFixpointState> {
   let mut base_kept_idx = Vec::new();
   base_kept_idx.try_reserve_exact(kept.len()).ok()?;
-  let mut src_varint_len = Vec::new();
-  src_varint_len.try_reserve_exact(kept.len()).ok()?;
+  let mut src_ref_len = Vec::new();
+  src_ref_len.try_reserve_exact(kept.len()).ok()?;
   for (idx, entry) in kept.iter().enumerate() {
-    let (base_u32, varint_u8) = validate_single_kept_delta(&kept, lookup, idx, entry)?;
+    let (base_u32, src_ref) = validate_single_kept_delta(&kept, &lookup, (idx, entry), format)?;
     base_kept_idx.push(base_u32);
-    src_varint_len.push(varint_u8);
+    src_ref_len.push(src_ref);
     if pace.should_yield_at_stride(idx.saturating_add(1)) {
       pace.yield_turn().await;
     }
   }
   Some(PreFixpointState {
     kept,
+    thin_names,
     base_kept_idx,
-    src_varint_len,
+    src_ref_len,
   })
 }
 
@@ -664,7 +790,7 @@ async fn filter_and_plan_cached_cooperative(
   format: ObjectFormat,
   pace: &mut ShardTurnPace,
 ) -> Option<PartialPackPlan> {
-  let state = collect_closed_kept_cooperative(key, wanted, pace).await?;
+  let state = collect_closed_kept_cooperative(key, wanted, format, pace).await?;
   let (mut out_at, mut out_len) = init_fixpoint_arrays(&state)?;
   let payload_end = converge_fixpoint_cooperative(&state, &mut out_at, &mut out_len, pace).await?;
   let geometry = plan_output_geometry(state.kept.len(), payload_end, format)?;
@@ -855,9 +981,50 @@ pub(crate) fn merge_slice_src_ranges(
   ranges
 }
 
+/// One verified extent of a landed pack, with where that pack begins in the table's source space.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceExtent {
+  /// The pack's [`SourcePack::base`], a whole number of pieces.
+  pub(crate) base: u64,
+  /// The extent, its offsets counted in the store's log.
+  pub(crate) extent: VerifiedExtent,
+}
+
+impl SourceExtent {
+  /// Half-open byte span `[start, end)` in the source space.
+  #[inline]
+  fn span(&self) -> Option<(u64, u64)> {
+    let in_pack = self
+      .extent
+      .log_offset
+      .checked_sub(self.extent.payload_offset)?;
+    let start = self.base.checked_add(in_pack)?;
+    let end = start.checked_add(to_u64(self.extent.read_len))?;
+    Some((start, end))
+  }
+}
+
+/// Clips one extent to the `PIECE_BYTES`-aligned sub-extent covering `[req_start, req_end)` of the
+/// source space (matching `validate_extent_auth_alignment` exactly).
+pub(crate) fn clip_source_extent(
+  source: &SourceExtent,
+  req_start: u64,
+  req_end: u64,
+) -> Option<SourceExtent> {
+  let extent = clip_verified_extent(
+    &source.extent,
+    req_start.saturating_sub(source.base),
+    req_end.checked_sub(source.base)?,
+  )?;
+  Some(SourceExtent {
+    base: source.base,
+    extent,
+  })
+}
+
 /// Clips one `VerifiedExtent` to the `PIECE_BYTES`-aligned sub-extent covering
-/// `[req_start, req_end)` inside the payload (matching `validate_extent_auth_alignment` exactly).
-pub(crate) fn clip_verified_extent(
+/// `[req_start, req_end)` inside its own payload.
+fn clip_verified_extent(
   extent: &VerifiedExtent,
   req_start: u64,
   req_end: u64,
@@ -924,25 +1091,17 @@ pub(crate) fn clip_verified_extent(
   }
 }
 
-/// Payload-relative half-open byte span `[start, end)` of one [`VerifiedExtent`].
-#[inline]
-fn extent_payload_span(extent: &VerifiedExtent) -> Option<(u64, u64)> {
-  let start = extent.log_offset.checked_sub(extent.payload_offset)?;
-  let end = start.checked_add(to_u64(extent.read_len))?;
-  Some((start, end))
-}
-
 /// Appends `clipped` onto `out`, skipping or trimming any leading blocks already covered by
 /// `out.last()`.
-fn push_deduped_clipped(out: &mut Vec<VerifiedExtent>, mut clipped: VerifiedExtent) -> Option<()> {
+fn push_deduped_clipped(out: &mut Vec<SourceExtent>, mut clipped: SourceExtent) -> Option<()> {
   if let Some(prev) = out.last() {
-    let (_, prev_end) = extent_payload_span(prev)?;
-    let (clip_start, clip_end) = extent_payload_span(&clipped)?;
+    let (_, prev_end) = prev.span()?;
+    let (clip_start, clip_end) = clipped.span()?;
     if clip_end <= prev_end {
       return Some(());
     }
     if clip_start < prev_end {
-      clipped = clip_verified_extent(&clipped, prev_end, clip_end)?;
+      clipped = clip_source_extent(&clipped, prev_end, clip_end)?;
     }
   }
   out.push(clipped);
@@ -952,14 +1111,14 @@ fn push_deduped_clipped(out: &mut Vec<VerifiedExtent>, mut clipped: VerifiedExte
 /// Advances `ext_idx` past sorted `wave_extents` ending at or before `eff_start` and clips every
 /// overlapping extent for `[eff_start, req_end)`, accumulating visited extent count into `steps`.
 fn clip_sorted_range(
-  wave_extents: &[VerifiedExtent],
+  wave_extents: &[SourceExtent],
   ext_idx: &mut usize,
   (eff_start, req_end): (u64, u64),
-  out: &mut Vec<VerifiedExtent>,
+  out: &mut Vec<SourceExtent>,
   steps: &mut usize,
 ) -> Option<()> {
   while let Some(extent) = wave_extents.get(*ext_idx) {
-    let (_, ext_end) = extent_payload_span(extent)?;
+    let (_, ext_end) = extent.span()?;
     if ext_end > eff_start {
       break;
     }
@@ -968,12 +1127,12 @@ fn clip_sorted_range(
   }
   let mut scan = *ext_idx;
   while let Some(extent) = wave_extents.get(scan) {
-    let (ext_start, ext_end) = extent_payload_span(extent)?;
+    let (ext_start, ext_end) = extent.span()?;
     if ext_start >= req_end {
       break;
     }
     *steps = steps.saturating_add(1);
-    if let Some(clipped) = clip_verified_extent(extent, eff_start, req_end) {
+    if let Some(clipped) = clip_source_extent(extent, eff_start, req_end) {
       push_deduped_clipped(out, clipped)?;
     }
     scan = scan.saturating_add(1);
@@ -986,10 +1145,10 @@ fn clip_sorted_range(
 
 /// Single-pass `O(N + M)` sorted two-pointer merge returning `(clipped_extents, visited_steps)`.
 fn clip_extents_for_ranges_counted(
-  wave_extents: &[VerifiedExtent],
+  wave_extents: &[SourceExtent],
   ranges: &[(u64, u64)],
-) -> Option<(Vec<VerifiedExtent>, usize)> {
-  let mut out: Vec<VerifiedExtent> = Vec::new();
+) -> Option<(Vec<SourceExtent>, usize)> {
+  let mut out: Vec<SourceExtent> = Vec::new();
   let mut ext_idx = 0_usize;
   let mut steps = 0_usize;
   for &(req_start, req_end) in ranges {
@@ -997,7 +1156,7 @@ fn clip_extents_for_ranges_counted(
       continue;
     }
     let prev_end = match out.last() {
-      Some(prev) => extent_payload_span(prev)?.1,
+      Some(prev) => prev.span()?.1,
       None => 0_u64,
     };
     let eff_start = req_start.max(prev_end);
@@ -1014,52 +1173,53 @@ fn clip_extents_for_ranges_counted(
   Some((out, steps))
 }
 
-/// Collects clipped, deduplicated, strictly ascending `VerifiedExtent`s covering all ascending
-/// `ranges` from ascending `wave_extents` in a single `O(N + M)` merge pass.
+/// Collects clipped, deduplicated, strictly ascending extents covering all ascending `ranges` from
+/// ascending `wave_extents` in a single `O(N + M)` merge pass.
 pub(crate) fn clip_extents_for_ranges(
-  wave_extents: &[VerifiedExtent],
+  wave_extents: &[SourceExtent],
   ranges: &[(u64, u64)],
-) -> Option<Vec<VerifiedExtent>> {
+) -> Option<Vec<SourceExtent>> {
   clip_extents_for_ranges_counted(wave_extents, ranges).map(|(out, _)| out)
 }
 
 /// Computes worst-case worker scratch bytes (`max_extent_read_len + max_boundary_entry_len`) for
-/// one slice so `ShardBudget` is pre-charged before worker allocations.
-fn measure_slice_scratch_bytes(entries: &[PlannedPartialEntry], extents: &[VerifiedExtent]) -> u64 {
-  let max_ext = extents.iter().map(|ext| ext.read_len).max().unwrap_or(0);
+/// one slice so `ShardBudget` is pre-charged before worker allocations; `None` for an extent
+/// outside the source space.
+fn measure_slice_scratch_bytes(
+  entries: &[PlannedPartialEntry],
+  extents: &[SourceExtent],
+) -> Option<u64> {
+  let max_ext = extents
+    .iter()
+    .map(|source| source.extent.read_len)
+    .max()
+    .unwrap_or(0);
   let mut max_boundary = 0_u64;
   let mut ext_idx = 0_usize;
   for entry in entries {
     let start = entry.src_offset;
     let end = start.saturating_add(u64::from(entry.src_raw_len));
-    while let Some(ext) = extents.get(ext_idx) {
-      let ext_end = ext
-        .log_offset
-        .saturating_sub(ext.payload_offset)
-        .saturating_add(to_u64(ext.read_len));
+    while let Some(source) = extents.get(ext_idx) {
+      let (_, ext_end) = source.span()?;
       if ext_end > start {
+        if end > ext_end {
+          max_boundary = max_boundary.max(u64::from(entry.src_raw_len));
+        }
         break;
       }
       ext_idx = ext_idx.saturating_add(1);
     }
-    if let Some(ext) = extents.get(ext_idx) {
-      let ext_end = ext
-        .log_offset
-        .saturating_sub(ext.payload_offset)
-        .saturating_add(to_u64(ext.read_len));
-      if end > ext_end {
-        max_boundary = max_boundary.max(u64::from(entry.src_raw_len));
-      }
-    }
   }
-  to_u64(max_ext).saturating_add(max_boundary)
+  Some(to_u64(max_ext).saturating_add(max_boundary))
 }
 
 /// Typed refusal returned by one slice worker distinguishing pre-emit `REF_DELTA` fallback from
 /// cryptographic / CRC32 corruption or cancellation.
 #[derive(Debug)]
 pub(crate) enum SliceAssembleError {
-  /// Encountered an internal `REF_DELTA` or non-canonical varint length -> fall back to `loose()`.
+  /// Encountered a delta header the plan did not expect (a `REF_DELTA` to a base in its own pack, an
+  /// `OFS_DELTA` to a second copy of a base landed before, or a non-canonical varint length)
+  /// -> fall back to `loose()`.
   RefDeltaOrLengthDrift,
   /// Keyed BLAKE3, CRC32, entry header, or bounds corruption.
   Corrupt,
@@ -1072,7 +1232,7 @@ struct ExtentWindowReader<'a, R: ExtentRead> {
   reader: &'a R,
   seal: &'a [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
-  extents: &'a [VerifiedExtent],
+  extents: &'a [SourceExtent],
   next_idx: usize,
   cur_start: u64,
   cur_end: u64,
@@ -1085,7 +1245,7 @@ impl<'a, R: ExtentRead> ExtentWindowReader<'a, R> {
     reader: &'a R,
     seal: &'a [u8; slates_store::log::SEAL_BYTES],
     durable_end: u64,
-    extents: &'a [VerifiedExtent],
+    extents: &'a [SourceExtent],
   ) -> Self {
     Self {
       reader,
@@ -1108,18 +1268,13 @@ impl<'a, R: ExtentRead> ExtentWindowReader<'a, R> {
     if is_cancelled() {
       return Err(SliceAssembleError::Unavailable);
     }
-    let extent = self
+    let source = self
       .extents
       .get(self.next_idx)
       .ok_or(SliceAssembleError::Corrupt)?;
     self.next_idx = self.next_idx.saturating_add(1);
-    let raw_start = extent
-      .log_offset
-      .checked_sub(extent.payload_offset)
-      .ok_or(SliceAssembleError::Corrupt)?;
-    let raw_end = raw_start
-      .checked_add(to_u64(extent.read_len))
-      .ok_or(SliceAssembleError::Corrupt)?;
+    let (raw_start, raw_end) = source.span().ok_or(SliceAssembleError::Corrupt)?;
+    let extent = &source.extent;
     self.cur_buf.clear();
     self
       .cur_buf
@@ -1229,14 +1384,15 @@ pub(crate) fn verify_and_emit_entry(
     out.extend_from_slice(entry_bytes);
     return Ok(());
   }
-  rewrite_ofs_delta_entry(entry, entry_bytes, format, out)
+  rewrite_delta_entry(entry, entry_bytes, format, out)
 }
 
-/// Verifies one delta entry's on-disk header bytes against its planned `OFS_DELTA` coordinates:
-/// - Rejects `REF_DELTA` (type 7) or non-canonical varint header lengths with
+/// Verifies one delta entry's on-disk header bytes against its plan:
+/// - The header must name the base the plan names, as the plan expects it named: at its offset in
+///   the same pack, or for a thin delta by the name of an object landed before. The right base
+///   named the other way, or a longer header than git writes, is
 ///   [`SliceAssembleError::RefDeltaOrLengthDrift`] (triggering pre-emit fallback to `loose()`).
-/// - Rejects `Whole` entries, wrong `OFS_DELTA` base offset, or unparseable headers with
-///   [`SliceAssembleError::Corrupt`].
+/// - Another base, a `Whole` entry or an unparseable header is [`SliceAssembleError::Corrupt`].
 pub(crate) fn verify_delta_entry_header(
   entry: PlannedPartialEntry,
   header_bytes: &[u8],
@@ -1246,18 +1402,16 @@ pub(crate) fn verify_delta_entry_header(
   let (header, src_hdr_len) = entry::read(header_bytes, entry.src_offset, format, &mut unlimited)
     .map_err(|_| SliceAssembleError::Corrupt)?
     .ok_or(SliceAssembleError::Corrupt)?;
-  match header.representation {
-    Representation::OfsDelta { base } => {
-      if base != entry.src_base_offset {
-        return Err(SliceAssembleError::Corrupt);
-      }
-    }
-    Representation::RefDelta { .. } => {
+  let named = match (header.representation, entry.thin) {
+    (Representation::OfsDelta { base }, false) => base,
+    (Representation::RefDelta { base }, true) => base_name(&base),
+    (Representation::OfsDelta { .. }, true) | (Representation::RefDelta { .. }, false) => {
       return Err(SliceAssembleError::RefDeltaOrLengthDrift);
     }
-    Representation::Whole(_) => {
-      return Err(SliceAssembleError::Corrupt);
-    }
+    (Representation::Whole(_), _) => return Err(SliceAssembleError::Corrupt),
+  };
+  if named != entry.src_base {
+    return Err(SliceAssembleError::Corrupt);
   }
   let canonical_len =
     entry::written_len(header, entry.src_offset).map_err(|_| SliceAssembleError::Corrupt)?;
@@ -1268,9 +1422,9 @@ pub(crate) fn verify_delta_entry_header(
   Ok((header, src_hdr_len))
 }
 
-/// Parses an `OFS_DELTA` header, rejects `REF_DELTA` or header-length drift cleanly for pre-emit
-/// fallback, writes the rewritten `OFS_DELTA` header, and copies the compressed payload verbatim.
-fn rewrite_ofs_delta_entry(
+/// Verifies a delta's header ([`verify_delta_entry_header`]), writes it anew as an `OFS_DELTA` at
+/// its distance in the output, and copies the compressed payload verbatim.
+fn rewrite_delta_entry(
   entry: PlannedPartialEntry,
   entry_bytes: &[u8],
   format: ObjectFormat,
@@ -1305,7 +1459,7 @@ fn rewrite_ofs_delta_entry(
 pub(crate) fn assemble_slice_raw_from_extents<R: ExtentRead>(
   reader: &R,
   (seal, durable_end): (&[u8; slates_store::log::SEAL_BYTES], u64),
-  extents: &[VerifiedExtent],
+  extents: &[SourceExtent],
   entries: &[PlannedPartialEntry],
   (span, object_count, format): (PartialSliceSpan, u32, ObjectFormat),
   is_cancelled: &impl Fn() -> bool,
@@ -1350,7 +1504,7 @@ pub(crate) fn assemble_slice_raw_from_extents<R: ExtentRead>(
 fn assemble_slice_into_wire_slab<R: ExtentRead>(
   reader: &R,
   (seal, durable_end): (&[u8; slates_store::log::SEAL_BYTES], u64),
-  extents: &[VerifiedExtent],
+  extents: &[SourceExtent],
   entries: &[PlannedPartialEntry],
   spec: &PartialSliceWireSpec,
   is_cancelled: &impl Fn() -> bool,
@@ -1450,7 +1604,7 @@ struct AssembledSliceWire {
 struct PartialSliceTask {
   wave_pos: usize,
   entries: Vec<PlannedPartialEntry>,
-  extents: Vec<VerifiedExtent>,
+  extents: Vec<SourceExtent>,
   spec: PartialSliceWireSpec,
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
@@ -1597,7 +1751,7 @@ fn split_delta_verify_batches(
 fn verify_delta_chunk_from_extents<R: ExtentRead>(
   reader: &R,
   (seal, durable_end): (&[u8; slates_store::log::SEAL_BYTES], u64),
-  extents: &[VerifiedExtent],
+  extents: &[SourceExtent],
   deltas: &[PlannedPartialEntry],
   format: ObjectFormat,
   is_cancelled: &impl Fn() -> bool,
@@ -1622,7 +1776,7 @@ fn verify_delta_chunk_from_extents<R: ExtentRead>(
 /// Field drop order is load-bearing: `parked_reader` drops before `cancel` decrements `in_flight`.
 struct DeltaVerifyTask {
   deltas: Vec<PlannedPartialEntry>,
-  extents: Vec<VerifiedExtent>,
+  extents: Vec<SourceExtent>,
   format: ObjectFormat,
   seal: [u8; slates_store::log::SEAL_BYTES],
   durable_end: u64,
@@ -1721,11 +1875,58 @@ async fn plan_partial_wave_spans(
   }
 }
 
+/// One landed pack as the store keeps it, with its place in the source space.
+#[derive(Clone, Copy, Debug)]
+struct StoredPack {
+  base: u64,
+  identity: Identity,
+}
+
+/// The places one read plan asks of the store, each with its pack's base.
+#[derive(Default)]
+struct SourcePlaces {
+  places: Vec<Place>,
+  bases: Vec<u64>,
+  total_bytes: u64,
+}
+
+impl SourcePlaces {
+  /// Asks for `[start, end)` of the source space, which lies in one pack; `None` where no pack
+  /// holds it or the places pass [`MAX_PLAN_SEGMENT_BYTES`] (`< u32::MAX`).
+  fn ask(&mut self, packs: &[StoredPack], (start, end): (u64, u64)) -> Option<()> {
+    let after = packs.partition_point(|pack| pack.base <= start);
+    let pack = packs.get(after.checked_sub(1)?)?;
+    let len = end.checked_sub(start)?;
+    self.total_bytes = self
+      .total_bytes
+      .checked_add(len)
+      .filter(|total| *total <= MAX_PLAN_SEGMENT_BYTES)?;
+    self.places.push(Place {
+      payload: pack.identity,
+      offset: start.checked_sub(pack.base)?,
+      len,
+    });
+    self.bases.push(pack.base);
+    Some(())
+  }
+}
+
+/// The extents planned for places whose packs begin at `bases`, each put in the source space;
+/// `None` for an extent that serves no place.
+fn source_extents(extents: Vec<VerifiedExtent>, bases: &[u64]) -> Option<Vec<SourceExtent>> {
+  extents
+    .into_iter()
+    .map(|extent| {
+      let base = *bases.get(extent.copies.first()?.span_index)?;
+      Some(SourceExtent { base, extent })
+    })
+    .collect()
+}
+
 /// Coalesced source-pack `Place` batch and per-slice `[start, end)` ranges for one parallel wave.
 struct WavePlaces {
   per_slice_ranges: Vec<Vec<(u64, u64)>>,
-  places: Vec<Place>,
-  total_bytes: u64,
+  asked: SourcePlaces,
 }
 
 /// Builds the coalesced `Place` vector and per-slice source ranges for one wave of slices,
@@ -1733,34 +1934,23 @@ struct WavePlaces {
 fn build_wave_places(
   plan: &PartialPackPlan,
   wave_slices: &[PartialSliceSpan],
-  identity: Identity,
+  packs: &[StoredPack],
   max_extent_bytes: usize,
 ) -> Option<WavePlaces> {
   let max_range = to_u64(max_extent_bytes);
   let mut per_slice_ranges = Vec::with_capacity(wave_slices.len());
-  let mut places = Vec::new();
-  let mut total_bytes = 0_u64;
+  let mut asked = SourcePlaces::default();
   for span in wave_slices {
     let entries = plan.entries.get(span.entry_start..span.entry_end)?;
     let ranges = merge_slice_src_ranges(entries, max_range);
-    for &(start, end) in &ranges {
-      let len = end.checked_sub(start)?;
-      total_bytes = total_bytes.checked_add(len)?;
-      if total_bytes > MAX_PLAN_SEGMENT_BYTES {
-        return None;
-      }
-      places.push(Place {
-        payload: identity,
-        offset: start,
-        len,
-      });
+    for &range in &ranges {
+      asked.ask(packs, range)?;
     }
     per_slice_ranges.push(ranges);
   }
   Some(WavePlaces {
     per_slice_ranges,
-    places,
-    total_bytes,
+    asked,
   })
 }
 
@@ -1769,7 +1959,7 @@ fn build_wave_places(
 fn measure_partial_wave_budget(
   plan: &PartialPackPlan,
   wave_slices: &[PartialSliceSpan],
-  per_slice_extents: &[Vec<VerifiedExtent>],
+  per_slice_extents: &[Vec<SourceExtent>],
   (pending_head_len, band_packet_cap): (usize, Option<core::num::NonZeroUsize>),
 ) -> Result<(u64, Vec<u64>), DirectStepError> {
   let mut total_peak = 0_u64;
@@ -1793,7 +1983,8 @@ fn measure_partial_wave_budget(
     let extents = per_slice_extents
       .get(wave_pos)
       .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
-    let scratch = measure_slice_scratch_bytes(entries, extents);
+    let scratch = measure_slice_scratch_bytes(entries, extents)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
     let slice_peak = wire_bytes
       .checked_add(scratch)
       .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
@@ -1824,34 +2015,23 @@ fn collect_unverified_remaining_deltas(
   out
 }
 
-/// Builds `Place` list and total byte length for one delta-header verification batch.
+/// Builds the places of one delta-header verification batch.
 fn build_delta_verify_places(
   deltas: &[PlannedPartialEntry],
-  identity: Identity,
+  packs: &[StoredPack],
   format: ObjectFormat,
-) -> Option<(Vec<Place>, u64)> {
-  let ranges = merge_delta_header_ranges(deltas, format);
-  let mut places = Vec::with_capacity(ranges.len());
-  let mut total_bytes = 0_u64;
-  for (start, end) in ranges {
-    let len = end.checked_sub(start)?;
-    total_bytes = total_bytes.checked_add(len)?;
-    if total_bytes > MAX_PLAN_SEGMENT_BYTES {
-      return None;
-    }
-    places.push(Place {
-      payload: identity,
-      offset: start,
-      len,
-    });
+) -> Option<SourcePlaces> {
+  let mut asked = SourcePlaces::default();
+  for range in merge_delta_header_ranges(deltas, format) {
+    asked.ask(packs, range)?;
   }
-  Some((places, total_bytes))
+  Some(asked)
 }
 
 /// One balanced worker chunk of unverified delta entries paired with its clipped verified extents.
 struct DeltaVerifyChunk {
   deltas: Vec<PlannedPartialEntry>,
-  extents: Vec<VerifiedExtent>,
+  extents: Vec<SourceExtent>,
 }
 
 /// Partitioned worker chunks and pre-charged scratch byte ceiling for one delta-verify batch.
@@ -1864,7 +2044,7 @@ struct DeltaVerifyBatchPlan {
 /// and computing total worst-case scratch bytes.
 fn partition_delta_verify_chunks(
   deltas: &[PlannedPartialEntry],
-  wave_extents: &[VerifiedExtent],
+  wave_extents: &[SourceExtent],
   task_count: usize,
   format: ObjectFormat,
 ) -> Option<DeltaVerifyBatchPlan> {
@@ -1875,7 +2055,11 @@ fn partition_delta_verify_chunks(
   for slice in deltas.chunks(per_task) {
     let ranges = merge_delta_header_ranges(slice, format);
     let clipped = clip_extents_for_ranges(wave_extents, &ranges)?;
-    let max_ext = clipped.iter().map(|ext| ext.read_len).max().unwrap_or(0);
+    let max_ext = clipped
+      .iter()
+      .map(|source| source.extent.read_len)
+      .max()
+      .unwrap_or(0);
     let scratch = to_u64(max_ext).saturating_add(max_hdr);
     total_scratch = total_scratch.checked_add(scratch)?;
     chunks.push(DeltaVerifyChunk {
@@ -1897,7 +2081,8 @@ fn partition_delta_verify_chunks(
 pub(crate) struct PartialPackParallel {
   disk: StoreHandle,
   table_key: PackTableKey,
-  identity: Identity,
+  /// The repository's packs, by base.
+  packs: Vec<StoredPack>,
   format: ObjectFormat,
   whole_repo_filtered: bool,
   band_packet_cap: Option<core::num::NonZeroUsize>,
@@ -1981,15 +2166,23 @@ impl PartialPackParallel {
     &mut self,
     deltas: &[PlannedPartialEntry],
   ) -> Result<(), DirectStepError> {
-    let (places, total_bytes) = build_delta_verify_places(deltas, self.identity, self.format)
+    let asked = build_delta_verify_places(deltas, &self.packs, self.format)
       .ok_or(DirectStepError::FallbackPreEmit)?;
-    let verified_plan =
-      plan_partial_wave_spans(&self.disk, places, total_bytes, PIECE_BYTES, false).await?;
+    let verified_plan = plan_partial_wave_spans(
+      &self.disk,
+      asked.places,
+      asked.total_bytes,
+      PIECE_BYTES,
+      false,
+    )
+    .await?;
     if verified_plan.extents.is_empty() || !verified_plan.inline.is_empty() {
       return Err(DirectStepError::FallbackPreEmit);
     }
+    let extents = source_extents(verified_plan.extents, &asked.bases)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
     let workers = crate::bulk_pool::worker_count().max(1);
-    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
     let per_worker_est = to_u64(PIECE_BYTES)
       .saturating_add(to_u64(entry::longest_header(self.format)))
       .saturating_mul(to_u64(crate::bulk_pool::INBOX_SLOTS))
@@ -2001,9 +2194,8 @@ impl PartialPackParallel {
     let fd_ceiling = direct_fd_ceiling(crate::bulk_pool::worker_count());
     let mut permits = FdPermitBatch::try_acquire_up_to(desired_tasks.saturating_sub(1), fd_ceiling);
     let task_count = permits.count().saturating_add(1).min(desired_tasks).max(1);
-    let batch_plan =
-      partition_delta_verify_chunks(deltas, &verified_plan.extents, task_count, self.format)
-        .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
+    let batch_plan = partition_delta_verify_chunks(deltas, &extents, task_count, self.format)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
     let verify_budget = acquire_direct_budget(batch_plan.total_scratch, false).await?;
     let base_reader = self
       .take_or_adopt_reader(verified_plan.reader, crate::bulk_pool::worker_count())
@@ -2150,7 +2342,7 @@ impl PartialPackParallel {
   /// [`MAX_PLAN_SEGMENT_BYTES`] (`< u32::MAX`) source-extent bytes for the next wave.
   fn pop_wave_slices(&mut self) -> Vec<PartialSliceSpan> {
     let workers = crate::bulk_pool::worker_count().max(1);
-    let admittable = crate::state::with_state(|state| state.store.budget.admittable()).unwrap_or(0);
+    let admittable = crate::state::with_state(|state| state.store.admittable()).unwrap_or(0);
     let budget_cap = super::derived_wave_budget_cap(admittable).get();
     let mut wave = Vec::with_capacity(workers.min(self.remaining_slices.len()));
     let mut approx_peak = to_u64(self.pending_head.len());
@@ -2199,17 +2391,15 @@ impl PartialPackParallel {
         self.remaining_slices.push_front(span);
       }
     }
-    let wave_places = build_wave_places(
-      &self.plan,
-      &wave_slices,
-      self.identity,
-      self.max_extent_bytes,
-    )
-    .ok_or_else(|| self.fallback_or_unavailable())?;
+    let WavePlaces {
+      per_slice_ranges,
+      asked,
+    } = build_wave_places(&self.plan, &wave_slices, &self.packs, self.max_extent_bytes)
+      .ok_or_else(|| self.fallback_or_unavailable())?;
     let verified_plan = plan_partial_wave_spans(
       &self.disk,
-      wave_places.places,
-      wave_places.total_bytes,
+      asked.places,
+      asked.total_bytes,
       self.max_extent_bytes,
       self.emitted_any,
     )
@@ -2221,7 +2411,7 @@ impl PartialPackParallel {
     self
       .execute_disk_wave(
         wave_slices,
-        &wave_places.per_slice_ranges,
+        (&per_slice_ranges, &asked.bases),
         verified_plan,
         &mut permits,
       )
@@ -2242,13 +2432,15 @@ impl PartialPackParallel {
   async fn execute_disk_wave(
     &mut self,
     wave_slices: Vec<PartialSliceSpan>,
-    per_slice_ranges: &[Vec<(u64, u64)>],
+    (per_slice_ranges, bases): (&[Vec<(u64, u64)>], &[u64]),
     verified_plan: VerifiedReadPlan,
     permits: &mut FdPermitBatch,
   ) -> Result<(), DirectStepError> {
+    let extents = source_extents(verified_plan.extents, bases)
+      .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
     let mut per_slice_extents = Vec::with_capacity(wave_slices.len());
     for ranges in per_slice_ranges {
-      let clipped = clip_extents_for_ranges(&verified_plan.extents, ranges)
+      let clipped = clip_extents_for_ranges(&extents, ranges)
         .ok_or(DirectStepError::Terminal(DirectPackSlabError::Corrupt))?;
       per_slice_extents.push(clipped);
     }
@@ -2304,7 +2496,7 @@ impl PartialPackParallel {
   fn build_partial_tasks(
     &mut self,
     wave_slices: &[PartialSliceSpan],
-    per_slice_extents: Vec<Vec<VerifiedExtent>>,
+    per_slice_extents: Vec<Vec<SourceExtent>>,
     (seal, durable_end): ([u8; slates_store::log::SEAL_BYTES], u64),
     base_reader: ParkedReader,
     (permits, mut cancel_guards): (&mut FdPermitBatch, Vec<HelperCancelGuard>),
@@ -2562,7 +2754,7 @@ fn acquire_plan_budget_preserving(keep: PackTableKey, bytes: u64) -> Option<Shar
   if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
     return Some(guard);
   }
-  if evict_for_pressure_except(keep, bytes) > 0 {
+  if evict_for_pressure(Some(keep), bytes) > 0 {
     return ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes).ok();
   }
   None
@@ -2601,45 +2793,104 @@ fn measure_plan_heap_bytes(
   u64::try_from(entries_bytes.checked_add(slices_bytes)?).ok()
 }
 
-/// Cooperatively resolves or lazily builds the cached [`PackOrderTable`] across A-783 slices and
-/// computes [`PartialPackPlan`] without cloning the cached table or holding the shard across
-/// quanta.
+/// A clone planned from its repository's table: what [`PartialPackParallel`] streams.
+pub(crate) struct PlannedFromTable {
+  key: PackTableKey,
+  /// The packs of the source space the plan's offsets count in, by base.
+  packs: Vec<SourcePack>,
+  plan: PartialPackPlan,
+  budget: ShardBudgetGuard,
+  charged: u64,
+}
+
+/// The most bytes planning `kept` of `table_entries` entries holds at once: each kept entry's copy,
+/// its base's place, its header's reference length, its output offset and length and its planned
+/// form, and the lookup's word an entry.
+fn planning_bytes(kept: usize, table_entries: usize) -> Option<u64> {
+  let word = core::mem::size_of::<u32>();
+  let a_kept_entry = core::mem::size_of::<PackEntryMeta>()
+    .checked_add(core::mem::size_of::<PlannedPartialEntry>())?
+    .checked_add(core::mem::size_of::<u64>())?
+    .checked_add(word.checked_mul(2)?)?
+    .checked_add(core::mem::size_of::<u8>())?;
+  let lookup = table_entries.checked_mul(word)?;
+  u64::try_from(kept.checked_mul(a_kept_entry)?.checked_add(lookup)?).ok()
+}
+
+/// Brings `key`'s resident [`PackOrderTable`] up to the repository's last position, reading only
+/// the rows it lacks, in A-783 slices.
+async fn bring_table_up<F>(
+  key: PackTableKey,
+  packed: &PackedRepository,
+  pace: &mut ShardTurnPace,
+  mut lend_repo: F,
+) -> Result<(), PartialRefused>
+where
+  F: FnMut(&mut dyn FnMut(&slates_git::store::Repository, &slates_vcs::ContentStore)),
+{
+  if with_cached_table_uncounted(key, |table| table.agrees_with(packed)) == Some(false) {
+    forget_table(key);
+  }
+  let resident = with_cached_table_uncounted(key, |t| (t.objects(), t.has_ref_delta()));
+  if let Some((objects, has_ref_delta)) = resident {
+    record_table_hit();
+    if has_ref_delta {
+      return Err(PartialRefused::UnfitDelta);
+    }
+    if objects >= packed.objects {
+      return Ok(());
+    }
+  }
+  let reserved = reserve_build(key, packed).ok_or(PartialRefused::TableRoom)?;
+  let built = reserved
+    .populate(packed.format, pace, &mut lend_repo)
+    .await
+    .ok_or(PartialRefused::TableRows)?;
+  grow_table(built).ok_or(PartialRefused::TableMoved)
+}
+
+/// Cooperatively brings the cached [`PackOrderTable`] up to the repository and computes
+/// [`PartialPackPlan`] across A-783 slices without cloning the cached table or holding the shard
+/// across quanta.
 pub(crate) async fn plan_partial_pack_from_table<F>(
   repository: RepositoryId,
   seed: &PartialPackSeed,
   lend_repo: F,
-) -> Option<(PackTableKey, PartialPackPlan, ShardBudgetGuard, u64)>
+) -> Result<PlannedFromTable, PartialRefused>
 where
   F: FnMut(&mut dyn FnMut(&slates_git::store::Repository, &slates_vcs::ContentStore)),
 {
-  let owner = crate::state::current_owner()?;
-  let key = PackTableKey {
-    owner,
-    repository,
-    pack: seed.pack_id,
-    pack_len: seed.pack_len,
-    entry_count: seed.entry_count,
-  };
+  let owner = crate::state::current_owner().ok_or(PartialRefused::TableMoved)?;
+  let key = PackTableKey { owner, repository };
   let mut pace = ShardTurnPace::start();
-  let was_cached = with_cached_table_uncounted(key, |t| !t.has_ref_delta());
-  if let Some(usable) = was_cached {
-    record_table_hit();
-    if !usable {
-      return None;
-    }
-  } else {
-    let reserved = super::pack_table::try_reserve_for_build(key)?;
-    let built = reserved
-      .populate_cooperative(seed.format, &mut pace, lend_repo)
-      .await?;
-    insert_or_keep(built)?;
+  bring_table_up(key, &seed.packed, &mut pace, lend_repo).await?;
+  let (packs, entries, has_ref_delta) = with_cached_table_uncounted(key, |table| {
+    let packs: Vec<SourcePack> = table
+      .segments()
+      .iter()
+      .map(super::pack_table::PackSegment::source)
+      .collect();
+    (packs, table.entry_count(), table.has_ref_delta())
+  })
+  .ok_or(PartialRefused::TableMoved)?;
+  if has_ref_delta {
+    return Err(PartialRefused::UnfitDelta);
   }
-  let target_count = usize::try_from(seed.wanted.len()).ok()?;
-  let est_bytes =
-    u64::try_from(target_count.checked_mul(core::mem::size_of::<PlannedPartialEntry>())?).ok()?;
-  let plan_budget = acquire_plan_budget_preserving(key, est_bytes)?;
-  let plan = filter_and_plan_cached_cooperative(key, &seed.wanted, seed.format, &mut pace).await?;
-  Some((key, plan, plan_budget, est_bytes))
+  let charged = usize::try_from(seed.wanted.len())
+    .ok()
+    .and_then(|kept| planning_bytes(kept, entries))
+    .ok_or(PartialRefused::PlanRoom)?;
+  let budget = acquire_plan_budget_preserving(key, charged).ok_or(PartialRefused::PlanRoom)?;
+  let plan = filter_and_plan_cached_cooperative(key, &seed.wanted, seed.packed.format, &mut pace)
+    .await
+    .ok_or(PartialRefused::OpenChain)?;
+  Ok(PlannedFromTable {
+    key,
+    packs,
+    plan,
+    budget,
+    charged,
+  })
 }
 
 /// Attempts to build and verify Wave 1 (and all unverified Wave 2+ delta headers) of
@@ -2656,67 +2907,91 @@ where
   F: FnMut(&mut dyn FnMut(&slates_git::store::Repository, &slates_vcs::ContentStore)),
 {
   reclaim_settled_cancellations();
-  let Some((disk, identity)) = crate::state::with_state(|state| {
+  let planned = match plan_partial_pack_from_table(repository, seed, lend_repo).await {
+    Ok(planned) => planned,
+    Err(refused) => return Ok(leave_to_loose(refused)),
+  };
+  let Some(mut stream) = stream_of(planned, seed, wire_spec) else {
+    return Ok(leave_to_loose(PartialRefused::PlanRoom));
+  };
+  match stream.prepare_first_wave().await {
+    Ok(()) => Ok(Some(stream)),
+    Err(DirectStepError::FallbackPreEmit) => Ok(leave_to_loose(PartialRefused::FirstWave)),
+    Err(DirectStepError::Terminal(err)) => Err(err),
+  }
+}
+
+/// Counts why a clone is left to the serial stream, which then sends it.
+fn leave_to_loose(refused: PartialRefused) -> Option<Box<PartialPackParallel>> {
+  let _ = crate::state::with_state_counted(|state| state.count(refused.counter(), 1));
+  None
+}
+
+/// The stream of a planned clone, its plan's charge settled to what it holds: `None` where the
+/// shard keeps no landed packs or cannot hold the plan.
+fn stream_of(
+  planned: PlannedFromTable,
+  seed: &PartialPackSeed,
+  (head, band_packet_cap): (&[u8], Option<core::num::NonZeroUsize>),
+) -> Option<Box<PartialPackParallel>> {
+  let PlannedFromTable {
+    key,
+    packs,
+    mut plan,
+    budget,
+    charged,
+  } = planned;
+  let (disk, packs) = crate::state::with_state(|state| {
     let disk = state.vcs_disk.clone()?;
     let content = state.vcs_stores.content()?;
-    let identity = content.object_identity(&seed.pack_id);
-    Some((disk, identity.0))
+    let packs: Vec<StoredPack> = packs
+      .iter()
+      .map(|source| StoredPack {
+        base: source.base,
+        identity: content.object_identity(&source.pack).0,
+      })
+      .collect();
+    Some((disk, packs))
   })
-  .flatten() else {
-    return Ok(None);
-  };
-  let Some((table_key, mut plan, plan_budget, charged)) =
-    plan_partial_pack_from_table(repository, seed, lend_repo).await
-  else {
-    return Ok(None);
-  };
+  .flatten()?;
   let workers = crate::bulk_pool::worker_count();
   let slice_target = derived_partial_slice_bytes(plan.output_pack_len, workers).get();
   let mut slices = partition_partial_slices(&plan, slice_target);
   if slices.is_empty() {
-    return Ok(None);
+    return None;
   }
   plan.entries.shrink_to_fit();
   slices.shrink_to_fit();
   let remaining_slices: VecDeque<PartialSliceSpan> = slices.into();
-  let Some(actual_plan_bytes) = measure_plan_heap_bytes(&plan, &remaining_slices) else {
-    return Ok(None);
-  };
-  let Some(plan_budget) = reconcile_plan_budget(table_key, plan_budget, charged, actual_plan_bytes)
-  else {
-    return Ok(None);
-  };
+  let held = measure_plan_heap_bytes(&plan, &remaining_slices)?;
+  let plan_budget = reconcile_plan_budget(key, budget, charged, held)?;
   let max_extent_bytes =
     crate::vcs_store::parallel_read::derived_extent_bytes(plan.output_pack_len, workers, None)
       .map(|d| d.get())
       .unwrap_or(PIECE_BYTES);
-  let (head, band_packet_cap) = wire_spec;
-  let mut stream = Box::new(PartialPackParallel {
+  Some(Box::new(PartialPackParallel {
     disk,
-    table_key,
-    identity,
-    format: seed.format,
+    table_key: key,
+    packs,
+    format: seed.packed.format,
     whole_repo_filtered: seed.whole_repo_filtered,
     band_packet_cap,
     pending_head: head.to_vec(),
     max_extent_bytes,
     plan,
     remaining_slices,
-    hasher: Some(Hasher::pack_checksum(seed.format)),
+    hasher: Some(Hasher::pack_checksum(seed.packed.format)),
     reader: None,
     ready_slabs: VecDeque::new(),
     plan_budget,
     emitted_any: false,
-  });
-  match stream.prepare_first_wave().await {
-    Ok(()) => Ok(Some(stream)),
-    Err(DirectStepError::FallbackPreEmit) => Ok(None),
-    Err(DirectStepError::Terminal(err)) => Err(err),
-  }
+  }))
 }
 
 #[cfg(test)]
 mod tests {
+  use std::collections::BTreeSet;
+
   use super::*;
   use crate::vcs_http::Exchange as HttpExchange;
   use crate::vcs_http::git::upload::StoreLender;
@@ -2725,6 +3000,7 @@ mod tests {
   use slates_git::http::{Service, Version};
   use slates_git::object_name::{Kind, ObjectId, name_of};
   use slates_git::pktline::{self, Packet};
+  use slates_git::receive::Outcome;
 
   /// Uncompressed stored zlib stream (RFC 1950) for deterministic test pack generation.
   fn test_zlib_stored(bytes: &[u8]) -> Vec<u8> {
@@ -2824,23 +3100,26 @@ mod tests {
   /// Builds a valid single-piece `VerifiedExtent` covering `pack` (`<= PIECE_BYTES`) at
   /// `payload_offset = SEAL_PREAMBLE_BYTES` (multi-block `ExtentAuth::KeyedBlocks` is exercised
   /// by the live daemon test).
-  fn make_verified_extents(pack: &[u8]) -> Vec<VerifiedExtent> {
+  fn make_verified_extents(pack: &[u8]) -> Vec<SourceExtent> {
     assert!(pack.len() <= PIECE_BYTES);
     let base_off = to_u64(slates_store::log::SEAL_PREAMBLE_BYTES);
     let payload_len = to_u64(pack.len());
     let id = *blake3::hash(pack).as_bytes();
-    vec![VerifiedExtent {
-      payload_offset: base_off,
-      payload_len,
-      log_offset: base_off,
-      read_len: pack.len(),
-      auth: ExtentAuth::SinglePiece { identity: id },
-      copies: vec![ExtentCopy {
-        span_index: 0,
-        extent_offset: 0,
-        flat_offset: 0,
-        len: pack.len(),
-      }],
+    vec![SourceExtent {
+      base: 0,
+      extent: VerifiedExtent {
+        payload_offset: base_off,
+        payload_len,
+        log_offset: base_off,
+        read_len: pack.len(),
+        auth: ExtentAuth::SinglePiece { identity: id },
+        copies: vec![ExtentCopy {
+          span_index: 0,
+          extent_offset: 0,
+          flat_offset: 0,
+          len: pack.len(),
+        }],
+      },
     }]
   }
 
@@ -2922,6 +3201,7 @@ mod tests {
         base_position,
         kind: kind.pack_number(),
         delta_verified: base_position == NO_BASE_POSITION,
+        thin: false,
         crc32,
       });
     }
@@ -3182,6 +3462,11 @@ mod tests {
 
   /// Builds a protocol v2 `fetch` request with `filter blob:none` and optional `ofs-delta`.
   fn v2_filtered_fetch_req(want: ObjectId, ofs_delta: bool) -> Vec<u8> {
+    v2_fetch_req(want, ofs_delta, Some("blob:none"))
+  }
+
+  /// Builds a protocol v2 `fetch` request with optional `ofs-delta` and an optional filter.
+  fn v2_fetch_req(want: ObjectId, ofs_delta: bool, filter: Option<&str>) -> Vec<u8> {
     let mut req = Vec::new();
     pktline::write(Packet::Data(b"command=fetch\n"), &mut req).unwrap();
     pktline::write(Packet::Data(b"agent=git/2.50.1\n"), &mut req).unwrap();
@@ -3190,7 +3475,10 @@ mod tests {
     if ofs_delta {
       pktline::write(Packet::Data(b"ofs-delta\n"), &mut req).unwrap();
     }
-    pktline::write(Packet::Data(b"filter blob:none\n"), &mut req).unwrap();
+    if let Some(filter) = filter {
+      let line = format!("filter {filter}\n");
+      pktline::write(Packet::Data(line.as_bytes()), &mut req).unwrap();
+    }
     pktline::write(Packet::Data(format!("want {want}\n").as_bytes()), &mut req).unwrap();
     pktline::write(Packet::Data(b"done\n"), &mut req).unwrap();
     pktline::write(Packet::Flush, &mut req).unwrap();
@@ -3628,14 +3916,31 @@ mod tests {
   ) {
     let (store, daemon) = crate::test_store::audit_daemon_stored();
     let repository = crate::git_push::tests::git_repository_on(&daemon, name);
+    push_main(&daemon, repository, (None, tip), pack);
+    (store, daemon, repository)
+  }
+
+  /// Pushes `pack`, moving `refs/heads/main` from its first commit to its second.
+  fn push_main(
+    daemon: &crate::Daemon,
+    repository: slates_db::catalog::RepositoryId,
+    (from, to): (Option<ObjectId>, ObjectId),
+    pack: &[u8],
+  ) {
+    let from = from.map_or_else(|| "0".repeat(40), |id| id.to_string());
     let mut request = Vec::new();
-    let zero = "0".repeat(40);
-    let line = format!("{zero} {tip} refs/heads/main\0report-status ofs-delta\n");
+    let line = format!("{from} {to} refs/heads/main\0report-status ofs-delta\n");
     pktline::write(Packet::Data(line.as_bytes()), &mut request).unwrap();
     pktline::write(Packet::Flush, &mut request).unwrap();
     request.extend_from_slice(pack);
-    let _ = crate::git_push::tests::pushed_on(&daemon, repository, &request);
-    (store, daemon, repository)
+    let received = crate::git_push::tests::pushed_on(daemon, repository, &request);
+    let moved = |outcome: &Outcome| matches!(outcome, Outcome::Ok(_));
+    assert!(
+      !received.outcomes.is_empty() && received.outcomes.iter().all(moved),
+      "the push landed: {:?} {:?}",
+      received.unpacked,
+      received.outcomes
+    );
   }
 
   /// Outcome of one live `UploadServices` + `HttpExchange::reply_into` filtered clone.
@@ -3647,6 +3952,8 @@ mod tests {
     slices: u64,
     table_hits: u64,
     unpacked_objects: Option<usize>,
+    /// The names of the objects the pack unpacked to.
+    ids: BTreeSet<ObjectId>,
   }
 
   /// Drains `HttpExchange::reply_into` into `wire`, returning `true` if the stream finished cleanly.
@@ -3708,7 +4015,7 @@ mod tests {
     };
     drop(ex);
     let complete = ok && fixed_len.is_none_or(|len| len == to_u64(wire.len()));
-    let unpacked_objects = complete.then(|| {
+    let ids: Option<BTreeSet<ObjectId>> = complete.then(|| {
       let pack = extract_pack_from_v2_wire(&wire);
       slates_git::unpack::read_whole(
         &pack,
@@ -3716,8 +4023,8 @@ mod tests {
         &slates_git::unpack::NoIndex,
         &mut Admission::new(u64::MAX),
       )
-      .map(|u| u.objects.len())
-      .unwrap_or(0)
+      .map(|unpacked| unpacked.objects.iter().map(|object| object.id).collect())
+      .unwrap_or_default()
     });
     CloneRun {
       fixed_len,
@@ -3725,36 +4032,33 @@ mod tests {
       ok,
       slices: get_cnt(PARTIAL_PARALLEL_SLICES) - slices_before,
       table_hits: get_cnt(pack_table::PACK_ORDER_TABLE_HITS) - hits_before,
-      unpacked_objects,
+      unpacked_objects: ids.as_ref().map(BTreeSet::len),
+      ids: ids.unwrap_or_default(),
     }
+  }
+
+  /// The packs `repository`'s objects lie in.
+  fn landed_packs(repository: slates_db::catalog::RepositoryId) -> PackedRepository {
+    ShardStores
+      .lend_objects(repository, |served, _| packed_repository(served.repository))
+      .flatten()
+      .expect("every object lies in a landed pack")
   }
 
   /// Verifies live `plan_budget` charge and 0-byte leak on stream drop for `repository`.
   async fn verify_plan_budget_live_and_release(
     repository: slates_db::catalog::RepositoryId,
   ) -> (bool, u64) {
-    let info = ShardStores
-      .lend_objects(repository, |served, _| {
-        slates_git::store::single_pack_partial_info(served.repository)
-      })
-      .flatten()
-      .expect("single pack");
-    let mut wanted = Positions::new();
-    for pos in 0..info.entry_count.saturating_sub(1) {
-      wanted.insert(pos);
-    }
+    let packed = landed_packs(repository);
+    let wanted = Positions::span(0, packed.objects - 1);
     let seed = PartialPackSeed {
-      pack_id: info.pack_id,
-      pack_len: info.pack_len,
-      entry_count: info.entry_count,
-      format: info.format,
+      packed,
       wanted,
       whole_repo_filtered: true,
     };
     let unreserved = || {
       crate::state::with_state(|s| {
         s.store
-          .budget
           .admittable()
           .saturating_add(s.store.budget.retained())
       })
@@ -3847,7 +4151,7 @@ mod tests {
       move || async move {
         let _ = pack_table::evict_all();
         let pinned = crate::state::with_state(|s| {
-          let take = s.store.budget.admittable().saturating_sub(keep_budget);
+          let take = s.store.admittable().saturating_sub(keep_budget);
           s.store.grow(take).expect("pin");
           take
         })
@@ -3960,13 +4264,13 @@ mod tests {
 
   /// Independent quadratic brute-force reference oracle for [`clip_extents_for_ranges`].
   fn brute_force_clip_extents(
-    wave_extents: &[VerifiedExtent],
+    wave_extents: &[SourceExtent],
     ranges: &[(u64, u64)],
-  ) -> Vec<VerifiedExtent> {
-    let mut out: Vec<VerifiedExtent> = Vec::new();
+  ) -> Vec<SourceExtent> {
+    let mut out: Vec<SourceExtent> = Vec::new();
     for &(req_start, req_end) in ranges {
       for extent in wave_extents {
-        let Some(clipped) = clip_verified_extent(extent, req_start, req_end) else {
+        let Some(clipped) = clip_source_extent(extent, req_start, req_end) else {
           continue;
         };
         push_deduped_clipped(&mut out, clipped).unwrap();
@@ -3977,25 +4281,28 @@ mod tests {
 
   /// Builds synthetic `KeyedBlocks` extents covering `blocks` consecutive blocks starting at
   /// `first_block`.
-  fn synthetic_keyed_extent(first_block: u64, blocks: usize) -> VerifiedExtent {
+  fn synthetic_keyed_extent(first_block: u64, blocks: usize) -> SourceExtent {
     let piece = PIECE_BYTES;
-    VerifiedExtent {
-      payload_offset: 0,
-      payload_len: u64::MAX / 2,
-      log_offset: first_block * to_u64(piece),
-      read_len: blocks * piece,
-      auth: ExtentAuth::KeyedBlocks {
-        first_block,
-        digests: (0..blocks)
-          .map(|i| [u8::try_from(i & 0xff).unwrap(); 32])
-          .collect(),
+    SourceExtent {
+      base: 0,
+      extent: VerifiedExtent {
+        payload_offset: 0,
+        payload_len: u64::MAX / 2,
+        log_offset: first_block * to_u64(piece),
+        read_len: blocks * piece,
+        auth: ExtentAuth::KeyedBlocks {
+          first_block,
+          digests: (0..blocks)
+            .map(|i| [u8::try_from(i & 0xff).unwrap(); 32])
+            .collect(),
+        },
+        copies: vec![ExtentCopy {
+          span_index: 0,
+          extent_offset: 0,
+          flat_offset: 0,
+          len: blocks * piece,
+        }],
       },
-      copies: vec![ExtentCopy {
-        span_index: 0,
-        extent_offset: 0,
-        flat_offset: 0,
-        len: blocks * piece,
-      }],
     }
   }
 
@@ -4019,7 +4326,7 @@ mod tests {
     let expected_tricky = brute_force_clip_extents(&tricky_extents, &tricky_ranges);
     assert_eq!(got_tricky.len(), expected_tricky.len());
     for (g, e) in got_tricky.iter().zip(expected_tricky.iter()) {
-      assert_eq!((g.log_offset, g.read_len), (e.log_offset, e.read_len));
+      assert_eq!(g.span(), e.span());
     }
 
     let single = make_verified_extents(b"small pack payload for single piece clip");
@@ -4039,7 +4346,7 @@ mod tests {
     let piece = to_u64(PIECE_BYTES);
     /// Shape: 8,000 disjoint ranges matching R1's quadratic regression repro.
     const RANGE_COUNT: usize = 8_000;
-    let extents: Vec<VerifiedExtent> = (0..RANGE_COUNT)
+    let extents: Vec<SourceExtent> = (0..RANGE_COUNT)
       .map(|idx| synthetic_keyed_extent(to_u64(idx * 3), 1))
       .collect();
     let ranges: Vec<(u64, u64)> = (0..RANGE_COUNT)
@@ -4056,13 +4363,13 @@ mod tests {
       extents.len() + ranges.len()
     );
     for (idx, ext) in clipped.iter().enumerate() {
-      assert_eq!(ext.log_offset, to_u64(idx * 3) * piece);
-      assert_eq!(ext.read_len, PIECE_BYTES);
+      assert_eq!(ext.extent.log_offset, to_u64(idx * 3) * piece);
+      assert_eq!(ext.extent.read_len, PIECE_BYTES);
     }
   }
 
   /// Builds synthetic interleaved `(Tree 300 B, Blob 30 KiB)` pack metadata spanning `> 5 GiB`.
-  fn build_interleaved_over_4gib_metas(pairs: usize) -> (Vec<PackEntryMeta>, Positions, u64) {
+  fn build_interleaved_over_4gib_metas(pairs: usize) -> (Vec<PackEntryMeta>, Positions) {
     let mut at = PACK_HEADER_LEN;
     let mut metas = Vec::with_capacity(pairs * 2);
     let mut wanted = Positions::new();
@@ -4080,12 +4387,13 @@ mod tests {
           base_position: NO_BASE_POSITION,
           kind: kind.pack_number(),
           delta_verified: true,
+          thin: false,
           crc32: 0,
         });
         at += u64::from(len);
       }
     }
-    (metas, wanted, at)
+    (metas, wanted)
   }
 
   /// Verifies pre-emit `StoreError::Sizing` maps to `FallbackPreEmit` while post-emit remains
@@ -4132,7 +4440,7 @@ mod tests {
   /// `plan_partial_wave_spans` maps any pre-emit `StoreError::Sizing` to `FallbackPreEmit`.
   #[test]
   fn wave_source_bytes_capped_below_u32_max_and_pre_emit_sizing_falls_back() {
-    let (metas, wanted, at) = build_interleaved_over_4gib_metas(180_000);
+    let (metas, wanted) = build_interleaved_over_4gib_metas(180_000);
     let max_pos = u32::try_from(metas.len() - 1).unwrap();
     let plan = filter_and_plan_entries(&metas, max_pos, false, &wanted, ObjectFormat::Sha1)
       .expect("5.58 GB interleaved metadata plans cleanly");
@@ -4169,11 +4477,11 @@ mod tests {
             table_key: PackTableKey {
               owner: crate::state::current_owner().unwrap(),
               repository,
-              pack: ContentId::of(b"5.58 GB synthetic pack"),
-              pack_len: at + 20,
-              entry_count: to_u64(metas.len()),
             },
-            identity: [7_u8; 32],
+            packs: vec![StoredPack {
+              base: 0,
+              identity: [7_u8; 32],
+            }],
             format: ObjectFormat::Sha1,
             whole_repo_filtered: true,
             band_packet_cap: core::num::NonZeroUsize::new(65_515),
@@ -4191,13 +4499,12 @@ mod tests {
           while !stream.remaining_slices.is_empty() {
             let wave = stream.pop_wave_slices();
             assert!(!wave.is_empty());
-            let built = build_wave_places(&stream.plan, &wave, stream.identity, max_extent_bytes)
+            let built = build_wave_places(&stream.plan, &wave, &stream.packs, max_extent_bytes)
               .expect("every popped wave must fit under MAX_PLAN_SEGMENT_BYTES");
+            let total_bytes = built.asked.total_bytes;
             assert!(
-              built.total_bytes <= MAX_PLAN_SEGMENT_BYTES
-                && built.total_bytes < u64::from(u32::MAX),
-              "wave {waves} source bytes {} must stay < u32::MAX",
-              built.total_bytes
+              total_bytes <= MAX_PLAN_SEGMENT_BYTES && total_bytes < u64::from(u32::MAX),
+              "wave {waves} source bytes {total_bytes} must stay < u32::MAX"
             );
             waves += 1;
           }
@@ -4278,8 +4585,9 @@ mod tests {
     (pack, commit_id)
   }
 
-  /// Verifies [`pack_table::sort_entries_cooperative`] matches `sort_unstable_by_key` across empty,
-  /// singleton, sorted, reverse-sorted, all-duplicate, and 2,048 pseudo-random inputs.
+  /// Verifies [`pack_table::sort_by_offset`] matches the standard sort across empty, singleton,
+  /// sorted, reverse-sorted and 2,048 pseudo-random inputs, the last in packs whose offsets take
+  /// three bytes and five (an odd and an even count of passes, and past `u32::MAX`).
   async fn verify_cooperative_sort_oracle() -> bool {
     let make_meta = |off: u64, pos: u32| PackEntryMeta {
       offset: off,
@@ -4289,6 +4597,7 @@ mod tests {
       base_position: NO_BASE_POSITION,
       kind: Kind::Blob.pack_number(),
       delta_verified: true,
+      thin: false,
       crc32: 0,
     };
     let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
@@ -4297,6 +4606,14 @@ mod tests {
       rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
       random_case.push(make_meta((rng >> 16) % 100_000, idx));
     }
+    let wide_case: Vec<PackEntryMeta> = random_case
+      .iter()
+      .map(|meta| make_meta(meta.offset << 20 | meta.offset, meta.position))
+      .collect();
+    let deep_case: Vec<PackEntryMeta> = random_case
+      .iter()
+      .map(|meta| make_meta(meta.offset << 24 | meta.offset, meta.position))
+      .collect();
     let cases = [
       Vec::new(),
       vec![make_meta(42, 0)],
@@ -4309,16 +4626,17 @@ mod tests {
         .collect(),
       (0..128_u32).map(|i| make_meta(777, i)).collect(),
       random_case,
+      wide_case,
+      deep_case,
     ];
     let mut pace = ShardTurnPace::start();
     let mut sort_ok = true;
     for mut case in cases {
       let mut expected = case.clone();
-      expected.sort_unstable_by_key(|e| e.offset);
-      pack_table::sort_entries_cooperative(&mut case, &mut pace).await;
-      let got_offs: Vec<u64> = case.iter().map(|e| e.offset).collect();
-      let exp_offs: Vec<u64> = expected.iter().map(|e| e.offset).collect();
-      sort_ok &= got_offs == exp_offs;
+      expected.sort_by_key(|entry| entry.offset);
+      let pack_len = expected.last().map_or(1, |entry| entry.offset + 1);
+      let sorted = pack_table::sort_by_offset(&mut case, pack_len, &mut pace).await;
+      sort_ok &= sorted.is_some() && case == expected;
     }
     sort_ok
   }
@@ -4326,8 +4644,8 @@ mod tests {
   /// W13.2-A2 R1 P3 cooperative `PackOrderTable` build test:
   /// 1) Verifies zero-bloat padding layout (`size_of::<PackEntryMeta>() == 40`,
   ///    `size_of::<PlannedPartialEntry>() == 48`).
-  /// 2) Verifies `sort_entries_cooperative` matches `sort_unstable_by_key` across edge cases
-  ///    (empty, 1, sorted, reverse-sorted, all-duplicate, and 2,048 pseudo-random entries).
+  /// 2) Verifies `sort_by_offset` matches the standard stable sort across edge cases (empty, 1,
+  ///    sorted, reverse-sorted, all-duplicate, and 2,048 pseudo-random entries at three widths).
   /// 3) Spawns a peer task on Shard 0 alongside a cold 2,000-entry `plan_partial_pack_from_table`
   ///    build and proves the peer task runs BEFORE the build completes (non-vacuity for A-783
   ///    cooperative yielding).
@@ -4345,21 +4663,10 @@ mod tests {
 
         // Cold cooperative build of 2,002-entry table alongside a spawned peer task on Shard 0.
         let _ = pack_table::evict_all();
-        let info = ShardStores
-          .lend_objects(repository, |served, _| {
-            slates_git::store::single_pack_partial_info(served.repository)
-          })
-          .flatten()
-          .expect("single pack info");
-        let mut wanted = Positions::new();
-        for pos in 0..info.entry_count {
-          wanted.insert(pos);
-        }
+        let packed = landed_packs(repository);
+        let wanted = Positions::span(0, packed.objects);
         let seed = PartialPackSeed {
-          pack_id: info.pack_id,
-          pack_len: info.pack_len,
-          entry_count: info.entry_count,
-          format: info.format,
+          packed,
           wanted,
           whole_repo_filtered: false,
         };
@@ -4376,7 +4683,7 @@ mod tests {
         })
         .await;
         let peer_ran = rx.try_recv().unwrap_or(false);
-        let count = planned.as_ref().map_or(0, |(_, p, _, _)| p.entries.len());
+        let count = planned.as_ref().map_or(0, |found| found.plan.entries.len());
         drop(planned);
         let _ = pack_table::evict_all();
         (peer_ran, count, sort_ok)
@@ -4386,12 +4693,491 @@ mod tests {
     daemon.stop();
     assert!(
       sort_oracle_ok,
-      "sort_entries_cooperative must match std sort_unstable_by_key"
+      "sort_by_offset must match the standard stable sort"
     );
     assert_eq!(planned_entries, 2_002);
     assert!(
       peer_ran_before_finish,
       "cooperative PackOrderTable build must yield on Shard 0 so peer task runs before finish"
     );
+  }
+
+  /// The objects of a small history whose second version grows the first, as bytes and names.
+  struct TwoVersions {
+    large_blob: Vec<u8>,
+    small_blob: Vec<u8>,
+    trees: [Vec<u8>; 3],
+    commits: [Vec<u8>; 3],
+    pushed_blob: Vec<u8>,
+  }
+
+  /// One tree row for a regular file.
+  fn tree_row(name: &str, blob: &[u8]) -> Vec<u8> {
+    let mut row = format!("100644 {name}\0").into_bytes();
+    row.extend_from_slice(
+      name_of(ObjectFormat::Sha1, Kind::Blob, blob)
+        .unwrap()
+        .as_bytes(),
+    );
+    row
+  }
+
+  /// A commit of `tree` on `parent`.
+  fn commit_of(tree: &[u8], parent: Option<&[u8]>) -> Vec<u8> {
+    let tree = name_of(ObjectFormat::Sha1, Kind::Tree, tree).unwrap();
+    let parent = parent.map_or_else(String::new, |commit| {
+      let id = name_of(ObjectFormat::Sha1, Kind::Commit, commit).unwrap();
+      format!("parent {id}\n")
+    });
+    format!(
+      "tree {tree}\n{parent}author A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nc\n"
+    )
+    .into_bytes()
+  }
+
+  impl TwoVersions {
+    /// Three commits, each tree the one before with a row more; the first two are the first push's.
+    fn new() -> TwoVersions {
+      let large_blob = vec![b'L'; 300];
+      let small_blob = b"a small blob\n".to_vec();
+      let pushed_blob = b"the blob of the second push\n".to_vec();
+      let first = tree_row("a", &large_blob);
+      let second = [first.clone(), tree_row("b", &small_blob)].concat();
+      let third = [second.clone(), tree_row("c", &pushed_blob)].concat();
+      let root = commit_of(&first, None);
+      let child = commit_of(&second, Some(&root));
+      let pushed = commit_of(&third, Some(&child));
+      TwoVersions {
+        large_blob,
+        small_blob,
+        trees: [first, second, third],
+        commits: [root, child, pushed],
+        pushed_blob,
+      }
+    }
+
+    /// The delta that grows tree `version` into the next.
+    fn growth(&self, version: usize) -> Vec<u8> {
+      let (from, to) = (&self.trees[version], &self.trees[version + 1]);
+      test_append_delta(from.len(), from.len(), &to[from.len()..])
+    }
+
+    fn id(kind: Kind, bytes: &[u8]) -> ObjectId {
+      name_of(ObjectFormat::Sha1, kind, bytes).unwrap()
+    }
+
+    /// The names of the first `versions` versions' commits and trees.
+    fn history(&self, versions: usize) -> BTreeSet<ObjectId> {
+      let commits = self.commits[..versions].iter();
+      let trees = self.trees[..versions].iter();
+      commits
+        .map(|commit| Self::id(Kind::Commit, commit))
+        .chain(trees.map(|tree| Self::id(Kind::Tree, tree)))
+        .collect()
+    }
+
+    /// The first push: two versions, the second tree an `OFS_DELTA` on the first.
+    fn first_push(&self) -> Vec<u8> {
+      let growth = self.growth(0);
+      build_pack_and_meta(&[
+        EntrySpec::Whole(Kind::Commit, &self.commits[1]),
+        EntrySpec::Whole(Kind::Commit, &self.commits[0]),
+        EntrySpec::Whole(Kind::Tree, &self.trees[0]),
+        EntrySpec::OfsDelta {
+          base_idx: 2,
+          kind: Kind::Tree,
+          delta: &growth,
+          obj_len: to_u64(self.trees[1].len()),
+        },
+        EntrySpec::Whole(Kind::Blob, &self.large_blob),
+        EntrySpec::Whole(Kind::Blob, &self.small_blob),
+      ])
+      .0
+    }
+
+    /// The second push as `git push` sends it: a thin pack, its tree a `REF_DELTA` on the tree the
+    /// first push landed.
+    fn thin_push(&self) -> Vec<u8> {
+      let growth = self.growth(1);
+      build_pack_and_meta(&[
+        EntrySpec::Whole(Kind::Commit, &self.commits[2]),
+        EntrySpec::RefDelta {
+          base_idx: 0,
+          base_id: Self::id(Kind::Tree, &self.trees[1]),
+          kind: Kind::Tree,
+          delta: &growth,
+          obj_len: to_u64(self.trees[2].len()),
+        },
+        EntrySpec::Whole(Kind::Blob, &self.pushed_blob),
+      ])
+      .0
+    }
+
+    /// The second push holding a second copy of the tree the first landed, its own tree an
+    /// `OFS_DELTA` on that copy, which the repository indexes where it first lay.
+    fn push_with_a_second_copy(&self) -> Vec<u8> {
+      let growth = self.growth(1);
+      build_pack_and_meta(&[
+        EntrySpec::Whole(Kind::Commit, &self.commits[2]),
+        EntrySpec::Whole(Kind::Tree, &self.trees[1]),
+        EntrySpec::OfsDelta {
+          base_idx: 1,
+          kind: Kind::Tree,
+          delta: &growth,
+          obj_len: to_u64(self.trees[2].len()),
+        },
+        EntrySpec::Whole(Kind::Blob, &self.pushed_blob),
+      ])
+      .0
+    }
+  }
+
+  /// Runs `requests` in turn as filtered clones on `daemon`'s first shard.
+  fn clones_of(
+    daemon: &crate::Daemon,
+    repository: slates_db::catalog::RepositoryId,
+    requests: Vec<Vec<u8>>,
+  ) -> Vec<CloneRun> {
+    crate::test_store::run_on_first(
+      daemon,
+      move || async move {
+        let mut runs = Vec::with_capacity(requests.len());
+        for request in &requests {
+          runs.push(run_filtered_clone_once(repository, request).await);
+        }
+        runs
+      },
+      std::time::Duration::from_secs(120),
+    )
+  }
+
+  /// How often a clone on `daemon`'s first shard was left to the serial stream for `refused`.
+  fn times_refused(daemon: &crate::Daemon, refused: PartialRefused) -> u64 {
+    crate::test_store::run_on_first(
+      daemon,
+      move || async move {
+        crate::state::with_state(|state| {
+          let counted = state.refusals.get(refused.counter());
+          counted.copied().unwrap_or(0)
+        })
+        .unwrap()
+      },
+      std::time::Duration::from_secs(30),
+    )
+  }
+
+  /// Takes everything the shard's own ledger holds free, as a daemon that has just taken a push or
+  /// served a clone does, the pool left as it was.
+  fn fill_own_ledger(daemon: &crate::Daemon) -> (u64, u64) {
+    crate::test_store::run_on_first(
+      daemon,
+      move || async move {
+        crate::state::with_state(|state| {
+          let free = state.store.budget.admittable();
+          state.store.grow(free).expect("the ledger's own free room");
+          (state.store.budget.admittable(), state.store.admittable())
+        })
+        .unwrap()
+      },
+      std::time::Duration::from_secs(30),
+    )
+  }
+
+  /// Do: push one pack, leave the shard's own ledger no free room while the pool has plenty, then
+  /// clone with `blob:none` and with `blob:limit=128`. Expect: both clones are assembled from the
+  /// pack and hold exactly the objects the filter keeps. The table's share was once taken of the
+  /// shard's own ledger, so on a live daemon no clone of `git/git` was ever assembled
+  /// (2026-12-10: 17.0 MB asked, 9.0 MB allowed).
+  #[test]
+  fn a_clone_is_assembled_while_the_shards_own_ledger_is_full() {
+    let history = TwoVersions::new();
+    let tip = TwoVersions::id(Kind::Commit, &history.commits[1]);
+    let (_store, daemon, repository) =
+      push_raw_pack_on_daemon("w13-2-a2-full-ledger", &history.first_push(), tip);
+    let (own, with_the_pool) = fill_own_ledger(&daemon);
+    let runs = clones_of(
+      &daemon,
+      repository,
+      vec![
+        v2_fetch_req(tip, true, Some("blob:none")),
+        v2_fetch_req(tip, true, Some("blob:limit=128")),
+      ],
+    );
+    daemon.stop();
+
+    assert_eq!(own, 0, "the shard's own ledger holds nothing free");
+    assert!(with_the_pool > 0, "the pool still has room to claim");
+    let without_blobs = history.history(2);
+    let mut with_small_blobs = without_blobs.clone();
+    with_small_blobs.insert(TwoVersions::id(Kind::Blob, &history.small_blob));
+    for (run, expected) in runs.iter().zip([without_blobs, with_small_blobs]) {
+      assert!(run.slices > 0, "assembled from the pack: {run:?}");
+      assert_eq!(run.ids, expected);
+    }
+    assert_eq!(runs[0].fixed_len, Some(to_u64(runs[0].sent)), "its length");
+  }
+
+  /// Do: push a pack, clone, push a thin pack as `git push` does (its tree a `REF_DELTA` on a tree
+  /// the first push landed), then clone with `blob:none`, with `blob:limit=128` and whole. Expect:
+  /// every clone is assembled, holds exactly the objects of both packs its filter keeps, and finds
+  /// the first pack's entries still resident.
+  #[test]
+  fn a_clone_after_a_thin_push_is_assembled_from_both_packs() {
+    let history = TwoVersions::new();
+    let tips = [1, 2].map(|at: usize| TwoVersions::id(Kind::Commit, &history.commits[at]));
+    let (_store, daemon) = crate::test_store::audit_daemon_stored();
+    // The push fixture reads a thin delta's base through the store's own synchronous calls, which
+    // bring no let-go window back as a daemon's push does.
+    crate::test_store::keep_landed(&daemon);
+    let repository = crate::git_push::tests::git_repository_on(&daemon, "w13-2-a2-two-packs");
+    push_main(&daemon, repository, (None, tips[0]), &history.first_push());
+    let before = clones_of(
+      &daemon,
+      repository,
+      vec![v2_filtered_fetch_req(tips[0], true)],
+    );
+    push_main(
+      &daemon,
+      repository,
+      (Some(tips[0]), tips[1]),
+      &history.thin_push(),
+    );
+    let filters = [Some("blob:none"), Some("blob:limit=128"), None];
+    let after = clones_of(
+      &daemon,
+      repository,
+      filters
+        .map(|filter| v2_fetch_req(tips[1], true, filter))
+        .into(),
+    );
+    let serial = clones_of(
+      &daemon,
+      repository,
+      filters
+        .map(|filter| v2_fetch_req(tips[1], false, filter))
+        .into(),
+    );
+    daemon.stop();
+
+    assert_eq!((before[0].table_hits, before[0].ids.len()), (0, 4));
+    assert!(before[0].slices > 0, "one pack: {:?}", before[0]);
+    let without_blobs = history.history(3);
+    let mut with_small_blobs = without_blobs.clone();
+    with_small_blobs.insert(TwoVersions::id(Kind::Blob, &history.small_blob));
+    with_small_blobs.insert(TwoVersions::id(Kind::Blob, &history.pushed_blob));
+    let mut whole = with_small_blobs.clone();
+    whole.insert(TwoVersions::id(Kind::Blob, &history.large_blob));
+    for (at, expected) in [without_blobs, with_small_blobs, whole].iter().enumerate() {
+      let (run, serial) = (&after[at], &serial[at]);
+      assert!(run.slices > 0, "{:?} assembled: {run:?}", filters[at]);
+      assert_eq!(run.table_hits, 1, "the first pack's entries were resident");
+      assert_eq!(&run.ids, expected, "{:?}", filters[at]);
+      assert_eq!(
+        (serial.slices, &serial.ids),
+        (0, expected),
+        "the serial oracle"
+      );
+    }
+  }
+
+  /// A second push whose deltas no rewrite can carry, the clone's filter, what the clone must hold
+  /// and why it is left to the serial stream.
+  struct LeftToSerial {
+    name: &'static str,
+    second_push: Vec<u8>,
+    tip: ObjectId,
+    filter: &'static str,
+    expected: BTreeSet<ObjectId>,
+    refused: PartialRefused,
+  }
+
+  /// A second push of `blobs` under one tree grown from the first push's last, with the names of
+  /// its commit and tree.
+  fn push_of_blobs(
+    history: &TwoVersions,
+    rows: &[(&str, &[u8])],
+    entries: Vec<EntrySpec<'_>>,
+  ) -> (Vec<u8>, ObjectId, BTreeSet<ObjectId>) {
+    let mut tree = history.trees[1].clone();
+    for (name, blob) in rows {
+      tree.extend_from_slice(&tree_row(name, blob));
+    }
+    let commit = commit_of(&tree, Some(&history.commits[1]));
+    let mut specs = entries;
+    specs.push(EntrySpec::Whole(Kind::Commit, &commit));
+    specs.push(EntrySpec::Whole(Kind::Tree, &tree));
+    let (pack, _) = build_pack_and_meta(&specs);
+    let tip = TwoVersions::id(Kind::Commit, &commit);
+    let mut ids = history.history(2);
+    ids.extend([tip, TwoVersions::id(Kind::Tree, &tree)]);
+    (pack, tip, ids)
+  }
+
+  /// The second pushes of [`a_delta_no_rewrite_carries_leaves_the_clone_to_the_serial_stream`].
+  fn pushes_left_to_serial(history: &TwoVersions) -> Vec<LeftToSerial> {
+    let large = vec![b'X'; 300];
+    let small = [vec![b'X'; 40], b"!".to_vec()].concat();
+    let shrink = test_append_delta(large.len(), 40, b"!");
+    let small_id = TwoVersions::id(Kind::Blob, &small);
+    let rows: [(&str, &[u8]); 2] = [("x", &large), ("y", &small)];
+    let mut blob_ids = BTreeSet::from([small_id]);
+    blob_ids.insert(TwoVersions::id(Kind::Blob, &history.small_blob));
+
+    let in_pack_reference = EntrySpec::RefDelta {
+      base_idx: 0,
+      base_id: TwoVersions::id(Kind::Blob, &large),
+      kind: Kind::Blob,
+      delta: &shrink,
+      obj_len: to_u64(small.len()),
+    };
+    let (by_name, by_name_tip, mut by_name_ids) = push_of_blobs(
+      history,
+      &rows,
+      vec![EntrySpec::Whole(Kind::Blob, &large), in_pack_reference],
+    );
+    by_name_ids.extend(blob_ids.iter().copied());
+    by_name_ids.extend([&history.large_blob, &large].map(|blob| TwoVersions::id(Kind::Blob, blob)));
+
+    let in_pack_offset = EntrySpec::OfsDelta {
+      base_idx: 0,
+      kind: Kind::Blob,
+      delta: &shrink,
+      obj_len: to_u64(small.len()),
+    };
+    let (open, open_tip, mut open_ids) = push_of_blobs(
+      history,
+      &rows,
+      vec![EntrySpec::Whole(Kind::Blob, &large), in_pack_offset],
+    );
+    open_ids.extend(blob_ids.iter().copied());
+    vec![
+      LeftToSerial {
+        name: "a base in its own pack named by object name",
+        second_push: by_name,
+        tip: by_name_tip,
+        filter: "blob:limit=1000",
+        expected: by_name_ids,
+        refused: PartialRefused::FirstWave,
+      },
+      LeftToSerial {
+        name: "a second copy of a base landed before",
+        second_push: history.push_with_a_second_copy(),
+        tip: TwoVersions::id(Kind::Commit, &history.commits[2]),
+        filter: "blob:none",
+        expected: history.history(3),
+        refused: PartialRefused::UnfitDelta,
+      },
+      LeftToSerial {
+        name: "a small blob on a base the filter leaves out",
+        second_push: open,
+        tip: open_tip,
+        filter: "blob:limit=128",
+        expected: open_ids,
+        refused: PartialRefused::OpenChain,
+      },
+    ]
+  }
+
+  /// Do: after a first push, land a second pack holding each delta no rewrite can carry, and clone
+  /// twice. Expect: each clone is left to the serial stream, counted by its reason, and holds
+  /// exactly the objects its filter keeps.
+  #[test]
+  fn a_delta_no_rewrite_carries_leaves_the_clone_to_the_serial_stream() {
+    let history = TwoVersions::new();
+    let first_tip = TwoVersions::id(Kind::Commit, &history.commits[1]);
+    for case in pushes_left_to_serial(&history) {
+      let (_store, daemon, repository) =
+        push_raw_pack_on_daemon("w13-2-a2-left", &history.first_push(), first_tip);
+      push_main(
+        &daemon,
+        repository,
+        (Some(first_tip), case.tip),
+        &case.second_push,
+      );
+      let request = v2_fetch_req(case.tip, true, Some(case.filter));
+      let runs = clones_of(&daemon, repository, vec![request.clone(), request]);
+      let refused = times_refused(&daemon, case.refused);
+      daemon.stop();
+      assert!(refused > 0, "{}: counted by its reason", case.name);
+      for run in &runs {
+        assert!(run.ok, "{}: {run:?}", case.name);
+        assert_eq!(run.slices, 0, "{}: {run:?}", case.name);
+        assert_eq!(run.ids, case.expected, "{}", case.name);
+      }
+    }
+  }
+
+  /// Do: fetch one blob by name from a repository of 2,002 objects, as a partial clone does when it
+  /// first reads a file. Expect: the blob alone comes back, and no table of every object is built
+  /// for it.
+  #[test]
+  fn a_lazy_fetch_of_one_blob_builds_no_table() {
+    let (pack, tip) = build_wide_blob_pack(2_000);
+    let (_store, daemon, repository) = push_raw_pack_on_daemon("w13-2-a2-lazy", &pack, tip);
+    let blob = TwoVersions::id(Kind::Blob, b"wide-blob-0000007\n");
+    let runs = clones_of(&daemon, repository, vec![v2_fetch_req(blob, true, None)]);
+    let table_bytes = crate::test_store::run_on_first(
+      &daemon,
+      || async { pack_table::cached_bytes() },
+      std::time::Duration::from_secs(30),
+    );
+    daemon.stop();
+    assert!(runs[0].ok, "{:?}", runs[0]);
+    assert_eq!(runs[0].ids, BTreeSet::from([blob]));
+    assert_eq!((runs[0].slices, table_bytes), (0, 0));
+  }
+
+  /// Do: check a thin delta's header, then the same header for an in-pack delta, one naming another
+  /// base, and an offset header for a thin delta. Expect: the first passes, a base named the wrong
+  /// way is left to the serial stream, and a pack that names another base than the index is corrupt.
+  #[test]
+  fn a_thin_deltas_header_must_name_the_base_the_index_names() {
+    let base = TwoVersions::id(Kind::Tree, b"the base");
+    let other = TwoVersions::id(Kind::Tree, b"another base");
+    let entry = |thin: bool, src_base: u64| PlannedPartialEntry {
+      src_offset: 1_000,
+      src_raw_len: 100,
+      src_base,
+      out_offset: 900,
+      dst_raw_len: 100,
+      dst_ofs_dist: 10,
+      kind: Kind::Tree.pack_number(),
+      delta_verified: false,
+      thin,
+      crc32: 0,
+    };
+    let header = |representation: Representation| {
+      let mut bytes = Vec::new();
+      let header = Header {
+        representation,
+        size: 70,
+      };
+      entry::write(header, 1_000, &mut bytes).unwrap();
+      bytes
+    };
+    let judged = |entry: PlannedPartialEntry, header: &[u8]| {
+      verify_delta_entry_header(entry, header, ObjectFormat::Sha1).map(|_| ())
+    };
+    let by_name = header(Representation::RefDelta { base });
+    let by_offset = header(Representation::OfsDelta { base: 500 });
+    assert!(judged(entry(true, base_name(&base)), &by_name).is_ok());
+    assert!(judged(entry(false, 500), &by_offset).is_ok());
+    for (wrong_way, header) in [
+      (entry(false, 500), &by_name),
+      (entry(true, base_name(&base)), &by_offset),
+    ] {
+      let refused = judged(wrong_way, header);
+      assert!(matches!(
+        refused,
+        Err(SliceAssembleError::RefDeltaOrLengthDrift)
+      ));
+    }
+    for (another, header) in [
+      (entry(true, base_name(&other)), &by_name),
+      (entry(false, 600), &by_offset),
+    ] {
+      let refused = judged(another, header);
+      assert!(matches!(refused, Err(SliceAssembleError::Corrupt)));
+    }
   }
 }

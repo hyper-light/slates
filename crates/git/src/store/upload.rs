@@ -2101,14 +2101,12 @@ impl<A: Answered> Upload<A> {
   }
 
   /// Chooses between sequential `[b"o", b"p")` index scan (`OrderScan`) and contiguous-run
-  /// position-range lookups (`Order`) using the analytical crossover `k * ceil_log2(N) >= N` (R3).
+  /// position-range lookups (`Order`) by [`index_pass_pays`].
   fn begin_order(&self, cx: &Context<'_>) -> Stage {
     if self.wanted.is_empty() {
       return Stage::Loose { from: 0 };
     }
-    let total = cx.repository.next_position().max(1);
-    let log_total = u64::from(u64::BITS.saturating_sub(total.leading_zeros())).max(1);
-    if self.wanted.len().saturating_mul(log_total) >= total {
+    if index_pass_pays(self.wanted.len(), cx.repository.next_position()) {
       Stage::OrderScan { after: None }
     } else {
       Stage::Order { from: 0 }
@@ -3987,11 +3985,12 @@ fn to_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
 
-/// Compact per-entry metadata scanned from a clean single-pack repository's index for server-side
-/// `PackOrderTable` construction (W13.2-A2).
+/// One indexed object's pack entry, as the server's `PackOrderTable` reads it (W13.2-A2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackRowMeta {
-  /// Byte offset of the entry inside the single packfile.
+  /// The pack the entry lies in.
+  pub pack: ContentId,
+  /// Byte offset of the entry inside that pack.
   pub offset: u64,
   /// Raw byte length of the entry (header + compressed payload).
   pub raw_len: u64,
@@ -4007,69 +4006,95 @@ pub struct PackRowMeta {
   pub crc32: u32,
 }
 
-/// Immutable single-pack descriptor returned when a repository satisfies all structural
-/// preconditions for parallel partial-pack assembly (one self-contained pack, no base packs, no
-/// kept fragments, no unpacked loose objects, no external `REF_DELTA` bases).
+/// One of the packs a repository's objects lie in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SinglePackInfo {
-  /// Content id of the repository's single packfile.
+pub struct PackInfo {
+  /// Content id of the packfile.
   pub pack_id: ContentId,
   /// Byte length of the packfile (header + entries + trailer).
   pub pack_len: u64,
-  /// Number of objects declared in the packfile header.
+  /// Entries its header declares: at least the objects indexed in it, since an object the
+  /// repository already held stays indexed where it lay before.
   pub entry_count: u64,
+  /// Whether a delta in it names a base outside it (a thin pack).
+  pub thin: bool,
+}
+
+/// A repository whose every object lies in a landed pack ([`packed_repository`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedRepository {
+  /// Its packs, by content id.
+  pub packs: Vec<PackInfo>,
+  /// How many objects it holds: their positions are `0..objects`.
+  pub objects: u64,
   /// Repository object hash format (SHA-1 or SHA-256).
   pub format: ObjectFormat,
 }
 
-/// Returns [`SinglePackInfo`] iff `repository` is backed strictly by one self-contained packfile
-/// with zero base packs, zero kept fragments, zero unpacked objects, and zero external `REF_DELTA`
-/// entries.
-pub fn single_pack_partial_info(repository: &Repository) -> Option<SinglePackInfo> {
-  let (pack_id, meta) = repository.single_pack()?;
-  if meta.has_external_ref_deltas
-    || repository.has_base_packs()
+/// The packs `repository`'s objects lie in, when a pack can be assembled from those packs' own
+/// entries: no object lies outside a pack, and no base pack or kept fragment offers a smaller
+/// form the serial stream would send instead.
+pub fn packed_repository(repository: &Repository) -> Option<PackedRepository> {
+  if repository.has_base_packs()
     || repository.has_unpacked_objects()
     || repository.kept_fragment_bytes() > 0
   {
     return None;
   }
-  Some(SinglePackInfo {
-    pack_id,
-    pack_len: meta.len,
-    entry_count: meta.entry_count,
+  let packs = repository
+    .pack_metas()
+    .map(|(pack_id, meta)| PackInfo {
+      pack_id,
+      pack_len: meta.len,
+      entry_count: meta.entry_count,
+      thin: meta.has_external_ref_deltas,
+    })
+    .collect();
+  Some(PackedRepository {
+    packs,
+    objects: repository.next_position(),
     format: repository.format(),
   })
 }
 
-/// Opaque stack-allocated resumption cursor for cooperative [`scan_single_pack_rows_step`] scans.
-#[derive(Clone, Copy, Debug)]
-pub struct PackRowCursor(rows::RowKey);
+/// Whether reading `wanted` of `total` objects' rows costs less as one pass over every object row
+/// than as a lookup each: `wanted * ceil_log2(total) >= total` (R3).
+pub fn index_pass_pays(wanted: u64, total: u64) -> bool {
+  let total = total.max(1);
+  let lookup = u64::from(u64::BITS.saturating_sub(total.leading_zeros())).max(1);
+  wanted.saturating_mul(lookup) >= total
+}
 
-/// Outcome of one cooperative [`scan_single_pack_rows_step`] scan slice.
+/// Where a stopped [`scan_pack_rows_step`] goes on.
+#[derive(Clone, Copy, Debug)]
+pub struct PackRowCursor(ScanAt);
+
+/// The two ways the rows of a range of positions are read ([`index_pass_pays`]).
+#[derive(Clone, Copy, Debug)]
+enum ScanAt {
+  /// A pass over every object row, after this key.
+  Pass(rows::RowKey),
+  /// A lookup a position, from this one.
+  Lookups(u64),
+}
+
+/// Outcome of one cooperative [`scan_pack_rows_step`] slice.
 #[derive(Clone, Copy, Debug)]
 pub enum PackRowScanStep {
-  /// More rows remain in `[OBJECT_KEY, POSITION_KEY)`; yield on the shard and resume after cursor.
+  /// More rows remain; yield on the shard and resume from the cursor.
   More(PackRowCursor),
-  /// Scanned all object rows of `pack_id` cleanly.
+  /// Every row was read cleanly.
   Done,
-  /// Encountered a malformed row, a row outside `pack_id`, or a caller abort (`visit == false`).
+  /// A row was missing, malformed or outside a pack, or the caller stopped (`visit == false`).
   Failed,
 }
 
-/// Decodes one index row verified to belong to `pack_id` into [`PackRowMeta`].
-fn decode_single_pack_row(
-  content: Option<ContentId>,
-  payload: &[u8],
-  pack_id: ContentId,
-) -> Option<PackRowMeta> {
-  if content != Some(pack_id) {
-    return None;
-  }
-  let Some((kind, obj_len, position, Some(packed))) = rows::decode_order_meta(payload) else {
-    return None;
-  };
+/// Decodes one object row into [`PackRowMeta`]; `None` for an object outside any pack.
+fn decode_pack_row(content: Option<ContentId>, payload: &[u8]) -> Option<PackRowMeta> {
+  let (kind, obj_len, position, packed) = rows::decode_order_meta(payload)?;
+  let packed = packed?;
   Some(PackRowMeta {
+    pack: content?,
     offset: packed.offset,
     raw_len: packed.len,
     obj_len,
@@ -4080,39 +4105,70 @@ fn decode_single_pack_row(
   })
 }
 
-/// Cooperatively scans object rows belonging to `pack_id` in `repository`'s index starting
-/// strictly after `after` (or from `OBJECT_KEY` when `None`), stopping with
-/// [`PackRowScanStep::More`] as soon as `should_pause(scanned_in_step)` returns `true`.
-pub fn scan_single_pack_rows_step(
+/// Reads the pack rows of the objects at `positions`, starting after `after`, and stops with
+/// [`PackRowScanStep::More`] as soon as `should_pause(rows_read_in_this_step)` returns `true`.
+/// The rows of a whole repository are read in one pass; those a push added to a large one, by
+/// position ([`index_pass_pays`]).
+pub fn scan_pack_rows_step(
   repository: &Repository,
   store: &ContentStore,
-  pack_id: ContentId,
+  positions: &core::ops::Range<u64>,
   after: Option<PackRowCursor>,
+  visit: impl FnMut(PackRowMeta) -> bool,
+  should_pause: impl FnMut(usize) -> bool,
+) -> PackRowScanStep {
+  let wanted = positions.end.saturating_sub(positions.start);
+  match after {
+    Some(PackRowCursor(ScanAt::Pass(key))) => pass_over_rows(
+      (repository, store),
+      positions,
+      Some(key),
+      visit,
+      should_pause,
+    ),
+    Some(PackRowCursor(ScanAt::Lookups(from))) => look_up_rows(
+      (repository, store),
+      &(from..positions.end),
+      visit,
+      should_pause,
+    ),
+    None if index_pass_pays(wanted, repository.next_position()) => {
+      pass_over_rows((repository, store), positions, None, visit, should_pause)
+    }
+    None => look_up_rows((repository, store), positions, visit, should_pause),
+  }
+}
+
+/// One slice of a pass over every object row, visiting those at `positions`.
+fn pass_over_rows(
+  (repository, store): (&Repository, &ContentStore),
+  positions: &core::ops::Range<u64>,
+  after: Option<rows::RowKey>,
   mut visit: impl FnMut(PackRowMeta) -> bool,
   mut should_pause: impl FnMut(usize) -> bool,
 ) -> PackRowScanStep {
   let start: &[u8] = after
     .as_ref()
-    .map_or(&[rows::OBJECT_KEY], |cursor| cursor.0.as_slice());
+    .map_or(&[rows::OBJECT_KEY], rows::RowKey::as_slice);
   let end: &[u8] = &[rows::POSITION_KEY];
   let mut scanned = 0_usize;
   for row in repository.index().iter_range(store, (start, end)) {
     if after
       .as_ref()
-      .is_some_and(|prev| row.key() == prev.0.as_slice())
+      .is_some_and(|prev| row.key() == prev.as_slice())
     {
       continue;
     }
-    let Some(meta) = decode_single_pack_row(row.contents().next(), row.payload(), pack_id) else {
+    let Some(meta) = decode_pack_row(row.contents().next(), row.payload()) else {
       return PackRowScanStep::Failed;
     };
-    if !visit(meta) {
+    if positions.contains(&meta.position) && !visit(meta) {
       return PackRowScanStep::Failed;
     }
     scanned = scanned.saturating_add(1);
     if should_pause(scanned) {
       return match rows::RowKey::from_slice(row.key()) {
-        Some(next) => PackRowScanStep::More(PackRowCursor(next)),
+        Some(next) => PackRowScanStep::More(PackRowCursor(ScanAt::Pass(next))),
         None => PackRowScanStep::Failed,
       };
     }
@@ -4120,19 +4176,39 @@ pub fn scan_single_pack_rows_step(
   PackRowScanStep::Done
 }
 
-/// Scans every object row belonging to `pack_id` in `repository`'s index without heap-allocating
-/// per row (`rows::decode_order_meta`), invoking `visit` for each row and returning `false` if any
-/// row is malformed, lies outside `pack_id`, or causes `visit` to abort.
-pub fn scan_single_pack_rows(
-  repository: &Repository,
-  store: &ContentStore,
-  pack_id: ContentId,
-  visit: impl FnMut(PackRowMeta) -> bool,
-) -> bool {
-  matches!(
-    scan_single_pack_rows_step(repository, store, pack_id, None, visit, |_| false),
+/// One slice of looking up the row of each of `positions` in turn.
+fn look_up_rows(
+  (repository, store): (&Repository, &ContentStore),
+  positions: &core::ops::Range<u64>,
+  mut visit: impl FnMut(PackRowMeta) -> bool,
+  mut should_pause: impl FnMut(usize) -> bool,
+) -> PackRowScanStep {
+  let start = rows::position_key(positions.start);
+  let end = rows::position_key(positions.end);
+  let mut scanned = 0_usize;
+  let mut expected = positions.start;
+  for row in repository
+    .index()
+    .iter_range(store, (start.as_slice(), end.as_slice()))
+  {
+    let found = rows::position_id(repository.format(), row.payload())
+      .and_then(|id| repository.index().get(store, &rows::object_key(&id)))
+      .and_then(|found| decode_pack_row(found.contents().next(), found.payload()))
+      .filter(|meta| meta.position == expected);
+    if !found.is_some_and(&mut visit) {
+      return PackRowScanStep::Failed;
+    }
+    expected = expected.saturating_add(1);
+    scanned = scanned.saturating_add(1);
+    if should_pause(scanned) {
+      return PackRowScanStep::More(PackRowCursor(ScanAt::Lookups(expected)));
+    }
+  }
+  if expected >= positions.end {
     PackRowScanStep::Done
-  )
+  } else {
+    PackRowScanStep::Failed
+  }
 }
 
 /// Writes a Git version-2 12-byte packfile header declaring `objects` entries into `out`

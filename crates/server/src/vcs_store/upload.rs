@@ -2108,7 +2108,7 @@ async fn acquire_direct_budget(
   if let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes) {
     return Ok(guard);
   }
-  if pack_table::evict_for_pressure(bytes) > 0
+  if pack_table::evict_for_pressure(None, bytes) > 0
     && let Ok(guard) = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, bytes)
   {
     return Ok(guard);
@@ -5796,7 +5796,7 @@ pub(crate) struct ShardPacks {
   chose: slates_git::store::PositionCounts,
   /// The nanoseconds this step's pack's plan begun and its bytes written took ([`LONG_WORK_BY_STAGE`]).
   staged_ns: [u64; 2],
-  /// Optional single-pack partial-clone seed captured during [`PackSource::begin`] for
+  /// Optional seed of a clone assembled from landed packs, captured during [`PackSource::begin`] for
   /// [`parallel_partial::PartialPackParallel`] (W13.2-A2).
   partial_seed: Option<Box<PartialPackSeed>>,
 }
@@ -5909,21 +5909,8 @@ impl PackSource for ShardPacks {
     let begun = self
       .fragments(&mut ShardClock)
       .begin(served, plan, admission);
-    if begun.is_ok()
-      && plan.direct_pack.is_none()
-      && plan.runs.is_empty()
-      && plan.ofs_delta
-      && !plan.objects.is_empty()
-      && let Some(info) = slates_git::store::single_pack_partial_info(served.repository)
-    {
-      self.partial_seed = Some(Box::new(PartialPackSeed {
-        pack_id: info.pack_id,
-        pack_len: info.pack_len,
-        entry_count: info.entry_count,
-        format: info.format,
-        wanted: plan.objects.clone(),
-        whole_repo_filtered: plan.whole_repo_filtered,
-      }));
+    if begun.is_ok() {
+      self.partial_seed = PartialPackSeed::of(served, plan).map(Box::new);
     }
     let took = slates_rt::futures::now_ns().saturating_sub(began);
     self.staged_ns[0] = self.staged_ns[0].saturating_add(took);

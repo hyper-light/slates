@@ -1,44 +1,57 @@
 //! Server-side `ShardBudget`-charged `PackOrderTable` cache for parallel partial-clone assembly
 //! (§4.17.2, Wave 13.2B `W13.2-A2`).
 //!
-//! **Why this exists.** A cold `git clone --filter=blob:none` or `--filter=blob:limit=<N>` over a
-//! clean single-pack repository previously ran `OrderScan` + serial `StoreOwner` `loose()` across
-//! every wanted object (`196.4 ms` on `git/git`). Scanning `Repository::index()` once per pack
-//! into a compact offset-sorted table of [`PackEntryMeta`] lets every filtered clone filter by
-//! `wanted` bitset in `< 1 ms`, verify closed `OFS_DELTA` chains and run the monotone output-offset
-//! fixpoint in RAM, and fan out verified extent reads and `OFS_DELTA` rewrites across all parked
+//! **Why this exists.** A cold `git clone --filter=blob:none` previously ran `OrderScan` + serial
+//! `StoreOwner` `loose()` across every wanted object (`196.4 ms` on `git/git`). Reading the pack
+//! rows of `Repository::index()` once into a compact table of [`PackEntryMeta`] lets every such
+//! clone pick its entries by `wanted` in memory, verify closed delta chains, run the monotone
+//! output-offset fixpoint, and fan out verified extent reads and delta rewrites across all parked
 //! `BulkPool` helpers.
+//!
+//! **One table a repository, one segment a landed pack.** A landing gives its new objects the next
+//! positions and its pack is never dropped, so a table that holds positions `0..objects` is grown
+//! by a push, never rebuilt: only the rows past `objects` are read and their packs' segments put
+//! after the others. Segments stand in landing order, so a delta's base, in its own pack or (a thin
+//! pack's) in one landed before, always stands before it.
+//!
+//! **One source space.** An entry's offset counts from the first pack's first byte, each pack laid
+//! at a base of its own more than a piece past the one before ([`SourcePack`]). Offsets then ascend
+//! through the whole table, two entries of one pack stand exactly as far apart as in it, and no
+//! read that bridges a gap of a piece joins two packs.
 //!
 //! **Invariants.**
 //! - **R2 (no `Arc`, no locks, zero `unsafe`):** Cache lives in shard-thread-local `RefCell`
-//!   storage keyed by `(owner_shard, owner_generation, repository, pack, pack_len, entry_count)`.
-//!   Borrowers never clone the entry table: lookups run a closure against `&PackOrderTable` and
-//!   return only the filtered slice plan.
-//! - **R3 (derived bounds):** Cache ceiling derives from live shard headroom divided by
-//!   `bulk_pool::INBOX_SLOTS^2` (`25%` of available shard budget when `INBOX_SLOTS == 2`), never a
-//!   hardcoded byte limit. Every cached table is pre-charged to `ShardBudget` via
-//!   [`crate::vcs_store::parallel_read::ShardBudgetGuard`] before allocating its `Vec` and evicted
-//!   LRU when the cap or live shard pressure tightens.
+//!   storage keyed by `(owner_shard, owner_generation, repository)`. Borrowers never clone a
+//!   segment: lookups run a closure against `&PackOrderTable` and return only the filtered plan.
+//! - **R3 (derived bounds):** the cache may hold `1 / bulk_pool::INBOX_SLOTS^2` (`25%`) of what the
+//!   shard could still admit, the pool's unclaimed extents included (`Store::admittable`, A-98).
+//!   The shard's own ledger alone is no measure of room: it holds only extents already claimed, so
+//!   on a daemon that had just taken a push it read 36 MB free, then 77 KB, and the 17.0 MB table of
+//!   `git/git` was refused on every clone (measured 2026-12-10). Every segment is charged to
+//!   `ShardBudget` through [`crate::vcs_store::parallel_read::ShardBudgetGuard`] before its `Vec`
+//!   is allocated, and tables are evicted least recently used when the cap or live pressure
+//!   tightens.
 
 use core::cell::RefCell;
-use core::cmp::Ordering;
 use core::mem::size_of;
-use std::collections::VecDeque;
+use core::ops::Range;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use slates_db::catalog::RepositoryId;
 use slates_git::entry::PACK_HEADER_LEN;
-use slates_git::object_name::ObjectFormat;
+use slates_git::object_name::{ObjectFormat, ObjectId};
 use slates_git::store::{
-  PackRowCursor, PackRowMeta, PackRowScanStep, Repository, scan_single_pack_rows_step,
+  PackInfo, PackRowCursor, PackRowMeta, PackRowScanStep, PackedRepository, Repository,
+  scan_pack_rows_step,
 };
 use slates_machine::{Derived, derived};
+use slates_store::store::PIECE_BYTES;
 use slates_vcs::{ContentId, ContentStore};
 
 use crate::vcs_store::parallel_read::{ParallelReadBudget, ShardBudgetGuard};
 
-/// Counter: filtered partial-clone requests that hit a resident `ShardBudget`-charged
-/// [`PackOrderTable`] without rescanning `Repository::index()` (W13.2-A2 non-vacuity).
-/// Format: a counter name.
+/// Counter: partial clones that found their repository's [`PackOrderTable`] resident, so no row it
+/// holds was read again (W13.2-A2 non-vacuity). Format: a counter name.
 pub(crate) const PACK_ORDER_TABLE_HITS: &str = "vcs.git.upload.pack_order_table_hits";
 
 /// Sentinel stored in [`PackEntryMeta::base_position`] for whole (non-delta) pack entries.
@@ -50,9 +63,12 @@ pub(crate) const NO_BASE_POSITION: u32 = u32::MAX;
 /// promptly on each shard step quantum (`~6 us`).
 pub(crate) const PACE_CHECK_STRIDE: usize = 32;
 
-/// Derived: cooperative leaf sub-slice ceiling for in-place offset sorting (`PACE_CHECK_STRIDE`
-/// entries sorted via `sort_unstable_by_key` before re-checking the shard turn pace).
-const SORT_LEAF_LEN: usize = PACE_CHECK_STRIDE;
+/// Derived: entries a sort pass copies between shard clock checks: a stride of strides, since a
+/// pass moves an entry in a few nanoseconds and a stride alone would spend the pass on the clock.
+const SORT_PACE_STRIDE: usize = PACE_CHECK_STRIDE * PACE_CHECK_STRIDE;
+
+/// Format: the values one byte takes, so the piles one pass of [`sort_by_offset`] deals into.
+const BYTE_VALUES: usize = 1 << u8::BITS;
 
 /// Cooperative A-783 turn pacer for Shard-0 `PackOrderTable` build, sort, validation, and
 /// planning loops so large packs never hold a shard continuously past its quantum without yielding.
@@ -101,12 +117,12 @@ impl ShardTurnPace {
   }
 }
 
-/// Compact offset-sorted pack entry metadata kept in [`PackOrderTable`] (40 bytes per entry).
+/// Compact pack entry metadata kept in [`PackOrderTable`] (40 bytes per entry).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PackEntryMeta {
-  /// Byte offset of the entry inside the single packfile (`>= PACK_HEADER_LEN`).
+  /// Byte offset of the entry in the table's source space (module docs).
   pub(crate) offset: u64,
-  /// Raw byte length of the entry in the source packfile (header + compressed payload).
+  /// Raw byte length of the entry in its packfile (header + compressed payload).
   pub(crate) raw_len: u32,
   /// Uncompressed object length in bytes.
   pub(crate) obj_len: u64,
@@ -116,74 +132,224 @@ pub(crate) struct PackEntryMeta {
   pub(crate) base_position: u32,
   /// Git pack object kind number (`Kind::pack_number()`).
   pub(crate) kind: u8,
-  /// Whether this entry's on-disk header has been verified as a canonical `OFS_DELTA` (always
+  /// Whether this entry's on-disk header has been verified as one the rewrite expects (always
   /// `true` for whole entries; fits inside existing struct padding for zero extra RAM).
   pub(crate) delta_verified: bool,
-  /// Stored CRC32 over the raw entry bytes in the source packfile.
+  /// Whether this delta's base lies in a pack landed before its own, so its header names the base
+  /// by object name (a thin pack's `REF_DELTA`).
+  pub(crate) thin: bool,
+  /// Stored CRC32 over the raw entry bytes in its packfile.
   pub(crate) crc32: u32,
 }
 
 impl PackEntryMeta {
-  /// Whether this entry is stored as a delta against another entry in the same packfile.
+  /// Whether this entry is stored as a delta.
   #[inline]
   pub(crate) const fn is_delta(self) -> bool {
     self.base_position != NO_BASE_POSITION
   }
 }
 
-/// Unique generation-scoped cache key for one repository's single packfile on one shard.
+/// One landed pack's place in the table's source space (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PackTableKey {
-  /// Owning `(shard_id, state_generation)` binding the cached `ShardBudgetGuard` to its live shard.
-  pub(crate) owner: (u16, u64),
-  /// Repository whose position numbering `entries` carries.
-  pub(crate) repository: RepositoryId,
-  /// Content id of the single packfile.
+pub(crate) struct SourcePack {
+  /// Content id of the packfile.
   pub(crate) pack: ContentId,
-  /// Total byte length of the packfile.
-  pub(crate) pack_len: u64,
-  /// Declared entry count of the packfile.
-  pub(crate) entry_count: u64,
+  /// Where its first byte lies, a whole number of pieces from the space's start.
+  pub(crate) base: u64,
 }
 
-/// Offset-sorted entry index for one clean single-pack repository, charged to `ShardBudget`.
+/// The name a thin delta's header must give its base: what [`base_name`] keeps of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThinBase {
+  /// The delta's offset in the source space.
+  offset: u64,
+  /// Its base's name.
+  name: u64,
+}
+
+/// The leading bytes of `id` as one word: enough to tell that a pack and the index disagree on a
+/// thin delta's base, in the eight bytes an in-pack delta keeps its base's offset in.
+pub(crate) fn base_name(id: &ObjectId) -> u64 {
+  id.as_bytes()
+    .first_chunk::<{ size_of::<u64>() }>()
+    .map_or(0, |leading| u64::from_be_bytes(*leading))
+}
+
+/// Cache key of one repository's table on one shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackTableKey {
+  /// Owning `(shard_id, state_generation)` binding the cached `ShardBudgetGuard`s to their shard.
+  pub(crate) owner: (u16, u64),
+  /// Repository whose position numbering the entries carry.
+  pub(crate) repository: RepositoryId,
+}
+
+/// The objects indexed in one landed pack, by offset, charged to `ShardBudget`.
 ///
-/// Field drop order is load-bearing: `entries` frees its heap allocation strictly before `budget`
-/// returns its `ShardBudget` reservation.
-pub(crate) struct PackOrderTable {
-  key: PackTableKey,
+/// Field drop order is load-bearing: `entries` and `thin_bases` free their heap allocations
+/// strictly before `budget` returns their `ShardBudget` reservation.
+pub(crate) struct PackSegment {
+  source: SourcePack,
+  pack_len: u64,
+  /// Whether a delta in the pack may name a base outside it ([`PackInfo::thin`]).
+  thin: bool,
+  /// The lowest position it indexes: every one below it landed before.
+  first_position: u32,
   entries: Vec<PackEntryMeta>,
-  max_position: u32,
-  has_ref_delta: bool,
-  unverified_delta_count: usize,
+  thin_bases: Vec<ThinBase>,
   charged_bytes: u64,
   budget: ShardBudgetGuard,
 }
 
-impl PackOrderTable {
-  /// Offset-sorted pack entries covering the entire packfile without overlaps.
+impl PackSegment {
+  /// A segment for `pack` with room for `rows` entries, charged before it is allocated.
+  fn reserve(pack: &PackInfo, rows: usize) -> Option<PackSegment> {
+    let charged_bytes = segment_bytes(rows, if pack.thin { rows } else { 0 })?;
+    let budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, charged_bytes).ok()?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(rows).ok()?;
+    Some(PackSegment {
+      source: SourcePack {
+        pack: pack.pack_id,
+        base: 0,
+      },
+      pack_len: pack.pack_len,
+      thin: pack.thin,
+      first_position: NO_BASE_POSITION,
+      entries,
+      thin_bases: Vec::new(),
+      charged_bytes,
+      budget,
+    })
+  }
+
+  /// Its place in the source space.
+  #[inline]
+  pub(crate) const fn source(&self) -> SourcePack {
+    self.source
+  }
+
+  /// Its entries, in ascending source offsets.
   #[inline]
   pub(crate) fn entries(&self) -> &[PackEntryMeta] {
     &self.entries
   }
 
-  /// Highest repository object position present in [`Self::entries`].
-  #[inline]
-  pub(crate) const fn max_position(&self) -> u32 {
-    self.max_position
+  /// The name the thin delta at `offset` must give its base.
+  pub(crate) fn thin_base_name(&self, offset: u64) -> Option<u64> {
+    let at = self
+      .thin_bases
+      .binary_search_by_key(&offset, |thin| thin.offset)
+      .ok()?;
+    self.thin_bases.get(at).map(|thin| thin.name)
   }
 
-  /// Whether a prior verified pass detected an internal `REF_DELTA` or non-canonical header length
-  /// in this pack, instructing future filtered clones to skip straight to `loose()` pre-fixpoint.
+  /// Returns what the segment was charged and did not need.
+  fn settle_charge(&mut self) -> Option<()> {
+    self.entries.shrink_to_fit();
+    self.thin_bases.shrink_to_fit();
+    let held = segment_bytes(self.entries.capacity(), self.thin_bases.capacity())?;
+    let spare = self.charged_bytes.checked_sub(held)?;
+    self.budget.release_part(spare);
+    self.charged_bytes = held;
+    Some(())
+  }
+}
+
+/// The heap bytes of `entries` entries and `thin_bases` thin bases.
+fn segment_bytes(entries: usize, thin_bases: usize) -> Option<u64> {
+  let entries = entries.checked_mul(size_of::<PackEntryMeta>())?;
+  let thin_bases = thin_bases.checked_mul(size_of::<ThinBase>())?;
+  u64::try_from(entries.checked_add(thin_bases)?).ok()
+}
+
+/// Every object at positions `0..objects` of one repository, a segment a pack in landing order
+/// (module docs).
+pub(crate) struct PackOrderTable {
+  key: PackTableKey,
+  segments: Vec<PackSegment>,
+  objects: u64,
+  source_end: u64,
+  entry_count: usize,
+  has_ref_delta: bool,
+  unverified_delta_count: usize,
+}
+
+impl PackOrderTable {
+  /// A table holding nothing yet.
+  const fn empty(key: PackTableKey) -> Self {
+    Self {
+      key,
+      segments: Vec::new(),
+      objects: 0,
+      source_end: 0,
+      entry_count: 0,
+      has_ref_delta: false,
+      unverified_delta_count: 0,
+    }
+  }
+
+  /// Its packs' entries, in landing order.
+  #[inline]
+  pub(crate) fn segments(&self) -> &[PackSegment] {
+    &self.segments
+  }
+
+  /// How many of the repository's positions it holds, from the first.
+  #[inline]
+  pub(crate) const fn objects(&self) -> u64 {
+    self.objects
+  }
+
+  /// Its entries in all.
+  #[inline]
+  pub(crate) const fn entry_count(&self) -> usize {
+    self.entry_count
+  }
+
+  /// Whether a pack is known to hold a delta the rewrite cannot carry (a `REF_DELTA` to a base in
+  /// its own pack, a header longer than git writes, or a base its pack holds a second copy of), so
+  /// a clone goes straight to `loose()`.
   #[inline]
   pub(crate) const fn has_ref_delta(&self) -> bool {
     self.has_ref_delta
   }
 
-  /// Whether every delta entry in this pack has already been verified as a canonical `OFS_DELTA`.
+  /// Whether every delta header has already been verified as one the rewrite expects.
   #[inline]
   pub(crate) const fn all_deltas_verified(&self) -> bool {
     self.unverified_delta_count == 0
+  }
+
+  /// Whether its packs are `packed`'s, as far as `packed` goes (a clone may hold an older version of
+  /// the repository): only then does a position name the same object in both.
+  pub(crate) fn agrees_with(&self, packed: &PackedRepository) -> bool {
+    let named: BTreeSet<ContentId> = packed.packs.iter().map(|pack| pack.pack_id).collect();
+    self
+      .segments
+      .iter()
+      .filter(|segment| u64::from(segment.first_position) < packed.objects)
+      .all(|segment| named.contains(&segment.source.pack))
+  }
+
+  /// The bytes its segments are charged.
+  fn charged_bytes(&self) -> u64 {
+    self.segments.iter().fold(0_u64, |sum, segment| {
+      sum.saturating_add(segment.charged_bytes)
+    })
+  }
+
+  /// Puts `built`'s packs after its own.
+  fn append(&mut self, built: BuiltSegments) {
+    self.segments.extend(built.segments);
+    self.objects = built.positions.end;
+    self.source_end = built.source_end;
+    self.entry_count = self.entry_count.saturating_add(built.entry_count);
+    self.has_ref_delta |= built.has_ref_delta;
+    self.unverified_delta_count = self
+      .unverified_delta_count
+      .saturating_add(built.unverified_delta_count);
   }
 }
 
@@ -198,7 +364,7 @@ pub(crate) fn derived_pack_table_cache_cap(total_available: u64) -> Derived<u64>
   derived!(
     total_available.checked_div(divisor).unwrap_or(0),
     "total_available / bulk_pool::INBOX_SLOTS^2 (bounded PackOrderTable cache ceiling)",
-    ["ShardBudget::admittable", "bulk_pool::INBOX_SLOTS"]
+    ["Store::admittable", "bulk_pool::INBOX_SLOTS"]
   )
 }
 
@@ -207,96 +373,60 @@ pub(crate) fn derived_pack_table_cache_cap(total_available: u64) -> Derived<u64>
 struct PackOrderCache {
   /// Entries ordered least-recently-used at the front, most-recently-used at the back.
   tables: VecDeque<PackOrderTable>,
-  /// Sum of `table.charged_bytes` currently retained for the active `(shard, generation)`.
-  total_bytes: u64,
 }
 
 impl PackOrderCache {
-  /// Purges any cached tables belonging to a dead `(shard, generation)` so stale guards discard
-  /// safely on teardown and never poison live `total_bytes` accounting.
+  /// The bytes its tables are charged.
+  fn total_bytes(&self) -> u64 {
+    self.tables.iter().fold(0_u64, |sum, table| {
+      sum.saturating_add(table.charged_bytes())
+    })
+  }
+
+  /// Drops any tables belonging to a dead `(shard, generation)`, whose guards are discarded rather
+  /// than credited to the live shard.
   fn purge_stale_owners(&mut self, live_owner: Option<(u16, u64)>) {
-    let mut kept = VecDeque::with_capacity(self.tables.len());
-    let mut sum = 0_u64;
-    while let Some(mut table) = self.tables.pop_front() {
+    if self
+      .tables
+      .iter()
+      .all(|table| Some(table.key.owner) == live_owner)
+    {
+      return;
+    }
+    for mut table in core::mem::take(&mut self.tables) {
       if Some(table.key.owner) == live_owner {
-        sum = sum.saturating_add(table.charged_bytes);
-        kept.push_back(table);
-      } else {
-        table.entries.clear();
-        table.budget.discard_on_teardown();
+        self.tables.push_back(table);
+        continue;
+      }
+      for segment in &mut table.segments {
+        segment.entries = Vec::new();
+        segment.thin_bases = Vec::new();
+        segment.budget.discard_on_teardown();
       }
     }
-    self.tables = kept;
-    self.total_bytes = sum;
   }
 
-  /// Evicts least-recently-used tables until `total_bytes <= target_max`, returning freed bytes.
-  fn evict_down_to(&mut self, target_max: u64) -> u64 {
-    let mut freed = 0_u64;
-    while self.total_bytes > target_max {
-      let Some(table) = self.tables.pop_front() else {
-        self.total_bytes = 0;
-        break;
-      };
-      let bytes = table.charged_bytes;
-      self.total_bytes = self.total_bytes.saturating_sub(bytes);
-      freed = freed.saturating_add(bytes);
-      drop(table);
-    }
-    freed
-  }
-
-  /// Evicts least-recently-used tables until at least `needed` bytes have been freed (or empty).
-  fn evict_at_least(&mut self, needed: u64) -> u64 {
-    if needed == 0 {
-      return 0;
-    }
-    let mut freed = 0_u64;
-    while freed < needed {
-      let Some(table) = self.tables.pop_front() else {
-        self.total_bytes = 0;
-        break;
-      };
-      let bytes = table.charged_bytes;
-      self.total_bytes = self.total_bytes.saturating_sub(bytes);
-      freed = freed.saturating_add(bytes);
-      drop(table);
-    }
-    freed
-  }
-
-  /// Evicts least-recently-used tables OTHER than `keep` until at least `needed` bytes are freed.
-  fn evict_at_least_except(&mut self, keep: PackTableKey, needed: u64) -> u64 {
-    if needed == 0 {
-      return 0;
-    }
+  /// Evicts least-recently-used tables but `keep` until at least `needed` bytes are freed (or none
+  /// is left), returning the bytes freed.
+  fn evict_at_least(&mut self, keep: Option<PackTableKey>, needed: u64) -> u64 {
     let mut freed = 0_u64;
     let mut idx = 0_usize;
     while freed < needed && idx < self.tables.len() {
-      if self.tables.get(idx).is_some_and(|t| t.key == keep) {
+      if self
+        .tables
+        .get(idx)
+        .is_some_and(|table| Some(table.key) == keep)
+      {
         idx = idx.saturating_add(1);
-        continue;
-      }
-      if let Some(table) = self.tables.remove(idx) {
-        let bytes = table.charged_bytes;
-        self.total_bytes = self.total_bytes.saturating_sub(bytes);
-        freed = freed.saturating_add(bytes);
-        drop(table);
+      } else if let Some(table) = self.tables.remove(idx) {
+        freed = freed.saturating_add(table.charged_bytes());
       }
     }
     freed
   }
 
-  /// Evicts every cached table immediately, returning total bytes released.
-  fn evict_all(&mut self) -> u64 {
-    let freed = self.total_bytes;
-    self.tables.clear();
-    self.total_bytes = 0;
-    freed
-  }
-
-  /// Moves matching `key` to the MRU tail and returns a reference to it if present.
-  fn touch(&mut self, key: PackTableKey) -> Option<&PackOrderTable> {
+  /// Moves matching `key` to the MRU tail and returns it if present.
+  fn touch(&mut self, key: PackTableKey) -> Option<&mut PackOrderTable> {
     let idx = self.tables.iter().position(|table| table.key == key)?;
     let last = self.tables.len().saturating_sub(1);
     if idx < last
@@ -304,7 +434,7 @@ impl PackOrderCache {
     {
       self.tables.push_back(table);
     }
-    self.tables.back()
+    self.tables.back_mut()
   }
 }
 
@@ -313,65 +443,89 @@ std::thread_local! {
   static PACK_ORDER_CACHE: RefCell<PackOrderCache> = RefCell::new(PackOrderCache::default());
 }
 
-/// Pre-charged empty buffer ready to receive scanned [`PackEntryMeta`] rows without calling
-/// `ShardBudgetGuard::acquire` inside a `ShardState` borrow.
-pub(crate) struct ReservedPackTable {
-  key: PackTableKey,
-  entries: Vec<PackEntryMeta>,
-  charged_bytes: u64,
-  budget: ShardBudgetGuard,
+/// Runs `visit` over the shard's cache, tables of a dead shard dropped first; `None` where the
+/// cache is already lent or the thread is ending.
+fn with_cache<R>(visit: impl FnOnce(&mut PackOrderCache) -> R) -> Option<R> {
+  let live_owner = crate::state::current_owner();
+  PACK_ORDER_CACHE
+    .try_with(|cell| {
+      let mut cache = cell.try_borrow_mut().ok()?;
+      cache.purge_stale_owners(live_owner);
+      Some(visit(&mut cache))
+    })
+    .ok()
+    .flatten()
 }
 
-impl ReservedPackTable {
-  /// Scans one cooperative A-783 chunk of `repository`'s index into `self.entries`.
-  fn scan_slice(
-    &mut self,
-    repository: &Repository,
-    store: &ContentStore,
-    after: Option<PackRowCursor>,
-    expected: usize,
-    pace: &ShardTurnPace,
-  ) -> PackRowScanStep {
-    let pack = self.key.pack;
-    scan_single_pack_rows_step(
-      repository,
-      store,
-      pack,
-      after,
-      |row| {
-        if self.entries.len() >= expected {
-          return false;
-        }
-        let Some(meta) = convert_pack_row(row) else {
-          return false;
-        };
-        self.entries.push(meta);
-        true
-      },
-      |scanned| pace.should_yield_at_stride(scanned),
-    )
+/// The packs a repository's resident table lacks, each charged and allocated before its rows are
+/// read, outside any `ShardState` borrow.
+pub(crate) struct TableBuild {
+  key: PackTableKey,
+  positions: Range<u64>,
+  source_end: u64,
+  segments: Vec<PackSegment>,
+  by_pack: BTreeMap<ContentId, usize>,
+  latest: usize,
+  read: u64,
+}
+
+/// The packs a [`TableBuild`] read, sorted, placed and ready to stand after a table's own.
+pub(crate) struct BuiltSegments {
+  key: PackTableKey,
+  positions: Range<u64>,
+  source_end: u64,
+  segments: Vec<PackSegment>,
+  entry_count: usize,
+  has_ref_delta: bool,
+  unverified_delta_count: usize,
+}
+
+impl TableBuild {
+  /// Takes one row into its pack's segment: refused for a pack the build did not reserve, past the
+  /// room reserved for it, or past the widths an entry keeps.
+  fn take_row(&mut self, row: PackRowMeta) -> bool {
+    let is_latest = self
+      .segments
+      .get(self.latest)
+      .is_some_and(|segment| segment.source.pack == row.pack);
+    if !is_latest {
+      let Some(&at) = self.by_pack.get(&row.pack) else {
+        return false;
+      };
+      self.latest = at;
+    }
+    let (Some(segment), Some(meta)) = (self.segments.get_mut(self.latest), convert_pack_row(row))
+    else {
+      return false;
+    };
+    if segment.entries.len() >= segment.entries.capacity() {
+      return false;
+    }
+    segment.first_position = segment.first_position.min(meta.position);
+    segment.entries.push(meta);
+    self.read = self.read.saturating_add(1);
+    true
   }
 
-  /// Cooperatively scans, sorts, and structurally validates `repository`'s single-pack index
-  /// across A-783 quantum-bounded slices so Shard 0 yields cleanly to peer tasks and R9
-  /// provisioning while building a large [`PackOrderTable`].
-  pub(crate) async fn populate_cooperative<F>(
-    mut self,
-    format: ObjectFormat,
-    pace: &mut ShardTurnPace,
-    mut lend_repo: F,
-  ) -> Option<PackOrderTable>
+  /// Reads every row the build reserved for, in A-783 slices.
+  async fn read_rows<F>(&mut self, pace: &mut ShardTurnPace, lend_repo: &mut F) -> Option<()>
   where
     F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
   {
-    let expected = usize::try_from(self.key.entry_count).ok()?;
+    let positions = self.positions.clone();
     let mut cursor: Option<PackRowCursor> = None;
     loop {
       let mut step_out = PackRowScanStep::Failed;
-      let mut scan_cb = |repo: &Repository, store: &ContentStore| {
-        step_out = self.scan_slice(repo, store, cursor, expected, pace);
-      };
-      lend_repo(&mut scan_cb);
+      lend_repo(&mut |repository, store| {
+        step_out = scan_pack_rows_step(
+          repository,
+          store,
+          &positions,
+          cursor,
+          |row| self.take_row(row),
+          |scanned| pace.should_yield_at_stride(scanned),
+        );
+      });
       match step_out {
         PackRowScanStep::Done => break,
         PackRowScanStep::More(next) => {
@@ -381,22 +535,150 @@ impl ReservedPackTable {
         PackRowScanStep::Failed => return None,
       }
     }
-    if self.entries.len() != expected {
-      return None;
-    }
-    sort_entries_cooperative(&mut self.entries, pace).await;
-    let (max_position, unverified_delta_count) =
-      validate_sorted_entries_cooperative(&self.entries, self.key.pack_len, format, pace).await?;
-    Some(PackOrderTable {
-      key: self.key,
-      entries: self.entries,
-      max_position,
-      has_ref_delta: false,
-      unverified_delta_count,
-      charged_bytes: self.charged_bytes,
-      budget: self.budget,
-    })
+    (self.read == positions.end.saturating_sub(positions.start)).then_some(())
   }
+
+  /// Reads the reserved packs' rows, sorts each pack's by offset, and lays the packs after the
+  /// resident table's in landing order, in A-783 slices.
+  pub(crate) async fn populate<F>(
+    mut self,
+    format: ObjectFormat,
+    pace: &mut ShardTurnPace,
+    lend_repo: &mut F,
+  ) -> Option<BuiltSegments>
+  where
+    F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
+  {
+    self.read_rows(pace, lend_repo).await?;
+    let mut built = BuiltSegments {
+      key: self.key,
+      positions: self.positions,
+      source_end: self.source_end,
+      segments: Vec::new(),
+      entry_count: 0,
+      has_ref_delta: false,
+      unverified_delta_count: 0,
+    };
+    let mut segments = self.segments;
+    segments.retain(|segment| !segment.entries.is_empty());
+    segments.sort_unstable_by_key(|segment| segment.first_position);
+    for mut segment in segments {
+      sort_by_offset(&mut segment.entries, segment.pack_len, pace).await?;
+      built.place(&mut segment, format, pace).await?;
+      name_thin_bases(&mut segment, pace, lend_repo).await?;
+      segment.settle_charge()?;
+      built.segments.push(segment);
+    }
+    Some(built)
+  }
+}
+
+impl BuiltSegments {
+  /// Verifies that `segment`'s entries ascend without overlap inside their pack, lays them at the
+  /// next base of the source space, and marks the deltas whose base landed before.
+  async fn place(
+    &mut self,
+    segment: &mut PackSegment,
+    format: ObjectFormat,
+    pace: &mut ShardTurnPace,
+  ) -> Option<()> {
+    let trailer_len = u64::try_from(format.raw_len()).ok()?;
+    let payload_end = segment.pack_len.checked_sub(trailer_len)?;
+    let base = self.source_end;
+    let mut cursor = PACK_HEADER_LEN;
+    for chunk in segment.entries.chunks_mut(PACE_CHECK_STRIDE) {
+      for entry in chunk {
+        cursor = place_entry(entry, (base, cursor, payload_end), segment.first_position)?;
+        self.has_ref_delta |= entry.thin && !segment.thin;
+        self.unverified_delta_count = self
+          .unverified_delta_count
+          .saturating_add(usize::from(entry.is_delta()));
+      }
+      if pace.should_yield() {
+        pace.yield_turn().await;
+      }
+    }
+    segment.source.base = base;
+    self.source_end = base_after(base, segment.pack_len)?;
+    self.entry_count = self.entry_count.checked_add(segment.entries.len())?;
+    Some(())
+  }
+}
+
+/// Lays one entry at `base`, returning where it ends in its pack: refused where it begins before
+/// `cursor` or ends past `payload_end`.
+fn place_entry(
+  entry: &mut PackEntryMeta,
+  (base, cursor, payload_end): (u64, u64, u64),
+  first_position: u32,
+) -> Option<u64> {
+  let end = entry.offset.checked_add(u64::from(entry.raw_len))?;
+  if entry.offset < cursor || end > payload_end {
+    return None;
+  }
+  entry.offset = entry.offset.checked_add(base)?;
+  entry.thin = entry.is_delta() && entry.base_position < first_position;
+  Some(end)
+}
+
+/// Where the pack after one of `pack_len` bytes at `base` begins: the first whole piece more than a
+/// piece past its end.
+fn base_after(base: u64, pack_len: u64) -> Option<u64> {
+  let piece = u64::try_from(PIECE_BYTES).ok()?;
+  base
+    .checked_add(pack_len)?
+    .checked_next_multiple_of(piece)?
+    .checked_add(piece)
+}
+
+/// Keeps the name of each of `segment`'s thin deltas' bases, in A-783 slices.
+async fn name_thin_bases<F>(
+  segment: &mut PackSegment,
+  pace: &mut ShardTurnPace,
+  lend_repo: &mut F,
+) -> Option<()>
+where
+  F: FnMut(&mut dyn FnMut(&Repository, &ContentStore)),
+{
+  if !segment.thin {
+    return Some(());
+  }
+  let thin = segment.entries.iter().filter(|entry| entry.thin).count();
+  segment.thin_bases.try_reserve_exact(thin).ok()?;
+  let mut at = 0_usize;
+  while at < segment.entries.len() {
+    let mut named = None;
+    lend_repo(&mut |repository, store| named = name_slice(segment, at, (repository, store), pace));
+    at = named?;
+    if at < segment.entries.len() {
+      pace.yield_turn().await;
+    }
+  }
+  Some(())
+}
+
+/// One slice of [`name_thin_bases`] from entry `at`: the entry the next slice begins at.
+fn name_slice(
+  segment: &mut PackSegment,
+  at: usize,
+  (repository, store): (&Repository, &ContentStore),
+  pace: &ShardTurnPace,
+) -> Option<usize> {
+  let mut next = at;
+  while let Some(entry) = segment.entries.get(next) {
+    if entry.thin {
+      let id = repository.id_at(store, u64::from(entry.base_position))?;
+      segment.thin_bases.push(ThinBase {
+        offset: entry.offset,
+        name: base_name(&id),
+      });
+    }
+    next = next.saturating_add(1);
+    if pace.should_yield_at_stride(next.saturating_sub(at)) {
+      break;
+    }
+  }
+  Some(next)
 }
 
 /// Converts a scanned [`PackRowMeta`] into compact [`PackEntryMeta`], refusing sentinel-colliding
@@ -428,187 +710,115 @@ fn convert_pack_row(row: PackRowMeta) -> Option<PackEntryMeta> {
     base_position,
     kind: row.kind,
     delta_verified: base_position == NO_BASE_POSITION,
+    thin: false,
     crc32: row.crc32,
   })
 }
 
-/// Branchless median of three `u64` offsets.
-#[inline]
-fn median_three(a: u64, b: u64, c: u64) -> u64 {
-  a.max(b).min(c).max(a.min(b))
-}
-
-/// Median-of-three pivot offset over `entries[lo..hi]`.
-fn median_of_three_offset(entries: &[PackEntryMeta], lo: usize, hi: usize) -> Option<u64> {
-  let a = entries.get(lo)?.offset;
-  let b = entries.get(lo.midpoint(hi))?.offset;
-  let c = entries.get(hi.checked_sub(1)?)?.offset;
-  Some(median_three(a, b, c))
-}
-
-/// Bounds-checked swap over `entries` (panic-free).
-#[inline]
-fn safe_swap(entries: &mut [PackEntryMeta], a: usize, b: usize) {
-  if a != b && a < entries.len() && b < entries.len() {
-    entries.swap(a, b);
-  }
-}
-
-/// Active Dutch-national-flag 3-way partition cursor over one sub-slice `lo..hi`.
-struct PartitionCursor {
-  lt: usize,
-  idx: usize,
-  gt: usize,
-}
-
-/// Advances one cooperative A-783 slice of 3-way partitioning around `pivot`; returns `true` once
-/// `cursor.idx >= cursor.gt` or `false` when the shard turn quantum elapses mid-partition.
-fn partition_three_way_step(
-  entries: &mut [PackEntryMeta],
-  pivot: u64,
-  cursor: &mut PartitionCursor,
-  pace: &ShardTurnPace,
-) -> bool {
-  let mut steps = 0_usize;
-  while cursor.idx < cursor.gt {
-    let Some(val) = entries.get(cursor.idx).map(|entry| entry.offset) else {
-      return true;
-    };
-    match val.cmp(&pivot) {
-      Ordering::Less => {
-        safe_swap(entries, cursor.lt, cursor.idx);
-        cursor.lt = cursor.lt.saturating_add(1);
-        cursor.idx = cursor.idx.saturating_add(1);
-      }
-      Ordering::Greater => {
-        cursor.gt = cursor.gt.saturating_sub(1);
-        safe_swap(entries, cursor.idx, cursor.gt);
-      }
-      Ordering::Equal => {
-        cursor.idx = cursor.idx.saturating_add(1);
-      }
-    }
-    steps = steps.saturating_add(1);
-    if pace.should_yield_at_stride(steps) {
-      return false;
-    }
-  }
-  true
-}
-
-/// Pushes non-trivial left/right sub-ranges onto `stack`, larger first so stack depth stays
-/// `<= usize::BITS`.
-fn push_subranges(stack: &mut Vec<(usize, usize)>, left: (usize, usize), right: (usize, usize)) {
-  let left_len = left.1.saturating_sub(left.0);
-  let right_len = right.1.saturating_sub(right.0);
-  let (big, small) = if left_len >= right_len {
-    (left, right)
-  } else {
-    (right, left)
-  };
-  if big.1.saturating_sub(big.0) > 1 {
-    stack.push(big);
-  }
-  if small.1.saturating_sub(small.0) > 1 {
-    stack.push(small);
-  }
-}
-
-/// Sorts `entries` in-place by `entry.offset` cooperatively in A-783 quantum-bounded slices with
-/// zero extra heap memory (3-way iterative partition + `sort_unstable_by_key` leaves).
-pub(crate) async fn sort_entries_cooperative(
-  entries: &mut [PackEntryMeta],
+/// Sorts a pack's entries by offset in A-783 slices: one pass for each byte an offset in a pack of
+/// `pack_len` bytes needs, the lowest first, each pass a read in order and [`BYTE_VALUES`] writes in
+/// order into a second buffer charged for the sort alone. A stride's worth is sorted in place.
+///
+/// Measured 2026-12-10 on `git/git`'s 424,533 entries, Apple M5 Max under load: the three-way
+/// quicksort this replaces took 66 ms of a 128 ms cold plan and first wave.
+pub(crate) async fn sort_by_offset(
+  entries: &mut Vec<PackEntryMeta>,
+  pack_len: u64,
   pace: &mut ShardTurnPace,
-) {
-  if entries.len() <= 1 {
-    return;
+) -> Option<()> {
+  if entries.len() <= PACE_CHECK_STRIDE {
+    entries.sort_unstable_by_key(|entry| entry.offset);
+    return Some(());
   }
-  let mut stack: Vec<(usize, usize)> = Vec::new();
-  stack.push((0, entries.len()));
-  while let Some((lo, hi)) = stack.pop() {
-    if hi.saturating_sub(lo) <= SORT_LEAF_LEN {
-      if let Some(leaf) = entries.get_mut(lo..hi) {
-        leaf.sort_unstable_by_key(|entry| entry.offset);
-      }
-      if pace.should_yield() {
-        pace.yield_turn().await;
-      }
-      continue;
-    }
-    let Some(pivot) = median_of_three_offset(entries, lo, hi) else {
-      continue;
-    };
-    let mut cursor = PartitionCursor {
-      lt: lo,
-      idx: lo,
-      gt: hi,
-    };
-    while !partition_three_way_step(entries, pivot, &mut cursor, pace) {
+  let scratch_bytes = segment_bytes(entries.len(), 0)?;
+  let scratch_budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, scratch_bytes).ok()?;
+  let mut scratch: Vec<PackEntryMeta> = Vec::new();
+  scratch.try_reserve_exact(entries.len()).ok()?;
+  for chunk in entries.chunks(SORT_PACE_STRIDE) {
+    scratch.extend_from_slice(chunk);
+    if pace.should_yield() {
       pace.yield_turn().await;
     }
-    push_subranges(&mut stack, (lo, cursor.lt), (cursor.gt, hi));
   }
+  let digits = usize::try_from(u64::BITS.saturating_sub(pack_len.leading_zeros()))
+    .ok()?
+    .div_ceil(usize::try_from(u8::BITS).ok()?);
+  for digit in 0..digits {
+    deal_by_byte(entries, &mut scratch, digit, pace).await;
+    core::mem::swap(entries, &mut scratch);
+  }
+  drop(scratch);
+  drop(scratch_budget);
+  Some(())
 }
 
-/// Validates one contiguous slice of offset-sorted entries, updating running `(cursor,
-/// max_position, unverified_deltas)`.
-fn validate_sorted_chunk(
-  chunk: &[PackEntryMeta],
-  payload_end: u64,
-  cursor: &mut u64,
-  max_position: &mut u32,
-  unverified_deltas: &mut usize,
-) -> bool {
-  for entry in chunk {
-    if entry.offset < *cursor {
-      return false;
-    }
-    let Some(entry_end) = entry.offset.checked_add(u64::from(entry.raw_len)) else {
-      return false;
-    };
-    if entry_end > payload_end {
-      return false;
-    }
-    *cursor = entry_end;
-    *max_position = (*max_position).max(entry.position);
-    if entry.is_delta() && !entry.delta_verified {
-      *unverified_deltas = unverified_deltas.saturating_add(1);
-    }
-  }
-  true
+/// The value of byte `digit` of `entry`'s offset, the lowest byte first.
+#[inline]
+fn offset_byte(entry: &PackEntryMeta, digit: usize) -> usize {
+  entry
+    .offset
+    .to_le_bytes()
+    .get(digit)
+    .map_or(0, |byte| usize::from(*byte))
 }
 
-/// Cooperatively verifies strictly ascending non-overlapping entry offsets inside
-/// `[PACK_HEADER_LEN, pack_len - format.raw_len()]`, returning `(max_position, unverified_deltas)`.
-async fn validate_sorted_entries_cooperative(
-  entries: &[PackEntryMeta],
-  pack_len: u64,
-  format: ObjectFormat,
+/// One pass of [`sort_by_offset`]: deals `from` into `to`, as long, by offset byte `digit`, entries
+/// of one value kept in their order.
+async fn deal_by_byte(
+  from: &[PackEntryMeta],
+  to: &mut [PackEntryMeta],
+  digit: usize,
   pace: &mut ShardTurnPace,
-) -> Option<(u32, usize)> {
-  let trailer_len = u64::try_from(format.raw_len()).ok()?;
-  let payload_end = pack_len.checked_sub(trailer_len)?;
-  if payload_end < PACK_HEADER_LEN {
-    return None;
+) {
+  let mut next = pile_starts(from, digit, pace).await;
+  for chunk in from.chunks(SORT_PACE_STRIDE) {
+    deal_chunk(chunk, to, digit, &mut next);
+    if pace.should_yield() {
+      pace.yield_turn().await;
+    }
   }
-  let mut cursor = PACK_HEADER_LEN;
-  let mut max_position = 0_u32;
-  let mut unverified_deltas = 0_usize;
-  for chunk in entries.chunks(PACE_CHECK_STRIDE) {
-    if !validate_sorted_chunk(
-      chunk,
-      payload_end,
-      &mut cursor,
-      &mut max_position,
-      &mut unverified_deltas,
-    ) {
-      return None;
+}
+
+/// Where each value of offset byte `digit` begins once `from` is dealt by it.
+async fn pile_starts(
+  from: &[PackEntryMeta],
+  digit: usize,
+  pace: &mut ShardTurnPace,
+) -> [usize; BYTE_VALUES] {
+  let mut piles = [0_usize; BYTE_VALUES];
+  for chunk in from.chunks(SORT_PACE_STRIDE) {
+    for entry in chunk {
+      if let Some(count) = piles.get_mut(offset_byte(entry, digit)) {
+        *count = count.saturating_add(1);
+      }
     }
     if pace.should_yield() {
       pace.yield_turn().await;
     }
   }
-  Some((max_position, unverified_deltas))
+  let mut start = 0_usize;
+  for pile in &mut piles {
+    let count = core::mem::replace(pile, start);
+    start = start.saturating_add(count);
+  }
+  piles
+}
+
+/// Deals `chunk` onto its piles in `to`, whose next free places `next` keeps.
+fn deal_chunk(
+  chunk: &[PackEntryMeta],
+  to: &mut [PackEntryMeta],
+  digit: usize,
+  next: &mut [usize; BYTE_VALUES],
+) {
+  for entry in chunk {
+    if let Some(slot) = next.get_mut(offset_byte(entry, digit))
+      && let Some(place) = to.get_mut(*slot)
+    {
+      *place = *entry;
+      *slot = slot.saturating_add(1);
+    }
+  }
 }
 
 /// Records one [`PACK_ORDER_TABLE_HITS`] cache-hit increment on the active shard.
@@ -622,123 +832,98 @@ pub(crate) fn with_cached_table_uncounted<R>(
   key: PackTableKey,
   visit: impl FnOnce(&PackOrderTable) -> R,
 ) -> Option<R> {
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let mut cache = cell.try_borrow_mut().ok()?;
-      cache.purge_stale_owners(live_owner);
-      let table = cache.touch(key)?;
-      Some(visit(table))
-    })
-    .ok()
-    .flatten()
+  with_cache(|cache| cache.touch(key).map(|table| visit(table))).flatten()
 }
 
-/// Evicts stale owners and computes `(live_admittable, cached_bytes)` on the active shard.
-fn current_cache_headroom() -> Option<(u64, u64)> {
-  let live_owner = crate::state::current_owner()?;
-  let cached_bytes = PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let mut cache = cell.try_borrow_mut().ok()?;
-      cache.purge_stale_owners(Some(live_owner));
-      Some(cache.total_bytes)
-    })
-    .ok()
-    .flatten()?;
-  let admittable = crate::state::with_state(|state| state.store.budget.admittable())?;
-  Some((admittable, cached_bytes))
-}
-
-/// Reserves `ShardBudget` and pre-allocates `Vec<PackEntryMeta>` for `key` OUTSIDE any
-/// `ShardState` borrow, evicting LRU cached tables as needed to stay within
-/// [`derived_pack_table_cache_cap`].
-pub(crate) fn try_reserve_for_build(key: PackTableKey) -> Option<ReservedPackTable> {
-  let count = usize::try_from(key.entry_count).ok()?;
-  if count == 0 {
+/// Makes room for `adding` bytes of `key`'s table within [`derived_pack_table_cache_cap`],
+/// evicting other repositories' tables least recently used: `None` where the table alone is past it.
+fn make_table_room(key: PackTableKey, adding: u64) -> Option<()> {
+  let (own, cached) = with_cache(|cache| {
+    let own = cache.touch(key).map_or(0, |table| table.charged_bytes());
+    (own, cache.total_bytes())
+  })?;
+  let admittable = crate::state::with_state(|state| state.store.admittable())?;
+  let cap = derived_pack_table_cache_cap(admittable.saturating_add(cached)).get();
+  if own.checked_add(adding)? > cap {
     return None;
   }
-  let bytes_usize = count.checked_mul(size_of::<PackEntryMeta>())?;
-  let estimated = u64::try_from(bytes_usize).ok()?;
-  let (admittable, cached_bytes) = current_cache_headroom()?;
-  let total_avail = admittable.saturating_add(cached_bytes);
-  let cap = derived_pack_table_cache_cap(total_avail).get();
-  if estimated > cap {
-    return None;
-  }
-  let target_after_evict = cap.saturating_sub(estimated);
-  let _ = PACK_ORDER_CACHE.try_with(|cell| {
-    if let Ok(mut cache) = cell.try_borrow_mut() {
-      let _ = cache.evict_down_to(target_after_evict);
-    }
-  });
-  let budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, estimated).ok()?;
-  let mut entries = Vec::new();
-  if entries.try_reserve_exact(count).is_err() {
-    drop(budget);
-    return None;
-  }
-  Some(ReservedPackTable {
-    key,
-    entries,
-    charged_bytes: estimated,
-    budget,
-  })
-}
-
-/// Reconciles `table`'s `ShardBudgetGuard` to its exact post-`shrink_to_fit` capacity.
-fn reconcile_table_budget(table: &mut PackOrderTable) -> Option<()> {
-  table.entries.shrink_to_fit();
-  let actual_usize = table
-    .entries
-    .capacity()
-    .checked_mul(size_of::<PackEntryMeta>())?;
-  let actual_bytes = u64::try_from(actual_usize).ok()?;
-  if actual_bytes < table.charged_bytes {
-    let excess = table.charged_bytes.saturating_sub(actual_bytes);
-    table.budget.release_part(excess);
-    table.charged_bytes = actual_bytes;
-  } else if actual_bytes > table.charged_bytes {
-    let delta = actual_bytes.saturating_sub(table.charged_bytes);
-    let extra = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, delta).ok()?;
-    drop(extra);
-    drop(core::mem::replace(
-      &mut table.budget,
-      ShardBudgetGuard::empty(),
-    ));
-    table.budget = ShardBudgetGuard::acquire(ParallelReadBudget::Shard, actual_bytes).ok()?;
-    table.charged_bytes = actual_bytes;
-  }
+  let over = cached.saturating_add(adding).saturating_sub(cap);
+  with_cache(|cache| cache.evict_at_least(Some(key), over))?;
   Some(())
 }
 
-/// Reconciles `table`'s `ShardBudgetGuard` and inserts it at the MRU tail of `PACK_ORDER_CACHE`
-/// unless another cooperative clone already populated `table.key` while we yielded (preserving any
-/// `has_ref_delta` / `delta_verified` marks on the existing entry).
-pub(crate) fn insert_or_keep(mut table: PackOrderTable) -> Option<()> {
-  reconcile_table_budget(&mut table)?;
-  let key = table.key;
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let mut cache = cell.try_borrow_mut().ok()?;
-      cache.purge_stale_owners(live_owner);
-      if cache.touch(key).is_none() {
-        cache.total_bytes = cache.total_bytes.saturating_add(table.charged_bytes);
-        cache.tables.push_back(table);
-      }
-      Some(())
-    })
-    .ok()
-    .flatten()
+/// Charges and allocates a segment for each of `packed`'s packs `key`'s resident table lacks,
+/// OUTSIDE any `ShardState` borrow.
+pub(crate) fn reserve_build(key: PackTableKey, packed: &PackedRepository) -> Option<TableBuild> {
+  let (from, source_end, resident) = with_cached_table_uncounted(key, |table| {
+    let packs: BTreeSet<ContentId> = table
+      .segments
+      .iter()
+      .map(|segment| segment.source.pack)
+      .collect();
+    (table.objects, table.source_end, packs)
+  })
+  .unwrap_or_default();
+  let rows = usize::try_from(packed.objects.checked_sub(from)?).ok()?;
+  let lacking = || {
+    packed
+      .packs
+      .iter()
+      .filter(|pack| !resident.contains(&pack.pack_id))
+      .map(|pack| {
+        let declared = usize::try_from(pack.entry_count).unwrap_or(usize::MAX);
+        (pack, declared.min(rows))
+      })
+  };
+  let adding = lacking().try_fold(0_u64, |sum, (pack, rows)| {
+    sum.checked_add(segment_bytes(rows, if pack.thin { rows } else { 0 })?)
+  })?;
+  make_table_room(key, adding)?;
+  let mut segments = Vec::new();
+  let mut by_pack = BTreeMap::new();
+  for (pack, rows) in lacking() {
+    by_pack.insert(pack.pack_id, segments.len());
+    segments.push(PackSegment::reserve(pack, rows)?);
+  }
+  Some(TableBuild {
+    key,
+    positions: from..packed.objects,
+    source_end,
+    segments,
+    by_pack,
+    latest: 0,
+    read: 0,
+  })
 }
 
-/// Marks `key`'s cached [`PackOrderTable`] as containing an internal `REF_DELTA` or non-canonical
-/// varint length so subsequent filtered clones skip directly to `loose()` before fixpoint.
+/// Puts `built` after what its repository's table held when the build was reserved. Another clone
+/// that grew the table as far meanwhile leaves it as it is; `None` where the table was evicted or
+/// ends elsewhere, so `built` fits nothing.
+pub(crate) fn grow_table(built: BuiltSegments) -> Option<()> {
+  with_cache(|cache| {
+    let key = built.key;
+    if cache.touch(key).is_none() {
+      cache.tables.push_back(PackOrderTable::empty(key));
+    }
+    let table = cache.touch(key)?;
+    if table.objects == built.positions.start {
+      table.append(built);
+      return Some(());
+    }
+    let grown = table.objects >= built.positions.end;
+    if table.segments.is_empty() {
+      cache.tables.pop_back();
+    }
+    grown.then_some(())
+  })
+  .flatten()
+}
+
+/// Marks `key`'s cached [`PackOrderTable`] as holding a delta the rewrite cannot carry, so later
+/// filtered clones skip directly to `loose()` ([`PackOrderTable::has_ref_delta`]).
 pub(crate) fn mark_has_ref_delta(key: PackTableKey) {
-  let _ = PACK_ORDER_CACHE.try_with(|cell| {
-    if let Ok(mut cache) = cell.try_borrow_mut()
-      && let Some(table) = cache.tables.iter_mut().find(|t| t.key == key)
-    {
+  let _ = with_cache(|cache| {
+    if let Some(table) = cache.touch(key) {
       table.has_ref_delta = true;
     }
   });
@@ -747,98 +932,61 @@ pub(crate) fn mark_has_ref_delta(key: PackTableKey) {
 /// Linear two-pointer merge marking every delta entry in `table` whose offset appears in strictly
 /// ascending `verified_offsets` as `delta_verified = true`.
 fn mark_table_deltas_verified(table: &mut PackOrderTable, verified_offsets: &[u64]) {
-  if verified_offsets.is_empty() || table.unverified_delta_count == 0 {
-    return;
-  }
   let mut off_idx = 0_usize;
-  for entry in &mut table.entries {
+  let entries = table
+    .segments
+    .iter_mut()
+    .flat_map(|segment| segment.entries.iter_mut());
+  for entry in entries {
     while let Some(&target) = verified_offsets.get(off_idx)
       && target < entry.offset
     {
       off_idx = off_idx.saturating_add(1);
     }
-    if verified_offsets.get(off_idx) == Some(&entry.offset) {
-      if !entry.delta_verified {
-        entry.delta_verified = true;
-        table.unverified_delta_count = table.unverified_delta_count.saturating_sub(1);
-      }
-      off_idx = off_idx.saturating_add(1);
+    let Some(&target) = verified_offsets.get(off_idx) else {
+      return;
+    };
+    if target == entry.offset && !entry.delta_verified {
+      entry.delta_verified = true;
+      table.unverified_delta_count = table.unverified_delta_count.saturating_sub(1);
     }
   }
 }
 
-/// Marks strictly ascending source offsets `verified_offsets` as canonical verified `OFS_DELTA`
-/// entries on `key`'s cached [`PackOrderTable`] so repeat clones skip redundant header checks.
+/// Marks strictly ascending source offsets `verified_offsets` as verified delta headers on `key`'s
+/// cached [`PackOrderTable`] so repeat clones skip redundant header checks.
 pub(crate) fn mark_deltas_verified(key: PackTableKey, verified_offsets: &[u64]) {
   if verified_offsets.is_empty() {
     return;
   }
-  let _ = PACK_ORDER_CACHE.try_with(|cell| {
-    if let Ok(mut cache) = cell.try_borrow_mut()
-      && let Some(table) = cache.tables.iter_mut().find(|t| t.key == key)
-    {
+  let _ = with_cache(|cache| {
+    if let Some(table) = cache.touch(key) {
       mark_table_deltas_verified(table, verified_offsets);
     }
   });
 }
 
-/// Evicts least-recently-used cached [`PackOrderTable`] entries to reclaim at least `needed_bytes`
-/// back to `ShardBudget` under live memory pressure, returning the total bytes freed.
-pub(crate) fn evict_for_pressure(needed_bytes: u64) -> u64 {
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let Ok(mut cache) = cell.try_borrow_mut() else {
-        return 0;
-      };
-      cache.purge_stale_owners(live_owner);
-      cache.evict_at_least(needed_bytes)
-    })
-    .unwrap_or(0)
+/// Drops `key`'s cached [`PackOrderTable`], whose packs are no longer its repository's
+/// ([`PackOrderTable::agrees_with`]).
+pub(crate) fn forget_table(key: PackTableKey) {
+  let _ = with_cache(|cache| cache.tables.retain(|table| table.key != key));
 }
 
-/// Evicts least-recently-used cached [`PackOrderTable`] entries OTHER than `keep` to reclaim at
-/// least `needed_bytes` back to `ShardBudget`, preserving the table currently being planned.
-pub(crate) fn evict_for_pressure_except(keep: PackTableKey, needed_bytes: u64) -> u64 {
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let Ok(mut cache) = cell.try_borrow_mut() else {
-        return 0;
-      };
-      cache.purge_stale_owners(live_owner);
-      cache.evict_at_least_except(keep, needed_bytes)
-    })
-    .unwrap_or(0)
+/// Evicts least-recently-used cached [`PackOrderTable`] entries but `keep` to reclaim at least
+/// `needed_bytes` back to `ShardBudget` under live memory pressure, returning the bytes freed.
+pub(crate) fn evict_for_pressure(keep: Option<PackTableKey>, needed_bytes: u64) -> u64 {
+  with_cache(|cache| cache.evict_at_least(keep, needed_bytes)).unwrap_or(0)
 }
 
 /// Evicts every cached [`PackOrderTable`] entry on the current shard thread and returns total
 /// released bytes.
 #[cfg(test)]
 pub(crate) fn evict_all() -> u64 {
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let Ok(mut cache) = cell.try_borrow_mut() else {
-        return 0;
-      };
-      cache.purge_stale_owners(live_owner);
-      cache.evict_all()
-    })
-    .unwrap_or(0)
+  evict_for_pressure(None, u64::MAX)
 }
 
 /// Current live `ShardBudget` bytes held by `PACK_ORDER_CACHE` on this shard thread.
 #[cfg(test)]
 pub(crate) fn cached_bytes() -> u64 {
-  let live_owner = crate::state::current_owner();
-  PACK_ORDER_CACHE
-    .try_with(|cell| {
-      let Ok(mut cache) = cell.try_borrow_mut() else {
-        return 0;
-      };
-      cache.purge_stale_owners(live_owner);
-      cache.total_bytes
-    })
-    .unwrap_or(0)
+  with_cache(|cache| cache.total_bytes()).unwrap_or(0)
 }

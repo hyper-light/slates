@@ -252,7 +252,7 @@ pub(crate) trait StoreLender {
     None
   }
 
-  /// Captures any single-pack partial-clone seed recorded by `packs` during `PackSource::begin`
+  /// Captures any landed-pack clone seed recorded by `packs` during `PackSource::begin`
   /// so the caller can prepare a parallel verified partial-pack stream (`PartialPackParallel`).
   fn take_partial_pack_seed(
     _packs: &mut Self::Packs,
@@ -986,7 +986,7 @@ pub(crate) struct Upload<L: StoreLender> {
   /// Bounded pipelined `Away`-window prefetch queue overlapping `StoreHandle` piece reads with TCP
   /// writes across Path A (`DirectPack` bypass) and Path B (`Order`/`Loose` read-ahead).
   prefetch: crate::vcs_store::upload::PackPrefetch,
-  /// Pending single-pack partial-clone seed captured on `PackSource::begin` for parallel assembly.
+  /// Pending landed-pack clone seed captured on `PackSource::begin` for parallel assembly.
   partial_seed: Option<crate::vcs_store::upload::PartialPackSeed>,
   /// The window a paused negotiation brought back in `read_through_held`, pinned until the next
   /// `reply` turn reads it (`vcs_store::read_through::Reading`).
