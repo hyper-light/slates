@@ -956,7 +956,7 @@ async fn execute_sync_fused_batch(
     Ok(pair) => pair,
     Err(LoadBatchError::StoreMissing) => return WaveStepOutcome::Stop(DriveOutcome::StoreFailed),
     Err(LoadBatchError::Budget) => {
-      active_readers.release_extra_readers();
+      active_readers.clear();
       *prefetch = None;
       return fallback_fused_piecewise(
         stream,
@@ -978,7 +978,7 @@ async fn execute_sync_fused_batch(
     PreparedWave::Tasks(tasks, in_flight, meta) => (tasks, in_flight, meta),
     PreparedWave::Budget(authz_paths) => {
       drop(plan_budget);
-      active_readers.release_extra_readers();
+      active_readers.clear();
       *prefetch = None;
       return fallback_fused_piecewise(
         stream,
@@ -3189,6 +3189,17 @@ mod tests {
     }
   }
 
+  /// Reads all remaining bytes from loopback `client` until peer EOF.
+  async fn drain_client_to_eof(client: &TcpStream, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+      match client.read(&mut buf).await {
+        Ok(0) | Err(_) => break,
+        Ok(n) => out.extend_from_slice(&buf[..n]),
+      }
+    }
+  }
+
   /// Counts occurrences of `needle` inside `haystack`.
   fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
     haystack
@@ -3506,7 +3517,7 @@ mod tests {
         let mut out = Vec::new();
         let mut prefetch = None;
         let base_files = read_counter(SVN_PARALLEL_WIRE_FILES);
-        let (outcome, got, at_revocation) = drive_until_mid_launch_revoke(
+        let (outcome, mut got, at_revocation) = drive_until_mid_launch_revoke(
           Box::pin(stream_batches(
             &server,
             &mut conv,
@@ -3520,6 +3531,7 @@ mod tests {
         )
         .await;
         drop(server);
+        drain_client_to_eof(&client, &mut got).await;
         drop(client);
         drop(conv);
         release_pin(pin);
