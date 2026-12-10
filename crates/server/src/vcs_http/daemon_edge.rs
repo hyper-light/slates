@@ -66,6 +66,11 @@ use crate::vcs_store::upload::ShardStores;
 const NOT_STARTED: &str = "vcs_http.not_started";
 /// Counter: a shard that could not keep its edge state, so a connection that moves there is lost.
 const NOT_KEPT: &str = "vcs_http.not_kept";
+/// Counter: accepted connections on the balanced accept loop ([`serve_balanced`]) served locally
+/// via [`try_seat_now`] without a `Control::Spawn` cross-shard bounce because no other work waited
+/// on the accepting shard and active local connections were below [`local_fast_fairness_cap`].
+/// Format: a counter name.
+pub(crate) const LOCAL_FAST_ACCEPTS: &str = "vcs_http.daemon_edge.local_fast_accepts";
 
 /// Proves a request's token by the credential record (the module doc), checking the accepting
 /// shard's generation-validated L1 credential cache first so hot Git, Mercurial, and Subversion
@@ -642,11 +647,46 @@ fn start_shard_edge<S, M>(
   }
 }
 
-/// Accepts connections on `control` and distributes them round-robin across `shard_ids`: when
-/// the current turn targets `self_shard` and a local seat is free, serves directly on `control`
-/// with zero cross-shard fd migration; otherwise hands off directly into a single target-shard
-/// `Control::Spawn` task via bounded control channels (`send_control_or_return` +
-/// `kick_if_parked`), avoiding macOS multi-kqueue accept thundering herd and double task spawns.
+/// Derived: maximum active local HTTP connections on the accepting shard before [`serve_balanced`]
+/// spills concurrent arrivals to peer shards instead of taking the zero-bounce local-first path
+/// (R3, D-7).
+///
+/// Under thread-per-core (`D-7`), each shard owns one core. With `shards > 1`, capping the
+/// local-first shortcut at `min(1, seats)` serves every uncontended sequential short connection on
+/// the hot accepting shard (zero `Control::Spawn` bounce) while immediately fanning out any second
+/// concurrent connection onto idle peer cores so multi-client bursts (`N = 16`, `N = 64`) never
+/// pile onto the control shard and R9 provisioning headroom stays protected. With `shards <= 1`,
+/// every seat belongs to this shard.
+fn local_fast_fairness_cap(seats: usize, shards: usize) -> slates_machine::Derived<usize> {
+  if shards <= 1 {
+    return slates_machine::derived!(
+      seats,
+      "single-shard edge: every seat is local (seats)",
+      ["edge.bounds.connections", "runtime.shards"]
+    );
+  }
+  slates_machine::derived!(
+    seats.min(1),
+    "multi-shard thread-per-core fairness: 1 active connection saturates the accepting core \
+     before spilling concurrent arrivals to idle peer shards (min(1, seats))",
+    ["edge.bounds.connections", "runtime.shards"]
+  )
+}
+
+/// Pure local-first admission decision for [`serve_balanced`]: admits the zero-bounce local path
+/// only when no other task or ring waits on this shard (`!others_waiting`) and active local
+/// connections (`serving`) are strictly below [`local_fast_fairness_cap`].
+fn admits_local_fast(others_waiting: bool, serving: usize, seats: usize, shards: usize) -> bool {
+  !others_waiting && serving < local_fast_fairness_cap(seats, shards).get()
+}
+
+/// Accepts connections on `control` and distributes them across `shard_ids`: when no other work
+/// waits on `control` and active local connections are below [`local_fast_fairness_cap`], claims a
+/// local seat via [`try_seat_now`] and serves directly via [`drive`] with `RouteStage::Initial`
+/// (zero `Control::Spawn` cross-shard bounce, preserving TLS/cleartext authz); otherwise
+/// distributes round-robin across `shard_ids`, spilling to peer shards via bounded control channels
+/// (`send_control_or_return` + `kick_if_parked`) whenever the fairness cap is reached, another task
+/// waits, or `try_seat_now` refuses.
 async fn serve_balanced<S, M>(
   listener: TcpListener,
   state: Kept<EdgeState>,
@@ -668,10 +708,14 @@ where
   if !secure && !admits_cleartext(address) {
     return Err(EdgeRefused::CleartextOffLoopback);
   }
-  let mut next_index: usize = shard_ids
+  let self_pos: usize = shard_ids
     .iter()
     .position(|&shard| shard == self_shard)
     .unwrap_or(0);
+  let len = shard_ids.len().max(1);
+  // Start round-robin on the first peer after `self_shard` so an immediate concurrent arrival after
+  // a local-first accept spills straight to a peer core instead of doubling up on `self_shard`.
+  let mut next_index: usize = self_pos.wrapping_add(1).checked_rem(len).unwrap_or(0);
   let mut batch_start_ns = futures::now_ns();
   loop {
     let stream = match listener.accept_now().map_err(EdgeRefused::Listener)? {
@@ -685,15 +729,11 @@ where
         continue;
       }
     };
-    let len = shard_ids.len().max(1);
-    let idx = next_index.checked_rem(len).unwrap_or(0);
-    next_index = next_index.wrapping_add(1);
-    let target = shard_ids.get(idx).copied().unwrap_or(self_shard);
     route_balanced_stream(
       stream,
       state,
       site.clone(),
-      (self_shard, target, idx, &shard_ids),
+      (self_shard, self_pos, &mut next_index, &shard_ids),
     )?;
     if futures::step_budget_ns()
       .is_some_and(|budget| futures::now_ns().saturating_sub(batch_start_ns) >= budget)
@@ -704,28 +744,70 @@ where
   }
 }
 
-/// Routes one accepted stream in [`serve_balanced`]: when `target == self_shard` and a local seat
-/// is immediately free, serves locally with zero cross-shard hop; otherwise hands off via
-/// [`dispatch_balanced`] (starting at the next sibling shard when `self_shard`'s seats are full)
-/// so local seat saturation never stalls accepting connections for other shards.
+/// Attempts the zero-bounce local-first path for [`route_balanced_stream`]: returns `Ok(None)` when
+/// the stream was seated locally via [`try_seat_now`] and handed to [`serve_local_seated`] (`drive`
+/// with `RouteStage::Initial`), or `Ok(Some(stream))` when round-robin dispatch should handle it.
+fn try_serve_local_fast<S, M>(
+  stream: TcpStream,
+  state: Kept<EdgeState>,
+  site: &M,
+  (self_pos, next_index, shards): (usize, &mut usize, usize),
+) -> Result<Option<TcpStream>, EdgeRefused>
+where
+  S: Site + 'static,
+  M: Fn() -> S + Clone + Send + 'static,
+{
+  let (serving, seats) = state
+    .with(|edge| (edge.serving(), edge.bounds.connections))
+    .ok_or(EdgeRefused::StateGone)?;
+  if !admits_local_fast(futures::others_waiting(), serving, seats, shards) {
+    return Ok(Some(stream));
+  }
+  let Some(seat) = try_seat_now(state)? else {
+    return Ok(Some(stream));
+  };
+  if next_index.checked_rem(shards.max(1)).unwrap_or(0) == self_pos {
+    *next_index = next_index.wrapping_add(1);
+  }
+  if serve_local_seated(stream, state, seat, site.clone())? {
+    let _ = crate::state::with_state(|shard| shard.count(LOCAL_FAST_ACCEPTS, 1));
+  }
+  Ok(None)
+}
+
+/// Routes one accepted stream in [`serve_balanced`]: takes the seated local-first fast path while
+/// uncontended and below [`local_fast_fairness_cap`], otherwise distributes round-robin across
+/// `shard_ids`, spilling to sibling shards via [`dispatch_balanced`] whenever `self_shard`'s seats
+/// are full or the fairness cap is reached.
 fn route_balanced_stream<S, M>(
   stream: TcpStream,
   state: Kept<EdgeState>,
   site: M,
-  (self_shard, target, idx, shard_ids): (u16, u16, usize, &[u16]),
+  (self_shard, self_pos, next_index, shard_ids): (u16, usize, &mut usize, &[u16]),
 ) -> Result<(), EdgeRefused>
 where
   S: Site + 'static,
   M: Fn() -> S + Clone + Send + 'static,
 {
+  let Some(stream) = try_serve_local_fast(
+    stream,
+    state,
+    &site,
+    (self_pos, next_index, shard_ids.len()),
+  )?
+  else {
+    return Ok(());
+  };
+  let len = shard_ids.len().max(1);
+  let idx = next_index.checked_rem(len).unwrap_or(0);
+  *next_index = next_index.wrapping_add(1);
+  let target = shard_ids.get(idx).copied().unwrap_or(self_shard);
   if target == self_shard {
     if let Some(seat) = try_seat_now(state)? {
-      return serve_local_seated(stream, state, seat, site);
+      let _ = serve_local_seated(stream, state, seat, site)?;
+      return Ok(());
     }
-    let next_idx = idx
-      .wrapping_add(1)
-      .checked_rem(shard_ids.len().max(1))
-      .unwrap_or(0);
+    let next_idx = idx.wrapping_add(1).checked_rem(len).unwrap_or(0);
     dispatch_balanced(stream, Tracker::lazy(), site, shard_ids, next_idx);
     return Ok(());
   }
@@ -734,13 +816,14 @@ where
 }
 
 /// Serves an accepted stream locally on the accepting shard using an already-claimed free [`Seat`]
-/// without blocking the balanced accept loop.
+/// without blocking the balanced accept loop. Returns `Ok(true)` when the connection task was
+/// spawned, or `Ok(false)` when session creation or task spawn was refused (releasing `seat`).
 fn serve_local_seated<S, M>(
   stream: TcpStream,
   state: Kept<EdgeState>,
   seat: Seat,
   site: M,
-) -> Result<(), EdgeRefused>
+) -> Result<bool, EdgeRefused>
 where
   S: Site + 'static,
   M: Fn() -> S + Clone + Send + 'static,
@@ -751,7 +834,7 @@ where
   else {
     let _ = state.with(|edge| edge.count(|c| c.failed = c.failed.saturating_add(1)));
     crate::fleet::count_refusal(NO_SESSION);
-    return Ok(());
+    return Ok(false);
   };
   let slot = seat.slot;
   match futures::spawn_child(drive(
@@ -767,12 +850,13 @@ where
       if futures::detach(task).is_err() {
         crate::fleet::count_refusal(NOT_DETACHED);
       }
+      Ok(true)
     }
     Err(_) => {
       crate::fleet::count_refusal(SPAWN_REFUSED);
+      Ok(false)
     }
   }
-  Ok(())
 }
 
 /// Hands an accepted socket to the target shard in `shard_ids` starting at `start_idx`, spilling
@@ -888,6 +972,330 @@ pub(crate) fn bounds_of(config: &DaemonConfig) -> Bounds {
 /// (`crate::daemon::bind_vcs_http_listener`), so both queue alike.
 pub(crate) fn bind(config: &DaemonConfig, address: SocketAddrV4) -> Result<TcpListener, RtError> {
   TcpListener::bind_shared(address, bounds_of(config).backlog())
+}
+
+#[cfg(test)]
+mod local_first_tests {
+  use std::io::{Read, Write};
+  use std::net::TcpStream as ClientStream;
+  use std::time::{Duration, Instant};
+
+  use slates_http::head::Head;
+  use slates_rt::futures;
+  use slates_rt::tcp::{Ipv4Addr, SocketAddrV4, TcpListener};
+
+  use super::{
+    Bounds, EdgeState, LOCAL_FAST_ACCEPTS, Site, admits_cleartext, admits_local_fast, here,
+    keep_here, local_fast_fairness_cap, serve_balanced,
+  };
+  use crate::daemon::Daemon;
+  use crate::vcs_http::{Answer, ClientGone, Decided, Exchange, Failed, StatusMode};
+
+  /// Exchange that emits the executing shard id as one fixed-length body line so tests observe
+  /// which shard actually served each accepted connection.
+  struct ShardEchoExchange {
+    payload: Vec<u8>,
+    sent: bool,
+  }
+
+  impl Exchange for ShardEchoExchange {
+    async fn body(&mut self, _run: &[u8]) -> Result<(), Failed> {
+      Ok(())
+    }
+
+    async fn body_end(&mut self, _gone: ClientGone<'_>) -> Result<(), Failed> {
+      Ok(())
+    }
+
+    fn fixed_reply_len(&self) -> Option<u64> {
+      u64::try_from(self.payload.len()).ok()
+    }
+
+    async fn reply(&mut self, out: &mut Vec<u8>, _gone: ClientGone<'_>) -> Result<bool, Failed> {
+      if !self.sent {
+        self.sent = true;
+        out.extend_from_slice(&self.payload);
+      }
+      Ok(false)
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  struct ShardEchoSite;
+
+  impl Site for ShardEchoSite {
+    type Exchange = ShardEchoExchange;
+
+    async fn decide(&mut self, _head: &Head<'_>, _secure: bool) -> Decided<ShardEchoExchange> {
+      let shard = futures::shard_id().map_or(u16::MAX, |id| id.0);
+      Decided {
+        answer: Answer::Serve {
+          fields: Vec::new(),
+          head_only: false,
+          status: StatusMode::AtHead,
+          exchange: ShardEchoExchange {
+            payload: format!("{shard}\n").into_bytes(),
+            sent: false,
+          },
+        },
+        proven: true,
+      }
+    }
+  }
+
+  /// Sends one short `Connection: close` HTTP request to `port` and returns the echoed shard id.
+  fn request_serving_shard(port: u16) -> u16 {
+    let mut stream =
+      ClientStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).expect("connect");
+    stream
+      .set_read_timeout(Some(Duration::from_secs(5)))
+      .expect("read timeout");
+    stream
+      .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      .expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read reply");
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "reply: {raw:?}");
+    let body = raw
+      .split_once("\r\n\r\n")
+      .map_or("", |(_, body)| body)
+      .trim();
+    body.parse::<u16>().expect("numeric shard id in reply")
+  }
+
+  /// Reads the number of currently seated connections on `partition`.
+  fn serving_on(daemon: &Daemon, partition: usize) -> usize {
+    crate::daemon::observe_at(daemon, partition, |_| {
+      here()
+        .and_then(|edge| edge.with(EdgeState::serving))
+        .unwrap_or(0)
+    })
+  }
+
+  /// Reads the cumulative accepted connection count on `partition`.
+  fn accepted_on(daemon: &Daemon, partition: usize) -> u64 {
+    crate::daemon::observe_at(daemon, partition, |_| {
+      here()
+        .and_then(|edge| edge.with(|state| state.counts().accepted))
+        .unwrap_or(0)
+    })
+  }
+
+  /// Reads status counter `name` from `partition`.
+  fn counter_on(daemon: &Daemon, partition: usize, name: &'static str) -> u64 {
+    crate::daemon::observe_at(daemon, partition, |state| {
+      state.refusals.get(name).copied().unwrap_or(0)
+    })
+  }
+
+  /// Waits up to `limit` for `serving_on(daemon, partition)` to equal `expected`.
+  fn wait_for_serving(daemon: &Daemon, partition: usize, expected: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+      if serving_on(daemon, partition) == expected {
+        return;
+      }
+      std::thread::park_timeout(Duration::from_millis(1));
+    }
+    assert_eq!(
+      serving_on(daemon, partition),
+      expected,
+      "partition {partition} serving count did not reach {expected}"
+    );
+  }
+
+  /// Starts `serve_balanced` on partition 0 of a 2-shard audit daemon with `seats` per shard.
+  fn start_balanced_test_edge(seats: usize) -> (Daemon, u16, u16, u16) {
+    let daemon = crate::daemon::audit_daemon_of(2);
+    let bounds = Bounds::of_shard(seats, 65_536, 1_000_000);
+    let s1 = crate::daemon::observe_at(&daemon, 1, move |state| {
+      keep_here(EdgeState::new(bounds, None)).expect("keep edge state on shard 1");
+      state.shard
+    });
+    let (s0, port) = crate::daemon::observe_at(&daemon, 0, move |state| {
+      let s0 = state.shard;
+      let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), bounds.backlog())
+        .expect("bind loopback");
+      let port = listener.local_addr().expect("listener addr").port();
+      let edge_state = keep_here(EdgeState::new(bounds, None)).expect("keep edge state on shard 0");
+      let shards = vec![s0, s1];
+      let handle = futures::spawn(async move {
+        let _ = serve_balanced(listener, edge_state, || ShardEchoSite, s0, shards).await;
+      })
+      .expect("spawn serve_balanced");
+      let _ = futures::detach(handle);
+      (s0, port)
+    });
+    (daemon, s0, s1, port)
+  }
+
+  /// Verifies the pure `derived!` fairness cap and admission rules across single- and multi-shard
+  /// edge shapes and `others_waiting()` pressure.
+  fn verify_derived_fairness_rules() {
+    let single = local_fast_fairness_cap(8, 1);
+    assert_eq!(single.get(), 8);
+    assert!(!single.formula.is_empty() && !single.anchors.is_empty());
+
+    let multi = local_fast_fairness_cap(8, 4);
+    assert_eq!(multi.get(), 1);
+    assert!(admits_local_fast(false, 0, 8, 4));
+    assert!(!admits_local_fast(false, 1, 8, 4));
+    assert!(!admits_local_fast(true, 0, 8, 4));
+    assert!(!admits_local_fast(false, 0, 0, 4));
+  }
+
+  /// Verifies loopback cleartext confinement remains enforced.
+  fn verify_cleartext_loopback_rule() {
+    assert!(admits_cleartext(SocketAddrV4::new(
+      Ipv4Addr::LOCALHOST,
+      8080
+    )));
+    assert!(!admits_cleartext(SocketAddrV4::new(
+      Ipv4Addr::new(192, 0, 2, 1),
+      8080
+    )));
+  }
+
+  /// Waits briefly until `partition` reports `!futures::others_waiting()`, ensuring newly spawned
+  /// listener tasks have completed their initial poll and parked on `wait_readable`.
+  fn wait_until_shard_idle(daemon: &Daemon, partition: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+      let idle = crate::daemon::observe_at(daemon, partition, |_| !futures::others_waiting());
+      if idle {
+        return;
+      }
+      std::thread::park_timeout(Duration::from_millis(1));
+    }
+  }
+
+  /// Waits until a newly connected idle socket seats on partition 0 (returns `true`) or partition 1
+  /// (returns `false`).
+  fn wait_seat_landed_on_zero(daemon: &Daemon, before_zero: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+      if serving_on(daemon, 0) > before_zero {
+        return true;
+      }
+      if serving_on(daemon, 1) > 0 {
+        return false;
+      }
+      std::thread::park_timeout(Duration::from_millis(1));
+    }
+    false
+  }
+
+  /// Opens idle TCP connections until `partition 0` holds exactly `target_seats` active seats
+  /// (dropping any connection a concurrent daemon timer spilled to partition 1).
+  fn hold_local_seats(
+    daemon: &Daemon,
+    addr: SocketAddrV4,
+    target_seats: usize,
+  ) -> Vec<ClientStream> {
+    let mut held = Vec::with_capacity(target_seats);
+    for _ in 0..16 {
+      let before = serving_on(daemon, 0);
+      if before >= target_seats {
+        break;
+      }
+      let conn = ClientStream::connect(addr).expect("connect hold");
+      if wait_seat_landed_on_zero(daemon, before) {
+        held.push(conn);
+      } else {
+        drop(conn);
+        wait_for_serving(daemon, 1, 0);
+      }
+    }
+    assert_eq!(serving_on(daemon, 0), target_seats);
+    wait_for_serving(daemon, 1, 0);
+    held
+  }
+
+  /// Verifies sequential uncontended short connections stay on shard 0 with `LOCAL_FAST_ACCEPTS`
+  /// tracking local-first accepts (well above pure 50/50 round-robin).
+  fn verify_uncontended_sequential_local_fast(daemon: &Daemon, s0: u16, port: u16) {
+    wait_until_shard_idle(daemon, 0);
+    let mut local_hits = 0u64;
+    for _ in 0..6 {
+      if request_serving_shard(port) == s0 {
+        local_hits += 1;
+      }
+      wait_for_serving(daemon, 0, 0);
+      wait_for_serving(daemon, 1, 0);
+    }
+    let fast = counter_on(daemon, 0, LOCAL_FAST_ACCEPTS);
+    let peer_accepts = accepted_on(daemon, 1);
+    assert!(
+      local_hits >= 5 && fast >= 5 && peer_accepts <= 1,
+      "uncontended sequential requests served locally: local_hits={local_hits} fast={fast} peer={peer_accepts}"
+    );
+  }
+
+  /// Verifies local-first serving resumes once held local seats on shard 0 are released.
+  fn verify_local_fast_resumes_after_release(
+    daemon: &Daemon,
+    s0: u16,
+    port: u16,
+    fast_before: u64,
+  ) {
+    wait_for_serving(daemon, 0, 0);
+    wait_until_shard_idle(daemon, 0);
+    let mut resumed_local = false;
+    for _ in 0..3 {
+      if request_serving_shard(port) == s0 {
+        resumed_local = true;
+      }
+      wait_for_serving(daemon, 0, 0);
+      wait_for_serving(daemon, 1, 0);
+    }
+    assert!(resumed_local && counter_on(daemon, 0, LOCAL_FAST_ACCEPTS) > fast_before);
+  }
+
+  /// Verifies fairness-cap enforcement at `serving == 1` (below `seats == 2`) and `try_seat_now`
+  /// exhaustion spill when all `seats == 2` local seats on shard 0 are occupied.
+  fn verify_fairness_and_seat_exhaustion_spills(daemon: &Daemon, s0: u16, s1: u16, port: u16) {
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    wait_until_shard_idle(daemon, 0);
+    let mut held = hold_local_seats(daemon, addr, 1);
+    let fast_at_cap = counter_on(daemon, 0, LOCAL_FAST_ACCEPTS);
+
+    // At serving == 1 == fairness cap (even with seat #2 still free), local-first is skipped and
+    // the immediate peer-aligned arrival spills cleanly to s1 without incrementing fast accepts.
+    assert_eq!(request_serving_shard(port), s1);
+    wait_for_serving(daemon, 1, 0);
+    assert_eq!(counter_on(daemon, 0, LOCAL_FAST_ACCEPTS), fast_at_cap);
+
+    // Fill shard 0's remaining seat so serving == 2 == seats (`try_seat_now` must return None).
+    held.extend(hold_local_seats(daemon, addr, 2));
+    assert_eq!(counter_on(daemon, 0, LOCAL_FAST_ACCEPTS), fast_at_cap);
+
+    // Two consecutive requests span both round-robin slots [s0, s1]; s0's turn hits `try_seat_now`
+    // refusal and spills cleanly to s1, so both requests succeed on s1.
+    for _ in 0..2 {
+      assert_eq!(request_serving_shard(port), s1);
+      wait_for_serving(daemon, 1, 0);
+    }
+    assert_eq!(counter_on(daemon, 0, LOCAL_FAST_ACCEPTS), fast_at_cap);
+
+    drop(held);
+    verify_local_fast_resumes_after_release(daemon, s0, port, fast_at_cap);
+  }
+
+  /// W13.2-G. Do: verify `derived!` fairness cap + `others_waiting()` + cleartext loopback rules,
+  /// then drive live 2-shard `serve_balanced` through uncontended sequential requests, concurrent
+  /// fairness-cap saturation, and full `try_seat_now` exhaustion. Expect: uncontended short
+  /// requests serve locally on shard 0 with `LOCAL_FAST_ACCEPTS` advancing and zero peer accepts;
+  /// hitting the fairness cap or exhausting all local seats spills cleanly to shard 1 via
+  /// `Control::Spawn`; releasing seats restores local-first serving.
+  #[test]
+  fn daemon_edge_local_first_respects_seat_and_fairness_cap() {
+    verify_derived_fairness_rules();
+    verify_cleartext_loopback_rule();
+    let (daemon, s0, s1, port) = start_balanced_test_edge(2);
+    verify_uncontended_sequential_local_fast(&daemon, s0, port);
+    verify_fairness_and_seat_exhaustion_spills(&daemon, s0, s1, port);
+    daemon.stop();
+  }
 }
 
 #[cfg(test)]

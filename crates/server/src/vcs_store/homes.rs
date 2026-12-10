@@ -3643,6 +3643,10 @@ pub(crate) async fn home_in_region_deferred(
   homed_in_region(origin, shards, (source, owner), budget, Some(barrier)).await
 }
 
+/// Each remote home (keyed by host id) paired with its home shards' places and latest generations.
+type RemoteBarrierMap =
+  std::collections::BTreeMap<u64, (slates_db::HostId, std::collections::BTreeMap<u16, u64>)>;
+
 /// The tickets a caller's deferred homings left to wait on once ([`home_in_region_deferred`], [`barrier_published`]):
 /// this node's home shards' latest, and each remote home's, by its home shard's place there. Bounded by the shards of the
 /// homes it kept on: one ticket a home shard.
@@ -3651,8 +3655,7 @@ pub(crate) struct Barrier {
   /// This node's home shards, each its latest ticket.
   local: std::collections::BTreeMap<u16, HomeTicket>,
   /// Each remote home (by its host id), each of its home shards' places there with its latest generation.
-  remote:
-    std::collections::BTreeMap<u64, (slates_db::HostId, std::collections::BTreeMap<u16, u64>)>,
+  remote: RemoteBarrierMap,
 }
 
 impl Barrier {
@@ -3679,57 +3682,195 @@ impl Barrier {
 /// Counter: a barrier sent to a remote home ([`barrier_published`]): one a home a push. Format: a counter name.
 pub(crate) const REMOTE_BARRIERS: &str = "vcs_store.homes.remote_barriers";
 
+/// Counter: [`barrier_published`] calls that fanned out two or more local home-shard waits
+/// concurrently inside one inline `poll_fn` with zero detached barrier spawns. Format: a counter name.
+pub(crate) const PARALLEL_LOCAL_BARRIERS: &str = "vcs_store.homes.parallel_local_barriers";
+
+/// Counter: [`barrier_published`] calls that drove one or more remote `HomeMessage::Durable`
+/// exchanges concurrently with sibling local or remote barrier waits inside one inline `poll_fn`.
+/// Format: a counter name.
+pub(crate) const PARALLEL_REMOTE_BARRIERS: &str = "vcs_store.homes.parallel_remote_barriers";
+
+/// One boxed barrier leg (`published` for a local home shard or [`remote_home_durable`] for a
+/// remote home host), driven inline inside [`poll_all_barriers`] with zero detached task spawns.
+type BarrierFuture = core::pin::Pin<Box<dyn core::future::Future<Output = bool>>>;
+
+/// Whether any reply in `replies` confirms `count` tickets published (`HomeOutcome::Published`).
+fn replies_confirm_published(replies: &[(slates_db::HostId, Vec<u8>)], count: u64) -> bool {
+  use slates_cluster::homes::{HomeMessage, HomeOutcome};
+  replies.iter().any(|(_, reply)| {
+    matches!(
+      HomeMessage::decode(reply),
+      Ok(HomeMessage::Answer {
+        outcome: HomeOutcome::Published { published },
+        ..
+      }) if published == count
+    )
+  })
+}
+
+/// Sends one remote home's durability barrier (`HomeMessage::Durable`) in chunks of
+/// `slates_cluster::homes::DURABLE_MOST` via the control shard and returns whether every chunk
+/// answered `Published` with all tickets durable.
+async fn remote_home_durable(
+  origin: u16,
+  control: u16,
+  home: slates_db::HostId,
+  tickets: std::collections::BTreeMap<u16, u64>,
+  budget: slates_cluster::CommitBudget,
+) -> bool {
+  use slates_cluster::homes::{DURABLE_MOST, HomeMessage};
+  let budget_ns = budget.max_deadline_ns();
+  let most = usize::try_from(DURABLE_MOST).unwrap_or(1).max(1);
+  let tickets: Vec<(u16, u64)> = tickets.into_iter().collect();
+  for part in tickets.chunks(most) {
+    let count = u64::try_from(part.len()).unwrap_or(u64::MAX);
+    let request = HomeMessage::Durable {
+      tickets: part.to_vec(),
+    }
+    .encode();
+    let _ = crate::state::with_state(|state| state.count(REMOTE_BARRIERS, 1));
+    let replies = crate::xshard::task_in_shard_time(
+      origin,
+      control,
+      move || async move { exchange(&[home], &request, budget).await },
+      budget_ns,
+    )
+    .await
+    .unwrap_or_default();
+    if !replies_confirm_published(&replies, count) {
+      return false;
+    }
+  }
+  true
+}
+
+/// Polls every barrier leg in `futures` concurrently inside a single inline `core::future::poll_fn`
+/// without spawning any detached barrier task. Every leg is drained to completion (each bounded by
+/// its own deadline); returns `true` only when every leg answered `true`. Dropping this future
+/// drops every pending leg immediately, releasing its `xshard` registration and timer.
+async fn poll_all_barriers(mut futures: Vec<Option<BarrierFuture>>) -> bool {
+  let mut remaining = futures.len();
+  let mut all_ok = true;
+  core::future::poll_fn(|cx| {
+    for slot in &mut futures {
+      let Some(future) = slot.as_mut() else {
+        continue;
+      };
+      if let core::task::Poll::Ready(ok) = future.as_mut().poll(cx) {
+        *slot = None;
+        remaining = remaining.saturating_sub(1);
+        all_ok &= ok;
+      }
+    }
+    if remaining == 0 {
+      core::task::Poll::Ready(all_ok)
+    } else {
+      core::task::Poll::Pending
+    }
+  })
+  .await
+}
+
+/// Drives two or more local/remote barrier legs concurrently inside one inline `poll_fn` without
+/// spawning any detached barrier task, recording non-vacuity parallel barrier counters.
+async fn barrier_fan_out(
+  origin: u16,
+  control: u16,
+  local: std::collections::BTreeMap<u16, HomeTicket>,
+  remote: RemoteBarrierMap,
+  budget: slates_cluster::CommitBudget,
+) -> bool {
+  let budget_ns = budget.max_deadline_ns();
+  let count_local = local.len() > 1;
+  let count_remote = !remote.is_empty();
+  let _ = crate::state::with_state(|state| {
+    if count_local {
+      state.count(PARALLEL_LOCAL_BARRIERS, 1);
+    }
+    if count_remote {
+      state.count(PARALLEL_REMOTE_BARRIERS, 1);
+    }
+  });
+  let mut futures: Vec<Option<BarrierFuture>> =
+    Vec::with_capacity(local.len().saturating_add(remote.len()));
+  for ticket in local.into_values() {
+    futures.push(Some(Box::pin(published(origin, ticket, budget_ns))));
+  }
+  for (_, (home, tickets)) in remote {
+    futures.push(Some(Box::pin(remote_home_durable(
+      origin, control, home, tickets, budget,
+    ))));
+  }
+  poll_all_barriers(futures).await
+}
+
 /// Waits once for every ticket `barrier` holds to be published (the one barrier of a caller's deferred homings, group
 /// commit per shard): this node's home shards' each at its shard, from shard `origin` of `shards`; each remote home's by
 /// one [`HomeMessage::Durable`](slates_cluster::homes::HomeMessage::Durable) of its tickets, from the control shard, in
-/// parts of [`slates_cluster::homes::DURABLE_MOST`], answered `Published` with all of them. Whether every one was, within
-/// `budget`; the barrier emptied either way.
+/// parts of [`slates_cluster::homes::DURABLE_MOST`], answered `Published` with all of them. A single local or remote leg
+/// polls inline with zero allocation; two or more legs fan out concurrently inside one inline `poll_fn` with zero
+/// detached barrier spawns. Whether every leg published within `budget`; `barrier.local` and `barrier.remote` are
+/// emptied on every outcome.
 pub(crate) async fn barrier_published(
   (origin, shards): (u16, &[u16]),
   barrier: &mut Barrier,
   budget: slates_cluster::CommitBudget,
 ) -> bool {
-  use slates_cluster::homes::{DURABLE_MOST, HomeMessage, HomeOutcome};
+  let local = core::mem::take(&mut barrier.local);
+  let remote = core::mem::take(&mut barrier.remote);
+  let legs = local.len().saturating_add(remote.len());
+  if legs == 0 {
+    return true;
+  }
   let budget_ns = budget.max_deadline_ns();
-  for ticket in core::mem::take(&mut barrier.local).into_values() {
-    if !published(origin, ticket, budget_ns).await {
-      return false;
+  if legs == 1 {
+    if let Some(ticket) = local.into_values().next() {
+      return published(origin, ticket, budget_ns).await;
     }
+    let control = shards.first().copied().unwrap_or(origin);
+    let Some((_, (home, tickets))) = remote.into_iter().next() else {
+      return true;
+    };
+    return remote_home_durable(origin, control, home, tickets, budget).await;
   }
   let control = shards.first().copied().unwrap_or(origin);
-  let most = usize::try_from(DURABLE_MOST).unwrap_or(1).max(1);
-  for (_, (home, tickets)) in core::mem::take(&mut barrier.remote) {
-    let tickets: Vec<(u16, u64)> = tickets.into_iter().collect();
-    for part in tickets.chunks(most) {
-      let count = u64::try_from(part.len()).unwrap_or(u64::MAX);
-      let request = HomeMessage::Durable {
-        tickets: part.to_vec(),
-      }
-      .encode();
-      let _ = crate::state::with_state(|state| state.count(REMOTE_BARRIERS, 1));
-      let replies = crate::xshard::task_in_shard_time(
-        origin,
-        control,
-        move || async move { exchange(&[home], &request, budget).await },
-        budget_ns,
-      )
-      .await
-      .unwrap_or_default();
-      let durable = replies.iter().any(|(_, reply)| {
-        matches!(
-          HomeMessage::decode(reply),
-          Ok(HomeMessage::Answer {
-            outcome: HomeOutcome::Published { published },
-            ..
-          }) if published == count
-        )
-      });
-      if !durable {
-        return false;
-      }
+  barrier_fan_out(origin, control, local, remote, budget).await
+}
+
+/// Drives [`barrier_published`] concurrently with `work` inside one zero-allocation inline
+/// `core::future::poll_fn`, returning `(barrier_ok, work_output)` once both futures complete.
+/// Dropping this future drops both pinned futures immediately (100% cancel-safe, zero detached
+/// task spawns).
+pub(crate) async fn join_barrier_with<T, F: core::future::Future<Output = T>>(
+  (origin, shards): (u16, &[u16]),
+  barrier: &mut Barrier,
+  budget: slates_cluster::CommitBudget,
+  work: F,
+) -> (bool, T) {
+  let mut barrier_fut = core::pin::pin!(barrier_published((origin, shards), barrier, budget));
+  let mut work_fut = core::pin::pin!(work);
+  let mut barrier_out: Option<bool> = None;
+  let mut work_out: Option<T> = None;
+  core::future::poll_fn(|cx| {
+    if barrier_out.is_none()
+      && let core::task::Poll::Ready(ok) = barrier_fut.as_mut().poll(cx)
+    {
+      barrier_out = Some(ok);
     }
-  }
-  true
+    if work_out.is_none()
+      && let core::task::Poll::Ready(out) = work_fut.as_mut().poll(cx)
+    {
+      work_out = Some(out);
+    }
+    if let Some(ok) = barrier_out
+      && let Some(out) = work_out.take()
+    {
+      return core::task::Poll::Ready((ok, out));
+    }
+    core::task::Poll::Pending
+  })
+  .await
 }
 
 /// Normalizes a raw [`HomeSource::Bytes`] source into a verified pre-hashed [`HomeSource`] once at
@@ -5043,6 +5184,453 @@ async fn put_whole(
     take(host, &bytes);
   }
   kept
+}
+
+#[cfg(test)]
+mod parallel_barrier_tests {
+  use core::future::Future;
+  use core::pin::Pin;
+  use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use core::task::{Context, Poll};
+
+  use super::{
+    Barrier, BarrierFuture, HOME_PUBLISH_REFUSED, HOME_PUBLISHED, HomeSource, HomeTicket,
+    PARALLEL_LOCAL_BARRIERS, PARALLEL_REMOTE_BARRIERS, REMOTE_BARRIERS, TEST_OWNER,
+    barrier_published, home_in_region_deferred, home_of, join_barrier_with, poll_all_barriers,
+    published_here,
+  };
+  use slates_vcs::ContentId;
+
+  /// Test leg that pends until `started` reaches `target`, proving every sibling leg was polled on
+  /// the first turn before any leg completed.
+  struct RendezvousLeg {
+    started: &'static AtomicUsize,
+    target: usize,
+    completed: &'static AtomicBool,
+    polled: bool,
+  }
+
+  impl Future for RendezvousLeg {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+      if !self.polled {
+        self.polled = true;
+        if self.started.fetch_add(1, Ordering::SeqCst) + 1 >= self.target {
+          self.completed.store(true, Ordering::SeqCst);
+          cx.waker().wake_by_ref();
+          return Poll::Ready(true);
+        }
+        return Poll::Pending;
+      }
+      if self.started.load(Ordering::SeqCst) >= self.target {
+        self.completed.store(true, Ordering::SeqCst);
+        Poll::Ready(true)
+      } else {
+        Poll::Pending
+      }
+    }
+  }
+
+  /// Test leg that pends forever and increments `dropped` on `Drop`, proving cancel safety.
+  struct DropLeg {
+    started: &'static AtomicUsize,
+    dropped: &'static AtomicUsize,
+    polled: bool,
+  }
+
+  impl Future for DropLeg {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<bool> {
+      if !self.polled {
+        self.polled = true;
+        self.started.fetch_add(1, Ordering::SeqCst);
+      }
+      Poll::Pending
+    }
+  }
+
+  impl Drop for DropLeg {
+    fn drop(&mut self) {
+      self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+  }
+
+  /// Test leg that yields `remaining_pends` times before returning `outcome` and marking
+  /// `completed`, proving single-leg failure drains every sibling leg to completion.
+  struct CountdownLeg {
+    remaining_pends: usize,
+    outcome: bool,
+    completed: &'static AtomicBool,
+  }
+
+  impl Future for CountdownLeg {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+      if self.remaining_pends > 0 {
+        self.remaining_pends -= 1;
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+      }
+      self.completed.store(true, Ordering::SeqCst);
+      Poll::Ready(self.outcome)
+    }
+  }
+
+  /// Returns distinct payload bytes whose rendezvous home on `shards` is `target`, seeded by `tag`.
+  fn bytes_for_shard(shards: &[u16], target: u16, tag: u64) -> Vec<u8> {
+    (0u64..)
+      .map(|index| format!("parallel-barrier-{tag}-{index}\n").into_bytes())
+      .find(|bytes| home_of(shards, &ContentId::of(bytes)) == Some(target))
+      .expect("find payload for shard")
+  }
+
+  /// Reads status counter `name` from this shard's state.
+  fn counter_here(name: &'static str) -> u64 {
+    crate::state::with_state(|state| state.refusals.get(name).copied().unwrap_or(0)).unwrap_or(0)
+  }
+
+  /// Homes one distinct object onto each shard in `targets` into `barrier` via deferred homing.
+  async fn defer_onto_shards(
+    origin: u16,
+    shards: &[u16],
+    targets: &[u16],
+    tag: u64,
+    budget: slates_cluster::CommitBudget,
+  ) -> Barrier {
+    let mut barrier = Barrier::default();
+    for (offset, &target) in targets.iter().enumerate() {
+      let bytes = bytes_for_shard(
+        shards,
+        target,
+        tag.saturating_add(u64::try_from(offset).unwrap_or(u64::MAX)),
+      );
+      let homed = home_in_region_deferred(
+        origin,
+        shards,
+        (HomeSource::Bytes(bytes), TEST_OWNER),
+        budget,
+        &mut barrier,
+      )
+      .await;
+      assert!(homed.outcome.is_ok(), "deferred home on shard {target}");
+    }
+    barrier
+  }
+
+  /// Verifies that `poll_all_barriers` polls three rendezvous legs concurrently on the first turn.
+  async fn verify_inline_poll_fn_rendezvous() {
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    static DONE: [AtomicBool; 3] = [
+      AtomicBool::new(false),
+      AtomicBool::new(false),
+      AtomicBool::new(false),
+    ];
+    STARTED.store(0, Ordering::SeqCst);
+    for flag in &DONE {
+      flag.store(false, Ordering::SeqCst);
+    }
+    let legs: Vec<Option<BarrierFuture>> = DONE
+      .iter()
+      .map(|flag| {
+        Some(Box::pin(RendezvousLeg {
+          started: &STARTED,
+          target: 3,
+          completed: flag,
+          polled: false,
+        }) as BarrierFuture)
+      })
+      .collect();
+    assert!(poll_all_barriers(legs).await, "all three legs converged");
+    assert_eq!(STARTED.load(Ordering::SeqCst), 3);
+    assert!(DONE.iter().all(|flag| flag.load(Ordering::SeqCst)));
+  }
+
+  /// Verifies that dropping `poll_all_barriers` mid-flight immediately drops every pending leg.
+  async fn verify_inline_poll_fn_drop_cancel() {
+    static CANCEL_STARTED: AtomicUsize = AtomicUsize::new(0);
+    static CANCEL_DROPPED: AtomicUsize = AtomicUsize::new(0);
+    CANCEL_STARTED.store(0, Ordering::SeqCst);
+    CANCEL_DROPPED.store(0, Ordering::SeqCst);
+    let drop_legs: Vec<Option<BarrierFuture>> = (0..3)
+      .map(|_| {
+        Some(Box::pin(DropLeg {
+          started: &CANCEL_STARTED,
+          dropped: &CANCEL_DROPPED,
+          polled: false,
+        }) as BarrierFuture)
+      })
+      .collect();
+    {
+      let mut fut = core::pin::pin!(poll_all_barriers(drop_legs));
+      let first = core::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+      assert!(matches!(first, Poll::Pending));
+      assert_eq!(CANCEL_STARTED.load(Ordering::SeqCst), 3);
+      assert_eq!(CANCEL_DROPPED.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(CANCEL_DROPPED.load(Ordering::SeqCst), 3);
+  }
+
+  /// Verifies zero-alloc fast path (empty + 1-shard local barrier) skips parallel fan-out counters.
+  async fn verify_fast_path_skips_parallel_counter(
+    origin: u16,
+    shards: &[u16],
+    budget: slates_cluster::CommitBudget,
+    before: u64,
+  ) {
+    let mut empty = Barrier::default();
+    assert!(barrier_published((origin, shards), &mut empty, budget).await);
+    let mut single = defer_onto_shards(origin, shards, &[shards[1]], 10, budget).await;
+    assert!(barrier_published((origin, shards), &mut single, budget).await);
+    assert!(single.local.is_empty());
+    assert_eq!(counter_here(PARALLEL_LOCAL_BARRIERS), before);
+  }
+
+  /// Verifies multi-shard fan-out and `join_barrier_with` concurrent work overlap.
+  async fn verify_multi_shard_and_join_overlap(
+    origin: u16,
+    shards: &[u16],
+    budget: slates_cluster::CommitBudget,
+    before: u64,
+  ) -> u64 {
+    let mut multi = defer_onto_shards(origin, shards, &shards[1..], 50, budget).await;
+    assert_eq!(multi.local.len(), 3);
+    assert!(barrier_published((origin, shards), &mut multi, budget).await);
+    assert!(multi.local.is_empty() && multi.remote.is_empty());
+    assert_eq!(counter_here(PARALLEL_LOCAL_BARRIERS), before + 1);
+
+    let mut joined = defer_onto_shards(origin, shards, &shards[1..], 100, budget).await;
+    let (ok, val) = join_barrier_with((origin, shards), &mut joined, budget, async {
+      slates_rt::futures::yield_now().await;
+      77u64
+    })
+    .await;
+    assert!(ok && joined.local.is_empty());
+    assert_eq!(counter_here(PARALLEL_LOCAL_BARRIERS), before + 2);
+    val
+  }
+
+  /// Counts how many shards in `targets` recorded at least one `HOME_PUBLISHED` event.
+  async fn count_published_shards(origin: u16, targets: &[u16], budget_ns: u64) -> usize {
+    let mut published_shards = 0usize;
+    for &target in targets {
+      let count = crate::xshard::call_in_shard_time(
+        origin,
+        target,
+        |state| state.refusals.get(HOME_PUBLISHED).copied().unwrap_or(0),
+        budget_ns,
+      )
+      .await
+      .unwrap_or(0);
+      if count > 0 {
+        published_shards += 1;
+      }
+    }
+    published_shards
+  }
+
+  /// Verifies live multi-shard cancel safety: polling `barrier_published` once drains `barrier`
+  /// immediately, dropping the future mid-flight leaks nothing, and a subsequent barrier succeeds.
+  async fn verify_live_barrier_cancel_safety(
+    origin: u16,
+    shards: &[u16],
+    budget: slates_cluster::CommitBudget,
+  ) {
+    let mut cancelled = defer_onto_shards(origin, shards, &shards[1..], 200, budget).await;
+    cancelled.remote_kept(slates_db::HostId(999), (0, 1));
+    {
+      let mut fut = core::pin::pin!(barrier_published((origin, shards), &mut cancelled, budget));
+      let _ = core::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+    }
+    assert!(cancelled.local.is_empty() && cancelled.remote.is_empty());
+
+    let mut follow_up = defer_onto_shards(origin, shards, &shards[1..], 300, budget).await;
+    assert!(
+      barrier_published((origin, shards), &mut follow_up, budget).await,
+      "follow-up barrier succeeds after cancel"
+    );
+    assert!(follow_up.local.is_empty());
+  }
+
+  /// W13.2-G. Do: verify inline `poll_fn` concurrent fan-out across 3+ shards (rendezvous proof +
+  /// live 4-shard daemon), zero-alloc single/empty fast path, `join_barrier_with` concurrent work
+  /// overlap, and mid-flight cancellation drop safety. Expect: all 3+ legs fan out concurrently in
+  /// one inline `poll_fn` (`PARALLEL_LOCAL_BARRIERS` moves), fast path skips fan-out,
+  /// `join_barrier_with` completes both futures concurrently, and dropping mid-flight drains
+  /// `barrier` and releases all child futures cleanly.
+  #[test]
+  fn barrier_published_inline_poll_fn_fans_out_concurrently_and_is_cancel_safe() {
+    let budget_ns = crate::daemon::LIVENESS_BUDGET_NS;
+    let daemon = crate::daemon::audit_daemon_of(4);
+    let budget = slates_cluster::CommitBudget::hard(budget_ns, (budget_ns / 100).max(1));
+    let (parallel_count, joined_value, published_shards) = crate::test_store::run_on_first(
+      &daemon,
+      move || async move {
+        verify_inline_poll_fn_rendezvous().await;
+        verify_inline_poll_fn_drop_cancel().await;
+        let (origin, shards) =
+          crate::state::with_state(|state| (state.shard, state.shards.clone())).unwrap();
+        let before = counter_here(PARALLEL_LOCAL_BARRIERS);
+        verify_fast_path_skips_parallel_counter(origin, &shards, budget, before).await;
+        let val = verify_multi_shard_and_join_overlap(origin, &shards, budget, before).await;
+        verify_live_barrier_cancel_safety(origin, &shards, budget).await;
+        let published_shards = count_published_shards(origin, &shards[1..], budget_ns).await;
+        (
+          counter_here(PARALLEL_LOCAL_BARRIERS) - before,
+          val,
+          published_shards,
+        )
+      },
+      std::time::Duration::from_nanos(budget_ns.saturating_mul(4)),
+    );
+    daemon.stop();
+    assert!(
+      parallel_count >= 3,
+      "parallel local barriers counted: {parallel_count}"
+    );
+    assert_eq!(joined_value, 77);
+    assert_eq!(published_shards, 3, "every target shard published");
+  }
+
+  /// Verifies deterministic drain-all semantics on `poll_all_barriers` when one leg fails
+  /// immediately while sibling legs require further polls to complete.
+  async fn verify_poll_all_drains_after_early_failure() {
+    static DONE: [AtomicBool; 3] = [
+      AtomicBool::new(false),
+      AtomicBool::new(false),
+      AtomicBool::new(false),
+    ];
+    for flag in &DONE {
+      flag.store(false, Ordering::SeqCst);
+    }
+    let legs: Vec<Option<BarrierFuture>> = vec![
+      Some(Box::pin(CountdownLeg {
+        remaining_pends: 0,
+        outcome: false,
+        completed: &DONE[0],
+      })),
+      Some(Box::pin(CountdownLeg {
+        remaining_pends: 1,
+        outcome: true,
+        completed: &DONE[1],
+      })),
+      Some(Box::pin(CountdownLeg {
+        remaining_pends: 2,
+        outcome: true,
+        completed: &DONE[2],
+      })),
+    ];
+    assert!(!poll_all_barriers(legs).await);
+    assert!(DONE.iter().all(|flag| flag.load(Ordering::SeqCst)));
+  }
+
+  /// Sets `PUBLICATIONS_LEFT` on `target` shard for deterministic publish refusal testing.
+  async fn set_publications_left(origin: u16, target: u16, left: Option<u32>, budget_ns: u64) {
+    let _ = crate::xshard::call_in_shard_time(
+      origin,
+      target,
+      move |_| crate::verbs::PUBLICATIONS_LEFT.with(|cell| cell.set(left)),
+      budget_ns,
+    )
+    .await;
+  }
+
+  /// Reads whether `ticket.generation` is published and the `HOME_PUBLISH_REFUSED` count on
+  /// `ticket.shard`.
+  async fn shard_publish_status(origin: u16, ticket: HomeTicket, budget_ns: u64) -> (bool, u64) {
+    crate::xshard::call_in_shard_time(
+      origin,
+      ticket.shard,
+      move |state| {
+        (
+          published_here(ticket.generation),
+          state
+            .refusals
+            .get(HOME_PUBLISH_REFUSED)
+            .copied()
+            .unwrap_or(0),
+        )
+      },
+      budget_ns,
+    )
+    .await
+    .unwrap_or((false, 0))
+  }
+
+  /// Runs a mixed local + unreachable remote barrier and asserts both sides drain while the healthy
+  /// local shard still publishes.
+  async fn verify_mixed_local_and_unreachable_remote(
+    origin: u16,
+    shards: &[u16],
+    budget: slates_cluster::CommitBudget,
+    short_budget: slates_cluster::CommitBudget,
+    budget_ns: u64,
+  ) -> (u64, u64) {
+    let mut mixed = defer_onto_shards(origin, shards, &[shards[2]], 600, budget).await;
+    let local_ticket = mixed.local[&shards[2]];
+    mixed.remote_kept(slates_db::HostId(999), (0, 1));
+    let mixed_ok = barrier_published((origin, shards), &mut mixed, short_budget).await;
+    assert!(!mixed_ok && mixed.local.is_empty() && mixed.remote.is_empty());
+    let (local_pub, _) = shard_publish_status(origin, local_ticket, budget_ns).await;
+    assert!(local_pub, "local leg still published alongside remote leg");
+    (
+      counter_here(PARALLEL_REMOTE_BARRIERS),
+      counter_here(REMOTE_BARRIERS),
+    )
+  }
+
+  /// W13.2-G. Do: fail one shard's publication (`PUBLICATIONS_LEFT = Some(0)`) while two healthy
+  /// sibling shards hold unpublished tickets in the same `Barrier`; then drive a mixed local +
+  /// unreachable remote `Barrier` with a short budget. Expect: `poll_all_barriers` and
+  /// `barrier_published` both return `false`, drain `barrier.local` and `barrier.remote`
+  /// completely, allow healthy siblings to finish publishing, and record `PARALLEL_LOCAL_BARRIERS`,
+  /// `PARALLEL_REMOTE_BARRIERS`, and `REMOTE_BARRIERS`.
+  #[test]
+  fn barrier_published_single_shard_failure_drains_all_and_returns_false() {
+    let budget_ns = crate::daemon::LIVENESS_BUDGET_NS;
+    let daemon = crate::daemon::audit_daemon_of(4);
+    let budget = slates_cluster::CommitBudget::hard(budget_ns, (budget_ns / 100).max(1));
+    let short_budget =
+      slates_cluster::CommitBudget::hard((budget_ns / 40).max(1), (budget_ns / 400).max(1));
+    let (refused_count, siblings_published, remote_parallel, remote_sent) =
+      crate::test_store::run_on_first(
+        &daemon,
+        move || async move {
+          verify_poll_all_drains_after_early_failure().await;
+          let (origin, shards) =
+            crate::state::with_state(|state| (state.shard, state.shards.clone())).unwrap();
+          let mut barrier = defer_onto_shards(origin, &shards, &shards[1..], 500, budget).await;
+          let (t1, t2, t3) = (
+            barrier.local[&shards[1]],
+            barrier.local[&shards[2]],
+            barrier.local[&shards[3]],
+          );
+          set_publications_left(origin, shards[1], Some(0), budget_ns).await;
+          let local_ok = barrier_published((origin, &shards), &mut barrier, budget).await;
+          set_publications_left(origin, shards[1], None, budget_ns).await;
+          assert!(!local_ok && barrier.local.is_empty() && barrier.remote.is_empty());
+          let (pub1, refused1) = shard_publish_status(origin, t1, budget_ns).await;
+          let (pub2, _) = shard_publish_status(origin, t2, budget_ns).await;
+          let (pub3, _) = shard_publish_status(origin, t3, budget_ns).await;
+          assert!(!pub1, "failing shard stayed unpublished");
+          let (remote_parallel, remote_sent) = verify_mixed_local_and_unreachable_remote(
+            origin,
+            &shards,
+            budget,
+            short_budget,
+            budget_ns,
+          )
+          .await;
+          (refused1, pub2 && pub3, remote_parallel, remote_sent)
+        },
+        std::time::Duration::from_nanos(budget_ns.saturating_mul(4)),
+      );
+    daemon.stop();
+    assert!(refused_count >= 1 && siblings_published);
+    assert!(remote_parallel >= 1 && remote_sent >= 1);
+  }
 }
 
 #[cfg(test)]
